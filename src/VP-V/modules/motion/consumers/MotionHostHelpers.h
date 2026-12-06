@@ -162,8 +162,9 @@ namespace Vpv
 		std::string FormatDejudderStatus(const DejudderStatusHost& h);
 
 		// Wave B: populate measured-valid fast-object warp/disocclusion regions onto Interpolator::Motion.
-		// Strictly honours FastObjects::IsMeasuredValid (never injects Predicted / Uncertain / Coasting / Clutter vectors!).
-		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion);
+		// Strictly honours FastObjects::IsMeasuredValid and exact frameIndex match (when expectedFrameIndex != 0).
+		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion,
+			uint64_t expectedFrameIndex = 0);
 
 		// POD1-H1: compiled helper for Stage B RunVpPhaseInterpolation wiring live SkeletonMemo + kBandMemo fallback status + camera P7/P8/P9.
 		bool RunVpPhaseInterpolationHost(const void* host, std::unique_ptr<Interpolator::FrameInterpolator>& frameInterpolator,

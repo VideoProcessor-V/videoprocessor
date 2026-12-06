@@ -895,12 +895,17 @@ namespace Vpv
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
-					// Wave B: protect measured-valid fast-object regions in RenderedWarp holds (never Predicted!).
-					// Zero work / untouched geometry when fastObjects is null or has no measured-valid tracks.
+					// Wave B: protect measured-valid fast-object regions in RenderedWarp holds (never Predicted; exact frame match).
+					// Zero work / untouched geometry when fastObjects is null, mismatched, or has no measured-valid tracks.
 					DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
 					const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
-					if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u && warpGeo.numHolds < 4)
+					if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
+						f.fastObjects->frameIndex == f.sourceSequence && warpGeo.numHolds < 4)
 					{
+						const float cropW = std::fabs(warpGeo.sourceCrop.x1 - warpGeo.sourceCrop.x0);
+						const float cropH = std::fabs(warpGeo.sourceCrop.y1 - warpGeo.sourceCrop.y0);
+						const float maxPad = (std::isfinite(cropW) && std::isfinite(cropH) && (cropW > 0.0f || cropH > 0.0f))
+							? 0.25f * (std::max)(cropW, cropH) : 256.0f;
 						const uint32_t tn = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
 						bool addedAny = false;
 						for (uint32_t ti = 0; ti < tn && warpGeo.numHolds < 4; ++ti)
@@ -908,11 +913,13 @@ namespace Vpv
 							const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
 							if (!FastObjects::IsMeasuredValid(trk))
 								continue;
+							if (!std::isfinite(trk.radiusPx) || !(trk.radiusPx >= 0.0f))
+								continue;
 							float px = 0.0f, py = 0.0f;
 							FastObjects::EvaluateTrackPosition(trk, shift, px, py);
 							if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy))
 								continue;
-							const float pad = (std::max)(trk.radiusPx, 1.0f) + 2.0f;
+							const float pad = (std::min)((std::max)(trk.radiusPx, 1.0f) + 2.0f, maxPad);
 							pl_rect2df r{};
 							r.x0 = (std::min)(trk.cx, px) - pad;
 							r.y0 = (std::min)(trk.cy, py) - pad;
@@ -980,7 +987,7 @@ namespace Vpv
 						if (hasShiftCamera)
 							std::memcpy(motion.homography, shiftCameraHomography, sizeof(motion.homography));
 						motion.cameraLabels = extraCameraLabels;
-						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion);
+						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion, f.sourceSequence);
 						if (!frameInterpolator)
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);

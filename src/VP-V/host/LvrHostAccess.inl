@@ -485,7 +485,7 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 
 	f.resyncGeneration = motionValidity.Epoch();
 	f.pairVectorsValid = (sourceSequence <= 1u) || motionValidity.PairValidAt(sourceSequence - 1u, sourceSequence);
-	f.repeatOfPrevious = (sourceSequence != 0u && motionValidity.LastKept() == sourceSequence);
+	f.repeatOfPrevious = drawCadenceRepeat;
 
 	ID3D11Device* const dev = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->device : nullptr;
 	ID3D11DeviceContext* ctx = nullptr;
@@ -493,6 +493,8 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 		dev->GetImmediateContext(&ctx);
 	f.device = dev;
 	f.context = ctx;
+	f.plLog = log;
+	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->gpu : nullptr;
 	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
 
 	fastObjectsHost.OnFrame(f);
@@ -513,6 +515,8 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.seq = sourceSequence;
 	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
 	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	f.cropOriginX = std::isfinite(renderImage.crop.x0) ? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;
+	f.cropOriginY = std::isfinite(renderImage.crop.y0) ? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;

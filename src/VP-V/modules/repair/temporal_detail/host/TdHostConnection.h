@@ -119,6 +119,8 @@ namespace TdV2
 			int height = 0;
 			int sourceWidth = 0;               // optional full uncropped source luma raster (0 = derive from product / width)
 			int sourceHeight = 0;
+			float cropOriginX = 0.0f;          // optional active crop top-left X in full source px (0 = uncropped)
+			float cropOriginY = 0.0f;          // optional active crop top-left Y in full source px (0 = uncropped)
 			int64_t timeUs = 0;
 			Vpv::Skeleton::IExternalDemand* demand = nullptr;   // null = Vpv::Skeleton::Demand()
 			ITdSharedProducts* products = nullptr;              // null = SkeletonTdProducts over `demand`

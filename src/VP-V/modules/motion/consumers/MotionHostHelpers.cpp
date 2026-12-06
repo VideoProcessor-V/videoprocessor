@@ -591,10 +591,13 @@ namespace Vpv
 			return ran;
 		}
 
-		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion)
+		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion,
+			uint64_t expectedFrameIndex)
 		{
 			motion.fastObjectCount = 0;
 			if (tracks == nullptr || !tracks->hasFrame || tracks->count == 0u)
+				return;
+			if (expectedFrameIndex != 0u && tracks->frameIndex != expectedFrameIndex)
 				return;
 			const uint32_t n = (std::min)(tracks->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
 			int picked[Interpolator::Motion::kMaxFastObjects];
@@ -604,6 +607,8 @@ namespace Vpv
 				const FastObjects::FastObjectTrack& trk = tracks->tracks[i];
 				// Audit H1: strictly honour IsMeasuredValid — NEVER inject Predicted, Uncertain, Coasting, or Clutter vectors.
 				if (!FastObjects::IsMeasuredValid(trk))
+					continue;
+				if (!std::isfinite(trk.confidence) || !std::isfinite(trk.radiusPx))
 					continue;
 				if (pickedCount < Interpolator::Motion::kMaxFastObjects)
 				{
@@ -625,7 +630,7 @@ namespace Vpv
 				float px = 0.0f, py = 0.0f;
 				FastObjects::EvaluateTrackPosition(trk, phaseT, px, py);
 				if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
-					!std::isfinite(trk.vx) || !std::isfinite(trk.vy))
+					!std::isfinite(trk.vx) || !std::isfinite(trk.vy) || !std::isfinite(trk.radiusPx) || !(trk.radiusPx >= 0.0f))
 					continue;
 				Interpolator::Motion::FastObjectRegion& dst = motion.fastObjects[motion.fastObjectCount++];
 				dst.posX = px;
@@ -639,7 +644,9 @@ namespace Vpv
 				dst.p0Y = trk.cy;
 				dst.p1X = trk.cx + trk.vx;
 				dst.p1Y = trk.cy + trk.vy;
-				dst.capRadiusPx = (std::max)(trk.disocclusionCapsule.radiusPx, dst.radiusPx);
+				const float capRad = (std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f)
+					? trk.disocclusionCapsule.radiusPx : dst.radiusPx;
+				dst.capRadiusPx = (std::max)(capRad, dst.radiusPx);
 			}
 		}
 
@@ -656,7 +663,7 @@ namespace Vpv
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(dejudderExtras.vpPhaseSeqA);
 			Interpolator::Motion localMotion = motion;
-			PopulateInterpolatorFastObjects(fastObjects, t, localMotion);
+			PopulateInterpolatorFastObjects(fastObjects, t, localMotion, dejudderExtras.vpPhaseSeqA);
 			VpSkeleton::AcquireResult labelsPin;
 			const int estW = a.luma ? a.luma->params.w : (localMotion.field ? localMotion.field->params.w * 16 : 0);
 			const int estH = a.luma ? a.luma->params.h : (localMotion.field ? localMotion.field->params.h * 16 : 0);
@@ -689,7 +696,7 @@ namespace Vpv
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			Interpolator::Motion localMotion = motion;
-			PopulateInterpolatorFastObjects(fastObjects, t, localMotion);
+			PopulateInterpolatorFastObjects(fastObjects, t, localMotion, seqA);
 			VpSkeleton::AcquireResult labelsPin;
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(seqA);
 			AcquireCameraHomographyAndLabels(host, memo.get(), seqA, seqB,

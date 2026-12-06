@@ -9,6 +9,8 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/drive/led_measure/NativeCopyReadback.h>
+#include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSettings.h>
@@ -16,6 +18,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/repair/grain_split/P10gCpu.h>
+#include <VP-V/modules/repair/grain_split/P10gFacts.h>
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +26,275 @@
 
 namespace FastObjects
 {
+	// Non-blocking GPU -> CPU readback helper for production kP10gGrainLevel (AcquireForm::Gpu, RGBA32F channel .r = N_b).
+	// Uses shared LedDrive::NativeCopyReadback (CopyFormat::R32F) with zero private D3D11 texture creation here.
+	struct FastObjectHostConnection::P10gGpuReader
+	{
+		static constexpr int kReadbackSlots = 4;
+		static constexpr size_t kCacheSlots = 6u;
+
+		struct PendingSlot
+		{
+			bool busy = false;
+			uint64_t seq = 0;
+			uint64_t resyncGen = 0;
+			int gridW = 0;
+			int gridH = 0;
+			int sourceBits = 10;
+			double blockSrcPx = 16.0;
+		};
+
+		struct CachedMap
+		{
+			bool valid = false;
+			uint64_t seq = 0;
+			uint64_t resyncGen = 0;
+			int gridW = 0;
+			int gridH = 0;
+			int sourceBits = 10;
+			double blockSrcPx = 16.0;
+			std::vector<float> varNorm;
+		};
+
+		LedDrive::NativeCopyReadback readback;
+		pl_gpu boundGpu = nullptr;
+		int rbW = 0;
+		int rbH = 0;
+		PendingSlot pending[kReadbackSlots];
+		int nextSlot = 0;
+		CachedMap cache[kCacheSlots];
+		size_t nextCache = 0;
+		std::vector<float> scratchNb;
+
+		size_t AllocatedBytes() const
+		{
+			return static_cast<size_t>(readback.AllocatedBytes());
+		}
+
+		void ClearCache()
+		{
+			for (CachedMap& c : cache)
+			{
+				c.valid = false;
+				c.seq = 0;
+				c.varNorm.clear();
+			}
+			for (PendingSlot& p : pending)
+				p.busy = false;
+		}
+
+		void Release()
+		{
+			readback.Release();
+			boundGpu = nullptr;
+			rbW = 0;
+			rbH = 0;
+			for (PendingSlot& p : pending)
+				p.busy = false;
+			for (CachedMap& c : cache)
+			{
+				c.valid = false;
+				c.seq = 0;
+				c.varNorm.clear();
+				c.varNorm.shrink_to_fit();
+			}
+			scratchNb.clear();
+			scratchNb.shrink_to_fit();
+		}
+
+		const CachedMap* FindCached(uint64_t seq, uint64_t resyncGen) const
+		{
+			if (seq == 0u)
+				return nullptr;
+			for (const CachedMap& c : cache)
+			{
+				if (c.valid && c.seq == seq && c.resyncGen == resyncGen && !c.varNorm.empty())
+					return &c;
+			}
+			return nullptr;
+		}
+
+		bool IsPending(uint64_t seq, uint64_t resyncGen) const
+		{
+			for (const PendingSlot& p : pending)
+			{
+				if (p.busy && p.seq == seq && p.resyncGen == resyncGen)
+					return true;
+			}
+			return false;
+		}
+
+		void StoreNormalized(uint64_t seq, uint64_t resyncGen, int gw, int gh, int bits, double blockPx, const float* nbCodesSq)
+		{
+			if (seq == 0u || gw <= 0 || gh <= 0 || nbCodesSq == nullptr)
+				return;
+			CachedMap* dst = nullptr;
+			for (CachedMap& c : cache)
+			{
+				if (c.valid && c.seq == seq)
+				{
+					dst = &c;
+					break;
+				}
+			}
+			if (dst == nullptr)
+			{
+				dst = &cache[nextCache % kCacheSlots];
+				nextCache = (nextCache + 1u) % kCacheSlots;
+			}
+			const int clampedBits = (bits >= 8 && bits <= 16) ? bits : 10;
+			const double fullCode = static_cast<double>((1u << clampedBits) - 1u);
+			const double invFullSq = 1.0 / (fullCode * fullCode);
+			const size_t n = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+			dst->varNorm.resize(n);
+			for (size_t i = 0; i < n; ++i)
+			{
+				const float raw = nbCodesSq[i];
+				const double v = (std::isfinite(raw) && raw >= 0.0f) ? (static_cast<double>(raw) * invFullSq) : 0.0;
+				dst->varNorm[i] = (std::isfinite(v) && v >= 0.0) ? static_cast<float>(v) : 0.0f;
+			}
+			dst->seq = seq;
+			dst->resyncGen = resyncGen;
+			dst->gridW = gw;
+			dst->gridH = gh;
+			dst->sourceBits = clampedBits;
+			dst->blockSrcPx = (blockPx > 0.0) ? blockPx : 16.0;
+			dst->valid = true;
+		}
+
+		void DrainReady()
+		{
+			if (!readback.Active())
+				return;
+			for (int i = 0; i < kReadbackSlots; ++i)
+			{
+				if (!pending[i].busy)
+					continue;
+				const LedDrive::ReadState st = readback.Poll(i);
+				if (st == LedDrive::ReadState::Pending)
+					continue;
+				if (st == LedDrive::ReadState::Ready)
+				{
+					const size_t n = static_cast<size_t>(pending[i].gridW) * static_cast<size_t>(pending[i].gridH);
+					if (n > 0u && readback.Width() == pending[i].gridW && readback.Height() == pending[i].gridH)
+					{
+						scratchNb.resize(n);
+						if (readback.Read(i, scratchNb.data()))
+						{
+							StoreNormalized(pending[i].seq, pending[i].resyncGen, pending[i].gridW, pending[i].gridH,
+								pending[i].sourceBits, pending[i].blockSrcPx, scratchNb.data());
+						}
+					}
+					else
+					{
+						readback.Discard(i);
+					}
+				}
+				pending[i].busy = false;
+			}
+		}
+
+		// Attempts to acquire kP10gGrainLevel (AcquireForm::Gpu) for `seq` and queue a non-blocking R32F readback.
+		// Returns true when kP10gGrainLevel GPU exists for `seq` (already cached, already queued, or newly queued).
+		bool QueueGpu(pl_log log, pl_gpu gpu, VpSkeleton::SkeletonMemo* memo, uint64_t seq, uint64_t resyncGen,
+			int defaultBits, int& outGridW, int& outGridH, int& outBits, double& outBlockPx)
+		{
+			outGridW = 0;
+			outGridH = 0;
+			outBits = defaultBits;
+			outBlockPx = 16.0;
+			if (gpu == nullptr || memo == nullptr || seq == 0u)
+				return false;
+			if (const CachedMap* hit = FindCached(seq, resyncGen))
+			{
+				outGridW = hit->gridW;
+				outGridH = hit->gridH;
+				outBits = hit->sourceBits;
+				outBlockPx = hit->blockSrcPx;
+				return true;
+			}
+
+			const VpSkeleton::AcquireResult r = memo->Acquire(
+				VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Gpu);
+			if (!r.Ok() || r.gpu.resource == nullptr)
+				return false;
+
+			const pl_tex tex = static_cast<pl_tex>(r.gpu.resource);
+			if (tex->params.w <= 0 || tex->params.h <= 0)
+				return false;
+
+			const GrainSplit::LevelGpu::P10gFacts* facts = GrainSplit::LevelGpu::FactsOf(r);
+			const int bits = (facts != nullptr && facts->sourceBits >= 8 && facts->sourceBits <= 16)
+				? facts->sourceBits : ((defaultBits >= 8 && defaultBits <= 16) ? defaultBits : 10);
+			const double blockPx = (facts != nullptr && facts->blockPx > 0) ? static_cast<double>(facts->blockPx) : 16.0;
+			const int gw = tex->params.w;
+			const int gh = tex->params.h;
+
+			outGridW = gw;
+			outGridH = gh;
+			outBits = bits;
+			outBlockPx = blockPx;
+
+			if (IsPending(seq, resyncGen))
+				return true;
+
+			if (boundGpu != gpu || rbW != gw || rbH != gh || !readback.Active())
+			{
+				for (PendingSlot& p : pending)
+					p.busy = false;
+				if (!readback.Create(log, gpu, kReadbackSlots, gw, gh, 1, LedDrive::CopyFormat::R32F))
+				{
+					boundGpu = nullptr;
+					rbW = rbH = 0;
+					return false;
+				}
+				boundGpu = gpu;
+				rbW = gw;
+				rbH = gh;
+			}
+
+			int chosen = -1;
+			for (int k = 0; k < kReadbackSlots; ++k)
+			{
+				const int idx = (nextSlot + k) % kReadbackSlots;
+				if (!pending[idx].busy)
+				{
+					chosen = idx;
+					break;
+				}
+			}
+			if (chosen < 0)
+			{
+				DrainReady();
+				for (int k = 0; k < kReadbackSlots; ++k)
+				{
+					const int idx = (nextSlot + k) % kReadbackSlots;
+					if (!pending[idx].busy)
+					{
+						chosen = idx;
+						break;
+					}
+				}
+			}
+			if (chosen < 0)
+				return true;   // GPU product exists, ring temporarily saturated; keep existing slots intact
+
+			if (!readback.Start(chosen, tex, nullptr))
+				return false;
+			(void)readback.FlushPending();
+			pending[chosen].busy = true;
+			pending[chosen].seq = seq;
+			pending[chosen].resyncGen = resyncGen;
+			pending[chosen].gridW = gw;
+			pending[chosen].gridH = gh;
+			pending[chosen].sourceBits = bits;
+			pending[chosen].blockSrcPx = blockPx;
+			nextSlot = (chosen + 1) % kReadbackSlots;
+			DrainReady();
+			return true;
+		}
+	};
+
 	namespace
 	{
 		// Acquires shared P9 smoothed camera (preferred) + P7 block data (required for P7 Dormant scout & P8 guard mask).
@@ -56,7 +328,6 @@ namespace FastObjects
 				outRec = p9Rec;
 				if (p9Rec.smoothed && p9Rec.smoothedParams.type != CameraModel::ModelType::None)
 					outRec.params = p9Rec.smoothedParams;
-				// Attach P7 per-block residuals/labels when P7 decoded the exact same pair.
 				if (haveP7 && p7Rec.pairFrom == outRec.pairFrom && p7Rec.pairTo == outRec.pairTo && p7Rec.blocks)
 					outRec.blocks = p7Rec.blocks;
 				return true;
@@ -74,8 +345,8 @@ namespace FastObjects
 			return false;
 		}
 
-		// Acquires shared P10g per-block grain variance N_b (codes^2) and normalizes to [0, 1]^2 float variance.
-		bool AcquireSharedGrainVariance(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH, int sourceBits,
+		// Acquires shared kP10gGrainLevel CPU form (when published) and normalizes N_b (codes^2) to [0, 1]^2 float variance.
+		bool AcquireSharedGrainVarianceCpu(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH, int sourceBits,
 			std::vector<float>& outVar, int& outGridW, int& outGridH)
 		{
 			outVar.clear();
@@ -109,25 +380,45 @@ namespace FastObjects
 			return true;
 		}
 
-		// Derives fade gain/offset between previous and current frames from P4 16-bit half-plane stats.
-		void DeriveP4Fade(const Vpv::Skeleton::SceneFacts& sf, bool& outFade, double& outGain, double& outOffset)
+		// Evaluates shared U7 CutFadeJudge::FadeFit over a Skeleton SceneFacts pair (16-bit P4 codes -> 8-bit U7 domain).
+		// With invertDirection=false (prev -> cur): returns gain/offset such that (Y_prev - offset) / gain ~= Y_cur.
+		// With invertDirection=true  (cur -> next): swaps A/B so (Y_next - offset) / gain ~= Y_cur.
+		VpUnit::CutFadeJudge::FadeOut SharedU7FadeFit(const Vpv::Skeleton::SceneFacts& sf, bool invertDirection = false)
 		{
-			outFade = false;
-			outGain = 1.0;
-			outOffset = 0.0;
+			VpUnit::CutFadeJudge::FadeOut out;
 			if (!sf.valid || !sf.fade || sf.prevSpread == 0u || sf.curSpread == 0u)
-				return;
-			const double gain = static_cast<double>(sf.curSpread) / static_cast<double>(sf.prevSpread);
-			if (!std::isfinite(gain) || gain <= 1e-3 || gain >= 1e3)
-				return;
-			const double prevM = static_cast<double>(sf.prevMean) / 65535.0;
-			const double curM = static_cast<double>(sf.curMean) / 65535.0;
-			const double offset = curM - gain * prevM;
-			if (!std::isfinite(offset))
-				return;
-			outFade = true;
-			outGain = gain;
-			outOffset = offset;
+				return out;
+			const double invEightBit = 1.0 / VpUnit::CutFadeJudge::kP4CodesPerEightBit;
+			const float mPrev = static_cast<float>(static_cast<double>(sf.prevMean) * invEightBit);
+			const float mCur = static_cast<float>(static_cast<double>(sf.curMean) * invEightBit);
+			const float sPrev = static_cast<float>(static_cast<double>(sf.prevSpread) * invEightBit);
+			const float sCur = static_cast<float>(static_cast<double>(sf.curSpread) * invEightBit);
+			VpUnit::CutFadeJudge::FadeIn in;
+			in.meanA = invertDirection ? mCur : mPrev;
+			in.meanB = invertDirection ? mPrev : mCur;
+			in.spreadA = invertDirection ? sCur : sPrev;
+			in.spreadB = invertDirection ? sPrev : sCur;
+			in.previousStep = in.meanB - in.meanA;
+			VpUnit::CutFadeJudge::FadeParams params;
+			params.u7FadeConfirmed = true;
+			out = VpUnit::CutFadeJudge::FadeFit(in, params);
+			if (!out.fading || !std::isfinite(out.gain) || !std::isfinite(out.offset) || !(out.gain > 0.0f))
+				return VpUnit::CutFadeJudge::FadeOut{};
+			return out;
+		}
+
+		// Maps shared U7 CutFadeJudge::FadeOut (8-bit code scale) onto ResidualInput's [0, 1] luma fade fields.
+		// CutFadeJudge::FadeFit gives Y_prev ~= gain * Y_cur + offset (in 8-bit codes), so inverting to ResidualInput's
+		// (sample_other - offset) / gain yields scale = 1 / gain and normalized offset.
+		void ApplyU7FadeToResidual(const VpUnit::CutFadeJudge::FadeOut& prevFit,
+			const VpUnit::CutFadeJudge::FadeOut& nextFit, ResidualInput& io)
+		{
+			constexpr double kInvU8Scale = 1.0 / 255.0;
+			const bool prevOk = prevFit.fading && std::isfinite(prevFit.gain) && prevFit.gain > 0.0f && std::isfinite(prevFit.offset);
+			const bool nextOk = nextFit.fading && std::isfinite(nextFit.gain) && nextFit.gain > 0.0f && std::isfinite(nextFit.offset);
+			io.SetFadeNormalization(
+				prevOk, prevOk ? static_cast<double>(prevFit.gain) : 1.0, prevOk ? static_cast<double>(prevFit.offset) * kInvU8Scale : 0.0,
+				nextOk, nextOk ? static_cast<double>(nextFit.gain) : 1.0, nextOk ? static_cast<double>(nextFit.offset) * kInvU8Scale : 0.0);
 		}
 	}
 
@@ -149,18 +440,40 @@ namespace FastObjects
 
 	bool FastObjectHostConnection::TrackSetForFrame(uint64_t frameIndex, FastObjectTrackSet& out) const
 	{
-		if (active_.load(std::memory_order_acquire) && frameIndex != 0u &&
-			asyncWorker_.TryGetResolvedTrackSet(frameIndex, out) && out.hasFrame)
+		if (!active_.load(std::memory_order_acquire) || frameIndex == 0u)
+			return false;
+		if (asyncWorker_.TryGetResolvedTrackSet(frameIndex, out) && out.hasFrame && out.frameIndex == frameIndex)
+			return true;
+		std::lock_guard<std::mutex> lock(snapshotMutex_);
+		if (hasPublishedTrackSet_ && publishedTrackSet_.hasFrame && publishedTrackSet_.frameIndex == frameIndex)
 		{
+			out = publishedTrackSet_;
 			return true;
 		}
-		return LatestTrackSet(out);
+		return false;
 	}
 
 	std::string FastObjectHostConnection::StatusShown() const
 	{
 		std::lock_guard<std::mutex> lock(statusMutex_);
 		return statusShown_;
+	}
+
+	void FastObjectHostConnection::ResetPublishedSnapshot()
+	{
+		localTrackSet_ = FastObjectTrackSet{};
+		std::lock_guard<std::mutex> lock(snapshotMutex_);
+		publishedTrackSet_ = FastObjectTrackSet{};
+		hasPublishedTrackSet_ = false;
+	}
+
+	void FastObjectHostConnection::InvalidatePendingInFlightBefore(uint64_t seq)
+	{
+		for (InFlightSubmission& s : inFlight_)
+		{
+			if (s.valid && s.frameIndex < seq)
+				s.valid = false;
+		}
 	}
 
 	void FastObjectHostConnection::WithdrawDemand()
@@ -177,7 +490,8 @@ namespace FastObjects
 
 	void FastObjectHostConnection::UpdateVramDeclaration()
 	{
-		const size_t totalBytes = gpu_.AllocatedVramBytes() + uploader_.AllocatedVramBytes();
+		const size_t p10gBytes = p10gReader_ ? p10gReader_->AllocatedBytes() : 0u;
+		const size_t totalBytes = gpu_.AllocatedVramBytes() + uploader_.AllocatedVramBytes() + p10gBytes;
 		if (totalBytes == 0u)
 		{
 			if (vramDeclared_)
@@ -244,6 +558,7 @@ namespace FastObjects
 			declaredHost_ == nullptr &&
 			!vramDeclared_ &&
 			device_ == nullptr &&
+			!p10gReader_ &&
 			!asyncWorker_.IsRunning() &&
 			!fallbacksSynced_)
 		{
@@ -252,6 +567,11 @@ namespace FastObjects
 
 		active_.store(false, std::memory_order_release);
 		asyncWorker_.Stop();
+		if (p10gReader_)
+		{
+			p10gReader_->Release();
+			p10gReader_.reset();
+		}
 		gpu_.Release();
 		uploader_.Release();
 		device_ = nullptr;
@@ -259,12 +579,8 @@ namespace FastObjects
 		WithdrawDemand();
 		ClearRuntimeBuffers();
 		ReleaseAllFallbacks(syncFallback);
+		ResetPublishedSnapshot();
 
-		{
-			std::lock_guard<std::mutex> lock(snapshotMutex_);
-			publishedTrackSet_ = FastObjectTrackSet{};
-			hasPublishedTrackSet_ = false;
-		}
 		{
 			std::lock_guard<std::mutex> lock(statusMutex_);
 			status_.clear();
@@ -327,13 +643,20 @@ namespace FastObjects
 			gpuFailureReason_.clear();
 			return true;
 		}
-		// SCO-S-3 device-recreate safe: release all COM resources before binding to a new device.
+		// SCO-S-3 device-recreate safe: release all GPU/readback resources and clear stale snapshots before binding to a new device.
 		if (device_ != nullptr && device_ != device)
 		{
+			if (p10gReader_)
+			{
+				p10gReader_->Release();
+				p10gReader_.reset();
+			}
 			gpu_.Release();
 			uploader_.Release();
 			asyncWorker_.ResetSession();
 			inFlight_.clear();
+			hasPrevPushedToWorker_ = false;
+			ResetPublishedSnapshot();
 			device_ = nullptr;
 			UpdateVramDeclaration();
 		}
@@ -388,24 +711,24 @@ namespace FastObjects
 
 		int effSrcW = srcW;
 		int effSrcH = srcH;
-		int hw = 0;
-		int hh = 0;
+		int pw = 0;
+		int ph = 0;
 		if (r.gpu.width > 0u && r.gpu.height > 0u)
 		{
-			hw = static_cast<int>(r.gpu.width);
-			hh = static_cast<int>(r.gpu.height);
-			if (effSrcW <= 0) effSrcW = hw * 2;
-			if (effSrcH <= 0) effSrcH = hh * 2;
+			pw = static_cast<int>(r.gpu.width);
+			ph = static_cast<int>(r.gpu.height);
+			if (effSrcW <= 0) effSrcW = pw * 2;
+			if (effSrcH <= 0) effSrcH = ph * 2;
 		}
 		else if (effSrcW > 0 && effSrcH > 0)
 		{
-			hw = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcW)));
-			hh = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcH)));
+			pw = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcW)));
+			ph = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcH)));
 		}
-		if (hw <= 0 || hh <= 0)
+		if (pw <= 0 || ph <= 0)
 			return nullptr;
 
-		const size_t nPix = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+		const size_t nPix = static_cast<size_t>(pw) * static_cast<size_t>(ph);
 		if (r.cpuBytes < nPix * sizeof(uint16_t))
 			return nullptr;
 
@@ -415,16 +738,16 @@ namespace FastObjects
 		frameCacheNext_ = (frameCacheNext_ + 1u) % kFrameCacheSlots;
 
 		slot.seq = seq;
-		slot.halfW = hw;
-		slot.halfH = hh;
+		slot.p1W = pw;
+		slot.p1H = ph;
 		slot.srcW = effSrcW;
 		slot.srcH = effSrcH;
-		slot.halfLuma.resize(nPix);
+		slot.p1Luma.resize(nPix);
 
 		const uint16_t* srcU16 = reinterpret_cast<const uint16_t*>(r.cpu);
 		constexpr float kInvU16 = 1.0f / 65535.0f;
 		for (size_t i = 0; i < nPix; ++i)
-			slot.halfLuma[i] = static_cast<float>(srcU16[i]) * kInvU16;
+			slot.p1Luma[i] = static_cast<float>(srcU16[i]) * kInvU16;
 		slot.valid = true;
 		return &slot;
 	}
@@ -469,13 +792,19 @@ namespace FastObjects
 			InFlightSubmission* sub = FindInFlightSlot(rb.frameIndex);
 			if (sub == nullptr)
 				continue;
+			// Monotonic guard: never deliver an older GPU readback after a newer frame (e.g. post-abstain/cut) entered Stage B.
+			if (hasPrevPushedToWorker_ && sub->frameIndex <= prevPushedToWorker_)
+			{
+				sub->valid = false;
+				continue;
+			}
 
 			ResidualInput cpuIn;
 			cpuIn.lumaPrev = sub->lumaPrev.data();
 			cpuIn.lumaCur = sub->lumaCur.data();
 			cpuIn.lumaNext = sub->lumaNext.data();
-			cpuIn.width = sub->halfW;
-			cpuIn.height = sub->halfH;
+			cpuIn.width = sub->p1W;
+			cpuIn.height = sub->p1H;
 			cpuIn.sourceScale = sub->sourceScale;
 			cpuIn.camPrevToCur = sub->camPrevToCur;
 			cpuIn.camCurToNext = sub->camCurToNext;
@@ -486,12 +815,7 @@ namespace FastObjects
 			cpuIn.sceneDiscontinuity = sub->sceneDiscontinuity;
 			cpuIn.causalTwoBack = sub->causalTwoBack;
 			cpuIn.dtFromPrevSec = sub->dtFromPrevSec;
-			cpuIn.fadePrev = sub->fadePrev;
-			cpuIn.fadeGainPrev = sub->fadeGainPrev;
-			cpuIn.fadeOffsetPrev = sub->fadeOffsetPrev;
-			cpuIn.fadeNext = sub->fadeNext;
-			cpuIn.fadeGainNext = sub->fadeGainNext;
-			cpuIn.fadeOffsetNext = sub->fadeOffsetNext;
+			ApplyU7FadeToResidual(sub->prevFadeFit, sub->nextFadeFit, cpuIn);
 			if (!sub->grainVar.empty() && sub->grainGridW > 0 && sub->grainGridH > 0)
 			{
 				cpuIn.grainVarMap = sub->grainVar.data();
@@ -525,8 +849,8 @@ namespace FastObjects
 			job.camNextUsable = sub->camNextUsable;
 			job.camSigmaPx = sub->camSigmaPx;
 			job.picture = sub->picture;
-			job.width = sub->halfW;
-			job.height = sub->halfH;
+			job.width = sub->p1W;
+			job.height = sub->p1H;
 			job.sourceScale = sub->sourceScale;
 			job.sceneDiscontinuity = sub->sceneDiscontinuity;
 			job.causalTwoBack = sub->causalTwoBack;
@@ -651,15 +975,18 @@ namespace FastObjects
 
 		active_.store(true, std::memory_order_release);
 
-		// Session reset on source resolution change or resync epoch jump.
+		// Session reset on source resolution change or resync epoch jump (clear published snapshots immediately).
 		if (f.sourceWidth > 0 && f.sourceHeight > 0 &&
 			(lastSrcW_ != 0 && (lastSrcW_ != f.sourceWidth || lastSrcH_ != f.sourceHeight)))
 		{
 			asyncWorker_.ResetSession();
 			frameCache_.clear();
 			inFlight_.clear();
+			if (p10gReader_)
+				p10gReader_->ClearCache();
 			hasPrevPushedToWorker_ = false;
 			lastObservedSeq_ = prevObservedSeq_ = prev2ObservedSeq_ = 0;
+			ResetPublishedSnapshot();
 		}
 		if (f.sourceWidth > 0 && f.sourceHeight > 0)
 		{
@@ -670,7 +997,10 @@ namespace FastObjects
 		{
 			asyncWorker_.ResetScene();
 			inFlight_.clear();
+			if (p10gReader_)
+				p10gReader_->ClearCache();
 			hasPrevPushedToWorker_ = false;
+			ResetPublishedSnapshot();
 		}
 		lastResyncGen_ = f.resyncGeneration;
 		hasResyncGen_ = true;
@@ -686,7 +1016,13 @@ namespace FastObjects
 		if (!asyncWorker_.IsRunning())
 			asyncWorker_.Start();
 
-		const bool gpuOk = EnsureGpu(f.device) && f.context != nullptr;
+		bool gpuOk = EnsureGpu(f.device);
+		if (gpuOk && f.context == nullptr)
+		{
+			// Rule 4: surface missing D3D11 immediate context visibly (never silent abstain).
+			gpuFailureReason_ = "null D3D11 immediate context";
+			gpuOk = false;
+		}
 		if (gpuOk)
 			DrainGpuReadbacks(cfg, f.context);
 
@@ -704,7 +1040,7 @@ namespace FastObjects
 			return;
 		}
 
-		// Acquire & cache current P1 half-luma frame (and optional look-ahead frame if present in memo).
+		// Acquire & cache current kP1HalfLuma frame (and optional look-ahead frame if present in memo).
 		CachedFrame* curP1 = StoreP1Frame(fm.memo.get(), f.seq, f.sourceWidth, f.sourceHeight);
 		const uint64_t nextCandidate = (f.nextSeq != 0u && f.nextSeq != f.seq)
 			? f.nextSeq
@@ -734,20 +1070,40 @@ namespace FastObjects
 		CachedFrame* thirdP1 = nullptr;
 		uint64_t thirdSeq = 0;
 		if (nextP1 != nullptr && prevP1 != nullptr && curP1 != nullptr &&
-			nextP1->halfW == curP1->halfW && nextP1->halfH == curP1->halfH &&
-			prevP1->halfW == curP1->halfW && prevP1->halfH == curP1->halfH)
+			nextP1->p1W == curP1->p1W && nextP1->p1H == curP1->p1H &&
+			prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
 		{
 			causalTwoBack = false;
 			thirdP1 = nextP1;
 			thirdSeq = nextCandidate;
 		}
 		else if (prev2P1 != nullptr && prevP1 != nullptr && curP1 != nullptr &&
-			prev2P1->halfW == curP1->halfW && prev2P1->halfH == curP1->halfH &&
-			prevP1->halfW == curP1->halfW && prevP1->halfH == curP1->halfH)
+			prev2P1->p1W == curP1->p1W && prev2P1->p1H == curP1->p1H &&
+			prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
 		{
 			causalTwoBack = true;
 			thirdP1 = prev2P1;
 			thirdSeq = prev2ObservedSeq_;
+		}
+
+		// Pre-queue kP10gGrainLevel GPU readback early (even during initial warm-up) so it is ready on subsequent frames.
+		pl_log plLogHandle = static_cast<pl_log>(f.plLog);
+		pl_gpu plGpuHandle = static_cast<pl_gpu>(f.plGpu);
+		if (plGpuHandle != nullptr)
+		{
+			if (!p10gReader_)
+				p10gReader_ = std::make_unique<P10gGpuReader>();
+			p10gReader_->DrainReady();
+			int tmpGw = 0, tmpGh = 0, tmpBits = cfg.lumaBitDepth;
+			double tmpBlockPx = 16.0;
+			(void)p10gReader_->QueueGpu(plLogHandle, plGpuHandle, fm.memo.get(), f.seq, f.resyncGeneration,
+				cfg.lumaBitDepth, tmpGw, tmpGh, tmpBits, tmpBlockPx);
+			if (nextCandidate != 0u)
+			{
+				(void)p10gReader_->QueueGpu(plLogHandle, plGpuHandle, fm.memo.get(), nextCandidate, f.resyncGeneration,
+					cfg.lumaBitDepth, tmpGw, tmpGh, tmpBits, tmpBlockPx);
+			}
+			UpdateVramDeclaration();
 		}
 
 		if (curP1 == nullptr || prevP1 == nullptr || thirdP1 == nullptr)
@@ -759,14 +1115,14 @@ namespace FastObjects
 		lastSubmittedSeq_ = f.seq;
 		hasLastSubmittedSeq_ = true;
 
-		// Acquire P4 scene facts (cut / flash / fade / active picture).
+		// Acquire P4 scene facts + shared U7 CutFadeJudge::FadeFit for backward and forward pairs.
 		Vpv::Skeleton::SceneFacts sf;
 		(void)demand->SceneFactsOf(f.host, f.seq, sf);
 		const bool sceneDiscontinuity = sf.valid && (sf.cut || sf.flash);
 
 		CameraModel::Rect picture;
-		const int srcW = curP1->srcW > 0 ? curP1->srcW : curP1->halfW * 2;
-		const int srcH = curP1->srcH > 0 ? curP1->srcH : curP1->halfH * 2;
+		const int srcW = curP1->srcW > 0 ? curP1->srcW : curP1->p1W * 2;
+		const int srcH = curP1->srcH > 0 ? curP1->srcH : curP1->p1H * 2;
 		if (sf.valid && sf.rectFound && sf.rectX1 > sf.rectX0 && sf.rectY1 > sf.rectY0)
 		{
 			picture.left = (std::max)(0, static_cast<int>(sf.rectX0 * 2u));
@@ -782,9 +1138,14 @@ namespace FastObjects
 			picture.bottom = srcH;
 		}
 
-		bool fadePrev = false;
-		double fadeGainPrev = 1.0, fadeOffsetPrev = 0.0;
-		DeriveP4Fade(sf, fadePrev, fadeGainPrev, fadeOffsetPrev);
+		const VpUnit::CutFadeJudge::FadeOut prevFadeFit = SharedU7FadeFit(sf, false);
+		VpUnit::CutFadeJudge::FadeOut nextFadeFit;
+		if (!causalTwoBack && thirdSeq != 0u)
+		{
+			Vpv::Skeleton::SceneFacts sfNext;
+			if (demand->SceneFactsOf(f.host, thirdSeq, sfNext))
+				nextFadeFit = SharedU7FadeFit(sfNext, true);
+		}
 
 		// Acquire shared camera records (P9 smoothed + P7 blocks).
 		CameraModel::CameraMotion prevCam, secondCam;
@@ -794,21 +1155,19 @@ namespace FastObjects
 		const bool haveSecondCam = AcquireSharedCameraRecord(fm.memo.get(), secondCamTo, secondCam);
 
 		ResidualInput cpuIn;
-		cpuIn.lumaPrev = prevP1->halfLuma.data();
-		cpuIn.lumaCur = curP1->halfLuma.data();
-		cpuIn.lumaNext = thirdP1->halfLuma.data();
-		cpuIn.width = curP1->halfW;
-		cpuIn.height = curP1->halfH;
-		cpuIn.sourceScale = (curP1->halfW > 0 && srcW > 0)
-			? static_cast<float>(srcW) / static_cast<float>(curP1->halfW)
+		cpuIn.lumaPrev = prevP1->p1Luma.data();
+		cpuIn.lumaCur = curP1->p1Luma.data();
+		cpuIn.lumaNext = thirdP1->p1Luma.data();
+		cpuIn.width = curP1->p1W;
+		cpuIn.height = curP1->p1H;
+		cpuIn.sourceScale = (curP1->p1W > 0 && srcW > 0)
+			? static_cast<float>(srcW) / static_cast<float>(curP1->p1W)
 			: 2.0f;
 		cpuIn.picture = picture;
 		cpuIn.sceneDiscontinuity = sceneDiscontinuity;
 		cpuIn.causalTwoBack = causalTwoBack;
 		cpuIn.dtFromPrevSec = f.dtFromPrevSec;
-		cpuIn.fadePrev = fadePrev;
-		cpuIn.fadeGainPrev = fadeGainPrev;
-		cpuIn.fadeOffsetPrev = fadeOffsetPrev;
+		ApplyU7FadeToResidual(prevFadeFit, nextFadeFit, cpuIn);
 
 		(void)ApplySharedCamera(
 			havePrevCam ? &prevCam : nullptr, prevObservedSeq_, f.seq,
@@ -824,17 +1183,53 @@ namespace FastObjects
 			cpuIn.guardBlockSrcPx = cpuIn.p7BlockSrcPx;
 		}
 
-		// Acquire shared P10g grain variance (production strictly requires shared noise; no silent MAD fallback).
+		// Acquire shared kP10gGrainLevel (CPU form if published, else production AcquireForm::Gpu via NativeCopyReadback).
+		// Production strictly requires shared P10g noise; never enables private MAD evaluation stand-in.
 		std::vector<float> grainVar;
 		int grainW = 0, grainH = 0;
-		const bool hasSharedNoise = AcquireSharedGrainVariance(
+		double grainBlockPx = 16.0;
+		bool hasSharedNoise = AcquireSharedGrainVarianceCpu(
 			fm.memo.get(), f.seq, srcW, srcH, cfg.lumaBitDepth, grainVar, grainW, grainH);
+		if (!hasSharedNoise && p10gReader_ && plGpuHandle != nullptr)
+		{
+			p10gReader_->DrainReady();
+			int gpuGw = 0, gpuGh = 0, gpuBits = cfg.lumaBitDepth;
+			double gpuBlockPx = 16.0;
+			const bool gpuP10gPublished = p10gReader_->QueueGpu(
+				plLogHandle, plGpuHandle, fm.memo.get(), f.seq, f.resyncGeneration,
+				cfg.lumaBitDepth, gpuGw, gpuGh, gpuBits, gpuBlockPx);
+			if (const P10gGpuReader::CachedMap* exact = p10gReader_->FindCached(f.seq, f.resyncGeneration))
+			{
+				grainVar = exact->varNorm;
+				grainW = exact->gridW;
+				grainH = exact->gridH;
+				grainBlockPx = exact->blockSrcPx;
+				hasSharedNoise = true;
+			}
+			else if (gpuP10gPublished && !sceneDiscontinuity && prevObservedSeq_ != 0u)
+			{
+				// Causal 1-frame non-blocking GPU readback overlap: when kP10gGrainLevel GPU IS published for f.seq
+				// and its non-blocking copy is in flight, reuse the immediately preceding same-shot/same-grid map.
+				if (const P10gGpuReader::CachedMap* prevMap = p10gReader_->FindCached(prevObservedSeq_, f.resyncGeneration))
+				{
+					if (prevMap->gridW == gpuGw && prevMap->gridH == gpuGh && prevMap->sourceBits == gpuBits)
+					{
+						grainVar = prevMap->varNorm;
+						grainW = prevMap->gridW;
+						grainH = prevMap->gridH;
+						grainBlockPx = prevMap->blockSrcPx;
+						hasSharedNoise = true;
+					}
+				}
+			}
+			UpdateVramDeclaration();
+		}
 		if (hasSharedNoise)
 		{
 			cpuIn.grainVarMap = grainVar.data();
 			cpuIn.grainGridW = grainW;
 			cpuIn.grainGridH = grainH;
-			cpuIn.grainBlockSrcPx = 16.0;
+			cpuIn.grainBlockSrcPx = grainBlockPx;
 			cpuIn.uniformGrainSigma = -1.0;
 		}
 
@@ -844,7 +1239,10 @@ namespace FastObjects
 
 		if (hardAbstain)
 		{
-			// Submit an abstain Stage B job directly (0 GPU dispatches wasted) so diagnostics & fallbacks are visible.
+			// Invalidate older pending GPU submissions before pushing frame f.seq so DrainGpuReadbacks can
+			// never submit a pre-abstain/pre-cut frame out of order after f.seq.
+			InvalidatePendingInFlightBefore(f.seq);
+
 			AsyncStageBJob job;
 			job.cfg = cfg;
 			job.frameIndex = f.seq;
@@ -923,8 +1321,8 @@ namespace FastObjects
 		slot->pairVectorsValid = f.pairVectorsValid;
 		slot->repeatOfPrevious = f.repeatOfPrevious;
 		slot->sceneDiscontinuity = sceneDiscontinuity;
-		slot->halfW = cpuIn.width;
-		slot->halfH = cpuIn.height;
+		slot->p1W = cpuIn.width;
+		slot->p1H = cpuIn.height;
 		slot->sourceScale = cpuIn.sourceScale;
 		slot->camPrevToCur = cpuIn.camPrevToCur;
 		slot->camCurToNext = cpuIn.camCurToNext;
@@ -932,21 +1330,17 @@ namespace FastObjects
 		slot->camNextUsable = cpuIn.camNextUsable;
 		slot->camSigmaPx = cpuIn.camSigmaPx;
 		slot->picture = cpuIn.picture;
-		slot->fadePrev = fadePrev;
-		slot->fadeGainPrev = fadeGainPrev;
-		slot->fadeOffsetPrev = fadeOffsetPrev;
-		slot->fadeNext = false;
-		slot->fadeGainNext = 1.0;
-		slot->fadeOffsetNext = 0.0;
+		slot->prevFadeFit = prevFadeFit;
+		slot->nextFadeFit = nextFadeFit;
 		slot->grainGridW = grainW;
 		slot->grainGridH = grainH;
-		slot->grainBlockSrcPx = 16.0;
+		slot->grainBlockSrcPx = grainBlockPx;
 		slot->guardGridW = cpuIn.guardGridW;
 		slot->guardGridH = cpuIn.guardGridH;
 		slot->guardBlockSrcPx = cpuIn.guardBlockSrcPx;
-		slot->lumaPrev = prevP1->halfLuma;
-		slot->lumaCur = curP1->halfLuma;
-		slot->lumaNext = thirdP1->halfLuma;
+		slot->lumaPrev = prevP1->p1Luma;
+		slot->lumaCur = curP1->p1Luma;
+		slot->lumaNext = thirdP1->p1Luma;
 		slot->grainVar = std::move(grainVar);
 		if (uploader_.LastGuardGrid() != nullptr && uploader_.LastGuardGridSize() > 0u)
 		{

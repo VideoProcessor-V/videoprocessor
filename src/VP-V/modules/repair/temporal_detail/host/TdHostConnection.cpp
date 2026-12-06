@@ -346,31 +346,45 @@ namespace TdV2
 		input_.focusChange = focus.focusChange;
 
 		// Wave B: Fast Objects / Sports Ball protection mask (TD-36/TD-37; covers Valid/Predicted/Uncertain/Coasting, never Clutter).
-		// Zero allocations / zero work when fastObjects is null or empty.
+		// Strictly requires exact frame match (Audit L1/L2), finite geometry, crop-origin alignment, and lazy allocation.
 		size_t fastObjProtectedCells = 0;
-		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u && input_.grid.Valid())
+		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
+			f.fastObjects->frameIndex == f.seq && input_.grid.Valid())
 		{
+			const float cropX = std::isfinite(f.cropOriginX) ? f.cropOriginX : 0.0f;
+			const float cropY = std::isfinite(f.cropOriginY) ? f.cropOriginY : 0.0f;
 			const float cellPxX = static_cast<float>(QualityPattern::kBlockGridCellEdge);
 			const float cellPxY = static_cast<float>(QualityPattern::kBlockGridCellEdge);
 			const float cellHalfDiag = 0.5f * std::hypot(cellPxX, cellPxY);
 			const uint32_t trackCount = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
 			CellMask foMask;
-			foMask.cellsW = input_.grid.cellsW;
-			foMask.cellsH = input_.grid.cellsH;
-			foMask.cells.assign(input_.grid.Cells(), uint8_t(0));
 			for (uint32_t ti = 0; ti < trackCount; ++ti)
 			{
 				const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
 				if (!FastObjects::IsProtectableTrack(trk))
 					continue;
+				if (!std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
+					!std::isfinite(trk.radiusPx) || !std::isfinite(trk.posSigmaPx))
+					continue;
+				const bool hasCap = std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f &&
+					std::isfinite(trk.disocclusionCapsule.x0) && std::isfinite(trk.disocclusionCapsule.y0) &&
+					std::isfinite(trk.disocclusionCapsule.x1) && std::isfinite(trk.disocclusionCapsule.y1);
+				if (trk.hasImpulse && (!std::isfinite(trk.impulseX) || !std::isfinite(trk.impulseY)))
+					continue;
+				if (foMask.cells.empty())
+				{
+					foMask.cellsW = input_.grid.cellsW;
+					foMask.cellsH = input_.grid.cellsH;
+					foMask.cells.assign(input_.grid.Cells(), uint8_t(0));
+				}
 				const float d = 2.0f + 3.0f * (std::max)(trk.posSigmaPx, 0.0f) + cellHalfDiag;
 				const float r = (std::max)(trk.radiusPx, 1.0f);
-				const float capR = (std::max)(trk.disocclusionCapsule.radiusPx, r);
+				const float capR = hasCap ? (std::max)(trk.disocclusionCapsule.radiusPx, r) : r;
 				float minX = trk.cx - r - d;
 				float maxX = trk.cx + r + d;
 				float minY = trk.cy - r - d;
 				float maxY = trk.cy + r + d;
-				if (trk.disocclusionCapsule.radiusPx > 0.0f)
+				if (hasCap)
 				{
 					minX = (std::min)(minX, (std::min)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) - capR - d);
 					maxX = (std::max)(maxX, (std::max)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) + capR + d);
@@ -391,19 +405,20 @@ namespace TdV2
 					minY = (std::min)(minY, static_cast<float>(trk.maskBox.top) - d);
 					maxY = (std::max)(maxY, static_cast<float>(trk.maskBox.bottom) + d);
 				}
-				const int cx0 = (std::max)(0, static_cast<int>(std::floor(minX / cellPxX)));
-				const int cy0 = (std::max)(0, static_cast<int>(std::floor(minY / cellPxY)));
-				const int cx1 = (std::min)(input_.grid.cellsW - 1, static_cast<int>(std::floor(maxX / cellPxX)));
-				const int cy1 = (std::min)(input_.grid.cellsH - 1, static_cast<int>(std::floor(maxY / cellPxY)));
+				// Translate full-frame source coordinates into delivered crop-relative TD cell grid.
+				const int cx0 = (std::max)(0, static_cast<int>(std::floor((minX - cropX) / cellPxX)));
+				const int cy0 = (std::max)(0, static_cast<int>(std::floor((minY - cropY) / cellPxY)));
+				const int cx1 = (std::min)(input_.grid.cellsW - 1, static_cast<int>(std::floor((maxX - cropX) / cellPxX)));
+				const int cy1 = (std::min)(input_.grid.cellsH - 1, static_cast<int>(std::floor((maxY - cropY) / cellPxY)));
 				for (int cy = cy0; cy <= cy1; ++cy)
 				{
-					const float py = (static_cast<float>(cy) + 0.5f) * cellPxY;
+					const float py = cropY + (static_cast<float>(cy) + 0.5f) * cellPxY;
 					for (int cx = cx0; cx <= cx1; ++cx)
 					{
 						const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(input_.grid.cellsW) + static_cast<size_t>(cx);
 						if (foMask.cells[idx] != 0u)
 							continue;
-						const float px = (static_cast<float>(cx) + 0.5f) * cellPxX;
+						const float px = cropX + (static_cast<float>(cx) + 0.5f) * cellPxX;
 						if (FastObjects::IsProtectedForTemporalDetail(*f.fastObjects, px, py, 2.0f + cellHalfDiag))
 						{
 							foMask.cells[idx] = 1u;

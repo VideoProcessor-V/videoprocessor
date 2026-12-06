@@ -3,23 +3,26 @@
 //
 // Wave B: Live Fast Objects / Sports Ball host connection for the VP-V renderer.
 // Connects FastObjectGpu (D3D11 CS 5.0 Stage A), FastObjectAsyncWorker (off-render-thread Stage B),
-// shared Skeleton products (P1 half-luma, P4 scene/fade/active-picture, P7/P9 camera, P8 labels,
-// P10g grain variance), VramUsers accounting, Ctrl+I status, and FallbackStatus registry.
+// shared Skeleton products (kP1HalfLuma, P4 scene/U7 CutFadeJudge::FadeFit/active-picture, P7/P9 camera,
+// P8 labels, kP10gGrainLevel GPU/CPU), VramUsers accounting, Ctrl+I status, and FallbackStatus registry.
 //
 // Invariants:
 //   * Strictly default OFF: when fast_objects == off or OriginalPathway == true, OnFrame returns at
 //     its first statement -> 0 B VRAM allocated, 0 GPU dispatches, 0 worker threads, 0 external demand,
 //     0 fallback/status noise (bit-identical to OFF).
-//   * SCO-S-3 device-recreate safe: Release() frees all D3D11 COM resources and joins the worker
+//   * SCO-S-3 device-recreate safe: Release() frees all D3D11/libplacebo resources and joins the worker
 //     before device destruction; device pointer changes cleanly tear down and re-initialize.
-//   * Zero private D3D11 texture creation in this file (all GPU resources live in FastObjectGpu /
-//     FastObjectGpuUploader).
-//   * Zero Windows headers in this header (forward-declared D3D11 types). C++14/17.
+//   * Audit L1/L2 exact frame match: TrackSetForFrame never borrows another frame's track set; resets
+//     clear all cached snapshots and discard stale in-flight frames.
+//   * Zero private D3D11 texture creation in this file (all GPU resources live in FastObjectGpu,
+//     FastObjectGpuUploader, and shared LedDrive::NativeCopyReadback).
+//   * Zero Windows headers in this header (forward-declared D3D11 / opaque libplacebo types). C++14/17.
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectResidualRef.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectTracker.h>
@@ -63,9 +66,11 @@ namespace FastObjects
 			double dtFromPrevSec = 0.0;           // measured inter-frame duration (s; <= 0 = unknown)
 			uint64_t resyncGeneration = 0;        // U10 / MotionValidity epoch
 			bool pairVectorsValid = true;         // U10 per-pair vectors-valid state
-			bool repeatOfPrevious = false;        // cadence repeat / pulldown duplicate
+			bool repeatOfPrevious = false;        // genuine cadence repeat / pulldown duplicate
 			ID3D11Device* device = nullptr;       // renderer D3D11 device (non-owning)
 			ID3D11DeviceContext* context = nullptr; // renderer D3D11 immediate context (non-owning)
+			void* plLog = nullptr;                // optional pl_log for shared NativeCopyReadback (kP10gGrainLevel GPU)
+			void* plGpu = nullptr;                // optional pl_gpu for shared NativeCopyReadback (kP10gGrainLevel GPU)
 			Vpv::Skeleton::IExternalDemand* demand = nullptr; // null = Vpv::Skeleton::Demand()
 			FallbackSync syncFallback;            // optional FallbackStatus sink
 		};
@@ -90,31 +95,33 @@ namespace FastObjects
 			const FallbackSync& syncFallback = nullptr);
 
 		// Full teardown (OnGpuReleased / VP-V -> Original / fast_objects -> off / destructor).
-		// Stops worker thread, releases all D3D11 resources (0 B VRAM), withdraws VramUsers and
+		// Stops worker thread, releases all GPU/readback resources (0 B VRAM), withdraws VramUsers and
 		// Skeleton external demand, clears published track set/status, and releases fallbacks.
 		void Release(const FallbackSync& syncFallback = nullptr);
 
 		bool Active() const { return active_.load(std::memory_order_acquire); }
 		size_t AllocatedVramBytes() const { return declaredVramBytes_; }
 
-		// Thread-safe copy of the latest published FastObjectTrackSet (returns false while off / empty).
+		// Thread-safe copy of the latest published FastObjectTrackSet (diagnostics only; returns false while off / empty).
 		bool LatestTrackSet(FastObjectTrackSet& out) const;
-		// Thread-safe copy of the frame-matched (or latest) FastObjectTrackSet (returns false while off / empty).
+		// Thread-safe copy of the EXACT frame-matched FastObjectTrackSet (Audit L1/L2: never borrows another frame).
 		bool TrackSetForFrame(uint64_t frameIndex, FastObjectTrackSet& out) const;
 
 		// Thread-safe Ctrl+I status line ("" while off, on Original pathway, or after Release).
 		std::string StatusShown() const;
 
 	private:
+		struct P10gGpuReader;
+
 		struct CachedFrame
 		{
 			uint64_t seq = 0;
-			int halfW = 0;
-			int halfH = 0;
+			int p1W = 0;
+			int p1H = 0;
 			int srcW = 0;
 			int srcH = 0;
 			bool valid = false;
-			std::vector<float> halfLuma;
+			std::vector<float> p1Luma;
 		};
 
 		struct InFlightSubmission
@@ -129,8 +136,8 @@ namespace FastObjects
 			bool pairVectorsValid = true;
 			bool repeatOfPrevious = false;
 			bool sceneDiscontinuity = false;
-			int halfW = 0;
-			int halfH = 0;
+			int p1W = 0;
+			int p1H = 0;
 			float sourceScale = 2.0f;
 			CameraModel::Params camPrevToCur;
 			CameraModel::Params camCurToNext;
@@ -138,12 +145,8 @@ namespace FastObjects
 			bool camNextUsable = false;
 			double camSigmaPx = 0.0;
 			CameraModel::Rect picture;
-			bool fadePrev = false;
-			double fadeGainPrev = 1.0;
-			double fadeOffsetPrev = 0.0;
-			bool fadeNext = false;
-			double fadeGainNext = 1.0;
-			double fadeOffsetNext = 0.0;
+			VpUnit::CutFadeJudge::FadeOut prevFadeFit;
+			VpUnit::CutFadeJudge::FadeOut nextFadeFit;
 			int grainGridW = 0;
 			int grainGridH = 0;
 			double grainBlockSrcPx = 16.0;
@@ -171,6 +174,8 @@ namespace FastObjects
 		bool EnsureGpu(ID3D11Device* device);
 		void UpdateVramDeclaration();
 		void DrainGpuReadbacks(const Config& cfg, ID3D11DeviceContext* context);
+		void InvalidatePendingInFlightBefore(uint64_t seq);
+		void ResetPublishedSnapshot();
 		CachedFrame* FindCachedFrame(uint64_t seq);
 		CachedFrame* StoreP1Frame(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH);
 		InFlightSubmission* AllocInFlightSlot(uint64_t frameIndex);
@@ -195,6 +200,7 @@ namespace FastObjects
 		FastObjectAsyncWorker asyncWorker_;
 		std::unique_ptr<ResidualWorkspace> extractWs_;
 		std::unique_ptr<GpuReadbackResult> readbackBuf_;
+		std::unique_ptr<P10gGpuReader> p10gReader_;
 
 		std::vector<CachedFrame> frameCache_;
 		size_t frameCacheNext_ = 0;

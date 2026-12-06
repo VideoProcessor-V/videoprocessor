@@ -62,8 +62,10 @@ if (q.x < size.x && q.y < size.y) {
                 vec4 bgB = b0;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
-                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625)
-                    bgB = bilerp_b((lp + (1.0 - phase) * vh) / plane_scale);
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
+                    vec4 camB = bilerp_b((lp + (1.0 - phase) * vh) / plane_scale);
+                    bgB = (cam_weight < 1.0) ? mix(b0, camB, cam_weight) : camB;
+                }
 #endif
                 outv = bgB;
                 foHandled = true;
@@ -71,8 +73,10 @@ if (q.x < size.x && q.y < size.y) {
                 vec4 bgA = a0;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
-                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625)
-                    bgA = bilerp_a((lp - phase * vh) / plane_scale);
+                if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
+                    vec4 camA = bilerp_a((lp - phase * vh) / plane_scale);
+                    bgA = (cam_weight < 1.0) ? mix(a0, camA, cam_weight) : camA;
+                }
 #endif
                 outv = bgA;
                 foHandled = true;
@@ -481,6 +485,10 @@ if (inside) {
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
                     pb = (lp + (1.0 - phase) * vh) / plane_scale;
                     movedB = true;
+                    if (cam_weight < 1.0) {
+                        bgFallback = b0;
+                        uncoveredCamBlend = true;
+                    }
                 }
 #endif
                 if (movedB) {
@@ -501,6 +509,10 @@ if (inside) {
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
                     pa = (lp - phase * vh) / plane_scale;
                     movedA = true;
+                    if (cam_weight < 1.0) {
+                        bgFallback = a0;
+                        uncoveredCamBlend = true;
+                    }
                 }
 #endif
                 if (movedA) {
@@ -1292,6 +1304,28 @@ if (q.x < size.x && q.y < size.y)
 				homographyFinite = false;
 		use.hasHomography = homographyFinite;
 		use.cameraWeight = clampedCamWeight;
+		// Sanitize caller-supplied fast-object regions against NaN/Inf/negative radii (direct callers & tests).
+		{
+			const int rawFo = (use.fastObjectCount > 0)
+				? (std::min)(use.fastObjectCount, Motion::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound
+			int validFo = 0;
+			for (int i = 0; i < rawFo; ++i)
+			{
+				const Motion::FastObjectRegion& r = use.fastObjects[i];
+				if (!std::isfinite(r.posX) || !std::isfinite(r.posY) || !std::isfinite(r.radiusPx) ||
+					!std::isfinite(r.toPrevX) || !std::isfinite(r.toPrevY) ||
+					!std::isfinite(r.toNextX) || !std::isfinite(r.toNextY) ||
+					!std::isfinite(r.p0X) || !std::isfinite(r.p0Y) ||
+					!std::isfinite(r.p1X) || !std::isfinite(r.p1Y) ||
+					!std::isfinite(r.capRadiusPx) || r.radiusPx < 0.0f || r.capRadiusPx < 0.0f ||
+					!(r.radiusPx > 0.0f || r.capRadiusPx > 0.0f))
+					continue;
+				if (validFo != i)
+					use.fastObjects[validFo] = r;
+				++validFo;
+			}
+			use.fastObjectCount = validFo;
+		}
 		if (!use.field || !use.frameTrust)
 		{
 			// No valid vectors: every position untrusted (the fallback), not a cut.
