@@ -16,13 +16,16 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $python = (Get-Command python -ErrorAction Stop).Source
-$tests = (& $python -I (Join-Path $PSScriptRoot 'gen_test_filters.py') --expected-red).Trim()
-if ($LASTEXITCODE -ne 0 -or -not $tests) { throw "gen_test_filters.py --expected-red selected no tests" }
+$rawTests = & $python -I (Join-Path $PSScriptRoot 'gen_test_filters.py') --expected-red
+$genExit = $LASTEXITCODE
+$tests = if ($rawTests) { ($rawTests -join "`n").Trim() } else { '' }
+if ($genExit -ne 0 -or -not $tests) { throw "gen_test_filters.py --expected-red selected no tests" }
 if (-not (Test-Path -LiteralPath $Dll)) { throw "test DLL not found: $Dll" }
 . (Join-Path $PSScriptRoot 'lib\VpTestPlatform.ps1')
 $vstestExe = Get-VpWritableVstest -StageDir (Join-Path $env:TEMP 'vpv-writable-testplatform')
 if (Test-Path -LiteralPath $TrxPath) { Remove-Item -LiteralPath $TrxPath -Force }
 $trxDir = Split-Path -Parent $TrxPath
+if (-not $trxDir) { $trxDir = (Get-Location).Path }
 $trxName = Split-Path -Leaf $TrxPath
 # vstest exits non-zero and writes "Test Run Failed." to stderr because the tests fail by design; lower
 # ErrorActionPreference to Continue and stringify stderr so callers using 2>&1 never abort with NativeCommandError.
