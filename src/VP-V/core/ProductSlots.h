@@ -684,6 +684,15 @@ public:
             out = ProductFrameResult();
             out.id = n.id;
             out.seq = seq;
+            if (n.backend == Backend::RenderOnly && n.laneVisible) {
+                // Zero-copy externally-owned views (e.g. kP13SourceRing, kRebasedPlanes) carry no SlotSet buffer
+                // and are never sealed or live-filled in SlotTable.
+                out.seal.outcome = SealOutcome::Unavailable;
+                out.seal.reason = SealReason::InRenderOnly;
+                out.final = SealOutcome::Unavailable;
+                out.finalReason = SealReason::InRenderOnly;
+                continue;
+            }
             if (n.sealLag > 0) {
                 // B3 X1: a lagged-seal product. On time (and not a deterministic run): its Published result accepted now is AHEAD.
                 // Anything else is PENDING: absent for every reader at N (on-time-or-absent), finalised by ResolveLagged at N + sealLag.
@@ -841,6 +850,14 @@ private:
             const bool haveSeq = InputSeq(in, seq, &aseq);
             const bool sealedLead = in.lead > 0 && n.sealLag >= in.lead;   // B3 X1
             r.seq = haveSeq ? aseq : 0;
+            // Zero-copy externally-owned RenderOnly views (e.g. kP13SourceRing, kRebasedPlanes) carry no SlotSet buffer
+            // and are never sealed in SlotTable (read via SkeletonMemo / tap ring rather than SlotSet slots).
+            const Node* srcNode = NodeOf(in.product);
+            if (srcNode && srcNode->backend == Backend::RenderOnly && srcNode->laneVisible) {
+                if (!haveSeq)
+                    missing |= 1u << k;
+                continue;
+            }
             bool ok = src != nullptr && haveSeq;
             VpAncestry::SlotView v;
             if (ok) {

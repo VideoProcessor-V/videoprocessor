@@ -1183,6 +1183,27 @@ bool SlotTable::LaneAncestors(ProductId id, uint64_t seq, Header& hdr, LaneInput
         int live = -1;
         uint64_t aseq = 0;
         const bool haveSeq = InputSeq(in, seq, &aseq);
+        // Zero-copy externally-owned RenderOnly views (e.g. kP13SourceRing, kRebasedPlanes) carry no SlotSet buffer
+        // and are never sealed in SlotTable (read via SkeletonMemo / tap ring rather than SlotSet pins).
+        const Node* srcNode = NodeOf(in.product);
+        if (srcNode && srcNode->backend == Backend::RenderOnly && srcNode->laneVisible) {
+            if (!haveSeq) {
+                pins.Unpin();
+                hdr.ancestorCount = 0;
+                hdr.chainReduced = false;
+                return false;
+            }
+            AncestorRef viewRef;
+            viewRef.productId = in.product;
+            viewRef.seq = aseq;
+            pins.sets[pins.count] = nullptr;   // positional: no pin, nothing to unpin
+            pins.seqs[pins.count] = viewRef.seq;
+            pins.liveIndex[pins.count] = -1;
+            ++pins.count;
+            hdr.ancestors[k] = viewRef;
+            hdr.ancestorCount = uint8_t(k + 1);
+            continue;
+        }
         // Ordered chain: the self input at lag >= 1 is optional. Absent (chain start, a predecessor that never
         // published, a skipped range) it is NOT waited for (our own lane finished frame seq-1 before this job
         // began: it will never appear): the job carries forward in its declared reduced form.
@@ -1266,6 +1287,8 @@ bool SlotTable::SealedStamp(uint64_t seq, VpIndicator::Stamp* out) const
 void SlotTable::ReleaseAfter(uint64_t seq, uint64_t releaseValue)
 {
     for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (nodes_[i].backend == Backend::RenderOnly && nodes_[i].laneVisible)
+            continue;
         // B3 X1: with a lagged-seal product every release runs maxSealLag frames later (a frame and its ancestors stay until its
         // final seal; Graph::maxSealLag sized the rings for it). 0 = today.
         const uint64_t h = uint64_t(nodes_[i].history) + maxSealLag_;
@@ -1286,6 +1309,8 @@ void SlotTable::MarkLeadAccepted(const InputRef& in, uint64_t seq)
 {
     const int j = IndexOfNode(in.product);
     if (j < 0)
+        return;
+    if (nodes_[size_t(j)].backend == Backend::RenderOnly && nodes_[size_t(j)].laneVisible)
         return;
     const uint64_t a = seq + in.lead;
     leadMark_[size_t(j)][size_t(sets_[size_t(j)]->SlotOf(a))] = a + 1u;
@@ -1340,6 +1365,30 @@ SealReason SlotTable::Check(const Node& n, uint64_t seq, const VpIndicator::Stam
         uint64_t aseq = 0;
         if (!InputSeq(in, seq, &aseq) || ref.productId != in.product || ref.seq != aseq)
             return SealReason::AncestryIncomplete;
+        // Zero-copy externally-owned RenderOnly views (e.g. kP13SourceRing, kRebasedPlanes) are never sealed in SlotTable.
+        const Node* srcNode = NodeOf(in.product);
+        if (srcNode && srcNode->backend == Backend::RenderOnly && srcNode->laneVisible) {
+            if (ref.cgen != 0 || ref.slotIndex != 0)
+                return SealReason::AncestryIncomplete;
+            if (in.lead > 0) {
+                if (!stampOf_)
+                    return SealReason::AncestryIncomplete;
+                const VpIndicator::Stamp want = stampOf_(ref.seq);
+                if (want.ancient)
+                    return SealReason::AncientStamp;
+            }
+            if (in.lag > 0 && n.spanMask != 0) {
+                VpIndicator::Stamp past;
+                if (!SealedStamp(ref.seq, &past)) {
+                    if (SlotSet* srcSet = Find(ref.productId))
+                        srcSet->MutableCounters().spanUnknown.fetch_add(1, std::memory_order_relaxed);
+                    return SealReason::AncestorGone;
+                }
+                if (!VpIndicator::SameFor(past, stampN, n.spanMask))
+                    return SealReason::SpanBroken;
+            }
+            continue;
+        }
         SlotSet* src = Find(ref.productId);
         if (!src || ref.slotIndex != src->SlotOf(ref.seq))
             return SealReason::AncestryIncomplete;

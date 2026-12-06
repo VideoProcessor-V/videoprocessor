@@ -1223,6 +1223,7 @@ inline void AppendRebasedPlanesProduct(std::vector<ProductDecl>& decls)
                          Bit(kFull) | Bit(kContinuity) | Bit(kRebaseH) | Bit(kRebaseV), Bit(kSettingsRebase));
     p.sourceFrame = true;
     p.size.fixedBytes = 0;
+    p.laneVisible = true;   // 0-byte externally-owned view (like P13): never demotes P10/P11 lane readers or inflates live-pool spares
     PadReservedUntil(decls, kRebasedPlanes);
     decls.push_back(p);
 }

@@ -1255,7 +1255,10 @@ void AnalysisLane::OnFrameRetired(uint64_t seq, uint64_t releaseFenceValue)
     // frame and its ancestors stay until the final seal at N + K (the rings were sized + K). K = 0: today.
     const uint64_t K = st->graph.maxSealLag;
     for (size_t i = 0; i < st->table->Count(); ++i) {
-        const uint64_t h = uint64_t(st->table->NodeAt(i).history) + K;
+        const Node& nd = st->table->NodeAt(i);
+        if (nd.backend == Backend::RenderOnly && nd.laneVisible)
+            continue;
+        const uint64_t h = uint64_t(nd.history) + K;
         // A frame that left its history before this graph's first frame was never in this table.
         if (seq >= h && seq - h >= st->firstSeq)
             st->table->At(i).ReleaseThrough(seq - h, releaseFenceValue);
@@ -1274,13 +1277,20 @@ void AnalysisLane::OnFrameDropped(uint64_t seq)
         return;
     // Discard before ReleaseThrough so an h == 0, K == 0 head-of-frontier drop marks exact.discardedSeq
     // before ReleaseThrough(seq, lastReleaseFence) inspects SlotOf(seq) (FIX3-D2).
-    for (size_t i = 0; i < st->table->Count(); ++i)
+    for (size_t i = 0; i < st->table->Count(); ++i) {
+        const Node& nd = st->table->NodeAt(i);
+        if (nd.backend == Backend::RenderOnly && nd.laneVisible)
+            continue;
         st->table->At(i).Discard(seq);
+    }
     if (seq == st->nextExpectedRetire) {
         st->nextExpectedRetire = seq + 1u;
         const uint64_t K = st->graph.maxSealLag;
         for (size_t i = 0; i < st->table->Count(); ++i) {
-            const uint64_t h = uint64_t(st->table->NodeAt(i).history) + K;
+            const Node& nd = st->table->NodeAt(i);
+            if (nd.backend == Backend::RenderOnly && nd.laneVisible)
+                continue;
+            const uint64_t h = uint64_t(nd.history) + K;
             if (seq >= h && seq - h >= st->firstSeq)
                 st->table->At(i).ReleaseThrough(seq - h, st->lastReleaseFence);
         }
@@ -1658,6 +1668,13 @@ bool AnalysisLane::CanCarryCpuNode(const Graph& oldG, const Graph& newG, Product
             || cn->inputs[i].lag != nn->inputs[i].lag
             || cn->inputs[i].lead != 0 || nn->inputs[i].lead != 0)
             return false;
+        const Node* cIn = oldG.Find(cn->inputs[i].product);
+        const Node* nIn = newG.Find(nn->inputs[i].product);
+        if (cIn && cIn->backend == Backend::RenderOnly && cIn->laneVisible) {
+            if (!nIn || nIn->backend != Backend::RenderOnly || !nIn->laneVisible || cIn->reads != nIn->reads)
+                return false;
+            continue;
+        }
         if (!CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u))
             return false;
     }
@@ -1803,6 +1820,12 @@ bool AnalysisLane::CanCarryGpuNode(const Graph& oldG, const Graph& newG, Product
         const Node* cIn = oldG.Find(cn->inputs[i].product);
         if (cIn == nullptr)
             return false;
+        if (cIn->backend == Backend::RenderOnly && cIn->laneVisible) {
+            const Node* nIn = newG.Find(nn->inputs[i].product);
+            if (!nIn || nIn->backend != Backend::RenderOnly || !nIn->laneVisible || cIn->reads != nIn->reads)
+                return false;
+            continue;
+        }
         const bool inOk = cIn->backend == Backend::Cpu
             ? CanCarryCpuNode(oldG, newG, cn->inputs[i].product, depth + 1u)
             : CanCarryGpuNode(oldG, newG, cn->inputs[i].product, depth + 1u);
