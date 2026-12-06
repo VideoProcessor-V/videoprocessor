@@ -240,6 +240,26 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		// PROD-9.4 (C20): Late carry declares NO separate governor user (avoids colliding with kUserTemporalDetail).
 		// Pass EstimatedPersistentVramBytes(w, h, cellPx) as `lateCarryBytes` to TdV2GpuEngine::MakeVramUser*.
 
+		void ForgetGpuHandles()
+		{
+			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			hasPrev_ = false;
+			prevW_ = 0;
+			prevH_ = 0;
+			lateStreak_ = 0;
+			expired_ = false;
+			curSlot_ = 0;
+			for (int i = 0; i < 2; ++i)
+			{
+				deltaTex_[i] = nullptr;
+				cleanTex_[i] = nullptr;
+				validTex_[i] = nullptr;
+			}
+			motVecTex_ = nullptr;
+			motMetaTex_ = nullptr;
+			ownerGpu_ = nullptr;
+		}
+
 		void Reset(pl_gpu gpu = nullptr)
 		{
 			hasPrev_ = false;
@@ -251,7 +271,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			hasPresentedSeq_ = false;
 			lastPresentedSeq_ = 0;
 			pl_gpu effGpu = (gpu != nullptr) ? gpu : ownerGpu_;
-			if (effGpu != nullptr)
+			const bool canDestroy = (effGpu != nullptr) && (ownerGpu_ == nullptr || effGpu == ownerGpu_);
+			if (canDestroy)
 			{
 				for (pl_tex* t : {
 					&deltaTex_[0], &deltaTex_[1], &cleanTex_[0], &cleanTex_[1],
@@ -335,6 +356,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		{
 			if (!gpu || !dispatch || !curDeltaTex || !curCleanTex)
 				return false;
+			if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+				ForgetGpuHandles();
 			const int w = curCleanTex->params.w;
 			const int h = curCleanTex->params.h;
 			if (w <= 0 || h <= 0 || curDeltaTex->params.w != w || curDeltaTex->params.h != h)
@@ -440,6 +463,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				++lateStreak_;
 				return makeExpired("invalid args or stepTotalVar");
 			}
+			if (ownerGpu_ != nullptr && ownerGpu_ != gpu)
+				ForgetGpuHandles();
 
 			const int w = in.curCleanTex->params.w;
 			const int h = in.curCleanTex->params.h;

@@ -346,6 +346,7 @@ namespace EntranceSegment
 		uint64_t entranceGeneration = 1;
 		unsigned long long entranceRuns = 0, entranceReuses = 0;
 		EntranceStages::Ring<OwnedEntrance, 3> entranceRing;
+		pl_gpu entranceRingOwnerGpu = nullptr;
 		unsigned long long entranceOnceA = 0, entranceOnceB = 0, entranceOnceReused = 0, entranceOncePictures = 0,
 			entranceOnceFallbacks = 0, entranceOnceFallbackFrames = 0;
 		std::string entranceOnceNote;   // the fallback shown under "Fallbacks engaged" (empty: none)

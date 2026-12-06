@@ -4315,7 +4315,7 @@ float spatialDetailRms = fInfo.z;
 bool isFace = (fInfo.w > 0.5);
 
 bool cellNonFinite = ((fFlags & (32 | 128)) != 0);
-bool cellOverlay = false;
+bool cellOverlay = (K > 0);
 bool cellStepScaleBad = false;
 bool cellSingular = false;
 bool cellSingleRefA2 = false;
@@ -4324,9 +4324,14 @@ for (int k = 0; k < K; ++k)
 {
     float mgZ = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0).z;
     if (mgZ > 0.5)
+    {
         cellNonFinite = true;
-    else if (mgZ < -0.5)
-        cellOverlay = true;
+        cellOverlay = false;
+    }
+    else if (!(mgZ < -0.5))
+    {
+        cellOverlay = false;
+    }
 }
 
 vec4 priorTexel = texelFetch(cell_prior, cell, 0);

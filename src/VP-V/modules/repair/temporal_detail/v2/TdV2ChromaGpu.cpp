@@ -1026,6 +1026,10 @@ if (!validRect || (baseX + 15 < cax0) || (baseX >= cax1) || (baseY + 15 < cay0) 
 
 int tileDim = 16 + 2 * TD_RAD_FINE;
 int tileN = tileDim * tileDim;
+int pedX = validRect ? clamp(baseX, xMin, xMax) : clamp(baseX, 0, TD_CH_W - 1);
+int pedY = validRect ? clamp(baseY, yMin, yMax) : clamp(baseY, 0, TD_CH_H - 1);
+vec2 cR = texelFetch(src_uv, ivec2(pedX, pedY), 0).xy;
+cR = vec2(td_is_bad(cR.x) ? 0.0 : cR.x, td_is_bad(cR.y) ? 0.0 : cR.y);
 for (int idx = tid; idx < tileN; idx += 256)
 {
     int ty = idx / tileDim;
@@ -1035,7 +1039,8 @@ for (int idx = tid; idx < tileN; idx += 256)
     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_CH_W - 1);
     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_CH_H - 1);
     vec2 sv = texelFetch(src_uv, ivec2(sx, sy), 0).xy;
-    td_ch_fd0[ty][tx] = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
+    vec2 cleanSv = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
+    td_ch_fd0[ty][tx] = cleanSv - cR;
 }
 memoryBarrierShared();
 barrier();
@@ -1057,7 +1062,7 @@ if (lx < 8 && ly < 8)
             vec2 s10 = td_ch_fd0[by][bx + 1];
             vec2 s01 = td_ch_fd0[by + 1][bx];
             vec2 s11 = td_ch_fd0[by + 1][bx + 1];
-            vec2 avg = (s00 + s10 + s01 + s11) / 4.0;
+            vec2 avg = cR + (s00 + s10 + s01 + s11) / 4.0;
             imageStore(half_area_out, hp, vec4(td_ch_pack_l(avg), 0.0, 0.0));
         }
     }
@@ -1069,10 +1074,11 @@ for (int idx = tid; idx < hN; idx += 256)
     int ty = idx / 16;
     int tx = idx % 16;
     int c = tx + TD_RAD_FINE;
-    vec2 acc = vec2(0.0);
-    for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-        acc += TD_TAP_FINE[k + TD_RAD_FINE] * td_ch_fd0[ty][c + k];
-    td_ch_fd1[ty][tx] = acc;
+    vec2 cVal = td_ch_fd0[ty][c];
+    vec2 dFineH = vec2(0.0);
+    for (int k = 1; k <= TD_RAD_FINE; ++k)
+        dFineH += TD_TAP_FINE[TD_RAD_FINE + k] * ((td_ch_fd0[ty][c - k] - cVal) + (td_ch_fd0[ty][c + k] - cVal));
+    td_ch_fd1[ty][tx] = cVal + dFineH;
 }
 memoryBarrierShared();
 barrier();
@@ -1087,12 +1093,14 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 }
 
 int cyCenter = ly + TD_RAD_FINE;
-vec2 gFine = vec2(0.0);
-for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-    gFine += TD_TAP_FINE[k + TD_RAD_FINE] * td_ch_fd1[cyCenter + k][lx];
+vec2 cV = td_ch_fd1[cyCenter][lx];
+vec2 dFineV = vec2(0.0);
+for (int k = 1; k <= TD_RAD_FINE; ++k)
+    dFineV += TD_TAP_FINE[TD_RAD_FINE + k] * ((td_ch_fd1[cyCenter - k][lx] - cV) + (td_ch_fd1[cyCenter + k][lx] - cV));
 
-vec2 srcVal = td_ch_fd0[cyCenter][lx + TD_RAD_FINE];
-vec2 bH = srcVal - gFine;
+vec2 srcRel = td_ch_fd0[cyCenter][lx + TD_RAD_FINE];
+vec2 bH = (srcRel - cV) - dFineV;
+vec2 gFine = cR + cV + dFineV;
 imageStore(bands_mh, p, td_ch_pack_mh(vec4(gFine.x, gFine.y, bH.x, bH.y)));
 )GLSL";
 
@@ -1149,10 +1157,11 @@ for (int idx = tid; idx < hN; idx += 256)
     int ty = idx / 16;
     int tx = idx % 16;
     int c = tx + TD_RAD_CH_HBASE;
-    vec2 accBase = vec2(0.0);
-    for (int k = -TD_RAD_CH_HBASE; k <= TD_RAD_CH_HBASE; ++k)
-        accBase += TD_TAP_CH_HBASE[k + TD_RAD_CH_HBASE] * td_ch_hl0[ty][c + k];
-    td_ch_hl1[ty][tx] = accBase;
+    vec2 cVal = td_ch_hl0[ty][c];
+    vec2 dBaseH = vec2(0.0);
+    for (int k = 1; k <= TD_RAD_CH_HBASE; ++k)
+        dBaseH += TD_TAP_CH_HBASE[TD_RAD_CH_HBASE + k] * ((td_ch_hl0[ty][c - k] - cVal) + (td_ch_hl0[ty][c + k] - cVal));
+    td_ch_hl1[ty][tx] = cVal + dBaseH;
 }
 memoryBarrierShared();
 barrier();
@@ -1167,9 +1176,11 @@ if (!validHalf || hp.x < chax0 || hp.x >= chax1 || hp.y < chay0 || hp.y >= chay1
 }
 
 int cyCenter = ly + TD_RAD_CH_HBASE;
-vec2 gBase = vec2(0.0);
-for (int k = -TD_RAD_CH_HBASE; k <= TD_RAD_CH_HBASE; ++k)
-    gBase += TD_TAP_CH_HBASE[k + TD_RAD_CH_HBASE] * td_ch_hl1[cyCenter + k][lx];
+vec2 cV = td_ch_hl1[cyCenter][lx];
+vec2 dBaseV = vec2(0.0);
+for (int k = 1; k <= TD_RAD_CH_HBASE; ++k)
+    dBaseV += TD_TAP_CH_HBASE[TD_RAD_CH_HBASE + k] * ((td_ch_hl1[cyCenter - k][lx] - cV) + (td_ch_hl1[cyCenter + k][lx] - cV));
+vec2 gBase = cV + dBaseV;
 
 imageStore(bands_l, hp, vec4(td_ch_pack_l(gBase), 0.0, 0.0));
 )GLSL";
@@ -1718,7 +1729,7 @@ if (tid == 0)
     }
 
     bool cellNonFinC2a = (totBadMask != 0u);
-    bool cellOverlayC2a = false;
+    bool cellOverlayC2a = (K > 0);
     {
         vec4 priorTNf = texelFetch(cell_prior, cell, 0);
         if (td_is_bad(priorTNf.x) || priorTNf.x < 0.0)
@@ -1731,9 +1742,14 @@ if (tid == 0)
         {
             float mgZ = texelFetch(motion_gate, ivec2(kkNf * TD_CW + cell.x, cell.y), 0).z;
             if (mgZ > 0.5)
+            {
                 cellNonFinC2a = true;
-            else if (mgZ < -0.5)
-                cellOverlayC2a = true;
+                cellOverlayC2a = false;
+            }
+            else if (!(mgZ < -0.5))
+            {
+                cellOverlayC2a = false;
+            }
         }
     }
     td_c2a_meta[0] = totCurM.x * invN;
@@ -3834,6 +3850,12 @@ for (int sy = 0; sy < subY; ++sy)
         int baseY = cellStartY + sy * 8;
         ivec2 p = ivec2(baseX + lx, baseY + ly);
 
+        int pedX = validRect ? clamp(baseX, xMin, xMax) : clamp(baseX, 0, TD_CH_W - 1);
+        int pedY = validRect ? clamp(baseY, yMin, yMax) : clamp(baseY, 0, TD_CH_H - 1);
+        vec2 cR = texelFetch(rec_uv, ivec2(pedX, pedY), 0).xy;
+        if (td_is_bad(cR.x)) cR.x = 0.0;
+        if (td_is_bad(cR.y)) cR.y = 0.0;
+
         for (int idx = tid; idx < tileN; idx += 64)
         {
             int ty = idx / tileDim;
@@ -3853,8 +3875,8 @@ for (int sy = 0; sy < subY; ++sy)
             if (td_is_bad(dv.x)) dv.x = 0.0;
             if (td_is_bad(dv.y)) dv.y = 0.0;
             vec2 og = rv - cv;
-            td_cg_r[idx] = rv;
-            td_cg_d[idx] = (cv + dv) + og;
+            td_cg_r[idx] = rv - cR;
+            td_cg_d[idx] = dv;
 #if !TD_SAME_CLEAN_REC
             td_cg_g[idx] = og;
 #endif
@@ -3872,7 +3894,8 @@ for (int sy = 0; sy < subY; ++sy)
             int tx = idx - ty * 8;
             int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
             float w0 = TD_TAP_FINE[TD_RAD_FINE];
-            vec2 ar = w0 * td_cg_r[rowBase];
+            vec2 r0 = td_cg_r[rowBase];
+            vec2 dar = vec2(0.0);
             vec2 ad = w0 * td_cg_d[rowBase];
 #if !TD_SAME_CLEAN_REC
             vec2 ag = w0 * td_cg_g[rowBase];
@@ -3880,14 +3903,14 @@ for (int sy = 0; sy < subY; ++sy)
             for (int k = 1; k <= TD_RAD_FINE; ++k)
             {
                 float w = TD_TAP_FINE[TD_RAD_FINE + k];
-                ar += w * (td_cg_r[rowBase - k] + td_cg_r[rowBase + k]);
+                dar += w * ((td_cg_r[rowBase - k] - r0) + (td_cg_r[rowBase + k] - r0));
                 ad += w * (td_cg_d[rowBase - k] + td_cg_d[rowBase + k]);
 #if !TD_SAME_CLEAN_REC
                 ag += w * (td_cg_g[rowBase - k] + td_cg_g[rowBase + k]);
 #endif
             }
             int hOut = ty * 9 + tx;
-            td_cg_rh[hOut] = ar;
+            td_cg_rh[hOut] = r0 + dar;
             td_cg_dh[hOut] = ad;
 #if !TD_SAME_CLEAN_REC
             td_cg_gh[hOut] = ag;
@@ -3914,8 +3937,8 @@ for (int sy = 0; sy < subY; ++sy)
             else
             {
                 int centerIdx = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
-                vec2 rv = td_cg_r[centerIdx];
-                vec2 candOut = td_cg_d[centerIdx];
+                vec2 rvRel = td_cg_r[centerIdx];
+                vec2 dvCenter = td_cg_d[centerIdx];
 #if TD_SAME_CLEAN_REC
                 vec2 og = vec2(0.0);
 #else
@@ -3930,7 +3953,8 @@ for (int sy = 0; sy < subY; ++sy)
                 int cyBase = ly + TD_RAD_FINE;
                 int hCenter = cyBase * 9 + lx;
                 float w0 = TD_TAP_FINE[TD_RAD_FINE];
-                vec2 gr = w0 * td_cg_rh[hCenter];
+                vec2 rh0 = td_cg_rh[hCenter];
+                vec2 dgr = vec2(0.0);
                 vec2 gd = w0 * td_cg_dh[hCenter];
                 vec2 gg = vec2(0.0);
 #if !TD_SAME_CLEAN_REC
@@ -3941,14 +3965,15 @@ for (int sy = 0; sy < subY; ++sy)
                     float w = TD_TAP_FINE[TD_RAD_FINE + k];
                     int hM = (cyBase - k) * 9 + lx;
                     int hP = (cyBase + k) * 9 + lx;
-                    gr += w * (td_cg_rh[hM] + td_cg_rh[hP]);
+                    dgr += w * ((td_cg_rh[hM] - rh0) + (td_cg_rh[hP] - rh0));
                     gd += w * (td_cg_dh[hM] + td_cg_dh[hP]);
 #if !TD_SAME_CLEAN_REC
                     gg += w * (td_cg_gh[hM] + td_cg_gh[hP]);
 #endif
                 }
-                vec2 inFullH = rv - gr;
-                vec2 outFullH = candOut - gd;
+                vec2 inFullH = (rvRel - rh0) - dgr;
+                vec2 fineDelta = dvCenter - gd;
+                vec2 outFullH = inFullH + fineDelta;
                 vec2 ogFineH = sameCleanRec ? vec2(0.0) : (og - gg);
 
                 sumOgE += og * og;
@@ -3963,7 +3988,7 @@ for (int sy = 0; sy < subY; ++sy)
                 sumInOutFineE += inFullH * outFullH;
                 sumCnt += 1.0;
 
-                vec2 fineDiffVal = inFullH - outFullH;
+                vec2 fineDiffVal = -fineDelta;
                 if (storeFineDiff)
                 {
                     imageStore(out_coded_delta, p, vec4(fineDiffVal, 0.0, 0.0));
@@ -4179,8 +4204,7 @@ else
                                 ((cellGFlags.y & 1) != 0 && cellAddBack.y > 0.0));
             for (int idx = tid; idx < tileN; idx += 64)
             {
-                vec2 rVal = vec2(0.0);
-                vec2 cOutVal = vec2(0.0);
+                vec2 dVal = vec2(0.0);
                 if (needAddBack)
                 {
                     int ty = idx / tileDim;
@@ -4188,19 +4212,12 @@ else
                     int clx = validRect ? clamp(baseX - TD_RAD_FINE + tx, xMin, xMax) : clamp(baseX - TD_RAD_FINE + tx, 0, TD_CH_W - 1);
                     int cly = validRect ? clamp(baseY - TD_RAD_FINE + ty, yMin, yMax) : clamp(baseY - TD_RAD_FINE + ty, 0, TD_CH_H - 1);
                     ivec2 sp = ivec2(clx, cly);
-                    rVal = texelFetch(rec_uv, sp, 0).xy;
-                    vec2 cv = sameCleanRec ? rVal : texelFetch(cur_uv, sp, 0).xy;
                     vec2 dv = texelFetch(coded_delta_raw, sp, 0).xy;
-                    if (td_is_bad(rVal.x)) rVal.x = 0.0;
-                    if (td_is_bad(rVal.y)) rVal.y = 0.0;
-                    if (td_is_bad(cv.x)) cv.x = 0.0;
-                    if (td_is_bad(cv.y)) cv.y = 0.0;
                     if (td_is_bad(dv.x)) dv.x = 0.0;
                     if (td_is_bad(dv.y)) dv.y = 0.0;
-                    cOutVal = (cv + dv) + (rVal - cv);
+                    dVal = dv;
                 }
-                td_cg_r[idx] = rVal;
-                td_cg_d[idx] = cOutVal;
+                td_cg_d[idx] = dVal;
             }
             memoryBarrierShared();
             barrier();
@@ -4209,7 +4226,6 @@ else
             {
                 int ty = idx / 8;
                 int tx = idx - ty * 8;
-                vec2 ar = vec2(0.0);
                 vec2 ad = vec2(0.0);
                 if (needAddBack)
                 {
@@ -4217,12 +4233,10 @@ else
                     for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
                     {
                         float w = TD_TAP_FINE[k + TD_RAD_FINE];
-                        ar += w * td_cg_r[rowBase + k];
                         ad += w * td_cg_d[rowBase + k];
                     }
                 }
                 int hOut2 = ty * 9 + tx;
-                td_cg_rh[hOut2] = ar;
                 td_cg_dh[hOut2] = ad;
             }
             memoryBarrierShared();
@@ -4241,19 +4255,16 @@ else
                 if (needAddBack)
                 {
                     int centerIdx = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
-                    vec2 rv = td_cg_r[centerIdx];
-                    vec2 cOut = td_cg_d[centerIdx];
-                    vec2 gr = vec2(0.0);
+                    vec2 dvCenter = td_cg_d[centerIdx];
                     vec2 gd = vec2(0.0);
                     int cyBase = ly + TD_RAD_FINE;
                     for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
                     {
                         float w = TD_TAP_FINE[k + TD_RAD_FINE];
                         int hIdx = (cyBase + k) * 9 + lx;
-                        gr += w * td_cg_rh[hIdx];
                         gd += w * td_cg_dh[hIdx];
                     }
-                    vec2 fineDiff = (rv - gr) - (cOut - gd);
+                    vec2 fineDiff = gd - dvCenter;
                     if ((cellGFlags.x & 1) != 0 && cellAddBack.x > 0.0) outD.x += cellAddBack.x * fineDiff.x;
                     if ((cellGFlags.y & 1) != 0 && cellAddBack.y > 0.0) outD.y += cellAddBack.y * fineDiff.y;
                 }
@@ -4567,14 +4578,19 @@ if (tid == 0)
         cellNonFin = true;
     if (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(priorT.z) || !(priorT.z > 0.0)))
         cellNonFin = true;
-    bool cellOverlay = false;
+    bool cellOverlay = (K > 0);
     for (int kk = 0; kk < K; ++kk)
     {
         float mgZ = texelFetch(motion_gate, ivec2(kk * TD_CW + cell.x, cell.y), 0).z;
         if (mgZ > 0.5)
+        {
             cellNonFin = true;
-        else if (mgZ < -0.5)
-            cellOverlay = true;
+            cellOverlay = false;
+        }
+        else if (!(mgZ < -0.5))
+        {
+            cellOverlay = false;
+        }
     }
     for (int b = 0; b < 3; ++b)
     {

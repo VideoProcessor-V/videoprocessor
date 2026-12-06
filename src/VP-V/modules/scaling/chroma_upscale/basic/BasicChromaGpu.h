@@ -73,6 +73,7 @@ namespace BasicChroma
 			const std::string& LastError() const { return m_error; }
 
 		private:
+			pl_gpu m_ownerGpu = nullptr;
 			pl_tex m_out = nullptr;
 			uint64_t m_declared = ~uint64_t(0);   // the bytes last declared to the VRAM governor (declare on a change only)
 			std::string m_error;

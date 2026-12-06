@@ -392,6 +392,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 
 		struct CflModule::Impl
 		{
+			pl_gpu ownerGpu = nullptr;
 			pl_tex lo = nullptr, ab = nullptr, rho = nullptr, lohi = nullptr, avg = nullptr, out = nullptr;
 		};
 
@@ -399,7 +400,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 
 		void CflModule::Release(pl_gpu gpu)
 		{
-			if (m_impl && gpu)
+			if (m_impl && gpu && (!m_impl->ownerGpu || m_impl->ownerGpu == gpu))
 			{
 				Impl& m = *m_impl;
 				for (pl_tex* t : { &m.lo, &m.ab, &m.rho, &m.lohi, &m.avg, &m.out })
@@ -531,6 +532,13 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 
 			if (!m_impl) m_impl = new Impl();
 			Impl& m = *m_impl;
+			if (m.ownerGpu && m.ownerGpu != gpu)
+			{
+				// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+				m.lo = m.ab = m.rho = m.lohi = m.avg = m.out = nullptr;
+				m.ownerGpu = nullptr;
+			}
+			m.ownerGpu = gpu;
 
 			// --- Textures ---
 			const pl_fmt f4 = FloatFormat(gpu, 4), f2 = FloatFormat(gpu, 2), outFmt = StorableLike(gpu, cbTex->params.format, 2);

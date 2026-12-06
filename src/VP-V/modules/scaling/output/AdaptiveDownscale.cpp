@@ -91,7 +91,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
     float bpx = max(field_block_px, 1.0);
     vec2 c = (vec2(b) + vec2(0.5)) * bpx;
     vec2 pc = trusted ? c - f.xy * field_vec_scale : c;
-    ivec2 pb = clamp(ivec2(floor(pc / bpx)), ivec2(0), blocks - ivec2(1));
+    ivec2 pb = clamp(ivec2(floor(pc / bpx)), crop_blk_lo, crop_blk_hi);
     vec4 prev = texelFetch(map_in, pb, 0);
     float wgt = max(mix(1.0, 2.0 * (1.0 - clamp(ge.g / 255.0, 0.0, 1.0)), shadow_bias), 0.0);
     float energy = ge.r * temporal_to_spatial * wgt;
@@ -266,17 +266,20 @@ if (q.x < size.x && q.y < size.y) {
 #ifndef AD_GRAIN_ORG
 #define AD_GRAIN_ORG vec2(0.0)
 #endif
-        vec2 lpos = (gsp - AD_GRAIN_ORG) / max(grain_block_px, 1.0) - vec2(0.5);
-        ivec2 l0 = ivec2(floor(lpos));
-        vec2 lt = lpos - vec2(l0);
+        float gblk = max(grain_block_px, 1.0);
+        ivec2 l_lo = clamp(ivec2(floor((grain_crop.xy - AD_GRAIN_ORG) / gblk + vec2(1e-6))), ivec2(0), lsize - ivec2(1));
+        ivec2 l_hi = clamp(ivec2(ceil((grain_crop.xy + grain_crop.zw - AD_GRAIN_ORG) / gblk - vec2(1e-6))) - ivec2(1), l_lo, lsize - ivec2(1));
+        vec2 lpos = clamp((gsp - AD_GRAIN_ORG) / gblk - vec2(0.5), vec2(l_lo), vec2(l_hi));
+        ivec2 l0 = clamp(ivec2(floor(lpos)), l_lo, l_hi);
+        vec2 lt = clamp(lpos - vec2(l0), vec2(0.0), vec2(1.0));
         // Separable bilinear interpolation (a + t * (b - a)): exact when all four neighbours agree
         // (e.g. clean gtarget == 1.0 -> exact 1.0f, avoiding 4-product sum drift to 0.99999988f).
         float g00, g10, g01, g11;
         {
-            float nb00 = texelFetch(grain_level, clamp(l0 + ivec2(0, 0), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), ivec2(0), lsize - ivec2(1)), 0).x;
-            float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), ivec2(0), lsize - ivec2(1)), 0).x;
+            float nb00 = texelFetch(grain_level, clamp(l0 + ivec2(0, 0), l_lo, l_hi), 0).x;
+            float nb10 = texelFetch(grain_level, clamp(l0 + ivec2(1, 0), l_lo, l_hi), 0).x;
+            float nb01 = texelFetch(grain_level, clamp(l0 + ivec2(0, 1), l_lo, l_hi), 0).x;
+            float nb11 = texelFetch(grain_level, clamp(l0 + ivec2(1, 1), l_lo, l_hi), 0).x;
             g00 = hb_grain_block(nb00, grain_lo, grain_hi, grain_floor, gscale);
             g10 = hb_grain_block(nb10, grain_lo, grain_hi, grain_floor, gscale);
             g01 = hb_grain_block(nb01, grain_lo, grain_hi, grain_floor, gscale);
@@ -299,13 +302,16 @@ if (q.x < size.x && q.y < size.y) {
 #endif
         vec2 sp = crop.xy + u * crop.zw;          // source pixels of the whole frame
         ivec2 msize = textureSize(grain_map, 0);
-        vec2 gpos = sp / max(map_block_px, 1.0) - vec2(0.5);
-        ivec2 g0 = ivec2(floor(gpos));
-        vec2 t = gpos - vec2(g0);
+        float mblk = max(map_block_px, 1.0);
+        ivec2 g_lo = clamp(ivec2(floor(crop.xy / mblk + vec2(1e-6))), ivec2(0), msize - ivec2(1));
+        ivec2 g_hi = clamp(ivec2(ceil((crop.xy + crop.zw) / mblk - vec2(1e-6))) - ivec2(1), g_lo, msize - ivec2(1));
+        vec2 gpos = clamp(sp / mblk - vec2(0.5), vec2(g_lo), vec2(g_hi));
+        ivec2 g0 = clamp(ivec2(floor(gpos)), g_lo, g_hi);
+        vec2 t = clamp(gpos - vec2(g0), vec2(0.0), vec2(1.0));
         float acc = 0.0;
         for (int y = 0; y <= 1; y++)
             for (int x = 0; x <= 1; x++) {
-                vec4 m = texelFetch(grain_map, clamp(g0 + ivec2(x, y), ivec2(0), msize - ivec2(1)), 0);
+                vec4 m = texelFetch(grain_map, clamp(g0 + ivec2(x, y), g_lo, g_hi), 0);
                 float wt = (x == 1 ? t.x : 1.0 - t.x) * (y == 1 ? t.y : 1.0 - t.y);
                 acc += wt * (m.g > 0.5 ? m.r : g);
             }
@@ -326,14 +332,17 @@ if (q.x < size.x && q.y < size.y) {
 #endif
         vec2 msp = mw_crop.xy + mu * mw_crop.zw;
         ivec2 mwsz = textureSize(motion_map, 0);
-        vec2 mpos = msp / max(mw_block_px, 1.0) - vec2(0.5);
-        ivec2 m0 = ivec2(floor(mpos));
-        vec2 mt = mpos - vec2(m0);
+        float mwblk = max(mw_block_px, 1.0);
+        ivec2 m_lo = clamp(ivec2(floor(mw_crop.xy / mwblk + vec2(1e-6))), ivec2(0), mwsz - ivec2(1));
+        ivec2 m_hi = clamp(ivec2(ceil((mw_crop.xy + mw_crop.zw) / mwblk - vec2(1e-6))) - ivec2(1), m_lo, mwsz - ivec2(1));
+        vec2 mpos = clamp(msp / mwblk - vec2(0.5), vec2(m_lo), vec2(m_hi));
+        ivec2 m0 = clamp(ivec2(floor(mpos)), m_lo, m_hi);
+        vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
         float macc = 0.0;
         float mtrust = 0.0;
         for (int y = 0; y <= 1; y++)
             for (int x = 0; x <= 1; x++) {
-                vec4 mm = texelFetch(motion_map, clamp(m0 + ivec2(x, y), ivec2(0), mwsz - ivec2(1)), 0);
+                vec4 mm = texelFetch(motion_map, clamp(m0 + ivec2(x, y), m_lo, m_hi), 0);
                 float mwt = (x == 1 ? mt.x : 1.0 - mt.x) * (y == 1 ? mt.y : 1.0 - mt.y);
                 macc += mwt * mm.r;
                 mtrust += mwt * clamp(mm.g, 0.0, 1.0);
@@ -646,18 +655,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		cutResolved = false;   // gate B-S2: the next frame asks the cut again
 	}
 
-	void Module::Release()
+	void Module::ForgetGpuHandles()
 	{
-		if (gpu)
-		{
-			// The residual pair too (found 2026-10-31: it outlived Release and a new GPU recreated
-			// it through the old one's texture).
-			for (pl_tex* tex : { &lowres, &edge, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
-				&residual[0], &residual[1], &edgeLocal })
-				if (*tex)
-					pl_tex_destroy(gpu, tex);
-		}
-		faithfulScaler.Release(gpu);
+		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+		faithfulScaler.Release(nullptr);
 		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
 		edgeLocal = nullptr;
@@ -690,9 +691,24 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		active = false;
 		blendHalfFloatPicture = false;
 		advancedSequence = 0;
-		cutContinuous = false;   // a Release is a discontinuity (advancedSequence 0: the next frame is a first frame)
+		cutContinuous = false;
 		cutResolved = false;
 		stats = Stats();
+	}
+
+	void Module::Release()
+	{
+		if (gpu)
+		{
+			// The residual pair too (found 2026-10-31: it outlived Release and a new GPU recreated
+			// it through the old one's texture).
+			for (pl_tex* tex : { &lowres, &edge, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
+				&residual[0], &residual[1], &edgeLocal })
+				if (*tex)
+					pl_tex_destroy(gpu, tex);
+		}
+		faithfulScaler.Release(gpu);
+		ForgetGpuHandles();
 	}
 
 	// The cut event of the source frame about to advance: the shared one, the delivered cut of the skeleton's scene product (C5,
@@ -795,7 +811,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		else if (!sourceDownscales || !(sy1 - sy0 > static_cast<float>(dh) + 0.5f || sx1 - sx0 > static_cast<float>(dw) + 0.5f))   // either axis (audit 2026-10-16)
 			return unchanged;
 		if (gpu && gpu != p->gpu)
-			Release();
+			ForgetGpuHandles();
 		gpu = p->gpu;
 		pl_tex base = p->tex;
 		if (ratio == 2)
@@ -1063,7 +1079,18 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			Sampled("map_in", map[mapIndex], false), Storage("map_out", map[next]) };
 		const float fieldBlockPx = static_cast<float>(gf.fieldBlockPx > 0 ? gf.fieldBlockPx : 16);
 		const float fieldVecScale = (gf.scaleToSourcePx > 0.0f && std::isfinite(gf.scaleToSourcePx)) ? gf.scaleToSourcePx : 1.0f;
-		const pl_shader_var v[10] = {
+		int cropBlkLo[2] = { 0, 0 };
+		int cropBlkHi[2] = { (std::max)(0, bw - 1), (std::max)(0, bh - 1) };
+		if (gf.sourceCrop.x1 > gf.sourceCrop.x0 && gf.sourceCrop.y1 > gf.sourceCrop.y0)
+		{
+			const int lx = (std::max)(0, (std::min)(bw - 1, static_cast<int>(std::floor(gf.sourceCrop.x0 / fieldBlockPx))));
+			const int ly = (std::max)(0, (std::min)(bh - 1, static_cast<int>(std::floor(gf.sourceCrop.y0 / fieldBlockPx))));
+			const int hx = (std::max)(lx, (std::min)(bw - 1, static_cast<int>(std::ceil(gf.sourceCrop.x1 / fieldBlockPx)) - 1));
+			const int hy = (std::max)(ly, (std::min)(bh - 1, static_cast<int>(std::ceil(gf.sourceCrop.y1 / fieldBlockPx)) - 1));
+			cropBlkLo[0] = lx; cropBlkLo[1] = ly;
+			cropBlkHi[0] = hx; cropBlkHi[1] = hy;
+		}
+		const pl_shader_var v[12] = {
 			{ pl_var_float("min_trusted_share"), &gf.minTrustedShare, true },
 			{ pl_var_float("first_map"), &firstF, true },
 			{ pl_var_float("shadow_bias"), &settings.shadowBias, true },
@@ -1073,8 +1100,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			{ pl_var_float("grain_floor"), &settings.grainFloor, true },
 			{ pl_var_float("smooth_alpha"), &alpha, true },
 			{ pl_var_float("field_block_px"), &fieldBlockPx, true },
-			{ pl_var_float("field_vec_scale"), &fieldVecScale, true } };
-		if (!Compute(dispatch, "VideoProcessor adaptive downscale: grain map", NONFINITE_GLSL, MAP_BODY, d, 6, v, 10,
+			{ pl_var_float("field_vec_scale"), &fieldVecScale, true },
+			{ pl_var_ivec2("crop_blk_lo"), cropBlkLo, true },
+			{ pl_var_ivec2("crop_blk_hi"), cropBlkHi, true } };
+		if (!Compute(dispatch, "VideoProcessor adaptive downscale: grain map", NONFINITE_GLSL, MAP_BODY, d, 6, v, 12,
 			(bw + 15) / 16, (bh + 15) / 16))
 		{
 			mapReady = false;
@@ -1240,7 +1269,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// The image is the destination rectangle's size; libplacebo may hand a
 		// larger pooled texture, and POST_KERNEL may not be resized.
 		const int w = std::abs(p->dst_rect.x1 - p->dst_rect.x0), h = std::abs(p->dst_rect.y1 - p->dst_rect.y0);
-		if (!active || !p->tex || !faithful || w != faithful->params.w || h != faithful->params.h ||
+		if (!active || !p->tex || !faithful || (gpu && gpu != p->gpu) || w != faithful->params.w || h != faithful->params.h ||
 			p->tex->params.w < w || p->tex->params.h < h)
 			return unchanged;
 		pl_tex out = p->get_tex(p->priv, w, h);

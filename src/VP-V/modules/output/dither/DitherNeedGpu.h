@@ -182,6 +182,17 @@ namespace DitherNeed
 					return false;
 				}
 				const pl_fmt f4 = FloatFormat(gpu, 4);
+				if (m_ownerGpu && m_ownerGpu != gpu)
+				{
+					// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+					m_tex[0] = m_tex[1] = nullptr;
+					m_valid = false;
+					m_cur = 0;
+					m_w = m_h = 0;
+					m_tracker.Invalidate();
+					m_ownerGpu = nullptr;
+				}
+				m_ownerGpu = gpu;
 				bool fresh = !m_valid;
 				for (int i = 0; i < 2; ++i)
 				{
@@ -308,10 +319,11 @@ namespace DitherNeed
 
 			void Release(pl_gpu gpu)
 			{
-				if (gpu)
+				if (gpu && (!m_ownerGpu || m_ownerGpu == gpu))
 					for (pl_tex& t : m_tex)
 						if (t) pl_tex_destroy(gpu, &t);
 				m_tex[0] = m_tex[1] = nullptr;
+				m_ownerGpu = nullptr;
 				m_valid = false;
 				m_cur = 0;
 				m_w = m_h = 0;
@@ -331,6 +343,7 @@ namespace DitherNeed
 				return fmt && pl_tex_recreate(gpu, &tex, &tp);
 			}
 
+			pl_gpu m_ownerGpu = nullptr;
 			pl_tex m_tex[2] = { nullptr, nullptr };
 			int m_cur = 0, m_w = 0, m_h = 0;
 			bool m_valid = false, m_hostReadable = false;
@@ -368,6 +381,23 @@ namespace DitherNeed
 			out.blockPx = blockPx;
 			return std::isfinite(out.scaleX) && std::isfinite(out.scaleY) &&
 				std::isfinite(out.offX) && std::isfinite(out.offY);
+		}
+
+		// D6 #5: libplacebo's OUTPUT-stage hook FBO is crop-sized (0..dstW, 0..dstH), matching
+		// OcclusionMaskHook.cpp:143-148. Passing targetCrop.x0/y0 directly into PlacementFromCrops
+		// double-subtracts the letterbox/pillarbox origin; pass crop-local (0, 0, dstW, dstH) instead.
+		inline bool PlacementFromOutputCrops(const pl_rect2df& srcCrop, const pl_rect2df& targetCrop,
+			int blockPx, Placement& out)
+		{
+			if (!std::isfinite(targetCrop.x0) || !std::isfinite(targetCrop.y0) ||
+				!std::isfinite(targetCrop.x1) || !std::isfinite(targetCrop.y1))
+				return false;
+			const float dstW = targetCrop.x1 - targetCrop.x0;
+			const float dstH = targetCrop.y1 - targetCrop.y0;
+			return PlacementFromCrops(
+				srcCrop.x0, srcCrop.y0, srcCrop.x1, srcCrop.y1,
+				0.0f, 0.0f, dstW, dstH,
+				blockPx, out);
 		}
 
 		// Internal linkage, as SigmaDeltaVectors: the bodies depend on which libplacebo the translation unit sees.

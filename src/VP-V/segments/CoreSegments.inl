@@ -500,8 +500,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             {
                 const int depth = renderImage.repr.bits.color_depth > 0 ?
                     renderImage.repr.bits.color_depth : 10;
+                const pl_tex srcTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
+                const int srcW = srcTex ? srcTex->params.w : 0;
+                const int srcH = srcTex ? srcTex->params.h : 0;
                 OutputSegments::OutputColourSegment::ResolveToneShapeGrainGate(
-                    &h, sourceSequence, depth, colourFrame.tone);
+                    &h, sourceSequence, depth, colourFrame.tone,
+                    &renderImage.crop, srcW, srcH, submittedNls != nullptr);
             }
         }
         sdrToneShapeState = state;

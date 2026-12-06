@@ -229,6 +229,7 @@ namespace VpNets
 		std::vector<int> scratchIvals;
 		std::vector<float> scratchMuls;
 		std::vector<float> scratchEvalStack;
+		VpvGpu::ParamSsboPool paramSsboPool;
 
 		void Destroy()
 		{
@@ -239,7 +240,16 @@ namespace VpNets
 				pl_tex_destroy(gpu, &zeroMask);
 				for (pl_timer& t : timers) pl_timer_destroy(gpu, &t);
 				timers.clear();
+				paramSsboPool.Destroy(gpu);
 			}
+			else
+			{
+				pool.clear();
+				zeroMask = nullptr;
+				timers.clear();
+				paramSsboPool.Forget();
+			}
+			gpu = nullptr;
 			current.clear();
 			currentMul.clear();
 			outputKey.clear();
@@ -456,7 +466,8 @@ namespace VpNets
 		pl_shader_var sv{};
 		sv.var = pl_var_ivec2("nf_size");
 		sv.data = size;
-		const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, "VP fused conv layer", fs.glsl.c_str(), "hook();",
+		const VpvGpu::PassStatus st = VpvGpu::PassDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool,
+			"VP fused conv layer", fs.glsl.c_str(), "hook();",
 			m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), &sv, 1,
 			(w + fs.tileX - 1) / fs.tileX, (h + fs.tileY - 1) / fs.tileY,
 			fs.sharedBytes, fs.groupX, fs.groupY, static_cast<pl_timer>(timerPtr));
@@ -557,12 +568,18 @@ namespace VpNets
 		{
 			const pl_fmt store = pl_find_named_fmt(m.gpu, fusedFp16 ? "rgba16f" : (params.intermediate == TexFormat::Rgba16f ? "rgba16f" : "rgba32f"));
 			const bool storable = store && (store->caps & PL_FMT_CAP_STORABLE) && (store->caps & PL_FMT_CAP_SAMPLEABLE);
+			size_t overflowFusedCount = 0;
 			for (const ConvLayer& L : ExtractConvLayers(pkg))
 			{
 				FusedShader fs = FusedLayerGlsl(L, fusedKind, fusedFp16);
-				// Stays exported when the tile does not fit shared memory or the layer has more outputs
-				// than D3D11's 8 compute UAV slots.
-				if (!storable || fs.sharedBytes > m.gpu->glsl.max_shmem_size || L.outputs.size() > 8) continue;
+				const size_t fusedDescs = L.inputs.size() + (L.gate.empty() ? 0u : 1u) + L.outputs.size();
+				const bool needsSsboOverflow = fusedDescs >= static_cast<size_t>(VpvGpu::kD3D11CommonShaderCbvSlotCount);
+				const bool ssboOverflowOk = !needsSsboOverflow
+					|| (m.gpu->limits.max_ssbo_size > 0 && overflowFusedCount < VpvGpu::kMaxParamSsboOverflowPassesPerFrame);
+				// Stays exported when the tile does not fit shared memory, the layer has more outputs
+				// than D3D11's 8 compute UAV slots, or D3D11 14-CBV overflow cannot spill cleanly into the SSBO pool.
+				if (!storable || fs.sharedBytes > m.gpu->glsl.max_shmem_size || L.outputs.size() > 8 || !ssboOverflowOk) continue;
+				if (needsSsboOverflow) ++overflowFusedCount;
 				m.layerAt[L.passes.front()] = m.layers.size();
 				Impl::PreparedFusedLayer pf;
 				pf.stageKey = "@stage:" + L.hook;
@@ -696,6 +713,9 @@ namespace VpNets
 
 	void PlNetRunner::Release()
 	{
+		if (lumaRunner) { lumaRunner->Release(); lumaRunner.reset(); }
+		if (srcLumaRunner) { srcLumaRunner->Release(); srcLumaRunner.reset(); }
+		if (deltaRunner) { deltaRunner->Release(); deltaRunner.reset(); }
 		impl->Destroy();
 		impl->prepared = false;
 	}
@@ -851,6 +871,7 @@ namespace VpNets
 			if (ns) RecordTiming(static_cast<double>(ns) * 1e-6);
 		}
 
+		m.paramSsboPool.BeginFrame();
 		m.current.clear();
 		m.currentMul.clear();
 		for (const auto& kv : in.textures)
@@ -1037,7 +1058,7 @@ namespace VpNets
 				return fail("an output scale needs a fragment output pass");
 			const std::string& fullHeader = pp.FullHeader(m.scratchMuls);
 			const VpvGpu::PassStatus st = pass.IsCompute()
-				? VpvGpu::PassDetailed(dispatch, pass.desc.c_str(), fullHeader.c_str(), "hook();",
+				? VpvGpu::PassDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, pass.desc.c_str(), fullHeader.c_str(), "hook();",
 					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					(w + pass.computeX - 1) / pass.computeX, (h + pass.computeY - 1) / pass.computeY,
 					0, pass.computeX, pass.computeY, m.timers[i], w, h)

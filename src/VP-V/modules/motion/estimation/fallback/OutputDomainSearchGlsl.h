@@ -130,6 +130,13 @@ void hook()
 // The validity tag of this hook's state: one of 64 values (exact in rgba16f,
 // 1/128 apart against the 1e-3 test) chosen by instance_tag.
 #define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))
+// Exact 24-bit instance stamp stored in rgba32f LQPREV(1,0).a, MVPREV.a, and PREV/PREV_NEXT.a,
+// strictly outside [0, 1] so recycled FBO alpha and >64 hook wraparound never collide (D4 #1).
+#define INSTANCE_STAMP (1024.0 + mod(floor(instance_tag), 16776192.0))
+// IEEE-754 bit-pattern non-finite check (immune to D3D11/FXC fast-math eliding isnan()/isinf()).
+bool ods_nonfinite(float v) { return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u; }
+bool ods_nonfinite3(vec3 v) { return ods_nonfinite(v.x) || ods_nonfinite(v.y) || ods_nonfinite(v.z); }
+bool ods_nonfinite4(vec4 v) { return ods_nonfinite3(v.xyz) || ods_nonfinite(v.w); }
 // Window of quarter-resolution texels compared per block: the block's own
 // 4x4 plus a 2-texel margin, so a block that is only partly textured still
 // locks on.
@@ -148,7 +155,8 @@ float lq_cur(ivec2 p)
 float lq_prev(ivec2 p)
 {
     p = clamp(p, ivec2(0), lq_size - ivec2(1));
-    return imageLoad(LQPREV, p).r;
+    float v = imageLoad(LQPREV, p).r;
+    return ods_nonfinite(v) ? 0.0 : v;
 }
 
 // Full-resolution luma for the final refinement: this refresh from the
@@ -179,7 +187,10 @@ float luma_prev(ivec2 p)
     // stored value to 8-bit units (exact power-of-two scale); the 8-bit and
     // limited-on-10-bit-swapchain modes already match (scale 1.0, unchanged).
     float to8 = color_bits > 9.0 ? 0.25 : 1.0;
-    return dot((last_in_a_ ? imageLoad(PREV, p) : imageLoad(PREV_NEXT, p)).rgb, )VPGLSL" VP_LUMA_BT709_VEC3_TEXT R"VPGLSL() * to8;
+    vec4 ps = last_in_a_ ? imageLoad(PREV, p) : imageLoad(PREV_NEXT, p);
+    if (ods_nonfinite4(ps) || !(abs(ps.a - INSTANCE_STAMP) < 0.25))
+        return 0.0;
+    return dot(ps.rgb, )VPGLSL" VP_LUMA_BT709_VEC3_TEXT R"VPGLSL() * to8;
 }
 
 // Full-resolution match of the 16x16 block displaced by v (full pixels).
@@ -206,7 +217,8 @@ float lc_cur(ivec2 p)
 float lc_prev(ivec2 p)
 {
     p = clamp(p, ivec2(0), lc_size - ivec2(1));
-    return imageLoad(LQPREV, p).b;
+    float v = imageLoad(LQPREV, p).b;
+    return ods_nonfinite(v) ? 0.0 : v;
 }
 
 // Coarse match: a 5x5 window of coarse texels around the block.
@@ -284,21 +296,26 @@ void hook()
     // as the search does on a repeat.
     bool searching = motion_compensation >= 0.5 && vector_source <= 0.5 && static_refresh <= 0.5;
     vec4 tag = imageLoad(LQPREV, ivec2(0));
-    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && (floatBitsToUint(tag.r) & 0x7f800000u) != 0x7f800000u;
-    last_in_a_ = tag.a > 0.5;
+    prev_valid = !ods_nonfinite4(tag) && abs(tag.g - VALID_TAG) < 1e-3;
+    if (prev_valid && lq_size.x > 1) {
+        float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;
+        prev_valid = !ods_nonfinite(lq1_inst) && abs(lq1_inst - INSTANCE_STAMP) < 0.25;
+    }
+    last_in_a_ = prev_valid && tag.a > 0.5;
+    // D4 #1: initialize MVPREV whenever !prev_valid regardless of motion_compensation/vector_source/static_refresh
+    // so recycled/uninitialized VRAM never leaks into a later fallback search.
+    if (lead && inside && !prev_valid)
+        imageStore(MVPREV, block, vec4(0.0, 0.0, 0.0, INSTANCE_STAMP));
     bool run_search = inside && searching && prev_valid;
     if (lead && inside && !run_search) {
         if (motion_compensation < 0.5) {
             imageStore(out_image, block, vec4(0.0));
         } else if (vector_source > 0.5) {
             vec4 e = texelFetch(VPVEC, min(block, textureSize(VPVEC, 0) - ivec2(1)), 0);
-            bool usable = !any(equal(floatBitsToUint(e.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)));
+            bool usable = !ods_nonfinite3(e.xyz);
             imageStore(out_image, block, usable ? vec4(round(e.xy), e.z > 0.5 ? 1.0 : 0.0, 0.0) : vec4(0.0));
-        } else if (static_refresh > 0.5) {
-            imageStore(out_image, block, vec4(0.0));
         } else {
             imageStore(out_image, block, vec4(0.0));
-            imageStore(MVPREV, block, vec4(0.0, 0.0, 0.0, VALID_TAG));
         }
     }
 
@@ -341,7 +358,7 @@ void hook()
     // real motion (kept through repeated film frames). The candidate list is
     // the serial search's order (zero first), one thread per candidate.
     vec4 mp = imageLoad(MVPREV, block);
-    bool have_prev = abs(mp.a - VALID_TAG) < 1e-3 && !any(equal(floatBitsToUint(mp.xy) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
+    bool have_prev = !ods_nonfinite4(mp) && abs(mp.a - INSTANCE_STAMP) < 0.25;
     ivec2 pv = have_prev ? ivec2(round(mp.xy)) : ivec2(0);
     if (run_search && lead) {
         int n = 0;
@@ -402,8 +419,11 @@ void hook()
     full_scale = color_bits > 9.0 ? 1023.0 / 4.0 :
         ((levels_full < 0.5 && swapchain_bits > 9.0) ? 255.75 : 255.0);
     ivec2 corner = block * 16;
-    ivec2 tagpos = clamp(corner, ivec2(0), imageSize(RESID_NEXT) - ivec2(1));
-    bool refine = run_search && abs((last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos)).a - VALID_TAG) < 1e-3;
+    ivec2 tagpos = clamp(corner, ivec2(0), min(imageSize(RESID_NEXT), imageSize(PREV_NEXT)) - ivec2(1));
+    vec4 rtag = last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos);
+    vec4 ptag = last_in_a_ ? imageLoad(PREV, tagpos) : imageLoad(PREV_NEXT, tagpos);
+    bool refine = run_search && !ods_nonfinite4(rtag) && !ods_nonfinite4(ptag) &&
+        abs(rtag.a - VALID_TAG) < 1e-3 && abs(ptag.a - INSTANCE_STAMP) < 0.25;
     ivec2 centre = full;
     if (refine) {
         cur_luma[li] = luma_cur(corner + ivec2(li % 16, li / 16));
@@ -441,7 +461,7 @@ void hook()
         // A repeated film frame (no motion this refresh) keeps the last real
         // vector as the next starting point.
         if (best != ivec2(0) || !have_prev)
-            imageStore(MVPREV, block, vec4(vec2(best), confidence, VALID_TAG));
+            imageStore(MVPREV, block, vec4(vec2(best), confidence, INSTANCE_STAMP));
     }
 })VPGLSL";
 	}

@@ -1302,6 +1302,7 @@ for (int q = 0; q < 4; q++) {
 
 	struct Module::Impl
 	{
+		pl_gpu ownerGpu = nullptr;
 		pl_tex out = nullptr;            // the stabilised plane (a new frame or a repeat)
 		pl_tex outForeign = nullptr;     // ApplyForeign's (the crossfade's path being left)
 		pl_tex stats[2] = {};            // per tile: E1, E2, low mean, low spread (this frame's and the previous one's)
@@ -1875,10 +1876,11 @@ for (int q = 0; q < 4; q++) {
 	{
 		if (impl)
 		{
+			const bool sameGpu = gpu != nullptr && (impl->ownerGpu == nullptr || impl->ownerGpu == gpu);
 			for (pl_tex* tex : { &impl->out, &impl->outForeign, &impl->stats[0], &impl->stats[1], &impl->weight,
 				&impl->aheadStats, &impl->aheadWeight, &impl->ring, &impl->low, &impl->lowForeign })
 			{
-				if (*tex && gpu) pl_tex_destroy(gpu, tex);
+				if (*tex && sameGpu) pl_tex_destroy(gpu, tex);
 				*tex = nullptr;
 			}
 		}
@@ -1908,8 +1910,15 @@ for (int q = 0; q < 4; q++) {
 			++failures;
 			return false;
 		}
+		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
+		{
+			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			delete impl;
+			impl = nullptr;
+		}
 		if (!impl) impl = new Impl();
 		Impl& m = *impl;
+		m.ownerGpu = gpu;
 		Constants c;
 		Prepare(luma, params, c, &source);
 		if (!c.rgb)
@@ -2083,7 +2092,8 @@ for (int q = 0; q < 4; q++) {
 	bool Module::ApplyForeign(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result)
 	{
 		error.clear();
-		if (!gpu || !dispatch || source.num_planes <= 0 || !impl || !impl->decided || !impl->ring || !impl->weight)
+		if (!gpu || !dispatch || source.num_planes <= 0 || !impl || !impl->decided || !impl->ring || !impl->weight ||
+			(impl->ownerGpu && impl->ownerGpu != gpu))
 		{
 			error = "no decision held";
 			return false;
@@ -2145,8 +2155,14 @@ for (int q = 0; q < 4; q++) {
 			measured = debanded;
 			didDeband = true;
 		}
+		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
+		{
+			delete impl;
+			impl = nullptr;
+		}
 		if (!impl) impl = new Impl();
 		Impl& m = *impl;
+		m.ownerGpu = gpu;
 		const pl_tex luma = measured.planes[0].texture;
 		Constants c;
 		Prepare(luma, params, c, &measured);
@@ -2216,8 +2232,14 @@ for (int q = 0; q < 4; q++) {
 			error = "nothing to measure ahead";
 			return false;
 		}
+		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
+		{
+			delete impl;
+			impl = nullptr;
+		}
 		if (!impl) impl = new Impl();
 		Impl& m = *impl;
+		m.ownerGpu = gpu;
 		// The next frame shares the current one's representation: the code scale is the last
 		// luma-plane Apply's (a bare texture does not say where its signal's bits sit).
 		if (!(m.codeScale > 0.0f))

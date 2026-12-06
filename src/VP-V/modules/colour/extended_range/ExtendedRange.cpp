@@ -837,8 +837,10 @@ color.a = 1.0;
 	{
 		if (tex && owner == gpu && tex->params.w == w && tex->params.h == h && (!storable || tex->params.storable))
 			return true;
-		if (owner)
+		if (owner && owner == gpu)
 			pl_tex_destroy(owner, &tex);
+		else
+			tex = nullptr;
 		owner = nullptr;
 		const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 			static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR));
@@ -872,7 +874,7 @@ color.a = 1.0;
 			return Failure();
 		const int w = params->tex->params.w, h = params->tex->params.h;
 		if (self->gpu && self->gpu != params->gpu)
-			self->Release();
+			self->ForgetGpuHandles();
 		pl_gpu ownerA = self->gpu, ownerB = self->gpu;
 		bool onePass = self->onePassAllowed && self->carryOnePassReason == CarryPassReason::None;
 		if (onePass && !params->gpu->glsl.compute)
@@ -1109,11 +1111,9 @@ color.a = 1.0;
 		return res;
 	}
 
-	void Hooks::Release()
+	void Hooks::ForgetGpuHandles()
 	{
-		if (gpu)
-			for (pl_tex* tex : { &clipped, &remainder, &restoreTex, &lateTex, &lutTex })
-				pl_tex_destroy(gpu, tex);
+		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
 		gpu = nullptr;
 		clipped = remainder = restoreTex = lateTex = lutTex = nullptr;
 		scaledValid = false;
@@ -1121,6 +1121,14 @@ color.a = 1.0;
 		lutData = nullptr;
 		lutSize[0] = lutSize[1] = lutSize[2] = 0;
 		lutClampedBoundarySlopes = 0;
+	}
+
+	void Hooks::Release()
+	{
+		if (gpu)
+			for (pl_tex* tex : { &clipped, &remainder, &restoreTex, &lateTex, &lutTex })
+				pl_tex_destroy(gpu, tex);
+		ForgetGpuHandles();
 	}
 
 	size_t Hooks::LutClampedBoundarySlopes() const

@@ -567,8 +567,8 @@ if (b.x < size.x && b.y < size.y) {
 		none.output = PL_HOOK_SIG_NONE;
 		if (armed == 0 || !params->tex)
 			return none;
-		if (gpu && gpu != params->gpu && tex)
-			pl_tex_destroy(gpu, &tex);
+		if (gpu && gpu != params->gpu)
+			tex = nullptr;   // SCO-S-3: old gpu may already be destroyed; forget without dereferencing it
 		gpu = params->gpu;
 		const pl_tex src = params->tex;
 		const int w = src->params.w, h = src->params.h;
