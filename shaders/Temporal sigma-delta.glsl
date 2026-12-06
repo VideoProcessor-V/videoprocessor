@@ -547,12 +547,10 @@ bool carried(ivec2 from, vec3 x, float gate_scale, float amp, out vec3 r)
     vec4 ps = write_a_ ? imageLoad(PREV_NEXT, from) : imageLoad(PREV, from);
     // NaN-safe tag check and bit-pattern finite-state guard: uninitialised rgba16f/rgba32f VRAM can hold
     // NaN or Inf, and `abs(NaN - VALID_TAG) >= 1e-3` evaluates to false.
-    // Also check PREV.a (rgba32f) against INSTANCE_STAMP (eliminating mod-64 VALID_TAG wraparound across
-    // >64 hook recreations and arbitrary recycled VRAM; legacy seed-pass value 1.0 remains accepted when
-    // paired with VALID_TAG).
-    if (tsd_nonfinite4(rs) || tsd_nonfinite4(ps) || !(abs(rs.a - VALID_TAG) < 1e-3))
-        return false;
-    if (!(abs(ps.a - INSTANCE_STAMP) < 0.25) && !(abs(ps.a - 1.0) < 1e-3))
+    // Strictly require PREV.a (rgba32f) == INSTANCE_STAMP (outside [0, 1]), eliminating both mod-64
+    // VALID_TAG wraparound across >64 hook recreations and recycled [0, 1] FBO VRAM collisions.
+    if (tsd_nonfinite4(rs) || tsd_nonfinite4(ps) || !(abs(rs.a - VALID_TAG) < 1e-3) ||
+        !(abs(ps.a - INSTANCE_STAMP) < 0.25))
         return false;
     // motion_threshold is in 8-bit codes; x is in output codes.
     // Negated <= so NaN in x, ps.rgb, or the gate threshold cannot pass as valid.

@@ -4445,7 +4445,8 @@ namespace TdV2
 						const double lx = in.siting.CodedToLumaX(static_cast<double>(x), cSubX);
 						const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || overlayCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
+						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u ||
+						    (cfg_.enableSmoothLayer4Guard && overlayCellFlag[cIdx] != 0u) || isFocusChangeCell(cIdx) ||
 						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard

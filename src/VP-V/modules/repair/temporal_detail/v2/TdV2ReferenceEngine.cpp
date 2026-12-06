@@ -4322,9 +4322,9 @@ namespace TdV2
 			std::vector<uint8_t> overlayCellFlag(numCells, 0u);
 			for (const auto& rs : refSpecs)
 			{
-				if (rs.mf == nullptr) continue;
-				for (size_t ci = 0; ci < numCells && ci < rs.mf->cls.size(); ++ci)
-					if (rs.mf->cls[ci] == RegionMotionClass::Overlay)
+				if (rs.motion == nullptr) continue;
+				for (size_t ci = 0; ci < numCells && ci < rs.motion->cls.size(); ++ci)
+					if (rs.motion->cls[ci] == RegionMotionClass::Overlay)
 						overlayCellFlag[ci] = 1u;
 			}
 			for (int y = active.y0; y < active.y1; ++y)
