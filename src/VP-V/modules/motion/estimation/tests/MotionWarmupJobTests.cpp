@@ -761,5 +761,105 @@ namespace VideoProcessorTest
 			std::this_thread::sleep_for(kPickUpWindow);
 			Assert::AreEqual(1, jobs->secondRuns.load(), L"control: the queued job runs exactly once when nothing cancels it");
 		}
+
+		// #1131 #4: deterministic race proof for VpMotionWarmup::PublishBlobIfNotCancelled (repeated 10x).
+		// Simulates Controller::Reset / Cancel winning published.mutex after the worker passed its outer !Cancelled()
+		// check: the test thread holds published.mutex while spawning the worker, sets cancel=true and clears
+		// published.blobs / published.any=false, then unlocks. The worker MUST re-check cancel inside published.mutex,
+		// return false, and leave published.blobs empty with published.any == false.
+		// Negative control: with cancel == false (and cancel == nullptr), PublishBlobIfNotCancelled returns true,
+		// inserts key, and sets published.any == true.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PublishBlobIfNotCancelledRejectsCancelledWorkerInsidePublishedMutex)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PublishBlobIfNotCancelledRejectsCancelledWorkerInsidePublishedMutex)
+		{
+			const std::vector<uint8_t> payload = { 0x10u, 0x20u, 0x30u, 0x40u };
+
+			for (int iter = 0; iter < 10; ++iter)
+			{
+				VpMotionWarmup::Published published;
+				std::atomic<bool> cancel{ false };
+				std::atomic<bool> workerEntered{ false };
+				std::atomic<bool> workerResult{ true };
+				const std::string key = "race-key-" + std::to_string(iter);
+
+				std::unique_lock<std::mutex> hold(published.mutex);
+				published.blobs["pre-reset-stale"] = { 0xFFu };
+				published.any.store(true, std::memory_order_release);
+
+				std::thread worker([&]() {
+					std::vector<uint8_t> blob = payload;
+					workerEntered.store(true, std::memory_order_release);
+					const bool ok = VpMotionWarmup::PublishBlobIfNotCancelled(
+						published, key, std::move(blob), &cancel);
+					workerResult.store(ok, std::memory_order_release);
+				});
+
+				while (!workerEntered.load(std::memory_order_acquire))
+					std::this_thread::yield();
+				// Give the worker thread a scheduling turn to block on published.mutex.
+				std::this_thread::yield();
+
+				// Concurrent Reset / Cancel wins published.mutex before the worker enters it.
+				cancel.store(true, std::memory_order_release);
+				published.blobs.clear();
+				published.any.store(false, std::memory_order_release);
+				hold.unlock();
+
+				worker.join();
+
+				Assert::IsFalse(workerResult.load(std::memory_order_acquire),
+					L"#1131 #4: cancelled worker must return false from PublishBlobIfNotCancelled");
+				Assert::IsTrue(published.blobs.empty(),
+					L"#1131 #4: cancelled worker must NOT insert a blob after Reset cleared published.blobs");
+				Assert::IsFalse(published.any.load(std::memory_order_acquire),
+					L"#1131 #4: published.any must remain false after cancelled worker exits");
+			}
+
+			// Mandatory in-test negative control (Rule 3): with cancel == false under the exact same mutex handoff,
+			// PublishBlobIfNotCancelled returns true, inserts key with the exact payload, and sets published.any == true.
+			{
+				VpMotionWarmup::Published published;
+				std::atomic<bool> cancel{ false };
+				std::atomic<bool> workerEntered{ false };
+				std::atomic<bool> workerResult{ false };
+				const std::string key = "control-not-cancelled";
+
+				std::unique_lock<std::mutex> hold(published.mutex);
+				std::thread worker([&]() {
+					std::vector<uint8_t> blob = payload;
+					workerEntered.store(true, std::memory_order_release);
+					const bool ok = VpMotionWarmup::PublishBlobIfNotCancelled(
+						published, key, std::move(blob), &cancel);
+					workerResult.store(ok, std::memory_order_release);
+				});
+
+				while (!workerEntered.load(std::memory_order_acquire))
+					std::this_thread::yield();
+				std::this_thread::yield();
+				hold.unlock();
+
+				worker.join();
+
+				Assert::IsTrue(workerResult.load(std::memory_order_acquire),
+					L"negative control: uncancelled worker must return true");
+				Assert::AreEqual<size_t>(1u, published.blobs.size(),
+					L"negative control: uncancelled worker must insert key");
+				Assert::AreEqual<size_t>(1u, published.blobs.count(key),
+					L"negative control: inserted key must match");
+				Assert::IsTrue(published.blobs[key] == payload,
+					L"negative control: published blob payload must match");
+				Assert::IsTrue(published.any.load(std::memory_order_acquire),
+					L"negative control: published.any must become true");
+
+				// Null cancel pointer also publishes cleanly.
+				std::vector<uint8_t> second = payload;
+				Assert::IsTrue(VpMotionWarmup::PublishBlobIfNotCancelled(
+					published, "control-null-cancel", std::move(second), nullptr),
+					L"negative control: null cancel pointer must publish and return true");
+				Assert::AreEqual<size_t>(2u, published.blobs.size());
+			}
+		}
 	};
 }

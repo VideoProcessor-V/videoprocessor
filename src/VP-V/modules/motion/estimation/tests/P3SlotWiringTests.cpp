@@ -671,5 +671,262 @@ namespace P3SlotWiringTest
 			Assert::IsFalse(MatcherRunsForSlot(true, true, true, 0, false), L"negative control: competitive low latency (cap 0)");
 			Assert::IsFalse(MatcherRunsForSlot(true, true, false, 4, true), L"negative control: Original pathway");
 		}
+
+		// #1131 #1 (CFA-3B): exhaustive truth-table and single-factor negative controls for LiveOutputsSafeForAheadSlot.
+		// The matcher holds one live output set; running the post-present ahead slot while Stage B refreshes 2..K or
+		// queued cadence repeats remain (or in source-warp mode) would clobber the live (A, B) outputs.
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveOutputsSafeForAheadSlotCoversTruthTableAndSingleFactorControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveOutputsSafeForAheadSlotCoversTruthTableAndSingleFactorControls)
+		{
+			using VpMotion::LaneAhead::LiveOutputsSafeForAheadSlot;
+			const bool bools[] = { false, true };
+			const size_t drawIndices[] = { 0u, 1u, 2u, 3u, 4u };
+			const size_t phaseCounts[] = { 0u, 1u, 2u, 3u };
+			int positiveCount = 0;
+			int negativeCount = 0;
+
+			for (bool warpRendered : bools)
+			{
+				for (bool timelineActive : bools)
+				{
+					for (size_t drawIndex : drawIndices)
+					{
+						for (size_t phaseCount : phaseCounts)
+						{
+							for (bool repeatQueued : bools)
+							{
+								const bool timelineSafe = !timelineActive || (phaseCount > 0u && drawIndex >= phaseCount);
+								const bool expected = warpRendered && !repeatQueued && timelineSafe;
+								const bool got = LiveOutputsSafeForAheadSlot(
+									warpRendered, timelineActive, drawIndex, phaseCount, repeatQueued);
+								Assert::AreEqual(expected, got,
+									L"#1131 #1: LiveOutputsSafeForAheadSlot must match contract truth table");
+								if (got)
+									++positiveCount;
+								else
+									++negativeCount;
+							}
+						}
+					}
+				}
+			}
+
+			// Exact partition over 2 * 2 * 5 * 4 * 2 = 160 states: 20 non-timeline + 9 timeline-final = 29 positive, 131 negative.
+			Assert::AreEqual(29, positiveCount, L"exactly 29 positive combinations in truth table");
+			Assert::AreEqual(131, negativeCount, L"exactly 131 negative combinations in truth table");
+
+			// Positive baselines: final Stage B draw (drawIndex == phaseCount > 0) and non-timeline single refresh.
+			Assert::IsTrue(LiveOutputsSafeForAheadSlot(true, true, 3u, 3u, false),
+				L"positive baseline: final Stage B draw (drawIndex == phaseCount == 3)");
+			Assert::IsTrue(LiveOutputsSafeForAheadSlot(true, true, 1u, 1u, false),
+				L"positive baseline: single-phase Stage B final draw (1 == 1)");
+			Assert::IsTrue(LiveOutputsSafeForAheadSlot(true, false, 0u, 0u, false),
+				L"positive baseline: non-timeline single refresh");
+
+			// Single-factor negative controls flipping one condition from each positive baseline.
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(false, true, 3u, 3u, false),
+				L"negative control: !warpRendered (source-warp mode) on final Stage B draw");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(false, false, 0u, 0u, false),
+				L"negative control: !warpRendered (source-warp mode) on non-timeline refresh");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 3u, 3u, true),
+				L"negative control: repeatNextQueued == true on final Stage B draw");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, false, 0u, 0u, true),
+				L"negative control: repeatNextQueued == true on non-timeline refresh");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 0u, 0u, false),
+				L"negative control: vpTimelineActive && vpPlannedPhaseCount == 0 (draw 0)");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 1u, 0u, false),
+				L"negative control: vpTimelineActive && vpPlannedPhaseCount == 0 (draw 1)");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 0u, 3u, false),
+				L"negative control: vpTimelineActive && drawIndex 0 < phaseCount 3");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 1u, 3u, false),
+				L"negative control: vpTimelineActive && drawIndex 1 < phaseCount 3");
+			Assert::IsFalse(LiveOutputsSafeForAheadSlot(true, true, 2u, 3u, false),
+				L"negative control: vpTimelineActive && drawIndex 2 < phaseCount 3");
+		}
+
+		// #1131 #1 (CFA-3B): NoteHostLaneAhead(key, false, liveOutputsHeldForRepeats=true) withdraws the SpareHost
+		// slot job (SpareHost::Fire returns Off without running the bound matcher) while keeping the "P3 ahead"
+		// analysis-lane raise steady across refreshes; NoteHostLaneAhead(key, false, false) on the final draw
+		// re-registers and runs the slot job once. Negative control: liveOutputsHeldForRepeats=false runs immediately.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NoteHostLaneAheadWithLiveOutputsHeldWithdrawsSlotJobWhileKeepingLaneRaise)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NoteHostLaneAheadWithLiveOutputsHeldWithdrawsSlotJobWhileKeepingLaneRaise)
+		{
+			class HostLaneDemand : public RecordingDemand
+			{
+			public:
+				HostLaneDemand(const void* host, SpareHost* spare)
+					: host_(host)
+					, spare_(spare)
+					, memo_(std::make_shared<VpSkeleton::SkeletonMemo>())
+				{
+					VpSkeleton::GraphSettings gs;
+					gs.dims = VpSkeleton::Dims{ 1920, 1080 };
+					gs.laneLead = 3;
+					gs.queueDepth = 6;
+					gs.lookAheadWalk = 2;
+					graph_ = std::make_shared<const VpSkeleton::Graph>(VpSkeleton::Catalog::FullGraph(gs));
+					memo_->SetRenderThread(std::this_thread::get_id());
+					VpSkeleton::OwnerFill p13Fill;
+					p13Fill.view = true;
+					p13Fill.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+						VpSkeleton::OwnerFillOutput& out) {
+						out.gpu.resource = reinterpret_cast<void*>(static_cast<uintptr_t>(req.seq));
+						out.gpu.bytes = 0u;
+						return true;
+					};
+					const auto reg = memo_->RegisterOwnerFill(
+						VpSkeleton::kP13SourceRing, AcquireForm::Gpu, "input/capture (queue + early upload)", p13Fill);
+					Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered,
+						L"precondition: P13 view owner fill registered");
+				}
+
+				VpSkeleton::SpareHost* SpareHostOf(const void* h) override
+				{
+					return h == host_ ? spare_ : nullptr;
+				}
+				std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* h) const override
+				{
+					return h == host_ ? graph_ : std::shared_ptr<const VpSkeleton::Graph>();
+				}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == host_)
+					{
+						fm.memo = memo_;
+						fm.host = h;
+						fm.seq = seq;
+					}
+					return fm;
+				}
+
+			private:
+				const void* host_ = nullptr;
+				SpareHost* spare_ = nullptr;
+				std::shared_ptr<const VpSkeleton::Graph> graph_;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo_;
+			};
+
+			const std::atomic<bool> lowLatency{ false };
+			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };
+			const auto makeProducerInputs = [&]() {
+				VectorEngine::ProducerInputs in;
+				in.lowLatency = &lowLatency;
+				in.queuedFutureFrames = &queued;
+				in.dejudderPresent = true;
+				in.dejudderEstimating = true;
+				in.dejudderCanEngage = false;
+				return in;
+			};
+			const std::string keyOn = "on";
+
+			// 1. Negative control on the exact same host wiring: liveOutputsHeldForRepeats == false registers
+			// immediately, holds the "P3 ahead" lane raise, and runs the bound matcher once on PostPresent.
+			{
+				int renderer = 0;
+				const void* const host = &renderer;
+				SpareHost spare;
+				HostLaneDemand demand(host, &spare);
+				DemandHubScope hub(&demand);
+				VpSkeleton::QueueWindowBoard board;
+				PublishQueueAt(board, kRenderFrame);
+				FakeMatcher matcher;
+
+				VectorEngine engine(host);
+				engine.SetQueueWindowBoard(&board);
+				engine.BindLaneAheadEstimate(matcher.Fn());
+				engine.PlanProducer(makeProducerInputs());
+				engine.NoteHostLaneAhead(keyOn, false, false);
+
+				Assert::IsTrue(engine.LaneAheadRegistered(),
+					L"negative control: liveOutputsHeldForRepeats=false registers immediately");
+				Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount(),
+					L"negative control: one P3 job in the host SpareHost");
+				Assert::AreEqual(1, demand.P3Raises(host),
+					L"negative control: P3 ahead lane raise is held");
+				const VpSkeleton::SpareReport rep = Present(spare, kRenderFrame);
+				Assert::IsTrue(rep.outcome == VpSkeleton::SpareOutcome::Ran,
+					L"negative control: SpareHost::Fire runs the P3 slot job immediately");
+				Assert::AreEqual<size_t>(1u, matcher.pairs.size(),
+					L"negative control: bound matcher runs once for (N+1, N+2)");
+				Assert::AreEqual<uint64_t>(kRenderFrame + 1u, matcher.pairs[0].from);
+				Assert::AreEqual<uint64_t>(kRenderFrame + 2u, matcher.pairs[0].to);
+			}
+
+			// 2. Protected path: holding live outputs across intermediate Stage B draws withdraws the SpareHost job
+			// (both from an already-registered state and before running), keeps "P3 ahead" lane raise held, and
+			// releasing liveOutputsHeldForRepeats on the final draw re-registers and runs the bound matcher once.
+			{
+				int renderer = 0;
+				const void* const host = &renderer;
+				SpareHost spare;
+				HostLaneDemand demand(host, &spare);
+				DemandHubScope hub(&demand);
+				VpSkeleton::QueueWindowBoard board;
+				FakeMatcher matcher;
+				{
+					VectorEngine engine(host);
+					engine.SetQueueWindowBoard(&board);
+					engine.BindLaneAheadEstimate(matcher.Fn());
+
+					// Frame N-1 completes final draw -> job registered and lane raise held before frame N arrives.
+					PublishQueueAt(board, kRenderFrame - 1u);
+					engine.PlanProducer(makeProducerInputs());
+					engine.NoteHostLaneAhead(keyOn, false, false);
+					Assert::IsTrue(engine.LaneAheadRegistered(),
+						L"precondition: slot registered from prior frame's final draw");
+					Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
+					Assert::AreEqual(1, demand.P3Raises(host),
+						L"precondition: P3 ahead lane raise active");
+
+					// Frame N intermediate Stage B refresh (liveOutputsHeldForRepeats = true): must withdraw the
+					// SpareHost job so (A, B) live outputs are not clobbered, while keeping the lane raise steady.
+					PublishQueueAt(board, kRenderFrame);
+					engine.PlanProducer(makeProducerInputs());
+					engine.NoteHostLaneAhead(keyOn, false, true);
+
+					Assert::IsFalse(engine.LaneAheadRegistered(),
+						L"#1131 #1: liveOutputsHeldForRepeats=true must withdraw the SpareHost job");
+					Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount(),
+						L"#1131 #1: SpareHost must hold zero jobs while live outputs are held");
+					Assert::AreEqual(1, demand.P3Raises(host),
+						L"#1131 #1: P3 ahead analysis-lane raise must stay held across refreshes");
+					const VpSkeleton::SpareReport heldReport = Present(spare, kRenderFrame);
+					Assert::IsTrue(heldReport.outcome == VpSkeleton::SpareOutcome::Off,
+						L"#1131 #1: SpareHost::Fire must return Off while live outputs are held");
+					Assert::IsTrue(matcher.pairs.empty(),
+						L"#1131 #1: bound matcher must NOT run while live outputs are held");
+
+					// Final Stage B draw of the same source frame N (liveOutputsHeldForRepeats = false):
+					// re-registers the slot job, keeps the lane raise held, and runs the bound matcher once.
+					engine.NoteHostLaneAhead(keyOn, false, false);
+					Assert::IsTrue(engine.LaneAheadRegistered(),
+						L"#1131 #1: final draw (liveOutputsHeldForRepeats=false) re-registers the slot job");
+					Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount(),
+						L"#1131 #1: one P3 job back in SpareHost on final draw");
+					Assert::AreEqual(1, demand.P3Raises(host),
+						L"#1131 #1: P3 ahead lane raise remains held on final draw");
+					const VpSkeleton::SpareReport finalReport = Present(spare, kRenderFrame);
+					Assert::IsTrue(finalReport.outcome == VpSkeleton::SpareOutcome::Ran,
+						L"#1131 #1: SpareHost::Fire runs on final draw");
+					Assert::AreEqual<size_t>(1u, matcher.pairs.size(),
+						L"#1131 #1: bound matcher runs exactly once on final draw");
+					Assert::AreEqual<uint64_t>(kRenderFrame + 1u, matcher.pairs[0].from);
+					Assert::AreEqual<uint64_t>(kRenderFrame + 2u, matcher.pairs[0].to);
+
+					// Original pathway even with liveOutputsHeldForRepeats=true must still withdraw the lane raise.
+					engine.NoteHostLaneAhead(keyOn, true, true);
+					Assert::IsFalse(engine.LaneAheadRegistered(), L"Original pathway keeps job withdrawn");
+					Assert::AreEqual(0, demand.P3Raises(host),
+						L"Original pathway must withdraw the P3 ahead raise even when liveOutputsHeldForRepeats=true");
+				}
+				Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount(), L"teardown leaves SpareHost empty");
+				Assert::AreEqual(0, demand.P3Raises(host), L"teardown leaves zero P3 raises");
+			}
+		}
 	};
 }

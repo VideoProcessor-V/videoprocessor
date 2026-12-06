@@ -9,6 +9,7 @@
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceCountsRing.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/core/VramUsers.h>
 
 #include <chrono>
 #include <memory>
@@ -2421,6 +2422,284 @@ namespace VideoProcessorTest
 			Assert::IsTrue(warp.Estimate(a.planes, b.planes), L"estimate with camSeedWanted=false invokes ReleaseCameraSeed");
 			Assert::IsFalse(warp.LastCameraSeed(camSeed), L"camera seed remains absent after release");
 			Assert::IsTrue(warp.CameraSeedError().empty(), L"RA1-M4: ReleaseCameraSeed must clear CameraSeedError");
+		}
+
+		// #1131 #3 (P-NVOF-SPLIT): when lowRes is active (HalvesForSearch() == true), the inner matcher allocates
+		// the camera seed textures and declares kUserNvofCamera VRAM. Transitioning HalvesForSearch() to false
+		// (e.g. tall -> non-tall source while settings.lowRes stays true so inner persists) with camSeedWanted = false
+		// (or with camSeedWanted = true and no camera flow on the outer pair) must release inner's camera-seed
+		// textures, withdraw kUserNvofCamera VRAM back to baseline (0 B added), and clear CameraSeedError().
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError)
+		{
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu, "LowResOffTransitionReleasesInnerCameraSeedVramAndClearsStaleError",
+				fixture.Create(), "libplacebo WARP/GPU device unavailable"))
+				return;
+			pl_gpu gpu = fixture.Gpu();
+
+			auto makeFlow = [](int hw, int hh) {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = hw;
+				flow->halfH = hh;
+				flow->gridW = (hw + 3) / 4;
+				flow->gridH = (hh + 3) / 4;
+				const size_t n = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2u;
+				flow->forward.assign(n, static_cast<int16_t>(32));
+				flow->backward.assign(n, static_cast<int16_t>(-32));
+				return flow;
+			};
+			auto nvofCameraVramBytes = []() -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				for (const auto& kv : snap.heldById)
+					if (kv.first == VpSkeleton::kUserNvofCamera)
+						return kv.second;
+				return 0u;
+			};
+
+			// Tall (128x1536): 1536^2 >= 2 * 1080^2 -> HalvesForSearch() == true; inner halfW = 32, halfH = 384.
+			// Short (128x256): 256^2 < 2 * 1080^2 -> HalvesForSearch() == false while settings.lowRes stays true.
+			constexpr int kPairW = 128;
+			constexpr int kTallH = 1536;
+			constexpr int kShortH = 256;
+			auto lumaA = [](int x, int y) {
+				return DejudderTexture(x, y);
+			};
+			auto chromaA = [](int x, int y, int c) {
+				return DejudderTexture(x * 2, y, 7 + c);
+			};
+			auto lumaB = [](int x, int y) {
+				return DejudderTexture(x - 12, y - 6);
+			};
+			auto chromaB = [](int x, int y, int c) {
+				return DejudderTexture((x - 6) * 2, y - 6, 7 + c);
+			};
+			const DejudderFrame tallFa = MakeDejudderFrame(kPairW, kTallH, lumaA, chromaA);
+			const DejudderFrame tallFb = MakeDejudderFrame(kPairW, kTallH, lumaB, chromaB);
+			const DejudderFrame shortFa = MakeDejudderFrame(kPairW, kShortH, lumaA, chromaA);
+			const DejudderFrame shortFb = MakeDejudderFrame(kPairW, kShortH, lumaB, chromaB);
+			DejudderGpuPlanes tallA;
+			DejudderGpuPlanes tallB;
+			DejudderGpuPlanes shortA;
+			DejudderGpuPlanes shortB;
+			UploadDejudderFrame(gpu, tallFa, tallA);
+			UploadDejudderFrame(gpu, tallFb, tallB);
+			UploadDejudderFrame(gpu, shortFa, shortA);
+			UploadDejudderFrame(gpu, shortFb, shortB);
+
+			const auto innerShared = makeFlow(kPairW / 4, kTallH / 4);
+			const auto innerValidCam = makeFlow(kPairW / 4, kTallH / 4);
+			const auto innerWrongCam = makeFlow(kPairW / 8, kTallH / 8);
+			const auto shortShared = makeFlow(kPairW / 2, kShortH / 2);
+
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.lowRes = true;
+			settings.opticalFlow = true;
+			settings.opticalFlowCandidate = true;
+			settings.opticalFlowSeed = true;
+			settings.estCandidates = true;
+			settings.opticalFlowCostTrust = false;
+			settings.opticalFlowFbCheck = false;
+
+			const uint64_t baselineVram = nvofCameraVramBytes();
+			{
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				Dejudder::MotionWarp::SeedState camSeed;
+
+				// Negative control 1: with lowRes active (HalvesForSearch == true), inner allocates camera seed
+				// textures and declares kUserNvofCamera VRAM > baseline.
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(innerShared);
+				warp.SetExternalCameraFlow(innerValidCam);
+				Assert::IsTrue(warp.Estimate(tallA.planes, tallB.planes),
+					L"negative control: tall lowRes estimate with camera seed");
+				Assert::AreEqual(1, warp.SearchHalvings(),
+					L"negative control: tall input must halve for search (lowRes inner active)");
+				Assert::IsTrue(warp.LastCameraSeed(camSeed),
+					L"negative control: inner must populate LastCameraSeed");
+				Assert::AreEqual(1, camSeed.halvings, L"negative control: camera seed owned by inner");
+				Assert::IsTrue(warp.CameraSeedError().empty(), L"negative control: valid camera seed has no error");
+				const uint64_t allocatedVram = nvofCameraVramBytes();
+				Assert::IsTrue(allocatedVram > baselineVram,
+					L"negative control: inner camera seed must declare kUserNvofCamera VRAM > baseline");
+
+				// Negative control 2: plant a real CameraSeedError on inner via mismatched camera flow.
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(innerShared);
+				warp.SetExternalCameraFlow(innerWrongCam);
+				Assert::IsTrue(warp.Estimate(tallA.planes, tallB.planes),
+					L"negative control: tall lowRes estimate with mismatched camera flow");
+				Assert::IsFalse(warp.LastCameraSeed(camSeed),
+					L"negative control: mismatched camera flow leaves LastCameraSeed absent");
+				Assert::IsFalse(warp.CameraSeedError().empty(),
+					L"negative control: mismatched camera flow sets inner CameraSeedError");
+				Assert::IsTrue(nvofCameraVramBytes() > baselineVram,
+					L"negative control: inner still holds kUserNvofCamera VRAM before transition");
+
+				// Transition HalvesForSearch() -> false (short frame; settings.lowRes stays true so inner persists)
+				// and camSeedWanted -> false: inner's camera-seed textures, VRAM, and stale error must all clear.
+				warp.SetCameraSeedWanted(false);
+				warp.SetExternalFlow(shortShared);
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(shortA.planes, shortB.planes),
+					L"#1131 #3: transition to non-lowRes with camSeedWanted=false");
+				Assert::AreEqual(0, warp.SearchHalvings(),
+					L"#1131 #3: short input disables HalvesForSearch()");
+				Assert::IsFalse(warp.LastCameraSeed(camSeed),
+					L"#1131 #3: camera seed must be absent after transition");
+				Assert::AreEqual(baselineVram, nvofCameraVramBytes(),
+					L"#1131 #3: kUserNvofCamera VRAM must withdraw to baseline (0 B added)");
+				Assert::IsTrue(warp.CameraSeedError().empty(),
+					L"#1131 #3: stale inner CameraSeedError must clear after transition");
+
+				// Also verify HalvesForSearch() -> false while camSeedWanted stays true (else-branch release):
+				// re-allocate on inner first, then switch to short frame without camera flow.
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(innerShared);
+				warp.SetExternalCameraFlow(innerValidCam);
+				Assert::IsTrue(warp.Estimate(tallA.planes, tallB.planes),
+					L"re-allocate inner camera seed for else-branch release check");
+				Assert::IsTrue(nvofCameraVramBytes() > baselineVram,
+					L"precondition: inner re-declared kUserNvofCamera VRAM");
+
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(shortShared);
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(shortA.planes, shortB.planes),
+					L"#1131 #3: transition to non-lowRes while camSeedWanted=true");
+				Assert::AreEqual(0, warp.SearchHalvings(), L"short input disables HalvesForSearch()");
+				Assert::AreEqual(baselineVram, nvofCameraVramBytes(),
+					L"#1131 #3: else-branch must release inner kUserNvofCamera VRAM when lowRes turns off");
+				Assert::IsTrue(warp.CameraSeedError().empty(),
+					L"#1131 #3: CameraSeedError must remain empty after else-branch release");
+			}
+			Assert::AreEqual(baselineVram, nvofCameraVramBytes(),
+				L"destructor must leave kUserNvofCamera VRAM at baseline");
+		}
+
+		// #1131 #3 (P-NVOF-SPLIT): a camera-seed error on pair N must clear to "" on pair N+1 when pair N+1
+		// has null externalCameraFlow, is unseeded (!seeded), or skips the matcher on a cut/flash, even while
+		// camSeedWanted remains true. Verified on both full-res (tall=0) and lowRes inner (tall=1) paths.
+		BEGIN_TEST_METHOD_ATTRIBUTE(StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded)
+		{
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu, "StaleCameraSeedErrorClearsOnNextPairWithoutCameraFlowOrUnseeded",
+				fixture.Create(), "libplacebo WARP/GPU device unavailable"))
+				return;
+			pl_gpu gpu = fixture.Gpu();
+
+			auto makeFlow = [](int hw, int hh) {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = hw;
+				flow->halfH = hh;
+				flow->gridW = (hw + 3) / 4;
+				flow->gridH = (hh + 3) / 4;
+				const size_t n = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2u;
+				flow->forward.assign(n, static_cast<int16_t>(32));
+				flow->backward.assign(n, static_cast<int16_t>(-32));
+				return flow;
+			};
+
+			for (int tall = 0; tall < 2; ++tall)
+			{
+				const int w = tall ? 128 : kW;
+				const int h = tall ? 1536 : kH;
+				const int searchHalfW = tall ? (w / 4) : (w / 2);
+				const int searchHalfH = tall ? (h / 4) : (h / 2);
+				auto lumaA = [](int x, int y) {
+					return DejudderTexture(x, y);
+				};
+				auto chromaA = [](int x, int y, int c) {
+					return DejudderTexture(x * 2, y, 7 + c);
+				};
+				auto lumaB = [](int x, int y) {
+					return DejudderTexture(x - 12, y - 6);
+				};
+				auto chromaB = [](int x, int y, int c) {
+					return DejudderTexture((x - 6) * 2, y - 6, 7 + c);
+				};
+				const DejudderFrame fa = MakeDejudderFrame(w, h, lumaA, chromaA);
+				const DejudderFrame fb = MakeDejudderFrame(w, h, lumaB, chromaB);
+				DejudderGpuPlanes a;
+				DejudderGpuPlanes b;
+				UploadDejudderFrame(gpu, fa, a);
+				UploadDejudderFrame(gpu, fb, b);
+
+				const auto shared = makeFlow(searchHalfW, searchHalfH);
+				const auto wrongCam = makeFlow(searchHalfW / 2, searchHalfH / 2);
+
+				Dejudder::Settings settings = DejudderTestSettings();
+				settings.lowRes = (tall != 0);
+				settings.opticalFlow = true;
+				settings.opticalFlowCandidate = true;
+				settings.opticalFlowSeed = true;
+				settings.estCandidates = true;
+				settings.opticalFlowCostTrust = false;
+				settings.opticalFlowFbCheck = false;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				Dejudder::MotionWarp::SeedState sharedSeed;
+				Dejudder::MotionWarp::SeedState camSeed;
+
+				auto triggerPairNError = [&](const wchar_t* phase) {
+					warp.SetCameraGuidance(std::shared_ptr<const CameraModel::GuidanceFrame>());
+					warp.SetCameraSeedWanted(true);
+					warp.SetExternalFlow(shared);
+					warp.SetExternalCameraFlow(wrongCam);
+					Assert::IsTrue(warp.Estimate(a.planes, b.planes), phase);
+					Assert::AreEqual(tall ? 1 : 0, warp.SearchHalvings(), phase);
+					Assert::IsTrue(warp.LastSeed(sharedSeed), phase);
+					Assert::IsFalse(warp.LastCameraSeed(camSeed), phase);
+					Assert::IsFalse(warp.CameraSeedError().empty(), phase);
+					Assert::IsTrue(warp.CameraSeedError().find("size") != std::string::npos, phase);
+				};
+
+				// Case A: pair N triggers error (negative control), pair N+1 has null externalCameraFlow (seeded=true).
+				triggerPairNError(L"negative control A: pair N mismatched camera flow sets CameraSeedError");
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(shared);
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes),
+					L"#1131 #3 case A: pair N+1 with null externalCameraFlow");
+				Assert::IsTrue(warp.LastSeed(sharedSeed), L"case A: shared seed still active on pair N+1");
+				Assert::IsFalse(warp.LastCameraSeed(camSeed), L"case A: null camera flow leaves LastCameraSeed absent");
+				Assert::IsTrue(warp.CameraSeedError().empty(),
+					L"#1131 #3 case A: CameraSeedError must clear to empty on pair N+1 with null externalCameraFlow");
+
+				// Case B: pair N triggers error (negative control), pair N+1 is unseeded (null externalFlow -> !seeded).
+				triggerPairNError(L"negative control B: pair N mismatched camera flow sets CameraSeedError");
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(std::shared_ptr<const MotionAhead::Flow>());
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes),
+					L"#1131 #3 case B: pair N+1 unseeded (!seeded)");
+				Assert::IsFalse(warp.LastSeed(sharedSeed), L"case B: pair N+1 is unseeded");
+				Assert::IsFalse(warp.LastCameraSeed(camSeed), L"case B: LastCameraSeed absent when unseeded");
+				Assert::IsTrue(warp.CameraSeedError().empty(),
+					L"#1131 #3 case B: CameraSeedError must clear to empty on unseeded pair N+1");
+
+				// Case C: pair N triggers error (negative control), pair N+1 skips matcher on cut/flash guidance.
+				triggerPairNError(L"negative control C: pair N mismatched camera flow sets CameraSeedError");
+				auto cutGuidance = std::make_shared<CameraModel::GuidanceFrame>();
+				cutGuidance->active = true;
+				cutGuidance->skipMatcher = true;
+				warp.SetCameraGuidance(cutGuidance);
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(shared);
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes),
+					L"#1131 #3 case C: pair N+1 cut-skip guidance");
+				Assert::IsTrue(warp.CameraGuidanceUsed().matcherSkipped, L"case C: matcherSkipped reported");
+				Assert::IsFalse(warp.LastCameraSeed(camSeed), L"case C: LastCameraSeed absent on cut-skip");
+				Assert::IsTrue(warp.CameraSeedError().empty(),
+					L"#1131 #3 case C: CameraSeedError must clear to empty on cut-skip pair N+1");
+			}
 		}
 	};
 }

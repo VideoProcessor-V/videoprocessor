@@ -1080,5 +1080,163 @@ namespace VectorDemandTest
 				Assert::IsTrue(Same(DecideForHost(off), Decision()), L"disabled: the default decision");
 			}
 		}
+
+		// #1131 #2 (CFA-2): ReuseOnly must be evaluated BEFORE stripping SourceStatistics into noPairs.
+		// Mixed reuse-only wants (SourceMonitorPan + DebandHold/DetailPulse/GrainMap, MotionIntent + DebandHold)
+		// and statistics reuse-only wants alone without a starter or synthesisRunsProducer must stay in the
+		// designed ReuseOnly idle state with noPairs == 0, affected == 0, and zero FallbackCatalog entries,
+		// regardless of pairsDeliberatelyOff. Same-input negative controls prove synthesisRunsProducer or a
+		// starter still routes SourceMonitorPan/MotionIntent into noPairs.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReuseOnlyTakesPrecedenceOverNoPairsForMixedAndStatisticsWants)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReuseOnlyTakesPrecedenceOverNoPairsForMixedAndStatisticsWants)
+		{
+			auto checkIdleCase = [](std::initializer_list<Consumer> wants, unsigned expectedMask,
+				const char* expectedName, bool pairsDeliberatelyOff, const wchar_t* label)
+			{
+				Input in = Make(wants);
+				in.synthesisRunsProducer = false;
+				in.pairsExpected = false;
+				in.pairsDeliberatelyOff = pairsDeliberatelyOff;
+				const Decision d = DecideForHost(in);
+
+				Assert::IsTrue(d.mode == Mode::Off, label);
+				Assert::IsTrue(d.reason == Reason::ReuseOnly, label);
+				Assert::AreEqual(0u, d.served, label);
+				Assert::AreEqual(0u, d.noPairs, label);
+				Assert::AreEqual(expectedMask, d.unserved, label);
+				Assert::AreEqual(d.unserved, d.reuseOnly, label);
+				Assert::IsFalse(d.producer || d.estimate || d.matcherFallback, label);
+
+				const std::string idle = ReuseIdleText(d);
+				const std::string line = StatusLine(d);
+				Assert::AreEqual(idle, line, label);
+				Assert::IsTrue(idle.find(expectedName) != std::string::npos, label);
+				Assert::IsTrue(line.find(expectedName) != std::string::npos, label);
+
+				EngineFacts facts;
+				facts.decision = d;
+				facts.opticalFlow = !pairsDeliberatelyOff;
+				facts.nvofStartError = !pairsDeliberatelyOff;
+				facts.producerRunning = false;
+				const MotionEngineStatus st = DeriveEngineStatus(facts);
+				Assert::IsTrue(st.state == MotionEngineState::Off, label);
+				Assert::IsTrue(st.reason == MotionEngineReason::None, label);
+				Assert::AreEqual(0u, st.reasons, label);
+				Assert::AreEqual(0u, st.affected, label);
+				Assert::IsFalse(FallbackCatalog::VectorEngine(d).engaged, label);
+				Assert::IsFalse(FallbackCatalog::MotionEngine(st).engaged, label);
+			};
+
+			const bool offModes[] = { false, true };
+			for (bool deliberatelyOff : offModes)
+			{
+				// Mixed reuse-only wants: SourceMonitorPan + DebandHold/DetailPulse/GrainMap.
+				checkIdleCase(
+					{ Consumer::SourceMonitorPan, Consumer::DebandHold, Consumer::DetailPulse, Consumer::GrainMap },
+					Bit(Consumer::SourceMonitorPan) | Bit(Consumer::DebandHold) |
+						Bit(Consumer::DetailPulse) | Bit(Consumer::GrainMap),
+					"source monitor", deliberatelyOff, L"#1131 #2 mixed SourceMonitorPan + field reuse-only");
+
+				// Mixed reuse-only wants: MotionIntent + DebandHold.
+				checkIdleCase(
+					{ Consumer::MotionIntent, Consumer::DebandHold },
+					Bit(Consumer::MotionIntent) | Bit(Consumer::DebandHold),
+					"intent", deliberatelyOff, L"#1131 #2 mixed MotionIntent + DebandHold");
+
+				// Mixed reuse-only wants: both statistics consumers + GrainMap.
+				checkIdleCase(
+					{ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::GrainMap },
+					Bit(Consumer::SourceMonitorPan) | Bit(Consumer::MotionIntent) | Bit(Consumer::GrainMap),
+					"source monitor, intent", deliberatelyOff, L"#1131 #2 mixed both stats + GrainMap");
+			}
+
+			// Statistics reuse-only alone with pairsExpected == false, pairsDeliberatelyOff == false.
+			checkIdleCase(
+				{ Consumer::SourceMonitorPan },
+				Bit(Consumer::SourceMonitorPan),
+				"source monitor", false, L"#1131 #2 SourceMonitorPan alone");
+			checkIdleCase(
+				{ Consumer::MotionIntent },
+				Bit(Consumer::MotionIntent),
+				"intent", false, L"#1131 #2 MotionIntent alone");
+			checkIdleCase(
+				{ Consumer::SourceMonitorPan, Consumer::MotionIntent },
+				Bit(Consumer::SourceMonitorPan) | Bit(Consumer::MotionIntent),
+				"source monitor, intent", false, L"#1131 #2 SourceMonitorPan + MotionIntent alone");
+
+			// Mandatory same-input negative controls (Rule 3):
+			// 1) Mixed reuse-only with synthesisRunsProducer = true -> Forward + SourceMonitorPan/MotionIntent in noPairs.
+			{
+				Input in = Make({ Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::DebandHold });
+				in.synthesisRunsProducer = true;
+				in.pairsExpected = false;
+				in.pairsDeliberatelyOff = false;
+				const Decision d = DecideForHost(in);
+				const unsigned statsMask = Bit(Consumer::SourceMonitorPan) | Bit(Consumer::MotionIntent);
+				Assert::IsTrue(d.mode == Mode::Forward && d.reason == Reason::Forward,
+					L"negative control: mixed with synthesisRunsProducer=true runs Forward");
+				Assert::AreEqual(Bit(Consumer::DebandHold), d.served,
+					L"negative control: DebandHold served via matcher fallback");
+				Assert::AreEqual(statsMask, d.noPairs,
+					L"negative control: stats consumers land in noPairs when producer runs");
+				Assert::AreEqual(0u, d.reuseOnly,
+					L"negative control: reuseOnly stays 0 when producer runs");
+				Assert::IsTrue(FallbackCatalog::VectorEngine(d).engaged,
+					L"negative control: VectorEngine fallback engages on real noPairs");
+			}
+
+			// 2) Mixed reuse-only + starter (SigmaDelta) with synthesisRunsProducer = false -> Forward + stats in noPairs.
+			{
+				Input in = Make({ Consumer::SourceMonitorPan, Consumer::DebandHold, Consumer::SigmaDelta });
+				in.synthesisRunsProducer = false;
+				in.pairsExpected = false;
+				in.pairsDeliberatelyOff = false;
+				const Decision d = DecideForHost(in);
+				Assert::IsTrue(d.mode == Mode::Forward && d.reason == Reason::Forward,
+					L"negative control: starter SigmaDelta runs Forward");
+				Assert::AreEqual(Bit(Consumer::DebandHold) | Bit(Consumer::SigmaDelta), d.served,
+					L"negative control: starter and DebandHold served via matcher fallback");
+				Assert::AreEqual(Bit(Consumer::SourceMonitorPan), d.noPairs,
+					L"negative control: SourceMonitorPan lands in noPairs with starter present");
+				Assert::AreEqual(0u, d.reuseOnly,
+					L"negative control: reuseOnly stays 0 with starter present");
+				Assert::IsTrue(FallbackCatalog::VectorEngine(d).engaged,
+					L"negative control: VectorEngine fallback engages with starter + noPairs");
+			}
+
+			// 3) Statistics-only with synthesisRunsProducer = true -> Off + Reason::NoPairs + noPairs == statsMask.
+			{
+				Input in = Make({ Consumer::SourceMonitorPan, Consumer::MotionIntent });
+				in.synthesisRunsProducer = true;
+				in.pairsExpected = false;
+				in.pairsDeliberatelyOff = false;
+				const Decision d = DecideForHost(in);
+				const unsigned statsMask = Bit(Consumer::SourceMonitorPan) | Bit(Consumer::MotionIntent);
+				Assert::IsTrue(d.mode == Mode::Off && d.reason == Reason::NoPairs,
+					L"negative control: stats-only with synthesisRunsProducer=true returns Reason::NoPairs");
+				Assert::AreEqual(statsMask, d.noPairs,
+					L"negative control: stats-only lands in noPairs when producer runs");
+				Assert::AreEqual(0u, d.reuseOnly,
+					L"negative control: stats-only reuseOnly stays 0 when producer runs");
+				Assert::IsTrue(FallbackCatalog::VectorEngine(d).engaged,
+					L"negative control: VectorEngine fallback engages on stats-only NoPairs");
+			}
+
+			// 4) Competitive low latency (queueAheadCapacity == 0) still precedes ReuseOnly even when pairsExpected == false.
+			{
+				Input in = Make({ Consumer::SourceMonitorPan, Consumer::DebandHold });
+				in.synthesisRunsProducer = false;
+				in.pairsExpected = false;
+				in.lowLatency = true;
+				in.queueAheadCapacity = 0;
+				const Decision d = DecideForHost(in);
+				Assert::IsTrue(d.mode == Mode::Off && d.reason == Reason::BackwardDepth0,
+					L"negative control: competitive low latency stays BackwardDepth0 ahead of ReuseOnly");
+				Assert::AreEqual(0u, d.reuseOnly);
+				Assert::AreEqual(0u, d.noPairs);
+			}
+		}
 	};
 }
