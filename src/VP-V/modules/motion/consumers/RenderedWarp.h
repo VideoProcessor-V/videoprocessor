@@ -150,7 +150,8 @@ namespace DejudderRendered
 		bool Run(pl_tex cached, pl_tex field, pl_tex frameTrust, float minTrustedShare,
 			float shift, const Geometry& geometry, pl_tex& out, pl_tex subField = nullptr,
 			const Dejudder::Settings* matcher = nullptr, pl_tex camera = nullptr, pl_tex pixelMask = nullptr,
-			pl_tex vectorOk = nullptr, pl_tex* displacementOut = nullptr, float stepFraction = 1.0f, const float* homography = nullptr, pl_tex cameraLabels = nullptr);
+			pl_tex vectorOk = nullptr, pl_tex* displacementOut = nullptr, float stepFraction = 1.0f,
+			const float* homography = nullptr, pl_tex cameraLabels = nullptr, float cameraWeight = 1.0f);
 		// displacementOut (planner D2): when given, also the displacement each
 		// output pixel's content was moved by, times stepFraction (the share of
 		// this extra's shift since the previous present): rgba16f at the
@@ -189,7 +190,8 @@ namespace DejudderRendered
 		// at the full vector - for the sigma-delta on B's refresh.
 		bool Run(pl_tex field, pl_tex frameTrust, float minTrustedShare, float shiftStep, const Geometry& geometry,
 			int w, int h, pl_tex& out, pl_tex subField = nullptr, const Dejudder::Settings* matcher = nullptr,
-			pl_tex camera = nullptr, bool toNext = false, const float* homography = nullptr, pl_tex cameraLabels = nullptr);
+			pl_tex camera = nullptr, bool toNext = false, const float* homography = nullptr, pl_tex cameraLabels = nullptr,
+			float cameraWeight = 1.0f);
 		const std::string& Error() const { return error; }
 		static int Blocks(int pixels) { return (pixels + 15) / 16; }
 

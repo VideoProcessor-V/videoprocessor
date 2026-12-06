@@ -47,6 +47,7 @@ if (q.x < size.x && q.y < size.y) {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;   // source-luma pixels
         vec2 v = vec2(0.0);
         bool haveV = field_vector(lp, v);
+        bool fromCam = false;
         bool uncovered = false;
         vec2 v_bg = vec2(0.0);
         bool haveBg = false;
@@ -104,6 +105,7 @@ if (q.x < size.x && q.y < size.y) {
                     vec2 v1;
                     if (cam_flow(lp - phase * v, v1))
                         v = v1;
+                    fromCam = true;
                     haveV = true;
                 }
             }
@@ -153,21 +155,35 @@ if (q.x < size.x && q.y < size.y) {
                 // fp16 values can round one code away).
                 if (all(equal(sa, sb))) outv = sa;
 #endif
+#ifdef HAS_HOMOGRAPHY
+                if (fromCam && cam_weight < 1.0) {
+#ifdef FALLBACK_BLEND
+                    vec4 fb = mix(a0, b0, phase);
+#else
+                    vec4 fb = phase < 0.5 ? a0 : b0;
+#endif
+                    outv = mix(fb, outv, cam_weight);
+                }
+#endif
             }
         } else if (uncovered) {
+            vec4 bgOut = b0;
+            if (haveBg && dot(v_bg, v_bg) >= 0.00390625) {
+                vec2 pb = (lp + (1.0 - phase) * v_bg) / plane_scale;
+                bgOut = bilerp_b(pb);
+            }
+            outv = bgOut;
 #ifdef HAS_HOMOGRAPHY
             vec2 vh;
             if (cam_flow(lp, vh)) {
-                v_bg = vh;
-                haveBg = true;
+                vec4 camOut = b0;
+                if (dot(vh, vh) >= 0.00390625) {
+                    vec2 pbc = (lp + (1.0 - phase) * vh) / plane_scale;
+                    camOut = bilerp_b(pbc);
+                }
+                outv = (cam_weight < 1.0) ? mix(bgOut, camOut, cam_weight) : camOut;
             }
 #endif
-            if (!haveBg || dot(v_bg, v_bg) < 0.00390625) {
-                outv = b0;
-            } else {
-                vec2 pb = (lp + (1.0 - phase) * v_bg) / plane_scale;
-                outv = bilerp_b(pb);
-            }
         } else {
 #ifdef FALLBACK_BLEND
             outv = mix(a0, b0, phase);
@@ -205,7 +221,7 @@ bool cam_flow(vec2 lp, out vec2 v)
 {
     vec3 p = vec3(lp, 1.0);
     float denom = dot(cam_h2, p);
-    if (!(abs(denom) > 1e-6))
+    if (!(denom > 1e-6))
         return false;
     vec2 dst_p = vec2(dot(cam_h0, p), dot(cam_h1, p)) / denom;
     vec2 d = dst_p - lp;
@@ -318,6 +334,9 @@ vec4 hf = vec4(0.0);
 vec4 tg = vec4(0.0);
 bool synth = false;
 bool stillHere = false;   // unchanged content, no motion: the pixel itself (near-black fix)
+bool fromCam = false;
+bool uncoveredCamBlend = false;
+vec4 bgFallback = vec4(0.0);
 #ifdef EXACT_EQUAL
 bool exactSame = false;   // B3: A's and B's samples equal - the sample itself (criterion 1)
 vec4 exactValue = vec4(0.0);
@@ -384,6 +403,7 @@ if (inside) {
                     vec2 v1;
                     if (cam_flow(lp - phase * v, v1))
                         v = v1;
+                    fromCam = true;
                     haveV = true;
                 }
             }
@@ -459,9 +479,26 @@ if (inside) {
 #ifdef HAS_HOMOGRAPHY
             vec2 vh;
             if (cam_flow(lp, vh)) {
-                v_bg = vh;
-                haveBg = true;
-            }
+                if (cam_weight < 1.0) {
+                    if (haveBg && dot(v_bg, v_bg) >= 0.00390625) {
+                        vec2 pbb = (lp + (1.0 - phase) * v_bg) / plane_scale;
+                        bgFallback = cat_b(pbb);
+                    } else {
+                        bgFallback = b0;
+                    }
+                    uncoveredCamBlend = true;
+                }
+                if (dot(vh, vh) < 0.00390625) {
+                    outv = uncoveredCamBlend ? mix(bgFallback, b0, cam_weight) : b0;
+                    synth = false;
+                } else {
+                    vec2 pb = (lp + (1.0 - phase) * vh) / plane_scale;
+                    lo = LOW_B(pb);
+                    hf = cat_b(pb) - lo;
+                    tg = HF2_AT(src_b, LOW_B, pb);
+                    synth = true;
+                }
+            } else
 #endif
             if (!haveBg || dot(v_bg, v_bg) < 0.00390625) {
                 outv = b0;
@@ -514,6 +551,24 @@ if (inside) {
         if (exactSame) outv = exactValue;
 #endif
         if (stillHere) outv = texelFetch(src_a, q, 0);
+#ifdef HAS_HOMOGRAPHY
+        if (fromCam && cam_weight < 1.0 && !stillHere) {
+#ifdef FALLBACK_BLEND
+            vec4 a0f = texelFetch(src_a, q, 0);
+            vec4 b0f = texelFetch(src_b, q, 0);
+            vec4 laf = LOW_A(vec2(q) + vec2(0.5));
+            vec4 lbf = LOW_B(vec2(q) + vec2(0.5));
+            vec4 fbLo = mix(laf, lbf, phase);
+            vec4 fbHf = phase < 0.5 ? (a0f - laf) : (b0f - lbf);
+            vec4 fbOut = fbLo + fbHf;
+#else
+            vec4 fbOut = phase < 0.5 ? texelFetch(src_a, q, 0) : texelFetch(src_b, q, 0);
+#endif
+            outv = mix(fbOut, outv, cam_weight);
+        } else if (uncoveredCamBlend && cam_weight < 1.0) {
+            outv = mix(bgFallback, outv, cam_weight);
+        }
+#endif
     }
     imageStore(dst, q, outv);
 }
@@ -933,7 +988,9 @@ if (q.x < size.x && q.y < size.y)
 		const float camH0[3] = { motion.homography[0], motion.homography[1], motion.homography[2] };
 		const float camH1[3] = { motion.homography[3], motion.homography[4], motion.homography[5] };
 		const float camH2[3] = { motion.homography[6], motion.homography[7], motion.homography[8] };
-		pl_shader_var vars[12];
+		const float camWeight = (std::isfinite(motion.cameraWeight) && motion.cameraWeight > 0.0f)
+			? (std::min)(1.0f, motion.cameraWeight) : 0.0f;
+		pl_shader_var vars[14];
 		int numVars = 0;
 		vars[numVars++] = { pl_var_float("phase"), &t, true };
 		vars[numVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
@@ -951,6 +1008,7 @@ if (q.x < size.x && q.y < size.y)
 			vars[numVars++] = { pl_var_vec3("cam_h0"), camH0, true };
 			vars[numVars++] = { pl_var_vec3("cam_h1"), camH1, true };
 			vars[numVars++] = { pl_var_vec3("cam_h2"), camH2, true };
+			vars[numVars++] = { pl_var_float("cam_weight"), &camWeight, true };
 		}
 		if (hasLabels)
 		{
@@ -1019,11 +1077,14 @@ if (q.x < size.x && q.y < size.y)
 			return false;
 		}
 		Motion use = motion;
-		bool homographyFinite = use.hasHomography;
+		const float clampedCamWeight = (std::isfinite(use.cameraWeight) && use.cameraWeight > 0.0f)
+			? (std::min)(1.0f, use.cameraWeight) : 0.0f;
+		bool homographyFinite = use.hasHomography && clampedCamWeight > 0.0f;
 		for (int i = 0; i < 9 && homographyFinite; ++i)
 			if (!std::isfinite(use.homography[i]))
 				homographyFinite = false;
 		use.hasHomography = homographyFinite;
+		use.cameraWeight = clampedCamWeight;
 		if (!use.field || !use.frameTrust)
 		{
 			// No valid vectors: every position untrusted (the fallback), not a cut.
@@ -1034,6 +1095,7 @@ if (q.x < size.x && q.y < size.y)
 			fallbackMotion.frameTrust = noTrust;
 			fallbackMotion.minTrustedShare = motion.minTrustedShare;
 			fallbackMotion.hasHomography = use.hasHomography;
+			fallbackMotion.cameraWeight = use.cameraWeight;
 			for (int i = 0; i < 9; ++i)
 				fallbackMotion.homography[i] = use.homography[i];
 			fallbackMotion.cameraLabels = use.cameraLabels;

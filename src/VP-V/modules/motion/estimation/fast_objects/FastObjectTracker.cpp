@@ -1169,7 +1169,7 @@ namespace FastObjects
 		return false;
 	}
 
-	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA)
+	int FastObjectTracker::PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA, bool forceWake)
 	{
 		outWasDormant = false;
 		if (outStageA)
@@ -1237,6 +1237,13 @@ namespace FastObjects
 			repObs.camPrevToCur = IdentityHomography();
 			repObs.camPrevUsable = true;
 			repObs.picture = in.residual.picture;
+			if (repObs.picture.Empty() && in.residual.width > 0 && in.residual.height > 0 && in.residual.sourceScale > 0.0f)
+			{
+				repObs.picture.left = 0;
+				repObs.picture.top = 0;
+				repObs.picture.right = static_cast<int>(std::lround(static_cast<double>(in.residual.width) * static_cast<double>(in.residual.sourceScale)));
+				repObs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(in.residual.height) * static_cast<double>(in.residual.sourceScale)));
+			}
 			repObs.valid = true;
 			trajectory_.PushFrame(cfg, repObs);
 			NotePushed(in.frameIndex);
@@ -1275,7 +1282,7 @@ namespace FastObjects
 		{
 			currentMode_ = SchedulerMode::Dormant;
 			const bool skipAllowed = budgetDormant || cfg.dormantSkipAlternateFrames;
-			const bool skipThisFrame = skipAllowed && ((dormantTick_++ & 1u) != 0u);
+			const bool skipThisFrame = !forceWake && skipAllowed && ((dormantTick_++ & 1u) != 0u);
 			if (skipThisFrame)
 			{
 				AdvanceDormantScoutCam(in.frameIndex, in.residual);
@@ -1298,6 +1305,13 @@ namespace FastObjects
 				skipObs.camPrevUsable = in.residual.camPrevUsable;
 				skipObs.camSigmaPx = in.residual.camSigmaPx;
 				skipObs.picture = in.residual.picture;
+				if (skipObs.picture.Empty() && in.residual.width > 0 && in.residual.height > 0 && in.residual.sourceScale > 0.0f)
+				{
+					skipObs.picture.left = 0;
+					skipObs.picture.top = 0;
+					skipObs.picture.right = static_cast<int>(std::lround(static_cast<double>(in.residual.width) * static_cast<double>(in.residual.sourceScale)));
+					skipObs.picture.bottom = static_cast<int>(std::lround(static_cast<double>(in.residual.height) * static_cast<double>(in.residual.sourceScale)));
+				}
 				skipObs.blobCount = 0;
 				skipObs.causalMode = in.residual.causalTwoBack;
 				skipObs.cameraBridgeOnly = in.residual.camPrevUsable;
@@ -1589,11 +1603,11 @@ namespace FastObjects
 	}
 
 	bool FastObjectTracker::PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
-		bool stageAOk, uint32_t lagFrames, const TileDispatchSummary* gpuTileMeta)
+		bool stageAOk, uint32_t lagFrames, const TileDispatchSummary* gpuTileMeta, bool justWokeFromP7Scout)
 	{
 		SchedulerMode activeTier = SchedulerMode::ActiveT1;
 		bool wasDormant = false;
-		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr);
+		const int pre = PrePush(cfg, in, activeTier, wasDormant, nullptr, justWokeFromP7Scout);
 		if (pre != 1)
 			return pre == 2;
 
@@ -1613,14 +1627,30 @@ namespace FastObjects
 			ok = false;
 		}
 		effStageA.usedNoiseStandIn = effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && cfg.evaluationNoiseStandIn;
+		bool p7Wake = justWokeFromP7Scout;
+		bool dormantP7ScoutUsed = justWokeFromP7Scout;
 		if (wasDormant)
 		{
 			AdvanceDormantScoutCam(in.frameIndex, effResidual);
-			if (budgetTier_ != SchedulerMode::Dormant && !cfg.dormantSkipAlternateFrames)
+			if (!p7Wake && cfg.enableDormantP7Scout &&
+				effResidual.p7BlockResX != nullptr && effResidual.p7BlockResY != nullptr &&
+				effResidual.p7GridW > 0 && effResidual.p7GridH > 0)
+			{
+				dormantP7ScoutUsed = true;
+				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+				uint32_t p7TotalFound = 0u;
+				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
+				p7Wake = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
+					p7Clusters, p7Count, p7TotalFound);
+				if (p7Wake)
+					StoreDormantScoutPrev(in.frameIndex, in.timestampSec, p7Clusters, p7Count);
+			}
+			if (!p7Wake && budgetTier_ != SchedulerMode::Dormant && !cfg.dormantSkipAlternateFrames)
 				++dormantTick_;
 		}
-		return PostStageA(cfg, in, effResidual, effStageA, ok, activeTier, wasDormant,
-			sharedUnusable, lagFrames, false, false, false, gpuTileMeta);
+		return PostStageA(cfg, in, effResidual, effStageA, ok, activeTier,
+			wasDormant && !p7Wake,
+			sharedUnusable, lagFrames, dormantP7ScoutUsed, false, p7Wake, gpuTileMeta);
 	}
 
 	bool FastObjectTracker::PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
@@ -2322,6 +2352,9 @@ namespace FastObjects
 				tfi.residual.camNextUsable = job.camNextUsable;
 				tfi.residual.camSigmaPx = job.camSigmaPx;
 				tfi.residual.picture = job.picture;
+				tfi.residual.width = job.width;
+				tfi.residual.height = job.height;
+				tfi.residual.sourceScale = job.sourceScale;
 				tfi.residual.sceneDiscontinuity = job.sceneDiscontinuity;
 				tfi.residual.causalTwoBack = job.causalTwoBack;
 				tfi.residual.dtFromPrevSec = job.dtFromPrevSec;
@@ -2336,7 +2369,7 @@ namespace FastObjects
 				const FastObjectTracker::TileDispatchSummary* metaPtr =
 					(job.tileOnlyActive || job.activeTilesCapped || job.dispatchedTileCount > 0u) ? &tileMeta : nullptr;
 
-				workerTracker_.PushPreExtractedBlobs(job.cfg, tfi, job.stageA, job.stageAOk, job.lagFrames, metaPtr);
+				workerTracker_.PushPreExtractedBlobs(job.cfg, tfi, job.stageA, job.stageAOk, job.lagFrames, metaPtr, job.justWokeFromP7Scout);
 
 				FastObjectTrackSet resolved;
 				bool published = false;

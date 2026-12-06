@@ -4129,6 +4129,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		camSeedError.clear();
 		if (!cam)
 			return false;
+		// D6 #8: honour live VRAM governor shed grants for kUserNvofCamera by freeing camera-seed textures visibly.
+		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
+		{
+			ReleaseOwnCameraSeed();
+			camSeedError = "camera seed shed by VRAM governor";
+			return false;
+		}
 		if (!FlowFitsPair(cam.get()))
 		{
 			camSeedError = "camera flow size does not match the pair";

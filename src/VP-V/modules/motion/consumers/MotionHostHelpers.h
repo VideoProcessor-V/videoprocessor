@@ -121,8 +121,12 @@ namespace Vpv
 
 		void PrepareDejudderCamera(VpMotion::DejudderCameraState& bindings, const void* host, uint64_t sourceSequence, float phaseT);
 		void SyncDejudderCameraSettings(VpMotion::DejudderCameraState& bindings, const void* host, bool originalPathway);
+		void ResetCameraBlend(const void* host);
 		bool CameraUseDejudderEnabled(const void* host);
-		void AcquireCameraHomographyAndLabels(const void* host, VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo, int estW, int estH, float homographyOut[9], bool& hasHomography, VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut);
+		void AcquireCameraHomographyAndLabels(const void* host, VpSkeleton::SkeletonMemo* memo, uint64_t pairFrom, uint64_t pairTo, int estW, int estH, float homographyOut[9], bool& hasHomography, VpSkeleton::AcquireResult& labelsPinOut, pl_tex& labelsOut, float phase = 1.0f, float* cameraWeightOut = nullptr, CameraModel::Params* activeParamsOut = nullptr, CameraModel::Rect* pictureOut = nullptr);
+		// D3 #7: evaluates a validated camera model at phase `phase` via CameraPhase::AtPhase into a full-rate equivalent
+		// pixel-domain 3x3 homography (so phase * (H(sp) - sp) == AtPhase(p, pic, phase).Displacement(sp - centre)).
+		bool EvaluateCameraHomographyAtPhase(const CameraModel::Params& params, const CameraModel::Rect& picture, float phase, float homographyOut[9]);
 		bool RunFrameInterpolationWithMemo(Interpolator::FrameInterpolator& frameInterpolator, const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion, float t, InterpolationPolicy::Fallback fallbackMode, ::Dejudder::Planes& out, VpSkeleton::SkeletonMemo* memo, uint64_t seqA, uint64_t seqB, const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 
 		void AppendDejudderStatusExtras(std::string& text, bool pulldown, uint32_t pulldownCadence, double pulldownFilmHz,

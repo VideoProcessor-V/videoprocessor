@@ -251,7 +251,12 @@ namespace NvOpticalFlow
 		D3D11_QUERY_DESC q{};
 		q.Query = D3D11_QUERY_EVENT;
 		queryStart.Release();
-		device->CreateQuery(&q, &queryStart);
+		if (FAILED(device->CreateQuery(&q, &queryStart)) || !queryStart)
+		{
+			error = "cannot create optical flow synchronization query";
+			Close();
+			return false;
+		}
 		return true;
 	}
 
@@ -344,7 +349,12 @@ namespace NvOpticalFlow
 		D3D11_QUERY_DESC q{};
 		q.Query = D3D11_QUERY_EVENT;
 		queryStart.Release();
-		device->CreateQuery(&q, &queryStart);
+		if (FAILED(device->CreateQuery(&q, &queryStart)) || !queryStart)
+		{
+			error = "cannot create optical flow synchronization query";
+			Close();
+			return false;
+		}
 		return true;
 	}
 

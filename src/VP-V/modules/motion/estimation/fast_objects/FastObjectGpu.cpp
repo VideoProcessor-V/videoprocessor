@@ -4071,6 +4071,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		int writeHead = 0;
 		int readHead = 0;
 		int pending = 0;
+		uint32_t stagingDrops = 0u;
+		uint32_t stagingDropsSinceLast = 0u;
 
 		bool CreateCompactBuffer(ID3D11Device* dev, uint32_t newCap)
 		{
@@ -4235,6 +4237,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			writeHead = 0;
 			readHead = 0;
 			pending = 0;
+			stagingDrops = 0u;
+			stagingDropsSinceLast = 0u;
 			compactCapacity = kMaxActiveCells;
 			pendingCapacityUpgrade = false;
 			capacityUpgrades = 0;
@@ -4914,20 +4918,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		if (!EnsureFrameResources(in.width, in.height, wantZMap, wantCellGrid))
 			return false;
 
-		// If the 3-slot staging ring is full, drop the oldest slot cleanly to prevent stall/overwrite.
+		// Refuse cleanly when all 3 staging slots are still in flight rather than silently dropping/overwriting
+		// an unretired slot (Rule 4: visible counter + GpuReadbackResult flag + explicit failure).
 		if (impl_->pending >= kStagingRingSlots)
 		{
-			impl_->ring[impl_->readHead].inFlight = false;
-			impl_->readHead = (impl_->readHead + 1) % kStagingRingSlots;
-			--impl_->pending;
-			// Ensure writeHead's newly freed staging slot matches compactCapacity before CopyResource.
-			if (!impl_->UpgradeIdleStagingSlots(impl_->device.Get()))
-			{
-				allocatedVramBytes_ = impl_->ComputeActualVramBytes();
-				SetFailure(GpuFailure::ResourceCreate, "UpgradeIdleStagingSlots(ring-drop) failed");
-				return false;
-			}
-			allocatedVramBytes_ = impl_->ComputeActualVramBytes();
+			++impl_->stagingDrops;
+			++impl_->stagingDropsSinceLast;
+			SetFailure(GpuFailure::StagingFull, "3-slot staging ring full; collect in-flight readbacks before submitting");
+			return false;
 		}
 
 		const uint32_t stride = in.dormantCoarseMode ? 2u : 1u;
@@ -5501,6 +5499,9 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		out.madNonZeroSamples = slot.madReused ? slot.madNonZeroUsed : (nrec.flagsGrow & 0x7FFFFFFFu);
 		out.madFellBackToQuant = slot.madReused ? false : ((nrec.flagsGrow & 0x80000000u) != 0u);
 		out.madReusedFromPrev = slot.madReused;
+		out.stagingDropsSinceLast = impl_->stagingDropsSinceLast;
+		out.stagingDropped = (impl_->stagingDropsSinceLast > 0u);
+		impl_->stagingDropsSinceLast = 0u;
 		out.chromaUsed = slot.chromaUsed;
 		out.packedChromaUsed = slot.packedChromaUsed;
 		out.causalMode = slot.causalMode;
@@ -5720,6 +5721,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 	int FastObjectGpu::PendingCount() const
 	{
 		return impl_ ? impl_->pending : 0;
+	}
+
+	uint32_t FastObjectGpu::StagingDrops() const
+	{
+		return impl_ ? impl_->stagingDrops : 0u;
 	}
 
 	uint32_t FastObjectGpu::CompactCapacity() const
@@ -6034,6 +6040,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 	bool FastObjectGpu::Collect(ID3D11DeviceContext*, bool, GpuReadbackResult& out) { out.Clear(); return false; }
 	bool FastObjectGpu::RunSync(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, GpuReadbackResult& out, uint64_t) { out.Clear(); return false; }
 	int FastObjectGpu::PendingCount() const { return 0; }
+	uint32_t FastObjectGpu::StagingDrops() const { return 0u; }
 	uint32_t FastObjectGpu::CompactCapacity() const { return kMaxActiveCells; }
 	uint32_t FastObjectGpu::CapacityUpgradeCount() const { return 0u; }
 	uint32_t FastObjectGpu::MadReuseCount() const { return 0u; }

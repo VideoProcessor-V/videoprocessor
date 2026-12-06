@@ -96,6 +96,7 @@ namespace Vpv
 			bool liveBuilt = false;                     // lane built and the core attached to it
 			bool graphRefused = false;                  // the registry refused the camera graph (until the next settings change)
 			bool liveLabelsGpu = false;                 // camera_labels_gpu the live parts were built with
+			FitSwitches liveFit;                        // camera_fit_* the live parts were built with
 			std::string liveWait;                       // why the fit is not running yet (shown as the status line)
 			bool liveWaitIsFault = false;               // ... and whether that is a downgrade the Fallbacks list must name
 			pl_gpu gpu = nullptr;
@@ -518,7 +519,8 @@ namespace Vpv
 			st.indicator.reset();
 			st.liveBuilt = false;
 			st.lastFieldNoted = 0;
-			st.haveTiming = false;
+			// D3 #9: preserve st.haveTiming / st.timing across ReleaseLive so persisted film-cadence lock survives
+			// transient lane rebuilds; cleared only on full Teardown / OriginalPathway.
 		}
 
 		// Render thread, at Begin. True when the live parts exist for `engine` and `indicator`. The table is built at the first verified
@@ -678,6 +680,9 @@ namespace Vpv
 			st.indicator = indicator;
 			st.lastFieldNoted = latest;
 			st.liveLabelsGpu = st.cam.LabelsGpu();
+			st.liveFit = st.cam.Fit();
+			if (st.haveTiming && st.core)
+				st.core->SetTimingFacts(st.timing);
 			st.liveBuilt = true;
 			return true;
 		}
@@ -918,7 +923,7 @@ namespace Vpv
 			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
 			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
 			if (st->liveBuilt && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
-				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu()))
+				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu() || !(st->liveFit == cam.Fit())))
 				ReleaseLive(*st);   // rebuilt at the next frame over the new wants
 			st->fitWanted = fitWanted;
 			st->guideWanted = guideWanted;
@@ -1002,6 +1007,9 @@ namespace Vpv
 			st->active.store(false, std::memory_order_release);
 			st->reporting.store(false, std::memory_order_release);
 			ReleaseLive(*st);   // adapter (hook off the engine first), core worker, table, GPU objects: before the core goes
+			st->haveTiming = false;
+			st->timing = CameraLink::TimingFacts();
+			st->periodSeconds.store(0.0, std::memory_order_relaxed);
 			if (st->core)
 				st->core->SetDump(nullptr);
 			st->dumpWriter.reset();   // joins the writer (K3); a thread never outlives the host state

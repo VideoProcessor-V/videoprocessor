@@ -37,6 +37,7 @@ namespace Interpolator
 		// and soft occlusion mode (bilinear occ_b + grain-invariant photometric confidence; enabled on live path).
 		float homography[9];
 		bool hasHomography = false;
+		float cameraWeight = 1.0f;   // StrictPolicy / BlendState rate-limited camera blend weight in [0, 1]
 		pl_tex cameraLabels = nullptr;
 		bool softOcclusion = false;
 	};

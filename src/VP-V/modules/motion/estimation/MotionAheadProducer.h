@@ -461,6 +461,7 @@ namespace MotionAhead
 		// The worker's third job class (engine thread); false only for an exception-grade failure, a decline is a normal answer.
 		bool ProcessLongPair(const std::shared_ptr<LongPairWork>& work);
 		bool RunLongPairOnSession(const VpLongPair::NvofJob& job, VpLongPair::Field& out, std::string& why, bool& hintBound);
+		bool PrepareForHintsModeSwitch(bool wantHints, std::string* why = nullptr);
 		bool EnsureLongPairTextures(int gridW, int gridH);
 		void ReleaseLongPairTextures();
 		static void FinishLongPair(LongPairWork& work, bool ok, const std::string& why, bool hintBound);

@@ -202,7 +202,11 @@ void VpvHostAccess::ImplState::ReleaseDejudder()
 	dejudderExtras.dejudderMaskSequence[0] = dejudderExtras.dejudderMaskSequence[1] = 0;
 	frameInterpolator.reset();
 	dejudder.reset();
+	Vpv::MotionHost::ResetCameraBlend(this);
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);   // W2-C1 C1-3: the matcher's memory is freed
+	vectorEstimate.declaredMatcherW = 0;
+	vectorEstimate.declaredMatcherH = 0;
+	vectorEstimate.declaredMatcherActive = false;
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserInterpolator);    // W23-IR-H5
 	VpMotion::SyncPolicyMotionWarpRelease(VpMotion::DecisionOutcome::ReleaseBranch,
 		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });

@@ -144,7 +144,8 @@ namespace FastObjects
 		// M9: Ingests pre-extracted compact Stage A blobs (<= 32 blobs) directly into Stage B without touching full-frame
 		// pixel planes (used by FastObjectAsyncWorker to run Stage B completely off the render thread).
 		bool PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
-			bool stageAOk, uint32_t lagFrames = 0u, const TileDispatchSummary* gpuTileMeta = nullptr);
+			bool stageAOk, uint32_t lagFrames = 0u, const TileDispatchSummary* gpuTileMeta = nullptr,
+			bool justWokeFromP7Scout = false);
 
 		// M9: Plans the next GPU Stage A dispatch from scheduler state, wiring gpuIn.dormantCoarseMode,
 		// gpuIn.forceLumaOnly (strictly luma-only in Dormant), and prioritized 64x64 Active tiles
@@ -264,7 +265,7 @@ namespace FastObjects
 			uint32_t* outBallCandCount = nullptr, uint32_t* outStrongBallCount = nullptr, float* outMaxPeakSnr = nullptr);
 		// Shared front half of PushFrame / PushFrameFromGpu: gates, resets, M1 validity, M4 duration, Dormant scheduler.
 		// Returns 1 = continue to Stage A, 0 = handled (PushFrame returns false), 2 = handled (PushFrame returns true).
-		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA);
+		int PrePush(const Config& cfg, const TrackerFrameInput& in, SchedulerMode& activeTier, bool& outWasDormant, ResidualOutput* outStageA, bool forceWake = false);
 		// Shared back half: Stage B ingestion of one Stage A result.
 		bool PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
 			const ResidualOutput& stageA, bool stageAOk, SchedulerMode activeTier, bool wasDormant,
@@ -341,9 +342,13 @@ namespace FastObjects
 		bool camNextUsable = false;
 		double camSigmaPx = 0.0;
 		CameraModel::Rect picture;
+		int width = 0;
+		int height = 0;
+		float sourceScale = 2.0f;
 		bool sceneDiscontinuity = false;
 		bool causalTwoBack = false;
 		bool hasSharedNoise = true;
+		bool justWokeFromP7Scout = false;
 
 		ResidualOutput stageA;
 		bool stageAOk = true;
