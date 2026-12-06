@@ -1309,7 +1309,7 @@ namespace VideoProcessorTest
 				AttachPlCache attachWarm(gpu, warmCache.cache);
 				Assert::AreEqual(0, pl_cache_objects(warmCache.cache), L"fresh pl_cache starts empty");
 
-				VpIndicator::Indicator ind;
+				VpIndicator::Indicator ind(1u, 16u);
 				uint64_t fakeClockUs = 100000u;
 				AnalysisLane lane(&ind, [&fakeClockUs]() { fakeClockUs += 100u; return fakeClockUs; });
 				lane.RegisterCpuLiveCompute(kP1HalfLuma,
