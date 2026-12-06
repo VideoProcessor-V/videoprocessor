@@ -240,6 +240,42 @@ namespace VectorDemand
 			return d;
 		}
 		unsigned served = wanted;
+		// CFA-2 (owner 2026-12-05; #1131 #2): evaluate starter / reuse-only BEFORE stripping SourceStatistics into noPairs.
+		// SourceMonitorPan and MotionIntent are both SourceStatistics and ReuseOnly: without a starter or synthesis demand
+		// (outside competitive low latency, which is motion-free) all reuse-only wants land in d.reuseOnly with Reason::ReuseOnly,
+		// never in d.noPairs or st.affected.
+		const bool competitiveLowLatency = in.lowLatency && in.queueAheadCapacity == 0;
+		bool starterRuns = in.synthesisRunsProducer;
+		unsigned reuse = 0;
+		for (int i = 0; i < kConsumerCount; ++i)
+		{
+			if ((served & (1u << i)) == 0)
+				continue;
+			if (Starts(ConsumerAt(i)))
+				starterRuns = true;
+			else if (ReuseOnly(ConsumerAt(i)))
+				reuse |= 1u << i;
+		}
+		if (!starterRuns)
+		{
+			if (competitiveLowLatency)
+			{
+				d.unserved |= served;
+				d.reason = Reason::BackwardDepth0;
+				return d;
+			}
+			if (reuse != 0)
+			{
+				d.reuseOnly = reuse;
+				d.unserved |= reuse;
+				served &= ~reuse;
+				if (served == 0)
+				{
+					d.reason = Reason::ReuseOnly;
+					return d;
+				}
+			}
+		}
 		// No optical-flow pairs expected (optical flow off, producer start failed or recovering): the statistics consumers read the
 		// global of a producer pair, which the matcher cannot make. They go visibly without vectors; the others fall back to the matcher.
 		unsigned statsServed = 0;
@@ -261,36 +297,11 @@ namespace VectorDemand
 		// is motion-free: every consumer still served here goes visibly without vectors (mode Off, served 0, no producer, no estimate,
 		// lowLatencyAllowed false). A mode whose own queue holds frames ahead (games, capacity >= 1) uses those already-queued frames
 		// (ForwardShallow, EngageAhead bounded by the capacity).
-		if (in.lowLatency && in.queueAheadCapacity == 0)
+		if (competitiveLowLatency)
 		{
 			d.unserved |= served;
 			d.reason = Reason::BackwardDepth0;
 			return d;
-		}
-		// CFA-2 (owner 2026-12-05): the reuse-only consumers are served only while a user runs the producer: a starter (Starts) is served
-		// here, or the de-judder / hiccup synthesis demand runs it (Input::synthesisRunsProducer). Otherwise they go unserved with
-		// Reason::ReuseOnly and nothing starts. The smooth-motion / interlaced / low-latency rules above already decided first.
-		bool starterRuns = in.synthesisRunsProducer;
-		unsigned reuse = 0;
-		for (int i = 0; i < kConsumerCount; ++i)
-		{
-			if ((served & (1u << i)) == 0)
-				continue;
-			if (Starts(ConsumerAt(i)))
-				starterRuns = true;
-			else if (ReuseOnly(ConsumerAt(i)))
-				reuse |= 1u << i;
-		}
-		if (!starterRuns && reuse != 0)
-		{
-			d.reuseOnly = reuse;
-			d.unserved |= reuse;
-			served &= ~reuse;
-			if (served == 0)
-			{
-				d.reason = Reason::ReuseOnly;
-				return d;
-			}
 		}
 		d.served = served;
 		d.mode = Mode::Forward;
@@ -395,7 +406,8 @@ namespace VectorDemand
 	// CFA-2: the designed idle state, built from the unserved mask (never a fixed string).
 	inline std::string ReuseIdleText(const Decision& d)
 	{
-		return "motion engine idle: no vector user (" + NamesOf(d.reuseOnly) +
+		const unsigned idleMask = d.reuseOnly != 0 ? d.reuseOnly : d.unserved;
+		return "motion engine idle: no vector user (" + NamesOf(idleMask) +
 			" use their non-motion path until a vector user runs)";
 	}
 
