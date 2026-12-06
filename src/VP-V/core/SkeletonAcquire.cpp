@@ -816,9 +816,8 @@ bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t*
 void SkeletonMemo::NoteAcquireFill(const std::string& unit, uint64_t seq, AcquireForm form, const VariantKey& v, const void* caller)
 {
     const int64_t a = int64_t(form) + 1;
-    const int64_t b = int64_t(v.plane) | (int64_t(v.scale) << 8) | (int64_t(v.codeUnit) << 16) | (int64_t(v.precision) << 24);
-    const int64_t c = (int64_t(v.width) << 32) | v.height;
-    ComputeOnce::Note(unit.c_str(), int64_t(seq), ComputeOnce::Variant(a, b, c, v.sigmaMilli), nullptr, caller);
+    const int64_t variantHash = static_cast<int64_t>(v.Canonical().Hash());
+    ComputeOnce::Note(unit.c_str(), int64_t(seq), ComputeOnce::Variant(a, variantHash), nullptr, caller);
 }
 
 // A zero-work view of the same resource, in the same epoch, for one key is a re-publication across a frame-scope

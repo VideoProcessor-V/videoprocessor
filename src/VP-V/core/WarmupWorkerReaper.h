@@ -125,7 +125,13 @@ namespace VpWarmupReaper
 			}
 		}
 		// Resource exhaustion prevented spawning the reaper thread: join here rather than leak a worker.
-		worker->Stop();
+		try
+		{
+			worker->Stop();
+		}
+		catch (...)
+		{
+		}
 	}
 
 	// Bounded drain for Lifecycle::Shutdown (never DllMain). False = exceeded bound (counted in overdue).

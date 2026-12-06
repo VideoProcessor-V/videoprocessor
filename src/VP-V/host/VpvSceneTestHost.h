@@ -51,6 +51,7 @@ struct VpvSceneTestHost
 	bool shaderCacheEnabled = false;
 	bool nlsPreparationNoCompute = false;
 	uint64_t nlsPreparationRevision = 0;
+	std::string nlsShaderSource;
 	uint64_t pictureProcessingEpoch = 0;
 	struct pl_render_params renderParams = {};
 	struct pl_deband_params debandParams = {};
@@ -129,6 +130,7 @@ struct VpvSceneTestHost
 		b.shaderCacheEnabled = &shaderCacheEnabled;
 		b.nlsPreparationNoCompute = &nlsPreparationNoCompute;
 		b.nlsPreparationRevision = &nlsPreparationRevision;
+		b.nlsShaderSource = &nlsShaderSource;
 		b.pictureProcessingEpoch = &pictureProcessingEpoch;
 		b.renderParams = &renderParams;
 		b.debandParams = &debandParams;

@@ -447,17 +447,28 @@ private:
         switch (a) {
             case RegAction::MoveToRender:
             case RegAction::Drop:
-            case RegAction::ForcedLive: ++counts_.shed; break;
+            case RegAction::ForcedLive:
+                ++counts_.shed;
+                break;
             case RegAction::MoveToLane:
-            case RegAction::Restore: ++counts_.restored; break;
+            case RegAction::Restore:
+                ++counts_.restored;
+                break;
             case RegAction::BackOff:
             case RegAction::StepDownCut:
             case RegAction::StepDownMinor:
-            case RegAction::ConservativeFloor: ++counts_.levelDown; break;
-            case RegAction::Grow: ++counts_.levelUp; break;
+            case RegAction::ConservativeFloor:
+                ++counts_.levelDown;
+                break;
+            case RegAction::Grow:
+                ++counts_.levelUp;
+                break;
             case RegAction::SkipToNext:
-            case RegAction::PinnedMin: ++counts_.other; break;
-            case RegAction::None: break;
+            case RegAction::PinnedMin:
+                ++counts_.other;
+                break;
+            case RegAction::None:
+                break;
         }
     }
 

@@ -162,7 +162,70 @@ namespace Vpv
 					state.gpuLive = true;
 				}
 			}
-			for (auto& m : modules_) { try { m->OnLifecycle(f); } catch (...) { Contain(f, m->Name()); } }
+			if (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown)
+			{
+				// Teardown order: dependent modules (e.g. P12CropModule) drop pinned OwnerGpuDevice textures BEFORE
+				// "skeleton" detaches OwnerGpuDevice and joins lane workers; "input.capture" closes EarlyUpload AFTER
+				// both "vector_engine" and "skeleton" have joined workers (LOW-3); "compute_once" reports/resets last.
+				ISkeletonModule* deferredSkeleton = nullptr;
+				ISkeletonModule* deferredCapture = nullptr;
+				ISkeletonModule* deferredComputeOnce = nullptr;
+				for (auto& m : modules_)
+				{
+					const char* const name = m->Name();
+					if (name && std::strcmp(name, "skeleton") == 0)
+					{
+						deferredSkeleton = m.get();
+						continue;
+					}
+					if (name && std::strcmp(name, "input.capture") == 0)
+					{
+						deferredCapture = m.get();
+						continue;
+					}
+					if (name && std::strcmp(name, "compute_once") == 0)
+					{
+						deferredComputeOnce = m.get();
+						continue;
+					}
+					try
+					{
+						m->OnLifecycle(f);
+					}
+					catch (...)
+					{
+						Contain(f, m->Name());
+					}
+				}
+				ISkeletonModule* const deferred[3] = { deferredSkeleton, deferredCapture, deferredComputeOnce };
+				for (ISkeletonModule* m : deferred)
+				{
+					if (!m)
+						continue;
+					try
+					{
+						m->OnLifecycle(f);
+					}
+					catch (...)
+					{
+						Contain(f, m->Name());
+					}
+				}
+			}
+			else
+			{
+				for (auto& m : modules_)
+				{
+					try
+					{
+						m->OnLifecycle(f);
+					}
+					catch (...)
+					{
+						Contain(f, m->Name());
+					}
+				}
+			}
 			// PHASE 1: the pathway fact, after the fan-out (a module's SettingsApplied handler compares the old fact
 			// with the new f.code).
 			if (f.kind == RE::Lifecycle::SettingsApplied && f.host && !NoteOriginalPathway(f.host, f.code != 0))
@@ -485,20 +548,37 @@ namespace Vpv
 			{
 				// L2: let product fill owners observe c.image and register on Frame 1 BEFORE SkeletonModule::OnFrame(Entrance)
 				// calls RunDeferredLive(c.seq), so Frame 1 compiles its own fills instead of spilling them onto Frame 2.
+				// Module name matches SkeletonModule::kName ("skeleton", HubBootstrap.h) without cross-header coupling.
 				ISkeletonModule* deferredSkeleton = nullptr;
 				for (auto& m : modules_)
 				{
 					const char* const name = m->Name();
-					if (name && std::strcmp(name, "control.skeleton") == 0)
+					if (name && std::strcmp(name, "skeleton") == 0)
 					{
 						deferredSkeleton = m.get();
 						continue;
 					}
-					try { if (DispatchPhase(*m, c)) handled = true; } catch (...) { Contain(c, m->Name()); }
+					try
+					{
+						if (DispatchPhase(*m, c))
+							handled = true;
+					}
+					catch (...)
+					{
+						Contain(c, m->Name());
+					}
 				}
 				if (deferredSkeleton)
 				{
-					try { if (DispatchPhase(*deferredSkeleton, c)) handled = true; } catch (...) { Contain(c, deferredSkeleton->Name()); }
+					try
+					{
+						if (DispatchPhase(*deferredSkeleton, c))
+							handled = true;
+					}
+					catch (...)
+					{
+						Contain(c, deferredSkeleton->Name());
+					}
 				}
 				return handled;
 			}

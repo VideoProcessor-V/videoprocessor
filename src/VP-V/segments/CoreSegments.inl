@@ -61,7 +61,10 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 			"product.detail_pulse", "product.detail_pulse.crop",
 			"product.texture_restore",
 			"queue analysis floor", "re-base factor", "de-judder pair unpack",
-			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1" }) ReleaseFallback(id);
+			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1", "shader warm-up teardown" })
+			ReleaseFallback(id);
+		passTimerHook.AttachCompileCounter(nullptr, nullptr);
+		shaderCompile.Disarm();
 		vectorEngine.motionAheadP1BypassShown = false;
 		vectorEngine.motionAheadP1WaitSeq = 0;
 		vectorEngine.motionAheadP1WaitPasses = 0;
@@ -1060,8 +1063,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.retiredChoiceSynced = retiredGeneration;   // D11: a removed saved choice runs as its default
         h.SyncFallback(FallbackCatalog::RetiredSettingValues(RetiredChoice::SessionText()));
     }
-    // SR-13: an unrecognised saved value keeps the base setting (SessionText is an atomic check while none was reported)
-    h.SyncFallback(FallbackCatalog::InvalidSettingValues(InvalidChoice::SessionText()));
+    const uint64_t invalidGeneration = InvalidChoice::SessionGeneration();
+    if (invalidGeneration != h.invalidChoiceSynced)
+    {
+        h.invalidChoiceSynced = invalidGeneration;   // SR-13: an unrecognised saved value keeps the base setting
+        h.SyncFallback(FallbackCatalog::InvalidSettingValues(InvalidChoice::SessionText()));
+    }
     h.SyncFallback(FallbackCatalog::LedShadowCapNoRoomLight(
         h.vpvSettings.intentBlack == BlackIntentMode::LedProtect &&
         h.vpv.led.intent.ledShadowCapNoRoomLight));

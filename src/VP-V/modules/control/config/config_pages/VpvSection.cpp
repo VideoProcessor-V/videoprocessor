@@ -1194,7 +1194,13 @@ namespace Vpv
 			// CFB-LAT: on VP-V an unset delay is the standard (the same fallback the Config row shows).
 			const bool isDefault = vpvOn && stored.isEmpty();
 			if (isDefault)
-				stored = Vpv::QueueFallback(false, QStringLiteral("target_latency_ms"));
+			{
+				const QString lowLatencyRaw = host.value
+					? host.value(baselineQueue, QStringLiteral("low_latency_path")).trimmed()
+					: QString();
+				stored = Vpv::QueueFallback(false, QStringLiteral("target_latency_ms"),
+					Vpv::QueueOnLowLatencyPath(false, baselineQueue, lowLatencyRaw));
+			}
 			bool ok = false;
 			const double budget = stored.toDouble(&ok);
 			if (!ok || budget <= 0.0)

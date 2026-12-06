@@ -709,6 +709,7 @@ namespace Vpv
 			uint64_t lastAfterRenderSeq = 0;        // W23-NEON-H2: detects secondary draws / cadence repeats without inflating skipped
 			std::atomic<bool> active{ false };
 			std::atomic<bool> reporting{ false };   // off, but an invalid key is being shown
+			std::atomic<bool> faceWanted{ false };  // any-thread snapshot of settings.FaceWanted() (IExternalDemand::FaceMaskWantedOf)
 			std::atomic<uint32_t> settingsGen{ 1 };
 			bool sealHooked = false;
 			bool sealLateHook = false;
@@ -1580,11 +1581,11 @@ namespace Vpv
 				}
 			return out;
 		}
-		// FP4: the settings are written and read on the render thread (the lifecycle thread), the only caller (the TD host unit).
+		// FP4: any-thread read of the host's face.mask demand via atomic release/acquire snapshot updated in Reconcile / Teardown.
 		bool SkeletonModule::FaceMaskWantedOf(const void* host) const
 		{
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
-			return st && st->settings.FaceWanted();
+			return st && st->faceWanted.load(std::memory_order_acquire);
 		}
 		bool SkeletonModule::TapRegistered(const void* host) const { return VpFrameAnalysis::SourceFrameTap::Wants(host); }
 		std::shared_ptr<const VpSkeleton::Graph> SkeletonModule::LaneGraphOf(const void* host) const
@@ -2400,6 +2401,7 @@ namespace Vpv
 				std::atomic_store(&rec->lane, st);
 			}
 			st->settings = s;
+			st->faceWanted.store(s.FaceWanted(), std::memory_order_release);
 			st->laneRaise = laneRaise;               // 15c-c8 + W23-4p: before UpdateDispatcher
 			st->raisedWantsGpu = raisedWantsGpu;
 			st->configuredLaneMode = configuredMode;
@@ -2555,6 +2557,7 @@ namespace Vpv
 			const void* host = st->host;
 			st->active.store(false, std::memory_order_release);
 			st->reporting.store(false, std::memory_order_release);
+			st->faceWanted.store(false, std::memory_order_release);
 			if (st->activeRenderSeq != 0)
 			{
 				if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))

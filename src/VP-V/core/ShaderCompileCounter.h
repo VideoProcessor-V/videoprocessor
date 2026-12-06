@@ -67,19 +67,26 @@ public:
 		std::vector<StageGrowth> stages;   // who the growth is charged to, in order of each stage's first growth; only when `grew`
 	};
 
-	// Render thread, at the dequeue. A window still open (a frame dequeued without AfterRender) is closed first; growth since the
-	// previous frame end (render-thread work between windows: the idle keeper, a frame without AfterRender) is counted as render,
+	// Render thread, at the dequeue. A window still open (a frame dequeued without FrameEnd) is closed first and its
+	// FrameResult is returned via `leakedClosed` when non-null so the caller can log it; growth since the previous
+	// frame end (render-thread work between windows: the idle keeper, a frame without FrameEnd) is counted as render,
 	// or as ambiguous when a worker job overlapped the gap; then the window's baseline is taken.
 	// Returns the verdict on the gap growth since the previous frame end (owners included), so the host can log it; callers that
 	// ignore it behave as before.
-	FrameResult FrameBegin(pl_cache cache)
+	FrameResult FrameBegin(pl_cache cache, FrameResult* leakedClosed = nullptr)
 	{
 		FrameResult gap;
+		if (leakedClosed)
+			*leakedClosed = FrameResult();
 		if (!cache)
 			return gap;
 		cache_ = cache;
 		if (open_)
-			FrameEnd(cache, lastGrowthSeq_.load(std::memory_order_relaxed));
+		{
+			const FrameResult leaked = FrameEnd(cache, lastGrowthSeq_.load(std::memory_order_relaxed));
+			if (leakedClosed)
+				*leakedClosed = leaked;
+		}
 		Attribute(Read(cache), kUnmarkedStage, false);
 		gap = CountGap(cache);
 		FinishStages(gap);
@@ -92,7 +99,7 @@ public:
 		return gap;
 	}
 
-	FrameResult FrameEnd(pl_cache cache, unsigned long long sourceSeq)
+	FrameResult FrameEnd(pl_cache cache, unsigned long long sourceSeq, bool latchFirst = true)
 	{
 		FrameResult result;
 		if (!cache)
@@ -108,7 +115,7 @@ public:
 			result = Judge(begin_, now, beginActive_, beginGeneration_, sourceSeq);
 		}
 		FinishStages(result);
-		if (wasOpen)
+		if (wasOpen && latchFirst)
 			firstClosed_ = true;   // growth judged from here on (gaps included) counts as "after the first frame"
 		mark_ = now;
 		markValid_ = true;
@@ -117,6 +124,16 @@ public:
 		lastEndGeneration_ = generation_.load(std::memory_order_acquire);
 		hasLast_ = true;
 		return result;
+	}
+
+	// Render thread: disarms any open window and gap baseline (e.g. live VP-V -> Original pathway switch) without
+	// erasing monotonic totals, so shaders compiled outside VP-V are never falsely attributed on return.
+	void Disarm()
+	{
+		open_ = false;
+		hasLast_ = false;
+		markValid_ = false;
+		stages_.clear();
 	}
 
 	// Render thread, BEFORE FrameBegin: a worker's private cache, serialized (pl_cache_save), is loaded into the shared cache. The

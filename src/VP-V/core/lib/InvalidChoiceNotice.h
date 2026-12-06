@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -22,6 +23,7 @@ namespace InvalidChoice
 			std::mutex lock;
 			std::vector<Entry> entries;
 			std::atomic<size_t> count{ 0 };
+			std::atomic<uint64_t> generation{ 0 };   // bumped only when SessionText() would change
 			size_t dropped = 0;   // distinct reports past kMaxEntries (named in SessionText as "and N more")
 		};
 
@@ -45,10 +47,12 @@ namespace InvalidChoice
 		if (s.entries.size() >= detail::kMaxEntries)
 		{
 			++s.dropped;
+			s.generation.fetch_add(1, std::memory_order_release);
 			return false;
 		}
 		s.entries.push_back({ section, key, badValue, usedValue });
 		s.count.store(s.entries.size(), std::memory_order_release);
+		s.generation.fetch_add(1, std::memory_order_release);
 		return true;
 	}
 
@@ -69,6 +73,18 @@ namespace InvalidChoice
 		return out;
 	}
 
+	// Changes exactly when SessionText() would return different text (a new report, overflow count bump, or reset);
+	// lets per-frame polling skip locking and string rebuild when unchanged. Starts at 0.
+	inline uint64_t SessionGeneration()
+	{
+		return detail::State().generation.load(std::memory_order_acquire);
+	}
+
+	inline uint64_t Generation()
+	{
+		return SessionGeneration();
+	}
+
 	inline size_t SessionCount()
 	{
 		return detail::State().count.load(std::memory_order_acquire);
@@ -79,8 +95,11 @@ namespace InvalidChoice
 	{
 		detail::Session& s = detail::State();
 		std::lock_guard<std::mutex> guard(s.lock);
+		const bool hadReports = !s.entries.empty() || s.dropped > 0;
 		s.entries.clear();
 		s.dropped = 0;
 		s.count.store(0, std::memory_order_release);
+		if (hadReports)
+			s.generation.fetch_add(1, std::memory_order_release);
 	}
 }

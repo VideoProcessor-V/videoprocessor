@@ -2230,6 +2230,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
         if (statusOut) *statusOut = msg;
         return true;
     }
+    bool needsOverwriteBackup = false;
     if (sidecarChangedOnDisk() && vpvDoc_->existedAtLoad)
     {
         // The file changed after it was loaded (a hand edit, another tool): ask instead of silently overwriting it.
@@ -2262,9 +2263,7 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
                 return false;
             }
         }
-        const QString source = QString::fromStdWString(vpvDoc_->path);
-        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
-        QFile::copy(source, source + QStringLiteral(".before-overwrite.") + stamp + QStringLiteral(".bak"));
+        needsOverwriteBackup = true;
     }
     // Shortcut conflicts block Apply (#55). The check runs on Bill's document (read only, for his fixed shortcuts) with
     // vpv.cfg's [shortcuts] laid over a copy; only issues that name a shortcut VP-V's file sets are reported.
@@ -2286,6 +2285,28 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
                 return false;
             }
     }
+    QString backupWarning;
+    if (needsOverwriteBackup)
+    {
+        const QString source = QString::fromStdWString(vpvDoc_->path);
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd-HHmmss"));
+        QString backupPath = source + QStringLiteral(".before-overwrite.") + stamp + QStringLiteral(".bak");
+        for (unsigned int suffix = 1u; QFile::exists(backupPath) && suffix != 0u; ++suffix)
+        {
+            backupPath = source + QStringLiteral(".before-overwrite.") + stamp +
+                QStringLiteral("-") + QString::number(suffix) + QStringLiteral(".bak");
+        }
+        QFile sourceFile(source);
+        if (!sourceFile.copy(backupPath))
+        {
+            const QString errStr = sourceFile.errorString();
+            backupWarning = QStringLiteral(" (backup copy failed: ") + errStr + QStringLiteral(")");
+            qWarning("vpv.cfg pre-overwrite backup failed (%s -> %s): %s",
+                source.toUtf8().constData(),
+                backupPath.toUtf8().constData(),
+                errStr.toUtf8().constData());
+        }
+    }
     ConfigPageHost::BeforeSave(formApi_);
     const bool existedBefore = vpvDoc_->existedAtLoad;
     std::string error;
@@ -2299,10 +2320,10 @@ bool VpvConfigDialog::saveChanges(QString* statusOut)
     savedSnapshot_ = captureLifecycleSnapshot(*vpvDoc_);
     dirty_ = false;
     updateDirtyUi();
-    const QString okMsg = existedBefore
+    const QString okMsg = (existedBefore
         ? QStringLiteral("Changes saved safely to vpv.cfg.")
-        : QStringLiteral("Configuration created safely in vpv.cfg.");
-    setStatus(okMsg, false);
+        : QStringLiteral("Configuration created safely in vpv.cfg.")) + backupWarning;
+    setStatus(okMsg, !backupWarning.isEmpty());
     if (statusOut) *statusOut = okMsg;
     ConfigPageHost::AfterApply(formApi_);
     if (hostWin_)

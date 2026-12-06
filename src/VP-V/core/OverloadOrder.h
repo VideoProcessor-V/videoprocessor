@@ -179,7 +179,10 @@ private:
             m_engagedFills = m_fillLine;
             if (m_noticeRepeats > 0) m_engagedFills += "; repeated " + std::to_string(m_noticeRepeats);
         }
-        if (!engaged) { m_engagedFills.clear(); m_engagedBase.clear(); }
+        if (!engaged) {
+            m_engagedFills.clear();
+            m_engagedBase.clear();
+        }
         m_state.line = m_state.step == OverloadStep::FillOff ? m_fillStateLine.c_str() : OverloadStepLine(m_state.step);
     }
 
@@ -189,23 +192,45 @@ private:
         case OverloadStep::None:
             m_state.step = OverloadStep::FillOff;
             // CB-B-6: re-arm the one-time notice only after a calm period at None; a hover re-engagement is counted, not announced again.
-            if (!m_noticeArmed && m_noneSince >= 0.0 && m_lastMs - m_noneSince >= kOverloadFillNoticeCalmMs) m_noticeArmed = true;
-            if (m_noticeArmed) { m_noticePending = true; m_noticeArmed = false; }   // one-time notice for this engagement, naming the fills
-            else ++m_noticeRepeats;
+            if (!m_noticeArmed && m_noneSince >= 0.0 && m_lastMs - m_noneSince >= kOverloadFillNoticeCalmMs)
+                m_noticeArmed = true;
+            if (m_noticeArmed) {
+                m_noticePending = true;
+                m_noticeArmed = false;
+            }   // one-time notice for this engagement, naming the fills
+            else
+                ++m_noticeRepeats;
             break;
         case OverloadStep::FillOff:
-            if (m_tdSteps < m_tdFull) { ++m_tdSteps; m_state.step = OverloadStep::TdStepDown; }
-            else if (extrasActive) { m_state.step = OverloadStep::ExtrasStepDown; m_state.extrasLevel = -1; }
-            else m_state.step = OverloadStep::CoreDeferred;
+            if (m_tdSteps < m_tdFull) {
+                ++m_tdSteps;
+                m_state.step = OverloadStep::TdStepDown;
+            }
+            else if (extrasActive) {
+                m_state.step = OverloadStep::ExtrasStepDown;
+                m_state.extrasLevel = -1;
+            }
+            else
+                m_state.step = OverloadStep::CoreDeferred;
             break;
         case OverloadStep::TdStepDown:
-            if (m_tdSteps < m_tdFull) ++m_tdSteps;
-            else if (extrasActive) { m_state.step = OverloadStep::ExtrasStepDown; m_state.extrasLevel = -1; }
-            else m_state.step = OverloadStep::CoreDeferred;
+            if (m_tdSteps < m_tdFull)
+                ++m_tdSteps;
+            else if (extrasActive) {
+                m_state.step = OverloadStep::ExtrasStepDown;
+                m_state.extrasLevel = -1;
+            }
+            else
+                m_state.step = OverloadStep::CoreDeferred;
             break;
-        case OverloadStep::ExtrasStepDown: m_state.step = OverloadStep::CoreDeferred; break;
-        case OverloadStep::CoreDeferred: m_state.step = OverloadStep::FeatureOff; break;
-        case OverloadStep::FeatureOff: return;   // deepest: nothing further (stays visible)
+        case OverloadStep::ExtrasStepDown:
+            m_state.step = OverloadStep::CoreDeferred;
+            break;
+        case OverloadStep::CoreDeferred:
+            m_state.step = OverloadStep::FeatureOff;
+            break;
+        case OverloadStep::FeatureOff:
+            return;   // deepest: nothing further (stays visible)
         }
         ++m_down;
     }
@@ -213,8 +238,11 @@ private:
     void Shallower()
     {
         switch (m_state.step) {
-        case OverloadStep::None: return;
-        case OverloadStep::FeatureOff: m_state.step = OverloadStep::CoreDeferred; break;
+        case OverloadStep::None:
+            return;
+        case OverloadStep::FeatureOff:
+            m_state.step = OverloadStep::CoreDeferred;
+            break;
         case OverloadStep::CoreDeferred:
             m_state.deferredCore = 0;
             m_state.step = m_state.extrasLevel < 0 ? OverloadStep::ExtrasStepDown : (m_tdSteps > 0 ? OverloadStep::TdStepDown : OverloadStep::FillOff);
@@ -224,10 +252,15 @@ private:
             m_state.step = m_tdSteps > 0 ? OverloadStep::TdStepDown : OverloadStep::FillOff;
             break;
         case OverloadStep::TdStepDown:
-            if (m_tdSteps > 0) --m_tdSteps;
-            if (m_tdSteps == 0) m_state.step = OverloadStep::FillOff;
+            if (m_tdSteps > 0)
+                --m_tdSteps;
+            if (m_tdSteps == 0)
+                m_state.step = OverloadStep::FillOff;
             break;
-        case OverloadStep::FillOff: m_state.step = OverloadStep::None; m_noticePending = false; break;
+        case OverloadStep::FillOff:
+            m_state.step = OverloadStep::None;
+            m_noticePending = false;
+            break;
         }
         ++m_up;
     }

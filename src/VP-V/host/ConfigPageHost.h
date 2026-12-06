@@ -273,6 +273,13 @@ namespace ConfigPageHost
 	// Tests only.
 	inline void ResetForTesting() noexcept
 	{
-		try { Detail::Registry().clear(); Detail::Failures().clear(); } catch (...) {}
+		try
+		{
+			Detail::Registry().clear();
+			Detail::Failures().clear();
+		}
+		catch (...)
+		{
+		}
 	}
 }
