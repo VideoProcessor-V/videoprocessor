@@ -500,7 +500,7 @@ namespace VpRebase
 			e.sets.push_back(stamped);
 		}
 
-		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex)
+		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex, int texW, int texH)
 		{
 			if (seq == 0u || planeIndex < 0 || planeIndex >= 4 || tex == nullptr)
 				return false;
@@ -512,7 +512,9 @@ namespace VpRebase
 				for (const StampedSet& s : entry.sets)
 				{
 					if (s.set && s.set->seq == seq && planeIndex < s.set->planes
-						&& s.tex[planeIndex] == tex && StampedSetCurrentLocked(entry, s))
+						&& StampedSetCurrentLocked(entry, s)
+						&& (s.tex[planeIndex] == tex
+							|| (texW > 0 && texH > 0 && s.w[planeIndex] == texW && s.h[planeIndex] == texH)))
 						return true;
 				}
 			}

@@ -729,7 +729,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// re-base stage's published ones); a one-plane RGB frame is served per component (kBandMemo) and by its luma-equivalent Y' (P11 / P12).
 			const bool rebasedPlane = params.fieldScale != 1.0 || (params.fieldScaleX > 0.0 && params.fieldScaleX != 1.0);
 			const bool useRebasedStage = rebasedPlane
-				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in));
+				&& (mainFrame || VpRebase::OwnerFills::HasPublishedRebasedPlane(params.sequence, plane, in, w, h));
 			const uint8_t planeStage = useRebasedStage ? VpRebase::OwnerFills::RebasedStage() : uint8_t(0);
 			const bool rgbPlane = !ycbcr && source.repr.sys == PL_COLOR_SYSTEM_RGB && plane == 0 && source.num_planes == 1
 				&& in->params.format != nullptr && in->params.format->num_components >= 3;

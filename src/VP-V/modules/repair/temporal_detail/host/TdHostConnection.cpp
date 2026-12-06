@@ -18,11 +18,22 @@ namespace TdV2
 {
 	namespace
 	{
-		// Recovers FaceMask's own grid from its payload header (cellsW x cellsH at bytes 8..11) and exact
-		// payload length (kFixedBytes + cellsW * cellsH + softW * softH, where softW in [4*cellsW-3, 4*cellsW])
-		// so cropped/letterboxed frames whose f.width x f.height < source raster still resample cleanly.
-		bool ResolveFaceGrid(const std::vector<uint8_t>& faceBytes, int hintW, int hintH, FaceMask::Grid& outGrid)
+		// Recovers FaceMask's own grid from exact producer raster metadata when known, or from its payload header
+		// (cellsW x cellsH at bytes 8..11) and exact payload length (kFixedBytes + cellsW * cellsH + softW * softH).
+		// Rejects any recovered candidate smaller than (hintW, hintH) so truncated or smaller mismatched payloads fail closed.
+		bool ResolveFaceGrid(const std::vector<uint8_t>& faceBytes, int exactW, int exactH, int hintW, int hintH,
+			FaceMask::Grid& outGrid)
 		{
+			if (exactW > 0 && exactH > 0)
+			{
+				FaceMask::View exact;
+				exact.data = faceBytes.data();
+				exact.bytes = faceBytes.size();
+				exact.grid.width = exactW;
+				exact.grid.height = exactH;
+				outGrid = exact.grid;
+				return exact.Valid();
+			}
 			if (hintW > 0 && hintH > 0)
 			{
 				FaceMask::View direct;
@@ -64,11 +75,15 @@ namespace TdV2
 						const int dh = cellsH * 4 - int(sh);
 						if (dh < 0 || dh >= 4)
 							continue;
+						const int candW = sw * FaceMask::kSoftPx;
+						const int candH = int(sh) * FaceMask::kSoftPx;
+						if ((hintW > 0 && candW < hintW) || (hintH > 0 && candH < hintH))
+							continue;
 						FaceMask::View cand;
 						cand.data = p;
 						cand.bytes = faceBytes.size();
-						cand.grid.width = sw * FaceMask::kSoftPx;
-						cand.grid.height = int(sh) * FaceMask::kSoftPx;
+						cand.grid.width = candW;
+						cand.grid.height = candH;
 						if (cand.Valid())
 						{
 							outGrid = cand.grid;
@@ -169,7 +184,23 @@ namespace TdV2
 
 	bool SkeletonTdProducts::ReadFace(uint64_t seq, std::vector<uint8_t>& bytes)
 	{
-		return AcquireBytes(VpSkeleton::kFaceMask, seq, bytes, FaceMask::kFixedBytes);
+		uint32_t w = 0;
+		uint32_t h = 0;
+		if (!AcquireBytes(VpSkeleton::kFaceMask, seq, bytes, FaceMask::kFixedBytes, &w, &h))
+			return false;
+		lastFaceSeq_ = seq;
+		lastFaceW_ = static_cast<int>(w);
+		lastFaceH_ = static_cast<int>(h);
+		return true;
+	}
+
+	bool SkeletonTdProducts::ReadFaceRaster(uint64_t seq, int& width, int& height)
+	{
+		if (lastFaceSeq_ != seq || lastFaceW_ <= 0 || lastFaceH_ <= 0)
+			return false;
+		width = lastFaceW_;
+		height = lastFaceH_;
+		return true;
 	}
 
 	void TdHostConnection::PublishStatus()
@@ -209,7 +240,7 @@ namespace TdV2
 
 	void TdHostConnection::OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway)
 	{
-		if (!active_.load(std::memory_order_relaxed) && declaredHost_ == nullptr)
+		if (!active_.load(std::memory_order_acquire) && declaredHost_ == nullptr)
 			return;
 		const TdV2RuntimeSettings rs = settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*settings) : TdV2RuntimeSettings();
 		const Config config = BuildTdV2Config(rs, originalPathway);
@@ -285,9 +316,12 @@ namespace TdV2
 		{
 			faceView.data = faceBytes.data();
 			faceView.bytes = faceBytes.size();
-			const int hintW = f.sourceWidth > 0 ? f.sourceWidth : f.width;
-			const int hintH = f.sourceHeight > 0 ? f.sourceHeight : f.height;
-			faceGridResolved = ResolveFaceGrid(faceBytes, hintW, hintH, faceView.grid);
+			int faceRasterW = 0;
+			int faceRasterH = 0;
+			(void)products->ReadFaceRaster(f.seq, faceRasterW, faceRasterH);
+			const int exactW = faceRasterW > 0 ? faceRasterW : f.sourceWidth;
+			const int exactH = faceRasterH > 0 ? faceRasterH : f.sourceHeight;
+			faceGridResolved = ResolveFaceGrid(faceBytes, exactW, exactH, f.width, f.height, faceView.grid);
 		}
 		const FaceMaskCellsResult face = FaceMaskCellsFrom(faceView, input_.grid, faceWanted, &standIns_);
 		input_.hasFaceMask = face.produced;

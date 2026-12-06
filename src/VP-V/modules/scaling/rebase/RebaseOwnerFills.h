@@ -128,7 +128,7 @@ namespace VpRebase
 		void NoteRebaseRelease(const void* host);
 		void NoteTexturesReleased(const void* const* textures, size_t count);
 		void PublishRebasedPlanes(const void* host, uint64_t seq, const pl_frame& rebased, int slot, uint64_t generation);
-		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex);
+		bool HasPublishedRebasedPlane(uint64_t seq, int planeIndex, const void* tex, int texW = 0, int texH = 0);
 		bool RebasedStampCurrent(const void* host, const Vpv::Capture::SourcePlaneSet* set);
 		void ClearRebasedPlanes(const void* host);
 		const Vpv::Capture::SourcePlaneSet* RebasedFactsOf(const VpSkeleton::AcquireResult& r);

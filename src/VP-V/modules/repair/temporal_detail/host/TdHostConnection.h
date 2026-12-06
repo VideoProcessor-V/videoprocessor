@@ -70,6 +70,8 @@ namespace TdV2
 		// Optional: full source raster dimensions of the acquired kFocusMap payload (false = unknown).
 		virtual bool ReadFocusRaster(uint64_t /*seq*/, int& /*width*/, int& /*height*/) { return false; }
 		virtual bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) = 0;
+		// Optional: full source raster dimensions of the acquired kFaceMask payload (false = unknown).
+		virtual bool ReadFaceRaster(uint64_t /*seq*/, int& /*width*/, int& /*height*/) { return false; }
 	};
 
 	// The production reader: the renderer's memo (through the skeleton's IExternalDemand::MemoFor) and the P16 SummaryRegistry.
@@ -82,6 +84,7 @@ namespace TdV2
 		bool ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes) override;
 		bool ReadFocusRaster(uint64_t seq, int& width, int& height) override;
 		bool ReadFace(uint64_t seq, std::vector<uint8_t>& bytes) override;
+		bool ReadFaceRaster(uint64_t seq, int& width, int& height) override;
 	private:
 		bool AcquireBytes(VpSkeleton::ProductId id, uint64_t seq, std::vector<uint8_t>& out, size_t minBytes,
 			uint32_t* outWidth = nullptr, uint32_t* outHeight = nullptr);
@@ -90,6 +93,9 @@ namespace TdV2
 		uint64_t lastFocusSeq_ = 0;
 		int lastFocusW_ = 0;
 		int lastFocusH_ = 0;
+		uint64_t lastFaceSeq_ = 0;
+		int lastFaceW_ = 0;
+		int lastFaceH_ = 0;
 	};
 
 	class TdHostConnection

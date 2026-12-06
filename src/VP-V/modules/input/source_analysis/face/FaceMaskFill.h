@@ -566,6 +566,8 @@ namespace FaceMask
 			++st->served;
 			st->lastAbsence.store(uint8_t(Absence::None));
 			out.bytes = r.bytes;
+			out.gpu.width = r.width > 0 ? static_cast<uint32_t>(r.width) : 0u;
+			out.gpu.height = r.height > 0 ? static_cast<uint32_t>(r.height) : 0u;
 			return true;
 		};
 		f.variantAxes = 0;
