@@ -4,10 +4,11 @@
 
 // The VP-V Config section (settings agent, 2026-10-24; owner decisions 2026-10-24).
 //
-// ONE master page for everything VP-V adds: the pathway switch (VP-V / Original), the global tier,
-// "Fallbacks engaged", and one sub-page per unit (Input, Motion, Repair, Scaling, Colour, Dynamic
-// Drive, Output) with the unit's tier slider, its toggles listed beneath, its planned settings
-// shown as "not yet implemented" and its slots with their fallback entries.
+// ONE master page for everything VP-V adds: the pathway switch (VP-V / Original), the running GPU
+// budget bar (4K30 laptop reference + untimed count), "Fallbacks engaged", and one sub-page per
+// unit (Input, Motion, Repair, Scaling, Colour, Dynamic Drive, Output) with directly editable
+// individual settings carrying +/++/+++ GPU cost marks (Admission::CostMark), planned settings
+// shown as "not yet implemented", and slots with their fallback entries.
 //
 // Organisation pass (2026-10-24, VpvOrganisation.h, docs/settings/organisation.md): each unit tab is
 // a column of small labelled cards; VP's own Rendering-page rows and sections MOVE onto them (one
@@ -20,7 +21,7 @@
 // ConfigEditorWindow (M2 rebuild). See src/VP-V/modules/control/config/README.md (section "Config pages") for the exact hook.
 //
 // While the VP-V pathway is on, upstream controls for the keys VP-V manages are greyed with
-// "Managed by VP-V" (never removed). In Original pathway mode VP-V's tiers and toggles are disabled and the
+// "Managed by VP-V" (never removed). In Original pathway mode VP-V's controls are disabled and the
 // upstream controls behave exactly as upstream.
 
 #include <QString>

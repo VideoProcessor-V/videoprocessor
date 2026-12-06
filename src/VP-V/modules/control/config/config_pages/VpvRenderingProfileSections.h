@@ -58,7 +58,8 @@ namespace Vpv
         QComboBox* cnnStabilise = nullptr;
     };
 
-    void MarkGpuCost(QFormLayout* form, QWidget* control, int cost);
+    void MarkGpuCost(QFormLayout* form, QWidget* control, double measuredMs, bool measured);
+    void MarkGpuCostForKey(QFormLayout* form, QWidget* control, const char* key);
     const char* GpuCostLegend();
 
     void SnapNumberFieldToStep(QLineEdit* edit, double lo, double hi, double step);

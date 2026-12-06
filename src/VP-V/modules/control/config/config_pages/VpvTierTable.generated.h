@@ -13,10 +13,6 @@ namespace Vpv
         {
             Table t;
             t.slotsFrozen = "2026-10-24";
-            t.tiers.push_back("Classic");
-            t.tiers.push_back("Low");
-            t.tiers.push_back("Mid");
-            t.tiers.push_back("Upper");
             t.section = "vpv"; t.pathwayKey = "pipeline_original_pathway"; t.pathwayDefault = "off";
             t.delaySection = "queue"; t.delayKey = "target_latency_ms"; t.recommendedFrames = 4;
             t.defaults.push_back({ "optical_flow", "on" });
@@ -146,7 +142,6 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "input"; u.name = "Input"; u.summary = "Takes the picture from the capture card at full precision, works out the signal type and holds it for the fixed delay.";
-                u.untieredReason = "Always on: capture and timing have no quality steps, only paths (the toggles below).";
                 u.more = "Target delay: Input > Main (queue profiles and Target frames: Queue page). Signal detection (DV tunnel hand-off, new LLDV): System tab (also on DV page). Capture card and packing: General page.";
                 u.slotIds.push_back("input.capture");
                 u.slotIds.push_back("input.signal");
@@ -164,43 +159,10 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "motion"; u.name = "Motion"; u.summary = "Measures motion once on the untouched picture and feeds the de-judder, hiccup repair and dither.";
-                u.untieredReason = nullptr;
                 u.more = "Smooth motion (libplacebo) vs VP's de-judder, and deinterlacing: VP Renderer > Motion. Everything else of this unit is on Main and Advanced here.";
                 u.slotIds.push_back("motion.estimation");
                 u.slotIds.push_back("motion.vector_delivery");
                 u.slotIds.push_back("motion.consumers");
-                {
-                    Preset p; p.tier = "Classic"; p.description = "VP's basic motion search only: whole-pixel matching, no NVIDIA engine, nothing computed ahead. Your de-judder amount still applies (choose As shot for no motion processing). With the Motion engine ON this is the degraded mode: VP's matcher does the work."; p.cost = "low";
-                    p.set.push_back({ "optical_flow", "off" });
-                    p.set.push_back({ "motion_ahead_frames", "0" });
-                    p.set.push_back({ "dejudder_est_split", "off" });
-                    p.set.push_back({ "dejudder_est_qpel", "off" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Low"; p.description = "VP's own motion search at quarter-pixel precision (no NVIDIA engine, nothing computed ahead). With the Motion engine ON this is the degraded mode: VP's matcher does the work."; p.cost = "low";
-                    p.set.push_back({ "optical_flow", "off" });
-                    p.set.push_back({ "motion_ahead_frames", "0" });
-                    p.set.push_back({ "dejudder_est_split", "off" });
-                    p.set.push_back({ "dejudder_est_qpel", "on" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Mid"; p.description = "NVIDIA optical-flow engine plus VP's matcher, vectors computed 4 frames ahead (the default motion engine)."; p.cost = "medium";
-                    p.set.push_back({ "optical_flow", "on" });
-                    p.set.push_back({ "motion_ahead_frames", "4" });
-                    p.set.push_back({ "dejudder_est_split", "off" });
-                    p.set.push_back({ "dejudder_est_qpel", "on" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Upper"; p.description = "As Mid, and poorly matched blocks are searched again as quarter blocks (small objects on moving backgrounds get their own motion)."; p.cost = "medium-high";
-                    p.set.push_back({ "optical_flow", "on" });
-                    p.set.push_back({ "motion_ahead_frames", "4" });
-                    p.set.push_back({ "dejudder_est_split", "on" });
-                    p.set.push_back({ "dejudder_est_qpel", "on" });
-                    u.presets.push_back(p);
-                }
                 u.taste.push_back("dejudder_strength");
                 u.taste.push_back("dejudder_strength_even");
                 u.toggles.push_back({ "interpolation_fill_gaps", "Fill dropped frames (hiccup repair)", { "on", "off" }, "motion.consumers" });
@@ -218,34 +180,11 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "repair"; u.name = "Repair"; u.summary = "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.";
-                u.untieredReason = nullptr;
                 u.more = "libplacebo's own debander (Deband strength): VP Renderer > Scaling / Quality.";
                 u.slotIds.push_back("repair.encoding");
                 u.slotIds.push_back("repair.temporal_detail");
                 u.slotIds.push_back("repair.deband");
                 u.slotIds.push_back("repair.texture_restore");
-                {
-                    Preset p; p.tier = "Classic"; p.description = "No VP repair: libplacebo's own deband only, no breathing reduction, no texture restore. Shipped default."; p.cost = "none";
-                    p.set.push_back({ "deband_vp", "off" });
-                    p.set.push_back({ "detail_pulse_stabilise", "off" });
-                    p.set.push_back({ "texture_restore", "off" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Low"; p.description = "VP's grain-safe debander runs automatically when banding is detected; detail pulse stabilise and texture restore stay off (explicit choice only)."; p.cost = "low";
-                    p.set.push_back({ "deband_vp", "auto" });
-                    p.set.push_back({ "detail_pulse_stabilise", "off" });
-                    p.set.push_back({ "texture_restore", "off" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Mid"; p.description = "VP's grain-safe debander replaces libplacebo's. Detail pulse stabilise and texture restore stay off (explicit choice only)."; p.cost = "low-medium";
-                    p.set.push_back({ "deband_vp", "on" });
-                    p.set.push_back({ "detail_pulse_stabilise", "off" });
-                    p.set.push_back({ "texture_restore", "off" });
-                    u.presets.push_back(p);
-                }
-                u.plannedTiers.push_back({ "Upper", "temporal detail restore is not built yet" });
                 u.toggles.push_back({ "deband_vp_grain_guard", "VP deband leaves grain alone", { "on", "veto", "off" }, "repair.deband" });
                 u.toggles.push_back({ "deband_vp_exclusive", "VP deband replaces libplacebo's", { "on", "off" }, "repair.deband" });
                 u.toggles.push_back({ "detail_pulse_fast", "Detail pulse: fast path", { "on", "off" }, "repair.texture_restore" });
@@ -275,7 +214,6 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "scaling"; u.name = "Scaling"; u.summary = "Undoes the player's upscale (re-base), brings the picture to 4K and scales it to the projector.";
-                u.untieredReason = nullptr;
                 u.more = "The upscaler, downscaler and chroma filters (libplacebo): VP Renderer > Scaling / Quality.";
                 u.slotIds.push_back("scaling.rebase");
                 u.slotIds.push_back("scaling.route_4k");
@@ -284,26 +222,6 @@ namespace Vpv
                 u.slotIds.push_back("scaling.shared");
                 u.slotIds.push_back("scaling.geometry");
                 u.slotIds.push_back("scaling.output");
-                {
-                    Preset p; p.tier = "Classic"; p.description = "Straight to the projector size with classical scaling: no re-base, no SSIM blend."; p.cost = "none";
-                    p.set.push_back({ "source_resolution", "native" });
-                    p.set.push_back({ "adaptive_downscale", "off" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Low"; p.description = "Re-base: a picture upscaled before VP is worked from its real size; plain scaling to the projector size. The shipped default."; p.cost = "low";
-                    p.set.push_back({ "source_resolution", "auto" });
-                    p.set.push_back({ "adaptive_downscale", "off" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Mid"; p.description = "Re-base, then VP's grain-true downscale blend (weight 0.2) to the projector size."; p.cost = "medium";
-                    p.set.push_back({ "source_resolution", "auto" });
-                    p.set.push_back({ "adaptive_downscale", "on" });
-                    p.set.push_back({ "adaptive_w_base", "0.2" });
-                    u.presets.push_back(p);
-                }
-                u.plannedTiers.push_back({ "Upper", "a sharper 4K scaling step is not built yet" });
                 u.toggles.push_back({ "rebase_kernel_match", "Re-base: undo the player's upscaler", { "on", "off" }, "scaling.rebase" });
                 u.toggles.push_back({ "adaptive_faithful", "Grain-true downscale filter", { "auto", "ortho" }, "scaling.output" });
                 u.toggles.push_back({ "source_resolution_text_guard", "Re-base ignores the player's own subtitles", { "on", "off" }, "scaling.rebase" });
@@ -324,7 +242,6 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "colour"; u.name = "Colour"; u.summary = "libplacebo tone and gamut mapping, below-black/above-white kept, SDR tone shape, CAM16 room and screen appearance (off by default).";
-                u.untieredReason = "libplacebo does the colour in every tier; the cheaper combined HDR->SDR LUT for Classic/Low is not yet implemented.";
                 u.more = "Tone mapping, HDR target, gamut and output gamma: VP Renderer > Tone Mapping and Color / Output. The calibration LUT file: Color / Output.";
                 u.slotIds.push_back("colour.tone_gamut");
                 u.slotIds.push_back("colour.extended_range");
@@ -350,7 +267,7 @@ namespace Vpv
                 u.toggles.push_back({ "dv_l11_whitepoint", "Appearance: L11 whitepoint as reference white (under test)", { "off", "on" }, "colour.appearance" });
                 u.toggles.push_back({ "dv_resync_relatch", "DV state relatch on a resync (under test)", { "off", "on" }, "colour.dm_curve" });
                 u.toggles.push_back({ "sdr_tone_shape", "SDR tone shape", { "off", "knee" }, "colour.sdr_tone_shape" });
-                u.toggles.push_back({ "fbo_float32", "Full precision for every tier (32-bit float intermediates)", { "auto", "on", "off" }, "colour.tone_gamut" });
+                u.toggles.push_back({ "fbo_float32", "Full precision (32-bit float intermediates)", { "auto", "on", "off" }, "colour.tone_gamut" });
                 u.toggles.push_back({ "appearance", "Room and appearance (CAM16, experimental)", { "on", "off" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_room", "Room lighting", { "cinema", "living_low", "living_lit", "auto" }, "colour.appearance" });
                 u.toggles.push_back({ "appearance_screen_white_measured", "Appearance: screen white measured", { "on", "off" }, "colour.appearance" });
@@ -361,7 +278,6 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "drive"; u.name = "Dynamic Drive"; u.summary = "Projector LED and contrast control from the picture: measurement, compensation, black level (planned).";
-                u.untieredReason = "Not a quality/cost choice: Dynamic Drive is set up on its own page (projector, script/compensate).";
                 u.more = "Everything Dynamic Drive does is set on the Dynamic Drive page: the projector connection, the command source (script / compensate / none), the LED and contrast tuning and its fixes under test.";
                 u.slotIds.push_back("drive.led_measure");
                 u.slotIds.push_back("drive.led_compensation");
@@ -373,30 +289,36 @@ namespace Vpv
             {
                 Unit u;
                 u.id = "output"; u.name = "Output"; u.summary = "The calibration LUT, the dither for the 8-bit link and the presentation.";
-                u.untieredReason = nullptr;
                 u.more = "Display bit depth: VP Renderer > Color / Output. libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
                 u.slotIds.push_back("output.calibration_lut");
                 u.slotIds.push_back("output.dither");
                 u.slotIds.push_back("output.presentation");
-                {
-                    Preset p; p.tier = "Classic"; p.description = "libplacebo's own dither."; p.cost = "none";
-                    p.set.push_back({ "temporal_dither", "libplacebo" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Low"; p.description = "VP-V default (auto): VP's own motion-aware sigma-delta dither, which keeps gradients smooth on 8-bit display links."; p.cost = "low";
-                    p.set.push_back({ "temporal_dither", "auto" });
-                    u.presets.push_back(p);
-                }
-                {
-                    Preset p; p.tier = "Mid"; p.description = "Always VP's own motion-aware dither: the finest steps through the 8-bit projector link."; p.cost = "low";
-                    p.set.push_back({ "temporal_dither", "sigma_delta" });
-                    u.presets.push_back(p);
-                }
-                u.plannedTiers.push_back({ "Upper", "there is no extra output step yet" });
                 u.toggles.push_back({ "occlusion_mask", "Dither: no smear where new picture appears", { "on", "off" }, "output.dither" });
                 t.units.push_back(u);
             }
+            t.featureCosts.push_back({ "capture_path", "Capture GPU unpack", "input", 0.36, true, "standard", "docs/audit/laptop-4k30-budget-2026-10-17.md:24 (v210 GPU unpack 0.36 ms at 4K)" });
+            t.featureCosts.push_back({ "dv_tunnel_gpu_unpack", "DV tunnel GPU unpack", "input", 0.41, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:36 (DV GPU unpack 0.41 ms at 4K)" });
+            t.featureCosts.push_back({ "intent_content", "Content labels", "input", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "optical_flow", "NVIDIA optical flow", "motion", 1.88, true, "off", "docs/design/core-pathways.md:95 (CL2 4K30 A NVOF group 1.88 ms)" });
+            t.featureCosts.push_back({ "dejudder_strength", "De-judder extras", "motion", 7.00, true, "0", "docs/audit/laptop-4k30-budget-2026-10-17.md:34 (De-judder extras worst ~7 ms at 4K)" });
+            t.featureCosts.push_back({ "interpolation", "Frame interpolation", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "render_ahead", "Render ahead", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "intent_motion", "Per-shot easing", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "dejudder_est_qpel", "Quarter-pel motion estimation", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "dejudder_est_split", "Sub-block motion split", "motion", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "deband_vp", "VP grain-safe debander", "repair", 0.80, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:27 (VP debander 0.8 ms at 4K)" });
+            t.featureCosts.push_back({ "texture_restore", "Texture restore", "repair", 1.88, true, "off", "docs/design/core-pathways.md:95 (CL2 4K30 A texture_restore 1.88 ms)" });
+            t.featureCosts.push_back({ "detail_pulse_stabilise", "Detail pulse stabilise", "repair", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "temporal_detail", "Temporal detail", "repair", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "source_resolution", "Source-resolution re-base", "scaling", 3.50, true, "native", "docs/audit/laptop-4k30-budget-2026-10-17.md:26 (Re-base 2:1 3.5 ms at 4K)" });
+            t.featureCosts.push_back({ "adaptive_downscale", "Grain-aware downscale", "scaling", 2.40, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:29 (Adaptive downscale polar vs separable +2.4 ms at 4K)" });
+            t.featureCosts.push_back({ "adaptive_upscale", "Grain-aware upscale", "scaling", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "upscale_route", "4K route pre-render upscale", "scaling", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "fbo_float32", "32-bit float intermediates", "colour", 2.80, true, "off", "docs/audit/laptop-4k30-budget-2026-10-17.md:30 (fbo_float32 on all FBOs +2.8 ms at 4K)" });
+            t.featureCosts.push_back({ "sdr_tone_shape", "SDR tone shape", "colour", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "appearance", "CAM16 room and appearance", "colour", -1.0, false, "off", nullptr });
+            t.featureCosts.push_back({ "temporal_dither", "VP sigma-delta temporal dither", "output", 4.20, true, "off,libplacebo", "docs/audit/laptop-4k30-budget-2026-10-17.md:35 (Sigma-delta search 4.2 ms per new frame at 4K)" });
+            t.featureCosts.push_back({ "occlusion_mask", "Dither occlusion mask", "output", -1.0, false, "off", nullptr });
             t.retirementNote = "These settings are proposed for retirement. Every one still works exactly as before. For each group below, choose Approve or Keep: your choice is only RECORDED here. Nothing is hidden, turned off or removed until a later clean-up run, which reads your choice. Groups: A proven fixes (kept on), B experiments that lost, C superseded by the new design, D kept but hidden as diagnostics.";
             t.retirementGroups.push_back({ "A", "Fixes under test that are proven" });
             t.retirementGroups.push_back({ "B", "Experiments that lost" });

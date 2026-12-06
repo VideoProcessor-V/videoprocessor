@@ -80,7 +80,8 @@ namespace Vpv
 				"filter at about a seventh of its GPU time. 'Same as the "
 				"upscaler' is the previous behaviour (EWA Lanczos sharp with High quality, the costliest). "
 				"Saved strictly in vpv.cfg for the VP-V pathway; Original pathway uses Bill's Chroma upscaler in VideoProcessor.cfg."));
-			markGpuCost(form, chromaUpscaler, 2);
+			// Measured 4K30 laptop chroma upscale cost: 0.65 ms (docs/audit/laptop-4k30-budget-2026-10-17.md:28 -> "++").
+			markGpuCost(form, chromaUpscaler, 0.65, true);
 			RenameVpv(chromaUpscaler);
 			auto* downscaleLight = addChoice(QStringLiteral("Downscale light"),
 				QStringLiteral("downscale_light"), { QStringLiteral("linear"), QStringLiteral("gamma") });
@@ -118,7 +119,6 @@ namespace Vpv
 				"CfL predicts colour detail from the grain-free luma inside the active picture; chroma grain is "
 				"kept exactly as the normal upscaler passes it. Off = libplacebo's chroma upscaler (above). "
 				"Planned: not yet active in the renderer."));
-			markGpuCost(form, chromaUpscaleVp, 1);
 			chromaUpscaleVp->setEnabled(false);
 			body->setEnabled(false);
 			auto* plannedNote = new QLabel(QStringLiteral("Planned: not yet active in the renderer."));
