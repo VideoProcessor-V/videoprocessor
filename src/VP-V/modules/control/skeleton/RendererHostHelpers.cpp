@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -205,8 +206,11 @@ namespace Vpv
 			const std::string file = nlsRule.filename;
 			const size_t slash = file.find_last_of("\\/");
 			const std::string name = slash == std::string::npos ? file : file.substr(slash + 1);
-			const bool plus = _stricmp(name.c_str(), "NLSPlus.glsl") == 0;
-			if (!plus && _stricmp(name.c_str(), "NLS.glsl") != 0)
+			const bool plus = _stricmp(name.c_str(), "NLSPlus.glsl") == 0 ||
+				_stricmp(name.c_str(), "vp_NLSPlus.glsl") == 0;
+			if (!plus &&
+				_stricmp(name.c_str(), "NLS.glsl") != 0 &&
+				_stricmp(name.c_str(), "vp_NLS.glsl") != 0)
 				return NlsMaskMapping::Mapping();
 			return NlsMaskMapping::FromParameters(fixedParams, stretchRatio, verticalWarp, plus);
 		}
@@ -219,6 +223,81 @@ namespace Vpv
 				if (parameter.name && parameter.data && parameter.type == PL_VAR_FLOAT &&
 					std::strcmp(parameter.name, "sampling") == 0)
 					parameter.data->f = catmull ? 1.0f : 0.0f;
+			}
+		}
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float cropX0, float cropY0, float cropX1, float cropY1,
+			float& activeLo, float& activeHi)
+		{
+			activeLo = 0.0f;
+			activeHi = 1.0f;
+			if (!trustedAvailable || rasterW <= 0 || rasterH <= 0)
+				return;
+			const int start = verticalWarp ? top : left;
+			const int end = verticalWarp ? bottom : right;
+			const int size = verticalWarp ? rasterH : rasterW;
+			const double clampedStart = static_cast<double>((std::max)(0, (std::min)(start, size)));
+			const double clampedEnd = static_cast<double>((std::max)(0, (std::min)(end, size)));
+			if (!(clampedEnd > clampedStart))
+				return;
+			// libplacebo crops renderImage.crop before //!HOOK MAIN runs, so HOOKED_size
+			// spans [cropStart, cropEnd] in source-raster pixels. Fall back to the full
+			// raster axis only when the crop is empty, non-finite, or degenerate.
+			const double rawCropStart = verticalWarp ? static_cast<double>(cropY0) : static_cast<double>(cropX0);
+			const double rawCropEnd = verticalWarp ? static_cast<double>(cropY1) : static_cast<double>(cropX1);
+			const bool validCrop = std::isfinite(rawCropStart) && std::isfinite(rawCropEnd) && rawCropEnd > rawCropStart;
+			const double cropStart = validCrop ? rawCropStart : 0.0;
+			const double cropEnd = validCrop ? rawCropEnd : static_cast<double>(size);
+			const double interStart = (std::max)(clampedStart, cropStart);
+			const double interEnd = (std::min)(clampedEnd, cropEnd);
+			if (!(interEnd > interStart))
+				return;
+			const double cropSpan = cropEnd - cropStart;
+			const float lo = static_cast<float>((std::max)(0.0, (std::min)(1.0, (interStart - cropStart) / cropSpan)));
+			const float hi = static_cast<float>((std::max)(0.0, (std::min)(1.0, (interEnd - cropStart) / cropSpan)));
+			if (!(hi > lo))
+				return;
+			activeLo = lo;
+			activeHi = hi;
+		}
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float& activeLo, float& activeHi)
+		{
+			ComputeNlsActiveRange(trustedAvailable,
+				left, top, right, bottom,
+				rasterW, rasterH, verticalWarp,
+				0.0f, 0.0f,
+				static_cast<float>(rasterW), static_cast<float>(rasterH),
+				activeLo, activeHi);
+		}
+
+		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi)
+		{
+			if (!hook || !hook->parameters)
+				return;
+			const bool valid = std::isfinite(activeLo) && std::isfinite(activeHi);
+			float lo = valid ? (std::max)(0.0f, (std::min)(1.0f, activeLo)) : 0.0f;
+			float hi = valid ? (std::max)(0.0f, (std::min)(1.0f, activeHi)) : 1.0f;
+			if (!(hi > lo))
+			{
+				lo = 0.0f;
+				hi = 1.0f;
+			}
+			for (int index = 0; index < hook->num_parameters; ++index)
+			{
+				const struct pl_hook_par& parameter = hook->parameters[index];
+				if (!parameter.name || !parameter.data || parameter.type != PL_VAR_FLOAT)
+					continue;
+				if (std::strcmp(parameter.name, "active_lo") == 0)
+					parameter.data->f = lo;
+				else if (std::strcmp(parameter.name, "active_hi") == 0)
+					parameter.data->f = hi;
 			}
 		}
 	}

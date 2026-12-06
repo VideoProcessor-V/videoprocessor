@@ -971,7 +971,24 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }
     }
     if (submittedNls)
+    {
+        float nlsActiveLo = 0.0f;
+        float nlsActiveHi = 1.0f;
+        const bool trustedNlsPicture = hdrTrustedPicture.available &&
+            hdrTrustedPicture.sourceGeneration == frameGeneration;
+        Vpv::RendererHost::ComputeNlsActiveRange(
+            trustedNlsPicture,
+            hdrTrustedPicture.left, hdrTrustedPicture.top,
+            hdrTrustedPicture.right, hdrTrustedPicture.bottom,
+            hdrTrustedPicture.rasterWidth, hdrTrustedPicture.rasterHeight,
+            h.nlsDecision.verticalWarp,
+            renderImage.crop.x0, renderImage.crop.y0,
+            renderImage.crop.x1, renderImage.crop.y1,
+            nlsActiveLo, nlsActiveHi);
+        Vpv::RendererHost::SetNlsActiveRange(submittedNls, nlsActiveLo, nlsActiveHi);
+        Vpv::RendererHost::SetNlsSampling(submittedNls, h.vpvSettings.nlsSamplingCatmull);
         h.frameHooks.push_back(submittedNls);
+    }
     // Stage 6c: the occlusion mask for this source frame's first refresh,
     // into alpha just before the sigma-delta (which must take it: its
     // `occlusion_mask` parameter). Not on cadence repeats (the same

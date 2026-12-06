@@ -105,5 +105,18 @@ namespace Vpv
 			double stretchRatio, bool verticalWarp);
 
 		void SetNlsSampling(const struct pl_hook* hook, bool catmull);
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float cropX0, float cropY0, float cropX1, float cropY1,
+			float& activeLo, float& activeHi);
+
+		void ComputeNlsActiveRange(bool trustedAvailable,
+			int left, int top, int right, int bottom,
+			int rasterW, int rasterH, bool verticalWarp,
+			float& activeLo, float& activeHi);
+
+		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi);
 	}
 }
