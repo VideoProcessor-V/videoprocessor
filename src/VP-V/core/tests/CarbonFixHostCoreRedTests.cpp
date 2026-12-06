@@ -40,11 +40,15 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -1548,6 +1552,581 @@ namespace VideoProcessorTest
 			InvalidChoice::ResetSessionForTests();
 			Assert::AreEqual(genAfterReset, InvalidChoice::SessionGeneration(),
 				L"negative control: second ResetSessionForTests() on empty session keeps SessionGeneration constant");
+		}
+
+		// #1141 HIGH #1: live VP-V -> Original switch (SettingsApplied with code != 0) must use staged teardown order
+		// ("owner.p12_crop" BEFORE "skeleton" -> "input.capture" -> "compute_once"), while code == 0 preserves registration order.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ExtensionHubSettingsAppliedOriginalSwitchUsesStagedTeardownOrder)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ExtensionHubSettingsAppliedOriginalSwitchUsesStagedTeardownOrder)
+		{
+			using namespace CarbonFixHostCoreRedDetail;
+			HubLifecycleScope scope;
+			Hub::ExtensionHub& hub = Hub::ExtensionHub::Instance();
+			int host = 0;
+
+			struct HostForgetGuard
+			{
+				Hub::ExtensionHub& h;
+				const void* key;
+				~HostForgetGuard()
+				{
+					h.ForgetHost(key);
+				}
+			} hostGuard{ hub, &host };
+
+			std::vector<std::string> order;
+			// Register in HubBootstrap order: "skeleton", "input.capture", "compute_once", then "owner.p12_crop".
+			hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(
+				new LifecycleOrderProbeModule("skeleton", order)));
+			hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(
+				new LifecycleOrderProbeModule("input.capture", order)));
+			hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(
+				new LifecycleOrderProbeModule("compute_once", order)));
+			hub.AddModule(std::unique_ptr<Hub::ISkeletonModule>(
+				new LifecycleOrderProbeModule("owner.p12_crop", order)));
+
+			// Negative control: SettingsApplied with code == 0 (VP-V pathway) preserves registration order ("skeleton" first).
+			{
+				order.clear();
+				RE::LifecycleFacts vpvApplied{};
+				vpvApplied.kind = RE::Lifecycle::SettingsApplied;
+				vpvApplied.host = &host;
+				vpvApplied.code = 0;
+				hub.OnLifecycle(vpvApplied);
+
+				const std::vector<std::string> expectedRegistrationOrder = {
+					"skeleton", "input.capture", "compute_once", "owner.p12_crop"
+				};
+				Assert::IsTrue(expectedRegistrationOrder == order,
+					L"negative control: SettingsApplied(code == 0) must preserve registration order with skeleton first");
+				Assert::IsFalse(hub.OriginalPathway(&host),
+					L"negative control: SettingsApplied(code == 0) keeps VP-V pathway");
+			}
+
+			// Protected leg: SettingsApplied with code == 1 (VP-V -> Original) runs "owner.p12_crop" BEFORE
+			// "skeleton" -> "input.capture" -> "compute_once".
+			{
+				order.clear();
+				RE::LifecycleFacts origApplied{};
+				origApplied.kind = RE::Lifecycle::SettingsApplied;
+				origApplied.host = &host;
+				origApplied.code = 1;
+				hub.OnLifecycle(origApplied);
+
+				const std::vector<std::string> expectedTeardownOrder = {
+					"owner.p12_crop", "skeleton", "input.capture", "compute_once"
+				};
+				Assert::IsTrue(expectedTeardownOrder == order,
+					L"#1141 HIGH #1: SettingsApplied(code != 0) must run owner.p12_crop before skeleton, input.capture, compute_once");
+				Assert::IsTrue(hub.OriginalPathway(&host),
+					L"SettingsApplied(code == 1) must record Original pathway after staged fan-out");
+			}
+
+			// Return to VP-V (code == 0) restores registration order and clears Original pathway.
+			{
+				order.clear();
+				RE::LifecycleFacts backToVpv{};
+				backToVpv.kind = RE::Lifecycle::SettingsApplied;
+				backToVpv.host = &host;
+				backToVpv.code = 0;
+				hub.OnLifecycle(backToVpv);
+
+				const std::vector<std::string> expectedRegistrationOrder = {
+					"skeleton", "input.capture", "compute_once", "owner.p12_crop"
+				};
+				Assert::IsTrue(expectedRegistrationOrder == order,
+					L"returning to VP-V (code == 0) must preserve registration order");
+				Assert::IsFalse(hub.OriginalPathway(&host));
+			}
+		}
+
+		// #1141 HIGH #2: VpvHostStore::DestroyImpl must capture doomed.get() (implHost, distinct from billImpl)
+		// before doomed.reset() and call ExtensionHub::ForgetHost(implHost); forgetting billImpl alone leaks implHost.
+		// Note: VpvHostImpl.cpp (VpvHostAccess::RegisterSceneTestHost / DestroyImpl) compiles only into the renderer DLLs,
+		// not VideoProcessor-Test, so this test verifies both the live ExtensionHub dual-key leak/cleanup semantics and
+		// the VpvHostState.h DestroyImpl implementation directly (with a pre-fix negative control on the verifier).
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpvHostStoreDestroyImplForgetsImplHostNotOnlyBillKey)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VpvHostStoreDestroyImplForgetsImplHostNotOnlyBillKey)
+		{
+			using namespace CarbonFixHostCoreRedDetail;
+			HubLifecycleScope scope;
+			Hub::ExtensionHub& hub = Hub::ExtensionHub::Instance();
+
+			// Part 1: Live ExtensionHub dual-key proof (billTag != implHost).
+			int billTag = 0;
+			int implTag = 0;
+			const void* const billHost = &billTag;
+			const void* const implHost = &implTag;
+			Assert::IsTrue(implHost != billHost, L"precondition: implHost and billHost must be distinct addresses");
+
+			struct DualHostGuard
+			{
+				Hub::ExtensionHub& h;
+				const void* a;
+				const void* b;
+				~DualHostGuard()
+				{
+					h.ForgetHost(a);
+					h.ForgetHost(b);
+				}
+			} dualGuard{ hub, implHost, billHost };
+
+			const size_t entriesBefore = hub.PathwayEntryCount();
+			RE::LifecycleFacts created{};
+			created.kind = RE::Lifecycle::GpuCreated;
+			created.host = implHost;
+			hub.OnLifecycle(created);
+			Assert::IsTrue(hub.NoteOriginalPathway(implHost, true), L"precondition: implHost pathway recorded");
+			Assert::IsTrue(hub.NoteFixSwitches(implHost, 0x7u), L"precondition: implHost fix switches recorded");
+			Assert::IsTrue(hub.HasHost(implHost), L"precondition: implHost registered in hub");
+			Assert::IsTrue(hub.OriginalPathway(implHost), L"precondition: implHost OriginalPathway set");
+			Assert::AreEqual<size_t>(entriesBefore + 1u, hub.PathwayEntryCount());
+
+			// Negative control (pre-fix bug): forgetting billHost alone leaves implHost leaked in ExtensionHub.
+			hub.ForgetHost(billHost);
+			Assert::IsTrue(hub.HasHost(implHost),
+				L"negative control: ForgetHost(billHost) alone leaves implHost leaked in hub");
+			Assert::IsTrue(hub.OriginalPathway(implHost),
+				L"negative control: ForgetHost(billHost) alone leaves implHost OriginalPathway leaked");
+			Assert::AreEqual<size_t>(entriesBefore + 1u, hub.PathwayEntryCount(),
+				L"negative control: ForgetHost(billHost) alone leaves pathway slot occupied");
+
+			// Protected teardown: forgetting implHost drops both host record and Original-pathway slot.
+			hub.ForgetHost(implHost);
+			uint32_t bits = 0u;
+			Assert::IsFalse(hub.HasHost(implHost), L"ForgetHost(implHost) must clear HasHost(implHost)");
+			Assert::IsFalse(hub.OriginalPathway(implHost), L"ForgetHost(implHost) must clear OriginalPathway(implHost)");
+			Assert::IsFalse(hub.FixSwitchBits(implHost, bits), L"ForgetHost(implHost) must clear fix switches");
+			Assert::AreEqual<size_t>(entriesBefore, hub.PathwayEntryCount(),
+				L"ForgetHost(implHost) must release pathway slot");
+
+			// Part 2: Verify real VpvHostState.h DestroyImpl captures doomed.get() before doomed.reset()
+			// and calls ForgetHost on that captured implHost pointer (fails on pre-fix 4fdda809e).
+			auto destroyImplForgetsCapturedImpl = [](const std::string& src) -> bool {
+				const std::string sig = "inline void DestroyImpl(const void* ";
+				const size_t at = src.find(sig);
+				if (at == std::string::npos)
+				{
+					return false;
+				}
+				const size_t open = src.find('{', at + sig.size());
+				if (open == std::string::npos)
+				{
+					return false;
+				}
+				int depth = 0;
+				size_t close = std::string::npos;
+				for (size_t i = open; i < src.size(); ++i)
+				{
+					if (src[i] == '{')
+					{
+						++depth;
+					}
+					else if (src[i] == '}' && --depth == 0)
+					{
+						close = i;
+						break;
+					}
+				}
+				if (close == std::string::npos)
+				{
+					return false;
+				}
+				const std::string rawBody = src.substr(open + 1u, close - open - 1u);
+				std::string code;
+				for (size_t i = 0; i < rawBody.size(); )
+				{
+					if (rawBody.compare(i, 2u, "//") == 0)
+					{
+						const size_t nl = rawBody.find('\n', i);
+						i = (nl == std::string::npos) ? rawBody.size() : nl;
+					}
+					else if (rawBody.compare(i, 2u, "/*") == 0)
+					{
+						const size_t endBlk = rawBody.find("*/", i + 2u);
+						i = (endBlk == std::string::npos) ? rawBody.size() : endBlk + 2u;
+					}
+					else
+					{
+						code.push_back(rawBody[i]);
+						++i;
+					}
+				}
+				const size_t getPos = code.find("doomed.get()");
+				const size_t resetPos = code.find("doomed.reset()");
+				if (getPos == std::string::npos || resetPos == std::string::npos || getPos >= resetPos)
+				{
+					return false;
+				}
+				size_t eq = getPos;
+				while (eq > 0u && (code[eq - 1u] == ' ' || code[eq - 1u] == '\t' || code[eq - 1u] == '\r' || code[eq - 1u] == '\n'))
+				{
+					--eq;
+				}
+				if (eq == 0u || code[eq - 1u] != '=')
+				{
+					return false;
+				}
+				size_t idEnd = eq - 1u;
+				while (idEnd > 0u && (code[idEnd - 1u] == ' ' || code[idEnd - 1u] == '\t'))
+				{
+					--idEnd;
+				}
+				size_t idStart = idEnd;
+				auto isIdChar = [](char ch) -> bool {
+					return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+						|| (ch >= '0' && ch <= '9') || ch == '_';
+				};
+				while (idStart > 0u && isIdChar(code[idStart - 1u]))
+				{
+					--idStart;
+				}
+				const std::string captured = code.substr(idStart, idEnd - idStart);
+				if (captured.empty() || captured == "billImpl")
+				{
+					return false;
+				}
+				const std::string call = "ForgetHost(" + captured + ")";
+				for (size_t pos = code.find(call); pos != std::string::npos; pos = code.find(call, pos + 1u))
+				{
+					size_t before = pos;
+					while (before > 0u && (code[before - 1u] == ' ' || code[before - 1u] == '\t'))
+					{
+						--before;
+					}
+					if (before >= 1u && (code[before - 1u] == '.'
+						|| (before >= 2u && code.compare(before - 2u, 2u, "->") == 0)))
+					{
+						return true;
+					}
+				}
+				return false;
+			};
+
+			std::string filePath = __FILE__;
+			std::replace(filePath.begin(), filePath.end(), '/', '\\');
+			const size_t srcIdx = filePath.rfind("\\src\\");
+			Assert::IsTrue(srcIdx != std::string::npos, L"precondition: test file path contains \\src\\");
+			const std::string hostStatePath = filePath.substr(0u, srcIdx + 1u) + "src\\VP-V\\host\\VpvHostState.h";
+			std::ifstream inFile(hostStatePath.c_str(), std::ios::binary);
+			Assert::IsTrue(inFile.is_open(), L"precondition: VpvHostState.h must be readable");
+			const std::string hostStateSrc((std::istreambuf_iterator<char>(inFile)), std::istreambuf_iterator<char>());
+			Assert::IsTrue(destroyImplForgetsCapturedImpl(hostStateSrc),
+				L"#1141 HIGH #2: VpvHostStore::DestroyImpl must capture doomed.get() before reset and ForgetHost(implHost)");
+
+			// Negative controls for the verifier: pre-fix DestroyImpl (forgets billImpl only) and post-reset capture fail.
+			const std::string preFixBody =
+				"inline void DestroyImpl(const void* billImpl) noexcept\n"
+				"{\n"
+				"\tdoomed.reset();\n"
+				"\tauto& hub = Vpv::Hub::ExtensionHub::Instance();\n"
+				"\thub.ForgetHost(billImpl);\n"
+				"}\n";
+			const std::string postResetCaptureBody =
+				"inline void DestroyImpl(const void* billImpl) noexcept\n"
+				"{\n"
+				"\tdoomed.reset();\n"
+				"\tconst void* const implHost = doomed.get();\n"
+				"\thub.ForgetHost(implHost);\n"
+				"}\n";
+			Assert::IsFalse(destroyImplForgetsCapturedImpl(preFixBody),
+				L"negative control: pre-fix DestroyImpl (ForgetHost(billImpl) only) must fail verification");
+			Assert::IsFalse(destroyImplForgetsCapturedImpl(postResetCaptureBody),
+				L"negative control: capturing doomed.get() after doomed.reset() must fail verification");
+		}
+
+		// #1141 HIGH #3: ShaderCompileCounter::FrameEnd on follow-up motionDraw >= 1 (!open_ && hasLast_) must count
+		// cache growth since lastEnd_ with stage attribution, logLine, and both render totals; quiet draw and post-Disarm add 0.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShaderCompileCounterFrameEndCountsMotionDrawFollowupAndRespectsDisarm)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ShaderCompileCounterFrameEndCountsMotionDrawFollowupAndRespectsDisarm)
+		{
+			using namespace CarbonFixHostCoreRedDetail;
+
+			CfOwnedCache cache;
+			ShaderCompileCounter counter;
+
+			// motionDraw == 0 closes window and latches firstClosed_ (and sets hasLast_ = true).
+			counter.FrameBegin(cache.cache, nullptr, 10);
+			const ShaderCompileCounter::FrameResult r0 = counter.FrameEnd(cache.cache, 10, true);
+			Assert::IsFalse(r0.grew, L"precondition: quiet motionDraw == 0 adds 0");
+			Assert::IsFalse(counter.WindowOpen(), L"precondition: window is closed after motionDraw == 0");
+
+			const ShaderCompileCounter::Stats beforeDraw1 = counter.Snapshot();
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(beforeDraw1.renderCompiles));
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(beforeDraw1.renderCompilesAfterFirstFrame));
+
+			// Protected leg: motionDraw == 1 compiles a shader and marks stage WITHOUT calling FrameBegin.
+			InsertCacheObject(cache.cache, 0x4101ull);
+			counter.Mark(cache.cache, "motionDraw_1_pass");
+			const ShaderCompileCounter::FrameResult r1 = counter.FrameEnd(cache.cache, 10, true);
+
+			Assert::IsTrue(r1.grew, L"#1141 HIGH #3: follow-up FrameEnd (!open_ && hasLast_) must detect growth");
+			Assert::IsTrue(r1.added >= 1, L"follow-up FrameEnd must report added >= 1");
+			Assert::AreEqual(10ull, static_cast<unsigned long long>(r1.sequence),
+				L"follow-up FrameEnd must stamp source sequence 10");
+			Assert::IsTrue(r1.logLine, L"follow-up FrameEnd must request logLine");
+			Assert::IsFalse(r1.stages.empty(), L"follow-up FrameEnd must report stage attribution");
+			Assert::AreEqual(std::string("motionDraw_1_pass"), r1.stages[0].stage,
+				L"follow-up FrameEnd stage must name motionDraw_1_pass");
+
+			const ShaderCompileCounter::Stats afterDraw1 = counter.Snapshot();
+			Assert::AreEqual(
+				static_cast<unsigned long long>(beforeDraw1.renderCompiles) + static_cast<unsigned long long>(r1.added),
+				static_cast<unsigned long long>(afterDraw1.renderCompiles),
+				L"follow-up FrameEnd must increment renderCompiles");
+			Assert::AreEqual(
+				static_cast<unsigned long long>(beforeDraw1.renderCompilesAfterFirstFrame)
+					+ static_cast<unsigned long long>(r1.added),
+				static_cast<unsigned long long>(afterDraw1.renderCompilesAfterFirstFrame),
+				L"follow-up FrameEnd must increment renderCompilesAfterFirstFrame");
+
+			// Negative control 1: quiet follow-up draw (no cache growth) adds 0.
+			const ShaderCompileCounter::FrameResult rQuiet = counter.FrameEnd(cache.cache, 10, true);
+			Assert::IsFalse(rQuiet.grew, L"negative control: quiet follow-up FrameEnd must report grew == false");
+			Assert::AreEqual(0, rQuiet.added);
+			Assert::IsFalse(rQuiet.logLine);
+			Assert::IsTrue(rQuiet.stages.empty());
+			Assert::AreEqual(
+				static_cast<unsigned long long>(afterDraw1.renderCompiles),
+				static_cast<unsigned long long>(counter.Snapshot().renderCompiles));
+			Assert::AreEqual(
+				static_cast<unsigned long long>(afterDraw1.renderCompilesAfterFirstFrame),
+				static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame));
+
+			// Negative control 2: Disarm() clears hasLast_, so subsequent growth + FrameEnd adds 0.
+			counter.Disarm();
+			InsertCacheObject(cache.cache, 0x4102ull);
+			counter.Mark(cache.cache, "post_disarm_pass");
+			const ShaderCompileCounter::FrameResult rDisarmed = counter.FrameEnd(cache.cache, 10, true);
+			Assert::IsFalse(rDisarmed.grew, L"negative control: FrameEnd after Disarm() (!hasLast_) must add 0");
+			Assert::AreEqual(0, rDisarmed.added);
+			Assert::IsFalse(rDisarmed.logLine);
+			Assert::IsTrue(rDisarmed.stages.empty());
+			Assert::AreEqual(
+				static_cast<unsigned long long>(afterDraw1.renderCompiles),
+				static_cast<unsigned long long>(counter.Snapshot().renderCompiles));
+			Assert::AreEqual(
+				static_cast<unsigned long long>(afterDraw1.renderCompilesAfterFirstFrame),
+				static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame));
+		}
+
+		// #1141 HIGH #4: CloseLeakedWindow and AdoptWorkerCache on a leaked open window prevent adopted worker shaders
+		// from ever being billed to renderCompiles / renderCompilesAfterFirstFrame, and leaked Frame 1 never latches firstClosed_.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShaderCompileCounterCloseLeakedWindowAndAdoptWorkerCachePreventMisattribution)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ShaderCompileCounterCloseLeakedWindowAndAdoptWorkerCachePreventMisattribution)
+		{
+			using namespace CarbonFixHostCoreRedDetail;
+
+			auto buildTwoObjectBlob = [](uint64_t keyA, uint64_t keyB) {
+				CfOwnedCache priv;
+				InsertCacheObject(priv.cache, keyA, 64);
+				InsertCacheObject(priv.cache, keyB, 64);
+				std::vector<uint8_t> blob(pl_cache_save(priv.cache, nullptr, 0), 0);
+				if (!blob.empty())
+				{
+					const size_t written = pl_cache_save(priv.cache, blob.data(), blob.size());
+					blob.resize(written);
+				}
+				return blob;
+			};
+
+			// Leg A: Frame 1 closed, Frame 2 leaked (+1 render shader), then AdoptWorkerCache (+2 worker objects),
+			// then FrameBegin(3) -> FrameEnd(3): workerCompiles == 2 and the 2 worker objects are NEVER billed to render.
+			{
+				CfOwnedCache shared;
+				ShaderCompileCounter counter;
+
+				counter.FrameBegin(shared.cache, nullptr, 1);
+				counter.FrameEnd(shared.cache, 1, true);
+
+				counter.FrameBegin(shared.cache, nullptr, 2);
+				InsertCacheObject(shared.cache, 0x5101ull);
+				counter.Mark(shared.cache, "leaked_f2_render");
+				Assert::IsTrue(counter.WindowOpen());
+
+				const std::vector<uint8_t> workerBlob = buildTwoObjectBlob(0x5201ull, 0x5202ull);
+				const int adopted = counter.AdoptWorkerCache(shared.cache, workerBlob.data(), workerBlob.size());
+				Assert::AreEqual(2, adopted, L"precondition: worker blob must adopt exactly 2 objects");
+				Assert::IsFalse(counter.WindowOpen(),
+					L"#1141 HIGH #4: AdoptWorkerCache must close a leaked open window before loading worker objects");
+
+				ShaderCompileCounter::FrameResult leaked;
+				const ShaderCompileCounter::FrameResult gap = counter.FrameBegin(shared.cache, &leaked, 3);
+				const ShaderCompileCounter::FrameResult r3 = counter.FrameEnd(shared.cache, 3, true);
+				Assert::IsFalse(leaked.grew, L"leaked window was already closed by AdoptWorkerCache");
+				Assert::IsFalse(gap.grew, L"adopted worker objects must not trigger gap compiles");
+				Assert::IsFalse(r3.grew);
+
+				const ShaderCompileCounter::Stats s = counter.Snapshot();
+				Assert::AreEqual(2ull, static_cast<unsigned long long>(s.workerCompiles),
+					L"exactly 2 adopted objects billed to workerCompiles");
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(s.renderCompiles),
+					L"#1141 HIGH #4: adopted worker objects must NEVER be billed to renderCompiles");
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(s.renderCompilesAfterFirstFrame),
+					L"#1141 HIGH #4: adopted worker objects must NEVER be billed to renderCompilesAfterFirstFrame");
+			}
+
+			// Negative control for Leg A: inserting the exact same +2 objects directly into the leaked Frame 2 window
+			// (without AdoptWorkerCache) bills all 3 objects to renderCompiles and renderCompilesAfterFirstFrame.
+			{
+				CfOwnedCache shared;
+				ShaderCompileCounter counter;
+
+				counter.FrameBegin(shared.cache, nullptr, 1);
+				counter.FrameEnd(shared.cache, 1, true);
+
+				counter.FrameBegin(shared.cache, nullptr, 2);
+				InsertCacheObject(shared.cache, 0x5101ull);
+				InsertCacheObject(shared.cache, 0x5201ull);
+				InsertCacheObject(shared.cache, 0x5202ull);
+
+				ShaderCompileCounter::FrameResult leakedNeg;
+				counter.FrameBegin(shared.cache, &leakedNeg, 3);
+				Assert::IsTrue(leakedNeg.grew);
+				Assert::AreEqual(3, leakedNeg.added);
+				Assert::AreEqual(3ull, static_cast<unsigned long long>(counter.Snapshot().renderCompiles),
+					L"negative control: direct render-thread inserts in leaked window bill all 3 objects to renderCompiles");
+				Assert::AreEqual(3ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+					L"negative control: direct render-thread inserts bill all 3 objects to renderCompilesAfterFirstFrame");
+			}
+
+			// Leg B1: explicit CloseLeakedWindow(shared) before AdoptWorkerCache returns grew, seq=2, logLine, stages,
+			// and subsequent FrameBegin sees zero leaked or gap growth.
+			{
+				CfOwnedCache shared;
+				ShaderCompileCounter counter;
+
+				counter.FrameBegin(shared.cache, nullptr, 1);
+				counter.FrameEnd(shared.cache, 1, true);
+
+				counter.FrameBegin(shared.cache, nullptr, 2);
+				InsertCacheObject(shared.cache, 0x5301ull);
+				counter.Mark(shared.cache, "leaked_f2_explicit");
+
+				const ShaderCompileCounter::FrameResult leaked = counter.CloseLeakedWindow(shared.cache);
+				Assert::IsTrue(leaked.grew, L"CloseLeakedWindow must report grew == true");
+				Assert::AreEqual(1, leaked.added);
+				Assert::AreEqual(2ull, static_cast<unsigned long long>(leaked.sequence),
+					L"CloseLeakedWindow must report leaked sequence == 2");
+				Assert::IsTrue(leaked.logLine, L"CloseLeakedWindow must set logLine == true");
+				Assert::IsFalse(leaked.stages.empty());
+				Assert::AreEqual(std::string("leaked_f2_explicit"), leaked.stages[0].stage);
+				Assert::IsFalse(counter.WindowOpen());
+
+				// Negative control: calling CloseLeakedWindow when already closed is a no-op.
+				const ShaderCompileCounter::FrameResult repeat = counter.CloseLeakedWindow(shared.cache);
+				Assert::IsFalse(repeat.grew, L"negative control: CloseLeakedWindow when closed must be a no-op");
+				Assert::AreEqual(0, repeat.added);
+				Assert::IsFalse(repeat.logLine);
+
+				const std::vector<uint8_t> workerBlob = buildTwoObjectBlob(0x5302ull, 0x5303ull);
+				Assert::AreEqual(2, counter.AdoptWorkerCache(shared.cache, workerBlob.data(), workerBlob.size()));
+
+				ShaderCompileCounter::FrameResult beginLeaked;
+				const ShaderCompileCounter::FrameResult gap = counter.FrameBegin(shared.cache, &beginLeaked, 3);
+				Assert::IsFalse(beginLeaked.grew, L"subsequent FrameBegin must see zero leaked growth");
+				Assert::IsFalse(gap.grew, L"subsequent FrameBegin must see zero gap growth");
+				const ShaderCompileCounter::Stats s = counter.Snapshot();
+				Assert::AreEqual(2ull, static_cast<unsigned long long>(s.workerCompiles));
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(s.renderCompiles));
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(s.renderCompilesAfterFirstFrame));
+			}
+
+			// Leg B2: Frame 1 leaked + CloseLeakedWindow must NOT latch firstClosed_ (vs FrameEnd(..., true) negative control).
+			{
+				CfOwnedCache shared;
+				ShaderCompileCounter counter;
+
+				counter.FrameBegin(shared.cache, nullptr, 1);
+				InsertCacheObject(shared.cache, 0x5401ull);
+				const ShaderCompileCounter::FrameResult leaked1 = counter.CloseLeakedWindow(shared.cache);
+				Assert::IsTrue(leaked1.grew);
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(leaked1.sequence));
+				Assert::AreEqual(0ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame));
+
+				counter.FrameBegin(shared.cache, nullptr, 2);
+				InsertCacheObject(shared.cache, 0x5402ull);
+				counter.FrameEnd(shared.cache, 2, true);
+				Assert::AreEqual(0ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+					L"CloseLeakedWindow on leaked Frame 1 must NOT latch firstClosed_, so Frame 2 stays excluded");
+
+				counter.FrameBegin(shared.cache, nullptr, 3);
+				InsertCacheObject(shared.cache, 0x5403ull);
+				counter.FrameEnd(shared.cache, 3, true);
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+					L"Frame 3 counts after rendered Frame 2 latched firstClosed_");
+			}
+			{
+				CfOwnedCache shared;
+				ShaderCompileCounter counter;
+
+				counter.FrameBegin(shared.cache, nullptr, 1);
+				InsertCacheObject(shared.cache, 0x5401ull);
+				counter.FrameEnd(shared.cache, 1, true);
+
+				counter.FrameBegin(shared.cache, nullptr, 2);
+				InsertCacheObject(shared.cache, 0x5402ull);
+				counter.FrameEnd(shared.cache, 2, true);
+				Assert::AreEqual(1ull, static_cast<unsigned long long>(counter.Snapshot().renderCompilesAfterFirstFrame),
+					L"negative control: normal FrameEnd(1, true) latches firstClosed_ so Frame 2 IS counted");
+			}
+		}
+
+		// #1140 LOW #2: BuildContract must clamp film_strength to [0.0, 2.0] (NaN -> 0.0) before storing and hashing MakeKey.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ContrastRecoveryBuildContractHashesClampedFilmStrength)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ContrastRecoveryBuildContractHashesClampedFilmStrength)
+		{
+			using namespace CarbonFixHostCoreRedDetail;
+
+			CfSyntheticFrameRig rig;
+			auto buildWithFilm = [&](float strength) {
+				rig.colorMap.film_strength = strength;
+				return VpContrastRecoveryWarmup::BuildContract(
+					1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, true, false);
+			};
+
+			// Upper clamp: 2.0f and 2.5f must produce identical clamped filmStrength and identical MakeKey.
+			const VpContrastRecoveryWarmup::Contract c20 = buildWithFilm(2.0f);
+			const VpContrastRecoveryWarmup::Contract c25 = buildWithFilm(2.5f);
+			const std::string key20 = VpContrastRecoveryWarmup::MakeKey(c20);
+			const std::string key25 = VpContrastRecoveryWarmup::MakeKey(c25);
+			Assert::AreEqual(2.0, c20.filmStrength, 0.0, L"2.0f stays 2.0");
+			Assert::AreEqual(2.0, c25.filmStrength, 0.0, L"#1140 LOW #2: 2.5f must clamp to 2.0 in BuildContract");
+			Assert::AreEqual(key20, key25, L"#1140 LOW #2: 2.0f and 2.5f must produce identical MakeKey");
+
+			// Lower clamp & NaN: 0.0f, -0.5f, and NaN must all clamp to 0.0 and produce identical MakeKey.
+			const VpContrastRecoveryWarmup::Contract c00 = buildWithFilm(0.0f);
+			const VpContrastRecoveryWarmup::Contract cNeg = buildWithFilm(-0.5f);
+			const VpContrastRecoveryWarmup::Contract cNan = buildWithFilm(std::numeric_limits<float>::quiet_NaN());
+			const std::string key00 = VpContrastRecoveryWarmup::MakeKey(c00);
+			const std::string keyNeg = VpContrastRecoveryWarmup::MakeKey(cNeg);
+			const std::string keyNan = VpContrastRecoveryWarmup::MakeKey(cNan);
+			Assert::AreEqual(0.0, c00.filmStrength, 0.0, L"0.0f stays 0.0");
+			Assert::AreEqual(0.0, cNeg.filmStrength, 0.0, L"#1140 LOW #2: -0.5f must clamp to 0.0 in BuildContract");
+			Assert::AreEqual(0.0, cNan.filmStrength, 0.0, L"#1140 LOW #2: NaN must clamp to 0.0 in BuildContract");
+			Assert::AreEqual(key00, keyNeg, L"#1140 LOW #2: 0.0f and -0.5f must produce identical MakeKey");
+			Assert::AreEqual(key00, keyNan, L"#1140 LOW #2: 0.0f and NaN must produce identical MakeKey");
+
+			// Negative control: distinct in-range values (1.0f vs 2.0f, 1.0f vs 0.0f) MUST produce distinct filmStrength and MakeKey.
+			const VpContrastRecoveryWarmup::Contract c10 = buildWithFilm(1.0f);
+			const std::string key10 = VpContrastRecoveryWarmup::MakeKey(c10);
+			Assert::AreEqual(1.0, c10.filmStrength, 0.0, L"negative control: 1.0f stays 1.0");
+			Assert::IsTrue(c10.filmStrength != c20.filmStrength,
+				L"negative control: 1.0f and 2.0f must have distinct filmStrength");
+			Assert::AreNotEqual(key10, key20,
+				L"negative control: 1.0f and 2.0f must produce distinct MakeKey");
+			Assert::AreNotEqual(key10, key00,
+				L"negative control: 1.0f and 0.0f must produce distinct MakeKey");
 		}
 	};
 

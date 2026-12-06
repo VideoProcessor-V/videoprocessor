@@ -486,6 +486,76 @@ namespace VideoProcessorTest
 			Assert::IsFalse(RO::HasPublishedRebasedPlane(kBaseSeq + 39u, 0, &tex[39], tex[39].params.w, 360),
 				L"36 fresh NoteRebaseApply hosts must evict earlier published host 39");
 		}
+
+		// #1141 LOW #9: HasPublishedRebasedPlane must scope lookup to the specified non-null host so Host B cannot
+		// match planes published only on Host A, while nullptr preserves legacy cross-host fallback (negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(HasPublishedRebasedPlaneScopesByHostWithNullptrLegacyFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HasPublishedRebasedPlaneScopesByHostWithNullptrLegacyFallback)
+		{
+			namespace RO = VpRebase::OwnerFills;
+			int hostA = 0;
+			int hostB = 0;
+
+			struct TwoHostGuard
+			{
+				const void* a;
+				const void* b;
+				~TwoHostGuard()
+				{
+					RO::ClearRebasedPlanes(a);
+					RO::ClearRebasedPlanes(b);
+				}
+			} guard{ &hostA, &hostB };
+
+			pl_fmt_t fmtY{};
+			fmtY.name = "r16";
+			pl_tex_t texA{};
+			texA.params.w = 960;
+			texA.params.h = 540;
+			texA.params.format = &fmtY;
+			pl_tex_t texB{};
+			texB.params.w = 960;
+			texB.params.h = 540;
+			texB.params.format = &fmtY;
+
+			pl_frame frameA{};
+			frameA.num_planes = 1;
+			frameA.planes[0].texture = &texA;
+			frameA.planes[0].components = 1;
+			frameA.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			frameA.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			frameA.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			frameA.repr.bits.color_depth = 10;
+			frameA.repr.bits.sample_depth = 16;
+
+			const uint64_t seq = 91700u;
+			RO::NoteRebaseApply(&hostA, 0);
+			RO::PublishRebasedPlanes(&hostA, seq, frameA, 0, 1u);
+
+			// Protected leg: Host B has no published rebased plane and must NOT match Host A's plane.
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(seq, 0, &texB, 960, 540, &hostB),
+				L"#1141 LOW #9: Host B must not match planes published only on Host A (same dims)");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(seq, 0, &texA, 960, 540, &hostB),
+				L"#1141 LOW #9: Host B must not match Host A's texture pointer");
+
+			// Positive check: Host A matches its own published plane by pointer and by dims.
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(seq, 0, &texA, 960, 540, &hostA),
+				L"Host A must match its own published rebased plane");
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(seq, 0, &texB, 960, 540, &hostA),
+				L"Host A must match matching dims on its own published entry");
+
+			// Negative control: nullptr host uses legacy scan across all hosts and matches the exact same (seq, 0, texB, 960, 540).
+			Assert::IsTrue(RO::HasPublishedRebasedPlane(seq, 0, &texB, 960, 540, nullptr),
+				L"negative control: nullptr host preserves legacy cross-host match for the exact same plane query");
+
+			RO::ClearRebasedPlanes(&hostA);
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(seq, 0, &texA, 960, 540, &hostA),
+				L"cleared Host A no longer matches");
+			Assert::IsFalse(RO::HasPublishedRebasedPlane(seq, 0, &texB, 960, 540, nullptr),
+				L"cleared Host A no longer matches legacy nullptr query");
+		}
 	};
 
 	TEST_CLASS(RebaseWarmupJobWarpTests)

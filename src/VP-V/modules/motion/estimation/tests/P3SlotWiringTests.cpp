@@ -928,5 +928,111 @@ namespace P3SlotWiringTest
 				Assert::AreEqual(0, demand.P3Raises(host), L"teardown leaves zero P3 raises");
 			}
 		}
+
+		// #1141 LOW #8: VectorEngine::HasLaneAheadAtRender must peek without popping the shared ring or bumping
+		// RenderSaved / RenderFallback counters; negative controls verify post-consume false and non-MadeHere false.
+		BEGIN_TEST_METHOD_ATTRIBUTE(HasLaneAheadAtRenderPeeksWithoutPoppingOrBumpingCounters)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HasLaneAheadAtRenderPeeksWithoutPoppingOrBumpingCounters)
+		{
+			VpMotion::LaneAhead::AheadRing ring;
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			PublishQueue(board);
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			engine.BindLaneAheadRing(&ring);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+			Seam::Update(engine, OnFacts(), kRenderFrame, false);
+
+			const uint64_t pairA = kRenderFrame + 1u;
+			const uint64_t pairB = kRenderFrame + 2u;
+
+			// Pre-slot check: empty ring returns false without changing counters.
+			Assert::IsFalse(engine.HasLaneAheadAtRender(pairA, pairB),
+				L"precondition: empty ring reports HasLaneAheadAtRender == false");
+			Assert::AreEqual(0ull, U(engine.P3AheadCounts().renderMade));
+			Assert::AreEqual(0ull, ring.Hits());
+			Assert::AreEqual(0ull, ring.Sequential());
+
+			// Populate ring entry (pairA, pairB) in the post-present slot.
+			const VpSkeleton::SpareReport rep = Present(spare, kRenderFrame);
+			Assert::IsTrue(rep.outcome == VpSkeleton::SpareOutcome::Ran, L"precondition: slot ran");
+			Assert::AreEqual<size_t>(1u, matcher.pairs.size(), L"precondition: slot estimated one pair");
+			Assert::AreEqual(pairA, matcher.pairs[0].from);
+			Assert::AreEqual(pairB, matcher.pairs[0].to);
+			Assert::AreEqual(1, ring.Held(), L"precondition: one entry held in shared ring");
+
+			const auto countsBeforePeek = engine.P3AheadCounts();
+			Assert::AreEqual(1ull, U(countsBeforePeek.slotMade));
+			Assert::AreEqual(0ull, U(countsBeforePeek.renderMade));
+
+			// Protected leg: repeated HasLaneAheadAtRender returns true WITHOUT popping or bumping RenderSaved / RenderFallback.
+			Assert::IsTrue(engine.HasLaneAheadAtRender(pairA, pairB),
+				L"#1141 LOW #8: first HasLaneAheadAtRender must return true for held slot pair");
+			Assert::AreEqual(1, ring.Held(), L"first peek must NOT pop the ring entry");
+			Assert::IsTrue(ring.Holds(pairA, pairB), L"ring must still hold (pairA, pairB) after first peek");
+			Assert::AreEqual(0ull, ring.Hits(), L"first peek must NOT increment ring Hits / RenderSaved");
+			Assert::AreEqual(0ull, ring.Sequential(), L"first peek must NOT increment ring Sequential");
+			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
+				L"first peek must NOT increment RenderFallback / renderMade");
+			Assert::AreEqual(U(countsBeforePeek.slotMade), U(engine.P3AheadCounts().slotMade));
+
+			Assert::IsTrue(engine.HasLaneAheadAtRender(pairA, pairB),
+				L"#1141 LOW #8: second HasLaneAheadAtRender must still return true");
+			Assert::AreEqual(1, ring.Held(), L"second peek must NOT pop the ring entry");
+			Assert::AreEqual(0ull, ring.Hits(), L"second peek must NOT increment ring Hits / RenderSaved");
+			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
+				L"second peek must NOT increment RenderFallback / renderMade");
+
+			// Peeking a non-matching pair returns false without popping (pairA, pairB) or bumping RenderFallback.
+			Assert::IsFalse(engine.HasLaneAheadAtRender(pairA, pairB + 1u),
+				L"peek of non-matching pair must return false");
+			Assert::AreEqual(1, ring.Held(), L"non-matching peek must leave held entry intact");
+			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
+				L"non-matching peek must NOT bump RenderFallback");
+
+			// Subsequent ConsumeLaneAheadAtRender still succeeds and pops the entry once.
+			int slot = -1;
+			Assert::IsTrue(engine.ConsumeLaneAheadAtRender(pairA, pairB, kWindowEpoch, &slot),
+				L"ConsumeLaneAheadAtRender must still succeed after non-destructive peeks");
+			Assert::IsTrue(slot >= 0, L"ConsumeLaneAheadAtRender must return valid slot index");
+			Assert::AreEqual(0, ring.Held(), L"ConsumeLaneAheadAtRender pops the entry");
+			Assert::AreEqual(1ull, ring.Hits(), L"ConsumeLaneAheadAtRender records exactly one hit");
+			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
+				L"successful consume leaves renderMade unchanged");
+
+			// Negative control 1: after ConsumeLaneAheadAtRender, HasLaneAheadAtRender returns false,
+			// whereas a second destructive ConsumeLaneAheadAtRender DOES bump renderMade (RenderFallback).
+			Assert::IsFalse(engine.HasLaneAheadAtRender(pairA, pairB),
+				L"negative control: HasLaneAheadAtRender returns false after entry is consumed");
+			Assert::AreEqual(U(countsBeforePeek.renderMade), U(engine.P3AheadCounts().renderMade),
+				L"post-consume peek leaves renderMade unchanged");
+			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(pairA, pairB, kWindowEpoch, &slot),
+				L"negative control: second ConsumeLaneAheadAtRender misses after entry was popped");
+			Assert::AreEqual(U(countsBeforePeek.renderMade) + 1u, U(engine.P3AheadCounts().renderMade),
+				L"negative control: destructive ConsumeLaneAheadAtRender miss increments renderMade");
+
+			// Negative control 2: an entry pushed into the shared ring by render-side ahead (NOT MadeHere)
+			// must return false from HasLaneAheadAtRender and stay untouched in the ring.
+			EntryKey renderSideKey;
+			renderSideKey.from = kRenderFrame + 20u;
+			renderSideKey.to = kRenderFrame + 21u;
+			renderSideKey.epoch = kWindowEpoch;
+			Assert::IsTrue(ring.Push(renderSideKey) == VpMotion::LaneAhead::PushResult::Held,
+				L"precondition: render-side entry pushed into shared ring");
+			Assert::IsTrue(ring.Holds(renderSideKey.from, renderSideKey.to));
+			Assert::IsFalse(engine.HasLaneAheadAtRender(renderSideKey.from, renderSideKey.to),
+				L"negative control: pair in ring that was NOT MadeHere must return false");
+			Assert::AreEqual(1, ring.Held(),
+				L"negative control: non-MadeHere entry must remain untouched in ring");
+			Assert::IsFalse(engine.ConsumeLaneAheadAtRender(renderSideKey.from, renderSideKey.to, kWindowEpoch, &slot),
+				L"negative control: ConsumeLaneAheadAtRender also leaves non-MadeHere entry untouched");
+			Assert::AreEqual(1, ring.Held(),
+				L"negative control: ring still holds non-MadeHere entry for render-side ahead");
+		}
 	};
 }
