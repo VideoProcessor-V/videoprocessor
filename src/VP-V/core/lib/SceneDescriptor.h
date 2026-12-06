@@ -20,8 +20,10 @@
 // metadata; nothing here claims Dolby Vision compliance.
 
 #include <HDRData.h>
+#include <VP-V/core/lib/Hdr10PlusMetadata.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -62,7 +64,7 @@ enum class SceneMetadataSource
     None,         // no HDR metadata (SDR, or libplacebo infers from transfer/primaries)
     DvTunnelL1,   // HDMI DV tunnel DM packet: L1 scene stats, DM source range, L2/L8 trims
     Dv2,          // reserved: a future DV2 parser
-    Hdr10Plus,    // reserved: HDR10+ VSIF (needs a capture card with infoframe access)
+    Hdr10Plus,    // SMPTE ST 2094-40 dynamic metadata (LAV file side data or ITU-T T.35 bitstream)
     Hdr10Static,  // HDR10 static InfoFrame (mastering display, MaxCLL/MaxFALL)
     LldvStatic,   // player-led DV: plain PQ, VP substitutes the static [lldv.*] values
     Measured,     // VP's own queued-frame statistics (placeholder, not produced yet)
@@ -191,17 +193,35 @@ struct SceneMasteringDisplay
     bool rangeFromDynamicMetadata = false;
 };
 
+// SMPTE ST 2094-40 (HDR10+) reference Bezier OOTF parameters (mirrors pl_hdr_bezier 1:1).
+struct SceneHdr10PlusOotf
+{
+    static constexpr uint8_t kMaxAnchors = 15;
+    bool present = false;
+    bool monotonic = true;             // false if anchors/knee violate ST 2094-40 non-decreasing order
+    float targetLuma = 0.0f;           // targeted_system_display_maximum_luminance (cd/m^2)
+    float kneeX = 0.0f;                // knee_point_x in [0, 1]
+    float kneeY = 0.0f;                // knee_point_y in [0, 1]
+    uint8_t numAnchors = 0;            // 0..15
+    float anchors[kMaxAnchors] = {};   // bezier_curve_anchors[0..14] in [0, 1]
+};
+
 struct SceneDescriptor
 {
     SceneMetadataSource source = SceneMetadataSource::None;
     // The source delivered usable metadata for this frame (DV: a valid DM
-    // packet). A DV descriptor with valid == false keeps only the static fallback.
+    // packet; HDR10+: a valid ST 2094-40 payload). A dynamic descriptor with
+    // valid == false keeps only the static fallback.
     bool valid = false;
 
-    // Per-frame / per-scene statistics (DV L1, HDR10+ / DV2 later, measured).
+    // Per-frame / per-scene statistics (DV L1, HDR10+, DV2 later, measured).
     SceneLuminance sceneMax;
     SceneLuminance sceneAvg;
     SceneLuminance sceneMin;
+    // HDR10+ per-component scene peak (maxSCL in cd/m^2) and Bezier OOTF.
+    bool hasSceneMaxRgb = false;
+    float sceneMaxRgb[3] = {};
+    SceneHdr10PlusOotf hdr10PlusOotf;
 
     SceneMasteringDisplay mastering;
     SceneLuminance maxCll;
@@ -400,6 +420,123 @@ namespace SceneDescriptorParsers
             c.frameRateConversion = dm.l11FrameRateConversion;
             c.brightness = dm.l11Brightness;
             c.color = dm.l11Color;
+        }
+        return d;
+    }
+
+    // SMPTE ST 2094-40 (HDR10+) dynamic metadata (from FileSideData::ParseHdr10Plus
+    // or Hdr10PlusParser::ParseT35). staticBase supplies mastering primaries/range
+    // and static content light levels; invalid metadata returns valid == false while
+    // preserving staticBase's static fields cleanly.
+    inline SceneDescriptor FromHdr10Plus(const Hdr10PlusMetadata& meta,
+        const SceneDescriptor& staticBase)
+    {
+        SceneDescriptor d;
+        d.source = SceneMetadataSource::Hdr10Plus;
+        d.mastering = staticBase.mastering;
+        d.maxCll = staticBase.maxCll;
+        d.maxFall = staticBase.maxFall;
+        d.maxCllSource = staticBase.maxCllSource;
+        d.maxFallSource = staticBase.maxFallSource;
+        d.activeArea = staticBase.activeArea;
+        d.contentIntent = staticBase.contentIntent;
+
+        if (!meta.valid || meta.numWindows < 1u || meta.numWindows > Hdr10PlusMetadata::kMaxWindows ||
+            meta.numPercentiles > Hdr10PlusMetadata::kMaxPercentiles ||
+            meta.numBezierAnchors > SceneHdr10PlusOotf::kMaxAnchors)
+            return d;
+        if (meta.hasIdentification && (meta.countryCode != 0xB5u || meta.applicationVersion > 1u))
+            return d;
+
+        auto inNits = [](double v) { return std::isfinite(v) && v >= 0.0 && v <= 10000.0; };
+        auto inUnit = [](double v) { return std::isfinite(v) && v >= 0.0 && v <= 1.0; };
+
+        if (!inNits(meta.targetedSystemDisplayMaximumLuminance))
+            return d;
+
+        double histMaxNits = 0.0;
+        for (uint32_t i = 0; i < meta.numPercentiles; ++i)
+        {
+            if (!inUnit(meta.percentile[i]))
+                return d;
+            const double pNits = meta.percentile[i] * 10000.0;
+            if (pNits > histMaxNits)
+                histMaxNits = pNits;
+        }
+
+        double maxNits[3] = {};
+        for (int i = 0; i < 3; ++i)
+        {
+            double v = meta.sceneMaxNits[i];
+            if (v == 0.0 && meta.maxScl[i] > 0.0)
+            {
+                if (!inUnit(meta.maxScl[i]))
+                    return d;
+                v = meta.maxScl[i] * 10000.0;
+            }
+            if (!inNits(v))
+                return d;
+            // SMPTE ST 2094-40: maxscl == 0 signals "not available"; substitute
+            // histogram peak when present (matches libplacebo pl_map_hdr_metadata).
+            if (v == 0.0 && histMaxNits > 0.0)
+                v = histMaxNits;
+            maxNits[i] = v;
+        }
+        double avgNits = meta.sceneAvgNits;
+        if (avgNits == 0.0 && meta.averageMaxRgb > 0.0)
+        {
+            if (!inUnit(meta.averageMaxRgb))
+                return d;
+            avgNits = meta.averageMaxRgb * 10000.0;
+        }
+        if (!inNits(avgNits))
+            return d;
+
+        d.valid = true;
+        const float peakNits = (std::max)(static_cast<float>(maxNits[0]),
+            (std::max)(static_cast<float>(maxNits[1]), static_cast<float>(maxNits[2])));
+        if (peakNits > 0.0f)
+        {
+            d.hasSceneMaxRgb = true;
+            for (int i = 0; i < 3; ++i)
+                d.sceneMaxRgb[i] = static_cast<float>(maxNits[i]);
+            d.sceneMax = SceneLuminance::FromNits(peakNits);
+        }
+        d.sceneAvg = SceneLuminance::FromNits(static_cast<float>(avgNits));
+
+        if (meta.toneMapping)
+        {
+            const uint8_t n = static_cast<uint8_t>(meta.numBezierAnchors);
+            bool ootfFinite = inUnit(meta.kneePointX) && inUnit(meta.kneePointY);
+            bool ootfMonotonic = ootfFinite &&
+                !(meta.kneePointX == 0.0 && meta.kneePointY > 0.0) &&
+                !(meta.kneePointX >= 1.0 && meta.kneePointY < 1.0);
+            double prevAnchor = 0.0;
+            for (uint8_t i = 0; i < n; ++i)
+            {
+                const double a = meta.bezierAnchors[i];
+                if (!inUnit(a))
+                {
+                    ootfFinite = false;
+                    ootfMonotonic = false;
+                }
+                else if (i > 0 && a < prevAnchor)
+                {
+                    ootfMonotonic = false;
+                }
+                prevAnchor = a;
+            }
+            d.hdr10PlusOotf.present = ootfFinite;
+            d.hdr10PlusOotf.monotonic = ootfMonotonic;
+            if (ootfFinite)
+            {
+                d.hdr10PlusOotf.targetLuma = static_cast<float>(meta.targetedSystemDisplayMaximumLuminance);
+                d.hdr10PlusOotf.kneeX = static_cast<float>(meta.kneePointX);
+                d.hdr10PlusOotf.kneeY = static_cast<float>(meta.kneePointY);
+                d.hdr10PlusOotf.numAnchors = n;
+                for (uint8_t i = 0; i < n; ++i)
+                    d.hdr10PlusOotf.anchors[i] = static_cast<float>(meta.bezierAnchors[i]);
+            }
         }
         return d;
     }

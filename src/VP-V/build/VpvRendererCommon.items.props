@@ -199,6 +199,12 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\DvDisplayMapping.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\Hdr10PlusParser.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\colour\display_mapping\Hdr10PlusCurve.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\drive\led_measure\NativeReadback.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

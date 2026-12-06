@@ -1,0 +1,191 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+/*
+ * This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, version 3.
+ * This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+ * You should have received a copy of the GNU General Public License along with this program. If not, see < https://www.gnu.org/licenses/>.
+ */
+
+#pragma once
+
+// Rate-independent fast-attack / slow-release dynamic tone-mapping (DTM) peak
+// luminance envelope tracker for HDR10+ fallback (CR:CO-C16, 115:COLOUR 32).
+//
+// When HDR10+ dynamic metadata is absent on an HDR10 frame or drops mid-stream,
+// this tracker smooths measured scene peak luminance with asymmetric perceptual
+// time constants via the shared OnePole unit (U23: alpha = 1 - exp(-1/(tau * f_src))):
+//   - Fast attack (tau_attack = 0.05 s): Bloch's-law flash integration timescale;
+//     converges > 90% within 3 * tau_attack = 0.15 s at any source rate to avoid
+//     clipping bright highlights.
+//   - Slow release (tau_release = 1.5 s, ratio 30:1): slow perceptual dark
+//     adaptation to avoid brightness pumping on transient dark dips.
+//   - Immediate 1-frame snap on a U7 confirmed cut so bright-to-dark cuts are
+//     never over-dimmed.
+//   - Always surfaces an explicit visible status string (zero silent fallbacks).
+
+#include <VP-V/core/OnePole.h>
+#include <VP-V/core/lib/SceneDescriptor.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+
+namespace Hdr10PlusDtmFallback
+{
+	// Perceptually derived envelope time constants (seconds, rate-independent).
+	constexpr double kDefaultTauAttackSeconds = 0.05;  // Bloch's-law flash response (~50 ms)
+	constexpr double kDefaultTauReleaseSeconds = 1.5;  // perceptual dark adaptation (30 * tau_attack)
+
+	struct Params
+	{
+		double tauAttackSeconds = kDefaultTauAttackSeconds;
+		double tauReleaseSeconds = kDefaultTauReleaseSeconds;
+	};
+
+	struct State
+	{
+		bool active = false;             // true while substituting for missing/dropped HDR10+ metadata
+		bool droppedMidStream = false;   // true if HDR10+ dynamic metadata was previously present and vanished
+		bool snappedOnCut = false;       // true on the frame an immediate U7 cut snap occurred
+		double trackedPeakNits = 0.0;    // smoothed scene peak luminance (cd/m^2)
+		double trackedAvgNits = 0.0;     // smoothed scene average luminance (cd/m^2)
+		uint64_t fallbackFrames = 0;     // monotonic count of frames served by DTM fallback
+		uint64_t cutSnaps = 0;           // monotonic count of immediate cut snaps
+		std::string statusText;          // visible Ctrl+I / FallbackCatalog status text
+	};
+
+	class Tracker
+	{
+	public:
+		explicit Tracker(const Params& params = Params{})
+			: m_params(params)
+		{}
+
+		void Reset()
+		{
+			m_initialized = false;
+			m_seenDynamicMetadata = false;
+			m_state = State{};
+		}
+
+		// Called when valid HDR10+ dynamic metadata is present on the current frame.
+		// Keeps the envelope seeded with the latest dynamic scene luminance so a
+		// mid-stream metadata drop transitions smoothly with zero step discontinuity.
+		void OnDynamicMetadataPresent(double scenePeakNits, double sceneAvgNits = 0.0)
+		{
+			m_seenDynamicMetadata = true;
+			m_state.active = false;
+			m_state.droppedMidStream = false;
+			m_state.snappedOnCut = false;
+			m_state.statusText.clear();
+			if (std::isfinite(scenePeakNits) && scenePeakNits > 0.0)
+			{
+				m_state.trackedPeakNits = scenePeakNits;
+				if (std::isfinite(sceneAvgNits) && sceneAvgNits >= 0.0)
+					m_state.trackedAvgNits = sceneAvgNits;
+				m_initialized = true;
+			}
+		}
+
+		// Steps the asymmetric peak/average envelope when HDR10+ metadata is absent
+		// or invalid. `sourceRateHz` is the measured source cadence; `confirmedCut`
+		// comes from the shared U7 cut/fade judge and triggers a 1-frame snap.
+		const State& StepFallback(double measuredPeakNits, double measuredAvgNits,
+			double sourceRateHz, bool confirmedCut)
+		{
+			m_state.active = true;
+			m_state.droppedMidStream = m_seenDynamicMetadata;
+			m_state.snappedOnCut = false;
+			++m_state.fallbackFrames;
+
+			const bool peakValid = std::isfinite(measuredPeakNits) && measuredPeakNits > 0.0;
+			const bool avgValid = std::isfinite(measuredAvgNits) && measuredAvgNits >= 0.0;
+
+			if (!peakValid)
+			{
+				if (m_initialized)
+				{
+					char buf[192];
+					std::snprintf(buf, sizeof(buf),
+						"HDR10+ DTM fallback: %s (no valid measured peak; holding %.0f nits)",
+						m_state.droppedMidStream ? "metadata dropped mid-stream" : "dynamic metadata absent",
+						m_state.trackedPeakNits);
+					m_state.statusText = buf;
+				}
+				else
+				{
+					m_state.statusText = m_state.droppedMidStream
+						? "HDR10+ DTM fallback: metadata dropped mid-stream (awaiting valid measured peak)"
+						: "HDR10+ DTM fallback: dynamic metadata absent (awaiting valid measured peak)";
+				}
+				return m_state;
+			}
+
+			if (!m_initialized || confirmedCut)
+			{
+				const bool wasInitialized = m_initialized;
+				m_state.trackedPeakNits = measuredPeakNits;
+				if (avgValid)
+					m_state.trackedAvgNits = measuredAvgNits;
+				m_initialized = true;
+				if (wasInitialized && confirmedCut)
+				{
+					m_state.snappedOnCut = true;
+					++m_state.cutSnaps;
+				}
+			}
+			else
+			{
+				const double alphaPeak = AlphaForTransition(measuredPeakNits, m_state.trackedPeakNits, sourceRateHz);
+				m_state.trackedPeakNits += alphaPeak * (measuredPeakNits - m_state.trackedPeakNits);
+				if (avgValid)
+				{
+					const double alphaAvg = AlphaForTransition(measuredAvgNits, m_state.trackedAvgNits, sourceRateHz);
+					m_state.trackedAvgNits += alphaAvg * (measuredAvgNits - m_state.trackedAvgNits);
+				}
+			}
+
+			char buf[224];
+			std::snprintf(buf, sizeof(buf),
+				"HDR10+ DTM fallback: %s (envelope %.0f nits%s)",
+				m_state.droppedMidStream ? "metadata dropped mid-stream" : "dynamic metadata absent",
+				m_state.trackedPeakNits,
+				m_state.snappedOnCut ? ", cut snap" : ", fast-attack/slow-release");
+			m_state.statusText = buf;
+			return m_state;
+		}
+
+		// Builds a Measured SceneDescriptor from the current tracked envelope,
+		// preserving mastering primaries and static content light from `staticBase`.
+		SceneDescriptor ToMeasuredScene(const SceneDescriptor& staticBase) const
+		{
+			MeasuredSceneStats stats;
+			stats.valid = m_initialized && m_state.trackedPeakNits > 0.0;
+			stats.maxNits = static_cast<float>(m_state.trackedPeakNits);
+			stats.avgNits = static_cast<float>(m_state.trackedAvgNits);
+			stats.frameCount = static_cast<uint32_t>(m_state.fallbackFrames);
+			return SceneDescriptorParsers::FromMeasured(stats, staticBase);
+		}
+
+		const State& Current() const { return m_state; }
+		bool IsInitialized() const { return m_initialized; }
+		const Params& Parameters() const { return m_params; }
+
+	private:
+		double AlphaForTransition(double target, double current, double sourceRateHz) const
+		{
+			if (!std::isfinite(sourceRateHz) || !(sourceRateHz > 0.0))
+				return 1.0;
+			const double tau = (target >= current)
+				? m_params.tauAttackSeconds
+				: m_params.tauReleaseSeconds;
+			return OnePole::AlphaPerFrame(tau, sourceRateHz);
+		}
+
+		Params m_params;
+		State m_state;
+		bool m_initialized = false;
+		bool m_seenDynamicMetadata = false;
+	};
+}

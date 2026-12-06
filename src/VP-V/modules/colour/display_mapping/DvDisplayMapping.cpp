@@ -1176,6 +1176,85 @@ namespace DvDolbyStyle
 	}
 }
 
+namespace Hdr10PlusCurve
+{
+	void MapLut(float* lut, const struct pl_tone_map_params* params)
+	{
+		if (!lut || !params || params->lut_size == 0)
+			return;
+		auto toNits = [](enum pl_hdr_scaling scaling, float v) -> double {
+			if (scaling == PL_HDR_NITS)
+				return static_cast<double>(v);
+			if (scaling == PL_HDR_PQ)
+				return DvMath::NitsFromPq(static_cast<double>(v));
+			return static_cast<double>(pl_hdr_rescale(scaling, PL_HDR_NITS, v));
+		};
+		const double sceneMinNits = toNits(params->input_scaling, params->input_min);
+		double sceneMaxNits = (std::max)(static_cast<double>(params->hdr.scene_max[0]),
+			(std::max)(static_cast<double>(params->hdr.scene_max[1]), static_cast<double>(params->hdr.scene_max[2])));
+		if (!(sceneMaxNits > sceneMinNits))
+			sceneMaxNits = toNits(params->input_scaling, params->input_max);
+		const double displayMinNits = toNits(params->output_scaling, params->output_min);
+		const double displayPeakNits = toNits(params->output_scaling, params->output_max);
+
+		SceneHdr10PlusOotf ootf;
+		const bool hasOotf = params->hdr.ootf.num_anchors > 0 ||
+			params->hdr.ootf.knee_x > 0.0f || params->hdr.ootf.knee_y > 0.0f;
+		if (hasOotf)
+		{
+			ootf.present = true;
+			ootf.targetLuma = params->hdr.ootf.target_luma;
+			ootf.kneeX = params->hdr.ootf.knee_x;
+			ootf.kneeY = params->hdr.ootf.knee_y;
+			const uint8_t n = params->hdr.ootf.num_anchors <= SceneHdr10PlusOotf::kMaxAnchors
+				? params->hdr.ootf.num_anchors : SceneHdr10PlusOotf::kMaxAnchors;
+			ootf.numAnchors = n;
+			ootf.monotonic = !(ootf.kneeX == 0.0f && ootf.kneeY > 0.0f) &&
+				!(ootf.kneeX >= 1.0f && ootf.kneeY < 1.0f);
+			for (uint8_t i = 0; i < n; ++i)
+			{
+				ootf.anchors[i] = params->hdr.ootf.anchors[i];
+				if (i > 0 && ootf.anchors[i] < ootf.anchors[i - 1])
+					ootf.monotonic = false;
+			}
+		}
+		const Curve c = Build(sceneMinNits, sceneMaxNits, hasOotf ? &ootf : nullptr,
+			displayMinNits, displayPeakNits);
+		if (params->input_scaling == PL_HDR_NITS && params->output_scaling == PL_HDR_NITS)
+		{
+			for (size_t i = 0; i < params->lut_size; ++i)
+				lut[i] = static_cast<float>(c.MapNits(lut[i]));
+		}
+		else if (params->input_scaling == PL_HDR_PQ && params->output_scaling == PL_HDR_PQ)
+		{
+			for (size_t i = 0; i < params->lut_size; ++i)
+				lut[i] = static_cast<float>(c.MapPq(lut[i]));
+		}
+		else
+		{
+			for (size_t i = 0; i < params->lut_size; ++i)
+			{
+				const double nitsIn = toNits(params->input_scaling, lut[i]);
+				const double nitsOut = c.MapNits(nitsIn);
+				lut[i] = pl_hdr_rescale(PL_HDR_NITS, params->output_scaling, static_cast<float>(nitsOut));
+			}
+		}
+	}
+
+	const pl_tone_map_function& Function()
+	{
+		static pl_tone_map_function f = []() {
+			pl_tone_map_function g = {};
+			g.name = "vp-st2094-40";
+			g.description = "VP SMPTE ST 2094-40 (HDR10+) linear-luminance Bezier OOTF tone curve";
+			g.scaling = PL_HDR_NITS;
+			g.map = MapLut;
+			return g;
+		}();
+		return f;
+	}
+}
+
 namespace DmCurve
 {
 	const std::vector<size_t>& Candidates()
@@ -1294,11 +1373,105 @@ void DvHostStage::OnDvResyncRelatch(pl_renderer processingRenderer, pl_color_map
 {
 	m_lutKeyValid = false;
 	m_lastToneCurve = DvDolbyStyle::Curve();
+	ResetHdr10PlusState();
 	// Reverse override order of PrepareToneAndTrims (m_toneSwitch -> m_mapSwitch -> m_fidelitySwitch):
 	// restore saved configured baselines into colorMapParams (when supplied) BEFORE clearing override latches.
 	DvHostFidelity::OnDvResyncRelatch(m_fidelityFrame, m_fidelitySwitch, processingRenderer, colorMapParams);
 	m_mapSwitch.Reset(colorMapParams);
 	m_toneSwitch.Reset(colorMapParams);
+}
+
+bool DvHostStage::Hdr10PlusLutKey::Matches(const Hdr10PlusLutKey& o) const
+{
+	if (!valid || !o.valid || sceneValid != o.sceneValid || sceneMaxPresent != o.sceneMaxPresent ||
+		sceneMinNits != o.sceneMinNits || sceneMaxNits != o.sceneMaxNits ||
+		displayMinNits != o.displayMinNits || displayPeakNits != o.displayPeakNits ||
+		ootfPresent != o.ootfPresent || ootfMonotonic != o.ootfMonotonic ||
+		ootfTargetLuma != o.ootfTargetLuma || ootfKneeX != o.ootfKneeX ||
+		ootfKneeY != o.ootfKneeY || ootfNumAnchors != o.ootfNumAnchors)
+		return false;
+	for (uint8_t i = 0; i < ootfNumAnchors && i < SceneHdr10PlusOotf::kMaxAnchors; ++i)
+		if (ootfAnchors[i] != o.ootfAnchors[i])
+			return false;
+	return true;
+}
+
+SceneDescriptor DvHostStage::ActiveHdr10PlusFallbackScene(const SceneDescriptor& staticBase) const
+{
+	if (!m_hdr10PlusDtmFallback.Current().active || !m_hdr10PlusDtmFallback.IsInitialized())
+		return SceneDescriptor{};
+	return m_hdr10PlusDtmFallback.ToMeasuredScene(staticBase);
+}
+
+void DvHostStage::ResetHdr10PlusState()
+{
+	m_hdr10PlusLutKey = Hdr10PlusLutKey{};
+	m_hdr10PlusLutChoice = DmCurve::LutChoice{};
+	m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+	m_hdr10PlusDtmFallback.Reset();
+	m_hdr10PlusToneRunning = false;
+	if (m_hdr10PlusMetadataEngaged)
+	{
+		m_release("HDR10+ metadata");
+		m_hdr10PlusMetadataEngaged = false;
+	}
+	if (m_hdr10PlusFallbackEngaged)
+	{
+		m_release("HDR10+ DTM fallback");
+		m_hdr10PlusFallbackEngaged = false;
+	}
+	if (m_hdr10PlusLutEngaged)
+	{
+		m_release("HDR10+ tone LUT");
+		m_hdr10PlusLutEngaged = false;
+	}
+	m_hdr10PlusStatus = "HDR10+: off";
+	m_hdr10PlusLutStatus.clear();
+}
+
+void DvHostStage::PrepareHdr10PlusDtmFallback(bool hdr10PlusEnabled, bool hasDynamicMetadata,
+	double measuredPeakNits, double measuredAvgNits, double sourceRateHz, bool confirmedCut,
+	bool peakDetectionEnabled)
+{
+	if (!hdr10PlusEnabled)
+	{
+		if (m_hdr10PlusFallbackEngaged)
+		{
+			m_release("HDR10+ DTM fallback");
+			m_hdr10PlusFallbackEngaged = false;
+		}
+		m_hdr10PlusDtmFallback.Reset();
+		if (!m_hdr10PlusToneRunning)
+			m_hdr10PlusStatus = "HDR10+: off";
+		return;
+	}
+	if (hasDynamicMetadata)
+	{
+		m_hdr10PlusDtmFallback.OnDynamicMetadataPresent(measuredPeakNits, measuredAvgNits);
+		if (m_hdr10PlusFallbackEngaged)
+		{
+			m_release("HDR10+ DTM fallback");
+			m_hdr10PlusFallbackEngaged = false;
+		}
+		return;
+	}
+	// CR:CO-C17: peak_detection off keeps measured-peak DTM fallback inactive.
+	if (!peakDetectionEnabled)
+	{
+		if (m_hdr10PlusFallbackEngaged)
+		{
+			m_release("HDR10+ DTM fallback");
+			m_hdr10PlusFallbackEngaged = false;
+		}
+		m_hdr10PlusDtmFallback.Reset();
+		m_hdr10PlusStatus = "HDR10+ DTM fallback: off (peak_detection off)";
+		return;
+	}
+	const Hdr10PlusDtmFallback::State& st = m_hdr10PlusDtmFallback.StepFallback(
+		measuredPeakNits, measuredAvgNits, sourceRateHz, confirmedCut);
+	m_engage("HDR10+ DTM fallback", st.statusText);
+	m_hdr10PlusFallbackEngaged = true;
+	m_hdr10PlusStatus = st.statusText;
 }
 
 void DvHostStage::OnTunnelState(bool tunnelActive, const VpvDolbyVisionMetadata* dm, bool container12Bit)
@@ -1541,9 +1714,15 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	// CF1-FIN SHOULD A: a DV picture whose VP display mapping (the trims or the Dolby-style curve) wants to run: both stop
 	// with libplacebo's LUT before them, so calibration_lut_stage auto takes the VP stage for them (from the next frame).
 	m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);
+	const bool hdr10PlusCandidate = !dvTonePicture && f.hdr10PlusEnabled && f.colourStageRuns &&
+		f.scene != nullptr && f.scene->source == SceneMetadataSource::Hdr10Plus;
+	const bool hdr10PlusToneRunning = hdr10PlusCandidate && f.scene->valid;
+	m_hdr10PlusToneRunning = hdr10PlusToneRunning;
 	const pl_tone_map_function* toneFn = nullptr;
 	if (m_toneDolbyRunning)
 		toneFn = &DvDolbyStyle::Function();
+	else if (hdr10PlusToneRunning)
+		toneFn = &pl_tone_map_st2094_40;
 	// SCO-C-4: Dolby-style could not run: no substitute curve; the configured libplacebo curve stays in force
 	// (toneFn null restores it), and the fallback entry below names it.
 	m_toneSwitch.Apply(colorMapParams, toneFn);
@@ -1587,7 +1766,173 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 		const bool useRecovery = m_toneDolbyRunning && f.quality != nullptr;
 		if (useRecovery)
 			recovery = DmCurve::RecoveryFromNeed(*f.quality, m_mapSwitch.ConfiguredRecovery(colorMapParams), dvMsWeight);
-		m_mapSwitch.Apply(colorMapParams, m_toneDolbyRunning, lutChoice.size, useRecovery, recovery.value);
+		if (hdr10PlusToneRunning)
+		{
+			// MEDIUM-2: cache Hdr10PlusCurve + ChooseLutSize keyed on scene + display + OOTF
+			// (mirrors m_lutKey on the adjacent DV path: zero per-frame allocations on static shots).
+			Hdr10PlusLutKey key;
+			key.valid = true;
+			key.sceneValid = f.scene->valid;
+			key.sceneMaxPresent = f.scene->sceneMax.present && f.scene->sceneMax.nits > 0.0f;
+			key.sceneMinNits = f.scene->mastering.min.present ? static_cast<double>(f.scene->mastering.min.nits) : 0.0;
+			if (f.scene->sceneMax.present && f.scene->sceneMax.nits > 0.0f)
+				key.sceneMaxNits = static_cast<double>(f.scene->sceneMax.nits);
+			else if (f.scene->maxCll.present && f.scene->maxCll.nits > 0.0f)
+				key.sceneMaxNits = static_cast<double>(f.scene->maxCll.nits);
+			else if (f.scene->mastering.peak.present && f.scene->mastering.peak.nits > 0.0f)
+				key.sceneMaxNits = static_cast<double>(f.scene->mastering.peak.nits);
+			key.displayMinNits = static_cast<double>(display.hdr.min_luma);
+			key.displayPeakNits = static_cast<double>(display.hdr.max_luma);
+			key.ootfPresent = f.scene->hdr10PlusOotf.present;
+			key.ootfMonotonic = f.scene->hdr10PlusOotf.monotonic;
+			key.ootfTargetLuma = f.scene->hdr10PlusOotf.targetLuma;
+			key.ootfKneeX = f.scene->hdr10PlusOotf.kneeX;
+			key.ootfKneeY = f.scene->hdr10PlusOotf.kneeY;
+			key.ootfNumAnchors = f.scene->hdr10PlusOotf.numAnchors <= SceneHdr10PlusOotf::kMaxAnchors
+				? f.scene->hdr10PlusOotf.numAnchors : SceneHdr10PlusOotf::kMaxAnchors;
+			for (uint8_t i = 0; i < key.ootfNumAnchors; ++i)
+				key.ootfAnchors[i] = f.scene->hdr10PlusOotf.anchors[i];
+			if (!m_hdr10PlusLutKey.Matches(key))
+			{
+				m_hdr10PlusLutKey = key;
+				m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(*f.scene, display.hdr.min_luma, display.hdr.max_luma);
+				m_hdr10PlusLutChoice = Hdr10PlusCurve::ChooseLutSize(m_lastHdr10PlusCurve);
+			}
+			m_mapSwitch.Apply(colorMapParams, true, m_hdr10PlusLutChoice.size, false, 0.0);
+			const double sceneAvgNits = f.scene->sceneAvg.present
+				? static_cast<double>(f.scene->sceneAvg.nits) : 0.0;
+			m_hdr10PlusDtmFallback.OnDynamicMetadataPresent(m_lastHdr10PlusCurve.sceneMaxNits, sceneAvgNits);
+			if (m_hdr10PlusFallbackEngaged)
+			{
+				m_release("HDR10+ DTM fallback");
+				m_hdr10PlusFallbackEngaged = false;
+			}
+			if (!m_lastHdr10PlusCurve.metadataValid)
+			{
+				m_engage("HDR10+ metadata", m_lastHdr10PlusCurve.diagnosticReason);
+				m_hdr10PlusMetadataEngaged = true;
+			}
+			else if (m_hdr10PlusMetadataEngaged)
+			{
+				m_release("HDR10+ metadata");
+				m_hdr10PlusMetadataEngaged = false;
+			}
+			const bool hdr10PlusLutOverBudget = m_hdr10PlusLutChoice.size > 0 && !m_hdr10PlusLutChoice.withinBudget;
+			m_hdr10PlusLutStatus = hdr10PlusLutOverBudget
+				? "HDR10+ tone LUT: largest size misses the interpolation budget" : std::string();
+			if (hdr10PlusLutOverBudget)
+			{
+				m_engage("HDR10+ tone LUT", m_hdr10PlusLutStatus);
+				m_hdr10PlusLutEngaged = true;
+			}
+			else if (m_hdr10PlusLutEngaged)
+			{
+				m_release("HDR10+ tone LUT");
+				m_hdr10PlusLutEngaged = false;
+			}
+			char statusBuf[224];
+			std::snprintf(statusBuf, sizeof(statusBuf),
+				"HDR10+ tone mapping: ST 2094-40 (scene peak %.0f nits, display %.0f nits%s%s%s)",
+				m_lastHdr10PlusCurve.sceneMaxNits, m_lastHdr10PlusCurve.displayPeakNits,
+				m_lastHdr10PlusCurve.identity ? ", identity" : "",
+				m_lastHdr10PlusCurve.metadataValid ? "" : ", OOTF fallback",
+				hdr10PlusLutOverBudget ? ", LUT budget exceeded" : "");
+			m_hdr10PlusStatus = statusBuf;
+		}
+		else
+		{
+			m_mapSwitch.Apply(colorMapParams, m_toneDolbyRunning, lutChoice.size, useRecovery, recovery.value);
+			m_hdr10PlusLutKey.valid = false;
+			m_hdr10PlusLutChoice = DmCurve::LutChoice{};
+			m_hdr10PlusLutStatus.clear();
+			if (m_hdr10PlusLutEngaged)
+			{
+				m_release("HDR10+ tone LUT");
+				m_hdr10PlusLutEngaged = false;
+			}
+			if (hdr10PlusCandidate && !f.scene->valid)
+			{
+				m_engage("HDR10+ metadata", "invalid SMPTE ST 2094-40 dynamic metadata: falling back to DTM");
+				m_hdr10PlusMetadataEngaged = true;
+				if (!f.peakDetectionEnabled)
+				{
+					// CR:CO-C17: peak_detection off keeps measured-peak DTM fallback inactive.
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					m_hdr10PlusDtmFallback.Reset();
+					if (m_hdr10PlusFallbackEngaged)
+					{
+						m_release("HDR10+ DTM fallback");
+						m_hdr10PlusFallbackEngaged = false;
+					}
+					m_hdr10PlusStatus = "HDR10+: invalid dynamic metadata (DTM off: peak_detection off)";
+				}
+				else if (m_hdr10PlusDtmFallback.Current().active)
+				{
+					// Preserve active DTM fallback envelope / cut-snap status from PrepareHdr10PlusDtmFallback.
+					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(*f.scene);
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					m_hdr10PlusStatus = m_hdr10PlusDtmFallback.Current().statusText;
+				}
+				else
+				{
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					m_hdr10PlusStatus = "HDR10+: invalid dynamic metadata (DTM fallback)";
+				}
+			}
+			else
+			{
+				if (m_hdr10PlusMetadataEngaged)
+				{
+					m_release("HDR10+ metadata");
+					m_hdr10PlusMetadataEngaged = false;
+				}
+				if (!f.hdr10PlusEnabled || dvTonePicture || !f.colourStageRuns)
+				{
+					if (m_hdr10PlusFallbackEngaged)
+					{
+						m_release("HDR10+ DTM fallback");
+						m_hdr10PlusFallbackEngaged = false;
+					}
+					m_hdr10PlusDtmFallback.Reset();
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					m_hdr10PlusStatus = "HDR10+: off";
+				}
+				else if (!f.peakDetectionEnabled)
+				{
+					// CR:CO-C17: peak_detection off keeps measured-peak DTM fallback inactive.
+					if (m_hdr10PlusFallbackEngaged)
+					{
+						m_release("HDR10+ DTM fallback");
+						m_hdr10PlusFallbackEngaged = false;
+					}
+					m_hdr10PlusDtmFallback.Reset();
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					m_hdr10PlusStatus = "HDR10+: idle (peak_detection off)";
+				}
+				else if (m_hdr10PlusDtmFallback.Current().active)
+				{
+					const SceneDescriptor baseScene = f.scene ? *f.scene : SceneDescriptor{};
+					const SceneDescriptor measuredScene = m_hdr10PlusDtmFallback.ToMeasuredScene(baseScene);
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(measuredScene, display.hdr.min_luma, display.hdr.max_luma);
+					m_hdr10PlusStatus = m_hdr10PlusDtmFallback.Current().statusText;
+				}
+				else if (f.scene && f.scene->source == SceneMetadataSource::Measured && f.scene->valid)
+				{
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::ForScene(*f.scene, display.hdr.min_luma, display.hdr.max_luma);
+					char statusBuf[192];
+					std::snprintf(statusBuf, sizeof(statusBuf),
+						"HDR10+ DTM fallback: measured scene peak %.0f nits (display %.0f nits)",
+						m_lastHdr10PlusCurve.sceneMaxNits, m_lastHdr10PlusCurve.displayPeakNits);
+					m_hdr10PlusStatus = statusBuf;
+				}
+				else
+				{
+					// Clear any stale HDR10+ state on Hdr10Plus -> Hdr10Static/None transition.
+					m_lastHdr10PlusCurve = Hdr10PlusCurve::Curve();
+					m_hdr10PlusStatus = "HDR10+: idle (no dynamic metadata)";
+				}
+			}
+		}
 		m_recoveryStatus = recovery.status;
 		m_lutStatus = m_toneDolbyRunning && lutChoice.size > 0 && !lutChoice.withinBudget ?
 			"DV tone LUT: largest size misses the interpolation budget" : std::string();

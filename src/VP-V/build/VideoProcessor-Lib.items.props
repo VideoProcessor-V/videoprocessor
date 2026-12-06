@@ -86,6 +86,7 @@
     <ClInclude Include="..\VP-V\abi\VpvPluginGuard.h" />
     <ClInclude Include="..\VP-V\core\lib\CaptureDisplayFixes.h" />
     <ClInclude Include="..\VP-V\core\lib\CaptureStatePolicy.h" />
+    <ClInclude Include="..\VP-V\core\lib\Hdr10PlusMetadata.h" />
     <ClInclude Include="..\VP-V\core\lib\SceneDescriptor.h" />
     <ClInclude Include="..\VP-V\core\lib\IntentDescriptor.h" />
     <ClInclude Include="..\VP-V\core\lib\FileFrameTiming.h" />
