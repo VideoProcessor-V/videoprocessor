@@ -186,6 +186,7 @@ namespace TdV2
 		int queuedAheadFrames = -1;                      // >= 0 overrides frame count derived from queueBudgetMs & sourceHz
 		int renderAheadCreditRequested = 0;              // Frames requested by render-ahead queue credit
 		VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+		bool tdGamesMode = false;                        // OD:793: optional backward-only TD in Games mode (default off; ignored in Competitive)
 	};
 
 	struct QueuePriorityDecision
@@ -197,14 +198,36 @@ namespace TdV2
 		int renderAheadCreditGranted = 0;                // 0 when queue budget is tight and TD wins (Owner Q6b)
 		bool tdWinsOverCredit = false;                   // True when tdEnabled (TD look-ahead floor outranks render-ahead credit)
 		bool creditTrimmed = false;                      // True when render-ahead credit was reduced/denied to protect TD floor
+		bool tdProductsAllowed = false;                  // OD:793 / TD-T12: false in Competitive always; in Games only when tdEnabled && tdGamesMode
+		bool tdBackwardOnly = false;                     // OD:344 / OD:793: true in Games mode when tdEnabled && tdGamesMode (no look-ahead)
+		bool tdRefusedByLatencyMode = false;             // True when tdEnabled was requested but visibly refused by Competitive or Games default-off
 		std::string statusNote;
+		FallbackCatalog::Decision tdLatencyFallback;     // "product.temporal_detail" visibility for low-latency TD refusal / backward-only
 	};
+
+	// OD:793 / TD-T12: whether TD products may be produced under the given LatencyMode.
+	// Competitive ALWAYS returns false (zero TD products, visibly); Games returns tdEnabled && tdGamesMode (default off);
+	// Standard and AvrSafe return tdEnabled.
+	inline bool ShouldProduceTdProducts(
+		bool tdEnabled,
+		VpSkeleton::Admission::LatencyMode mode,
+		bool tdGamesMode = false)
+	{
+		if (!tdEnabled)
+			return false;
+		if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+			return false;
+		if (mode == VpSkeleton::Admission::LatencyMode::Games)
+			return tdGamesMode;
+		return true;
+	}
 
 	inline QueuePriorityDecision EvaluateQueuePriority(
 		const QueuePriorityInput& in,
 		StandInRegistry* standIns = nullptr)
 	{
 		QueuePriorityDecision d;
+		d.tdLatencyFallback = FallbackCatalog::Released("product.temporal_detail");
 		if (!std::isfinite(in.queueBudgetMs) || in.queueBudgetMs < 0.0 ||
 		    !std::isfinite(in.sourceHz) || in.sourceHz <= 0.0 ||
 		    !std::isfinite(in.motionLatencyMs) || in.motionLatencyMs < 0.0)
@@ -216,15 +239,94 @@ namespace TdV2
 			return d;
 		}
 
-		// IC-2 R9: Games (1 queued) and Competitive (0 queued) do not schedule look-ahead work.
-		if (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games ||
-		    in.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive)
+		// IC-2 R9 & OD:793 (Blueprint 1):
+		//  - Competitive (0 queued): ZERO TD products (visibly refused even if tdEnabled / tdGamesMode), no look-ahead.
+		//  - Games (1 queued): no look-ahead; TD products OPTIONAL backward-only (tdGamesMode default off).
+		if (in.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive)
 		{
 			d.effectiveQueueBudgetMs = in.queueBudgetMs;
 			d.creditTrimmed = (in.renderAheadCreditRequested > 0);
-			d.statusNote = std::string("queue priority: ") +
-				VpSkeleton::Admission::LatencyModeName(in.latencyMode) + " mode (no look-ahead)";
+			d.tdProductsAllowed = false;
+			d.tdBackwardOnly = false;
+			d.tdRefusedByLatencyMode = in.tdEnabled;
+			if (in.tdEnabled)
+			{
+				d.statusNote = "queue priority: competitive mode (zero TD products, no look-ahead)";
+				d.tdLatencyFallback = FallbackCatalog::Engaged(
+					"product.temporal_detail",
+					"competitive low latency: zero TD products (0-frame queue, motion-free)");
+				if (standIns != nullptr)
+				{
+					standIns->Clear(StandInKind::LeadReduced);
+					standIns->Engage(StandInKind::TierSteppedDown, "competitive low latency: zero TD products");
+				}
+			}
+			else
+			{
+				d.statusNote = "queue priority: competitive mode (no look-ahead)";
+				if (standIns != nullptr)
+				{
+					standIns->Clear(StandInKind::TierSteppedDown);
+					standIns->Clear(StandInKind::LeadReduced);
+				}
+			}
 			return d;
+		}
+
+		if (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games)
+		{
+			d.effectiveQueueBudgetMs = in.queueBudgetMs;
+			d.creditTrimmed = (in.renderAheadCreditRequested > 0);
+			if (in.tdEnabled && in.tdGamesMode)
+			{
+				d.tdProductsAllowed = true;
+				d.tdBackwardOnly = true;
+				d.tdRefusedByLatencyMode = false;
+				d.statusNote = "queue priority: games mode (TD optional backward-only, E=0, no look-ahead)";
+				d.tdLatencyFallback = FallbackCatalog::Engaged(
+					"product.temporal_detail",
+					"games low latency: TD backward-only (no look-ahead)");
+				if (standIns != nullptr)
+				{
+					standIns->Clear(StandInKind::TierSteppedDown);
+					standIns->Engage(StandInKind::LeadReduced, "games low latency: backward-only TD (E=0)");
+				}
+			}
+			else if (in.tdEnabled)
+			{
+				d.tdProductsAllowed = false;
+				d.tdBackwardOnly = false;
+				d.tdRefusedByLatencyMode = true;
+				d.statusNote = "queue priority: games mode (TD off by default; td_games_mode=off, no look-ahead)";
+				d.tdLatencyFallback = FallbackCatalog::Engaged(
+					"product.temporal_detail",
+					"games low latency: TD off by default (enable td_games_mode for backward-only)");
+				if (standIns != nullptr)
+				{
+					standIns->Clear(StandInKind::LeadReduced);
+					standIns->Engage(StandInKind::TierSteppedDown, "games low latency: TD off (td_games_mode=off)");
+				}
+			}
+			else
+			{
+				d.tdProductsAllowed = false;
+				d.tdBackwardOnly = false;
+				d.tdRefusedByLatencyMode = false;
+				d.statusNote = "queue priority: games mode (no look-ahead)";
+				if (standIns != nullptr)
+				{
+					standIns->Clear(StandInKind::TierSteppedDown);
+					standIns->Clear(StandInKind::LeadReduced);
+				}
+			}
+			return d;
+		}
+
+		// Returning to Standard / AvrSafe clears any low-latency TD refusal / backward-only stand-ins.
+		if (standIns != nullptr)
+		{
+			standIns->Clear(StandInKind::TierSteppedDown);
+			standIns->Clear(StandInKind::LeadReduced);
 		}
 
 		// AdmissionTable.h: AVR-safe enforces a 200 ms ceiling on queue delay budget.
@@ -253,6 +355,9 @@ namespace TdV2
 		{
 			d.tdLookAheadFloor = 0;
 			d.tdWinsOverCredit = false;
+			d.tdProductsAllowed = false;
+			d.tdBackwardOnly = false;
+			d.tdRefusedByLatencyMode = false;
 			d.renderAheadCreditGranted = (std::min)(reqCredit, queued);
 			d.creditTrimmed = d.renderAheadCreditGranted < reqCredit;
 			d.usableLeadE = 0;
@@ -260,6 +365,10 @@ namespace TdV2
 				std::to_string(d.renderAheadCreditGranted) + ")";
 			return d;
 		}
+
+		d.tdProductsAllowed = true;
+		d.tdBackwardOnly = false;
+		d.tdRefusedByLatencyMode = false;
 
 		// Owner Q6b: When TD is enabled, TD's look-ahead floor (LaneAhead::kDepthMin = 2) strictly outranks
 		// render-ahead credit. Render-ahead credit may only take frames strictly above TD's floor.
@@ -525,6 +634,46 @@ namespace TdV2
 				standIns->Clear(StandInKind::TierSteppedDown);
 		}
 		return tier;
+	}
+
+	// Blueprint 1 (OD:793 / TD-T12): latency-mode-aware initial tier selection.
+	//  - Competitive: ALWAYS TdTier::OffBudget (zero TD products, visibly refused).
+	//  - Games (tdGamesMode == false): TdTier::OffBudget (optional TD off by default, visibly refused).
+	//  - Games (tdGamesMode == true): backward-only cap at TdTier::LocalPeaksOnly (no look-ahead / long anchor).
+	//  - Standard / AvrSafe: delegates to SelectInitialTier unchanged.
+	inline TdTier SelectInitialTierForLatencyMode(
+		int width,
+		int height,
+		double sliceMs,
+		double tdMinMs,
+		double tdWantMs,
+		bool isLaptopBudget,
+		VpSkeleton::Admission::LatencyMode mode,
+		bool tdGamesMode = false,
+		StandInRegistry* standIns = nullptr)
+	{
+		if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+		{
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::TierSteppedDown, "competitive low latency: zero TD products");
+			return TdTier::OffBudget;
+		}
+		if (mode == VpSkeleton::Admission::LatencyMode::Games)
+		{
+			if (!tdGamesMode)
+			{
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::TierSteppedDown, "games low latency: TD off by default (td_games_mode=off)");
+				return TdTier::OffBudget;
+			}
+			const TdTier base = SelectInitialTier(width, height, sliceMs, tdMinMs, tdWantMs, isLaptopBudget, standIns);
+			if (base == TdTier::OffBudget)
+				return TdTier::OffBudget;
+			if (standIns != nullptr)
+				standIns->Engage(StandInKind::TierSteppedDown, "games low latency: backward-only TD (local peaks only)");
+			return TdTier::LocalPeaksOnly;
+		}
+		return SelectInitialTier(width, height, sliceMs, tdMinMs, tdWantMs, isLaptopBudget, standIns);
 	}
 
 	// Runtime overload tier controller wrapping VpSkeleton::OverloadArbiter (core/OverloadOrder.h).

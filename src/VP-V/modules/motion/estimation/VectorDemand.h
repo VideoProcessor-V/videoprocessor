@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <VP-V/core/AdmissionTable.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Vector engine on demand: which consumers of motion vectors want them, which the engine can
@@ -118,7 +121,10 @@ namespace VectorDemand
 	// moves): competitive low latency, no frame ahead: motion-free since the fold (mode Off, every consumer unserved).
 	enum class Reason { Disabled, SlotsOff, NoConsumer, Interlaced, SmoothMotionExclusive, Forward, ForwardShallow, BackwardDepth0, NoStarter, NoPairs,
 		// CFA-2: only reuse-only consumers want vectors and no user runs the producer (a deliberate idle state, not a failure).
-		ReuseOnly };
+		ReuseOnly,
+		// Blueprint 1 (MO-13): explicit alias for BackwardDepth0 so Competitive motion-free checks
+		// using Reason::LowLatency match identically with zero enum index shift.
+		LowLatency = BackwardDepth0 };
 
 	// The motion engine is ONE ON/OFF switch (vector_demand, default ON; lead18 plan-motion-engine-switch.md). ON: every consumer that
 	// registers a vector want is served (the starter gate of W2-C1 is gone). The matcher is the fallback of the ON engine while no
@@ -142,6 +148,11 @@ namespace VectorDemand
 		// CFA-2: the de-judder / hiccup synthesis demand runs the producer this frame (the standing warm demand, ProducerPlan.h
 		// dejudderStanding / estimating; SynthesisRunsProducer below). Reuse-only consumers are then served from its pairs.
 		bool synthesisRunsProducer = false;
+		// Blueprint 1 (IN-L3, MO-13, MO-14): explicit LatencyMode alongside queueAheadCapacity.
+		// Standard / AvrSafe follow legacy lowLatency + queueAheadCapacity; Games unambiguously selects
+		// 1-ahead ForwardShallow with hiccup repair OFF visibly; Competitive unambiguously selects
+		// motion-free Mode::Off / Reason::LowLatency (even when queueAheadCapacity > 0).
+		VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
 	};
 
 	// The standing warm demand of the synthesis users as ProducerPlan::Plan wants the producer for them: the de-judder's matcher exists
@@ -152,6 +163,16 @@ namespace VectorDemand
 		if (!dejudderPresent || !opticalFlow || motionAheadFrames <= 0 || lowLatency)
 			return false;
 		return dejudderEstimating || dejudderCanEngage || hiccupWanted;
+	}
+
+	inline bool SynthesisRunsProducer(bool dejudderPresent, bool dejudderEstimating, bool dejudderCanEngage, bool hiccupWanted,
+		bool opticalFlow, int motionAheadFrames, bool lowLatency, VpSkeleton::Admission::LatencyMode latencyMode)
+	{
+		const bool effectiveLowLatency = lowLatency ||
+			latencyMode == VpSkeleton::Admission::LatencyMode::Games ||
+			latencyMode == VpSkeleton::Admission::LatencyMode::Competitive;
+		return SynthesisRunsProducer(dejudderPresent, dejudderEstimating, dejudderCanEngage, hiccupWanted,
+			opticalFlow, motionAheadFrames, effectiveLowLatency);
 	}
 
 	struct Decision
@@ -179,6 +200,9 @@ namespace VectorDemand
 		// CFA-2: reuse-only consumers left unserved because no user runs the producer (Reason::ReuseOnly when nothing else is served).
 		// A deliberate design state: never a failure, never a Fallbacks entry, not "affected" in the engine status.
 		unsigned reuseOnly = 0;
+		// Blueprint 1 (OD:474, IN-L12, MO-14): true when HiccupRepair was wanted in low-latency mode (Games / Competitive)
+		// and visibly disabled (no look-ahead form exists yet).
+		bool hiccupDisabledByLowLatency = false;
 		bool Serves(Consumer c) const { return (served & (1u << static_cast<int>(c))) != 0; }
 		// C1-5-R: true when some wanted non-synthesis consumers are served while others go unserved (divergent demand, e.g. TD/camera vs stats).
 		bool EnginePartial() const { return served != 0 && unserved != 0; }
@@ -217,12 +241,21 @@ namespace VectorDemand
 			d.reason = Reason::SlotsOff;
 			return d;
 		}
+		const bool explicitCompetitive = (in.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive);
+		const bool explicitGames = (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games);
+		const bool effectiveLowLatency = in.lowLatency || explicitCompetitive || explicitGames;
+		// Explicit Games never collapses to Competitive even if a caller passes lowLatency=true with queueAheadCapacity=0.
+		const bool competitiveLowLatency = explicitCompetitive || (!explicitGames && in.lowLatency && in.queueAheadCapacity == 0);
+		if (effectiveLowLatency && in.wants[static_cast<int>(Consumer::HiccupRepair)])
+			d.hiccupDisabledByLowLatency = true;
 		d.reason = Reason::NoConsumer;
 		if (d.wants == 0)
 			return d;
 		if (wanted == 0)
 		{
 			d.synthesisOnly = true;   // synthesis consumers decide for themselves (their own policies)
+			if (explicitCompetitive)
+				d.reason = Reason::LowLatency;
 			return d;
 		}
 		d.smoothMotion = in.smoothMotion;
@@ -239,12 +272,19 @@ namespace VectorDemand
 			d.reason = Reason::SmoothMotionExclusive;
 			return d;
 		}
+		// Blueprint 1 (IN-L3, MO-13): explicit LatencyMode::Competitive unconditionally forces motion-free
+		// Mode::Off / Reason::LowLatency ahead of reuseOnly and noPairs (d.noPairs == 0, d.reuseOnly == 0).
+		if (explicitCompetitive)
+		{
+			d.unserved = wanted;
+			d.reason = Reason::LowLatency;
+			return d;
+		}
 		unsigned served = wanted;
 		// CFA-2 (owner 2026-12-05; #1131 #2): evaluate starter / reuse-only BEFORE stripping SourceStatistics into noPairs.
 		// SourceMonitorPan and MotionIntent are both SourceStatistics and ReuseOnly: without a starter or synthesis demand
 		// (outside competitive low latency, which is motion-free) all reuse-only wants land in d.reuseOnly with Reason::ReuseOnly,
 		// never in d.noPairs or st.affected.
-		const bool competitiveLowLatency = in.lowLatency && in.queueAheadCapacity == 0;
 		bool starterRuns = in.synthesisRunsProducer;
 		unsigned reuse = 0;
 		for (int i = 0; i < kConsumerCount; ++i)
@@ -261,7 +301,7 @@ namespace VectorDemand
 			if (competitiveLowLatency)
 			{
 				d.unserved |= served;
-				d.reason = Reason::BackwardDepth0;
+				d.reason = Reason::LowLatency;
 				return d;
 			}
 			if (reuse != 0)
@@ -293,20 +333,20 @@ namespace VectorDemand
 				return d;
 			}
 		}
-		// Low latency (owner 2026-11-01): vectors never ADD queue depth. A mode that queues no frame ahead (competitive, capacity 0)
-		// is motion-free: every consumer still served here goes visibly without vectors (mode Off, served 0, no producer, no estimate,
-		// lowLatencyAllowed false). A mode whose own queue holds frames ahead (games, capacity >= 1) uses those already-queued frames
-		// (ForwardShallow, EngageAhead bounded by the capacity).
+		// Low latency (owner 2026-11-01, OD:344, CR:MO-13): vectors never ADD queue depth. Competitive (queue 0, or explicit
+		// LatencyMode::Competitive) is motion-free: every consumer still served here goes visibly without vectors (mode Off,
+		// Reason::LowLatency, served 0, no producer, no estimate, lowLatencyAllowed false). Games (queue 1, or legacy
+		// lowLatency with capacity >= 1) uses the 1 queued frame ahead (ForwardShallow, EngageAhead bounded to 1).
 		if (competitiveLowLatency)
 		{
 			d.unserved |= served;
-			d.reason = Reason::BackwardDepth0;
+			d.reason = Reason::LowLatency;
 			return d;
 		}
 		d.served = served;
 		d.mode = Mode::Forward;
 		d.reason = Reason::Forward;
-		if (in.lowLatency && in.queueAheadCapacity >= 1)
+		if (explicitGames || (in.lowLatency && in.queueAheadCapacity >= 1))
 		{
 			d.reason = Reason::ForwardShallow;
 			d.lowLatencyAllowed = true;
@@ -325,9 +365,14 @@ namespace VectorDemand
 	}
 
 	// The look-ahead depth the engine engages at: the configured depth bounded by the queue's
-	// capacity, at least one frame.
-	inline int EngageAhead(int configured, int queueAheadCapacity)
+	// capacity, at least one frame. With explicit LatencyMode: Competitive = 0 (motion-free), Games = 1.
+	inline int EngageAhead(int configured, int queueAheadCapacity,
+		VpSkeleton::Admission::LatencyMode mode = VpSkeleton::Admission::LatencyMode::Standard)
 	{
+		if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+			return 0;
+		if (mode == VpSkeleton::Admission::LatencyMode::Games)
+			return 1;
 		if (queueAheadCapacity <= 0)
 			return 1;
 		const int bounded = configured < queueAheadCapacity ? configured : queueAheadCapacity;
@@ -415,13 +460,20 @@ namespace VectorDemand
 	{
 		if (d.reason == Reason::Disabled)
 			return std::string();
+		const auto appendHiccupNote = [&](std::string s) {
+			if (d.hiccupDisabledByLowLatency && !s.empty())
+				s += "; hiccup repair off (low latency)";
+			return s;
+		};
 		if (d.reason == Reason::ReuseOnly)
-			return ReuseIdleText(d);
+			return appendHiccupNote(ReuseIdleText(d));
 		if (d.reason == Reason::SlotsOff)
 			return "Vector engine: off (slot off)";
 		if (d.reason == Reason::NoConsumer)
-			return d.synthesisOnly ? "Vector engine: idle (served by de-judder/interpolator policies)" :
-				"Vector engine: idle (no consumer)";
+			return appendHiccupNote(d.synthesisOnly ? "Vector engine: idle (served by de-judder/interpolator policies)" :
+				"Vector engine: idle (no consumer)");
+		if (d.synthesisOnly && d.reason == Reason::LowLatency)
+			return appendHiccupNote("Vector engine: off (competitive low latency (motion-free))");
 		std::string s = "Vector engine: ";
 		if (d.mode == Mode::Forward)
 			s += d.matcherFallback ? "on (forward; matcher fallback, no optical-flow pairs)" : "on (forward)";
@@ -431,7 +483,7 @@ namespace VectorDemand
 			s += " for " + NamesOf(d.served);
 		if (d.unserved != 0)
 			s += "; " + UnservedText(d);
-		return s;
+		return appendHiccupNote(std::move(s));
 	}
 	// refs/109 F1: the status line plus the look-ahead depth while the ceiling binds. `cappedLead` = MotionAhead::kMaxLead when the lead
 	// is held at it (VectorEngine: sustained, forward look-ahead), else 0 (the line above, unchanged). R3 (lead 12): at the owner's
@@ -533,6 +585,7 @@ namespace VectorDemand
 		bool vramRelease = false;         // the idle keeper is pressured (MotionEngineIdle::Keeper::Pressured)
 		bool resyncWindow = false;        // inside a resync window (vectors invalid)
 		uint64_t frame = 0;
+		VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
 	};
 
 	inline MotionEngineStatus DeriveEngineStatus(const EngineFacts& f)
@@ -550,7 +603,9 @@ namespace VectorDemand
 			r |= bit(MotionEngineReason::SmoothMotion);
 		if (f.vramRelease)
 			r |= bit(MotionEngineReason::VramRelease);
-		if (f.lowLatency && f.lowLatencyNoVectors)
+		if ((f.lowLatency && f.lowLatencyNoVectors) ||
+			f.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
+			d.reason == Reason::LowLatency)
 			r |= bit(MotionEngineReason::LowLatency);
 		const bool hardOff = r != 0;
 		// Batch B: the engine runs while any consumer registered a want (NoStarter is never derived). Nothing wanting vectors: Off, no

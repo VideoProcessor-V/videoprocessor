@@ -100,6 +100,8 @@
     <ClInclude Include="..\VP-V\core\lib\IntentInterpreterObserver.h" />
     <ClInclude Include="..\VP-V\core\lib\IntentInterpreterSupport.h" />
     <ClInclude Include="..\VP-V\modules\input\queue_timing\QueueLookahead.h" />
+    <ClInclude Include="..\VP-V\modules\input\queue_timing\LowLatencyScheduler.h" />
+    <ClInclude Include="..\VP-V\modules\input\queue_timing\LowLatencySlip.h" />
     <ClInclude Include="..\VP-V\modules\colour\display_mapping\AmbientAdaptation.h" />
     <ClInclude Include="..\VP-V\core\lib\BlackIntent.h" />
     <ClInclude Include="..\VP-V\core\lib\DisplayIntent.h" />
@@ -219,6 +221,9 @@
     <ClCompile Include="..\VP-V\modules\input\capture\CaptureDisplayFixes.cpp" />
     <ClCompile Include="..\VP-V\modules\input\queue_timing\QueueLookahead.cpp" />
     <ClCompile Include="..\VP-V\modules\input\queue_timing\PulldownDetector.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\queue_timing\LowLatencyScheduler.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\queue_timing\VpFixedBudgetPolicy.cpp" />
