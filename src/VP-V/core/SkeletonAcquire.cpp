@@ -509,6 +509,12 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     }
 
     // G2 (b): the memo spot (a kept spot of a released frame included); a fill in flight is waited for (computed once).
+    const auto moduleFallbackEligible = [this, declaredRenderThread, &v](const OwnerFill* fb) -> bool {
+        return fb != nullptr && fb->fill &&
+            (!fb->renderThreadOnly || declaredRenderThread) &&
+            ((v.Axes() & ~fb->variantAxes) == 0u) &&
+            (optionalFillsAllowed_ || fb->jobClass != JobClass::Fill);
+    };
     for (;;) {
         auto it = memo_.find(key);
         if (it != memo_.end() && it->second->epoch != epoch_ && it->second->state != Entry::Filling) {
@@ -517,7 +523,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             it = memo_.end();
         }
         const bool releasedForOwner = ReleasedForOwnerLocked(seq, ow) &&
-            !(form == AcquireForm::Cpu && usedLaneOwner && modFallback != nullptr && modFallback->fill && !ReleasedForOwnerLocked(seq, modFallback));
+            !(form == AcquireForm::Cpu && usedLaneOwner && moduleFallbackEligible(modFallback) && !ReleasedForOwnerLocked(seq, modFallback));
         if (it == memo_.end() && (releasedForOwner || discardedInFlightKeys_.count(key) != 0))
             return Fail(c, id, seq, AcquireCause::FrameReleased);   // a released or in-flight-discarded frame is never recomputed (lane slots above stay readable)
         if (it != memo_.end()) {
@@ -653,10 +659,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     const OwnerFill fill = *ow;   // a copy: a replacement / an unbind during the fill does not invalidate it
     // RC2: when a bound lane fill declines (e.g. frame absent from lane ring), fall back to the registered module
     // owner fill (e.g. P1CpuFill) before latching Entry::Declined, provided it is thread- and variant-legal.
-    const bool hasModuleFallback = form == AcquireForm::Cpu && usedLaneOwner && modFallback != nullptr && modFallback->fill &&
-        (!modFallback->renderThreadOnly || declaredRenderThread) &&
-        ((v.Axes() & ~modFallback->variantAxes) == 0u) &&
-        (optionalFillsAllowed_ || modFallback->jobClass != JobClass::Fill);
+    const bool hasModuleFallback = form == AcquireForm::Cpu && usedLaneOwner && moduleFallbackEligible(modFallback);
     const OwnerFill fallbackFill = hasModuleFallback ? *modFallback : OwnerFill();
     if (hasModuleFallback && fallbackFill.DeclaredHistory() > e->keep)
         e->keep = fallbackFill.DeclaredHistory();

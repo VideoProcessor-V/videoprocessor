@@ -172,8 +172,9 @@ namespace
 		std::ifstream input(cachePath.c_str(), std::ios::binary | std::ios::ate);
 		if (!input.is_open())
 		{
+			const DWORD openErr = GetLastError();
 			if (GetFileAttributesW(cachePath.c_str()) != INVALID_FILE_ATTRIBUTES)
-				DebugLog::Log("VP-V test shader cache ignored: cannot open existing file (%lu)", GetLastError());
+				DebugLog::Log("VP-V test shader cache ignored: cannot open existing file (%lu)", openErr);
 			return;
 		}
 		const std::streamoff length = input.tellg();
@@ -241,16 +242,18 @@ namespace
 			if (!output.is_open() ||
 				!output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())))
 			{
+				const DWORD writeErr = GetLastError();
 				output.close();
 				DeleteFileW(tmpPath.c_str());
-				DebugLog::Log("VP-V test shader cache not saved: temp file write failed (%lu)", GetLastError());
+				DebugLog::Log("VP-V test shader cache not saved: temp file write failed (%lu)", writeErr);
 				return;
 			}
 		}
 		if (!MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
 		{
+			const DWORD moveErr = GetLastError();
 			DeleteFileW(tmpPath.c_str());
-			DebugLog::Log("VP-V test shader cache not saved: atomic replace failed (%lu)", GetLastError());
+			DebugLog::Log("VP-V test shader cache not saved: atomic replace failed (%lu)", moveErr);
 			return;
 		}
 		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", pl_cache_objects(s.cache), data.size());

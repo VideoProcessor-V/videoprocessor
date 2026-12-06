@@ -152,10 +152,33 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 	{
 		if (l.empty())
 			continue;
+		const size_t openParen = l.find('(');
 		const size_t sep = l.find(": ");
-		const FallbackStatus::Entry entry = (sep != std::string::npos && sep > 0)
-			? FallbackStatus::Entry{ l.substr(0, sep), l.substr(sep + 2) }
-			: FallbackStatus::Entry{ l, std::string() };
+		FallbackStatus::Entry entry;
+		if (sep != std::string::npos && sep > 0 && (openParen == std::string::npos || sep < openParen))
+		{
+			entry.id = l.substr(0, sep);
+			entry.reason = l.substr(sep + 2);
+		}
+		else if (openParen != std::string::npos && openParen > 0 && l.back() == ')')
+		{
+			size_t idEnd = openParen;
+			while (idEnd > 0 && l[idEnd - 1] == ' ')
+				--idEnd;
+			if (idEnd > 0)
+			{
+				entry.id = l.substr(0, idEnd);
+				entry.reason = l.substr(openParen + 1, l.size() - openParen - 2);
+			}
+			else
+			{
+				entry.id = l;
+			}
+		}
+		else
+		{
+			entry.id = l;
+		}
 		line = FallbackStatus::AppendEntry(line, entry);
 	}
 	status = CString(line.c_str());
