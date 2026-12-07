@@ -531,6 +531,7 @@ namespace VpMotion
 		// Any thread except the render thread under renderMutex. A pair is taken once through TakeLongPair (false while pending, or when
 		// the epoch moved since the submit: Stats::staleEpoch). The pl_tex SubmitLongPair stays the reservation: it carries GPU textures
 		// and answers with a VerifiedField, neither of which the CPU service produces or consumes.
+		// PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract (CFA-4 / OD:1176)
 		LongPairResult SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h, const VpLongPair::HintField* hint,
 			uint64_t& ticket);
 		bool TakeLongPair(uint64_t ticket, VpLongPair::Result& out);

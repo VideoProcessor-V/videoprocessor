@@ -1977,8 +1977,8 @@ namespace SourceResolution
 		if (pattern.empty()) return false;
 		// SR-7: an unmeasured period is assumed (24 Hz) and reported through GeneralRate (the "rate assumed" status), not silent.
 		const bool periodMeasured = GeneralRate::NoteFallback(periodNotice, secondsPerFrame > 0.0 && secondsPerFrame < 1.0,
-			"frame cut judge period", 24.0);
-		const double per = periodMeasured ? secondsPerFrame : 1.0 / 24.0;
+			"frame cut judge period", 24.0); // GENERAL-REF: fallback rate when period is unmeasured (reported via GeneralRate::NoteFallback)
+		const double per = periodMeasured ? secondsPerFrame : 1.0 / 24.0; // GENERAL-REF: fallback period matching GeneralRate::NoteFallback above
 		double sum = 0.0;
 		for (double v : pattern) sum += v;
 		// A dark frame is not compared (as the tracker's Dark).

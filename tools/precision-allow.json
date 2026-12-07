@@ -155,11 +155,6 @@
       "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE RESID_NEXT",
       "reason": "Staging copy of the carried residual (same bound as RESID).",
       "row": "P6-CHECKERS T-9; shader header 'State' and r_next clamp"
-    },
-    {
-      "file": "shaders/Temporal sigma-delta.glsl", "match": "FORMAT rgba16f", "context": "TEXTURE MVPREV",
-      "reason": "Previous per-16x16-block motion vector (full pixels, trust) for the motion gate; vectors are small pixel displacements, well inside fp16 resolution.",
-      "row": "P6-CHECKERS T-9; shader header 'State'"
     }
   ]
 }

@@ -1842,18 +1842,19 @@ namespace Vpv
 				{
 					QWidget* w = wp.data();
 					if (!w) continue;
+					const bool origHeld = !state->vpvOn && w->property("vpvOrigDisabled").toBool();
 					if (locked && !w->property("vpvLocked").toBool())
 					{
 						w->setProperty("vpvLocked", true);
-						w->setProperty("vpvLockTip", w->toolTip());
+						w->setProperty("vpvLockTip", origHeld ? w->property("vpvOrigToolTip").toString() : w->toolTip());
 						w->setProperty("derivedSetting", true);   // Config's profile reload keeps it greyed
 						w->setEnabled(false);
-						w->setToolTip(why);
+						if (!origHeld) w->setToolTip(why);
 					}
 					else if (locked)
 					{
 						w->setEnabled(false);
-						w->setToolTip(why);
+						if (!origHeld) w->setToolTip(why);
 					}
 					else if (!locked && w->property("vpvLocked").toBool())
 					{
@@ -1862,7 +1863,7 @@ namespace Vpv
 						const bool ownActive = !w->property("vpvResetForKey").isValid() ||
 							!state->Own(w->property("vpvResetForKey").toString().toStdString()).empty();
 						w->setEnabled(state->vpvOn && ownActive);
-						w->setToolTip(w->property("vpvLockTip").toString());
+						if (!origHeld) w->setToolTip(w->property("vpvLockTip").toString());
 					}
 				}
 			}
@@ -2232,18 +2233,19 @@ namespace Vpv
 					auto setLocked = [&](QWidget* w, bool shouldLock)
 					{
 						if (!w) return;
+						const bool origHeld = !state->vpvOn && w->property("vpvOrigDisabled").toBool();
 						if (shouldLock && !w->property("vpvLocked").toBool())
 						{
 							w->setProperty("vpvLocked", true);
-							w->setProperty("vpvLockTip", w->toolTip());
+							w->setProperty("vpvLockTip", origHeld ? w->property("vpvOrigToolTip").toString() : w->toolTip());
 							w->setProperty("derivedSetting", true);
 							w->setEnabled(false);
-							w->setToolTip(why);
+							if (!origHeld) w->setToolTip(why);
 						}
 						else if (shouldLock)
 						{
 							w->setEnabled(false);
-							w->setToolTip(why);
+							if (!origHeld) w->setToolTip(why);
 						}
 						else if (!shouldLock && w->property("vpvLocked").toBool())
 						{
@@ -2252,7 +2254,7 @@ namespace Vpv
 							const bool ownActive = !w->property("vpvResetForKey").isValid() ||
 								!state->Own(w->property("vpvResetForKey").toString().toStdString()).empty();
 							w->setEnabled(state->vpvOn && ownActive);
-							w->setToolTip(w->property("vpvLockTip").toString());
+							if (!origHeld) w->setToolTip(w->property("vpvLockTip").toString());
 						}
 					};
 					for (const QPointer<QWidget>& wp : *motionOwnControls)
@@ -5131,14 +5133,6 @@ namespace Vpv
 		auto applyPathway = [state, contentPtr, originalNotePtr, originalOpenCalPtr, drivePagePtr, driveOriginalNotePtr](bool vpvOn)
 		{
 			state->vpvOn = vpvOn;
-			// The Original pathway switches every VP addition off in the renderer, so the whole VP-V page
-			// (its tiers, switches and the VP rows it hosts) is disabled; Bill's own settings are on his
-			// pages and none of them is on this page (organisation pass 2).
-			for (const QPointer<QWidget>& w : state->own)
-				if (w) w->setEnabled(vpvOn && !w->property("contentGateIgnored").toBool());
-			for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
-				if (tab) tab->setEnabled(vpvOn);
-			if (contentPtr) contentPtr->setEnabled(vpvOn);
 			if (originalNotePtr) originalNotePtr->setVisible(!vpvOn);
 			if (originalOpenCalPtr) originalOpenCalPtr->setVisible(!vpvOn);
 			// Dynamic Drive is a VP addition: off (and its page disabled) in the Original pathway.
@@ -5163,10 +5157,34 @@ namespace Vpv
 				note->setVisible(!vpvOn);
 			if (QWidget* calNote = upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, QStringLiteral("calibration.original_note")) : nullptr)
 				calNote->setVisible(!vpvOn);
-			ApplyManagedInImpl(state->host, state->host.upstreamRoot, vpvOn, upIdx);
-			ApplyManagedInImpl(state->host, state->root, vpvOn, rtIdx);   // the managed rows moved onto this page
-			ApplyManagedRows(state, vpvOn, upIdx, rtIdx);
-			state->RefreshAll();
+			// Restore-ordering invariant (P-CONFIG H3):
+			//  - On VP-V: restore Original-only overrides first, then re-enable state->own/tabs/content, then refresh locks.
+			//  - On Original: refresh locks first while pre-Original enabled state is intact, then apply Original-only
+			//    disable + tooltip BEFORE force-disabling state->own/tabs/content so vpvOrigWasEnabled is never polluted.
+			if (vpvOn)
+			{
+				ApplyManagedInImpl(state->host, state->host.upstreamRoot, true, upIdx);
+				ApplyManagedInImpl(state->host, state->root, true, rtIdx);
+				for (const QPointer<QWidget>& w : state->own)
+					if (w) w->setEnabled(!w->property("contentGateIgnored").toBool());
+				for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
+					if (tab) tab->setEnabled(true);
+				if (contentPtr) contentPtr->setEnabled(true);
+				ApplyManagedRows(state, true, upIdx, rtIdx);
+				state->RefreshAll();
+			}
+			else
+			{
+				state->RefreshAll();
+				ApplyManagedInImpl(state->host, state->host.upstreamRoot, false, upIdx);
+				ApplyManagedInImpl(state->host, state->root, false, rtIdx);
+				for (const QPointer<QWidget>& w : state->own)
+					if (w) w->setEnabled(false);
+				for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
+					if (tab) tab->setEnabled(false);
+				if (contentPtr) contentPtr->setEnabled(false);
+				ApplyManagedRows(state, false, upIdx, rtIdx);
+			}
 		};
 		{
 			const QSignalBlocker blocker(pathway);

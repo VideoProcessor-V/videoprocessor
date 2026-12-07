@@ -134,6 +134,7 @@ for the fixed delay.*
 | `lead_frames`, `startup_preroll_frames`, `active_picture_lookahead_frames` | How many queued frames the start-up and the crop detector use. | `lead_frames` 1; the other two auto (follow the queue) | Diagnostics only. |
 | `reset_queue_too_large_percent`, `reset_after_render_restart_seconds` | When an over-full queue is reset, and how long after a renderer restart. | 5 s / profile's value | Only if the queue keeps resetting. |
 | `low_latency_path` | Games / 50-60p live. **Why:** the de-judder and motion look-ahead are switched off and frames upload early to get the lowest delay. | on only for a queue named Low_Latency | For a gaming queue profile. |
+| `latency_mode` | Unified latency profile (`standard`, `avr_safe`, `games`, `competitive`). Controls look-ahead depth, motion admission, and low-latency pacing; Original pathway forces `standard`. | standard | For AVR-safe fixed delay or low-latency gaming. |
 | `queue_timing_fixes` (Proposed retirement > Proven fixes) | Drops frames to catch up only when really behind. | on | Never; A/B only. |
 
 ### 2.3 Capture (VP-V page, Input tab)
@@ -172,6 +173,7 @@ GPU unpack failed and VP fell back to the CPU path.
 | `dv_tone_mapping` (under test) | Dolby Vision pictures: libplacebo's curve, or `dolby_style` (approx.): a Dolby-style curve from the scene metadata (L1) with the trims in ICtCp. Not certified; shown as "Dolby-style (approx.)". Colour unit, Dolby Vision card. | libplacebo |
 | `dv_post_decode_deband` (under test) | Post-decode I-only Dolby Vision debander (`colour.dm_pre`): `auto` or `off`. Smooths luminance banding in the decoded ICtCp picture before display mapping without touching chroma; the Original pathway forces `off`. | off |
 | `dv_compare_capture_folder` (diagnostic) | A folder on a large drive; the DV comparison capture shortcut (Ctrl+Alt+Shift+W) records a short labelled clip there. Empty = off; the Original pathway clears it. Input unit, Readouts (diagnostics). | empty (off) |
+| `hdr10_plus` | Enables HDR10+ (SMPTE ST 2094-40) dynamic display mapping (`off`, `auto`). Original pathway forces `off`. | off |
 | `newlldv`, `newlldv_sdr_veto` | BT.2020 without an HDR flag is treated as HDR after 1.5 s; real SDR returns to SDR. | off / on |
 
 ### 2.5 Source analysis (detected on the untouched picture)
@@ -203,6 +205,7 @@ repeat or resync all of them fall back together.*
 | `optical_flow_fb_check` | The engine's forward and backward vectors must agree. | About 6% less damage for 1-2% less judder removed. | off | low |
 | `optical_flow_on_demand` | When the look-ahead producer misses a pair, run an on-demand optical-flow request (`auto`, `on`, `off`). | Keeps optical-flow vectors available on rare misses without adding latency on steady playback. | auto | low (miss only) |
 | `motion_estimate_ahead_spare` | Computes P3 motion estimation once per queued pair during the post-present spare slot (`auto`, `on`, `off`). | Moves matcher work out of the frame-render critical path when spare GPU budget is available. | auto | none on render path |
+| `fast_objects` | Enables live fast-object / sports-ball detection and tracking (`off`, `on`). Original pathway forces `off`. | Protects fast-moving small objects (such as sports balls) from motion-vector smoothing or smear. | off | low |
 
 **Measured internals: leave them alone.** `dejudder_match_tolerance`, `dejudder_frame_trust`,
 `dejudder_global_prior`, `dejudder_global_two`, `dejudder_est_gate`, `dejudder_vector_smooth`,
@@ -313,6 +316,11 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 | `td_region_tailoring` | Tailors restoration limits per P11/P12 region class (`on`, `off`). | on |
 | `td_region_deband` | Coordinates region-aware deband weighting with temporal detail (`on`, `off`). | on |
 | `td_bokeh_match_delta` | Out-of-focus bokeh match delta threshold (`off`, `0.125`, `0.25`, `0.375`). | off |
+| `td_lookahead_frames` | Temporal Detail v2 look-ahead depth in frames (`4` or `6`). Original pathway keeps `4`. | 4 |
+| `td_games_mode` | Allows backward-only Temporal Detail in `latency_mode = games` (`off`, `on`). Refused in `competitive` and Original pathway. | off |
+| `grain_separation` | Standalone temporal grain separation preset (`off`, `auto`, `full`, `lean`, `minimal`). Original pathway forces `off`. | off |
+| `grain_separation_stepdown_share` | Maximum GPU-budget step-down share (`1`–`50` percent) for standalone grain separation. | 12 |
+| `grain_sep_repeat_gate` | Gates standalone grain separation on repeated/cadence frames (`auto`, `off`). | auto |
 
 ---
 
@@ -444,6 +452,7 @@ CNTR change. Not yet implemented.
 | `temporal_dither` | *sigma_delta*: VP's temporal sigma-delta, which spreads the finer-than-8-bit steps over time along the motion. *libplacebo*: its own dither. *auto*: VP decides. | Output links or displays of limited bit depth (8- or 10-bit) lose smoothness; the sigma-delta is what keeps 10-bit smoothness through an 8-bit link. | auto (Low tier: sigma_delta) | low |
 | `dithering` | libplacebo's dither pattern (blue noise etc.), used when libplacebo dithers. | Upstream option. | auto | tiny |
 | `display_bit_depth` | Dither target depth (8/10). | Clamped to the surface depth. | auto | none |
+| `output_depth` | Output link bit depth (`auto`, `8`, `10`, `12`) driving swapchain/dither precision; no-op on Original pathway. | Matches the actual display link depth (including 12-bit paths) without overriding Original. | auto | none |
 | `occlusion_mask` | Tells the sigma-delta where new picture appears, so it does not carry a residual into it. | No smears at edges of moving objects. | off | low |
 | `repeat_render_reuse` | Draft (WP-24): a captured repeat (24p in 30, 30p in 60) is drawn from the first present's cached picture with only the output stage; anything that changes the picture refuses it (Ctrl+I, Fallbacks engaged). Off in the Original pathway and with output.presentation off. | Saves GPU time on repeats; the picture stays the same (the dither keeps moving). | off | low |
 | `dither_grain_tolerance_scale` | The sigma-delta's motion match tolerates grain this many times more. | Keeps the 10-bit averaging alive on grain. | 3 | none |

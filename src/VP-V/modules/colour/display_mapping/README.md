@@ -1,5 +1,7 @@
 # DV display mapping (draft owner module, `colour.display_mapping`)
 
+Unit **colour** | order 200 | status **draft**
+
 Draft owner of the DV display-mapping split (successor of `colour.sdr_tone_shape`'s DV parts). Its three pipeline stages are the built slots `colour.dm_pre` (order 85, Host), `colour.dm_curve` (172, Libplacebo colour map) and `colour.dm_trims` (205, PreOutput), all `Status::Built` (`core/PipelineSlots.h:106-108`); CAM16 stays slot `colour.appearance`. (Updated 2026-12-05: the three slots were placeholders when this module was drafted; they are built and carry the DV display-mapping passes. The per-slot READMEs `dm_pre`, `dm_curve` and `dm_trims` hold the detail.)
 
 ## Design goal, philosophy and decisions

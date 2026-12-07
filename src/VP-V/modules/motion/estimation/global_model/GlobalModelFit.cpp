@@ -62,6 +62,7 @@ namespace CameraModel
 			double blockSize = 0;
 			Rect pic;
 			double prec = 0;                 // vector precision, source px
+			double quantumPx = 0;            // source vector quantization step (0 = continuous)
 			double halfDiag = 0;             // picture half diagonal
 			double diag = 0;
 			double absThr = 0;               // absThresholdSigmas * prec
@@ -332,7 +333,14 @@ namespace CameraModel
 
 		bool RefineInBand(const Field& f, const std::vector<Sample>& samples, Params& p, int iterations, std::vector<Sample>* scratchBuf = nullptr)
 		{
-			return RefineInBandAt(f, f.absThr, f.prec, samples, p, iterations, scratchBuf);
+			// On quantized fields (quantumPx > 0), BuildWeightedInBandAt divides bandThr^2 by kMagCutoffSq (= 9),
+			// so floor bandThr at sqrt(kMagCutoffSq * 2) * quantumPx = 3 * sqrt(2) * quantumPx: this sets the
+			// in-band Gaussian 1-sigma to the exact 2D lattice cell diagonal sqrt(2) * quantumPx so IRLS spans
+			// adjacent quantized vertices without collapsing onto one grid point.
+			const double bandThr = (f.quantumPx > 0.0)
+				? (std::max)(f.absThr, std::sqrt(kMagCutoffSq * 2.0) * f.quantumPx)
+				: f.absThr;
+			return RefineInBandAt(f, bandThr, f.prec, samples, p, iterations, scratchBuf);
 		}
 
 		int ParamCount(ModelType t)
@@ -384,7 +392,7 @@ namespace CameraModel
 			const bool hiAff = AffineRow(pHigh);
 			std::vector<size_t> validIdx;
 			std::vector<double> planeCost;
-			std::vector<uint8_t> planeInl;
+			std::vector<uint8_t> planeInl; // PRECISION-OK 119#60: boolean 0/1 inlier flag mask (not pixel data)
 			validIdx.reserve(samples.size());
 			planeCost.reserve(samples.size());
 			planeInl.reserve(samples.size());
@@ -434,7 +442,7 @@ namespace CameraModel
 			proj.reserve(M);
 			std::vector<Sample> sortedS(M);
 			std::vector<double> sortedPlaneCost(M);
-			std::vector<uint8_t> sortedPlaneInl(M);
+			std::vector<uint8_t> sortedPlaneInl(M); // PRECISION-OK 119#60: boolean 0/1 inlier flag mask (not pixel data)
 			std::vector<Sample> halfBuf, halfInlBuf, refineBuf;
 			halfBuf.reserve(M);
 			halfInlBuf.reserve(M);
@@ -573,6 +581,7 @@ namespace CameraModel
 			f.blockSize = in.blockSize;
 			f.pic = in.picture;
 			f.prec = PairPrecision(in);
+			f.quantumPx = (in.quantumPx > 0.0 && std::isfinite(in.quantumPx)) ? in.quantumPx : 0.0;
 			const double W = in.picture.Width(), H = in.picture.Height();
 			f.diag = std::sqrt(W * W + H * H);
 			f.halfDiag = 0.5 * f.diag;
@@ -935,7 +944,7 @@ namespace CameraModel
 		// build the support set, then the complexity-penalised ladder. Every layer goes through this one function.
 		ChosenModel ChooseModel(const Field& f, const Config& c, const Params& start, bool earlyExit, ModelType maxModel, int irls,
 			std::vector<Sample>* refineScratch = nullptr, std::vector<Sample>* wbufScratch = nullptr, std::vector<uint8_t>* supportScratch = nullptr,
-			uint64_t* bendStepRejectedOut = nullptr)
+			uint64_t* bendStepRejectedOut = nullptr, const Params* bestTransSeed = nullptr)
 		{
 			Params w = start;
 			if (!earlyExit)
@@ -1024,13 +1033,36 @@ namespace CameraModel
 				if (ty == ModelType::Homography && quadrants < 3 && haveChosen)
 					continue;
 				Params p;
-				if (static_cast<int>(wbuf.size()) < MinimalCount(ty) || !FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, p))
-					continue;
-				p.type = ty;
-				if (IsDegenerate(p, f.pic))
-					continue;
-				RefineInBand(f, f.s, p, irls, refineScratch);
-				if (IsDegenerate(p, f.pic))
+				bool haveP = false;
+				if (static_cast<int>(wbuf.size()) >= MinimalCount(ty) &&
+					FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, p))
+				{
+					p.type = ty;
+					if (!IsDegenerate(p, f.pic))
+					{
+						RefineInBand(f, f.s, p, irls, refineScratch);
+						if (!IsDegenerate(p, f.pic))
+							haveP = true;
+					}
+				}
+				// When `w` was a higher-DOF bent compromise spanning two motion layers, FitWeighted(Translation, wbuf)
+				// lands in empty midpoint no-man's-land with 0 in-band inliers. Also evaluate the best single-layer
+				// RANSAC Translation hypothesis so Translation locks cleanly onto a real layer before the step-bend check.
+				if (ty == ModelType::Translation && bestTransSeed != nullptr && !IsDegenerate(*bestTransSeed, f.pic))
+				{
+					Params pSeed = *bestTransSeed;
+					pSeed.type = ModelType::Translation;
+					RefineInBand(f, f.s, pSeed, irls, refineScratch);
+					if (!IsDegenerate(pSeed, f.pic))
+					{
+						if (!haveP || Better(ScoreOn(f, pSeed, nullptr, 0), ScoreOn(f, p, nullptr, 0)))
+						{
+							p = pSeed;
+							haveP = true;
+						}
+					}
+				}
+				if (!haveP)
 					continue;
 				const double cost = supportCost(p);
 				if (!haveChosen)
@@ -1102,14 +1134,33 @@ namespace CameraModel
 					if (ty > ladderMax)
 						break;
 					Params rp;
-					if (static_cast<int>(wbuf.size()) < MinimalCount(ty)
-						|| !FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, rp))
-						continue;
-					rp.type = ty;
-					if (IsDegenerate(rp, f.pic))
-						continue;
-					RefineInBand(f, f.s, rp, irls, refineScratch);
-					if (IsDegenerate(rp, f.pic))
+					bool haveRp = false;
+					if (static_cast<int>(wbuf.size()) >= MinimalCount(ty)
+						&& FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, rp))
+					{
+						rp.type = ty;
+						if (!IsDegenerate(rp, f.pic))
+						{
+							RefineInBand(f, f.s, rp, irls, refineScratch);
+							if (!IsDegenerate(rp, f.pic))
+								haveRp = true;
+						}
+					}
+					if (ty == ModelType::Translation && bestTransSeed != nullptr && !IsDegenerate(*bestTransSeed, f.pic))
+					{
+						Params pSeed = *bestTransSeed;
+						pSeed.type = ModelType::Translation;
+						RefineInBand(f, f.s, pSeed, irls, refineScratch);
+						if (!IsDegenerate(pSeed, f.pic))
+						{
+							if (!haveRp || Better(ScoreOn(f, pSeed, nullptr, 0), ScoreOn(f, rp, nullptr, 0)))
+							{
+								rp = pSeed;
+								haveRp = true;
+							}
+						}
+					}
+					if (!haveRp)
 						continue;
 					if (ty == ModelType::Similarity && IsStepBendUpgrade(f, c, f.s, rp, irls))
 						continue;
@@ -1717,6 +1768,9 @@ namespace CameraModel
 			bool haveWinner = false;
 			Params winner;
 			Score winnerScore;
+			bool haveBestTrans = false;
+			Params bestTrans;
+			Score bestTransScore;
 
 			auto consider = [&](const Params& p, const Score& s)
 			{
@@ -1725,6 +1779,12 @@ namespace CameraModel
 					winner = p;
 					winnerScore = s;
 					haveWinner = true;
+				}
+				if (p.type == ModelType::Translation && (!haveBestTrans || Better(s, bestTransScore)))
+				{
+					bestTrans = p;
+					bestTransScore = s;
+					haveBestTrans = true;
 				}
 			};
 
@@ -1790,6 +1850,7 @@ namespace CameraModel
 				const int halfCap = std::max(1, cap / 2);
 				std::vector<Hyp> hyps;
 				hyps.reserve(static_cast<size_t>(cap));
+				int biTrans = -1;
 				for (int attempt = 0; count < cap && attempt < maxAttempts; ++attempt)
 				{
 					if ((attempt & 15) == 15 && DeadlinePassed(c, in))
@@ -1815,6 +1876,9 @@ namespace CameraModel
 					Hyp h;
 					h.p = p;
 					h.s1 = ScoreOn(f, p, subPtr, subN);
+					const int idxHyp = static_cast<int>(hyps.size());
+					if (ty == ModelType::Translation && (biTrans < 0 || Better(h.s1, hyps[static_cast<size_t>(biTrans)].s1)))
+						biTrans = idxHyp;
 					hyps.push_back(h);
 					++count;
 				}
@@ -1835,6 +1899,11 @@ namespace CameraModel
 					const Params& p = hyps[static_cast<size_t>(bi)].p;
 					consider(p, ScoreOn(f, p, nullptr, 0));
 				}
+				if (biTrans >= 0 && !taken[static_cast<size_t>(biTrans)])
+				{
+					const Params& p = hyps[static_cast<size_t>(biTrans)].p;
+					consider(p, ScoreOn(f, p, nullptr, 0));
+				}
 			}
 			rec.hypotheses = static_cast<uint32_t>(count);
 			CM_PROF_MARK(1);
@@ -1847,7 +1916,8 @@ namespace CameraModel
 
 			// ---- Local optimisation + model choice (layer A: the RANSAC winner) ----
 			const ChosenModel chA = ChooseModel(f, c, winner, earlyExit, maxModel, irls,
-				&F.m_scratchRefineBuf, &F.m_scratchSplitA, &F.m_scratchZero, &F.m_bendStepRejected);
+				&F.m_scratchRefineBuf, &F.m_scratchSplitA, &F.m_scratchZero, &F.m_bendStepRejected,
+				haveBestTrans ? &bestTrans : nullptr);
 			if (!chA.ok)
 			{
 				rec.reason = Reason::Degenerate;

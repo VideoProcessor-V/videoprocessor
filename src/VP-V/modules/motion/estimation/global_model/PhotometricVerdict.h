@@ -45,20 +45,18 @@ namespace CameraModel
 		const bool attempted = refined.status == RefineStatus::Refined || RefineFellBack(refined.status);
 		if (!attempted)
 			return false;
-		// (a) Brightness-constancy failure on FellBackNoImprovement: residual strictly worsened above both the
-		// 3-sigma quantization floor and the noise-relative Huber knee cost, OR failed to improve while remaining
-		// above both the gradient-derived brightness-constancy floor and the noise-relative Huber knee cost.
+		// (a) Brightness-constancy failure on FellBackNoImprovement: residual strictly worsened above the
+		// 3-sigma quantization floor, OR failed to improve while remaining above both the gradient-derived
+		// brightness-constancy floor and the noise-relative Huber knee cost.
 		if (refined.status == RefineStatus::FellBackNoImprovement)
 		{
-			// M1 / D3 #6: both "worsened" and "elevated" are noise-relative. An accurate vectorModel on grainy
-			// footage can see tiny noise wobble (residualAfter slightly > residualBefore) while still sitting well
-			// below the Huber knee cost at the refine's own robust sigma; gating on kPhotometricKneeCostPerSigma2 * sigma2
-			// prevents false demotion to Reason::Ambiguous while still flagging genuine brightness-constancy failure.
+			// M1: the elevated branch is noise-relative (gated on kPhotometricKneeCostPerSigma2 * sigma^2) so
+			// noise-level grainy residuals are not demoted, while strictly worsening residuals above the
+			// 3-sigma quantization floor always reject regardless of sigma.
 			const double sigma2 = refined.robustSigma * refined.robustSigma;
 			const bool aboveKnee = IsFiniteBits(sigma2) && refined.residualAfter > kPhotometricKneeCostPerSigma2 * sigma2;
 			const bool worsened = refined.residualAfter > refined.residualBefore
-				&& refined.residualAfter > kPhotometricQuantFloorCodes2
-				&& aboveKnee;
+				&& refined.residualAfter > kPhotometricQuantFloorCodes2;
 			const bool elevated = refined.residualAfter >= refined.residualBefore
 				&& refined.residualAfter > kPhotometricBrightnessFloorCodes2
 				&& aboveKnee;

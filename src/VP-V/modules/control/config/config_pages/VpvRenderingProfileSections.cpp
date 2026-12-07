@@ -1910,6 +1910,7 @@ namespace Vpv
             detailPulse->setItemText(detailPulse->findData(QStringLiteral("on")), QStringLiteral("On"));
             detailPulse->setItemText(detailPulse->findData(QStringLiteral("off")), QStringLiteral("Off (default)"));
             detailPulse->setToolTip(QStringLiteral(
+                "GPU cost: untimed (not yet measured on the 4K30 laptop ledger; Ctrl+I shows live render time).\n"
                 "On (explicit choice; default is off): a starved stream codes some frames finely and others coarsely, so the fine detail and "
                 "the grain \"breathe\" with the group of pictures. This scales each frame's own fine detail up "
                 "towards the level of its best-coded recent neighbour (never beyond the cap below; a picture with "
@@ -1917,6 +1918,7 @@ namespace Vpv
                 "keeps its own grain. Cuts, fades and motion the player cannot follow restart it. Runs before "
                 "scaling and never changes source-resolution detection. Off: the stage is not run at all. "
                 "(Key: detail_pulse_stabilise.)"));
+            MarkGpuCostForKey(form, detailPulse, "detail_pulse_stabilise");
             auto* detailPulseCap = addText(QStringLiteral("    Detail pulse: strongest lift"), QStringLiteral("detail_pulse_cap"),
                 QStringLiteral("x"));
             detailPulseCap->setValidator(new QDoubleValidator(1.0, 1.5, 2, detailPulseCap));

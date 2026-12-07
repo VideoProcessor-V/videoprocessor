@@ -175,32 +175,18 @@ namespace
 		return true;
 	}
 
-	bool IsKnownProfileKey(const std::string& rawKey, const std::string& value)
+	bool IsRetiredDefaultNormalizedEntry(const std::string& rawKey, const std::string& rawValue)
 	{
 		const std::string key = ConfigFile::NormalizeName(rawKey);
-		if (key.empty() || key == "when" || key == "default" || key == "label" ||
-			key == "shortcut" || key == "description" || key == "order" || key == "priority" ||
-			key == "chroma_upscaler" || key == "dithering")
-		{
-			return true;
-		}
+		const std::string val = ConfigFile::NormalizeName(rawValue);
 		if (RetiredSettings::FindKey(key) != nullptr || RetiredSettings::FindVpvKey(key) != nullptr)
 			return true;
-		using Verdict = RendererProfileConfig::ProfileSchemaHooks::Verdict;
-		for (const char* group : { "input", "motion", "scaling", "viewport", "queue", "base" })
-		{
-			if (RendererProfileConfig::ProfileSchemaHooks::Validate(group, key, value) != Verdict::NotMine)
-				return true;
-		}
-		if (RendererProfileConfig::ValidateBaseSetting(key, value))
+		if (key == "interpolation_grain" && (val == "blend" || val == "preserve"))
 			return true;
-		std::string ignored;
-		for (const char* group : { "input", "scaling", "motion", "display", "output", "viewport",
-			"subtitles", "zoom", "color", "input_processing" })
-		{
-			if (RendererProfileConfig::ValidateProfileSetting(group, key, value, ignored))
-				return true;
-		}
+		if (key == "dither_vectors" && (val == "own" || val == "auto"))
+			return true;
+		if (key == "dither_need" && val == "off")
+			return true;
 		return false;
 	}
 
@@ -272,14 +258,14 @@ namespace VpvRendererSettings
 		if (const auto* values = config.GetSectionValues(rule.section))
 		{
 			LogRetiredSettings(rule.section, *values);
-			std::string unknownEntries;
+			std::string fingerprintEntries;
 			for (const auto& value : *values)
 			{
-				if (!IsKnownProfileKey(value.first, value.second))
-					unknownEntries += value.first + "=" + value.second + ";";
+				if (!IsRetiredDefaultNormalizedEntry(value.first, value.second))
+					fingerprintEntries += value.first + "=" + value.second + ";";
 			}
-			if (!unknownEntries.empty())
-				settings.profileValues += rule.section + "{" + unknownEntries + "}";
+			if (!fingerprintEntries.empty())
+				settings.profileValues += rule.section + "{" + fingerprintEntries + "}";
 		}
 		// Hunk B2 (tryChoice) and the readChoice helper copied from the host (identical log text)
 		auto readChoice = [&config, &rule](const char* key, std::string& target,
@@ -976,6 +962,7 @@ namespace VpvRendererSettings
 				settings.interpolationFallback = InterpolationPolicy::ParseFallback(raw);
 			else
 				{
+					// VPV-FALLBACK config.invalid_choice (reported visibly via InvalidChoice::Report immediately below)
 					DebugLog::Log("profile '%s': invalid interpolation_fallback '%s'; keeping %s",
 						rule.section.c_str(), raw.c_str(), InterpolationPolicy::Name(settings.interpolationFallback));
 					InvalidChoice::Report(rule.section, "interpolation_fallback", raw,

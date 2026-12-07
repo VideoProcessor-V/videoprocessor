@@ -847,10 +847,10 @@ vec4 dv_hook_ictcp(vec4 color)
 vec4 hook()
 {
     vec4 color = HOOKED_texOff(0);
-    bool dv_base_neutral = dv_slope == 1.0 && dv_offset == 0.0 && dv_power == 1.0
-        && dv_chroma_weight == 0.0 && dv_sat_gain == 1.0;
     bool dv_l8_neutral = dv_ext < 0.5 || (dv_mid_contrast == 0.0 && dv_clip_trim == 0.0
         && dv_rotate < 0.5 && dv_sat_neutral());
+    bool dv_base_neutral = dv_slope == 1.0 && dv_offset == 0.0 && dv_power == 1.0
+        && dv_sat_gain == 1.0 && (dv_chroma_weight == 0.0 || (dv_tm_active < 0.5 && dv_l8_neutral));
     if (dv_base_neutral && dv_l8_neutral)
         return color;
     if (dv_space > 0.5)

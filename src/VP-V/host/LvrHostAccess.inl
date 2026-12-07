@@ -659,6 +659,7 @@ OutputDepthPolicy::OutputDepthDecision VpvHostAccess::ImplState::ResolveAndApply
 		 primaryTarget.planes[0].texture->params.format &&
 		 primaryTarget.planes[0].texture->params.format->type == PL_FMT_FLOAT) ||
 		primaryTarget.repr.bits.sample_depth >= OutputDepthPolicy::kMinFloatSurfaceBits ||
+		// PRECISION-OK T-B1-OUTDEPTH: read-only DXGI swapchain format query for HDMI output-depth auto-match (scRGB 16F)
 		negotiatedSwapchainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
 	const OutputDepthPolicy::OutputDepthDecision decision = OutputDepthPolicy::Resolve(
 		mode, linkResult, primaryTarget.repr.bits.sample_depth, isFloatSurface);
@@ -1252,6 +1253,7 @@ namespace VpvLvrHelpers
 		int width, int height, pl_frame& image)
 	{
 		const size_t yStride = static_cast<size_t>(width) * 2;
+		// PRECISION-OK 119#60: raw byte pointer to 16-bit UNORM plane (pixel_stride=2, component_size[0]=16)
 		const uint8_t* const yPtr = s.rgbCpuPixels.data();
 		struct pl_plane_data yData{};
 		yData.type = PL_FMT_UNORM;

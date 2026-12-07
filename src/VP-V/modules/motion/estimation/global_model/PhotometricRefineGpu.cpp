@@ -54,6 +54,8 @@ namespace CameraModel
 		{
 			return std::sqrt(15.0 / 128.0);
 		}
+		constexpr double kBinomialWhiteNoiseInvSd = 8.0 / 3.0;
+		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
 		struct CB
 		{
@@ -769,9 +771,6 @@ namespace CameraModel
 		cb.padD = 0.0;
 		CB cbFilt = cb;
 		cbFilt.onlyIfFilt = 1u;
-		CB cbRawVer = cb;
-		cbRawVer.onlyIfFilt = 1u;
-		cbRawVer.rawVerify = 1u;
 
 		im.stateInit.assign(kStateSlots * 2, 0u);
 		for (int q = 0; q < 9; ++q)
@@ -786,7 +785,6 @@ namespace CameraModel
 		ID3D11DeviceContext* ctx = context;
 		ctx->UpdateSubresource(im.cb.Get(), 0, nullptr, &cb, 0, 0);
 		ctx->UpdateSubresource(im.cbFilt.Get(), 0, nullptr, &cbFilt, 0, 0);
-		ctx->UpdateSubresource(im.cbRawVer.Get(), 0, nullptr, &cbRawVer, 0, 0);
 		ctx->UpdateSubresource(im.state.buf.Get(), 0, nullptr, im.stateInit.data(), 0, 0);
 		D3D11_BOX box = {};
 		box.bottom = 1;
@@ -810,7 +808,6 @@ namespace CameraModel
 		}
 		ID3D11Buffer* cbsBase[1] = { im.cb.Get() };
 		ID3D11Buffer* cbsFilt[1] = { im.cbFilt.Get() };
-		ID3D11Buffer* cbsRawVer[1] = { im.cbRawVer.Get() };
 		ID3D11ShaderResourceView* srvsRaw[8] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
 			nullptr, nullptr };
 		ID3D11ShaderResourceView* srvsFilt[8] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
@@ -840,7 +837,7 @@ namespace CameraModel
 		run(kResid, (target + 63u) / 64u, 1);
 		run(kMedian, 1, 1);
 
-		// Physics-derived noise-activation gate: set S_FILT only if unblurred robustSigma > 2 * minGradientCodes.
+		// Physics-derived noise-activation gate: set S_FILT when 2D gradient noise RMS > minGradientCodes (robustSigma > sqrt(2) * minGradientCodes).
 		run(kGate, 1, 1);
 
 		// Filtered setup stage (no-ops immediately when S_FILT == 0): CSPre writes filtA/filtB, then re-selects
@@ -875,12 +872,8 @@ namespace CameraModel
 			run(kMedian, 1, 1);
 		}
 
-		// Calibrate final robustSigma, residualBefore, residualAfter on UNBLURRED planes when S_FILT == 1.
-		ctx->CSSetConstantBuffers(0, 1, cbsRawVer);
-		run(kRawVerify, (target + 63u) / 64u, 1);
-		run(kMedian, 1, 1);
-
-		ctx->CSSetConstantBuffers(0, 1, cbsBase);
+		// Final Huber verification runs on the active planes (filtered when S_FILT == 1) and rescales by exact 2D binomial
+		// white-noise factors (8/3, 64/9) on readback to match PhotometricRefine.cpp bit-for-bit.
 		run(kVerify, numGroups, 1);
 		run(kFinal, 1, 1);
 		ID3D11UnorderedAccessView* nullUav[8] = {};
@@ -990,9 +983,10 @@ namespace CameraModel
 					p.h[q] = LoadD(&st[(kP + q) * 2]);
 				const double gain = LoadD(&st[kGain * 2]);
 				const double offset = LoadD(&st[kOffset * 2]);
+				const bool filtered = st[kFilt * 2] != 0u;
 				res.iterations = static_cast<int>(st[kPass * 2 + 1]);
 				res.lastStepPx = LoadD(&st[kLast * 2]);
-				res.robustSigma = LoadD(&st[kSigma * 2]);
+				res.robustSigma = LoadD(&st[kSigma * 2]) * (filtered ? kBinomialWhiteNoiseInvSd : 1.0);
 				if (degenerate || IsDegenerate(p, pic) || !IsFiniteBits(gain) || !IsFiniteBits(offset))
 					res.status = RefineStatus::FellBackDegenerate;
 				else
@@ -1005,8 +999,9 @@ namespace CameraModel
 						res.status = RefineStatus::FellBackDegenerate;
 					else
 					{
-						res.residualBefore = before / both;
-						res.residualAfter = after / both;
+						const double varScale = filtered ? kBinomialWhiteNoiseInvVar : 1.0;
+						res.residualBefore = (before / both) * varScale;
+						res.residualAfter = (after / both) * varScale;
 						if (o.fadeTerms && !(gain >= o.minGain && gain <= o.maxGain))
 							res.status = RefineStatus::FellBackPhotometric;
 						else if (res.correctionPx > o.maxCorrectionLumaPx * im.s)

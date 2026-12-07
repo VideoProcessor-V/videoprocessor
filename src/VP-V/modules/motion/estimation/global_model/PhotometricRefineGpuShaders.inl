@@ -611,12 +611,12 @@ void CSMedian(uint gi : SV_GroupIndex)
 }
 
 // 7b. Physics-derived noise-activation gate (R3-GRAIN): engage 3x3 binomial pre-filter ONLY when
-// unblurred robustSigma > 2 * minGradientCodes (gradient noise SD sigma_g > minGradientCodes).
+// 2D central-difference gradient noise RMS = robustSigma / sqrt(2) > minGradientCodes.
 [numthreads(1, 1, 1)]
 void CSGate()
 {
 	if (uState[S_STOP].x != 0) return;
-	if (gMinGrad > 0.0L && GetD(S_SIGMA) > 2.0L * gMinGrad)
+	if (gMinGrad > 0.0L && GetD(S_SIGMA) > 1.4142135623730950488L * gMinGrad)
 	{
 		uState[S_FILT] = uint2(1u, 1u);
 		uState[S_STOP] = uint2(0u, 0u);

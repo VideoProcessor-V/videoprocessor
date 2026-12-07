@@ -181,8 +181,8 @@ namespace MotionAhead
 	// the 60 Hz reference; the "rate assumed" fallback entry) until a measured period clears it.
 	constexpr double kSustainReferencePeriodMs = 1000.0 / 60.0;
 	constexpr unsigned kProducerSkipReferenceFrames = 48;   // 0.8 s at 60 Hz: submitted with no pair made
-	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // 0.4 s at 60 Hz: global-pair hits / misses in a row
-	constexpr unsigned kLeadCapReferenceFrames = 24;        // 0.4 s at 60 Hz: the lead cap binds / frees in a row
+	constexpr unsigned kGlobalPairRunReferenceFrames = 24;  // GENERAL-REF: 0.4 s at 60 Hz reference, scaled by measured periodMs in SustainFramesFor
+	constexpr unsigned kLeadCapReferenceFrames = 24;        // GENERAL-REF: 0.4 s at 60 Hz reference, scaled by measured periodMs in SustainFramesFor
 	constexpr const char* kSustainFallbackSite = "motion sustain thresholds";
 	inline GeneralRate::FallbackNotice& SustainFallbackNotice()
 	{

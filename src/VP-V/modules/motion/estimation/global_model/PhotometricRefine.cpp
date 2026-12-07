@@ -73,21 +73,25 @@ namespace CameraModel
 		// Activation derivation (Rule 1 — zero invented constants):
 		//   * For per-frame independent noise SD sigma_f, frame-difference noise has SD robustSigma = sqrt(2) * sigma_f,
 		//     while the central-difference gradient (I[x+1] - I[x-1]) / 2 has noise SD sigma_g = sigma_f / sqrt(2) = robustSigma / 2.
-		//   * When robustSigma <= 2 * minGradientCodes (sigma_g <= minGradientCodes, SNR >= 1), R3 runs on the UNBLURRED
-		//     frames with zero blur.
-		//   * Only when heavy grain pushes robustSigma > 2 * minGradientCodes (sigma_g > minGradientCodes), the 3x3 binomial
-		//     pre-filter is engaged on the refinement pass, scaling minGradientCodes by its exact 2D central-difference white-noise
-		//     attenuation factor:
+		//   * When robustSigma <= sqrt(2) * minGradientCodes (2D gradient noise RMS <= minGradientCodes, SNR >= 1), R3 runs
+		//     on the UNBLURRED frames with zero blur.
+		//   * Only when heavy grain pushes robustSigma > sqrt(2) * minGradientCodes, the 3x3 binomial pre-filter is engaged
+		//     on the refinement pass, scaling minGradientCodes by its exact 2D central-difference white-noise attenuation factor:
 		//       ([1, 2, 1]/4 * [1, 0, -1]) = [1, 2, 0, -2, -1]/4 -> sum of squares = 10/16 = 5/8 (vs 2 unblurred -> ratio 5/16)
 		//       orthogonal [1, 2, 1]/4                           -> sum of squares = 6/16  = 3/8 (vs 1 unblurred -> ratio 3/8)
 		//       2D variance ratio = (5/16) * (3/8) = 15/128      -> SD attenuation = sqrt(15 / 128).
-		//   * Final robustSigma, residualBefore, and residualAfter are always evaluated on the UNBLURRED frames so
-		//     PhotometricVerdict remains calibrated on true brightness-constancy residuals.
-		// The GPU twin is CSPre / CSGate / CSRawVerify (PhotometricRefineGpu.cpp / PhotometricRefineGpuShaders.inl).
+		//   * Final Huber verification stays on the filtered planes that Gauss-Newton minimized (avoiding unblurred fractional
+		//     Catmull-Rom grain-variance attenuation bias against true integer shifts), then rescales robustSigma by the exact
+		//     reciprocal 2D white-noise L2 norm (8/3 = 1 / ((6/16) = 3/8)) and residualBefore/residualAfter by (8/3)^2 = 64/9
+		//     so both PhotometricVerdict and callers remain calibrated to pixel-domain brightness-constancy units while preserving
+		//     exact Huber-knee scale invariance (residualAfter / robustSigma^2).
+		// The GPU twin is CSPre / CSGate (PhotometricRefineGpu.cpp / PhotometricRefineGpuShaders.inl).
 		inline double BinomialGradientAttenuation()
 		{
 			return std::sqrt(15.0 / 128.0);
 		}
+		constexpr double kBinomialWhiteNoiseInvSd = 8.0 / 3.0;
+		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
 		template <typename Pix>
 		void BinomialFilter16(const Plane<Pix>& in, std::vector<float>& out)
@@ -462,9 +466,9 @@ namespace CameraModel
 				return;
 			}
 
-			// Physics-derived noise-activation gate (Rule 1): engage the 3x3 binomial pre-filter ONLY when heavy grain
-			// pushes gradient noise SD sigma_g = robustSigma / 2 above minGradientCodes (robustSigma > 2 * minGradientCodes).
-			const bool useFilter = o.minGradientCodes > 0.0 && sigma > 2.0 * o.minGradientCodes;
+			// Physics-derived noise-activation gate (Rule 1): engage the 3x3 binomial pre-filter when grain pushes
+			// 2D central-difference gradient noise RMS (robustSigma / sqrt(2)) above minGradientCodes.
+			const bool useFilter = o.minGradientCodes > 0.0 && sigma > std::sqrt(2.0) * o.minGradientCodes;
 			Params p = model;
 			double gain = 1.0, offset = 0.0;
 			int iterations = 0;
@@ -503,52 +507,11 @@ namespace CameraModel
 				}
 				degenerate = !RunGaussNewton(self, FB, s, pic, model, p, gain, offset, sigmaFilt, iterations, lastStep);
 				sigma = sigmaFilt;
-				// Calibrate final robustSigma, residualBefore, and residualAfter on the UNBLURRED frames over the
-				// selected structural-edge pixels so PhotometricVerdict stays calibrated on true pixel residuals.
-				if (!degenerate)
-				{
-					const bool bicubic = o.interp == RefineInterp::Bicubic;
-					const std::vector<int>& IX = self.m_ix;
-					const std::vector<int>& IY = self.m_iy;
-					const std::vector<double>& X = self.m_x;
-					const std::vector<double>& Y = self.m_y;
-					std::vector<double>& R0 = self.m_r0;
-					std::vector<double>& R = self.m_r;
-					std::vector<uint8_t>& OK0 = self.m_ok0;
-					std::vector<uint8_t>& OK = self.m_ok;
-					std::vector<double>& ABS = self.m_abs;
-					const size_t n = X.size();
-					R0.resize(n); R.resize(n); OK0.resize(n); OK.resize(n);
-					ABS.clear();
-					for (size_t k = 0; k < n; ++k)
-					{
-						const double tRaw = A.At(IX[k], IY[k]);
-						double qx0 = 0, qy0 = 0, iv0 = 0;
-						Apply(model, X[k], Y[k], &qx0, &qy0);
-						const double u0 = (qx0 + cx) / s - 0.5, v0 = (qy0 + cy) / s - 0.5;
-						const bool ok0 = bicubic ? SampleBicubic(B, u0, v0, &iv0) : SampleBilinear(B, u0, v0, &iv0);
-						OK0[k] = ok0 ? 1 : 0;
-						R0[k] = ok0 ? tRaw - iv0 : 0.0;
-
-						double qx = 0, qy = 0, iv = 0;
-						Apply(p, X[k], Y[k], &qx, &qy);
-						const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
-						const bool ok = bicubic ? SampleBicubic(B, u, v, &iv) : SampleBilinear(B, u, v, &iv);
-						OK[k] = ok ? 1 : 0;
-						R[k] = ok ? gain * tRaw + offset - iv : 0.0;
-						if (ok)
-							ABS.push_back(std::fabs(R[k]));
-					}
-					if (static_cast<int>(ABS.size()) < std::max(1, o.minPixels))
-						degenerate = true;
-					else
-						sigma = std::max(o.minScaleCodes, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
-				}
 			}
 
 			res.iterations = iterations;
 			res.lastStepPx = lastStep;
-			res.robustSigma = sigma;
+			res.robustSigma = useFilter ? (sigma * kBinomialWhiteNoiseInvSd) : sigma;
 			if (degenerate || IsDegenerate(p, pic) || !IsFiniteBits(gain) || !IsFiniteBits(offset))
 			{
 				res.status = RefineStatus::FellBackDegenerate;
@@ -578,8 +541,9 @@ namespace CameraModel
 				res.status = RefineStatus::FellBackDegenerate;
 				return;
 			}
-			res.residualBefore = before / static_cast<double>(both);
-			res.residualAfter = after / static_cast<double>(both);
+			const double varScale = useFilter ? kBinomialWhiteNoiseInvVar : 1.0;
+			res.residualBefore = (before / static_cast<double>(both)) * varScale;
+			res.residualAfter = (after / static_cast<double>(both)) * varScale;
 			if (o.fadeTerms && !(gain >= o.minGain && gain <= o.maxGain))
 				res.status = RefineStatus::FellBackPhotometric;
 			else if (res.correctionPx > o.maxCorrectionLumaPx * s)

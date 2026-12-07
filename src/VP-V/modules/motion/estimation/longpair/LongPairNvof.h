@@ -19,8 +19,8 @@ namespace VpLongPair
 	// session's 4x4 grid (S10.5, x then y, ceil(w/4) x ceil(h/4) cells; null = no hint for this pair).
 	struct NvofJob
 	{
-		const uint8_t* lumaA = nullptr;
-		const uint8_t* lumaB = nullptr;
+		const uint8_t* lumaA = nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
+		const uint8_t* lumaB = nullptr; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		int w = 0, h = 0;
 		const std::vector<int16_t>* hint = nullptr;
 	};

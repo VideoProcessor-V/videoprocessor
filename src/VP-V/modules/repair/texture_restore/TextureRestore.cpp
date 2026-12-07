@@ -1145,6 +1145,8 @@ if (p.x < sz.x && p.y < sz.y) {
 	Module::~Module()
 	{
 		// Textures belong to the gpu (Release); only the bookkeeping is freed here.
+		if (rateNotice.InFallback())
+			GeneralRate::NoteFallback(rateNotice, true, "texture_restore", kReferenceHz);
 		delete impl;
 	}
 
@@ -1183,6 +1185,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				&impl->lowRepeat, &impl->fOut, &impl->fTmp, &impl->fLow })
 				if (*t) pl_tex_destroy(gpu, t);
 		}
+		if (rateNotice.InFallback())
+			GeneralRate::NoteFallback(rateNotice, true, "texture_restore", kReferenceHz);
 		delete impl;
 		impl = nullptr;
 	}

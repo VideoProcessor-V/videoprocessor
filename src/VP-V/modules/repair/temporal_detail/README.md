@@ -1,6 +1,6 @@
-# TemporalDetail (`repair.temporal_detail`, DRAFT)
+# TemporalDetail (`repair.temporal_detail`, PLACEHOLDER)
 
-Unit **repair** | replaces `repair.texture_restore` (order 90) | status **draft**: CPU model + GPU passes (WARP-matched), no call sites | hook: prepass
+Unit **repair** | order 75 (replaces `repair.texture_restore`, order 90) | status **placeholder**: CPU model + GPU passes (WARP-matched), read path wired in shadow (FP4), picture pass not connected | hook: prepass
 
 ## Design goal, philosophy and decisions
 - Goal: temporal detail from the engine's shared motion and trust, never a private estimate of either.

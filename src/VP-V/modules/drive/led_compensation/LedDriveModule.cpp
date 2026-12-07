@@ -1422,7 +1422,11 @@ namespace LedDrive
 				}
 			}
 			if (contrastCommand < 0)
-				pairing.SetCeiling(-1);
+			{
+				// Emerging from black (<= 50): lift ceiling so CNTR may rise to meet the bright scene.
+				// Already dimmed above 50 (early dim ramp): retain current CNTR as ceiling so a bright cut never raises it.
+				pairing.SetCeiling(pairing.Contrast() > 50 ? pairing.Contrast() : -1);
+			}
 			if (led.shapedRecovery)
 			{
 				pendingRecovery = true;
@@ -1472,7 +1476,10 @@ namespace LedDrive
 				const int cutLevel = led.cutCntrDump
 					? CutLevelLocked()
 					: (std::max)(CutLevelLocked(), pairing.Contrast());
-				limit = limit >= 50 ? (std::min)(limit, cutLevel) : cutLevel;
+				const int brightLimit = pairing.Contrast() > 50
+					? (std::min)(cutLevel, pairing.Contrast())
+					: cutLevel;
+				limit = limit >= 50 ? (std::min)(limit, brightLimit) : brightLimit;
 			}
 			// cut_lead: window (review 2026-10-17): while a led cut is pending
 			// CNTR does not rise (the port is kept for the cut); it may still

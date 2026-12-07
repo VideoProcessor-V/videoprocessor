@@ -1110,6 +1110,7 @@ namespace VpMotion
 			MotionAhead::ClearSustainRateFallback();
 	}
 
+	// PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract (CFA-4 / OD:1176)
 	LongPairResult VectorEngine::SubmitLongPairPlanes(const uint8_t* lumaA, const uint8_t* lumaB, int w, int h,
 		const VpLongPair::HintField* hint, uint64_t& ticket)
 	{

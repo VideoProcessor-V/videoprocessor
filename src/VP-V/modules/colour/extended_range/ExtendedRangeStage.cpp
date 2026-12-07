@@ -268,6 +268,7 @@ namespace ExtendedRangeStage
 			if (hooks.Owns(disabled[i]))
 			{
 				hookFailed = true;
+				// VPV-FALLBACK colour.btb_wtw_clipped (published via Stage::Fallback -> FallbackCatalog::BtbWtw HookFailed)
 				DebugLog::Log("Extended range (BTB/WTW): WARNING libplacebo disabled its hook; off until the hooks are rebuilt (today's path)");
 			}
 	}

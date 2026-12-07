@@ -1861,6 +1861,8 @@ for (int q = 0; q < 4; q++) {
 
 	Module::~Module()
 	{
+		if (rateNotice.InFallback())
+			GeneralRate::NoteFallback(rateNotice, true, "detail_pulse", kReferenceHz);
 		delete impl;
 	}
 
@@ -1917,6 +1919,8 @@ for (int q = 0; q < 4; q++) {
 				*tex = nullptr;
 			}
 		}
+		if (rateNotice.InFallback())
+			GeneralRate::NoteFallback(rateNotice, true, "detail_pulse", kReferenceHz);
 		delete impl;
 		impl = nullptr;
 	}
