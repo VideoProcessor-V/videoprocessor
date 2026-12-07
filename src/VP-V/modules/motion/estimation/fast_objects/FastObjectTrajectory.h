@@ -264,6 +264,10 @@ namespace FastObjects
 			bool templateVerified = false;
 			bool nvofSupported = false;
 			bool polarityFlipped = false;
+			bool lensCorroborated = false;
+			double lensVarPx2 = 0.0;
+			double lensAxisX = 1.0;
+			double lensAxisY = 0.0;
 			bool valid = false;
 		};
 
@@ -274,6 +278,7 @@ namespace FastObjects
 			bool confirmed = false;
 			bool priorMatched = false;
 			bool polarityFlipSurvived = false;
+			bool polarityFlipStitched = false;
 			bool templateVerified = false;
 			TrajectoryType lastType = TrajectoryType::Unknown;
 			double lastNis = 0.0;

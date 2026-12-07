@@ -20,10 +20,13 @@ namespace FastObjects
 		constexpr uint8_t kSampleNearLargeObj = 1u << 4;
 		constexpr uint8_t kSampleP8Split = 1u << 5;
 		constexpr uint8_t kSampleLargeObjBorder = 1u << 6;
+		constexpr uint8_t kSampleQuadEligible = 1u << 7;
 
 		constexpr uint8_t kCellActive = 1u << 0;
 		constexpr uint8_t kCellStreakTrigger = 1u << 1;
 		constexpr uint8_t kCellGuardOk = 1u << 2;
+		constexpr uint8_t kCellQuadTrigger = 1u << 3;
+		constexpr uint8_t kCellFullStreakTrigger = 1u << 4;
 
 		inline double BilinearSafe(const float* img, int w, int h, double sx, double sy)
 		{
@@ -145,6 +148,17 @@ namespace FastObjects
 			const double gx = ((a02 - a00) + 2.0 * (a12 - a10) + (a22 - a20)) * 0.125;
 			const double gy = ((a20 - a00) + 2.0 * (a21 - a01) + (a22 - a02)) * 0.125;
 			return std::sqrt(gx * gx + gy * gy);
+		}
+
+		// Evaluates fade-normalized 3x3 Sobel gradient magnitude at a warped reference coordinate (sx, sy).
+		inline double SobelGradAt(const float* img, int w, int h, double sx, double sy, bool fade, double fadeGain)
+		{
+			const int ix = std::min(std::max(static_cast<int>(std::floor(sx + 0.5)), 0), w - 1);
+			const int iy = std::min(std::max(static_cast<int>(std::floor(sy + 0.5)), 0), h - 1);
+			double g = SobelGradMag(img, w, h, ix, iy);
+			if (fade && std::fabs(fadeGain) > 1e-6)
+				g /= std::fabs(fadeGain);
+			return g;
 		}
 
 		// P_SKIP-immune MAD sigma estimator in-place on scratch vector (1:1 parity with GPU CSComputeMadAndClear).
@@ -361,10 +375,13 @@ namespace FastObjects
 		zMapY.reserve(n);
 		sigmaDiffY.reserve(n);
 		bilinErrY.reserve(n);
+		refGradY.reserve(n);
 		signedResCb.reserve(n);
 		signedResCr.reserve(n);
 		bilinErrCb.reserve(n);
 		bilinErrCr.reserve(n);
+		refGradCb.reserve(n);
+		refGradCr.reserve(n);
 		chi2Map.reserve(n);
 		bgLuma.reserve(n);
 		sampleMask.reserve(n);
@@ -1096,12 +1113,22 @@ namespace FastObjects
 
 		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, cfg.enableP8NvofSplit, ws);
 
+		// Camera registration uncertainty converted to input-sample gradient units: sigma_H_src / sourceScale.
+		const double sigmaHInSamples = std::fmax(0.0, rIn.camSigmaPx) / scale;
+		const double sigmaHInChromaSamples = subsampledChroma
+			? (std::fmax(0.0, rIn.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
+			: sigmaHInSamples;
+		const bool needRefGradY = (sigmaHInSamples > 0.0 && in.edgeMagMap == nullptr);
+		const bool needRefGradChroma = (hasChroma && sigmaHInChromaSamples > 0.0);
+
 		ws.gpuSparseClean = false;
 		ws.diffMinus.assign(n, 0.0f);
 		ws.signedResY.assign(n, 0.0f);
 		ws.zMapY.assign(n, 0.0f);
 		ws.sigmaDiffY.assign(n, 0.0f);
 		ws.bilinErrY.assign(n, 0.0f);
+		if (needRefGradY)
+			ws.refGradY.assign(n, 0.0f);
 		ws.bgLuma.assign(n, 0.0f);
 		ws.sampleMask.assign(n, 0);
 		if (hasChroma)
@@ -1110,6 +1137,11 @@ namespace FastObjects
 			ws.signedResCr.assign(n, 0.0f);
 			ws.bilinErrCb.assign(n, 0.0f);
 			ws.bilinErrCr.assign(n, 0.0f);
+			if (needRefGradChroma)
+			{
+				ws.refGradCb.assign(n, 0.0f);
+				ws.refGradCr.assign(n, 0.0f);
+			}
 			ws.chi2Map.assign(n, 0.0f);
 		}
 
@@ -1200,6 +1232,17 @@ namespace FastObjects
 				ws.diffMinus[idx] = static_cast<float>(dm);
 				ws.signedResY[idx] = static_cast<float>(rY);
 				ws.bilinErrY[idx] = static_cast<float>(std::fmin(bPrevY, bNextY));
+				if (needRefGradY)
+				{
+					// Taylor bound on SamePolarityResidual(I_cur - I_prev(H_prev), I_cur - I_next(H_next)):
+					// registration error <= sigma_H * min(|grad I_prev(H_prev)|, |grad I_next(H_next)|).
+					// Static panning edges exist in both prev & next (full rejection); moving balls incur zero self-suppression.
+					const double gPrevY = SobelGradAt(in.lumaPrev, w, h, hPrevX, hPrevY, in.fadePrev, in.fadeGainPrev);
+					const double gMinY = (gPrevY > 0.0)
+						? std::fmin(gPrevY, SobelGradAt(in.lumaNext, w, h, hNextX, hNextY, in.fadeNext, in.fadeGainNext))
+						: 0.0;
+					ws.refGradY[idx] = static_cast<float>(gMinY);
+				}
 				ws.bgLuma[idx] = static_cast<float>(0.5 * (prevY + nextY));
 				ws.sampleMask[idx] = static_cast<uint8_t>(sflags | kSampleValid);
 
@@ -1256,6 +1299,20 @@ namespace FastObjects
 						const double bPrevCr = BilinearCurvatureBound(in.crPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
 						const double bNextCr = BilinearCurvatureBound(in.crNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext);
 						ws.bilinErrCr[idx] = static_cast<float>(std::fmin(bPrevCr, bNextCr));
+						if (needRefGradChroma)
+						{
+							const double gPrevCb = SobelGradAt(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+							const double gMinCb = (gPrevCb > 0.0)
+								? std::fmin(gPrevCb, SobelGradAt(in.cbNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext))
+								: 0.0;
+							ws.refGradCb[idx] = static_cast<float>(gMinCb);
+
+							const double gPrevCr = SobelGradAt(in.crPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+							const double gMinCr = (gPrevCr > 0.0)
+								? std::fmin(gPrevCr, SobelGradAt(in.crNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext))
+								: 0.0;
+							ws.refGradCr[idx] = static_cast<float>(gMinCr);
+						}
 
 						if (needMadChroma && isCameraBlock && ((hx & 1) == 0) && ((hy & 1) == 0))
 						{
@@ -1308,15 +1365,17 @@ namespace FastObjects
 		const double growSigma = cfg.growSigma;
 		// Exact uniform per-sample floor for a streak triggering the 4x4 matched filter: k_seed / 4 = 1.0 sigma.
 		const double streakSampleSigma = seedSigma / static_cast<double>(kCellSizeHalfPx);
+		// Exact Bonferroni-calibrated 2x2 sub-quad threshold (M = 4 disjoint quads per 4x4 cell) and uniform per-sample floor k_quad / 2.
+		const double quadSeedSigma = BonferroniSigmaForTrials(seedSigma, kSubQuadCount);
+		const double quadSampleSigma = quadSeedSigma / static_cast<double>(kSubQuadSizeHalfPx);
 		const double seedChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(seedSigma) : 0.0;
 		const double growChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(growSigma) : 0.0;
 		const double streakChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(streakSampleSigma) : 0.0;
+		const double quadSeedChi2Dof3 = hasChroma
+			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kSubQuadCount))
+			: 0.0;
+		const double quadSampleChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(quadSampleSigma) : 0.0;
 
-		// Camera registration uncertainty converted to input-sample gradient units: sigma_H_src / sourceScale.
-		const double sigmaHInSamples = std::fmax(0.0, rIn.camSigmaPx) / scale;
-		const double sigmaHInChromaSamples = subsampledChroma
-			? (std::fmax(0.0, rIn.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
-			: sigmaHInSamples;
 		const bool hasGrainGrid = (in.grainVarMap != nullptr && in.grainGridW > 0 && in.grainGridH > 0 && in.grainBlockSrcPx > 0.0);
 		const double invGrainBlock = hasGrainGrid ? (1.0 / in.grainBlockSrcPx) : 0.0;
 
@@ -1326,7 +1385,7 @@ namespace FastObjects
 		ws.activeCellIndices.clear();
 		uint32_t totalActiveCells = 0;
 
-		// Pass 1b: local noise/gradient normalization + 4x4 cell Neyman-Pearson matched-filter reduction.
+		// Pass 1b: local noise/gradient normalization + 4x4 cell & 2x2 sub-quad Neyman-Pearson matched-filter reduction.
 		for (int cy = 0; cy < cellH; ++cy)
 		{
 			const int y0 = cy * kCellSizeHalfPx;
@@ -1341,6 +1400,10 @@ namespace FastObjects
 				double sumSignedZCb = 0.0;
 				double sumSignedZCr = 0.0;
 				double maxChi2 = 0.0;
+				double quadSumZ[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
+				double quadSumZCb[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
+				double quadSumZCr[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
+				uint16_t quadAct[kSubQuadCount] = { 0, 0, 0, 0 };
 				uint16_t activeCnt = 0;
 				uint16_t growCnt = 0;
 
@@ -1348,12 +1411,14 @@ namespace FastObjects
 				{
 					const double sy = (static_cast<double>(hy) + 0.5) * scale;
 					const int gby = hasGrainGrid ? std::min(std::max(static_cast<int>(std::floor(sy * invGrainBlock)), 0), in.grainGridH - 1) : 0;
+					const int qy = (hy - y0) >> 1;
 
 					for (int hx = x0; hx < x1; ++hx)
 					{
 						const size_t idx = static_cast<size_t>(hy) * static_cast<size_t>(w) + static_cast<size_t>(hx);
 						if ((ws.sampleMask[idx] & kSampleValid) == 0)
 							continue;
+						const int qIdx = (qy << 1) | ((hx - x0) >> 1);
 
 						double diffVar = baseDiffVarLuma;
 						if (hasGrainGrid)
@@ -1364,7 +1429,9 @@ namespace FastObjects
 							diffVar = 2.0 * gv + twoSigmaQ2;
 						}
 
-						const double gradY = in.edgeMagMap ? static_cast<double>(in.edgeMagMap[idx]) : SobelGradMag(in.lumaCur, w, h, hx, hy);
+						const double gradY = in.edgeMagMap
+							? static_cast<double>(in.edgeMagMap[idx])
+							: (needRefGradY ? static_cast<double>(ws.refGradY[idx]) : 0.0);
 						const double regTermY = sigmaHInSamples * gradY;
 						const double bilinY = static_cast<double>(ws.bilinErrY[idx]);
 						const double borderVarMul = ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0) ? kLargeObjBorderVarMul : 1.0;
@@ -1377,23 +1444,20 @@ namespace FastObjects
 
 						++activeCnt;
 						sumSignedZ += zY;
+						++quadAct[qIdx];
+						quadSumZ[qIdx] += zY;
 						if (absZY > maxAbsZ)
 							maxAbsZ = absZY;
 
 						bool isSeed = (absZY >= seedSigma);
 						bool isGrow = (absZY >= growSigma);
 						bool isStreakPx = (absZY >= streakSampleSigma);
+						bool isQuadPx = (absZY >= quadSampleSigma);
 
 						if (hasChroma)
 						{
-							const int chx = subsampledChroma
-								? std::min(std::max(static_cast<int>(std::floor(((static_cast<double>(hx) + 0.5) * scale) * invCScaleX)), 0), chromaW - 1)
-								: hx;
-							const int chy = subsampledChroma
-								? std::min(std::max(static_cast<int>(std::floor(sy * invCScaleY)), 0), chromaH - 1)
-								: hy;
-							const double gradCb = (sigmaHInChromaSamples > 0.0) ? SobelGradMag(in.cbCur, chromaW, chromaH, chx, chy) : 0.0;
-							const double gradCr = (sigmaHInChromaSamples > 0.0) ? SobelGradMag(in.crCur, chromaW, chromaH, chx, chy) : 0.0;
+							const double gradCb = needRefGradChroma ? static_cast<double>(ws.refGradCb[idx]) : 0.0;
+							const double gradCr = needRefGradChroma ? static_cast<double>(ws.refGradCr[idx]) : 0.0;
 							const double cVarCb = hasGrainGrid ? diffVar : baseDiffVarCb;
 							const double cVarCr = hasGrainGrid ? diffVar : baseDiffVarCr;
 							const double regCb = sigmaHInChromaSamples * gradCb;
@@ -1408,11 +1472,14 @@ namespace FastObjects
 							ws.chi2Map[idx] = static_cast<float>(chi2);
 							sumSignedZCb += zCb;
 							sumSignedZCr += zCr;
+							quadSumZCb[qIdx] += zCb;
+							quadSumZCr[qIdx] += zCr;
 							if (chi2 > maxChi2)
 								maxChi2 = chi2;
 							if (chi2 >= seedChi2Dof3) isSeed = true;
 							if (chi2 >= growChi2Dof3) isGrow = true;
 							if (chi2 >= streakChi2Dof3) isStreakPx = true;
+							if (chi2 >= quadSampleChi2Dof3) isQuadPx = true;
 						}
 
 						if (isSeed) ws.sampleMask[idx] |= kSampleSeed;
@@ -1422,6 +1489,7 @@ namespace FastObjects
 							++growCnt;
 						}
 						if (isStreakPx) ws.sampleMask[idx] |= kSampleStreakEligible;
+						if (isQuadPx) ws.sampleMask[idx] |= kSampleQuadEligible;
 					}
 				}
 
@@ -1446,7 +1514,29 @@ namespace FastObjects
 						desc.cellChi2 = static_cast<float>(cellChi2);
 					}
 
-					const bool streakTrig = (std::fabs(zCell) >= seedSigma) || (hasChroma && cellChi2 >= seedChi2Dof3);
+					uint8_t quadMask = 0u;
+					for (int q = 0; q < kSubQuadCount; ++q)
+					{
+						if (quadAct[q] > 0u)
+						{
+							const double qInvSqrt = 1.0 / std::sqrt(static_cast<double>(quadAct[q]));
+							const double zQ = quadSumZ[q] * qInvSqrt;
+							desc.quadZ[q] = static_cast<float>(zQ);
+							double qChi2 = zQ * zQ;
+							if (hasChroma)
+							{
+								const double zQCb = quadSumZCb[q] * qInvSqrt;
+								const double zQCr = quadSumZCr[q] * qInvSqrt;
+								qChi2 += zQCb * zQCb + zQCr * zQCr;
+							}
+							if (std::fabs(zQ) >= quadSeedSigma || (hasChroma && qChi2 >= quadSeedChi2Dof3))
+								quadMask |= static_cast<uint8_t>(1u << q);
+						}
+					}
+					desc.quadTrigMask = quadMask;
+					const bool anyQuadTrig = (quadMask != 0u);
+					const bool cellStreakTrig = (std::fabs(zCell) >= seedSigma) || (hasChroma && cellChi2 >= seedChi2Dof3);
+					const bool streakTrig = cellStreakTrig || anyQuadTrig;
 					const bool peakTrig = (maxAbsZ >= seedSigma) || (hasChroma && maxChi2 >= seedChi2Dof3);
 					desc.flags = kCellGuardOk;
 					if (peakTrig || streakTrig)
@@ -1454,6 +1544,13 @@ namespace FastObjects
 						desc.flags |= kCellActive;
 						if (streakTrig)
 							desc.flags |= kCellStreakTrigger;
+						if (anyQuadTrig)
+						{
+							desc.flags |= kCellQuadTrigger;
+							++out.subQuadTriggeredCells;
+						}
+						if (cellStreakTrig)
+							desc.flags |= kCellFullStreakTrigger;
 						++totalActiveCells;
 						if (ws.activeCellIndices.size() <= effectiveCap)
 							ws.activeCellIndices.push_back(static_cast<uint32_t>(cidx));
@@ -1491,17 +1588,30 @@ namespace FastObjects
 			const int y1 = std::min(y0 + kCellSizeHalfPx, h);
 			const int x0 = cx * kCellSizeHalfPx;
 			const int x1 = std::min(x0 + kCellSizeHalfPx, w);
-			const bool isStreakCell = (cell.flags & kCellStreakTrigger) != 0;
+			const bool isFullStreakCell = (cell.flags & kCellFullStreakTrigger) != 0;
 
 			for (int sy = y0; sy < y1; ++sy)
 			{
+				const int sqy = (sy - y0) >> 1;
 				for (int sx = x0; sx < x1; ++sx)
 				{
 					const size_t seedIdx = static_cast<size_t>(sy) * static_cast<size_t>(w) + static_cast<size_t>(sx);
 					if (ws.visited[seedIdx] != 0)
 						continue;
 					const uint8_t sm = ws.sampleMask[seedIdx];
-					const bool canSeed = ((sm & kSampleSeed) != 0) || (isStreakCell && ((sm & kSampleStreakEligible) != 0));
+					bool canSeed = ((sm & kSampleSeed) != 0) || (isFullStreakCell && ((sm & kSampleStreakEligible) != 0));
+					if (!canSeed && ((sm & kSampleQuadEligible) != 0))
+					{
+						const int sq = (sqy << 1) | ((sx - x0) >> 1);
+						if ((cell.quadTrigMask & (1u << sq)) != 0u)
+						{
+							const bool pureLumaQuad =
+								(cell.maxAbsZ < static_cast<float>(seedSigma)) &&
+								(std::fabs(cell.quadZ[sq]) >= static_cast<float>(quadSeedSigma));
+							if (!pureLumaQuad || (ws.zMapY[seedIdx] * cell.quadZ[sq] > 0.0f))
+								canSeed = true;
+						}
+					}
 					if (!canSeed)
 						continue;
 
@@ -1533,22 +1643,34 @@ namespace FastObjects
 
 							const size_t ncidx = static_cast<size_t>(ny / kCellSizeHalfPx) * static_cast<size_t>(cellW) +
 								static_cast<size_t>(nx / kCellSizeHalfPx);
-							const bool nInStreakCell = (ws.cells[ncidx].flags & kCellStreakTrigger) != 0;
+							const CellDescriptor& nc = ws.cells[ncidx];
+							const bool nInFullStreakCell = (nc.flags & kCellFullStreakTrigger) != 0;
 
 							bool accept = ((nm & kSampleGrow) != 0);
-							if (!accept && nInStreakCell && ((nm & kSampleStreakEligible) != 0))
+							if (!accept && nInFullStreakCell && ((nm & kSampleStreakEligible) != 0))
 							{
 								// On pure matched-filter diluted streak cells (no >= seedSigma peak, triggered
 								// solely by coherent luma |zCell| >= seedSigma), require weak 1..3 sigma pixels
 								// to share the streak's coherent luma polarity so opposite-polarity noise cannot
 								// attach, while leaving isoluminant chroma streaks and dual-polarity textured
 								// balls (maxAbsZ >= seedSigma) intact.
-								const CellDescriptor& nc = ws.cells[ncidx];
 								const bool pureLumaStreak =
 									(nc.maxAbsZ < static_cast<float>(seedSigma)) &&
 									(std::fabs(nc.zCell) >= static_cast<float>(seedSigma));
 								if (!pureLumaStreak || (ws.zMapY[nidx] * nc.zCell > 0.0f))
 									accept = true;
+							}
+							if (!accept && ((nm & kSampleQuadEligible) != 0))
+							{
+								const int nq = (((ny & 3) >> 1) << 1) | ((nx & 3) >> 1);
+								if ((nc.quadTrigMask & (1u << nq)) != 0u)
+								{
+									const bool pureLumaQuad =
+										(nc.maxAbsZ < static_cast<float>(seedSigma)) &&
+										(std::fabs(nc.quadZ[nq]) >= static_cast<float>(quadSeedSigma));
+									if (!pureLumaQuad || (ws.zMapY[nidx] * nc.quadZ[nq] > 0.0f))
+										accept = true;
+								}
 							}
 							if (!accept)
 								continue;

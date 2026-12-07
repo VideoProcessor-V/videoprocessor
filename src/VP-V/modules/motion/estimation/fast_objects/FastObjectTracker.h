@@ -225,6 +225,7 @@ namespace FastObjects
 			bool dormantQ4Heartbeat = false;
 			uint32_t p8SplitRecoveries = 0;
 			uint32_t largeBallNvofAccepted = 0;
+			uint32_t subQuadTriggeredCells = 0;
 			uint32_t dormantHotspotSuppressed = 0;
 			SchedulerMode mode = SchedulerMode::Off;
 			bool valid = false;

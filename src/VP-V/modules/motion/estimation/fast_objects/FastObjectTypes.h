@@ -29,6 +29,8 @@ namespace FastObjects
 	// Structural & Capacity Constants (aligned with VP-V shared products)
 	// -------------------------------------------------------------------------
 	constexpr int kCellSizeHalfPx = 4;                         // 4x4 half-luma tile = 8x8 source px
+	constexpr int kSubQuadSizeHalfPx = kCellSizeHalfPx / 2;    // 2x2 disjoint sub-quad inside each 4x4 cell
+	constexpr int kSubQuadCount = (kCellSizeHalfPx / kSubQuadSizeHalfPx) * (kCellSizeHalfPx / kSubQuadSizeHalfPx); // M = 4 disjoint 2x2 sub-quads
 	constexpr uint32_t kMaxActiveCells = 256;                  // Base GPU->CPU compact tier (258 x 16 B = 4,128 B/slot -> 16,784 B total)
 	constexpr uint32_t kMaxActiveCellsCeiling = 2048;          // Area-scaled ceiling (2050 x 16 B = 32,800 B/slot -> 131,472 B expanded)
 	constexpr double kClutterOverflowAreaFrac = 0.02;          // 2% active picture area cap (1/50 elementary ratio: 256@<=540p, 288@720p, ~648@1080p, 2048@4K)
@@ -150,20 +152,20 @@ namespace FastObjects
 		return 2.0 * integral * du;
 	}
 
-	// Exact chi^2(3) threshold whose upper tail matches the bivariate same-sign residual tail P_FA(k; rho = 0.5).
-	inline double Chi2Dof3ThresholdForSigma(double k)
+	// Exact chi^2(3) threshold whose upper tail S_3(x) matches an arbitrary target false-alarm probability targetTail.
+	inline double Chi2Dof3ThresholdForTail(double targetTail)
 	{
-		if (!(k > 0.0))
+		if (!(targetTail > 0.0) || targetTail >= 1.0)
 			return 0.0;
-		const double target = BivariateSameSignTailRhoHalf(k);
-		double x = k * k + 4.0;
-		for (int iter = 0; iter < 16; ++iter)
+		// Asymptotic initial guess from S_3(x) ~ sqrt(2x/pi)*exp(-x/2): x_0 ~ -2*ln(targetTail) + 2.
+		double x = std::fmax(1.0, -2.0 * std::log(targetTail) + 2.0);
+		for (int iter = 0; iter < 20; ++iter)
 		{
 			const double s = Chi2Dof3Survival(x);
 			const double pdf = std::sqrt(x / (2.0 * kPi)) * std::exp(-0.5 * x);
 			if (!(pdf > 1e-300))
 				break;
-			const double dx = (s - target) / pdf;
+			const double dx = (s - targetTail) / pdf;
 			x += dx;
 			if (x < 1e-9)
 				x = 1e-9;
@@ -171,6 +173,72 @@ namespace FastObjects
 				break;
 		}
 		return x;
+	}
+
+	// Exact chi^2(3) threshold whose upper tail matches the bivariate same-sign residual tail P_FA(k; rho = 0.5).
+	inline double Chi2Dof3ThresholdForSigma(double k)
+	{
+		if (!(k > 0.0))
+			return 0.0;
+		return Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(k));
+	}
+
+	// Exact Bonferroni-calibrated threshold k_trial solving:
+	//   BivariateSameSignTailRhoHalf(k_trial) = BivariateSameSignTailRhoHalf(kSeedSigma) / numTrials.
+	// Preserves the exact per-cell false-alarm bound across M disjoint sub-quad matched filters (Rule 1: zero magic numbers).
+	inline double BonferroniSigmaForTrials(double kSeedSigma, int numTrials)
+	{
+		if (!(kSeedSigma > 0.0) || numTrials <= 1)
+			return kSeedSigma;
+		const double baseTail = BivariateSameSignTailRhoHalf(kSeedSigma);
+		const double targetTail = baseTail / static_cast<double>(numTrials);
+		if (!(baseTail > 0.0) || !(targetTail > 0.0))
+			return kSeedSigma;
+		const double logTarget = std::log(targetTail);
+
+		double lo = kSeedSigma;
+		double fLo = std::log(baseTail) - logTarget; // = ln(numTrials) > 0
+		double hi = std::sqrt(kSeedSigma * kSeedSigma + 2.0 * std::log(static_cast<double>(numTrials))) + 1.0;
+		double tHi = BivariateSameSignTailRhoHalf(hi);
+		for (int expand = 0; expand < 16 && tHi > targetTail; ++expand)
+		{
+			lo = hi;
+			fLo = std::log(std::fmax(tHi, 1e-300)) - logTarget;
+			hi *= 2.0;
+			tHi = BivariateSameSignTailRhoHalf(hi);
+		}
+		double fHi = std::log(std::fmax(tHi, 1e-300)) - logTarget; // <= 0
+		if (!(fHi <= 0.0))
+			return hi;
+
+		for (int iter = 0; iter < 32; ++iter)
+		{
+			if ((hi - lo) <= 1e-12 * std::fmax(1.0, lo))
+				break;
+			double mid = 0.5 * (lo + hi);
+			if ((iter % 3) != 2 && (fLo - fHi) > 1e-15)
+			{
+				const double sec = lo + (hi - lo) * (fLo / (fLo - fHi));
+				const double margin = 0.05 * (hi - lo);
+				if (sec > lo + margin && sec < hi - margin)
+					mid = sec;
+			}
+			const double tMid = BivariateSameSignTailRhoHalf(mid);
+			const double fMid = std::log(std::fmax(tMid, 1e-300)) - logTarget;
+			if (std::fabs(fMid) <= 1e-12)
+				return mid;
+			if (fMid > 0.0)
+			{
+				lo = mid;
+				fLo = fMid;
+			}
+			else
+			{
+				hi = mid;
+				fHi = fMid;
+			}
+		}
+		return 0.5 * (lo + hi);
 	}
 
 	// Exact regularized upper incomplete gamma Q(dof/2, x/2) = P(chi^2(dof) > x) for positive integer dof.
@@ -661,6 +729,10 @@ namespace FastObjects
 		uint32_t largeBallNvofAccepted = 0;// M9: near balls (> kMaxMinorAxisFrac) accepted via circularity + P2 NVOF support
 		uint32_t templateRejectedAssociations = 0; // M9: Stage B.5 masked template mismatches penalized/rejected
 		uint32_t asyncQueueDrops = 0;      // M9: Stage B async worker queue drops (Rule 4 visible counter)
+		uint32_t subQuadTriggeredCells = 0;        // Det-M1: 4x4 cells triggered by Bonferroni 2x2 sub-quad matched filter
+		uint32_t lensCorroboratedAssociations = 0; // Det-M1: Stage B associations aided by corroborated lens/bg-shift tolerance
+		uint32_t corroboratedTwoFrameBirths = 0;   // Det-M1: Stage B 2-frame sharp-ball births via NVOF + template corroboration
+		uint32_t polarityFlipStitches = 0;         // Det-M1: Stage B impulse stitches surviving confirmed polarity flip / occlusion gap
 
 		std::string StatusLine() const
 		{
