@@ -454,7 +454,7 @@ namespace CameraModel
 			inlRy.reserve(samples.size());
 			double costPlane = 0.0, tinyS = 0.0;
 			int nLowCore = 0;
-			double costLowOnLow = 0.0, costHighOnLow = 0.0;
+			double costLowOnLow = 0.0, costHighOnLow = 0.0, tinyLow = 0.0, costLowOnUnion = 0.0;
 			for (size_t i = 0; i < samples.size(); ++i)
 			{
 				const Sample& s = samples[i];
@@ -473,6 +473,7 @@ namespace CameraModel
 
 				bool inLow = false;
 				double rLow2 = 0.0;
+				double lowTrunc = t2;
 				if (haveLow)
 				{
 					double ldx = 0.0, ldy = 0.0;
@@ -484,6 +485,7 @@ namespace CameraModel
 						const double lpm2 = ldx * ldx + ldy * ldy;
 						const double lt2 = Threshold2At(absThr, f.rel, lpm2);
 						inLow = (rLow2 <= lt2);
+						lowTrunc = (rLow2 < lt2) ? rLow2 : lt2;
 					}
 				}
 				if (inLow)
@@ -491,6 +493,7 @@ namespace CameraModel
 					++nLowCore;
 					costLowOnLow += s.w * rLow2;
 					costHighOnLow += s.w * ((r2 < t2) ? r2 : t2);
+					tinyLow += s.w * (0.5 * prec) * (0.5 * prec);
 				}
 				if (!inHigh && !inLow)
 					continue;
@@ -502,6 +505,7 @@ namespace CameraModel
 				inlRx.push_back(rx);
 				inlRy.push_back(ry);
 				costPlane += sc;
+				costLowOnUnion += s.w * lowTrunc;
 				tinyS += s.w * (0.5 * prec) * (0.5 * prec);
 			}
 			const size_t M = inl.size();
@@ -581,6 +585,7 @@ namespace CameraModel
 				return true;
 			};
 
+			bool anyHinge = false;
 			for (int ai = 0; ai < 4; ++ai)
 			{
 				const double ux = kAxes[ai][0], uy = kAxes[ai][1];
@@ -619,35 +624,65 @@ namespace CameraModel
 				const double uMin = proj[0].proj;
 				const double uMax = proj[Mp - 1u].proj;
 				const double span = uMax - uMin;
+				// Mechanism 3.2-A2: orthogonal axis range [vMin, vMax] over inl for cut-seam jump evaluation.
+				const double vx = -uy, vy = ux;
+				double vMin = 0.0, vMax = 0.0;
+				bool haveV = false;
+				for (size_t i = 0; i < Mp; ++i)
+				{
+					const double vVal = vx * sortedS[i].x + vy * sortedS[i].y;
+					if (!IsFiniteBits(vVal))
+						continue;
+					if (!haveV) { vMin = vMax = vVal; haveV = true; }
+					else { if (vVal < vMin) vMin = vVal; if (vVal > vMax) vMax = vVal; }
+				}
 
 				for (int qNum = 1; qNum <= 3; ++qNum)
 				{
 					const size_t cut = (Mp * static_cast<size_t>(qNum)) / 4u;
 					if (cut < 2u || Mp - cut < 2u)
 						continue;
+					const double uc = 0.5 * (proj[cut - 1u].proj + proj[cut].proj);
 
-					// 3A-1 (5-DOF 2-Translation): step > absThr with 1-cut-DOF drop.
+					// 3A-1 + 3.2-B1 (5-DOF 2-Translation): exact 2-sample statistical step floor with 1-cut-DOF drop.
 					{
 						Params loT, hiT;
 						double cLo = 0.0, cHi = 0.0;
 						if (fitHalfModel(ModelType::Translation, 0, cut, loT, cLo)
 							&& fitHalfModel(ModelType::Translation, cut, Mp, hiT, cHi))
 						{
-							if (MaxCornerDifference(loT, hiT, f.pic) * f.diag > absThr
+							const double stepThr = std::max(0.5 * prec,
+								absThr * std::sqrt(2.0 / static_cast<double>(cut) + 2.0 / static_cast<double>(Mp - cut)));
+							if (MaxCornerDifference(loT, hiT, f.pic) * f.diag > stepThr
 								&& (axisPlaneCost - (cLo + cHi)) / axisDenom > reqDrop2T)
 								return BendRejectKind::Step;
 						}
 					}
 
-					// 3A-2 (10-DOF 2-Similarity: 4+4+2 cut DOF): step > absThr, both halves strictly beat pHigh, exact (10 - ParamCount) drop.
-					if (cut >= 3u && Mp - cut >= 3u)
+					// 3A-2 + 3.2-A2 (10-DOF 2-Similarity: 4+4+2 cut DOF): require real displacement jump > absThr
+					// across the cut seam u = uc (not just far-corner tangent extrapolation!), both halves strictly
+					// beat pHigh, and exact (10 - ParamCount) drop.
+					if (cut >= 3u && Mp - cut >= 3u && haveV && IsFiniteBits(uc))
 					{
 						Params loS, hiS;
 						double cLo = 0.0, cHi = 0.0;
 						if (fitHalfModel(ModelType::Similarity, 0, cut, loS, cLo)
 							&& fitHalfModel(ModelType::Similarity, cut, Mp, hiS, cHi))
 						{
-							if (MaxCornerDifference(loS, hiS, f.pic) * f.diag > absThr)
+							double seamJumpPx = 0.0;
+							const double exPts[2] = { ux * uc + vx * vMin, ux * uc + vx * vMax };
+							const double eyPts[2] = { uy * uc + vy * vMin, uy * uc + vy * vMax };
+							for (int ep = 0; ep < 2; ++ep)
+							{
+								if (!IsFiniteBits(exPts[ep]) || !IsFiniteBits(eyPts[ep]))
+									continue;
+								double lx = 0.0, ly = 0.0, hx = 0.0, hy = 0.0;
+								Disp(loS, true, exPts[ep], eyPts[ep], &lx, &ly);
+								Disp(hiS, true, exPts[ep], eyPts[ep], &hx, &hy);
+								if (IsFiniteBits(lx) && IsFiniteBits(ly) && IsFiniteBits(hx) && IsFiniteBits(hy))
+									seamJumpPx = std::max(seamJumpPx, std::hypot(lx - hx, ly - hy));
+							}
+							if (MaxCornerDifference(loS, hiS, f.pic) * f.diag > absThr && seamJumpPx > absThr)
 							{
 								double pLo = 0.0, pHi = 0.0;
 								for (size_t i = 0; i < cut; ++i) pLo += sortedPlaneCost[i];
@@ -659,10 +694,10 @@ namespace CameraModel
 						}
 					}
 
-					// 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): exact weighted 3x3 OLS on inlier residuals.
-					if (span > 0.0 && IsFiniteBits(span))
+					// 3A-3 + 3.2-B2 (3-DOF 1-Hinge piecewise-linear ramp): exact weighted 3x3 OLS on inlier residuals.
+					// Recorded and returned after step checks across all axes/quartiles so pure steps classify as Step.
+					if (!anyHinge && span > 0.0 && IsFiniteBits(span))
 					{
-						const double uc = 0.5 * (proj[cut - 1u].proj + proj[cut].proj);
 						if (uc > uMin && uc < uMax)
 						{
 							double G[3][3] = { { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0 } };
@@ -703,22 +738,31 @@ namespace CameraModel
 								// exact end-of-span displacement divergence between the two hinged linear arms over the shorter side.
 								const double kinkPx = std::hypot(coefX[2], coefY[2]) * std::min(uMax - uc, uc - uMin) / span;
 								if ((axisPlaneCost - ssrHinge) / axisDenom > reqDropHinge
-									&& kinkPx > absThr
+									&& kinkPx > prec
 									&& kinkPx > 0.5 * highLowCornerPx)
-									return BendRejectKind::Hinge;
+									anyHinge = true;
 							}
 						}
 					}
 				}
 			}
-			// 3.1-B Nested-Model Core-Preservation Invariant (run after 3A-1/3A-2/3A-3 so smooth hinges still record Hinge):
-			// Because pLow is nested inside pHigh, a genuine planar upgrade improves or preserves pLow's own inlier core S_low.
-			// If pHigh degrades S_low beyond the complexity margin, reject pHigh as a shear bridge off the camera core.
+			if (anyHinge)
+				return BendRejectKind::Hinge;
+			// 3.1-B + 3.2-A1 Noise-floored, expansion-aware Nested-Model Core-Preservation Invariant
+			// (run after 3A-1/3A-2/3A-3 so smooth hinges still record Hinge):
+			// Allows true perspective upgrades expanding onto large newly-explained wings (coreLoss << margin * wingGain),
+			// while still rejecting shear bridges where coreLoss dominates (coreLoss > margin * wingGain).
 			if (haveLow && ParamCount(pHigh.type) > ParamCount(pLow.type)
-				&& nLowCore >= MinimalCount(pHigh.type) + 1 && costLowOnLow > 0.0)
+				&& nLowCore >= MinimalCount(pHigh.type) + 1)
 			{
 				const double extraDof = static_cast<double>(ParamCount(pHigh.type) - ParamCount(pLow.type));
-				if (costHighOnLow > (1.0 + c.complexityPenaltyPerParam * extraDof) * costLowOnLow)
+				const double margin = c.complexityPenaltyPerParam * extraDof;
+				const double baseLow = std::max(costLowOnLow, tinyLow);
+				const double coreLoss = costHighOnLow - costLowOnLow;
+				const double wingGain = (costLowOnUnion - costPlane) + coreLoss;
+				if (baseLow > 0.0
+					&& costHighOnLow > (1.0 + margin) * baseLow
+					&& coreLoss > margin * std::max(wingGain, 0.0))
 					return BendRejectKind::Step;
 			}
 			return BendRejectKind::None;
@@ -1169,6 +1213,8 @@ namespace CameraModel
 			Params chosen;
 			bool haveChosen = false;
 			double chosenCost = 0;
+			Params chosenRigid;
+			bool haveRigid = false;
 			uint64_t localBendStepRej = 0;
 			uint64_t localBendHingeRej = 0;
 			// Early exit: keep H0's (refined) type and try ONE step up from the same weighted set under the same
@@ -1181,6 +1227,11 @@ namespace CameraModel
 				chosen = w;
 				chosenCost = supportCost(w);
 				haveChosen = true;
+				if (w.type <= ModelType::Similarity)
+				{
+					chosenRigid = w;
+					haveRigid = true;
+				}
 			}
 			for (int ti = tiFirst + (runEarly ? 1 : 0); ti <= tiLast; ++ti)
 			{
@@ -1206,16 +1257,21 @@ namespace CameraModel
 					chosen = p;
 					chosenCost = cost;
 					haveChosen = true;
+					if (ti <= 1)
+					{
+						chosenRigid = p;
+						haveRigid = true;
+					}
 					continue;
 				}
 				const double extra = ParamCount(ty) - ParamCount(chosen.type);
 				const double drop = (chosenCost - cost) / std::max(chosenCost, tiny);
 				if (drop > c.complexityPenaltyPerParam * extra)
 				{
-					// Mechanism 3A: verify Affine/Homography upgrades are not bridging a step or 1-hinge ramp (inliers-only).
+					// Mechanism 3A + 3.2-B3: verify Affine/Homography upgrades anchored to the rigid baseline (Translation/Similarity).
 					if (ty == ModelType::Affine || ty == ModelType::Homography)
 					{
-						const BendRejectKind rej = IsStepBendUpgrade(f, c, f.s, p, chosen, irls);
+						const BendRejectKind rej = IsStepBendUpgrade(f, c, f.s, p, haveRigid ? chosenRigid : chosen, irls);
 						if (rej != BendRejectKind::None)
 						{
 							if (rej == BendRejectKind::Hinge) ++localBendHingeRej;
@@ -1229,6 +1285,11 @@ namespace CameraModel
 					localBendHingeRej = 0;
 					chosen = p;
 					chosenCost = cost;
+					if (ti <= 1)
+					{
+						chosenRigid = p;
+						haveRigid = true;
+					}
 				}
 			}
 			if (bendStepRejectedOut != nullptr)
@@ -2729,7 +2790,7 @@ namespace CameraModel
 										const double drop = (bestCost - candCost) / std::max(bestCost, tinyPool);
 										if (!(drop > c.complexityPenaltyPerParam * extra))
 											continue;
-										const BendRejectKind rej = IsStepBendUpgradeAt(f, tL, sigmaL, c, pool, cand, best, irls);
+										const BendRejectKind rej = IsStepBendUpgradeAt(f, tL, sigmaL, c, pool, cand, baseLayer, irls);
 										if (rej != BendRejectKind::None)
 										{
 											if (rej == BendRejectKind::Hinge) ++F.m_bendHingeRejected;
