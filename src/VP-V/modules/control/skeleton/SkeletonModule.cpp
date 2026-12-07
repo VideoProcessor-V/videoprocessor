@@ -3731,12 +3731,8 @@ namespace Vpv
 			{
 				if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
 				{
-					if (ls->ring)
-					{
-						VpSkeleton::SourceFrameView view;
-						if (ls->ring->Find(seq, &view))
-							return true;
-					}
+					if (ls->ring && ls->ring->Find(seq, nullptr))
+						return true;
 					if (ls->table)
 					{
 						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
