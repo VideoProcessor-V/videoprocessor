@@ -1294,15 +1294,27 @@ namespace Vpv
 			form->addRow(label, combo);
 			MarkGpuCostForKey(form, combo, toggle.key);
 			state->own.push_back(combo);
-			QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [state, combo, key](int index)
+			const std::string k = toggle.key;
+			const QString defaultToken = Q(table.Default(toggle.key));
+			combo->setProperty("effectiveValue", defaultToken);
+			QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [state, combo, key, k, defaultToken](int index)
 			{
-				if (state->refreshing || index < 0 || !state->host.setValue) return;
-				state->host.setValue(state->profile, key, combo->itemData(index).toString());
+				if (state->refreshing || index < 0) return;
+				const QString selected = combo->itemData(index).toString();
+				if (state->host.setValue)
+					state->host.setValue(state->profile, key, selected);
+				if (!selected.trimmed().isEmpty())
+					combo->setProperty("effectiveValue", selected.trimmed());
+				else
+				{
+					const std::string eff = state->Get(k);
+					combo->setProperty("effectiveValue", eff.empty() ? defaultToken : QString::fromStdString(eff));
+				}
+				if (!state->host.setValue) return;
 				state->ReloadUpstream();
 				state->RefreshAll();
 			});
-			const std::string k = toggle.key;
-			state->refreshers.push_back([combo, k](const std::shared_ptr<State>& state)
+			state->refreshers.push_back([combo, k, defaultToken](const std::shared_ptr<State>& state)
 			{
 				const QString own = QString::fromStdString(state->Own(k));
 				int index = 0;
@@ -1310,6 +1322,8 @@ namespace Vpv
 					if (SameValue(combo->itemData(i).toString().toStdString(), own.toStdString())) index = i;
 				const QSignalBlocker blocker(combo);
 				combo->setCurrentIndex(own.isEmpty() ? 0 : index);
+				const std::string effective = state->Get(k);
+				combo->setProperty("effectiveValue", effective.empty() ? defaultToken : QString::fromStdString(effective));
 			});
 		}
 
@@ -2182,7 +2196,10 @@ namespace Vpv
 					}
 				}
 			}
-			state->refreshers.push_back([lock, unit](const std::shared_ptr<State>& state)
+			const bool gatedByMotionEngine = (unitId == QStringLiteral("motion") && spec.id && std::string(spec.id) == "fast_objects");
+			auto motionControlsCached = std::make_shared<bool>(false);
+			auto motionOwnControls = std::make_shared<QList<QPointer<QWidget>>>();
+			state->refreshers.push_back([lock, unit, gatedByMotionEngine, motionControlsCached, motionOwnControls](const std::shared_ptr<State>& state)
 			{
 				// Custom follows the values: on a profile (re)load both ways (ticked when they differ from the
 				// master's, unticked when they sit exactly on it); otherwise it only ticks itself, so a box the
@@ -2197,6 +2214,62 @@ namespace Vpv
 					}
 				}
 				ApplyLock(state, lock);
+				if (gatedByMotionEngine)
+				{
+					if (!*motionControlsCached)
+					{
+						*motionControlsCached = true;
+						for (QWidget* w : KeyControls(lock->body, QStringLiteral("fast_objects")))
+						{
+							const QPointer<QWidget> wp(w);
+							if (!motionOwnControls->contains(wp)) *motionOwnControls << wp;
+						}
+					}
+					std::string vd = state->Get("vector_demand");
+					if (vd.empty()) vd = TierTable().Default("vector_demand");
+					const bool motionOff = SameValue(vd, "off");
+					const QString why = QStringLiteral("Used only when the motion engine is on.");
+					auto setLocked = [&](QWidget* w, bool shouldLock)
+					{
+						if (!w) return;
+						if (shouldLock && !w->property("vpvLocked").toBool())
+						{
+							w->setProperty("vpvLocked", true);
+							w->setProperty("vpvLockTip", w->toolTip());
+							w->setProperty("derivedSetting", true);
+							w->setEnabled(false);
+							w->setToolTip(why);
+						}
+						else if (shouldLock)
+						{
+							w->setEnabled(false);
+							w->setToolTip(why);
+						}
+						else if (!shouldLock && w->property("vpvLocked").toBool())
+						{
+							w->setProperty("vpvLocked", false);
+							w->setProperty("derivedSetting", false);
+							const bool ownActive = !w->property("vpvResetForKey").isValid() ||
+								!state->Own(w->property("vpvResetForKey").toString().toStdString()).empty();
+							w->setEnabled(state->vpvOn && ownActive);
+							w->setToolTip(w->property("vpvLockTip").toString());
+						}
+					};
+					for (const QPointer<QWidget>& wp : *motionOwnControls)
+						setLocked(wp.data(), motionOff);
+					if (motionOff)
+					{
+						for (const QPointer<QWidget>& wp : lock->cachedControls)
+							setLocked(wp.data(), true);
+						lock->locked = true;
+						lock->unusedBecause = QStringLiteral("the motion engine is off");
+						if (lock->note)
+						{
+							lock->note->setText(why);
+							lock->note->setVisible(true);
+						}
+					}
+				}
 			});
 		}
 
@@ -2439,6 +2512,50 @@ namespace Vpv
 			advancedIntro->setProperty("help", true);
 			advanced->addWidget(advancedIntro);
 
+			// Host-provided unit cards (VpvScalingRows.h, VpvQueueRows.h, VpvGeneralPageCards.cpp) fetched once.
+			const std::vector<UnitCard> extraCards = state->host.unitCards ? state->host.unitCards(unitId) : std::vector<UnitCard>{};
+			std::vector<bool> extraPlaced(extraCards.size(), false);
+			auto addExtraCard = [&](size_t idx)
+			{
+				if (idx >= extraCards.size() || extraPlaced[idx]) return;
+				extraPlaced[idx] = true;
+				const UnitCard& extra = extraCards[idx];
+				if (!extra.body) return;
+				CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
+				(extra.advanced ? advanced : layout)->addWidget(card.frame);
+				card.Add(extra.body);
+				state->upstreamIndex.AddSubtree(extra.body);
+			};
+
+			QComboBox* ditherNeed = nullptr;
+			const QString vpvSec = Q(table.section);
+			auto buildDitherNeedCard = [&]()
+			{
+				// dither_need (output.dither, default off): global [vpv] setting grouped with the dither cards on Output > Main.
+				CardBox ditherNeedCard = MakeCard(ObjectName(QStringLiteral("output.card.dither_need")),
+					QStringLiteral("Adaptive dither where banding shows"),
+					QStringLiteral("Applies to all profiles."), false);
+				layout->addWidget(ditherNeedCard.frame);
+				auto* combo = new QComboBox;
+				ditherNeed = combo;
+				combo->setObjectName(ObjectName(QStringLiteral("expert.dither_need")));
+				combo->addItem(QStringLiteral("Off (default)"), QString());
+				combo->addItem(QStringLiteral("Auto"), QStringLiteral("auto"));
+				combo->setProperty("effectiveValue", QStringLiteral("off"));
+				combo->setToolTip(QStringLiteral("Key dither_need ([vpv]). Adds sigma-delta amplitude only in blocks where a link step "
+					"would be visible, from the source quality and the light level; judged by its own link-noise limit. A missing or "
+					"stale input is shown under 'engaged' and the amplitude stays as today. Off = today's picture exactly."));
+				ditherNeedCard.Form()->addRow(QStringLiteral("Dither where needed"), combo);
+				QObject::connect(combo, qOverload<int>(&QComboBox::currentIndexChanged), combo, [state, combo, vpvSec](int i)
+				{
+					if (state->refreshing || i < 0) return;
+					const QString selected = combo->itemData(i).toString();
+					combo->setProperty("effectiveValue", selected.isEmpty() ? QStringLiteral("off") : selected);
+					if (!state->host.setValue) return;
+					state->host.setValue(vpvSec, QStringLiteral("dither_need"), selected);
+				});
+			};
+
 			// 1. The unit's cards (VpvOrganisation.h): Main, then Advanced, in table order.
 			std::set<std::string> placed;
 			for (const Card& spec : Organisation())
@@ -2447,6 +2564,14 @@ namespace Vpv
 				CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + Q(spec.id)), Q(spec.title), Q(spec.help), spec.collapsed);
 				(spec.advanced ? advanced : layout)->addWidget(card.frame);
 				FillCard(state, &unit, unitId, spec, card, placed, page);
+				// Group all three dither cards together on Output > Main (Temporal dither, Adaptive dither, Dithering list).
+				if (unitId == QStringLiteral("output") && spec.id && std::string(spec.id) == "dither")
+				{
+					buildDitherNeedCard();
+					for (size_t i = 0; i < extraCards.size(); ++i)
+						if (extraCards[i].id == QStringLiteral("dither_choice"))
+							addExtraCard(i);
+				}
 			}
 			// A toggle the table does not place (nothing is lost) - unless it is a retirement candidate.
 			{
@@ -2474,25 +2599,8 @@ namespace Vpv
 			}
 			if (unit.id == std::string("output"))
 			{
-				const QString vpvSec = Q(table.section);
-				// dither_need (output.dither, default off): global [vpv] setting placed on Output > Main.
-				CardBox ditherNeedCard = MakeCard(ObjectName(QStringLiteral("output.card.dither_need")),
-					QStringLiteral("Adaptive dither where banding shows (Q9)"),
-					QStringLiteral("Applies to all profiles."), false);
-				layout->addWidget(ditherNeedCard.frame);
-				auto* ditherNeed = new QComboBox;
-				ditherNeed->setObjectName(ObjectName(QStringLiteral("expert.dither_need")));
-				ditherNeed->addItem(QStringLiteral("Off (default)"), QString());
-				ditherNeed->addItem(QStringLiteral("Auto"), QStringLiteral("auto"));
-				ditherNeed->setToolTip(QStringLiteral("Key dither_need ([vpv]). Adds sigma-delta amplitude only in blocks where a link step "
-					"would be visible, from the source quality and the light level; judged by its own link-noise limit. A missing or "
-					"stale input is shown under 'engaged' and the amplitude stays as today. Off = today's picture exactly."));
-				ditherNeedCard.Form()->addRow(QStringLiteral("Dither where needed"), ditherNeed);
-				QObject::connect(ditherNeed, qOverload<int>(&QComboBox::currentIndexChanged), ditherNeed, [state, ditherNeed, vpvSec](int i)
-				{
-					if (state->refreshing || i < 0 || !state->host.setValue) return;
-					state->host.setValue(vpvSec, QStringLiteral("dither_need"), ditherNeed->itemData(i).toString());
-				});
+				if (!ditherNeed)
+					buildDitherNeedCard();
 
 				// calibration_lut_stage (R1, default auto): global [vpv] setting placed on Output > Advanced.
 				CardBox lutStageCard = MakeCard(ObjectName(QStringLiteral("output.card.calibration_lut_stage")),
@@ -2520,9 +2628,12 @@ namespace Vpv
 					const auto get = [&](const char* key) { return state->host.value ? state->host.value(vpvSec, QString::fromLatin1(key)).trimmed() : QString(); };
 					const bool original = !state->vpvOn;   // W23-CFG-L2
 					const QString origReason = original ? QStringLiteral("Greyed: the Original pathway is on (VP's additions are off).") : QString();
+					if (ditherNeed)
 					{
 						const QSignalBlocker blocker(ditherNeed);
-						ditherNeed->setCurrentIndex(get("dither_need").compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0 ? 1 : 0);
+						const bool isAuto = get("dither_need").compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0;
+						ditherNeed->setCurrentIndex(isAuto ? 1 : 0);
+						ditherNeed->setProperty("effectiveValue", isAuto ? QStringLiteral("auto") : QStringLiteral("off"));
 						ditherNeed->setEnabled(!original);
 						SetGreyReason(ditherNeed, origReason);
 					}
@@ -2536,9 +2647,37 @@ namespace Vpv
 					}
 				});
 			}
+			// Global Camera Model preview card on Motion > Main (18 debug switches live in Developer > Pipeline & Diagnostics).
+			if (unitId == QStringLiteral("motion"))
+				MakeCameraPreviewCard(state, layout);
+			// Remaining cards whose rows the editor built on another page (VpvScalingRows.h, VpvQueueRows.h, VpvGeneralPageCards.cpp).
+			for (size_t i = 0; i < extraCards.size(); ++i)
+				addExtraCard(i);
+			// Pages of their own that the Config page host registered under this unit (Dynamic Drive and
+			// Calibration launch from Overview > Dedicated VP-V Pages so there is no duplicate card on Output > Main).
+			if (unitId != QStringLiteral("output") && state->host.subPages && state->host.openPage)
+			{
+				const std::vector<SubPage> subs = state->host.subPages(unitId);
+				if (!subs.empty())
+				{
+					CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.subpages")), QStringLiteral("Settings pages"),
+						QStringLiteral("Pages of their own that belong to this unit."), false);
+					layout->addWidget(card.frame);
+					for (const SubPage& sub : subs)
+					{
+						auto* open = new QPushButton(QStringLiteral("Open %1").arg(sub.title));
+						open->setObjectName(ObjectName(unitId + QStringLiteral(".subpage.") + sub.pageName));
+						open->setToolTip(sub.description);
+						open->setMaximumWidth(260);
+						const QString pageName = sub.pageName;
+						QObject::connect(open, &QPushButton::clicked, open, [state, pageName]() { state->host.openPage(pageName); });
+						card.Add(open);
+					}
+				}
+			}
 			if (unit.more && *unit.more)
 			{
-				// Clickable: each link opens the page it names (usability audit 2026-10-24).
+				// Clickable: each link opens the page it names (usability audit 2026-10-24); strictly at the bottom of Main.
 				struct Link { const char* unit; const char* text; const char* nav; const char* tab; };
 				static const Link kLinks[] = {
 					{ "input", "Queue page (total delay)", "Queue", nullptr },
@@ -2580,41 +2719,6 @@ namespace Vpv
 				});
 				layout->addWidget(more);
 			}
-			// Global Camera Model preview card on Motion > Main (18 debug switches live in Developer > Pipeline & Diagnostics).
-			if (unitId == QStringLiteral("motion"))
-				MakeCameraPreviewCard(state, layout);
-			// Cards whose rows the editor built on another page (VpvScalingRows.h).
-			if (state->host.unitCards)
-				for (const UnitCard& extra : state->host.unitCards(unitId))
-				{
-					if (!extra.body) continue;
-					CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
-					(extra.advanced ? advanced : layout)->addWidget(card.frame);
-					card.Add(extra.body);
-					state->upstreamIndex.AddSubtree(extra.body);
-				}
-			// Pages of their own that the Config page host registered under this unit (Dynamic Drive and
-			// Calibration launch from Overview > Dedicated VP-V Pages so there is no duplicate card on Output > Main).
-			if (unitId != QStringLiteral("output") && state->host.subPages && state->host.openPage)
-			{
-				const std::vector<SubPage> subs = state->host.subPages(unitId);
-				if (!subs.empty())
-				{
-					CardBox card = MakeCard(ObjectName(unitId + QStringLiteral(".card.subpages")), QStringLiteral("Settings pages"),
-						QStringLiteral("Pages of their own that belong to this unit."), false);
-					layout->addWidget(card.frame);
-					for (const SubPage& sub : subs)
-					{
-						auto* open = new QPushButton(QStringLiteral("Open %1").arg(sub.title));
-						open->setObjectName(ObjectName(unitId + QStringLiteral(".subpage.") + sub.pageName));
-						open->setToolTip(sub.description);
-						open->setMaximumWidth(260);
-						const QString pageName = sub.pageName;
-						QObject::connect(open, &QPushButton::clicked, open, [state, pageName]() { state->host.openPage(pageName); });
-						card.Add(open);
-					}
-				}
-			}
 			layout->addStretch();
 			advanced->addStretch();
 		}
@@ -2636,7 +2740,7 @@ namespace Vpv
 		{
 			const QString section = Q(TierTable().section);
 			CardBox card = MakeCard(ObjectName(QStringLiteral("expert")), QStringLiteral("Pipeline overrides (expert)"),
-				QStringLiteral("For testing and measurement. Normal viewing never needs these: the tiers "
+				QStringLiteral("For testing and measurement. Normal viewing never needs these: the unit settings "
 					"and the Original pathway switch cover it."), false);
 			parentLayout->addWidget(card.frame);
 			state->own.push_back(card.frame);
@@ -2972,7 +3076,8 @@ namespace Vpv
 		// in use; the same text is appended to the control's own tooltip (MarkRetirements). The
 		// renderer-profile candidates' controls themselves live here (organisation pass: candidates
 		// only on this tab); [general], [led_drive] and [queue] ones stay on their own pages.
-		void PopulateRetirementPage(const std::shared_ptr<State>& state, QTabWidget* parentTabs)
+		void PopulateRetirementPage(const std::shared_ptr<State>& state, QTabWidget* parentTabs,
+			const std::vector<UnitCard>& retirementUnitCards)
 		{
 			const Table& table = TierTable();
 			QVBoxLayout* layout = nullptr;
@@ -3058,17 +3163,16 @@ namespace Vpv
 				layout->addWidget(card.frame);
 				FillCard(state, nullptr, QStringLiteral("retirement"), spec, card, unused);
 			}
-			// Developer/retirement unit cards built by the editor host (e.g. capture_display_fixes -> vpv.input.card.capture_fixes).
-			if (state->host.unitCards)
-				for (const UnitCard& extra : state->host.unitCards(QStringLiteral("developer")))
-				{
-					if (!extra.body) continue;
-					const QString cardUnit = extra.unit.isEmpty() ? QStringLiteral("developer") : extra.unit;
-					CardBox card = MakeCard(ObjectName(cardUnit + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
-					layout->addWidget(card.frame);
-					card.Add(extra.body);
-					state->upstreamIndex.AddSubtree(extra.body);
-				}
+			// Retirement-only unit cards built by the editor host (e.g. capture_display_fixes -> vpv.input.card.capture_fixes).
+			for (const UnitCard& extra : retirementUnitCards)
+			{
+				if (!extra.body) continue;
+				const QString cardUnit = extra.unit.isEmpty() ? QStringLiteral("developer") : extra.unit;
+				CardBox card = MakeCard(ObjectName(cardUnit + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
+				layout->addWidget(card.frame);
+				card.Add(extra.body);
+				state->upstreamIndex.AddSubtree(extra.body);
+			}
 			layout->addStretch();
 			struct CachedRetirement { QPointer<QWidget> control; QString where; QString plain; };
 			auto cachedRetirements = std::make_shared<std::vector<CachedRetirement>>();
@@ -4618,6 +4722,7 @@ namespace Vpv
 						items << Q(fc->label);
 					lines << QStringLiteral("Untimed enabled (+ %1 untimed): %2.").arg(b.untimedCount).arg(items.join(QStringLiteral("; ")));
 				}
+				lines << QStringLiteral("Baseline scaling sub-profile (not per-rendering-profile): Chroma upscale (++, 0.65 ms on 4:2:0/4:2:2 sources; Scaling > Main).");
 				budgetBreakdownPtr->setText(lines.join(QLatin1Char('\n')));
 			}
 		});
@@ -4865,6 +4970,25 @@ namespace Vpv
 				}
 				FillCard(state, nullptr, QStringLiteral("developer"), spec, card, unusedDev, devPage);
 			}
+			// Host-provided developer cards: RPC sidecar access belongs on Pipeline & Diagnostics; retirement cards stay on Proposed retirement.
+			std::vector<UnitCard> retirementUnitCards;
+			if (state->host.unitCards)
+				for (const UnitCard& extra : state->host.unitCards(QStringLiteral("developer")))
+				{
+					if (!extra.body) continue;
+					if (extra.id == QStringLiteral("rpc_sidecar"))
+					{
+						const QString cardUnit = extra.unit.isEmpty() ? QStringLiteral("developer") : extra.unit;
+						CardBox card = MakeCard(ObjectName(cardUnit + QStringLiteral(".card.") + extra.id), extra.title, extra.help, extra.advanced);
+						pipeDiagLayout->addWidget(card.frame);
+						card.Add(extra.body);
+						state->upstreamIndex.AddSubtree(extra.body);
+					}
+					else
+					{
+						retirementUnitCards.push_back(extra);
+					}
+				}
 			pipeDiagLayout->addStretch();
 			internalsLayout->addStretch();
 
@@ -4913,7 +5037,7 @@ namespace Vpv
 			inspectorLayout->addStretch();
 
 			// Sub-tab 4: Retirement Manager
-			PopulateRetirementPage(state, devPages);
+			PopulateRetirementPage(state, devPages, retirementUnitCards);
 			devPages->setTabToolTip(3, QStringLiteral("Switches proposed for retirement (still working until you decide), with why and where each is."));
 		}
 		QWidget* drivePage = OrganiseDynamicDrive(host, state);

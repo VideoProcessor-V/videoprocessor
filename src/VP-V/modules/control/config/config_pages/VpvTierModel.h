@@ -233,12 +233,15 @@ namespace Vpv
 
 	// Static running-total GPU budget over all enabled costed features at the 4K30 laptop reference.
 	// Enabled untimed features increment untimedCount and NEVER fabricate milliseconds (OD:474).
+	// When the Motion engine master switch (vector_demand) is off, all motion-unit consumers are excluded.
 	inline BudgetSummary ComputeBudget(const Table& table, const Getter& get, double budgetMs = kReference4k30PeriodMs)
 	{
 		BudgetSummary out;
 		out.budgetMs = (budgetMs > 0.0) ? budgetMs : kReference4k30PeriodMs;
+		const bool motionEngineOff = SameValue(Effective(table, get, "vector_demand"), "off");
 		for (const FeatureCost& fc : table.featureCosts)
 		{
+			if (motionEngineOff && fc.unit && std::string(fc.unit) == "motion") continue;
 			if (!IsFeatureEnabled(table, fc, get)) continue;
 			const char* mark = CostMarkFor(&fc);
 			if (fc.measured && fc.costMs >= 0.0 && mark && *mark)

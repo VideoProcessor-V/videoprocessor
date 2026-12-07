@@ -2272,7 +2272,7 @@
     },
     {
       "id": "control.config",
-      "name": "Config + tiers",
+      "name": "Config & UI",
       "unit": "control",
       "side": "control",
       "order": 930,

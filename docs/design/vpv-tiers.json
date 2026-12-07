@@ -354,7 +354,7 @@
     {
       "id": "repair",
       "name": "Repair",
-      "summary": "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.",
+      "summary": "Cleans streaming damage at the picture's real size: Temporal detail, Grain separation, deband, detail-pulse stabilisation and texture restore.",
       "slots": [
         "repair.encoding",
         "repair.temporal_detail",
@@ -1034,7 +1034,7 @@
     {
       "id": "output",
       "name": "Output",
-      "summary": "The calibration LUT, the dither for the 8-bit link and the presentation.",
+      "summary": "The calibration LUT, the dither for the display link bit depth and the presentation.",
       "slots": [
         "output.calibration_lut",
         "output.dither",

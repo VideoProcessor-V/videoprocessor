@@ -150,10 +150,10 @@ namespace Vpv
 				"black level renders to the lit room's black."));
 			ambientNote->setTextFormat(Qt::RichText);
 			ambientForm->addRow(ambientNote);
-			// GEM-060 cross-link (Colour > Main > Room-light adaptation names this card back) and GEM-222.
+			// GEM-060 cross-link (Colour > Main > Room and appearance names this card back) and GEM-222.
 			auto* linkNote = Note(kit, QStringLiteral(
 				"The room-light picture adaptation (experimental), which follows the light sensor set here, is on the "
-				"Colour tab: Main > Room-light adaptation. On Original, room lights only steer profile rules; the "
+				"Colour tab: Main > Room and appearance. On Original, room lights only steer profile rules; the "
 				"room-light picture adaptation is off."));
 			linkNote->setObjectName(QStringLiteral("vpv.both.room_lights.note"));
 			ambientForm->addRow(linkNote);

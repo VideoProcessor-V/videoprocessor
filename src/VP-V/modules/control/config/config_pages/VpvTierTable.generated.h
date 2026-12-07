@@ -147,7 +147,7 @@ namespace Vpv
             t.slotList.push_back({ "drive.projector_control", "Projector control", "drive", "built", 900, "projector (not connected: <error>; LED drive off (dry run))" });
             t.slotList.push_back({ "control.net_runtime", "Net runtime + fingerprints", "control", "placeholder", 910, "Nets: bypassed (<net>: <reason>)" });
             t.slotList.push_back({ "control.diagnostics", "Status, fallbacks + diagnostics", "control", "partial", 920, nullptr });
-            t.slotList.push_back({ "control.config", "Config + tiers", "control", "partial", 930, nullptr });
+            t.slotList.push_back({ "control.config", "Config & UI", "control", "partial", 930, nullptr });
             {
                 Unit u;
                 u.id = "input"; u.name = "Input"; u.summary = "Takes the picture from the capture card at full precision, works out the signal type and holds it for the fixed delay.";
@@ -191,7 +191,7 @@ namespace Vpv
             }
             {
                 Unit u;
-                u.id = "repair"; u.name = "Repair"; u.summary = "Cleans streaming damage at the picture's real size: encoding repair (planned), deband, breathing and texture restore.";
+                u.id = "repair"; u.name = "Repair"; u.summary = "Cleans streaming damage at the picture's real size: Temporal detail, Grain separation, deband, detail-pulse stabilisation and texture restore.";
                 u.more = "libplacebo's own debander (Deband strength): VP Renderer > Scaling / Quality.";
                 u.slotIds.push_back("repair.encoding");
                 u.slotIds.push_back("repair.temporal_detail");
@@ -304,7 +304,7 @@ namespace Vpv
             }
             {
                 Unit u;
-                u.id = "output"; u.name = "Output"; u.summary = "The calibration LUT, the dither for the 8-bit link and the presentation.";
+                u.id = "output"; u.name = "Output"; u.summary = "The calibration LUT, the dither for the display link bit depth and the presentation.";
                 u.more = "Output depth auto-match is on Output > Main (Bill's Dither target depth on Scaling / Quality is used only on the Original pathway). libplacebo's dithering: VP Renderer > Scaling / Quality. Where the calibration LUT runs: Output > Advanced.";
                 u.slotIds.push_back("output.calibration_lut");
                 u.slotIds.push_back("output.dither");

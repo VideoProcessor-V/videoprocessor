@@ -87,7 +87,8 @@ namespace Vpv
 				{ K::Toggle, "source_range" }, { K::Toggle, "intent_content" } } },
 			{ "input", "latency", "Latency mode",
 				"Chooses between normal constant-delay cinema viewing and low-latency modes for video games (Games keeps one frame queued; Competitive queues zero frames and turns motion processing off).", false, false, {
-				{ K::Toggle, "latency_mode" }, { K::Toggle, "td_games_mode" } },
+				{ K::Toggle, "latency_mode" }, { K::Toggle, "td_games_mode" },
+				{ K::Note, "Latency mode applies per Rendering profile and coordinates with Queue target and low latency below (per Queue profile): Games and Competitive drop future look-ahead to match a low-latency queue, while Standard and AVR-safe follow the Queue profile's target delay." } },
 				{ L::Feature, "Latency mode (Games)", "latency_mode", nullptr, "!games", "standard", { "td_games_mode" } } },
 			{ "input", "plumbing", "Capture plumbing (expert)", "When each captured frame is copied to the GPU. Normal viewing never needs it.", true, false, {
 				{ K::Toggle, "capture_upload" } } },
@@ -110,7 +111,9 @@ namespace Vpv
 				{ K::Row, "optical_flow" }, { K::Row, "motion_ahead_frames" }, { K::Row, "dejudder_est_qpel" },
 				{ K::Row, "dejudder_est_split" },
 				{ K::Hide, "motion_source_heading" }, { K::Hide, "hiccup_repair_heading" }, { K::Hide, "interpolation_heading" },
-				{ K::Hide, "interpolation_note" } } },
+				{ K::Hide, "interpolation_note" } },
+				{ L::Feature, "the motion engine", "vector_demand", nullptr, "off", "on",
+					{ "optical_flow", "motion_ahead_frames", "dejudder_est_qpel", "dejudder_est_split" } } },
 			{ "motion", "taste", "De-judder amount (your taste)",
 				"How much film judder is smoothed: your taste. Motion estimation above chooses how motion is measured; it never "
 				"changes the amount (As shot = no motion processing).", false, false, {
@@ -155,7 +158,8 @@ namespace Vpv
 				"Peak-frame blending that cleans compression banding and softens keyframe pulsing while leaving film grain untouched. "
 				"Off by default (read path wired (shadow); picture pass not connected yet).", false, false, {
 				{ K::Toggle, "temporal_detail" }, { K::Toggle, "td_lookahead_frames" }, { K::Toggle, "td_limit_kappa" }, { K::Toggle, "td_mode" }, { K::Toggle, "td_overlay" } },
-				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off", { "td_lookahead_frames" } } },
+				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off",
+					{ "td_lookahead_frames", "td_limit_kappa", "td_mode", "td_overlay" } } },
 			{ "repair", "grain_separation", "Grain separation",
 				"Multi-frame grain and fine-texture separation that keeps real film grain intact while repair stages work cleanly on underlying detail. Off by default.", false, false, {
 				{ K::Toggle, "grain_separation" } } },
@@ -240,7 +244,7 @@ namespace Vpv
 			{ "colour", "dv", "Display mapping", "How Dolby Vision and HDR10+ pictures are mapped to your display. VP's mapping is an approximation, not certified; Original uses libplacebo's own mapping.", false, false, {
 				{ K::Toggle, "dv_display_mapping" }, { K::Toggle, "dv_trims" }, { K::Row, "dv_tone_mapping" }, { K::Row, "dv_post_decode_deband" }, { K::Toggle, "hdr10_plus" } } },
 			// R2-FIX-DVFID H1 (owner rule 115 COLOUR 23): one switch per DV metadata behaviour, all off until judged.
-			{ "colour", "dv_metadata", "Dolby Vision metadata (under test)", "Each switch turns on one way VP reads the Dolby Vision metadata. All off by default: the picture is then VP's mapping as before. Judge one at a time against the LLDV picture of the same title.", true, false, {
+			{ "colour", "dv_metadata", "Dolby Vision metadata (under test)", "Each switch turns on one way VP reads the Dolby Vision metadata. All off by default: the picture is then VP's mapping as before. Judge one at a time against the LLDV picture of the same title.", true, true, {
 				{ K::Toggle, "dv_l1_authority" }, { K::Toggle, "dv_l1_cie_y" }, { K::Toggle, "dv_l3_scene_min" }, { K::Toggle, "dv_l9_primaries" }, { K::Toggle, "dv_scene_refresh_reset" }, { K::Toggle, "dv_l5_bounds" }, { K::Toggle, "dv_ms_weight" }, { K::Toggle, "dv_l8_targets" }, { K::Toggle, "dv_l8_gamut_match" }, { K::Toggle, "dv_l254_trim_level" }, { K::Toggle, "dv_trims_ictcp_hue" }, { K::Toggle, "dv_trims_tone_chroma" }, { K::Toggle, "dv_l11_whitepoint" }, { K::Toggle, "dv_resync_relatch" } } },
 			{ "colour", "range", "Range and precision", "Keeps every value the source carries.", false, false, {
 				{ K::Note, "Below-black and above-white (BTB/WTW) are always kept on the VP-V pathway (no off switch; cost +, under "
@@ -251,7 +255,8 @@ namespace Vpv
 			{ "colour", "appearance", "Room and appearance (experimental)",
 				"Adapts the picture to the room and to the screen white (CAM16). While on it replaces the gamma boost and the saturation steps.", false, false, {
 				{ K::Toggle, "appearance" }, { K::Toggle, "appearance_room" }, { K::Number, "appearance_strength" }, { K::Number, "appearance_screen_white_nits" },
-				{ K::Note, "@appearance_status" } },
+				{ K::Note, "@appearance_status" },
+				{ K::Note, "Room light sensor mode, lux thresholds and serial port are on the System > Room Light Sensor card." } },
 				{ L::Feature, "CAM16 Appearance", "appearance", nullptr, "off", "off",
 					{ "appearance_room", "appearance_strength", "appearance_screen_white_nits" } } },
 			{ "colour", "upstream", "Tone mapping and display (Bill's pages)", "Where the colour settings that are not VP-V's live.", false, false, {
