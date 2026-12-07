@@ -7920,6 +7920,61 @@ namespace VideoProcessorTest
 					Assert::IsTrue(gpuOut.subQuadTriggeredCells >= 1u);
 					Assert::IsTrue(std::hypot(cpuOut.blobs[0].cx - gpuOut.blobs[0].cx, cpuOut.blobs[0].cy - gpuOut.blobs[0].cy) < 0.25);
 				}
+
+				// 3. Non-zero isoluminant chroma 2x2 sub-quad + panning ref-grad WARP parity (1:1 chroma Tile16):
+				// Pure luma residual = 0; Cb = Cr = +2.4 sigma/px on a 2x2 moving puck under +4 working px pan (camSigmaPx = 2.0).
+				// Per-pixel chi2 = 11.52 (< seedChi2 ~ 23.8), 4x4 cellChi2 = 11.52 (< 23.8), 2x2 quadChi2 = 46.08 (>= quadSeedChi2 ~ 26.6),
+				// and per-sample chi2 >= quadSeedChi2 / 4 (~6.65) while panning ref-grad stays zero at the moving puck!
+				{
+					std::vector<float> flatY(n, 0.5f);
+					std::vector<float> cbPrev(n, 0.0f), cbCur(n, 0.0f), cbNext(n, 0.0f);
+					std::vector<float> crPrev(n, 0.0f), crCur(n, 0.0f), crNext(n, 0.0f);
+					const float cAmp = static_cast<float>(2.4 * sigmaDiff);
+					for (int dy = 0; dy < 2; ++dy)
+					{
+						for (int dx = 0; dx < 2; ++dx)
+						{
+							cbPrev[static_cast<size_t>(48 + dy) * w + (50 + dx)] = cAmp;
+							crPrev[static_cast<size_t>(48 + dy) * w + (50 + dx)] = cAmp;
+							cbCur[static_cast<size_t>(48 + dy) * w + (64 + dx)] = cAmp;
+							crCur[static_cast<size_t>(48 + dy) * w + (64 + dx)] = cAmp;
+							cbNext[static_cast<size_t>(48 + dy) * w + (78 + dx)] = cAmp;
+							crNext[static_cast<size_t>(48 + dy) * w + (78 + dx)] = cAmp;
+						}
+					}
+
+					CameraModel::Params hPan = IdentityHomography();
+					hPan.h[2] = 8.0; // +4 working px pan
+
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableChromaResidual = true;
+
+					ResidualInput cpuIn;
+					cpuIn.lumaPrev = flatY.data(); cpuIn.lumaCur = flatY.data(); cpuIn.lumaNext = flatY.data();
+					cpuIn.cbPrev = cbPrev.data(); cpuIn.cbCur = cbCur.data(); cpuIn.cbNext = cbNext.data();
+					cpuIn.crPrev = crPrev.data(); cpuIn.crCur = crCur.data(); cpuIn.crNext = crNext.data();
+					cpuIn.width = w; cpuIn.height = h; cpuIn.sourceScale = 2.0f;
+					cpuIn.camPrevToCur = hPan; cpuIn.camCurToNext = hPan;
+					cpuIn.camPrevUsable = true; cpuIn.camNextUsable = true;
+					cpuIn.camSigmaPx = 2.0;
+					cpuIn.uniformGrainSigma = grainSigma;
+					cpuIn.uniformChromaGrainSigma = grainSigma;
+
+					ResidualOutput cpuOut, gpuOut;
+					Assert::IsTrue(DetectFastObjectBlobs(cfg, cpuIn, wsCpu, cpuOut));
+					Assert::AreEqual(1u, cpuOut.blobCount, L"CPU must detect non-zero isoluminant chroma 2x2 sub-quad puck under pan");
+					Assert::IsTrue(cpuOut.subQuadTriggeredCells >= 1u);
+
+					GpuResidualInput gpuIn;
+					Assert::IsTrue(uploader.Upload(rig.warp.context.Get(), cfg, cpuIn, gpuIn, &why));
+					GpuReadbackResult rb;
+					Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gpuIn, rb, 25u));
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, wsGpu, gpuOut));
+					Assert::AreEqual(1u, gpuOut.blobCount, L"GPU must match CPU on non-zero isoluminant chroma 2x2 sub-quad + ref-grad");
+					Assert::IsTrue(gpuOut.subQuadTriggeredCells >= 1u);
+					Assert::IsTrue(std::hypot(cpuOut.blobs[0].cx - gpuOut.blobs[0].cx, cpuOut.blobs[0].cy - gpuOut.blobs[0].cy) < 0.25);
+				}
 			}
 
 			uploader.Release();
