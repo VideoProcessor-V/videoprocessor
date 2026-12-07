@@ -8107,7 +8107,9 @@ else
 }
 
 imageStore(out_uv, p, vec4(outCb, outCr, float(diagFlags), 0.0));
+#ifndef TD_CH_SKIP_DELIV_DELTA
 imageStore(out_delta, p, vec4(delta, 0.0, 0.0));
+#endif
 )GLSL";
 
 	// Inputs: deliv_rgb (dW x dH RGBA32F), coded_delta (cW x cH RG32F).
@@ -8128,7 +8130,9 @@ if (td_is_bad(rgb.x) || td_is_bad(rgb.y) || td_is_bad(rgb.z))
         td_is_bad(rgb.z) ? 0.0 : rgb.z);
     diagFlags |= 1;
     imageStore(out_rgb, p, vec4(safeRgb, float(diagFlags)));
+#ifndef TD_CH_SKIP_DELIV_DELTA
     imageStore(out_delta, p, vec4(0.0));
+#endif
     return;
 }
 vec2 delta = td_sample_coded_delta_sited(p, diagFlags);
@@ -8136,7 +8140,9 @@ vec2 delta = td_sample_coded_delta_sited(p, diagFlags);
 if (delta.x == 0.0 && delta.y == 0.0)
 {
     imageStore(out_rgb, p, vec4(rgb, float(diagFlags)));
+#ifndef TD_CH_SKIP_DELIV_DELTA
     imageStore(out_delta, p, vec4(0.0));
+#endif
     return;
 }
 
@@ -8144,7 +8150,9 @@ if (td_is_bad(delta.x) || td_is_bad(delta.y) || td_is_bad(u_kr) || td_is_bad(u_k
 {
     diagFlags |= 1;
     imageStore(out_rgb, p, vec4(rgb, float(diagFlags)));
+#ifndef TD_CH_SKIP_DELIV_DELTA
     imageStore(out_delta, p, vec4(0.0));
+#endif
     return;
 }
 
@@ -8159,12 +8167,16 @@ if (td_is_bad(nrgb.x) || td_is_bad(nrgb.y) || td_is_bad(nrgb.z))
 {
     diagFlags |= 1;
     imageStore(out_rgb, p, vec4(rgb, float(diagFlags)));
+#ifndef TD_CH_SKIP_DELIV_DELTA
     imageStore(out_delta, p, vec4(0.0));
+#endif
     return;
 }
 
 imageStore(out_rgb, p, vec4(nrgb, float(diagFlags)));
+#ifndef TD_CH_SKIP_DELIV_DELTA
 imageStore(out_delta, p, vec4(delta, 0.0, 0.0));
+#endif
 )GLSL";
 
 	// ---- TD-U1: GPU Cell-Grid Quality & Own-Error Evidence Reduction (AlignedSharpness + NonBlockPictureStep) ----

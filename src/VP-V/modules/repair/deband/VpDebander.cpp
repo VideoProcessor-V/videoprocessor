@@ -958,9 +958,12 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			// CF-D A: when no lane slot answers the default key (analysis_lane off, the default), ask the owner's SIZED full-plane key
 			// (P11VariantFor(w, h), no rect): the same P11 / P12 kernels as the crop variants with the whole-plane rect, computed once
 			// per (frame, key). The product's tensor is read like the lane's (plane position x p11_scale; no crop origin).
-			auto askFullPlaneP11 = [&]() -> bool {
+			auto tryFullPlaneP11 = [&](int askW, int askH, int askBlock, double scaleX, double scaleY) -> bool {
+				GrainSplit::Gpu::ActiveRect askRect;
+				askRect.x1 = askW;
+				askRect.y1 = askH;
 				memoP11 = params.memo->Acquire(VpSkeleton::kP11RegionBlockStats, params.sequence, VpSkeleton::AcquireForm::Gpu,
-					Vpv::Regions::P11VariantFor(nativeW, nativeH));
+					Vpv::Regions::P11VariantFor(askW, askH));
 				const Vpv::Regions::P11CropProduct* cp = Vpv::Regions::P11CropOf(memoP11);
 				pl_tex s1 = cp != nullptr ? cp->terms[Vpv::Regions::kP11CropTensorTerm] : nullptr;
 				if (cp == nullptr)
@@ -968,7 +971,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					const std::string detail = params.memo->LastCause(VpSkeleton::kP11RegionBlockStats);
 					p11Why = std::string("P11 unavailable (") + VpSkeleton::Token(memoP11.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
-				else if (!Vpv::Regions::P11CropMatches(*cp, fullRect) || cp->block != regionBlock)
+				else if (!Vpv::Regions::P11CropMatches(*cp, askRect) || cp->block != askBlock)
 					p11Why = "P11 full-plane product is stamped for another rect or block size (not read)";
 				else if (s1 == nullptr || !s1->params.sampleable || s1->params.w != cp->gw || s1->params.h != cp->gh
 					|| s1->params.format == nullptr || s1->params.format->num_components < 3)
@@ -976,17 +979,37 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				else
 				{
 					p11TensorTex = s1;
-					p11Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / (static_cast<double>(regionBlock) * cp->gw));
-					p11Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / (static_cast<double>(regionBlock) * cp->gh));
+					p11Scale[0] = static_cast<float>(scaleX / (static_cast<double>(askBlock) * cp->gw));
+					p11Scale[1] = static_cast<float>(scaleY / (static_cast<double>(askBlock) * cp->gh));
 					p11Why.clear();
 					return true;
 				}
 				memoP11 = VpSkeleton::AcquireResult();
 				return false;
 			};
-			auto askFullPlaneP12 = [&]() -> bool {
+			auto askFullPlaneP11 = [&]() -> bool {
+				if (tryFullPlaneP11(nativeW, nativeH, regionBlock, static_cast<double>(toField[0]), static_cast<double>(toField[1])))
+					return true;
+				// Native stage-0 plane carrying a non-unit fieldScale (e.g. kSlotCrossfade with no published rebased plane):
+				// fall back to the stage-0 luma plane's own dimensions and 1:1 field scale.
+				if (rebasedPlane && !useRebasedStage && (luma->params.w != nativeW || luma->params.h != nativeH))
+				{
+					const int stage0W = luma->params.w;
+					const int stage0H = luma->params.h;
+					const int stage0Block = RegionEvidence::BlockSizeFor(stage0H);
+					const double stage0ScaleX = static_cast<double>(stage0W) / static_cast<double>((std::max)(1, w));
+					const double stage0ScaleY = static_cast<double>(stage0H) / static_cast<double>((std::max)(1, h));
+					if (tryFullPlaneP11(stage0W, stage0H, stage0Block, stage0ScaleX, stage0ScaleY))
+						return true;
+				}
+				return false;
+			};
+			auto tryFullPlaneP12 = [&](int askW, int askH, int askBlock, double scaleX, double scaleY) -> bool {
+				GrainSplit::Gpu::ActiveRect askRect;
+				askRect.x1 = askW;
+				askRect.y1 = askH;
 				memoP12 = params.memo->Acquire(VpSkeleton::kP12LightLevel, params.sequence, VpSkeleton::AcquireForm::Gpu,
-					Vpv::Regions::P12VariantFor(nativeW, nativeH));
+					Vpv::Regions::P12VariantFor(askW, askH));
 				const Vpv::Regions::P12CropProduct* lp = Vpv::Regions::P12CropOf(memoP12);
 				pl_tex s12 = lp != nullptr ? lp->light : nullptr;
 				if (lp == nullptr)
@@ -994,7 +1017,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					const std::string detail = params.memo->LastCause(VpSkeleton::kP12LightLevel);
 					p12Why = std::string("P12 unavailable (") + VpSkeleton::Token(memoP12.cause) + (detail.empty() ? ")" : ": " + detail + ")");
 				}
-				else if (!Vpv::Regions::P12CropMatches(*lp, fullRect) || lp->block != regionBlock)
+				else if (!Vpv::Regions::P12CropMatches(*lp, askRect) || lp->block != askBlock)
 					p12Why = "P12 full-plane product is stamped for another rect or block size (not read)";
 				else if (s12 == nullptr || !s12->params.sampleable || s12->params.w != lp->gw || s12->params.h != lp->gh
 					|| s12->params.format == nullptr || s12->params.format->num_components < 4)
@@ -1002,12 +1025,27 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				else
 				{
 					p12LightTex = s12;
-					p12Scale[0] = static_cast<float>(static_cast<double>(toField[0]) / (static_cast<double>(regionBlock) * lp->gw));
-					p12Scale[1] = static_cast<float>(static_cast<double>(toField[1]) / (static_cast<double>(regionBlock) * lp->gh));
+					p12Scale[0] = static_cast<float>(scaleX / (static_cast<double>(askBlock) * lp->gw));
+					p12Scale[1] = static_cast<float>(scaleY / (static_cast<double>(askBlock) * lp->gh));
 					p12Why.clear();
 					return true;
 				}
 				memoP12 = VpSkeleton::AcquireResult();
+				return false;
+			};
+			auto askFullPlaneP12 = [&]() -> bool {
+				if (tryFullPlaneP12(nativeW, nativeH, regionBlock, static_cast<double>(toField[0]), static_cast<double>(toField[1])))
+					return true;
+				if (rebasedPlane && !useRebasedStage && (luma->params.w != nativeW || luma->params.h != nativeH))
+				{
+					const int stage0W = luma->params.w;
+					const int stage0H = luma->params.h;
+					const int stage0Block = RegionEvidence::BlockSizeFor(stage0H);
+					const double stage0ScaleX = static_cast<double>(stage0W) / static_cast<double>((std::max)(1, w));
+					const double stage0ScaleY = static_cast<double>(stage0H) / static_cast<double>((std::max)(1, h));
+					if (tryFullPlaneP12(stage0W, stage0H, stage0Block, stage0ScaleX, stage0ScaleY))
+						return true;
+				}
 				return false;
 			};
 

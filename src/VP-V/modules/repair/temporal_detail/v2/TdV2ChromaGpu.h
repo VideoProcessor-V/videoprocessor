@@ -620,7 +620,7 @@ namespace Gpu
 			std::string codedDimHdr;
 			std::string delivDimHdr;
 			std::string anchorReduceHdr;
-			std::array<std::string, 2> applyHdr;
+			std::array<std::string, 4> applyHdr;
 
 			void Clear() { *this = ChromaEarlyHeaderCache{}; }
 		};

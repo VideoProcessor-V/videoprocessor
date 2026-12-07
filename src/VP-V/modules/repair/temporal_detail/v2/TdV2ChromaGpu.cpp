@@ -5888,9 +5888,10 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 			}
 			return chromaEarlyHeaderCache_.anchorReduceHdr;
 		};
-		auto getApplyHdr = [&](bool withVeto) -> const std::string&
+		auto getApplyHdr = [&](bool withVeto, bool writeDelivDelta) -> const std::string&
 		{
-			std::string& slot = chromaEarlyHeaderCache_.applyHdr[withVeto ? 1u : 0u];
+			const size_t idx = (withVeto ? 2u : 0u) + (writeDelivDelta ? 1u : 0u);
+			std::string& slot = chromaEarlyHeaderCache_.applyHdr[idx];
 			if (slot.empty())
 			{
 				std::string aHdr;
@@ -5901,6 +5902,8 @@ imageStore(eb_prior_out, ivec2(b * 2 + ac, chIdx), vec4(outOk ? max(0.0, outU) :
 				aHdr += VpvGpu::DefineInt("TD_CSUB_X", cSubX);
 				aHdr += VpvGpu::DefineInt("TD_CSUB_Y", cSubY);
 				aHdr += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
+				if (!writeDelivDelta)
+					aHdr += VpvGpu::DefineInt("TD_CH_SKIP_DELIV_DELTA", 1);
 				if (withVeto)
 				{
 					aHdr += VpvGpu::DefineInt("TD_CHROMA_APPLY_HAS_VETO", 1);
@@ -6001,13 +6004,7 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 		{
 			if (wantZeroCopyApply)
 			{
-				pl_tex delivDeltaTarget = out.outDeliveredDeltaTex;
-				if (!delivDeltaTarget)
-				{
-					if (!Detail::EnsureTex(gpu, outDelivDeltaTex_, dW, dH, fmtRG32, true, true, false, false))
-						return failVisible("TdV2ChromaGpuEngine outDelivDeltaTex alloc failed", StandInKind::GpuDispatchFailed);
-					delivDeltaTarget = outDelivDeltaTex_;
-				}
+				const bool writeDelivDelta = (out.outDeliveredDeltaTex != nullptr);
 				const bool identityGrid = (effCodedSub == delivSub && cW == dW && cH == dH);
 				const float uAllZero = allZeroDelta ? 1.0f : 0.0f;
 				const float uIdent = identityGrid ? 1.0f : 0.0f;
@@ -6016,21 +6013,25 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 				const float uCShX = cSubX > 1 ? in.siting.shiftX : 0.0f;
 				const float uCShY = cSubY > 1 ? in.siting.shiftY : 0.0f;
 				const bool withVeto = (!allZeroDelta && vetoPriorTex != nullptr && vetoFaceTex != nullptr && vetoWarpDiagTex != nullptr);
-				const std::string& aHdr = getApplyHdr(withVeto);
+				const std::string& aHdr = getApplyHdr(withVeto, writeDelivDelta);
 
 				const int dGx = Detail::GroupsFor(dW, 16);
 				const int dGy = Detail::GroupsFor(dH, 16);
 				if (!isRgb)
 				{
-					pl_shader_desc da[7] = {
-						VpvGpu::Sampled("deliv_uv", in.receivedTex),
-						VpvGpu::Sampled("coded_delta", out.outCodedDeltaTex),
-						VpvGpu::Storage("out_uv", out.outDeliveredUvTex),
-						VpvGpu::Storage("out_delta", delivDeltaTarget),
-						VpvGpu::Sampled("cell_prior", withVeto ? vetoPriorTex : in.receivedTex),
-						VpvGpu::Sampled("face_mask", withVeto ? vetoFaceTex : in.receivedTex),
-						VpvGpu::Sampled("warp_diag", withVeto ? vetoWarpDiagTex : in.receivedTex)
-					};
+					pl_shader_desc da[7];
+					int nd = 0;
+					da[nd++] = VpvGpu::Sampled("deliv_uv", in.receivedTex);
+					da[nd++] = VpvGpu::Sampled("coded_delta", out.outCodedDeltaTex);
+					da[nd++] = VpvGpu::Storage("out_uv", out.outDeliveredUvTex);
+					if (writeDelivDelta)
+						da[nd++] = VpvGpu::Storage("out_delta", out.outDeliveredDeltaTex);
+					if (withVeto)
+					{
+						da[nd++] = VpvGpu::Sampled("cell_prior", vetoPriorTex);
+						da[nd++] = VpvGpu::Sampled("face_mask", vetoFaceTex);
+						da[nd++] = VpvGpu::Sampled("warp_diag", vetoWarpDiagTex);
+					}
 					pl_shader_var va[20] = {
 						VpvGpu::Var("u_dshift_x", &uDShX), VpvGpu::Var("u_dshift_y", &uDShY),
 						VpvGpu::Var("u_cshift_x", &uCShX), VpvGpu::Var("u_cshift_y", &uCShY),
@@ -6047,20 +6048,24 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 						VpvGpu::Var("u_cell_prior_has_step_scale", &vetoHasStepScale)
 					};
 					if (!VpvGpu::Pass(dispatch, "td_v2_chroma_apply_yuv", aHdr, Shaders::kPassChromaApplyYuv,
-					                  da, withVeto ? 7 : 4, va, withVeto ? 20 : 14, dGx, dGy, 0, 16, 16))
+					                  da, nd, va, withVeto ? 20 : 14, dGx, dGy, 0, 16, 16))
 						return failVisible("td_v2_chroma_apply_yuv dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				else
 				{
-					pl_shader_desc da[7] = {
-						VpvGpu::Sampled("deliv_rgb", in.receivedTex),
-						VpvGpu::Sampled("coded_delta", out.outCodedDeltaTex),
-						VpvGpu::Storage("out_rgb", out.outDeliveredRgbTex),
-						VpvGpu::Storage("out_delta", delivDeltaTarget),
-						VpvGpu::Sampled("cell_prior", withVeto ? vetoPriorTex : in.receivedTex),
-						VpvGpu::Sampled("face_mask", withVeto ? vetoFaceTex : in.receivedTex),
-						VpvGpu::Sampled("warp_diag", withVeto ? vetoWarpDiagTex : in.receivedTex)
-					};
+					pl_shader_desc da[7];
+					int nd = 0;
+					da[nd++] = VpvGpu::Sampled("deliv_rgb", in.receivedTex);
+					da[nd++] = VpvGpu::Sampled("coded_delta", out.outCodedDeltaTex);
+					da[nd++] = VpvGpu::Storage("out_rgb", out.outDeliveredRgbTex);
+					if (writeDelivDelta)
+						da[nd++] = VpvGpu::Storage("out_delta", out.outDeliveredDeltaTex);
+					if (withVeto)
+					{
+						da[nd++] = VpvGpu::Sampled("cell_prior", vetoPriorTex);
+						da[nd++] = VpvGpu::Sampled("face_mask", vetoFaceTex);
+						da[nd++] = VpvGpu::Sampled("warp_diag", vetoWarpDiagTex);
+					}
 					pl_shader_var va[23] = {
 						VpvGpu::Var("u_dshift_x", &uDShX), VpvGpu::Var("u_dshift_y", &uDShY),
 						VpvGpu::Var("u_cshift_x", &uCShX), VpvGpu::Var("u_cshift_y", &uCShY),
@@ -6078,7 +6083,7 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 						VpvGpu::Var("u_cell_prior_has_step_scale", &vetoHasStepScale)
 					};
 					if (!VpvGpu::Pass(dispatch, "td_v2_chroma_apply_rgb", aHdr, Shaders::kPassChromaApplyRgb,
-					                  da, withVeto ? 7 : 4, va, withVeto ? 23 : 17, dGx, dGy, 0, 16, 16))
+					                  da, nd, va, withVeto ? 23 : 17, dGx, dGy, 0, 16, 16))
 						return failVisible("td_v2_chroma_apply_rgb dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				++dispCount;
