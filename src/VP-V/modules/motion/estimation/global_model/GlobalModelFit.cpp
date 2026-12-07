@@ -246,7 +246,7 @@ namespace CameraModel
 			BuildWeightedInBandAt(f, f.absThr, samples, p, out);
 		}
 
-		uint32_t CountWeighted(const Field& f, const std::vector<Sample>& samples, const Params& p)
+		uint32_t CountWeightedInBand(const Field& f, const std::vector<Sample>& samples, const Params& p)
 		{
 			uint32_t count = 0;
 			const bool aff = AffineRow(p);
@@ -254,7 +254,7 @@ namespace CameraModel
 			{
 				double r2, pm2;
 				ResidualSq(p, aff, samples[i], &r2, &pm2);
-				if (samples[i].w * MagW2(r2, Threshold2(f, pm2)) > 0.0)
+				if (samples[i].w * MagW2(r2, Threshold2(f, pm2) / kMagCutoffSq) > 0.0)
 					++count;
 			}
 			return count;
@@ -364,151 +364,201 @@ namespace CameraModel
 			return quadrants;
 		}
 
-		// Mechanism 1A: H_step vs H_plane bend verification (zero new magic numbers: uses elementary symmetry quartiles
-		// {1/4, 1/2, 3/4}, exact 2x2 SVD dominant right singular vector of J_delta, exact 9 = 4 + 4 + 1 DOF step model,
-		// f.absThr separation, and c.complexityPenaltyPerParam).
+		// Mechanism 1A + 2C: H_step vs H_plane bend verification (zero new magic numbers: uses the 4 elementary
+		// geometric symmetry axes {(1,0), (0,1), (1/sqrt(2),1/sqrt(2)), (1/sqrt(2),-1/sqrt(2))}, elementary symmetry
+		// quartiles {1/4, 1/2, 3/4}, exact step DOF = 2*ParamCount(halfTy) + 1 (5 DOF = 2+2+1 for Similarity vs
+		// two Translations; 9 DOF = 4+4+1 for Affine/Homography vs two Similarities), f.absThr separation, and
+		// c.complexityPenaltyPerParam). Evaluates exact 1 * Threshold2 truncated MSAC cost over ALL finite samples
+		// (catching missed background and crowd tails) and requires BOTH halves to strictly improve over pHigh
+		// (preventing false rejection of genuine planar Homographies / zooms paired with an edge mover).
 		bool IsStepBendUpgrade(const Field& f, const Config& c, const std::vector<Sample>& samples,
-			const Params& pHigh, const Params& pSim, int irls)
+			const Params& pHigh, int irls)
 		{
-			if (pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
+			if (pHigh.type != ModelType::Similarity && pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
 				return false;
-			const double hw = 0.5 * f.pic.Width(), hh = 0.5 * f.pic.Height();
-			if (!(hw > 0.0) || !(hh > 0.0))
+			const ModelType halfTy = (pHigh.type == ModelType::Similarity) ? ModelType::Translation : ModelType::Similarity;
+			const int minHalf = MinimalCount(halfTy);
+			if (static_cast<int>(samples.size()) < 2 * minHalf)
 				return false;
 
-			// 4-corner central-difference Jacobian J_delta of non-similarity displacement (pHigh - pSim).
-			const double cxs[4] = { -hw, hw, hw, -hw };
-			const double cys[4] = { -hh, -hh, hh, hh };
-			double dvx[4], dvy[4];
 			const bool hiAff = AffineRow(pHigh);
-			const bool simAff = AffineRow(pSim);
-			for (int k = 0; k < 4; ++k)
-			{
-				double hx = 0.0, hy = 0.0, sx = 0.0, sy = 0.0;
-				Disp(pHigh, hiAff, cxs[k], cys[k], &hx, &hy);
-				Disp(pSim, simAff, cxs[k], cys[k], &sx, &sy);
-				dvx[k] = hx - sx;
-				dvy[k] = hy - sy;
-			}
-			const double jxx = ((dvx[1] + dvx[2]) - (dvx[0] + dvx[3])) / (4.0 * hw);
-			const double jyx = ((dvy[1] + dvy[2]) - (dvy[0] + dvy[3])) / (4.0 * hw);
-			const double jxy = ((dvx[2] + dvx[3]) - (dvx[0] + dvx[1])) / (4.0 * hh);
-			const double jyy = ((dvy[2] + dvy[3]) - (dvy[0] + dvy[1])) / (4.0 * hh);
-
-			// Exact dominant eigenvector u_hat of J_delta^T J_delta = [a b; b d].
-			const double a = jxx * jxx + jyx * jyx;
-			const double b = jxx * jxy + jyx * jyy;
-			const double d = jxy * jxy + jyy * jyy;
-			const double tr = a + d;
-			const double diff = a - d;
-			const double disc = std::sqrt(std::max(0.0, diff * diff + 4.0 * b * b));
-			const double lambdaMax = 0.5 * (tr + disc);
-			if (!(lambdaMax > 1e-24))
-				return false;
-			double ux = 0.0, uy = 0.0;
-			if (a >= d)
-			{
-				ux = lambdaMax - d;
-				uy = b;
-			}
-			else
-			{
-				ux = b;
-				uy = lambdaMax - a;
-			}
-			const double norm = std::hypot(ux, uy);
-			if (!(norm > 1e-12))
-				return false;
-			ux /= norm;
-			uy /= norm;
-
-			struct ProjEntry
-			{
-				double proj;
-				size_t idx;
-			};
-			std::vector<ProjEntry> proj;
-			proj.reserve(samples.size());
+			std::vector<size_t> validIdx;
+			std::vector<double> planeCost;
+			std::vector<uint8_t> planeInl;
+			validIdx.reserve(samples.size());
+			planeCost.reserve(samples.size());
+			planeInl.reserve(samples.size());
 			double costPlane = 0.0, tinyS = 0.0;
 			for (size_t i = 0; i < samples.size(); ++i)
 			{
+				const Sample& s = samples[i];
+				if (!IsFiniteBits(s.x) || !IsFiniteBits(s.y) || !IsFiniteBits(s.dx) || !IsFiniteBits(s.dy) || !IsFiniteBits(s.w))
+					continue;
 				double r2, pm2;
-				ResidualSq(pHigh, hiAff, samples[i], &r2, &pm2);
+				ResidualSq(pHigh, hiAff, s, &r2, &pm2);
 				const double t2 = Threshold2(f, pm2);
-				if (r2 <= t2)
-				{
-					proj.push_back({ ux * samples[i].x + uy * samples[i].y, i });
-					costPlane += samples[i].w * r2;
-					tinyS += samples[i].w * (0.5 * f.prec) * (0.5 * f.prec);
-				}
+				const double sc = s.w * ((r2 < t2) ? r2 : t2);
+				validIdx.push_back(i);
+				planeCost.push_back(sc);
+				planeInl.push_back(r2 <= t2 ? 1 : 0);
+				costPlane += sc;
+				tinyS += s.w * (0.5 * f.prec) * (0.5 * f.prec);
 			}
-			const size_t M = proj.size();
-			const int minSim = MinimalCount(ModelType::Similarity);
-			if (static_cast<int>(M) < 2 * minSim)
+			const size_t M = validIdx.size();
+			if (static_cast<int>(M) < 2 * minHalf)
 				return false;
 			const double denom = std::max(costPlane, tinyS);
 			if (!(denom > 0.0))
 				return false;
 
-			std::sort(proj.begin(), proj.end(), [](const ProjEntry& lhs, const ProjEntry& rhs)
-			{
-				if (lhs.proj != rhs.proj)
-					return lhs.proj < rhs.proj;
-				return lhs.idx < rhs.idx;
-			});
-			std::vector<Sample> sortedS(M);
-			for (size_t i = 0; i < M; ++i)
-				sortedS[i] = samples[proj[i].idx];
-
-			// H_step = simLo (4 DOF) + simHi (4 DOF) + 1 cut = 9 DOF.
-			const double extraDof = static_cast<double>(9 - ParamCount(pHigh.type));
+			// H_step = halfLo + halfHi + 1 cut = 2 * ParamCount(halfTy) + 1 DOF (5 for Similarity, 9 for Affine/Homography).
+			const int stepDof = 2 * ParamCount(halfTy) + 1;
+			const double extraDof = static_cast<double>(stepDof - ParamCount(pHigh.type));
 			const double reqDrop = c.complexityPenaltyPerParam * extraDof;
-			const int polishIters = std::min(2, std::max(1, irls));
-			std::vector<Sample> halfLo, halfHi, refineBuf;
-			for (int qNum = 1; qNum <= 3; ++qNum)
+			const int polishIters = std::min(2, std::max(0, irls));
+
+			const double kInvSqrt2 = 1.0 / kSqrt2;
+			const double kAxes[4][2] = {
+				{ 1.0, 0.0 },
+				{ 0.0, 1.0 },
+				{ kInvSqrt2, kInvSqrt2 },
+				{ kInvSqrt2, -kInvSqrt2 }
+			};
+
+			struct ProjEntry
 			{
-				const size_t cut = (M * static_cast<size_t>(qNum)) / 4u;
-				const int nLo = static_cast<int>(cut);
-				const int nHi = static_cast<int>(M - cut);
-				if (nLo < minSim || nHi < minSim)
+				double proj;
+				size_t pos;   // index into validIdx / planeCost / planeInl
+			};
+			std::vector<ProjEntry> proj;
+			proj.reserve(M);
+			std::vector<Sample> sortedS(M);
+			std::vector<double> sortedPlaneCost(M);
+			std::vector<uint8_t> sortedPlaneInl(M);
+			std::vector<Sample> halfBuf, halfInlBuf, refineBuf;
+			halfBuf.reserve(M);
+			halfInlBuf.reserve(M);
+			refineBuf.reserve(M);
+
+			auto evalHalfCost = [&](const Params& p, size_t lo, size_t hi)
+			{
+				double cost = 0.0;
+				for (size_t i = lo; i < hi; ++i)
+				{
+					double r2, pm2;
+					ResidualSq(p, true, sortedS[i], &r2, &pm2);
+					const double t2 = Threshold2(f, pm2);
+					cost += sortedS[i].w * ((r2 < t2) ? r2 : t2);
+				}
+				return cost;
+			};
+
+			auto fitHalfModel = [&](size_t lo, size_t hi, Params& outHalf, double& outCost) -> bool
+			{
+				const int n = static_cast<int>(hi - lo);
+				if (n < minHalf)
+					return false;
+				halfBuf.assign(sortedS.begin() + static_cast<std::ptrdiff_t>(lo),
+					sortedS.begin() + static_cast<std::ptrdiff_t>(hi));
+				bool have = false;
+				double bestC = 0.0;
+				Params bestP;
+				auto trySeed = [&](const Sample* seedData, int seedN)
+				{
+					if (seedN < minHalf)
+						return;
+					Params p;
+					if (!FitWeighted(halfTy, seedData, seedN, f.halfDiag, p))
+						return;
+					p.type = halfTy;
+					if (IsDegenerate(p, f.pic))
+						return;
+					if (polishIters > 0)
+					{
+						Params pol = p;
+						if (RefineInBand(f, halfBuf, pol, polishIters, &refineBuf) && !IsDegenerate(pol, f.pic))
+							p = pol;
+					}
+					const double cVal = evalHalfCost(p, lo, hi);
+					if (!have || cVal < bestC)
+					{
+						bestP = p;
+						bestC = cVal;
+						have = true;
+					}
+				};
+				trySeed(halfBuf.data(), n);
+				halfInlBuf.clear();
+				for (size_t i = lo; i < hi; ++i)
+					if (sortedPlaneInl[i])
+						halfInlBuf.push_back(sortedS[i]);
+				if (static_cast<int>(halfInlBuf.size()) >= minHalf && halfInlBuf.size() < halfBuf.size())
+					trySeed(halfInlBuf.data(), static_cast<int>(halfInlBuf.size()));
+				if (!have)
+					return false;
+				outHalf = bestP;
+				outCost = bestC;
+				return true;
+			};
+
+			for (int ai = 0; ai < 4; ++ai)
+			{
+				const double ux = kAxes[ai][0], uy = kAxes[ai][1];
+				proj.clear();
+				for (size_t pos = 0; pos < M; ++pos)
+				{
+					const Sample& s = samples[validIdx[pos]];
+					const double pVal = ux * s.x + uy * s.y;
+					if (!IsFiniteBits(pVal))
+						continue;
+					proj.push_back({ pVal, pos });
+				}
+				const size_t Mp = proj.size();
+				if (static_cast<int>(Mp) < 2 * minHalf)
 					continue;
-				Params simLo, simHi;
-				if (!FitWeighted(ModelType::Similarity, sortedS.data(), nLo, f.halfDiag, simLo))
-					continue;
-				if (!FitWeighted(ModelType::Similarity, sortedS.data() + cut, nHi, f.halfDiag, simHi))
-					continue;
-				simLo.type = ModelType::Similarity;
-				simHi.type = ModelType::Similarity;
-				if (IsDegenerate(simLo, f.pic) || IsDegenerate(simHi, f.pic))
-					continue;
-				// In-band polish on each half sheds cross-boundary spill when the true step is slightly off the quartile.
-				halfLo.assign(sortedS.begin(), sortedS.begin() + static_cast<std::ptrdiff_t>(cut));
-				halfHi.assign(sortedS.begin() + static_cast<std::ptrdiff_t>(cut), sortedS.end());
-				Params polLo = simLo, polHi = simHi;
-				if (RefineInBand(f, halfLo, polLo, polishIters, &refineBuf) && !IsDegenerate(polLo, f.pic))
-					simLo = polLo;
-				if (RefineInBand(f, halfHi, polHi, polishIters, &refineBuf) && !IsDegenerate(polHi, f.pic))
-					simHi = polHi;
-				if (!(MaxCornerDifference(simLo, simHi, f.pic) * f.diag > f.absThr))
+				std::sort(proj.begin(), proj.end(), [](const ProjEntry& lhs, const ProjEntry& rhs)
+				{
+					if (lhs.proj != rhs.proj)
+						return lhs.proj < rhs.proj;
+					return lhs.pos < rhs.pos;
+				});
+				double axisPlaneCost = 0.0;
+				for (size_t i = 0; i < Mp; ++i)
+				{
+					const size_t pos = proj[i].pos;
+					sortedS[i] = samples[validIdx[pos]];
+					sortedPlaneCost[i] = planeCost[pos];
+					sortedPlaneInl[i] = planeInl[pos];
+					axisPlaneCost += planeCost[pos];
+				}
+				const double axisDenom = std::max(axisPlaneCost, tinyS);
+				if (!(axisDenom > 0.0))
 					continue;
 
-				double costStep = 0.0;
-				for (size_t i = 0; i < cut; ++i)
+				for (int qNum = 1; qNum <= 3; ++qNum)
 				{
-					double r2, pm2;
-					ResidualSq(simLo, true, sortedS[i], &r2, &pm2);
-					const double t2 = Threshold2(f, pm2);
-					costStep += sortedS[i].w * ((r2 < t2) ? r2 : t2);
+					const size_t cut = (Mp * static_cast<size_t>(qNum)) / 4u;
+					if (static_cast<int>(cut) < minHalf || static_cast<int>(Mp - cut) < minHalf)
+						continue;
+					Params halfLo, halfHi;
+					double costStepLo = 0.0, costStepHi = 0.0;
+					if (!fitHalfModel(0, cut, halfLo, costStepLo) || !fitHalfModel(cut, Mp, halfHi, costStepHi))
+						continue;
+					if (!(MaxCornerDifference(halfLo, halfHi, f.pic) * f.diag > f.absThr))
+						continue;
+					double costPlaneLo = 0.0, costPlaneHi = 0.0;
+					for (size_t i = 0; i < cut; ++i)
+						costPlaneLo += sortedPlaneCost[i];
+					for (size_t i = cut; i < Mp; ++i)
+						costPlaneHi += sortedPlaneCost[i];
+					// Both spatial halves must strictly improve over pHigh (a genuine planar Homography or zoom
+					// with an edge mover beats the lower-DOF half model on the background half, so it is never falsely rejected).
+					if (!(costStepLo < costPlaneLo && costStepHi < costPlaneHi))
+						continue;
+					const double costStep = costStepLo + costStepHi;
+					if ((axisPlaneCost - costStep) / axisDenom > reqDrop)
+						return true;
 				}
-				for (size_t i = cut; i < M; ++i)
-				{
-					double r2, pm2;
-					ResidualSq(simHi, true, sortedS[i], &r2, &pm2);
-					const double t2 = Threshold2(f, pm2);
-					costStep += sortedS[i].w * ((r2 < t2) ? r2 : t2);
-				}
-				if ((costPlane - costStep) / denom > reqDrop)
-					return true;
 			}
 			return false;
 		}
@@ -952,8 +1002,7 @@ namespace CameraModel
 			Params chosen;
 			bool haveChosen = false;
 			double chosenCost = 0;
-			Params bestSim;
-			bool haveBestSim = false;
+			uint64_t localBendRej = 0;
 			// Early exit: keep H0's (refined) type and try ONE step up from the same weighted set under the same
 			// complexity-penalty test; otherwise run the whole ladder from translation.
 			int tiFirst = 0, tiLast = 3;
@@ -964,11 +1013,6 @@ namespace CameraModel
 				chosen = w;
 				chosenCost = supportCost(w);
 				haveChosen = true;
-				if (w.type <= ModelType::Similarity)
-				{
-					bestSim = w;
-					haveBestSim = true;
-				}
 			}
 			for (int ti = tiFirst + (runEarly ? 1 : 0); ti <= tiLast; ++ti)
 			{
@@ -994,47 +1038,27 @@ namespace CameraModel
 					chosen = p;
 					chosenCost = cost;
 					haveChosen = true;
-					if (ty <= ModelType::Similarity)
-					{
-						bestSim = p;
-						haveBestSim = true;
-					}
 					continue;
 				}
 				const double extra = ParamCount(ty) - ParamCount(chosen.type);
 				const double drop = (chosenCost - cost) / std::max(chosenCost, tiny);
 				if (drop > c.complexityPenaltyPerParam * extra)
 				{
-					// Mechanism 1A: verify Affine/Homography upgrades are not bridging a two-layer step discontinuity.
-					if (ty >= ModelType::Affine)
+					// Mechanism 1A + 2C: verify Similarity/Affine/Homography upgrades are not bridging a two-layer step discontinuity.
+					if (ty >= ModelType::Similarity && IsStepBendUpgrade(f, c, f.s, p, irls))
 					{
-						Params simRef = bestSim;
-						bool haveSimRef = haveBestSim;
-						if (!haveSimRef)
-						{
-							SimilarityRates sr;
-							if (ToSimilarity(chosen, f.pic, 1.0, sr))
-							{
-								simRef = FromSimilarity(sr, 1.0);
-								haveSimRef = true;
-							}
-						}
-						if (haveSimRef && IsStepBendUpgrade(f, c, f.s, p, simRef, irls))
-						{
-							if (bendStepRejectedOut != nullptr)
-								++(*bendStepRejectedOut);
-							continue;
-						}
+						++localBendRej;
+						continue;
 					}
+					// If a higher-DOF model (e.g. true planar Homography) genuinely passes the step-bend check, any earlier
+					// intermediate Similarity rejection was merely under-parameterisation, not a blocked step bend.
+					localBendRej = 0;
 					chosen = p;
 					chosenCost = cost;
-					if (ty <= ModelType::Similarity)
-					{
-						bestSim = p;
-						haveBestSim = true;
-					}
 				}
 			}
+			if (bendStepRejectedOut != nullptr)
+				*bendStepRejectedOut += localBendRej;
 			// Early exit, step down: the loop above only tries one step UP from H0's type, so a model that was a
 			// homography would never relax when the motion becomes a pure pan. When the type is still H0's and
 			// above Translation, fit ONE type down from the same weighted set; the lower type wins when the
@@ -1061,6 +1085,55 @@ namespace CameraModel
 							}
 						}
 					}
+				}
+			}
+			// Mechanism 2C: guard inherited early-exit Similarity/Affine/Homography models against two-layer step bends.
+			if (runEarly && haveChosen && chosen.type >= ModelType::Similarity && IsStepBendUpgrade(f, c, f.s, chosen, irls))
+			{
+				if (bendStepRejectedOut != nullptr)
+					++(*bendStepRejectedOut);
+				Params rigid;
+				bool haveRigid = false;
+				double rigidCost = 0.0;
+				const int maxRigidIdx = (chosen.type == ModelType::Similarity) ? 0 : 1;
+				for (int ti = 0; ti <= maxRigidIdx; ++ti)
+				{
+					const ModelType ty = kAll[ti];
+					if (ty > ladderMax)
+						break;
+					Params rp;
+					if (static_cast<int>(wbuf.size()) < MinimalCount(ty)
+						|| !FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, rp))
+						continue;
+					rp.type = ty;
+					if (IsDegenerate(rp, f.pic))
+						continue;
+					RefineInBand(f, f.s, rp, irls, refineScratch);
+					if (IsDegenerate(rp, f.pic))
+						continue;
+					if (ty == ModelType::Similarity && IsStepBendUpgrade(f, c, f.s, rp, irls))
+						continue;
+					const double rc = supportCost(rp);
+					if (!haveRigid)
+					{
+						rigid = rp;
+						rigidCost = rc;
+						haveRigid = true;
+					}
+					else
+					{
+						const double extra = ParamCount(ty) - ParamCount(rigid.type);
+						if ((rigidCost - rc) / std::max(rigidCost, tiny) > c.complexityPenaltyPerParam * extra)
+						{
+							rigid = rp;
+							rigidCost = rc;
+						}
+					}
+				}
+				if (haveRigid)
+				{
+					chosen = rigid;
+					chosenCost = rigidCost;
 				}
 			}
 			// The legacy C4 shear/dipole step-back is REMOVED (camera audit H1 / R-L1, 2026-11-28): measured on the
@@ -1337,10 +1410,10 @@ namespace CameraModel
 					all.push_back(s);
 				}
 			Params p = model;
-			if (Refine(f, all, p, std::max(1, irls), &refineBuf))
+			if (RefineInBand(f, all, p, std::max(1, irls), &refineBuf))
 				model = p;
 			// GEM-149 (P2-3): counter loop instead of allocating a 5 MB `used` vector solely for its size.
-			return CountWeighted(f, all, model);
+			return CountWeightedInBand(f, all, model);
 		}
 
 		// DIRECT PHOTOMETRIC REFINEMENT (R3). Runs only when the pair carries a PhotometricInput. The measured resolution rule first (a luma
@@ -2183,14 +2256,22 @@ namespace CameraModel
 								la = ra;
 								lb = rb;
 							}
-							// Mechanism 1B: symmetric model-class layer competition.
-							// After fast Similarity Voronoi EM converges, allow BOTH la and lb symmetrically to upgrade
-							// along the complexity-penalised model ladder up to maxModel on their own complement pool
-							// (f.s \ sb for la, f.s \ sa for lb), gated by quadrant coverage, complexityPenaltyPerParam,
-							// and Part 1A's H_step guard so neither layer can bridge both; then run 2 final Voronoi
-							// partition + refit passes over all f.s so a perspective layer reclaims its edge samples.
+							// Mechanism 1B + 2A + 2B + Audit HIGH #3: symmetric model-class layer competition.
+							// After fast Similarity Voronoi EM converges, snapshot the valid Similarity split, then allow
+							// BOTH la and lb symmetrically to upgrade along the complexity-penalised model ladder up to
+							// maxModel on their own complement pool (f.s \ sb for la, f.s \ sa for lb) — including a
+							// deterministic 24-draw minimal-sample RANSAC seed pass (Mechanism 2B) whenever priorSeed is
+							// not already of type ty — gated by quadrant coverage, complexityPenaltyPerParam, and Part 1A/2C's
+							// H_step guard. Post-upgrade refit passes refit strictly on EXCLUSIVE samples (inA && !inB and
+							// inB && !inA, Mechanism 2A) so a higher-DOF Homography cannot steal overlap samples from a
+							// stationary layer; if an upgrade fails or collapses, revert cleanly to the Similarity snapshot.
 							if (ok && maxModel > splitTy)
 							{
+								const Params simLa = la, simLb = lb;
+								const std::vector<Sample> simSa = sa, simSb = sb;
+								const std::vector<int8_t> simLab = lab;
+								const int simNa = na, simNb = nb;
+
 								std::vector<Sample> notB, notA;
 								notB.reserve(f.s.size());
 								notA.reserve(f.s.size());
@@ -2207,8 +2288,8 @@ namespace CameraModel
 									if (ty == ModelType::Affine) return 2;
 									return 0;
 								};
-								auto upgradeLayer = [&](const Params& baseLayer, const Params* priorSeed,
-									const std::vector<Sample>& pool, const std::vector<Sample>& initSet) -> Params
+								auto upgradeLayer = [&](const Params& baseLayer, const Params& otherBase, const Params* priorSeed,
+									const std::vector<Sample>& pool, const std::vector<Sample>& initSet, uint64_t layerSeed) -> Params
 								{
 									Params best = baseLayer;
 									double tinyPool = 0.0;
@@ -2227,6 +2308,27 @@ namespace CameraModel
 										}
 										return cost;
 									};
+									// Identity-preservation guard (zero magic numbers: elementary majority >= 1/2 of own
+									// converged core initSet, plus distinct from otherBase under floorAbsThr): an upgrade
+									// of this layer may reclaim unassigned edge samples, never abandon its own core to
+									// steal the other layer's unassigned perspective edges.
+									auto preservesLayer = [&](const Params& p) -> bool
+									{
+										if (!(MaxCornerDifference(p, otherBase, f.pic) * f.diag > floorAbsThr))
+											return false;
+										if (initSet.empty())
+											return true;
+										size_t retained = 0;
+										const bool aff = AffineRow(p);
+										for (const Sample& s : initSet)
+										{
+											double r2, pm2;
+											ResidualSq(p, aff, s, &r2, &pm2);
+											if (r2 <= Threshold2At(emAbsThr, f.rel, pm2))
+												++retained;
+										}
+										return retained * 2u >= initSet.size();
+									};
 									double bestCost = poolCost(best);
 									static const ModelType kUpgrades[2] = { ModelType::Affine, ModelType::Homography };
 									std::vector<Sample> seedSet, inlSet;
@@ -2237,6 +2339,7 @@ namespace CameraModel
 										const ModelType ty = kUpgrades[ui];
 										if (ty > maxModel)
 											break;
+										const int kk = MinimalCount(ty);
 										seedSet.clear();
 										const bool bAff = AffineRow(best);
 										for (const Sample& s : pool)
@@ -2247,30 +2350,35 @@ namespace CameraModel
 												seedSet.push_back(s);
 										}
 										const std::vector<Sample>& fitSrc =
-											(static_cast<int>(seedSet.size()) >= MinimalCount(ty)) ? seedSet : initSet;
+											(static_cast<int>(seedSet.size()) >= kk) ? seedSet : initSet;
 										Params cand;
 										bool haveCand = false;
 										double candCost = 0.0;
-										if (static_cast<int>(fitSrc.size()) >= MinimalCount(ty)
+										if (static_cast<int>(fitSrc.size()) >= kk
 											&& FitWeighted(ty, fitSrc.data(), static_cast<int>(fitSrc.size()), f.halfDiag, cand))
 										{
 											cand.type = ty;
 											if (!IsDegenerate(cand, f.pic))
 											{
-												Refine(f, pool, cand, 1, &F.m_scratchRefineBuf);
-												RefineInBand(f, pool, cand, std::max(1, irls), &F.m_scratchRefineBuf);
-												if (!IsDegenerate(cand, f.pic))
+												if (irls > 0)
+												{
+													Refine(f, pool, cand, 1, &F.m_scratchRefineBuf);
+													RefineInBand(f, pool, cand, irls, &F.m_scratchRefineBuf);
+												}
+												if (!IsDegenerate(cand, f.pic) && preservesLayer(cand))
 												{
 													haveCand = true;
 													candCost = poolCost(cand);
 												}
 											}
 										}
-										if (priorSeed != nullptr && priorSeed->type == ty && !IsDegenerate(*priorSeed, f.pic))
+										const bool havePriorOfType = priorSeed != nullptr && priorSeed->type == ty && !IsDegenerate(*priorSeed, f.pic);
+										if (havePriorOfType)
 										{
 											Params p2 = *priorSeed;
-											RefineInBand(f, pool, p2, std::max(1, irls), &F.m_scratchRefineBuf);
-											if (!IsDegenerate(p2, f.pic))
+											if (irls > 0)
+												RefineInBand(f, pool, p2, irls, &F.m_scratchRefineBuf);
+											if (!IsDegenerate(p2, f.pic) && preservesLayer(p2))
 											{
 												const double c2 = poolCost(p2);
 												if (!haveCand || c2 < candCost)
@@ -2278,6 +2386,81 @@ namespace CameraModel
 													cand = p2;
 													candCost = c2;
 													haveCand = true;
+												}
+											}
+										}
+										else if (static_cast<int>(pool.size()) >= kk)
+										{
+											// Mechanism 2B: deterministic 24-draw minimal-sample RANSAC seed pass on `pool`
+											// (reusing the existing competitor 24-draw budget) so lb discovers curved
+											// Affine/Homography backgrounds symmetrically to la.
+											SplitMix64 rUp(layerSeed ^ (static_cast<uint64_t>(ty) * 0x9E3779B97F4A7C15ull));
+											const uint32_t poolN = static_cast<uint32_t>(pool.size());
+											Params bestMp;
+											bool haveMp = false;
+											double bestMpCost = 0.0;
+											for (int draw = 0; draw < 24; ++draw)
+											{
+												uint32_t idx[4];
+												bool uniq = true;
+												for (int j = 0; j < kk; ++j)
+												{
+													bool got = false;
+													for (int tries = 0; tries < 8; ++tries)
+													{
+														const uint32_t v = rUp.Below(poolN);
+														bool dup = false;
+														for (int m = 0; m < j; ++m)
+															if (idx[m] == v)
+																dup = true;
+														if (!dup)
+														{
+															idx[j] = v;
+															got = true;
+															break;
+														}
+													}
+													if (!got)
+													{
+														uniq = false;
+														break;
+													}
+												}
+												if (!uniq)
+													continue;
+												Sample ms[4];
+												for (int j = 0; j < kk; ++j)
+													ms[j] = pool[idx[j]];
+												Params mp;
+												if (!SolveMinimal(ty, ms, kk, mp))
+													continue;
+												mp.type = ty;
+												if (IsDegenerate(mp, f.pic) || !preservesLayer(mp))
+													continue;
+												const double mc = poolCost(mp);
+												if (!haveMp || mc < bestMpCost)
+												{
+													bestMp = mp;
+													bestMpCost = mc;
+													haveMp = true;
+												}
+											}
+											if (haveMp)
+											{
+												if (irls > 0)
+												{
+													Refine(f, pool, bestMp, 1, &F.m_scratchRefineBuf);
+													RefineInBand(f, pool, bestMp, irls, &F.m_scratchRefineBuf);
+												}
+												if (!IsDegenerate(bestMp, f.pic) && preservesLayer(bestMp))
+												{
+													const double c3 = poolCost(bestMp);
+													if (!haveCand || c3 < candCost)
+													{
+														cand = bestMp;
+														candCost = c3;
+														haveCand = true;
+													}
 												}
 											}
 										}
@@ -2298,7 +2481,7 @@ namespace CameraModel
 										const double drop = (bestCost - candCost) / std::max(bestCost, tinyPool);
 										if (!(drop > c.complexityPenaltyPerParam * extra))
 											continue;
-										if (IsStepBendUpgrade(f, c, pool, cand, baseLayer, irls))
+										if (IsStepBendUpgrade(f, c, pool, cand, irls))
 										{
 											++F.m_bendStepRejected;
 											continue;
@@ -2308,18 +2491,23 @@ namespace CameraModel
 									}
 									return best;
 								};
-								const Params upA = upgradeLayer(la, &cdA.model, notB, sa);
-								const Params upB = upgradeLayer(lb, &xP, notA, sb);
+								const Params upA = upgradeLayer(la, lb, &cdA.model, notB, sa, seed ^ 0x1111222233334444ull);
+								const Params upB = upgradeLayer(lb, la, &xP, notA, sb, seed ^ 0x5555666677778888ull);
 								if (upA.type != la.type || upB.type != lb.type)
 								{
 									la = upA;
 									lb = upB;
 									const int finalPasses = 2;
 									bool finalConv = false;
+									std::vector<Sample> exSa, exSb;
+									exSa.reserve(f.s.size());
+									exSb.reserve(f.s.size());
 									for (int pass = 0; pass <= finalPasses; ++pass)
 									{
 										sa.clear();
 										sb.clear();
+										exSa.clear();
+										exSb.clear();
 										const bool affA = AffineRow(la), affB = AffineRow(lb);
 										for (size_t i = 0; i < f.s.size(); ++i)
 										{
@@ -2328,6 +2516,10 @@ namespace CameraModel
 											ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
 											const bool inA = ra2 <= Threshold2At(emAbsThr, f.rel, pa2);
 											const bool inB = rb2 <= Threshold2At(emAbsThr, f.rel, pb2);
+											if (inA && !inB)
+												exSa.push_back(f.s[i]);
+											else if (inB && !inA)
+												exSb.push_back(f.s[i]);
 											lab[i] = -1;
 											if (inB && (!inA || rb2 < ra2))
 											{
@@ -2344,18 +2536,21 @@ namespace CameraModel
 										nb = static_cast<int>(sb.size());
 										if (pass == finalPasses || finalConv)
 											break;
+										// Mechanism 2A: refit upgraded layers strictly on EXCLUSIVE samples (inA && !inB
+										// and inB && !inA) so a higher-DOF Homography cannot bend into an overlap zone
+										// and steal samples from a lower-DOF stationary layer.
 										Params ra = la, rb = lb;
 										bool okA = false, okB = false;
-										if (na >= MinimalCount(la.type)
-											&& CountQuadrants(sa, c.quadrantMinShare) >= requiredQuadrants(la.type)
-											&& FitWeighted(la.type, sa.data(), na, f.halfDiag, ra))
+										if (static_cast<int>(exSa.size()) >= MinimalCount(la.type)
+											&& CountQuadrants(exSa, c.quadrantMinShare) >= requiredQuadrants(la.type)
+											&& FitWeighted(la.type, exSa.data(), static_cast<int>(exSa.size()), f.halfDiag, ra))
 										{
 											ra.type = la.type;
 											okA = !IsDegenerate(ra, f.pic);
 										}
-										if (nb >= MinimalCount(lb.type)
-											&& CountQuadrants(sb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
-											&& FitWeighted(lb.type, sb.data(), nb, f.halfDiag, rb))
+										if (static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
+											&& CountQuadrants(exSb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
+											&& FitWeighted(lb.type, exSb.data(), static_cast<int>(exSb.size()), f.halfDiag, rb))
 										{
 											rb.type = lb.type;
 											okB = !IsDegenerate(rb, f.pic);
@@ -2367,21 +2562,68 @@ namespace CameraModel
 										if (okB) lb = rb;
 										finalConv = convA && convB;
 									}
-									ok = na >= MinimalCount(la.type) && nb >= MinimalCount(lb.type)
+									const bool upgradeOk = na >= MinimalCount(la.type) && nb >= MinimalCount(lb.type)
+										&& static_cast<int>(exSa.size()) >= MinimalCount(la.type)
+										&& static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
 										&& !IsDegenerate(la, f.pic) && !IsDegenerate(lb, f.pic);
+									if (!upgradeOk)
+									{
+										// Audit HIGH #3: revert cleanly to the converged Similarity split on collapse/degeneracy.
+										la = simLa;
+										lb = simLb;
+										sa = simSa;
+										sb = simSb;
+										lab = simLab;
+										na = simNa;
+										nb = simNb;
+									}
 								}
 							}
-							const double z = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
-							// Mechanism 1B: Kish effective sample size n_eff = (W_a + W_b)^2 / sum(w_i^2) and trust-weighted
-							// dominance z_w = ((W_a - W_b) / (W_a + W_b)) * sqrt(n_eff). Reduces identically to z for uniform weights.
-							double wA = 0.0, wB = 0.0, wSq = 0.0;
-							for (const Sample& s : sa) { wA += s.w; wSq += s.w * s.w; }
-							for (const Sample& s : sb) { wB += s.w; wSq += s.w * s.w; }
-							const double wSum = wA + wB;
-							const double nEff = wSq > 0.0 ? (wSum * wSum) / wSq : 0.0;
-							const double zw = (wSum > 0.0 && nEff > 0.0) ? ((wA - wB) / wSum) * std::sqrt(nEff) : 0.0;
-							const bool areaSig = std::fabs(z) >= c.layerSplitSigmas;
-							const bool trustSig = std::fabs(zw) >= c.layerSplitSigmas && (z * zw > 0.0);
+							// Mechanism 2A + 1B: compute area dominance and Kish trust-weighted dominance on BOTH the
+							// Voronoi partition (sa vs sb) AND strictly EXCLUSIVE decisive samples (inA ^ inB). Requiring
+							// both to exceed layerSplitSigmas with agreeing sign prevents overlap-zone theft (where one
+							// layer's projective extrapolation crosses through the other layer's velocity band) while
+							// reducing identically to a single check when layers do not overlap.
+							int exNa = 0, exNb = 0;
+							double wExA = 0.0, wExB = 0.0, wExSq = 0.0;
+							{
+								const bool affA = AffineRow(la), affB = AffineRow(lb);
+								for (size_t i = 0; i < f.s.size(); ++i)
+								{
+									double ra2, pa2, rb2, pb2;
+									ResidualSq(la, affA, f.s[i], &ra2, &pa2);
+									ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
+									const bool inA = ra2 <= Threshold2At(emAbsThr, f.rel, pa2);
+									const bool inB = rb2 <= Threshold2At(emAbsThr, f.rel, pb2);
+									if (inA && !inB)
+									{
+										++exNa;
+										wExA += f.s[i].w;
+										wExSq += f.s[i].w * f.s[i].w;
+									}
+									else if (inB && !inA)
+									{
+										++exNb;
+										wExB += f.s[i].w;
+										wExSq += f.s[i].w * f.s[i].w;
+									}
+								}
+							}
+							double wVorA = 0.0, wVorB = 0.0, wVorSq = 0.0;
+							for (const Sample& s : sa) { wVorA += s.w; wVorSq += s.w * s.w; }
+							for (const Sample& s : sb) { wVorB += s.w; wVorSq += s.w * s.w; }
+							const double zVor = (na + nb) > 0 ? (na - nb) / std::sqrt(static_cast<double>(na + nb)) : 0.0;
+							const double wVorSum = wVorA + wVorB;
+							const double nEffVor = wVorSq > 0.0 ? (wVorSum * wVorSum) / wVorSq : 0.0;
+							const double zwVor = (wVorSum > 0.0 && nEffVor > 0.0) ? ((wVorA - wVorB) / wVorSum) * std::sqrt(nEffVor) : 0.0;
+							const double zEx = (exNa + exNb) > 0 ? (exNa - exNb) / std::sqrt(static_cast<double>(exNa + exNb)) : 0.0;
+							const double wExSum = wExA + wExB;
+							const double nEffEx = wExSq > 0.0 ? (wExSum * wExSum) / wExSq : 0.0;
+							const double zwEx = (wExSum > 0.0 && nEffEx > 0.0) ? ((wExA - wExB) / wExSum) * std::sqrt(nEffEx) : 0.0;
+							const double z = (zVor * zEx > 0.0) ? zVor : 0.0;
+							const double zw = (zwVor * zwEx > 0.0) ? zwVor : 0.0;
+							const bool areaSig = std::fabs(zVor) >= c.layerSplitSigmas && (zVor * zEx > 0.0);
+							const bool trustSig = std::fabs(zwVor) >= c.layerSplitSigmas && (zwVor * zwEx > 0.0) && (zVor * zwVor > 0.0);
 							// The split gates compare the separation of the two layers with each layer's OWN noise band. A scale raised on the
 							// winner's residuals (Camfix R2) includes the step between the layers when the winner is bent across it, so a gate
 							// measured under that scale would defeat itself for a smaller step: they use the floor threshold instead.
@@ -2455,7 +2697,7 @@ namespace CameraModel
 								// trust-weighted |z_w| >= layerSplitSigmas with agreeing sign; when they disagree, abstain cleanly.
 								if (coherentLayers && areaSig && trustSig)
 								{
-									const bool winnerLarger = na > nb;
+									const bool winnerLarger = exNa > exNb;
 									const std::vector<Sample>& own = winnerLarger ? sa : sb;
 									const std::vector<Sample>& other = winnerLarger ? sb : sa;
 									// Check for a genuine resolvable third competing motion outside {la, lb} before accepting.
@@ -2508,32 +2750,47 @@ namespace CameraModel
 										evalThird(bestP);
 									const double thirdRatio = ownCount > 0 ? static_cast<double>(thirdSup) / ownCount : 1.0;
 									const double thirdAmb = 1.0 - RampMath::Clamp01<double>(thirdRatio / 0.5);
-									Params cam = winnerLarger ? la : lb;
-									ModelType camTy = cam.type;
-									const int ownQuads = CountQuadrants(own, c.quadrantMinShare);
-									if (camTy == ModelType::Homography && ownQuads < 3)
-										camTy = ModelType::Affine;
-									if (camTy == ModelType::Affine && ownQuads < 2)
-										camTy = ModelType::Similarity;
-									Params fittedCam;
-									if (thirdAmb >= kAmbiguousGate
-										&& static_cast<int>(own.size()) >= MinimalCount(camTy)
-										&& FitWeighted(camTy, own.data(), static_cast<int>(own.size()), f.halfDiag, fittedCam)
-										&& !IsDegenerate(fittedCam, f.pic))
+									// Audit HIGH #2 + HIGH #3: shared quadrant-capped fit + safe fallback + 1 * Threshold2 ladder step-down
+									// used symmetrically for both the chosen camera layer and the published object layer.
+									auto fitAndStepDown = [&](ModelType startTy, const std::vector<Sample>& set, Params& outModel) -> bool
 									{
-										fittedCam.type = camTy;
-										// Mechanism 1A/1B: generalized step-down along the ladder (Homography -> Affine -> Similarity -> Translation)
-										// on `own` using the exact 1 * Threshold2 complexity-penalty criterion.
-										if (fittedCam.type > ModelType::Translation)
+										static const ModelType kStepLadder[4] = {
+											ModelType::Translation, ModelType::Similarity, ModelType::Affine, ModelType::Homography
+										};
+										ModelType ty = startTy;
+										const int quads = CountQuadrants(set, c.quadrantMinShare);
+										if (ty == ModelType::Homography && quads < 3)
+											ty = ModelType::Affine;
+										if (ty == ModelType::Affine && quads < 2)
+											ty = ModelType::Similarity;
+										// Safe fallback down the ladder if a higher-DOF fit fails or is degenerate (HIGH #3).
+										bool fitted = false;
+										Params cur;
+										int curIdx = static_cast<int>(ty) - static_cast<int>(ModelType::Translation);
+										for (; curIdx >= 0; --curIdx)
+										{
+											const ModelType tryTy = kStepLadder[curIdx];
+											if (static_cast<int>(set.size()) >= MinimalCount(tryTy)
+												&& FitWeighted(tryTy, set.data(), static_cast<int>(set.size()), f.halfDiag, cur)
+												&& !IsDegenerate(cur, f.pic))
+											{
+												cur.type = tryTy;
+												fitted = true;
+												break;
+											}
+										}
+										if (!fitted)
+											return false;
+										if (cur.type > ModelType::Translation)
 										{
 											double tiny = 0.0;
-											for (const Sample& s : own)
+											for (const Sample& s : set)
 												tiny += s.w * (0.5 * f.prec) * (0.5 * f.prec);
-											auto ownCost = [&](const Params& p)
+											auto setCost = [&](const Params& p)
 											{
 												double cost = 0.0;
 												const bool aff = AffineRow(p);
-												for (const Sample& s : own)
+												for (const Sample& s : set)
 												{
 													double r2, pm2;
 													ResidualSq(p, aff, s, &r2, &pm2);
@@ -2542,34 +2799,38 @@ namespace CameraModel
 												}
 												return cost;
 											};
-											static const ModelType kStepLadder[4] = {
-												ModelType::Translation, ModelType::Similarity, ModelType::Affine, ModelType::Homography
-											};
-											double curCost = ownCost(fittedCam);
-											while (fittedCam.type > ModelType::Translation)
+											double curCost = setCost(cur);
+											while (cur.type > ModelType::Translation)
 											{
-												const int curIdx = static_cast<int>(fittedCam.type) - static_cast<int>(ModelType::Translation);
-												const ModelType lowerTy = kStepLadder[curIdx - 1];
-												if (static_cast<int>(own.size()) < MinimalCount(lowerTy))
+												const int idx = static_cast<int>(cur.type) - static_cast<int>(ModelType::Translation);
+												const ModelType lowerTy = kStepLadder[idx - 1];
+												if (static_cast<int>(set.size()) < MinimalCount(lowerTy))
 													break;
-												Params lowerCam;
-												if (!FitWeighted(lowerTy, own.data(), static_cast<int>(own.size()), f.halfDiag, lowerCam)
-													|| IsDegenerate(lowerCam, f.pic))
+												Params lowerModel;
+												if (!FitWeighted(lowerTy, set.data(), static_cast<int>(set.size()), f.halfDiag, lowerModel)
+													|| IsDegenerate(lowerModel, f.pic))
 													break;
-												lowerCam.type = lowerTy;
-												const double lowerCost = ownCost(lowerCam);
-												const double extra = ParamCount(fittedCam.type) - ParamCount(lowerTy);
+												lowerModel.type = lowerTy;
+												const double lowerCost = setCost(lowerModel);
+												const double extra = ParamCount(cur.type) - ParamCount(lowerTy);
 												const double denom = std::max(curCost, tiny);
 												if (lowerCost <= curCost
 													|| (denom > 0.0 && (lowerCost - curCost) / denom <= c.complexityPenaltyPerParam * extra))
 												{
-													fittedCam = lowerCam;
+													cur = lowerModel;
 													curCost = lowerCost;
 												}
 												else
 													break;
 											}
 										}
+										outModel = cur;
+										return true;
+									};
+									Params cam = winnerLarger ? la : lb;
+									Params fittedCam;
+									if (thirdAmb >= kAmbiguousGate && fitAndStepDown(cam.type, own, fittedCam))
+									{
 										cam = fittedCam;
 										demote = false;
 										splitCamera = cam;
@@ -2599,7 +2860,12 @@ namespace CameraModel
 										};
 										collectFloorObj(sizeObj);
 										const Params unflooredObj = sizeObj;
-										const ModelType objTy = sizeObj.type;
+										ModelType objTy = sizeObj.type;
+										const int objSetQuads = CountQuadrants(objSet, c.quadrantMinShare);
+										if (objTy == ModelType::Homography && objSetQuads < 3)
+											objTy = ModelType::Affine;
+										if (objTy == ModelType::Affine && objSetQuads < 2)
+											objTy = ModelType::Similarity;
 										bool objFloorOk = false;
 										if (static_cast<int>(objSet.size()) >= MinimalCount(objTy))
 										{
@@ -2630,13 +2896,15 @@ namespace CameraModel
 											sizeObj = unflooredObj;
 											objSamples = &other;
 											Params fittedObj;
-											if (static_cast<int>(other.size()) >= MinimalCount(objTy)
-												&& FitWeighted(objTy, other.data(), static_cast<int>(other.size()), f.halfDiag, fittedObj)
-												&& !IsDegenerate(fittedObj, f.pic))
-											{
-												fittedObj.type = objTy;
+											if (fitAndStepDown(sizeObj.type, other, fittedObj))
 												sizeObj = fittedObj;
-											}
+										}
+										else
+										{
+											// Audit HIGH #2: apply quadrant guard + 1 * Threshold2 ladder step-down to floored sizeObj.
+											Params steppedObj;
+											if (fitAndStepDown(sizeObj.type, objSet, steppedObj))
+												sizeObj = steppedObj;
 										}
 										sizeObjCount = static_cast<int>(objSamples->size());
 										double sw = 0;
