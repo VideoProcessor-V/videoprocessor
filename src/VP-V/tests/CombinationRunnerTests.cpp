@@ -78,18 +78,18 @@ namespace CombinationRunnerTest
 			return v;
 		}
 
-		// The [vprenderer] profile keys a combination implies.
+		// The [vprenderer] profile keys a combination implies (tier-free: defaults + unit toggles).
 		std::map<std::string, std::string> ProfileKeys(const std::map<std::string, std::string>& dims)
 		{
 			const Vpv::Table& table = Vpv::TierTable();
 			std::map<std::string, std::string> keys;
+			for (const Vpv::KeyValue& kv : table.defaults)
+			{
+				const auto v = dims.find(kv.key);
+				if (v != dims.end()) keys[kv.key] = v->second;
+			}
 			for (const Vpv::Unit& u : table.units)
 			{
-				const auto tier = dims.find(std::string(u.id) + ".tier");
-				if (tier != dims.end())
-					for (const Vpv::Preset& p : u.presets)
-						if (tier->second == p.tier)
-							for (const Vpv::KeyValue& kv : p.set) keys[kv.key] = kv.value;
 				for (const Vpv::Toggle& t : u.toggles)
 				{
 					const auto v = dims.find(t.key);
@@ -205,7 +205,7 @@ namespace CombinationRunnerTest
 			s.sw.lowLatency = lowLatency;
 			s.sw.renderAhead = get("render_ahead", "off") == "on";
 			s.sw.fillGaps = get("interpolation_fill_gaps", "on") == "on";
-			s.sw.lookaheadAuto = get("motion.tier", "Mid") != "Classic";
+			s.sw.lookaheadAuto = get("optical_flow", "on") != "off";
 			s.sw.queueFixes = true;   // queue_timing_fixes default on (off is a legacy comparison only)
 			s.sw.latchFixes = true;
 			RunOptions options;
@@ -246,9 +246,9 @@ namespace CombinationRunnerTest
 			else
 			{
 				lines = {
-					"name=builtin-1;rate=23.976;queue_frames=4;low_latency=off;motion.tier=Upper;repair.tier=Upper;scaling.tier=Mid;output.tier=Low;render_ahead=on",
-					"name=builtin-2;rate=25;queue_frames=2;low_latency=off;motion.tier=Mid;repair.tier=Mid;interpolation_fill_gaps=on;dejudder_estimate_ahead=on",
-					"name=builtin-3;rate=60;queue_frames=3;low_latency=on;motion.tier=Low;repair.tier=Classic;scaling.tier=Classic;output.tier=Classic" };
+					"name=builtin-1;rate=23.976;queue_frames=4;low_latency=off;optical_flow=on;motion_ahead_frames=4;dejudder_est_qpel=on;dejudder_est_split=on;deband_vp=on;source_resolution=auto;adaptive_downscale=on;adaptive_w_base=0.2;temporal_dither=auto;render_ahead=on",
+					"name=builtin-2;rate=25;queue_frames=2;low_latency=off;optical_flow=on;motion_ahead_frames=4;dejudder_est_qpel=on;deband_vp=on;interpolation_fill_gaps=on;dejudder_estimate_ahead=on",
+					"name=builtin-3;rate=60;queue_frames=3;low_latency=on;optical_flow=off;dejudder_est_qpel=on;deband_vp=off;source_resolution=native;adaptive_downscale=off;temporal_dither=libplacebo" };
 			}
 			Assert::IsFalse(lines.empty(), L"combination list must not be empty");
 			const std::string logPath = Env("VP_COMBO_LOG");
@@ -270,13 +270,14 @@ namespace CombinationRunnerTest
 
 		// P6 N3 controls for ConfigAccepted, each through the product split and Bill's reader:
 		//   positive twin: Bill's own [vprenderer] key (quality: high, the fixture Bill's config tests use)
-		//     stays in the host file with its value, beside the VP-V keys of a real tier preset;
+		//     stays in the host file with its value, beside individual VP-V keys (including T-B1 keys);
 		//   negative: quality: zzz_invalid is rejected by Bill's RendererProfileConfig::Read (the old form,
 		//     ValidateVpvConfig on the unsplit text, accepted it).
 		TEST_METHOD(ConfigCheckRunsBillsReaderOnTheHostFile)
 		{
-			std::map<std::string, std::string> keys = ProfileKeys(ParseLine("motion.tier=Upper;repair.tier=Upper"));
-			Assert::IsFalse(keys.empty(), L"the Upper presets imply profile keys");
+			std::map<std::string, std::string> keys = ProfileKeys(ParseLine(
+				"optical_flow=on;motion_ahead_frames=4;dejudder_est_split=on;deband_vp=on;latency_mode=standard;grain_separation=off;output_depth=auto"));
+			Assert::AreEqual<size_t>(7, keys.size(), L"individual VP-V settings imply all 7 profile keys");
 			keys["quality"] = "high";
 			std::string error;
 			std::map<std::string, std::string> hostKeys;
@@ -284,7 +285,7 @@ namespace CombinationRunnerTest
 			Assert::IsTrue(accepted, std::wstring(error.begin(), error.end()).c_str());
 			Assert::IsTrue(hostKeys.count("quality") == 1 && hostKeys.at("quality") == "high",
 				L"Bill's quality key stays in Bill's VideoProcessor.cfg with its value");
-			Assert::AreEqual<size_t>(1, hostKeys.size(), L"the tier presets' VP-V keys all move to vpv.cfg");
+			Assert::AreEqual<size_t>(1, hostKeys.size(), L"all VP-V keys move to vpv.cfg");
 
 			std::map<std::string, std::string> billBad = { { "quality", "zzz_invalid" } };
 			std::string badError;

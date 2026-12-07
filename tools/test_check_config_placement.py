@@ -351,7 +351,7 @@ class RepositoryTests(unittest.TestCase):
         an, cards, placement, issues = chk.analyse(ROOT)
         owned = {r["key"] for r in an["rows"]}
         for card in cards:
-            if card["id"] in ("taste_keys", "tier_keys") and card["unit"] == "motion":
+            if card["id"] in ("taste_keys", "estimation") and card["unit"] == "motion":
                 for kind, ident in card["items"]:
                     if kind == "Row":
                         self.assertIn(ident, owned, ident)

@@ -3128,19 +3128,39 @@ namespace VideoProcessorTest
 					f.AddObject(f.gridW - wLarger, 0, wLarger, f.gridH, largerTruth.h[2], largerTruth.h[5]);
 					f.AddNoise(0.02, 6300u + static_cast<uint64_t>(pIdx * 2 + staticLarger));
 
-					// Same-input unsplit negative control (exclusiveLayerSplit = false, layerChoiceBySize = false):
-					// proves ChooseModel genuinely climbs to a bent Affine/Homography compromise blended ~45% toward smallerTruth.
+					// Same-input unprotected negative control (unconstrained Affine over all blocks, simulating pre-M1 3*band pooling):
+					// proves the 55/45 field genuinely admits a bent Affine ramp whose centre blends > 0.45 px toward smallerTruth.
+					std::vector<Sample> pooledSamples;
+					pooledSamples.reserve(static_cast<size_t>(f.gridW) * static_cast<size_t>(f.gridH));
+					for (int by = 0; by < f.gridH; ++by)
+						for (int bx = 0; bx < f.gridW; ++bx)
+						{
+							const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(f.gridW) + static_cast<size_t>(bx);
+							double sx = 0.0, sy = 0.0;
+							BlockCentre(bx, by, f.blockSize, f.picture, &sx, &sy);
+							pooledSamples.push_back({ sx, sy, static_cast<double>(f.fx[idx]), static_cast<double>(f.fy[idx]), 1.0 });
+						}
+					Params affineBent;
+					Assert::IsTrue(FitWeighted(ModelType::Affine, pooledSamples.data(), static_cast<int>(pooledSamples.size()),
+						0.5 * f.Diagonal(), affineBent), L"same-input negative control: unconstrained Affine fit succeeds");
+					const double bentCentreShiftFromLarger =
+						std::hypot(affineBent.h[2] - largerTruth.h[2], affineBent.h[5] - largerTruth.h[5]);
+					Assert::IsTrue(bentCentreShiftFromLarger > 0.45,
+						L"same-input negative control: unconstrained Affine compromise centre blends > 0.45 px away from the larger layer");
+
+					// Under M1+M2's in-band ChooseModel + step-bend guard, even with exclusiveLayerSplit=false & layerChoiceBySize=false,
+					// Fitter never adopts a bent Affine/Homography compromise (stays <= Similarity; abstains or recovers unbent largerTruth).
 					Config cfgUnsplit;
 					cfgUnsplit.exclusiveLayerSplit = false;
 					cfgUnsplit.layerChoiceBySize = false;
 					Fitter fUnsplit(cfgUnsplit);
-					const CameraMotion rBent = fUnsplit.Fit(f.Input(1.0 / 30, 5));
-					Assert::IsTrue(rBent.valid && static_cast<int>(rBent.params.type) >= static_cast<int>(ModelType::Affine),
-						L"same-input negative control: without step-bend split, ChooseModel adopts a bent Affine/Homography ramp");
-					const double bentCentreShiftFromLarger =
-						std::hypot(rBent.params.h[2] - largerTruth.h[2], rBent.params.h[5] - largerTruth.h[5]);
-					Assert::IsTrue(bentCentreShiftFromLarger > 0.45,
-						L"same-input negative control: bent compromise centre blends > 0.45 px away from the larger layer");
+					const CameraMotion rUnsplit = fUnsplit.Fit(f.Input(1.0 / 30, 5));
+					Assert::IsTrue(static_cast<int>(rUnsplit.params.type) <= static_cast<int>(ModelType::Similarity),
+						L"M1+M2 in-band ChooseModel prevents bent Affine/Homography compromise even when exclusiveLayerSplit=false");
+					const bool unsplitUnbentOrAbstained = !ReasonUsable(rUnsplit.reason) ||
+						(ModelError(rUnsplit, largerTruth, f.picture) * f.Diagonal() < 0.08);
+					Assert::IsTrue(unsplitUnbentOrAbstained,
+						L"M1+M2 unsplit path either abstains cleanly or recovers unbent larger layer (< 0.08 px)");
 
 					// Default Config (Round-5 stepBend + Option (c)): catches the bent compromise and splits with ZERO blend.
 					Fitter fitter;
@@ -4198,6 +4218,1104 @@ namespace VideoProcessorTest
 			Require(r.status == RefineStatus::Refined, "clean 4K pan must refine. " + line);
 			Require(std::fabs(r.model.h[2] - trueTx) < 0.05 && std::fabs(r.model.h[5] - trueTy) < 0.05,
 				"clean 4K pan within the BiasedFourKPan bar 0.05 px per axis. " + line);
+		}
+	};
+
+	// =========================================================================
+	// Camera R&D M1+M2 synthetic physics unit tests (ported from synth_m1.cpp).
+	// Deterministic: fixed SplitMix64 PRNG, exact Box-Muller Gaussian noise, zero real-clip dependencies.
+	// =========================================================================
+	namespace CameraRdSynth
+	{
+		constexpr double kPi = 3.14159265358979323846;
+
+		struct Rng
+		{
+			SplitMix64 s;
+			bool haveSpare = false;
+			double spare = 0.0;
+			explicit Rng(uint64_t seed) : s(seed) {}
+			double Normal(double sigma)
+			{
+				if (sigma <= 0.0)
+					return 0.0;
+				if (haveSpare)
+				{
+					haveSpare = false;
+					return spare * sigma;
+				}
+				double u1 = s.Unit();
+				if (u1 < 1e-15)
+					u1 = 1e-15;
+				const double u2 = s.Unit();
+				const double r = std::sqrt(-2.0 * std::log(u1));
+				const double theta = 2.0 * kPi * u2;
+				spare = r * std::sin(theta);
+				haveSpare = true;
+				return r * std::cos(theta) * sigma;
+			}
+		};
+
+		struct FieldBuf
+		{
+			int gridW = 120;
+			int gridH = 68;
+			double blockSize = 16.0;
+			Rect picture{ 0, 0, 1920, 1080 };
+			double precisionPx = 0.25;
+			double quantumPx = 0.0;
+			double pairSeconds = 1.0 / 24.0;
+			uint64_t seq = 1;
+			double engineGx = 0.0, engineGy = 0.0;
+			bool haveEngineGlobal = false;
+			bool fullFinalRefine = false;
+			std::vector<float> fwdX, fwdY, fwdTrust;
+			std::vector<float> bwdX, bwdY, bwdTrust;
+			bool useBwd = false;
+
+			void Init(int gw = 120, int gh = 68, double bs = 16.0, Rect pic = { 0, 0, 1920, 1080 })
+			{
+				gridW = gw;
+				gridH = gh;
+				blockSize = bs;
+				picture = pic;
+				haveEngineGlobal = false;
+				fullFinalRefine = false;
+				const size_t n = static_cast<size_t>(gw) * static_cast<size_t>(gh);
+				fwdX.assign(n, 0.0f);
+				fwdY.assign(n, 0.0f);
+				fwdTrust.assign(n, 1.0f);
+				bwdX.clear();
+				bwdY.clear();
+				bwdTrust.clear();
+				useBwd = false;
+			}
+
+			void EnableBwd()
+			{
+				const size_t n = static_cast<size_t>(gridW) * static_cast<size_t>(gridH);
+				bwdX.assign(n, 0.0f);
+				bwdY.assign(n, 0.0f);
+				bwdTrust.assign(n, 1.0f);
+				useBwd = true;
+			}
+
+			PairInput Input() const
+			{
+				PairInput in;
+				in.gridW = gridW;
+				in.gridH = gridH;
+				in.blockSize = blockSize;
+				in.picture = picture;
+				in.fwdX = fwdX.data();
+				in.fwdY = fwdY.data();
+				in.fwdTrust = fwdTrust.data();
+				if (useBwd)
+				{
+					in.bwdX = bwdX.data();
+					in.bwdY = bwdY.data();
+					in.bwdTrust = bwdTrust.data();
+				}
+				in.precisionPx = precisionPx;
+				in.quantumPx = quantumPx;
+				in.pairSeconds = pairSeconds;
+				in.haveEngineGlobal = haveEngineGlobal;
+				in.engineGx = engineGx;
+				in.engineGy = engineGy;
+				in.fullFinalRefine = fullFinalRefine;
+				in.seq = seq;
+				in.pairFrom = seq;
+				in.pairTo = seq + 1;
+				return in;
+			}
+		};
+
+		Params MakeTranslation(double dx, double dy)
+		{
+			Params p = IdentityParams(ModelType::Translation);
+			p.h[2] = dx;
+			p.h[5] = dy;
+			return p;
+		}
+
+		Params MakeSimilarity(double scale, double angleRad, double tx, double ty)
+		{
+			Params p = IdentityParams(ModelType::Similarity);
+			const double c = scale * std::cos(angleRad);
+			const double s = scale * std::sin(angleRad);
+			p.h[0] = c;  p.h[1] = -s; p.h[2] = tx;
+			p.h[3] = s;  p.h[4] = c;  p.h[5] = ty;
+			return p;
+		}
+
+		Params MakeCornerHomography(const Rect& pic,
+			double tlx, double tly, double trx, double try_,
+			double brx, double bry, double blx, double bly)
+		{
+			const double hw = 0.5 * pic.Width();
+			const double hh = 0.5 * pic.Height();
+			Sample ms[4];
+			ms[0] = { -hw, -hh, tlx, tly, 1.0 };
+			ms[1] = {  hw, -hh, trx, try_, 1.0 };
+			ms[2] = {  hw,  hh, brx, bry, 1.0 };
+			ms[3] = { -hw,  hh, blx, bly, 1.0 };
+			Params p;
+			Require(SolveMinimal(ModelType::Homography, ms, 4, p), "MakeCornerHomography SolveMinimal failed");
+			p.type = ModelType::Homography;
+			return p;
+		}
+
+		bool IsUsable(const CameraMotion& rec)
+		{
+			return rec.valid && ReasonUsable(rec.reason) && rec.confidence >= 0.5;
+		}
+
+		double CornerP90Error(const Params& est, const Params& gt, const Rect& pic)
+		{
+			const double hw = 0.5 * pic.Width(), hh = 0.5 * pic.Height();
+			const double xs[9] = { -hw, 0, hw, -hw, 0, hw, -hw, 0, hw };
+			const double ys[9] = { -hh, -hh, -hh, 0, 0, 0, hh, hh, hh };
+			std::vector<double> errs;
+			errs.reserve(9);
+			for (int i = 0; i < 9; ++i)
+			{
+				double ex = 0, ey = 0, gx = 0, gy = 0;
+				Displacement(est, xs[i], ys[i], &ex, &ey);
+				Displacement(gt, xs[i], ys[i], &gx, &gy);
+				errs.push_back(std::hypot(ex - gx, ey - gy));
+			}
+			std::sort(errs.begin(), errs.end());
+			return errs[static_cast<size_t>((std::min)<int>(8, static_cast<int>(std::ceil(0.9 * 9.0)) - 1))];
+		}
+
+		template <typename Pred>
+		double RegionP90Error(const FieldBuf& fb, const Params& est, const Params& gt, Pred inRegion)
+		{
+			std::vector<double> errs;
+			for (int by = 0; by < fb.gridH; ++by)
+			{
+				for (int bx = 0; bx < fb.gridW; ++bx)
+				{
+					const double cx = (bx + 0.5) * fb.blockSize;
+					const double cy = (by + 0.5) * fb.blockSize;
+					if (cx < fb.picture.left || cx >= fb.picture.right || cy < fb.picture.top || cy >= fb.picture.bottom)
+						continue;
+					double x = 0, y = 0;
+					BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+					if (!inRegion(x, y))
+						continue;
+					double ex = 0, ey = 0, gx = 0, gy = 0;
+					Displacement(est, x, y, &ex, &ey);
+					Displacement(gt, x, y, &gx, &gy);
+					errs.push_back(std::hypot(ex - gx, ey - gy));
+				}
+			}
+			if (errs.empty())
+				return 999.0;
+			std::sort(errs.begin(), errs.end());
+			const size_t idx = (std::min)(errs.size() - 1, static_cast<size_t>(std::floor(0.9 * static_cast<double>(errs.size()))));
+			return errs[idx];
+		}
+
+		double Quantize(double v, double q)
+		{
+			return q > 0.0 ? std::floor(v / q + 0.5) * q : v;
+		}
+	}
+
+	TEST_CLASS(CameraRdM1M2PhysicsTests)
+	{
+	public:
+		// Test 1: Perspective background (60%) beats flat foreground (40%), Similarity-capped negative control,
+		// and Kish unweighted-area vs trust-weighted-mass disagreement abstention.
+		TEST_METHOD(BoatPhysicsPerspectiveBackgroundBeatsFlatForegroundAndKishAbstains)
+		{
+			using namespace CameraRdSynth;
+			FieldBuf fb;
+			fb.Init();
+			fb.EnableBwd();
+			fb.precisionPx = 0.25;
+			fb.seq = 101;
+
+			const Params H_bg = MakeCornerHomography(fb.picture,
+				1.8, -0.2,
+				2.4,  0.3,
+				5.6,  1.6,
+				3.8, -1.0);
+			const Params H_fg = MakeTranslation(-4.0, 0.8);
+			const Params H_bgInv = Invert(H_bg);
+			const Params H_fgInv = Invert(H_fg);
+
+			auto isFg = [](double x, double y) { return std::fabs(x) <= 600.0 && y >= -140.0; };
+			auto isBg = [&](double x, double y) { return !isFg(x, y); };
+
+			Rng rng(0xB0A70001ull);
+			for (int by = 0; by < fb.gridH; ++by)
+			{
+				for (int bx = 0; bx < fb.gridW; ++bx)
+				{
+					const int idx = by * fb.gridW + bx;
+					double x = 0, y = 0;
+					BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+					double dx = 0, dy = 0, bdx = 0, bdy = 0;
+					if (isFg(x, y))
+					{
+						Displacement(H_fg, x, y, &dx, &dy);
+						Displacement(H_fgInv, x, y, &bdx, &bdy);
+					}
+					else
+					{
+						Displacement(H_bg, x, y, &dx, &dy);
+						Displacement(H_bgInv, x, y, &bdx, &bdy);
+					}
+					fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+					fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+					fb.fwdTrust[idx] = 1.0f;
+					fb.bwdX[idx] = static_cast<float>(bdx + rng.Normal(0.15));
+					fb.bwdY[idx] = static_cast<float>(bdy + rng.Normal(0.15));
+					fb.bwdTrust[idx] = 1.0f;
+				}
+			}
+
+			// In-test negative control: Similarity-capped baseline locks onto 40% flat foreground (proving hazard is real).
+			{
+				Config cfgNeg;
+				cfgNeg.maxModel = ModelType::Similarity;
+				Fitter fNeg(cfgNeg);
+				const CameraMotion rNeg = fNeg.Fit(fb.Input());
+				const double bgErrNeg = RegionP90Error(fb, rNeg.params, H_bg, isBg);
+				const double fgErrNeg = RegionP90Error(fb, rNeg.params, H_fg, isFg);
+				Require(fgErrNeg < 0.3 && bgErrNeg > 3.0 && rNeg.reason != Reason::Ambiguous,
+					"BoatPhysics negative control: Similarity-capped baseline must lock onto 40% flat foreground");
+			}
+
+			// Full Fitter: recovers 60% perspective background as usable Homography (< 0.3 px).
+			{
+				Config cfg;
+				Fitter fitter(cfg);
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_bg, isBg);
+				Require(IsUsable(rec) && bgErr < 0.3 && rec.params.type == ModelType::Homography,
+					Fmt("BoatPhysics: must recover 60% perspective background as Homography < 0.3 px", rec));
+			}
+
+			// Kish trust disagreement: 55% area at lower trust vs 45% area at higher trust must abstain as Ambiguous.
+			{
+				FieldBuf fbKish;
+				fbKish.Init();
+				fbKish.precisionPx = 0.25;
+				fbKish.seq = 102;
+				Rng rngK(0xB0A70002ull);
+				const Params H_top = MakeTranslation(3.0, 0.0);
+				const Params H_bot = MakeTranslation(-3.0, 0.5);
+				for (int by = 0; by < fbKish.gridH; ++by)
+				{
+					for (int bx = 0; bx < fbKish.gridW; ++bx)
+					{
+						const int idx = by * fbKish.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fbKish.blockSize, fbKish.picture, &x, &y);
+						if (y < 0.08 * fbKish.picture.Height())
+						{
+							Displacement(H_top, x, y, &dx, &dy);
+							fbKish.fwdTrust[idx] = 0.62f;
+						}
+						else
+						{
+							Displacement(H_bot, x, y, &dx, &dy);
+							fbKish.fwdTrust[idx] = 1.0f;
+						}
+						fbKish.fwdX[idx] = static_cast<float>(dx + rngK.Normal(0.15));
+						fbKish.fwdY[idx] = static_cast<float>(dy + rngK.Normal(0.15));
+					}
+				}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fbKish.Input());
+				Require(!IsUsable(rec) && rec.reason == Reason::Ambiguous,
+					Fmt("BoatPhysics Kish trust disagreement must abstain as Ambiguous", rec));
+				Require(fitter.LayerTrustDisagreed() > 0,
+					"BoatPhysics Kish trust disagreement must increment LayerTrustDisagreed diagnostic counter");
+			}
+		}
+
+		// Test 2: Genuine 60% flat rigid foreground vs 40% perspective background still wins cleanly.
+		TEST_METHOD(BoatPhysicsGenuineMajorityForegroundPreserved)
+		{
+			using namespace CameraRdSynth;
+			FieldBuf fb;
+			fb.Init();
+			fb.precisionPx = 0.25;
+			fb.seq = 201;
+
+			const Params H_flat = MakeTranslation(-4.0, 0.8);
+			const Params H_persp = MakeCornerHomography(fb.picture,
+				1.5, -0.3,
+				2.5,  0.4,
+				8.0,  2.5,
+				4.5, -1.8);
+
+			auto isFlat = [](double x, double y) { return std::fabs(x) <= 768.0 && y >= -270.0; };
+			Rng rng(0xB0A70201ull);
+			for (int by = 0; by < fb.gridH; ++by)
+			{
+				for (int bx = 0; bx < fb.gridW; ++bx)
+				{
+					const int idx = by * fb.gridW + bx;
+					double x = 0, y = 0, dx = 0, dy = 0;
+					BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+					Displacement(isFlat(x, y) ? H_flat : H_persp, x, y, &dx, &dy);
+					fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+					fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+					fb.fwdTrust[idx] = 1.0f;
+				}
+			}
+
+			Fitter fitter;
+			const CameraMotion rec = fitter.Fit(fb.Input());
+			const double flatErr = RegionP90Error(fb, rec.params, H_flat, isFlat);
+			Require(IsUsable(rec) && flatErr < 0.3,
+				Fmt("Genuine 60% flat rigid layer must win as usable < 0.3 px", rec));
+		}
+
+		// Test 3: Blurred crowd step (3a) and tight step (3b) cannot bend Affine; unconstrained Affine negative control proves hazard.
+		TEST_METHOD(CrowdPhysicsBlurredStepAndTightStepNoAffineBend)
+		{
+			using namespace CameraRdSynth;
+			const double prec = 0.25;
+			const double absThr = 3.0 * prec;
+
+			// 3a: Crowd in [1*absThr, 3*absThr]
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = prec;
+				fb.seq = 301;
+				const Params H_pan = MakeTranslation(4.0, 0.0);
+				const double splitY = 0.05 * fb.picture.Height();
+				auto isBg = [&](double, double y) { return y < splitY; };
+
+				Rng rng(0xC00D0301ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						double dx = 4.0, dy = 0.0;
+						if (y >= splitY)
+						{
+							dx += 1.8 * absThr + 0.25 * std::sin(2.0 * kPi * x / fb.picture.Width());
+							dy += 0.25 * absThr * std::cos(2.0 * kPi * x / fb.picture.Width());
+							fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.18));
+							fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.18));
+						}
+						else
+						{
+							fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.12));
+							fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.12));
+						}
+					}
+
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_pan, isBg);
+				Require(IsUsable(rec) && rec.params.type <= ModelType::Similarity && bgErr < 0.25,
+					Fmt("CrowdPhysics 3a: must stay Translation/Similarity, usable, bgP90 < 0.25 px", rec));
+			}
+
+			// 3b: Tight step at 1.45*absThr (with same-input unconstrained Affine negative control)
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = prec;
+				fb.seq = 302;
+				const Params H_pan = MakeTranslation(4.0, 0.0);
+				const double splitY = 0.05 * fb.picture.Height();
+				auto isBg = [&](double, double y) { return y < splitY; };
+
+				Rng rng(0xC00D0302ull);
+				std::vector<Sample> allS;
+				allS.reserve(static_cast<size_t>(fb.gridW) * static_cast<size_t>(fb.gridH));
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						double dx = 4.0, dy = 0.0;
+						if (y >= splitY)
+							dx += 1.45 * absThr;
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.10));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.10));
+						allS.push_back({ x, y, fb.fwdX[idx], fb.fwdY[idx], 1.0 });
+					}
+
+				Params naiveAff;
+				Require(FitWeighted(ModelType::Affine, allS.data(), static_cast<int>(allS.size()),
+					0.5 * std::hypot(fb.picture.Width(), fb.picture.Height()), naiveAff),
+					"CrowdPhysics 3b negative control: unconstrained Affine fit succeeds");
+				const double naiveBgErr = RegionP90Error(fb, naiveAff, H_pan, isBg);
+				Require(naiveBgErr > 0.35,
+					"CrowdPhysics 3b negative control: unconstrained Affine bends background > 0.35 px");
+
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_pan, isBg);
+				Require(IsUsable(rec) && rec.params.type <= ModelType::Similarity && bgErr < 0.25,
+					Fmt("CrowdPhysics 3b: tight step must reject Affine bend, stay <= Similarity, bgP90 < 0.25 px", rec));
+				Require(fitter.BendStepRejected() > 0,
+					"CrowdPhysics 3b: BendStepRejected counter must be > 0 when H_step guard rejects bend");
+			}
+		}
+
+		// Test 4: Planar Homography anti-overfit (tos grainy quantized + sol 25% mover): BendStepRejected() == 0.
+		TEST_METHOD(PlanarHomographyAntiOverfitTosAndSolPhysics)
+		{
+			using namespace CameraRdSynth;
+			const Rect pic{ 0, 0, 1920, 1080 };
+			const Params H_plane = MakeCornerHomography(pic,
+				-3.5, -1.2,
+				-1.0,  0.8,
+				 4.2,  3.1,
+				 0.5, -2.0);
+
+			// 4a: Grainy quantized planar Homography (tos)
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.quantumPx = 0.25;
+				fb.seq = 401;
+				Rng rng(0x50170401ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(H_plane, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(Quantize(dx + rng.Normal(0.35), fb.quantumPx));
+						fb.fwdY[idx] = static_cast<float>(Quantize(dy + rng.Normal(0.35), fb.quantumPx));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double cErr = CornerP90Error(rec.params, H_plane, fb.picture);
+				Require(IsUsable(rec) && rec.params.type == ModelType::Homography && cErr < 0.4 && fitter.BendStepRejected() == 0,
+					Fmt("PlanarHomography 4a (tos): must select Homography, cornerP90 < 0.4 px, BendStepRejected == 0", rec));
+			}
+
+			// 4b: Planar Homography + 25% centered mover (sol)
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.seq = 402;
+				const Params H_mover = MakeTranslation(-7.0, 2.5);
+				auto isMover = [](double x, double y) { return std::fabs(x) <= 480.0 && std::fabs(y) <= 270.0; };
+				Rng rng(0x50170402ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(isMover(x, y) ? H_mover : H_plane, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.18));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.18));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double cErr = CornerP90Error(rec.params, H_plane, fb.picture);
+				Require(IsUsable(rec) && rec.params.type == ModelType::Homography && cErr < 0.4 && fitter.BendStepRejected() == 0,
+					Fmt("PlanarHomography 4b (sol): must select Homography, cornerP90 < 0.4 px, BendStepRejected == 0", rec));
+			}
+		}
+
+		// Test 5: Core invariants (pan + heavy grain, zoom + rotation, 30% mover, 12% letterbox, quantized NVOF 0.25 px).
+		TEST_METHOD(InvariantsPanZoomGrainLetterboxQuantized)
+		{
+			using namespace CameraRdSynth;
+
+			// 5a: Pan + heavy grain
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.quantumPx = 0.25;
+				fb.seq = 501;
+				const Params gt = MakeTranslation(5.2, -2.1);
+				Rng rng(0x1A750501ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						fb.fwdX[idx] = static_cast<float>(5.2 + rng.Normal(0.45));
+						fb.fwdY[idx] = static_cast<float>(-2.1 + rng.Normal(0.45));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				Require(IsUsable(rec) && CornerP90Error(rec.params, gt, fb.picture) < 0.3,
+					Fmt("Invariants 5a: pure pan + heavy grain usable < 0.3 px", rec));
+			}
+
+			// 5b: Zoom + rotation
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.seq = 502;
+				const Params gt = MakeSimilarity(1.012, 0.010, 3.0, -1.5);
+				Rng rng(0x1A750502ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(gt, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				Require(IsUsable(rec) && rec.params.type == ModelType::Similarity && CornerP90Error(rec.params, gt, fb.picture) < 0.3,
+					Fmt("Invariants 5b: zoom + rotation selects Similarity < 0.3 px", rec));
+			}
+
+			// 5c: 30% centered mover
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.seq = 503;
+				const Params gt = MakeTranslation(4.0, 1.0);
+				const Params mv = MakeTranslation(-5.0, -2.5);
+				auto isMover = [](double x, double y) { return std::fabs(x) <= 526.0 && std::fabs(y) <= 296.0; };
+				Rng rng(0x1A750503ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(isMover(x, y) ? mv : gt, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				Require(IsUsable(rec) && CornerP90Error(rec.params, gt, fb.picture) < 0.3,
+					Fmt("Invariants 5c: 30% centered mover usable < 0.3 px", rec));
+			}
+
+			// 5d: Letterbox 12% bars
+			{
+				FieldBuf fb;
+				const Rect lbPic{ 0, 130, 1920, 950 };
+				fb.Init(120, 68, 16.0, lbPic);
+				fb.precisionPx = 0.25;
+				fb.seq = 504;
+				const Params gt = MakeSimilarity(1.008, -0.006, 2.5, 1.2);
+				Rng rng(0x1A750504ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						const double cy = (by + 0.5) * fb.blockSize;
+						if (cy < lbPic.top || cy >= lbPic.bottom)
+						{
+							fb.fwdX[idx] = 0.0f;
+							fb.fwdY[idx] = 0.0f;
+							continue;
+						}
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(gt, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				Require(IsUsable(rec) && CornerP90Error(rec.params, gt, fb.picture) < 0.3,
+					Fmt("Invariants 5d: letterbox 12% bars usable < 0.3 px", rec));
+			}
+
+			// 5e: Quantized NVOF 0.25 px lattice
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = 0.25;
+				fb.quantumPx = 0.25;
+				fb.seq = 505;
+				const Params gt = MakeTranslation(3.12, -1.37);
+				Rng rng(0x1A750505ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						fb.fwdX[idx] = static_cast<float>(Quantize(3.12 + rng.Normal(0.12), 0.25));
+						fb.fwdY[idx] = static_cast<float>(Quantize(-1.37 + rng.Normal(0.12), 0.25));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				Require(IsUsable(rec) && CornerP90Error(rec.params, gt, fb.picture) < 0.3,
+					Fmt("Invariants 5e: quantized NVOF 0.25 px lattice usable < 0.3 px", rec));
+			}
+		}
+
+		// Test 6: 4-axis step-bend geometry coverage (vertical 16:9, diagonal 45 deg, square 1080x1080,
+		// earlyExit inherited Affine -> step bend, and 75% Homography + 25% edge mover anti-overfit).
+		TEST_METHOD(StepBendVerticalDiagonalSquareEarlyExitAndEdgeMover)
+		{
+			using namespace CameraRdSynth;
+			const double prec = 0.25;
+			const double absThr = 3.0 * prec;
+
+			// 6a: Vertical 16:9 step bend
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = prec;
+				fb.seq = 601;
+				const Params H_pan = MakeTranslation(4.0, 0.0);
+				const double splitX = 0.05 * fb.picture.Width();
+				auto isBg = [&](double x, double) { return x < splitX; };
+				Rng rng(0x60010001ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						double dx = 4.0, dy = 0.0;
+						if (x >= splitX)
+							dx += 1.45 * absThr;
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.10));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.10));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_pan, isBg);
+				Require(IsUsable(rec) && rec.params.type <= ModelType::Similarity && bgErr < 0.25 && fitter.BendStepRejected() > 0,
+					Fmt("StepBend 6a: vertical 16:9 step bend must be rejected", rec));
+			}
+
+			// 6b: Diagonal 45-deg step bend on 16:9
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = prec;
+				fb.seq = 602;
+				const Params H_pan = MakeTranslation(3.0, -1.0);
+				const double offset = 75.0;
+				auto isBg = [&](double x, double y) { return (x + y) < offset; };
+				Rng rng(0x60010002ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						double dx = 3.0, dy = -1.0;
+						if ((x + y) >= offset)
+						{
+							dx += 1.05 * absThr;
+							dy += 1.05 * absThr;
+						}
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.10));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.10));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_pan, isBg);
+				Require(IsUsable(rec) && rec.params.type <= ModelType::Similarity && bgErr < 0.25 && fitter.BendStepRejected() > 0,
+					Fmt("StepBend 6b: diagonal 45deg step bend must be rejected", rec));
+			}
+
+			// 6c: Square 1080x1080 step bend
+			{
+				FieldBuf fb;
+				fb.Init(68, 68, 16.0, { 0, 0, 1080, 1080 });
+				fb.precisionPx = prec;
+				fb.seq = 603;
+				const Params H_pan = MakeTranslation(4.0, 0.0);
+				const double splitY = 0.05 * fb.picture.Height();
+				auto isBg = [&](double, double y) { return y < splitY; };
+				Rng rng(0x60010003ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						double dx = 4.0, dy = 0.0;
+						if (y >= splitY)
+							dx += 1.45 * absThr;
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.10));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.10));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_pan, isBg);
+				Require(IsUsable(rec) && rec.params.type <= ModelType::Similarity && bgErr < 0.25 && fitter.BendStepRejected() > 0,
+					Fmt("StepBend 6c: square 1080x1080 step bend must be rejected", rec));
+			}
+
+			// 6d: earlyExit inherited Affine suddenly sees a two-layer step bend on frame 2
+			{
+				FieldBuf fb1, fb2;
+				fb1.Init();
+				fb1.precisionPx = prec;
+				fb1.seq = 604;
+				Params H_aff = IdentityParams(ModelType::Affine);
+				H_aff.h[1] = 1.5 * absThr / fb1.picture.Height();
+				H_aff.h[2] = 4.0 + 0.65 * absThr;
+				H_aff.h[5] = 0.0;
+				Rng rng1(0x60010004ull);
+				for (int by = 0; by < fb1.gridH; ++by)
+					for (int bx = 0; bx < fb1.gridW; ++bx)
+					{
+						const int idx = by * fb1.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb1.blockSize, fb1.picture, &x, &y);
+						Displacement(H_aff, x, y, &dx, &dy);
+						fb1.fwdX[idx] = static_cast<float>(dx + rng1.Normal(0.08));
+						fb1.fwdY[idx] = static_cast<float>(dy + rng1.Normal(0.08));
+					}
+
+				fb2.Init();
+				fb2.precisionPx = prec;
+				fb2.seq = 605;
+				const Params H_pan = MakeTranslation(4.0, 0.0);
+				const double splitY = 0.05 * fb2.picture.Height();
+				auto isBg = [&](double, double y) { return y < splitY; };
+				Rng rng2(0x60010005ull);
+				for (int by = 0; by < fb2.gridH; ++by)
+					for (int bx = 0; bx < fb2.gridW; ++bx)
+					{
+						const int idx = by * fb2.gridW + bx;
+						double x = 0, y = 0;
+						BlockCentre(bx, by, fb2.blockSize, fb2.picture, &x, &y);
+						double dx = 4.0, dy = 0.0;
+						if (y >= splitY)
+							dx += 1.45 * absThr;
+						fb2.fwdX[idx] = static_cast<float>(dx + rng2.Normal(0.10));
+						fb2.fwdY[idx] = static_cast<float>(dy + rng2.Normal(0.10));
+					}
+
+				Fitter fitter;
+				const CameraMotion r1 = fitter.Fit(fb1.Input());
+				const CameraMotion r2 = fitter.Fit(fb2.Input());
+				const double bgErr2 = RegionP90Error(fb2, r2.params, H_pan, isBg);
+				Require(r1.params.type == ModelType::Affine && r2.hypotheses <= 2,
+					Fmt("StepBend 6d: Frame 1 must establish Affine and Frame 2 must hit earlyExit (hyps <= 2)", r2));
+				Require(IsUsable(r2) && r2.params.type <= ModelType::Similarity && bgErr2 < 0.25 && fitter.BendStepRejected() > 0,
+					Fmt("StepBend 6d: earlyExit inherited Affine must be rejected on Frame 2 step bend", r2));
+			}
+
+			// 6e: Anti-overfit: 75% planar Homography + 25% left-edge rigid mover
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.precisionPx = prec;
+				fb.seq = 606;
+				const Params H_plane = MakeCornerHomography(fb.picture,
+					-3.5, -1.2,
+					-1.0,  0.8,
+					 4.2,  3.1,
+					 0.5, -2.0);
+				const Params H_mover = MakeTranslation(-7.0, 2.5);
+				const double edgeX = -0.25 * fb.picture.Width();
+				Rng rng(0x60010006ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						Displacement(x < edgeX ? H_mover : H_plane, x, y, &dx, &dy);
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.18));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.18));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double cErr = CornerP90Error(rec.params, H_plane, fb.picture);
+				Require(IsUsable(rec) && rec.params.type == ModelType::Homography && cErr < 0.4 && fitter.BendStepRejected() == 0,
+					Fmt("StepBend 6e: 75% planar Homography + 25% edge mover must NOT be falsely rejected", rec));
+			}
+		}
+
+		// Test 7: FullFinalRefine in-band crowd-drag protection (with same-input wide-band negative control).
+		TEST_METHOD(FullFinalRefineInBandCrowdDragProtection)
+		{
+			using namespace CameraRdSynth;
+			const double prec = 0.25;
+			const double absThr = 3.0 * prec;
+			FieldBuf fb;
+			fb.Init();
+			fb.precisionPx = prec;
+			fb.seq = 701;
+			const Params H_pan = MakeTranslation(4.0, 0.0);
+			const double splitY = 0.05 * fb.picture.Height();
+			auto isBg = [&](double, double y) { return y < splitY; };
+			Rng rng(0x70010001ull);
+			std::vector<Sample> wideBandSamples;
+			wideBandSamples.reserve(static_cast<size_t>(fb.gridW) * static_cast<size_t>(fb.gridH));
+			for (int by = 0; by < fb.gridH; ++by)
+				for (int bx = 0; bx < fb.gridW; ++bx)
+				{
+					const int idx = by * fb.gridW + bx;
+					double x = 0, y = 0;
+					BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+					double dx = 4.0, dy = 0.0;
+					if (y >= splitY)
+					{
+						dx += 1.25 * absThr + 0.15 * std::sin(2.0 * kPi * x / fb.picture.Width());
+						dy += 0.15 * std::cos(2.0 * kPi * x / fb.picture.Width());
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.12));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.12));
+					}
+					else
+					{
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.08));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.08));
+					}
+					if (std::hypot(fb.fwdX[idx] - 4.0, fb.fwdY[idx]) <= 3.0 * absThr)
+						wideBandSamples.push_back({ x, y, fb.fwdX[idx], fb.fwdY[idx], 1.0 });
+				}
+
+			// In-test negative control: wide 3*absThr refine pulls Translation > 0.15 px away from true pan.
+			Params wideEst;
+			Require(FitWeighted(ModelType::Translation, wideBandSamples.data(), static_cast<int>(wideBandSamples.size()),
+				0.5 * std::hypot(fb.picture.Width(), fb.picture.Height()), wideEst),
+				"FullFinalRefine negative control: wide-band fit succeeds");
+			const double wideDrag = RegionP90Error(fb, wideEst, H_pan, isBg);
+			Require(wideDrag > 0.15, "FullFinalRefine negative control: wide 3*absThr refine must exhibit > 0.15 px crowd drag");
+
+			// Protected FullFinalRefine=true (RefineInBand): cuts drag > 5x (< 0.03 px) while actually running final refine.
+			fb.fullFinalRefine = true;
+			Fitter fFull;
+			const CameraMotion rFull = fFull.Fit(fb.Input());
+			const double errFull = RegionP90Error(fb, rFull.params, H_pan, isBg);
+			Require(rFull.finalRefineCells > 0 && IsUsable(rFull) && rFull.params.type <= ModelType::Similarity && errFull < 0.03,
+				Fmt("FullFinalRefine 2C: in-band refine must resist 1.25*absThr crowd (bgP90 < 0.03 px)", rFull));
+		}
+
+		// Test 8: Overlap-zone theft protection (53/47 & 60/40 stationary majority vs tapering Homography).
+		TEST_METHOD(OverlapZoneTheftProtectionStationaryMajority)
+		{
+			using namespace CameraRdSynth;
+			const Params H_stat = MakeTranslation(0.0, 0.0);
+			const Params H_statInv = Invert(H_stat);
+
+			// 8a: 53% stationary right half vs 47% tapering left Homography -> never locks onto minority Homography.
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.EnableBwd();
+				fb.precisionPx = 0.25;
+				fb.seq = 801;
+				const Params H_left = MakeCornerHomography(fb.picture,
+					 4.6, -0.6,
+					-3.8,  0.4,
+					-3.6, -0.4,
+					 5.2,  0.8);
+				const Params H_leftInv = Invert(H_left);
+				const double splitX = -0.03 * fb.picture.Width();
+				auto isRight = [&](double x, double) { return x >= splitX; };
+
+				Rng rng(0x80010001ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0, bdx = 0, bdy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						if (isRight(x, y))
+						{
+							Displacement(H_stat, x, y, &dx, &dy);
+							Displacement(H_statInv, x, y, &bdx, &bdy);
+						}
+						else
+						{
+							Displacement(H_left, x, y, &dx, &dy);
+							Displacement(H_leftInv, x, y, &bdx, &bdy);
+						}
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.12));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.12));
+						fb.bwdX[idx] = static_cast<float>(bdx + rng.Normal(0.12));
+						fb.bwdY[idx] = static_cast<float>(bdy + rng.Normal(0.12));
+					}
+				Fitter fitter;
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double rightErr = RegionP90Error(fb, rec.params, H_stat, isRight);
+				Require(!IsUsable(rec) || rightErr < 0.3,
+					Fmt("OverlapTheft 8a: 47% tapering Homography must never steal 53% stationary majority", rec));
+			}
+
+			// 8b: 60% stationary right half vs 40% tapering left Homography -> recovers clear stationary majority (< 0.25 px).
+			{
+				FieldBuf fb2;
+				fb2.Init();
+				fb2.EnableBwd();
+				fb2.precisionPx = 0.25;
+				fb2.seq = 802;
+				const double splitX2 = -0.10 * fb2.picture.Width();
+				const Params H_left2 = MakeCornerHomography(fb2.picture,
+					 4.6, -0.6,
+					-6.8,  0.6,
+					-6.6, -0.6,
+					 5.2,  0.8);
+				const Params H_left2Inv = Invert(H_left2);
+				auto isRight2 = [&](double x, double) { return x >= splitX2; };
+				Rng rng2(0x80010002ull);
+				for (int by = 0; by < fb2.gridH; ++by)
+					for (int bx = 0; bx < fb2.gridW; ++bx)
+					{
+						const int idx = by * fb2.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0, bdx = 0, bdy = 0;
+						BlockCentre(bx, by, fb2.blockSize, fb2.picture, &x, &y);
+						if (isRight2(x, y))
+						{
+							Displacement(H_stat, x, y, &dx, &dy);
+							Displacement(H_statInv, x, y, &bdx, &bdy);
+						}
+						else
+						{
+							Displacement(H_left2, x, y, &dx, &dy);
+							Displacement(H_left2Inv, x, y, &bdx, &bdy);
+						}
+						fb2.fwdX[idx] = static_cast<float>(dx + rng2.Normal(0.12));
+						fb2.fwdY[idx] = static_cast<float>(dy + rng2.Normal(0.12));
+						fb2.bwdX[idx] = static_cast<float>(bdx + rng2.Normal(0.12));
+						fb2.bwdY[idx] = static_cast<float>(bdy + rng2.Normal(0.12));
+					}
+				Fitter fitter2;
+				const CameraMotion rec2 = fitter2.Fit(fb2.Input());
+				const double rightErr2 = RegionP90Error(fb2, rec2.params, H_stat, isRight2);
+				Require(IsUsable(rec2) && rightErr2 < 0.25,
+					Fmt("OverlapTheft 8b: 60% stationary majority must recover stationary (< 0.25 px)", rec2));
+			}
+		}
+
+		// Test 9: Asymmetric lb Homography discovery (curved background + strongly nonlinear keystone in lb),
+		// with Similarity-capped negative control proving flat 42% foreground wins la initially.
+		TEST_METHOD(SymmetricLbHomographyDiscoveryInTwoLayerFit)
+		{
+			using namespace CameraRdSynth;
+			const Params H_fg = MakeTranslation(-6.0, 1.5);
+			const Params H_fgInv = Invert(H_fg);
+			auto isFg = [](double x, double y) { return std::fabs(x) <= 614.0 && y >= -168.0; };
+			auto isBg = [&](double x, double y) { return !isFg(x, y); };
+
+			// 9a: 42% flat rigid foreground in la vs 58% curved perspective background in lb
+			{
+				FieldBuf fb;
+				fb.Init();
+				fb.EnableBwd();
+				fb.precisionPx = 0.25;
+				fb.seq = 901;
+				const Params H_bg = MakeCornerHomography(fb.picture,
+					 1.0, -1.5,
+					 3.5,  1.8,
+					11.5,  4.2,
+					 5.0, -3.5);
+				const Params H_bgInv = Invert(H_bg);
+				fb.haveEngineGlobal = true;
+				fb.engineGx = -6.0;
+				fb.engineGy = 1.5;
+
+				Rng rng(0x90010001ull);
+				for (int by = 0; by < fb.gridH; ++by)
+					for (int bx = 0; bx < fb.gridW; ++bx)
+					{
+						const int idx = by * fb.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0, bdx = 0, bdy = 0;
+						BlockCentre(bx, by, fb.blockSize, fb.picture, &x, &y);
+						if (isFg(x, y))
+						{
+							Displacement(H_fg, x, y, &dx, &dy);
+							Displacement(H_fgInv, x, y, &bdx, &bdy);
+						}
+						else
+						{
+							Displacement(H_bg, x, y, &dx, &dy);
+							Displacement(H_bgInv, x, y, &bdx, &bdy);
+						}
+						fb.fwdX[idx] = static_cast<float>(dx + rng.Normal(0.15));
+						fb.fwdY[idx] = static_cast<float>(dy + rng.Normal(0.15));
+						fb.bwdX[idx] = static_cast<float>(bdx + rng.Normal(0.15));
+						fb.bwdY[idx] = static_cast<float>(bdy + rng.Normal(0.15));
+					}
+
+				// Negative control: without Homography upgrade on lb, Similarity-capped fitter locks onto 42% flat foreground.
+				{
+					Config cfgNeg;
+					cfgNeg.maxHypotheses = 2;
+					cfgNeg.maxModel = ModelType::Similarity;
+					Fitter fNeg(cfgNeg);
+					const CameraMotion rNeg = fNeg.Fit(fb.Input());
+					const double fgErrNeg = RegionP90Error(fb, rNeg.params, H_fg, isFg);
+					const double bgErrNeg = RegionP90Error(fb, rNeg.params, H_bg, isBg);
+					Require(fgErrNeg < 0.3 && bgErrNeg > 3.0,
+						"SymmetricLb 9a negative control: Similarity-capped la locks onto 42% flat foreground");
+				}
+
+				Config cfg;
+				cfg.maxHypotheses = 2;
+				Fitter fitter(cfg);
+				const CameraMotion rec = fitter.Fit(fb.Input());
+				const double bgErr = RegionP90Error(fb, rec.params, H_bg, isBg);
+				Require(IsUsable(rec) && rec.params.type == ModelType::Homography && bgErr < 0.3,
+					Fmt("SymmetricLb 9a: must upgrade lb to 58% curved background Homography (< 0.3 px)", rec));
+			}
+
+			// 9b: Strongly nonlinear receding keystone Homography in lb
+			{
+				FieldBuf fb2;
+				fb2.Init();
+				fb2.EnableBwd();
+				fb2.precisionPx = 0.25;
+				fb2.seq = 902;
+				const Params H_key = MakeCornerHomography(fb2.picture,
+					 0.2, -0.2,
+					 0.4,  0.2,
+					11.0,  5.5,
+					-6.5,  5.5);
+				const Params H_keyInv = Invert(H_key);
+				fb2.haveEngineGlobal = true;
+				fb2.engineGx = -6.0;
+				fb2.engineGy = 1.5;
+				Rng rng2(0x90010002ull);
+				for (int by = 0; by < fb2.gridH; ++by)
+					for (int bx = 0; bx < fb2.gridW; ++bx)
+					{
+						const int idx = by * fb2.gridW + bx;
+						double x = 0, y = 0, dx = 0, dy = 0, bdx = 0, bdy = 0;
+						BlockCentre(bx, by, fb2.blockSize, fb2.picture, &x, &y);
+						if (isFg(x, y))
+						{
+							Displacement(H_fg, x, y, &dx, &dy);
+							Displacement(H_fgInv, x, y, &bdx, &bdy);
+						}
+						else
+						{
+							Displacement(H_key, x, y, &dx, &dy);
+							Displacement(H_keyInv, x, y, &bdx, &bdy);
+						}
+						fb2.fwdX[idx] = static_cast<float>(dx + rng2.Normal(0.15));
+						fb2.fwdY[idx] = static_cast<float>(dy + rng2.Normal(0.15));
+						fb2.bwdX[idx] = static_cast<float>(bdx + rng2.Normal(0.15));
+						fb2.bwdY[idx] = static_cast<float>(bdy + rng2.Normal(0.15));
+					}
+				Config cfg2;
+				cfg2.maxHypotheses = 2;
+				Fitter fitter2(cfg2);
+				const CameraMotion rec2 = fitter2.Fit(fb2.Input());
+				const double bgErr2 = RegionP90Error(fb2, rec2.params, H_key, isBg);
+				Require(IsUsable(rec2) && rec2.params.type == ModelType::Homography && bgErr2 < 0.3,
+					Fmt("SymmetricLb 9b: must recover strongly nonlinear keystone Homography in lb (< 0.3 px)", rec2));
+			}
 		}
 	};
 }

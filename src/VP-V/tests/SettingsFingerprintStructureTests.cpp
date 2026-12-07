@@ -555,9 +555,9 @@ namespace SettingsFingerprintStructureTest
 			for (const Vpv::Unit& u : table.units)
 			{
 				for (const Vpv::Toggle& t : u.toggles) keys.insert(t.key);
-				for (const Vpv::Preset& p : u.presets)
-					for (const Vpv::KeyValue& kv : p.set) keys.insert(kv.key);
 			}
+			for (const Vpv::FeatureCost& fc : table.featureCosts)
+				if (fc.key && *fc.key) keys.insert(fc.key);
 			for (const OriginalPathway::Override& o : OriginalPathway::Overrides()) keys.insert(o.key);
 			for (const std::string& k : VpvKeys(HeaderText())) keys.insert(k);
 			keys.insert(table.pathwayKey);

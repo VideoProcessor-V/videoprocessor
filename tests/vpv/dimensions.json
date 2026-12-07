@@ -120,14 +120,22 @@
    "source": "toggle:input"
   },
   {
-   "name": "motion.tier",
+   "name": "latency_mode",
    "values": [
-    "Classic",
-    "Low",
-    "Mid",
-    "Upper"
+    "standard",
+    "avr_safe",
+    "games",
+    "competitive"
    ],
-   "source": "tiers"
+   "source": "toggle:input"
+  },
+  {
+   "name": "td_games_mode",
+   "values": [
+    "off",
+    "on"
+   ],
+   "source": "toggle:input"
   },
   {
    "name": "interpolation_fill_gaps",
@@ -159,14 +167,6 @@
    "values": [
     "on",
     "off"
-   ],
-   "source": "toggle:motion"
-  },
-  {
-   "name": "dither_vectors",
-   "values": [
-    "auto",
-    "own"
    ],
    "source": "toggle:motion"
   },
@@ -204,13 +204,21 @@
    "source": "toggle:motion"
   },
   {
-   "name": "repair.tier",
+   "name": "motion_estimate_ahead_spare",
    "values": [
-    "Classic",
-    "Low",
-    "Mid"
+    "auto",
+    "on",
+    "off"
    ],
-   "source": "tiers"
+   "source": "toggle:motion"
+  },
+  {
+   "name": "fast_objects",
+   "values": [
+    "off",
+    "on"
+   ],
+   "source": "toggle:motion"
   },
   {
    "name": "deband_vp_grain_guard",
@@ -260,6 +268,33 @@
     "off",
     "shadow",
     "on"
+   ],
+   "source": "toggle:repair"
+  },
+  {
+   "name": "td_lookahead_frames",
+   "values": [
+    "4",
+    "6"
+   ],
+   "source": "toggle:repair"
+  },
+  {
+   "name": "grain_separation",
+   "values": [
+    "off",
+    "auto",
+    "full",
+    "lean",
+    "minimal"
+   ],
+   "source": "toggle:repair"
+  },
+  {
+   "name": "grain_sep_repeat_gate",
+   "values": [
+    "auto",
+    "off"
    ],
    "source": "toggle:repair"
   },
@@ -408,15 +443,6 @@
     "on"
    ],
    "source": "toggle:repair"
-  },
-  {
-   "name": "scaling.tier",
-   "values": [
-    "Classic",
-    "Low",
-    "Mid"
-   ],
-   "source": "tiers"
   },
   {
    "name": "rebase_kernel_match",
@@ -677,14 +703,6 @@
    "source": "toggle:colour"
   },
   {
-   "name": "ambient_adapt",
-   "values": [
-    "on",
-    "off"
-   ],
-   "source": "toggle:colour"
-  },
-  {
    "name": "appearance",
    "values": [
     "on",
@@ -719,19 +737,28 @@
    "source": "toggle:colour"
   },
   {
-   "name": "output.tier",
+   "name": "hdr10_plus",
    "values": [
-    "Classic",
-    "Low",
-    "Mid"
+    "off",
+    "auto"
    ],
-   "source": "tiers"
+   "source": "toggle:colour"
   },
   {
    "name": "occlusion_mask",
    "values": [
     "on",
     "off"
+   ],
+   "source": "toggle:output"
+  },
+  {
+   "name": "output_depth",
+   "values": [
+    "auto",
+    "8",
+    "10",
+    "12"
    ],
    "source": "toggle:output"
   }
