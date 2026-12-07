@@ -4570,7 +4570,7 @@ namespace VideoProcessorTest
 						Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, cpuIn, gpuIn, &why));
 						GpuReadbackResult rb;
 						Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(t)));
-						Assert::AreEqual(FastObjectGpu::EstimatedVramBytes(cpuIn.residual.width, cpuIn.residual.height, false, true, false), gpu.AllocatedVramBytes(),
+						Assert::AreEqual(FastObjectGpu::EstimatedVramBytes(cpuIn.width, cpuIn.height, false, true, false), gpu.AllocatedVramBytes(),
 							L"M7-1 must preserve exact base VRAM ceiling on GPU (16,800 B)");
 
 						ResidualOutput stageA;
