@@ -749,8 +749,9 @@ namespace VideoProcessorTest
 		// The exclusive test only demotes (round-3 statement). Option (c) (layerChoiceBySize) and the round-4 split
 		// (exclusiveLayerSplit) DO change the model of a resolvable two-layer record by design, so "only demotes" is stated for the
 		// round-3 configuration (both off): exclusiveDominance on never raises ambiguity or confidence and never changes the model
-		// on any field of the set (two layers, one noisy motion, the crowd case's single pan); field 0 is confident off and demoted
-		// on. With the defaults field 0 is TwoLayersSharingTheInlierBandPublishTheLargerLayer's option-(c) record.
+		// on any field of the set (two layers, one noisy motion, the crowd case's single pan, and a partial-overlap rotating/zooming
+		// second layer where raw searchCompetitor rejects the competitor due to ov*2 >= sup so off is confident while exclusiveDominance
+		// demotes on). With the defaults field 0 is TwoLayersSharingTheInlierBandPublishTheLargerLayer's option-(c) record.
 		TEST_METHOD(ExclusiveDominanceOnlyDemotes)
 		{
 			Config round3;
@@ -773,6 +774,27 @@ namespace VideoProcessorTest
 				f.AddNoise(0.05, 79);
 				fields.push_back(f);
 			}
+			{
+				// Field 3 (non-vacuous exclusiveDominance discriminator): 55% Pan(3.0, 0.0) + 45% Pan(3.92, 0.0) with 0.25 px
+				// uniform noise (range +-0.43 px, both non-static so StaticHypothesis does not fire). Separation 0.92 px is
+				// just above the ~0.79 px band, so ~36% of each layer overlaps the other's inlier band (ov*2 > sup) while
+				// ~64% of the smaller layer lies outside the winner's band (searchCompetitor = true). Thus raw
+				// searchCompetitor (exclusiveDominance=false) rejects the competitor and stays confident, while
+				// exclusiveDominance=true assigns the 45% strip exclusively (xB/xA = 45/55 > 0.5, depart 0.92 > 0.79)
+				// and demotes to Ambiguous.
+				Field f(Grid4K());
+				f.FromModel(PanModel(3.0, 0.0));
+				const Params pan = PanModel(3.92, 0.0);
+				const int seamX = static_cast<int>(0.55 * f.gridW);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = seamX; x < f.gridW; ++x)
+					{
+						f.fx[f.Index(x, y)] = static_cast<float>(pan.h[2]);
+						f.fy[f.Index(x, y)] = static_cast<float>(pan.h[5]);
+					}
+				f.AddNoise(0.25, 80);
+				fields.push_back(f);
+			}
 			for (size_t k = 0; k < fields.size(); ++k)
 			{
 				Fitter a(round3), b(off);
@@ -782,15 +804,24 @@ namespace VideoProcessorTest
 					"field " + std::to_string(k) + ": " + Fmt("on", on) + " / " + Fmt("off", was));
 				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
 			}
-			// Field 0 (55/45 1.5 px two-layer) is demoted under Mechanism 1A (IsStepBendUpgrade + bestTransSeed keeps
-			// unbent Translation even with exclusiveDominance off) and stays demoted with exclusiveDominance on, while
-			// single-motion controls (fields 1 and 2) remain confident on both.
-			Fitter a(round3), b(off);
-			const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
-			const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
-			Require(was.valid && was.reason == Reason::Ambiguous && was.confidence < 0.5, Fmt("off (Mechanism 1A unbent): demoted", was));
-			Require(on.valid && on.reason == Reason::Ambiguous && on.confidence < 0.5, Fmt("on: demoted", on));
-			for (size_t k = 1; k < fields.size(); ++k)
+			// Field 0 (55/45 1.5 px step two-layer) is already demoted under Mechanism 1A even with exclusiveDominance off,
+			// while Field 3 (partial-overlap zoom) is confident with exclusiveDominance off and demoted ONLY when on,
+			// and single-motion controls (fields 1 and 2) stay confident on both.
+			{
+				Fitter a(round3), b(off);
+				const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
+				const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
+				Require(was.valid && was.reason == Reason::Ambiguous && was.confidence < 0.5, Fmt("field 0 off (Mechanism 1A unbent): demoted", was));
+				Require(on.valid && on.reason == Reason::Ambiguous && on.confidence < 0.5, Fmt("field 0 on: demoted", on));
+			}
+			{
+				Fitter a(round3), b(off);
+				const CameraMotion on = a.Fit(fields[3].Input(1.0 / 30, 5));
+				const CameraMotion was = b.Fit(fields[3].Input(1.0 / 30, 5));
+				Require(was.valid && was.reason == Reason::Ok && was.confidence >= 0.5, Fmt("field 3 off (ov*2 >= sup): confident", was));
+				Require(on.valid && on.reason == Reason::Ambiguous && on.confidence < 0.5, Fmt("field 3 on (exclusiveDominance): demoted", on));
+			}
+			for (size_t k = 1; k <= 2; ++k)
 			{
 				Fitter ak(round3), bk(off);
 				const CameraMotion onk = ak.Fit(fields[k].Input(1.0 / 30, 5));

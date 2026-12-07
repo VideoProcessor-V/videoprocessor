@@ -1107,7 +1107,7 @@ namespace VideoProcessorTest
 				Require(HoldPlansEqual(modeHold, billHold),
 					"Original PlanHoldForMode must ignore LatencyMode and stay bit-identical to Bill");
 				Require(origWithCompetitive.QueueTargetForMode(tctx, mode) == billTarget,
-					"Original QueueTargetForMode must ignore LatencyMode and equal Bill's target (4)");
+					"Original QueueTargetForMode must ignore LatencyMode and equal Bill's target (2)");
 			}
 
 			// TicksUntilDue parity on Original + Competitive vs Bill's default and BillQueuePolicy.
