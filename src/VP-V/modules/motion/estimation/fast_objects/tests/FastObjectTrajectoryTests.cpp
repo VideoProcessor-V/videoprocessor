@@ -4658,5 +4658,408 @@ namespace VideoProcessorTest
 				Assert::AreEqual(base, line.substr(0, at) + line.substr(at + part.size()), L"the rest of the line is unchanged");
 			}
 		}
+
+		TEST_METHOD(LensRegimeBallCrossingTurfToWhiteLineKeepsValidLock)
+		{
+			using namespace FastObjects;
+
+			Config cfg;
+			cfg.enabled = true;
+			const double dt = 1.0 / 60.0;
+			CameraModel::Rect pic;
+			pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+
+			auto renderHemisphereBall = [](std::vector<float>& img, int w, int h, float scale,
+				double cxSrc, double cySrc, double rSrc, float bgLuma)
+			{
+				img.assign(static_cast<size_t>(w) * static_cast<size_t>(h), bgLuma);
+				for (int y = 0; y < h; ++y)
+				{
+					const double sy = (static_cast<double>(y) + 0.5) * scale;
+					for (int x = 0; x < w; ++x)
+					{
+						const double sx = (static_cast<double>(x) + 0.5) * scale;
+						const double dx = sx - cxSrc;
+						const double dy = sy - cySrc;
+						if (std::hypot(dx, dy) <= rSrc)
+						{
+							const double pat = (dy >= 0.0) ? 1.0 : -1.0;
+							img[static_cast<size_t>(y) * w + x] = static_cast<float>(0.55 + 0.35 * pat);
+						}
+					}
+				}
+			};
+			auto makeBlob = [](double cx, double cy, double r, double flux, int8_t pol, double bgLuma,
+				double intSnr, bool withNvof, double nvofDx, double nvofDy, double areaHalfPx) -> BlobCandidate
+			{
+				BlobCandidate b;
+				b.cx = static_cast<float>(cx);
+				b.cy = static_cast<float>(cy);
+				b.radiusPx = static_cast<float>(r);
+				b.areaHalfPx = static_cast<float>(areaHalfPx);
+				b.flux = static_cast<float>(flux);
+				b.polarity = pol;
+				b.peakSnr = static_cast<float>(intSnr);
+				b.intSnr = static_cast<float>(intSnr);
+				b.lumaIntSnr = static_cast<float>(intSnr);
+				b.meanBgLuma = static_cast<float>(bgLuma);
+				b.samplePitchPx = 2.0f;
+				b.circularity = 0.95f;
+				b.hasNvofVector = withNvof;
+				b.nvofDispX = static_cast<float>(nvofDx);
+				b.nvofDispY = static_cast<float>(nvofDy);
+				b.nvofResSpeedPx = static_cast<float>(std::hypot(nvofDx, nvofDy));
+				b.maskBox.left = static_cast<int>(std::floor(cx - r));
+				b.maskBox.top = static_cast<int>(std::floor(cy - r));
+				b.maskBox.right = static_cast<int>(std::ceil(cx + r)) + 1;
+				b.maskBox.bottom = static_cast<int>(std::ceil(cy + r)) + 1;
+				MaskClear(b.maskBits);
+				for (int my = 0; my < kMaskDim; ++my)
+				{
+					const double fy = (static_cast<double>(my) + 0.5) / static_cast<double>(kMaskDim) * 2.0 - 1.0;
+					for (int mx = 0; mx < kMaskDim; ++mx)
+					{
+						const double fx = (static_cast<double>(mx) + 0.5) / static_cast<double>(kMaskDim) * 2.0 - 1.0;
+						if (fx * fx + fy * fy <= 0.85 * 0.85)
+							MaskSetBit(b.maskBits, mx, my);
+					}
+				}
+				b.hasMaskBits = true;
+				return b;
+			};
+
+			const int lw = 320, lh = 180;
+			const float lScale = 2.0f;
+			std::vector<std::vector<float>> planes(8);
+			for (int f = 0; f < 8; ++f)
+				renderHemisphereBall(planes[f], lw, lh, lScale, 200.0 + 14.0 * f, 180.0, 10.0, (f == 4) ? 0.68f : 0.20f);
+
+			auto runBall = [&](bool corroborated, uint32_t& outLensAssoc) -> bool
+			{
+				TrajectoryTracker trk;
+				outLensAssoc = 0;
+				for (int f = 0; f < 8; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = (f == 0) ? 0.0 : dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.25;
+					obs.picture = pic;
+					obs.valid = true;
+
+					double cx = 200.0 + 14.0 * f;
+					double r = 10.0, flux = 55.0, bg = 0.20, area = 78.5;
+					if (f == 4)
+					{
+						// Lens-regime (step=14 < 2*r=20) crossing onto bright white line:
+						cx += 1.9;
+						r = 4.8;
+						area = 36.0;
+						flux = 12.0;
+						bg = 0.68;
+					}
+					obs.blobs[0] = makeBlob(cx, 180.0, r, flux, +1, bg, 22.0, corroborated, 14.0, 0.0, area);
+					obs.blobCount = 1;
+					if (corroborated && f > 0)
+					{
+						obs.assocLumaPrev = planes[f - 1].data();
+						obs.assocLumaCur = planes[f].data();
+						obs.assocLumaW = lw;
+						obs.assocLumaH = lh;
+						obs.assocLumaScale = lScale;
+					}
+					trk.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet s3, s4, s5;
+				trk.ResolveAt(cfg, 3, s3);
+				trk.ResolveAt(cfg, 4, s4);
+				trk.ResolveAt(cfg, 5, s5);
+				uint32_t id3 = 0, id4 = 0, id5 = 0;
+				for (uint32_t i = 0; i < s3.count; ++i) if (s3.tracks[i].state == ValidityState::Valid) id3 = s3.tracks[i].id;
+				for (uint32_t i = 0; i < s4.count; ++i)
+					if (s4.tracks[i].state == ValidityState::Valid && s4.tracks[i].positionMeasured) id4 = s4.tracks[i].id;
+				for (uint32_t i = 0; i < s5.count; ++i) if (s5.tracks[i].state == ValidityState::Valid) id5 = s5.tracks[i].id;
+				outLensAssoc = s4.diag.lensCorroboratedAssociations;
+				return id3 != 0u && id4 == id3 && id5 == id3;
+			};
+
+			// Mandatory Negative Control 1: uncorroborated naive path breaks measured Valid lock across the white line.
+			uint32_t negLens = 0;
+			Assert::IsFalse(runBall(false, negLens),
+				L"Uncorroborated baseline must fail to hold measured Valid lock across severe lens/bg-step transition");
+
+			// Corroborated path keeps Valid lock and continuous ID across frames 3 -> 4 -> 5.
+			uint32_t mainLens = 0;
+			Assert::IsTrue(runBall(true, mainLens),
+				L"Corroborated lens-regime ball must hold continuous Valid lock across turf -> white line -> turf");
+			Assert::IsTrue(mainLens >= 1u, L"Visible lensCorroboratedAssociations counter must record corroborated lens edge");
+
+			// Mandatory Negative Control 2: uncorroborated crowd clutter with erratic bg/radius/jitter produces 0 Valid tracks.
+			TrajectoryTracker clutterTrk;
+			uint64_t rngState = 0x517CC1B727220A95ull;
+			auto nextGauss = [&]() -> double
+			{
+				auto nextU = [&]() -> double
+				{
+					uint64_t z = (rngState += 0x9E3779B97F4A7C15ull);
+					z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+					z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+					return (static_cast<double>((z ^ (z >> 31)) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+				};
+				return std::sqrt(-2.0 * std::log(std::fmax(1e-12, nextU()))) * std::cos(2.0 * kPi * nextU());
+			};
+			uint32_t clutterValid = 0;
+			for (int f = 0; f < 10; ++f)
+			{
+				FrameObservation obs;
+				obs.frameIndex = static_cast<uint64_t>(f);
+				obs.timestampSec = static_cast<double>(f) * dt;
+				obs.dtFromPrevSec = (f == 0) ? 0.0 : dt;
+				obs.camPrevToCur = IdentityHomography();
+				obs.camPrevUsable = true;
+				obs.camSigmaPx = 0.25;
+				obs.picture = pic;
+				obs.valid = true;
+				for (int k = 0; k < 6; ++k)
+				{
+					obs.blobs[k] = makeBlob(
+						300.0 + k * 90.0 + 6.0 * nextGauss(),
+						400.0 + (k % 2) * 50.0 + 6.0 * nextGauss(),
+						(f % 2 == 0) ? 9.5 : 4.5,
+						(f % 2 == 0) ? 50.0 : 10.0,
+						+1, (f % 2 == 0) ? 0.20 : 0.70, 12.0, false, 0.0, 0.0, 40.0);
+				}
+				obs.blobCount = 6;
+				clutterTrk.PushFrame(cfg, obs);
+				if (f >= 2)
+				{
+					FastObjectTrackSet cs;
+					clutterTrk.ResolveAt(cfg, static_cast<uint64_t>(f - 1), cs);
+					clutterValid += cs.diag.validTracks;
+				}
+			}
+			Assert::AreEqual(0u, clutterValid, L"Uncorroborated crowd clutter must emit 0 false Valid tracks");
+		}
+
+		TEST_METHOD(SharpHighShutterBallCorroboratedTwoFrameBirth)
+		{
+			using namespace FastObjects;
+
+			Config cfg;
+			cfg.enabled = true;
+			const double dt = 1.0 / 60.0;
+			CameraModel::Rect pic;
+			pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+
+			const int lw = 320, lh = 180;
+			const float lScale = 2.0f;
+			auto renderBall = [&](std::vector<float>& img, double cxSrc, double cySrc, bool inverted)
+			{
+				img.assign(static_cast<size_t>(lw) * static_cast<size_t>(lh), 0.20f);
+				for (int y = 0; y < lh; ++y)
+				{
+					const double sy = (static_cast<double>(y) + 0.5) * lScale;
+					for (int x = 0; x < lw; ++x)
+					{
+						const double sx = (static_cast<double>(x) + 0.5) * lScale;
+						const double dx = sx - cxSrc;
+						const double dy = sy - cySrc;
+						if (std::hypot(dx, dy) <= 4.5)
+						{
+							const double pat = (dy >= 0.0) ? 1.0 : -1.0;
+							img[static_cast<size_t>(y) * lw + x] = static_cast<float>(0.55 + (inverted ? -0.35 : 0.35) * pat);
+						}
+					}
+				}
+			};
+			std::vector<float> p0, p1Match, p1Mismatch;
+			renderBall(p0, 200.0, 180.0, false);
+			renderBall(p1Match, 230.0, 180.0, false);
+			renderBall(p1Mismatch, 230.0, 180.0, true);
+
+			auto runPair = [&](bool withNvof, bool withMatchTpl, bool withMismatchTpl, FastObjectTrackSet& outSet) -> uint32_t
+			{
+				TrajectoryTracker trk;
+				for (int f = 0; f < 2; ++f)
+				{
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = static_cast<double>(f) * dt;
+					obs.dtFromPrevSec = (f == 0) ? 0.0 : dt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.25;
+					obs.picture = pic;
+					obs.valid = true;
+
+					BlobCandidate b;
+					b.cx = static_cast<float>(200.0 + 30.0 * f);
+					b.cy = 180.0f;
+					b.radiusPx = 4.5f;
+					b.areaHalfPx = 16.0f;
+					b.streakLenPx = 0.0f; // Sharp high-shutter ball (L = 0)
+					b.flux = 25.0f;
+					b.polarity = +1;
+					b.peakSnr = 12.0f;
+					b.intSnr = 12.0f;
+					b.lumaIntSnr = 12.0f;
+					b.meanBgLuma = 0.20f;
+					b.samplePitchPx = 2.0f;
+					b.circularity = 0.95f;
+					b.hasNvofVector = withNvof;
+					b.nvofDispX = 30.0f;
+					b.nvofDispY = 0.0f;
+					b.nvofResSpeedPx = 30.0f;
+					b.maskBox.left = static_cast<int>(std::floor(b.cx - b.radiusPx));
+					b.maskBox.top = static_cast<int>(std::floor(b.cy - b.radiusPx));
+					b.maskBox.right = static_cast<int>(std::ceil(b.cx + b.radiusPx)) + 1;
+					b.maskBox.bottom = static_cast<int>(std::ceil(b.cy + b.radiusPx)) + 1;
+					MaskClear(b.maskBits);
+					for (int my = 0; my < kMaskDim; ++my)
+					{
+						const double fy = (static_cast<double>(my) + 0.5) / static_cast<double>(kMaskDim) * 2.0 - 1.0;
+						for (int mx = 0; mx < kMaskDim; ++mx)
+						{
+							const double fx = (static_cast<double>(mx) + 0.5) / static_cast<double>(kMaskDim) * 2.0 - 1.0;
+							if (fx * fx + fy * fy <= 0.85 * 0.85)
+								MaskSetBit(b.maskBits, mx, my);
+						}
+					}
+					b.hasMaskBits = true;
+					obs.blobs[0] = b;
+					obs.blobCount = 1;
+					if (f == 1 && (withMatchTpl || withMismatchTpl))
+					{
+						obs.assocLumaPrev = p0.data();
+						obs.assocLumaCur = withMatchTpl ? p1Match.data() : p1Mismatch.data();
+						obs.assocLumaW = lw;
+						obs.assocLumaH = lh;
+						obs.assocLumaScale = lScale;
+					}
+					trk.PushFrame(cfg, obs);
+				}
+				trk.ResolveAt(cfg, 0, outSet);
+				return outSet.diag.validTracks;
+			};
+
+			// Mandatory In-Test Negative Controls: uncorroborated / half-corroborated / mismatched-template pairs must yield 0 births.
+			FastObjectTrackSet negNone, negNvofOnly, negTplOnly, negMismatch;
+			Assert::AreEqual(0u, runPair(false, false, false, negNone), L"Uncorroborated sharp pair must yield 0 2-frame births");
+			Assert::AreEqual(0u, runPair(true, false, false, negNvofOnly), L"NVOF-only sharp pair without template match must yield 0 births");
+			Assert::AreEqual(0u, runPair(false, true, false, negTplOnly), L"Template-only sharp pair without NVOF must yield 0 births");
+			Assert::AreEqual(0u, runPair(true, false, true, negMismatch), L"Mismatched-template sharp pair must yield 0 births");
+
+			// Corroborated sharp high-shutter ball (BOTH P7 NVOF + Stage B.5 masked ZNCC >= 0.5) -> 2-frame Valid birth!
+			FastObjectTrackSet mainSet;
+			Assert::AreEqual(1u, runPair(true, true, false, mainSet), L"NVOF + template corroborated sharp fast ball must birth Valid on 2 frames");
+			Assert::IsTrue((mainSet.tracks[0].flags & TrackFlags::kFastTwoFrameBirth) != 0u);
+			Assert::IsTrue((mainSet.tracks[0].flags & TrackFlags::kTemplateVerified) != 0u);
+			Assert::IsTrue(std::fabs(mainSet.tracks[0].vx - 30.0f) < 1.0f);
+			Assert::IsTrue(mainSet.diag.corroboratedTwoFrameBirths >= 1u);
+		}
+
+		TEST_METHOD(PatternedSpinningBallImpulseStitchSurvivesPolarityFlip)
+		{
+			using namespace FastObjects;
+
+			Config cfg;
+			cfg.enabled = true;
+			const double dt = 1.0 / 60.0;
+			CameraModel::Rect pic;
+			pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+
+			auto makeBlob = [](double cx, double cy, double flux, int8_t pol, bool nearObj) -> BlobCandidate
+			{
+				BlobCandidate b;
+				b.cx = static_cast<float>(cx);
+				b.cy = static_cast<float>(cy);
+				b.radiusPx = 5.0f;
+				b.areaHalfPx = 20.0f;
+				b.flux = static_cast<float>(flux);
+				b.polarity = pol;
+				b.peakSnr = 18.0f;
+				b.intSnr = 18.0f;
+				b.lumaIntSnr = 18.0f;
+				b.meanBgLuma = 0.35f;
+				b.nearLargeObject = nearObj;
+				b.samplePitchPx = 2.0f;
+				b.circularity = 0.95f;
+				return b;
+			};
+
+			// Confirmed incoming leg (frames 0..3, bright +1) -> 2-frame contact occlusion (frames 4, 5) ->
+			// outgoing leg (frames 6..7, dark -1 polarity flip) converging cleanly to vertex (281, 254) at t = 4.5.
+			TrajectoryTracker trk;
+			for (int f = 0; f < 8; ++f)
+			{
+				FrameObservation obs;
+				obs.frameIndex = static_cast<uint64_t>(f);
+				obs.timestampSec = static_cast<double>(f) * dt;
+				obs.dtFromPrevSec = (f == 0) ? 0.0 : dt;
+				obs.camPrevToCur = IdentityHomography();
+				obs.camPrevUsable = true;
+				obs.camSigmaPx = 0.25;
+				obs.picture = pic;
+				obs.valid = true;
+				if (f <= 3)
+				{
+					obs.blobs[0] = makeBlob(200.0 + 18.0 * f, 200.0 + 12.0 * f, +40.0, +1, f == 3);
+					obs.blobCount = 1;
+				}
+				else if (f >= 6)
+				{
+					const double df = static_cast<double>(f) - 4.5;
+					obs.blobs[0] = makeBlob(281.0 + 16.0 * df, 254.0 - 10.0 * df, -24.0, -1, f == 6);
+					obs.blobCount = 1;
+				}
+				trk.PushFrame(cfg, obs);
+			}
+			FastObjectTrackSet s3, s6;
+			trk.ResolveAt(cfg, 3, s3);
+			trk.ResolveAt(cfg, 6, s6);
+			uint32_t id3 = 0, id6 = 0;
+			for (uint32_t i = 0; i < s3.count; ++i)
+				if (s3.tracks[i].type == TrajectoryType::Impulse) id3 = s3.tracks[i].id;
+			for (uint32_t i = 0; i < s6.count; ++i)
+				if (s6.tracks[i].type == TrajectoryType::Impulse) id6 = s6.tracks[i].id;
+			Assert::IsTrue(id3 != 0u && id6 == id3,
+				L"Confirmed spinning ball must stitch across 2-frame contact occlusion + polarity flip preserving track ID");
+			Assert::IsTrue(s6.diag.polarityFlipStitches >= 1u, L"Visible polarityFlipStitches counter must increment");
+
+			// Mandatory In-Test Negative Control: unconfirmed 2-frame clutter pair + 2-frame gap + polarity flip MUST be rejected.
+			TrajectoryTracker negTrk;
+			for (int f = 0; f < 6; ++f)
+			{
+				FrameObservation obs;
+				obs.frameIndex = static_cast<uint64_t>(f);
+				obs.timestampSec = static_cast<double>(f) * dt;
+				obs.dtFromPrevSec = (f == 0) ? 0.0 : dt;
+				obs.camPrevToCur = IdentityHomography();
+				obs.camPrevUsable = true;
+				obs.camSigmaPx = 0.25;
+				obs.picture = pic;
+				obs.valid = true;
+				if (f <= 1)
+				{
+					obs.blobs[0] = makeBlob(200.0 + 18.0 * f, 200.0 + 12.0 * f, +40.0, +1, false);
+					obs.blobCount = 1;
+				}
+				else if (f >= 4)
+				{
+					const double df = static_cast<double>(f) - 2.5;
+					obs.blobs[0] = makeBlob(245.0 + 16.0 * df, 230.0 - 10.0 * df, -24.0, -1, false);
+					obs.blobCount = 1;
+				}
+				negTrk.PushFrame(cfg, obs);
+			}
+			FastObjectTrackSet negS1, negS4;
+			negTrk.ResolveAt(cfg, 1, negS1);
+			negTrk.ResolveAt(cfg, 4, negS4);
+			Assert::AreEqual(0u, negS1.diag.impulseTracks, L"Unconfirmed polarity-flipped clutter must not stitch");
+			Assert::AreEqual(0u, negS4.diag.impulseTracks, L"Unconfirmed polarity-flipped clutter must not stitch");
+		}
 	};
 }

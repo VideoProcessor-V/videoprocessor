@@ -7779,5 +7779,151 @@ namespace VideoProcessorTest
 			report += "==========================================================================================================================\n";
 			Logger::WriteMessage(report.c_str());
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetM1RefGradAndSubQuadWarpParityLumaChromaAnd420)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetM1RefGradAndSubQuadWarpParityLumaChromaAnd420)
+		{
+			using namespace FastObjects;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"D3D11 WARP device must be available for Det-M1 GPU parity");
+
+			FastObjectGpu gpu;
+			std::string why;
+			Assert::IsTrue(gpu.Init(rig.warp.device.Get(), &why), L"FastObjectGpu::Init must compile all CS 5.0 shaders cleanly");
+			FastObjectGpuUploader uploader;
+			Assert::IsTrue(uploader.Init(rig.warp.device.Get(), &why));
+
+			ResidualWorkspace wsCpu, wsGpu;
+
+			// 1. Upgrade 1 parity: panning camera tiny puck + sharp static rink line (luma-only TileFast + 1:1 chroma Tile16).
+			{
+				const int w = 160, h = 120;
+				const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+				std::vector<float> yPrev(n, 0.85f), yCur(n, 0.85f), yNext(n, 0.85f);
+				std::vector<float> zeroC(n, 0.0f);
+				auto drawLine = [&](std::vector<float>& img, double cx)
+				{
+					for (int y = 8; y < h - 8; ++y)
+						for (int x = 0; x < w; ++x)
+						{
+							const double d = std::fabs((static_cast<double>(x) + 0.5) - cx);
+							if (d < 2.0)
+								img[static_cast<size_t>(y) * w + x] = static_cast<float>(0.85 - 0.75 * std::fmin(1.0, std::fmax(0.0, 2.0 - d)));
+						}
+				};
+				drawLine(yPrev, 40.0);
+				drawLine(yCur, 44.35);
+				drawLine(yNext, 48.0);
+				auto drawPuck = [&](std::vector<float>& img, int x0, int y0)
+				{
+					for (int dy = 0; dy < 2; ++dy)
+						for (int dx = 0; dx < 2; ++dx)
+							img[static_cast<size_t>(y0 + dy) * w + (x0 + dx)] = 0.05f;
+				};
+				drawPuck(yPrev, 86, 60);
+				drawPuck(yCur, 100, 60);
+				drawPuck(yNext, 114, 60);
+
+				CameraModel::Params hPan = IdentityHomography();
+				hPan.h[2] = 8.0;
+
+				for (int chromaMode = 0; chromaMode < 2; ++chromaMode)
+				{
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableChromaResidual = (chromaMode == 1);
+
+					ResidualInput cpuIn;
+					cpuIn.lumaPrev = yPrev.data(); cpuIn.lumaCur = yCur.data(); cpuIn.lumaNext = yNext.data();
+					cpuIn.width = w; cpuIn.height = h; cpuIn.sourceScale = 2.0f;
+					if (chromaMode == 1)
+					{
+						cpuIn.cbPrev = zeroC.data(); cpuIn.cbCur = zeroC.data(); cpuIn.cbNext = zeroC.data();
+						cpuIn.crPrev = zeroC.data(); cpuIn.crCur = zeroC.data(); cpuIn.crNext = zeroC.data();
+					}
+					cpuIn.camPrevToCur = hPan; cpuIn.camCurToNext = hPan;
+					cpuIn.camPrevUsable = true; cpuIn.camNextUsable = true;
+					cpuIn.camSigmaPx = 2.0;
+					cpuIn.uniformGrainSigma = 0.015;
+					cpuIn.uniformChromaGrainSigma = 0.015;
+
+					ResidualOutput cpuOut, gpuOut;
+					Assert::IsTrue(DetectFastObjectBlobs(cfg, cpuIn, wsCpu, cpuOut));
+					Assert::AreEqual(1u, cpuOut.blobCount);
+
+					GpuResidualInput gpuIn;
+					Assert::IsTrue(uploader.Upload(rig.warp.context.Get(), cfg, cpuIn, gpuIn, &why));
+					GpuReadbackResult rb;
+					Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(chromaMode + 1)));
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, wsGpu, gpuOut));
+					Assert::AreEqual(1u, gpuOut.blobCount, L"GPU Stage A must match CPU ref-gradient puck detection with 0 rink-line false blobs");
+					Assert::IsTrue(std::hypot(cpuOut.blobs[0].cx - gpuOut.blobs[0].cx, cpuOut.blobs[0].cy - gpuOut.blobs[0].cy) < 0.25);
+				}
+			}
+
+			// 2. Upgrade 2 parity: faint 2.8 sigma/px 2x2 sub-quad puck (luma TileFast + 1:1 chroma Tile16 + 4:2:0 chroma Tile16).
+			{
+				const int w = 128, h = 96;
+				const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+				std::vector<float> prev(n, 0.5f), cur(n, 0.5f), next(n, 0.5f);
+				std::vector<float> zeroC(n, 0.0f);
+				std::vector<float> zeroC420(static_cast<size_t>(w / 2) * static_cast<size_t>(h / 2), 0.0f);
+				const double grainSigma = 0.02;
+				Config baseCfg;
+				const double sigmaQ = baseCfg.QuantizationSigma();
+				const double sigmaDiff = std::sqrt(2.0 * grainSigma * grainSigma + 2.0 * sigmaQ * sigmaQ);
+				const float amp = static_cast<float>(2.8 * sigmaDiff);
+				for (int dy = 0; dy < 2; ++dy)
+					for (int dx = 0; dx < 2; ++dx)
+						cur[static_cast<size_t>(48 + dy) * w + (64 + dx)] = 0.5f + amp;
+
+				for (int mode = 0; mode < 3; ++mode)
+				{
+					Config cfg;
+					cfg.enabled = true;
+					cfg.enableChromaResidual = (mode > 0);
+
+					ResidualInput cpuIn;
+					cpuIn.lumaPrev = prev.data(); cpuIn.lumaCur = cur.data(); cpuIn.lumaNext = next.data();
+					cpuIn.width = w; cpuIn.height = h; cpuIn.sourceScale = 2.0f;
+					if (mode == 1)
+					{
+						cpuIn.cbPrev = zeroC.data(); cpuIn.cbCur = zeroC.data(); cpuIn.cbNext = zeroC.data();
+						cpuIn.crPrev = zeroC.data(); cpuIn.crCur = zeroC.data(); cpuIn.crNext = zeroC.data();
+					}
+					else if (mode == 2)
+					{
+						cpuIn.cbPrev = zeroC420.data(); cpuIn.cbCur = zeroC420.data(); cpuIn.cbNext = zeroC420.data();
+						cpuIn.crPrev = zeroC420.data(); cpuIn.crCur = zeroC420.data(); cpuIn.crNext = zeroC420.data();
+						cpuIn.chromaWidth = w / 2;
+						cpuIn.chromaHeight = h / 2;
+					}
+					cpuIn.camPrevToCur = IdentityHomography(); cpuIn.camCurToNext = IdentityHomography();
+					cpuIn.camPrevUsable = true; cpuIn.camNextUsable = true;
+					cpuIn.camSigmaPx = 0.0;
+					cpuIn.uniformGrainSigma = grainSigma;
+					cpuIn.uniformChromaGrainSigma = grainSigma;
+
+					ResidualOutput cpuOut, gpuOut;
+					Assert::IsTrue(DetectFastObjectBlobs(cfg, cpuIn, wsCpu, cpuOut));
+					Assert::AreEqual(1u, cpuOut.blobCount);
+
+					GpuResidualInput gpuIn;
+					Assert::IsTrue(uploader.Upload(rig.warp.context.Get(), cfg, cpuIn, gpuIn, &why));
+					GpuReadbackResult rb;
+					Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(10 + mode)));
+					Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, wsGpu, gpuOut));
+					Assert::AreEqual(1u, gpuOut.blobCount, L"GPU 2x2 sub-quad matched filter must match CPU across luma, 1:1 chroma, and 4:2:0 chroma");
+					Assert::IsTrue(gpuOut.subQuadTriggeredCells >= 1u);
+					Assert::IsTrue(std::hypot(cpuOut.blobs[0].cx - gpuOut.blobs[0].cx, cpuOut.blobs[0].cy - gpuOut.blobs[0].cy) < 0.25);
+				}
+			}
+
+			uploader.Release();
+			gpu.Release();
+		}
 	};
 }
