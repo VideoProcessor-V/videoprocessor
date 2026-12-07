@@ -444,10 +444,15 @@ namespace CameraModel
 			const std::vector<uint8_t>& OK = self.m_ok;
 			const size_t n = X.size();
 
+			// Mechanism 3.1-C: Keep iter == 0 Huber (huberK) for convex basin warmup, then switch iter >= 1
+			// to redescending Tukey biweight (kTukey = 4.685, exact textbook 95%-Gaussian-efficiency counterpart
+			// to Huber 1.345) so moving outliers with |r| > 4.685 * sigma drop to exact 0.0 weight.
+			constexpr double kTukey = 4.685;
 			for (int iter = 0; iter < maxIter; ++iter)
 			{
-				// Weighted normal equations (Huber), fixed order, double.
+				// Weighted normal equations (iter == 0: Huber; iter >= 1: Tukey biweight), fixed order, double.
 				const double c = o.huberK * sigma;
+				const double cTukey = kTukey * sigma;
 				double H[6][6] = {}, g[6] = {};
 				for (size_t k = 0; k < n; ++k)
 				{
@@ -455,7 +460,15 @@ namespace CameraModel
 						continue;
 					const double r = R[k];
 					const double a = std::fabs(r);
-					const double wt = a <= c ? 1.0 : c / a;
+					double wt = 0.0;
+					if (iter == 0)
+						wt = a <= c ? 1.0 : c / a;
+					else if (a < cTukey)
+					{
+						const double u = a / cTukey;
+						const double oneMinusU2 = 1.0 - u * u;
+						wt = oneMinusU2 * oneMinusU2;
+					}
 					double J[6];
 					J[0] = gain * GX[k];
 					J[1] = gain * GY[k];

@@ -420,16 +420,20 @@ namespace CameraModel
 			return true;
 		}
 
-		// Mechanism 3A: Inliers-only Affine/Homography step & 1-hinge bend verification (zero magic numbers).
-		// Runs strictly on pHigh's finite inliers (r2 <= Threshold2At(absThr, f.rel, pm2)) and ONLY for Affine / Homography,
+		// Mechanism 3A + 3.1-B: Union-inlier Affine/Homography step, 1-hinge, and nested-model core-preservation
+		// bend verification (zero magic numbers).
+		// Runs strictly on in(pHigh) U in(pLow) finite samples (truncated MSAC costs) and ONLY for Affine / Homography,
 		// over the 4 elementary symmetry axes {(1,0), (0,1), (1/sqrt(2),1/sqrt(2)), (1/sqrt(2),-1/sqrt(2))} and quartile cuts
-		// q in {1, 2, 3}, testing three complementary zero-magic-number alternatives:
-		//  - 3A-1 (5-DOF 2-Translation): catches mild steps > 1*prec (including < absThr) with 1-cut-DOF complexity penalty.
-		//  - 3A-2 (9-DOF 2-Similarity): catches two rotating/zooming halves > 1*prec when both halves strictly beat pHigh
-		//    with exact (9 - ParamCount(pHigh)) extra-DOF complexity penalty.
-		//  - 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): fits r(u) ~ c0 + c1*u_n + g*max(0, u_n) via exact 3x3 normal equations;
-		//    catches wide smooth NVOF sigmoid/hinge ramps with 3*complexityPenaltyPerParam drop, kinkPx > absThr, and
-		//    kinkPx > 0.5 * MaxCornerDifference(pHigh, pLow, pic) * diag.
+		// q in {1, 2, 3}, testing four complementary zero-magic-number criteria:
+		//  - 3A-1 (5-DOF 2-Translation): catches steps > absThr with 1-cut-DOF complexity penalty.
+		//  - 3A-2 (10-DOF 2-Similarity: 4+4+2 cut DOF): catches two rotating/zooming halves > absThr when both halves
+		//    strictly beat pHigh with exact (10 - ParamCount(pHigh)) extra-DOF complexity penalty.
+		//  - 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): fits r(u) ~ c0 + c1*u_n + g*max(0, u_n) via exact 3x3 normal
+		//    equations on union support; catches wide smooth NVOF sigmoid/hinge ramps with 3*complexityPenaltyPerParam
+		//    drop, kinkPx > absThr, and kinkPx > 0.5 * MaxCornerDifference(pHigh, pLow, pic) * diag.
+		//  - 3.1-B Nested-Model Core-Preservation: pLow is nested inside pHigh, so a genuine planar upgrade preserves or
+		//    improves pLow's own inlier core S_low; if pHigh degrades S_low beyond (1 + complexityPenaltyPerParam * extraDOF),
+		//    reject pHigh as a shear bridge off the camera core.
 		BendRejectKind IsStepBendUpgradeAt(const Field& f, double absThr, double prec, const Config& c,
 			const std::vector<Sample>& samples, const Params& pHigh, const Params& pLow, int irls)
 		{
@@ -439,13 +443,18 @@ namespace CameraModel
 				return BendRejectKind::None;
 
 			const bool hiAff = AffineRow(pHigh);
+			const bool haveLow = (pLow.type != ModelType::None);
+			const bool loAff = haveLow ? AffineRow(pLow) : true;
 			std::vector<Sample> inl;
-			std::vector<double> inlCost, inlRx, inlRy;
+			std::vector<double> inlCost, inlT2, inlRx, inlRy;
 			inl.reserve(samples.size());
 			inlCost.reserve(samples.size());
+			inlT2.reserve(samples.size());
 			inlRx.reserve(samples.size());
 			inlRy.reserve(samples.size());
 			double costPlane = 0.0, tinyS = 0.0;
+			int nLowCore = 0;
+			double costLowOnLow = 0.0, costHighOnLow = 0.0;
 			for (size_t i = 0; i < samples.size(); ++i)
 			{
 				const Sample& s = samples[i];
@@ -460,12 +469,36 @@ namespace CameraModel
 				const double r2 = rx * rx + ry * ry;
 				const double pm2 = dx * dx + dy * dy;
 				const double t2 = Threshold2At(absThr, f.rel, pm2);
-				if (!(r2 <= t2))
+				const bool inHigh = (r2 <= t2);
+
+				bool inLow = false;
+				double rLow2 = 0.0;
+				if (haveLow)
+				{
+					double ldx = 0.0, ldy = 0.0;
+					Disp(pLow, loAff, s.x, s.y, &ldx, &ldy);
+					if (IsFiniteBits(ldx) && IsFiniteBits(ldy))
+					{
+						const double lrx = s.dx - ldx, lry = s.dy - ldy;
+						rLow2 = lrx * lrx + lry * lry;
+						const double lpm2 = ldx * ldx + ldy * ldy;
+						const double lt2 = Threshold2At(absThr, f.rel, lpm2);
+						inLow = (rLow2 <= lt2);
+					}
+				}
+				if (inLow)
+				{
+					++nLowCore;
+					costLowOnLow += s.w * rLow2;
+					costHighOnLow += s.w * ((r2 < t2) ? r2 : t2);
+				}
+				if (!inHigh && !inLow)
 					continue;
-				// Strictly on inliers: r2 <= t2 so exact truncated MSAC cost equals exact weighted squared residual.
-				const double sc = s.w * r2;
+				// Union support in(pHigh) U in(pLow) with truncated MSAC cost so 3A-1/3A-2/3A-3 see the full divergence.
+				const double sc = s.w * ((r2 < t2) ? r2 : t2);
 				inl.push_back(s);
 				inlCost.push_back(sc);
+				inlT2.push_back(t2);
 				inlRx.push_back(rx);
 				inlRy.push_back(ry);
 				costPlane += sc;
@@ -477,7 +510,7 @@ namespace CameraModel
 
 			const double highLowCornerPx = MaxCornerDifference(pHigh, pLow, f.pic) * f.diag;
 			const double reqDrop2T = c.complexityPenaltyPerParam;                                              // 1 cut DOF
-			const double reqDrop2S = c.complexityPenaltyPerParam * static_cast<double>(9 - ParamCount(pHigh.type));
+			const double reqDrop2S = c.complexityPenaltyPerParam * static_cast<double>(10 - ParamCount(pHigh.type)); // 4+4+2 cut DOF
 			const double reqDropHinge = 3.0 * c.complexityPenaltyPerParam;                                     // 3 DOF: gx, gy, u_c
 			const int polishIters = std::min(2, std::max(0, irls));
 
@@ -497,7 +530,7 @@ namespace CameraModel
 			std::vector<ProjEntry> proj;
 			proj.reserve(M);
 			std::vector<Sample> sortedS(M);
-			std::vector<double> sortedPlaneCost(M), sortedRx(M), sortedRy(M);
+			std::vector<double> sortedPlaneCost(M), sortedT2(M), sortedRx(M), sortedRy(M);
 			std::vector<Sample> halfBuf, refineBuf;
 			halfBuf.reserve(M);
 			refineBuf.reserve(M);
@@ -574,6 +607,7 @@ namespace CameraModel
 					const size_t pos = proj[i].pos;
 					sortedS[i] = inl[pos];
 					sortedPlaneCost[i] = inlCost[pos];
+					sortedT2[i] = inlT2[pos];
 					sortedRx[i] = inlRx[pos];
 					sortedRy[i] = inlRy[pos];
 					axisPlaneCost += inlCost[pos];
@@ -592,20 +626,20 @@ namespace CameraModel
 					if (cut < 2u || Mp - cut < 2u)
 						continue;
 
-					// 3A-1 (5-DOF 2-Translation): step > 1*prec with 1-cut-DOF drop.
+					// 3A-1 (5-DOF 2-Translation): step > absThr with 1-cut-DOF drop.
 					{
 						Params loT, hiT;
 						double cLo = 0.0, cHi = 0.0;
 						if (fitHalfModel(ModelType::Translation, 0, cut, loT, cLo)
 							&& fitHalfModel(ModelType::Translation, cut, Mp, hiT, cHi))
 						{
-							if (MaxCornerDifference(loT, hiT, f.pic) * f.diag > prec
+							if (MaxCornerDifference(loT, hiT, f.pic) * f.diag > absThr
 								&& (axisPlaneCost - (cLo + cHi)) / axisDenom > reqDrop2T)
 								return BendRejectKind::Step;
 						}
 					}
 
-					// 3A-2 (9-DOF 2-Similarity): step > 1*prec, both halves strictly beat pHigh, exact (9 - ParamCount) drop.
+					// 3A-2 (10-DOF 2-Similarity: 4+4+2 cut DOF): step > absThr, both halves strictly beat pHigh, exact (10 - ParamCount) drop.
 					if (cut >= 3u && Mp - cut >= 3u)
 					{
 						Params loS, hiS;
@@ -613,7 +647,7 @@ namespace CameraModel
 						if (fitHalfModel(ModelType::Similarity, 0, cut, loS, cLo)
 							&& fitHalfModel(ModelType::Similarity, cut, Mp, hiS, cHi))
 						{
-							if (MaxCornerDifference(loS, hiS, f.pic) * f.diag > prec)
+							if (MaxCornerDifference(loS, hiS, f.pic) * f.diag > absThr)
 							{
 								double pLo = 0.0, pHi = 0.0;
 								for (size_t i = 0; i < cut; ++i) pLo += sortedPlaneCost[i];
@@ -662,7 +696,8 @@ namespace CameraModel
 									const double h = (un > 0.0) ? un : 0.0;
 									const double ex = sortedRx[i] - (coefX[0] + coefX[1] * un + coefX[2] * h);
 									const double ey = sortedRy[i] - (coefY[0] + coefY[1] * un + coefY[2] * h);
-									ssrHinge += sortedS[i].w * (ex * ex + ey * ey);
+									const double eh2 = ex * ex + ey * ey;
+									ssrHinge += sortedS[i].w * ((eh2 < sortedT2[i]) ? eh2 : sortedT2[i]);
 								}
 								// Coordinate-invariant, reflection-symmetric, scale-invariant peak hinge deflection (source px):
 								// exact end-of-span displacement divergence between the two hinged linear arms over the shorter side.
@@ -675,6 +710,16 @@ namespace CameraModel
 						}
 					}
 				}
+			}
+			// 3.1-B Nested-Model Core-Preservation Invariant (run after 3A-1/3A-2/3A-3 so smooth hinges still record Hinge):
+			// Because pLow is nested inside pHigh, a genuine planar upgrade improves or preserves pLow's own inlier core S_low.
+			// If pHigh degrades S_low beyond the complexity margin, reject pHigh as a shear bridge off the camera core.
+			if (haveLow && ParamCount(pHigh.type) > ParamCount(pLow.type)
+				&& nLowCore >= MinimalCount(pHigh.type) + 1 && costLowOnLow > 0.0)
+			{
+				const double extraDof = static_cast<double>(ParamCount(pHigh.type) - ParamCount(pLow.type));
+				if (costHighOnLow > (1.0 + c.complexityPenaltyPerParam * extraDof) * costLowOnLow)
+					return BendRejectKind::Step;
 			}
 			return BendRejectKind::None;
 		}
@@ -2311,13 +2356,17 @@ namespace CameraModel
 						if (b > xB) { xB = b; xA = a; xP = bestP; }
 						if (raw > xBr) { xBr = raw; xAr = a; xPr = bestP; }
 					}
-					// Mechanism 3B: explicit zero-DOF Identity (0,0) rival in exclusive() rival evaluation.
+					const ModelType splitTy = std::min(maxModel, ModelType::Similarity);
+					const int minRivalSupport = MinimalCount(splitTy) + 1; // >= 3 for Similarity, >= 2 for Translation
+					// Mechanism 3.1-A: inject explicit zero-DOF Identity (0,0) rival ONLY when Camfix R2 actually widened
+					// f.prec > floorPrec (matching exclusive()'s floor-departure rationale), requiring non-trivial support.
+					if (f.prec > floorPrec)
 					{
 						const Params idP = IdentityParams(ModelType::Translation);
 						int a = 0, raw = 0;
 						const int b = exclusive(idP, &a, &raw, true);
-						if (b > xB) { xB = b; xA = a; xP = idP; }
-						if (raw > xBr) { xBr = raw; xAr = a; xPr = idP; }
+						if (b >= minRivalSupport && b > xB) { xB = b; xA = a; xP = idP; }
+						if (raw >= minRivalSupport && raw > xBr) { xBr = raw; xAr = a; xPr = idP; }
 					}
 					for (size_t k = 0; k < bandCands.size(); ++k)
 					{
@@ -2344,11 +2393,10 @@ namespace CameraModel
 						const double xRatio = xA > 0 ? static_cast<double>(xB) / xA : 1.0;
 						const double xAmb = 1.0 - RampMath::Clamp01<double>(xRatio / 0.5);
 						bool demote = xAmb < kAmbiguousGate;
-						if (demote && c.exclusiveLayerSplit)
+						if (demote && c.exclusiveLayerSplit && xB >= minRivalSupport)
 						{
-							// Mechanism 3B: order-invariant symmetric per-layer Rayleigh noise scale + unbiased Euclidean
-							// midpoint Voronoi EM (strictly no 2*ln(sigma) bias).
-							const ModelType splitTy = std::min(maxModel, ModelType::Similarity);
+							// Mechanism 3B + 3.1-A: order-invariant symmetric per-layer Rayleigh noise scale capped strictly
+							// in [floorPrec, f.prec] + unbiased Euclidean midpoint Voronoi EM (strictly no 2*ln(sigma) bias).
 							Params la = cdA.model, lb = xP;
 							int na = 0, nb = 0;
 							bool ok = true;
@@ -2364,11 +2412,13 @@ namespace CameraModel
 							};
 							std::vector<double> rayScratch;
 							rayScratch.reserve(f.s.size());
-							// Exact 2D Rayleigh median-to-sigma estimator on a layer's Voronoi set sL, validated by the
-							// exact existing Camfix R2F stability rule (reverts to floorPrec if test-refine moves beyond fitPrecPx).
+							// Mechanism 3.1-A: 2D Rayleigh median-to-sigma estimator capped strictly in [floorPrec, f.prec].
+							// Never inflates above the already-R2F-validated field scale f.prec (identically floorPrec on disref
+							// quantumPx == 0). On nvof (f.prec > floorPrec), clean layers tighten to floorPrec while any candidate
+							// sig > floorPrec must pass the exact Camfix R2F stability check against the FULL field f.s.
 							auto estimateLayerSigma = [&](const Params& layer, const std::vector<Sample>& sL) -> double
 							{
-								if (sL.size() < 8u || layer.type == ModelType::None)
+								if (!(f.prec > floorPrec) || sL.size() < 8u || layer.type == ModelType::None)
 									return floorPrec;
 								rayScratch.clear();
 								const bool affL = AffineRow(layer);
@@ -2382,15 +2432,23 @@ namespace CameraModel
 								if (rayScratch.size() < 8u)
 									return floorPrec;
 								const double medR = RobustStats::MedianInPlace(rayScratch, RobustStats::MedianRule::Upper);
-								double sig = std::max(floorPrec, medR / kRayleighMedian);
+								double sig = std::min(f.prec, std::max(floorPrec, medR / kRayleighMedian));
 								if (sig > floorPrec)
 								{
 									const double candT = layerBand(sig);
+									int fullInl = 0;
+									for (const Sample& s : f.s)
+									{
+										double r2, pm2;
+										ResidualSq(layer, affL, s, &r2, &pm2);
+										if (r2 <= Threshold2At(candT, f.rel, pm2))
+											++fullInl;
+									}
 									Params testP = layer;
-									const bool refOk = RefineAt(f, candT, sig, sL, testP, std::max(1, irls), &F.m_scratchRefineBuf);
+									const bool refOk = RefineAt(f, candT, sig, f.s, testP, std::max(1, irls), &F.m_scratchRefineBuf);
 									const double movedPx = MaxCornerDifference(testP, layer, f.pic) * f.diag;
 									const double fitPrecPx = c.absThresholdSigmas * sig *
-										std::sqrt(static_cast<double>(ParamCount(layer.type)) / static_cast<double>(std::max<size_t>(1u, sL.size())));
+										std::sqrt(static_cast<double>(ParamCount(layer.type)) / static_cast<double>(std::max(1, fullInl)));
 									if (!refOk || !(movedPx <= fitPrecPx))
 										sig = floorPrec;
 								}
