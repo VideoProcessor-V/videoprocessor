@@ -199,6 +199,7 @@ namespace FastObjects
 	struct GpuReadbackResult
 	{
 		uint64_t frameIndex = 0;
+		uint64_t submissionToken = 0;
 		uint32_t totalActiveCells = 0;       // Exact uncapped count from header slot 0
 		uint32_t cellCount = 0;              // min(totalActiveCells, effectiveMaxActiveCells) when !clutterOverflow
 		uint32_t effectiveMaxActiveCells = kMaxActiveCells; // Area-scaled cap applied for this frame
@@ -230,6 +231,7 @@ namespace FastObjects
 		void Clear()
 		{
 			frameIndex = 0;
+			submissionToken = 0;
 			totalActiveCells = 0;
 			cellCount = 0;
 			effectiveMaxActiveCells = kMaxActiveCells;
@@ -323,7 +325,8 @@ namespace FastObjects
 			ID3D11DeviceContext* context,
 			const Config& cfg,
 			const GpuResidualInput& in,
-			uint64_t frameIndex = 0);
+			uint64_t frameIndex = 0,
+			uint64_t submissionToken = 0);
 
 		// Collects the oldest in-flight staging ring slot.
 		// If `wait == false` and the GPU has not completed that slot yet, returns false without blocking.

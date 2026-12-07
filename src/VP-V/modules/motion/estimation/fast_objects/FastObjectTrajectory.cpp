@@ -1563,13 +1563,15 @@ namespace FastObjects
 		double dtSec,
 		const CameraModel::Rect& picture,
 		PredictedTileHint* outHints,
-		uint32_t cap) const
+		uint32_t cap,
+		uint32_t lagSteps) const
 	{
 		if (!outHints || cap == 0u)
 			return 0u;
 		const double picCx = picture.Empty() ? 0.0 : picture.CentreX();
 		const double picCy = picture.Empty() ? 0.0 : picture.CentreY();
-		const double effDt = (dtSec > 0.0) ? dtSec : 0.0;
+		const double stepDt = (dtSec > 0.0) ? dtSec : 0.0;
+		const uint32_t effLag = (lagSteps > 0u) ? lagSteps : 1u;
 
 		uint32_t count = 0u;
 		// Pass 0: confirmed / coasting tracks FIRST (priority 0: never evicted by clutter).
@@ -1595,9 +1597,9 @@ namespace FastObjects
 				const double tileSpanSrc = static_cast<double>(kActiveTileSamples) * pitch;
 				double pad = 2.0 * trk.emaRadiusPx + 2.0 * cellHaloSrc;
 
-				if (trk.confirmed && trk.hasFittedState && effDt > 0.0)
+				if (trk.confirmed && trk.hasFittedState && stepDt > 0.0)
 				{
-					const double totalDt = effDt + static_cast<double>(trk.coastFrames) * effDt;
+					const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
 					double sx = trk.fittedX + trk.fittedVxSec * totalDt + 0.5 * trk.fittedAxSec2 * totalDt * totalDt;
 					double sy = trk.fittedY + trk.fittedVySec * totalDt + 0.5 * trk.fittedAySec2 * totalDt * totalDt;
 					if (camPrevUsable)
@@ -1615,16 +1617,17 @@ namespace FastObjects
 					const double posSig = std::sqrt(std::fmax(trk.fittedPosVarPx2 + trk.fittedVelVarPx2PerSec2 * totalDt * totalDt, 1.0));
 					pad = std::fmax(pad, 3.0 * posSig + trk.emaRadiusPx + cellHaloSrc);
 				}
-				else if (trk.historyCount >= 2 && effDt > 0.0)
+				else if (trk.historyCount >= 2 && stepDt > 0.0)
 				{
 					const TrackPoint& prevPt = trk.history[trk.historyCount - 2];
 					const double dtPrev = lastPt.timestampSec - prevPt.timestampSec;
 					if (dtPrev > 0.0)
 					{
+						const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
 						const double vx = (static_cast<double>(lastPt.blob.cx) - static_cast<double>(prevPt.blob.cx)) / dtPrev;
 						const double vy = (static_cast<double>(lastPt.blob.cy) - static_cast<double>(prevPt.blob.cy)) / dtPrev;
-						px = static_cast<double>(lastPt.blob.cx) + vx * effDt;
-						py = static_cast<double>(lastPt.blob.cy) + vy * effDt;
+						px = static_cast<double>(lastPt.blob.cx) + vx * totalDt;
+						py = static_cast<double>(lastPt.blob.cy) + vy * totalDt;
 					}
 				}
 				else if (camPrevUsable)

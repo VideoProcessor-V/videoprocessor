@@ -1026,7 +1026,6 @@ namespace FastObjects
 		const uint64_t lagSteps = (hasLastPushedFrame_ && in.frameIndex > lastPushedFrame_)
 			? std::min<uint64_t>(in.frameIndex - lastPushedFrame_, static_cast<uint64_t>(FastObjectGpu::kStagingRingSlots + 1))
 			: 1u;
-		const double hintDt = (in.dtFromPrevSec > 0.0) ? (in.dtFromPrevSec * static_cast<double>(lagSteps)) : in.dtFromPrevSec;
 		CameraModel::Params hintCam = in.residual.camPrevToCur;
 		if (in.residual.camPrevUsable && lagSteps > 1u)
 		{
@@ -1041,7 +1040,8 @@ namespace FastObjects
 		}
 		TrajectoryTracker::PredictedTileHint hints[kMaxTracksHardCap];
 		const uint32_t hintCount = trajectory_.CollectPredictedHints(
-			hintCam, in.residual.camPrevUsable, hintDt, pic, hints, kMaxTracksHardCap);
+			hintCam, in.residual.camPrevUsable, in.dtFromPrevSec, pic, hints, kMaxTracksHardCap,
+			static_cast<uint32_t>(lagSteps));
 		for (uint32_t i = 0u; i < hintCount; ++i)
 			addRegionTiles(hints[i].cx, hints[i].cy, hints[i].padPx, hints[i].priority, hints[i].wantChroma);
 
@@ -2341,6 +2341,27 @@ namespace FastObjects
 		GpuResidualInput& gpuIn,
 		GpuDispatchPlan& outPlan) const
 	{
+		// HIGH-3: Never plan ActiveTileOnly / ScoutP7OnlyNoGpu from pre-reset tracker state while a reset is queued or executing.
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			if (resetSceneRequested_ || resetSessionRequested_ || resetInProgress_)
+			{
+				outPlan = GpuDispatchPlan{};
+				gpuIn.dormantCoarseMode = false;
+				gpuIn.forceLumaOnly = false;
+				gpuIn.activeTiles = nullptr;
+				gpuIn.activeTileCount = 0u;
+				gpuIn.activeTileCap = 0u;
+				gpuIn.totalRequestedTiles = 0u;
+				if (cfg.originalPathway || !cfg.enabled)
+				{
+					outPlan.action = GpuDispatchAction::SkipOff;
+					return GpuDispatchAction::SkipOff;
+				}
+				outPlan.action = GpuDispatchAction::ActiveFullFrame;
+				return GpuDispatchAction::ActiveFullFrame;
+			}
+		}
 		std::lock_guard<std::mutex> tlk(trackerMtx_);
 		return workerTracker_.ConfigureGpuInput(cfg, in, gpuIn, outPlan);
 	}
@@ -2428,12 +2449,14 @@ namespace FastObjects
 					doResetSession = true;
 					resetSessionRequested_ = false;
 					resetSceneRequested_ = false;
+					resetInProgress_ = true;
 					processing_ = true;
 				}
 				else if (resetSceneRequested_)
 				{
 					doResetScene = true;
 					resetSceneRequested_ = false;
+					resetInProgress_ = true;
 					processing_ = true;
 				}
 				else if (qCount_ > 0u)
@@ -2556,7 +2579,9 @@ namespace FastObjects
 						TrackerRefinePlanes refinePlanes;
 						const TrackerRefinePlanes* refinePtr = nullptr;
 						if (!job.causalTwoBack && job.stageAOk && !job.dormantP7ScoutNoGpu &&
-							hasU16Pair && job.resolveTargetFrameIndex > 0u && job.resolveTargetFrameIndex < job.frameIndex)
+							hasU16Pair && job.resolveTargetFrameIndex > 0u &&
+							job.lumaPrevSeq == job.resolveTargetFrameIndex &&
+							job.resolveTargetFrameIndex + 1u == job.frameIndex)
 						{
 							refinePlanes.lumaAU16 = job.lumaPrevU16->data();
 							refinePlanes.lumaBU16 = job.lumaCurU16->data();
@@ -2612,6 +2637,7 @@ namespace FastObjects
 
 			{
 				std::lock_guard<std::mutex> lk(mtx_);
+				resetInProgress_ = false;
 				processing_ = false;
 				processingResolveTarget_ = 0u;
 				cvIdle_.notify_all();

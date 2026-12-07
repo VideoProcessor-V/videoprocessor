@@ -358,6 +358,7 @@ namespace FastObjects
 
 		// M2: Refcounted read-only P1 uint16 luma pair (frame t-1, frame t) + P7/P8 blocks (zero per-frame deep-copies).
 		// Feeds M9 association template check, P8 occlusion coasting, Dormant P7 scout, and Stage B.5 ZNCC refinement.
+		uint64_t lumaPrevSeq = 0;
 		std::shared_ptr<const std::vector<uint16_t>> lumaPrevU16;
 		std::shared_ptr<const std::vector<uint16_t>> lumaCurU16;
 		std::shared_ptr<const CameraModel::BlockData> p7Blocks;
@@ -431,6 +432,7 @@ namespace FastObjects
 		bool stopRequested_ = false;
 		bool resetSceneRequested_ = false;
 		bool resetSessionRequested_ = false;
+		bool resetInProgress_ = false;
 		bool processing_ = false;
 		uint64_t processingResolveTarget_ = 0u;
 

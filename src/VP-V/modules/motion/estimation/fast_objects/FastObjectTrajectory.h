@@ -193,7 +193,8 @@ namespace FastObjects
 			double dtSec,
 			const CameraModel::Rect& picture,
 			PredictedTileHint* outHints,
-			uint32_t cap) const;
+			uint32_t cap,
+			uint32_t lagSteps = 1u) const;
 
 		// M9: Public read-only hotspot suppression query for Dormant scout candidates.
 		bool IsPointHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const;

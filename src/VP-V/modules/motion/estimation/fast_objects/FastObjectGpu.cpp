@@ -4378,6 +4378,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			bool inFlight = false;
 			bool timingQueried = false;
 			uint64_t frameIndex = 0;
+			uint64_t submissionToken = 0;
 			uint32_t cellW = 0;
 			uint32_t cellH = 0;
 			uint32_t maxActiveCells = kMaxActiveCells;
@@ -5246,7 +5247,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		ID3D11DeviceContext* context,
 		const Config& cfg,
 		const GpuResidualInput& in,
-		uint64_t frameIndex)
+		uint64_t frameIndex,
+		uint64_t submissionToken)
 	{
 		// Zero-cost OFF / OriginalPathway invariant: 0 allocations, 0 dispatches, 0 VRAM.
 		if (!cfg.enabled || cfg.originalPathway)
@@ -5854,6 +5856,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 
 		slot.inFlight = true;
 		slot.frameIndex = frameIndex;
+		slot.submissionToken = submissionToken;
 		slot.cellW = outCellW;
 		slot.cellH = outCellH;
 		slot.maxActiveCells = effectiveCap;
@@ -5947,6 +5950,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		std::memcpy(&dvCr, &nrec.cellXY, sizeof(float));
 
 		out.frameIndex = slot.frameIndex;
+		out.submissionToken = slot.submissionToken;
 		out.totalActiveCells = totalActive;
 		out.cellCount = stored;
 		out.effectiveMaxActiveCells = slot.maxActiveCells;

@@ -113,12 +113,18 @@ namespace FastObjects
 		uint16_t DeclaredAheadNeed() const { return declaredAheadNeed_; }
 		uint64_t GpuSubmissions() const { return gpuSubmissions_; }
 		uint64_t DormantP7ScoutSkips() const { return dormantP7ScoutSkips_; }
+		uint64_t StaleGpuReadbacksDiscarded() const { return staleGpuReadbacksDiscarded_; }
 		uint64_t LumaRingPlaneUploads() const { return uploader_.LumaRingPlaneUploads(); }
 		uint64_t LumaRingUploadedBytes() const { return uploader_.LumaRingUploadedBytes(); }
 		void FlushWorker()
 		{
-			if (asyncWorker_)
-				asyncWorker_->Flush();
+			std::shared_ptr<FastObjectAsyncWorker> worker;
+			{
+				std::lock_guard<std::mutex> lock(snapshotMutex_);
+				worker = asyncWorker_;
+			}
+			if (worker)
+				worker->Flush();
 		}
 
 		// Thread-safe copy of the latest published FastObjectTrackSet (diagnostics only; returns false while off / empty).
@@ -146,6 +152,9 @@ namespace FastObjects
 		struct InFlightSubmission
 		{
 			uint64_t frameIndex = 0;
+			uint64_t prevSeq = 0;
+			uint64_t submissionToken = 0;
+			uint64_t submissionEpoch = 0;
 			bool valid = false;
 			bool causalTwoBack = false;
 			bool hasSharedNoise = false;
@@ -205,12 +214,14 @@ namespace FastObjects
 		bool EnsureGpu(ID3D11Device* device);
 		void UpdateVramDeclaration();
 		void DrainGpuReadbacks(const Config& cfg, ID3D11DeviceContext* context);
+		void ResetPipelineState(bool resetSession, ID3D11DeviceContext* contextForOldDevice);
 		void InvalidatePendingInFlightBefore(uint64_t seq);
 		void ResetPublishedSnapshot();
+		std::shared_ptr<FastObjectAsyncWorker> AcquireWorker() const;
 		CachedFrame* FindCachedFrame(uint64_t seq);
 		CachedFrame* StoreP1Frame(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH);
-		InFlightSubmission* AllocInFlightSlot(uint64_t frameIndex);
-		InFlightSubmission* FindInFlightSlot(uint64_t frameIndex);
+		InFlightSubmission* AllocInFlightSlot(uint64_t frameIndex, uint64_t submissionToken);
+		InFlightSubmission* FindInFlightSlot(uint64_t frameIndex, uint64_t submissionToken);
 		void ClearRuntimeBuffers();
 		void PublishSnapshotAndStatus(const Config& cfg, uint64_t targetSeq, double dtFromPrevSec,
 			const FallbackSync& syncFallback, bool skeletonMissing);
@@ -229,7 +240,7 @@ namespace FastObjects
 		ID3D11Device* device_ = nullptr;
 		FastObjectGpu gpu_;
 		FastObjectGpuUploader uploader_;
-		std::unique_ptr<FastObjectAsyncWorker> asyncWorker_;
+		std::shared_ptr<FastObjectAsyncWorker> asyncWorker_;
 		std::unique_ptr<ResidualWorkspace> extractWs_;
 		std::unique_ptr<GpuReadbackResult> readbackBuf_;
 		std::unique_ptr<GpuDispatchPlan> dispatchPlan_;
@@ -257,6 +268,9 @@ namespace FastObjects
 		int lastSrcH_ = 0;
 		uint64_t gpuSubmissions_ = 0;
 		uint64_t dormantP7ScoutSkips_ = 0;
+		uint64_t staleGpuReadbacksDiscarded_ = 0;
+		uint64_t submissionEpoch_ = 1u;
+		uint64_t nextSubmissionToken_ = 1u;
 
 		std::string gpuFailureReason_;
 		FastObjectTrackSet localTrackSet_;
