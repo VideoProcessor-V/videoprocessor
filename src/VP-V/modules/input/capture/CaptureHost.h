@@ -26,6 +26,7 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/hub/HostSlots.h>
+#include <VP-V/host/LvrHostTeardown.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/capture/SourceUnpackGpu.h>
 #include <VP-V/host/RendererExtension.h>
@@ -45,8 +46,8 @@ namespace Vpv
 			// Lifecycle SettingsApplied (the settings thread that applies them; ImplState's
 			// vpvSettings is the applied set): the live capture switches (item f).
 			virtual void ApplySettings() = 0;
-			// Lifecycle GpuReleased (the Retire path, before the device is destroyed): the
-			// unpackers, the RGB luma, the early-upload pool, and VP-V GPU resources (item d).
+			// Lifecycle GpuReleased (Stage 2 of SCO-S-3, before Stage 3 host GPU teardown and device
+			// destruction): releases capture-owned GPU unpackers, RGB luma, and the early-upload pool.
 			virtual void ReleaseGpu() = 0;
 			// R16 (conversion thread, no queue lock): the capture route of one frame; true =
 			// handled (a payload or an error was produced), false = the host's own formatter.
@@ -65,8 +66,9 @@ namespace Vpv
 		class CaptureImplHost : public ICaptureHost
 		{
 		public:
-			explicit CaptureImplHost(Impl& impl)
+			explicit CaptureImplHost(Impl& impl, bool hostOwnsPostWorkerGpu = false)
 				: impl_(impl)
+				, hostOwnsPostWorkerGpu_(hostOwnsPostWorkerGpu)
 			{
 			}
 
@@ -75,31 +77,18 @@ namespace Vpv
 				impl_.CaptureApplySettings();
 			}
 
-			// W6 fix A3 R2 (owner OD 11-29 ~10:45): capture release first, then VP-V's 16 GPU
-			// releases in exact RetireOutput order (LVR 6391-6397 at 57f9a545a, 6395 included).
+			// Stage 2 (input.capture): release capture-owned GPU resources first.
+			// In production (MakeCaptureOnlyHost -> hostOwnsPostWorkerGpu_ = true), Stage 3 of
+			// LvrHostTeardown.cpp owns the 16 non-capture host GPU releases (ReleasePostWorkerHostGpu).
+			// The single-arg MakeCaptureHost(impl) compatibility path keeps hostOwnsPostWorkerGpu_ = false
+			// for Phase 1a unit tests that drive CaptureImplHost<FakeImpl>::ReleaseGpu() directly.
 			void ReleaseGpu() override
 			{
 				impl_.CaptureReleaseGpu();
-				if (!impl_.d3d11)
-					return;
-				const auto gpu = impl_.d3d11->gpu;
-				SourceUnpack::ReleaseRangeTableCache(gpu);   // IN-A-05: the per-gpu DV range table goes with its pl_gpu
-				impl_.ReleaseDejudder();
-				impl_.motionEngineBudgetAdapter.Release();
-				impl_.adaptiveDownscale.Release();
-				impl_.sourceRebase.Release(gpu);
-				impl_.vpv.sourceAnalysis.sourceMonitor.Release(gpu);
-				impl_.debander.Release(gpu);
-				impl_.detailPulse.Release(gpu);
-				impl_.textureRestore.Release(gpu);
-				impl_.entrance.ReleaseDevice(gpu);
-				impl_.crossfadeMixer.Release(gpu);
-				impl_.entranceSpans.Release();
-				if (impl_.rebaseDispatch)
-					pl_dispatch_destroy(&impl_.rebaseDispatch);
-				impl_.extendedRangeHooks.Release();
-				impl_.calibrationHost.ReleaseGpu(gpu);
-				impl_.outputFinish.ReleaseGpu(gpu);
+				if (!hostOwnsPostWorkerGpu_)
+				{
+					VpvHostTeardown::ReleasePostWorkerHostGpu(impl_);
+				}
 			}
 
 			bool Convert(RE::ConvertContext& cc) override
@@ -124,12 +113,23 @@ namespace Vpv
 
 		private:
 			Impl& impl_;
+			bool hostOwnsPostWorkerGpu_ = false;
 		};
 
+		// Legacy single-arg factory (runs both capture release and ReleasePostWorkerHostGpu inside
+		// ReleaseGpu() for Phase 1a CaptureExtensionTests FakeImpl parity).
 		template<class Impl>
 		std::unique_ptr<ICaptureHost> MakeCaptureHost(Impl& impl)
 		{
-			return std::unique_ptr<ICaptureHost>(new CaptureImplHost<Impl>(impl));
+			return std::unique_ptr<ICaptureHost>(new CaptureImplHost<Impl>(impl, false));
+		}
+
+		// Production Stage 2 capture-only factory: ReleaseGpu() frees ONLY capture-owned GPU state
+		// (CaptureReleaseGpu()); Stage 3 in LvrHostTeardown.cpp frees the 16 host GPU subsystems.
+		template<class Impl>
+		std::unique_ptr<ICaptureHost> MakeCaptureOnlyHost(Impl& impl)
+		{
+			return std::unique_ptr<ICaptureHost>(new CaptureImplHost<Impl>(impl, true));
 		}
 
 		// One registered renderer: the key and its adapter.

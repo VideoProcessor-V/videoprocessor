@@ -2,13 +2,43 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
-// Per-renderer and per-Impl VP-V state (included ONLY by src/VP-V/host/VpvHostImpl.cpp
-// via LvrHostAccess.inl, completely outside Bill's LibplaceboVideoRenderer.cpp TU).
+// =========================================================================
+// VpvHostState.h — Per-Renderer & Per-Impl Sidecar State Declarations
+// =========================================================================
+// Purpose:
+//   Declares VpvHostAccess::ImplState, VpvHostAccess::RendererState,
+//   VpvHostAccess::ImplFn, and the VpvHostStore / VpvHostBridgeStore APIs
+//   with ZERO VP-V members or methods inside Bill's LibplaceboVideoRenderer
+//   or Impl. Both ImplState and RendererState are nested classes of friend
+//   struct VpvHostAccess (C++14 [class.access.nest]) and therefore inherit
+//   full private access to Bill's LibplaceboVideoRenderer while reaching
+//   Impl through Vpv::HostBridge.
 //
-// Zero VP-V members or methods live in Bill's LibplaceboVideoRenderer or Impl; both
-// VpvHostAccess::ImplState and VpvHostAccess::RendererState are nested classes of
-// friend struct VpvHostAccess (C++14 [class.access.nest]) and therefore inherit full
-// private access to Bill's LibplaceboVideoRenderer while reaching Impl via Vpv::HostBridge.
+// Ownership & Lifetime:
+//   - All process-wide maps, mutexes, static hook tables, and thread_local
+//     staging live strictly out-of-line in src/VP-V/host/VpvHostStore.cpp
+//     (zero header-inline static storage -> zero multi-TU split-brain).
+//   - Member declaration order inside ImplState and RendererState encodes
+//     strict reverse-order destructor invariants (e.g. dynamicDrive before
+//     outputColour; captureBinding before vpv; m_ingressBinding last). Do NOT
+//     reorder members without auditing every destructor dependency.
+//
+// Thread-Affinity Contract:
+//   - ImplState members: primarily Render thread (renderMutex held), with
+//     explicit mutexes / atomics guarding cross-thread status & settings.
+//   - RendererState members: Capture, File, Conversion, Render, and UI/ABI
+//     threads coordinated by m_queueMutex, m_stateMutex, m_ruleContextMutex,
+//     m_queueHoldMutex, and m_pendingHdr10PlusMutex.
+//   - VpvHostStore: cross-thread mutex-guarded via StoreMutex() (leaf lock;
+//     never held across ImplState / RendererState destruction).
+//
+// TU Membership:
+//   - Included ONLY by renderer-DLL host TUs (VpvHostImpl.cpp,
+//     VpvHostStore.cpp, LvrHostTeardown.cpp, and future LvrHost*.cpp slices)
+//     registered in src/VP-V/build/VpvRendererCommon.items.props.
+//   - NEVER included by Bill's LibplaceboVideoRenderer.cpp and NEVER compiled
+//     into VideoProcessor-Lib.lib.
+// =========================================================================
 
 #include <VP-V/host/VpvHostBridge.h>
 #include <VP-V/abi/VpvInterfaces.h>
@@ -224,11 +254,9 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(
 
 namespace VpvHostBridgeStore
 {
-	inline Vpv::LvrStaticHooks& LvrHooks() noexcept
-	{
-		static Vpv::LvrStaticHooks hooks{};
-		return hooks;
-	}
+	// Out-of-line singleton defined once in src/VP-V/host/VpvHostStore.cpp (renderer DLLs only).
+	// Registered once at DLL load by LvrHostThunk.inl; read-only thereafter from any thread.
+	Vpv::LvrStaticHooks& LvrHooks() noexcept;
 }
 
 namespace VpvLvrUtil
@@ -300,6 +328,7 @@ struct VpvHostAccess::ImplState
 	using DejudderEstimateCall =
 		VpMotion::DejudderEstimateCallT<ConvertedPayload, VideoFrameFormatterOutputContract>;
 	using OwnedEntrance = EntranceSegment::OwnedEntrance;
+	using SteadyClock = std::chrono::steady_clock;
 
 	struct EarlyTake
 	{
@@ -1041,7 +1070,9 @@ struct VpvHostAccess::ImplState
 			this
 		}
 	};
-	Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureHost(*this) };
+	// Stage 2 capture-only host binding: CaptureImplHost::ReleaseGpu() frees capture GPU resources
+	// only; Stage 3 in LvrHostTeardown.cpp owns the 16 post-worker host GPU releases.
+	Vpv::Capture::HostBinding captureBinding{ this, Vpv::Capture::MakeCaptureOnlyHost(*this) };
 	// S8 state anchor: LAST member (destroyed first, before captureBinding).
 	Vpv::HostState vpv;
 
@@ -1443,6 +1474,10 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::shared_ptr<ImplState> FindImplShared() const;
 	ImplState& EnsureImpl() const;
 
+	// ---- Friend-access teardown helpers (defined in LvrHostTeardown.cpp) ----
+	static void* BillImplPtr(const LibplaceboVideoRenderer& billRenderer) noexcept;
+	static void JoinWorkerThreadsForDestroy(LibplaceboVideoRenderer& billRenderer);
+
 	// ---- Methods implemented in Queue/Ingress/TimedFile/Status .inl files ----
 	LedDrive::HostContext DynamicDriveContext() const;
 	void IngressHardwareArrival(VideoFrame& videoFrame);
@@ -1600,141 +1635,29 @@ namespace VpvHostStore
 		std::string preOverrideDithering;
 	};
 
-	inline ThreadSettingsStaging& ThreadSettings()
-	{
-		static thread_local ThreadSettingsStaging s;
-		return s;
-	}
+	// ---- Out-of-line authoritative storage & accessors (defined once in VpvHostStore.cpp) ----
+	// Thread affinity:
+	//   - ThreadSettings(): thread-local (UI/Config, VideoState, Render, or Test thread).
+	//   - All StoreMutex / map / config-set / lookup functions: cross-thread mutex-guarded.
+	//     StoreMutex() is strictly a leaf lock and is NEVER held across ImplState or
+	//     RendererState destruction.
+	ThreadSettingsStaging& ThreadSettings();
+	std::mutex& StoreMutex();
+	DisplayRuleExpression::ValueLookup& LatestRuleLookupStorage();
+	void SetLatestRuleLookup(const DisplayRuleExpression::ValueLookup& lookup) noexcept;
+	DisplayRuleExpression::ValueLookup LatestRuleLookup() noexcept;
+	std::set<const ConfigFile*>& UnattachedBuildConfigSet();
+	void RegisterUnattachedBuildConfig(const ConfigFile* cfg);
+	void UnregisterUnattachedBuildConfig(const ConfigFile* cfg) noexcept;
+	bool IsUnattachedBuildConfig(const ConfigFile* cfg) noexcept;
+	std::unordered_map<const void*, std::shared_ptr<VpvHostAccess::ImplState>>& ImplMap();
+	std::unordered_map<const LibplaceboVideoRenderer*, std::unique_ptr<VpvHostAccess::RendererState>>& RendererMap();
 
-	inline std::mutex& StoreMutex()
-	{
-		static std::mutex m;
-		return m;
-	}
-
-	inline DisplayRuleExpression::ValueLookup& LatestRuleLookupStorage()
-	{
-		static DisplayRuleExpression::ValueLookup lookup;
-		return lookup;
-	}
-
-	inline void SetLatestRuleLookup(const DisplayRuleExpression::ValueLookup& lookup) noexcept
-	{
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			LatestRuleLookupStorage() = lookup;
-		}
-		catch (...)
-		{
-		}
-	}
-
-	inline DisplayRuleExpression::ValueLookup LatestRuleLookup() noexcept
-	{
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			return LatestRuleLookupStorage();
-		}
-		catch (...)
-		{
-			return DisplayRuleExpression::ValueLookup();
-		}
-	}
-
-	inline std::set<const ConfigFile*>& UnattachedBuildConfigSet()
-	{
-		static std::set<const ConfigFile*> configs;
-		return configs;
-	}
-
-	inline void RegisterUnattachedBuildConfig(const ConfigFile* cfg)
-	{
-		if (!cfg)
-			return;
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		UnattachedBuildConfigSet().insert(cfg);
-	}
-
-	inline void UnregisterUnattachedBuildConfig(const ConfigFile* cfg) noexcept
-	{
-		if (!cfg)
-			return;
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			UnattachedBuildConfigSet().erase(cfg);
-		}
-		catch (...)
-		{
-		}
-	}
-
-	inline bool IsUnattachedBuildConfig(const ConfigFile* cfg) noexcept
-	{
-		if (!cfg)
-			return false;
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			return UnattachedBuildConfigSet().count(cfg) != 0;
-		}
-		catch (...)
-		{
-			return false;
-		}
-	}
-
-	inline std::unordered_map<const void*, std::shared_ptr<VpvHostAccess::ImplState>>& ImplMap()
-	{
-		static std::unordered_map<
-			const void*,
-			std::shared_ptr<VpvHostAccess::ImplState>> map;
-		return map;
-	}
-
-	inline std::unordered_map<const LibplaceboVideoRenderer*, std::unique_ptr<VpvHostAccess::RendererState>>& RendererMap()
-	{
-		static std::unordered_map<
-			const LibplaceboVideoRenderer*,
-			std::unique_ptr<VpvHostAccess::RendererState>> map;
-		return map;
-	}
-
-	inline VpvHostAccess::ImplState& ImplOf(void* billImpl)
-	{
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		auto& slot = ImplMap()[static_cast<const void*>(billImpl)];
-		if (!slot)
-		{
-			const auto& hooks = VpvHostBridgeStore::LvrHooks();
-			if (!hooks.buildHostBridge)
-				throw std::runtime_error("VpvHostBridge factory was not registered");
-			slot.reset(new VpvHostAccess::ImplState(hooks.buildHostBridge(billImpl)));
-		}
-		return *slot;
-	}
-
-	inline VpvHostAccess::ImplState* FindImpl(const void* billImpl)
-	{
-		if (!billImpl)
-			return nullptr;
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		const auto it = ImplMap().find(billImpl);
-		return it != ImplMap().end() ? it->second.get() : nullptr;
-	}
-
+	VpvHostAccess::ImplState& ImplOf(void* billImpl);
+	VpvHostAccess::ImplState* FindImpl(const void* billImpl);
 	// Returns an owning shared_ptr so cross-thread ABI/status/ingress/shutdown callers hold
 	// ImplState alive across the call even if OnGpuReleased -> DestroyImpl erases it concurrently.
-	inline std::shared_ptr<VpvHostAccess::ImplState> FindImplShared(const void* billImpl)
-	{
-		if (!billImpl)
-			return nullptr;
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		const auto it = ImplMap().find(billImpl);
-		return it != ImplMap().end() ? it->second : nullptr;
-	}
+	std::shared_ptr<VpvHostAccess::ImplState> FindImplShared(const void* billImpl);
 
 	// Looks up ImplState under StoreMutex and invokes fn(*impl) while StoreMutex is held so concurrent
 	// DestroyImpl() cannot free ImplState mid-call (caller must perform only non-blocking work).
@@ -1751,24 +1674,18 @@ namespace VpvHostStore
 		return true;
 	}
 
+	// Atomically removes billImpl from ImplMap() under StoreMutex() and returns the owning
+	// shared_ptr so DestroyImpl() can release it outside StoreMutex() without deadlock.
+	std::shared_ptr<VpvHostAccess::ImplState> EraseImplSlot(const void* billImpl) noexcept;
+
+	// Kept as a thin inline wrapper delegating storage removal to out-of-line EraseImplSlot():
+	// captures implHost (doomed.get()) BEFORE doomed.reset(), destroys outside StoreMutex(),
+	// and unconditionally forgets both implHost and billImpl in ExtensionHub.
 	inline void DestroyImpl(const void* billImpl) noexcept
 	{
 		if (!billImpl)
 			return;
-		std::shared_ptr<VpvHostAccess::ImplState> doomed;
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			const auto it = ImplMap().find(billImpl);
-			if (it != ImplMap().end())
-			{
-				doomed = std::move(it->second);
-				ImplMap().erase(it);
-			}
-		}
-		catch (...)
-		{
-		}
+		std::shared_ptr<VpvHostAccess::ImplState> doomed = EraseImplSlot(billImpl);
 		const void* const implHost = doomed.get();
 		// Destroy outside StoreMutex so destructors/callbacks cannot deadlock on StoreMutex.
 		doomed.reset();
@@ -1796,57 +1713,12 @@ namespace VpvHostStore
 		}
 	}
 
-	inline VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer)
-	{
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		auto& slot = RendererMap()[&billRenderer];
-		if (!slot)
-			slot.reset(new VpvHostAccess::RendererState(billRenderer));
-		return *slot;
-	}
-
-	inline VpvHostAccess::RendererState* FindRenderer(const LibplaceboVideoRenderer* billRenderer)
-	{
-		if (!billRenderer)
-			return nullptr;
-		std::lock_guard<std::mutex> lock(StoreMutex());
-		const auto it = RendererMap().find(billRenderer);
-		return it != RendererMap().end() ? it->second.get() : nullptr;
-	}
-
+	VpvHostAccess::RendererState& RendererOf(LibplaceboVideoRenderer& billRenderer);
+	VpvHostAccess::RendererState* FindRenderer(const LibplaceboVideoRenderer* billRenderer);
 	// True while a VP-V RendererState exists for this renderer address. Only Vpv::Renderer creates one (its constructor); a plain
 	// LibplaceboVideoRenderer never gets one (every host hook reads the pathway first and a renderer without state is Original).
-	inline bool HasRendererState(const LibplaceboVideoRenderer* billRenderer)
-	{
-		return FindRenderer(billRenderer) != nullptr;
-	}
-
-	inline void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept
-	{
-		if (!billRenderer)
-			return;
-		std::unique_ptr<VpvHostAccess::RendererState> doomed;
-		try
-		{
-			std::lock_guard<std::mutex> lock(StoreMutex());
-			const auto it = RendererMap().find(billRenderer);
-			if (it != RendererMap().end())
-			{
-				doomed = std::move(it->second);
-				RendererMap().erase(it);
-			}
-		}
-		catch (...)
-		{
-		}
-		doomed.reset();
-	}
-}
-
-inline VpvHostAccess::RendererState::~RendererState()
-{
-	VpvHostStore::UnregisterUnattachedBuildConfig(m_unattachedBuildConfig);
-	m_unattachedBuildConfig = nullptr;
+	bool HasRendererState(const LibplaceboVideoRenderer* billRenderer);
+	void DestroyRenderer(const LibplaceboVideoRenderer* billRenderer) noexcept;
 }
 
 inline VpvHostAccess::ImplState* VpvHostAccess::RendererState::FindImpl() const

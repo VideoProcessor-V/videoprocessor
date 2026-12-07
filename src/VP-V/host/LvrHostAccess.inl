@@ -6,10 +6,11 @@
 // with ZERO out-of-line LibplaceboVideoRenderer::* or Impl::* method definitions.
 //
 // =========================================================================
-// Table of Contents
+// Table of Contents (Phase 1a: Store -> VpvHostStore.cpp, Teardown -> LvrHostTeardown.cpp)
 // =========================================================================
-//  1. Includes, Original-Pathway Dispatch Helpers & ImplState .inl Imports
-//  2. ImplState Destructor & Subsystem Forwarding Methods
+//  1. Includes, TU-Local Helpers & ImplState .inl Imports
+//       (Shared helpers & test shader cache live in LvrHostInternal.h / VpvHostStore.cpp)
+//  2. ImplState Destructor (delegates to LvrHostTeardown Stage 6) & Subsystem Forwarders
 //       2a. Destructor & frame-analysis preparation
 //       2b. LED / ambient intent forwarding
 //       2c. Presentation, render-ahead & repeat-reuse forwarding
@@ -22,8 +23,10 @@
 //  4. S6: Settings Load & Display-Rule Tracking
 //       OnProfileRuleApplied, OnSettingsLoaded
 //  5. S7: GPU & Queue Lifecycle
-//       PrepareGpuDevice, OnGpuCreated, OnGpuReleased (teardown & DestroyImpl),
-//       OnQueueFlush, ConsumeSceneDetectorSentinel, OnBacklogDrop, OnStateAccepted
+//       PrepareGpuDevice, OnGpuCreated, OnRefreshSwitchDone, OnSubtitleWorkerWindow,
+//       TakeDisplayLut, OnShaderSelection, [OnGpuReleased -> LvrHostTeardown.cpp],
+//       OnQueueFlush, ConsumeSceneDetectorSentinel, [SceneTestHost -> VpvHostStore.cpp],
+//       OnBacklogDrop, OnStateAccepted
 //  6. S1: Ingress & Frame Conversion
 //       DecideIngress, OnFrameEnqueued, ConvertFrame, OnConvertedPublished
 //  7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
@@ -40,16 +43,13 @@
 //       PlanPresentInterval, AfterPresent
 //  9. Cross-TU Hooks Called from Vpv::Renderer (VpvRenderer.cpp)
 //       IngressGate, unattached-lock & staged-settings guards, BeforeBuild, AfterBuild,
-//       BeforeStop, AfterRetire, BeforeRendererDestroying (~Vpv::Renderer() teardown:
-//       thread join & OnGpuReleased before base RetireOutput()), BeforeReset,
-//       BeforeResetLiveQueue, BeforeDisplayChange, IsRebaseWarmupPending,
-//       SetActivityToastOverlay, GetActivityToastSnapshot, IsRendererOriginalPathway,
-//       OnVideoStateCheckRebuild, AppendActiveCustomShaders,
-//       AppendPresentationTimingStatus, OnQueueFramePolicyUpdated,
-//       OnFrameQueueMaxSizeUpdated, OnApplyApplicationState
-// 10. Static LVR Hook Registration & Test Settings-Dump Helpers
-//       RegisterLvrStaticHooks, BeginTestSettingsLoad, EndTestSettingsLoad,
-//       GetStagedVpvFingerprint, AppendStagedVpvSettingsDump, DescribeStagedVpvSettings
+//       BeforeVideoFrame, [BeforeStop / AfterRetire / BeforeRendererDestroying -> LvrHostTeardown.cpp],
+//       BeforeReset, BeforeResetLiveQueue, BeforeDisplayChange, IsRebaseWarmupPending,
+//       SetActivityToastOverlay, GetActivityToastSnapshot,
+//       [IsRendererOriginalPathway* -> VpvHostStore.cpp], OnVideoStateCheckRebuild,
+//       AppendActiveCustomShaders, AppendPresentationTimingStatus,
+//       OnQueueFramePolicyUpdated, OnFrameQueueMaxSizeUpdated, OnApplyApplicationState
+// 10. [Static LVR Hook Registration & Test Settings-Dump Helpers -> VpvHostStore.cpp]
 // 11. Refactored RendererState .inl Imports
 //       IngressPolicy, TimedFileFrames, QueueDelayHold, QueueTarget, StatusMethods
 // =========================================================================
@@ -82,190 +82,6 @@
 
 namespace
 {
-	inline bool OriginalPathwayOf(const LibplaceboVideoRenderer& r) noexcept
-	{
-		return VpvHostAccess::IsRendererOriginalPathway(r);
-	}
-
-	inline bool OriginalPathwayOf(const void* h) noexcept
-	{
-		return VpvHostAccess::IsOriginalPathway(h);
-	}
-
-	inline void ClearSceneSeamDemand(Vpv::SourceAnalysisState& sa, const void* owner)
-	{
-		if (!sa.billSceneDemandActive)
-			return;
-		if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
-			if (sa.billSceneDemandHost != nullptr)
-				demand->ClearExternalDemand(sa.billSceneDemandHost, owner);
-		sa.billSceneDemandActive = false;
-		sa.billSceneDemandHost = nullptr;
-		sa.billSceneDemandErasures = 0;
-	}
-
-	// Matches Bill's MAX_SHADER_CACHE_FILE_SIZE (256 MiB, LibplaceboVideoRenderer.cpp:649).
-	constexpr size_t kMaxTestShaderCacheBytes = 256u * 1024u * 1024u;
-
-	inline bool ResolveTestShaderCachePaths(std::wstring& rootDir, std::wstring& subDir, std::wstring& filePath)
-	{
-		if (!VpDiagnostics::TestFolderOverride(VpDiagnostics::TestFolder::ShaderCache, rootDir))
-			return false;
-		while (!rootDir.empty() && (rootDir.back() == L'\\' || rootDir.back() == L'/'))
-			rootDir.pop_back();
-		if (rootDir.empty())
-			return false;
-#if defined(VP_LIBPLACEBO_BETA)
-		subDir = rootDir + L"\\vprenderer-beta";
-#else
-		subDir = rootDir + L"\\vprenderer";
-#endif
-		filePath = subDir + L"\\VideoProcessorShaderCache.bin";
-		return true;
-	}
-
-	inline void EnsureDirectoryTreeW(const std::wstring& dir)
-	{
-		if (dir.empty())
-			return;
-		size_t pos = 0;
-		if (dir.size() >= 2 && dir[1] == L':')
-		{
-			pos = 2;
-			while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
-				++pos;
-		}
-		else if (dir.size() >= 2 && (dir[0] == L'\\' || dir[0] == L'/') && (dir[1] == L'\\' || dir[1] == L'/'))
-		{
-			// Skip UNC \\server\share prefix
-			pos = 2;
-			for (int part = 0; part < 2 && pos < dir.size(); ++part)
-			{
-				while (pos < dir.size() && dir[pos] != L'\\' && dir[pos] != L'/')
-					++pos;
-				while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
-					++pos;
-			}
-		}
-		while (pos < dir.size())
-		{
-			const size_t sep = dir.find_first_of(L"\\/", pos);
-			const std::wstring prefix = (sep == std::wstring::npos) ? dir : dir.substr(0, sep);
-			if (!prefix.empty())
-				CreateDirectoryW(prefix.c_str(), nullptr);
-			if (sep == std::wstring::npos)
-				break;
-			pos = sep + 1;
-			while (pos < dir.size() && (dir[pos] == L'\\' || dir[pos] == L'/'))
-				++pos;
-		}
-	}
-
-	// RC1: honour VP_TEST_SHADER_CACHE_DIR on VP-V pathway once Bill has created s.cache.
-	// Resets Bill's exe-relative load first so test runs stay isolated to the override folder.
-	inline void LoadTestShaderCacheOverrideOnce(VpvHostAccess::ImplState& s)
-	{
-		if (s.testShaderCacheLoaded || !s.shaderCacheEnabled || !s.cache)
-			return;
-		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
-			return;
-		if (s.shaderCompile.WindowOpen())
-			return;
-		std::wstring rootDir, subDir, cachePath;
-		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
-			return;
-		s.testShaderCacheLoaded = true;
-		pl_cache_reset(s.cache);
-		std::ifstream input(cachePath.c_str(), std::ios::binary | std::ios::ate);
-		if (!input.is_open())
-		{
-			const DWORD openErr = GetLastError();
-			if (GetFileAttributesW(cachePath.c_str()) != INVALID_FILE_ATTRIBUTES)
-				DebugLog::Log("VP-V test shader cache ignored: cannot open existing file (%lu)", openErr);
-			return;
-		}
-		const std::streamoff length = input.tellg();
-		if (length <= 0 || static_cast<uint64_t>(length) > kMaxTestShaderCacheBytes)
-		{
-			DebugLog::Log("VP-V test shader cache ignored: invalid size %lld bytes", static_cast<long long>(length));
-			return;
-		}
-		std::vector<uint8_t> data(static_cast<size_t>(length));
-		input.seekg(0, std::ios::beg);
-		if (!input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(data.size())))
-		{
-			DebugLog::Log("VP-V test shader cache ignored: read failed");
-			return;
-		}
-		const int loaded = pl_cache_load(s.cache, data.data(), data.size());
-		if (loaded < 0)
-		{
-			pl_cache_reset(s.cache);
-			DebugLog::Log("VP-V test shader cache ignored: corrupt or incompatible file");
-			return;
-		}
-		DebugLog::Log("VP-V test shader cache loaded: %d objects, %zu bytes", loaded, data.size());
-	}
-
-	inline void SaveTestShaderCacheOverride(VpvHostAccess::ImplState& s)
-	{
-		if (!s.shaderCacheEnabled || !s.cache)
-			return;
-		if (s.pipelineSlots.OriginalPathway() || s.unattachedOriginalLock.load(std::memory_order_acquire))
-			return;
-		std::wstring rootDir, subDir, cachePath;
-		if (!ResolveTestShaderCachePaths(rootDir, subDir, cachePath))
-			return;
-		// Always clear s.cache before returning (even on error returns) so Bill's SaveShaderCache()
-		// immediately afterward sees 0 objects and never overwrites the non-test exe-relative cache.
-		struct CacheResetGuard
-		{
-			pl_cache cache;
-			~CacheResetGuard() { if (cache) pl_cache_reset(cache); }
-		} resetGuard{ s.cache };
-		if (pl_cache_objects(s.cache) <= 0)
-			return;
-		const size_t required = pl_cache_save(s.cache, nullptr, 0);
-		if (required == 0 || required > kMaxTestShaderCacheBytes)
-		{
-			DebugLog::Log("VP-V test shader cache not saved: invalid size %zu bytes", required);
-			return;
-		}
-		std::vector<uint8_t> data(required);
-		const size_t written = pl_cache_save(s.cache, data.data(), data.size());
-		if (written != required)
-		{
-			DebugLog::Log("VP-V test shader cache not saved: serialization failed (%zu of %zu bytes)", written, required);
-			return;
-		}
-		EnsureDirectoryTreeW(subDir);
-		static std::atomic<uint64_t> tmpSeq{ 0 };
-		const std::wstring tmpPath = cachePath + L".tmp." +
-			std::to_wstring(GetCurrentProcessId()) + L"." +
-			std::to_wstring(GetCurrentThreadId()) + L"." +
-			std::to_wstring(tmpSeq.fetch_add(1, std::memory_order_relaxed) + 1);
-		{
-			std::ofstream output(tmpPath.c_str(), std::ios::binary | std::ios::trunc);
-			if (!output.is_open() ||
-				!output.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size())))
-			{
-				const DWORD writeErr = GetLastError();
-				output.close();
-				DeleteFileW(tmpPath.c_str());
-				DebugLog::Log("VP-V test shader cache not saved: temp file write failed (%lu)", writeErr);
-				return;
-			}
-		}
-		if (!MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-		{
-			const DWORD moveErr = GetLastError();
-			DeleteFileW(tmpPath.c_str());
-			DebugLog::Log("VP-V test shader cache not saved: atomic replace failed (%lu)", moveErr);
-			return;
-		}
-		DebugLog::Log("VP-V test shader cache saved: %d objects, %zu bytes", pl_cache_objects(s.cache), data.size());
-	}
-
 	void ClearIngressClassifiedFlag(void* ptr) noexcept
 	{
 		if (ptr)
@@ -288,10 +104,15 @@ namespace
 
 // ---- 2a. Destructor & frame-analysis preparation ------------------------
 
+// Delegates to SCO-S-3 Stage 6 (DestructorSafetyNet) in LvrHostTeardown.cpp while passing
+// CoreSegments.inl's TU-local EraseS3RenderParams hook (moves to VpvHostStore.cpp in Phase 4/5).
 VpvHostAccess::ImplState::~ImplState()
 {
-	FlushDejudderHolds();
-	EraseS3RenderParams(this);
+	VpvHostTeardown::TeardownContext ctx;
+	ctx.reason = VpvHostTeardown::TeardownReason::ImplDestroying;
+	ctx.impl = this;
+	ctx.eraseS3RenderParams = &EraseS3RenderParams;
+	VpvHostTeardown::TeardownAll(ctx);
 }
 
 VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
@@ -2148,63 +1969,7 @@ void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 		s->shaderSelection, selector, selection, s->pipelineSlots.OriginalPathway());
 }
 
-void VpvHostAccess::OnGpuReleased(void* h)
-{
-	const std::shared_ptr<ImplState> sHold = VpvHostStore::FindImplShared(h);
-	ImplState* const s = sHold.get();
-	if (!s)
-		return;
-	s->vpUploadedRepr = VpvUploadedRepr{};
-	s->customHooks.Clear();
-	s->dynamicDrive.Release();
-	s->outputColour.ReleaseGpu();
-	s->sdrToneShape.Clear();
-	s->sdrToneShapeConfigured = false;
-	s->dvStage.ReleaseHooks();
-	s->dvStage.ResetHdr10PlusState();
-	s->drawHasHdr10Plus = false;
-	s->drawHdr10Plus = Hdr10PlusMetadata{};
-	Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
-	s->ReleaseFallback("vp_nls_shader");
-	s->ResetLowLatencyState(true);
-	s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
-	s->ReleaseOutputDepthState();
-	s->linkDepthBackend.Shutdown();
-	if (s->ownerRenderer)
-		if (RendererState* rs = VpvHostStore::FindRenderer(s->ownerRenderer))
-			rs->ClearPendingHdr10Plus();
-	if (s->d3d11 && s->d3d11->gpu)
-	{
-		if (s->outputMerger)
-		{
-			s->outputMerger->Release();
-			s->outputMerger.reset();
-		}
-		s->dejudderExtras.dejudderOutput.Release();
-		s->dejudderExtras.dejudderOutputSwapchain = nullptr;
-		s->dejudderExtras.dejudderExtraIds.clear();
-		s->dejudderExtras.dejudderMainRefresh.clear();
-		s->dejudderExtras.dejudderIdsSwapchain = nullptr;
-		s->dejudderPredictedVsync = 0.0;
-		if (s->dejudderReasonChangesNotLogged > 0)
-		{
-			DebugLog::Log(
-				"De-judder: %s at teardown (%llu changes not logged)",
-				DejudderPolicy::Name(s->dejudderReason),
-				s->dejudderReasonChangesNotLogged);
-			s->dejudderReasonChangesNotLogged = 0;
-		}
-	}
-	s->renderAheadExtraTimer.ReleaseResources();
-	s->renderAheadEstimateTimer.ReleaseResources();
-	s->renderAheadTimersReady = false;
-	s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
-	s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });   // Wave B: SCO-S-3 safe teardown before device release
-	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
-	SaveTestShaderCacheOverride(*s);
-	s->FlushDejudderHolds();
-	VpvHostStore::DestroyImpl(h);
-}
+// VpvHostAccess::OnGpuReleased moved to src/VP-V/host/LvrHostTeardown.cpp (SCO-S-3 7-stage pipeline).
 
 // VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
 void VpvHostAccess::OnQueueFlush(
@@ -2268,107 +2033,8 @@ bool VpvHostAccess::ConsumeSceneDetectorSentinel(void* h) noexcept
 	return false;
 }
 
-namespace
-{
-	std::map<const void*, std::unique_ptr<VpvSceneTestHost>>& SceneTestHosts()
-	{
-		static std::map<const void*, std::unique_ptr<VpvSceneTestHost>> hosts;
-		return hosts;
-	}
-}
-
-bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) noexcept
-{
-	try
-	{
-		if (!h)
-			return false;
-		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
-		std::shared_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
-		impl->pulldownFilmHz = sourceRateHz;
-		{
-			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
-			if (VpvHostStore::ImplMap().find(h) != VpvHostStore::ImplMap().end() ||
-				SceneTestHosts().find(h) != SceneTestHosts().end())
-				return false;
-			const auto inserted = SceneTestHosts().emplace(h, std::move(dummies));
-			try
-			{
-				VpvHostStore::ImplMap()[h] = std::move(impl);
-			}
-			catch (...)
-			{
-				dummies = std::move(inserted.first->second);
-				SceneTestHosts().erase(inserted.first);
-				throw;
-			}
-		}
-		return true;
-	}
-	catch (...)
-	{
-		return false;
-	}
-}
-
-bool VpvHostAccess::ReadSceneTestHost(const void* h, uint64_t& billSceneAnalyses, bool& u7UnknownFallbackEngaged) noexcept
-{
-	ImplState* s = VpvHostStore::FindImpl(h);
-	if (!s)
-		return false;
-	billSceneAnalyses = s->vpv.sourceAnalysis.sceneDetector12.AnalysisCount();
-	u7UnknownFallbackEngaged = s->fallbacks.Engaged("input.scene_cut_u7_unknown");
-	return true;
-}
-
-const void* VpvHostAccess::PrepareSceneLiveHost(const void* h) noexcept
-{
-	ImplState* s = VpvHostStore::FindImpl(h);
-	if (!s)
-		return nullptr;
-	try
-	{
-		s->frameAnalysis.Owner(s).Configure(false);
-	}
-	catch (...)
-	{
-		return nullptr;
-	}
-	return s;
-}
-
-bool VpvHostAccess::HasRendererStateForTest(const LibplaceboVideoRenderer& r) noexcept
-{
-	return VpvHostStore::HasRendererState(&r);
-}
-
-void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
-{
-	try
-	{
-		if (ImplState* s = VpvHostStore::FindImpl(h))
-			ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
-	}
-	catch (...)
-	{
-	}
-	VpvHostStore::DestroyImpl(h);
-	std::unique_ptr<VpvSceneTestHost> doomedHost;
-	try
-	{
-		std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
-		const auto it = SceneTestHosts().find(h);
-		if (it != SceneTestHosts().end())
-		{
-			doomedHost = std::move(it->second);
-			SceneTestHosts().erase(it);
-		}
-	}
-	catch (...)
-	{
-	}
-	doomedHost.reset();
-}
+// SceneTestHost seams (RegisterSceneTestHost, ReadSceneTestHost, PrepareSceneLiveHost,
+// HasRendererStateForTest, UnregisterSceneTestHost) moved to src/VP-V/host/VpvHostStore.cpp.
 
 // VPV-GATED
 void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFrames)
@@ -5305,91 +4971,8 @@ VpvS3FrameGuard VpvHostAccess::BeforeVideoFrame(LibplaceboVideoRenderer& r, Vide
 	return VpvS3FrameGuard(&rs, &ClearIngressClassifiedFlag);
 }
 
-void VpvHostAccess::BeforeStop(LibplaceboVideoRenderer& r) noexcept
-{
-	try
-	{
-		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
-			rs->m_fileSlotGate.Cancel();
-		VpvHostStore::WithImplLocked(r.m_impl.get(), [](ImplState& s) {
-			s.rebaseWarmup.Cancel();
-			s.motionWarmup.Cancel();
-			s.contrastRecoveryWarmup.Cancel();
-			HdrInference::SyncSceneDemand(&s, false);
-		});
-	}
-	catch (...)
-	{
-	}
-}
-
-void VpvHostAccess::AfterRetire(LibplaceboVideoRenderer& r) noexcept
-{
-	try
-	{
-		RendererState* rs = VpvHostStore::FindRenderer(&r);
-		if (rs && !r.m_impl && rs->m_boundImpl)
-		{
-			VpvHostStore::DestroyImpl(rs->m_boundImpl);
-			rs->m_boundImpl = nullptr;
-		}
-	}
-	catch (...)
-	{
-	}
-}
-
-void VpvHostAccess::BeforeRendererDestroying(LibplaceboVideoRenderer& r) noexcept
-{
-	try
-	{
-		BeforeStop(r);
-		if (r.m_stopWorker.joinable())
-			r.m_stopWorker.join();
-		{
-			std::lock_guard<std::mutex> guard(r.m_queueMutex);
-			r.m_stopRequested = true;
-		}
-		r.m_queueChanged.notify_all();
-		if (r.m_renderThread.joinable())
-			r.m_renderThread.join();
-		if (r.m_conversionThread.joinable())
-			r.m_conversionThread.join();
-
-		RendererState* rs = VpvHostStore::FindRenderer(&r);
-		if (rs)
-		{
-			VpvHostStore::UnregisterUnattachedBuildConfig(rs->m_unattachedBuildConfig);
-			rs->m_unattachedBuildConfig = nullptr;
-			rs->m_dynamicDrive.ParkForHoldover(rs->DynamicDriveContext());
-			if (rs->m_boundImpl)
-			{
-				if (rs->m_boundImpl == r.m_impl.get())
-				{
-					// Derived ~Vpv::Renderer runs BEFORE base ~LibplaceboVideoRenderer::RetireOutput():
-					// release all VP-V GPU resources and fire GpuReleased while m_impl and d3d11->gpu are
-					// still live (render/conversion threads already joined above), so SkeletonModule never
-					// retains a stale pl_gpu pointer across ImplState address reuse and ComputeOnce logs
-					// its shutdown summary cleanly. Base RetireOutput()'s OnGpuReleased is then an idempotent no-op.
-					if (ImplState* bound = VpvHostStore::FindImpl(static_cast<void*>(rs->m_boundImpl)))
-						ClearSceneSeamDemand(bound->vpv.sourceAnalysis, bound);
-					VpvHostAccess::OnGpuReleased(static_cast<void*>(rs->m_boundImpl));
-				}
-				else
-				{
-					VpvHostStore::DestroyImpl(rs->m_boundImpl);
-				}
-				rs->m_boundImpl = nullptr;
-			}
-		}
-		if (r.m_impl)
-			VpvHostAccess::OnGpuReleased(static_cast<void*>(r.m_impl.get()));
-		VpvHostStore::DestroyRenderer(&r);
-	}
-	catch (...)
-	{
-	}
-}
+// VpvHostAccess::BeforeStop, AfterRetire, and BeforeRendererDestroying moved to
+// src/VP-V/host/LvrHostTeardown.cpp (SCO-S-3 centralized 7-stage teardown engine).
 
 // VPV-GATED
 void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
@@ -5554,32 +5137,8 @@ uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
 	return latest;
 }
 
-namespace
-{
-	// The renderer pathway predicate over an explicit Impl key (the renderer's own m_impl in production).
-	bool RendererOriginalPathwayOver(const LibplaceboVideoRenderer& r, const void* implKey) noexcept
-	{
-		const VpvHostAccess::RendererState* rs = VpvHostStore::FindRenderer(&r);
-		// CORE-9: only Vpv::Renderer owns a RendererState (created eagerly in its constructor). A plain LibplaceboVideoRenderer has
-		// none and runs Bill's Original pathway, so every gated hook returns before it could create one by address.
-		if (!rs)
-			return true;
-		if (rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
-			return true;
-		const std::shared_ptr<VpvHostAccess::ImplState> s = VpvHostStore::FindImplShared(implKey);
-		return !s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway();
-	}
-}
-
-bool VpvHostAccess::IsRendererOriginalPathway(const LibplaceboVideoRenderer& r) noexcept
-{
-	return RendererOriginalPathwayOver(r, r.m_impl.get());
-}
-
-bool VpvHostAccess::IsRendererOriginalPathwayForTest(const LibplaceboVideoRenderer& r, const void* implKey) noexcept
-{
-	return RendererOriginalPathwayOver(r, implKey);
-}
+// VpvHostAccess::IsRendererOriginalPathway and IsRendererOriginalPathwayForTest
+// moved to src/VP-V/host/VpvHostStore.cpp.
 
 bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
 {
@@ -5925,50 +5484,8 @@ void VpvHostAccess::OnApplyApplicationState(
 
 // =========================================================================
 // 10. Static LVR Hook Registration & Test Settings-Dump Helpers
+//     (Moved to src/VP-V/host/VpvHostStore.cpp in Phase 1a)
 // =========================================================================
-
-void VpvHostAccess::RegisterLvrStaticHooks(const Vpv::LvrStaticHooks& hooks) noexcept
-{
-	VpvHostBridgeStore::LvrHooks() = hooks;
-}
-
-bool VpvHostAccess::BeginTestSettingsLoad() noexcept
-{
-	auto& staging = VpvHostStore::ThreadSettings();
-	const bool previous = staging.allowSettingsLoadInTest;
-	staging.allowSettingsLoadInTest = true;
-	return previous;
-}
-
-void VpvHostAccess::EndTestSettingsLoad(bool previous) noexcept
-{
-	auto& staging = VpvHostStore::ThreadSettings();
-	staging.allowSettingsLoadInTest = previous;
-	staging.hasLastLoaded = false;
-	staging.customShaderParams.reset();
-	staging.hasPreOverrideBillSettings = false;
-}
-
-std::string VpvHostAccess::GetStagedVpvFingerprint(bool includeLive)
-{
-	const auto& staging = VpvHostStore::ThreadSettings();
-	return RendererSettingsHooks::Fingerprint(staging.lastLoaded, includeLive);
-}
-
-void VpvHostAccess::AppendStagedVpvSettingsDump(std::ostream& o)
-{
-	VpvDumpExtensionSettings(VpvHostStore::ThreadSettings().lastLoaded, o);
-}
-
-std::string VpvHostAccess::DescribeStagedVpvSettings(
-	const std::string& motionFingerprint,
-	const std::string& rule)
-{
-	const RendererSettingsExtension& ext = VpvHostStore::ThreadSettings().lastLoaded;
-	const Dejudder::Settings m =
-		MatcherSettingsFromProfile::MatcherSettings(ext, Dejudder::Settings());
-	return VpvRendererSettings::Describe(ext, motionFingerprint, m, rule);
-}
 
 // =========================================================================
 // 11. Refactored RendererState .inl Imports
