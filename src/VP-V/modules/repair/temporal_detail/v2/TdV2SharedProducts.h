@@ -103,6 +103,39 @@ namespace TdV2
 		return out;
 	}
 
+	// Conservative minimum resampling of a [0, 1] scalar source grid (sw x sh) onto dw x dh using the exact
+	// same derived block-overlap support as ResampleCells, so sharp/bokeh boundaries never bleed H detail into bokeh.
+	template <class ValueAt>
+	inline std::vector<double> ResampleCellsMinDouble(int sw, int sh, int dw, int dh, ValueAt valueAt)
+	{
+		std::vector<double> out;
+		if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0)
+			return out;
+		out.assign(size_t(dw) * size_t(dh), 1.0);
+		for (int dy = 0; dy < dh; ++dy)
+		{
+			const int y0 = int((int64_t(dy) * sh) / dh);
+			const int y1 = (std::min)(sh, (std::max)(y0 + 1, int((int64_t(dy + 1) * sh + dh - 1) / dh)));
+			for (int dx = 0; dx < dw; ++dx)
+			{
+				const int x0 = int((int64_t(dx) * sw) / dw);
+				const int x1 = (std::min)(sw, (std::max)(x0 + 1, int((int64_t(dx + 1) * sw + dw - 1) / dw)));
+				double lo = 1.0;
+				for (int sy = y0; sy < y1; ++sy)
+				{
+					for (int sx = x0; sx < x1; ++sx)
+					{
+						const double v = valueAt(sx, sy);
+						if (v < lo)
+							lo = v;
+					}
+				}
+				out[size_t(dy) * size_t(dw) + size_t(dx)] = lo;
+			}
+		}
+		return out;
+	}
+
 	// ---- P16: the shared coding-evidence summary as TD's coding-grid source ----
 	// The summary is per FRAME (ReduceGpuBlocks of the fused P16 grids), so the grid carries no cells: the frame values are filled with the
 	// same law the P15 producer uses (it IS that function: QualityPatternProducer::BuildEvidence), and the per-cell
@@ -216,7 +249,8 @@ namespace TdV2
 	// ---- focus map ----
 	struct FocusCellsResult
 	{
-		CellMask focusChange;   // hard veto: the focus state changed along the motion (owner rule OD:637-638)
+		CellMask focusChange;            // hard veto: the focus state changed along the motion (owner rule OD:637-638)
+		std::vector<double> inFocusConf; // Milestone 2B: conservative min in-focus confidence in [0, 1] per TD cell (size = td.Cells() when produced)
 		bool produced = false;
 		std::string note;
 	};
@@ -242,8 +276,18 @@ namespace TdV2
 			const uint16_t f = blocks[size_t(y) * size_t(g.gw) + size_t(x)].flags;
 			return (f & FocusMap::kValid) != 0 && (f & FocusMap::kChanged) != 0 && (f & FocusMap::kLowConfidence) == 0;
 		};
+		const auto blockInFocus = [&](int x, int y) -> double
+		{
+			const FocusMap::Block& b = blocks[size_t(y) * size_t(g.gw) + size_t(x)];
+			if ((b.flags & FocusMap::kValid) == 0u)
+				return 1.0;
+			const double def = std::isfinite(b.defocus) ? (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.defocus))) : 0.0;
+			const double conf = std::isfinite(b.confidence) ? (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.confidence))) : 0.0;
+			return (std::max)(0.0, (std::min)(1.0, 1.0 - conf * def));
+		};
 		r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);
-		r.produced = r.focusChange.Valid();
+		r.inFocusConf = ResampleCellsMinDouble(g.gw, g.gh, td.cellsW, td.cellsH, blockInFocus);
+		r.produced = r.focusChange.Valid() && r.inFocusConf.size() == td.Cells();
 		r.note = "focus map: " + std::to_string(r.focusChange.Count()) + " focus-change cells";
 		return r;
 	}

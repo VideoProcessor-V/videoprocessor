@@ -1508,6 +1508,8 @@ namespace TdV2
 		anchorCanvas_.Reset();
 		a2eHistoryCb_.Reset();
 		a2eHistoryCr_.Reset();
+		for (auto& h : a2eHistoryCbPerRef_) h.Reset();
+		for (auto& h : a2eHistoryCrPerRef_) h.Reset();
 		elapsedSec_ = 0.0;
 	}
 
@@ -1808,10 +1810,20 @@ namespace TdV2
 		// - focusChangeCell != 0: vetoes ALL bands (L, M, H -> delta == 0).
 		// - explicitDefocusedCells != 0: vetoes M & H always; L band allowed ONLY under BokehMode::LowBandCellOnly.
 		std::vector<uint8_t> autoFocusChangeCells;
+		const bool hasLumaFocusMap =
+			(in.lumaBokehFocusConf != nullptr && in.lumaBokehFocusConf->size() == numCells) ||
+			(in.lumaFocusChangeCells != nullptr && in.lumaFocusChangeCells->size() == numCells);
+		const bool chromaBokehGateActive = cfg_.enableFocusMapBokehGate || hasLumaFocusMap;
+		res.reusedLumaFocusMap = hasLumaFocusMap;
+		std::vector<double> cellBokehFocusConf(numCells, 1.0);
+		std::vector<uint8_t> focusNonFiniteFlag(numCells, 0u);
 		auto isFocusChangeCell = [&](size_t cellIdx) -> bool
 		{
 			if (in.explicitFocusChangeCells != nullptr && cellIdx < in.explicitFocusChangeCells->size() &&
 			    (*in.explicitFocusChangeCells)[cellIdx] != 0u)
+				return true;
+			if (in.lumaFocusChangeCells != nullptr && cellIdx < in.lumaFocusChangeCells->size() &&
+			    (*in.lumaFocusChangeCells)[cellIdx] != 0u)
 				return true;
 			return cellIdx < autoFocusChangeCells.size() && autoFocusChangeCells[cellIdx] != 0u;
 		};
@@ -1820,6 +1832,11 @@ namespace TdV2
 			return in.explicitDefocusedCells != nullptr &&
 			       cellIdx < in.explicitDefocusedCells->size() &&
 			       (*in.explicitDefocusedCells)[cellIdx] != 0u;
+		};
+		auto isBokehSkipHCell = [&](size_t cellIdx) -> bool
+		{
+			return chromaBokehGateActive && cellIdx < cellBokehFocusConf.size() &&
+			       cellBokehFocusConf[cellIdx] <= kEngineNumFloor;
 		};
 		auto isFocusVetoedBand = [&](size_t cellIdx, int bandIdx) -> bool
 		{
@@ -1833,8 +1850,46 @@ namespace TdV2
 					return cfg_.bokehMode != BokehMode::LowMidCellOnly;
 				return cfg_.bokehMode == BokehMode::Untouched;
 			}
+			if (bandIdx == 2 && isBokehSkipHCell(cellIdx))
+				return true;
 			return false;
 		};
+		if (hasLumaFocusMap)
+		{
+			for (size_t ci = 0; ci < numCells; ++ci)
+			{
+				if (isDefocusedCell(ci))
+				{
+					cellBokehFocusConf[ci] = 0.0;
+				}
+				else if (in.lumaBokehFocusConf != nullptr && ci < in.lumaBokehFocusConf->size())
+				{
+					const double v = (*in.lumaBokehFocusConf)[ci];
+					if (!std::isfinite(v))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+						focusNonFiniteFlag[ci] = 1u;
+					}
+					else
+					{
+						cellBokehFocusConf[ci] = RampMath::Clamp01(v);
+					}
+				}
+				else if (in.p11FocusConfidence != nullptr && ci < in.p11FocusConfidence->size())
+				{
+					const double v = (*in.p11FocusConfidence)[ci];
+					if (!std::isfinite(v))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+						focusNonFiniteFlag[ci] = 1u;
+					}
+					else if (v >= 0.0)
+					{
+						cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(v, true);
+					}
+				}
+			}
+		}
 		for (size_t ci = 0; ci < numCells; ++ci)
 		{
 			if (isFocusChangeCell(ci) || isDefocusedCell(ci))
@@ -2009,7 +2064,8 @@ namespace TdV2
 				cr.coarseCr = ChromaDetail::BlurActiveAnisotropic(cr.warpedCr, delivActive, sigmaX, sigmaY, dummyGain);
 				cr.motionGate = EvaluateCameraRelativeMotionGate(
 					*useMf, standIns, cfg_.enableHardFbOcclusionGate,
-					rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+					rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
+					cfg_.enableEvidenceMotionGate);
 				if (cr.motionGate.nonFiniteCells > 0)
 				{
 					for (size_t ci = 0; ci < numCells && ci < cr.motionGate.nonFiniteCellMask.size(); ++ci)
@@ -2711,7 +2767,8 @@ namespace TdV2
 			wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
 			wr.motionGate = EvaluateCameraRelativeMotionGate(
 				*useMf, standIns, cfg_.enableHardFbOcclusionGate,
-				rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+				rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
+				cfg_.enableEvidenceMotionGate);
 			mergeMotionNonFinite(wr.motionGate);
 			mergeMotionOverlay(*useMf);
 			refs.push_back(std::move(wr));
@@ -2768,7 +2825,8 @@ namespace TdV2
 				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
-					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
+					cfg_.enableEvidenceMotionGate);
 				mergeMotionNonFinite(wr.motionGate);
 				mergeMotionOverlay(*anchorReadMf);
 
@@ -2829,7 +2887,13 @@ namespace TdV2
 								if (!std::isfinite(ncc) || ncc < nccMin)
 									ok = false;
 							}
-							const double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH) * hGains.low);
+							double cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH) * hGains.low);
+							if (cfg_.enableAsymmetricBlindC)
+							{
+								// M1B-4: DC mean difference sees H_L(0) = 1.0 (never white-noise hGains.low).
+								const double nEffOwnL = EffectiveSamplesForBand(0, static_cast<double>(cnt));
+								cLim = effKH * std::sqrt((std::max)(a2Stats.totalVar * cellStepScales[ci] * cellStepScales[ci], bQuantH) / (std::max)(1.0, nEffOwnL));
+							}
 							if (std::fabs((sAL - sCL) * invN) > cLim)
 								ok = false;
 						}
@@ -2868,7 +2932,8 @@ namespace TdV2
 				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
-					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx);
+					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
+					cfg_.enableEvidenceMotionGate);
 				mergeMotionNonFinite(wr.motionGate);
 				mergeMotionOverlay(*anchorReadMf);
 				cflRefIdx = static_cast<int>(refs.size());
@@ -2877,38 +2942,116 @@ namespace TdV2
 			}
 		}
 
-		// CHR-MEDIUM-3: Standalone chroma rack-focus fallback when explicitFocusChangeCells == nullptr!
-		// Uses shared EvaluateFocusGuardStandIn band-energy focus shift on coded Cb & Cr (zero magic numbers).
-		if (in.explicitFocusChangeCells == nullptr && !refs.empty())
+		// CHR-MEDIUM-3 + Milestone 2B: Standalone chroma focus guard & bokeh H-band gate.
+		// Skipped completely when Luma's focus map is reused (hasLumaFocusMap == true)!
+		if (!hasLumaFocusMap)
 		{
-			const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
-			std::vector<ThreeBandPlanes> refCbList, refCrList;
-			refCbList.reserve(refs.size());
-			refCrList.reserve(refs.size());
-			for (const auto& wr : refs)
+			const bool needStandaloneRackFocus = (in.explicitFocusChangeCells == nullptr && !refs.empty());
+			const bool hasP11Focus = (in.p11FocusConfidence != nullptr && !in.p11FocusConfidence->empty());
+			const bool needStandaloneOpticalBokeh = (cfg_.enableFocusMapBokehGate && !hasP11Focus);
+			if (needStandaloneRackFocus || needStandaloneOpticalBokeh)
 			{
-				refCbList.push_back(wr.bandsCb);
-				refCrList.push_back(wr.bandsCr);
-			}
-			const auto fcCb = EvaluateFocusGuardStandIn(
-				curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-				a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
-			const auto fcCr = EvaluateFocusGuardStandIn(
-				curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-				a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
-			autoFocusChangeCells.assign(numCells, 0u);
-			size_t newlyVetoed = 0;
-			for (size_t ci = 0; ci < numCells; ++ci)
-			{
-				const bool det = (ci < fcCb.size() && fcCb[ci].focusChange) || (ci < fcCr.size() && fcCr[ci].focusChange);
-				if (det)
+				const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
+				std::vector<ThreeBandPlanes> refCbList, refCrList;
+				if (needStandaloneRackFocus)
 				{
-					autoFocusChangeCells[ci] = 1u;
-					if (!isDefocusedCell(ci))
-						++newlyVetoed;
+					refCbList.reserve(refs.size());
+					refCrList.reserve(refs.size());
+					for (const auto& wr : refs)
+					{
+						refCbList.push_back(wr.bandsCb);
+						refCrList.push_back(wr.bandsCr);
+					}
+				}
+				const auto fcCb = EvaluateFocusGuardStandIn(
+					curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+				const auto fcCr = EvaluateFocusGuardStandIn(
+					curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+				if (needStandaloneRackFocus)
+				{
+					autoFocusChangeCells.assign(numCells, 0u);
+					size_t newlyVetoed = 0;
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						const bool det = (ci < fcCb.size() && fcCb[ci].focusChange) || (ci < fcCr.size() && fcCr[ci].focusChange);
+						if (det)
+						{
+							autoFocusChangeCells[ci] = 1u;
+							if (!isDefocusedCell(ci))
+								++newlyVetoed;
+						}
+					}
+					res.focusVetoCells += newlyVetoed;
+				}
+				if (needStandaloneOpticalBokeh)
+				{
+					const double chDepthScale = DepthScale(cfg_.sourceBits);
+					const double chBaseQ = (chDepthScale * chDepthScale) / 12.0;
+					const double chEffNoise = (std::max)(chBaseQ, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
+					const double chFSharp = AnalyticalEdgeFocusRatio(0.0);
+					const double chFDefoc = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+					const BandWhiteNoiseGains chFocusGains = ComputeBandWhiteNoiseGains();
+					const double chGainMD3 = chFocusGains.mid + chFocusGains.d3;
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						if (isDefocusedCell(ci))
+						{
+							cellBokehFocusConf[ci] = 0.0;
+							continue;
+						}
+						const double cs = cellStepScales[ci];
+						const double sf = 2.0 * chGainMD3 * chEffNoise * cs * cs;
+						double locInFocus = 1.0;
+						if (ci < fcCb.size())
+						{
+							const double eC = SmoothstepC1(0.5 * sf, 2.0 * sf, fcCb[ci].curEnergy);
+							const double rC = SmoothstepC1(chFDefoc, chFSharp, fcCb[ci].curFDebiased);
+							locInFocus = (std::min)(locInFocus, 1.0 - eC * (1.0 - rC));
+						}
+						if (ci < fcCr.size())
+						{
+							const double eC = SmoothstepC1(0.5 * sf, 2.0 * sf, fcCr[ci].curEnergy);
+							const double rC = SmoothstepC1(chFDefoc, chFSharp, fcCr[ci].curFDebiased);
+							locInFocus = (std::min)(locInFocus, 1.0 - eC * (1.0 - rC));
+						}
+						cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(locInFocus, true);
+					}
 				}
 			}
-			res.focusVetoCells += newlyVetoed;
+			if (cfg_.enableFocusMapBokehGate && hasP11Focus)
+			{
+				for (size_t ci = 0; ci < numCells; ++ci)
+				{
+					if (isDefocusedCell(ci))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+					}
+					else if (ci < in.p11FocusConfidence->size())
+					{
+						const double v = (*in.p11FocusConfidence)[ci];
+						if (!std::isfinite(v))
+						{
+							cellBokehFocusConf[ci] = 0.0;
+							focusNonFiniteFlag[ci] = 1u;
+						}
+						else if (v >= 0.0)
+						{
+							cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(v, true);
+						}
+					}
+				}
+			}
+		}
+		for (size_t ci = 0; ci < numCells; ++ci)
+		{
+			if (focusNonFiniteFlag[ci] != 0u)
+			{
+				nonFiniteCellFlag[ci] = 1u;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ChromaEngine non-finite focus confidence");
+			}
 		}
 
 		res.activeRefCount = refs.size();
@@ -3138,10 +3281,12 @@ namespace TdV2
 			std::vector<double> cellCurFineE(numCells, 0.0);
 			std::array<std::vector<double>, kMaxBlendRefs> cellRefMidE;
 			std::array<std::vector<double>, kMaxBlendRefs> cellRefFineE;
+			std::array<std::vector<double>, kMaxBlendRefs> cellOwnDiagH;
 			for (int k = 0; k < K; ++k)
 			{
 				cellRefMidE[k].assign(numCells, 0.0);
 				cellRefFineE[k].assign(numCells, 0.0);
+				cellOwnDiagH[k].assign(numCells, 0.0);
 			}
 
 			// CHR-HIGH-3: ALWAYS populate cellRetainedGrain[cIdx] upfront (even when chromaReuseLumaWeights == true!)
@@ -3267,6 +3412,7 @@ namespace TdV2
 			};
 			std::array<std::vector<ChromaCellBandMom>, 3> cellMom;
 			std::vector<double> a2eSamples[3][kA2eActivityClasses];
+			std::vector<double> a2eSamplesPerRef[3][kA2eActivityClasses][kMaxBlendRefs];
 			{
 				for (int b = 0; b < 3; ++b)
 					cellMom[b].resize(numCells);
@@ -3307,6 +3453,7 @@ namespace TdV2
 							double sM2 = 0.0, sH2 = 0.0;
 							double rM2Arr[kMaxBlendRefs] = {};
 							double rH2Arr[kMaxBlendRefs] = {};
+							double rH2DiffArr[kMaxBlendRefs] = {};
 							size_t scnt = 0;
 							for (int y = cy0; y < cy1; ++y)
 							{
@@ -3326,7 +3473,15 @@ namespace TdV2
 											const double rmv = rB.M.at(x, y);
 											const double rhv = rB.H.at(x, y);
 											if (std::isfinite(rmv)) rM2Arr[k] += rmv * rmv;
-											if (std::isfinite(rhv)) rH2Arr[k] += rhv * rhv;
+											if (std::isfinite(rhv))
+											{
+												rH2Arr[k] += rhv * rhv;
+												if (std::isfinite(hv))
+												{
+													const double dh = hv - rhv;
+													rH2DiffArr[k] += dh * dh;
+												}
+											}
 										}
 									}
 									++scnt;
@@ -3339,6 +3494,7 @@ namespace TdV2
 							{
 								cellRefMidE[k][cIdx] = rM2Arr[k] * invS;
 								cellRefFineE[k][cIdx] = rH2Arr[k] * invS;
+								cellOwnDiagH[k][cIdx] = rH2DiffArr[k] * invS;
 							}
 							const double cleanMH = (std::max)(0.0, cellCurMidE[cIdx] - cellGrainVar * gains.mid * in.psdShape.ForBand(1)) +
 							                       (std::max)(0.0, cellCurFineE[cIdx] - cellGrainVar * gains.fine * in.psdShape.ForBand(2));
@@ -3644,7 +3800,12 @@ namespace TdV2
 										cleanCurEC = (std::max)(0.0, cellCurMidE[cIdx] - gTerm);
 										cleanRefEC = (std::max)(0.0, cellRefMidE[k][cIdx] - gTerm);
 										const double gTermHC = (std::max)(0.0, effGrainVar2a) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
-										const bool hAlsoAttenC = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermHC) < (std::max)(0.0, cellCurFineE[cIdx] - gTermHC));
+										bool hAlsoAttenC = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermHC) < (std::max)(0.0, cellCurFineE[cIdx] - gTermHC));
+										if (cfg_.enableAsymmetricBlindC && !hAlsoAttenC)
+										{
+											const double qMarginHC = effBlurNoiseC * bandTransfer[2] * csValC * csValC;
+											hAlsoAttenC = (((cellRefFineE[k][cIdx] - cellCurFineE[cIdx]) - cellOwnDiagH[k][cIdx]) <= qMarginHC);
+										}
 										const double nEffOwnC = EffectiveSamplesForBand(
 											1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 										blurrierC = hAlsoAttenC && IsRefSpatiallyBlurrier(
@@ -3697,6 +3858,20 @@ namespace TdV2
 										effRawC = (1.0 - betaBiPred) * rawIv + betaBiPred * cBiPred;
 										effUpperCap = (1.0 - betaBiPred) * effUpperCap + betaBiPred * cSelfCap;
 									}
+									if (cfg_.enableAsymmetricBlindC && b >= 1 && !blurrierC && !refs[static_cast<size_t>(k)].isExactCopy)
+									{
+										const double curBandEC = (b == 1) ? cellCurMidE[cIdx] : cellCurFineE[cIdx];
+										const double refBandEC = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
+										const double nEffOwnAsymC = EffectiveSamplesForBand(
+											b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+										const double cAsymC = EstimateAsymmetricParsevalDeficitC(
+											curBandEC, refBandEC, cm.ownCkk[ai], cm.C[ai][ai], gTerm, qMarginC, nEffOwnAsymC);
+										if (cAsymC > 0.0)
+										{
+											if (cAsymC > effRawC) effRawC = cAsymC;
+											if (cAsymC > effUpperCap) effUpperCap = cAsymC;
+										}
+									}
 									if (blurrierC)
 									{
 										effRawC = 0.0;
@@ -3707,6 +3882,15 @@ namespace TdV2
 									cm.cIvBetaBiPred[ai] = blurrierC ? 0.0 : betaBiPred;
 									cm.cIvSeSq[ai] = SamplingVarianceOfCrossMoment(cm.C[ai][ai], cm.C[partner][partner], cm.C[ai][partner], nEff);
 									cm.cIvClipped[ai] = (cm.cIvRaw[ai] <= 0.0) ? 0.0 : (cm.cIvRaw[ai] < effUpperCap ? cm.cIvRaw[ai] : effUpperCap);
+									if (cfg_.enableAsymmetricBlindC && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
+									{
+										const double mGate = (b == 0)
+											? refs[static_cast<size_t>(k)].motionGate.gateL[cIdx]
+											: ((b == 1) ? refs[static_cast<size_t>(k)].motionGate.gateMH[cIdx]
+											            : refs[static_cast<size_t>(k)].motionGate.gateH[cIdx]);
+										if (mGate > 0.0 && std::isfinite(cm.cIvClipped[ai]))
+											a2eSamplesPerRef[b][cellActivityClass[cIdx]][k].push_back(cm.cIvClipped[ai]);
+									}
 									if (!contributed && !refs[static_cast<size_t>(k)].isExactCopy && !isFocusVetoedBand(cIdx, b))
 									{
 										const double mGate = (b == 0)
@@ -3745,6 +3929,80 @@ namespace TdV2
 				rawA2e.valid = anyA2e;
 				const EmpiricalOwnErrorPrior effA2e = a2eHist.ApplyCapAndRecord(
 					rawA2e, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat, false, in.isPulldownRepeat);
+
+				// M1B-3: Per-reference EB prior & tau^2 on Chroma (1:1 parity with Luma).
+				std::array<EmpiricalOwnErrorPrior, kMaxBlendRefs> perRefA2eCh{};
+				double ebTauSqPerRefCh[3][kA2eActivityClasses][kMaxBlendRefs] = {};
+				if (cfg_.enableAsymmetricBlindC)
+				{
+					auto& histPerRef = isCb ? a2eHistoryCbPerRef_ : a2eHistoryCrPerRef_;
+					for (int k = 0; k < K; ++k)
+					{
+						EmpiricalOwnErrorPrior rawK;
+						bool anyK = false;
+						for (int b = 0; b < 3; ++b)
+						{
+							for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+							{
+								if (!a2eSamplesPerRef[b][ac][k].empty())
+								{
+									rawK.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamplesPerRef[b][ac][k]));
+									rawK.cellCount[b][ac] = static_cast<uint32_t>(a2eSamplesPerRef[b][ac][k].size());
+									anyK = true;
+								}
+							}
+							if (rawK.cellCount[b][0] == 0 && rawK.cellCount[b][1] > 0) rawK.U[b][0] = rawK.U[b][1];
+							else if (rawK.cellCount[b][1] == 0 && rawK.cellCount[b][0] > 0) rawK.U[b][1] = rawK.U[b][0];
+						}
+						rawK.valid = anyK;
+						perRefA2eCh[k] = histPerRef[k].ApplyCapAndRecord(
+							rawK, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat, false, in.isPulldownRepeat);
+					}
+					if (cfg_.enableEmpiricalBayesShrinkage)
+					{
+						for (int b = 0; b < 3; ++b)
+						{
+							for (int k = 0; k < K; ++k)
+							{
+								if (!perRefA2eCh[k].valid) continue;
+								double meanR[kA2eActivityClasses] = {}, m2R[kA2eActivityClasses] = {}, sumSe[kA2eActivityClasses] = {};
+								size_t cnt[kA2eActivityClasses] = {};
+								for (size_t ci = 0; ci < numCells; ++ci)
+								{
+									if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b) || nonFiniteCellFlag[ci] != 0u) continue;
+									const ChromaCellBandMom& cm = cellMom[b][ci];
+									if (cm.sampleCount == 0) continue;
+									int aiMatch = -1;
+									for (int ai = 0; ai < cm.activeK; ++ai)
+										if (cm.activeIdx[ai] == k) { aiMatch = ai; break; }
+									if (aiMatch < 0 || cm.partner[aiMatch] < 0 || refs[static_cast<size_t>(k)].isExactCopy) continue;
+									const double mGate = (b == 0)
+										? refs[static_cast<size_t>(k)].motionGate.gateL[ci]
+										: ((b == 1) ? refs[static_cast<size_t>(k)].motionGate.gateMH[ci]
+										            : refs[static_cast<size_t>(k)].motionGate.gateH[ci]);
+									if (!(mGate > 0.0) || !std::isfinite(cm.cIvRaw[aiMatch]) || !std::isfinite(cm.cIvSeSq[aiMatch])) continue;
+									const int ac = static_cast<int>(cellActivityClass[ci]);
+									++cnt[ac];
+									const double d = cm.cIvRaw[aiMatch] - meanR[ac];
+									meanR[ac] += d / static_cast<double>(cnt[ac]);
+									m2R[ac] += d * (cm.cIvRaw[aiMatch] - meanR[ac]);
+									sumSe[ac] += cm.cIvSeSq[aiMatch];
+								}
+								for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+								{
+									if (cnt[ac] >= 2)
+									{
+										const double vR = m2R[ac] / static_cast<double>(cnt[ac] - 1);
+										const double mSe = sumSe[ac] / static_cast<double>(cnt[ac]);
+										ebTauSqPerRefCh[b][ac][k] = (std::max)(0.0, vR - mSe);
+									}
+								}
+								if (cnt[0] < 2 && cnt[1] >= 2) ebTauSqPerRefCh[b][0][k] = ebTauSqPerRefCh[b][1][k];
+								else if (cnt[1] < 2 && cnt[0] >= 2) ebTauSqPerRefCh[b][1][k] = ebTauSqPerRefCh[b][0][k];
+							}
+						}
+					}
+				}
 
 				double ebTauSq[3][kA2eActivityClasses] = {};
 				if (cfg_.enableEmpiricalBayesShrinkage && effA2e.valid)
@@ -3819,7 +4077,12 @@ namespace TdV2
 								const int k = cmM.activeIdx[ai];
 								if (!refs[static_cast<size_t>(k)].isExactCopy && refs[static_cast<size_t>(k)].motionGate.gateMH[cIdx] > 0.0)
 								{
-									const bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < curCleanHC2b);
+									bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < curCleanHC2b);
+									if (cfg_.enableAsymmetricBlindC && !hAlsoAtten)
+									{
+										const double qMarginHC2b = effBlurNoiseC2b * bandTransfer[2] * cellStepScaleSq;
+										hAlsoAtten = (((cellRefFineE[k][cIdx] - cellCurFineE[cIdx]) - cellOwnDiagH[k][cIdx]) <= qMarginHC2b);
+									}
 									refBlurrierM[k] = hAlsoAtten && IsRefSpatiallyBlurrier(
 										cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[ai], gTermM, qMarginM, nEffOwnM);
 								}
@@ -3836,13 +4099,39 @@ namespace TdV2
 							continue;
 
 						const double psdScale = in.psdShape.ForBand(b);
-						const bool useA2ePrior = cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 &&
-						                         !in.hasStepPrior && effA2e.valid;
+						bool refBlurrierBand[kMaxBlendRefs] = {};
+						for (int k = 0; k < K; ++k)
+							refBlurrierBand[k] = refBlurrierM[k];
+						if (cfg_.enableAsymmetricBlindC && b == 2 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+						{
+							const double gTermH2b = (std::max)(0.0, effGrainVar2b) * bandTransfer[2] * (std::max)(0.0, psdScale);
+							const double qMarginH2b = effBlurNoiseC2b * bandTransfer[2] * cellStepScaleSq;
+							const double nEffOwnH2b = EffectiveSamplesForBand(
+								2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+							for (int ai = 0; ai < cm.activeK; ++ai)
+							{
+								const int k = cm.activeIdx[ai];
+								if (!refs[static_cast<size_t>(k)].isExactCopy && !refBlurrierBand[k])
+								{
+									refBlurrierBand[k] = IsRefSpatiallyBlurrier(
+										cellCurFineE[cIdx], cellRefFineE[k][cIdx], cm.ownCkk[ai], gTermH2b, qMarginH2b, nEffOwnH2b);
+								}
+							}
+						}
 						double cVec[kMaxBlendRefs] = {};
 						for (int ai = 0; ai < cm.activeK; ++ai)
 						{
 							const int k = cm.activeIdx[ai];
 							const int partner = cm.partner[ai];
+							const bool effEbValidK = cfg_.enableAsymmetricBlindC ? perRefA2eCh[k].valid : effA2e.valid;
+							const double priorUK = cfg_.enableAsymmetricBlindC
+								? perRefA2eCh[k].ForBandClass(b, actClass)
+								: effA2e.ForBandClass(b, actClass);
+							const double tauSqK = cfg_.enableAsymmetricBlindC
+								? ebTauSqPerRefCh[b][actClass][k]
+								: ebTauSq[b][actClass];
+							const bool useA2ePrior = cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 &&
+							                         !in.hasStepPrior && effEbValidK;
 							const double a2Step = EstimateC_A2(a2Stats, refs[static_cast<size_t>(k)].isExactCopy) * cellStepScaleSq * bandTransfer[b];
 							double rawA2 = a2Step;
 							if (useA2ePrior)
@@ -3853,10 +4142,9 @@ namespace TdV2
 								}
 								else
 								{
-									const double priorU = effA2e.ForBandClass(b, actClass);
 									const double upperEnv = (partner >= 0)
-										? (priorU + std::sqrt(kHuberKneeSq * (std::max)(0.0, ebTauSq[b][actClass])))
-										: priorU;
+										? (priorUK + std::sqrt(kHuberKneeSq * (std::max)(0.0, tauSqK)))
+										: priorUK;
 									rawA2 = upperEnv * cellStepScaleSq;
 								}
 							}
@@ -3891,11 +4179,10 @@ namespace TdV2
 							double cA1 = cA2;
 							if (partner >= 0)
 							{
-								if (cfg_.enableEmpiricalBayesShrinkage && !refs[static_cast<size_t>(k)].isExactCopy && effA2e.valid)
+								if (cfg_.enableEmpiricalBayesShrinkage && !refs[static_cast<size_t>(k)].isExactCopy && effEbValidK)
 								{
-									const double priorU = effA2e.ForBandClass(b, actClass);
 									cA1 = EmpiricalBayesShrinkC(
-										cm.cIvRaw[ai], cm.cIvSeSq[ai], priorU, ebTauSq[b][actClass], cm.cIvUpperCap[ai]);
+										cm.cIvRaw[ai], cm.cIvSeSq[ai], priorUK, tauSqK, cm.cIvUpperCap[ai]);
 								}
 								else
 								{
@@ -3929,10 +4216,32 @@ namespace TdV2
 									cA1 = (std::min)(cA1, excess > 0.0 ? excess : 0.0);
 								}
 							}
-							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
+							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
 								cA1 = 0.0;
-							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
-							cVec[ai] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaCh);
+							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
+							if (cfg_.enableAsymmetricBlindC)
+							{
+								const double cOwnCh = (partner >= 0) ? cm.cIvClipped[ai] : cA1;
+								cVec[ai] = SelectBlindCWithOwnBiPred(cfg_.estimator, cA1, cA2, cOwnCh, effBetaCh);
+								if (b >= 1 && !refs[static_cast<size_t>(k)].isExactCopy && !refBlurrierBand[k] &&
+								    cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+								{
+									const double gTermAsym = (std::max)(0.0, effGrainVar2b) * bandTransfer[b] * (std::max)(0.0, psdScale);
+									const double qMarginAsym = effBlurNoiseC2b * bandTransfer[b] * cellStepScaleSq;
+									const double curBandEAsym = (b == 1) ? cellCurMidE[cIdx] : cellCurFineE[cIdx];
+									const double refBandEAsym = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
+									const double nEffOwnAsym = EffectiveSamplesForBand(
+										b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+									const double cAsym = EstimateAsymmetricParsevalDeficitC(
+										curBandEAsym, refBandEAsym, cm.ownCkk[ai], cm.C[ai][ai], gTermAsym, qMarginAsym, nEffOwnAsym);
+									if (cAsym > cVec[ai])
+										cVec[ai] = cAsym;
+								}
+							}
+							else
+							{
+								cVec[ai] = SelectBlindCWithBiPred(cfg_.estimator, cA1, cA2, effBetaCh);
+							}
 							if (refs[static_cast<size_t>(k)].isExactCopy)
 								cVec[ai] = 0.0;
 						}
@@ -3942,26 +4251,65 @@ namespace TdV2
 						if (cfg_.enableA2eEmpiricalPrior && !in.transformIdentified8x8 && effA2e.valid)
 						{
 							double sumC = 0.0;
+							double maxC = 0.0;
 							int nC = 0;
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
 								if (!refs[static_cast<size_t>(cm.activeIdx[ai])].isExactCopy)
 								{
-									sumC += (cVec[ai] > 0.0 ? cVec[ai] : 0.0);
+									const double ck = cVec[ai] > 0.0 ? cVec[ai] : 0.0;
+									sumC += ck;
+									if (ck > maxC) maxC = ck;
 									++nC;
 								}
 							}
-							blockOwnU = (nC > 0) ? (sumC / static_cast<double>(nC)) : 0.0;
+							blockOwnU = (nC > 0) ? (cfg_.enableAsymmetricBlindC ? maxC : (sumC / static_cast<double>(nC))) : 0.0;
 						}
 						cellOwnErrU[b][cIdx] = blockOwnU;
 
 						if (!reuseLumaW)
 						{
-							const BlendSolveResult solved = SolveConvexWeights(cm.C, cVec, cm.activeK, kDefaultTraceRegScale, standIns, cfg_.solverMode);
+							BlendSolveResult solved{};
+							if (cfg_.enableAsymmetricBlindC && b >= 1 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+							{
+								double subC[kMaxBlendRefs][kMaxBlendRefs] = {};
+								double subCVec[kMaxBlendRefs] = {};
+								int subMap[kMaxBlendRefs] = {};
+								int subK = 0;
+								for (int ai = 0; ai < cm.activeK; ++ai)
+								{
+									const int k = cm.activeIdx[ai];
+									if (!refs[static_cast<size_t>(k)].isExactCopy && refBlurrierBand[k])
+										continue;
+									subMap[subK++] = ai;
+								}
+								if (subK > 0)
+								{
+									for (int i = 0; i < subK; ++i)
+									{
+										subCVec[i] = cVec[subMap[i]];
+										for (int j = 0; j < subK; ++j)
+											subC[i][j] = cm.C[subMap[i]][subMap[j]];
+									}
+									const BlendSolveResult subSolved = SolveConvexWeights(subC, subCVec, subK, kDefaultTraceRegScale, standIns, cfg_.solverMode);
+									solved.nonFiniteClosed = subSolved.nonFiniteClosed;
+									solved.singular = subSolved.singular;
+									if (!solved.nonFiniteClosed && !solved.singular)
+									{
+										for (int i = 0; i < subK; ++i)
+											solved.weights[subMap[i]] = subSolved.weights[i];
+									}
+								}
+							}
+							else
+							{
+								solved = SolveConvexWeights(cm.C, cVec, cm.activeK, kDefaultTraceRegScale, standIns, cfg_.solverMode);
+							}
 							if (solved.nonFiniteClosed) { nonFiniteCellFlag[cIdx] = 1u; continue; }
 							if (solved.singular) { singularCellFlag[cIdx] = 1u; continue; }
 
 							const double focusGate = isFocusVetoedBand(cIdx, b) ? 0.0 : 1.0;
+							const double bokehFineGain = (b == 2 && chromaBokehGateActive) ? cellBokehFocusConf[cIdx] : 1.0;
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
 								const int k = cm.activeIdx[ai];
@@ -3969,7 +4317,7 @@ namespace TdV2
 								const double mGate = (b == 0)
 									? wr.motionGate.gateL[cIdx]
 									: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
-								cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate;
+								cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate * bokehFineGain;
 							}
 						}
 					}
@@ -4366,7 +4714,8 @@ namespace TdV2
 
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
-					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
+					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))) ||
+					    isBokehSkipHCell(cIdx))
 						continue;
 					double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
 					double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
@@ -4457,7 +4806,8 @@ namespace TdV2
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u ||
 						    (cfg_.enableSmoothLayer4Guard && isAllOverlayCell(cIdx)) || isFocusChangeCell(cIdx) ||
-						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
+						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))) ||
+						    isBokehSkipHCell(cIdx))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard
 							? SpatialBilinearWeight(cellAddBackDil.data(), res.cellsW, res.cellsH, lx, ly, cellPx)

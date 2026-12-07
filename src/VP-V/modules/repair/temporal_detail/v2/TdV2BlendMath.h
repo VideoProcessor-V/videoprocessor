@@ -1135,6 +1135,55 @@ namespace TdV2
 		return blurExcess > threshold;
 	}
 
+	// M1B General Asymmetric Parseval Deficit (b in {1, 2}, Rule 1 zero invented constants):
+	// Exact symmetric counterpart of IsRefSpatiallyBlurrier (line 1132) using the noise-immune Pythagorean
+	// inner product 2 * <Y_k - X, X> = (refE - curE) - ownCkk:
+	//   - Clean peak X = s (S = 0 or S > 0) + uncorrelated noisy/ringing ref Y_k = s + u_k:
+	//       (S + U_k - S) - U_k == 0 <= threshold => returns exact 0.0 (zero noise injection!).
+	//   - Attenuated/dead-zone valley X = alpha*s + e_0 + ref Y_k = s + u_k (alpha in (0, 1)):
+	//       sharpExcess = 2*alpha*(1-alpha)*S - 2*E_0 (reference noise U_k cancels identically!),
+	//       and the Cauchy-Schwarz projection p^2 / curE = <Y_k - X, X>^2 / ||X||^2 equals
+	//       exact (1-alpha)^2 * S when E_0 = 0 and is a strict conservative lower bound <= c_k* for all E_0 >= 0.
+	// Caller must gate on !refBlurrierM[k] and !isExactCopy.
+	inline double EstimateAsymmetricParsevalDeficitC(
+		double curBandE,
+		double refBandE,
+		double ownCkk,
+		double pooledCkk,
+		double gTerm,
+		double qMargin,
+		double nEffOwn)
+	{
+		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk) ||
+		    !std::isfinite(pooledCkk) || !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn))
+		{
+			return 0.0;
+		}
+		const double curE = curBandE > 0.0 ? curBandE : 0.0;
+		const double refE = refBandE > 0.0 ? refBandE : 0.0;
+		const double ckkOwn = ownCkk > 0.0 ? ownCkk : 0.0;
+		const double ckkPool = pooledCkk > 0.0 ? pooledCkk : 0.0;
+		const double gT = gTerm > 0.0 ? gTerm : 0.0;
+		const double qM = qMargin > 0.0 ? qMargin : 0.0;
+		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
+		const double cleanCurE = (curE > gT) ? (curE - gT) : 0.0;
+		const double cleanRefE = (refE > gT) ? (refE - gT) : 0.0;
+		if (!(cleanRefE > cleanCurE + qM) || !(curE > kSolveNumericalFloor))
+			return 0.0;
+		const double sharpExcess = (refE - curE) - ckkOwn;
+		const double seMargin = 4.0 * std::sqrt((ckkOwn * curE) / effN);
+		const double threshold = (qM > seMargin) ? qM : seMargin;
+		if (!(sharpExcess > threshold))
+			return 0.0;
+		const double p = 0.5 * sharpExcess;
+		const double tRaw = (threshold > kSolveNumericalFloor) ? ((sharpExcess - threshold) / threshold) : 1.0;
+		const double t = (tRaw <= 0.0) ? 0.0 : (tRaw >= 1.0 ? 1.0 : tRaw);
+		const double ramp = t * t * (3.0 - 2.0 * t);
+		const double cProj = ((p * p) / curE) * ramp;
+		const double upperCap = (ckkOwn < ckkPool) ? ckkOwn : ckkPool;
+		return (cProj < upperCap) ? cProj : upperCap;
+	}
+
 	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 50th-percentile median FIRST (unbiased on textured
 	// streams, zero upward flicker bias), falling back cleanly to exact 75th-percentile Q3 and then the
 	// positive active-cell mean ONLY when median == 0 on sparsely damaged (>50% flat-sky) frames (1:1 GPU parity).
@@ -1323,6 +1372,29 @@ namespace TdV2
 			? (betaBiPred > 1.0 ? 1.0 : betaBiPred)
 			: 0.0;
 		return cMin + b * (a1 - cMin);
+	}
+
+	// M1B Candidate C: Lift A3_ConservativeMin strictly toward the reference's own-cell bi-prediction /
+	// energy-deficit estimate `cOwn` (computed before cross-ref EB pooling), gated by betaBiPred > 0 and !refBlurrierM[k].
+	inline double SelectBlindCWithOwnBiPred(
+		VarianceEstimator est,
+		double cA1,
+		double cA2,
+		double cOwn,
+		double betaBiPred)
+	{
+		if (est != VarianceEstimator::A3_ConservativeMin)
+			return SelectBlindC(est, cA1, cA2);
+		const double a1 = (std::isfinite(cA1) && cA1 > 0.0) ? cA1 : 0.0;
+		const double a2 = (std::isfinite(cA2) && cA2 > 0.0) ? cA2 : 0.0;
+		const double cMin = (a1 < a2) ? a1 : a2;
+		const double b = (std::isfinite(betaBiPred) && betaBiPred > 0.0)
+			? (betaBiPred > 1.0 ? 1.0 : betaBiPred)
+			: 0.0;
+		if (!(b > 0.0))
+			return cMin;
+		const double own = (std::isfinite(cOwn) && cOwn > 0.0) ? cOwn : 0.0;
+		return cMin + b * (own - cMin);
 	}
 
 	// ---- STRICT & CELL Residual Projection (refs/111 s5; Owner Q1) ----
@@ -1787,6 +1859,28 @@ namespace TdV2
 		double extTextureDensity = -1.0;
 		double extCellEdge = -1.0;
 	};
+
+	// Milestone 2B: Exact analytical H-band Gaussian PSF attenuation crossover bounds derived directly from
+	// U2 BandFromBase filter widths (kSigmaBase = 2.5, kSigmaFine = 1.0; Rule 1: zero invented constants):
+	//   A_H(b) = 1.0 / (1.0 + (b / kSigmaFine)^2)
+	//   - kBokehFocusLo = A_H(kSigmaBase) = 1.0 / (1.0 + (2.5 / 1.0)^2) = 4.0 / 29.0 (~0.137931, optically zero H detail)
+	//   - kBokehFocusHi = A_H(kSigmaFine) = 1.0 / (1.0 + (1.0 / 1.0)^2) = 0.5 (-3 dB half-power crossover)
+	constexpr double kBokehFocusLo =
+		1.0 / (1.0 + (VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine) *
+		             (VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine));
+	constexpr double kBokehFocusHi =
+		1.0 / (1.0 + (VpUnit::BandFromBase::kSigmaFine / VpUnit::BandFromBase::kSigmaFine) *
+		             (VpUnit::BandFromBase::kSigmaFine / VpUnit::BandFromBase::kSigmaFine));
+
+	// Continuous C^1 Hermite bokeh H-band gate in [0, 1] from per-cell in-focus confidence in [0, 1].
+	// When useAnalyticalBounds == false (default-OFF M2B), preserves legacy [0.15, 0.25] bit-identically.
+	inline double EvaluateBokehFocusGateH(double inFocusConf, bool useAnalyticalBounds)
+	{
+		const double c = RampMath::Clamp01(inFocusConf);
+		return useAnalyticalBounds
+			? SmoothstepC1(kBokehFocusLo, kBokehFocusHi, c)
+			: SmoothstepC1(0.15, 0.25, c);
+	}
 
 	// Evaluate continuous [0, 1] per-cell region descriptors using exact +/- 3 dB (0.5x..2x) and 1-sigma..3-sigma
 	// C^1 Hermite smoothsteps derived from BandFromBase noise transfer gains and quantization physics (Rule 1).

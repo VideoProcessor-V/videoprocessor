@@ -274,6 +274,7 @@ namespace Gpu
 		pl_tex lumaCellWeightsTex = nullptr;     // Optional (or populated from engine persistent copy): 3*cw x ch RGBA32F for Plan 6.6 chroma reuse_luma
 		pl_tex lumaCellDiagCTex = nullptr;       // Optional Pass 3A lean chroma reuse: 3*cw x ch RGBA32F
 		pl_tex lumaMotionGateTex = nullptr;      // Optional Pass 3A shared motion gate: 3*cw x ch RGBA32F
+		pl_tex lumaFocusMapTex = nullptr;        // Optional Milestone 2B shared focus map: cw x ch RGBA32F (.x=focusChange, .y=bokehConf, .z=isDefocused, .w=nonFinite)
 
 		// When true, reads back tiny cell-grid diagnostics to populate counters, tdMaps, and StandInRegistry.
 		// When false (zero-copy realtime render loop), performs ZERO GPU->CPU downloads!
@@ -651,7 +652,9 @@ namespace Gpu
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
 			bool useNorm16Bands = false,
-			bool includeFastObjectMask = false);
+			bool includeFastObjectMask = false,
+			bool includeAsymmetricBlindC = false,
+			bool includeFocusMapBokehGate = false);
 
 		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4 + C20).
 		static VpSkeleton::VramUser MakeVramUserFor(
@@ -664,7 +667,9 @@ namespace Gpu
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
 			bool useNorm16Bands = false,
-			uint64_t lateCarryBytes = 0);
+			uint64_t lateCarryBytes = 0,
+			bool includeAsymmetricBlindC = false,
+			bool includeFocusMapBokehGate = false);
 
 		// Config-aware VRAM governor helper forwarding ALL active persistent features (DPB, band ring, luma export, stats pool, region staging, norm16, late carry).
 		static VpSkeleton::VramUser MakeVramUserForConfig(
@@ -709,6 +714,7 @@ namespace Gpu
 		pl_tex LastLumaCellWeightsTex() const { return outLumaCellWeightsTex_; }
 		pl_tex LastLumaCellDiagCTex() const { return outLumaCellDiagCTex_; }
 		pl_tex LastLumaMotionGateTex() const { return outLumaMotionGateTex_; }
+		pl_tex LastLumaFocusMapTex() const { return outLumaFocusMapTex_; }
 		int LastLumaActiveRefCount() const { return lastLumaActiveRefCount_; }
 		int LastLumaRefRole(int slot) const { return (slot >= 0 && slot < 3) ? lastLumaRefRoles_[slot] : -1; }
 
@@ -819,6 +825,7 @@ namespace Gpu
 			pl_tex outLumaCellWeightsTex = nullptr;
 			pl_tex outLumaCellDiagCTex = nullptr;
 			pl_tex outLumaMotionGateTex = nullptr;
+			pl_tex outLumaFocusMapTex = nullptr;
 			bool readbackCellDiag = false;
 		};
 
@@ -963,6 +970,7 @@ namespace Gpu
 		uint64_t lastSeq_ = 0;
 		double elapsedSec_ = 0.0;
 		A2ePriorHistory a2eHistory_;
+		std::array<A2ePriorHistory, kMaxGpuRefs> a2eHistoryPerRef_;
 		CoverageAdaptiveKState coverageAdaptiveState_;
 		struct BandRingSlot
 		{
@@ -1038,6 +1046,7 @@ namespace Gpu
 		pl_tex outLumaCellWeightsTex_ = nullptr;
 		pl_tex outLumaCellDiagCTex_ = nullptr;
 		pl_tex outLumaMotionGateTex_ = nullptr;
+		pl_tex outLumaFocusMapTex_ = nullptr;
 		int lastLumaRefRoles_[3] = { 0, 1, 2 };
 		int lastLumaActiveRefCount_ = 0;
 
@@ -1164,6 +1173,8 @@ namespace Gpu
 			bool anyRegionFeature = false;
 			bool hasExtFocus = false;
 			bool enableActiveCornerHuberRenorm = false;
+			bool enableFocusMapBokehGate = false;
+			bool exportFocusMap = false;
 
 			bool operator==(const CoreHeaderKey& o) const
 			{
@@ -1176,7 +1187,9 @@ namespace Gpu
 				       needLumaStats == o.needLumaStats &&
 				       anyRegionFeature == o.anyRegionFeature &&
 				       hasExtFocus == o.hasExtFocus &&
-				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm;
+				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
+				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
+				       exportFocusMap == o.exportFocusMap;
 			}
 		};
 		struct CoreHeaderCache

@@ -576,6 +576,12 @@ namespace TdV2
 		const std::vector<uint8_t>* explicitFocusChangeCells = nullptr;
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr;
 
+		// Milestone 2B: Optional per-cell in-focus confidence in [0, 1] (from kFocusMap / P11) and/or
+		// Luma's precomputed cell focus map (skips redundant private Chroma focus estimation!).
+		const std::vector<double>* p11FocusConfidence = nullptr;
+		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<double>* lumaBokehFocusConf = nullptr;
+
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).
 		PsdShape psdShape;
 
@@ -639,6 +645,8 @@ namespace TdV2
 		// P-TD C8/C8b (owner 12-05 O2): no upstream split this frame.
 		size_t noSplitCarrySkips = 0;            // carry/anchor/bank writes suppressed this frame
 		bool noSplitFineBandUntouched = false;   // fine band left untouched (per-frame L+M-only behaviour)
+		// Milestone 2B: true when Luma's focus map skipped redundant private Chroma focus estimation.
+		bool reusedLumaFocusMap = false;
 	};
 
 	// ---- Stage TD-S4 Coded-Grid Chroma Recovery Engine ----
@@ -676,6 +684,8 @@ namespace TdV2
 		TdV2ChromaAnchorCanvas anchorCanvas_;
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
+		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCbPerRef_;
+		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCrPerRef_;
 		double elapsedSec_ = 0.0;
 	};
 }

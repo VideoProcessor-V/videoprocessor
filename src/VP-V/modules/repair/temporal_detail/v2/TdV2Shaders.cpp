@@ -475,6 +475,31 @@ bool td_cell_rel_motion(
     spdPerFrame = spanDist / td_ref_frame_span(rk);
     return true;
 }
+
+float td_cell_shear(int rk, int cx, int cy, vec2 selfRelVec)
+{
+    int slot = clamp(td_motion_slot(rk), 0, 2);
+    float invSpan = 1.0 / td_ref_frame_span(rk);
+    float maxShear = 0.0;
+    for (int k4 = 0; k4 < 4; ++k4)
+    {
+        int nx = cx + ((k4 == 0) ? -1 : ((k4 == 1) ? 1 : 0));
+        int ny = cy + ((k4 == 2) ? -1 : ((k4 == 3) ? 1 : 0));
+        if (nx < 0 || nx >= TD_CW || ny < 0 || ny >= TD_CH) continue;
+        vec4 nmv = texelFetch(motion_vec, ivec2(slot * TD_CW + nx, ny), 0);
+        vec4 nmm = texelFetch(motion_meta, ivec2(slot * TD_CW + nx, ny), 0);
+        if (td_is_bad(nmm.x) || td_is_bad(nmm.y)) continue;
+        if (u_motion_meta_has_conf > 0.5 && (td_is_bad(nmm.z) || nmm.z < 0.0)) continue;
+        if (u_motion_meta_has_fb > 0.5 && (td_is_bad(nmm.w) || nmm.w < 0.0)) continue;
+        int nCls = int(round(nmm.x));
+        if (nmm.y < 0.5 || nCls == TD_CLS_OVERLAY) continue;
+        if (td_is_bad(nmv.x) || td_is_bad(nmv.y) || td_is_bad(nmv.z) || td_is_bad(nmv.w)) continue;
+        vec2 nRel = nmv.xy - nmv.zw;
+        float sh = length(nRel - selfRelVec) * invSpan;
+        maxShear = max(maxShear, sh);
+    }
+    return maxShear;
+}
 )GLSL";
 
 	extern const char* const kPass1MotionGate = R"GLSL(
@@ -516,6 +541,97 @@ if (selfCls == TD_CLS_OVERLAY || selfFastMask || selfFbGate <= 0.0)
 bool trajDilation = (u_enable_traj_dilation > 0.5);
 int maxRad = trajDilation ? TD_MAX_TRAJ_CELLS : 1;
 float invCellPx = 1.0 / max(1.0, float(TD_CELL_PX));
+
+if (u_enable_evidence_motion_gate > 0.5)
+{
+    float selfShear = td_cell_shear(rk, cx, cy, selfRelVec);
+    bool hasFbMeta = (u_motion_meta_has_fb > 0.5);
+    bool lockedInterior = hasFbMeta && (u_enable_hard_fb_gate > 0.5) && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
+    float fbDilatedSpd = 0.0;
+    if (!lockedInterior)
+    {
+        float invSpanEv = 1.0 / td_ref_frame_span(rk);
+        for (int dy = -maxRad; dy <= maxRad; ++dy)
+        {
+            int ny = cy + dy;
+            if (ny < 0 || ny >= TD_CH) continue;
+            for (int dx = -maxRad; dx <= maxRad; ++dx)
+            {
+                if (dx == 0 && dy == 0) continue;
+                int nx = cx + dx;
+                if (nx < 0 || nx >= TD_CW) continue;
+                vec2 nRelVec = vec2(0.0);
+                float nSpanDist = 0.0;
+                float nSpd = 0.0;
+                int nCls = 0;
+                float nConf = 1.0;
+                float nFbErr = 0.0;
+                float nFbGate = 1.0;
+                bool nFastMask = false;
+                bool nBad = false;
+                if (!td_cell_rel_motion(
+                        rk, nx, ny, nRelVec, nSpanDist, nSpd,
+                        nCls, nConf, nFbErr, nFbGate, nFastMask, nBad) || nCls == TD_CLS_OVERLAY)
+                    continue;
+
+                float nShear = td_cell_shear(rk, nx, ny, nRelVec);
+                float nFbStr = nFastMask
+                    ? 1.0
+                    : ((u_enable_hard_fb_gate > 0.5)
+                        ? td_hermite_ramp(TD_STILL_SPEED, TD_HARD_FB_OCCLUSION_PX, nFbErr)
+                        : 0.0);
+                float nShearStr = td_hermite_ramp(TD_STILL_SPEED, TD_FAST_CUTOFF, nShear);
+                float emitStr = max(nShearStr, nFbStr);
+                if (emitStr <= 0.0)
+                    continue;
+
+                if (!hasFbMeta && nFbStr <= 0.0 && selfShear <= TD_STILL_SPEED)
+                {
+                    float vDiff = length(nRelVec - selfRelVec) * invSpanEv;
+                    if (vDiff <= TD_STILL_SPEED)
+                        continue;
+                }
+
+                float emitSpd = max(nShear, nFbStr * TD_FAST_CUTOFF);
+                if (!trajDilation)
+                {
+                    fbDilatedSpd = max(fbDilatedSpd, emitSpd * emitStr);
+                    continue;
+                }
+
+                float reachCells = min(float(TD_MAX_TRAJ_CELLS), nSpanDist * invCellPx);
+                float pCx = float(cx - nx);
+                float pCy = float(cy - ny);
+                float geomWeight = 0.0;
+                if (nSpanDist > TD_STILL_SPEED)
+                {
+                    vec2 uDir = nRelVec / nSpanDist;
+                    float dPar = abs(pCx * uDir.x + pCy * uDir.y);
+                    float dSq = pCx * pCx + pCy * pCy;
+                    float dPerp = sqrt(max(0.0, dSq - dPar * dPar));
+                    float alongW = 1.0 - td_hermite_ramp(1.0 + reachCells, 1.5 + reachCells, dPar);
+                    float perpW = 1.0 - td_hermite_ramp(0.25, 0.75, dPerp);
+                    geomWeight = alongW * perpW;
+                }
+                else if (nFbStr > 0.0 && abs(dx) <= 1 && abs(dy) <= 1)
+                {
+                    geomWeight = nFbStr;
+                }
+                fbDilatedSpd = max(fbDilatedSpd, emitSpd * emitStr * geomWeight);
+            }
+        }
+    }
+    float effShear = max(selfShear, fbDilatedSpd);
+    float shearGateLM = 1.0 - td_hermite_ramp(TD_STILL_SPEED, TD_FAST_CUTOFF, effShear);
+    float shearGateH = 1.0 - td_hermite_ramp(TD_STILL_SPEED, TD_FAST_FINE_CUTOFF, effShear);
+    float reliability = selfConf * selfFbGate;
+    float gateL = shearGateLM * reliability;
+    float gateMH = (selfCls == TD_CLS_DYN_TEX) ? 0.0 : (shearGateLM * reliability);
+    float gateH = (selfCls == TD_CLS_DYN_TEX) ? 0.0 : (shearGateH * reliability);
+    imageStore(motion_gate, gid, vec4(gateL, gateMH, 0.0, gateH));
+    return;
+}
+
 float dilatedSpd = selfSpd;
 for (int dy = -maxRad; dy <= maxRad; ++dy)
 {
@@ -2089,6 +2205,9 @@ bool phaseASkipCell = false;
             imageStore(warp_diag, cell, vec4(0.0, 0.0, 0.0, 0.0));
             imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(0.0));
             imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(0.0, 0.0, 0.0, 1.0));
+#if TD_EXPORT_FOCUS_MAP
+            imageStore(luma_focus_map_out, cell, vec4(0.0, 1.0, 0.0, 0.0));
+#endif
 #if TD_NEED_REGION_AUX
             imageStore(cell_region_aux, ivec2(cell.x, cell.y), vec4(1.0, 0.0, 0.0, 0.0));
             imageStore(cell_region_aux, ivec2(TD_CW + cell.x, cell.y), vec4(0.0));
@@ -2549,11 +2668,20 @@ if (tid == 0)
     if (isDefocused || regFocusBad)
         bokehFocusConf = 0.0;
     else if (hasExtCurF)
-        bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, clamp(extF.x, 0.0, 1.0));
+#if TD_FOCUS_MAP_BOKEH_GATE
+    else
+    {
+        float eConfB = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+        float localInFocusB = 1.0 - eConfB * (1.0 - rawCurF);
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, localInFocusB);
+    }
+#else
     else if (u_enable_focus_standin_feed > 0.5 && opticalDefoc)
         bokehFocusConf = 0.0;
     else
         bokehFocusConf = 1.0;
+#endif
     float bmd = max(0.0, u_bokeh_match_delta);
     bool bokehAllowL = (u_bokeh_mode > 0.5);
     bool bokehAllowM = (u_bokeh_mode > 1.5);
@@ -2612,13 +2740,21 @@ if (tid == 0)
         }
         else if (extF0 >= 0.0)
         {
-            bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF0, 0.0, 1.0));
+            bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, clamp(extF0, 0.0, 1.0));
             hasCurExtF = true;
         }
     }
 #endif
     if (!isDefocused && !hasCurExtF)
+    {
+#if TD_FOCUS_MAP_BOKEH_GATE
+        float eConfB = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+        float localInFocusB = 1.0 - eConfB * (1.0 - rawCurF);
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, localInFocusB);
+#else
         bokehFocusConf = (u_enable_focus_standin_feed > 0.5 && opticalDefoc) ? 0.0 : 1.0;
+#endif
+    }
     uint hasBorderBadBit = 0u;
 #endif
     bool cellNonFinP2a = (totBadMask != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
@@ -2638,6 +2774,9 @@ if (tid == 0)
     imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(rM2_0, rM2_1, rM2_2, cM2));
     imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0, rH2_1, rH2_2, bokehFocusConf));
     imageStore(cell_focus, cell, vec4(focusFlags, cellOwnGrainVar, spatialDetailRms, isFace ? 1.0 : 0.0));
+#if TD_EXPORT_FOCUS_MAP
+    imageStore(luma_focus_map_out, cell, vec4(focusChange ? 1.0 : 0.0, bokehFocusConf, isDefocused ? 1.0 : 0.0, cellNonFinP2a ? 1.0 : 0.0));
+#endif
     uint diagMask = (totBadMask & 7u) | (isFace ? 8u : 0u) | (totBadMask & 48u);
     imageStore(warp_diag, cell, vec4(t10, float(diagMask), 0.0, 0.0));
     td_p2a_m[0] = (focusChange ? 1u : 0u) | (isFace ? 2u : 0u) | (isDefocused ? 4u : 0u) | (explicitFocusChange ? 8u : 0u) |
@@ -3137,6 +3276,49 @@ float td_select_blind_c_bipred(int estMode, float cA1, float cA2, float betaBiPr
     float b = (!td_is_bad(betaBiPred) && betaBiPred > 0.0) ? min(1.0, betaBiPred) : 0.0;
     return cMin + b * (a1 - cMin);
 }
+
+float td_select_blind_c_own_bipred(int estMode, float cA1, float cA2, float cOwn, float betaBiPred)
+{
+    if (estMode != 2)
+        return td_select_blind_c(estMode, cA1, cA2);
+    float a1 = (!td_is_bad(cA1) && cA1 > 0.0) ? cA1 : 0.0;
+    float a2 = (!td_is_bad(cA2) && cA2 > 0.0) ? cA2 : 0.0;
+    float cMin = min(a1, a2);
+    float b = (!td_is_bad(betaBiPred) && betaBiPred > 0.0) ? min(1.0, betaBiPred) : 0.0;
+    if (!(b > 0.0))
+        return cMin;
+    float own = (!td_is_bad(cOwn) && cOwn > 0.0) ? cOwn : 0.0;
+    return cMin + b * (own - cMin);
+}
+
+float td_asymmetric_parseval_deficit_c(
+    float curBandE, float refBandE, float ownCkk, float pooledCkk,
+    float gTerm, float qMargin, float nEffOwn)
+{
+    if (td_is_bad(curBandE) || td_is_bad(refBandE) || td_is_bad(ownCkk) ||
+        td_is_bad(pooledCkk) || td_is_bad(gTerm) || td_is_bad(qMargin) || td_is_bad(nEffOwn))
+        return 0.0;
+    float curE = max(0.0, curBandE);
+    float refE = max(0.0, refBandE);
+    float ckkOwn = max(0.0, ownCkk);
+    float ckkPool = max(0.0, pooledCkk);
+    float gT = max(0.0, gTerm);
+    float qM = max(0.0, qMargin);
+    float effN = max(1.0, nEffOwn);
+    float cleanCurE = max(0.0, curE - gT);
+    float cleanRefE = max(0.0, refE - gT);
+    if (!(cleanRefE > cleanCurE + qM) || !(curE > TD_NUM_FLOOR))
+        return 0.0;
+    float sharpExcess = (refE - curE) - ckkOwn;
+    float seMargin = 4.0 * sqrt((ckkOwn * curE) / effN);
+    float threshold = max(qM, seMargin);
+    if (!(sharpExcess > threshold))
+        return 0.0;
+    float p = 0.5 * sharpExcess;
+    float ramp = td_smoothstep_c1(threshold, 2.0 * threshold, sharpExcess);
+    float cProj = ((p * p) / curE) * ramp;
+    return min(cProj, min(ckkOwn, ckkPool));
+}
 )GLSL";
 
 	// Split solver header into Part1 + Part2 (CHR-LOW-2 / UPG-MED-1: stay well below MSVC C2026 16,380 B limit!).
@@ -3557,29 +3739,63 @@ bool hasOwnCMEb = false;
         float qMarginM = effBlurNoiseM * TD_GAIN_MID * ebStepScM * ebStepScM;
         float nEffOwnM = td_effective_samples_for_band(1, mT0.x);
         float curCleanHM = max(0.0, hVar - gTermHM);
+        bool asymEb = (u_enable_asym_blind_c > 0.5);
+        vec3 ownDhEb = vec3(0.0);
+        float qMarginHM = effBlurNoiseM * TD_GAIN_FINE * ebStepScM * ebStepScM;
+        if (asymEb)
+        {
+            vec4 hT0 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, cell.y), 0);
+            if (hT0.x > 0.5)
+            {
+                vec4 hT1 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
+                vec4 hT2 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                float invNh = 1.0 / hT0.x;
+                ownDhEb = vec3(
+                    max(0.0, hT1.x * invNh + hT0.y * hT0.y),
+                    max(0.0, hT1.w * invNh + hT0.z * hT0.z),
+                    max(0.0, hT2.y * invNh + hT0.w * hT0.w));
+            }
+        }
         if (K > 0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
         {
-            bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < curCleanHM);
+            bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < curCleanHM) ||
+                         (asymEb && (((refE_H.x - hVar) - ownDhEb.x) <= qMarginHM));
             refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(curMVm, refE_M.x, ownDm.x, gTermM, qMarginM, nEffOwnM);
         }
         if (K > 1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
         {
-            bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < curCleanHM);
+            bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < curCleanHM) ||
+                         (asymEb && (((refE_H.y - hVar) - ownDhEb.y) <= qMarginHM));
             refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(curMVm, refE_M.y, ownDm.y, gTermM, qMarginM, nEffOwnM);
         }
         if (K > 2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
         {
-            bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < curCleanHM);
+            bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < curCleanHM) ||
+                         (asymEb && (((refE_H.z - hVar) - ownDhEb.z) <= qMarginHM));
             refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(curMVm, refE_M.z, ownDm.z, gTermM, qMarginM, nEffOwnM);
         }
     }
 }
+bool asymEbPrep = (u_enable_asym_blind_c > 0.5);
 for (int b = 0; b < 3; ++b)
 {
     vec4 outRec = vec4(0.0);
+    vec4 outRecPerRef[3];
+    outRecPerRef[0] = vec4(0.0);
+    outRecPerRef[1] = vec4(0.0);
+    outRecPerRef[2] = vec4(0.0);
     if (rtLmOnly && b == 2)
     {
-        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, cell.y), outRec);
+        if (asymEbPrep)
+        {
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 0 * TD_CH + cell.y), vec4(0.0));
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 1 * TD_CH + cell.y), vec4(0.0));
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), vec4(0.0));
+        }
+        else
+        {
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, cell.y), outRec);
+        }
         continue;
     }
 #if TD_NEED_REGION_AUX
@@ -3853,6 +4069,21 @@ for (int b = 0; b < 3; ++b)
                         cRaw = mix(cRawBase, cBiPred, betaBiPred);
                         upperCap = mix(upperCap, cSelfCap, betaBiPred);
                     }
+                    if (asymEbPrep && b >= 1 && !blurrierEb)
+                    {
+                        float curBandEEb = (b == 1) ? mVar : hVar;
+                        float refBandEEb = (b == 1)
+                            ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                            : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                        float ownCkkAsym = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
+                        float nEffOwnAsym = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
+                        float cAsymEb = td_asymmetric_parseval_deficit_c(curBandEEb, refBandEEb, ownCkkAsym, C[k][k], gTerm, qMarginEb, nEffOwnAsym);
+                        if (cAsymEb > 0.0)
+                        {
+                            cRaw = max(cRaw, cAsymEb);
+                            upperCap = max(upperCap, cAsymEb);
+                        }
+                    }
                     if (blurrierEb)
                     {
                         cRaw = 0.0;
@@ -3861,13 +4092,36 @@ for (int b = 0; b < 3; ++b)
                     float cClip = clamp(cRaw, 0.0, upperCap);
                     float seSq = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
                     if (!td_is_bad(cRaw) && !td_is_bad(seSq))
-                        outRec = vec4(cClip, cRaw, seSq, float(cellAc + 1));
-                    break;
+                    {
+                        vec4 recK = vec4(cClip, cRaw, seSq, float(cellAc + 1));
+                        if (asymEbPrep)
+                        {
+                            outRecPerRef[k] = recK;
+                        }
+                        else
+                        {
+                            outRec = recK;
+                            break;
+                        }
+                    }
+                    else if (!asymEbPrep)
+                    {
+                        break;
+                    }
                 }
             }
         }
     }
-    imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, cell.y), outRec);
+    if (asymEbPrep)
+    {
+        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 0 * TD_CH + cell.y), outRecPerRef[0]);
+        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 1 * TD_CH + cell.y), outRecPerRef[1]);
+        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), outRecPerRef[2]);
+    }
+    else
+    {
+        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, cell.y), outRec);
+    }
 }
 )GLSL";
 
@@ -3909,7 +4163,9 @@ shared float td_eb_pos_cnt;
 int lx = int(gl_LocalInvocationID.x);
 int ly = int(gl_LocalInvocationID.y);
 int tid = ly * 16 + lx;
-int b = int(gl_WorkGroupID.x);
+int slotX = int(gl_WorkGroupID.x);
+int b = slotX % 3;
+int refSlot = slotX / 3;
 int ac = int(gl_WorkGroupID.y);
 int targetTag = ac + 1;
 int totalCells = TD_CW * TD_CH;
@@ -3931,7 +4187,7 @@ for (int tile = 0; tile < TD_EB_TILES; ++tile)
     {
         int cx = idx % TD_CW;
         int cy = idx / TD_CW;
-        vec4 ev = texelFetch(eb_scratch, ivec2(b * TD_CW + cx, cy), 0);
+        vec4 ev = texelFetch(eb_scratch, ivec2(b * TD_CW + cx, refSlot * TD_CH + cy), 0);
         if (int(round(ev.w)) == targetTag)
         {
             locRaw += ev.y;
@@ -4062,7 +4318,7 @@ for (int pass = 1; pass <= 3; ++pass)
             {
                 int cx = idx % TD_CW;
                 int cy = idx / TD_CW;
-                vec4 ev = texelFetch(eb_scratch, ivec2(b * TD_CW + cx, cy), 0);
+                vec4 ev = texelFetch(eb_scratch, ivec2(b * TD_CW + cx, refSlot * TD_CH + cy), 0);
                 if (int(round(ev.w)) == targetTag)
                 {
                     if (pass == 1)
@@ -4185,7 +4441,7 @@ if (tid == 0)
         : 0.0;
     if (outU <= TD_NUM_FLOOR && td_eb_pos_cnt > 0.5)
         outU = td_eb_pos_sum / td_eb_pos_cnt;
-    imageStore(eb_prior_out, ivec2(b, ac), vec4(max(0.0, outU), td_eb_tau_out, (p1Cnt > 0.5) ? 1.0 : 0.0, p1Cnt));
+    imageStore(eb_prior_out, ivec2(slotX, ac), vec4(max(0.0, outU), td_eb_tau_out, (p1Cnt > 0.5) ? 1.0 : 0.0, p1Cnt));
 }
 )GLSL";
 
@@ -4494,19 +4750,39 @@ bool hasOwnCM = false;
             float qMarginM = effBlurNoiseM * TD_GAIN_MID * cellStepScaleSq;
             float nEffOwnM = td_effective_samples_for_band(1, mT0.x);
             float curCleanHM = max(0.0, spatialDetailRms * spatialDetailRms - gTermHM);
+            bool asym2bInit = (u_enable_asym_blind_c > 0.5);
+            vec3 ownDh2b = vec3(0.0);
+            float qMarginHM = effBlurNoiseM * TD_GAIN_FINE * cellStepScaleSq;
+            if (asym2bInit)
+            {
+                vec4 hT0 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, cell.y), 0);
+                if (hT0.x > 0.5)
+                {
+                    vec4 hT1 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, TD_CH + cell.y), 0);
+                    vec4 hT2 = texelFetch(cell_stats, ivec2(2 * TD_CW + cell.x, 2 * TD_CH + cell.y), 0);
+                    float invNh = 1.0 / hT0.x;
+                    ownDh2b = vec3(
+                        max(0.0, hT1.x * invNh + hT0.y * hT0.y),
+                        max(0.0, hT1.w * invNh + hT0.z * hT0.z),
+                        max(0.0, hT2.y * invNh + hT0.w * hT0.w));
+                }
+            }
             if (K > 0 && !td_is_exact_copy(0) && texelFetch(motion_gate, ivec2(cell.x, cell.y), 0).y > 0.0)
             {
-                bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < curCleanHM);
+                bool hAtt0 = (max(0.0, refE_H.x - gTermHM) < curCleanHM) ||
+                             (asym2bInit && (((refE_H.x - spatialDetailRms * spatialDetailRms) - ownDh2b.x) <= qMarginHM));
                 refBlurrierM0 = hAtt0 && td_ref_spatially_blurrier(curMVm, refE_M.x, ownDm.x, gTermM, qMarginM, nEffOwnM);
             }
             if (K > 1 && !td_is_exact_copy(1) && texelFetch(motion_gate, ivec2(TD_CW + cell.x, cell.y), 0).y > 0.0)
             {
-                bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < curCleanHM);
+                bool hAtt1 = (max(0.0, refE_H.y - gTermHM) < curCleanHM) ||
+                             (asym2bInit && (((refE_H.y - spatialDetailRms * spatialDetailRms) - ownDh2b.y) <= qMarginHM));
                 refBlurrierM1 = hAtt1 && td_ref_spatially_blurrier(curMVm, refE_M.y, ownDm.y, gTermM, qMarginM, nEffOwnM);
             }
             if (K > 2 && !td_is_exact_copy(2) && texelFetch(motion_gate, ivec2(2 * TD_CW + cell.x, cell.y), 0).y > 0.0)
             {
-                bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < curCleanHM);
+                bool hAtt2 = (max(0.0, refE_H.z - gTermHM) < curCleanHM) ||
+                             (asym2bInit && (((refE_H.z - spatialDetailRms * spatialDetailRms) - ownDh2b.z) <= qMarginHM));
                 refBlurrierM2 = hAtt2 && td_ref_spatially_blurrier(curMVm, refE_M.z, ownDm.z, gTermM, qMarginM, nEffOwnM);
             }
         }
@@ -4752,6 +5028,23 @@ for (int b = 0; b < 3; ++b)
             ? mix(max(0.0, ebInfo0.y), max(0.0, ebInfo1.y), regTexDensity)
             : max(0.0, ebInfo.y);
         bool ebValid = (ebInfo.z > 0.5);
+        bool asymBlindC = (u_enable_asym_blind_c > 0.5);
+        bool anyEbValid = ebValid;
+        float voterEbPriorU = ebValid ? max(0.0, ebInfo.x) : 0.0;
+        if (asymBlindC)
+        {
+            anyEbValid = false;
+            voterEbPriorU = 0.0;
+            for (int rk = 0; rk < K; ++rk)
+            {
+                vec4 ebR = texelFetch(eb_prior, ivec2(rk * 3 + b, cellAc), 0);
+                if (ebR.z > 0.5)
+                {
+                    anyEbValid = true;
+                    voterEbPriorU = max(voterEbPriorU, max(0.0, ebR.x));
+                }
+            }
+        }
         bool useA2ePrior = (u_use_a2e_prior > 0.5) && ebValid;
         float nEff = td_effective_samples_for_band(b, nPool);
 
@@ -4786,7 +5079,7 @@ for (int b = 0; b < 3; ++b)
                     }
                     if (localPeakCnt > 0)
                     {
-                        float priorL = ebValid ? max(0.0, ebInfo.x)
+                        float priorL = anyEbValid ? voterEbPriorU
                             : ((u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * TD_GAIN_LOW) : 0.0);
                         float sigmaL = sqrt(max(TD_BASE_QUANT_VAR * TD_GAIN_LOW, priorL));
                         float rmsCarryL = sqrt(max(0.0, C[ancRefIdx][ancRefIdx]));
@@ -4835,6 +5128,9 @@ for (int b = 0; b < 3; ++b)
 
         float cVec[3];
         cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
+        bool blurBand0 = refBlurrierM0;
+        bool blurBand1 = refBlurrierM1;
+        bool blurBand2 = refBlurrierM2;
         for (int k = 0; k < K; ++k)
         {
             if ((cellActMask & (1 << k)) == 0)
@@ -4868,7 +5164,28 @@ for (int b = 0; b < 3; ++b)
                 cleanCurEK = max(0.0, curBandEK - gTermK);
                 cleanRefEK = max(0.0, refBandEK - gTermK);
             }
-            if (useA2ePrior)
+            // Per-reference EB prior when u_enable_asym_blind_c > 0.5 (9x2 layout: x = k*3 + b, y = ac).
+            float ebPriorUK = ebPriorU;
+            float ebTauSqK = ebTauSq;
+            bool ebValidK = ebValid;
+            if (asymBlindC)
+            {
+                vec4 ebK0 = texelFetch(eb_prior, ivec2(k * 3 + b, 0), 0);
+                vec4 ebK1 = texelFetch(eb_prior, ivec2(k * 3 + b, 1), 0);
+                vec4 ebK = (cellAc == 1) ? ebK1 : ebK0;
+                ebPriorUK = enableRegionTailoring
+                    ? mix(max(0.0, ebK0.x), max(0.0, ebK1.x), regTexDensity)
+                    : max(0.0, ebK.x);
+                ebTauSqK = enableRegionTailoring
+                    ? mix(max(0.0, ebK0.y), max(0.0, ebK1.y), regTexDensity)
+                    : max(0.0, ebK.y);
+                ebValidK = (ebK.z > 0.5);
+            }
+            bool useA2ePriorK = (u_use_a2e_prior > 0.5) && ebValidK;
+)GLSL";
+
+	static const char* const kPass2MergeAndSolvePart2aTail = R"GLSL(
+            if (useA2ePriorK)
             {
                 if (exactCopy)
                 {
@@ -4876,7 +5193,7 @@ for (int b = 0; b < 3; ++b)
                 }
                 else
                 {
-                    float upperEnv = (partner >= 0) ? (ebPriorU + 3.0 * sqrt(ebTauSq)) : ebPriorU;
+                    float upperEnv = (partner >= 0) ? (ebPriorUK + 3.0 * sqrt(ebTauSqK)) : ebPriorUK;
                     rawA2 = upperEnv * cellStepScaleSq;
                 }
             }
@@ -4906,6 +5223,19 @@ for (int b = 0; b < 3; ++b)
             float cA2 = min(rawA2, C[k][k]);
             float cA1 = cA2;
             float betaBiPred = 0.0;
+            if (b == 2 && !blurrierK && asymBlindC && !exactCopy && estMode != 1)
+            {
+                float refBandEK = (k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z);
+                float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                float nEffOwnK = td_effective_samples_for_band(2, hasOwnStats ? ownN : nPool);
+                blurrierK = td_ref_spatially_blurrier(curHVar, refBandEK, ownCkkK, gTermK, qMarginK, nEffOwnK);
+            }
+            if (!exactCopy && blurrierK)
+            {
+                if (k == 0) blurBand0 = true;
+                else if (k == 1) blurBand1 = true;
+                else blurBand2 = true;
+            }
             if (partner >= 0)
             {
                 float subBias = useSubpixelH
@@ -4959,42 +5289,90 @@ for (int b = 0; b < 3; ++b)
                     cRaw = mix(cRawBase, cBiPred, betaBiPred);
                     upperCap = mix(upperCap, cSelfCap, betaBiPred);
                 }
+                float cAsymK = 0.0;
+                if (asymBlindC && b >= 1 && !blurrierK && !exactCopy)
+                {
+                    float curBandEK = (b == 1) ? curMVar : curHVar;
+                    float refBandEK = (b == 1)
+                        ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                        : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                    float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                    float nEffOwnK = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
+                    cAsymK = td_asymmetric_parseval_deficit_c(curBandEK, refBandEK, ownCkkK, C[k][k], gTermK, qMarginK, nEffOwnK);
+                    if (cAsymK > 0.0)
+                    {
+                        cRaw = max(cRaw, cAsymK);
+                        upperCap = max(upperCap, cAsymK);
+                    }
+                }
                 if (blurrierK)
                 {
                     cRaw = 0.0;
                     upperCap = 0.0;
                 }
-                if (enableEbShrink && !exactCopy && ebValid)
+                float cOwnClip = clamp(cRaw, 0.0, upperCap);
+                if (enableEbShrink && !exactCopy && ebValidK)
                 {
                     float seSq = td_sampling_var_cross_moment(C[k][k], C[partner][partner], C[k][partner], nEff);
-                    cA1 = td_eb_shrink_c(cRaw, seSq, ebPriorU, ebTauSq, upperCap);
+                    cA1 = td_eb_shrink_c(cRaw, seSq, ebPriorUK, ebTauSqK, upperCap);
                 }
                 else
                 {
-                    cA1 = clamp(cRaw, 0.0, upperCap);
+                    cA1 = cOwnClip;
+                }
+                if (!exactCopy && estMode != 1 && blurrierK)
+                {
+                    cA1 = 0.0;
+                    betaBiPred = 0.0;
+                    cOwnClip = 0.0;
+                }
+                if (asymBlindC)
+                {
+                    cVec[k] = exactCopy ? 0.0 : td_select_blind_c_own_bipred(estMode, cA1, cA2, cOwnClip, betaBiPred);
+                    if (b >= 1 && !exactCopy && !blurrierK && estMode != 1 && cAsymK > cVec[k])
+                        cVec[k] = cAsymK;
+                }
+                else
+                {
+                    cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
                 }
             }
-            else if (estMode != 1)
+            else
             {
-                cellSingleRefA2 = true;
-            }
-            if (!exactCopy && estMode != 1 && blurrierK)
-            {
-                cA1 = 0.0;
-                betaBiPred = 0.0;
-            }
-            cVec[k] = exactCopy ? 0.0 : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
-            if (!exactCopy && partner < 0 && estMode != 1)
-            {
-                for (int j = 0; j < K; ++j)
+                if (estMode != 1)
+                    cellSingleRefA2 = true;
+                if (!exactCopy && estMode != 1 && blurrierK)
                 {
-                    if (j == k || td_is_exact_copy(j) || (cellActMask & (1 << j)) == 0) continue;
-                    if (td_refs_collinear(C[k][k], C[j][j], C[k][j], bGain)) continue;
-                    float capBias = useSubpixelH
-                        ? td_subpixel_h_atten_bias(refMv[k], refMv[j], curHVar, effRetGVar * bGain * psdScale)
-                        : 0.0;
-                    float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], effRetGVar, bGain, psdScale, capBias);
-                    cVec[k] = min(cVec[k], cCap);
+                    cA1 = 0.0;
+                    betaBiPred = 0.0;
+                }
+                cVec[k] = exactCopy ? 0.0 : (asymBlindC
+                    ? td_select_blind_c_own_bipred(estMode, cA1, cA2, cA1, betaBiPred)
+                    : td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred));
+                if (!exactCopy && estMode != 1)
+                {
+                    for (int j = 0; j < K; ++j)
+                    {
+                        if (j == k || td_is_exact_copy(j) || (cellActMask & (1 << j)) == 0) continue;
+                        if (td_refs_collinear(C[k][k], C[j][j], C[k][j], bGain)) continue;
+                        float capBias = useSubpixelH
+                            ? td_subpixel_h_atten_bias(refMv[k], refMv[j], curHVar, effRetGVar * bGain * psdScale)
+                            : 0.0;
+                        float cCap = td_est_c_a1(C[k][j], C[k][k], C[j][j], effRetGVar, bGain, psdScale, capBias);
+                        cVec[k] = min(cVec[k], cCap);
+                    }
+                    if (asymBlindC && b >= 1 && !blurrierK)
+                    {
+                        float curBandEK = (b == 1) ? curMVar : curHVar;
+                        float refBandEK = (b == 1)
+                            ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                            : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                        float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                        float nEffOwnK = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
+                        float cAsymS = td_asymmetric_parseval_deficit_c(curBandEK, refBandEK, ownCkkK, C[k][k], gTermK, qMarginK, nEffOwnK);
+                        if (cAsymS > cVec[k])
+                            cVec[k] = cAsymS;
+                    }
                 }
             }
         }
@@ -5004,28 +5382,34 @@ for (int b = 0; b < 3; ++b)
 
 	extern const char* const kPass2MergeAndSolvePart2b = R"GLSL(
         float blockOwnU = (u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * bGain) : 0.0;
-        if (u_use_empirical_u > 0.5 && ebValid)
+        if (u_use_empirical_u > 0.5 && anyEbValid)
         {
             float sumC = 0.0;
+            float maxC = 0.0;
             float nC = 0.0;
             for (int k = 0; k < K; ++k)
             {
                 if ((cellActMask & (1 << k)) != 0 && !td_is_exact_copy(k))
                 {
-                    sumC += max(0.0, cVec[k]);
+                    float ck = max(0.0, cVec[k]);
+                    sumC += ck;
+                    maxC = max(maxC, ck);
                     nC += 1.0;
                 }
             }
-            blockOwnU = (nC > 0.5) ? (sumC / nC) : 0.0;
+            blockOwnU = (nC > 0.5) ? (asymBlindC ? maxC : (sumC / nC)) : 0.0;
         }
         bandU[b] = blockOwnU;
 
-        // Compact active subproblem so barred/occluded references NEVER distort C^-1 or steal simplex budget.
+        // Compact active subproblem so barred/occluded/blurrier references NEVER distort C^-1 or steal simplex budget.
         int subK = 0;
         int subMap[3];
         subMap[0] = 0; subMap[1] = 0; subMap[2] = 0;
         for (int k = 0; k < K; ++k)
         {
+            bool blurKComp = (k == 0) ? blurBand0 : ((k == 1) ? blurBand1 : blurBand2);
+            if (asymBlindC && b >= 1 && blurKComp && !td_is_exact_copy(k) && estMode != 1)
+                continue;
             if ((cellActMask & (1 << k)) != 0)
             {
                 subMap[subK] = k;
@@ -5278,7 +5662,7 @@ imageStore(cell_diag_flags, cell, vec4(
 	const std::string& CachedPass2MergeAndSolveBody()
 	{
 		static const std::string cached =
-			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2aTail + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
 		return cached;
 	}
 
@@ -5537,6 +5921,11 @@ if (tid == 0)
         float sc = (u_cell_prior_has_step_scale > 0.5 && !td_is_bad(pt.z) && pt.z > 0.0)
             ? clamp(pt.z, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX) : 1.0;
         float coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) * TD_GAIN_LOW;
+        if (u_enable_asym_blind_c > 0.5)
+        {
+            float nEffOwnL = max(1.0, totN / 39.269908169872416);
+            coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) / nEffOwnL;
+        }
         float coarseLimit = u_kappa * sqrt(max(0.0, coarseVar));
         if (abs(td_anc_mu[3] - td_anc_mu[2]) > coarseLimit)
             ok = false;
@@ -7585,7 +7974,12 @@ if (tid == 0)
     vec4 sgF = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0);
     vec4 sgDf = texelFetch(cell_diag_flags, ivec2(wgCx, wgCy), 0);
     bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
-    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf) ? 1.0 : 0.0;
+#if TD_FOCUS_MAP_BOKEH_GATE
+    bool sgBokehSkip = ((int(round(sgF.x)) & 64) != 0);
+#else
+    bool sgBokehSkip = false;
+#endif
+    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip) ? 1.0 : 0.0;
 }
 memoryBarrierShared();
 barrier();
@@ -7620,7 +8014,12 @@ int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
 vec4 sgF = texelFetch(cell_focus, ivec2(cx, cy), 0);
 vec4 sgDf = texelFetch(cell_diag_flags, ivec2(cx, cy), 0);
 bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
-if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf)
+#if TD_FOCUS_MAP_BOKEH_GATE
+bool sgBokehSkip = ((int(round(sgF.x)) & 64) != 0);
+#else
+bool sgBokehSkip = false;
+#endif
+if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip)
 {
     imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
     return;
@@ -8436,11 +8835,15 @@ if (tid == 0)
 	// monotonic (nowSec >= e.y && nowSec - e.y <= horizonSec) pruning, and frozen-history retention across long fades!
 	extern const char* const kPass2EbHistoryUpdate = R"GLSL(
 int tid = int(gl_LocalInvocationID.x);
-if (tid >= 6)
+int maxSlots = int(round(u_eb_hist_slots));
+if (tid >= maxSlots)
     return;
-int b = tid % 3;
-int ac = tid / 3;
-int row = ac * 3 + b;
+int refSlot = tid / 6;
+int sub = tid % 6;
+int b = sub % 3;
+int ac = sub / 3;
+int row = tid;
+int slotX = refSlot * 3 + b;
 bool resetCut = (u_reset_cut > 0.5);
 bool freezeHist = (u_freeze_hist > 0.5);
 float nowSec = u_elapsed_sec;
@@ -8448,8 +8851,8 @@ float horizonSec = u_horizon_sec;
 int curRole = int(round(u_frame_role));
 int writeSlot = int(round(u_write_slot)) & 31;
 
-vec4 raw0 = texelFetch(eb_prior_in, ivec2(b, 0), 0);
-vec4 raw1 = texelFetch(eb_prior_in, ivec2(b, 1), 0);
+vec4 raw0 = texelFetch(eb_prior_in, ivec2(slotX, 0), 0);
+vec4 raw1 = texelFetch(eb_prior_in, ivec2(slotX, 1), 0);
 vec4 rawSelf = (ac == 0) ? raw0 : raw1;
 vec4 rawOther = (ac == 0) ? raw1 : raw0;
 bool rawSelfValid = (rawSelf.z > 0.5) && !td_is_bad(rawSelf.x) && (rawSelf.x >= 0.0) && (rawSelf.w > 0.5);
@@ -8574,7 +8977,7 @@ else
 for (int i = 0; i < 32; ++i)
     imageStore(eb_hist_out, ivec2(i, row), ringEntries[i]);
 
-imageStore(eb_prior_out, ivec2(b, ac), vec4(max(0.0, outU), max(0.0, outTau), outValid, rawSelf.w));
+imageStore(eb_prior_out, ivec2(slotX, ac), vec4(max(0.0, outU), max(0.0, outTau), outValid, rawSelf.w));
 )GLSL";
 
 	// ---- PASS 1-WARP-BANDS (Pillar-2 Speedup #3 / BLOCKER-1): TRUE Pre-Warp 3-Frame Band Ring Warp ----
@@ -8961,6 +9364,11 @@ if (tid == 0)
             float sc = (u_cell_prior_has_step_scale > 0.5 && !td_is_bad(pt.z) && pt.z > 0.0)
                 ? clamp(pt.z, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX) : 1.0;
             float coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) * TD_GAIN_LOW;
+            if (u_enable_asym_blind_c > 0.5)
+            {
+                float nEffOwnL = max(1.0, totN / 39.269908169872416);
+                coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) / nEffOwnL;
+            }
             float coarseLimit = u_kappa * sqrt(max(0.0, coarseVar));
             if (abs(td_anc_mu[3] - td_anc_mu[2]) > coarseLimit)
                 ok = false;

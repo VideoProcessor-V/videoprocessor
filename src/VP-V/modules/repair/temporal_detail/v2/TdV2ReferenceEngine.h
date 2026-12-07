@@ -213,7 +213,8 @@ namespace TdV2
 		int frameSpan = 1,
 		const std::vector<uint8_t>* fastObjectMask = nullptr,
 		bool enableTrajectoryDilation = true,
-		int cellPx = kCanonicalBlockPx);
+		int cellPx = kCanonicalBlockPx,
+		bool enableEvidenceMotionGate = false);
 
 	// ---- Frequency-Split Focus Guard (Owner Focus Rule, plan s1.4 L135-L143) ----
 	struct FocusCellInfo
@@ -387,6 +388,10 @@ namespace TdV2
 		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> lumaCellDiagC;
 		RefRole lumaRefRoles[kMaxBlendRefs] = {};
 		int lumaActiveRefCount = 0;
+		// Milestone 2B: Exported per-cell Luma focus map (populated when cfg_.enableFocusMapBokehGate == true)
+		// so TdV2ChromaEngine can reuse Luma's rack-focus flags and bokeh H-band gate directly without duplicate focus work.
+		std::vector<uint8_t> lumaFocusChangeCells;
+		std::vector<double> lumaBokehFocusConf;
 
 		// Pass 3A adaptive-K & budget-protection telemetry (always visible, zero silent reductions).
 		double activeTileFraction = 1.0;
@@ -586,6 +591,7 @@ namespace TdV2
 		uint64_t lastSeq_ = 0;
 		double elapsedSec_ = 0.0;
 		A2ePriorHistory a2eHistory_;
+		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryPerRef_;
 		CoverageAdaptiveKState coverageAdaptiveState_;
 		std::array<SameRoleStatsSlot, 3> sameRoleStats_;
 	};

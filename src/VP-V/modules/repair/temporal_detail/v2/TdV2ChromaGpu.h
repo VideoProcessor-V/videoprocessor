@@ -76,6 +76,10 @@ namespace Gpu
 		extern const char* const kPassChromaCoarseH;
 		extern const char* const kPassChromaCoarseV;
 
+		// ---- PASS C1-FOCUS (Milestone 2B): Standalone Chroma Focus & Bokeh Map (skipped when Luma's focus map is reused!) ----
+		extern const char* const kPassChromaFocusEvalHeader;
+		extern const char* const kPassChromaFocusEval;
+
 		// ---- PASS C2A: Coalesced 8x8 (64-thread) Parallel 6-Slice Chan-Pebay Reduction for Cb & Cr Simultaneously ----
 		extern const char* const kPassChromaCellStatsHeader;
 		extern const char* const kPassChromaCellStatsPart1;
@@ -243,6 +247,13 @@ namespace Gpu
 		pl_tex lumaCellWeightsTex = nullptr;
 		pl_tex lumaCellDiagCTex = nullptr;
 		pl_tex lumaMotionGateTex = nullptr;
+		// Milestone 2B: Optional Luma-exported focus map (cw x ch RGBA32F: .x=focusChange, .y=bokehFocusConf,
+		// .z=isDefocused, .w=nonFinite) — skips private td_v2_c1_focus_eval pass + c2a auto-focus completely!
+		pl_tex lumaFocusMapTex = nullptr;
+		// Optional CPU fallback spans when lumaFocusMapTex is null:
+		const std::vector<double>* p11FocusConfidence = nullptr;
+		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<double>* lumaBokehFocusConf = nullptr;
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;
 		QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
@@ -286,6 +297,7 @@ namespace Gpu
 		bool usedNorm16ChromaMH = false;         // HIGH-4: true when native RGBA16 UNORM Chroma MH bands were used (private scratch; ScratchArena stays RGBA32F until VpSkeleton::TexFormat::RGBA16 is added post-union merge)
 		bool usedLeanLumaReuse = false;          // Pass 3A: true when lean chromaReuseLumaWeights skipped C2A/C2EB/C2B
 		bool reusedLumaMotionGate = false;       // Pass 3A: true when Luma's motionGate skipped c1_motion_gate
+		bool reusedLumaFocusMap = false;         // Milestone 2B: true when Luma's focus map skipped private td_v2_c1_focus_eval pass
 		bool anchorReset = false;                // s3.5: hard cut / resync flushed GPU chroma anchor bank
 		bool flashAbstained = false;             // s3.5: P4 flash abstained (K=0, anchor preserved)
 		bool resyncReset = false;                // s3.5: cold-start resync flush (no frame-0 seed)
@@ -336,6 +348,7 @@ namespace Gpu
 		bool usedNorm16ChromaMH = false;         // HIGH-4: true when native RGBA16 UNORM Chroma MH bands were used (private scratch; ScratchArena stays RGBA32F until VpSkeleton::TexFormat::RGBA16 is added post-union merge)
 		bool usedLeanLumaReuse = false;          // Pass 3A: true when lean chromaReuseLumaWeights skipped C2A/C2EB/C2B
 		bool reusedLumaMotionGate = false;       // Pass 3A: true when Luma's motionGate skipped c1_motion_gate
+		bool reusedLumaFocusMap = false;         // Milestone 2B: true when Luma's focus map skipped private td_v2_c1_focus_eval pass
 		bool anchorReset = false;                // s3.5: hard cut / resync flushed GPU chroma anchor bank
 		bool flashAbstained = false;             // s3.5: P4 flash abstained (K=0, anchor preserved)
 		bool resyncReset = false;                // s3.5: cold-start resync flush (no frame-0 seed)
@@ -585,6 +598,9 @@ namespace Gpu
 		pl_tex chProjIrTex_ = nullptr;
 		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex inLumaCellWeightsTex_ = nullptr;
+		pl_tex chFocusMapTex_ = nullptr;
+		pl_tex inLumaFocusMapTex_ = nullptr;
+		pl_tex inP11FocusTex_ = nullptr;
 		// Reusable per-pass readonly parameter SSBO pool for compute passes exceeding D3D11's 14-slot CBV limit.
 		VpvGpu::ParamSsboPool paramSsboPool_;
 
@@ -649,6 +665,8 @@ namespace Gpu
 			bool bilinearWarp = false;
 			bool enableAqStepScaling = false;
 			bool enableActiveCornerHuberRenorm = false;
+			bool enableFocusMapBokehGate = false;
+			bool useChromaFocusMap = false;
 
 			bool operator==(const ChromaCoreHeaderKey& o) const
 			{
@@ -661,7 +679,9 @@ namespace Gpu
 				       norm16ChromaMH == o.norm16ChromaMH && phaseAEarlyOut == o.phaseAEarlyOut &&
 				       checkerboardStats == o.checkerboardStats && bilinearWarp == o.bilinearWarp &&
 				       enableAqStepScaling == o.enableAqStepScaling &&
-				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm;
+				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
+				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
+				       useChromaFocusMap == o.useChromaFocusMap;
 			}
 		};
 		struct ChromaCoreHeaderCache
@@ -685,6 +705,7 @@ namespace Gpu
 			std::string cFineDownHdr;
 			std::string cHalfL2DHdr;
 			std::string cWarpHdr;
+			std::string cFocusHdr;
 			std::string c2aHdr;
 			std::string c2ebPrepHdr;
 			std::string c2ebRedHdr;
@@ -713,6 +734,8 @@ namespace Gpu
 
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
+		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCbPerRef_;
+		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCrPerRef_;
 
 		std::string lastError_;
 		uint64_t failures_ = 0;
