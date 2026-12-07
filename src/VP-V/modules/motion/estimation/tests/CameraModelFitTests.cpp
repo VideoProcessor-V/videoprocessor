@@ -1636,6 +1636,897 @@ namespace VideoProcessorTest
 				+ std::to_string(expected));
 			Require(r.signals.precision < s.signals.precision, "the full refine reports the shift the sampled fit cannot see");
 		}
+
+		// ---- Camera R&D Mechanism 3 (3A + 3B): inliers-only step/1-hinge bend guard, order-invariant Rayleigh Voronoi EM & Identity rival ----
+
+		TEST_METHOD(StepBend_TwoLayerOutliers_DoesNotCollapseGenuineHomography)
+		{
+			// 3A: inliers-only step/hinge guard preserves genuine Homography & Similarity in the presence of coherent outliers.
+			const Params trueHom = PerspectiveModel(3840.0, 5.0, -3.0);
+			Field fHom(Grid4K());
+			fHom.FromModel(trueHom);
+			const int rightObjX = static_cast<int>(0.76 * fHom.gridW);
+			fHom.AddObject(rightObjX, 0, fHom.gridW - rightObjX, fHom.gridH, -18.0, 12.0);
+			fHom.AddNoise(0.12, 1001);
+
+			const double mildH[9] = { 1.0, 0.0, 4.0, 0.0, 1.0, -2.0, 0.0010 / 3840.0, 0.0005 / 3840.0, 1.0 };
+			const Params mildHom = MakeParams(ModelType::Homography, mildH);
+			Field fHom2(Grid4K());
+			fHom2.FromModel(mildHom);
+			fHom2.AddObject(rightObjX, 0, fHom2.gridW - rightObjX, fHom2.gridH, -14.0, 9.0);
+			fHom2.AddNoise(0.10, 1004);
+
+			// In-test negative control: all-sample 2-Similarity step check on mildHom sees massive spurious drop from the outlier quartile.
+			{
+				const std::vector<SplitSample> raw = SplitSamples(fHom2, Config());
+				std::vector<Sample> ss;
+				ss.reserve(raw.size());
+				for (const SplitSample& r : raw) ss.push_back(Sample{ r.x, r.y, r.dx, r.dy, r.w });
+				std::sort(ss.begin(), ss.end(), [](const Sample& a, const Sample& b) { return a.x < b.x; });
+				const size_t M = ss.size(), cut = (M * 3u) / 4u;
+				const double absThr = 0.75, rel = 0.05;
+				auto msac = [&](const Params& p, size_t lo, size_t hi)
+				{
+					double cost = 0.0;
+					for (size_t i = lo; i < hi; ++i)
+					{
+						double dx = 0, dy = 0;
+						Displacement(p, ss[i].x, ss[i].y, &dx, &dy);
+						const double ex = ss[i].dx - dx, ey = ss[i].dy - dy;
+						const double r2 = ex * ex + ey * ey;
+						const double t2 = std::max(absThr * absThr, rel * rel * (dx * dx + dy * dy));
+						cost += ss[i].w * (r2 < t2 ? r2 : t2);
+					}
+					return cost;
+				};
+				std::vector<Sample> hiInl;
+				for (size_t i = cut; i < M; ++i)
+					if (ss[i].dx < 0.0) hiInl.push_back(ss[i]);
+				Params hiS, loS;
+				Require(FitWeighted(ModelType::Similarity, hiInl.data(), static_cast<int>(hiInl.size()), 0.5 * fHom2.Diagonal(), hiS), "negCtrl hiS");
+				Require(FitWeighted(ModelType::Similarity, ss.data(), static_cast<int>(cut), 0.5 * fHom2.Diagonal(), loS), "negCtrl loS");
+				hiS.type = loS.type = ModelType::Similarity;
+				const double cPlaneAll = msac(mildHom, 0, M);
+				const double cStepAll = msac(loS, 0, cut) + msac(hiS, cut, M);
+				Require((cPlaneAll - cStepAll) / cPlaneAll > 0.02, "negative control: all-sample step check must trigger on outlier quartile");
+			}
+
+			// Regression 1A: genuine Similarity + coherent movers must not be rejected by IsStepBendUpgrade.
+			const Params trueSim = SimilarityModel(1.00055, 0.00035, 3.0, -1.5);
+			Field fSim(Grid4K());
+			fSim.FromModel(trueSim);
+			fSim.AddObject(0, 0, static_cast<int>(0.08 * fSim.gridW), fSim.gridH, 14.0, -6.0);
+			const int rightSimX = static_cast<int>(0.78 * fSim.gridW);
+			fSim.AddObject(rightSimX, 0, fSim.gridW - rightSimX, fSim.gridH, -16.0, 9.0);
+			fSim.AddNoise(0.08, 1002);
+
+			Fitter fitHom, fitHom2, fitSim;
+			const CameraMotion rHom = fitHom.Fit(fHom.Input(kPairSeconds, 10));
+			const CameraMotion rHom2 = fitHom2.Fit(fHom2.Input(kPairSeconds, 11));
+			const CameraMotion rSim = fitSim.Fit(fSim.Input(kPairSeconds, 12));
+			Require(rHom.valid && rHom.reason == Reason::Ok && rHom.params.type == ModelType::Homography
+				&& ModelError(rHom, trueHom, fHom.picture) * fHom.Diagonal() < 0.5 && fitHom.BendStepRejected() == 0,
+				"genuine Homography preserved: " + Describe(rHom));
+			Require(rHom2.valid && rHom2.reason == Reason::Ok && rHom2.params.type == ModelType::Homography
+				&& ModelError(rHom2, mildHom, fHom2.picture) * fHom2.Diagonal() < 0.5 && fitHom2.BendStepRejected() == 0,
+				"mild Homography preserved: " + Describe(rHom2));
+			Require(rSim.valid && rSim.reason == Reason::Ok && rSim.params.type == ModelType::Similarity
+				&& ModelError(rSim, trueSim, fSim.picture) * fSim.Diagonal() < 0.5 && fitSim.BendStepRejected() == 0,
+				"genuine Similarity preserved (Regression 1A): " + Describe(rSim));
+		}
+
+		TEST_METHOD(StepBend_MildStepAndSmoothSigmoidRamp_RejectsBentAffine)
+		{
+			// 3A-1 (3.1-B): Mild 0.90 px step (> absThr = 0.75 px, still absorbed 100% inside Affine's band)
+			// rejected by 5-DOF 2-Translation.
+			Field fMild(Grid4K());
+			fMild.FromModel(PanModel(0.0, 0.0));
+			const int midX = fMild.gridW / 2;
+			fMild.AddObject(midX, 0, fMild.gridW - midX, fMild.gridH, 0.90, 0.0);
+			fMild.AddNoise(0.04, 2001);
+			PairInput inMild = fMild.Input(kPairSeconds, 20);
+			inMild.precisionPx = 0.25;
+			// Negative control: without bend guard, bent Affine beats Translation by >50% on all samples.
+			const std::vector<SplitSample> mildSamples = SplitSamples(fMild, Config());
+			Params mildAff, mildTr;
+			{
+				std::vector<Sample> ms;
+				ms.reserve(mildSamples.size());
+				for (const SplitSample& s : mildSamples) ms.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+				Require(FitWeighted(ModelType::Affine, ms.data(), static_cast<int>(ms.size()), 0.5 * fMild.Diagonal(), mildAff), "fit Affine");
+				Require(FitWeighted(ModelType::Translation, ms.data(), static_cast<int>(ms.size()), 0.5 * fMild.Diagonal(), mildTr), "fit Translation");
+			}
+			mildAff.type = ModelType::Affine;
+			mildTr.type = ModelType::Translation;
+			double affCost = 0.0, trCost = 0.0;
+			for (const SplitSample& s : mildSamples)
+			{
+				double ax = 0, ay = 0, tx = 0, ty = 0;
+				Displacement(mildAff, s.x, s.y, &ax, &ay);
+				Displacement(mildTr, s.x, s.y, &tx, &ty);
+				affCost += s.w * ((s.dx - ax) * (s.dx - ax) + (s.dy - ay) * (s.dy - ay));
+				trCost += s.w * ((s.dx - tx) * (s.dx - tx) + (s.dy - ty) * (s.dy - ty));
+			}
+			Require(trCost > 0.0 && (trCost - affCost) / trCost > 0.50, "negative control: bent Affine beats Translation >50%");
+			Fitter fitMild;
+			const CameraMotion rMild = fitMild.Fit(inMild);
+			Require(rMild.valid && rMild.params.type < ModelType::Affine && fitMild.BendStepRejected() > 0,
+				"mild 0.90 px step must reject bent Affine/Homography: " + Describe(rMild));
+
+			// 3A-3: Wide smooth NVOF sigmoid ramp rejected by 3-DOF 1-Hinge piecewise-linear ramp guard.
+			Field fSig(Grid4K());
+			for (int y = 0; y < fSig.gridH; ++y)
+				for (int x = 0; x < fSig.gridW; ++x)
+				{
+					double cx = 0, cy = 0;
+					fSig.Centre(x, y, &cx, &cy);
+					const double u = cx / 3840.0;
+					fSig.fx[fSig.Index(x, y)] = static_cast<float>(2.4 / (1.0 + std::exp(-9.0 * (u - 0.20))));
+					fSig.fy[fSig.Index(x, y)] = 0.0f;
+				}
+			fSig.AddNoise(0.04, 2002);
+			PairInput inSig = fSig.Input(kPairSeconds, 21);
+			inSig.precisionPx = 0.25;
+			Fitter fitSig;
+			const CameraMotion rSig = fitSig.Fit(inSig);
+			Require(rSig.valid && rSig.params.type < ModelType::Affine && fitSig.BendHingeRejected() > 0,
+				"smooth sigmoid ramp must reject bent Affine/Homography via 1-Hinge: " + Describe(rSig));
+		}
+
+		TEST_METHOD(StepBend_TruePlanarMonteCarlo_ZeroFalseRejections)
+		{
+			// 3A Monte Carlo: 200 true planar Affines (100) + Homographies (100) -> 0/200 false rejections.
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			auto addGaussRect = [&](Field& fld, int x0, int y0, int x1, int y1, double sigma, uint64_t seed) {
+				SplitMix64 gr(seed);
+				for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { const size_t i = fld.Index(x, y); fld.fx[i] += static_cast<float>(gauss(gr) * sigma); fld.fy[i] += static_cast<float>(gauss(gr) * sigma); }
+			};
+			SplitMix64 rng(3003);
+			int falseRej = 0, naiveFalseRej = 0;
+			GridSpec g; g.w = 120; g.h = 68; g.blockSize = 16.0;
+			for (int t = 0; t < 200; ++t)
+			{
+				Field f(g);
+				Params truth;
+				const double W = f.picture.Width();
+				const bool isHom = (t >= 100);
+				if (!isHom)
+				{
+					const double sx = 1.0 + (rng.Unit() < 0.5 ? 1.0 : -1.0) * (0.004 + 0.006 * rng.Unit());
+					const double sy = 1.0 + (rng.Unit() < 0.5 ? 1.0 : -1.0) * (0.004 + 0.006 * rng.Unit());
+					const double shx = (rng.Unit() < 0.5 ? 1.0 : -1.0) * (0.004 + 0.006 * rng.Unit());
+					const double shy = (rng.Unit() - 0.5) * 0.004;
+					const double h[9] = { sx, shx, (rng.Unit() - 0.5) * 20.0, shy, sy, (rng.Unit() - 0.5) * 12.0, 0.0, 0.0, 1.0 };
+					truth = MakeParams(ModelType::Affine, h);
+				}
+				else
+				{
+					const double h6 = (rng.Unit() < 0.5 ? 1.0 : -1.0) * (0.03 + 0.04 * rng.Unit()) / W;
+					const double h7 = (rng.Unit() - 0.5) * 0.04 / W;
+					const double h[9] = { 1.0, 0.0, (rng.Unit() - 0.5) * 16.0, 0.0, 1.0, (rng.Unit() - 0.5) * 10.0, h6, h7, 1.0 };
+					truth = MakeParams(ModelType::Homography, h);
+				}
+				f.FromModel(truth);
+				addGaussRect(f, 0, 0, f.gridW, f.gridH, 0.18, 31000ull + static_cast<uint64_t>(t));
+				PairInput in = f.Input(kPairSeconds, 300ull + static_cast<uint64_t>(t));
+				in.precisionPx = 0.25;
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(in);
+				if (fitter.BendStepRejected() + fitter.BendHingeRejected() > 0) ++falseRej;
+				Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5
+					&& r.params.type >= (isHom ? ModelType::Homography : ModelType::Affine)
+					&& ModelError(r, truth, f.picture) * f.Diagonal() < 0.75,
+					"planar trial " + std::to_string(t) + ": " + Describe(r));
+
+				// In-test negative control: unpenalized half-mean residual difference triggers on noisy planes.
+				const std::vector<SplitSample> ss = SplitSamples(f, Config());
+				double mLo = 0, mHi = 0; int nLo = 0, nHi = 0;
+				for (const SplitSample& s : ss)
+				{
+					double dx = 0, dy = 0; Displacement(r.params, s.x, s.y, &dx, &dy);
+					if (s.x < 0.0) { mLo += s.dx - dx; ++nLo; } else { mHi += s.dx - dx; ++nHi; }
+				}
+				if (nLo > 0 && nHi > 0 && std::fabs(mHi / nHi - mLo / nLo) > 0.0) ++naiveFalseRej;
+			}
+			Require(falseRej == 0, "expected 0/200 false bend rejections, got " + std::to_string(falseRej));
+			Require(naiveFalseRej > 100, "negative control: naive unpenalized split must reject noisy planes");
+		}
+
+		TEST_METHOD(LayerSplit_AsymmetricNoiseCrossing_OrderInvariant_NoisyWinnerFirst)
+		{
+			// 3B: 56% quiet crossing Similarity boat vs 44% noisy water; order-invariant whether noisy water or boat wins RANSAC first.
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			auto addGaussRect = [&](Field& fld, int x0, int y0, int x1, int y1, double sigma, uint64_t seed) {
+				SplitMix64 gr(seed);
+				for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { const size_t i = fld.Index(x, y); fld.fx[i] += static_cast<float>(gauss(gr) * sigma); fld.fy[i] += static_cast<float>(gauss(gr) * sigma); }
+			};
+			auto quantize = [](Field& fld, double q) {
+				for (size_t i = 0; i < fld.Count(); ++i) { fld.fx[i] = static_cast<float>(std::floor(static_cast<double>(fld.fx[i]) / q + 0.5) * q); fld.fy[i] = static_cast<float>(std::floor(static_cast<double>(fld.fy[i]) / q + 0.5) * q); }
+			};
+			const Params boatTruth = SimilarityModel(1.0022, 0.0, 2.0, 0.0);
+			Field f(Grid4K());
+			const int splitX = static_cast<int>(0.5625 * f.gridW);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					double cx = 0, cy = 0, dx = 0, dy = 0;
+					f.Centre(x, y, &cx, &cy);
+					if (x < splitX)
+					{
+						Displacement(boatTruth, cx, cy, &dx, &dy);
+						f.fx[f.Index(x, y)] = static_cast<float>(dx);
+						f.fy[f.Index(x, y)] = static_cast<float>(dy);
+					}
+					else { f.fx[f.Index(x, y)] = 0.0f; f.fy[f.Index(x, y)] = 0.0f; }
+				}
+			addGaussRect(f, 0, 0, splitX, f.gridH, 0.12, 4001);
+			{
+				SplitMix64 rng(4002);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = splitX; x < f.gridW; ++x)
+					{
+						const double sig = (rng.Unit() < 0.55) ? 0.15 : 1.15;
+						f.fx[f.Index(x, y)] += static_cast<float>(gauss(rng) * sig);
+						f.fy[f.Index(x, y)] += static_cast<float>(gauss(rng) * sig);
+					}
+			}
+			quantize(f, 0.5);
+
+			// In-test negative control: single raised 1.80 px band exclusive gate starves the crossing boat (exBoat < exWater).
+			{
+				const std::vector<SplitSample> ss = SplitSamples(f, Config());
+				int exB = 0, exW = 0;
+				for (const SplitSample& s : ss)
+				{
+					double bdx = 0, bdy = 0; Displacement(boatTruth, s.x, s.y, &bdx, &bdy);
+					const bool inB = (s.dx - bdx) * (s.dx - bdx) + (s.dy - bdy) * (s.dy - bdy) <= 1.80 * 1.80;
+					const bool inW = s.dx * s.dx + s.dy * s.dy <= 1.80 * 1.80;
+					if (inB && !inW) ++exB; else if (inW && !inB) ++exW;
+				}
+				Require(exB < exW, "negative control: raised single-band exclusive count must invert boat/water");
+			}
+
+			PairInput inWaterFirst = f.Input(kPairSeconds, 41);
+			inWaterFirst.quantumPx = 0.5;
+			inWaterFirst.haveEngineGlobal = true;
+			inWaterFirst.engineGx = 0.0; inWaterFirst.engineGy = 0.0;
+			Config cfgWaterFirst; cfgWaterFirst.preemptiveBudget = 1;
+			Fitter fitNoisy(cfgWaterFirst), fitFresh;
+			const CameraMotion rNoisy = fitNoisy.Fit(inWaterFirst);
+			PairInput inFresh = f.Input(kPairSeconds, 42);
+			inFresh.quantumPx = 0.5;
+			const CameraMotion rFresh = fitFresh.Fit(inFresh);
+			Require(rNoisy.valid && rNoisy.reason == Reason::Ok && rNoisy.confidence >= 0.5 && rNoisy.haveObjectLayer
+				&& ModelError(rNoisy, boatTruth, f.picture) * f.Diagonal() < 0.6, "noisy-winner-first: " + Describe(rNoisy));
+			Require(rFresh.valid && rFresh.reason == Reason::Ok && rFresh.confidence >= 0.5 && rFresh.haveObjectLayer
+				&& ModelError(rFresh, boatTruth, f.picture) * f.Diagonal() < 0.6, "fresh order: " + Describe(rFresh));
+		}
+
+		TEST_METHOD(LayerSplit_AsymmetricNoiseCrossing_OrderInvariant_QuietWinnerFirst)
+		{
+			// 3B + 3.1-A: Under Camfix R2 (quantumPx = 0.5), estimateLayerSigma tightens clean layers down to floorPrec
+			// while keeping noisy layers strictly <= f.prec (full-field f.s R2F validated), preserving order invariance.
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			auto addGaussRect = [&](Field& fld, int x0, int y0, int x1, int y1, double sigma, uint64_t seed) {
+				SplitMix64 gr(seed);
+				for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { const size_t i = fld.Index(x, y); fld.fx[i] += static_cast<float>(gauss(gr) * sigma); fld.fy[i] += static_cast<float>(gauss(gr) * sigma); }
+			};
+			auto quantize = [](Field& fld, double q) {
+				for (size_t i = 0; i < fld.Count(); ++i) { fld.fx[i] = static_cast<float>(std::floor(static_cast<double>(fld.fx[i]) / q + 0.5) * q); fld.fy[i] = static_cast<float>(std::floor(static_cast<double>(fld.fy[i]) / q + 0.5) * q); }
+			};
+
+			// Case 5a: 74% noisy water (3.2, 0) + 26% quiet boat (0, 0), quantumPx = 0.5 -> recovers water without runaway.
+			const Params waterTruth5a = PanModel(3.2, 0.0);
+			Field f5a(Grid4K());
+			const int boatCols5a = static_cast<int>(0.26 * f5a.gridW);
+			f5a.FromModel(waterTruth5a);
+			f5a.AddObject(0, 0, boatCols5a, f5a.gridH, 0.0, 0.0);
+			addGaussRect(f5a, 0, 0, boatCols5a, f5a.gridH, 0.08, 5001);
+			{
+				SplitMix64 wr(5002);
+				for (int y = 0; y < f5a.gridH; ++y)
+					for (int x = boatCols5a; x < f5a.gridW; ++x)
+					{
+						const double sig = (wr.Unit() < 0.55) ? 0.15 : 0.95;
+						f5a.fx[f5a.Index(x, y)] += static_cast<float>(gauss(wr) * sig);
+						f5a.fy[f5a.Index(x, y)] += static_cast<float>(gauss(wr) * sig);
+					}
+			}
+			quantize(f5a, 0.5);
+			PairInput in5a = f5a.Input(kPairSeconds, 50);
+			in5a.quantumPx = 0.5;
+			const std::vector<SplitSample> ss5a = SplitSamples(f5a, Config());
+			int wTot = 0, wFloor = 0;
+			for (const SplitSample& s : ss5a)
+			{
+				if (s.x > (boatCols5a * f5a.blockSize - f5a.picture.CentreX()))
+				{
+					++wTot;
+					if ((s.dx - 3.2) * (s.dx - 3.2) + s.dy * s.dy <= 0.75 * 0.75) ++wFloor;
+				}
+			}
+			Require(wTot > 0 && static_cast<double>(wFloor) / wTot < 0.75, "negative control: noisy water loses >25% at floor");
+			Fitter fit5a;
+			const CameraMotion r5a = fit5a.Fit(in5a);
+			Require(r5a.valid && r5a.reason == Reason::Ok && r5a.confidence >= 0.5
+				&& ModelError(r5a, waterTruth5a, f5a.picture) * f5a.Diagonal() < 0.6 && r5a.absThresholdPx <= 3.5,
+				"5a 74/26 water: " + Describe(r5a));
+
+			// Case 5b: 56% quiet boat crossing 0 + 44% noisy water -> quiet-first and noisy-first agree to < 0.25 px at floorThr.
+			const Params boatTruth5b = SimilarityModel(1.0020, 0.0, 2.0, 0.0);
+			Field f5b(Grid4K());
+			const int splitX5b = static_cast<int>(0.5625 * f5b.gridW);
+			for (int y = 0; y < f5b.gridH; ++y)
+				for (int x = 0; x < f5b.gridW; ++x)
+				{
+					double cx = 0, cy = 0, dx = 0, dy = 0;
+					f5b.Centre(x, y, &cx, &cy);
+					if (x < splitX5b) { Displacement(boatTruth5b, cx, cy, &dx, &dy); f5b.fx[f5b.Index(x, y)] = static_cast<float>(dx); f5b.fy[f5b.Index(x, y)] = static_cast<float>(dy); }
+					else { f5b.fx[f5b.Index(x, y)] = 0.0f; f5b.fy[f5b.Index(x, y)] = 0.0f; }
+				}
+			addGaussRect(f5b, 0, 0, splitX5b, f5b.gridH, 0.10, 5003);
+			{
+				SplitMix64 wr(5004);
+				for (int y = 0; y < f5b.gridH; ++y)
+					for (int x = splitX5b; x < f5b.gridW; ++x)
+					{
+						const double sig = (wr.Unit() < 0.55) ? 0.15 : 1.05;
+						f5b.fx[f5b.Index(x, y)] += static_cast<float>(gauss(wr) * sig);
+						f5b.fy[f5b.Index(x, y)] += static_cast<float>(gauss(wr) * sig);
+					}
+			}
+			quantize(f5b, 0.5);
+			PairInput inQuiet = f5b.Input(kPairSeconds, 51); inQuiet.quantumPx = 0.5;
+			Fitter fitQuiet;
+			const CameraMotion rQuiet = fitQuiet.Fit(inQuiet);
+			PairInput inNoisy = f5b.Input(kPairSeconds, 52); inNoisy.quantumPx = 0.5;
+			inNoisy.haveEngineGlobal = true; inNoisy.engineGx = 0.0; inNoisy.engineGy = 0.0;
+			Config cfgNF; cfgNF.preemptiveBudget = 1;
+			Fitter fitNoisy(cfgNF);
+			const CameraMotion rNoisy = fitNoisy.Fit(inNoisy);
+			const double floorThr = 3.0 * std::max(0.25, 0.5 / std::sqrt(12.0));
+			Require(rQuiet.valid && rQuiet.reason == Reason::Ok && rQuiet.confidence >= 0.5
+				&& ModelError(rQuiet, boatTruth5b, f5b.picture) * f5b.Diagonal() < 0.5
+				&& rNoisy.valid && rNoisy.reason == Reason::Ok && rNoisy.confidence >= 0.5
+				&& ModelError(rNoisy, boatTruth5b, f5b.picture) * f5b.Diagonal() < 0.5
+				&& MaxCornerDifference(rQuiet.params, rNoisy.params, f5b.picture) * f5b.Diagonal() < 0.25
+				&& rNoisy.absThresholdPx <= floorThr + 0.15,
+				"5b order invariance: quiet=" + Describe(rQuiet) + " noisy=" + Describe(rNoisy));
+		}
+
+		TEST_METHOD(LayerSplit_Phase2MajorityBoat_RecoversCoverage)
+		{
+			// 3B: 61% zero-crossing Similarity boat / 39% water -> biased zEx inverts, unbiased Voronoi zVor recovers boat.
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			auto addGaussRect = [&](Field& fld, int x0, int y0, int x1, int y1, double sigma, uint64_t seed) {
+				SplitMix64 gr(seed);
+				for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { const size_t i = fld.Index(x, y); fld.fx[i] += static_cast<float>(gauss(gr) * sigma); fld.fy[i] += static_cast<float>(gauss(gr) * sigma); }
+			};
+			auto quantize = [](Field& fld, double q) {
+				for (size_t i = 0; i < fld.Count(); ++i) { fld.fx[i] = static_cast<float>(std::floor(static_cast<double>(fld.fx[i]) / q + 0.5) * q); fld.fy[i] = static_cast<float>(std::floor(static_cast<double>(fld.fy[i]) / q + 0.5) * q); }
+			};
+			const Params boatTruth = SimilarityModel(1.0012, 0.0, 0.70, 0.0);
+			Field f(Grid4K());
+			const int splitX = static_cast<int>(0.6125 * f.gridW);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					double cx = 0, cy = 0, dx = 0, dy = 0;
+					f.Centre(x, y, &cx, &cy);
+					if (x < splitX)
+					{
+						Displacement(boatTruth, cx, cy, &dx, &dy);
+						f.fx[f.Index(x, y)] = static_cast<float>(dx);
+						f.fy[f.Index(x, y)] = static_cast<float>(dy);
+					}
+					else { f.fx[f.Index(x, y)] = 0.0f; f.fy[f.Index(x, y)] = 0.0f; }
+				}
+			addGaussRect(f, 0, 0, splitX, f.gridH, 0.12, 6001);
+			addGaussRect(f, splitX, 0, f.gridW, f.gridH, 0.25, 6002);
+			quantize(f, 1.0);
+
+			// Negative control: biased zEx under emAbsThr = sqrt(2)*1.0 is strongly negative while zVor is >= 2.0.
+			{
+				const std::vector<SplitSample> ss = SplitSamples(f, Config());
+				const double emT2 = 2.0;
+				int exB = 0, exW = 0, vorB = 0, vorW = 0;
+				for (const SplitSample& s : ss)
+				{
+					double bdx = 0, bdy = 0; Displacement(boatTruth, s.x, s.y, &bdx, &bdy);
+					const double rb2 = (s.dx - bdx) * (s.dx - bdx) + (s.dy - bdy) * (s.dy - bdy);
+					const double rw2 = s.dx * s.dx + s.dy * s.dy;
+					const bool inB = rb2 <= emT2, inW = rw2 <= emT2;
+					if (inB && !inW) ++exB; else if (inW && !inB) ++exW;
+					if (inW && (!inB || rw2 < rb2)) ++vorW; else if (inB) ++vorB;
+				}
+				const double zEx = (exB - exW) / std::sqrt(static_cast<double>(std::max(1, exB + exW)));
+				const double zVor = (vorB - vorW) / std::sqrt(static_cast<double>(std::max(1, vorB + vorW)));
+				Require(zEx < 0.0 && zVor >= 2.0, "negative control: biased zEx must invert while zVor preserves 61% boat");
+			}
+
+			PairInput in = f.Input(kPairSeconds, 60);
+			in.quantumPx = 1.0;
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5 && (r.verdictFlags & kVerdictLargerLayer) != 0
+				&& r.haveObjectLayer && ModelError(r, boatTruth, f.picture) * f.Diagonal() < 0.6,
+				"Phase2 majority boat recovered: " + Describe(r));
+		}
+
+		TEST_METHOD(ExclusiveRival_IdentityWithFloorDeparture_EntersSplitUnderRaisedBand)
+		{
+			// 3B: 54% stationary / 46% noisy water under raised band enters split via explicit Identity rival + floor departure;
+			// 77% water / 23% stationary boat stays outside exclusiveLayerSplit.
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			auto addGaussRect = [&](Field& fld, int x0, int y0, int x1, int y1, double sigma, uint64_t seed) {
+				SplitMix64 gr(seed);
+				for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) { const size_t i = fld.Index(x, y); fld.fx[i] += static_cast<float>(gauss(gr) * sigma); fld.fy[i] += static_cast<float>(gauss(gr) * sigma); }
+			};
+			auto quantize = [](Field& fld, double q) {
+				for (size_t i = 0; i < fld.Count(); ++i) { fld.fx[i] = static_cast<float>(std::floor(static_cast<double>(fld.fx[i]) / q + 0.5) * q); fld.fy[i] = static_cast<float>(std::floor(static_cast<double>(fld.fy[i]) / q + 0.5) * q); }
+			};
+			const Params statTruth = PanModel(0.0, 0.0);
+			Field f7a(Grid4K());
+			const int statCols = static_cast<int>(0.5417 * f7a.gridW);
+			f7a.FromModel(PanModel(1.40, 0.0));
+			f7a.AddObject(0, 0, statCols, f7a.gridH, 0.0, 0.0);
+			addGaussRect(f7a, 0, 0, statCols, f7a.gridH, 0.32, 7001);
+			addGaussRect(f7a, statCols, 0, f7a.gridW, f7a.gridH, 0.12, 7002);
+			{
+				SplitMix64 rng(7003);
+				for (int y = 0; y < f7a.gridH; ++y)
+					for (int x = statCols; x < f7a.gridW; ++x)
+						if (rng.Unit() < 0.45)
+						{
+							const size_t i = f7a.Index(x, y);
+							f7a.fx[i] += static_cast<float>(gauss(rng) * 0.90);
+							f7a.fy[i] += static_cast<float>(gauss(rng) * 0.90);
+						}
+			}
+			quantize(f7a, 0.5);
+
+			// In-test negative control: raised 1.80 px departure band suppresses the 1.40 px stationary rival, while floor 0.75 px accepts it.
+			{
+				const std::vector<SplitSample> ss = SplitSamples(f7a, Config());
+				double dep = 0, bRaised = 0, bFloor = 0;
+				for (const SplitSample& s : ss)
+				{
+					const double rId2 = s.dx * s.dx + s.dy * s.dy;
+					const double rW2 = (s.dx - 1.40) * (s.dx - 1.40) + s.dy * s.dy;
+					if (rId2 <= 1.80 * 1.80 && rId2 < rW2) { dep += 1.40; bRaised += 1.80; bFloor += 0.75; }
+				}
+				Require(!(dep > bRaised) && (dep > bFloor), "negative control: raised band must suppress while floor band accepts");
+			}
+
+			PairInput in7a = f7a.Input(kPairSeconds, 70);
+			in7a.quantumPx = 0.5;
+			Fitter fit7a;
+			const CameraMotion r7a = fit7a.Fit(in7a);
+			Require(r7a.valid && r7a.reason == Reason::Ok && r7a.confidence >= 0.5
+				&& (r7a.verdictFlags & kVerdictLargerLayer) != 0
+				&& ModelError(r7a, statTruth, f7a.picture) * f7a.Diagonal() < 0.5,
+				"54/46 enters split under raised band: " + Describe(r7a));
+
+			// Phase 0 (77% water / 23% boat) must stay outside exclusiveLayerSplit.
+			Field f7b(Grid4K());
+			const int boatCols7b = static_cast<int>(0.229 * f7b.gridW);
+			f7b.FromModel(PanModel(2.20, 0.0));
+			f7b.AddObject(0, 0, boatCols7b, f7b.gridH, 0.0, 0.0);
+			addGaussRect(f7b, 0, 0, boatCols7b, f7b.gridH, 0.10, 7006);
+			addGaussRect(f7b, boatCols7b, 0, f7b.gridW, f7b.gridH, 0.18, 7007);
+			quantize(f7b, 0.5);
+			f7b.SetEngine(2.20, 0.0);
+			PairInput in7b = f7b.Input(kPairSeconds, 72);
+			in7b.quantumPx = 0.5;
+			Fitter fit7b;
+			const CameraMotion r7b = fit7b.Fit(in7b);
+			Require(r7b.valid && r7b.reason == Reason::Ok && r7b.confidence >= 0.5
+				&& (r7b.verdictFlags & kVerdictLargerLayer) == 0 && !r7b.haveObjectLayer
+				&& ModelError(r7b, PanModel(2.20, 0.0), f7b.picture) * f7b.Diagonal() < 0.5,
+				"77/23 Phase 0 stays outside split: " + Describe(r7b));
+		}
+
+		// Camera R&D Mechanism 3.1-A: continuous 15-px depth-parallax on disref (quantumPx == 0) must keep f.prec == floorPrec
+		// and abstain ambiguously (zero runaway sigma inflation).
+		TEST_METHOD(ContinuousParallaxDisrefNoRunawaySigmaInflation)
+		{
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			Field f(Grid4K());
+			const double W = f.picture.Width(), H = f.picture.Height();
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					double cx = 0, cy = 0;
+					f.Centre(x, y, &cx, &cy);
+					const double u = (cx + 0.5 * W) / W, v = (cy + 0.5 * H) / H;
+					f.fx[f.Index(x, y)] = static_cast<float>(15.0 * (v * v) + 2.5 * std::sin(2.0 * 3.14159265358979323846 * u));
+					f.fy[f.Index(x, y)] = static_cast<float>(0.8 * std::sin(3.14159265358979323846 * v));
+				}
+			{
+				SplitMix64 gr(9101);
+				for (size_t i = 0; i < f.Count(); ++i)
+				{
+					f.fx[i] += static_cast<float>(gauss(gr) * 0.15);
+					f.fy[i] += static_cast<float>(gauss(gr) * 0.15);
+				}
+			}
+			PairInput in = f.Input(kPairSeconds, 901);
+			in.precisionPx = 0.25;
+			in.quantumPx = 0.0;
+
+			// In-test negative control: uncapped Rayleigh sigma inflation loop inflates sigma > 2*floorPrec on the same field.
+			const std::vector<SplitSample> ss = SplitSamples(f, Config());
+			double uncappedSig = 0.25;
+			Params simP = PanModel(3.75, 0.0);
+			const double kRay = std::sqrt(2.0 * std::log(2.0));
+			for (int it = 0; it < 5; ++it)
+			{
+				const double t2 = (3.0 * uncappedSig) * (3.0 * uncappedSig);
+				std::vector<Sample> sub;
+				for (const SplitSample& s : ss)
+				{
+					double px = 0, py = 0; Displacement(simP, s.x, s.y, &px, &py);
+					if ((s.dx - px) * (s.dx - px) + (s.dy - py) * (s.dy - py) <= t2)
+						sub.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+				}
+				if (sub.size() < 8u) break;
+				FitWeighted(ModelType::Similarity, sub.data(), static_cast<int>(sub.size()), 0.5 * f.Diagonal(), simP);
+				simP.type = ModelType::Similarity;
+				std::vector<double> rs;
+				for (const Sample& s : sub)
+				{
+					double px = 0, py = 0; Displacement(simP, s.x, s.y, &px, &py);
+					rs.push_back(std::hypot(s.dx - px, s.dy - py));
+				}
+				std::sort(rs.begin(), rs.end());
+				uncappedSig = std::max(0.25, rs[rs.size() / 2] / kRay);
+			}
+			Require(uncappedSig > 2.0 * 0.25, "negative control: uncapped layer sigma must inflate on continuous parallax");
+
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && std::fabs(r.absThresholdPx - 0.75) < 1e-3 && (r.reason == Reason::Ambiguous || r.confidence < 0.5),
+				"disref continuous parallax must keep floor absThresholdPx=0.75 and abstain: " + Describe(r));
+		}
+
+		// Camera R&D Mechanism 3.1-B: genuine perspective water Homography with correlated ~0.35 px ripples must not be over-rejected.
+		TEST_METHOD(WavyPerspectiveHomographyNotOverRejected)
+		{
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			const double W = 3840.0;
+			const double hHom[9] = { 1.0010, 0.0, 6.0, 0.0, 1.0010, -2.0, 0.00060 / W, 0.0, 1.0 };
+			const Params trueHom = MakeParams(ModelType::Homography, hHom);
+			Field f(Grid4K());
+			f.FromModel(trueHom);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					double cx = 0, cy = 0; f.Centre(x, y, &cx, &cy);
+					f.fx[f.Index(x, y)] += static_cast<float>(cx < 0.0 ? 0.20 : -0.20);
+				}
+			{
+				SplitMix64 gr(10001);
+				for (size_t i = 0; i < f.Count(); ++i)
+				{
+					f.fx[i] += static_cast<float>(gauss(gr) * 0.20);
+					f.fy[i] += static_cast<float>(gauss(gr) * 0.20);
+				}
+			}
+			PairInput in = f.Input(kPairSeconds, 1001);
+			in.precisionPx = 0.25;
+			in.quantumPx = 0.0;
+
+			// In-test negative control: M3.0 > prec (0.25 px) + 9-DOF reqDrop2S (0.02) falsely rejects this Homography.
+			const std::vector<SplitSample> ss = SplitSamples(f, Config());
+			std::vector<Sample> sx;
+			sx.reserve(ss.size());
+			for (const SplitSample& s : ss) sx.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+			std::sort(sx.begin(), sx.end(), [](const Sample& a, const Sample& b) { return a.x < b.x; });
+			Params fitH;
+			Require(FitWeighted(ModelType::Homography, sx.data(), static_cast<int>(sx.size()), 0.5 * f.Diagonal(), fitH), "fit Homography");
+			fitH.type = ModelType::Homography;
+			auto msac = [&](const Params& p, size_t lo, size_t hi) {
+				double cost = 0.0;
+				for (size_t i = lo; i < hi; ++i)
+				{
+					double dx = 0, dy = 0; Displacement(p, sx[i].x, sx[i].y, &dx, &dy);
+					const double r2 = (sx[i].dx - dx) * (sx[i].dx - dx) + (sx[i].dy - dy) * (sx[i].dy - dy);
+					const double t2 = std::max(0.75 * 0.75, 0.05 * 0.05 * (dx * dx + dy * dy));
+					cost += sx[i].w * (r2 < t2 ? r2 : t2);
+				}
+				return cost;
+			};
+			const double cPlane = msac(fitH, 0, sx.size());
+			double bestDrop = 0.0, bestStep = 0.0;
+			for (int q = 1; q <= 3; ++q)
+			{
+				const size_t cut = (sx.size() * static_cast<size_t>(q)) / 4u;
+				Params loS, hiS;
+				if (!FitWeighted(ModelType::Similarity, sx.data(), static_cast<int>(cut), 0.5 * f.Diagonal(), loS)) continue;
+				if (!FitWeighted(ModelType::Similarity, sx.data() + cut, static_cast<int>(sx.size() - cut), 0.5 * f.Diagonal(), hiS)) continue;
+				loS.type = hiS.type = ModelType::Similarity;
+				const double cLo = msac(loS, 0, cut), cHi = msac(hiS, cut, sx.size());
+				const double pLo = msac(fitH, 0, cut), pHi = msac(fitH, cut, sx.size());
+				const double drop = (cPlane - (cLo + cHi)) / std::max(cPlane, 1e-9);
+				const double stepPx = MaxCornerDifference(loS, hiS, f.picture) * f.Diagonal();
+				if (cLo < pLo && cHi < pHi && drop > bestDrop) { bestDrop = drop; bestStep = stepPx; }
+			}
+			Require(bestStep > 0.25 && bestDrop > Config().complexityPenaltyPerParam * (9 - 8),
+				"negative control: M3.0 9-DOF step check must falsely reject wavy water Homography");
+
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5
+				&& r.params.type == ModelType::Homography && fitter.BendStepRejected() == 0
+				&& ModelError(r, trueHom, f.picture) * f.Diagonal() < 0.75,
+				"wavy perspective Homography must be accepted with 0 step rejections: " + Describe(r));
+		}
+
+		// Camera R&D Mechanism 3.1-B: crowd shear bridge degrading pLow's static core S_low must be rejected to rigid Translation/Similarity.
+		TEST_METHOD(CrowdShearBridgeDegradesPLowCoreRejected)
+		{
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			Field f(Grid4K());
+			const double H = f.picture.Height();
+			const int staticRows = static_cast<int>(0.55 * f.gridH);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+				{
+					if (y < staticRows) { f.fx[f.Index(x, y)] = 0.0f; f.fy[f.Index(x, y)] = 0.0f; }
+					else
+					{
+						double cx = 0, cy = 0; f.Centre(x, y, &cx, &cy);
+						const double t = (cy - (0.05 * H)) / (0.45 * H);
+						const double u = std::max(0.0, std::min(1.0, t));
+						f.fx[f.Index(x, y)] = static_cast<float>(-0.78 - 1.20 * u);
+						f.fy[f.Index(x, y)] = 0.0f;
+					}
+				}
+			{
+				SplitMix64 gr1(11001), gr2(11002);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = 0; x < f.gridW; ++x)
+					{
+						const size_t i = f.Index(x, y);
+						const double sig = (y < staticRows) ? 0.04 : 0.65;
+						SplitMix64& gr = (y < staticRows) ? gr1 : gr2;
+						f.fx[i] += static_cast<float>(gauss(gr) * sig);
+						f.fy[i] += static_cast<float>(gauss(gr) * sig);
+					}
+			}
+			PairInput in = f.Input(kPairSeconds, 1101);
+			in.precisionPx = 0.25;
+			in.quantumPx = 0.0;
+
+			// In-test negative control: bent Affine degrades pLow's static core S_low by >100% (ratio > 2.0).
+			const std::vector<SplitSample> ss = SplitSamples(f, Config());
+			std::vector<Sample> allS;
+			allS.reserve(ss.size());
+			for (const SplitSample& s : ss) allS.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+			Params bentAff;
+			Require(FitWeighted(ModelType::Affine, allS.data(), static_cast<int>(allS.size()), 0.5 * f.Diagonal(), bentAff), "fit Affine");
+			bentAff.type = ModelType::Affine;
+			double costLowOnLow = 0.0, costAffOnLow = 0.0;
+			const double t2 = 0.75 * 0.75;
+			for (const Sample& s : allS)
+			{
+				const double rL2 = s.dx * s.dx + s.dy * s.dy;
+				if (rL2 <= t2)
+				{
+					double ax = 0, ay = 0; Displacement(bentAff, s.x, s.y, &ax, &ay);
+					const double rH2 = (s.dx - ax) * (s.dx - ax) + (s.dy - ay) * (s.dy - ay);
+					costLowOnLow += s.w * rL2;
+					costAffOnLow += s.w * std::min(rH2, t2);
+				}
+			}
+			Require(costLowOnLow > 0.0 && costAffOnLow > 2.0 * costLowOnLow, "negative control: bent Affine must degrade S_low >100%");
+
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.params.type < ModelType::Affine
+				&& (fitter.BendStepRejected() + fitter.BendHingeRejected()) > 0
+				&& ModelError(r, PanModel(0.0, 0.0), f.picture) * f.Diagonal() < 0.35,
+				"crowd shear bridge must be rejected back to rigid Translation/Similarity: " + Describe(r));
+		}
+
+		// Camera R&D Mechanism 3.2-A1 + 3.2-A2: perspective water expanding from a calm narrow Similarity strip
+		// across a curved outer water wing (wingGain >> coreLoss, core cost floored by tinyLow) must be accepted
+		// as Homography, whereas M3.1's un-floored/non-expansion-aware 3.1-B check falsely rejects the upgrade.
+		TEST_METHOD(PerspectiveWaterNarrowStripExpansionAccepted)
+		{
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			const double W = 3840.0;
+			const double hHom[9] = { 1.0005, 0.0, 5.0, 0.0, 1.0005, -2.0, 0.0014 / W, 0.0, 1.0 };
+			const Params trueHom = MakeParams(ModelType::Homography, hHom);
+			Field f(Grid4K());
+			f.FromModel(trueHom);
+			const int boatX0 = static_cast<int>(0.24 * f.gridW);
+			const int boatX1 = static_cast<int>(0.66 * f.gridW);
+			{
+				std::vector<Sample> rightSamples;
+				for (int y = 0; y < f.gridH; y += 4)
+					for (int x = boatX1; x < f.gridW; x += 4)
+					{
+						Sample s;
+						f.Centre(x, y, &s.x, &s.y);
+						s.dx = f.fx[f.Index(x, y)];
+						s.dy = f.fy[f.Index(x, y)];
+						s.w = 1.0;
+						rightSamples.push_back(s);
+					}
+				Params locSim;
+				Require(FitWeighted(ModelType::Similarity, rightSamples.data(), static_cast<int>(rightSamples.size()), 0.5 * f.Diagonal(), locSim), "fit right tangent Similarity");
+				locSim.type = ModelType::Similarity;
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = boatX1; x < f.gridW; ++x)
+					{
+						double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+						f.Centre(x, y, &cx, &cy);
+						Displacement(locSim, cx, cy, &sx, &sy);
+						const size_t idx = f.Index(x, y);
+						f.fx[idx] = static_cast<float>(0.78 * sx + 0.22 * f.fx[idx]);
+						f.fy[idx] = static_cast<float>(0.78 * sy + 0.22 * f.fy[idx]);
+					}
+			}
+			f.AddObject(boatX0, 0, boatX1 - boatX0, f.gridH, 0.0, 0.0);
+			for (int y = 0; y < f.gridH; ++y)
+				for (int x = 0; x < f.gridW; ++x)
+					f.trust[f.Index(x, y)] = (x < boatX0) ? 0.88f : 1.0f;
+			{
+				SplitMix64 gr1(13001), gr2(13002), gr3(13003);
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = boatX0; x < boatX1; ++x)
+					{
+						const size_t idx = f.Index(x, y);
+						f.fx[idx] += static_cast<float>(gauss(gr1) * 0.04);
+						f.fy[idx] += static_cast<float>(gauss(gr1) * 0.04);
+					}
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = boatX1; x < f.gridW; ++x)
+					{
+						const size_t idx = f.Index(x, y);
+						f.fx[idx] += static_cast<float>(gauss(gr2) * 0.04);
+						f.fy[idx] += static_cast<float>(gauss(gr2) * 0.04);
+					}
+				for (int y = 0; y < f.gridH; ++y)
+					for (int x = 0; x < boatX0; ++x)
+					{
+						const size_t idx = f.Index(x, y);
+						f.fx[idx] += static_cast<float>(gauss(gr3) * 0.14);
+						f.fy[idx] += static_cast<float>(gauss(gr3) * 0.14);
+					}
+			}
+			PairInput in = f.Input(kPairSeconds, 1301);
+			in.precisionPx = 0.25;
+			in.quantumPx = 0.0;
+
+			// In-test negative control: M3.1's un-floored/non-expansion-aware check rejects Similarity->Homography
+			// on the calm strip (costHighOnLow > 1.08 * costLowOnLow), whereas M3.2's tinyLow + wingGain guard accepts.
+			const std::vector<SplitSample> ss = SplitSamples(f, Config());
+			const double bx0 = boatX0 * f.blockSize - f.picture.CentreX();
+			const double bx1 = boatX1 * f.blockSize - f.picture.CentreX();
+			std::vector<Sample> coreWater, allWater;
+			for (const SplitSample& s : ss)
+			{
+				if (s.x < bx0 || s.x >= bx1)
+				{
+					allWater.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+					if (s.x >= bx1) coreWater.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+				}
+			}
+			Params pSim, pHom;
+			Require(FitWeighted(ModelType::Similarity, coreWater.data(), static_cast<int>(coreWater.size()), 0.5 * f.Diagonal(), pSim), "fit core Similarity");
+			Require(FitWeighted(ModelType::Homography, allWater.data(), static_cast<int>(allWater.size()), 0.5 * f.Diagonal(), pHom), "fit all-water Homography");
+			pSim.type = ModelType::Similarity;
+			pHom.type = ModelType::Homography;
+			const double t2 = 0.75 * 0.75;
+			double costLowOnLow = 0.0, costHighOnLow = 0.0, costLowOnUnion = 0.0, costPlane = 0.0, tinyLow = 0.0;
+			for (const Sample& s : allWater)
+			{
+				double lx = 0.0, ly = 0.0, hx = 0.0, hy = 0.0;
+				Displacement(pSim, s.x, s.y, &lx, &ly);
+				Displacement(pHom, s.x, s.y, &hx, &hy);
+				const double rL2 = (s.dx - lx) * (s.dx - lx) + (s.dy - ly) * (s.dy - ly);
+				const double rH2 = (s.dx - hx) * (s.dx - hx) + (s.dy - hy) * (s.dy - hy);
+				const bool inL = (rL2 <= t2), inH = (rH2 <= t2);
+				if (inL) { costLowOnLow += s.w * rL2; costHighOnLow += s.w * std::min(rH2, t2); tinyLow += s.w * 0.125 * 0.125; }
+				if (inL || inH) { costLowOnUnion += s.w * std::min(rL2, t2); costPlane += s.w * std::min(rH2, t2); }
+			}
+			const double margin = Config().complexityPenaltyPerParam * 4.0;
+			const double coreLoss = costHighOnLow - costLowOnLow;
+			const double wingGain = (costLowOnUnion - costPlane) + coreLoss;
+			const double baseLow = std::max(costLowOnLow, tinyLow);
+			Require(costLowOnLow > 0.0 && costHighOnLow > (1.0 + margin) * costLowOnLow
+				&& !(costHighOnLow > (1.0 + margin) * baseLow && coreLoss > margin * std::max(wingGain, 0.0)),
+				"negative control: M3.1 un-floored check must reject while M3.2 expansion-aware check accepts");
+
+			Fitter fitter;
+			const CameraMotion r = fitter.Fit(in);
+			Require(r.valid && r.reason == Reason::Ok && r.confidence >= 0.5
+				&& r.params.type == ModelType::Homography
+				&& ModelError(r, trueHom, f.picture) * f.Diagonal() < 0.75,
+				"perspective water expansion must accept Homography: " + Describe(r));
+		}
+
+		// Camera R&D Mechanism 3.2-B1 + 3.2-B3: mild 0.38 px (< absThr=0.75 px) 55/45 crowd half-step
+		// must be rejected to rigid Translation/Similarity via 2-sample statistical 2-Translation step floor,
+		// while a true planar linear Affine with identical 0.38 px shear span must pass with 0 rejections.
+		TEST_METHOD(MildCrowdShearHalfStep035PxRejectedToRigid)
+		{
+			auto gauss = [](SplitMix64& r) { double u = r.Unit(); if (u < 1e-12) u = 1e-12; return std::sqrt(-2.0 * std::log(u)) * std::cos(2.0 * 3.14159265358979323846 * r.Unit()); };
+			Field fCrowd(Grid4K());
+			fCrowd.FromModel(PanModel(0.0, 0.0));
+			const int staticRows = static_cast<int>(0.55 * fCrowd.gridH);
+			fCrowd.AddObject(0, staticRows, fCrowd.gridW, fCrowd.gridH - staticRows, -0.38, 0.0);
+			{
+				SplitMix64 gr(14001);
+				for (int y = 0; y < fCrowd.gridH; ++y)
+					for (int x = 0; x < fCrowd.gridW; ++x)
+					{
+						const size_t idx = fCrowd.Index(x, y);
+						fCrowd.fx[idx] += static_cast<float>(gauss(gr) * 0.03);
+						fCrowd.fy[idx] += static_cast<float>(gauss(gr) * 0.03);
+					}
+			}
+			PairInput inCrowd = fCrowd.Input(kPairSeconds, 1401);
+			inCrowd.precisionPx = 0.25;
+			inCrowd.quantumPx = 0.0;
+
+			// In-test negative control: 0.38 px step is strictly below M3.1's absThr=0.75 px and bent Affine
+			// slashes OLS cost by >50% over Translation without 3.2-B1's 2-sample statistical step floor.
+			const std::vector<SplitSample> ssC = SplitSamples(fCrowd, Config());
+			std::vector<Sample> allC;
+			allC.reserve(ssC.size());
+			for (const SplitSample& s : ssC) allC.push_back({ s.x, s.y, s.dx, s.dy, s.w });
+			Params affC, trC;
+			Require(FitWeighted(ModelType::Affine, allC.data(), static_cast<int>(allC.size()), 0.5 * fCrowd.Diagonal(), affC), "fit Affine");
+			Require(FitWeighted(ModelType::Translation, allC.data(), static_cast<int>(allC.size()), 0.5 * fCrowd.Diagonal(), trC), "fit Translation");
+			affC.type = ModelType::Affine;
+			trC.type = ModelType::Translation;
+			double cAff = 0.0, cTr = 0.0;
+			for (const Sample& s : allC)
+			{
+				double ax = 0.0, ay = 0.0, tx = 0.0, ty = 0.0;
+				Displacement(affC, s.x, s.y, &ax, &ay);
+				Displacement(trC, s.x, s.y, &tx, &ty);
+				cAff += s.w * ((s.dx - ax) * (s.dx - ax) + (s.dy - ay) * (s.dy - ay));
+				cTr += s.w * ((s.dx - tx) * (s.dx - tx) + (s.dy - ty) * (s.dy - ty));
+			}
+			Require(0.38 < 3.0 * inCrowd.precisionPx && cTr > 0.0 && (cTr - cAff) / cTr > 0.50,
+				"negative control: sub-absThr 0.38 px step must strongly prefer bent Affine without 3.2-B1");
+
+			Fitter fitCrowd;
+			const CameraMotion rCrowd = fitCrowd.Fit(inCrowd);
+			Require(rCrowd.valid && rCrowd.params.type < ModelType::Affine && fitCrowd.BendStepRejected() > 0,
+				"mild 0.38 px crowd step must be rejected to rigid Translation/Similarity: " + Describe(rCrowd));
+
+			// Positive control: true planar linear Affine with identical 0.38 px shear span must pass with 0 rejections.
+			const double hAff[9] = { 1.0, -0.38 / 1080.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
+			const Params trueLinAff = MakeParams(ModelType::Affine, hAff);
+			Field fLin(Grid4K());
+			fLin.FromModel(trueLinAff);
+			{
+				SplitMix64 gr(14002);
+				for (int y = 0; y < fLin.gridH; ++y)
+					for (int x = 0; x < fLin.gridW; ++x)
+					{
+						const size_t idx = fLin.Index(x, y);
+						fLin.fx[idx] += static_cast<float>(gauss(gr) * 0.03);
+						fLin.fy[idx] += static_cast<float>(gauss(gr) * 0.03);
+					}
+			}
+			PairInput inLin = fLin.Input(kPairSeconds, 1402);
+			inLin.precisionPx = 0.25;
+			inLin.quantumPx = 0.0;
+
+			Fitter fitLin;
+			const CameraMotion rLin = fitLin.Fit(inLin);
+			Require(rLin.valid && rLin.reason == Reason::Ok && rLin.confidence >= 0.5
+				&& rLin.params.type == ModelType::Affine
+				&& fitLin.BendStepRejected() == 0 && fitLin.BendHingeRejected() == 0
+				&& ModelError(rLin, trueLinAff, fLin.picture) * fLin.Diagonal() < 0.10,
+				"true planar linear Affine positive control must pass cleanly with 0 rejections: " + Describe(rLin));
+		}
 	};
 
 	// Two-layer foreground fix (K10a, Config::twoLayer). Every test states its Config explicitly.

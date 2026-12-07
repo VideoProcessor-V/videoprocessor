@@ -599,5 +599,126 @@ namespace VideoProcessorTest
 				CheckConvergence("real texture", maxIt, maxLast, limit);
 			}
 		}
+
+		// Camera R&D Mechanism 3C: spatially stratified candidate selection eliminates high-contrast crowd hijacking.
+		TEST_METHOD(PhotometricSelectCandidates_StratifiedEliminatesHighContrastCrowdPull)
+		{
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const Rect pic = Pic(frameW, frameH);
+			const double splitY = (4.0 / 7.0) * frameH + 2.0;
+			const double crowdShiftX = 1.4;
+
+			const std::vector<Wave> bgWaves = MakeWaves(801, s, 50.0);
+			const std::vector<Wave> crowdMid = MakeWaves(801, s, 26.0);
+			const std::vector<Wave> crowdHi = MakeWaves(801, s, 110.0);
+
+			std::vector<Layer> layersA(3), layersB(3);
+			layersA[0] = Shifted(bgWaves, 0.0, 0.0);
+			layersA[1] = Shifted(crowdMid, 0.0, 0.0);
+			layersA[1].clip = true; layersA[1].l = 0; layersA[1].r = frameW; layersA[1].t = splitY; layersA[1].b = frameH;
+			layersA[2] = Shifted(crowdHi, 0.0, 0.0);
+			layersA[2].clip = true; layersA[2].l = 0.667 * frameW; layersA[2].r = frameW; layersA[2].t = splitY; layersA[2].b = frameH;
+
+			layersB[0] = Shifted(bgWaves, 0.0, 0.0);
+			layersB[1] = Shifted(crowdMid, crowdShiftX, 0.0);
+			layersB[1].clip = true; layersB[1].l = 0; layersB[1].r = frameW; layersB[1].t = splitY; layersB[1].b = frameH;
+			layersB[2] = Shifted(crowdHi, crowdShiftX, 0.0);
+			layersB[2].clip = true; layersB[2].l = 0.667 * frameW; layersB[2].r = frameW; layersB[2].t = splitY; layersB[2].b = frameH;
+
+			const std::vector<uint8_t> A = To8(RenderD(w, h, s, layersA, 1.0, 0.0, 810, 0.5));
+			const std::vector<uint8_t> B = To8(RenderD(w, h, s, layersB, 1.0, 0.0, 811, 0.5));
+			const LumaPairView view = View8(A, B, w, h, s);
+			const Params start = Translation(0.0, 0.0);
+
+			RefineOptions optStrat;
+			optStrat.targetPixels = 20000;
+			PhotometricRefiner refStrat(optStrat);
+			const RefineResult rStrat = refStrat.Refine(start, view, pic, InlierMask());
+
+			// In-test negative control: unstratified global top-K (quadrantMinShare = 0) gets hijacked by the high-contrast crowd cluster.
+			RefineOptions optGlobal = optStrat;
+			optGlobal.quadrantMinShare = 0.0;
+			PhotometricRefiner refGlobal(optGlobal);
+			const RefineResult rGlobal = refGlobal.Refine(start, view, pic, InlierMask());
+
+			const double splitCentered = splitY - pic.CentreY();
+			auto crowdShareOf = [&](const PhotometricRefiner& ref) -> double
+			{
+				const std::vector<double>& ys = ref.LastSelectedYForTest();
+				if (ys.empty()) return 0.0;
+				size_t inCrowd = 0;
+				for (double y : ys)
+					if (y >= splitCentered) ++inCrowd;
+				return static_cast<double>(inCrowd) / static_cast<double>(ys.size());
+			};
+			const double shareGlobal = crowdShareOf(refGlobal);
+			const double shareStrat = crowdShareOf(refStrat);
+			const double pullGlobal = std::fabs(rGlobal.model.h[2]);
+			const double pullStrat = std::fabs(rStrat.model.h[2]);
+			Assert::IsTrue(shareGlobal > 0.85 && pullGlobal > 1.0, L"negative control: global top-K must be hijacked by crowd");
+			Assert::IsTrue(shareStrat >= 0.39 && shareStrat <= 0.49, L"stratified crowd share must stay within +-5% of 44%");
+			Assert::IsTrue(pullStrat < 0.5 * pullGlobal, L"stratified selection must reduce crowd pull by >50%");
+		}
+
+		// Camera R&D Mechanism 3.1-C: redescending Tukey biweight (iter >= 1, kTukey = 4.685) eliminates high-contrast
+		// moving crowd edge pull inside Label::Camera while keeping clean-frame sub-pixel convergence identical.
+		TEST_METHOD(PhotometricTukeyRedescendingZeroCrowdEdgePull)
+		{
+			const int frameW = 1920, frameH = 1080;
+			const double s = 2.0;
+			const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+			const Rect pic = Pic(frameW, frameH);
+			const double splitY = 0.70 * frameH;
+			const double crowdShiftX = 5.5;
+
+			const std::vector<Wave> bgWaves = MakeWaves(801, s, 60.0);
+			const std::vector<Wave> crowdWaves = MakeWaves(801, s, 115.0);
+			std::vector<Layer> lA(2), lB(2);
+			lA[0] = Shifted(bgWaves, 0.0, 0.0);
+			lA[1] = Shifted(crowdWaves, 0.0, 0.0);
+			lA[1].clip = true; lA[1].l = 0; lA[1].r = frameW; lA[1].t = splitY; lA[1].b = frameH;
+			lB[0] = Shifted(bgWaves, 0.0, 0.0);
+			lB[1] = Shifted(crowdWaves, crowdShiftX, 0.0);
+			lB[1].clip = true; lB[1].l = 0; lB[1].r = frameW; lB[1].t = splitY; lB[1].b = frameH;
+
+			const std::vector<uint8_t> A = To8(RenderD(w, h, s, lA, 1.0, 0.0, 1210, 0.5));
+			const std::vector<uint8_t> B = To8(RenderD(w, h, s, lB, 1.0, 0.0, 1211, 0.5));
+			const LumaPairView view = View8(A, B, w, h, s);
+			const Params start = Translation(-0.25, 0.0);
+
+			RefineOptions opt;
+			opt.targetPixels = 20000;
+			PhotometricRefiner refTukey(opt);
+			const RefineResult rTukey = refTukey.Refine(start, view, pic, InlierMask());
+			const double errTukey = std::hypot(rTukey.model.h[2], rTukey.model.h[5]);
+
+			// In-test negative control: 1-iteration Huber warmup pulls past zero into positive crowd territory.
+			RefineOptions optHuber1 = opt;
+			optHuber1.maxIterations = 1;
+			PhotometricRefiner refHuber1(optHuber1);
+			const RefineResult rHuber1 = refHuber1.Refine(start, view, pic, InlierMask());
+			const double errHuber1 = std::hypot(rHuber1.model.h[2], rHuber1.model.h[5]);
+
+			// Clean-frame sub-pixel convergence guard (BiasedFourKPan bar < 0.05 px).
+			const int cW = 3840, cH = 2160;
+			const double cs = 4.0;
+			const int cw = static_cast<int>(cW / cs), ch = static_cast<int>(cH / cs);
+			const std::vector<Wave> cleanWaves = MakeWaves(21, cs, 90.0);
+			const std::vector<Layer> cLA(1, Shifted(cleanWaves, 0.0, 0.0));
+			const std::vector<Layer> cLB(1, Shifted(cleanWaves, 10.0, 0.0));
+			const std::vector<uint8_t> cA = To8(RenderD(cw, ch, cs, cLA, 1.0, 0.0, 1, 1.0));
+			const std::vector<uint8_t> cB = To8(RenderD(cw, ch, cs, cLB, 1.0, 0.0, 2, 1.0));
+			PhotometricRefiner refClean;
+			const RefineResult rClean = refClean.Refine(Translation(10.6, 0.0), View8(cA, cB, cw, ch, cs), Pic(cW, cH), InlierMask());
+			const double cleanErr = std::hypot(rClean.model.h[2] - 10.0, rClean.model.h[5]);
+
+			Assert::IsTrue(errHuber1 > 0.15, L"negative control: Huber-only must be pulled by moving crowd edges");
+			Assert::IsTrue(rTukey.status == RefineStatus::Refined && errTukey < 0.06 && errTukey < 0.35 * errHuber1,
+				L"Tukey iter>=1 must eliminate crowd edge pull and refine cleanly to static background");
+			Assert::IsTrue(rClean.status == RefineStatus::Refined && cleanErr < 0.05,
+				L"clean 4K pan must preserve sub-pixel convergence < 0.05 px");
+		}
 	};
 }
