@@ -115,11 +115,21 @@ namespace VideoProcessorTest
 						prevSpace = false;
 					}
 				}
-				const size_t gatePos = compact.find("if (impl && !impl->pipelineSlots.OriginalPathway()) {");
+				const size_t hoistPos = compact.find("const bool originalPath = impl ? impl->pipelineSlots.OriginalPathway()");
+				Assert::IsTrue(hoistPos != std::string::npos,
+					L"StatusMethods.inl must hoist originalPath from impl->pipelineSlots.OriginalPathway()");
+				const size_t gatePos = compact.find("if (impl && !originalPath) {", hoistPos);
 				Assert::IsTrue(gatePos != std::string::npos,
-					L"StatusMethods.inl must gate VP-V module status lines on !impl->pipelineSlots.OriginalPathway()");
-				const size_t blockEnd = compact.find('}', gatePos);
-				Assert::IsTrue(blockEnd != std::string::npos, L"StatusMethods.inl OriginalPathway guard block must close");
+					L"StatusMethods.inl must gate VP-V module status lines on !originalPath");
+				// Walk brace depth to capture the full if (impl && !originalPath) { ... } body (contains nested if blocks).
+				size_t blockEnd = gatePos;
+				int depth = 0;
+				for (size_t i = compact.find('{', gatePos); i < compact.size(); ++i)
+				{
+					if (compact[i] == '{') ++depth;
+					else if (compact[i] == '}' && --depth == 0) { blockEnd = i; break; }
+				}
+				Assert::IsTrue(blockEnd > gatePos, L"StatusMethods.inl OriginalPathway guard block must close");
 				const std::string guardedBlock = compact.substr(gatePos, blockEnd - gatePos);
 				Assert::IsTrue(
 					guardedBlock.find("lines.appearance.Set(") != std::string::npos &&

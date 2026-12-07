@@ -2030,7 +2030,7 @@ namespace
 		auto* note = control<QLabel>(dlg, QStringLiteral("vpv.both.room_lights.note"));
 		require(note->text().contains(QStringLiteral("On Original, room lights only steer profile rules; the room-light picture adaptation is off")),
 			"the Room lights card lacks the Original-pathway note");
-		require(note->text().contains(QStringLiteral("Main > Room-light adaptation")), "the Room lights card does not name Colour's Room-light adaptation");
+		require(note->text().contains(QStringLiteral("Main > Room and appearance")), "the Room lights card does not name Main > Room and appearance");
 		bool backLink = false;
 		for (QLabel* label : dlg.findChildren<QLabel*>())
 			backLink = backLink || label->text().contains(QStringLiteral("System > Room Light Sensor card"));

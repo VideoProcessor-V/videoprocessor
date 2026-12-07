@@ -56,6 +56,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -2005,7 +2006,10 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 				const std::vector<float> grainC = DownloadR32F(dev.gpu, dev.dispatch, resCompact.grainD);
 				const std::vector<float> splitBC = DownloadRGBA(dev.gpu, dev.dispatch, compactFrames[kCur].frame.splitB);
 
-				// Verify cleanD + grainD == D_t identity within 1e-5 on Storage::Compact!
+				// Verify cleanD + grainD == D_t identity within IEEE-754 FP32 rounding bound on Storage::Compact!
+				// yCodesF and baseCompact are in [0, 1023] 10-bit code units where 1 FP32 ULP at 512..1023 is
+				// 2^-15..2^-14 (3.05e-5..6.10e-5); comparing GPU FMA against scalar CPU subtraction yields <= 2 ULP.
+				constexpr double kCompactIdBound = 1024.0 * static_cast<double>(std::numeric_limits<float>::epsilon()); // 2^-13 (~1.22e-4 codes)
 				double maxCompactIdErr = 0.0;
 				for (int y = 0; y < kH; ++y)
 				{
@@ -2020,7 +2024,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 							std::fabs((static_cast<double>(cleanC[i]) + static_cast<double>(grainC[i])) - static_cast<double>(dCompactF)));
 					}
 				}
-				Require(maxCompactIdErr <= 1e-5, "Storage::Compact cleanD + grainD must equal D_t within 1e-5");
+				Require(maxCompactIdErr <= kCompactIdBound, "Storage::Compact cleanD + grainD must equal D_t within FP32 ULP bound");
 
 				double sumRelN = 0.0, sumAbsG = 0.0, sumDiffSq = 0.0, sumRefSq = 0.0;
 				const size_t nBlks = p10gF.size() / 4u;
