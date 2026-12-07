@@ -470,7 +470,7 @@ namespace CameraModel
 					const double r = R[k];
 					const double a = std::fabs(r);
 					double wt = 0.0;
-					if (iter == 0)
+					if (!o.tukeyBiweight || iter == 0)
 						wt = a <= c ? 1.0 : c / a;
 					else if (a < cTukey)
 					{

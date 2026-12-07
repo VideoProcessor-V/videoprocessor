@@ -14,7 +14,8 @@ cbuffer RefineCB : register(b0)
 	uint gW, gH, gUseMask, gGridW;
 	uint gBicubic, gNGeo, gNPar, gFade;
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
-	uint gNumGroups, gCandUntiled, gPad1, gPad2;
+	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
+	uint gCellsX, gCellsY, gPad1, gPad2;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -44,6 +45,10 @@ StructuredBuffer<uint> sCell : register(t4);
 // GEM-142: 16-bit R16_UINT candidate bin buffer is written via uBin (u0) in CSCand and read via tBin (t5) in
 // CSRowCount / CSCompact (D3D11 FL 11.0 safe: no TypedUAVLoadAdditionalFormats required).
 Buffer<uint> tBin : register(t5);
+// Mechanism 3C spatial stratification lookup tables (read in CSRowCount / CSCompact only when gNCells > 1 && uState[S_STRAT].y != 0).
+StructuredBuffer<uint> sColCell : register(t8);
+StructuredBuffer<uint> sRowCell : register(t9);
+StructuredBuffer<uint4> sCellInfo : register(t10);
 
 RWBuffer<uint> uBin : register(u0);
 RWStructuredBuffer<uint> uHist : register(u1);
@@ -71,6 +76,8 @@ RWStructuredBuffer<PtGeom> uPtGeom : register(u7);
 #define S_OKCOUNT 21
 #define S_P0 22
 #define S_FILT 31
+#define S_STRAT 32
+#define S_STRAT2 33
 
 #define OK_BIT 0x04000000u
 #define OK0_BIT 0x08000000u
@@ -341,15 +348,33 @@ void CSRowCount(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 	if (gi == 0) { gsRowA = 0; gsRowT = 0; }
 	GroupMemoryBarrierWithGroupSync();
 	uint thr = live ? uState[S_THR].x : 0u;
+	bool strat = live && (gNCells > 1u) && (uState[S_STRAT].y != 0u);
 	uint a = 0, t = 0;
 	if (live)
 	{
-		for (uint i = gi; i < gW; i += 256)
+		if (!strat)
 		{
-			uint b = tBin[j * gW + i];
-			if (b == 0xFFFFu) continue;
-			if (b > thr) ++a;
-			else if (b == thr) ++t;
+			for (uint i = gi; i < gW; i += 256)
+			{
+				uint b = tBin[j * gW + i];
+				if (b == 0xFFFFu) continue;
+				if (b > thr) ++a;
+				else if (b == thr) ++t;
+			}
+		}
+		else
+		{
+			uint cellRow = sRowCell[j] * gCellsX;
+			uint jShift = j << 16;
+			for (uint i = gi; i < gW; i += 256)
+			{
+				uint b = tBin[j * gW + i];
+				if (b == 0xFFFFu) continue;
+				uint4 ci = sCellInfo[cellRow + sColCell[i]];
+				bool isPhaseA = (b > ci.y) || (b == ci.y && ((jShift | i) <= ci.z));
+				if (isPhaseA || b > thr) ++a;
+				else if (b == thr) ++t;
+			}
 		}
 		InterlockedAdd(gsRowA, a);
 		InterlockedAdd(gsRowT, t);
@@ -404,17 +429,37 @@ void CSCompact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 	bool live = (gOnlyIfFilt == 0 || uState[S_FILT].x != 0) && (uState[S_STOP].x == 0);
 	uint j = gid.x;
 	uint thr = live ? uState[S_THR].x : 0u;
+	bool strat = live && (gNCells > 1u) && (uState[S_STRAT].y != 0u);
 	uint seg = (gW + 255) / 256;
 	uint i0 = min(gi * seg, gW), i1 = min(i0 + seg, gW);
 	uint a = 0, t = 0;
 	if (live)
-		for (uint i = i0; i < i1; ++i)
+	{
+		if (!strat)
 		{
-			uint b = tBin[j * gW + i];
-			if (b == 0xFFFFu) continue;
-			if (b > thr) ++a;
-			else if (b == thr) ++t;
+			for (uint i = i0; i < i1; ++i)
+			{
+				uint b = tBin[j * gW + i];
+				if (b == 0xFFFFu) continue;
+				if (b > thr) ++a;
+				else if (b == thr) ++t;
+			}
 		}
+		else
+		{
+			uint cellRow = sRowCell[j] * gCellsX;
+			uint jShift = j << 16;
+			for (uint i = i0; i < i1; ++i)
+			{
+				uint b = tBin[j * gW + i];
+				if (b == 0xFFFFu) continue;
+				uint4 ci = sCellInfo[cellRow + sColCell[i]];
+				bool isPhaseA = (b > ci.y) || (b == ci.y && ((jShift | i) <= ci.z));
+				if (isPhaseA || b > thr) ++a;
+				else if (b == thr) ++t;
+			}
+		}
+	}
 	gsSegT[gi] = t;
 	GroupMemoryBarrierWithGroupSync();
 	if (gi == 0)
@@ -436,17 +481,43 @@ void CSCompact(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 	if (!live) return;
 	uint idx = row.z + gsSegS[gi];
 	int used = 0;
-	for (uint i2 = i0; i2 < i1; ++i2)
+	if (!strat)
 	{
-		uint b2 = tBin[j * gW + i2];
-		if (b2 == 0xFFFFu || b2 < thr) continue;
-		if (b2 == thr)
+		for (uint i2 = i0; i2 < i1; ++i2)
 		{
-			if (used >= allowed) continue;
-			++used;
+			uint b2 = tBin[j * gW + i2];
+			if (b2 == 0xFFFFu || b2 < thr) continue;
+			if (b2 == thr)
+			{
+				if (used >= allowed) continue;
+				++used;
+			}
+			uPts[idx] = i2 | (j << 13);
+			++idx;
 		}
-		uPts[idx] = i2 | (j << 13);
-		++idx;
+	}
+	else
+	{
+		uint cellRow2 = sRowCell[j] * gCellsX;
+		uint jShift2 = j << 16;
+		for (uint i2 = i0; i2 < i1; ++i2)
+		{
+			uint b2 = tBin[j * gW + i2];
+			if (b2 == 0xFFFFu) continue;
+			uint4 ci2 = sCellInfo[cellRow2 + sColCell[i2]];
+			bool isPhaseA2 = (b2 > ci2.y) || (b2 == ci2.y && ((jShift2 | i2) <= ci2.z));
+			if (!isPhaseA2)
+			{
+				if (b2 < thr) continue;
+				if (b2 == thr)
+				{
+					if (used >= allowed) continue;
+					++used;
+				}
+			}
+			uPts[idx] = i2 | (j << 13);
+			++idx;
+		}
 	}
 }
 
@@ -623,6 +694,8 @@ void CSGate()
 		uState[S_FLAGS] = uint2(0u, 0u);
 		uState[S_COUNTS] = uint2(0u, 0u);
 		uState[S_PASS] = uint2(0u, 0u);
+		uState[S_STRAT] = uint2(0u, 0u);
+		uState[S_STRAT2] = uint2(0u, 0u);
 		PutD(S_SIGMA, gMinScaleFilt);
 	}
 }
@@ -640,7 +713,11 @@ void CSNormal(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 	if (live)
 	{
 		double gain = GetD(S_GAIN), sigma = GetD(S_SIGMA);
+		// Mechanism 3.1-C: iter == 0 (S_PASS.y == 0) stays Huber for convex warmup; iter >= 1 uses Tukey biweight (kTukey = 4.685) when enabled.
+		bool useTukey = (gTukeyBiweight != 0u) && (uState[S_PASS].y > 0u);
 		double c = gHuberK * sigma;
+		double cTukey = 4.685L * sigma;
+		double invCTukey = (useTukey && cTukey > 0.0L) ? RcpD(cTukey) : 0.0L;
 		uint base = gid.x * 1024 + gi * 16;
 		for (uint q = 0; q < 16; ++q)
 		{
@@ -652,7 +729,15 @@ void CSNormal(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 			double X = LD(pg.X), Y = LD(pg.Y), T = LD(pg.T), GX = LD(pg.GX), GY = LD(pg.GY);
 			double r = LD(uRes[k].xy);
 			double a = abs(r);
-			double wt = a <= c ? 1.0L : c * RcpD(a);
+			double wt = 0.0L;
+			if (!useTukey)
+				wt = a <= c ? 1.0L : c * RcpD(a);
+			else if (a < cTukey)
+			{
+				double u = a * invCTukey;
+				double oneMinusU2 = 1.0L - u * u;
+				wt = oneMinusU2 * oneMinusU2;
+			}
 			double J[6];
 			J[0] = gain * GX;
 			J[1] = gain * GY;
@@ -947,5 +1032,304 @@ void CSPre(uint3 dt : SV_DispatchThreadID)
 	uint o = dt.y * gW + dt.x;
 	uFiltA[o] = (float)Binomial16(tA, (int)dt.x, (int)dt.y);
 	uFiltB[o] = (float)Binomial16(tB, (int)dt.x, (int)dt.y);
+}
+)HLSL";
+
+// Mechanism 3C spatially stratified candidate selection kernels, compiled apart from kRefineHlsl so uCellInfo (u0)
+// never collides with uBin (u0) while reading tBin (t5, FL 11.0 safe: no TypedUAVLoadAdditionalFormats).
+// Exact pixel-for-pixel match with PhotometricRefine.cpp::SelectCandidates (descending bin, raster-order ties,
+// per-cell quota = target / activeCells + global leftover fill).
+static const char* const kStratHlsl =
+R"HLSL(
+cbuffer RefineCB : register(b0)
+{
+	uint gW, gH, gUseMask, gGridW;
+	uint gBicubic, gNGeo, gNPar, gFade;
+	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
+	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
+	uint gCellsX, gCellsY, gPad1, gPad2;
+};
+
+Buffer<uint> tBin : register(t5);
+StructuredBuffer<uint4> sCellRect : register(t8);
+
+RWStructuredBuffer<uint4> uCellInfo : register(u0);
+RWStructuredBuffer<uint> uHist : register(u1);
+RWStructuredBuffer<uint2> uState : register(u6);
+
+#define S_STOP 0
+#define S_FLAGS 1
+#define S_COUNTS 2
+#define S_THR 3
+#define S_FILT 31
+#define S_STRAT 32
+#define S_STRAT2 33
+
+// S1. Count valid candidates inside each spatial cell rectangle [x0, x1) x [y0, y1).
+groupshared uint gsCntSum;
+[numthreads(256, 1, 1)]
+void CSStratCellCount(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+	bool live = ((gOnlyIfFilt == 0u) || (uState[S_FILT].x != 0u)) && (gid.x < gNCells);
+	if (gi == 0u) gsCntSum = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	if (live)
+	{
+		uint4 rect = sCellRect[gid.x];
+		uint x0 = rect.x, x1 = rect.y, y0 = rect.z, y1 = rect.w;
+		uint cellW = (x1 > x0) ? (x1 - x0) : 0u;
+		uint cellH = (y1 > y0) ? (y1 - y0) : 0u;
+		uint totalPx = cellW * cellH;
+		uint localCnt = 0u;
+		if (cellW > 0u)
+		{
+			for (uint idx = gi; idx < totalPx; idx += 256u)
+			{
+				uint ly = idx / cellW;
+				uint lx = idx - ly * cellW;
+				if (tBin[(y0 + ly) * gW + (x0 + lx)] != 0xFFFFu)
+					++localCnt;
+			}
+		}
+		if (localCnt != 0u) InterlockedAdd(gsCntSum, localCnt);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && live) uCellInfo[gid.x] = uint4(gsCntSum, 4096u, 0u, 0u);
+}
+
+// S2. Compute total candidates, activeCells, per-cell quota, and leftover budget.
+// When cand <= gTarget or quota == 0, computes global (thr, ties) directly (S_STRAT.y = 0).
+// Otherwise sets S_STRAT = (quota, 1), S_STRAT2 = (leftover, activeCells) and zeroes uHist for remHist.
+groupshared uint gsQuotaHist[4096];
+groupshared uint gsActiveCells;
+groupshared uint gsQuotaVal;
+groupshared uint gsSelectedA;
+groupshared uint gsStratGo;
+[numthreads(1024, 1, 1)]
+void CSStratQuota(uint gi : SV_GroupIndex)
+{
+	bool live = (gOnlyIfFilt == 0u) || (uState[S_FILT].x != 0u);
+	if (live)
+		for (uint b = gi; b < 4096u; b += 1024u) gsQuotaHist[b] = uHist[b];
+	if (gi == 0u) { gsActiveCells = 0u; gsQuotaVal = 0u; gsSelectedA = 0u; gsStratGo = 0u; }
+	GroupMemoryBarrierWithGroupSync();
+	if (live)
+	{
+		uint localAct = 0u;
+		for (uint cid = gi; cid < gNCells; cid += 1024u)
+			if (uCellInfo[cid].x > 0u) ++localAct;
+		if (localAct != 0u) InterlockedAdd(gsActiveCells, localAct);
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && live)
+	{
+		uint cand = 0u;
+		for (uint k = 0u; k < 4096u; ++k) cand += gsQuotaHist[k];
+		uState[S_COUNTS] = uint2(cand, 0u);
+		if (cand < gMinPixels)
+		{
+			uState[S_FLAGS] = uint2(1u, 0u);
+			uState[S_STOP] = uint2(1u, 0u);
+			uState[S_STRAT] = uint2(0u, 0u);
+			uState[S_STRAT2] = uint2(0u, 0u);
+		}
+		else
+		{
+			uint act = gsActiveCells;
+			uint quota = (act > 0u) ? (gTarget / act) : gTarget;
+			if (cand <= gTarget || quota == 0u)
+			{
+				int thr = 4095;
+				uint above = 0u;
+				[loop] while (thr > 0 && above + gsQuotaHist[thr] < gTarget)
+				{
+					above += gsQuotaHist[thr];
+					--thr;
+				}
+				uState[S_THR] = uint2((uint)thr, gTarget > above ? gTarget - above : 0u);
+				uState[S_STRAT] = uint2(0u, 0u);
+				uState[S_STRAT2] = uint2(0u, act);
+			}
+			else
+			{
+				gsQuotaVal = quota;
+				gsStratGo = 1u;
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	bool stratGo = live && (gsStratGo != 0u);
+	if (stratGo)
+	{
+		uint quota = gsQuotaVal;
+		uint localSel = 0u;
+		for (uint cid2 = gi; cid2 < gNCells; cid2 += 1024u)
+			localSel += min(quota, uCellInfo[cid2].x);
+		if (localSel != 0u) InterlockedAdd(gsSelectedA, localSel);
+		for (uint b2 = gi; b2 < 4096u; b2 += 1024u) uHist[b2] = 0u;
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && stratGo)
+	{
+		uint selA = gsSelectedA;
+		uint leftover = gTarget > selA ? (gTarget - selA) : 0u;
+		uState[S_STRAT] = uint2(gsQuotaVal, 1u);
+		uState[S_STRAT2] = uint2(leftover, gsActiveCells);
+	}
+}
+
+// S3. Per-cell Phase A threshold + exact raster-order tie cutoff position ((y << 16) | x) + remaining histogram.
+groupshared uint gsCellHist[4096];
+groupshared uint gsSegHits[256];
+groupshared uint gsCellThr;
+groupshared uint gsCellTies;
+groupshared uint gsCellTiePos;
+groupshared uint gsNeedScan;
+[numthreads(256, 1, 1)]
+void CSStratPhaseA(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+	bool live = ((gOnlyIfFilt == 0u) || (uState[S_FILT].x != 0u)) && (uState[S_STOP].x == 0u) && (uState[S_STRAT].y != 0u) && (gid.x < gNCells);
+	uint cid = gid.x;
+	uint quota = live ? uState[S_STRAT].x : 0u;
+	uint cnt = live ? uCellInfo[cid].x : 0u;
+	bool needHist = live && (cnt > quota) && (quota > 0u);
+	if (live && !needHist && gi == 0u)
+		uCellInfo[cid] = (cnt == 0u) ? uint4(0u, 4096u, 0u, 0u) : uint4(cnt, 0u, 0xFFFFFFFFu, 0u);
+	if (needHist)
+		for (uint b0 = gi; b0 < 4096u; b0 += 256u) gsCellHist[b0] = 0u;
+	GroupMemoryBarrierWithGroupSync();
+	uint x0 = 0u, x1 = 0u, y0 = 0u, y1 = 0u, cellW = 0u, cellH = 0u, totalPx = 0u;
+	if (needHist)
+	{
+		uint4 rect = sCellRect[cid];
+		x0 = rect.x; x1 = rect.y; y0 = rect.z; y1 = rect.w;
+		cellW = (x1 > x0) ? (x1 - x0) : 0u;
+		cellH = (y1 > y0) ? (y1 - y0) : 0u;
+		totalPx = cellW * cellH;
+		if (cellW > 0u)
+		{
+			for (uint idx = gi; idx < totalPx; idx += 256u)
+			{
+				uint ly = idx / cellW;
+				uint lx = idx - ly * cellW;
+				uint b = tBin[(y0 + ly) * gW + (x0 + lx)];
+				if (b != 0xFFFFu) InterlockedAdd(gsCellHist[b], 1u);
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && needHist)
+	{
+		int thr = 4095;
+		uint above = 0u;
+		[loop] while (thr > 0 && above + gsCellHist[thr] < quota)
+		{
+			above += gsCellHist[thr];
+			--thr;
+		}
+		uint ties = quota - above;
+		gsCellThr = (uint)thr;
+		gsCellTies = ties;
+		if (ties >= gsCellHist[thr])
+		{
+			gsCellTiePos = 0xFFFFFFFFu;
+			gsNeedScan = 0u;
+		}
+		else
+		{
+			gsCellTiePos = 0u;
+			gsNeedScan = 1u;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	uint cellThr = needHist ? gsCellThr : 0u;
+	uint cellTies = needHist ? gsCellTies : 0u;
+	bool needScan = needHist && (gsNeedScan != 0u) && (cellW > 0u);
+	uint seg = needScan ? ((totalPx + 255u) / 256u) : 0u;
+	uint idx0 = needScan ? min(gi * seg, totalPx) : 0u;
+	uint idx1 = needScan ? min(idx0 + seg, totalPx) : 0u;
+	uint hits = 0u;
+	if (needScan)
+	{
+		for (uint idx2 = idx0; idx2 < idx1; ++idx2)
+		{
+			uint ly2 = idx2 / cellW;
+			uint lx2 = idx2 - ly2 * cellW;
+			if (tBin[(y0 + ly2) * gW + (x0 + lx2)] == cellThr) ++hits;
+		}
+	}
+	gsSegHits[gi] = hits;
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && needScan)
+	{
+		uint run = 0u;
+		for (uint q = 0u; q < 256u; ++q)
+		{
+			uint v = gsSegHits[q];
+			gsSegHits[q] = run;
+			run += v;
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (needScan)
+	{
+		uint before = gsSegHits[gi];
+		if (before < cellTies && cellTies <= before + hits)
+		{
+			uint acc = before;
+			for (uint idx3 = idx0; idx3 < idx1; ++idx3)
+			{
+				uint ly3 = idx3 / cellW;
+				uint lx3 = idx3 - ly3 * cellW;
+				if (tBin[(y0 + ly3) * gW + (x0 + lx3)] == cellThr)
+				{
+					++acc;
+					if (acc == cellTies)
+					{
+						gsCellTiePos = ((y0 + ly3) << 16) | (x0 + lx3);
+						break;
+					}
+				}
+			}
+		}
+	}
+	GroupMemoryBarrierWithGroupSync();
+	if (gi == 0u && needHist) uCellInfo[cid] = uint4(cnt, cellThr, gsCellTiePos, 0u);
+	if (needHist)
+	{
+		for (uint b1 = gi; b1 < 4096u; b1 += 256u)
+		{
+			uint rem = 0u;
+			if (b1 < cellThr) rem = gsCellHist[b1];
+			else if (b1 == cellThr) rem = (gsCellHist[b1] > cellTies) ? (gsCellHist[b1] - cellTies) : 0u;
+			if (rem != 0u) InterlockedAdd(uHist[b1], rem);
+		}
+	}
+}
+
+// S4. Phase B global leftover threshold on remHist (uHist).
+groupshared uint gsGlobHist[4096];
+[numthreads(1024, 1, 1)]
+void CSStratGlobThr(uint gi : SV_GroupIndex)
+{
+	bool live = ((gOnlyIfFilt == 0u) || (uState[S_FILT].x != 0u)) && (uState[S_STOP].x == 0u) && (uState[S_STRAT].y != 0u);
+	if (live)
+		for (uint b = gi; b < 4096u; b += 1024u) gsGlobHist[b] = uHist[b];
+	GroupMemoryBarrierWithGroupSync();
+	if (gi != 0u || !live) return;
+	uint leftover = uState[S_STRAT2].x;
+	if (leftover == 0u)
+	{
+		uState[S_THR] = uint2(4096u, 0u);
+		return;
+	}
+	int thr = 4095;
+	uint above = 0u;
+	[loop] while (thr > 0 && above + gsGlobHist[thr] < leftover)
+	{
+		above += gsGlobHist[thr];
+		--thr;
+	}
+	uState[S_THR] = uint2((uint)thr, leftover > above ? leftover - above : 0u);
 }
 )HLSL";

@@ -37,16 +37,18 @@ namespace CameraModel
 
 		enum Kernel
 		{
-			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kGate, kPre, kKernels
+			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kGate, kPre,
+			kStratCellCount, kStratQuota, kStratPhaseA, kStratGlobThr, kKernels
 		};
 		const char* const kEntry[kKernels] = {
 			"CSClear", "CSCand", "CSThr", "CSRowCount", "CSRowPrefix", "CSCompact", "CSResid", "CSMedian", "CSNormal", "CSSolve", "CSVerify", "CSFinal",
-			"CSGate", "CSPre"
+			"CSGate", "CSPre",
+			"CSStratCellCount", "CSStratQuota", "CSStratPhaseA", "CSStratGlobThr"
 		};
 
 		// State slots (uint2 each), as the HLSL.
 		const int kStop = 0, kFlags = 1, kCounts = 2, kPass = 4, kP = 5, kGain = 14, kOffset = 15, kSigma = 16, kLast = 17, kBefore = 18,
-			kAfter = 19, kBoth = 20, kP0 = 22, kFilt = 31, kStateSlots = 32;
+			kAfter = 19, kBoth = 20, kP0 = 22, kFilt = 31, kStrat = 32, kStrat2 = 33, kStateSlots = 34;
 		const int kMaxWidth = 8191, kMaxHeight = 2304;   // 13-bit packed column; the row-prefix kernel's groupshared rows
 
 		// Exact 2D central-difference white-noise SD attenuation of [1 2 1]/4 (x) [1 2 1]/4 (matches PhotometricRefine.cpp).
@@ -63,7 +65,8 @@ namespace CameraModel
 			uint32_t w, h, useMask, gridW;
 			uint32_t bicubic, nGeo, nPar, fade;
 			uint32_t target, minPixels, maxIter, onlyIfFilt;
-			uint32_t numGroups, candUntiled, pad1, pad2;
+			uint32_t numGroups, candUntiled, tukeyBiweight, nCells;
+			uint32_t cellsX, cellsY, pad1, pad2;
 			double s, invS;
 			double inv2S, k;
 			double cx, cy;
@@ -111,10 +114,11 @@ namespace CameraModel
 				b.ok = true;
 				const std::string src = RefineHlslSource();
 				const std::string preSrc = kPreHlsl;   // the pre-filter pass: its own source (UAV registers of its own)
+				const std::string stratSrc = kStratHlsl;   // Mechanism 3C spatial stratification passes (u0 = uCellInfo)
 				for (int e = 0; e < kKernels && b.ok; ++e)
 				{
 					ComPtr<ID3DBlob> err;
-					const std::string& kernelSrc = e == kPre ? preSrc : src;
+					const std::string& kernelSrc = (e == kPre) ? preSrc : ((e >= kStratCellCount) ? stratSrc : src);
 					const HRESULT hr = D3DCompile(kernelSrc.data(), kernelSrc.size(), "PhotometricRefineGpu", nullptr, nullptr, kEntry[e], "cs_5_0",
 						D3DCOMPILE_IEEE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &b.blob[e], &err);
 					if (FAILED(hr))
@@ -323,6 +327,7 @@ namespace CameraModel
 		Buf bin, hist, row, pts, res, part, state, ptGeom;   // u0..u7 (bin also t5 SRV)
 		Buf filtA, filtB;                                    // pre-filtered planes: u0 / u1 of CSPre, then t6 / t7
 		Buf colBx, rowBy, cell;                              // t2..t4
+		Buf colCell, rowCell, cellRect, cellInfo;            // Mechanism 3C (allocated only when nCells > 1): t8..t10 / u0 in kStratHlsl
 		ComPtr<ID3D11Buffer> staging;
 		ComPtr<ID3D11Query> done;
 		GpuSpanTimers gpuTimers;
@@ -349,6 +354,30 @@ namespace CameraModel
 			}
 		} tabKey;
 
+		// Cache key for Mechanism 3C spatial cell tables (colCell, rowCell, cellRect); unused when nCells <= 1.
+		struct StratTabKey
+		{
+			bool valid = false;
+			int w = 0, h = 0;
+			double s = 0, left = 0, top = 0, right = 0, bottom = 0, margin = 0;
+			bool useMask = false;
+			double blockSize = 0;
+			int gridW = 0, gridH = 0;
+			int cellsX = 0, cellsY = 0;
+			ID3D11Buffer* colCellBuf = nullptr;
+			ID3D11Buffer* rowCellBuf = nullptr;
+			ID3D11Buffer* cellRectBuf = nullptr;
+			bool operator==(const StratTabKey& o) const
+			{
+				return valid && o.valid && w == o.w && h == o.h && s == o.s
+					&& left == o.left && top == o.top && right == o.right && bottom == o.bottom
+					&& margin == o.margin && useMask == o.useMask
+					&& (!useMask || (blockSize == o.blockSize && gridW == o.gridW && gridH == o.gridH))
+					&& cellsX == o.cellsX && cellsY == o.cellsY
+					&& colCellBuf == o.colCellBuf && rowCellBuf == o.rowCellBuf && cellRectBuf == o.cellRectBuf;
+			}
+		} stratTabKey;
+
 		// The pending call.
 		bool pending = false;       // a submission is in flight
 		bool isFinal = false;       // the result is already final (nothing queued)
@@ -360,6 +389,7 @@ namespace CameraModel
 		bool fade = false;
 		std::vector<int32_t> colTab, rowTab;
 		std::vector<uint32_t> cellTab;
+		std::vector<uint32_t> colCellTab, rowCellTab, cellRectTab;
 		std::vector<uint32_t> stateInit;
 
 		// GEM-142: 16-bit typed R16_UINT buffer with both UAV (CSCand write) and SRV (CSRowCount/CSCompact read).
@@ -441,6 +471,44 @@ namespace CameraModel
 			return true;
 		}
 
+		// Structured buffer with both UAV and SRV (used for Mechanism 3C per-cell thresholds: u0 in kStratHlsl, t10 in CSRowCount/CSCompact).
+		bool EnsureRwSrv(Buf& b, UINT count, UINT stride, std::string* why)
+		{
+			if (count == 0)
+				count = 1;
+			if (b.buf && b.count >= count && b.stride == stride)
+				return true;
+			b.buf.Reset();
+			b.uav.Reset();
+			b.srv.Reset();
+			D3D11_BUFFER_DESC bd = {};
+			bd.ByteWidth = count * stride;
+			bd.Usage = D3D11_USAGE_DEFAULT;
+			bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+			bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+			bd.StructureByteStride = stride;
+			D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+			ud.Format = DXGI_FORMAT_UNKNOWN;
+			ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+			ud.Buffer.NumElements = count;
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd = {};
+			sd.Format = DXGI_FORMAT_UNKNOWN;
+			sd.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+			sd.Buffer.NumElements = count;
+			if (FAILED(device->CreateBuffer(&bd, nullptr, &b.buf)) || FAILED(device->CreateUnorderedAccessView(b.buf.Get(), &ud, &b.uav))
+				|| FAILED(device->CreateShaderResourceView(b.buf.Get(), &sd, &b.srv)))
+			{
+				b.buf.Reset();
+				b.uav.Reset();
+				b.srv.Reset();
+				if (why) *why = "rw-srv buffer creation failed";
+				return false;
+			}
+			b.count = count;
+			b.stride = stride;
+			return true;
+		}
+
 		bool Ensure(Buf& b, UINT count, UINT stride, bool uav, std::string* why)
 		{
 			if (count == 0)
@@ -519,6 +587,10 @@ namespace CameraModel
 		addBuf(im.colBx);
 		addBuf(im.rowBy);
 		addBuf(im.cell);
+		addBuf(im.colCell);
+		addBuf(im.rowCell);
+		addBuf(im.cellRect);
+		addBuf(im.cellInfo);
 		return total;
 	}
 
@@ -667,6 +739,23 @@ namespace CameraModel
 		im.diag = 2.0 * L;
 		im.fade = o.fadeTerms;
 
+		// Mechanism 3C: exact aspect-matched spatial stratification grid matching PhotometricRefine.cpp::SelectCandidates.
+		const double vLeft = picture.left + margin, vRight = picture.right - margin;
+		const double vTop = picture.top + margin, vBottom = picture.bottom - margin;
+		const double vW = vRight - vLeft, vH = vBottom - vTop;
+		int cellsX = 1, cellsY = 1;
+		if (o.quadrantMinShare > 0.0 && IsFiniteBits(o.quadrantMinShare) && vW > 0.0 && vH > 0.0 && w > 2 && h > 2)
+		{
+			const double qShare = (std::min)(1.0, (std::max)(1e-4, o.quadrantMinShare));
+			const int totalCells = (std::max)(1, static_cast<int>(std::lround(1.0 / qShare)) * 4);
+			cellsX = (std::max)(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(totalCells) * vW / vH) + 0.5)));
+			cellsX = (std::min)(cellsX, w - 2);
+			cellsY = (std::max)(1, static_cast<int>(std::lround(static_cast<double>(totalCells) / static_cast<double>(cellsX))));
+			cellsY = (std::min)(cellsY, h - 2);
+		}
+		const uint32_t nCells = static_cast<uint32_t>(cellsX) * static_cast<uint32_t>(cellsY);
+		const bool useStrat = nCells > 1u;
+
 		std::string e;
 		const UINT planeCount = static_cast<UINT>(w) * static_cast<UINT>(h);
 		if (!im.EnsureTypedR16(im.bin, planeCount, &e) || !im.EnsureFloatPlane(im.filtA, planeCount, &e) || !im.EnsureFloatPlane(im.filtB, planeCount, &e)
@@ -674,7 +763,11 @@ namespace CameraModel
 			|| !im.Ensure(im.pts, target, 4, true, &e) || !im.Ensure(im.res, target, 16, true, &e) || !im.Ensure(im.part, numGroups * 32u, 8, true, &e)
 			|| !im.Ensure(im.ptGeom, target, 40, true, &e)
 			|| !im.Ensure(im.colBx, static_cast<UINT>(w), 4, false, &e) || !im.Ensure(im.rowBy, static_cast<UINT>(h), 4, false, &e)
-			|| !im.Ensure(im.cell, static_cast<UINT>(cells), 4, false, &e))
+			|| !im.Ensure(im.cell, static_cast<UINT>(cells), 4, false, &e)
+			|| (useStrat && (!im.Ensure(im.colCell, static_cast<UINT>(w), 4, false, &e)
+				|| !im.Ensure(im.rowCell, static_cast<UINT>(h), 4, false, &e)
+				|| !im.Ensure(im.cellRect, static_cast<UINT>(nCells), 16, false, &e)
+				|| !im.EnsureRwSrv(im.cellInfo, static_cast<UINT>(nCells), 16, &e))))
 		{
 			res.status = RefineStatus::SkippedNoLuma;
 			Fail(RefineGpuFailure::Ensure);
@@ -749,6 +842,10 @@ namespace CameraModel
 		cb.onlyIfFilt = 0u;
 		cb.numGroups = numGroups;
 		cb.candUntiled = m_candTiled ? 0u : 1u;
+		cb.tukeyBiweight = o.tukeyBiweight ? 1u : 0u;
+		cb.nCells = nCells;
+		cb.cellsX = static_cast<uint32_t>(cellsX);
+		cb.cellsY = static_cast<uint32_t>(cellsY);
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);
@@ -799,6 +896,84 @@ namespace CameraModel
 		box.right = static_cast<UINT>(cells) * 4u;
 		ctx->UpdateSubresource(im.cell.buf.Get(), 0, &box, im.cellTab.data(), 0, 0);
 
+		if (useStrat)
+		{
+			Impl::StratTabKey wantStrat;
+			wantStrat.valid = true;
+			wantStrat.w = w;
+			wantStrat.h = h;
+			wantStrat.s = s;
+			wantStrat.left = picture.left;
+			wantStrat.top = picture.top;
+			wantStrat.right = picture.right;
+			wantStrat.bottom = picture.bottom;
+			wantStrat.margin = margin;
+			wantStrat.useMask = useMask;
+			wantStrat.blockSize = useMask ? mask.blockSize : 0.0;
+			wantStrat.gridW = useMask ? mask.gridW : 0;
+			wantStrat.gridH = useMask ? mask.gridH : 0;
+			wantStrat.cellsX = cellsX;
+			wantStrat.cellsY = cellsY;
+			wantStrat.colCellBuf = im.colCell.buf.Get();
+			wantStrat.rowCellBuf = im.rowCell.buf.Get();
+			wantStrat.cellRectBuf = im.cellRect.buf.Get();
+			if (!(im.stratTabKey == wantStrat))
+			{
+				const double invVW = (vW > 0.0) ? static_cast<double>(cellsX) / vW : 0.0;
+				const double invVH = (vH > 0.0) ? static_cast<double>(cellsY) / vH : 0.0;
+				im.colCellTab.assign(static_cast<size_t>(w), 0u);
+				im.rowCellTab.assign(static_cast<size_t>(h), 0u);
+				std::vector<uint32_t> x0(static_cast<size_t>(cellsX), static_cast<uint32_t>(w));
+				std::vector<uint32_t> x1(static_cast<size_t>(cellsX), 0u);
+				std::vector<uint32_t> y0(static_cast<size_t>(cellsY), static_cast<uint32_t>(h));
+				std::vector<uint32_t> y1(static_cast<size_t>(cellsY), 0u);
+				for (int i = 1; i < w - 1; ++i)
+				{
+					if (im.colTab[static_cast<size_t>(i)] < 0)
+						continue;
+					const double fx = s * (i + 0.5);
+					const int cxIdx = (cellsX > 1) ? (std::min)(cellsX - 1, (std::max)(0, static_cast<int>(std::floor((fx - vLeft) * invVW)))) : 0;
+					const uint32_t ux = static_cast<uint32_t>(cxIdx);
+					im.colCellTab[static_cast<size_t>(i)] = ux;
+					x0[ux] = (std::min)(x0[ux], static_cast<uint32_t>(i));
+					x1[ux] = (std::max)(x1[ux], static_cast<uint32_t>(i + 1));
+				}
+				for (int j = 1; j < h - 1; ++j)
+				{
+					if (im.rowTab[static_cast<size_t>(j)] < 0)
+						continue;
+					const double fy = s * (j + 0.5);
+					const int cyIdx = (cellsY > 1) ? (std::min)(cellsY - 1, (std::max)(0, static_cast<int>(std::floor((fy - vTop) * invVH)))) : 0;
+					const uint32_t uy = static_cast<uint32_t>(cyIdx);
+					im.rowCellTab[static_cast<size_t>(j)] = uy;
+					y0[uy] = (std::min)(y0[uy], static_cast<uint32_t>(j));
+					y1[uy] = (std::max)(y1[uy], static_cast<uint32_t>(j + 1));
+				}
+				im.cellRectTab.assign(static_cast<size_t>(nCells) * 4u, 0u);
+				for (int cyIdx = 0; cyIdx < cellsY; ++cyIdx)
+				{
+					for (int cxIdx = 0; cxIdx < cellsX; ++cxIdx)
+					{
+						const size_t cid = static_cast<size_t>(cyIdx) * static_cast<size_t>(cellsX) + static_cast<size_t>(cxIdx);
+						if (x0[cxIdx] < x1[cxIdx] && y0[cyIdx] < y1[cyIdx])
+						{
+							im.cellRectTab[cid * 4u + 0u] = x0[cxIdx];
+							im.cellRectTab[cid * 4u + 1u] = x1[cxIdx];
+							im.cellRectTab[cid * 4u + 2u] = y0[cyIdx];
+							im.cellRectTab[cid * 4u + 3u] = y1[cyIdx];
+						}
+					}
+				}
+				box.right = static_cast<UINT>(w) * 4u;
+				ctx->UpdateSubresource(im.colCell.buf.Get(), 0, &box, im.colCellTab.data(), 0, 0);
+				box.right = static_cast<UINT>(h) * 4u;
+				ctx->UpdateSubresource(im.rowCell.buf.Get(), 0, &box, im.rowCellTab.data(), 0, 0);
+				box.right = static_cast<UINT>(nCells) * 16u;
+				ctx->UpdateSubresource(im.cellRect.buf.Get(), 0, &box, im.cellRectTab.data(), 0, 0);
+				im.stratTabKey = wantStrat;
+			}
+		}
+
 		if (m_timing || ComputeOnce::Enabled())
 		{
 			im.timingToken = im.gpuTimers.Begin(im.device.Get(), "photometric_refine");
@@ -806,34 +981,61 @@ namespace CameraModel
 		}
 		ID3D11Buffer* cbsBase[1] = { im.cb.Get() };
 		ID3D11Buffer* cbsFilt[1] = { im.cbFilt.Get() };
-		ID3D11ShaderResourceView* srvsRaw[8] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
-			nullptr, nullptr };
-		ID3D11ShaderResourceView* srvsFilt[8] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
-			im.filtA.srv.Get(), im.filtB.srv.Get() };
+		ID3D11ShaderResourceView* srvsRaw[11] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
+			nullptr, nullptr, nullptr, nullptr, nullptr };
+		ID3D11ShaderResourceView* srvsFilt[11] = { luma.from, luma.to, im.colBx.srv.Get(), im.rowBy.srv.Get(), im.cell.srv.Get(), nullptr,
+			im.filtA.srv.Get(), im.filtB.srv.Get(), nullptr, nullptr, nullptr };
 		ID3D11UnorderedAccessView* uavs[8] = { im.bin.uav.Get(), im.hist.uav.Get(), im.row.uav.Get(), im.pts.uav.Get(), im.res.uav.Get(),
 			im.part.uav.Get(), im.state.uav.Get(), im.ptGeom.uav.Get() };
 		ID3D11UnorderedAccessView* nullBinUav = nullptr;
 		ID3D11ShaderResourceView* binSrv = im.bin.srv.Get();
+		ID3D11UnorderedAccessView* cellInfoUav = useStrat ? im.cellInfo.uav.Get() : nullptr;
+		ID3D11ShaderResourceView* cellRectSrv = useStrat ? im.cellRect.srv.Get() : nullptr;
+		ID3D11ShaderResourceView* stratCompactSrvs[3] = {
+			useStrat ? im.colCell.srv.Get() : nullptr,
+			useStrat ? im.rowCell.srv.Get() : nullptr,
+			useStrat ? im.cellInfo.srv.Get() : nullptr
+		};
 		auto run = [&](Kernel k, UINT x, UINT y) {
 			ctx->CSSetShader(im.cs[k].Get(), nullptr, 0);
 			ctx->Dispatch(x, y, 1);
 			GpuAttribution::NoteExternal(kEntry[k], "photometric_refine");   // compute-once detector 3: raw D3D11 pass
 		};
+		auto runSelectAndResid = [&]() {
+			run(kClear, 64, 1);
+			run(kCand, static_cast<UINT>((w + 63) / 64), static_cast<UINT>((h + 63) / 64));
+			if (!useStrat)
+			{
+				run(kThr, 1, 1);
+				// Transition im.bin from UAV u0 (write-only in CSCand) to SRV t5 (read-only in CSRowCount/CSCompact).
+				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+				ctx->CSSetShaderResources(5, 1, &binSrv);
+			}
+			else
+			{
+				// Transition im.bin u0 -> t5, bind u0 = cellInfo UAV and t8 = cellRect SRV for Mechanism 3C passes.
+				ctx->CSSetUnorderedAccessViews(0, 1, &cellInfoUav, nullptr);
+				ctx->CSSetShaderResources(5, 1, &binSrv);
+				ctx->CSSetShaderResources(8, 1, &cellRectSrv);
+				run(kStratCellCount, nCells, 1);
+				run(kStratQuota, 1, 1);
+				run(kStratPhaseA, nCells, 1);
+				run(kStratGlobThr, 1, 1);
+				// Transition im.cellInfo u0 -> t10 and bind t8 = colCell, t9 = rowCell for CSRowCount / CSCompact.
+				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+				ctx->CSSetShaderResources(8, 3, stratCompactSrvs);
+			}
+			run(kRowCount, static_cast<UINT>(h), 1);
+			run(kRowPrefix, 1, 1);
+			run(kCompact, static_cast<UINT>(h), 1);
+			run(kResid, (target + 63u) / 64u, 1);
+			run(kMedian, 1, 1);
+		};
 		// Phase 0: measure candidates and initial robustSigma on UNBLURRED raw planes first.
 		ctx->CSSetConstantBuffers(0, 1, cbsBase);
 		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
-		ctx->CSSetShaderResources(0, 8, srvsRaw);
-		run(kClear, 64, 1);
-		run(kCand, static_cast<UINT>((w + 63) / 64), static_cast<UINT>((h + 63) / 64));
-		run(kThr, 1, 1);
-		// Transition im.bin from UAV u0 (write-only in CSCand) to SRV t5 (read-only in CSRowCount/CSCompact).
-		ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
-		ctx->CSSetShaderResources(5, 1, &binSrv);
-		run(kRowCount, static_cast<UINT>(h), 1);
-		run(kRowPrefix, 1, 1);
-		run(kCompact, static_cast<UINT>(h), 1);
-		run(kResid, (target + 63u) / 64u, 1);
-		run(kMedian, 1, 1);
+		ctx->CSSetShaderResources(0, 11, srvsRaw);
+		runSelectAndResid();
 
 		// Physics-derived noise-activation gate: set S_FILT when 2D halved-gradient noise RMS > minGradientCodes / 2
 		// (robustSigma > (0.5 * sqrt(2)) * minGradientCodes).
@@ -841,25 +1043,16 @@ namespace CameraModel
 
 		// Filtered setup stage (no-ops immediately when S_FILT == 0): CSPre writes filtA/filtB, then re-selects
 		// candidates with attenuated threshold and computes pass-0 residuals on filtered planes.
-		ID3D11ShaderResourceView* preSrvs[8] = { luma.from, luma.to, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+		ID3D11ShaderResourceView* preSrvs[11] = { luma.from, luma.to, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 		ID3D11UnorderedAccessView* preUavs[8] = { im.filtA.uav.Get(), im.filtB.uav.Get(), im.state.uav.Get(),
 			nullptr, nullptr, nullptr, nullptr, nullptr };
 		ctx->CSSetConstantBuffers(0, 1, cbsFilt);
-		ctx->CSSetShaderResources(0, 8, preSrvs);
+		ctx->CSSetShaderResources(0, 11, preSrvs);
 		ctx->CSSetUnorderedAccessViews(0, 8, preUavs, nullptr);
 		run(kPre, static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16));
 		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
-		ctx->CSSetShaderResources(0, 8, srvsFilt);
-		run(kClear, 64, 1);
-		run(kCand, static_cast<UINT>((w + 63) / 64), static_cast<UINT>((h + 63) / 64));
-		run(kThr, 1, 1);
-		ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
-		ctx->CSSetShaderResources(5, 1, &binSrv);
-		run(kRowCount, static_cast<UINT>(h), 1);
-		run(kRowPrefix, 1, 1);
-		run(kCompact, static_cast<UINT>(h), 1);
-		run(kResid, (target + 63u) / 64u, 1);
-		run(kMedian, 1, 1);
+		ctx->CSSetShaderResources(0, 11, srvsFilt);
+		runSelectAndResid();
 
 		// Shared Gauss-Newton loop (runs on raw planes when S_FILT == 0, filtered planes when S_FILT == 1).
 		ctx->CSSetConstantBuffers(0, 1, cbsBase);
@@ -876,9 +1069,9 @@ namespace CameraModel
 		run(kVerify, numGroups, 1);
 		run(kFinal, 1, 1);
 		ID3D11UnorderedAccessView* nullUav[8] = {};
-		ID3D11ShaderResourceView* nullSrv[8] = {};
+		ID3D11ShaderResourceView* nullSrv[11] = {};
 		ctx->CSSetUnorderedAccessViews(0, 8, nullUav, nullptr);
-		ctx->CSSetShaderResources(0, 8, nullSrv);
+		ctx->CSSetShaderResources(0, 11, nullSrv);
 		ctx->CSSetShader(nullptr, nullptr, 0);
 		if (im.timed)
 			im.gpuTimers.End(im.timingToken);

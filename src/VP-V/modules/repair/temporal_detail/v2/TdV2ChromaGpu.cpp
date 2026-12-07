@@ -7734,25 +7734,30 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2aHdr += ChromaShaders::kPassChromaCellStatsHeader;
 				chromaCoreHeaderCache_.c2aHdr = std::move(c2aHdr);
 			}
-			pl_shader_desc d2a[21] = {
-				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
-				VpvGpu::Sampled("ref_l_0", sc.refL[0]), VpvGpu::Sampled("ref_l_1", sc.refL[1]), VpvGpu::Sampled("ref_l_2", sc.refL[2]),
-				VpvGpu::Sampled("ref_mh_0", sc.refMH[0]), VpvGpu::Sampled("ref_mh_1", sc.refMH[1]), VpvGpu::Sampled("ref_mh_2", sc.refMH[2]),
-				VpvGpu::Sampled("ref_flags", finalFlagsTex),
-				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
-				VpvGpu::Sampled("cell_prior", cellPriorTex),
-				VpvGpu::Sampled("face_mask", faceMaskBind),
-				VpvGpu::Sampled("rec_uv", codedRecTex),
-				VpvGpu::Sampled("cur_uv", sameCleanRec ? sc.weightsCb : codedCleanTex),
-				VpvGpu::Storage("cell_stats_cb", sc.statsCb),
-				VpvGpu::Storage("cell_stats_cr", sc.statsCr),
-				VpvGpu::Storage("cell_own_grain", sc.ownGrain),
-				VpvGpu::Storage("warp_diag", dstWarpDiag),
-				VpvGpu::Storage("proj_ir", chProjIrTex_),
-				VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_),
-				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
-			};
-			const int nD2a = useChromaFocusMap ? 21 : 20;
+			pl_shader_desc d2a[21] = {};
+			int nD2a = 0;
+			d2a[nD2a++] = VpvGpu::Sampled("cur_l", sc.curL);
+			d2a[nD2a++] = VpvGpu::Sampled("cur_mh", sc.curMH);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_l_0", sc.refL[0]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_l_1", sc.refL[1]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_l_2", sc.refL[2]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_mh_0", sc.refMH[0]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_mh_1", sc.refMH[1]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_mh_2", sc.refMH[2]);
+			d2a[nD2a++] = VpvGpu::Sampled("ref_flags", finalFlagsTex);
+			d2a[nD2a++] = VpvGpu::Sampled("motion_gate", activeMotionGateTex);
+			d2a[nD2a++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
+			d2a[nD2a++] = VpvGpu::Sampled("face_mask", faceMaskBind);
+			d2a[nD2a++] = VpvGpu::Sampled("rec_uv", codedRecTex);
+			d2a[nD2a++] = VpvGpu::Sampled("cur_uv", sameCleanRec ? sc.weightsCb : codedCleanTex);
+			if (useChromaFocusMap)
+				d2a[nD2a++] = VpvGpu::Sampled("ch_focus_map", activeFocusMapTex); // SRV #15 (<= 16 CS 5.0 samplers!)
+			d2a[nD2a++] = VpvGpu::Storage("cell_stats_cb", sc.statsCb);
+			d2a[nD2a++] = VpvGpu::Storage("cell_stats_cr", sc.statsCr);
+			d2a[nD2a++] = VpvGpu::Storage("cell_own_grain", sc.ownGrain);
+			d2a[nD2a++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
+			d2a[nD2a++] = VpvGpu::Storage("proj_ir", chProjIrTex_);
+			d2a[nD2a++] = VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_);
 			pl_shader_var v2a[22] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
@@ -7983,26 +7988,26 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		{
 			float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
-			pl_shader_desc d2b[17] = {
-				VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
-				VpvGpu::Sampled("cell_stats_cr", sc.statsCr),
-				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
-				VpvGpu::Sampled("motion_vec", motionVecTex),
-				VpvGpu::Sampled("cell_prior", cellPriorTex),
-				VpvGpu::Sampled("face_mask", faceMaskBind),
-				VpvGpu::Sampled("cell_own_grain", sc.ownGrain),
-				VpvGpu::Sampled("warp_diag", dstWarpDiag),
-				VpvGpu::Sampled("eb_prior", ebPriorTex_),
-				VpvGpu::Sampled("proj_ir", chProjIrTex_),
-				VpvGpu::Sampled("ch_ref_energy", chRefEnergyTex_),
-				VpvGpu::Storage("cell_weights_cb", sc.weightsCb),
-				VpvGpu::Storage("cell_weights_cr", sc.weightsCr),
-				VpvGpu::Storage("cell_diag_cb", sc.diagCb),
-				VpvGpu::Storage("cell_diag_cr", sc.diagCr),
-				VpvGpu::Storage("cell_diag_flags", dstDiagFlags),
-				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
-			};
-			const int nD2b = useChromaFocusMap ? 17 : 16;
+			pl_shader_desc d2b[17] = {};
+			int nD2b = 0;
+			d2b[nD2b++] = VpvGpu::Sampled("cell_stats_cb", sc.statsCb);
+			d2b[nD2b++] = VpvGpu::Sampled("cell_stats_cr", sc.statsCr);
+			d2b[nD2b++] = VpvGpu::Sampled("motion_gate", activeMotionGateTex);
+			d2b[nD2b++] = VpvGpu::Sampled("motion_vec", motionVecTex);
+			d2b[nD2b++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
+			d2b[nD2b++] = VpvGpu::Sampled("face_mask", faceMaskBind);
+			d2b[nD2b++] = VpvGpu::Sampled("cell_own_grain", sc.ownGrain);
+			d2b[nD2b++] = VpvGpu::Sampled("warp_diag", dstWarpDiag);
+			d2b[nD2b++] = VpvGpu::Sampled("eb_prior", ebPriorTex_);
+			d2b[nD2b++] = VpvGpu::Sampled("proj_ir", chProjIrTex_);
+			d2b[nD2b++] = VpvGpu::Sampled("ch_ref_energy", chRefEnergyTex_);
+			if (useChromaFocusMap)
+				d2b[nD2b++] = VpvGpu::Sampled("ch_focus_map", activeFocusMapTex); // SRV #12 (<= 16 CS 5.0 samplers!)
+			d2b[nD2b++] = VpvGpu::Storage("cell_weights_cb", sc.weightsCb);
+			d2b[nD2b++] = VpvGpu::Storage("cell_weights_cr", sc.weightsCr);
+			d2b[nD2b++] = VpvGpu::Storage("cell_diag_cb", sc.diagCb);
+			d2b[nD2b++] = VpvGpu::Storage("cell_diag_cr", sc.diagCr);
+			d2b[nD2b++] = VpvGpu::Storage("cell_diag_flags", dstDiagFlags);
 			const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
 			pl_shader_var v2b[37] = {
 				VpvGpu::Var("u_k", &uK),
@@ -8051,21 +8056,21 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
 					ChromaShaders::kPassChromaLeanDiagHeader;
 			}
-			pl_shader_desc d2ld[12] = {
-				VpvGpu::Sampled("ref_flags", finalFlagsTex),
-				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
-				VpvGpu::Sampled("cell_prior", cellPriorTex),
-				VpvGpu::Sampled("face_mask", faceMaskBind),
-				VpvGpu::Sampled("rec_uv", codedRecTex),
-				VpvGpu::Sampled("cur_uv", sameCleanRec ? sc.weightsCb : codedCleanTex),
-				VpvGpu::Sampled("luma_weights", in.lumaCellWeightsTex),
-				VpvGpu::Sampled("luma_diag_c", in.lumaCellDiagCTex),
-				VpvGpu::Storage("cell_own_grain", sc.ownGrain),
-				VpvGpu::Storage("warp_diag", dstWarpDiag),
-				VpvGpu::Storage("cell_diag_flags", dstDiagFlags),
-				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
-			};
-			const int nD2ld = useChromaFocusMap ? 12 : 11;
+			pl_shader_desc d2ld[12] = {};
+			int nD2ld = 0;
+			d2ld[nD2ld++] = VpvGpu::Sampled("ref_flags", finalFlagsTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("motion_gate", activeMotionGateTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("face_mask", faceMaskBind);
+			d2ld[nD2ld++] = VpvGpu::Sampled("rec_uv", codedRecTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("cur_uv", sameCleanRec ? sc.weightsCb : codedCleanTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("luma_weights", in.lumaCellWeightsTex);
+			d2ld[nD2ld++] = VpvGpu::Sampled("luma_diag_c", in.lumaCellDiagCTex);
+			if (useChromaFocusMap)
+				d2ld[nD2ld++] = VpvGpu::Sampled("ch_focus_map", activeFocusMapTex); // SRV #9 (all Sampled before Storage)
+			d2ld[nD2ld++] = VpvGpu::Storage("cell_own_grain", sc.ownGrain);
+			d2ld[nD2ld++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
+			d2ld[nD2ld++] = VpvGpu::Storage("cell_diag_flags", dstDiagFlags);
 			pl_shader_var v2ld[14] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),

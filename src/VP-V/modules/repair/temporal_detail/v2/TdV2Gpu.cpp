@@ -684,7 +684,7 @@ namespace Gpu
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
 		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
 		total += 3u * bR32;                     // bandRingFiniteTex_ (3x1 R32F = 12 B, allocated alongside cellRefBandEnergyTex_)
-		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxBlendRefs) : 1u;
+		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuRefs) : 1u;
 		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 9x2 RGBA32F)
 		total += (3u * ebRefMul * cells) * bRGBA32;          // ebScratchTex_ (3*cw x ch or 3*cw x 3*ch RGBA32F)
 		total += 4u * bRGBA32;                               // dummySampledTex_[0..3] (4 x 1x1 RGBA32F = 64 B, RED-BUG-3 + A4-1)
@@ -5072,7 +5072,7 @@ namespace Gpu
 					}
 					else
 					{
-						const int numRefSlots = asymBlindC ? kMaxBlendRefs : 1;
+						const int numRefSlots = asymBlindC ? kMaxGpuRefs : 1;
 						for (int rs = 0; rs < numRefSlots; ++rs)
 						{
 							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
