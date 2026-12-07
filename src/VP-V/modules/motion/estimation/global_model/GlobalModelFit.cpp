@@ -694,7 +694,7 @@ namespace CameraModel
 						}
 					}
 
-					// 3A-3 + 3.2-B2 (3-DOF 1-Hinge piecewise-linear ramp): exact weighted 3x3 OLS on inlier residuals.
+					// 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): exact weighted 3x3 OLS on inlier residuals.
 					// Recorded and returned after step checks across all axes/quartiles so pure steps classify as Step.
 					if (!anyHinge && span > 0.0 && IsFiniteBits(span))
 					{
@@ -738,7 +738,7 @@ namespace CameraModel
 								// exact end-of-span displacement divergence between the two hinged linear arms over the shorter side.
 								const double kinkPx = std::hypot(coefX[2], coefY[2]) * std::min(uMax - uc, uc - uMin) / span;
 								if ((axisPlaneCost - ssrHinge) / axisDenom > reqDropHinge
-									&& kinkPx > prec
+									&& kinkPx > absThr
 									&& kinkPx > 0.5 * highLowCornerPx)
 									anyHinge = true;
 							}
