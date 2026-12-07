@@ -111,6 +111,8 @@ namespace FastObjects
 		// during association (cleared before PushFrame returns).
 		const float* assocLumaPrev = nullptr;
 		const float* assocLumaCur = nullptr;
+		const uint16_t* assocLumaPrevU16 = nullptr;
+		const uint16_t* assocLumaCurU16 = nullptr;
 		int assocLumaW = 0;
 		int assocLumaH = 0;
 		float assocLumaScale = 2.0f;

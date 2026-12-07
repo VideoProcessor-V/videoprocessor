@@ -10,6 +10,7 @@
 #include "FastObjectTracker.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace FastObjects
@@ -1020,9 +1021,27 @@ namespace FastObjects
 		};
 
 		// Priority 0 (confirmed/coasting locked balls FIRST) & Priority 1 (tentative 2-pt tracks):
+		// When the async GPU frontier submits lagSteps > 1 ahead of workerTracker_'s last pushed frame,
+		// extrapolate the kinematic hint across lagSteps frames so ActiveTileOnly keeps fast balls centered.
+		const uint64_t lagSteps = (hasLastPushedFrame_ && in.frameIndex > lastPushedFrame_)
+			? std::min<uint64_t>(in.frameIndex - lastPushedFrame_, static_cast<uint64_t>(FastObjectGpu::kStagingRingSlots + 1))
+			: 1u;
+		const double hintDt = (in.dtFromPrevSec > 0.0) ? (in.dtFromPrevSec * static_cast<double>(lagSteps)) : in.dtFromPrevSec;
+		CameraModel::Params hintCam = in.residual.camPrevToCur;
+		if (in.residual.camPrevUsable && lagSteps > 1u)
+		{
+			for (uint64_t step = 1u; step < lagSteps; ++step)
+			{
+				bool compOk = false;
+				const CameraModel::Params nextCam = ComposeHomography(hintCam, in.residual.camPrevToCur, &compOk);
+				if (!compOk)
+					break;
+				hintCam = nextCam;
+			}
+		}
 		TrajectoryTracker::PredictedTileHint hints[kMaxTracksHardCap];
 		const uint32_t hintCount = trajectory_.CollectPredictedHints(
-			in.residual.camPrevToCur, in.residual.camPrevUsable, in.dtFromPrevSec, pic, hints, kMaxTracksHardCap);
+			hintCam, in.residual.camPrevUsable, hintDt, pic, hints, kMaxTracksHardCap);
 		for (uint32_t i = 0u; i < hintCount; ++i)
 			addRegionTiles(hints[i].cx, hints[i].cy, hints[i].padPx, hints[i].priority, hints[i].wantChroma);
 
@@ -1604,7 +1623,7 @@ namespace FastObjects
 	}
 
 	bool FastObjectTracker::PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
-		bool stageAOk, uint32_t lagFrames, const TileDispatchSummary* gpuTileMeta, bool justWokeFromP7Scout)
+		bool stageAOk, uint32_t lagFrames, const TileDispatchSummary* gpuTileMeta, bool justWokeFromP7Scout, bool dormantQ4Heartbeat)
 	{
 		SchedulerMode activeTier = SchedulerMode::ActiveT1;
 		bool wasDormant = false;
@@ -1651,7 +1670,7 @@ namespace FastObjects
 		}
 		return PostStageA(cfg, in, effResidual, effStageA, ok, activeTier,
 			wasDormant && !p7Wake,
-			sharedUnusable, lagFrames, dormantP7ScoutUsed, false, p7Wake, gpuTileMeta);
+			sharedUnusable, lagFrames, dormantP7ScoutUsed, wasDormant && !p7Wake && dormantQ4Heartbeat, p7Wake, gpuTileMeta);
 	}
 
 	bool FastObjectTracker::PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
@@ -1764,13 +1783,24 @@ namespace FastObjects
 		obs.guardGridW = effResidual.guardGridW;
 		obs.guardGridH = effResidual.guardGridH;
 		obs.guardBlockSrcPx = effResidual.guardBlockSrcPx;
-		if (effResidual.lumaPrev && effResidual.lumaCur && effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
+		if (effResidual.width > 0 && effResidual.height > 0 && effResidual.sourceScale > 0.0f)
 		{
-			obs.assocLumaPrev = effResidual.lumaPrev;
-			obs.assocLumaCur = effResidual.lumaCur;
-			obs.assocLumaW = effResidual.width;
-			obs.assocLumaH = effResidual.height;
-			obs.assocLumaScale = effResidual.sourceScale;
+			if (effResidual.lumaPrev && effResidual.lumaCur)
+			{
+				obs.assocLumaPrev = effResidual.lumaPrev;
+				obs.assocLumaCur = effResidual.lumaCur;
+				obs.assocLumaW = effResidual.width;
+				obs.assocLumaH = effResidual.height;
+				obs.assocLumaScale = effResidual.sourceScale;
+			}
+			else if (effResidual.lumaPrevU16 && effResidual.lumaCurU16)
+			{
+				obs.assocLumaPrevU16 = effResidual.lumaPrevU16;
+				obs.assocLumaCurU16 = effResidual.lumaCurU16;
+				obs.assocLumaW = effResidual.width;
+				obs.assocLumaH = effResidual.height;
+				obs.assocLumaScale = effResidual.sourceScale;
+			}
 		}
 		obs.valid = true;
 
@@ -1941,10 +1971,12 @@ namespace FastObjects
 		outTrackSet.diag.hotspotSuppressedBlobs += frameDiag->dormantHotspotSuppressed;
 
 		// Stage B.5: ROI-only masked pyramid ZNCC refinement on confirmed Valid tracks (Predicted tracks have no t+1 to refine on).
+		const bool hasRefineFloat = refinePlanes != nullptr &&
+			refinePlanes->lumaA != nullptr && refinePlanes->lumaB != nullptr;
+		const bool hasRefineU16 = refinePlanes != nullptr &&
+			refinePlanes->lumaAU16 != nullptr && refinePlanes->lumaBU16 != nullptr;
 		const bool canRefine = cfg.enableMaskedRefine &&
-			refinePlanes != nullptr &&
-			refinePlanes->lumaA != nullptr &&
-			refinePlanes->lumaB != nullptr &&
+			(hasRefineFloat || hasRefineU16) &&
 			refinePlanes->width > 0 &&
 			refinePlanes->height > 0;
 
@@ -1978,6 +2010,8 @@ namespace FastObjects
 					RefineInput rin;
 					rin.lumaA = refinePlanes->lumaA;
 					rin.lumaB = refinePlanes->lumaB;
+					rin.lumaAU16 = refinePlanes->lumaAU16;
+					rin.lumaBU16 = refinePlanes->lumaBU16;
 					rin.width = refinePlanes->width;
 					rin.height = refinePlanes->height;
 					rin.planeScale = refinePlanes->planeScale;
@@ -2182,9 +2216,12 @@ namespace FastObjects
 			resetSceneRequested_ = false;
 			resetSessionRequested_ = false;
 			processing_ = false;
+			processingResolveTarget_ = 0u;
 			qHead_ = 0u;
 			qTail_ = 0u;
 			qCount_ = 0u;
+			for (size_t i = 0; i < kQueueCapacity; ++i)
+				queue_[i] = AsyncStageBJob{};
 			workerId_ = std::thread::id{};
 		}
 		cvIdle_.notify_all();
@@ -2246,6 +2283,68 @@ namespace FastObjects
 		return false;
 	}
 
+	bool FastObjectAsyncWorker::TryWaitForResolvedTrackSet(uint64_t frameIndex, uint32_t maxWaitUs, FastObjectTrackSet& outTrackSet) const
+	{
+		if (frameIndex == 0u)
+			return false;
+		std::unique_lock<std::mutex> lk(mtx_);
+		auto findResolved = [&]() -> bool
+		{
+			for (int i = resolvedRingCount_ - 1; i >= 0; --i)
+			{
+				if (resolvedRing_[i].hasFrame && resolvedRing_[i].frameIndex == frameIndex)
+				{
+					outTrackSet = resolvedRing_[i];
+					outTrackSet.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
+					return true;
+				}
+			}
+			return false;
+		};
+		if (findResolved())
+			return true;
+		if (maxWaitUs == 0u || !running_ || stopRequested_)
+			return false;
+
+		auto isPending = [&]() -> bool
+		{
+			if (processing_ && processingResolveTarget_ == frameIndex)
+				return true;
+			for (size_t k = 0; k < qCount_; ++k)
+			{
+				const AsyncStageBJob& j = queue_[(qHead_ + k) % kQueueCapacity];
+				if (j.doResolve && j.resolveTargetFrameIndex == frameIndex)
+					return true;
+			}
+			return false;
+		};
+		if (!isPending())
+			return false;
+
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(maxWaitUs);
+		cvIdle_.wait_until(lk, deadline, [&]() {
+			if (!running_ || stopRequested_ || resetSceneRequested_ || resetSessionRequested_)
+				return true;
+			for (int i = resolvedRingCount_ - 1; i >= 0; --i)
+			{
+				if (resolvedRing_[i].hasFrame && resolvedRing_[i].frameIndex == frameIndex)
+					return true;
+			}
+			return !isPending();
+		});
+		return findResolved();
+	}
+
+	GpuDispatchAction FastObjectAsyncWorker::ConfigureGpuInput(
+		const Config& cfg,
+		const TrackerFrameInput& in,
+		GpuResidualInput& gpuIn,
+		GpuDispatchPlan& outPlan) const
+	{
+		std::lock_guard<std::mutex> tlk(trackerMtx_);
+		return workerTracker_.ConfigureGpuInput(cfg, in, gpuIn, outPlan);
+	}
+
 	void FastObjectAsyncWorker::Flush()
 	{
 		std::unique_lock<std::mutex> lk(mtx_);
@@ -2256,41 +2355,57 @@ namespace FastObjects
 
 	void FastObjectAsyncWorker::ResetScene()
 	{
+		bool syncReset = false;
 		{
 			std::lock_guard<std::mutex> lk(mtx_);
 			qHead_ = 0u;
 			qTail_ = 0u;
 			qCount_ = 0u;
+			for (size_t i = 0; i < kQueueCapacity; ++i)
+				queue_[i] = AsyncStageBJob{};
 			hasLatestResult_ = false;
 			resolvedRingCount_ = 0;
 			if (!running_)
-			{
-				workerTracker_.ResetScene();
-				return;
-			}
-			resetSceneRequested_ = true;
+				syncReset = true;
+			else
+				resetSceneRequested_ = true;
+		}
+		if (syncReset)
+		{
+			std::lock_guard<std::mutex> tlk(trackerMtx_);
+			workerTracker_.ResetScene();
+			return;
 		}
 		cvWork_.notify_one();
+		cvIdle_.notify_all();
 	}
 
 	void FastObjectAsyncWorker::ResetSession()
 	{
+		bool syncReset = false;
 		{
 			std::lock_guard<std::mutex> lk(mtx_);
 			qHead_ = 0u;
 			qTail_ = 0u;
 			qCount_ = 0u;
+			for (size_t i = 0; i < kQueueCapacity; ++i)
+				queue_[i] = AsyncStageBJob{};
 			hasLatestResult_ = false;
 			resolvedRingCount_ = 0;
 			queueDrops_.store(0u, std::memory_order_relaxed);
 			if (!running_)
-			{
-				workerTracker_.ResetSession();
-				return;
-			}
-			resetSessionRequested_ = true;
+				syncReset = true;
+			else
+				resetSessionRequested_ = true;
+		}
+		if (syncReset)
+		{
+			std::lock_guard<std::mutex> tlk(trackerMtx_);
+			workerTracker_.ResetSession();
+			return;
 		}
 		cvWork_.notify_one();
+		cvIdle_.notify_all();
 	}
 
 	void FastObjectAsyncWorker::WorkerLoop()
@@ -2323,20 +2438,24 @@ namespace FastObjects
 				}
 				else if (qCount_ > 0u)
 				{
-					job = queue_[qHead_];
+					job = std::move(queue_[qHead_]);
+					queue_[qHead_] = AsyncStageBJob{};
 					qHead_ = (qHead_ + 1u) % kQueueCapacity;
 					--qCount_;
 					hasJob = true;
 					processing_ = true;
+					processingResolveTarget_ = job.doResolve ? job.resolveTargetFrameIndex : 0u;
 				}
 			}
 
 			if (doResetSession)
 			{
+				std::lock_guard<std::mutex> tlk(trackerMtx_);
 				workerTracker_.ResetSession();
 			}
 			else if (doResetScene)
 			{
+				std::lock_guard<std::mutex> tlk(trackerMtx_);
 				workerTracker_.ResetScene();
 			}
 			else if (hasJob)
@@ -2362,6 +2481,52 @@ namespace FastObjects
 				tfi.residual.dtFromPrevSec = job.dtFromPrevSec;
 				tfi.residual.uniformGrainSigma = job.hasSharedNoise ? 0.0 : -1.0;
 
+				const size_t expectedPix = (job.width > 0 && job.height > 0)
+					? static_cast<size_t>(job.width) * static_cast<size_t>(job.height)
+					: 0u;
+				const bool hasU16Pair = (expectedPix > 0u &&
+					job.lumaPrevU16 && job.lumaCurU16 &&
+					job.lumaPrevU16->size() >= expectedPix && job.lumaCurU16->size() >= expectedPix);
+				if (hasU16Pair)
+				{
+					tfi.residual.lumaPrevU16 = job.lumaPrevU16->data();
+					tfi.residual.lumaCurU16 = job.lumaCurU16->data();
+				}
+				if (job.p7Blocks && job.p7Blocks->gridW > 0 && job.p7Blocks->gridH > 0)
+				{
+					const CameraModel::BlockData& b = *job.p7Blocks;
+					const size_t nBlk = static_cast<size_t>(b.gridW) * static_cast<size_t>(b.gridH);
+					const double blkPx = (b.blockSize > 0.0) ? b.blockSize : 16.0;
+					tfi.residual.p7GridW = b.gridW;
+					tfi.residual.p7GridH = b.gridH;
+					tfi.residual.p7BlockSrcPx = blkPx;
+					tfi.residual.p7AbsThresholdPx = b.absThresholdPx;
+					tfi.residual.p7RelThreshold = b.relThreshold;
+					if (b.resX.size() >= nBlk && b.resY.size() >= nBlk)
+					{
+						tfi.residual.p7BlockResX = b.resX.data();
+						tfi.residual.p7BlockResY = b.resY.data();
+					}
+					if (b.modelX.size() >= nBlk && b.modelY.size() >= nBlk)
+					{
+						tfi.residual.p7BlockModelX = b.modelX.data();
+						tfi.residual.p7BlockModelY = b.modelY.data();
+					}
+					if (b.label.size() >= nBlk)
+					{
+						tfi.residual.p7BlockLabels = b.label.data();
+						tfi.residual.blockLabels = b.label.data();
+					}
+					if (b.excluded.size() >= nBlk)
+					{
+						tfi.residual.p7BlockExcluded = b.excluded.data();
+						tfi.residual.blockExcluded = b.excluded.data();
+					}
+					tfi.residual.guardGridW = b.gridW;
+					tfi.residual.guardGridH = b.gridH;
+					tfi.residual.guardBlockSrcPx = blkPx;
+				}
+
 				FastObjectTracker::TileDispatchSummary tileMeta;
 				tileMeta.dispatchedTileCount = job.dispatchedTileCount;
 				tileMeta.activeTileCap = job.activeTileCap;
@@ -2371,15 +2536,42 @@ namespace FastObjects
 				const FastObjectTracker::TileDispatchSummary* metaPtr =
 					(job.tileOnlyActive || job.activeTilesCapped || job.dispatchedTileCount > 0u) ? &tileMeta : nullptr;
 
-				workerTracker_.PushPreExtractedBlobs(job.cfg, tfi, job.stageA, job.stageAOk, job.lagFrames, metaPtr, job.justWokeFromP7Scout);
-
 				FastObjectTrackSet resolved;
 				bool published = false;
-				if (job.doResolve)
 				{
-					workerTracker_.ResolveAt(job.cfg, job.resolveTargetFrameIndex, nullptr, resolved);
-					resolved.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
-					published = resolved.hasFrame;
+					std::lock_guard<std::mutex> tlk(trackerMtx_);
+					if (job.dormantP7ScoutNoGpu)
+					{
+						workerTracker_.StepDormantP7ScoutNoGpu(job.cfg, tfi);
+					}
+					else
+					{
+						workerTracker_.PushPreExtractedBlobs(
+							job.cfg, tfi, job.stageA, job.stageAOk, job.lagFrames, metaPtr,
+							job.justWokeFromP7Scout, job.dormantQ4Heartbeat);
+					}
+
+					if (job.doResolve)
+					{
+						TrackerRefinePlanes refinePlanes;
+						const TrackerRefinePlanes* refinePtr = nullptr;
+						if (!job.causalTwoBack && job.stageAOk && !job.dormantP7ScoutNoGpu &&
+							hasU16Pair && job.resolveTargetFrameIndex > 0u && job.resolveTargetFrameIndex < job.frameIndex)
+						{
+							refinePlanes.lumaAU16 = job.lumaPrevU16->data();
+							refinePlanes.lumaBU16 = job.lumaCurU16->data();
+							refinePlanes.width = job.width;
+							refinePlanes.height = job.height;
+							refinePlanes.planeScale = job.sourceScale;
+							refinePlanes.camAToB = job.camPrevToCur;
+							refinePlanes.camUsable = job.camPrevUsable;
+							refinePlanes.picture = job.picture;
+							refinePtr = &refinePlanes;
+						}
+						workerTracker_.ResolveAt(job.cfg, job.resolveTargetFrameIndex, refinePtr, resolved);
+						resolved.diag.asyncQueueDrops = queueDrops_.load(std::memory_order_relaxed);
+						published = resolved.hasFrame;
+					}
 				}
 
 				completedJobs_.fetch_add(1u, std::memory_order_release);
@@ -2421,8 +2613,8 @@ namespace FastObjects
 			{
 				std::lock_guard<std::mutex> lk(mtx_);
 				processing_ = false;
-				if (qCount_ == 0u && !resetSceneRequested_ && !resetSessionRequested_)
-					cvIdle_.notify_all();
+				processingResolveTarget_ = 0u;
+				cvIdle_.notify_all();
 			}
 		}
 	}

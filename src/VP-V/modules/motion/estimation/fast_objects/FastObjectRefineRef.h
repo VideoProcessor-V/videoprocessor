@@ -17,9 +17,11 @@ namespace FastObjects
 {
 	struct RefineInput
 	{
-		// Full-resolution (or finest available) float luma planes (width * height).
+		// Full-resolution (or finest available) float or native uint16_t (R16_UNORM) luma planes (width * height).
 		const float* lumaA = nullptr;          // Frame t
 		const float* lumaB = nullptr;          // Frame t+1
+		const uint16_t* lumaAU16 = nullptr;    // Optional native uint16_t [0..65535] frame t (used when lumaA == nullptr)
+		const uint16_t* lumaBU16 = nullptr;    // Optional native uint16_t [0..65535] frame t+1 (used when lumaB == nullptr)
 		int width = 0;
 		int height = 0;
 		float planeScale = 1.0f;               // Source px per plane sample (1.0 = full-res, 2.0 = half-res)
@@ -92,6 +94,17 @@ namespace FastObjects
 	bool ComputeMaskedTemplateCorrelation(
 		const float* lumaPrev,
 		const float* lumaCur,
+		int width,
+		int height,
+		float planeScale,
+		const BlobCandidate& prevBlob,
+		const BlobCandidate& curBlob,
+		float& outCorr);
+
+	// Native uint16_t [0..65535] R16_UNORM overload for zero-conversion association template continuity.
+	bool ComputeMaskedTemplateCorrelationU16(
+		const uint16_t* lumaPrevU16,
+		const uint16_t* lumaCurU16,
 		int width,
 		int height,
 		float planeScale,

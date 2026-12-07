@@ -2809,19 +2809,31 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			return c;
 		}
 
-		inline float EvalBilinF32(const float* img, const BilinCoordF32& c, bool fade, float gain, float offset)
+		inline float SamplePlaneToF32(const float* img, size_t idx)
+		{
+			return img[idx];
+		}
+
+		inline float SamplePlaneToF32(const uint16_t* img, size_t idx)
+		{
+			constexpr float kInvU16 = 1.0f / 65535.0f;
+			return static_cast<float>(img[idx]) * kInvU16;
+		}
+
+		template <typename SampleT>
+		inline float EvalBilinF32(const SampleT* img, const BilinCoordF32& c, bool fade, float gain, float offset)
 		{
 			float v = 0.0f;
 			if (c.exactInt)
 			{
-				v = img[c.exactIdx];
+				v = SamplePlaneToF32(img, c.exactIdx);
 			}
 			else
 			{
-				const float a = img[c.r0 + static_cast<size_t>(c.x0)];
-				const float b = img[c.r0 + static_cast<size_t>(c.x1)];
-				const float p = img[c.r1 + static_cast<size_t>(c.x0)];
-				const float d = img[c.r1 + static_cast<size_t>(c.x1)];
+				const float a = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(c.x0));
+				const float b = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(c.x1));
+				const float p = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(c.x0));
+				const float d = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(c.x1));
 				v = (a * (1.0f - c.fx) + b * c.fx) * (1.0f - c.fy) + (p * (1.0f - c.fx) + d * c.fx) * c.fy;
 			}
 			if (fade && std::fabs(gain) > 1e-6f)
@@ -2829,23 +2841,24 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			return v;
 		}
 
-		inline float BilinearCurvCoordF32(const float* img, int w, int h, const BilinCoordF32& c, bool fade, float gain)
+		template <typename SampleT>
+		inline float BilinearCurvCoordF32(const SampleT* img, int w, int h, const BilinCoordF32& c, bool fade, float gain)
 		{
 			if (c.exactInt || (!(c.wx > 1e-9f) && !(c.wy > 1e-9f)))
 				return 0.0f;
-			const float a = img[c.r0 + static_cast<size_t>(c.x0)];
-			const float b = img[c.r0 + static_cast<size_t>(c.x1)];
-			const float p = img[c.r1 + static_cast<size_t>(c.x0)];
-			const float d = img[c.r1 + static_cast<size_t>(c.x1)];
+			const float a = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(c.x0));
+			const float b = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(c.x1));
+			const float p = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(c.x0));
+			const float d = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(c.x1));
 			float maxD2x = 0.0f, maxD2y = 0.0f;
 			if (c.wx > 1e-9f)
 			{
 				const int xm = (c.x0 > 0) ? (c.x0 - 1) : 0;
 				const int xp = (c.x1 + 1 < w) ? (c.x1 + 1) : (w - 1);
-				const float am = img[c.r0 + static_cast<size_t>(xm)];
-				const float bp = img[c.r0 + static_cast<size_t>(xp)];
-				const float cm = img[c.r1 + static_cast<size_t>(xm)];
-				const float dp = img[c.r1 + static_cast<size_t>(xp)];
+				const float am = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(xm));
+				const float bp = SamplePlaneToF32(img, c.r0 + static_cast<size_t>(xp));
+				const float cm = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(xm));
+				const float dp = SamplePlaneToF32(img, c.r1 + static_cast<size_t>(xp));
 				maxD2x = std::fmax(
 					std::fmax(std::fabs(am - 2.0f * a + b), std::fabs(a - 2.0f * b + bp)),
 					std::fmax(std::fabs(cm - 2.0f * p + d), std::fabs(p - 2.0f * d + dp)));
@@ -2856,10 +2869,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				const int yp = (c.y1 + 1 < h) ? (c.y1 + 1) : (h - 1);
 				const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
 				const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
-				const float am = img[rm + static_cast<size_t>(c.x0)];
-				const float bm = img[rm + static_cast<size_t>(c.x1)];
-				const float cp = img[rp + static_cast<size_t>(c.x0)];
-				const float dp = img[rp + static_cast<size_t>(c.x1)];
+				const float am = SamplePlaneToF32(img, rm + static_cast<size_t>(c.x0));
+				const float bm = SamplePlaneToF32(img, rm + static_cast<size_t>(c.x1));
+				const float cp = SamplePlaneToF32(img, rp + static_cast<size_t>(c.x0));
+				const float dp = SamplePlaneToF32(img, rp + static_cast<size_t>(c.x1));
 				maxD2y = std::fmax(
 					std::fmax(std::fabs(am - 2.0f * a + p), std::fabs(a - 2.0f * p + cp)),
 					std::fmax(std::fabs(bm - 2.0f * b + d), std::fabs(b - 2.0f * d + dp)));
@@ -2870,7 +2883,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			return bnd;
 		}
 
-		inline float SobelGradF32(const float* img, int w, int h, int x, int y)
+		template <typename SampleT>
+		inline float SobelGradF32(const SampleT* img, int w, int h, int x, int y)
 		{
 			const int xm = (x > 0) ? (x - 1) : 0;
 			const int xp = (x + 1 < w) ? (x + 1) : (w - 1);
@@ -2879,12 +2893,17 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 			const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
 			const size_t r0 = static_cast<size_t>(y) * static_cast<size_t>(w);
 			const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
-			const float gx = ((img[rm + xp] - img[rm + xm]) + 2.0f * (img[r0 + xp] - img[r0 + xm]) + (img[rp + xp] - img[rp + xm])) * 0.125f;
-			const float gy = ((img[rp + xm] - img[rm + xm]) + 2.0f * (img[rp + x] - img[rm + x]) + (img[rp + xp] - img[rm + xp])) * 0.125f;
+			const float gx = ((SamplePlaneToF32(img, rm + xp) - SamplePlaneToF32(img, rm + xm)) +
+				2.0f * (SamplePlaneToF32(img, r0 + xp) - SamplePlaneToF32(img, r0 + xm)) +
+				(SamplePlaneToF32(img, rp + xp) - SamplePlaneToF32(img, rp + xm))) * 0.125f;
+			const float gy = ((SamplePlaneToF32(img, rp + xm) - SamplePlaneToF32(img, rm + xm)) +
+				2.0f * (SamplePlaneToF32(img, rp + x) - SamplePlaneToF32(img, rm + x)) +
+				(SamplePlaneToF32(img, rp + xp) - SamplePlaneToF32(img, rm + xp))) * 0.125f;
 			return std::sqrt(gx * gx + gy * gy);
 		}
 
-		inline float SobelGradAtF32(const float* img, int w, int h, const BilinCoordF32& c, bool fade, float fadeGain)
+		template <typename SampleT>
+		inline float SobelGradAtF32(const SampleT* img, int w, int h, const BilinCoordF32& c, bool fade, float fadeGain)
 		{
 			float g = SobelGradF32(img, w, h, c.nearX, c.nearY);
 			if (fade && std::fabs(fadeGain) > 1e-6f)
@@ -3265,7 +3284,9 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		if (gpuRes.cellCount == 0 || gpuRes.totalActiveCells == 0)
 			return true;
 
-		if (!in.lumaPrev || !in.lumaCur || !in.lumaNext || in.width <= 0 || in.height <= 0 || !(in.sourceScale > 0.0f))
+		const bool hasFloatLuma = (in.lumaPrev != nullptr && in.lumaCur != nullptr && in.lumaNext != nullptr);
+		const bool hasU16Luma = (!hasFloatLuma && in.lumaPrevU16 != nullptr && in.lumaCurU16 != nullptr && in.lumaNextU16 != nullptr);
+		if ((!hasFloatLuma && !hasU16Luma) || in.width <= 0 || in.height <= 0 || !(in.sourceScale > 0.0f))
 		{
 			out.abstainReason |= AbstainReason::NoUsableCamera;
 			return false;
@@ -3563,9 +3584,15 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					p.quadIdx = qIdx;
 					p.prevCoord = MakeBilinCoordF32(w, h, hPrevX, hPrevY);
 					p.nextCoord = MakeBilinCoordF32(w, h, hNextX, hNextY);
-					const float curY = in.lumaCur[p.idx];
-					p.prevY = EvalBilinF32(in.lumaPrev, p.prevCoord, in.fadePrev, fadeGainPrevF, fadeOffPrevF);
-					p.nextY = EvalBilinF32(in.lumaNext, p.nextCoord, in.fadeNext, fadeGainNextF, fadeOffNextF);
+					const float curY = hasFloatLuma
+						? SamplePlaneToF32(in.lumaCur, p.idx)
+						: SamplePlaneToF32(in.lumaCurU16, p.idx);
+					p.prevY = hasFloatLuma
+						? EvalBilinF32(in.lumaPrev, p.prevCoord, in.fadePrev, fadeGainPrevF, fadeOffPrevF)
+						: EvalBilinF32(in.lumaPrevU16, p.prevCoord, in.fadePrev, fadeGainPrevF, fadeOffPrevF);
+					p.nextY = hasFloatLuma
+						? EvalBilinF32(in.lumaNext, p.nextCoord, in.fadeNext, fadeGainNextF, fadeOffNextF)
+						: EvalBilinF32(in.lumaNextU16, p.nextCoord, in.fadeNext, fadeGainNextF, fadeOffNextF);
 					p.rY = SamePolarityF32(curY - p.prevY, curY - p.nextY);
 
 					float diffVar = baseDiffVarLumaF;
@@ -3731,9 +3758,16 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 					float bY = 0.0f;
 					if (!p.prevCoord.exactInt && !p.nextCoord.exactInt)
 					{
-						const float bPrevY = BilinearCurvCoordF32(in.lumaPrev, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF);
+						const float bPrevY = hasFloatLuma
+							? BilinearCurvCoordF32(in.lumaPrev, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF)
+							: BilinearCurvCoordF32(in.lumaPrevU16, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF);
 						if (bPrevY > 0.0f)
-							bY = std::fmin(bPrevY, BilinearCurvCoordF32(in.lumaNext, w, h, p.nextCoord, in.fadeNext, fadeGainNextF));
+						{
+							const float bNextY = hasFloatLuma
+								? BilinearCurvCoordF32(in.lumaNext, w, h, p.nextCoord, in.fadeNext, fadeGainNextF)
+								: BilinearCurvCoordF32(in.lumaNextU16, w, h, p.nextCoord, in.fadeNext, fadeGainNextF);
+							bY = std::fmin(bPrevY, bNextY);
+						}
 					}
 					float regY = 0.0f;
 					if (sigmaHInSamplesF > 0.0f)
@@ -3745,10 +3779,16 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 						}
 						else
 						{
-							const float gPrevY = SobelGradAtF32(in.lumaPrev, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF);
-							gradY = (gPrevY > 0.0f)
-								? std::fmin(gPrevY, SobelGradAtF32(in.lumaNext, w, h, p.nextCoord, in.fadeNext, fadeGainNextF))
-								: 0.0f;
+							const float gPrevY = hasFloatLuma
+								? SobelGradAtF32(in.lumaPrev, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF)
+								: SobelGradAtF32(in.lumaPrevU16, w, h, p.prevCoord, in.fadePrev, fadeGainPrevF);
+							if (gPrevY > 0.0f)
+							{
+								const float gNextY = hasFloatLuma
+									? SobelGradAtF32(in.lumaNext, w, h, p.nextCoord, in.fadeNext, fadeGainNextF)
+									: SobelGradAtF32(in.lumaNextU16, w, h, p.nextCoord, in.fadeNext, fadeGainNextF);
+								gradY = std::fmin(gPrevY, gNextY);
+							}
 						}
 						regY = sigmaHInSamplesF * gradY;
 					}
@@ -6079,6 +6119,12 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		return true;
 	}
 
+	void FastObjectGpu::Flush(ID3D11DeviceContext* context)
+	{
+		if (context != nullptr)
+			context->Flush();
+	}
+
 	bool FastObjectGpu::RunSync(
 		ID3D11DeviceContext* context,
 		const Config& cfg,
@@ -6184,6 +6230,17 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		ComPtr<ID3D11Device> device;
 		ComPtr<ID3D11Texture2D> texLuma[3];
 		ComPtr<ID3D11ShaderResourceView> srvLuma[3];
+		ComPtr<ID3D11Texture2D> ringTexLuma[kLumaRingSlots];
+		ComPtr<ID3D11ShaderResourceView> ringSrvLuma[kLumaRingSlots];
+		uint64_t ringSeq[kLumaRingSlots] = { 0u, 0u, 0u };
+		uint64_t ringLastUse[kLumaRingSlots] = { 0u, 0u, 0u };
+		bool ringValid[kLumaRingSlots] = { false, false, false };
+		uint64_t ringUseCounter = 0u;
+		uint64_t ringPlaneUploads = 0u;
+		uint64_t ringUploadedBytes = 0u;
+		uint64_t legacyFloatUploadedBytes = 0u;
+		int ringW = 0, ringH = 0;
+
 		ComPtr<ID3D11Texture2D> texCb[3];
 		ComPtr<ID3D11ShaderResourceView> srvCb[3];
 		ComPtr<ID3D11Texture2D> texCr[3];
@@ -6200,7 +6257,29 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		int guardW = 0, guardH = 0;
 		std::vector<uint32_t> guardScratch;
 
-		void ReleaseAll()
+		void ResetRingOccupancy()
+		{
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				ringSeq[i] = 0u;
+				ringLastUse[i] = 0u;
+				ringValid[i] = false;
+			}
+			ringUseCounter = 0u;
+		}
+
+		void ReleaseRingLuma()
+		{
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				ringSrvLuma[i].Reset();
+				ringTexLuma[i].Reset();
+			}
+			ringW = ringH = 0;
+			ResetRingOccupancy();
+		}
+
+		void ReleaseLegacyTriplet()
 		{
 			for (int i = 0; i < 3; ++i)
 			{
@@ -6208,10 +6287,44 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 				srvCb[i].Reset();   texCb[i].Reset();
 				srvCr[i].Reset();   texCr[i].Reset();
 			}
+			w = h = cw = ch = 0;
+			hasChroma = false;
+		}
+
+		size_t ComputeVramBytes() const
+		{
+			size_t bytes = 0u;
+			for (int i = 0; i < 3; ++i)
+			{
+				if (texLuma[i])
+					bytes += static_cast<size_t>(w) * static_cast<size_t>(h) * sizeof(float);
+				if (texCb[i])
+					bytes += static_cast<size_t>(cw) * static_cast<size_t>(ch) * sizeof(float);
+				if (texCr[i])
+					bytes += static_cast<size_t>(cw) * static_cast<size_t>(ch) * sizeof(float);
+			}
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				if (ringTexLuma[i])
+					bytes += static_cast<size_t>(ringW) * static_cast<size_t>(ringH) * sizeof(uint16_t);
+			}
+			if (texGrain && grainW > 0 && grainH > 0)
+				bytes += static_cast<size_t>(grainW) * static_cast<size_t>(grainH) * sizeof(float);
+			if (texGuard && guardW > 0 && guardH > 0)
+				bytes += static_cast<size_t>(guardW) * static_cast<size_t>(guardH) * sizeof(uint32_t);
+			return bytes;
+		}
+
+		void ReleaseAll()
+		{
+			ReleaseLegacyTriplet();
+			ReleaseRingLuma();
 			srvGrain.Reset(); texGrain.Reset();
 			srvGuard.Reset(); texGuard.Reset();
-			w = h = cw = ch = grainW = grainH = guardW = guardH = 0;
-			hasChroma = false;
+			grainW = grainH = guardW = guardH = 0;
+			ringPlaneUploads = 0u;
+			ringUploadedBytes = 0u;
+			legacyFloatUploadedBytes = 0u;
 			guardScratch.clear();
 			device.Reset();
 		}
@@ -6283,37 +6396,20 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 
 		auto recomputeVram = [&]() -> size_t
 		{
-			size_t bytes = 0u;
-			for (int i = 0; i < 3; ++i)
-			{
-				if (impl_->texLuma[i])
-					bytes += static_cast<size_t>(impl_->w) * static_cast<size_t>(impl_->h) * sizeof(float);
-				if (impl_->texCb[i])
-					bytes += static_cast<size_t>(impl_->cw) * static_cast<size_t>(impl_->ch) * sizeof(float);
-				if (impl_->texCr[i])
-					bytes += static_cast<size_t>(impl_->cw) * static_cast<size_t>(impl_->ch) * sizeof(float);
-			}
-			if (impl_->texGrain && impl_->grainW > 0 && impl_->grainH > 0)
-				bytes += static_cast<size_t>(impl_->grainW) * static_cast<size_t>(impl_->grainH) * sizeof(float);
-			if (impl_->texGuard && impl_->guardW > 0 && impl_->guardH > 0)
-				bytes += static_cast<size_t>(impl_->guardW) * static_cast<size_t>(impl_->guardH) * sizeof(uint32_t);
-			allocatedVramBytes_ = bytes;
-			return bytes;
+			allocatedVramBytes_ = impl_->ComputeVramBytes();
+			return allocatedVramBytes_;
 		};
+
+		// Keep VRAM mutually exclusive between legacy float triplet and live R16_UNORM ring.
+		if (impl_->ringTexLuma[0])
+			impl_->ReleaseRingLuma();
 
 		if (impl_->w != cpuIn.width || impl_->h != cpuIn.height || impl_->hasChroma != wantChroma ||
 			(wantChroma && (impl_->cw != reqCw || impl_->ch != reqCh)))
 		{
 			auto resetTriplet = [&]()
 			{
-				for (int j = 0; j < 3; ++j)
-				{
-					impl_->srvLuma[j].Reset(); impl_->texLuma[j].Reset();
-					impl_->srvCb[j].Reset();   impl_->texCb[j].Reset();
-					impl_->srvCr[j].Reset();   impl_->texCr[j].Reset();
-				}
-				impl_->w = impl_->h = impl_->cw = impl_->ch = 0;
-				impl_->hasChroma = false;
+				impl_->ReleaseLegacyTriplet();
 				recomputeVram();
 			};
 			resetTriplet();
@@ -6347,6 +6443,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		context->UpdateSubresource(impl_->texLuma[0].Get(), 0, nullptr, cpuIn.lumaPrev, rowPitchFloat, 0);
 		context->UpdateSubresource(impl_->texLuma[1].Get(), 0, nullptr, cpuIn.lumaCur, rowPitchFloat, 0);
 		context->UpdateSubresource(impl_->texLuma[2].Get(), 0, nullptr, cpuIn.lumaNext, rowPitchFloat, 0);
+		impl_->legacyFloatUploadedBytes += 3ull * static_cast<uint64_t>(cpuIn.width) * static_cast<uint64_t>(cpuIn.height) * sizeof(float);
 
 		if (wantChroma)
 		{
@@ -6462,6 +6559,242 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		return true;
 	}
 
+	bool FastObjectGpuUploader::UploadLumaRingU16(
+		ID3D11DeviceContext* context,
+		const Config& cfg,
+		const ResidualInput& cpuIn,
+		uint64_t prevSeq,
+		const uint16_t* prevU16,
+		uint64_t curSeq,
+		const uint16_t* curU16,
+		uint64_t nextSeq,
+		const uint16_t* nextU16,
+		GpuResidualInput& outGpuIn,
+		std::string* why)
+	{
+		outGpuIn = GpuResidualInput{};
+		if (!impl_->device || !context || !prevU16 || !curU16 || !nextU16 ||
+			prevSeq == 0u || curSeq == 0u || nextSeq == 0u ||
+			cpuIn.width <= 0 || cpuIn.height <= 0)
+		{
+			if (why) *why = "invalid uploader ring state or missing uint16 luma pointers";
+			return false;
+		}
+
+		ID3D11Device* dev = impl_->device.Get();
+		auto makeTexSrv = [&](int tw, int th, DXGI_FORMAT fmt, ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv) -> bool
+		{
+			D3D11_TEXTURE2D_DESC td = {};
+			td.Width = static_cast<UINT>(tw);
+			td.Height = static_cast<UINT>(th);
+			td.MipLevels = 1;
+			td.ArraySize = 1;
+			td.Format = fmt;
+			td.SampleDesc.Count = 1;
+			td.Usage = D3D11_USAGE_DEFAULT;
+			td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			return SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)) &&
+				SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv));
+		};
+		auto recomputeVram = [&]() -> size_t
+		{
+			allocatedVramBytes_ = impl_->ComputeVramBytes();
+			return allocatedVramBytes_;
+		};
+
+		// Keep VRAM mutually exclusive between legacy float triplet and live R16_UNORM ring.
+		if (impl_->texLuma[0])
+			impl_->ReleaseLegacyTriplet();
+
+		if (impl_->ringW != cpuIn.width || impl_->ringH != cpuIn.height || !impl_->ringTexLuma[0])
+		{
+			impl_->ReleaseRingLuma();
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				if (!makeTexSrv(cpuIn.width, cpuIn.height, DXGI_FORMAT_R16_UNORM, impl_->ringTexLuma[i], impl_->ringSrvLuma[i]))
+				{
+					impl_->ReleaseRingLuma();
+					recomputeVram();
+					if (why) *why = "CreateTexture2D(R16_UNORM luma ring) failed";
+					return false;
+				}
+			}
+			impl_->ringW = cpuIn.width;
+			impl_->ringH = cpuIn.height;
+		}
+
+		const uint64_t useTick = ++impl_->ringUseCounter;
+		auto findResident = [&](uint64_t seq) -> int
+		{
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				if (impl_->ringValid[i] && impl_->ringSeq[i] == seq)
+					return i;
+			}
+			return -1;
+		};
+
+		// Pin all already-resident sequences in this triplet BEFORE evicting any missing slot.
+		uint32_t pinnedMask = 0u;
+		const uint64_t neededSeqs[3] = { prevSeq, curSeq, nextSeq };
+		for (int k = 0; k < 3; ++k)
+		{
+			const int hit = findResident(neededSeqs[k]);
+			if (hit >= 0)
+				pinnedMask |= (1u << hit);
+		}
+
+		const UINT rowPitchU16 = static_cast<UINT>(cpuIn.width) * sizeof(uint16_t);
+		const uint64_t planeBytesU16 = static_cast<uint64_t>(cpuIn.width) * static_cast<uint64_t>(cpuIn.height) * sizeof(uint16_t);
+		auto ensureSlot = [&](uint64_t seq, const uint16_t* data) -> int
+		{
+			const int hit = findResident(seq);
+			if (hit >= 0)
+			{
+				impl_->ringLastUse[hit] = useTick;
+				pinnedMask |= (1u << hit);
+				return hit;
+			}
+			int victim = -1;
+			for (int i = 0; i < kLumaRingSlots; ++i)
+			{
+				if ((pinnedMask & (1u << i)) != 0u)
+					continue;
+				if (!impl_->ringValid[i])
+				{
+					victim = i;
+					break;
+				}
+				if (victim < 0 || impl_->ringLastUse[i] < impl_->ringLastUse[victim])
+					victim = i;
+			}
+			if (victim < 0)
+				victim = 0;
+			context->UpdateSubresource(impl_->ringTexLuma[victim].Get(), 0, nullptr, data, rowPitchU16, 0);
+			impl_->ringSeq[victim] = seq;
+			impl_->ringValid[victim] = true;
+			impl_->ringLastUse[victim] = useTick;
+			pinnedMask |= (1u << victim);
+			++impl_->ringPlaneUploads;
+			impl_->ringUploadedBytes += planeBytesU16;
+			return victim;
+		};
+
+		const int sPrev = ensureSlot(prevSeq, prevU16);
+		const int sCur = ensureSlot(curSeq, curU16);
+		const int sNext = ensureSlot(nextSeq, nextU16);
+
+		const bool wantGrain = (cpuIn.grainVarMap != nullptr && cpuIn.grainGridW > 0 && cpuIn.grainGridH > 0);
+		if (wantGrain)
+		{
+			if (impl_->grainW != cpuIn.grainGridW || impl_->grainH != cpuIn.grainGridH)
+			{
+				impl_->srvGrain.Reset(); impl_->texGrain.Reset();
+				impl_->grainW = impl_->grainH = 0;
+				if (!makeTexSrv(cpuIn.grainGridW, cpuIn.grainGridH, DXGI_FORMAT_R32_FLOAT, impl_->texGrain, impl_->srvGrain))
+				{
+					impl_->srvGrain.Reset(); impl_->texGrain.Reset();
+					recomputeVram();
+					if (why) *why = "CreateTexture2D(grainVarMap) failed";
+					return false;
+				}
+				impl_->grainW = cpuIn.grainGridW;
+				impl_->grainH = cpuIn.grainGridH;
+			}
+			context->UpdateSubresource(impl_->texGrain.Get(), 0, nullptr, cpuIn.grainVarMap,
+				static_cast<UINT>(cpuIn.grainGridW) * sizeof(float), 0);
+		}
+
+		const bool wantGuard = (cpuIn.guardGridW > 0 && cpuIn.guardGridH > 0 &&
+			(cpuIn.blockLabels != nullptr || cpuIn.blockExcluded != nullptr || cpuIn.waterProb != nullptr));
+		if (wantGuard)
+		{
+			if (impl_->guardW != cpuIn.guardGridW || impl_->guardH != cpuIn.guardGridH)
+			{
+				impl_->srvGuard.Reset(); impl_->texGuard.Reset();
+				impl_->guardW = impl_->guardH = 0;
+				if (!makeTexSrv(cpuIn.guardGridW, cpuIn.guardGridH, DXGI_FORMAT_R32_UINT, impl_->texGuard, impl_->srvGuard))
+				{
+					impl_->srvGuard.Reset(); impl_->texGuard.Reset();
+					recomputeVram();
+					if (why) *why = "CreateTexture2D(guardMap) failed";
+					return false;
+				}
+				impl_->guardW = cpuIn.guardGridW;
+				impl_->guardH = cpuIn.guardGridH;
+			}
+			BuildGpuGuardGrid(cpuIn, cfg.maxMinorAxisFrac, impl_->guardScratch, cfg.enableP8NvofSplit);
+			context->UpdateSubresource(impl_->texGuard.Get(), 0, nullptr, impl_->guardScratch.data(),
+				static_cast<UINT>(cpuIn.guardGridW) * sizeof(uint32_t), 0);
+		}
+		else
+		{
+			impl_->guardScratch.clear();
+		}
+
+		recomputeVram();
+
+		outGpuIn.lumaPrevSrv = impl_->ringSrvLuma[sPrev].Get();
+		outGpuIn.lumaCurSrv = impl_->ringSrvLuma[sCur].Get();
+		outGpuIn.lumaNextSrv = impl_->ringSrvLuma[sNext].Get();
+		outGpuIn.width = cpuIn.width;
+		outGpuIn.height = cpuIn.height;
+		outGpuIn.sourceScale = cpuIn.sourceScale;
+		outGpuIn.camPrevToCur = cpuIn.camPrevToCur;
+		outGpuIn.camCurToNext = cpuIn.camCurToNext;
+		outGpuIn.camPrevUsable = cpuIn.camPrevUsable;
+		outGpuIn.camNextUsable = cpuIn.camNextUsable;
+		outGpuIn.camSigmaPx = cpuIn.camSigmaPx;
+		outGpuIn.picture = cpuIn.picture;
+		outGpuIn.sceneDiscontinuity = cpuIn.sceneDiscontinuity;
+		outGpuIn.causalTwoBack = cpuIn.causalTwoBack;
+		outGpuIn.fadePrev = cpuIn.fadePrev;
+		outGpuIn.dtFromPrevSec = cpuIn.dtFromPrevSec;
+		outGpuIn.fadeGainPrev = cpuIn.fadeGainPrev;
+		outGpuIn.fadeOffsetPrev = cpuIn.fadeOffsetPrev;
+		outGpuIn.fadeNext = cpuIn.fadeNext;
+		outGpuIn.fadeGainNext = cpuIn.fadeGainNext;
+		outGpuIn.fadeOffsetNext = cpuIn.fadeOffsetNext;
+		if (wantGrain)
+		{
+			outGpuIn.grainVarSrv = impl_->srvGrain.Get();
+			outGpuIn.grainGridW = cpuIn.grainGridW;
+			outGpuIn.grainGridH = cpuIn.grainGridH;
+			outGpuIn.grainBlockSrcPx = cpuIn.grainBlockSrcPx;
+		}
+		outGpuIn.uniformGrainSigma = cpuIn.uniformGrainSigma;
+		outGpuIn.uniformChromaGrainSigma = cpuIn.uniformChromaGrainSigma;
+		if (wantGuard)
+		{
+			outGpuIn.guardMapSrv = impl_->srvGuard.Get();
+			outGpuIn.guardGridW = cpuIn.guardGridW;
+			outGpuIn.guardGridH = cpuIn.guardGridH;
+			outGpuIn.guardBlockSrcPx = cpuIn.guardBlockSrcPx;
+		}
+		return true;
+	}
+
+	void FastObjectGpuUploader::ResetLumaRing()
+	{
+		if (impl_)
+			impl_->ResetRingOccupancy();
+	}
+
+	uint64_t FastObjectGpuUploader::LumaRingPlaneUploads() const
+	{
+		return impl_ ? impl_->ringPlaneUploads : 0u;
+	}
+
+	uint64_t FastObjectGpuUploader::LumaRingUploadedBytes() const
+	{
+		return impl_ ? impl_->ringUploadedBytes : 0u;
+	}
+
+	uint64_t FastObjectGpuUploader::LegacyFloatUploadedBytes() const
+	{
+		return impl_ ? impl_->legacyFloatUploadedBytes : 0u;
+	}
+
 	const uint32_t* FastObjectGpuUploader::LastGuardGrid() const
 	{
 		return (impl_ && !impl_->guardScratch.empty()) ? impl_->guardScratch.data() : nullptr;
@@ -6486,6 +6819,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 	bool FastObjectGpu::EnsureFrameResources(int, int, bool, bool) { return false; }
 	bool FastObjectGpu::Submit(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, uint64_t) { return false; }
 	bool FastObjectGpu::Collect(ID3D11DeviceContext*, bool, GpuReadbackResult& out) { out.Clear(); return false; }
+	void FastObjectGpu::Flush(ID3D11DeviceContext*) {}
 	bool FastObjectGpu::RunSync(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, GpuReadbackResult& out, uint64_t) { out.Clear(); return false; }
 	int FastObjectGpu::PendingCount() const { return 0; }
 	uint32_t FastObjectGpu::StagingDrops() const { return 0u; }
@@ -6506,6 +6840,17 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		if (why) *why = "D3D11 requires Windows";
 		return false;
 	}
+	bool FastObjectGpuUploader::UploadLumaRingU16(ID3D11DeviceContext*, const Config&, const ResidualInput&,
+		uint64_t, const uint16_t*, uint64_t, const uint16_t*, uint64_t, const uint16_t*,
+		GpuResidualInput&, std::string* why)
+	{
+		if (why) *why = "D3D11 requires Windows";
+		return false;
+	}
+	void FastObjectGpuUploader::ResetLumaRing() {}
+	uint64_t FastObjectGpuUploader::LumaRingPlaneUploads() const { return 0u; }
+	uint64_t FastObjectGpuUploader::LumaRingUploadedBytes() const { return 0u; }
+	uint64_t FastObjectGpuUploader::LegacyFloatUploadedBytes() const { return 0u; }
 	const uint32_t* FastObjectGpuUploader::LastGuardGrid() const { return nullptr; }
 	size_t FastObjectGpuUploader::LastGuardGridSize() const { return 0u; }
 #endif

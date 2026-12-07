@@ -23,6 +23,11 @@ namespace FastObjects
 		const float* lumaPrev = nullptr;
 		const float* lumaCur = nullptr;
 		const float* lumaNext = nullptr;
+		// Optional native uint16_t normalized [0, 65535] -> [0, 1] luma triplet (exact R16_UNORM parity;
+		// lets ExtractBlobsFromGpuCells and Stage B/B.5 read active-cell/ROI samples without full-frame float conversion).
+		const uint16_t* lumaPrevU16 = nullptr;
+		const uint16_t* lumaCurU16 = nullptr;
+		const uint16_t* lumaNextU16 = nullptr;
 		int width = 0;
 		int height = 0;
 		float sourceScale = 2.0f; // Source pixels per input sample (2.0 for half-res, 1.0 for full-res)

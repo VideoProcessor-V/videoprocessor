@@ -1886,6 +1886,8 @@ namespace FastObjects
 			ring_[slot].blockExcluded = nullptr;
 			ring_[slot].assocLumaPrev = nullptr;
 			ring_[slot].assocLumaCur = nullptr;
+			ring_[slot].assocLumaPrevU16 = nullptr;
+			ring_[slot].assocLumaCurU16 = nullptr;
 			if (ringCount_ > 1 && obs.dtFromPrevSec > 0.0)
 			{
 				for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
@@ -1910,6 +1912,8 @@ namespace FastObjects
 			ring_[slot].blockExcluded = nullptr;
 			ring_[slot].assocLumaPrev = nullptr;
 			ring_[slot].assocLumaCur = nullptr;
+			ring_[slot].assocLumaPrevU16 = nullptr;
+			ring_[slot].assocLumaCurU16 = nullptr;
 			return;
 		}
 
@@ -1921,6 +1925,8 @@ namespace FastObjects
 		ring_[slot].blockExcluded = nullptr;
 		ring_[slot].assocLumaPrev = nullptr;
 		ring_[slot].assocLumaCur = nullptr;
+		ring_[slot].assocLumaPrevU16 = nullptr;
+		ring_[slot].assocLumaCurU16 = nullptr;
 	}
 
 	void TrajectoryTracker::ConfirmTrackIncrementally(const Config& cfg, int latestSlot, TrackRecord& trk)
@@ -2521,17 +2527,25 @@ namespace FastObjects
 				// M9: Stage B.5 masked template continuity check during association (adjacent frame pairs).
 				double dTemplate2 = 0.0;
 				bool templateOk = false;
+				const bool hasAssocFloat = (curObs.assocLumaPrev != nullptr && curObs.assocLumaCur != nullptr);
+				const bool hasAssocU16 = (!hasAssocFloat && curObs.assocLumaPrevU16 != nullptr && curObs.assocLumaCurU16 != nullptr);
 				if (cfg.enableAssociationTemplateCheck &&
-					curObs.assocLumaPrev != nullptr && curObs.assocLumaCur != nullptr &&
+					(hasAssocFloat || hasAssocU16) &&
 					curObs.assocLumaW > 0 && curObs.assocLumaH > 0 && curObs.assocLumaScale > 0.0f &&
 					lastPt.frameIndex + 1u == curObs.frameIndex &&
 					!polarityFlipped)
 				{
 					float tplCorr = 0.0f;
-					if (ComputeMaskedTemplateCorrelation(
-						curObs.assocLumaPrev, curObs.assocLumaCur,
-						curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
-						lastPt.blob, b, tplCorr))
+					const bool tplOk = hasAssocFloat
+						? ComputeMaskedTemplateCorrelation(
+							curObs.assocLumaPrev, curObs.assocLumaCur,
+							curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
+							lastPt.blob, b, tplCorr)
+						: ComputeMaskedTemplateCorrelationU16(
+							curObs.assocLumaPrevU16, curObs.assocLumaCurU16,
+							curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
+							lastPt.blob, b, tplCorr);
+					if (tplOk)
 					{
 						if (tplCorr >= 0.5f)
 						{

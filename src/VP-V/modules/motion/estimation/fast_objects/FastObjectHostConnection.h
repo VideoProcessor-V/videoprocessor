@@ -19,7 +19,9 @@
 //   * Zero Windows headers in this header (forward-declared D3D11 / opaque libplacebo types). C++14/17.
 #pragma once
 
+#include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/QueueWindow.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
@@ -47,6 +49,12 @@ namespace FastObjects
 	public:
 		// Skeleton raising external demand consumer id ("FO").
 		static constexpr uint16_t kConsumerId = 0x464Fu;
+		// Structural ahead need: 1 frame bidirectional (t+1) look-ahead + (kStagingRingSlots - 1 = 2) GPU readback/worker overlap = 3.
+		static constexpr uint16_t kLookAheadWindowFrames = 1u;
+		static constexpr uint16_t kGpuReadbackLatencyFrames = static_cast<uint16_t>(FastObjectGpu::kStagingRingSlots - 1);
+		static constexpr uint16_t kFastObjAheadNeed = kLookAheadWindowFrames + kGpuReadbackLatencyFrames;
+		static_assert(kFastObjAheadNeed <= VpSkeleton::kAheadCeiling,
+			"Fast Objects ahead need must stay within VpSkeleton::kAheadCeiling");
 
 		using FallbackSync = std::function<void(const FallbackCatalog::Decision&)>;
 
@@ -72,6 +80,7 @@ namespace FastObjects
 			void* plLog = nullptr;                // optional pl_log for shared NativeCopyReadback (kP10gGrainLevel GPU)
 			void* plGpu = nullptr;                // optional pl_gpu for shared NativeCopyReadback (kP10gGrainLevel GPU)
 			Vpv::Skeleton::IExternalDemand* demand = nullptr; // null = Vpv::Skeleton::Demand()
+			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr; // optional override (null = demand->WindowBoardOf(host))
 			FallbackSync syncFallback;            // optional FallbackStatus sink
 		};
 
@@ -101,6 +110,16 @@ namespace FastObjects
 
 		bool Active() const { return active_.load(std::memory_order_acquire); }
 		size_t AllocatedVramBytes() const { return declaredVramBytes_; }
+		uint16_t DeclaredAheadNeed() const { return declaredAheadNeed_; }
+		uint64_t GpuSubmissions() const { return gpuSubmissions_; }
+		uint64_t DormantP7ScoutSkips() const { return dormantP7ScoutSkips_; }
+		uint64_t LumaRingPlaneUploads() const { return uploader_.LumaRingPlaneUploads(); }
+		uint64_t LumaRingUploadedBytes() const { return uploader_.LumaRingUploadedBytes(); }
+		void FlushWorker()
+		{
+			if (asyncWorker_)
+				asyncWorker_->Flush();
+		}
 
 		// Thread-safe copy of the latest published FastObjectTrackSet (diagnostics only; returns false while off / empty).
 		bool LatestTrackSet(FastObjectTrackSet& out) const;
@@ -121,7 +140,7 @@ namespace FastObjects
 			int srcW = 0;
 			int srcH = 0;
 			bool valid = false;
-			std::vector<float> p1Luma;
+			std::shared_ptr<const std::vector<uint16_t>> p1LumaU16;
 		};
 
 		struct InFlightSubmission
@@ -130,6 +149,8 @@ namespace FastObjects
 			bool valid = false;
 			bool causalTwoBack = false;
 			bool hasSharedNoise = false;
+			bool justWokeFromP7Scout = false;
+			bool dormantQ4Heartbeat = false;
 			double timestampSec = 0.0;
 			double dtFromPrevSec = 0.0;
 			uint64_t resyncGeneration = 0;
@@ -153,15 +174,17 @@ namespace FastObjects
 			int guardGridW = 0;
 			int guardGridH = 0;
 			double guardBlockSrcPx = 16.0;
-			std::vector<float> lumaPrev;
-			std::vector<float> lumaCur;
-			std::vector<float> lumaNext;
+			std::shared_ptr<const std::vector<uint16_t>> lumaPrevU16;
+			std::shared_ptr<const std::vector<uint16_t>> lumaCurU16;
+			std::shared_ptr<const std::vector<uint16_t>> lumaNextU16;
+			std::shared_ptr<const CameraModel::BlockData> p7Blocks;
 			std::vector<float> grainVar;
 			std::vector<uint32_t> guardGrid;
 		};
 
-		static constexpr size_t kFrameCacheSlots = 6u;
+		static constexpr size_t kFrameCacheSlots = static_cast<size_t>(kFastObjAheadNeed) + 5u;
 		static constexpr size_t kInFlightSlots = 6u;
+		static constexpr size_t kResolvedHistorySlots = kInFlightSlots;
 
 		static bool IsOffOrOriginal(const Frame& f)
 		{
@@ -169,6 +192,14 @@ namespace FastObjects
 		}
 
 		void OnFrameLive(const Frame& f);
+		bool TrySubmitFrame(
+			const Frame& f,
+			const Config& cfg,
+			Vpv::Skeleton::IExternalDemand* demand,
+			bool gpuOk,
+			uint64_t seq,
+			bool isAhead,
+			bool allowBidirectionalNext);
 		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand);
 		void WithdrawDemand();
 		bool EnsureGpu(ID3D11Device* device);
@@ -181,8 +212,8 @@ namespace FastObjects
 		InFlightSubmission* AllocInFlightSlot(uint64_t frameIndex);
 		InFlightSubmission* FindInFlightSlot(uint64_t frameIndex);
 		void ClearRuntimeBuffers();
-		void PublishSnapshotAndStatus(const Config& cfg, uint64_t targetSeq, const FallbackSync& syncFallback,
-			bool skeletonMissing);
+		void PublishSnapshotAndStatus(const Config& cfg, uint64_t targetSeq, double dtFromPrevSec,
+			const FallbackSync& syncFallback, bool skeletonMissing);
 		void ReleaseAllFallbacks(const FallbackSync& syncFallback);
 
 		std::atomic<bool> active_{ false };
@@ -190,6 +221,7 @@ namespace FastObjects
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
 		bool demandInjected_ = false;
 		uint64_t declaredErasures_ = 0;
+		uint16_t declaredAheadNeed_ = 0;
 		bool vramDeclared_ = false;
 		size_t declaredVramBytes_ = 0;
 		bool fallbacksSynced_ = false;
@@ -197,9 +229,10 @@ namespace FastObjects
 		ID3D11Device* device_ = nullptr;
 		FastObjectGpu gpu_;
 		FastObjectGpuUploader uploader_;
-		FastObjectAsyncWorker asyncWorker_;
+		std::unique_ptr<FastObjectAsyncWorker> asyncWorker_;
 		std::unique_ptr<ResidualWorkspace> extractWs_;
 		std::unique_ptr<GpuReadbackResult> readbackBuf_;
+		std::unique_ptr<GpuDispatchPlan> dispatchPlan_;
 		std::unique_ptr<P10gGpuReader> p10gReader_;
 
 		std::vector<CachedFrame> frameCache_;
@@ -210,6 +243,9 @@ namespace FastObjects
 		uint64_t newestSubmittedFrame_ = 0;
 		uint64_t lastSubmittedSeq_ = 0;
 		bool hasLastSubmittedSeq_ = false;
+		double lastSubmittedTimestampSec_ = 0.0;
+		uint64_t lastRenderedSeq_ = 0;
+		bool hasLastRenderedSeq_ = false;
 		uint64_t prevPushedToWorker_ = 0;
 		bool hasPrevPushedToWorker_ = false;
 		uint64_t lastObservedSeq_ = 0;
@@ -219,6 +255,8 @@ namespace FastObjects
 		bool hasResyncGen_ = false;
 		int lastSrcW_ = 0;
 		int lastSrcH_ = 0;
+		uint64_t gpuSubmissions_ = 0;
+		uint64_t dormantP7ScoutSkips_ = 0;
 
 		std::string gpuFailureReason_;
 		FastObjectTrackSet localTrackSet_;
@@ -227,6 +265,7 @@ namespace FastObjects
 		mutable std::mutex snapshotMutex_;
 		FastObjectTrackSet publishedTrackSet_;
 		bool hasPublishedTrackSet_ = false;
+		std::vector<FastObjectTrackSet> resolvedHistory_;
 
 		mutable std::mutex statusMutex_;
 		std::string statusShown_;
