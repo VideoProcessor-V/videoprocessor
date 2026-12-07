@@ -434,6 +434,8 @@ namespace LedDrive
 		double pendingRecoveryCeiling = 1.0;
 		double recoveryLimit = 1e9;
 		uint64_t lastBrightCutSequence = 0;
+		uint64_t pendingBrightCutSequence = 0;   // R4b.1: bright-cut CNTR pre-position deferred until cutAheadMs <= cntrLeadMs
+		double pendingBrightCutCeiling = 1e9;
 		std::atomic<unsigned long long> cntrPrepositionLate{0};
 		int DmdClipLocked() const;
 		int CutLevelLocked() const;

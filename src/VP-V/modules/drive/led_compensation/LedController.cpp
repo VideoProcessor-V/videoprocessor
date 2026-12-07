@@ -619,7 +619,7 @@ namespace LedDrive
 			fadeDirection = -1;
 		const bool fadeToBlack = stats.fade && fadeDirection <= 0;
 		const bool cutToBlack = stats.cut && apl < 20;
-		const bool toBlack = fadeToBlack || cutToBlack;
+		const bool toBlack = fadeToBlack || cutToBlack || IsTrueBlack(stats);
 		const int base = toBlack ? config.ledFloorBlack :
 			std::max(CurveLevel(config, apl), floor);
 		out.lightTarget = std::max(config.ledFloorBlack, std::min(ceiling,

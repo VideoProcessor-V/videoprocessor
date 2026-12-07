@@ -3837,6 +3837,7 @@ for (int b = 0; b < 3; ++b)
                             {
                                 float deltaE = td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale);
                                 cBiPred = max(uPerpClean, deltaE);
+                                cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                             }
                             else if (blurrierEb)
                             {
@@ -4942,6 +4943,7 @@ for (int b = 0; b < 3; ++b)
                         {
                             float deltaE = td_est_energy_deficit(refBandE, curBandE, effRetGVar, bGain, psdScale);
                             cBiPred = max(uPerpClean, deltaE);
+                            cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                         }
                         else if (blurrierK)
                         {

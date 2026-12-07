@@ -2843,6 +2843,8 @@ namespace TdV2
 									{
 										const double deltaE = EstimateEnergyDeficitC(refBandE, curBandE, effRetainedGrainVar2a, bandTransfer[b], psdScale);
 										cBiPred = (uPerpClean > deltaE) ? uPerpClean : deltaE;
+										// Continuous Parseval upper bound across cleanRefE == cleanCurE (deltaE -> 0+ matches uPerpClean).
+										cSelfCap = (std::min)(cSelfCap, uPerpClean + deltaE);
 									}
 									else if (blurrierRef2a)
 									{

@@ -1058,6 +1058,8 @@ namespace LedDrive
 		lastMeasuredSequence = 0;
 		lastFrameSequence = 0;
 		lastBrightCutSequence = 0;   // POD1-L2: reset bright-cut dedup sequence across stream restarts
+		pendingBrightCutSequence = 0;
+		pendingBrightCutCeiling = 1e9;
 		restartSequence = 0;
 		walkAheadSeen = 0;   // GF-P3: a new stream re-measures the walk depth (the next walk re-declares only if the need moved)
 		walkLowSinceMs = -1.0;
@@ -1314,8 +1316,10 @@ namespace LedDrive
 		// are by source frame, so the latency is counted in source frames.
 		const double sourcePeriodMs = sourceFps > 0.0 ? 1000.0 / sourceFps : framePeriodMs;
 		const int latency = LatencySourceFramesLocked();
+		// R4b.1 (owner 2026-12-05): CNTR pre-position uses floor so a bright-cut CNTR write
+		// never lands before the cut on a preceding black frame.
 		const int cutLatency = led.cntrAssist
-			? static_cast<int>(std::lround(
+			? static_cast<int>(std::floor(
 				CommandLeadMs((std::max)(projector.ledLatencyMs, projector.cntrLatencyMs), frameAheadMs) /
 				(std::max)(1e-6, sourcePeriodMs)))
 			: latency;
@@ -1335,7 +1339,7 @@ namespace LedDrive
 		target.fade = pendingFade;
 		const auto first = predictions.upper_bound(sequence);
 		const auto forCommand = predictions.upper_bound(sequence + commandSpan);
-		const auto forCut = predictions.upper_bound(sequence + cutSpan);
+		const auto forCut = predictions.upper_bound(sequence + (std::max)(commandSpan, cutSpan));
 		// lookahead off (owner 2026-10-14): the latest exact statistics only.
 		const bool predicted = led.lookahead && sequence != 0 && first != forCommand;
 		const bool cutPredicted = led.lookahead && sequence != 0 && first != forCut;
@@ -1394,10 +1398,34 @@ namespace LedDrive
 		// on the cut frame (CNTR takes the slot ahead of the LPW1). During the
 		// fade-up CNTR never rises; it descends paired as the LED rises, never
 		// above the unbiased need (recovery_bias_pct is read, no effect: 12-05).
-		const bool newBrightCut = out.brightCut && (cutSequence == 0 || cutSequence != lastBrightCutSequence);
+		const double cntrLeadMs = CommandLeadMs(projector.cntrLatencyMs, frameAheadMs);
+		const double cutAheadMs = (cutPredicted && cutSequence > sequence)
+			? static_cast<double>(cutSequence - sequence) * sourcePeriodMs
+			: 0.0;
+		// R4b.1 (owner 2026-12-05): when raising from black (CNTR <= 50), defer bright-cut CNTR pre-position
+		// while cutAheadMs > cntrLeadMs (e.g. when LED lead > CNTR lead) so CNTR never lands on a preceding
+		// black frame. Never defer a dump when CNTR > 50.
+		const bool deferBrightCut = out.brightCut && cutSequence > 0 && cutSequence != lastBrightCutSequence &&
+			pairing.Contrast() <= 50 && cutAheadMs > cntrLeadMs + 1e-6;
+		if (deferBrightCut)
+		{
+			pendingBrightCutSequence = cutSequence;
+			pendingBrightCutCeiling = out.cutCeiling;
+		}
+		const bool deferredBrightCutDue = pendingBrightCutSequence != 0 &&
+			pendingBrightCutSequence != lastBrightCutSequence &&
+			static_cast<double>(pendingBrightCutSequence > sequence ? pendingBrightCutSequence - sequence : 0ull) *
+				sourcePeriodMs <= cntrLeadMs + 1e-6;
+		const bool immediateBrightCutDue = out.brightCut &&
+			(cutSequence == 0 || cutSequence != lastBrightCutSequence) &&
+			!deferBrightCut;
+		const bool newBrightCut = immediateBrightCutDue || deferredBrightCutDue;
+		const double cutCeiling = deferredBrightCutDue ? pendingBrightCutCeiling : out.cutCeiling;
 		if (newBrightCut)
 		{
-			lastBrightCutSequence = cutSequence;
+			lastBrightCutSequence = deferredBrightCutDue ? pendingBrightCutSequence : cutSequence;
+			pendingBrightCutSequence = 0;
+			pendingBrightCutCeiling = 1e9;
 			const int cutLevel = CutLevelLocked();
 			if (allowed && led.cutCntrDump)
 			{
@@ -1410,8 +1438,8 @@ namespace LedDrive
 					landingsScratch.clear();
 				const double cutLed = CntrPairLedFraction(led.cntrPairPredict, ledModel, landingsScratch,
 					CommandLeadMs(projector.cntrLatencyMs, frameAheadMs));
-				const int needCntr = pairing.NeedCntr(1.0 / std::max(1e-6, cutLed), std::max(1.0, out.cutCeiling));
-				const int dump = std::min(pairing.DumpTarget(ledModel.Value(), out.cutCeiling, led.maxCutDip, cutLevel),
+				const int needCntr = pairing.NeedCntr(1.0 / std::max(1e-6, cutLed), std::max(1.0, cutCeiling));
+				const int dump = std::min(pairing.DumpTarget(ledModel.Value(), cutCeiling, led.maxCutDip, cutLevel),
 					needCntr);
 				if (dump < pairing.Contrast())
 				{
@@ -1430,7 +1458,7 @@ namespace LedDrive
 			if (led.shapedRecovery)
 			{
 				pendingRecovery = true;
-				pendingRecoverySequence = cutSequence;
+				pendingRecoverySequence = lastBrightCutSequence;
 			}
 		}
 		else if (out.darkCut)
@@ -1484,7 +1512,7 @@ namespace LedDrive
 			// cut_lead: window (review 2026-10-17): while a led cut is pending
 			// CNTR does not rise (the port is kept for the cut); it may still
 			// descend, never staying above the need.
-			if (!newBrightCut && out.cutLeadHold)
+			if (!newBrightCut && (out.cutLeadHold || pendingBrightCutSequence != 0))
 				limit = limit >= 50 ? std::min(limit, pairing.Contrast()) : pairing.Contrast();
 			// cntr_pair_predict (post-merge audit 2026-10-17, owner rule): paired against
 			// the LED where it will be when this CNTR lands (cntr_latency_ms ahead), so
@@ -1510,7 +1538,7 @@ namespace LedDrive
 			double headroom = out.vpHeadroom;
 			if (newBrightCut && (led.cntrPairPredict || led.cutCntrDump))
 			{
-				headroom = std::min(headroom, std::max(1.0, out.cutCeiling));
+				headroom = std::min(headroom, std::max(1.0, cutCeiling));
 			}
 			else if (led.cntrPairPredict && pairing.Ceiling() >= 0 && (recovery.Active() || pendingRecovery))
 			{
@@ -1528,16 +1556,15 @@ namespace LedDrive
 			{
 				const double dmd = pairing.Light(DmdClipLocked());
 				const double cLight = pairing.Light(pairing.Contrast());
-				pendingRecoveryCeiling = out.cutCeiling *
+				pendingRecoveryCeiling = cutCeiling *
 					(cLight > 0.0 ? std::min(1.0, dmd / cLight) : 1.0);
 			}
 		}
-		const double cntrLeadMs = CommandLeadMs(projector.cntrLatencyMs, frameAheadMs);
-		const double cutAheadMs = (cutPredicted && cutSequence > sequence)
-			? static_cast<double>(cutSequence - sequence) * sourcePeriodMs
-			: 0.0;
+		const double firedCutAheadMs = (lastBrightCutSequence > sequence)
+			? static_cast<double>(lastBrightCutSequence - sequence) * sourcePeriodMs
+			: cutAheadMs;
 		if (newBrightCut && contrastCommand >= 0 && led.lookahead &&
-			cntrLeadMs > cutAheadMs + framePeriodMs * 0.5)
+			cntrLeadMs >= firedCutAheadMs + sourcePeriodMs)
 			cntrPrepositionLate.fetch_add(1, std::memory_order_relaxed);
 		if (contrastCommand > 50) assistContrastDriven = true;
 		policy = out;
