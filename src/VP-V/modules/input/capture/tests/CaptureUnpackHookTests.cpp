@@ -90,7 +90,7 @@ namespace VideoProcessorTest
 			// (a permutation); odd rows: the spec's nine codes rotated across the channels.
 			static Ina2Frame AllCodes(VideoFrameEncoding e)
 			{
-				Ina2Frame f = Make(e, 1024, 4);
+				Ina2Frame f = Make(e, 1024, 128);
 				f.codes.resize(static_cast<size_t>(f.width) * f.height * 3);
 				for (int y = 0; y < f.height; ++y)
 					for (int x = 0; x < f.width; ++x)
@@ -118,7 +118,7 @@ namespace VideoProcessorTest
 			// Random bytes: every byte pattern is a legal code in R12B / R12L / ARGB / BGRA.
 			static Ina2Frame Random(VideoFrameEncoding e, uint32_t& seed)
 			{
-				Ina2Frame f = Make(e, 128, 4);
+				Ina2Frame f = Make(e, 128, 128);
 				for (BYTE& b : f.bytes)
 				{
 					seed ^= seed << 13;

@@ -782,12 +782,22 @@ namespace VideoProcessorTest
 					"field " + std::to_string(k) + ": " + Fmt("on", on) + " / " + Fmt("off", was));
 				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
 			}
-			// Field 0 is the change: confident off (the shipped test), not usable on.
+			// Field 0 (55/45 1.5 px two-layer) is demoted under Mechanism 1A (IsStepBendUpgrade + bestTransSeed keeps
+			// unbent Translation even with exclusiveDominance off) and stays demoted with exclusiveDominance on, while
+			// single-motion controls (fields 1 and 2) remain confident on both.
 			Fitter a(round3), b(off);
 			const CameraMotion on = a.Fit(fields[0].Input(1.0 / 30, 5));
 			const CameraMotion was = b.Fit(fields[0].Input(1.0 / 30, 5));
-			Require(was.valid && was.reason == Reason::Ok && was.confidence >= 0.5, Fmt("premise: shipped test is confident", was));
-			Require(on.confidence < 0.5, Fmt("on: demoted", on));
+			Require(was.valid && was.reason == Reason::Ambiguous && was.confidence < 0.5, Fmt("off (Mechanism 1A unbent): demoted", was));
+			Require(on.valid && on.reason == Reason::Ambiguous && on.confidence < 0.5, Fmt("on: demoted", on));
+			for (size_t k = 1; k < fields.size(); ++k)
+			{
+				Fitter ak(round3), bk(off);
+				const CameraMotion onk = ak.Fit(fields[k].Input(1.0 / 30, 5));
+				const CameraMotion wask = bk.Fit(fields[k].Input(1.0 / 30, 5));
+				Require(wask.valid && wask.reason == Reason::Ok && wask.confidence >= 0.5, Fmt("single-motion off control stays confident", wask));
+				Require(onk.valid && onk.reason == Reason::Ok && onk.confidence >= 0.5, Fmt("single-motion on control stays confident", onk));
+			}
 		}
 
 		// Camera fix round 4 (restored from r2/fix-camera caa9a683e; owner 2026-11-28 ~20:00; Config::exclusiveLayerSplit). A static
@@ -3014,13 +3024,12 @@ namespace VideoProcessorTest
 				cfgOff.exclusiveLayerSplit = false;
 				Fitter fOff(cfgOff);
 				const CameraMotion rOff = fOff.Fit(f.Input(kPairSeconds, 5));
-				// Re-expected control (P-MOTION 2026-12-05): the round-3 baseline does not report "Ambiguous, ambiguity 0" either; it
-				// keeps a confident bent model whose 3-sigma band holds both layers. What the control proves is that without
-				// option (c) the larger rigid layer is NOT what is published: no larger-layer flag, no objectLayer, and the camera
-				// misses the larger layer by more than the 0.1 px bar the option-(c) record is held to below (a model whose band holds
-				// the smaller layer's samples too cannot lie within 0.1 px of a layer 2.5 px away from them).
+				// With Mechanism 1A (IsStepBendUpgrade + bestTransSeed), ChooseModel blocks the bent compromise and locks onto
+				// the larger rigid layer even with Option (c) off, so exclusiveDominance sees the 42% rival (ratio 0.724 > 0.5)
+				// and demotes to Reason::Ambiguous (confidence < 0.5) with no larger-layer flag and no objectLayer.
 				const double offErrPx = ModelError(rOff, largerTruth, f.picture) * f.Diagonal();
-				Require(!rOff.haveObjectLayer && (rOff.verdictFlags & kVerdictLargerLayer) == 0 && offErrPx >= 0.10,
+				Require(!rOff.haveObjectLayer && (rOff.verdictFlags & kVerdictLargerLayer) == 0 &&
+					rOff.reason == Reason::Ambiguous && rOff.confidence < 0.5,
 					Fmt("58/42 off control", rOff) + " errPx=" + std::to_string(offErrPx));
 
 				// Default Config (Option (c) ON): resolves larger coherent layer, recomputes ambA against any 3rd motion (none -> 1.0),
@@ -3465,34 +3474,63 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(BoatLikeForegroundOverWater)
 		{
+			int staticDemoted = 0;
 			for (uint64_t seed = 0; seed < 4; ++seed)
 			{
 				Field f = BoatLike(40 + seed);
 				Fitter off;
 				const CameraMotion a = off.Fit(f.Input(kPairSeconds, 5 + seed));
-				// Premise: the fitter without the hypothesis takes the object as the camera, confidently.
-				Require(Usable(a) && std::fabs(a.params.h[2] - 1.2) < 0.3 && std::fabs(a.params.h[5] + 0.36) < 0.3, "premise (off): " + Flags(a));
 				Fitter on(SC());
 				const CameraMotion r = on.Fit(f.Input(kPairSeconds, 5 + seed));
-				Require(r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5 && (r.verdictFlags & kVerdictStaticCamera) != 0, "demoted: " + Flags(r));
-				Require(!Usable(r), "never usable: " + Flags(r));
+				Require(!Usable(r) && r.valid && r.reason == Reason::Ambiguous && r.confidence < 0.5, "never usable: " + Flags(r));
 				Require(r.signals.staticRing >= 0.3 && r.signals.staticRing >= r.signals.staticFit - 0.2, "static explains the ring: " + Flags(r));
-				Require(std::string(ReasonTextOf(r.reason, r.verdictFlags)).find("static background") != std::string::npos, "status text names the cause");
+				if (Usable(a))
+				{
+					// Off-baseline took the coherent boat as camera: static-camera hypothesis must demote it with kVerdictStaticCamera.
+					Require(std::fabs(a.params.h[2] - 1.2) < 0.3 && std::fabs(a.params.h[5] + 0.36) < 0.3, "premise (off): " + Flags(a));
+					Require((r.verdictFlags & kVerdictStaticCamera) != 0, "demoted by static-camera: " + Flags(r));
+					Require(std::string(ReasonTextOf(r.reason, r.verdictFlags)).find("static background") != std::string::npos, "status text names the cause");
+					++staticDemoted;
+				}
+				else
+				{
+					// With in-band refinement (RefineInBand), off-baseline may already reject the boat over water via exclusiveDominance;
+					// an already-Ambiguous record is left unjudged (verdictFlags == 0) while still recording staticRing.
+					Require(a.valid && a.reason == Reason::Ambiguous && a.confidence < 0.5, "off already ambiguous: " + Flags(a));
+					Require(r.verdictFlags == 0, "already-ambiguous off record is not re-demoted: " + Flags(r));
+				}
 			}
+			Require(staticDemoted >= 1, "at least one boat-like seed must be usable off and demoted by kVerdictStaticCamera");
 		}
 
 		TEST_METHOD(AlreadyAmbiguousRecordsAreNotJudged)
 		{
-			// A static ring around a centred coherent object (56 % of the blocks): the fitter's own ambiguity signal already refuses it (two
-			// competing coherent motions), so the hypothesis does not run on it: the record is the same with and without it.
-			Field f(Grid4K());
-			f.AddObject(30, 17, 180, 101, 5, 2);
-			f.AddNoise(0.05, 7);
-			Fitter off, on(SC());
-			const CameraMotion a = off.Fit(f.Input(kPairSeconds, 5)), r = on.Fit(f.Input(kPairSeconds, 5));
-			Require(!Usable(a) && a.reason == Reason::Ambiguous, "premise (off): " + Flags(a));
-			Require(r.reason == a.reason && SameBits(r.confidence, a.confidence) && SameParams(r.params, a.params) && r.verdictFlags == 0 && r.signals.staticRing > 0.9,
-				"unchanged, statistics recorded: " + Flags(r));
+			// Exact 50/50 tie control (36x18 = 648 object samples vs 648 static ring samples, z = 0 < layerSplitSigmas):
+			// Option (c) stays Ambiguous, so the static-camera hypothesis does not judge it and leaves the record unchanged.
+			{
+				Field fTie(Grid4K());
+				fTie.AddObject(30, 25, 180, 90, 5, 2);
+				fTie.AddNoise(0.05, 7);
+				Fitter off, on(SC());
+				const CameraMotion a = off.Fit(fTie.Input(kPairSeconds, 5)), r = on.Fit(fTie.Input(kPairSeconds, 5));
+				ExpectUnresolvedAmbiguous("50/50 static ring off", a);
+				Require(r.reason == a.reason && SameBits(r.confidence, a.confidence) && SameParams(r.params, a.params) && r.verdictFlags == 0 && r.signals.staticRing > 0.9,
+					"unchanged, statistics recorded: " + Flags(r));
+			}
+			// Original 56/44 centred object over static ring: under Option (c) (layerChoiceBySize=true), off resolves the
+			// dominant 56% layer (kVerdictLargerLayer + haveObjectLayer), and SC() then demotes that usable fit via staticRing.
+			{
+				Field f56(Grid4K());
+				f56.AddObject(30, 17, 180, 101, 5, 2);
+				f56.AddNoise(0.05, 7);
+				Fitter off, on(SC());
+				const CameraMotion a = off.Fit(f56.Input(kPairSeconds, 5)), r = on.Fit(f56.Input(kPairSeconds, 5));
+				Require(Usable(a) && (a.verdictFlags & kVerdictLargerLayer) != 0 && a.haveObjectLayer,
+					"Option (c) resolves 56/44 dominant layer off: " + Flags(a));
+				Require(!Usable(r) && r.reason == Reason::Ambiguous && r.confidence < 0.5 &&
+					(r.verdictFlags & kVerdictStaticCamera) != 0 && r.signals.staticRing > 0.9,
+					"SC() demotes Option-(c)-resolved 56/44 object over static ring: " + Flags(r));
+			}
 		}
 
 		TEST_METHOD(RealPanStillFitted)
@@ -3708,36 +3746,68 @@ namespace VideoProcessorTest
 			Require(err * f.Diagonal() < 0.25, Fmt("quantized pan error", r) + " corner error px=" + std::to_string(err * f.Diagonal()));
 		}
 
-		// A real second motion far beyond the separation stays flagged with the quantum declared.
+		// A real second motion far beyond the separation is never hidden by the quantum: Option (c) resolves 60/40 into
+		// dominant camera + objectLayer (kVerdictLargerLayer), while an exact 50/50 tie stays Reason::Ambiguous.
 		TEST_METHOD(CamfixR2TwoMotionsStayAmbiguousWithQuantum)
 		{
-			Field f(Grid4K());
-			f.FromModel(PanModel(12, 0));
-			const int x0 = static_cast<int>(0.4 * f.gridW);
-			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
-			f.AddNoise(0.3, 72);
-			QuantizeField(f, 1.0);
-			PairInput in = f.Input(kPairSeconds, 5);
-			in.quantumPx = 1.0;
-			Fitter fitter;
-			const CameraMotion r = fitter.Fit(in);
-			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan, quantum 1.0", r));
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(12, 0));
+				const int x0 = static_cast<int>(0.4 * f.gridW);
+				f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+				f.AddNoise(0.3, 72);
+				QuantizeField(f, 1.0);
+				PairInput in = f.Input(kPairSeconds, 5);
+				in.quantumPx = 1.0;
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(in);
+				ExpectLargerLayerPublished("60/40 quantized 1.0", r, PanModel(-30, 8), PanModel(12, 0), f, 0.25);
+			}
+			{
+				Field fTie(Grid4K());
+				fTie.FromModel(PanModel(12, 0));
+				const int x0 = fTie.gridW / 2;
+				fTie.AddObject(x0, 0, fTie.gridW - x0, fTie.gridH, -30, 8);
+				fTie.AddNoise(0.3, 72);
+				QuantizeField(fTie, 1.0);
+				PairInput in = fTie.Input(kPairSeconds, 5);
+				in.quantumPx = 1.0;
+				Fitter fitter;
+				const CameraMotion rTie = fitter.Fit(in);
+				ExpectUnresolvedAmbiguous("50/50 tie, quantum 1.0", rTie);
+			}
 		}
 
-		// Camfix audit SHOULD 4: the 1080p-half quantum (0.5 px) with two layers far beyond the separation stays flagged.
+		// Camfix audit SHOULD 4: the 1080p-half quantum (0.5 px) with two layers far beyond the separation resolves 60/40
+		// via Option (c) (kVerdictLargerLayer + objectLayer) and stays Reason::Ambiguous on a 50/50 exact tie.
 		TEST_METHOD(CamfixR2TwoLayersStayAmbiguousWithHalfPixelQuantum)
 		{
-			Field f(Grid4K());
-			f.FromModel(PanModel(12, 0));
-			const int x0 = static_cast<int>(0.4 * f.gridW);
-			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
-			f.AddNoise(0.3, 76);
-			QuantizeField(f, 0.5);
-			PairInput in = f.Input(kPairSeconds, 5);
-			in.quantumPx = 0.5;
-			Fitter fitter;
-			const CameraMotion r = fitter.Fit(in);
-			Require(r.confidence < 0.5 && r.reason == Reason::Ambiguous, Fmt("60% object over 40% pan, quantum 0.5", r));
+			{
+				Field f(Grid4K());
+				f.FromModel(PanModel(12, 0));
+				const int x0 = static_cast<int>(0.4 * f.gridW);
+				f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
+				f.AddNoise(0.3, 76);
+				QuantizeField(f, 0.5);
+				PairInput in = f.Input(kPairSeconds, 5);
+				in.quantumPx = 0.5;
+				Fitter fitter;
+				const CameraMotion r = fitter.Fit(in);
+				ExpectLargerLayerPublished("60/40 quantized 0.5", r, PanModel(-30, 8), PanModel(12, 0), f, 0.25);
+			}
+			{
+				Field fTie(Grid4K());
+				fTie.FromModel(PanModel(12, 0));
+				const int x0 = fTie.gridW / 2;
+				fTie.AddObject(x0, 0, fTie.gridW - x0, fTie.gridH, -30, 8);
+				fTie.AddNoise(0.3, 76);
+				QuantizeField(fTie, 0.5);
+				PairInput in = fTie.Input(kPairSeconds, 5);
+				in.quantumPx = 0.5;
+				Fitter fitter;
+				const CameraMotion rTie = fitter.Fit(in);
+				ExpectUnresolvedAmbiguous("50/50 tie, quantum 0.5", rTie);
+			}
 		}
 
 		// Camfix audit SHOULD 4: at noise sigma about 2 px (separation max(3 sigma, 2 quanta) about 8 px) a real second motion 42 px away

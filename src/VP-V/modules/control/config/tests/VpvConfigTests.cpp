@@ -581,9 +581,12 @@ namespace
 		{
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
-			auto* upstream = control<QWidget>(dlg, QStringLiteral("config.vprenderer.adaptive_upscale"));
-			require(!upstream->isEnabled() && upstream->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-				"an upstream control VP-V manages is greyed with 'Managed by VP-V'");
+			// P-CONFIG H3: one control per VP-V key — no duplicate config.vprenderer.adaptive_upscale widget; single live control is vpv.scaling.adaptive_upscale.
+			require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.adaptive_upscale")) == nullptr &&
+				window.findChild<QWidget*>(QStringLiteral("config.vprenderer.adaptive_upscale")) == nullptr,
+				"H3: no duplicate config.vprenderer.adaptive_upscale widget remains");
+			auto* vpvUpscale = control<QWidget>(dlg, Vpv::ObjectName("scaling.adaptive_upscale"));
+			require(vpvUpscale->isEnabled(), "the single VP-V control for adaptive_upscale is enabled on the VP-V pathway");
 			auto* taste = dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.dejudder_strength"));
 			require(!taste || !taste->property("vpvManaged").toBool(), "the motion taste fields are never greyed");
 			auto* pathway = control<QComboBox>(dlg, Vpv::ObjectName("pathway"));
@@ -598,7 +601,7 @@ namespace
 				"Original pathway says why the page is disabled");
 			require(control<QWidget>(window, QStringLiteral("config.vprenderer.scaling.deband_strength"))->isEnabled(),
 				"Bill's own controls stay live in the Original pathway");
-			require(!RowShown(upstream), "a VP-V switch's duplicate row stays hidden in the Original pathway");
+			require(!vpvUpscale->isEnabled(), "the single VP-V control for adaptive_upscale is disabled in the Original pathway");
 			saveVpv(dlg);
 		}
 		std::string v;
@@ -869,9 +872,11 @@ namespace
 				require(combo->currentIndex() == 0 && combo->currentText().startsWith(QStringLiteral("Default: ")),
 					(std::string("a new toggle shows Not set with its default: ") + name).c_str());
 			}
-			auto* upstream = control<QWidget>(window, QStringLiteral("config.vprenderer.adaptive_upscale"));
-			require(!upstream->isEnabled() && upstream->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-				"the upstream control of a new toggle is managed by VP-V");
+			// P-CONFIG H3: one control per VP-V key — duplicate config.vprenderer.adaptive_upscale is detached; vpv.scaling.adaptive_upscale is live.
+			require(window.findChild<QWidget*>(QStringLiteral("config.vprenderer.adaptive_upscale")) == nullptr,
+				"H3: no duplicate config.vprenderer.adaptive_upscale widget exists");
+			require(control<QComboBox>(window, Vpv::ObjectName("scaling.adaptive_upscale"))->isEnabled(),
+				"the single VP-V toggle for adaptive_upscale is enabled");
 			for (const char* unit : { "input", "motion", "repair", "scaling", "colour", "output" })
 				require(!control<QLabel>(window, Vpv::ObjectName(QString::fromLatin1(unit) + QStringLiteral(".more")))->text().isEmpty(),
 					(std::string("each unit names where the rest of its settings are: ") + unit).c_str());
@@ -976,8 +981,12 @@ namespace
 		auto* raw = control<QWidget>(dlg, QStringLiteral("rendererSection.allRaw.content"));
 		auto* tone = control<QWidget>(window, QStringLiteral("rendererSection.toneMapping"));
 		require(!section->isAncestorOf(tone) && !raw->isAncestorOf(tone), "Bill's tone mapping stays in place on the Rendering page");
-		require(raw->isAncestorOf(control<QWidget>(dlg, QStringLiteral("config.vprenderer.capture_path"))),
-			"the managed duplicates are in All raw settings");
+		// P-CONFIG H3: capture_path lives solely as vpv.input.capture_path in Input > Capture (no duplicate in All raw settings).
+		require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.capture_path")) == nullptr,
+			"H3: no duplicate config.vprenderer.capture_path widget exists in All raw settings");
+		require(control<QWidget>(dlg, Vpv::ObjectName("input.card.capture.body"))->isAncestorOf(
+			control<QWidget>(dlg, Vpv::ObjectName("input.capture_path"))),
+			"H3: single capture_path control lives on Input > Capture");
 		require(!control<QToolButton>(dlg, QStringLiteral("rendererSection.allRaw"))->isChecked(), "All raw settings starts collapsed");
 		// Retirement candidates (renderer profile): only on the Proposed retirement tab, except the
 		// ones a tier or toggle manages (hidden there) and the diagnostics pair kept with the estimator.
@@ -990,10 +999,11 @@ namespace
 			auto* w = dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.") + QString::fromLatin1(r.key));
 			require(w && retirement->isAncestorOf(w), (std::string("a retirement candidate on the retirement tab: ") + r.key).c_str());
 		}
-		// A managed row on the VP-V page is hidden (the VP-V control above is live); Original shows it.
-		// One live control per key: a VP-V toggle's upstream rows are hidden wherever they are.
-		auto* debandRow = control<QWidget>(dlg, QStringLiteral("config.vprenderer.low_bitrate_handling"));
-		require(!RowShown(debandRow), "a managed row is hidden while the VP-V pathway is on");
+		// One live control per key (P-CONFIG H3): low_bitrate_handling lives solely as vpv.repair.low_bitrate_handling (no staged duplicate).
+		require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.low_bitrate_handling")) == nullptr,
+			"H3: no duplicate config.vprenderer.low_bitrate_handling widget exists");
+		require(control<QWidget>(dlg, Vpv::ObjectName("repair.low_bitrate_handling"))->isEnabled(),
+			"H3: single low_bitrate_handling control is enabled on the VP-V pathway");
 		// The picker follows the Rendering list, and the moved rows edit the picked profile.
 		auto* list = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
 		auto* picker = control<QComboBox>(dlg, Vpv::ObjectName("profile"));
@@ -1025,7 +1035,7 @@ namespace
 				(std::string("Stage C isolation: VP-V must not inject note onto Bill's pages: ") + note).c_str());
 		control<QComboBox>(dlg, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
-		require(!RowShown(debandRow), "the duplicate row stays hidden in the Original pathway (one control per key)");
+		require(!debandCtrl->isEnabled(), "deband_vp is disabled in the Original pathway (single control on VP-V dialog)");
 		// Bill's own controls of these keys are never on the VP-V page. v1.4.02: Bill retired `quality` (no
 		// control) and moved debanding, dithering and dither depth to his Scaling page. Two of his keys also
 		// have a VP-V control of their own on the VP-V page under another object name (P8 step 2: `.vpv`, e.g.
@@ -2041,19 +2051,18 @@ namespace
 		offset->setValue(40);
 		QCoreApplication::processEvents();
 		require(control<QPushButton>(dlg, QStringLiteral("vpv.applyConfiguration"))->isEnabled(), "editing a moved row did not mark the VP-V document edited");
-		// MUST-C (G-CC4 P2 review) + POD1-H2: each card says only what the runtime does. Both capture_display_fixes
-		// (CaptureDisplayFixes::Enabled) and magewell_recover_faults (VideoProcessorDlg.cpp SetRecoverFaults gate) are off on Original.
+		// P-LOST A14 (VpvGeneralPageCards.cpp:66-94,554): both capture_display_fixes and magewell_recover_faults are inactive
+		// in both pathways (Bill's upstream behaviour is in force); each card states so honestly and greys its checkbox.
 		auto* captureNote = control<QLabel>(dlg, QStringLiteral("vpv.input.capture_fixes.note"));
-		require(captureNote->text().contains(QStringLiteral("On the Original pathway this is off")) &&
-			captureNote->text().contains(QStringLiteral("the target-only full-screen session included")),
-			"the capture fixes note does not state the Original off from the start-up configuration on");
-		require(!captureNote->text().contains(QStringLiteral("both are off")), "the capture fixes note still says both are off");
+		require(captureNote->text().contains(QStringLiteral("Bill's DeckLink translation and display topology selection are in force in both")) &&
+			captureNote->text().contains(QStringLiteral("capture_display_fixes ignored")),
+			("P-LOST A14: capture fixes note must state Bill's behaviour is in force and key ignored, got: " + S(captureNote->text())).c_str());
 		auto* magewellNote = control<QLabel>(dlg, QStringLiteral("vpv.both.magewell_recovery.note"));
-		require(magewellNote->text().contains(QStringLiteral("Original pathway: forced off")) &&
+		require(magewellNote->text().contains(QStringLiteral("Bill's in force; magewell_recover_faults ignored")) &&
 			!magewellNote->text().contains(QStringLiteral("PENDING")),
-			"POD1-H2: the Magewell card must state that Original forces magewell_recover_faults off");
-		// Original pathway: the capture / display fix is greyed; Magewell recovery, Room lights and File playback stay live.
-		require(displayFixes->isEnabled(), "the capture fixes are greyed on the VP-V pathway");
+			("P-LOST A14: Magewell card must state Bill's recovery is in force and key ignored, got: " + S(magewellNote->text())).c_str());
+		// Both capture_display_fixes and magewell_recover_faults stay disabled on VP-V and Original; Room lights and File playback stay live.
+		require(!displayFixes->isEnabled(), "P-LOST A14: capture_display_fixes must be disabled on the VP-V pathway (Bill's behaviour in force)");
 		require(!magewell->isEnabled(), "P-LOST A14: Magewell recovery must be disabled on the VP-V pathway (Bill's recovery in force)");
 		control<QComboBox>(dlg, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
@@ -3149,17 +3158,16 @@ namespace
 				require(calNote->isHidden(),
 					"GEM-050: Calibration Original-pathway note hides back on VP-V");
 
-				// GEM-040: switching Rendering profiles keeps managed controls greyed via OnBillField without derivedSetting.
+				// GEM-040 + P-CONFIG H3: switching Rendering profiles keeps the single VP-V control enabled without derivedSetting.
 				auto* rList = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
 				require(rList->count() >= 2, "two rendering profiles loaded");
 				rList->setCurrentRow(1);
 				QCoreApplication::processEvents();
-				auto* upstream = control<QWidget>(dlg, QStringLiteral("config.vprenderer.adaptive_upscale"));
-				require(!upstream->isEnabled() &&
-					upstream->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-					"GEM-040: Rendering profile switch preserves Managed by VP-V greying");
-				require(!upstream->property("derivedSetting").toBool(),
-					"GEM-040: managed greying does not set derivedSetting (preserves save-time freeze)");
+				require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.adaptive_upscale")) == nullptr,
+					"H3: no duplicate config.vprenderer.adaptive_upscale widget after profile switch");
+				auto* vpvUpscale = control<QWidget>(dlg, Vpv::ObjectName("scaling.adaptive_upscale"));
+				require(vpvUpscale->isEnabled() && !vpvUpscale->property("derivedSetting").toBool(),
+					"GEM-040 + H3: Rendering profile switch keeps vpv.scaling.adaptive_upscale live without derivedSetting");
 
 				saveVpv(dlg);
 			}
@@ -4555,9 +4563,10 @@ namespace
 				std::to_string(visibleRenderersBefore) + ", after=" + std::to_string(visibleRenderersAfter) + ")").c_str());
 		const std::uint64_t deferredDelta = deferredAfter - deferredBefore;
 
-		// 1. In-test negative control: unfiltered Bill combos genuinely incur hundreds of QComboBoxListView MetaCalls.
-		require(billComboMetaCalls > 500,
-			("Item 5 negative control failed: expected > 500 Bill QComboBoxListView MetaCalls during shell rebuild, got " +
+		// 1. In-test negative control: unfiltered Bill combos genuinely incur > 100 QComboBoxListView MetaCalls
+		//    (after H3 moved VP-V combos off Bill's window, ~148 Bill combos remain on Bill's window).
+		require(billComboMetaCalls > 100,
+			("Item 5 negative control failed: expected > 100 Bill QComboBoxListView MetaCalls during shell rebuild, got " +
 				std::to_string(billComboMetaCalls) + " (vpv=" + std::to_string(vpvComboMetaCalls) + ")").c_str());
 
 		// 2. Aligned MetaCall interception + Rule 4 observability + latency bound:
@@ -5491,8 +5500,8 @@ namespace
 		Vpv::RegisterConfigProviders();
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
-			"[vprenderer]\nsdr_target_nits: 100\n"
-			"[vprenderer.Cinema]\nquality: high\n"
+			"[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\n"
+			"[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\n"
 			"[queue]\ntarget_latency_ms: 250\n");
 
 		ConfigEditorWindow window(path, 0, true);
@@ -5502,6 +5511,7 @@ namespace
 		// P-CONFIG H3 (end state): each of these VP-V keys has exactly ONE value control in the dialog (its VP-V card
 		// control, or the one widget carrying config.vprenderer.<key>); no hidden staged duplicate row is required.
 		static const char* kOneControlKeys[] = {
+			"adaptive_upscale",
 			"upscale_sharp_antiring",
 			"low_bitrate_handling",
 			"capture_path",
@@ -5523,11 +5533,10 @@ namespace
 				" (got " + std::to_string(controls.size()) + ")").c_str());
 			return *controls.begin();
 		};
-		// Moved managed control inside vpv.developer.card.scaling_internals (vpv.developer tab is disabled on Original).
+		// P-CONFIG H3: duplicate config.vprenderer.adaptive_upscale is detached; vpv.developer disables on Original.
 		auto* devTab = control<QWidget>(dlg, Vpv::ObjectName("developer"));
-		auto* adaptiveUpscale = control<QWidget>(dlg, QStringLiteral("config.vprenderer.adaptive_upscale"));
-		require(devTab->isAncestorOf(adaptiveUpscale),
-			"GEM-040: expected config.vprenderer.adaptive_upscale to live inside vpv.developer");
+		require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.adaptive_upscale")) == nullptr,
+			"H3: no duplicate config.vprenderer.adaptive_upscale widget remains in vpv.developer");
 
 		auto checkManagedState = [&](bool expectManaged, const char* phase)
 		{
@@ -5550,24 +5559,10 @@ namespace
 			require(billDeband->isEnabled() && !billDeband->property("vpvOrigDisabled").toBool(),
 				(std::string("GEM-040 negative control (") + phase + "): Bill's scaling.deband_strength must remain enabled").c_str());
 
-			require(!adaptiveUpscale->property("derivedSetting").toBool(),
-				(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
-					" must keep derivedSetting == false (preserves save-time freeze)").c_str());
 			if (expectManaged)
-			{
-				require(!adaptiveUpscale->isEnabled() && adaptiveUpscale->property("vpvManaged").toBool() &&
-					adaptiveUpscale->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
-					(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
-						" must remain disabled and marked Managed by VP-V").c_str());
-			}
+				require(devTab->isEnabled(), (std::string("GEM-040 (") + phase + "): vpv.developer must be enabled on VP-V").c_str());
 			else
-			{
-				require(!devTab->isEnabled() && !adaptiveUpscale->property("vpvManaged").toBool() &&
-					adaptiveUpscale->property("vpvOrigDisabled").toBool() && !adaptiveUpscale->isEnabled() &&
-					adaptiveUpscale->toolTip().startsWith(QStringLiteral("Disabled on the Original pathway")),
-					(std::string("GEM-040 (") + phase + "): config.vprenderer.adaptive_upscale" +
-						" must clear vpvManaged and engage vpvOrigDisabled while vpv.developer is disabled on Original").c_str());
-			}
+				require(!devTab->isEnabled(), (std::string("GEM-040 (") + phase + "): vpv.developer must be disabled on Original").c_str());
 		};
 
 		// Initial VP-V pathway load (Default profile).
@@ -6247,8 +6242,8 @@ namespace
 				++wiredEnabledCount;
 			}
 		}
-		require(wiredEnabledCount == 13 && unwiredDisabledCount == 5,
-			"Unit 3: exact partition of 13 wired + 5 unwired camera debug switches");
+		require(wiredEnabledCount == 16 && unwiredDisabledCount == 5,
+			"Unit 3: exact partition of 16 wired + 5 unwired camera debug switches");
 
 		cameraModel->setChecked(false);
 		QCoreApplication::processEvents();
@@ -6435,8 +6430,14 @@ namespace
 		require(units->currentIndex() == bothIdx, "Unit 3: System tab must stay clickable on the Original pathway");
 		for (const SystemCardSpec& spec : expectedCards)
 			for (const char* ctrl : spec.controls)
-				require(control<QWidget>(dlg, QString::fromLatin1(ctrl))->isEnabled(),
-					(std::string("Unit 3: System card control disabled on Original pathway: ") + ctrl).c_str());
+			{
+				QWidget* w = control<QWidget>(dlg, QString::fromLatin1(ctrl));
+				if (std::string(ctrl) == "config.general.magewell_recover_faults")
+					require(!w->isEnabled(), "P-LOST A14: retired magewell_recover_faults stays disabled on Original pathway");
+				else
+					require(w->isEnabled(),
+						(std::string("Unit 3: System card control disabled on Original pathway: ") + ctrl).c_str());
+			}
 
 		pathway->setCurrentIndex(0);
 		QCoreApplication::processEvents();
@@ -7714,19 +7715,12 @@ namespace
 				renderAhead->toolTip().contains(QStringLiteral("Default off"), Qt::CaseInsensitive),
 				("W6-4a: render_ahead must clearly label default off, got: " + S(renderAhead->accessibleName())).c_str());
 
-			// 8. Q-9 interpolation: always copy accurate for 24/25/29.97/30p -> 60/120 Hz.
+			// 8. Q-9 interpolation: always copy accurate for 24/25/29.97/30p -> 60/120 Hz (H3: single control vpv.motion.interpolation).
 			auto* vpvInterp = control<QComboBox>(dlg, Vpv::ObjectName("motion.interpolation"));
-			auto* interpNote = control<QLabel>(dlg, QStringLiteral("config.vprenderer.interpolation_note"));
-			auto* interpCombo = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.interpolation"));
-			auto* interpAlwaysRadio = control<QRadioButton>(dlg, QStringLiteral("config.vprenderer.interpolation.always"));
+			require(dlg.findChild<QComboBox*>(QStringLiteral("config.vprenderer.interpolation")) == nullptr,
+				"H3: duplicate config.vprenderer.interpolation combo must be detached");
 			require(vpvInterp->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
 				("W6-4a: vpv.motion.interpolation tooltip must document Q-9 24/25/29.97/30p Always interpolation, got: " + S(vpvInterp->toolTip())).c_str());
-			require(interpNote->text().contains(QStringLiteral("Off for film")) &&
-				interpNote->text().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-				("W6-4a: interpolation_note must preserve 'Off for film' and document Q-9 Always, got: " + S(interpNote->text())).c_str());
-			require(interpCombo->toolTip().contains(QStringLiteral("24/25/29.97/30p")) && // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-				interpAlwaysRadio->toolTip().contains(QStringLiteral("24/25/29.97/30p")), // GENERAL-REF: UI help/label string only (no hard-coded rate/size logic)
-				"W6-4a: interpolation combo and Always radio tooltips must document Q-9 24/25/29.97/30p");
 
 			// Persist explicit analysis_lane = on and verify clean reload.
 			saveVpv(dlg);
@@ -8387,7 +8381,7 @@ void testDejudderBoxPresetsAndMask()
         "Default did not restore Cinema");
     // Natural saved, with the mask. A2 (OD 11-15 12:20): the BTB/WTW switch is retired - no control, so nothing saves it.
     slider->setValue(3);
-    selectData(requireControl<QComboBox>(dlg, "config.vprenderer.occlusion_mask"), "on");
+    selectData(requireControl<QComboBox>(dlg, Vpv::ObjectName("output.occlusion_mask")), "on");
     require(dlg.findChild<QComboBox*>("config.vprenderer.preserve_extended_range") == nullptr &&
         window.findChild<QComboBox*>("config.vprenderer.preserve_extended_range") == nullptr,
         "The retired BTB/WTW switch still has a control");

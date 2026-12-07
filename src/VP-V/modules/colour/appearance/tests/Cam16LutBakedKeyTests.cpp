@@ -66,7 +66,7 @@ namespace VideoProcessorTest
 			return static_cast<double>(std::nextafterf(f, f >= 0.0f ? f + 1.0f : f - 1.0f));
 		}
 
-		// The rebakes-per-second field: the word "rebake" with a number and a per-second unit ("/s" or "per second").
+		// The rebakes-per-second field: the word "rebake" with a number (immediately before or after "rebake") and a per-second unit ("/s" or "per second").
 		bool HasRebakesPerSecondField(const std::string& status)
 		{
 			std::string lower(status);
@@ -74,9 +74,12 @@ namespace VideoProcessorTest
 			const size_t at = lower.find("rebake");
 			if (at == std::string::npos)
 				return false;
+			size_t clauseStart = lower.find_last_of(";:[", at);
+			clauseStart = (clauseStart == std::string::npos) ? 0u : (clauseStart + 1u);
+			const std::string clause = lower.substr(clauseStart);
 			const std::string tail = lower.substr(at);
 			const bool unit = tail.find("/s") != std::string::npos || tail.find("per second") != std::string::npos;
-			const bool number = std::any_of(tail.begin(), tail.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+			const bool number = std::any_of(clause.begin(), clause.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
 			return unit && number;
 		}
 	}
@@ -160,6 +163,7 @@ namespace VideoProcessorTest
 			// Matcher controls: a line with the field passes; the old sentence and a bare "rebake" word do not.
 			Assert::IsTrue(HasRebakesPerSecondField("appearance on: room: sensor; LUT rebakes 0.4/s, baked key age 2.5 s"));
 			Assert::IsTrue(HasRebakesPerSecondField("appearance on: room: sensor; 3 rebakes per second"));
+			Assert::IsTrue(HasRebakesPerSecondField("appearance on: room: sensor [3D LUT: 0.4 rebakes/s, baked key 0 s old]"));
 			Assert::IsFalse(HasRebakesPerSecondField("appearance on: room: sensor (screen white not measured)"));
 			Assert::IsFalse(HasRebakesPerSecondField("appearance on: rebake pending"));
 

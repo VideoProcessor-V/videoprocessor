@@ -4135,8 +4135,8 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(fmB_onA.memo->GpuGranted(),
 				L"negative control: threadA (wrong thread for hostB) MUST NOT grant GPU on hostB");
 			Assert::IsTrue(
-				rB_onA.status == VpSkeleton::AcquireStatus::Unavailable && rB_onA.cause == VpSkeleton::AcquireCause::NoGpuDispatcher,
-				L"negative control: off-thread MemoFor on hostB must leave GPU dispatcher ungranted");
+				rB_onA.status == VpSkeleton::AcquireStatus::Unavailable && rB_onA.cause == VpSkeleton::AcquireCause::WrongThread,
+				L"negative control: off-thread GPU Acquire on hostB is refused as WrongThread (CORE-7)");
 
 			// Step 4: threadB plans hostB and succeeds.
 			threadB.RunStep(2);
@@ -5577,9 +5577,14 @@ namespace SkeletonModuleTestsNs
 			Assert::IsFalse(HasId(fallbacksOf(hostB), "skeleton_overload"));
 			Assert::IsTrue(statusCmdOf(hostB).find("overload: none") != std::string::npos);
 
-			// Live switch of hostA to Original pathway clears overload, notice, spareSlotMs, and arbiter connection.
+			// Live switch of hostA to Original pathway (SettingsApplied code 1 per CB-C-6) clears overload, notice, spareSlotMs, and arbiter connection.
 			const double switchNow = static_cast<double>(clockUs + 40000ull) / 1e6;
 			Assert::IsTrue(presenterA.SetOriginalPathway(true, switchNow));
+			{
+				RE::LifecycleFacts sf;
+				sf.host = hostA; sf.kind = RE::Lifecycle::SettingsApplied; sf.code = 1;
+				sk.OnLifecycle(sf);
+			}
 			{
 				RE::FrameContext apc;
 				apc.host = hostA; apc.seq = 186; apc.phase = RE::FramePhase::AfterPresent;
@@ -6883,7 +6888,7 @@ namespace SkeletonModuleTestsNs
 			return nullptr;
 		}
 
-		// Runs P15 jobs on the graph's node, every summary published (as the P16 readback would) before the jobs.
+		// Runs P15 jobs on the graph's node, publishing each summary just in time (respecting the 9-slot SummaryRegistry capacity).
 		static void Drive(Rig& rig, GatedP15& q, const VpSkeleton::Node& node, size_t jobs)
 		{
 			using VpUnit::CodingEvidence::SummaryEntry;
@@ -6891,8 +6896,7 @@ namespace SkeletonModuleTestsNs
 			SummaryRegistry::Instance().SetActive(rig.Host(), true);
 			const uint64_t lead = (std::min)(node.lead, QualityPattern::FrameRoleDetector::kMaxLeadFrames);
 			const uint64_t first = 10;
-			for (uint64_t s = first; s < first + jobs + lead; ++s)
-			{
+			auto publish = [&](uint64_t s) {
 				SummaryEntry e;
 				e.seq = s;
 				e.epoch = 0;
@@ -6902,9 +6906,12 @@ namespace SkeletonModuleTestsNs
 				e.summary.frameHash32 = uint32_t(s * 2654435761u) | 1u;
 				e.sourceBits = 10;
 				SummaryRegistry::Instance().Publish(rig.Host(), e);
-			}
+			};
+			for (uint64_t s = first; s < first + lead; ++s)
+				publish(s);
 			for (uint64_t s = first; s < first + jobs; ++s)
 			{
+				publish(s + lead);
 				std::vector<uint8_t> buf(sizeof(QualityPattern::Record), 0);
 				VpSkeleton::LaneJobContext job;
 				job.node = &node;
@@ -6925,13 +6932,13 @@ namespace SkeletonModuleTestsNs
 			VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(rig.Host());
 		}
 
-		// A one-frame-short queue gives the P15 node a lead below the full one: its jobs reduce the lead and the entry is on the module's
+		// A one-frame-short queue gives the P15 node a lead below the full one (avail = queue - 1 = 1 keeps P15; queue = 1 would have avail = 0 and substitute P15c): its jobs reduce the lead and the entry is on the module's
 		// Fallbacks list. Negative control: a queue deep enough for the full lead (kMaxLeadFrames) runs the same jobs and shows no entry.
 		TEST_METHOD(AShortQueueP15LeadReductionIsOnTheFallbackList)
 		{
 			const uint8_t full = QualityPattern::FrameRoleDetector::kMaxLeadFrames;
 			const size_t jobs = QualityPattern::FrameRoleDetector::kMaxWindowFrames;
-			for (size_t queue : { size_t(full - 1u), size_t(full + 4u) })
+			for (size_t queue : { size_t(full), size_t(full + 4u) })
 			{
 				std::vector<GatedP15*> made;
 				Rig rig(Lane("on"));
@@ -6942,12 +6949,14 @@ namespace SkeletonModuleTestsNs
 				Assert::IsTrue(st != nullptr && st->graph.valid);
 				const VpSkeleton::Node* node = st->graph.Find(VpSkeleton::kQualityPattern);
 				Assert::IsNotNull(node, L"fixture: a partial lead keeps P15 itself (only lead 0 substitutes P15c)");
-				const uint8_t expectLead = uint8_t((std::min)(queue, size_t(full)));
-				Assert::AreEqual(expectLead, node->lead, L"fixture: the graph's P15 lead is the queue's, up to the full lead");
+				const size_t avail = queue > 0u ? queue - 1u : 0u;
+				const uint8_t expectLead = uint8_t((std::min)(avail, size_t(full)));
+				Assert::AreEqual(expectLead, node->lead, L"fixture: the graph's P15 lead is the queue's avail (queue - 1), up to the full lead");
 				Assert::IsFalse(HasId(rig.Lines(RE::StatusKind::Fallbacks), "frame_pattern_lead_reduced"), L"no job ran yet: nothing shown");
 
 				const VpSkeleton::Node copy = *node;
 				Drive(rig, *Current(rig, made), copy, jobs);
+				rig.Frame(5);   // refresh cached Ctrl+I status/fallback lines after the driven P15 jobs (within kEarlyRefreshFrames = 8)
 				const std::vector<std::string> fb = rig.Lines(RE::StatusKind::Fallbacks);
 				if (expectLead < full)
 					Assert::IsTrue(HasId(fb, "frame_pattern_lead_reduced"), L"the short lead is shown on Ctrl+I, never silent");
@@ -6960,7 +6969,7 @@ namespace SkeletonModuleTestsNs
 			std::vector<GatedP15*> made;
 			Rig rig(Lane("on"));
 			rig.sk.SetQualityPatternProducerFactory(Gated(made));
-			Start(rig, false, size_t(full - 1u), nullptr);
+			Start(rig, false, size_t(full), nullptr);
 			const std::shared_ptr<VpSkeleton::LaneState> st = rig.sk.LaneOf(rig.Host())->State();
 			Assert::IsTrue(st != nullptr && st->graph.valid);
 			Assert::IsFalse(st->graph.Has(VpSkeleton::kQualityPattern) || st->graph.Has(VpSkeleton::kQualityPatternCausal));

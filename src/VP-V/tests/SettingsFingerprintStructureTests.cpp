@@ -105,6 +105,10 @@ namespace SettingsFingerprintStructure
 			{ "max_cll", "NO_ACCEPTED_PROBE", "lldv group key (display/DV metadata), not probed through [vprenderer.Default]" },
 			{ "max_fall", "NO_ACCEPTED_PROBE", "lldv group key (display/DV metadata), not probed through [vprenderer.Default]" },
 			{ "fixed_crop_aspect", "NO_ACCEPTED_PROBE", "zoom group key, not probed through [vprenderer.Default]" },
+			// Wave B retirement normalization (VpvRendererSettings.cpp IsRetiredDefaultNormalizedEntry):
+			// intentionally retired keys accepted for legacy configs and normalized to defaults without perturbing the fingerprint.
+			{ "dither_vectors", "FINGERPRINT_UNCHANGED", "Wave B retirement normalization: dither_vectors (own/auto) is accepted and normalized to default without altering fingerprint" },
+			{ "interpolation_grain", "FINGERPRINT_UNCHANGED", "Wave B retirement normalization: interpolation_grain (blend/preserve) is accepted and normalized to default without altering fingerprint" },
 			// ALLOWLIST-FINGERPRINT-END
 		};
 		return list;

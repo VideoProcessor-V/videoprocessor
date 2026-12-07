@@ -620,10 +620,12 @@ namespace TdV2Ptd2D1Ns
 
 			// (b) mid-band structure change on Pb.
 			const ThreeBandPlanes curBands = DecomposeActiveBands(f.curCb, codedFull, nullptr);
-			// The patch is made zero-mean over the cell, so the cell's coarse mean is (nearly) unchanged and Pb isolates the
-			// mid-band reason.
+			// The patch is made zero-mean and linearly detrended (zero x/y dipole) over cell Pb so L-band blur
+			// neither alters Pb's mean nor spills an L-band shift into adjacent cells (0,3)/(2,3).
 			TdV2Plane ancMidCb = f.ancMatchCb;
 			const ActiveRect rb = CellCodedRect(f, pbX, pbY);
+			const double cxMid = 0.5 * static_cast<double>(rb.x0 + rb.x1 - 1);
+			const double cyMid = 0.5 * static_cast<double>(rb.y0 + rb.y1 - 1);
 			double mMean = 0.0;
 			for (int y = rb.y0; y < rb.y1; ++y)
 			{
@@ -631,10 +633,30 @@ namespace TdV2Ptd2D1Ns
 					mMean += curBands.M.at(x, y);
 			}
 			mMean /= static_cast<double>(rb.Width() * rb.Height());
+			double sxx = 0.0, syy = 0.0, sxm = 0.0, sym = 0.0;
 			for (int y = rb.y0; y < rb.y1; ++y)
 			{
 				for (int x = rb.x0; x < rb.x1; ++x)
-					ancMidCb.at(x, y) -= 2.0 * (curBands.M.at(x, y) - mMean);
+				{
+					const double dx = static_cast<double>(x) - cxMid;
+					const double dy = static_cast<double>(y) - cyMid;
+					const double dm = curBands.M.at(x, y) - mMean;
+					sxx += dx * dx;
+					syy += dy * dy;
+					sxm += dx * dm;
+					sym += dy * dm;
+				}
+			}
+			const double slopeX = (sxx > 0.0) ? (sxm / sxx) : 0.0;
+			const double slopeY = (syy > 0.0) ? (sym / syy) : 0.0;
+			for (int y = rb.y0; y < rb.y1; ++y)
+			{
+				for (int x = rb.x0; x < rb.x1; ++x)
+				{
+					const double dx = static_cast<double>(x) - cxMid;
+					const double dy = static_cast<double>(y) - cyMid;
+					ancMidCb.at(x, y) -= 5.0 * (curBands.M.at(x, y) - mMean - slopeX * dx - slopeY * dy);
+				}
 			}
 
 			// (c) coarse mean shift on Pc, sized from the CPU limit and the measured L response of a unit cell patch.
@@ -799,10 +821,37 @@ namespace TdV2Ptd2D1Ns
 			const int pbY = 3;
 			const ActiveRect rb = CellCodedRect(f, pbX, pbY);
 			TdV2Plane ancMidCb = f.ancMatchCb;
+			const double cxMid = 0.5 * static_cast<double>(rb.x0 + rb.x1 - 1);
+			const double cyMid = 0.5 * static_cast<double>(rb.y0 + rb.y1 - 1);
+			double mMean = 0.0;
+			for (int y = rb.y0; y < rb.y1; ++y)
+				for (int x = rb.x0; x < rb.x1; ++x)
+					mMean += curBands.M.at(x, y);
+			mMean /= static_cast<double>(rb.Width() * rb.Height());
+			double sxx = 0.0, syy = 0.0, sxm = 0.0, sym = 0.0;
 			for (int y = rb.y0; y < rb.y1; ++y)
 			{
 				for (int x = rb.x0; x < rb.x1; ++x)
-					ancMidCb.at(x, y) -= 2.0 * curBands.M.at(x, y);
+				{
+					const double dx = static_cast<double>(x) - cxMid;
+					const double dy = static_cast<double>(y) - cyMid;
+					const double dm = curBands.M.at(x, y) - mMean;
+					sxx += dx * dx;
+					syy += dy * dy;
+					sxm += dx * dm;
+					sym += dy * dm;
+				}
+			}
+			const double slopeX = (sxx > 0.0) ? (sxm / sxx) : 0.0;
+			const double slopeY = (syy > 0.0) ? (sym / syy) : 0.0;
+			for (int y = rb.y0; y < rb.y1; ++y)
+			{
+				for (int x = rb.x0; x < rb.x1; ++x)
+				{
+					const double dx = static_cast<double>(x) - cxMid;
+					const double dy = static_cast<double>(y) - cyMid;
+					ancMidCb.at(x, y) -= 5.0 * (curBands.M.at(x, y) - mMean - slopeX * dx - slopeY * dy);
+				}
 			}
 
 			OwnedTex tCur(ctx.gpu);

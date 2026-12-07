@@ -693,6 +693,8 @@ namespace VideoProcessorTest
 				FrameFacts facts;
 				facts.target.repr.sys = lc.first;
 				facts.target.repr.levels = lc.second;
+				facts.target.repr.bits.sample_depth = 10;
+				facts.target.repr.bits.color_depth = 10;
 				OutputSegments::ColourFrame colour;
 				frame.DecideFrame(facts.in, colour);
 				Assert::AreEqual(limitedFloor, colour.compensation.extendedFloor, 1e-12, L"limited extendedFloor");
@@ -717,6 +719,8 @@ namespace VideoProcessorTest
 				FrameFacts facts;
 				facts.target.repr.sys = fc.first;
 				facts.target.repr.levels = fc.second;
+				facts.target.repr.bits.sample_depth = 10;
+				facts.target.repr.bits.color_depth = 10;
 				OutputSegments::ColourFrame colour;
 				frame.DecideFrame(facts.in, colour);
 				Assert::AreEqual(0.0, colour.compensation.extendedFloor, 1e-12, L"full-range extendedFloor must be 0.0");

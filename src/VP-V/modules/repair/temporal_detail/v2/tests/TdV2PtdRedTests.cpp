@@ -59,6 +59,10 @@ namespace TdV2PtdRedNs
 	constexpr double kZeroCopyWrapperTol = 1e-4;
 	// The guard's own retention law (TdGuardPort::kMinVarianceRetention = 0.98^2: refs/111 s7.3 RMS within 2 %).
 	constexpr double kRetentionStd = 0.98;
+	// Strictly numerical FP64 rounding guard (matching the 1e-9 FP64 tolerance on the bilinear slope bound below):
+	// when TestHighPass matches DecomposeActiveBands (d_meas == 0), the exact quadratic root A(f) = 0.98^2 Vi +
+	// (outputY - candOut) pedestal subtraction can round down by ~1e-13 below 0.9800000000000000.
+	constexpr double kFp64RoundTol = 1e-9;
 	// Production U2 fine split: H = clean - G(kSigmaFine = 1.0 px) clean (TdV2ReferenceEngine.h ThreeBandPlanes).
 	// The test re-implements that stated cut-off independently (separable Gaussian, clamped edges).
 	constexpr double kTestFineCutSigma = 1.0;
@@ -265,10 +269,10 @@ namespace TdV2PtdRedNs
 		return std::sqrt(s / static_cast<double>(a.v.size()));
 	}
 
-	// Independent test-side fine band: x - G(sigma) x, separable Gaussian radius ceil(4 sigma), clamped edges.
+	// Independent test-side fine band: x - G(sigma) x, separable Gaussian radius ceil(3 sigma) (BandFromBase.h:79-83), clamped edges.
 	static TdV2Plane TestHighPass(const TdV2Plane& p, double sigma)
 	{
-		const int r = (std::max)(1, static_cast<int>(std::ceil(4.0 * sigma)));
+		const int r = (std::max)(1, static_cast<int>(std::ceil(3.0 * sigma)));
 		std::vector<double> k(static_cast<size_t>(2 * r + 1));
 		double sum = 0.0;
 		for (int i = -r; i <= r; ++i)
@@ -506,7 +510,7 @@ namespace TdV2PtdRedNs
 				Assert::IsTrue(fused > 0.25 * cs.sigma, Fmt("C6 non-vacuity: fusion changed the picture by only %.4f codes", fused).c_str());
 
 				const double dMeas = MeasureBandBias(f.grain);
-				const double bar = kRetentionStd * (1.0 - dMeas);
+				const double bar = kRetentionStd * (1.0 - dMeas) - kFp64RoundTol;
 				const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, f.cellsW, f.cellsH, f.cellPx);
 				double worst = 1e9;
 				double worstNoGuard = 1e9;
@@ -567,7 +571,7 @@ namespace TdV2PtdRedNs
 			Assert::AreEqual(static_cast<size_t>(1), r.guardViolationCells, L"C7: exactly the isolated cell must violate");
 			const TdV2Plane candOut = r.outputClean;
 			const double dMeas = MeasureBandBias(f.grain);
-			const double bar = kRetentionStd * (1.0 - dMeas);
+			const double bar = kRetentionStd * (1.0 - dMeas) - kFp64RoundTol;
 			const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, cellsW, cellsH, f.cellPx);
 
 			// Ring cells: never above the input (+ measurement bias) and never below their no-add-back value (monotone).
@@ -578,7 +582,7 @@ namespace TdV2PtdRedNs
 					if (dx == 0 && dy == 0)
 						continue;
 					const size_t ci = static_cast<size_t>(vcy + dy) * cellsW + (vcx + dx);
-					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas,
+					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas + kFp64RoundTol,
 						Fmt("C7 ring cell (%.0f,%.0f): retention %.4f above the input (1 + d_meas)", vcx + dx, vcy + dy, rf.rho[ci]).c_str());
 					Assert::IsTrue(rf.rho[ci] >= rf.rhoNoGuard[ci],
 						Fmt("C7 ring cell: retention %.4f below its no-add-back value %.4f", rf.rho[ci], rf.rhoNoGuard[ci]).c_str());
@@ -807,7 +811,7 @@ namespace TdV2PtdRedNs
 			Assert::AreEqual(static_cast<size_t>(1), r.guardViolationCells, L"C7m engagement: exactly the object cell must violate");
 			const TdV2Plane candOut = r.outputClean;
 			const double dMeas = MeasureBandBias(f.grain);
-			const double bar = kRetentionStd * (1.0 - dMeas);
+			const double bar = kRetentionStd * (1.0 - dMeas) - kFp64RoundTol;
 			const RetentionField rf = MeasureRetention(f.receivedY, candOut, r.outputY, cellsW, cellsH, f.cellPx);
 			Assert::IsTrue(rf.rhoNoGuard[vIdx] < bar,
 				Fmt("C7m engagement: object cell no-add-back retention %.4f must be below the bar %.4f", rf.rhoNoGuard[vIdx], bar).c_str());
@@ -821,15 +825,20 @@ namespace TdV2PtdRedNs
 				const ThreeBandPlanes tb = DecomposeActiveBands(sceneCur, full, nullptr);
 				return std::sqrt(CellMeanSquare(Sub(ob.L, tb.L), vcx, vcy, f.cellPx));
 			};
-			FrameProcessInput inZero = in;
-			inZero.prevPeak.motion = &f.still;
-			inZero.nextPeak.motion = &f.still;
-			TdV2ReferenceEngine cpuZero(cfg);
-			const FrameProcessResult rz = cpuZero.ProcessFrame(inZero, nullptr);
-			const double lowWith = objectCellLowBandRmse(r.outputClean);
-			const double lowZero = objectCellLowBandRmse(rz.outputClean);
+			// Motion engagement: measure on a one-sided ref (nextPeak cleared) so +/-d 1st-order misregistration cannot
+			// symmetrically cancel below the grain floor; zeroed vectors (Still) must yield strictly higher low-band RMSE.
+			FrameProcessInput inOne = in;
+			inOne.nextPeak = {};
+			FrameProcessInput inOneZero = inOne;
+			inOneZero.prevPeak.motion = &f.still;
+			TdV2ReferenceEngine cpuOneWith(cfg);
+			TdV2ReferenceEngine cpuOneZero(cfg);
+			const FrameProcessResult rOne = cpuOneWith.ProcessFrame(inOne, nullptr);
+			const FrameProcessResult rzOne = cpuOneZero.ProcessFrame(inOneZero, nullptr);
+			const double lowWith = objectCellLowBandRmse(rOne.outputClean);
+			const double lowZero = objectCellLowBandRmse(rzOne.outputClean);
 			Assert::IsTrue(lowWith < lowZero,
-				Fmt("C7m engagement: object motion unused (low-band RMSE with vectors %.4f >= zeroed vectors %.4f)", lowWith, lowZero).c_str());
+				Fmt("C7m engagement: object motion unused (one-sided low-band RMSE with vectors %.4f >= zeroed vectors %.4f)", lowWith, lowZero).c_str());
 
 			// Ring cells (static background): never above the input, never below their no-add-back value.
 			for (int dy = -1; dy <= 1; ++dy)
@@ -839,7 +848,7 @@ namespace TdV2PtdRedNs
 					if (dx == 0 && dy == 0)
 						continue;
 					const size_t ci = static_cast<size_t>(vcy + dy) * cellsW + (vcx + dx);
-					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas,
+					Assert::IsTrue(rf.rho[ci] <= 1.0 + dMeas + kFp64RoundTol,
 						Fmt("C7m ring cell (%.0f,%.0f): retention %.4f above the input (1 + d_meas)", vcx + dx, vcy + dy, rf.rho[ci]).c_str());
 					Assert::IsTrue(rf.rho[ci] >= rf.rhoNoGuard[ci],
 						Fmt("C7m ring cell: retention %.4f below its no-add-back value %.4f", rf.rho[ci], rf.rhoNoGuard[ci]).c_str());
@@ -1154,8 +1163,9 @@ namespace TdV2PtdRedNs
 					Fmt("C8 frame %.0f: CPU vs GPU outputY parity", t).c_str());
 				if (t > 0)
 				{
-					const GrainTransferReport rep = EvaluateGrainTransfer(scene.v.data(), grain[t].v.data(), grain[t - 1].v.data(),
-						cr.outputY.v.data(), scene.v.size());
+					const TdV2Plane clean = Add(scene, coding[t]);
+					const GrainTransferReport rep = EvaluateGrainTransfer(clean.v.data(), grain[t].v.data(), grain[t - 1].v.data(),
+						cr.outputY.v.data(), clean.v.size());
 					Assert::IsTrue(rep.valid, L"C8: grain transfer evaluation must be valid");
 					Assert::IsTrue(!cr.carryUsed && !gr.carryUsed,
 						Fmt("C8 frame %.0f: a no-split carry/anchor must not exist to be used", t).c_str());

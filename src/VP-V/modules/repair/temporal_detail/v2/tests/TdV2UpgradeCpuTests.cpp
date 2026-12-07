@@ -512,6 +512,8 @@ public:
 		FrameProcessInput in4{};
 		in4.seq = 4;
 		in4.receivedY = frames[4];
+		in4.hasCleanSplit = true;
+		in4.cleanY = frames[4];
 		in4.hasStepPrior = false; // STRICT: ZERO hand-set estimatedStepDelta!
 		in4.frameRole = QualityPattern::FrameRole::NonReference;
 		in4.prevPeak.cleanPlane = &frames[3];
@@ -541,6 +543,8 @@ public:
 		FrameProcessInput in5{};
 		in5.seq = 5;
 		in5.receivedY = frames[5];
+		in5.hasCleanSplit = true;
+		in5.cleanY = frames[5];
 		in5.hasStepPrior = false;
 		in5.frameRole = QualityPattern::FrameRole::NonReference;
 		in5.prevPeak.cleanPlane = &frames[3];
@@ -609,6 +613,8 @@ public:
 		FrameProcessInput nbIn{};
 		nbIn.seq = 1;
 		nbIn.receivedY = stairPlane;
+		nbIn.hasCleanSplit = true;
+		nbIn.cleanY = stairPlane;
 		nbIn.hasStepPrior = true;
 		nbIn.estimatedStepDelta = stairGrid.stepMean; // Directly from TdV2NonBlockStepEstimator!
 		nbIn.zeroCoeffFraction = 0.75;
@@ -1106,7 +1112,7 @@ public:
 
 			// Seed confirmed peak at seq=0 (anchorAgeFrames_ becomes 1).
 			FrameProcessInput seed0{};
-			seed0.seq = 0; seed0.receivedY = gopFrames[0]; seed0.isConfirmedPeak = true;
+			seed0.seq = 0; seed0.receivedY = gopFrames[0]; seed0.hasCleanSplit = true; seed0.cleanY = gopFrames[0]; seed0.isConfirmedPeak = true;
 			(void)engBiased.ProcessFrame(seed0);
 			(void)engClean.ProcessFrame(seed0);
 			Assert::IsTrue(engBiased.HasAnchor() && engBiased.AnchorAgeFrames() == 1);
@@ -1114,7 +1120,7 @@ public:
 			// At seq=1 (age == 1), supplying peak 0 as `prevPeak` MUST NOT self-instrument anchorClean_ as a 2nd ref!
 			const CellMotionField mv1To0 = CellMotionField::Uniform(cw, ch, 0.30, 0.0, 0.30, 0.0, RegionMotionClass::Camera);
 			FrameProcessInput in1{};
-			in1.seq = 1; in1.receivedY = gopFrames[1];
+			in1.seq = 1; in1.receivedY = gopFrames[1]; in1.hasCleanSplit = true; in1.cleanY = gopFrames[1];
 			in1.prevPeak.cleanPlane = &gopFrames[0]; in1.prevPeak.motion = &mv1To0;
 			in1.hasAnchorComposedMotion = true; in1.anchorComposedMotion = mv1To0;
 			const FrameProcessResult r1 = engBiased.ProcessFrame(in1);
@@ -1128,7 +1134,7 @@ public:
 				const CellMotionField mvTrue = CellMotionField::Uniform(cw, ch, 0.30 * t, 0.0, 0.30 * t, 0.0, RegionMotionClass::Camera);
 				const CellMotionField mvBias = CellMotionField::Uniform(cw, ch, 0.30 * t + 0.05 * t, 0.0, 0.30 * t + 0.05 * t, 0.0, RegionMotionClass::Camera);
 				FrameProcessInput itB{}, itC{};
-				itB.seq = static_cast<uint64_t>(t); itB.receivedY = gopFrames[t];
+				itB.seq = static_cast<uint64_t>(t); itB.receivedY = gopFrames[t]; itB.hasCleanSplit = true; itB.cleanY = gopFrames[t];
 				itB.prevPeak.cleanPlane = &gopFrames[0]; itB.prevPeak.motion = &mvBias;
 				itB.hasAnchorComposedMotion = true; itB.anchorComposedMotion = mvBias;
 				itC = itB;
@@ -1148,7 +1154,7 @@ public:
 			const CellMotionField mvDirect6To0 = CellMotionField::Uniform(cw, ch, 1.80, 0.0, 1.80, 0.0, RegionMotionClass::Camera);
 			const CellMotionField mvBiased6To0 = CellMotionField::Uniform(cw, ch, 2.10, 0.0, 2.10, 0.0, RegionMotionClass::Camera);
 			FrameProcessInput p6B{}, p6C{};
-			p6B.seq = 6; p6B.receivedY = gopFrames[6]; p6B.isConfirmedPeak = true;
+			p6B.seq = 6; p6B.receivedY = gopFrames[6]; p6B.hasCleanSplit = true; p6B.cleanY = gopFrames[6]; p6B.isConfirmedPeak = true;
 			p6B.prevPeak.cleanPlane = &gopFrames[0]; p6B.prevPeak.motion = &mvDirect6To0;
 			p6B.hasAnchorComposedMotion = true; p6B.anchorComposedMotion = mvBiased6To0;
 			p6B.hasDirectPeakToPeakMotion = true; p6B.directPeakToPeakMotion = mvDirect6To0;
@@ -1170,7 +1176,7 @@ public:
 			// verify `engBiased` bars anchored carry on seq=8 while `engClean` uses it!
 			const CellMotionField mv7To6 = CellMotionField::Uniform(cw, ch, 0.30, 0.0, 0.30, 0.0, RegionMotionClass::Camera);
 			FrameProcessInput in7{};
-			in7.seq = 7; in7.receivedY = gopFrames[7];
+			in7.seq = 7; in7.receivedY = gopFrames[7]; in7.hasCleanSplit = true; in7.cleanY = gopFrames[7];
 			in7.prevPeak.cleanPlane = &gopFrames[6]; in7.prevPeak.motion = &mv7To6;
 			in7.hasAnchorComposedMotion = true; in7.anchorComposedMotion = mv7To6;
 			(void)engBiased.ProcessFrame(in7);
@@ -1179,7 +1185,7 @@ public:
 			const CellMotionField mv8To7 = CellMotionField::Uniform(cw, ch, 0.30, 0.0, 0.30, 0.0, RegionMotionClass::Camera);
 			const CellMotionField mv8To6 = CellMotionField::Uniform(cw, ch, 0.60, 0.0, 0.60, 0.0, RegionMotionClass::Camera);
 			FrameProcessInput in8{};
-			in8.seq = 8; in8.receivedY = gopFrames[8];
+			in8.seq = 8; in8.receivedY = gopFrames[8]; in8.hasCleanSplit = true; in8.cleanY = gopFrames[8];
 			in8.hasStepPrior = true; in8.estimatedStepDelta = 9.0;
 			in8.prevPeak.cleanPlane = &gopFrames[7]; in8.prevPeak.motion = &mv8To7;
 			in8.hasAnchorComposedMotion = true; in8.anchorComposedMotion = mv8To6;
@@ -1203,7 +1209,7 @@ public:
 			TdV2ReferenceEngine engReduced(cfgAnc);
 			(void)engReduced.ProcessFrame(seed0);
 			FrameProcessInput p1Red{};
-			p1Red.seq = 1; p1Red.receivedY = gopFrames[6]; p1Red.isConfirmedPeak = true;
+			p1Red.seq = 1; p1Red.receivedY = gopFrames[6]; p1Red.hasCleanSplit = true; p1Red.cleanY = gopFrames[6]; p1Red.isConfirmedPeak = true;
 			p1Red.prevPeak.cleanPlane = &gopFrames[0]; p1Red.prevPeak.motion = &mvDirect6To0;
 			p1Red.hasAnchorComposedMotion = true; p1Red.anchorComposedMotion = mvBiased6To0; // +0.30 px bias
 			p1Red.hasDirectPeakToPeakMotion = false; // Triggers seeded reduced search!
@@ -1237,7 +1243,7 @@ public:
 			}
 
 			FrameProcessInput s0{};
-			s0.seq = 0; s0.receivedY = panInputs[0]; s0.isConfirmedPeak = true;
+			s0.seq = 0; s0.receivedY = panInputs[0]; s0.hasCleanSplit = true; s0.cleanY = panInputs[0]; s0.isConfirmedPeak = true;
 			(void)engSingle.ProcessFrame(s0);
 			(void)engChained.ProcessFrame(s0);
 
@@ -1250,6 +1256,8 @@ public:
 				FrameProcessInput in{};
 				in.seq = static_cast<uint64_t>(t);
 				in.receivedY = panInputs[t];
+				in.hasCleanSplit = true;
+				in.cleanY = panInputs[t];
 				in.hasStepPrior = true; in.estimatedStepDelta = 8.0;
 				in.nextPeak.cleanPlane = &panInputs[24]; in.nextPeak.motion = &mvTo24;
 				in.hasAnchorComposedMotion = true; in.anchorComposedMotion = mvTo0;
@@ -1288,11 +1296,11 @@ public:
 			const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
 			FrameProcessInput s0{};
-			s0.seq = 0; s0.receivedY = p0; s0.isConfirmedPeak = true;
+			s0.seq = 0; s0.receivedY = p0; s0.hasCleanSplit = true; s0.cleanY = p0; s0.isConfirmedPeak = true;
 			(void)eng.ProcessFrame(s0);
 
 			FrameProcessInput s1{};
-			s1.seq = 1; s1.receivedY = vClean;
+			s1.seq = 1; s1.receivedY = vClean; s1.hasCleanSplit = true; s1.cleanY = vClean;
 			s1.prevPeak.cleanPlane = &p0; s1.prevPeak.motion = &stillMv;
 			s1.hasAnchorComposedMotion = true; s1.anchorComposedMotion = stillMv;
 			(void)eng.ProcessFrame(s1);
@@ -1303,7 +1311,7 @@ public:
 			badAncMv.vx[targetCell] = 12.0;
 
 			FrameProcessInput s2{};
-			s2.seq = 2; s2.receivedY = vClean; s2.hasStepPrior = true; s2.estimatedStepDelta = 8.0;
+			s2.seq = 2; s2.receivedY = vClean; s2.hasCleanSplit = true; s2.cleanY = vClean; s2.hasStepPrior = true; s2.estimatedStepDelta = 8.0;
 			s2.nextPeak.cleanPlane = &pNext; s2.nextPeak.motion = &stillMv;
 			s2.hasAnchorComposedMotion = true; s2.anchorComposedMotion = badAncMv;
 			const FrameProcessResult r2 = eng.ProcessFrame(s2);
@@ -1322,7 +1330,7 @@ public:
 			Config cfgNoAnc = cfgAnc;
 			cfgNoAnc.enableAnchoredCarry = false;
 			FrameProcessInput s3Single{};
-			s3Single.seq = 3; s3Single.receivedY = vClean; s3Single.hasStepPrior = true; s3Single.estimatedStepDelta = 8.0;
+			s3Single.seq = 3; s3Single.receivedY = vClean; s3Single.hasCleanSplit = true; s3Single.cleanY = vClean; s3Single.hasStepPrior = true; s3Single.estimatedStepDelta = 8.0;
 			s3Single.nextPeak.cleanPlane = &pNext; s3Single.nextPeak.motion = &stillMv;
 			const FrameProcessResult r3Single = TdV2ReferenceEngine(cfgNoAnc).ProcessFrame(s3Single);
 			double diffBarredCellVs1Ref = 0.0;
@@ -1334,7 +1342,7 @@ public:
 
 			// Confirmed peak at seq=4 clears AnchorReseedCells!
 			FrameProcessInput s4{};
-			s4.seq = 4; s4.receivedY = pNext; s4.isConfirmedPeak = true;
+			s4.seq = 4; s4.receivedY = pNext; s4.hasCleanSplit = true; s4.cleanY = pNext; s4.isConfirmedPeak = true;
 			s4.prevPeak.cleanPlane = &p0; s4.prevPeak.motion = &stillMv;
 			(void)eng.ProcessFrame(s4);
 			Assert::AreEqual(uint8_t(0u), eng.AnchorReseedCells()[targetCell], L"Confirmed peak must clear AnchorReseedCells");
@@ -1387,7 +1395,7 @@ public:
 			cfgHardOff.enableHardFbOcclusionGate = false;
 
 			FrameProcessInput occIn{};
-			occIn.seq = 1; occIn.receivedY = curVal; occIn.hasStepPrior = true; occIn.estimatedStepDelta = 10.0;
+			occIn.seq = 1; occIn.receivedY = curVal; occIn.hasCleanSplit = true; occIn.cleanY = curVal; occIn.hasStepPrior = true; occIn.estimatedStepDelta = 10.0;
 			occIn.prevPeak.cleanPlane = &ref; occIn.prevPeak.motion = &occMv;
 			occIn.nextPeak.cleanPlane = &ref; occIn.nextPeak.motion = &occMv;
 			const FrameProcessResult occOn = TdV2ReferenceEngine(cfgHardOn).ProcessFrame(occIn);
@@ -1423,7 +1431,7 @@ public:
 			cfgBokehOff.bokehMode = BokehMode::Untouched;
 
 			FrameProcessInput bIn{};
-			bIn.seq = 1; bIn.receivedY = curBokeh; bIn.hasStepPrior = true; bIn.estimatedStepDelta = 10.0;
+			bIn.seq = 1; bIn.receivedY = curBokeh; bIn.hasCleanSplit = true; bIn.cleanY = curBokeh; bIn.hasStepPrior = true; bIn.estimatedStepDelta = 10.0;
 			bIn.explicitDefocusedCells = &defocusCells;
 			bIn.prevPeak.cleanPlane = &peakY; bIn.prevPeak.motion = &stillMv;
 			bIn.nextPeak.cleanPlane = &peakY; bIn.nextPeak.motion = &stillMv;
@@ -1508,7 +1516,7 @@ public:
 			reuseCfg.pixelBoundKappa = 2.0;
 
 			FrameProcessInput lIn{};
-			lIn.seq = 1; lIn.receivedY = valY;
+			lIn.seq = 1; lIn.receivedY = valY; lIn.hasCleanSplit = true; lIn.cleanY = valY;
 			lIn.hasStepPrior = true; lIn.estimatedStepDelta = 10.0;
 			lIn.prevPeak.cleanPlane = &pk1Y; lIn.prevPeak.motion = &stillMv;
 			lIn.nextPeak.cleanPlane = &pk2Y; lIn.nextPeak.motion = &stillMv;

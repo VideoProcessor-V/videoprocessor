@@ -951,9 +951,10 @@ namespace Tests
 				ootf1000.anchors[3] = 0.92f;
 				ootf1000.anchors[4] = 0.97f;
 				const Hdr10PlusCurve::Curve c1000 = Hdr10PlusCurve::Build(0.0, 1000.0, &ootf1000, 0.0, 400.0);
-				Assert::AreEqual(1.15, c1000.MapNits(1.15), 1e-12,
-					L"CRIT-1: 1000->400 (knee 0.20, 0.50) must preserve 1.15 nits exactly in linear luminance");
-				Assert::AreEqual(DvMath::PqFromNits(1.15), c1000.MapPq(DvMath::PqFromNits(1.15)), 1e-12);
+				// FP32 kneeX = 0.20f introduces ~1.7e-8 nits quantization rounding (~3e-9 in kneeX); 1e-6 tolerance stays >1e7x below the PQ bug.
+				Assert::AreEqual(1.15, c1000.MapNits(1.15), 1e-6,
+					L"CRIT-1: 1000->400 (knee 0.20, 0.50) must preserve 1.15 nits in linear luminance");
+				Assert::AreEqual(DvMath::PqFromNits(1.15), c1000.MapPq(DvMath::PqFromNits(1.15)), 1e-6);
 				// Negative control: applying the exact same knee in PQ domain lifts 1.15 nits to ~13.9 nits!
 				const double pqBug1000 = DvMath::NitsFromPq(
 					(0.50 / 0.20) * (DvMath::PqFromNits(1.15) / DvMath::PqFromNits(1000.0)) * DvMath::PqFromNits(400.0));
@@ -972,8 +973,8 @@ namespace Tests
 				ootf4000.anchors[3] = 0.90f;
 				ootf4000.anchors[4] = 0.96f;
 				const Hdr10PlusCurve::Curve c4000 = Hdr10PlusCurve::Build(0.0, 4000.0, &ootf4000, 0.0, 400.0);
-				Assert::AreEqual(0.036, c4000.MapNits(0.036), 1e-12,
-					L"CRIT-1: 4000->400 (knee 0.025, 0.25) must preserve 0.036 nits exactly in linear luminance");
+				Assert::AreEqual(0.036, c4000.MapNits(0.036), 1e-6,
+					L"CRIT-1: 4000->400 (knee 0.025, 0.25) must preserve 0.036 nits in linear luminance");
 				const double pqBug4000 = DvMath::NitsFromPq(
 					(0.25 / 0.025) * (DvMath::PqFromNits(0.036) / DvMath::PqFromNits(4000.0)) * DvMath::PqFromNits(400.0));
 				Assert::IsTrue(pqBug4000 > 1.5,

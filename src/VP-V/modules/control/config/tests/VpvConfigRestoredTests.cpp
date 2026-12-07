@@ -1059,14 +1059,12 @@ namespace
 		ConfigEditorWindow window(path, 0, true);
 		QDialog& dlg = openVpv(window);
 		selectProfileRow(dlg, 0);
-		auto* smoothing = requireControl<QLabel>(dlg, QStringLiteral("config.vprenderer.interpolation_heading"));
-		auto* repair = requireControl<QLabel>(dlg, QStringLiteral("config.vprenderer.hiccup_repair_heading"));
-		require(smoothing->text().contains(QStringLiteral("Motion smoothing (interpolation)")) &&
-			repair->text().contains(QStringLiteral("Repair dropped frames / hiccups")), "the two groups are not labelled");
-		require(requireControl<QLabel>(dlg, QStringLiteral("config.vprenderer.interpolation_note"))->text().contains(QStringLiteral("Off for film")),
-			"the motion smoothing note is missing");
+		// P-CONFIG H3: hiccup repair and motion smoothing live on the VP-V Hiccup repair card (staged duplicate labels hidden/detached).
+		auto* hiccupCard = requireControl<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("motion.card.hiccup")));
 		auto* fillGaps = keyControl<QComboBox>(dlg, QStringLiteral("interpolation_fill_gaps"));
 		auto* mode = keyControl<QComboBox>(dlg, QStringLiteral("interpolation"));
+		require(hiccupCard->isAncestorOf(fillGaps) && hiccupCard->isAncestorOf(mode),
+			"H3: interpolation_fill_gaps and interpolation must live on vpv.motion.card.hiccup");
 		require(fillGaps->isEnabled(), "hiccup repair is disabled with interpolation off");
 		require(fillGaps->currentText().contains(QStringLiteral("on"), Qt::CaseInsensitive),
 			("hiccup repair is not on by default: " + S(fillGaps->currentText())).c_str());

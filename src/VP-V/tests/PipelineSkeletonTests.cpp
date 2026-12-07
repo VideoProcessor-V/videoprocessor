@@ -99,10 +99,16 @@ namespace PipelineSkeletonTestsNs
 				Assert::IsTrue(info.order > previous, L"default order not in pipeline order");
 				previous = info.order;
 			}
-			// The slots that existed before the appended ones keep their table position.
+			// The slots that existed before the appended ones keep their table position (except ScalingChromaUpscale,
+			// which CF-D item 2 moved to pipeline order 120 ahead of ScalingRoute4k 125 / ScalingRefine 127).
 			int lastOld = 0;
 			for (size_t i = 0; i < static_cast<size_t>(Id::ColourDmPre); ++i)
 			{
+				if (PipelineSlots::Slots()[i].id == Id::ScalingChromaUpscale)
+				{
+					Assert::AreEqual(120, PipelineSlots::Slots()[i].order, L"ScalingChromaUpscale order is 120 (CF-D item 2)");
+					continue;
+				}
 				Assert::IsTrue(PipelineSlots::Slots()[i].order > lastOld, L"original slots out of order");
 				lastOld = PipelineSlots::Slots()[i].order;
 			}

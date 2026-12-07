@@ -113,9 +113,9 @@ namespace Tests
 				SummaryRegistry::Instance().ClearHost(host);
 			}
 
-			void PublishThrough(uint64_t seq)
+			void PublishThrough(uint64_t from, uint64_t seq)
 			{
-				for (uint64_t s = any ? published + 1u : seq; s <= seq; ++s)
+				for (uint64_t s = any ? (std::max)(from, published + 1u) : from; s <= seq; ++s)
 				{
 					SummaryEntry e;
 					e.seq = s;
@@ -134,7 +134,7 @@ namespace Tests
 			Record Run(uint64_t seq, bool chainReduced)
 			{
 				const uint64_t lead = node.id == VpSkeleton::kQualityPattern ? (std::min)(node.lead, FrameRoleDetector::kMaxLeadFrames) : 0u;
-				PublishThrough(seq + lead);
+				PublishThrough(seq, seq + lead);
 				std::vector<uint8_t> buf(sizeof(Record), 0xCD);
 				VpSkeleton::LaneJobContext job;
 				job.node = &node;

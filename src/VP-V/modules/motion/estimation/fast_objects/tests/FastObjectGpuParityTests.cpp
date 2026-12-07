@@ -7152,7 +7152,7 @@ namespace VideoProcessorTest
 							const size_t i = static_cast<size_t>(yy) * static_cast<size_t>(hw) + static_cast<size_t>(xx);
 							double cbv = 0.06 * std::sin(0.05 * xx + 0.3) * std::cos(0.09 * yy);
 							double crv = -0.05 * std::cos(0.06 * xx) * std::sin(0.04 * yy + 0.2);
-							if (withMover && std::hypot(xx + 0.5 - moverX, yy + 0.5 - 96.0) <= 6.0)
+							if (withMover && std::hypot(xx + 0.5 - moverX, yy + 0.5 - 96.0) <= 2.5)
 							{
 								cbv += -0.20;
 								crv += 0.18;
@@ -7367,7 +7367,7 @@ namespace VideoProcessorTest
 						const float gtCx = static_cast<float>(130.0 * 2.0);
 						const float gtCy = static_cast<float>(96.0 * 2.0);
 						Assert::IsTrue(std::hypot(r.cpu.blobs[0].cx - gtCx, r.cpu.blobs[0].cy - gtCy) < 3.0,
-							(mode + L" faded iso-luma mover: at the disc (radius 6 half-px = 12 src px)").c_str());
+							(mode + L" faded iso-luma mover: at the disc (radius 2.5 half-px = 5 src px, diam 10 px <= 11.52 px)").c_str());
 						assertParity(r, *rbPlanar, *rbPacked, mode + L" faded iso-luma mover");
 					}
 

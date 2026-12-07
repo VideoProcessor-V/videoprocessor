@@ -332,10 +332,10 @@ namespace VideoProcessorTest
             };
             const std::vector<int> levels = runSequence(0.6);
             Assert::IsFalse(levels.empty());
-            for (size_t i = 0; i + 1 < levels.size(); ++i)   // the last write is the exit restore (255)
+            for (size_t i = 0; i + 1 < levels.size(); ++i)   // the last write is the exit restore (pre-VP 120, SCO-D-6)
                 Assert::IsTrue(levels[i] >= 153 && levels[i] <= 255,
                     (L"LPW1 " + std::to_wstring(levels[i])).c_str());
-            Assert::AreEqual(255, levels.back(), L"exit restores full light");
+            Assert::AreEqual(120, levels.back(), L"exit restores pre-VP light (SCO-D-6)");
             // Mandatory negative control (P7-20 / Rule 3): disabling the intent limit on the exact same dark sequence
             // dims strictly below the 153 floor.
             const std::vector<int> unlimited = runSequence(0.0);

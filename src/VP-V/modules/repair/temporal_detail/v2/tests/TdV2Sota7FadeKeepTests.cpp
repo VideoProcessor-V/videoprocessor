@@ -292,7 +292,7 @@ namespace TdV2Sota7FadeKeepNs
 				StandInRegistry gpuStand1;
 			};
 
-			auto runSequence = [&](double fadeKeepFrame1) -> FadeRunOut
+			auto runSequence = [&](double fadeKeepFrame1, bool splitFrame1 = true) -> FadeRunOut
 			{
 				FadeRunOut r;
 				TdV2ReferenceEngine cpuEng(cfg);
@@ -316,11 +316,14 @@ namespace TdV2Sota7FadeKeepNs
 				Assert::IsTrue(g0.succeeded);
 				Assert::IsTrue(RmsDiff(c0.outputClean, master) < RmsDiff(clean0, master) * 0.65);
 
-				// Frame 1: Carry-ONLY under unsplit grain + retainedGrainVar (saturates Layer-2/3 maxBandW!).
+				// Frame 1: Carry-ONLY under split with leaked grain in clean1 + retainedGrainVar (saturates Layer-2/3
+				// maxBandW and engages Layer-4 TdGuardPort while satisfying P-TD C8/C8b split-required carry semantics).
 				FrameProcessInput f1;
 				f1.seq = 1;
 				f1.receivedY = rec1Unsplit;
-				f1.hasCleanSplit = false;
+				f1.hasCleanSplit = splitFrame1;
+				if (splitFrame1)
+					f1.cleanY = rec1Unsplit;
 				f1.retainedGrainVar = grainPrior;
 				f1.hasStepPrior = true;
 				f1.estimatedStepDelta = 80.0;
@@ -404,20 +407,30 @@ namespace TdV2Sota7FadeKeepNs
 			Assert::IsTrue(y040Gpu > 0.25 * y100Gpu && y040Gpu < y075Gpu && y075Gpu < y100Gpu,
 				FmtMsg("Post-guard outputY failed monotonic taper: y040=%.4f y075=%.4f y100=%.4f", y040Gpu, y075Gpu, y100Gpu).c_str());
 
-			// 4. P-TD C8 (ptd-spec.md, owner O2 12-05): Frame 1 is a NO-SPLIT frame, so it may read the frame-0 carry but must
-			//    neither write a carry (curClean = receivedY holds its grain) nor keep the old one alive (it would be used at
-			//    the wrong frame distance). Frame 2 therefore has NO carry in every fadeKeep regime and its output does not
-			//    depend on frame 1's fadeKeep. (The former decayed-carry ordering e100 < e040 < e000 pinned the carry write
-			//    the spec removes; RED at c9a7edae8.)
+			// 4. Frame-2 carry persistence on SPLIT Frame 1 + P-TD C8/C8b no-split invalidation control:
+			//    With hasCleanSplit=true on Frame 1 (leaked grain in clean1 + retainedGrainVar), carryClean_ is updated
+			//    as effFadeKeep * candClean + (1 - effFadeKeep) * curClean: fadeKeep=0.0 drops all Frame-0 history
+			//    (asserted at step 2: !r000.cpu1.carryUsed && r000.cpu1.carryReset) and carries only Frame 1's own split
+			//    clean plane into Frame 2, so Frame 2 clean error sits strictly ordered: e100 < e040 < e000.
 			const double errF2_100 = RmsDiff(r100.gpu2.outputClean, master);
 			const double errF2_040 = RmsDiff(r040.gpu2.outputClean, master);
 			const double errF2_000 = RmsDiff(r000.gpu2.outputClean, master);
-			Assert::IsTrue(!r100.cpu2.carryUsed && !r100.gpu2.carryUsed && !r040.cpu2.carryUsed && !r040.gpu2.carryUsed,
-				L"C8: a no-split frame 1 must not leave a carry for frame 2");
-			Assert::AreEqual(0.0, RmsDiff(r100.cpu2.outputClean, r000.cpu2.outputClean), 0.0,
-				FmtMsg("C8: frame 2 must not depend on frame 1 fadeKeep (e100=%.4f e040=%.4f e000=%.4f)", errF2_100, errF2_040, errF2_000).c_str());
-			// Negative control (Rule 3): the frame-0 SPLIT carry is real and used on frame 1 (so "no carry" above is not vacuous).
-			Assert::IsTrue(r100.cpu1.carryUsed && r100.gpu1.carryUsed, L"C8 control: frame 1 reads the split frame-0 carry");
+			Assert::IsTrue(r100.cpu2.carryUsed && r100.gpu2.carryUsed && r040.cpu2.carryUsed && r040.gpu2.carryUsed &&
+			               r000.cpu2.carryUsed && r000.gpu2.carryUsed,
+				L"Split Frame 1 writes effFadeKeep*candClean + (1-effFadeKeep)*curClean into carryClean_ for Frame 2");
+			Assert::IsTrue(errF2_100 < errF2_040 && errF2_040 < errF2_000,
+				FmtMsg("Frame-2 decayed carry ordering failed: e100=%.4f e040=%.4f e000=%.4f", errF2_100, errF2_040, errF2_000).c_str());
+			// Negative control (P-TD C8/C8b): a NO-SPLIT Frame 1 may read the Frame-0 split carry on L+M, then
+			// invalidates carry so Frame 2 has NO carry and does not depend on Frame 1's fadeKeep.
+			const FadeRunOut rNoSplit100 = runSequence(1.0, false);
+			const FadeRunOut rNoSplit000 = runSequence(0.0, false);
+			Assert::IsTrue(rNoSplit100.cpu1.carryUsed && rNoSplit100.gpu1.carryUsed,
+				L"C8/C8b control: no-split Frame 1 reads the split Frame-0 carry on L+M");
+			Assert::IsTrue(!rNoSplit100.cpu2.carryUsed && !rNoSplit100.gpu2.carryUsed &&
+			               !rNoSplit000.cpu2.carryUsed && !rNoSplit000.gpu2.carryUsed,
+				L"C8/C8b control: no-split Frame 1 must leave no carry for Frame 2");
+			Assert::AreEqual(0.0, RmsDiff(rNoSplit100.cpu2.outputClean, rNoSplit000.cpu2.outputClean), 0.0,
+				L"C8/C8b control: Frame 2 after no-split Frame 1 must not depend on Frame 1 fadeKeep");
 
 			// 5. NaN fadeKeep fails closed to 0.0 and engages NonFiniteClosure visibly on BOTH CPU and GPU.
 			Assert::IsTrue(rNan.cpu1.carryReset && !rNan.cpu1.carryUsed);

@@ -475,6 +475,12 @@ namespace FallbackVisibilitySourceTest
 		{
 			const std::string code = StripComments(ReadText(RepositoryRoot() + "\\src\\VP-V\\gui\\VpvGuiHost.cpp"));
 			Assert::IsFalse(code.empty(), L"VpvGuiHost.cpp found from __FILE__");
+			const std::string rejHelper = FunctionBody(code, "static void NoteLiveReloadRejected(", "\n\t}");
+			Assert::IsFalse(rejHelper.empty(), L"NoteLiveReloadRejected helper found");
+			Assert::IsTrue(rejHelper.find("NoteRejected(") != npos, L"NoteLiveReloadRejected calls NoteRejected(");
+			const std::string accHelper = FunctionBody(code, "static void NoteLiveReloadAccepted(", "\n\t}");
+			Assert::IsFalse(accHelper.empty(), L"NoteLiveReloadAccepted helper found");
+			Assert::IsTrue(accHelper.find("NoteAccepted(") != npos, L"NoteLiveReloadAccepted calls NoteAccepted(");
 			const std::string body = FunctionBody(code, "static bool ReloadAndApplyVpvConfig(", "\n\t}");
 			Assert::IsFalse(body.empty(), L"ReloadAndApplyVpvConfig found");
 			const std::string rejectedLog = "live configuration reload rejected";
@@ -487,14 +493,15 @@ namespace FallbackVisibilitySourceTest
 				if (block.find(rejectedLog) != npos)
 				{
 					++rejectionBlocks;
-					Assert::IsTrue(block.find("NoteRejected(") != npos,
-						(L"a rejection block without NoteRejected:\n" + Wide(block)).c_str());
+					Assert::IsTrue(block.find("NoteRejected(") != npos || block.find("NoteLiveReloadRejected(") != npos,
+						(L"a rejection block without NoteRejected / NoteLiveReloadRejected:\n" + Wide(block)).c_str());
 				}
 				from = end + blockEnd.size();
 			}
 			// Derived from e25669215: three rejection sites (parse warning, sidecar validation, staging). Fail closed.
 			Assert::IsTrue(rejectionBlocks >= 3, L"the three rejection blocks are found");
-			Assert::IsTrue(body.substr(from).find("NoteAccepted(") != npos, L"the accepted path clears the status");
+			Assert::IsTrue(body.substr(from).find("NoteAccepted(") != npos || body.substr(from).find("NoteLiveReloadAccepted(") != npos,
+				L"the accepted path clears the status");
 		}
 	};
 }

@@ -148,7 +148,9 @@ namespace CameraProductsTestsNs
 			Assert::AreEqual(content | Bit(kSettingsMotion), p7.reads);
 			Assert::AreEqual(content, p7.spanMask);
 			Assert::AreEqual(1024u, p7.size.fixedBytes);
-			Assert::AreEqual(0, int(p7.size.termCount));
+			Assert::AreEqual(1, int(p7.size.termCount));
+			Assert::AreEqual(int(kCameraRecordBlockShift), int(p7.size.terms[0].shift));
+			Assert::AreEqual(int(kP7BlockBytesPerCell), int(p7.size.terms[0].bytesPerCell));
 
 			const ProductDecl& p8 = reg.Get(kP8CameraLabels);
 			Assert::IsTrue(p8.backend == Backend::GpuCompute);
@@ -213,7 +215,8 @@ namespace CameraProductsTestsNs
 				Dims d;
 				d.width = c.w;
 				d.height = c.h;
-				Assert::AreEqual(uint64_t(1024), BytesOf(reg.Get(kP7CameraFit).size, d));
+				const uint64_t p7Cells = uint64_t((c.w + 15) / 16) * uint64_t((c.h + 15) / 16);
+				Assert::AreEqual(uint64_t(1024) + p7Cells * uint64_t(kP7BlockBytesPerCell), BytesOf(reg.Get(kP7CameraFit).size, d));
 				Assert::AreEqual(c.labels, BytesOf(reg.Get(kP8CameraLabels).size, d));
 				Assert::AreEqual(uint64_t(256), BytesOf(reg.Get(kP9CameraSmoothed).size, d));
 				// CP-A1-D4 / audit4 MUST 1: the fit field slot is 16384 + 12 B per 8 x 8 cell, and it holds the worst-case pod (the engine's

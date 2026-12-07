@@ -69,12 +69,12 @@ namespace PrivateTextureScanTestsNs
 		{ "src/VP-V/modules/motion/consumers/MotionHostHelpers.cpp", "motion host helper textures" },
 		{ "src/VP-V/modules/motion/consumers/RenderedWarp.cpp", "rendered warp cached frame texture" },
 		{ "src/VP-V/modules/motion/estimation/MotionAheadProducer.cpp", "D3D11 NVOF input luma surface" },
+		{ "src/VP-V/modules/motion/estimation/MotionWarmupJob.h", "background shader warm-up job textures on private D3D11 device (spec 4a)" },
 		{ "src/VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.cpp", "Fast Objects M9 D3D11 motion and mask textures" },
 		{ "src/VP-V/modules/motion/estimation/global_model/CameraModelGpu.cpp", "camera model GPU work textures" },
 		{ "src/VP-V/modules/motion/estimation/global_model/MatcherGlobalD1.h", "matcher global D1 work texture" },
 		{ "src/VP-V/modules/motion/estimation/global_model/PhotometricRefineGpu.cpp", "D3D11 photometric refine staging texture" },
 		{ "src/VP-V/modules/motion/estimation/global_model/link/CameraLabelProducer.cpp", "camera label GPU texture" },
-		{ "src/VP-V/modules/motion/estimation/longpair/LongPairService.cpp", "long-pair D3D11 surface" },
 		{ "src/VP-V/modules/motion/estimation/matcher/DejudderWarp.cpp", "motion warp/flow textures" },
 		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutHost.cpp", "persistent calibration 3D LUT texture" },
 		{ "src/VP-V/modules/output/calibration_lut/CalibrationLutStage.cpp", "persistent calibration LUT stage texture" },
@@ -106,12 +106,23 @@ namespace PrivateTextureScanTestsNs
 	std::string CodeOnly(const std::string& text);
 
 	// A call of the bare wrapper name `name(` (Ensure / EnsureFloat), alone or qualified (VpvGpu::Ensure), but not
-	// a longer identifier (EnsureSize, MyEnsure).
-	bool CallsWrapper(const std::string& text, const char* name)
+	// a longer identifier (EnsureSize, MyEnsure). When ignoreMemberCalls is true (for Ensure/EnsureFloat), skips
+	// object method calls such as `tw.Ensure(` on CPU FFT plans while keeping `device->CreateTexture2D(` caught.
+	bool CallsWrapper(const std::string& text, const char* name, bool ignoreMemberCalls = false)
 	{
 		const std::string call = std::string(name) + "(";
 		for (size_t at = text.find(call); at != std::string::npos; at = text.find(call, at + 1))
-			if (at == 0 || !IsIdentChar(text[at - 1])) return true;
+		{
+			if (at > 0 && IsIdentChar(text[at - 1])) continue;
+			if (ignoreMemberCalls)
+			{
+				size_t prev = at;
+				while (prev > 0 && (text[prev - 1] == ' ' || text[prev - 1] == '\t')) --prev;
+				if (prev > 0 && text[prev - 1] == '.') continue;
+				if (prev >= 2 && text[prev - 2] == '-' && text[prev - 1] == '>') continue;
+			}
+			return true;
+		}
 		return false;
 	}
 
@@ -132,7 +143,7 @@ namespace PrivateTextureScanTestsNs
 		return code.find("pl_tex_create") != std::string::npos
 			|| code.find("pl_tex_recreate") != std::string::npos
 			|| CallsWrapper(code, "CreateTexture2D")
-			|| CallsWrapper(code, "Ensure") || CallsWrapper(code, "EnsureFloat");
+			|| CallsWrapper(code, "Ensure", true) || CallsWrapper(code, "EnsureFloat", true);
 	}
 
 	std::string RepoRoot()
@@ -563,6 +574,7 @@ namespace PrivateTextureScanTestsNs
 			Assert::IsTrue(CreatesTexturePrivately("if (!EnsureFloat(tex, w, h, 4)) return;"));
 			Assert::IsFalse(CreatesTexturePrivately("bool EnsureSize(int w, int h);"));
 			Assert::IsFalse(CreatesTexturePrivately("MyEnsure(x);"));
+			Assert::IsFalse(CreatesTexturePrivately("tw.Ensure(static_cast<size_t>(outFftN));"));
 		}
 
 		// R2 (lead 12): no owner fill captures a pl_gpu of its own. A file that defines or handles an owner fill (names

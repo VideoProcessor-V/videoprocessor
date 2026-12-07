@@ -394,16 +394,28 @@ namespace Tests
 			}
 			Assert::IsTrue(compared >= 1000, L"the in-range grid was compared");
 
-			// Negative control: the comparison is not vacuous - a 1-ulp input change changes the output bits.
+			// Negative control: the comparison is not vacuous - the smallest PQ ULP step that moves NitsFromPq changes the output bits.
 			{
 				const Signal s = PqSignal(600.0);
 				double px[3];
 				MakePixel(s, 0.5 * DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::PqFromNits(s.peakNits)), 0.3,
 					ChromaDirections(s)[0], px);
-				double a[3] = { px[0], px[1], px[2] }, bumped[3] = { std::nextafter(px[0], 2.0), px[1], px[2] };
+				// In SMPTE ST 2084 NitsFromPq, e = pq^(1/m2) with m2 = 78.84375 has de/dpq ~ 1/m2, so advancing e (and linear nits)
+				// by 1 ULP takes up to ~ceil(m2) = 79 IEEE-754 double ULPs in PQ (still < 1.5e-14 in PQ).
+				constexpr int kMaxPqUlpSteps = 128;
+				double bumped0 = std::nextafter(px[0], 2.0);
+				int ulpSteps = 1;
+				const double baseNits0 = DolbyVisionTrims::ToNits(px[0], s);
+				while (ulpSteps < kMaxPqUlpSteps && DolbyVisionTrims::ToNits(bumped0, s) == baseNits0)
+				{
+					bumped0 = std::nextafter(bumped0, 2.0);
+					++ulpSteps;
+				}
+				Assert::IsTrue(DolbyVisionTrims::ToNits(bumped0, s) != baseNits0, L"precondition: bumped input changes linear nits");
+				double a[3] = { px[0], px[1], px[2] }, bumped[3] = { bumped0, px[1], px[2] };
 				DolbyVisionTrims::ApplyPixel(a, l2[0], s);
 				DolbyVisionTrims::ApplyPixel(bumped, l2[0], s);
-				Assert::IsFalse(std::memcmp(a, bumped, sizeof(a)) == 0, L"negative control: memcmp sees a 1-ulp input change");
+				Assert::IsFalse(std::memcmp(a, bumped, sizeof(a)) == 0, L"negative control: memcmp sees a minimal input change");
 			}
 		}
 	};

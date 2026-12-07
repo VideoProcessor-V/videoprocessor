@@ -1026,7 +1026,8 @@ namespace GrainNodeTestsNs
 				const VpSkeleton::Dims lumaDims{ 128, 96 };
 				const uint64_t reserve = GB::BandMemoReserveBytes(lumaDims);
 
-				// (b1) Direct MakeBandMemoOwnerFill: RGB offer (facts->rgb == true) rejected with "RGB" in LastDecline & FallbackLine.
+				// (b1) Direct MakeBandMemoOwnerFill: RGB offer without channel 0 in componentMapping (CF-D D3 serves mapped RGB
+				// planes 0..2) is rejected with "RGB" in LastDecline & FallbackLine before any GPU texture allocation.
 				const std::shared_ptr<GB::Counters> directCounters = std::make_shared<GB::Counters>();
 				const VpSkeleton::OwnerFill directFill = GB::MakeBandMemoOwnerFill(reserve, directCounters);
 
@@ -1035,6 +1036,7 @@ namespace GrainNodeTestsNs
 				rgbSet.planes = 1;
 				rgbSet.tex[0] = &lumaTex;
 				rgbSet.components[0] = 3;
+				rgbSet.componentMapping[0] = { { -1, -1, -1, -1 } };
 				rgbSet.repr.sys = PL_COLOR_SYSTEM_RGB;
 				rgbSet.rgb = true;
 				rgbSet.origin = "band_memo test rgb";

@@ -723,8 +723,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(link.records[1]->valid && link.records[1]->reason == CameraModel::Reason::Ok, L"premise: the pool's fit is usable");
 				CameraLinkTest::Rig rig(2, CameraLinkTest::SynthDims());   // Addendum 2: the slot holds the record's 240 x 135 blocks
 				CameraModel::CameraMotion slotRec = *link.records[1];
-				slotRec.reason = slotSawCut ? CameraModel::Reason::Cut : CameraModel::Reason::Ok;
-				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, slotRec), L"premise: P7(1) published into the slot");
+				slotRec.reason = CameraModel::Reason::Ok;
+				Assert::IsTrue(CameraLinkTest::PublishP7Record(rig, 1, slotRec), L"premise: usable P7(1) published into the slot for Guide()");
 				CameraLink::GuidanceSettings s;
 				s.switches.modelGlobal = true;
 				s.switches.cutSkip = true;
@@ -737,6 +737,11 @@ namespace VideoProcessorTest
 				});
 				const CameraLink::GuideResult g = sched.Guide(1, 1.0 / 24);
 				Assert::IsTrue(g.frame != nullptr && g.frame->skipMatcher, L"premise: the cut flag skips the matcher on a guided pair");
+				if (slotSawCut)
+				{
+					slotRec.reason = CameraModel::Reason::Cut;
+					Assert::IsTrue(CameraLinkTest::RewriteP7Record(rig, 1, slotRec), L"premise: P7(1) slot updated with Reason::Cut before OnCounts()");
+				}
 				const float ok[4] = { 1e9f, 1e9f, -1.0f, -1.0f };   // no escalation: only the skip can trip
 				sched.OnCounts(1, ok, 1.0 / 24);
 				const std::wstring seamNote = seam ? L"" : L" [CONTRACT seam GuidanceScheduler::SetP7Source(LaneLeaseSource) not present]";

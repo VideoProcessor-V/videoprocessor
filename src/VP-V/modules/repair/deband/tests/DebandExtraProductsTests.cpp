@@ -413,7 +413,8 @@ namespace VideoProcessorTest
 			VpDebander::Module privateB, withAProducts;
 			const std::vector<double> privateRef = world.Reference(kSeqB, privateB);
 			Assert::IsTrue(privateB.GrainGuardFallbacks() >= 1, L"setup: B has no shared P10, the reference ran its private split");
-			Assert::IsFalse(privateB.LastGrainGuardFallback().empty(), L"setup: ... and says why");
+			Assert::IsTrue(privateB.LastGrainGuardFallback().empty(), L"62e87d77c: slot-1 Extra scope does not clobber main-path LastGrainGuardFallback");
+			Assert::IsFalse(privateB.ExtraProductFallbackReason().empty(), L"setup: ... and says why on the Extra status scope");
 			const std::vector<double> aRef = world.Reference(kSeqA, withAProducts);
 			const double err = WorstDiff(got, privateRef);
 			const double ctl = WorstDiff(aRef, privateRef);
@@ -429,7 +430,7 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(extraCall, L"\"product.debander.extra\" synced by the extra");
 			Assert::IsTrue(extraCall->engaged, L"engaged: B's products are absent");
 			Assert::IsFalse(extraCall->text.empty(), L"with a reason");
-			Assert::IsTrue(extraCall->text.find(privateB.LastGrainGuardFallback()) != std::string::npos,
+			Assert::IsTrue(extraCall->text.find(privateB.ExtraProductFallbackReason()) != std::string::npos,
 				ExtendedRangeGpuProbe::ToWide("the reason names the missing product: " + extraCall->text).c_str());
 			Assert::IsNull(host.Last("product.debander"), L"the main frame's product.debander is neither engaged nor released by the extra");
 			segment.ReleaseDevice(world.gpu);

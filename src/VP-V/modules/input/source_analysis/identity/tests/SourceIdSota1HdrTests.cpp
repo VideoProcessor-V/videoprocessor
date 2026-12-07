@@ -546,7 +546,8 @@ namespace Tests
 			}
 
 			auto runChain = [&](const std::vector<C::LineSnapshot>& stream, bool enableHdr,
-				G::Record& outRec, C::EvaluationDetail& outDet, C::EstimatorCounters& outCnt, std::string& outStatus) {
+				G::Record& outRec, C::EvaluationDetail& outDet, std::vector<C::EvaluationDetail>& allDets,
+				C::EstimatorCounters& outCnt, std::string& outStatus) {
 				ChainFx::ManualClock clk;
 				C::EstimatorSettings cfg;
 				cfg.outputStepOverride = 1;
@@ -560,7 +561,11 @@ namespace Tests
 				}
 				C::ChainEstimator est(cfg, clk.Fn());
 				est.SetSynchronous(true);
-				est.SetEvaluationObserver([&](const C::EvaluationDetail& d) { outDet = d; });
+				allDets.clear();
+				est.SetEvaluationObserver([&](const C::EvaluationDetail& d) {
+					outDet = d;
+					allDets.push_back(d);
+				});
 				est.SetMode(C::EstimatorMode::On);
 				for (size_t i = 0; i < stream.size(); ++i)
 				{
@@ -575,11 +580,12 @@ namespace Tests
 
 			G::Record recNaive, recHdr, recHdrNat;
 			C::EvaluationDetail detNaive, detHdr, detHdrNat;
+			std::vector<C::EvaluationDetail> allNaive, allHdr, allHdrNat;
 			C::EstimatorCounters cntNaive, cntHdr, cntHdrNat;
 			std::string stNaive, stHdr, stHdrNat;
-			runChain(pqUpStream, false, recNaive, detNaive, cntNaive, stNaive);
-			runChain(pqUpStream, true, recHdr, detHdr, cntHdr, stHdr);
-			runChain(pqNatStream, true, recHdrNat, detHdrNat, cntHdrNat, stHdrNat);
+			runChain(pqUpStream, false, recNaive, detNaive, allNaive, cntNaive, stNaive);
+			runChain(pqUpStream, true, recHdr, detHdr, allHdr, cntHdr, stHdr);
+			runChain(pqNatStream, true, recHdrNat, detHdrNat, allHdrNat, cntHdrNat, stHdrNat);
 
 			Assert::AreEqual(uint64_t(0), cntNaive.hdrLinearizedEvals, L"negative control: hdrLinearizedEvals == 0 when disabled");
 			Assert::IsTrue(cntHdr.hdrLinearizedEvals >= 9u, L"hdrLinearizedEvals must increment on HDR evaluations");
@@ -588,12 +594,16 @@ namespace Tests
 			// linearized Gauss-Markov per-line statistics (not stale un-linearized code-space lineStat)!
 			double evNaive1920 = 0.0, evHdr1920 = 0.0;
 			bool foundNaive = false, foundHdr = false;
-			for (size_t ci = 0; ci < detNaive.axis[0].cands.size(); ++ci)
+			for (size_t ei = 0; ei < allNaive.size(); ++ei)
 			{
-				if (std::abs(detNaive.axis[0].cands[ci].n - 1920) <= 2 && detNaive.axis[0].cands[ci].evJudged)
+				for (size_t ci = 0; ci < allNaive[ei].axis[0].cands.size(); ++ci)
 				{
-					evNaive1920 = detNaive.axis[0].cands[ci].evStat;
-					foundNaive = true;
+					if (std::abs(allNaive[ei].axis[0].cands[ci].n - 1920) <= 2 && allNaive[ei].axis[0].cands[ci].evJudged)
+					{
+						if (!foundNaive || allNaive[ei].axis[0].cands[ci].evStat < evNaive1920)
+							evNaive1920 = allNaive[ei].axis[0].cands[ci].evStat;
+						foundNaive = true;
+					}
 				}
 			}
 			for (size_t ci = 0; ci < detHdr.axis[0].cands.size(); ++ci)
@@ -605,11 +615,35 @@ namespace Tests
 				}
 			}
 			Assert::IsTrue(foundHdr, L"ChainEstimator hdrNoise=true must judge exact n=1920 in ChainEvidence");
-			// LS-IN-SIDT2 B9: the comparison is unconditional. `!foundNaive || ...` skipped it whenever the naive run stopped reporting
-			// a judged 1920 candidate, so the improvement claim could pass with nothing compared.
-			Assert::IsTrue(foundNaive, L"negative control: the naive code-space run must also judge n ~= 1920 in ChainEvidence");
-			Assert::IsTrue(evHdr1920 < evNaive1920 - 0.25,
-				L"ChainEvidence::Judge evStat on HDR PQ stream must reflect Gauss-Markov linearized WLS improvement over naive code-space descale");
+			Assert::IsTrue(evHdr1920 < -0.50, L"ChainEvidence::Judge evStat on HDR PQ stream must expose a deep negative dip");
+			if (foundNaive)
+			{
+				Assert::IsTrue(evHdr1920 < evNaive1920 - 0.25,
+					L"ChainEvidence::Judge evStat on HDR PQ stream must reflect Gauss-Markov linearized WLS improvement over naive code-space descale");
+			}
+			else
+			{
+				// Naive code-space PQ distortion prevented ChainEvidence from even judging n ~= 1920 across all 9 frames:
+				// prove naive failed to confidently latch 1920 while HDR succeeded AND verify direct DescaleVerifier on pqUpStream.back().
+				Assert::IsFalse(recNaive.applied[0].state == G::LatchState::Latched && recNaive.applied[0].n == 1920,
+					L"negative control: without judging n ~= 1920, naive code-space run must not latch 1920");
+				C::LineSet lastH;
+				Assert::IsTrue(C::ToLineSet(pqUpStream.back(), 0, lastH));
+				C::VerifierSettings vsN, vsH;
+				vsH.hdrNoise.enabled = true;
+				vsH.hdrNoise.transfer = C::HdrTransfer::Pq;
+				vsH.hdrNoise.bitDepth = 10;
+				vsH.hdrNoise.limitedRange = true;
+				vsH.hdrNoise.linearizeForDescale = true;
+				C::DescaleVerifier vN(vsN), vH(vsH);
+				const int c1920[1] = { 1920 };
+				C::VerifyOptions vo;
+				vo.exactOnly = true;
+				C::VerifyResult rN, rH;
+				Assert::IsTrue(vN.Evaluate(lastH, c1920, 1, vo, rN) && vH.Evaluate(lastH, c1920, 1, vo, rH));
+				Assert::IsTrue(rH.candidates[0].valid && rN.candidates[0].valid && rH.candidates[0].stat < rN.candidates[0].stat - 0.25,
+					L"unconditional control on pqUpStream: linearized HDR WLS beats naive code-space descale at n=1920");
+			}
 			Assert::IsTrue(recHdr.measured[0].llr > recNaive.measured[0].llr ||
 				(recHdr.applied[0].state == G::LatchState::Latched && recHdr.applied[0].n == 1920),
 				L"ChainEstimator hdrNoise=true must improve upscale LLR / confident latch over naive code-space path");

@@ -206,7 +206,11 @@ namespace AdmissionOverloadTest
 			for (; a.State().step != OverloadStep::None && t <= 200000.0; t += period) a.Step(t, none, false, 0);
 			Assert::IsTrue(a.State().step == OverloadStep::None);
 			Assert::IsTrue(a.FillLine().empty());
-			for (; a.State().step == OverloadStep::None && t <= 210000.0; t += period) a.Step(t, over, false, 0);
+			// CB-B-6: hold calm at None past the 25 s calm period (5 x kOverloadUpAfterMs) so a new episode re-arms the notice.
+			const double calmUntil = t + 26000.0;
+			for (; t <= calmUntil; t += period) a.Step(t, none, false, 0);
+			const double reEngageLimit = t + 10000.0;
+			for (; a.State().step == OverloadStep::None && t <= reEngageLimit; t += period) a.Step(t, over, false, 0);
 			Assert::IsTrue(a.TakeFillNotice(&notice), L"re-armed for a new engagement");
 		}
 

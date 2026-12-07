@@ -109,7 +109,7 @@ namespace VpNlsActiveRangeWarpTestsNs
 				return renderer != nullptr;
 			}
 
-			pl_gpu Gpu() const { return d3d11 ? d3d11->gpu : nullptr; }
+			pl_gpu PlGpu() const { return d3d11 ? d3d11->gpu : nullptr; }
 
 			void AssertCleanLog(const wchar_t* context) const
 			{
@@ -267,7 +267,7 @@ namespace VpNlsActiveRangeWarpTestsNs
 			Assert::IsTrue(source.find("{{") == std::string::npos,
 				L"shaders/vp_NLS.glsl still contains an unsubstituted template token");
 
-			ScopedPlHook hook(pl_mpv_user_shader_parse(dev.Gpu(), source.data(), source.size()));
+			ScopedPlHook hook(pl_mpv_user_shader_parse(dev.PlGpu(), source.data(), source.size()));
 			Assert::IsNotNull(hook.hook, L"libplacebo failed to parse shaders/vp_NLS.glsl");
 			dev.AssertCleanLog(L"ParseVpNlsHook");
 			return hook;
@@ -347,7 +347,7 @@ namespace VpNlsActiveRangeWarpTestsNs
 		{
 			Assert::AreEqual(static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 4u, srcRgba.size(),
 				L"source RGBA32F buffer size mismatch");
-			pl_gpu gpu = dev.Gpu();
+			pl_gpu gpu = dev.PlGpu();
 			Assert::IsNotNull(gpu, L"pl_gpu is null");
 
 			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,

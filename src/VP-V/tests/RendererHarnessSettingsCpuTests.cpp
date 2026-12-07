@@ -115,7 +115,7 @@ namespace Tests
 				"deband_grain: on\n", "residual_stabilise_grain_guard: off\n", "dv_tunnel_fixes: off\n",
 				"deband_vp_grain_guard: veto\n", "deband_vp_exclusive: off\n",
 				"queue_timing_fixes: off\n", "cadence_class_fixes: off\n", "motion_history_fixes: off\n",   // hunt 2 group 5
-				"detail_pulse_stabilise: off\n", "detail_pulse_cap: 1.2\n", "texture_restore: statistical\n", "texture_restore_cap: 1.8\n",
+				"detail_pulse_stabilise: on\n", "detail_pulse_cap: 1.2\n", "texture_restore: statistical\n", "texture_restore_cap: 1.8\n",
 				"general_rate_fixes: off\n",   // fixed-constant batch 2026-10-18
 				"detail_pulse_fast: off\n" };
 			for (const char* change : changes)
@@ -177,7 +177,7 @@ namespace Tests
 		TEST_METHOD(AheadSpareKeyDefaultsAutoParsesOnOffAndKeepsAutoForAnInvalidValue)
 		{
 			const std::string folder = SettingsTestSupport::Here();
-			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\VideoProcessorVPRenderer.dll"));
+			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\\VideoProcessorVPRenderer.dll"));
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
 			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
 			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
@@ -280,7 +280,7 @@ namespace Tests
 			Assert::IsTrue(smooth != std::string::npos, L"the sample's smooth_motion");
 			changed.replace(smooth, std::strlen("smooth_motion: off"), "smooth_motion: always");
 			const std::string motion = line(call(describe, changed), "motion");
-			Assert::IsTrue(motion.find("|always|") != std::string::npos,
+			Assert::IsTrue(motion.rfind("always|", 0) == 0 || motion.find("|always|") != std::string::npos,
 				(L"the motion profile's smooth_motion was read: " + std::wstring(motion.begin(), motion.end())).c_str());
 		}
 
@@ -421,11 +421,22 @@ namespace Tests
 			const ScopedRendererDll dll(SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\\VideoProcessorVPRenderer.dll"));
 			Assert::IsNotNull(dll.handle, L"the renderer DLL");
 			const auto fingerprintOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto dumpOf = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsDumpForTest"));
 			const auto describe = reinterpret_cast<SettingsExport>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf), L"the fingerprint export");
+			Assert::IsNotNull(reinterpret_cast<void*>(dumpOf), L"the dump export");
 			Assert::IsNotNull(reinterpret_cast<void*>(describe), L"the describe export");
 			auto call = [&](SettingsExport function, const std::string& text) {
 				return CallSettingsExport(function, "vp-storm-ceiling-key-test", text);
+			};
+			auto restartFingerprint = [&](const std::string& text) {
+				const std::string dump = call(dumpOf, text);
+				const std::string tag = "@@fingerprint-restart\n";
+				const size_t at = dump.find(tag);
+				Assert::IsTrue(at != std::string::npos, L"dump contains @@fingerprint-restart");
+				std::string section = dump.substr(at + tag.size());
+				while (!section.empty() && (section.back() == '\n' || section.back() == '\r')) section.pop_back();
+				return SettingsPart(section);
 			};
 			auto line = [](const std::string& dump, const std::string& key) {
 				const size_t at = dump.find("\n" + key + "=");
@@ -435,17 +446,25 @@ namespace Tests
 			};
 			const std::string head = "[general]\npersist_profile_selection: false\n[vprenderer.Default]\nquality: high\n";
 			const std::string baseFingerprint = SettingsPart(call(fingerprintOf, head));
+			const std::string baseRestart = restartFingerprint(head);
 			// Negative control (06-NEW-02): identical settings in two distinct temp files compare equal after stripping.
 			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head)),
 				L"negative control: identical settings across two temp files must have identical stripped fingerprints");
+			Assert::AreEqual(baseRestart, restartFingerprint(head),
+				L"negative control: identical settings across two temp files must have identical restart fingerprints");
 			Assert::AreEqual(std::string("4"), line(call(describe, head), "fast_object_storm_ceiling"),
 				L"default: today's storm ceiling kMaxDormantScoutClusters / 2 = 4");
 			const std::string written = head + "fast_object_storm_ceiling: 6\n";
 			Assert::AreEqual(std::string("6"), line(call(describe, written), "fast_object_storm_ceiling"), L"round trip: 6");
-			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, written)), L"fingerprint: fast_object_storm_ceiling 6");
-			// Negative control: writing the default value leaves the settings fingerprint unchanged.
-			Assert::AreEqual(baseFingerprint, SettingsPart(call(fingerprintOf, head + "fast_object_storm_ceiling: 4\n")),
-				L"negative control: the default written explicitly is the same setting");
+			Assert::AreNotEqual(baseFingerprint, SettingsPart(call(fingerprintOf, written)), L"live fingerprint: fast_object_storm_ceiling 6");
+			Assert::AreNotEqual(baseRestart, restartFingerprint(written), L"restart fingerprint: fast_object_storm_ceiling 6");
+			// Negative control: writing the default value leaves the parsed effective (restart) fingerprint unchanged
+			// (the live fingerprint intentionally includes raw profileValues per Planner Q4).
+			const std::string explicitDefault = head + "fast_object_storm_ceiling: 4\n";
+			Assert::AreEqual(std::string("4"), line(call(describe, explicitDefault), "fast_object_storm_ceiling"),
+				L"explicit default round trip: 4");
+			Assert::AreEqual(baseRestart, restartFingerprint(explicitDefault),
+				L"negative control: the default written explicitly produces the same parsed effective fingerprint");
 		}
 	};
 }

@@ -85,22 +85,85 @@ namespace VideoProcessorTest
 		constexpr size_t kB5aeSearchBlockBytes = 15900;
 		constexpr uint64_t kB5aeSearchBlockFnv1a = 0xbde3b55d5cb98334ull;
 
-		// The recorded edits to the block since the move, one whole line each (POD2-M3 432818710 + W23-C2-S3-L1 bff541a87:
-		// FXC-safe IEEE-754 exponent-mask non-finite checks in place of isnan). `now` is the line in the module today,
-		// `atB5ae` the same line at b5ae6eda5.
+		// The recorded edits to the block since the move (POD2-M3 432818710 + W23-C2-S3-L1 bff541a87 + 62e87d77c
+		// INSTANCE_STAMP / IEEE-754 finiteness / unconditional !prev_valid MVPREV init). `now` is the text in the
+		// module today, `atB5ae` the exact matching text at b5ae6eda5.
 		struct RecordedHunk
 		{
 			const char* now;
 			const char* atB5ae;
 		};
 		const RecordedHunk kRecordedHunks[] = {
-			{ "    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && (floatBitsToUint(tag.r) & 0x7f800000u) != 0x7f800000u;",
-				"    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && !isnan(tag.r);" },
-			{ "            bool usable = !any(equal(floatBitsToUint(e.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)));",
-				"            bool usable = !any(isnan(e.xyz));" },
-			{ "    bool have_prev = abs(mp.a - VALID_TAG) < 1e-3 && "
-				"!any(equal(floatBitsToUint(mp.xy) & uvec2(0x7f800000u), uvec2(0x7f800000u)));",
+			{ "    bool have_prev = !ods_nonfinite4(mp) && abs(mp.a - INSTANCE_STAMP) < 0.25;",
 				"    bool have_prev = abs(mp.a - VALID_TAG) < 1e-3 && !any(isnan(mp.xy));" },
+			{ "#define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))\n"
+				"// Exact 24-bit instance stamp stored in rgba32f LQPREV(1,0).a, MVPREV.a, and PREV/PREV_NEXT.a,\n"
+				"// strictly outside [0, 1] so recycled FBO alpha and >64 hook wraparound never collide (D4 #1).\n"
+				"#define INSTANCE_STAMP (1024.0 + mod(floor(instance_tag), 16776192.0))\n"
+				"// IEEE-754 bit-pattern non-finite check (immune to D3D11/FXC fast-math eliding isnan()/isinf()).\n"
+				"bool ods_nonfinite(float v) { return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u; }\n"
+				"bool ods_nonfinite3(vec3 v) { return ods_nonfinite(v.x) || ods_nonfinite(v.y) || ods_nonfinite(v.z); }\n"
+				"bool ods_nonfinite4(vec4 v) { return ods_nonfinite3(v.xyz) || ods_nonfinite(v.w); }",
+				"#define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))" },
+			{ "    float v = imageLoad(LQPREV, p).r;\n"
+				"    return ods_nonfinite(v) ? 0.0 : v;",
+				"    return imageLoad(LQPREV, p).r;" },
+			{ "    vec4 ps = last_in_a_ ? imageLoad(PREV, p) : imageLoad(PREV_NEXT, p);\n"
+				"    if (ods_nonfinite4(ps) || !(abs(ps.a - INSTANCE_STAMP) < 0.25))\n"
+				"        return 0.0;\n"
+				"    return dot(ps.rgb, vec3(0.2126, 0.7152, 0.0722)) * to8;",
+				"    return dot((last_in_a_ ? imageLoad(PREV, p) : imageLoad(PREV_NEXT, p)).rgb, vec3(0.2126, 0.7152, 0.0722)) * to8;" },
+			{ "    float v = imageLoad(LQPREV, p).b;\n"
+				"    return ods_nonfinite(v) ? 0.0 : v;",
+				"    return imageLoad(LQPREV, p).b;" },
+			{ "    prev_valid = !ods_nonfinite4(tag) && abs(tag.g - VALID_TAG) < 1e-3;\n"
+				"    if (prev_valid && lq_size.x > 1) {\n"
+				"        float lq1_inst = imageLoad(LQPREV, ivec2(1, 0)).a;\n"
+				"        prev_valid = !ods_nonfinite(lq1_inst) && abs(lq1_inst - INSTANCE_STAMP) < 0.25;\n"
+				"    }\n"
+				"    last_in_a_ = prev_valid && tag.a > 0.5;\n"
+				"    // D4 #1: initialize MVPREV whenever !prev_valid regardless of motion_compensation/vector_source/static_refresh\n"
+				"    // so recycled/uninitialized VRAM never leaks into a later fallback search.\n"
+				"    if (lead && inside && !prev_valid)\n"
+				"        imageStore(MVPREV, block, vec4(0.0, 0.0, 0.0, INSTANCE_STAMP));\n"
+				"    bool run_search = inside && searching && prev_valid;\n"
+				"    if (lead && inside && !run_search) {\n"
+				"        if (motion_compensation < 0.5) {\n"
+				"            imageStore(out_image, block, vec4(0.0));\n"
+				"        } else if (vector_source > 0.5) {\n"
+				"            vec4 e = texelFetch(VPVEC, min(block, textureSize(VPVEC, 0) - ivec2(1)), 0);\n"
+				"            bool usable = !ods_nonfinite3(e.xyz);\n"
+				"            imageStore(out_image, block, usable ? vec4(round(e.xy), e.z > 0.5 ? 1.0 : 0.0, 0.0) : vec4(0.0));\n"
+				"        } else {\n"
+				"            imageStore(out_image, block, vec4(0.0));\n"
+				"        }\n"
+				"    }",
+				"    prev_valid = abs(tag.g - VALID_TAG) < 1e-3 && !isnan(tag.r);\n"
+				"    last_in_a_ = tag.a > 0.5;\n"
+				"    bool run_search = inside && searching && prev_valid;\n"
+				"    if (lead && inside && !run_search) {\n"
+				"        if (motion_compensation < 0.5) {\n"
+				"            imageStore(out_image, block, vec4(0.0));\n"
+				"        } else if (vector_source > 0.5) {\n"
+				"            vec4 e = texelFetch(VPVEC, min(block, textureSize(VPVEC, 0) - ivec2(1)), 0);\n"
+				"            bool usable = !any(isnan(e.xyz));\n"
+				"            imageStore(out_image, block, usable ? vec4(round(e.xy), e.z > 0.5 ? 1.0 : 0.0, 0.0) : vec4(0.0));\n"
+				"        } else if (static_refresh > 0.5) {\n"
+				"            imageStore(out_image, block, vec4(0.0));\n"
+				"        } else {\n"
+				"            imageStore(out_image, block, vec4(0.0));\n"
+				"            imageStore(MVPREV, block, vec4(0.0, 0.0, 0.0, VALID_TAG));\n"
+				"        }\n"
+				"    }" },
+			{ "    ivec2 tagpos = clamp(corner, ivec2(0), min(imageSize(RESID_NEXT), imageSize(PREV_NEXT)) - ivec2(1));\n"
+				"    vec4 rtag = last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos);\n"
+				"    vec4 ptag = last_in_a_ ? imageLoad(PREV, tagpos) : imageLoad(PREV_NEXT, tagpos);\n"
+				"    bool refine = run_search && !ods_nonfinite4(rtag) && !ods_nonfinite4(ptag) &&\n"
+				"        abs(rtag.a - VALID_TAG) < 1e-3 && abs(ptag.a - INSTANCE_STAMP) < 0.25;",
+				"    ivec2 tagpos = clamp(corner, ivec2(0), imageSize(RESID_NEXT) - ivec2(1));\n"
+				"    bool refine = run_search && abs((last_in_a_ ? imageLoad(RESID, tagpos) : imageLoad(RESID_NEXT, tagpos)).a - VALID_TAG) < 1e-3;" },
+			{ "            imageStore(MVPREV, block, vec4(vec2(best), confidence, INSTANCE_STAMP));",
+				"            imageStore(MVPREV, block, vec4(vec2(best), confidence, VALID_TAG));" },
 		};
 
 		uint64_t Fnv1a64(const std::string& text)

@@ -1472,33 +1472,33 @@ namespace
 
 	void testHunt2SubtitleDetectionFields()
 	{
-		// Hunt 2: subtitle_hold_ms / subtitle_near_bar_px are read from every Subtitles profile and need controls showing
-		// the runtime defaults (Bill's Subtitles page, through the VP-V hook).
+		// Hunt 2 + P-CONFIG H3: subtitle_hold_ms / subtitle_near_bar_px live as single VP-V controls in the VP-V dialog
+		// (vpv.input.subtitle_hold_ms / vpv.input.subtitle_near_bar_px), showing runtime defaults 250 ms / 20 px and saving to vpv.cfg.
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[general]\nrenderer: VP Renderer\n[vprenderer.subtitles.Classic]\ntype: classic\n");
+		const QString path = writeSplit(dir, "[general]\nrenderer: VP Renderer\n[vprenderer]\nquality: high\n[vprenderer.subtitles.Classic]\ntype: classic\n");
+		const QString vpv = vpvPathFor(path);
 		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		window.show();
+		QDialog& dlg = openVpv(window);
 		QApplication::processEvents();
-		auto* list = requireControl<QListWidget>(window, QStringLiteral("config.vprenderer.subtitles.profiles"));
-		require(list->count() == 1, "the Subtitles profile is missing");
-		list->setCurrentRow(0);
-		QApplication::processEvents();
-		auto* hold = requireControl<QLineEdit>(window, QStringLiteral("config.vprenderer.subtitles.subtitle_hold_ms"));
-		auto* nearBar = requireControl<QLineEdit>(window, QStringLiteral("config.vprenderer.subtitles.subtitle_near_bar_px"));
-		require(hold->text() == QStringLiteral("250"), ("hold does not show the runtime default 250: " + S(hold->text())).c_str());
-		require(nearBar->text() == QStringLiteral("20"), ("near-bar does not show the runtime default 20: " + S(nearBar->text())).c_str());
-		require(!requireControl<QPushButton>(window, QStringLiteral("applyConfiguration"))->isEnabled(), "showing the Subtitles profile marked the editor dirty");
-		hold->setText(QStringLiteral("400"));
-		nearBar->setText(QStringLiteral("35"));
+		auto* hold = requireControl<QDoubleSpinBox>(dlg, Vpv::ObjectName(QStringLiteral("input.subtitle_hold_ms")));
+		auto* nearBar = requireControl<QDoubleSpinBox>(dlg, Vpv::ObjectName(QStringLiteral("input.subtitle_near_bar_px")));
+		require(std::abs(hold->value() - 250.0) < 1e-9, ("hold does not show the runtime default 250: " + std::to_string(hold->value())).c_str());
+		require(std::abs(nearBar->value() - 20.0) < 1e-9, ("near-bar does not show the runtime default 20: " + std::to_string(nearBar->value())).c_str());
+		require(!vpvApply(dlg)->isEnabled(), "showing the subtitle detection defaults marked the VP-V editor dirty");
+		hold->setValue(400.0);
+		nearBar->setValue(35.0);
 		QCoreApplication::processEvents();
-		saveBill(window);
-		const QByteArray saved = readText(path);
+		saveVpv(dlg);
+		const QByteArray saved = readText(vpv);
 		require(saved.contains("subtitle_hold_ms: 400") && saved.contains("subtitle_near_bar_px: 35"), ("subtitle detection fields not saved: " + saved).constData());
 		ConfigFile parsed;
-		require(parsed.Load(path.toStdString(), ConfigFile::ReadPolicy::Fresh), "the saved file does not load");
-		std::string error;
-		require(RendererProfileConfig::ValidateOwnedSections(parsed, error), ("the parser rejects the saved values: " + error).c_str());
+		require(parsed.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "the saved vpv.cfg does not load");
+		std::string holdVal, nearVal;
+		require((parsed.TryGetString("vprenderer", "subtitle_hold_ms", holdVal) ||
+				parsed.TryGetString("vprenderer.Default", "subtitle_hold_ms", holdVal)) && holdVal == "400" &&
+			(parsed.TryGetString("vprenderer", "subtitle_near_bar_px", nearVal) ||
+				parsed.TryGetString("vprenderer.Default", "subtitle_near_bar_px", nearVal)) && nearVal == "35",
+			"saved subtitle detection fields did not reload cleanly from vpv.cfg");
 	}
 
 	void testPagesAreAddressedByName()
@@ -2060,11 +2060,13 @@ namespace
 		std::vector<std::string> duplicated;
 
 		// The VP-V schema: every key has a control in the VP-V dialog; renderer-profile and [vpv] keys exactly one (H3).
+		// Section-qualify vpvKeys ("section:key") so Bill's logging:enabled isn't misclassified as VP-V's led_drive:enabled.
 		std::set<std::string> vpvKeys;
 		for (const CoverageSource& source : vpvSources())
 			for (const std::string& key : source.keys)
 			{
-				vpvKeys.insert(key);
+				for (const std::string& sec : source.sections)
+					vpvKeys.insert(sec + ":" + key);
 				const std::string id = source.name + ":" + key;
 				if (allowList.count(id))
 				{
@@ -2101,7 +2103,11 @@ namespace
 					continue;
 				}
 				// A key VP-V owns in that section (production predicate) is VP-V's to cover, in the dialog.
-				const bool vpvOwned = vpvKeys.count(key) || Vpv::SidecarConfig::IsVpvOwnedKey(source.sections.front(), key);
+				bool inVpvSchema = false;
+				for (const std::string& sec : source.sections)
+					if (vpvKeys.count(sec + ":" + key))
+						inVpvSchema = true;
+				const bool vpvOwned = inVpvSchema || Vpv::SidecarConfig::IsVpvOwnedKey(source.sections.front(), key);
 				if (vpvOwned ? !coveredIn(vpvControls, source, key, true) : !coveredIn(billControls, source, key, false))
 					missing.push_back((vpvOwned ? "VP-V dialog " : "Bill's window ") + id);
 			}
@@ -2199,12 +2205,14 @@ namespace
 		{
 			QTemporaryDir dir;
 			const QString path = writeSplit(dir, QByteArray("[vpv]\npipeline_original_pathway: ") + pathwayValue +
-				"\n[vprenderer]\nsdr_target_nits: 100\n[vprenderer.Cinema]\nquality: high\n[queue]\ntarget_latency_ms: 250\n");
+				"\n[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\n[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\n[queue]\ntarget_latency_ms: 250\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			const bool original = std::string(pathwayValue) == "on";
 			for (QWidget* widget : window.findChildren<QWidget*>())
 			{
+				if (widget == &dlg || dlg.isAncestorOf(widget))
+					continue;
 				const QString name = widget->objectName();
 				if (!name.startsWith(QStringLiteral("config.vprenderer.")))
 					continue;
@@ -2245,7 +2253,7 @@ namespace
 		// P-CONFIG H3 contract 3: the card spinbox is the one control of upscale_sharp_antiring and writes vpv.cfg itself;
 		// the value survives Apply, reopen, and an Original pathway switch and back (the restore-ordering case).
 		QTemporaryDir dir;
-		const QString path = writeSplit(dir, "[vprenderer]\nsdr_target_nits: 100\n[vprenderer.Cinema]\nquality: high\n");
+		const QString path = writeSplit(dir, "[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\n[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\n");
 		const QString vpv = vpvPathFor(path);
 		const auto oneSpin = [](QDialog& dlg)
 		{

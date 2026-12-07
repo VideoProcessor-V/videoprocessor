@@ -213,6 +213,8 @@ namespace TdV2MinorsTestsNs
 				in4k.w = w4k;
 				in4k.h = h4k;
 				in4k.receivedYTex = rec4k.tex;
+				in4k.cleanYTex = rec4k.tex;
+				in4k.hasCleanSplit = true;
 				in4k.activeRect = ActiveRect::Full(w4k, h4k);
 
 				GpuFrameOutput out4k; // All optional output pl_tex left nullptr!

@@ -2508,11 +2508,12 @@ namespace AnalysisLaneTestsNs
 				Assert::IsTrue(Rig::Res(res1, kP10GrainSplit).seal.reason == SealReason::Accepted);
 				r.lane.OnFrameRetired(1, 0);
 
-				// Enqueue frame 2 (pre-discontinuity) and frames 3..4 (post-kFull discontinuity at discSeq = 3).
+				// Enqueue frame 2 (pre-discontinuity) and frames 3..4 (post-kSettingsAnalysis discontinuity at discSeq = 3).
+				// (9a4f99434: pure kFull is omitted from discontinuityMask; topology/settings counters trigger rebuild deferral.)
 				r.lane.OnSourceFrame(r.View(2));
 				r.lane.OnSourceFrame(r.View(3));
 				r.lane.OnSourceFrame(r.View(4));
-				r.ind.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 3);
+				r.ind.Advance(VpIndicator::kSettingsAnalysis, Cause::SettingsApply, 3);
 				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(2), L"frame 2 < discSeq does not need rebuild");
 				Assert::IsTrue(r.lane.NeedsDiscontinuityRebuild(3), L"frame 3 >= discSeq needs discontinuity rebuild");
 
@@ -2566,8 +2567,8 @@ namespace AnalysisLaneTestsNs
 				// OnRenderStart(3) live-fills frame 3 once, and ahead workers compute frame 4 once on the fresh graph.
 				const uint32_t reasons = r.lane.Configure(
 					r.Settings(LaneSettings::Mode::On), r.reg, r.consumers, r.gs, r.card, r.tier, 3, false, 4);
-				Assert::AreEqual(uint32_t(kRebuildFull), reasons);
-				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(3), L"rebuilt graph matches post-kFull stamp");
+				Assert::AreEqual(uint32_t(kRebuildSettings), reasons);
+				Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(3), L"rebuilt graph matches post-settings stamp");
 
 				const std::vector<ProductFrameResult> res3 = r.lane.OnRenderStart(3, 4000);
 				Assert::IsTrue(Rig::Res(res3, kP1HalfLuma).liveFilled, L"discSeq frame 3 filled live once");
@@ -2701,10 +2702,12 @@ namespace AnalysisLaneTestsNs
 				L"negative control: regulator stays at MaxLevel before kFull discontinuity");
 
 			// 1. kFull at seq = 4: FrameSeal::Seal runs OnSealed(4, kFull) BEFORE Configure(4) runs in Begin(4).
+			//    (9a4f99434: pure kFull omits topology rebuild deferral, while Configure on kFull still preserves T0 floor.)
 			r.lane.OnSourceFrame(r.View(4));
 			h1->Advance(VpIndicator::kFull, Cause::LiveQueueReset, 4);
 			fs.Seal(h1, 4);
-			Assert::IsTrue(r.lane.NeedsDiscontinuityRebuild(4));
+			Assert::IsFalse(r.lane.NeedsDiscontinuityRebuild(4),
+				L"9a4f99434: pure kFull is omitted from discontinuityMask");
 			Assert::AreEqual(uint32_t(kRebuildFull), r.Configure(LaneSettings::Mode::On, false, 4));
 			r.lane.OnRenderStart(4, 4000);
 			Assert::AreEqual(uint16_t(r.lane.GetRegulator().T0StepCount()), r.lane.GetRegulator().LaneLevel(),
@@ -2814,10 +2817,14 @@ namespace AnalysisLaneTestsNs
 				L"HIGH-2: ahead CPU worker publishes P4(11) when builtStamp.ancient == true");
 			Assert::AreEqual(uint64_t(0), lane.State()->runner->Counters(kP1HalfLuma).discontinuityDeferred.load());
 
-			// Verify real kFull advance at seq = 12 STILL triggers deferral even when builtStamp.ancient == true!
+			// Verify pure kFull stays omitted (9a4f99434) while a real discontinuity counter move (kSettingsAnalysis)
+			// STILL triggers deferral even when builtStamp.ancient == true!
 			smallInd.Advance(VpIndicator::kFull, Cause::LiveQueueReset, 12);
+			Assert::IsFalse(lane.NeedsDiscontinuityRebuild(12),
+				L"9a4f99434: pure kFull does not trigger NeedsDiscontinuityRebuild");
+			smallInd.Advance(VpIndicator::kSettingsAnalysis, Cause::SettingsApply, 12);
 			Assert::IsTrue(lane.NeedsDiscontinuityRebuild(12),
-				L"real kFull counter move still triggers NeedsDiscontinuityRebuild when builtStamp.ancient == true");
+				L"real settings discontinuity counter move still triggers NeedsDiscontinuityRebuild when builtStamp.ancient == true");
 		}
 	};
 

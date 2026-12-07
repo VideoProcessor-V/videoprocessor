@@ -1034,11 +1034,12 @@ namespace VideoProcessorTest
 			using FallbackCatalog::OutputScalingUpscale;
 			Assert::IsFalse(OutputScalingUpscale(false, true, "x", true, "y").engaged, L"not requested: released");
 			FallbackCatalog::Decision d = OutputScalingUpscale(true, true, "shader compile", true, "resync");
-			Assert::IsTrue(d.engaged && d.id == "output scaling");
+			Assert::IsTrue(d.engaged && d.id == "output scaling: GPU failure");
 			Assert::AreEqual(std::string("libplacebo main scaler alone (adaptive upscale failed on the GPU: alias-safe ScalerPass: shader compile)"), d.reason);
 			d = OutputScalingUpscale(true, true, "", false, "");
 			Assert::AreEqual(std::string("libplacebo main scaler alone (adaptive upscale failed on the GPU)"), d.reason);
 			d = OutputScalingUpscale(true, false, "", true, "resync");
+			Assert::IsTrue(d.engaged && d.id == "output scaling: missing input");
 			Assert::AreEqual(std::string("adaptive upscale: no vectors, alias-safe weight (resync)"), d.reason);
 			d = OutputScalingUpscale(true, false, "", true, "");
 			Assert::AreEqual(std::string("adaptive upscale: no vectors, alias-safe weight (no motion map)"), d.reason);
@@ -1069,7 +1070,7 @@ namespace VideoProcessorTest
 			in.moduleFloorUsed = true;
 			in.moduleFloorCause = "motion map not ready";
 			FallbackCatalog::Decision d = UpscaleScalingFallback(in);
-			Assert::IsTrue(d.engaged && d.id == "output scaling", L"M1: the stage cause is empty, the module floor still engages");
+			Assert::IsTrue(d.engaged && d.id == "output scaling: missing input", L"M1: the stage cause is empty, the module floor still engages");
 			Assert::AreEqual(std::string("adaptive upscale: no vectors, alias-safe weight (motion map not ready)"), d.reason);
 			in.stageMotionCause = "resync";
 			Assert::AreEqual(std::string("adaptive upscale: no vectors, alias-safe weight (resync)"), UpscaleScalingFallback(in).reason,
@@ -1090,7 +1091,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("adaptive downscale: no cut verdict this frame (no scene group)"), UpscaleScalingFallback(in).reason);
 			in.cutAvailable = true;
 			d = UpscaleScalingFallback(in);
-			Assert::IsTrue(d.engaged && d.id == "output scaling");
+			Assert::IsTrue(d.engaged && d.id == "output scaling: missing input");
 			Assert::AreEqual(std::string("adaptive upscale: no grain level, alias-safe grain weight (x)"), d.reason,
 				L"S2: the grain floor on Config status");
 			in.oneAxis = true;
@@ -1619,7 +1620,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(module.MotionFloorUsed(), L"the module took the motion floor");
 				Assert::AreEqual(cause, module.MotionFloorCauseText());
 				FallbackCatalog::Decision d = stage.Fallback();
-				Assert::IsTrue(d.engaged && d.id == "output scaling", wide("not engaged: " + d.reason).c_str());
+				Assert::IsTrue(d.engaged && d.id == "output scaling: missing input", wide("not engaged: " + d.reason).c_str());
 				Assert::AreEqual(floorReason, d.reason, L"the module's floor and its cause reach the catalog through Fallback()");
 				std::vector<std::string> lines = stage.StatusLines();
 				Assert::IsTrue(HasLine(lines, floorLine.c_str()), L"the status line names the module's floor cause");

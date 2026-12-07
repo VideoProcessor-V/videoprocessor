@@ -263,6 +263,15 @@ namespace LookAheadAt4095TestsNs
 		return m.Ahead().ready;
 	}
 
+	// SR-4: after a live-mode Discontinuity(cause), wait for the worker thread's reset to publish the new evidenceEpoch
+	// before injecting Era-2 results (matching SourceResolutionLatchStaleTests.cpp:660).
+	void WaitDiscontinuity(Monitor& m, const char* cause)
+	{
+		for (int tries = 0; tries < 400 && m.Read().lastDiscontinuity != cause; ++tries)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		Assert::AreEqual(std::string(cause), m.Read().lastDiscontinuity, L"fixture: worker reset ran for discontinuity");
+	}
+
 	// Upscaled shots until auto waits for the next cut, one monitor (`b` may be null: the lockstep partner). Returns the time reached.
 	double UntilWaiting(Monitor& a, Monitor* b, uint64_t& seq)
 	{
@@ -364,7 +373,10 @@ namespace LookAheadAt4095TestsNs
 		if (viaFrameBound)
 			m.SetFrameBound(true, lead);
 		else
+		{
 			m.Discontinuity("soak-detector resync");
+			WaitDiscontinuity(m, "soak-detector resync");
+		}
 		const uint64_t render2 = render1 + 1;
 		const uint64_t publish2 = viaFrameBound ? render2 - lead : render2;
 		const std::string why2 = ArmWaitForCut(m, publish2, render2, 1.0 + 1.0 / 24.0, 20);
@@ -522,13 +534,18 @@ namespace LookAheadAt4095TestsNs
 		if (viaFrameBound)
 			m.SetFrameBound(true, lead);
 		else
+		{
 			m.Discontinuity("soak-detector resync");
+			WaitDiscontinuity(m, "soak-detector resync");
+		}
 		// 3. The host walk re-presents the queue BEFORE the render's AutoFactor: the reset is pending, nothing is read.
 		WalkCutQueue(impl, queue2);
 		Assert::AreEqual<unsigned long long>(2ull, Visits(m), L"the walk before AutoFactor is skipped while the era's reset is pending");
 		Assert::AreEqual(1, TapRow(calls, dupFrames));
 		Assert::AreEqual<uint64_t>(2u, calls, L"no private read before the reset is consumed");
 		// 4. The render's AutoFactor consumes the reset (and re-arms: auto waits for a cut again).
+		if (!viaFrameBound)
+			WaitDiscontinuity(m, "soak-detector resync");
 		const uint64_t render2 = render1 + 1;
 		const uint64_t publish2 = viaFrameBound ? render2 - lead : render2;
 		const std::string why2 = ArmWaitForCut(m, publish2, render2, 1.0 + 1.0 / 24.0, 20);
@@ -612,6 +629,8 @@ namespace LookAheadAt4095TestsNs
 		rig.Walk();
 		Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"the walk before the consumer looked at nothing");
 		Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the walk before the consumer found nothing");
+		if (!frameBound)
+			WaitDiscontinuity(rig.m, "C-T8 resync");
 		rig.AutoRender(2, L"render 2 (the consumer)");
 		Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the consumer cleared the era-1 event");
 		// Render 3: the first walk after the consumer runs and finds C: the skip lasted one render.
@@ -675,11 +694,12 @@ namespace LookAheadAt4095TestsNs
 			rig.Walk();
 			window = CountsOf(rig);
 		};
+		const char* const cause = throughSeam ? "X3 resync, walk in the window" : "X3 resync, control";
 		if (throughSeam)
-			rig.m.DiscontinuityWithWindowForTest("X3 resync, walk in the window", walkNow);
+			rig.m.DiscontinuityWithWindowForTest(cause, walkNow);
 		else
 		{
-			rig.m.Discontinuity("X3 resync, control");
+			rig.m.Discontinuity(cause);
 			walkNow();
 		}
 		d.windowVisits = window.visits - before.visits;
@@ -692,6 +712,8 @@ namespace LookAheadAt4095TestsNs
 		Assert::AreEqual<uint64_t>(0u, d.windowEra, L"the walk before the consumer did not begin an ahead era");
 		Assert::AreEqual<unsigned long long>(0ull, d.windowEvent,
 			L"the Discontinuity cleared the era-1 event before the bump, and the walk before the consumer found nothing");
+		if (!rig.bound)
+			WaitDiscontinuity(rig.m, cause);
 		rig.AutoRender(renderIndex, L"the consumer");
 		const EraCounts after = CountsOf(rig);
 		d.afterEra = after.era - before.era;
@@ -1004,6 +1026,7 @@ namespace LookAheadAt4095TestsNs
 				Present(m, s, era1);
 			Assert::AreEqual<unsigned long long>(64ull, Visits(m), L"era 1 looked at 37..100");
 			m.Discontinuity("soak-detector restart");
+			WaitDiscontinuity(m, "soak-detector restart");
 			const std::string why = ArmWaitForCut(m, 39, 39, 2.0, 10);
 			Assert::IsTrue(why.find("waiting") != std::string::npos, Wide("auto waits for a cut after the restart: " + why).c_str());
 			const std::vector<double> preCut = Upscaled(999, 0.35), atCut = Upscaled(1000, 0.75);
@@ -1123,6 +1146,7 @@ namespace LookAheadAt4095TestsNs
 			Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"non-auto: nothing was walked");
 			// Back to auto: render 2 + kNonAuto. Its AutoFactors consumes the reset (and re-arms), then the loop's walk finds C.
 			rig.m.SetSelection("auto");
+			WaitDiscontinuity(rig.m, "C-T8 resync while native");
 			rig.AutoRender(2 + kNonAuto, L"first auto render");
 			Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"the consumer cleared the era-1 event");
 			rig.Walk();
@@ -1151,6 +1175,7 @@ namespace LookAheadAt4095TestsNs
 				Assert::AreEqual<unsigned long long>(0ull, rig.Event(), L"no consumer: the walk found nothing");
 				Assert::AreEqual<unsigned long long>(n, Visits(rig.m), L"no consumer: the walk looked at nothing");
 			}
+			WaitDiscontinuity(rig.m, "C-T8 resync, no consumer");
 			rig.AutoRender(2, L"the consumer");
 			rig.Walk();
 			Assert::AreEqual<unsigned long long>(ResetBoundRig::kCut, rig.Event(), L"control: after the consumer the same queue's cut is found");
@@ -1249,6 +1274,7 @@ namespace LookAheadAt4095TestsNs
 
 				// True stream restart: Discontinuity + new stream sequence numbers starting back at 1!
 				m.Discontinuity("stream restart to seq 1");
+				WaitDiscontinuity(m, "stream restart to seq 1");
 				uint64_t seq = 0;
 				const double t = UntilWaiting(m, nullptr, seq);
 				Assert::IsTrue(t > 0.0 && seq + 2 < 100u, L"Era 2 reached waiting well below Era 1's seq=100");
@@ -1272,6 +1298,7 @@ namespace LookAheadAt4095TestsNs
 					m.LookAheadFrame(s, FW, FH, [&era1Frame](int x, int y) { return Code10(era1Frame[static_cast<size_t>(y) * FW + x]); }, 0, 0, FW, FH);
 
 				m.Discontinuity("stream restart without look-ahead");
+				WaitDiscontinuity(m, "stream restart without look-ahead");
 				// Negative control on the exact same Era-2 inputs: simulate un-cleared aheadLastSequence=100.
 				staleAheadControl.SetAheadForTest(Monitor::AheadState{}, 100u);
 

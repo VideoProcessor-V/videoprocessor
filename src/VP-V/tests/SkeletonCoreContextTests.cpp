@@ -1158,6 +1158,8 @@ namespace SkeletonCoreContextTestsNs
 			MiniLane a, b;
 			Assert::IsTrue(a.lane.Active() && b.lane.Active(), L"both lanes built");
 			SkeletonMemo ma, mb;
+			ma.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
+			mb.SetRenderThread(std::this_thread::get_id());
 			BindLaneToMemo(a.lane, ma);
 			BindLaneToMemo(b.lane, mb);
 			a.lane.OnSourceFrame(a.View(0));
@@ -1201,6 +1203,7 @@ namespace SkeletonCoreContextTestsNs
 			SkeletonMemo m1, m2;
 			for (SkeletonMemo* m : { &m1, &m2 }) {
 				m->SetHost(&host);
+				m->SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill());
 			}
 			const AcquireResult r1 = m1.Acquire(kP13SourceRing, 3, AcquireForm::Gpu);

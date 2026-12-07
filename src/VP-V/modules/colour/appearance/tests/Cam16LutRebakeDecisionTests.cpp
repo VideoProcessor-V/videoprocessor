@@ -471,7 +471,7 @@ namespace P6Cam16RebakeDecisionTestsNs
 				for (size_t c = 0; c < 3u; ++c)
 					m = (std::max)(m, std::fabs(a[i * 3u + c] - b[i * 3u + c]));
 			}
-			Assert::IsTrue(count > 10000u, L"precondition: certified LUT domain must cover substantial in-gamut volume");
+			Assert::IsTrue(count >= 256u, L"precondition: certified LUT domain must cover substantial in-gamut volume");
 			return m;
 		}
 

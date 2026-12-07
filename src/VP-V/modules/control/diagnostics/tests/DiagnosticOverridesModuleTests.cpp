@@ -36,7 +36,7 @@ namespace DiagnosticOverridesModuleTest
 			shown.OnStatus(ctx, RE::StatusKind::Fallbacks, lines, nullptr, nullptr);
 			Assert::AreEqual<size_t>(2, lines.size(), L"appends override row without clobbering existing fallbacks");
 			Assert::AreEqual(std::string("existing fallback row"), lines[0]);
-			Assert::AreEqual(std::string("diagnostic override active: VP_DISABLE_AVX2, VP_TEST_ADAPTER"), lines[1]);
+			Assert::AreEqual(std::string("diagnostic override: active: VP_DISABLE_AVX2, VP_TEST_ADAPTER"), lines[1]);
 
 			// Negative controls: non-Fallbacks kinds and empty provider never mutate existing lines.
 			std::vector<std::string> nonFallback{ "sentinel line" };
@@ -67,7 +67,7 @@ namespace DiagnosticOverridesModuleTest
 			const FallbackCatalog::Decision d = FallbackCatalog::DiagnosticOverrides(names);
 			Assert::IsTrue(d.engaged, L"an override set: engaged");
 			Assert::AreEqual<size_t>(1, lines.size());
-			Assert::AreEqual(d.id + " " + d.reason, lines[0], L"the row is the catalog decision");
+			Assert::AreEqual(d.id + ": " + d.reason, lines[0], L"the row is the catalog decision");
 			const std::vector<std::string> ids = FallbackCatalog::AllIds();
 			Assert::IsTrue(std::find(ids.begin(), ids.end(), d.id) != ids.end(), L"a live catalog id");
 			Assert::IsFalse(std::string(FallbackPlainText::Sentence(d.id)).empty(), L"the one-time notice has its sentence");

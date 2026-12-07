@@ -1075,18 +1075,19 @@ namespace VideoProcessorTest
 				core.OnPostSubmitGap();
 			}
 			Assert::AreEqual(0, calls);
-			// The camera's seven plus the two R3 photometric decisions (0dc594f86: camera.photometric.not_running / .gpu_failed), both released
-			// here: nothing was fitted, so nothing was skipped or failed.
+			// The camera's seven plus the three R3/R-M1 photometric decisions (camera.photometric.not_running / .gpu_failed / .gpu_late),
+			// all released here: nothing was fitted, so nothing was skipped, failed, or late.
 			const std::vector<FallbackCatalog::Decision> decisions = core.CollectDecisions();
-			Assert::AreEqual(size_t(9), decisions.size(), L"the decisions are exactly the camera's seven and the two photometric ones");
+			Assert::AreEqual(size_t(10), decisions.size(), L"the decisions are exactly the camera's seven and the three photometric ones");
 			int photometric = 0;
 			for (const FallbackCatalog::Decision& d : decisions)
-				if (d.id == CameraLink::kIdPhotometricNotRunning || d.id == CameraLink::kIdPhotometricGpuFailed)
+				if (d.id == CameraLink::kIdPhotometricNotRunning || d.id == CameraLink::kIdPhotometricGpuFailed ||
+					d.id == CameraLink::kIdPhotometricGpuLate)
 				{
 					++photometric;
 					Assert::IsFalse(d.engaged, L"a photometric decision is released while nothing ran");
 				}
-			Assert::AreEqual(2, photometric, L"both photometric decisions are collected");
+			Assert::AreEqual(3, photometric, L"all three photometric decisions are collected");
 			std::vector<std::string> lines;
 			core.CollectStatus(lines);
 			// Match the exact ahead-fit status markers pinned by TheAheadPollTakesPairsInOrderAndStopsAtTheFirstMissing

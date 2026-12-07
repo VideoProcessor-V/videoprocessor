@@ -333,14 +333,15 @@ namespace Tests
 			Assert::IsTrue(on.c1 > 0.0, L"fixture: c1 reported");
 			Assert::IsTrue(on.counters.stepMark.confirmedByChain >= 1, L"fixture: the step to native was confirmed by the chain");
 			Assert::AreEqual(0, on.latchAfterStep, L"fixture: the confirmed step-up released the latch (S2 High1 (a))");
-			Assert::IsFalse(on.measuredN == 1920 && on.measuredLlr > ceiling,
-				L"after the confirmed mark no pre-step 1920 evidence is left: the measured 1920 hypothesis carries at most one post-t0 shot");
+			Assert::IsFalse(std::abs(on.measuredN - 1920) <= 1 && on.measuredLlr > ceiling,
+				L"after the confirmed mark no pre-step 1920 evidence is left: the measured ~1920 hypothesis carries at most one post-t0 shot");
 
 			// Negative control (the estimator without the step mark = the evidence a non-voiding estimator keeps): the same stream leaves the
-			// pre-step 1920 hypothesis as the measured best, above the one-shot ceiling.
+			// pre-step 1920 latch holding and the raw ~1920 hypothesis (1919..1921) as the measured best, above the one-shot ceiling.
 			const RunOut off = run(false);
 			Assert::AreEqual(uint64_t(0), off.counters.stepMark.confirmedByChain, L"control: no mark, nothing confirmed");
-			Assert::AreEqual(1920, off.measuredN, L"control: without the void the stale 1920 hypothesis is still the measured best");
+			Assert::AreEqual(1920, off.latchAfterStep, L"control: without the void the snapped 1920 latch still holds");
+			Assert::IsTrue(std::abs(off.measuredN - 1920) <= 1, L"control: without the void the stale ~1920 hypothesis is still the measured best");
 			Assert::IsTrue(off.measuredLlr > ceiling, L"control: without the void the stale 1920 evidence exceeds what one post-t0 shot can earn");
 		}
 

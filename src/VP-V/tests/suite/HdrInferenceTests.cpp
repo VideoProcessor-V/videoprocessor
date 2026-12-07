@@ -738,7 +738,7 @@ namespace Tests
 						const auto diffuse = SceneLinear(seed, exposure, 0.0);   // the same picture without the speculars
 						grid.resize(linear.size());
 						for (size_t i = 0; i < linear.size(); ++i)
-							grid[i] = linear[i] != diffuse[i] ? PqCode(10000.0) : PqCode(203.0 * diffuse[i]);
+							grid[i] = linear[i] != diffuse[i] ? PqCode(10000.0) : PqCode(203.0 * std::min(diffuse[i], 1.0));
 					}
 					const HdrVetoFrameStats stats = Measure(grid);
 					for (uint64_t t = 0; t < 1000; t += 50)

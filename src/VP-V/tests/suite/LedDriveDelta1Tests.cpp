@@ -461,9 +461,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual(std::string(":LPW1255\r"), added[1], L"then the LED jumps to the bright scene, whole");
 				for (const auto& w : added) Assert::IsTrue(w.rfind(":LDC", 0) != 0, L"No colour commands on the way out");
 			}
-			// Exit: standard dim mode, then full light.
+			// Exit: standard dim mode, then pre-VP light (SCO-D-6).
 			const auto final = projector->Writes();
-			Assert::AreEqual(std::string(":LPW1255\r"), final.back());
+			Assert::AreEqual(std::string(":LPW1120\r"), final.back());
 			Assert::AreEqual(std::string(":LDMM0\r"), final[final.size() - 2]);
 		}
 
@@ -637,12 +637,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(WaitFor([&] { return module.DrivingProjector() && projector->light == 255; }));
 			DimOnDarkFrames(module, projector, clock);
 			Assert::IsTrue(projector->light < 255, L"The LED dimmed on the dark picture");
-			// Video stops: within led_idle_restore_s (+ a module tick) full light.
+			// Video stops: within led_idle_restore_s (+ a module tick) pre-VP light (120 <= ceiling 255, SCO-D-6/RA2-L4).
 			const double stopped = clock.Ms();
-			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 255 && projector->contrast == 50; }, 4000),
-				L"Full light and CNTR 50 after the idle time");
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 120 && projector->contrast == 50; }, 4000),
+				L"Pre-VP light (120) and CNTR 50 after the idle time");
 			Assert::IsTrue(clock.Ms() - stopped >= 1000.0, L"not before led_idle_restore_s");
-			Assert::AreEqual(255.0, module.ModelledLight(), 1e-9, L"The model follows");
+			Assert::AreEqual(120.0, module.ModelledLight(), 1e-9, L"The model follows");
 			Assert::IsTrue(clock.Run(300));
 			const size_t settled = projector->Writes().size();
 			Assert::IsTrue(clock.Run(1500));
@@ -650,13 +650,13 @@ namespace VideoProcessorTest
 			// Video returns: compensate carries on.
 			module.SubmitMeasurement(Frame(16.0));
 			const double resumed = clock.Ms();
-			for (uint64_t sequence = 1000; sequence < 1300 && projector->light == 255; ++sequence)
+			for (uint64_t sequence = 1000; sequence < 1300 && projector->light == 120; ++sequence)
 			{
 				clock.To(resumed + (sequence - 999) * FRAME_MS);
 				module.BeginFrameAt(sequence, sequence * FRAME_MS);
 				clock.Settle();
 			}
-			Assert::IsTrue(projector->light < 255, L"Dims again once frames return");
+			Assert::IsTrue(projector->light < 120, L"Dims again once frames return");
 		}
 
 		TEST_METHOD(IdleRestoreOffLeavesTheProjector)
@@ -706,8 +706,8 @@ namespace VideoProcessorTest
 				Assert::IsTrue(clock.Run(FRAME_MS, FRAME_MS));
 			}
 			Assert::IsTrue(projector->light < 255, L"The script dimmed the LED");
-			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 255 && projector->contrast == 50; }, 4000),
-				L"Full light and CNTR 50 after the idle time");
+			Assert::IsTrue(clock.RunUntil([&] { return projector->light == 120 && projector->contrast == 50; }, 4000),
+				L"Pre-VP light (120) and CNTR 50 after the idle time (SCO-D-6/RA2-L4)");
 			Assert::IsTrue(clock.Run(300));
 			const int ticks = module.Ticks();
 			const size_t writes = projector->Writes().size();
@@ -2107,7 +2107,7 @@ namespace VideoProcessorTest
 				for (int i = 0; i < CALLERS; ++i)
 				{
 					Assert::IsTrue(confirmed[i], L"every caller reports the confirmed restore");
-					Assert::AreEqual(255, lightSeen[i], L"no caller returns before full light is back");
+					Assert::AreEqual(120, lightSeen[i], L"no caller returns before pre-VP light is back (SCO-D-6)");
 				}
 				Assert::IsTrue(module.Stop(), L"a later Stop is a no-op with the same result");
 			}
@@ -2258,7 +2258,7 @@ namespace VideoProcessorTest
 				L"the script dimmed the LED and raised CNTR");
 			const BoundedRestoreResult result = RunBoundedRestore([&module] { return module.Stop(); }, 3000);
 			Assert::IsTrue(result == BoundedRestoreResult::Restored, L"stopped within the bound");
-			Assert::AreEqual(255, projector->light, L"full light restored");
+			Assert::AreEqual(120, projector->light, L"pre-VP light restored (SCO-D-6)");
 			Assert::AreEqual(50, projector->contrast, L"CNTR never left high");
 		}
 

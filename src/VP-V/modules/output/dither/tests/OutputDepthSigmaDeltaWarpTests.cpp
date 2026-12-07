@@ -154,7 +154,7 @@ namespace OutputDepthSigmaDeltaWarpTestsNs
 				return renderer_ != nullptr;
 			}
 
-			pl_gpu Gpu() const noexcept { return d3d11_ ? d3d11_->gpu : nullptr; }
+			pl_gpu PlGpu() const noexcept { return d3d11_ ? d3d11_->gpu : nullptr; }
 			pl_renderer Renderer() const noexcept { return renderer_; }
 
 		private:
@@ -342,7 +342,7 @@ namespace OutputDepthSigmaDeltaWarpTestsNs
 			return nullptr;
 		}
 
-		pl_frame MakeRgbFrame(pl_tex tex, pl_color_levels levels)
+		pl_frame BuildRgbPlFrame(pl_tex tex, pl_color_levels levels)
 		{
 			pl_frame frame{};
 			frame.num_planes = 1;
@@ -376,7 +376,7 @@ namespace OutputDepthSigmaDeltaWarpTestsNs
 			const SigmaDeltaDomain::Domain domain = SigmaDeltaDomain::FromTarget(targetRepr);
 			Assert::IsTrue(domain.supported, L"Target domain must be supported by SigmaDeltaDomain");
 
-			pl_gpu gpu = ctx.Gpu();
+			pl_gpu gpu = ctx.PlGpu();
 			CustomHookChain::Chain chain({
 				[](const std::string& file, std::string& source, std::string& reason)
 				{
@@ -422,8 +422,8 @@ namespace OutputDepthSigmaDeltaWarpTestsNs
 			Assert::IsTrue(CustomHookChain::SetHookParameter(hooks[0], "swapchain_bits", static_cast<double>(domain.sample)));
 			Assert::IsTrue(CustomHookChain::SetHookParameter(hooks[0], "color_bits", static_cast<double>(domain.color)));
 
-			pl_frame image = MakeRgbFrame(sourceTex, PL_COLOR_LEVELS_FULL);
-			pl_frame output = MakeRgbFrame(targetTex, targetRepr.levels);
+			pl_frame image = BuildRgbPlFrame(sourceTex, PL_COLOR_LEVELS_FULL);
+			pl_frame output = BuildRgbPlFrame(targetTex, targetRepr.levels);
 			output.repr = targetRepr;
 
 			pl_render_params params = pl_render_fast_params;
@@ -472,7 +472,7 @@ namespace OutputDepthSigmaDeltaWarpTestsNs
 			std::string log;
 			ScopedLibplaceboD3d11 ctx;
 			Assert::IsTrue(ctx.Create(&log), L"Could not create libplacebo D3D11 test device");
-			pl_gpu gpu = ctx.Gpu();
+			pl_gpu gpu = ctx.PlGpu();
 
 			pl_fmt sourceFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			pl_fmt targetFmt = FindHostReadableRgb10A2(gpu);

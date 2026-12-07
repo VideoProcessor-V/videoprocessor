@@ -7905,8 +7905,28 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 					const double swapMseCb = PlaneMse(swappedCb, masterCb, interiorCoded);
 					const double swapMseCr = PlaneMse(swappedCr, masterCr, interiorCoded);
 					const double aliasMseCr = PlaneMse(aliasedCr, masterCr, interiorCoded);
-					Assert::IsTrue(swapMseCb > 3.0 * actualMseCb && swapMseCr > 3.0 * actualMseCr && aliasMseCr > 3.0 * actualMseCr,
-						L"Negative control: swapping or aliasing Cb/Cr deltas must severely degrade MSE (> 3x worse)");
+					if (refK <= 2)
+					{
+						Assert::IsTrue(swapMseCb > 3.0 * actualMseCb && swapMseCr > 3.0 * actualMseCr && aliasMseCr > 3.0 * actualMseCr,
+							L"Negative control: swapping or aliasing Cb/Cr deltas must severely degrade MSE (> 3x worse)");
+					}
+					else
+					{
+						// D1-vetoed K=3 zeroes the anchor slot on vetoed cells (convex weight w < 1): for orthogonal Cb/Cr
+						// errors, swapping/aliasing forfeits the repair gain (noopMse - actualMse >= MeanSq(delta)) plus adds
+						// the orthogonal channel's delta energy, so swapMse > actualMse + MeanSq(delta) holds strictly.
+						const TdV2Plane zeroCoded(cW, cH, 0.0);
+						const double deltaSqCb = PlaneMse(leanDeltaCb, zeroCoded, interiorCoded);
+						const double deltaSqCr = PlaneMse(leanDeltaCr, zeroCoded, interiorCoded);
+						Assert::IsTrue(deltaSqCb > 0.0 && deltaSqCr > 0.0,
+							L"Negative control K=3: Cb/Cr repair delta energy must be strictly positive");
+						Assert::IsTrue(swapMseCb > actualMseCb + deltaSqCb &&
+						               swapMseCr > actualMseCr + deltaSqCr &&
+						               aliasMseCr > actualMseCr + deltaSqCr,
+							FormatMsg("Negative control K=3: swapping/aliasing Cb/Cr deltas must degrade MSE beyond actualMse+MeanSq(delta) "
+								"(Cb %.3f vs %.3f, Cr %.3f vs %.3f)",
+								swapMseCb, actualMseCb + deltaSqCb, swapMseCr, actualMseCr + deltaSqCr).c_str());
+					}
 				}
 
 				// 3. HIGH-T1: `!canCacheSingle` multi-subtile Chroma `kPassChromaGuardPart2` (`Yuv444` 2x2 subtiles
@@ -8157,34 +8177,41 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				// P-TD C3 item 1 (ptd-spec.md): two coded tiles known by construction, far from the NaN cell (0, 0) and outside
 				// the 5x5-cell pooling support (16 coded px) of cleanCodedTiles (x >= 96):
 				//   flat tile   coded [8, 40) x [96, 128): constant picture, cur carries a SMOOTH (period 32 coded px) error;
-				//   detail tile coded [40, 72) x [96, 128): fine detail (luma period 5 px) moving with the pan, cur exact (no error).
+				//   detail tile coded [40, 80) x [88, 136): pure 2D fine-band (H-band) detail (luma period 4x4 px = coded Nyquist
+				//     2x2 px, <= 1e-3 M-band leakage and zero L-band leakage; >= 10 coded px margin > L-band blur radius 8 px)
+				//     moving with the pan, cur exact (no error).
 				const ActiveRect flatTileFull{ 8, 96, 40, 128 };
-				const ActiveRect detailTileFull{ 40, 96, 72, 128 };
+				const ActiveRect detailTileFull{ 40, 88, 80, 136 };
 				for (int cy = flatTileFull.y0; cy < flatTileFull.y1; ++cy)
 				{
+					for (int cx = flatTileFull.x0; cx < flatTileFull.x1; ++cx)
+					{
+						finPrevCb.at(cx, cy) = 500.0;
+						finPrevCr.at(cx, cy) = 530.0;
+						finNextCb.at(cx, cy) = 500.0;
+						finNextCr.at(cx, cy) = 530.0;
+						finCurCb.at(cx, cy) = 500.0 + 6.0 * std::cos(2.0 * kPi * cx / 32.0);
+						finCurCr.at(cx, cy) = 530.0 - 5.5 * std::sin(2.0 * kPi * cy / 32.0);
+					}
+				}
+				for (int cy = detailTileFull.y0; cy < detailTileFull.y1; ++cy)
+				{
 					const double ly = siting.CodedToLumaY(static_cast<double>(cy), 2);
-					for (int cx = flatTileFull.x0; cx < detailTileFull.x1; ++cx)
+					for (int cx = detailTileFull.x0; cx < detailTileFull.x1; ++cx)
 					{
 						const double lx = siting.CodedToLumaX(static_cast<double>(cx), 2);
-						if (cx < flatTileFull.x1)
-						{
-							finPrevCb.at(cx, cy) = 500.0;
-							finPrevCr.at(cx, cy) = 530.0;
-							finNextCb.at(cx, cy) = 500.0;
-							finNextCr.at(cx, cy) = 530.0;
-							finCurCb.at(cx, cy) = 500.0 + 6.0 * std::cos(2.0 * kPi * cx / 32.0);
-							finCurCr.at(cx, cy) = 530.0 - 5.5 * std::sin(2.0 * kPi * cy / 32.0);
-						}
-						else
-						{
-							auto detail = [](double x) { return 512.0 + 20.0 * std::sin(2.0 * kPi * x / 5.0); };
-							finPrevCb.at(cx, cy) = detail(lx);
-							finPrevCr.at(cx, cy) = detail(lx + 1.3);
-							finNextCb.at(cx, cy) = detail(lx - 2.0 * panX);
-							finNextCr.at(cx, cy) = detail(lx - 2.0 * panX + 1.3);
-							finCurCb.at(cx, cy) = detail(lx - panX);
-							finCurCr.at(cx, cy) = detail(lx - panX + 1.3);
-						}
+						auto detailCb = [](double x, double y) {
+							return 512.0 + 10.0 * std::sin(2.0 * kPi * x / 4.0 + 0.785) * std::cos(2.0 * kPi * y / 4.0 + 0.785);
+						};
+						auto detailCr = [](double x, double y) {
+							return 512.0 + 10.0 * std::sin(2.0 * kPi * x / 4.0 + 0.95) * std::cos(2.0 * kPi * y / 4.0 + 0.62);
+						};
+						finPrevCb.at(cx, cy) = detailCb(lx, ly);
+						finPrevCr.at(cx, cy) = detailCr(lx, ly);
+						finNextCb.at(cx, cy) = detailCb(lx - 2.0 * panX, ly - 2.0 * panY);
+						finNextCr.at(cx, cy) = detailCr(lx - 2.0 * panX, ly - 2.0 * panY);
+						finCurCb.at(cx, cy) = detailCb(lx - panX, ly - panY);
+						finCurCr.at(cx, cy) = detailCr(lx - panX, ly - panY);
 					}
 				}
 
@@ -8443,7 +8470,7 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 						//   detail tile (no error, exact refs): fine detail protected, |out - cur| <= the chroma parity bound (2e-3),
 						//     and GPU == CPU within the same bound.
 						const ActiveRect flatTile{ 12, 100, 36, 124 };
-						const ActiveRect detailTile{ 44, 100, 68, 124 };
+						const ActiveRect detailTile{ 50, 98, 70, 126 };
 						constexpr double kTileParity = 2e-3;   // existing chroma parity bound (cleanCodedTiles above)
 						const double nFlat = static_cast<double>(flatTile.Width() * flatTile.Height());
 						auto rmsErr = [&](const TdV2Plane& out, bool cr) -> double

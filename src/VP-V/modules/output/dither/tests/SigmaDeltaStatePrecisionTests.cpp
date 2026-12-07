@@ -259,8 +259,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, lqFp32Worst, L"rgba32f LQPREV luma is exact");
 		}
 
-		// RED (fails at 6d216ca55): PREV, PREV_NEXT and LQPREV are rgba32f; RESID, RESID_NEXT and MVPREV stay rgba16f (negative control:
-		// only the three state textures the derivation covers change).
+		// RED (fails at 6d216ca55): PREV, PREV_NEXT, LQPREV and MVPREV (62e87d77c INSTANCE_STAMP) are rgba32f;
+		// RESID and RESID_NEXT stay rgba16f (negative control: only the float32 state textures change).
 		TEST_METHOD(ShaderStateTexturesAreFloat32)
 		{
 			const std::string lf = ReadShader();
@@ -270,7 +270,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<int>(fmt.size()), blocks, L"every //!TEXTURE block carries exactly one //!FORMAT");
 			const std::map<std::string, std::string> want = {
 				{ "PREV", "rgba32f" }, { "PREV_NEXT", "rgba32f" }, { "LQPREV", "rgba32f" },
-				{ "RESID", "rgba16f" }, { "RESID_NEXT", "rgba16f" }, { "MVPREV", "rgba16f" },
+				{ "RESID", "rgba16f" }, { "RESID_NEXT", "rgba16f" }, { "MVPREV", "rgba32f" },
 			};
 			for (const auto& w : want)
 			{

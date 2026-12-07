@@ -202,7 +202,10 @@ namespace VideoProcessorTest
 		// (codes 8 / 1000, hashed jitter), so a bar read leaking into the picture shows.
 		std::vector<int> PlacedCodes(int pw, int ph, int y0, int picH, uint32_t seed)
 		{
-			static const double kAmp[3] = { 2.0, 6.0, 18.0 };
+			// Monotonic 12-column grain amplitude staircase (~2.4x variance step per column) paired with a smooth
+			// linear luma ramp (2 columns per 128-code NLF bin across bins 1..6 -> >= 14 blocks/bin >= levelMinBlocks=8)
+			// so neither the 5x5 block NMIN nor the per-bin NLF cap flattens adjacent blocks, with zero clipping in [4, 1019].
+			static const double kAmp[12] = { 1.6, 2.5, 3.9, 6.0, 9.3, 14.4, 22.3, 34.6, 53.6, 83.0, 115.0, 115.0 };
 			std::vector<int> c(static_cast<size_t>(pw) * ph);
 			for (int y = 0; y < ph; ++y)
 				for (int x = 0; x < pw; ++x)
@@ -212,10 +215,10 @@ namespace VideoProcessorTest
 					double v;
 					if (r >= 0 && r < picH)
 					{
-						const double amp = kAmp[((x / 16) + 2 * (r / 16)) % 3];
-						const double noise = ((h & 0xFFFFu) / 65535.0 * 2.0 - 1.0) * amp * 1.7;
-						const double texture = ((x / 3 + r / 3) % 2) ? 4.0 : -4.0;
-						v = 420.0 + 2.0 * (x / 16) + r / 4.0 + texture + noise;
+						const int col = (std::min)(x / 16, 11);
+						const double amp = kAmp[col];
+						const double noise = ((h & 0xFFFFu) / 65535.0 * 2.0 - 1.0) * amp;
+						v = 136.0 + 4.0 * static_cast<double>(x) + 2.0 * std::sin(static_cast<double>(r) * 0.13) + noise;
 					}
 					else
 						v = (((x / 4) + ((r + 4096) / 4)) & 1) ? 1000.0 + static_cast<int>(h % 7u) - 3 : 8.0 + static_cast<int>(h % 7u);
@@ -367,14 +370,24 @@ namespace VideoProcessorTest
 			}
 		};
 
-		// One main-path entrance run of `frame` (frame `seq`, next `seq + 1`) on a fresh segment; the host keeps its calls.
-		void RunEntrance(World& w, RecordingEntranceHost& host, DebandSegment& ds, Side& s, const pl_frame& frame, uint64_t seq)
+		struct EntranceCropSnapshot
+		{
+			std::string cropNote;
+			bool cropBandsMissing = false;
+		};
+
+		// One main-path entrance run of `frame` (frame `seq`, next `seq + 1`) on a fresh segment; captures crop latches before Release().
+		EntranceCropSnapshot RunEntrance(World& w, RecordingEntranceHost& host, DebandSegment& ds, Side& s, const pl_frame& frame, uint64_t seq)
 		{
 			EntranceSegment::Segment segment(host, ds.Bind(s.memo.get(), seq));
 			const EntranceSegment::OwnedEntrance* a = segment.ProcessedA(frame, seq, seq + 1, nullptr);
 			Assert::IsNotNull(a, L"the entrance processed the main frame");
+			EntranceCropSnapshot snap;
+			snap.cropNote = ds.debander.LastCropProductNote();
+			snap.cropBandsMissing = ds.debander.LastCropBandsMissing();
 			segment.ReleaseDevice(w.gpu);
 			ds.debander.Release(w.gpu);
+			return snap;
 		}
 
 		std::string CropPrefix(const G::ActiveRect& r, int block)
@@ -935,12 +948,12 @@ namespace VideoProcessorTest
 			{
 				RecordingEntranceHost host(w.gpu, w.dispatch);
 				DebandSegment ds;
-				RunEntrance(w, host, ds, *x.side, Letterboxed(a.luma), kSeqA);
-				const std::string note = ds.debander.LastCropProductNote();
+				const EntranceCropSnapshot snap = RunEntrance(w, host, ds, *x.side, Letterboxed(a.luma), kSeqA);
+				const std::string note = snap.cropNote;
 				Assert::IsTrue(note.find("rect-anchored lattice") != std::string::npos, ExtendedRangeGpuProbe::ToWide("the crop note: " + note).c_str());
 				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kBandsLead), prefix + kBandsLead) == 0,
 					ExtendedRangeGpuProbe::ToWide("C4 success note form: " + note).c_str());
-				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"bands: not the missing-bands case");
+				Assert::IsFalse(snap.cropBandsMissing, L"bands: not the missing-bands case");
 				Assert::IsFalse(host.Engaged("product.debander.crop"), L"bands: an ordinary letterboxed frame does not engage product.debander.crop");
 			}
 			{
@@ -951,9 +964,9 @@ namespace VideoProcessorTest
 				nb.side->Offer(a);
 				RecordingEntranceHost host(w.gpu, w.dispatch);
 				DebandSegment ds;
-				RunEntrance(w, host, ds, *nb.side, Letterboxed(a.luma), kSeqA);
-				Assert::IsTrue(ds.debander.LastCropBandsMissing(), L"no bands: LastCropBandsMissing");
-				const std::string note = ds.debander.LastCropProductNote();
+				const EntranceCropSnapshot snap = RunEntrance(w, host, ds, *nb.side, Letterboxed(a.luma), kSeqA);
+				Assert::IsTrue(snap.cropBandsMissing, L"no bands: LastCropBandsMissing");
+				const std::string note = snap.cropNote;
 				Assert::IsTrue(note.compare(0, prefix.size() + std::strlen(kNoBandsLead), prefix + kNoBandsLead) == 0
 					&& note.find(kNoteTail) != std::string::npos,
 					ExtendedRangeGpuProbe::ToWide("C4 missing-bands note form: " + note).c_str());
@@ -970,9 +983,9 @@ namespace VideoProcessorTest
 				x.side->Offer(u);
 				RecordingEntranceHost host(w.gpu, w.dispatch);
 				DebandSegment ds;
-				RunEntrance(w, host, ds, *x.side, LumaFrame(u.luma), kSeqPad);
-				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"uncropped: no crop note");
-				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"uncropped: not the missing-bands case");
+				const EntranceCropSnapshot snap = RunEntrance(w, host, ds, *x.side, LumaFrame(u.luma), kSeqPad);
+				Assert::IsTrue(snap.cropNote.empty(), L"uncropped: no crop note");
+				Assert::IsFalse(snap.cropBandsMissing, L"uncropped: not the missing-bands case");
 				Assert::IsFalse(host.Engaged("product.debander.crop"), L"uncropped: product.debander.crop is not engaged");
 			}
 			{
@@ -980,11 +993,11 @@ namespace VideoProcessorTest
 				bare.Offer(a);
 				RecordingEntranceHost host(w.gpu, w.dispatch);
 				DebandSegment ds;
-				RunEntrance(w, host, ds, bare, Letterboxed(a.luma), kSeqA);
+				const EntranceCropSnapshot snap = RunEntrance(w, host, ds, bare, Letterboxed(a.luma), kSeqA);
 				Assert::IsTrue(host.Engaged("product.debander"), L"decline: the parent product.debander is engaged (private path)");
 				Assert::IsFalse(host.Engaged("product.debander.crop"), L"decline: product.debander.crop is not engaged");
-				Assert::IsTrue(ds.debander.LastCropProductNote().empty(), L"decline: no crop note");
-				Assert::IsFalse(ds.debander.LastCropBandsMissing(), L"decline: no crop product read, not the missing-bands case");
+				Assert::IsTrue(snap.cropNote.empty(), L"decline: no crop note");
+				Assert::IsFalse(snap.cropBandsMissing, L"decline: no crop product read, not the missing-bands case");
 			}
 		}
 

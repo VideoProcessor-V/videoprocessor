@@ -653,12 +653,12 @@ namespace FileSourceTests
 
 		TEST_METHOD(PaddedStrideRepacksOnlyThePicture)
 		{
-			// 8-byte stride, 5x3 picture (odd width and height) in a 3-row buffer.
+			// 8-byte stride, 6x3 picture (even width per c465b24a1, odd height) in a 3-row buffer.
 			MediaTypeFixture mt = MakeVih2(FourCcSubtype(Fcc('N', 'V', '1', '2')), 8, 3,
-				Rect(0, 0, 5, 3), 400000);
+				Rect(0, 0, 6, 3), 400000);
 			const FileVideoFormat f = ParseFileMediaType(mt.mt);
 			Assert::IsTrue(f.ok);
-			Assert::AreEqual<uint32_t>(5, f.width);
+			Assert::AreEqual<uint32_t>(6, f.width);
 			Assert::AreEqual<uint32_t>(3, f.height);
 			Assert::AreEqual<uint32_t>(8, f.sourceStrideBytes);
 			Assert::AreEqual<size_t>(8 * 3 + 8 * 2, FileRequiredSourceBytes(f));
@@ -690,10 +690,22 @@ namespace FileSourceTests
 
 		TEST_METHOD(OddWidthWithoutPaddingReplicatesTheLastSample)
 		{
+			// c465b24a1: ParseFileMediaType rejects odd-width 4:2:0 media types up front.
 			MediaTypeFixture mt = MakeVih2(FourCcSubtype(Fcc('N', 'V', '1', '2')), 5, 3,
 				Rect(0, 0, 0, 0), 400000);
-			const FileVideoFormat f = ParseFileMediaType(mt.mt);
-			Assert::IsTrue(f.ok);
+			const FileVideoFormat parsed = ParseFileMediaType(mt.mt);
+			Assert::IsFalse(parsed.ok, L"c465b24a1: odd-width 4:2:0 media type rejected");
+			Assert::IsNotNull(parsed.rejection);
+
+			// Direct RepackToVpLayout guard: an odd-width unpadded NV12 layout still replicates the last sample.
+			FileVideoFormat f;
+			f.ok = true;
+			f.encoding = Vpv::FileEncoding::kNv12;
+			f.width = 5;
+			f.height = 3;
+			f.bufferWidth = 5;
+			f.bufferHeight = 3;
+			f.sourceStrideBytes = 5;
 			std::vector<uint8_t> src(5 * 3 + 5 * 2);
 			for (size_t i = 0; i < src.size(); ++i)
 				src[i] = (uint8_t)i;

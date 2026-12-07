@@ -253,9 +253,9 @@ namespace EdgeMapStageTestsNs
 		TEST_METHOD(FillAxesDefaultsKeyAndReserve)
 		{
 			const OwnerFill f = Vpv::Regions::MakeEdgeMapOwnerFill(Vpv::Regions::EdgeMapFillReserveBytes(DimsOf(1920, 1080)));
-			Assert::AreEqual(uint32_t(VariantKey::kAxisStage | VariantKey::kAxisSize | VariantKey::kAxisCodeUnit | VariantKey::kAxisParam1),
-				f.variantAxes, L"stage, size, code unit, ordinal");
-			Assert::AreEqual(uint32_t(0), f.variantAxes & uint32_t(VariantKey::kAxisCrop), L"no crop axis (whole picture)");
+			Assert::AreEqual(uint32_t(VariantKey::kAxisStage | VariantKey::kAxisSize | VariantKey::kAxisCodeUnit | VariantKey::kAxisParam1 | VariantKey::kAxisCrop),
+				f.variantAxes, L"stage, size, code unit, ordinal, crop (E3b)");
+			Assert::IsTrue((f.variantAxes & uint32_t(VariantKey::kAxisCrop)) != 0u, L"E3b crop axis declared for default source-luma variant");
 			Assert::IsTrue(f.defaults.codeUnit == 10, L"the default variant's code unit is 10");
 			Assert::IsTrue(f.defaults.stage == 0, L"the default is the source planes");
 			Assert::IsTrue(f.frameScoped, L"a per-frame memo");
@@ -382,13 +382,20 @@ namespace EdgeMapStageTestsNs
 				Assert::AreEqual(0, dev.asked, L"the device is never asked");
 				Assert::AreEqual(uint64_t(1), under.Refused(), L"counted as refused");
 			}
-			// The crop axis is not declared: the memo refuses it before any fill (VariantUndeclared).
+			// E3b added kAxisCrop for default source-luma variants; a stage variant with a crop is declined visibly before allocating.
+			{
+				RefusingDevice dev;
+				OwnerGpuContext ctx(&dev, need);
+				VariantKey cropped = Vpv::Regions::EdgeMapStageKey(kStage, 64, 48, 0);
+				cropped.cropW = 16;
+				cropped.cropH = 16;
+				OwnerFillOutput out;
+				Assert::IsFalse(f.fill(StageRequest(&host, 7, f, cropped, &ctx), m, out), L"stage variant with crop declined");
+				Assert::AreEqual(std::string("edge_map: a stage variant has no crop axis (taps read the whole picture)"), out.declineReason, L"worded");
+				Assert::AreEqual(0, dev.asked, L"no texture asked for");
+			}
 			Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Gpu, Vpv::Regions::kEdgeMapUnit, f) == SkeletonMemo::Registration::Registered,
 				L"registered by its unit");
-			VariantKey cropped = Vpv::Regions::EdgeMapStageKey(kStage, 64, 48, 0);
-			cropped.cropW = 16;
-			cropped.cropH = 16;
-			Assert::IsTrue(m.Acquire(kEdgeMap, 7, AcquireForm::Gpu, cropped).cause == AcquireCause::VariantUndeclared, L"no crop axis");
 			SourcePlanes::Forget(&host);
 		}
 

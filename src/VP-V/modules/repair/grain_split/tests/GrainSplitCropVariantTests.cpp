@@ -75,21 +75,37 @@ namespace VideoProcessorTest
 			return raw;
 		}
 
-		// The raw bytes of a texture (blit to a host-readable copy of the same format).
-		std::vector<uint8_t> RawBytes(pl_gpu gpu, pl_tex tex)
+		// The raw bytes of a texture (blit when blit_src is set, else exact compute texelFetch->imageStore copy into a host-readable copy of the same format).
+		std::vector<uint8_t> RawBytes(pl_gpu gpu, pl_dispatch dispatch, pl_tex tex)
 		{
+			Assert::IsNotNull(tex, L"source texture");
 			pl_tex_params rp{};
 			rp.w = tex->params.w;
 			rp.h = tex->params.h;
 			rp.format = tex->params.format;
 			rp.host_readable = true;
-			rp.blit_dst = true;
+			if (tex->params.blit_src)
+				rp.blit_dst = true;
+			else
+				rp.storable = true;
 			pl_tex readable = pl_tex_create(gpu, &rp);
 			Assert::IsNotNull(readable, L"readable copy");
-			pl_tex_blit_params bp{};
-			bp.src = tex;
-			bp.dst = readable;
-			pl_tex_blit(gpu, &bp);
+			if (tex->params.blit_src)
+			{
+				pl_tex_blit_params bp{};
+				bp.src = tex;
+				bp.dst = readable;
+				pl_tex_blit(gpu, &bp);
+			}
+			else
+			{
+				const pl_shader_desc d[2] = { VpvGpu::Sampled("src", tex), VpvGpu::Storage("dst", readable) };
+				Assert::IsTrue(VpvGpu::Pass(dispatch, "crop variant readback", std::string(), R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
+    imageStore(dst, p, texelFetch(src, p, 0));
+)GLSL", d, 2, nullptr, 0, (rp.w + 15) / 16, (rp.h + 15) / 16, 0), L"compute readback copy");
+			}
 			std::vector<uint8_t> bytes(static_cast<size_t>(rp.w) * rp.h * tex->params.format->texel_size);
 			pl_tex_transfer_params d{};
 			d.tex = readable;
@@ -99,13 +115,14 @@ namespace VideoProcessorTest
 			return bytes;
 		}
 
-		bool SameProduct(pl_gpu gpu, const G::Frame& a, const G::Frame& b)
+		bool SameProduct(pl_gpu gpu, pl_dispatch dispatch, const G::Frame& a, const G::Frame& b)
 		{
 			if (a.w != b.w || a.h != b.h || a.storage != b.storage)
 				return false;
-			if (RawBytes(gpu, a.split) != RawBytes(gpu, b.split) || RawBytes(gpu, a.blocks) != RawBytes(gpu, b.blocks))
+			if (RawBytes(gpu, dispatch, a.split) != RawBytes(gpu, dispatch, b.split) ||
+				RawBytes(gpu, dispatch, a.blocks) != RawBytes(gpu, dispatch, b.blocks))
 				return false;
-			return !G::Compact(&a) || RawBytes(gpu, a.splitB) == RawBytes(gpu, b.splitB);
+			return !G::Compact(&a) || RawBytes(gpu, dispatch, a.splitB) == RawBytes(gpu, dispatch, b.splitB);
 		}
 
 		bool SameRect(const G::ActiveRect& a, const G::ActiveRect& b)
@@ -309,13 +326,13 @@ namespace VideoProcessorTest
 			G::Splitter lane, croppedRef;
 			Assert::IsTrue(rig.Private(lane, G::ActiveRect{}), ExtendedRangeGpuProbe::ToWide(lane.LastError()).c_str());
 			Assert::IsTrue(rig.Private(croppedRef, LetterboxRect()), ExtendedRangeGpuProbe::ToWide(croppedRef.LastError()).c_str());
-			Assert::IsFalse(SameProduct(rig.gpu, lane.Out(), croppedRef.Out()), L"control: the clamp changes the split on this frame");
+			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, lane.Out(), croppedRef.Out()), L"control: the clamp changes the split on this frame");
 
 			const G::Frame* plain = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10));
 			Assert::IsNotNull(plain, L"the owner serves the uncropped key");
 			Assert::IsTrue(G::IsFull(plain->active, kCw, kCh), L"uncropped key: stamped full");
-			Assert::IsTrue(SameProduct(rig.gpu, *plain, lane.Out()), L"uncropped key: bit-identical to the uncropped (lane) split");
-			Assert::IsFalse(SameProduct(rig.gpu, *plain, croppedRef.Out()), L"uncropped key: not clamped from P13's facts");
+			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *plain, lane.Out()), L"uncropped key: bit-identical to the uncropped (lane) split");
+			Assert::IsFalse(SameProduct(rig.gpu, rig.dispatch, *plain, croppedRef.Out()), L"uncropped key: not clamped from P13's facts");
 			Assert::AreEqual(uint64_t(1), rig.owner.Computes());
 			const G::Frame* plainAgain = rig.Acquire(G::VariantFor(kCw, kCh, 1.0, 10, G::ActiveRect{ 0, 0, kCw, kCh }));
 			Assert::IsTrue(plainAgain == plain, L"a full rect is the same spot (no second compute)");
@@ -325,7 +342,7 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(crop, L"the owner serves the crop key");
 			Assert::IsTrue(crop != plain, L"the crop key is a different spot");
 			Assert::IsTrue(SameRect(crop->active, LetterboxRect()), L"its Frame rect equals the key rect");
-			Assert::IsTrue(SameProduct(rig.gpu, *crop, croppedRef.Out()), L"crop key: the split clamped to the key rect");
+			Assert::IsTrue(SameProduct(rig.gpu, rig.dispatch, *crop, croppedRef.Out()), L"crop key: the split clamped to the key rect");
 			// P-REPAIR B2: the crop Frame's blocks are the rect grid anchored at the rect origin; the split stays plane-sized.
 			{
 				const G::ActiveRect r = LetterboxRect();
@@ -385,7 +402,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(VpvTestSupport::PauseReason(deband).empty(),
 				ExtendedRangeGpuProbe::ToWide("served by the P10 + P11 crop variants: " + VpvTestSupport::PauseReason(deband)).c_str());
 
-			const std::vector<uint8_t> outBytes = RawBytes(rig.gpu, out.planes[0].texture);
+			const std::vector<uint8_t> outBytes = RawBytes(rig.gpu, rig.dispatch, out.planes[0].texture);
 			Assert::AreEqual(static_cast<size_t>(kCw) * kCh * 2, outBytes.size(), L"r16 output");
 			const uint16_t* outRaw = reinterpret_cast<const uint16_t*>(outBytes.data());
 			int barChanged = 0, activeChanged = 0, btbKept = 0, barPixels = 0;

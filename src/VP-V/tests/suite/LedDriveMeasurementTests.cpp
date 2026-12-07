@@ -293,7 +293,7 @@ namespace VideoProcessorTest
 				Assert::IsFalse(module.CurrentGain().active, L"script_smoothing off: VP's picture untouched");
 				Assert::AreEqual(1.0, module.CurrentGain().gain, 1e-12);
 			}
-			Assert::AreEqual(255, projector->light, L"Stopping restores full light");
+			Assert::AreEqual(120, projector->light, L"Stopping restores pre-VP light (SCO-D-6)");
 			Assert::AreEqual(50, projector->contrast, L"and the contrast to 50");
 		}
 

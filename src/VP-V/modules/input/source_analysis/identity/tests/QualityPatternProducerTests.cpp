@@ -171,12 +171,13 @@ namespace Tests
 		std::map<uint64_t, Record> RunSaw(Rig& rig, uint64_t first, size_t jobs, uint64_t period)
 		{
 			const uint64_t lead = rig.node.lead;
-			for (uint64_t s = first; s < first + jobs + lead; ++s)
+			for (uint64_t s = first; s < first + lead; ++s)
 				rig.PublishSaw(s, first, period);
 			rig.SceneP4(first - 1, first + jobs + lead, true);
 			std::map<uint64_t, Record> out;
 			for (uint64_t s = first; s < first + jobs; ++s)
 			{
+				rig.PublishSaw(s + lead, first, period);
 				Record r;
 				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done, L"all evidence present: one chunk");
 				Assert::AreEqual(s, r.seq, L"the job writes its own frame's record");
@@ -370,13 +371,21 @@ namespace Tests
 			static const int hostTag = 0;
 			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
 			const uint64_t first = 10, period = 4, copy = 15;
-			for (uint64_t s = first; s < first + 12; ++s)
-				rig.PublishSaw(s, first, period);
-			rig.Publish(copy, 2.0, HashOf(copy - 1));   // frame 15 repeats frame 14 (3:2 style repeat)
+			auto publishFrame = [&](uint64_t s) {
+				if (s == copy)
+					rig.Publish(copy, 2.0, HashOf(copy - 1));   // frame 15 repeats frame 14 (3:2 style repeat)
+				else
+					rig.PublishSaw(s, first, period);
+			};
+			publishFrame(first);
+			publishFrame(first + 1);
 			rig.SceneP4(first - 1, first + 12, true);
 			std::map<uint64_t, Record> recs;
 			for (uint64_t s = first; s < first + 10; ++s)
+			{
+				publishFrame(s + 2);
 				Assert::IsTrue(rig.Run(s, s == first, recs[s]) == VpSkeleton::ChunkResult::Done);
+			}
 			Assert::AreEqual(uint8_t(FrameRole::ExactCopy), recs[copy].role);
 			Assert::IsTrue((recs[copy].exactCopyFlags & QualityPattern::kCopyOfPrev1) != 0);
 			// Negative controls: the frame it copies and the next unique frame are not copies.
@@ -394,14 +403,17 @@ namespace Tests
 			{
 				static const int hostTag = 0;
 				Rig rig(&hostTag, VpSkeleton::kQualityPattern);
-				for (uint64_t s = first; s < first + 14; ++s)
-					rig.PublishSaw(s, first, period);
+				rig.PublishSaw(first, first, period);
+				rig.PublishSaw(first + 1, first, period);
 				rig.SceneP4(first - 1, first + 14, true);
 				if (pass == 0)
 					rig.SceneP4(cut, first + 14, false);   // the scene changes at frame 17
 				std::map<uint64_t, Record>& recs = pass == 0 ? withCut : without;
 				for (uint64_t s = first; s < first + 12; ++s)
+				{
+					rig.PublishSaw(s + 2, first, period);
 					Assert::IsTrue(rig.Run(s, s == first, recs[s]) == VpSkeleton::ChunkResult::Done);
+				}
 				Assert::AreEqual(uint64_t(pass == 0 ? 1u : 0u), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::CutReset));
 				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load());
 			}
@@ -419,23 +431,34 @@ namespace Tests
 			static const int hostTag = 0;
 			Rig rig(&hostTag, VpSkeleton::kQualityPattern);
 			const uint64_t first = 10;
-			for (uint64_t s = first; s < first + 40; ++s)
-				rig.PublishSaw(s, first, 4);
+			uint64_t nextPub = first;
+			auto publishThrough = [&](uint64_t upto) {
+				for (; nextPub <= upto; ++nextPub)
+					rig.PublishSaw(nextPub, first, 4);
+			};
 			rig.SceneP4(first - 1, first + 40, true);
 			Record r;
 			for (uint64_t s = first; s < first + 6; ++s)
+			{
+				publishThrough(s + 2);
 				Assert::IsTrue(rig.Run(s, s == first, r) == VpSkeleton::ChunkResult::Done);
+			}
 			// Negative control: a continuous run is one chain start.
 			Assert::AreEqual(uint64_t(1), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(1), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
 			// The lane says the predecessor is missing (chainReduced) at frame 16.
+			publishThrough(first + 6 + 2);
 			Assert::IsTrue(rig.Run(first + 6, true, r) == VpSkeleton::ChunkResult::Done);
 			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(2), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));
 			for (uint64_t s = first + 7; s < first + 10; ++s)
+			{
+				publishThrough(s + 2);
 				Assert::IsTrue(rig.Run(s, false, r) == VpSkeleton::ChunkResult::Done);
+			}
 			Assert::AreEqual(uint64_t(2), rig.producer.Counters().chainStarts.load(), L"continuous again");
 			// A gap (frames 20 .. 24 never ran) without the flag is a resync too.
+			publishThrough(first + 15 + 2);
 			Assert::IsTrue(rig.Run(first + 15, false, r) == VpSkeleton::ChunkResult::Done);
 			Assert::AreEqual(uint64_t(3), rig.producer.Counters().chainStarts.load());
 			Assert::AreEqual(uint64_t(3), rig.producer.Detector().AbstainCount(QualityPattern::AbstainReason::ResyncReset));

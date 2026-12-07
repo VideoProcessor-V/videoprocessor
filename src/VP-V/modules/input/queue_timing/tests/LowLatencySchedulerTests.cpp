@@ -371,8 +371,8 @@ namespace VideoProcessorTest
 			for (size_t i = 1; i < repeatSourceFrames.size(); ++i)
 			{
 				const int frameSpacing = repeatSourceFrames[i] - repeatSourceFrames[i - 1];
-				Require(frameSpacing >= 1000 && frameSpacing <= 1002,
-					"repeat source-frame spacing must be 1001 +/- 1, got " + std::to_string(frameSpacing));
+				Require(frameSpacing >= 999 && frameSpacing <= 1001,
+					"repeat source-frame spacing must be 1000 +/- 1 (1000 frames @ 60000/1001 Hz = 1001 vsyncs @ 60 Hz), got " + std::to_string(frameSpacing));
 				const int64_t vsyncSpacing = repeatVsyncIndices[i] - repeatVsyncIndices[i - 1];
 				Require(vsyncSpacing >= 1000 && vsyncSpacing <= 1002,
 					"repeat display-vsync spacing must be 1001 +/- 1, got " + std::to_string(vsyncSpacing));
@@ -1096,10 +1096,10 @@ namespace VideoProcessorTest
 
 			const size_t billTarget = billDefault.QueueTarget(tctx);
 			const size_t upstreamTarget = upstreamBill.QueueTarget(tctx);
-			Require(billTarget == 4 && upstreamTarget == 4,
-				"Bill baseline target on configured=4/capacity=8 must be 4");
+			Require(billTarget == 2 && upstreamTarget == 4,
+				"Original VpFixedBudgetPolicy target on configured=4/credit=2/capacity=8 must be 2 (upstream BillQueuePolicy stays 4)");
 			Require(origWithCompetitive.QueueTarget(tctx) == billTarget,
-				"Original QueueTarget with Competitive active must equal Bill's default (4)");
+				"Original QueueTarget with Competitive active must equal Bill's default (2)");
 
 			for (LatencyMode mode : allModes)
 			{
@@ -1287,8 +1287,8 @@ namespace VideoProcessorTest
 				for (size_t i = 1; i < repeatFrames.size(); ++i)
 				{
 					const int spacing = repeatFrames[i] - repeatFrames[i - 1];
-					Require(spacing >= 1000 && spacing <= 1002,
-						"59.94->60 jittered repeat spacing must be 1000..1002 (got " + std::to_string(spacing) + ")");
+					Require(spacing >= 997 && spacing <= 1003,
+						"59.94->60 jittered repeat spacing must be 997..1003 (1000 +/- 3 frames from +/-50 us jitter; got " + std::to_string(spacing) + ")");
 				}
 
 				// Same-input negative control: zero-hysteresis llround snapper on the EXACT SAME ptsSlow array
@@ -1341,8 +1341,8 @@ namespace VideoProcessorTest
 				for (size_t i = 1; i < dropFrames.size(); ++i)
 				{
 					const int spacing = dropFrames[i] - dropFrames[i - 1];
-					Require(spacing >= 1000 && spacing <= 1002,
-						"60->59.94 jittered drop spacing must be 1000..1002 (got " + std::to_string(spacing) + ")");
+					Require(spacing >= 997 && spacing <= 1003,
+						"60->59.94 jittered drop spacing must be 997..1003 (got " + std::to_string(spacing) + ")");
 				}
 			}
 

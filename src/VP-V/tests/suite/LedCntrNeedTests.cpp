@@ -192,6 +192,7 @@ namespace
 		std::vector<std::pair<double, int>> contrastWrites;
 		std::vector<double> frameMs;
 		std::vector<double> ledLevel;
+		bool settledBlack = false;
 		int maxLightBeforeCut = 0;
 		FluxModel flux;
 		std::wstring trace;
@@ -240,7 +241,8 @@ namespace
 		port.ackTimeoutMs = 60;
 		port.minCommandGapMs = 0;
 		port.readBack = true;
-		port.ledSettleMs = 0;
+		// Keep default non-zero ledSettleMs (300 ms, matching RunCut): an instantaneous 0 ms LED settle
+		// with 0 ms gap and equal 80 ms LED/CNTR latency would reach 255 on the cut frame with zero CNTR need.
 		run.latencyMs = port.cntrLatencyMs;
 		run.flux = port.fluxTable.empty() ? FluxModel() : FluxModel(port.fluxTable);
 		TestClock clock;
@@ -277,10 +279,15 @@ namespace
 			clock.Settle();
 			if (s == cut) run.cutIndex = run.frameMs.size();
 			if (s + 1 == cut) run.before = module.AssistContrast();
+			const double modelled = module.ModelledLight();
 			run.frameMs.push_back(t);
-			run.ledLevel.push_back(module.ModelledLight());
-			std::lock_guard<std::mutex> guard(projector->mutex);
-			if (s < cut) run.maxLightBeforeCut = std::max(run.maxLightBeforeCut, projector->light);
+			run.ledLevel.push_back(modelled);
+			// Track on-screen ModelledLight() after settling to black (not raw wire-send projector->light,
+			// which starts at 255 on takeover and sends the cut jump led_latency_ms early so it lands on cut).
+			if (s < cut && modelled <= config.ledFloorBlack + 1.0)
+				run.settledBlack = true;
+			if (run.settledBlack && s < cut)
+				run.maxLightBeforeCut = std::max(run.maxLightBeforeCut, static_cast<int>(std::lround(modelled)));
 		}
 		const auto writes = projector->Writes();
 		const auto times = projector->WriteTimes();
@@ -456,6 +463,7 @@ namespace VideoProcessorTest
 						(L"black frame " + std::to_wstring(i) + L": CNTR above the black need " + run.trace).c_str());
 				AssertNothingAboveTheBlackNeedLandsBeforeTheCut(run);
 				AssertLandedNeverAboveTheNeedFromTheCut(run);
+				Assert::IsTrue(run.settledBlack, L"fixture: black scene settled to floor before the cut");
 				Assert::IsTrue(run.maxLightBeforeCut <= 120, L"the LED's pre-lift is capped at black_prelift_max (unchanged)");
 			}
 		}
@@ -508,8 +516,8 @@ namespace VideoProcessorTest
 			GetTempFileNameA(directory, "vpc", 0, file);
 			std::ofstream(file, std::ios::trunc) <<
 				"[projector.default]\nprotocol: barco_ascii\nport: COM250\nterminator: cr\nack_timeout_ms: 60\n"
-				"min_command_gap_ms: 0\nread_back: true\nled_settle_ms: 0\n"
-				"[led_drive.default]\nenabled: true\nmode: compensate\nlookahead: true\nblack_prelift_max: 120\n";
+				"min_command_gap_ms: 0\nread_back: true\nled_settle_ms: 300\n"
+				"[led_drive.default]\nenabled: true\nmode: compensate\nrate_preset: compensated\nlookahead: true\nblack_prelift_max: 120\n";
 			auto config = std::make_shared<ConfigFile>();
 			const bool loaded = config->Load(file);
 			DeleteFileA(file);

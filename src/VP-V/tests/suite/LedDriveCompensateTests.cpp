@@ -660,7 +660,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(WaitFor([&] { return projector->light < 255; }), L"compensate dimmed the LED");
 				Assert::IsFalse(module.Reconfigure(port, picture), L"picture_only needs a new module (no port)");
 			}
-			Assert::AreEqual(255, projector->light, L"the compensate module's exit restored full light");
+			Assert::AreEqual(120, projector->light, L"the compensate module's exit restored pre-VP light (SCO-D-6)");
 			const int opens = projector->opens;
 			const size_t writes = projector->Writes().size();
 			{
@@ -791,7 +791,7 @@ namespace VideoProcessorTest
 					Assert::IsFalse(write.rfind(":CNTR", 0) == 0 && write != ":CNTR?\r",
 						L"compensate never touches the projector's contrast");
 			}
-			Assert::AreEqual(255, projector->light);
+			Assert::AreEqual(120, projector->light, L"exit restores pre-VP light (SCO-D-6)");
 		}
 
 		// 7c-1 rate law (control policy 3.2): rate = clamp(k x distance,
@@ -1073,7 +1073,7 @@ namespace VideoProcessorTest
 				Assert::IsTrue(sends > 0 && sends == changes, L"CNTR only on integer changes, never repeated");
 				Assert::IsTrue(module.ProjectorStatus().contrastSends >= sends);
 			}
-			Assert::AreEqual(255, projector->light);
+			Assert::AreEqual(120, projector->light, L"exit restores pre-VP light (SCO-D-6)");
 			Assert::AreEqual(50, projector->contrast, L"the exit puts CNTR back to 50");
 		}
 

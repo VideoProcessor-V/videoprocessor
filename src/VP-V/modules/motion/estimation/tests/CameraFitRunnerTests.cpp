@@ -83,7 +83,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(e.record->valid && e.record->reason == CameraModel::Reason::Ok);
 			// The POD in the slot bytes decodes to the same record.
 			CameraModel::CameraMotion d;
-			Assert::IsTrue(CameraLink::DecodeRecordPod(rig.bytes->Ring(set->SlotOf(1)), CameraLink::kRecordPodMaxBytes, d));
+			Assert::IsTrue(CameraLink::DecodeRecordPod(rig.bytes->Ring(set->SlotOf(1)), rig.bytes->Bytes(), d));
 			Assert::AreEqual(e.record->confidence, d.confidence);
 			Assert::AreEqual(e.record->params.h[2], d.params.h[2]);
 			Assert::AreEqual(e.record->seq, d.seq);
