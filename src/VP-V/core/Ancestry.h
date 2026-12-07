@@ -124,12 +124,12 @@ struct TableEntry {
 // (cgen++) of an ancestor cascades to every descendant in one pass. verdicts gets one per slot.
 // A slot whose referenced ancestor appears LATER in `slots` is an OrderViolation (and invalid).
 // A slot with no table entry is counted in *missingSlots (when given); it cannot be marked.
-inline void ValidateInOrder(const std::vector<SlotEntry>& slots, const VpIndicator::Stamp& stampN,
+inline void ValidateInOrder(const std::vector<SlotEntry>& slotEntries, const VpIndicator::Stamp& stampN,
                             std::vector<TableEntry>& table, std::vector<Verdict>& verdicts,
                             size_t* missingSlots = nullptr)
 {
     verdicts.clear();
-    verdicts.reserve(slots.size());
+    verdicts.reserve(slotEntries.size());
     if (missingSlots)
         *missingSlots = 0;
     auto find = [&table](uint16_t product, uint16_t slot) -> TableEntry* {
@@ -138,8 +138,8 @@ inline void ValidateInOrder(const std::vector<SlotEntry>& slots, const VpIndicat
                 return &t;
         return nullptr;
     };
-    for (size_t i = 0; i < slots.size(); ++i) {
-        const SlotEntry& s = slots[i];
+    for (size_t i = 0; i < slotEntries.size(); ++i) {
+        const SlotEntry& s = slotEntries[i];
         Verdict v = Validate(s.header, stampN, [&find](uint16_t product, uint16_t slot) {
             const TableEntry* t = find(product, slot);
             return t ? t->view : SlotView();
@@ -148,9 +148,9 @@ inline void ValidateInOrder(const std::vector<SlotEntry>& slots, const VpIndicat
             const size_t n = s.header.ancestorCount < kMaxAncestors ? size_t(s.header.ancestorCount) : kMaxAncestors;
             bool later = false;
             for (size_t a = 0; a < n && !later; ++a)
-                for (size_t j = i; j < slots.size(); ++j)
-                    if (slots[j].productId == s.header.ancestors[a].productId
-                        && slots[j].slotIndex == s.header.ancestors[a].slotIndex) {
+                for (size_t j = i; j < slotEntries.size(); ++j)
+                    if (slotEntries[j].productId == s.header.ancestors[a].productId
+                        && slotEntries[j].slotIndex == s.header.ancestors[a].slotIndex) {
                         later = true;
                         break;
                     }

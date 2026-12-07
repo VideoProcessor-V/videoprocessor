@@ -858,7 +858,7 @@ namespace FastObjects
 			job.stageA = stageA;
 			job.stageAOk = stageAOk;
 			job.lagFrames = (newestSubmittedFrame_ > sub->frameIndex)
-				? static_cast<uint32_t>((std::min)<uint64_t>(newestSubmittedFrame_ - sub->frameIndex, 0xFFFFFFFFull))
+				? static_cast<uint32_t>((std::min)(static_cast<uint64_t>(newestSubmittedFrame_ - sub->frameIndex), uint64_t(0xFFFFFFFFull)))
 				: 0u;
 			job.dispatchedTileCount = rb.dispatchedTileCount;
 			job.activeTileCap = rb.activeTileCap;

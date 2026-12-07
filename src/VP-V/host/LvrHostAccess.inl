@@ -495,8 +495,8 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 		dev->GetImmediateContext(&ctx);
 	f.device = dev;
 	f.context = ctx;
-	f.plLog = log;
-	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->gpu : nullptr;
+	f.plLog = const_cast<void*>(static_cast<const void*>(log));
+	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? const_cast<void*>(static_cast<const void*>(d3d11->gpu)) : nullptr;
 	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
 
 	fastObjectsHost.OnFrame(f);
