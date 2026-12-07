@@ -448,13 +448,22 @@ namespace VideoProcessorTest
 			Assert::AreEqual(idleBtb, code(signal(40.0)), L"Below black moved under the boost alone");
 
 			// Delta 4: light constant through LED 255 -> 100 (linear flux, 2.55x).
+			// Render on a true 10-bit limited target (colorDepth = 10) so 8-bit 2.08% step quantization does not
+			// overwhelm the 1.0 +- 0.01 linear-light tolerance.
+			limited.bits.color_depth = 10;
+			limited.bits.bit_shift = 0;
+			repair.SetTarget(limited);
+			auto code10 = [&fixture, &hooks](double value)
+			{
+				return fixture.RenderTenBitSequence(hooks, PL_COLOR_LEVELS_LIMITED, static_cast<float>(value), 1, nullptr, 10)[0];
+			};
 			const double grey = (126.0 - 16.0) / 219.0;   // 8-bit 126 as the signal
 			for (const double b : { boost, 1.0 })
 			{
 				set(1.0, b);
-				const double reference = std::pow(signal(code(grey)), 2.41);           // LED 255
+				const double reference = std::pow(signal(code10(grey)), 2.41);           // LED 255
 				set(255.0 / 100.0, b);
-				const double compensated = std::pow(signal(code(grey)), 2.41) * 100.0 / 255.0;   // LED 100
+				const double compensated = std::pow(signal(code10(grey)), 2.41) * 100.0 / 255.0;   // LED 100
 				Assert::AreEqual(1.0, compensated / reference, 0.01,
 					(L"Light at LED 100 vs 255, boost " + std::to_wstring(b)).c_str());
 			}
@@ -2946,6 +2955,7 @@ namespace VideoProcessorTest
 			cfg.rateGainUp = 0.0;
 			cfg.rateGainDown = 0.0;
 			cfg.deadband = 0.0;
+			cfg.maxCutDip = 0.0;
 			cfg.cutJump = true;
 			Assert::IsFalse(cfg.cameraUseDrive, L"B8 M-2: cameraUseDrive must default OFF");
 			cfg.cameraUseDrive = true;
@@ -2971,8 +2981,10 @@ namespace VideoProcessorTest
 				return s;
 			};
 
-			naiveCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
-			dampedCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+			const LedDrive::ControllerOutput prePanNaive = naiveCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+			const LedDrive::ControllerOutput prePanDamped = dampedCtrl.Tick(makeFrame(20.0, 40.0, false, 0.0f), 40.0, nullptr, true, true);
+			Assert::AreEqual(prePanNaive.light, prePanDamped.light, L"post-warmup baseline must match between naive and damped controllers");
+			const int prePanLight = prePanDamped.light;
 
 			// S05 N13 (SW-DRIVE): the bars below are derived from the P7 damping law, not chosen. The law
 			// (CompensateController::Tick, LedController.cpp, "P7 camera pan-energy damping"): above
@@ -2995,14 +3007,14 @@ namespace VideoProcessorTest
 			const double undampedSlew = kPanTicks * cfg.rateUp * kTickMs / 1000.0;
 			// Undamped, the ramp runs at the full rate (never slower) until its target: at least floor(25.6) = 25
 			// levels, or the whole way when the target is nearer. The negative control: the pan pumps the LED.
-			const int naiveFloor = (std::min)(static_cast<int>(std::floor(undampedSlew)), outNaive.lightTarget - 64);
-			Assert::IsTrue(outNaive.light - 64 >= naiveFloor,
-				(L"Negative control: panValid=false ramps at the full rate; excursion " + std::to_wstring(outNaive.light - 64) +
+			const int naiveFloor = (std::min)(static_cast<int>(std::floor(undampedSlew)), outNaive.lightTarget - prePanLight);
+			Assert::IsTrue(outNaive.light - prePanLight >= naiveFloor,
+				(L"Negative control: panValid=false ramps at the full rate; excursion " + std::to_wstring(outNaive.light - prePanLight) +
 					L" < " + std::to_wstring(naiveFloor)).c_str());
 			// Damped: at most the damped slew, rounded up (the command is the ramp level rounded): ceil(0.29) = 1 level.
 			const int dampedCeiling = static_cast<int>(std::ceil(undampedSlew * damping));
-			Assert::IsTrue(outDamped.light - 64 <= dampedCeiling,
-				(L"P7 pan damping: excursion " + std::to_wstring(outDamped.light - 64) + L" above the law's " +
+			Assert::IsTrue(outDamped.light - prePanLight <= dampedCeiling,
+				(L"P7 pan damping: excursion " + std::to_wstring(outDamped.light - prePanLight) + L" above the law's " +
 					std::to_wstring(dampedCeiling)).c_str());
 
 			auto renderMidtoneWithLed = [&](int ledLevel, const LedDrive::ControllerOutput& co, double sampleSignal) -> int
@@ -3036,10 +3048,10 @@ namespace VideoProcessorTest
 			// as the LED rises and the 10-bit render rounds monotonically, so an LED anywhere in 64 .. 64 + dampedCeiling
 			// moves the mid-tone by at most the render at 64 + dampedCeiling does (lawShift). The naive run must move
 			// it by more (the negative control: what the law allows the damped LED does not cover the undamped pan).
-			const int startCode = renderMidtoneWithLed(64, outDamped, 0.35);
+			const int startCode = renderMidtoneWithLed(prePanLight, outDamped, 0.35);
 			const int dampedCode = renderMidtoneWithLed(outDamped.light, outDamped, 0.35);
 			const int naiveCode = renderMidtoneWithLed(outNaive.light, outNaive, 0.35);
-			const int lawShift = std::abs(startCode - renderMidtoneWithLed(64 + dampedCeiling, outDamped, 0.35));
+			const int lawShift = std::abs(startCode - renderMidtoneWithLed(prePanLight + dampedCeiling, outDamped, 0.35));
 			Assert::IsTrue(std::abs(startCode - naiveCode) > lawShift,
 				(L"Negative control: un-damped pan shift " + std::to_wstring(std::abs(startCode - naiveCode)) +
 					L" codes must exceed the damped law's " + std::to_wstring(lawShift)).c_str());

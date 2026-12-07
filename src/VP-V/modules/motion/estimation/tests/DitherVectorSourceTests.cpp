@@ -414,10 +414,10 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(MotionCompensationOffForEachCauseVisibly)
 		{
-			// The engine fully off: the line shows it.
+			// The engine fully off (user switch / motion slots off): visible in Ctrl+I status, not an automatic fallback (Owner Q2).
 			DV::CompensationFacts f = ValidFrame();
 			f.engineOff = true;
-			ExpectOff(f, DV::CompensationWhy::EngineOff, "the motion engine is off", true);
+			ExpectOff(f, DV::CompensationWhy::EngineOff, "the motion engine is off", false);
 			// A resync / flush / seek / settings change: the epoch moved, the run starts over (First after an invalidation).
 			for (const MotionValidity::Cause cause : { MotionValidity::Cause::Resync, MotionValidity::Cause::QueueReset,
 				MotionValidity::Cause::Seek, MotionValidity::Cause::SettingsChange, MotionValidity::Cause::SourceFormatChange })

@@ -1869,6 +1869,15 @@ namespace TextureRestoreTestsNs
 			}
 			TexGuard ps2Tex0(gpu, uploadRgba(pS20)), ps2Tex1(gpu, uploadRgba(pS21)), ps4Tex(gpu, uploadRgba(pS4));
 			Assert::IsTrue(s2Tex0.tex && s4Tex0.tex && s2Tex1.tex && s4Tex1.tex && ps2Tex0.tex && ps2Tex1.tex && ps4Tex.tex);
+			struct P11BandsGuard
+			{
+				const void* s2 = nullptr;
+				explicit P11BandsGuard(const void* p) : s2(p) { if (s2) VpLaneProducts::RecordP11SlotBandsForTest(s2, true); }
+				~P11BandsGuard() { if (s2) VpLaneProducts::ForgetP11SlotBandsForTest(s2); }
+				P11BandsGuard(const P11BandsGuard&) = delete;
+				P11BandsGuard& operator=(const P11BandsGuard&) = delete;
+			};
+			P11BandsGuard bg0(s2Tex0.tex), bg1(s2Tex1.tex), pbg0(ps2Tex0.tex), pbg1(ps2Tex1.tex);
 
 			int hostTag = 0;
 			auto initMemo = [&](MemoGpuGuard& mg, pl_tex a2, pl_tex a4, pl_tex b2, pl_tex b4) {
@@ -2158,6 +2167,15 @@ namespace TextureRestoreTestsNs
 			tp.initial_data = p11S4.data();
 			TexGuard s4Tex(gpu, pl_tex_create(gpu, &tp));
 			Assert::IsTrue(sharpS2Tex.tex && sharpS4Tex.tex && s2Tex.tex && s4Tex.tex, L"P11 s2/s4 textures created");
+			struct P11BandsGuard
+			{
+				const void* s2 = nullptr;
+				explicit P11BandsGuard(const void* p) : s2(p) { if (s2) VpLaneProducts::RecordP11SlotBandsForTest(s2, true); }
+				~P11BandsGuard() { if (s2) VpLaneProducts::ForgetP11SlotBandsForTest(s2); }
+				P11BandsGuard(const P11BandsGuard&) = delete;
+				P11BandsGuard& operator=(const P11BandsGuard&) = delete;
+			};
+			P11BandsGuard sharpBands(sharpS2Tex.tex), coarseBands(s2Tex.tex);
 
 			struct MemoGpuGuard
 			{
@@ -2980,16 +2998,22 @@ namespace TextureRestoreTestsNs
 					return std::sqrt(s2 / static_cast<double>((std::max)(1, cnt)));
 				};
 				// Border strip [54, 64) sits 6..15 px inside active picture (inside 32 px 5x5 NMIN halo of B=16).
+				// Owner P-TD E4 bounds grain gain to <= 1 + kGrainGainBound (+10%), so restored fine-grain delta RMS
+				// on sigma10 = 1.2 * kCode8 = 4.8 codes is <= kGrainGainBound * sigma10 = 0.48 codes (~0.38..0.44 codes
+				// after D1 fine-band share vs < 0.10 codes on the collapsed uncropped control).
+				const double e4GrainDelta = TextureRestore::kGrainGainBound * (1.2 * kCode8);
+				const double e4RestoreBar = 0.625 * e4GrainDelta;      // 0.30 codes
+				const double e4CollapsedBar = 0.20 * e4GrainDelta;     // 0.096 codes (< 0.10)
 				const double cropBorderRms = deltaRms(cropOut, barY + 6, barY + 16);
 				const double uncropBorderRms = deltaRms(uncropOut, barY + 6, barY + 16);
 				const double uncropFarInteriorRms = deltaRms(uncropOut, 200, 300);
-				Assert::IsTrue(cropBorderRms > 1.0,
+				Assert::IsTrue(cropBorderRms > e4RestoreBar,
 					(L"HIGH-NEW-01: cropped active-picture grain must restore within 32 px of bar edge (N > 0), rms=" +
 						std::to_wstring(cropBorderRms)).c_str());
-				Assert::IsTrue(uncropBorderRms < 0.25 && uncropFarInteriorRms > 1.0,
-					(L"HIGH-NEW-01 negative control: uncropped LaneSlot P10 collapses border N->0 (<0.25) while far interior restores (>1.0), border=" +
+				Assert::IsTrue(uncropBorderRms < e4CollapsedBar && uncropFarInteriorRms > e4RestoreBar,
+					(L"HIGH-NEW-01 negative control: uncropped LaneSlot P10 collapses border N->0 (<0.10) while far interior restores (>0.30), border=" +
 						std::to_wstring(uncropBorderRms) + L" interior=" + std::to_wstring(uncropFarInteriorRms)).c_str());
-				Assert::IsTrue(cropBorderRms > uncropBorderRms + 1.0,
+				Assert::IsTrue(cropBorderRms > uncropBorderRms + (e4RestoreBar - e4CollapsedBar),
 					L"HIGH-NEW-01: cropped border grain restoration must strictly beat collapsed uncropped LaneSlot control");
 			}
 		}

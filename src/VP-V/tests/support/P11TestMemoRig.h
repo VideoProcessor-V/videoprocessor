@@ -8,6 +8,7 @@
 #include "CppUnitTest.h"
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/repair/grain_split/GrainNode.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
@@ -87,6 +88,7 @@ namespace VpvTestSupport
 			ownerDev.Release();
 			for (Slot& sl : slots)
 			{
+				if (sl.s2) VpLaneProducts::ForgetP11SlotBandsForTest(sl.s2);
 				if (gpu && sl.s2) pl_tex_destroy(gpu, &sl.s2);
 				if (gpu && sl.s4) pl_tex_destroy(gpu, &sl.s4);
 			}
@@ -131,6 +133,7 @@ namespace VpvTestSupport
 				s4Tex = pl_tex_create(gpu, &tp);
 			}
 			Assert::IsTrue(s2Tex != nullptr && (!withS4 || s4Tex != nullptr), L"P11MemoRig texture upload");
+			VpLaneProducts::RecordP11SlotBandsForTest(s2Tex, true);
 			slots.push_back(Slot{ seq, g.gw, g.gh, s2Tex, s4Tex });
 		}
 

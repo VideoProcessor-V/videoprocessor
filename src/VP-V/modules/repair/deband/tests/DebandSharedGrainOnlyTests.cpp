@@ -421,8 +421,8 @@ namespace VideoProcessorTest
 				static_cast<float>(toField[1] / (static_cast<double>(regionBlock) * p11->params.h)) };
 			const float p12Scale[2] = { static_cast<float>(toField[0] / (static_cast<double>(regionBlock) * p12->params.w)),
 				static_cast<float>(toField[1] / (static_cast<double>(regionBlock) * p12->params.h)) };
-			const float thrCodes10 = static_cast<float>(p.thresholdCodes * std::ldexp(1.0, 10 - p.colorDepth));
 			const float p10Cu = static_cast<float>(p10.codeUnit);
+			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			const double splitScale = LumaSplitScale(p.radiusScale, ht);
 			const float alongStep = static_cast<float>(GrainPreserve::kSplitAlongStep * splitScale);
 			const float cohEps = static_cast<float>(GrainPreserve::kSplitTensorEps);
@@ -443,8 +443,9 @@ namespace VideoProcessorTest
 			const pl_shader_var v[17] = { { pl_var_float("thr"), &thr, true }, { pl_var_float("radius"), &radius, true },
 				{ pl_var_int("write_w"), &writeW, true }, { pl_var_vec4("active_rect"), activeRect, true },
 				{ pl_var_vec2("p11_scale"), p11Scale, true }, { pl_var_vec2("p12_scale"), p12Scale, true },
-				{ pl_var_float("thr_codes10"), &thrCodes10, true }, { pl_var_float("p10_cu"), &p10Cu, true },
-				{ pl_var_float("along_step"), &alongStep, true }, { pl_var_float("coh_eps"), &cohEps, true },
+				{ pl_var_float("p10_cu"), &p10Cu, true },
+				{ pl_var_float("along_step"), &alongStep, true }, { pl_var_float("code_scale"), &codeScale, true },
+				{ pl_var_float("coh_eps"), &cohEps, true },
 				{ pl_var_float("rho_eps"), &rhoEps, true }, { pl_var_float("coh_lo"), &cohLo, true }, { pl_var_float("coh_hi"), &cohHi, true },
 				{ pl_var_float("rho_lo"), &rhoLo, true }, { pl_var_float("rho_hi"), &rhoHi, true },
 				{ pl_var_float("along_inv_neff"), &alongInvNeff, true }, { pl_var_float("foot_r"), &footR, true } };

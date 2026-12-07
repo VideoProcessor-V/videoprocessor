@@ -9,6 +9,7 @@
 #include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/modules/colour/VpvRenderParameters.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
@@ -2152,7 +2153,8 @@ namespace VideoProcessorTest
 				Assert::AreEqual(2, censusP010.MainSplitPasses(), L"control: the census sees the Y and CbCr main passes");
 				censusP010.Clear();
 				Assert::AreEqual(uint64_t(1), rig.grainOwner.Computes(), L"P10 luma computed once");
-				Assert::AreEqual(uint64_t(2), rig.grainOwner.ChromaComputes(), L"P10c computed once for Cb (comp 0) and once for Cr (comp 1)");
+				Assert::AreEqual(uint64_t(1), rig.grainOwner.ChromaPairComputes(), L"P10c fused CbCr pair computed once (P3-OPPORTUNITY-1c)");
+				Assert::AreEqual(uint64_t(0), rig.grainOwner.ChromaComputes(), L"zero separate per-channel P10c computes when fused CbCr runs");
 
 				// Download CbCr output and confirm grain preservation on BOTH Cb and Cr components.
 				pl_tex_params urp{};
@@ -2473,7 +2475,7 @@ namespace VideoProcessorTest
 					}
 				}
 				pl_tex_params fp{};
-				fp.w = W; fp.h = H; fp.format = pl_find_named_fmt(gpu, "r32f"); fp.sampleable = true; fp.initial_data = f32In.data();
+				fp.w = W; fp.h = H; fp.format = pl_find_named_fmt(gpu, "r32f"); fp.sampleable = true; fp.blit_src = true; fp.initial_data = f32In.data();
 				TexGuard fTex(gpu, pl_tex_create(gpu, &fp));
 				Assert::IsNotNull(fTex.tex);
 
@@ -2485,12 +2487,58 @@ namespace VideoProcessorTest
 				fFrame.color = pl_color_space_bt709;
 
 				// S5-H1: Register a Compact-storage kP10GrainSplit frame on memo and verify VpDebander rejects Compact
-				// storage on PL_FMT_FLOAT with "Compact storage cannot represent float BTB/WTW" and falls back cleanly:
+				// storage on PL_FMT_FLOAT with "Compact storage cannot represent float BTB/WTW" and falls back cleanly
+				// to shared kBandMemo + P11 (CF-D shared-products-only split preserving unclamped float BTB/WTW):
+				Vpv::Skeleton::OwnerGpuDevice compactDev(gpu);
 				VpSkeleton::SkeletonMemo compactMemo;
+				struct CompactMemoGuard
+				{
+					VpSkeleton::SkeletonMemo& m;
+					Vpv::Skeleton::OwnerGpuDevice& d;
+					~CompactMemoGuard() { m.ReleaseGpuSpots(); d.Release(); }
+				} compactGuard{ compactMemo, compactDev };
 				compactMemo.SetHost(&compactMemo);
 				compactMemo.SetRenderThread(std::this_thread::get_id());
 				compactMemo.SetGpuDispatcherPresent(true);
 				compactMemo.SetGpuBudget(true, uint64_t(1) << 28);
+				compactMemo.SetGpuDevice(&compactDev);
+
+				// Shared kP1HalfLuma (float32 2x2 box mean of f32In preserving BTB < 0 and WTW > 1) -> kBandMemo + P11.
+				const int fHW = (W + 1) / 2, fHH = (H + 1) / 2;
+				std::vector<float> f32Half(static_cast<size_t>(fHW) * fHH, 0.0f);
+				for (int qy = 0; qy < fHH; ++qy)
+					for (int qx = 0; qx < fHW; ++qx)
+					{
+						const int x0 = (std::min)(2 * qx, W - 1), x1 = (std::min)(2 * qx + 1, W - 1);
+						const int y0 = (std::min)(2 * qy, H - 1), y1 = (std::min)(2 * qy + 1, H - 1);
+						f32Half[static_cast<size_t>(qy) * fHW + qx] = 0.25f * (
+							f32In[static_cast<size_t>(y0) * W + x0] + f32In[static_cast<size_t>(y0) * W + x1] +
+							f32In[static_cast<size_t>(y1) * W + x0] + f32In[static_cast<size_t>(y1) * W + x1]);
+					}
+				pl_tex_params fhp{};
+				fhp.w = fHW; fhp.h = fHH; fhp.format = pl_find_named_fmt(gpu, "r32f"); fhp.sampleable = true; fhp.initial_data = f32Half.data();
+				TexGuard fHalfTex(gpu, pl_tex_create(gpu, &fhp));
+				TexGuard fP11Tex(gpu, VpvTestSupport::UploadZeroP11(gpu, W, H));
+				Assert::IsTrue(fHalfTex.tex && fP11Tex.tex);
+				{
+					VpSkeleton::OwnerFill halfFill;
+					halfFill.view = true;
+					halfFill.frameScoped = true;
+					pl_tex ht = fHalfTex.tex;
+					halfFill.fill = [ht, fHW, fHH](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+						out.gpu.resource = const_cast<void*>(static_cast<const void*>(ht));
+						out.gpu.view = out.gpu.resource;
+						out.gpu.width = static_cast<uint32_t>(fHW);
+						out.gpu.height = static_cast<uint32_t>(fHH);
+						return true;
+					};
+					Assert::IsTrue(compactMemo.RegisterOwnerFill(VpSkeleton::kP1HalfLuma, VpSkeleton::AcquireForm::Gpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP1HalfLuma), std::move(halfFill)) == Reg::Registered);
+					const uint64_t bmRes = Vpv::GrainBand::BandMemoReserveBytes(VpSkeleton::Dims{ static_cast<uint32_t>(W), static_cast<uint32_t>(H) });
+					Assert::IsTrue(compactMemo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
+						Vpv::GrainBand::kBandMemoUnit, Vpv::GrainBand::MakeBandMemoOwnerFill(bmRes)) == Reg::Registered);
+					VpvTestSupport::ServePlainP11(compactMemo, fP11Tex.tex);
+				}
 
 				pl_tex_params dummyTp{};
 				dummyTp.w = W; dummyTp.h = H; dummyTp.format = pl_find_named_fmt(gpu, "rg16f"); dummyTp.sampleable = true;
@@ -2805,6 +2853,35 @@ namespace VideoProcessorTest
 				Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Gpu,
 					VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kBandMemo), std::move(bandFill)) == Reg::Registered);
 
+				struct P11BandsGuard
+				{
+					const void* s2 = nullptr;
+					explicit P11BandsGuard(const void* p) : s2(p) { if (s2) VpLaneProducts::RecordP11SlotBandsForTest(s2, true); }
+					~P11BandsGuard() { if (s2) VpLaneProducts::ForgetP11SlotBandsForTest(s2); }
+					P11BandsGuard(const P11BandsGuard&) = delete;
+					P11BandsGuard& operator=(const P11BandsGuard&) = delete;
+				} s1BandsGuard(s1Tex);
+				const int regionB = RegionEvidence::BlockSizeFor(H);
+				const int cropGW = (W + regionB - 1) / regionB;
+				const int cropGH = ((H - 2 * barH) + regionB - 1) / regionB;
+				std::vector<float> cropS1Zeros(static_cast<size_t>(cropGW) * cropGH * 4u, 0.0f);
+				pl_tex_params cropS1Params{};
+				cropS1Params.w = cropGW;
+				cropS1Params.h = cropGH;
+				cropS1Params.format = pl_find_named_fmt(gpu, "rgba32f");
+				cropS1Params.sampleable = true;
+				cropS1Params.initial_data = cropS1Zeros.data();
+				TexGuard cropS1Tex(gpu, pl_tex_create(gpu, &cropS1Params));
+				Assert::IsNotNull(cropS1Tex.tex, L"synthetic cropped P11 re_s1 texture created");
+				Vpv::Regions::P11CropProduct cropP11Product{};
+				cropP11Product.block = regionB;
+				cropP11Product.gw = cropGW;
+				cropP11Product.gh = cropGH;
+				cropP11Product.terms[Vpv::Regions::kP11CropTensorTerm] = cropS1Tex.tex;
+				cropP11Product.bands = true;
+				cropP11Product.note = "synthetic cropped P11";
+				bool serveCroppedP11 = true;
+
 				VpSkeleton::OwnerFill p11Fill;
 				p11Fill.view = true;
 				p11Fill.frameScoped = true;
@@ -2815,13 +2892,23 @@ namespace VideoProcessorTest
 					| VpSkeleton::VariantKey::kAxisSigma | VpSkeleton::VariantKey::kAxisPrecision
 					| VpSkeleton::VariantKey::kAxisStage | VpSkeleton::VariantKey::kAxisCrop
 					| VpSkeleton::VariantKey::kAxisParam0 | VpSkeleton::VariantKey::kAxisParam1;
-				p11Fill.fill = [s1Tex, s1W, s1H, &p11CropAsks, &p11CropKey](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+				p11Fill.fill = [s1Tex, s1W, s1H, &p11CropAsks, &p11CropKey, &serveCroppedP11, &cropP11Product](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
 					VpSkeleton::OwnerFillOutput& out) {
 					if (req.variant.HasCrop())
 					{
 						++p11CropAsks;
 						p11CropKey = req.variant;
-						return false;   // uncropped data only: decline the crop variant
+						if (!serveCroppedP11)
+							return false;   // declined-P11 sub-check: prove kBandMemo is skipped when cropped P11 declines
+						cropP11Product.rect.x0 = static_cast<int>(req.variant.cropX);
+						cropP11Product.rect.y0 = static_cast<int>(req.variant.cropY);
+						cropP11Product.rect.x1 = static_cast<int>(req.variant.cropX + req.variant.cropW);
+						cropP11Product.rect.y1 = static_cast<int>(req.variant.cropY + req.variant.cropH);
+						out.gpu.resource = &cropP11Product;
+						out.gpu.view = &cropP11Product;
+						out.gpu.width = static_cast<uint32_t>(cropP11Product.gw);
+						out.gpu.height = static_cast<uint32_t>(cropP11Product.gh);
+						return true;
 					}
 					out.gpu.resource = const_cast<void*>(static_cast<const void*>(s1Tex));
 					out.gpu.view = const_cast<void*>(static_cast<const void*>(s1Tex));
@@ -2841,13 +2928,11 @@ namespace VideoProcessorTest
 				p.grainSplit = true;
 				p.memo = &memo;
 
-				// (a) Cropped active picture {0, 24, 320, 156}: never uses the uncropped P11 / kBandMemo, declines visibly,
+				// (a) Cropped active picture {0, 24, 320, 156}: with cropped P11 served, the reader asks for the kBandMemo
+				//     CROP variant (never using uncropped kBandMemo), declines visibly when kBandMemo lacks the crop variant,
 				//     preserves bar rows == 64, and keeps active border row y = 24 free of black-bar pull-down!
-				//     P6-TR-TESTS (OD-24 = E3b): the superseded pins were the exact "uncropped ... skipped" reason texts; the
-				//     reader now asks for the crop variants first, so the reasons must be visible (non-empty), and the asks are
-				//     observed at the fills. P11's key rect is in its product plane's own pixels (luma W x H per prepair-e3b-api):
-				//     {x 0, y barH, w W, h H - 2 barH}, the same rect as croppedFrame.crop.
-				//     RED at c9a7edae8 (0 crop asks: the reader skips before acquiring). GREEN when the P-REPAIR E3b blue slice lands.
+				//     P6-TR-TESTS (OD-24 = E3b): P11's key rect is in its product plane's own pixels (luma W x H per
+				//     prepair-e3b-api): {x 0, y barH, w W, h H - 2 barH}, the same rect as croppedFrame.crop.
 				pl_frame croppedFrame = baseFrame;
 				croppedFrame.crop = { 0.0f, static_cast<float>(barH), static_cast<float>(W), static_cast<float>(H - barH) };
 				p.sequence = 601u;
@@ -2856,7 +2941,6 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0ull, mod.BandMemoHits(), L"S5-H1: cropped frame must NOT acquire uncropped kBandMemo");
 				Assert::AreEqual(1ull, mod.BandMemoFallbacks());
 				Assert::IsFalse(mod.LastBandMemoFallback().empty(), L"S5-H1 + E3b: the kBandMemo decline on a cropped frame is visible");
-				Assert::IsFalse(mod.LastGrainGuardFallback().empty(), L"S5-H1 + E3b: the P11 decline on a cropped frame is visible");
 				Assert::IsTrue(bandCropAsks >= 1, L"E3b: the cropped frame asks for the kBandMemo CROP variant (not a plain skip)");
 				Assert::IsTrue(p11CropAsks >= 1, L"E3b: the cropped frame asks for the P11 CROP variant (not a plain skip)");
 				Assert::IsTrue(p11CropKey.cropX == 0u && p11CropKey.cropY == static_cast<uint32_t>(barH)
@@ -2916,6 +3000,23 @@ namespace VideoProcessorTest
 					L"S5-H1 + S03 N18: cropped frame even at threshold=900 must keep the border rows >= 878 in every column");
 				Assert::AreEqual(0.0, barDeviation(croppedWideCodes), 1e-3,
 					L"S5-H1 + S03 N18: every bar pixel outside the crop must remain untouched at code 64");
+
+				// (c) Separate declined-P11 sub-check: when cropped P11 declines, VpDebander records the visible P11 decline
+				//     and skips kBandMemo (bandCropAsks does not increment).
+				{
+					serveCroppedP11 = false;
+					const int bandAsksBefore = bandCropAsks;
+					const int p11AsksBefore = p11CropAsks;
+					VpDebander::Params pDeclinedP11 = p;
+					pDeclinedP11.sequence = 604u;
+					pl_frame outDeclinedP11{};
+					Assert::IsTrue(mod.Apply(gpu, dispatch, croppedFrame, pDeclinedP11, outDeclinedP11));
+					Assert::IsTrue(p11CropAsks > p11AsksBefore, L"declined-P11 sub-check: asks for cropped P11");
+					Assert::AreEqual(bandAsksBefore, bandCropAsks, L"declined-P11 sub-check: skips kBandMemo when cropped P11 declines");
+					Assert::IsFalse(mod.LastGrainGuardFallback().empty(), L"declined-P11 sub-check: P11 decline is visible");
+					memo.OnSeal(604u);
+					serveCroppedP11 = true;
+				}
 
 				mod.Release(gpu);
 			}

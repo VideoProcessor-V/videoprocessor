@@ -1023,19 +1023,27 @@ namespace VideoProcessorTest
 				}
 				MotionAhead::FlowPtr flow12 = waitPair(producer, 1, 2);
 				Assert::IsTrue(flow12 != nullptr, L"pair (1,2) must be present alongside (2,3)");
-				Assert::IsTrue(flow23->halfW > 0 && flow23->halfH > 0, L"flow carries positive engine dimensions");
-				const size_t expectedBytes = static_cast<size_t>(flow23->halfW) * static_cast<size_t>(flow23->halfH);
-				Assert::IsTrue(flow23->lumaFrom != nullptr && flow23->lumaTo != nullptr, L"camera consuming: lumaFrom and lumaTo must be non-null");
-				Assert::AreEqual<size_t>(expectedBytes, flow23->lumaFrom->size(), L"lumaFrom must hold halfW * halfH bytes");
-				Assert::AreEqual<size_t>(expectedBytes, flow23->lumaTo->size(), L"lumaTo must hold halfW * halfH bytes");
-				Assert::IsTrue(flow23->lumaFrom.get() != flow23->lumaTo.get(), L"lumaFrom and lumaTo must be distinct buffers");
-				Assert::IsTrue(flow12->lumaFrom != nullptr && flow12->lumaTo != nullptr, L"pair (1,2) must also carry luma");
-				Assert::IsTrue(flow12->lumaTo.get() == flow23->lumaFrom.get(),
-					L"consecutive pairs (1,2) and (2,3) must share frame 2's immutable luma buffer");
+				// P-NVOF-SPLIT: luma pairs live on the camera stream's Flow (flow->camera), while the outer shared Flow stays null.
+				Assert::IsTrue(flow23->lumaFrom == nullptr && flow23->lumaTo == nullptr,
+					L"P-NVOF-SPLIT: outer shared Flow (2,3) must leave lumaFrom/lumaTo null");
+				Assert::IsTrue(flow12->lumaFrom == nullptr && flow12->lumaTo == nullptr,
+					L"P-NVOF-SPLIT: outer shared Flow (1,2) must leave lumaFrom/lumaTo null");
+				Assert::IsTrue(flow23->camera != nullptr && flow12->camera != nullptr,
+					L"P-NVOF-SPLIT: camera consuming must attach flow->camera on both pairs");
+				Assert::IsTrue(flow23->camera->halfW > 0 && flow23->camera->halfH > 0, L"camera flow carries positive engine dimensions");
+				const size_t expectedBytes = static_cast<size_t>(flow23->camera->halfW) * static_cast<size_t>(flow23->camera->halfH);
+				Assert::IsTrue(flow23->camera->lumaFrom != nullptr && flow23->camera->lumaTo != nullptr,
+					L"camera consuming: flow->camera->lumaFrom and lumaTo must be non-null");
+				Assert::AreEqual<size_t>(expectedBytes, flow23->camera->lumaFrom->size(), L"lumaFrom must hold halfW * halfH bytes");
+				Assert::AreEqual<size_t>(expectedBytes, flow23->camera->lumaTo->size(), L"lumaTo must hold halfW * halfH bytes");
+				Assert::IsTrue(flow23->camera->lumaFrom.get() != flow23->camera->lumaTo.get(), L"lumaFrom and lumaTo must be distinct buffers");
+				Assert::IsTrue(flow12->camera->lumaFrom != nullptr && flow12->camera->lumaTo != nullptr, L"pair (1,2) camera flow must also carry luma");
+				Assert::IsTrue(flow12->camera->lumaTo.get() == flow23->camera->lumaFrom.get(),
+					L"consecutive pairs (1,2) and (2,3) must share frame 2's immutable luma buffer on flow->camera");
 				producer.Stop();
 			}
 
-			// Control: a fresh producer with SetCameraConsumes(false) attaches no luma buffers.
+			// Control: a fresh producer with SetCameraConsumes(false) attaches no camera stream and no luma buffers.
 			{
 				MotionAhead::Producer control;
 				control.SetCameraConsumes(false);
@@ -1045,8 +1053,8 @@ namespace VideoProcessorTest
 				control.Submit(3, 1, source(2));
 				MotionAhead::FlowPtr off23 = waitPair(control, 2, 3);
 				Assert::IsTrue(off23 != nullptr, L"control pair (2,3) must be produced");
-				Assert::IsTrue(off23->lumaFrom == nullptr && off23->lumaTo == nullptr,
-					L"control: camera off must leave lumaFrom == nullptr && lumaTo == nullptr");
+				Assert::IsTrue(off23->camera == nullptr && off23->lumaFrom == nullptr && off23->lumaTo == nullptr,
+					L"control: camera off must leave camera, lumaFrom and lumaTo null");
 				control.Stop();
 			}
 		}

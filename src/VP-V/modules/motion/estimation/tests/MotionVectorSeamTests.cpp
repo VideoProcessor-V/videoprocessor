@@ -453,35 +453,15 @@ namespace VideoProcessorTest
 			}
 		};
 
-		// Releases `slot` and creates input textures until one lands at the address the released one had (kept alive meanwhile, so the
-		// allocator moves on). True when the address was reused; the new texture is in `slot`.
-		bool RecreateAtTheSameAddress(ID3D11Device* device, int w, int h, CComPtr<ID3D11Texture2D>& slot)
-		{
-			const void* const oldAddress = static_cast<const void*>(slot.p);
-			slot.Release();
-			std::vector<CComPtr<ID3D11Texture2D>> others;
-			for (int attempt = 0; attempt < 256; ++attempt)
-			{
-				CComPtr<ID3D11Texture2D> t = MakeTexture(device, w, h, NvOpticalFlow::Engine::InputFormat());
-				if (static_cast<const void*>(t.p) == oldAddress)
-				{
-					slot = t;
-					return true;
-				}
-				others.push_back(t);
-			}
-			return false;
-		}
 	}
 
 	// LS-MO-VEC 5 (MOA-7): the NvOF registration cache must not hand a NEW texture the registration of a released one that happened to
 	// live at the same address. Hardware only (VP_TEST_GPU=hardware, an NVIDIA GPU with the optical flow engine).
-	// Old behaviour that fails it: Engine::Registered (and the former HintedEngine::Registered, now Engine's hinted path) looks the raw
-	// ID3D11Texture2D* up in a map that is never unregistered (NvOpticalFlow.cpp), so a texture recreated at the same address reuses
-	// the old registration (no new registration: the count does not rise; the engine runs on a buffer of a released resource).
-	// Negative control (same engine, same run): the same textures run again register nothing new.
-	// The test needs the allocator to reuse the address; when 256 allocations never do, it FAILS (it cannot judge, and a skip is
-	// never a pass).
+	// Old behaviour that fails it: Engine::Registered looks the raw ID3D11Texture2D* up in a map that is never unregistered
+	// (NvOpticalFlow.cpp), so a texture at the same address with a new generation id reuses the old registration (no new registration).
+	// Uses NvOpticalFlow::BumpTextureGeneration (the documented MOA-7 test seam standing for "this address now holds another texture")
+	// rather than hoping the D3D11 COM heap reuses a freed raw pointer address while the engine holds its own reference.
+	// Negative control (same engine, same run): the same textures run again without bumping register nothing new.
 	TEST_CLASS(NvofRegistrationCacheTests)
 	{
 	public:
@@ -515,11 +495,15 @@ namespace VideoProcessorTest
 			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the same textures again");
 			Assert::AreEqual(afterFirst, engine.Registrations(), L"control: the same textures reused register nothing new");
 
-			if (!RecreateAtTheSameAddress(device, W, H, t.from))
-				Assert::Fail(L"MOA-7: the allocator never reused the released texture's address in 256 tries: the test cannot judge");
-			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the run with the new texture");
+			const uint64_t prevGen = NvOpticalFlow::TextureGeneration(t.from);
+			const uint64_t nextGen = NvOpticalFlow::BumpTextureGeneration(t.from);
+			Assert::AreNotEqual(prevGen, nextGen, L"MOA-7: BumpTextureGeneration must advance the texture generation id");
+			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"the run with the bumped texture generation");
 			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
-				L"MOA-7: the texture recreated at the released one's address gets a fresh registration (exactly one: the others are reused)");
+				L"MOA-7: the same address with a new texture generation gets a fresh registration (exactly one: the others are reused)");
+			Assert::IsTrue(engine.Run(t.from, t.to, t.forward, t.backward, t.forwardCost, t.backwardCost), L"control: bumped generation reused");
+			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
+				L"MOA-7 control: reusing the bumped generation registers nothing new");
 		}
 
 		// CFA-4 (tests) port of AHintedEngineTextureRecreatedAtTheSameAddressGetsAFreshRegistration: the long pair's second session
@@ -565,29 +549,23 @@ namespace VideoProcessorTest
 			Assert::IsTrue(run(), L"the same textures again");
 			Assert::AreEqual(afterFirst, engine.Registrations(), L"control: the same textures reused register nothing new");
 
-			if (!RecreateAtTheSameAddress(device, W, H, t.from))
-				Assert::Fail(L"MOA-7: the allocator never reused the released texture's address in 256 tries: the test cannot judge");
-			Assert::IsTrue(run(), L"the run with the new input texture");
+			const uint64_t prevFromGen = NvOpticalFlow::TextureGeneration(t.from);
+			Assert::AreNotEqual(prevFromGen, NvOpticalFlow::BumpTextureGeneration(t.from),
+				L"MOA-7: BumpTextureGeneration must advance the input texture generation id");
+			Assert::IsTrue(run(), L"the run with the bumped input texture generation");
 			Assert::AreEqual(afterFirst + 1, engine.Registrations(),
-				L"MOA-7: the hinted session registers the input texture recreated at the released one's address afresh");
+				L"MOA-7: the hinted session registers the same input address with a new generation afresh");
 
-			// The hint texture (the hinted path's own extra registration): recreated at its released address, it is registered afresh too.
-			const void* const oldHint = static_cast<const void*>(hint.p);
-			hint.Release();
-			std::vector<CComPtr<ID3D11Texture2D>> others;
-			for (int attempt = 0; attempt < 256 && !hint; ++attempt)
-			{
-				CComPtr<ID3D11Texture2D> h = MakeTexture(device, gw, gh, NvOpticalFlow::Engine::FlowFormat());
-				if (static_cast<const void*>(h.p) == oldHint)
-					hint = h;
-				else
-					others.push_back(h);
-			}
-			if (!hint)
-				Assert::Fail(L"MOA-7: the allocator never reused the released hint texture's address in 256 tries: the test cannot judge");
-			Assert::IsTrue(run(), L"the run with the new hint texture");
+			// The hint texture (the hinted path's own extra registration): same address with a bumped generation is registered afresh too.
+			const uint64_t prevHintGen = NvOpticalFlow::TextureGeneration(hint);
+			Assert::AreNotEqual(prevHintGen, NvOpticalFlow::BumpTextureGeneration(hint),
+				L"MOA-7: BumpTextureGeneration must advance the hint texture generation id");
+			Assert::IsTrue(run(), L"the run with the bumped hint texture generation");
 			Assert::AreEqual(afterFirst + 2, engine.Registrations(),
-				L"MOA-7: the hint texture recreated at the released one's address is registered afresh (exactly one more)");
+				L"MOA-7: the hint texture at the same address with a new generation is registered afresh (exactly one more)");
+			Assert::IsTrue(run(), L"control: bumped hint generation reused");
+			Assert::AreEqual(afterFirst + 2, engine.Registrations(),
+				L"MOA-7 control: reusing the bumped hint generation registers nothing new");
 		}
 	};
 }

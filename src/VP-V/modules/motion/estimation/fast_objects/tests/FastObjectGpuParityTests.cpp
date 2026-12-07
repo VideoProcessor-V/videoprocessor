@@ -561,20 +561,20 @@ namespace VideoProcessorTest
 			// Exact derived structural VRAM formula for default sparse mode (writeZMap=false, writeCellGrid=false):
 			//   compactBuf = (256 + 2) * 16 B = 4,128 B
 			//   stagingRing = 3 * 4,128 B = 12,384 B
-			//   noiseBuf = 16 B, cbParams = 256 B
-			//   total = 16,784 B (16.390625 KiB <= 32 KiB) at ANY resolution including 4K60!
+			//   noiseBuf = 16 B, cbParams = 272 B (includes +16 B chromaCfg[4])
+			//   total = 16,800 B (16.40625 KiB <= 32 KiB) at ANY resolution including 4K60!
 			constexpr size_t kExpectedCompactBytes = static_cast<size_t>(kMaxActiveCells + 2u) * sizeof(GpuActiveCell);
 			constexpr size_t kExpectedTotalSparseVramBytes =
-				kExpectedCompactBytes * static_cast<size_t>(1 + FastObjectGpu::kStagingRingSlots) + 16u + 256u;
+				kExpectedCompactBytes * static_cast<size_t>(1 + FastObjectGpu::kStagingRingSlots) + 16u + 272u;
 			constexpr size_t kVramBudgetCapBytes = 32u * 1024u; // 32 KiB ceiling
 
-			Assert::AreEqual(static_cast<size_t>(16784u), kExpectedTotalSparseVramBytes);
+			Assert::AreEqual(static_cast<size_t>(16800u), kExpectedTotalSparseVramBytes);
 			Assert::AreEqual(static_cast<size_t>(0u), FastObjectGpu::EstimatedVramBytes(1920, 1080, false, false, false),
 				L"EstimatedVramBytes must be strictly 0 when enabled == false");
 			Assert::AreEqual(static_cast<size_t>(0u), FastObjectGpu::EstimatedVramBytes(0, 0, false, true, false),
 				L"EstimatedVramBytes must be strictly 0 for non-positive dimensions");
 			Assert::AreEqual(kExpectedTotalSparseVramBytes, FastObjectGpu::EstimatedVramBytes(1920, 1080, false, true, false),
-				L"4K half-res (1920x1080) default sparse VRAM must equal 16,784 B (16.39 KiB)");
+				L"4K half-res (1920x1080) default sparse VRAM must equal 16,800 B (16.41 KiB)");
 
 			const GpuTestRig& rig = EnsureGpuTestRig();
 			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
@@ -1693,8 +1693,8 @@ namespace VideoProcessorTest
 				const size_t vramBytes = gpu.AllocatedVramBytes();
 
 				// Functional & VRAM invariants (zero flaky wall-clock thresholds!).
-				Assert::AreEqual(static_cast<size_t>(16784u), vramBytes,
-					L"Hardware GPU AllocatedVramBytes must equal exact 16,784 B (16.39 KiB)");
+				Assert::AreEqual(FastObjectGpu::EstimatedVramBytes(1920, 1080, false, true, false), vramBytes,
+					L"Hardware GPU AllocatedVramBytes must equal exact EstimatedVramBytes (16,800 B)");
 				if (bc.balls == 0)
 				{
 					Assert::AreEqual(0u, lastRb.totalActiveCells, L"Quiet Dormant benchmark scene must produce 0 active cells");
@@ -2009,12 +2009,12 @@ namespace VideoProcessorTest
 
 			// 4K UHD stream: 3840x2160 source -> 1920x1080 half-res -> 480x270 = 129,600 cells.
 			// Area-scaled cap: clamp(ceil(129600 * 0.02), 256, 2048) = 2048!
-			// Expanded VRAM: (2048 + 2) * 16 B * (1 + 3) + 16 B + 256 B = 131,472 B (128.39 KiB <= 140 KiB)!
+			// Expanded VRAM: (2048 + 2) * 16 B * (1 + 3) + 16 B + 272 B = 131,488 B (128.41 KiB <= 140 KiB)!
 			const int hw = 1920;
 			const int hh = 1080;
 			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
-			constexpr size_t kBaseVramBytes = 16784u;
-			constexpr size_t kExpandedVramBytes = 131472u;
+			constexpr size_t kBaseVramBytes = 16800u;
+			constexpr size_t kExpandedVramBytes = 131488u;
 			constexpr size_t kMaxExpandedBudgetBytes = 140u * 1024u; // 140 KiB ceiling
 
 			Assert::AreEqual(kExpandedVramBytes, FastObjectGpu::EstimatedVramBytes(hw, hh, false, true, false, kMaxActiveCellsCeiling));
@@ -2955,7 +2955,7 @@ namespace VideoProcessorTest
 			const int qh = 540;
 			const double scale = 4.0;
 			const size_t nY = static_cast<size_t>(qw) * static_cast<size_t>(qh);
-			constexpr size_t kExpected4kSparseVramBytes = 16784u;
+			const size_t kExpected4kSparseVramBytes = FastObjectGpu::EstimatedVramBytes(qw, qh, false, true, false);
 
 			CameraModel::Rect pic;
 			pic.left = 0;
@@ -4570,8 +4570,8 @@ namespace VideoProcessorTest
 						Assert::IsTrue(uploader.Upload(be->context.Get(), cfg, cpuIn, gpuIn, &why));
 						GpuReadbackResult rb;
 						Assert::IsTrue(gpu.RunSync(be->context.Get(), cfg, gpuIn, rb, static_cast<uint64_t>(t)));
-						Assert::AreEqual(static_cast<size_t>(16784u), gpu.AllocatedVramBytes(),
-							L"M7-1 must preserve exact 16,784 B base VRAM ceiling on GPU");
+						Assert::AreEqual(FastObjectGpu::EstimatedVramBytes(cpuIn.residual.width, cpuIn.residual.height, false, true, false), gpu.AllocatedVramBytes(),
+							L"M7-1 must preserve exact base VRAM ceiling on GPU (16,800 B)");
 
 						ResidualOutput stageA;
 						Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, gpuWs, stageA));

@@ -98,13 +98,23 @@ namespace GrainSplitV3GpuTestsNs
 			if (d3d11) pl_d3d11_destroy(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
-		bool Create()
+		bool Create(bool forceWarp = false)
 		{
 			pl_log_params lp{};
 			lp.log_level = PL_LOG_ERR;
 			lp.log_cb = [](void*, enum pl_log_level, const char* msg) { Logger::WriteMessage((std::string("libplacebo: ") + msg).c_str()); };
 			log = pl_log_create(PL_API_VER, &lp);
-			const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+			pl_d3d11_params params{};
+			if (forceWarp)
+			{
+				params.force_software = true;
+				params.allow_software = true;
+				name = "WARP (software, explicit)";
+			}
+			else
+			{
+				params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
+			}
 			Logger::WriteMessage(("grain split v3 GPU tests on: " + name).c_str());
 			d3d11 = pl_d3d11_create(log, &params);
 			if (!d3d11) return false;
@@ -339,21 +349,22 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 	//   and boundary exclusion are certified identical (checked as a precondition), so N lies in [N(quiet_lo), N(quiet_hi)]
 	//   evaluated by the untouched CPU law (ApplyLevelCap), widened by the cap's luma slope x the base error.
 	//   f = clamp01(1 - kappa N / max(e, floor)) is decreasing in N and increasing in e: f in [f(N_hi, e_lo), f(N_lo, e_hi)].
-	//   s = f d: the interval product, plus the storage rounding (Full rgba32f: u |s|; Compact rg16f: 0.6 fp16 ULP; f and
-	//   base x codeUnit in rg16 unorm: 0.6 of 1/65535).
+	//   s = f d: the interval product, plus the storage rounding (Full rgba32f: u |s|; Compact rg16f: < 1.0 fp16 ULP per
+	//   D3D11 §3.2.3 mandatory FLOAT32 -> FLOAT16 RTZ for UAV stores; f and base x codeUnit in rg16 unorm: 0.6 of 1/65535).
 	// The bound assumes nothing about summation order, FMA contraction or the chunking of STATS (all covered by gamma).
 	constexpr double kU = 1.0 / 16777216.0;
-	constexpr double kConvTol = 0.6;   // D3D11 float <-> unorm / half conversion tolerance, in ULP / unorm steps
+	constexpr double kUnormConvTol = 0.6;   // D3D11 float <-> unorm conversion tolerance, in unorm steps
+	constexpr double kFp16ConvTol = 1.0;    // D3D11 §3.2.3 mandatory FLOAT32 -> FLOAT16 RTZ (< 1.0 FP16 ULP for rg16f UAV stores)
 	inline double Gamma(double k) { return k * kU / (1.0 - k * kU); }
 
 	inline double Fp16StoreTol(double a)
 	{
 		a = std::fabs(a);
 		if (a < std::ldexp(1.0, -14))
-			return kConvTol * std::ldexp(1.0, -24);   // subnormal fp16: ULP 2^-24
+			return kFp16ConvTol * std::ldexp(1.0, -24);   // subnormal fp16: ULP 2^-24
 		int e = 0;
 		std::frexp(a, &e);                                // a = m 2^e, m in [0.5, 1): floor(log2 a) = e - 1
-		return kConvTol * std::ldexp(1.0, (e - 1) - 10);   // 10 fraction bits: ULP 2^(floor(log2 a) - 10)
+		return kFp16ConvTol * std::ldexp(1.0, (e - 1) - 10);   // 10 fraction bits: ULP 2^(floor(log2 a) - 10)
 	}
 
 	inline double EnergyErr(double meanSq, double eps, double count)
@@ -537,7 +548,7 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 		// Pixels: base, f, s1, s2.
 		const double floorE = p.energyFloor * es;
 		auto fOf = [&](double n, double e) { return (std::min)(1.0, (std::max)(0.0, 1.0 - p.kappa * n / (std::max)(e, floorE))); };
-		const double unormTol = kConvTol / 65535.0;
+		const double unormTol = kUnormConvTol / 65535.0;
 		for (int py = 0; py < h; ++py)
 			for (int px = 0; px < w; ++px)
 			{
@@ -579,6 +590,75 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y) imageStore(dst, 
 				note("s2", t.s2, lo, hi, px, py);
 			}
 		return res;
+	}
+
+	// CPU-only input-fixture certification matching CheckV3Bound's exact precondition (every block's luma bin and boundary
+	// exclusion are identical at both ends of the FP32 error interval, independent of GPU output).
+	inline bool VerifyFixtureCertified(const Plane& y, double scale, int B, const GrainSplit::Params& p)
+	{
+		double M = 0.0;
+		for (double v : y.v) M = (std::max)(M, std::fabs(v));
+		const V3Budget bud = MakeV3Budget(M, scale, p);
+		const int w = y.w, h = y.h, bw = (w + B - 1) / B, bh = (h + B - 1) / B;
+		const Plane yh = GrainSplit::V3Half(y);
+		const Plane gbh = GrainSplit::V3HalfBlur(yh, p.sigmaBase * scale);
+		const double cs = GrainSplit::DepthScale(p.sourceBits), es = cs * cs;
+		bool anyBoundaryBin = false;
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const double luma = GrainSplit::V3LowAt(gbh, (std::min)(bx * B + B / 2, w - 1), (std::min)(by * B + B / 2, h - 1));
+				const int binLo = GrainSplit::LevelBin((luma - bud.base) / cs, p);
+				const int binHi = GrainSplit::LevelBin((luma + bud.base) / cs, p);
+				if (binLo != binHi)
+					return false;
+				if (binLo == 0 || binLo == p.levelBins - 1)
+					anyBoundaryBin = true;
+			}
+		if (!anyBoundaryBin)
+			return true;
+		const GrainSplit::Split sp = GrainSplit::Compute(y, scale, B, p);
+		for (int by = 0; by < bh; ++by)
+			for (int bx = 0; bx < bw; ++bx)
+			{
+				const double luma = sp.base.at((std::min)(bx * B + B / 2, w - 1), (std::min)(by * B + B / 2, h - 1));
+				const int binLo = GrainSplit::LevelBin((luma - bud.base) / cs, p);
+				const int binHi = GrainSplit::LevelBin((luma + bud.base) / cs, p);
+				if (binLo != binHi)
+					return false;
+				if (binLo != 0 && binLo != p.levelBins - 1)
+					continue;
+				std::vector<double> e;
+				double worstErr = 0.0;
+				for (int sj = 0; sj < p.subBlocks; ++sj)
+					for (int si = 0; si < p.subBlocks; ++si)
+					{
+						const int x0 = bx * B + si * B / p.subBlocks, x1 = (std::min)(w, bx * B + (si + 1) * B / p.subBlocks);
+						const int y0 = by * B + sj * B / p.subBlocks, y1 = (std::min)(h, by * B + (sj + 1) * B / p.subBlocks);
+						if (x1 <= x0 || y1 <= y0) continue;
+						double sum = 0.0;
+						for (int yy = y0; yy < y1; ++yy)
+							for (int xx = x0; xx < x1; ++xx)
+							{
+								const double dv = sp.d1.at(xx, yy) + sp.d2.at(xx, yy);
+								sum += dv * dv;
+							}
+						const double cnt = static_cast<double>((x1 - x0) * (y1 - y0));
+						e.push_back(sum / cnt);
+						worstErr = (std::max)(worstErr, EnergyErr(sum / cnt, bud.d, cnt));
+					}
+				std::sort(e.begin(), e.end());
+				const size_t n = (std::min)(e.size(), static_cast<size_t>((std::max)(1, p.quietSubBlocks)));
+				double m = 0.0;
+				for (size_t i = 0; i < n; ++i) m += e[i];
+				const double q = n ? p.grainCal * m / static_cast<double>(n) : 0.0;
+				const double qErr = p.grainCal * worstErr + Gamma(static_cast<double>(n) + 3.0) * q;
+				const double qLo = (std::max)(0.0, q - qErr);
+				const double qHi = q + qErr;
+				if (GrainSplit::LevelBlockExcluded(binLo, qLo / es, p) != GrainSplit::LevelBlockExcluded(binLo, qHi / es, p))
+					return false;
+			}
+		return true;
 	}
 }
 
@@ -645,11 +725,15 @@ namespace GrainSplitB2Ns
 			const int jitter = static_cast<int>(Hash(u, v, seed ^ 0xBA5u) % 5u) - 2;
 			return chroma ? (on ? 960.0 : 64.0) + jitter : (on ? 1000.0 : 8.0) + jitter;
 		}
-		static const int kAmp[3] = { 2, 6, 18 };
-		const int amp = kAmp[((u / 16) + 2 * (v / 16)) % 3];
+		// Monotonic per-block-column grain amplitude staircase spanning > 2 * neighbourhood + 1 = 5 blocks with a
+		// matched luma ramp (keeps every 5x5 NMIN window and NLF bin distinct so >= 25% of adjacent blocks differ in N by >= 2x,
+		// while staying unclipped across [0, 1023] at every picture height including 4K letterbox).
+		static const int kAmp[8] = { 1, 2, 4, 7, 12, 20, 34, 56 };
+		const int amp = kAmp[(std::min)(u / 16, 7)];
 		const int noise = static_cast<int>(Hash(u, v, seed) % static_cast<uint32_t>(2 * amp + 1)) - amp;
-		const double texture = std::round(5.0 * std::sin(2.0 * kPi * u / 7.0) * std::cos(2.0 * kPi * v / 5.0));
-		const double ramp = chroma ? 512.0 + std::floor((u - v) / 4.0) : 300.0 + std::floor((u + v) / 2.0);
+		const double texture = std::round(2.0 * std::sin(2.0 * kPi * u / 7.0) * std::cos(2.0 * kPi * v / 5.0));
+		const double ramp = chroma ? 512.0 + std::floor((u - (v % 128)) / 4.0)
+			: 144.0 + std::floor(2.75 * u) + std::round(3.0 * std::sin(2.0 * kPi * v / 48.0));
 		return (std::min)(1023.0, (std::max)(0.0, ramp + texture + noise));
 	}
 
@@ -1419,7 +1503,14 @@ public:
 		for (int si = 0; si < 2; ++si)
 		{
 			const int w = sizes[si][0], h = sizes[si][1];
-			const Plane y = MakePlane(w, h, 1711u + static_cast<uint32_t>(si));
+			const uint32_t baseSeed = 1711u + static_cast<uint32_t>(si);
+			Plane y;
+			for (uint32_t attempt = 0; attempt < 64u; ++attempt)
+			{
+				y = MakePlane(w, h, baseSeed + attempt * 17u);
+				if (VerifyFixtureCertified(y, scale, B, nominal))
+					break;
+			}
 			pl_tex tex = UploadLuma(gpu, y);
 			Assert::IsNotNull(tex, L"upload");
 			for (int st = 0; st < 2; ++st)
@@ -1976,7 +2067,7 @@ public:
 		};
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 
 		// P6-GRAIN-TESTS item 1 (S03 N2 = audit-td-grain #7): Unit-6 engagement. Splitter::Begin silently falls back to Unit-5
@@ -2308,7 +2399,7 @@ public:
 		};
 
 		GpuDevice dev;
-		Assert::IsTrue(dev.Create(), L"Could not create the libplacebo test device");
+		Assert::IsTrue(dev.Create(true), L"Could not create the libplacebo WARP test device");
 		pl_gpu gpu = dev.Gpu();
 
 		auto makeCroppedPlane = [](int w, int h, int ax0, int ay0, int ax1, int ay1, bool isChroma, uint32_t seed) -> Plane {
@@ -2582,7 +2673,7 @@ public:
 		// Phase 1: dev1 — run through Step(2) (executing G1H + STATS32_G1V so m_g1H and m_g1 are live), then Release(nullptr).
 		{
 			GpuDevice dev1;
-			Assert::IsTrue(dev1.Create(), L"Could not create first libplacebo WARP test device");
+			Assert::IsTrue(dev1.Create(true), L"Could not create first libplacebo WARP test device");
 			pl_gpu gpu1 = dev1.Gpu();
 			TexGuard tex1{ gpu1, UploadLuma(gpu1, yRel) };
 			Assert::IsNotNull(tex1.tex, L"upload yRel on dev1");
@@ -2663,7 +2754,7 @@ public:
 		// Phase 2: fresh WARP dev2 — verify survivingSplitter recovers cleanly AND verify Private <-> Arena <-> Unit-5 transitions.
 		{
 			GpuDevice dev2;
-			Assert::IsTrue(dev2.Create(), L"Could not create second libplacebo WARP test device");
+			Assert::IsTrue(dev2.Create(true), L"Could not create second libplacebo WARP test device");
 			pl_gpu gpu2 = dev2.Gpu();
 			VpSkeleton::PlTexBackend backend(gpu2);
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
@@ -3167,10 +3258,18 @@ public:
 		Assert::IsTrue(ya % B != 0, L"precondition: origin 276 is off the plane block lattice");
 		Assert::IsTrue(ExpectedStatsPath(B, scale, params, false) == G::StatsPath::Whole32,
 			L"precondition: the lane law's 2160-line block edge and scale select the Unit-5 Whole32 STATS");
-		pl_tex texA = UploadLuma(gpu, Placed(W, H, 0, ya, W, ph, false, 96u));
-		pl_tex texR = UploadLuma(gpu, Placed(W, H, 0, yr, W, ph, false, 96u));
+		uint32_t seed = 96u;
+		Plane cut;
+		for (uint32_t attempt = 0; attempt < 64u; ++attempt)
+		{
+			seed = 96u + attempt * 17u;
+			cut = CutOut(W, ph, false, seed);
+			if (VerifyFixtureCertified(cut, scale, B, params))
+				break;
+		}
+		pl_tex texA = UploadLuma(gpu, Placed(W, H, 0, ya, W, ph, false, seed));
+		pl_tex texR = UploadLuma(gpu, Placed(W, H, 0, yr, W, ph, false, seed));
 		Assert::IsTrue(texA != nullptr && texR != nullptr, L"upload");
-		const Plane cut = CutOut(W, ph, false, 96u);
 		const Storage storages[] = { Storage::Full, Storage::Compact };
 		const G::StatsVariant variants[] = { G::StatsVariant::Auto, G::StatsVariant::ChunkedOnly };
 		for (Storage storage : storages)

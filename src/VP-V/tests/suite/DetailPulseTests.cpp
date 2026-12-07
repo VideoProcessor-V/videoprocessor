@@ -12,6 +12,7 @@
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/core/lib/GeneralRateAssumed.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraMotion.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
@@ -1329,8 +1330,6 @@ namespace DetailPulseTestsNs
 				bandedCodes[i] = static_cast<int>(banded.v[i]);
 			VpvTestSupport::DebandSharedProducts products(g.gpu, VpvTestSupport::DebandSharedProducts::kBandMemo
 				| VpvTestSupport::DebandSharedProducts::kP11, w, h);
-			for (uint64_t s = 1; s <= 11; ++s)
-				products.Offer(s, PulseGpu::LumaFrame(tex), &bandedCodes);
 			dp.memo = products.Memo();
 			for (int mode = 0; mode < 2; ++mode)
 			{
@@ -1340,6 +1339,9 @@ namespace DetailPulseTestsNs
 				for (int k = 0; k < 10; ++k)
 				{
 					const uint64_t seq = static_cast<uint64_t>(k) + 1;
+					products.BeginFrame();
+					products.Offer(seq, PulseGpu::LumaFrame(tex), &bandedCodes);
+					products.Offer(seq + 1, PulseGpu::LumaFrame(tex), &bandedCodes);
 					DetailPulse::Params p;
 					p.sequence = seq;
 					dp.sequence = seq;
@@ -2114,6 +2116,15 @@ namespace DetailPulseTestsNs
 			}
 			TexGuard ps2Tex0(gpu, uploadRgba(pS20)), ps2Tex1(gpu, uploadRgba(pS21)), ps4Tex(gpu, uploadRgba(pS4));
 			Assert::IsTrue(tex0.t && tex1.t && s2Tex0.t && s4Tex0.t && s2Tex1.t && s4Tex1.t && ps2Tex0.t && ps2Tex1.t && ps4Tex.t);
+			struct P11BandsGuard
+			{
+				const void* s2 = nullptr;
+				explicit P11BandsGuard(const void* p) : s2(p) { if (s2) VpLaneProducts::RecordP11SlotBandsForTest(s2, true); }
+				~P11BandsGuard() { if (s2) VpLaneProducts::ForgetP11SlotBandsForTest(s2); }
+				P11BandsGuard(const P11BandsGuard&) = delete;
+				P11BandsGuard& operator=(const P11BandsGuard&) = delete;
+			};
+			P11BandsGuard bg0(s2Tex0.t), bg1(s2Tex1.t), pbg0(ps2Tex0.t), pbg1(ps2Tex1.t);
 
 			int hostTag = 0;
 			auto initMemo = [&](MemoGpuGuard& mg, pl_tex a2, pl_tex a4, pl_tex b2, pl_tex b4) {
@@ -2527,6 +2538,14 @@ namespace DetailPulseTestsNs
 			p11p.initial_data = p11S4Data.data();
 			pl_tex p11S4Tex = pl_tex_create(g.gpu, &p11p);
 			Assert::IsTrue(p11S2Tex != nullptr && p11S4Tex != nullptr, L"stage-0 P11 re_s2 + re_s4 textures created");
+			struct P11BandsGuard
+			{
+				const void* s2 = nullptr;
+				explicit P11BandsGuard(const void* p) : s2(p) { if (s2) VpLaneProducts::RecordP11SlotBandsForTest(s2, true); }
+				~P11BandsGuard() { if (s2) VpLaneProducts::ForgetP11SlotBandsForTest(s2); }
+				P11BandsGuard(const P11BandsGuard&) = delete;
+				P11BandsGuard& operator=(const P11BandsGuard&) = delete;
+			} p11BandsGuard(p11S2Tex);
 
 			Vpv::Skeleton::OwnerGpuDevice ownerDev(g.gpu);
 			VpSkeleton::SkeletonMemo memo;
