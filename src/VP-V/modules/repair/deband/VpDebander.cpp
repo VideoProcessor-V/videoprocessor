@@ -62,8 +62,8 @@ if (p.x < sz.x && p.y < sz.y) {
     vec2 po2 = clamp(pos - o, ar_lo, ar_hi);
     vec2 pq1 = clamp(pos + q, ar_lo, ar_hi);
     vec2 pq2 = clamp(pos - q, ar_lo, ar_hi);
-#ifdef P11_TENSOR
-    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2.
+#if defined(P11_TENSOR) && !defined(SPLIT)
+    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2 (used for !SPLIT texture damping).
 #ifdef P11_CROP
     vec4 J_p11 = texture(p11_tensor, pos * p11_scale - p11_org);
 #else
@@ -99,12 +99,10 @@ if (p.x < sz.x && p.y < sz.y) {
 #endif
 #ifdef SPLIT
     // Shared grain guard (15b A3, CF-D A): the low band is the shared P10/P10c (gs_fetch, P10_GRAIN) or the shared kBandMemo low
-    // band (band_memo_low); the structure tensor re_s1 = (jxx, jyy, jxy, lap_e) is the shared P11 (P11_TENSOR). The module computes
-    // neither: a plane without them is not debanded (the host returns it unchanged and says why). BTB/WTW values pass
-    // unclamped via additive c + w * (avg - base).
-#ifndef P11_TENSOR
-#error SPLIT needs the shared P11 tensor
-#endif
+    // band (band_memo_low); the host requires the shared grain products and returns any unserved plane unchanged with a visible reason.
+    // Contour orientation and coherence are computed inline from the already-bound grain-free low band (clamped to active_rect, zero
+    // extra pass, zero private texture) because raw-luma P11 gradient covariance is swamped by isotropic grain variance on noisy bands.
+    // BTB/WTW values pass unclamped via additive c + w * (avg - base).
     ivec2 hi = sz - ivec2(1);
 #ifdef P10_GRAIN
 #ifdef P10_GRAIN_RGB
@@ -134,7 +132,17 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 s3 = bm_low_at(pq1 * linv);
     vec4 s4 = bm_low_at(pq2 * linv);
 #endif
-    vec4 J = J_p11;
+#ifdef P10_GRAIN_RGB
+#define SPLIT_CU_ARGS p10_cu, p10_cu_cr, p10_cu_b
+#elif defined(P10_GRAIN_DUAL)
+#define SPLIT_CU_ARGS p10_cu, p10_cu_cr, 0.0
+#elif defined(P10_GRAIN)
+#define SPLIT_CU_ARGS p10_cu, 0.0, 0.0
+#else
+#define SPLIT_CU_ARGS 0.0, 0.0, 0.0
+#endif
+#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, SPLIT_CU_ARGS
+    vec3 J = split_base_cov(pos, lowc, ar_lo, ar_hi, 2.0 * along_step, code_scale, SPLIT_CU_ARGS);
     float jd = J.x - J.y;
     float coh = sqrt(jd * jd + 4.0 * J.z * J.z) / (J.x + J.y + coh_eps);
     float theta = (abs(jd) + abs(J.z) > 0.0) ? 0.5 * atan(2.0 * J.z, jd) : 0.0;
@@ -162,15 +170,6 @@ if (p.x < sz.x && p.y < sz.y) {
     // In SPLIT mode, `base` is contour-reconstructed while s1..s4 sample blurred `low`. BBAND's source-domain tap check stays
     // !SPLIT-only because it would veto grain; this edge stop reads the grain-free base domain instead: the blur reach of
     // each probe (the corners at foot_r) must stay within 0.75 * thr_local (5-point second differences) of the probe's own base, else that pair is dropped.
-#ifdef P10_GRAIN_RGB
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr, p10_cu_b
-#elif defined(P10_GRAIN_DUAL)
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr, 0.0
-#elif defined(P10_GRAIN)
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, 0.0, 0.0
-#else
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, 0.0, 0.0, 0.0
-#endif
     float foot_bnd = 0.75 * thr_local;
     float wo = 0.0, wq = 0.0;
     if (split_foot(pos, lowc, SPLIT_FOOT_ARGS) <= foot_bnd) {
@@ -430,6 +429,30 @@ vec4 split_foot_low(vec2 cp, float cu, float cu_cr, float cu_b)
 #else
     return bm_low_at(cp * 0.5 / vec2(textureSize(band_memo_low, 0)));
 #endif
+}
+vec3 split_base_cov(vec2 pos, vec4 center, vec2 lo, vec2 hi, float step_px, float cs, float cu, float cu_cr, float cu_b)
+{
+    vec4 cmask = vec4(1.0, (NCOMP > 1) ? 1.0 : 0.0, (NCOMP > 2) ? 1.0 : 0.0, 0.0);
+    vec4 s00 = split_foot_low(clamp(pos + vec2(-step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s10 = split_foot_low(clamp(pos + vec2(0.0,      -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s20 = split_foot_low(clamp(pos + vec2( step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s01 = split_foot_low(clamp(pos + vec2(-step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s11 = center * cmask;
+    vec4 s21 = split_foot_low(clamp(pos + vec2( step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s02 = split_foot_low(clamp(pos + vec2(-step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s12 = split_foot_low(clamp(pos + vec2(0.0,       step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s22 = split_foot_low(clamp(pos + vec2( step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    // Four symmetric 2x2 cell gradients over the 2*step_px (= kSplitTensorBlock * scale) neighbourhood,
+    // scaled to codes per 2*scale full-px (= 1 scaled half-res px) matching GrainModel::DebandSplit.
+    float k = cs / 4.0;
+    vec4 gx0 = k * ((s10 - s00) + (s11 - s01)); vec4 gy0 = k * ((s01 - s00) + (s11 - s10));
+    vec4 gx1 = k * ((s20 - s10) + (s21 - s11)); vec4 gy1 = k * ((s11 - s10) + (s21 - s20));
+    vec4 gx2 = k * ((s11 - s01) + (s12 - s02)); vec4 gy2 = k * ((s02 - s01) + (s12 - s11));
+    vec4 gx3 = k * ((s21 - s11) + (s22 - s12)); vec4 gy3 = k * ((s12 - s11) + (s22 - s21));
+    float jxx = dot(gx0, gx0) + dot(gx1, gx1) + dot(gx2, gx2) + dot(gx3, gx3);
+    float jyy = dot(gy0, gy0) + dot(gy1, gy1) + dot(gy2, gy2) + dot(gy3, gy3);
+    float jxy = dot(gx0, gy0) + dot(gx1, gy1) + dot(gx2, gy2) + dot(gx3, gy3);
+    return vec3(jxx, jyy, jxy) / 4.0;
 }
 float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float cu_cr, float cu_b)
 {
@@ -1623,9 +1646,10 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const int footHalf = useP10 ? GrainSplit::V3HalfRadius(GrainSplit::DefaultParams().sigmaBase * splitScale)
 				: GrainPreserve::LowRadius(VpUnit::BandFromBase::kSigmaLow * splitScale);
 			const float footR = static_cast<float>(2 * footHalf + 3);
-			const bool useP11 = p11TensorTex != nullptr;
+			const bool useP11 = !useSplit && p11TensorTex != nullptr;
 			const bool useP12 = p12LightTex != nullptr;
 			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr;
+			const float codeScale = static_cast<float>(1.0 / codeUnit);
 			descScratch.clear();
 			descScratch.push_back(Sampled("src", in, true));
 			descScratch.push_back(Storage("dst", out[slot][plane]));
@@ -1698,6 +1722,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						v[nv++] = { pl_var_float("p10_cu_b"), &p10CuB, true };
 				}
 				v[nv++] = { pl_var_float("along_step"), &alongStep, true };
+				v[nv++] = { pl_var_float("code_scale"), &codeScale, true };
 				v[nv++] = { pl_var_float("coh_eps"), &cohEps, true };
 				v[nv++] = { pl_var_float("rho_eps"), &rhoEps, true };
 				v[nv++] = { pl_var_float("coh_lo"), &cohLo, true };

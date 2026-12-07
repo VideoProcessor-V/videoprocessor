@@ -124,6 +124,60 @@ namespace DetailPulse
 		c1 = (std::max)(1e-6, 1.0 - g10);
 		c2 = (std::max)(0.0, g10 - g20);
 	}
+	// P-TD E4: exact 2D-separable discrete Parseval white-grain variance transfer ratio ||H2||_2^2 / ||H1||_2^2
+	// at reference grain scale 1.0 (scale-invariant above 2160 lines because grain size scales with GrainScale).
+	// Used to subtract white-grain reference spillover rho_w * max(r1 - e1, 0) from (r2 - e2) before computing g2.
+	inline double GrainBandEnergyRatio()
+	{
+		const int r1 = FineRadius(1.0);
+		const double wideSigma = WideSigma(1.0);
+		const int r2 = GrainPreserve::LowRadius(wideSigma);
+		auto w1At = [&](int dx) -> double {
+			return (dx >= -r1 && dx <= r1) ? FineWeight(dx, 1.0) : 0.0;
+		};
+		auto lHalf = [&](int k) -> double {
+			return (k >= -r2 && k <= r2) ? 0.5 * GrainPreserve::LowWeight(k, wideSigma) : 0.0;
+		};
+		auto l2At = [&](int dx) -> double {
+			const int h = (dx >= 0) ? (dx / 2) : ((dx - 1) / 2);
+			return ((dx & 1) == 0) ? (0.75 * lHalf(h) + 0.25 * lHalf(h - 1)) : (0.75 * lHalf(h) + 0.25 * lHalf(h + 1));
+		};
+		const int lim = (std::max)(r1, 2 * r2 + 2);
+		double s11 = 0.0, s12 = 0.0, s22 = 0.0;
+		for (int dx = -lim; dx <= lim; ++dx)
+		{
+			const double a = w1At(dx);
+			const double b = l2At(dx);
+			s11 += a * a;
+			s12 += a * b;
+			s22 += b * b;
+		}
+		const double w10 = w1At(0);
+		const double v1 = (std::max)(1e-12, 1.0 - 2.0 * w10 * w10 + s11 * s11);
+		const double v2 = (std::max)(0.0, s11 * s11 - 2.0 * s12 * s12 + s22 * s22);
+		return v2 / v1;
+	}
+	// P-TD E4 combined two-band gain law (CPU single source of truth matching REDUCE_BODY in DetailPulse.cpp):
+	//   1. g1 = Gain(r1, e1, FineBandCap(cap))  (bounded by <= 1 + kGrainGainBound, never starved by g2)
+	//   2. r2_sig = e2 + max((r2 - e2) - GrainBandEnergyRatio() * max(r1 - e1, 0), 0)
+	//   3. mid_cap = min(ClampCap(cap), 1 + max(0, kGrainGainBound*(c1 + c2) - max(g1 - 1, 0)*c1) / c2)
+	//   4. g2 = Gain(r2_sig, e2, mid_cap)
+	inline void BandGains(double r1, double r2, double e1, double e2, double cap, double scale, double& g1Out, double& g2Out)
+	{
+		const double clampedCap = ClampCap(cap);
+		const double fineCap = FineBandCap(clampedCap);
+		double c1 = 1.0, c2 = 0.0;
+		GrainImpulseShares(scale, c1, c2);
+		c1 = (std::max)(c1, 1e-6);
+		c2 = (std::max)(c2, 1e-6);
+		const double gx = Gain(r1, e1, fineCap);
+		const double r2Sig = e2 + (std::max)((r2 - e2) - GrainBandEnergyRatio() * (std::max)(r1 - e1, 0.0), 0.0);
+		const double remY = (std::max)(0.0, kGrainGainBound * (c1 + c2) - (std::max)(gx - 1.0, 0.0) * c1);
+		const double midCap = (std::min)(clampedCap, 1.0 + remY / c2);
+		const double gy = Gain(r2Sig, e2, midCap);
+		g1Out = gx;
+		g2Out = gy;
+	}
 	inline double VetoWeight(double change, double vetoCodes)
 	{
 		return 1.0 - RampMath::Smoothstep<double>(vetoCodes, 2.0 * vetoCodes, change, RampMath::SmoothRule::Unguarded);
