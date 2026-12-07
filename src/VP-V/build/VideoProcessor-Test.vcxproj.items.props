@@ -2216,10 +2216,12 @@
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectTruthEvalTests.cpp">
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectHostWiringTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
-    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectHostWiringTests.cpp">
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectTruthEvalTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <!-- Stage C vpv.cfg ConfigDocument save/migration helper -->
@@ -2243,6 +2245,7 @@
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectHostConnection.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectHostConnection.h" />

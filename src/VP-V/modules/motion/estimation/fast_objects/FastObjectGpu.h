@@ -199,6 +199,7 @@ namespace FastObjects
 	struct GpuReadbackResult
 	{
 		uint64_t frameIndex = 0;
+		uint64_t submissionToken = 0;
 		uint32_t totalActiveCells = 0;       // Exact uncapped count from header slot 0
 		uint32_t cellCount = 0;              // min(totalActiveCells, effectiveMaxActiveCells) when !clutterOverflow
 		uint32_t effectiveMaxActiveCells = kMaxActiveCells; // Area-scaled cap applied for this frame
@@ -230,6 +231,7 @@ namespace FastObjects
 		void Clear()
 		{
 			frameIndex = 0;
+			submissionToken = 0;
 			totalActiveCells = 0;
 			cellCount = 0;
 			effectiveMaxActiveCells = kMaxActiveCells;
@@ -323,12 +325,15 @@ namespace FastObjects
 			ID3D11DeviceContext* context,
 			const Config& cfg,
 			const GpuResidualInput& in,
-			uint64_t frameIndex = 0);
+			uint64_t frameIndex = 0,
+			uint64_t submissionToken = 0);
 
 		// Collects the oldest in-flight staging ring slot.
 		// If `wait == false` and the GPU has not completed that slot yet, returns false without blocking.
 		// If `wait == true`, blocks until the GPU completes that slot and populates `out`.
 		bool Collect(ID3D11DeviceContext* context, bool wait, GpuReadbackResult& out);
+		// Flushes queued D3D11 immediate-context commands so async staging readbacks begin retiring immediately.
+		void Flush(ID3D11DeviceContext* context);
 
 		// Convenience synchronous path for unit/parity tests and GPU timing harnesses (Submit + Collect(wait=true)).
 		bool RunSync(
@@ -368,11 +373,13 @@ namespace FastObjects
 		std::string lastError_;
 	};
 
-	// Convenience D3D11 upload helper for CPU float planes (used by parity tests & real-clip blind eval).
-	// Uploads ResidualInput planes to R32_FLOAT / R32_UINT textures and produces a ready GpuResidualInput.
+	// Convenience D3D11 upload helper for CPU planes (float triplet Upload() for parity tests/blind eval,
+	// and 3-slot rotating DXGI_FORMAT_R16_UNORM ring UploadLumaRingU16() for live playback).
 	class FastObjectGpuUploader
 	{
 	public:
+		static constexpr int kLumaRingSlots = 3;
+
 		FastObjectGpuUploader();
 		~FastObjectGpuUploader();
 
@@ -386,8 +393,29 @@ namespace FastObjects
 			GpuResidualInput& outGpuIn,
 			std::string* why = nullptr);
 
+		// M2: Uploads a triplet of native uint16_t luma planes (prev, cur, next) through a 3-slot rotating
+		// DXGI_FORMAT_R16_UNORM texture ring, uploading each newly seen sequence ID at most once (6x fewer
+		// bytes/frame than 3x R32_FLOAT at 4K) and skipping re-upload when already resident in the ring.
+		bool UploadLumaRingU16(
+			ID3D11DeviceContext* context,
+			const Config& cfg,
+			const ResidualInput& cpuIn,
+			uint64_t prevSeq,
+			const uint16_t* prevU16,
+			uint64_t curSeq,
+			const uint16_t* curU16,
+			uint64_t nextSeq,
+			const uint16_t* nextU16,
+			GpuResidualInput& outGpuIn,
+			std::string* why = nullptr);
+
+		void ResetLumaRing();
+
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
-		// Read-only access to the packed GpuGuardBits grid built during Upload (for zero-copy reuse in ExtractBlobsFromGpuCells).
+		uint64_t LumaRingPlaneUploads() const;
+		uint64_t LumaRingUploadedBytes() const;
+		uint64_t LegacyFloatUploadedBytes() const;
+		// Read-only access to the packed GpuGuardBits grid built during Upload / UploadLumaRingU16 (zero-copy reuse in ExtractBlobsFromGpuCells).
 		const uint32_t* LastGuardGrid() const;
 		size_t LastGuardGridSize() const;
 

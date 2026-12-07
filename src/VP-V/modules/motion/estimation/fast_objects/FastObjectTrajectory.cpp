@@ -1563,13 +1563,15 @@ namespace FastObjects
 		double dtSec,
 		const CameraModel::Rect& picture,
 		PredictedTileHint* outHints,
-		uint32_t cap) const
+		uint32_t cap,
+		uint32_t lagSteps) const
 	{
 		if (!outHints || cap == 0u)
 			return 0u;
 		const double picCx = picture.Empty() ? 0.0 : picture.CentreX();
 		const double picCy = picture.Empty() ? 0.0 : picture.CentreY();
-		const double effDt = (dtSec > 0.0) ? dtSec : 0.0;
+		const double stepDt = (dtSec > 0.0) ? dtSec : 0.0;
+		const uint32_t effLag = (lagSteps > 0u) ? lagSteps : 1u;
 
 		uint32_t count = 0u;
 		// Pass 0: confirmed / coasting tracks FIRST (priority 0: never evicted by clutter).
@@ -1595,9 +1597,9 @@ namespace FastObjects
 				const double tileSpanSrc = static_cast<double>(kActiveTileSamples) * pitch;
 				double pad = 2.0 * trk.emaRadiusPx + 2.0 * cellHaloSrc;
 
-				if (trk.confirmed && trk.hasFittedState && effDt > 0.0)
+				if (trk.confirmed && trk.hasFittedState && stepDt > 0.0)
 				{
-					const double totalDt = effDt + static_cast<double>(trk.coastFrames) * effDt;
+					const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
 					double sx = trk.fittedX + trk.fittedVxSec * totalDt + 0.5 * trk.fittedAxSec2 * totalDt * totalDt;
 					double sy = trk.fittedY + trk.fittedVySec * totalDt + 0.5 * trk.fittedAySec2 * totalDt * totalDt;
 					if (camPrevUsable)
@@ -1615,16 +1617,17 @@ namespace FastObjects
 					const double posSig = std::sqrt(std::fmax(trk.fittedPosVarPx2 + trk.fittedVelVarPx2PerSec2 * totalDt * totalDt, 1.0));
 					pad = std::fmax(pad, 3.0 * posSig + trk.emaRadiusPx + cellHaloSrc);
 				}
-				else if (trk.historyCount >= 2 && effDt > 0.0)
+				else if (trk.historyCount >= 2 && stepDt > 0.0)
 				{
 					const TrackPoint& prevPt = trk.history[trk.historyCount - 2];
 					const double dtPrev = lastPt.timestampSec - prevPt.timestampSec;
 					if (dtPrev > 0.0)
 					{
+						const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
 						const double vx = (static_cast<double>(lastPt.blob.cx) - static_cast<double>(prevPt.blob.cx)) / dtPrev;
 						const double vy = (static_cast<double>(lastPt.blob.cy) - static_cast<double>(prevPt.blob.cy)) / dtPrev;
-						px = static_cast<double>(lastPt.blob.cx) + vx * effDt;
-						py = static_cast<double>(lastPt.blob.cy) + vy * effDt;
+						px = static_cast<double>(lastPt.blob.cx) + vx * totalDt;
+						py = static_cast<double>(lastPt.blob.cy) + vy * totalDt;
 					}
 				}
 				else if (camPrevUsable)
@@ -1682,10 +1685,14 @@ namespace FastObjects
 			const WindowSample& s1,
 			const BlobCandidate& b0,
 			const BlobCandidate& b1,
+			bool pairTemplateVerified,
+			double camSigmaPx,
 			double pairSeconds,
 			const CameraModel::Rect& picture,
-			TrajectoryClassification& outCls)
+			TrajectoryClassification& outCls,
+			bool& outCorroboratedSharpBall)
 		{
+			outCorroboratedSharpBall = false;
 			if (!cfg.enableFastTwoFrameBirth)
 				return false;
 			const double dt = s1.tauSec - s0.tauSec;
@@ -1748,7 +1755,7 @@ namespace FastObjects
 			if (minSnr < reqSnr)
 				return false;
 
-			// Full-diameter comet-streak overdetermination gate (DOF >= 4):
+			// Path A: Full-diameter comet-streak overdetermination gate (DOF >= 4):
 			// Require BOTH blobs to translate by >= 1 full object diameter during a single shutter exposure
 			// (streakLenPx >= 2*r), BOTH principal axes aligned within 30 deg (|u.e| >= sqrt(3)/2) of (p1 - p0),
 			// causal shutter bound (streakLenPx <= 1.25*d + 2.0), and consistent shutter speed across the pair
@@ -1757,24 +1764,64 @@ namespace FastObjects
 			const double ux = dx / dist;
 			const double uy = dy / dist;
 			double minAlign = 1.0;
+			bool streakPathOk = true;
 			const WindowSample* pairSamples[2] = { &s0, &s1 };
 			for (int i = 0; i < 2; ++i)
 			{
 				const WindowSample& s = *pairSamples[i];
 				const double minDiam = 2.0 * std::fmax(1.0, s.radiusPx);
 				if (!(s.streakLenPx >= minDiam))
-					return false;
+				{
+					streakPathOk = false;
+					break;
+				}
 				const double align = std::fabs(ux * s.streakDirX + uy * s.streakDirY);
 				if (align < kCos30)
-					return false;
+				{
+					streakPathOk = false;
+					break;
+				}
 				if (s.streakLenPx > 1.25 * dist + 2.0)
-					return false;
+				{
+					streakPathOk = false;
+					break;
+				}
 				minAlign = std::fmin(minAlign, align);
 			}
 			const double minStreak = std::fmin(s0.streakLenPx, s1.streakLenPx);
 			const double maxStreak = std::fmax(s0.streakLenPx, s1.streakLenPx);
-			if (maxStreak > 2.0 * minStreak)
-				return false;
+			if (streakPathOk && maxStreak > 2.0 * minStreak)
+				streakPathOk = false;
+
+			// Path B (Det-M1): Sharp high-shutter fast ball (L = 0) strictly corroborated by BOTH
+			// independent Stage B.5 masked template correlation >= 0.5 AND P7 NVOF velocity agreement on BOTH blobs!
+			bool sharpBallCorroborated = false;
+			if (!streakPathOk)
+			{
+				const bool bothCompact =
+					(b0.circularity >= static_cast<float>(kLargeBallMinCircularity)) &&
+					(b1.circularity >= static_cast<float>(kLargeBallMinCircularity));
+				if (pairTemplateVerified && bothCompact)
+				{
+					const double rawStepX = static_cast<double>(b1.cx) - static_cast<double>(b0.cx);
+					const double rawStepY = static_cast<double>(b1.cy) - static_cast<double>(b0.cy);
+					const double stepSpd = std::hypot(rawStepX, rawStepY);
+					const double nvofFloor = std::fmax(3.0 * std::fmax(camSigmaPx, 1.0), 1.0);
+					const double agreeTol = std::fmax(nvofFloor, 0.5 * stepSpd);
+					auto nvofAgrees = [&](const BlobCandidate& b) -> bool
+					{
+						if (!b.hasNvofVector || static_cast<double>(b.nvofResSpeedPx) < nvofFloor)
+							return false;
+						const double err = std::hypot(
+							rawStepX - static_cast<double>(b.nvofDispX),
+							rawStepY - static_cast<double>(b.nvofDispY));
+						return err <= agreeTol;
+					};
+					sharpBallCorroborated = nvofAgrees(b0) && nvofAgrees(b1);
+				}
+				if (!sharpBallCorroborated)
+					return false;
+			}
 
 			const double vxSec = dx / dt;
 			const double vySec = dy / dt;
@@ -1796,9 +1843,10 @@ namespace FastObjects
 			outCls.bic = 0.0;
 			outCls.bicMargin = 0.0;
 			outCls.modelDof = 4;
-			outCls.blurAlignFactor = minAlign;
-			outCls.shutterEst = std::fmin(1.0, std::fmax(0.0, maxStreak / dist));
-			outCls.blurStretched = true;
+			outCls.blurAlignFactor = streakPathOk ? minAlign : 1.0;
+			outCls.shutterEst = streakPathOk ? std::fmin(1.0, std::fmax(0.0, maxStreak / dist)) : 0.0;
+			outCls.blurStretched = streakPathOk;
+			outCorroboratedSharpBall = sharpBallCorroborated;
 			return true;
 		}
 	}
@@ -1841,6 +1889,8 @@ namespace FastObjects
 			ring_[slot].blockExcluded = nullptr;
 			ring_[slot].assocLumaPrev = nullptr;
 			ring_[slot].assocLumaCur = nullptr;
+			ring_[slot].assocLumaPrevU16 = nullptr;
+			ring_[slot].assocLumaCurU16 = nullptr;
 			if (ringCount_ > 1 && obs.dtFromPrevSec > 0.0)
 			{
 				for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
@@ -1865,6 +1915,8 @@ namespace FastObjects
 			ring_[slot].blockExcluded = nullptr;
 			ring_[slot].assocLumaPrev = nullptr;
 			ring_[slot].assocLumaCur = nullptr;
+			ring_[slot].assocLumaPrevU16 = nullptr;
+			ring_[slot].assocLumaCurU16 = nullptr;
 			return;
 		}
 
@@ -1876,6 +1928,8 @@ namespace FastObjects
 		ring_[slot].blockExcluded = nullptr;
 		ring_[slot].assocLumaPrev = nullptr;
 		ring_[slot].assocLumaCur = nullptr;
+		ring_[slot].assocLumaPrevU16 = nullptr;
+		ring_[slot].assocLumaCurU16 = nullptr;
 	}
 
 	void TrajectoryTracker::ConfirmTrackIncrementally(const Config& cfg, int latestSlot, TrackRecord& trk)
@@ -1915,6 +1969,14 @@ namespace FastObjects
 			ws.covXX = c2 + camVar * (jac[0] * jac[0] + jac[1] * jac[1]);
 			ws.covXY = camVar * (jac[0] * jac[2] + jac[1] * jac[3]);
 			ws.covYY = c2 + camVar * (jac[2] * jac[2] + jac[3] * jac[3]);
+			if (pt.lensCorroborated && pt.lensVarPx2 > 0.0)
+			{
+				const double lax = jac[0] * pt.lensAxisX + jac[1] * pt.lensAxisY;
+				const double lay = jac[2] * pt.lensAxisX + jac[3] * pt.lensAxisY;
+				ws.covXX += pt.lensVarPx2 * lax * lax;
+				ws.covXY += pt.lensVarPx2 * lax * lay;
+				ws.covYY += pt.lensVarPx2 * lay * lay;
+			}
 			ws.radiusPx = static_cast<double>(pt.blob.radiusPx);
 			ws.streakLenPx = static_cast<double>(pt.blob.streakLenPx);
 			ws.streakDirX = std::cos(static_cast<double>(pt.blob.streakAngleRad));
@@ -2064,6 +2126,11 @@ namespace FastObjects
 		bool pairPolarityFlip[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairTemplateVerified[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairNvofSupported[kMaxTracksHardCap][kMaxBlobs] = {};
+		bool pairLensCorroborated[kMaxTracksHardCap][kMaxBlobs] = {};
+		bool pairUsedLensTolerance[kMaxTracksHardCap][kMaxBlobs] = {};
+		double pairLensVar[kMaxTracksHardCap][kMaxBlobs] = {};
+		double pairLensAxisX[kMaxTracksHardCap][kMaxBlobs] = {};
+		double pairLensAxisY[kMaxTracksHardCap][kMaxBlobs] = {};
 		double predX[kMaxTracksHardCap] = {};
 		double predY[kMaxTracksHardCap] = {};
 		double predStd[kMaxTracksHardCap] = {};
@@ -2119,6 +2186,7 @@ namespace FastObjects
 			double rPred = trk.emaRadiusPx;
 
 			bool usedWlsCoastPred = false;
+			double priorLensPropVar = 0.0;
 			// M7-2 / M7-AUD-L2: For confirmed coasting tracks (or 0-frame P8 jersey-edge grazes), predict using
 			// the clean open-air full-window WLS fitted kinematic state with exact orthogonal Gauss-Markov variance (M7-AUD-M1).
 			if (trk.confirmed && trk.hasFittedState && (trk.coastFrames > 0 || lastPt.blob.nearLargeObject))
@@ -2219,6 +2287,11 @@ namespace FastObjects
 					const double velPropVar = ratio * ratio * (sVar + sigPrev * sigPrev + camVarPrev);
 					const double procStd = 0.5 * maneuverSigmaA * dtSinceLast * (dtPrev + dtSinceLast);
 					sVar = sVar + velPropVar + procStd * procStd;
+					// Propagate prior corroborated lens-regime along-axis variance through px = (1+ratio)*x_last - ratio*x_prev.
+					if (lastPt.lensCorroborated && lastPt.lensVarPx2 > 0.0)
+						priorLensPropVar += (1.0 + ratio) * (1.0 + ratio) * lastPt.lensVarPx2;
+					if (prevPt.lensCorroborated && prevPt.lensVarPx2 > 0.0)
+						priorLensPropVar += ratio * ratio * prevPt.lensVarPx2;
 
 					// 2.5D pinhole projective prediction: under r(t) ~ 1/Z(t), u(t) = 1/r(t) and P(t) = q(t)/r(t) are linear.
 					if (cfg.enablePerspectiveDepth && lastPt.blob.radiusPx > 0.5f && prevPt.blob.radiusPx > 0.5f)
@@ -2303,31 +2376,56 @@ namespace FastObjects
 					}
 				}
 
-				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound
-				// plus exact Nyquist 0.5-half-res-pixel (+1.0 source px = 1 half-res pixel diameter) contour
-				// quantization slack so sub-3px balls with 1-sample motion-blur/threshold jitter pair cleanly
-				// while speck-to-limb clutter jumps (e.g. 2.4 -> 6.1 px, 6.4x area) remain rejected; M6-2).
-				if (!trk.confirmed && trk.historyCount < 3)
-				{
-					constexpr double kRadiusQuantSlackPx = 1.0; // Half of one half-res working pixel pitch (sourceScale / 2)
-					const double rPrevEff = std::fmax(1.0, trk.emaRadiusPx);
-					const double rObsEff = std::fmax(1.0, static_cast<double>(b.radiusPx));
-					const double rMin = std::fmin(rPrevEff, rObsEff);
-					const double rMax = std::fmax(rPrevEff, rObsEff);
-					if (rMax > 2.0 * rMin + kRadiusQuantSlackPx)
-						{
-							diagReject(2);
-							continue;
-						}
-				}
-
 				const double sigObs = CramerRaoCentroidSigmaPx(b);
 				const double varR = sigObs * sigObs + 1.0; // Half-res discretization variance
 				const double dx = static_cast<double>(b.cx) - px;
 				const double dy = static_cast<double>(b.cy) - py;
 				const double dist2 = dx * dx + dy * dy;
 
+				// Exact 1D uniform lens-regime crescent-shift geometry (step < 2*r along motion axis):
+				// applied ONLY when independently corroborated by Stage B.5 template (>= 0.5) or P7 NVOF agreement.
+				const double stepX = isSeedSinglePoint ? dx : (px - lMappedX);
+				const double stepY = isSeedSinglePoint ? dy : (py - lMappedY);
+				const double stepMag = std::hypot(stepX, stepY);
+				const double rLens = std::fmax(trk.emaRadiusPx, static_cast<double>(b.radiusPx));
+				const bool inLensRegime = (stepMag > 1e-6 && stepMag < 2.0 * rLens);
+				const double lensHalfShift = inLensRegime ? (0.5 * (2.0 * rLens - stepMag)) : 0.0;
+				const double lensVar = (lensHalfShift * lensHalfShift) / 12.0;
+				const double lensAxisX = (stepMag > 1e-6) ? (stepX / stepMag) : 1.0;
+				const double lensAxisY = (stepMag > 1e-6) ? (stepY / stepMag) : 0.0;
+
+				// M9: Shared P7 NVOF vector agreement evidence (O(1); evaluated before flux/lens gates for corroboration).
+				double dNvof2 = 0.0;
+				bool nvofOk = false;
+				if (b.hasNvofVector && lastPt.frameIndex + 1u == curObs.frameIndex)
+				{
+					const double nvofFloor = std::fmax(3.0 * std::fmax(curObs.camSigmaPx, 1.0), 1.0);
+					if (static_cast<double>(b.nvofResSpeedPx) >= nvofFloor)
+					{
+						const double rawStepX = static_cast<double>(b.cx) - static_cast<double>(lastPt.blob.cx);
+						const double rawStepY = static_cast<double>(b.cy) - static_cast<double>(lastPt.blob.cy);
+						const double stepSpd = std::hypot(rawStepX, rawStepY);
+						const double nvofX = static_cast<double>(b.nvofDispX);
+						const double nvofY = static_cast<double>(b.nvofDispY);
+						const double nvofSpd = std::hypot(nvofX, nvofY);
+						const double err = std::hypot(rawStepX - nvofX, rawStepY - nvofY);
+						// Elementary half-speed agreement bound (consistent with P8NvofEdgeDiscontinuous's 0.5 * maxSpd).
+						const double agreeTol = std::fmax(nvofFloor, 0.5 * stepSpd);
+						if (err <= agreeTol)
+						{
+							dNvof2 = -0.5;
+							nvofOk = true;
+						}
+						else if (stepSpd > 2.0 * agreeTol && nvofSpd > 2.0 * agreeTol &&
+							(rawStepX * nvofX + rawStepY * nvofY) < 0.0)
+						{
+							dNvof2 = 2.0;
+						}
+					}
+				}
+
 				double dKin2 = 0.0;
+				double dKin2Lens = 0.0;
 				bool usedProjGate = false;
 				if (isSeedSinglePoint)
 				{
@@ -2378,11 +2476,20 @@ namespace FastObjects
 							}
 					}
 					dKin2 = dist2 / std::fmax(maxJump * maxJump / kChi2Dof2_99, 1.0);
+					dKin2Lens = dKin2;
 				}
 				else
 				{
-					const double totalVar = sVar + sigObs * sigObs;
-					dKin2 = dist2 / std::fmax(totalVar, 1e-6);
+					const double totalVar = std::fmax(sVar + sigObs * sigObs, 1e-6);
+					dKin2 = dist2 / totalVar;
+					dKin2Lens = dKin2;
+					if (inLensRegime || priorLensPropVar > 0.0)
+					{
+						const double ePar = dx * lensAxisX + dy * lensAxisY;
+						const double ePerp = -dx * lensAxisY + dy * lensAxisX;
+						const double parVar = totalVar + (inLensRegime ? lensVar : 0.0) + priorLensPropVar;
+						dKin2Lens = (ePar * ePar) / parVar + (ePerp * ePerp) / totalVar;
+					}
 
 					// Check 2.5D pinhole projective gate when radius is evolving consistently with approaching/receding motion.
 					if (hasProjPred && b.radiusPx > 0.5f)
@@ -2407,15 +2514,99 @@ namespace FastObjects
 							if (pKin2 < dKin2)
 							{
 								dKin2 = pKin2;
+								if (pKin2 < dKin2Lens) dKin2Lens = pKin2;
 								usedProjGate = true;
 							}
 						}
 					}
-					if (dKin2 > kChi2Dof2_99)
+					// Fast kinematic pre-reject before Stage B.5 template correlation (impossible even with lens corroboration).
+					if (std::fmin(dKin2, dKin2Lens) > kChi2Dof2_99)
+					{
+						diagReject(6);
+						continue;
+					}
+				}
+
+				// M9: Stage B.5 masked template continuity check during association (adjacent frame pairs).
+				double dTemplate2 = 0.0;
+				bool templateOk = false;
+				const bool hasAssocFloat = (curObs.assocLumaPrev != nullptr && curObs.assocLumaCur != nullptr);
+				const bool hasAssocU16 = (!hasAssocFloat && curObs.assocLumaPrevU16 != nullptr && curObs.assocLumaCurU16 != nullptr);
+				if (cfg.enableAssociationTemplateCheck &&
+					(hasAssocFloat || hasAssocU16) &&
+					curObs.assocLumaW > 0 && curObs.assocLumaH > 0 && curObs.assocLumaScale > 0.0f &&
+					lastPt.frameIndex + 1u == curObs.frameIndex &&
+					!polarityFlipped)
+				{
+					float tplCorr = 0.0f;
+					const bool tplOk = hasAssocFloat
+						? ComputeMaskedTemplateCorrelation(
+							curObs.assocLumaPrev, curObs.assocLumaCur,
+							curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
+							lastPt.blob, b, tplCorr)
+						: ComputeMaskedTemplateCorrelationU16(
+							curObs.assocLumaPrevU16, curObs.assocLumaCurU16,
+							curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
+							lastPt.blob, b, tplCorr);
+					if (tplOk)
+					{
+						if (tplCorr >= 0.5f)
 						{
-							diagReject(6);
+							dTemplate2 = -0.5 * static_cast<double>(tplCorr);
+							templateOk = true;
+						}
+						else if (tplCorr < 0.0f)
+						{
+							if (!trk.confirmed)
+							{
+								++lastTemplateRejected_;
+								diagReject(9);
+								continue;
+							}
+							dTemplate2 = 4.0 * static_cast<double>(-tplCorr);
+						}
+					}
+				}
+
+				// Independent corroboration gates for Det-M1 lens-regime & background-shift tolerance.
+				const bool edgeCorroborated = trk.confirmed || templateOk || nvofOk;
+				const bool lensCorroborated = inLensRegime && (templateOk || nvofOk);
+				bool usedLensTolerance = lensCorroborated;
+
+				if (!isSeedSinglePoint)
+				{
+					if ((lensCorroborated || priorLensPropVar > 0.0) && dKin2Lens < dKin2)
+					{
+						dKin2 = dKin2Lens;
+						if (lensCorroborated)
+							usedLensTolerance = true;
+					}
+					if (dKin2 > kChi2Dof2_99)
+					{
+						diagReject(6);
+						continue;
+					}
+				}
+
+				// Unconfirmed birth 2.5D geometric size consistency (Rule 1: elementary 2x perspective factor bound
+				// plus exact Nyquist 0.5-half-res-pixel (+1.0 source px = 1 half-res pixel diameter) contour
+				// quantization slack; softened only when corroborated in the lens regime where crescent erosion shrinks r).
+				if (!trk.confirmed && trk.historyCount < 3)
+				{
+					constexpr double kRadiusQuantSlackPx = 1.0; // Half of one half-res working pixel pitch (sourceScale / 2)
+					const double rPrevEff = std::fmax(1.0, trk.emaRadiusPx);
+					const double rObsEff = std::fmax(1.0, static_cast<double>(b.radiusPx));
+					const double rMin = std::fmin(rPrevEff, rObsEff);
+					const double rMax = std::fmax(rPrevEff, rObsEff);
+					if (rMax > 2.0 * rMin + kRadiusQuantSlackPx)
+					{
+						if (!lensCorroborated)
+						{
+							diagReject(2);
 							continue;
 						}
+						usedLensTolerance = true;
+					}
 				}
 
 				// Conserved flux term: luma flux for luma-dominant balls; chroma flux for isoluminant chroma balls.
@@ -2443,7 +2634,26 @@ namespace FastObjects
 					}
 					const double lnDiff = std::log(obsFluxMag) - std::log(trkFluxMag);
 					const double invSnr2 = 1.0 / std::fmax(1.0, static_cast<double>(b.intSnr * b.intSnr));
-					const double varLnFlux = 2.0 * invSnr2 + 2.0 / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
+					double varLnFlux = 2.0 * invSnr2 + 2.0 / std::fmax(1.0, static_cast<double>(b.areaHalfPx));
+					if (lumaReliable && edgeCorroborated)
+					{
+						// Exact physics: F = (I_obj - I_bg) * A => delta(ln F) ~ dBg / max(avgContrast, sigma_Y).
+						const double dBg = std::fabs(static_cast<double>(b.meanBgLuma) - trk.lastBgLuma);
+						if (dBg > 0.0)
+						{
+							const double refArea = std::fmax(1.0, static_cast<double>(lastPt.blob.areaHalfPx));
+							const double avgContrast = std::fabs(trk.emaFlux) / refArea;
+							const double obsArea = std::fmax(1.0, static_cast<double>(b.areaHalfPx));
+							const double effSnr = std::fmax(1.0, static_cast<double>(b.lumaIntSnr > 0.0f ? b.lumaIntSnr : b.intSnr));
+							const double estSigmaY = std::fmax(
+								obsFluxMag / (effSnr * std::sqrt(obsArea)),
+								std::fmax(cfg.QuantizationSigma(), 1e-6));
+							const double bgRatio = dBg / std::fmax(avgContrast, estSigmaY);
+							varLnFlux += bgRatio * bgRatio;
+							if (dBg > estSigmaY)
+								usedLensTolerance = true;
+						}
+					}
 					dFlux2 = (lnDiff * lnDiff) / std::fmax(varLnFlux, 0.04);
 					if (polarityFlipped)
 					{
@@ -2462,12 +2672,21 @@ namespace FastObjects
 				// Minor-axis radius invariance term (uses projective predicted radius when depth is changing).
 				const double refRadius = (hasProjPred && usedProjGate) ? rPred : trk.emaRadiusPx;
 				const double dr = static_cast<double>(b.radiusPx) - refRadius;
-				const double dRad2 = (dr * dr) / varR;
+				double dRad2 = (dr * dr) / varR;
 				if (dRad2 > 16.0)
+				{
+					if (lensCorroborated)
+					{
+						// Corroborated lens-regime crescent erosion softens hard radius veto into bounded soft cost.
+						dRad2 = 4.0;
+						usedLensTolerance = true;
+					}
+					else
 					{
 						diagReject(8);
 						continue;
 					}
+				}
 
 				// Optional chroma contrast distance.
 				double dChroma2 = 0.0;
@@ -2479,72 +2698,14 @@ namespace FastObjects
 					dChroma2 = (dcb * dcb + dcr * dcr) / cVar;
 				}
 
-				// M9: Stage B.5 masked template continuity check during association (adjacent frame pairs).
-				double dTemplate2 = 0.0;
-				bool templateOk = false;
-				if (cfg.enableAssociationTemplateCheck &&
-					curObs.assocLumaPrev != nullptr && curObs.assocLumaCur != nullptr &&
-					curObs.assocLumaW > 0 && curObs.assocLumaH > 0 && curObs.assocLumaScale > 0.0f &&
-					lastPt.frameIndex + 1u == curObs.frameIndex &&
-					!polarityFlipped)
-				{
-					float tplCorr = 0.0f;
-					if (ComputeMaskedTemplateCorrelation(
-						curObs.assocLumaPrev, curObs.assocLumaCur,
-						curObs.assocLumaW, curObs.assocLumaH, curObs.assocLumaScale,
-						lastPt.blob, b, tplCorr))
-					{
-						if (tplCorr >= 0.5f)
-						{
-							dTemplate2 = -0.5 * static_cast<double>(tplCorr);
-							templateOk = true;
-						}
-						else if (tplCorr < 0.0f)
-						{
-							if (!trk.confirmed)
-							{
-								++lastTemplateRejected_;
-								diagReject(9);
-								continue;
-							}
-							dTemplate2 = 4.0 * static_cast<double>(-tplCorr);
-						}
-					}
-				}
-
-				// M9: Shared P7 NVOF vector agreement evidence (soft bonus on agreement, soft penalty on clear reversal).
-				double dNvof2 = 0.0;
-				bool nvofOk = false;
-				if (b.hasNvofVector && lastPt.frameIndex + 1u == curObs.frameIndex)
-				{
-					const double nvofFloor = std::fmax(3.0 * std::fmax(curObs.camSigmaPx, 1.0), 1.0);
-					if (static_cast<double>(b.nvofResSpeedPx) >= nvofFloor)
-					{
-						const double rawStepX = static_cast<double>(b.cx) - static_cast<double>(lastPt.blob.cx);
-						const double rawStepY = static_cast<double>(b.cy) - static_cast<double>(lastPt.blob.cy);
-						const double stepSpd = std::hypot(rawStepX, rawStepY);
-						const double nvofX = static_cast<double>(b.nvofDispX);
-						const double nvofY = static_cast<double>(b.nvofDispY);
-						const double nvofSpd = std::hypot(nvofX, nvofY);
-						const double err = std::hypot(rawStepX - nvofX, rawStepY - nvofY);
-						// Elementary half-speed agreement bound (consistent with P8NvofEdgeDiscontinuous's 0.5 * maxSpd).
-						const double agreeTol = std::fmax(nvofFloor, 0.5 * stepSpd);
-						if (err <= agreeTol)
-						{
-							dNvof2 = -0.5;
-							nvofOk = true;
-						}
-						else if (stepSpd > 2.0 * agreeTol && nvofSpd > 2.0 * agreeTol &&
-							(rawStepX * nvofX + rawStepY * nvofY) < 0.0)
-						{
-							dNvof2 = 2.0;
-						}
-					}
-				}
-
 				pairPolarityFlip[m][k] = polarityFlipped;
 				pairTemplateVerified[m][k] = templateOk;
 				pairNvofSupported[m][k] = nvofOk;
+				pairLensCorroborated[m][k] = lensCorroborated;
+				pairUsedLensTolerance[m][k] = usedLensTolerance;
+				pairLensVar[m][k] = lensCorroborated ? lensVar : 0.0;
+				pairLensAxisX[m][k] = lensAxisX;
+				pairLensAxisY[m][k] = lensAxisY;
 				kinCost[m][k] = isSeedSinglePoint ? 0.0 : dKin2;
 				cost[m][k] = std::fmax(0.0, dKin2 + dFlux2 + dRad2 + dChroma2 + dPolarity2 + dTemplate2 + dNvof2 - SessionPriorBonus(cfg, b));
 			}
@@ -2639,6 +2800,11 @@ namespace FastObjects
 				pt.templateVerified = pairTemplateVerified[m][k];
 				pt.nvofSupported = pairNvofSupported[m][k];
 				pt.polarityFlipped = pairPolarityFlip[m][k];
+				pt.lensCorroborated = pairLensCorroborated[m][k];
+				pt.usedLensTolerance = pairUsedLensTolerance[m][k];
+				pt.lensVarPx2 = pairLensVar[m][k];
+				pt.lensAxisX = pairLensAxisX[m][k];
+				pt.lensAxisY = pairLensAxisY[m][k];
 				pt.valid = true;
 				if (pt.polarityFlipped)
 					trk.polarityFlipSurvived = true;
@@ -2830,19 +2996,47 @@ namespace FastObjects
 				if (!outTrk.active || outTrk.historyCount < 2 || outTrk.coastFrames > 0)
 					continue;
 				const TrackPoint& outFirst = outTrk.history[0];
-				if (outFirst.frameIndex <= inLast.frameIndex || outFirst.frameIndex > inLast.frameIndex + 2)
+				if (outFirst.frameIndex <= inLast.frameIndex)
 					continue;
+				if (inTrk.confirmed && curObs.dtFromPrevSec > 0.0)
+				{
+					const uint64_t occCap = static_cast<uint64_t>(
+						FramesForSeconds(kOcclusionCoastSec, curObs.dtFromPrevSec, 1u, static_cast<uint32_t>(kWindowBackMax)));
+					const uint64_t maxGap = std::max<uint64_t>(2u, occCap + 1u);
+					const double gapSec = outFirst.timestampSec - inLast.timestampSec;
+					if (outFirst.frameIndex > inLast.frameIndex + maxGap ||
+						gapSec > kOcclusionCoastSec + curObs.dtFromPrevSec + 1e-6)
+						continue;
+				}
+				else if (outFirst.frameIndex > inLast.frameIndex + 2)
+				{
+					continue;
+				}
 
 				// Appearance compatibility check (polarity, luma/chroma flux, radius).
+				// Det-M1: Respect enableConfirmedPolarityRelax / background-crossing polarity flip for confirmed tracks.
+				bool stitchPolarityFlip = false;
 				if (inTrk.polarity != 0 && outTrk.polarity != 0 && inTrk.polarity != outTrk.polarity)
-					continue;
-				if (inTrk.polarity != 0 && outTrk.polarity != 0)
+				{
+					const double bgShift = std::fabs(static_cast<double>(outFirst.blob.meanBgLuma) - inTrk.lastBgLuma);
+					const double avgContrast = std::fabs(inTrk.emaFlux) / std::fmax(1.0, static_cast<double>(inLast.blob.areaHalfPx));
+					const bool bgCrossed = (bgShift > 0.5 * avgContrast);
+					if (inTrk.confirmed && (cfg.enableConfirmedPolarityRelax || bgCrossed))
+					{
+						stitchPolarityFlip = true;
+					}
+					else
+					{
+						continue;
+					}
+				}
+				if (!stitchPolarityFlip && inTrk.polarity != 0 && outTrk.polarity != 0)
 				{
 					const double fluxRatio = std::fabs(inTrk.emaFlux) / std::fmax(1e-6, std::fabs(outTrk.emaFlux));
 					if (fluxRatio < 0.25 || fluxRatio > 4.0)
 						continue;
 				}
-				else if (inTrk.hasChroma && outTrk.hasChroma && inTrk.emaChromaFlux > 1e-6 && outTrk.emaChromaFlux > 1e-6)
+				else if (!stitchPolarityFlip && inTrk.hasChroma && outTrk.hasChroma && inTrk.emaChromaFlux > 1e-6 && outTrk.emaChromaFlux > 1e-6)
 				{
 					const double fluxRatio = inTrk.emaChromaFlux / outTrk.emaChromaFlux;
 					if (fluxRatio < 0.25 || fluxRatio > 4.0)
@@ -2904,12 +3098,26 @@ namespace FastObjects
 								inTrk.history[s] = inTrk.history[s + 1];
 							inTrk.historyCount = kWindowRingCapacity - 1;
 						}
-						inTrk.history[inTrk.historyCount++] = outTrk.history[h];
+						TrackPoint appended = outTrk.history[h];
+						if (h == 0 && stitchPolarityFlip)
+							appended.polarityFlipped = true;
+						inTrk.history[inTrk.historyCount++] = appended;
 					}
 					inTrk.coastFrames = 0;
 					inTrk.coastElapsedSec = 0.0;
+					inTrk.occludedByP8 = false;
+					inTrk.occludedCoastFrames = 0;
 					inTrk.lastType = TrajectoryType::Impulse;
 					inTrk.confirmed = true;
+					if (stitchPolarityFlip)
+					{
+						inTrk.polarityFlipSurvived = true;
+						inTrk.polarityFlipStitched = true;
+						if (outTrk.polarity != 0)
+							inTrk.polarity = outTrk.polarity;
+						inTrk.emaFlux = outTrk.emaFlux;
+						inTrk.lastBgLuma = outTrk.lastBgLuma;
+					}
 					outTrk = TrackRecord{};
 					break;
 				}
@@ -3034,12 +3242,20 @@ namespace FastObjects
 					ey = 0.0;
 				}
 
-				// Propagated measurement covariance R_k = sigma_cent^2 * I + J_H * (camVar * I) * J_H^T.
+				// Propagated measurement covariance R_k = sigma_cent^2 * I + J_H * (camVar * I) * J_H^T (+ 1D lens axis variance if corroborated).
 				const double sigCent = CramerRaoCentroidSigmaPx(pt.blob);
 				const double c2 = sigCent * sigCent;
-				const double rXX = c2 + camVar * (jac[0] * jac[0] + jac[1] * jac[1]);
-				const double rXY = camVar * (jac[0] * jac[2] + jac[1] * jac[3]);
-				const double rYY = c2 + camVar * (jac[2] * jac[2] + jac[3] * jac[3]);
+				double rXX = c2 + camVar * (jac[0] * jac[0] + jac[1] * jac[1]);
+				double rXY = camVar * (jac[0] * jac[2] + jac[1] * jac[3]);
+				double rYY = c2 + camVar * (jac[2] * jac[2] + jac[3] * jac[3]);
+				if (pt.lensCorroborated && pt.lensVarPx2 > 0.0)
+				{
+					const double lax = jac[0] * pt.lensAxisX + jac[1] * pt.lensAxisY;
+					const double lay = jac[2] * pt.lensAxisX + jac[3] * pt.lensAxisY;
+					rXX += pt.lensVarPx2 * lax * lax;
+					rXY += pt.lensVarPx2 * lax * lay;
+					rYY += pt.lensVarPx2 * lay * lay;
+				}
 
 				WindowSample& ws = win[winCount];
 				ws.tauSec = pt.timestampSec - targetObs.timestampSec;
@@ -3079,9 +3295,10 @@ namespace FastObjects
 
 			TrajectoryClassification cls;
 			bool fastTwoFrameBirth = false;
+			bool corroboratedSharpBirth = false;
 			if (winCount == 2)
 			{
-				// M7-3: Overdetermined 2-frame high-SNR streak-aligned airborne birth promotion (DOF >= 1).
+				// M7-3 + Det-M1: Overdetermined 2-frame high-SNR streak-aligned OR NVOF+template corroborated sharp-ball birth.
 				// Never coast a 2-frame birth and never promote trk.confirmed until >= 3 frames pass BIC.
 				if (isCoastingAtTarget || targetPtIdx < 0 ||
 					!TryFastTwoFrameStreakBirth(
@@ -3089,13 +3306,18 @@ namespace FastObjects
 						win[0], win[1],
 						trk.history[winHistIdx[0]].blob,
 						trk.history[winHistIdx[1]].blob,
+						trk.history[winHistIdx[1]].templateVerified,
+						targetObs.camSigmaPx,
 						pairSeconds,
 						targetObs.picture,
-						cls))
+						cls,
+						corroboratedSharpBirth))
 				{
 					continue;
 				}
 				fastTwoFrameBirth = true;
+				if (corroboratedSharpBirth)
+					++outSet.diag.corroboratedTwoFrameBirths;
 			}
 			else if (winCount < 3)
 			{
@@ -3249,6 +3471,10 @@ namespace FastObjects
 				outTrk.flags |= TrackFlags::kTemplateVerified;
 			if (trk.polarityFlipSurvived || (targetPtIdx >= 0 && trk.history[targetPtIdx].polarityFlipped))
 				outTrk.flags |= TrackFlags::kPolarityFlipSurvived;
+			if (targetPtIdx >= 0 && trk.history[targetPtIdx].usedLensTolerance)
+				++outSet.diag.lensCorroboratedAssociations;
+			if (trk.polarityFlipStitched)
+				++outSet.diag.polarityFlipStitches;
 
 			if (targetPtIdx >= 0)
 			{

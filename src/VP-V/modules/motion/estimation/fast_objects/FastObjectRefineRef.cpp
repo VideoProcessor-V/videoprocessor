@@ -19,7 +19,20 @@ namespace FastObjects
 		constexpr float kMinZnccAcceptance = 0.25f; // Elementary 1/4 correlation floor
 		constexpr float kMaxSearchRadiusPx = 64.0f; // Bounds ROI patch memory while covering 3*sigma + r_est
 
-		inline float SampleBilinearClamp(const float* img, int w, int h, float x, float y)
+		struct LumaPlaneView
+		{
+			const float* f32 = nullptr;
+			const uint16_t* u16 = nullptr;
+
+			bool Valid() const { return f32 != nullptr || u16 != nullptr; }
+			inline float At(size_t idx) const
+			{
+				constexpr float kInvU16 = 1.0f / 65535.0f;
+				return f32 ? f32[idx] : (static_cast<float>(u16[idx]) * kInvU16);
+			}
+		};
+
+		inline float SampleBilinearClamp(const LumaPlaneView& img, int w, int h, float x, float y)
 		{
 			if (!CameraModel::IsFiniteBits(x)) x = 0.0f;
 			if (!CameraModel::IsFiniteBits(y)) y = 0.0f;
@@ -35,10 +48,10 @@ namespace FastObjects
 			const float fy = y - static_cast<float>(y0);
 			const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(w);
 			const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(w);
-			const float a = img[r0 + static_cast<size_t>(x0)];
-			const float b = img[r0 + static_cast<size_t>(x1)];
-			const float c = img[r1 + static_cast<size_t>(x0)];
-			const float d = img[r1 + static_cast<size_t>(x1)];
+			const float a = img.At(r0 + static_cast<size_t>(x0));
+			const float b = img.At(r0 + static_cast<size_t>(x1));
+			const float c = img.At(r1 + static_cast<size_t>(x0));
+			const float d = img.At(r1 + static_cast<size_t>(x1));
 			return (a * (1.0f - fx) + b * fx) * (1.0f - fy) + (c * (1.0f - fx) + d * fx) * fy;
 		}
 
@@ -56,7 +69,7 @@ namespace FastObjects
 		// Convolve an ROI patch with a unit-area 1D line PSF of length `lenSamples` along unit vector (ax, ay),
 		// sampling directly from the full source plane (offset originX, originY) so blur wings never truncate at ROI borders.
 		void Apply1DLineBlurFromPlane(
-			const float* fullPlane, int fullW, int fullH,
+			const LumaPlaneView& fullPlane, int fullW, int fullH,
 			int originX, int originY, int roiW, int roiH,
 			float lenSamples, float ax, float ay,
 			std::vector<float>& dst)
@@ -247,8 +260,10 @@ namespace FastObjects
 		out.vx = in.predVx;
 		out.vy = in.predVy;
 
+		const LumaPlaneView planeA{ in.lumaA, in.lumaAU16 };
+		const LumaPlaneView planeB{ in.lumaB, in.lumaBU16 };
 		// Transparent kCentroidVector fallback for missing planes or tiny discs (r_est < 3 px).
-		if (!in.lumaA || !in.lumaB || in.width <= 0 || in.height <= 0 || !(in.planeScale > 0.0f) ||
+		if (!planeA.Valid() || !planeB.Valid() || in.width <= 0 || in.height <= 0 || !(in.planeScale > 0.0f) ||
 			in.radiusPx < kMinRadiusForZnccPx)
 		{
 			out.usedCentroidFallback = true;
@@ -341,7 +356,7 @@ namespace FastObjects
 				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(wA) + static_cast<size_t>(x);
 
 				const bool onMask = MaskContainsPoint(box, in.maskBits, in.hasMaskBits, sx, sy);
-				float valA = SampleBilinearClamp(in.lumaA, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
+				float valA = SampleBilinearClamp(planeA, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
 				if (onMask)
 				{
 					ws.maskA[idx] = 1;
@@ -354,7 +369,7 @@ namespace FastObjects
 					CameraModel::Apply(in.camAToB, static_cast<double>(sx) - picCx, static_cast<double>(sy) - picCy, &wx, &wy);
 					const float bx = static_cast<float>((wx + picCx) * invScale - 0.5);
 					const float by = static_cast<float>((wy + picCy) * invScale - 0.5);
-					valA -= SampleBilinearClamp(in.lumaB, in.width, in.height, bx, by);
+					valA -= SampleBilinearClamp(planeB, in.width, in.height, bx, by);
 				}
 				ws.patchA[idx] = valA;
 			}
@@ -375,7 +390,7 @@ namespace FastObjects
 			{
 				const int px = bx0 + x;
 				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(wB) + static_cast<size_t>(x);
-				ws.patchB[idx] = SampleBilinearClamp(in.lumaB, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
+				ws.patchB[idx] = SampleBilinearClamp(planeB, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
 			}
 		}
 
@@ -391,12 +406,12 @@ namespace FastObjects
 			const float uy = (axisNorm > 1e-6f) ? (in.blurAxisY / axisNorm) : std::sin(in.streakAngleRad);
 			if (deltaBlurSamples > 0.0f)
 			{
-				Apply1DLineBlurFromPlane(in.lumaA, in.width, in.height, ax0, ay0, wA, hA, deltaBlurSamples, ux, uy, ws.patchABlurred);
+				Apply1DLineBlurFromPlane(planeA, in.width, in.height, ax0, ay0, wA, hA, deltaBlurSamples, ux, uy, ws.patchABlurred);
 				fullA = ws.patchABlurred.data();
 			}
 			else
 			{
-				Apply1DLineBlurFromPlane(in.lumaB, in.width, in.height, bx0, by0, wB, hB, -deltaBlurSamples, ux, uy, ws.patchBBlurred);
+				Apply1DLineBlurFromPlane(planeB, in.width, in.height, bx0, by0, wB, hB, -deltaBlurSamples, ux, uy, ws.patchBBlurred);
 				fullB = ws.patchBBlurred.data();
 			}
 			out.usedDifferentialBlur = true;
@@ -636,6 +651,124 @@ namespace FastObjects
 		out.usedCentroidFallback = false;
 	}
 
+	namespace
+	{
+		bool ComputeMaskedTemplateCorrelationView(
+			const LumaPlaneView& lumaPrev,
+			const LumaPlaneView& lumaCur,
+			int width,
+			int height,
+			float planeScale,
+			const BlobCandidate& prevBlob,
+			const BlobCandidate& curBlob,
+			float& outCorr)
+		{
+			outCorr = 0.0f;
+			if (!lumaPrev.Valid() || !lumaCur.Valid() || width <= 0 || height <= 0 || !(planeScale > 0.0f))
+				return false;
+			if (prevBlob.radiusPx < kMinRadiusForZnccPx || curBlob.radiusPx < kMinRadiusForZnccPx)
+				return false;
+			if (prevBlob.polarity == 0 || curBlob.polarity == 0)
+				return false;
+
+			const float invScale = 1.0f / planeScale;
+			const float radSamples = std::fmax(prevBlob.radiusPx, curBlob.radiusPx) * invScale;
+			// Compact stack-allocated square ROI (<= 29x29 working samples = 58x58 src px at P1, zero heap allocs).
+			// Blobs wider than this stack ROI cleanly abstain from association template correlation rather than silently cropping.
+			constexpr int kPatchMaxSide = 29;
+			constexpr int kPatchMaxBuf = kPatchMaxSide * kPatchMaxSide;
+			constexpr int kPadB = 1; // +/-1 working-sample centroid jitter tolerance
+			constexpr int kPatchMaxSideB = kPatchMaxSide + 2 * kPadB;
+			constexpr int kPatchMaxBufB = kPatchMaxSideB * kPatchMaxSideB;
+
+			const int rawHalfR = static_cast<int>(std::ceil(radSamples)) + 1;
+			const int halfR = (rawHalfR < 2) ? 2 : rawHalfR;
+			if (halfR > (kPatchMaxSide - 1) / 2)
+				return false;
+			const int sideA = 2 * halfR + 1;
+			const int sideB = sideA + 2 * kPadB;
+
+			const float prevCxS = prevBlob.cx * invScale - 0.5f;
+			const float prevCyS = prevBlob.cy * invScale - 0.5f;
+			const float curCxS = curBlob.cx * invScale - 0.5f;
+			const float curCyS = curBlob.cy * invScale - 0.5f;
+
+			if (prevCxS < static_cast<float>(halfR) || prevCxS > static_cast<float>(width - 1 - halfR) ||
+				prevCyS < static_cast<float>(halfR) || prevCyS > static_cast<float>(height - 1 - halfR) ||
+				curCxS < static_cast<float>(halfR + kPadB) || curCxS > static_cast<float>(width - 1 - halfR - kPadB) ||
+				curCyS < static_cast<float>(halfR + kPadB) || curCyS > static_cast<float>(height - 1 - halfR - kPadB))
+			{
+				return false;
+			}
+
+			float patchA[kPatchMaxBuf];
+			uint8_t maskA[kPatchMaxBuf];
+			float patchB[kPatchMaxBufB];
+
+			// Minimum mask disc radius in working samples: half of kMinRadiusForZnccPx (exact P1 half-res scale).
+			constexpr float kMinMaskDiscRadSamples = 0.5f * kMinRadiusForZnccPx;
+			const float discR2 = std::fmax(radSamples * radSamples, kMinMaskDiscRadSamples * kMinMaskDiscRadSamples);
+			int maskCount = 0;
+			for (int py = 0; py < sideA; ++py)
+			{
+				const float dy = static_cast<float>(py - halfR);
+				const float sy = prevCyS + dy;
+				const float srcY = (sy + 0.5f) * planeScale;
+				for (int px = 0; px < sideA; ++px)
+				{
+					const float dx = static_cast<float>(px - halfR);
+					const float sx = prevCxS + dx;
+					const float srcX = (sx + 0.5f) * planeScale;
+					const int idx = py * sideA + px;
+					patchA[idx] = SampleBilinearClamp(lumaPrev, width, height, sx, sy);
+
+					bool inMask = (dx * dx + dy * dy <= discR2);
+					if (prevBlob.hasMaskBits && !prevBlob.maskBox.Empty())
+					{
+						inMask = inMask || MaskContainsPoint(prevBlob.maskBox, prevBlob.maskBits, true, srcX, srcY);
+					}
+					maskA[idx] = inMask ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+					if (inMask)
+						++maskCount;
+				}
+			}
+			if (maskCount < 4)
+				return false;
+
+			for (int py = 0; py < sideB; ++py)
+			{
+				const float sy = curCyS + static_cast<float>(py - halfR - kPadB);
+				for (int px = 0; px < sideB; ++px)
+				{
+					const float sx = curCxS + static_cast<float>(px - halfR - kPadB);
+					patchB[py * sideB + px] = SampleBilinearClamp(lumaCur, width, height, sx, sy);
+				}
+			}
+
+			bool anyValid = false;
+			float bestCorr = -2.0f;
+			for (int oy = 0; oy <= 2 * kPadB; ++oy)
+			{
+				for (int ox = 0; ox <= 2 * kPadB; ++ox)
+				{
+					float zncc = 0.0f;
+					if (EvalMaskedZncc(patchA, maskA, sideA, sideA, patchB, sideB, sideB, ox, oy, zncc))
+					{
+						if (!anyValid || zncc > bestCorr)
+						{
+							anyValid = true;
+							bestCorr = zncc;
+						}
+					}
+				}
+			}
+			if (!anyValid)
+				return false;
+			outCorr = bestCorr;
+			return true;
+		}
+	}
+
 	bool ComputeMaskedTemplateCorrelation(
 		const float* lumaPrev,
 		const float* lumaCur,
@@ -646,108 +779,25 @@ namespace FastObjects
 		const BlobCandidate& curBlob,
 		float& outCorr)
 	{
-		outCorr = 0.0f;
-		if (!lumaPrev || !lumaCur || width <= 0 || height <= 0 || !(planeScale > 0.0f))
-			return false;
-		if (prevBlob.radiusPx < kMinRadiusForZnccPx || curBlob.radiusPx < kMinRadiusForZnccPx)
-			return false;
-		if (prevBlob.polarity == 0 || curBlob.polarity == 0)
-			return false;
+		return ComputeMaskedTemplateCorrelationView(
+			LumaPlaneView{ lumaPrev, nullptr },
+			LumaPlaneView{ lumaCur, nullptr },
+			width, height, planeScale, prevBlob, curBlob, outCorr);
+	}
 
-		const float invScale = 1.0f / planeScale;
-		const float radSamples = std::fmax(prevBlob.radiusPx, curBlob.radiusPx) * invScale;
-		// Compact stack-allocated square ROI (<= 29x29 working samples = 58x58 src px at P1, zero heap allocs).
-		// Blobs wider than this stack ROI cleanly abstain from association template correlation rather than silently cropping.
-		constexpr int kPatchMaxSide = 29;
-		constexpr int kPatchMaxBuf = kPatchMaxSide * kPatchMaxSide;
-		constexpr int kPadB = 1; // +/-1 working-sample centroid jitter tolerance
-		constexpr int kPatchMaxSideB = kPatchMaxSide + 2 * kPadB;
-		constexpr int kPatchMaxBufB = kPatchMaxSideB * kPatchMaxSideB;
-
-		const int rawHalfR = static_cast<int>(std::ceil(radSamples)) + 1;
-		const int halfR = (rawHalfR < 2) ? 2 : rawHalfR;
-		if (halfR > (kPatchMaxSide - 1) / 2)
-			return false;
-		const int sideA = 2 * halfR + 1;
-		const int sideB = sideA + 2 * kPadB;
-
-		const float prevCxS = prevBlob.cx * invScale - 0.5f;
-		const float prevCyS = prevBlob.cy * invScale - 0.5f;
-		const float curCxS = curBlob.cx * invScale - 0.5f;
-		const float curCyS = curBlob.cy * invScale - 0.5f;
-
-		if (prevCxS < static_cast<float>(halfR) || prevCxS > static_cast<float>(width - 1 - halfR) ||
-			prevCyS < static_cast<float>(halfR) || prevCyS > static_cast<float>(height - 1 - halfR) ||
-			curCxS < static_cast<float>(halfR + kPadB) || curCxS > static_cast<float>(width - 1 - halfR - kPadB) ||
-			curCyS < static_cast<float>(halfR + kPadB) || curCyS > static_cast<float>(height - 1 - halfR - kPadB))
-		{
-			return false;
-		}
-
-		float patchA[kPatchMaxBuf];
-		uint8_t maskA[kPatchMaxBuf];
-		float patchB[kPatchMaxBufB];
-
-		// Minimum mask disc radius in working samples: half of kMinRadiusForZnccPx (exact P1 half-res scale).
-		constexpr float kMinMaskDiscRadSamples = 0.5f * kMinRadiusForZnccPx;
-		const float discR2 = std::fmax(radSamples * radSamples, kMinMaskDiscRadSamples * kMinMaskDiscRadSamples);
-		int maskCount = 0;
-		for (int py = 0; py < sideA; ++py)
-		{
-			const float dy = static_cast<float>(py - halfR);
-			const float sy = prevCyS + dy;
-			const float srcY = (sy + 0.5f) * planeScale;
-			for (int px = 0; px < sideA; ++px)
-			{
-				const float dx = static_cast<float>(px - halfR);
-				const float sx = prevCxS + dx;
-				const float srcX = (sx + 0.5f) * planeScale;
-				const int idx = py * sideA + px;
-				patchA[idx] = SampleBilinearClamp(lumaPrev, width, height, sx, sy);
-
-				bool inMask = (dx * dx + dy * dy <= discR2);
-				if (prevBlob.hasMaskBits && !prevBlob.maskBox.Empty())
-				{
-					inMask = inMask || MaskContainsPoint(prevBlob.maskBox, prevBlob.maskBits, true, srcX, srcY);
-				}
-				maskA[idx] = inMask ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
-				if (inMask)
-					++maskCount;
-			}
-		}
-		if (maskCount < 4)
-			return false;
-
-		for (int py = 0; py < sideB; ++py)
-		{
-			const float sy = curCyS + static_cast<float>(py - halfR - kPadB);
-			for (int px = 0; px < sideB; ++px)
-			{
-				const float sx = curCxS + static_cast<float>(px - halfR - kPadB);
-				patchB[py * sideB + px] = SampleBilinearClamp(lumaCur, width, height, sx, sy);
-			}
-		}
-
-		bool anyValid = false;
-		float bestCorr = -2.0f;
-		for (int oy = 0; oy <= 2 * kPadB; ++oy)
-		{
-			for (int ox = 0; ox <= 2 * kPadB; ++ox)
-			{
-				float zncc = 0.0f;
-				if (EvalMaskedZncc(patchA, maskA, sideA, sideA, patchB, sideB, sideB, ox, oy, zncc))
-				{
-					if (!anyValid || zncc > bestCorr)
-					{
-						anyValid = true;
-						bestCorr = zncc;
-					}
-				}
-			}
-		}
-		if (!anyValid)
-			return false;
-		outCorr = bestCorr;
-		return true;
+	bool ComputeMaskedTemplateCorrelationU16(
+		const uint16_t* lumaPrevU16,
+		const uint16_t* lumaCurU16,
+		int width,
+		int height,
+		float planeScale,
+		const BlobCandidate& prevBlob,
+		const BlobCandidate& curBlob,
+		float& outCorr)
+	{
+		return ComputeMaskedTemplateCorrelationView(
+			LumaPlaneView{ nullptr, lumaPrevU16 },
+			LumaPlaneView{ nullptr, lumaCurU16 },
+			width, height, planeScale, prevBlob, curBlob, outCorr);
 	}
 }

@@ -5,6 +5,7 @@
 #endif
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectHostConnection.h>
 
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VramUsers.h>
@@ -438,18 +439,37 @@ namespace FastObjects
 		return true;
 	}
 
+	std::shared_ptr<FastObjectAsyncWorker> FastObjectHostConnection::AcquireWorker() const
+	{
+		std::lock_guard<std::mutex> lock(snapshotMutex_);
+		return asyncWorker_;
+	}
+
 	bool FastObjectHostConnection::TrackSetForFrame(uint64_t frameIndex, FastObjectTrackSet& out) const
 	{
 		if (!active_.load(std::memory_order_acquire) || frameIndex == 0u)
 			return false;
-		if (asyncWorker_.TryGetResolvedTrackSet(frameIndex, out) && out.hasFrame && out.frameIndex == frameIndex)
-			return true;
-		std::lock_guard<std::mutex> lock(snapshotMutex_);
-		if (hasPublishedTrackSet_ && publishedTrackSet_.hasFrame && publishedTrackSet_.frameIndex == frameIndex)
+		std::shared_ptr<FastObjectAsyncWorker> worker;
 		{
-			out = publishedTrackSet_;
-			return true;
+			std::lock_guard<std::mutex> lock(snapshotMutex_);
+			for (int i = static_cast<int>(resolvedHistory_.size()) - 1; i >= 0; --i)
+			{
+				if (resolvedHistory_[static_cast<size_t>(i)].hasFrame &&
+					resolvedHistory_[static_cast<size_t>(i)].frameIndex == frameIndex)
+				{
+					out = resolvedHistory_[static_cast<size_t>(i)];
+					return true;
+				}
+			}
+			if (hasPublishedTrackSet_ && publishedTrackSet_.hasFrame && publishedTrackSet_.frameIndex == frameIndex)
+			{
+				out = publishedTrackSet_;
+				return true;
+			}
+			worker = asyncWorker_;
 		}
+		if (worker && worker->TryGetResolvedTrackSet(frameIndex, out) && out.hasFrame && out.frameIndex == frameIndex)
+			return true;
 		return false;
 	}
 
@@ -465,6 +485,7 @@ namespace FastObjects
 		std::lock_guard<std::mutex> lock(snapshotMutex_);
 		publishedTrackSet_ = FastObjectTrackSet{};
 		hasPublishedTrackSet_ = false;
+		resolvedHistory_.clear();
 	}
 
 	void FastObjectHostConnection::InvalidatePendingInFlightBefore(uint64_t seq)
@@ -486,6 +507,7 @@ namespace FastObjects
 		declaredDemand_ = nullptr;
 		demandInjected_ = false;
 		declaredErasures_ = 0;
+		declaredAheadNeed_ = 0;
 	}
 
 	void FastObjectHostConnection::UpdateVramDeclaration()
@@ -521,9 +543,13 @@ namespace FastObjects
 		inFlightNext_ = 0;
 		extractWs_.reset();
 		readbackBuf_.reset();
+		dispatchPlan_.reset();
 		newestSubmittedFrame_ = 0;
 		lastSubmittedSeq_ = 0;
 		hasLastSubmittedSeq_ = false;
+		lastSubmittedTimestampSec_ = 0.0;
+		lastRenderedSeq_ = 0;
+		hasLastRenderedSeq_ = false;
 		prevPushedToWorker_ = 0;
 		hasPrevPushedToWorker_ = false;
 		lastObservedSeq_ = 0;
@@ -533,8 +559,52 @@ namespace FastObjects
 		hasResyncGen_ = false;
 		lastSrcW_ = 0;
 		lastSrcH_ = 0;
+		gpuSubmissions_ = 0;
+		dormantP7ScoutSkips_ = 0;
+		staleGpuReadbacksDiscarded_ = 0;
+		++submissionEpoch_;
 		gpuFailureReason_.clear();
 		localTrackSet_ = FastObjectTrackSet{};
+	}
+
+	void FastObjectHostConnection::ResetPipelineState(bool resetSession, ID3D11DeviceContext* contextForOldDevice)
+	{
+		++submissionEpoch_;
+		gpu_.ResetMadState();
+		if (gpu_.Available() && contextForOldDevice != nullptr && gpu_.PendingCount() > 0)
+		{
+			gpu_.Flush(contextForOldDevice);
+			if (!readbackBuf_)
+				readbackBuf_ = std::make_unique<GpuReadbackResult>();
+			while (gpu_.Collect(contextForOldDevice, /*wait=*/false, *readbackBuf_))
+				++staleGpuReadbacksDiscarded_;
+		}
+		if (std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker())
+		{
+			if (resetSession)
+				worker->ResetSession();
+			else
+				worker->ResetScene();
+		}
+		uploader_.ResetLumaRing();
+		frameCache_.clear();
+		frameCacheNext_ = 0;
+		inFlight_.clear();
+		inFlightNext_ = 0;
+		if (p10gReader_)
+			p10gReader_->ClearCache();
+		newestSubmittedFrame_ = 0;
+		lastSubmittedSeq_ = 0;
+		hasLastSubmittedSeq_ = false;
+		lastSubmittedTimestampSec_ = 0.0;
+		lastRenderedSeq_ = 0;
+		hasLastRenderedSeq_ = false;
+		prevPushedToWorker_ = 0;
+		hasPrevPushedToWorker_ = false;
+		lastObservedSeq_ = 0;
+		prevObservedSeq_ = 0;
+		prev2ObservedSeq_ = 0;
+		ResetPublishedSnapshot();
 	}
 
 	void FastObjectHostConnection::ReleaseAllFallbacks(const FallbackSync& syncFallback)
@@ -554,19 +624,27 @@ namespace FastObjects
 
 	void FastObjectHostConnection::Release(const FallbackSync& syncFallback)
 	{
-		if (!active_.load(std::memory_order_acquire) &&
-			declaredHost_ == nullptr &&
-			!vramDeclared_ &&
-			device_ == nullptr &&
-			!p10gReader_ &&
-			!asyncWorker_.IsRunning() &&
-			!fallbacksSynced_)
+		std::shared_ptr<FastObjectAsyncWorker> workerToStop;
 		{
-			return;
+			std::lock_guard<std::mutex> lock(snapshotMutex_);
+			if (!active_.load(std::memory_order_acquire) &&
+				declaredHost_ == nullptr &&
+				!vramDeclared_ &&
+				device_ == nullptr &&
+				!p10gReader_ &&
+				!asyncWorker_ &&
+				!fallbacksSynced_)
+			{
+				return;
+			}
+			active_.store(false, std::memory_order_release);
+			workerToStop.swap(asyncWorker_);
+			publishedTrackSet_ = FastObjectTrackSet{};
+			hasPublishedTrackSet_ = false;
+			resolvedHistory_.clear();
 		}
-
-		active_.store(false, std::memory_order_release);
-		asyncWorker_.Stop();
+		if (workerToStop)
+			workerToStop->Stop();
 		if (p10gReader_)
 		{
 			p10gReader_->Release();
@@ -612,6 +690,7 @@ namespace FastObjects
 		VpSkeleton::ConsumerDecl d;
 		d.id = kConsumerId;
 		d.name = "fast objects (sports ball tracker)";
+		d.aheadDepth = static_cast<uint8_t>((std::min<uint16_t>)(kFastObjAheadNeed, VpSkeleton::kAheadCeiling));
 		VpSkeleton::AddConsume(d, VpSkeleton::kP1HalfLuma, 2);
 		VpSkeleton::AddConsume(d, VpSkeleton::kP4SourceStats, 1);
 		VpSkeleton::AddConsume(d, VpSkeleton::kP7CameraFit, 1);
@@ -623,12 +702,14 @@ namespace FastObjects
 		consumers.push_back(d);
 
 		const uint64_t before = demand->ExternalErasures(f.host);
-		demand->SetRaisingExternalDemand(
-			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(), std::string("fast objects"));
+		demand->SetRaisingExternalDemandWithAhead(
+			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(),
+			std::string("fast objects"), kFastObjAheadNeed, "fast objects");
 		declaredHost_ = f.host;
 		declaredDemand_ = demand;
 		demandInjected_ = (f.demand != nullptr);
 		declaredErasures_ = before;
+		declaredAheadNeed_ = kFastObjAheadNeed;
 	}
 
 	bool FastObjectHostConnection::EnsureGpu(ID3D11Device* device)
@@ -653,10 +734,7 @@ namespace FastObjects
 			}
 			gpu_.Release();
 			uploader_.Release();
-			asyncWorker_.ResetSession();
-			inFlight_.clear();
-			hasPrevPushedToWorker_ = false;
-			ResetPublishedSnapshot();
+			ResetPipelineState(/*resetSession=*/true, nullptr);
 			device_ = nullptr;
 			UpdateVramDeclaration();
 		}
@@ -742,23 +820,21 @@ namespace FastObjects
 		slot.p1H = ph;
 		slot.srcW = effSrcW;
 		slot.srcH = effSrcH;
-		slot.p1Luma.resize(nPix);
-
+		// Keep native uint16_t P1 luma plane in a refcounted buffer (zero u16->float loop, zero 24 MB/f deep-copies).
 		const uint16_t* srcU16 = reinterpret_cast<const uint16_t*>(r.cpu);
-		constexpr float kInvU16 = 1.0f / 65535.0f;
-		for (size_t i = 0; i < nPix; ++i)
-			slot.p1Luma[i] = static_cast<float>(srcU16[i]) * kInvU16;
+		auto buf = std::make_shared<std::vector<uint16_t>>(srcU16, srcU16 + nPix);
+		slot.p1LumaU16 = std::move(buf);
 		slot.valid = true;
 		return &slot;
 	}
 
-	FastObjectHostConnection::InFlightSubmission* FastObjectHostConnection::AllocInFlightSlot(uint64_t frameIndex)
+	FastObjectHostConnection::InFlightSubmission* FastObjectHostConnection::AllocInFlightSlot(uint64_t frameIndex, uint64_t submissionToken)
 	{
 		if (inFlight_.size() < kInFlightSlots)
 			inFlight_.resize(kInFlightSlots);
 		for (InFlightSubmission& s : inFlight_)
 		{
-			if (s.valid && s.frameIndex == frameIndex)
+			if (s.valid && s.frameIndex == frameIndex && s.submissionToken == submissionToken)
 				return &s;
 		}
 		InFlightSubmission& slot = inFlight_[inFlightNext_ % kInFlightSlots];
@@ -767,11 +843,13 @@ namespace FastObjects
 		return &slot;
 	}
 
-	FastObjectHostConnection::InFlightSubmission* FastObjectHostConnection::FindInFlightSlot(uint64_t frameIndex)
+	FastObjectHostConnection::InFlightSubmission* FastObjectHostConnection::FindInFlightSlot(uint64_t frameIndex, uint64_t submissionToken)
 	{
 		for (InFlightSubmission& s : inFlight_)
 		{
-			if (s.valid && s.frameIndex == frameIndex)
+			if (s.valid && s.frameIndex == frameIndex &&
+				s.submissionToken == submissionToken &&
+				s.submissionEpoch == submissionEpoch_)
 				return &s;
 		}
 		return nullptr;
@@ -789,9 +867,12 @@ namespace FastObjects
 		while (gpu_.Collect(context, /*wait=*/false, *readbackBuf_))
 		{
 			const GpuReadbackResult& rb = *readbackBuf_;
-			InFlightSubmission* sub = FindInFlightSlot(rb.frameIndex);
+			InFlightSubmission* sub = FindInFlightSlot(rb.frameIndex, rb.submissionToken);
 			if (sub == nullptr)
+			{
+				++staleGpuReadbacksDiscarded_;
 				continue;
+			}
 			// Monotonic guard: never deliver an older GPU readback after a newer frame (e.g. post-abstain/cut) entered Stage B.
 			if (hasPrevPushedToWorker_ && sub->frameIndex <= prevPushedToWorker_)
 			{
@@ -800,9 +881,12 @@ namespace FastObjects
 			}
 
 			ResidualInput cpuIn;
-			cpuIn.lumaPrev = sub->lumaPrev.data();
-			cpuIn.lumaCur = sub->lumaCur.data();
-			cpuIn.lumaNext = sub->lumaNext.data();
+			if (sub->lumaPrevU16 && sub->lumaCurU16 && sub->lumaNextU16)
+			{
+				cpuIn.lumaPrevU16 = sub->lumaPrevU16->data();
+				cpuIn.lumaCurU16 = sub->lumaCurU16->data();
+				cpuIn.lumaNextU16 = sub->lumaNextU16->data();
+			}
 			cpuIn.width = sub->p1W;
 			cpuIn.height = sub->p1H;
 			cpuIn.sourceScale = sub->sourceScale;
@@ -823,6 +907,40 @@ namespace FastObjects
 				cpuIn.grainGridH = sub->grainGridH;
 				cpuIn.grainBlockSrcPx = sub->grainBlockSrcPx;
 				cpuIn.uniformGrainSigma = -1.0;
+			}
+			if (sub->p7Blocks && sub->p7Blocks->gridW > 0 && sub->p7Blocks->gridH > 0)
+			{
+				const CameraModel::BlockData& b = *sub->p7Blocks;
+				const size_t nBlk = static_cast<size_t>(b.gridW) * static_cast<size_t>(b.gridH);
+				const double blkPx = (b.blockSize > 0.0) ? b.blockSize : 16.0;
+				cpuIn.p7GridW = b.gridW;
+				cpuIn.p7GridH = b.gridH;
+				cpuIn.p7BlockSrcPx = blkPx;
+				cpuIn.p7AbsThresholdPx = b.absThresholdPx;
+				cpuIn.p7RelThreshold = b.relThreshold;
+				if (b.resX.size() >= nBlk && b.resY.size() >= nBlk)
+				{
+					cpuIn.p7BlockResX = b.resX.data();
+					cpuIn.p7BlockResY = b.resY.data();
+				}
+				if (b.modelX.size() >= nBlk && b.modelY.size() >= nBlk)
+				{
+					cpuIn.p7BlockModelX = b.modelX.data();
+					cpuIn.p7BlockModelY = b.modelY.data();
+				}
+				if (b.label.size() >= nBlk)
+				{
+					cpuIn.p7BlockLabels = b.label.data();
+					cpuIn.blockLabels = b.label.data();
+				}
+				if (b.excluded.size() >= nBlk)
+				{
+					cpuIn.p7BlockExcluded = b.excluded.data();
+					cpuIn.blockExcluded = b.excluded.data();
+				}
+				cpuIn.guardGridW = b.gridW;
+				cpuIn.guardGridH = b.gridH;
+				cpuIn.guardBlockSrcPx = blkPx;
 			}
 			if (!sub->guardGrid.empty() && sub->guardGridW > 0 && sub->guardGridH > 0)
 			{
@@ -855,10 +973,16 @@ namespace FastObjects
 			job.sceneDiscontinuity = sub->sceneDiscontinuity;
 			job.causalTwoBack = sub->causalTwoBack;
 			job.hasSharedNoise = sub->hasSharedNoise;
+			job.justWokeFromP7Scout = sub->justWokeFromP7Scout;
+			job.dormantQ4Heartbeat = sub->dormantQ4Heartbeat || rb.dormantCoarse;
+			job.lumaPrevSeq = sub->prevSeq;
+			job.lumaPrevU16 = sub->lumaPrevU16;
+			job.lumaCurU16 = sub->lumaCurU16;
+			job.p7Blocks = sub->p7Blocks;
 			job.stageA = stageA;
 			job.stageAOk = stageAOk;
 			job.lagFrames = (newestSubmittedFrame_ > sub->frameIndex)
-				? static_cast<uint32_t>((std::min)(static_cast<uint64_t>(newestSubmittedFrame_ - sub->frameIndex), uint64_t(0xFFFFFFFFull)))
+				? static_cast<uint32_t>((std::min<uint64_t>)(newestSubmittedFrame_ - sub->frameIndex, 0xFFFFFFFFull))
 				: 0u;
 			job.dispatchedTileCount = rb.dispatchedTileCount;
 			job.activeTileCap = rb.activeTileCap;
@@ -884,9 +1008,14 @@ namespace FastObjects
 				job.resolveTargetFrameIndex = sub->frameIndex;
 			}
 
-			(void)asyncWorker_.SubmitStageBJob(job);
+			if (std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker())
+				(void)worker->SubmitStageBJob(job);
 			prevPushedToWorker_ = sub->frameIndex;
 			hasPrevPushedToWorker_ = true;
+			sub->lumaPrevU16.reset();
+			sub->lumaCurU16.reset();
+			sub->lumaNextU16.reset();
+			sub->p7Blocks.reset();
 			sub->valid = false;
 		}
 	}
@@ -894,14 +1023,26 @@ namespace FastObjects
 	void FastObjectHostConnection::PublishSnapshotAndStatus(
 		const Config& cfg,
 		uint64_t targetSeq,
+		double dtFromPrevSec,
 		const FallbackSync& syncFallback,
 		bool skeletonMissing)
 	{
 		FastObjectTrackSet latest;
 		bool haveLatest = false;
-		if (targetSeq != 0u && asyncWorker_.TryGetResolvedTrackSet(targetSeq, latest) && latest.hasFrame)
+		std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker();
+		// Bounded wait ONLY when targetSeq is already queued/executing as a pending resolve target in asyncWorker_
+		// (0 ns wait if already resolved or not pending). Derived from quarter measured frame period,
+		// capped at DelayBudget::kProcessingAllowanceMs (8 ms contract allowance) so the render thread never stalls (Rule 1).
+		uint32_t waitUs = 0u;
+		if (dtFromPrevSec > 0.0 && std::isfinite(dtFromPrevSec))
+		{
+			const double quarterFrameUs = 0.25 * dtFromPrevSec * 1e6;
+			const double maxWaitUs = DelayBudget::kProcessingAllowanceMs * 1000.0;
+			waitUs = static_cast<uint32_t>((std::min)(quarterFrameUs, maxWaitUs));
+		}
+		if (targetSeq != 0u && worker && worker->TryWaitForResolvedTrackSet(targetSeq, waitUs, latest) && latest.hasFrame)
 			haveLatest = true;
-		else if (asyncWorker_.TryGetLatestTrackSet(latest) && latest.hasFrame)
+		else if (worker && worker->TryGetLatestTrackSet(latest) && latest.hasFrame)
 			haveLatest = true;
 
 		if (haveLatest)
@@ -911,6 +1052,32 @@ namespace FastObjects
 			std::lock_guard<std::mutex> lock(snapshotMutex_);
 			publishedTrackSet_ = localTrackSet_;
 			hasPublishedTrackSet_ = localTrackSet_.hasFrame;
+			if (localTrackSet_.hasFrame && localTrackSet_.frameIndex != 0u)
+			{
+				bool replaced = false;
+				for (size_t i = 0; i < resolvedHistory_.size(); ++i)
+				{
+					if (resolvedHistory_[i].hasFrame && resolvedHistory_[i].frameIndex == localTrackSet_.frameIndex)
+					{
+						resolvedHistory_[i] = localTrackSet_;
+						replaced = true;
+						break;
+					}
+				}
+				if (!replaced)
+				{
+					if (resolvedHistory_.size() < kResolvedHistorySlots)
+					{
+						resolvedHistory_.push_back(localTrackSet_);
+					}
+					else
+					{
+						for (size_t i = 0; i + 1u < resolvedHistory_.size(); ++i)
+							resolvedHistory_[i] = resolvedHistory_[i + 1u];
+						resolvedHistory_.back() = localTrackSet_;
+					}
+				}
+			}
 		}
 
 		std::string line;
@@ -946,7 +1113,7 @@ namespace FastObjects
 			for (const FallbackCatalog::Decision& d : FallbackDecisions(cfg, localTrackSet_))
 				syncFallback(d);
 			syncFallback(FallbackGpu(true, !gpuFailureReason_.empty(), gpuFailureReason_));
-			const uint32_t drops = asyncWorker_.QueueDrops();
+			const uint32_t drops = worker ? worker->QueueDrops() : 0u;
 			const bool asyncDegraded = skeletonMissing || drops > 0u;
 			std::string asyncWhy;
 			if (skeletonMissing)
@@ -957,119 +1124,77 @@ namespace FastObjects
 		}
 	}
 
-	void FastObjectHostConnection::OnFrameLive(const Frame& f)
+	bool FastObjectHostConnection::TrySubmitFrame(
+		const Frame& f,
+		const Config& cfg,
+		Vpv::Skeleton::IExternalDemand* demand,
+		bool gpuOk,
+		uint64_t seq,
+		bool isAhead,
+		bool allowBidirectionalNext)
 	{
-		if (IsOffOrOriginal(f))
-		{
-			Release(f.syncFallback);
-			return;
-		}
+		if (demand == nullptr || f.host == nullptr || seq == 0u)
+			return false;
 
-		Config cfg = ConfigFromSettings(*f.settings);
-		cfg.lumaBitDepth = (f.sourceBits >= 8 && f.sourceBits <= 16) ? f.sourceBits : 10;
-		if (!cfg.enabled || cfg.originalPathway)
-		{
-			Release(f.syncFallback);
-			return;
-		}
-
-		active_.store(true, std::memory_order_release);
-
-		// Session reset on source resolution change or resync epoch jump (clear published snapshots immediately).
-		if (f.sourceWidth > 0 && f.sourceHeight > 0 &&
-			(lastSrcW_ != 0 && (lastSrcW_ != f.sourceWidth || lastSrcH_ != f.sourceHeight)))
-		{
-			asyncWorker_.ResetSession();
-			frameCache_.clear();
-			inFlight_.clear();
-			if (p10gReader_)
-				p10gReader_->ClearCache();
-			hasPrevPushedToWorker_ = false;
-			lastObservedSeq_ = prevObservedSeq_ = prev2ObservedSeq_ = 0;
-			ResetPublishedSnapshot();
-		}
-		if (f.sourceWidth > 0 && f.sourceHeight > 0)
-		{
-			lastSrcW_ = f.sourceWidth;
-			lastSrcH_ = f.sourceHeight;
-		}
-		if (hasResyncGen_ && f.resyncGeneration != lastResyncGen_)
-		{
-			asyncWorker_.ResetScene();
-			inFlight_.clear();
-			if (p10gReader_)
-				p10gReader_->ClearCache();
-			hasPrevPushedToWorker_ = false;
-			ResetPublishedSnapshot();
-		}
-		lastResyncGen_ = f.resyncGeneration;
-		hasResyncGen_ = true;
-
-		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
-		if (demand == nullptr || f.host == nullptr)
-		{
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/true);
-			return;
-		}
-
-		EnsureDemand(f, demand);
-		if (!asyncWorker_.IsRunning())
-			asyncWorker_.Start();
-
-		bool gpuOk = EnsureGpu(f.device);
-		if (gpuOk && f.context == nullptr)
-		{
-			// Rule 4: surface missing D3D11 immediate context visibly (never silent abstain).
-			gpuFailureReason_ = "null D3D11 immediate context";
-			gpuOk = false;
-		}
-		if (gpuOk)
-			DrainGpuReadbacks(cfg, f.context);
-
-		// Deduplicate repeated present calls of the same source sequence.
-		if (f.seq == 0u || (hasLastSubmittedSeq_ && f.seq == lastSubmittedSeq_))
-		{
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
-		}
-
-		const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(f.host, f.seq);
+		const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(f.host, seq);
 		if (!fm.Valid())
+			return false;
+
+		CachedFrame* curP1 = StoreP1Frame(fm.memo.get(), seq, f.sourceWidth, f.sourceHeight);
+		if (curP1 == nullptr || !curP1->p1LumaU16)
+			return false;
+
+		// Resolve prev / prev2 sequences (sequential seq-1 preferred for ahead frontier, observed history fallback).
+		uint64_t prevSeq = (seq > 1u) ? (seq - 1u) : 0u;
+		CachedFrame* prevP1 = prevSeq != 0u ? FindCachedFrame(prevSeq) : nullptr;
+		if (prevP1 == nullptr && prevSeq != 0u)
 		{
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
+			prevP1 = StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
+			if (prevP1 == nullptr)
+			{
+				const Vpv::Skeleton::FrameMemo fmPrev = demand->MemoFor(f.host, prevSeq);
+				if (fmPrev.Valid())
+					prevP1 = StoreP1Frame(fmPrev.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
+			}
+		}
+		if (prevP1 == nullptr && !isAhead && prevObservedSeq_ != 0u && prevObservedSeq_ < seq)
+		{
+			prevSeq = prevObservedSeq_;
+			prevP1 = FindCachedFrame(prevSeq);
+			if (prevP1 == nullptr)
+				prevP1 = StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
+		}
+		if (prevP1 == nullptr || !prevP1->p1LumaU16)
+			return false;
+
+		uint64_t nextCandidate = 0u;
+		CachedFrame* nextP1 = nullptr;
+		if (allowBidirectionalNext)
+		{
+			if (!isAhead && f.nextSeq != 0u && f.nextSeq != seq)
+				nextCandidate = f.nextSeq;
+			else if (fm.haveNext && fm.nextSeq != 0u && fm.nextSeq != seq)
+				nextCandidate = fm.nextSeq;
+			else
+				nextCandidate = seq + 1u;
+
+			nextP1 = FindCachedFrame(nextCandidate);
+			if (nextP1 == nullptr)
+				nextP1 = StoreP1Frame(fm.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight);
+			if (nextP1 == nullptr)
+			{
+				const Vpv::Skeleton::FrameMemo fmNext = demand->MemoFor(f.host, nextCandidate);
+				if (fmNext.Valid())
+					nextP1 = StoreP1Frame(fmNext.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight);
+			}
 		}
 
-		// Acquire & cache current kP1HalfLuma frame (and optional look-ahead frame if present in memo).
-		CachedFrame* curP1 = StoreP1Frame(fm.memo.get(), f.seq, f.sourceWidth, f.sourceHeight);
-		const uint64_t nextCandidate = (f.nextSeq != 0u && f.nextSeq != f.seq)
-			? f.nextSeq
-			: (fm.haveNext && fm.nextSeq != 0u && fm.nextSeq != f.seq ? fm.nextSeq : 0u);
-		CachedFrame* nextP1 = nextCandidate != 0u
-			? StoreP1Frame(fm.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight)
-			: nullptr;
-
-		// Track recent observed sequences for prev / prev2 lookup.
-		if (f.seq != lastObservedSeq_)
-		{
-			prev2ObservedSeq_ = prevObservedSeq_;
-			prevObservedSeq_ = lastObservedSeq_;
-			lastObservedSeq_ = f.seq;
-		}
-
-		CachedFrame* prevP1 = prevObservedSeq_ != 0u ? FindCachedFrame(prevObservedSeq_) : nullptr;
-		if (prevP1 == nullptr && prevObservedSeq_ != 0u)
-			prevP1 = StoreP1Frame(fm.memo.get(), prevObservedSeq_, f.sourceWidth, f.sourceHeight);
-
-		CachedFrame* prev2P1 = prev2ObservedSeq_ != 0u ? FindCachedFrame(prev2ObservedSeq_) : nullptr;
-		if (prev2P1 == nullptr && prev2ObservedSeq_ != 0u)
-			prev2P1 = StoreP1Frame(fm.memo.get(), prev2ObservedSeq_, f.sourceWidth, f.sourceHeight);
-
-		// Choose bidirectional (prev, cur, next) when look-ahead P1 is ready; else causal two-back (prev, cur, prev2).
+		// Ahead frontier frames strictly require a complete bidirectional (prev, cur, next) triplet.
 		bool causalTwoBack = false;
 		CachedFrame* thirdP1 = nullptr;
-		uint64_t thirdSeq = 0;
-		if (nextP1 != nullptr && prevP1 != nullptr && curP1 != nullptr &&
+		uint64_t thirdSeq = 0u;
+		uint64_t prev2Seq = 0u;
+		if (nextP1 != nullptr && nextP1->p1LumaU16 &&
 			nextP1->p1W == curP1->p1W && nextP1->p1H == curP1->p1H &&
 			prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
 		{
@@ -1077,16 +1202,25 @@ namespace FastObjects
 			thirdP1 = nextP1;
 			thirdSeq = nextCandidate;
 		}
-		else if (prev2P1 != nullptr && prevP1 != nullptr && curP1 != nullptr &&
-			prev2P1->p1W == curP1->p1W && prev2P1->p1H == curP1->p1H &&
-			prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
+		else if (!isAhead)
 		{
-			causalTwoBack = true;
-			thirdP1 = prev2P1;
-			thirdSeq = prev2ObservedSeq_;
+			prev2Seq = (prevSeq > 1u && prevObservedSeq_ == prevSeq && prev2ObservedSeq_ != 0u && prev2ObservedSeq_ < prevSeq)
+				? prev2ObservedSeq_
+				: (prevSeq > 1u ? (prevSeq - 1u) : 0u);
+			CachedFrame* prev2P1 = prev2Seq != 0u ? FindCachedFrame(prev2Seq) : nullptr;
+			if (prev2P1 == nullptr && prev2Seq != 0u)
+				prev2P1 = StoreP1Frame(fm.memo.get(), prev2Seq, f.sourceWidth, f.sourceHeight);
+			if (prev2P1 != nullptr && prev2P1->p1LumaU16 &&
+				prev2P1->p1W == curP1->p1W && prev2P1->p1H == curP1->p1H &&
+				prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
+			{
+				causalTwoBack = true;
+				thirdP1 = prev2P1;
+				thirdSeq = prev2Seq;
+			}
 		}
 
-		// Pre-queue kP10gGrainLevel GPU readback early (even during initial warm-up) so it is ready on subsequent frames.
+		// Pre-queue kP10gGrainLevel GPU readback early for this sequence (and next if known).
 		pl_log plLogHandle = static_cast<pl_log>(f.plLog);
 		pl_gpu plGpuHandle = static_cast<pl_gpu>(f.plGpu);
 		if (plGpuHandle != nullptr)
@@ -1096,7 +1230,7 @@ namespace FastObjects
 			p10gReader_->DrainReady();
 			int tmpGw = 0, tmpGh = 0, tmpBits = cfg.lumaBitDepth;
 			double tmpBlockPx = 16.0;
-			(void)p10gReader_->QueueGpu(plLogHandle, plGpuHandle, fm.memo.get(), f.seq, f.resyncGeneration,
+			(void)p10gReader_->QueueGpu(plLogHandle, plGpuHandle, fm.memo.get(), seq, f.resyncGeneration,
 				cfg.lumaBitDepth, tmpGw, tmpGh, tmpBits, tmpBlockPx);
 			if (nextCandidate != 0u)
 			{
@@ -1106,18 +1240,12 @@ namespace FastObjects
 			UpdateVramDeclaration();
 		}
 
-		if (curP1 == nullptr || prevP1 == nullptr || thirdP1 == nullptr)
-		{
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
-		}
-
-		lastSubmittedSeq_ = f.seq;
-		hasLastSubmittedSeq_ = true;
+		if (thirdP1 == nullptr || !thirdP1->p1LumaU16)
+			return false;
 
 		// Acquire P4 scene facts + shared U7 CutFadeJudge::FadeFit for backward and forward pairs.
 		Vpv::Skeleton::SceneFacts sf;
-		(void)demand->SceneFactsOf(f.host, f.seq, sf);
+		(void)demand->SceneFactsOf(f.host, seq, sf);
 		const bool sceneDiscontinuity = sf.valid && (sf.cut || sf.flash);
 
 		CameraModel::Rect picture;
@@ -1149,15 +1277,34 @@ namespace FastObjects
 
 		// Acquire shared camera records (P9 smoothed + P7 blocks).
 		CameraModel::CameraMotion prevCam, secondCam;
-		const bool havePrevCam = AcquireSharedCameraRecord(fm.memo.get(), f.seq, prevCam);
-		const uint64_t secondCamTo = causalTwoBack ? prevObservedSeq_ : thirdSeq;
-		const uint64_t secondCamFrom = causalTwoBack ? prev2ObservedSeq_ : f.seq;
-		const bool haveSecondCam = AcquireSharedCameraRecord(fm.memo.get(), secondCamTo, secondCam);
+		const bool havePrevCam = AcquireSharedCameraRecord(fm.memo.get(), seq, prevCam);
+		const uint64_t secondCamTo = causalTwoBack ? prevSeq : thirdSeq;
+		const uint64_t secondCamFrom = causalTwoBack ? prev2Seq : seq;
+		bool haveSecondCam = AcquireSharedCameraRecord(fm.memo.get(), secondCamTo, secondCam);
+		if (!haveSecondCam && secondCamTo != 0u)
+		{
+			const Vpv::Skeleton::FrameMemo fmSecond = demand->MemoFor(f.host, secondCamTo);
+			if (fmSecond.Valid())
+				haveSecondCam = AcquireSharedCameraRecord(fmSecond.memo.get(), secondCamTo, secondCam);
+		}
+
+		const double effDt = (havePrevCam && prevCam.pairSeconds > 0.0 && std::isfinite(prevCam.pairSeconds))
+			? prevCam.pairSeconds
+			: f.dtFromPrevSec;
+		double effTimestampSec = f.timestampSec;
+		if (isAhead && seq > f.seq && effDt > 0.0)
+			effTimestampSec = f.timestampSec + static_cast<double>(seq - f.seq) * effDt;
+		if (hasLastSubmittedSeq_ && seq > lastSubmittedSeq_ && effDt > 0.0)
+		{
+			const double minMonotonic = lastSubmittedTimestampSec_ + effDt;
+			if (effTimestampSec < minMonotonic)
+				effTimestampSec = minMonotonic;
+		}
 
 		ResidualInput cpuIn;
-		cpuIn.lumaPrev = prevP1->p1Luma.data();
-		cpuIn.lumaCur = curP1->p1Luma.data();
-		cpuIn.lumaNext = thirdP1->p1Luma.data();
+		cpuIn.lumaPrevU16 = prevP1->p1LumaU16->data();
+		cpuIn.lumaCurU16 = curP1->p1LumaU16->data();
+		cpuIn.lumaNextU16 = thirdP1->p1LumaU16->data();
 		cpuIn.width = curP1->p1W;
 		cpuIn.height = curP1->p1H;
 		cpuIn.sourceScale = (curP1->p1W > 0 && srcW > 0)
@@ -1166,11 +1313,11 @@ namespace FastObjects
 		cpuIn.picture = picture;
 		cpuIn.sceneDiscontinuity = sceneDiscontinuity;
 		cpuIn.causalTwoBack = causalTwoBack;
-		cpuIn.dtFromPrevSec = f.dtFromPrevSec;
+		cpuIn.dtFromPrevSec = effDt;
 		ApplyU7FadeToResidual(prevFadeFit, nextFadeFit, cpuIn);
 
 		(void)ApplySharedCamera(
-			havePrevCam ? &prevCam : nullptr, prevObservedSeq_, f.seq,
+			havePrevCam ? &prevCam : nullptr, prevSeq, seq,
 			haveSecondCam ? &secondCam : nullptr, secondCamFrom, secondCamTo,
 			cpuIn);
 
@@ -1189,16 +1336,16 @@ namespace FastObjects
 		int grainW = 0, grainH = 0;
 		double grainBlockPx = 16.0;
 		bool hasSharedNoise = AcquireSharedGrainVarianceCpu(
-			fm.memo.get(), f.seq, srcW, srcH, cfg.lumaBitDepth, grainVar, grainW, grainH);
+			fm.memo.get(), seq, srcW, srcH, cfg.lumaBitDepth, grainVar, grainW, grainH);
 		if (!hasSharedNoise && p10gReader_ && plGpuHandle != nullptr)
 		{
 			p10gReader_->DrainReady();
 			int gpuGw = 0, gpuGh = 0, gpuBits = cfg.lumaBitDepth;
 			double gpuBlockPx = 16.0;
 			const bool gpuP10gPublished = p10gReader_->QueueGpu(
-				plLogHandle, plGpuHandle, fm.memo.get(), f.seq, f.resyncGeneration,
+				plLogHandle, plGpuHandle, fm.memo.get(), seq, f.resyncGeneration,
 				cfg.lumaBitDepth, gpuGw, gpuGh, gpuBits, gpuBlockPx);
-			if (const P10gGpuReader::CachedMap* exact = p10gReader_->FindCached(f.seq, f.resyncGeneration))
+			if (const P10gGpuReader::CachedMap* exact = p10gReader_->FindCached(seq, f.resyncGeneration))
 			{
 				grainVar = exact->varNorm;
 				grainW = exact->gridW;
@@ -1206,11 +1353,9 @@ namespace FastObjects
 				grainBlockPx = exact->blockSrcPx;
 				hasSharedNoise = true;
 			}
-			else if (gpuP10gPublished && !sceneDiscontinuity && prevObservedSeq_ != 0u)
+			else if (gpuP10gPublished && !sceneDiscontinuity && prevSeq != 0u)
 			{
-				// Causal 1-frame non-blocking GPU readback overlap: when kP10gGrainLevel GPU IS published for f.seq
-				// and its non-blocking copy is in flight, reuse the immediately preceding same-shot/same-grid map.
-				if (const P10gGpuReader::CachedMap* prevMap = p10gReader_->FindCached(prevObservedSeq_, f.resyncGeneration))
+				if (const P10gGpuReader::CachedMap* prevMap = p10gReader_->FindCached(prevSeq, f.resyncGeneration))
 				{
 					if (prevMap->gridW == gpuGw && prevMap->gridH == gpuGh && prevMap->sourceBits == gpuBits)
 					{
@@ -1234,23 +1379,37 @@ namespace FastObjects
 		}
 
 		const bool cameraUsable = cpuIn.camPrevUsable && cpuIn.camNextUsable;
-		const bool hardAbstain = !f.pairVectorsValid || f.repeatOfPrevious || sceneDiscontinuity ||
-			!cameraUsable || !hasSharedNoise || !(f.dtFromPrevSec > 0.0) || !gpuOk;
+		const bool pairValidForSeq = isAhead ? true : f.pairVectorsValid;
+		const bool repeatForSeq = isAhead ? false : f.repeatOfPrevious;
+
+		// Ahead frontier frames wait cleanly until all shared inputs (P7/P9 camera + P10g noise) are sealed,
+		// rather than emitting a premature hard-abstain for a future frame still being computed by the lane.
+		if (isAhead && !sceneDiscontinuity && (!cameraUsable || !hasSharedNoise || !(effDt > 0.0) || !gpuOk))
+			return false;
+
+		const bool hardAbstain = !pairValidForSeq || repeatForSeq || sceneDiscontinuity ||
+			!cameraUsable || !hasSharedNoise || !(effDt > 0.0) || !gpuOk;
 
 		if (hardAbstain)
 		{
-			// Invalidate older pending GPU submissions before pushing frame f.seq so DrainGpuReadbacks can
-			// never submit a pre-abstain/pre-cut frame out of order after f.seq.
-			InvalidatePendingInFlightBefore(f.seq);
+			// HIGH-2: Never let an ahead-frontier scene cut / hard-abstain overtake in-flight pre-cut GPU frames.
+			// Drain ready readbacks first; if earlier GPU frames are still pending, wait until they retire in monotonic order.
+			if (isAhead && gpu_.PendingCount() > 0)
+			{
+				DrainGpuReadbacks(cfg, f.context);
+				if (gpu_.PendingCount() > 0)
+					return false;
+			}
+			InvalidatePendingInFlightBefore(seq);
 
 			AsyncStageBJob job;
 			job.cfg = cfg;
-			job.frameIndex = f.seq;
-			job.timestampSec = f.timestampSec;
-			job.dtFromPrevSec = f.dtFromPrevSec;
+			job.frameIndex = seq;
+			job.timestampSec = effTimestampSec;
+			job.dtFromPrevSec = effDt;
 			job.resyncGeneration = f.resyncGeneration;
-			job.pairVectorsValid = f.pairVectorsValid;
-			job.repeatOfPrevious = f.repeatOfPrevious;
+			job.pairVectorsValid = pairValidForSeq;
+			job.repeatOfPrevious = repeatForSeq;
 			job.camPrevToCur = cpuIn.camPrevToCur;
 			job.camCurToNext = cpuIn.camCurToNext;
 			job.camPrevUsable = cpuIn.camPrevUsable;
@@ -1268,33 +1427,133 @@ namespace FastObjects
 			if (!hasSharedNoise) job.stageA.abstainReason |= AbstainReason::NoSharedNoise;
 			if (sceneDiscontinuity) job.stageA.abstainReason |= AbstainReason::SceneDiscontinuity;
 			if (causalTwoBack) job.stageA.abstainReason |= AbstainReason::CausalNoLookAhead;
-			if (!f.pairVectorsValid) job.stageA.abstainReason |= AbstainReason::VectorsInvalid;
-			if (f.repeatOfPrevious) job.stageA.abstainReason |= AbstainReason::RepeatFrame;
-			if (!(f.dtFromPrevSec > 0.0)) job.stageA.abstainReason |= AbstainReason::UnknownPairDuration;
+			if (!pairValidForSeq) job.stageA.abstainReason |= AbstainReason::VectorsInvalid;
+			if (repeatForSeq) job.stageA.abstainReason |= AbstainReason::RepeatFrame;
+			if (!(effDt > 0.0)) job.stageA.abstainReason |= AbstainReason::UnknownPairDuration;
 			job.doResolve = true;
-			job.resolveTargetFrameIndex = f.seq;
-			(void)asyncWorker_.SubmitStageBJob(job);
-			prevPushedToWorker_ = f.seq;
+			job.resolveTargetFrameIndex = seq;
+			if (std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker())
+				(void)worker->SubmitStageBJob(job);
+			prevPushedToWorker_ = seq;
 			hasPrevPushedToWorker_ = true;
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
+			lastSubmittedSeq_ = seq;
+			hasLastSubmittedSeq_ = true;
+			lastSubmittedTimestampSec_ = effTimestampSec;
+			return true;
 		}
 
-		// Upload triplet + shared P10g grain + guard map and submit async GPU Stage A pass.
+		// M9 scheduler-to-GPU planner (Dormant P7 0 ms scout, Dormant Q4 luma heartbeat, Active 64x64 tiles).
+		TrackerFrameInput planInput;
+		planInput.frameIndex = seq;
+		planInput.timestampSec = effTimestampSec;
+		planInput.dtFromPrevSec = effDt;
+		planInput.resyncGeneration = f.resyncGeneration;
+		planInput.pairVectorsValid = pairValidForSeq;
+		planInput.repeatOfPrevious = repeatForSeq;
+		planInput.residual = cpuIn;
+
+		GpuResidualInput planGpuIn;
+		planGpuIn.width = cpuIn.width;
+		planGpuIn.height = cpuIn.height;
+		planGpuIn.sourceScale = cpuIn.sourceScale;
+		if (!dispatchPlan_)
+			dispatchPlan_ = std::make_unique<GpuDispatchPlan>();
+		GpuDispatchPlan& plan = *dispatchPlan_;
+		std::shared_ptr<FastObjectAsyncWorker> worker = AcquireWorker();
+		const GpuDispatchAction action = worker
+			? worker->ConfigureGpuInput(cfg, planInput, planGpuIn, plan)
+			: GpuDispatchAction::ActiveFullFrame;
+
+		if (action == GpuDispatchAction::SkipOff)
+		{
+			lastSubmittedSeq_ = seq;
+			hasLastSubmittedSeq_ = true;
+			lastSubmittedTimestampSec_ = effTimestampSec;
+			return true;
+		}
+
+		if (action == GpuDispatchAction::ScoutP7OnlyNoGpu)
+		{
+			// Ensure strictly monotonic worker ingestion before bypassing GPU (never overtake an in-flight GPU pass).
+			if (gpu_.PendingCount() > 0)
+				DrainGpuReadbacks(cfg, f.context);
+			if (gpu_.PendingCount() == 0)
+			{
+				AsyncStageBJob job;
+				job.cfg = cfg;
+				job.frameIndex = seq;
+				job.timestampSec = effTimestampSec;
+				job.dtFromPrevSec = effDt;
+				job.resyncGeneration = f.resyncGeneration;
+				job.pairVectorsValid = pairValidForSeq;
+				job.repeatOfPrevious = repeatForSeq;
+				job.camPrevToCur = cpuIn.camPrevToCur;
+				job.camCurToNext = cpuIn.camCurToNext;
+				job.camPrevUsable = cpuIn.camPrevUsable;
+				job.camNextUsable = cpuIn.camNextUsable;
+				job.camSigmaPx = cpuIn.camSigmaPx;
+				job.picture = cpuIn.picture;
+				job.width = cpuIn.width;
+				job.height = cpuIn.height;
+				job.sourceScale = cpuIn.sourceScale;
+				job.sceneDiscontinuity = false;
+				job.causalTwoBack = causalTwoBack;
+				job.hasSharedNoise = hasSharedNoise;
+				job.dormantP7ScoutNoGpu = true;
+				job.p7Blocks = prevCam.blocks;
+				job.stageAOk = true;
+				job.doResolve = true;
+				job.resolveTargetFrameIndex = (!causalTwoBack && hasPrevPushedToWorker_ && prevPushedToWorker_ < seq)
+					? prevPushedToWorker_
+					: seq;
+				if (worker)
+					(void)worker->SubmitStageBJob(job);
+				prevPushedToWorker_ = seq;
+				hasPrevPushedToWorker_ = true;
+				lastSubmittedSeq_ = seq;
+				hasLastSubmittedSeq_ = true;
+				lastSubmittedTimestampSec_ = effTimestampSec;
+				++dormantP7ScoutSkips_;
+				return true;
+			}
+			// Earlier GPU frame still in flight: wait until next tick for ahead frames so ordering stays strictly monotonic.
+			if (isAhead)
+				return false;
+		}
+
+		// Never overflow the 3-slot GPU staging ring when advancing the ahead frontier.
+		if (gpu_.PendingCount() >= FastObjectGpu::kStagingRingSlots)
+		{
+			DrainGpuReadbacks(cfg, f.context);
+			if (gpu_.PendingCount() >= FastObjectGpu::kStagingRingSlots && isAhead)
+				return false;
+		}
+
+		// Part 2B: Upload triplet through the 3-slot rotating DXGI_FORMAT_R16_UNORM ring (uploads each new seq once -> 6x bandwidth cut).
 		GpuResidualInput gpuIn;
 		std::string uploadWhy;
-		if (!uploader_.Upload(f.context, cfg, cpuIn, gpuIn, &uploadWhy))
+		if (!uploader_.UploadLumaRingU16(
+			f.context, cfg, cpuIn,
+			prevSeq, prevP1->p1LumaU16->data(),
+			seq, curP1->p1LumaU16->data(),
+			thirdSeq, thirdP1->p1LumaU16->data(),
+			gpuIn, &uploadWhy))
 		{
-			gpuFailureReason_ = uploadWhy.empty() ? "FastObjectGpuUploader::Upload failed" : uploadWhy;
+			gpuFailureReason_ = uploadWhy.empty() ? "FastObjectGpuUploader::UploadLumaRingU16 failed" : uploadWhy;
 			UpdateVramDeclaration();
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
+			return false;
 		}
 		gpuIn.writeZMap = false;
 		gpuIn.writeCellGrid = false;
+		gpuIn.dormantCoarseMode = planGpuIn.dormantCoarseMode;
 		gpuIn.forceLumaOnly = true;
+		gpuIn.activeTiles = planGpuIn.activeTiles;
+		gpuIn.activeTileCount = planGpuIn.activeTileCount;
+		gpuIn.activeTileCap = planGpuIn.activeTileCap;
+		gpuIn.totalRequestedTiles = planGpuIn.totalRequestedTiles;
 
-		if (!gpu_.Submit(f.context, cfg, gpuIn, f.seq))
+		const uint64_t submissionToken = nextSubmissionToken_++;
+		if (!gpu_.Submit(f.context, cfg, gpuIn, seq, submissionToken))
 		{
 			if (gpu_.LastFailure() != GpuFailure::None)
 			{
@@ -1303,23 +1562,29 @@ namespace FastObjects
 					: gpu_.LastError();
 			}
 			UpdateVramDeclaration();
-			PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
-			return;
+			return false;
 		}
 
+		++gpuSubmissions_;
 		gpuFailureReason_.clear();
 		UpdateVramDeclaration();
 
-		// Store value-copied submission state for asynchronous GPU readback extraction.
-		InFlightSubmission* slot = AllocInFlightSlot(f.seq);
-		slot->frameIndex = f.seq;
+		// Store zero-copy refcounted submission metadata for asynchronous GPU readback extraction & Stage B/B.5.
+		InFlightSubmission* slot = AllocInFlightSlot(seq, submissionToken);
+		slot->frameIndex = seq;
+		slot->prevSeq = prevSeq;
+		slot->submissionToken = submissionToken;
+		slot->submissionEpoch = submissionEpoch_;
 		slot->causalTwoBack = causalTwoBack;
 		slot->hasSharedNoise = hasSharedNoise;
-		slot->timestampSec = f.timestampSec;
-		slot->dtFromPrevSec = f.dtFromPrevSec;
+		slot->justWokeFromP7Scout = (plan.dormantP7ScoutUsed &&
+			(action == GpuDispatchAction::ActiveTileOnly || action == GpuDispatchAction::ActiveFullFrame));
+		slot->dormantQ4Heartbeat = plan.dormantQ4Heartbeat;
+		slot->timestampSec = effTimestampSec;
+		slot->dtFromPrevSec = effDt;
 		slot->resyncGeneration = f.resyncGeneration;
-		slot->pairVectorsValid = f.pairVectorsValid;
-		slot->repeatOfPrevious = f.repeatOfPrevious;
+		slot->pairVectorsValid = pairValidForSeq;
+		slot->repeatOfPrevious = repeatForSeq;
 		slot->sceneDiscontinuity = sceneDiscontinuity;
 		slot->p1W = cpuIn.width;
 		slot->p1H = cpuIn.height;
@@ -1338,9 +1603,10 @@ namespace FastObjects
 		slot->guardGridW = cpuIn.guardGridW;
 		slot->guardGridH = cpuIn.guardGridH;
 		slot->guardBlockSrcPx = cpuIn.guardBlockSrcPx;
-		slot->lumaPrev = prevP1->p1Luma;
-		slot->lumaCur = curP1->p1Luma;
-		slot->lumaNext = thirdP1->p1Luma;
+		slot->lumaPrevU16 = prevP1->p1LumaU16;
+		slot->lumaCurU16 = curP1->p1LumaU16;
+		slot->lumaNextU16 = thirdP1->p1LumaU16;
+		slot->p7Blocks = prevCam.blocks;
 		slot->grainVar = std::move(grainVar);
 		if (uploader_.LastGuardGrid() != nullptr && uploader_.LastGuardGridSize() > 0u)
 		{
@@ -1353,10 +1619,152 @@ namespace FastObjects
 			slot->guardGrid.clear();
 		}
 		slot->valid = true;
-		newestSubmittedFrame_ = f.seq;
+		newestSubmittedFrame_ = seq;
+		lastSubmittedSeq_ = seq;
+		hasLastSubmittedSeq_ = true;
+		lastSubmittedTimestampSec_ = effTimestampSec;
 
-		// Poll once non-blocking after submit in case an earlier slot retired.
+		// Poll once non-blocking after submit so completed GPU slots feed Stage B immediately.
 		DrainGpuReadbacks(cfg, f.context);
-		PublishSnapshotAndStatus(cfg, f.seq, f.syncFallback, /*skeletonMissing=*/false);
+		return true;
+	}
+
+	void FastObjectHostConnection::OnFrameLive(const Frame& f)
+	{
+		if (IsOffOrOriginal(f))
+		{
+			Release(f.syncFallback);
+			return;
+		}
+
+		Config cfg = ConfigFromSettings(*f.settings);
+		cfg.lumaBitDepth = (f.sourceBits >= 8 && f.sourceBits <= 16) ? f.sourceBits : 10;
+		if (!cfg.enabled || cfg.originalPathway)
+		{
+			Release(f.syncFallback);
+			return;
+		}
+
+		// HIGH-1: Construct and publish asyncWorker_ under snapshotMutex_ BEFORE publishing active_ = true.
+		std::shared_ptr<FastObjectAsyncWorker> worker;
+		{
+			std::lock_guard<std::mutex> lock(snapshotMutex_);
+			if (!asyncWorker_)
+				asyncWorker_ = std::make_shared<FastObjectAsyncWorker>();
+			worker = asyncWorker_;
+		}
+		active_.store(true, std::memory_order_release);
+
+		ID3D11DeviceContext* const sameDeviceContext = (device_ != nullptr && device_ == f.device) ? f.context : nullptr;
+
+		// Session reset on source resolution change or resync epoch jump (clear published snapshots, MAD state, stale GPU slots & R16 ring immediately).
+		if (f.sourceWidth > 0 && f.sourceHeight > 0 &&
+			(lastSrcW_ != 0 && (lastSrcW_ != f.sourceWidth || lastSrcH_ != f.sourceHeight)))
+		{
+			ResetPipelineState(/*resetSession=*/true, sameDeviceContext);
+		}
+		if (f.sourceWidth > 0 && f.sourceHeight > 0)
+		{
+			lastSrcW_ = f.sourceWidth;
+			lastSrcH_ = f.sourceHeight;
+		}
+		const bool seqMovedBackward = (hasLastRenderedSeq_ && f.seq != 0u && f.seq < lastRenderedSeq_);
+		if ((hasResyncGen_ && f.resyncGeneration != lastResyncGen_) || seqMovedBackward)
+		{
+			ResetPipelineState(/*resetSession=*/false, sameDeviceContext);
+		}
+		lastResyncGen_ = f.resyncGeneration;
+		hasResyncGen_ = true;
+
+		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
+		if (demand == nullptr || f.host == nullptr)
+		{
+			PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/true);
+			return;
+		}
+
+		EnsureDemand(f, demand);
+		if (worker && !worker->IsRunning())
+			worker->Start();
+
+		bool gpuOk = EnsureGpu(f.device);
+		if (gpuOk && f.context == nullptr)
+		{
+			// Rule 4: surface missing D3D11 immediate context visibly (never silent abstain).
+			gpuFailureReason_ = "null D3D11 immediate context";
+			gpuOk = false;
+		}
+		if (gpuOk)
+			DrainGpuReadbacks(cfg, f.context);
+
+		// Deduplicate repeated present calls of the same source sequence.
+		if (f.seq == 0u || (hasLastRenderedSeq_ && f.seq == lastRenderedSeq_))
+		{
+			PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/false);
+			return;
+		}
+
+		const Vpv::Skeleton::FrameMemo curFm = demand->MemoFor(f.host, f.seq);
+		if (!curFm.Valid())
+		{
+			PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/false);
+			return;
+		}
+
+		// Record observed render sequence history for causal two-back fallback & warm-up.
+		if (f.seq != lastObservedSeq_)
+		{
+			prev2ObservedSeq_ = prevObservedSeq_;
+			prevObservedSeq_ = lastObservedSeq_;
+			lastObservedSeq_ = f.seq;
+		}
+		lastRenderedSeq_ = f.seq;
+		hasLastRenderedSeq_ = true;
+
+		// Cache current P1 frame immediately so warm-up frames 1..2 populate the cache cleanly.
+		(void)StoreP1Frame(curFm.memo.get(), f.seq, f.sourceWidth, f.sourceHeight);
+
+		// Query live Skeleton QueueWindowBoard for effective ahead compute depth (0 in Low-Latency / Competitive).
+		// Fail-closed: default effAhead = 0 when board is null or unread (matches TdHostConnection).
+		uint16_t effAhead = 0u;
+		const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
+			? f.windowBoard
+			: demand->WindowBoardOf(f.host);
+		if (board != nullptr)
+		{
+			VpSkeleton::QueueWindow win;
+			if (board->Read(&win))
+				effAhead = (std::min<uint16_t>)(kFastObjAheadNeed, win.aheadCompute);
+		}
+
+		const uint64_t frontierMaxSeq = f.seq + static_cast<uint64_t>(effAhead);
+		uint64_t nextSeq = hasLastSubmittedSeq_ ? (lastSubmittedSeq_ + 1u) : f.seq;
+		if (nextSeq < f.seq)
+			nextSeq = f.seq;
+
+		// Advance submissions across the sealed ahead frontier up to min(highestSealed, f.seq + effAhead)
+		// so frame (f.seq + 1) retires from GPU and resolves f.seq as Valid BEFORE PlanEntrance(f.seq) consumes it!
+		const uint64_t subsBefore = gpuSubmissions_;
+		for (uint64_t s = nextSeq; s <= frontierMaxSeq; ++s)
+		{
+			const bool isAhead = (s > f.seq);
+			const bool allowBidir = isAhead || (effAhead > 0u) || (f.nextSeq != 0u && f.nextSeq != f.seq) ||
+				(curFm.haveNext && curFm.nextSeq != 0u && curFm.nextSeq != f.seq);
+			if (!TrySubmitFrame(f, cfg, demand, gpuOk, s, isAhead, allowBidir))
+			{
+				// On initial frame 1 (no prev frame 0), still allow the ahead frontier to start at s = 2 when sealed.
+				if (!isAhead && effAhead > 0u && !hasLastSubmittedSeq_)
+					continue;
+				break;
+			}
+		}
+
+		if (gpuOk)
+		{
+			if (gpuSubmissions_ > subsBefore)
+				gpu_.Flush(f.context);
+			DrainGpuReadbacks(cfg, f.context);
+		}
+		PublishSnapshotAndStatus(cfg, f.seq, f.dtFromPrevSec, f.syncFallback, /*skeletonMissing=*/false);
 	}
 }

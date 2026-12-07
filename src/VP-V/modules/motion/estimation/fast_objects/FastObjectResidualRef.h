@@ -23,6 +23,11 @@ namespace FastObjects
 		const float* lumaPrev = nullptr;
 		const float* lumaCur = nullptr;
 		const float* lumaNext = nullptr;
+		// Optional native uint16_t normalized [0, 65535] -> [0, 1] luma triplet (exact R16_UNORM parity;
+		// lets ExtractBlobsFromGpuCells and Stage B/B.5 read active-cell/ROI samples without full-frame float conversion).
+		const uint16_t* lumaPrevU16 = nullptr;
+		const uint16_t* lumaCurU16 = nullptr;
+		const uint16_t* lumaNextU16 = nullptr;
 		int width = 0;
 		int height = 0;
 		float sourceScale = 2.0f; // Source pixels per input sample (2.0 for half-res, 1.0 for full-res)
@@ -124,7 +129,9 @@ namespace FastObjects
 		float cellChi2 = 0.0f;     // Matched-filter 3-DOF chi^2 in cell (when chroma active)
 		uint16_t growCount = 0;    // Samples with |z| >= kGrowSigma (or chroma grow)
 		uint16_t activeCount = 0;  // Valid unmasked samples in cell
-		uint8_t flags = 0;         // Bit 0: active cell, Bit 1: matched-filter streak trigger, Bit 2: guard ok
+		uint8_t flags = 0;         // Bit 0: active cell, Bit 1: matched-filter streak/quad trigger, Bit 2: guard ok, Bit 3: 2x2 sub-quad trigger, Bit 4: full 4x4 streak trigger
+		uint8_t quadTrigMask = 0;  // Bits 0..3: which disjoint 2x2 sub-quads triggered the Bonferroni matched filter
+		float quadZ[kSubQuadCount] = { 0.0f, 0.0f, 0.0f, 0.0f }; // Signed 2x2 sub-quad matched-filter z-scores
 	};
 
 	struct ResidualOutput
@@ -145,6 +152,7 @@ namespace FastObjects
 		float noiseSigmaEst = 0.0f; // Estimated baseline diff noise floor (sqrt(2*sigma_g^2 + 2*sigma_q^2))
 		uint32_t p8SplitRecoveries = 0;    // M9: blobs recovered via P8 NVOF split or high-SNR border erosion
 		uint32_t largeBallNvofAccepted = 0;// M9: near balls (> kMaxMinorAxisFrac) accepted via circularity + P2 NVOF support
+		uint32_t subQuadTriggeredCells = 0;// Det-M1: 4x4 cells triggered by Bonferroni 2x2 sub-quad matched filter
 
 		void Clear()
 		{
@@ -163,6 +171,7 @@ namespace FastObjects
 			noiseSigmaEst = 0.0f;
 			p8SplitRecoveries = 0;
 			largeBallNvofAccepted = 0;
+			subQuadTriggeredCells = 0;
 		}
 	};
 
@@ -174,10 +183,13 @@ namespace FastObjects
 		std::vector<float> zMapY;
 		std::vector<float> sigmaDiffY;
 		std::vector<float> bilinErrY;
+		std::vector<float> refGradY;
 		std::vector<float> signedResCb;
 		std::vector<float> signedResCr;
 		std::vector<float> bilinErrCb;
 		std::vector<float> bilinErrCr;
+		std::vector<float> refGradCb;
+		std::vector<float> refGradCr;
 		std::vector<float> chi2Map;
 		std::vector<float> bgLuma;
 		std::vector<uint8_t> sampleMask;       // Bit 0: valid, Bit 1: seed, Bit 2: grow, Bit 3: overlay, Bit 4: water, Bit 5: nearLargeObj

@@ -18,6 +18,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -49,11 +50,13 @@ namespace FastObjects
 		ResidualInput residual;
 	};
 
-	// Optional full-resolution pair planes for Stage B.5 masked pyramid ZNCC refinement at ResolveAt(t).
+	// Optional full-resolution (or working P1 half-res) pair planes for Stage B.5 masked pyramid ZNCC refinement at ResolveAt(t).
 	struct TrackerRefinePlanes
 	{
 		const float* lumaA = nullptr;     // Frame t full-res (or finest) luma
 		const float* lumaB = nullptr;     // Frame t+1 full-res (or finest) luma
+		const uint16_t* lumaAU16 = nullptr; // Optional native uint16_t [0..65535] frame t luma
+		const uint16_t* lumaBU16 = nullptr; // Optional native uint16_t [0..65535] frame t+1 luma
 		int width = 0;
 		int height = 0;
 		float planeScale = 1.0f;          // 1.0 for full-res, 2.0 for half-res
@@ -145,7 +148,7 @@ namespace FastObjects
 		// pixel planes (used by FastObjectAsyncWorker to run Stage B completely off the render thread).
 		bool PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
 			bool stageAOk, uint32_t lagFrames = 0u, const TileDispatchSummary* gpuTileMeta = nullptr,
-			bool justWokeFromP7Scout = false);
+			bool justWokeFromP7Scout = false, bool dormantQ4Heartbeat = false);
 
 		// M9: Plans the next GPU Stage A dispatch from scheduler state, wiring gpuIn.dormantCoarseMode,
 		// gpuIn.forceLumaOnly (strictly luma-only in Dormant), and prioritized 64x64 Active tiles
@@ -225,6 +228,7 @@ namespace FastObjects
 			bool dormantQ4Heartbeat = false;
 			uint32_t p8SplitRecoveries = 0;
 			uint32_t largeBallNvofAccepted = 0;
+			uint32_t subQuadTriggeredCells = 0;
 			uint32_t dormantHotspotSuppressed = 0;
 			SchedulerMode mode = SchedulerMode::Off;
 			bool valid = false;
@@ -349,6 +353,15 @@ namespace FastObjects
 		bool causalTwoBack = false;
 		bool hasSharedNoise = true;
 		bool justWokeFromP7Scout = false;
+		bool dormantP7ScoutNoGpu = false;
+		bool dormantQ4Heartbeat = false;
+
+		// M2: Refcounted read-only P1 uint16 luma pair (frame t-1, frame t) + P7/P8 blocks (zero per-frame deep-copies).
+		// Feeds M9 association template check, P8 occlusion coasting, Dormant P7 scout, and Stage B.5 ZNCC refinement.
+		uint64_t lumaPrevSeq = 0;
+		std::shared_ptr<const std::vector<uint16_t>> lumaPrevU16;
+		std::shared_ptr<const std::vector<uint16_t>> lumaCurU16;
+		std::shared_ptr<const CameraModel::BlockData> p7Blocks;
 
 		ResidualOutput stageA;
 		bool stageAOk = true;
@@ -384,6 +397,15 @@ namespace FastObjects
 		// Non-blocking render-thread reads of published Stage B track sets.
 		bool TryGetLatestTrackSet(FastObjectTrackSet& outTrackSet) const;
 		bool TryGetResolvedTrackSet(uint64_t frameIndex, FastObjectTrackSet& outTrackSet) const;
+		// Bounded wait ONLY when `frameIndex` is already queued or executing as a resolve target in this worker;
+		// returns immediately (0 ns wait) if already resolved or not pending.
+		bool TryWaitForResolvedTrackSet(uint64_t frameIndex, uint32_t maxWaitUs, FastObjectTrackSet& outTrackSet) const;
+		// Thread-safe M9 scheduler-to-GPU dispatch planner (Dormant P7 scout / Q4 luma / Active 64x64 tiles).
+		GpuDispatchAction ConfigureGpuInput(
+			const Config& cfg,
+			const TrackerFrameInput& in,
+			GpuResidualInput& gpuIn,
+			GpuDispatchPlan& outPlan) const;
 
 		// Deterministic drain barrier (for tests & teardown; never call on the render thread).
 		void Flush();
@@ -402,14 +424,17 @@ namespace FastObjects
 
 		FastObjectTracker workerTracker_;
 		std::thread workerThread_;
+		mutable std::mutex trackerMtx_;
 		mutable std::mutex mtx_;
 		std::condition_variable cvWork_;
-		std::condition_variable cvIdle_;
+		mutable std::condition_variable cvIdle_;
 		bool running_ = false;
 		bool stopRequested_ = false;
 		bool resetSceneRequested_ = false;
 		bool resetSessionRequested_ = false;
+		bool resetInProgress_ = false;
 		bool processing_ = false;
+		uint64_t processingResolveTarget_ = 0u;
 
 		AsyncStageBJob queue_[kQueueCapacity];
 		size_t qHead_ = 0;

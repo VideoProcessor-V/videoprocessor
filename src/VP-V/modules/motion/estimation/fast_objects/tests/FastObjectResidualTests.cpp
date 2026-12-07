@@ -395,5 +395,214 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::hypot(out.blobs[0].cx - gtPrev1.cx, out.blobs[0].cy - gtPrev1.cy) > 15.0);
 			Assert::IsTrue(std::hypot(out.blobs[0].cx - gtPrev2.cx, out.blobs[0].cy - gtPrev2.cy) > 30.0);
 		}
+
+		TEST_METHOD(PanningCameraTinyPuckNoSelfGradientSuppression)
+		{
+			using namespace FastObjects;
+
+			const int w = 160;
+			const int h = 120;
+			const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+			const float scale = 2.0f;
+			std::vector<float> yPrev(n, 0.85f), yCur(n, 0.85f), yNext(n, 0.85f);
+
+			CameraModel::Params hPrevToCur = IdentityHomography();
+			hPrevToCur.h[2] = 8.0; // +4 working px pan
+			CameraModel::Params hCurToNext = IdentityHomography();
+			hCurToNext.h[2] = 8.0;
+
+			auto drawRinkLine = [&](std::vector<float>& img, double centerX)
+			{
+				for (int y = 8; y < h - 8; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double dist = std::fabs((static_cast<double>(x) + 0.5) - centerX);
+						if (dist < 2.0)
+						{
+							const double alpha = std::fmin(1.0, std::fmax(0.0, 2.0 - dist));
+							img[static_cast<size_t>(y) * w + x] = static_cast<float>(0.85 - 0.75 * alpha);
+						}
+					}
+				}
+			};
+			drawRinkLine(yPrev, 40.0);
+			drawRinkLine(yCur, 44.35); // Sub-sigma registration shift along sharp static rink line
+			drawRinkLine(yNext, 48.0);
+
+			auto drawTinyPuck = [&](std::vector<float>& img, int x0, int y0)
+			{
+				for (int dy = 0; dy < 2; ++dy)
+					for (int dx = 0; dx < 2; ++dx)
+						img[static_cast<size_t>(y0 + dy) * w + (x0 + dx)] = 0.05f;
+			};
+			drawTinyPuck(yPrev, 86, 60);
+			drawTinyPuck(yCur, 100, 60);
+			drawTinyPuck(yNext, 114, 60);
+
+			// Precompute SobelGrad(lumaCur) for the mandatory in-test self-suppression negative control.
+			std::vector<float> curSobelGrad(n, 0.0f);
+			for (int y = 0; y < h; ++y)
+			{
+				const int ym = (y > 0) ? (y - 1) : 0;
+				const int yp = (y + 1 < h) ? (y + 1) : (h - 1);
+				for (int x = 0; x < w; ++x)
+				{
+					const int xm = (x > 0) ? (x - 1) : 0;
+					const int xp = (x + 1 < w) ? (x + 1) : (w - 1);
+					const double gx = ((yCur[static_cast<size_t>(ym) * w + xp] - yCur[static_cast<size_t>(ym) * w + xm]) +
+						2.0 * (yCur[static_cast<size_t>(y) * w + xp] - yCur[static_cast<size_t>(y) * w + xm]) +
+						(yCur[static_cast<size_t>(yp) * w + xp] - yCur[static_cast<size_t>(yp) * w + xm])) * 0.125;
+					const double gy = ((yCur[static_cast<size_t>(yp) * w + xm] - yCur[static_cast<size_t>(ym) * w + xm]) +
+						2.0 * (yCur[static_cast<size_t>(yp) * w + x] - yCur[static_cast<size_t>(ym) * w + x]) +
+						(yCur[static_cast<size_t>(yp) * w + xp] - yCur[static_cast<size_t>(ym) * w + xp])) * 0.125;
+					curSobelGrad[static_cast<size_t>(y) * w + x] = static_cast<float>(std::sqrt(gx * gx + gy * gy));
+				}
+			}
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableChromaResidual = false;
+
+			ResidualInput baseIn;
+			baseIn.lumaPrev = yPrev.data();
+			baseIn.lumaCur = yCur.data();
+			baseIn.lumaNext = yNext.data();
+			baseIn.width = w;
+			baseIn.height = h;
+			baseIn.sourceScale = scale;
+			baseIn.camPrevToCur = hPrevToCur;
+			baseIn.camCurToNext = hCurToNext;
+			baseIn.camPrevUsable = true;
+			baseIn.camNextUsable = true;
+			baseIn.camSigmaPx = 2.0;
+			baseIn.uniformGrainSigma = 0.015;
+
+			ResidualWorkspace ws;
+
+			// Mandatory In-Test Negative Control: lumaCur gradient floor self-suppresses the moving tiny puck.
+			ResidualInput negIn = baseIn;
+			negIn.edgeMagMap = curSobelGrad.data();
+			ResidualOutput negOut;
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, negIn, ws, negOut));
+			Assert::AreEqual(0u, negOut.blobCount, L"lumaCur-gradient negative control must self-suppress the panning tiny puck");
+
+			// Production path (edgeMagMap == nullptr): min(grad_prev, grad_next) detects puck with 0 rink-line false blobs.
+			ResidualOutput out;
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, baseIn, ws, out));
+			Assert::AreEqual(1u, out.blobCount, L"Reference-frame min-gradient floor must detect the panning puck and suppress the static rink line");
+			Assert::IsTrue(std::hypot(out.blobs[0].cx - 202.0, out.blobs[0].cy - 122.0) < 1.0,
+				L"Detected puck centroid must match frame t puck position");
+		}
+
+		TEST_METHOD(SubQuadMatchedFilterDetectsFaintTinyPuckWithZeroGaussianNoiseFA)
+		{
+			using namespace FastObjects;
+
+			const int w = 128;
+			const int h = 96;
+			const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+			std::vector<float> prev(n, 0.5f), cur(n, 0.5f), next(n, 0.5f);
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableChromaResidual = false;
+			const double grainSigma = 0.02;
+			const double sigmaQ = cfg.QuantizationSigma();
+			const double sigmaDiff = std::sqrt(2.0 * grainSigma * grainSigma + 2.0 * sigmaQ * sigmaQ);
+
+			// Exact Bonferroni calibration check: BivariateSameSignTailRhoHalf(kQuad) == P_FA(seedSigma) / 4.
+			const double kQuad = BonferroniSigmaForTrials(cfg.seedSigma, kSubQuadCount);
+			const double tailErr = std::fabs(
+				BivariateSameSignTailRhoHalf(kQuad) - BivariateSameSignTailRhoHalf(cfg.seedSigma) / static_cast<double>(kSubQuadCount));
+			Assert::IsTrue(kQuad > cfg.seedSigma, L"Bonferroni 4-trial threshold must exceed single-cell seedSigma");
+			Assert::IsTrue(tailErr < 1e-9, L"BonferroniSigmaForTrials must match exact bivariate rho=0.5 tail / M");
+
+			// Faint 2x2 working-px puck at 2.8 sigma/px inside quad 0 of cell (16, 12).
+			const float amp = static_cast<float>(2.8 * sigmaDiff);
+			for (int dy = 0; dy < 2; ++dy)
+				for (int dx = 0; dx < 2; ++dx)
+					cur[static_cast<size_t>(48 + dy) * w + (64 + dx)] = 0.5f + amp;
+
+			// Mandatory In-Test Negative Control 1: 4x4-only matched filter dilutes 2x2 SNR to 2.8 < 4.0 and misses the puck.
+			double maxZ4x4 = 0.0, sumZ4x4 = 0.0;
+			for (int dy = 0; dy < 4; ++dy)
+			{
+				for (int dx = 0; dx < 4; ++dx)
+				{
+					const double z = (cur[static_cast<size_t>(48 + dy) * w + (64 + dx)] - 0.5) / sigmaDiff;
+					maxZ4x4 = std::fmax(maxZ4x4, std::fabs(z));
+					sumZ4x4 += z;
+				}
+			}
+			Assert::IsTrue(maxZ4x4 < cfg.seedSigma && std::fabs(sumZ4x4) / 4.0 < cfg.seedSigma,
+				L"4x4-only negative control must stay below seedSigma on the faint 2x2 puck");
+
+			ResidualInput in;
+			in.lumaPrev = prev.data();
+			in.lumaCur = cur.data();
+			in.lumaNext = next.data();
+			in.width = w;
+			in.height = h;
+			in.sourceScale = 2.0f;
+			in.camPrevToCur = IdentityHomography();
+			in.camCurToNext = IdentityHomography();
+			in.camPrevUsable = true;
+			in.camNextUsable = true;
+			in.camSigmaPx = 0.0;
+			in.uniformGrainSigma = grainSigma;
+
+			ResidualWorkspace ws;
+			ResidualOutput out;
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, in, ws, out));
+			Assert::AreEqual(1u, out.blobCount, L"2x2 Bonferroni sub-quad matched filter must detect the faint 2.8 sigma/px puck");
+			Assert::IsTrue(out.subQuadTriggeredCells >= 1u, L"Visible subQuadTriggeredCells counter must record sub-quad trigger");
+			Assert::IsTrue(std::hypot(out.blobs[0].cx - 130.0, out.blobs[0].cy - 98.0) < 0.5,
+				L"Detected faint 2x2 puck centroid must stay sub-pixel accurate");
+
+			// Mandatory In-Test Negative Control 2: Pure i.i.d. Gaussian noise over 32,768 cells yields 0 false blobs and <= Bonferroni FA rate.
+			const int nw = 256, nh = 256;
+			const size_t nn = static_cast<size_t>(nw) * static_cast<size_t>(nh);
+			std::vector<float> nPrev(nn), nCur(nn), nNext(nn);
+			uint64_t rngState = 0x9E3779B97F4A7C15ull;
+			auto nextGauss = [&]() -> double
+			{
+				auto nextU = [&]() -> double
+				{
+					uint64_t z = (rngState += 0x9E3779B97F4A7C15ull);
+					z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+					z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+					return (static_cast<double>((z ^ (z >> 31)) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+				};
+				const double u1 = std::fmax(1e-12, nextU());
+				const double u2 = nextU();
+				return std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * kPi * u2);
+			};
+			uint64_t totalCells = 0, totalActiveCells = 0, totalFalseBlobs = 0;
+			for (int f = 0; f < 8; ++f)
+			{
+				for (size_t i = 0; i < nn; ++i)
+				{
+					nPrev[i] = static_cast<float>(0.5 + grainSigma * nextGauss());
+					nCur[i] = static_cast<float>(0.5 + grainSigma * nextGauss());
+					nNext[i] = static_cast<float>(0.5 + grainSigma * nextGauss());
+				}
+				ResidualInput nin = in;
+				nin.lumaPrev = nPrev.data();
+				nin.lumaCur = nCur.data();
+				nin.lumaNext = nNext.data();
+				nin.width = nw;
+				nin.height = nh;
+				ResidualOutput nout;
+				Assert::IsTrue(DetectFastObjectBlobs(cfg, nin, ws, nout));
+				totalCells += static_cast<uint64_t>((nw / 4) * (nh / 4));
+				totalActiveCells += nout.activeCells;
+				totalFalseBlobs += nout.blobCount;
+			}
+			const double empFaRate = static_cast<double>(totalActiveCells) / static_cast<double>(totalCells);
+			const double bonfUnionBound = 20.0 * BivariateSameSignTailRhoHalf(cfg.seedSigma);
+			Assert::AreEqual(static_cast<uint64_t>(0ull), totalFalseBlobs, L"Pure Gaussian noise must produce 0 false blobs");
+			Assert::IsTrue(empFaRate <= bonfUnionBound, L"Pure Gaussian noise cell FA rate must stay within Bonferroni bound");
+		}
 	};
 }

@@ -111,6 +111,8 @@ namespace FastObjects
 		// during association (cleared before PushFrame returns).
 		const float* assocLumaPrev = nullptr;
 		const float* assocLumaCur = nullptr;
+		const uint16_t* assocLumaPrevU16 = nullptr;
+		const uint16_t* assocLumaCurU16 = nullptr;
 		int assocLumaW = 0;
 		int assocLumaH = 0;
 		float assocLumaScale = 2.0f;
@@ -191,7 +193,8 @@ namespace FastObjects
 			double dtSec,
 			const CameraModel::Rect& picture,
 			PredictedTileHint* outHints,
-			uint32_t cap) const;
+			uint32_t cap,
+			uint32_t lagSteps = 1u) const;
 
 		// M9: Public read-only hotspot suppression query for Dormant scout candidates.
 		bool IsPointHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const;
@@ -264,6 +267,11 @@ namespace FastObjects
 			bool templateVerified = false;
 			bool nvofSupported = false;
 			bool polarityFlipped = false;
+			bool lensCorroborated = false;
+			bool usedLensTolerance = false;
+			double lensVarPx2 = 0.0;
+			double lensAxisX = 1.0;
+			double lensAxisY = 0.0;
 			bool valid = false;
 		};
 
@@ -274,6 +282,7 @@ namespace FastObjects
 			bool confirmed = false;
 			bool priorMatched = false;
 			bool polarityFlipSurvived = false;
+			bool polarityFlipStitched = false;
 			bool templateVerified = false;
 			TrajectoryType lastType = TrajectoryType::Unknown;
 			double lastNis = 0.0;
