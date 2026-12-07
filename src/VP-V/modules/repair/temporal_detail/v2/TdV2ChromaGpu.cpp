@@ -1252,6 +1252,232 @@ imageStore(bands_l, p, vec4(outUv, 0.0, 0.0));
 imageStore(bands_mh, p, vec4(0.0));
 )GLSL";
 
+		// ---- PASS C1-FOCUS (Milestone 2B): Standalone Chroma Focus & Bokeh Map (skipped when Luma's focus map is reused!) ----
+		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (1 WG per luma cell, 11 SRVs, 1 UAV).
+		// Output: ch_focus_map (cw x ch RGBA32F: .x=focusChange, .y=bokehFocusConf, .z=isDefocused, .w=nonFinite).
+		extern const char* const kPassChromaFocusEvalHeader = R"GLSL(
+shared float td_cf_red[1600];
+)GLSL";
+
+		extern const char* const kPassChromaFocusEval = R"GLSL(
+ivec2 cell = ivec2(gl_WorkGroupID.xy);
+if (cell.x >= TD_CW || cell.y >= TD_CH)
+    return;
+int lx = int(gl_LocalInvocationID.x);
+int ly = int(gl_LocalInvocationID.y);
+int tid = ly * 8 + lx;
+int K = int(round(u_k));
+int cax0 = int(round(u_cax0));
+int cay0 = int(round(u_cay0));
+int cax1 = int(round(u_cax1));
+int cay1 = int(round(u_cay1));
+vec4 priorT = texelFetch(cell_prior, cell, 0);
+int expFocusBits = int(round(priorT.y));
+bool explicitFocusChange = ((expFocusBits & 1) != 0);
+bool isDefocused = ((expFocusBits & 2) != 0);
+bool hasP11 = false;
+bool focusNonFin = false;
+float bokehFocusConf = isDefocused ? 0.0 : 1.0;
+if (u_has_p11_focus > 0.5)
+{
+    float p11v = texelFetch(p11_focus_in, cell, 0).x;
+    if (td_is_bad(p11v))
+    {
+        focusNonFin = true;
+        bokehFocusConf = 0.0;
+        hasP11 = true;
+    }
+    else if (p11v >= 0.0)
+    {
+        if (!isDefocused)
+            bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, clamp(p11v, 0.0, 1.0));
+        hasP11 = true;
+    }
+}
+bool needAutoRack = !explicitFocusChange && (u_has_explicit_focus < 0.5) && (u_coarse_only < 0.5) && (K > 0);
+bool needOptBokeh = !isDefocused && !hasP11 && (u_coarse_only < 0.5);
+bool needScan = needAutoRack || needOptBokeh;
+float nAct = 0.0;
+vec2 curLSum = vec2(0.0), curL2Sum = vec2(0.0), curM2Sum = vec2(0.0);
+vec2 refLSum0 = vec2(0.0), refL2Sum0 = vec2(0.0), refM2Sum0 = vec2(0.0);
+vec2 refLSum1 = vec2(0.0), refL2Sum1 = vec2(0.0), refM2Sum1 = vec2(0.0);
+vec2 refLSum2 = vec2(0.0), refL2Sum2 = vec2(0.0), refM2Sum2 = vec2(0.0);
+
+if (needScan)
+{
+    int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
+    while (cellStartX < TD_CH_W && td_coded_to_luma_cell(ivec2(cellStartX, 0)).x < cell.x) ++cellStartX;
+    int cellEndX = (cell.x == TD_CW - 1) ? TD_CH_W : min(TD_CH_W, int(ceil(td_luma_to_coded_x(float((cell.x + 1) * TD_CELL_PX)))) + 1);
+    while (cellEndX > cellStartX && td_coded_to_luma_cell(ivec2(cellEndX - 1, 0)).x > cell.x) --cellEndX;
+    int cellStartY = (cell.y == 0) ? 0 : max(0, int(floor(td_luma_to_coded_y(float(cell.y * TD_CELL_PX)))));
+    while (cellStartY < TD_CH_H && td_coded_to_luma_cell(ivec2(0, cellStartY)).y < cell.y) ++cellStartY;
+    int cellEndY = (cell.y == TD_CH - 1) ? TD_CH_H : min(TD_CH_H, int(ceil(td_luma_to_coded_y(float((cell.y + 1) * TD_CELL_PX)))) + 1);
+    while (cellEndY > cellStartY && td_coded_to_luma_cell(ivec2(0, cellEndY - 1)).y > cell.y) --cellEndY;
+    int cellW = max(0, cellEndX - cellStartX);
+    int cellH = max(0, cellEndY - cellStartY);
+    int subX = max(1, (cellW + 7) / 8);
+    int subY = max(1, (cellH + 7) / 8);
+    ivec4 cHalfActive = ivec4(int(round(u_chax0)), int(round(u_chay0)), int(round(u_chax1)), int(round(u_chay1)));
+    ivec2 pedP = ivec2(clamp(cellStartX, cax0, max(cax0, cax1 - 1)), clamp(cellStartY, cay0, max(cay0, cay1 - 1)));
+    vec2 curLPed = td_ch_fetch_l(cur_l, pedP, cHalfActive);
+    if (td_is_bad(curLPed.x) || td_is_bad(curLPed.y)) curLPed = vec2(0.0);
+    vec2 refLPed0 = (needAutoRack && K > 0) ? td_ch_fetch_l(ref_l_0, pedP, cHalfActive) : vec2(0.0);
+    vec2 refLPed1 = (needAutoRack && K > 1) ? td_ch_fetch_l(ref_l_1, pedP, cHalfActive) : vec2(0.0);
+    vec2 refLPed2 = (needAutoRack && K > 2) ? td_ch_fetch_l(ref_l_2, pedP, cHalfActive) : vec2(0.0);
+    if (td_is_bad(refLPed0.x) || td_is_bad(refLPed0.y)) refLPed0 = vec2(0.0);
+    if (td_is_bad(refLPed1.x) || td_is_bad(refLPed1.y)) refLPed1 = vec2(0.0);
+    if (td_is_bad(refLPed2.x) || td_is_bad(refLPed2.y)) refLPed2 = vec2(0.0);
+
+    for (int sy = 0; sy < subY; ++sy)
+    {
+        for (int sx = 0; sx < subX; ++sx)
+        {
+            ivec2 p = ivec2(cellStartX + sx * 8 + lx, cellStartY + sy * 8 + ly);
+            if (p.x >= cellEndX || p.y >= cellEndY || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
+                continue;
+            if (td_coded_to_luma_cell(p) != cell)
+                continue;
+            nAct += 1.0;
+            vec2 cL = td_ch_fetch_l(cur_l, p, cHalfActive);
+            vec4 cMH = td_ch_unpack_mh(texelFetch(cur_mh, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+            cMH.xy = cMH.xy - cL;
+#endif
+            if (!td_is_bad(cL.x) && !td_is_bad(cL.y)) { vec2 d = cL - curLPed; curLSum += d; curL2Sum += d * d; }
+            if (!td_is_bad(cMH.x) && !td_is_bad(cMH.y)) curM2Sum += cMH.xy * cMH.xy;
+            if (needAutoRack)
+            {
+                if (K > 0) {
+                    vec2 rL = td_ch_fetch_l(ref_l_0, p, cHalfActive);
+                    vec4 rMH = td_ch_unpack_mh(texelFetch(ref_mh_0, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                    rMH.xy = rMH.xy - rL;
+#endif
+                    if (!td_is_bad(rL.x) && !td_is_bad(rL.y)) { vec2 d = rL - refLPed0; refLSum0 += d; refL2Sum0 += d * d; }
+                    if (!td_is_bad(rMH.x) && !td_is_bad(rMH.y)) refM2Sum0 += rMH.xy * rMH.xy;
+                }
+                if (K > 1) {
+                    vec2 rL = td_ch_fetch_l(ref_l_1, p, cHalfActive);
+                    vec4 rMH = td_ch_unpack_mh(texelFetch(ref_mh_1, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                    rMH.xy = rMH.xy - rL;
+#endif
+                    if (!td_is_bad(rL.x) && !td_is_bad(rL.y)) { vec2 d = rL - refLPed1; refLSum1 += d; refL2Sum1 += d * d; }
+                    if (!td_is_bad(rMH.x) && !td_is_bad(rMH.y)) refM2Sum1 += rMH.xy * rMH.xy;
+                }
+                if (K > 2) {
+                    vec2 rL = td_ch_fetch_l(ref_l_2, p, cHalfActive);
+                    vec4 rMH = td_ch_unpack_mh(texelFetch(ref_mh_2, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                    rMH.xy = rMH.xy - rL;
+#endif
+                    if (!td_is_bad(rL.x) && !td_is_bad(rL.y)) { vec2 d = rL - refLPed2; refLSum2 += d; refL2Sum2 += d * d; }
+                    if (!td_is_bad(rMH.x) && !td_is_bad(rMH.y)) refM2Sum2 += rMH.xy * rMH.xy;
+                }
+            }
+        }
+    }
+}
+int o = tid * 25;
+td_cf_red[o + 0] = nAct;
+td_cf_red[o + 1] = curLSum.x;  td_cf_red[o + 2] = curLSum.y;
+td_cf_red[o + 3] = curL2Sum.x; td_cf_red[o + 4] = curL2Sum.y;
+td_cf_red[o + 5] = curM2Sum.x; td_cf_red[o + 6] = curM2Sum.y;
+td_cf_red[o + 7] = refLSum0.x; td_cf_red[o + 8] = refLSum0.y;
+td_cf_red[o + 9] = refL2Sum0.x; td_cf_red[o + 10] = refL2Sum0.y;
+td_cf_red[o + 11] = refM2Sum0.x; td_cf_red[o + 12] = refM2Sum0.y;
+td_cf_red[o + 13] = refLSum1.x; td_cf_red[o + 14] = refLSum1.y;
+td_cf_red[o + 15] = refL2Sum1.x; td_cf_red[o + 16] = refL2Sum1.y;
+td_cf_red[o + 17] = refM2Sum1.x; td_cf_red[o + 18] = refM2Sum1.y;
+td_cf_red[o + 19] = refLSum2.x; td_cf_red[o + 20] = refLSum2.y;
+td_cf_red[o + 21] = refL2Sum2.x; td_cf_red[o + 22] = refL2Sum2.y;
+td_cf_red[o + 23] = refM2Sum2.x; td_cf_red[o + 24] = refM2Sum2.y;
+memoryBarrierShared();
+barrier();
+for (int s = 32; s > 0; s >>= 1)
+{
+    if (tid < s)
+    {
+        int dst = tid * 25;
+        int src = (tid + s) * 25;
+        int lim = needAutoRack ? 25 : 7;
+        for (int i = 0; i < lim; ++i)
+            td_cf_red[dst + i] += td_cf_red[src + i];
+    }
+    memoryBarrierShared();
+    barrier();
+}
+if (tid == 0)
+{
+    float totN = td_cf_red[0];
+    bool autoFocusDet = false;
+    if (totN > 0.5)
+    {
+        float invN = 1.0 / totN;
+        float rawSc = (u_cell_prior_has_step_scale > 0.5) ? priorT.z : 1.0;
+        float cellScale = (!td_is_bad(rawSc) && rawSc > 0.0) ? clamp(rawSc, TD_STEP_SCALE_MIN, TD_STEP_SCALE_MAX) : 1.0;
+        float scSq = cellScale * cellScale;
+        float stepNoiseVar = max(0.0, u_step_noise_var) * scSq;
+        float structFloor = u_structure_floor * scSq;
+        float quantMidBound = TD_PIXEL_BOUND_SIGMA * sqrt(stepNoiseVar) * TD_HM_PEAK;
+        vec2 cLmu = vec2(td_cf_red[1], td_cf_red[2]) * invN;
+        vec2 cE3v = max(vec2(0.0), vec2(td_cf_red[3], td_cf_red[4]) * invN - cLmu * cLmu);
+        vec2 cM2v = vec2(td_cf_red[5], td_cf_red[6]) * invN;
+        if (needOptBokeh)
+        {
+            float locInFocus = 1.0;
+            for (int c = 0; c < 2; ++c)
+            {
+                float cM2 = (c == 0) ? cM2v.x : cM2v.y;
+                float cE3 = (c == 0) ? cE3v.x : cE3v.y;
+                float cEn = cM2 + cE3;
+                float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
+                float clCM2 = max(0.0, cM2 - stepNoiseVar * TD_GAIN_MID);
+                float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_D3);
+                float cFDeb = (clCM2 + clCE3 > TD_NUM_FLOOR) ? (clCM2 / (clCM2 + clCE3 + TD_NUM_FLOOR)) : cF;
+                float eC = td_smoothstep_c1(0.5 * structFloor, 2.0 * structFloor, cEn);
+                float rC = td_smoothstep_c1(TD_F_DEFOCUS, TD_F_SHARP, cFDeb);
+                locInFocus = min(locInFocus, 1.0 - eC * (1.0 - rC));
+            }
+            bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, locInFocus);
+        }
+        if (needAutoRack)
+        {
+            for (int k = 0; k < K && !autoFocusDet; ++k)
+            {
+                int kb = 7 + k * 6;
+                vec2 rLmu = vec2(td_cf_red[kb + 0], td_cf_red[kb + 1]) * invN;
+                vec2 rE3v = max(vec2(0.0), vec2(td_cf_red[kb + 2], td_cf_red[kb + 3]) * invN - rLmu * rLmu);
+                vec2 rM2v = vec2(td_cf_red[kb + 4], td_cf_red[kb + 5]) * invN;
+                for (int c = 0; c < 2; ++c)
+                {
+                    float cM2 = (c == 0) ? cM2v.x : cM2v.y;
+                    float cE3 = (c == 0) ? cE3v.x : cE3v.y;
+                    float rM2 = (c == 0) ? rM2v.x : rM2v.y;
+                    float rE3 = (c == 0) ? rE3v.x : rE3v.y;
+                    float cEn = cM2 + cE3; float rEn = rM2 + rE3;
+                    float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
+                    float rF = (rEn > TD_NUM_FLOOR) ? (rM2 / (rEn + TD_NUM_FLOOR)) : 1.0;
+                    float clCM2 = max(0.0, cM2 - stepNoiseVar * TD_GAIN_MID);
+                    float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_D3);
+                    float cFDeb = (clCM2 + clCE3 > TD_NUM_FLOOR) ? (clCM2 / (clCM2 + clCE3 + TD_NUM_FLOOR)) : cF;
+                    float clRM2 = max(0.0, rM2 - TD_BASE_QUANT_VAR * TD_GAIN_MID);
+                    float clRE3 = max(0.0, rE3 - TD_BASE_QUANT_VAR * TD_GAIN_D3);
+                    float rFDeb = (clRM2 + clRE3 > TD_NUM_FLOOR) ? (clRM2 / (clRM2 + clRE3 + TD_NUM_FLOOR)) : rF;
+                    if (rEn > structFloor && cM2 < rM2 && cFDeb < TD_F_SHARP &&
+                        (rFDeb - cFDeb) > TD_F_SHIFT_DELTA && (sqrt(rM2) - sqrt(cM2)) > quantMidBound)
+                    {
+                        autoFocusDet = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    imageStore(ch_focus_map, cell, vec4((explicitFocusChange || autoFocusDet) ? 1.0 : 0.0, bokehFocusConf, isDefocused ? 1.0 : 0.0, focusNonFin ? 1.0 : 0.0));
+}
+)GLSL";
+
 		// ---- PASS C2A: Coalesced 8x8 (64-thread) Parallel 6-Slice Chan-Pebay Reduction for Cb & Cr Simultaneously ----
 		// Dispatch: TD_CW x TD_CH workgroups of 8x8 (1 WG per luma cell; 100% active on 4:2:0, 4-8 barriers vs ~180!).
 		// Carbon LOW-2: Stride-65 padding (30 * 65 = 1950 floats, +120 B LDS) eliminates 24-32-way bank conflicts!
@@ -1301,6 +1527,16 @@ bool needProjIr = (u_has_clean_split < 0.5) && (u_coarse_only < 0.5);
 int expFocusBits = int(round(texelFetch(cell_prior, cell, 0).y));
 bool cellFocusChange = ((expFocusBits & 1) != 0);
 bool cellIsDefocused = ((expFocusBits & 2) != 0);
+bool cellBokehSkipH = false;
+bool cellFocusMapNonFin = false;
+#if defined(TD_USE_CHROMA_FOCUS_MAP) && TD_USE_CHROMA_FOCUS_MAP
+{
+    vec4 fm = texelFetch(ch_focus_map, cell, 0);
+    if (fm.x > 0.5) cellFocusChange = true;
+    if (fm.y <= TD_NUM_FLOOR) cellBokehSkipH = true;
+    if (fm.w > 0.5) cellFocusMapNonFin = true;
+}
+#endif
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
 int cellGateMaskL = 0;
@@ -1758,7 +1994,7 @@ if (tid == 0)
         }
     }
 
-    bool cellNonFinC2a = (totBadMask != 0u);
+    bool cellNonFinC2a = (totBadMask != 0u) || cellFocusMapNonFin;
     bool cellOverlayC2a = (K > 0);
     {
         vec4 priorTNf = texelFetch(cell_prior, cell, 0);
@@ -1787,7 +2023,7 @@ if (tid == 0)
     td_c2a_meta[2] = totCurH.x * invN;
     td_c2a_meta[3] = totCurH.y * invN;
     bool effFocus = cellFocusChange || autoFocusDet;
-    td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0) + (cellOverlayC2a ? 4.0 : 0.0);
+    td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0) + (cellOverlayC2a ? 4.0 : 0.0) + (cellBokehSkipH ? 8.0 : 0.0);
     imageStore(cell_own_grain, cell, vec4((!cellNonFinC2a && hasCleanSplit) ? s0 : 0.0, (!cellNonFinC2a && hasCleanSplit) ? s1 : 0.0, cellNonFinC2a ? 0.0 : nAct, td_c2a_meta[4]));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFinC2a ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
@@ -1806,7 +2042,7 @@ if (canCacheSingle)
     {
         int s = lx;
         int b = s % 3;
-        bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+        bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || ((realTimeLmOnly || cellBokehSkipH) && b == 2);
         float rN = 0.0; vec3 rMu = vec3(0.0); vec4 rSA = vec4(0.0); vec2 rSB = vec2(0.0);
         if (!skipMoments)
         {
@@ -1837,7 +2073,7 @@ if (ly == 0 && lx < 6)
     int s = lx;
     int chIdx = s / 3;
     int b = s - chIdx * 3;
-    bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || (realTimeLmOnly && b == 2);
+    bool skipMoments = cellNonFinC2a || cellIsFace || cellFocusChange || (cellIsDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) || ((realTimeLmOnly || cellBokehSkipH) && b == 2);
     float tN = 0.0; vec3 tMu = vec3(0.0); vec4 tSA = vec4(0.0); vec2 tSB = vec2(0.0);
     if (!skipMoments)
     {
@@ -2045,6 +2281,7 @@ int fBits = int(round(pT.y));
 int ogMeta = int(round(texelFetch(cell_own_grain, cell, 0).w));
 bool focusChange = ((fBits & 1) != 0) || ((ogMeta & 1) != 0);
 bool isDefoc = ((fBits & 2) != 0);
+bool bokehSkipHEb = ((ogMeta & 8) != 0);
 
 // PROD-9.1: Exclude poisoned cells (warp/pixel/stepScale/motionGate/retainedGrainVar NaN) from EB/A2e prior prep.
 int wMask = int(round(texelFetch(warp_diag, cell, 0).y));
@@ -2165,7 +2402,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
         outRecPerRef[0] = vec4(0.0);
         outRecPerRef[1] = vec4(0.0);
         outRecPerRef[2] = vec4(0.0);
-        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) && !(coarseOnly && b >= 1) && !(u_realtime_lm_only > 0.5 && b == 2))
+        if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) && !(coarseOnly && b >= 1) && !((u_realtime_lm_only > 0.5 || bokehSkipHEb) && b == 2))
         {
             int centerMask = 0;
             for (int kk = 0; kk < K; ++kk)
@@ -2698,10 +2935,25 @@ int expFocusBits = int(round(priorTexel.y));
 int ogMeta = int(round(texelFetch(cell_own_grain, cell, 0).w));
 bool focusChange = ((expFocusBits & 1) != 0) || ((ogMeta & 1) != 0);
 bool isDefocused = ((expFocusBits & 2) != 0);
+float bokehFocusConf = isDefocused ? 0.0 : 1.0;
+bool bokehSkipH = ((ogMeta & 8) != 0);
+bool focusMapNonFin = false;
+#if defined(TD_USE_CHROMA_FOCUS_MAP) && TD_USE_CHROMA_FOCUS_MAP
+{
+    vec4 fm = texelFetch(ch_focus_map, cell, 0);
+    if (fm.x > 0.5) focusChange = true;
+    if (fm.w > 0.5) focusMapNonFin = true;
+    if (!isDefocused && !focusMapNonFin)
+        bokehFocusConf = clamp(fm.y, 0.0, 1.0);
+    else
+        bokehFocusConf = 0.0;
+    if (bokehFocusConf <= TD_NUM_FLOOR) bokehSkipH = true;
+}
+#endif
 bool isFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 
 int wMask = int(round(texelFetch(warp_diag, cell, 0).y));
-bool cellNonFinite = ((wMask & (7 | 16 | 32)) != 0) || ((ogMeta & 2) != 0);
+bool cellNonFinite = ((wMask & (7 | 16 | 32)) != 0) || ((ogMeta & 2) != 0) || focusMapNonFin;
 bool cellStepScaleBad = false;
 bool cellSingular = false;
 bool cellSingleRefA2 = false;
@@ -3274,15 +3526,16 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 else
                 {
                     bool bandVeto = focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
-                                    (coarseOnly && b >= 1);
+                                    (coarseOnly && b >= 1) || (bokehSkipH && b == 2);
                     float focusGate = bandVeto ? 0.0 : 1.0;
+                    float bokehFineGain = (b == 2) ? bokehFocusConf : 1.0;
                     float wFinal[3];
                     wFinal[0] = 0.0; wFinal[1] = 0.0; wFinal[2] = 0.0;
                     for (int k = 0; k < K; ++k)
                     {
                         vec4 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0);
                         float mGate = (b == 0) ? mg.x : ((b == 1) ? mg.y : mg.w);
-                        wFinal[k] = solvedW[k] * mGate * focusGate;
+                        wFinal[k] = solvedW[k] * mGate * focusGate * bokehFineGain;
                     }
                     wOut = vec4(wFinal[0], wFinal[1], wFinal[2], 0.0);
                 }
@@ -3363,7 +3616,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             if (cellNonFinite)
                 bandW[b] = vec4(0.0);
             bool bandVeto = cellNonFinite || isFace || focusChange || (isDefocused && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) ||
-                            (coarseOnly && b >= 1) || (realTimeLmOnly && b == 2);
+                            (coarseOnly && b >= 1) || ((realTimeLmOnly || bokehSkipH) && b == 2);
             float bSum = bandW[b].x + bandW[b].y + bandW[b].z;
             int activeMask = 0;
             if (!bandVeto && bSum > 0.0)
@@ -4053,7 +4306,7 @@ bool cellDefoc = ((expFocusBits & 2) != 0);
 bool allBandVeto = cellNonFin || ((expFocusBits & 1) != 0) || ((ogMeta & 1) != 0) || (cellDefoc && !bokehAllowL);
 bool cellIsFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 bool cellAllVeto = cellIsFace || allBandVeto;
-bool cellSkipFineGuard = cellAllVeto || (cellDefoc && (u_skip_fine_in_bokeh > 0.5));
+bool cellSkipFineGuard = cellAllVeto || (cellDefoc && (u_skip_fine_in_bokeh > 0.5)) || ((ogMeta & 8) != 0);
 
 // Exact siting cell bounding box (8x8 on 4:2:0 -> subX=1, subY=1; 8x16 on 4:2:2; 16x16 on 4:4:4).
 int cellStartX = (cell.x == 0) ? 0 : max(0, int(floor(td_luma_to_coded_x(float(cell.x * TD_CELL_PX)))));
@@ -4579,7 +4832,7 @@ if (cellAllVeto)
     imageStore(out_coded_delta, p, vec4(0.0));
     return;
 }
-bool cellSkipFineGuard = (cellDefoc && (u_skip_fine_in_bokeh > 0.5)) || ((ogMeta & 4) != 0);
+bool cellSkipFineGuard = (cellDefoc && (u_skip_fine_in_bokeh > 0.5)) || ((ogMeta & 4) != 0) || ((ogMeta & 8) != 0);
 
 vec2 outD = texelFetch(coded_delta_raw, p, 0).xy;
 if (td_is_bad(outD.x)) outD.x = 0.0;
@@ -4855,7 +5108,16 @@ if (tid == 0)
             }
         }
     }
-    float ogMeta = (cellFocus ? 1.0 : 0.0) + (cellNonFin ? 2.0 : 0.0) + (cellOverlay ? 4.0 : 0.0);
+    bool cellBokehSkipH = false;
+#if defined(TD_USE_CHROMA_FOCUS_MAP) && TD_USE_CHROMA_FOCUS_MAP
+    {
+        vec4 fm = texelFetch(ch_focus_map, cell, 0);
+        if (fm.x > 0.5) cellFocus = true;
+        if (fm.w > 0.5) cellNonFin = true;
+        if (fm.y <= TD_NUM_FLOOR) cellBokehSkipH = true;
+    }
+#endif
+    float ogMeta = (cellFocus ? 1.0 : 0.0) + (cellNonFin ? 2.0 : 0.0) + (cellOverlay ? 4.0 : 0.0) + (cellBokehSkipH ? 8.0 : 0.0);
     imageStore(cell_own_grain, cell, vec4(0.0, 0.0, 0.0, ogMeta));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFin ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
@@ -5519,7 +5781,8 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
-				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
+				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
+				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
 				if (*t != nullptr)
 					pl_tex_destroy(gpu, t);
@@ -5539,7 +5802,8 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
-				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_ })
+				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
+				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
 				*t = nullptr;
 			}
@@ -5556,7 +5820,8 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
-			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_ })
+			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_,
+			chFocusMapTex_, inLumaFocusMapTex_, inP11FocusTex_ })
 		{
 			total += VpSkeleton::TexBytesOf(t);
 		}
@@ -5626,6 +5891,8 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 		}
 		if (cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry)
 			total += cPx * bRG32;                        // chromaAnchorUvTex_
+		if (cfg.enableFocusMapBokehGate)
+			total += cells * bRGBA32;                    // chFocusMapTex_ (cw x ch RGBA32F)
 		if (includeDiagnosticReadback)
 			total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 		if (includeDiagnosticReadback || cfg.enableGpuCounterSummary)
@@ -5635,6 +5902,8 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 			const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);
 			total += (3u * cells) * (2u * bRGBA32);      // inMotionVecTex_, inMotionMetaTex_
 			total += cells * (bRGBA32 + bR32);           // inCellPriorTex_, inFaceMaskTex_
+			if (cfg.enableFocusMapBokehGate)
+				total += cells * (bRGBA32 + bR32);       // inLumaFocusMapTex_, inP11FocusTex_
 			if (includeFastObjectMask)
 				total += cells * bR32;                   // inFastObjectMaskTex_ (B3: lazily allocated)
 			total += dPx * (isRgb ? bRGBA32 : bRG32);    // inRecRgbTex_ or inRecUvTex_
@@ -5786,6 +6055,7 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 		out.usedNorm16ChromaMH = false;
 		out.usedLeanLumaReuse = false;
 		out.reusedLumaMotionGate = false;
+		out.reusedLumaFocusMap = false;
 		out.anchorReset = false;
 		out.flashAbstained = false;
 		out.resyncReset = false;
@@ -6703,13 +6973,24 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		                             sc.curMH->params.format->component_depth[0] == 16);
 		out.usedNorm16ChromaMH = norm16ChromaMH;
 
+		const bool hasLumaFocusTex = (in.lumaFocusMapTex != nullptr &&
+		                              in.lumaFocusMapTex->params.w == cw &&
+		                              in.lumaFocusMapTex->params.h == ch);
+		const bool hasCpuLumaFocus = (!hasLumaFocusTex &&
+		                              ((in.lumaBokehFocusConf != nullptr && in.lumaBokehFocusConf->size() == numCells) ||
+		                               (in.lumaFocusChangeCells != nullptr && in.lumaFocusChangeCells->size() == numCells)));
+		const bool reuseLumaFocusMap = hasLumaFocusTex || hasCpuLumaFocus;
+		const bool useChromaFocusMap = cfg_.enableFocusMapBokehGate || reuseLumaFocusMap;
+		out.reusedLumaFocusMap = reuseLumaFocusMap;
+
 		const ChromaCoreHeaderKey coreHdrKey{
 			in.lumaW, in.lumaH, cw, ch, cellPx,
 			cW, cH, cHalfW, cHalfH, cSubX, cSubY, dSubX, dSubY,
 			cfg_.sourceBits,
 			coarseOnly, halfChromaL, norm16ChromaL, norm16ChromaMH,
 			phaseAEarlyOut, checkerboardStats, bilinearWarp,
-			cfg_.enableAqStepScaling, cfg_.enableActiveCornerHuberRenorm
+			cfg_.enableAqStepScaling, cfg_.enableActiveCornerHuberRenorm,
+			cfg_.enableFocusMapBokehGate, useChromaFocusMap
 		};
 		if (!chromaCoreHeaderCache_.valid || !(chromaCoreHeaderCache_.key == coreHdrKey))
 		{
@@ -7183,7 +7464,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const double fShiftDeltaCh = phys.fShiftDelta;
 		const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh);
 		const float uStructureFloorCh = static_cast<float>(structureFloorCh);
-		const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr) ? 1.0f : 0.0f;
+		const float uRawExplicitFocus = (in.explicitFocusChangeCells != nullptr) ? 1.0f : 0.0f;
+		const float uHasExplicitFocus = (in.explicitFocusChangeCells != nullptr || useChromaFocusMap) ? 1.0f : 0.0f;
 		const float uActivityTexFloor = static_cast<float>(2.0 * (gains.mid + gains.fine) * baseQuantVarCh);
 		const float uPoolRL = static_cast<float>(cfg_.PoolRadiusForBand(0));
 		const float uPoolRM = static_cast<float>(cfg_.PoolRadiusForBand(1));
@@ -7275,6 +7557,125 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			}
 		}
 
+		// ---- PASS C1-FOCUS (Milestone 2B): Standalone Chroma Focus & Bokeh Map (SKIPPED when Luma focus map reused!) ----
+		pl_tex activeFocusMapTex = nullptr;
+		if (reuseLumaFocusMap)
+		{
+			if (hasLumaFocusTex)
+			{
+				activeFocusMapTex = in.lumaFocusMapTex;
+			}
+			else
+			{
+				if (!Detail::EnsureTex(gpu, inLumaFocusMapTex_, cw, ch, fmtRGBA32, true, false, true, false))
+					return failVisible("TdV2ChromaGpuEngine inLumaFocusMapTex_ alloc failed", StandInKind::GpuDispatchFailed);
+				scratchFloatBuf_.resize(numCells * 4u);
+				for (size_t ci = 0; ci < numCells; ++ci)
+				{
+					const bool fc = (in.lumaFocusChangeCells != nullptr && ci < in.lumaFocusChangeCells->size() &&
+					                 (*in.lumaFocusChangeCells)[ci] != 0u) ||
+					                (in.explicitFocusChangeCells != nullptr && ci < in.explicitFocusChangeCells->size() &&
+					                 (*in.explicitFocusChangeCells)[ci] != 0u);
+					const bool def = (in.explicitDefocusedCells != nullptr && ci < in.explicitDefocusedCells->size() &&
+					                  (*in.explicitDefocusedCells)[ci] != 0u);
+					float bConf = def ? 0.0f : 1.0f;
+					float nf = 0.0f;
+					if (!def)
+					{
+						if (in.lumaBokehFocusConf != nullptr && ci < in.lumaBokehFocusConf->size())
+						{
+							const double v = (*in.lumaBokehFocusConf)[ci];
+							if (!std::isfinite(v)) { bConf = 0.0f; nf = 1.0f; }
+							else bConf = static_cast<float>(RampMath::Clamp01(v));
+						}
+						else if (in.p11FocusConfidence != nullptr && ci < in.p11FocusConfidence->size())
+						{
+							const double v = (*in.p11FocusConfidence)[ci];
+							if (!std::isfinite(v)) { bConf = 0.0f; nf = 1.0f; }
+							else if (v >= 0.0) bConf = static_cast<float>(EvaluateBokehFocusGateH(v, true));
+						}
+					}
+					scratchFloatBuf_[ci * 4u + 0u] = fc ? 1.0f : 0.0f;
+					scratchFloatBuf_[ci * 4u + 1u] = bConf;
+					scratchFloatBuf_[ci * 4u + 2u] = def ? 1.0f : 0.0f;
+					scratchFloatBuf_[ci * 4u + 3u] = nf;
+				}
+				if (!Detail::UploadFloats(gpu, inLumaFocusMapTex_, scratchFloatBuf_.data()))
+					return failVisible("TdV2ChromaGpuEngine inLumaFocusMapTex_ upload failed", StandInKind::GpuDispatchFailed);
+				activeFocusMapTex = inLumaFocusMapTex_;
+			}
+		}
+		else if (useChromaFocusMap)
+		{
+			if (!Detail::EnsureTex(gpu, chFocusMapTex_, cw, ch, fmtRGBA32, true, true, false, false))
+				return failVisible("TdV2ChromaGpuEngine chFocusMapTex_ alloc failed", StandInKind::GpuDispatchFailed);
+			bool hasP11Cpu = (in.p11FocusConfidence != nullptr && !in.p11FocusConfidence->empty());
+			if (hasP11Cpu)
+			{
+				if (!Detail::EnsureTex(gpu, inP11FocusTex_, cw, ch, fmtR32, true, false, true, false))
+					return failVisible("TdV2ChromaGpuEngine inP11FocusTex_ alloc failed", StandInKind::GpuDispatchFailed);
+				scratchFloatBuf_.assign(numCells, -1.0f);
+				const size_t nCopy = (std::min)(numCells, in.p11FocusConfidence->size());
+				for (size_t ci = 0; ci < nCopy; ++ci)
+					scratchFloatBuf_[ci] = static_cast<float>((*in.p11FocusConfidence)[ci]);
+				if (!Detail::UploadFloats(gpu, inP11FocusTex_, scratchFloatBuf_.data()))
+					return failVisible("TdV2ChromaGpuEngine inP11FocusTex_ upload failed", StandInKind::GpuDispatchFailed);
+			}
+			const float uHasP11Focus = hasP11Cpu ? 1.0f : 0.0f;
+			pl_tex p11Bind = hasP11Cpu ? inP11FocusTex_ : cellPriorTex;
+			if (chromaCoreHeaderCache_.cFocusHdr.empty())
+			{
+				std::string cfHdr = chromaGeom + chOpt3Defines;
+				cfHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
+				cfHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
+				cfHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
+				cfHdr += VpvGpu::Define("TD_F_DEFOCUS", phys.fDefocus);
+				cfHdr += VpvGpu::Define("TD_F_SHIFT_DELTA", fShiftDeltaCh);
+				cfHdr += VpvGpu::Define("TD_HM_PEAK", midPeak);
+				cfHdr += VpvGpu::Define("TD_PIXEL_BOUND_SIGMA", phys.pixelBoundSigma);
+				cfHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
+				cfHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
+				cfHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
+				cfHdr += VpvGpu::Define("TD_BOKEH_FOCUS_LO", kBokehFocusLo);
+				cfHdr += VpvGpu::Define("TD_BOKEH_FOCUS_HI", kBokehFocusHi);
+				cfHdr += Shaders::kCoreHelpers;
+				cfHdr += ChromaShaders::kChromaLFetchHelper;
+				cfHdr += ChromaShaders::kSitedCoordHelpers;
+				cfHdr += ChromaShaders::kPassChromaFocusEvalHeader;
+				chromaCoreHeaderCache_.cFocusHdr = std::move(cfHdr);
+			}
+			pl_shader_desc dcf[12] = {
+				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
+				VpvGpu::Sampled("ref_l_0", sc.refL[0]), VpvGpu::Sampled("ref_l_1", sc.refL[1]), VpvGpu::Sampled("ref_l_2", sc.refL[2]),
+				VpvGpu::Sampled("ref_mh_0", sc.refMH[0]), VpvGpu::Sampled("ref_mh_1", sc.refMH[1]), VpvGpu::Sampled("ref_mh_2", sc.refMH[2]),
+				VpvGpu::Sampled("cell_prior", cellPriorTex),
+				VpvGpu::Sampled("p11_focus_in", p11Bind),
+				VpvGpu::Storage("ch_focus_map", chFocusMapTex_)
+			};
+			pl_shader_var vcf[15] = {
+				VpvGpu::Var("u_k", &uK),
+				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
+				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
+				VpvGpu::Var("u_chax0", &uCHAx0), VpvGpu::Var("u_chay0", &uCHAy0),
+				VpvGpu::Var("u_chax1", &uCHAx1), VpvGpu::Var("u_chay1", &uCHAy1),
+				VpvGpu::Var("u_cshift_x", &uCShiftX), VpvGpu::Var("u_cshift_y", &uCShiftY),
+				VpvGpu::Var("u_has_explicit_focus", &uRawExplicitFocus),
+				VpvGpu::Var("u_coarse_only", &uCoarseOnly),
+				VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
+				VpvGpu::Var("u_step_noise_var", &uStepNoiseVarCh)
+			};
+			pl_shader_var vcfAll[17] = {
+				vcf[0], vcf[1], vcf[2], vcf[3], vcf[4], vcf[5], vcf[6], vcf[7], vcf[8], vcf[9], vcf[10],
+				vcf[11], vcf[12], vcf[13], vcf[14],
+				VpvGpu::Var("u_structure_floor", &uStructureFloorCh),
+				VpvGpu::Var("u_has_p11_focus", &uHasP11Focus)
+			};
+			if (!runPass("td_v2_c1_focus_eval", chromaCoreHeaderCache_.cFocusHdr, ChromaShaders::kPassChromaFocusEval,
+			             dcf, 11, vcfAll, 17, cw, ch, 8, 8, 1600u * sizeof(float)))
+				return failVisible("td_v2_c1_focus_eval dispatch failed", StandInKind::GpuDispatchFailed);
+			activeFocusMapTex = chFocusMapTex_;
+		}
+
 		if (!leanLumaReuseGpu)
 		{
 		const bool chAsymBlindC = cfg_.enableAsymmetricBlindC;
@@ -7296,6 +7697,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				std::string c2aHdr = chromaGeom + chOpt3Defines;
 				if (checkerboardStats)
 					c2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
+				if (useChromaFocusMap)
+					c2aHdr += VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1);
 				c2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				c2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
 				c2aHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
@@ -7311,7 +7714,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2aHdr += ChromaShaders::kPassChromaCellStatsHeader;
 				chromaCoreHeaderCache_.c2aHdr = std::move(c2aHdr);
 			}
-			pl_shader_desc d2a[20] = {
+			pl_shader_desc d2a[21] = {
 				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
 				VpvGpu::Sampled("ref_l_0", sc.refL[0]), VpvGpu::Sampled("ref_l_1", sc.refL[1]), VpvGpu::Sampled("ref_l_2", sc.refL[2]),
 				VpvGpu::Sampled("ref_mh_0", sc.refMH[0]), VpvGpu::Sampled("ref_mh_1", sc.refMH[1]), VpvGpu::Sampled("ref_mh_2", sc.refMH[2]),
@@ -7326,8 +7729,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Storage("cell_own_grain", sc.ownGrain),
 				VpvGpu::Storage("warp_diag", dstWarpDiag),
 				VpvGpu::Storage("proj_ir", chProjIrTex_),
-				VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_)
+				VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_),
+				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
 			};
+			const int nD2a = useChromaFocusMap ? 21 : 20;
 			pl_shader_var v2a[22] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
@@ -7348,7 +7753,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
 			const size_t sh2a = (2340u + 480u + 64u + 60u + 8u) * sizeof(float);
-			if (!runPass("td_v2_c2a_cell_stats", chromaCoreHeaderCache_.c2aHdr, ChromaShaders::CachedPassChromaCellStatsBody().c_str(), d2a, 20, v2a, 22, cw, ch, 8, 8, sh2a))
+			if (!runPass("td_v2_c2a_cell_stats", chromaCoreHeaderCache_.c2aHdr, ChromaShaders::CachedPassChromaCellStatsBody().c_str(), d2a, nD2a, v2a, 22, cw, ch, 8, 8, sh2a))
 				return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
 			// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Radix Q3 + tau^2 ----
@@ -7373,7 +7778,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2bCommon += Shaders::kCoreHelpers;
 				c2bCommon += Shaders::kPass2MergeSolveHeader;
 				chromaCoreHeaderCache_.c2ebPrepHdr = c2bCommon + ChromaShaders::kChromaProjIrHelpers;
-				chromaCoreHeaderCache_.c2bHdr = c2bCommon + Shaders::CachedPass2SolverHeader() + ChromaShaders::kChromaProjIrHelpers;
+				chromaCoreHeaderCache_.c2bHdr = c2bCommon +
+					(useChromaFocusMap ? VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1) : std::string()) +
+					Shaders::CachedPass2SolverHeader() + ChromaShaders::kChromaProjIrHelpers;
 			}
 
 			pl_shader_desc d2ebPrep[11] = {
@@ -7556,7 +7963,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		{
 			float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
-			pl_shader_desc d2b[16] = {
+			pl_shader_desc d2b[17] = {
 				VpvGpu::Sampled("cell_stats_cb", sc.statsCb),
 				VpvGpu::Sampled("cell_stats_cr", sc.statsCr),
 				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
@@ -7572,8 +7979,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Storage("cell_weights_cr", sc.weightsCr),
 				VpvGpu::Storage("cell_diag_cb", sc.diagCb),
 				VpvGpu::Storage("cell_diag_cr", sc.diagCr),
-				VpvGpu::Storage("cell_diag_flags", dstDiagFlags)
+				VpvGpu::Storage("cell_diag_flags", dstDiagFlags),
+				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
 			};
+			const int nD2b = useChromaFocusMap ? 17 : 16;
 			const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
 			pl_shader_var v2b[37] = {
 				VpvGpu::Var("u_k", &uK),
@@ -7603,7 +8012,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
 				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC)
 			};
-			if (!runPass("td_v2_c2b_merge_solve", chromaCoreHeaderCache_.c2bHdr, ChromaShaders::CachedPassChromaMergeSolveBody().c_str(), d2b, 16, v2b, 37,
+			if (!runPass("td_v2_c2b_merge_solve", chromaCoreHeaderCache_.c2bHdr, ChromaShaders::CachedPassChromaMergeSolveBody().c_str(), d2b, nD2b, v2b, 37,
 			             Detail::GroupsFor(cw, 8), Detail::GroupsFor(2 * ch, 8), 8, 8))
 			{
 				return failVisible("td_v2_c2b_merge_solve dispatch failed", StandInKind::GpuDispatchFailed);
@@ -7617,10 +8026,12 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			// zeroes nonFiniteCells / StandInKind::NonFiniteClosure!
 			if (chromaCoreHeaderCache_.c2LdHdr.empty())
 			{
-				chromaCoreHeaderCache_.c2LdHdr = chromaGeom + Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
+				chromaCoreHeaderCache_.c2LdHdr = chromaGeom +
+					(useChromaFocusMap ? VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1) : std::string()) +
+					Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
 					ChromaShaders::kPassChromaLeanDiagHeader;
 			}
-			pl_shader_desc d2ld[11] = {
+			pl_shader_desc d2ld[12] = {
 				VpvGpu::Sampled("ref_flags", finalFlagsTex),
 				VpvGpu::Sampled("motion_gate", activeMotionGateTex),
 				VpvGpu::Sampled("cell_prior", cellPriorTex),
@@ -7631,8 +8042,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Sampled("luma_diag_c", in.lumaCellDiagCTex),
 				VpvGpu::Storage("cell_own_grain", sc.ownGrain),
 				VpvGpu::Storage("warp_diag", dstWarpDiag),
-				VpvGpu::Storage("cell_diag_flags", dstDiagFlags)
+				VpvGpu::Storage("cell_diag_flags", dstDiagFlags),
+				VpvGpu::Sampled("ch_focus_map", useChromaFocusMap ? activeFocusMapTex : cellPriorTex)
 			};
+			const int nD2ld = useChromaFocusMap ? 12 : 11;
 			pl_shader_var v2ld[14] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
@@ -7647,7 +8060,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2)
 			};
 			const size_t sh2ld = 64u * sizeof(uint32_t) + 64u * sizeof(float);
-			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, 11, v2ld, 14, cw, ch, 8, 8, sh2ld))
+			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, nD2ld, v2ld, 14, cw, ch, 8, 8, sh2ld))
 				return failVisible("td_v2_c2_lean_diag dispatch failed", StandInKind::GpuDispatchFailed);
 		}
 
@@ -8079,6 +8492,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		gIn.cellStepScale = in.cellStepScale;
 		gIn.explicitFocusChangeCells = in.explicitFocusChangeCells;
 		gIn.explicitDefocusedCells = in.explicitDefocusedCells;
+		gIn.p11FocusConfidence = in.p11FocusConfidence;
+		gIn.lumaFocusChangeCells = in.lumaFocusChangeCells;
+		gIn.lumaBokehFocusConf = in.lumaBokehFocusConf;
 		gIn.faceMask = in.faceMask;
 		gIn.fastObjectMask = in.fastObjectMask;
 		gIn.anchorFrameSpan = in.anchorFrameSpan;
@@ -8254,6 +8670,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		res.usedNorm16ChromaMH = gOut.usedNorm16ChromaMH;
 		res.usedLeanLumaReuse = gOut.usedLeanLumaReuse;
 		res.reusedLumaMotionGate = gOut.reusedLumaMotionGate;
+		res.reusedLumaFocusMap = gOut.reusedLumaFocusMap;
 		res.anchorReset = gOut.anchorReset;
 		res.flashAbstained = gOut.flashAbstained;
 		res.resyncReset = gOut.resyncReset;

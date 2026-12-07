@@ -1860,6 +1860,28 @@ namespace TdV2
 		double extCellEdge = -1.0;
 	};
 
+	// Milestone 2B: Exact analytical H-band Gaussian PSF attenuation crossover bounds derived directly from
+	// U2 BandFromBase filter widths (kSigmaBase = 2.5, kSigmaFine = 1.0; Rule 1: zero invented constants):
+	//   A_H(b) = 1.0 / (1.0 + (b / kSigmaFine)^2)
+	//   - kBokehFocusLo = A_H(kSigmaBase) = 1.0 / (1.0 + (2.5 / 1.0)^2) = 4.0 / 29.0 (~0.137931, optically zero H detail)
+	//   - kBokehFocusHi = A_H(kSigmaFine) = 1.0 / (1.0 + (1.0 / 1.0)^2) = 0.5 (-3 dB half-power crossover)
+	constexpr double kBokehFocusLo =
+		1.0 / (1.0 + (VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine) *
+		             (VpUnit::BandFromBase::kSigmaBase / VpUnit::BandFromBase::kSigmaFine));
+	constexpr double kBokehFocusHi =
+		1.0 / (1.0 + (VpUnit::BandFromBase::kSigmaFine / VpUnit::BandFromBase::kSigmaFine) *
+		             (VpUnit::BandFromBase::kSigmaFine / VpUnit::BandFromBase::kSigmaFine));
+
+	// Continuous C^1 Hermite bokeh H-band gate in [0, 1] from per-cell in-focus confidence in [0, 1].
+	// When useAnalyticalBounds == false (default-OFF M2B), preserves legacy [0.15, 0.25] bit-identically.
+	inline double EvaluateBokehFocusGateH(double inFocusConf, bool useAnalyticalBounds)
+	{
+		const double c = RampMath::Clamp01(inFocusConf);
+		return useAnalyticalBounds
+			? SmoothstepC1(kBokehFocusLo, kBokehFocusHi, c)
+			: SmoothstepC1(0.15, 0.25, c);
+	}
+
 	// Evaluate continuous [0, 1] per-cell region descriptors using exact +/- 3 dB (0.5x..2x) and 1-sigma..3-sigma
 	// C^1 Hermite smoothsteps derived from BandFromBase noise transfer gains and quantization physics (Rule 1).
 	inline CellRegionDescriptors EvaluateCellRegionDescriptors(const CellRegionInputs& in)

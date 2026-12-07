@@ -58,10 +58,12 @@ namespace TdV2
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
 		bool hasFocus = false;
 		CellMask focusChange;            // GpuFrameInput::explicitFocusChangeCells
+		std::vector<double> inFocusConf; // Milestone 2B: GpuFrameInput::p11FocusConfidence (conservative min in [0, 1] from kFocusMap)
 		bool hasFastObjectMask = false;
 		CellMask fastObjectMask;         // Wave B: GpuFrameInput::fastObjectMask (dilated ball + swept trail protection)
 		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
 		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
+		const std::vector<double>* InFocusConfCells() const { return (hasFocus && inFocusConf.size() == grid.Cells()) ? &inFocusConf : nullptr; }
 		const std::vector<uint8_t>* FastObjectMaskCells() const { return hasFastObjectMask ? &fastObjectMask.cells : nullptr; }
 	};
 

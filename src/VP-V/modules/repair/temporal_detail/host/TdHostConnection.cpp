@@ -351,6 +351,7 @@ namespace TdV2
 			input_.grid, &standIns_);
 		input_.hasFocus = focus.produced;
 		input_.focusChange = focus.focusChange;
+		input_.inFocusConf = focus.inFocusConf;
 
 		// Wave B: Fast Objects / Sports Ball protection mask (TD-36/TD-37; covers Valid/Predicted/Uncertain/Coasting, never Clutter).
 		// Strictly requires exact frame match (Audit L1/L2), finite geometry, crop-origin alignment, and lazy allocation.

@@ -2205,6 +2205,9 @@ bool phaseASkipCell = false;
             imageStore(warp_diag, cell, vec4(0.0, 0.0, 0.0, 0.0));
             imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(0.0));
             imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(0.0, 0.0, 0.0, 1.0));
+#if TD_EXPORT_FOCUS_MAP
+            imageStore(luma_focus_map_out, cell, vec4(0.0, 1.0, 0.0, 0.0));
+#endif
 #if TD_NEED_REGION_AUX
             imageStore(cell_region_aux, ivec2(cell.x, cell.y), vec4(1.0, 0.0, 0.0, 0.0));
             imageStore(cell_region_aux, ivec2(TD_CW + cell.x, cell.y), vec4(0.0));
@@ -2665,11 +2668,20 @@ if (tid == 0)
     if (isDefocused || regFocusBad)
         bokehFocusConf = 0.0;
     else if (hasExtCurF)
-        bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF.x, 0.0, 1.0));
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, clamp(extF.x, 0.0, 1.0));
+#if TD_FOCUS_MAP_BOKEH_GATE
+    else
+    {
+        float eConfB = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+        float localInFocusB = 1.0 - eConfB * (1.0 - rawCurF);
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, localInFocusB);
+    }
+#else
     else if (u_enable_focus_standin_feed > 0.5 && opticalDefoc)
         bokehFocusConf = 0.0;
     else
         bokehFocusConf = 1.0;
+#endif
     float bmd = max(0.0, u_bokeh_match_delta);
     bool bokehAllowL = (u_bokeh_mode > 0.5);
     bool bokehAllowM = (u_bokeh_mode > 1.5);
@@ -2728,13 +2740,21 @@ if (tid == 0)
         }
         else if (extF0 >= 0.0)
         {
-            bokehFocusConf = td_smoothstep_c1(0.15, 0.25, clamp(extF0, 0.0, 1.0));
+            bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, clamp(extF0, 0.0, 1.0));
             hasCurExtF = true;
         }
     }
 #endif
     if (!isDefocused && !hasCurExtF)
+    {
+#if TD_FOCUS_MAP_BOKEH_GATE
+        float eConfB = td_smoothstep_c1(0.5 * regStructFloor, 2.0 * regStructFloor, curEnergy);
+        float localInFocusB = 1.0 - eConfB * (1.0 - rawCurF);
+        bokehFocusConf = td_smoothstep_c1(TD_BOKEH_FOCUS_LO, TD_BOKEH_FOCUS_HI, localInFocusB);
+#else
         bokehFocusConf = (u_enable_focus_standin_feed > 0.5 && opticalDefoc) ? 0.0 : 1.0;
+#endif
+    }
     uint hasBorderBadBit = 0u;
 #endif
     bool cellNonFinP2a = (totBadMask != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
@@ -2754,6 +2774,9 @@ if (tid == 0)
     imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(rM2_0, rM2_1, rM2_2, cM2));
     imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0, rH2_1, rH2_2, bokehFocusConf));
     imageStore(cell_focus, cell, vec4(focusFlags, cellOwnGrainVar, spatialDetailRms, isFace ? 1.0 : 0.0));
+#if TD_EXPORT_FOCUS_MAP
+    imageStore(luma_focus_map_out, cell, vec4(focusChange ? 1.0 : 0.0, bokehFocusConf, isDefocused ? 1.0 : 0.0, cellNonFinP2a ? 1.0 : 0.0));
+#endif
     uint diagMask = (totBadMask & 7u) | (isFace ? 8u : 0u) | (totBadMask & 48u);
     imageStore(warp_diag, cell, vec4(t10, float(diagMask), 0.0, 0.0));
     td_p2a_m[0] = (focusChange ? 1u : 0u) | (isFace ? 2u : 0u) | (isDefocused ? 4u : 0u) | (explicitFocusChange ? 8u : 0u) |
@@ -7949,7 +7972,12 @@ if (tid == 0)
     vec4 sgF = texelFetch(cell_focus, ivec2(wgCx, wgCy), 0);
     vec4 sgDf = texelFetch(cell_diag_flags, ivec2(wgCx, wgCy), 0);
     bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
-    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf) ? 1.0 : 0.0;
+#if TD_FOCUS_MAP_BOKEH_GATE
+    bool sgBokehSkip = ((int(round(sgF.x)) & 64) != 0);
+#else
+    bool sgBokehSkip = false;
+#endif
+    td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip) ? 1.0 : 0.0;
 }
 memoryBarrierShared();
 barrier();
@@ -7984,7 +8012,12 @@ int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
 vec4 sgF = texelFetch(cell_focus, ivec2(cx, cy), 0);
 vec4 sgDf = texelFetch(cell_diag_flags, ivec2(cx, cy), 0);
 bool sgNf = (sgDf.y > 0.5) || ((int(round(sgDf.w)) & 4) != 0);
-if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf)
+#if TD_FOCUS_MAP_BOKEH_GATE
+bool sgBokehSkip = ((int(round(sgF.x)) & 64) != 0);
+#else
+bool sgBokehSkip = false;
+#endif
+if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip)
 {
     imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
     return;

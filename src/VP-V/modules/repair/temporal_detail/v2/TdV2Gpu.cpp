@@ -501,7 +501,7 @@ namespace Gpu
 				&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 				&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
-				&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
+				&outLumaCellDiagCTex_, &outLumaMotionGateTex_, &outLumaFocusMapTex_,
 				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
 				&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
 				&anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_,
@@ -531,7 +531,7 @@ namespace Gpu
 				&inRegionFocusTex_, &inRegionPriorsTex_, &inEdgeMapTex_, &cellRegionAuxTex_, &cellRefBandEnergyTex_, &bandRingFiniteTex_,
 				&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
-				&outLumaCellDiagCTex_, &outLumaMotionGateTex_,
+				&outLumaCellDiagCTex_, &outLumaMotionGateTex_, &outLumaFocusMapTex_,
 				&chromaCodedDeltaTex_, &chromaDelivUvTex_, &chromaDelivRgbTex_,
 				&chromaOutUvTex_, &chromaOutRgbTex_, &chromaOutDeltaTex_ })
 			{
@@ -651,7 +651,8 @@ namespace Gpu
 		bool includeBandRing,
 		bool useNorm16Bands,
 		bool includeFastObjectMask,
-		bool includeAsymmetricBlindC)
+		bool includeAsymmetricBlindC,
+		bool includeFocusMapBokehGate)
 	{
 		if (w <= 0 || h <= 0)
 			return 0;
@@ -701,6 +702,12 @@ namespace Gpu
 			total += (3u * 9u * cells) * bRGBA32; // prevRoleStatsTex_[0..2] (UPG-MED-3)
 		if (includeRegionStagingInputs)
 			total += (4u * cells) * bRGBA32 + 1u * px * bR32; // inRegionFocusTex_, inRegionPriorsTex_, cellRegionAuxTex_ (2*cw*ch), inEdgeMapTex_ (M3)
+		if (includeFocusMapBokehGate)
+		{
+			total += 1u * cells * bRGBA32; // outLumaFocusMapTex_ (cw x ch RGBA32F)
+			if (!includeRegionStagingInputs)
+				total += 1u * cells * bRGBA32; // inRegionFocusTex_ when p11FocusConfidence uploaded without A4-1
+		}
 		if (includeBandRing)
 		{
 			// B2/M3: Explicit VRAM budget for 3-frame decoded-frame band ring cache (bandRing_[0..2]).
@@ -731,7 +738,8 @@ namespace Gpu
 		bool includeBandRing,
 		bool useNorm16Bands,
 		uint64_t lateCarryBytes,
-		bool includeAsymmetricBlindC)
+		bool includeAsymmetricBlindC,
+		bool includeFocusMapBokehGate)
 	{
 		VpSkeleton::VramUser u;
 		u.id = VpSkeleton::kUserTemporalDetail;
@@ -742,7 +750,8 @@ namespace Gpu
 		const uint64_t lumaBytes = EstimatedPersistentVramBytes(
 			lumaW, lumaH, cellPx, preset, false, includeRealTimeInternalOutputs, includeCpuStagingInputs,
 			includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
-			includeRegionStagingInputs, includeBandRing, useNorm16Bands, false, includeAsymmetricBlindC);
+			includeRegionStagingInputs, includeBandRing, useNorm16Bands, false, includeAsymmetricBlindC,
+			includeFocusMapBokehGate);
 		const uint64_t chromaBytes = EstimatedChromaVramBytesFor(lumaW, lumaH, deliv, coded);
 		Detail::AppendTdVramShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 		return u;
@@ -764,7 +773,8 @@ namespace Gpu
 			cfg.enableBandRingCache,
 			ShouldUseNorm16Bands(cfg),
 			lateCarryBytes,
-			cfg.enableAsymmetricBlindC);
+			cfg.enableAsymmetricBlindC,
+			cfg.enableFocusMapBokehGate);
 	}
 
 	uint64_t TdV2GpuEngine::EstimatedVramBytes(
@@ -823,7 +833,7 @@ namespace Gpu
 			inRegionFocusTex_, inRegionPriorsTex_, inEdgeMapTex_, cellRegionAuxTex_, cellRefBandEnergyTex_, bandRingFiniteTex_,
 			outYTex_, outCleanTex_, outDeltaTex_, outTdMapsTex_,
 			outDiagFlagsTex_, outGuardCellTex_, guardDilTex_, outWarpDiagTex_, outLumaCellWeightsTex_,
-			outLumaCellDiagCTex_, outLumaMotionGateTex_,
+			outLumaCellDiagCTex_, outLumaMotionGateTex_, outLumaFocusMapTex_,
 			ebPriorTex_, ebPriorRawTex_, ebScratchTex_, ebHistTex_[0], ebHistTex_[1], counterSummaryTex_[0], counterSummaryTex_[1],
 			prevRoleStatsTex_[0], prevRoleStatsTex_[1], prevRoleStatsTex_[2],
 			dummySampledTex_[0], dummySampledTex_[1], dummySampledTex_[2], dummySampledTex_[3] })
@@ -1834,6 +1844,7 @@ namespace Gpu
 		p.outLumaCellWeightsTex = out.lumaCellWeightsTex;
 		p.outLumaCellDiagCTex = out.lumaCellDiagCTex;
 		p.outLumaMotionGateTex = out.lumaMotionGateTex;
+		p.outLumaFocusMapTex = out.lumaFocusMapTex;
 		p.readbackCellDiag = out.readbackCellDiagnostics;
 
 		CoreDispatchOutcome oc{};
@@ -1880,6 +1891,8 @@ namespace Gpu
 			out.lumaCellDiagCTex = outLumaCellDiagCTex_;
 		if (out.lumaMotionGateTex == nullptr && outLumaMotionGateTex_ != nullptr)
 			out.lumaMotionGateTex = outLumaMotionGateTex_;
+		if (out.lumaFocusMapTex == nullptr && outLumaFocusMapTex_ != nullptr)
+			out.lumaFocusMapTex = outLumaFocusMapTex_;
 		if (out.readbackCellDiagnostics)
 			out.tdMaps = std::move(oc.tdMaps);
 		out.succeeded = true;
@@ -3685,11 +3698,22 @@ namespace Gpu
 		const bool bilinearWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
 		const bool needLumaStats = (cfg_.enableEdgeAwareWeightUpsample || cfg_.enableRegionTailoring || cfg_.enableRegionDeband);
 		const bool hasExtFocus = (!anyRegionFeature && hasRegionFocus);
+		const bool wantExportFocusMap = cfg_.enableFocusMapBokehGate || (p.outLumaFocusMapTex != nullptr);
+		pl_tex dstLumaFocusMap = p.outLumaFocusMapTex;
+		if (wantExportFocusMap && !dstLumaFocusMap)
+		{
+			if (!Detail::EnsureTex(gpu, outLumaFocusMapTex_, cw, ch, fmtRGBA32, true, true, false, false))
+			{
+				resetCarryIfActive();
+				return failCore("TdV2GpuEngine outLumaFocusMapTex_ allocation failed", StandInKind::GpuDispatchFailed);
+			}
+			dstLumaFocusMap = outLumaFocusMapTex_;
+		}
 		const CoreHeaderKey coreHdrKey{
 			w, h, cw, ch, p.cellPx, cfg_.sourceBits,
 			compactBands, useNorm16Bands, phaseAEarlyOut, bilinearWarp, checkerboardStats,
 			cfg_.enableAqStepScaling, needLumaStats, anyRegionFeature, hasExtFocus,
-			cfg_.enableActiveCornerHuberRenorm
+			cfg_.enableActiveCornerHuberRenorm, cfg_.enableFocusMapBokehGate, wantExportFocusMap
 		};
 		if (!coreHeaderCache_.valid || !(coreHeaderCache_.key == coreHdrKey))
 		{
@@ -4617,6 +4641,10 @@ namespace Gpu
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_LUMA_STATS", needLumaStats ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_NEED_REGION_AUX", anyRegionFeature ? 1 : 0);
 				p2aHdr += VpvGpu::DefineInt("TD_HAS_EXT_FOCUS", hasExtFocus ? 1 : 0);
+				p2aHdr += VpvGpu::DefineInt("TD_FOCUS_MAP_BOKEH_GATE", cfg_.enableFocusMapBokehGate ? 1 : 0);
+				p2aHdr += VpvGpu::DefineInt("TD_EXPORT_FOCUS_MAP", wantExportFocusMap ? 1 : 0);
+				p2aHdr += VpvGpu::Define("TD_BOKEH_FOCUS_LO", cfg_.enableFocusMapBokehGate ? kBokehFocusLo : 0.15);
+				p2aHdr += VpvGpu::Define("TD_BOKEH_FOCUS_HI", cfg_.enableFocusMapBokehGate ? kBokehFocusHi : 0.25);
 				p2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				p2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
 				p2aHdr += VpvGpu::Define("TD_F_SHARP", fSharp);
@@ -4671,7 +4699,7 @@ namespace Gpu
 			pl_tex p2aRegionFocusBind = hasRegionFocus ? regionFocusTex : dummySampledTex_[2];
 
 			bool ok2a = false;
-			pl_shader_desc d2a[21] = {};
+			pl_shader_desc d2a[22] = {};
 			int nD2a = 0;
 			if (!compactBands)
 			{
@@ -4706,6 +4734,8 @@ namespace Gpu
 			d2a[nD2a++] = VpvGpu::Storage("cell_ref_energy", cellRefBandEnergyTex_);
 			d2a[nD2a++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
 			d2a[nD2a++] = VpvGpu::Storage("cell_stats", sc.cellStats);
+			if (wantExportFocusMap)
+				d2a[nD2a++] = VpvGpu::Storage("luma_focus_map_out", dstLumaFocusMap); // UAV #6 max (<= 8 CS 5.0!)
 			ok2a = runPass("td_v2_p2a_cell_stats", coreHeaderCache_.p2aHdr[kIdx], Shaders::CachedPass2CellStatsBody().c_str(), d2a, nD2a, v2a, nV2a, cw, ch, 16, 4, shmemP2a);
 			if (!ok2a)
 			{
@@ -5566,7 +5596,9 @@ namespace Gpu
 				return failCore("td_v2_p4c_dilate_guard dispatch failed", StandInKind::GpuDispatchFailed);
 			}
 			if (coreHeaderCache_.sgHdr.empty())
-				coreHeaderCache_.sgHdr = staticGeom + Shaders::kCoreHelpers + Shaders::kPass4SmoothGuardHeader;
+				coreHeaderCache_.sgHdr = staticGeom +
+					VpvGpu::DefineInt("TD_FOCUS_MAP_BOKEH_GATE", cfg_.enableFocusMapBokehGate ? 1 : 0) +
+					Shaders::kCoreHelpers + Shaders::kPass4SmoothGuardHeader;
 			pl_shader_desc dsg[5] = {
 				VpvGpu::Sampled("cand_fdiff", p4SmoothTex),
 				VpvGpu::Sampled("guard_dil", guardDilTex_),

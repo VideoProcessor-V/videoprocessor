@@ -2348,11 +2348,13 @@ namespace TdV2
 				}
 				else if (cv >= 0.0)
 				{
-					fConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(cv));
+					fConf = EvaluateBokehFocusGateH(cv, cfg_.enableFocusMapBokehGate);
 				}
 			}
-			// PROD-9.2 (G1): Standalone optical bokeh (fi.isDefocused with !fi.focusChange and no P11 map)
-			// sets bokehConf = 0.0 so skipFineBandInBokeh gates H-band ONLY while L and M stay active (1:1 CPU/GPU).
+			// PROD-9.2 (G1) + Milestone 2B: Per-cell bokeh H-band gate in [0, 1] (0 = bokeh -> W_H = 0, L+M repair intact).
+			// When enableFocusMapBokehGate == true, uses exact analytical BandFromBase PSF crossover [4/29, 0.5]
+			// over shared kFocusMap / P11 confidence (or local optical focus confidence when external map absent);
+			// when OFF (default), stays 100% bit-identical to legacy [0.15, 0.25] + standInBokehFeed.
 			double bokehConf = 1.0;
 			bool hasCurP11 = false;
 			if (fi.isExplicitBokeh || regFocusBad)
@@ -2364,17 +2366,25 @@ namespace TdV2
 				const double cv = (*in.p11FocusConfidence)[cIdx];
 				if (std::isfinite(cv) && cv >= 0.0)
 				{
-					bokehConf = SmoothstepC1(0.15, 0.25, RampMath::Clamp01(cv));
+					bokehConf = EvaluateBokehFocusGateH(cv, cfg_.enableFocusMapBokehGate);
 					hasCurP11 = true;
 				}
 			}
-			// PROD-9.2 (G1): Standalone optical bokeh (fi.isDefocused with !fi.focusChange and no P11 map)
-			// sets bokehConf = 0.0 when opt-in enableFocusStandInFeed or BokehMode::LowMidCellOnly is active,
-			// keeping BokehMode::Untouched defaults bit-identical on curved smooth sky and coarse ramps (1:1 CPU/GPU).
 			const bool standInBokehFeed = cfg_.enableFocusStandInFeed || (cfg_.bokehMode == BokehMode::LowMidCellOnly);
-			if (standInBokehFeed && !fi.isExplicitBokeh && !regFocusBad && !hasCurP11 && fi.isDefocused)
+			if (!fi.isExplicitBokeh && !regFocusBad && !hasCurP11)
 			{
-				bokehConf = 0.0;
+				if (cfg_.enableFocusMapBokehGate)
+				{
+					const double regStructFloor = 2.0 * regionGainMD3 * regionEffNoiseVar * csSq;
+					const double eConfB = SmoothstepC1(0.5 * regStructFloor, 2.0 * regStructFloor, fi.curEnergy);
+					const double rawCurFB = SmoothstepC1(regionFDefocus, regionFSharp, fi.curFDebiased);
+					const double localInFocusB = 1.0 - eConfB * (1.0 - rawCurFB);
+					bokehConf = EvaluateBokehFocusGateH(localInFocusB, true);
+				}
+				else if (standInBokehFeed && fi.isDefocused)
+				{
+					bokehConf = 0.0;
+				}
 			}
 			cellRegFocusConf[cIdx] = fConf;
 			cellBokehFocusConf[cIdx] = bokehConf;
@@ -2432,6 +2442,13 @@ namespace TdV2
 			cellEbMaskL[cIdx] = eL;
 			cellEbMaskMH[cIdx] = eM;
 			cellEbMaskH[cIdx] = eH;
+		}
+		if (cfg_.enableFocusMapBokehGate)
+		{
+			res.lumaFocusChangeCells.assign(numCells, 0u);
+			res.lumaBokehFocusConf = cellBokehFocusConf;
+			for (size_t cIdx = 0; cIdx < numCells; ++cIdx)
+				res.lumaFocusChangeCells[cIdx] = focusCells[cIdx].focusChange ? 1u : 0u;
 		}
 
 		auto isFocusVetoedBand = [&](size_t cellIndex, int bandIdx) -> bool
@@ -4680,7 +4697,8 @@ namespace TdV2
 				{
 					const int cx = (std::min)(res.cellsW - 1, x / cellPx);
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
-					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || overlayCellFlag[cIdx] != 0u)
+					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || overlayCellFlag[cIdx] != 0u ||
+					    (cfg_.enableFocusMapBokehGate && cellBokehFocusConf[cIdx] <= kEngineNumFloor))
 						continue;
 					const double frac = SpatialBilinearWeight(
 						cellAddBackDil.data(), res.cellsW, res.cellsH,

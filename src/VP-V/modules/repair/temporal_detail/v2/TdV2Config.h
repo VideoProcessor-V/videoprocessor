@@ -414,6 +414,13 @@ namespace TdV2
 		bool enableEvidenceMotionGate = false;
 		bool enableAsymmetricBlindC = false;
 
+		// TD v2 Real-Stream Milestone 2B (strictly DEFAULT OFF for 100% baseline bit-identity):
+		//   - enableFocusMapBokehGate: replaces un-derived [0.15, 0.25] bokeh ramp with exact analytical
+		//     BandFromBase Gaussian PSF attenuation bounds [kBokehFocusLo = 4/29, kBokehFocusHi = 0.5] over
+		//     shared kFocusMap / P11 in-focus confidence (matched-focus bokeh repairs L+M with W_H = 0 and
+		//     zero Layer-4 H smear; rack-focus hard-vetoes L/M/H; Chroma reuses Luma's focus map directly).
+		bool enableFocusMapBokehGate = false;
+
 		// Measured source rate in Hz (used to express any temporal horizon in seconds, never hardcoded frame counts).
 		double sourceHz = kDefaultSourceHz;
 
@@ -427,10 +434,10 @@ namespace TdV2
 		return cfg.preset == Preset::RealTime && cfg.enableHalfResLowBandSplit;
 	}
 
-	// Exact guard for L+M bokeh fine-band skip rule (skipFineBandInBokeh or explicit LowMidCellOnly).
+	// Exact guard for L+M bokeh fine-band skip rule (skipFineBandInBokeh, explicit LowMidCellOnly, or M2B focus-map bokeh gate).
 	inline bool BokehFineRuleActive(const Config& cfg)
 	{
-		return cfg.skipFineBandInBokeh || cfg.bokehMode == BokehMode::LowMidCellOnly;
+		return cfg.skipFineBandInBokeh || cfg.bokehMode == BokehMode::LowMidCellOnly || cfg.enableFocusMapBokehGate;
 	}
 
 	// Exact guard for SC-06 16-bit normalized integer RealTime bands (NEVER activates in Reference or sourceBits > 12).

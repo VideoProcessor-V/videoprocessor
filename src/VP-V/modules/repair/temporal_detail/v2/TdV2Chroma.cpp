@@ -1810,10 +1810,20 @@ namespace TdV2
 		// - focusChangeCell != 0: vetoes ALL bands (L, M, H -> delta == 0).
 		// - explicitDefocusedCells != 0: vetoes M & H always; L band allowed ONLY under BokehMode::LowBandCellOnly.
 		std::vector<uint8_t> autoFocusChangeCells;
+		const bool hasLumaFocusMap =
+			(in.lumaBokehFocusConf != nullptr && in.lumaBokehFocusConf->size() == numCells) ||
+			(in.lumaFocusChangeCells != nullptr && in.lumaFocusChangeCells->size() == numCells);
+		const bool chromaBokehGateActive = cfg_.enableFocusMapBokehGate || hasLumaFocusMap;
+		res.reusedLumaFocusMap = hasLumaFocusMap;
+		std::vector<double> cellBokehFocusConf(numCells, 1.0);
+		std::vector<uint8_t> focusNonFiniteFlag(numCells, 0u);
 		auto isFocusChangeCell = [&](size_t cellIdx) -> bool
 		{
 			if (in.explicitFocusChangeCells != nullptr && cellIdx < in.explicitFocusChangeCells->size() &&
 			    (*in.explicitFocusChangeCells)[cellIdx] != 0u)
+				return true;
+			if (in.lumaFocusChangeCells != nullptr && cellIdx < in.lumaFocusChangeCells->size() &&
+			    (*in.lumaFocusChangeCells)[cellIdx] != 0u)
 				return true;
 			return cellIdx < autoFocusChangeCells.size() && autoFocusChangeCells[cellIdx] != 0u;
 		};
@@ -1822,6 +1832,11 @@ namespace TdV2
 			return in.explicitDefocusedCells != nullptr &&
 			       cellIdx < in.explicitDefocusedCells->size() &&
 			       (*in.explicitDefocusedCells)[cellIdx] != 0u;
+		};
+		auto isBokehSkipHCell = [&](size_t cellIdx) -> bool
+		{
+			return chromaBokehGateActive && cellIdx < cellBokehFocusConf.size() &&
+			       cellBokehFocusConf[cellIdx] <= kEngineNumFloor;
 		};
 		auto isFocusVetoedBand = [&](size_t cellIdx, int bandIdx) -> bool
 		{
@@ -1835,8 +1850,46 @@ namespace TdV2
 					return cfg_.bokehMode != BokehMode::LowMidCellOnly;
 				return cfg_.bokehMode == BokehMode::Untouched;
 			}
+			if (bandIdx == 2 && isBokehSkipHCell(cellIdx))
+				return true;
 			return false;
 		};
+		if (hasLumaFocusMap)
+		{
+			for (size_t ci = 0; ci < numCells; ++ci)
+			{
+				if (isDefocusedCell(ci))
+				{
+					cellBokehFocusConf[ci] = 0.0;
+				}
+				else if (in.lumaBokehFocusConf != nullptr && ci < in.lumaBokehFocusConf->size())
+				{
+					const double v = (*in.lumaBokehFocusConf)[ci];
+					if (!std::isfinite(v))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+						focusNonFiniteFlag[ci] = 1u;
+					}
+					else
+					{
+						cellBokehFocusConf[ci] = RampMath::Clamp01(v);
+					}
+				}
+				else if (in.p11FocusConfidence != nullptr && ci < in.p11FocusConfidence->size())
+				{
+					const double v = (*in.p11FocusConfidence)[ci];
+					if (!std::isfinite(v))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+						focusNonFiniteFlag[ci] = 1u;
+					}
+					else if (v >= 0.0)
+					{
+						cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(v, true);
+					}
+				}
+			}
+		}
 		for (size_t ci = 0; ci < numCells; ++ci)
 		{
 			if (isFocusChangeCell(ci) || isDefocusedCell(ci))
@@ -2889,38 +2942,116 @@ namespace TdV2
 			}
 		}
 
-		// CHR-MEDIUM-3: Standalone chroma rack-focus fallback when explicitFocusChangeCells == nullptr!
-		// Uses shared EvaluateFocusGuardStandIn band-energy focus shift on coded Cb & Cr (zero magic numbers).
-		if (in.explicitFocusChangeCells == nullptr && !refs.empty())
+		// CHR-MEDIUM-3 + Milestone 2B: Standalone chroma focus guard & bokeh H-band gate.
+		// Skipped completely when Luma's focus map is reused (hasLumaFocusMap == true)!
+		if (!hasLumaFocusMap)
 		{
-			const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
-			std::vector<ThreeBandPlanes> refCbList, refCrList;
-			refCbList.reserve(refs.size());
-			refCrList.reserve(refs.size());
-			for (const auto& wr : refs)
+			const bool needStandaloneRackFocus = (in.explicitFocusChangeCells == nullptr && !refs.empty());
+			const bool hasP11Focus = (in.p11FocusConfidence != nullptr && !in.p11FocusConfidence->empty());
+			const bool needStandaloneOpticalBokeh = (cfg_.enableFocusMapBokehGate && !hasP11Focus);
+			if (needStandaloneRackFocus || needStandaloneOpticalBokeh)
 			{
-				refCbList.push_back(wr.bandsCb);
-				refCrList.push_back(wr.bandsCr);
-			}
-			const auto fcCb = EvaluateFocusGuardStandIn(
-				curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-				a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
-			const auto fcCr = EvaluateFocusGuardStandIn(
-				curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
-				a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
-			autoFocusChangeCells.assign(numCells, 0u);
-			size_t newlyVetoed = 0;
-			for (size_t ci = 0; ci < numCells; ++ci)
-			{
-				const bool det = (ci < fcCb.size() && fcCb[ci].focusChange) || (ci < fcCr.size() && fcCr[ci].focusChange);
-				if (det)
+				const int cCellPx = (std::max)(1, cellPx / (std::max)(cSubX, cSubY));
+				std::vector<ThreeBandPlanes> refCbList, refCrList;
+				if (needStandaloneRackFocus)
 				{
-					autoFocusChangeCells[ci] = 1u;
-					if (!isDefocusedCell(ci))
-						++newlyVetoed;
+					refCbList.reserve(refs.size());
+					refCrList.reserve(refs.size());
+					for (const auto& wr : refs)
+					{
+						refCbList.push_back(wr.bandsCb);
+						refCrList.push_back(wr.bandsCr);
+					}
+				}
+				const auto fcCb = EvaluateFocusGuardStandIn(
+					curBandsCb, refCbList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+				const auto fcCr = EvaluateFocusGuardStandIn(
+					curBandsCr, refCrList, codedActive, res.cellsW, res.cellsH, cCellPx, cfg_.sourceBits,
+					a2Stats.valid ? a2Stats.totalVar : 0.0, nullptr, standIns, in.explicitDefocusedCells, &cellStepScales);
+				if (needStandaloneRackFocus)
+				{
+					autoFocusChangeCells.assign(numCells, 0u);
+					size_t newlyVetoed = 0;
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						const bool det = (ci < fcCb.size() && fcCb[ci].focusChange) || (ci < fcCr.size() && fcCr[ci].focusChange);
+						if (det)
+						{
+							autoFocusChangeCells[ci] = 1u;
+							if (!isDefocusedCell(ci))
+								++newlyVetoed;
+						}
+					}
+					res.focusVetoCells += newlyVetoed;
+				}
+				if (needStandaloneOpticalBokeh)
+				{
+					const double chDepthScale = DepthScale(cfg_.sourceBits);
+					const double chBaseQ = (chDepthScale * chDepthScale) / 12.0;
+					const double chEffNoise = (std::max)(chBaseQ, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
+					const double chFSharp = AnalyticalEdgeFocusRatio(0.0);
+					const double chFDefoc = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+					const BandWhiteNoiseGains chFocusGains = ComputeBandWhiteNoiseGains();
+					const double chGainMD3 = chFocusGains.mid + chFocusGains.d3;
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						if (isDefocusedCell(ci))
+						{
+							cellBokehFocusConf[ci] = 0.0;
+							continue;
+						}
+						const double cs = cellStepScales[ci];
+						const double sf = 2.0 * chGainMD3 * chEffNoise * cs * cs;
+						double locInFocus = 1.0;
+						if (ci < fcCb.size())
+						{
+							const double eC = SmoothstepC1(0.5 * sf, 2.0 * sf, fcCb[ci].curEnergy);
+							const double rC = SmoothstepC1(chFDefoc, chFSharp, fcCb[ci].curFDebiased);
+							locInFocus = (std::min)(locInFocus, 1.0 - eC * (1.0 - rC));
+						}
+						if (ci < fcCr.size())
+						{
+							const double eC = SmoothstepC1(0.5 * sf, 2.0 * sf, fcCr[ci].curEnergy);
+							const double rC = SmoothstepC1(chFDefoc, chFSharp, fcCr[ci].curFDebiased);
+							locInFocus = (std::min)(locInFocus, 1.0 - eC * (1.0 - rC));
+						}
+						cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(locInFocus, true);
+					}
 				}
 			}
-			res.focusVetoCells += newlyVetoed;
+			if (cfg_.enableFocusMapBokehGate && hasP11Focus)
+			{
+				for (size_t ci = 0; ci < numCells; ++ci)
+				{
+					if (isDefocusedCell(ci))
+					{
+						cellBokehFocusConf[ci] = 0.0;
+					}
+					else if (ci < in.p11FocusConfidence->size())
+					{
+						const double v = (*in.p11FocusConfidence)[ci];
+						if (!std::isfinite(v))
+						{
+							cellBokehFocusConf[ci] = 0.0;
+							focusNonFiniteFlag[ci] = 1u;
+						}
+						else if (v >= 0.0)
+						{
+							cellBokehFocusConf[ci] = EvaluateBokehFocusGateH(v, true);
+						}
+					}
+				}
+			}
+		}
+		for (size_t ci = 0; ci < numCells; ++ci)
+		{
+			if (focusNonFiniteFlag[ci] != 0u)
+			{
+				nonFiniteCellFlag[ci] = 1u;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::NonFiniteClosure, "TdV2ChromaEngine non-finite focus confidence");
+			}
 		}
 
 		res.activeRefCount = refs.size();
@@ -4176,6 +4307,7 @@ namespace TdV2
 							if (solved.singular) { singularCellFlag[cIdx] = 1u; continue; }
 
 							const double focusGate = isFocusVetoedBand(cIdx, b) ? 0.0 : 1.0;
+							const double bokehFineGain = (b == 2 && chromaBokehGateActive) ? cellBokehFocusConf[cIdx] : 1.0;
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
 								const int k = cm.activeIdx[ai];
@@ -4183,7 +4315,7 @@ namespace TdV2
 								const double mGate = (b == 0)
 									? wr.motionGate.gateL[cIdx]
 									: ((b == 1) ? wr.motionGate.gateMH[cIdx] : wr.motionGate.gateH[cIdx]);
-								cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate;
+								cellW[b][k][cIdx] = solved.weights[ai] * mGate * focusGate * bokehFineGain;
 							}
 						}
 					}
@@ -4580,7 +4712,8 @@ namespace TdV2
 
 					const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 					if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u || isFocusChangeCell(cIdx) ||
-					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
+					    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))) ||
+					    isBokehSkipHCell(cIdx))
 						continue;
 					double ownGrainE = 0.0, ownGrainFineE = 0.0, inFineE = 0.0, outFineE = 0.0;
 					double inOutFineE = 0.0; // P-TD C6: sum(inH * outH), the add-back operand covariance C
@@ -4671,7 +4804,8 @@ namespace TdV2
 						const size_t cIdx = static_cast<size_t>(cy) * res.cellsW + cx;
 						if (isFaceMaskedCell(cIdx) || nonFiniteCellFlag[cIdx] != 0u ||
 						    (cfg_.enableSmoothLayer4Guard && isAllOverlayCell(cIdx)) || isFocusChangeCell(cIdx) ||
-						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))))
+						    (isDefocusedCell(cIdx) && (cfg_.bokehMode == BokehMode::Untouched || BokehFineRuleActive(cfg_))) ||
+						    isBokehSkipHCell(cIdx))
 							continue;
 						const double frac = cfg_.enableSmoothLayer4Guard
 							? SpatialBilinearWeight(cellAddBackDil.data(), res.cellsW, res.cellsH, lx, ly, cellPx)
