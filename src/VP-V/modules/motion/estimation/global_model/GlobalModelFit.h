@@ -198,6 +198,8 @@ namespace CameraModel
 		uint64_t SizeObjFloorRefineSkipped() const { return m_sizeObjFloorRefineSkipped; }
 		// Count of Affine/Homography ladder upgrades rejected as two-layer step bends (H_step vs H_plane verification).
 		uint64_t BendStepRejected() const { return m_bendStepRejected; }
+		// Count of Affine/Homography ladder upgrades rejected as 1-hinge piecewise-linear ramps (3-DOF hinge vs plane).
+		uint64_t BendHingeRejected() const { return m_bendHingeRejected; }
 		// Count of two-layer size choices abstained because unweighted area z and Kish trust-weighted z_w disagreed.
 		uint64_t LayerTrustDisagreed() const { return m_layerTrustDisagreed; }
 	private:
@@ -210,6 +212,7 @@ namespace CameraModel
 		uint64_t m_resyncGeneration = 0, m_rebaseGeneration = 0;
 		uint64_t m_sizeObjFloorRefineSkipped = 0;   // size-choice splits whose exclusive object set was too small (kept the old refine)
 		uint64_t m_bendStepRejected = 0;            // Affine/Homography upgrades rejected as two-layer step bends
+		uint64_t m_bendHingeRejected = 0;           // Affine/Homography upgrades rejected as 1-hinge piecewise-linear ramps
 		uint64_t m_layerTrustDisagreed = 0;         // size-choice splits abstained on area vs Kish trust-weighted disagreement
 		bool m_haveGenerations = false;
 		bool m_seedPending = false;                 // previous call published a post-cut seed
