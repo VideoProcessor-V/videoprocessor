@@ -2118,6 +2118,7 @@ namespace FastObjects
 		bool pairTemplateVerified[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairNvofSupported[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairLensCorroborated[kMaxTracksHardCap][kMaxBlobs] = {};
+		bool pairUsedLensTolerance[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensVar[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensAxisX[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensAxisY[kMaxTracksHardCap][kMaxBlobs] = {};
@@ -2553,7 +2554,7 @@ namespace FastObjects
 				// Independent corroboration gates for Det-M1 lens-regime & background-shift tolerance.
 				const bool edgeCorroborated = trk.confirmed || templateOk || nvofOk;
 				const bool lensCorroborated = inLensRegime && (templateOk || nvofOk);
-				bool usedLensTolerance = false;
+				bool usedLensTolerance = lensCorroborated;
 
 				if (!isSeedSinglePoint)
 				{
@@ -2632,7 +2633,8 @@ namespace FastObjects
 								std::fmax(cfg.QuantizationSigma(), 1e-6));
 							const double bgRatio = dBg / std::fmax(avgContrast, estSigmaY);
 							varLnFlux += bgRatio * bgRatio;
-							usedLensTolerance = true;
+							if (dBg > estSigmaY)
+								usedLensTolerance = true;
 						}
 					}
 					dFlux2 = (lnDiff * lnDiff) / std::fmax(varLnFlux, 0.04);
@@ -2682,7 +2684,8 @@ namespace FastObjects
 				pairPolarityFlip[m][k] = polarityFlipped;
 				pairTemplateVerified[m][k] = templateOk;
 				pairNvofSupported[m][k] = nvofOk;
-				pairLensCorroborated[m][k] = usedLensTolerance;
+				pairLensCorroborated[m][k] = lensCorroborated;
+				pairUsedLensTolerance[m][k] = usedLensTolerance;
 				pairLensVar[m][k] = lensCorroborated ? lensVar : 0.0;
 				pairLensAxisX[m][k] = lensAxisX;
 				pairLensAxisY[m][k] = lensAxisY;
@@ -2781,6 +2784,7 @@ namespace FastObjects
 				pt.nvofSupported = pairNvofSupported[m][k];
 				pt.polarityFlipped = pairPolarityFlip[m][k];
 				pt.lensCorroborated = pairLensCorroborated[m][k];
+				pt.usedLensTolerance = pairUsedLensTolerance[m][k];
 				pt.lensVarPx2 = pairLensVar[m][k];
 				pt.lensAxisX = pairLensAxisX[m][k];
 				pt.lensAxisY = pairLensAxisY[m][k];
@@ -2998,7 +3002,7 @@ namespace FastObjects
 				if (inTrk.polarity != 0 && outTrk.polarity != 0 && inTrk.polarity != outTrk.polarity)
 				{
 					const double bgShift = std::fabs(static_cast<double>(outFirst.blob.meanBgLuma) - inTrk.lastBgLuma);
-					const double avgContrast = std::fabs(inTrk.emaFlux) / std::fmax(1.0, static_cast<double>(outFirst.blob.areaHalfPx));
+					const double avgContrast = std::fabs(inTrk.emaFlux) / std::fmax(1.0, static_cast<double>(inLast.blob.areaHalfPx));
 					const bool bgCrossed = (bgShift > 0.5 * avgContrast);
 					if (inTrk.confirmed && (cfg.enableConfirmedPolarityRelax || bgCrossed))
 					{
@@ -3450,7 +3454,7 @@ namespace FastObjects
 				outTrk.flags |= TrackFlags::kTemplateVerified;
 			if (trk.polarityFlipSurvived || (targetPtIdx >= 0 && trk.history[targetPtIdx].polarityFlipped))
 				outTrk.flags |= TrackFlags::kPolarityFlipSurvived;
-			if (targetPtIdx >= 0 && trk.history[targetPtIdx].lensCorroborated)
+			if (targetPtIdx >= 0 && trk.history[targetPtIdx].usedLensTolerance)
 				++outSet.diag.lensCorroboratedAssociations;
 			if (trk.polarityFlipStitched)
 				++outSet.diag.polarityFlipStitches;

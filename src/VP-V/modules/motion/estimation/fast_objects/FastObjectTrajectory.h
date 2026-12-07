@@ -265,6 +265,7 @@ namespace FastObjects
 			bool nvofSupported = false;
 			bool polarityFlipped = false;
 			bool lensCorroborated = false;
+			bool usedLensTolerance = false;
 			double lensVarPx2 = 0.0;
 			double lensAxisX = 1.0;
 			double lensAxisY = 0.0;

@@ -153,23 +153,42 @@ namespace FastObjects
 	}
 
 	// Exact chi^2(3) threshold whose upper tail S_3(x) matches an arbitrary target false-alarm probability targetTail.
+	// Safeguarded Newton-bisection over [lo, hi] guarantees monotonic convergence without overshoot even near targetTail -> 1.
 	inline double Chi2Dof3ThresholdForTail(double targetTail)
 	{
 		if (!(targetTail > 0.0) || targetTail >= 1.0)
 			return 0.0;
-		// Asymptotic initial guess from S_3(x) ~ sqrt(2x/pi)*exp(-x/2): x_0 ~ -2*ln(targetTail) + 2.
-		double x = std::fmax(1.0, -2.0 * std::log(targetTail) + 2.0);
-		for (int iter = 0; iter < 20; ++iter)
+		double lo = 0.0;
+		double hi = std::fmax(1.0, -2.0 * std::log(targetTail) + 4.0);
+		for (int expand = 0; expand < 16 && Chi2Dof3Survival(hi) > targetTail; ++expand)
+		{
+			lo = hi;
+			hi *= 2.0;
+		}
+		double x = std::fmin(hi * 0.5, std::fmax(1e-6, -2.0 * std::log(targetTail) + 2.0));
+		if (!(x > lo && x < hi))
+			x = 0.5 * (lo + hi);
+		for (int iter = 0; iter < 32; ++iter)
 		{
 			const double s = Chi2Dof3Survival(x);
-			const double pdf = std::sqrt(x / (2.0 * kPi)) * std::exp(-0.5 * x);
-			if (!(pdf > 1e-300))
+			const double diff = s - targetTail;
+			if (diff > 0.0)
+				lo = x;
+			else
+				hi = x;
+			if (std::fabs(diff) <= 1e-13 * std::fmax(targetTail, 1e-300) || (hi - lo) <= 1e-12 * std::fmax(1.0, x))
 				break;
-			const double dx = (s - targetTail) / pdf;
-			x += dx;
-			if (x < 1e-9)
-				x = 1e-9;
-			if (std::fabs(dx) <= 1e-12 * std::fmax(1.0, x))
+			const double pdf = std::sqrt(x / (2.0 * kPi)) * std::exp(-0.5 * x);
+			double xNext = 0.5 * (lo + hi);
+			if (pdf > 1e-300)
+			{
+				const double cand = x + diff / pdf;
+				if (cand > lo && cand < hi)
+					xNext = cand;
+			}
+			const double step = std::fabs(xNext - x);
+			x = xNext;
+			if (step <= 1e-12 * std::fmax(1.0, x))
 				break;
 		}
 		return x;

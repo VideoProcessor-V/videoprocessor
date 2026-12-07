@@ -1374,7 +1374,10 @@ namespace FastObjects
 		const double quadSeedChi2Dof3 = hasChroma
 			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kSubQuadCount))
 			: 0.0;
-		const double quadSampleChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(quadSampleSigma) : 0.0;
+		// Uniform 2x2 sub-quad chi2 scales by N_q = 4 (chi2_quad = 4 * chi2_sample), so per-sample floor is quadSeedChi2Dof3 / 4.
+		const double quadSampleChi2Dof3 = hasChroma
+			? (quadSeedChi2Dof3 / static_cast<double>(kSubQuadSizeHalfPx * kSubQuadSizeHalfPx))
+			: 0.0;
 
 		const bool hasGrainGrid = (in.grainVarMap != nullptr && in.grainGridW > 0 && in.grainGridH > 0 && in.grainBlockSrcPx > 0.0);
 		const double invGrainBlock = hasGrainGrid ? (1.0 / in.grainBlockSrcPx) : 0.0;

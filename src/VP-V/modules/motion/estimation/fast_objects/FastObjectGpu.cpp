@@ -3351,7 +3351,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		const double quadSeedChi2Dof3 = hasChroma
 			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kSubQuadCount))
 			: 0.0;
-		const double quadSampleChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(quadSampleSigma) : 0.0;
+		// Uniform 2x2 sub-quad chi2 scales by N_q = 4 (chi2_quad = 4 * chi2_sample), so per-sample floor is quadSeedChi2Dof3 / 4.
+		const double quadSampleChi2Dof3 = hasChroma
+			? (quadSeedChi2Dof3 / static_cast<double>(kSubQuadSizeHalfPx * kSubQuadSizeHalfPx))
+			: 0.0;
 		const float sigmaHInSamplesF = static_cast<float>(std::fmax(0.0, in.camSigmaPx) / scale);
 		const float sigmaHInChromaSamplesF = subsampledChroma
 			? static_cast<float>(std::fmax(0.0, in.camSigmaPx) / std::sqrt(cScaleX * cScaleY))
