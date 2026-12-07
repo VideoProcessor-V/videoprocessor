@@ -16,8 +16,10 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <map>
 #include <new>
+#include <set>
 
 namespace VpFrameAnalysis
 {
@@ -110,6 +112,12 @@ namespace VpFrameAnalysis
 			VpSkeleton::SourceFrameView view;
 		};
 		std::mutex& SharedViewMutex() { static std::mutex mutex; return mutex; }
+		std::condition_variable& SharedViewCv() { static std::condition_variable cv; return cv; }
+		std::set<std::pair<const void*, uint64_t>>& SharedViewInFlight()
+		{
+			static std::set<std::pair<const void*, uint64_t>> inFlight;
+			return inFlight;
+		}
 		// One bounded set PER HOST (the renderer key of Host::Owner; nullptr = the unowned set tests and ownerless callers use), so two
 		// hosts with interleaved sequences never clear or read each other's views. Guarded by SharedViewMutex.
 		std::map<const void*, std::vector<SharedView12>>& SharedViewsByHost()
@@ -545,10 +553,58 @@ namespace VpFrameAnalysis
 
 	bool ShareViewOf12(uint64_t seq, const VpvAnalysisLumaSource& source, VpSkeleton::SourceFrameView& view, const void* host)
 	{
-		if (!SourceViewOf12(source, view))
+		if (source.format != Vpv::AnalysisLuma::kPackedDolbyVision422 || !source.IsValid())
 			return false;
 		if (seq == 0)
-			return true;   // no frame identity to key it by: not kept
+			return SourceViewOf12(source, view);   // no frame identity to key it by: not kept
+
+		const std::pair<const void*, uint64_t> flightKey(host, seq);
+		{
+			std::unique_lock<std::mutex> lock(SharedViewMutex());
+			auto& inFlight = SharedViewInFlight();
+			for (;;)
+			{
+				const auto set = SharedViewsByHost().find(host);
+				if (set != SharedViewsByHost().end())
+				{
+					for (const SharedView12& kept : set->second)
+						if (SameFrame(kept, seq, source))
+						{
+							view = kept.view;
+							return true;
+						}
+				}
+				if (inFlight.find(flightKey) == inFlight.end())
+				{
+					inFlight.insert(flightKey);
+					break;
+				}
+				// Serialize concurrent ShareViewOf12 calls for the same (host, seq) so analysis.tap12 is
+				// computed and counted once under ComputeOnce and the second caller reuses the published view.
+				SharedViewCv().wait(lock);
+			}
+		}
+
+		struct InFlightCleanup
+		{
+			std::pair<const void*, uint64_t> key;
+			bool active;
+			explicit InFlightCleanup(std::pair<const void*, uint64_t> k) : key(k), active(true) {}
+			~InFlightCleanup()
+			{
+				if (!active)
+					return;
+				{
+					std::lock_guard<std::mutex> lock(SharedViewMutex());
+					SharedViewInFlight().erase(key);
+				}
+				SharedViewCv().notify_all();
+			}
+		} cleanup(flightKey);
+
+		if (!SourceViewOf12(source, view))
+			return false;
+
 		SharedView12 kept;
 		kept.seq = seq;
 		kept.data = source.data;
@@ -559,13 +615,29 @@ namespace VpFrameAnalysis
 		kept.encoding = source.encoding;
 		kept.mapsToLimited = source.MapsToLimitedDomain();
 		kept.view = view;
-		std::lock_guard<std::mutex> lock(SharedViewMutex());
-		std::vector<SharedView12>& views = SharedViewsByHost()[host];
-		if (!views.empty() && seq <= views.back().seq)
-			views.clear();   // the sequence did not advance (a new session or a repeated frame): start again
-		if (views.size() >= kSharedViewDepth)
-			views.erase(views.begin());
-		views.push_back(std::move(kept));
+		{
+			std::lock_guard<std::mutex> lock(SharedViewMutex());
+			std::vector<SharedView12>& views = SharedViewsByHost()[host];
+			bool matchedExisting = false;
+			for (const SharedView12& existing : views)
+				if (SameFrame(existing, seq, source))
+				{
+					view = existing.view;
+					matchedExisting = true;
+					break;
+				}
+			if (!matchedExisting)
+			{
+				if (!views.empty() && seq <= views.back().seq)
+					views.clear();   // the sequence did not advance (a new session or a repeated frame): start again
+				if (views.size() >= kSharedViewDepth)
+					views.erase(views.begin());
+				views.push_back(std::move(kept));
+			}
+			SharedViewInFlight().erase(flightKey);
+			cleanup.active = false;
+		}
+		SharedViewCv().notify_all();
 		return true;
 	}
 

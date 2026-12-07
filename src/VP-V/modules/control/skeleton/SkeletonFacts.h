@@ -256,6 +256,10 @@ namespace Vpv
 				out.why = "no skeleton module";
 				return false;
 			}
+			// True when the host's analysis lane already holds a CPU source frame view (ring or pending) or published P1/P4
+			// content for `seq`. Used by render-thread tap delivery fallback (capture_path: gpu / NativeRgb) to avoid duplicate
+			// work and prevent Begin from declining P1/P4 before the frame has been tapped. Any thread.
+			virtual bool HasSourceFrame(const void* /*host*/, uint64_t /*seq*/) const { return false; }
 			// GF-P2b S3 (GV AMEND 1): how many times the skeleton ERASED this host's external demand entries (GpuReleased / Shutdown, a dead
 			// renderer at the address). A declaring component folds it into its "already declared" key, so a GPU-only reset of the same
 			// renderer (the tap generation unchanged) still re-declares. Only ever grows. Any thread. Default 0 (nothing is ever erased).

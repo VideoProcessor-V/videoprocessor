@@ -2985,7 +2985,7 @@ namespace MotionAhead
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(host, seq);
 			if (!fm.Valid())
 				return InPlaceP1Result::NoMemo;
-			if (source != nullptr && source->IsValid())
+			if (source != nullptr && source->IsValid() && !fm.memo->LaneBound())
 				Vpv::FrameAnalysis::OfferP1CpuSource(host, seq, *source);
 			const VpSkeleton::AcquireResult r = fm.memo->Acquire(VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
 			return r.Ok() ? InPlaceP1Result::Decoded : InPlaceP1Result::Failed;

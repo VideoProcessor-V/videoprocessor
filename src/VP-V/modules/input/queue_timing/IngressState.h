@@ -23,6 +23,20 @@ namespace Vpv
 {
 	namespace Ingress
 	{
+		namespace detail
+		{
+			template<class Settings>
+			inline auto ReadDejudderPulldown(const Settings& s, int) -> decltype(static_cast<bool>(s.dejudderPulldown))
+			{
+				return s.dejudderPulldown;
+			}
+			template<class Settings>
+			inline bool ReadDejudderPulldown(const Settings&, long)
+			{
+				return false;
+			}
+		}
+
 		struct IngressState
 		{
 	// Pulldown detection (owner 2026-10-14; dejudder_pulldown, off by
@@ -52,6 +66,7 @@ namespace Vpv
 		bool pulldownFixes = true, timingContinuityFixes = true, cadenceClassFixes = true;
 		bool queueTimingFixes = true, motionHistoryFixes = true;
 		bool originalPathway = false;
+		bool pulldownDetection = false;
 	};
 	template<class Settings>
 	static FixSwitches FixSwitchesOf(const Settings& s)
@@ -63,14 +78,16 @@ namespace Vpv
 		f.queueTimingFixes = s.queueTimingFixes;
 		f.motionHistoryFixes = s.motionHistoryFixes;
 		f.originalPathway = s.pipelineOriginalPathway;
+		f.pulldownDetection = detail::ReadDejudderPulldown(s, 0) && !s.pipelineOriginalPathway;
 		return f;
 	}
-	// T-AR3-N2: the six switches as one word, published by the settings seam (UpdatePipelineSlots) into the hub's per-host
+	// T-AR3-N2: the seven switches as one word, published by the settings seam (UpdatePipelineSlots) into the hub's per-host
 	// fact and read lock-free by the capture / file threads (they never read the Impl's activeSettings).
 	static uint32_t FixSwitchBitsOf(const FixSwitches& f)
 	{
 		return (f.pulldownFixes ? 1u : 0u) | (f.timingContinuityFixes ? 2u : 0u) | (f.cadenceClassFixes ? 4u : 0u) |
-			(f.queueTimingFixes ? 8u : 0u) | (f.motionHistoryFixes ? 16u : 0u) | (f.originalPathway ? 32u : 0u);
+			(f.queueTimingFixes ? 8u : 0u) | (f.motionHistoryFixes ? 16u : 0u) | (f.originalPathway ? 32u : 0u) |
+			(f.pulldownDetection ? 64u : 0u);
 	}
 	static FixSwitches FixSwitchesFromBits(uint32_t b)
 	{
@@ -81,6 +98,7 @@ namespace Vpv
 		f.queueTimingFixes = (b & 8u) != 0;
 		f.motionHistoryFixes = (b & 16u) != 0;
 		f.originalPathway = (b & 32u) != 0;
+		f.pulldownDetection = (b & 64u) != 0;
 		return f;
 	}
 	std::atomic<bool> m_originalPathway{false};
