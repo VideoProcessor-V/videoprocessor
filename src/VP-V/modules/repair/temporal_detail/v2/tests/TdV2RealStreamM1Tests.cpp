@@ -398,22 +398,34 @@ public:
 			for (int x = 0; x < W; ++x)
 				valBiPred.at(x, y) = DeadZoneQuantize(0.55 * gt.at(x, y) + 0.45 * nextBlurred.at(x, y), 512.0, 16.0);
 
-		const TdV2Plane valSoft = GaussianBlur(gt, 2.4);
-		TdV2Plane valPosC12(W, H, 0.0);
-		std::mt19937 rngCur(20261208u);
-		std::uniform_real_distribution<double> uCur(-8.0, 8.0);
+		// Regime A (C_12 >= 0, betaBiPred == 0 in BOTH M and H): attenuated dead-zone valley (alpha = 0.55, Delta = 6)
+		// sitting between a sharp low-QP peak (gamma_prev = 1.0, Delta = 4) and a soft/noisy high-QP neighbor
+		// (gamma_next = 0.60 + Delta = 36 uniform noise) so C_12 = +(1 - alpha)*(gamma_next - alpha)*S > 0 everywhere!
+		TdV2Plane gtRegA(W, H, 0.0), prevRegA(W, H, 0.0), valPosC12(W, H, 0.0), nextRegA(W, H, 0.0);
+		std::mt19937 rngNextA(20261209u);
+		std::uniform_real_distribution<double> uNextA(-18.0, 18.0);
 		for (int y = 0; y < H; ++y)
 			for (int x = 0; x < W; ++x)
-				valPosC12.at(x, y) = DeadZoneQuantize(valSoft.at(x, y), 512.0, 16.0) + uCur(rngCur);
+			{
+				const double s = 512.0
+					+ 32.0 * std::sin(2.0 * kPi * (x * 0.08 + y * 0.05))
+					+ 28.0 * std::cos(2.0 * kPi * (x * 0.11 - y * 0.07))
+					+ 32.0 * std::sin(2.0 * kPi * (x * 0.27 + y * 0.21))
+					+ 28.0 * std::cos(2.0 * kPi * (x * 0.35 - y * 0.29));
+				gtRegA.at(x, y) = s;
+				prevRegA.at(x, y) = DeadZoneQuantize(s, 512.0, 4.0);
+				valPosC12.at(x, y) = DeadZoneQuantize(512.0 + 0.55 * (s - 512.0), 512.0, 6.0);
+				nextRegA.at(x, y) = 512.0 + 0.60 * (s - 512.0) + uNextA(rngNextA);
+			}
 
 		const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
 
-		auto verifyRegime = [&](const char* label, const TdV2Plane& valPlane, bool expectNegC12)
+		auto verifyRegime = [&](const char* label, const TdV2Plane& gtUse, const TdV2Plane& prevUse, const TdV2Plane& nextUse, const TdV2Plane& valPlane, bool expectNegC12)
 		{
 			const ActiveRect ar = ActiveRect::Full(W, H);
 			const ThreeBandPlanes curB = DecomposeActiveBands(valPlane, ar);
-			const ThreeBandPlanes prevB = DecomposeActiveBands(prevClean, ar);
-			const ThreeBandPlanes nextB = DecomposeActiveBands(nextClean, ar);
+			const ThreeBandPlanes prevB = DecomposeActiveBands(prevUse, ar);
+			const ThreeBandPlanes nextB = DecomposeActiveBands(nextUse, ar);
 			double c12M = 0.0;
 			size_t nPx = 0;
 			for (int y = 16; y < H - 16; ++y)
@@ -443,9 +455,9 @@ public:
 				in.estimatedStepDelta = 16.0;
 				in.deadZonePhi = kDeadZonePhiInter;
 				in.zeroCoeffFraction = 0.5;
-				in.prevPeak.cleanPlane = &prevClean;
+				in.prevPeak.cleanPlane = &prevUse;
 				in.prevPeak.motion = &mfZero;
-				in.nextPeak.cleanPlane = &nextClean;
+				in.nextPeak.cleanPlane = &nextUse;
 				in.nextPeak.motion = &mfZero;
 				StandInRegistry si;
 				return eng.ProcessFrame(in, &si);
@@ -461,7 +473,7 @@ public:
 				for (int y = 16; y < H - 16; ++y)
 					for (int x = 16; x < W - 16; ++x)
 					{
-						const double e = r.outputY.at(x, y) - gt.at(x, y);
+						const double e = r.outputY.at(x, y) - gtUse.at(x, y);
 						mseSum += e * e;
 						++pCnt;
 					}
@@ -489,7 +501,7 @@ public:
 				for (int y = 16; y < H - 16; ++y)
 					for (int x = 16; x < W - 16; ++x)
 					{
-						const double e = valPlane.at(x, y) - gt.at(x, y);
+						const double e = valPlane.at(x, y) - gtUse.at(x, y);
 						mseIn += e * e;
 						++pCnt;
 					}
@@ -510,8 +522,82 @@ public:
 					label, wNLeg, gainM1BDb - gainLegDb).c_str());
 		};
 
-		verifyRegime("RegimeA_PosC12", valPosC12, false);
-		verifyRegime("RegimeB_NegC12", valBiPred, true);
+		verifyRegime("RegimeA_PosC12", gtRegA, prevRegA, nextRegA, valPosC12, false);
+		verifyRegime("RegimeB_NegC12", gt, prevClean, nextClean, valBiPred, true);
+	}
+
+	// =========================================================================
+	// 2b. BLOCKER-1 Negative Control: Clean Peak + Uncorrelated Noisy/Ringing Ref
+	// =========================================================================
+	TEST_METHOD(CleanPeakPlusNoisyReferenceZeroInjection)
+	{
+		using namespace TdV2M1SynthNs;
+		// Analytical negative control: naive (cleanRefE - cleanCurE) without subtracting ownCkk falsely yields
+		// cAsym == U_k == C_kk on uncorrelated reference noise/ringing over a zero-error clean peak (both flat
+		// S == 0 and textured S == 100), whereas Pythagorean 2<Y_k - X, X> = (refE - curE) - ownCkk cancels U_k == 0!
+		auto naiveWithoutSubtractOwnCkk = [](double curE, double refE, double ownCkk, double qM, double nEff) -> double
+		{
+			const double dE = refE - curE;
+			const double seM = 4.0 * std::sqrt(ownCkk * curE / nEff);
+			return (dE > (std::max)(qM, seM)) ? (std::min)(ownCkk, dE) : 0.0;
+		};
+		const double naiveFlat = naiveWithoutSubtractOwnCkk(0.0, 50.0, 50.0, 1.0, 64.0);
+		const double fixedFlat = EstimateAsymmetricParsevalDeficitC(0.0, 50.0, 50.0, 50.0, 0.0, 1.0, 64.0);
+		const double naiveTex = naiveWithoutSubtractOwnCkk(100.0, 150.0, 50.0, 1.0, 64.0);
+		const double fixedTex = EstimateAsymmetricParsevalDeficitC(100.0, 150.0, 50.0, 50.0, 0.0, 1.0, 64.0);
+		Assert::IsTrue(naiveFlat >= 49.0 && naiveTex >= 49.0, L"Naive negative control must falsely return cAsym == C_kk");
+		Assert::IsTrue(fixedFlat == 0.0 && fixedTex == 0.0, L"Pythagorean EstimateAsymmetricParsevalDeficitC must return exact 0 on clean peak + noise");
+
+		// End-to-end clean textured peak + two orthogonal ringing/noise refs (exact C_01 == 0):
+		const int W = 128, H = 128, cellPx = kCanonicalBlockPx;
+		const int cw = W / cellPx, ch = H / cellPx;
+		TdV2Plane cleanPeak(W, H, 0.0), noisyPrev(W, H, 0.0), noisyNext(W, H, 0.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+			{
+				const double s = 512.0 + MultiFreqTexture(x, y);
+				cleanPeak.at(x, y) = s;
+				noisyPrev.at(x, y) = s + 12.0 * std::cos(2.0 * kPi * (x * 0.25));
+				noisyNext.at(x, y) = s + 12.0 * std::cos(2.0 * kPi * (y * 0.25));
+			}
+		const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		Config cfg = MakePreset(Preset::Reference, Mode::On);
+		cfg.enableAsymmetricBlindC = true;
+		cfg.pixelBoundKappa = 3.0;
+		TdV2ReferenceEngine eng(cfg);
+		FrameProcessInput in;
+		in.seq = 1;
+		in.receivedY = cleanPeak;
+		in.hasCleanSplit = true;
+		in.cleanY = cleanPeak;
+		in.hasStepPrior = true;
+		in.estimatedStepDelta = 16.0;
+		in.deadZonePhi = kDeadZonePhiInter;
+		in.zeroCoeffFraction = 0.5;
+		in.prevPeak.cleanPlane = &noisyPrev;
+		in.prevPeak.motion = &mfZero;
+		in.nextPeak.cleanPlane = &noisyNext;
+		in.nextPeak.motion = &mfZero;
+		StandInRegistry si;
+		const FrameProcessResult res = eng.ProcessFrame(in, &si);
+		double maxWNoisy = 0.0;
+		for (int b = 1; b <= 2; ++b)
+			for (int k = 0; k < 2; ++k)
+				for (int cy = 1; cy < ch - 1; ++cy)
+					for (int cx = 1; cx < cw - 1; ++cx)
+						maxWNoisy = (std::max)(maxWNoisy, res.lumaCellWeights[b][k][static_cast<size_t>(cy) * cw + cx]);
+		double mseInjected = 0.0;
+		size_t cnt = 0;
+		for (int y = 16; y < H - 16; ++y)
+			for (int x = 16; x < W - 16; ++x)
+			{
+				const double e = res.outputY.at(x, y) - cleanPeak.at(x, y);
+				mseInjected += e * e;
+				++cnt;
+			}
+		mseInjected /= static_cast<double>(cnt);
+		Assert::IsTrue(maxWNoisy <= 1e-6, WMsg("Clean peak must assign w==0 to noisy refs, got %.6f", maxWNoisy).c_str());
+		Assert::IsTrue(mseInjected < 1e-3, WMsg("Clean peak must inject ~0 MSE, got %.6f", mseInjected).c_str());
 	}
 
 	// =========================================================================
@@ -754,10 +840,203 @@ public:
 					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCb.v[i] - cg1.outputCb.v[i]));
 					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCr.v[i] - cg1.outputCr.v[i]));
 				}
-				const double chTol = m1On ? 0.05 : 0.50;
+				const double chTol = m1On ? 0.02 : 0.50;
 				Assert::IsTrue(maxDiffCh < chTol, WMsg("Chroma CPU==GPU diff=%.5f preset=%d m1=%d", maxDiffCh, pIdx, mIdx).c_str());
 				chGpu.Release(ctx.gpu);
 			}
+		}
+
+		// BLOCKER-2 & HIGH-1: K = 2 (enableAnchoredCarry = false) sharp + blurry GPU vs CPU Luma parity (< 1e-2)
+		// + EstimatedPersistentVramBytes >= AllocatedPersistentLumaVramBytes under M1B (Reference & RealTime):
+		{
+			const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			for (int pIdx = 0; pIdx < 2; ++pIdx)
+			{
+				const Preset preset = (pIdx == 0) ? Preset::Reference : Preset::RealTime;
+				Config cfgK2 = MakePreset(preset, Mode::On);
+				cfgK2.enableAnchoredCarry = false;
+				cfgK2.enableEvidenceMotionGate = true;
+				cfgK2.enableAsymmetricBlindC = true;
+				cfgK2.pixelBoundKappa = 3.0;
+
+				TdV2ReferenceEngine cpuK2(cfgK2);
+				TdV2GpuEngine gpuK2(cfgK2);
+				StandInRegistry siC, siG;
+
+				FrameProcessInput inK2;
+				inK2.seq = 1;
+				inK2.receivedY = val;
+				inK2.hasCleanSplit = true;
+				inK2.cleanY = val;
+				inK2.hasStepPrior = true;
+				inK2.estimatedStepDelta = 16.0;
+				inK2.deadZonePhi = kDeadZonePhiInter;
+				inK2.zeroCoeffFraction = 0.5;
+				inK2.prevPeak.cleanPlane = &prevP;
+				inK2.prevPeak.motion = &mfZero;
+				inK2.nextPeak.cleanPlane = &nextP;
+				inK2.nextPeak.motion = &mfZero;
+
+				const FrameProcessResult cK2 = cpuK2.ProcessFrame(inK2, &siC);
+				const GpuProcessResult gK2 = gpuK2.ProcessFrame(ctx.gpu, ctx.dispatch, inK2, nullptr, &siG);
+				Assert::IsTrue(gK2.succeeded, WMsg("K=2 Luma GPU failed preset=%d: %s", pIdx, gK2.lastError.c_str()).c_str());
+				double maxDiffK2 = 0.0;
+				for (size_t i = 0; i < cK2.outputY.v.size(); ++i)
+					maxDiffK2 = (std::max)(maxDiffK2, std::fabs(cK2.outputY.v[i] - gK2.outputY.v[i]));
+				Assert::IsTrue(maxDiffK2 < 1e-2, WMsg("BLOCKER-2 K=2 Luma CPU==GPU diff=%.5f >= 0.01 (preset=%d)", maxDiffK2, pIdx).c_str());
+
+				const uint64_t estVram = TdV2GpuEngine::EstimatedPersistentVramBytes(
+					W, H, cellPx, TdV2::Gpu::Detail::BandStoragePreset(cfgK2),
+					false, true, false,
+					cfgK2.enableTwoFrameSameRoleStatsPool, cfgK2.enableAnchoredCarry, cfgK2.chromaReuseLumaWeights,
+					cfgK2.enableRegionTailoring || cfgK2.enableRegionDeband, cfgK2.enableBandRingCache,
+					ShouldUseNorm16Bands(cfgK2), true, cfgK2.enableAsymmetricBlindC);
+				const uint64_t actVram = gpuK2.AllocatedPersistentLumaVramBytes();
+				Assert::IsTrue(estVram >= actVram, WMsg("HIGH-1 Luma VRAM estimate (%llu) < actual (%llu)",
+					static_cast<unsigned long long>(estVram), static_cast<unsigned long long>(actVram)).c_str());
+				gpuK2.Release(ctx.gpu);
+			}
+		}
+
+		// MEDIUM-2, HIGH-1, HIGH-2: hasStepPrior=false per-ref EB prior + zero-copy RealTime GPU history dispatch
+		// (18-slot Luma kPass2EbHistoryUpdate & 36-slot Chroma kPassChromaEbHistoryUpdate) + VRAM budget +
+		// 0 < betaBiPred < 1 Chroma CPU==GPU parity:
+		{
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			auto uploadR32 = [&](const TdV2Plane& p) -> pl_tex
+			{
+				pl_tex_params tp{}; tp.w = p.w; tp.h = p.h; tp.format = fmtR32;
+				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
+				pl_tex t = pl_tex_create(ctx.gpu, &tp);
+				Assert::IsNotNull(t);
+				std::vector<float> buf(p.v.size());
+				for (size_t i = 0; i < p.v.size(); ++i) buf[i] = static_cast<float>(p.v[i]);
+				pl_tex_transfer_params xfer{}; xfer.tex = t; xfer.ptr = buf.data();
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
+				return t;
+			};
+			pl_tex tValY = uploadR32(val), tPrevY = uploadR32(prevP), tNextY = uploadR32(nextP);
+			pl_tex_params dpY{}; dpY.w = W; dpY.h = H; dpY.format = fmtR32; dpY.sampleable = true; dpY.storable = true;
+			pl_tex tOutY = pl_tex_create(ctx.gpu, &dpY);
+			pl_tex tOutCleanY = pl_tex_create(ctx.gpu, &dpY);
+
+			Config cfgRt = MakePreset(Preset::RealTime, Mode::On);
+			cfgRt.enableAnchoredCarry = false;
+			cfgRt.enableEvidenceMotionGate = true;
+			cfgRt.enableAsymmetricBlindC = true;
+			cfgRt.enableBandRingCache = false;
+			cfgRt.enableGpuCounterSummary = true;
+			TdV2GpuEngine rtGpu(cfgRt);
+			StandInRegistry siRt;
+			for (uint64_t seq = 0; seq < 3; ++seq)
+			{
+				GpuFrameInput gIn{};
+				gIn.seq = seq; gIn.w = W; gIn.h = H;
+				gIn.receivedYTex = tValY; gIn.cleanYTex = tValY; gIn.hasCleanSplit = true;
+				gIn.hasStepPrior = false;
+				gIn.prevPeak.cleanTex = tPrevY; gIn.prevPeak.motion = &mfZero;
+				gIn.nextPeak.cleanTex = tNextY; gIn.nextPeak.motion = &mfZero;
+				gIn.frameRole = QualityPattern::FrameRole::Unknown;
+				GpuFrameOutput gOut{};
+				gOut.outputYTex = tOutY; gOut.outputCleanTex = tOutCleanY;
+				gOut.readbackCellDiagnostics = false;
+				Assert::IsTrue(rtGpu.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gIn, gOut, nullptr, &siRt),
+					WMsg("Zero-copy RT Luma seq=%llu failed: %s", static_cast<unsigned long long>(seq), gOut.lastError.c_str()).c_str());
+			}
+			const uint64_t rtEstLu = TdV2GpuEngine::EstimatedPersistentVramBytes(
+				W, H, cellPx, TdV2::Gpu::Detail::BandStoragePreset(cfgRt),
+				false, false, false,
+				cfgRt.enableTwoFrameSameRoleStatsPool, cfgRt.enableAnchoredCarry, cfgRt.chromaReuseLumaWeights,
+				cfgRt.enableRegionTailoring || cfgRt.enableRegionDeband, cfgRt.enableBandRingCache,
+				ShouldUseNorm16Bands(cfgRt), false, cfgRt.enableAsymmetricBlindC);
+			Assert::IsTrue(rtEstLu >= rtGpu.AllocatedPersistentLumaVramBytes(), L"Zero-copy RT Luma VRAM estimate must cover 18-slot EB history");
+			rtGpu.Release(ctx.gpu);
+			for (pl_tex* pt : { &tValY, &tPrevY, &tNextY, &tOutY, &tOutCleanY }) if (*pt) pl_tex_destroy(ctx.gpu, pt);
+
+			TdV2Plane cbGt(cW, cH, 0.0), cbPrv(cW, cH, 0.0), cbValBp(cW, cH, 0.0);
+			for (int y = 0; y < cH; ++y)
+				for (int x = 0; x < cW; ++x)
+				{
+					cbGt.at(x, y) = 512.0 + 0.5 * MultiFreqTexture(x * 2, y * 2);
+					cbPrv.at(x, y) = DeadZoneQuantize(cbGt.at(x, y), 512.0, 4.0);
+				}
+			TdV2Plane cbNxt = GaussianBlur(cbGt, 2.0);
+			std::mt19937 rngCh(777u);
+			std::uniform_real_distribution<double> uCh(-8.0, 8.0);
+			for (int y = 0; y < cH; ++y)
+				for (int x = 0; x < cW; ++x)
+				{
+					cbValBp.at(x, y) = DeadZoneQuantize(0.65 * cbGt.at(x, y) + 0.35 * cbNxt.at(x, y), 512.0, 16.0);
+					cbNxt.at(x, y) += uCh(rngCh);
+				}
+			auto uploadRG2 = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			{
+				pl_tex_params tp{}; tp.w = cb.w; tp.h = cb.h; tp.format = fmtRG32;
+				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
+				pl_tex t = pl_tex_create(ctx.gpu, &tp);
+				Assert::IsNotNull(t);
+				std::vector<float> buf(cb.v.size() * 2u);
+				for (size_t i = 0; i < cb.v.size(); ++i) { buf[2u * i] = static_cast<float>(cb.v[i]); buf[2u * i + 1u] = static_cast<float>(cr.v[i]); }
+				pl_tex_transfer_params xfer{}; xfer.tex = t; xfer.ptr = buf.data();
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
+				return t;
+			};
+			pl_tex tCbVal = uploadRG2(cbValBp, cbValBp), tCbPrv = uploadRG2(cbPrv, cbPrv), tCbNxt = uploadRG2(cbNxt, cbNxt);
+			pl_tex_params dpC{}; dpC.w = cW; dpC.h = cH; dpC.format = fmtRG32; dpC.sampleable = true; dpC.storable = true;
+			pl_tex tCbOut = pl_tex_create(ctx.gpu, &dpC);
+
+			TdV2ChromaGpuEngine rtChGpu(cfgRt);
+			StandInRegistry siChRt;
+			for (uint64_t seq = 0; seq < 3; ++seq)
+			{
+				ChromaGpuInput cgIn{};
+				cgIn.seq = seq; cgIn.lumaW = W; cgIn.lumaH = H;
+				cgIn.deliveredFormat = DeliveredChromaFormat::Yuv420; cgIn.codedSubsampling = ChromaSubsampling::Yuv420;
+				cgIn.receivedTex = tCbVal; cgIn.cleanUvTex = tCbVal; cgIn.hasCleanSplit = true;
+				cgIn.hasStepPrior = false;
+				cgIn.prevPeak.cleanUvTex = tCbPrv; cgIn.prevPeak.lumaMotion = &mfZero;
+				cgIn.nextPeak.cleanUvTex = tCbNxt; cgIn.nextPeak.lumaMotion = &mfZero;
+				cgIn.frameRole = QualityPattern::FrameRole::Unknown;
+				ChromaGpuOutput cgOut{};
+				cgOut.outCodedDeltaTex = tCbOut;
+				cgOut.readbackCellDiagnostics = false;
+				Assert::IsTrue(rtChGpu.ProcessChromaGpu(ctx.gpu, ctx.dispatch, cgIn, cgOut, nullptr, &siChRt),
+					WMsg("Zero-copy RT Chroma seq=%llu failed: %s", static_cast<unsigned long long>(seq), cgOut.lastError.c_str()).c_str());
+			}
+			const uint64_t rtEstCh = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
+				W, H, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfgRt, true, false);
+			Assert::IsTrue(rtEstCh >= rtChGpu.AllocatedPersistentVramBytes(), L"Zero-copy RT Chroma VRAM estimate must cover 36-slot EB history");
+			rtChGpu.Release(ctx.gpu);
+			for (pl_tex* pt : { &tCbVal, &tCbPrv, &tCbNxt, &tCbOut }) if (*pt) pl_tex_destroy(ctx.gpu, pt);
+
+			// HIGH-2: 0 < betaBiPred < 1 Chroma CPU==GPU parity under M1B (hasStepPrior = false):
+			Config cfgChPar = MakePreset(Preset::Reference, Mode::On);
+			cfgChPar.enableAsymmetricBlindC = true;
+			cfgChPar.enableEvidenceMotionGate = true;
+			TdV2ChromaEngine chParCpu(cfgChPar);
+			TdV2ChromaGpuEngine chParGpu(cfgChPar);
+			StandInRegistry siCp, siGp;
+			ChromaProcessInput cpi{};
+			cpi.seq = 1; cpi.lumaW = W; cpi.lumaH = H;
+			cpi.deliveredFormat = DeliveredChromaFormat::Yuv420; cpi.codedSubsampling = ChromaSubsampling::Yuv420;
+			cpi.receivedCb = cbValBp; cpi.receivedCr = cbValBp;
+			cpi.hasCleanSplit = true; cpi.cleanCb = cbValBp; cpi.cleanCr = cbValBp;
+			cpi.prevPeak.cleanCb = &cbPrv; cpi.prevPeak.cleanCr = &cbPrv; cpi.prevPeak.lumaMotion = &mfZero;
+			cpi.nextPeak.cleanCb = &cbNxt; cpi.nextPeak.cleanCr = &cbNxt; cpi.nextPeak.lumaMotion = &mfZero;
+			cpi.hasStepPrior = false;
+			const ChromaProcessResult cprC = chParCpu.ProcessFrame(cpi, &siCp);
+			const ChromaGpuProcessResult cprG = chParGpu.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, cpi, nullptr, &siGp);
+			Assert::IsTrue(cprG.succeeded, WMsg("HIGH-2 Chroma GPU parity run failed: %s", cprG.lastError.c_str()).c_str());
+			double maxChParDiff = 0.0;
+			for (size_t i = 0; i < cprC.outputCb.v.size(); ++i)
+			{
+				maxChParDiff = (std::max)(maxChParDiff, std::fabs(cprC.outputCb.v[i] - cprG.outputCb.v[i]));
+				maxChParDiff = (std::max)(maxChParDiff, std::fabs(cprC.outputCr.v[i] - cprG.outputCr.v[i]));
+			}
+			Assert::IsTrue(maxChParDiff < 0.02, WMsg("HIGH-2 Chroma partial-BiPred CPU==GPU diff=%.5f >= 0.02", maxChParDiff).c_str());
+			chParGpu.Release(ctx.gpu);
 		}
 
 		// Chroma GPU kPassChromaAnchorVeto M1B-4 (0.5-code lawful shift accepted vs 6.0-code drift rejected):
