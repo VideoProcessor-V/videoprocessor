@@ -451,6 +451,8 @@ namespace Gpu
 		lastSeq_ = 0;
 		elapsedSec_ = 0.0;
 		a2eHistory_.Reset();
+		for (auto& hRef : a2eHistoryPerRef_)
+			hRef.Reset();
 		gpuEbHistoryWarm_ = false;
 		ebHistSlot_ = 0;
 		ebHistWriteIdx_ = 0;
@@ -1465,7 +1467,7 @@ namespace Gpu
 						if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
 						    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
 							continue;
-						if (covMf->cls[ci] == RegionMotionClass::Object)
+						if (!cfg_.enableEvidenceMotionGate && covMf->cls[ci] == RegionMotionClass::Object)
 						{
 							const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
 							if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
@@ -2219,7 +2221,7 @@ namespace Gpu
 						if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
 						    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
 							continue;
-						if (covMf->cls[ci] == RegionMotionClass::Object)
+						if (!cfg_.enableEvidenceMotionGate && covMf->cls[ci] == RegionMotionClass::Object)
 						{
 							const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
 							if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
@@ -3777,7 +3779,8 @@ namespace Gpu
 				VpvGpu::Sampled("fast_object_mask", fastObjBind),
 				VpvGpu::Storage("motion_gate", activeMotionGate)
 			};
-			pl_shader_var v[12] = {
+			const float uEnableEvidenceMotionGate = cfg_.enableEvidenceMotionGate ? 1.0f : 0.0f;
+			pl_shader_var v[13] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_ref_motion_slot_0", &uRefMotionSlot0),
 				VpvGpu::Var("u_ref_motion_slot_1", &uRefMotionSlot1),
@@ -3789,9 +3792,10 @@ namespace Gpu
 				VpvGpu::Var("u_motion_meta_has_fb", &uMotionMetaHasFb),
 				VpvGpu::Var("u_enable_hard_fb_gate", &uEnableHardFbGate),
 				VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
-				VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask)
+				VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask),
+				VpvGpu::Var("u_enable_evidence_motion_gate", &uEnableEvidenceMotionGate)
 			};
-			if (!runPass("td_v2_p1_motion_gate", coreHeaderCache_.motionGateHdr, Shaders::kPass1MotionGate, d, 4, v, 12,
+			if (!runPass("td_v2_p1_motion_gate", coreHeaderCache_.motionGateHdr, Shaders::kPass1MotionGate, d, 4, v, 13,
 			             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 			{
 				resetCarryIfActive();
@@ -4488,7 +4492,8 @@ namespace Gpu
 					ancHdr += Shaders::kPassAnchorHeldOutHeader;
 				}
 
-				pl_shader_var van[15] = {
+				const float uEnableAsymAnc = cfg_.enableAsymmetricBlindC ? 1.0f : 0.0f;
+				pl_shader_var van[16] = {
 					VpvGpu::Var("u_anchor_ref_idx", &uAncIdx),
 					VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 					VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
@@ -4499,7 +4504,8 @@ namespace Gpu
 					VpvGpu::Var("u_a2_total_var", &uA2TotalVar),
 					VpvGpu::Var("u_kappa", &uPixelBoundKappa),
 					VpvGpu::Var("u_cell_prior_has_step_scale", &uCellPriorHasStepScale),
-					VpvGpu::Var("u_drift_mode", &uDriftMode)
+					VpvGpu::Var("u_drift_mode", &uDriftMode),
+					VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymAnc)
 				};
 				const size_t shAnc = (256u * 6u + 4u) * sizeof(float);
 				pl_shader_desc dan[18] = {};
@@ -4536,7 +4542,7 @@ namespace Gpu
 				dan[nDan++] = VpvGpu::Storage("cell_drift_out", cellDriftTex_);
 				dan[nDan++] = VpvGpu::Storage("anchor_barred_out", anchorBarredTex_[dstBarSlot]);
 				if (!runPass("td_v2_p1_anchor_audit_fused", ancHdr, Shaders::CachedPassAnchorAuditFusedBody().c_str(),
-				             dan, nDan, van, 15, cw, ch, 16, 16, shAnc))
+				             dan, nDan, van, 16, cw, ch, 16, 16, shAnc))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p1_anchor_audit_fused dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4736,28 +4742,33 @@ namespace Gpu
 		pl_tex prevStatsBind = canMergePrevRoleStats ? prevRoleStatsTex_[roleSlot] : dummySampledTex_[0];
 
 		// ---- PASS 2-EB (TD-U4 / PROD-GPU-BUG-4): Band-Pooled Exact Order-Statistic Median (Torben 24-Step) + Centered tau^2 ----
+		const bool asymBlindC = cfg_.enableAsymmetricBlindC;
+		const float uEnableAsymBlindC = asymBlindC ? 1.0f : 0.0f;
+		const int ebPriorW = asymBlindC ? 9 : 3;
+		const int ebScratchH = asymBlindC ? (3 * ch) : ch;
+		const int ebHistH = asymBlindC ? 18 : 6;
 		const bool rgba32Blittable = ((fmtRGBA32->caps & PL_FMT_CAP_BLITTABLE) != 0);
-		const bool ebPriorRecreated = (ebPriorTex_ == nullptr || ebPriorTex_->params.w != 3 ||
+		const bool ebPriorRecreated = (ebPriorTex_ == nullptr || ebPriorTex_->params.w != ebPriorW ||
 		                               ebPriorTex_->params.h != 2 || ebPriorTex_->params.blit_dst != rgba32Blittable);
-		if (!Detail::EnsureTex(gpu, ebPriorTex_, 3, 2, fmtRGBA32, true, true, true, true, rgba32Blittable) ||
-		    !Detail::EnsureTex(gpu, ebScratchTex_, 3 * cw, ch, fmtRGBA32, true, true, false, false))
+		if (!Detail::EnsureTex(gpu, ebPriorTex_, ebPriorW, 2, fmtRGBA32, true, true, true, true, rgba32Blittable) ||
+		    !Detail::EnsureTex(gpu, ebScratchTex_, 3 * cw, ebScratchH, fmtRGBA32, true, true, false, false))
 		{
 			resetCarryIfActive();
 			return failCore("TdV2GpuEngine ebPriorTex/ebScratchTex alloc failed", StandInKind::GpuDispatchFailed);
 		}
 		if (ebPriorRecreated)
 			ebPriorIsZeroed_ = false;
-		static const float kZeroEbHist[32u * 6u * 4u] = {};
+		static const float kZeroEbHist[32u * 18u * 4u] = {};
 		if (compactBands)
 		{
-			// Pre-warm compact RealTime 6.3 KiB GPU EB-history & counter-summary ring once (1:1 with EstimatedPersistentVramBytes).
+			// Pre-warm compact RealTime GPU EB-history & counter-summary ring once (1:1 with EstimatedPersistentVramBytes).
 			const bool needClearHist0Pre = (ebHistTex_[0] == nullptr || ebHistTex_[0]->params.w != 32 ||
-			                                ebHistTex_[0]->params.h != 6 || ebHistTex_[0]->params.blit_dst != rgba32Blittable);
+			                                ebHistTex_[0]->params.h != ebHistH || ebHistTex_[0]->params.blit_dst != rgba32Blittable);
 			const bool needClearHist1Pre = (ebHistTex_[1] == nullptr || ebHistTex_[1]->params.w != 32 ||
-			                                ebHistTex_[1]->params.h != 6 || ebHistTex_[1]->params.blit_dst != rgba32Blittable);
-			if (Detail::EnsureTex(gpu, ebPriorRawTex_, 3, 2, fmtRGBA32, true, true, false, false) &&
-			    Detail::EnsureTex(gpu, ebHistTex_[0], 32, 6, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
-			    Detail::EnsureTex(gpu, ebHistTex_[1], 32, 6, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
+			                                ebHistTex_[1]->params.h != ebHistH || ebHistTex_[1]->params.blit_dst != rgba32Blittable);
+			if (Detail::EnsureTex(gpu, ebPriorRawTex_, ebPriorW, 2, fmtRGBA32, true, true, false, false) &&
+			    Detail::EnsureTex(gpu, ebHistTex_[0], 32, ebHistH, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
+			    Detail::EnsureTex(gpu, ebHistTex_[1], 32, ebHistH, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
 			    Detail::EnsureTex(gpu, counterSummaryTex_[0], 3, 1, fmtRGBA32, true, true, false, true) &&
 			    Detail::EnsureTex(gpu, counterSummaryTex_[1], 3, 1, fmtRGBA32, true, true, false, true))
 			{
@@ -4801,7 +4812,7 @@ namespace Gpu
 
 			const bool needEbPrior = cfg_.enableEmpiricalBayesShrinkage || cfg_.enableA2eEmpiricalPrior;
 			const bool useGpuEbHist = !p.readbackCellDiag && compactBands;
-			float ebBuf[24] = {}; // 3 bands x 2 activity classes x 4 floats (U, tauSq, valid, cnt)
+			float ebBuf[9u * 2u * 4u] = {}; // Up to 9 slots (3 refs x 3 bands) x 2 activity classes x 4 floats (U, tauSq, valid, cnt)
 			bool ebPriorUpdatedOnGpu = false;
 			if (needEbPrior)
 			{
@@ -4824,7 +4835,7 @@ namespace Gpu
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_drift", cellDriftBind);
 				dEbPrep[nDEbPrep++] = VpvGpu::Storage("eb_scratch", ebScratchTex_);
-				pl_shader_var vEbPrep[28] = {
+				pl_shader_var vEbPrep[29] = {
 					VpvGpu::Var("u_k", &uK),
 					VpvGpu::Var("u_pool_r_l", &uPoolRL),
 					VpvGpu::Var("u_pool_r_m", &uPoolRM),
@@ -4852,37 +4863,38 @@ namespace Gpu
 					VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
 					VpvGpu::Var("u_a2_valid", &uA2Valid),
 					VpvGpu::Var("u_a2_total_var", &uA2TotalVar),
+					VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC),
 					VpvGpu::Var("u_has_region_priors", &uHasRegionPriors)
 				};
-				const int nVEbPrep = anyRegionFeature ? 28 : 27;
+				const int nVEbPrep = anyRegionFeature ? 29 : 28;
 				if (!runPass("td_v2_p2_eb_prep", p2bSharedHdr, Shaders::CachedPass2EbPriorPrepBody().c_str(), dEbPrep, nDEbPrep, vEbPrep, nVEbPrep, cellGx8, cellGy8, 8, 8))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p2_eb_prep dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 
-				// 2) Parallel (3 x 2) 1-slice-per-WG Torben 24-step exact MeanOfMiddle median + centered tau^2.
+				// 2) Parallel (ebPriorW x 2) 1-slice-per-WG radix exact median + centered tau^2.
 				// Speedup #2: In live zero-copy RealTime mode, keep A2ePriorHistory 100% GPU-resident via kPass2EbHistoryUpdate
 				// (ZERO mid-frame pl_tex_download/upload pipeline stall!).
 				bool gpuHistReady = false;
 				if (useGpuEbHist)
 				{
 					if (ebPriorRawTex_ != nullptr && ebHistTex_[0] != nullptr && ebHistTex_[1] != nullptr &&
-					    ebPriorRawTex_->params.w == 3 && ebPriorRawTex_->params.h == 2 &&
-					    ebHistTex_[0]->params.w == 32 && ebHistTex_[0]->params.h == 6 &&
-					    ebHistTex_[1]->params.w == 32 && ebHistTex_[1]->params.h == 6)
+					    ebPriorRawTex_->params.w == ebPriorW && ebPriorRawTex_->params.h == 2 &&
+					    ebHistTex_[0]->params.w == 32 && ebHistTex_[0]->params.h == ebHistH &&
+					    ebHistTex_[1]->params.w == 32 && ebHistTex_[1]->params.h == ebHistH)
 					{
 						gpuHistReady = true;
 					}
 					else
 					{
 						const bool needClearHist0 = (ebHistTex_[0] == nullptr || ebHistTex_[0]->params.w != 32 ||
-						                             ebHistTex_[0]->params.h != 6 || ebHistTex_[0]->params.blit_dst != rgba32Blittable);
+						                             ebHistTex_[0]->params.h != ebHistH || ebHistTex_[0]->params.blit_dst != rgba32Blittable);
 						const bool needClearHist1 = (ebHistTex_[1] == nullptr || ebHistTex_[1]->params.w != 32 ||
-						                             ebHistTex_[1]->params.h != 6 || ebHistTex_[1]->params.blit_dst != rgba32Blittable);
-						if (Detail::EnsureTex(gpu, ebPriorRawTex_, 3, 2, fmtRGBA32, true, true, false, false) &&
-						    Detail::EnsureTex(gpu, ebHistTex_[0], 32, 6, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
-						    Detail::EnsureTex(gpu, ebHistTex_[1], 32, 6, fmtRGBA32, true, true, true, false, rgba32Blittable))
+						                             ebHistTex_[1]->params.h != ebHistH || ebHistTex_[1]->params.blit_dst != rgba32Blittable);
+						if (Detail::EnsureTex(gpu, ebPriorRawTex_, ebPriorW, 2, fmtRGBA32, true, true, false, false) &&
+						    Detail::EnsureTex(gpu, ebHistTex_[0], 32, ebHistH, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
+						    Detail::EnsureTex(gpu, ebHistTex_[1], 32, ebHistH, fmtRGBA32, true, true, true, false, rgba32Blittable))
 						{
 							if (needClearHist0)
 								ClearTexZeroRgba32(gpu, ebHistTex_[0], kZeroEbHist);
@@ -4900,7 +4912,7 @@ namespace Gpu
 					VpvGpu::Storage("eb_prior_out", gpuHistReady ? ebPriorRawTex_ : ebPriorTex_)
 				};
 				const size_t shmemEb = (256u * 8u + 14u) * sizeof(float);
-				if (!runPass("td_v2_p2_eb_prior", coreHeaderCache_.ebRedHdr, Shaders::kPass2EbPriorReduce, deb, 2, nullptr, 0, 3, 2, 16, 16, shmemEb))
+				if (!runPass("td_v2_p2_eb_prior", coreHeaderCache_.ebRedHdr, Shaders::kPass2EbPriorReduce, deb, 2, nullptr, 0, ebPriorW, 2, 16, 16, shmemEb))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p2_eb_prior dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4918,25 +4930,27 @@ namespace Gpu
 					const float uFrameRoleF = static_cast<float>(static_cast<int>(p.frameRole));
 					const float uWriteSlot = static_cast<float>(ebHistWriteIdx_);
 					const float uCapFactor = static_cast<float>(kA2eOverEstimateCapFactor);
+					const float uEbHistSlots = static_cast<float>(ebHistH);
 					pl_shader_desc dh[4] = {
 						VpvGpu::Sampled("eb_prior_in", ebPriorRawTex_),
 						VpvGpu::Sampled("eb_hist_in", ebHistTex_[srcHist]),
 						VpvGpu::Storage("eb_hist_out", ebHistTex_[dstHist]),
 						VpvGpu::Storage("eb_prior_out", ebPriorTex_)
 					};
-					pl_shader_var vh[7] = {
+					pl_shader_var vh[8] = {
 						VpvGpu::Var("u_reset_cut", &uResetCut),
 						VpvGpu::Var("u_freeze_hist", &uFreezeHist),
 						VpvGpu::Var("u_elapsed_sec", &uElapsedSec),
 						VpvGpu::Var("u_horizon_sec", &uHorizonSec),
 						VpvGpu::Var("u_frame_role", &uFrameRoleF),
 						VpvGpu::Var("u_write_slot", &uWriteSlot),
-						VpvGpu::Var("u_cap_factor", &uCapFactor)
+						VpvGpu::Var("u_cap_factor", &uCapFactor),
+						VpvGpu::Var("u_eb_hist_slots", &uEbHistSlots)
 					};
 					if (coreHeaderCache_.ebHistHdr.empty())
 						coreHeaderCache_.ebHistHdr = staticGeom + Shaders::kCoreHelpers;
 					if (!runPass("td_v2_p2_eb_hist", coreHeaderCache_.ebHistHdr, Shaders::kPass2EbHistoryUpdate,
-					             dh, 4, vh, 7, 1, 1, 6, 1))
+					             dh, 4, vh, 8, 1, 1, ebHistH, 1))
 					{
 						resetCarryIfActive();
 						return failCore("td_v2_p2_eb_hist dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4952,55 +4966,78 @@ namespace Gpu
 				}
 				else
 				{
-					// Reference / readback path: CPU-identical empty-class fallback + A2ePriorHistory rolling-median cap (96 B!).
-					EmpiricalOwnErrorPrior rawA2e;
-					float tauGrid[3][2] = {};
+					// Reference / readback path: CPU-identical empty-class fallback + A2ePriorHistory rolling-median cap!
 					if (Detail::DownloadFloats(gpu, ebPriorTex_, ebBuf))
 					{
-						bool anyV = false;
+						const int nRefSlots = asymBlindC ? kMaxGpuRefs : 1;
+						for (int rs = 0; rs < nRefSlots; ++rs)
+						{
+							EmpiricalOwnErrorPrior rawA2e;
+							float tauGrid[3][2] = {};
+							bool anyV = false;
+							for (int ac = 0; ac < 2; ++ac)
+							{
+								for (int b = 0; b < 3; ++b)
+								{
+									const size_t slotX = static_cast<size_t>(rs * 3 + b);
+									const size_t idx = (static_cast<size_t>(ac) * static_cast<size_t>(ebPriorW) + slotX) * 4u;
+									const float uVal = ebBuf[idx + 0u];
+									const float tVal = ebBuf[idx + 1u];
+									const float vFlag = ebBuf[idx + 2u];
+									const float cVal = ebBuf[idx + 3u];
+									if (vFlag > 0.5f && std::isfinite(uVal) && uVal >= 0.0f)
+									{
+										rawA2e.U[b][ac] = static_cast<double>(uVal);
+										rawA2e.cellCount[b][ac] = static_cast<uint32_t>(Detail::NonNegRoundToSize(cVal));
+										tauGrid[b][ac] = (std::isfinite(tVal) && tVal > 0.0f) ? tVal : 0.0f;
+										anyV = true;
+									}
+								}
+							}
+							for (int b = 0; b < 3; ++b)
+							{
+								if (rawA2e.cellCount[b][0] == 0 && rawA2e.cellCount[b][1] > 0)
+									rawA2e.U[b][0] = rawA2e.U[b][1];
+								else if (rawA2e.cellCount[b][1] == 0 && rawA2e.cellCount[b][0] > 0)
+									rawA2e.U[b][1] = rawA2e.U[b][0];
+								if (rawA2e.cellCount[b][0] < 2 && rawA2e.cellCount[b][1] >= 2)
+									tauGrid[b][0] = tauGrid[b][1];
+								else if (rawA2e.cellCount[b][1] < 2 && rawA2e.cellCount[b][0] >= 2)
+									tauGrid[b][1] = tauGrid[b][0];
+							}
+							rawA2e.valid = anyV;
+							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
+							const EmpiricalOwnErrorPrior effA2e = histRef.ApplyCapAndRecord(
+								rawA2e, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
+							for (int ac = 0; ac < 2; ++ac)
+							{
+								for (int b = 0; b < 3; ++b)
+								{
+									const size_t slotX = static_cast<size_t>(rs * 3 + b);
+									const size_t idx = (static_cast<size_t>(ac) * static_cast<size_t>(ebPriorW) + slotX) * 4u;
+									ebBuf[idx + 0u] = effA2e.valid ? static_cast<float>(effA2e.ForBandClass(b, ac)) : 0.0f;
+									ebBuf[idx + 1u] = (effA2e.valid && !effA2e.heldFromHistory && std::isfinite(tauGrid[b][ac]) && tauGrid[b][ac] > 0.0f)
+										? tauGrid[b][ac] : 0.0f;
+									ebBuf[idx + 2u] = effA2e.valid ? 1.0f : 0.0f;
+									ebBuf[idx + 3u] = static_cast<float>(effA2e.cellCount[b][ac]);
+								}
+							}
+						}
+					}
+					else
+					{
+						const EmpiricalOwnErrorPrior effA2e = a2eHistory_.ApplyCapAndRecord(
+							EmpiricalOwnErrorPrior{}, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
 						for (int ac = 0; ac < 2; ++ac)
 						{
 							for (int b = 0; b < 3; ++b)
 							{
-								const size_t idx = (static_cast<size_t>(ac) * 3u + static_cast<size_t>(b)) * 4u;
-								const float uVal = ebBuf[idx + 0u];
-								const float tVal = ebBuf[idx + 1u];
-								const float vFlag = ebBuf[idx + 2u];
-								const float cVal = ebBuf[idx + 3u];
-								if (vFlag > 0.5f && std::isfinite(uVal) && uVal >= 0.0f)
-								{
-									rawA2e.U[b][ac] = static_cast<double>(uVal);
-									rawA2e.cellCount[b][ac] = static_cast<uint32_t>(Detail::NonNegRoundToSize(cVal));
-									tauGrid[b][ac] = (std::isfinite(tVal) && tVal > 0.0f) ? tVal : 0.0f;
-									anyV = true;
-								}
+								const size_t idx = (static_cast<size_t>(ac) * static_cast<size_t>(ebPriorW) + static_cast<size_t>(b)) * 4u;
+								ebBuf[idx + 0u] = effA2e.valid ? static_cast<float>(effA2e.ForBandClass(b, ac)) : 0.0f;
+								ebBuf[idx + 1u] = 0.0f;
+								ebBuf[idx + 2u] = effA2e.valid ? 1.0f : 0.0f;
+								ebBuf[idx + 3u] = static_cast<float>(effA2e.cellCount[b][ac]);
 							}
-						}
-						for (int b = 0; b < 3; ++b)
-						{
-							if (rawA2e.cellCount[b][0] == 0 && rawA2e.cellCount[b][1] > 0)
-								rawA2e.U[b][0] = rawA2e.U[b][1];
-							else if (rawA2e.cellCount[b][1] == 0 && rawA2e.cellCount[b][0] > 0)
-								rawA2e.U[b][1] = rawA2e.U[b][0];
-							if (rawA2e.cellCount[b][0] < 2 && rawA2e.cellCount[b][1] >= 2)
-								tauGrid[b][0] = tauGrid[b][1];
-							else if (rawA2e.cellCount[b][1] < 2 && rawA2e.cellCount[b][0] >= 2)
-								tauGrid[b][1] = tauGrid[b][0];
-						}
-						rawA2e.valid = anyV;
-					}
-					const EmpiricalOwnErrorPrior effA2e = a2eHistory_.ApplyCapAndRecord(
-						rawA2e, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
-					for (int ac = 0; ac < 2; ++ac)
-					{
-						for (int b = 0; b < 3; ++b)
-						{
-							const size_t idx = (static_cast<size_t>(ac) * 3u + static_cast<size_t>(b)) * 4u;
-							ebBuf[idx + 0u] = effA2e.valid ? static_cast<float>(effA2e.ForBandClass(b, ac)) : 0.0f;
-							ebBuf[idx + 1u] = (effA2e.valid && !effA2e.heldFromHistory && std::isfinite(tauGrid[b][ac]) && tauGrid[b][ac] > 0.0f)
-								? tauGrid[b][ac] : 0.0f;
-							ebBuf[idx + 2u] = effA2e.valid ? 1.0f : 0.0f;
-							ebBuf[idx + 3u] = static_cast<float>(effA2e.cellCount[b][ac]);
 						}
 					}
 				}
@@ -5019,7 +5056,7 @@ namespace Gpu
 				}
 				else if (!ebPriorIsZeroed_)
 				{
-					static const float kZeroEbPrior[24] = {};
+					static const float kZeroEbPrior[9u * 2u * 4u] = {};
 					if (!ClearTexZeroRgba32(gpu, ebPriorTex_, kZeroEbPrior))
 					{
 						resetCarryIfActive();
@@ -5078,7 +5115,7 @@ namespace Gpu
 			d2b[nD2b++] = VpvGpu::Storage("cell_diag_flags", dstDiagFlags);
 			const float uEnableDpbBankV2 = cfg_.enableDpbDetailBankV2 ? 1.0f : 0.0f;
 			const float uEnableDpbVoter = (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbAgreementVoter) ? 1.0f : 0.0f;
-			pl_shader_var v2b[44] = {
+			pl_shader_var v2b[45] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_pool_r_l", &uPoolRL),
 				VpvGpu::Var("u_pool_r_m", &uPoolRM),
@@ -5122,9 +5159,10 @@ namespace Gpu
 				VpvGpu::Var("u_enable_dpb_voter", &uEnableDpbVoter),
 				VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh),
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
+				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC),
 				VpvGpu::Var("u_has_region_priors", &uHasRegionPriors)
 			};
-			const int nV2b = anyRegionFeature ? 44 : 43;
+			const int nV2b = anyRegionFeature ? 45 : 44;
 			if (!runPass("td_v2_p2b_merge_solve", coreHeaderCache_.p2bHdr, Shaders::CachedPass2MergeAndSolveBody().c_str(), d2b, nD2b, v2b, nV2b, cellGx8, cellGy8, 8, 8))
 			{
 				resetCarryIfActive();

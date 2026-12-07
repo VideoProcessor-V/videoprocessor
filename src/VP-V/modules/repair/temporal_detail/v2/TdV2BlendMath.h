@@ -1135,6 +1135,43 @@ namespace TdV2
 		return blurExcess > threshold;
 	}
 
+	// M1B General Asymmetric Parseval Deficit (b in {1, 2}, Rule 1 zero invented constants):
+	// Exact mirror of IsRefSpatiallyBlurrier's 2-sigma null sampling SE (kMinLockSeparationZ = 2.0 -> 2 * 2 = 4.0):
+	//   seMargin = 4.0 * sqrt(ownCkk * curE / nEffOwn).
+	// Whenever clean reference energy exceeds clean current energy by > max(qMargin, seMargin),
+	// admits c_asym,k = min(C_kk, DeltaE_k^+) as an asymmetric lower bound on c_k even when betaBiPred == 0.
+	// Caller must gate on !refBlurrierM[k] and !isExactCopy.
+	inline double EstimateAsymmetricParsevalDeficitC(
+		double curBandE,
+		double refBandE,
+		double ownCkk,
+		double pooledCkk,
+		double gTerm,
+		double qMargin,
+		double nEffOwn)
+	{
+		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk) ||
+		    !std::isfinite(pooledCkk) || !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn))
+		{
+			return 0.0;
+		}
+		const double curE = curBandE > 0.0 ? curBandE : 0.0;
+		const double refE = refBandE > 0.0 ? refBandE : 0.0;
+		const double ckkOwn = ownCkk > 0.0 ? ownCkk : 0.0;
+		const double ckkPool = pooledCkk > 0.0 ? pooledCkk : 0.0;
+		const double gT = gTerm > 0.0 ? gTerm : 0.0;
+		const double qM = qMargin > 0.0 ? qMargin : 0.0;
+		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
+		const double cleanCurE = (curE > gT) ? (curE - gT) : 0.0;
+		const double cleanRefE = (refE > gT) ? (refE - gT) : 0.0;
+		const double deltaE = cleanRefE - cleanCurE;
+		const double seMargin = 4.0 * std::sqrt((ckkOwn * curE) / effN);
+		const double threshold = (qM > seMargin) ? qM : seMargin;
+		if (!(deltaE > threshold))
+			return 0.0;
+		return (deltaE < ckkPool) ? deltaE : ckkPool;
+	}
+
 	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 50th-percentile median FIRST (unbiased on textured
 	// streams, zero upward flicker bias), falling back cleanly to exact 75th-percentile Q3 and then the
 	// positive active-cell mean ONLY when median == 0 on sparsely damaged (>50% flat-sky) frames (1:1 GPU parity).
@@ -1323,6 +1360,29 @@ namespace TdV2
 			? (betaBiPred > 1.0 ? 1.0 : betaBiPred)
 			: 0.0;
 		return cMin + b * (a1 - cMin);
+	}
+
+	// M1B Candidate C: Lift A3_ConservativeMin strictly toward the reference's own-cell bi-prediction /
+	// energy-deficit estimate `cOwn` (computed before cross-ref EB pooling), gated by betaBiPred > 0 and !refBlurrierM[k].
+	inline double SelectBlindCWithOwnBiPred(
+		VarianceEstimator est,
+		double cA1,
+		double cA2,
+		double cOwn,
+		double betaBiPred)
+	{
+		if (est != VarianceEstimator::A3_ConservativeMin)
+			return SelectBlindC(est, cA1, cA2);
+		const double a1 = (std::isfinite(cA1) && cA1 > 0.0) ? cA1 : 0.0;
+		const double a2 = (std::isfinite(cA2) && cA2 > 0.0) ? cA2 : 0.0;
+		const double cMin = (a1 < a2) ? a1 : a2;
+		const double b = (std::isfinite(betaBiPred) && betaBiPred > 0.0)
+			? (betaBiPred > 1.0 ? 1.0 : betaBiPred)
+			: 0.0;
+		if (!(b > 0.0))
+			return cMin;
+		const double own = (std::isfinite(cOwn) && cOwn > 0.0) ? cOwn : 0.0;
+		return cMin + b * (own - cMin);
 	}
 
 	// ---- STRICT & CELL Residual Projection (refs/111 s5; Owner Q1) ----

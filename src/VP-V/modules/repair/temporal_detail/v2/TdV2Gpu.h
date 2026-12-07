@@ -963,6 +963,7 @@ namespace Gpu
 		uint64_t lastSeq_ = 0;
 		double elapsedSec_ = 0.0;
 		A2ePriorHistory a2eHistory_;
+		std::array<A2ePriorHistory, kMaxGpuRefs> a2eHistoryPerRef_;
 		CoverageAdaptiveKState coverageAdaptiveState_;
 		struct BandRingSlot
 		{

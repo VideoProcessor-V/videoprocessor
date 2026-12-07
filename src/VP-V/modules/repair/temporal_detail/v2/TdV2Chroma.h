@@ -676,6 +676,8 @@ namespace TdV2
 		TdV2ChromaAnchorCanvas anchorCanvas_;
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
+		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCbPerRef_;
+		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCrPerRef_;
 		double elapsedSec_ = 0.0;
 	};
 }

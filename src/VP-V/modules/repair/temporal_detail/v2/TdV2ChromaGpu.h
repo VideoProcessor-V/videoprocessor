@@ -714,6 +714,8 @@ namespace Gpu
 
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
+		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCbPerRef_;
+		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCrPerRef_;
 
 		std::string lastError_;
 		uint64_t failures_ = 0;

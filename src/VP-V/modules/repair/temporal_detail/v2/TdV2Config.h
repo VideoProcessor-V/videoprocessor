@@ -406,6 +406,14 @@ namespace TdV2
 		// legacy spatial bilinear stays bit-identical for SOTA-4/SOTA-8; enabled in MakeRealTime4k60Preset).
 		bool enableActiveCornerHuberRenorm = false;
 
+		// TD v2 Real-Stream Milestone 1 (strictly DEFAULT OFF for 100% baseline bit-identity):
+		//   - enableEvidenceMotionGate (M1A): evidence-based per-band motion-gate relaxation replacing blunt
+		//     rigid-speed cutoff on locked interiors with 4-neighbor motion-boundary shear + FB-error gating.
+		//   - enableAsymmetricBlindC (M1B): per-reference calibrated blind c (own-cell bi-pred Candidate C,
+		//     general asymmetric Parseval deficit for b in {1, 2}, per-ref EB prior, and H_L(0)=1 DPB held-out limit).
+		bool enableEvidenceMotionGate = false;
+		bool enableAsymmetricBlindC = false;
+
 		// Measured source rate in Hz (used to express any temporal horizon in seconds, never hardcoded frame counts).
 		double sourceHz = kDefaultSourceHz;
 
