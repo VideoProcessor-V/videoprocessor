@@ -62,8 +62,8 @@ if (p.x < sz.x && p.y < sz.y) {
     vec2 po2 = clamp(pos - o, ar_lo, ar_hi);
     vec2 pq1 = clamp(pos + q, ar_lo, ar_hi);
     vec2 pq2 = clamp(pos - q, ar_lo, ar_hi);
-#if defined(P11_TENSOR) && !defined(SPLIT)
-    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2 (used for !SPLIT texture damping).
+#ifdef P11_TENSOR
+    // P11 re_s1 stores (jxx, jyy, jxy, lap_e) per block in codes^2.
 #ifdef P11_CROP
     vec4 J_p11 = texture(p11_tensor, pos * p11_scale - p11_org);
 #else
@@ -99,10 +99,15 @@ if (p.x < sz.x && p.y < sz.y) {
 #endif
 #ifdef SPLIT
     // Shared grain guard (15b A3, CF-D A): the low band is the shared P10/P10c (gs_fetch, P10_GRAIN) or the shared kBandMemo low
-    // band (band_memo_low); the host requires the shared grain products and returns any unserved plane unchanged with a visible reason.
-    // Contour orientation and coherence are computed inline from the already-bound grain-free low band (clamped to active_rect, zero
-    // extra pass, zero private texture) because raw-luma P11 gradient covariance is swamped by isotropic grain variance on noisy bands.
-    // BTB/WTW values pass unclamped via additive c + w * (avg - base).
+    // band (band_memo_low); the host requires both the low band and shared P11 (P11_TENSOR) and returns any unserved plane unchanged
+    // with a visible reason. Coherent P11 edges (eig_diff_p11 >= coh_hi * (tr_p11 + coh_eps)) use J_p11 directly; when P11 is
+    // incoherent (either swamped by isotropic grain lmin_p11 > coh_eps or flat inside a wide low-contrast band plateau where
+    // low-band gradient energy stays within a 1-threshold step's Gaussian peak slope^2 = thr_codes^2 / (18*pi)), contour orientation
+    // and coherence fall back inline to split_base_cov on the already-bound grain-free low band (clamped to active_rect, zero extra
+    // pass, zero private texture). BTB/WTW values pass unclamped via additive c + w * (avg - base).
+#ifndef P11_TENSOR
+#error SPLIT needs the shared P11 tensor
+#endif
     ivec2 hi = sz - ivec2(1);
 #ifdef P10_GRAIN
 #ifdef P10_GRAIN_RGB
@@ -142,7 +147,21 @@ if (p.x < sz.x && p.y < sz.y) {
 #define SPLIT_CU_ARGS 0.0, 0.0, 0.0
 #endif
 #define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, SPLIT_CU_ARGS
-    vec3 J = split_base_cov(pos, lowc, ar_lo, ar_hi, 2.0 * along_step, code_scale, SPLIT_CU_ARGS);
+    float tr_p11 = max(J_p11.x + J_p11.y, 0.0);
+    float jd_p11 = J_p11.x - J_p11.y;
+    float eig_diff_p11 = sqrt(jd_p11 * jd_p11 + 4.0 * J_p11.z * J_p11.z);
+    float lmin_p11 = 0.5 * max(tr_p11 - eig_diff_p11, 0.0);
+    vec3 J = J_p11.xyz;
+    // On incoherent P11 blocks, query the bound grain-free low band: accept unconditionally when P11 carries
+    // isotropic noise (lmin_p11 > coh_eps), or on flat P11 blocks within a 1-threshold banding step's peak
+    // low-band half-res gradient squared (2 * thr_codes / (sqrt(2*pi) * 6))^2 = thr_codes^2 / (18*pi).
+    if (eig_diff_p11 < coh_hi * (tr_p11 + coh_eps)) {
+        vec3 J_low = split_base_cov(pos, lowc, ar_lo, ar_hi, 2.0 * along_step, code_scale, SPLIT_CU_ARGS);
+        float thr_codes = thr * code_scale;
+        float band_j_max = (thr_codes * thr_codes) / (18.0 * 3.14159265);
+        if (lmin_p11 > coh_eps || (J_low.x + J_low.y) <= band_j_max)
+            J = J_low;
+    }
     float jd = J.x - J.y;
     float coh = sqrt(jd * jd + 4.0 * J.z * J.z) / (J.x + J.y + coh_eps);
     float theta = (abs(jd) + abs(J.z) > 0.0) ? 0.5 * atan(2.0 * J.z, jd) : 0.0;
@@ -1646,7 +1665,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const int footHalf = useP10 ? GrainSplit::V3HalfRadius(GrainSplit::DefaultParams().sigmaBase * splitScale)
 				: GrainPreserve::LowRadius(VpUnit::BandFromBase::kSigmaLow * splitScale);
 			const float footR = static_cast<float>(2 * footHalf + 3);
-			const bool useP11 = !useSplit && p11TensorTex != nullptr;
+			const bool useP11 = p11TensorTex != nullptr;
 			const bool useP12 = p12LightTex != nullptr;
 			const bool useEdgeMap = !useSplit && edgeMapTex != nullptr;
 			const float codeScale = static_cast<float>(1.0 / codeUnit);

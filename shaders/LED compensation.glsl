@@ -267,15 +267,12 @@ vec3 compensate(vec3 v, float lift)
 //   Under gain < 1 with any channel above white (LED-up), the blend runs over the pixel's own excursion:
 //   u = clamp((max(o) - 1) / (extended_ceiling - 1), 0, 1), 0 at the in-range white edge (max(o) = 1) and 1 at
 //   extended_ceiling (the shader code applies it on max(o), not on a projective split of the pixel).
-//   Blending in signal space with the unique minimal C1 cubic Hermite spline s = u^2*(3 - 2*u)
-//   (h(0)=0, h(1)=1, h'(0)=h'(1)=0, zero free parameters) joins the in-range white edge (compensate_gain(p, lift, gain))
-//   smoothly to the gain-1 curve (compensate_gain(p, lift, 1.0); for true WTW p = vec3(1.0) this is vec3(1.0), matching
-//   the Owner's pinned signal-space wtwFollowWhite law in both gain domains) with exact C0 continuity across y = 1.0,
-//   max(o) = 1.0, and gain = 1.0, and 0.000 deg hue shift when boost == 1 and lift == 0.
-//   out = c + k f e, where
-//   c = mix(compensate_gain(p, lift, gain), compensate_gain(p, lift, 1.0), s) when anyAbove && gain < 1 && extended_ceiling > 1 + 1e-4,
-//   f = mix(compensate_gain(1, lift, gain).x, 1.0, s) when anyAbove && gain < 1 && extended_ceiling > 1 + 1e-4
-//       (or compensate_gain(1, lift, gain).x when extended_ceiling <= 1 + 1e-4), else 1;
+//   Blending eff_gain = mix(gain, 1.0, s) with the unique minimal C1 cubic Hermite spline s = u^2*(3 - 2*u)
+//   (h(0)=0, h(1)=1, h'(0)=h'(1)=0, zero free parameters) joins the in-range white edge
+//   (eff_gain = gain) smoothly to true WTW (eff_gain = 1, out -> o) with zero hue error and zero jump
+//   through gain == 1.
+//   out = compensate_gain(p, lift, eff_gain) + k f e, where
+//   f = compensate_gain(1, lift, eff_gain).x when anyAbove && eff_gain < 1, else 1;
 //   k = 1, lowered (one factor for all channels) only as far as keeps out inside extended_floor ..
 //       extended_ceiling, so the encode clip cannot tilt the hue.
 vec3 preserve_extended(vec3 result, vec3 original, float lift)
@@ -297,11 +294,9 @@ vec3 preserve_extended(vec3 result, vec3 original, float lift)
         return original;
     // W23-C2-S3-H1: keep exact C0 continuity across white (1,1,1) and across y = 1.0 on both neutral and
     // chromatic rays for any gain != 1.0. For y > 1.0, anchor p = vec3(1.0) (matching lim_{y->1-} y + t*d)
-    // and blend in signal space from compensate_gain(p, lift, gain) -> compensate_gain(p, lift, 1.0) via
-    // the minimal C1 cubic Hermite spline h(u) = u^2*(3 - 2u) over
-    // u = clamp((max(original) - 1.0) / max(extended_ceiling - 1.0, 1e-4), 0, 1) so c = compensate_gain(p, lift, gain)
-    // at the white edge (zero cliff), c = vec3(1.0) at extended_ceiling for true WTW (pinned wtwFollowWhite law),
-    // and both sides of y = 1.0 match identically in both gain domains.
+    // and blend eff_gain from gain -> 1.0 via the minimal C1 cubic Hermite spline h(u) = u^2*(3 - 2u) over
+    // u = clamp((max(original) - 1.0) / max(extended_ceiling - 1.0, 1e-4), 0, 1) so eff_gain = gain at the
+    // white edge (zero cliff) and eff_gain = 1.0 at extended_ceiling (true WTW preserved monotonically).
     bool trueWtw = anyAbove && (y > 1.0 || all(above));
     vec3 p;
     if (trueWtw) {
@@ -320,15 +315,13 @@ vec3 preserve_extended(vec3 result, vec3 original, float lift)
     float over = max(max(original.r, max(original.g, original.b)) - 1.0, 0.0);
     float u = clamp(over / max(extended_ceiling - 1.0, 1e-4), 0.0, 1.0);
     float s = (extended_ceiling > 1.0 + 1e-4 && over >= (extended_ceiling - 1.0) - (1.0 / 1024.0)) ? 1.0 : (u * u * (3.0 - 2.0 * u));
-    bool blendWhite = anyAbove && gain < 1.0 && extended_ceiling > 1.0 + 1e-4;
-    vec3 c = compensate_gain(p, lift, gain);
-    if (blendWhite)
-        c = mix(c, compensate_gain(p, lift, 1.0), s);
-    float f = 1.0;
-    if (anyAbove && gain < 1.0) {
-        float w_gain = compensate_gain(vec3(1.0), lift, gain).x;
-        f = blendWhite ? mix(w_gain, 1.0, s) : w_gain;
-    }
+    float eff_gain = (!trueWtw && anyAbove && gain < 1.0 && extended_ceiling > 1.0 + 1e-4) ? mix(gain, 1.0, s) : gain;
+    vec3 c = trueWtw
+        ? ((gain != 1.0 && extended_ceiling > 1.0 + 1e-4) ? mix(compensate_gain(p, lift, gain), p, s) : compensate_gain(p, lift, gain))
+        : compensate_gain(p, lift, eff_gain);
+    float f = trueWtw
+        ? (gain < 1.0 ? c.x : 1.0)
+        : ((anyAbove && eff_gain < 1.0) ? compensate_gain(vec3(1.0), lift, eff_gain).x : 1.0);
     vec3 e = (original - p) * f;
     vec3 up = (vec3(extended_ceiling) - c) / max(e, vec3(1e-6));
     vec3 dn = (c - vec3(extended_floor)) / max(-e, vec3(1e-6));
