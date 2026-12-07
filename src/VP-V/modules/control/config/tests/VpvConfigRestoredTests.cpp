@@ -616,8 +616,10 @@ namespace
 		require(!off->isChecked() && !libplacebo->isChecked() && !sigma->isChecked() &&
 			requireControl<QRadioButton>(dlg, QStringLiteral("config.vprenderer.temporal_dither.auto"))->isChecked(),
 			"an unset profile does not show Auto");
-		requireControl<QCheckBox>(dlg, QStringLiteral("vpv.output.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.output.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: output tier_keys card must no longer exist");
+		require(inCardBody(dlg, sigma, "vpv.output.card.dither.body") && sigma->isEnabled() && off->isEnabled(),
+			"temporal_dither is promoted onto Output > Main > Temporal dither and directly editable");
 		sigma->click();
 		QCoreApplication::processEvents();
 		require(value->currentData().toString() == QStringLiteral("sigma_delta") && !libplacebo->isChecked(),
@@ -722,8 +724,11 @@ namespace
 		auto* pulseFast = keyControl<QComboBox>(dlg, QStringLiteral("detail_pulse_fast"));
 		for (QWidget* capField : std::initializer_list<QWidget*>{ pulseCap, restoreCap })
 			require(inCardBody(dlg, capField, "vpv.repair.card.limits.body"), "a detail cap is outside Repair > Advanced > Limits");
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.repair.card.tier_keys.body")) == nullptr,
+			"Blueprint 5: repair tier_keys card must no longer exist");
 		for (QWidget* stage : std::initializer_list<QWidget*>{ pulse, restore })
-			require(inCardBody(dlg, stage, "vpv.repair.card.tier_keys.body"), "a detail stage is outside Set by the Repair tier");
+			require(inCardBody(dlg, stage, "vpv.repair.card.restore.body") && stage->isEnabled(),
+				"a detail stage is outside Repair > Main > Detail pulse and texture restore or not directly editable");
 		for (QWidget* control : std::initializer_list<QWidget*>{ pulse, pulseCap, pulseFast, restore, restoreCap })
 			require(!control->toolTip().trimmed().isEmpty(), "a detail control has no tooltip");
 		require(pulse->toolTip().contains(QStringLiteral("never averaged")) ||
@@ -892,8 +897,10 @@ namespace
 		QDialog& dlg = openVpv(window);
 		require(inCardBody(dlg, dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.picture_preset_box")),
 			"vpv.scaling.card.rebase.body"), "Picture not the Scaling master");
-		require(inCardBody(dlg, dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.deband_vp")), "vpv.repair.card.tier_keys.body"),
-			"VP deband not set by the Repair tier");
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.repair.card.tier_keys.body")) == nullptr,
+			"Blueprint 5: repair tier_keys card must no longer exist");
+		require(inCardBody(dlg, dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.deband_vp")), "vpv.repair.card.deband.body"),
+			"VP deband not promoted onto Repair > Main > Deband");
 		auto* vpvSection = requireControl<QWidget>(dlg, Vpv::ObjectName(QStringLiteral("section")));
 		require(vpvSection->isAncestorOf(keyControl<QComboBox>(dlg, QStringLiteral("ssim_residual_stabilise"))),
 			"SSIM steadiness is not on the VP-V page");
@@ -924,8 +931,10 @@ namespace
 		auto* matcher = requireControl<QRadioButton>(dlg, QStringLiteral("config.vprenderer.optical_flow.matcher"));
 		auto* value = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.optical_flow"));
 		auto* unset = requireControl<QToolButton>(dlg, QStringLiteral("config.vprenderer.optical_flow.unset"));
-		requireControl<QCheckBox>(dlg, QStringLiteral("vpv.motion.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.motion.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: motion tier_keys card must no longer exist");
+		require(inCardBody(dlg, matcher, "vpv.motion.card.estimation.body"),
+			"optical_flow not promoted onto Motion > Main > Motion estimation");
 		require(matcher->isChecked(), "the inherited matcher-only is not shown");
 		require(matcher->text().contains(QStringLiteral("(inherited)")), ("not marked inherited: " + S(matcher->text())).c_str());
 		require(value->currentData().toString().isEmpty(), "the profile should be unset");
@@ -961,9 +970,10 @@ namespace
 		auto* matcher = requireControl<QRadioButton>(dlg, QStringLiteral("config.vprenderer.optical_flow.matcher"));
 		auto* flow = requireControl<QComboBox>(dlg, QStringLiteral("config.vprenderer.optical_flow"));
 		require(engine->isChecked() && !matcher->isChecked(), "the engine (default) is not shown selected");
-		require(!matcher->isEnabled(), "the motion source is not set by the Motion tier");
-		requireControl<QCheckBox>(dlg, QStringLiteral("vpv.motion.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.motion.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: motion tier_keys card must no longer exist");
+		require(inCardBody(dlg, matcher, "vpv.motion.card.estimation.body") && matcher->isEnabled() && engine->isEnabled(),
+			"the motion source is promoted onto Motion > Main > Motion estimation and directly editable");
 		matcher->click();
 		QCoreApplication::processEvents();
 		require(flow->currentData().toString() == QStringLiteral("off") && !engine->isChecked(), "VP's matcher only did not set optical_flow off");
@@ -988,8 +998,10 @@ namespace
 		auto* unset = requireControl<QToolButton>(dlg, QStringLiteral("config.vprenderer.optical_flow.unset"));
 		selectProfileRow(dlg, 1);
 		require(engine->isChecked(), "fixture: the profile's own engine choice");
-		requireControl<QCheckBox>(dlg, QStringLiteral("vpv.motion.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
+		require(dlg.findChild<QWidget*>(QStringLiteral("vpv.motion.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: motion tier_keys card must no longer exist");
+		require(inCardBody(dlg, engine, "vpv.motion.card.estimation.body") && unset->isEnabled(),
+			"optical_flow is promoted onto Motion > Main > Motion estimation and directly editable");
 		unset->click();
 		QCoreApplication::processEvents();
 		require(matcher->isChecked() && !engine->isChecked(), "Not set still shows the profile's old value");
@@ -1008,8 +1020,10 @@ namespace
 		ConfigEditorWindow second(path2, 0, true);
 		QDialog& dlg2 = openVpv(second);
 		selectProfileRow(dlg2, 1);
-		requireControl<QCheckBox>(dlg2, QStringLiteral("vpv.motion.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
+		require(dlg2.findChild<QWidget*>(QStringLiteral("vpv.motion.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: motion tier_keys card must no longer exist on reopened dialog");
+		require(inCardBody(dlg2, requireControl<QToolButton>(dlg2, QStringLiteral("config.vprenderer.optical_flow.unset")),
+			"vpv.motion.card.estimation.body"), "optical_flow unset button promoted onto Motion > Main > Motion estimation");
 		requireControl<QToolButton>(dlg2, QStringLiteral("config.vprenderer.optical_flow.unset"))->click();
 		QCoreApplication::processEvents();
 		auto* secondEngine = requireControl<QRadioButton>(dlg2, QStringLiteral("config.vprenderer.optical_flow.engine"));

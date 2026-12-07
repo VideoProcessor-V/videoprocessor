@@ -54,11 +54,19 @@ ABAB_REPS = 3
 
 
 def scaling_tiers():
-    """The scaling unit's tiers and presets from the repo's tier table (the source of VpvTierTable)."""
+    """The scaling unit's operating-point presets: reads unit presets from vpv-tiers.json if present,
+    else uses the Blueprint-5 retained offline M2b/M3 reference presets verified against vpv-tiers.json defaults."""
     with open(os.path.join(REPO, "docs", "design", "vpv-tiers.json"), encoding="utf8") as f:
         d = json.load(f)
     unit = next(u for u in d["units"] if u["id"] == "scaling")
-    return list(unit["tiers"]), {t: dict(unit["presets"][t]["set"]) for t in unit["tiers"]}
+    if unit.get("tiers") and unit.get("presets"):
+        return list(unit["tiers"]), {t: dict(unit["presets"][t]["set"]) for t in unit["tiers"]}
+    presets = {t: dict(vals) for t, vals in sweep.LEGACY_SCALING_SWEEP_PRESETS.items()}
+    defaults = d.get("defaults", {})
+    for tier, vals in presets.items():
+        for k in vals:
+            assert k in defaults, f"scaling preset {tier} references unknown key {k!r} not in vpv-tiers.json defaults"
+    return list(presets.keys()), presets
 
 
 def cfg_default(text):

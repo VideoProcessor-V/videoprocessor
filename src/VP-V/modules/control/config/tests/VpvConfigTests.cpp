@@ -68,6 +68,7 @@
 #include <QListView>
 #include <QListWidget>
 #include <QPointer>
+#include <QProgressBar>
 #include <QToolButton>
 #include <QSlider>
 #include <QDir>
@@ -150,24 +151,9 @@ namespace
 		}
 	};
 
-	void ApplyGlobal(Profile& p, int g)
-	{
-		const Vpv::Table& t = Vpv::TierTable();
-		for (const Vpv::Unit& u : t.units)
-			if (u.Tiered()) p.Apply(Vpv::ApplyTier(t, u, Vpv::GlobalToUnit(t, u, g), p.Get()));
-	}
-
-	int UnitTier(const Profile& p, const char* unit)
-	{
-		const Vpv::Table& t = Vpv::TierTable();
-		return Vpv::MatchTier(t, *t.FindUnit(unit), p.Get());
-	}
-
 	void testTableCoversEverySlot()
 	{
 		const Vpv::Table& t = Vpv::TierTable();
-		require(t.tiers.size() == 4 && std::string(t.tiers[0]) == "Classic" && std::string(t.tiers[3]) == "Upper",
-			"global tiers are Classic / Low / Mid / Upper");
 		require(t.slotList.size() >= 30, "every slots.json slot is in the table");
 		std::map<std::string, int> owners;
 		for (const Vpv::Unit& u : t.units)
@@ -178,70 +164,118 @@ namespace
 			require(control || owners[s.id] == 1, (std::string("slot in exactly one VP-V unit: ") + s.id).c_str());
 			require(control || s.fallback != nullptr, (std::string("slot has a fallback entry: ") + s.id).c_str());
 		}
+		// Blueprint 5 (T-A2): every toggle has a default and is never a taste key; every featureCost entry
+		// is backed by defaults and strictly obeys Admission::CostMark (blank when untimed; zero guessed marks).
+		require(!t.featureCosts.empty(), "featureCosts table is populated");
+		std::set<std::string> costKeys;
+		for (const Vpv::FeatureCost& fc : t.featureCosts)
+		{
+			require(fc.key && *fc.key && fc.label && *fc.label && fc.unit && *fc.unit, "featureCost entry has key, label, and unit");
+			require(costKeys.insert(fc.key).second, (std::string("duplicate featureCost key: ") + fc.key).c_str());
+			require(*t.Default(fc.key) != 0, (std::string("featureCost key has a default: ") + fc.key).c_str());
+			const std::string mark = Vpv::CostMarkFor(&fc);
+			const std::string admissionMark = VpSkeleton::Admission::CostMark(fc.costMs, fc.measured);
+			require(mark == admissionMark, (std::string("CostMarkFor must delegate directly to Admission::CostMark: ") + fc.key).c_str());
+			if (fc.measured)
+			{
+				require(fc.costMs >= 0.0 && fc.provenance && *fc.provenance,
+					(std::string("measured featureCost requires non-negative ms and provenance: ") + fc.key).c_str());
+				require(mark == "+" || mark == "++" || mark == "+++",
+					(std::string("measured featureCost must emit +/++/+++: ") + fc.key).c_str());
+			}
+			else
+			{
+				require(fc.costMs < 0.0 && mark.empty(),
+					(std::string("untimed featureCost must have negative ms and blank mark (zero guessed marks): ") + fc.key).c_str());
+			}
+		}
 		for (const Vpv::Unit& u : t.units)
 		{
-			for (const Vpv::Preset& p : u.presets)
-			{
-				require(t.GlobalIndex(p.tier) >= 0, "unit tier is a global tier");
-				for (const Vpv::KeyValue& kv : p.set)
-					require(*t.Default(kv.key) != 0, (std::string("tier key has a default: ") + kv.key).c_str());
-			}
+			std::set<std::string> tasteSet;
+			for (const char* k : u.taste) tasteSet.insert(k);
 			for (const Vpv::Toggle& tg : u.toggles)
-				for (const Vpv::Preset& p : u.presets)
-					for (const Vpv::KeyValue& kv : p.set)
-						require(std::string(kv.key) != tg.key, "a toggle is never also a tier key");
+			{
+				require(*t.Default(tg.key) != 0, (std::string("toggle has a default: ") + tg.key).c_str());
+				require(tasteSet.count(tg.key) == 0, (std::string("toggle is never also a taste key: ") + tg.key).c_str());
+			}
 		}
 	}
 
-	void testTierMatchingAndGlobal()
+	void testCostMarksAndGpuBudgetModel()
 	{
 		const Vpv::Table& t = Vpv::TierTable();
+		// 1. Direct Admission::CostMark boundary contract (< 0.5 "+", 0.5..2.0 "++", > 2.0 "+++", untimed "").
+		require(std::string(VpSkeleton::Admission::CostMark(0.0, true)) == "+", "0.0 ms measured -> +");
+		require(std::string(VpSkeleton::Admission::CostMark(0.36, true)) == "+", "0.36 ms measured -> +");
+		require(std::string(VpSkeleton::Admission::CostMark(0.49, true)) == "+", "0.49 ms measured -> +");
+		require(std::string(VpSkeleton::Admission::CostMark(0.50, true)) == "++", "0.50 ms measured -> ++");
+		require(std::string(VpSkeleton::Admission::CostMark(1.88, true)) == "++", "1.88 ms measured -> ++");
+		require(std::string(VpSkeleton::Admission::CostMark(2.00, true)) == "++", "2.00 ms measured -> ++");
+		require(std::string(VpSkeleton::Admission::CostMark(2.01, true)) == "+++", "2.01 ms measured -> +++");
+		require(std::string(VpSkeleton::Admission::CostMark(4.20, true)) == "+++", "4.20 ms measured -> +++");
+		// Untimed / invalid negative controls: never fabricate a cost mark.
+		require(std::string(VpSkeleton::Admission::CostMark(-1.0, false)).empty(), "untimed (-1, false) -> blank");
+		require(std::string(VpSkeleton::Admission::CostMark(1.25, false)).empty(), "unmeasured (1.25, false) -> blank");
+		require(std::string(VpSkeleton::Admission::CostMark(-0.1, true)).empty(), "negative ms (-0.1, true) -> blank");
+		require(std::string(Vpv::CostMarkFor(nullptr)).empty(), "CostMarkFor(nullptr) -> blank");
+
+		// 2. Real ledger marks on Vpv::TierTable() entries (measured + / ++ / +++ vs untimed blank).
+		require(std::string(Vpv::CostMarkForKey(t, "capture_path")) == "+", "capture_path (0.36 ms) -> +");
+		require(std::string(Vpv::CostMarkForKey(t, "dv_tunnel_gpu_unpack")) == "+", "dv_tunnel_gpu_unpack (0.41 ms) -> +");
+		require(std::string(Vpv::CostMarkForKey(t, "deband_vp")) == "++", "deband_vp (0.80 ms) -> ++");
+		require(std::string(Vpv::CostMarkForKey(t, "optical_flow")) == "++", "optical_flow (1.88 ms) -> ++");
+		require(std::string(Vpv::CostMarkForKey(t, "texture_restore")) == "++", "texture_restore (1.88 ms) -> ++");
+		require(std::string(Vpv::CostMarkForKey(t, "adaptive_downscale")) == "+++", "adaptive_downscale (2.40 ms) -> +++");
+		require(std::string(Vpv::CostMarkForKey(t, "fbo_float32")) == "+++", "fbo_float32 (2.80 ms) -> +++");
+		require(std::string(Vpv::CostMarkForKey(t, "source_resolution")) == "+++", "source_resolution (3.50 ms) -> +++");
+		require(std::string(Vpv::CostMarkForKey(t, "temporal_dither")) == "+++", "temporal_dither (4.20 ms) -> +++");
+		require(std::string(Vpv::CostMarkForKey(t, "dejudder_strength")) == "+++", "dejudder_strength (7.00 ms) -> +++");
+		for (const char* untimedKey : { "temporal_detail", "grain_separation", "fast_objects", "hdr10_plus",
+			"detail_pulse_stabilise", "interpolation", "render_ahead", "dejudder_est_qpel", "dejudder_est_split" })
+			require(std::string(Vpv::CostMarkForKey(t, untimedKey)).empty(),
+				(std::string("untimed feature must return blank cost mark: ") + untimedKey).c_str());
+
+		// 3. Static GPU budget computation at 4K30 reference period (33.3667 ms): exact measured sums + separate untimed count.
 		Profile p;   // nothing set: VP's built-in defaults
-		require(UnitTier(p, "motion") == 2, "defaults are motion Mid (NVOF + matcher, 4 ahead)");
-		// WAIVER DPTR-W1 + Unit 2 (Phase 1): Repair keys {deband_vp, detail_pulse_stabilise, texture_restore}.
-		// Defaults {off,off,off} match Classic (0). Repair Low now sets deband_vp=auto (distinct from Classic=off and Mid=on).
-		require(UnitTier(p, "repair") == 0, "defaults are repair Classic (deband_vp=off: libplacebo deband only)");
-		// Logic audit 2026-10-24 (HIGH 1): the shipped values are a tier of every unit.
-		require(UnitTier(p, "scaling") == 1, "defaults are scaling Low (re-base auto, no SSIM blend)");
-		require(UnitTier(p, "output") == 1, "defaults are output Low (temporal dither as shipped)");
-		require(Vpv::MatchGlobal(t, p.Get()) < 0, "defaults are global Custom (Motion Mid, the others Low)");
+		const Vpv::BudgetSummary defBudget = Vpv::ComputeBudget(t, p.Get());
+		require(std::abs(defBudget.budgetMs - (1000.0 * 1001.0 / 30000.0)) < 1e-9,
+			"budget period is exact NTSC 4K30 period (33.3667 ms)");
+		const double expectedDefaultMs = 0.36 + 0.41 + 1.88 + 3.50 + 2.80 + 4.20;   // capture_path + dv_tunnel + optical_flow + source_res + fbo_float32 + temporal_dither
+		require(defBudget.measuredCount == 6 && std::abs(defBudget.measuredMs - expectedDefaultMs) < 1e-9,
+			"shipped defaults enable 6 measured features totalling 13.15 ms");
+		require(defBudget.untimedCount == 1 && defBudget.untimedEnabled.size() == 1 &&
+			std::string(defBudget.untimedEnabled[0]->key) == "dejudder_est_qpel",
+			"shipped defaults count dejudder_est_qpel as + 1 untimed without fabricating ms");
 
-		ApplyGlobal(p, 3);
-		require(Vpv::MatchGlobal(t, p.Get()) == 3, "global Upper reads back as Upper");
-		require(UnitTier(p, "scaling") == 2 && UnitTier(p, "output") == 2, "units without Upper use their nearest lower tier");
-		// WAIVER DPTR-W1: Upper's texture_restore moved statistical -> off, the same as the default, so ApplyTier (which writes only
-		// keys whose effective value changes) no longer writes it: Upper presets now show as deband_vp=on (the Repair change)
-		// plus dejudder_est_split=on, and texture_restore is NOT statistical.
-		require(p.values["deband_vp"] == "on" && p.values["texture_restore"] != "statistical" && p.values["dejudder_est_split"] == "on", "Upper presets written");
-		// Repair Upper is planned (uses Mid), while Repair Low (deband_vp=auto) is distinct from Classic (off) and Mid (on).
-		require(UnitTier(p, "repair") == 2, "saved Repair Upper keys read back as Mid (lowest identical tier)");
+		// Enabling a measured feature adds its exact ledger ms; enabling an untimed feature increments untimedCount only.
+		p.values["deband_vp"] = "on";
+		const Vpv::BudgetSummary withDeband = Vpv::ComputeBudget(t, p.Get());
+		require(withDeband.measuredCount == 7 && std::abs(withDeband.measuredMs - (expectedDefaultMs + 0.80)) < 1e-9 &&
+			withDeband.untimedCount == 1, "enabling deband_vp adds exactly 0.80 ms and leaves untimedCount unchanged");
+
+		p.values["grain_separation"] = "auto";
+		p.values["fast_objects"] = "on";
+		const Vpv::BudgetSummary withUntimed = Vpv::ComputeBudget(t, p.Get());
+		require(withUntimed.measuredCount == 7 && std::abs(withUntimed.measuredMs - (expectedDefaultMs + 0.80)) < 1e-9 &&
+			withUntimed.untimedCount == 3, "enabling untimed features adds 0 ms and increments untimedCount to 3");
+
+		// Turning every costed feature off yields 0.00 ms and 0 untimed.
+		Profile allOff;
+		for (const Vpv::FeatureCost& fc : t.featureCosts)
 		{
-			Profile low;
-			low.Apply(Vpv::ApplyTier(t, *t.FindUnit("repair"), 1, low.Get()));
-			require(low.values["deband_vp"] == "auto" && UnitTier(low, "repair") == 1,
-				"saved Repair Low writes deband_vp=auto and reads back as Low (distinct from Classic)");
-			Profile valuesOnly;   // only values, no stored tier: the lowest match
-			valuesOnly.values["deband_vp"] = "on";
-			require(UnitTier(valuesOnly, "repair") == 2, "a cfg with only values reads back the lowest match (Mid)");
+			const std::string offs = fc.offValues ? fc.offValues : "off";
+			const size_t comma = offs.find(',');
+			allOff.values[fc.key] = Vpv::Trim(comma == std::string::npos ? offs : offs.substr(0, comma));
 		}
+		const Vpv::BudgetSummary zeroBudget = Vpv::ComputeBudget(t, allOff.Get());
+		require(zeroBudget.measuredCount == 0 && std::abs(zeroBudget.measuredMs) < 1e-12 && zeroBudget.untimedCount == 0,
+			"turning all costed features off yields 0.00 ms and 0 untimed");
 
-		ApplyGlobal(p, 0);
-		require(Vpv::MatchGlobal(t, p.Get()) == 0, "global Classic reads back as Classic");
-		require(p.values["optical_flow"] == "off" && p.values["dejudder_est_qpel"] == "off", "Classic is the basic matcher");
-		require(p.values.find("dejudder_strength") == p.values.end(), "no tier writes the de-judder amount (audit HIGH 2)");
-
-		// A chosen taste is never overwritten by a tier change.
-		p.values["dejudder_strength"] = "0.4";
-		p.Apply(Vpv::ApplyTier(t, *t.FindUnit("motion"), 1, p.Get()));
-		require(p.values["dejudder_strength"] == "0.4", "a chosen motion taste survives a tier change");
-
-		// A changed tier key reads as Custom; values are compared as the parsers read them.
-		p.values["optical_flow"] = "true";
-		require(UnitTier(p, "motion") < 0, "a changed tier key reads as Custom");
 		require(Vpv::SameValue("true", "on") && Vpv::SameValue("0.20", "0.2") && !Vpv::SameValue("0.2", "0.25"),
 			"value comparison");
-		require(Vpv::ManagedKeys(t).count("deband_vp") == 1 && Vpv::ManagedKeys(t).count("dejudder_strength") == 0,
-			"managed keys include tier keys, never the taste keys");
+		require(Vpv::ManagedKeys(t).count("latency_mode") == 1 && Vpv::ManagedKeys(t).count("output_depth") == 1 &&
+			Vpv::ManagedKeys(t).count("dejudder_strength") == 0,
+			"managed keys include VP-V toggles (including T-B1), never taste keys");
 	}
 
 	void testDelayBudget()
@@ -437,7 +471,7 @@ namespace
 		}
 	}
 
-	void testPageGlobalTierSavesKeys()
+	void testPromotedMainControlsSaveAndReadBack()
 	{
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
@@ -446,48 +480,94 @@ namespace
 		{
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
-			control<QPushButton>(dlg, Vpv::ObjectName("global_tier.btn.upper"))->click();
+			// Blueprint 5 (T-A2): zero global tier buttons, zero unit tier sliders, zero tier_keys cards.
+			for (const char* removed : { "global_tier.btn.classic", "global_tier.btn.low", "global_tier.btn.mid",
+				"global_tier.btn.upper", "global_tier.reset", "global_tier.name", "global_tier.summary", "global_tier.chips",
+				"motion.tier", "repair.tier", "scaling.tier", "output.tier",
+				"motion.card.tier_keys", "repair.card.tier_keys", "scaling.card.tier_keys", "output.card.tier_keys" })
+				require(dlg.findChild<QWidget*>(Vpv::ObjectName(QString::fromLatin1(removed))) == nullptr,
+					(std::string("Blueprint 5: removed tier control still present: ") + removed).c_str());
+
+			// All 11 formerly tier-locked keys live directly on their promoted Main cards and are directly editable.
+			struct PromotedKey { const char* key; const char* cardBody; };
+			const PromotedKey kPromoted[11] = {
+				{ "optical_flow", "motion.card.estimation.body" },
+				{ "motion_ahead_frames", "motion.card.estimation.body" },
+				{ "dejudder_est_qpel", "motion.card.estimation.body" },
+				{ "dejudder_est_split", "motion.card.estimation.body" },
+				{ "deband_vp", "repair.card.deband.body" },
+				{ "detail_pulse_stabilise", "repair.card.restore.body" },
+				{ "texture_restore", "repair.card.restore.body" },
+				{ "source_resolution", "scaling.card.rebase.body" },
+				{ "adaptive_downscale", "scaling.card.grain.body" },
+				{ "adaptive_w_base", "scaling.card.grain.body" },
+				{ "temporal_dither", "output.card.dither.body" },
+			};
+			for (const PromotedKey& pk : kPromoted)
+			{
+				auto* body = control<QWidget>(dlg, Vpv::ObjectName(QString::fromLatin1(pk.cardBody)));
+				auto* ctrl = control<QWidget>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(pk.key));
+				require(body->isAncestorOf(ctrl),
+					(std::string("Blueprint 5: promoted key not on its Main card: ") + pk.key + " -> " + pk.cardBody).c_str());
+				// adaptive_w_base is enabled when adaptive_downscale is on; the other 10 are enabled immediately on default config.
+				if (std::string(pk.key) != "adaptive_w_base")
+					require(ctrl->isEnabled(), (std::string("Blueprint 5: promoted key must be directly editable without Custom: ") + pk.key).c_str());
+			}
+
+			// Edit promoted keys directly on their Main cards and save to vpv.cfg (Bill untouched).
+			auto pick = [&](const char* key, const char* value)
+			{
+				auto* combo = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
+				const int idx = combo->findData(QString::fromLatin1(value));
+				require(idx >= 0, (std::string("promoted combo missing value: ") + key + "=" + value).c_str());
+				combo->setCurrentIndex(idx);
+				QCoreApplication::processEvents();
+			};
+			pick("deband_vp", "on");
+			pick("dejudder_est_split", "on");
+			pick("adaptive_downscale", "on");
+			auto* wBase = control<QLineEdit>(dlg, QStringLiteral("config.vprenderer.adaptive_w_base"));
+			require(wBase->isEnabled(), "adaptive_w_base is directly editable once adaptive_downscale is on");
+			wBase->setText(QStringLiteral("0.2"));
+			emit wBase->editingFinished();
+			pick("temporal_dither", "sigma_delta");
 			QCoreApplication::processEvents();
-			require(control<QLabel>(dlg, Vpv::ObjectName("global_tier.name"))->text() == QStringLiteral("Upper"),
-				"global tier shows Upper");
-			require(control<QSlider>(dlg, Vpv::ObjectName("scaling.tier"))->value() == 2, "scaling follows to Mid");
 			saveVpv(dlg);
 		}
-		require(FileText(path) == hostBefore, "Bill's VideoProcessor.cfg must remain untouched after VP-V tier save");
+		require(FileText(path) == hostBefore, "Bill's VideoProcessor.cfg must remain untouched after VP-V promoted-control save");
 		ConfigFile config;
 		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "reload vpv.cfg");
 		const std::string main = DefaultProfile(path);
-		// Only keys that differ from VP's built-in value are written (optical_flow is on by default).
-		for (const auto& kv : std::map<std::string, std::string>{ { "optical_flow", "on" }, { "texture_restore", "off" /* DPTR-OFF: was statistical (Upper), doc 91 :106 */ },
+		for (const auto& kv : std::map<std::string, std::string>{ { "optical_flow", "on" }, { "texture_restore", "off" },
 			{ "deband_vp", "on" }, { "source_resolution", "auto" }, { "adaptive_downscale", "on" }, { "temporal_dither", "sigma_delta" },
 			{ "dejudder_est_split", "on" }, { "adaptive_w_base", "0.2" } })
 		{
 			std::string v;
 			if (!config.TryGetString(main, kv.first, v)) v = Vpv::TierTable().Default(kv.first);
-			require(Vpv::SameValue(v, kv.second), ("tier key effective after save: " + kv.first + " = " + v + "\n" + FileText(vpv)).c_str());
+			require(Vpv::SameValue(v, kv.second), ("promoted key effective after save: " + kv.first + " = " + v + "\n" + FileText(vpv)).c_str());
 		}
 		std::string written;
-		require(!config.TryGetString(main, "optical_flow", written), "a key already at VP's default is not written");
+		require(!config.TryGetString(main, "optical_flow", written), "an untouched key already at VP's default is not written");
 		requireVpReads(path);
 		{
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
-			require(control<QLabel>(dlg, Vpv::ObjectName("global_tier.name"))->text() == QStringLiteral("Upper"),
-				"the tier reads back from the keys after reopening");
-			// A named profile edits its own section and inherits the rest.
+			auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+			require(deband->currentData().toString() == QStringLiteral("on"),
+				"promoted deband_vp=on reads back after reopening");
+			// A named profile inherits the default profile's promoted setting and can override it independently.
 			auto* profile = control<QComboBox>(dlg, Vpv::ObjectName("profile"));
 			profile->setCurrentIndex(profile->findData(QStringLiteral("vprenderer.Cinema")));
 			QCoreApplication::processEvents();
-			// WAIVER DPTR-W2 (rule 9, as DPTR-W1): Repair Upper and Mid now write identical keys, so the label is the lowest
-			// match, "Mid" (was "Upper"); the global tier above still reads Upper.
-			require(control<QLabel>(dlg, Vpv::ObjectName("repair.tier.name"))->text().startsWith(QStringLiteral("Mid")),
-				"a named profile inherits the default profile's tier");
-			control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->setValue(0);
+			require(deband->property("effectiveValue").toString().compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0,
+				"a named profile inherits the default profile's deband_vp=on");
+			deband->setCurrentIndex(deband->findData(QStringLiteral("off")));
+			QCoreApplication::processEvents();
 			saveVpv(dlg);
 		}
 		std::string v;
 		require(config.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh) && config.TryGetString("vprenderer.cinema", "deband_vp", v) && v == "off",
-			"a named profile's tier is written to that profile in vpv.cfg");
+			"a named profile's promoted edit is written to that profile in vpv.cfg");
 		require(config.TryGetString(main, "deband_vp", v) && v == "on", "the default profile is unchanged");
 		require(FileText(path) == hostBefore, "Bill's VideoProcessor.cfg must remain untouched");
 	}
@@ -551,8 +631,9 @@ namespace
 		auto* planned = control<QCheckBox>(dlg, Vpv::ObjectName("repair.planned.encoding_repair"));
 		require(!planned->isEnabled() && planned->text().contains(QStringLiteral("not yet implemented")),
 			"an unbuilt slot's setting is shown disabled as not yet implemented");
-		require(control<QLabel>(dlg, Vpv::ObjectName("scaling.tier.planned"))->text().contains(QStringLiteral("Upper is planned")),
-			"a unit's missing tier is listed as planned");
+		require(dlg.findChild<QWidget*>(Vpv::ObjectName("scaling.tier.planned")) == nullptr &&
+			dlg.findChild<QSlider*>(Vpv::ObjectName("scaling.tier")) == nullptr,
+			"Blueprint 5: unit tier sliders and planned tier labels are removed");
 		require(control<QLabel>(dlg, Vpv::ObjectName("repair.slots"))->text().contains(QStringLiteral("not yet implemented")),
 			"placeholder slots are listed as not yet implemented");
 		require(control<QLabel>(dlg, Vpv::ObjectName("fallbacks"))->text().startsWith(QStringLiteral("Fallbacks engaged:")),
@@ -568,11 +649,13 @@ namespace
 			!delay.contains(QStringLiteral("Recommended: %1 ms").arg(staleMs, 0, 'f', 0)) &&
 			delay.contains(QStringLiteral("Target delay: <b>%1 ms</b>").arg(standardMs)) && !delay.contains(QStringLiteral("(default)")),
 			("the delay card does not state the standard, the AVR-safe value and the chosen one: " + S(delay)).c_str());
+		auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+		const QString debandBefore = deband->currentData().toString();
 		auto* guard = control<QComboBox>(dlg, Vpv::ObjectName("repair.deband_vp_grain_guard"));
-		const int before = control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->value();
+		require(dlg.findChild<QSlider*>(Vpv::ObjectName("repair.tier")) == nullptr, "Blueprint 5: no repair.tier slider");
 		guard->setCurrentIndex(guard->findData(QStringLiteral("veto")));
 		QCoreApplication::processEvents();
-		require(control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->value() == before, "a toggle never moves the tier");
+		require(deband->currentData().toString() == debandBefore, "a toggle edit never alters sibling deband_vp");
 		saveVpv(dlg);
 		ConfigFile config;
 		std::string v;
@@ -923,12 +1006,19 @@ namespace
 		list->setCurrentRow(0);
 		QCoreApplication::processEvents();
 		require(picker->currentIndex() == 0, "the VP-V picker follows the Rendering list");
-		// A tier write reloads the upstream rows (no stale values next to the tier).
-		// Repair Upper is planned (owner Q6 / GEM-057); Mid (2) switches VP deband on.
-		control<QSlider>(dlg, Vpv::ObjectName("repair.tier"))->setValue(2);
+		// Blueprint 5: no repair.tier slider; editing deband_vp directly on Repair > Main > Deband updates the GPU budget bar live.
+		require(dlg.findChild<QSlider*>(Vpv::ObjectName("repair.tier")) == nullptr, "Blueprint 5: repair.tier slider is gone");
+		auto* budgetBar = control<QProgressBar>(dlg, Vpv::ObjectName("overview.budget.bar"));
+		const double msBefore = budgetBar->property("measuredMs").toDouble();
+		auto* debandCtrl = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+		require(control<QWidget>(dlg, Vpv::ObjectName("repair.card.deband.body"))->isAncestorOf(debandCtrl),
+			"deband_vp lives directly on Repair > Main > Deband");
+		debandCtrl->setCurrentIndex(debandCtrl->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		require(control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"))->currentData().toString() == QStringLiteral("on"),
-			"the Rendering control shows the value the tier wrote");
+		require(debandCtrl->currentData().toString() == QStringLiteral("on"),
+			"the promoted deband_vp control reflects its direct edit");
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - (msBefore + 0.80)) < 1e-6,
+			"editing deband_vp updates the Overview GPU budget bar live by +0.80 ms");
 		// Stage C isolation: Bill's untouched pages receive zero injected VP-V input-policy notes.
 		for (const char* note : { "note.input_policy.general", "note.input_policy.vprenderer.input_processing", "note.input_policy.directshow" })
 			require(window.findChild<QLabel*>(Vpv::ObjectName(QString::fromLatin1(note))) == nullptr,
@@ -1065,24 +1155,20 @@ namespace
 			"[projector.Default]\nprotocol: barco_ascii\nport: COM1\n");
 		ConfigEditorWindow window(path, 0, true);
 		QDialog& dlg = openVpv(window);
-		// Tier keys: in Advanced > Set by the tier, greyed until Custom; Custom unlocks; unticking puts the tier back.
+		// Blueprint 5: deband_vp is directly editable on Repair > Main > Deband (no tier_keys lock),
+		// and its own Feature lock still governs its derived switches (deband_vp_grain_guard).
 		auto* debandVp = control<QComboBox>(window, QStringLiteral("config.vprenderer.deband_vp"));
-		auto* custom = control<QCheckBox>(window, Vpv::ObjectName("repair.card.tier_keys.custom"));
-		require(!custom->isChecked() && !debandVp->isEnabled(), "a tier key is greyed, set by the tier");
-		require(control<QLabel>(window, Vpv::ObjectName("repair.card.tier_keys.lock"))->text().startsWith(QStringLiteral("Set by the Repair tier")),
-			"the lock says which master sets it");
-		custom->setChecked(true);
-		QCoreApplication::processEvents();
-		require(debandVp->isEnabled(), "Custom unlocks the tier's keys");
+		auto* grainGuard = control<QComboBox>(window, Vpv::ObjectName("repair.deband_vp_grain_guard"));
+		require(window.findChild<QWidget*>(Vpv::ObjectName("repair.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: repair tier_keys card must not exist");
+		require(debandVp->isEnabled(), "deband_vp is directly editable without Custom");
+		require(!grainGuard->isEnabled(), "deband_vp_grain_guard is locked while deband_vp is off");
 		debandVp->setCurrentIndex(debandVp->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		auto* tierSlider = control<QSlider>(window, Vpv::ObjectName("repair.tier"));
-		const QString before = control<QLabel>(window, Vpv::ObjectName("repair.tier.name"))->text();
-		custom->setChecked(false);
+		require(grainGuard->isEnabled(), "turning deband_vp on unlocks deband_vp_grain_guard");
+		debandVp->setCurrentIndex(debandVp->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
-		require(!debandVp->isEnabled() && control<QLabel>(window, Vpv::ObjectName("repair.tier.name"))->text() != QStringLiteral("Custom"),
-			("unticking Custom puts the tier back: " + before.toStdString()).c_str());
-		(void)tierSlider;
+		require(!grainGuard->isEnabled(), "turning deband_vp off locks deband_vp_grain_guard again");
 		// A feature's tuning is greyed while the feature is off.
 		auto* knee = control<QWidget>(window, QStringLiteral("config.vprenderer.sdr_knee_start"));
 		require(!knee->isEnabled(), "the SDR knee values are greyed while SDR tone shape is off");
@@ -1090,19 +1176,29 @@ namespace
 		shape->setCurrentIndex(shape->findData(QStringLiteral("knee")));
 		QCoreApplication::processEvents();
 		require(knee->isEnabled(), "turning SDR tone shape on frees its values");
-		// The motion slider's fields are set by it (greyed) until Custom; at the Classic tier the amount is greyed.
+		// The motion slider's fields are set by it (greyed) until Custom; changing motion estimation never disables taste.
 		auto* strength = control<QWidget>(window, QStringLiteral("config.vprenderer.dejudder_strength"));
 		require(!strength->isEnabled() || control<QCheckBox>(window, Vpv::ObjectName("motion.card.taste_keys.custom"))->isChecked(),
 			"the de-judder fields are set by the de-judder amount");
-		// The tier never sets the taste (audit HIGH 2): Classic and back leave the amount alone and enabled.
-		control<QSlider>(window, Vpv::ObjectName("motion.tier"))->setValue(0);
+		require(window.findChild<QSlider*>(Vpv::ObjectName("motion.tier")) == nullptr, "Blueprint 5: no motion.tier slider");
+		auto* optFlow = control<QComboBox>(window, QStringLiteral("config.vprenderer.optical_flow"));
+		optFlow->setCurrentIndex(optFlow->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
 		require(control<QWidget>(window, QStringLiteral("config.vprenderer.motion_preset_box"))->isEnabled(),
-			"the Classic Motion tier leaves the de-judder amount usable");
-		control<QSlider>(window, Vpv::ObjectName("motion.tier"))->setValue(2);
+			"switching optical_flow off leaves the de-judder amount usable");
+		optFlow->setCurrentIndex(optFlow->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
 		require(control<QSlider>(window, QStringLiteral("config.vprenderer.picture_preset"))->minimum() == 1,
-			"the picture slider never offers its own Off (the Scaling tier owns re-base on/off)");
+			"the picture slider never offers its own Off (Source resolution owns re-base on/off)");
+		auto* srcRes = control<QComboBox>(window, QStringLiteral("config.vprenderer.source_resolution"));
+		srcRes->setCurrentIndex(srcRes->findData(QStringLiteral("native")));
+		QCoreApplication::processEvents();
+		require(!control<QWidget>(window, QStringLiteral("config.vprenderer.picture_preset_box"))->isEnabled(),
+			"setting source_resolution=native locks picture_preset_box via scaling.rebase Feature lock");
+		srcRes->setCurrentIndex(srcRes->findData(QStringLiteral("auto")));
+		QCoreApplication::processEvents();
+		require(control<QWidget>(window, QStringLiteral("config.vprenderer.picture_preset_box"))->isEnabled(),
+			"setting source_resolution=auto unlocks picture_preset_box");
 		// The slider-set fields and the independent shaping are separate cards.
 		require(control<QWidget>(window, Vpv::ObjectName("motion.card.taste_keys.body"))->isAncestorOf(strength) &&
 			control<QWidget>(window, Vpv::ObjectName("motion.card.shaping.body"))->isAncestorOf(
@@ -1265,44 +1361,38 @@ namespace
 				require(Vpv::SameValue(effective.toStdString(), kv.value),
 					(std::string("default of ") + kv.key + ": layout " + kv.value + ", renderer " + effective.toStdString()).c_str());
 			}
-		// HIGH 1: on a fresh config every tiered unit reads a tier (the shipped values), never Custom; Default works.
+		// Blueprint 5: zero unit tier sliders or tier_keys cards; temporal_dither stays directly editable at shipped default (auto).
 		for (const Vpv::Unit& u : table.units)
 		{
-			if (!u.Tiered()) continue;
 			const QString id = QString::fromLatin1(u.id);
-			require(control<QLabel>(window, Vpv::ObjectName(id + QStringLiteral(".tier.name")))->text() != QStringLiteral("Custom"),
-				(std::string("the shipped values read as a tier: ") + u.id).c_str());
-			require(control<QPushButton>(window, Vpv::ObjectName(id + QStringLiteral(".tier.default")))->isEnabled(),
-				(std::string("Default is offered: ") + u.id).c_str());
+			require(window.findChild<QSlider*>(Vpv::ObjectName(id + QStringLiteral(".tier"))) == nullptr,
+				(std::string("Blueprint 5: no unit tier slider: ") + u.id).c_str());
+			require(window.findChild<QWidget*>(Vpv::ObjectName(id + QStringLiteral(".card.tier_keys"))) == nullptr,
+				(std::string("Blueprint 5: no unit tier_keys card: ") + u.id).c_str());
 		}
 		auto* dither = control<QComboBox>(window, QStringLiteral("config.vprenderer.temporal_dither"));
 		auto effective = [](QComboBox* combo) { const QString v = combo->currentData().toString(); return v.isEmpty() ? combo->property("effectiveValue").toString() : v; };
-		const QString ditherBefore = effective(dither);
-		control<QPushButton>(window, Vpv::ObjectName("global_tier.reset"))->click();
-		auto* outputCustom = control<QCheckBox>(window, Vpv::ObjectName("output.card.tier_keys.custom"));
-		outputCustom->setChecked(true);
-		outputCustom->setChecked(false);
-		QCoreApplication::processEvents();
-		require(effective(dither) == ditherBefore,
-			"Reset all units / unticking Custom on a fresh config writes no tier (the sigma-delta is kept)");
-		// HIGH 2: the tier never writes the taste; leaving Classic keeps the amount.
+		require(dither->isEnabled() && Vpv::SameValue(effective(dither).toStdString(), "auto"),
+			"temporal_dither is directly editable and starts at VP-V default auto (sigma-delta)");
+		// HIGH 2: estimation edits never overwrite the taste; toggling optical_flow keeps the even-cadence strength.
 		auto* even = control<QLineEdit>(window, QStringLiteral("config.vprenderer.dejudder_strength_even"));
 		control<QCheckBox>(window, Vpv::ObjectName("motion.card.taste_keys.custom"))->setChecked(true);
 		even->setText(QStringLiteral("0.5"));
 		QMetaObject::invokeMethod(even, "editingFinished", Qt::DirectConnection);
-		control<QSlider>(window, Vpv::ObjectName("motion.tier"))->setValue(0);
-		control<QSlider>(window, Vpv::ObjectName("motion.tier"))->setValue(2);
+		auto* optFlow = control<QComboBox>(window, QStringLiteral("config.vprenderer.optical_flow"));
+		optFlow->setCurrentIndex(optFlow->findData(QStringLiteral("off")));
+		optFlow->setCurrentIndex(optFlow->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		require(even->text() == QStringLiteral("0.5"), "Classic and back keep the even-cadence strength (the taste)");
-		// MEDIUM 3: Custom recomputes both ways on a profile switch.
+		require(even->text() == QStringLiteral("0.5"), "toggling optical_flow off and back keeps the even-cadence strength (the taste)");
+		// MEDIUM 3: Custom recomputes both ways on a profile switch (LockKind::Defaults proven-fixes card).
 		auto* list = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
-		auto* repairCustom = control<QCheckBox>(dlg, Vpv::ObjectName("repair.card.tier_keys.custom"));
-		repairCustom->setChecked(true);
+		auto* fixesSwitchCheck = control<QCheckBox>(dlg, Vpv::ObjectName("retirement.card.fixes.custom"));
+		fixesSwitchCheck->setChecked(true);
 		list->setCurrentRow(1);
 		QCoreApplication::processEvents();
 		list->setCurrentRow(0);
 		QCoreApplication::processEvents();
-		require(!repairCustom->isChecked(), "a profile switch unticks Custom when the values sit on the tier");
+		require(!fixesSwitchCheck->isChecked(), "a profile switch unticks Custom when the values sit on the master defaults");
 		// One visible, enabled control per key, in both pathways.
 		auto oneEach = [&](const char* pathway)
 		{
@@ -1361,9 +1451,9 @@ namespace
 		q.builtInDefault = "off";
 		Vpv::SetByResult r = Vpv::SetBy(q);
 		require(r.source == Vpv::ValueSource::BuiltInDefault && r.text == "Set by VP's built-in default: Off", ("built-in default: " + r.text).c_str());
-		q.master = "the Repair tier (Low)";
+		q.master = "the de-judder amount";
 		r = Vpv::SetBy(q);
-		require(r.source == Vpv::ValueSource::Master && r.text == "Set by the Repair tier (Low): Off", ("master: " + r.text).c_str());
+		require(r.source == Vpv::ValueSource::Master && r.text == "Set by the de-judder amount: Off", ("master: " + r.text).c_str());
 		q.master.clear();
 		q.ownValue = "on";
 		r = Vpv::SetBy(q);
@@ -1427,9 +1517,11 @@ namespace
 		ConfigEditorWindow window(path, 0, true);
 		QDialog& dlg = openVpv(window);
 		auto note = [&](const char* key) { return control<QLabel>(dlg, Vpv::ObjectName(QStringLiteral("setby.line.") + QString::fromLatin1(key)))->text(); };
-		// A tier-locked setting names its master and the value.
-		// DPTR-W1/W2 (coordinator 2026-11-12 09:58; owner-decisions): the default Repair tier collapses to Classic while the tiers are identical, so the master reads (Classic).
-		require(note("deband_vp") == QStringLiteral("Set by the Repair tier (Classic): Off"), ("tier-locked: " + S(note("deband_vp"))).c_str());
+		// Blueprint 5: deband_vp is no longer tier-locked (reads built-in default on a fresh profile),
+		// while a slider-locked setting (dejudder_strength) names its master.
+		require(note("deband_vp") == QStringLiteral("Set by VP's built-in default: Off"), ("promoted default: " + S(note("deband_vp"))).c_str());
+		require(note("dejudder_strength").startsWith(QStringLiteral("Set by the de-judder amount")),
+			("slider master: " + S(note("dejudder_strength"))).c_str());
 		// A setting nothing sets: the built-in default; one the profile writes: you.
 		require(note("adaptive_upscale") == QStringLiteral("Set by you: On"), ("you (toggle): " + S(note("adaptive_upscale"))).c_str());
 		require(note("rebase_kernel_match").startsWith(QStringLiteral("Set by VP's built-in default: ")), ("built-in: " + S(note("rebase_kernel_match"))).c_str());
@@ -1461,14 +1553,13 @@ namespace
 		require(note("texture_restore_cap").startsWith(QStringLiteral("Set by you")), "a key the Original pathway does not set keeps its own line");
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(0);
 		QCoreApplication::processEvents();
-		// Custom: the setting is yours, not the tier's.
-		control<QCheckBox>(window, Vpv::ObjectName("repair.card.tier_keys.custom"))->setChecked(true);
+		// Direct edit on promoted deband_vp: the setting is yours.
 		auto* deband = control<QComboBox>(window, QStringLiteral("config.vprenderer.deband_vp"));
 		deband->setCurrentIndex(deband->findData(QStringLiteral("on")));
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(0);
 		QCoreApplication::processEvents();
-		require(note("deband_vp") == QStringLiteral("Set by you: On"), ("Custom: " + S(note("deband_vp"))).c_str());
+		require(note("deband_vp") == QStringLiteral("Set by you: On"), ("Direct edit: " + S(note("deband_vp"))).c_str());
 	}
 
 	// The Dynamic Drive page's Main holds only on / off, the command source, the LED profile, the speeds preset and
@@ -1551,60 +1642,34 @@ namespace
 		requireVpReads(path);
 	}
 
-	// Four tier steps on every tiered unit; a planned step is shown, marked, and writes nothing.
-	void testFourTierSteps()
+	// Blueprint 5 (T-A2): zero global or unit tier sliders remain anywhere, Overview shows the GPU budget card,
+	// and Original pathway greys expert controls with explicit reasons and restores them on VP-V.
+	void testZeroTierSlidersAndOriginalGreyedReasons()
 	{
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		int tiered = 0;
+		QDialog& dlg = openVpv(window);
 		for (const Vpv::Unit& u : Vpv::TierTable().units)
 		{
 			const QString id = QString::fromLatin1(u.id);
-			if (!u.Tiered())
-			{
-				if (id != QStringLiteral("drive"))   // Dynamic Drive has its own page; redundant stub tab removed (Unit 2)
-					require(window.findChild<QLabel*>(Vpv::ObjectName(id + QStringLiteral(".untiered"))) != nullptr,
-						(std::string("an untiered unit keeps its explanation: ") + u.id).c_str());
-				require(!window.findChild<QSlider*>(Vpv::ObjectName(id + QStringLiteral(".tier"))), (std::string("no slider on an untiered unit: ") + u.id).c_str());
-				continue;
-			}
-			++tiered;
-			auto* slider = control<QSlider>(window, Vpv::ObjectName(id + QStringLiteral(".tier")));
-			require(slider->minimum() == 0 && slider->maximum() == 3, (std::string("four tier steps: ") + u.id).c_str());
-			const QString steps = control<QLabel>(window, Vpv::ObjectName(id + QStringLiteral(".tier.steps")))->text();
-			for (const char* tier : { "Classic", "Low", "Mid", "Upper" })
-				require(steps.contains(QString::fromLatin1(tier)), (std::string("the steps name ") + tier + " on " + u.id).c_str());
-			if (u.plannedTiers.empty()) continue;
-			// A planned Upper: marked, and the slider refuses to stay on it; nothing is written.
-			require(steps.contains(QStringLiteral("Upper (planned - uses Mid for now)")), (std::string("Upper is marked planned: ") + u.id).c_str());
-			const QString before = control<QLabel>(window, Vpv::ObjectName(id + QStringLiteral(".tier.name")))->text();
-			const int position = slider->value();
-			std::map<std::string, std::string> keys;
-			for (const Vpv::Preset& p : u.presets)
-				for (const Vpv::KeyValue& kv : p.set)
-					if (auto* combo = window.findChild<QComboBox*>(QStringLiteral("config.vprenderer.") + QString::fromLatin1(kv.key)))
-						keys[kv.key] = S(combo->currentData().toString());
-			slider->setValue(3);
-			QCoreApplication::processEvents();
-			require(slider->value() == position, (std::string("the handle goes back from a planned step: ") + u.id).c_str());
-			require(control<QLabel>(window, Vpv::ObjectName(id + QStringLiteral(".tier.name")))->text() == before,
-				(std::string("a planned step changes no tier: ") + u.id).c_str());
-			for (const auto& kv : keys)
-				if (auto* combo = window.findChild<QComboBox*>(QStringLiteral("config.vprenderer.") + QString::fromStdString(kv.first)))
-					require(S(combo->currentData().toString()) == kv.second, ("a planned step writes nothing: " + kv.first).c_str());
-			const QString planned = control<QLabel>(window, Vpv::ObjectName(id + QStringLiteral(".tier.planned")))->text();
-			require(planned.contains(QStringLiteral("Upper is planned")) && planned.contains(QStringLiteral("uses Mid for now")) &&
-				planned.contains(QStringLiteral("Nothing was changed")), (std::string("the planned step explains itself: ") + u.id).c_str());
+			require(dlg.findChild<QSlider*>(Vpv::ObjectName(id + QStringLiteral(".tier"))) == nullptr,
+				(std::string("Blueprint 5: no unit tier slider on ") + u.id).c_str());
+			require(dlg.findChild<QLabel*>(Vpv::ObjectName(id + QStringLiteral(".tier.planned"))) == nullptr,
+				(std::string("Blueprint 5: no planned tier label on ") + u.id).c_str());
+			require(dlg.findChild<QLabel*>(Vpv::ObjectName(id + QStringLiteral(".untiered"))) == nullptr,
+				(std::string("Blueprint 5: no untiered label on ") + u.id).c_str());
+			require(dlg.findChild<QWidget*>(Vpv::ObjectName(id + QStringLiteral(".card.tier_keys"))) == nullptr,
+				(std::string("Blueprint 5: no tier_keys card on ") + u.id).c_str());
 		}
-		require(tiered == 4, "motion, repair, scaling and output are the tiered units");
-		// Unit 3 (Phase 2): the global tier offers the same four clickable preset buttons (Classic / Low / Mid / Upper).
 		for (const char* step : { "classic", "low", "mid", "upper" })
-		{
-			auto* btn = control<QPushButton>(window, Vpv::ObjectName(QStringLiteral("global_tier.btn.") + QString::fromLatin1(step)));
-			require(btn->isCheckable(), (std::string("global tier preset button is not checkable: ") + step).c_str());
-		}
+			require(dlg.findChild<QPushButton*>(Vpv::ObjectName(QStringLiteral("global_tier.btn.") + QString::fromLatin1(step))) == nullptr,
+				(std::string("Blueprint 5: global tier preset button must be removed: ") + step).c_str());
+		require(dlg.findChild<QWidget*>(Vpv::ObjectName("overview.card.presets")) == nullptr,
+			"Blueprint 5: overview.card.presets must be removed");
+		require(dlg.findChild<QWidget*>(Vpv::ObjectName("overview.card.budget")) != nullptr &&
+			dlg.findChild<QLabel*>(Vpv::ObjectName("overview.migration_note")) != nullptr,
+			"Blueprint 5: Overview must show overview.card.budget and overview.migration_note");
 		// A control the Original pathway greys says why (the frame analysis store).
 		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
@@ -1621,44 +1686,100 @@ namespace
 		requireVpReads(path);
 	}
 
-	// Dragging the handle from Custom onto the planned Upper and letting go changes nothing (audit 2026-10-25, MEDIUM).
-	void testPlannedDragFromCustomWritesNothing()
+	// Blueprint 5 (T-A2): Overview GPU budget bar (33.37 ms 4K30 period + N untimed), live updates on toggle,
+	// migration note, and UI Admission::CostMark badges (+/++/+++ on measured controls; blank on untimed controls).
+	void testOverviewGpuBudgetBarLiveUpdatesAndCostMarks()
 	{
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir);
 		ConfigEditorWindow window(path, 0, true);
-		(void)openVpv(window);
-		auto set = [&](const char* key, const char* value)
-		{
-			auto* combo = control<QComboBox>(window, QStringLiteral("config.vprenderer.") + QString::fromLatin1(key));
-			combo->setCurrentIndex(combo->findData(QString::fromLatin1(value)));
-		};
-		control<QCheckBox>(window, Vpv::ObjectName("scaling.card.tier_keys.custom"))->setChecked(true);
-		set("source_resolution", "native");   // Classic's value ...
-		set("adaptive_downscale", "on");      // ... with Mid's: no tier matches
-		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(1);   // a round trip re-reads the tiers
-		control<QComboBox>(window, Vpv::ObjectName("pathway"))->setCurrentIndex(0);
+		QDialog& dlg = openVpv(window);
 		QCoreApplication::processEvents();
-		require(control<QLabel>(window, Vpv::ObjectName("scaling.tier.name"))->text() == QStringLiteral("Custom"), "the unit reads Custom");
-		auto snapshot = [&]()
-		{
-			std::map<std::string, std::string> keys;
-			for (const char* key : { "source_resolution", "adaptive_downscale", "adaptive_w_base" })
-				if (auto* w = window.findChild<QWidget*>(QStringLiteral("config.vprenderer.") + QString::fromLatin1(key)))
-				{
-					if (auto* combo = qobject_cast<QComboBox*>(w)) keys[key] = S(combo->currentData().toString());
-					else if (auto* edit = qobject_cast<QLineEdit*>(w)) keys[key] = S(edit->text());
-				}
-			return keys;
-		};
-		const auto before = snapshot();
-		auto* slider = control<QSlider>(window, Vpv::ObjectName("scaling.tier"));
-		slider->setSliderDown(true);
-		slider->setValue(3);
-		slider->setSliderDown(false);   // releases: emits sliderReleased
+
+		auto* budgetCard = control<QWidget>(dlg, Vpv::ObjectName("overview.card.budget"));
+		auto* budgetBar = control<QProgressBar>(dlg, Vpv::ObjectName("overview.budget.bar"));
+		auto* budgetSummary = control<QLabel>(dlg, Vpv::ObjectName("overview.budget.summary"));
+		auto* budgetBreakdown = control<QLabel>(dlg, Vpv::ObjectName("overview.budget.breakdown"));
+		auto* budgetLegend = control<QLabel>(dlg, Vpv::ObjectName("overview.budget.legend"));
+		auto* migrationNote = control<QLabel>(dlg, Vpv::ObjectName("overview.migration_note"));
+
+		require(budgetCard->isAncestorOf(budgetBar) && budgetCard->isAncestorOf(budgetSummary) &&
+			budgetCard->isAncestorOf(budgetBreakdown) && budgetCard->isAncestorOf(budgetLegend) &&
+			budgetCard->isAncestorOf(migrationNote),
+			"Overview budget card must hold bar, summary, breakdown, legend, and migration_note");
+		require(std::abs(budgetBar->property("budgetMs").toDouble() - Vpv::kReference4k30PeriodMs) < 1e-6,
+			"budget bar budgetMs property must equal exact 4K30 period (33.3667 ms)");
+		require(budgetSummary->text().contains(QStringLiteral("33.37 ms")) &&
+			budgetSummary->text().contains(QStringLiteral("+ 1 untimed")),
+			("Overview budget summary must show 33.37 ms and + 1 untimed on defaults, got: " + S(budgetSummary->text())).c_str());
+		require(migrationNote->text().contains(QStringLiteral("replaced by individual settings")) &&
+			migrationNote->text().contains(QStringLiteral("unchanged")),
+			("overview.migration_note must explain tier removal and saved settings preservation, got: " + S(migrationNote->text())).c_str());
+		require(budgetLegend->text().contains(QStringLiteral("blank = untimed")),
+			"budget legend must explain blank = untimed (zero guessed marks)");
+
+		const double initialMs = budgetBar->property("measuredMs").toDouble();
+		const int initialUntimed = budgetBar->property("untimedCount").toInt();
+		const int initialBarVal = budgetBar->value();
+		require(std::abs(initialMs - 13.15) < 1e-6 && initialUntimed == 1,
+			"shipped default budget bar must read 13.15 ms and 1 untimed");
+
+		// 1. Toggle measured feature ON (deband_vp: +0.80 ms) -> live bar + summary + breakdown update.
+		auto* deband = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+		deband->setCurrentIndex(deband->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
-		require(snapshot() == before, "a drag from Custom onto the planned Upper and release writes no key");
-		require(control<QLabel>(window, Vpv::ObjectName("scaling.tier.name"))->text() == QStringLiteral("Custom"), "the unit is still Custom");
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - (initialMs + 0.80)) < 1e-6 &&
+			budgetBar->value() > initialBarVal && budgetBar->property("untimedCount").toInt() == initialUntimed,
+			"toggling deband_vp=on must update GPU budget bar live by +0.80 ms without changing untimedCount");
+		require(budgetBreakdown->text().contains(QStringLiteral("VP grain-safe debander (++, 0.80 ms)")),
+			("budget breakdown must name enabled deband_vp with ++ and 0.80 ms, got: " + S(budgetBreakdown->text())).c_str());
+
+		// 2. Toggle untimed feature ON (grain_separation: auto) -> untimedCount increments, measuredMs unchanged!
+		auto* grainSep = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_separation"));
+		grainSep->setCurrentIndex(grainSep->findData(QStringLiteral("auto")));
+		QCoreApplication::processEvents();
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - (initialMs + 0.80)) < 1e-6 &&
+			budgetBar->property("untimedCount").toInt() == initialUntimed + 1,
+			"toggling untimed grain_separation=auto must increment untimedCount and NEVER fabricate ms");
+		require(budgetSummary->text().contains(QStringLiteral("+ %1 untimed").arg(initialUntimed + 1)) &&
+			budgetBreakdown->text().contains(QStringLiteral("Temporal grain separation")),
+			("budget summary and breakdown must reflect enabled untimed grain_separation, got: " + S(budgetSummary->text())).c_str());
+
+		// 3. Toggle both back OFF -> returns cleanly to exact initial values.
+		grainSep->setCurrentIndex(grainSep->findData(QStringLiteral("off")));
+		deband->setCurrentIndex(deband->findData(QStringLiteral("off")));
+		QCoreApplication::processEvents();
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - initialMs) < 1e-6 &&
+			budgetBar->property("untimedCount").toInt() == initialUntimed && budgetBar->value() == initialBarVal,
+			"toggling deband_vp and grain_separation back off must restore exact initial GPU budget");
+
+		// 4. UI CostMark badges & tooltips: measured controls carry +/++/+++; untimed controls carry zero guessed marks.
+		struct CostExpect { const char* objName; const char* mark; };
+		for (const CostExpect& ce : std::initializer_list<CostExpect>{
+			{ "vpv.input.capture_path", "+" },
+			{ "vpv.input.dv_tunnel_gpu_unpack", "+" },
+			{ "config.vprenderer.deband_vp", "++" },
+			{ "config.vprenderer.optical_flow", "++" },
+			{ "config.vprenderer.source_resolution", "+++" },
+			{ "config.vprenderer.adaptive_downscale", "+++" },
+			{ "config.vprenderer.temporal_dither", "+++" },
+			{ "vpv.colour.fbo_float32", "+++" },
+		})
+		{
+			auto* w = control<QWidget>(dlg, QString::fromLatin1(ce.objName));
+			const QString gotMark = w->property("gpuCostMark").toString();
+			const QString tipPrefix = QStringLiteral("GPU cost (4K30 laptop ledger): %1 ").arg(QString::fromLatin1(ce.mark));
+			require(gotMark == QString::fromLatin1(ce.mark) && w->toolTip().contains(tipPrefix),
+				(std::string("measured UI control missing exact Admission::CostMark ") + ce.mark + " on " + ce.objName +
+					" (got mark='" + S(gotMark) + "')").c_str());
+		}
+		for (const char* untimedObj : { "vpv.repair.grain_separation", "vpv.colour.hdr10_plus",
+			"vpv.motion.fast_objects", "vpv.repair.temporal_detail", "vpv.output.output_depth" })
+		{
+			auto* w = control<QWidget>(dlg, QString::fromLatin1(untimedObj));
+			require(!w->property("gpuCostMark").isValid() && !w->toolTip().contains(QStringLiteral("GPU cost (4K30 laptop ledger):")),
+				(std::string("untimed UI control must NOT carry a guessed cost mark: ") + untimedObj).c_str());
+		}
 	}
 
 	// Approve / Keep per retirement group: only recorded; nothing is hidden; stored as [vpv] retirement_a..d.
@@ -2701,9 +2822,15 @@ namespace
 		require(Vpv::IsVpvOnlyKey(QStringLiteral("chroma_upscale_vp")), "chroma_upscale_vp in IsVpvOnlyKey");
 		// CF-C AMBIENT: ambient_adapt (retired) left this list with its Config row.
 		for (const char* k : { "chroma_upscale_vp", "intent_black", "intent_display",
-			"intent_motion", "sdr_contrast_recovery", "source_resolution_frame_bound" })
+			"intent_motion", "sdr_contrast_recovery", "source_resolution_frame_bound",
+			"latency_mode", "td_games_mode", "grain_separation", "grain_sep_repeat_gate",
+			"output_depth", "hdr10_plus", "td_lookahead_frames", "fast_objects" })
+		{
+			require(Vpv::IsVpvOnlyKey(QString::fromLatin1(k)),
+				(std::string("missing from IsVpvOnlyKey: ") + k).c_str());
 			require(Vpv::IsVpvChoiceKey(QString::fromLatin1(k)),
 				(std::string("missing from IsVpvChoiceKey: ") + k).c_str());
+		}
 
 		// 2. Choice defaults match VpvRenderer::Fields{} and pass VpvSchemaKeys validation (S5-M4: covers all default-OFF VP-V switches too).
 		const VpvRenderer::Fields fields{};
@@ -2741,6 +2868,14 @@ namespace
 			{ "upscale_route", fields.upscaleRoute },
 			{ "dv_post_decode_deband", fields.dvPostDecodeDeband },
 			{ "rebase_kernel_match", fields.rebaseKernelMatch ? "on" : "off" },
+			{ "latency_mode", fields.latencyMode == VpSkeleton::Admission::LatencyMode::Standard ? "standard" : "other" },
+			{ "td_games_mode", fields.tdGamesMode ? "on" : "off" },
+			{ "grain_separation", fields.grainSeparation == GrainLevel::GrainSeparationMode::Off ? "off" : "other" },
+			{ "grain_sep_repeat_gate", fields.grainSepRepeatGate ? "auto" : "off" },
+			{ "output_depth", fields.outputDepth },
+			{ "hdr10_plus", fields.hdr10Plus },
+			{ "td_lookahead_frames", std::to_string(fields.tdLookaheadFrames) },
+			{ "fast_objects", fields.fastObjects ? "on" : "off" },
 		};
 		require(!fields.frameAnalysisStore && fields.resyncEvent == "off" &&
 			fields.ditherNeed == "off" && !fields.pipelineOriginalPathway,
@@ -2920,10 +3055,12 @@ namespace
 		auto* softReset = control<QComboBox>(dlg, Vpv::ObjectName("repair.cut_soft_reset"));
 		auto* detailPulse = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.detail_pulse_stabilise"));
 		auto* textureRestore = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.texture_restore"));
+		require(dlg.findChild<QWidget*>(Vpv::ObjectName("repair.card.tier_keys.custom")) == nullptr,
+			"Blueprint 5: repair tier_keys card removed");
+		require(detailPulse->isEnabled() && textureRestore->isEnabled(),
+			"detail_pulse_stabilise and texture_restore are directly editable on Repair > Main > Restore");
 		require(!softReset->isEnabled(),
 			"cut_soft_reset is disabled while both detail_pulse_stabilise and texture_restore are off");
-		control<QCheckBox>(dlg, Vpv::ObjectName("repair.card.tier_keys.custom"))->setChecked(true);
-		QCoreApplication::processEvents();
 		detailPulse->setCurrentIndex(detailPulse->findData(QStringLiteral("on")));
 		QCoreApplication::processEvents();
 		require(softReset->isEnabled(),
@@ -2939,24 +3076,17 @@ namespace
 		textureRestore->setCurrentIndex(textureRestore->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
 
-		// GEM-057: non-planned distinct tier steps stick without bouncing (and Repair Upper is planned).
+		// Blueprint 5: zero unit tier sliders; promoted Main controls stick cleanly on direct edits.
 		for (const Vpv::Unit& u : Vpv::TierTable().units)
+			require(dlg.findChild<QSlider*>(Vpv::ObjectName(QString::fromLatin1(u.id) + QStringLiteral(".tier"))) == nullptr,
+				(std::string("Blueprint 5: unit tier slider must be absent: ") + u.id).c_str());
+		auto* debandDirect = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
+		for (const char* val : { "auto", "on", "off" })
 		{
-			if (!u.Tiered()) continue;
-			auto* slider = control<QSlider>(dlg, Vpv::ObjectName(QString::fromLatin1(u.id) + QStringLiteral(".tier")));
-			for (int step = 0; step < static_cast<int>(u.presets.size()); ++step)
-			{
-				// Skip steps intentionally identical to an earlier step (Repair Low == Classic until Low differs, owner Q6).
-				bool dupOfEarlier = false;
-				for (int prev = 0; prev < step; ++prev)
-					if (Vpv::SamePresetValues(u.presets[static_cast<size_t>(prev)], u.presets[static_cast<size_t>(step)]))
-						dupOfEarlier = true;
-				if (dupOfEarlier) continue;
-				slider->setValue(step);
-				QCoreApplication::processEvents();
-				require(slider->value() == step,
-					(std::string("non-planned tier step did not stick: ") + u.id + " step " + std::to_string(step)).c_str());
-			}
+			debandDirect->setCurrentIndex(debandDirect->findData(QString::fromLatin1(val)));
+			QCoreApplication::processEvents();
+			require(debandDirect->currentData().toString() == QString::fromLatin1(val),
+				(std::string("promoted deband_vp choice did not stick: ") + val).c_str());
 		}
 	}
 
@@ -5588,222 +5718,219 @@ namespace
 		}
 	}
 
-	// Unit 2 (Phase 1) Red-Team adversarial test 2: Repair Low tier sticks with zero bounce (deband_vp=auto,
-	// distinct from Classic=off and Mid=on) and Owner #3 clarity summaries exist & update meaningfully on all tiered units + Overview.
-	void testRepairTierNoBounceAndAllTiersClaritySummary()
+	// Wave B (T-B1) comprehensive UI cards, choices, defaults, feature locks, round-trip persistence,
+	// and Bill's config.vprenderer.scaling.display_bit_depth greying on VP-V + live restoration on Original.
+	void testWaveBTB1ControlsLocksDefaultsAndBillsDisplayBitDepth()
 	{
+		Vpv::RegisterConfigProviders();
 		QTemporaryDir dir;
-		const QString path = WriteFixture(dir);
+		const QString path = WriteFixture(dir,
+			"[general]\nrenderer: VP Renderer\n"
+			"[vprenderer]\nsdr_target_nits: 100\n"
+			"[vprenderer.scaling.Default]\nupscaler: ewa_lanczossharp\ndownscaler: hermite\nsigmoid: on\n"
+			"deband_strength: default\ndithering: blue_noise\ndisplay_bit_depth: output\n"
+			"[queue]\ntarget_latency_ms: 250\n");
+		const QString vpv = VpvPath(path);
+		const std::string hostBefore = FileText(path);
+
+		auto requireChoices = [](QComboBox* combo, const char* name, std::initializer_list<const char*> want)
+		{
+			for (const char* tok : want)
+				require(combo->findData(QString::fromLatin1(tok)) >= 0,
+					(std::string("T-B1 combo missing choice ") + tok + " on " + name).c_str());
+		};
+		auto pickData = [](QComboBox* combo, const char* tok)
+		{
+			const int idx = combo->findData(QString::fromLatin1(tok));
+			require(idx >= 0, (std::string("T-B1 missing token: ") + tok).c_str());
+			combo->setCurrentIndex(idx);
+			QCoreApplication::processEvents();
+		};
+		auto effCombo = [](QComboBox* combo) -> QString
+		{
+			const QString d = combo->currentData().toString().trimmed();
+			return d.isEmpty() ? combo->property("effectiveValue").toString().trimmed() : d;
+		};
+
 		{
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			QCoreApplication::processEvents();
 
-			auto* repairSlider = control<QSlider>(dlg, Vpv::ObjectName("repair.tier"));
-			auto* repairName = control<QLabel>(dlg, Vpv::ObjectName("repair.tier.name"));
-			auto* debandVp = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
-			auto effectiveDeband = [debandVp]()
+			// 1. Input > Latency mode: latency_mode (standard|avr_safe|games|competitive) + td_games_mode (locked unless games).
+			auto* latencyCard = control<QWidget>(dlg, Vpv::ObjectName("input.card.latency.body"));
+			auto* latencyMode = control<QComboBox>(dlg, Vpv::ObjectName("input.latency_mode"));
+			auto* tdGames = control<QComboBox>(dlg, Vpv::ObjectName("input.td_games_mode"));
+			require(latencyCard->isAncestorOf(latencyMode) && latencyCard->isAncestorOf(tdGames),
+				"T-B1: latency_mode and td_games_mode must live inside input.card.latency.body");
+			requireChoices(latencyMode, "latency_mode", { "standard", "avr_safe", "games", "competitive" });
+			requireChoices(tdGames, "td_games_mode", { "off", "on" });
+			require(Vpv::SameValue(effCombo(latencyMode).toStdString(), "standard") &&
+				Vpv::SameValue(effCombo(tdGames).toStdString(), "off"),
+				"T-B1: latency_mode defaults to standard and td_games_mode defaults to off");
+			require(!tdGames->isEnabled(), "T-B1: td_games_mode must be locked when latency_mode is standard");
+			pickData(latencyMode, "avr_safe");
+			require(!tdGames->isEnabled(), "T-B1: td_games_mode must stay locked when latency_mode is avr_safe");
+			pickData(latencyMode, "competitive");
+			require(!tdGames->isEnabled(), "T-B1: td_games_mode must stay locked when latency_mode is competitive");
+			pickData(latencyMode, "games");
+			require(tdGames->isEnabled(), "T-B1: td_games_mode must unlock when latency_mode is games");
+			pickData(latencyMode, "standard");
+			require(!tdGames->isEnabled(), "T-B1: td_games_mode must re-lock when leaving games");
+			pickData(latencyMode, "games");
+			pickData(tdGames, "on");
+
+			// 2. Repair > Grain separation + Advanced tuning lock (grain_separation_stepdown_share + grain_sep_repeat_gate).
+			auto* grainCard = control<QWidget>(dlg, Vpv::ObjectName("repair.card.grain_separation.body"));
+			auto* grainTuningCard = control<QWidget>(dlg, Vpv::ObjectName("repair.card.grain_separation_tuning.body"));
+			auto* grainSep = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_separation"));
+			auto* stepdown = control<QDoubleSpinBox>(dlg, Vpv::ObjectName("repair.grain_separation_stepdown_share"));
+			auto* repeatGate = control<QComboBox>(dlg, Vpv::ObjectName("repair.grain_sep_repeat_gate"));
+			require(grainCard->isAncestorOf(grainSep) &&
+				grainTuningCard->isAncestorOf(stepdown) && grainTuningCard->isAncestorOf(repeatGate),
+				"T-B1: grain_separation and its tuning controls must sit on their Repair cards");
+			requireChoices(grainSep, "grain_separation", { "off", "auto", "full", "lean", "minimal" });
+			requireChoices(repeatGate, "grain_sep_repeat_gate", { "auto", "off" });
+			require(Vpv::SameValue(effCombo(grainSep).toStdString(), "off") &&
+				std::abs(stepdown->value() - 12.0) < 1e-6 &&
+				Vpv::SameValue(effCombo(repeatGate).toStdString(), "auto"),
+				"T-B1: grain_separation defaults to off, stepdown_share to 12, repeat_gate to auto");
+			require(!stepdown->isEnabled() && !repeatGate->isEnabled(),
+				"T-B1: grain_separation tuning must be locked while grain_separation is off");
+			for (const char* activeMode : { "auto", "full", "lean", "minimal" })
 			{
-				const QString data = debandVp->currentData().toString();
-				return data.isEmpty() ? debandVp->property("effectiveValue").toString() : data;
-			};
-
-			// Drag Repair slider to Low (1): must stick at 1 (no bounce to 0) and write deband_vp=auto.
-			repairSlider->setValue(1);
-			QCoreApplication::processEvents();
-			require(repairSlider->value() == 1,
-				"Unit 2: Repair Low (1) bounced back instead of sticking");
-			require(repairName->text().contains(QStringLiteral("Low")),
-				("Unit 2: Repair Low name label should contain 'Low', got: " + S(repairName->text())).c_str());
-			const QString lowDeband = effectiveDeband();
-			require(lowDeband.compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0,
-				("Unit 2: Repair Low must set deband_vp=auto, got: " + S(lowDeband)).c_str());
-
-			// Compare against Classic (0 -> off) and Mid (2 -> on): all 3 distinct.
-			repairSlider->setValue(0);
-			QCoreApplication::processEvents();
-			require(repairSlider->value() == 0 && repairName->text().contains(QStringLiteral("Classic")),
-				"Unit 2: Repair Classic (0) did not stick");
-			const QString classicDeband = effectiveDeband();
-			require(classicDeband.compare(QStringLiteral("off"), Qt::CaseInsensitive) == 0,
-				("Unit 2: Repair Classic must set deband_vp=off, got: " + S(classicDeband)).c_str());
-
-			repairSlider->setValue(2);
-			QCoreApplication::processEvents();
-			require(repairSlider->value() == 2 && repairName->text().contains(QStringLiteral("Mid")),
-				"Unit 2: Repair Mid (2) did not stick");
-			const QString midDeband = effectiveDeband();
-			require(midDeband.compare(QStringLiteral("on"), Qt::CaseInsensitive) == 0,
-				("Unit 2: Repair Mid must set deband_vp=on, got: " + S(midDeband)).c_str());
-			require(classicDeband != lowDeband && lowDeband != midDeband && classicDeband != midDeband,
-				"Unit 2: Repair Classic / Low / Mid deband_vp values must all be distinct");
-
-			// Owner #3 Clarity Mandate across ALL tiered units + Overview.
-			auto* motionSummary = control<QLabel>(dlg, Vpv::ObjectName("motion.tier.summary"));
-			auto* repairSummary = control<QLabel>(dlg, Vpv::ObjectName("repair.tier.summary"));
-			auto* scalingSummary = control<QLabel>(dlg, Vpv::ObjectName("scaling.tier.summary"));
-			auto* outputSummary = control<QLabel>(dlg, Vpv::ObjectName("output.tier.summary"));
-			auto* globalSummary = control<QLabel>(dlg, Vpv::ObjectName("global_tier.summary"));
-
-			auto checkDistinctNonEmpty = [](const char* unitName, const QStringList& texts)
-			{
-				for (int i = 0; i < texts.size(); ++i)
-				{
-					require(!texts[i].trimmed().isEmpty(),
-						(std::string("Unit 2 clarity summary empty for ") + unitName + " step " + std::to_string(i)).c_str());
-					for (int j = i + 1; j < texts.size(); ++j)
-						require(texts[i] != texts[j],
-							(std::string("Unit 2 clarity summary did not change between steps ") +
-								std::to_string(i) + " and " + std::to_string(j) + " on " + unitName +
-								": " + S(texts[i])).c_str());
-				}
-			};
-			// MED-1: whole-word regex matching so "motion"/"resolution" NEVER falsely matches "on".
-			auto hasWordCI = [](const QString& text, const char* word)
-			{
-				const QRegularExpression re(
-					QStringLiteral("\\b%1\\b").arg(QRegularExpression::escape(QString::fromLatin1(word))),
-					QRegularExpression::CaseInsensitiveOption);
-				return re.match(text).hasMatch();
-			};
-			// In-test negative control: prove hasWordCI rejects substring trap ("motion" / "resolution" must NOT match "on").
-			require(!hasWordCI(QStringLiteral("Source-resolution re-base off; motion off"), "on") &&
-				hasWordCI(QStringLiteral("Source-resolution re-base off; motion off"), "off"),
-				"MED-1 negative control: hasWordCI must not falsely match 'on' inside 'resolution'/'motion'");
-
-			// Repair clarity summaries (Classic 0, Low 1, Mid 2, plus planned Upper 3).
-			QStringList repairTexts;
-			for (int step = 0; step <= 2; ++step)
-			{
-				repairSlider->setValue(step);
-				QCoreApplication::processEvents();
-				repairTexts << repairSummary->text();
+				pickData(grainSep, activeMode);
+				require(stepdown->isEnabled() && repeatGate->isEnabled(),
+					(std::string("T-B1: grain_separation tuning must unlock for mode ") + activeMode).c_str());
 			}
-			checkDistinctNonEmpty("repair", repairTexts);
-			require(hasWordCI(repairTexts[0], "deband") && hasWordCI(repairTexts[0], "off") && !hasWordCI(repairTexts[0], "on"),
-				("Unit 2: Repair Classic summary must mention deband + whole-word off (never on), got: " + S(repairTexts[0])).c_str());
-			require(hasWordCI(repairTexts[1], "deband") &&
-				(hasWordCI(repairTexts[1], "auto") || hasWordCI(repairTexts[1], "automatic")) && !hasWordCI(repairTexts[1], "on"),
-				("Unit 2: Repair Low summary must mention deband + whole-word auto/automatic (never on), got: " + S(repairTexts[1])).c_str());
-			require(hasWordCI(repairTexts[2], "deband") && hasWordCI(repairTexts[2], "on"),
-				("Unit 2: Repair Mid summary must mention deband + whole-word on, got: " + S(repairTexts[2])).c_str());
-
-			// MED-1: Repair Upper (step 3 — planned): stays at Mid, planned note explains Upper is planned / uses Mid.
-			auto* repairPlanned = control<QLabel>(dlg, Vpv::ObjectName("repair.tier.planned"));
-			repairSlider->setValue(3);
+			pickData(grainSep, "off");
+			require(!stepdown->isEnabled() && !repeatGate->isEnabled(),
+				"T-B1: grain_separation tuning must re-lock when turned off");
+			pickData(grainSep, "auto");
+			stepdown->setValue(18.0);
 			QCoreApplication::processEvents();
-			require(repairSlider->value() == 2,
-				"MED-1: Repair Upper (step 3, planned) must snap back to Mid (step 2) without writing");
-			require(hasWordCI(repairPlanned->text(), "Upper") && hasWordCI(repairPlanned->text(), "planned") &&
-				hasWordCI(repairPlanned->text(), "Mid"),
-				("MED-1: Repair Upper (step 3) planned note must mention Upper + planned + Mid, got: " + S(repairPlanned->text())).c_str());
-			require(hasWordCI(repairSummary->text(), "Mid") && hasWordCI(repairSummary->text(), "deband") &&
-				hasWordCI(repairSummary->text(), "on"),
-				("MED-1: Repair Upper (step 3) active summary must continue reporting Mid (deband on), got: " + S(repairSummary->text())).c_str());
+			pickData(repeatGate, "off");
 
-			// Motion clarity summaries (Classic 0, Low 1, Mid 2, Upper 3 — all 4 built).
-			auto* motionSlider = control<QSlider>(dlg, Vpv::ObjectName("motion.tier"));
-			QStringList motionTexts;
-			for (int step = 0; step <= 3; ++step)
-			{
-				motionSlider->setValue(step);
-				QCoreApplication::processEvents();
-				motionTexts << motionSummary->text();
-			}
-			checkDistinctNonEmpty("motion", motionTexts);
-			require(hasWordCI(motionTexts[0], "optical flow") && hasWordCI(motionTexts[0], "off") && !hasWordCI(motionTexts[0], "on"),
-				("Unit 2: Motion Classic summary must explicitly state optical flow off (whole-word, never on), got: " + S(motionTexts[0])).c_str());
-			require(hasWordCI(motionTexts[1], "optical flow") && hasWordCI(motionTexts[1], "off") &&
-				hasWordCI(motionTexts[1], "quarter-pel") && hasWordCI(motionTexts[1], "on"),
-				("MED-1: Motion Low summary must state optical flow off + quarter-pel on, got: " + S(motionTexts[1])).c_str());
-			require(hasWordCI(motionTexts[2], "optical flow") && hasWordCI(motionTexts[2], "on") &&
-				hasWordCI(motionTexts[2], "look-ahead"),
-				("Unit 2: Motion Mid summary must explicitly state optical flow on + look-ahead, got: " + S(motionTexts[2])).c_str());
-			require(hasWordCI(motionTexts[3], "optical flow") && hasWordCI(motionTexts[3], "sub-block") &&
-				hasWordCI(motionTexts[3], "on") && !hasWordCI(motionTexts[3], "off"),
-				("Unit 2: Motion Upper summary must explicitly state optical flow + sub-block on (whole-word, never off), got: " + S(motionTexts[3])).c_str());
-
-			// Scaling clarity summaries (Classic 0, Low 1, Mid 2).
-			auto* scalingSlider = control<QSlider>(dlg, Vpv::ObjectName("scaling.tier"));
-			QStringList scalingTexts;
-			for (int step = 0; step <= 2; ++step)
-			{
-				scalingSlider->setValue(step);
-				QCoreApplication::processEvents();
-				scalingTexts << scalingSummary->text();
-			}
-			checkDistinctNonEmpty("scaling", scalingTexts);
-			require(hasWordCI(scalingTexts[0], "re-base") && hasWordCI(scalingTexts[0], "downscale") &&
-				hasWordCI(scalingTexts[0], "off") && !hasWordCI(scalingTexts[0], "on"),
-				("Unit 2: Scaling Classic summary must explicitly state re-base + downscale off (whole-word, never on), got: " + S(scalingTexts[0])).c_str());
-			require(hasWordCI(scalingTexts[1], "re-base") && hasWordCI(scalingTexts[1], "auto") &&
-				hasWordCI(scalingTexts[1], "downscale") && hasWordCI(scalingTexts[1], "off") && !hasWordCI(scalingTexts[1], "on"),
-				("MED-1: Scaling Low summary must state re-base auto + downscale off (never on), got: " + S(scalingTexts[1])).c_str());
-			require(hasWordCI(scalingTexts[2], "re-base") && hasWordCI(scalingTexts[2], "downscale") &&
-				hasWordCI(scalingTexts[2], "on"),
-				("Unit 2: Scaling Mid summary must explicitly state re-base + downscale whole-word on, got: " + S(scalingTexts[2])).c_str());
-
-			// Output clarity summaries (Classic 0, Low 1, Mid 2).
-			auto* outputSlider = control<QSlider>(dlg, Vpv::ObjectName("output.tier"));
-			QStringList outputTexts;
-			for (int step = 0; step <= 2; ++step)
-			{
-				outputSlider->setValue(step);
-				QCoreApplication::processEvents();
-				outputTexts << outputSummary->text();
-			}
-			checkDistinctNonEmpty("output", outputTexts);
-			for (int step = 0; step <= 2; ++step)
-				require(hasWordCI(outputTexts[step], "dither"),
-					("Unit 2: Output tier summary must name dither, got: " + S(outputTexts[step])).c_str());
-			require(hasWordCI(outputTexts[0], "libplacebo") && hasWordCI(outputTexts[0], "off") && !hasWordCI(outputTexts[0], "on"),
-				("Unit 2: Output Classic summary must state libplacebo + whole-word off (never on), got: " + S(outputTexts[0])).c_str());
-			require(hasWordCI(outputTexts[1], "auto") && hasWordCI(outputTexts[1], "vp"),
-				("MED-1: Output Low summary must state auto + VP motion-aware, got: " + S(outputTexts[1])).c_str());
-			require(hasWordCI(outputTexts[2], "vp") && hasWordCI(outputTexts[2], "on") && !hasWordCI(outputTexts[2], "off"),
-				("Unit 2: Output Mid summary must state VP + whole-word on (never off), got: " + S(outputTexts[2])).c_str());
-
-			// Overview global tier summary (Classic -> Low -> Mid -> Upper via Unit 3 preset buttons).
-			QStringList globalTexts;
-			for (const char* step : { "classic", "low", "mid", "upper" })
-			{
-				control<QPushButton>(dlg, Vpv::ObjectName(QStringLiteral("global_tier.btn.") + QString::fromLatin1(step)))->click();
-				QCoreApplication::processEvents();
-				globalTexts << globalSummary->text();
-			}
-			checkDistinctNonEmpty("global_tier", globalTexts);
-			// MED-1: whole-word semantic assertions across all 4 global tier presets.
-			require(hasWordCI(globalTexts[0], "Classic") && hasWordCI(globalTexts[0], "off") &&
-				!hasWordCI(globalTexts[0], "on") && hasWordCI(globalTexts[0], "libplacebo"),
-				("MED-1: Global Classic summary must state whole-word off + libplacebo (never on), got: " + S(globalTexts[0])).c_str());
-			require(hasWordCI(globalTexts[1], "Low") && hasWordCI(globalTexts[1], "quarter-pel") &&
-				(hasWordCI(globalTexts[1], "auto") || hasWordCI(globalTexts[1], "automatic")) &&
-				hasWordCI(globalTexts[1], "on") && hasWordCI(globalTexts[1], "off"),
-				("MED-1: Global Low summary must reflect light features (quarter-pel on, auto deband/re-base/dither, downscale off), got: " + S(globalTexts[1])).c_str());
-			require(hasWordCI(globalTexts[2], "Mid") && hasWordCI(globalTexts[2], "optical flow") &&
-				hasWordCI(globalTexts[2], "deband") && hasWordCI(globalTexts[2], "downscale") &&
-				hasWordCI(globalTexts[2], "dither") && hasWordCI(globalTexts[2], "on") &&
-				globalTexts[2].contains(QStringLiteral("Sub-block split off"), Qt::CaseInsensitive),
-				("MED-1: Global Mid summary must state active Mid features (optical flow/deband/downscale/dither on, sub-block split off), got: " + S(globalTexts[2])).c_str());
-			require(hasWordCI(globalTexts[3], "Upper") && hasWordCI(globalTexts[3], "optical flow") &&
-				hasWordCI(globalTexts[3], "deband") && hasWordCI(globalTexts[3], "downscale") &&
-				hasWordCI(globalTexts[3], "on") &&
-				globalTexts[3].contains(QStringLiteral("Sub-block split on"), Qt::CaseInsensitive),
-				("MED-1: Global Upper summary must state active Upper features including sub-block split on, got: " + S(globalTexts[3])).c_str());
-
-			// Save at Repair Low (1) and prove round-trip reload sticks at 1 without bounce.
-			repairSlider->setValue(1);
+			// 3. Output > Output depth (auto|8|10|12) + Bill's config.vprenderer.scaling.display_bit_depth greyed on VP-V
+			//    and restored LIVE on Original pathway (and re-greyed LIVE on flipping back to VP-V).
+			auto* outDepthCard = control<QWidget>(dlg, Vpv::ObjectName("output.card.output_depth.body"));
+			auto* outDepth = control<QComboBox>(dlg, Vpv::ObjectName("output.output_depth"));
+			require(outDepthCard->isAncestorOf(outDepth), "T-B1: output_depth must live in output.card.output_depth.body");
+			requireChoices(outDepth, "output_depth", { "auto", "8", "10", "12" });
+			require(Vpv::SameValue(effCombo(outDepth).toStdString(), "auto"), "T-B1: output_depth defaults to auto");
+			auto* billDepth = control<QWidget>(window, QStringLiteral("config.vprenderer.scaling.display_bit_depth"));
+			require(!billDepth->isEnabled() &&
+				billDepth->toolTip().startsWith(QStringLiteral("Managed by VP-V: use Output depth")),
+				("T-B1: Bill's display_bit_depth must be greyed on VP-V with Output depth tooltip, got: " + S(billDepth->toolTip())).c_str());
+			auto* pathway = control<QComboBox>(dlg, Vpv::ObjectName("pathway"));
+			pathway->setCurrentIndex(1);   // live flip -> Original
 			QCoreApplication::processEvents();
+			require(billDepth->isEnabled() && !billDepth->toolTip().startsWith(QStringLiteral("Managed by VP-V")),
+				("T-B1: live flip to Original must restore Bill's display_bit_depth enabled & tooltip, got: " + S(billDepth->toolTip())).c_str());
+			pathway->setCurrentIndex(0);   // live flip -> VP-V
+			QCoreApplication::processEvents();
+			require(!billDepth->isEnabled() &&
+				billDepth->toolTip().startsWith(QStringLiteral("Managed by VP-V: use Output depth")),
+				"T-B1: live flip back to VP-V must re-grey Bill's display_bit_depth");
+			pickData(outDepth, "10");
+
+			// 4. Colour > Display mapping: hdr10_plus (off|auto).
+			auto* dvCard = control<QWidget>(dlg, Vpv::ObjectName("colour.card.dv.body"));
+			auto* hdr10Plus = control<QComboBox>(dlg, Vpv::ObjectName("colour.hdr10_plus"));
+			require(dvCard->isAncestorOf(hdr10Plus), "T-B1: hdr10_plus must live in colour.card.dv.body");
+			requireChoices(hdr10Plus, "hdr10_plus", { "off", "auto" });
+			require(Vpv::SameValue(effCombo(hdr10Plus).toStdString(), "off"), "T-B1: hdr10_plus defaults to off");
+			pickData(hdr10Plus, "auto");
+
+			// 5. Repair > Temporal detail: td_lookahead_frames (4|6), locked when temporal_detail == off.
+			auto* tdCard = control<QWidget>(dlg, Vpv::ObjectName("repair.card.temporal_detail.body"));
+			auto* tdToggle = control<QComboBox>(dlg, Vpv::ObjectName("repair.temporal_detail"));
+			auto* tdLookahead = control<QComboBox>(dlg, Vpv::ObjectName("repair.td_lookahead_frames"));
+			require(tdCard->isAncestorOf(tdToggle) && tdCard->isAncestorOf(tdLookahead),
+				"T-B1: td_lookahead_frames must live beside temporal_detail in repair.card.temporal_detail.body");
+			requireChoices(tdLookahead, "td_lookahead_frames", { "4", "6" });
+			require(Vpv::SameValue(effCombo(tdLookahead).toStdString(), "4"), "T-B1: td_lookahead_frames defaults to 4");
+			require(!tdLookahead->isEnabled(), "T-B1: td_lookahead_frames must be locked while temporal_detail is off");
+			pickData(tdToggle, "shadow");
+			require(tdLookahead->isEnabled(), "T-B1: td_lookahead_frames must unlock when temporal_detail is shadow");
+			pickData(tdToggle, "on");
+			require(tdLookahead->isEnabled(), "T-B1: td_lookahead_frames must stay unlocked when temporal_detail is on");
+			pickData(tdToggle, "off");
+			require(!tdLookahead->isEnabled(), "T-B1: td_lookahead_frames must re-lock when temporal_detail is off");
+			pickData(tdToggle, "shadow");
+			pickData(tdLookahead, "6");
+
+			// 6. Motion > Fast objects: fast_objects (off|on) + locked fast_object_storm_ceiling.
+			auto* foCard = control<QWidget>(dlg, Vpv::ObjectName("motion.card.fast_objects.body"));
+			auto* fastObjects = control<QComboBox>(dlg, Vpv::ObjectName("motion.fast_objects"));
+			auto* stormCeiling = control<QDoubleSpinBox>(dlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"));
+			require(foCard->isAncestorOf(fastObjects) && foCard->isAncestorOf(stormCeiling),
+				"T-B1: fast_objects and fast_object_storm_ceiling must live in motion.card.fast_objects.body");
+			requireChoices(fastObjects, "fast_objects", { "off", "on" });
+			require(Vpv::SameValue(effCombo(fastObjects).toStdString(), "off") &&
+				std::abs(stormCeiling->value() - 4.0) < 1e-6,
+				"T-B1: fast_objects defaults to off and fast_object_storm_ceiling defaults to 4");
+			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must be locked while fast_objects is off");
+			pickData(fastObjects, "on");
+			require(stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must unlock when fast_objects is on");
+			pickData(fastObjects, "off");
+			require(!stormCeiling->isEnabled(), "T-B1: fast_object_storm_ceiling must re-lock when fast_objects is off");
+			pickData(fastObjects, "on");
+			stormCeiling->setValue(7.0);
+			QCoreApplication::processEvents();
+
 			saveVpv(dlg);
 		}
+
+		// 7. Verify Bill untouched, vpv.cfg stores every T-B1 key cleanly, schema validates, and reopen restores all controls & unlocks.
+		require(FileText(path) == hostBefore, "T-B1: Bill's VideoProcessor.cfg must remain byte-identical after VP-V save");
 		requireVpReads(path);
+		ConfigFile saved;
+		require(saved.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "T-B1: reload saved vpv.cfg");
+		const std::string main = DefaultProfile(path);
+		for (const auto& kv : std::initializer_list<std::pair<const char*, const char*>>{
+			{ "latency_mode", "games" },
+			{ "td_games_mode", "on" },
+			{ "grain_separation", "auto" },
+			{ "grain_separation_stepdown_share", "18" },
+			{ "grain_sep_repeat_gate", "off" },
+			{ "output_depth", "10" },
+			{ "hdr10_plus", "auto" },
+			{ "temporal_detail", "shadow" },
+			{ "td_lookahead_frames", "6" },
+			{ "fast_objects", "on" },
+			{ "fast_object_storm_ceiling", "7" },
+		})
+		{
+			std::string got;
+			require(saved.TryGetString(main, kv.first, got) && Vpv::SameValue(got, kv.second),
+				(std::string("T-B1 saved value mismatch for ") + kv.first + ": got '" + got + "', expected '" + kv.second + "'").c_str());
+		}
+
 		{
 			ConfigEditorWindow reopened(path, 0, true);
 			QDialog& reopenedDlg = openVpv(reopened);
 			QCoreApplication::processEvents();
-			require(control<QSlider>(reopenedDlg, Vpv::ObjectName("repair.tier"))->value() == 1 &&
-				control<QLabel>(reopenedDlg, Vpv::ObjectName("repair.tier.name"))->text().contains(QStringLiteral("Low")),
-				"Unit 2 reload: saved Repair Low (deband_vp=auto) reopens cleanly at step 1 without bouncing");
+			require(effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("input.latency_mode"))) == QStringLiteral("games") &&
+				control<QComboBox>(reopenedDlg, Vpv::ObjectName("input.td_games_mode"))->isEnabled() &&
+				effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("input.td_games_mode"))) == QStringLiteral("on"),
+				"T-B1 reload: latency_mode=games + td_games_mode=on unlocked and restored");
+			require(effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.grain_separation"))) == QStringLiteral("auto") &&
+				control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("repair.grain_separation_stepdown_share"))->isEnabled() &&
+				std::abs(control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("repair.grain_separation_stepdown_share"))->value() - 18.0) < 1e-6 &&
+				control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.grain_sep_repeat_gate"))->isEnabled() &&
+				effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.grain_sep_repeat_gate"))) == QStringLiteral("off"),
+				"T-B1 reload: grain_separation + tuning unlocked and restored");
+			require(effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("output.output_depth"))) == QStringLiteral("10") &&
+				effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("colour.hdr10_plus"))) == QStringLiteral("auto"),
+				"T-B1 reload: output_depth=10 and hdr10_plus=auto restored");
+			require(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.td_lookahead_frames"))->isEnabled() &&
+				effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("repair.td_lookahead_frames"))) == QStringLiteral("6"),
+				"T-B1 reload: td_lookahead_frames=6 unlocked and restored");
+			require(effCombo(control<QComboBox>(reopenedDlg, Vpv::ObjectName("motion.fast_objects"))) == QStringLiteral("on") &&
+				control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"))->isEnabled() &&
+				std::abs(control<QDoubleSpinBox>(reopenedDlg, Vpv::ObjectName("motion.fast_object_storm_ceiling"))->value() - 7.0) < 1e-6,
+				"T-B1 reload: fast_objects=on + storm_ceiling=7 unlocked and restored");
 		}
 	}
 
@@ -6132,10 +6259,10 @@ namespace
 	}
 
 	// Unit 3 (Phase 2) Red-Team adversarial test 2: Clean Overview dashboard — vpv.overview.more removed, status card
-	// holds pathway/chips/fallbacks (with 1000 ms QTimer direct child), 4 clickable global tier preset buttons + reset
-	// work end-to-end with clarity summary updates, precision card holds fbo_float32 + note, launch card holds both
-	// Dynamic Drive and Calibration buttons.
-	void testCleanOverviewDashboardAndPresetButtons()
+	// Unit 3 + Blueprint 5 (T-A2): clean Overview dashboard with live Status card (pathway + fallbacks + 1000 ms QTimer),
+	// Estimated GPU Budget card (bar + summary + breakdown + legend + migration note; zero global_tier.* controls),
+	// Precision card (fbo_float32 + note updating budget live), and Launch card (Dynamic Drive + Calibration).
+	void testCleanOverviewDashboardAndGpuBudgetCard()
 	{
 		Vpv::RegisterConfigProviders();
 		QTemporaryDir dir;
@@ -6154,93 +6281,54 @@ namespace
 		require(dlg.findChild<QWidget*>(Vpv::ObjectName("overview.more")) == nullptr,
 			"Unit 3: nested vpv.overview.more sub-tabs must no longer exist");
 
-		// 2. Status card holds pathway status, global tier chips, and fallbacks (with its 1000 ms QTimer direct child).
+		// 2. Status card holds pathway status and fallbacks (with its 1000 ms QTimer direct child); global_tier.chips removed.
 		auto* statusCard = control<QWidget>(dlg, Vpv::ObjectName("overview.card.status"));
 		auto* pathwayStatus = control<QLabel>(dlg, Vpv::ObjectName("overview.status.pathway"));
-		auto* chips = control<QLabel>(dlg, Vpv::ObjectName("global_tier.chips"));
 		auto* fallbacks = control<QLabel>(dlg, Vpv::ObjectName("fallbacks"));
+		require(dlg.findChild<QWidget*>(Vpv::ObjectName("global_tier.chips")) == nullptr,
+			"Blueprint 5: vpv.global_tier.chips must be removed");
 		require(overview->isAncestorOf(statusCard) &&
 			statusCard->isAncestorOf(pathwayStatus) && !pathwayStatus->text().trimmed().isEmpty() &&
-			statusCard->isAncestorOf(chips) && !chips->text().trimmed().isEmpty() &&
 			statusCard->isAncestorOf(fallbacks),
-			"Unit 3: vpv.overview.card.status must live in Overview and hold pathway, chips, and fallbacks");
+			"Unit 3: vpv.overview.card.status must live in Overview and hold pathway and fallbacks");
 		bool has1000MsTimer = false;
 		for (QTimer* t : fallbacks->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
 			if (t->interval() == 1000) has1000MsTimer = true;
 		require(has1000MsTimer, "Unit 3: vpv.fallbacks must keep its 1000 ms QTimer as a direct child");
 
-		// 3. 4 clickable preset buttons + reset button + visible non-empty summary.
-		auto* btnClassic = control<QPushButton>(dlg, Vpv::ObjectName("global_tier.btn.classic"));
-		auto* btnLow = control<QPushButton>(dlg, Vpv::ObjectName("global_tier.btn.low"));
-		auto* btnMid = control<QPushButton>(dlg, Vpv::ObjectName("global_tier.btn.mid"));
-		auto* btnUpper = control<QPushButton>(dlg, Vpv::ObjectName("global_tier.btn.upper"));
-		auto* btnReset = control<QPushButton>(dlg, Vpv::ObjectName("global_tier.reset"));
-		auto* globalName = control<QLabel>(dlg, Vpv::ObjectName("global_tier.name"));
-		auto* globalSummary = control<QLabel>(dlg, Vpv::ObjectName("global_tier.summary"));
-		for (QPushButton* b : { btnClassic, btnLow, btnMid, btnUpper })
-			require(overview->isAncestorOf(b) && b->isCheckable(),
-				("Unit 3: global tier preset button must be checkable and on Overview: " + S(b->objectName())).c_str());
-		require(overview->isAncestorOf(btnReset), "Unit 3: vpv.global_tier.reset must live on Overview");
-		require(!globalSummary->isHidden() && !globalSummary->text().trimmed().isEmpty(),
-			"Unit 3: vpv.global_tier.summary must be visible and non-empty");
+		// 3. Zero global_tier.* controls remain; overview.card.budget holds bar, summary, breakdown, legend, migration_note.
+		for (const char* removed : { "overview.card.presets", "global_tier.btn.classic", "global_tier.btn.low",
+			"global_tier.btn.mid", "global_tier.btn.upper", "global_tier.reset", "global_tier.name", "global_tier.summary" })
+			require(dlg.findChild<QWidget*>(Vpv::ObjectName(QString::fromLatin1(removed))) == nullptr,
+				(std::string("Blueprint 5: removed global tier widget still present: ") + removed).c_str());
 
-		// Negative control: shipped default is Mixed, so none of the 4 uniform preset buttons start checked.
-		const QString initialSummary = globalSummary->text();
-		require(!btnClassic->isChecked() && !btnLow->isChecked() && !btnMid->isChecked() && !btnUpper->isChecked(),
-			"Unit 3 negative control: shipped Mixed default must leave all 4 uniform preset buttons unchecked");
+		auto* budgetCard = control<QWidget>(dlg, Vpv::ObjectName("overview.card.budget"));
+		auto* budgetBar = control<QProgressBar>(dlg, Vpv::ObjectName("overview.budget.bar"));
+		auto* budgetSummary = control<QLabel>(dlg, Vpv::ObjectName("overview.budget.summary"));
+		auto* budgetBreakdown = control<QLabel>(dlg, Vpv::ObjectName("overview.budget.breakdown"));
+		auto* migrationNote = control<QLabel>(dlg, Vpv::ObjectName("overview.migration_note"));
+		require(overview->isAncestorOf(budgetCard) && budgetCard->isAncestorOf(budgetBar) &&
+			budgetCard->isAncestorOf(budgetSummary) && budgetCard->isAncestorOf(budgetBreakdown) &&
+			budgetCard->isAncestorOf(migrationNote) &&
+			!budgetSummary->isHidden() && !budgetSummary->text().trimmed().isEmpty(),
+			"Blueprint 5: vpv.overview.card.budget must live on Overview with visible bar, summary, breakdown, and migration_note");
 
-		auto* motionTier = control<QSlider>(dlg, Vpv::ObjectName("motion.tier"));
-		auto* repairTier = control<QSlider>(dlg, Vpv::ObjectName("repair.tier"));
-		auto* scalingTier = control<QSlider>(dlg, Vpv::ObjectName("scaling.tier"));
-		auto* outputTier = control<QSlider>(dlg, Vpv::ObjectName("output.tier"));
-		auto* debandVp = control<QComboBox>(dlg, QStringLiteral("config.vprenderer.deband_vp"));
-		auto effectiveValue = [](QComboBox* combo) -> QString
-		{
-			const QString d = combo->currentData().toString().trimmed();
-			return d.isEmpty() ? combo->property("effectiveValue").toString().trimmed() : d;
-		};
-
-		// Click Upper preset button.
-		btnUpper->click();
+		// Live update via Precision card fbo_float32 toggle (-2.80 ms when off, +2.80 ms back when on).
+		const double msInitial = budgetBar->property("measuredMs").toDouble();
+		auto* fboFloat = control<QComboBox>(dlg, Vpv::ObjectName("colour.fbo_float32"));
+		fboFloat->setCurrentIndex(fboFloat->findData(QStringLiteral("off")));
 		QCoreApplication::processEvents();
-		require(globalName->text() == QStringLiteral("Upper"),
-			("Unit 3: clicking Upper must set vpv.global_tier.name to Upper, got: " + S(globalName->text())).c_str());
-		require(motionTier->value() == 3, "Unit 3: Upper preset must set Motion tier to 3");
-		require(repairTier->value() == 2,
-			("CUI-L3: Upper preset must set Repair tier to its nearest built tier Mid (2), got " +
-				std::to_string(repairTier->value())).c_str());
-		require(scalingTier->value() == 2 && outputTier->value() == 2,
-			"Unit 3: Upper preset must set Scaling and Output to their nearest built tier (Mid = 2)");
-		const QString upperSummary = globalSummary->text();
-		require(!upperSummary.trimmed().isEmpty() && upperSummary != initialSummary,
-			"Unit 3: clicking Upper must update vpv.global_tier.summary");
-		require(btnUpper->isChecked() && !btnClassic->isChecked() && !btnLow->isChecked() && !btnMid->isChecked(),
-			"Unit 3: clicking Upper must check btn.upper exclusively");
-
-		// Click Low preset button.
-		btnLow->click();
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - (msInitial - 2.80)) < 1e-6,
+			"Blueprint 5: turning fbo_float32 off must reduce Overview GPU budget bar by 2.80 ms live");
+		fboFloat->setCurrentIndex(fboFloat->findData(QStringLiteral("auto")));
 		QCoreApplication::processEvents();
-		require(motionTier->value() == 1 && repairTier->value() == 1 && scalingTier->value() == 1 && outputTier->value() == 1,
-			"Unit 3: clicking Low must move all 4 tiered units to Low (1)");
-		require(effectiveValue(debandVp).compare(QStringLiteral("auto"), Qt::CaseInsensitive) == 0,
-			("Unit 3: Low preset must set Repair deband_vp=auto, got: " + S(effectiveValue(debandVp))).c_str());
-		require(btnLow->isChecked() && !btnUpper->isChecked() && !btnClassic->isChecked() && !btnMid->isChecked(),
-			"Unit 3: clicking Low must check btn.low exclusively");
-		require(!globalSummary->text().trimmed().isEmpty() && globalSummary->text() != upperSummary,
-			"Unit 3: clicking Low must update vpv.global_tier.summary");
-
-		// Click Reset button -> shipped default mix returns (Motion: Mid, Repair: Classic, Scaling: Low, Output: Low).
-		btnReset->click();
-		QCoreApplication::processEvents();
-		require(motionTier->value() == 2 && repairTier->value() == 0 && scalingTier->value() == 1 && outputTier->value() == 1,
-			"Unit 3: clicking vpv.global_tier.reset must restore shipped default mix (Motion: Mid, Repair: Classic, Scaling: Low, Output: Low)");
-		require(!btnClassic->isChecked() && !btnLow->isChecked() && !btnMid->isChecked() && !btnUpper->isChecked(),
-			"Unit 3: after reset to shipped Mixed default, none of the 4 uniform preset buttons stay checked");
+		require(std::abs(budgetBar->property("measuredMs").toDouble() - msInitial) < 1e-6,
+			"Blueprint 5: restoring fbo_float32=auto must restore Overview GPU budget bar live");
 
 		// 4. Precision card and Launch card.
 		auto* precisionCard = control<QWidget>(dlg, Vpv::ObjectName("overview.card.precision"));
 		require(overview->isAncestorOf(precisionCard) &&
-			precisionCard->isAncestorOf(control<QWidget>(dlg, Vpv::ObjectName("colour.fbo_float32"))) &&
+			precisionCard->isAncestorOf(fboFloat) &&
 			precisionCard->isAncestorOf(control<QLabel>(dlg, Vpv::ObjectName("full_precision.note"))),
 			"Unit 3: vpv.overview.card.precision must hold vpv.colour.fbo_float32 and vpv.full_precision.note");
 
@@ -7449,6 +7537,8 @@ namespace
 		static const QSet<QString> kMergedTdV2Tokens = {
 			QStringLiteral("temporal_detail"),
 			QStringLiteral("temporal_detail_tuning"),
+			QStringLiteral("td_lookahead_frames"),
+			QStringLiteral("td_games_mode"),
 			QStringLiteral("td_limit_kappa"),
 			QStringLiteral("td_mode"),
 			QStringLiteral("td_overlay"),
@@ -7494,11 +7584,11 @@ namespace
 			for (const Vpv::Toggle& t : u.toggles)
 				require(!isUnmergedTdOrSidKey(QString::fromLatin1(t.key)),
 					(std::string("W6-4a Q-1: dead TD/SID toggle in TierTable: ") + t.key).c_str());
-			for (const Vpv::Preset& p : u.presets)
-				for (const Vpv::KeyValue& kv : p.set)
-					require(!isUnmergedTdOrSidKey(QString::fromLatin1(kv.key)),
-						(std::string("W6-4a Q-1: dead TD/SID preset key in TierTable: ") + kv.key).c_str());
 		}
+		for (const Vpv::FeatureCost& fc : table.featureCosts)
+			if (fc.key && *fc.key)
+				require(!isUnmergedTdOrSidKey(QString::fromLatin1(fc.key)),
+					(std::string("W6-4a Q-1: dead TD/SID featureCost key in TierTable: ") + fc.key).c_str());
 		for (const Vpv::Card& card : Vpv::Organisation())
 			for (const Vpv::CardItem& item : card.items)
 				if (item.kind != Vpv::ItemKind::Note && item.id)
@@ -8332,9 +8422,9 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	int failures = 0;
 	failures += run("VP-V: tier table covers every slot", testTableCoversEverySlot);
     failures += run("de-judder box presets and mask", testDejudderBoxPresetsAndMask);
-	failures += run("VP-V: tier matching and global tier", testTierMatchingAndGlobal);
+	failures += run("VP-V: Admission CostMark and static GPU budget model (T-A2)", testCostMarksAndGpuBudgetModel);
 	failures += run("VP-V: delay budget recommended and constant", testDelayBudget);
-	failures += run("VP-V: global tier saves keys and reads back", testPageGlobalTierSavesKeys);
+	failures += run("VP-V: promoted Main controls save keys and read back (T-A2)", testPromotedMainControlsSaveAndReadBack);
 	failures += run("VP-V: managed controls and Original pathway", testManagedControlsAndOriginalPathway);
 	failures += run("VP-V: unbuilt slots and toggles", testUnbuiltSlotsAndToggles);
 	failures += run("VP-V: expert pipeline keys validated and stored", testExpertPipelineKeys);
@@ -8347,8 +8437,8 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: every setting says where its value comes from (Set by)", testSetByOnThePage);
 	failures += run("VP-V: source_geometry_detect shows Set by the Original pathway", testSourceGeometryDetectRowShowsSetByOriginal);
 	failures += run("VP-V: Dynamic Drive main page contents and greyed reasons", testDynamicDriveMainPage);
-	failures += run("VP-V: four tier steps, Upper shown as planned", testFourTierSteps);
-	failures += run("VP-V: a drag from Custom onto the planned step writes nothing", testPlannedDragFromCustomWritesNothing);
+	failures += run("VP-V: zero tier sliders and Original pathway greyed reasons (T-A2)", testZeroTierSlidersAndOriginalGreyedReasons);
+	failures += run("VP-V: Overview GPU budget bar live updates, migration note, and CostMarks (T-A2)", testOverviewGpuBudgetBarLiveUpdatesAndCostMarks);
 	failures += run("VP-V: retirement Approve and Keep are recorded without hiding", testRetirementDecisions);
 	failures += run("VP-V: Camera model group writes the keys VP reads", testCameraModelControlsReachVp);
 	failures += run("VP-V: both-pathway cards leave Bill's pages", testBothPathwayCardsLeaveBillsPages);
@@ -8384,10 +8474,10 @@ int RunVpvConfigTests(const std::function<int(const char*, const std::function<v
 	failures += run("VP-V: legacy queue and refresh-key migrations preserve UTF-8 and backup", testLegacyQueueMigrationPreservesUtf8);
 	failures += run("VP-V: managed upstream controls stay disabled across profile switch without derivedSetting (GEM-040)", testManagedWidgetsStayDisabledAcrossProfileSwitch);
 	failures += run("VP-V: Unit 2 CAM16 appearance validated widgets and their enable/disable", testCam16AppearanceWidgetsAndMutualExclusion);
-	failures += run("VP-V: Unit 2 Repair Low no-bounce and all tiers clarity summaries", testRepairTierNoBounceAndAllTiersClaritySummary);
+	failures += run("VP-V: Wave B T-B1 controls, locks, defaults, round-trip, and Bill display_bit_depth greying", testWaveBTB1ControlsLocksDefaultsAndBillsDisplayBitDepth);
 	failures += run("VP-V: Unit 2 Phase 1 placements, allRaw hidden, and Dynamic Drive stub removal", testPhase1PlacementsAndAllRawHidden);
 	failures += run("VP-V: Unit 3 Developer tab hidden by default, toggleable, and camera debug separation", testDeveloperTabHiddenByDefaultAndToggleable);
-	failures += run("VP-V: Unit 3 clean Overview dashboard, preset buttons, precision and launch cards", testCleanOverviewDashboardAndPresetButtons);
+	failures += run("VP-V: Unit 3 + T-A2 clean Overview dashboard, GPU budget card, precision and launch cards", testCleanOverviewDashboardAndGpuBudgetCard);
 	failures += run("VP-V: Unit 3 System tab 5 consolidated cards, Original unlocked, and 1040x700 fit", testSystemTabFiveCardsAndOriginalUnlocked);
 	failures += run("VP-V: CUI minimum viewport 760x540 fit across all visible tabs and sub-tabs", testVpvMinimumViewport760x540FitAllTabs);
 	failures += run("VP-V: CUI-M2 AddNumberRow and source_geometry_detect override reset to inherited/default", testNumberRowAndSourceGeometryOverrideReset);

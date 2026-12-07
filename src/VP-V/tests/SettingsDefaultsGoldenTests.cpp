@@ -17,8 +17,9 @@
 // VP_TEST_REGOLDEN=1 and commit the golden with the change that caused it.
 //
 // Cases: empty config; the repository sample VideoProcessor.cfg; [vpv] pipeline_original_pathway: on;
-// each global tier (Classic, Low, Mid, Upper: every tiered unit's preset keys written). No input-profile
-// mode is selectable for an unknown source (the loader takes the first profile), so none is added.
+// tier-free feature-cost operating points (all-costed-off, all-measured-on) derived from Vpv::TierTable()
+// featureCosts + defaults. No input-profile mode is selectable for an unknown source (the loader takes
+// the first profile), so none is added.
 
 #include "SettingsTestSupport.h"
 
@@ -65,17 +66,52 @@ namespace SettingsDefaultsGoldenTest
 				out << "fp[" << std::setw(3) << std::setfill('0') << i << "]=" << e.fingerprint[i] << "\n";
 		}
 
-		// Writes the preset keys of every tiered unit at global tier g; [vpv] keys go to [vpv].
-		std::string TierConfig(int g, const std::set<std::string>& vpvKeys)
+		std::string FirstOffToken(const char* offValues)
+		{
+			const std::string s = offValues ? offValues : "off";
+			const size_t comma = s.find(',');
+			return Vpv::Trim(comma == std::string::npos ? s : s.substr(0, comma));
+		}
+
+		// Writes every costed feature in table.featureCosts to its off value; [vpv] keys go to [vpv].
+		std::string AllCostedOffConfig(const std::set<std::string>& vpvKeys)
 		{
 			std::string profile, vpv;
 			const Vpv::Table& table = Vpv::TierTable();
-			for (const Vpv::Unit& unit : table.units)
+			for (const Vpv::FeatureCost& fc : table.featureCosts)
 			{
-				const int p = Vpv::GlobalToUnit(table, unit, g);
-				if (p < 0) continue;
-				for (const Vpv::KeyValue& kv : unit.presets[static_cast<size_t>(p)].set)
-					(vpvKeys.count(kv.key) ? vpv : profile) += std::string(kv.key) + ": " + kv.value + "\n";
+				if (!fc.key || !*fc.key) continue;
+				const std::string val = FirstOffToken(fc.offValues);
+				(vpvKeys.count(fc.key) ? vpv : profile) += std::string(fc.key) + ": " + val + "\n";
+			}
+			return Base() + profile + (vpv.empty() ? std::string() : "[vpv]\n" + vpv);
+		}
+
+		std::string ActiveMeasuredValue(const Vpv::Table& table, const Vpv::FeatureCost& fc)
+		{
+			const std::string key = fc.key ? fc.key : "";
+			if (key == "dejudder_strength") return "0.4";
+			if (key == "texture_restore") return "statistical";
+			if (key == "source_resolution") return "auto";
+			if (key == "temporal_dither") return "sigma_delta";
+			for (const Vpv::Unit& u : table.units)
+				for (const Vpv::Toggle& t : u.toggles)
+					if (key == t.key)
+						for (const char* v : t.values)
+							if (v && !Vpv::SameValue(v, FirstOffToken(fc.offValues))) return v;
+			return "on";
+		}
+
+		// Writes every measured costed feature in table.featureCosts to an active value; [vpv] keys go to [vpv].
+		std::string AllMeasuredOnConfig(const std::set<std::string>& vpvKeys)
+		{
+			std::string profile, vpv;
+			const Vpv::Table& table = Vpv::TierTable();
+			for (const Vpv::FeatureCost& fc : table.featureCosts)
+			{
+				if (!fc.key || !*fc.key || !fc.measured) continue;
+				const std::string val = ActiveMeasuredValue(table, fc);
+				(vpvKeys.count(fc.key) ? vpv : profile) += std::string(fc.key) + ": " + val + "\n";
 			}
 			return Base() + profile + (vpv.empty() ? std::string() : "[vpv]\n" + vpv);
 		}
@@ -92,12 +128,22 @@ namespace SettingsDefaultsGoldenTest
 			AppendCase(out, renderer, "empty", Base());
 			AppendCase(out, renderer, "sample-VideoProcessor.cfg", ReadFile(RepoRoot() + "VideoProcessor.cfg"));
 			AppendCase(out, renderer, "original-pathway-on", Base() + "[vpv]\npipeline_original_pathway: on\n");
-			const Vpv::Table& table = Vpv::TierTable();
-			for (size_t g = 0; g < table.tiers.size(); ++g)
-				AppendCase(out, renderer, std::string("tier-") + table.tiers[g], TierConfig(static_cast<int>(g), vpvKeys));
+			AppendCase(out, renderer, "all-costed-off", AllCostedOffConfig(vpvKeys));
+			AppendCase(out, renderer, "all-measured-on", AllMeasuredOnConfig(vpvKeys));
 
+			const Vpv::Table& table = Vpv::TierTable();
 			out << "### tier defaults\n";
 			for (const Vpv::KeyValue& kv : table.defaults) out << kv.key << "=" << kv.value << "\n";
+			out << "### feature costs\n";
+			for (const Vpv::FeatureCost& fc : table.featureCosts)
+			{
+				out << fc.key << "=";
+				if (fc.measured)
+					out << std::fixed << std::setprecision(2) << fc.costMs << "ms (" << Vpv::CostMarkFor(&fc) << ")";
+				else
+					out << "untimed ()";
+				out << " off=" << (fc.offValues ? fc.offValues : "off") << "\n";
+			}
 			out << "### original pathway overrides\n";
 			for (const OriginalPathway::Override& o : OriginalPathway::Overrides())
 				out << o.key << "=" << o.value << " (" << o.slot << ")\n";
