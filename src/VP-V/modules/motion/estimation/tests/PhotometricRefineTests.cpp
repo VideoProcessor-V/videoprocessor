@@ -634,6 +634,7 @@ namespace VideoProcessorTest
 
 			RefineOptions optStrat;
 			optStrat.targetPixels = 20000;
+			optStrat.quadrantMinShare = 0.05;
 			PhotometricRefiner refStrat(optStrat);
 			const RefineResult rStrat = refStrat.Refine(start, view, pic, InlierMask());
 
@@ -690,6 +691,8 @@ namespace VideoProcessorTest
 
 			RefineOptions opt;
 			opt.targetPixels = 20000;
+			opt.quadrantMinShare = 0.05;
+			opt.tukeyBiweight = true;
 			PhotometricRefiner refTukey(opt);
 			const RefineResult rTukey = refTukey.Refine(start, view, pic, InlierMask());
 			const double errTukey = std::hypot(rTukey.model.h[2], rTukey.model.h[5]);
@@ -710,7 +713,10 @@ namespace VideoProcessorTest
 			const std::vector<Layer> cLB(1, Shifted(cleanWaves, 10.0, 0.0));
 			const std::vector<uint8_t> cA = To8(RenderD(cw, ch, cs, cLA, 1.0, 0.0, 1, 1.0));
 			const std::vector<uint8_t> cB = To8(RenderD(cw, ch, cs, cLB, 1.0, 0.0, 2, 1.0));
-			PhotometricRefiner refClean;
+			RefineOptions optClean;
+			optClean.quadrantMinShare = 0.05;
+			optClean.tukeyBiweight = true;
+			PhotometricRefiner refClean(optClean);
 			const RefineResult rClean = refClean.Refine(Translation(10.6, 0.0), View8(cA, cB, cw, ch, cs), Pic(cW, cH), InlierMask());
 			const double cleanErr = std::hypot(rClean.model.h[2] - 10.0, rClean.model.h[5]);
 

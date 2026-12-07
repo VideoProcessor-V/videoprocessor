@@ -887,14 +887,14 @@ public:
 
 				const uint64_t estVram = TdV2GpuEngine::EstimatedPersistentVramBytes(
 					W, H, cellPx, TdV2::Gpu::Detail::BandStoragePreset(cfgK2),
-					false, true, false,
+					false, false, true,
 					cfgK2.enableTwoFrameSameRoleStatsPool, cfgK2.enableAnchoredCarry, cfgK2.chromaReuseLumaWeights,
 					cfgK2.enableRegionTailoring || cfgK2.enableRegionDeband, cfgK2.enableBandRingCache,
 					ShouldUseNorm16Bands(cfgK2), true, cfgK2.enableAsymmetricBlindC);
 				const uint64_t actVram = gpuK2.AllocatedPersistentLumaVramBytes();
+				gpuK2.Release(ctx.gpu);
 				Assert::IsTrue(estVram >= actVram, WMsg("HIGH-1 Luma VRAM estimate (%llu) < actual (%llu)",
 					static_cast<unsigned long long>(estVram), static_cast<unsigned long long>(actVram)).c_str());
-				gpuK2.Release(ctx.gpu);
 			}
 		}
 

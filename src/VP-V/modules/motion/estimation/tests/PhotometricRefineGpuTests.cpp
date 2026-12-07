@@ -1111,5 +1111,200 @@ namespace VideoProcessorTest
 				runCall(vBase, basePic, MaskOf(blk), false); Assert::AreEqual(++expected, gpu.TabUploadsForTest());
 			}
 		}
+
+		// Camera M3 GPU parity: Mechanism 3C spatial stratification (quadrantMinShare > 0) AND Mechanism 3.1-C
+		// redescending Tukey biweight (tukeyBiweight = true, kTukey = 4.685 on iter >= 1) must match the CPU
+		// reference within <= 1e-9 across model h[], gain, offset, residualBefore/After, robustSigma, candidates,
+		// pixels, and iterations — with same-input negative controls proving both 3C and Tukey genuinely engage.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuStratifiedAndTukeyParityMatchesCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuStratifiedAndTukeyParityMatchesCpu)
+		{
+			Rig& g = RequireRig();
+			std::string why;
+
+			auto checkStrictParity = [&](const char* tag, const Params& start, const LumaPairView& view, const Rect& pic,
+				const InlierMask& mask, const RefineOptions& opt) -> RefineResult
+			{
+				const RefineResult rc = PhotometricRefine(start, view, pic, mask, opt);
+				PhotometricRefinerGpu gpu(opt);
+				Assert::IsTrue(gpu.Init(g.device.Get(), &why), L"GPU refiner init failed");
+				RefineGpuLuma gl;
+				g.input.Set(view);
+				Assert::IsTrue(g.input.Prepare(g.context.Get(), &gl, &why), L"GPU input prepare failed");
+				const RefineResult r1 = gpu.Refine(g.context.Get(), start, gl, pic, mask);
+				const RefineResult r2 = gpu.Refine(g.context.Get(), start, gl, pic, mask);
+				Assert::IsTrue(SameBytes(r1, r2), L"GPU repeat not byte-equal");
+
+				const double s = view.sourcePxPerPixel > 0 ? view.sourcePxPerPixel : 1.0;
+				const double diag = std::sqrt(static_cast<double>(pic.Width()) * pic.Width() + static_cast<double>(pic.Height()) * pic.Height());
+				const double dCorner = MaxCornerDifference(r1.model, rc.model, pic) * diag / s;
+				double dH = 0.0;
+				for (int q = 0; q < 9; ++q)
+					dH = (std::max)(dH, std::fabs(r1.model.h[q] - rc.model.h[q]));
+				const double dGain = std::fabs(r1.gain - rc.gain);
+				const double dOffset = std::fabs(r1.offset - rc.offset);
+				const double dBefore = std::fabs(r1.residualBefore - rc.residualBefore);
+				const double dAfter = std::fabs(r1.residualAfter - rc.residualAfter);
+				const double dSigma = std::fabs(r1.robustSigma - rc.robustSigma);
+
+				char msg[512];
+				std::snprintf(msg, sizeof(msg),
+					"M3 parity %s [%s]: status %s/%s, cand %u/%u, px %u/%u, it %d/%d, dH=%.3g, dCorner=%.3g px, dGain=%.3g, dOff=%.3g, dCost=%.3g/%.3g, dSigma=%.3g\n",
+					tag, g.adapter.c_str(), RefineStatusText(rc.status), RefineStatusText(r1.status),
+					rc.candidates, r1.candidates, rc.pixels, r1.pixels, rc.iterations, r1.iterations,
+					dH, dCorner, dGain, dOffset, dBefore, dAfter, dSigma);
+				GLog(msg);
+
+				Assert::IsTrue(r1.status == rc.status, L"GPU status differs from CPU");
+				Assert::AreEqual(rc.candidates, r1.candidates, L"GPU candidates differ from CPU");
+				Assert::AreEqual(rc.pixels, r1.pixels, L"GPU pixels differ from CPU");
+				Assert::AreEqual(rc.iterations, r1.iterations, L"GPU iterations differ from CPU");
+				Assert::IsTrue(r1.maskUsed == rc.maskUsed, L"GPU maskUsed differs from CPU");
+				Assert::IsTrue(r1.model.type == rc.model.type, L"GPU model type differs from CPU");
+				Assert::IsTrue(dH <= 1e-9, L"GPU model h[] differs from CPU by > 1e-9");
+				Assert::IsTrue(dCorner <= 1e-9, L"GPU corner displacement differs from CPU by > 1e-9 engine px");
+				Assert::IsTrue(dGain <= 1e-9, L"GPU gain differs from CPU by > 1e-9");
+				Assert::IsTrue(dOffset <= 1e-9, L"GPU offset differs from CPU by > 1e-9");
+				Assert::IsTrue(dBefore <= 1e-9 && dAfter <= 1e-9, L"GPU cost differs from CPU by > 1e-9");
+				Assert::IsTrue(dSigma <= 1e-9, L"GPU robustSigma differs from CPU by > 1e-9");
+				return r1;
+			};
+
+			// 1. Realistic 2-layer scene (panning background + high-contrast lower-band/corner moving crowd) with 2x2 ablation:
+			//    default Huber vs 3C-only vs Tukey-only vs 3C+Tukey, proving <= 1e-9 CPU==GPU parity AND non-vacuous negative control.
+			{
+				const int frameW = 1920, frameH = 1080;
+				const double s = 2.0;
+				const int w = static_cast<int>(frameW / s), h = static_cast<int>(frameH / s);
+				const Rect pic = Pic(frameW, frameH);
+				const double diag = std::sqrt(static_cast<double>(pic.Width()) * pic.Width() + static_cast<double>(pic.Height()) * pic.Height());
+				const double tx = 2.0, ty = -0.5;
+				const double crowdRelX = 1.6;
+				const double splitY = 0.60 * frameH;
+
+				const std::vector<Wave> bgWaves = MakeWaves(801, s, 50.0);
+				const std::vector<Wave> crowdMid = MakeWaves(801, s, 30.0);
+				const std::vector<Wave> crowdHi = MakeWaves(801, s, 115.0);
+
+				std::vector<Layer> lA(3), lB(3);
+				lA[0] = Shifted(bgWaves, 0.0, 0.0);
+				lA[1] = Shifted(crowdMid, 0.0, 0.0);
+				lA[1].clip = true; lA[1].l = 0; lA[1].r = frameW; lA[1].t = splitY; lA[1].b = frameH;
+				lA[2] = Shifted(crowdHi, 0.0, 0.0);
+				lA[2].clip = true; lA[2].l = 0.667 * frameW; lA[2].r = frameW; lA[2].t = splitY; lA[2].b = frameH;
+
+				lB[0] = Shifted(bgWaves, tx, ty);
+				lB[1] = Shifted(crowdMid, tx + crowdRelX, ty);
+				lB[1].clip = true; lB[1].l = 0; lB[1].r = frameW; lB[1].t = splitY; lB[1].b = frameH;
+				lB[2] = Shifted(crowdHi, tx + crowdRelX, ty);
+				lB[2].clip = true; lB[2].l = 0.667 * frameW; lB[2].r = frameW; lB[2].t = splitY; lB[2].b = frameH;
+
+				const std::vector<uint8_t> A = To8(RenderD(w, h, s, lA, 1.0, 0.0, 910, 0.5));
+				const std::vector<uint8_t> B = To8(RenderD(w, h, s, lB, 1.0, 0.0, 911, 0.5));
+				const LumaPairView view = View8(A, B, w, h, s);
+				const Params start = Translation(tx - 0.25, ty + 0.15);
+
+				RefineOptions optBase;
+				optBase.targetPixels = 20000;
+				optBase.quadrantMinShare = 0.0;
+				optBase.tukeyBiweight = false;
+
+				RefineOptions opt3C = optBase;
+				opt3C.quadrantMinShare = 0.05;
+
+				RefineOptions optTukey = optBase;
+				optTukey.tukeyBiweight = true;
+
+				RefineOptions optBoth = optBase;
+				optBoth.quadrantMinShare = 0.05;
+				optBoth.tukeyBiweight = true;
+
+				const RefineResult rBase = checkStrictParity("2-layer default huber", start, view, pic, InlierMask(), optBase);
+				const RefineResult r3C = checkStrictParity("2-layer 3C only", start, view, pic, InlierMask(), opt3C);
+				const RefineResult rTukey = checkStrictParity("2-layer Tukey only", start, view, pic, InlierMask(), optTukey);
+				const RefineResult rBoth = checkStrictParity("2-layer 3C+Tukey", start, view, pic, InlierMask(), optBoth);
+				(void)rTukey;
+
+				const double errBase = std::hypot(rBase.model.h[2] - tx, rBase.model.h[5] - ty);
+				const double err3C = std::hypot(r3C.model.h[2] - tx, r3C.model.h[5] - ty);
+				const double errBoth = std::hypot(rBoth.model.h[2] - tx, rBoth.model.h[5] - ty);
+				const double diff3CvsBase = MaxCornerDifference(r3C.model, rBase.model, pic) * diag;
+				const double diffBothVs3C = MaxCornerDifference(rBoth.model, r3C.model, pic) * diag;
+				const double diffBothVsBase = MaxCornerDifference(rBoth.model, rBase.model, pic) * diag;
+
+				Assert::IsTrue(rBoth.status == RefineStatus::Refined, L"3C+Tukey must refine cleanly on 2-layer scene");
+				Assert::IsTrue(diff3CvsBase > 0.1, L"negative control: 3C spatial stratification must materially change model vs unstratified Huber");
+				Assert::IsTrue(diffBothVs3C > 0.02, L"negative control: Tukey iter>=1 must materially change model vs 3C Huber");
+				Assert::IsTrue(diffBothVsBase > 0.1, L"negative control: 3C+Tukey must materially differ from default Huber");
+				Assert::IsTrue(errBoth < err3C && err3C < errBase, L"3C+Tukey must strictly reduce crowd-pull error vs 3C-only and default Huber");
+			}
+
+			// 2. Masked Similarity (4-param geometry + fade) with empty/partial cells exercising Phase B leftover fill.
+			{
+				const int frameW = 960, frameH = 540, w = 480, h = 270;
+				const double s = 2.0;
+				const Rect pic = Pic(frameW, frameH);
+				Params truth;
+				truth.type = ModelType::Similarity;
+				const double zc = 1.0015 * std::cos(0.0008), zs = 1.0015 * std::sin(0.0008);
+				truth.h[0] = zc; truth.h[1] = -zs; truth.h[2] = 2.2;
+				truth.h[3] = zs; truth.h[4] = zc; truth.h[5] = -0.8;
+				bool invOk = false;
+				const Params inv = Invert(truth, &invOk);
+				Assert::IsTrue(invOk);
+				const std::vector<Wave> waves = MakeWaves(921, s, 90.0);
+				const double C[2] = { pic.CentreX(), pic.CentreY() };
+				Layer lb;
+				lb.waves = &waves;
+				lb.m[0] = inv.h[0]; lb.m[1] = inv.h[1]; lb.m[2] = inv.h[3]; lb.m[3] = inv.h[4];
+				lb.c[0] = inv.h[2] + C[0] - (inv.h[0] * C[0] + inv.h[1] * C[1]);
+				lb.c[1] = inv.h[5] + C[1] - (inv.h[3] * C[0] + inv.h[4] * C[1]);
+				const std::vector<uint8_t> A = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, 0.0, 0.0)), 1.0, 0.0, 922, 0.8));
+				const std::vector<uint8_t> B = To8(RenderD(w, h, s, std::vector<Layer>(1, lb), 0.92, 6.0, 923, 0.8));
+
+				BlockData blk;
+				blk.blockSize = 32;
+				blk.gridW = (frameW + 31) / 32;
+				blk.gridH = (frameH + 31) / 32;
+				blk.label.assign(static_cast<size_t>(blk.gridW) * blk.gridH, static_cast<uint8_t>(Label::Camera));
+				blk.excluded.assign(blk.label.size(), 0);
+				// Exclude top 3 block rows and mark a mid-left mover patch so several stratification cells are empty / under-quota.
+				for (int by = 0; by < 3; ++by)
+					for (int bx = 0; bx < blk.gridW; ++bx)
+						blk.excluded[static_cast<size_t>(by) * blk.gridW + bx] = 1;
+				for (int by = 6; by < 12; ++by)
+					for (int bx = 2; bx < 11; ++bx)
+						blk.label[static_cast<size_t>(by) * blk.gridW + bx] = static_cast<uint8_t>(Label::Object);
+
+				Params start = truth;
+				start.h[2] += 0.6;
+				start.h[5] -= 0.35;
+				RefineOptions opt;
+				opt.targetPixels = 10000;
+				opt.quadrantMinShare = 0.05;
+				opt.tukeyBiweight = true;
+				const RefineResult rSim = checkStrictParity("masked similarity 3C+Tukey", start, View8(A, B, w, h, s), pic, MaskOf(blk), opt);
+				Assert::IsTrue(rSim.status == RefineStatus::Refined && rSim.maskUsed, L"masked similarity 3C+Tukey must refine");
+			}
+
+			// 3. Heavy-grain noise-gated binomial filter path (CSGate -> S_FILT == 1) with 3C + Tukey enabled.
+			{
+				const int frameW = 960, frameH = 540, w = 480, h = 270;
+				const double s = 2.0, tx = 2.25, ty = 0.75;
+				const std::vector<Wave> waves = MakeWaves(931, s, 90.0);
+				const std::vector<uint8_t> A = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, 0.0, 0.0)), 1.0, 0.0, 932, 8.0));
+				const std::vector<uint8_t> B = To8(RenderD(w, h, s, std::vector<Layer>(1, Shifted(waves, tx, ty)), 1.0, 0.0, 933, 8.0));
+				RefineOptions opt;
+				opt.targetPixels = 10000;
+				opt.quadrantMinShare = 0.05;
+				opt.tukeyBiweight = true;
+				const RefineResult rGrain = checkStrictParity("heavy-grain filtered 3C+Tukey",
+					Translation(tx + 0.5, ty - 0.35), View8(A, B, w, h, s), Pic(frameW, frameH), InlierMask(), opt);
+				Assert::IsTrue(rGrain.robustSigma > (0.5 * std::sqrt(2.0)) * opt.minGradientCodes,
+					L"heavy-grain case must exercise the CSGate binomial pre-filter path");
+			}
+		}
 	};
 }
