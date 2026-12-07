@@ -1495,9 +1495,11 @@ namespace
 		require(parsed.Load(vpv.toStdString(), ConfigFile::ReadPolicy::Fresh), "the saved vpv.cfg does not load");
 		std::string holdVal, nearVal;
 		require((parsed.TryGetString("vprenderer", "subtitle_hold_ms", holdVal) ||
-				parsed.TryGetString("vprenderer.Default", "subtitle_hold_ms", holdVal)) && holdVal == "400" &&
+				parsed.TryGetString("vprenderer.Default", "subtitle_hold_ms", holdVal) ||
+				parsed.TryGetString("vprenderer.profile_1", "subtitle_hold_ms", holdVal)) && holdVal == "400" &&
 			(parsed.TryGetString("vprenderer", "subtitle_near_bar_px", nearVal) ||
-				parsed.TryGetString("vprenderer.Default", "subtitle_near_bar_px", nearVal)) && nearVal == "35",
+				parsed.TryGetString("vprenderer.Default", "subtitle_near_bar_px", nearVal) ||
+				parsed.TryGetString("vprenderer.profile_1", "subtitle_near_bar_px", nearVal)) && nearVal == "35",
 			"saved subtitle detection fields did not reload cleanly from vpv.cfg");
 	}
 
@@ -2205,7 +2207,7 @@ namespace
 		{
 			QTemporaryDir dir;
 			const QString path = writeSplit(dir, QByteArray("[vpv]\npipeline_original_pathway: ") + pathwayValue +
-				"\n[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\n[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\n[queue]\ntarget_latency_ms: 250\n");
+				"\n[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\ndeband_vp: on\n[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\ndeband_vp: on\n[queue]\ntarget_latency_ms: 250\n");
 			ConfigEditorWindow window(path, 0, true);
 			QDialog& dlg = openVpv(window);
 			const bool original = std::string(pathwayValue) == "on";

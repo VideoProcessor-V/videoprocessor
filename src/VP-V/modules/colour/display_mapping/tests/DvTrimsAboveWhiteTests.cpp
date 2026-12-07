@@ -400,13 +400,16 @@ namespace Tests
 				double px[3];
 				MakePixel(s, 0.5 * DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::PqFromNits(s.peakNits)), 0.3,
 					ChromaDirections(s)[0], px);
-				// In SMPTE ST 2084 NitsFromPq, e = pq^(1/m2) with m2 = 78.84375 has de/dpq ~ 1/m2, so advancing e (and linear nits)
-				// by 1 ULP takes up to ~ceil(m2) = 79 IEEE-754 double ULPs in PQ (still < 1.5e-14 in PQ).
-				constexpr int kMaxPqUlpSteps = 128;
+				// In SMPTE ST 2084 NitsFromPq -> PqFromNits round-trip, advance pq by IEEE-754 double ULPs until both
+				// linear nits AND round-tripped PQ change (handles sub-ULP rounding across m2 = 78.84375).
+				constexpr int kMaxPqUlpSteps = 512;
 				double bumped0 = std::nextafter(px[0], 2.0);
 				int ulpSteps = 1;
 				const double baseNits0 = DolbyVisionTrims::ToNits(px[0], s);
-				while (ulpSteps < kMaxPqUlpSteps && DolbyVisionTrims::ToNits(bumped0, s) == baseNits0)
+				const double baseRt0 = DolbyVisionTrims::FromNits(baseNits0, s);
+				while (ulpSteps < kMaxPqUlpSteps
+					&& (DolbyVisionTrims::ToNits(bumped0, s) == baseNits0
+						|| DolbyVisionTrims::FromNits(DolbyVisionTrims::ToNits(bumped0, s), s) == baseRt0))
 				{
 					bumped0 = std::nextafter(bumped0, 2.0);
 					++ulpSteps;

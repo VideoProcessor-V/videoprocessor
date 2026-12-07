@@ -886,7 +886,7 @@ namespace
 			QString list;
 			for (const char* group : { "A", "B", "C", "D" })
 				list += control<QLabel>(window, Vpv::ObjectName(QStringLiteral("retirement.group.") + QString::fromLatin1(group) + QStringLiteral(".list")))->text();
-			// CC-GEM P2 + Unit 3 (Phase 2) + LOW-4: capture_display_fixes sits on Capture fixes (under test) inside Developer,
+			// CC-GEM P2 + Unit 3 (Phase 2) + LOW-4: capture_display_fixes sits on Capture fixes (inactive) inside Developer,
 			// and magewell_recover_faults sits on System > Capture & Signal Bridges; group A's list names that exact card.
 			const QString groupAList = control<QLabel>(window, Vpv::ObjectName("retirement.group.A.list"))->text();
 			require(groupAList.contains(QStringLiteral("VP-V &gt; System &gt; Capture &amp; Signal Bridges")),
@@ -894,7 +894,7 @@ namespace
 					S(groupAList)).c_str());
 			require(list.contains(QStringLiteral("VP-V &gt; Developer &gt; Proposed retirement")) &&
 				list.contains(QStringLiteral("VP-V &gt; Developer")) &&
-				list.contains(QStringLiteral("Capture fixes (under test)")) &&
+				list.contains(QStringLiteral("Capture fixes (inactive)")) &&
 				list.contains(QStringLiteral("VP-V &gt; System")) &&
 				list.contains(QStringLiteral("Queue page")),
 				"the Proposed retirement tab lists the candidates with their pages");
@@ -1000,10 +1000,13 @@ namespace
 			require(w && retirement->isAncestorOf(w), (std::string("a retirement candidate on the retirement tab: ") + r.key).c_str());
 		}
 		// One live control per key (P-CONFIG H3): low_bitrate_handling lives solely as vpv.repair.low_bitrate_handling (no staged duplicate).
+		// Blueprint 5: feature-locked while deband_vp is off; unlocks below once deband_vp is switched on.
 		require(dlg.findChild<QWidget*>(QStringLiteral("config.vprenderer.low_bitrate_handling")) == nullptr,
 			"H3: no duplicate config.vprenderer.low_bitrate_handling widget exists");
-		require(control<QWidget>(dlg, Vpv::ObjectName("repair.low_bitrate_handling"))->isEnabled(),
-			"H3: single low_bitrate_handling control is enabled on the VP-V pathway");
+		auto* lowBitrateCtrl = control<QWidget>(dlg, Vpv::ObjectName("repair.low_bitrate_handling"));
+		require(!lowBitrateCtrl->isEnabled() &&
+			lowBitrateCtrl->toolTip().contains(QStringLiteral("Used only when VP's debander is on.")),
+			"H3 + Blueprint 5: single low_bitrate_handling control is feature-locked while deband_vp is off");
 		// The picker follows the Rendering list, and the moved rows edit the picked profile.
 		auto* list = control<QListWidget>(dlg, QStringLiteral("config.vprenderer.profiles"));
 		auto* picker = control<QComboBox>(dlg, Vpv::ObjectName("profile"));
@@ -1027,6 +1030,8 @@ namespace
 		QCoreApplication::processEvents();
 		require(debandCtrl->currentData().toString() == QStringLiteral("on"),
 			"the promoted deband_vp control reflects its direct edit");
+		require(lowBitrateCtrl->isEnabled(),
+			"H3: single low_bitrate_handling control unlocks and is enabled on VP-V once deband_vp is on");
 		require(std::abs(budgetBar->property("measuredMs").toDouble() - (msBefore + 0.80)) < 1e-6,
 			"editing deband_vp updates the Overview GPU budget bar live by +0.80 ms");
 		// Stage C isolation: Bill's untouched pages receive zero injected VP-V input-policy notes.
@@ -1035,7 +1040,8 @@ namespace
 				(std::string("Stage C isolation: VP-V must not inject note onto Bill's pages: ") + note).c_str());
 		control<QComboBox>(dlg, Vpv::ObjectName("pathway"))->setCurrentIndex(1);
 		QCoreApplication::processEvents();
-		require(!debandCtrl->isEnabled(), "deband_vp is disabled in the Original pathway (single control on VP-V dialog)");
+		require(!debandCtrl->isEnabled() && !lowBitrateCtrl->isEnabled(),
+			"deband_vp and low_bitrate_handling are disabled in the Original pathway (single controls on VP-V dialog)");
 		// Bill's own controls of these keys are never on the VP-V page. v1.4.02: Bill retired `quality` (no
 		// control) and moved debanding, dithering and dither depth to his Scaling page. Two of his keys also
 		// have a VP-V control of their own on the VP-V page under another object name (P8 step 2: `.vpv`, e.g.
@@ -4563,10 +4569,11 @@ namespace
 				std::to_string(visibleRenderersBefore) + ", after=" + std::to_string(visibleRenderersAfter) + ")").c_str());
 		const std::uint64_t deferredDelta = deferredAfter - deferredBefore;
 
-		// 1. In-test negative control: unfiltered Bill combos genuinely incur > 100 QComboBoxListView MetaCalls
-		//    (after H3 moved VP-V combos off Bill's window, ~148 Bill combos remain on Bill's window).
-		require(billComboMetaCalls > 100,
-			("Item 5 negative control failed: expected > 100 Bill QComboBoxListView MetaCalls during shell rebuild, got " +
+		// 1. In-test negative control: unfiltered Bill combos genuinely incur >= 50 QComboBoxListView MetaCalls
+		//    (after H3 moved VP-V combos off Bill's window and DetachStagedDuplicate stopped leaking orphan VP-V
+		//    MetaCalls into Bill's count, ~56 genuine Bill-window combo MetaCalls remain).
+		require(billComboMetaCalls >= 50,
+			("Item 5 negative control failed: expected >= 50 Bill QComboBoxListView MetaCalls during shell rebuild, got " +
 				std::to_string(billComboMetaCalls) + " (vpv=" + std::to_string(vpvComboMetaCalls) + ")").c_str());
 
 		// 2. Aligned MetaCall interception + Rule 4 observability + latency bound:
@@ -5500,8 +5507,8 @@ namespace
 		Vpv::RegisterConfigProviders();
 		QTemporaryDir dir;
 		const QString path = WriteFixture(dir,
-			"[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\n"
-			"[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\n"
+			"[vprenderer]\nsdr_target_nits: 100\nadaptive_upscale: on\ndeband_vp: on\n"
+			"[vprenderer.Cinema]\nquality: high\nadaptive_upscale: on\ndeband_vp: on\n"
 			"[queue]\ntarget_latency_ms: 250\n");
 
 		ConfigEditorWindow window(path, 0, true);

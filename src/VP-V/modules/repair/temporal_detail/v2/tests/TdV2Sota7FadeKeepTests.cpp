@@ -420,12 +420,13 @@ namespace TdV2Sota7FadeKeepNs
 				L"Split Frame 1 writes effFadeKeep*candClean + (1-effFadeKeep)*curClean into carryClean_ for Frame 2");
 			Assert::IsTrue(errF2_100 < errF2_040 && errF2_040 < errF2_000,
 				FmtMsg("Frame-2 decayed carry ordering failed: e100=%.4f e040=%.4f e000=%.4f", errF2_100, errF2_040, errF2_000).c_str());
-			// Negative control (P-TD C8/C8b): a NO-SPLIT Frame 1 may read the Frame-0 split carry on L+M, then
-			// invalidates carry so Frame 2 has NO carry and does not depend on Frame 1's fadeKeep.
+			// Negative control (P-TD C8/C8b): a NO-SPLIT Frame 1 invalidates carry on Frame 1 itself (lmOnlyThisFrame)
+			// so neither Frame 1 nor Frame 2 uses carry and Frame 2 does not depend on Frame 1's fadeKeep.
 			const FadeRunOut rNoSplit100 = runSequence(1.0, false);
 			const FadeRunOut rNoSplit000 = runSequence(0.0, false);
-			Assert::IsTrue(rNoSplit100.cpu1.carryUsed && rNoSplit100.gpu1.carryUsed,
-				L"C8/C8b control: no-split Frame 1 reads the split Frame-0 carry on L+M");
+			Assert::IsTrue(!rNoSplit100.cpu1.carryUsed && !rNoSplit100.gpu1.carryUsed &&
+			               !rNoSplit000.cpu1.carryUsed && !rNoSplit000.gpu1.carryUsed,
+				L"C8/C8b control: no-split Frame 1 must not consume carry (lmOnlyThisFrame)");
 			Assert::IsTrue(!rNoSplit100.cpu2.carryUsed && !rNoSplit100.gpu2.carryUsed &&
 			               !rNoSplit000.cpu2.carryUsed && !rNoSplit000.gpu2.carryUsed,
 				L"C8/C8b control: no-split Frame 1 must leave no carry for Frame 2");

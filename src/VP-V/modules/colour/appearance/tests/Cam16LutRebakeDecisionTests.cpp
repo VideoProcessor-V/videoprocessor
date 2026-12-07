@@ -839,7 +839,15 @@ namespace P6Cam16RebakeDecisionTestsNs
 				{
 					ParameterList bumped = frames[samples[si]];
 					bumped[k].second += h;
-					lip = (std::max)(lip, MaxDiffCertified(EvalLut(g, bumped), sampleLuts[si], sampleCerts[si]) / h);
+					// Measure the smooth partial derivative over knots that stay in-gamut under the finite-difference step `h`
+					// (an OOR-crossing knot triggers the discontinuous 6-step chroma bisection cliff, which would artificially
+					// inflate `lip` and loosen `bar` above `exactKeyChanges`).
+					std::vector<uint8_t> bumpedInGamut;
+					const std::vector<double> bumpedLut = EvalLut(g, bumped, &bumpedInGamut);
+					std::vector<uint8_t> smoothMask(sampleCerts[si].size(), 0u);
+					for (size_t idx = 0; idx < smoothMask.size(); ++idx)
+						smoothMask[idx] = (sampleCerts[si][idx] && bumpedInGamut[idx]) ? 1u : 0u;
+					lip = (std::max)(lip, MaxDiffCertified(bumpedLut, sampleLuts[si], smoothMask) / h);
 				}
 				predictedTotal += lip * tv;
 			}
