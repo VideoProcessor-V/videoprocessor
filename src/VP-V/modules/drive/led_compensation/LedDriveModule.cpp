@@ -667,6 +667,9 @@ namespace LedDrive
 				contrastModel.Reset(1.0);
 				recovery.Stop();
 				pendingRecovery = false;
+				pendingRecoverySequence = 0;
+				pendingBrightCutSequence = 0;
+				pendingBrightCutCeiling = 1e9;
 				recoveryLimit = 1e9;
 				smoothing = false;
 				policy = ControllerOutput();
@@ -691,6 +694,11 @@ namespace LedDrive
 				// from the last level written).
 				driver->CancelLight();
 				queuedLight = -1;
+			}
+			if (!nowCompensating || !led.lookahead)
+			{
+				pendingBrightCutSequence = 0;
+				pendingBrightCutCeiling = 1e9;
 			}
 			compensating = nowCompensating;
 			// picture_only (delta 12): the gain stays exactly 1.
@@ -1412,6 +1420,12 @@ namespace LedDrive
 			pendingBrightCutSequence = cutSequence;
 			pendingBrightCutCeiling = out.cutCeiling;
 		}
+		if (pendingBrightCutSequence != 0 &&
+			(!led.lookahead || (sequence > pendingBrightCutSequence && sequence - pendingBrightCutSequence > 1)))
+		{
+			pendingBrightCutSequence = 0;
+			pendingBrightCutCeiling = 1e9;
+		}
 		const bool deferredBrightCutDue = pendingBrightCutSequence != 0 &&
 			pendingBrightCutSequence != lastBrightCutSequence &&
 			static_cast<double>(pendingBrightCutSequence > sequence ? pendingBrightCutSequence - sequence : 0ull) *
@@ -1466,6 +1480,9 @@ namespace LedDrive
 			// Policy 3.4: no fade-up; CNTR pairs normally.
 			recovery.Stop();
 			pendingRecovery = false;
+			pendingRecoverySequence = 0;
+			pendingBrightCutSequence = 0;
+			pendingBrightCutCeiling = 1e9;
 			pairing.SetCeiling(-1);
 		}
 		// 12-05 (owner: CNTR above the need is a defect, no exceptions): no CNTR hold on black. Until the cut CNTR
@@ -1688,6 +1705,9 @@ namespace LedDrive
 		pairing.SetCeiling(-1);
 		recovery.Stop();
 		pendingRecovery = false;
+		pendingRecoverySequence = 0;
+		pendingBrightCutSequence = 0;
+		pendingBrightCutCeiling = 1e9;
 		recoveryLimit = 1e9;
 		policy = ControllerOutput();
 		holding = false;

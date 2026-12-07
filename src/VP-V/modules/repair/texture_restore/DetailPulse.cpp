@@ -1884,6 +1884,8 @@ for (int q = 0; q < 4; q++) {
 
 	void Module::Forget()
 	{
+		if (rateNotice.InFallback())
+			GeneralRate::NoteFallback(rateNotice, true, "detail_pulse", kReferenceHz);
 		softWatch.Forget();   // cut_soft_reset M3: a stage that starts over judges confirmation afresh
 		// GF-P5 S5: a stage that starts over has no scene verdict yet: no stale scene-judge fallback or keep on the status line.
 		sceneUnavailable = false;

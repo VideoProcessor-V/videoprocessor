@@ -81,13 +81,22 @@ public:
 	using Raster = VpvDolbyVisionTunnelFormatter::RasterView;
 	using Content = VpvDolbyVisionTunnelFormatter::RgbContent;
 
+	DolbyVisionTunnelHandoffProbe() = default;
+	DolbyVisionTunnelHandoffProbe(const DolbyVisionTunnelHandoffProbe&) = default;
+	DolbyVisionTunnelHandoffProbe& operator=(const DolbyVisionTunnelHandoffProbe&) = default;
+	~DolbyVisionTunnelHandoffProbe()
+	{
+		if (m_rateNotice.notice.InFallback())
+			GeneralRate::NoteFallback(m_rateNotice.notice, true, RateFallbackSite(), kDefaultFrameRate);
+	}
+
 	void Reset(const DolbyVisionTunnelHandoffSignal& signal)
 	{
 		m_signal = signal;
 		// IN-A-07: an unmeasured rate is a visible "rate assumed" fallback (the window length is unchanged).
 		// The notice is per probe: one probe's measured rate only clears the assumed line this probe raised itself.
-		const double rate = GeneralRate::NoteFallback(m_rateNotice.notice, signal.frameRate > 0, "DV tunnel hand-off window",
-			24000.0 / 1001.0) ? signal.frameRate : 24000.0 / 1001.0;
+		const double rate = GeneralRate::NoteFallback(m_rateNotice.notice, signal.frameRate > 0, RateFallbackSite(),
+			kDefaultFrameRate) ? signal.frameRate : kDefaultFrameRate;
 		m_windowPictures = static_cast<uint64_t>((std::max)(1.0, std::ceil(rate * kHandoffSeconds - 1e-9)));
 		m_handedOff = false;
 		m_hasCandidate = false;
@@ -172,13 +181,20 @@ public:
 	uint64_t Analysed() const { return m_analysed; }
 
 private:
+	static const char* RateFallbackSite() { return "DV tunnel hand-off window"; }
+	static constexpr double kDefaultFrameRate = 24000.0 / 1001.0;
 	// FallbackNotice holds atomics; a copied or assigned probe starts with a fresh notice (it has raised nothing).
 	struct RateNotice
 	{
 		GeneralRate::FallbackNotice notice;
 		RateNotice() = default;
 		RateNotice(const RateNotice&) {}
-		RateNotice& operator=(const RateNotice&) { return *this; }
+		RateNotice& operator=(const RateNotice& other)
+		{
+			if (this != &other && notice.InFallback())
+				GeneralRate::NoteFallback(notice, true, RateFallbackSite(), kDefaultFrameRate);
+			return *this;
+		}
 	};
 	RateNotice m_rateNotice;
 	void ClearCandidate(const char* reason)

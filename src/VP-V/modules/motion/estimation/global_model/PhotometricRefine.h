@@ -155,7 +155,7 @@ namespace CameraModel
 		std::vector<uint16_t> m_bin;
 		std::vector<int> m_ix, m_iy;
 		std::vector<double> m_x, m_y, m_t, m_gx, m_gy, m_r0, m_r, m_abs;
-		std::vector<float> m_fa, m_fb;   // binomial pre-filtered planes (16 x code), engaged only when unblurred robustSigma > 2 * minGradientCodes
+		std::vector<float> m_fa, m_fb;   // binomial pre-filtered planes (16 x code), engaged only when unblurred robustSigma > (0.5 * sqrt(2)) * minGradientCodes
 		std::vector<uint8_t> m_ok0, m_ok;
 	};
 

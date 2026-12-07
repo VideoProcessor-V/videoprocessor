@@ -47,6 +47,7 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QFont>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -105,6 +106,8 @@ constexpr const char* kSnapshotSectionOrderKey = "\x1eprofile_section_order";
 constexpr int kResponsiveContentWidth = 720;
 // GENERAL-REF: Detached VP-V dialog left navigation rail width matching ConfigEditorWindow's 172px sidebar budget so 760x540 fits cleanly.
 constexpr int kVpvDialogSidebarWidth = 168;
+// GENERAL-REF: Page horizontal margin matching ConfigEditorWindow.cpp::kPageMargin (16 px).
+constexpr int kVpvPageMargin = 16;
 
 std::map<const ConfigEditorWindow*, std::unique_ptr<VpvEditorInternal::WindowState>>& stateRegistry()
 {
@@ -388,7 +391,11 @@ public:
         int added = 0;
         for (const ConfigPageHost::ConfigPage& page : extra)
         {
-            if (!page.widget || page.name.isEmpty()) continue;
+            if (!page.widget || page.name.isEmpty())
+            {
+                delete page.widget;
+                continue;
+            }
             append(pages, page.name, page.widget);
             if (!page.parentPage.isEmpty())
                 subPages_.push_back({ page.name, page.parentPage, page.group, page.description });
@@ -526,7 +533,7 @@ private:
     {
         enum Kind { Text, Choice, Integer };
         QString key;
-        QWidget* widget = nullptr;
+        QPointer<QWidget> widget;
         Kind kind = Text;
         double displayScale = 1.0;
     };
@@ -555,15 +562,18 @@ private:
     QCheckBox* bindDialogCheckField(const QString& label, const QString& section,
         const QString& key, bool defaultValue);
 
+    QWidget* createDialogPage(const QString& title, const QString& description, QWidget* body);
+    int fixedUnitFieldWidth();
     QListWidget* createMirroredProfileList(QWidget* parent, const QString& sectionPrefix,
         const QString& defaultSection, const QString& listObjectName = QString());
-    void buildStagedRendererHost(QWidget* stagingParent);
-    void buildStagedQueueCard(QWidget* stagingParent);
+    void buildStagedRendererHost(QWidget* stagingParent, int fixedUnitFieldWidth);
+    void buildStagedQueueCard(QWidget* stagingParent, int fixedUnitFieldWidth);
     void buildStagedScalingCards(QWidget* stagingParent);
     void buildStagedViewportCard(QWidget* stagingParent);
     void buildStagedMotionCard(QWidget* stagingParent);
     void buildProfileUseCards(QWidget* stagingParent);
     QPushButton* addDialogNavButton(const QString& title, int pageIdx);
+    Vpv::Host buildVpvHost();
 
     QPointer<ConfigEditorWindow> hostWin_;
     HostBridge hostBridge_;
@@ -588,6 +598,11 @@ private:
     QPushButton* applyBtn_ = nullptr;
     QPushButton* okBtn_ = nullptr;
     QPointer<QListWidget> stagedRendererList_;
+    std::vector<std::function<void()>> rebindHostListHooks_;
+    std::uint64_t docRevision_ = 0;
+    std::uint64_t builtDocRevision_ = 0;
+    int cachedUnitFieldWidth_ = 0;
+    QFont cachedUnitFieldFont_;
 };
 
 void refreshSidecarCache(const QString& configPath, bool isRemote, VpvEditorInternal::WindowState& state)
@@ -1135,7 +1150,7 @@ void VpvConfigDialog::bindDialogFormApi()
     };
     kit.createPageFn = [self](const QString& title, const QString& help, QWidget* body)
     {
-        return (self && self->hostBridge_.createPage) ? self->hostBridge_.createPage(title, help, body) : body;
+        return self ? self->createDialogPage(title, help, body) : body;
     };
     kit.createCardGridFn = []() { return static_cast<QWidget*>(new VpvResponsiveCardGrid); };
     kit.addCardFn = [](QWidget* grid, QWidget* card) { static_cast<VpvResponsiveCardGrid*>(grid)->addCard(card); };
@@ -1175,6 +1190,7 @@ void VpvConfigDialog::bindDialogFormApi()
 
 void VpvConfigDialog::loadSidecarDocument()
 {
+    ++docRevision_;
     loaded_ = false;
     dirty_ = false;
     savedSnapshot_.clear();
@@ -1296,17 +1312,12 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
         ? vpvControlName(sectionPrefix, QStringLiteral("profiles"))
         : listObjectName);
 
-    QWidget* hostSearchRoot = (hostBridge_.pagesRoot && hostBridge_.pagesRoot())
-        ? hostBridge_.pagesRoot()
-        : static_cast<QWidget*>(hostWin_.data());
-    QPointer<QListWidget> billList = hostSearchRoot
-        ? hostSearchRoot->findChild<QListWidget*>(vpvControlName(sectionPrefix, QStringLiteral("profiles")))
-        : nullptr;
-
+    auto billListPtr = std::make_shared<QPointer<QListWidget>>();
     QPointer<VpvConfigDialog> self(this);
-    auto syncList = [self, list, billList, sectionPrefix, defaultSection]()
+    auto syncList = [self, list, billListPtr, sectionPrefix, defaultSection]()
     {
         if (!self || !list || list->window() != self.data()) return;
+        QListWidget* billList = billListPtr->data();
         const QString prevSection = list->currentItem()
             ? list->currentItem()->data(Qt::UserRole).toString()
             : QString();
@@ -1371,29 +1382,93 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
         if (list->count() > 0 && list->currentRow() != targetRow)
             list->setCurrentRow(targetRow);
     };
-    syncList();
-
-    if (billList)
+    auto attachToHostList = [self, list, billListPtr, sectionPrefix, syncList]()
     {
-        // Strictly read-only one-way mirror from Bill's profile list into VpvConfigDialog.
-        // Selecting a profile inside VpvConfigDialog never mutates billList or hostWin_.
-        QAbstractItemModel* model = billList->model();
-        connect(model, &QAbstractItemModel::rowsInserted, list, syncList);
-        connect(model, &QAbstractItemModel::rowsRemoved, list, syncList);
-        connect(model, &QAbstractItemModel::rowsMoved, list, syncList);
-        connect(model, &QAbstractItemModel::dataChanged, list, syncList);
-        connect(model, &QAbstractItemModel::modelReset, list, syncList);
-        connect(billList, &QListWidget::currentRowChanged, list, [self, list](int row)
+        if (!self || !list) return;
+        QWidget* hostSearchRoot = (self->hostBridge_.pagesRoot && self->hostBridge_.pagesRoot())
+            ? self->hostBridge_.pagesRoot()
+            : static_cast<QWidget*>(self->hostWin_.data());
+        QListWidget* newBillList = hostSearchRoot
+            ? hostSearchRoot->findChild<QListWidget*>(vpvControlName(sectionPrefix, QStringLiteral("profiles")))
+            : nullptr;
+        const bool hostChanged = (billListPtr->data() != newBillList);
+        if (hostChanged)
         {
-            if (!self || !list || list->window() != self.data()) return;
-            if (row >= 0 && row < list->count() && list->currentRow() != row)
-                list->setCurrentRow(row);
-        });
-    }
+            if (QListWidget* prev = billListPtr->data())
+            {
+                prev->disconnect(list);
+                if (prev->model()) prev->model()->disconnect(list);
+            }
+            *billListPtr = newBillList;
+            if (newBillList)
+            {
+                // Strictly read-only one-way mirror from Bill's profile list into VpvConfigDialog.
+                // Selecting a profile inside VpvConfigDialog never mutates billList or hostWin_.
+                QAbstractItemModel* model = newBillList->model();
+                QObject::connect(model, &QAbstractItemModel::rowsInserted, list, syncList);
+                QObject::connect(model, &QAbstractItemModel::rowsRemoved, list, syncList);
+                QObject::connect(model, &QAbstractItemModel::rowsMoved, list, syncList);
+                QObject::connect(model, &QAbstractItemModel::dataChanged, list, syncList);
+                QObject::connect(model, &QAbstractItemModel::modelReset, list, syncList);
+                QObject::connect(newBillList, &QListWidget::currentRowChanged, list, [self, list](int row)
+                {
+                    if (!self || !list || list->window() != self.data()) return;
+                    if (row >= 0 && row < list->count() && list->currentRow() != row)
+                        list->setCurrentRow(row);
+                });
+            }
+        }
+        if (hostChanged || list->count() == 0)
+            syncList();
+    };
+    attachToHostList();
+    rebindHostListHooks_.push_back(attachToHostList);
     return list;
 }
 
-void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
+QWidget* VpvConfigDialog::createDialogPage(const QString& title, const QString& description, QWidget* body)
+{
+    auto* scroll = new QScrollArea(pages_);
+    scroll->hide();
+    scroll->setWidgetResizable(true);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+    scroll->setAccessibleName(QStringLiteral("%1 settings").arg(title));
+    scroll->setObjectName(QStringLiteral("pageViewport"));
+    auto* page = new QWidget(scroll);
+    page->setObjectName(QStringLiteral("pageViewport"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(kVpvPageMargin, 10, kVpvPageMargin, 8);
+    layout->setSpacing(4);
+    auto* heading = new QLabel(title, page);
+    heading->setObjectName(QStringLiteral("pageTitle"));
+    heading->setAccessibleName(QStringLiteral("%1 settings").arg(title));
+    layout->addWidget(heading);
+    auto* subtitle = new QLabel(description, page);
+    subtitle->setObjectName(QStringLiteral("pageDescription"));
+    subtitle->setWordWrap(true);
+    layout->addWidget(subtitle);
+    layout->addSpacing(10);
+    bool workspace = body && body->property("adaptiveWorkspace").toBool();
+    if (body && !workspace)
+        for (auto* child : body->findChildren<QWidget*>())
+            if (child->property("adaptiveWorkspace").toBool()) { workspace = true; break; }
+    if (body) layout->addWidget(body, workspace ? 1 : 0);
+    if (!workspace) layout->addStretch();
+    scroll->setWidget(page);
+    return scroll;
+}
+
+int VpvConfigDialog::fixedUnitFieldWidth()
+{
+    if (cachedUnitFieldWidth_ <= 0 || cachedUnitFieldFont_ != font())
+    {
+        cachedUnitFieldFont_ = font();
+        cachedUnitFieldWidth_ = QLineEdit().sizeHint().width();
+    }
+    return cachedUnitFieldWidth_;
+}
+
+void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent, int fixedUnitFieldWidth)
 {
     const QString sectionPrefix = QStringLiteral("vprenderer");
     QListWidget* list = createMirroredProfileList(
@@ -1412,7 +1487,6 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
 
     auto state = std::make_shared<StagedProfileState>();
     auto fields = std::make_shared<std::vector<StagedField>>();
-    const int fixedUnitFieldWidth = QLineEdit().sizeHint().width();
     QPointer<VpvConfigDialog> self(this);
 
     auto addCollapsibleSection = [profileFields, profileFieldsLayout](const QString& id, const QString& heading,
@@ -1530,7 +1604,6 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
         reset->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         reset->setObjectName(combo->objectName() + QStringLiteral(".reset_override"));
         reset->setToolTip(QStringLiteral("Remove this setting's override and follow the inherited or built-in value."));
-        reset->setVisible(allowInherited);
         const bool vpvRow = allowInherited && Vpv::IsVpvChoiceKey(key);
         if (vpvRow)
         {
@@ -1550,6 +1623,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             choiceLayout->addWidget(reset);
             form->addRow(label, choiceRow);
         }
+        reset->setVisible(allowInherited);
         fields->push_back({ key, combo, StagedField::Choice, 1.0 });
 
         QObject::connect(reset, &QPushButton::clicked, reset, [self, state, key, combo, reset]()
@@ -1631,6 +1705,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
         for (const StagedField& field : *fields)
         {
             if (!field.widget) continue;
+            const bool detachedDup = field.widget->property("vpvDetachedDuplicate").toBool();
             const QString raw = self->readRendererValue(section, field.key, defaultProfile);
             const QString defaultRaw = defaultProfile ? raw : self->readRendererValue(defaultSec, field.key, true);
             QString builtIn;
@@ -1641,6 +1716,16 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             }
             const QString inheritedVal = !defaultRaw.isEmpty() ? defaultRaw : builtIn;
             const QString effective = !raw.isEmpty() ? raw : inheritedVal;
+
+            if (detachedDup)
+            {
+                // Keep effectiveValue / inheritedValue current on detached duplicate staged combos
+                // (e.g. sdr_tone_shape) so intra-section refresh actions (greySdr) stay accurate
+                // without touching QComboBox items or posting popup MetaCalls.
+                field.widget->setProperty("effectiveValue", effective);
+                field.widget->setProperty("inheritedValue", effective);
+                continue;
+            }
 
             field.widget->setProperty("profileSection", section);
             field.widget->setProperty("effectiveValue", effective);
@@ -1653,7 +1738,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
 
             if (field.kind == StagedField::Text)
             {
-                auto* edit = qobject_cast<QLineEdit*>(field.widget);
+                auto* edit = qobject_cast<QLineEdit*>(field.widget.data());
                 if (!edit) continue;
                 if (!edit->property("vpvDefaultPlaceholderSaved").toBool())
                 {
@@ -1691,7 +1776,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
             }
             else if (field.kind == StagedField::Choice)
             {
-                auto* combo = qobject_cast<QComboBox*>(field.widget);
+                auto* combo = qobject_cast<QComboBox*>(field.widget.data());
                 if (!combo) continue;
                 const bool hasUnspecified = combo->count() > 0 && combo->itemData(0).toString().isEmpty();
                 const QString normalizedTarget = Vpv::RetiredChoiceTarget(field.key, effective);
@@ -1750,7 +1835,7 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
                 if (reset)
                     reset->setEnabled(!raw.isEmpty());
             }
-            ConfigPageHost::OnBillField(sectionPrefix, field.key, field.widget, self->formApi_);
+            ConfigPageHost::OnBillField(sectionPrefix, field.key, field.widget.data(), self->formApi_);
         }
 
         // Read the profile's `when` rule from sidecar first, falling back to Bill's VideoProcessor.cfg for $content-gate refresh.
@@ -1763,11 +1848,9 @@ void VpvConfigDialog::buildStagedRendererHost(QWidget* stagingParent)
         if (current)
             loadRendererProfile(current->data(Qt::UserRole).toString());
     });
-    if (list->count() > 0)
-        loadRendererProfile(list->item(list->currentRow() >= 0 ? list->currentRow() : 0)->data(Qt::UserRole).toString());
 }
 
-void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
+void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnitFieldWidth)
 {
     const QString sectionPrefix = QStringLiteral("queue");
     QListWidget* queueList = createMirroredProfileList(
@@ -1777,7 +1860,6 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
     auto fields = std::make_shared<std::vector<StagedField>>();
     auto* dummyHost = new QWidget(stagingParent);
     QFormLayout* form = createStagedForm(dummyHost);
-    const int fixedUnitFieldWidth = QLineEdit().sizeHint().width();
     QPointer<VpvConfigDialog> self(this);
 
     auto addChoice = [self, &form, state, fields, sectionPrefix](const QString& label,
@@ -1904,14 +1986,14 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent)
             field.widget->setProperty("effectiveValue", configured);
             if (field.kind == StagedField::Integer)
             {
-                auto* spin = qobject_cast<QSpinBox*>(field.widget);
+                auto* spin = qobject_cast<QSpinBox*>(field.widget.data());
                 if (!spin) continue;
                 const QSignalBlocker blocker(spin);
                 spin->setValue(Vpv::QueueLoadedInteger(original, spin, configured));
             }
             else if (field.kind == StagedField::Choice)
             {
-                auto* combo = qobject_cast<QComboBox*>(field.widget);
+                auto* combo = qobject_cast<QComboBox*>(field.widget.data());
                 if (!combo) continue;
                 if (field.key == QStringLiteral("low_latency_path") && combo->count() > 0)
                     combo->setItemText(0, Vpv::QueueLowLatencyUnsetText(original, section));
@@ -2084,7 +2166,7 @@ void VpvConfigDialog::buildStagedScalingCards(QWidget* stagingParent)
 
         for (const StagedField& field : *fields)
         {
-            auto* combo = qobject_cast<QComboBox*>(field.widget);
+            auto* combo = qobject_cast<QComboBox*>(field.widget.data());
             if (!combo) continue;
             QString raw = self->readSidecarValue(section, field.key);
             if (raw.isEmpty() && defaultProfile && section.compare(QStringLiteral("vprenderer.scaling"), Qt::CaseInsensitive) != 0)
@@ -2195,7 +2277,7 @@ void VpvConfigDialog::buildStagedViewportCard(QWidget* stagingParent)
 
         for (const StagedField& field : *fields)
         {
-            auto* edit = qobject_cast<QLineEdit*>(field.widget);
+            auto* edit = qobject_cast<QLineEdit*>(field.widget.data());
             if (!edit) continue;
             QString raw = self->readSidecarValue(section, field.key);
             if (raw.isEmpty() && defaultProfile &&
@@ -2370,51 +2452,243 @@ QPushButton* VpvConfigDialog::addDialogNavButton(const QString& title, int pageI
     return button;
 }
 
+Vpv::Host VpvConfigDialog::buildVpvHost()
+{
+    QPointer<VpvConfigDialog> self(this);
+    Vpv::Host vpvHost;
+    vpvHost.value = [self](const QString& section, const QString& key) -> QString
+    {
+        if (!self) return QString();
+        if (key.compare(QStringLiteral("when"), Qt::CaseInsensitive) == 0)
+            return self->readEffectiveRuleValue(section);
+        const bool isDefaultRenderer =
+            section.compare(self->defaultRendererSectionName(), Qt::CaseInsensitive) == 0;
+        if (isDefaultRenderer)
+            return self->readRendererValue(section, key, true);
+        return self->readSidecarValue(section, key);
+    };
+    vpvHost.setValue = [self](const QString& section, const QString& key, const QString& text)
+    {
+        if (!self || !self->vpvDoc_) return;
+        if (text.isEmpty()) self->removeSidecarKnown(section, key);
+        else self->writeSidecarKnown(section, key, text);
+        self->markDirty();
+        if (key == QStringLiteral("pipeline_original_pathway") && self->hostWin_)
+            VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
+    };
+    vpvHost.profileSections = [self](const QString& root)
+    {
+        return self ? self->mergedProfileSections(root) : QStringList();
+    };
+    vpvHost.upstreamControlName = [](const QString& key)
+    {
+        return vpvControlName(QStringLiteral("vprenderer"), key);
+    };
+    vpvHost.upstreamRoot = this;
+    vpvHost.subPages = [self](const QString& unitId)
+    {
+        std::vector<Vpv::SubPage> subs;
+        if (!self) return subs;
+        for (const auto& sub : self->pageDir_.subPagesOf(QStringLiteral("VP-V"), unitId))
+            subs.push_back({ sub.name, sub.name, sub.description });
+        return subs;
+    };
+    vpvHost.useProfileLive = [self](const QString& section)
+    {
+        if (self && self->hostWin_)
+            VpvConfigEditorAccess::UseProfileLive(*self->hostWin_, QStringLiteral("vprenderer"), section);
+    };
+    vpvHost.liveTargetAvailable = [self]()
+    {
+        return self && self->hostWin_ && VpvConfigEditorAccess::LiveTargetAvailable(*self->hostWin_);
+    };
+    vpvHost.isProfileActive = [self](const QString& section)
+    {
+        return self && self->hostWin_ &&
+            VpvConfigEditorAccess::IsProfileActive(*self->hostWin_, QStringLiteral("vprenderer"), section);
+    };
+    vpvHost.watchActiveProfile = [self](QObject* context, std::function<void()> onChange)
+    {
+        if (!self || !self->hostWin_ || !context || !onChange) return;
+        QListWidget* hostList = VpvConfigEditorAccess::FindHostProfileList(
+            *self->hostWin_, QStringLiteral("vprenderer"));
+        if (!hostList || !hostList->model()) return;
+        QObject::connect(hostList->model(), &QAbstractItemModel::dataChanged, context, [onChange]() { onChange(); });
+        QObject::connect(hostList->model(), &QAbstractItemModel::modelReset, context, [onChange]() { onChange(); });
+    };
+    vpvHost.openPage = [self](const QString& pageName)
+    {
+        if (self) self->selectPage(pageName);
+    };
+    vpvHost.bothPathwayCards = [self]()
+    {
+        return self ? Vpv::BothPathwayCards(self->formApi_.kit) : std::vector<QWidget*>{};
+    };
+    vpvHost.unitCards = [self](const QString& unitId)
+    {
+        if (!self) return std::vector<Vpv::UnitCard>{};
+        std::vector<Vpv::UnitCard> cards =
+            Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId));
+        if (unitId == QStringLiteral("output"))
+            cards.push_back(self->buildShaderSettingsCard());
+        return cards;
+    };
+    return vpvHost;
+}
+
 void VpvConfigDialog::rebuildPages()
 {
-    auto retireSubtree = [](QWidget* subtree)
+    struct UpdatesGuard
+    {
+        QWidget* widget = nullptr;
+        bool wasEnabled = true;
+        explicit UpdatesGuard(QWidget* w) : widget(w), wasEnabled(w ? w->updatesEnabled() : false)
+        {
+            if (widget && wasEnabled)
+                widget->setUpdatesEnabled(false);
+        }
+        ~UpdatesGuard()
+        {
+            if (widget && wasEnabled)
+                widget->setUpdatesEnabled(true);
+        }
+    } pagesUpdatesGuard(pages_);
+
+    // Fast shell rebind path: when vpvDoc_ has not been reloaded (docRevision_ unchanged) and the
+    // dialog's static pages (Dynamic Drive, Calibration, stagingRoot_, vpv.units) are already built,
+    // replace vpv.section with a brand-new shell + SectionStateToken + HiddenComboPopupCoalescer
+    // and park the old shell in graveyard pending DeferredDelete, avoiding recreating ~2,000 widgets.
+    const int existingVpvIdx = pageDir_.index(QStringLiteral("VP-V"));
+    QWidget* existingVpvPage = (existingVpvIdx >= 0 && existingVpvIdx < pages_->count())
+        ? pages_->widget(existingVpvIdx) : nullptr;
+    QWidget* existingSection = existingVpvPage
+        ? existingVpvPage->findChild<QWidget*>(QStringLiteral("vpv.section")) : nullptr;
+    if (hasVpvConfigProviders() &&
+        stagingRoot_ != nullptr &&
+        stagedRendererList_ != nullptr &&
+        builtDocRevision_ == docRevision_ &&
+        existingSection != nullptr)
+    {
+        for (const auto& hook : rebindHostListHooks_)
+            if (hook) hook();
+
+        QWidget* sectionHost = existingSection->parentWidget();
+        auto* sectionHostLayout = sectionHost ? qobject_cast<QVBoxLayout*>(sectionHost->layout()) : nullptr;
+        const int sectionPos = sectionHostLayout ? sectionHostLayout->indexOf(existingSection) : -1;
+        if (sectionHostLayout && sectionPos >= 0)
+        {
+            sectionHostLayout->removeWidget(existingSection);
+
+            auto* newVpvRoot = new QWidget(sectionHost);
+            sectionHostLayout->insertWidget(sectionPos, newVpvRoot);
+
+            Vpv::Host vpvHost = buildVpvHost();
+            if (Vpv::RebindSectionShell(existingSection, newVpvRoot, vpvHost))
+            {
+                existingSection->setUpdatesEnabled(false);
+                existingSection->hide();
+                auto* graveyard = new QWidget;
+                graveyard->setUpdatesEnabled(false);
+                existingSection->setParent(graveyard);
+                graveyard->deleteLater();
+
+                selectPageIndex(existingVpvIdx);
+                updateDirtyUi();
+                return;
+            }
+
+            // Defensive fallback if RebindSectionShell declines: restore and perform full rebuild below.
+            sectionHostLayout->removeWidget(newVpvRoot);
+            delete newVpvRoot;
+            sectionHostLayout->insertWidget(sectionPos, existingSection);
+        }
+    }
+
+    // Park only the lightweight vpv.section shell under a single hidden off-tree graveyard widget
+    // (never shown) so deferred-delete tests still observe the old Vpv::State pending DeferredDelete
+    // while invisible to WidgetNameIndex::Rebuild(this). Delete heavy interior tabs (vpv.units),
+    // stagingRoot_, nav buttons, and non-VP-V pages directly to avoid reparenting ~1,500 dying widgets.
+    QWidget* graveyard = nullptr;
+    auto stripPostedViewMetaCalls = [](QWidget* subtree)
     {
         if (!subtree) return;
-        subtree->hide();
-        subtree->setParent(nullptr);
-        if (QAbstractItemView* selfView = qobject_cast<QAbstractItemView*>(subtree))
+        if (auto* selfView = qobject_cast<QAbstractItemView*>(subtree))
             QCoreApplication::removePostedEvents(selfView, QEvent::MetaCall);
         for (QAbstractItemView* view : subtree->findChildren<QAbstractItemView*>())
             QCoreApplication::removePostedEvents(view, QEvent::MetaCall);
-        subtree->deleteLater();
+    };
+    auto destroySubtree = [&stripPostedViewMetaCalls](QWidget* subtree)
+    {
+        if (!subtree) return;
+        subtree->setUpdatesEnabled(false);
+        subtree->hide();
+        subtree->blockSignals(true);
+        stripPostedViewMetaCalls(subtree);
+        delete subtree;
+    };
+    auto retirePage = [&graveyard, &stripPostedViewMetaCalls, &destroySubtree](QWidget* page)
+    {
+        if (!page) return;
+        page->setUpdatesEnabled(false);
+        page->hide();
+        QWidget* oldSection = page->findChild<QWidget*>(QStringLiteral("vpv.section"));
+        if (!oldSection)
+        {
+            destroySubtree(page);
+            return;
+        }
+        if (QWidget* oldUnits = oldSection->findChild<QWidget*>(QStringLiteral("vpv.units"), Qt::FindDirectChildrenOnly))
+            destroySubtree(oldUnits);
+        if (!graveyard)
+        {
+            graveyard = new QWidget;
+            graveyard->setUpdatesEnabled(false);
+        }
+        page->setParent(graveyard);
+        stripPostedViewMetaCalls(page);
     };
 
-    // Retire stagingRoot_ FIRST so its staged widgets/lists detach before old pages die.
-    stagedRendererList_ = nullptr;
-    if (stagingRoot_)
-    {
-        QWidget* oldStaging = stagingRoot_;
-        stagingRoot_ = nullptr;
-        retireSubtree(oldStaging);
-    }
-
-    // Tear down old stacked pages via unparent + deleteLater so dying subtrees are invisible
-    // to WidgetNameIndex::Rebuild(this) and deferred-delete tests observe clean release.
+    // Tear down old stacked pages FIRST (deleting non-VP-V pages and vpv.units directly, while parking
+    // the lightweight vpv.section shell in graveyard pending DeferredDelete).
     while (pages_->count() > 0)
     {
         QWidget* old = pages_->widget(0);
         pages_->removeWidget(old);
-        retireSubtree(old);
+        retirePage(old);
     }
 
-    // Tear down old navigation buttons and layout items.
+    // Destroy old stagingRoot_ directly after blocking list/model signals so dying staging lists
+    // never notify the parked vpv.section shell.
+    stagedRendererList_ = nullptr;
+    rebindHostListHooks_.clear();
+    if (stagingRoot_)
+    {
+        QWidget* oldStaging = stagingRoot_;
+        stagingRoot_ = nullptr;
+        for (QListWidget* list : oldStaging->findChildren<QListWidget*>())
+        {
+            list->blockSignals(true);
+            if (list->model())
+                list->model()->blockSignals(true);
+        }
+        destroySubtree(oldStaging);
+    }
+
+    // Tear down old navigation buttons and layout items directly.
     for (QAbstractButton* btn : navGroup_->buttons())
     {
         navGroup_->removeButton(btn);
         navLayout_->removeWidget(btn);
-        retireSubtree(btn);
+        destroySubtree(btn);
     }
     while (QLayoutItem* item = navLayout_->takeAt(0))
     {
         if (QWidget* w = item->widget())
-            retireSubtree(w);
+            destroySubtree(w);
         delete item;
     }
+    if (graveyard)
+        graveyard->deleteLater();
 
     pageDir_.reset();
 
@@ -2426,103 +2700,30 @@ void VpvConfigDialog::rebuildPages()
 
     if (hasVpvConfigProviders())
     {
-        buildStagedRendererHost(stagingRoot_);
-        buildStagedQueueCard(stagingRoot_);
+        const int unitFieldWidth = fixedUnitFieldWidth();
+        buildStagedRendererHost(stagingRoot_, unitFieldWidth);
+        buildStagedQueueCard(stagingRoot_, unitFieldWidth);
         buildStagedScalingCards(stagingRoot_);
         buildStagedViewportCard(stagingRoot_);
         buildStagedMotionCard(stagingRoot_);
         buildProfileUseCards(stagingRoot_);
 
-        QPointer<VpvConfigDialog> self(this);
-        Vpv::Host vpvHost;
-        vpvHost.value = [self](const QString& section, const QString& key) -> QString
-        {
-            if (!self) return QString();
-            if (key.compare(QStringLiteral("when"), Qt::CaseInsensitive) == 0)
-                return self->readEffectiveRuleValue(section);
-            const bool isDefaultRenderer =
-                section.compare(self->defaultRendererSectionName(), Qt::CaseInsensitive) == 0;
-            if (isDefaultRenderer)
-                return self->readRendererValue(section, key, true);
-            return self->readSidecarValue(section, key);
-        };
-        vpvHost.setValue = [self](const QString& section, const QString& key, const QString& text)
-        {
-            if (!self || !self->vpvDoc_) return;
-            if (text.isEmpty()) self->removeSidecarKnown(section, key);
-            else self->writeSidecarKnown(section, key, text);
-            self->markDirty();
-            if (key == QStringLiteral("pipeline_original_pathway") && self->hostWin_)
-                VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
-        };
-        vpvHost.profileSections = [self](const QString& root)
-        {
-            return self ? self->mergedProfileSections(root) : QStringList();
-        };
-        vpvHost.upstreamControlName = [](const QString& key)
-        {
-            return vpvControlName(QStringLiteral("vprenderer"), key);
-        };
-        vpvHost.upstreamRoot = this;
-        vpvHost.subPages = [self](const QString& unitId)
-        {
-            std::vector<Vpv::SubPage> subs;
-            if (!self) return subs;
-            for (const auto& sub : self->pageDir_.subPagesOf(QStringLiteral("VP-V"), unitId))
-                subs.push_back({ sub.name, sub.name, sub.description });
-            return subs;
-        };
-        vpvHost.useProfileLive = [self](const QString& section)
-        {
-            if (self && self->hostWin_)
-                VpvConfigEditorAccess::UseProfileLive(*self->hostWin_, QStringLiteral("vprenderer"), section);
-        };
-        vpvHost.liveTargetAvailable = [self]()
-        {
-            return self && self->hostWin_ && VpvConfigEditorAccess::LiveTargetAvailable(*self->hostWin_);
-        };
-        vpvHost.isProfileActive = [self](const QString& section)
-        {
-            return self && self->hostWin_ &&
-                VpvConfigEditorAccess::IsProfileActive(*self->hostWin_, QStringLiteral("vprenderer"), section);
-        };
-        vpvHost.watchActiveProfile = [self](QObject* context, std::function<void()> onChange)
-        {
-            if (!self || !self->hostWin_ || !context || !onChange) return;
-            QListWidget* hostList = VpvConfigEditorAccess::FindHostProfileList(
-                *self->hostWin_, QStringLiteral("vprenderer"));
-            if (!hostList || !hostList->model()) return;
-            QObject::connect(hostList->model(), &QAbstractItemModel::dataChanged, context, [onChange]() { onChange(); });
-            QObject::connect(hostList->model(), &QAbstractItemModel::modelReset, context, [onChange]() { onChange(); });
-        };
-        vpvHost.openPage = [self](const QString& pageName)
-        {
-            if (self) self->selectPage(pageName);
-        };
-        vpvHost.bothPathwayCards = [self]()
-        {
-            return self ? Vpv::BothPathwayCards(self->formApi_.kit) : std::vector<QWidget*>{};
-        };
-        vpvHost.unitCards = [self](const QString& unitId)
-        {
-            if (!self) return std::vector<Vpv::UnitCard>{};
-            std::vector<Vpv::UnitCard> cards =
-                Vpv::WithGeneralPageCards(self->formApi_.kit, unitId, self->pageDir_.takeUnitCards(unitId));
-            if (unitId == QStringLiteral("output"))
-                cards.push_back(self->buildShaderSettingsCard());
-            return cards;
-        };
+        Vpv::Host vpvHost = buildVpvHost();
 
         auto* vpvRoot = new QWidget;
-        QWidget* vpvPage = hostBridge_.createPage
-            ? hostBridge_.createPage(QStringLiteral("VP-V"),
-                QStringLiteral("Everything VP-V adds, by unit: individual settings with GPU cost marks (+/++/+++), "
-                    "the running GPU budget, and the fallbacks engaged."), vpvRoot)
-            : vpvRoot;
+        QWidget* vpvPage = createDialogPage(QStringLiteral("VP-V"),
+            QStringLiteral("Everything VP-V adds, by unit: individual settings with GPU cost marks (+/++/+++), "
+                "the running GPU budget, and the fallbacks engaged."), vpvRoot);
         pageDir_.append(pages_, QStringLiteral("VP-V"), vpvPage);
         Vpv::PopulateSection(vpvRoot, vpvHost);
-        if (stagedRendererList_ && stagedRendererList_->currentItem())
-            emit stagedRendererList_->currentItemChanged(stagedRendererList_->currentItem(), stagedRendererList_->currentItem());
+        if (stagedRendererList_ && stagedRendererList_->count() > 0)
+        {
+            QListWidgetItem* item = stagedRendererList_->currentItem()
+                ? stagedRendererList_->currentItem()
+                : stagedRendererList_->item(0);
+            if (item)
+                emit stagedRendererList_->currentItemChanged(item, item);
+        }
     }
 
     pageDir_.addNavigationLeaves([this](const QString& title, int idx)
@@ -2535,6 +2736,7 @@ void VpvConfigDialog::rebuildPages()
     if (vpvIdx >= 0) selectPageIndex(vpvIdx);
     else if (pages_->count() > 0) selectPageIndex(0);
 
+    builtDocRevision_ = docRevision_;
     updateDirtyUi();
 }
 
@@ -2720,8 +2922,8 @@ Vpv::UnitCard VpvConfigDialog::buildShaderSettingsCard()
     }
     if (profile->count() > 0)
         profile->setCurrentRow(0);
-    none->setVisible(profile->count() == 0);
     layout->addWidget(none);
+    none->setVisible(profile->count() == 0);
     layout->addWidget(profile);
     layout->addWidget(glsl);
 

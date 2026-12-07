@@ -37,11 +37,11 @@ namespace CameraModel
 
 		enum Kernel
 		{
-			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kGate, kRawVerify, kPre, kKernels
+			kClear, kCand, kThr, kRowCount, kRowPrefix, kCompact, kResid, kMedian, kNormal, kSolve, kVerify, kFinal, kGate, kPre, kKernels
 		};
 		const char* const kEntry[kKernels] = {
 			"CSClear", "CSCand", "CSThr", "CSRowCount", "CSRowPrefix", "CSCompact", "CSResid", "CSMedian", "CSNormal", "CSSolve", "CSVerify", "CSFinal",
-			"CSGate", "CSRawVerify", "CSPre"
+			"CSGate", "CSPre"
 		};
 
 		// State slots (uint2 each), as the HLSL.
@@ -54,6 +54,7 @@ namespace CameraModel
 		{
 			return std::sqrt(15.0 / 128.0);
 		}
+		constexpr double kBinomialWhiteNoiseSd = 3.0 / 8.0;
 		constexpr double kBinomialWhiteNoiseInvSd = 8.0 / 3.0;
 		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
@@ -62,7 +63,7 @@ namespace CameraModel
 			uint32_t w, h, useMask, gridW;
 			uint32_t bicubic, nGeo, nPar, fade;
 			uint32_t target, minPixels, maxIter, onlyIfFilt;
-			uint32_t numGroups, candUntiled, rawVerify, pad2;
+			uint32_t numGroups, candUntiled, pad1, pad2;
 			double s, invS;
 			double inv2S, k;
 			double cx, cy;
@@ -71,7 +72,7 @@ namespace CameraModel
 			double minGrad, huberK;
 			double minScale, convThr;
 			double hw, hh;
-			double minGradFilt, padD;
+			double minGradFilt, minScaleFilt;
 		};
 		static_assert(sizeof(CB) % 16 == 0, "constant buffer size");
 
@@ -310,7 +311,7 @@ namespace CameraModel
 	{
 		ComPtr<ID3D11Device> device;
 		ComPtr<ID3D11ComputeShader> cs[kKernels];
-		ComPtr<ID3D11Buffer> cb, cbFilt, cbRawVer;
+		ComPtr<ID3D11Buffer> cb, cbFilt;
 
 		struct Buf
 		{
@@ -504,7 +505,6 @@ namespace CameraModel
 		};
 		if (im.cb) total += sizeof(CB);
 		if (im.cbFilt) total += sizeof(CB);
-		if (im.cbRawVer) total += sizeof(CB);
 		if (im.staging) total += static_cast<uint64_t>(kStateSlots) * 8u;
 		addBuf(im.bin);
 		addBuf(im.hist);
@@ -560,7 +560,7 @@ namespace CameraModel
 			D3D11_QUERY_DESC qd = {};
 			qd.Query = D3D11_QUERY_EVENT;
 			if (FAILED(device->CreateBuffer(&bd, nullptr, &im.cb)) || FAILED(device->CreateBuffer(&bd, nullptr, &im.cbFilt))
-				|| FAILED(device->CreateBuffer(&bd, nullptr, &im.cbRawVer)) || FAILED(device->CreateBuffer(&sd, nullptr, &im.staging))
+				|| FAILED(device->CreateBuffer(&sd, nullptr, &im.staging))
 				|| FAILED(device->CreateQuery(&qd, &im.done)))
 				m_why = "buffer / query creation failed";
 		}
@@ -577,7 +577,6 @@ namespace CameraModel
 				im.cs[e].Reset();
 			im.cb.Reset();
 			im.cbFilt.Reset();
-			im.cbRawVer.Reset();
 			im.staging.Reset();
 			im.done.Reset();
 			im.hist = Impl::Buf();
@@ -750,7 +749,6 @@ namespace CameraModel
 		cb.onlyIfFilt = 0u;
 		cb.numGroups = numGroups;
 		cb.candUntiled = m_candTiled ? 0u : 1u;
-		cb.rawVerify = 0u;
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);
@@ -768,7 +766,7 @@ namespace CameraModel
 		cb.hw = 0.5 * picture.Width();
 		cb.hh = 0.5 * picture.Height();
 		cb.minGradFilt = o.minGradientCodes * BinomialGradientAttenuation();
-		cb.padD = 0.0;
+		cb.minScaleFilt = o.minScaleCodes * kBinomialWhiteNoiseSd;
 		CB cbFilt = cb;
 		cbFilt.onlyIfFilt = 1u;
 
@@ -837,7 +835,8 @@ namespace CameraModel
 		run(kResid, (target + 63u) / 64u, 1);
 		run(kMedian, 1, 1);
 
-		// Physics-derived noise-activation gate: set S_FILT when 2D gradient noise RMS > minGradientCodes (robustSigma > sqrt(2) * minGradientCodes).
+		// Physics-derived noise-activation gate: set S_FILT when 2D halved-gradient noise RMS > minGradientCodes / 2
+		// (robustSigma > (0.5 * sqrt(2)) * minGradientCodes).
 		run(kGate, 1, 1);
 
 		// Filtered setup stage (no-ops immediately when S_FILT == 0): CSPre writes filtA/filtB, then re-selects

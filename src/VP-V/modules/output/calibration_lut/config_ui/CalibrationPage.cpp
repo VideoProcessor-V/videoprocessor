@@ -347,9 +347,9 @@ QWidget* CalibrationPage::Build(State& st)
         "while Dynamic Drive and room-light runs do nothing in the Original pathway."));
     originalNote->setObjectName(QStringLiteral("calibration.original_note"));
     originalNote->setStyleSheet(QStringLiteral("background: #3a2a10; color: #ffd58a; padding: 6px; border-radius: 4px;"));
+    wizardLayout->addWidget(originalNote);
     originalNote->setVisible(Vpv::ConfigOriginalPathwayOn(
         [k](const QString& s, const QString& key) { return k->value(s, key, QString()); }));
-    wizardLayout->addWidget(originalNote);
     auto* step = new QLabel(QStringLiteral("Ready"));
     step->setObjectName(QStringLiteral("calibration.wizard.step"));
     step->setStyleSheet(QStringLiteral("font-size: 15px; font-weight: 600;"));

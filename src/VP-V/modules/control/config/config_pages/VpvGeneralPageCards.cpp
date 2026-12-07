@@ -553,9 +553,9 @@ namespace Vpv
 			}
 			auto* magewellNote = Note(kit, QStringLiteral("Magewell recovery: Bill's in force; magewell_recover_faults ignored"));
 			magewellNote->setObjectName(QStringLiteral("vpv.both.magewell_recovery.note"));
+			column->addWidget(magewellNote);
 			// Shown only when the stored value asks for non-default behaviour (false): no silent no-op.
 			magewellNote->setVisible(magewellRecover != nullptr && !magewellRecover->isChecked());
-			column->addWidget(magewellNote);
 			addCard(cards, kit, QStringLiteral("capture_bridges"), QStringLiteral("Capture & Signal Bridges"),
 				QStringLiteral("Capture format, Dolby Vision hand-off, and capture recovery switches that act on both pathways."), body);
 		}

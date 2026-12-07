@@ -31,12 +31,14 @@
 #include <QDoubleSpinBox>
 #include <QEvent>
 #include <QFileInfo>
+#include <QFontMetrics>
 #include <QFormLayout>
 #include <QHash>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMargins>
 #include <QMetaObject>
 #include <QPointer>
 #include <QProgressBar>
@@ -50,6 +52,7 @@
 #include <QStyle>
 #include <QTabBar>
 #include <QTabWidget>
+#include <QTextDocument>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -85,11 +88,45 @@ namespace Vpv
 
 		QString Q(const char* text) { return text ? QString::fromUtf8(text) : QString(); }
 
+		// Lazily enables Qt::TextSelectableByMouse on first hover/click so ~250 help and
+		// "Set by" QLabels do not eagerly allocate QWidgetTextControl / QTextDocument during rebuild.
+		class LazySelectableLabelFilter final : public QObject
+		{
+		public:
+			explicit LazySelectableLabelFilter(QObject* parent) : QObject(parent) {}
+
+		protected:
+			bool eventFilter(QObject* obj, QEvent* ev) override
+			{
+				if (!ev) return false;
+				const QEvent::Type t = ev->type();
+				if (t == QEvent::Enter || t == QEvent::MouseButtonPress)
+				{
+					if (auto* label = qobject_cast<QLabel*>(obj))
+					{
+						label->removeEventFilter(this);
+						if ((label->textInteractionFlags() & Qt::TextSelectableByMouse) == 0)
+							label->setTextInteractionFlags(label->textInteractionFlags() | Qt::TextSelectableByMouse);
+					}
+				}
+				return false;
+			}
+		};
+
+		LazySelectableLabelFilter* LazySelectableFilter()
+		{
+			static QPointer<LazySelectableLabelFilter> filter;
+			if (!filter && qApp)
+				filter = new LazySelectableLabelFilter(qApp);
+			return filter.data();
+		}
+
 		QLabel* Help(const QString& text)
 		{
 			auto* label = new QLabel(text);
 			label->setWordWrap(true);
-			label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+			if (auto* filter = LazySelectableFilter())
+				label->installEventFilter(filter);
 			return label;
 		}
 
@@ -407,6 +444,34 @@ namespace Vpv
 					if (allCombos || IsVpvUpstreamCombo(combo))
 						WatchCombo(combo);
 				}
+			}
+
+			void UnwatchSubtree(QWidget* subtree)
+			{
+				if (!subtree) return;
+				auto unwatchObject = [this](QObject* obj)
+				{
+					if (!obj) return;
+					if (m_watched.remove(obj))
+						obj->removeEventFilter(this);
+					m_attachedCombos.remove(obj);
+					m_needsSync.remove(obj);
+					m_syncing.remove(obj);
+				};
+				auto stripView = [&unwatchObject](QAbstractItemView* view)
+				{
+					if (!view) return;
+					unwatchObject(view);
+					QCoreApplication::removePostedEvents(view, QEvent::MetaCall);
+				};
+				if (auto* combo = qobject_cast<QComboBox*>(subtree))
+					unwatchObject(combo);
+				for (QComboBox* combo : subtree->findChildren<QComboBox*>())
+					unwatchObject(combo);
+				if (auto* view = qobject_cast<QAbstractItemView*>(subtree))
+					stripView(view);
+				for (QAbstractItemView* view : subtree->findChildren<QAbstractItemView*>())
+					stripView(view);
 			}
 
 		protected:
@@ -896,11 +961,26 @@ namespace Vpv
 
 		std::atomic<int> g_liveSectionStateCount{ 0 };
 
+		// Per-shell lifecycle token tracked by LiveSectionStateCount(): each vpv.section shell
+		// owns exactly one token so replacing vpv.section leaves the old shell's token alive
+		// until DeferredDelete destroys it and frees it deterministically on close or drain.
+		struct SectionStateToken final : QObject
+		{
+			explicit SectionStateToken(QObject* parent) : QObject(parent)
+			{
+				g_liveSectionStateCount.fetch_add(1, std::memory_order_relaxed);
+			}
+			~SectionStateToken() override
+			{
+				g_liveSectionStateCount.fetch_sub(1, std::memory_order_relaxed);
+			}
+		};
+
 		// Shared state of one VP-V page.
 		struct State : std::enable_shared_from_this<State>
 		{
-			State() { g_liveSectionStateCount.fetch_add(1, std::memory_order_relaxed); }
-			~State() { g_liveSectionStateCount.fetch_sub(1, std::memory_order_relaxed); }
+			State() = default;
+			~State() = default;
 			State(const State&) = delete;
 			State& operator=(const State&) = delete;
 
@@ -910,6 +990,8 @@ namespace Vpv
 			std::vector<std::function<void(const std::shared_ptr<State>&)>> refreshers;
 			bool refreshing = false;
 			QWidget* root = nullptr;
+			QPointer<QTabWidget> tabs;                   // vpv.units (owns reusable unit/system/developer tabs)
+			QPointer<QPushButton> liveToggle;            // current shell's "Use in VP" button
 			QPointer<QListWidget> upstreamList;          // the Rendering page's profile list (the picker follows it)
 			std::vector<QPointer<QWidget>> own;          // VP-V's own controls: disabled in the Original pathway
 			std::vector<QPointer<QWidget>> vpvOnlyTabs;  // VP-V-only tab pages: disabled in Original (Both pathways tab stays unlocked)
@@ -919,6 +1001,8 @@ namespace Vpv
 			bool reloading = false;                      // a profile (re)load: Custom boxes recompute both ways
 			bool rebuildPending = false;                 // coalesce bursts of list model signals into one rebuild
 			QPointer<RowFollowerManager> rowFollower;    // single event filter for all "Set by" field notes
+			QPointer<HiddenComboPopupCoalescer> popupCoalescer;   // single event filter for hidden VP-V combo popups
+			QPointer<QWidget> detachedHolder;            // single off-tree holder for detached staged duplicates (destroyed with tabs/root)
 			WidgetNameIndex upstreamIndex;               // populated during CreateSection, cleared before return
 			WidgetNameIndex rootIndex;                   // populated during CreateSection finish, cleared before return
 			std::vector<FieldNote> fieldNotes;           // the per-setting "Set by" lines
@@ -1041,15 +1125,21 @@ namespace Vpv
 
 		// H3: one control per key. The staged host builds every renderer-profile row (hidden, "managed") that a VP-V
 		// card then builds again as its own switch, text row or number row. Before a card builds its control, the
-		// staged row of the same key leaves the dialog: its widgets move to a parentless holder (the staged build's
-		// own callbacks keep valid pointers; the holder dies with the dialog) so exactly one widget carries the key.
+		// staged row of the same key leaves the dialog: its widgets move to a parentless holder (marked detached so
+		// staged profile loaders skip them, unwatched from HiddenComboPopupCoalescer with pending popup MetaCalls
+		// cleared, and destroyed with vpv.section on page rebuild) so exactly one widget carries the key.
 		void DetachStagedDuplicate(const std::shared_ptr<State>& state, const QString& key)
 		{
 			QWidget* const root = state->host.upstreamRoot;
 			if (!root) return;
+			QObject* const lifetimeOwner = state->tabs
+				? static_cast<QObject*>(state->tabs.data())
+				: (state->root ? static_cast<QObject*>(state->root) : static_cast<QObject*>(root));
+			QWidget* holder = state->detachedHolder.data();
 			for (QWidget* field : RowFields(root, key, &state->upstreamIndex))
 			{
 				if (!field || !field->parentWidget()) continue;
+				if (state->root && state->root->isAncestorOf(field)) continue;
 				auto* form = qobject_cast<QFormLayout*>(field->parentWidget()->layout());
 				if (!form) continue;
 				int row = -1;
@@ -1060,10 +1150,34 @@ namespace Vpv
 				QWidget* label = taken.labelItem ? taken.labelItem->widget() : nullptr;
 				delete taken.labelItem;
 				delete taken.fieldItem;
-				auto* holder = new QWidget;
-				QObject::connect(root, &QObject::destroyed, holder, &QObject::deleteLater);
+				field->setProperty("vpvDetachedDuplicate", true);
+				for (QWidget* child : field->findChildren<QWidget*>())
+					child->setProperty("vpvDetachedDuplicate", true);
+				if (!holder)
+				{
+					holder = new QWidget;
+					holder->setUpdatesEnabled(false);
+					state->detachedHolder = holder;
+					QObject::connect(lifetimeOwner, &QObject::destroyed, holder, [holder]()
+					{
+						holder->hide();
+						delete holder;
+					});
+				}
 				field->setParent(holder);
 				if (label) label->setParent(holder);
+				if (state->popupCoalescer)
+				{
+					state->popupCoalescer->UnwatchSubtree(field);
+					if (label) state->popupCoalescer->UnwatchSubtree(label);
+				}
+				else
+				{
+					if (auto* view = qobject_cast<QAbstractItemView*>(field))
+						QCoreApplication::removePostedEvents(view, QEvent::MetaCall);
+					for (QAbstractItemView* view : field->findChildren<QAbstractItemView*>())
+						QCoreApplication::removePostedEvents(view, QEvent::MetaCall);
+				}
 			}
 		}
 
@@ -1933,8 +2047,11 @@ namespace Vpv
 			auto* label = new QLabel;
 			label->setObjectName(ObjectName(QStringLiteral("setby.line.") + key));   // two segments: never mistaken for a "vpv.<unit>.<key>" control
 			label->setWordWrap(true);
-			label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+			if (auto* filter = LazySelectableFilter())
+				label->installEventFilter(filter);
 			label->setProperty("vpvSetBy", true);
+			label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a slider "
+				"or a feature switch), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
 			label->setVisible(false);
 			form->insertRow(row + 1, label);
 			if (state->rowFollower) state->rowFollower->Track(field, label);
@@ -1983,11 +2100,15 @@ namespace Vpv
 						q.notUsedBecause = lock->unusedBecause.toStdString();
 					}
 				const SetByResult result = SetBy(q);
-				note.label->setText(QString::fromStdString(result.text));
-				note.label->setProperty("vpvSource", static_cast<int>(result.source));
-				note.label->setToolTip(QStringLiteral("Where this value comes from: the Original pathway, a master above it (a slider "
-					"or a feature switch), a profile rule, your own entry in this profile, the default profile, or VP's built-in default."));
-				note.label->setVisible(note.field && !note.field->isHidden());
+				const QString newText = QString::fromStdString(result.text);
+				if (note.label->text() != newText)
+					note.label->setText(newText);
+				const int srcVal = static_cast<int>(result.source);
+				if (note.label->property("vpvSource").toInt() != srcVal || !note.label->property("vpvSource").isValid())
+					note.label->setProperty("vpvSource", srcVal);
+				const bool wantVis = note.field && !note.field->isHidden();
+				if (note.label->isVisibleTo(note.label->parentWidget()) != wantVis)
+					note.label->setVisible(wantVis);
 			}
 		}
 
@@ -3188,6 +3309,52 @@ namespace Vpv
 					const WidgetNameIndex* upIdx = !state->upstreamIndex.Empty() ? &state->upstreamIndex : nullptr;
 					if (!rootIdx && state->root) { localRootIdx.Rebuild(state->root); rootIdx = &localRootIdx; }
 					if (!upIdx && state->host.upstreamRoot) { localUpIdx.Rebuild(state->host.upstreamRoot); upIdx = &localUpIdx; }
+					QWidget* hostParent = state->host.upstreamRoot ? state->host.upstreamRoot->parentWidget() : nullptr;
+					QHash<QString, QList<QWidget*>> hostParentBySectionLast;
+					bool hostParentIndexed = false;
+					auto indexHostParent = [&]()
+					{
+						hostParentIndexed = true;
+						if (!hostParent) return;
+						// Pre-order DFS skipping state->host.upstreamRoot (already searched above) and indexing
+						// only config.<section>...<key> widgets without QPointer overhead.
+						std::vector<QObject*> stack;
+						stack.reserve(256);
+						const QObjectList& topChildren = hostParent->children();
+						for (qsizetype i = topChildren.size() - 1; i >= 0; --i)
+							stack.push_back(topChildren[i]);
+						while (!stack.empty())
+						{
+							QObject* obj = stack.back();
+							stack.pop_back();
+							if (!obj || obj == state->host.upstreamRoot || obj == state->root)
+								continue;
+							if (auto* w = qobject_cast<QWidget*>(obj))
+							{
+								const QString name = w->objectName();
+								if (name.startsWith(QStringLiteral("config.")))
+								{
+									const int lastDot = name.lastIndexOf(QLatin1Char('.'));
+									if (lastDot >= 7 && lastDot + 1 < name.size() && !name.contains(QStringLiteral("..")))
+									{
+										const int firstDot = name.indexOf(QLatin1Char('.'), 7);
+										if (firstDot > 7)
+										{
+											QString pairKey;
+											pairKey.reserve(firstDot - 7 + 1 + (name.size() - lastDot - 1));
+											pairKey.append(name.mid(7, firstDot - 7));
+											pairKey.append(QChar(0));
+											pairKey.append(name.mid(lastDot + 1));
+											hostParentBySectionLast[pairKey].append(w);
+										}
+									}
+								}
+							}
+							const QObjectList& ch = obj->children();
+							for (qsizetype i = ch.size() - 1; i >= 0; --i)
+								stack.push_back(ch[i]);
+						}
+					};
 					cachedRetirements->reserve(t.retirements.size());
 					for (const Retirement& r : t.retirements)
 					{
@@ -3197,10 +3364,32 @@ namespace Vpv
 						if (state->root && rootIdx) controls = rootIdx->VpvControls(state->root, Q(r.key));
 						if (controls.isEmpty() && state->root) controls = UpstreamControls(state->root, Q(r.section), Q(r.key), rootIdx);
 						if (controls.isEmpty()) controls = UpstreamControls(state->host.upstreamRoot, Q(r.section), Q(r.key), upIdx);
-						if (controls.isEmpty())
+						if (controls.isEmpty() && hostParent)
 						{
-							QWidget* hostParent = state->host.upstreamRoot ? state->host.upstreamRoot->parentWidget() : nullptr;
-							if (hostParent) controls = UpstreamControls(hostParent, Q(r.section), Q(r.key));
+							if (!hostParentIndexed)
+								indexHostParent();
+							const QString sec = Q(r.section);
+							const QString key = Q(r.key);
+							const int dot = sec.indexOf(QLatin1Char('.'));
+							const QString topSection = dot < 0 ? sec : sec.left(dot);
+							QString pairKey;
+							pairKey.reserve(topSection.size() + 1 + key.size());
+							pairKey.append(topSection);
+							pairKey.append(QChar(0));
+							pairKey.append(key);
+							const auto it = hostParentBySectionLast.constFind(pairKey);
+							if (it != hostParentBySectionLast.constEnd())
+							{
+								const QString wantPrefix = QStringLiteral("config.") + sec + QLatin1Char('.');
+								const QString wantSuffix = QLatin1Char('.') + key;
+								const int minLen = wantPrefix.size() + key.size();
+								for (QWidget* w : it.value())
+								{
+									const QString name = w->objectName();
+									if (name.size() >= minLen && name.startsWith(wantPrefix) && name.endsWith(wantSuffix))
+										controls << w;
+								}
+							}
 						}
 						QWidget* primary = controls.isEmpty() ? nullptr : controls.front();
 						QString where = primary ? PageOf(primary) : QStringLiteral("no control found");
@@ -3308,10 +3497,13 @@ namespace Vpv
 		{
 			QStringList keys = state->hidden;
 			for (const std::string& key : ManagedKeys(TierTable())) keys << QString::fromStdString(key);
-			const std::pair<QWidget*, const WidgetNameIndex*> targets[] = {
-				{ state->host.upstreamRoot, upstreamIdx },
-				{ state->root, rootIdx },
-			};
+			const bool upstreamCoversRoot = state->host.upstreamRoot && state->root &&
+				(state->host.upstreamRoot == state->root || state->host.upstreamRoot->isAncestorOf(state->root)) &&
+				upstreamIdx == rootIdx;
+			std::vector<std::pair<QWidget*, const WidgetNameIndex*>> targets;
+			targets.push_back({ state->host.upstreamRoot, upstreamIdx });
+			if (!upstreamCoversRoot)
+				targets.push_back({ state->root, rootIdx });
 			for (const auto& [root, idx] : targets)
 				for (const QString& key : keys)
 					for (QWidget* field : RowFields(root, key, idx))
@@ -3353,9 +3545,11 @@ namespace Vpv
 		// The Rendering page after the moves: Bill's sections stay as his themed cards; every other
 		// section left there goes into one collapsed "All raw settings (expert)" group at the bottom
 		// (the safety net), after a line saying where VP's settings went.
-		void OrganiseRendering(const Host& host, WidgetNameIndex* index = nullptr)
+		void OrganiseRendering(const Host& host, WidgetNameIndex* index = nullptr, QWidget* excludeRoot = nullptr)
 		{
 			QWidget* tone = UpstreamSection(host.upstreamRoot, QStringLiteral("toneMapping"), index);
+			if (tone && excludeRoot && (tone == excludeRoot || excludeRoot->isAncestorOf(tone)))
+				tone = nullptr;
 			QWidget* fields = tone ? tone->parentWidget() : nullptr;
 			if (!fields && host.upstreamRoot)
 			{
@@ -4109,8 +4303,27 @@ namespace Vpv
 				tabs->tabBar()->setExpanding(false);
 			}
 			for (QLabel* label : root->findChildren<QLabel*>())
-				if (!label->wordWrap() && (label->text().size() > kLabelWrapChars || label->sizeHint().width() > kLabelWrapPx))
+			{
+				if (label->wordWrap()) continue;
+				const QString text = label->text();
+				if (text.isEmpty()) continue;
+				if (text.size() > kLabelWrapChars)
+				{
 					label->setWordWrap(true);
+					continue;
+				}
+				if (label->textFormat() == Qt::RichText ||
+					(label->textFormat() == Qt::AutoText && Qt::mightBeRichText(text)))
+				{
+					if (label->sizeHint().width() > kLabelWrapPx)
+						label->setWordWrap(true);
+					continue;
+				}
+				const QMargins m = label->contentsMargins();
+				const int estWidth = label->fontMetrics().horizontalAdvance(text) + m.left() + m.right() + label->margin() * 2;
+				if (estWidth > kLabelWrapPx)
+					label->setWordWrap(true);
+			}
 			// A row of choice buttons wider than ~65% of the minimum viewport stacks them top to bottom.
 			QList<QHBoxLayout*> wide;
 			for (QHBoxLayout* row : root->findChildren<QHBoxLayout*>())
@@ -4175,7 +4388,7 @@ namespace Vpv
 				}
 		}
 
-		void ApplyManagedInImpl(const Host& host, QWidget* root, bool vpvOn, const WidgetNameIndex* index)
+		void ApplyManagedInImpl(const Host& host, QWidget* root, bool vpvOn, const WidgetNameIndex* index, bool runOrigOnly = true)
 		{
 			if (!root || !host.upstreamControlName) return;
 			WidgetNameIndex localIdx;
@@ -4193,11 +4406,11 @@ namespace Vpv
 			{
 				for (QWidget* w : root->findChildren<QWidget*>())
 				{
-					if (!w || InKeyHome(w)) continue;
-					const QVariant kProp = w->property("vpvOrigKey");
-					if (!kProp.isValid()) continue;
+					if (!w) continue;
 					const bool origDis = w->property("vpvOrigDisabled").toBool();
-					if (!restore && !origDis)
+					if (restore ? !origDis : origDis) continue;
+					if (!w->property("vpvOrigKey").isValid() || InKeyHome(w)) continue;
+					if (!restore)
 					{
 						w->setProperty("vpvOrigWasEnabled", !w->testAttribute(Qt::WA_ForceDisabled));
 						w->setProperty("vpvOrigToolTip", w->toolTip());
@@ -4206,7 +4419,7 @@ namespace Vpv
 						if (!w->toolTip().startsWith(origPrefix))
 							w->setToolTip(origPrefix + (w->toolTip().isEmpty() ? QString() : QStringLiteral("\n\n") + w->toolTip()));
 					}
-					else if (restore && origDis)
+					else
 					{
 						w->setEnabled(w->property("vpvOrigWasEnabled").toBool());
 						w->setToolTip(w->property("vpvOrigToolTip").toString());
@@ -4214,7 +4427,7 @@ namespace Vpv
 					}
 				}
 			};
-			if (vpvOn) applyOrigOnly(true);
+			if (vpvOn && runOrigOnly) applyOrigOnly(true);
 			auto applyManagedByName = [&](const QString& name, const QString& prefix)
 			{
 				if (name.isEmpty()) return;
@@ -4252,7 +4465,7 @@ namespace Vpv
 			applyManagedByName(QStringLiteral("config.vprenderer.scaling.display_bit_depth"),
 				QStringLiteral("Managed by VP-V: use Output depth on the VP-V > Output > Main tab (or switch VP-V to the "
 					"Original pathway)."));
-			if (!vpvOn) applyOrigOnly(false);
+			if (!vpvOn && runOrigOnly) applyOrigOnly(false);
 		}
 	}
 
@@ -4367,6 +4580,362 @@ namespace Vpv
 			: existing + QLatin1Char('\n') + sheet);
 	}
 
+	namespace
+	{
+		// Holds reusable body references on vpv.units so RebindSectionShell can move vpv.units
+		// into a brand-new vpv.section shell while the old shell + its SectionStateToken are
+		// parked pending DeferredDelete.
+		struct SectionShellHolder final : QObject
+		{
+			explicit SectionShellHolder(QObject* parent) : QObject(parent)
+			{
+				setObjectName(QStringLiteral("vpv.internal.shellHolder"));
+			}
+			std::shared_ptr<State> state;
+			QPointer<QTabWidget> tabs;
+			int devTabIdx = -1;
+			QPointer<QWidget> content;
+			QPointer<QLabel> fallbacks;
+			QPointer<QWidget> drivePage;
+			QPointer<QWidget> driveOriginalNote;
+			std::function<void()> mirror;
+		};
+
+		std::function<void(bool)> MakeApplyPathwayFn(
+			const std::shared_ptr<State>& state,
+			QPointer<QWidget> contentPtr,
+			QPointer<QWidget> originalNotePtr,
+			QPointer<QWidget> originalOpenCalPtr,
+			QPointer<QWidget> drivePagePtr,
+			QPointer<QWidget> driveOriginalNotePtr)
+		{
+			return [state, contentPtr, originalNotePtr, originalOpenCalPtr, drivePagePtr, driveOriginalNotePtr](bool vpvOn)
+			{
+				state->vpvOn = vpvOn;
+				if (originalNotePtr) originalNotePtr->setVisible(!vpvOn);
+				if (originalOpenCalPtr) originalOpenCalPtr->setVisible(!vpvOn);
+				// Dynamic Drive is a VP addition: off (and its page disabled) in the Original pathway.
+				// Calibration stays usable on both pathways with an inline note on Original (GEM-050, owner Q5).
+				WidgetNameIndex localUpIdx, localRootIdx;
+				const bool upstreamContainsRoot = state->host.upstreamRoot && state->root &&
+					(state->host.upstreamRoot == state->root || state->host.upstreamRoot->isAncestorOf(state->root));
+				const WidgetNameIndex* upIdx = !state->upstreamIndex.Empty() ? &state->upstreamIndex : nullptr;
+				const WidgetNameIndex* rtIdx = !state->rootIndex.Empty() ? &state->rootIndex : nullptr;
+				if (!upIdx && state->host.upstreamRoot) { localUpIdx.Rebuild(state->host.upstreamRoot); upIdx = &localUpIdx; }
+				if (!rtIdx && state->root)
+				{
+					if (upstreamContainsRoot && upIdx == &localUpIdx)
+						rtIdx = upIdx;
+					else
+					{
+						localRootIdx.Rebuild(state->root);
+						rtIdx = &localRootIdx;
+					}
+				}
+				// GEM-037: refresh [shortcuts] global_actions placeholder on pathway toggle without writing absent keys.
+				if (auto* globalActions = rtIdx ? rtIdx->FindFirst<QLineEdit>(state->root, QStringLiteral("config.shortcuts.global_actions")) : nullptr)
+				{
+					globalActions->setPlaceholderText(vpvOn ?
+						QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
+						QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
+				}
+				if (QWidget* drive = drivePagePtr ? drivePagePtr.data()
+					: (upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, ObjectName(QStringLiteral("drivepage.pages"))) : nullptr))
+					drive->setEnabled(vpvOn);
+				if (QWidget* note = driveOriginalNotePtr ? driveOriginalNotePtr.data()
+					: (upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, ObjectName(QStringLiteral("drivepage.original_note"))) : nullptr))
+					note->setVisible(!vpvOn);
+				if (QWidget* calNote = upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, QStringLiteral("calibration.original_note")) : nullptr)
+					calNote->setVisible(!vpvOn);
+				// Restore-ordering invariant (P-CONFIG H3):
+				//  - On VP-V: restore Original-only overrides first, then re-enable state->own/tabs/content, then refresh locks.
+				//  - On Original: refresh locks first while pre-Original enabled state is intact, then apply Original-only
+				//    disable + tooltip BEFORE force-disabling state->own/tabs/content so vpvOrigWasEnabled is never polluted.
+				if (vpvOn)
+				{
+					ApplyManagedInImpl(state->host, state->host.upstreamRoot, true, upIdx, true);
+					if (!(upstreamContainsRoot && rtIdx == upIdx))
+						ApplyManagedInImpl(state->host, state->root, true, rtIdx, !upstreamContainsRoot);
+					for (const QPointer<QWidget>& w : state->own)
+						if (w) w->setEnabled(!w->property("contentGateIgnored").toBool());
+					for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
+						if (tab) tab->setEnabled(true);
+					if (contentPtr) contentPtr->setEnabled(true);
+					ApplyManagedRows(state, true, upIdx, rtIdx);
+					state->RefreshAll();
+				}
+				else
+				{
+					state->RefreshAll();
+					ApplyManagedInImpl(state->host, state->host.upstreamRoot, false, upIdx, true);
+					if (!(upstreamContainsRoot && rtIdx == upIdx))
+						ApplyManagedInImpl(state->host, state->root, false, rtIdx, !upstreamContainsRoot);
+					for (const QPointer<QWidget>& w : state->own)
+						if (w) w->setEnabled(false);
+					for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
+						if (tab) tab->setEnabled(false);
+					if (contentPtr) contentPtr->setEnabled(false);
+					ApplyManagedRows(state, false, upIdx, rtIdx);
+				}
+			};
+		}
+
+		void BindFallbacksTimer(QWidget* root, QLabel* fallbacks, const std::function<void()>& mirror,
+			const std::shared_ptr<State>& state)
+		{
+			if (!root || !fallbacks) return;
+			for (QTimer* existing : fallbacks->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
+			{
+				existing->stop();
+				delete existing;
+			}
+			if (mirror) mirror();
+			auto* timer = new QTimer(fallbacks);
+			timer->setInterval(1000);
+			QPointer<QWidget> rootPtr(root);
+			std::weak_ptr<State> weakState(state);
+			QObject::connect(timer, &QTimer::timeout, fallbacks, [mirror, weakState, rootPtr, timer]()
+			{
+				const auto s = weakState.lock();
+				if (!rootPtr || !s || !IsAttachedAndVisible(rootPtr))
+				{
+					timer->stop();
+					return;
+				}
+				if (mirror) mirror();
+				s->RefreshAll();
+			});
+			BindVisibilityTimer(root, timer);
+		}
+
+		struct ShellHeaderWidgets
+		{
+			QComboBox* pathway = nullptr;
+			QComboBox* profile = nullptr;
+			QCheckBox* devToggle = nullptr;
+			QLabel* originalNote = nullptr;
+			QPushButton* originalOpenCal = nullptr;
+			std::function<void()> fillPicker;
+		};
+
+		ShellHeaderWidgets BuildShellHeader(QWidget* root, QVBoxLayout* layout,
+			const std::shared_ptr<State>& state, const Host& host,
+			HiddenComboPopupCoalescer* popupCoalescer, bool registerLiveToggleRefresher)
+		{
+			ShellHeaderWidgets out;
+			// Pathway: VP-V (our units) or Original (upstream exactly as upstream).
+			auto* pathway = new QComboBox;
+			pathway->setObjectName(ObjectName(QStringLiteral("pathway")));
+			pathway->setAccessibleName(QStringLiteral("Pathway"));
+			pathway->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+			pathway->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+			pathway->setMinimumContentsLength(6);
+			if (popupCoalescer) popupCoalescer->WatchCombo(pathway);
+			pathway->addItem(QStringLiteral("VP-V pathway"), QStringLiteral("off"));
+			pathway->addItem(QStringLiteral("Original (Bill's)"), QStringLiteral("on"));
+			pathway->setToolTip(QStringLiteral(
+				"VP-V: the settings below own the units they list, and the matching controls on the other pages are greyed "
+				"(\"Managed by VP-V\"). Original: VP-V settings are disabled and the other pages behave exactly "
+				"as upstream. In the renderer, Original switches every VP addition off and runs the mixed stages in their "
+				"upstream form (ADR-0019). Stored as [vpv] pipeline_original_pathway."));
+			// Compact header strip: row 1 holds Pathway + Profile; row 2 holds the developer-tools toggle
+			// so the page stays comfortably within 760px window width.
+			auto* stripCol = new QVBoxLayout;
+			stripCol->setContentsMargins(0, 0, 0, 0);
+			stripCol->setSpacing(4);
+			auto* strip = new QHBoxLayout;
+			strip->setContentsMargins(0, 0, 0, 0);
+			strip->addWidget(new QLabel(QStringLiteral("Pathway")));
+			strip->addWidget(pathway, 1);
+			strip->addSpacing(14);
+			stripCol->addLayout(strip);
+			layout->addLayout(stripCol);
+
+			auto* originalNote = Help(QStringLiteral("<b>Original pathway: every VP-V addition is OFF.</b> The values below are "
+				"kept for when you switch back, but none of them is used now. Bill's own settings are on his pages (VP "
+				"Renderer, DirectShow, General). Settings on the <b>System</b> tab and Display calibration remain usable."));
+			originalNote->setTextFormat(Qt::RichText);
+			originalNote->setProperty("vpvOriginalNote", true);
+			originalNote->setObjectName(ObjectName(QStringLiteral("original_note")));
+			originalNote->setVisible(false);
+			layout->addWidget(originalNote);
+			QPushButton* originalOpenCal = nullptr;
+			if (host.openPage)
+			{
+				// GEM-050 (owner Q5 option 1): Calibration stays reachable from VP-V even when Original pathway
+				// disables VP-V-only tabs (aligning Open Calibration with the Calibration sidebar leaf).
+				originalOpenCal = new QPushButton(QStringLiteral("Open Calibration"));
+				originalOpenCal->setObjectName(ObjectName(QStringLiteral("original.open_calibration")));
+				originalOpenCal->setMaximumWidth(220);
+				originalOpenCal->setToolTip(QStringLiteral("Display calibration (3D LUTs) works on both pathways; Dynamic Drive and room-light runs do nothing on Original."));
+				originalOpenCal->setVisible(false);
+				QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [state]()
+				{
+					if (state->host.openPage) state->host.openPage(QStringLiteral("Calibration"));
+				});
+				layout->addWidget(originalOpenCal);
+			}
+
+			// The renderer profile. It follows the Rendering page's profile list, whose selected profile
+			// the moved upstream rows edit (one current renderer profile on both pages).
+			auto* profile = new QComboBox;
+			profile->setObjectName(ObjectName(QStringLiteral("profile")));
+			profile->setAccessibleName(QStringLiteral("Renderer profile"));
+			profile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+			profile->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+			profile->setMinimumContentsLength(6);
+			profile->setToolTip(QStringLiteral("The renderer profile this page edits (the same one the Rendering page shows). "
+				"A named profile inherits every setting it does not set from the default profile; profile rules choose the "
+				"profile (e.g. per frame rate)."));
+			if (popupCoalescer) popupCoalescer->WatchCombo(profile);
+			if (host.upstreamRoot && host.upstreamControlName)
+			{
+				const QString listName = host.upstreamControlName(QStringLiteral("profiles"));
+				state->upstreamList = !state->upstreamIndex.Empty()
+					? state->upstreamIndex.FindFirst<QListWidget>(host.upstreamRoot, listName)
+					: host.upstreamRoot->findChild<QListWidget*>(listName);
+			}
+			auto fillPicker = [state, profile]()
+			{
+				QStringList sections, names;
+				if (state->upstreamList)
+					for (int i = 0; i < state->upstreamList->count(); ++i)
+					{
+						sections << state->upstreamList->item(i)->data(Qt::UserRole).toString();
+						names << state->upstreamList->item(i)->data(Qt::UserRole + 1).toString();
+					}
+				if (sections.isEmpty())
+				{
+					sections = state->host.profileSections ? state->host.profileSections(kDefaultProfile) : QStringList();
+					if (sections.isEmpty()) sections << kDefaultProfile;
+					for (const QString& section : sections)
+						names << (section.compare(kDefaultProfile, Qt::CaseInsensitive) == 0 ? QStringLiteral("(unnamed)") :
+							section.mid(kDefaultProfile.size() + 1));
+				}
+				const QSignalBlocker blocker(profile);
+				profile->clear();
+				for (int i = 0; i < sections.size(); ++i)
+					profile->addItem(i == 0 ? QStringLiteral("%1 (default profile)").arg(names[i]) : names[i], sections[i]);
+				state->defaultProfile = sections.front();
+				if (state->upstreamList && state->upstreamList->currentItem())
+					state->profile = state->upstreamList->currentItem()->data(Qt::UserRole).toString();
+				int index = profile->findData(state->profile, Qt::UserRole, Qt::MatchFixedString);
+				if (index < 0) { index = 0; state->profile = sections.front(); }
+				profile->setCurrentIndex(index);
+			};
+			fillPicker();
+			auto* profileLabel = new QLabel(QStringLiteral("Profile"));
+			profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
+			strip->addWidget(profileLabel);
+			strip->addWidget(profile, 1);
+			QPushButton* liveToggle = nullptr;
+			if (host.useProfileLive)
+			{
+				// Live switch (#4): the profile picker's own "Use in VP" button; it selects the shown profile in the running VP.
+				liveToggle = new QPushButton(QStringLiteral("Use in VP"));
+				liveToggle->setObjectName(ObjectName(QStringLiteral("profile.live_toggle")));
+				liveToggle->setAccessibleDescription(QStringLiteral(
+					"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
+				liveToggle->setToolTip(QStringLiteral(
+					"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
+				liveToggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+				state->liveToggle = liveToggle;
+				QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state]()
+				{
+					if (state->host.useProfileLive) state->host.useProfileLive(state->profile);
+				});
+				auto syncLiveToggle = [](const std::shared_ptr<State>& st)
+				{
+					if (!st || !st->liveToggle) return;
+					const bool active = st->host.isProfileActive && st->host.isProfileActive(st->profile);
+					const bool available = st->host.liveTargetAvailable ? st->host.liveTargetAvailable() : true;
+					st->liveToggle->setText(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
+					st->liveToggle->setEnabled(available && !active);
+				};
+				if (registerLiveToggleRefresher)
+					state->refreshers.push_back(syncLiveToggle);
+				if (host.watchActiveProfile)
+				{
+					std::weak_ptr<State> weakState = state;
+					host.watchActiveProfile(liveToggle, [weakState, syncLiveToggle]()
+					{
+						if (auto st = weakState.lock())
+							syncLiveToggle(st);
+					});
+				}
+			}
+			else
+			{
+				state->liveToggle = nullptr;
+			}
+			auto* devToggle = new QCheckBox(QStringLiteral("Show developer tools"));
+			devToggle->setObjectName(ObjectName(QStringLiteral("developer.toggle")));
+			devToggle->setChecked(false);
+			devToggle->setToolTip(QStringLiteral("Show the Developer tab (pipeline overrides, camera diagnostics, measured internals, "
+				"pipeline inspector, and retirement manager). Off by default."));
+			auto* devRow = new QHBoxLayout;
+			devRow->setContentsMargins(0, 0, 0, 0);
+			devRow->addWidget(devToggle);
+			devRow->addStretch(1);
+			if (liveToggle)
+				devRow->addWidget(liveToggle);
+			stripCol->addLayout(devRow);
+
+			QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), profile, [state, profile](int index)
+			{
+				if (index < 0) return;
+				if (state->upstreamList && index < state->upstreamList->count())
+				{
+					state->upstreamList->setCurrentRow(index);   // loads the moved rows; the list's signal refreshes below
+					return;
+				}
+				state->profile = profile->itemData(index).toString();
+				state->RefreshAll();
+			});
+			if (QListWidget* list = state->upstreamList)
+			{
+				QObject::connect(list, &QListWidget::currentRowChanged, profile, [state, profile](int row)
+				{
+					if (row < 0 || !state->upstreamList) return;
+					state->profile = state->upstreamList->item(row)->data(Qt::UserRole).toString();
+					const QSignalBlocker blocker(profile);
+					profile->setCurrentIndex((std::min)(row, profile->count() - 1));
+					state->reloading = true;
+					state->RefreshAll();
+					state->reloading = false;
+				});
+				auto rebuild = [profile, fillPicker, state]()
+				{
+					if (state->rebuildPending) return;
+					state->rebuildPending = true;
+					QTimer::singleShot(0, profile, [fillPicker, state]()
+					{
+						state->rebuildPending = false;
+						fillPicker();
+						state->reloading = true;
+						state->RefreshAll();
+						state->reloading = false;
+					});
+				};
+				QAbstractItemModel* model = list->model();
+				QObject::connect(model, &QAbstractItemModel::rowsInserted, profile, rebuild);
+				QObject::connect(model, &QAbstractItemModel::rowsRemoved, profile, rebuild);
+				QObject::connect(model, &QAbstractItemModel::rowsMoved, profile, rebuild);
+				QObject::connect(model, &QAbstractItemModel::dataChanged, profile, rebuild);
+				QObject::connect(model, &QAbstractItemModel::modelReset, profile, rebuild);
+			}
+
+			out.pathway = pathway;
+			out.profile = profile;
+			out.devToggle = devToggle;
+			out.originalNote = originalNote;
+			out.originalOpenCal = originalOpenCal;
+			out.fillPicker = fillPicker;
+			(void)root;
+			return out;
+		}
+	}
+
 	QWidget* CreateSection(const Host& host)
 	{
 		auto* root = new QWidget;
@@ -4383,18 +4952,60 @@ namespace Vpv
 		state->host = host;
 		state->upstreamIndex.Rebuild(host.upstreamRoot);
 
+		new SectionStateToken(root);
 		root->setObjectName(ObjectName(QStringLiteral("section")));
 		root->setProperty("vpvSection", true);
 		state->root = root;
-		state->rowFollower = new RowFollowerManager(root);
-		auto* popupCoalescer = new HiddenComboPopupCoalescer(root);
-		// Pre-attach coalescer to existing upstream VP-V combo popups before rows/sections
-		// are reparented into VP-V cards so hidden popups do not storm MetaCalls during moves.
 		const bool upstreamIsVpvDialog = host.upstreamRoot &&
 			host.upstreamRoot->objectName() == QStringLiteral("vpv.configDialog");
-		popupCoalescer->WatchVpvCombosUnder(host.upstreamRoot, upstreamIsVpvDialog);
 		std::weak_ptr<State> weakSectionState(state);
-		QObject::connect(root, &QObject::destroyed, [weakSectionState](QObject*)
+		QObject::connect(root, &QObject::destroyed, [weakSectionState, root](QObject*)
+		{
+			if (auto s = weakSectionState.lock())
+			{
+				if (s->root == root)
+				{
+					s->refreshers.clear();
+					s->own.clear();
+					s->fieldNotes.clear();
+					s->host = {};
+				}
+			}
+		});
+		auto* layout = new QVBoxLayout(root);
+		layout->setContentsMargins(0, 0, 0, 0);
+
+		// The unit tabs; Overview is a clean 4-card dashboard; System stays unlocked on both pathways;
+		// Developer is hidden by default until "Show developer tools" is ticked.
+		// Create tabs before header so popupCoalescer and rowFollower can be parented to tabs and
+		// survive RebindSectionShell without unwatching/rewatching ~160 combos.
+		auto* tabs = new QTabWidget;
+		tabs->setObjectName(ObjectName(QStringLiteral("units")));
+		tabs->setUsesScrollButtons(true);
+		tabs->setProperty("vpvUnitsTabs", true);
+		state->tabs = tabs;
+		state->rowFollower = new RowFollowerManager(tabs);
+		auto* popupCoalescer = new HiddenComboPopupCoalescer(tabs);
+		state->popupCoalescer = popupCoalescer;
+		// Pre-attach coalescer to existing upstream VP-V combo popups before rows/sections
+		// are reparented into VP-V cards so hidden popups do not storm MetaCalls during moves.
+		popupCoalescer->WatchVpvCombosUnder(host.upstreamRoot, upstreamIsVpvDialog);
+
+		ShellHeaderWidgets hdr = BuildShellHeader(root, layout, state, host, popupCoalescer, true);
+		QComboBox* pathway = hdr.pathway;
+		QCheckBox* devToggle = hdr.devToggle;
+		QLabel* originalNote = hdr.originalNote;
+		QPushButton* originalOpenCal = hdr.originalOpenCal;
+
+		// Keep a named vpv.content wrapper inside Overview so VP-V-only content disables on Original while the
+		// top-level QTabWidget (vpv.units) stays enabled so the user can open the unlocked "Both pathways" tab (GEM-058).
+		auto* content = new QWidget;
+		content->setObjectName(ObjectName(QStringLiteral("content")));
+		auto* contentLayout = new QVBoxLayout(content);
+		contentLayout->setContentsMargins(0, 0, 0, 0);
+		state->vpvOnlyTabs.push_back(content);
+
+		QObject::connect(tabs, &QObject::destroyed, [weakSectionState](QObject*)
 		{
 			if (auto s = weakSectionState.lock())
 			{
@@ -4404,164 +5015,6 @@ namespace Vpv
 				s->host = {};
 			}
 		});
-		auto* layout = new QVBoxLayout(root);
-		layout->setContentsMargins(0, 0, 0, 0);
-
-		// Pathway: VP-V (our units) or Original (upstream exactly as upstream).
-		auto* pathway = new QComboBox;
-		pathway->setObjectName(ObjectName(QStringLiteral("pathway")));
-		pathway->setAccessibleName(QStringLiteral("Pathway"));
-		pathway->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-		pathway->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		pathway->setMinimumContentsLength(6);
-		pathway->addItem(QStringLiteral("VP-V pathway"), QStringLiteral("off"));
-		pathway->addItem(QStringLiteral("Original (Bill's)"), QStringLiteral("on"));
-		pathway->setToolTip(QStringLiteral(
-			"VP-V: the settings below own the units they list, and the matching controls on the other pages are greyed "
-			"(\"Managed by VP-V\"). Original: VP-V settings are disabled and the other pages behave exactly "
-			"as upstream. In the renderer, Original switches every VP addition off and runs the mixed stages in their "
-			"upstream form (ADR-0019). Stored as [vpv] pipeline_original_pathway."));
-		// Compact header strip: row 1 holds Pathway + Profile; row 2 holds the developer-tools toggle
-		// so the page stays comfortably within 760px window width.
-		auto* stripCol = new QVBoxLayout;
-		stripCol->setContentsMargins(0, 0, 0, 0);
-		stripCol->setSpacing(4);
-		auto* strip = new QHBoxLayout;
-		strip->setContentsMargins(0, 0, 0, 0);
-		strip->addWidget(new QLabel(QStringLiteral("Pathway")));
-		strip->addWidget(pathway, 1);
-		strip->addSpacing(14);
-		stripCol->addLayout(strip);
-		layout->addLayout(stripCol);
-
-		auto* originalNote = Help(QStringLiteral("<b>Original pathway: every VP-V addition is OFF.</b> The values below are "
-			"kept for when you switch back, but none of them is used now. Bill's own settings are on his pages (VP "
-			"Renderer, DirectShow, General). Settings on the <b>System</b> tab and Display calibration remain usable."));
-		originalNote->setTextFormat(Qt::RichText);
-		originalNote->setProperty("vpvOriginalNote", true);
-		originalNote->setObjectName(ObjectName(QStringLiteral("original_note")));
-		originalNote->setVisible(false);
-		layout->addWidget(originalNote);
-		QPushButton* originalOpenCal = nullptr;
-		if (host.openPage)
-		{
-			// GEM-050 (owner Q5 option 1): Calibration stays reachable from VP-V even when Original pathway
-			// disables VP-V-only tabs (aligning Open Calibration with the Calibration sidebar leaf).
-			originalOpenCal = new QPushButton(QStringLiteral("Open Calibration"));
-			originalOpenCal->setObjectName(ObjectName(QStringLiteral("original.open_calibration")));
-			originalOpenCal->setMaximumWidth(220);
-			originalOpenCal->setToolTip(QStringLiteral("Display calibration (3D LUTs) works on both pathways; Dynamic Drive and room-light runs do nothing on Original."));
-			originalOpenCal->setVisible(false);
-			QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [state]() { state->host.openPage(QStringLiteral("Calibration")); });
-			layout->addWidget(originalOpenCal);
-		}
-		// Keep a named vpv.content wrapper inside Overview so VP-V-only content disables on Original while the
-		// top-level QTabWidget (vpv.units) stays enabled so the user can open the unlocked "Both pathways" tab (GEM-058).
-		auto* content = new QWidget;
-		content->setObjectName(ObjectName(QStringLiteral("content")));
-		auto* contentLayout = new QVBoxLayout(content);
-		contentLayout->setContentsMargins(0, 0, 0, 0);
-		state->vpvOnlyTabs.push_back(content);
-
-		// The renderer profile. It follows the Rendering page's profile list, whose selected profile
-		// the moved upstream rows edit (one current renderer profile on both pages).
-		auto* profile = new QComboBox;
-		profile->setObjectName(ObjectName(QStringLiteral("profile")));
-		profile->setAccessibleName(QStringLiteral("Renderer profile"));
-		profile->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-		profile->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-		profile->setMinimumContentsLength(6);
-		profile->setToolTip(QStringLiteral("The renderer profile this page edits (the same one the Rendering page shows). "
-			"A named profile inherits every setting it does not set from the default profile; profile rules choose the "
-			"profile (e.g. per frame rate)."));
-		if (host.upstreamRoot && host.upstreamControlName)
-			state->upstreamList = state->upstreamIndex.FindFirst<QListWidget>(
-				host.upstreamRoot, host.upstreamControlName(QStringLiteral("profiles")));
-		auto fillPicker = [state, profile, host]()
-		{
-			QStringList sections, names;
-			if (state->upstreamList)
-				for (int i = 0; i < state->upstreamList->count(); ++i)
-				{
-					sections << state->upstreamList->item(i)->data(Qt::UserRole).toString();
-					names << state->upstreamList->item(i)->data(Qt::UserRole + 1).toString();
-				}
-			if (sections.isEmpty())
-			{
-				sections = host.profileSections ? host.profileSections(kDefaultProfile) : QStringList();
-				if (sections.isEmpty()) sections << kDefaultProfile;
-				for (const QString& section : sections)
-					names << (section.compare(kDefaultProfile, Qt::CaseInsensitive) == 0 ? QStringLiteral("(unnamed)") :
-						section.mid(kDefaultProfile.size() + 1));
-			}
-			const QSignalBlocker blocker(profile);
-			profile->clear();
-			for (int i = 0; i < sections.size(); ++i)
-				profile->addItem(i == 0 ? QStringLiteral("%1 (default profile)").arg(names[i]) : names[i], sections[i]);
-			state->defaultProfile = sections.front();
-			if (state->upstreamList && state->upstreamList->currentItem())
-				state->profile = state->upstreamList->currentItem()->data(Qt::UserRole).toString();
-			int index = profile->findData(state->profile, Qt::UserRole, Qt::MatchFixedString);
-			if (index < 0) { index = 0; state->profile = sections.front(); }
-			profile->setCurrentIndex(index);
-		};
-		fillPicker();
-		auto* profileLabel = new QLabel(QStringLiteral("Profile"));
-		profileLabel->setToolTip(QStringLiteral("One renderer profile for both pages: choosing it here selects it in VP Renderer > Rendering, and the other way round."));
-		strip->addWidget(profileLabel);
-		strip->addWidget(profile, 1);
-		QPushButton* liveToggle = nullptr;
-		if (host.useProfileLive)
-		{
-			// Live switch (#4): the profile picker's own "Use in VP" button; it selects the shown profile in the running VP.
-			liveToggle = new QPushButton(QStringLiteral("Use in VP"));
-			liveToggle->setObjectName(ObjectName(QStringLiteral("profile.live_toggle")));
-			liveToggle->setAccessibleDescription(QStringLiteral(
-				"Switches the selected profile in the running VideoProcessor, using its saved configuration."));
-			liveToggle->setToolTip(QStringLiteral(
-				"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
-			liveToggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
-			QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state, host]()
-			{
-				if (host.useProfileLive) host.useProfileLive(state->profile);
-			});
-			auto syncLiveToggle = [liveToggle, host](const std::shared_ptr<State>& st)
-			{
-				const bool active = host.isProfileActive && host.isProfileActive(st->profile);
-				const bool available = host.liveTargetAvailable ? host.liveTargetAvailable() : true;
-				liveToggle->setText(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
-				liveToggle->setEnabled(available && !active);
-			};
-			state->refreshers.push_back(syncLiveToggle);
-			if (host.watchActiveProfile)
-			{
-				std::weak_ptr<State> weakState = state;
-				host.watchActiveProfile(liveToggle, [weakState, syncLiveToggle]()
-				{
-					if (auto st = weakState.lock())
-						syncLiveToggle(st);
-				});
-			}
-		}
-		auto* devToggle = new QCheckBox(QStringLiteral("Show developer tools"));
-		devToggle->setObjectName(ObjectName(QStringLiteral("developer.toggle")));
-		devToggle->setChecked(false);
-		devToggle->setToolTip(QStringLiteral("Show the Developer tab (pipeline overrides, camera diagnostics, measured internals, "
-			"pipeline inspector, and retirement manager). Off by default."));
-		auto* devRow = new QHBoxLayout;
-		devRow->setContentsMargins(0, 0, 0, 0);
-		devRow->addWidget(devToggle);
-		devRow->addStretch(1);
-		if (liveToggle)
-			devRow->addWidget(liveToggle);
-		stripCol->addLayout(devRow);
-
-		// The unit tabs; Overview is a clean 4-card dashboard; System stays unlocked on both pathways;
-		// Developer is hidden by default until "Show developer tools" is ticked.
-		auto* tabs = new QTabWidget;
-		tabs->setObjectName(ObjectName(QStringLiteral("units")));
-		tabs->setUsesScrollButtons(true);
-		tabs->setProperty("vpvUnitsTabs", true);
 		layout->addWidget(tabs);   // directly in layout so the System tab stays clickable on Original
 		QWidget* overview = NewTabPage(QStringLiteral("Overview"));
 		overview->setObjectName(ObjectName(QStringLiteral("overview")));
@@ -4603,23 +5056,7 @@ namespace Vpv
 			const QString text = live ? live->text().trimmed() : QString();
 			fallbacks->setText(text.isEmpty() ? QStringLiteral("Fallbacks engaged: (no status from a running VP)") : text);
 		};
-		mirror();
-		auto* timer = new QTimer(fallbacks);
-		timer->setInterval(1000);
-		// Also refreshes the budget bar and locks while the page is shown when an upstream row edits the document.
-		QPointer<QWidget> rootPtr(root);
-		QObject::connect(timer, &QTimer::timeout, fallbacks, [mirror, weakSectionState, rootPtr, timer]()
-		{
-			const auto s = weakSectionState.lock();
-			if (!rootPtr || !s || !IsAttachedAndVisible(rootPtr))
-			{
-				timer->stop();
-				return;
-			}
-			mirror();
-			s->RefreshAll();
-		});
-		BindVisibilityTimer(root, timer);
+		BindFallbacksTimer(root, fallbacks, mirror, state);
 
 		// ---- Overview Card 2: Estimated GPU Budget (replaces Overall Processing Preset; OD:474, CR:CF-C5/CF-C6) ----
 		CardBox budgetCard = MakeCard(ObjectName(QStringLiteral("overview.card.budget")),
@@ -4909,14 +5346,15 @@ namespace Vpv
 		}
 
 		// ---- Developer tab (vpv.developer): last tab on vpv.units, hidden by default ----
+		int devTabIdx = -1;
 		{
 			QWidget* devPage = NewTabPage(QStringLiteral("Developer"));
 			devPage->setObjectName(ObjectName(QStringLiteral("developer")));
 			state->vpvOnlyTabs.push_back(devPage);
-			const int devTabIdx = tabs->addTab(devPage, QStringLiteral("Developer"));
+			devTabIdx = tabs->addTab(devPage, QStringLiteral("Developer"));
 			tabs->setTabToolTip(devTabIdx, QStringLiteral("Developer tools: pipeline overrides, camera diagnostics, measured internals, pipeline inspector, and retirement manager."));
 			tabs->setTabVisible(devTabIdx, false);
-			QObject::connect(devToggle, &QCheckBox::toggled, tabs, [tabs, devTabIdx](bool checked)
+			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [tabs, devTabIdx](bool checked)
 			{
 				if (!checked && tabs->currentIndex() == devTabIdx)
 					tabs->setCurrentIndex(0);
@@ -5043,7 +5481,7 @@ namespace Vpv
 			devPages->setTabToolTip(3, QStringLiteral("Switches proposed for retirement (still working until you decide), with why and where each is."));
 		}
 		QWidget* drivePage = OrganiseDynamicDrive(host, state);
-		OrganiseRendering(host, &state->upstreamIndex);
+		OrganiseRendering(host, &state->upstreamIndex, root);
 		NoteInputPolicy(host, &state->upstreamIndex);
 		// Picture evidence slider's enabled/tooltip state is owned by scaling.rebase's LockKind::Feature lock;
 		// keep only the VP-V minimum-position clamp (Off is owned by Source resolution, not the evidence slider).
@@ -5076,52 +5514,6 @@ namespace Vpv
 		}
 		root->setProperty("vpvMissing", state->missing.join(QStringLiteral("; ")));
 
-		QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), profile, [state, profile](int index)
-		{
-			if (index < 0) return;
-			if (state->upstreamList && index < state->upstreamList->count())
-			{
-				state->upstreamList->setCurrentRow(index);   // loads the moved rows; the list's signal refreshes below
-				return;
-			}
-			state->profile = profile->itemData(index).toString();
-			state->RefreshAll();
-		});
-		if (QListWidget* list = state->upstreamList)
-		{
-			QObject::connect(list, &QListWidget::currentRowChanged, profile, [state, profile](int row)
-			{
-				if (row < 0 || !state->upstreamList) return;
-				state->profile = state->upstreamList->item(row)->data(Qt::UserRole).toString();
-				const QSignalBlocker blocker(profile);
-				profile->setCurrentIndex((std::min)(row, profile->count() - 1));
-				state->reloading = true;
-				state->RefreshAll();
-				state->reloading = false;
-			});
-			// Profiles added, removed, renamed or moved on the Rendering page: rebuild the picker
-			// once the list has settled (coalesce bursts of model signals).
-			auto rebuild = [profile, fillPicker, state]()
-			{
-				if (state->rebuildPending) return;
-				state->rebuildPending = true;
-				QTimer::singleShot(0, profile, [fillPicker, state]()
-				{
-					state->rebuildPending = false;
-					fillPicker();
-					state->reloading = true;
-					state->RefreshAll();
-					state->reloading = false;
-				});
-			};
-			QAbstractItemModel* model = list->model();
-			QObject::connect(model, &QAbstractItemModel::rowsInserted, profile, rebuild);
-			QObject::connect(model, &QAbstractItemModel::rowsRemoved, profile, rebuild);
-			QObject::connect(model, &QAbstractItemModel::rowsMoved, profile, rebuild);
-			QObject::connect(model, &QAbstractItemModel::dataChanged, profile, rebuild);
-			QObject::connect(model, &QAbstractItemModel::modelReset, profile, rebuild);
-		}
-
 		QPointer<QWidget> contentPtr(content);
 		QPointer<QWidget> originalNotePtr(originalNote);
 		QPointer<QWidget> originalOpenCalPtr(originalOpenCal);
@@ -5130,62 +5522,19 @@ namespace Vpv
 			(drivePage && drivePage->parentWidget())
 				? drivePage->parentWidget()->findChild<QWidget*>(ObjectName(QStringLiteral("drivepage.original_note")))
 				: nullptr);
-		auto applyPathway = [state, contentPtr, originalNotePtr, originalOpenCalPtr, drivePagePtr, driveOriginalNotePtr](bool vpvOn)
-		{
-			state->vpvOn = vpvOn;
-			if (originalNotePtr) originalNotePtr->setVisible(!vpvOn);
-			if (originalOpenCalPtr) originalOpenCalPtr->setVisible(!vpvOn);
-			// Dynamic Drive is a VP addition: off (and its page disabled) in the Original pathway.
-			// Calibration stays usable on both pathways with an inline note on Original (GEM-050, owner Q5).
-			WidgetNameIndex localUpIdx, localRootIdx;
-			const WidgetNameIndex* upIdx = !state->upstreamIndex.Empty() ? &state->upstreamIndex : nullptr;
-			const WidgetNameIndex* rtIdx = !state->rootIndex.Empty() ? &state->rootIndex : nullptr;
-			if (!upIdx && state->host.upstreamRoot) { localUpIdx.Rebuild(state->host.upstreamRoot); upIdx = &localUpIdx; }
-			if (!rtIdx && state->root) { localRootIdx.Rebuild(state->root); rtIdx = &localRootIdx; }
-			// GEM-037: refresh [shortcuts] global_actions placeholder on pathway toggle without writing absent keys.
-			if (auto* globalActions = rtIdx ? rtIdx->FindFirst<QLineEdit>(state->root, QStringLiteral("config.shortcuts.global_actions")) : nullptr)
-			{
-				globalActions->setPlaceholderText(vpvOn ?
-					QStringLiteral("Default: state_report (for example: state_report, config_editor, toggle_noui)") :
-					QStringLiteral("Default: none (Original pathway; for example: config_editor, toggle_noui)"));
-			}
-			if (QWidget* drive = drivePagePtr ? drivePagePtr.data()
-				: (upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, ObjectName(QStringLiteral("drivepage.pages"))) : nullptr))
-				drive->setEnabled(vpvOn);
-			if (QWidget* note = driveOriginalNotePtr ? driveOriginalNotePtr.data()
-				: (upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, ObjectName(QStringLiteral("drivepage.original_note"))) : nullptr))
-				note->setVisible(!vpvOn);
-			if (QWidget* calNote = upIdx ? upIdx->FindFirst<QWidget>(state->host.upstreamRoot, QStringLiteral("calibration.original_note")) : nullptr)
-				calNote->setVisible(!vpvOn);
-			// Restore-ordering invariant (P-CONFIG H3):
-			//  - On VP-V: restore Original-only overrides first, then re-enable state->own/tabs/content, then refresh locks.
-			//  - On Original: refresh locks first while pre-Original enabled state is intact, then apply Original-only
-			//    disable + tooltip BEFORE force-disabling state->own/tabs/content so vpvOrigWasEnabled is never polluted.
-			if (vpvOn)
-			{
-				ApplyManagedInImpl(state->host, state->host.upstreamRoot, true, upIdx);
-				ApplyManagedInImpl(state->host, state->root, true, rtIdx);
-				for (const QPointer<QWidget>& w : state->own)
-					if (w) w->setEnabled(!w->property("contentGateIgnored").toBool());
-				for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
-					if (tab) tab->setEnabled(true);
-				if (contentPtr) contentPtr->setEnabled(true);
-				ApplyManagedRows(state, true, upIdx, rtIdx);
-				state->RefreshAll();
-			}
-			else
-			{
-				state->RefreshAll();
-				ApplyManagedInImpl(state->host, state->host.upstreamRoot, false, upIdx);
-				ApplyManagedInImpl(state->host, state->root, false, rtIdx);
-				for (const QPointer<QWidget>& w : state->own)
-					if (w) w->setEnabled(false);
-				for (const QPointer<QWidget>& tab : state->vpvOnlyTabs)
-					if (tab) tab->setEnabled(false);
-				if (contentPtr) contentPtr->setEnabled(false);
-				ApplyManagedRows(state, false, upIdx, rtIdx);
-			}
-		};
+
+		auto* shellHolder = new SectionShellHolder(tabs);
+		shellHolder->state = state;
+		shellHolder->tabs = tabs;
+		shellHolder->devTabIdx = devTabIdx;
+		shellHolder->content = contentPtr;
+		shellHolder->fallbacks = fallbacks;
+		shellHolder->drivePage = drivePagePtr;
+		shellHolder->driveOriginalNote = driveOriginalNotePtr;
+		shellHolder->mirror = mirror;
+
+		auto applyPathway = MakeApplyPathwayFn(state, contentPtr, originalNotePtr, originalOpenCalPtr,
+			drivePagePtr, driveOriginalNotePtr);
 		{
 			const QSignalBlocker blocker(pathway);
 			pathway->setCurrentIndex(PathwayIsVpv(host) ? 0 : 1);
@@ -5209,14 +5558,158 @@ namespace Vpv
 		state->reloading = false;
 		// Coalesce hidden VP-V combo popup views across root, Dynamic Drive, and VP-V upstream rows,
 		// and clear redundant per-widget stylesheets on permanently-hidden vpvRow .reset_override buttons.
-		popupCoalescer->WatchVpvCombosUnder(root, true);
-		if (drivePage)
+		const bool upstreamContainsRoot = host.upstreamRoot &&
+			(host.upstreamRoot == root || host.upstreamRoot->isAncestorOf(root));
+		const bool upstreamContainsDrive = drivePage && host.upstreamRoot &&
+			(host.upstreamRoot == drivePage || host.upstreamRoot->isAncestorOf(drivePage));
+		if (!upstreamContainsRoot || !upstreamIsVpvDialog)
+			popupCoalescer->WatchVpvCombosUnder(root, true);
+		if (drivePage && (!upstreamContainsDrive || !upstreamIsVpvDialog))
 			popupCoalescer->WatchVpvCombosUnder(drivePage, true);
 		popupCoalescer->WatchVpvCombosUnder(host.upstreamRoot, upstreamIsVpvDialog);
-		ClearHiddenVpvResetStylesheets(root);
+		if (!upstreamContainsRoot)
+			ClearHiddenVpvResetStylesheets(root);
 		ClearHiddenVpvResetStylesheets(host.upstreamRoot);
 		state->upstreamIndex.Clear();
 		state->rootIndex.Clear();
+	}
+
+	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host)
+	{
+		if (!oldRoot || !newRoot || oldRoot == newRoot) return false;
+		auto* holder = dynamic_cast<SectionShellHolder*>(
+			oldRoot->findChild<QObject*>(QStringLiteral("vpv.internal.shellHolder")));
+		if (!holder || !holder->state || !holder->tabs) return false;
+
+		std::shared_ptr<State> state = holder->state;
+		QTabWidget* tabs = holder->tabs.data();
+
+		// Disconnect the old shell's 2 header combos (pathway, profile) before parking oldRoot.
+		if (auto* oldProfile = oldRoot->findChild<QComboBox*>(ObjectName(QStringLiteral("profile")), Qt::FindDirectChildrenOnly))
+		{
+			oldProfile->blockSignals(true);
+			if (state->upstreamList)
+			{
+				state->upstreamList->disconnect(oldProfile);
+				if (state->upstreamList->model())
+					state->upstreamList->model()->disconnect(oldProfile);
+			}
+			if (state->popupCoalescer)
+				state->popupCoalescer->UnwatchSubtree(oldProfile);
+		}
+		if (auto* oldPathway = oldRoot->findChild<QComboBox*>(ObjectName(QStringLiteral("pathway")), Qt::FindDirectChildrenOnly))
+		{
+			oldPathway->blockSignals(true);
+			if (state->popupCoalescer)
+				state->popupCoalescer->UnwatchSubtree(oldPathway);
+		}
+		if (QLayout* oldLayout = oldRoot->layout())
+			oldLayout->removeWidget(tabs);
+
+		EnsureSectionStyleSheet();
+		new SectionStateToken(newRoot);
+		newRoot->setObjectName(ObjectName(QStringLiteral("section")));
+		newRoot->setProperty("vpvSection", true);
+		newRoot->setProperty("vpvMissing", oldRoot->property("vpvMissing"));
+		// Polish newRoot (single empty widget) BEFORE reparenting tabs (~1,300 widgets) so newRoot's
+		// font and palette already match oldRoot and Qt skips a 2x 1,300-widget FontChange/PaletteChange cascade.
+		newRoot->ensurePolished();
+		state->root = newRoot;
+		state->host = host;
+
+		// Reuse tabs' existing HiddenComboPopupCoalescer (all ~160 combos on tabs/Dynamic Drive/Calibration
+		// remain watched with zero unwatch/rewatch churn); watch only the 2 new header combos below.
+		HiddenComboPopupCoalescer* popupCoalescer = state->popupCoalescer.data();
+		if (!popupCoalescer)
+		{
+			popupCoalescer = new HiddenComboPopupCoalescer(tabs);
+			state->popupCoalescer = popupCoalescer;
+		}
+
+		std::weak_ptr<State> weakSectionState(state);
+		QObject::connect(newRoot, &QObject::destroyed, [weakSectionState, newRoot](QObject*)
+		{
+			if (auto s = weakSectionState.lock())
+			{
+				if (s->root == newRoot)
+				{
+					s->refreshers.clear();
+					s->own.clear();
+					s->fieldNotes.clear();
+					s->host = {};
+				}
+			}
+		});
+
+		auto* layout = new QVBoxLayout(newRoot);
+		layout->setContentsMargins(0, 0, 0, 0);
+
+		const QString prevProfile = state->profile;
+		ShellHeaderWidgets hdr = BuildShellHeader(newRoot, layout, state, host, popupCoalescer, false);
+		QComboBox* pathway = hdr.pathway;
+		QCheckBox* devToggle = hdr.devToggle;
+		QLabel* originalNote = hdr.originalNote;
+		QPushButton* originalOpenCal = hdr.originalOpenCal;
+
+		layout->addWidget(tabs);
+		if (holder->devTabIdx >= 0 && holder->devTabIdx < tabs->count())
+		{
+			if (tabs->currentIndex() == holder->devTabIdx)
+				tabs->setCurrentIndex(0);
+			tabs->setTabVisible(holder->devTabIdx, false);
+			const int devIdx = holder->devTabIdx;
+			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [tabs, devIdx](bool checked)
+			{
+				if (!checked && tabs->currentIndex() == devIdx)
+					tabs->setCurrentIndex(0);
+				tabs->setTabVisible(devIdx, checked);
+			});
+		}
+		BindFallbacksTimer(newRoot, holder->fallbacks.data(), holder->mirror, state);
+
+		auto applyPathway = MakeApplyPathwayFn(state, holder->content,
+			QPointer<QWidget>(originalNote), QPointer<QWidget>(originalOpenCal),
+			holder->drivePage, holder->driveOriginalNote);
+		const bool wantVpv = PathwayIsVpv(host);
+		{
+			const QSignalBlocker blocker(pathway);
+			pathway->setCurrentIndex(wantVpv ? 0 : 1);
+		}
+		QObject::connect(pathway, qOverload<int>(&QComboBox::currentIndexChanged), pathway, [state, pathway, applyPathway](int index)
+		{
+			if (index < 0 || !state->host.setValue) return;
+			const Table& t = TierTable();
+			const QString value = pathway->itemData(index).toString();
+			state->host.setValue(Q(t.section), Q(t.pathwayKey), value);
+			applyPathway(value != QStringLiteral("on"));
+		});
+
+		if (wantVpv == state->vpvOn)
+		{
+			if (originalNote) originalNote->setVisible(!wantVpv);
+			if (originalOpenCal) originalOpenCal->setVisible(!wantVpv);
+			if (prevProfile.compare(state->profile, Qt::CaseInsensitive) != 0)
+			{
+				state->reloading = true;
+				state->RefreshAll();
+				state->reloading = false;
+			}
+			else if (state->liveToggle)
+			{
+				const bool active = state->host.isProfileActive && state->host.isProfileActive(state->profile);
+				const bool available = state->host.liveTargetAvailable ? state->host.liveTargetAvailable() : true;
+				state->liveToggle->setText(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
+				state->liveToggle->setEnabled(available && !active);
+			}
+		}
+		else
+		{
+			state->reloading = true;
+			applyPathway(wantVpv);
+			state->reloading = false;
+		}
+
+		return true;
 	}
 
 	QString DecodeConfigValue(const std::string& raw)
@@ -6052,6 +6545,8 @@ bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("fast_objects")) { out = QStringLiteral("off"); return true; }             // Wave B: fast_objects off by default
     if (key == QStringLiteral("grain_separation")) { out = QStringLiteral("off"); return true; }         // Wave B (T-A4): off by default
     if (key == QStringLiteral("grain_separation_stepdown_share")) { out = QStringLiteral("12"); return true; } // Wave B (T-A4): 12% default
+    if (key == QStringLiteral("subtitle_hold_ms")) { out = QStringLiteral("250"); return true; }         // Hunt 2: 250 ms default
+    if (key == QStringLiteral("subtitle_near_bar_px")) { out = QStringLiteral("20"); return true; }      // Hunt 2: 20 px default
     if (key == QStringLiteral("grain_sep_repeat_gate")) { out = QStringLiteral("auto"); return true; }   // Wave B (T-A4): auto default
     if (key == QStringLiteral("output_depth")) { out = QStringLiteral("auto"); return true; }            // Wave B (T-A5): auto default
     if (key == QStringLiteral("hdr10_plus")) { out = QStringLiteral("off"); return true; }               // Wave B (T-A6): off by default

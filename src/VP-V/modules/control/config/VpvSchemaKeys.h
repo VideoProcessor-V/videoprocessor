@@ -138,6 +138,16 @@ namespace ProfileSchemaHooks
 			if (key == "source_resolution_evidence_shots")
 				return V(!value.empty() && value.find_first_not_of("0123456789") == std::string::npos && IsNumberInRange(value, 1, 10));
 			if (key == "source_resolution_evidence_seconds") return V(IsNumberInRange(value, 2.0, 120.0));
+			// Hunt 2: subtitle detection hold (0..1000 ms) and near-bar distance (0..200 source px),
+			// matching RendererProfileConfig.h:635-636,708-709,900-901.
+			if (key == "subtitle_hold_ms") {
+				int parsed = 0;
+				return V(ParseInteger(value, 0, 1000, parsed));
+			}
+			if (key == "subtitle_near_bar_px") {
+				int parsed = 0;
+				return V(ParseInteger(value, 0, 200, parsed));
+			}
 			// Wave B: live Fast Objects / Sports Ball tracker enable (off | on; default off; Original pathway forces off).
 			if (key == "fast_objects") return V(IsChoice(value, { "off", "on" }));
 			// FC #10: the fast-object storm ceiling, whole 1..kMaxBlobs (32).

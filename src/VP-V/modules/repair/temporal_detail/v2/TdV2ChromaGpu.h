@@ -138,7 +138,6 @@ namespace Gpu
 		// ---- P-TD2 D1: GPU mirror of the CPU CHR-HIGH-4 anchor held-out veto (Cb only, like the CPU) + its cell counter ----
 		extern const char* const kPassChromaAnchorVetoHeader;
 		extern const char* const kPassChromaAnchorVeto;
-		extern const char* const kPassChromaGateCopy;
 		extern const char* const kPassChromaAnchorVetoCountHeader;
 		extern const char* const kPassChromaAnchorVetoCount;
 

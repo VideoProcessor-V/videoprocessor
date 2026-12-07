@@ -72,14 +72,18 @@ namespace CameraModel
 		// edge-clamped, kept as the exact integer weight sum (at most 16 x 65535 < 2^24, so exact in float; no division, no rounding).
 		// Activation derivation (Rule 1 — zero invented constants):
 		//   * For per-frame independent noise SD sigma_f, frame-difference noise has SD robustSigma = sqrt(2) * sigma_f,
-		//     while the central-difference gradient (I[x+1] - I[x-1]) / 2 has noise SD sigma_g = sigma_f / sqrt(2) = robustSigma / 2.
-		//   * When robustSigma <= sqrt(2) * minGradientCodes (2D gradient noise RMS <= minGradientCodes, SNR >= 1), R3 runs
-		//     on the UNBLURRED frames with zero blur.
-		//   * Only when heavy grain pushes robustSigma > sqrt(2) * minGradientCodes, the 3x3 binomial pre-filter is engaged
+		//     while the halved central-difference gradient (I[x+1] - I[x-1]) / 2 has noise SD sigma_g = sigma_f / sqrt(2) = robustSigma / 2,
+		//     so 2D halved-gradient white-noise RMS is sqrt(2) * sigma_g = robustSigma / sqrt(2).
+		//   * CandidateGradientCodes evaluates un-halved |T(x+1)-T(x-1)| + |T(y+1)-T(y-1)| = 2(|g_x| + |g_y|), so minGradientCodes
+		//     corresponds to minGradientCodes / 2 in halved-gradient units. Thus 2D halved-gradient noise RMS <= minGradientCodes / 2
+		//     (SNR >= 1) iff robustSigma <= (0.5 * sqrt(2)) * minGradientCodes (~= 2.828 codes at minGradientCodes = 4), in which
+		//     case R3 runs on the UNBLURRED frames with zero blur.
+		//   * Only when heavy grain pushes robustSigma > (0.5 * sqrt(2)) * minGradientCodes, the 3x3 binomial pre-filter is engaged
 		//     on the refinement pass, scaling minGradientCodes by its exact 2D central-difference white-noise attenuation factor:
 		//       ([1, 2, 1]/4 * [1, 0, -1]) = [1, 2, 0, -2, -1]/4 -> sum of squares = 10/16 = 5/8 (vs 2 unblurred -> ratio 5/16)
 		//       orthogonal [1, 2, 1]/4                           -> sum of squares = 6/16  = 3/8 (vs 1 unblurred -> ratio 3/8)
 		//       2D variance ratio = (5/16) * (3/8) = 15/128      -> SD attenuation = sqrt(15 / 128).
+		//     and scaling the minScaleCodes sigma floor by the exact 2D white-noise L2 norm (3/8 = 1 / kBinomialWhiteNoiseInvSd).
 		//   * Final Huber verification stays on the filtered planes that Gauss-Newton minimized (avoiding unblurred fractional
 		//     Catmull-Rom grain-variance attenuation bias against true integer shifts), then rescales robustSigma by the exact
 		//     reciprocal 2D white-noise L2 norm (8/3 = 1 / ((6/16) = 3/8)) and residualBefore/residualAfter by (8/3)^2 = 64/9
@@ -90,6 +94,7 @@ namespace CameraModel
 		{
 			return std::sqrt(15.0 / 128.0);
 		}
+		constexpr double kBinomialWhiteNoiseSd = 3.0 / 8.0;
 		constexpr double kBinomialWhiteNoiseInvSd = 8.0 / 3.0;
 		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
@@ -306,7 +311,7 @@ namespace CameraModel
 
 		template <typename SrcPix>
 		static bool EvalResiduals(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, double cx, double cy,
-			const Params& p, double gain, double offset, bool saveR0, double& sigma)
+			const Params& p, double gain, double offset, bool saveR0, double minScale, double& sigma)
 		{
 			const RefineOptions& o = self.m_options;
 			const bool bicubic = o.interp == RefineInterp::Bicubic;
@@ -338,13 +343,13 @@ namespace CameraModel
 			}
 			if (static_cast<int>(ABS.size()) < std::max(1, o.minPixels))
 				return false;
-			sigma = std::max(o.minScaleCodes, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
+			sigma = std::max(minScale, RobustStats::MadSigma(RobustStats::MedianInPlace(ABS, RobustStats::MedianRule::Upper)));
 			return true;
 		}
 
 		template <typename SrcPix>
 		static bool RunGaussNewton(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, const Rect& pic,
-			const Params& model, Params& p, double& gain, double& offset, double& sigma, int& iterations, double& lastStep)
+			const Params& model, Params& p, double& gain, double& offset, double minScale, double& sigma, int& iterations, double& lastStep)
 		{
 			const RefineOptions& o = self.m_options;
 			const double cx = pic.CentreX(), cy = pic.CentreY();
@@ -436,7 +441,7 @@ namespace CameraModel
 					offset += d[nGeo + 1];
 				}
 				++iterations;
-				if (!EvalResiduals(self, srcB, s, cx, cy, p, gain, offset, false, sigma))
+				if (!EvalResiduals(self, srcB, s, cx, cy, p, gain, offset, false, minScale, sigma))
 					return false;
 				if (!(step > o.convergeLumaPx * s))
 					break;
@@ -459,16 +464,18 @@ namespace CameraModel
 			if (!SelectCandidates(self, A, s, pic, mask, o.minGradientCodes, res))
 				return;
 			double sigma = o.minScaleCodes;
-			if (!EvalResiduals(self, B, s, cx, cy, model, 1.0, 0.0, true, sigma))
+			if (!EvalResiduals(self, B, s, cx, cy, model, 1.0, 0.0, true, o.minScaleCodes, sigma))
 			{
 				res.robustSigma = sigma;
 				res.status = RefineStatus::FellBackDegenerate;
 				return;
 			}
 
-			// Physics-derived noise-activation gate (Rule 1): engage the 3x3 binomial pre-filter when grain pushes
-			// 2D central-difference gradient noise RMS (robustSigma / sqrt(2)) above minGradientCodes.
-			const bool useFilter = o.minGradientCodes > 0.0 && sigma > std::sqrt(2.0) * o.minGradientCodes;
+			// Physics-derived noise-activation gate (Rule 1): CandidateGradientCodes uses un-halved differences
+			// |T(x+1)-T(x-1)| + |T(y+1)-T(y-1)| = 2(|g_x|+|g_y|), so minGradientCodes corresponds to minGradientCodes / 2
+			// in halved-gradient units; 2D halved-gradient noise RMS (robustSigma / sqrt(2)) exceeds minGradientCodes / 2
+			// iff robustSigma > (0.5 * sqrt(2)) * minGradientCodes.
+			const bool useFilter = o.minGradientCodes > 0.0 && sigma > (0.5 * std::sqrt(2.0)) * o.minGradientCodes;
 			Params p = model;
 			double gain = 1.0, offset = 0.0;
 			int iterations = 0;
@@ -477,7 +484,7 @@ namespace CameraModel
 
 			if (!useFilter)
 			{
-				degenerate = !RunGaussNewton(self, B, s, pic, model, p, gain, offset, sigma, iterations, lastStep);
+				degenerate = !RunGaussNewton(self, B, s, pic, model, p, gain, offset, o.minScaleCodes, sigma, iterations, lastStep);
 			}
 			else
 			{
@@ -498,14 +505,15 @@ namespace CameraModel
 				const double minGradFilt = o.minGradientCodes * BinomialGradientAttenuation();
 				if (!SelectCandidates(self, FA, s, pic, mask, minGradFilt, res))
 					return;
-				double sigmaFilt = o.minScaleCodes;
-				if (!EvalResiduals(self, FB, s, cx, cy, model, 1.0, 0.0, true, sigmaFilt))
+				const double minScaleFilt = o.minScaleCodes * kBinomialWhiteNoiseSd;
+				double sigmaFilt = minScaleFilt;
+				if (!EvalResiduals(self, FB, s, cx, cy, model, 1.0, 0.0, true, minScaleFilt, sigmaFilt))
 				{
-					res.robustSigma = sigmaFilt;
+					res.robustSigma = sigmaFilt * kBinomialWhiteNoiseInvSd;
 					res.status = RefineStatus::FellBackDegenerate;
 					return;
 				}
-				degenerate = !RunGaussNewton(self, FB, s, pic, model, p, gain, offset, sigmaFilt, iterations, lastStep);
+				degenerate = !RunGaussNewton(self, FB, s, pic, model, p, gain, offset, minScaleFilt, sigmaFilt, iterations, lastStep);
 				sigma = sigmaFilt;
 			}
 

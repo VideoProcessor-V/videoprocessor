@@ -101,6 +101,11 @@ namespace Vpv
 	// reparenting cascades). CreateSection allocates a root and delegates here.
 	void PopulateSection(QWidget* root, const Host& host);
 
+	// Rebinds an existing VP-V section's heavy tab body (vpv.units) into a brand-new vpv.section
+	// shell with fresh lifecycle token, header controls, refresh timer, and popup coalescer,
+	// leaving oldRoot intact for DeferredDelete teardown. Returns false if oldRoot cannot be rebound.
+	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host);
+
 	// The VP-V page body (the host wraps it in its own page frame).
 	QWidget* CreateSection(const Host& host);
 

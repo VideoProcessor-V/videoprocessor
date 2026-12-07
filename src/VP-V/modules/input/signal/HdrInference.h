@@ -205,10 +205,10 @@ namespace HdrInference
 // picture has >= 0.2% samples >= 880 or p99.9 >= 870 (SDR peak white = 940; PQ 3000 nits ~ 827),
 // AND its diffuse white (p95 code of the active samples) reaches SdrDiffuseWhiteCutCode (HI-4, owner option A).
 // Why: limited code 940 is both SDR white and PQ 10,000 nits, so highlights alone cannot tell a PQ grade whose speculars
-// reach the ceiling from SDR. Under ITU-R BT.2408 a PQ grade's reference diffuse white sits at 203 nits; adding 1/8 of a
-// photographic stop (2^(1/8) ~ 1.09051x linear luminance -> 221.37 nits) of diffuse-white measurement tolerance encoded
-// through the SMPTE ST 2084 inverse EOTF into limited 10-bit codes (~580.63 for 203 / 10,000 nits) yields a purely
-// standards-derived p95 cut separating PQ diffuse grades from SDR-in-BT.2020 pictures without fixture fitting.
+// reach the ceiling from SDR. Under ITU-R BT.2408 a PQ grade's reference diffuse white sits at 203 nits; VP-V adds an
+// internal HI-4 headroom margin of 1/8 of a photographic stop (2^(1/8) ~ 1.09051x linear luminance -> 221.37 nits) above
+// that reference and encodes it through the SMPTE ST 2084 inverse EOTF into limited 10-bit codes (~580.63 for 203 / 10,000
+// nits), giving a p95 cut separating PQ diffuse grades from SDR-in-BT.2020 pictures without fixture fitting.
 // Known limits: a frame whose picture is mostly clipped to the peak is identical in PQ and SDR and stays evidence; a very
 // dark SDR scene (p95 below the cut) is not evidence (owner accepted).
 struct HdrVetoThresholds
@@ -226,7 +226,7 @@ struct HdrVetoThresholds
 
 namespace HdrInference
 {
-	// ITU-R BT.2408 diffuse-white tolerance: 1/8 photographic stop above reference diffuse white (2^(1/8) linear luminance).
+	// VP-V HI-4 internal diffuse-white headroom margin: 1/8 photographic stop above the ITU-R BT.2408 203-nit reference (2^(1/8) linear luminance).
 	constexpr double kDiffuseHeadroomStops = 0.125;
 	constexpr double kDiffuseHeadroomFactor = 1.0905077326652577; // 2^(1/8)
 	// The p95 code SDR evidence needs: limited 10-bit ST 2084 inverse EOTF at kDiffuseHeadroomFactor * pqDiffuseWhiteNits.

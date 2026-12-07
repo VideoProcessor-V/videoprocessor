@@ -14,7 +14,7 @@ cbuffer RefineCB : register(b0)
 	uint gW, gH, gUseMask, gGridW;
 	uint gBicubic, gNGeo, gNPar, gFade;
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
-	uint gNumGroups, gCandUntiled, gRawVerify, gPad2;
+	uint gNumGroups, gCandUntiled, gPad1, gPad2;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -23,7 +23,7 @@ cbuffer RefineCB : register(b0)
 	double gMinGrad, gHuberK;
 	double gMinScale, gConvThr;
 	double gHw, gHh;
-	double gMinGradFilt, gPadD;
+	double gMinGradFilt, gMinScaleFilt;
 };
 
 struct PtGeom
@@ -31,9 +31,9 @@ struct PtGeom
 	uint2 X, Y, T, GX, GY;
 };
 
-// Raw luma planes t0 / t1 are used in Phase 0 and on all clean / moderate-grain pairs (robustSigma <= 2 * minGradientCodes).
+// Raw luma planes t0 / t1 are used in Phase 0 and on all clean / moderate-grain pairs (robustSigma <= (0.5 * sqrt(2)) * minGradientCodes).
 // Only when CSGate engages the noise-gated 3x3 binomial pre-filter (uState[S_FILT].x != 0) do kernels read tFA / tFB
-// (16 x filtered code, scale gK * 0.0625), followed by CSRawVerify on raw t0 / t1 so PhotometricVerdict stays calibrated.
+// (16 x filtered code, scale gK * 0.0625), with readback rescaling robustSigma and Huber costs by exact 2D binomial factors.
 Texture2D<uint> tA : register(t0);
 Texture2D<uint> tB : register(t1);
 StructuredBuffer<float> tFA : register(t6);
@@ -512,9 +512,8 @@ groupshared uint gsMedSel[8];   // 0 prefix hi, 1 prefix lo, 2 rank, 3 count, 4 
 [numthreads(1024, 1, 1)]
 void CSMedian(uint gi : SV_GroupIndex)
 {
-	uint2 fl0 = uState[S_FLAGS];
 	bool filtOk = (gOnlyIfFilt == 0) || (uState[S_FILT].x != 0);
-	bool live = filtOk && ((gRawVerify != 0) ? (uState[S_FILT].x != 0 && fl0.x == 0 && fl0.y == 0) : (uState[S_STOP].x == 0));
+	bool live = filtOk && (uState[S_STOP].x == 0);
 	uint n = uState[S_COUNTS].y;
 	if (gi == 0) { gsMedSel[0] = 0; gsMedSel[1] = 0; gsMedSel[3] = 0; gsMedSel[4] = 0; gsMedSel[5] = 0; gsMedSel[6] = 0; }
 	GroupMemoryBarrierWithGroupSync();
@@ -605,25 +604,26 @@ void CSMedian(uint gi : SV_GroupIndex)
 		return;
 	}
 	double med = asdouble(gsMedSel[1], gsMedSel[0]);
-	PutD(S_SIGMA, max(gMinScale, VP_MAD_TO_SIGMA * med));
+	double minScale = (uState[S_FILT].x != 0u) ? gMinScaleFilt : gMinScale;
+	PutD(S_SIGMA, max(minScale, VP_MAD_TO_SIGMA * med));
 	uState[S_OKCOUNT] = uint2(count, 0);
-	if (gRawVerify == 0 && uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
+	if (uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
 }
 
 // 7b. Physics-derived noise-activation gate (R3-GRAIN): engage 3x3 binomial pre-filter ONLY when
-// 2D central-difference gradient noise RMS = robustSigma / sqrt(2) > minGradientCodes.
+// 2D halved-gradient noise RMS (robustSigma / sqrt(2)) > minGradientCodes / 2, i.e. robustSigma > (0.5 * sqrt(2)) * minGradientCodes.
 [numthreads(1, 1, 1)]
 void CSGate()
 {
 	if (uState[S_STOP].x != 0) return;
-	if (gMinGrad > 0.0L && GetD(S_SIGMA) > 1.4142135623730950488L * gMinGrad)
+	if (gMinGrad > 0.0L && GetD(S_SIGMA) > (0.5L * 1.4142135623730950488L) * gMinGrad)
 	{
 		uState[S_FILT] = uint2(1u, 1u);
 		uState[S_STOP] = uint2(0u, 0u);
 		uState[S_FLAGS] = uint2(0u, 0u);
 		uState[S_COUNTS] = uint2(0u, 0u);
 		uState[S_PASS] = uint2(0u, 0u);
-		PutD(S_SIGMA, gMinScale);
+		PutD(S_SIGMA, gMinScaleFilt);
 	}
 }
 
@@ -908,41 +908,6 @@ void CSFinal(uint gi : SV_GroupIndex)
 	double s = 0.0L;
 	for (uint g = 0; g < gNumGroups; ++g) s += LD(uPart[g * 32 + gi]);
 	PutD(S_BEFORE + gi, s);
-}
-
-// 11. Unblurred calibration pass (only when CSGate engaged the binomial pre-filter): evaluate initial and
-// refined residuals on the RAW unblurred planes over the selected structural-edge pixels so PhotometricVerdict
-// sees calibrated unblurred robustSigma, residualBefore, and residualAfter.
-[numthreads(64, 1, 1)]
-void CSRawVerify(uint3 dt : SV_DispatchThreadID)
-{
-	if (uState[S_FILT].x == 0) return;
-	uint2 fl = uState[S_FLAGS];
-	if (fl.x != 0 || fl.y != 0) return;
-	uint n = uState[S_COUNTS].y;
-	uint k = dt.x;
-	if (k >= n) return;
-	uint packed = uPts[k];
-	int i = (int)(packed & 0x1FFFu), j = (int)((packed >> 13) & 0x1FFFu);
-	PtGeom pg = uPtGeom[k];
-	double X = LD(pg.X), Y = LD(pg.Y);
-	precise double tRaw = ToD(tA.Load(int3(i, j, 0))) * gK;
-	double h0[9], h[9];
-	[unroll] for (uint q0 = 0; q0 < 9; ++q0) h0[q0] = GetD(S_P0 + q0);
-	LoadP(h);
-	double gain = GetD(S_GAIN), offset = GetD(S_OFFSET);
-	double qx0, qy0, iv0;
-	ApplyP(h0, X, Y, qx0, qy0);
-	precise double u0 = (qx0 + gCx) * gInvS - 0.5L, v0 = (qy0 + gCy) * gInvS - 0.5L;
-	bool ok0 = SampleB(u0, v0, iv0, false);
-	precise double r0 = ok0 ? tRaw - iv0 : 0.0L;
-	double qx, qy, iv;
-	ApplyP(h, X, Y, qx, qy);
-	precise double u = (qx + gCx) * gInvS - 0.5L, v = (qy + gCy) * gInvS - 0.5L;
-	bool ok = SampleB(u, v, iv, false);
-	precise double r = ok ? gain * tRaw + offset - iv : 0.0L;
-	uRes[k] = uint4(SD(r), SD(r0));
-	uPts[k] = (packed & IDX_MASK) | (ok ? OK_BIT : 0u) | (ok0 ? OK0_BIT : 0u);
 }
 )HLSL"
 };
