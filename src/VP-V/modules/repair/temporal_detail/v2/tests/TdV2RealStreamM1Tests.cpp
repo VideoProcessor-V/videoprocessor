@@ -1,0 +1,880 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+//
+// Temporal Detail v2 — Real-Stream Milestone 1 (M1A + M1B) Synthetic Physics & GPU WARP Parity Tests:
+//   1. RigidTrackedObjectRecoversDetailWithoutSilhouetteGhosting (M1A + ungated silhouette & corrupt-MV negative controls)
+//   2. AsymmetricPeakBeatsBlurryNoisyNeighbor (M1B in BOTH C_12 >= 0 and C_12 < 0 regimes + legacy symmetric negative control)
+//   3. DpbHeldOutAcceptsLawfulQuantMeanShiftRejectsSceneDrift (M1B-4 H_L(0)=1.0 vs pre-fix gains.low negative control)
+//   4. DefaultOffSwitchesPreserveLegacyBehaviorAndWarpGpuParity (default-OFF invariants + real D3D11 WARP compile & CPU==GPU parity
+//      across Luma + Chroma, Reference + RealTime, Chroma AnchorVeto, and standalone kPassAnchorHeldOutCheck)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "CppUnitTest.h"
+
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/log.h>
+
+#include <VP-V/core/GpuAllocator.h>
+#include <VP-V/core/ScratchArena.h>
+#include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2BlendMath.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Chroma.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ChromaGpu.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Config.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Shaders.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace Tests
+{
+namespace TdV2M1SynthNs
+{
+	using namespace TdV2;
+	using namespace TdV2::Gpu;
+
+	constexpr double kPi = 3.14159265358979323846;
+
+	template<typename... Args>
+	static std::wstring WMsg(const char* fmt, Args... args)
+	{
+		char buf[512];
+		std::snprintf(buf, sizeof(buf), fmt, args...);
+		std::string s(buf);
+		return std::wstring(s.begin(), s.end());
+	}
+
+	static double MseToPsnrGainDb(double mseIn, double mseOut)
+	{
+		if (!(mseIn > 1e-12) || !(mseOut > 1e-12))
+			return (mseIn > 1e-12 && mseOut <= 1e-12) ? 60.0 : 0.0;
+		return 10.0 * std::log10(mseIn / mseOut);
+	}
+
+	static double MultiFreqTexture(double x, double y)
+	{
+		return 42.0 * std::sin(2.0 * kPi * (x * 0.17 + y * 0.09))
+		     + 34.0 * std::cos(2.0 * kPi * (x * 0.31 - y * 0.23))
+		     + 26.0 * std::sin(2.0 * kPi * (x * 0.43 + y * 0.37))
+		     + 18.0 * std::cos(2.0 * kPi * (x * 0.07 + y * 0.13));
+	}
+
+	static double DeadZoneQuantize(double val, double base, double delta, double phi = kDeadZonePhiInter)
+	{
+		const double d = val - base;
+		const double theta = (1.0 - phi) * delta;
+		const double ad = std::fabs(d);
+		if (ad < theta)
+			return base;
+		const double level = std::floor(ad / delta + phi);
+		const double rec = level * delta;
+		return base + (d >= 0.0 ? rec : -rec);
+	}
+
+	static TdV2Plane GaussianBlur(const TdV2Plane& src, double sigma)
+	{
+		const auto taps = VpUnit::BandFromBase::Taps<double>(sigma, 3.0, true, 0.0);
+		const int rad = static_cast<int>(taps.size() / 2);
+		TdV2Plane tmp(src.w, src.h, 0.0);
+		TdV2Plane out(src.w, src.h, 0.0);
+		for (int y = 0; y < src.h; ++y)
+		{
+			for (int x = 0; x < src.w; ++x)
+			{
+				double acc = 0.0;
+				for (int k = -rad; k <= rad; ++k)
+				{
+					const int sx = (std::max)(0, (std::min)(src.w - 1, x + k));
+					acc += taps[static_cast<size_t>(k + rad)] * src.at(sx, y);
+				}
+				tmp.at(x, y) = acc;
+			}
+		}
+		for (int y = 0; y < src.h; ++y)
+		{
+			for (int x = 0; x < src.w; ++x)
+			{
+				double acc = 0.0;
+				for (int k = -rad; k <= rad; ++k)
+				{
+					const int sy = (std::max)(0, (std::min)(src.h - 1, y + k));
+					acc += taps[static_cast<size_t>(k + rad)] * tmp.at(x, sy);
+				}
+				out.at(x, y) = acc;
+			}
+		}
+		return out;
+	}
+
+	struct WarpContext
+	{
+		pl_log log = nullptr;
+		pl_d3d11 d3d11 = nullptr;
+		pl_gpu gpu = nullptr;
+		pl_dispatch dispatch = nullptr;
+
+		WarpContext()
+		{
+			pl_log_params lp = pl_log_default_params;
+			lp.log_level = PL_LOG_ERR;
+			log = pl_log_create(PL_API_VER, &lp);
+			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+			d3d11 = pl_d3d11_create(log, &dp);
+			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
+			gpu = d3d11->gpu;
+			Assert::IsNotNull(gpu, L"pl_d3d11->gpu null");
+			dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+		}
+
+		~WarpContext()
+		{
+			if (dispatch) pl_dispatch_destroy(&dispatch);
+			if (d3d11) pl_d3d11_destroy(&d3d11);
+			if (log) pl_log_destroy(&log);
+		}
+	};
+} // namespace TdV2M1SynthNs
+
+TEST_CLASS(TdV2RealStreamM1Tests)
+{
+public:
+	// =========================================================================
+	// 1. M1A: RigidTrackedObjectRecoversDetailWithoutSilhouetteGhosting
+	// =========================================================================
+	TEST_METHOD(RigidTrackedObjectRecoversDetailWithoutSilhouetteGhosting)
+	{
+		using namespace TdV2M1SynthNs;
+		const int W = 256, H = 256, cellPx = kCanonicalBlockPx;
+		const int cw = W / cellPx, ch = H / cellPx;
+		const double cxCur = 128.0, cyCur = 128.0, R = 48.0;
+		const int frameSpan = 4;
+		const double shiftX = 12.0; // 3.0 px/frame over 4-frame span
+
+		auto renderFrame = [&](double discCx, bool quantizeDisc, double delta) -> TdV2Plane
+		{
+			TdV2Plane p(W, H, 0.0);
+			for (int y = 0; y < H; ++y)
+			{
+				for (int x = 0; x < W; ++x)
+				{
+					const double dx = static_cast<double>(x) - discCx;
+					const double dy = static_cast<double>(y) - cyCur;
+					if (std::hypot(dx, dy) <= R)
+					{
+						const double clean = 620.0 + MultiFreqTexture(dx, dy);
+						p.at(x, y) = quantizeDisc ? DeadZoneQuantize(clean, 620.0, delta) : clean;
+					}
+					else
+					{
+						p.at(x, y) = 300.0 + 18.0 * std::sin(2.0 * kPi * (x * 0.06 + y * 0.05));
+					}
+				}
+			}
+			return p;
+		};
+
+		const TdV2Plane gtCur = renderFrame(cxCur, false, 1.0);
+		const TdV2Plane valCur = renderFrame(cxCur, true, 12.0);
+		const TdV2Plane prevClean = renderFrame(cxCur - shiftX, false, 1.0);
+		const TdV2Plane nextClean = renderFrame(cxCur + shiftX, false, 1.0);
+
+		std::vector<uint8_t> cellInDisc(static_cast<size_t>(cw * ch), 0u);
+		std::vector<uint8_t> cellIsRim(static_cast<size_t>(cw * ch), 0u);
+		std::vector<uint8_t> cellIsInterior(static_cast<size_t>(cw * ch), 0u);
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const size_t ci = static_cast<size_t>(cy) * cw + cx;
+				bool hasIn = false, hasOut = false;
+				for (int y = cy * cellPx; y < (cy + 1) * cellPx; ++y)
+					for (int x = cx * cellPx; x < (cx + 1) * cellPx; ++x)
+					{
+						if (std::hypot(x - cxCur, y - cyCur) <= R) hasIn = true;
+						else hasOut = true;
+					}
+				if (hasIn && hasOut) cellIsRim[ci] = 1u;
+				else if (hasIn) cellInDisc[ci] = 1u;
+			}
+		}
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const size_t ci = static_cast<size_t>(cy) * cw + cx;
+				if (!cellInDisc[ci]) continue;
+				bool touchesRim = false;
+				const int dxs[4] = { -1, 1, 0, 0 };
+				const int dys[4] = { 0, 0, -1, 1 };
+				for (int n = 0; n < 4; ++n)
+				{
+					const int nx = cx + dxs[n], ny = cy + dys[n];
+					if (nx < 0 || nx >= cw || ny < 0 || ny >= ch || !cellInDisc[static_cast<size_t>(ny) * cw + nx])
+						touchesRim = true;
+				}
+				if (!touchesRim)
+					cellIsInterior[ci] = 1u;
+			}
+		}
+
+		auto buildMotion = [&](double vxObj, int corruptCellIdx = -1) -> CellMotionField
+		{
+			CellMotionField mf;
+			mf.cellsW = cw;
+			mf.cellsH = ch;
+			const size_t n = static_cast<size_t>(cw * ch);
+			mf.vx.assign(n, 0.0);
+			mf.vy.assign(n, 0.0);
+			mf.camVx.assign(n, 0.0);
+			mf.camVy.assign(n, 0.0);
+			mf.cls.assign(n, RegionMotionClass::Camera);
+			mf.valid.assign(n, 1u);
+			mf.confidence.assign(n, 1.0);
+			mf.fbErrorPx.assign(n, 0.05);
+			for (size_t ci = 0; ci < n; ++ci)
+			{
+				if (cellInDisc[ci])
+				{
+					mf.cls[ci] = RegionMotionClass::Object;
+					mf.vx[ci] = vxObj;
+				}
+				if (cellIsRim[ci])
+				{
+					mf.cls[ci] = RegionMotionClass::Object;
+					mf.vx[ci] = vxObj * 0.5;
+					mf.fbErrorPx[ci] = 1.5;
+				}
+			}
+			if (corruptCellIdx >= 0 && static_cast<size_t>(corruptCellIdx) < n)
+			{
+				mf.vx[static_cast<size_t>(corruptCellIdx)] += 6.0;
+				mf.fbErrorPx[static_cast<size_t>(corruptCellIdx)] = 1.5;
+			}
+			return mf;
+		};
+
+		const CellMotionField mfPrev = buildMotion(-shiftX);
+		const CellMotionField mfNext = buildMotion(+shiftX);
+
+		auto runCase = [&](bool enableM1A, const CellMotionField& pMf, const CellMotionField& nMf) -> FrameProcessResult
+		{
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.enableSmoothWarpVectors = false;
+			cfg.enableTrajectoryMotionDilation = true;
+			cfg.enablePerCornerHuber = true;
+			cfg.enableEvidenceMotionGate = enableM1A;
+			TdV2ReferenceEngine eng(cfg);
+			FrameProcessInput in;
+			in.seq = 1;
+			in.receivedY = valCur;
+			in.hasCleanSplit = true;
+			in.cleanY = valCur;
+			in.hasStepPrior = true;
+			in.estimatedStepDelta = 12.0;
+			in.deadZonePhi = kDeadZonePhiInter;
+			in.zeroCoeffFraction = 0.5;
+			in.prevPeak.cleanPlane = &prevClean;
+			in.prevPeak.motion = &pMf;
+			in.prevPeak.frameSpan = frameSpan;
+			in.nextPeak.cleanPlane = &nextClean;
+			in.nextPeak.motion = &nMf;
+			in.nextPeak.frameSpan = frameSpan;
+			StandInRegistry si;
+			return eng.ProcessFrame(in, &si);
+		};
+
+		const FrameProcessResult resLegacy = runCase(false, mfPrev, mfNext);
+		const FrameProcessResult resM1A = runCase(true, mfPrev, mfNext);
+
+		// Mandatory ungated negative control on exact same warped references & rim vectors:
+		TdV2Plane ungatedPlane = valCur;
+		for (int cy = 0; cy < ch; ++cy)
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				const size_t ci = static_cast<size_t>(cy) * cw + cx;
+				for (int y = cy * cellPx; y < (cy + 1) * cellPx; ++y)
+					for (int x = cx * cellPx; x < (cx + 1) * cellPx; ++x)
+					{
+						const int spx = (std::max)(0, (std::min)(W - 1, static_cast<int>(std::lround(x + mfPrev.vx[ci]))));
+						const int snx = (std::max)(0, (std::min)(W - 1, static_cast<int>(std::lround(x + mfNext.vx[ci]))));
+						ungatedPlane.at(x, y) = 0.5 * (prevClean.at(spx, y) + nextClean.at(snx, y));
+					}
+			}
+
+		auto measureMse = [&](const TdV2Plane& cand, const std::vector<uint8_t>& mask) -> double
+		{
+			double sum = 0.0;
+			size_t cnt = 0;
+			for (int cy = 0; cy < ch; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					if (!mask[static_cast<size_t>(cy) * cw + cx]) continue;
+					for (int y = cy * cellPx; y < (cy + 1) * cellPx; ++y)
+						for (int x = cx * cellPx; x < (cx + 1) * cellPx; ++x)
+						{
+							const double e = cand.at(x, y) - gtCur.at(x, y);
+							sum += e * e;
+							++cnt;
+						}
+				}
+			return cnt > 0 ? (sum / static_cast<double>(cnt)) : 0.0;
+		};
+
+		const double mseIntIn = measureMse(valCur, cellIsInterior);
+		const double gainLegacyDb = MseToPsnrGainDb(mseIntIn, measureMse(resLegacy.outputY, cellIsInterior));
+		const double gainM1ADb = MseToPsnrGainDb(mseIntIn, measureMse(resM1A.outputY, cellIsInterior));
+		Assert::IsTrue(std::fabs(gainLegacyDb) < 0.05, WMsg("Legacy motion gate expected ~0.0 dB, got %.3f", gainLegacyDb).c_str());
+		Assert::IsTrue(gainM1ADb >= 1.5, WMsg("M1A interior expected >= +1.5 dB, got %.3f", gainM1ADb).c_str());
+
+		double maxRimW = 0.0;
+		for (size_t ci = 0; ci < cellIsRim.size(); ++ci)
+			if (cellIsRim[ci])
+				for (int b = 0; b < 3; ++b)
+					for (int k = 0; k < 2; ++k)
+						maxRimW = (std::max)(maxRimW, resM1A.lumaCellWeights[b][k][ci]);
+		Assert::IsTrue(maxRimW <= 1e-6, WMsg("M1A silhouette rim must close to w==0, got %.6f", maxRimW).c_str());
+
+		const double mseRimIn = measureMse(valCur, cellIsRim);
+		const double mseRimUngated = measureMse(ungatedPlane, cellIsRim);
+		const double ungatedRisePct = 100.0 * (mseRimUngated - mseRimIn) / mseRimIn;
+		Assert::IsTrue(ungatedRisePct > 100.0, WMsg("Ungated negative control must exceed +100%% rim MSE rise, got %.1f%%", ungatedRisePct).c_str());
+
+		int corruptCell = -1;
+		for (size_t ci = 0; ci < cellIsInterior.size(); ++ci)
+			if (cellIsInterior[ci]) { corruptCell = static_cast<int>(ci); break; }
+		Assert::IsTrue(corruptCell >= 0);
+		const CellMotionField mfPrevCor = buildMotion(-shiftX, corruptCell);
+		const CellMotionField mfNextCor = buildMotion(+shiftX, corruptCell);
+		const FrameProcessResult resCor = runCase(true, mfPrevCor, mfNextCor);
+		double maxCorW = 0.0;
+		for (int b = 0; b < 3; ++b)
+			for (int k = 0; k < 2; ++k)
+				maxCorW = (std::max)(maxCorW, resCor.lumaCellWeights[b][k][static_cast<size_t>(corruptCell)]);
+		Assert::IsTrue(maxCorW <= 1e-6, WMsg("Corrupted-vector interior cell must close to w==0, got %.6f", maxCorW).c_str());
+	}
+
+	// =========================================================================
+	// 2. M1B: AsymmetricPeakBeatsBlurryNoisyNeighbor (BOTH C_12 >= 0 & C_12 < 0)
+	// =========================================================================
+	TEST_METHOD(AsymmetricPeakBeatsBlurryNoisyNeighbor)
+	{
+		using namespace TdV2M1SynthNs;
+		const int W = 128, H = 128, cellPx = kCanonicalBlockPx;
+		const int cw = W / cellPx, ch = H / cellPx;
+
+		TdV2Plane gt(W, H, 0.0), prevClean(W, H, 0.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+			{
+				gt.at(x, y) = 512.0 + MultiFreqTexture(x, y);
+				prevClean.at(x, y) = DeadZoneQuantize(gt.at(x, y), 512.0, 4.0);
+			}
+
+		const TdV2Plane nextBlurred = GaussianBlur(gt, 2.0);
+		TdV2Plane nextClean(W, H, 0.0);
+		std::mt19937 rngNext(20261207u);
+		std::uniform_real_distribution<double> uNext(-12.0, 12.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+				nextClean.at(x, y) = nextBlurred.at(x, y) + uNext(rngNext);
+
+		TdV2Plane valBiPred(W, H, 0.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+				valBiPred.at(x, y) = DeadZoneQuantize(0.55 * gt.at(x, y) + 0.45 * nextBlurred.at(x, y), 512.0, 16.0);
+
+		const TdV2Plane valSoft = GaussianBlur(gt, 2.4);
+		TdV2Plane valPosC12(W, H, 0.0);
+		std::mt19937 rngCur(20261208u);
+		std::uniform_real_distribution<double> uCur(-8.0, 8.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+				valPosC12.at(x, y) = DeadZoneQuantize(valSoft.at(x, y), 512.0, 16.0) + uCur(rngCur);
+
+		const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+		auto verifyRegime = [&](const char* label, const TdV2Plane& valPlane, bool expectNegC12)
+		{
+			const ActiveRect ar = ActiveRect::Full(W, H);
+			const ThreeBandPlanes curB = DecomposeActiveBands(valPlane, ar);
+			const ThreeBandPlanes prevB = DecomposeActiveBands(prevClean, ar);
+			const ThreeBandPlanes nextB = DecomposeActiveBands(nextClean, ar);
+			double c12M = 0.0;
+			size_t nPx = 0;
+			for (int y = 16; y < H - 16; ++y)
+				for (int x = 16; x < W - 16; ++x)
+				{
+					c12M += (curB.M.at(x, y) - prevB.M.at(x, y)) * (curB.M.at(x, y) - nextB.M.at(x, y));
+					++nPx;
+				}
+			c12M /= static_cast<double>(nPx);
+			if (expectNegC12)
+				Assert::IsTrue(c12M < 0.0, WMsg("%s expected C_12 < 0, got %.3f", label, c12M).c_str());
+			else
+				Assert::IsTrue(c12M >= 0.0, WMsg("%s expected C_12 >= 0, got %.3f", label, c12M).c_str());
+
+			auto runOne = [&](bool enableM1B) -> FrameProcessResult
+			{
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.pixelBoundKappa = 3.0;
+				cfg.enableAsymmetricBlindC = enableM1B;
+				TdV2ReferenceEngine eng(cfg);
+				FrameProcessInput in;
+				in.seq = 1;
+				in.receivedY = valPlane;
+				in.hasCleanSplit = true;
+				in.cleanY = valPlane;
+				in.hasStepPrior = true;
+				in.estimatedStepDelta = 16.0;
+				in.deadZonePhi = kDeadZonePhiInter;
+				in.zeroCoeffFraction = 0.5;
+				in.prevPeak.cleanPlane = &prevClean;
+				in.prevPeak.motion = &mfZero;
+				in.nextPeak.cleanPlane = &nextClean;
+				in.nextPeak.motion = &mfZero;
+				StandInRegistry si;
+				return eng.ProcessFrame(in, &si);
+			};
+
+			const FrameProcessResult resLegacy = runOne(false);
+			const FrameProcessResult resM1B = runOne(true);
+
+			auto evalStats = [&](const FrameProcessResult& r, double& mse, double& wPrevAvg, double& wNextMax)
+			{
+				double mseSum = 0.0;
+				size_t pCnt = 0;
+				for (int y = 16; y < H - 16; ++y)
+					for (int x = 16; x < W - 16; ++x)
+					{
+						const double e = r.outputY.at(x, y) - gt.at(x, y);
+						mseSum += e * e;
+						++pCnt;
+					}
+				mse = mseSum / static_cast<double>(pCnt);
+				double wPM = 0.0, wNM = 0.0, wPH = 0.0, wNH = 0.0;
+				size_t cCnt = 0;
+				for (int cy = 1; cy < ch - 1; ++cy)
+					for (int cx = 1; cx < cw - 1; ++cx)
+					{
+						const size_t ci = static_cast<size_t>(cy) * cw + cx;
+						wPM += r.lumaCellWeights[1][0][ci];
+						wNM += r.lumaCellWeights[1][1][ci];
+						wPH += r.lumaCellWeights[2][0][ci];
+						wNH += r.lumaCellWeights[2][1][ci];
+						++cCnt;
+					}
+				const double inv = 1.0 / static_cast<double>(cCnt);
+				wPrevAvg = 0.5 * (wPM + wPH) * inv;
+				wNextMax = (std::max)(wNM * inv, wNH * inv);
+			};
+
+			double mseIn = 0.0;
+			{
+				size_t pCnt = 0;
+				for (int y = 16; y < H - 16; ++y)
+					for (int x = 16; x < W - 16; ++x)
+					{
+						const double e = valPlane.at(x, y) - gt.at(x, y);
+						mseIn += e * e;
+						++pCnt;
+					}
+				mseIn /= static_cast<double>(pCnt);
+			}
+			double mseLeg = 0.0, wPLeg = 0.0, wNLeg = 0.0;
+			double mseM1B = 0.0, wPM1B = 0.0, wNM1B = 0.0;
+			evalStats(resLegacy, mseLeg, wPLeg, wNLeg);
+			evalStats(resM1B, mseM1B, wPM1B, wNM1B);
+			const double gainLegDb = MseToPsnrGainDb(mseIn, mseLeg);
+			const double gainM1BDb = MseToPsnrGainDb(mseIn, mseM1B);
+
+			Assert::IsTrue(wPM1B >= 0.65, WMsg("%s M1B wPrevAvg=%.3f < 0.65", label, wPM1B).c_str());
+			Assert::IsTrue(wNM1B <= 0.05, WMsg("%s M1B wNextMax=%.3f > 0.05", label, wNM1B).c_str());
+			Assert::IsTrue(gainM1BDb >= 2.0, WMsg("%s M1B gain=%.3f < 2.0 dB", label, gainM1BDb).c_str());
+			Assert::IsTrue((wNLeg > 0.15) || ((gainM1BDb - gainLegDb) > 1.0),
+				WMsg("%s legacy negative control must leak wNext>0.15 or lose >1.0 dB (wNLeg=%.3f, dGain=%.3f)",
+					label, wNLeg, gainM1BDb - gainLegDb).c_str());
+		};
+
+		verifyRegime("RegimeA_PosC12", valPosC12, false);
+		verifyRegime("RegimeB_NegC12", valBiPred, true);
+	}
+
+	// =========================================================================
+	// 3. M1B-4: DpbHeldOutAcceptsLawfulQuantMeanShiftRejectsSceneDrift
+	// =========================================================================
+	TEST_METHOD(DpbHeldOutAcceptsLawfulQuantMeanShiftRejectsSceneDrift)
+	{
+		using namespace TdV2M1SynthNs;
+		const int W = 128, H = 128, cellPx = kCanonicalBlockPx;
+		const int cw = W / cellPx, ch = H / cellPx;
+
+		TdV2Plane anchorFrame(W, H, 0.0), curFrame(W, H, 0.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+			{
+				anchorFrame.at(x, y) = 512.0 + 30.0 * std::sin(2.0 * kPi * (x * 0.15 + y * 0.11));
+				curFrame.at(x, y) = anchorFrame.at(x, y) + ((x < 64) ? 0.5 : 6.0);
+			}
+
+		const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+		auto runDpb = [&](bool enableM1B, size_t& leftRej, size_t& rightRej) -> FrameProcessResult
+		{
+			Config cfg = MakePreset(Preset::Reference, Mode::On);
+			cfg.enableAnchoredCarry = true;
+			cfg.pixelBoundKappa = 1.0;
+			cfg.enableAsymmetricBlindC = enableM1B;
+			TdV2ReferenceEngine eng(cfg);
+			StandInRegistry si;
+
+			FrameProcessInput in0;
+			in0.seq = 0;
+			in0.receivedY = anchorFrame;
+			in0.hasCleanSplit = true;
+			in0.cleanY = anchorFrame;
+			in0.isConfirmedPeak = true;
+			in0.hasStepPrior = true;
+			in0.estimatedStepDelta = 8.0;
+			in0.deadZonePhi = kUniformRoundingPhi;
+			eng.ProcessFrame(in0, &si);
+
+			in0.seq = 1;
+			in0.isConfirmedPeak = false;
+			eng.ProcessFrame(in0, &si);
+
+			FrameProcessInput in2;
+			in2.seq = 2;
+			in2.receivedY = curFrame;
+			in2.hasCleanSplit = true;
+			in2.cleanY = curFrame;
+			in2.hasStepPrior = true;
+			in2.estimatedStepDelta = 8.0;
+			in2.deadZonePhi = kUniformRoundingPhi;
+			in2.hasAnchorComposedMotion = true;
+			in2.anchorComposedMotion = mfZero;
+			const FrameProcessResult r = eng.ProcessFrame(in2, &si);
+
+			leftRej = 0;
+			rightRej = 0;
+			const auto& reseed = eng.AnchorReseedCells();
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				for (int cx = 0; cx <= 2; ++cx)
+					if (reseed[static_cast<size_t>(cy) * cw + cx] != 0u) ++leftRej;
+				for (int cx = 5; cx < cw; ++cx)
+					if (reseed[static_cast<size_t>(cy) * cw + cx] != 0u) ++rightRej;
+			}
+			return r;
+		};
+
+		const size_t expectedHalf = static_cast<size_t>(ch * 3);
+		size_t legLeft = 0, legRight = 0, m1bLeft = 0, m1bRight = 0;
+		const FrameProcessResult rLeg = runDpb(false, legLeft, legRight);
+		const FrameProcessResult rM1B = runDpb(true, m1bLeft, m1bRight);
+
+		Assert::IsTrue(rLeg.anchoredCarryUsed && rM1B.anchoredCarryUsed, L"Anchored carry must engage");
+		Assert::AreEqual(expectedHalf, legLeft, L"Pre-fix gains.low negative control must reject lawful 0.5-code cells");
+		Assert::AreEqual(static_cast<size_t>(0), m1bLeft, L"M1B H_L(0)=1.0 must accept lawful 0.5-code DC quant shift");
+		Assert::AreEqual(expectedHalf, m1bRight, L"M1B must reject >3sigma scene luminance drift");
+	}
+
+	// =========================================================================
+	// 4. Default-OFF Invariants + D3D11 WARP Shader Compile & CPU==GPU Parity
+	// =========================================================================
+	BEGIN_TEST_METHOD_ATTRIBUTE(DefaultOffBitIdentityAndWarpShaderCompileParity)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(DefaultOffBitIdentityAndWarpShaderCompileParity)
+	{
+		using namespace TdV2M1SynthNs;
+		// Verify default Config{} switches are strictly OFF.
+		const Config defCfg{};
+		Assert::IsFalse(defCfg.enableEvidenceMotionGate, L"enableEvidenceMotionGate must default to false");
+		Assert::IsFalse(defCfg.enableAsymmetricBlindC, L"enableAsymmetricBlindC must default to false");
+
+		WarpContext ctx;
+		const int W = 128, H = 128, cellPx = kCanonicalBlockPx;
+		const int cw = W / cellPx, ch = H / cellPx;
+
+		TdV2Plane gt(W, H, 0.0), val(W, H, 0.0), prevP(W, H, 0.0), nextP(W, H, 0.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+			{
+				gt.at(x, y) = 512.0 + MultiFreqTexture(x, y);
+				prevP.at(x, y) = DeadZoneQuantize(gt.at(x, y), 512.0, 4.0);
+			}
+		const TdV2Plane nextBlur = GaussianBlur(gt, 2.0);
+		std::mt19937 rng(42u);
+		std::uniform_real_distribution<double> uN(-12.0, 12.0);
+		for (int y = 0; y < H; ++y)
+			for (int x = 0; x < W; ++x)
+			{
+				nextP.at(x, y) = nextBlur.at(x, y) + uN(rng);
+				val.at(x, y) = DeadZoneQuantize(0.55 * gt.at(x, y) + 0.45 * nextBlur.at(x, y), 512.0, 16.0);
+			}
+
+		CellMotionField mfPrev = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+		CellMotionField mfNext = mfPrev;
+		mfPrev.fbErrorPx.assign(static_cast<size_t>(cw * ch), 0.05);
+		mfNext.fbErrorPx.assign(static_cast<size_t>(cw * ch), 0.05);
+		for (int cy = 2; cy <= 5; ++cy)
+			for (int cx = 2; cx <= 5; ++cx)
+			{
+				const size_t ci = static_cast<size_t>(cy) * cw + cx;
+				mfPrev.cls[ci] = RegionMotionClass::Object;
+				mfNext.cls[ci] = RegionMotionClass::Object;
+				mfPrev.vx[ci] = -4.0;
+				mfNext.vx[ci] = 4.0;
+				if (cx == 2 || cx == 5 || cy == 2 || cy == 5)
+				{
+					mfPrev.fbErrorPx[ci] = 1.5;
+					mfNext.fbErrorPx[ci] = 1.5;
+				}
+			}
+
+		const int cW = W / 2, cH = H / 2;
+		TdV2Plane cbVal(cW, cH, 0.0), crVal(cW, cH, 0.0), cbPrev(cW, cH, 0.0), crPrev(cW, cH, 0.0);
+		for (int y = 0; y < cH; ++y)
+			for (int x = 0; x < cW; ++x)
+			{
+				const double sCb = 512.0 + 0.5 * MultiFreqTexture(x * 2, y * 2);
+				const double sCr = 512.0 + 0.5 * MultiFreqTexture(y * 2, x * 2);
+				cbPrev.at(x, y) = DeadZoneQuantize(sCb, 512.0, 4.0);
+				crPrev.at(x, y) = DeadZoneQuantize(sCr, 512.0, 4.0);
+				cbVal.at(x, y) = DeadZoneQuantize(sCb, 512.0, 16.0);
+				crVal.at(x, y) = DeadZoneQuantize(sCr, 512.0, 16.0);
+			}
+		const TdV2Plane cbNext = GaussianBlur(cbPrev, 2.0);
+		const TdV2Plane crNext = GaussianBlur(crPrev, 2.0);
+
+		for (int pIdx = 0; pIdx < 2; ++pIdx)
+		{
+			const Preset preset = (pIdx == 0) ? Preset::Reference : Preset::RealTime;
+			for (int mIdx = 0; mIdx < 2; ++mIdx)
+			{
+				const bool m1On = (mIdx == 1);
+				Config cfg = MakePreset(preset, Mode::On);
+				cfg.enableAnchoredCarry = true;
+				cfg.enableEvidenceMotionGate = m1On;
+				cfg.enableAsymmetricBlindC = m1On;
+				cfg.enableSmoothWarpVectors = false;
+
+				TdV2ReferenceEngine cpuEng(cfg);
+				TdV2GpuEngine gpuEng(cfg);
+				StandInRegistry siCpu, siGpu;
+
+				FrameProcessInput in0;
+				in0.seq = 0;
+				in0.receivedY = prevP;
+				in0.hasCleanSplit = true;
+				in0.cleanY = prevP;
+				in0.isConfirmedPeak = true;
+				in0.hasStepPrior = true;
+				in0.estimatedStepDelta = 8.0;
+				in0.deadZonePhi = kUniformRoundingPhi;
+				cpuEng.ProcessFrame(in0, &siCpu);
+				Assert::IsTrue(gpuEng.ProcessFrame(ctx.gpu, ctx.dispatch, in0, nullptr, &siGpu).succeeded);
+
+				in0.seq = 1;
+				in0.isConfirmedPeak = false;
+				cpuEng.ProcessFrame(in0, &siCpu);
+				Assert::IsTrue(gpuEng.ProcessFrame(ctx.gpu, ctx.dispatch, in0, nullptr, &siGpu).succeeded);
+
+				FrameProcessInput in2;
+				in2.seq = 2;
+				in2.receivedY = val;
+				in2.hasCleanSplit = true;
+				in2.cleanY = val;
+				in2.hasStepPrior = true;
+				in2.estimatedStepDelta = 16.0;
+				in2.deadZonePhi = kDeadZonePhiInter;
+				in2.zeroCoeffFraction = 0.5;
+				in2.prevPeak.cleanPlane = &prevP;
+				in2.prevPeak.motion = &mfPrev;
+				in2.nextPeak.cleanPlane = &nextP;
+				in2.nextPeak.motion = &mfNext;
+				in2.hasAnchorComposedMotion = true;
+				in2.anchorComposedMotion = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+				const FrameProcessResult c2 = cpuEng.ProcessFrame(in2, &siCpu);
+				const GpuProcessResult g2 = gpuEng.ProcessFrame(ctx.gpu, ctx.dispatch, in2, nullptr, &siGpu);
+				Assert::IsTrue(g2.succeeded, WMsg("Luma GPU failed preset=%d m1=%d: %s", pIdx, mIdx, g2.lastError.c_str()).c_str());
+				double maxDiffLu = 0.0;
+				for (size_t i = 0; i < c2.outputY.v.size(); ++i)
+					maxDiffLu = (std::max)(maxDiffLu, std::fabs(c2.outputY.v[i] - g2.outputY.v[i]));
+				Assert::IsTrue(maxDiffLu < 0.05, WMsg("Luma CPU==GPU diff=%.5f preset=%d m1=%d", maxDiffLu, pIdx, mIdx).c_str());
+				gpuEng.Release(ctx.gpu);
+
+				TdV2ChromaEngine chCpu(cfg);
+				TdV2ChromaGpuEngine chGpu(cfg);
+				StandInRegistry siChCpu, siChGpu;
+
+				ChromaProcessInput ci1;
+				ci1.seq = 1;
+				ci1.lumaW = W;
+				ci1.lumaH = H;
+				ci1.deliveredFormat = DeliveredChromaFormat::Yuv420;
+				ci1.codedSubsampling = ChromaSubsampling::Yuv420;
+				ci1.receivedCb = cbVal;
+				ci1.receivedCr = crVal;
+				ci1.hasCleanSplit = true;
+				ci1.cleanCb = cbVal;
+				ci1.cleanCr = crVal;
+				ci1.prevPeak.cleanCb = &cbPrev;
+				ci1.prevPeak.cleanCr = &crPrev;
+				ci1.prevPeak.lumaMotion = &mfPrev;
+				ci1.nextPeak.cleanCb = &cbNext;
+				ci1.nextPeak.cleanCr = &crNext;
+				ci1.nextPeak.lumaMotion = &mfNext;
+				ci1.hasStepPrior = true;
+				ci1.estimatedStepDelta = 16.0;
+				ci1.deadZonePhi = kDeadZonePhiInter;
+				ci1.zeroCoeffFraction = 0.5;
+				const ChromaProcessResult cc1 = chCpu.ProcessFrame(ci1, &siChCpu);
+				const ChromaGpuProcessResult cg1 = chGpu.ProcessChromaPlanes(ctx.gpu, ctx.dispatch, ci1, nullptr, &siChGpu);
+				Assert::IsTrue(cg1.succeeded, WMsg("Chroma GPU failed preset=%d m1=%d: %s", pIdx, mIdx, cg1.lastError.c_str()).c_str());
+				double maxDiffCh = 0.0;
+				for (size_t i = 0; i < cc1.outputCb.v.size(); ++i)
+				{
+					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCb.v[i] - cg1.outputCb.v[i]));
+					maxDiffCh = (std::max)(maxDiffCh, std::fabs(cc1.outputCr.v[i] - cg1.outputCr.v[i]));
+				}
+				const double chTol = m1On ? 0.05 : 0.50;
+				Assert::IsTrue(maxDiffCh < chTol, WMsg("Chroma CPU==GPU diff=%.5f preset=%d m1=%d", maxDiffCh, pIdx, mIdx).c_str());
+				chGpu.Release(ctx.gpu);
+			}
+		}
+
+		// Chroma GPU kPassChromaAnchorVeto M1B-4 (0.5-code lawful shift accepted vs 6.0-code drift rejected):
+		{
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RG32F);
+			auto uploadRG = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			{
+				pl_tex_params tp{};
+				tp.w = cb.w; tp.h = cb.h; tp.format = fmtRG32;
+				tp.sampleable = true; tp.storable = true; tp.host_writable = true;
+				pl_tex t = pl_tex_create(ctx.gpu, &tp);
+				Assert::IsNotNull(t);
+				std::vector<float> buf(cb.v.size() * 2u, 0.0f);
+				for (size_t i = 0; i < cb.v.size(); ++i)
+				{
+					buf[2u * i] = static_cast<float>(cb.v[i]);
+					buf[2u * i + 1u] = static_cast<float>(cr.v[i]);
+				}
+				pl_tex_transfer_params xfer{};
+				xfer.tex = t; xfer.ptr = buf.data();
+				Assert::IsTrue(pl_tex_upload(ctx.gpu, &xfer));
+				return t;
+			};
+			TdV2Plane ancCb(cW, cH, 0.0), curCb(cW, cH, 0.0);
+			for (int y = 0; y < cH; ++y)
+				for (int x = 0; x < cW; ++x)
+				{
+					ancCb.at(x, y) = 512.0 + 24.0 * std::sin(2.0 * kPi * (x * 0.25 + y * 0.17));
+					curCb.at(x, y) = ancCb.at(x, y) + ((x < cW / 2) ? 0.5 : 6.0);
+				}
+			pl_tex tAnc = uploadRG(ancCb, ancCb);
+			pl_tex tCur = uploadRG(curCb, curCb);
+			pl_tex_params dpOut{}; dpOut.w = cW; dpOut.h = cH; dpOut.format = fmtRG32; dpOut.sampleable = true; dpOut.storable = true;
+			pl_tex tOutD = pl_tex_create(ctx.gpu, &dpOut);
+			const CellMotionField mfZero = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			for (int mIdx = 0; mIdx < 2; ++mIdx)
+			{
+				Config cfg = MakePreset(Preset::Reference, Mode::On);
+				cfg.enableDpbDetailBankV2 = true;
+				cfg.enableAnchoredCarry = true;
+				cfg.pixelBoundKappa = 1.0;
+				cfg.enableAsymmetricBlindC = (mIdx == 1);
+				TdV2ChromaGpuEngine chAncGpu(cfg);
+				StandInRegistry si;
+				ChromaGpuInput g0{};
+				g0.seq = 0; g0.lumaW = W; g0.lumaH = H;
+				g0.deliveredFormat = DeliveredChromaFormat::Yuv420; g0.codedSubsampling = ChromaSubsampling::Yuv420;
+				g0.receivedTex = tAnc; g0.cleanUvTex = tAnc; g0.hasCleanSplit = true; g0.isAnchorFrame = true;
+				g0.hasStepPrior = true; g0.estimatedStepDelta = 8.0; g0.deadZonePhi = kUniformRoundingPhi;
+				ChromaGpuOutput o0{}; o0.outCodedDeltaTex = tOutD; o0.readbackCellDiagnostics = true;
+				Assert::IsTrue(chAncGpu.ProcessChromaGpu(ctx.gpu, ctx.dispatch, g0, o0, nullptr, &si));
+
+				ChromaGpuInput g1 = g0;
+				g1.seq = 1; g1.isAnchorFrame = false; g1.receivedTex = tCur; g1.cleanUvTex = tCur;
+				g1.hasAnchorMotion = true; g1.anchorLumaMotion = &mfZero;
+				ChromaGpuOutput o1{}; o1.outCodedDeltaTex = tOutD; o1.readbackCellDiagnostics = true;
+				Assert::IsTrue(chAncGpu.ProcessChromaGpu(ctx.gpu, ctx.dispatch, g1, o1, nullptr, &si));
+				if (mIdx == 0)
+					Assert::IsTrue(o1.anchorHeldOutVetoCells >= 48u, L"Legacy Chroma anchor veto must reject lawful 0.5-code cells");
+				else
+					Assert::IsTrue(o1.anchorHeldOutVetoCells >= 24u && o1.anchorHeldOutVetoCells <= 40u,
+						L"M1B Chroma anchor veto must accept lawful left half and reject drift right half");
+				chAncGpu.Release(ctx.gpu);
+			}
+			pl_tex_destroy(ctx.gpu, &tAnc);
+			pl_tex_destroy(ctx.gpu, &tCur);
+			pl_tex_destroy(ctx.gpu, &tOutD);
+		}
+
+		// Standalone kPassAnchorHeldOutCheck WARP compile & dispatch check:
+		{
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::RGBA32F);
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R16);
+			auto mkTex = [&](int tw, int th, pl_fmt f, bool storable) -> pl_tex
+			{
+				pl_tex_params tp{};
+				tp.w = tw; tp.h = th; tp.format = f; tp.sampleable = true; tp.storable = storable;
+				return pl_tex_create(ctx.gpu, &tp);
+			};
+			pl_tex tCur = mkTex(64, 64, fmtRGBA32, false);
+			pl_tex tRef = mkTex(64, 64, fmtRGBA32, false);
+			pl_tex tFlg = mkTex(64, 64, fmtR16, false);
+			pl_tex tPri = mkTex(4, 4, fmtRGBA32, false);
+			pl_tex tBarIn = mkTex(4, 4, fmtR32, false);
+			pl_tex tBarOut = mkTex(4, 4, fmtR32, true);
+			pl_tex tMg = mkTex(12, 4, fmtRGBA32, false);
+			std::string hdr = "#define TD_W 64\n#define TD_H 64\n#define TD_CW 4\n#define TD_CH 4\n#define TD_CELL_PX 16\n"
+			                  "#define TD_HALF_W 32\n#define TD_HALF_H 32\n"
+			                  "#define TD_COMPACT_BANDS 0\n#define TD_GAIN_LOW 0.01273\n"
+			                  "#define TD_STEP_SCALE_MIN 0.0625\n#define TD_STEP_SCALE_MAX 16.0\n";
+			hdr += Shaders::kCoreHelpers;
+			hdr += Shaders::kBandFetchHelpers;
+			hdr += Shaders::kPassAnchorHeldOutHeader;
+			pl_shader_desc dAho[9] = {
+				VpvGpu::Sampled("cur_bands", tCur), VpvGpu::Sampled("ref_bands_0", tRef),
+				VpvGpu::Sampled("ref_bands_1", tRef), VpvGpu::Sampled("ref_bands_2", tRef),
+				VpvGpu::Sampled("ref_flags", tFlg), VpvGpu::Sampled("cell_prior", tPri),
+				VpvGpu::Sampled("motion_gate_in", tMg), VpvGpu::Sampled("anchor_barred_in", tBarIn),
+				VpvGpu::Storage("anchor_barred_out", tBarOut)
+			};
+			float f0 = 0.0f, f64 = 64.0f, f32 = 32.0f, f1 = 1.0f, f2 = 2.0f, fQ = 1.0f / 12.0f;
+			pl_shader_var vars[15] = {
+				VpvGpu::Var("u_ax0", &f0), VpvGpu::Var("u_ay0", &f0), VpvGpu::Var("u_ax1", &f64), VpvGpu::Var("u_ay1", &f64),
+				VpvGpu::Var("u_hax0", &f0), VpvGpu::Var("u_hay0", &f0), VpvGpu::Var("u_hax1", &f32), VpvGpu::Var("u_hay1", &f32),
+				VpvGpu::Var("u_anchor_ref_idx", &f0), VpvGpu::Var("u_mid_noise_floor", &fQ),
+				VpvGpu::Var("u_a2_total_var", &f2), VpvGpu::Var("u_base_quant_var", &fQ),
+				VpvGpu::Var("u_cell_prior_has_step_scale", &f0), VpvGpu::Var("u_kappa", &f1),
+				VpvGpu::Var("u_enable_asym_blind_c", &f1)
+			};
+			Assert::IsTrue(
+				VpvGpu::Pass(ctx.dispatch, "td_v2_m1_anchor_held_out", hdr, Shaders::kPassAnchorHeldOutCheck, dAho, 9, vars, 15, 4, 4, 0, 16, 16),
+				L"Standalone kPassAnchorHeldOutCheck must compile and dispatch cleanly on D3D11 WARP");
+			for (pl_tex* pt : { &tCur, &tRef, &tFlg, &tPri, &tBarIn, &tBarOut, &tMg })
+				if (*pt) pl_tex_destroy(ctx.gpu, pt);
+		}
+	}
+};
+
+} // namespace Tests
