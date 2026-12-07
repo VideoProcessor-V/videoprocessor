@@ -145,7 +145,10 @@ namespace FastObjectHostWiringTestsNs
 				SetRaisingExternalDemand(h, o, c, p, reason);
 			}
 
-			const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void*) const override { return &windowBoard_; }
+			const VpSkeleton::QueueWindowBoard* WindowBoardOf(const void*) const override
+			{
+				return returnNullBoard ? nullptr : &windowBoard_;
+			}
 
 			Vpv::Skeleton::FrameMemo MemoFor(const void* host, uint64_t seq) override
 			{
@@ -172,6 +175,7 @@ namespace FastObjectHostWiringTestsNs
 				return out.valid;
 			}
 
+			bool returnNullBoard = false;
 			int demandSetCalls = 0;
 			int demandClearCalls = 0;
 			int aheadDemandCalls = 0;
@@ -638,16 +642,29 @@ namespace FastObjectHostWiringTestsNs
 				Assert::AreEqual(0u, st.maxQueueDrops, L"Quiet run must have 0 async queue drops");
 			}
 
-			// 10x under synthetic CPU background load (Rule 3)
+			// 10x under synthetic CPU background load (Rule 3; RAII joiner prevents std::terminate on assert failure)
 			std::atomic<bool> stopLoad{ false };
 			std::atomic<uint64_t> sink{ 0u };
 			const unsigned hw = std::thread::hardware_concurrency();
 			const unsigned numLoadThreads = (std::max)(2u, (std::min)(8u, hw / 2u));
-			std::vector<std::thread> loadThreads;
-			loadThreads.reserve(numLoadThreads);
+			struct ScopedLoadThreads
+			{
+				std::atomic<bool>& stop;
+				std::vector<std::thread> threads;
+				~ScopedLoadThreads()
+				{
+					stop.store(true, std::memory_order_relaxed);
+					for (std::thread& th : threads)
+					{
+						if (th.joinable())
+							th.join();
+					}
+				}
+			} loadGuard{ stopLoad, {} };
+			loadGuard.threads.reserve(numLoadThreads);
 			for (unsigned t = 0; t < numLoadThreads; ++t)
 			{
-				loadThreads.emplace_back([&stopLoad, &sink, t]()
+				loadGuard.threads.emplace_back([&stopLoad, &sink, t]()
 				{
 					double acc = 1.0 + static_cast<double>(t);
 					while (!stopLoad.load(std::memory_order_relaxed))
@@ -655,7 +672,7 @@ namespace FastObjectHostWiringTestsNs
 						for (int k = 0; k < 2048; ++k)
 							acc = std::sin(acc) * 1.0001 + std::cos(acc * 0.5);
 					}
-					sink.fetch_add(static_cast<uint64_t>(std::fabs(acc) * 1000.0), std::memory_order_relaxed);
+					sink.fetch_add(1u + static_cast<uint64_t>(std::fabs(acc) * 1000.0), std::memory_order_relaxed);
 				});
 			}
 
@@ -667,9 +684,283 @@ namespace FastObjectHostWiringTestsNs
 			}
 
 			stopLoad.store(true, std::memory_order_relaxed);
-			for (std::thread& th : loadThreads)
-				th.join();
-			Assert::IsTrue(sink.load() >= 0u);
+			for (std::thread& th : loadGuard.threads)
+			{
+				if (th.joinable())
+					th.join();
+			}
+			Assert::IsTrue(sink.load() > 0u, L"Synthetic CPU background load threads must actually execute work");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentTrackSetVsReleaseAndSettingsOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentTrackSetVsReleaseAndSettingsOff)
+		{
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize");
+
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 8; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 12.0 * t, 180.0, 4.5, 12.0, 0.0, true, false));
+			}
+
+			FastObjectHostConnection conn;
+			std::atomic<bool> stopReaders{ false };
+			std::atomic<uint64_t> totalReads{ 0u };
+			struct ScopedReaderThreads
+			{
+				std::atomic<bool>& stop;
+				std::vector<std::thread> threads;
+				~ScopedReaderThreads()
+				{
+					stop.store(true, std::memory_order_relaxed);
+					for (std::thread& th : threads)
+					{
+						if (th.joinable())
+							th.join();
+					}
+				}
+			} readerGuard{ stopReaders, {} };
+
+			for (int r = 0; r < 2; ++r)
+			{
+				readerGuard.threads.emplace_back([&]()
+				{
+					FastObjectTrackSet ts;
+					uint64_t iter = 0u;
+					while (!stopReaders.load(std::memory_order_relaxed))
+					{
+						(void)conn.TrackSetForFrame(1u + (iter % 8u), ts);
+						(void)conn.LatestTrackSet(ts);
+						totalReads.fetch_add(1u, std::memory_order_relaxed);
+						++iter;
+					}
+				});
+			}
+
+			VpvRenderer::Fields onSettings;
+			onSettings.fastObjects = true;
+			VpvRenderer::Fields offSettings;
+			offSettings.fastObjects = false;
+			int hostKey = 0;
+
+			for (int cycle = 0; cycle < 6; ++cycle)
+			{
+				for (uint64_t seq = 1; seq <= 6; ++seq)
+				{
+					demand.SetHighestSealed((std::min<uint64_t>)(8u, seq + 3u));
+					demand.PublishWindow(seq, 3u);
+					FastObjectHostConnection::Frame f;
+					f.settings = &onSettings; f.host = &hostKey; f.seq = seq;
+					f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+					f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+					f.resyncGeneration = static_cast<uint64_t>(cycle + 1); f.pairVectorsValid = true;
+					f.device = dev.Get(); f.context = ctx.Get(); f.demand = &demand;
+					conn.OnFrame(f);
+					SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+				}
+				if ((cycle & 1) == 0)
+					conn.Release();
+				else
+					conn.OnSettingsApplied(&offSettings, false);
+			}
+
+			stopReaders.store(true, std::memory_order_relaxed);
+			for (std::thread& th : readerGuard.threads)
+			{
+				if (th.joinable())
+					th.join();
+			}
+			Assert::IsTrue(totalReads.load() > 0u, L"Concurrent reader threads must exercise TrackSetForFrame");
+			Assert::AreEqual(size_t(0), conn.AllocatedVramBytes(), L"Teardown must release all VRAM");
+			Assert::IsFalse(conn.Active(), L"Connection must be inactive after Release/OnSettingsApplied(off)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AheadFrontierSceneCutPreservesPreCutResolution)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AheadFrontierSceneCutPreservesPreCutResolution)
+		{
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize");
+
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				MockFrameData fd = MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 12.0 * t, 180.0, 4.5, 12.0, 0.0, true, false);
+				if (seq == 10u)
+					fd.sf.cut = true;
+				demand.SetFrame(seq, std::move(fd));
+			}
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+			int preCutValid6to8 = 0;
+			bool cutAbstainedAt10 = false;
+
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				demand.SetHighestSealed((std::min<uint64_t>)(12u, seq + 3u));
+				demand.PublishWindow(seq, 3u);
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings; f.host = &hostKey; f.seq = seq;
+				f.nextSeq = (seq < 12u) ? (seq + 1u) : 0u;
+				f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u; f.pairVectorsValid = true;
+				f.device = dev.Get(); f.context = ctx.Get(); f.demand = &demand;
+				conn.OnFrame(f);
+
+				FastObjectTrackSet ts;
+				if (conn.TrackSetForFrame(seq, ts))
+				{
+					if (seq >= 6u && seq <= 8u && ts.diag.validTracks > 0u)
+						++preCutValid6to8;
+					if (seq == 10u && (ts.abstainReason & AbstainReason::SceneDiscontinuity) != 0u && ts.count == 0u)
+						cutAbstainedAt10 = true;
+				}
+				SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+			}
+			conn.Release();
+			Assert::AreEqual(3, preCutValid6to8, L"Ahead-frontier sceneDiscontinuity at seq+3 must not overtake pre-cut GPU frames");
+			Assert::IsTrue(cutAbstainedAt10, L"Cut frame 10 must abstain cleanly with SceneDiscontinuity");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResyncSeekNoStaleReadbackCollision)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResyncSeekNoStaleReadbackCollision)
+		{
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize");
+
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 10; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 12.0 * t, 110.0, 4.5, 12.0, 0.0, true, false));
+			}
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+
+			for (uint64_t seq = 1; seq <= 5; ++seq)
+			{
+				demand.SetHighestSealed((std::min<uint64_t>)(10u, seq + 3u));
+				demand.PublishWindow(seq, 3u);
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings; f.host = &hostKey; f.seq = seq;
+				f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u; f.pairVectorsValid = true;
+				f.device = dev.Get(); f.context = ctx.Get(); f.demand = &demand;
+				conn.OnFrame(f);
+				if (seq < 5u)
+					SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+			}
+
+			for (uint64_t seq = 1; seq <= 10; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 12.0 * t, 250.0, 4.5, 12.0, 0.0, true, false));
+			}
+
+			int epoch2Valid6to8 = 0;
+			int staleUpperContaminations = 0;
+			for (uint64_t seq = 1; seq <= 10; ++seq)
+			{
+				demand.SetHighestSealed((std::min<uint64_t>)(10u, seq + 3u));
+				demand.PublishWindow(seq, 3u);
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings; f.host = &hostKey; f.seq = seq;
+				f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+				f.resyncGeneration = 2u; f.pairVectorsValid = true;
+				f.device = dev.Get(); f.context = ctx.Get(); f.demand = &demand;
+				conn.OnFrame(f);
+
+				FastObjectTrackSet ts;
+				if (conn.TrackSetForFrame(seq, ts))
+				{
+					for (uint32_t i = 0; i < ts.count; ++i)
+					{
+						if (ts.tracks[i].cy < 180.0f)
+							++staleUpperContaminations;
+						if (seq >= 6u && seq <= 8u && ts.tracks[i].state == ValidityState::Valid &&
+							std::fabs(ts.tracks[i].cy - 250.0f) < 20.0f)
+						{
+							++epoch2Valid6to8;
+						}
+					}
+				}
+				SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+			}
+			conn.Release();
+			Assert::AreEqual(0, staleUpperContaminations, L"Pre-resync GPU slots must never collide with post-resync overlapping seq numbers");
+			Assert::AreEqual(3, epoch2Valid6to8, L"Post-resync epoch 2 must lock cleanly onto new trajectory on seq 6..8");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(NullWindowBoardFailsClosedToZeroAhead)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NullWindowBoardFailsClosedToZeroAhead)
+		{
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize");
+
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			demand.returnNullBoard = true;
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 12.0 * t, 180.0, 4.5, 12.0, 0.0, true, false));
+			}
+			demand.SetHighestSealed(12u);
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+			int validHits6to10 = 0;
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings; f.host = &hostKey; f.seq = seq;
+				f.nextSeq = 0u;
+				f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u; f.pairVectorsValid = true;
+				f.device = dev.Get(); f.context = ctx.Get(); f.demand = &demand;
+				f.windowBoard = nullptr;
+				conn.OnFrame(f);
+
+				FastObjectTrackSet ts;
+				if (conn.TrackSetForFrame(seq, ts) && seq >= 6u && seq <= 10u && ts.diag.validTracks > 0u)
+					++validHits6to10;
+				SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+			}
+			conn.Release();
+			Assert::AreEqual(0, validHits6to10, L"Null QueueWindowBoard must fail closed to effAhead == 0");
 		}
 	};
 }
