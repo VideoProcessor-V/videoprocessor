@@ -2153,6 +2153,10 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectHostConnection.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectResidualTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
@@ -2174,6 +2178,11 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectAuditFixTests.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <LanguageStandard>stdcpp17</LanguageStandard>
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectHostWiringTests.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
@@ -2202,6 +2211,7 @@
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectOverlay.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectTracker.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectGpu.h" />
+    <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectHostConnection.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectSharedCamera.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\FastObjectFallbacks.h" />
     <ClInclude Include="..\VP-V\modules\motion\estimation\fast_objects\tests\FastObjectSynthScenes.h" />

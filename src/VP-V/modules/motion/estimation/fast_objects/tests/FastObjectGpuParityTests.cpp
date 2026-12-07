@@ -7980,5 +7980,150 @@ namespace VideoProcessorTest
 			uploader.Release();
 			gpu.Release();
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(R16UnormRingUploadParityAndSixXBandwidthCut)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(R16UnormRingUploadParityAndSixXBandwidthCut)
+		{
+			using namespace FastObjects;
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"D3D11 WARP must be available");
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader legacyUp;
+			FastObjectGpuUploader ringUp;
+			std::string why;
+			Assert::IsTrue(gpu.Init(rig.warp.device.Get(), &why));
+			Assert::IsTrue(legacyUp.Init(rig.warp.device.Get(), &why));
+			Assert::IsTrue(ringUp.Init(rig.warp.device.Get(), &why));
+
+			const int w = 320, h = 180;
+			const size_t nPix = static_cast<size_t>(w) * static_cast<size_t>(h);
+			const int numFrames = 10;
+			auto toU16 = [](float v) -> uint16_t {
+				return static_cast<uint16_t>(std::lround(std::fmin(1.0f, std::fmax(0.0f, v)) * 65535.0f));
+			};
+			std::vector<std::vector<uint16_t>> u16Frames(numFrames, std::vector<uint16_t>(nPix, toU16(0.25f)));
+			std::vector<std::vector<float>> f32Frames(numFrames, std::vector<float>(nPix, 0.25f));
+
+			for (int f = 0; f < numFrames; ++f)
+			{
+				const double lineX = 60.0 + 2.0 * f;
+				for (int y = 10; y < h - 10; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const double d = std::fabs((static_cast<double>(x) + 0.5) - lineX);
+						float val = 0.25f;
+						if (d < 2.0)
+							val = static_cast<float>(0.25 + 0.65 * std::fmin(1.0, std::fmax(0.0, 2.0 - d)));
+						u16Frames[f][static_cast<size_t>(y) * w + x] = toU16(val);
+					}
+				}
+				const double cxSrc = 200.0 + 20.0 * f;
+				const double cySrc = 180.0;
+				const double radSrc = 4.5;
+				for (int y = 0; y < h; ++y)
+				{
+					const double sy = (static_cast<double>(y) + 0.5) * 2.0;
+					for (int x = 0; x < w; ++x)
+					{
+						const double sx = (static_cast<double>(x) + 0.5) * 2.0;
+						const double dx = sx - cxSrc;
+						const double dy = sy - cySrc;
+						const double r = std::hypot(dx, dy);
+						if (r <= radSrc + 1.0)
+						{
+							const float cov = static_cast<float>(std::fmin(1.0, std::fmax(0.0, (radSrc + 1.0 - r) * 0.5)));
+							const float tex = ((dx >= 0.0) == (dy >= 0.0)) ? 0.95f : 0.70f;
+							const float base = static_cast<float>(u16Frames[f][static_cast<size_t>(y) * w + x]) / 65535.0f;
+							u16Frames[f][static_cast<size_t>(y) * w + x] = toU16(base * (1.0f - cov) + tex * cov);
+						}
+					}
+				}
+				for (size_t i = 0; i < nPix; ++i)
+					f32Frames[f][i] = static_cast<float>(u16Frames[f][i]) / 65535.0f;
+			}
+
+			CameraModel::Params hPan = IdentityHomography();
+			hPan.type = CameraModel::ModelType::Translation;
+			hPan.h[2] = 4.0;
+
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableChromaResidual = false;
+
+			ResidualWorkspace wsLegacy, wsRing;
+			uint64_t steadyLegacyBytes = 0u;
+			uint64_t steadyRingBytes = 0u;
+			uint64_t steadyRingPlanes = 0u;
+
+			for (int f = 1; f < numFrames - 1; ++f)
+			{
+				const uint64_t prevBytesLegacy = legacyUp.LegacyFloatUploadedBytes();
+				const uint64_t prevBytesRing = ringUp.LumaRingUploadedBytes();
+				const uint64_t prevPlanesRing = ringUp.LumaRingPlaneUploads();
+
+				ResidualInput legacyIn;
+				legacyIn.lumaPrev = f32Frames[f - 1].data();
+				legacyIn.lumaCur = f32Frames[f].data();
+				legacyIn.lumaNext = f32Frames[f + 1].data();
+				legacyIn.width = w; legacyIn.height = h; legacyIn.sourceScale = 2.0f;
+				legacyIn.camPrevToCur = hPan; legacyIn.camCurToNext = hPan;
+				legacyIn.camPrevUsable = true; legacyIn.camNextUsable = true;
+				legacyIn.camSigmaPx = 0.5;
+				legacyIn.uniformGrainSigma = 0.01;
+
+				ResidualInput ringIn = legacyIn;
+				ringIn.lumaPrev = nullptr; ringIn.lumaCur = nullptr; ringIn.lumaNext = nullptr;
+				ringIn.lumaPrevU16 = u16Frames[f - 1].data();
+				ringIn.lumaCurU16 = u16Frames[f].data();
+				ringIn.lumaNextU16 = u16Frames[f + 1].data();
+
+				GpuResidualInput gLegacy, gRing;
+				Assert::IsTrue(legacyUp.Upload(rig.warp.context.Get(), cfg, legacyIn, gLegacy, &why));
+				Assert::IsTrue(ringUp.UploadLumaRingU16(rig.warp.context.Get(), cfg, ringIn,
+					static_cast<uint64_t>(f), u16Frames[f - 1].data(),
+					static_cast<uint64_t>(f + 1), u16Frames[f].data(),
+					static_cast<uint64_t>(f + 2), u16Frames[f + 1].data(),
+					gRing, &why));
+
+				GpuReadbackResult rbLegacy, rbRing;
+				Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gLegacy, rbLegacy, static_cast<uint64_t>(f + 1)));
+				Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gRing, rbRing, static_cast<uint64_t>(f + 1)));
+
+				ResidualOutput outLegacy, outRing;
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, legacyIn, rbLegacy, wsLegacy, outLegacy));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, ringIn, rbRing, wsRing, outRing));
+
+				Assert::AreEqual(rbLegacy.totalActiveCells, rbRing.totalActiveCells,
+					L"R16_UNORM rotating ring must match legacy 3x R32_FLOAT active cell count identically");
+				Assert::AreEqual(1u, outLegacy.blobCount);
+				Assert::AreEqual(1u, outRing.blobCount);
+				Assert::IsTrue(std::hypot(outLegacy.blobs[0].cx - outRing.blobs[0].cx,
+					outLegacy.blobs[0].cy - outRing.blobs[0].cy) < 0.05,
+					L"R16_UNORM rotating ring blob centroid must match legacy R32_FLOAT within 0.05 px");
+
+				if (f >= 2)
+				{
+					steadyLegacyBytes += (legacyUp.LegacyFloatUploadedBytes() - prevBytesLegacy);
+					steadyRingBytes += (ringUp.LumaRingUploadedBytes() - prevBytesRing);
+					steadyRingPlanes += (ringUp.LumaRingPlaneUploads() - prevPlanesRing);
+				}
+			}
+
+			Assert::AreEqual(7ull, steadyRingPlanes, L"Steady-state ring must upload exactly 1 R16_UNORM plane per frame");
+			Assert::AreEqual(6ull * steadyRingBytes, steadyLegacyBytes,
+				L"3-slot R16_UNORM rotating ring must cut PCIe upload bandwidth by exactly 6x vs 3x R32_FLOAT");
+			Assert::AreEqual(2u * ringUp.AllocatedVramBytes(), legacyUp.AllocatedVramBytes(),
+				L"3-slot R16_UNORM ring must halve uploader luma VRAM vs 3x R32_FLOAT");
+
+			ringUp.Release();
+			legacyUp.Release();
+			gpu.Release();
+			Assert::AreEqual(static_cast<size_t>(0u), ringUp.AllocatedVramBytes());
+			Assert::AreEqual(static_cast<size_t>(0u), legacyUp.AllocatedVramBytes());
+		}
 	};
 }
