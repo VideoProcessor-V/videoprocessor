@@ -545,6 +545,8 @@ namespace VpFrameAnalysis
 
 	bool ShareViewOf12(uint64_t seq, const VpvAnalysisLumaSource& source, VpSkeleton::SourceFrameView& view, const void* host)
 	{
+		if (seq != 0 && FindSharedViewOf12(seq, source, view, host))
+			return true;   // idempotent: reuse the frame's single 12-bit decode without double-counting analysis.tap12
 		if (!SourceViewOf12(source, view))
 			return false;
 		if (seq == 0)

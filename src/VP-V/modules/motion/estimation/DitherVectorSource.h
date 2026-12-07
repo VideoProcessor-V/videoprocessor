@@ -255,9 +255,10 @@ namespace DitherVectors
 		bool on = false;
 		CompensationWhy why = CompensationWhy::NotConfigured;
 		MotionValidity::Cause cause = MotionValidity::Cause::Gap;   // Discontinuity only
-		bool Automatic() const   // an entry in "Fallbacks engaged" (not a choice, not the stream's first frame)
+		bool Automatic() const   // an entry in "Fallbacks engaged" (not a choice, not explicit vector_demand: off, not the stream's first frame)
 		{
-			return !on && why != CompensationWhy::NotConfigured && why != CompensationWhy::FirstFrame;
+			return !on && why != CompensationWhy::NotConfigured && why != CompensationWhy::FirstFrame &&
+				why != CompensationWhy::EngineOff;
 		}
 	};
 	// The motion engine is off AS A WHOLE (doc 91 D 2026-11-11 06:15: one control): the vector_demand switch off, or the motion

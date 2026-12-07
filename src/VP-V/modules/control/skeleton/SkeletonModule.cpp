@@ -3720,6 +3720,43 @@ namespace Vpv
 			return true;
 		}
 
+		bool SkeletonModule::HasSourceFrame(const void* host, uint64_t seq) const
+		{
+			if (seq == 0)
+				return false;
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st || !st->active.load(std::memory_order_acquire))
+				return false;
+			if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+			{
+				if (const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State())
+				{
+					if (ls->ring)
+					{
+						VpSkeleton::SourceFrameView view;
+						if (ls->ring->Find(seq, &view))
+							return true;
+					}
+					if (ls->table)
+					{
+						if (const VpSkeleton::SlotSet* s4 = ls->table->Find(VpSkeleton::kP4SourceStats))
+							if (s4->PublishedViewOf(seq).present)
+								return true;
+						if (const VpSkeleton::SlotSet* s1 = ls->table->Find(VpSkeleton::kP1HalfLuma))
+							if (s1->PublishedViewOf(seq).present)
+								return true;
+					}
+				}
+			}
+			{
+				std::lock_guard<std::mutex> lock(st->pendingMutex);
+				for (const VpSkeleton::SourceFrameView& v : st->pending)
+					if (v.seq == seq)
+						return true;
+			}
+			return false;
+		}
+
 		SceneAnswer SkeletonModule::SceneOf(const void* host, uint64_t seq) const
 		{
 			SceneAnswer a;
@@ -5080,8 +5117,8 @@ namespace Vpv
 					// U7 v2: a provisional group of this module's own (written by an early reader before frame seq + 1 existed) is judged again.
 					if (sceneStore->PeekScene(seq, already) && !(already.origin == FrameAnalysis::SceneOrigin::Vp && !already.confirmed))
 						st.sceneAlready.fetch_add(1, std::memory_order_relaxed);
-					else if (!sceneStore->HasRecord(seq) || !FillScene(st, seq, nullptr))
-						st.sceneNotReady.fetch_add(1, std::memory_order_relaxed);   // no record to write into, or no pair of P4 records: counted, not classified for nothing
+					else if (!sceneStore->HasRecord(seq) || !HasSourceFrame(st.host, seq) || !FillScene(st, seq, nullptr))
+						st.sceneNotReady.fetch_add(1, std::memory_order_relaxed);   // no record to write into, source frame not tapped yet, or no pair of P4 records: counted, not declined prematurely
 				}
 			}
 			st.renderBeginSeq = seqIn;   // the render-only clock starts here (after the deterministic wait and the seal, which are not render work)

@@ -60,6 +60,7 @@
 
 #include <PresentationConfig.h>
 #include <VP-V/abi/RendererAbiBridge.h>
+#include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/lib/ShortcutDefaults.h>
 #include <VP-V/host/VpvHostState.h>
@@ -67,6 +68,7 @@
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/control/config/TargetShaderPolicy.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
@@ -3319,6 +3321,42 @@ void VpvHostAccess::OnFrameDequeued(
 	}
 	const int frameW = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameWidth()) : 0;
 	const int frameH = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameHeight()) : 0;
+	// On capture_path: gpu (fast queue pop racing OnConvertedPublished) and NativeRgb GPU ingest (which bypasses
+	// ConversionLoop), OnConvertedPublished can miss delivering the CPU SourceFrameView before Begin/AnalyzeScene.
+	// Deliver from the dequeued host-RAM VideoFrame synchronously when the tap wants frames and seq is not yet present.
+	if (!originalOnDequeue && sourceSequence > 0 && state && state->displayMode && !state->dolbyVisionTunnel &&
+		frame.GetData() && VpFrameAnalysis::SourceFrameTap::Wants(s))
+	{
+		Vpv::Skeleton::IExternalDemand* const tapDemand = Vpv::Skeleton::Demand();
+		if (!tapDemand || !tapDemand->HasSourceFrame(s, sourceSequence))
+		{
+			const auto tmpCache = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>();
+			VpvPreparedAnalysisFrame prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+				frame,
+				*state,
+				nullptr,
+				tmpCache,
+				AnalysisSourceProfile::QueuedCapture,
+				frameGeneration,
+				false,
+				false);
+			if (prepared.source.IsValid())
+			{
+				prepared.source.limitedDomain = s->vpvSettings.sourceCodingFixes;
+				prepared.source.fullRangeYuv = prepared.source.limitedDomain &&
+					prepared.source.range == AnalysisLumaRange::Full &&
+					prepared.source.format != AnalysisLumaFormat::NativeRgb &&
+					prepared.source.format != AnalysisLumaFormat::SdrTunnelRgb;
+				VpFrameAnalysis::DecodeSharedLuma(prepared.source);
+				VpSkeleton::SourceFrameView view;
+				if (VpFrameAnalysis::SourceViewOf(prepared.source, view))
+				{
+					view.seq = sourceSequence;
+					VpFrameAnalysis::SourceFrameTap::Deliver(s, view);
+				}
+			}
+		}
+	}
 	RendererExtension::NotifyFrame(
 		RendererExtension::FramePhase::Begin,
 		s,
@@ -3894,7 +3932,36 @@ SceneDetectorResult VpvHostAccess::AnalyzeScene(
 	Vpv::Skeleton::SceneAnswer answer;
 	answer.why = "no skeleton module";
 	if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+	{
+		// Cover DV tunnel frames and first frames after raising-demand Reconcile (e.g. capture_path: gpu with
+		// frame_analysis_store=off) where seq was not delivered before Begin, so P1/P4/U7 never starve on GPU capture.
+		if (sourceSequence > 0 && VpFrameAnalysis::SourceFrameTap::Wants(s) && !demand->HasSourceFrame(s, sourceSequence))
+		{
+			::ComputeOnce::FrameScope tapScope(static_cast<int64_t>(sourceSequence), "frame-analysis", 0);
+			VpSkeleton::SourceFrameView view;
+			bool haveView = false;
+			if (vpvSource.format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+			{
+				haveView = VpFrameAnalysis::ShareViewOf12(sourceSequence, vpvSource, view, s);
+				if (!haveView)
+				{
+					VpFrameAnalysis::DecodeSharedLuma(vpvSource);
+					haveView = VpFrameAnalysis::SourceViewOf(vpvSource, view);
+				}
+			}
+			else
+			{
+				VpFrameAnalysis::DecodeSharedLuma(vpvSource);
+				haveView = VpFrameAnalysis::TapViewOf(vpvSource, view);
+			}
+			if (haveView)
+			{
+				view.seq = sourceSequence;
+				VpFrameAnalysis::SourceFrameTap::Deliver(s, view);
+			}
+		}
 		answer = demand->SceneOf(s, sourceSequence);
+	}
 	VpUnit::SourceStats::Record stats;
 	const bool haveStats = answer.known && VpSkeleton::SceneRecordReader::AcquireSourceStatsForOwner(s, sourceSequence, stats, nullptr);
 	const bool darkFractionMet = haveStats && BillSceneDarkFractionMet(stats.hist, VpUnit::SourceStats::kHistBins, stats.pixelCount);

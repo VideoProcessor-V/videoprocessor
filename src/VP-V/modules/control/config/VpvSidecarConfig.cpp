@@ -472,10 +472,13 @@ namespace Vpv
 			struct PendingVpvLine
 			{
 				std::string sectionHeader;
+				std::string normSection;
 				std::string line;
 				bool isHeaderOnly = false;
+				bool requireSectionVpvKey = false;
 			};
 			std::vector<PendingVpvLine> vpvLines;
+			std::set<std::string> sectionsWithVpvContent;
 			bool hasVpvOwned = false;
 
 			std::istringstream input(mixedText);
@@ -502,7 +505,7 @@ namespace Vpv
 				if (parsed.empty())
 				{
 					if (currentSectionIsVpv)
-						vpvLines.push_back({ currentHeader, rawLine, false });
+						vpvLines.push_back({ currentHeader, currentNormSection, rawLine, false, false });
 					else
 						outBillText += rawLine + "\n";
 					continue;
@@ -516,7 +519,8 @@ namespace Vpv
 					if (currentSectionIsVpv)
 					{
 						hasVpvOwned = true;
-						vpvLines.push_back({ currentHeader, std::string(), true });
+						sectionsWithVpvContent.insert(currentNormSection);
+						vpvLines.push_back({ currentHeader, currentNormSection, std::string(), true, false });
 					}
 					else
 					{
@@ -528,7 +532,8 @@ namespace Vpv
 				if (currentSectionIsVpv)
 				{
 					hasVpvOwned = true;
-					vpvLines.push_back({ currentHeader, rawLine, false });
+					sectionsWithVpvContent.insert(currentNormSection);
+					vpvLines.push_back({ currentHeader, currentNormSection, rawLine, false, false });
 					continue;
 				}
 
@@ -551,18 +556,24 @@ namespace Vpv
 				if (toVpv)
 				{
 					hasVpvOwned = true;
-					vpvLines.push_back({ currentHeader, rawLine, false });
+					sectionsWithVpvContent.insert(currentNormSection);
+					vpvLines.push_back({ currentHeader, currentNormSection, rawLine, false, false });
 				}
 				else
 				{
 					outBillText += rawLine + "\n";
 					// When splitting a mixed single-file INI that produces a sibling vpv.cfg,
-					// preserve explicit shared renderer keys (chroma_upscaler / dithering) in
-					// vpv.cfg as well so B2 single-authority honours what the mixed file set.
-					if ((normKey == "chroma_upscaler" || normKey == "dithering") &&
-						IsVpvSharedKey(currentNormSection, normKey))
+					// preserve all shared keys (chroma_upscaler, dithering,
+					// active_picture_lookahead_frames, and conditional profile `when:` rules)
+					// via IsVpvSharedKey so B2 single-authority and conditional profiles honour
+					// what the mixed file set. Conditional `when:` rules are emitted only for
+					// sections that actually contain at least one VP-V key in vpv.cfg.
+					if (IsVpvSharedKey(currentNormSection, normKey))
 					{
-						vpvLines.push_back({ currentHeader, rawLine, false });
+						const bool isWhenRule = (normKey == "when");
+						if (!isWhenRule)
+							sectionsWithVpvContent.insert(currentNormSection);
+						vpvLines.push_back({ currentHeader, currentNormSection, rawLine, false, isWhenRule });
 					}
 				}
 			}
@@ -574,6 +585,11 @@ namespace Vpv
 			bool headerActive = false;
 			for (const PendingVpvLine& item : vpvLines)
 			{
+				if (item.requireSectionVpvKey &&
+					sectionsWithVpvContent.find(item.normSection) == sectionsWithVpvContent.end())
+				{
+					continue;
+				}
 				if (!item.sectionHeader.empty() && (!headerActive || emittedHeader != item.sectionHeader))
 				{
 					outVpvText += "[" + item.sectionHeader + "]\n";

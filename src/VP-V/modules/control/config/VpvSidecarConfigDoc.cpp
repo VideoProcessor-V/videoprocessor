@@ -237,8 +237,9 @@ namespace Vpv
 			if (outDoc.path.empty() && !hostConfig.GetLoadedPath().empty())
 				outDoc.path = NarrowToWidePath(ResolveVpvConfigPath(hostConfig.GetLoadedPath()));
 
-			bool migrated = false;
 			const std::vector<std::string> sections = hostConfig.GetSectionNames();
+			bool hasVpvOwned = false;
+			std::set<std::string> sectionsWithVpvContent;
 			for (size_t s = 0; s < sections.size(); ++s)
 			{
 				const std::string& section = sections[s];
@@ -250,7 +251,37 @@ namespace Vpv
 					it != values->end(); ++it)
 				{
 					const std::string normKey = ConfigFile::NormalizeName(it->first);
-					if (!IsVpvOwnedKey(normSection, normKey, it->second))
+					if (IsVpvOwnedKey(normSection, normKey, it->second))
+					{
+						hasVpvOwned = true;
+						sectionsWithVpvContent.insert(normSection);
+					}
+					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when")
+					{
+						sectionsWithVpvContent.insert(normSection);
+					}
+				}
+			}
+			if (!hasVpvOwned)
+				return false;
+
+			bool migrated = false;
+			for (size_t s = 0; s < sections.size(); ++s)
+			{
+				const std::string& section = sections[s];
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				const std::map<std::string, std::string>* values = hostConfig.GetSectionValues(section);
+				if (!values)
+					continue;
+				const bool sectionHasContent = sectionsWithVpvContent.find(normSection) != sectionsWithVpvContent.end();
+				for (std::map<std::string, std::string>::const_iterator it = values->begin();
+					it != values->end(); ++it)
+				{
+					const std::string normKey = ConfigFile::NormalizeName(it->first);
+					const bool owned = IsVpvOwnedKey(normSection, normKey, it->second);
+					const bool shared = !owned && IsVpvSharedKey(normSection, normKey) &&
+						(normKey != "when" || sectionHasContent);
+					if (!owned && !shared)
 						continue;
 					size_t existingLine = 0, existingStart = 0, existingEnd = 0;
 					if (outDoc.Find(section, it->first, existingLine, existingStart, existingEnd))
@@ -276,17 +307,23 @@ namespace Vpv
 			// Preserve any keys already present in outDoc before migration, while allowing
 			// duplicate keys inside hostDoc to follow last-wins semantics (matching ConfigFile::Load).
 			std::set<std::pair<std::string, std::string>> preExisting;
+			std::set<std::string> sectionsWithVpvContent;
 			const std::vector<std::string> outSections = SectionNamesAllowingBom(outDoc);
 			for (size_t i = 0; i < outSections.size(); ++i)
 			{
 				const std::string normOutSec = ConfigFile::NormalizeName(outSections[i]);
 				const std::vector<std::pair<std::string, std::string>> existing = SectionSettingsAllowingEquals(outDoc, outSections[i]);
 				for (size_t j = 0; j < existing.size(); ++j)
-					preExisting.insert(std::make_pair(normOutSec, ConfigFile::NormalizeName(existing[j].first)));
+				{
+					const std::string normExistingKey = ConfigFile::NormalizeName(existing[j].first);
+					preExisting.insert(std::make_pair(normOutSec, normExistingKey));
+					if (normExistingKey != "when")
+						sectionsWithVpvContent.insert(normOutSec);
+				}
 			}
 
-			bool migrated = false;
 			const std::vector<std::string> sections = SectionNamesAllowingBom(hostDoc);
+			bool hasVpvOwned = false;
 			for (size_t s = 0; s < sections.size(); ++s)
 			{
 				const std::string& section = sections[s];
@@ -294,10 +331,37 @@ namespace Vpv
 				const std::vector<std::pair<std::string, std::string>> settings = SectionSettingsAllowingEquals(hostDoc, section);
 				for (size_t k = 0; k < settings.size(); ++k)
 				{
+					const std::string normKey = ConfigFile::NormalizeName(settings[k].first);
+					if (IsVpvOwnedKey(normSection, normKey, settings[k].second))
+					{
+						hasVpvOwned = true;
+						sectionsWithVpvContent.insert(normSection);
+					}
+					else if (IsVpvSharedKey(normSection, normKey) && normKey != "when")
+					{
+						sectionsWithVpvContent.insert(normSection);
+					}
+				}
+			}
+			if (!hasVpvOwned)
+				return false;
+
+			bool migrated = false;
+			for (size_t s = 0; s < sections.size(); ++s)
+			{
+				const std::string& section = sections[s];
+				const std::string normSection = ConfigFile::NormalizeName(section);
+				const bool sectionHasContent = sectionsWithVpvContent.find(normSection) != sectionsWithVpvContent.end();
+				const std::vector<std::pair<std::string, std::string>> settings = SectionSettingsAllowingEquals(hostDoc, section);
+				for (size_t k = 0; k < settings.size(); ++k)
+				{
 					const std::string& key = settings[k].first;
 					const std::string& value = settings[k].second;
 					const std::string normKey = ConfigFile::NormalizeName(key);
-					if (!IsVpvOwnedKey(normSection, normKey, value))
+					const bool owned = IsVpvOwnedKey(normSection, normKey, value);
+					const bool shared = !owned && IsVpvSharedKey(normSection, normKey) &&
+						(normKey != "when" || sectionHasContent);
+					if (!owned && !shared)
 						continue;
 					if (preExisting.count(std::make_pair(normSection, normKey)) != 0)
 						continue;

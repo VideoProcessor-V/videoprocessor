@@ -211,6 +211,7 @@ namespace Vpv
 			m_pulldownFixes.store(f.pulldownFixes, std::memory_order_relaxed);
 			m_timingContinuityFixes.store(f.timingContinuityFixes, std::memory_order_relaxed);
 			m_cadenceClassFixes.store(f.cadenceClassFixes, std::memory_order_relaxed);
+			m_pulldownDetection.store(f.pulldownDetection && !f.originalPathway, std::memory_order_relaxed);
 			queueTimingFixes.store(f.queueTimingFixes, std::memory_order_relaxed);
 			motionHistoryFixes.store(f.motionHistoryFixes, std::memory_order_relaxed);
 			const bool prevOriginal = m_originalPathway.exchange(f.originalPathway, std::memory_order_acq_rel);
