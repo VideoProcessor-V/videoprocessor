@@ -809,17 +809,19 @@ namespace SoakInvariants
 					t = SmoothStepEdge(x, vEdges[1], 0.0, 1.0);
 				else
 					t = SmoothStepEdge(x, vEdges[2], 0.0, 1.0);
+				// In-gamut chroma excursion (512 +/- 100 codes at Y=700; within 512 +/- 120) so BT.709/BT.2020
+				// R, G, B stay strictly inside [0.05, 0.95] with zero channel clipping.
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 			else if (y < height * 0.70)
 			{
 				// Horizontal step edge at exact center (0.50 H) for siting measurement
 				const double t = SmoothStepEdge(y, hEdgeCenter, 0.0, 1.0);
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 			else if (y < height * 0.82)
 			{
@@ -840,8 +842,8 @@ namespace SoakInvariants
 				// Horizontal step edge at 0.90 H for vertical odd-scale alignment check
 				const double t = SmoothStepEdge(y, hEdgeBottom, 0.0, 1.0);
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 		};
 
@@ -886,16 +888,17 @@ namespace SoakInvariants
 			{
 				const double edge = (x < width * 0.30) ? vEdges[0] : (x < width * 0.70 ? vEdges[1] : vEdges[2]);
 				const double t = SmoothStepEdge(x, edge, 0.0, 1.0);
+				// In-gamut chroma excursion (512 +/- 100 codes at Y=700) matching BuildChromaEdgeProbeP010.
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 			else if (y < height * 0.70)
 			{
 				const double t = SmoothStepEdge(y, hEdgeCenter, 0.0, 1.0);
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 			else if (y < height * 0.82)
 			{
@@ -914,8 +917,8 @@ namespace SoakInvariants
 			{
 				const double t = SmoothStepEdge(y, hEdgeBottom, 0.0, 1.0);
 				outY = 300.0 + 400.0 * t;
-				outCb = 512.0 + 248.0 * t;
-				outCr = 512.0 - 248.0 * t;
+				outCb = 512.0 + 100.0 * t;
+				outCr = 512.0 - 100.0 * t;
 			}
 		};
 
@@ -1805,12 +1808,13 @@ namespace SoakInvariants
 		double den = 0.0;
 		for (size_t i = 0; i + 1 < profile.size(); ++i)
 		{
-			const double g = std::fabs(profile[i + 1] - profile[i]);
+			// Signed directional derivative cancels symmetric kernel ringing lobes while preserving the exact step centroid.
+			const double g = profile[i + 1] - profile[i];
 			// Center of finite difference [i, i+1] is at coordinate (i + 0.5).
 			num += (static_cast<double>(i) + 0.5) * g;
 			den += g;
 		}
-		return den > 1e-6 ? (num / den) : -1.0;
+		return std::fabs(den) > 1e-6 ? (num / den) : -1.0;
 	}
 
 	inline CentroidResult MeasureEdgeCentroidOffsetPx(const CapturedImage10& img, const RectInt& strip,
@@ -2818,6 +2822,16 @@ namespace SoakInvariants
 		bool ledDrive = false;
 		bool renderAhead = false;
 		bool liveOriginalToggle = false;
+		// Wave A + Wave B randomized feature coverage
+		std::string latencyMode = "standard";          // standard | avr_safe | games | competitive
+		bool tdGamesMode = false;                      // off | on
+		std::string grainSeparation = "off";           // off | auto | lean | minimal
+		bool grainSepRepeatGateAuto = true;            // auto | off
+		std::string outputDepth = "auto";              // auto | 8 | 10 | 12
+		bool hdr10PlusAuto = false;                    // off | auto
+		int tdLookaheadFrames = 4;                     // 4 | 6
+		bool fastObjects = false;                      // off | on
+		bool conditionalSidecarWhen = false;           // emits when: ${source_rate} > 50 in [vprenderer.*] & [queue.*]
 	};
 
 	inline const char* ChaosFormatName(ChaosFormat f)
@@ -2930,12 +2944,27 @@ namespace SoakInvariants
 			in << "dv_trims: " << (features.dvTrims ? "on" : "off") << "\n";
 			in << "render_ahead: " << (features.renderAhead ? "on" : "off") << "\n";
 			in << "preserve_extended_range: on\n";
+			// Wave A + Wave B live config keys
+			in << "latency_mode: " << (features.latencyMode.empty() ? std::string("standard") : features.latencyMode) << "\n";
+			in << "td_games_mode: " << (features.tdGamesMode ? "on" : "off") << "\n";
+			in << "td_lookahead_frames: " << (features.tdLookaheadFrames == 6 ? 6 : 4) << "\n";
+			in << "grain_separation: " << (features.grainSeparation.empty() ? std::string("off") : features.grainSeparation) << "\n";
+			in << "grain_sep_repeat_gate: " << (features.grainSepRepeatGateAuto ? "auto" : "off") << "\n";
+			in << "output_depth: " << (features.outputDepth.empty() ? std::string("auto") : features.outputDepth) << "\n";
+			in << "hdr10_plus: " << (features.hdr10PlusAuto ? "auto" : "off") << "\n";
+			in << "fast_objects: " << (features.fastObjects ? "on" : "off") << "\n";
 			sec.input = in.str();
 
 			if (features.ledDrive)
 			{
 				sec.extra = LoopbackBarcoProjectorSection(0, 0, 0) +
 					"[led_drive.default]\nenabled: true\nmode: compensate\nled_floor: " + std::to_string(kChaosLedFloor) + "\n";
+			}
+			if (features.conditionalSidecarWhen)
+			{
+				sec.extra +=
+					"[vprenderer.input.highrate]\nwhen: ${source_rate} > 50\nlatency_mode: games\ntd_games_mode: on\n"
+					"[queue.highrate]\nwhen: ${source_rate} > 50\nlow_latency_path: on\n";
 			}
 
 			std::ostringstream vpv;
@@ -2986,7 +3015,16 @@ namespace SoakInvariants
 			  << "    \"dv_trims\": " << (features.dvTrims ? "true" : "false") << ",\n"
 			  << "    \"led_drive\": " << (features.ledDrive ? "true" : "false") << ",\n"
 			  << "    \"render_ahead\": " << (features.renderAhead ? "true" : "false") << ",\n"
-			  << "    \"live_original_toggle\": " << (features.liveOriginalToggle ? "true" : "false") << "\n"
+			  << "    \"live_original_toggle\": " << (features.liveOriginalToggle ? "true" : "false") << ",\n"
+			  << "    \"latency_mode\": \"" << features.latencyMode << "\",\n"
+			  << "    \"td_games_mode\": " << (features.tdGamesMode ? "true" : "false") << ",\n"
+			  << "    \"grain_separation\": \"" << features.grainSeparation << "\",\n"
+			  << "    \"grain_sep_repeat_gate\": \"" << (features.grainSepRepeatGateAuto ? "auto" : "off") << "\",\n"
+			  << "    \"output_depth\": \"" << features.outputDepth << "\",\n"
+			  << "    \"hdr10_plus\": \"" << (features.hdr10PlusAuto ? "auto" : "off") << "\",\n"
+			  << "    \"td_lookahead_frames\": " << features.tdLookaheadFrames << ",\n"
+			  << "    \"fast_objects\": " << (features.fastObjects ? "true" : "false") << ",\n"
+			  << "    \"conditional_sidecar_when\": " << (features.conditionalSidecarWhen ? "true" : "false") << "\n"
 			  << "  },\n"
 			  << "  \"events\": [\n";
 			for (size_t i = 0; i < events.size(); ++i)
@@ -3092,7 +3130,20 @@ namespace SoakInvariants
 			p.windowHeight = 720;
 		}
 		p.features.renderAhead = coin(0.45);
-		p.features.liveOriginalToggle = coin(0.35);
+		p.features.liveOriginalToggle = coin(0.45);
+		// Wave A + Wave B randomized feature coverage
+		static const char* const kLatencyModes[4] = { "standard", "avr_safe", "games", "competitive" };
+		p.features.latencyMode = kLatencyModes[pickInt(0, 3)];
+		p.features.tdGamesMode = coin(0.45);
+		static const char* const kGrainSepModes[4] = { "off", "auto", "lean", "minimal" };
+		p.features.grainSeparation = kGrainSepModes[pickInt(0, 3)];
+		p.features.grainSepRepeatGateAuto = coin(0.75);
+		static const char* const kOutputDepths[4] = { "auto", "8", "10", "12" };
+		p.features.outputDepth = kOutputDepths[pickInt(0, 3)];
+		p.features.hdr10PlusAuto = coin(0.50);
+		p.features.tdLookaheadFrames = coin(0.50) ? 6 : 4;
+		p.features.fastObjects = coin(0.45);
+		p.features.conditionalSidecarWhen = coin(0.50);
 
 		// 5. Randomized mid-stream event timeline (starts >= frame 20 so f=12 pre-chaos capture never races ResizeWindow)
 		const int eventCount = pickInt(3, 6);

@@ -471,6 +471,24 @@ namespace SoakCommon
 		std::string m_name;
 	};
 
+	// Default VP_TEST_ADAPTER=NVIDIA during hardware soak scopes when VP_TEST_GPU=hardware,
+	// VP_TEST_ADAPTER is unset, and a hardware NVIDIA DXGI adapter is present; restores on scope exit.
+	struct ScopedDefaultNvidiaAdapter
+	{
+		std::unique_ptr<ScopedEnvVar> guard;
+
+		ScopedDefaultNvidiaAdapter()
+		{
+			if (SoakEnv("VP_TEST_GPU") == "hardware" && SoakEnv("VP_TEST_ADAPTER").empty())
+			{
+				NvidiaAdapterMonitor probe;
+				std::string name, err;
+				if (probe.Initialize(name, err) && UpperOf(name).find("NVIDIA") != std::string::npos)
+					guard.reset(new ScopedEnvVar("VP_TEST_ADAPTER", "NVIDIA"));
+			}
+		}
+	};
+
 	// -------------------------------------------------------------------------
 	// MUST-3: Physical Offscreen Window Geometry Guard (WM_GETMINMAXINFO 8192x8192)
 	// -------------------------------------------------------------------------
@@ -1081,59 +1099,11 @@ namespace SoakCommon
 		}
 	}
 
-	// Stage C: Split a mixed soak config text into pure Bill VideoProcessor.cfg and sibling vpv.cfg.
+	// Stage C: Split a mixed soak config text into pure Bill VideoProcessor.cfg and sibling vpv.cfg
+	// via the production splitter so shared keys and conditional profile `when:` rules stay synchronized.
 	inline void SplitSoakConfigText(const std::string& mixedText, std::string& hostOut, std::string& vpvOut)
 	{
-		hostOut.clear();
-		vpvOut.clear();
-		std::string currentHeader;
-		std::string currentNorm;
-		bool hostHeaderEmitted = false;
-		bool vpvHeaderEmitted = false;
-		std::istringstream in(mixedText);
-		std::string line;
-		while (std::getline(in, line))
-		{
-			if (!line.empty() && line.back() == '\r')
-				line.pop_back();
-			const std::string trimmed = ConfigFile::Trim(line);
-			if (trimmed.empty() || trimmed[0] == '#')
-				continue;
-			if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']')
-			{
-				currentHeader = trimmed;
-				currentNorm = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
-				hostHeaderEmitted = false;
-				vpvHeaderEmitted = false;
-				continue;
-			}
-			const size_t sep = trimmed.find_first_of(":=");
-			bool toVpv = Vpv::SidecarConfig::IsVpvOwnedSection(currentNorm);
-			if (!toVpv && sep != std::string::npos)
-			{
-				const std::string normKey = ConfigFile::NormalizeName(trimmed.substr(0, sep));
-				const std::string rawVal = ConfigFile::Trim(trimmed.substr(sep + 1));
-				toVpv = Vpv::SidecarConfig::IsVpvOwnedKey(currentNorm, normKey, rawVal);
-			}
-			if (toVpv)
-			{
-				if (!vpvHeaderEmitted && !currentHeader.empty())
-				{
-					vpvOut += currentHeader + "\n";
-					vpvHeaderEmitted = true;
-				}
-				vpvOut += line + "\n";
-			}
-			else
-			{
-				if (!hostHeaderEmitted && !currentHeader.empty())
-				{
-					hostOut += currentHeader + "\n";
-					hostHeaderEmitted = true;
-				}
-				hostOut += line + "\n";
-			}
-		}
+		Vpv::SidecarConfig::SplitMixedConfigText(mixedText, hostOut, vpvOut);
 	}
 
 	inline std::string& ActiveSoakSplitDir()
@@ -1182,25 +1152,30 @@ namespace SoakCommon
 		Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh),
 			WideOf(context + ": ConfigFile::Load failed on " + hostPath).c_str());
 		std::string err;
-		Assert::IsTrue(RendererProfileConfig::ValidateOwnedSections(cfg, err),
+		const bool ownedOk = RendererProfileConfig::ValidateOwnedSections(cfg, err);
+		Assert::IsTrue(ownedOk,
 			WideOf(context + ": ValidateOwnedSections failed: " + err).c_str());
-		Assert::IsTrue(MainConfigSchema::Validate(cfg, err),
+		const bool mainSchemaOk = MainConfigSchema::Validate(cfg, err);
+		Assert::IsTrue(mainSchemaOk,
 			WideOf(context + ": MainConfigSchema::Validate failed: " + err).c_str());
 		RendererProfileConfig::Model model;
-		Assert::IsTrue(RendererProfileConfig::Read(cfg, model, err),
+		const bool readOk = RendererProfileConfig::Read(cfg, model, err);
+		Assert::IsTrue(readOk,
 			WideOf(context + ": RendererProfileConfig::Read failed: " + err).c_str());
 		Assert::IsTrue(model.warnings.empty(),
 			WideOf(context + ": RendererProfileConfig::Read emitted warning: " +
 				(model.warnings.empty() ? std::string() : model.warnings.front())).c_str());
 		UnifiedProfileRuntime::Runtime rt;
-		Assert::IsTrue(rt.Initialize(cfg, {}, err),
+		const bool rtInitOk = rt.Initialize(cfg, {}, err);
+		Assert::IsTrue(rtInitOk,
 			WideOf(context + ": UnifiedProfileRuntime::Initialize failed: " + err).c_str());
 		if (!vpvPath.empty())
 		{
 			ConfigFile vpvCfg;
 			Assert::IsTrue(vpvCfg.Load(vpvPath, ConfigFile::ReadPolicy::Fresh),
 				WideOf(context + ": ConfigFile::Load failed on " + vpvPath).c_str());
-			Assert::IsTrue(Vpv::SidecarConfig::ValidateVpvConfig(vpvCfg, err),
+			const bool vpvOk = Vpv::SidecarConfig::ValidateVpvConfig(vpvCfg, err);
+			Assert::IsTrue(vpvOk,
 				WideOf(context + ": Vpv::SidecarConfig::ValidateVpvConfig failed: " + err).c_str());
 		}
 	}
@@ -1216,14 +1191,16 @@ namespace SoakCommon
 			WideOf(context + ": ConfigFile::Load failed on " + hostPath).c_str());
 		std::string err;
 		UnifiedProfileRuntime::Runtime rt;
-		Assert::IsTrue(rt.Initialize(nextCfg, {}, err),
+		const bool rtInitOk = rt.Initialize(nextCfg, {}, err);
+		Assert::IsTrue(rtInitOk,
 			WideOf(context + ": UnifiedProfileRuntime::Initialize failed: " + err).c_str());
 		const auto snap = rt.GetSnapshot();
 		Assert::IsTrue(snap != nullptr, WideOf(context + ": GetSnapshot returned null").c_str());
 		CString active;
 		outRestart = false;
 		outLive = false;
-		Assert::IsTrue(renderer.ApplyApplicationState(*snap, active, outRestart, outLive),
+		const bool applyOk = renderer.ApplyApplicationState(*snap, active, outRestart, outLive);
+		Assert::IsTrue(applyOk,
 			WideOf(context + ": ApplyApplicationState returned false (" +
 				std::string(CStringA(active).GetString()) + ")").c_str());
 	}
@@ -1584,6 +1561,7 @@ namespace SoakCommon
 		bool started = false;
 		SoakCallback callback;
 		SoakClock clock;
+		std::unique_ptr<ScopedDefaultNvidiaAdapter> defaultNvidiaAdapterScope;
 		std::unique_ptr<HermeticCustomDllScope> customScope;
 
 		~SoakRendererHandle() { Close(); }
@@ -1607,6 +1585,7 @@ namespace SoakCommon
 			hwnd = nullptr;
 			ownsHwnd = true;
 			customScope.reset();
+			defaultNvidiaAdapterScope.reset();
 		}
 
 		bool ResizeWindow(int newWidth, int newHeight)
@@ -1630,6 +1609,7 @@ namespace SoakCommon
 				LogLines().clear();
 				LogTimes().clear();
 			}
+			defaultNvidiaAdapterScope.reset(new ScopedDefaultNvidiaAdapter());
 			customScope.reset(new HermeticCustomDllScope(customDllPath));
 			const std::string folder = BinaryFolder();
 			const std::string dllPath = customScope->effectiveDllPath.empty()

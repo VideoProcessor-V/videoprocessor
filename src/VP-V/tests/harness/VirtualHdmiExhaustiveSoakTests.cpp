@@ -103,12 +103,14 @@ namespace
 		bool OpenSession(const char* testName, const char* shotsPrefix)
 		{
 			std::string nvErr;
-			Assert::IsTrue(nvMon.Initialize(nvName, nvErr),
+			const bool nvOk = nvMon.Initialize(nvName, nvErr);
+			Assert::IsTrue(nvOk,
 				WideOf(std::string(testName) + ": NVIDIA adapter lock failed: " + nvErr).c_str());
 			Assert::IsTrue(UpperOf(nvName).find("NVIDIA") != std::string::npos,
 				WideOf(std::string(testName) + ": expected NVIDIA adapter, got " + nvName).c_str());
 
-			envAdapter.reset(new ScopedEnvVar("VP_TEST_ADAPTER", "NVIDIA"));
+			if (SoakEnv("VP_TEST_ADAPTER").empty())
+				envAdapter.reset(new ScopedEnvVar("VP_TEST_ADAPTER", "NVIDIA"));
 			envComputeOnce.reset(new ScopedEnvVar("VP_DEBUG_COMPUTE_ONCE", "1"));
 
 			// Only set VP_TEST_SHADER_DIR when VP_SOAK_CUSTOM_DLL is not active (MUST-8 handles custom DLL).
@@ -3905,7 +3907,9 @@ namespace VideoProcessorTest
 				const SoakProfileSections twinSec = MakeProbeSec(
 					"deband_vp: off\nadaptive_downscale: off\nupscale_route: off\n"
 					"optical_flow: off\ndejudder_strength: 0\ntemporal_dither: off\n"
-					"appearance: off\nsdr_tone_shape: off\npreserve_extended_range: on\n");
+					"appearance: off\nsdr_tone_shape: off\npreserve_extended_range: on\n"
+					"latency_mode: standard\ntd_games_mode: off\ngrain_separation: off\n"
+					"output_depth: auto\nhdr10_plus: off\nfast_objects: off\n");
 				std::ofstream ft(twinOffCfgPath, std::ios::trunc);
 				ft << twinSec.Build("gpu", false);
 			}
@@ -4130,6 +4134,25 @@ namespace VideoProcessorTest
 						ChaosRunPlan toggledPlan = plan;
 						toggledPlan.features.debandVp = !plan.features.debandVp;
 						toggledPlan.features.appearanceLivingLit = !plan.features.appearanceLivingLit;
+						// Wave A + Wave B live settings toggle coverage
+						toggledPlan.features.latencyMode =
+							(plan.features.latencyMode == "standard") ? "games" :
+							(plan.features.latencyMode == "games") ? "competitive" :
+							(plan.features.latencyMode == "competitive") ? "avr_safe" : "standard";
+						toggledPlan.features.tdGamesMode = !plan.features.tdGamesMode;
+						toggledPlan.features.grainSeparation =
+							(plan.features.grainSeparation == "off") ? "auto" :
+							(plan.features.grainSeparation == "auto") ? "lean" :
+							(plan.features.grainSeparation == "lean") ? "minimal" : "off";
+						toggledPlan.features.grainSepRepeatGateAuto = !plan.features.grainSepRepeatGateAuto;
+						toggledPlan.features.outputDepth =
+							(plan.features.outputDepth == "auto") ? "10" :
+							(plan.features.outputDepth == "10") ? "8" :
+							(plan.features.outputDepth == "8") ? "12" : "auto";
+						toggledPlan.features.hdr10PlusAuto = !plan.features.hdr10PlusAuto;
+						toggledPlan.features.tdLookaheadFrames = (plan.features.tdLookaheadFrames == 6) ? 4 : 6;
+						toggledPlan.features.fastObjects = !plan.features.fastObjects;
+						toggledPlan.features.conditionalSidecarWhen = !plan.features.conditionalSidecarWhen;
 						std::ofstream ft(liveToggleCfgPath, std::ios::trunc);
 						ft << toggledPlan.BuildConfigText(capPath);
 					}
@@ -4539,7 +4562,9 @@ namespace VideoProcessorTest
 						Assert::IsTrue(cvFlippedOrig.valid);
 						DeleteCaptureFiles(legOrig.captureJsons[0]);
 						Assert::IsTrue(legOrig.vpModuleStatus.find("appearance:") == std::string::npos &&
-							legOrig.vpModuleStatus.find("Dynamic Drive:") == std::string::npos,
+							legOrig.vpModuleStatus.find("Dynamic Drive:") == std::string::npos &&
+							legOrig.vpModuleStatus.find("fast_objects:") == std::string::npos &&
+							legOrig.vpModuleStatus.find("HDR10+:") == std::string::npos,
 							WideOf(optOrig.name + ": VP-V status leaked on Original pathway: " + legOrig.vpModuleStatus).c_str());
 						Assert::AreEqual(cleanOrigSha, cvFlippedOrig.sha256,
 							WideOf(opt.name + ": post-flip Original output diverged from clean Original baseline").c_str());
@@ -4669,17 +4694,17 @@ namespace VideoProcessorTest
 			const char* const kBillLiveQueued = "libplacebo live profile update queued for render thread";
 			const std::vector<std::vector<BYTE>> pool = { BuildUniformLumaFrameP010(1920, 1080, 512) };
 
-			auto writeCfg = [&](const std::string& name, const char* input) {
-				SoakProfileSections sec = MakeProbeSec(input);
+			auto writeCfg = [&](const std::string& name, const char* input, const char* scaling) {
+				SoakProfileSections sec = MakeProbeSec(input, scaling);
 				sec.base.clear();   // Bill's defaults: deband_strength auto + deband AUTO (the yield's eligibility)
 				const std::string path = env.shotsFolder->Path() + "\\" + name;
 				std::ofstream out(path, std::ios::trunc);
 				out << sec.Build("gpu", true);
 				return path;
 			};
-			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: on\n");
-			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\ndeband_grain: off\n");
-			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\ndeband_grain: off\n");
+			const std::string cfgGrainOn = writeCfg("a6-grain-on.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: 4.0\n");
+			const std::string cfgOff = writeCfg("a6-trigger-off.cfg", "deband_vp: off\ndeband_vp_exclusive: on\n", "deband_grain: 0.0\n");
+			const std::string cfgYield = writeCfg("a6-yield.cfg", "deband_vp: on\ndeband_vp_exclusive: on\n", "deband_grain: 0.0\n");
 
 			const int kToggleFrame = 14;
 			auto options = [&](const std::string& name, const std::string& cfg) {
