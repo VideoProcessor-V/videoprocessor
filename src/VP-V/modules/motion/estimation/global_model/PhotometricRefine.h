@@ -93,6 +93,7 @@ namespace CameraModel
 		double convergeLumaPx = 0.001;              // stop when a step moves no corner by more than this (luma px)
 		double minGain = 0.5, maxGain = 2.0;
 		double minImprovement = 1e-6;               // accept only when after < before * (1 - minImprovement) (rounding-level gains are not improvements)
+		double quadrantMinShare = 0.05;             // spatial stratification share (matches CameraModel::Config::quadrantMinShare; <= 0 disables)
 		RefineInterp interp = RefineInterp::Bicubic;// sampling of frame N (Keys a = -0.5); Bilinear is phase-biased (tests)
 	};
 
@@ -145,6 +146,9 @@ namespace CameraModel
 		const RefineCounters& Counters() const { return m_counters; }
 		const RefineOptions& Options() const { return m_options; }
 		void ResetCounters() { m_counters = RefineCounters(); }
+		// Read-only test/diagnostic inspection of the last call's selected picture-centred pixel coordinates (source px).
+		const std::vector<double>& LastSelectedXForTest() const { return m_x; }
+		const std::vector<double>& LastSelectedYForTest() const { return m_y; }
 
 	private:
 		struct Impl;
@@ -152,7 +156,9 @@ namespace CameraModel
 		RefineOptions m_options;
 		RefineCounters m_counters;
 		std::vector<uint32_t> m_hist;
-		std::vector<uint16_t> m_bin;
+		std::vector<uint32_t> m_binOff, m_cellCount, m_cellTaken, m_candIJ, m_candCell, m_candOrder;
+		std::vector<uint16_t> m_candBin;
+		std::vector<uint8_t> m_candSel;
 		std::vector<int> m_ix, m_iy;
 		std::vector<double> m_x, m_y, m_t, m_gx, m_gy, m_r0, m_r, m_abs;
 		std::vector<float> m_fa, m_fb;   // binomial pre-filtered planes (16 x code), engaged only when unblurred robustSigma > (0.5 * sqrt(2)) * minGradientCodes

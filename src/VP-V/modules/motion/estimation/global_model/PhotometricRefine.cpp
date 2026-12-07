@@ -217,17 +217,42 @@ namespace CameraModel
 			const double margin = std::max(0.0, o.borderLumaPx) * s;
 			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
 
-			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin.
+			// 1. Candidates: inlier-block pixels inside the picture with a gradient; counts per gradient-magnitude bin
+			// and per aspect-matched spatial cell (Mechanism 3C, derived from RefineOptions::quadrantMinShare).
 			static const int kBins = 4096;   // quarter-code bins of |dx| + |dy| (8-bit-equivalent codes)
+			const double vLeft = pic.left + margin, vRight = pic.right - margin;
+			const double vTop = pic.top + margin, vBottom = pic.bottom - margin;
+			const double vW = vRight - vLeft, vH = vBottom - vTop;
+			int cellsX = 1, cellsY = 1;
+			if (o.quadrantMinShare > 0.0 && IsFiniteBits(o.quadrantMinShare) && vW > 0.0 && vH > 0.0 && w > 2 && h > 2)
+			{
+				// totalCells = round(1 / quadrantMinShare) * 4 (~80 at default 0.05 -> 12x7 at 16:9).
+				const double qShare = std::min(1.0, std::max(1e-4, o.quadrantMinShare));
+				const int totalCells = std::max(1, static_cast<int>(std::lround(1.0 / qShare)) * 4);
+				cellsX = std::max(1, static_cast<int>(std::floor(std::sqrt(static_cast<double>(totalCells) * vW / vH) + 0.5)));
+				cellsX = std::min(cellsX, w - 2);
+				cellsY = std::max(1, static_cast<int>(std::lround(static_cast<double>(totalCells) / static_cast<double>(cellsX))));
+				cellsY = std::min(cellsY, h - 2);
+			}
+			const uint32_t nCells = static_cast<uint32_t>(cellsX) * static_cast<uint32_t>(cellsY);
+			const double invVW = (vW > 0.0) ? static_cast<double>(cellsX) / vW : 0.0;
+			const double invVH = (vH > 0.0) ? static_cast<double>(cellsY) / vH : 0.0;
+
 			std::vector<uint32_t>& hist = self.m_hist;
 			hist.assign(kBins, 0u);
-			std::vector<uint16_t>& bin = self.m_bin;
-			bin.assign(static_cast<size_t>(w) * h, 0xFFFFu);
+			std::vector<uint32_t>& cellCount = self.m_cellCount;
+			cellCount.assign(nCells, 0u);
+			std::vector<uint32_t>& candIJ = self.m_candIJ;
+			std::vector<uint32_t>& candCell = self.m_candCell;
+			std::vector<uint16_t>& candBin = self.m_candBin;
+			candIJ.clear();
+			candCell.clear();
+			candBin.clear();
 			uint32_t candidates = 0;
 			for (int j = 1; j < h - 1; ++j)
 			{
 				const double fy = s * (j + 0.5);
-				if (fy < pic.top + margin || fy > pic.bottom - margin)
+				if (fy < vTop || fy > vBottom)
 					continue;
 				int by = 0;
 				if (useMask)
@@ -236,10 +261,12 @@ namespace CameraModel
 					if (by >= mask.gridH)
 						continue;
 				}
+				const int cyIdx = (cellsY > 1) ? std::min(cellsY - 1, std::max(0, static_cast<int>(std::floor((fy - vTop) * invVH)))) : 0;
+				const uint32_t cellRow = static_cast<uint32_t>(cyIdx) * static_cast<uint32_t>(cellsX);
 				for (int i = 1; i < w - 1; ++i)
 				{
 					const double fx = s * (i + 0.5);
-					if (fx < pic.left + margin || fx > pic.right - margin)
+					if (fx < vLeft || fx > vRight)
 						continue;
 					if (useMask)
 					{
@@ -254,29 +281,90 @@ namespace CameraModel
 					if (!(mag >= minGrad))
 						continue;
 					const int b = static_cast<int>(std::min(static_cast<double>(kBins - 1), mag * 4.0));
-					bin[static_cast<size_t>(j) * w + i] = static_cast<uint16_t>(b);
+					const int cxIdx = (cellsX > 1) ? std::min(cellsX - 1, std::max(0, static_cast<int>(std::floor((fx - vLeft) * invVW)))) : 0;
+					const uint32_t cid = cellRow + static_cast<uint32_t>(cxIdx);
+					candIJ.push_back(static_cast<uint32_t>(i) | (static_cast<uint32_t>(j) << 16));
+					candCell.push_back(cid);
+					candBin.push_back(static_cast<uint16_t>(b));
 					++hist[b];
+					++cellCount[cid];
 					++candidates;
 				}
 			}
 			res.candidates = candidates;
 			if (static_cast<int>(candidates) < std::max(1, o.minPixels))
 			{
+				self.m_x.clear();
+				self.m_y.clear();
 				res.pixels = 0;
 				res.status = RefineStatus::SkippedFewPixels;
 				return false;
 			}
 
-			// 2. Selection: the strongest gradients, deterministic (threshold bin from the top; ties in raster order).
+			// 2. Spatially stratified strongest-gradient selection (deterministic: descending gradient bin, raster-order ties).
 			const uint32_t target = static_cast<uint32_t>(std::max(o.minPixels, o.targetPixels));
-			int thr = kBins - 1;
-			uint32_t above = 0;   // count with bin > thr
-			while (thr > 0 && above + hist[thr] < target)
+			std::vector<uint8_t>& candSel = self.m_candSel;
+			if (candidates <= target)
 			{
-				above += hist[thr];
-				--thr;
+				candSel.assign(candidates, 1u);
 			}
-			uint32_t tiesLeft = target > above ? target - above : 0u;
+			else
+			{
+				uint32_t activeCells = 0;
+				for (uint32_t cIdx = 0; cIdx < nCells; ++cIdx)
+					if (cellCount[cIdx] > 0u)
+						++activeCells;
+				const uint32_t quota = activeCells > 0u ? (target / activeCells) : target;
+
+				// Stable descending counting-sort of candidate indices by gradient bin (preserves raster order within equal bins).
+				std::vector<uint32_t>& binOff = self.m_binOff;
+				binOff.resize(kBins);
+				uint32_t run = 0u;
+				for (int b = kBins - 1; b >= 0; --b)
+				{
+					binOff[static_cast<size_t>(b)] = run;
+					run += hist[static_cast<size_t>(b)];
+				}
+				std::vector<uint32_t>& candOrder = self.m_candOrder;
+				candOrder.resize(candidates);
+				for (uint32_t k = 0; k < candidates; ++k)
+				{
+					const uint16_t b = candBin[k];
+					candOrder[binOff[b]++] = k;
+				}
+
+				candSel.assign(candidates, 0u);
+				std::vector<uint32_t>& cellTaken = self.m_cellTaken;
+				cellTaken.assign(nCells, 0u);
+				uint32_t selectedCount = 0u;
+				if (quota > 0u)
+				{
+					for (uint32_t p = 0; p < candidates; ++p)
+					{
+						const uint32_t idx = candOrder[p];
+						const uint32_t cid = candCell[idx];
+						if (cellTaken[cid] < quota)
+						{
+							candSel[idx] = 1u;
+							++cellTaken[cid];
+							++selectedCount;
+						}
+					}
+				}
+				// Deterministically fill any leftover budget from remaining candidates in descending gradient order.
+				uint32_t leftover = target > selectedCount ? (target - selectedCount) : 0u;
+				for (uint32_t p = 0; p < candidates && leftover > 0u; ++p)
+				{
+					const uint32_t idx = candOrder[p];
+					if (candSel[idx] == 0u)
+					{
+						candSel[idx] = 1u;
+						--leftover;
+					}
+				}
+			}
+
+			// 3. Emit selected pixels in deterministic raster order.
 			std::vector<int>& IX = self.m_ix;
 			std::vector<int>& IY = self.m_iy;
 			std::vector<double>& X = self.m_x;
@@ -285,26 +373,24 @@ namespace CameraModel
 			std::vector<double>& GX = self.m_gx;
 			std::vector<double>& GY = self.m_gy;
 			IX.clear(); IY.clear(); X.clear(); Y.clear(); T.clear(); GX.clear(); GY.clear();
-			for (int j = 1; j < h - 1; ++j)
-				for (int i = 1; i < w - 1; ++i)
-				{
-					const uint16_t b = bin[static_cast<size_t>(j) * w + i];
-					if (b == 0xFFFFu || static_cast<int>(b) < thr)
-						continue;
-					if (static_cast<int>(b) == thr)
-					{
-						if (tiesLeft == 0)
-							continue;
-						--tiesLeft;
-					}
-					IX.push_back(i);
-					IY.push_back(j);
-					X.push_back(s * (i + 0.5) - cx);
-					Y.push_back(s * (j + 0.5) - cy);
-					T.push_back(srcA.At(i, j));
-					GX.push_back((srcA.At(i + 1, j) - srcA.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
-					GY.push_back((srcA.At(i, j + 1) - srcA.At(i, j - 1)) / (2.0 * s));
-				}
+			const size_t emitCap = static_cast<size_t>(std::min(candidates, target));
+			IX.reserve(emitCap); IY.reserve(emitCap); X.reserve(emitCap); Y.reserve(emitCap);
+			T.reserve(emitCap); GX.reserve(emitCap); GY.reserve(emitCap);
+			for (uint32_t k = 0; k < candidates; ++k)
+			{
+				if (candSel[k] == 0u)
+					continue;
+				const uint32_t packed = candIJ[k];
+				const int i = static_cast<int>(packed & 0xFFFFu);
+				const int j = static_cast<int>(packed >> 16);
+				IX.push_back(i);
+				IY.push_back(j);
+				X.push_back(s * (i + 0.5) - cx);
+				Y.push_back(s * (j + 0.5) - cy);
+				T.push_back(srcA.At(i, j));
+				GX.push_back((srcA.At(i + 1, j) - srcA.At(i - 1, j)) / (2.0 * s));   // codes per SOURCE px
+				GY.push_back((srcA.At(i, j + 1) - srcA.At(i, j - 1)) / (2.0 * s));
+			}
 			res.pixels = static_cast<uint32_t>(X.size());
 			return true;
 		}
@@ -367,10 +453,15 @@ namespace CameraModel
 			const std::vector<uint8_t>& OK = self.m_ok;
 			const size_t n = X.size();
 
+			// Mechanism 3.1-C: Keep iter == 0 Huber (huberK) for convex basin warmup, then switch iter >= 1
+			// to redescending Tukey biweight (kTukey = 4.685, exact textbook 95%-Gaussian-efficiency counterpart
+			// to Huber 1.345) so moving outliers with |r| > 4.685 * sigma drop to exact 0.0 weight.
+			constexpr double kTukey = 4.685;
 			for (int iter = 0; iter < maxIter; ++iter)
 			{
-				// Weighted normal equations (Huber), fixed order, double.
+				// Weighted normal equations (iter == 0: Huber; iter >= 1: Tukey biweight), fixed order, double.
 				const double c = o.huberK * sigma;
+				const double cTukey = kTukey * sigma;
 				double H[6][6] = {}, g[6] = {};
 				for (size_t k = 0; k < n; ++k)
 				{
@@ -378,7 +469,15 @@ namespace CameraModel
 						continue;
 					const double r = R[k];
 					const double a = std::fabs(r);
-					const double wt = a <= c ? 1.0 : c / a;
+					double wt = 0.0;
+					if (iter == 0)
+						wt = a <= c ? 1.0 : c / a;
+					else if (a < cTukey)
+					{
+						const double u = a / cTukey;
+						const double oneMinusU2 = 1.0 - u * u;
+						wt = oneMinusU2 * oneMinusU2;
+					}
 					double J[6];
 					J[0] = gain * GX[k];
 					J[1] = gain * GY[k];
