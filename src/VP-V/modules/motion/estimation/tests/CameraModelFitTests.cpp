@@ -4385,7 +4385,7 @@ namespace VideoProcessorTest
 				errs.push_back(std::hypot(ex - gx, ey - gy));
 			}
 			std::sort(errs.begin(), errs.end());
-			return errs[static_cast<size_t>((std::min)<int>(8, static_cast<int>(std::ceil(0.9 * 9.0)) - 1))];
+			return errs[static_cast<size_t>((std::min)(8, static_cast<int>(std::ceil(0.9 * 9.0)) - 1))];
 		}
 
 		template <typename Pred>

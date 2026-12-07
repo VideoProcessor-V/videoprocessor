@@ -2871,7 +2871,15 @@ namespace VideoProcessorTest
 				cropS1Params.format = pl_find_named_fmt(gpu, "rgba32f");
 				cropS1Params.sampleable = true;
 				cropS1Params.initial_data = cropS1Zeros.data();
-				TexGuard cropS1Tex(gpu, pl_tex_create(gpu, &cropS1Params));
+				struct ScopedPlTex
+				{
+					pl_gpu g = nullptr;
+					pl_tex tex = nullptr;
+					ScopedPlTex(pl_gpu gpu_, pl_tex t_) : g(gpu_), tex(t_) {}
+					~ScopedPlTex() { if (g && tex) pl_tex_destroy(g, &tex); }
+					ScopedPlTex(const ScopedPlTex&) = delete;
+					ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+				} cropS1Tex(gpu, pl_tex_create(gpu, &cropS1Params));
 				Assert::IsNotNull(cropS1Tex.tex, L"synthetic cropped P11 re_s1 texture created");
 				Vpv::Regions::P11CropProduct cropP11Product{};
 				cropP11Product.block = regionB;
