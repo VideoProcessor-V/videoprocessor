@@ -209,6 +209,11 @@ namespace VpvTestSupport
 		DebandSharedProducts(const DebandSharedProducts&) = delete;
 		DebandSharedProducts& operator=(const DebandSharedProducts&) = delete;
 
+		void BeginFrame()
+		{
+			Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+		}
+
 		// P13 for `seq` = the frame's planes; with `lumaCodes10` (the luma's 10-bit codes, r16 << 6) also its kP1HalfLuma view.
 		void Offer(uint64_t seq, const pl_frame& frame, const std::vector<int>* lumaCodes10 = nullptr)
 		{
@@ -216,6 +221,9 @@ namespace VpvTestSupport
 			OfferPlanes(&hostTag, seq, frame);
 			if (lumaCodes10 == nullptr)
 				return;
+			for (const auto& h : halves)
+				if (h.first == seq)
+					return;
 			const int w = frame.planes[0].texture->params.w, h = frame.planes[0].texture->params.h;
 			const std::vector<uint16_t> raw = ExactHalfRaw(*lumaCodes10, w, h);
 			pl_tex_params p{};

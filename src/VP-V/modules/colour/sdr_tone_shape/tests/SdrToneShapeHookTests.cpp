@@ -309,13 +309,13 @@ namespace VideoProcessorTest
 				for (size_t i = 0; i < trimmed.size(); ++i)
 				{
 					// libplacebo hands PRE_OUTPUT an rgba16f intermediate: the reference
-					// takes the same half-precision input (11-bit significand).
+					// takes the same half-precision input (11-bit significand, D3D11 §3.2.3 RTZ).
 					auto half = [](double x)
 					{
 						if (x == 0.0) return 0.0;
 						int e = 0;
 						const double m = std::frexp(x, &e);
-						return std::ldexp(std::round(m * 2048.0) / 2048.0, e);
+						return std::ldexp(std::trunc(m * 2048.0) / 2048.0, e);
 					};
 					double v[3] = { half(baseline[i].r / 255.0), half(baseline[i].g / 255.0), half(baseline[i].b / 255.0) };
 					double scale = 0.0;   // the pixel's light scale (largest channel, nits)
@@ -1225,6 +1225,10 @@ namespace VideoProcessorTest
 				const std::string header =
 					"#define p10g_use_tex 0.0\n"
 					"#define p10g_scale 1.0\n"
+					"#define p10g_scale_x 0.0\n"
+					"#define p10g_scale_y 0.0\n"
+					"#define p10g_off_x 0.0\n"
+					"#define p10g_off_y 0.0\n"
 					"#define P10G_TEX ts_src\n"
 					"#define HOOKED_pos ((vec2(gl_GlobalInvocationID.xy) + vec2(0.5)) / vec2(imageSize(ts_dst)))\n"
 					"#define HOOKED_texOff(off) texelFetch(ts_src, clamp(ivec2(gl_GlobalInvocationID.xy) + ivec2(round(vec2(off))), ivec2(0), imageSize(ts_dst) - ivec2(1)), 0)\n" +

@@ -399,8 +399,7 @@ namespace DetailPulseModel
 			f.g1 = f.g2 = 1.0;
 			if (!restart && fs.measured)
 			{
-				f.g1 = DetailPulse::Gain(r1, fs.e1, s.cap);
-				f.g2 = DetailPulse::Gain(r2, fs.e2, s.cap);
+				DetailPulse::BandGains(r1, r2, fs.e1, fs.e2, s.cap, scale, f.g1, f.g2);
 			}
 			ring[slot] = { fs.e1, fs.e2, fs.meanLuma, restart ? 2.0 : 1.0 };
 			ringKeep2[slot] = restart ? 1.0 : keep2;

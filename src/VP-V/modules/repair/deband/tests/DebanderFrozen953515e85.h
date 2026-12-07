@@ -69,9 +69,10 @@ if (p.x < sz.x && p.y < sz.y) {
         jnd_scale = mix(1.0, clamp(1.0 / max(ll.z, 1e-3), 0.5, 1.5), clamp(ll.w, 0.0, 1.0));
 #endif
         float tex_damp = 1.0;
-#ifdef P11_TENSOR
+#if defined(P11_TENSOR) && !defined(SPLIT)
         // P11 re_s1.w = mean Laplacian^2 in 10-bit codes^2 (RegionEvidence.h).
         // Suppress local threshold toward 0.5x when RMS Laplacian exceeds [1x, 2x] thr_codes10 (true texture).
+        // Non-SPLIT only: in SPLIT mode grain passes additively by construction, so raw-luma Laplacian must not damp thr_local.
         float lap_rms = sqrt(max(J_p11.w, 0.0));
         tex_damp = mix(1.0, 0.5, smoothstep(1.0, 2.0, lap_rms / max(thr_codes10, 1e-3)));
 #endif
@@ -106,11 +107,30 @@ if (p.x < sz.x && p.y < sz.y) {
     vec4 s3 = texture(split_low, pq1 * linv);
     vec4 s4 = texture(split_low, pq2 * linv);
 #endif
+#ifdef P10_GRAIN_DUAL
+#define SPLIT_CU_ARGS p10_cu, p10_cu_cr, 0.0
+#elif defined(P10_GRAIN)
+#define SPLIT_CU_ARGS p10_cu, 0.0, 0.0
+#else
+#define SPLIT_CU_ARGS 0.0, 0.0, 0.0
+#endif
+#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, SPLIT_CU_ARGS
 #ifdef P11_TENSOR
-    vec4 J = J_p11;
+    float tr_p11 = max(J_p11.x + J_p11.y, 0.0);
+    float jd_p11 = J_p11.x - J_p11.y;
+    float eig_diff_p11 = sqrt(jd_p11 * jd_p11 + 4.0 * J_p11.z * J_p11.z);
+    float lmin_p11 = 0.5 * max(tr_p11 - eig_diff_p11, 0.0);
+    vec3 J = J_p11.xyz;
+    if (eig_diff_p11 < coh_hi * (tr_p11 + coh_eps)) {
+        vec3 J_low = split_base_cov(pos, lowc, ar_lo, ar_hi, 2.0 * along_step, code_scale, SPLIT_CU_ARGS);
+        float thr_codes = thr * code_scale;
+        float band_j_max = (thr_codes * thr_codes) / (18.0 * 3.14159265);
+        if (lmin_p11 > coh_eps || (J_low.x + J_low.y) <= band_j_max)
+            J = J_low;
+    }
 #else
     // Coarse per-block fallback tensor prepass (SPLIT_TENSOR_BODY) storing (jxx, jyy, jxy, 1.0) in codes^2.
-    vec4 J = texture(split_tensor, pos / tensor_px / vec2(textureSize(split_tensor, 0)));
+    vec3 J = texture(split_tensor, pos / tensor_px / vec2(textureSize(split_tensor, 0))).xyz;
 #endif
     float jd = J.x - J.y;
     float coh = sqrt(jd * jd + 4.0 * J.z * J.z) / (J.x + J.y + coh_eps);
@@ -137,13 +157,6 @@ if (p.x < sz.x && p.y < sz.y) {
     // In SPLIT mode, `base` is contour-reconstructed while s1..s4 sample blurred `low`. BBAND's source-domain tap check stays
     // !SPLIT-only because it would veto grain; this edge stop reads the grain-free base domain instead: the blur reach of
     // each probe (the corners at foot_r) must stay within 0.75 * thr_local (5-point second differences) of the probe's own base, else that pair is dropped.
-#ifdef P10_GRAIN_DUAL
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, p10_cu_cr
-#elif defined(P10_GRAIN)
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, p10_cu, 0.0
-#else
-#define SPLIT_FOOT_ARGS ar_lo, ar_hi, foot_r, 0.0, 0.0
-#endif
     float foot_bnd = 0.75 * thr_local;
     float wo = 0.0, wq = 0.0;
     if (split_foot(pos, lowc, SPLIT_FOOT_ARGS) <= foot_bnd) {
@@ -309,7 +322,7 @@ vec4 p10_base_at(vec2 sp, ivec2 hi, float cu)
 )GLSL";
 
 	const char* const SPLIT_FOOT_HELPER_GLSL = R"GLSL(
-vec4 split_foot_low(vec2 cp, float cu, float cu_cr)
+vec4 split_foot_low(vec2 cp, float cu, float cu_cr, float cu_b)
 {
 #ifdef P10_GRAIN
     ivec2 ci = ivec2(floor(cp));
@@ -322,15 +335,37 @@ vec4 split_foot_low(vec2 cp, float cu, float cu_cr)
     return texture(split_low, cp * 0.5 / vec2(textureSize(split_low, 0)));
 #endif
 }
-float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float cu_cr)
+vec3 split_base_cov(vec2 pos, vec4 center, vec2 lo, vec2 hi, float step_px, float cs, float cu, float cu_cr, float cu_b)
+{
+    vec4 cmask = vec4(1.0, (NCOMP > 1) ? 1.0 : 0.0, (NCOMP > 2) ? 1.0 : 0.0, 0.0);
+    vec4 s00 = split_foot_low(clamp(pos + vec2(-step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s10 = split_foot_low(clamp(pos + vec2(0.0,      -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s20 = split_foot_low(clamp(pos + vec2( step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s01 = split_foot_low(clamp(pos + vec2(-step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s11 = center * cmask;
+    vec4 s21 = split_foot_low(clamp(pos + vec2( step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s02 = split_foot_low(clamp(pos + vec2(-step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s12 = split_foot_low(clamp(pos + vec2(0.0,       step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    vec4 s22 = split_foot_low(clamp(pos + vec2( step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
+    float k = cs / 4.0;
+    vec4 gx0 = k * ((s10 - s00) + (s11 - s01)); vec4 gy0 = k * ((s01 - s00) + (s11 - s10));
+    vec4 gx1 = k * ((s20 - s10) + (s21 - s11)); vec4 gy1 = k * ((s11 - s10) + (s21 - s20));
+    vec4 gx2 = k * ((s11 - s01) + (s12 - s02)); vec4 gy2 = k * ((s02 - s01) + (s12 - s11));
+    vec4 gx3 = k * ((s21 - s11) + (s22 - s12)); vec4 gy3 = k * ((s12 - s11) + (s22 - s21));
+    float jxx = dot(gx0, gx0) + dot(gx1, gx1) + dot(gx2, gx2) + dot(gx3, gx3);
+    float jyy = dot(gy0, gy0) + dot(gy1, gy1) + dot(gy2, gy2) + dot(gy3, gy3);
+    float jxy = dot(gx0, gy0) + dot(gx1, gy1) + dot(gx2, gy2) + dot(gx3, gy3);
+    return vec3(jxx, jyy, jxy) / 4.0;
+}
+float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float cu_cr, float cu_b)
 {
     float f = 0.0;
     for (int k = 0; k < 2; ++k) {
         vec2 d = r * vec2(1.0, (k == 0) ? 1.0 : -1.0);
-        vec4 vm1 = split_foot_low(clamp(sp - d, lo, hi), cu, cu_cr);
-        vec4 vm5 = split_foot_low(clamp(sp - 0.5 * d, lo, hi), cu, cu_cr);
-        vec4 vp5 = split_foot_low(clamp(sp + 0.5 * d, lo, hi), cu, cu_cr);
-        vec4 vp1 = split_foot_low(clamp(sp + d, lo, hi), cu, cu_cr);
+        vec4 vm1 = split_foot_low(clamp(sp - d, lo, hi), cu, cu_cr, cu_b);
+        vec4 vm5 = split_foot_low(clamp(sp - 0.5 * d, lo, hi), cu, cu_cr, cu_b);
+        vec4 vp5 = split_foot_low(clamp(sp + 0.5 * d, lo, hi), cu, cu_cr, cu_b);
+        vec4 vp1 = split_foot_low(clamp(sp + d, lo, hi), cu, cu_cr, cu_b);
         float dm = v_max_comp(abs(vm5 - 0.5 * (vm1 + ref)));
         float d0 = v_max_comp(abs(ref - 0.5 * (vm1 + vp1)));
         float dp = v_max_comp(abs(vp5 - 0.5 * (ref + vp1)));

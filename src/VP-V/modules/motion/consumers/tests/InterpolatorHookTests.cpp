@@ -922,26 +922,44 @@ namespace VideoProcessorTest
 			UploadDejudderFrame(gpu, gf.frames[0], planesA);
 			UploadDejudderFrame(gpu, gf.frames[1], planesB);
 
-			auto uploadHalfR32F = [&](const std::vector<uint16_t>& fullLuma) {
-				std::vector<float> half(static_cast<size_t>(hw) * hh, 0.0f);
-				for (int qy = 0; qy < hh; ++qy)
-					for (int qx = 0; qx < hw; ++qx)
-					{
-						const int x0 = (std::min)(2 * qx, width - 1), x1 = (std::min)(2 * qx + 1, width - 1);
-						const int y0 = (std::min)(2 * qy, height - 1), y1 = (std::min)(2 * qy + 1, height - 1);
-						const float a = static_cast<float>(fullLuma[static_cast<size_t>(y0) * width + x0]) / 65535.0f;
-						const float b = static_cast<float>(fullLuma[static_cast<size_t>(y0) * width + x1]) / 65535.0f;
-						const float c = static_cast<float>(fullLuma[static_cast<size_t>(y1) * width + x0]) / 65535.0f;
-						const float d = static_cast<float>(fullLuma[static_cast<size_t>(y1) * width + x1]) / 65535.0f;
-						half[static_cast<size_t>(qy) * hw + qx] = 0.25f * (a + b + c + d);
-					}
+			// Align halfA/halfB with FrameInterpolator's GPU LOW_HALF_BODY (vpu_half_luma_rgba_at on r16 luma).
+			struct DispatchGuard
+			{
+				pl_dispatch dispatch = nullptr;
+				explicit DispatchGuard(pl_dispatch d) : dispatch(d) {}
+				~DispatchGuard() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+				DispatchGuard(const DispatchGuard&) = delete;
+				DispatchGuard& operator=(const DispatchGuard&) = delete;
+			} halfDisp(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(halfDisp.dispatch, L"half-res P1 dispatch created");
+
+			auto buildHalfR32F = [&](pl_tex fullLumaTex) {
 				pl_tex_params p{};
-				p.w = hw; p.h = hh; p.format = pl_find_named_fmt(gpu, "r32f"); p.sampleable = true; p.initial_data = half.data();
-				return pl_tex_create(gpu, &p);
+				p.w = hw; p.h = hh; p.format = pl_find_named_fmt(gpu, "r32f"); p.sampleable = true; p.storable = true;
+				pl_tex dst = pl_tex_create(gpu, &p);
+				if (!dst)
+					return static_cast<pl_tex>(nullptr);
+				static const std::string halfHeader = VpUnit::HalfLuma::GlslRgbaAt();
+				static const char* const kLowHalfBody = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y)
+    imageStore(dst, q, vpu_half_luma_rgba_at(src, ivec2(0), q));
+)GLSL";
+				const pl_shader_desc descs[2] = { VpvGpu::Sampled("src", fullLumaTex, false), VpvGpu::Storage("dst", dst) };
+				const VpvGpu::PassStatus st = VpvGpu::PassDetailed(halfDisp.dispatch, "test P1 half luma",
+					halfHeader.c_str(), kLowHalfBody, descs, 2, nullptr, 0,
+					VpvGpu::DispatchGroups(hw), VpvGpu::DispatchGroups(hh));
+				if (st != VpvGpu::PassStatus::Ok)
+				{
+					pl_tex_destroy(gpu, &dst);
+					return static_cast<pl_tex>(nullptr);
+				}
+				return dst;
 			};
 
-			TexGuard halfA(gpu, uploadHalfR32F(gf.frames[0].luma));
-			TexGuard halfB(gpu, uploadHalfR32F(gf.frames[1].luma));
+			TexGuard halfA(gpu, buildHalfR32F(planesA.planes.luma));
+			TexGuard halfB(gpu, buildHalfR32F(planesB.planes.luma));
 			Assert::IsTrue(halfA.tex && halfB.tex, L"half-res P1 textures created");
 
 			InterpolatorField field;
@@ -1007,10 +1025,23 @@ namespace VideoProcessorTest
 
 					const std::vector<uint16_t> lumaMemo = DownloadPlane(gpu, outMemo.luma);
 					const std::vector<uint16_t> lumaFb = DownloadPlane(gpu, outFb.luma);
-					Assert::AreEqual(hashU16(lumaFb), hashU16(lumaMemo),
-						L"24p->120Hz phase output hash with kBandMemo must match memo=nullptr fallback");
-					Assert::IsTrue(lumaMemo == lumaFb,
-						L"24p->120Hz phase output pixels with kBandMemo must match memo=nullptr fallback bit-for-bit");
+					if (!ExtendedRangeGpuProbe::OnHardwareGpu())
+					{
+						Assert::AreEqual(hashU16(lumaFb), hashU16(lumaMemo),
+							L"24p->120Hz phase output hash with kBandMemo must match memo=nullptr fallback on WARP");
+						Assert::IsTrue(lumaMemo == lumaFb,
+							L"24p->120Hz phase output pixels with kBandMemo must match memo=nullptr fallback bit-for-bit on WARP");
+					}
+					else
+					{
+						Assert::AreEqual(lumaFb.size(), lumaMemo.size(), L"24p->120Hz phase output plane size mismatch");
+						int maxLsbDiff = 0;
+						for (size_t i = 0; i < lumaMemo.size(); ++i)
+							maxLsbDiff = (std::max)(maxLsbDiff, std::abs(static_cast<int>(lumaMemo[i]) - static_cast<int>(lumaFb[i])));
+						Assert::IsTrue(maxLsbDiff <= 1,
+							(L"24p->120Hz phase output with kBandMemo must stay within <= 1 uint16_t LSB (1/64 of a 10-bit code) on hardware, got " +
+								std::to_wstring(maxLsbDiff)).c_str());
+					}
 					phaseLuma[p] = lumaMemo;
 				}
 

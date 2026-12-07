@@ -898,14 +898,74 @@ namespace VideoProcessorTest
 					}
 				return g;
 			};
+			const Producer::Stats stats = producer->GetStats();
+			auto medianVec = [](const VpLongPair::Field& field, float& medX, float& medY) {
+				std::vector<float> vx, vy;
+				for (int cy = 4; cy < field.gridH - 4; ++cy)
+					for (int cx = 4; cx < field.gridW - 4; ++cx)
+					{
+						const size_t i = static_cast<size_t>(cy) * field.gridW + cx;
+						vx.push_back(VpLongPair::FromS105(field.forward[i * 2]));
+						vy.push_back(VpLongPair::FromS105(field.forward[i * 2 + 1]));
+					}
+				if (vx.empty()) { medX = medY = 0.0f; return; }
+				std::sort(vx.begin(), vx.end());
+				std::sort(vy.begin(), vy.end());
+				medX = vx[vx.size() / 2];
+				medY = vy[vy.size() / 2];
+			};
 			int n = 0, nu = 0;
 			const int gh = good(rh.field, n), gu = good(ru.field, nu);
-			char line[200];
-			sprintf_s(line, "CFA4_LONGSHIFT %dx%d interior=%d hinted_good=%d unhinted_good=%d\n", w, h, n, gh, gu);
+			float medHx = 0.0f, medHy = 0.0f, medUx = 0.0f, medUy = 0.0f;
+			medianVec(rh.field, medHx, medHy);
+			medianVec(ru.field, medUx, medUy);
+			char line[320];
+			sprintf_s(line, "CFA4_LONGSHIFT %dx%d interior=%d hinted_good=%d med=(%.2f,%.2f) unhinted_good=%d med=(%.2f,%.2f)\n",
+				w, h, n, gh, medHx, medHy, gu, medUx, medUy);
 			Logger::WriteMessage(line);
+			// Group 4 diagnostic probe: run (+10, -7) shift on a non-periodic broadband texture and log verdict before asserting.
+			{
+				const int pad = 24, bw = w + 2 * pad, bh = h + 2 * pad;
+				std::vector<uint8_t> raw(static_cast<size_t>(bw) * bh, 0u);
+				uint32_t s = 0x51A7BEEFu;
+				for (uint8_t& v : raw) { s = s * 1664525u + 1013904223u; v = static_cast<uint8_t>(32u + ((s >> 24) * 192u) / 256u); }
+				auto sampleSmooth = [&](int x, int y) -> uint8_t {
+					int sum = 0;
+					for (int dy = -1; dy <= 1; ++dy)
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							const int sx = (std::max)(0, (std::min)(bw - 1, x + dx));
+							const int sy = (std::max)(0, (std::min)(bh - 1, y + dy));
+							sum += raw[static_cast<size_t>(sy) * bw + sx];
+						}
+					return static_cast<uint8_t>(sum / 9);
+				};
+				std::vector<uint8_t> bbA(static_cast<size_t>(w) * h), bbB(static_cast<size_t>(w) * h);
+				for (int y = 0; y < h; ++y)
+					for (int x = 0; x < w; ++x)
+					{
+						bbA[static_cast<size_t>(y) * w + x] = sampleSmooth(x + pad, y + pad);
+						bbB[static_cast<size_t>(y) * w + x] = sampleSmooth(x + pad - 10, y + pad + 7);
+					}
+				VpLongPair::Result rbh, rbu;
+				const uint64_t tbh = svc.SubmitLongPair(bbA.data(), bbB.data(), w, h, &hint);
+				const uint64_t tbu = svc.SubmitLongPair(bbA.data(), bbB.data(), w, h, nullptr);
+				if (tbh > 0 && LongPairOneSession::WaitTake(svc, tbh, rbh) && rbh.ok &&
+					tbu > 0 && LongPairOneSession::WaitTake(svc, tbu, rbu) && rbu.ok)
+				{
+					int nbh = 0, nbu = 0;
+					const int gbh = good(rbh.field, nbh), gbu = good(rbu.field, nbu);
+					float mbHx = 0.0f, mbHy = 0.0f, mbUx = 0.0f, mbUy = 0.0f;
+					medianVec(rbh.field, mbHx, mbHy);
+					medianVec(rbu.field, mbUx, mbUy);
+					char bbLine[320];
+					sprintf_s(bbLine, "CFA4_LONGSHIFT_BROADBAND %dx%d interior=%d hinted_good=%d med=(%.2f,%.2f) unhinted_good=%d med=(%.2f,%.2f)\n",
+						w, h, nbh, gbh, mbHx, mbHy, gbu, mbUx, mbUy);
+					Logger::WriteMessage(bbLine);
+				}
+			}
 			Assert::IsTrue(n > 0, L"interior cells exist at the session size");
 			Assert::IsTrue(gh >= n * 9 / 10, L"the hinted long pair recovers the (10, -7) shift");
-			const Producer::Stats stats = producer->GetStats();
 			Assert::AreEqual(2ull, stats.longPairs, L"both long pairs were served by the producer");
 			Assert::AreEqual(0ull, stats.longPairsDeclined, L"none declined (same size as the session)");
 			Assert::AreEqual(1ull, stats.longPairReopens, L"the session reopened once with external hints for the first hinted long pair");

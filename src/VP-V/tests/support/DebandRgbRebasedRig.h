@@ -259,13 +259,16 @@ namespace VideoProcessorTest
 		}
 
 		// Pixels of rows [y0, y1), cols [x0, x1) whose output differs from the source code (source: whole codes, or read-back codes).
+		// Uses derived 0.5 UNORM16 ULP tolerance in 10-bit code units (0.5 / 65535 normalized * 65535 / 64 = 0.5 / 64.0 = 1/128 code):
+		// absorbs hardware UNORM16 -> FP32 readback rounding on RTX 3050 Ti while still catching every 1-LSB UNORM16 change (1/64 code).
 		template <typename Src>
 		int ChangesIn(const std::vector<double>& out, const std::vector<Src>& src, int w, int x0, int x1, int y0, int y1)
 		{
+			constexpr double kHalfUnorm16CodeTol = 0.5 / 64.0;
 			int n = 0;
 			for (int y = y0; y < y1; ++y)
 				for (int x = x0; x < x1; ++x)
-					n += out[static_cast<size_t>(y) * w + x] != static_cast<double>(src[static_cast<size_t>(y) * w + x]) ? 1 : 0;
+					n += std::fabs(out[static_cast<size_t>(y) * w + x] - static_cast<double>(src[static_cast<size_t>(y) * w + x])) > kHalfUnorm16CodeTol ? 1 : 0;
 			return n;
 		}
 

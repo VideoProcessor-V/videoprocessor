@@ -1125,6 +1125,7 @@ namespace VideoProcessorTest
 //!COMPUTE 16 16
 
 #define VALID_TAG (0.25 + 0.0078125 * mod(floor(instance_tag), 64.0))
+#define INSTANCE_STAMP (1024.0 + mod(floor(instance_tag), 16776192.0))
 
 void hook()
 {
@@ -1139,16 +1140,16 @@ void hook()
     vec4 ps;
     if (pos.x < 8) {
         rs = vec4(0.45, 0.45, 0.45, qnan);
-        ps = vec4(100.25, 100.25, 100.25, 1.0);
+        ps = vec4(100.25, 100.25, 100.25, INSTANCE_STAMP);
     } else if (pos.x < 16) {
         rs = vec4(pinf, pinf, pinf, VALID_TAG);
-        ps = vec4(100.25, 100.25, 100.25, 1.0);
+        ps = vec4(100.25, 100.25, 100.25, INSTANCE_STAMP);
     } else if (pos.x < 24) {
         rs = vec4(0.45, 0.45, 0.45, VALID_TAG);
-        ps = vec4(pinf, pinf, pinf, 1.0);
+        ps = vec4(pinf, pinf, pinf, INSTANCE_STAMP);
     } else {
         rs = vec4(0.45, 0.45, 0.45, VALID_TAG);
-        ps = vec4(100.25, 100.25, 100.25, 1.0);
+        ps = vec4(100.25, 100.25, 100.25, INSTANCE_STAMP);
     }
     imageStore(RESID, pos, rs);
     imageStore(PREV, pos, ps);

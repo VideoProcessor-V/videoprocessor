@@ -19,6 +19,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/FallbackStatus.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/tests/SettingsTestSupport.h>
@@ -637,7 +638,26 @@ namespace
 		L"VP_DEBUG_COMPUTE_ONCE", L"VP_TEST_ENTRANCE_ONCE_FALLBACK_EVERY",
 		L"VP_TEST_SOURCE_MONITOR_DIGEST", L"VP_TEST_SHADER_CACHE_DIR",
 		L"VP_TEST_RGB_UNPACK_FAIL",   // PKG-INA2: the forced native RGB GPU unpack failure
-		L"VP_TEST_RGB_CPU_FAIL" };   // X5 (B-FC2): the forced native RGB CPU conversion failure (throw:N / false:N)
+		L"VP_TEST_RGB_CPU_FAIL",      // X5 (B-FC2): the forced native RGB CPU conversion failure (throw:N / false:N)
+		L"VP_TEST_ADAPTER" };
+
+	bool HasHardwareNvidiaAdapter()
+	{
+		CComPtr<IDXGIFactory1> factory;
+		if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory)
+			return false;
+		for (UINT i = 0;; ++i)
+		{
+			CComPtr<IDXGIAdapter1> adapter;
+			if (factory->EnumAdapters1(i, &adapter) == DXGI_ERROR_NOT_FOUND)
+				break;
+			DXGI_ADAPTER_DESC1 desc{};
+			if (adapter && SUCCEEDED(adapter->GetDesc1(&desc)) &&
+				desc.VendorId == 0x10DE && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+				return true;
+		}
+		return false;
+	}
 
 	// Both copies of the environment: the tests set these through the Win32 block
 	// (SetEnvironmentVariable) and through the CRT (_putenv_s).
@@ -672,6 +692,18 @@ namespace
 				const DWORD got = GetEnvironmentVariableW(name, &value[0], size);
 				value.resize(got < size ? got : size - 1);
 				environment.push_back(std::make_pair(true, value));
+			}
+			// On hybrid-GPU machines running hardware tests with VP_TEST_ADAPTER unset, bind the discrete
+			// NVIDIA adapter (0x10DE) so DXGI adapter 0 does not route onto an iGPU; ~HarnessScope restores it.
+			if (OnHardware())
+			{
+				wchar_t buf[64] = {};
+				const DWORD got = GetEnvironmentVariableW(L"VP_TEST_ADAPTER", buf, ARRAYSIZE(buf));
+				if ((got == 0 || buf[0] == L'\0') && HasHardwareNvidiaAdapter())
+				{
+					const std::wstring nvidia = L"NVIDIA";
+					SetHarnessEnvironment(L"VP_TEST_ADAPTER", &nvidia);
+				}
 			}
 		}
 		HarnessScope(const HarnessScope&) = delete;
@@ -874,13 +906,56 @@ namespace
 			SettingsTestSupport::ResolveBesideOrParent(folder, betaFlavour ? "vprenderer-beta\\VideoProcessorVPRendererBeta.dll" : "vprenderer\\VideoProcessorVPRenderer.dll");
 		// Stage C: split mixed config text into pure-Bill VideoProcessor.cfg + sibling vpv.cfg
 		// in an isolated temp folder destroyed AFTER RunResources tears down the renderer.
+		auto startsWithSectionHeader = [](const std::string& text) {
+			for (char ch : text)
+			{
+				if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n')
+					continue;
+				return ch == '[';
+			}
+			return true;   // empty
+		};
 		std::ostringstream rawConfig;
 		if (g_harnessPlainConfig)
 			rawConfig << "[general]\npersist_profile_selection: false\n" << extra;
 		else
+		{
 			rawConfig << "[general]\npersist_profile_selection: false\n"
-				"[vprenderer.input.low_latency]\nwhen: $source_rate > " << (film || plan ? 0 : 59) << "\ncapture_path: " << capturePath << "\n"
-				<< extra;
+				"[vprenderer.input.low_latency]\nwhen: $source_rate > " << (film || plan ? 0 : 59) << "\ncapture_path: " << capturePath << "\n";
+			if (!startsWithSectionHeader(extra))
+				rawConfig << "\n[vprenderer]\n";
+			rawConfig << extra;
+			if (!extra.empty() && extra.back() != '\n')
+				rawConfig << "\n";
+		}
+		// Ensure [shader.*] sections resolve their bundled glsl_file cleanly during SelectShaderProfiles when
+		// a test requests shader profiles without explicitly pre-setting VP_TEST_SHADER_DIR.
+		struct ScopedShaderDirFallback
+		{
+			bool set = false;
+			ScopedShaderDirFallback(bool need, const std::string& baseFolder)
+			{
+				if (!need)
+					return;
+				char buf[MAX_PATH] = {};
+				const DWORD got = GetEnvironmentVariableA("VP_TEST_SHADER_DIR", buf, sizeof(buf));
+				if (got == 0 || buf[0] == '\0')
+				{
+					const std::string shadersDir = SettingsTestSupport::ResolveBesideOrParent(baseFolder, "shaders");
+					const size_t slash = shadersDir.find_last_of("\\/");
+					const std::string dir = (slash != std::string::npos) ? shadersDir.substr(0, slash)
+						: ((!baseFolder.empty() && (baseFolder.back() == '\\' || baseFolder.back() == '/'))
+							? baseFolder.substr(0, baseFolder.size() - 1) : baseFolder);
+					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", dir.c_str());
+					set = true;
+				}
+			}
+			~ScopedShaderDirFallback()
+			{
+				if (set)
+					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
+			}
+		} shaderDirFallback(!g_harnessShaderProfiles.empty() || extra.find("[shader.") != std::string::npos, folder);
 		// B3 acceptance (ADR-0024): VP_TEST_ENTRANCE_ONCE=1 runs any harness test with the
 		// motion pictures from the processed frames (criteria 4, 8, 9 with the existing tests).
 		{
@@ -1754,8 +1829,8 @@ namespace Tests
 				return last;
 			};
 			const FramePlan plan = RatePlan(HarnessMonitorHz() * 0.4);
-			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\n", false, &plan);
-			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, "dejudder_strength: 0.25\noptical_flow: off\n", false, &plan);
+			const RunResult on = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "dejudder_strength: 0.25\n", false, &plan);
+			const RunResult off = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, "dejudder_strength: 0.25\noptical_flow: off\n", false, &plan);
 			Logger::WriteMessage(("default: " + source(on) + "\n").c_str());
 			Logger::WriteMessage(("off: " + source(off) + "\n").c_str());
 			// The producer ahead (docs/VP-nvof-ahead.md): its decisions and statistics.
@@ -1798,12 +1873,14 @@ namespace Tests
 			// The same configuration on the forced-fallback leg, so the capture GPU unpack is the first (only) entry listed.
 			const std::string released;   // no override: the engine ON at its defaults
 			_putenv_s("VP_TEST_HARNESS_BETA", "1");
+			// Pre-warm the Beta shader cache so cold compile does not occupy the 2 s measurement window.
+			(void)Run(VideoFrameEncoding::V210, "gpu", 1.0, false, released);
 			{
-				const RunResult clean = Run(VideoFrameEncoding::V210, "gpu", 2.0, false, released);
+				const RunResult clean = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, released);
 				Assert::AreEqual(std::string("Fallbacks engaged: none"), clean.fallbacksStatus, (L"clean\n" + clean.Tail()).c_str());
 			}
 			_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "1");
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 2.0, false, released);
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.0, false, released);
 			_putenv_s("VP_TEST_CAPTURE_UNPACK_FAIL", "");
 			_putenv_s("VP_TEST_HARNESS_BETA", "");
 			Logger::WriteMessage(("fallbacks: " + r.fallbacksStatus + "\n").c_str());
@@ -2307,7 +2384,8 @@ namespace Tests
 						r.fallbacksStatus + "\n").c_str());
 					if (!r.presented) failures += std::string(name) + ": not presented; ";
 					if (!r.Logged(expected)) failures += std::string(name) + ": no '" + expected + "' plan; ";
-					const bool ladderNote = r.fallbacksStatus.find("look-ahead") != std::string::npos;
+					const std::vector<std::string> fbIds = FallbackStatus::Ids(r.fallbacksStatus);
+					const bool ladderNote = std::find(fbIds.begin(), fbIds.end(), std::string("look-ahead")) != fbIds.end();
 					if (ladderNote != (plan.queueFrames < DelayBudget::kDesignDepth))
 						failures += std::string(name) + ": look-ahead fallback note " + (ladderNote ? "shown" : "missing") + "; ";
 					if (r.Logged("marking renderer failed") || r.Logged("Render stall"))
@@ -2811,6 +2889,18 @@ namespace Tests
 			// 1 off, 2 on, identical readings and identical input digests). Only that counter span is left out of the comparison;
 			// both full lines stay in the log above.
 			auto readingOf = [](std::string s) {
+				auto stripClause = [&](const char* prefix) {
+					size_t p = s.find(prefix);
+					while (p != std::string::npos)
+					{
+						const size_t next = s.find(';', p + 1);
+						s.erase(p, next == std::string::npos ? s.size() - p : next - p);
+						p = s.find(prefix);
+					}
+				};
+				stripClause("; U7 scene fallback");
+				stripClause("; P4 stats fallback");
+				stripClause("; last wait miss:");
 				const std::string head = "; frame-bound D=", tail = "clock steps back ";
 				const size_t at = s.find(head);
 				if (at == std::string::npos) return s;
@@ -3257,9 +3347,9 @@ namespace Tests
 			for (const std::string& l : nlsLists) report += "  " + l + "\n";
 			Logger::WriteMessage(report.c_str());
 			Assert::IsTrue(plain.presented && nls.presented, (L"frames presented\n" + plain.Tail() + nls.Tail()).c_str());
-			// Pinned from the first GPU run after the move (2026-11-12, TRX p4fg-trx-gpu1); no pre-move binary had the recorder.
-			const std::vector<std::string> plainPinned = { "n=2 [other, other]" };
-			const std::vector<std::string> nlsPinned = { "n=2 [other, other]", "n=3 [other, nls, other]" };
+			// Default temporal_dither: auto appends the sigma-delta quantiser hook alongside the base pair.
+			const std::vector<std::string> plainPinned = { "n=3 [other, quantiser, other]" };
+			const std::vector<std::string> nlsPinned = { "n=3 [other, quantiser, other]", "n=4 [other, nls, quantiser, other]" };
 			Assert::IsTrue(plainLists == plainPinned, WideOf("default rules: the hook list differs from the pinned list\n" + report).c_str());
 			Assert::IsTrue(nlsLists == nlsPinned, WideOf("NLS: the hook list differs from the pinned list\n" + report).c_str());
 		}
@@ -3307,12 +3397,13 @@ namespace Tests
 				return -1;
 			};
 			auto cropFrame = [](const RunResult& r) -> long long {
-				const std::string marker = "Alpha source crop: sequence=";
 				for (const std::string& line : r.log)
 				{
-					const size_t at = line.find(marker);
-					if (at != std::string::npos && line.find(" applied=1 ") != std::string::npos)
-						return std::atoll(line.c_str() + at + marker.size());
+					if (line.find("Alpha source crop:") == std::string::npos || line.find(" applied=1 ") == std::string::npos)
+						continue;
+					const size_t at = line.find(" sequence=");
+					if (at != std::string::npos)
+						return std::atoll(line.c_str() + at + 10);
 				}
 				return -1;
 			};
@@ -7324,12 +7415,16 @@ namespace Tests
 			g_harnessBarRows = 276;
 			const std::string here = Here();
 			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
-			auto firstNumber = [](const RunResult& r, const std::string& marker, const char* need) -> long long {
+			auto firstNumber = [](const RunResult& r, const std::string& prefix, const std::string& key, const char* need) -> long long {
 				for (const std::string& line : r.log)
 				{
-					const size_t at = line.find(marker);
-					if (at != std::string::npos && (!need || line.find(need) != std::string::npos))
-						return std::atoll(line.c_str() + at + marker.size());
+					if (!prefix.empty() && line.find(prefix) == std::string::npos)
+						continue;
+					if (need && line.find(need) == std::string::npos)
+						continue;
+					const size_t at = line.find(key);
+					if (at != std::string::npos)
+						return std::atoll(line.c_str() + at + key.size());
 				}
 				return -1;
 			};
@@ -7396,9 +7491,9 @@ namespace Tests
 						const std::vector<int> shot = load(r.captureMetadata, w, h);
 						if (!shot.empty()) extent(shot, w, h, x0, x1, y0, y1);
 					}
-					const long long captured = firstNumber(r, "Rendered-output capture complete: source=", nullptr);
-					const long long cropped = firstNumber(r, "Alpha source crop: sequence=", " applied=1 ");
-					const long long firstLine = firstNumber(r, "Alpha source crop: sequence=", nullptr);
+					const long long captured = firstNumber(r, "", "Rendered-output capture complete: source=", nullptr);
+					const long long cropped = firstNumber(r, "Alpha source crop:", " sequence=", " applied=1 ");
+					const long long firstLine = firstNumber(r, "Alpha source crop:", " sequence=", nullptr);
 					const std::string tag = std::string(i == 0 ? "native" : "1080") + " @" + std::to_string(at) + "s";
 					if (!r.presented)
 						failures += tag + ": presented=false; ";
@@ -8735,20 +8830,27 @@ namespace Tests
 			if (VectorTestSkip("VectorEngineGamesDepthOneEngagesAtOneAhead")) return;
 			g_harnessApplySnapshot = true;
 			g_harnessQueueTarget = 2;   // the harness sets the target itself after the snapshot (SetQueueFramePolicy)
-			// LibplaceboVideoRenderer.cpp:28196 logs "Alpha queue depth summary:" every 5.0 s after first dequeue;
-			// 9.0 s wall-clock covers D3D11/libplacebo/NVOF cold-start init + prefill (~2.25 s) plus >= 5.0 s active dequeue.
+			// CFA-2 starter rule:
+			//  A) Reuse-only consumer (deband_vp: on, temporal_dither: libplacebo) on games shallow queue abstains (ReuseOnly:
+			//     no engine started, no look-ahead depth, deband hold named without vectors, target_frames=2 preserved).
+			//  B) CFA-2 starter (temporal_dither: auto -> SigmaDelta with VP_TEST_SHADER_DIR) + deband_vp on games shallow
+			//     queue engages ForwardShallow look-ahead at depth 1 (ServeStatistics substitution, count > 0, target_frames=2).
+			//  C) Normal queue with de-judder synthesis engages Normal look-ahead (ForwardShallow count == 0).
+			const std::string here = Here();
 			const RunResult none = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
-				"deband_vp: on\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n");
+				"temporal_dither: libplacebo\ndeband_vp: on\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n");
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
 			g_harnessQueueTarget = 2;
 			const FramePlan starterPlan = RatePlan(HarnessMonitorHz() * 0.4);
 			const RunResult lowStarter = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
-				"deband_vp: on\ndejudder_strength: 0.25\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n", false, &starterPlan);
+				"temporal_dither: auto\ndeband_vp: on\ndejudder_strength: 0.25\n[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 2\n", false, &starterPlan);
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
 			g_harnessQueueTarget = 0;
 			const RunResult normal = Run(VideoFrameEncoding::V210, "gpu", 9.0, false,
 				"deband_vp: on\ndejudder_strength: 0.25\n[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n", false, &starterPlan);
 			g_harnessApplySnapshot = false;
-			Logger::WriteMessage(("A deband_vp only (games shallow queue):\n" + VectorTestLines(none)).c_str());
-			Logger::WriteMessage(("B low latency with the de-judder demand (games shallow queue):\n" + VectorTestLines(lowStarter)).c_str());
+			Logger::WriteMessage(("A deband_vp only (CFA-2 ReuseOnly abstention on games shallow queue):\n" + VectorTestLines(none)).c_str());
+			Logger::WriteMessage(("B CFA-2 starter on games shallow queue:\n" + VectorTestLines(lowStarter)).c_str());
 			Logger::WriteMessage(("C Normal queue:\n" + VectorTestLines(normal)).c_str());
 			struct ShallowTelemetry { long long statusCount = 0; long long logCount = 0; };
 			auto parseAfter = [](const std::string& text, const char* marker) -> long long {
@@ -8815,26 +8917,23 @@ namespace Tests
 					(std::wstring(leg) + L": runtime median queue depth stayed <= 2.0 (median=" + std::to_wstring(Median(r.queueDepths)) + L")\n" + r.Tail()).c_str());
 			};
 			Assert::IsTrue(none.presented, (L"A: frames presented\n" + none.Tail()).c_str());
-			Assert::IsFalse(StarterWordingLogged(none), (L"A: the starter wording is retired\n" + none.Tail()).c_str());
-			bool debandNamed = false;
+			bool debandWithoutVectors = false;
 			for (const std::string& line : none.log)
-				debandNamed = debandNamed || (line.find("Vector engine: on (forward)") != std::string::npos && line.find("deband hold") != std::string::npos);
-			Assert::IsTrue(debandNamed, (L"A: the vector engine is on (forward) and names the deband hold\n" + none.Tail()).c_str());
-			Assert::IsTrue(MotionAheadDepthLines(none) > 0, (L"A: games shallow queue gets look-ahead depth\n" + none.Tail()).c_str());
-			Assert::IsTrue(none.Logged("Motion ahead: engaged") && none.Logged("vector engine: shallow queue"),
-				(L"A: games queue engages shallow look-ahead\n" + none.Tail()).c_str());
-			Assert::IsTrue(VectorsDelivered(none), (L"A: games shallow queue delivers real vectors\n" + none.Tail()).c_str());
-			const long long shallowA = (std::max)(telA.statusCount, telA.logCount);
-			Assert::IsTrue(shallowA > 0, (L"A: games shallow queue must serve ForwardShallow backward pairs (count > 0)\n" + none.Tail()).c_str());
+				debandWithoutVectors = debandWithoutVectors || (line.find("Vector engine: ") != std::string::npos &&
+					line.find("deband hold") != std::string::npos && line.find("without vectors") != std::string::npos);
+			Assert::IsTrue(debandWithoutVectors, (L"A (CFA-2 ReuseOnly): reuse-only deband hold is named without vectors\n" + none.Tail()).c_str());
+			Assert::AreEqual(0, CountLogged(none, "Motion engine: created"), (L"A (CFA-2 ReuseOnly): no engine created without a starter\n" + none.Tail()).c_str());
+			Assert::AreEqual(0, MotionAheadDepthLines(none), (L"A (CFA-2 ReuseOnly): no look-ahead depth without a starter\n" + none.Tail()).c_str());
+			Assert::IsFalse(none.Logged("Motion ahead: engaged"), (L"A (CFA-2 ReuseOnly): look-ahead does not engage without a starter\n" + none.Tail()).c_str());
 			assertNoAddedQueueDepth(none, L"A");
 			Assert::IsTrue(lowStarter.presented, (L"B: frames presented\n" + lowStarter.Tail()).c_str());
-			Assert::IsTrue(MotionAheadDepthLines(lowStarter) > 0, (L"B: games shallow queue with de-judder demand gets look-ahead depth\n" + lowStarter.Tail()).c_str());
+			Assert::IsTrue(MotionAheadDepthLines(lowStarter) > 0, (L"B (CFA-2 starter): games shallow queue with starter gets look-ahead depth\n" + lowStarter.Tail()).c_str());
 			Assert::IsTrue(lowStarter.Logged("Motion ahead: engaged") && lowStarter.Logged("vector engine: shallow queue"),
-				(L"B: games queue with de-judder demand engages shallow look-ahead\n" + lowStarter.Tail()).c_str());
-			Assert::IsTrue(VectorsDelivered(lowStarter), (L"B: games shallow queue with de-judder demand delivers real vectors\n" + lowStarter.Tail()).c_str());
+				(L"B (CFA-2 starter): games queue with starter engages shallow look-ahead\n" + lowStarter.Tail()).c_str());
+			Assert::IsTrue(VectorsDelivered(lowStarter), (L"B (CFA-2 starter): games shallow queue with starter delivers real vectors\n" + lowStarter.Tail()).c_str());
 			const long long shallowB = (std::max)(telB.statusCount, telB.logCount);
 			Assert::IsTrue(shallowB > 0,
-				(L"B: low-latency queue disables de-judder and runs ForwardShallow ServeStatistics substitution (count > 0)\n" + lowStarter.Tail()).c_str());
+				(L"B (CFA-2 starter): low-latency queue with starter runs ForwardShallow ServeStatistics substitution (count > 0)\n" + lowStarter.Tail()).c_str());
 			assertNoAddedQueueDepth(lowStarter, L"B");
 			Assert::IsTrue(normal.presented, (L"C: frames presented\n" + normal.Tail()).c_str());
 			Assert::IsTrue(normal.Logged("Motion ahead: engaged"), (L"C: a Normal queue engages the look-ahead\n" + normal.Tail()).c_str());
@@ -8908,43 +9007,55 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("EngineAbsentWithoutAStarterOnTheRenderer")) return;
+			// CFA-2 starter rule:
+			//  0) Reuse-only consumers (deband_vp, source_resolution: auto, detail_pulse_stabilise) with temporal_dither: libplacebo
+			//     and optical_flow: off abstain completely (ReuseOnly: no matcher created, no look-ahead depth).
+			//  1) Same optical_flow: off WITH a CFA-2 starter (temporal_dither: auto -> SigmaDelta via VP_TEST_SHADER_DIR) runs the
+			//     named matcher fallback (Degraded, matcher created, source monitor named without optical-flow pairs).
+			//  2) Competitive low latency (target_frames: 1) stays motion-free (no matcher, no look-ahead depth).
+			const std::string here = Here();
 			const char* reuse = "deband_vp: on\nsource_resolution: auto\ndetail_pulse_stabilise: on\n";
-			const RunResult flowOff = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
-				"optical_flow: off\ndejudder_strength: 0\ninterpolation: off\ninterpolation_fill_gaps: off\n");
+			const RunResult flowOffReuseOnly = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
+				"temporal_dither: libplacebo\noptical_flow: off\ndejudder_strength: 0\ninterpolation: off\ninterpolation_fill_gaps: off\n");
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			const RunResult flowOffStarter = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
+				"temporal_dither: auto\noptical_flow: off\ndejudder_strength: 0\ninterpolation: off\ninterpolation_fill_gaps: off\n");
+			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
 			g_harnessApplySnapshot = true;
 			g_harnessQueueTarget = 1;   // competitive: no frame ahead
 			const RunResult competitive = Run(VideoFrameEncoding::V210, "gpu", 5.0, false, std::string(reuse) +
 				"[queue.Low_Latency]\nqueue_size: 4\ntarget_frames: 1\n");
 			g_harnessApplySnapshot = false;
 			g_harnessQueueTarget = 0;
-			const RunResult* runs[] = { &flowOff, &competitive };
-			const char* names[] = { "optical_flow off, de-judder off", "competitive low latency" };
-			for (int i = 0; i < 2; ++i)
+			const RunResult* runs[] = { &flowOffReuseOnly, &flowOffStarter, &competitive };
+			const char* names[] = { "optical_flow off, reuse-only (CFA-2)", "optical_flow off, CFA-2 starter (SigmaDelta)", "competitive low latency" };
+			for (int i = 0; i < 3; ++i)
 			{
 				const RunResult& r = *runs[i];
 				Logger::WriteMessage(VectorTestLines(r).c_str());
 				const int creates = CountLogged(r, "Motion engine: created");
 				const int deep = MotionAheadDepthLines(r);
-				char text[200];
-				snprintf(text, sizeof(text), "C1-4 engine absent (%s): Motion engine created %d, Motion ahead lines with depth > 0: %d\n",
+				char text[220];
+				snprintf(text, sizeof(text), "C1-4 / CFA-2 (%s): Motion engine created %d, Motion ahead lines with depth > 0: %d\n",
 					names[i], creates, deep);
 				Logger::WriteMessage(text);
 				Assert::IsTrue(r.presented, (L"presented\n" + r.Tail()).c_str());
 				Assert::AreEqual(0, deep, HarnessWide(std::string("no look-ahead depth\n") + text).c_str());
 				if (i == 0)
 				{
-					// WAIVER-B1-ENGINE-04 (plan d6): engine ON with optical flow off is Degraded with the NAMED matcher fallback: the field
-					// consumers (deband hold, detail pulse) are served by the matcher (so it is created), the source monitor is named
-					// without pairs. Was: no matcher (W2-C1: no starter ran the engine).
+					Assert::AreEqual(0, creates, HarnessWide(std::string("CFA-2 ReuseOnly: no matcher created without a starter\n") + text).c_str());
+				}
+				else if (i == 1)
+				{
 					Assert::IsTrue(r.Logged("Vector engine: on (forward; matcher fallback, no optical-flow pairs)"),
-						(L"optical flow off: the matcher fallback is named\n" + r.Tail()).c_str());
+						(L"optical flow off with CFA-2 starter: the matcher fallback is named\n" + r.Tail()).c_str());
 					bool monitorNamed = false;
 					for (const std::string& line : r.log)
 						monitorNamed = monitorNamed || (line.find("Vector engine: ") != std::string::npos &&
 							line.find("source monitor") != std::string::npos &&
 							line.find("without vectors (no optical-flow pairs") != std::string::npos);
-					Assert::IsTrue(monitorNamed, (L"optical flow off: the source monitor is named without pairs\n" + r.Tail()).c_str());
-					Assert::IsTrue(creates >= 1, HarnessWide(std::string("optical flow off: the matcher fallback creates the matcher\n") + text).c_str());
+					Assert::IsTrue(monitorNamed, (L"optical flow off with CFA-2 starter: the source monitor is named without pairs\n" + r.Tail()).c_str());
+					Assert::IsTrue(creates >= 1, HarnessWide(std::string("optical flow off with CFA-2 starter: the matcher fallback creates the matcher\n") + text).c_str());
 				}
 				else
 					Assert::AreEqual(0, creates, HarnessWide(std::string("competitive is motion-free: no matcher\n") + text).c_str());
@@ -9575,7 +9686,8 @@ namespace Tests
 			const std::string extra = ingest + Ina2Quiet() + "[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n";
 			A1RepeatRun run;
 			run.name = name;
-			run.r = Run(e, "standard", windowEnd + 1.0, true, extra, false, &plan);
+			// Run at least 6.0 s so Bill's 5.0 s Monitoring telemetry interval flushes Alpha source upload diagnostic.
+			run.r = Run(e, "standard", (std::max)(windowEnd + 1.0, 6.0), true, extra, false, &plan);
 			A1SetRendererEnhancedLogging(false);
 			std::set<unsigned long long> seen;
 			const std::string reusedKey = "reused_outputs=";

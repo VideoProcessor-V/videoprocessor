@@ -542,7 +542,7 @@ namespace VpScaleRenderMotionTests
 		DeleteFileA((folder + "\\vp.log").c_str());
 		std::ostringstream jobText;
 		jobText << "dll " << dll << "\nconfig " << folder << "\\render.cfg\nshots " << folder << "\\shots\nresult " << folder
-			<< "\\result.txt\nlog " << folder << "\\vp.log\nsource 1920 1080 12000 1001\nwindow 960 540\nshaders standard.ssim_downscaler\n"
+			<< "\\result.txt\nlog " << folder << "\\vp.log\nsource 1920 1080 24000 1001\nwindow 960 540\nshaders standard.ssim_downscaler\n"
 			<< "require_hook SSimDownscaler.glsl\ncapture per_frame\nsettle 2\n" << (motion ? "motion vectors\n" : "")
 			<< (requireMotion >= 0.0 ? "require_motion " + std::to_string(requireMotion) + " 0\n" : "")
 			<< "picture_seq " << name << " " << raw << " " << frames << "\n";
