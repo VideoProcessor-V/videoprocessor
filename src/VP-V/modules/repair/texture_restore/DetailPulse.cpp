@@ -367,14 +367,19 @@ if (li == 0u) {
     }
     vec2 g = vec2(1.0);
     if (!restart && measured) {
-        g = vec2(gain_law(r.x, e.x, fine_cap), gain_law(r.y, e.y, cap));
-        // P-TD E4: bound combined white-grain impulse gain (g.x - 1)*c1 + (g.y - 1)*c2 <= grain_bound
-        // without ever clamping attenuation (< 1.0) upward.
+        // P-TD E4: fine band carries white grain directly -> bounded by fine_cap = min(cap, 1 + grain_bound)
+        // without ever being starved by g.y. Subtract white-grain reference spillover grain_share.z * max(r.x - e.x, 0)
+        // from (r.y - e.y) so a grain burst in d1 never induces a spurious mid-band boost in d2, and enforce the
+        // exact combined white-grain impulse bound (g.x - 1)*c1 + (g.y - 1)*c2 <= grain_bound*(c1 + c2) < grain_bound
+        // on g.y (gives <= 1 + grain_bound when g.x is at fine_cap, and full cap when g.x == 1 on clean mid-band texture).
         float c1 = max(grain_share.x, 1e-6);
         float c2 = max(grain_share.y, 1e-6);
-        g.y = min(g.y, 1.0 + grain_bound / c2);
-        float rem = max(0.0, grain_bound - max(g.y - 1.0, 0.0) * grain_share.y);
-        g.x = min(g.x, 1.0 + rem / c1);
+        float gx = gain_law(r.x, e.x, fine_cap);
+        float r2_sig = e.y + max((r.y - e.y) - grain_share.z * max(r.x - e.x, 0.0), 0.0);
+        float rem_y = max(0.0, grain_bound * (c1 + c2) - max(gx - 1.0, 0.0) * c1);
+        float mid_cap = min(cap, 1.0 + rem_y / c2);
+        float gy = gain_law(r2_sig, e.y, mid_cap);
+        g = vec2(gx, gy);
     }
     imageStore(ring, ivec2(cur, 0), vec4(e1, e2, my, restart ? 2.0 : 1.0));
     imageStore(ring, ivec2(cur, 1), vec4(restart ? 1.0 : fade_keep2, 0.0, 0.0, 0.0));   // U7 v3: this frame's keep2 (row 1)
@@ -1766,7 +1771,10 @@ for (int q = 0; q < 4; q++) {
 				const float fineCap = static_cast<float>(FineBandCap(params.cap));   // P-TD E4: grain bound on the fine band
 				double c1Share = 1.0, c2Share = 0.0;
 				GrainImpulseShares(c.geometry.scale, c1Share, c2Share);
-				const float grainShare[2] = { static_cast<float>(c1Share), static_cast<float>(c2Share) };
+				const float grainShare[3] = {
+					static_cast<float>(c1Share),
+					static_cast<float>(c2Share),
+					static_cast<float>(GrainBandEnergyRatio()) };
 				const float grainBound = static_cast<float>(kGrainGainBound);
 				const float aheadRatio = static_cast<float>(kAheadMaxRatio);
 				const int aheadOn = aheadValid ? 1 : 0;
@@ -1781,7 +1789,7 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_float("dead_zone"), &deadZone, true },
 					{ pl_var_float("cap"), &cap, true },
 					{ pl_var_float("fine_cap"), &fineCap, true },
-					{ pl_var_vec2("grain_share"), grainShare, true },
+					{ pl_var_vec3("grain_share"), grainShare, true },
 					{ pl_var_float("grain_bound"), &grainBound, true },
 					{ pl_var_float("ahead_ratio"), &aheadRatio, true },
 					{ pl_var_int("cur"), &cur, true },
