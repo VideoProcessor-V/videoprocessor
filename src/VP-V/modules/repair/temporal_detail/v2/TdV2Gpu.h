@@ -651,7 +651,8 @@ namespace Gpu
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
 			bool useNorm16Bands = false,
-			bool includeFastObjectMask = false);
+			bool includeFastObjectMask = false,
+			bool includeAsymmetricBlindC = false);
 
 		// Format-aware VRAM governor user declaration budgeting the active chroma delivery/coded format + optional DPB/ring/pool features honestly (HIGH-4 + C20).
 		static VpSkeleton::VramUser MakeVramUserFor(
@@ -664,7 +665,8 @@ namespace Gpu
 			bool includeRegionStagingInputs = false,
 			bool includeBandRing = false,
 			bool useNorm16Bands = false,
-			uint64_t lateCarryBytes = 0);
+			uint64_t lateCarryBytes = 0,
+			bool includeAsymmetricBlindC = false);
 
 		// Config-aware VRAM governor helper forwarding ALL active persistent features (DPB, band ring, luma export, stats pool, region staging, norm16, late carry).
 		static VpSkeleton::VramUser MakeVramUserForConfig(

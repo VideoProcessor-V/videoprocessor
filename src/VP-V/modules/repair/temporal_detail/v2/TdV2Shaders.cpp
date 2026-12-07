@@ -488,6 +488,9 @@ float td_cell_shear(int rk, int cx, int cy, vec2 selfRelVec)
         if (nx < 0 || nx >= TD_CW || ny < 0 || ny >= TD_CH) continue;
         vec4 nmv = texelFetch(motion_vec, ivec2(slot * TD_CW + nx, ny), 0);
         vec4 nmm = texelFetch(motion_meta, ivec2(slot * TD_CW + nx, ny), 0);
+        if (td_is_bad(nmm.x) || td_is_bad(nmm.y)) continue;
+        if (u_motion_meta_has_conf > 0.5 && (td_is_bad(nmm.z) || nmm.z < 0.0)) continue;
+        if (u_motion_meta_has_fb > 0.5 && (td_is_bad(nmm.w) || nmm.w < 0.0)) continue;
         int nCls = int(round(nmm.x));
         if (nmm.y < 0.5 || nCls == TD_CLS_OVERLAY) continue;
         if (td_is_bad(nmv.x) || td_is_bad(nmv.y) || td_is_bad(nmv.z) || td_is_bad(nmv.w)) continue;
@@ -542,8 +545,8 @@ float invCellPx = 1.0 / max(1.0, float(TD_CELL_PX));
 if (u_enable_evidence_motion_gate > 0.5)
 {
     float selfShear = td_cell_shear(rk, cx, cy, selfRelVec);
-    bool hasFb = (u_motion_meta_has_fb > 0.5) && (u_enable_hard_fb_gate > 0.5);
-    bool lockedInterior = hasFb && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
+    bool hasFbMeta = (u_motion_meta_has_fb > 0.5);
+    bool lockedInterior = hasFbMeta && (u_enable_hard_fb_gate > 0.5) && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
     float fbDilatedSpd = 0.0;
     if (!lockedInterior)
     {
@@ -582,7 +585,7 @@ if (u_enable_evidence_motion_gate > 0.5)
                 if (emitStr <= 0.0)
                     continue;
 
-                if (!hasFb && nFbStr <= 0.0 && selfShear <= TD_STILL_SPEED)
+                if (!hasFbMeta && nFbStr <= 0.0 && selfShear <= TD_STILL_SPEED)
                 {
                     float vDiff = length(nRelVec - selfRelVec) * invSpanEv;
                     if (vDiff <= TD_STILL_SPEED)
@@ -3279,11 +3282,19 @@ float td_asymmetric_parseval_deficit_c(
     float gT = max(0.0, gTerm);
     float qM = max(0.0, qMargin);
     float effN = max(1.0, nEffOwn);
-    float deltaE = max(0.0, refE - gT) - max(0.0, curE - gT);
-    float seMargin = 4.0 * sqrt((ckkOwn * curE) / effN);
-    if (!(deltaE > max(qM, seMargin)))
+    float cleanCurE = max(0.0, curE - gT);
+    float cleanRefE = max(0.0, refE - gT);
+    if (!(cleanRefE > cleanCurE + qM) || !(curE > TD_NUM_FLOOR))
         return 0.0;
-    return min(deltaE, ckkPool);
+    float sharpExcess = (refE - curE) - ckkOwn;
+    float seMargin = 4.0 * sqrt((ckkOwn * curE) / effN);
+    float threshold = max(qM, seMargin);
+    if (!(sharpExcess > threshold))
+        return 0.0;
+    float p = 0.5 * sharpExcess;
+    float ramp = td_smoothstep_c1(threshold, 2.0 * threshold, sharpExcess);
+    float cProj = ((p * p) / curE) * ramp;
+    return min(cProj, min(ckkOwn, ckkPool));
 }
 )GLSL";
 
@@ -4043,8 +4054,11 @@ for (int b = 0; b < 3; ++b)
                         float ownCkkAsym = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
                         float nEffOwnAsym = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
                         float cAsymEb = td_asymmetric_parseval_deficit_c(curBandEEb, refBandEEb, ownCkkAsym, C[k][k], gTerm, qMarginEb, nEffOwnAsym);
-                        cRaw = max(cRaw, cAsymEb);
-                        upperCap = max(upperCap, cAsymEb);
+                        if (cAsymEb > 0.0)
+                        {
+                            cRaw = max(cRaw, cAsymEb);
+                            upperCap = max(upperCap, cAsymEb);
+                        }
                     }
                     if (blurrierEb)
                     {
@@ -4990,6 +5004,23 @@ for (int b = 0; b < 3; ++b)
             ? mix(max(0.0, ebInfo0.y), max(0.0, ebInfo1.y), regTexDensity)
             : max(0.0, ebInfo.y);
         bool ebValid = (ebInfo.z > 0.5);
+        bool asymBlindC = (u_enable_asym_blind_c > 0.5);
+        bool anyEbValid = ebValid;
+        float voterEbPriorU = ebValid ? max(0.0, ebInfo.x) : 0.0;
+        if (asymBlindC)
+        {
+            anyEbValid = false;
+            voterEbPriorU = 0.0;
+            for (int rk = 0; rk < K; ++rk)
+            {
+                vec4 ebR = texelFetch(eb_prior, ivec2(rk * 3 + b, cellAc), 0);
+                if (ebR.z > 0.5)
+                {
+                    anyEbValid = true;
+                    voterEbPriorU = max(voterEbPriorU, max(0.0, ebR.x));
+                }
+            }
+        }
         bool useA2ePrior = (u_use_a2e_prior > 0.5) && ebValid;
         float nEff = td_effective_samples_for_band(b, nPool);
 
@@ -5024,7 +5055,7 @@ for (int b = 0; b < 3; ++b)
                     }
                     if (localPeakCnt > 0)
                     {
-                        float priorL = ebValid ? max(0.0, ebInfo.x)
+                        float priorL = anyEbValid ? voterEbPriorU
                             : ((u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * TD_GAIN_LOW) : 0.0);
                         float sigmaL = sqrt(max(TD_BASE_QUANT_VAR * TD_GAIN_LOW, priorL));
                         float rmsCarryL = sqrt(max(0.0, C[ancRefIdx][ancRefIdx]));
@@ -5042,14 +5073,10 @@ for (int b = 0; b < 3; ++b)
         float cellMGate[3];
         cellMGate[0] = 0.0; cellMGate[1] = 0.0; cellMGate[2] = 0.0;
         int cellActMask = 0;
-        bool asymBlindC = (u_enable_asym_blind_c > 0.5);
         for (int k = 0; k < K; ++k)
         {
             vec4 mg = texelFetch(motion_gate, ivec2(k * TD_CW + cell.x, cell.y), 0);
             float mGate = (b == 0) ? mg.x : ((b == 1) ? mg.y : mg.w);
-            bool blurKGate = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
-            if (asymBlindC && b >= 1 && blurKGate && !td_is_exact_copy(k) && estMode != 1)
-                mGate = 0.0;
             if (k == ancRefIdx && ancBarred)
                 mGate = 0.0;
             if (u_enable_dpb_bank_v2 > 0.5 && k == ancRefIdx)
@@ -5077,6 +5104,9 @@ for (int b = 0; b < 3; ++b)
 
         float cVec[3];
         cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
+        bool blurBand0 = refBlurrierM0;
+        bool blurBand1 = refBlurrierM1;
+        bool blurBand2 = refBlurrierM2;
         for (int k = 0; k < K; ++k)
         {
             if ((cellActMask & (1 << k)) == 0)
@@ -5128,6 +5158,9 @@ for (int b = 0; b < 3; ++b)
                 ebValidK = (ebK.z > 0.5);
             }
             bool useA2ePriorK = (u_use_a2e_prior > 0.5) && ebValidK;
+)GLSL";
+
+	static const char* const kPass2MergeAndSolvePart2aTail = R"GLSL(
             if (useA2ePriorK)
             {
                 if (exactCopy)
@@ -5166,6 +5199,19 @@ for (int b = 0; b < 3; ++b)
             float cA2 = min(rawA2, C[k][k]);
             float cA1 = cA2;
             float betaBiPred = 0.0;
+            if (b == 2 && !blurrierK && asymBlindC && !exactCopy && estMode != 1)
+            {
+                float refBandEK = (k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z);
+                float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                float nEffOwnK = td_effective_samples_for_band(2, hasOwnStats ? ownN : nPool);
+                blurrierK = td_ref_spatially_blurrier(curHVar, refBandEK, ownCkkK, gTermK, qMarginK, nEffOwnK);
+            }
+            if (!exactCopy && blurrierK)
+            {
+                if (k == 0) blurBand0 = true;
+                else if (k == 1) blurBand1 = true;
+                else blurBand2 = true;
+            }
             if (partner >= 0)
             {
                 float subBias = useSubpixelH
@@ -5228,8 +5274,11 @@ for (int b = 0; b < 3; ++b)
                     float ownCkkK = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
                     float nEffOwnK = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
                     cAsymK = td_asymmetric_parseval_deficit_c(curBandEK, refBandEK, ownCkkK, C[k][k], gTermK, qMarginK, nEffOwnK);
-                    cRaw = max(cRaw, cAsymK);
-                    upperCap = max(upperCap, cAsymK);
+                    if (cAsymK > 0.0)
+                    {
+                        cRaw = max(cRaw, cAsymK);
+                        upperCap = max(upperCap, cAsymK);
+                    }
                 }
                 if (blurrierK)
                 {
@@ -5308,7 +5357,7 @@ for (int b = 0; b < 3; ++b)
 
 	extern const char* const kPass2MergeAndSolvePart2b = R"GLSL(
         float blockOwnU = (u_a2_valid > 0.5) ? (u_a2_total_var * cellStepScaleSq * bGain) : 0.0;
-        if (u_use_empirical_u > 0.5 && ebValid)
+        if (u_use_empirical_u > 0.5 && anyEbValid)
         {
             float sumC = 0.0;
             float maxC = 0.0;
@@ -5327,12 +5376,15 @@ for (int b = 0; b < 3; ++b)
         }
         bandU[b] = blockOwnU;
 
-        // Compact active subproblem so barred/occluded references NEVER distort C^-1 or steal simplex budget.
+        // Compact active subproblem so barred/occluded/blurrier references NEVER distort C^-1 or steal simplex budget.
         int subK = 0;
         int subMap[3];
         subMap[0] = 0; subMap[1] = 0; subMap[2] = 0;
         for (int k = 0; k < K; ++k)
         {
+            bool blurKComp = (k == 0) ? blurBand0 : ((k == 1) ? blurBand1 : blurBand2);
+            if (asymBlindC && b >= 1 && blurKComp && !td_is_exact_copy(k) && estMode != 1)
+                continue;
             if ((cellActMask & (1 << k)) != 0)
             {
                 subMap[subK] = k;
@@ -5585,7 +5637,7 @@ imageStore(cell_diag_flags, cell, vec4(
 	const std::string& CachedPass2MergeAndSolveBody()
 	{
 		static const std::string cached =
-			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
+			std::string(kPass2MergeAndSolvePart1a) + kPass2MergeAndSolvePart1b + kPass2MergeAndSolvePart2a + kPass2MergeAndSolvePart2aTail + kPass2MergeAndSolvePart2b + kPass2MergeAndSolvePart3;
 		return cached;
 	}
 

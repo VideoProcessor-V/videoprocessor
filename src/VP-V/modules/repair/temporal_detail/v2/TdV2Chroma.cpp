@@ -3733,8 +3733,11 @@ namespace TdV2
 											b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 										const double cAsymC = EstimateAsymmetricParsevalDeficitC(
 											curBandEC, refBandEC, cm.ownCkk[ai], cm.C[ai][ai], gTerm, qMarginC, nEffOwnAsymC);
-										if (cAsymC > effRawC) effRawC = cAsymC;
-										if (cAsymC > effUpperCap) effUpperCap = cAsymC;
+										if (cAsymC > 0.0)
+										{
+											if (cAsymC > effRawC) effRawC = cAsymC;
+											if (cAsymC > effUpperCap) effUpperCap = cAsymC;
+										}
 									}
 									if (blurrierC)
 									{
@@ -3963,6 +3966,25 @@ namespace TdV2
 							continue;
 
 						const double psdScale = in.psdShape.ForBand(b);
+						bool refBlurrierBand[kMaxBlendRefs] = {};
+						for (int k = 0; k < K; ++k)
+							refBlurrierBand[k] = refBlurrierM[k];
+						if (cfg_.enableAsymmetricBlindC && b == 2 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+						{
+							const double gTermH2b = (std::max)(0.0, effGrainVar2b) * bandTransfer[2] * (std::max)(0.0, psdScale);
+							const double qMarginH2b = effBlurNoiseC2b * bandTransfer[2] * cellStepScaleSq;
+							const double nEffOwnH2b = EffectiveSamplesForBand(
+								2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+							for (int ai = 0; ai < cm.activeK; ++ai)
+							{
+								const int k = cm.activeIdx[ai];
+								if (!refs[static_cast<size_t>(k)].isExactCopy && !refBlurrierBand[k])
+								{
+									refBlurrierBand[k] = IsRefSpatiallyBlurrier(
+										cellCurFineE[cIdx], cellRefFineE[k][cIdx], cm.ownCkk[ai], gTermH2b, qMarginH2b, nEffOwnH2b);
+								}
+							}
+						}
 						double cVec[kMaxBlendRefs] = {};
 						for (int ai = 0; ai < cm.activeK; ++ai)
 						{
@@ -4061,14 +4083,14 @@ namespace TdV2
 									cA1 = (std::min)(cA1, excess > 0.0 ? excess : 0.0);
 								}
 							}
-							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
+							if (!refs[static_cast<size_t>(k)].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
 								cA1 = 0.0;
-							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
+							const double effBetaCh = (refs[static_cast<size_t>(k)].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[ai];
 							if (cfg_.enableAsymmetricBlindC)
 							{
 								const double cOwnCh = (partner >= 0) ? cm.cIvClipped[ai] : cA1;
 								cVec[ai] = SelectBlindCWithOwnBiPred(cfg_.estimator, cA1, cA2, cOwnCh, effBetaCh);
-								if (b >= 1 && !refs[static_cast<size_t>(k)].isExactCopy && !refBlurrierM[k] &&
+								if (b >= 1 && !refs[static_cast<size_t>(k)].isExactCopy && !refBlurrierBand[k] &&
 								    cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 								{
 									const double gTermAsym = (std::max)(0.0, effGrainVar2b) * bandTransfer[b] * (std::max)(0.0, psdScale);
@@ -4124,7 +4146,7 @@ namespace TdV2
 								for (int ai = 0; ai < cm.activeK; ++ai)
 								{
 									const int k = cm.activeIdx[ai];
-									if (!refs[static_cast<size_t>(k)].isExactCopy && refBlurrierM[k])
+									if (!refs[static_cast<size_t>(k)].isExactCopy && refBlurrierBand[k])
 										continue;
 									subMap[subK++] = ai;
 								}

@@ -1557,10 +1557,10 @@ namespace TdV2
 						if (cfg_.enableHardFbOcclusionGate && !covMf->fbErrorPx.empty() &&
 						    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
 							continue;
-						if (!cfg_.enableEvidenceMotionGate && covMf->cls[ci] == RegionMotionClass::Object)
+						if (covMf->cls[ci] == RegionMotionClass::Object)
 						{
 							const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
-							if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx)
+							if (!std::isfinite(relSpd) || (!cfg_.enableEvidenceMotionGate && relSpd >= kFastObjectCutoffPx))
 								continue;
 						}
 					}
@@ -1569,7 +1569,13 @@ namespace TdV2
 			}
 			activeTileFrac = static_cast<double>(activeCells) / static_cast<double>(numCells);
 		}
-		const bool a2eWarm = a2eHistory_.HasValidHistory() || in.hasStepPrior;
+		bool anyPerRefA2eWarm = false;
+		if (cfg_.enableAsymmetricBlindC)
+		{
+			for (const auto& h : a2eHistoryPerRef_)
+				if (h.HasValidHistory()) { anyPerRefA2eWarm = true; break; }
+		}
+		const bool a2eWarm = a2eHistory_.HasValidHistory() || anyPerRefA2eWarm || in.hasStepPrior;
 		const AdaptiveKDecision adaptiveK = ResolveAdaptiveKCap(
 			cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFrac, coverageAdaptiveState_, a2eWarm);
 		res.activeTileFraction = adaptiveK.activeTileFraction;
@@ -3016,10 +3022,13 @@ namespace TdV2
 									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 								const double cAsym2a = EstimateAsymmetricParsevalDeficitC(
 									curBandE2a, refBandE2a, cm.ownCkk[k], cm.C[k][k], grainTerm, quantMargin2a, nEffOwnAsym);
-								if (cAsym2a > effRawC)
-									effRawC = cAsym2a;
-								if (cAsym2a > effUpperCap)
-									effUpperCap = cAsym2a;
+								if (cAsym2a > 0.0)
+								{
+									if (cAsym2a > effRawC)
+										effRawC = cAsym2a;
+									if (cAsym2a > effUpperCap)
+										effUpperCap = cAsym2a;
+								}
 							}
 							// H2(2): Exact Pythagorean spatial-blur no-smudging guard (immune to additive coding noise on X):
 							if (blurrierRef2a)
@@ -3594,6 +3603,24 @@ namespace TdV2
 
 					// RED-BUG-7b + Stage A4-1 matched-focus bokeh + Pass 3C voter per-ref gating BEFORE solving QP:
 					// occluded, barred, voter-vetoed, or rack-focus-mismatched refs NEVER distort C^-1 or steal simplex budget!
+					bool refBlurrierBand[kMaxBlendRefs] = {};
+					for (int k = 0; k < K; ++k)
+						refBlurrierBand[k] = refBlurrierM[k];
+					if (cfg_.enableAsymmetricBlindC && b == 2 && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
+					{
+						const double gTermH2b = (std::max)(0.0, effRetainedGrainVar2b) * bandTransfer[2] * in.psdShape.ForBand(2);
+						const double qMarginH2b = effBlurNoise2b * bandTransfer[2] * cellStepScaleSq;
+						const double nEffOwnH2b = EffectiveSamplesForBand(
+							2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+						for (int k = 0; k < K; ++k)
+						{
+							if (!refs[k].isExactCopy && !refBlurrierBand[k] && refs[k].motionGate.gateH[cIdx] > 0.0)
+							{
+								refBlurrierBand[k] = IsRefSpatiallyBlurrier(
+									curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], gTermH2b, qMarginH2b, nEffOwnH2b);
+							}
+						}
+					}
 					double effRefGate[kMaxBlendRefs] = {};
 					bool refActive[kMaxBlendRefs] = {};
 					int subMap[kMaxBlendRefs] = {};
@@ -3603,7 +3630,7 @@ namespace TdV2
 						double gVal = (b == 0)
 							? refs[k].motionGate.gateL[cIdx]
 							: ((b == 1) ? refs[k].motionGate.gateMH[cIdx] : refs[k].motionGate.gateH[cIdx]);
-						if (cfg_.enableAsymmetricBlindC && b >= 1 && refBlurrierM[k] &&
+						if (cfg_.enableAsymmetricBlindC && b >= 1 && refBlurrierBand[k] &&
 						    !refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 						{
 							// M1B: Exclude proven spatially-blurrier ref from active QP subproblem so C_12 < 0
@@ -3760,16 +3787,16 @@ namespace TdV2
 							}
 						}
 
-						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierM[k])
+						if (!refs[k].isExactCopy && cfg_.estimator != VarianceEstimator::A2_RoundingCells && refBlurrierBand[k])
 							cA1 = 0.0;
-						const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierM[k]) ? 0.0 : cm.cIvBetaBiPred[k];
+						const double effBetaBiPred = (refs[k].isExactCopy || refBlurrierBand[k]) ? 0.0 : cm.cIvBetaBiPred[k];
 						if (cfg_.enableAsymmetricBlindC)
 						{
 							// M1B Candidate C: lift strictly toward own-cell bi-pred/deficit c_own,k (pre-EB).
 							const double cOwnBiPred = cm.hasIndependentPartner[k] ? cm.cIvClipped[k] : cA1;
 							cVec[k] = SelectBlindCWithOwnBiPred(cfg_.estimator, cA1, cA2, cOwnBiPred, effBetaBiPred);
 							// M1B-2: General Asymmetric Parseval Deficit lower bound for b in {1, 2} even when betaBiPred == 0.
-							if (b >= 1 && !refs[k].isExactCopy && !refBlurrierM[k] &&
+							if (b >= 1 && !refs[k].isExactCopy && !refBlurrierBand[k] &&
 							    cfg_.estimator != VarianceEstimator::A2_RoundingCells)
 							{
 								const double gTermAsym = (std::max)(0.0, effRetainedGrainVar2b) * bandTransfer[b] * (std::max)(0.0, psdScale);

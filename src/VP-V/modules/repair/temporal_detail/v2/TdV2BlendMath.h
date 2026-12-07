@@ -1136,10 +1136,14 @@ namespace TdV2
 	}
 
 	// M1B General Asymmetric Parseval Deficit (b in {1, 2}, Rule 1 zero invented constants):
-	// Exact mirror of IsRefSpatiallyBlurrier's 2-sigma null sampling SE (kMinLockSeparationZ = 2.0 -> 2 * 2 = 4.0):
-	//   seMargin = 4.0 * sqrt(ownCkk * curE / nEffOwn).
-	// Whenever clean reference energy exceeds clean current energy by > max(qMargin, seMargin),
-	// admits c_asym,k = min(C_kk, DeltaE_k^+) as an asymmetric lower bound on c_k even when betaBiPred == 0.
+	// Exact symmetric counterpart of IsRefSpatiallyBlurrier (line 1132) using the noise-immune Pythagorean
+	// inner product 2 * <Y_k - X, X> = (refE - curE) - ownCkk:
+	//   - Clean peak X = s (S = 0 or S > 0) + uncorrelated noisy/ringing ref Y_k = s + u_k:
+	//       (S + U_k - S) - U_k == 0 <= threshold => returns exact 0.0 (zero noise injection!).
+	//   - Attenuated/dead-zone valley X = alpha*s + e_0 + ref Y_k = s + u_k (alpha in (0, 1)):
+	//       sharpExcess = 2*alpha*(1-alpha)*S - 2*E_0 (reference noise U_k cancels identically!),
+	//       and the Cauchy-Schwarz projection p^2 / curE = <Y_k - X, X>^2 / ||X||^2 equals
+	//       exact (1-alpha)^2 * S when E_0 = 0 and is a strict conservative lower bound <= c_k* for all E_0 >= 0.
 	// Caller must gate on !refBlurrierM[k] and !isExactCopy.
 	inline double EstimateAsymmetricParsevalDeficitC(
 		double curBandE,
@@ -1164,12 +1168,20 @@ namespace TdV2
 		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
 		const double cleanCurE = (curE > gT) ? (curE - gT) : 0.0;
 		const double cleanRefE = (refE > gT) ? (refE - gT) : 0.0;
-		const double deltaE = cleanRefE - cleanCurE;
+		if (!(cleanRefE > cleanCurE + qM) || !(curE > kSolveNumericalFloor))
+			return 0.0;
+		const double sharpExcess = (refE - curE) - ckkOwn;
 		const double seMargin = 4.0 * std::sqrt((ckkOwn * curE) / effN);
 		const double threshold = (qM > seMargin) ? qM : seMargin;
-		if (!(deltaE > threshold))
+		if (!(sharpExcess > threshold))
 			return 0.0;
-		return (deltaE < ckkPool) ? deltaE : ckkPool;
+		const double p = 0.5 * sharpExcess;
+		const double tRaw = (threshold > kSolveNumericalFloor) ? ((sharpExcess - threshold) / threshold) : 1.0;
+		const double t = (tRaw <= 0.0) ? 0.0 : (tRaw >= 1.0 ? 1.0 : tRaw);
+		const double ramp = t * t * (3.0 - 2.0 * t);
+		const double cProj = ((p * p) / curE) * ramp;
+		const double upperCap = (ckkOwn < ckkPool) ? ckkOwn : ckkPool;
+		return (cProj < upperCap) ? cProj : upperCap;
 	}
 
 	// Decoupled A2e frame prior (Pass 4 Fix 1): exact 50th-percentile median FIRST (unbiased on textured

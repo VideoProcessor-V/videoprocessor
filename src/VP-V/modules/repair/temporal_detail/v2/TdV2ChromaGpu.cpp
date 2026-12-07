@@ -2357,8 +2357,11 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             float ownCkkAsym = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
                             float nEffOwnAsym = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
                             float cAsymEb = td_asymmetric_parseval_deficit_c(curBandEEb, refBandEEb, ownCkkAsym, C[k][k], gTerm, qMarginChEb, nEffOwnAsym);
-                            rawC = max(rawC, cAsymEb);
-                            upperCap = max(upperCap, cAsymEb);
+                            if (cAsymEb > 0.0)
+                            {
+                                rawC = max(rawC, cAsymEb);
+                                upperCap = max(upperCap, cAsymEb);
+                            }
                         }
                         if (blurrierEb)
                         {
@@ -2980,6 +2983,16 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             float cVec[3];
             cVec[0] = 0.0; cVec[1] = 0.0; cVec[2] = 0.0;
             bool asymBlindC = (u_enable_asym_blind_c > 0.5);
+            bool blurBand0 = refBlurrierM0;
+            bool blurBand1 = refBlurrierM1;
+            bool blurBand2 = refBlurrierM2;
+            bool anyEbHasA2e = ebHasA2e;
+            float anyEbPriorU = ebPriorU;
+            if (asymBlindC)
+            {
+                anyEbHasA2e = false;
+                anyEbPriorU = 0.0;
+            }
             for (int k = 0; k < K; ++k)
             {
                 if ((centerMask & (1 << k)) == 0) continue;
@@ -2988,7 +3001,12 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 float ebPriorUK = max(0.0, ebTk.x);
                 float ebTauSqK = max(0.0, ebTk.y);
                 bool ebHasA2eK = (ebTk.z > 0.5) && (ebPriorUK >= 0.0);
-                bool ebValidK = enableEb && !coarseOnly && (ebTk.z > 0.5) && (ebPriorUK > 0.0);
+                bool ebValidK = enableEb && !coarseOnly && (ebTk.z > 0.5) && (asymBlindC || ebPriorUK > 0.0);
+                if (asymBlindC && ebHasA2eK)
+                {
+                    anyEbHasA2e = true;
+                    anyEbPriorU = max(anyEbPriorU, ebPriorUK);
+                }
                 float cA2Step = (u_a2_valid > 0.5)
                     ? ((u_a2_sigma_sent + (exactCopy ? 0.0 : u_a2_sigma_zero)) * cellStepScaleSq * a2BandTransfer)
                     : 0.0;
@@ -3007,6 +3025,19 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
                     cleanCurE = max(0.0, curBandE - gTerm);
                     cleanRefE = max(0.0, refBandE - gTerm);
+                }
+                if (b == 2 && !blurrierK && asymBlindC && !exactCopy && estMode != 1)
+                {
+                    float refBandEH = (k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z);
+                    float ownCkkH = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                    float nEffOwnH = td_effective_samples_for_band(2, hasOwnStats ? ownN : nPool);
+                    blurrierK = td_ref_spatially_blurrier(chRefEH.w, refBandEH, ownCkkH, gTerm, qMarginCh, nEffOwnH);
+                }
+                if (!exactCopy && blurrierK)
+                {
+                    if (k == 0) blurBand0 = true;
+                    else if (k == 1) blurBand1 = true;
+                    else blurBand2 = true;
                 }
                 float cAsymK = 0.0;
                 if (asymBlindC && !exactCopy && estMode != 1 && b >= 1 && !blurrierK)
@@ -3049,8 +3080,6 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         }
                     }
                 }
-                if (asymBlindC && cAsymK > 0.0)
-                    cA2 = max(cA2, cAsymK);
                 cA2 = min(cA2, C[k][k]);
                 float cA1 = cA2;
                 float cOwnK = 0.0;
@@ -3124,8 +3153,6 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     {
                         cA1 = cOwnK;
                     }
-                    if (asymBlindC && cAsymK > 0.0 && !blurrierK)
-                        cA1 = max(cA1, cAsymK);
                 }
                 else
                 {
@@ -3143,8 +3170,6 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         float excess = max(0.0, C[k][k] - 2.0 * effChRetGVar * bGain * psdScale);
                         cA1 = min(cA1, excess);
                     }
-                    if (asymBlindC && cAsymK > 0.0 && !blurrierK)
-                        cA1 = max(cA1, cAsymK);
                     cOwnK = cA1;
                 }
                 if (!exactCopy && estMode != 1 && blurrierK)
@@ -3156,12 +3181,20 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 if (exactCopy)
                     cVec[k] = 0.0;
                 else if (asymBlindC)
+                {
                     cVec[k] = td_select_blind_c_own_bipred(estMode, cA1, cA2, cOwnK, betaBiPred);
+                    if (!blurrierK && cAsymK > cVec[k])
+                        cVec[k] = cAsymK;
+                }
                 else
                     cVec[k] = td_select_blind_c_bipred(estMode, cA1, cA2, betaBiPred);
             }
+)GLSL";
 
-            if (u_use_empirical_u > 0.5 && (coarseOnly || ebHasA2e))
+		static const char* const kPassChromaMergeSolvePart2bTail = R"GLSL(
+            if (useA2ePrior && !coarseOnly && anyEbHasA2e)
+                diagOut.w = anyEbPriorU * cellStepScaleSq;
+            if (u_use_empirical_u > 0.5 && (coarseOnly || anyEbHasA2e))
             {
                 float sumC = 0.0;
                 float maxC = 0.0;
@@ -3184,7 +3217,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 float solvedW[3];
                 solvedW[0] = 0.0; solvedW[1] = 0.0; solvedW[2] = 0.0;
                 int status = 0;
-                bool doCompactBlur = asymBlindC && estMode != 1 && b >= 1 && (refBlurrierM0 || refBlurrierM1 || refBlurrierM2);
+                bool doCompactBlur = asymBlindC && estMode != 1 && b >= 1 && (blurBand0 || blurBand1 || blurBand2);
                 int subMap[3];
                 subMap[0] = 0; subMap[1] = 1; subMap[2] = 2;
                 int solveK = K;
@@ -3193,8 +3226,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     solveK = 0;
                     for (int k = 0; k < K; ++k)
                     {
-                        bool bK = (k == 0) ? refBlurrierM0 : ((k == 1) ? refBlurrierM1 : refBlurrierM2);
-                        if (!bK) subMap[solveK++] = k;
+                        bool bK = (k == 0) ? blurBand0 : ((k == 1) ? blurBand1 : blurBand2);
+                        if ((centerMask & (1 << k)) != 0 && !bK) subMap[solveK++] = k;
                     }
                     if (solveK > 0)
                     {
@@ -3365,7 +3398,7 @@ if (chIdx == 0)
 		const std::string& CachedPassChromaMergeSolveBody()
 		{
 			static const std::string cached =
-				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart3;
+				std::string(kPassChromaMergeSolvePart1) + kPassChromaMergeSolvePart2a + kPassChromaMergeSolvePart2b + kPassChromaMergeSolvePart2bTail + kPassChromaMergeSolvePart3;
 			return cached;
 		}
 
@@ -3883,7 +3916,9 @@ for (int b = 0; b < 3; ++b)
         }
 
         float ownU = leanLumaReuse ? 0.0 : max(0.0, ownD.w);
-        float bandVar = (ownU > 0.0) ? ownU : fallbackBandVar;
+        float bandVar = (u_enable_asym_blind_c > 0.5)
+            ? (leanLumaReuse ? fallbackBandVar : ownU)
+            : ((ownU > 0.0) ? ownU : fallbackBandVar);
         if (chIdx == 0) sumBandVar.x += bandVar;
         else            sumBandVar.y += bandVar;
         float bound = u_pixel_bound_kappa * sqrt(max(0.0, bandVar));
@@ -7668,7 +7703,8 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Sampled("cell_prior", cellPriorTex), VpvGpu::Sampled("face_mask", faceMaskBind),
 				VpvGpu::Storage("coded_delta_raw", sc.codedDeltaRaw)
 			};
-			pl_shader_var v3[26] = {
+			const float uEnableAsymBlindC3 = cfg_.enableAsymmetricBlindC ? 1.0f : 0.0f;
+			pl_shader_var v3[27] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -7688,14 +7724,15 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Var("u_luma_slot_0", &uLumaSlot0),
 				VpvGpu::Var("u_luma_slot_1", &uLumaSlot1),
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
-				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
+				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
+				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC3)
 			};
 			const size_t c3Vec4Slots =
 				48u + (reuseLumaWeightsGpu ? 0u : 48u) +
 				48u + (leanLumaReuseGpu ? 16u : 48u) +
 				(reuseLumaWeightsGpu ? static_cast<size_t>(effChK) * 16u : 0u) + 16u;
 			const size_t shC3 = (c3Vec4Slots * 4u + 16u) * sizeof(float);
-			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 26, cGx, cGy, 16, 16, shC3))
+			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 27, cGx, cGy, 16, 16, shC3))
 				return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);

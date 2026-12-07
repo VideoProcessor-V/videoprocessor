@@ -650,7 +650,8 @@ namespace Gpu
 		bool includeRegionStagingInputs,
 		bool includeBandRing,
 		bool useNorm16Bands,
-		bool includeFastObjectMask)
+		bool includeFastObjectMask,
+		bool includeAsymmetricBlindC)
 	{
 		if (w <= 0 || h <= 0)
 			return 0;
@@ -682,14 +683,15 @@ namespace Gpu
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
 		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
 		total += 3u * bR32;                     // bandRingFiniteTex_ (3x1 R32F = 12 B, allocated alongside cellRefBandEnergyTex_)
-		total += 6u * bRGBA32;                  // ebPriorTex_ (3x2 RGBA32F = 96 B)
-		total += (3u * cells) * bRGBA32;        // ebScratchTex_ (3*cw x ch RGBA32F for exact Torben median)
-		total += 4u * bRGBA32;                  // dummySampledTex_[0..3] (4 x 1x1 RGBA32F = 64 B, RED-BUG-3 + A4-1)
+		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxBlendRefs) : 1u;
+		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 9x2 RGBA32F)
+		total += (3u * ebRefMul * cells) * bRGBA32;          // ebScratchTex_ (3*cw x ch or 3*cw x 3*ch RGBA32F)
+		total += 4u * bRGBA32;                               // dummySampledTex_[0..3] (4 x 1x1 RGBA32F = 64 B, RED-BUG-3 + A4-1)
 		if (compact)
 		{
-			total += 6u * bRGBA32;              // counterSummaryTex_[0..1] (2 x 3x1 RGBA32F = 96 B)
-			total += 6u * bRGBA32;              // ebPriorRawTex_ (3x2 RGBA32F = 96 B GPU EB history staging)
-			total += 2u * 32u * 6u * bRGBA32;   // ebHistTex_[0..1] (2 x 32x6 RGBA32F = 6 KiB GPU rolling-median ring)
+			total += 6u * bRGBA32;                           // counterSummaryTex_[0..1] (2 x 3x1 RGBA32F = 96 B)
+			total += (6u * ebRefMul) * bRGBA32;              // ebPriorRawTex_ (3x2 or 9x2 RGBA32F GPU EB history staging)
+			total += 2u * 32u * (6u * ebRefMul) * bRGBA32;   // ebHistTex_[0..1] (2 x 32x6 or 2 x 32x18 RGBA32F GPU rolling-median ring)
 		}
 		if (includeLumaWeightsExport)
 			total += (9u * cells) * bRGBA32;    // M3: outLumaCellWeightsTex_ + outLumaCellDiagCTex_ + outLumaMotionGateTex_
@@ -728,7 +730,8 @@ namespace Gpu
 		bool includeRegionStagingInputs,
 		bool includeBandRing,
 		bool useNorm16Bands,
-		uint64_t lateCarryBytes)
+		uint64_t lateCarryBytes,
+		bool includeAsymmetricBlindC)
 	{
 		VpSkeleton::VramUser u;
 		u.id = VpSkeleton::kUserTemporalDetail;
@@ -739,7 +742,7 @@ namespace Gpu
 		const uint64_t lumaBytes = EstimatedPersistentVramBytes(
 			lumaW, lumaH, cellPx, preset, false, includeRealTimeInternalOutputs, includeCpuStagingInputs,
 			includeTwoFrameStatsPool, includeAnchoredCarry, includeLumaWeightsExport,
-			includeRegionStagingInputs, includeBandRing, useNorm16Bands);
+			includeRegionStagingInputs, includeBandRing, useNorm16Bands, false, includeAsymmetricBlindC);
 		const uint64_t chromaBytes = EstimatedChromaVramBytesFor(lumaW, lumaH, deliv, coded);
 		Detail::AppendTdVramShedLevels(u, lumaBytes, chromaBytes, lateCarryBytes);
 		return u;
@@ -760,7 +763,8 @@ namespace Gpu
 			cfg.enableRegionTailoring || cfg.enableRegionDeband,
 			cfg.enableBandRingCache,
 			ShouldUseNorm16Bands(cfg),
-			lateCarryBytes);
+			lateCarryBytes,
+			cfg.enableAsymmetricBlindC);
 	}
 
 	uint64_t TdV2GpuEngine::EstimatedVramBytes(
@@ -1467,10 +1471,10 @@ namespace Gpu
 						if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
 						    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
 							continue;
-						if (!cfg_.enableEvidenceMotionGate && covMf->cls[ci] == RegionMotionClass::Object)
+						if (covMf->cls[ci] == RegionMotionClass::Object)
 						{
 							const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
-							if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
+							if (!std::isfinite(relSpd) || (!cfg_.enableEvidenceMotionGate && relSpd >= kFastObjectCutoffPx)) continue;
 						}
 					}
 					++actC;
@@ -1480,7 +1484,13 @@ namespace Gpu
 			if (covMf == nullptr && lastActiveCellFraction_ >= 0.0)
 				activeTileFracGpu = (std::min)(activeTileFracGpu, lastActiveCellFraction_);
 		}
-		const bool a2eWarmGpu = a2eHistory_.HasValidHistory() || gpuEbHistoryWarm_ || in.hasStepPrior;
+		bool anyPerRefWarmGpu = false;
+		if (cfg_.enableAsymmetricBlindC)
+		{
+			for (const auto& h : a2eHistoryPerRef_)
+				if (h.HasValidHistory()) { anyPerRefWarmGpu = true; break; }
+		}
+		const bool a2eWarmGpu = a2eHistory_.HasValidHistory() || anyPerRefWarmGpu || gpuEbHistoryWarm_ || in.hasStepPrior;
 		const AdaptiveKDecision adaptiveKGpu = ResolveAdaptiveKCap(
 			cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFracGpu, coverageAdaptiveState_, a2eWarmGpu);
 		out.activeTileFraction = adaptiveKGpu.activeTileFraction;
@@ -2221,10 +2231,10 @@ namespace Gpu
 						if (cfg_.enableHardFbOcclusionGate && ci < covMf->fbErrorPx.size() &&
 						    std::isfinite(covMf->fbErrorPx[ci]) && covMf->fbErrorPx[ci] > kHardFbOcclusionPx)
 							continue;
-						if (!cfg_.enableEvidenceMotionGate && covMf->cls[ci] == RegionMotionClass::Object)
+						if (covMf->cls[ci] == RegionMotionClass::Object)
 						{
 							const double relSpd = std::hypot(covMf->vx[ci] - covMf->camVx[ci], covMf->vy[ci] - covMf->camVy[ci]);
-							if (!std::isfinite(relSpd) || relSpd >= kFastObjectCutoffPx) continue;
+							if (!std::isfinite(relSpd) || (!cfg_.enableEvidenceMotionGate && relSpd >= kFastObjectCutoffPx)) continue;
 						}
 					}
 					++actC;
@@ -2232,7 +2242,13 @@ namespace Gpu
 			}
 			activeTileFracCpu = static_cast<double>(actC) / static_cast<double>(numCells);
 		}
-		const bool a2eWarmCpu = a2eHistory_.HasValidHistory() || in.hasStepPrior;
+		bool anyPerRefWarmCpu = false;
+		if (cfg_.enableAsymmetricBlindC)
+		{
+			for (const auto& h : a2eHistoryPerRef_)
+				if (h.HasValidHistory()) { anyPerRefWarmCpu = true; break; }
+		}
+		const bool a2eWarmCpu = a2eHistory_.HasValidHistory() || anyPerRefWarmCpu || in.hasStepPrior;
 		const AdaptiveKDecision adaptiveKCpu = ResolveAdaptiveKCap(
 			cfg_, w, h, static_cast<int>(in.frameRole), in.isConfirmedPeak, activeTileFracCpu, coverageAdaptiveState_, a2eWarmCpu);
 		res.activeTileFraction = adaptiveKCpu.activeTileFraction;
@@ -5026,17 +5042,23 @@ namespace Gpu
 					}
 					else
 					{
-						const EmpiricalOwnErrorPrior effA2e = a2eHistory_.ApplyCapAndRecord(
-							EmpiricalOwnErrorPrior{}, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
-						for (int ac = 0; ac < 2; ++ac)
+						const int numRefSlots = asymBlindC ? kMaxBlendRefs : 1;
+						for (int rs = 0; rs < numRefSlots; ++rs)
 						{
-							for (int b = 0; b < 3; ++b)
+							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
+							const EmpiricalOwnErrorPrior effA2e = histRef.ApplyCapAndRecord(
+								EmpiricalOwnErrorPrior{}, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
+							for (int ac = 0; ac < 2; ++ac)
 							{
-								const size_t idx = (static_cast<size_t>(ac) * static_cast<size_t>(ebPriorW) + static_cast<size_t>(b)) * 4u;
-								ebBuf[idx + 0u] = effA2e.valid ? static_cast<float>(effA2e.ForBandClass(b, ac)) : 0.0f;
-								ebBuf[idx + 1u] = 0.0f;
-								ebBuf[idx + 2u] = effA2e.valid ? 1.0f : 0.0f;
-								ebBuf[idx + 3u] = static_cast<float>(effA2e.cellCount[b][ac]);
+								for (int b = 0; b < 3; ++b)
+								{
+									const size_t slotX = static_cast<size_t>(rs * 3 + b);
+									const size_t idx = (static_cast<size_t>(ac) * static_cast<size_t>(ebPriorW) + slotX) * 4u;
+									ebBuf[idx + 0u] = effA2e.valid ? static_cast<float>(effA2e.ForBandClass(b, ac)) : 0.0f;
+									ebBuf[idx + 1u] = 0.0f;
+									ebBuf[idx + 2u] = effA2e.valid ? 1.0f : 0.0f;
+									ebBuf[idx + 3u] = static_cast<float>(effA2e.cellCount[b][ac]);
+								}
 							}
 						}
 					}
