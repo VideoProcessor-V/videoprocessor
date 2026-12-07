@@ -6,10 +6,7 @@
 // ActiveTileOnly reconnection, P7 NVOF large-ball support, P8 occlusion coasting, Stage B.5 ZNCC
 // off-render-thread refinement, default-OFF / Original-pathway zero-footprint invariance, SCO-S-3
 // Release() cleanup, and 10x quiet + 10x under-load worker timing determinism.
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
+#include "pch.h"
 #include <d3d11.h>
 #include <wrl/client.h>
 
