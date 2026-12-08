@@ -456,7 +456,7 @@ bool td_cell_rel_motion(
         }
         confOut = clamp(mm.z, 0.0, 1.0);
     }
-    if (u_motion_meta_has_fb > 0.5)
+    if ((int(round(u_motion_meta_has_fb)) & (1 << slot)) != 0)
     {
         if (td_is_bad(mm.w) || mm.w < 0.0)
         {
@@ -489,8 +489,8 @@ float td_cell_shear(int rk, int cx, int cy, vec2 selfRelVec)
         vec4 nmv = texelFetch(motion_vec, ivec2(slot * TD_CW + nx, ny), 0);
         vec4 nmm = texelFetch(motion_meta, ivec2(slot * TD_CW + nx, ny), 0);
         if (td_is_bad(nmm.x) || td_is_bad(nmm.y)) continue;
-        if (u_motion_meta_has_conf > 0.5 && (td_is_bad(nmm.z) || nmm.z < 0.0)) continue;
-        if (u_motion_meta_has_fb > 0.5 && (td_is_bad(nmm.w) || nmm.w < 0.0)) continue;
+        if (u_motion_meta_has_conf > 0.5 && td_is_bad(nmm.z)) continue;
+        if (((int(round(u_motion_meta_has_fb)) & (1 << slot)) != 0) && (td_is_bad(nmm.w) || nmm.w < 0.0)) continue;
         int nCls = int(round(nmm.x));
         if (nmm.y < 0.5 || nCls == TD_CLS_OVERLAY) continue;
         if (td_is_bad(nmv.x) || td_is_bad(nmv.y) || td_is_bad(nmv.z) || td_is_bad(nmv.w)) continue;
@@ -545,7 +545,7 @@ float invCellPx = 1.0 / max(1.0, float(TD_CELL_PX));
 if (u_enable_evidence_motion_gate > 0.5)
 {
     float selfShear = td_cell_shear(rk, cx, cy, selfRelVec);
-    bool hasFbMeta = (u_motion_meta_has_fb > 0.5);
+    bool hasFbMeta = ((int(round(u_motion_meta_has_fb)) & (1 << clamp(td_motion_slot(rk), 0, 2))) != 0);
     bool lockedInterior = hasFbMeta && (u_enable_hard_fb_gate > 0.5) && (selfFbErr <= TD_STILL_SPEED) && (selfShear <= TD_STILL_SPEED);
     float fbDilatedSpd = 0.0;
     if (!lockedInterior)
@@ -4096,7 +4096,8 @@ for (int b = 0; b < 3; ++b)
                         vec4 recK = vec4(cClip, cRaw, seSq, float(cellAc + 1));
                         if (asymEbPrep)
                         {
-                            outRecPerRef[k] = recK;
+                            int rs = min(td_ref_role(k), 2);
+                            outRecPerRef[rs] = recK;
                         }
                         else
                         {
@@ -5037,7 +5038,8 @@ for (int b = 0; b < 3; ++b)
             voterEbPriorU = 0.0;
             for (int rk = 0; rk < K; ++rk)
             {
-                vec4 ebR = texelFetch(eb_prior, ivec2(rk * 3 + b, cellAc), 0);
+                int rs = min(td_ref_role(rk), 2);
+                vec4 ebR = texelFetch(eb_prior, ivec2(rs * 3 + b, cellAc), 0);
                 if (ebR.z > 0.5)
                 {
                     anyEbValid = true;
@@ -5170,8 +5172,9 @@ for (int b = 0; b < 3; ++b)
             bool ebValidK = ebValid;
             if (asymBlindC)
             {
-                vec4 ebK0 = texelFetch(eb_prior, ivec2(k * 3 + b, 0), 0);
-                vec4 ebK1 = texelFetch(eb_prior, ivec2(k * 3 + b, 1), 0);
+                int rsK = min(td_ref_role(k), 2);
+                vec4 ebK0 = texelFetch(eb_prior, ivec2(rsK * 3 + b, 0), 0);
+                vec4 ebK1 = texelFetch(eb_prior, ivec2(rsK * 3 + b, 1), 0);
                 vec4 ebK = (cellAc == 1) ? ebK1 : ebK0;
                 ebPriorUK = enableRegionTailoring
                     ? mix(max(0.0, ebK0.x), max(0.0, ebK1.x), regTexDensity)

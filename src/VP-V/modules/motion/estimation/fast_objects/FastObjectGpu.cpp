@@ -7113,7 +7113,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
 		return false;
 	}
 	bool FastObjectGpu::EnsureFrameResources(int, int, bool, bool) { return false; }
-	bool FastObjectGpu::Submit(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, uint64_t) { return false; }
+	bool FastObjectGpu::Submit(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, uint64_t, uint64_t) { return false; }
 	bool FastObjectGpu::Collect(ID3D11DeviceContext*, bool, GpuReadbackResult& out) { out.Clear(); return false; }
 	void FastObjectGpu::Flush(ID3D11DeviceContext*) {}
 	bool FastObjectGpu::RunSync(ID3D11DeviceContext*, const Config&, const GpuResidualInput&, GpuReadbackResult& out, uint64_t) { out.Clear(); return false; }

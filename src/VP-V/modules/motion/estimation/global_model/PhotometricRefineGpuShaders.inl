@@ -202,6 +202,17 @@ double Huber(double r, double c)
 	return a <= c ? 0.5L * r * r : c * (a - 0.5L * c);
 }
 
+double Tukey(double r, double c, double invC)
+{
+	double a = abs(r);
+	double c2Over6 = (c * c) * (1.0L / 6.0L);
+	if (!(c > 0.0L) || a >= c)
+		return c2Over6;
+	double u = a * invC;
+	double oneMinusU2 = 1.0L - u * u;
+	return c2Over6 * (1.0L - oneMinusU2 * oneMinusU2 * oneMinusU2);
+}
+
 // Per selected point: centred position, template value and its gradient (codes per source px), as the CPU.
 void PointOf(uint packed, bool useFilt, out double X, out double Y, out double T, out double GX, out double GY)
 {
@@ -958,7 +969,11 @@ void CSVerify(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 	double before = 0.0L, after = 0.0L, both = 0.0L;
 	if (live)
 	{
-		double c = gHuberK * GetD(S_SIGMA);
+		double sigma = GetD(S_SIGMA);
+		double c = gHuberK * sigma;
+		bool useTukeyVerify = (gTukeyBiweight != 0u) && (uState[S_PASS].y > 1u);
+		double cTukey = 4.685L * sigma;
+		double invCTukey = (useTukeyVerify && cTukey > 0.0L) ? RcpD(cTukey) : 0.0L;
 		uint base = gid.x * 1024 + gi * 16;
 		for (uint q = 0; q < 16; ++q)
 		{
@@ -967,8 +982,16 @@ void CSVerify(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 			uint packed = uPts[k];
 			if ((packed & OK_BIT) == 0 || (packed & OK0_BIT) == 0) continue;
 			uint4 rr = uRes[k];
-			before += Huber(LD(rr.zw), c);
-			after += Huber(LD(rr.xy), c);
+			if (useTukeyVerify)
+			{
+				before += Tukey(LD(rr.zw), cTukey, invCTukey);
+				after += Tukey(LD(rr.xy), cTukey, invCTukey);
+			}
+			else
+			{
+				before += Huber(LD(rr.zw), c);
+				after += Huber(LD(rr.xy), c);
+			}
 			both += 1.0L;
 		}
 	}

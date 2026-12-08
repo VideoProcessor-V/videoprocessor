@@ -390,7 +390,7 @@ namespace TdV2
 		int lumaActiveRefCount = 0;
 		// Milestone 2B: Exported per-cell Luma focus map (populated when cfg_.enableFocusMapBokehGate == true)
 		// so TdV2ChromaEngine can reuse Luma's rack-focus flags and bokeh H-band gate directly without duplicate focus work.
-		std::vector<uint8_t> lumaFocusChangeCells;
+		std::vector<uint32_t> lumaFocusChangeCells;
 		std::vector<double> lumaBokehFocusConf;
 
 		// Pass 3A adaptive-K & budget-protection telemetry (always visible, zero silent reductions).

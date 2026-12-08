@@ -103,7 +103,7 @@ namespace CameraModel
 		RefineStatus status = RefineStatus::SkippedNoLuma;
 		Params model;                               // the refined model (Refined) or the input model unchanged; type always the input type
 		double gain = 1, offset = 0;                // fade terms (1 / 0 unless Refined with fadeTerms)
-		double residualBefore = 0, residualAfter = 0;   // mean Huber cost (codes^2) of the input / returned-candidate model, same pixels and sigma
+		double residualBefore = 0, residualAfter = 0;   // mean robust cost (Huber, or Tukey biweight when tukeyBiweight ran > 1 iter) (codes^2) of the input / returned-candidate model, same pixels and sigma
 		double robustSigma = 0;                     // codes, the final iteration's
 		double correctionPx = 0;                    // largest corner / centre displacement change of the candidate vs the input, source px
 		int iterations = 0;                         // Gauss-Newton steps taken

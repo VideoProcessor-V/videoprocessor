@@ -556,6 +556,41 @@ namespace CameraModel
 			b.stride = stride;
 			return true;
 		}
+
+		void ReleaseResources()
+		{
+			for (int e = 0; e < kKernels; ++e)
+				cs[e].Reset();
+			cb.Reset();
+			cbFilt.Reset();
+			staging.Reset();
+			done.Reset();
+			bin = Buf();
+			hist = Buf();
+			row = Buf();
+			pts = Buf();
+			res = Buf();
+			part = Buf();
+			state = Buf();
+			ptGeom = Buf();
+			filtA = Buf();
+			filtB = Buf();
+			colBx = Buf();
+			rowBy = Buf();
+			cell = Buf();
+			colCell = Buf();
+			rowCell = Buf();
+			cellRect = Buf();
+			cellInfo = Buf();
+			gpuTimers.Release();
+			timingToken = -1;
+			tabKey = TabKey();
+			stratTabKey = StratTabKey();
+			pending = false;
+			isFinal = false;
+			timed = false;
+			device.Reset();
+		}
 	};
 
 	PhotometricRefinerGpu::PhotometricRefinerGpu(const RefineOptions& options) : m_impl(new Impl()), m_options(options) {}
@@ -599,6 +634,7 @@ namespace CameraModel
 		m_ready = false;
 		m_why.clear();
 		Impl& im = *m_impl;
+		im.ReleaseResources();
 		if (!device)
 			m_why = "no device";
 		else if (device->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0)
@@ -644,18 +680,7 @@ namespace CameraModel
 		}
 		m_ready = m_why.empty();
 		if (!m_ready)
-		{
-			for (int e = 0; e < kKernels; ++e)
-				im.cs[e].Reset();
-			im.cb.Reset();
-			im.cbFilt.Reset();
-			im.staging.Reset();
-			im.done.Reset();
-			im.hist = Impl::Buf();
-			im.state = Impl::Buf();
-			im.gpuTimers.Release();
-			im.device.Reset();
-		}
+			im.ReleaseResources();
 		if (why)
 			*why = m_why;
 		return m_ready;

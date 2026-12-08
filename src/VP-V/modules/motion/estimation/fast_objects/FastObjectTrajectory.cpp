@@ -1397,23 +1397,39 @@ namespace FastObjects
 
 	void TrajectoryTracker::AddHotspotHeat(float x, float y, const CameraModel::Rect& picture, float amount)
 	{
-		if (picture.Empty() || !(amount > 0.0f))
+		if (picture.Empty() || !(amount > 0.0f) || !std::isfinite(x) || !std::isfinite(y))
 			return;
-		const float fx = (x - static_cast<float>(picture.left)) / static_cast<float>(picture.Width());
-		const float fy = (y - static_cast<float>(picture.top)) / static_cast<float>(picture.Height());
-		const int gx = std::min(std::max(static_cast<int>(std::floor(fx * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
-		const int gy = std::min(std::max(static_cast<int>(std::floor(fy * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
+		const float picLeft = static_cast<float>(picture.left);
+		const float picRight = static_cast<float>(picture.right);
+		const float picTop = static_cast<float>(picture.top);
+		const float picBottom = static_cast<float>(picture.bottom);
+		if (x < picLeft || x >= picRight || y < picTop || y >= picBottom)
+			return;
+		const float fx = (x - picLeft) / static_cast<float>(picture.Width());
+		const float fy = (y - picTop) / static_cast<float>(picture.Height());
+		const float fgx = std::fmin(std::fmax(std::floor(fx * static_cast<float>(kHotspotGridW)), 0.0f), static_cast<float>(kHotspotGridW - 1));
+		const float fgy = std::fmin(std::fmax(std::floor(fy * static_cast<float>(kHotspotGridH)), 0.0f), static_cast<float>(kHotspotGridH - 1));
+		const int gx = static_cast<int>(fgx);
+		const int gy = static_cast<int>(fgy);
 		hotspotHeat_[gy * kHotspotGridW + gx] += amount;
 	}
 
 	float TrajectoryTracker::HotspotHeatAt(float x, float y, const CameraModel::Rect& picture) const
 	{
-		if (picture.Empty())
+		if (picture.Empty() || !std::isfinite(x) || !std::isfinite(y))
 			return 0.0f;
-		const float fx = (x - static_cast<float>(picture.left)) / static_cast<float>(picture.Width());
-		const float fy = (y - static_cast<float>(picture.top)) / static_cast<float>(picture.Height());
-		const int gx = std::min(std::max(static_cast<int>(std::floor(fx * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
-		const int gy = std::min(std::max(static_cast<int>(std::floor(fy * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
+		const float picLeft = static_cast<float>(picture.left);
+		const float picRight = static_cast<float>(picture.right);
+		const float picTop = static_cast<float>(picture.top);
+		const float picBottom = static_cast<float>(picture.bottom);
+		if (x < picLeft || x >= picRight || y < picTop || y >= picBottom)
+			return 0.0f;
+		const float fx = (x - picLeft) / static_cast<float>(picture.Width());
+		const float fy = (y - picTop) / static_cast<float>(picture.Height());
+		const float fgx = std::fmin(std::fmax(std::floor(fx * static_cast<float>(kHotspotGridW)), 0.0f), static_cast<float>(kHotspotGridW - 1));
+		const float fgy = std::fmin(std::fmax(std::floor(fy * static_cast<float>(kHotspotGridH)), 0.0f), static_cast<float>(kHotspotGridH - 1));
+		const int gx = static_cast<int>(fgx);
+		const int gy = static_cast<int>(fgy);
 		return hotspotHeat_[gy * kHotspotGridW + gx];
 	}
 
@@ -3363,10 +3379,24 @@ namespace FastObjects
 								const float r = static_cast<float>(std::fmax(0.0, win[w].radiusPx));
 								const float cx = static_cast<float>(win[w].x);
 								const float cy = static_cast<float>(win[w].y);
-								const int gx0 = std::min(std::max(static_cast<int>(std::floor(((cx - r) - static_cast<float>(targetObs.picture.left)) / picW * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
-								const int gx1 = std::min(std::max(static_cast<int>(std::floor(((cx + r) - static_cast<float>(targetObs.picture.left)) / picW * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
-								const int gy0 = std::min(std::max(static_cast<int>(std::floor(((cy - r) - static_cast<float>(targetObs.picture.top)) / picH * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
-								const int gy1 = std::min(std::max(static_cast<int>(std::floor(((cy + r) - static_cast<float>(targetObs.picture.top)) / picH * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
+								if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(r))
+									continue;
+								const float picLeft = static_cast<float>(targetObs.picture.left);
+								const float picRight = static_cast<float>(targetObs.picture.right);
+								const float picTop = static_cast<float>(targetObs.picture.top);
+								const float picBottom = static_cast<float>(targetObs.picture.bottom);
+								if (cx + r < picLeft || cx - r >= picRight || cy + r < picTop || cy - r >= picBottom)
+									continue;
+								const float maxGx = static_cast<float>(kHotspotGridW - 1);
+								const float maxGy = static_cast<float>(kHotspotGridH - 1);
+								const float fgx0 = std::fmin(std::fmax(std::floor(((cx - r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
+								const float fgx1 = std::fmin(std::fmax(std::floor(((cx + r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
+								const float fgy0 = std::fmin(std::fmax(std::floor(((cy - r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
+								const float fgy1 = std::fmin(std::fmax(std::floor(((cy + r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
+								const int gx0 = static_cast<int>(fgx0);
+								const int gx1 = static_cast<int>(fgx1);
+								const int gy0 = static_cast<int>(fgy0);
+								const int gy1 = static_cast<int>(fgy1);
 								for (int gy = gy0; gy <= gy1; ++gy)
 									for (int gx = gx0; gx <= gx1; ++gx)
 										hotspotHeat_[gy * kHotspotGridW + gx] += 1.0f;
@@ -3420,11 +3450,15 @@ namespace FastObjects
 			// c = clamp(snrFactor * g_NIS * g_blur * g_age * h_agree, 0, 1).
 			// Combine target-frame NIS with normalized window goodness-of-fit (2-DOF equivalent) so 2-point birth
 			// frames (where targetNis == 0 before velocity exists) still reflect the multi-frame trajectory chi^2.
-			// When a confirmed two-leg Impulse fit places the bounce discontinuity directly before the target frame
-			// (-pairSeconds <= impulseTauSec <= 0), the pre-bounce causal association NIS crossed the velocity
+			// When a confirmed two-leg Impulse fit places the bounce discontinuity inside the causal association
+			// predictor stencil feeding targetPtIdx (spanning up to 2 prior history points for chord/ballistic prediction,
+			// or backward dtFromPrevSec/pairSeconds when coasting), the causal association NIS straddled the velocity
 			// discontinuity and is physically invalid; use the two-leg Impulse window goodness-of-fit directly.
+			const double stencilTauSec = (targetPtIdx >= 1)
+				? (trk.history[std::max(0, targetPtIdx - 2)].timestampSec - targetObs.timestampSec)
+				: -std::fmax(targetObs.dtFromPrevSec, pairSeconds);
 			const bool postImpulseJump = (cls.type == TrajectoryType::Impulse && cls.hasImpulse &&
-				cls.impulseTauSec <= 0.0 && cls.impulseTauSec >= -std::fmax(pairSeconds, 1e-6));
+				cls.impulseTauSec <= 0.0 && cls.impulseTauSec >= stencilTauSec - 1e-6);
 			const double targetNis = postImpulseJump
 				? 0.0
 				: ((targetPtIdx >= 0) ? trk.history[targetPtIdx].nis : trk.lastNis);

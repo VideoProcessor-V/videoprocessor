@@ -2613,7 +2613,8 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             vec4 recK = vec4(clipC, rawC, vSample, float(cellAc + 1));
                             if (asymEbLoop)
                             {
-                                outRecPerRef[k] = recK;
+                                int rs = min(td_ref_role(k), 2);
+                                outRecPerRef[rs] = recK;
                             }
                             else
                             {
@@ -3250,7 +3251,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             {
                 if ((centerMask & (1 << k)) == 0) continue;
                 bool exactCopy = td_is_exact_copy(k);
-                vec4 ebTk = asymBlindC ? texelFetch(eb_prior, ivec2(k * 6 + b * 2 + cellAc, chIdx), 0) : ebT;
+                int rsK = min(td_ref_role(k), 2);
+                vec4 ebTk = asymBlindC ? texelFetch(eb_prior, ivec2(rsK * 6 + b * 2 + cellAc, chIdx), 0) : ebT;
                 float ebPriorUK = max(0.0, ebTk.x);
                 float ebTauSqK = max(0.0, ebTk.y);
                 bool ebHasA2eK = (ebTk.z > 0.5) && (ebPriorUK >= 0.0);
@@ -6782,7 +6784,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const int K = refCount;
 		pl_tex motionVecTex = in.motionVecTex;
 		pl_tex motionMetaTex = in.motionMetaTex;
-		if (!motionVecTex || !motionMetaTex)
+		int motionMetaFbMask = 0;
+		const bool stagedMotion = (!motionVecTex || !motionMetaTex);
+		if (stagedMotion)
 		{
 			if (!Detail::EnsureTex(gpu, inMotionVecTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false) ||
 			    !Detail::EnsureTex(gpu, inMotionMetaTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false))
@@ -6796,6 +6800,8 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				const int slot = (std::max)(0, (std::min)(2, refSpecs[static_cast<size_t>(k)].motionSlot));
 				const bool hasConf = !mf.confidence.empty();
 				const bool hasFb = mf.fbErrorPx.size() == numCells;
+				if (hasFb)
+					motionMetaFbMask |= (1 << slot);
 				for (int cy = 0; cy < ch; ++cy)
 				{
 					for (int cx = 0; cx < cw; ++cx)
@@ -6821,7 +6827,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		}
 		const int motionMetaComps = (motionMetaTex->params.format != nullptr) ? motionMetaTex->params.format->num_components : 2;
 		const float uMotionMetaHasConf = (motionMetaComps >= 3) ? 1.0f : 0.0f;
-		const float uMotionMetaHasFb = (motionMetaComps >= 4) ? 1.0f : 0.0f;
+		if (!stagedMotion)
+			motionMetaFbMask = (motionMetaComps >= 4) ? 0x7 : 0;
+		const float uMotionMetaHasFb = static_cast<float>(motionMetaFbMask);
 		const float uEnableHardFbGate = cfg_.enableHardFbOcclusionGate ? 1.0f : 0.0f;
 
 		pl_tex cellPriorTex = in.cellPriorTex;

@@ -165,6 +165,17 @@ namespace CameraModel
 			return a <= c ? 0.5 * r * r : c * (a - 0.5 * c);
 		}
 
+		inline double TukeyCost(double r, double c)
+		{
+			const double a = std::fabs(r);
+			const double c2Over6 = (c * c) * (1.0 / 6.0);
+			if (!(c > 0.0) || a >= c)
+				return c2Over6;
+			const double u = a / c;
+			const double oneMinusU2 = 1.0 - u * u;
+			return c2Over6 * (1.0 - oneMinusU2 * oneMinusU2 * oneMinusU2);
+		}
+
 		bool ParamsFinite(const Params& p)
 		{
 			for (int i = 0; i < 9; ++i)
@@ -626,8 +637,11 @@ namespace CameraModel
 			}
 			res.correctionPx = MaxCornerDifference(p, model, pic) * diag;
 
-			// Verify against the record: the same pixels (valid under both models) and the same sigma.
+			// Verify against the record: the same pixels (valid under both models) and the same sigma,
+			// using the matching robust objective (Tukey biweight when tukeyBiweight ran > 1 iter, else Huber).
 			const double c = o.huberK * sigma;
+			const bool useTukeyVerify = o.tukeyBiweight && res.iterations > 1;
+			const double cTukey = 4.685 * sigma;
 			const std::vector<double>& R0 = self.m_r0;
 			const std::vector<double>& R = self.m_r;
 			const std::vector<uint8_t>& OK0 = self.m_ok0;
@@ -639,8 +653,16 @@ namespace CameraModel
 			{
 				if (!OK0[k] || !OK[k])
 					continue;
-				before += HuberCost(R0[k], c);
-				after += HuberCost(R[k], c);
+				if (useTukeyVerify)
+				{
+					before += TukeyCost(R0[k], cTukey);
+					after += TukeyCost(R[k], cTukey);
+				}
+				else
+				{
+					before += HuberCost(R0[k], c);
+					after += HuberCost(R[k], c);
+				}
 				++both;
 			}
 			if (static_cast<int>(both) < std::max(1, o.minPixels))
@@ -675,7 +697,8 @@ namespace CameraModel
 		const LumaPlane& b = luma.to;
 		const double s = luma.sourcePxPerPixel;
 		const bool lumaOk = a.Valid() && b.Valid() && (a.data8 != nullptr) == (b.data8 != nullptr) && a.width == b.width && a.height == b.height
-			&& s > 0 && IsFiniteBits(s) && luma.codeScale > 0 && IsFiniteBits(luma.codeScale) && a.width >= 8 && a.height >= 8
+			&& s > 0 && IsFiniteBits(s) && luma.codeScale > 0 && IsFiniteBits(luma.codeScale)
+			&& a.width >= 8 && a.height >= 8 && a.width <= 65535 && a.height <= 65535
 			&& !picture.Empty() && picture.left >= 0 && picture.top >= 0
 			&& picture.right <= a.width * s + s && picture.bottom <= a.height * s + s;
 		if (!lumaOk)

@@ -281,8 +281,10 @@ namespace TdV2
 			const FocusMap::Block& b = blocks[size_t(y) * size_t(g.gw) + size_t(x)];
 			if ((b.flags & FocusMap::kValid) == 0u)
 				return 1.0;
-			const double def = std::isfinite(b.defocus) ? (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.defocus))) : 0.0;
-			const double conf = std::isfinite(b.confidence) ? (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.confidence))) : 0.0;
+			if (!std::isfinite(b.defocus) || !std::isfinite(b.confidence))
+				return 0.0;
+			const double def = (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.defocus)));
+			const double conf = (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.confidence)));
 			return (std::max)(0.0, (std::min)(1.0, 1.0 - conf * def));
 		};
 		r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);

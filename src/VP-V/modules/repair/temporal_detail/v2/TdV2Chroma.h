@@ -579,7 +579,7 @@ namespace TdV2
 		// Milestone 2B: Optional per-cell in-focus confidence in [0, 1] (from kFocusMap / P11) and/or
 		// Luma's precomputed cell focus map (skips redundant private Chroma focus estimation!).
 		const std::vector<double>* p11FocusConfidence = nullptr;
-		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<uint32_t>* lumaFocusChangeCells = nullptr;
 		const std::vector<double>* lumaBokehFocusConf = nullptr;
 
 		// Optional P10g spectral grain PSD shape multipliers (SOTA #6; default 1.0 = white-noise identity).

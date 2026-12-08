@@ -549,6 +549,7 @@ private:
         std::uint64_t docRevision = 0;
         std::uint64_t vpvDocRevision = 0;
         std::uint64_t vpvDocContentHash = 0;
+        std::uint64_t hostContentHash = 0;
         bool loaded = false;
         bool noTarget = false;
         bool configurationLoaded = false;
@@ -563,6 +564,7 @@ private:
             return docRevision == o.docRevision &&
                 vpvDocRevision == o.vpvDocRevision &&
                 vpvDocContentHash == o.vpvDocContentHash &&
+                hostContentHash == o.hostContentHash &&
                 loaded == o.loaded &&
                 noTarget == o.noTarget &&
                 configurationLoaded == o.configurationLoaded &&
@@ -580,6 +582,7 @@ private:
         QStringList rendererWhenRules;
         QStringList queueSections;
         QStringList queueWhenRules;
+        QStringList queueHostFrames;
         QStringList scalingSections;
         QStringList viewportSections;
         QStringList motionSections;
@@ -590,6 +593,7 @@ private:
                 rendererWhenRules == o.rendererWhenRules &&
                 queueSections == o.queueSections &&
                 queueWhenRules == o.queueWhenRules &&
+                queueHostFrames == o.queueHostFrames &&
                 scalingSections == o.scalingSections &&
                 viewportSections == o.viewportSections &&
                 motionSections == o.motionSections;
@@ -1128,6 +1132,46 @@ VpvConfigDialog::StructuralKey VpvConfigDialog::captureStructuralKey() const
         }
         key.vpvDocContentHash = h;
     }
+    const ConfigEditorCore::ConfigDocument* hostDoc = hostBridge_.document ? hostBridge_.document() : nullptr;
+    if (hostDoc)
+    {
+        std::uint64_t hh = 14695981039346656037ull;
+        auto mixHostLine = [&hh](const std::string& line)
+        {
+            for (char ch : line)
+            {
+                hh ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
+                hh *= 1099511628211ull;
+            }
+            hh ^= 0x0Au;
+            hh *= 1099511628211ull;
+        };
+        const bool hashAllHostFallback = !vpvDoc_ || !vpvDoc_->existedAtLoad;
+        bool inShaderSection = false;
+        for (const std::string& line : hostDoc->lines)
+        {
+            if (hashAllHostFallback)
+            {
+                mixHostLine(line);
+                continue;
+            }
+            std::size_t p = 0;
+            while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
+            if (p < line.size() && line[p] == '[')
+            {
+                const std::size_t close = line.find(']', p + 1);
+                if (close != std::string::npos)
+                {
+                    const std::string secNorm = ConfigFile::NormalizeName(line.substr(p + 1, close - p - 1));
+                    inShaderSection = secNorm == "shader.standard" ||
+                        (secNorm.size() > 16 && secNorm.compare(0, 16, "shader.standard.") == 0);
+                }
+            }
+            if (inShaderSection)
+                mixHostLine(line);
+        }
+        key.hostContentHash = hh;
+    }
     std::set<std::string> seenShaders;
     auto collectShaders = [&](const ConfigEditorCore::ConfigDocument* doc)
     {
@@ -1139,7 +1183,7 @@ VpvConfigDialog::StructuralKey VpvConfigDialog::captureStructuralKey() const
                 key.shaderSections << QString::fromStdString(name);
         }
     };
-    collectShaders(hostBridge_.document ? hostBridge_.document() : nullptr);
+    collectShaders(hostDoc);
     collectShaders(vpvDoc_.get());
     return key;
 }
@@ -1153,8 +1197,14 @@ VpvConfigDialog::ProfileRulesKey VpvConfigDialog::captureProfileRulesKey() const
         key.rendererWhenRules << readEffectiveRuleValue(sec);
     key.queueSections = mergedProfileSections(QStringLiteral("queue"));
     key.queueWhenRules.reserve(key.queueSections.size());
+    key.queueHostFrames.reserve(key.queueSections.size());
     for (const QString& sec : key.queueSections)
+    {
         key.queueWhenRules << readEffectiveRuleValue(sec);
+        const QString tf = hostBridge_.value ? hostBridge_.value(sec, QStringLiteral("target_frames")).trimmed() : QString();
+        const QString sr = hostBridge_.value ? hostBridge_.value(sec, QStringLiteral("steady_reserve_frames")).trimmed() : QString();
+        key.queueHostFrames << (tf + QLatin1Char('\x1f') + sr);
+    }
     key.scalingSections = mergedProfileSections(QStringLiteral("vprenderer.scaling"));
     key.viewportSections = mergedProfileSections(QStringLiteral("vprenderer.viewport"));
     key.motionSections = mergedProfileSections(QStringLiteral("vprenderer.motion"));
@@ -2141,39 +2191,47 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
         Vpv::RefreshQueueRows(original, *fields);
     };
 
-    QWidget* hostSearchRoot = (hostBridge_.pagesRoot && hostBridge_.pagesRoot())
-        ? hostBridge_.pagesRoot()
-        : static_cast<QWidget*>(hostWin_.data());
-    if (hostSearchRoot)
+    auto boundPolicyPreset = std::make_shared<QPointer<QComboBox>>();
+    auto bindPolicyPreset = [self, queueList, state, fields, boundPolicyPreset]()
     {
-        if (auto* policyPreset = hostSearchRoot->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset")))
+        if (!self || !queueList) return;
+        QWidget* hostSearchRoot = (self->hostBridge_.pagesRoot && self->hostBridge_.pagesRoot())
+            ? self->hostBridge_.pagesRoot()
+            : static_cast<QWidget*>(self->hostWin_.data());
+        if (!hostSearchRoot) return;
+        auto* policyPreset = hostSearchRoot->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset"));
+        if (!policyPreset || boundPolicyPreset->data() == policyPreset) return;
+        *boundPolicyPreset = policyPreset;
+        connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), queueList,
+            [self, queueList, policyPreset, state, fields](int idx)
         {
-            connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), queueList,
-                [self, queueList, policyPreset, state, fields](int idx)
+            if (!self || !queueList || queueList->window() != self.data() ||
+                state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
+            const QString presetId = policyPreset->itemData(idx).toString();
+            if (presetId.isEmpty()) return;
+            const bool original = Vpv::ConfigOriginalPathwayOn([self](const QString& s, const QString& k)
             {
-                if (!self || !queueList || queueList->window() != self.data() ||
-                    state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
-                const QString presetId = policyPreset->itemData(idx).toString();
-                if (presetId.isEmpty()) return;
-                const bool original = Vpv::ConfigOriginalPathwayOn([self](const QString& s, const QString& k)
-                {
-                    return self->readSidecarValue(s, k);
-                });
-                if (original) return;
-                Vpv::QueuePresetWrites(original, *self->vpvDoc_, state->section.toStdString());
-                if (auto* latSpin = qobject_cast<QSpinBox*>(Vpv::QueueRowsDetail::FieldWidget(*fields,
-                    QStringLiteral("config.queue.target_latency_ms"))))
-                {
-                    const QSignalBlocker blocker(latSpin);
-                    latSpin->setValue(0);
-                }
-                Vpv::QueuePresetApplied(original, *fields, state->section, presetId);
-                self->markDirty(policyPreset);
-                if (self->hostWin_)
-                    VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
+                return self->readSidecarValue(s, k);
             });
-        }
-    }
+            if (original) return;
+            Vpv::QueuePresetWrites(original, *self->vpvDoc_, state->section.toStdString());
+            if (auto* latSpin = qobject_cast<QSpinBox*>(Vpv::QueueRowsDetail::FieldWidget(*fields,
+                QStringLiteral("config.queue.target_latency_ms"))))
+            {
+                const QSignalBlocker blocker(latSpin);
+                latSpin->setValue(0);
+            }
+            Vpv::QueuePresetApplied(original, *fields, state->section, presetId);
+            self->markDirty(policyPreset);
+            if (self->hostWin_)
+                VpvConfigEditorAccess::RefreshPathway(*self->hostWin_);
+        });
+    };
+    bindPolicyPreset();
+    rebindHostListHooks_.push_back([bindPolicyPreset](bool)
+    {
+        bindPolicyPreset();
+    });
 
     connect(queueList, &QListWidget::currentItemChanged, queueList, [loadQueueProfile](QListWidgetItem* current, QListWidgetItem*)
     {

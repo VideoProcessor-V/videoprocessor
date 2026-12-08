@@ -252,7 +252,7 @@ namespace Gpu
 		pl_tex lumaFocusMapTex = nullptr;
 		// Optional CPU fallback spans when lumaFocusMapTex is null:
 		const std::vector<double>* p11FocusConfidence = nullptr;
-		const std::vector<uint8_t>* lumaFocusChangeCells = nullptr;
+		const std::vector<uint32_t>* lumaFocusChangeCells = nullptr;
 		const std::vector<double>* lumaBokehFocusConf = nullptr;
 		const RefRole* lumaRefRoles = nullptr;
 		int lumaActiveRefCount = 0;

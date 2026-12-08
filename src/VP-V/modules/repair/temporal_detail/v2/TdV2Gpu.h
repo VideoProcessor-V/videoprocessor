@@ -714,7 +714,7 @@ namespace Gpu
 		pl_tex LastLumaCellWeightsTex() const { return outLumaCellWeightsTex_; }
 		pl_tex LastLumaCellDiagCTex() const { return outLumaCellDiagCTex_; }
 		pl_tex LastLumaMotionGateTex() const { return outLumaMotionGateTex_; }
-		pl_tex LastLumaFocusMapTex() const { return outLumaFocusMapTex_; }
+		pl_tex LastLumaFocusMapTex() const { return lastLumaFocusMapValid_ ? outLumaFocusMapTex_ : nullptr; }
 		int LastLumaActiveRefCount() const { return lastLumaActiveRefCount_; }
 		int LastLumaRefRole(int slot) const { return (slot >= 0 && slot < 3) ? lastLumaRefRoles_[slot] : -1; }
 
@@ -1237,6 +1237,8 @@ namespace Gpu
 
 		// Tracks whether ebPriorTex_ already holds all zeros when EB/A2e priors are disabled.
 		bool ebPriorIsZeroed_ = false;
+		// Tracks whether outLumaFocusMapTex_ was written by td_v2_p2a_cell_stats on the latest frame.
+		bool lastLumaFocusMapValid_ = false;
 
 		// Reusable cell-grid host staging/readback scratch buffers (freed in Release()).
 		std::vector<float> scratchZeroBuf_;

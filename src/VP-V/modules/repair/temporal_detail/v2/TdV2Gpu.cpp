@@ -546,6 +546,7 @@ namespace Gpu
 			paramSsboPool_.Forget();
 		}
 		ownerGpu_ = nullptr;
+		lastLumaFocusMapValid_ = false;
 		seedHeaderCache_.Clear();
 		chromaApplyHeaderCache_.Clear();
 		qualityEvHeaderCache_.Clear();
@@ -1138,10 +1139,15 @@ namespace Gpu
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu edgeMapTex dimension mismatch (expected w x h)", StandInKind::GpuDispatchFailed);
 		if (!checkTexDim(out.outputYTex, w, h) || !checkTexDim(out.outputCleanTex, w, h) || !checkTexDim(out.tdDeltaTex, w, h) ||
 		    !checkTexDim(out.tdMapsTex, out.cellsW, 3 * out.cellsH) || !checkTexDim(out.diagFlagsTex, out.cellsW, out.cellsH) ||
-		    !checkTexDim(out.guardCellTex, out.cellsW, out.cellsH) || !checkTexDim(out.warpDiagTex, out.cellsW, out.cellsH))
+		    !checkTexDim(out.guardCellTex, out.cellsW, out.cellsH) || !checkTexDim(out.warpDiagTex, out.cellsW, out.cellsH) ||
+		    !checkTexDim(out.lumaFocusMapTex, out.cellsW, out.cellsH) ||
+		    !checkTexDim(out.lumaCellWeightsTex, 3 * out.cellsW, out.cellsH) ||
+		    !checkTexDim(out.lumaCellDiagCTex, 3 * out.cellsW, out.cellsH) ||
+		    !checkTexDim(out.lumaMotionGateTex, 3 * out.cellsW, out.cellsH))
 		{
 			return failVisible("TdV2GpuEngine::ProcessFrameGpu output texture dimension mismatch", StandInKind::GpuDispatchFailed);
 		}
+		lastLumaFocusMapValid_ = false;
 		// C21: Reject mismatched caller tdMapsTex format visibly (strict kTdMapsTexFormat / RGBA16F contract).
 		if (out.tdMapsTex != nullptr && !Detail::IsTdMapsFormat(out.tdMapsTex))
 		{
@@ -1262,6 +1268,11 @@ namespace Gpu
 					return failVisible("TdV2GpuEngine resync/flash zero-cells dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				++nDisp;
+			}
+			if (out.lumaFocusMapTex != nullptr)
+			{
+				const float neutralFocus[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+				pl_tex_clear(gpu, out.lumaFocusMapTex, neutralFocus);
 			}
 			out.dispatchCount = nDisp;
 			lastDispatchCount_ = nDisp;
@@ -1683,6 +1694,11 @@ namespace Gpu
 				++seedDispatches;
 			}
 
+			if (out.lumaFocusMapTex != nullptr)
+			{
+				const float neutralFocus[4] = { 0.0f, 1.0f, 0.0f, 0.0f };
+				pl_tex_clear(gpu, out.lumaFocusMapTex, neutralFocus);
+			}
 			TdMapsView::Block zeroBlock{};
 			zeroBlock.f[TdMapsView::kLightGain] = mapsLightGain;
 			out.tdMaps.assign(numCells, zeroBlock);
@@ -1891,7 +1907,7 @@ namespace Gpu
 			out.lumaCellDiagCTex = outLumaCellDiagCTex_;
 		if (out.lumaMotionGateTex == nullptr && outLumaMotionGateTex_ != nullptr)
 			out.lumaMotionGateTex = outLumaMotionGateTex_;
-		if (out.lumaFocusMapTex == nullptr && outLumaFocusMapTex_ != nullptr)
+		if (out.lumaFocusMapTex == nullptr && lastLumaFocusMapValid_ && outLumaFocusMapTex_ != nullptr)
 			out.lumaFocusMapTex = outLumaFocusMapTex_;
 		if (out.readbackCellDiagnostics)
 			out.tdMaps = std::move(oc.tdMaps);
@@ -3267,9 +3283,12 @@ namespace Gpu
 		}
 
 		// Upload motion & cellPrior ONLY when caller did not supply pre-packed GPU textures.
+		lastLumaFocusMapValid_ = false;
 		pl_tex motionVecTex = p.motionVecTex;
 		pl_tex motionMetaTex = p.motionMetaTex;
-		if (!motionVecTex || !motionMetaTex)
+		int motionMetaFbMask = 0;
+		const bool stagedMotion = (!motionVecTex || !motionMetaTex);
+		if (stagedMotion)
 		{
 			if (!Detail::EnsureTex(gpu, inMotionVecTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false) ||
 			    !Detail::EnsureTex(gpu, inMotionMetaTex_, 3 * cw, ch, fmtRGBA32, true, false, true, false))
@@ -3287,6 +3306,8 @@ namespace Gpu
 				const int slot = (std::max)(0, (std::min)(2, refSpecs[static_cast<size_t>(k)].motionSlot));
 				const bool hasConf = !mf.confidence.empty();
 				const bool hasFb = !mf.fbErrorPx.empty();
+				if (hasFb)
+					motionMetaFbMask |= (1 << slot);
 				for (int cy = 0; cy < ch; ++cy)
 				{
 					for (int cx = 0; cx < cw; ++cx)
@@ -3316,8 +3337,10 @@ namespace Gpu
 		// Preserve full backwards compatibility when callers supply legacy 2-channel RG32F motionMetaTex (.z=1.0, .w=0.0).
 		const bool motionMetaHasConf = (motionMetaTex->params.format != nullptr && motionMetaTex->params.format->num_components >= 3);
 		const bool motionMetaHasFb = (motionMetaTex->params.format != nullptr && motionMetaTex->params.format->num_components >= 4);
+		if (!stagedMotion)
+			motionMetaFbMask = motionMetaHasFb ? 0x7 : 0;
 		const float uMotionMetaHasConf = motionMetaHasConf ? 1.0f : 0.0f;
-		const float uMotionMetaHasFb = motionMetaHasFb ? 1.0f : 0.0f;
+		const float uMotionMetaHasFb = static_cast<float>(motionMetaFbMask);
 		const float uEnableHardFbGate = cfg_.enableHardFbOcclusionGate ? 1.0f : 0.0f;
 		const float uEnableSmoothWarp = cfg_.enableSmoothWarpVectors ? 1.0f : 0.0f;
 
@@ -4742,6 +4765,8 @@ namespace Gpu
 				resetCarryIfActive();
 				return failCore("td_v2_p2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 			}
+			if (wantExportFocusMap && dstLumaFocusMap == outLumaFocusMapTex_ && outLumaFocusMapTex_ != nullptr)
+				lastLumaFocusMapValid_ = true;
 		}
 
 		// Optional default-OFF 2-frame same-role statistics-only pooling (TD-U4 / Owner D4(b) / PROD-GPU-BUG-4):

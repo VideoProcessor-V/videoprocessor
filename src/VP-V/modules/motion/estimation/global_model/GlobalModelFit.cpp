@@ -1440,7 +1440,7 @@ namespace CameraModel
 						}
 					}
 				}
-				const Params pLowRef = haveRigid ? rigid : IdentityParams(ModelType::Translation);
+				const Params pLowRef = haveRigid ? rigid : Params{};
 				const BendRejectKind rej = IsStepBendUpgrade(f, c, f.s, chosen, pLowRef, irls);
 				if (rej != BendRejectKind::None)
 				{
@@ -1457,6 +1457,11 @@ namespace CameraModel
 					{
 						chosen = rigid;
 						chosenCost = rigidCost;
+					}
+					else
+					{
+						chosen = Params{};
+						haveChosen = false;
 					}
 				}
 			}
@@ -2917,6 +2922,7 @@ namespace CameraModel
 									lb = upB;
 									const int finalPasses = 2;
 									bool finalConv = false;
+									bool finalRefitOk = true;
 									std::vector<Sample> exSa, exSb;
 									exSa.reserve(f.s.size());
 									exSb.reserve(f.s.size());
@@ -2927,6 +2933,7 @@ namespace CameraModel
 										exSa.clear();
 										exSb.clear();
 										const bool affA = AffineRow(la), affB = AffineRow(lb);
+										const double crossThr = std::min(tA, tB);
 										for (size_t i = 0; i < f.s.size(); ++i)
 										{
 											double ra2, pa2, rb2, pb2;
@@ -2934,9 +2941,11 @@ namespace CameraModel
 											ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
 											const bool inA = ra2 <= Threshold2At(tA, f.rel, pa2);
 											const bool inB = rb2 <= Threshold2At(tB, f.rel, pb2);
-											if (inA && !inB)
+											const bool inACross = ra2 <= Threshold2At(crossThr, f.rel, pa2);
+											const bool inBCross = rb2 <= Threshold2At(crossThr, f.rel, pb2);
+											if (inA && !inBCross)
 												exSa.push_back(f.s[i]);
-											else if (inB && !inA)
+											else if (inB && !inACross)
 												exSb.push_back(f.s[i]);
 											lab[i] = -1;
 											if (inB && (!inA || rb2 < ra2))
@@ -2955,8 +2964,9 @@ namespace CameraModel
 										if (pass == finalPasses || finalConv)
 											break;
 										// Mechanism 2A + 3B: refit upgraded layers strictly on per-layer EXCLUSIVE samples
-										// (inA && !inB and inB && !inA under tA / tB) so a higher-DOF Affine/Homography
-										// cannot bend into an overlap zone and steal samples from a lower-DOF stationary layer,
+										// (using symmetric min(tA, tB) cross-exclusion so an inflated rival sigma cannot
+										// starve or truncate the tighter layer, and a higher-DOF Affine/Homography cannot
+										// bend into an overlap zone and steal samples from a lower-DOF stationary layer),
 										// while recomputing per-layer (sigmaA, sigmaB) symmetrically on sa / sb.
 										Params ra = la, rb = lb;
 										bool okA = false, okB = false;
@@ -2974,23 +2984,31 @@ namespace CameraModel
 											rb.type = lb.type;
 											okB = !IsDegenerate(rb, f.pic);
 										}
-										const double nextSigmaA = estimateLayerSigma(okA ? ra : la, sa);
-										const double nextSigmaB = estimateLayerSigma(okB ? rb : lb, sb);
-										const bool convA = !okA || MaxCornerDifference(ra, la, f.pic) * f.diag <= stopPx;
-										const bool convB = !okB || MaxCornerDifference(rb, lb, f.pic) * f.diag <= stopPx;
+										if (!okA || !okB)
+										{
+											finalRefitOk = false;
+											break;
+										}
+										const double nextSigmaA = estimateLayerSigma(ra, sa);
+										const double nextSigmaB = estimateLayerSigma(rb, sb);
+										const bool convA = MaxCornerDifference(ra, la, f.pic) * f.diag <= stopPx;
+										const bool convB = MaxCornerDifference(rb, lb, f.pic) * f.diag <= stopPx;
 										const bool convSig = std::fabs(nextSigmaA - sigmaA) <= stopPx
 											&& std::fabs(nextSigmaB - sigmaB) <= stopPx;
-										if (okA) la = ra;
-										if (okB) lb = rb;
+										la = ra;
+										lb = rb;
 										sigmaA = nextSigmaA;
 										sigmaB = nextSigmaB;
 										tA = layerBand(sigmaA);
 										tB = layerBand(sigmaB);
 										finalConv = convA && convB && convSig;
 									}
-									const bool upgradeOk = na >= MinimalCount(la.type) && nb >= MinimalCount(lb.type)
+									const bool upgradeOk = finalRefitOk
+										&& na >= MinimalCount(la.type) && nb >= MinimalCount(lb.type)
 										&& static_cast<int>(exSa.size()) >= MinimalCount(la.type)
 										&& static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
+										&& CountQuadrants(exSa, c.quadrantMinShare) >= requiredQuadrants(la.type)
+										&& CountQuadrants(exSb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
 										&& !IsDegenerate(la, f.pic) && !IsDegenerate(lb, f.pic);
 									if (!upgradeOk)
 									{

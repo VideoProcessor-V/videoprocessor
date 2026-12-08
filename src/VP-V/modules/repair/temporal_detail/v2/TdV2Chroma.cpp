@@ -3930,33 +3930,53 @@ namespace TdV2
 				const EmpiricalOwnErrorPrior effA2e = a2eHist.ApplyCapAndRecord(
 					rawA2e, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat, false, in.isPulldownRepeat);
 
-				// M1B-3: Per-reference EB prior & tau^2 on Chroma (1:1 parity with Luma).
+				// M1B-3: Per-reference EB prior & tau^2 on Chroma keyed by canonical RefRole slot (0=PrevPeak, 1=NextPeak, 2=PrevPeak2/Carry)
+				// ticking all 3 history slots every frame (1:1 parity with Luma CPU/GPU).
+				auto canonicalChRefSlot = [](RefRole r) -> int
+				{
+					if (r == RefRole::PrevPeak) return 0;
+					if (r == RefRole::NextPeak) return 1;
+					return 2;
+				};
 				std::array<EmpiricalOwnErrorPrior, kMaxBlendRefs> perRefA2eCh{};
 				double ebTauSqPerRefCh[3][kA2eActivityClasses][kMaxBlendRefs] = {};
 				if (cfg_.enableAsymmetricBlindC)
 				{
 					auto& histPerRef = isCb ? a2eHistoryCbPerRef_ : a2eHistoryCrPerRef_;
+					std::array<int, kMaxBlendRefs> kForSlot = { -1, -1, -1 };
 					for (int k = 0; k < K; ++k)
 					{
+						const int rs = canonicalChRefSlot(refs[static_cast<size_t>(k)].role);
+						if (rs >= 0 && rs < kMaxBlendRefs && kForSlot[static_cast<size_t>(rs)] < 0)
+							kForSlot[static_cast<size_t>(rs)] = k;
+					}
+					for (int rs = 0; rs < kMaxBlendRefs; ++rs)
+					{
+						const int k = kForSlot[static_cast<size_t>(rs)];
 						EmpiricalOwnErrorPrior rawK;
 						bool anyK = false;
-						for (int b = 0; b < 3; ++b)
+						if (k >= 0)
 						{
-							for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+							for (int b = 0; b < 3; ++b)
 							{
-								if (!a2eSamplesPerRef[b][ac][k].empty())
+								for (int ac = 0; ac < kA2eActivityClasses; ++ac)
 								{
-									rawK.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamplesPerRef[b][ac][k]));
-									rawK.cellCount[b][ac] = static_cast<uint32_t>(a2eSamplesPerRef[b][ac][k].size());
-									anyK = true;
+									if (!a2eSamplesPerRef[b][ac][k].empty())
+									{
+										rawK.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamplesPerRef[b][ac][k]));
+										rawK.cellCount[b][ac] = static_cast<uint32_t>(a2eSamplesPerRef[b][ac][k].size());
+										anyK = true;
+									}
 								}
+								if (rawK.cellCount[b][0] == 0 && rawK.cellCount[b][1] > 0) rawK.U[b][0] = rawK.U[b][1];
+								else if (rawK.cellCount[b][1] == 0 && rawK.cellCount[b][0] > 0) rawK.U[b][1] = rawK.U[b][0];
 							}
-							if (rawK.cellCount[b][0] == 0 && rawK.cellCount[b][1] > 0) rawK.U[b][0] = rawK.U[b][1];
-							else if (rawK.cellCount[b][1] == 0 && rawK.cellCount[b][0] > 0) rawK.U[b][1] = rawK.U[b][0];
 						}
 						rawK.valid = anyK;
-						perRefA2eCh[k] = histPerRef[k].ApplyCapAndRecord(
+						const EmpiricalOwnErrorPrior effSlot = histPerRef[static_cast<size_t>(rs)].ApplyCapAndRecord(
 							rawK, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat, false, in.isPulldownRepeat);
+						if (k >= 0)
+							perRefA2eCh[static_cast<size_t>(k)] = effSlot;
 					}
 					if (cfg_.enableEmpiricalBayesShrinkage)
 					{

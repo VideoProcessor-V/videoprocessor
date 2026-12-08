@@ -3301,36 +3301,56 @@ namespace TdV2
 				rawA2e, in.frameRole, cfg_.sourceHz, freezeA2e, effectiveCut, in.isPulldownRepeat);
 		}
 
-		// M1B-3: Per-reference EB prior (ebPriorU[b][actClass][refSlot]) & per-ref tau^2 so sharp and soft peaks
-		// never average their priors into a single shared number.
+		// M1B-3: Per-reference EB prior (ebPriorU[b][actClass][refSlot]) & per-ref tau^2 keyed by canonical
+		// RefRole slot (0=PrevPeak, 1=NextPeak, 2=PrevPeak2/Carry) with all 3 history slots ticked every frame
+		// (1:1 CPU/GPU parity on horizon pruning and zero cross-role prior contamination).
+		auto canonicalRefSlot = [](RefRole r) -> int
+		{
+			if (r == RefRole::PrevPeak) return 0;
+			if (r == RefRole::NextPeak) return 1;
+			return 2;
+		};
 		std::array<EmpiricalOwnErrorPrior, kMaxBlendRefs> perRefA2e{};
 		double ebTauSqPerRef[3][kA2eActivityClasses][kMaxBlendRefs] = {};
 		if (cfg_.enableAsymmetricBlindC)
 		{
 			const bool freezeA2e = effectiveCut || (effFadeKeep < 1.0) || in.isPulldownRepeat;
+			std::array<int, kMaxBlendRefs> kForSlot = { -1, -1, -1 };
 			for (int k = 0; k < K; ++k)
 			{
+				const int rs = canonicalRefSlot(refs[k].role);
+				if (rs >= 0 && rs < kMaxBlendRefs && kForSlot[static_cast<size_t>(rs)] < 0)
+					kForSlot[static_cast<size_t>(rs)] = k;
+			}
+			for (int rs = 0; rs < kMaxBlendRefs; ++rs)
+			{
+				const int k = kForSlot[static_cast<size_t>(rs)];
 				EmpiricalOwnErrorPrior rawK;
 				bool anyK = false;
-				for (int b = 0; b < 3; ++b)
+				if (k >= 0)
 				{
-					for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+					for (int b = 0; b < 3; ++b)
 					{
-						if (!a2eSamplesPerRef[b][ac][k].empty())
+						for (int ac = 0; ac < kA2eActivityClasses; ++ac)
 						{
-							rawK.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamplesPerRef[b][ac][k]));
-							rawK.cellCount[b][ac] = static_cast<uint32_t>(a2eSamplesPerRef[b][ac][k].size());
-							anyK = true;
+							if (!a2eSamplesPerRef[b][ac][k].empty())
+							{
+								rawK.U[b][ac] = (std::max)(0.0, ComputeActiveA2ePriorQ3(a2eSamplesPerRef[b][ac][k]));
+								rawK.cellCount[b][ac] = static_cast<uint32_t>(a2eSamplesPerRef[b][ac][k].size());
+								anyK = true;
+							}
 						}
+						if (rawK.cellCount[b][0] == 0 && rawK.cellCount[b][1] > 0)
+							rawK.U[b][0] = rawK.U[b][1];
+						else if (rawK.cellCount[b][1] == 0 && rawK.cellCount[b][0] > 0)
+							rawK.U[b][1] = rawK.U[b][0];
 					}
-					if (rawK.cellCount[b][0] == 0 && rawK.cellCount[b][1] > 0)
-						rawK.U[b][0] = rawK.U[b][1];
-					else if (rawK.cellCount[b][1] == 0 && rawK.cellCount[b][0] > 0)
-						rawK.U[b][1] = rawK.U[b][0];
 				}
 				rawK.valid = anyK;
-				perRefA2e[k] = a2eHistoryPerRef_[k].ApplyCapAndRecord(
+				const EmpiricalOwnErrorPrior effSlot = a2eHistoryPerRef_[static_cast<size_t>(rs)].ApplyCapAndRecord(
 					rawK, in.frameRole, cfg_.sourceHz, freezeA2e, effectiveCut, in.isPulldownRepeat);
+				if (k >= 0)
+					perRefA2e[static_cast<size_t>(k)] = effSlot;
 			}
 			if (cfg_.enableEmpiricalBayesShrinkage)
 			{
@@ -3602,8 +3622,26 @@ namespace TdV2
 								}
 								if (localPeakCount > 0)
 								{
-									const double priorL = res.empiricalOwnError.valid
-										? res.empiricalOwnError.ForBandClass(0, actClass)
+									bool anyVoterEbValid = res.empiricalOwnError.valid;
+									double voterEbPriorL = res.empiricalOwnError.valid
+										? (std::max)(0.0, res.empiricalOwnError.ForBandClass(0, actClass))
+										: 0.0;
+									if (cfg_.enableAsymmetricBlindC)
+									{
+										anyVoterEbValid = false;
+										voterEbPriorL = 0.0;
+										for (int rk = 0; rk < K; ++rk)
+										{
+											if (perRefA2e[static_cast<size_t>(rk)].valid)
+											{
+												anyVoterEbValid = true;
+												voterEbPriorL = (std::max)(voterEbPriorL,
+													(std::max)(0.0, perRefA2e[static_cast<size_t>(rk)].ForBandClass(0, actClass)));
+											}
+										}
+									}
+									const double priorL = anyVoterEbValid
+										? voterEbPriorL
 										: (a2Stats.valid ? a2Stats.totalVar * cellStepScaleSq * bandTransfer[0] : 0.0);
 									const double sigmaL = std::sqrt((std::max)(baseQuantVar * bandTransfer[0], (std::max)(0.0, priorL)));
 									const double rmsCarryL = std::sqrt((std::max)(0.0, C[anchoredCarryRefIdx][anchoredCarryRefIdx]));
