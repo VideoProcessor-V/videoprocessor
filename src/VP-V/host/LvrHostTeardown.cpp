@@ -86,6 +86,15 @@ void VpvHostAccess::RendererState::JoinWorkerThreadsForDestroy(LibplaceboVideoRe
 }
 
 // Thread affinity: Destructor thread (invoked outside VpvHostStore::StoreMutex).
+VpvHostAccess::ImplState::~ImplState()
+{
+	VpvHostTeardown::TeardownContext ctx;
+	ctx.reason = VpvHostTeardown::TeardownReason::ImplDestroying;
+	ctx.impl = this;
+	VpvHostTeardown::TeardownAll(ctx);
+}
+
+// Thread affinity: Destructor thread (invoked outside VpvHostStore::StoreMutex).
 VpvHostAccess::RendererState::~RendererState()
 {
 	VpvHostStore::UnregisterUnattachedBuildConfig(m_unattachedBuildConfig);
@@ -420,8 +429,7 @@ namespace VpvHostTeardown
 			if (!s)
 				return;
 			s->FlushDejudderHolds();
-			if (ctx.eraseS3RenderParams)
-				ctx.eraseS3RenderParams(s);
+			VpvHostInternal::EraseS3RenderParams(s);
 		}
 
 		// Compile-time ordered 7-stage teardown table (zero virtual dispatch, zero heap alloc).

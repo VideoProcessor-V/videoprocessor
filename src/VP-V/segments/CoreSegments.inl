@@ -235,100 +235,6 @@ static void TraceFrameHookList(const void* renderer, const pl_render_params& fra
 
 namespace
 {
-	struct VpvSavedS3RenderParamsSlot
-	{
-		VpvHostAccess::ImplState* host = nullptr;
-		pl_render_params* target = nullptr;
-		pl_render_params saved{};
-		bool active = false;
-	};
-
-	std::mutex& VpvSavedS3RenderParamsMutex()
-	{
-		static std::mutex m;
-		return m;
-	}
-
-	std::vector<VpvSavedS3RenderParamsSlot>& VpvSavedS3RenderParamsTable()
-	{
-		static std::vector<VpvSavedS3RenderParamsSlot> table;
-		return table;
-	}
-
-	void SaveS3RenderParams(
-		VpvHostAccess::ImplState* host,
-		pl_render_params* target,
-		const pl_render_params& original)
-	{
-		pl_render_params clean = original;
-		clean.hooks = nullptr;
-		clean.num_hooks = 0;
-		clean.info_callback = nullptr;
-		clean.info_priv = nullptr;
-		std::lock_guard<std::mutex> lock(VpvSavedS3RenderParamsMutex());
-		auto& table = VpvSavedS3RenderParamsTable();
-		for (auto& slot : table)
-		{
-			if (slot.host == host)
-			{
-				slot.target = target;
-				slot.saved = clean;
-				slot.active = true;
-				return;
-			}
-		}
-		VpvSavedS3RenderParamsSlot entry;
-		entry.host = host;
-		entry.target = target;
-		entry.saved = clean;
-		entry.active = true;
-		table.push_back(entry);
-	}
-
-	void RestoreS3RenderParams(VpvHostAccess::ImplState* host) noexcept
-	{
-		try
-		{
-			std::lock_guard<std::mutex> lock(VpvSavedS3RenderParamsMutex());
-			auto& table = VpvSavedS3RenderParamsTable();
-			for (auto& slot : table)
-			{
-				if (slot.host == host && slot.active)
-				{
-					if (slot.target)
-						*slot.target = slot.saved;
-					slot.target = nullptr;
-					slot.active = false;
-					return;
-				}
-			}
-		}
-		catch (...)
-		{
-		}
-	}
-
-	void EraseS3RenderParams(VpvHostAccess::ImplState* host) noexcept
-	{
-		if (!host)
-			return;
-		try
-		{
-			std::lock_guard<std::mutex> lock(VpvSavedS3RenderParamsMutex());
-			auto& table = VpvSavedS3RenderParamsTable();
-			for (auto it = table.begin(); it != table.end();)
-			{
-				if (it->host == host)
-					it = table.erase(it);
-				else
-					++it;
-			}
-		}
-		catch (...)
-		{
-		}
-	}
-
 	void ReleaseS3FrameState(void* ptr) noexcept
 	{
 		if (!ptr)
@@ -336,7 +242,7 @@ namespace
 		auto* h = static_cast<VpvHostAccess::ImplState*>(ptr);
 		h->s3Frame.nextVectorGuard.Release();
 		h->outputFinish.EndFrameDraws();
-		RestoreS3RenderParams(h);
+		VpvHostInternal::RestoreS3RenderParams(h);
 	}
 }
 
@@ -520,7 +426,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }
     }
 
-    SaveS3RenderParams(&h, &frameParams, frameParams);
+    VpvHostInternal::SaveS3RenderParams(&h, &frameParams, frameParams);
     VpvS3FrameGuard guard(&h, &ReleaseS3FrameState);
     h.s3Frame.nextVectorGuard.Release();
     h.dejudderPicture = hdrTrustedPicture;

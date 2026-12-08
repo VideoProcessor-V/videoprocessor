@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 // =========================================================================
-// VpvHostImpl.cpp — Primary VP-V Renderer Host Implementation TU (COR-01)
+// VpvHostImpl.cpp — VP-V Renderer Host Umbrella TU (COR-01 / Phases 1a-5)
 // =========================================================================
 // Purpose:
-//   Compiles LvrHostAccess.inl and all 12 VP-V host .inl modules completely
-//   outside Bill's LibplaceboVideoRenderer.cpp translation unit, keeping
-//   LibplaceboVideoRenderer.cpp's VP-V TU footprint minimal with zero
-//   out-of-line Bill-class method definitions.
-//
-// Companion Host TUs (Phase 1a Split):
-//   - src/VP-V/host/VpvHostStore.cpp   (authoritative maps, mutex, TLS, bridge
-//                                       hooks, shader/cache helpers & test seams)
-//   - src/VP-V/host/LvrHostTeardown.cpp (SCO-S-3 centralized 7-stage teardown
-//                                        engine & lifecycle teardown hooks)
+//   Retained as a thin umbrella TU after Phases 1a-5 split the former
+//   5,980-line LvrHostAccess.inl into 7 focused, parallel-compiled host TUs
+//   outside Bill's LibplaceboVideoRenderer.cpp:
+//     - src/VP-V/host/VpvHostStore.cpp              (authoritative maps, mutex, TLS, hooks & S3 params)
+//     - src/VP-V/host/LvrHostTeardown.cpp           (SCO-S-3 centralized 7-stage teardown engine)
+//     - src/VP-V/host/LvrHostSubsystemBridges.cpp   (ImplState subsystem bridges + 3 .inl bodies)
+//     - src/VP-V/host/LvrHostSettingsAndPathway.cpp (settings/sidecar load, rules, GPU init & build hooks)
+//     - src/VP-V/host/LvrHostIngressAndQueue.cpp    (S1 ingress/conversion, S2 RenderLoop + 4 .inl bodies)
+//     - src/VP-V/host/LvrHostRenderEntrance.cpp     (S3/S4/S5 upload, scene, entrance, draw/present + 4 .inl)
+//     - src/VP-V/host/LvrHostStatusAndDiagnostics.cpp (status/diagnostics/HDR-veto + StatusMethods.inl)
 //
 // TU Membership:
 //   - Compiled STRICTLY into renderer DLLs (VPRenderer.dll / VPRendererBeta.dll)
@@ -23,23 +23,5 @@
 // =========================================================================
 
 #include <pch.h>
-
-#include <VP-V/host/LvrHostInternal.h>
-
-namespace
-{
-	// Bring shared VpvHostInternal utilities into TU scope for LvrHostAccess.inl
-	// and its 12 included .inl files without polluting global namespace.
-	using VpvHostInternal::AlphaSourceFormatKey;
-	using VpvHostInternal::ClearSceneSeamDemand;
-	using VpvHostInternal::IsNativeRgbUpload;
-	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
-	using VpvHostInternal::OriginalPathwayOf;
-	using VpvHostInternal::PerformanceCounterNow;
-	using VpvHostInternal::ReadUserShader;
-	using VpvHostInternal::ResolveVerticalPictureAlignment;
-	using VpvHostInternal::SaveTestShaderCacheOverride;
-	using VpvHostInternal::SteadyClock;
-}
 
 #include <VP-V/host/LvrHostAccess.inl>

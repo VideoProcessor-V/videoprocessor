@@ -103,9 +103,6 @@ namespace VpvHostTeardown
 		LibplaceboVideoRenderer* renderer = nullptr;             // Outer Bill renderer (when known)
 		VpvHostAccess::RendererState* rendererState = nullptr;   // Resolved RendererState* (populated internally)
 		bool keepSettingsProblem = false;                        // Stage 4: preserve "pipeline settings" on fail-closed corrupt vpv.cfg
-		// Stage 6 callback for CoreSegments.inl's S3 render-param table (kept TU-local in Phase 1a;
-		// moves into VpvHostStore.cpp when CoreSegments.inl is extracted in Phase 4/5).
-		void (*eraseS3RenderParams)(VpvHostAccess::ImplState*) noexcept = nullptr;
 	};
 
 	struct TeardownStageEntry

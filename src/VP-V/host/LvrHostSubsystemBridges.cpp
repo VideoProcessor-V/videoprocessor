@@ -1,0 +1,1156 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// =========================================================================
+// LvrHostSubsystemBridges.cpp — ImplState Subsystem Forwarding Bridges
+// =========================================================================
+// Purpose:
+//   Hosts ImplState forwarding bridges for frame-analysis preparation, LED /
+//   ambient intent, repair-stack idle release, Wave B Fast Objects & Temporal
+//   Detail connections, render-ahead / repeat-reuse, motion / de-judder /
+//   sigma-delta forwarding, hooks / LUT / NLS / shader status publishing,
+//   motion-producer planning, and de-judder extras presentation, plus the
+//   VectorEngineEstimate, DejudderPolicyRunner, and CaptureImpl .inl bodies.
+//
+// Thread-Affinity Contract:
+//   - Primarily Render thread (renderMutex held); ResetLowLatencyState and
+//     InvalidateOutputDepthCache may also be called from DisplayChange /
+//     QueueFlush / Settings paths under their documented internal locks.
+//
+// TU Membership:
+//   - Compiled STRICTLY into renderer DLLs (VPRenderer.dll / VPRendererBeta.dll)
+//     via src/VP-V/build/VpvRendererCommon.items.props.
+//   - NEVER compiled into VideoProcessor-Lib.lib.
+// =========================================================================
+#include <pch.h>
+
+#include <VP-V/host/LvrHostInternal.h>
+
+namespace
+{
+	using VpvHostInternal::AlphaSourceFormatKey;
+	using VpvHostInternal::ClearSceneSeamDemand;
+	using VpvHostInternal::IsNativeRgbUpload;
+	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
+	using VpvHostInternal::OriginalPathwayOf;
+	using VpvHostInternal::PerformanceCounterNow;
+	using VpvHostInternal::ReadUserShader;
+	using VpvHostInternal::ResolveVerticalPictureAlignment;
+	using VpvHostInternal::SaveTestShaderCacheOverride;
+	using VpvHostInternal::SteadyClock;
+}
+
+// ImplState member bodies owned by this subsystem-bridges TU
+#include <VP-V/modules/motion/estimation/VectorEngineEstimate.inl>
+#include <VP-V/modules/motion/consumers/DejudderPolicyRunner.inl>
+#include <VP-V/modules/input/capture/CaptureImpl.inl>
+
+VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
+	const VideoFrame& frame,
+	const VideoState& state,
+	const std::shared_ptr<const ConvertedPayload>& converted,
+	const std::shared_ptr<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>& cache,
+	AnalysisSourceProfile profile,
+	uint64_t generation,
+	bool rendererUsesNative,
+	bool converted422,
+	const char** failureReason)
+{
+	if (!cache || !state.displayMode)
+		return {};
+	std::shared_ptr<const void> nativeOwner;
+	{
+		std::lock_guard<std::mutex> guard(cache->mutex);
+		if (!cache->nativeOwner && frame.GetData())
+		{
+			auto owner = std::shared_ptr<VideoFrame>(new VideoFrame(frame),
+				[](VideoFrame* p) {
+					p->SourceBufferRelease();
+					delete p;
+				});
+			owner->SourceBufferAddRef();
+			cache->nativeOwner = owner;
+		}
+		nativeOwner = cache->nativeOwner;
+	}
+	VpvAnalysisFrameInput input;
+	input.nativeData = reinterpret_cast<const uint8_t*>(frame.GetData());
+	input.nativeBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(state));
+	input.nativeRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(state));
+	input.nativeOwner = nativeOwner;
+	input.width = static_cast<int>(state.displayMode->FrameWidth());
+	input.height = static_cast<int>(state.displayMode->FrameHeight());
+	input.encoding = state.videoFrameEncoding;
+	input.colorspace = state.colorspace;
+	input.transferKey = static_cast<uint32_t>(state.eotf);
+	input.sourceGeneration = generation;
+	input.profile = profile;
+	input.rendererUsesNative = rendererUsesNative;
+	input.converted422 = converted422;
+	input.dolbyVisionTunnel = state.dolbyVisionTunnel;
+	input.tunnelSdrRgbRange = state.tunnelSdrRgbRange;
+	input.vpLimitedDomain = VpFrameAnalysis::Host::LimitedDomain();
+	if (converted)
+	{
+		input.convertedData = converted->pixels.data();
+		input.convertedBytes = converted->pixels.size();
+		input.convertedOwner = converted;
+		input.convertedContract = converted->contract;
+		input.dolby = converted->dolby;
+		if (Vpv::Capture::DvTunnelRawOf(*converted))
+		{
+			input.dolbyTunnelPackedAlignment =
+				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 1u : 2u;
+		}
+	}
+	return VpvPrepareAnalysisFrame(input, failureReason);
+}
+
+// ---- 2b. LED / ambient intent forwarding --------------------------------
+
+void VpvHostAccess::ImplState::ConfigureIntentInterpreter()
+{
+	if (pipelineSlots.OriginalPathway())
+		return;
+	ConfigureIntentMotion();
+	ConfigureIntentAmbient();
+}
+
+void VpvHostAccess::ImplState::ConfigureIntentAmbient()
+{
+	Vpv::LedIntent::ConfigureAmbient(
+		vpv.led.intent,
+		vpvSettings);
+}
+
+double VpvHostAccess::ImplState::IntentTargetBlackNits(uint64_t sourceSequence)
+{
+	return Vpv::LedIntent::TargetBlackNits(
+		vpv.led.intent,
+		vpv.motion.intent,
+		sdrBlackNits,
+		sourceSequence);
+}
+
+void VpvHostAccess::ImplState::EvaluateIntentBlackDisplay(
+	const SceneDescriptor& scene,
+	const DisplayProfile& display)
+{
+	Vpv::LedIntent::EvaluateBlackDisplay(
+		vpv.led.intent,
+		vpv.motion.intent,
+		vpvSettings,
+		sdrBlackNits,
+		dynamicDrive,
+		scene,
+		display);
+}
+
+// ---- 2b'. P6-IDLE: the repair stack's idle texture release ---------------
+// Called once per picture at the end of PlanEntrance, after the run flags are decided. A module is "active" while it runs this
+// frame, or while its switch is on (its history/hold state must not be dropped under a feature that is on); only after a
+// switch-off does the Releaser free the textures (deband auto sits at threshold 0 on clean content while on: still active).
+// Release() gives every module the same
+// state as after a GPU teardown, so its next run is a first frame (history restart) exactly as after a fresh start.
+void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
+{
+	if (!vpvSettings.efficiencyFixes || !gpu)
+		return;
+	const double now = std::chrono::duration<double>(SteadyClock::now().time_since_epoch()).count();
+	const bool debandOn = vpvSettings.debandVp != "off" && pipelineSlots.Runs(PipelineSlots::Id::RepairDeband);
+	if (debanderIdle.Note(debandOn || debandThreshold > 0.0, debander.HoldsTextures(), now))
+	{
+		debander.Release(gpu);
+		DebugLog::Log("VP deband: idle, textures released (%llu so far)", static_cast<unsigned long long>(debanderIdle.Releases()));
+	}
+	if (detailPulseIdle.Note(detailPulseRuns || vpvSettings.detailPulseStabilise, detailPulse.HoldsTextures(), now))
+	{
+		detailPulse.Release(gpu);
+		DebugLog::Log("Detail pulse stabilise: idle, textures released (%llu so far)", static_cast<unsigned long long>(detailPulseIdle.Releases()));
+	}
+	if (textureRestoreIdle.Note(textureRestoreRuns || vpvSettings.textureRestore, textureRestore.HoldsTextures(), now))
+	{
+		textureRestore.Release(gpu);
+		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
+	}
+}
+
+// ---- 2b1. Wave B: live Fast Objects / Sports Ball tracker connection ----
+// Once per picture at the top of PlanEntrance, BEFORE NoteTemporalDetailHost (so TD receives this frame's
+// published fast-object protection mask) and BEFORE the Original gate (so a switch to Original or off releases
+// VRAM, worker thread, demand, and fallbacks immediately). When fast_objects == off or Original pathway and
+// inactive, returns immediately with 0 COM calls, 0 allocations, 0 VRAM, 0 threads, and 0 GPU dispatches.
+void VpvHostAccess::ImplState::NoteFastObjectsHost(
+	const pl_frame& renderImage,
+	uint64_t sourceSequence,
+	double captureRateHz,
+	double nominalSourceRateHz,
+	const VideoState& /*state*/)
+{
+	const bool originalPath = pipelineSlots.OriginalPathway();
+	if (!fastObjectsHost.Active() && (originalPath || !vpvSettings.fastObjects))
+		return;
+
+	FastObjects::FastObjectHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = originalPath;
+	f.host = this;
+	f.seq = sourceSequence;
+	f.nextSeq = dejudderNextSourceSequence;
+	f.cropWidth = static_cast<int>(std::lround(std::fabs(renderImage.crop.x1 - renderImage.crop.x0)));
+	f.cropHeight = static_cast<int>(std::lround(std::fabs(renderImage.crop.y1 - renderImage.crop.y0)));
+	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
+	{
+		f.sourceWidth = renderImage.planes[0].texture->params.w;
+		f.sourceHeight = renderImage.planes[0].texture->params.h;
+	}
+	if (renderImage.repr.bits.color_depth >= 8 && renderImage.repr.bits.color_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.color_depth;
+	else if (renderImage.repr.bits.sample_depth >= 8 && renderImage.repr.bits.sample_depth <= 16)
+		f.sourceBits = renderImage.repr.bits.sample_depth;
+
+	LARGE_INTEGER qpcFreq{};
+	QueryPerformanceFrequency(&qpcFreq);
+	const double invFreq = qpcFreq.QuadPart > 0 ? (1.0 / static_cast<double>(qpcFreq.QuadPart)) : 0.0;
+	const int64_t qpcNow = currentCallbackQpc > 0 ? currentCallbackQpc : 0;
+	if (qpcNow > 0 && invFreq > 0.0)
+		f.timestampSec = static_cast<double>(qpcNow) * invFreq;
+
+	// Measured inter-frame duration (M4: never invent 1/60s; 0 -> FastObjectTracker abstains visibly).
+	double dtSec = 0.0;
+	if (std::isfinite(captureRateHz) && captureRateHz > 0.0)
+		dtSec = 1.0 / captureRateHz;
+	else if (std::isfinite(nominalSourceRateHz) && nominalSourceRateHz > 0.0)
+		dtSec = 1.0 / nominalSourceRateHz;
+	else if (qpcNow > 0 && fastObjectsPrevQpc > 0 && qpcNow > fastObjectsPrevQpc && invFreq > 0.0 &&
+		sourceSequence > fastObjectsPrevSeq && fastObjectsPrevSeq != 0u)
+	{
+		dtSec = static_cast<double>(qpcNow - fastObjectsPrevQpc) * invFreq /
+			static_cast<double>(sourceSequence - fastObjectsPrevSeq);
+	}
+	f.dtFromPrevSec = (std::isfinite(dtSec) && dtSec > 0.0) ? dtSec : 0.0;
+
+	if (sourceSequence != 0u && sourceSequence != fastObjectsPrevSeq)
+	{
+		fastObjectsPrevSeq = sourceSequence;
+		fastObjectsPrevQpc = qpcNow;
+	}
+
+	f.resyncGeneration = motionValidity.Epoch();
+	f.pairVectorsValid = (sourceSequence <= 1u) || motionValidity.PairValidAt(sourceSequence - 1u, sourceSequence);
+	f.repeatOfPrevious = drawCadenceRepeat;
+
+	ID3D11Device* const dev = (!originalPath && vpvSettings.fastObjects && d3d11) ? d3d11->device : nullptr;
+	ID3D11DeviceContext* ctx = nullptr;
+	if (dev)
+		dev->GetImmediateContext(&ctx);
+	f.device = dev;
+	f.context = ctx;
+	f.plLog = const_cast<void*>(static_cast<const void*>(log));
+	f.plGpu = (!originalPath && vpvSettings.fastObjects && d3d11) ? const_cast<void*>(static_cast<const void*>(d3d11->gpu)) : nullptr;
+	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
+
+	fastObjectsHost.OnFrame(f);
+
+	if (ctx)
+		ctx->Release();
+}
+
+// ---- 2b2. FP4: temporal detail's connection to the renderer (read path only; the picture pass is not connected) ----
+// Once per picture at the top of PlanEntrance, BEFORE the Original gate, so a switch to Original or off withdraws the demand. With
+// temporal_detail off (the default) or the Original pathway and nothing declared, TdHostConnection::OnFrame returns at its first statement.
+void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImage, uint64_t sourceSequence)
+{
+	TdV2::TdHostConnection::Frame f;
+	f.settings = &vpvSettings;
+	f.originalPathway = pipelineSlots.OriginalPathway();
+	f.host = this;
+	f.seq = sourceSequence;
+	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
+	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	f.cropOriginX = std::isfinite(renderImage.crop.x0) ? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;
+	f.cropOriginY = std::isfinite(renderImage.crop.y0) ? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;
+	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
+	{
+		f.sourceWidth = renderImage.planes[0].texture->params.w;
+		f.sourceHeight = renderImage.planes[0].texture->params.h;
+	}
+	if (f.originalPathway || vpvSettings.temporalDetail == "off")
+	{
+		tdHost.OnFrame(f);
+		ReleaseFallback("product.temporal_detail");
+		return;
+	}
+	// Wave B (T-A3 + T-A7): enforce LatencyMode priority (Competitive -> zero TD; Games -> optional backward-only)
+	// and forward effective lookahead depth (4 or 6) + live QueueWindowBoard.
+	TdV2::QueuePriorityInput qpi;
+	qpi.tdEnabled = true;
+	qpi.latencyMode = EffectiveLatencyMode();
+	qpi.tdGamesMode = vpvSettings.tdGamesMode;
+	qpi.queuedAheadFrames = queueAheadCapacity.load(std::memory_order_acquire);
+	const TdV2::QueuePriorityDecision qp = TdV2::EvaluateQueuePriority(qpi);
+	SyncFallback(qp.tdLatencyFallback);
+	if (!qp.tdProductsAllowed)
+	{
+		tdHost.Release();
+		return;
+	}
+	f.lookaheadFrames = qp.tdBackwardOnly ? 0 : EffectiveTdLookaheadFrames();
+	f.backwardOnly = qp.tdBackwardOnly;
+	if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+		f.windowBoard = demand->WindowBoardOf(this);
+	FastObjects::FastObjectTrackSet foTracks;
+	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
+		f.fastObjects = &foTracks;
+	tdHost.OnFrame(f);
+}
+
+void VpvHostAccess::ImplState::ResetLowLatencyState(bool releaseFallbacks)
+{
+	lowLatencyScheduler.Reset();
+	lastLowLatencyDecision = VpQueueTiming::LowLatency::ScheduleDecision{};
+	lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	lowLatencyDiscontinuityPending.store(false, std::memory_order_release);
+	llHasPtsToQpcOffset = false;
+	llPtsToQpcOffsetSec = 0.0;
+	{
+		std::lock_guard<std::mutex> guard(llPaceMutex);
+		llPaceAnchor = LowLatencyPaceAnchor{};
+	}
+	if (ownerRenderer)
+		if (RendererState* rs = VpvHostStore::FindRenderer(ownerRenderer))
+			rs->m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(lowLatencyStatusMutex);
+		lowLatencyStatus.clear();
+	}
+	if (releaseFallbacks)
+	{
+		ReleaseFallback(VpQueueTiming::LowLatency::kModeFallbackId);
+		ReleaseFallback(VpQueueTiming::LowLatency::kSlipFallbackId);
+	}
+}
+
+void VpvHostAccess::ImplState::SyncGrainSeparationConfig(const RendererSettingsExtension& settings)
+{
+	grainSeparationHost.OnSettingsApplied(
+		this,
+		settings,
+		settings.pipelineOriginalPathway,
+		queueAheadCapacity.load(std::memory_order_acquire),
+		EffectiveLowLatency(),
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+}
+
+void VpvHostAccess::ImplState::OfferGrainSeparationFrame(
+	const pl_frame& renderImage,
+	uint64_t sourceSequence,
+	double sourceRateHz,
+	bool discontinuity)
+{
+	if (pipelineSlots.OriginalPathway() || !grainSeparationHost.Active())
+		return;
+	bool confirmedCut = false;
+	(void)VpSkeleton::SceneRecordReader::CutOfForOwner(this, sourceSequence, confirmedCut);
+	// P3FieldSet::field is forward (t -> t+1), NOT backward (t -> t-1) with trust in .z > 0.0.
+	// Never pass forward flow as prevFlow (would warp in the opposite direction); pass nullptr
+	// cleanly until a true backward (t -> t-1) flow texture with trust is available.
+	grainSeparationHost.OfferFrame(
+		this,
+		renderImage,
+		sourceSequence,
+		sourceRateHz,
+		static_cast<double>(GetTickCount64()),
+		queueAheadCapacity.load(std::memory_order_acquire),
+		EffectiveLowLatency(),
+		discontinuity,
+		confirmedCut,
+		static_cast<int>(motionValidity.Epoch()),
+		MotionVectorsRun(),
+		false,
+		nullptr);
+}
+
+void VpvHostAccess::ImplState::SyncGrainSeparationStatusAndFallbacks()
+{
+	grainSeparationHost.SyncStatusAndFallbacks(
+		this,
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
+}
+
+void VpvHostAccess::ImplState::InvalidateOutputDepthCache()
+{
+	linkDepthQuery.Invalidate();
+}
+
+void VpvHostAccess::ImplState::ReleaseOutputDepthState()
+{
+	linkDepthQuery.Invalidate();
+	lastOutputDepthDecision = OutputDepthPolicy::OutputDepthDecision{};
+	resolvedOutputBitDepth.store(0, std::memory_order_release);
+	ReleaseFallback("output_depth_mismatch");
+	ReleaseFallback("output_depth_query");
+	{
+		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
+		outputDepthStatus.clear();
+	}
+}
+
+OutputDepthPolicy::OutputDepthDecision VpvHostAccess::ImplState::ResolveAndApplyOutputDepth(
+	pl_frame& primaryTarget, pl_frame* secondaryTarget)
+{
+	if (pipelineSlots.OriginalPathway())
+		return OutputDepthPolicy::OutputDepthDecision{};
+	const OutputDepthPolicy::OutputDepthMode mode =
+		OutputDepthPolicy::ParseMode(vpvSettings.outputDepth);
+	const OutputDepthPolicy::LinkDepthResult linkResult =
+		linkDepthQuery.QueryForWindow(videoHwnd);
+	const bool isFloatSurface =
+		(primaryTarget.num_planes > 0 && primaryTarget.planes[0].texture &&
+		 primaryTarget.planes[0].texture->params.format &&
+		 primaryTarget.planes[0].texture->params.format->type == PL_FMT_FLOAT) ||
+		primaryTarget.repr.bits.sample_depth >= OutputDepthPolicy::kMinFloatSurfaceBits ||
+		// PRECISION-OK T-B1-OUTDEPTH: read-only DXGI swapchain format query for HDMI output-depth auto-match (scRGB 16F)
+		negotiatedSwapchainFormat == DXGI_FORMAT_R16G16B16A16_FLOAT;
+	const OutputDepthPolicy::OutputDepthDecision decision = OutputDepthPolicy::Resolve(
+		mode, linkResult, primaryTarget.repr.bits.sample_depth, isFloatSurface);
+	Vpv::RenderParameters::ApplyResolvedOutputDepth(
+		decision.effectiveColorDepth, primaryTarget.repr);
+	if (secondaryTarget)
+	{
+		Vpv::RenderParameters::ApplyResolvedOutputDepth(
+			decision.effectiveColorDepth, secondaryTarget->repr);
+	}
+	lastOutputDepthDecision = decision;
+	resolvedOutputBitDepth.store(decision.effectiveColorDepth, std::memory_order_release);
+	if (decision.hasMismatchNotice)
+		EngageFallback("output_depth_mismatch", decision.mismatchNotice);
+	else
+		ReleaseFallback("output_depth_mismatch");
+	if (decision.hasQueryNotice)
+		EngageFallback("output_depth_query", decision.queryNotice);
+	else
+		ReleaseFallback("output_depth_query");
+	{
+		std::lock_guard<std::mutex> guard(outputDepthStatusMutex);
+		outputDepthStatus = decision.statusLine;
+	}
+	return decision;
+}
+
+// ---- 2c. Presentation, render-ahead & repeat-reuse forwarding -----------
+
+double VpvHostAccess::ImplState::RenderAheadNow()
+{
+	return Vpv::PresentationHost::RenderAheadNow();
+}
+
+void VpvHostAccess::ImplState::RenderAheadBreak()
+{
+	Vpv::PresentationHost::RenderAheadBreak(renderAheadPresenter);
+}
+
+void VpvHostAccess::ImplState::ResetRenderAheadGate(const char* why)
+{
+	Vpv::PresentationHost::ResetRenderAheadGate(renderAheadPresenter, why);
+}
+
+double VpvHostAccess::ImplState::OpenLoopGridVsync(
+	double displayHz,
+	double now,
+	double qpcFrequency)
+{
+	return Vpv::PresentationHost::OpenLoopGridVsync(
+		displayHz,
+		now,
+		qpcFrequency,
+		&DwmCompositionTiming);
+}
+
+void VpvHostAccess::ImplState::ResolveRenderAheadTimers()
+{
+	Vpv::PresentationHost::ResolveRenderAheadTimers(
+		renderAheadPresenter,
+		renderAheadTimersReady,
+		renderTimingContext.p,
+		renderAheadExtraTimer,
+		renderAheadEstimateTimer,
+		dejudderExtras.dejudderExtraStats.ditherLastExternal);
+}
+
+int VpvHostAccess::ImplState::UpdateRenderAheadGate(
+	double now,
+	double sourcePeriod,
+	double displayPeriod,
+	bool late,
+	int maxExtras)
+{
+	return Vpv::PresentationHost::UpdateRenderAheadGate(
+		renderAheadPresenter,
+		now,
+		sourcePeriod,
+		displayPeriod,
+		late,
+		maxExtras,
+		vpvSettings.renderAheadUtilisation,
+		vpOwnedSwapchain != nullptr,
+		false,   // D11: the sigma-delta no longer searches for itself by choice (dither_vectors own was removed)
+		dejudderExtras.dejudderExtraStats.ditherMsOwn,
+		dejudderExtras.dejudderExtraStats.ditherMsExternal);
+}
+
+UINT VpvHostAccess::ImplState::DejudderExtrasBetween(UINT from, UINT to) const
+{
+	return Vpv::PresentationHost::DejudderExtrasBetween(dejudderExtras, from, to);
+}
+
+void VpvHostAccess::ImplState::AdjustSampleForDejudderExtras(
+	AlphaDxgiPresentationSample& sample,
+	IDXGISwapChain* native) const
+{
+	Vpv::PresentationHost::AdjustSampleForDejudderExtras(dejudderExtras, sample, native);
+}
+
+double VpvHostAccess::ImplState::RenderAheadChainRatio() const
+{
+	return Vpv::PresentationHost::RenderAheadChainRatio(
+		dejudderSourceHz,
+		renderLoadDisplayRefreshHz.load(std::memory_order_acquire));
+}
+
+uint64_t VpvHostAccess::ImplState::DisplayLutSignature() const
+{
+	return Vpv::PresentationHost::DisplayLutSignature(
+		calibrationHost.Reload().ObservedBytes(),
+		calibrationHost.Reload().ObservedWriteTime(),
+		displayLutParsed,
+		displayLut != nullptr);
+}
+
+OpenLoopDisplayRate::Choice VpvHostAccess::ImplState::SelectDejudderDisplayRate()
+{
+	Vpv::PresentationHost::DisplayRateHost h{
+		RenderAheadActive(),
+		vpvSettings.queueTimingFixes,
+		dejudderExtras.dejudderHeldNoDisplayRate,
+		videoHwnd,
+		swapchain,
+		presentationTelemetry,
+		renderLoadDisplayRefreshHz,
+		openLoopCandidatesTick,
+		openLoopCadenceTick,
+		openLoopDisplayConfigHz,
+		openLoopModeIntegerHz,
+		openLoopCadence,
+		openLoopGridRate,
+		openLoopGridRateLogged,
+		dejudderDisplayRateLogged,
+		&VpvLvrUtil::MonitorDisplayConfigHz,
+		&MonitorRefreshHz,
+		&DwmCompositionTiming,
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); }
+	};
+	return Vpv::PresentationHost::SelectDejudderDisplayRate(h);
+}
+
+void VpvHostAccess::ImplState::UpdateRenderAheadBudget(double captureRateHz)
+{
+	Vpv::PresentationHost::BudgetHost h{
+		vpvSettings.renderAhead,
+		vpvSettings.renderAheadQueueCredit,
+		renderAheadBudgetVeto,
+		renderAheadBudgetCredit,
+		renderLoadDisplayRefreshHz,
+		earlyUploadQueueTarget,
+		presentationTelemetry,
+		renderAheadPresenter,
+		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
+		[this](const char* id) { ReleaseFallback(id); }
+	};
+	Vpv::PresentationHost::UpdateRenderAheadBudget(h, captureRateHz);
+}
+
+void VpvHostAccess::ImplState::CheckRenderAheadChainDepthLocked()
+{
+	Vpv::PresentationHost::ChainDepthHost h{
+		vpvSettings.renderAhead,
+		RenderAheadActive(),
+		vpOwnedSwapchain != nullptr,
+		swapchainBlit,
+		swapchain != nullptr,
+		lowLatencyQueueActive.load(std::memory_order_acquire),
+		RenderAheadChainRatio(),
+		renderAheadChainWantedSince,
+		renderAheadPresenter,
+		[this]() {
+			return RecreateSwapchain(
+				swapchainBlit,
+				suppressLimitedNegotiation,
+				"render-ahead chain depth");
+		},
+		[this]() { EnsureAutoLimitedFallback("render-ahead chain depth"); }
+	};
+	Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(h);
+}
+
+VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
+	const pl_frame& image,
+	const pl_frame& target)
+{
+	Vpv::PresentationHost::RepeatReuseHost h{
+		interpolating || VpvImpl::VpPhaseDrawn(*this, image),
+		dejudderReason == DejudderPolicy::Reason::Active && dejudderExtrasAllowed,
+		rebaseFade < 1.0,
+		startupHoldBlack,
+		temporalRenderer.Active(),
+		smoothMotionEngine || temporalRenderer.Mixing(),
+		frameHooks,
+		dynamicDrive.MeasurementHookPointer(),
+		&dejudderExtras.dejudderCache,
+		d3d11 ? d3d11->gpu : nullptr,
+		outputEncodingRepair.Get(),
+		calibrationHost.Stage().Get(),
+		extendedRangeHooks,
+		adaptiveDownscale,
+		entrance.PostScalingFactorY(),
+		entrance.PostScalingFactorX(),
+		sourceRebase.Kernel(),
+		DisplayLutSignature(),
+		fallbacks.Heading(),
+		pipelineSlots,
+		&outputFinish.RepairLatch()
+	};
+	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
+}
+
+// ---- 2d. Motion estimation, de-judder & sigma-delta vector forwarding ---
+
+bool VpvHostAccess::ImplState::MotionVectorsRun() const
+{
+	return Vpv::MotionHost::MotionVectorsRun(pipelineSlots);
+}
+
+bool VpvHostAccess::ImplState::DitherVectorsSupported() const
+{
+	return Vpv::MotionHost::DitherVectorsSupported(pipelineSlots);
+}
+
+bool VpvHostAccess::ImplState::SameGeometry(
+	const DejudderRendered::Geometry& a,
+	const DejudderRendered::Geometry& b)
+{
+	return Vpv::MotionHost::SameGeometry(a, b);
+}
+
+float VpvHostAccess::ImplState::AdaptiveFallbackFramePeriod() const
+{
+	return Vpv::MotionHost::AdaptiveFallbackFramePeriod(customHookRefreshHz);
+}
+
+Dejudder::Settings VpvHostAccess::ImplState::RenderedWarpSettings(int outputHeight) const
+{
+	return Vpv::MotionHost::RenderedWarpSettings(*dejudder, outputHeight);
+}
+
+double VpvHostAccess::ImplState::SourceRateHz(const VideoState& state) const
+{
+	const double modeHz = state.displayMode ? state.displayMode->RefreshRateHz() : 0.0;
+	return Vpv::MotionHost::SourceRateHz(pulldownFilmHz, modeHz);
+}
+
+void VpvHostAccess::ImplState::RequestMotionInvalidate(MotionValidity::Cause cause)
+{
+	Vpv::MotionHost::RequestMotionInvalidate(motionValidity, frameAnalysis, cause);
+}
+
+void VpvHostAccess::ImplState::ApplyResyncLibplaceboFlush(uint64_t sourceSequence)
+{
+	Vpv::MotionHost::ApplyResyncLibplaceboFlush(
+		resync,
+		resyncDrive,
+		renderer,
+		vpvSettings.pipelineOriginalPathway,
+		resyncLibplaceboFlushes,
+		sourceSequence,
+		[this]() { temporalRenderer.Clear(); });
+}
+
+VectorDemand::Input VpvHostAccess::ImplState::VectorDemandInput(bool interlaced) const
+{
+	Vpv::MotionHost::VectorDemandHost h{
+		vpvSettings,
+		pipelineSlots,
+		EffectiveLowLatency(),
+		queueAheadCapacity.load(std::memory_order_acquire),
+		smoothMotionEngine,
+		temporalRenderer.Active(),
+		temporalRenderer.Mixing(),
+		sigmaDeltaRanLast,
+		DitherVectorsSupported(),
+		adaptiveGrainMapWanted,
+		EntranceOnce(),
+		vpv.motion.intent.intentInterpreter && vpv.motion.intent.intentInterpreter->Active(),
+		tdHost.WantsVectors(),
+		EffectiveLatencyMode()
+	};
+	return Vpv::MotionHost::BuildVectorDemandInput(h, interlaced);
+}
+
+void VpvHostAccess::ImplState::ApplyMotionInvalidate()
+{
+	Vpv::MotionHost::MotionInvalidateHost h{
+		pipelineSlots.OriginalPathway(),
+		resync,
+		vectorEngine,
+		dejudder,
+		dejudderAhead,
+		dejudderExtras,
+		dejudderEstimatedSequence,
+		dejudderEstimatedEpoch,
+		dejudderLiveFieldFrom,
+		motionEngineWarmPending,
+		adaptiveDownscale,
+		debander,
+		detailPulse,
+		textureRestore,
+		[this]() { vectorEstimate.EndSnapshotLease(pipelineSlots.OriginalPathway()); },
+		[this]() { ReleaseDejudder(); },
+		[this]() {
+			dejudderAheadPayload.reset();
+			dejudderAheadPayloadSequence = 0;
+			if (!pipelineSlots.OriginalPathway())
+				grainSeparationHost.ForgetHistory(this);
+		}
+	};
+	Vpv::MotionHost::ApplyMotionInvalidate(h);
+}
+
+void VpvHostAccess::ImplState::UpdateDejudderEstimate(
+	const std::shared_ptr<const ConvertedPayload>& next,
+	const std::shared_ptr<const ConvertedPayload>& current,
+	const VideoFrameFormatterOutputContract& contract,
+	int width,
+	int height,
+	size_t rowBytes,
+	int chromaHeight,
+	bool lossless422,
+	bool flipped,
+	uint64_t sourceSequence,
+	bool cadenceRepeat,
+	bool nativeRgb,
+	bool interlaced,
+	double sourceHz,
+	uint64_t nextSourceSequence)
+{
+	RunDejudderPolicy(DejudderEstimateCall{
+		next,
+		current,
+		contract,
+		width,
+		height,
+		rowBytes,
+		chromaHeight,
+		lossless422,
+		flipped,
+		sourceSequence,
+		cadenceRepeat,
+		nativeRgb,
+		interlaced,
+		sourceHz,
+		nextSourceSequence
+	});
+}
+
+void VpvHostAccess::ImplState::BuildSigmaDeltaVectorsWithoutExtras(
+	uint64_t sourceSequence,
+	uint64_t nextSourceSequence)
+{
+	Vpv::MotionHost::DitherVectorsHost h{
+		this,
+		log,
+		d3d11,
+		vpvSettings,
+		pipelineSlots,
+		customHooks,
+		vectorDemand,
+		vectorEngine,
+		motionValidity,
+		dejudderExtras,
+		dejudder,
+		dejudderEstimatedEpoch,
+		interpolating,
+		vpTimelineActive,
+		[this](uint64_t seq) { return DejudderLiveFieldFor(seq); },
+		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); }
+	};
+	Vpv::MotionHost::BuildSigmaDeltaVectorsWithoutExtras(h, sourceSequence, nextSourceSequence);
+}
+
+// ---- 2e. Renderer hooks, calibration LUT, NLS, shader status & entrance bindings ----
+
+void VpvHostAccess::ImplState::EnsureRebaseDispatch()
+{
+	Vpv::RendererHost::EnsureRebaseDispatch(rebaseDispatch, log, d3d11);
+}
+
+void VpvHostAccess::ImplState::TagSlotHooks(size_t start, PipelineSlots::Id slot)
+{
+	Vpv::RendererHost::TagSlotHooks(frameHooks, frameSlotHooks, start, slot);
+}
+
+void VpvHostAccess::ImplState::EngageFallback(const char* id, const std::string& reason)
+{
+	Vpv::RendererHost::EngageFallback(fallbacks, id, reason);
+}
+
+void VpvHostAccess::ImplState::ReleaseFallback(const char* id)
+{
+	Vpv::RendererHost::ReleaseFallback(fallbacks, id);
+}
+
+void VpvHostAccess::ImplState::SyncFallback(const FallbackCatalog::Decision& decision)
+{
+	Vpv::RendererHost::SyncFallback(fallbacks, decision);
+}
+
+void VpvHostAccess::ImplState::NoteDejudderPairUnpack(bool failed, const std::string& what)
+{
+	std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
+	SyncFallback(dejudderPairFailures.Note(failed, what));
+}
+
+CustomHookChain::Loader VpvHostAccess::ImplState::GlslHookLoader()
+{
+	return Vpv::RendererHost::BuildGlslHookLoader(d3d11, &ReadUserShader);
+}
+
+void VpvHostAccess::ImplState::MaybeReloadDisplayLut()
+{
+	Vpv::RendererHost::MaybeReloadDisplayLut(
+		calibrationHost,
+		displayLutPath,
+		activeSettings.calibrationLutEnabled,
+		[this]() {
+			displayLutCache.Clear();
+			LoadDisplayLut(activeSettings, true);
+		});
+}
+
+bool VpvHostAccess::ImplState::PresentCalibrationPattern()
+{
+	return Vpv::RendererHost::PresentCalibrationPattern(
+		calibrationHost,
+		d3d11,
+		vpOwnedSwapchain,
+		swapchain,
+		negotiatedSwapchainFormat,
+		outputResourcesRetired,
+		[this](
+			ID3D11Texture2D* b,
+			std::vector<uint32_t>& px,
+			D3D11_TEXTURE2D_DESC& d,
+			std::string& err) {
+			return ReadR10Texture(b, px, d, err);
+		},
+		fallbacks);
+}
+
+bool VpvHostAccess::ImplState::IsSigmaDeltaRule(const ConfiguredShaderRule& rule)
+{
+	return Vpv::RendererHost::IsSigmaDeltaRule(rule);
+}
+
+std::vector<ConfiguredShaderRule> VpvHostAccess::ImplState::TemporalDitherSelection(
+	const std::vector<ConfiguredShaderRule>& requested,
+	const std::string& mode)
+{
+	return Vpv::RendererHost::TemporalDitherSelection(requested, mode);
+}
+
+NlsMaskMapping::Mapping VpvHostAccess::ImplState::KnownNlsMapping() const
+{
+	return Vpv::RendererHost::KnownNlsMapping(
+		nlsRule,
+		bill.FixedNlsParameters(nlsRule),
+		nlsDecision.stretchRatio,
+		nlsDecision.verticalWarp);
+}
+
+void VpvHostAccess::ImplState::SetNlsSampling(const struct pl_hook* hook, bool catmull)
+{
+	Vpv::RendererHost::SetNlsSampling(hook, catmull);
+}
+
+void VpvHostAccess::ImplState::PublishCustomShaderStatus()
+{
+	Vpv::RendererHost::CustomShaderStatusHost h{
+		customHooks,
+		lowLatencyQueueActive.load(std::memory_order_acquire),
+		vpvSettings,
+		adaptiveDownscale,
+		adaptiveNoSsimLogged,
+		bitrateWeightScale,
+		adaptiveStage,
+		vpv.sourceAnalysis.sourceMonitor,
+		debandLogged,
+		debander,
+		debanderIdle,
+		detailPulseRuns,
+		detailPulseLogged,
+		detailPulseIdle,
+		textureRestoreRuns,
+		textureRestoreLogged,
+		textureRestoreIdle,
+		textureRestore.LastP11EnergyFallback(),
+		shaderStatusMutex,
+		activeCustomShaders,
+		pipelineSlots.OriginalPathway(),
+		&detailPulse.LastP11CropNote(),
+		&appliedTemporalDither
+	};
+	Vpv::RendererHost::PublishCustomShaderStatus(h);
+	// Hooks that did not load or were disabled at runtime (the chain republishes on every change): shown, never log-only.
+	SyncFallback(FallbackCatalog::CustomHooksNotLoaded(customHooks.LoadFailures()));
+}
+
+EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
+{
+	return EntranceSegment::Bindings{
+		&sourceRebase,
+		&debander,
+		&detailPulse,
+		&textureRestore,
+		&pipelineSlots,
+		&vpvSettings.pipelineEntranceOnce,
+		&rebaseFactor,
+		&rebaseFactorX,
+		&rebaseFromFactor,
+		&rebaseFromFactorX,
+		&debandThreshold,
+		&vpDebandParams,
+		&detailPulseParams,
+		&textureRestoreParams,
+		&detailPulseRuns,
+		&textureRestoreRuns,
+		&detailPulseInactive,
+		&textureRestoreInactive,
+		&detailPulseAheadSequence
+	};
+}
+
+// ---- 2f. Intent motion, SDR lift & motion-producer planning -------------
+
+void VpvHostAccess::ImplState::ConfigureIntentMotion()
+{
+	Vpv::IntentMotion::Configure(
+		vpv.motion.intent,
+		vpvSettings,
+		contentIntent.get());
+}
+
+double VpvHostAccess::ImplState::EaseBlackShare(double measured, bool haveMeasurement)
+{
+	return Vpv::IntentMotion::EaseBlackShare(
+		vpv.motion.intent,
+		vpvSettings.intentEaseSeconds,
+		measured,
+		haveMeasurement);
+}
+
+double VpvHostAccess::ImplState::LedDisplayGamma(enum pl_color_transfer transfer)
+{
+	return Vpv::LedSdrLift::DisplayGamma(transfer);
+}
+
+void VpvHostAccess::ImplState::PlanMotionProducer()
+{
+	VpMotion::VectorEngine::ProducerInputs pin;
+	pin.lowLatency = &lowLatencyQueueActive;
+	pin.queuedFutureFrames = &queuedFutureFrames;
+	pin.opticalFlow = vpvSettings.opticalFlow;
+	pin.motionAheadFrames = vpvSettings.motionAheadFrames;
+	pin.generalRateFixes = vpvSettings.generalRateFixes;
+	pin.sourceHz = dejudderSourceHz;
+	pin.gpu = d3d11 ? d3d11->gpu : nullptr;
+	pin.dejudderPresent = dejudder != nullptr;
+	pin.vectorDemand = vpvSettings.vectorDemand;   // MOA-9
+	pin.dejudderEstimating = dejudder &&
+		(dejudderReason == DejudderPolicy::Reason::Active ||
+		 dejudderReason == DejudderPolicy::Reason::NoNextFrame ||
+		 dejudderReason == DejudderPolicy::Reason::NextFrameDiffers);
+	pin.dejudderCanEngage = dejudder &&
+		DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring);
+	vectorEngine.PlanProducer(pin);
+}
+
+
+namespace VpvLvrHelpers
+{
+	bool PresentDejudderExtrasImpl(
+		VpvHostAccess::ImplState& i,
+		const Vpv::Dejudder::ExtrasFrame& f)
+	{
+		struct Calls final : Vpv::Dejudder::ExtrasHostCalls
+		{
+			VpvHostAccess::ImplState& i;
+			explicit Calls(VpvHostAccess::ImplState& impl) : i(impl) {}
+			void DejudderHold(const char* why) override { i.DejudderHold(why); }
+			void UpdateRenderAheadBudget(double captureRateHz) override
+			{
+				i.UpdateRenderAheadBudget(captureRateHz);
+			}
+			bool RenderAheadActive() const override { return i.RenderAheadActive(); }
+			::Dejudder::Settings RenderedWarpSettings(int outputHeight) const override
+			{
+				return i.RenderedWarpSettings(outputHeight);
+			}
+			OpenLoopDisplayRate::Choice SelectDejudderDisplayRate() override
+			{
+				return i.SelectDejudderDisplayRate();
+			}
+			void ResolveRenderAheadTimers() override { i.ResolveRenderAheadTimers(); }
+			void ResetRenderAheadGate(const char* why) override { i.ResetRenderAheadGate(why); }
+			double OpenLoopGridVsync(
+				double displayHz,
+				double now,
+				double qpcFrequency) const override
+			{
+				return VpvHostAccess::ImplState::OpenLoopGridVsync(displayHz, now, qpcFrequency);
+			}
+			int UpdateRenderAheadGate(
+				double now,
+				double sourcePeriod,
+				double displayPeriod,
+				bool late,
+				int maxExtras) override
+			{
+				return i.UpdateRenderAheadGate(now, sourcePeriod, displayPeriod, late, maxExtras);
+			}
+			bool EntranceOnce() const override { return i.EntranceOnce(); }
+			bool EntranceOnceExtra(
+				const pl_frame& image,
+				uint64_t sourceSequence,
+				uint64_t nextSourceSequence,
+				bool interpolating,
+				const ::Dejudder::Planes& a,
+				::Dejudder::Planes& processedA,
+				::Dejudder::Planes& processedB,
+				const pl_frame*& processedFrame) override
+			{
+				return VpvImpl::EntranceOnceExtra(
+					i,
+					image,
+					sourceSequence,
+					nextSourceSequence,
+					interpolating,
+					a,
+					processedA,
+					processedB,
+					processedFrame);
+			}
+			void DrainEntranceBeforeRender() override { VpvImpl::DrainEntranceBeforeRender(i); }
+			bool DitherVectorsSupported() const override { return i.DitherVectorsSupported(); }
+			bool RenderCrossfadeMix(
+				const pl_frame& from,
+				const pl_frame& to,
+				pl_frame& target,
+				const pl_render_params& params,
+				const pl_color_space* historyColor,
+				double factor) override
+			{
+				return VpvImpl::RenderCrossfadeMix(
+					i,
+					from,
+					to,
+					target,
+					params,
+					historyColor,
+					factor);
+			}
+			bool EstimateAhead(
+				uint64_t sourceSequence,
+				uint64_t nextSourceSequence,
+				bool renderedPath,
+				Vpv::Dejudder::FrameGpuTimingScope* timing) override
+			{
+				return VpvImpl::EstimateAhead(
+					i,
+					sourceSequence,
+					nextSourceSequence,
+					renderedPath,
+					timing);
+			}
+			void SyncFallback(const FallbackCatalog::Decision& entry) override
+			{
+				i.SyncFallback(entry);
+			}
+			VpMotion::P3FieldSet LiveFieldSet() const override { return i.vectorEstimate.Live(); }
+			void RefreshSnapshotFields(
+				pl_tex& warpField,
+				pl_tex& warpTrust,
+				pl_tex& warpSub,
+				pl_tex& warpCamera,
+				pl_tex& warpMask,
+				pl_tex& warpVectorOk) const override
+			{
+				const auto snapSet = i.vectorEstimate.Snapshot();
+				warpField = snapSet.Field();
+				warpTrust = i.vectorEstimate.LookAheadTrust();
+				warpSub = snapSet.SubField();
+				if (warpCamera)
+					warpCamera = snapSet.Camera();
+				if (warpMask)
+					warpMask = snapSet.PixelMask();
+				if (warpVectorOk)
+					warpVectorOk = snapSet.VectorOk();
+			}
+			pl_tex Occlusion(int slot) const override { return i.vectorEstimate.Occlusion(slot); }
+		} calls(i);
+
+		Vpv::Dejudder::ExtrasHost host{
+			&i,
+			i.log,
+			i.d3d11,
+			i.renderer,
+			i.swapchain,
+			i.vpOwnedSwapchain.p,
+			i.vpvSettings,
+			i.actualOutput.presentationModel == LibplaceboOutput::PresentationModel::FLIP,
+			i.textures,
+			i.presentationTelemetry,
+			i.gpuFrameTimer,
+			i.passTimerHook,
+			i.renderTimingContext.p,
+			i.outputEncodingRepair,
+			i.occlusionMaskHook,
+			i.grainToleranceParamSet,
+			i.dejudderMaskParamSet,
+			i.temporalRenderer.Active(),
+			i.outputMerger.get(),
+			i.entrance,
+			i.entranceOnceAheadNow,
+			i.startupHoldBlack,
+			i.rebaseFade,
+			i.resync,
+			i.resyncDrive,
+			i.frameInterpolator,
+			i.renderAheadExtraTimer,
+			i.renderAheadEstimateTimer,
+			i.renderAheadTimersReady,
+			i.dejudderPolicy,
+			i.renderAheadPresenter,
+			i.motionValidity,
+			i.dejudder,
+			i.dejudderEstimatedSequence,
+			i.dejudderEstimatedEpoch,
+			i.dejudderLayout.valid,
+			i.dejudderLayout.rgb,
+			i.dejudderNextTextures,
+			i.dejudderAhead,
+			i.renderAheadBudgetCredit,
+			&calls,
+			&i.outputFinish.RepairLatch()
+		};
+		return Vpv::Dejudder::PresentExtras(host, i.dejudderExtras, f);
+	}
+}

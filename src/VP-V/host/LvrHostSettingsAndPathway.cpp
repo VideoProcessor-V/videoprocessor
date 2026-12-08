@@ -1,0 +1,1201 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// =========================================================================
+// LvrHostSettingsAndPathway.cpp — Settings, Profile Rules & GPU Init Hooks
+// =========================================================================
+// Purpose:
+//   Hosts VpvLvrHelpers::ApplyVpvSettingsToImpl / ConsumePendingVpvSettingsLocked,
+//   S6 settings/sidecar load & rule tracking (OnProfileRuleApplied, OnSettingsLoaded),
+//   GPU device creation & notification hooks (PrepareGpuDevice, OnGpuCreated,
+//   OnRefreshSwitchDone, OnSubtitleWorkerWindow, TakeDisplayLut, OnShaderSelection),
+//   and Vpv::Renderer settings/build/display hooks (IngressGate, unattached lock,
+//   BeginThreadRuleContext, BeforeBuild/AfterBuild, BeforeDisplayChange,
+//   OnVideoStateCheckRebuild, OnQueueFramePolicyUpdated, OnFrameQueueMaxSizeUpdated,
+//   OnApplyApplicationState).
+//
+// Thread-Affinity Contract:
+//   - UI / Config / VideoState thread (settings load, rule context, apply state)
+//     and Render thread (PrepareGpuDevice, OnGpuCreated, ApplyVpvSettingsToImpl).
+//
+// TU Membership:
+//   - Compiled STRICTLY into renderer DLLs (VPRenderer.dll / VPRendererBeta.dll)
+//     via src/VP-V/build/VpvRendererCommon.items.props.
+//   - NEVER compiled into VideoProcessor-Lib.lib.
+// =========================================================================
+#include <pch.h>
+
+#include <VP-V/host/LvrHostInternal.h>
+
+namespace
+{
+	using VpvHostInternal::AlphaSourceFormatKey;
+	using VpvHostInternal::ClearSceneSeamDemand;
+	using VpvHostInternal::IsNativeRgbUpload;
+	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
+	using VpvHostInternal::OriginalPathwayOf;
+	using VpvHostInternal::PerformanceCounterNow;
+	using VpvHostInternal::ReadUserShader;
+	using VpvHostInternal::ResolveVerticalPictureAlignment;
+	using VpvHostInternal::SaveTestShaderCacheOverride;
+	using VpvHostInternal::SteadyClock;
+}
+
+namespace VpvLvrHelpers
+{
+	// Original restores Bill's projected deband exactly (the snapshot), never the VP-V-graded grain.
+	void ApplyVpvSettingsToImpl(
+		VpvHostAccess::ImplState& s,
+		const RendererSettingsExtension& nextVpv)
+	{
+		RendererSettingsExtension effectiveVpv = nextVpv;
+		if (s.unattachedOriginalLock.load(std::memory_order_acquire))
+		{
+			effectiveVpv = RendererSettingsExtension{};
+			effectiveVpv.pipelineOriginalPathway = true;
+		}
+		if (effectiveVpv.renderAhead && !s.vpvSettings.renderAhead)
+			s.renderAheadEpoch.Invalidate();
+		if (effectiveVpv.outputDepth != s.vpvSettings.outputDepth)
+			s.InvalidateOutputDepthCache();
+		const bool tdActiveForEpoch = !effectiveVpv.pipelineOriginalPathway &&
+			effectiveVpv.temporalDetail != "off" &&
+			effectiveVpv.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
+			!(effectiveVpv.latencyMode == VpSkeleton::Admission::LatencyMode::Games && !effectiveVpv.tdGamesMode);
+		const int tdAheadForEpoch = (!tdActiveForEpoch || VpQueueTiming::IsLowLatencyMode(effectiveVpv.latencyMode))
+			? DelayBudget::kDesignDepth
+			: TdV2::ClampLookaheadFrames(effectiveVpv.tdLookaheadFrames);
+		const RenderAhead::TdEpochState td = RenderAhead::TdEpochStateFor(
+			tdActiveForEpoch ? effectiveVpv.temporalDetail : std::string("off"),
+			tdAheadForEpoch);
+		if (s.renderAheadPresenter.SetTemporalDetail(td))
+		{
+			const std::string text = RenderAhead::TdEpochDecisionText(td);
+			DiagnosticHistory::Global().RecordDecision("ra-epoch", text.c_str(), static_cast<int64_t>(td.Key()));
+		}
+		s.vpvSettings = effectiveVpv;
+		++s.activeSettingsGeneration;
+		s.UpdatePipelineSlots(s.vpvSettings);
+		s.RefreshDebandYield(s.pipelineSlots.OriginalPathway());
+		if (!s.pipelineSlots.OriginalPathway())
+		{
+			Vpv::RenderParameters::ApplySaturation(
+				s.vpvSettings.saturation,
+				s.colorAdjustment,
+				s.renderParams);
+			if (s.renderParams.deband_params)
+			{
+				if (s.renderParams.deband_params != &s.debandParams)
+					s.debandParams = *s.renderParams.deband_params;
+				if (s.vpvSettings.debandGrain)
+				{
+					if (s.hasBillDebandGrain)
+						s.debandParams.grain = s.billDebandGrain;
+				}
+				else
+				{
+					s.debandParams.grain = 0.0f;
+				}
+				s.renderParams.deband_params = &s.debandParams;
+			}
+			s.ApplyYieldedDebandGrainPolicy();
+		}
+		s.vpv.calibration.calibrationStatusAvailable = false;
+		s.edgeBlanking = s.vpvSettings.edgeBlanking;
+		s.edgeBlankingLogged = false;
+		s.CaptureApplySettings();
+		if (s.vpvSettings.pipelineOriginalPathway)
+			s.ResetEntrancePlan();
+		{
+			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
+			s.publishedVpvSettings = s.vpvSettings;
+			s.publishedVpvAvailable = true;
+		}
+	}
+
+	void ConsumePendingVpvSettingsLocked(VpvHostAccess::ImplState& s)
+	{
+		RendererSettingsExtension pending;
+		bool havePending = false;
+		{
+			std::lock_guard<std::mutex> lock(s.pendingVpvMutex);
+			if (s.hasPendingVpvSettings)
+			{
+				pending = s.pendingVpvSettings;
+				s.hasPendingVpvSettings = false;
+				havePending = true;
+			}
+		}
+		if (havePending)
+			ApplyVpvSettingsToImpl(s, pending);
+	}
+
+}
+
+// =========================================================================
+// 4. S6: Settings Load & Display-Rule Tracking
+// =========================================================================
+
+void VpvHostAccess::OnProfileRuleApplied(
+	const ConfigFile& config,
+	const std::string& section,
+	const std::string& ruleName)
+{
+	auto& staging = VpvHostStore::ThreadSettings();
+	if (!staging.matchedRules.empty() && staging.matchedRules.back().config != &config)
+		staging.matchedRules.clear();
+	VpvHostStore::MatchedRule entry;
+	entry.config = &config;
+	entry.section = section;
+	entry.name = ruleName;
+	entry.contentGated = VpvLvrHelpers::RuleIsContentGated(config, section);
+	staging.matchedRules.push_back(std::move(entry));
+}
+
+void VpvHostAccess::OnSettingsLoaded(
+	const ConfigFile& config,
+	bool& presentEveryVsync,
+	std::string& chromaUpscaler,
+	std::string& dithering)
+{
+	auto& staging = VpvHostStore::ThreadSettings();
+
+	staging.preOverridePresentEveryVsync = presentEveryVsync;
+	staging.preOverrideChromaUpscaler = chromaUpscaler;
+	staging.preOverrideDithering = dithering;
+	staging.hasPreOverrideBillSettings = true;
+
+	const bool forceUnattachedOriginal =
+		staging.unattachedOriginalLock ||
+		VpvHostStore::IsUnattachedBuildConfig(&config) ||
+		(!staging.allowSettingsLoadInTest && !Vpv::IsAttached());
+	if (forceUnattachedOriginal)
+	{
+		staging.matchedRules.clear();
+		RendererSettingsExtension ext{};
+		ext.pipelineOriginalPathway = true;
+		staging.lastLoaded = ext;
+		staging.customShaderParams.reset();
+		staging.hasLastLoaded = true;
+		return;
+	}
+
+	// Clear stale process-wide invalid/retired choice notices on each settings load so fixed
+	// values release their fallback notices instead of persisting for the lifetime of the process.
+	InvalidChoice::ResetSession();
+	RetiredChoice::ResetSession();
+
+	ConfigFile vpvConfig;
+	bool usedLegacyFallback = false;
+	std::string sidecarErr;
+	const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(
+		config, vpvConfig, &usedLegacyFallback, &sidecarErr);
+
+	RendererSettingsExtension ext{};
+	if (sidecarOk)
+	{
+		RendererSettingsHooks::ReadBase(vpvConfig, ext);
+	}
+	else
+	{
+		const std::string detail = sidecarErr.empty()
+			? std::string("vpv.cfg: failed to load sidecar configuration")
+			: sidecarErr;
+		ext.pipelineOriginalPathway = true;
+		ext.pipelineSettingsProblems += detail + "; ";
+		// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed onto Original pathway
+		DebugLog::Log(
+			"vpv.cfg: OnSettingsLoaded rejected sidecar config; failing closed onto Original pathway: %s",
+			detail.c_str());
+	}
+
+	// OD-2 2026-12-05: which Bill keys are EXPLICIT in the host VideoProcessor.cfg (base or a matched rule
+	// section). Scan the raw file at config.GetLoadedPath() so keys synthesized in memory by Bill's
+	// QualityProfileMigration::Apply (such as [vprenderer.scaling.default] dithering: blue_noise) are
+	// never mistaken for an explicit user choice.
+	bool billChromaExplicit = false;
+	bool billDitheringExplicit = false;
+	{
+		std::set<std::string> candidateSections;
+		candidateSections.insert("vprenderer");
+		candidateSections.insert("vpvr.display");
+		candidateSections.insert("display");
+		candidateSections.insert("libplacebo");
+		for (const auto& rule : staging.matchedRules)
+		{
+			if (rule.config != &config)
+				continue;
+			const std::string normSec = ConfigFile::NormalizeName(rule.section);
+			if (!normSec.empty())
+			{
+				candidateSections.insert(normSec);
+				if (normSec.compare(0, 19, "vprenderer.scaling.") == 0)
+					candidateSections.insert("vprenderer." + normSec.substr(19));
+			}
+		}
+		const std::string hostPath = config.GetLoadedPath();
+		std::ifstream rawFile;
+		if (!hostPath.empty())
+			rawFile.open(hostPath);
+		if (rawFile.is_open())
+		{
+			auto stripComment = [](const std::string& value) -> std::string {
+				for (size_t i = 0; i < value.size(); ++i)
+				{
+					const char c = value[i];
+					if ((c == '#' || c == ';') &&
+						(i == 0 || std::isspace(static_cast<unsigned char>(value[i - 1]))))
+					{
+						return value.substr(0, i);
+					}
+				}
+				return value;
+			};
+			std::string line;
+			std::string currentSection;
+			bool firstLine = true;
+			while (std::getline(rawFile, line))
+			{
+				if (firstLine)
+				{
+					firstLine = false;
+					if (line.size() >= 3 &&
+						static_cast<unsigned char>(line[0]) == 0xEF &&
+						static_cast<unsigned char>(line[1]) == 0xBB &&
+						static_cast<unsigned char>(line[2]) == 0xBF)
+					{
+						line.erase(0, 3);
+					}
+				}
+				const std::string trimmed = ConfigFile::Trim(stripComment(line));
+				if (trimmed.empty())
+					continue;
+				if (trimmed.front() == '[' && trimmed.back() == ']' && trimmed.size() > 2)
+				{
+					currentSection = ConfigFile::NormalizeName(trimmed.substr(1, trimmed.size() - 2));
+					continue;
+				}
+				if (currentSection.empty() || candidateSections.find(currentSection) == candidateSections.end())
+					continue;
+				const size_t sep = trimmed.find_first_of(":=");
+				if (sep == std::string::npos)
+					continue;
+				const std::string val = ConfigFile::Trim(trimmed.substr(sep + 1));
+				if (val.empty())
+					continue;
+				const std::string key = ConfigFile::NormalizeName(trimmed.substr(0, sep));
+				if (key == "chroma_upscaler")
+					billChromaExplicit = true;
+				else if (key == "dithering")
+					billDitheringExplicit = true;
+			}
+		}
+		else
+		{
+			if (!hostPath.empty())
+			{
+				DebugLog::Log(
+					"vpv.cfg: unable to open host config '%s' to check explicit Bill overrides; falling back to in-memory config",
+					hostPath.c_str());
+			}
+			std::string raw;
+			if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", raw))
+				billChromaExplicit = true;
+			if (RendererConfigView(config).TryGetDisplayString("dithering", raw))
+				billDitheringExplicit = true;
+			for (const auto& rule : staging.matchedRules)
+			{
+				if (rule.config != &config)
+					continue;
+				if (config.TryGetString(rule.section, "chroma_upscaler", raw))
+					billChromaExplicit = true;
+				if (config.TryGetString(rule.section, "dithering", raw))
+					billDitheringExplicit = true;
+			}
+		}
+	}
+
+	auto acceptVpvChroma = [](const std::string& raw, std::string& dst) -> bool {
+		const std::string norm = ConfigFile::NormalizeName(raw);
+		if (norm == "auto" || norm == "upscaler" || norm == "bilinear" ||
+			norm == "bicubic" || norm == "catmull_rom" || norm == "lanczos" ||
+			norm == "ewa_lanczos" || norm == "ewa_lanczossharp")
+		{
+			dst = norm;
+			return true;
+		}
+		return false;
+	};
+	auto acceptVpvDithering = [](const std::string& raw, std::string& dst) -> bool {
+		const std::string norm = ConfigFile::NormalizeName(raw);
+		if (norm == "auto" || norm == "on" || norm == "true")
+		{
+			dst = "blue_noise";
+			return true;
+		}
+		if (norm == "off" || norm == "false" || norm == "none")
+		{
+			dst = "off";
+			return true;
+		}
+		if (norm == "blue_noise" ||
+			norm == "ordered_lut" ||
+			norm == "ordered_fixed" ||
+			norm == "white_noise" ||
+			norm == "error_diffusion_simple" ||
+			norm == "error_diffusion_false_fs" ||
+			norm == "error_diffusion_sierra_lite" ||
+			norm == "error_diffusion_floyd_steinberg" ||
+			norm == "error_diffusion_atkinson" ||
+			norm == "error_diffusion_jarvis_judice_ninke" ||
+			norm == "error_diffusion_stucki" ||
+			norm == "error_diffusion_burkes" ||
+			norm == "error_diffusion_sierra2" ||
+			norm == "error_diffusion_sierra3")
+		{
+			dst = norm;
+			return true;
+		}
+		return false;
+	};
+
+	// B2 single-authority: when sibling vpv.cfg exists (!usedLegacyFallback), NEVER seed
+	// vpvChroma or vpvDithering from VideoProcessor.cfg base or profile rules. Start at
+	// VP-V defaults ("auto" / "blue_noise") and apply ONLY vpv.cfg base + matched rules.
+	// Legacy fallback (usedLegacyFallback == true, no vpv.cfg on disk) retains reading
+	// VideoProcessor.cfg; Original pathway keeps Bill's untouched chromaUpscaler & dithering.
+	std::string vpvChroma = "auto";
+	std::string vpvDithering = usedLegacyFallback ? dithering : std::string("blue_noise");
+	if (usedLegacyFallback)
+	{
+		std::string rawBillChroma;
+		if (RendererConfigView(config).TryGetDisplayString("chroma_upscaler", rawBillChroma))
+		{
+			const std::string norm = ConfigFile::NormalizeName(rawBillChroma);
+			if (OriginalPathway::IsBillChromaFilter(norm))
+				vpvChroma = norm;
+		}
+		for (const auto& rule : staging.matchedRules)
+		{
+			if (rule.config != &config)
+				continue;
+			std::string ruleBillChroma;
+			if (config.TryGetString(rule.section, "chroma_upscaler", ruleBillChroma))
+			{
+				const std::string norm = ConfigFile::NormalizeName(ruleBillChroma);
+				if (OriginalPathway::IsBillChromaFilter(norm))
+					vpvChroma = norm;
+			}
+		}
+	}
+
+	bool hasVpvDithering = false;
+	if (sidecarOk)
+	{
+		std::string rawChroma;
+		if (RendererConfigView(vpvConfig).TryGetDisplayString("chroma_upscaler", rawChroma))
+			acceptVpvChroma(rawChroma, vpvChroma);
+		std::string rawDither;
+		if (RendererConfigView(vpvConfig).TryGetDisplayString("dithering", rawDither))
+		{
+			if (acceptVpvDithering(rawDither, vpvDithering))
+				hasVpvDithering = true;
+			else if (!usedLegacyFallback)
+				DebugLog::Log("vpv.cfg: invalid dithering value '%s'; retaining base setting",
+					rawDither.c_str());
+		}
+	}
+
+	DisplayRuleExpression::ValueLookup baseRuleLookup = staging.activeRuleLookup;
+	if (!baseRuleLookup)
+		baseRuleLookup = VpvHostStore::LatestRuleLookup();
+	const Vpv::ProfileRules::RuleVariables activeRuleVars = Vpv::ProfileRules::ActiveRuleVariables();
+	const DisplayRuleExpression::ValueLookup effectiveRuleLookup =
+		Vpv::ProfileRules::WrapLookup(baseRuleLookup, activeRuleVars);
+
+	auto applySidecarSection = [&](const std::string& section, const std::string& name, bool contentGated) {
+		std::string rawChroma;
+		if (vpvConfig.TryGetString(section, "chroma_upscaler", rawChroma))
+			acceptVpvChroma(rawChroma, vpvChroma);
+		std::string rawDither;
+		if (vpvConfig.TryGetString(section, "dithering", rawDither))
+		{
+			if (acceptVpvDithering(rawDither, vpvDithering))
+				hasVpvDithering = true;
+			else if (!usedLegacyFallback)
+				DebugLog::Log("vpv.cfg [%s]: invalid dithering value '%s'; retaining base setting",
+					section.c_str(), rawDither.c_str());
+		}
+		RendererSettingsHooks::ReadProfile(
+			vpvConfig,
+			section,
+			name,
+			contentGated,
+			ext);
+	};
+
+	std::set<std::string> appliedSidecarSections;
+	for (const auto& rule : staging.matchedRules)
+	{
+		if (rule.config != &config)
+			continue;
+		if (sidecarOk)
+		{
+			const std::string normSection = ConfigFile::NormalizeName(rule.section);
+			if (!usedLegacyFallback && !ext.pipelineOriginalPathway)
+			{
+				std::string sidecarWhen;
+				if (vpvConfig.TryGetString(rule.section, "when", sidecarWhen))
+				{
+					const std::string trimmedWhen = ConfigFile::Trim(sidecarWhen);
+					if (!trimmedWhen.empty())
+					{
+						int spec = 0;
+						std::string whenErr;
+						if (!Vpv::RuleExpression::Matches(trimmedWhen, effectiveRuleLookup, spec, whenErr))
+							continue;
+					}
+				}
+			}
+			applySidecarSection(rule.section, rule.name, rule.contentGated);
+			appliedSidecarSections.insert(normSection);
+		}
+	}
+	if (sidecarOk && !usedLegacyFallback && !ext.pipelineOriginalPathway)
+	{
+		std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+		std::string sidecarRuleErr;
+		if (Vpv::ProfileRules::SelectSidecarRendererSections(
+				vpvConfig, effectiveRuleLookup, sidecarMatched, &sidecarRuleErr))
+		{
+			for (const auto& m : sidecarMatched)
+			{
+				if (appliedSidecarSections.count(m.section) != 0)
+					continue;
+				applySidecarSection(m.section, m.name, m.contentGated);
+				appliedSidecarSections.insert(m.section);
+			}
+		}
+		else if (!sidecarRuleErr.empty())
+		{
+			DebugLog::Log("vpv.cfg: sidecar profile rule evaluation failed: %s", sidecarRuleErr.c_str());
+		}
+	}
+	staging.matchedRules.clear();
+
+	RendererExtension::SettingsLoadContext ctx;
+	ctx.settings = &ext;
+	if (sidecarOk)
+	{
+		ctx.phase = RendererExtension::SettingsPhase::ReadGlobal;
+		ctx.config = &vpvConfig;
+		RendererExtension::SettingsLoad(ctx);
+	}
+
+	// Pass Bill's untouched chromaUpscaler on Original pathway so OriginalPathway::ChromaOverride
+	// preserves any explicit Bill filter in VideoProcessor.cfg rather than clobbering it with
+	// a VP-V value from vpv.cfg.
+	std::string billChromaForOriginal = chromaUpscaler;
+	RendererExtension::SettingsOverrides overrides;
+	ctx.phase = RendererExtension::SettingsPhase::PostLoad;
+	ctx.flag = presentEveryVsync;
+	ctx.other = ext.pipelineOriginalPathway ? &billChromaForOriginal : &vpvChroma;
+	ctx.result = &overrides;
+	RendererExtension::SettingsLoad(ctx);
+
+	if (overrides.hasPresentEveryVsync)
+		presentEveryVsync = overrides.presentEveryVsync;
+	if (ext.pipelineOriginalPathway)
+	{
+		if (overrides.chromaUpscaler)
+			chromaUpscaler = overrides.chromaUpscaler;
+	}
+	else
+	{
+		chromaUpscaler = overrides.chromaUpscaler
+			? std::string(overrides.chromaUpscaler)
+			: vpvChroma;
+		const bool outputDitherOff = CalibrationLutHost::ContainsSlotToken(ext.pipelineSlotsOff, "output.dither");
+		if (!outputDitherOff)
+		{
+			if (!usedLegacyFallback)
+				dithering = vpvDithering;
+			else if (hasVpvDithering)
+				dithering = vpvDithering;
+		}
+
+		// OD-2: the winner is unchanged; an explicit Bill value that VP-V replaced is made visible.
+		auto replaced = [&](bool explicitInBill, const std::string& billValue, const std::string& finalValue) {
+			if (!explicitInBill ||
+				ConfigFile::NormalizeName(billValue) == ConfigFile::NormalizeName(finalValue))
+				return;
+			if (!ext.billChoicesReplaced.empty())
+				ext.billChoicesReplaced += "; ";
+			ext.billChoicesReplaced += FallbackCatalog::BillChoiceReplacedText(billValue, finalValue);
+		};
+		replaced(billChromaExplicit, staging.preOverrideChromaUpscaler, chromaUpscaler);
+		replaced(billDitheringExplicit, staging.preOverrideDithering, dithering);
+	}
+
+	auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
+	if (sidecarOk && !usedLegacyFallback)
+		Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(config, vpvConfig, *customParams);
+	else
+		Vpv::TargetShaderPolicy::CollectCustomShaderParameters(config, *customParams);
+	staging.customShaderParams = std::move(customParams);
+
+	staging.lastLoaded = ext;
+	staging.hasLastLoaded = true;
+}
+
+// =========================================================================
+// 5. S7: GPU & Queue Lifecycle
+// =========================================================================
+
+VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& deviceParams)
+{
+	ImplState& s = VpvHostStore::ImplOf(h);
+	auto& staging = VpvHostStore::ThreadSettings();
+	const RendererState* ownerRs = s.ownerRenderer ? VpvHostStore::FindRenderer(s.ownerRenderer) : nullptr;
+	const bool locked = s.unattachedOriginalLock.load(std::memory_order_acquire) ||
+		staging.unattachedOriginalLock ||
+		(ownerRs && ownerRs->m_unattachedOriginalLock.load(std::memory_order_acquire)) ||
+		!Vpv::IsAttached();
+	s.unattachedOriginalLock.store(locked, std::memory_order_release);
+	if (locked)
+	{
+		staging.hasLastLoaded = false;
+		staging.customShaderParams.reset();
+		if (staging.hasPreOverrideBillSettings)
+		{
+			// Mixed-process safety: if the DLL became attached after this unattached renderer
+			// was constructed, restore Bill's exact pre-override settings on m_renderThread.
+			s.activeSettings.presentEveryVsync = staging.preOverridePresentEveryVsync;
+			s.activeSettings.chromaUpscaler = staging.preOverrideChromaUpscaler;
+			s.activeSettings.dithering = staging.preOverrideDithering;
+			s.lockedBillChromaUpscaler = staging.preOverrideChromaUpscaler;
+			s.hasLockedBillChromaUpscaler = true;
+			s.bill.PublishSettingsState();
+		}
+		std::atomic_store(&s.customShaderParams,
+			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
+		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+	}
+	else if (staging.hasLastLoaded)
+	{
+		s.hasLockedBillChromaUpscaler = false;
+		std::atomic_store(&s.customShaderParams, staging.customShaderParams);
+		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, staging.lastLoaded);
+		staging.hasLastLoaded = false;
+		staging.customShaderParams.reset();
+	}
+	else
+	{
+		s.hasLockedBillChromaUpscaler = false;
+		std::atomic_store(&s.customShaderParams,
+			std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>());
+		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, RendererSettingsExtension{});
+	}
+	staging.hasPreOverrideBillSettings = false;
+
+	IDXGIAdapter1* testAdapter = nullptr;
+	VpDiagnostics::TestAdapterFromEnvironment(&testAdapter);
+	if (testAdapter)
+		deviceParams.adapter = testAdapter;
+	if (VpDiagnostics::D3D11DebugFromEnvironment())
+		deviceParams.debug = true;
+	return VpvDeviceParamsGuard(testAdapter, &VpvLvrHelpers::ReleaseAdapter);
+}
+
+// VPV-GATED
+void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	s.InvalidateOutputDepthCache();
+	s.delaySwapchainFrames.store(
+		static_cast<int>(s.bill.appliedPresentationDepth),
+		std::memory_order_release);
+	s.renderAheadTimersReady = s.renderTimingContext &&
+		s.renderAheadExtraTimer.Initialize(device) &&
+		s.renderAheadEstimateTimer.Initialize(device);
+	if (!s.renderAheadTimersReady)
+	{
+		s.renderAheadExtraTimer.ReleaseResources();
+		s.renderAheadEstimateTimer.ReleaseResources();
+	}
+	RendererExtension::NotifyLifecycle(
+		RendererExtension::Lifecycle::GpuCreated,
+		&s,
+		static_cast<pl_gpu>(gpu),
+		device);
+}
+
+void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)
+{
+	if (OriginalPathwayOf(h))
+		return;
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s || s->pipelineSlots.OriginalPathway())
+		return;
+	s->InvalidateOutputDepthCache();
+	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(s->llPaceMutex);
+		s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+	}
+	const double contentHz = interlaced ? inputHz * 2.0 : inputHz;
+	const MonitorRefreshReading kept = switchWanted ? MonitorExactRefreshHz(s->videoHwnd) : MonitorRefreshReading{};
+	const bool mismatch = switchWanted && contentHz > 0.0 && kept.hz > 0.0 && !RefreshRateMatches(kept.hz, contentHz, kept.exact);
+	s->SyncFallback(FallbackCatalog::RefreshRate(mismatch, contentHz, kept.hz, "the display did not take a matching mode"));
+}
+
+void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dropped, uint64_t expired)
+{
+	if (OriginalPathwayOf(h))
+		return;
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s || s->pipelineSlots.OriginalPathway())
+		return;
+	const FallbackCatalog::SubtitleLoss loss = failed > 0 ? FallbackCatalog::SubtitleLoss::WorkerError :
+		dropped > 0 ? FallbackCatalog::SubtitleLoss::JobsDropped :
+		expired > 0 ? FallbackCatalog::SubtitleLoss::CueDropped : FallbackCatalog::SubtitleLoss::None;
+	s->SyncFallback(FallbackCatalog::SubtitleDetection(loss));
+}
+
+// CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage
+// vp/auto never took effect. The decision stays in CalibrationLutHost (FrameStageFacts, AutoKeepsVpStage, UseVpStage).
+bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
+{
+	if (OriginalPathwayOf(h))
+		return false;
+	ImplState& s = VpvHostStore::ImplOf(h);
+	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
+		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
+		s.pipelineSlots.OriginalPathway(), s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	return static_cast<bool>(s.calibrationHost.TakeLut(
+		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
+}
+
+// VPV-GATED
+void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	const bool originalPathway = OriginalPathwayOf(h);
+	if (originalPathway)
+		return;
+	ImplState* s = VpvHostStore::FindImpl(h);
+	if (!s)
+		return;
+	Vpv::RendererHost::RecordShaderSelection(
+		s->shaderSelection, selector, selection, s->pipelineSlots.OriginalPathway());
+}
+
+// =========================================================================
+// 9. Cross-TU Hooks Called from Vpv::Renderer (VpvRenderer.cpp)
+// =========================================================================
+
+Vpv::Ingress::CallbackGate& VpvHostAccess::IngressGate(LibplaceboVideoRenderer& r)
+{
+	return VpvHostStore::RendererOf(r).m_ingressGate;
+}
+
+void VpvHostAccess::SetUnattachedOriginalLock(LibplaceboVideoRenderer& r, bool locked)
+{
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_unattachedOriginalLock.store(locked, std::memory_order_release);
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
+		s->unattachedOriginalLock.store(locked, std::memory_order_release);
+}
+
+void VpvHostAccess::BeginThreadUnattachedLock(const LibplaceboVideoRenderer& r) noexcept
+{
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	VpvHostStore::ThreadSettings().unattachedOriginalLock =
+		rs && rs->m_unattachedOriginalLock.load(std::memory_order_acquire);
+}
+
+void VpvHostAccess::BeginThreadRuleContext(LibplaceboVideoRenderer& r, VideoState* videoState) noexcept
+{
+	try
+	{
+		DisplayRuleExpression::ValueLookup lookup;
+		if (videoState)
+		{
+			VideoStateComPtr stateRef(videoState);
+			lookup = StateVariables::VideoStateLookup(stateRef);
+		}
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
+			if (lookup)
+				rs->m_lastRuleLookup = lookup;
+			else
+				lookup = rs->m_lastRuleLookup;
+		}
+		if (lookup)
+			VpvHostStore::SetLatestRuleLookup(lookup);
+		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
+	}
+	catch (...)
+	{
+	}
+}
+
+void VpvHostAccess::BeginThreadRuleContext(
+	LibplaceboVideoRenderer& r,
+	const UnifiedProfileRuntime::Snapshot& snapshot) noexcept
+{
+	try
+	{
+		auto ownedVars = std::make_shared<StateVariables::Snapshot>(snapshot.variables);
+		DisplayRuleExpression::ValueLookup lookup =
+			[ownedVars](const std::string& name, std::string& value) {
+				return ownedVars->Lookup(name, value);
+			};
+		if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		{
+			std::lock_guard<std::mutex> lock(rs->m_ruleContextMutex);
+			rs->m_lastRuleLookup = lookup;
+		}
+		VpvHostStore::SetLatestRuleLookup(lookup);
+		VpvHostStore::ThreadSettings().activeRuleLookup = std::move(lookup);
+	}
+	catch (...)
+	{
+	}
+}
+
+void VpvHostAccess::ClearThreadStagedSettings() noexcept
+{
+	auto& staging = VpvHostStore::ThreadSettings();
+	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
+	staging.activeRuleLookup = DisplayRuleExpression::ValueLookup();
+	staging.matchedRules.clear();
+	staging.unattachedOriginalLock = false;
+	staging.hasPreOverrideBillSettings = false;
+	staging.preOverridePresentEveryVsync = false;
+	staging.preOverrideChromaUpscaler.clear();
+	staging.preOverrideDithering.clear();
+}
+
+void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
+{
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	{
+		VideoStateComPtr state;
+		{
+			std::lock_guard<std::mutex> guard(r.m_stateMutex);
+			state = r.m_videoState;
+		}
+		DisplayRuleExpression::ValueLookup lookup = state ? StateVariables::VideoStateLookup(state) : DisplayRuleExpression::ValueLookup();
+		{
+			std::lock_guard<std::mutex> lock(rs.m_ruleContextMutex);
+			if (lookup)
+				rs.m_lastRuleLookup = lookup;
+			else
+				lookup = rs.m_lastRuleLookup;
+		}
+		if (lookup)
+			VpvHostStore::SetLatestRuleLookup(lookup);
+	}
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	VpvHostStore::UnregisterUnattachedBuildConfig(rs.m_unattachedBuildConfig);
+	rs.m_unattachedBuildConfig = nullptr;
+	const bool locked = rs.m_unattachedOriginalLock.load(std::memory_order_acquire);
+	VpvHostStore::ThreadSettings().unattachedOriginalLock = locked;
+	if (locked)
+	{
+		std::lock_guard<std::mutex> guard(r.m_stateMutex);
+		auto uniqueBuildConfig = r.m_rendererConfiguration
+			? std::make_shared<ConfigFile>(*r.m_rendererConfiguration)
+			: std::make_shared<ConfigFile>();
+		if (!r.m_rendererConfiguration)
+			uniqueBuildConfig->Load(ConfigFile::RENDERER_FILENAME);
+		r.m_rendererConfiguration = uniqueBuildConfig;
+		VpvHostStore::RegisterUnattachedBuildConfig(uniqueBuildConfig.get());
+		rs.m_unattachedBuildConfig = uniqueBuildConfig.get();
+	}
+	if (rs.m_boundImpl)
+	{
+		if (rs.m_boundImpl == r.m_impl.get())
+			VpvHostAccess::OnGpuReleased(static_cast<void*>(rs.m_boundImpl));
+		else
+			VpvHostStore::DestroyImpl(rs.m_boundImpl);
+		rs.m_boundImpl = nullptr;
+	}
+	if (r.m_impl)
+		VpvHostAccess::OnGpuReleased(static_cast<void*>(r.m_impl.get()));
+}
+
+void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
+{
+	VpvHostStore::ThreadSettings().unattachedOriginalLock = false;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	const bool locked = rs.m_unattachedOriginalLock.load(std::memory_order_acquire);
+	if (!r.m_impl)
+		return;
+	rs.m_boundImpl = r.m_impl.get();
+	ImplState& s = VpvHostStore::ImplOf(r.m_impl.get());
+	s.ownerRenderer = &r;
+	s.unattachedOriginalLock.store(locked, std::memory_order_release);
+	if (locked)
+	{
+		s.pipelineSlots.ApplyOriginalPathway();
+	}
+	else if (r.m_buildConfiguration)
+	{
+		// Pre-seed Original pathway on pipelineSlots before RenderLoop runs PrepareGpuDevice
+		// so immediate post-Build calls (e.g. SetPostStallResetTelemetrySuppressedUntil) honour
+		// [vpv] pipeline_original_pathway: on and fail closed on corrupt vpv.cfg.
+		ConfigFile vpvCfg;
+		const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(*r.m_buildConfiguration, vpvCfg);
+		const bool buildOriginal = !sidecarOk || OriginalPathwayForConfig(
+			[&vpvCfg](const char* section, const char* key, std::string& out) {
+				return vpvCfg.TryGetString(section, key, out);
+			});
+		if (buildOriginal)
+			s.pipelineSlots.ApplyOriginalPathway();
+	}
+	s.diagRendererGeneration = r.m_callbackGeneration;
+	s.queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+	s.SyncEffectiveLowLatency();
+	DiagnosticHistory::Global().RecordDecision(
+		"renderer-build",
+		"renderer constructed",
+		static_cast<int64_t>(r.m_callbackGeneration));
+	if (!locked)
+		rs.m_dynamicDrive.Attach(rs.DynamicDriveContext());
+}
+
+
+void VpvHostAccess::BeforeDisplayChange(LibplaceboVideoRenderer& r)
+{
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+	{
+		s->InvalidateOutputDepthCache();
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::DisplayChange, s.get());
+	}
+}
+
+
+bool VpvHostAccess::OnVideoStateCheckRebuild(LibplaceboVideoRenderer& r)
+{
+	auto& staging = VpvHostStore::ThreadSettings();
+	const bool haveLoaded = staging.hasLastLoaded;
+	const RendererSettingsExtension candidate = staging.lastLoaded;
+	const auto stagedCustomParams = staging.customShaderParams;
+	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
+	if (!haveLoaded)
+		return true;
+	const RendererState* rs = VpvHostStore::FindRenderer(&r);
+	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
+		return true;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
+		return true;
+	if (s->pipelineSlots.OriginalPathway())
+	{
+		// Transitioning from Original -> VP-V requires a rebuild; staying on Original does not.
+		return candidate.pipelineOriginalPathway;
+	}
+	RendererSettingsExtension published;
+	{
+		std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
+		if (!s->publishedVpvAvailable)
+		{
+			std::atomic_store(&s->customShaderParams, stagedCustomParams);
+			return true;
+		}
+		published = s->publishedVpvSettings;
+	}
+	RendererSettingsExtension currentTransport = published;
+	RendererSettingsHooks::CopyLive(currentTransport, candidate);
+	if (RendererSettingsHooks::Fingerprint(currentTransport, false) !=
+		RendererSettingsHooks::Fingerprint(candidate, false))
+	{
+		return false;
+	}
+	std::atomic_store(&s->customShaderParams, stagedCustomParams);
+	if (RendererSettingsHooks::Fingerprint(published, true) !=
+		RendererSettingsHooks::Fingerprint(candidate, true))
+	{
+		std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
+		s->pendingVpvSettings = candidate;
+		s->hasPendingVpvSettings = true;
+	}
+	return true;
+}
+
+
+void VpvHostAccess::OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r)
+{
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+	{
+		s->earlyUploadQueueTarget.store(
+			r.m_frameQueueDesiredDepth,
+			std::memory_order_release);
+	}
+}
+
+void VpvHostAccess::OnFrameQueueMaxSizeUpdated(LibplaceboVideoRenderer& r)
+{
+	if (RendererState* rs = VpvHostStore::FindRenderer(&r))
+		rs->m_fileSlotGate.Notify();
+}
+
+void VpvHostAccess::OnApplyApplicationState(
+	LibplaceboVideoRenderer& r,
+	const UnifiedProfileRuntime::Snapshot& snapshot,
+	bool accepted,
+	bool& rendererRestartRequired,
+	bool& /*liveResetRequired*/)
+{
+	auto& staging = VpvHostStore::ThreadSettings();
+	const bool hadStaging = staging.hasLastLoaded;
+	const RendererSettingsExtension stagedSettings = staging.lastLoaded;
+	const auto stagedCustomParams = staging.customShaderParams;
+	staging.hasLastLoaded = false;
+	staging.customShaderParams.reset();
+	if (!accepted)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
+	const bool implReady = s != nullptr && r.m_implInitialized.load(std::memory_order_acquire);
+	bool hasVideoState = false;
+	std::shared_ptr<const ConfigFile> candidateConfig;
+	{
+		std::lock_guard<std::mutex> guard(r.m_stateMutex);
+		hasVideoState = r.m_videoState != nullptr;
+		candidateConfig = r.m_rendererConfiguration;
+	}
+
+	const bool unattachedLocked = rs.m_unattachedOriginalLock.load(std::memory_order_acquire);
+	const std::shared_ptr<const ConfigFile> sourceHostConfig =
+		snapshot.configuration ? snapshot.configuration : candidateConfig;
+	std::shared_ptr<const ConfigFile> effectiveSourceConfig;
+	bool sourceSidecarFailed = false;
+	std::string sourceSidecarErr;
+	std::shared_ptr<const ConfigFile> effectiveCandidateConfig;
+	bool candidateSidecarFailed = false;
+	if (!unattachedLocked)
+	{
+		if (sourceHostConfig)
+		{
+			auto vpvCfg = std::make_shared<ConfigFile>();
+			bool usedLegacy = false;
+			if (Vpv::SidecarConfig::LoadEffective(*sourceHostConfig, *vpvCfg, &usedLegacy, &sourceSidecarErr))
+			{
+				effectiveSourceConfig = std::move(vpvCfg);
+			}
+			else
+			{
+				sourceSidecarFailed = true;
+				// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
+				DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected sidecar config (fail-closed): %s",
+					sourceSidecarErr.empty() ? "failed to load vpv.cfg" : sourceSidecarErr.c_str());
+			}
+		}
+		if (candidateConfig)
+		{
+			if (candidateConfig.get() == sourceHostConfig.get())
+			{
+				effectiveCandidateConfig = effectiveSourceConfig;
+				candidateSidecarFailed = sourceSidecarFailed;
+			}
+			else
+			{
+				auto vpvCfg = std::make_shared<ConfigFile>();
+				bool usedLegacy = false;
+				std::string err;
+				if (Vpv::SidecarConfig::LoadEffective(*candidateConfig, *vpvCfg, &usedLegacy, &err))
+				{
+					effectiveCandidateConfig = std::move(vpvCfg);
+				}
+				else
+				{
+					candidateSidecarFailed = true;
+					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
+					DebugLog::Log("vpv.cfg: OnApplyApplicationState rejected candidate sidecar config (fail-closed): %s",
+						err.empty() ? "failed to load vpv.cfg" : err.c_str());
+				}
+			}
+		}
+	}
+
+	Vpv::ProfileRules::RuleVariables activeRuleVars = Vpv::ProfileRules::ActiveRuleVariables();
+	{
+		std::lock_guard<std::mutex> lock(rs.m_ruleContextMutex);
+		if (!rs.m_ruleVariables.source.empty()) activeRuleVars.source = rs.m_ruleVariables.source;
+		if (!rs.m_ruleVariables.ambient.empty()) activeRuleVars.ambient = rs.m_ruleVariables.ambient;
+		if (!rs.m_ruleVariables.content.empty()) activeRuleVars.content = rs.m_ruleVariables.content;
+		if (rs.m_ruleVariables.hasHdrInferred)
+		{
+			activeRuleVars.hasHdrInferred = true;
+			activeRuleVars.hdrInferred = rs.m_ruleVariables.hdrInferred;
+		}
+		if (!rs.m_ruleVariables.renderer.empty()) activeRuleVars.renderer = rs.m_ruleVariables.renderer;
+		if (rs.m_ruleVariables.actualRefreshHz > 0.0) activeRuleVars.actualRefreshHz = rs.m_ruleVariables.actualRefreshHz;
+	}
+	const DisplayRuleExpression::ValueLookup effectiveRuleLookup =
+		Vpv::ProfileRules::WrapLookup(snapshot.variables.ExpressionLookup(), activeRuleVars);
+
+	RendererSettingsExtension candidateVpv{};
+	bool hasExplicitPathway = false;
+	if (unattachedLocked)
+	{
+		candidateVpv = RendererSettingsExtension{};
+		candidateVpv.pipelineOriginalPathway = true;
+		hasExplicitPathway = true;
+	}
+	else if (hasVideoState && hadStaging)
+	{
+		candidateVpv = stagedSettings;
+		hasExplicitPathway = !sourceSidecarFailed;
+	}
+	else if (effectiveSourceConfig)
+	{
+		RendererSettingsHooks::ReadBase(*effectiveSourceConfig, candidateVpv);
+		if (!candidateVpv.pipelineOriginalPathway)
+		{
+			std::vector<Vpv::ProfileRules::MatchedSection> sidecarMatched;
+			if (Vpv::ProfileRules::SelectSidecarRendererSections(
+					*effectiveSourceConfig, effectiveRuleLookup, sidecarMatched))
+			{
+				for (const auto& m : sidecarMatched)
+				{
+					RendererSettingsHooks::ReadProfile(
+						*effectiveSourceConfig, m.section, m.name, m.contentGated, candidateVpv);
+				}
+			}
+		}
+		RendererExtension::SettingsLoadContext c;
+		c.phase = RendererExtension::SettingsPhase::ReadGlobal;
+		c.config = effectiveSourceConfig.get();
+		c.settings = &candidateVpv;
+		RendererExtension::SettingsLoad(c);
+		RendererExtension::SettingsOverrides overrides;
+		c.phase = RendererExtension::SettingsPhase::PostLoad;
+		c.flag = false;
+		c.other = nullptr;
+		c.result = &overrides;
+		RendererExtension::SettingsLoad(c);
+		hasExplicitPathway = true;
+	}
+	else if (sourceSidecarFailed && !sourceSidecarErr.empty())
+	{
+		candidateVpv.pipelineSettingsProblems += sourceSidecarErr + "; ";
+	}
+
+	if (s && implReady && hasVideoState && hadStaging)
+	{
+		RendererSettingsExtension published;
+		bool havePublished = false;
+		{
+			std::lock_guard<std::mutex> lock(s->publishedVpvMutex);
+			havePublished = s->publishedVpvAvailable;
+			if (havePublished)
+				published = s->publishedVpvSettings;
+		}
+		if (havePublished)
+		{
+			RendererSettingsExtension currentTransport = published;
+			RendererSettingsHooks::CopyLive(currentTransport, candidateVpv);
+			const bool vpvRestart =
+				RendererSettingsHooks::Fingerprint(currentTransport, false) !=
+				RendererSettingsHooks::Fingerprint(candidateVpv, false);
+			if (vpvRestart)
+			{
+				rendererRestartRequired = true;
+			}
+			else if (RendererSettingsHooks::Fingerprint(published, true) !=
+				RendererSettingsHooks::Fingerprint(candidateVpv, true))
+			{
+				std::lock_guard<std::mutex> lock(s->pendingVpvMutex);
+				s->pendingVpvSettings = candidateVpv;
+				s->hasPendingVpvSettings = true;
+			}
+		}
+	}
+
+	if (s && !unattachedLocked && !rendererRestartRequired)
+	{
+		if (hadStaging)
+		{
+			std::atomic_store(&s->customShaderParams, stagedCustomParams);
+		}
+		else if (sourceHostConfig)
+		{
+			auto customParams = std::make_shared<Vpv::TargetShaderPolicy::CustomShaderParamTable>();
+			if (effectiveSourceConfig && effectiveSourceConfig.get() != sourceHostConfig.get())
+				Vpv::TargetShaderPolicy::CollectCustomShaderParametersWithSidecar(*sourceHostConfig, *effectiveSourceConfig, *customParams);
+			else
+				Vpv::TargetShaderPolicy::CollectCustomShaderParameters(*sourceHostConfig, *customParams);
+			std::atomic_store(&s->customShaderParams,
+				std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>(std::move(customParams)));
+		}
+	}
+
+	// Defer Dynamic Drive and lowLatencyQueue side effects whenever a live renderer requires a
+	// restart (D6 #1): mutating them while the running Impl stays on published settings causes
+	// live restart-key split-brain (the rebuilt renderer applies them cleanly once restarted).
+	if (!(rendererRestartRequired && implReady))
+	{
+		// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
+		// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
+		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
+		std::string sourceKind;
+		if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
+			sourceKind.clear();
+		if (sourceKind.empty())
+			sourceKind = activeRuleVars.source;
+		const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
+			OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
+				PipelineSlots::Id::DriveProjectorControl));
+		const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
+			(!unattachedLocked && snapshot.configuration)
+				? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
+				: std::shared_ptr<const ConfigFile>();
+		const ConfigFile* effectiveDriveCandidate =
+			unattachedLocked
+				? nullptr
+				: (candidateConfig
+					? (candidateSidecarFailed ? candidateConfig.get() : effectiveCandidateConfig.get())
+					: (sourceSidecarFailed ? sourceHostConfig.get() : effectiveSourceConfig.get()));
+		rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+			&r,
+			effectiveDriveCandidate,
+			hasExplicitPathway,
+			candidateVpv.pipelineOriginalPathway,
+			effectiveDriveSnapshot,
+			sourceKind,
+			rs.DynamicDriveContext(),
+			rendererRestartRequired,
+			implReady,
+			projectorRuns);
+
+		rs.m_lowLatencyQueue = !unattachedLocked &&
+			!sourceSidecarFailed &&
+			!candidateVpv.pipelineOriginalPathway &&
+			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars).queue.lowLatencyPath;
+		if (s)
+		{
+			s->queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
+			s->SyncEffectiveLowLatency();
+		}
+	}
+}
+

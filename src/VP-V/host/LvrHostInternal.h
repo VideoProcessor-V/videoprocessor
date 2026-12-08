@@ -89,9 +89,28 @@
 
 #include <VP-V/host/VpvHostState.h>
 #include <VP-V/host/LvrHostTeardown.h>
+#include <VP-V/abi/RendererAbiBridge.h>
+#include <VP-V/core/ComputeOnce.h>
+#include <VP-V/core/OriginalPathway.h>
+#include <VP-V/core/lib/ShortcutDefaults.h>
+#include <VP-V/host/VpvSceneTestHost.h>
+#include <VP-V/modules/control/config/TargetShaderPolicy.h>
+#include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
+#include <VP-V/modules/control/config/VpvSettingsDump.h>
+#include <VP-V/modules/control/config/VpvSidecarConfig.h>
+#include <VP-V/modules/control/config/config_pages/VpvDitherChoices.h>
+#include <VP-V/modules/control/skeleton/SceneRecordReader.h>
+#include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
+#include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
+#include <PresentationConfig.h>
 
+#include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <fstream>
+#include <set>
 #include <string>
 
 namespace VpvHostInternal
@@ -193,4 +212,116 @@ namespace VpvHostInternal
 	// before Bill's SaveShaderCache() runs; resets s.cache on exit so test runs never touch
 	// the production exe-relative shader cache).
 	void SaveTestShaderCacheOverride(VpvHostAccess::ImplState& s);
+
+	// =====================================================================
+	// 5. Saved S3 Render-Params Table (Defined Out-of-Line in VpvHostStore.cpp)
+	// =====================================================================
+
+	// Thread affinity: Render thread (Save/Restore) and Destructor thread (Erase, Stage 6).
+	void SaveS3RenderParams(
+		VpvHostAccess::ImplState* host,
+		pl_render_params* target,
+		const pl_render_params& original);
+	void RestoreS3RenderParams(VpvHostAccess::ImplState* host) noexcept;
+	void EraseS3RenderParams(VpvHostAccess::ImplState* host) noexcept;
+}
+
+namespace VpvLvrHelpers
+{
+	// The GPU RGB unpack's texture as libplacebo must read it: derived from what the kernel wrote (GpuRgbUnpack::Repr).
+	inline void SetKernelRgbRepr(pl_frame& image, VideoFrameEncoding enc, GpuRgbUnpack::RangeOverride range)
+	{
+		const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(enc, range);
+		image.repr.sys = PL_COLOR_SYSTEM_RGB;
+		image.repr.levels = repr.full ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+		image.repr.bits.sample_depth = 16;
+		image.repr.bits.color_depth = repr.colorDepth;
+		image.repr.bits.bit_shift = repr.bitShift;
+	}
+
+	inline bool UploadRgbCpuFallbackPlanes(VpvHostAccess::ImplState& s, const VideoState& state,
+		int width, int height, pl_frame& image)
+	{
+		const size_t yStride = static_cast<size_t>(width) * 2;
+		// PRECISION-OK 119#60: raw byte pointer to 16-bit UNORM plane (pixel_stride=2, component_size[0]=16)
+		const uint8_t* const yPtr = s.rgbCpuPixels.data();
+		struct pl_plane_data yData{};
+		yData.type = PL_FMT_UNORM;
+		yData.pixel_stride = 2;
+		yData.row_stride = yStride;
+		yData.width = width;
+		yData.height = height;
+		yData.pixels = yPtr;
+		yData.component_size[0] = 16;
+		yData.component_map[0] = PL_CHANNEL_Y;
+		struct pl_plane_data uvData{};
+		uvData.type = PL_FMT_UNORM;
+		uvData.pixel_stride = 4;
+		uvData.row_stride = yStride;
+		uvData.width = width / 2;
+		uvData.height = (height + 1) / 2;
+		uvData.pixels = yPtr + yStride * static_cast<size_t>(height);
+		uvData.component_size[0] = 16;
+		uvData.component_size[1] = 16;
+		uvData.component_map[0] = PL_CHANNEL_CB;
+		uvData.component_map[1] = PL_CHANNEL_CR;
+		if (!pl_upload_plane(s.d3d11->gpu, &image.planes[0], &s.textures[0], &yData) ||
+			!pl_upload_plane(s.d3d11->gpu, &image.planes[1], &s.textures[1], &uvData))
+			return false;
+		image.num_planes = 2;
+		for (int plane = 0; plane < 2; ++plane)
+		{
+			image.planes[plane].shift_x = 0.0f;
+			image.planes[plane].shift_y = 0.0f;
+			image.planes[plane].flipped = state.invertedVertical;
+		}
+		s.dejudderRgbLuma = nullptr;
+		s.drawRgbCpuFallback = true;
+		return true;
+	}
+
+	// IN-A-04. 1: uploaded P010 from Bill's CPU formatter. -1: ARGB / BGRA, Bill's native 8-bit upload takes the frame (return 0
+	// to the caller). 0: nothing worked, the caller aborts the frame as before.
+	inline int RgbCpuFallbackUpload(VpvHostAccess::ImplState& s, const VideoState& state,
+		const VpvHostAccess::ImplState::ConvertedPayload& payload, int width, int height, pl_frame& image)
+	{
+		if (GpuRgbUnpack::Is8Bit(Vpv::Capture::RawEncodingOf(payload)))
+			return -1;
+		if (!s.UnpackRgbOnCpu(payload, state))
+			return 0;
+		return UploadRgbCpuFallbackPlanes(s, state, width, height, image) ? 1 : 0;
+	}
+
+	inline void ReleaseAdapter(void* ptr) noexcept
+	{
+		if (ptr)
+			static_cast<IDXGIAdapter1*>(ptr)->Release();
+	}
+
+	inline bool RuleIsContentGated(const ConfigFile& config, const std::string& section)
+	{
+		std::string whenExpr;
+		if (!config.TryGetString(section, "when", whenExpr) || whenExpr.empty())
+			return false;
+		const std::string lower = ConfigFile::NormalizeName(whenExpr);
+		return lower.find("content") != std::string::npos;
+	}
+
+	inline void PruneFrameMetaBeforeLocked(
+		std::unordered_map<uint64_t, VpvQueuedFrameMeta>& frameMeta,
+		uint64_t minKeepSequence)
+	{
+		for (auto it = frameMeta.begin(); it != frameMeta.end();)
+		{
+			if (it->first < minKeepSequence)
+				it = frameMeta.erase(it);
+			else
+				++it;
+		}
+	}
+
+	// Out-of-line host helpers defined once in LvrHostSettingsAndPathway.cpp / LvrHostSubsystemBridges.cpp.
+	void ApplyVpvSettingsToImpl(VpvHostAccess::ImplState& s, const RendererSettingsExtension& nextVpv);
+	void ConsumePendingVpvSettingsLocked(VpvHostAccess::ImplState& s);
+	bool PresentDejudderExtrasImpl(VpvHostAccess::ImplState& i, const Vpv::Dejudder::ExtrasFrame& f);
 }

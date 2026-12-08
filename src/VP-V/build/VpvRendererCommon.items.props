@@ -40,6 +40,11 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\VpvHostImpl.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\VpvHostStore.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostTeardown.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostSubsystemBridges.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostSettingsAndPathway.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostIngressAndQueue.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostRenderEntrance.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\host\LvrHostStatusAndDiagnostics.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\control\renderer\VpvRenderer.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegmentsMerge.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\segments\OutputSegments.cpp" />

@@ -1,0 +1,1602 @@
+// Copyright(C) 2026 VP-V contributors
+// SPDX-License-Identifier: GPL-3.0-only
+
+// =========================================================================
+// LvrHostIngressAndQueue.cpp — Ingress, Conversion & RenderLoop Queue/Plan
+// =========================================================================
+// Purpose:
+//   Hosts S1 ingress & conversion (DecideIngress, OnFrameEnqueued, ConvertFrame,
+//   OnConvertedPublished), queue lifecycle & reset hooks (OnQueueFlush,
+//   OnBacklogDrop, OnStateAccepted, BeforeVideoFrame, BeforeReset,
+//   BeforeResetLiveQueue), S2 RenderLoop lookahead / dequeue / output planning
+//   (CollectPreviewAhead .. TryResolveQueueTarget), and the IngressPolicy,
+//   TimedFileFrames, QueueDelayHold, and QueueTarget .inl bodies.
+//
+// Thread-Affinity Contract:
+//   - Capture / DirectShow thread (ingress/conversion), Render thread
+//     (m_renderThread lookahead/dequeue/plan), and UI/Reset threads under
+//     Bill m_queueMutex / llPaceMutex contracts.
+//
+// TU Membership:
+//   - Compiled STRICTLY into renderer DLLs (VPRenderer.dll / VPRendererBeta.dll)
+//     via src/VP-V/build/VpvRendererCommon.items.props.
+//   - NEVER compiled into VideoProcessor-Lib.lib.
+// =========================================================================
+#include <pch.h>
+
+#include <VP-V/host/LvrHostInternal.h>
+
+namespace
+{
+	using VpvHostInternal::AlphaSourceFormatKey;
+	using VpvHostInternal::ClearSceneSeamDemand;
+	using VpvHostInternal::IsNativeRgbUpload;
+	using VpvHostInternal::LoadTestShaderCacheOverrideOnce;
+	using VpvHostInternal::OriginalPathwayOf;
+	using VpvHostInternal::PerformanceCounterNow;
+	using VpvHostInternal::ReadUserShader;
+	using VpvHostInternal::ResolveVerticalPictureAlignment;
+	using VpvHostInternal::SaveTestShaderCacheOverride;
+	using VpvHostInternal::SteadyClock;
+}
+
+namespace
+{
+	void ClearIngressClassifiedFlag(void* ptr) noexcept
+	{
+		if (ptr)
+			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
+	}
+}
+
+
+// VPV-GATED: runs under Bill's m_queueMutex; the early return takes no lock and changes no locking.
+void VpvHostAccess::OnQueueFlush(
+	LibplaceboVideoRenderer& r,
+	uint64_t generation,
+	const char* /*reason*/)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	rs.m_frameMeta.clear();
+	rs.m_hasPendingIngressMeta = false;
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
+	rs.m_fileSlotGate.Notify();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(s->llPaceMutex);
+		s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+	}
+	s->grainSeparationHost.ForgetHistory(s);
+	s->hdr10PlusResetPending.store(true, std::memory_order_release);
+	RendererExtension::NotifyQueue(
+		RendererExtension::QueueEvent::Flush,
+		s,
+		static_cast<int64_t>(generation));
+	{
+		std::lock_guard<std::mutex> lock(s->ingressStatusMutex);
+		s->sceneDescriptor = {};
+		s->sceneDescriptorObserved = false;
+	}
+	s->startupHoldRequests.fetch_add(1, std::memory_order_release);
+}
+
+
+// VPV-GATED
+void VpvHostAccess::OnBacklogDrop(LibplaceboVideoRenderer& r, size_t droppedFrames)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+	uint64_t nextSeq = 0;
+	{
+		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		if (r.m_frameQueue.empty())
+		{
+			rs->m_frameMeta.clear();
+		}
+		else
+		{
+			nextSeq = r.m_frameQueue.front().sourceSequence;
+			VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs->m_frameMeta, nextSeq);
+		}
+	}
+	RendererExtension::NotifyQueue(
+		RendererExtension::QueueEvent::Drop,
+		s,
+		static_cast<int64_t>(nextSeq),
+		0,
+		static_cast<uint32_t>(droppedFrames),
+		1);
+	RendererExtension::NotifyQueue(RendererExtension::QueueEvent::BacklogFlush, s);
+	if (s->RenderAheadActive())
+		s->dejudderExtras.renderAheadFlushReanchor.store(true, std::memory_order_release);
+}
+
+// VPV-GATED
+void VpvHostAccess::OnStateAccepted(
+	LibplaceboVideoRenderer& r,
+	bool materialSourceTransition)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+	{
+		std::lock_guard<std::mutex> lock(s->ingressStatusMutex);
+		s->sceneDescriptor = {};
+		s->sceneDescriptorObserved = false;
+	}
+	if (materialSourceTransition)
+	{
+		rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+		rs.ClearPendingHdr10Plus();
+		rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s);
+		RendererExtension::NotifyLifecycle(
+			RendererExtension::Lifecycle::StateAccepted,
+			s,
+			nullptr,
+			nullptr,
+			r.m_videoState.p);
+	}
+}
+
+// =========================================================================
+// 6. S1: Ingress & Frame Conversion
+// =========================================================================
+
+// VPV-GATED
+bool VpvHostAccess::DecideIngress(
+	LibplaceboVideoRenderer& r,
+	VideoFrame& videoFrame,
+	const void* frameStatePtr)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return true;
+	const auto& frameState = *static_cast<const VideoStateComPtr*>(frameStatePtr);
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	const bool alreadyClassified = rs.m_ingressClassifiedBeforeRate;
+	rs.m_ingressClassifiedBeforeRate = false;
+	if (CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive))
+		return false;
+	rs.IngressHardwareArrival(videoFrame);
+	uint64_t generation = 0;
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		generation = r.m_queueGeneration;
+	}
+	if (!alreadyClassified)
+	{
+		rs.IngressCountersBefore();
+		rs.IngressClassifyTimestamp(videoFrame, generation, false);
+	}
+	const int64_t callbackQpc = PerformanceCounterNow();
+	rs.IngressAfterRate(callbackQpc);
+
+	RendererExtension::IngressContext ic;
+	ic.host = &r;
+	ic.frame = &videoFrame;
+	ic.state = &frameState;
+	ic.gapBefore = rs.m_ingressGapBefore;
+	ic.gapCause = rs.m_ingressGapCause;
+	ic.gapFrames = rs.m_ingressGapFrames;
+	ic.arrivalQpc = rs.m_ingressArrivalQpc;
+	if (RendererExtension::DecideIngress(ic) && ic.drop)
+		return false;
+
+	VpvQueuedFrameMeta meta;
+	meta.arrivalQpc = ic.arrivalQpc;
+	meta.arrivalIsFrameStart = ic.arrivalQpc != 0 && rs.m_enqueueArrivalIsFrameStart;
+	meta.gapBefore = ic.gapBefore;
+	meta.gapCause = ic.gapCause;
+	meta.gapFrames = ic.gapFrames;
+	meta.filmHz = ic.filmHz;
+	meta.filmUpdate = ic.filmUpdate;
+	meta.cadenceFacts = Vpv::Ingress::Take(rs.m_pulldownFrameFacts);
+	// D2 #2 / HIGH-3: synchronize pending ingress metadata under r.m_queueMutex with OnQueueFlush
+	// and OnFrameEnqueued; if the previous frame passed DecideIngress in this generation but was
+	// dropped before OnFrameEnqueued (e.g., repeat-preserving drop or identity rejection), accumulate
+	// its gap non-destructively into this frame rather than overwriting it.
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		if (r.m_queueGeneration == generation)
+		{
+			if (rs.m_hasPendingIngressMeta && rs.m_pendingIngressGeneration == generation)
+			{
+				const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+				const VpvQueuedFrameMeta& dropped = rs.m_pendingIngressMeta;
+				const VpQueueRules::GapState prevGap{ dropped.gapBefore, dropped.gapFrames };
+				const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
+				const VpQueueRules::GapState merged = VpQueueRules::MergeDroppedGap(prevGap, nextGap, mergeDroppedGap);
+				const bool droppedNoFill = dropped.gapBefore && dropped.gapFrames == 0;
+				const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
+				if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+				{
+					meta.gapCause = (mergeDroppedGap && dropped.gapBefore && dropped.gapCause)
+						? dropped.gapCause
+						: "repeat-preserving queue drop";
+				}
+				meta.gapBefore = merged.gapBefore;
+				meta.gapFrames = merged.gapFrames;
+			}
+			rs.m_pendingIngressMeta = meta;
+			rs.m_pendingIngressGeneration = generation;
+			rs.m_hasPendingIngressMeta = true;
+		}
+	}
+	return true;
+}
+
+// VPV-GATED
+void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFramePtr)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	auto& queued = *static_cast<LibplaceboVideoRenderer::QueuedFrame*>(queuedFramePtr);
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	// Wave B (T-A3): if a Competitive 0-frame immediate drop slip fired while the queue was momentarily empty,
+	// drop this newly arrived frame cleanly before it enters rendering (zero tearing, no Present(0)).
+	if (rs.m_pendingLowLatencyDrop.exchange(false, std::memory_order_acq_rel))
+	{
+		const std::shared_ptr<ImplState> sDrop = rs.FindImplShared();
+		if (sDrop && !sDrop->pipelineSlots.OriginalPathway() &&
+			VpQueueTiming::IsLowLatencyMode(sDrop->EffectiveLatencyMode()) &&
+			!r.m_frameQueue.empty() &&
+			r.m_frameQueue.back().sourceSequence == queued.sourceSequence)
+		{
+			auto dropped = std::move(r.m_frameQueue.back());
+			r.m_frameQueue.pop_back();
+			r.m_activePictureTimeline.MarkDiscarded(
+				dropped.activePictureIdentity,
+				dropped.frame.GetCounter(),
+				ActivePictureDiscardReason::BacklogRecovery);
+			dropped.frame.SourceBufferRelease();
+			r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+			rs.m_hasPendingIngressMeta = false;
+			Hdr10PlusMetadata discardedHdr;
+			(void)rs.ConsumePendingHdr10Plus(discardedHdr);
+			return;
+		}
+	}
+	VpvQueuedFrameMeta meta;
+	if (rs.m_hasPendingIngressMeta)
+	{
+		if (rs.m_pendingIngressGeneration == queued.generation)
+			meta = rs.m_pendingIngressMeta;
+		rs.m_hasPendingIngressMeta = false;
+	}
+	meta.callbackQpc = queued.callbackQpc;
+	meta.hasHdr10Plus = rs.ConsumePendingHdr10Plus(meta.hdr10Plus);
+
+	// D2 #2: detect any frames Bill's overflow loop evicted from r.m_frameQueue under m_queueMutex
+	// between DecideIngress and OnFrameEnqueued, merge each evicted frame's gap metadata into its
+	// surviving successor via VpQueueRules::MergeDroppedGap, and propagate ic.overflowSuccessor.
+	uint64_t overflowSuccessorSeq = 0;
+	const uint64_t capDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
+	if (capDrops != rs.m_lastObservedCapacityDrops)
+	{
+		rs.m_lastObservedCapacityDrops = capDrops;
+		const bool mergeDroppedGap = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+		std::vector<std::pair<uint64_t, VpvQueuedFrameMeta>> evicted;
+		for (auto it = rs.m_frameMeta.begin(); it != rs.m_frameMeta.end(); )
+		{
+			const uint64_t seq = it->first;
+			bool stillQueued = false;
+			for (const auto& qf : r.m_frameQueue)
+			{
+				if (qf.cadenceRepeat)
+					continue;
+				if (qf.sourceSequence == seq)
+				{
+					stillQueued = true;
+					break;
+				}
+			}
+			if (!stillQueued)
+			{
+				evicted.emplace_back(seq, it->second);
+				it = rs.m_frameMeta.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+		std::sort(evicted.begin(), evicted.end(),
+			[](const std::pair<uint64_t, VpvQueuedFrameMeta>& a,
+			   const std::pair<uint64_t, VpvQueuedFrameMeta>& b)
+			{ return a.first < b.first; });
+		for (const auto& droppedEntry : evicted)
+		{
+			const uint64_t droppedSeq = droppedEntry.first;
+			const VpvQueuedFrameMeta& droppedMeta = droppedEntry.second;
+			uint64_t succSeq = queued.sourceSequence;
+			for (const auto& qf : r.m_frameQueue)
+			{
+				if (qf.cadenceRepeat)
+					continue;
+				if (qf.sourceSequence > droppedSeq && qf.sourceSequence < succSeq)
+					succSeq = qf.sourceSequence;
+			}
+			const VpQueueRules::GapState droppedGap{ droppedMeta.gapBefore, droppedMeta.gapFrames };
+			const bool droppedNoFill = droppedMeta.gapBefore && droppedMeta.gapFrames == 0;
+			if (succSeq != queued.sourceSequence)
+			{
+				VpvQueuedFrameMeta& succMeta = rs.m_frameMeta[succSeq];
+				const VpQueueRules::GapState succGap{ succMeta.gapBefore, succMeta.gapFrames };
+				const bool succNoFill = succMeta.gapBefore && succMeta.gapFrames == 0;
+				const VpQueueRules::GapState merged =
+					VpQueueRules::MergeDroppedGap(droppedGap, succGap, mergeDroppedGap);
+				if (!succMeta.gapBefore || (mergeDroppedGap && droppedNoFill && !succNoFill))
+				{
+					succMeta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
+						? droppedMeta.gapCause
+						: "queue overflow drop";
+				}
+				succMeta.gapBefore = merged.gapBefore;
+				succMeta.gapFrames = merged.gapFrames;
+				overflowSuccessorSeq = succSeq;
+			}
+			else
+			{
+				const VpQueueRules::GapState nextGap{ meta.gapBefore, meta.gapFrames };
+				const bool nextNoFill = meta.gapBefore && meta.gapFrames == 0;
+				const VpQueueRules::GapState merged =
+					VpQueueRules::MergeDroppedGap(droppedGap, nextGap, mergeDroppedGap);
+				if (!meta.gapBefore || (mergeDroppedGap && droppedNoFill && !nextNoFill))
+				{
+					meta.gapCause = (mergeDroppedGap && droppedMeta.gapBefore && droppedMeta.gapCause)
+						? droppedMeta.gapCause
+						: "queue overflow drop";
+				}
+				meta.gapBefore = merged.gapBefore;
+				meta.gapFrames = merged.gapFrames;
+			}
+		}
+	}
+
+	rs.m_frameMeta[queued.sourceSequence] = meta;
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+
+	// Native RGB formats (R10b / R10l / ARGB_8BIT / BGRA_8BIT) bypass Bill's conversion thread
+	// because IsNativeRgbUpload is true. When VP-V native_rgb_ingest is enabled, attach a RawRgb
+	// payload here (under m_queueMutex) so render and de-judder unpack them on the GPU through
+	// the same GpuRgbUnpack route as R12B / R12L / r210 without modifying Bill's renderer.
+	if (!queued.converted && queued.state && !queued.state->dolbyVisionTunnel &&
+		queued.frame.GetData() &&
+		IsNativeRgbUpload(queued.state->videoFrameEncoding, r.m_videoConversionOverride, queued.state->dolbyVisionTunnel) &&
+		GpuRgbUnpack::Supports(queued.state->videoFrameEncoding) &&
+		s->rgbGpuWanted.load(std::memory_order_acquire) &&
+		!s->rgbGpuFailed.load(std::memory_order_acquire))
+	{
+		auto raw = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+		auto capture = std::make_shared<Vpv::Capture::PayloadExtension>();
+		queued.frame.SourceBufferAddRef();
+		const int held = ++*s->rawBuffersHeld;
+		int peak = s->rawBuffersPeak.load(std::memory_order_relaxed);
+		while (held > peak && !s->rawBuffersPeak.compare_exchange_weak(peak, held))
+		{
+		}
+		std::shared_ptr<std::atomic<int>> heldCounter = s->rawBuffersHeld;
+		capture->rawFrame = std::shared_ptr<VideoFrame>(
+			new VideoFrame(queued.frame),
+			[heldCounter](VideoFrame* f)
+			{
+				f->SourceBufferRelease();
+				delete f;
+				--*heldCounter;
+			});
+		capture->rawRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(*queued.state));
+		capture->rawBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(*queued.state));
+		capture->rawEncoding = queued.state->videoFrameEncoding;
+		capture->captureEncoding = queued.state->videoFrameEncoding;
+		raw->contract = GpuRgbUnpack::Contract(queued.state->videoFrameEncoding);
+		const int rangeOverride =
+			s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+		capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(
+			raw->contract.sampleRange == VideoFrameSampleRange::FULL,
+			rangeOverride);
+		capture->rawBt2020 = queued.state->colorspace == ColorSpace::BT_2020;
+		raw->extension = std::move(capture);
+		queued.converted = std::move(raw);
+	}
+
+	RendererExtension::IngressContext ic;
+	ic.host = s;
+	ic.seq = static_cast<int64_t>(queued.sourceSequence);
+	ic.queueGeneration = static_cast<int64_t>(queued.generation);
+	ic.stateKey = reinterpret_cast<uintptr_t>(queued.state.p);
+	ic.formatKey = queued.activePictureIdentity.sourceFormatGeneration;
+	ic.frameCounter = static_cast<int64_t>(queued.frame.GetCounter());
+	ic.timestamp = static_cast<int64_t>(queued.frame.GetTimingTimestamp());
+	ic.ticksPerSecond = r.m_timingClock ?
+		static_cast<int64_t>(r.m_timingClock->TimingClockTicksPerSecond()) : 0;
+	ic.gapBefore = meta.gapBefore;
+	ic.gapFrames = meta.gapFrames;
+	ic.gapCause = meta.gapCause;
+	ic.discontinuity = queued.frame.IsSourceDiscontinuity();
+	ic.fromFile = false;
+	ic.measuredRateHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+	ic.overflowSuccessor = static_cast<int64_t>(overflowSuccessorSeq);
+	RendererExtension::Ingress(ic);
+}
+
+// VPV-GATED
+bool VpvHostAccess::ConvertFrame(
+	LibplaceboVideoRenderer& r,
+	const VideoFrame& frame,
+	const void* statePtr,
+	void* convertedPtr,
+	std::string& error)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	const std::shared_ptr<ImplState> sHold = VpvHostStore::FindImplShared(r.m_impl.get());
+	ImplState* const s = sHold.get();
+	if (!s)
+		return false;
+	RendererExtension::ConvertContext cc;
+	cc.frame = &frame;
+	cc.state = statePtr;
+	cc.payload = convertedPtr;
+	cc.hostObject = &r;
+	cc.error = &error;
+	const bool handled = RendererExtension::OnConvertedFrame(s, cc);
+	if (handled && !error.empty())
+		throw std::runtime_error(error);
+	return handled;
+}
+
+// VPV-GATED
+void VpvHostAccess::OnConvertedPublished(
+	LibplaceboVideoRenderer& r,
+	bool ok,
+	const VideoFrame& frame,
+	const void* statePtr,
+	uint64_t sequence)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	const std::shared_ptr<ImplState> sHold = rs ? rs->FindImplShared() : std::shared_ptr<ImplState>();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+
+	std::shared_ptr<void> publishedExtension;
+	LibplaceboVideoRenderer::QueuedFrame analysed;
+	VpvQueuedFrameMeta analysedMeta;
+	bool analyse = false;
+	if (ok)
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		for (auto& entry : r.m_frameQueue)
+		{
+			if (entry.sourceSequence != sequence)
+				continue;
+			if (entry.converted && Vpv::Capture::EarlyUploadDue(entry.converted->extension))
+				publishedExtension = entry.converted->extension;
+			if (s->frameAnalysis.Enabled() && entry.state)
+			{
+				analysed = entry;
+				analysed.frame.SourceBufferAddRef();
+				const auto it = rs->m_frameMeta.find(sequence);
+				if (it != rs->m_frameMeta.end())
+					analysedMeta = it->second;
+				analyse = true;
+			}
+			break;
+		}
+	}
+
+	if (ok && publishedExtension)
+	{
+		RendererExtension::PublishView pv;
+		pv.frame = &frame;
+		pv.state = statePtr;
+		pv.extension = std::move(publishedExtension);
+		RendererExtension::AfterPublish(s, pv);
+	}
+
+	if (!analyse)
+		return;
+
+	std::string prepareErr;
+	try
+	{
+		const VideoState& analysedState = *analysed.state;
+		if (analysedState.displayMode)
+		{
+			const auto prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+				analysed.frame,
+				analysedState,
+				analysed.converted,
+				analysed.analysis,
+				AnalysisSourceProfile::QueuedCapture,
+				analysed.activePictureIdentity.sourceFormatGeneration,
+				false,
+				analysedState.dolbyVisionTunnel);
+			if (!s->pipelineSlots.OriginalPathway())
+			{
+				const FrameAnalysis::Cadence cadenceRecord =
+					Vpv::Ingress::ToRecord(analysedMeta.cadenceFacts);
+				s->frameAnalysis.OnArrival(
+					analysed.sourceSequence,
+					prepared.source,
+					FrameAnalysis::Rect{},
+					analysedMeta.arrivalQpc,
+					analysed.cadenceRepeat,
+					analysedMeta.cadenceFacts.valid ? &cadenceRecord : nullptr);
+			}
+		}
+	}
+	catch (const std::exception& e)
+	{
+		prepareErr = std::string("frame skipped: ") + e.what();
+		// VPV-FALLBACK frame_analysis: reported via s->EngageFallback(FrameAnalysis::kFallbackId, prepareErr) below
+		DebugLog::Log(
+			"Frame analysis: frame %llu skipped: %s",
+			static_cast<unsigned long long>(sequence),
+			e.what());
+	}
+	analysed.frame.SourceBufferRelease();
+	std::string behind;
+	if (!prepareErr.empty())
+		s->EngageFallback(FrameAnalysis::kFallbackId, prepareErr);
+	else if (s->frameAnalysis.FallbackReason(behind))
+		s->EngageFallback(FrameAnalysis::kFallbackId, behind);
+	else
+		s->ReleaseFallback(FrameAnalysis::kFallbackId);
+}
+
+// =========================================================================
+// 7. S2: RenderLoop Lookahead, Dequeue, Output Planning & Queue Target
+// =========================================================================
+
+// VPV-GATED
+void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	ImplState* s = rs.FindImpl();
+	if (!s)
+		return;
+	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
+	s->queuedFutureFrames.store(futureCount, std::memory_order_release);
+	const size_t target = r.PrefillTargetLocked();
+	s->queueAheadCapacity.store(
+		static_cast<int>(target > 1 ? target - 1 : 0),
+		std::memory_order_release);
+	s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
+		1,
+		std::memory_order_relaxed);
+
+	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames);
+	if (r.m_frameQueue.size() >= 2)
+	{
+		const auto producer = std::atomic_load(&s->vectorEngine.motionProducer);
+		if (producer && producer->Running())
+		{
+			struct OnDemandIdentity
+			{
+				uint64_t sourceFormatGeneration = 0;
+			};
+			struct OnDemandSlot
+			{
+				bool cadenceRepeat = false;
+				bool state = false;
+				bool fileMotionOff = false;
+				bool filmUpdate = false;
+				bool gapBefore = false;
+				uint64_t generation = 0;
+				uint64_t sourceSequence = 0;
+				double filmHz = 0.0;
+				OnDemandIdentity activePictureIdentity;
+				decltype(r.m_frameQueue.front().analysis) analysis;
+			};
+			struct OnDemandHead
+			{
+				using value_type = OnDemandSlot;
+				std::array<OnDemandSlot, static_cast<size_t>(MotionAhead::kOnDemandMaxLookAhead) + 1> slots;
+				size_t count = 0;
+				size_t size() const { return count; }
+				const OnDemandSlot& operator[](size_t index) const { return slots[index]; }
+			} onDemandHead;
+			const size_t limit = (std::min)(r.m_frameQueue.size(), onDemandHead.slots.size());
+			for (size_t index = 0; index < limit; ++index)
+			{
+				const auto& q = r.m_frameQueue[index];
+				auto& slot = onDemandHead.slots[index];
+				slot.cadenceRepeat = q.cadenceRepeat;
+				slot.state = (q.state != nullptr);
+				slot.generation = q.generation;
+				slot.sourceSequence = q.sourceSequence;
+				slot.activePictureIdentity.sourceFormatGeneration = q.activePictureIdentity.sourceFormatGeneration;
+				slot.analysis = q.analysis;
+				const auto metaIt = rs.m_frameMeta.find(q.sourceSequence);
+				if (metaIt != rs.m_frameMeta.end())
+				{
+					slot.fileMotionOff = metaIt->second.fileMotionOff;
+					slot.filmUpdate = metaIt->second.filmUpdate;
+					slot.gapBefore = metaIt->second.gapBefore;
+					slot.filmHz = metaIt->second.filmHz;
+				}
+			}
+			onDemandHead.count = limit;
+			MotionAhead::StageOnDemandAtWalk(s, onDemandHead);
+		}
+	}
+	for (auto& ahead : rs.m_motionAheadFrames)
+	{
+		const auto metaIt = rs.m_frameMeta.find(ahead.sourceSequence);
+		if (metaIt != rs.m_frameMeta.end())
+		{
+			ahead.filmHz = metaIt->second.filmHz;
+			ahead.arrivalQpc = metaIt->second.arrivalQpc;
+			ahead.gapBefore = metaIt->second.gapBefore;
+			ahead.filmUpdate = metaIt->second.filmUpdate;
+		}
+		VideoFrameEncoding enc = ahead.converted
+			? Vpv::Capture::CaptureEncodingOf(*ahead.converted)
+			: VideoFrameEncoding::UNKNOWN;
+		if (enc == VideoFrameEncoding::UNKNOWN && ahead.state)
+			enc = ahead.state->videoFrameEncoding;
+		ahead.payloadCaptureEncoding = enc;
+	}
+	if (s->sourceAutoActive.load(std::memory_order_acquire))
+	{
+		for (size_t index = 1;
+			index < r.m_frameQueue.size() && rs.m_sourceAheadFrames.size() < 4;
+			++index)
+		{
+			if (r.m_frameQueue[index].cadenceRepeat || !r.m_frameQueue[index].state)
+				continue;
+			rs.m_sourceAheadFrames.push_back(r.m_frameQueue[index]);
+			rs.m_sourceAheadFrames.back().frame.SourceBufferAddRef();
+		}
+	}
+}
+
+// VPV-GATED
+void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	if (!s)
+		return;
+
+	if (!rs->m_motionAheadFrames.empty())
+	{
+		const auto handoffStarted = SteadyClock::now();
+		MotionAhead::AheadView<
+			ImplState,
+			RendererState::VpvMotionAheadFrame,
+			ITimingClock> aheadView{
+			*s,
+			rs->m_motionAheadFrames,
+			r.m_timingClock,
+			r.m_measuredFrameRate
+		};
+		MotionAhead::RunQueueWalk(aheadView);
+		for (auto& ahead : rs->m_motionAheadFrames)
+			ahead.frame.SourceBufferRelease();
+		rs->m_motionAheadFrames.clear();
+		const double handoffMs =
+			std::chrono::duration<double, std::milli>(SteadyClock::now() - handoffStarted).count();
+		s->motionHandoffMaxMs = (std::max)(
+			s->motionHandoffMaxMs.load(std::memory_order_relaxed),
+			handoffMs);
+		s->motionHandoffTotalMs =
+			s->motionHandoffTotalMs.load(std::memory_order_relaxed) + handoffMs;
+		s->motionHandoffCount.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	if (!rs->m_sourceAheadFrames.empty())
+	{
+		SourceResolution::SourceAheadView<
+			ImplState,
+			LibplaceboVideoRenderer::QueuedFrame> sourceView{
+			*s,
+			rs->m_sourceAheadFrames
+		};
+		SourceResolution::RunAheadWalk(sourceView);
+		if (!s->sourceAheadLogged)
+		{
+			s->sourceAheadLogged = true;
+			DebugLog::Log(
+				"Source resolution look-ahead: watching %zu queued frame(s) ahead",
+				rs->m_sourceAheadFrames.size());
+		}
+		for (auto& ahead : rs->m_sourceAheadFrames)
+			ahead.frame.SourceBufferRelease();
+		rs->m_sourceAheadFrames.clear();
+	}
+	s->shaderCompile.Mark(s->cache, "preview ahead walks");   // L2 stage A gap mark
+}
+
+// VPV-GATED
+void VpvHostAccess::OnFrameDequeued(
+	LibplaceboVideoRenderer& r,
+	const void* statePtr,
+	const VideoFrame& frame,
+	uint64_t sourceSequence,
+	uint64_t frameGeneration)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
+	const bool discontinuity = frame.IsSourceDiscontinuity();
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_fileSlotGate.Notify();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* const s = sHold.get();
+	if (!s)
+		return;
+	s->ownerRenderer = &r;
+	const uint64_t prevSourceSequence = s->currentSourceSequence;
+	s->currentSourceSequence = sourceSequence;
+	s->currentFrameGeneration = frameGeneration;
+
+	VpvQueuedFrameMeta dequeuedMeta;
+	{
+		std::lock_guard<std::mutex> queueGuard(r.m_queueMutex);
+		const auto it = rs.m_frameMeta.find(sourceSequence);
+		if (it != rs.m_frameMeta.end())
+		{
+			dequeuedMeta = it->second;
+			rs.m_frameMeta.erase(it);
+			s->drawFileNominalRange = dequeuedMeta.fileFrame
+				? dequeuedMeta.fileNominalRange
+				: FileFrameTiming::kNominalRangeUnknown;
+		}
+		else if (sourceSequence != prevSourceSequence)
+		{
+			s->drawFileNominalRange = FileFrameTiming::kNominalRangeUnknown;
+		}
+		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_frameMeta, sourceSequence);
+		// Inspect next/ahead queued frames for de-judder B and C pairs.
+		s->repeatNextQueued = !r.m_frameQueue.empty() &&
+			r.m_frameQueue.front().cadenceRepeat &&
+			r.m_frameQueue.front().sourceSequence == sourceSequence;
+		s->dejudderNextConvertedPayload.reset();
+		s->dejudderNextSourceSequence = 0;
+		s->dejudderNextPts = 0.0;
+		s->dejudderAheadPayload.reset();
+		s->dejudderAheadPayloadSequence = 0;
+		s->vpFillNextSequence = 0;
+		s->vpFillGapFrames = 0;
+		s->vpGapFillStandalone = false;
+
+		auto metaOf = [&rs](uint64_t seq) -> const VpvQueuedFrameMeta* {
+			const auto found = rs.m_frameMeta.find(seq);
+			return found != rs.m_frameMeta.end() ? &found->second : nullptr;
+		};
+		if (!r.m_frameQueue.empty() && !dequeuedMeta.fileMotionOff)
+		{
+			const VpvQueuedFrameMeta* const frontMeta = metaOf(r.m_frameQueue.front().sourceSequence);
+			const bool frontMotionOff = frontMeta && frontMeta->fileMotionOff;
+			if (!frontMotionOff)
+			{
+				LARGE_INTEGER qpcFrequencyPair{};
+				const bool qpcKnown =
+					QueryPerformanceFrequency(&qpcFrequencyPair) && qpcFrequencyPair.QuadPart > 0;
+				const double measuredHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+				const double pairRateHz = dequeuedMeta.filmHz > 0.0 ? dequeuedMeta.filmHz :
+					measuredHz > 0.0 ? measuredHz :
+					(state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0);
+				auto frameTime = [&](uint64_t seq, double filmHz, bool isFileFrame,
+					int64_t arrival, const VideoFrame& f) -> double {
+					if ((filmHz > 0.0 || isFileFrame) && arrival > 0 && qpcKnown)
+						return static_cast<double>(arrival) / static_cast<double>(qpcFrequencyPair.QuadPart);
+					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+					{
+						return static_cast<double>(f.GetTimingTimestamp()) /
+							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+					}
+					return pairRateHz > 0.0 ? static_cast<double>(seq) / pairRateHz : 0.0;
+				};
+				const bool interpolatingNow = s->interpolating;
+				const bool frontFilmUpdate = frontMeta && frontMeta->filmUpdate;
+				const bool frontGapBefore = frontMeta && frontMeta->gapBefore;
+				const VpvQueuedFrameMeta* const secondMeta =
+					r.m_frameQueue.size() >= 2 ? metaOf(r.m_frameQueue[1].sourceSequence) : nullptr;
+				const bool secondFilmUpdate = secondMeta && secondMeta->filmUpdate;
+				const bool skipUpdate = interpolatingNow && frontFilmUpdate &&
+					r.m_frameQueue.size() >= 2 && !frontGapBefore && !secondFilmUpdate;
+				const auto& next = skipUpdate ? r.m_frameQueue[1] : r.m_frameQueue.front();
+				const VpvQueuedFrameMeta* const nextMeta = skipUpdate ? secondMeta : frontMeta;
+				const double nextFilmHz = nextMeta ? nextMeta->filmHz : 0.0;
+				const int64_t nextArrivalQpc = nextMeta ? nextMeta->arrivalQpc : 0;
+				const bool nextFileFrame = nextMeta && nextMeta->fileFrame;
+				const bool nextGapBefore = nextMeta && nextMeta->gapBefore;
+				const uint32_t nextGapFrames = nextMeta ? nextMeta->gapFrames : 0;
+				const bool nextFilmUpdate = nextMeta && nextMeta->filmUpdate;
+				const bool nextFileMotionOff = nextMeta && nextMeta->fileMotionOff;
+
+				const double timeA = frameTime(
+					sourceSequence, dequeuedMeta.filmHz, dequeuedMeta.fileFrame,
+					dequeuedMeta.arrivalQpc, frame);
+				const double timeB = frameTime(
+					next.sourceSequence, nextFilmHz, nextFileFrame, nextArrivalQpc, next.frame);
+				const int maxSpan = InterpolationTimeline::MaxPairSpanFrames(
+					pairRateHz, s->TimelineDisplayHz(), s->vpvSettings.generalRateFixes);
+				const bool spanOk = pairRateHz > 0.0 && timeA > 0.0 && timeB > timeA &&
+					timeB - timeA <= (maxSpan + 0.25) / pairRateHz;
+				const bool fillGap = InterpolationTimeline::GapFillPair(
+					nextGapBefore, s->vpvSettings.interpolationFillGaps, nextGapFrames, spanOk,
+					s->lowLatencyQueueActive.load(std::memory_order_acquire), maxSpan);
+				const bool gapFillStandalone =
+					InterpolationTimeline::GapFillStandalone(fillGap, interpolatingNow);
+				const bool timeAFromQpc = (dequeuedMeta.filmHz > 0.0 || dequeuedMeta.fileFrame) &&
+					dequeuedMeta.arrivalQpc > 0 && qpcKnown;
+				const bool timeBFromQpc = (nextFilmHz > 0.0 || nextFileFrame) &&
+					nextArrivalQpc > 0 && qpcKnown;
+				const bool adjacentOk = fillGap || !s->vpvSettings.timingContinuityFixes ||
+					CaptureTimestampGap::AdjacentPairTimes(
+						timeA, timeAFromQpc, timeB, timeBFromQpc, pairRateHz);
+
+				if (!nextFileMotionOff &&
+					next.generation == frameGeneration && !next.cadenceRepeat &&
+					(!nextGapBefore || fillGap) && !nextFilmUpdate &&
+					(!skipUpdate || spanOk) && adjacentOk &&
+					next.sourceSequence != sourceSequence && next.converted &&
+					VpvLvrUtil::SameDejudderVideoState(state, next.state))
+				{
+					s->dejudderNextConvertedPayload = next.converted;
+					s->dejudderNextSourceSequence = next.sourceSequence;
+					s->dejudderNextPts = timeB;
+					s->vpFillNextSequence = (fillGap || skipUpdate) ? next.sourceSequence : 0;
+					s->vpFillMaxSpan = maxSpan;
+					s->vpFillGapFrames = fillGap ? nextGapFrames : 0;
+					s->vpGapFillStandalone = gapFillStandalone;
+					if (fillGap && ++s->vpGapPairs <= 20)
+					{
+						DebugLog::Log(
+							"Interpolation: gap pair across %u missed frame(s) (interpolation_fill_gaps)",
+							static_cast<unsigned>(nextGapFrames));
+					}
+				}
+				else if (nextGapBefore && s->vpvSettings.interpolationFillGaps &&
+					++s->vpGapPairsRefused <= 20)
+				{
+					DebugLog::Log(
+						"Interpolation: gap not paired (%u missed, span ok %d (%.1f ms at %.3f Hz), fill %d, "
+						"generation %d, repeat %d, update %d, adjacent %d, converted %d, same state %d, low latency %d)",
+						static_cast<unsigned>(nextGapFrames), spanOk ? 1 : 0, (timeB - timeA) * 1000.0, pairRateHz,
+						fillGap ? 1 : 0, next.generation == frameGeneration ? 1 : 0, next.cadenceRepeat ? 1 : 0,
+						nextFilmUpdate ? 1 : 0, adjacentOk ? 1 : 0, next.converted ? 1 : 0,
+						VpvLvrUtil::SameDejudderVideoState(state, next.state) ? 1 : 0,
+						s->lowLatencyQueueActive.load(std::memory_order_acquire) ? 1 : 0);
+				}
+			}
+		}
+
+		if (s->dejudderNextConvertedPayload && r.m_frameQueue.size() >= 2)
+		{
+			const auto& after = r.m_frameQueue[1];
+			const VpvQueuedFrameMeta* const afterMeta = metaOf(after.sourceSequence);
+			const bool afterGapBefore = afterMeta && afterMeta->gapBefore;
+			const bool afterFilmUpdate = afterMeta && afterMeta->filmUpdate;
+			const bool afterFileMotionOff = afterMeta && afterMeta->fileMotionOff;
+			const bool historyFixes = s->vpvSettings.motionHistoryFixes;
+			bool afterAdjacent = true;
+			if (historyFixes && after.converted && s->dejudderNextConvertedPayload)
+			{
+				LARGE_INTEGER qpcFrequencyAfter{};
+				const bool qpcKnownAfter =
+					QueryPerformanceFrequency(&qpcFrequencyAfter) && qpcFrequencyAfter.QuadPart > 0;
+				auto queuedTime = [&](
+					const LibplaceboVideoRenderer::QueuedFrame& q,
+					const VpvQueuedFrameMeta* m,
+					double fallbackRateHz) -> double {
+					if (m && (m->filmHz > 0.0 || m->fileFrame) && m->arrivalQpc > 0 && qpcKnownAfter)
+						return static_cast<double>(m->arrivalQpc) / static_cast<double>(qpcFrequencyAfter.QuadPart);
+					if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+					{
+						return static_cast<double>(q.frame.GetTimingTimestamp()) /
+							static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+					}
+					return fallbackRateHz > 0.0 ? static_cast<double>(q.sourceSequence) / fallbackRateHz : 0.0;
+				};
+				const LibplaceboVideoRenderer::QueuedFrame* nextQueued = nullptr;
+				const VpvQueuedFrameMeta* nextQueuedMeta = nullptr;
+				for (size_t i = 0; i < r.m_frameQueue.size() && i < 2; ++i)
+				{
+					if (r.m_frameQueue[i].sourceSequence == s->dejudderNextSourceSequence)
+					{
+						nextQueued = &r.m_frameQueue[i];
+						nextQueuedMeta = metaOf(r.m_frameQueue[i].sourceSequence);
+					}
+				}
+				if (nextQueued && s->vpvSettings.timingContinuityFixes)
+				{
+					const double afterFilmHz = afterMeta ? afterMeta->filmHz : 0.0;
+					const double measuredHz = r.m_measuredFrameRate.load(std::memory_order_relaxed);
+					const double afterRateHz = afterFilmHz > 0.0 ? afterFilmHz :
+						measuredHz > 0.0 ? measuredHz :
+						(state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0);
+					const bool nextFromQpc = nextQueuedMeta &&
+						(nextQueuedMeta->filmHz > 0.0 || nextQueuedMeta->fileFrame) &&
+						nextQueuedMeta->arrivalQpc > 0 && qpcKnownAfter;
+					const bool afterFromQpc = afterMeta &&
+						(afterFilmHz > 0.0 || afterMeta->fileFrame) &&
+						afterMeta->arrivalQpc > 0 && qpcKnownAfter;
+					afterAdjacent = CaptureTimestampGap::AdjacentPairTimes(
+						queuedTime(*nextQueued, nextQueuedMeta, afterRateHz),
+						nextFromQpc,
+						queuedTime(after, afterMeta, afterRateHz),
+						afterFromQpc,
+						afterRateHz);
+				}
+				auto classifyDv = [&](const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload& p) {
+					const VideoFrameEncoding capEnc = Vpv::Capture::CaptureEncodingOf(p);
+					const VideoFrameEncoding enc = capEnc != VideoFrameEncoding::UNKNOWN
+						? capEnc
+						: (state ? state->videoFrameEncoding : VideoFrameEncoding::UNKNOWN);
+					const bool sdrFallbackRenders =
+						enc == VideoFrameEncoding::R210 ||
+						(s->vpvSettings.dvTunnelFixes &&
+							(enc == VideoFrameEncoding::R10b || enc == VideoFrameEncoding::R10l));
+					return DejudderPolicy::ClassifyDolbyVisionFrame(
+						p.dolby.valid,
+						p.dolby.requiresBlackFrame,
+						p.dolby.allowSdrFallback,
+						p.dolby.rgbBitAlignment == 1 || p.dolby.rgbBitAlignment == 2,
+						sdrFallbackRenders);
+				};
+				afterAdjacent = afterAdjacent && DejudderPolicy::DolbyVisionPairTrusted(
+					state && state->dolbyVisionTunnel,
+					classifyDv(*s->dejudderNextConvertedPayload),
+					classifyDv(*after.converted),
+					DejudderPolicy::DolbyVisionMatricesOf(s->dejudderNextConvertedPayload->dolby),
+					DejudderPolicy::DolbyVisionMatricesOf(after.converted->dolby),
+					true);
+			}
+			if (!afterFileMotionOff &&
+				after.generation == frameGeneration && !after.cadenceRepeat &&
+				!afterGapBefore && !afterFilmUpdate &&
+				after.sourceSequence != s->dejudderNextSourceSequence &&
+				after.sourceSequence != sourceSequence &&
+				after.converted && VpvLvrUtil::SameDejudderVideoState(state, after.state) &&
+				afterAdjacent)
+			{
+				s->dejudderAheadPayload = after.converted;
+				s->dejudderAheadPayloadSequence = after.sourceSequence;
+			}
+		}
+	}
+	rs.m_currentFrameMeta = dequeuedMeta;
+	s->currentCallbackQpc = dequeuedMeta.callbackQpc;
+	s->dejudderArrivalQpc = dequeuedMeta.arrivalQpc;
+	s->dejudderArrivalIsFrameStart = dequeuedMeta.arrivalIsFrameStart;
+	s->pulldownFilmHz = dequeuedMeta.filmHz;
+	s->fileFrameSource = dequeuedMeta.fileFrame;
+
+	// Fix soak-shader: finished warm-up blobs enter the shared cache BETWEEN windows, on the VP-V pathway only (this spot also runs on
+	// the Original pathway; the blob stays published until the first VP-V frame after a return).
+	const bool originalOnDequeue = s->pipelineSlots.OriginalPathway();
+	// L2-A-M1: attach compile attribution to PassTimerHook on the VP-V pathway only so Original does zero extra pl_cache reads.
+	s->passTimerHook.AttachCompileCounter(originalOnDequeue ? nullptr : &s->shaderCompile, originalOnDequeue ? nullptr : s->cache);
+	if (!originalOnDequeue)
+	{
+		LoadTestShaderCacheOverrideOnce(*s);
+		// Close any leaked open window BEFORE adopting worker warm-up blobs so adopted worker shaders can never
+		// be billed to the leaked window as render compiles.
+		ShaderCompileCounter::FrameResult leakedCompile = s->shaderCompile.CloseLeakedWindow(s->cache);
+		s->rebaseWarmup.Adopt(s->shaderCompile, s->cache);
+		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
+		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
+		// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
+		ShaderCompileCounter::FrameResult beginLeaked;
+		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &beginLeaked, sourceSequence);
+		if (!leakedCompile.grew && beginLeaked.grew)
+			leakedCompile = beginLeaked;
+		if (leakedCompile.logLine)
+			DebugLog::Log("%s", ShaderCompileCounter::FormatCompileLine(
+				leakedCompile.added, static_cast<unsigned long long>(leakedCompile.sequence), leakedCompile.stages).c_str());
+		if (leakedCompile.summaryLine)
+			DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+				static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));
+		if (gapCompile.logLine)
+			DebugLog::Log("%s", ShaderCompileCounter::FormatGapLine(gapCompile.added, sourceSequence, gapCompile.stages).c_str());
+		if (gapCompile.summaryLine)
+			DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
+				static_cast<unsigned long long>(s->shaderCompile.Snapshot().renderCompiles));
+	}
+	const int frameW = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameWidth()) : 0;
+	const int frameH = (state && state->displayMode) ? static_cast<int>(state->displayMode->FrameHeight()) : 0;
+	// On capture_path: gpu (fast queue pop racing OnConvertedPublished) and NativeRgb GPU ingest (which bypasses
+	// ConversionLoop), OnConvertedPublished can miss delivering the CPU SourceFrameView before Begin/AnalyzeScene.
+	// Deliver from the dequeued host-RAM VideoFrame synchronously only when the analysis lane is expected,
+	// the tap wants frames, and seq is not yet present.
+	if (!originalOnDequeue && sourceSequence > 0 && state && state->displayMode && !state->dolbyVisionTunnel &&
+		frame.GetData() && VpFrameAnalysis::SourceFrameTap::Wants(s))
+	{
+		Vpv::Skeleton::IExternalDemand* const tapDemand = Vpv::Skeleton::Demand();
+		if (tapDemand && tapDemand->LaneExpected(s) && !tapDemand->HasSourceFrame(s, sourceSequence))
+		{
+			try
+			{
+				const auto tmpCache = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>();
+				VpvPreparedAnalysisFrame prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
+					frame,
+					*state,
+					nullptr,
+					tmpCache,
+					AnalysisSourceProfile::QueuedCapture,
+					frameGeneration,
+					false,
+					false);
+				if (prepared.source.IsValid())
+				{
+					prepared.source.limitedDomain = s->vpvSettings.sourceCodingFixes;
+					prepared.source.fullRangeYuv = prepared.source.limitedDomain &&
+						prepared.source.range == AnalysisLumaRange::Full &&
+						prepared.source.format != AnalysisLumaFormat::NativeRgb &&
+						prepared.source.format != AnalysisLumaFormat::SdrTunnelRgb;
+					VpSkeleton::SourceFrameView view;
+					if (VpFrameAnalysis::SourceViewOf(prepared.source, view))
+					{
+						view.seq = sourceSequence;
+						VpFrameAnalysis::SourceFrameTap::Deliver(s, view);
+					}
+					else
+					{
+						VpFrameAnalysis::SourceFrameTap::NoteSkipped(s);
+					}
+				}
+			}
+			catch (...)
+			{
+				VpFrameAnalysis::SourceFrameTap::NoteSkipped(s);
+			}
+		}
+	}
+	RendererExtension::NotifyFrame(
+		RendererExtension::FramePhase::Begin,
+		s,
+		static_cast<int64_t>(sourceSequence),
+		0,
+		frameW,
+		frameH);
+	if (dequeuedMeta.gapBefore)
+	{
+		RendererExtension::NotifyQueue(
+			RendererExtension::QueueEvent::Gap,
+			s,
+			-1,
+			0,
+			0,
+			0,
+			dequeuedMeta.gapCause);
+	}
+	if (dequeuedMeta.fileDiscontinuity || discontinuity)
+	{
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Discontinuity, s);
+		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
+			dequeuedMeta.fileDiscontinuity ?
+				"file discontinuity (seek, step or rate change)" :
+				"source discontinuity");
+	}
+	if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
+		rs.m_motionLastState = nullptr;
+	if (rs.m_motionLastState && state &&
+		rs.m_motionLastState->valid && state->valid &&
+		!VpvLvrUtil::SameDejudderVideoState(rs.m_motionLastState, state))
+	{
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, s);
+	}
+	if (state)
+		rs.m_motionLastState = state;
+}
+
+// VPV-GATED
+MotionConfig::Settings VpvHostAccess::ResolveMotionEngine(
+	LibplaceboVideoRenderer& r,
+	const MotionConfig::Settings& billMotion)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return billMotion;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	ImplState* s = rs.FindImpl();
+	if (!s)
+		return billMotion;
+	s->ownerRenderer = &r;
+	s->hasResolvedMotionSettings = false;
+	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);
+	if (s->pipelineSlots.OriginalPathway())
+		return billMotion;
+	s->resolvedMotionSettings = s->ResolveMotionEngine(rs.m_currentFrameMeta.fileMotionOff);
+	s->hasResolvedMotionSettings = true;
+	return s->resolvedMotionSettings;
+}
+
+// VPV-GATED
+bool VpvHostAccess::TryResolvedMotionSettings(
+	const LibplaceboVideoRenderer& r,
+	MotionConfig::Settings& out)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	const ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	if (!s || !s->hasResolvedMotionSettings)
+		return false;
+	out = s->resolvedMotionSettings;
+	return true;
+}
+
+// VPV-GATED
+void VpvHostAccess::PlanOutputs(
+	LibplaceboVideoRenderer& r,
+	uint64_t sourceSequence,
+	uint64_t frameGeneration,
+	double captureRateHz,
+	const void* statePtr,
+	const VideoFrame& frame,
+	const void* convertedPayloadPtr,
+	size_t queueDepthAfterDequeue,
+	size_t desiredQueueDepth)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	const auto& state = *static_cast<const VideoStateComPtr*>(statePtr);
+	const auto& convertedPayload =
+		*static_cast<const std::shared_ptr<const LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>*>(
+			convertedPayloadPtr);
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	ImplState* s = rs.FindImpl();
+	if (!s)
+		return;
+	s->ownerRenderer = &r;
+	s->currentSourceSequence = sourceSequence;
+	s->currentFrameGeneration = frameGeneration;
+	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);
+	if (s->pipelineSlots.OriginalPathway())
+		return;
+
+	s->ReleaseFallback("display repeat");
+	s->CheckRenderAheadChainDepthLocked();
+	if (s->hdr10PlusResetPending.exchange(false, std::memory_order_acq_rel))
+	{
+		s->dvStage.ResetHdr10PlusState();
+		s->drawHasHdr10Plus = false;
+		s->drawHdr10Plus = Hdr10PlusMetadata{};
+	}
+	s->drawHasHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus;
+	s->drawHdr10Plus = rs.m_currentFrameMeta.hasHdr10Plus ? rs.m_currentFrameMeta.hdr10Plus : Hdr10PlusMetadata{};
+	const double signalHz = state && state->displayMode ? state->displayMode->RefreshRateHz() : 0.0;
+	const double contentHz = rs.m_currentFrameMeta.filmHz > 0.0 ?
+		rs.m_currentFrameMeta.filmHz : (captureRateHz > 0.0 ? captureRateHz : signalHz);
+	rs.UpdateQueueDelayHold(contentHz, signalHz > 0.0 ? signalHz : contentHz);
+	s->ApplyResyncLibplaceboFlush(sourceSequence);
+	s->currentFrameCounter = frame.GetCounter();
+	s->dejudderExtras.vpPlanInterlaced =
+		state && state->displayMode && state->displayMode->IsInterlaced();
+	const bool rawRgb = state && !state->dolbyVisionTunnel &&
+		s->vpvSettings.nativeRgbIngest &&
+		convertedPayload &&
+		Vpv::Capture::IsRaw(*convertedPayload) &&
+		GpuRgbUnpack::Supports(Vpv::Capture::RawEncodingOf(*convertedPayload));
+	const bool billNativeRgb = state && !state->dolbyVisionTunnel &&
+		r.m_videoConversionOverride == VideoConversionOverride::VIDEOCONVERSION_NONE &&
+		AlphaCanUseNativeRgbUpload(state->videoFrameEncoding);
+	const bool dvSdrFallback = state && state->dolbyVisionTunnel && convertedPayload &&
+		(DolbyVisionTunnelSdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby) ||
+		 (s->vpvSettings.dvTunnelFixes &&
+		  DolbyVisionTunnelR10SdrPassthrough(state->videoFrameEncoding, convertedPayload->dolby)));
+	s->dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
+	// The one owner of the DV metadata rows: decided before Bill's black branch so a black tunnel picture is listed.
+	const bool dvTunnelActive = state && state->dolbyVisionTunnel && !dvSdrFallback;
+	const VpvDolbyVisionMetadata dvPlanMeta = convertedPayload ?
+		Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
+	const bool dv12BitContainer = state && (state->videoFrameEncoding == VideoFrameEncoding::R12B ||
+		state->videoFrameEncoding == VideoFrameEncoding::R12L);
+	s->dvStage.OnTunnelState(dvTunnelActive, convertedPayload ? &dvPlanMeta : nullptr, dv12BitContainer);
+
+	double rawPts = 0.0;
+	LARGE_INTEGER qpcFreqFile{};
+	if (rs.m_currentFrameMeta.fileFrame && rs.m_currentFrameMeta.arrivalQpc > 0 &&
+		QueryPerformanceFrequency(&qpcFreqFile) && qpcFreqFile.QuadPart > 0)
+	{
+		rawPts = static_cast<double>(rs.m_currentFrameMeta.arrivalQpc) /
+			static_cast<double>(qpcFreqFile.QuadPart);
+	}
+	else if (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+	{
+		rawPts = static_cast<double>(frame.GetTimingTimestamp()) /
+			static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond());
+	}
+	else if (captureRateHz > 0.0)
+	{
+		rawPts = static_cast<double>(sourceSequence) / captureRateHz;
+	}
+
+	std::vector<double> plannedOutputs = s->temporalRenderer.outputs;
+	std::vector<double> plannedPhases;
+	RendererExtension::OutputPlan plan;
+	plan.seq = static_cast<int64_t>(sourceSequence);
+	plan.nextSeq = static_cast<int64_t>(s->dejudderNextSourceSequence);
+	plan.generation = static_cast<int64_t>(frameGeneration);
+	plan.ptsA = rawPts;
+	plan.ptsB = s->dejudderNextPts;
+	plan.filmHz = rs.m_currentFrameMeta.filmHz;
+	plan.captureHz = captureRateHz;
+	plan.arrivalQpc = rs.m_currentFrameMeta.arrivalQpc;
+	plan.discontinuity = frame.IsSourceDiscontinuity();
+	plan.fileFrame = rs.m_currentFrameMeta.fileFrame;
+	plan.queueDepthAfterDequeue = queueDepthAfterDequeue;
+	plan.desiredDepth = desiredQueueDepth;
+	plan.holdFraction = rs.CurrentQueueHoldFraction();
+	plan.queueTimingFixes = rs.m_queueTimingFixes.load(std::memory_order_relaxed);
+	plan.outputs = &plannedOutputs;
+	plan.phases = &plannedPhases;
+	const bool planned = RendererExtension::PlanOutputs(s, plan);
+	s->NoteTimelinePlanned(planned);
+	if (s->vpTimelineActive)
+		s->temporalRenderer.outputs = std::move(plannedOutputs);
+	s->vpPlannedPhases = std::move(plannedPhases);
+	s->vpPlannedDrawIndex = 0;
+	s->vpOutputPhase = (s->vpTimelineActive && !s->vpPlannedPhases.empty())
+		? s->vpPlannedPhases.front()
+		: 0.0;
+	// Wave B (T-A3): low-latency vsync scheduler & immediate counted slip strictly in Games / Competitive on VP-V
+	// (Standard, AvrSafe, and Original pathways stay 100% untouched).
+	const VpSkeleton::Admission::LatencyMode latencyMode = s->EffectiveLatencyMode();
+	if (VpQueueTiming::IsLowLatencyMode(latencyMode))
+	{
+		const bool disc = s->lowLatencyDiscontinuityPending.exchange(false, std::memory_order_acq_rel) ||
+			frame.IsSourceDiscontinuity() || rs.m_currentFrameMeta.fileDiscontinuity;
+		if (disc)
+		{
+			s->lowLatencyScheduler.OnDiscontinuity();
+			s->llHasPtsToQpcOffset = false;
+			s->llPtsToQpcOffsetSec = 0.0;
+			rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+		}
+		VpQueueTiming::LowLatency::FrameInput llin;
+		LARGE_INTEGER llFreq{};
+		const bool hasQpcFreq = QueryPerformanceFrequency(&llFreq) && llFreq.QuadPart > 0;
+		const double qpcFreq = hasQpcFreq ? static_cast<double>(llFreq.QuadPart) : 0.0;
+		const int64_t arrivalQpc = rs.m_currentFrameMeta.arrivalQpc;
+		const bool hasArrivalQpc = hasQpcFreq && arrivalQpc > 0;
+		const double arrivalSec = hasArrivalQpc ? (static_cast<double>(arrivalQpc) / qpcFreq) : 0.0;
+		// Put sourceTimeSeconds and arrivalTimeSeconds strictly on the SAME monotonic QPC epoch:
+		// for capture hardware PTS, capture the fixed (arrival0 - rawPts0) offset once per anchor so
+		// sourceTimeSeconds(k) - sourceTimeSeconds(0) == rawPts(k) - rawPts(0) (zero arrival jitter
+		// in vsync assignment) while targetVsyncTimeSeconds - arrivalTimeSeconds stays well-defined.
+		if (rs.m_currentFrameMeta.fileFrame)
+		{
+			llin.sourceTimeSeconds = rawPts;
+			llin.hasArrivalTime = hasArrivalQpc;
+			llin.arrivalTimeSeconds = arrivalSec;
+		}
+		else if (hasArrivalQpc)
+		{
+			if (!s->llHasPtsToQpcOffset)
+			{
+				s->llPtsToQpcOffsetSec = arrivalSec - rawPts;
+				s->llHasPtsToQpcOffset = true;
+			}
+			llin.sourceTimeSeconds = rawPts + s->llPtsToQpcOffsetSec;
+			llin.hasArrivalTime = true;
+			llin.arrivalTimeSeconds = arrivalSec;
+		}
+		else
+		{
+			llin.sourceTimeSeconds = rawPts;
+			llin.hasArrivalTime = false;
+		}
+		llin.sourceRateHz = contentHz;
+		llin.displayRateHz = s->TimelineDisplayHz();
+		llin.mode = latencyMode;
+		llin.currentQueueDepth = queueDepthAfterDequeue;
+		const VpQueueTiming::LowLatency::ScheduleDecision dec = s->lowLatencyScheduler.ScheduleFrame(llin);
+		s->lastLowLatencyDecision = dec;
+		// Publish anchored QPC grid for frame-K-specific bounded dequeue pacing in QueueDelayHold.inl.
+		{
+			ImplState::LowLatencyPaceAnchor nextAnchor;
+			const double ticksPerSec = (r.m_timingClock && r.m_timingClock->TimingClockTicksPerSecond() > 0)
+				? static_cast<double>(r.m_timingClock->TimingClockTicksPerSecond())
+				: 0.0;
+			if (dec.valid && hasArrivalQpc && ticksPerSec > 0.0 && !rs.m_currentFrameMeta.fileFrame && s->llHasPtsToQpcOffset)
+			{
+				nextAnchor.valid = true;
+				nextAnchor.anchorSourceQpcSec = llin.sourceTimeSeconds;
+				nextAnchor.anchorVsyncQpcSec = dec.targetVsyncTimeSeconds;
+				nextAnchor.ptsToQpcOffsetSec = s->llPtsToQpcOffsetSec;
+				nextAnchor.hasPtsOffset = true;
+				nextAnchor.maxHoldBoundSec = dec.maxHoldBoundSeconds;
+				nextAnchor.ticksPerSec = ticksPerSec;
+			}
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = nextAnchor;
+		}
+		// Wire repeatPriorVsyncs -> DXGI Present(1 + repeatPriorVsyncs) without tearing; NEVER Present(0).
+		s->lastLowLatencyRepeatVsyncs.store(
+			(dec.valid && !dec.dropFrame) ? dec.repeatPriorVsyncs : 0u,
+			std::memory_order_release);
+		// Wire immediate drop slip: drop 1 waiting source frame from m_frameQueue (or next enqueued frame in 0-depth Competitive).
+		if (dec.valid && dec.dropFrame && !rs.m_currentFrameMeta.fileFrame)
+		{
+			bool droppedNow = false;
+			{
+				std::lock_guard<std::mutex> queueLock(r.m_queueMutex);
+				if (!r.m_frameQueue.empty())
+				{
+					auto dropped = std::move(r.m_frameQueue.front());
+					r.m_frameQueue.pop_front();
+					rs.m_frameMeta.erase(dropped.sourceSequence);
+					r.m_activePictureTimeline.MarkDiscarded(
+						dropped.activePictureIdentity,
+						dropped.frame.GetCounter(),
+						ActivePictureDiscardReason::BacklogRecovery);
+					dropped.frame.SourceBufferRelease();
+					r.m_droppedFrames.fetch_add(1, std::memory_order_relaxed);
+					droppedNow = true;
+				}
+			}
+			if (droppedNow)
+				rs.m_fileSlotGate.Notify();
+			else
+				rs.m_pendingLowLatencyDrop.store(true, std::memory_order_release);
+		}
+		const bool hiccupDisabled = s->vpvSettings.interpolationFillGaps;
+		const bool tdDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive) ||
+			!s->vpvSettings.tdGamesMode;
+		const bool motionDisabled = (latencyMode == VpSkeleton::Admission::LatencyMode::Competitive);
+		s->SyncFallback(VpQueueTiming::LowLatency::ModeFallbackDecision(
+			latencyMode, hiccupDisabled, tdDisabled, motionDisabled));
+		s->SyncFallback(s->lowLatencyScheduler.SlipFallback());
+		const std::string ctrlLine = s->lowLatencyScheduler.CtrlILine(latencyMode);
+		{
+			std::lock_guard<std::mutex> guard(s->lowLatencyStatusMutex);
+			s->lowLatencyStatus = ctrlLine;
+		}
+	}
+}
+
+// VPV-GATED
+bool VpvHostAccess::KeepsDisplayRepeat(LibplaceboVideoRenderer& r, bool presentEveryVsync, bool mixing)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return true;
+	// No side effects while Bill's rule rejects the repeat cadence anyway: the "display repeat" notice must not engage.
+	if (!PresentationConfig::UseRepeatCadence(presentEveryVsync, mixing))
+		return true;
+	return !VpSchedulesRefreshes(r);
+}
+
+// VPV-GATED
+bool VpvHostAccess::VpSchedulesRefreshes(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	ImplState* s = VpvHostStore::FindImpl(r.m_impl.get());
+	if (!s)
+		return false;
+	const bool schedules = s->vpTimelineActive ||
+		(s->dejudderReason == DejudderPolicy::Reason::Active && s->dejudderExtrasAllowed);
+	if (schedules)
+	{
+		s->EngageFallback(
+			"display repeat",
+			"present_every_vsync paused: VP's per-refresh timeline / de-judder extras schedule the refreshes");
+	}
+	else
+	{
+		s->ReleaseFallback("display repeat");
+	}
+	return schedules;
+}
+
+// VPV-GATED
+bool VpvHostAccess::TryPresentCalibrationPattern(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	RendererState* rs = VpvHostStore::FindRenderer(&r);
+	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	if (!s || !CalibrationLutHost::IsTakingOver(rs->m_calibrationPatternActive))
+		return false;
+	const auto takeOver = CalibrationLutHost::TakeOverPresentation(
+		rs->m_calibrationPatternActive,
+		{ r.m_queueMutex, r.m_stopRequested, r.m_queueChanged, s->renderMutex,
+		  [s]() { return s->PresentCalibrationPattern(); } });
+	return takeOver != CalibrationLutHost::TakeOver::NotTaking;
+}
+
+// VPV-GATED
+bool VpvHostAccess::WaitForDequeueLocked(
+	LibplaceboVideoRenderer& r,
+	std::unique_lock<std::mutex>& lock,
+	bool alreadyReady,
+	bool wakeOnCalibrationPattern)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	// Bill's own wait statements follow this call at both sites (the Original pathway runs exactly those).
+	// A false return on the VP-V pathway leaves m_stopRequested || CanDequeueLocked() true under the same lock
+	// (the checks at the end of this function), so Bill's wait predicate is already satisfied and never blocks.
+	if (originalPathway)
+		return false;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	static_cast<void>(alreadyReady);
+	// RC4: honour HoldTicksUntilDueLocked() / FileHeadTicksUntilDueLocked() on both the preview
+	// site (even when alreadyReady == true) and the dequeue site so delay-budget holds apply cleanly.
+	rs.WaitForDequeueLocked(lock, wakeOnCalibrationPattern);
+	if (r.m_stopRequested)
+	{
+		r.m_previewWaiting = false;
+		return false;
+	}
+	if ((wakeOnCalibrationPattern &&
+			CalibrationLutHost::IsTakingOver(rs.m_calibrationPatternActive)) ||
+		!r.CanDequeueLocked())
+	{
+		r.m_previewWaiting = false;
+		return true;
+	}
+	return false;
+}
+
+// VPV-GATED
+bool VpvHostAccess::TryResolveQueueTarget(
+	const LibplaceboVideoRenderer& r,
+	size_t& out)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return false;
+	// Re-entry guard: the nested PrefillTargetLocked() below returns Bill's own expression.
+	thread_local bool resolving = false;
+	if (resolving)
+		return false;
+	struct ResolvingScope
+	{
+		ResolvingScope() { resolving = true; }
+		~ResolvingScope() { resolving = false; }
+	};
+	size_t billTarget = 0;
+	{
+		const ResolvingScope scope;
+		billTarget = r.PrefillTargetLocked();
+	}
+	RendererExtension::QueueTargetContext qc;
+	qc.desired = r.m_frameQueueDesiredDepth;
+	qc.capacity = r.m_frameQueueMaxSize;
+	out = RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	return true;
+}
+
+
+// VPV-GATED: runs before Bill's OnVideoFrame / UpdateFrameRateAndPPM on VP-V pathway only.
+// Returns a scope guard that unconditionally clears m_ingressClassifiedBeforeRate when OnVideoFrame exits.
+VpvS3FrameGuard VpvHostAccess::BeforeVideoFrame(LibplaceboVideoRenderer& r, VideoFrame& videoFrame)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return VpvS3FrameGuard{};
+	if (r.m_state.load(std::memory_order_acquire) != ::RendererState::RENDERSTATE_RENDERING)
+		return VpvS3FrameGuard{};
+	uint64_t enqueueGeneration = 0;
+	{
+		std::lock_guard<std::mutex> guard(r.m_queueMutex);
+		if (r.m_stopRequested)
+			return VpvS3FrameGuard{};
+		enqueueGeneration = r.m_queueGeneration;
+	}
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.IngressCountersBefore();
+	rs.IngressClassifyTimestamp(videoFrame, enqueueGeneration, true);
+	rs.m_ingressClassifiedBeforeRate = true;
+	return VpvS3FrameGuard(&rs, &ClearIngressClassifiedFlag);
+}
+
+// VpvHostAccess::BeforeStop, AfterRetire, and BeforeRendererDestroying moved to
+// src/VP-V/host/LvrHostTeardown.cpp (SCO-S-3 centralized 7-stage teardown engine).
+
+// VPV-GATED
+void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
+	{
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Reset, s.get());
+		s->motionLastStateReset.store(true, std::memory_order_release);
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s.get());
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
+	}
+	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
+}
+
+// VPV-GATED
+void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
+{
+	const bool originalPathway = OriginalPathwayOf(r);
+	if (originalPathway)
+		return;
+	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.m_ingressTimestampResetEpoch.fetch_add(1, std::memory_order_release);
+	rs.ClearPendingHdr10Plus();
+	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	if (const std::shared_ptr<ImplState> s = rs.FindImplShared())
+	{
+		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::LiveQueueReset, s.get());
+		s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
+		s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(s->llPaceMutex);
+			s->llPaceAnchor = ImplState::LowLatencyPaceAnchor{};
+		}
+		s->hdr10PlusResetPending.store(true, std::memory_order_release);
+		s->grainSeparationHost.ForgetHistory(s.get());
+		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
+			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
+	}
+	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
+}
+
+
+// RendererState ingress, file-frame & queue-timing member bodies
+#include <VP-V/modules/input/queue_timing/IngressPolicy.inl>
+#include <VP-V/modules/input/queue_timing/TimedFileFrames.inl>
+#include <VP-V/modules/input/queue_timing/QueueDelayHold.inl>
+#include <VP-V/modules/input/queue_timing/QueueTarget.inl>
