@@ -871,8 +871,8 @@ namespace VideoProcessorTest
 			payload.reset();
 
 			const VpSkeleton::AcquireResult res = memo.Acquire(VpSkeleton::kP13SourceRing, 12u, VpSkeleton::AcquireForm::Gpu);
-			Assert::IsTrue(res.Ok(), (L"FillSourcePlane failed: " + std::wstring(memo.LastCause(VpSkeleton::kP13SourceRing).begin(),
-				memo.LastCause(VpSkeleton::kP13SourceRing).end())).c_str());
+			const std::string lastCause = memo.LastCause(VpSkeleton::kP13SourceRing);
+			Assert::IsTrue(res.Ok(), (L"FillSourcePlane failed: " + std::wstring(lastCause.begin(), lastCause.end())).c_str());
 			const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(res);
 			Assert::IsNotNull(facts);
 			Assert::AreEqual(12, facts->sourceBits, L"DV tunnel unpack keeps canonical 12-bit sourceBits");

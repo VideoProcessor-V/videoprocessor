@@ -1007,8 +1007,13 @@ namespace VideoProcessorTest
 			wc.hInstance = GetModuleHandleA(nullptr);
 			wc.lpszClassName = "VpOrigGateLiveTestWnd";
 			RegisterClassA(&wc);
-			session.hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-				"VP Orig Gate Live Test", WS_POPUP, -4000, -4000, 640, 360, nullptr, nullptr, wc.hInstance, nullptr);
+			const int screenW = GetSystemMetrics(SM_CXSCREEN);
+			const int screenH = GetSystemMetrics(SM_CYSCREEN);
+			const int winX = screenW > 640 ? screenW - 640 : 0;
+			const int winY = screenH > 360 ? screenH - 360 : 0;
+			session.hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+				wc.lpszClassName, "VP Orig Gate Live Test", WS_POPUP, winX, winY, 640, 360,
+				nullptr, nullptr, wc.hInstance, nullptr);
 			Assert::IsNotNull(session.hwnd, L"CreateWindowExA failed");
 			ShowWindow(session.hwnd, SW_SHOWNOACTIVATE);
 

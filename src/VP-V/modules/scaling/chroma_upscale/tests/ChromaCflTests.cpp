@@ -3603,6 +3603,7 @@ vec4 rw_cubic(vec2 pos)
 			// (b) Unregistered SkeletonMemo (P10/P10c owner fills absent):
 			{
 				VpSkeleton::SkeletonMemo emptyMemo;
+				emptyMemo.SetRenderThread(std::this_thread::get_id());
 				ChromaUpscale::Gpu::Params unregGp;
 				unregGp.settings.mode = ChromaUpscale::Mode::Cfl;
 				unregGp.cfl.grainGuard = true;

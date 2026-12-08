@@ -507,7 +507,7 @@ namespace VideoProcessorTest
 		// LvrHostTeardown.cpp + CoreSegments.inl wire both GpuReleased demand withdrawal and live
 		// VP-V -> Original two-phase teardown (PathwaySwitchOriginal before SettingsApplied,
 		// PathwaySwitchOriginalPostWorker after SettingsApplied).
-		TEST_METHOD(Phase1bCentralizedTeardownClosesLiveOriginalAndGpuReleasedLeaks)
+		TEST_METHOD(Phase1bCentralizedTeardownClosesLiveOriginalAndDeviceResetLeaks)
 		{
 			// 1. Stage 2 capture-only host runs ONLY CaptureReleaseGpu (no duplicated Stage 3 releases).
 			FakeImpl captureOnly;

@@ -922,7 +922,11 @@ namespace WaveP3GpuParityTestsNs
 
 			const int bw = (W + 15) / 16;   // 17
 			const int bh = (H + 15) / 16;   // 12
-			Assert::AreEqual(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, gpuCrop32.size());
+			const int crop32Bh = ((H - 64) + 15) / 16;   // 8 (B2 rect-anchored active grid)
+			const int crop34Bh = ((H - 68) + 15) / 16;   // 7 (B2 rect-anchored active grid)
+			Assert::AreEqual(static_cast<size_t>(bw) * static_cast<size_t>(crop32Bh) * 4u, gpuCrop32.size());
+			Assert::AreEqual(static_cast<size_t>(bw) * static_cast<size_t>(crop34Bh) * 4u, gpuCrop34.size());
+			Assert::AreEqual(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, gpuUncropped.size());
 
 			// Independent CPU cropped reference on the active sub-image [0, W) x [32, H-32) and [34, H-34).
 			auto checkActiveCpuRef = [&](const std::vector<uint16_t>& fullCodes, int barPx, const std::vector<float>& gpuOut, const char* tag) {
@@ -934,17 +938,15 @@ namespace WaveP3GpuParityTestsNs
 						static_cast<size_t>(W) * sizeof(uint16_t));
 				int refBw = 0, refBh = 0;
 				const GrainLevel::Result ref = ComputeCpuGrainLevelRef(actCodes, W, actH, 1.0, 16, 10, refBw, refBh);
+				Assert::AreEqual(static_cast<size_t>(refBw) * static_cast<size_t>(refBh) * 4u, gpuOut.size(),
+					Wide(std::string(tag) + ": B2 rect-anchored P10g grid matches active sub-image block dimensions").c_str());
 
-				// Top active border row (by = 2: covers y in [32, 48)) must preserve planted grain floor.
+				// Top active border row (by = 0 in the B2 rect-anchored grid: covers y in [barPx, barPx+16)) must preserve planted grain floor.
 				for (int bx = 0; bx < bw; ++bx)
 				{
-					const size_t idxTop = (static_cast<size_t>(2) * static_cast<size_t>(bw) + static_cast<size_t>(bx)) * 4u;
-					const size_t idxBar = (static_cast<size_t>(0) * static_cast<size_t>(bw) + static_cast<size_t>(bx)) * 4u;
+					const size_t idxTop = static_cast<size_t>(bx) * 4u;
 					Assert::IsTrue(gpuOut[idxTop] >= floorNb,
 						Wide(std::string(tag) + ": top active border block row must preserve planted grain N_b").c_str());
-					Assert::IsTrue(gpuOut[idxBar] >= floorNb,
-						Wide(std::string(tag) + ": bar block row must extend active border N_b instead of collapsing to 0").c_str());
-					Assert::AreEqual(0.0f, gpuOut[idxBar + 2u], L"bar block retained share z == 0.0");
 					Assert::AreEqual(0.0f, gpuOut[idxTop + 1u], L"g == 0.0");
 					Assert::AreEqual(-1.0f, gpuOut[idxTop + 3u], L"rho1 == -1.0");
 				}
@@ -957,7 +959,7 @@ namespace WaveP3GpuParityTestsNs
 						for (int bx = 0; bx < refBw; ++bx)
 						{
 							const size_t ri = static_cast<size_t>(by) * static_cast<size_t>(refBw) + static_cast<size_t>(bx);
-							const size_t gi = (static_cast<size_t>(by + barPx / 16) * static_cast<size_t>(bw) + static_cast<size_t>(bx)) * 4u;
+							const size_t gi = ri * 4u;
 							const double denom = (std::max)(ref.Nb[ri], 1e-2);
 							worstN = (std::max)(worstN, std::fabs(static_cast<double>(gpuOut[gi]) - ref.Nb[ri]) / denom);
 							worstRet = (std::max)(worstRet, std::fabs(static_cast<double>(gpuOut[gi + 2u]) - ref.retained[ri]) / denom);
@@ -968,10 +970,10 @@ namespace WaveP3GpuParityTestsNs
 				}
 				else
 				{
-					// Shifted crop (barPx=34): top block row by=2 has 14 active rows [34, 48) and stays consistent with CPU active mean N_b.
+					// Shifted crop (barPx=34): interior row by=2 of the rect-anchored grid stays consistent with CPU active mean N_b.
 					double gpuSum = 0.0, refSum = 0.0;
 					for (int bx = 0; bx < bw; ++bx)
-						gpuSum += static_cast<double>(gpuOut[(static_cast<size_t>(4) * static_cast<size_t>(bw) + static_cast<size_t>(bx)) * 4u]);
+						gpuSum += static_cast<double>(gpuOut[(static_cast<size_t>(2) * static_cast<size_t>(bw) + static_cast<size_t>(bx)) * 4u]);
 					for (int bx = 0; bx < refBw; ++bx)
 						refSum += ref.Nb[static_cast<size_t>(2) * static_cast<size_t>(refBw) + static_cast<size_t>(bx)];
 					const double gpuMean = gpuSum / static_cast<double>(bw);
@@ -2365,12 +2367,13 @@ namespace WaveP3GpuParityTestsNs
 						}
 					return r;
 				};
-				auto assertCropParity = [&](const CropParity& r, const char* label) {
+				auto assertCropParity = [&](const CropParity& r, const char* label, bool expectRing) {
 					char line[256];
 					std::snprintf(line, sizeof line, "%s: interior %zu px (worst %.6f codes, %zu over), ring %zu px (worst %.6f codes, %zu over)",
 						label, r.interior, r.worstInterior, r.interiorViolations, r.ring, r.worstRing, r.ringViolations);
 					Logger::WriteMessage((std::string(line) + "\n").c_str());
-					Assert::IsTrue(r.ring > 0u, Wide(std::string(label) + ": the bars must reach the untouched reference (ring non-empty)").c_str());
+					if (expectRing)
+						Assert::IsTrue(r.ring > 0u, Wide(std::string(label) + ": the bars must reach the untouched reference (ring non-empty)").c_str());
 					Assert::IsTrue(r.interior > 0u, Wide(std::string(label) + ": interior non-empty").c_str());
 					Assert::AreEqual(static_cast<size_t>(0), r.interiorViolations,
 						Wide(std::string(label) + ": interior within the derived FP32 bound; first " + r.firstInterior).c_str());
@@ -2390,9 +2393,10 @@ namespace WaveP3GpuParityTestsNs
 				TextureRestoreModel::Model cpuCropReplicated;
 				const Image rcpu1 = cpuCropReplicated.Frame(rep1, cp1);
 				const Image rcpu2 = cpuCropReplicated.Frame(rep2, cp2);
-				assertCropParity(cropParity(cropDark1, cpu1, rcpu1, f1Dark, rep1, 16), "cropped localSplit frame 1 (cropA)");
+				// Frame 1 has no history (gains = 1 everywhere -> cpu1 == rcpu1 == input on active rows, so ring == 0).
+				assertCropParity(cropParity(cropDark1, cpu1, rcpu1, f1Dark, rep1, 16), "cropped localSplit frame 1 (cropA)", false);
 				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
-				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px)");
+				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px)", true);
 
 				// Negative control: frame 2 bumped by +1 code on rows H/2 - 8 .. H/2 + 7 (interior rows, 46 rows from either bar),
 				// run through the same GPU path, against the unbumped reference: the interior bound must see it.

@@ -1328,7 +1328,7 @@ namespace DetailPulseTestsNs
 				for (int x = 0; x < w; ++x)
 				{
 					const double ramp = 300.0 + 120.0 * x / w + 40.0 * y / h;
-					banded.at(x, y) = 4.0 * std::floor(ramp / 4.0) + std::round(1.5 * std::sin(6.283185307 * (x + 2 * y) / 9.0));
+					banded.at(x, y) = 4.0 * std::floor(ramp / 4.0) + std::round(2.5 * std::sin(6.283185307 * (x + 2 * y) / 9.0));
 				}
 			pl_tex tex = g.Upload(banded);
 			VpDebander::Module debander;
@@ -1374,7 +1374,8 @@ namespace DetailPulseTestsNs
 					moved = (std::max)(moved, MaxAbsDiff(g.Readback(out.planes[0].texture), debandedIn));
 				}
 				char text[160];
-				snprintf(text, sizeof(text), "steady banded picture, look-ahead %s: worst change %.4f codes", debandAhead ? "debanded" : "raw", moved);
+				snprintf(text, sizeof(text), "steady banded picture, look-ahead %s: worst change %.4f codes",
+					debandAhead ? "debanded" : "raw", moved);
 				Logger::WriteMessage(text);
 				if (debandAhead)
 					Assert::IsTrue(moved == 0.0, W(text).c_str());
@@ -2506,7 +2507,7 @@ namespace DetailPulseTestsNs
 			// Frame 2 (seq 11): attenuated non-flat post-deband texture (E1 ~ 123, E2 ~ 30, en ~ 153 -> ep/en ~ 2.66 < 3.0),
 			// while stage-0 kBandMemo holds +-5-code alternating stripes around mean 400 (spread = 5 < VetoCodes(1.0,10) = 8.0
 			// so tile weight w == 1.0) and stage-0 P11 (re_s2 + valid re_s4 view) holds mismatched pre-deband energies
-			// (e1 = 270, e2 = 35, en = 305 < 3*ep -> measurable == 1.0, suppressing g1 to ~1.10 while boosting poisoned d2 by 1.35x).
+			// (e1 = 350, e2 = 35, en = 385 < 3*ep -> measurable == 1.0, forcing gx = 1.0 while unlocking mid_cap = 1.35 on poisoned d2).
 			Image sharpInput(W, H), cleanInput(W, H);
 			for (int y = 0; y < H; ++y)
 			{
@@ -2537,7 +2538,10 @@ namespace DetailPulseTestsNs
 			std::vector<float> p11S4Data(p11Blocks * 4u, 0.0f);
 			for (size_t i = 0; i < p11Blocks; ++i)
 			{
-				p11S2Data[i * 4u + 0] = 270.0f; // mismatched stage-0 e1 (< E1_ref ~ 330, within energy_jump 3.0)
+				// Poisoned stage-0 pre-deband e1 >= E1_ref (~330, within energy_jump 3.0): under Owner P-TD E4
+				// (fine_cap = 1.10), consuming this stale stage-0 P11 forces gx = 1.0 and unlocks mid_cap = 1.35,
+				// cleanly separating the unprotected path from protected upstreamModified=true (gx=1.10, gy=1.10).
+				p11S2Data[i * 4u + 0] = 350.0f;
 				p11S2Data[i * 4u + 1] = 35.0f;  // e2 < E2_ref (~ 77) -> g2 = cap (1.35), within energy_jump 3.0
 				p11S2Data[i * 4u + 2] = 10.0f;
 				p11S4Data[i * 4u + 0] = 1.0f;   // coverage = 1.0

@@ -174,7 +174,7 @@ def refresh_law(access_text, query_text=None):
     handler = re.sub(r"\{\s*std::lock_guard<std::mutex>\s+guard\(s->llPaceMutex\)\s*;\s*s->llPaceAnchor\s*=\s*ImplState::LowLatencyPaceAnchor\{\}\s*;\s*\}", "", handler)
     lines = translate(handler, [
         r"^if \( ?OriginalPathwayOf\s*\(\s*h\s*\) ?\) return$",
-        r"FindImpl\s*\(",
+        r"FindImpl(?:Shared)?\s*\(",
         r"^if \( ?! ?s(?:\s*\|\|\s*s->pipelineSlots\.OriginalPathway\(\))? ?\) return$",
         r"InvalidateOutputDepthCache\s*\(",
         r"lowLatencyDiscontinuityPending",
@@ -210,7 +210,7 @@ def subtitle_law(access_text):
     handler = handler.replace("FallbackCatalog::SubtitleLoss::", "Loss.")
     lines = translate(handler, [
         r"^if \( ?OriginalPathwayOf\s*\(\s*h\s*\) ?\) return$",
-        r"FindImpl\s*\(",
+        r"FindImpl(?:Shared)?\s*\(",
         r"^if \( ?! ?s(?:\s*\|\|\s*s->pipelineSlots\.OriginalPathway\(\))? ?\) return$",
     ], {
         r"^s->SyncFallback\s*\(\s*FallbackCatalog::SubtitleDetection\s*\((\w+)\)\s*\)$": r"DECIDE(\1)",

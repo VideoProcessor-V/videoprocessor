@@ -37,10 +37,11 @@ namespace VideoProcessorTest
 				return text;
 			};
 
-			// 1. The mask hook alone does not change the picture.
-			const std::vector<int> plain = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.5f, 1);
+			// 1. The mask hook alone does not change the picture (use 0.25f = limited 8-bit 70.75, away
+			//    from the exact 125.5 half-step midpoint where 1-pass vs 2-pass FP16 FBO rounds oppositely).
+			const std::vector<int> plain = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.25f, 1);
 			mask.SetFrame(fresh, whole, whole);
-			const std::vector<int> masked = fixture.RenderTenBitSequence({ mask.Get() }, PL_COLOR_LEVELS_LIMITED, 0.5f, 1);
+			const std::vector<int> masked = fixture.RenderTenBitSequence({ mask.Get() }, PL_COLOR_LEVELS_LIMITED, 0.25f, 1);
 			Assert::AreEqual(plain[0], masked[0], L"Writing the mask into alpha changed the picture");
 			Assert::IsTrue(mask.Applied() > 0, L"The mask hook did not run");
 

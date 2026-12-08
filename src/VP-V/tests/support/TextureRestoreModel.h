@@ -235,7 +235,12 @@ namespace TextureRestoreModel
 		GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
 		gsLaw.sourceBits = p.colorDepth;
 
-		const RegionEvidence::Grid pg = RegionEvidence::MakeGrid(y.w, y.h, blockPx);
+		// B2 (ec2a75d50): cropped P10 splits anchor their block lattice at (ax0, ay0) on a ceil(aw/B) x ceil(ah/B) grid.
+		const int blkOrgX = hasPic ? ax0 : 0;
+		const int blkOrgY = hasPic ? ay0 : 0;
+		const RegionEvidence::Grid pg = hasPic
+			? RegionEvidence::MakeGrid(ax1 - ax0, ay1 - ay0, blockPx)
+			: RegionEvidence::MakeGrid(y.w, y.h, blockPx);
 		const size_t nb = pg.Count();
 		std::vector<double> spN(nb, std::numeric_limits<double>::quiet_NaN());
 		std::vector<double> spE1(nb, 0.0), spE2(nb, 0.0), spE3(nb, 0.0);
@@ -320,10 +325,7 @@ namespace TextureRestoreModel
 					dAct.at(xx, yy) = d1v + d2v;
 				}
 
-			const int abx0 = (std::max)(0, (std::min)(pg.gw - 1, ax0 / blockPx));
-			const int aby0 = (std::max)(0, (std::min)(pg.gh - 1, ay0 / blockPx));
-			const int abx1 = (std::max)(abx0 + 1, (std::min)(pg.gw, (ax1 + blockPx - 1) / blockPx));
-			const int aby1 = (std::max)(aby0 + 1, (std::min)(pg.gh, (ay1 + blockPx - 1) / blockPx));
+			const int abx0 = 0, aby0 = 0, abx1 = pg.gw, aby1 = pg.gh;
 			std::vector<double> quiet(nb, 0.0);
 			for (int by = aby0; by < aby1; ++by)
 				for (int bx = abx0; bx < abx1; ++bx)
@@ -334,10 +336,10 @@ namespace TextureRestoreModel
 					for (int sj = 0; sj < gsLaw.subBlocks; ++sj)
 						for (int si = 0; si < gsLaw.subBlocks; ++si)
 						{
-							const int sx0 = (std::max)(ax0, bx * blockPx + si * blockPx / gsLaw.subBlocks);
-							const int sx1 = (std::min)(ax1, bx * blockPx + (si + 1) * blockPx / gsLaw.subBlocks);
-							const int sy0 = (std::max)(ay0, by * blockPx + sj * blockPx / gsLaw.subBlocks);
-							const int sy1 = (std::min)(ay1, by * blockPx + (sj + 1) * blockPx / gsLaw.subBlocks);
+							const int sx0 = (std::max)(ax0, blkOrgX + bx * blockPx + si * blockPx / gsLaw.subBlocks);
+							const int sx1 = (std::min)(ax1, blkOrgX + bx * blockPx + (si + 1) * blockPx / gsLaw.subBlocks);
+							const int sy0 = (std::max)(ay0, blkOrgY + by * blockPx + sj * blockPx / gsLaw.subBlocks);
+							const int sy1 = (std::min)(ay1, blkOrgY + by * blockPx + (sj + 1) * blockPx / gsLaw.subBlocks);
 							if (sx1 <= sx0 || sy1 <= sy0) continue;
 							double sum = 0.0;
 							for (int yy = sy0; yy < sy1; ++yy)
@@ -381,8 +383,8 @@ namespace TextureRestoreModel
 					const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(pg.gw) + static_cast<size_t>(bx);
 					actN[kAct] = m;
 					actQuiet[kAct] = quiet[idx];
-					const int lx = (std::max)(ax0, (std::min)(ax1 - 1, bx * blockPx + blockPx / 2));
-					const int ly = (std::max)(ay0, (std::min)(ay1 - 1, by * blockPx + blockPx / 2));
+					const int lx = (std::max)(ax0, (std::min)(ax1 - 1, blkOrgX + bx * blockPx + blockPx / 2));
+					const int ly = (std::max)(ay0, (std::min)(ay1 - 1, blkOrgY + by * blockPx + blockPx / 2));
 					actLuma[kAct] = lowAtAct(gbhAct, lx, ly);
 					++kAct;
 				}
@@ -412,16 +414,16 @@ namespace TextureRestoreModel
 					out.grain.at(tx, ty) = Vec4{ -1.0, -1.0, 0.0, 0.0 };
 					continue;
 				}
-				const int b0x = t0x / blockPx, b0y = t0y / blockPx;
-				const int b1x = (std::max)(b0x + 1, (t1x + blockPx - 1) / blockPx);
-				const int b1y = (std::max)(b0y + 1, (t1y + blockPx - 1) / blockPx);
+				const int b0x = (std::max)(0, t0x - blkOrgX) / blockPx, b0y = (std::max)(0, t0y - blkOrgY) / blockPx;
+				const int b1x = (std::max)(b0x + 1, ((std::max)(0, t1x - blkOrgX) + blockPx - 1) / blockPx);
+				const int b1y = (std::max)(b0y + 1, ((std::max)(0, t1y - blkOrgY) + blockPx - 1) / blockPx);
 				double e1Acc = 0.0, e2Acc = 0.0, e3Acc = 0.0, nAcc = 0.0, aAcc = 0.0;
 				for (int by = b0y; by < b1y; ++by)
 				{
-					const int oy = (std::min)(t1y, (by + 1) * blockPx) - (std::max)(t0y, by * blockPx);
+					const int oy = (std::min)(t1y, blkOrgY + (by + 1) * blockPx) - (std::max)(t0y, blkOrgY + by * blockPx);
 					for (int bx = b0x; bx < b1x; ++bx)
 					{
-						const int ox = (std::min)(t1x, (bx + 1) * blockPx) - (std::max)(t0x, bx * blockPx);
+						const int ox = (std::min)(t1x, blkOrgX + (bx + 1) * blockPx) - (std::max)(t0x, blkOrgX + bx * blockPx);
 						const double area = static_cast<double>((std::max)(0, ox) * (std::max)(0, oy));
 						if (!(area > 0.0)) continue;
 						const int qx = (std::max)(0, (std::min)(pg.gw - 1, bx));
@@ -540,7 +542,7 @@ namespace TextureRestoreModel
 				prevLow2 = b.low2;
 			}
 			lastRepeat = repeat;
-			return ApplyGains(y, b);
+			return ApplyGains(y, b, 1.0, 1.0, p.picture);
 		}
 
 		// Hunt 3 (the crossfade's path being left): the last frame's gains on a picture of
@@ -551,7 +553,7 @@ namespace TextureRestoreModel
 			using namespace TextureRestore;
 			if (!(EffectiveCap(p.cap) > 1.0) || !have) return y;
 			const double scale = Scale(p.planeLines > 0.0 ? p.planeLines : y.h);
-			return ApplyGains(y, MakeBands(y, scale), static_cast<double>(width) / y.w, static_cast<double>(height) / y.h);
+			return ApplyGains(y, MakeBands(y, scale), static_cast<double>(width) / y.w, static_cast<double>(height) / y.h, p.picture);
 		}
 
 	private:
@@ -818,6 +820,7 @@ namespace TextureRestoreModel
 					if (restart) { r.x = sN1; r.y = T1; r.z = T2; r.w = F; }
 					else { r.x = (std::max)(sN1, old.x); r.y = (std::max)(T1, old.y); r.z = (std::max)(T2, old.z); r.w = (std::max)(F, old.w); }
 					newRef.at(tx, ty) = r;
+					const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
 					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, (std::min)(cap, 1.0 + kGrainGainBound));
 					double gT1 = Clamp(std::sqrt((r.y + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
 					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
@@ -826,7 +829,8 @@ namespace TextureRestoreModel
 						RampMath::Smoothstep<double>(kMidLossLo, kMidLossHi, (T2 + ft) / (r.z + ft), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.z / (sN2 + sf), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, T2 / (sN2 + sf), RampMath::SmoothRule::Unguarded);
-					gT1 = 1.0 + (gT1 - 1.0) * w;
+					const double w1 = w * RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.y / (r.x + sf), RampMath::SmoothRule::Unguarded);
+					gT1 = 1.0 + (gT1 - 1.0) * w1;
 					gT2 = 1.0 + (gT2 - 1.0) * w;
 					Vec4& g = newGains.at(tx, ty);
 					g.x = gG; g.y = gT1; g.z = gT2; g.w = sN1;
@@ -845,7 +849,7 @@ namespace TextureRestoreModel
 		// APPLY: the pixel split and the gains, bilinear between tile centres.
 		// rx, ry: decided plane px per plane px of y (hunt 3: a picture of another geometry reads
 		// the tile gains at the same picture position; 1 = the decided geometry itself).
-		Image ApplyGains(const Image& y, const Bands& b, double rx = 1.0, double ry = 1.0) const
+		Image ApplyGains(const Image& y, const Bands& b, double rx = 1.0, double ry = 1.0, const pl_rect2df& picture = {}) const
 		{
 			using namespace TextureRestore;
 			Image out(y.w, y.h);
@@ -858,6 +862,31 @@ namespace TextureRestoreModel
 			Image d1(ext.w, ext.h);
 			for (size_t i = 0; i < ext.v.size(); ++i) d1.v[i] = ext.v[i] - extG1.v[i];
 			const double T = tilePx;
+			// W23-NX-S5-L4: mirror TextureRestore.cpp's active-picture tile clamping so bar tiles
+			// (gains.w = 0) never bleed across active-picture borders.
+			int tloX = 0, tloY = 0, thiX = gains.w - 1, thiY = gains.h - 1;
+			if (picture.x1 > picture.x0 && picture.y1 > picture.y0 &&
+				(picture.x0 > 0.0f || picture.y0 > 0.0f || picture.x1 < 1.0f || picture.y1 < 1.0f))
+			{
+				const int picX0 = (std::max)(0, (std::min)(y.w - 1, static_cast<int>(std::floor(picture.x0 * y.w))));
+				const int picY0 = (std::max)(0, (std::min)(y.h - 1, static_cast<int>(std::floor(picture.y0 * y.h))));
+				const int picX1 = (std::max)(picX0, (std::min)(y.w - 1, static_cast<int>(std::ceil(picture.x1 * y.w)) - 1));
+				const int picY1 = (std::max)(picY0, (std::min)(y.h - 1, static_cast<int>(std::ceil(picture.y1 * y.h)) - 1));
+				if (rx != 1.0 || ry != 1.0)
+				{
+					tloX = (std::max)(0, (std::min)(gains.w - 1, static_cast<int>(std::floor((picX0 + 0.5) * rx / T))));
+					tloY = (std::max)(0, (std::min)(gains.h - 1, static_cast<int>(std::floor((picY0 + 0.5) * ry / T))));
+					thiX = (std::max)(tloX, (std::min)(gains.w - 1, static_cast<int>(std::floor((picX1 + 0.5) * rx / T))));
+					thiY = (std::max)(tloY, (std::min)(gains.h - 1, static_cast<int>(std::floor((picY1 + 0.5) * ry / T))));
+				}
+				else
+				{
+					tloX = (std::max)(0, (std::min)(gains.w - 1, picX0 / tilePx));
+					tloY = (std::max)(0, (std::min)(gains.h - 1, picY0 / tilePx));
+					thiX = (std::max)(tloX, (std::min)(gains.w - 1, picX1 / tilePx));
+					thiY = (std::max)(tloY, (std::min)(gains.h - 1, picY1 / tilePx));
+				}
+			}
 			for (int yy = 0; yy < y.h; ++yy)
 				for (int x = 0; x < y.w; ++x)
 				{
@@ -871,7 +900,23 @@ namespace TextureRestoreModel
 					e1 /= 9.0;
 					const double dd1 = d1.at(x + 1, yy + 1);
 					const double dd2 = b.g1.at(x, yy) - LowAt(b.low2, x, yy);
-					const Vec4 g = gains.bilinear((x + 0.5) * rx / T - 0.5, (yy + 0.5) * ry / T - 0.5);
+					const double uvx = Clamp((x + 0.5) * rx / T - 0.5, static_cast<double>(tloX), static_cast<double>(thiX));
+					const double uvy = Clamp((yy + 0.5) * ry / T - 0.5, static_cast<double>(tloY), static_cast<double>(thiY));
+					const int i0x = static_cast<int>(std::floor(uvx));
+					const int i0y = static_cast<int>(std::floor(uvy));
+					const double fx = uvx - i0x, fy = uvy - i0y;
+					auto clampTile = [&](int tx, int ty) -> const Vec4& {
+						return gains.at((std::max)(tloX, (std::min)(thiX, tx)), (std::max)(tloY, (std::min)(thiY, ty)));
+					};
+					const Vec4& a = clampTile(i0x, i0y);
+					const Vec4& bT = clampTile(i0x + 1, i0y);
+					const Vec4& c = clampTile(i0x, i0y + 1);
+					const Vec4& d = clampTile(i0x + 1, i0y + 1);
+					Vec4 g;
+					g.x = (a.x * (1.0 - fx) + bT.x * fx) * (1.0 - fy) + (c.x * (1.0 - fx) + d.x * fx) * fy;
+					g.y = (a.y * (1.0 - fx) + bT.y * fx) * (1.0 - fy) + (c.y * (1.0 - fx) + d.y * fx) * fy;
+					g.z = (a.z * (1.0 - fx) + bT.z * fx) * (1.0 - fy) + (c.z * (1.0 - fx) + d.z * fx) * fy;
+					g.w = (a.w * (1.0 - fx) + bT.w * fx) * (1.0 - fy) + (c.w * (1.0 - fx) + d.w * fx) * fy;
 					const double f = Clamp(1.0 - kWienerKappa * g.w / (e1 + kEnergyEps), 0.0, 1.0);
 					out.at(x, yy) = y.at(x, yy) + (g.x - 1.0) * (1.0 - f) * dd1 + (g.y - 1.0) * f * dd1 + (g.z - 1.0) * f * dd2;
 				}
@@ -1204,6 +1249,7 @@ namespace TextureRestoreModel
 					const FVec4 r = restart ? FVec4{ sN1, T1, T2, F } :
 						FVec4{ (std::max)(sN1, old.x), (std::max)(T1, old.y), (std::max)(T2, old.z), (std::max)(F, old.w) };
 					newRef.at(tx, ty) = r;
+					const float bandRatioG = (sN1 > 1e-6f * fg) ? (sN2 / sN1) : whiteR21;
 					const float gG = (std::max)(1.0f, (std::min)((std::min)(capF, 1.0f + static_cast<float>(kGrainGainBound)), std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
 					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.y + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
 					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
@@ -1213,7 +1259,8 @@ namespace TextureRestoreModel
 						ssF(static_cast<float>(kMidLossLo), static_cast<float>(kMidLossHi), (T2 + ft) / (r.z + ft)) *
 						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.z / (sN2 + sigFloor)) *
 						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), T2 / (sN2 + sigFloor));
-					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w, 1.0f + (gT2 - 1.0f) * w, sN1 };
+					const float w1 = w * ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.y / (r.x + sigFloor));
+					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w1, 1.0f + (gT2 - 1.0f) * w, sN1 };
 				}
 			ref = newRef;
 			gains = newGains;

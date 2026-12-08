@@ -378,6 +378,7 @@ namespace VideoProcessorTest
 				}
 				fw.held.push_back(r);
 				out.gpu = r.gpu;
+				out.gpu.bytes = 0;   // view fill: fw.source owns the GPU allocation (SkeletonAcquire.cpp:672)
 				return true;
 			};
 			return base;

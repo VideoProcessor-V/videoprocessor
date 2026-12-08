@@ -240,6 +240,10 @@ namespace VideoProcessorTest
 						up.wBase = 1.0f;
 						up.superresAlpha = false;
 						up.nativeHeight = static_cast<float>(image.planes[0].texture->params.h);
+						up.nativeWidth = static_cast<float>(image.planes[0].texture->params.w);
+						up.hasSafeFilter = true;
+						if (!ScalerKernels::ParseToken(now.upscaleSafe, up.safeFilter))
+							up.safeFilter = ScalerKernels::DefaultAliasSafe();
 						todays.SetUpscale(up);
 						todays.ClearGrainField();
 						todays.ClearMotion();

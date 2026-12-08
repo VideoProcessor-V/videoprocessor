@@ -771,18 +771,9 @@ namespace VideoProcessorTest
 				Assert::AreEqual<uint64_t>(0, ring.FlushCount(),
 					L"GEM-135: Start() must NOT issue per-request pl_gpu_flush before OnFrameStart()");
 
-				// Single frame-boundary batched flush for all 3 queued Start() calls.
-				ring.OnFrameStart();
-				Assert::AreEqual<uint64_t>(1, ring.FlushCount(),
-					L"GEM-135: OnFrameStart() must batch multiple Start() calls into ONE pl_gpu_flush");
-				Assert::IsFalse(ring.HasPendingFlush(),
-					L"GEM-135: HasPendingFlush() must be false after OnFrameStart()");
-				// Redundant OnFrameStart() with nothing pending must not issue an extra flush.
-				ring.OnFrameStart();
-				Assert::AreEqual<uint64_t>(1, ring.FlushCount(),
-					L"GEM-135: redundant OnFrameStart() with no pending flush must not increment FlushCount()");
-
-				// Clear() while native slots are InFlight: must enter Draining, NOT be immediately freed.
+				// Clear() while native slots are InFlight (queued, not yet flushed): must enter Draining, NOT be freed.
+				// Testing Clear() + Request() before OnFrameStart() flushes guarantees the GPU fence has not signaled
+				// yet even on fast discrete GPUs (RTX 3050 Ti), deterministically proving Draining slots are never reused.
 				ring.Clear();
 				Assert::AreEqual<size_t>(static_cast<size_t>(kBatchCount), ring.DrainingSlots(),
 					L"GEM-135: Clear() with in-flight native copies must move all 3 slots into Draining");
@@ -794,12 +785,42 @@ namespace VideoProcessorTest
 				Assert::AreEqual<size_t>(static_cast<size_t>(kBatchCount), ring.DrainingSlots(),
 					L"GEM-135: repeated Clear() must not reset Draining slots to Free");
 
-				// While all slots are Draining, Request() must drop rather than overwrite a live GPU copy.
-				Assert::IsFalse(ring.Request(MakeVerified(freshFwd.tex, freshBwd.tex, w, h, 199, 1.0f)),
-					L"GEM-135: Draining slots must not be reused before GPU completion");
-				Assert::AreEqual<uint64_t>(1, ring.Stats().dropped, L"full-of-Draining ring must drop new Request()");
+				// While slots are Draining, Request() must drop unless the GPU already completed and
+				// DrainDraining() retired at least one slot (never reusing a still-Draining slot).
+				const bool reqDuringDrain = ring.Request(MakeVerified(freshFwd.tex, freshBwd.tex, w, h, 199, 1.0f));
+				uint64_t expectedDrained = static_cast<uint64_t>(kBatchCount);
+				if (!reqDuringDrain)
+				{
+					Assert::AreEqual<uint64_t>(0, ring.DrainedCount(),
+						L"GEM-135: dropped Request() means zero slots had drained yet");
+					Assert::AreEqual<uint64_t>(1, ring.Stats().dropped,
+						L"full-of-Draining ring must drop new Request()");
+				}
+				else
+				{
+					Assert::IsTrue(ring.DrainedCount() >= 1,
+						L"GEM-135: Request() may only reuse a slot AFTER DrainDraining() retired a completed copy");
+					Assert::AreEqual<uint64_t>(static_cast<uint64_t>(kBatchCount),
+						ring.DrainedCount() + static_cast<uint64_t>(ring.DrainingSlots()),
+						L"GEM-135: every un-drained cleared slot must remain Draining");
+					ring.Clear();
+					++expectedDrained;
+				}
 
-				// Subsequent Poll() / OnFrameStart() must drain all 3 cleanly WITHOUT delivering any cleared frame.
+				// Single frame-boundary batched flush for all queued Start() calls.
+				const uint64_t flushesBeforeOnFrameStart = ring.FlushCount();
+				ring.OnFrameStart();
+				const uint64_t expectedFlushes = flushesBeforeOnFrameStart + 1;
+				Assert::AreEqual<uint64_t>(expectedFlushes, ring.FlushCount(),
+					L"GEM-135: OnFrameStart() must batch multiple Start() calls into ONE pl_gpu_flush");
+				Assert::IsFalse(ring.HasPendingFlush(),
+					L"GEM-135: HasPendingFlush() must be false after OnFrameStart()");
+				// Redundant OnFrameStart() with nothing pending must not issue an extra flush.
+				ring.OnFrameStart();
+				Assert::AreEqual<uint64_t>(expectedFlushes, ring.FlushCount(),
+					L"GEM-135: redundant OnFrameStart() with no pending flush must not increment FlushCount()");
+
+				// Subsequent Poll() / OnFrameStart() must drain all cleared slots cleanly WITHOUT delivering any cleared frame.
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> clearedReady;
 				for (int tries = 0; tries < 2000 && ring.DrainingSlots() > 0; ++tries)
 				{
@@ -812,15 +833,15 @@ namespace VideoProcessorTest
 				}
 				Assert::AreEqual<size_t>(0, ring.DrainingSlots(),
 					L"GEM-135: Draining slots must drain cleanly to 0");
-				Assert::AreEqual<uint64_t>(kBatchCount, ring.DrainedCount(),
+				Assert::AreEqual<uint64_t>(expectedDrained, ring.DrainedCount(),
 					L"GEM-135: DrainedCount() must count every drained slot");
-				Assert::AreEqual<uint64_t>(kBatchCount, ring.Stats().drained,
+				Assert::AreEqual<uint64_t>(expectedDrained, ring.Stats().drained,
 					L"GEM-135: Stats().drained must match DrainedCount()");
 				Assert::IsTrue(clearedReady.empty(),
 					L"GEM-135: cleared frames must NEVER be delivered as valid readbacks");
 				Assert::AreEqual<uint64_t>(0, ring.Stats().completed,
 					L"GEM-135: Stats().completed must remain 0 after draining cleared slots");
-				Assert::AreEqual<uint64_t>(1, ring.FlushCount(),
+				Assert::AreEqual<uint64_t>(expectedFlushes, ring.FlushCount(),
 					L"GEM-135: draining already-flushed slots must not issue extra pl_gpu_flush");
 
 				// Enqueue a fresh frame after drain and assert exact new frame data delivers cleanly.
@@ -829,10 +850,10 @@ namespace VideoProcessorTest
 				Assert::IsTrue(ring.Request(MakeVerified(freshFwd.tex, freshBwd.tex, w, h, freshSeq, freshScale)),
 					L"Request after drain must succeed");
 				Assert::IsTrue(ring.HasPendingFlush(), L"fresh Request must set HasPendingFlush()");
-				Assert::AreEqual<uint64_t>(1, ring.FlushCount(), L"fresh Request must not flush before OnFrameStart()");
+				Assert::AreEqual<uint64_t>(expectedFlushes, ring.FlushCount(), L"fresh Request must not flush before OnFrameStart()");
 				ring.OnFrameStart();
 				Assert::IsFalse(ring.HasPendingFlush(), L"OnFrameStart() must clear HasPendingFlush()");
-				Assert::AreEqual<uint64_t>(2, ring.FlushCount(), L"OnFrameStart() must increment FlushCount() once");
+				Assert::AreEqual<uint64_t>(expectedFlushes + 1, ring.FlushCount(), L"OnFrameStart() must increment FlushCount() once");
 
 				pl_gpu_finish(gpu);
 				std::vector<std::shared_ptr<CameraLink::FieldCopy>> freshReady;
@@ -1071,8 +1092,14 @@ namespace VideoProcessorTest
 				negRing.Clear();
 				Assert::AreEqual<size_t>(1, negRing.DrainingSlots(), L"Clear() moves in-flight native slot to Draining");
 				pl_gpu_finish(gpu);
-				negRing.OnFrameStart();
+				for (int i = 0; i < 2000 && negRing.DrainingSlots() > 0; ++i)
+				{
+					negRing.OnFrameStart();
+					if (negRing.DrainingSlots() > 0)
+						std::this_thread::sleep_for(std::chrono::milliseconds(2));
+				}
 				Assert::AreEqual<size_t>(0, negRing.DrainingSlots(), L"OnFrameStart() drains completed Draining slots");
+				Assert::AreEqual<uint64_t>(1, negRing.FlushCount(), L"Draining poll never issues an extra flush");
 				Assert::AreEqual<uint64_t>(1, negRing.DrainedCount(), L"DrainedCount() records drained slot");
 			}
 			Assert::AreEqual(baselineBytes, CameraModelVramBytes(), L"negative control ring cleaned up VRAM");
@@ -1186,9 +1213,47 @@ namespace VideoProcessorTest
 			Assert::AreEqual(baselineBytes + expectedCoreRingBytes, CameraModelVramBytes(),
 				L"OnFrameStart Request(vf) must allocate native 3-slot staging ring");
 
+			auto waitD3d11ImmediateRetire = [gpu]() {
+				pl_gpu_finish(gpu);
+				if (pl_d3d11 d = pl_d3d11_get(gpu))
+				{
+					ID3D11DeviceContext* imm = nullptr;
+					d->device->GetImmediateContext(&imm);
+					if (imm)
+					{
+						D3D11_QUERY_DESC qd{};
+						qd.Query = D3D11_QUERY_EVENT;
+						ID3D11Query* q = nullptr;
+						if (SUCCEEDED(d->device->CreateQuery(&qd, &q)) && q)
+						{
+							imm->End(q);
+							imm->Flush();
+							BOOL done = FALSE;
+							for (int i = 0; i < 2000; ++i)
+							{
+								if (imm->GetData(q, &done, sizeof(done), 0) == S_OK && done)
+									break;
+								std::this_thread::sleep_for(std::chrono::milliseconds(1));
+							}
+							q->Release();
+						}
+						imm->Release();
+					}
+				}
+			};
+
 			pl_gpu_finish(gpu);
-			core.OnPostSubmitGap();
-			Assert::IsTrue(core.ProcessPending() >= 1u, L"era 1 seq=1 readback polled and fitted without another Request");
+			size_t fittedEra1 = 0;
+			for (int i = 0; i < 2000 && fittedEra1 == 0; ++i)
+			{
+				core.OnPostSubmitGap();
+				fittedEra1 += core.ProcessPending();
+				if (fittedEra1 == 0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+			Assert::AreEqual<uint64_t>(1, core.ReadbackFlushCount(),
+				L"T-H1: polling OnPostSubmitGap must not require another Request/FlushPending");
+			Assert::IsTrue(fittedEra1 >= 1u, L"era 1 seq=1 readback polled and fitted without another Request");
 			std::shared_ptr<const CameraModel::CameraMotion> rec1;
 			Assert::IsTrue(core.FitEntryOf(1, rec1) && rec1 && rec1->valid, L"era 1 seq=1 fit published to pool");
 			Assert::AreEqual(6.0, rec1->params.h[2], 0.25, L"era 1 SeedField (+6, -2) pan X recovered");
@@ -1210,7 +1275,7 @@ namespace VideoProcessorTest
 				L"T-H1: all 3 queued era-1 slots flushed before external pl_gpu_finish");
 			Assert::AreEqual<uint64_t>(4, core.LastRequestedField(), L"queued seqs 2, 3, 4 filling all 3 ring slots");
 			Assert::AreEqual<uint64_t>(0, core.Counters().readbackDropped.load(), L"all 3 slots accepted without drop");
-			pl_gpu_finish(gpu);   // complete GPU copies for seqs 2..4 before the renumber frame starts
+			waitD3d11ImmediateRetire();   // complete GPU copies & UMD staging retirement for seqs 2..4 before renumber frame starts
 
 			// Renumber to era 2 with opposite pan (-8, +4) at seq=1 on a fresh lane lease (generation 2).
 			engine.era = 2;
@@ -1242,8 +1307,17 @@ namespace VideoProcessorTest
 			}
 
 			pl_gpu_finish(gpu);
-			core.OnPostSubmitGap();
-			Assert::IsTrue(core.ProcessPending() >= 1u, L"era 2 seq=1 readback polled and fitted");
+			size_t fittedEra2 = 0;
+			for (int i = 0; i < 2000 && fittedEra2 == 0; ++i)
+			{
+				core.OnPostSubmitGap();
+				fittedEra2 += core.ProcessPending();
+				if (fittedEra2 == 0)
+					std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			}
+			Assert::AreEqual<uint64_t>(3, core.ReadbackFlushCount(),
+				L"T-H1: post-renumber OnPostSubmitGap polling must not issue an extra FlushPending");
+			Assert::IsTrue(fittedEra2 >= 1u, L"era 2 seq=1 readback polled and fitted");
 			std::shared_ptr<const CameraModel::CameraMotion> recEra2;
 			Assert::IsTrue(core.FitEntryOf(1, recEra2) && recEra2 && recEra2->valid, L"era 2 seq=1 fit published");
 			Assert::AreEqual(-8.0, recEra2->params.h[2], 0.25, L"post-renumber pan X (-8.0) recovered cleanly");

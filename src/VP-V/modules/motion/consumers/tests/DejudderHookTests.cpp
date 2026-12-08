@@ -4210,13 +4210,14 @@ namespace VideoProcessorTest
 			geometry.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
 			geometry.targetCrop = geometry.sourceCrop;
 
-			// Label code: Camera (1) where F(lx) == F(ly), Object (2) elsewhere; F(l) = (l mod 4 in {1, 2}) gives runs of
-			// two cells, so both camera and object regions are two cells wide and the boundaries cross the drift.
-			auto runOf = [](int l) { const int m = l % 4; return m == 1 || m == 2; };
+			// Label code: Camera (1) where Fx(lx) == Fy(ly), Object (2) elsewhere; phase-shifting Fy by 1 cell keeps
+			// 2x2-cell camera/object blocks while preventing simultaneous X/Y parity flips from cancelling at block centres 16 b + 8.
+			auto runOfX = [](int l) { const int m = l % 4; return m == 1 || m == 2; };
+			auto runOfY = [](int l) { const int m = l % 4; return m == 0 || m == 1; };
 			auto cameraAt = [&](double sx, double sy, double pitchX, double pitchY, int gridW, int gridH) {
 				const int lx = (std::min)(gridW - 1, (std::max)(0, static_cast<int>(std::floor(sx / pitchX))));
 				const int ly = (std::min)(gridH - 1, (std::max)(0, static_cast<int>(std::floor(sy / pitchY))));
-				return runOf(lx) == runOf(ly);
+				return runOfX(lx) == runOfY(ly);
 			};
 			auto download = [&](pl_tex t) {
 				Assert::IsNotNull(t);
@@ -4251,7 +4252,7 @@ namespace VideoProcessorTest
 				std::vector<float> labelData(static_cast<size_t>(gridW) * gridH * 4u, 0.0f);
 				for (int ly = 0; ly < gridH; ++ly)
 					for (int lx = 0; lx < gridW; ++lx)
-						labelData[(static_cast<size_t>(ly) * gridW + lx) * 4u + 3u] = runOf(lx) == runOf(ly) ? 1.0f : 2.0f;
+						labelData[(static_cast<size_t>(ly) * gridW + lx) * 4u + 3u] = runOfX(lx) == runOfY(ly) ? 1.0f : 2.0f;
 				pl_tex labelsTex = MakeFloatTexture(gpu, gridW, gridH, labelData);
 				const std::wstring grid = L"label grid " + std::to_wstring(gridW) + L" x " + std::to_wstring(gridH) +
 					L" (" + std::to_wstring(labelBlock) + L" px cells)";

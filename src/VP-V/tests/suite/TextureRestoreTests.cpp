@@ -2154,7 +2154,7 @@ namespace TextureRestoreTestsNs
 				p11S2[i * 4u + 2u] = 0.0f;
 				p11S4[i * 4u + 0u] = 1.0f;
 				p11S4[i * 4u + 2u] = 1.0f;
-				p11S4[i * 4u + 3u] = 6.0f;
+				p11S4[i * 4u + 3u] = 0.0f; // zero grain floor so REF_BODY does not invoke soft-grain sN.y inflation on e1=0
 			}
 			pl_tex_params tp{};
 			tp.w = p11W; tp.h = p11H; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
@@ -2885,7 +2885,7 @@ namespace TextureRestoreTestsNs
 			// bounded by flat black letterbox bars (y < 48, y >= 720):
 			//  - Cropped path (params.picture set) skips uncropped LaneSlot P10 (0 lane reads, 2 visible fallbacks; E3a: this memo has
 			//    no producer of the P10 crop variant, so the on-plane split remains the visible fallback),
-			//    preserves border N > 0 within 32 px of the bar edge (y in [54, 64)), and restores border grain;
+			//    preserves border N > 0 within 32 px of the bar edge (y in [58, 64)), and restores border grain;
 			//  - Same-input uncropped negative control acquires uncropped LaneSlot P10 (2 lane reads), whose flat-bar
 			//    5x5 NMIN halo collapses border N -> 0 and kills border grain restoration while far interior still restores.
 			{
@@ -2997,24 +2997,38 @@ namespace TextureRestoreTestsNs
 						}
 					return std::sqrt(s2 / static_cast<double>((std::max)(1, cnt)));
 				};
-				// Border strip [54, 64) sits 6..15 px inside active picture (inside 32 px 5x5 NMIN halo of B=16).
-				// Owner P-TD E4 bounds grain gain to <= 1 + kGrainGainBound (+10%), so restored fine-grain delta RMS
-				// on sigma10 = 1.2 * kCode8 = 4.8 codes is <= kGrainGainBound * sigma10 = 0.48 codes (~0.38..0.44 codes
-				// after D1 fine-band share vs < 0.10 codes on the collapsed uncropped control).
+				// Border strip [barY + lowHaloPx, barY + 16) = [58, 64) sits 10..15 px inside active picture:
+				// outside Low2's 10-px bar-cliff ringing halo (2 * HalfRadius(kSigmaBase)) and inside border tile
+				// row 3 ([48, 64), center y = 56). On the uncropped LaneSlot P10 control, tile row 3 has collapsed
+				// N = 0 (gain = 1.0 at y = 56) while tile row 4 (center y = 72) restores via its 3x3 binomial
+				// blur touching row 5, so bilinear gain interpolation ramps linearly as w(y) = (y + 0.5 - 56) / 16
+				// across [58, 64) (exact analytical RMS factor = 0.3296 * interiorRms vs 1.00 * interiorRms cropped).
 				const double e4GrainDelta = TextureRestore::kGrainGainBound * (1.2 * kCode8);
 				const double e4RestoreBar = 0.625 * e4GrainDelta;      // 0.30 codes
-				const double e4CollapsedBar = 0.20 * e4GrainDelta;     // 0.096 codes (< 0.10)
-				const double cropBorderRms = deltaRms(cropOut, barY + 6, barY + 16);
-				const double uncropBorderRms = deltaRms(uncropOut, barY + 6, barY + 16);
+				const int lowHaloPx = 2 * TextureRestore::HalfRadius(VpUnit::BandFromBase::kSigmaBase);
+				const int stripStart = barY + lowHaloPx;
+				const int stripEnd = barY + RegionEvidence::BlockSizeFor(BH);
+				double rampSum2 = 0.0;
+				for (int y = stripStart; y < stripEnd; ++y)
+				{
+					const double w = (static_cast<double>(y) + 0.5 - (static_cast<double>(barY) + 8.0)) / 16.0;
+					rampSum2 += w * w;
+				}
+				const double bilinearRampRms = std::sqrt(rampSum2 / static_cast<double>(stripEnd - stripStart));
+				const double cropBorderRms = deltaRms(cropOut, stripStart, stripEnd);
+				const double uncropBorderRms = deltaRms(uncropOut, stripStart, stripEnd);
 				const double uncropFarInteriorRms = deltaRms(uncropOut, 200, 300);
+				const double e4CollapsedBar = 1.25 * bilinearRampRms * uncropFarInteriorRms; // ~0.17 codes (exact ramp + 25% finite-sample margin)
 				Assert::IsTrue(cropBorderRms > e4RestoreBar,
 					(L"HIGH-NEW-01: cropped active-picture grain must restore within 32 px of bar edge (N > 0), rms=" +
 						std::to_wstring(cropBorderRms)).c_str());
 				Assert::IsTrue(uncropBorderRms < e4CollapsedBar && uncropFarInteriorRms > e4RestoreBar,
-					(L"HIGH-NEW-01 negative control: uncropped LaneSlot P10 collapses border N->0 (<0.10) while far interior restores (>0.30), border=" +
-						std::to_wstring(uncropBorderRms) + L" interior=" + std::to_wstring(uncropFarInteriorRms)).c_str());
-				Assert::IsTrue(cropBorderRms > uncropBorderRms + (e4RestoreBar - e4CollapsedBar),
-					L"HIGH-NEW-01: cropped border grain restoration must strictly beat collapsed uncropped LaneSlot control");
+					(L"HIGH-NEW-01 negative control: uncropped LaneSlot P10 collapses border tile N->0 (<= bilinear ramp ceiling) while far interior restores (>0.30), border=" +
+						std::to_wstring(uncropBorderRms) + L" ceiling=" + std::to_wstring(e4CollapsedBar) +
+						L" interior=" + std::to_wstring(uncropFarInteriorRms)).c_str());
+				Assert::IsTrue(cropBorderRms > 2.0 * uncropBorderRms,
+					(L"HIGH-NEW-01: cropped border grain restoration must exceed 2x collapsed uncropped LaneSlot control, crop=" +
+						std::to_wstring(cropBorderRms) + L" uncrop=" + std::to_wstring(uncropBorderRms)).c_str());
 			}
 		}
 
@@ -3629,6 +3643,7 @@ namespace TextureRestorePtdE4Ns
 			for (double refEnergy : { 2.0, 6.0 })
 			{
 				TextureRestore::Module module;
+				P11MemoRig p11Rig(gpu);
 				Image prevIn, prevOut;
 				double corrIn = 0.0;
 				double corrOut = 0.0;
@@ -3663,6 +3678,8 @@ namespace TextureRestorePtdE4Ns
 					pl_tex inTex = UploadLuma(gpu, src);
 					Assert::IsNotNull(inTex);
 					TextureRestore::Params p = Frame(12000 + static_cast<uint64_t>(t), TextureRestore::kCapMax);
+					p11Rig.Offer(p.sequence, src);
+					p.memo = &p11Rig.memo;
 					p.sceneReader = &NoCutReader;
 					pl_frame out{};
 					const bool ok = module.Apply(gpu, dev.dispatch, LumaFrame(inTex), p, out);

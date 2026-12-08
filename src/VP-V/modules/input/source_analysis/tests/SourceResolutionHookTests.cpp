@@ -323,8 +323,12 @@ namespace VideoProcessorTest
 				const unsigned long long before = monitor.Read().frames;
 				monitor.Frame(gpu, dispatch, frame, ++sequence, seconds);
 				pl_gpu_finish(gpu);
-				monitor.Frame(gpu, dispatch, frame, sequence, seconds);   // collects (interval not passed)
-				for (int i = 0; i < 400 && monitor.Read().frames == before; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				for (int i = 0; i < 400 && monitor.Read().frames == before; ++i)
+				{
+					monitor.Frame(gpu, dispatch, frame, sequence, seconds);   // collects once GPU fence signals (interval not passed)
+					if (monitor.Read().frames == before)
+						std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
 				if (monitor.Read().frames == before)
 					Assert::Fail(ExtendedRangeGpuProbe::ToWide("no frame analysed: " + SourceResolutionMonitor::Describe(monitor.Read(), 1.0, false) +
 						" / " + monitor.Read().error + " / ssbo " + std::to_string(gpu->limits.max_ssbo_size) + " buf " + std::to_string(gpu->limits.max_buf_size) + " / libplacebo: " + plErrors).c_str());

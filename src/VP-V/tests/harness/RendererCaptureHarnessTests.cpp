@@ -956,6 +956,57 @@ namespace
 					SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
 			}
 		} shaderDirFallback(!g_harnessShaderProfiles.empty() || extra.find("[shader.") != std::string::npos, folder);
+		// Bill's MadVRShaderLoader loads NLS.glsl strictly from <CurrentExeDir>\shaders\NLS.glsl;
+		// stage the bundled shaders\NLS.glsl beside the test host whenever a run requests NLS.glsl and restore on exit.
+		struct ScopedExeNlsShader
+		{
+			std::wstring dir, dst;
+			std::string backup;
+			bool hadBackup = false, createdDir = false, staged = false;
+			ScopedExeNlsShader(bool need, const std::string& baseFolder)
+			{
+				if (!need) return;
+				const std::string src = SettingsTestSupport::ResolveBesideOrParent(baseFolder, "shaders\\NLS.glsl");
+				std::ifstream in(src, std::ios::binary | std::ios::ate);
+				if (!in.is_open()) return;
+				const std::streamoff len = in.tellg();
+				if (len <= 0) return;
+				std::string bytes(static_cast<size_t>(len), '\0');
+				in.seekg(0, std::ios::beg);
+				if (!in.read(&bytes[0], len)) return;
+				wchar_t exeBuf[MAX_PATH] = {};
+				const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+				if (exeLen == 0 || exeLen >= MAX_PATH) return;
+				const std::wstring exe(exeBuf, exeLen);
+				const size_t sl = exe.find_last_of(L"\\/");
+				if (sl == std::wstring::npos) return;
+				dir = exe.substr(0, sl) + L"\\shaders";
+				dst = dir + L"\\NLS.glsl";
+				if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+					createdDir = CreateDirectoryW(dir.c_str(), nullptr) != FALSE;
+				if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
+				{
+					std::ifstream ex(dst, std::ios::binary | std::ios::ate);
+					if (!ex.is_open()) { Logger::WriteMessage("ScopedExeNlsShader: existing NLS.glsl unreadable; refusing to overwrite\n"); return; }
+					const std::streamoff el = ex.tellg();
+					if (el < 0) { Logger::WriteMessage("ScopedExeNlsShader: existing NLS.glsl size unreadable; refusing to overwrite\n"); return; }
+					backup.resize(static_cast<size_t>(el));
+					ex.seekg(0, std::ios::beg);
+					if (el > 0 && !ex.read(&backup[0], el)) { Logger::WriteMessage("ScopedExeNlsShader: existing NLS.glsl short read; refusing to overwrite\n"); return; }
+					hadBackup = true;
+					if (backup == bytes) return;
+				}
+				std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+				if (out.is_open() && out.write(bytes.data(), bytes.size()).good()) staged = true;
+				else Logger::WriteMessage("ScopedExeNlsShader: failed to stage NLS.glsl beside test host\n");
+			}
+			~ScopedExeNlsShader() noexcept
+			{
+				if (!staged) return;
+				if (hadBackup) { std::ofstream out(dst, std::ios::binary | std::ios::trunc); if (out.is_open() && !backup.empty()) out.write(backup.data(), backup.size()); }
+				else { DeleteFileW(dst.c_str()); if (createdDir) RemoveDirectoryW(dir.c_str()); }
+			}
+		} stagedNls(extra.find("NLS.glsl") != std::string::npos, folder);
 		// B3 acceptance (ADR-0024): VP_TEST_ENTRANCE_ONCE=1 runs any harness test with the
 		// motion pictures from the processed frames (criteria 4, 8, 9 with the existing tests).
 		{
@@ -1004,9 +1055,21 @@ namespace
 		const bool fullscreen = onScreen && (g_harnessFullscreen >= 0 ? g_harnessFullscreen == 1 : fullscreenEnv);
 		// Fullscreen: an ordinary activated window (foreground, covering the
 		// screen) so presentation can bypass composition and report statistics.
-		HWND hwnd = CreateWindowExA(fullscreen ? WS_EX_TOPMOST : (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | (onScreen ? WS_EX_TOPMOST : 0)), wc.lpszClassName,
-			"VP capture harness", WS_POPUP, fullscreen ? 0 : onScreen ? screenW - 660 : -4000, fullscreen ? 0 : onScreen ? screenH - 420 : -4000,
-			fullscreen ? screenW : g_harnessWindowWidth, fullscreen ? screenH : g_harnessWindowHeight, nullptr, nullptr, wc.hInstance, nullptr);
+		// Non-fullscreen: place inside the primary desktop's visible bounds with
+		// WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST (plus WS_EX_TRANSPARENT
+		// when !onScreen) so it stays non-activating with zero focus theft instead of
+		// (-4000, -4000), which causes Windows DWM to return DXGI_STATUS_OCCLUDED on
+		// every Flip-Model frame under Bill's 038bddc60 occlusion-pause contract.
+		const int winW = fullscreen ? screenW : g_harnessWindowWidth;
+		const int winH = fullscreen ? screenH : g_harnessWindowHeight;
+		const int winX = fullscreen ? 0 : (onScreen ? (std::max)(0, screenW - 660) : (std::max)(0, screenW - winW));
+		const int winY = fullscreen ? 0 : (onScreen ? (std::max)(0, screenH - 420) : (std::max)(0, screenH - winH));
+		const DWORD exStyle = fullscreen
+			? WS_EX_TOPMOST
+			: (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | (onScreen ? 0u : WS_EX_TRANSPARENT));
+		HWND hwnd = CreateWindowExA(exStyle, wc.lpszClassName,
+			"VP capture harness", WS_POPUP, winX, winY,
+			winW, winH, nullptr, nullptr, wc.hInstance, nullptr);
 		resources.SetWindow(hwnd);
 		Assert::IsNotNull(hwnd);
 		ShowWindow(hwnd, fullscreen ? SW_SHOW : SW_SHOWNOACTIVATE);
@@ -5800,9 +5863,10 @@ namespace Tests
 				Assert::IsFalse(r.Logged(failed), (L"UYVY gpu: no fallback\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.presented, (L"UYVY gpu: frames presented\n" + r.Tail()).c_str());
 			}
-			// standard: the CPU formatters, the GPU path never runs.
+			// standard: the CPU formatters, the GPU path never runs (set capture_path: standard in [vprenderer]
+			// too so the first frames before $source_rate > 59 locks do not run the default gpu unpack path).
 			{
-				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 2.0);
+				const RunResult r = Run(VideoFrameEncoding::V210, "standard", 2.0, false, "capture_path: standard\n");
 				Assert::IsFalse(r.Logged(gpuLine), (L"standard: no GPU path\n" + r.Tail()).c_str());
 				Assert::IsTrue(r.presented, (L"standard: frames presented\n" + r.Tail()).c_str());
 			}
@@ -7199,12 +7263,13 @@ namespace Tests
 				"loaded before the first gap %d, render-stall flushes after it %d\n",
 				source, pairs, creates, idleReleases, loadedBeforeGap ? 1 : 0, stallsAfterGap);
 			Logger::WriteMessage(text);
-			if (pairs < 2)   // the evidence when a gap was not paired
+			if (pairs < 2 || creates != 1)   // the evidence when a gap was not paired or the idle engine was recreated
 			for (const std::string& line : r.log)
 				if (line.find("missed") != std::string::npos || line.find("gap") != std::string::npos ||
 					line.find("flush") != std::string::npos || line.find("Interpolation") != std::string::npos ||
 					line.find("De-judder:") != std::string::npos || line.find("backlog") != std::string::npos ||
-					line.find("discontinu") != std::string::npos || line.find("not paired") != std::string::npos)
+					line.find("discontinu") != std::string::npos || line.find("not paired") != std::string::npos ||
+					line.find("Motion engine:") != std::string::npos || line.find("Video memory:") != std::string::npos)
 					Logger::WriteMessage(("  | " + line + "\n").c_str());
 			Assert::IsTrue(r.presented, (L"presented\n" + r.Tail()).c_str());
 			Assert::IsTrue(pairs >= 2, HarnessWide(std::string("both gaps paired\n") + text).c_str());
@@ -9686,8 +9751,9 @@ namespace Tests
 			const std::string extra = ingest + Ina2Quiet() + "[vprenderer.motion]\nmotion_engine: smooth_motion\nsmooth_motion: always\n";
 			A1RepeatRun run;
 			run.name = name;
-			// Run at least 6.0 s so Bill's 5.0 s Monitoring telemetry interval flushes Alpha source upload diagnostic.
-			run.r = Run(e, "standard", (std::max)(windowEnd + 1.0, 6.0), true, extra, false, &plan);
+			// Run at least 8.0 s so Bill's 5.0 s Monitoring telemetry interval flushes Alpha source upload
+			// diagnostic even after ~1.1 s cold GPU unpack shader compilation on r210 ingest on.
+			run.r = Run(e, "standard", (std::max)(windowEnd + 1.0, 8.0), true, extra, false, &plan);
 			A1SetRendererEnhancedLogging(false);
 			std::set<unsigned long long> seen;
 			const std::string reusedKey = "reused_outputs=";

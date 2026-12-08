@@ -1837,7 +1837,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(missing.ran && missing.grainLines.size() == 1);
 			Assert::AreEqual(std::string("Adaptive downscale grain: no grain level (alias-safe weight; kP10gGrainLevel no owner fill)"),
 				missing.grainLines[0]);
-			Assert::IsTrue(missing.outScaling.engaged && missing.outScaling.id == "output scaling");
+			Assert::IsTrue(missing.outScaling.engaged && missing.outScaling.id == "output scaling: missing input");
 			Assert::AreEqual(std::string("adaptive downscale: no grain level, alias-safe grain weight (kP10gGrainLevel no owner fill)"),
 				missing.outScaling.reason);
 
@@ -1969,7 +1969,7 @@ namespace VideoProcessorTest
 			renderFrame(downSrc, GrainRig::kSw, GrainRig::kSh, GrainRig::kDw, GrainRig::kDh, false, true);
 			Assert::IsFalse(stage.UpscaleThisFrame());
 			Assert::AreEqual(size_t(1), countDownscaleGrainLines(stage.StatusLines()));
-			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().id == "output scaling" &&
+			Assert::IsTrue(stage.Fallback().engaged && stage.Fallback().id == "output scaling: missing input" &&
 				stage.Fallback().reason.find("adaptive downscale") != std::string::npos);
 
 			// 3. Downscale -> Upscale transition clears the downscale status line.
@@ -3900,14 +3900,16 @@ if (q.x < size.x && q.y < size.y) {
     float e = texture(edge, (s - edge_origin) / vec2(textureSize(edge, 0))).r;
     vec2 t = (s - src_origin) / max(src_range, vec2(1e-6));
     vec2 u = gl_origin + t * gl_span;
-    vec2 b = u / gl_block - vec2(0.5);
-    ivec2 lim = textureSize(grain_blocks, 0) - ivec2(1);
-    ivec2 i0 = ivec2(floor(b));
-    vec2 bf = b - vec2(i0);
-    float nb00 = texelFetch(grain_blocks, clamp(i0, ivec2(0), lim), 0).x;
-    float nb10 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 0), ivec2(0), lim), 0).x;
-    float nb01 = texelFetch(grain_blocks, clamp(i0 + ivec2(0, 1), ivec2(0), lim), 0).x;
-    float nb11 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 1), ivec2(0), lim), 0).x;
+    ivec2 lsize = textureSize(grain_blocks, 0);
+    ivec2 l_lo = clamp(ivec2(floor(gl_origin / gl_block + vec2(1e-6))), ivec2(0), lsize - ivec2(1));
+    ivec2 l_hi = clamp(ivec2(ceil((gl_origin + gl_span) / gl_block - vec2(1e-6))) - ivec2(1), l_lo, lsize - ivec2(1));
+    vec2 b = clamp(u / gl_block - vec2(0.5), vec2(l_lo), vec2(l_hi));
+    ivec2 i0 = clamp(ivec2(floor(b)), l_lo, l_hi);
+    vec2 bf = clamp(b - vec2(i0), vec2(0.0), vec2(1.0));
+    float nb00 = texelFetch(grain_blocks, clamp(i0, l_lo, l_hi), 0).x;
+    float nb10 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 0), l_lo, l_hi), 0).x;
+    float nb01 = texelFetch(grain_blocks, clamp(i0 + ivec2(0, 1), l_lo, l_hi), 0).x;
+    float nb11 = texelFetch(grain_blocks, clamp(i0 + ivec2(1, 1), l_lo, l_hi), 0).x;
     float g00 = (((floatBitsToUint(nb00) & 0x7F800000u) != 0x7F800000u) && nb00 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb00, 0.0)) * gl_energy_scale)) : grain_floor;
     float g10 = (((floatBitsToUint(nb10) & 0x7F800000u) != 0x7F800000u) && nb10 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb10, 0.0)) * gl_energy_scale)) : grain_floor;
     float g01 = (((floatBitsToUint(nb01) & 0x7F800000u) != 0x7F800000u) && nb01 >= 0.0) ? mix(grain_floor, 1.0, 1.0 - smoothstep(grain_lo, grain_hi, sqrt(max(nb01, 0.0)) * gl_energy_scale)) : grain_floor;
@@ -5245,7 +5247,7 @@ if (q.x < size.x && q.y < size.y) {
 				L"G9: high-grain kP10gGrainLevel pulls output closer to faithful reference than clean kP10gGrainLevel");
 
 			// Same-input negative control: absent kP10gGrainLevel leans to grainFloor visibly; C2 H-1 PQ linear converts via hb_grain_slope.
-			Assert::IsTrue(!absentUsed && !absentRef && absentFb.engaged && absentFb.id == "output scaling",
+			Assert::IsTrue(!absentUsed && !absentRef && absentFb.engaged && absentFb.id == "output scaling: missing input",
 				L"G9: absent kP10gGrainLevel engages output scaling fallback visibly");
 			Assert::IsTrue(maxInteriorDiff(absentOut, highOut) < 1e-3f && maxInteriorDiff(absentOut, cleanOut) > 0.01f,
 				L"G9 negative control: absent kP10gGrainLevel leans to grainFloor (diverging from clean kP10gGrainLevel)");

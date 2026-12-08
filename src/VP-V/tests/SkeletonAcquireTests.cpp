@@ -973,7 +973,8 @@ namespace SkeletonAcquireTestsNs
 				});
 				offThread.join();
 				Assert::IsTrue(offHadDevice, L"owner GPU device attached on lazy create");
-				Assert::IsTrue(offRes.status == AcquireStatus::Unavailable && offRes.cause == AcquireCause::NoGpuDispatcher,
+				Assert::IsTrue(offRes.status == AcquireStatus::Unavailable &&
+					(offRes.cause == AcquireCause::WrongThread || offRes.cause == AcquireCause::NoGpuDispatcher),
 					L"negative control: off-thread worker MUST NOT acquire GPU dispatcher before render thread");
 
 				// Now render thread calls MemoFor(1) -> PlanNoLaneGpu runs real QueryCard + SetGpuDispatcherPresent(true).

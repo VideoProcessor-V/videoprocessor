@@ -1220,7 +1220,7 @@ namespace VideoProcessorTest
 			PlTexGuard fullPlane(gpu, UploadLumaPlane(gpu, fullCodes, fullW, fullH, 10));
 			rig.Observe(fullW, fullH);
 
-			std::vector<float> gpuCroppedFull;
+			std::vector<float> gpuCroppedActive;
 			{
 				const pl_rect2df activeCrop{
 					0.0f, static_cast<float>(barTop), static_cast<float>(fullW), static_cast<float>(fullH - barBot) };
@@ -1230,38 +1230,33 @@ namespace VideoProcessorTest
 					const std::string causeMsg = "cropped 10-bit Acquire failed: " + rig.memo.LastCause(kP10gGrainLevel);
 					Assert::IsTrue(res.Ok(), std::wstring(causeMsg.begin(), causeMsg.end()).c_str());
 					const pl_tex outTex = static_cast<pl_tex>(res.gpu.resource);
-					Assert::AreEqual(fullBw, outTex->params.w, L"full-frame P10g grid width");
-					Assert::AreEqual(fullBh, outTex->params.h, L"full-frame P10g grid height");
-					gpuCroppedFull = DownloadGrainLevel(gpu, outTex);
+					// B2 (GrainSplitGpu.h): cropped P10/P10g allocates the rect-anchored active grid ceil(rw/B) x ceil(rh/B)
+					// with no dead bar blocks and stamps originPx = {ax0, ay0} on GrainLevelFacts.
+					Assert::AreEqual(cropBw, outTex->params.w, L"B2 cropped P10g rect-anchored grid width");
+					Assert::AreEqual(cropBh, outTex->params.h, L"B2 cropped P10g rect-anchored grid height");
+					const auto* facts = (res.gpu.textureSet == GrainSplit::LevelGpu::GrainLevelFactsTag())
+						? static_cast<const GrainSplit::LevelGpu::GrainLevelFacts*>(res.gpu.keepAlive.get()) : nullptr;
+					Assert::IsNotNull(facts, L"B2 cropped P10g stamps GrainLevelFacts");
+					Assert::AreEqual(0, facts->originPx[0], L"B2 cropped P10g originPx[0]");
+					Assert::AreEqual(barTop, facts->originPx[1], L"B2 cropped P10g originPx[1]");
+					gpuCroppedActive = DownloadGrainLevel(gpu, outTex);
 				}
 				rig.EndFrame(10);
 			}
 
-			// Extract the 17x8 active-picture sub-grid (by_full = 2..9) and verify parity with CPU cropped reference.
-			std::vector<float> gpuCropSubgrid(static_cast<size_t>(cropBw) * static_cast<size_t>(cropBh) * 4u, 0.0f);
-			for (int by = 0; by < cropBh; ++by)
-				for (int bx = 0; bx < cropBw; ++bx)
-				{
-					const size_t srcIdx = (static_cast<size_t>(borderRowFull + by) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
-					const size_t dstIdx = (static_cast<size_t>(by) * static_cast<size_t>(cropBw) + static_cast<size_t>(bx)) * 4u;
-					for (size_t c = 0; c < 4u; ++c)
-						gpuCropSubgrid[dstIdx + c] = gpuCroppedFull[srcIdx + c];
-				}
-			AssertGrainLevelParity(gpuCropSubgrid, cpuCrop, cropBw, cropBh, 10, "10-bit GPU SourceCrop {0,32,257,147} active sub-grid");
+			// Verify 1:1 parity of the B2 rect-anchored 17x8 active grid against the independent CPU cropped reference.
+			AssertGrainLevelParity(gpuCroppedActive, cpuCrop, cropBw, cropBh, 10, "10-bit GPU SourceCrop {0,32,257,147} rect-anchored active grid");
 
-			// Verify W23-NEON-M2 pure bar blocks (by_full = 0, 1, 10, 11 where t.y == 0.0 in GrainLevelGpu.h):
-			// bar blocks carry extended active-border N_b (>= 0.25 * sigma^2) and exact zero retained share (ch2 == 0).
-			for (int barBy : { 0, 1, fullBh - 2, fullBh - 1 })
+			// Verify active border rows (by = 0 and cropBh - 1) preserve planted grain floor with zero bar bleed.
+			for (int activeEdgeBy : { 0, cropBh - 1 })
 			{
-				for (int bx = 0; bx < fullBw; ++bx)
+				for (int bx = 0; bx < borderCols; ++bx)
 				{
-					const size_t idx = (static_cast<size_t>(barBy) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
-					if (bx < borderCols)
-						Assert::IsTrue(gpuCroppedFull[idx + 0] >= grainFloor,
-							L"W23-NEON-M2: pure letterbox bar block must extend active border N_b (never 0)");
-					Assert::AreEqual(0.0f, gpuCroppedFull[idx + 1], 0.0f, L"bar block temporal gate == 0");
-					Assert::AreEqual(0.0f, gpuCroppedFull[idx + 2], 0.0f, L"bar block retained share == 0 when t.y == 0");
-					Assert::AreEqual(-1.0f, gpuCroppedFull[idx + 3], 0.0f, L"bar block rho1 == -1");
+					const size_t idx = (static_cast<size_t>(activeEdgeBy) * static_cast<size_t>(cropBw) + static_cast<size_t>(bx)) * 4u;
+					Assert::IsTrue(gpuCroppedActive[idx + 0] >= grainFloor,
+						L"B2 cropped P10g: active border block must preserve planted grain N_b with zero bar bleed");
+					Assert::AreEqual(0.0f, gpuCroppedActive[idx + 1], 0.0f, L"active block temporal gate == 0");
+					Assert::AreEqual(-1.0f, gpuCroppedActive[idx + 3], 0.0f, L"active block rho1 == -1");
 				}
 			}
 
@@ -1273,15 +1268,19 @@ namespace VideoProcessorTest
 				{
 					const AcquireResult res = rig.memo.Acquire(kP10gGrainLevel, 12, AcquireForm::Gpu);
 					Assert::IsTrue(res.Ok(), L"odd-offset cropped 10-bit Acquire succeeded");
-					const std::vector<float> gpuOdd = DownloadGrainLevel(gpu, static_cast<pl_tex>(res.gpu.resource));
+					const pl_tex oddTex = static_cast<pl_tex>(res.gpu.resource);
+					const int oddBw = oddTex->params.w;
+					const auto* oddFacts = (res.gpu.textureSet == GrainSplit::LevelGpu::GrainLevelFactsTag())
+						? static_cast<const GrainSplit::LevelGpu::GrainLevelFacts*>(res.gpu.keepAlive.get()) : nullptr;
+					Assert::IsNotNull(oddFacts, L"odd-offset cropped P10g stamps GrainLevelFacts");
+					Assert::AreEqual(33, oddFacts->originPx[1], L"odd-offset cropped P10g originPx[1]");
+					const std::vector<float> gpuOdd = DownloadGrainLevel(gpu, oddTex);
 					for (int bx = 0; bx < borderCols; ++bx)
 					{
-						const double nActiveTop = gpuOdd[(static_cast<size_t>(borderRowFull) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u];
-						const double nBarTop = gpuOdd[static_cast<size_t>(bx) * 4u];
-						const float retBarTop = gpuOdd[static_cast<size_t>(bx) * 4u + 2u];
+						const double nActiveTop = gpuOdd[static_cast<size_t>(bx) * 4u];
 						Assert::IsTrue(nActiveTop >= grainFloor, L"odd-offset crop preserves active top-border N_b");
-						Assert::IsTrue(nBarTop >= grainFloor && retBarTop == 0.0f, L"odd-offset crop extends N_b into bar row 0 with zero retained");
 					}
+					Assert::AreEqual(cropBw, oddBw, L"odd-offset crop width");
 				}
 				rig.EndFrame(12);
 			}
@@ -1312,7 +1311,7 @@ namespace VideoProcessorTest
 			for (int bx = 0; bx < borderCols; ++bx)
 			{
 				const size_t blkIdx = (static_cast<size_t>(borderRowFull) * static_cast<size_t>(fullBw) + static_cast<size_t>(bx)) * 4u;
-				const double nCrop = gpuCroppedFull[blkIdx];
+				const double nCrop = gpuCroppedActive[static_cast<size_t>(bx) * 4u];
 				const double nFull = gpuFull[blkIdx];
 				minCroppedBorder = (std::min)(minCroppedBorder, nCrop);
 				maxUncroppedBorder = (std::max)(maxUncroppedBorder, nFull);
@@ -1783,7 +1782,7 @@ namespace VideoProcessorTest
 						cbLb[static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x)] = 512u;   // neutral 10-bit chroma bar
 				PlTexGuard cbLbTex(gpu, UploadLumaPlane(gpu, cbLb, cw, ch, 10));
 
-				auto evalChromaCrop = [&](uint64_t seq, pl_rect2df crop, std::vector<float>& outBlk) {
+				auto evalChromaCrop = [&](uint64_t seq, pl_rect2df crop, std::vector<float>& outBlk, G::ActiveRect& outOrigin, int& outBh) {
 					Vpv::Capture::SourcePlaneSet lbSet;
 					lbSet.seq = seq;
 					lbSet.planes = 3;
@@ -1802,29 +1801,46 @@ namespace VideoProcessorTest
 					lbSet.repr.bits.bit_shift = 6;
 					lbSet.origin = "p10c 4:2:0 letterbox crop test";
 					Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rig, lbSet), L"4:2:0 letterbox P13 offered");
-					const AcquireResult r = rig.memo.Acquire(kP10cGrainSplitChroma, seq, AcquireForm::Gpu, keyCb);
+					// E3a / B2: VariantOwner reads the crop rect strictly from VariantKey (preventing uncropped/cropped aliasing).
+					G::ActiveRect chromaRect{};
+					if (crop.x1 > crop.x0 && crop.y1 > crop.y0)
+					{
+						chromaRect.x0 = static_cast<int>(std::floor(crop.x0 * static_cast<float>(cw) / static_cast<float>(lw)));
+						chromaRect.y0 = static_cast<int>(std::floor(crop.y0 * static_cast<float>(ch) / static_cast<float>(lh)));
+						chromaRect.x1 = static_cast<int>(std::ceil(crop.x1 * static_cast<float>(cw) / static_cast<float>(lw)));
+						chromaRect.y1 = static_cast<int>(std::ceil(crop.y1 * static_cast<float>(ch) / static_cast<float>(lh)));
+					}
+					const VariantKey askKey = G::ChromaVariantFor(1, cw, ch, 1.0, 10, chromaRect);
+					const AcquireResult r = rig.memo.Acquire(kP10cGrainSplitChroma, seq, AcquireForm::Gpu, askKey);
 					Assert::IsTrue(r.Ok(), L"4:2:0 letterbox Cb acquire succeeded");
 					const G::Frame* f = G::FrameOf(r);
 					Assert::IsNotNull(f);
+					outOrigin = G::BlockOrigin(*f);
+					outBh = f->bh;
 					outBlk = DownloadGrainLevel(gpu, f->blocks);
 					rig.memo.OnSeal(seq);
 					Vpv::Capture::SourcePlanes::BeginFrame(&rig);
 				};
 
 				std::vector<float> blkCropped, blkUncropped;
-				evalChromaCrop(43u, pl_rect2df{ 0.0f, 32.0f, static_cast<float>(lw), static_cast<float>(lh) }, blkCropped);
-				evalChromaCrop(44u, pl_rect2df{}, blkUncropped);
+				G::ActiveRect cropOrigin{}, uncropOrigin{};
+				int cropBh = 0, uncropBh = 0;
+				evalChromaCrop(43u, pl_rect2df{ 0.0f, 32.0f, static_cast<float>(lw), static_cast<float>(lh) }, blkCropped, cropOrigin, cropBh);
+				evalChromaCrop(44u, pl_rect2df{}, blkUncropped, uncropOrigin, uncropBh);
+
+				Assert::AreEqual(16, cropOrigin.y0, L"B2 cropped 4:2:0 chroma anchors block origin at y0=16");
+				Assert::AreEqual(2, cropBh, L"B2 cropped 4:2:0 chroma allocates 2 active block rows (no dead bar row)");
+				Assert::AreEqual(0, uncropOrigin.y0, L"uncropped 4:2:0 chroma anchors at y0=0");
+				Assert::AreEqual(3, uncropBh, L"uncropped 4:2:0 chroma allocates all 3 block rows");
 
 				const int cbw = cw / 16;   // 4 blocks wide
 				for (int bx = 0; bx < cbw; ++bx)
 				{
-					const double nCropActive = blkCropped[(static_cast<size_t>(1) * static_cast<size_t>(cbw) + static_cast<size_t>(bx)) * 4u];
-					const double nCropBar = blkCropped[static_cast<size_t>(bx) * 4u];
+					// Cropped rect-anchored row by=0 corresponds to y=[16,32) (same pixels as uncropped row by=1).
+					const double nCropActive = blkCropped[static_cast<size_t>(bx) * 4u];
 					const double nUncropActive = blkUncropped[(static_cast<size_t>(1) * static_cast<size_t>(cbw) + static_cast<size_t>(bx)) * 4u];
 					Assert::IsTrue(nCropActive >= chromaFloor,
-						L"4:2:0 chroma ActiveRectForPlane must preserve planted grain floor on active border row by=1");
-					Assert::IsTrue(nCropBar >= chromaFloor,
-						L"4:2:0 chroma bar row by=0 must extend active border N_b instead of collapsing to 0");
+						L"E3a/B2 4:2:0 chroma crop variant must preserve planted grain floor on top active border row");
 					Assert::IsTrue(nUncropActive < chromaCollapse,
 						L"negative control: uncropped 4:2:0 neutral-512 bar collapses active chroma border N_b below 0.05 * sigma^2");
 				}

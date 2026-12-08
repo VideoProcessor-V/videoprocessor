@@ -1505,11 +1505,93 @@ public:
 			const int w = sizes[si][0], h = sizes[si][1];
 			const uint32_t baseSeed = 1711u + static_cast<uint32_t>(si);
 			Plane y;
-			for (uint32_t attempt = 0; attempt < 64u; ++attempt)
+			bool certified = false;
+			const uint32_t maxAttempts = (w >= 1920) ? 2u : 64u;
+			for (uint32_t attempt = 0; attempt < maxAttempts; ++attempt)
 			{
 				y = MakePlane(w, h, baseSeed + attempt * 17u);
 				if (VerifyFixtureCertified(y, scale, B, nominal))
+				{
+					certified = true;
 					break;
+				}
+			}
+			// At 4K (8,160 blocks), a continuous linear ramp almost surely places a few block centers within +/-bud.base
+			// of a LevelBin boundary or a boundary-bin exclusion threshold. Nudge only those boundary-straddling blocks
+			// away from the discontinuity so VerifyFixtureCertified holds honestly without weakening CheckV3Bound.
+			if (!certified)
+			{
+				double M = 0.0;
+				for (double v : y.v) M = (std::max)(M, std::fabs(v));
+				const V3Budget bud = MakeV3Budget(M, scale, nominal);
+				const double cs = GrainSplit::DepthScale(nominal.sourceBits), es = cs * cs;
+				const int bw = (w + B - 1) / B, bh = (h + B - 1) / B;
+				for (int pass = 0; pass < 8 && !certified; ++pass)
+				{
+					const GrainSplit::Split sp = GrainSplit::Compute(y, scale, B, nominal);
+					for (int by = 0; by < bh; ++by)
+						for (int bx = 0; bx < bw; ++bx)
+						{
+							const double luma = sp.base.at((std::min)(bx * B + B / 2, w - 1), (std::min)(by * B + B / 2, h - 1));
+							const int binLo = GrainSplit::LevelBin((luma - bud.base) / cs, nominal);
+							const int binHi = GrainSplit::LevelBin((luma + bud.base) / cs, nominal);
+							double nudge = 0.0;
+							if (binLo != binHi)
+							{
+								nudge = (luma > 900.0) ? -4.0 : 4.0;
+							}
+							else if (binLo == 0 || binLo == nominal.levelBins - 1)
+							{
+								std::vector<double> e;
+								double worstErr = 0.0;
+								for (int sj = 0; sj < nominal.subBlocks; ++sj)
+									for (int si = 0; si < nominal.subBlocks; ++si)
+									{
+										const int sx0 = bx * B + si * B / nominal.subBlocks, sx1 = (std::min)(w, bx * B + (si + 1) * B / nominal.subBlocks);
+										const int sy0 = by * B + sj * B / nominal.subBlocks, sy1 = (std::min)(h, by * B + (sj + 1) * B / nominal.subBlocks);
+										if (sx1 <= sx0 || sy1 <= sy0) continue;
+										double sum = 0.0;
+										for (int yy = sy0; yy < sy1; ++yy)
+											for (int xx = sx0; xx < sx1; ++xx)
+											{
+												const double dv = sp.d1.at(xx, yy) + sp.d2.at(xx, yy);
+												sum += dv * dv;
+											}
+										const double cnt = static_cast<double>((sx1 - sx0) * (sy1 - sy0));
+										e.push_back(sum / cnt);
+										worstErr = (std::max)(worstErr, EnergyErr(sum / cnt, bud.d, cnt));
+									}
+								std::sort(e.begin(), e.end());
+								const size_t nq = (std::min)(e.size(), static_cast<size_t>((std::max)(1, nominal.quietSubBlocks)));
+								double mq = 0.0;
+								for (size_t i = 0; i < nq; ++i) mq += e[i];
+								const double q = nq ? nominal.grainCal * mq / static_cast<double>(nq) : 0.0;
+								const double qErr = nominal.grainCal * worstErr + Gamma(static_cast<double>(nq) + 3.0) * q;
+								if (GrainSplit::LevelBlockExcluded(binLo, (std::max)(0.0, q - qErr) / es, nominal) !=
+									GrainSplit::LevelBlockExcluded(binLo, (q + qErr) / es, nominal))
+								{
+									// Zero-DC fine checkerboard raises quiet-subblock energy cleanly above the boundary
+									// exclusion cliff without shifting mean luma into neighbouring blocks' base blur.
+									const int x1 = (std::min)(w, (bx + 1) * B), y1 = (std::min)(h, (by + 1) * B);
+									const double shift = (binLo == 0) ? 4.0 : -4.0;
+									for (int yy = by * B; yy < y1; ++yy)
+										for (int xx = bx * B; xx < x1; ++xx)
+										{
+											const double d = (((xx ^ yy) & 1) ? 4.0 : -4.0);
+											y.at(xx, yy) = (std::min)(1023.0, (std::max)(0.0, y.at(xx, yy) + shift + d));
+										}
+								}
+							}
+							if (nudge != 0.0)
+							{
+								const int x1 = (std::min)(w, (bx + 1) * B), y1 = (std::min)(h, (by + 1) * B);
+								for (int yy = by * B; yy < y1; ++yy)
+									for (int xx = bx * B; xx < x1; ++xx)
+										y.at(xx, yy) = (std::min)(1023.0, (std::max)(0.0, y.at(xx, yy) + nudge));
+							}
+						}
+					certified = VerifyFixtureCertified(y, scale, B, nominal);
+				}
 			}
 			pl_tex tex = UploadLuma(gpu, y);
 			Assert::IsNotNull(tex, L"upload");

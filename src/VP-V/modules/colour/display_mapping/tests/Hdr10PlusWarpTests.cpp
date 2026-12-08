@@ -328,6 +328,9 @@ namespace VideoProcessorTest
 				out.color.hdr.max_luma = dstPeakNits;
 
 				pl_color_map_params cmap = pl_color_map_default_params;
+#if PL_API_VER >= 388
+				cmap.dynamic_target = false;
+#endif
 				cmap.tone_mapping_function = tmFn;
 				cmap.metadata = PL_HDR_METADATA_ANY;
 				cmap.contrast_recovery = 0.0f;
@@ -466,6 +469,9 @@ namespace VideoProcessorTest
 				cmap.metadata = PL_HDR_METADATA_ANY;
 				cmap.contrast_recovery = 0.0f;
 				cmap.gamut_mapping = &pl_gamut_map_clip;
+#if PL_API_VER >= 388
+				cmap.dynamic_target = false;
+#endif
 
 				pl_render_params params = pl_render_fast_params;
 				params.color_map_params = &cmap;
@@ -604,6 +610,9 @@ namespace VideoProcessorTest
 				out.color.hdr.max_luma = 400.0f;
 
 				pl_color_map_params cmap = pl_color_map_default_params;
+#if PL_API_VER >= 388
+				cmap.dynamic_target = false;
+#endif
 				cmap.tone_mapping_function = tmFn;
 				cmap.metadata = PL_HDR_METADATA_ANY;
 				cmap.contrast_recovery = 0.0f;

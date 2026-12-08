@@ -2703,7 +2703,7 @@ namespace VideoProcessorTest
 			}
 
 			pl_tex_params yp{};
-			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = rawIn.data();
+			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.blit_src = true; yp.initial_data = rawIn.data();
 			pl_tex yTex = pl_tex_create(gpu, &yp);
 			Assert::IsNotNull(yTex);
 

@@ -606,8 +606,9 @@ namespace VideoProcessorTest
 			for (int code : black)
 				Assert::AreEqual(64, code, (L"Black on the 10-bit swapchain: " + describe(black)).c_str());
 			// The same grey with no hook is the reference (libplacebo's own
-			// 10-bit result); the sigma-delta's 8-bit codes must average it.
-			const std::vector<int> reference = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.5f, 1);
+			// 10-bit result); pass explicit colorDepth = 10 so libplacebo-388
+			// MSB-aligned grid snapping does not round the reference to 8-bit.
+			const std::vector<int> reference = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.5f, 1, nullptr, 10);
 			const std::vector<int> grey = fixture.RenderTenBitSequence(hooks, PL_COLOR_LEVELS_LIMITED, 0.5f, 8);
 			double mean = 0.0;
 			for (int code : grey) mean += code / 8.0;

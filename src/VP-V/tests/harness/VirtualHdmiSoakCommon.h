@@ -517,12 +517,16 @@ namespace SoakCommon
 		wc.hInstance = GetModuleHandleA(nullptr);
 		wc.lpszClassName = "VpVirtualHdmiSoakPhysicalWindow";
 		RegisterClassA(&wc);
-		HWND hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-			"VP Virtual HDMI Exhaustive Soak", WS_POPUP, -4000, -4000, width, height,
+		const int screenW = GetSystemMetrics(SM_CXSCREEN);
+		const int screenH = GetSystemMetrics(SM_CYSCREEN);
+		const int winX = screenW > width ? screenW - width : 0;
+		const int winY = screenH > height ? screenH - height : 0;
+		HWND hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+			wc.lpszClassName, "VP Virtual HDMI Exhaustive Soak", WS_POPUP, winX, winY, width, height,
 			nullptr, nullptr, wc.hInstance, nullptr);
 		if (hwnd)
 		{
-			SetWindowPos(hwnd, nullptr, -4000, -4000, width, height, SWP_NOACTIVATE | SWP_NOZORDER);
+			SetWindowPos(hwnd, HWND_TOPMOST, winX, winY, width, height, SWP_NOACTIVATE);
 			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 		}
 		return hwnd;
@@ -533,8 +537,12 @@ namespace SoakCommon
 		if (!hwnd)
 			return false;
 		const DisplayWindowGeometry::PhysicalCoordinates physical(true);
-		return SetWindowPos(hwnd, nullptr, 0, 0, width, height,
-			SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
+		const int screenW = GetSystemMetrics(SM_CXSCREEN);
+		const int screenH = GetSystemMetrics(SM_CYSCREEN);
+		const int winX = screenW > width ? screenW - width : 0;
+		const int winY = screenH > height ? screenH - height : 0;
+		return SetWindowPos(hwnd, nullptr, winX, winY, width, height,
+			SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
 	}
 
 	// -------------------------------------------------------------------------

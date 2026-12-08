@@ -834,8 +834,12 @@ namespace
 				wc.hInstance = GetModuleHandleA(nullptr);
 				wc.lpszClassName = "VpVirtualHdmiSoakWindow";
 				RegisterClassA(&wc);
-				hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-					"VP Virtual HDMI Soak", WS_POPUP, -4000, -4000, windowWidth, windowHeight,
+				const int screenW = GetSystemMetrics(SM_CXSCREEN);
+				const int screenH = GetSystemMetrics(SM_CYSCREEN);
+				const int winX = screenW > windowWidth ? screenW - windowWidth : 0;
+				const int winY = screenH > windowHeight ? screenH - windowHeight : 0;
+				hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+					wc.lpszClassName, "VP Virtual HDMI Soak", WS_POPUP, winX, winY, windowWidth, windowHeight,
 					nullptr, nullptr, wc.hInstance, nullptr);
 				if (!hwnd)
 					return false;
@@ -1945,8 +1949,12 @@ namespace VideoProcessorTest
 						wc.hInstance = GetModuleHandleA(nullptr);
 						wc.lpszClassName = "VpVirtualHdmiPhase4SharedWindow";
 						RegisterClassA(&wc);
-						hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, wc.lpszClassName,
-							"VP Virtual HDMI Phase 4", WS_POPUP, -4000, -4000, 1920, 1080,
+						const int screenW = GetSystemMetrics(SM_CXSCREEN);
+						const int screenH = GetSystemMetrics(SM_CYSCREEN);
+						const int winX = screenW > 1920 ? screenW - 1920 : 0;
+						const int winY = screenH > 1080 ? screenH - 1080 : 0;
+						hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+							wc.lpszClassName, "VP Virtual HDMI Phase 4", WS_POPUP, winX, winY, 1920, 1080,
 							nullptr, nullptr, wc.hInstance, nullptr);
 						if (hwnd)
 							ShowWindow(hwnd, SW_SHOWNOACTIVATE);

@@ -699,7 +699,14 @@ namespace VideoProcessorTest
 
 		inline float RampNeutralBound(float v)
 		{
-			constexpr float kFp32HookError = 5e-5f;
+			// D3D11 SM5.0 hardware SFU precision for log2/exp2 (which implement pow() in PQ encode/decode)
+			// is 21-bit mantissa (2^-21). Across two PQ round-trips (tone-mapping LUT + DV trims.glsl) and
+			// two channels through dv_ilms (||dv_ilms||_inf = 6.0145, PQ inverse-m1 = 16384/2610 = 6.2774):
+			//   4 * 6.0145 * (16384 / 2610) * 2^-21 = 7.201e-5 (still >3x below one 12-bit code 1/4095 = 2.442e-4).
+			constexpr float kSm5SfuUlp = 1.0f / 2097152.0f;
+			constexpr float kDvIlmsInfNorm = 6.0145f;
+			constexpr float kPqInvM1 = 16384.0f / 2610.0f;
+			constexpr float kFp32HookError = 4.0f * kDvIlmsInfNorm * kPqInvM1 * kSm5SfuUlp;
 #if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 			(void)v;
 			return kFp32HookError;
@@ -1021,11 +1028,7 @@ namespace VideoProcessorTest
 				// pixel c=2048 across all rows, upload and re-render through the EXACT same pl_render_image +
 				// DV trims.glsl GPU pipeline, and prove the downloaded GPU output fails the neutral bound.
 				{
-#if defined(PL_RENDER_PARAMS_FBO_FLOAT32) && defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
-					constexpr float kNeutralBound = 5e-5f;
-#else
-					constexpr float kNeutralBound = (1.0f / 2048.0f) + 1e-4f;
-#endif
+					const float kNeutralBound = RampNeutralBound(static_cast<float>(2048.0 / kCode12Max));
 					std::vector<float> perturbedRamp = rampRgba;
 					for (int y = 0; y < kHeight; ++y)
 					{

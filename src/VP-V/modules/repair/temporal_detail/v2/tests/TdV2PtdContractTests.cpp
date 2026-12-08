@@ -113,6 +113,35 @@ namespace TdV2PtdContractNs
 				Assert::IsTrue(d.violated && !d.unreachable, L"C6 split: violated and reachable");
 				Assert::AreEqual(r, AddBackEnergy(d.addBackFraction, vi, vo, c), 1e-9 * r, L"C6 split: A(f) == R");
 			}
+			// Restored-texture split (Vo > Vi, T <= Vi, Veff < ret * T): total-energy A(f) decreases toward Vi,
+			// so EvaluateQuadrature resolves proportionally in the correlated grain-amplitude domain instead of
+			// slamming unreachable f = 1.0 and wiping recovered scene detail.
+			{
+				StandInRegistry si;
+				const double vi = 35.0;
+				const double vo = 105.0;
+				const double c = 45.0;
+				const double t = 10.0;
+				const double veff = 8.1; // sqrt(veff)/sqrt(t) = 0.90 < 0.98
+				const TdGuardPort::Decision d = TdGuardPort::EvaluateQuadrature(vi, vo, c, t, veff, &si);
+				const double expectedF = (std::sqrt(ret * t) - std::sqrt(veff)) / (std::sqrt(t) - std::sqrt(veff));
+				Assert::IsTrue(d.violated && !d.unreachable, L"C6 Vo>Vi split: violated but reachable in grain domain");
+				Assert::AreEqual(expectedF, d.addBackFraction, 1e-12, L"C6 Vo>Vi split: exact grain-amplitude fraction");
+				Assert::AreEqual(ret * t, AddBackEnergy(d.addBackFraction, t, veff, std::sqrt(t * veff)), 1e-9 * ret * t,
+					L"C6 Vo>Vi split: physical correlated grain energy after add-back equals ret * T");
+				Assert::IsTrue(AddBackEnergy(d.addBackFraction, vi, vo, c) > vi,
+					L"C6 Vo>Vi split: total post-guard energy stays above Vi (restored scene detail preserved)");
+				Assert::IsTrue(d.addBackFraction < 1.0, L"C6 Vo>Vi split: must not slam f = 1.0 wipeout");
+				Assert::IsFalse(si.IsActive(StandInKind::GuardTargetUnreachable), L"C6 Vo>Vi split: must not falsely flag unreachable");
+			}
+			// Restored-texture split with target above input energy (Vo > Vi, T > Vi): still unreachable -> f = 1 and visible flag.
+			{
+				StandInRegistry si;
+				const TdGuardPort::Decision d = TdGuardPort::EvaluateQuadrature(35.0, 105.0, 45.0, 40.0, 8.1, &si);
+				Assert::IsTrue(d.violated && d.unreachable, L"C6 Vo>Vi with T>Vi must flag unreachable");
+				Assert::AreEqual(1.0, d.addBackFraction, 0.0, L"C6 Vo>Vi unreachable -> f = 1");
+				Assert::IsTrue(si.IsActive(StandInKind::GuardTargetUnreachable), L"C6 Vo>Vi unreachable must be visible");
+			}
 			// Unreachable: R > A(1) = Vi -> f = 1 and a visible flag (no silent cap).
 			{
 				StandInRegistry si;
