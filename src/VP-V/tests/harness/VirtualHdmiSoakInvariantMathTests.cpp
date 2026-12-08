@@ -451,7 +451,19 @@ namespace VideoProcessorTest
 			const RectInt roi{ 32, 32, 224, 224 };
 			const GrainMetrics gm = MeasureHighPassGrainStd(grainImg, roi, false);
 			Assert::IsTrue(gm.sigmaY > 2.5 && gm.sigmaY < 7.0, L"High-pass grain estimator must recover synthetic luma grain");
-			Assert::IsTrue(gm.sigmaCb > 1.0 && gm.sigmaCr > 1.0, L"High-pass grain estimator must recover synthetic chroma grain");
+			// Derivation (Rule 1): P010 4:2:0 bilinear chroma upsampling (Left siting) attenuates the full-res
+			// 4-neighbor discrete Laplacian (L / sqrt(20)) by exact analytical factor sqrt(17 / 320) = 0.23049,
+			// so sigmaC = 3.0 limited codes (= 3.425 full) yields expected sigmaCb = sigmaCr = 0.7895 codes.
+			const double expectedChroma = std::sqrt(17.0 / 320.0) * (3.0 * kFullScale10 / (2.0 * kLimitedChromaHalfSpan10));
+			Assert::IsTrue(gm.sigmaCb > expectedChroma * 0.7 && gm.sigmaCb < expectedChroma * 1.6 &&
+				gm.sigmaCr > expectedChroma * 0.7 && gm.sigmaCr < expectedChroma * 1.6,
+				L"High-pass grain estimator must recover bilinear-upsampled 4:2:0 synthetic chroma grain");
+			// Negative control: zero chroma grain (sigmaC = 0.0) yields near-zero chroma high-pass std-dev (< 0.35 codes).
+			const std::vector<uint8_t> noChromaP010 = BuildGrainAndEdgeFrameP010(w, h, 12345ULL, 4.0, 0.0, 400, 0);
+			const GrainMetrics gmNoChroma = MeasureHighPassGrainStd(
+				RenderP010Analytically(noChromaP010, w, h, ChromaSitingKind::Left, false), roi, false);
+			Assert::IsTrue(gmNoChroma.sigmaCb < 0.35 && gmNoChroma.sigmaCr < 0.35,
+				L"Negative control: zero chroma grain must produce near-zero chroma high-pass std-dev");
 
 			// Negative control: 3x3 box-blurred image collapses high-pass grain std-dev by > 50%.
 			CapturedImage10 blurred = grainImg;
@@ -1630,7 +1642,7 @@ namespace VideoProcessorTest
 				}
 			}
 			Assert::AreEqual(size_t{ 10 }, windowCalls, L"ten latency windows go through RequireStallFreeLatencyWindow");
-			Assert::AreEqual(size_t{ 1 }, perRunB1Calls, L"the Phase 13 per-run B1 keeps its ceiling verdict");
+			Assert::AreEqual(size_t{ 2 }, perRunB1Calls, L"Phase 13 L2 compile-failure B1 diagnostic + Phase 13 per-run B1 ceiling verdict");
 			Assert::IsTrue(allSources.find("RequireFreshLatencySamples") == std::string::npos, L"stale-dropping helper must not be used");
 			Assert::IsTrue(allSources.find("FreshLatencyGaugeSamples") == std::string::npos, L"stale filter must not be used");
 			for (const std::string& name : windowNames)

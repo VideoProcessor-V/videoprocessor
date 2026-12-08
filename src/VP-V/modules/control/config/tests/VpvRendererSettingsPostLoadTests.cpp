@@ -222,11 +222,12 @@ namespace VideoProcessorTest
 				const Vpv::Camera::CameraSettings cam = Vpv::Camera::Parse(validCfg);
 				Assert::IsTrue(cam.model && cam.aheadFit && cam.problems.empty() && cam.unknownKeys.empty());
 
-				// Negative control: Bill's untouched profile reader rejects [vpv] inside VideoProcessor.cfg.
-				RendererProfileConfig::Model billModel;
+				// Negative control: Bill's untouched section-ownership validator rejects [vpv] inside VideoProcessor.cfg.
 				std::string billErr;
-				Assert::IsFalse(RendererProfileConfig::Read(validCfg, billModel, billErr),
-					L"negative control: Bill's untouched RendererProfileConfig::Read must reject [vpv] sections");
+				Assert::IsFalse(RendererProfileConfig::ValidateOwnedSections(validCfg, billErr),
+					L"negative control: Bill's untouched RendererProfileConfig::ValidateOwnedSections must reject [vpv] sections");
+				Assert::IsTrue(billErr.find("vpv") != std::string::npos,
+					L"negative control: rejected [vpv] error must name the unknown section");
 			}
 
 			// 2a. Negative controls (section ownership): typo [vpv.*] sections are rejected by BOTH

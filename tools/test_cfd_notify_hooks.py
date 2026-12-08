@@ -171,7 +171,15 @@ def refresh_law(access_text, query_text=None):
     if matches is None or handler is None:
         return None
     rate_matches = make_function("RefreshRateMatches", ["actualHz", "targetHz", "exactSource"], translate(matches, [], {}))
-    lines = translate(handler, [r"FindImpl\s*\(", r"^if \( ?! ?s ?\) return$"], {
+    handler = re.sub(r"\{\s*std::lock_guard<std::mutex>\s+guard\(s->llPaceMutex\)\s*;\s*s->llPaceAnchor\s*=\s*ImplState::LowLatencyPaceAnchor\{\}\s*;\s*\}", "", handler)
+    lines = translate(handler, [
+        r"^if \( ?OriginalPathwayOf\s*\(\s*h\s*\) ?\) return$",
+        r"FindImpl\s*\(",
+        r"^if \( ?! ?s(?:\s*\|\|\s*s->pipelineSlots\.OriginalPathway\(\))? ?\) return$",
+        r"InvalidateOutputDepthCache\s*\(",
+        r"lowLatencyDiscontinuityPending",
+        r"lastLowLatencyRepeatVsyncs",
+    ], {
         r"MonitorExactRefreshHz\s*\(\s*s->videoHwnd\s*\)": "MonitorRefreshReading(monitorHz, monitorExact)",
         r"MonitorRefreshReading\s*\{\s*\}": "MonitorRefreshReading(0.0, False)",
         r"^s->SyncFallback\s*\(\s*FallbackCatalog\.?:?:?RefreshRate\s*\(([\w.]+)\s*,\s*([\w.]+)\s*,\s*([\w.]+)\s*,.*\)\s*\)$":
@@ -200,7 +208,11 @@ def subtitle_law(access_text):
         return None
     handler = handler.replace("FallbackCatalog::SubtitleLoss::None", "Loss.none")
     handler = handler.replace("FallbackCatalog::SubtitleLoss::", "Loss.")
-    lines = translate(handler, [r"FindImpl\s*\(", r"^if \( ?! ?s ?\) return$"], {
+    lines = translate(handler, [
+        r"^if \( ?OriginalPathwayOf\s*\(\s*h\s*\) ?\) return$",
+        r"FindImpl\s*\(",
+        r"^if \( ?! ?s(?:\s*\|\|\s*s->pipelineSlots\.OriginalPathway\(\))? ?\) return$",
+    ], {
         r"^s->SyncFallback\s*\(\s*FallbackCatalog::SubtitleDetection\s*\((\w+)\)\s*\)$": r"DECIDE(\1)",
     })
     if not any(line.startswith("return (") for line in lines):

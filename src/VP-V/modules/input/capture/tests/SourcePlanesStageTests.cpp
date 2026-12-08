@@ -303,14 +303,22 @@ namespace SourcePlanesStageTestsNs
 		// render frame before SkeletonModule::RunDeferredLive queries P13, preventing premature Entry::Declined latching.
 		TEST_METHOD(HubBootstrapOrdersSourcePlanesBeforeSkeletonEntranceWithoutDeclinedLatch)
 		{
-			// 1. Pin real HubBootstrap.cpp registration order: SourcePlanesModule strictly precedes SkeletonModule.
-			const std::string boot = SettingsTestSupport::ReadFile(
+			// 1. Pin real HubBootstrap registration order: HubBootstrap.cpp expands VPV_HUB_MODULE_TABLE from
+			//    HubBootstrap.h, where SourcePlanesModule strictly precedes SkeletonModule.
+			const std::string bootCpp = SettingsTestSupport::ReadFile(
 				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.cpp");
-			Assert::IsFalse(boot.empty(), L"HubBootstrap.cpp readable");
-			const size_t posPlanes = boot.find("Vpv::Capture::RegisterSourcePlanesModule();");
-			const size_t posSkel = boot.find("Vpv::Skeleton::RegisterSkeletonModule();");
+			Assert::IsFalse(bootCpp.empty(), L"HubBootstrap.cpp readable");
+			Assert::IsTrue(bootCpp.find("VPV_HUB_MODULE_TABLE(") != std::string::npos,
+				L"H-01: HubBootstrap.cpp must expand VPV_HUB_MODULE_TABLE");
+			const std::string bootHdr = SettingsTestSupport::ReadFile(
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.h");
+			Assert::IsFalse(bootHdr.empty(), L"HubBootstrap.h readable");
+			const size_t tableStart = bootHdr.find("#define VPV_HUB_MODULE_TABLE(");
+			Assert::IsTrue(tableStart != std::string::npos, L"H-01: VPV_HUB_MODULE_TABLE defined in HubBootstrap.h");
+			const size_t posPlanes = bootHdr.find("Vpv::Capture::RegisterSourcePlanesModule", tableStart);
+			const size_t posSkel = bootHdr.find("Vpv::Skeleton::RegisterSkeletonModule", tableStart);
 			Assert::IsTrue(posPlanes != std::string::npos && posSkel != std::string::npos && posPlanes < posSkel,
-				L"H-01: HubBootstrap must register SourcePlanesModule before SkeletonModule");
+				L"H-01: HubBootstrap VPV_HUB_MODULE_TABLE must register SourcePlanesModule before SkeletonModule");
 
 			// 2. Runtime proof: offering frame N at Entrance BEFORE Acquire(kP13SourceRing, N) serves Case (i) with
 			//    canonical 12-bit sourceBits; negative control proves inverted order permanently latches Entry::Declined!

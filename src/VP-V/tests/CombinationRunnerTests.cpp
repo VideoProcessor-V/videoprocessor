@@ -269,29 +269,33 @@ namespace CombinationRunnerTest
 		}
 
 		// P6 N3 controls for ConfigAccepted, each through the product split and Bill's reader:
-		//   positive twin: Bill's own [vprenderer] key (quality: high, the fixture Bill's config tests use)
+		//   positive twin: Bill's own canonical non-migrated [vprenderer] key (tone_mapping: spline)
 		//     stays in the host file with its value, beside individual VP-V keys (including T-B1 keys);
-		//   negative: quality: zzz_invalid is rejected by Bill's RendererProfileConfig::Read (the old form,
-		//     ValidateVpvConfig on the unsplit text, accepted it).
+		//   negative: quality: zzz_invalid and tone_mapping: zzz_invalid are rejected by Bill's
+		//     RendererProfileConfig::Read (the old form, ValidateVpvConfig on the unsplit text, accepted them).
 		TEST_METHOD(ConfigCheckRunsBillsReaderOnTheHostFile)
 		{
 			std::map<std::string, std::string> keys = ProfileKeys(ParseLine(
 				"optical_flow=on;motion_ahead_frames=4;dejudder_est_split=on;deband_vp=on;latency_mode=standard;grain_separation=off;output_depth=auto"));
 			Assert::AreEqual<size_t>(7, keys.size(), L"individual VP-V settings imply all 7 profile keys");
-			keys["quality"] = "high";
+			keys["tone_mapping"] = "spline";
 			std::string error;
 			std::map<std::string, std::string> hostKeys;
 			const bool accepted = ConfigAccepted(keys, error, &hostKeys);
 			Assert::IsTrue(accepted, std::wstring(error.begin(), error.end()).c_str());
-			Assert::IsTrue(hostKeys.count("quality") == 1 && hostKeys.at("quality") == "high",
-				L"Bill's quality key stays in Bill's VideoProcessor.cfg with its value");
+			Assert::IsTrue(hostKeys.count("tone_mapping") == 1 && hostKeys.at("tone_mapping") == "spline",
+				L"Bill's tone_mapping key stays in Bill's VideoProcessor.cfg with its value");
 			Assert::AreEqual<size_t>(1, hostKeys.size(), L"all VP-V keys move to vpv.cfg");
 
-			std::map<std::string, std::string> billBad = { { "quality", "zzz_invalid" } };
-			std::string badError;
-			Assert::IsFalse(ConfigAccepted(billBad, badError), L"a value Bill rejects must fail the combination");
-			Assert::IsTrue(badError.find("RendererProfileConfig::Read") != std::string::npos,
-				std::wstring(badError.begin(), badError.end()).c_str());
+			for (const std::pair<std::string, std::string>& bad : std::vector<std::pair<std::string, std::string>>{
+				{ "quality", "zzz_invalid" }, { "tone_mapping", "zzz_invalid" } })
+			{
+				std::map<std::string, std::string> billBad = { bad };
+				std::string badError;
+				Assert::IsFalse(ConfigAccepted(billBad, badError), L"a value Bill rejects must fail the combination");
+				Assert::IsTrue(badError.find("RendererProfileConfig::Read") != std::string::npos,
+					std::wstring(badError.begin(), badError.end()).c_str());
+			}
 		}
 	};
 }

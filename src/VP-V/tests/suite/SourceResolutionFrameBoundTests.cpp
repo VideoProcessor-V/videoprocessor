@@ -348,7 +348,8 @@ namespace VideoProcessorTest
 			Decide(m, 5, SecondsOf(5), false, &factor);   // nothing within reach
 			const std::string text = SourceResolutionMonitor::Describe(m.Read(), 1.0, true);
 			Assert::IsTrue(Contains(text, "dropped 4"), L"Describe shows the drops");
-			Assert::IsTrue(Contains(text, "held 16"), L"Describe shows the queue length");
+			const std::string expectedHeld = "held " + std::to_string(Monitor::kHeldCap);
+			Assert::IsTrue(Contains(text, expectedHeld.c_str()), L"Describe shows the queue length");
 			// The survivors start at the fifth result (frames = 5): sequence 1004 is reached at 1014.
 			Decide(m, 1014, SecondsOf(1014), false, &factor);
 			Assert::AreEqual(static_cast<unsigned long long>(5), m.Read().frames, L"the oldest four were the ones dropped");

@@ -243,7 +243,7 @@ namespace EntranceHookTest
 			Assert::IsTrue(onEntrance < collectHooks && collectHooks < render && render < drawFrame && drawFrame < afterRender,
 				L"OnEntrance, then CollectFrameHooks, then NlsHookRecovery::Render/DrawFrame, then AfterRender");
 
-			// Inside LvrHostAccess.inl: OnEntrance invokes NotifyEntrance once directly before s.PlanEntrance,
+			// Inside LvrHostRenderEntrance.cpp: OnEntrance invokes NotifyEntrance once directly before s.PlanEntrance,
 			// and AfterRender invokes NotifyAfterRender.
 			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
 			Assert::IsFalse(adapter.empty(), L"LvrHostRenderEntrance.cpp source");
@@ -260,7 +260,7 @@ namespace EntranceHookTest
 			Assert::IsTrue(oeBody.find("s.PlanEntrance(", stepA + 1) == std::string::npos, L"exactly one PlanEntrance call");
 			const size_t oeGate = oeBody.find("if (originalPathway)");
 			Assert::IsTrue(oeGate != std::string::npos && oeGate < site, L"OnEntrance gates OriginalPathway before NotifyEntrance/PlanEntrance");
-			Assert::IsTrue(adapter.find("RendererExtension::NotifyAfterRender(") != std::string::npos, L"NotifyAfterRender called in LvrHostAccess.inl");
+			Assert::IsTrue(adapter.find("RendererExtension::NotifyAfterRender(") != std::string::npos, L"NotifyAfterRender called in LvrHostRenderEntrance.cpp");
 
 			// Inside CoreSegments.inl: CollectFrameHooks owns customHooks.Ensure(hookTemplates).
 			const std::string core = ReadText(RepositoryRoot() + "\\src\\VP-V\\segments\\CoreSegments.inl");

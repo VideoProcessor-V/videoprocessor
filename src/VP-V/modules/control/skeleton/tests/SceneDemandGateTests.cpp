@@ -68,7 +68,8 @@ namespace SceneDemandGateTestsNs
 		in.queueAheadCapacity = f.queueAheadCapacity;
 		in.pairsExpected = f.opticalFlow;
 		in.pairsDeliberatelyOff = !f.opticalFlow;
-		in.wants[static_cast<int>(VectorDemand::Consumer::GrainMap)] = f.wantGrainMap;
+		// CFA-2: GrainMap is ReuseOnly (never starts the engine); ResidualStabilise is a real SourceField starter.
+		in.wants[static_cast<int>(VectorDemand::Consumer::ResidualStabilise)] = f.wantGrainMap;
 		in.wants[static_cast<int>(VectorDemand::Consumer::DejudderExtras)] = f.wantDejudder;
 		return in;
 	}

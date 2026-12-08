@@ -1387,8 +1387,12 @@ namespace VideoProcessorTest
 			Assert::AreEqual(uint8_t(10), cbKey.codeUnit);
 			Assert::IsTrue((G::VariantOwner::ChromaServedAxes() & VariantKey::kAxisPlane) != 0u,
 				L"P10c served axes include plane");
-			Assert::IsTrue((G::VariantOwner::ServedAxes() & VariantKey::kAxisPlane) == 0u,
-				L"negative control: P10 luma served axes exclude plane");
+			Assert::IsTrue((G::VariantOwner::ServedAxes() & VariantKey::kAxisPlane) != 0u,
+				L"CF-D D3: P10 luma served axes include plane for 1-plane RGB R/G/B splits");
+			Assert::IsTrue((G::VariantOwner::ChromaServedAxes() & VariantKey::kAxisParam0) != 0u,
+				L"P10c served axes include param0 (packed CbCr pair)");
+			Assert::IsTrue((G::VariantOwner::ServedAxes() & VariantKey::kAxisParam0) == 0u,
+				L"negative control: P10 luma served axes exclude param0");
 
 			const uint64_t cbReserve = G::VariantOwner::ChromaReserveFor(cbKey);
 			const uint64_t crReserve = G::VariantOwner::ChromaReserveFor(crKey);

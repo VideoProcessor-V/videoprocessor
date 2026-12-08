@@ -53,8 +53,10 @@ namespace VideoProcessorTest
 			bool passRefinePlanes,
 			FastObjects::FastObjectTracker* externalTracker = nullptr)
 		{
-			FastObjects::FastObjectTracker localTracker;
-			FastObjects::FastObjectTracker& tracker = externalTracker ? *externalTracker : localTracker;
+			std::unique_ptr<FastObjects::FastObjectTracker> localTracker;
+			if (!externalTracker)
+				localTracker = std::make_unique<FastObjects::FastObjectTracker>();
+			FastObjects::FastObjectTracker& tracker = externalTracker ? *externalTracker : *localTracker;
 
 			const int numTriplets = static_cast<int>(seq.frames.size()) - 2; // fi in [1 .. size-2]
 			std::vector<FastObjects::FastObjectTrackSet> resolved(static_cast<size_t>(std::max(0, numTriplets)));
@@ -587,7 +589,8 @@ namespace VideoProcessorTest
 			Config defaultCfg;
 			Assert::IsFalse(defaultCfg.enabled, L"FastObjects::Config::enabled must default strictly to false");
 
-			FastObjectTracker offTracker;
+			auto offTrackerPtr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& offTracker = *offTrackerPtr;
 			FastObjectTrackSet offSet;
 			const TrackerFrameInput tfi0 = BuildTrackerFrameInput(soccerSeq, 2, true);
 			Assert::IsFalse(ProcessFrameAtNewest(offTracker, defaultCfg, tfi0, nullptr, offSet));
@@ -607,7 +610,8 @@ namespace VideoProcessorTest
 			Config activeCfg;
 			activeCfg.enabled = true;
 			activeCfg.dormantSkipAlternateFrames = true;   // audit L3: idle Dormant scans every frame unless this is set
-			FastObjectTracker schedTracker;
+			auto schedTrackerPtr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& schedTracker = *schedTrackerPtr;
 
 			// Render 9 completely quiet grass-pan frames (no ball) followed by soccer ball frames.
 			SceneRecipe quietRec;
@@ -668,7 +672,10 @@ namespace VideoProcessorTest
 
 			// 3. SessionBallPrior persistence across scene cuts (ResetScene) + soft priority + ResetSession clear,
 			// plus bit-exact determinism across two independent runs!
-			FastObjectTracker priorTracker1, priorTracker2;
+			auto priorTracker1Ptr = std::make_unique<FastObjectTracker>();
+			auto priorTracker2Ptr = std::make_unique<FastObjectTracker>();
+			FastObjectTracker& priorTracker1 = *priorTracker1Ptr;
+			FastObjectTracker& priorTracker2 = *priorTracker2Ptr;
 			const auto run1 = RunTrackerWithLookAhead(soccerSeq, activeCfg, 4, true, &priorTracker1);
 			const auto run2 = RunTrackerWithLookAhead(soccerSeq, activeCfg, 4, true, &priorTracker2);
 			Assert::AreEqual(run1.size(), run2.size());

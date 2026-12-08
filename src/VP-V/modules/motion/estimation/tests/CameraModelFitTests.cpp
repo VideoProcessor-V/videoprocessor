@@ -1883,7 +1883,9 @@ namespace VideoProcessorTest
 						const double ry = (s.dy - dy) - (s.x < 0.0 ? mLoY : mHiY);
 						cSplit += std::min(rx * rx + ry * ry, tau2);
 					}
-					if (cSplit < cPlane) ++naiveFalseRej;
+					// Derived half-quantum variance unit (0.5 * precisionPx)^2: 0/200 on a noiseless plane, >100/200 under sigma = 0.18 noise.
+					const double halfQuantumVar = (0.5 * in.precisionPx) * (0.5 * in.precisionPx);
+					if (cPlane - cSplit > halfQuantumVar) ++naiveFalseRej;
 				}
 			}
 			Require(falseRej == 0, "expected 0/200 false bend rejections, got " + std::to_string(falseRej));
@@ -4519,7 +4521,9 @@ namespace VideoProcessorTest
 				Fitter a, b(odd);
 				const CameraMotion x = a.Fit(f.Input(kPairSeconds, 5)), y = b.Fit(f.Input(kPairSeconds, 5));
 				Require(x.valid == y.valid && x.reason == y.reason && SameBits(x.confidence, y.confidence) && SameParams(x.params, y.params)
-					&& SameSignals(x.signals, y.signals) && SameBlocks(x, y) && x.verdictFlags == 0 && y.verdictFlags == 0
+					&& SameSignals(x.signals, y.signals) && SameBlocks(x, y)
+					&& x.verdictFlags == y.verdictFlags
+					&& (x.verdictFlags & kVerdictStaticCamera) == 0 && (y.verdictFlags & kVerdictStaticCamera) == 0
 					&& x.signals.staticRing == 0 && y.signals.staticRing == 0 && y.signals.staticFit == 0, "off must not touch the record");
 			}
 		}

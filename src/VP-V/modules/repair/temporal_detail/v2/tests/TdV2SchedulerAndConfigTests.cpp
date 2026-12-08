@@ -1664,16 +1664,17 @@ namespace TdV2SchedulerConfigNs
 				Assert::IsTrue(fpOnlyTd != fpOnlyMode && fpOnlyMode != fpOnlyOverlay && fpOnlyTd != fpOnlyOverlay,
 					L"Distinct TD field edits produce distinct Fingerprints");
 
-				// Table-driven per-key Fingerprint sensitivity across ALL 18 keys in VpvTdV2Settings::Fields
-				// (replaces brittle positional 19-token string check):
+				// Table-driven per-key Fingerprint sensitivity across ALL 20 keys in VpvTdV2Settings::Fields
+				// (replaces brittle positional token string check; includes Wave B td_lookahead_frames + td_games_mode):
 				{
 					size_t fieldCount = 0;
 					const VpvTdV2Settings::FieldRef* fields = VpvTdV2Settings::Fields(fieldCount);
-					Assert::AreEqual(static_cast<size_t>(18u), fieldCount, L"VpvTdV2Settings::Fields must list all 18 TD v2 keys");
+					Assert::AreEqual(static_cast<size_t>(20u), fieldCount, L"VpvTdV2Settings::Fields must list all 20 TD v2 keys");
 
 					auto nonDefaultSample = [](const std::string& key) -> std::string
 					{
 						if (key == "temporal_detail") return "on";
+						if (key == "td_lookahead_frames") return "6";
 						if (key == "td_limit_kappa") return "2.25";
 						if (key == "td_mode") return "strict";
 						if (key == "td_overlay") return "maps";

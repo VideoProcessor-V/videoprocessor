@@ -217,15 +217,21 @@ namespace QueryNoCacheTestsNs
 			Assert::IsFalse(FactoryCannotBypassVpv(open + vpvLine + billLines + close + "auto* r = new LibplaceboVideoRenderer(cb);\r\n"),
 				L"control: a second Bill construction elsewhere is rejected");
 
+			const size_t exportsNullCheck = exports.find("if (!callback)");
+			const size_t exportsVpvCall = exports.find("return Vpv::CreateRenderer(*callback,");
+			Assert::IsTrue(exportsNullCheck != std::string::npos && exportsVpvCall != std::string::npos,
+				L"LibplaceboPluginExports.cpp checks null callback before delegating by reference to Vpv::CreateRenderer");
+			Assert::IsTrue(exportsNullCheck < exportsVpvCall,
+				L"null callback must be rejected in Bill's export entry before dereferencing *callback into Vpv::CreateRenderer");
+
 			const std::string factory = SettingsTestSupport::ReadFile(Native("src/VP-V/modules/control/renderer/VpvRenderer.cpp"));
 			const size_t fn = factory.find("IVideoRenderer* CreateRenderer(");
 			Assert::IsTrue(fn != std::string::npos, L"CreateRenderer definition found");
 			const size_t gate = factory.find("AttachedForCreate()", fn);
-			const size_t callbackCheck = factory.find("if (!callback)", fn);
 			const size_t build = factory.find("new Renderer(", fn);
-			Assert::IsTrue(gate != std::string::npos && callbackCheck != std::string::npos && build != std::string::npos);
-			Assert::IsTrue(gate < callbackCheck && callbackCheck < build,
-				L"the attach gate must come before callback validation and before Vpv::Renderer construction");
+			Assert::IsTrue(gate != std::string::npos && build != std::string::npos);
+			Assert::IsTrue(gate < build,
+				L"the attach gate must come before Vpv::Renderer construction");
 		}
 
 		TEST_METHOD(ScannerFlagsEveryWayToKeepAResult)

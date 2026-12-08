@@ -75,9 +75,34 @@ namespace VideoProcessorTest
 		TEST_METHOD(SixtyFortyFieldIsAmbiguousWeightZeroAndGuidanceRefused)
 		{
 			using namespace CameraSynth;
+			// Option (c) (layerChoiceBySize=true default): a 60/40 field resolves to the larger layer
+			// (kVerdictLargerLayer), while an exact 50/50 tie remains Reason::Ambiguous with weight 0 and guidance refused.
+			{
+				Field f60(Grid4K());
+				f60.FromModel(PanModel(12, 0));
+				const int x0 = static_cast<int>(0.4 * f60.gridW);
+				f60.AddObject(x0, 0, f60.gridW - x0, f60.gridH, -30, 8);
+				f60.AddNoise(0.05, 53);
+				auto copy60 = CameraLinkTest::CopyOf(f60, 5);
+				CameraLink::PairFacts facts60;
+				facts60.pairSeconds = 1.0 / 24;
+				CameraModel::PairInput in60;
+				Assert::IsTrue(CameraLink::AssemblePair(*copy60, facts60, copy60->stamp, in60) == CameraLink::AssembleStatus::Ready);
+				CameraModel::Fitter fitter60;
+				const CameraModel::CameraMotion rec60 = fitter60.Fit(in60);
+				Assert::IsTrue(rec60.reason == CameraModel::Reason::Ok &&
+					(rec60.verdictFlags & CameraModel::kVerdictLargerLayer) != 0,
+					L"Option (c): 60/40 two-layer field resolves to the larger layer");
+				Assert::IsTrue(CameraLink::Usable(rec60), L"Option (c): 60/40 resolved layer must be CameraLink::Usable");
+				double dx60 = 0.0, dy60 = 0.0;
+				CameraModel::Displacement(rec60.params, 0.0, 0.0, &dx60, &dy60);
+				Assert::IsTrue(std::fabs(dx60 + 30.0) < 1.0 && std::fabs(dy60 - 8.0) < 1.0,
+					L"Option (c): 60/40 fit must lock onto the larger 60% layer (-30, +8)");
+			}
+
 			Field f(Grid4K());
 			f.FromModel(PanModel(12, 0));
-			const int x0 = static_cast<int>(0.4 * f.gridW);
+			const int x0 = f.gridW / 2;
 			f.AddObject(x0, 0, f.gridW - x0, f.gridH, -30, 8);
 			f.AddNoise(0.05, 53);
 			auto copy = CameraLinkTest::CopyOf(f, 5);
@@ -87,7 +112,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraLink::AssemblePair(*copy, facts, copy->stamp, in) == CameraLink::AssembleStatus::Ready);
 			CameraModel::Fitter fitter;
 			auto rec = std::make_shared<CameraModel::CameraMotion>(fitter.Fit(in));
-			Assert::IsTrue(rec->reason == CameraModel::Reason::Ambiguous, L"the verdict");
+			Assert::IsTrue(rec->reason == CameraModel::Reason::Ambiguous, L"50/50 tie stays Ambiguous");
 			Assert::IsFalse(CameraLink::Usable(*rec));
 			// The accessor: weight 0 even when the consumer would accept the confidence.
 			CameraModel::Policy on;

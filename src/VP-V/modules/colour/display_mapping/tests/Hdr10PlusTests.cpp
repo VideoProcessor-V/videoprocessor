@@ -955,11 +955,11 @@ namespace Tests
 				Assert::AreEqual(1.15, c1000.MapNits(1.15), 1e-6,
 					L"CRIT-1: 1000->400 (knee 0.20, 0.50) must preserve 1.15 nits in linear luminance");
 				Assert::AreEqual(DvMath::PqFromNits(1.15), c1000.MapPq(DvMath::PqFromNits(1.15)), 1e-6);
-				// Negative control: applying the exact same knee in PQ domain lifts 1.15 nits to ~13.9 nits!
+				// Negative control: applying the exact same knee in PQ domain lifts 1.15 nits to ~16.60 nits!
 				const double pqBug1000 = DvMath::NitsFromPq(
 					(0.50 / 0.20) * (DvMath::PqFromNits(1.15) / DvMath::PqFromNits(1000.0)) * DvMath::PqFromNits(400.0));
-				Assert::IsTrue(pqBug1000 > 12.0 && pqBug1000 < 16.0,
-					L"Negative control: broken PQ-domain OOTF lifts 1.15 nits to ~13.9 nits");
+				Assert::IsTrue(pqBug1000 > 15.0 && pqBug1000 < 18.0,
+					L"Negative control: broken PQ-domain OOTF lifts 1.15 nits to ~16.6 nits");
 
 				SceneHdr10PlusOotf ootf4000;
 				ootf4000.present = true;

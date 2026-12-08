@@ -144,8 +144,10 @@ namespace StatusExtensionTest
 			StatusExtension::HostLines host;
 			host.presentation.Set(true, L"vsync ok");
 			host.renderStall.Set(false, L"ignored");
+			const size_t expectedKeys = sizeof(VpStatusText::kCrashStateRendererKeys) / sizeof(VpStatusText::kCrashStateRendererKeys[0]);
+			Assert::AreEqual(size_t(10), expectedKeys);   // CF-C cleanup removed retired "ambient" key
 			const auto live = StatusExtension::CrashState(StatusExtension::Read(true, true, Module()), host, Dialog(), Narrow);
-			Assert::AreEqual(size_t(11), live.size());
+			Assert::AreEqual(expectedKeys, live.size());
 			Assert::AreEqual(std::string("de-judder"), live[0].first);
 			Assert::AreEqual(std::string("on (24p in 60 Hz)"), live[0].second);
 			Assert::AreEqual(std::string("Fallbacks engaged: dither (x; y)"), live[1].second);
@@ -153,8 +155,11 @@ namespace StatusExtensionTest
 			Assert::AreEqual(std::string("-"), live[3].second);    // render stall unknown
 			Assert::AreEqual(std::string("-"), live[4].second);    // led drive known but empty
 			Assert::AreEqual(std::string("film (inferred)"), live[6].second);
+			Assert::AreEqual(std::string("motion intent"), live[7].first);
+			Assert::AreEqual(std::string("black intent"), live[8].first);
+			Assert::AreEqual(std::string("display intent"), live[9].first);
 			const auto dead = StatusExtension::CrashState(StatusExtension::Read(false, false, std::wstring()), host, Dialog(), Narrow);
-			Assert::AreEqual(size_t(11), dead.size());
+			Assert::AreEqual(expectedKeys, dead.size());
 			for (const auto& pair : dead)
 				Assert::AreEqual(std::string("-"), pair.second);
 		}

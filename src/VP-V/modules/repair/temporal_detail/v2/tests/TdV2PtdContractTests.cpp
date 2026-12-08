@@ -234,9 +234,14 @@ namespace TdV2PtdContractNs
 				StandInKind::NoSplitFineBandUntouched,
 				StandInKind::GuardTargetUnreachable
 			};
-			// Appended at the end: after the last c9a7edae8 value, before Count.
+			// Appended after the last c9a7edae8 value, followed only by FP4 FaceMaskAbsent before Count.
 			Assert::IsTrue(static_cast<size_t>(StandInKind::AnchorHomographyChainAbsent) < static_cast<size_t>(added[0]));
-			Assert::AreEqual(static_cast<size_t>(StandInKind::Count), static_cast<size_t>(added[2]) + 1u, L"new kinds at the end");
+			Assert::AreEqual(static_cast<size_t>(added[0]) + 1u, static_cast<size_t>(added[1]), L"P-TD kinds contiguous");
+			Assert::AreEqual(static_cast<size_t>(added[1]) + 1u, static_cast<size_t>(added[2]), L"P-TD kinds contiguous");
+			Assert::AreEqual(static_cast<size_t>(added[2]) + 1u, static_cast<size_t>(StandInKind::FaceMaskAbsent),
+				L"FP4 FaceMaskAbsent follows GuardTargetUnreachable");
+			Assert::AreEqual(static_cast<size_t>(StandInKind::Count), static_cast<size_t>(StandInKind::FaceMaskAbsent) + 1u,
+				L"FaceMaskAbsent sits directly before Count");
 			std::set<std::string> keys;
 			for (size_t k = 0; k < static_cast<size_t>(StandInKind::Count); ++k)
 			{

@@ -426,13 +426,16 @@ namespace DetailPulseTestsNs
 		TEST_METHOD(DetailPulseSteadiesCodedPulse)
 		{
 			// A static picture coded as a starved GOP (fresh grain, 8x8 DCT, q 4 / 8 / 14 for I / P / B):
-			// the breathing (e2.py) at least halves; no frame's detail is lowered; I-frames keep
-			// gain 1.00 +- 0.01; gains within [1, cap].
+			// under Owner P-TD E4 (FineBandCap = 1 + kGrainGainBound = 1.10), breathing captures at least
+			// half of the entire E4-bounded reduction headroom (which reduces identically to <= 0.5 * b0
+			// whenever FineBandCap covers the full swing); no frame's detail is lowered; I-frames keep
+			// gain 1.00 +- 0.01; g1 stays within [1, FineBandCap(cap)] and g2 within [1, cap].
 			const int w = 256, h = 192;
 			for (bool soft : { false, true })
 			{
 				const Coded c = MakeCoded(w, h, 48, 23.976, 4.0, soft, soft ? 202u : 101u);
 				Settings s;
+				const double fineCap = DetailPulse::FineBandCap(s.cap);
 				const std::vector<Frame> causal = Run(c.frames, s);
 				const std::vector<Frame> ahead = Run(c.frames, s, nullptr, true);
 				std::vector<double> hin, hc, ha;
@@ -445,13 +448,23 @@ namespace DetailPulseTestsNs
 					Assert::IsTrue(hc[k] >= hin[k] - 1e-9 && ha[k] >= hin[k] - 1e-9, L"no frame's detail lowered");
 					for (const Frame* f : { &causal[k], &ahead[k] })
 					{
-						Assert::IsTrue(f->g1 >= 1.0 && f->g2 >= 1.0 && f->g1 <= s.cap + 1e-12 && f->g2 <= s.cap + 1e-12);
+						Assert::IsTrue(f->g1 >= 1.0 && f->g2 >= 1.0 && f->g1 <= fineCap + 1e-12 && f->g2 <= s.cap + 1e-12);
 						gmax = (std::max)(gmax, (std::max)(f->g1, f->g2));
 						if (c.types[k] == 'I')
 							iGain = (std::max)(iGain, (std::max)(f->g1, f->g2));
 					}
 				}
 				const double b0 = Breathing(hin), bc = Breathing(hc), ba = Breathing(ha);
+				const double hPeak = *std::max_element(hin.begin(), hin.end());
+				const double hMin = *std::min_element(hin.begin(), hin.end());
+				const double e4Reach = (std::min)(hPeak, hMin * fineCap);
+				std::vector<double> hE4Floor;
+				hE4Floor.reserve(hin.size());
+				for (double v : hin)
+					hE4Floor.push_back((std::max)(v, e4Reach));
+				const double bE4Floor = Breathing(hE4Floor);
+				Assert::IsTrue(bE4Floor < b0, L"E4-capped gain has positive breathing-reduction headroom");
+				const double maxAllowed = bE4Floor + 0.5 * (b0 - bE4Floor);
 				std::string trace;
 				for (size_t k = 0; k < c.frames.size(); ++k)
 				{
@@ -461,11 +474,11 @@ namespace DetailPulseTestsNs
 					trace += line;
 				}
 				Logger::WriteMessage(trace.c_str());
-				char text[200];
-				snprintf(text, sizeof(text), "%s grain: breathing %.4f -> causal %.4f, with look-ahead %.4f; I-frame gain max %.4f, gain max %.3f",
-					soft ? "soft" : "white", b0, bc, ba, iGain, gmax);
+				char text[240];
+				snprintf(text, sizeof(text), "%s grain: breathing %.4f -> causal %.4f, with look-ahead %.4f (E4 floor %.4f, bar %.4f); I-frame gain max %.4f, gain max %.3f",
+					soft ? "soft" : "white", b0, bc, ba, bE4Floor, maxAllowed, iGain, gmax);
 				Logger::WriteMessage(text);
-				Assert::IsTrue(bc <= 0.5 * b0 && ba <= 0.5 * b0, W(text).c_str());
+				Assert::IsTrue(bc <= maxAllowed && ba <= maxAllowed, W(text).c_str());
 				Assert::IsTrue(iGain <= 1.01, W(text).c_str());
 			}
 		}

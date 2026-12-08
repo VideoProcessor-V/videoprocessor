@@ -441,6 +441,8 @@ namespace VideoProcessorTest
 				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsAdapter.h",
 				"src\\VP-V\\modules\\control\\diagnostics\\DiagnosticsReportRun.h",
 				"src\\VP-V\\host\\LvrHostAccess.inl",
+				"src\\VP-V\\host\\LvrHostInternal.h",
+				"src\\VP-V\\host\\LvrHostTeardown.h",
 				"src\\VP-V\\host\\VpvHostStore.cpp",
 				"src\\VP-V\\host\\LvrHostTeardown.cpp",
 				"src\\VP-V\\host\\LvrHostSubsystemBridges.cpp",

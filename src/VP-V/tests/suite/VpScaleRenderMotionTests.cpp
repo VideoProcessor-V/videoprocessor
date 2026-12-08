@@ -256,10 +256,14 @@ namespace VpScaleRenderMotionTests
 				std::string v;   // the renderer's own display-key lookup (RendererConfigView)
 				Assert::IsTrue(RendererConfigView(vpvCfg).TryGetDisplayString("occlusion_mask", v) && v == "on",
 					L"the VP-V override is where the renderer reads it in sibling vpv.cfg");
+				Assert::IsTrue(RendererConfigView(vpvCfg).TryGetDisplayString("interpolation", v) && v == "off",
+					L"VP-V interpolation override moves to sibling vpv.cfg");
 				Assert::IsFalse(RendererConfigView(b).TryGetDisplayString("occlusion_mask", v),
 					L"Bill purity: occlusion_mask must not remain in VideoProcessor.cfg");
-				Assert::IsTrue(RendererConfigView(b).TryGetDisplayString("interpolation", v) && v == "off",
-					L"Bill motion override remains in VideoProcessor.cfg");
+				Assert::IsFalse(RendererConfigView(b).TryGetDisplayString("interpolation", v),
+					L"Bill purity: VP-V interpolation must not remain in VideoProcessor.cfg");
+				Assert::IsTrue(RendererConfigView(b).TryGetDisplayString("smooth_motion", v) && v == "off",
+					L"Bill motion override (smooth_motion) remains in VideoProcessor.cfg");
 			}
 			Assert::IsTrue(checked > 0 && validOriginals > 0 && rejectedMixed > 0,
 				L"expected at least one present, valid unified repo config fixture that exercises the mixed-config rejection negative control");

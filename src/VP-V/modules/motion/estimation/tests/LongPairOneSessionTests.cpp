@@ -633,28 +633,31 @@ namespace VideoProcessorTest
 				AnalysisLumaSource luma;
 				producer->Submit(1, 1, luma);
 				producer->Submit(2, 1, luma);
-				Assert::IsTrue(LongPairOneSession::WaitOrder(trace, 2), L"core pair (1,2) ran");
+				producer->Submit(3, 1, luma);
+				Assert::IsTrue(LongPairOneSession::WaitOrder(trace, 3), L"core pairs (1,2) and (2,3) ran");
 				if (withLongPair)
 				{
 					const uint64_t t = svc.SubmitLongPair(a.data(), b.data(), w, h, nullptr);
 					VpLongPair::Result r;
 					Assert::IsTrue(t > 0 && LongPairOneSession::WaitTake(svc, t, r) && r.ok, L"the long pair ran between the core pairs");
 				}
-				producer->Submit(3, 1, luma);
-				Assert::IsTrue(LongPairOneSession::WaitOrder(trace, withLongPair ? 4u : 3u), L"core pair (2,3) ran");
-				bool c2 = false, c3 = false;
-				Assert::IsTrue(trace.ContinuityOf(2, c2) && trace.ContinuityOf(3, c3), L"the worker reported both hint decisions");
+				producer->Submit(4, 1, luma);
+				Assert::IsTrue(LongPairOneSession::WaitOrder(trace, withLongPair ? 5u : 4u), L"core pair (3,4) ran");
+				bool c2 = false, c3 = false, c4 = false;
+				Assert::IsTrue(trace.ContinuityOf(2, c2) && trace.ContinuityOf(3, c3) && trace.ContinuityOf(4, c4),
+					L"the worker reported all three hint decisions");
+				Assert::IsFalse(c2, L"first pair (1,2) on a fresh session runs unhinted");
+				Assert::IsTrue(c3, L"(2,3) before the long pair was hinted (the chain was real)");
 				const unsigned long long lost = producer->GetRequestStats().hintsLost;
 				if (!withLongPair)
 				{
-					Assert::IsTrue(c3, L"negative control: (2,3) follows (1,2) on the chain and is hinted");
+					Assert::IsTrue(c4, L"negative control: (3,4) follows (2,3) on the chain and is hinted");
 					Assert::AreEqual(0ull, lost, L"negative control: nothing lost");
 				}
 				else
 				{
-					Assert::IsTrue(c2, L"(1,2) before the long pair was hinted (the chain was real)");
 					Assert::AreEqual(1ull, producer->GetStats().longPairs);
-					Assert::IsFalse(c3, L"after a long pair the next core pair runs unhinted (the chain cannot be restored)");
+					Assert::IsFalse(c4, L"after a long pair the next core pair (3,4) runs unhinted (the chain cannot be restored)");
 					Assert::AreEqual(1ull, lost, L"the lost hint is counted once (RequestStats::hintsLost)");
 					Assert::AreEqual(1ull, producer->GetStats().longPairChainResets, L"the reset is counted once (longPairChainResets)");
 				}

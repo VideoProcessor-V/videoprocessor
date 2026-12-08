@@ -128,7 +128,11 @@ namespace VideoProcessorTest
 			Assert::IsTrue(grey.renderParams.color_adjustment == &greyAdj);
 			Assert::AreEqual(0.0f, greyAdj.saturation, 1e-6f);
 
-			// Original-pathway negative control: originalPathway == true must leave color_adjustment null even when saturation != 0.
+			// Original-pathway negative control: originalPathway == true must leave Bill's colour adjustment
+			// byte-identical to Bill's unmodified Build() (PL_RENDER_DEFAULTS sets &pl_color_adjustment_neutral)
+			// and never bind VP-V's originalAdj storage even when saturation != 0.
+			Projection billBaseline;
+			BuildOrFail(settings, false, billBaseline);
 			Projection original;
 			pl_color_adjustment originalAdj{};
 			{
@@ -141,8 +145,15 @@ namespace VideoProcessorTest
 				Assert::IsTrue(Vpv::RenderParameters::BuildWithOverrides(settings, false, ov, original, error),
 					Wide(error).c_str());
 			}
-			Assert::IsTrue(original.renderParams.color_adjustment == nullptr,
-				L"Original pathway must leave libplacebo's colour adjustment untouched even when saturation != 0");
+			Assert::IsTrue(original.renderParams.color_adjustment == billBaseline.renderParams.color_adjustment,
+				L"Original pathway must match Bill's unmodified color_adjustment pointer even when saturation != 0");
+			Assert::IsTrue(original.renderParams.color_adjustment != &originalAdj,
+				L"Original pathway must never redirect color_adjustment into VP-V override storage");
+			if (original.renderParams.color_adjustment != nullptr)
+			{
+				Assert::AreEqual(pl_color_adjustment_neutral.saturation,
+					original.renderParams.color_adjustment->saturation, 1e-6f);
+			}
 		}
 
 		// SW-COLOUR SCO-O-7 contract (sw-colour-spec.md): no thread_local fallback. With saturation != 0 and

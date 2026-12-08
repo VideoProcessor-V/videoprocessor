@@ -276,7 +276,7 @@ namespace SoakInvariants
 			const int targetY = inDarkBand ? darkEdgeY : baseY;
 			for (int x = 0; x < width; ++x)
 			{
-				const double subtleTexture = inDarkBand ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
+				const double subtleTexture = (inDarkBand || sigmaY <= 0.0) ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
 				const double noiseY = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaY);
 				SetP010Y(buf, width, x, y, static_cast<int>(std::llround(static_cast<double>(targetY) + subtleTexture + noiseY)));
 			}
@@ -310,7 +310,7 @@ namespace SoakInvariants
 			const int targetY = inDarkBand ? darkEdgeY : baseY;
 			for (int x = 0; x < width; ++x)
 			{
-				const double subtleTexture = inDarkBand ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
+				const double subtleTexture = (inDarkBand || sigmaY <= 0.0) ? 0.0 : (18.0 * std::sin(static_cast<double>(x) * 0.03) * std::cos(static_cast<double>(y) * 0.025));
 				const double noiseY = inDarkBand ? 0.0 : (NextGaussian(rng) * sigmaY);
 				SetP210Y(buf, width, x, y, static_cast<int>(std::llround(static_cast<double>(targetY) + subtleTexture + noiseY)));
 			}

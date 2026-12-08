@@ -62,6 +62,8 @@ namespace AmbientSensorLifecycleTest
 		{
 			std::atomic<int> open{ 0 };
 			std::atomic<int> opened{ 0 };
+			std::mutex openedMutex;
+			std::condition_variable openedCv;
 		};
 
 		// Opens at once and reads nothing (ReadLine returns at once): the reader's loop checks `stopping` on every
@@ -77,7 +79,11 @@ namespace AmbientSensorLifecycleTest
 				{
 					isOpen = true;
 					census->open.fetch_add(1);
-					census->opened.fetch_add(1);
+					{
+						std::lock_guard<std::mutex> guard(census->openedMutex);
+						census->opened.fetch_add(1);
+					}
+					census->openedCv.notify_all();
 				}
 				return true;
 			}
@@ -144,6 +150,13 @@ namespace AmbientSensorLifecycleTest
 			{
 				Ambient::SensorReader reader;
 				reader.Start("COM9", 115200, factory, timing);
+				if (i == 0)
+				{
+					// Wait deterministically for the first worker to open the port before stopping it so the
+					// sequential control exercises an active open worker instead of racing OS thread scheduling.
+					std::unique_lock<std::mutex> lock(census->openedMutex);
+					census->openedCv.wait_for(lock, kDeadline, [&census] { return census->opened.load() > 0; });
+				}
 				reader.Start("COM9", 115200, factory, timing);
 				reader.Stop();
 				Assert::IsFalse(reader.Running(), L"sequential control: stopped");

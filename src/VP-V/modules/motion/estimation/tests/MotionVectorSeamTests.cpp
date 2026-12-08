@@ -50,10 +50,11 @@ namespace VideoProcessorTest
 {
 	namespace
 	{
-		// LS-MO-VEC 3 (MOA-9): the de-judder decision facts with the adaptive grain map's estimate want and the matcher held (the
+		// LS-MO-VEC 3 (MOA-9): the de-judder decision facts with a source-field starter consumer's estimate want and the matcher held (the
 		// de-judder "present"), 24p film on a 60 Hz display, the next frame queued and matching. `engineOn` is the vector_demand switch;
-		// the vector-demand decision is the production DecideForHost for the grain map's want with no optical-flow pairs expected
-		// (the matcher estimate then serves a source-field consumer), so with the switch ON the decision reaches the estimate.
+		// the vector-demand decision is the production DecideForHost for ResidualStabilise (CFA-2: GrainMap is ReuseOnly, only
+		// ResidualStabilise/CameraFit/SigmaDelta start the engine) with no optical-flow pairs expected (the matcher estimate then serves
+		// a source-field consumer), so with the switch ON the decision reaches the estimate.
 		DejudderDecisionLegacy::Facts GrainMapFacts(bool engineOn)
 		{
 			DejudderDecisionLegacy::Facts f;
@@ -70,6 +71,7 @@ namespace VideoProcessorTest
 			in.slotsRun = true;
 			in.pairsExpected = false;
 			in.wants[static_cast<int>(VectorDemand::Consumer::GrainMap)] = true;
+			in.wants[static_cast<int>(VectorDemand::Consumer::ResidualStabilise)] = true;
 			f.vectorDemand = VectorDemand::DecideForHost(in);
 			return f;
 		}

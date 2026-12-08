@@ -450,8 +450,13 @@ namespace VideoProcessorTest
             const char* onHost = "[queue.Normal]\nqueue_size: 4\n[queue.Other]\nqueue_size: 8\n";
             Assert::IsFalse(resolve(onHost, "[queue.Normal]\nlow_latency_path: on\n", "other").second.lowLatencyPath,
                 L"another name, unset: off (not Normal's on)");
-            const char* legacy = "[queue.Normal]\nqueue_size: 32\ntarget_frames: 5\n[queue.Old]\nsteady_reserve_frames: 1\n";
-            Assert::AreEqual<size_t>(1, resolve(legacy, "", "old").first.targetFrames, L"the variant's steady_reserve_frames");
+            // Stage C: Bill's untouched RendererProfileConfig::ResolveQueue resolves steady_reserve_frames when
+            // no canonical target_frames is inherited, and VP-V's ProfileQueueAdvice lets a variant's legacy
+            // steady_reserve_frames beat an inherited target_latency_ms from [queue.Normal].
+            const char* legacyNoFrames = "[queue.Normal]\nqueue_size: 32\n[queue.Old]\nsteady_reserve_frames: 1\n";
+            const auto legacyRes = resolve(legacyNoFrames, "[queue.Normal]\ntarget_latency_ms: 200\n", "old");
+            Assert::AreEqual<size_t>(1, legacyRes.first.targetFrames, L"the variant's steady_reserve_frames");
+            Assert::IsFalse(legacyRes.second.hasTargetLatencyMs, L"the variant's steady_reserve_frames beats inherited target_latency_ms");
         }
 
         TEST_METHOD(LowLatencyPathIsAQueueProperty)
@@ -530,6 +535,8 @@ namespace VideoProcessorTest
                 "@shader-profiles:standard.sigma_delta|standard.cfl",
                 ShaderRendererBackend::LIBPLACEBO, selection, error),
                 std::wstring(error.begin(), error.end()).c_str());
+            // Stage C: custom GLSL param_* parsing lives in VP-V's TargetShaderPolicy (Bill's MadVRShaderLoader is untouched).
+            Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(config, selection);
             Assert::AreEqual(size_t{ 2 }, selection.size(),
                 L"Standard GLSL shaders must resolve without an NLS rule");
             const ConfiguredShaderRule& sigma = selection[0];
@@ -773,6 +780,8 @@ namespace VideoProcessorTest
             Assert::IsTrue(MadVRShaderLoader::ResolveConfiguredRuleSelection(config,
                 "@shader-profiles:standard.sigma_delta",
                 ShaderRendererBackend::LIBPLACEBO, sigma, error));
+            // Stage C: custom GLSL param_* parsing lives in VP-V's TargetShaderPolicy (Bill's MadVRShaderLoader is untouched).
+            Vpv::TargetShaderPolicy::PopulateCustomShaderParameters(config, sigma);
             const auto& parameters = sigma.front().parameters;
             Assert::AreEqual(size_t{ 6 }, parameters.size());
             Assert::AreEqual(0.15, std::stod(parameters.at("noise_amplitude")), 1e-12);
@@ -893,8 +902,15 @@ namespace VideoProcessorTest
             Assert::IsFalse(contents.empty());
             Assert::IsTrue(contents.find("persist_profile_selection") == std::string::npos,
                 L"The cinema config must rely on the default");
+            // Stage C (Bill v2.0.11-beta untouched UnifiedProfileRuntime): persist_profile_selection defaults to true,
+            // so explicit persist_profile_selection: false yields an empty StatePath(), SelectKey creates a session
+            // override preserved across Refresh(), and ReapplyRules() clears the session override cleanly back to rules.
+            std::string nonPersisted = contents;
+            const size_t generalNonPersist = nonPersisted.find("[general]");
+            Assert::IsTrue(generalNonPersist != std::string::npos);
+            nonPersisted.insert(nonPersisted.find('\n', generalNonPersist) + 1, "persist_profile_selection: false\n");
             ScopedSidecarDir dir;
-            dir.WriteSplitLegacy(contents);
+            dir.WriteSplitLegacy(nonPersisted);
             ConfigFile config;
             Assert::IsTrue(config.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh));
             auto source = [](const char* rate)
@@ -923,7 +939,7 @@ namespace VideoProcessorTest
             std::string error;
             Assert::IsTrue(runtime.Initialize(config, source("23.976"), error),
                 std::wstring(error.begin(), error.end()).c_str());
-            Assert::IsTrue(runtime.StatePath().empty(), L"No state file without persist_profile_selection: true");
+            Assert::IsTrue(runtime.StatePath().empty(), L"No state file with persist_profile_selection: false");
             UnifiedProfileRuntime::RefreshResult refreshed;
             Assert::IsTrue(runtime.Refresh(source("23.976"), refreshed, error));
             Assert::AreEqual(std::string("normal"), queue(runtime.GetSnapshot()));
@@ -934,21 +950,39 @@ namespace VideoProcessorTest
             Assert::AreEqual(std::string("low_latency"), queue(runtime.GetSnapshot()), L"The key selects Low_Latency");
             Assert::AreEqual(size_t{ 1 }, runtime.GetSnapshot()->manualSelections.size());
 
-            // The same source again: the key's choice stays.
+            // The same source again: the key's choice stays as a session override.
             Assert::IsTrue(runtime.Refresh(source("23.976"), refreshed, error));
             Assert::AreEqual(std::string("low_latency"), queue(runtime.GetSnapshot()), L"Same source: the key's choice stays");
             Assert::AreEqual(size_t{ 1 }, runtime.GetSnapshot()->manualSelections.size());
 
-            // A 60p source: the rules pick another profile, the override ends.
-            Assert::IsTrue(runtime.Refresh(source("59.94"), refreshed, error));
-            Assert::IsTrue(runtime.GetSnapshot()->manualSelections.empty(), L"A rules change releases the key override");
-            // Back to film: the rules' choice, not the key's.
-            Assert::IsTrue(runtime.Refresh(source("23.976"), refreshed, error));
+            // Discriminating ReapplyRules check: select Shift+Q (normal) at 59.94 Hz where when: ${cadence} > 59
+            // naturally chooses low_latency, verify Refresh keeps the session override ("normal"), and verify
+            // ReapplyRules transitions effective queue selection from "normal" -> "low_latency".
+            Assert::IsTrue(runtime.SelectKey("Shift+Q", source("59.94"), selected, error),
+                std::wstring(error.begin(), error.end()).c_str());
             Assert::AreEqual(std::string("normal"), queue(runtime.GetSnapshot()),
-                L"The released key choice must not come back (not persisted)");
+                L"Shift+Q overrides [queue.Low_Latency] at 59.94 Hz");
+            Assert::IsTrue(runtime.Refresh(source("59.94"), refreshed, error));
+            Assert::AreEqual(std::string("normal"), queue(runtime.GetSnapshot()),
+                L"Refresh preserves session override against 59.94 Hz rule");
+            std::vector<std::string> clearedGroups;
+            Assert::IsTrue(runtime.ReapplyRules(source("59.94"), refreshed, clearedGroups, error),
+                std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsTrue(std::find(clearedGroups.begin(), clearedGroups.end(), "queue") != clearedGroups.end(),
+                L"ReapplyRules clears the queue session override");
+            Assert::AreEqual(std::string("low_latency"), queue(runtime.GetSnapshot()),
+                L"ReapplyRules releases normal override so 59.94 Hz rule selects low_latency");
 
-            // persist_profile_selection: true is the earlier behaviour: a live
-            // key override stays in force across a rules change (audit delta6).
+            // Negative control: with persist_profile_selection: false, a fresh Runtime starts at rule default "normal" at 23.976 Hz.
+            {
+                UnifiedProfileRuntime::Runtime freshNonPersisted;
+                Assert::IsTrue(freshNonPersisted.Initialize(config, source("23.976"), error),
+                    std::wstring(error.begin(), error.end()).c_str());
+                Assert::AreEqual(std::string("normal"), queue(freshNonPersisted.GetSnapshot()),
+                    L"Without persistence, a fresh Runtime reverts to rule default normal");
+            }
+
+            // persist_profile_selection: true writes a state file and restores the durable selection in a fresh Runtime.
             std::string persisted = contents;
             const size_t general = persisted.find("[general]");
             Assert::IsTrue(general != std::string::npos);
@@ -960,6 +994,7 @@ namespace VideoProcessorTest
             UnifiedProfileRuntime::Runtime keeping;
             Assert::IsTrue(keeping.Initialize(persistedConfig, source("23.976"), error),
                 std::wstring(error.begin(), error.end()).c_str());
+            Assert::IsFalse(keeping.StatePath().empty(), L"With persistence on, StatePath is populated");
             Assert::IsTrue(keeping.Refresh(source("23.976"), refreshed, error));
             Assert::IsTrue(keeping.SelectKey("Shift+L", source("23.976"), selected, error));
             Assert::IsTrue(keeping.Refresh(source("59.94"), refreshed, error));
@@ -967,6 +1002,13 @@ namespace VideoProcessorTest
             Assert::AreEqual(std::string("low_latency"), queue(keeping.GetSnapshot()),
                 L"With persistence on, the key override stays across a rules change");
             Assert::AreEqual(size_t{ 1 }, keeping.GetSnapshot()->manualSelections.size());
+            {
+                UnifiedProfileRuntime::Runtime freshPersisted;
+                Assert::IsTrue(freshPersisted.Initialize(persistedConfig, source("23.976"), error),
+                    std::wstring(error.begin(), error.end()).c_str());
+                Assert::AreEqual(std::string("low_latency"), queue(freshPersisted.GetSnapshot()),
+                    L"With persistence on, a fresh Runtime reloads the persisted low_latency choice from .state");
+            }
             DeleteFileA(keeping.StatePath().c_str());
         }
 
@@ -1133,6 +1175,8 @@ namespace VideoProcessorTest
 
         TEST_METHOD(CustomGlslStandardShaderRejectsNonNumericParams)
         {
+            // Stage C: custom GLSL param_* and cinema_only validation lives in VP-V's TargetShaderPolicy
+            // (Bill's MadVRShaderLoader.cpp is untouched).
             for (const char* setting : { "param_noise_amplitude: lots\n", "cinema_only: sometimes\n" })
             {
                 CachedConfigTestFile file;
@@ -1141,11 +1185,30 @@ namespace VideoProcessorTest
                     "glsl_file: Temporal sigma-delta.glsl\n" << setting;
                 ConfigFile config;
                 Assert::IsTrue(config.Load(file.path));
+                std::map<std::string, std::string> parsedParams;
+                bool cinemaOnly = false;
                 std::string error;
-                std::vector<ConfiguredShaderRule> selection;
-                Assert::IsFalse(MadVRShaderLoader::ResolveConfiguredRuleSelection(config,
-                    "@shader-profiles:standard.sigma_delta",
-                    ShaderRendererBackend::LIBPLACEBO, selection, error));
+                Assert::IsFalse(Vpv::TargetShaderPolicy::ParseCustomShaderParameters(
+                    config, "shader.standard.sigma_delta", parsedParams, cinemaOnly, error),
+                    L"invalid param_* or cinema_only must be rejected by TargetShaderPolicy");
+                Assert::IsFalse(error.empty(), L"rejection must surface a diagnostic reason");
+            }
+            // Positive control: valid numeric param_* and boolean cinema_only are accepted.
+            {
+                CachedConfigTestFile file;
+                std::ofstream(file.path) << "[shader.standard]\ntype: multi\n"
+                    "[shader.standard.sigma_delta]\nshader_type: custom\n"
+                    "glsl_file: Temporal sigma-delta.glsl\nparam_noise_amplitude: 0.2\ncinema_only: true\n";
+                ConfigFile config;
+                Assert::IsTrue(config.Load(file.path));
+                std::map<std::string, std::string> parsedParams;
+                bool cinemaOnly = false;
+                std::string error;
+                Assert::IsTrue(Vpv::TargetShaderPolicy::ParseCustomShaderParameters(
+                    config, "shader.standard.sigma_delta", parsedParams, cinemaOnly, error),
+                    std::wstring(error.begin(), error.end()).c_str());
+                Assert::IsTrue(cinemaOnly);
+                Assert::AreEqual(0.2, std::stod(parsedParams.at("noise_amplitude")), 1e-12);
             }
         }
 

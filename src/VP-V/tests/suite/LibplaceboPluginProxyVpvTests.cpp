@@ -630,7 +630,7 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(createFn, L"plugin must export CreateRenderer");
 			Assert::IsNotNull(destroyFn, L"plugin must export DestroyRenderer");
 
-			auto verifyIdentityLine = [](const std::vector<std::string>& lines) {
+			auto verifyBillIdentityLine = [](const std::vector<std::string>& lines) {
 				std::string identityLine;
 				for (const std::string& line : lines)
 				{
@@ -650,20 +650,36 @@ namespace VideoProcessorTest
 					L"M-1: startup identity log must preserve Bill's dirty= field");
 				Assert::IsTrue(identityLine.find("build=") != std::string::npos,
 					L"M-1: startup identity log must preserve Bill's build= field");
-				Assert::IsTrue(identityLine.find(VpBuildIdentity::Id()) != std::string::npos,
-					L"M-1: startup identity log must preserve VP-V build_id");
+			};
+			auto verifyVpvIdentityLine = [](const std::vector<std::string>& lines) {
+				std::string vpvLine;
+				for (const std::string& line : lines)
+				{
+					if (line.find("VP-V renderer identity: ") != std::string::npos)
+					{
+						vpvLine = line;
+						break;
+					}
+				}
+				Assert::IsFalse(vpvLine.empty(),
+					L"M-1: Vpv::CreateRenderer must emit VP-V renderer identity log line to host sink");
+				Assert::IsTrue(vpvLine.find("vpv_commit=") != std::string::npos,
+					L"M-1: VP-V identity log must include vpv_commit=");
+				Assert::IsTrue(vpvLine.find(std::string("vpv_build_id=") + VpBuildIdentity::Id()) != std::string::npos,
+					L"M-1: VP-V identity log must preserve VP-V build_id");
 			};
 
-			// 1a. Failing create (null callback): must return nullptr AND log failure to host logSink.
+			// 1a. Failing create (null callback): Bill's LibplaceboPluginExports.cpp rejects null callback
+			//     before calling Vpv::CreateRenderer(*callback, ...), logging Bill's identity and rejection.
 			ClearFactoryCaptureLines();
 			IVideoRenderer* nullCbRenderer = createFn(
 				nullptr, 1u, nullptr, nullptr, true, 4u,
 				VideoConversionOverride::VIDEOCONVERSION_NONE, "", &FactoryCaptureLogSink);
 			Assert::IsNull(nullCbRenderer, L"M-1: CreateRenderer with null callback must return nullptr");
 			const std::vector<std::string> failLines = SnapshotFactoryCaptureLines();
-			Assert::IsTrue(CaptureLinesContain(failLines, "libplacebo plugin factory failed:"),
-				L"M-1: host logSink must receive 'libplacebo plugin factory failed:' before sink teardown");
-			verifyIdentityLine(failLines);
+			Assert::IsTrue(CaptureLinesContain(failLines, "libplacebo plugin factory rejected a null renderer callback"),
+				L"M-1: host logSink must receive Bill's null-callback rejection line");
+			verifyBillIdentityLine(failLines);
 
 			// 1b. Real constructor-throw path: LibplaceboVideoRenderer ctor invokes OnRendererDetailString
 			//     (LibplaceboVideoRenderer.cpp:22210), triggering Renderer::operator new -> ctor throw ->
@@ -686,7 +702,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CaptureLinesContain(ctorThrowLines,
 				"libplacebo plugin factory failed: injected-ctor-failure"),
 				L"M-1: CreateSinkGuard must keep host logSink alive across operator delete on ctor throw");
-			verifyIdentityLine(ctorThrowLines);
+			verifyBillIdentityLine(ctorThrowLines);
+			verifyVpvIdentityLine(ctorThrowLines);
 
 			// 2. Negative control: calling with nullptr logSink after ctor-throw must not invoke stale sink.
 			ClearFactoryCaptureLines();
@@ -724,7 +741,8 @@ namespace VideoProcessorTest
 				const std::vector<std::string> okLines = SnapshotFactoryCaptureLines();
 				Assert::IsFalse(CaptureLinesContain(okLines, "libplacebo plugin factory failed:"),
 					L"M-1 positive control: successful create must not log factory failure");
-				verifyIdentityLine(okLines);
+				verifyBillIdentityLine(okLines);
+				verifyVpvIdentityLine(okLines);
 				// Destroy r1 while r2 is STILL alive, then trigger a CPU-safe log on r2 and assert
 				// FactoryCaptureLogSink still receives it before r2 is destroyed.
 				destroyFn(guard1.r);
@@ -737,7 +755,7 @@ namespace VideoProcessorTest
 			}
 
 			// After all renderers have torn down, verify sink was cleanly cleared (null sink delivers nothing)
-			// and a subsequent failing create still logs cleanly to its freshly supplied sink.
+			// and subsequent failing creates (both null-callback and ctor-throw) still log cleanly to a fresh sink.
 			ClearFactoryCaptureLines();
 			Assert::IsNull(createFn(
 				nullptr, 5u, nullptr, nullptr, true, 4u,
@@ -749,8 +767,20 @@ namespace VideoProcessorTest
 			Assert::IsNull(createFn(
 				nullptr, 6u, nullptr, nullptr, true, 4u,
 				VideoConversionOverride::VIDEOCONVERSION_NONE, "", &FactoryCaptureLogSink));
-			Assert::IsTrue(CaptureLinesContain(SnapshotFactoryCaptureLines(), "libplacebo plugin factory failed:"),
-				L"M-1: factory failure logging stays intact after live renderer teardown");
+			Assert::IsTrue(CaptureLinesContain(SnapshotFactoryCaptureLines(),
+				"libplacebo plugin factory rejected a null renderer callback"),
+				L"M-1: null-callback rejection logging stays intact after live renderer teardown");
+
+			ClearFactoryCaptureLines();
+			Assert::IsNull(createFn(
+				&throwingCb, 7u, nullptr, nullptr, false, 4u,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, "", &FactoryCaptureLogSink));
+			const std::vector<std::string> postTeardownThrowLines = SnapshotFactoryCaptureLines();
+			Assert::IsTrue(CaptureLinesContain(postTeardownThrowLines,
+				"libplacebo plugin factory failed: injected-ctor-failure"),
+				L"M-1: factory exception logging stays intact after live renderer teardown");
+			verifyBillIdentityLine(postTeardownThrowLines);
+			verifyVpvIdentityLine(postTeardownThrowLines);
 		}
 
 		// Opus 5.5 seal-audit item M-2 regression:
