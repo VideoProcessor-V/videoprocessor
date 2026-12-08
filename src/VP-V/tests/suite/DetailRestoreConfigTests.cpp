@@ -762,7 +762,7 @@ namespace DetailRestoreConfigTestsNs
 				L"G2/P-07: ResetEntrancePlan clears sourceAutoActive, rebase kernel, and SRM era on Original switch");
 
 			const std::string lvr = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
-			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
+			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
 			Assert::IsTrue(lvr.find("VpvHostAccess::CollectPreviewAhead(*this);") != std::string::npos &&
 				hostAccess.find("sourceAutoActive.load(") != std::string::npos,
 				L"CollectPreviewAhead adapter reads sourceAutoActive");

@@ -382,9 +382,9 @@ namespace VideoProcessorTest
 		{
 			// Owner Ruling G2 (2026-11-24): OnEntrance in LvrHostAccess.inl returns immediately on Original
 			// (before PlanEntrance / SRM GPU work) and PlanEntrance itself also double-guards OriginalPathway().
-			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
+			const std::string hostAccess = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
 			const size_t onEntrancePos = hostAccess.find("void VpvHostAccess::OnEntrance(");
-			Assert::IsTrue(onEntrancePos != std::string::npos, L"VpvHostAccess::OnEntrance must exist in LvrHostAccess.inl");
+			Assert::IsTrue(onEntrancePos != std::string::npos, L"VpvHostAccess::OnEntrance must exist in LvrHostRenderEntrance.cpp");
 			const size_t planCallPos = hostAccess.find("s.PlanEntrance(", onEntrancePos);
 			const size_t gatePos = hostAccess.find("if (originalPathway)", onEntrancePos);
 			Assert::IsTrue(gatePos != std::string::npos && planCallPos != std::string::npos && gatePos < planCallPos,

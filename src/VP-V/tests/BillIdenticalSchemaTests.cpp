@@ -612,9 +612,9 @@ namespace BillIdenticalSchemaTest
 			const size_t suffix = renderer.find("VpvHostAccess::AppendProfileDeltaText(*this, changedFields);", call);
 			Assert::IsTrue(suffix != std::string::npos && suffix - call < 250,
 				L"the VP-V delta hook is called right after the host's DescribeProfileSettingsDelta");
-			const std::string lvrAccess = Src("src\\VP-V\\host\\LvrHostAccess.inl");
+			const std::string lvrAccess = Src("src\\VP-V\\host\\LvrHostStatusAndDiagnostics.cpp");
 			const std::string deltaFn = FunctionAfter(lvrAccess, "void VpvHostAccess::AppendProfileDeltaText(");
-			Assert::IsFalse(deltaFn.empty(), L"VpvHostAccess::AppendProfileDeltaText defined in LvrHostAccess.inl");
+			Assert::IsFalse(deltaFn.empty(), L"VpvHostAccess::AppendProfileDeltaText defined in LvrHostStatusAndDiagnostics.cpp");
 			Assert::IsTrue(deltaFn.find("RendererSettingsHooks::AppendDeltaText(") != std::string::npos,
 				L"AppendProfileDeltaText delegates to RendererSettingsHooks::AppendDeltaText");
 			const std::string hooks = Src("src\\VP-V\\host\\RendererSettingsExtension.h");

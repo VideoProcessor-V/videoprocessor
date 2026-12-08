@@ -266,6 +266,10 @@ namespace BillLinesInPlaceTestsNs
 		{
 			const char* const files[] = {
 				"src\\VP-V\\host\\VpvHostState.h", "src\\VP-V\\host\\LvrHostThunk.inl", "src\\VP-V\\host\\LvrHostAccess.inl",
+				"src\\VP-V\\host\\VpvHostStore.cpp", "src\\VP-V\\host\\LvrHostTeardown.cpp",
+				"src\\VP-V\\host\\LvrHostSubsystemBridges.cpp", "src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp",
+				"src\\VP-V\\host\\LvrHostIngressAndQueue.cpp", "src\\VP-V\\host\\LvrHostRenderEntrance.cpp",
+				"src\\VP-V\\host\\LvrHostStatusAndDiagnostics.cpp",
 			};
 			for (const char* file : files)
 			{

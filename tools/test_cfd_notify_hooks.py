@@ -39,7 +39,7 @@ def _lib():
 
 L = _lib()
 BILL = "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
-ACCESS = "src/VP-V/host/LvrHostAccess.inl"
+ACCESS = "src/VP-V/host/LvrHostSettingsAndPathway.cpp"
 REFRESH_QUERY = "src/VP-V/modules/output/presentation/MonitorRefreshQuery.cpp"
 THUNK = "src/VP-V/host/LvrHostThunk.inl"
 SEAM = "src/VP-V/host/VpvLvrSeam.h"

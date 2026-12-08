@@ -245,8 +245,8 @@ namespace EntranceHookTest
 
 			// Inside LvrHostAccess.inl: OnEntrance invokes NotifyEntrance once directly before s.PlanEntrance,
 			// and AfterRender invokes NotifyAfterRender.
-			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
-			Assert::IsFalse(adapter.empty(), L"LvrHostAccess.inl source");
+			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
+			Assert::IsFalse(adapter.empty(), L"LvrHostRenderEntrance.cpp source");
 			const size_t oeDef = adapter.find("void VpvHostAccess::OnEntrance(");
 			Assert::IsTrue(oeDef != std::string::npos, L"OnEntrance seam definition");
 			const size_t oeEnd = adapter.find("\n}", oeDef);
@@ -325,7 +325,7 @@ namespace EntranceHookTest
 			Assert::IsTrue(text.find("pl_renderer_get_errors(renderer)", site - 3000) == std::string::npos ||
 				text.find("pl_renderer_get_errors(renderer)", site - 3000) > site, L"the report block left the render function");
 
-			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostAccess.inl");
+			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
 			const size_t arDef = adapter.find("void VpvHostAccess::AfterRender(");
 			Assert::IsTrue(arDef != std::string::npos, L"AfterRender seam definition");
 			const size_t arEnd = adapter.find("\n}", arDef);

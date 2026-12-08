@@ -35,7 +35,8 @@ spec = importlib.util.spec_from_file_location("check_hook_gating", os.path.join(
 chg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chg)
 
-ACCESS = "src/VP-V/host/LvrHostAccess.inl"
+ACCESS = "src/VP-V/host/LvrHostRenderEntrance.cpp"
+SETTINGS = "src/VP-V/host/LvrHostSettingsAndPathway.cpp"
 THUNK = "src/VP-V/host/LvrHostThunk.inl"
 SCENE_H = "src/VP-V/host/VpvAnalyzeScene.h"
 LVR = "src/VideoProcessor-Lib/vprenderer/LibplaceboVideoRenderer.cpp"
@@ -47,7 +48,7 @@ EXPECTED_DEFS = {
     "CaptureBillDeband": {ACCESS: 1},
     "AnalyzeScene": {ACCESS: 1, SCENE_H: 1},
     "FinishUploadedImageRepr": {ACCESS: 1, THUNK: 1},
-    "OnShaderSelection": {ACCESS: 1, THUNK: 1},
+    "OnShaderSelection": {SETTINGS: 1, THUNK: 1},
 }
 # A plain call classifies "gated"; the AnalyzeScene site is an `if (!VpvHostAccess::AnalyzeScene(...))` header, which the
 # verifier reports as "gated-enclosing" (its own header calls a verified gated callee). Both are passes, never hits.

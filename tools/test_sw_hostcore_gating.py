@@ -22,7 +22,7 @@ spec = importlib.util.spec_from_file_location("check_hook_gating", os.path.join(
 chg = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(chg)
 
-HOST = "src/VP-V/host/LvrHostAccess.inl"
+HOST = "src/VP-V/host/LvrHostIngressAndQueue.cpp"
 HOOKS = ("OnQueueFlush", "OnStateAccepted", "BeforeReset", "BeforeResetLiveQueue")
 
 

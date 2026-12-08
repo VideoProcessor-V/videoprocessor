@@ -1191,8 +1191,8 @@ namespace LookAheadAt4095TestsNs
 		TEST_METHOD(SoakDetC8dNonAutoSelectionFeedsTheWalkNothing)
 		{
 			const size_t npos = std::string::npos;
-			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostAccess.inl");
-			Assert::IsFalse(host.empty(), L"LvrHostAccess.inl read");
+			const std::string host = RepositoryText("\\src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+			Assert::IsFalse(host.empty(), L"LvrHostIngressAndQueue.cpp read");
 			const size_t collect = host.find("void VpvHostAccess::CollectPreviewAhead(");
 			const size_t collectEnd = collect == npos ? npos : host.find("\nvoid VpvHostAccess::", collect + 1);
 			const size_t gate = collect == npos ? npos : host.find("if (s->sourceAutoActive.load(", collect);

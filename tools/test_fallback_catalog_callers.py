@@ -311,7 +311,7 @@ def function_body(text, head):
 # ADDENDUM 1 wired rows: (id, file, function header regex, call regex the body must hold). The call names the decision
 # AND its real input, so a row engaged from a constant (or from another function) does not pass.
 WIRED_SITES = (
-    ("custom hooks", "src/VP-V/host/LvrHostAccess.inl", r"void\s+VpvHostAccess::ImplState::PublishCustomShaderStatus\s*\(\s*\)",
+    ("custom hooks", "src/VP-V/host/LvrHostSubsystemBridges.cpp", r"void\s+VpvHostAccess::ImplState::PublishCustomShaderStatus\s*\(\s*\)",
      r"SyncFallback\s*\(\s*FallbackCatalog::CustomHooksNotLoaded\s*\(\s*customHooks\s*\.\s*LoadFailures\s*\(\s*\)\s*\)\s*\)"),
     ("diagnostic override", "src/VP-V/modules/control/diagnostics/DiagnosticOverridesModule.h", r"void\s+OnStatus\s*\(",
      r"FallbackCatalog::DiagnosticOverrides\s*\(\s*provider_\s*\(\s*\)\s*\)"),

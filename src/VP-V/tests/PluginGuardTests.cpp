@@ -329,8 +329,8 @@ namespace PluginGuardTestsNs
 			}
 			// Structural cross-thread invariant: m_renderThread OnSettingsLoaded & PrepareGpuDevice keep lock sticky.
 			const std::string hostAccess = SettingsTestSupport::ReadFile(
-				SettingsTestSupport::RepoRoot() + "src\\VP-V\\host\\LvrHostAccess.inl");
-			Assert::IsFalse(hostAccess.empty(), L"LvrHostAccess.inl readable");
+				SettingsTestSupport::RepoRoot() + "src\\VP-V\\host\\LvrHostSettingsAndPathway.cpp");
+			Assert::IsFalse(hostAccess.empty(), L"LvrHostSettingsAndPathway.cpp readable");
 			Assert::IsTrue(hostAccess.find("!Vpv::IsAttached()") != std::string::npos,
 				L"OnSettingsLoaded/PrepareGpuDevice must enforce silent !Vpv::IsAttached() across m_renderThread");
 			Assert::IsTrue(hostAccess.find("s.unattachedOriginalLock.load(std::memory_order_acquire) ||") != std::string::npos,

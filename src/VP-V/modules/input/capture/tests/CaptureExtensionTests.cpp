@@ -12,11 +12,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <memory>
 #include <thread>
 #include <vector>
+#include <VP-V/tests/SettingsTestSupport.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -497,6 +499,70 @@ namespace VideoProcessorTest
 			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new Thrower()));
 			RE::ConvertContext cc;
 			Assert::IsFalse(RE::OnConvertedFrame(&key, cc), L"a throw is contained: not handled");
+		}
+
+		// Phase 1b (SCO-S-3): verify MakeCaptureOnlyHost releases ONLY capture GPU resources while
+		// VpvHostTeardown::ReleasePostWorkerHostGpu releases all 15 tracked post-worker host GPU subsystems
+		// in exact RetireOutput order (with null-d3d11 and null-dispatch negative controls), and verify
+		// LvrHostTeardown.cpp + CoreSegments.inl wire both GpuReleased demand withdrawal and live
+		// VP-V -> Original two-phase teardown (PathwaySwitchOriginal before SettingsApplied,
+		// PathwaySwitchOriginalPostWorker after SettingsApplied).
+		TEST_METHOD(Phase1bCentralizedTeardownClosesLiveOriginalAndGpuReleasedLeaks)
+		{
+			// 1. Stage 2 capture-only host runs ONLY CaptureReleaseGpu (no duplicated Stage 3 releases).
+			FakeImpl captureOnly;
+			Vpv::Capture::MakeCaptureOnlyHost(captureOnly)->ReleaseGpu();
+			Assert::AreEqual(size_t(1), captureOnly.log.calls.size(), L"MakeCaptureOnlyHost releases capture only");
+			Assert::AreEqual(std::string("CaptureReleaseGpu"), captureOnly.log.calls[0]);
+			Assert::IsFalse(captureOnly.dispatchDestroyed(), L"Stage 2 capture-only must not touch Stage 3 rebaseDispatch");
+
+			// 2. Stage 3 ReleasePostWorkerHostGpu releases all 15 host GPU subsystems in exact RetireOutput order.
+			FakeImpl stage3;
+			VpvHostTeardown::ReleasePostWorkerHostGpu(stage3);
+			Assert::AreEqual(kVpReleaseOrder.size(), stage3.log.calls.size(), L"Stage 3 releases all 15 host GPU items");
+			for (size_t k = 0; k < kVpReleaseOrder.size(); ++k)
+				Assert::AreEqual(kVpReleaseOrder[k], stage3.log.calls[k], (L"Stage 3 order index " + std::to_wstring(k)).c_str());
+			Assert::IsTrue(stage3.dispatchDestroyed(), L"Stage 3 destroys rebaseDispatch");
+
+			// Negative controls: null d3d11 skips all 15 GPU releases; null rebaseDispatch skips only rebaseDispatch.
+			FakeImpl noDevice;
+			noDevice.d3d11 = nullptr;
+			VpvHostTeardown::ReleasePostWorkerHostGpu(noDevice);
+			Assert::AreEqual(size_t(0), noDevice.log.calls.size(), L"null d3d11 must perform zero GPU releases");
+
+			FakeImpl noDispatch;
+			noDispatch.rebaseDispatch = nullptr;
+			VpvHostTeardown::ReleasePostWorkerHostGpu(noDispatch);
+			Assert::AreEqual(kVpReleaseOrder.size() - 1, noDispatch.log.calls.size(), L"null rebaseDispatch skips only rebaseDispatch");
+
+			// 3. Authoritative 7-stage teardown table & CoreSegments.inl Phase 1b live Original wiring.
+			const std::string root = SettingsTestSupport::RepoRoot();
+			const std::string teardown = SettingsTestSupport::ReadFile(root + "src\\VP-V\\host\\LvrHostTeardown.cpp");
+			const std::string core = SettingsTestSupport::ReadFile(root + "src\\VP-V\\segments\\CoreSegments.inl");
+			Assert::IsFalse(teardown.empty(), L"LvrHostTeardown.cpp readable");
+			Assert::IsFalse(core.empty(), L"CoreSegments.inl readable");
+
+			const size_t gpuRelPos = teardown.find("if (ctx.reason == TeardownReason::GpuReleased)");
+			const size_t gpuRelEnd = gpuRelPos == std::string::npos ? std::string::npos : teardown.find("if (ctx.reason == TeardownReason::PathwaySwitchOriginal)", gpuRelPos);
+			Assert::IsTrue(gpuRelPos != std::string::npos && gpuRelEnd != std::string::npos, L"Stage 0 GpuReleased & PathwaySwitchOriginal blocks present");
+			const std::string gpuRelBlock = teardown.substr(gpuRelPos, gpuRelEnd - gpuRelPos);
+			Assert::IsTrue(gpuRelBlock.find("ClearSceneSeamDemand(") != std::string::npos &&
+				gpuRelBlock.find("HdrInference::SyncSceneDemand(s, false)") != std::string::npos,
+				L"Phase 1b: Stage 0 GpuReleased withdraws both scene-seam and HDR-inference demands");
+
+			Assert::IsTrue(teardown.find("ReasonBit(TeardownReason::GpuReleased) |\n\t\t\t\t\tReasonBit(TeardownReason::PathwaySwitchOriginal)") != std::string::npos,
+				L"Phase 1b: Stage 1 PreHubHostResources runs on both GpuReleased and live PathwaySwitchOriginal");
+			Assert::IsTrue(teardown.find("ReasonBit(TeardownReason::GpuReleased) |\n\t\t\t\t\tReasonBit(TeardownReason::PathwaySwitchOriginalPostWorker)") != std::string::npos,
+				L"Phase 1b: Stage 3 PostWorkerHostGpu runs on both GpuReleased and PathwaySwitchOriginalPostWorker");
+			Assert::IsTrue(teardown.find("VpMotion::VectorEngine::ReleaseProducerFor(s);") != std::string::npos,
+				L"Phase 1b: Stage 3 releases VectorEngine producer on live VP-V -> Original");
+
+			const size_t preSwitch = core.find("TeardownReason::PathwaySwitchOriginal;");
+			const size_t notifySettings = core.find("RendererExtension::Lifecycle::SettingsApplied", preSwitch == std::string::npos ? 0 : preSwitch);
+			const size_t postSwitch = core.find("TeardownReason::PathwaySwitchOriginalPostWorker;", notifySettings == std::string::npos ? 0 : notifySettings);
+			Assert::IsTrue(preSwitch != std::string::npos && notifySettings != std::string::npos && postSwitch != std::string::npos &&
+				preSwitch < notifySettings && notifySettings < postSwitch,
+				L"Phase 1b: CoreSegments.inl runs PathwaySwitchOriginal before SettingsApplied and PathwaySwitchOriginalPostWorker after");
 		}
 	};
 }
