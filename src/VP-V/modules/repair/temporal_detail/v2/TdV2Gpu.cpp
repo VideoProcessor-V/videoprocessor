@@ -462,6 +462,7 @@ namespace Gpu
 		csumPrevReady_ = false;
 		lastActiveCellFraction_ = -1.0;
 		lastLumaActiveRefCount_ = 0;
+		lastLumaFocusMapValid_ = false;
 		coverageAdaptiveState_.Reset();
 		const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
 		FlushBandRingCache(canDestroy ? gpu : nullptr);
@@ -685,15 +686,15 @@ namespace Gpu
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
 		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
 		total += 3u * bR32;                     // bandRingFiniteTex_ (3x1 R32F = 12 B, allocated alongside cellRefBandEnergyTex_)
-		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuRefs) : 1u;
-		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 9x2 RGBA32F)
-		total += (3u * ebRefMul * cells) * bRGBA32;          // ebScratchTex_ (3*cw x ch or 3*cw x 3*ch RGBA32F)
+		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuEbRoles) : 1u;
+		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 12x2 RGBA32F)
+		total += (3u * ebRefMul * cells) * bRGBA32;          // ebScratchTex_ (3*cw x ch or 3*cw x 4*ch RGBA32F)
 		total += 4u * bRGBA32;                               // dummySampledTex_[0..3] (4 x 1x1 RGBA32F = 64 B, RED-BUG-3 + A4-1)
 		if (compact)
 		{
 			total += 6u * bRGBA32;                           // counterSummaryTex_[0..1] (2 x 3x1 RGBA32F = 96 B)
-			total += (6u * ebRefMul) * bRGBA32;              // ebPriorRawTex_ (3x2 or 9x2 RGBA32F GPU EB history staging)
-			total += 2u * 32u * (6u * ebRefMul) * bRGBA32;   // ebHistTex_[0..1] (2 x 32x6 or 2 x 32x18 RGBA32F GPU rolling-median ring)
+			total += (6u * ebRefMul) * bRGBA32;              // ebPriorRawTex_ (3x2 or 12x2 RGBA32F GPU EB history staging)
+			total += 2u * 32u * (6u * ebRefMul) * bRGBA32;   // ebHistTex_[0..1] (2 x 32x6 or 2 x 32x24 RGBA32F GPU rolling-median ring)
 		}
 		if (includeLumaWeightsExport)
 			total += (9u * cells) * bRGBA32;    // M3: outLumaCellWeightsTex_ + outLumaCellDiagCTex_ + outLumaMotionGateTex_
@@ -949,6 +950,7 @@ namespace Gpu
 		lastDispatchCount_ = 0;
 		scratchShort_ = false;
 		lastError_.clear();
+		lastLumaFocusMapValid_ = false;
 
 		// Mode::Off -> reset any stale carry so Off->On never blends stale history, ZERO GPU dispatches.
 		if (!cfg_.IsEnabled())
@@ -1026,10 +1028,12 @@ namespace Gpu
 				in.codecModelPbTex,
 				in.curLowBandTex,
 				carryCleanTex_,
+				anchorCleanTex_,
 				in.motionVecTex,
 				in.motionMetaTex,
 				in.cellPriorTex,
 				in.faceMaskTex,
+				in.fastObjectMaskTex,
 				in.regionFocusTex,
 				in.regionPriorsTex,
 				in.edgeMapTex
@@ -1041,7 +1045,11 @@ namespace Gpu
 				out.tdMapsTex,
 				out.diagFlagsTex,
 				out.guardCellTex,
-				out.warpDiagTex
+				out.warpDiagTex,
+				out.lumaFocusMapTex,
+				out.lumaCellWeightsTex,
+				out.lumaCellDiagCTex,
+				out.lumaMotionGateTex
 			};
 			for (pl_tex inT : inputs)
 			{
@@ -1818,6 +1826,7 @@ namespace Gpu
 		p.hasCleanSplit = hasClean;
 		p.motionVecTex = hasPrepackedMotion ? in.motionVecTex : nullptr;
 		p.motionMetaTex = hasPrepackedMotion ? in.motionMetaTex : nullptr;
+		p.motionMetaFbSlotMask = in.motionMetaFbSlotMask;
 		p.cellPriorTex = in.cellPriorTex;
 		p.faceMaskTex = in.faceMaskTex;
 		p.fastObjectMaskTex = in.fastObjectMaskTex;
@@ -1927,6 +1936,7 @@ namespace Gpu
 		lastDispatchCount_ = 0;
 		scratchShort_ = false;
 		lastError_.clear();
+		lastLumaFocusMapValid_ = false;
 
 		const int w = in.receivedY.w;
 		const int h = in.receivedY.h;
@@ -3074,6 +3084,7 @@ namespace Gpu
 
 		auto failCore = [&](const std::string& msg, StandInKind kind) -> bool
 		{
+			lastLumaFocusMapValid_ = false;
 			lastError_ = msg;
 			++failures_;
 			if (standIns != nullptr)
@@ -3338,7 +3349,7 @@ namespace Gpu
 		const bool motionMetaHasConf = (motionMetaTex->params.format != nullptr && motionMetaTex->params.format->num_components >= 3);
 		const bool motionMetaHasFb = (motionMetaTex->params.format != nullptr && motionMetaTex->params.format->num_components >= 4);
 		if (!stagedMotion)
-			motionMetaFbMask = motionMetaHasFb ? 0x7 : 0;
+			motionMetaFbMask = motionMetaHasFb ? static_cast<int>(p.motionMetaFbSlotMask & 0x7u) : 0;
 		const float uMotionMetaHasConf = motionMetaHasConf ? 1.0f : 0.0f;
 		const float uMotionMetaHasFb = static_cast<float>(motionMetaFbMask);
 		const float uEnableHardFbGate = cfg_.enableHardFbOcclusionGate ? 1.0f : 0.0f;
@@ -4815,9 +4826,9 @@ namespace Gpu
 		// ---- PASS 2-EB (TD-U4 / PROD-GPU-BUG-4): Band-Pooled Exact Order-Statistic Median (Torben 24-Step) + Centered tau^2 ----
 		const bool asymBlindC = cfg_.enableAsymmetricBlindC;
 		const float uEnableAsymBlindC = asymBlindC ? 1.0f : 0.0f;
-		const int ebPriorW = asymBlindC ? 9 : 3;
-		const int ebScratchH = asymBlindC ? (3 * ch) : ch;
-		const int ebHistH = asymBlindC ? 18 : 6;
+		const int ebPriorW = asymBlindC ? (3 * kMaxGpuEbRoles) : 3;
+		const int ebScratchH = asymBlindC ? (kMaxGpuEbRoles * ch) : ch;
+		const int ebHistH = asymBlindC ? (6 * kMaxGpuEbRoles) : 6;
 		const bool rgba32Blittable = ((fmtRGBA32->caps & PL_FMT_CAP_BLITTABLE) != 0);
 		const bool ebPriorRecreated = (ebPriorTex_ == nullptr || ebPriorTex_->params.w != ebPriorW ||
 		                               ebPriorTex_->params.h != 2 || ebPriorTex_->params.blit_dst != rgba32Blittable);
@@ -4829,7 +4840,7 @@ namespace Gpu
 		}
 		if (ebPriorRecreated)
 			ebPriorIsZeroed_ = false;
-		static const float kZeroEbHist[32u * 18u * 4u] = {};
+		static const float kZeroEbHist[32u * static_cast<size_t>(6 * kMaxGpuEbRoles) * 4u] = {};
 		if (compactBands)
 		{
 			// Pre-warm compact RealTime GPU EB-history & counter-summary ring once (1:1 with EstimatedPersistentVramBytes).
@@ -4883,7 +4894,7 @@ namespace Gpu
 
 			const bool needEbPrior = cfg_.enableEmpiricalBayesShrinkage || cfg_.enableA2eEmpiricalPrior;
 			const bool useGpuEbHist = !p.readbackCellDiag && compactBands;
-			float ebBuf[9u * 2u * 4u] = {}; // Up to 9 slots (3 refs x 3 bands) x 2 activity classes x 4 floats (U, tauSq, valid, cnt)
+			float ebBuf[static_cast<size_t>(3 * kMaxGpuEbRoles) * 2u * 4u] = {}; // Up to 12 slots (4 canonical EB role slots x 3 bands) x 2 activity classes x 4 floats (U, tauSq, valid, cnt)
 			bool ebPriorUpdatedOnGpu = false;
 			if (needEbPrior)
 			{
@@ -5040,7 +5051,7 @@ namespace Gpu
 					// Reference / readback path: CPU-identical empty-class fallback + A2ePriorHistory rolling-median cap!
 					if (Detail::DownloadFloats(gpu, ebPriorTex_, ebBuf))
 					{
-						const int nRefSlots = asymBlindC ? kMaxGpuRefs : 1;
+						const int nRefSlots = asymBlindC ? kMaxGpuEbRoles : 1;
 						for (int rs = 0; rs < nRefSlots; ++rs)
 						{
 							EmpiricalOwnErrorPrior rawA2e;
@@ -5097,7 +5108,7 @@ namespace Gpu
 					}
 					else
 					{
-						const int numRefSlots = asymBlindC ? kMaxGpuRefs : 1;
+						const int numRefSlots = asymBlindC ? kMaxGpuEbRoles : 1;
 						for (int rs = 0; rs < numRefSlots; ++rs)
 						{
 							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
@@ -5133,7 +5144,7 @@ namespace Gpu
 				}
 				else if (!ebPriorIsZeroed_)
 				{
-					static const float kZeroEbPrior[9u * 2u * 4u] = {};
+					static const float kZeroEbPrior[static_cast<size_t>(3 * kMaxGpuEbRoles) * 2u * 4u] = {};
 					if (!ClearTexZeroRgba32(gpu, ebPriorTex_, kZeroEbPrior))
 					{
 						resetCarryIfActive();

@@ -3301,28 +3301,30 @@ namespace TdV2
 				rawA2e, in.frameRole, cfg_.sourceHz, freezeA2e, effectiveCut, in.isPulldownRepeat);
 		}
 
-		// M1B-3: Per-reference EB prior (ebPriorU[b][actClass][refSlot]) & per-ref tau^2 keyed by canonical
-		// RefRole slot (0=PrevPeak, 1=NextPeak, 2=PrevPeak2/Carry) with all 3 history slots ticked every frame
-		// (1:1 CPU/GPU parity on horizon pruning and zero cross-role prior contamination).
-		auto canonicalRefSlot = [](RefRole r) -> int
+		// M1B-3: Per-reference EB prior (ebPriorU[b][actClass][refSlot]) & per-ref tau^2 keyed by 4 canonical
+		// RefRole slots (0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry/AnchoredCarry) with all 4 history slots
+		// ticked every frame (1:1 CPU/GPU parity on horizon pruning and zero PrevPeak2/AnchoredCarry collision).
+		auto canonicalRefSlot = [&](int k, RefRole r) -> int
 		{
+			if (k == anchoredCarryRefIdx) return 3;
 			if (r == RefRole::PrevPeak) return 0;
 			if (r == RefRole::NextPeak) return 1;
-			return 2;
+			if (r == RefRole::PrevPeak2) return 2;
+			return 3;
 		};
 		std::array<EmpiricalOwnErrorPrior, kMaxBlendRefs> perRefA2e{};
 		double ebTauSqPerRef[3][kA2eActivityClasses][kMaxBlendRefs] = {};
 		if (cfg_.enableAsymmetricBlindC)
 		{
 			const bool freezeA2e = effectiveCut || (effFadeKeep < 1.0) || in.isPulldownRepeat;
-			std::array<int, kMaxBlendRefs> kForSlot = { -1, -1, -1 };
+			std::array<int, kMaxEbRoleSlots> kForSlot = { -1, -1, -1, -1 };
 			for (int k = 0; k < K; ++k)
 			{
-				const int rs = canonicalRefSlot(refs[k].role);
-				if (rs >= 0 && rs < kMaxBlendRefs && kForSlot[static_cast<size_t>(rs)] < 0)
+				const int rs = canonicalRefSlot(k, refs[k].role);
+				if (rs >= 0 && rs < kMaxEbRoleSlots && kForSlot[static_cast<size_t>(rs)] < 0)
 					kForSlot[static_cast<size_t>(rs)] = k;
 			}
-			for (int rs = 0; rs < kMaxBlendRefs; ++rs)
+			for (int rs = 0; rs < kMaxEbRoleSlots; ++rs)
 			{
 				const int k = kForSlot[static_cast<size_t>(rs)];
 				EmpiricalOwnErrorPrior rawK;

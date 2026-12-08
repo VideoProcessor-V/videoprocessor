@@ -428,13 +428,20 @@ namespace VpRebaseWarmup
 			if (step.submit && now >= submitHoldoff)
 			{
 				++submitAttempts;
-				if (!activeWorker)
-					activeWorker = std::make_shared<NlsPipelinePreparation>();
-				std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
-				if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
-					AdoptCancelToken(std::move(cancelFlag));
+				if (stopped.load(std::memory_order_acquire))
+				{
+					submitHoldoff = now + 0.25;   // stopped controller refuses submission without resurrecting a worker
+				}
 				else
-					submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not cancel running job or rebuild every frame
+				{
+					if (!activeWorker)
+						activeWorker = std::make_shared<NlsPipelinePreparation>();
+					std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
+					if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
+						AdoptCancelToken(std::move(cancelFlag));
+					else
+						submitHoldoff = now + 0.25;   // refused (worker busy or stopping): do not cancel running job or rebuild every frame
+				}
 			}
 			if (!step.log.empty())
 				DebugLog::Log("%s", step.log.c_str());
@@ -493,6 +500,7 @@ namespace VpRebaseWarmup
 		// worker to the bounded reaper so Stop()+Destroy() never stalls on an in-flight D3DCompile call.
 		void Stop()
 		{
+			stopped.store(true, std::memory_order_release);
 			std::shared_ptr<std::atomic<bool>> cancelToRetire;
 			{
 				std::lock_guard<std::mutex> lk(cancelMutex);
@@ -517,6 +525,8 @@ namespace VpRebaseWarmup
 			lastStatus.clear();
 			submitHoldoff = 0.0;
 		}
+		// Re-arms submission on a live renderer returning to VP-V after an Original-pathway Stop().
+		void Resume() noexcept { stopped.store(false, std::memory_order_release); }
 
 		// The settings seam ENTERING the Original pathway (refs/113 F2; owner E3: the host's per-frame call is gated in
 		// Original, so a warm-up in flight at the switch would otherwise keep `pending`, the "Preparing shaders..." status
@@ -653,6 +663,7 @@ namespace VpRebaseWarmup
 		KeyInfo info;
 		FactorsInForce inForce;
 		bool engaged = false;
+		std::atomic<bool> stopped{ false };
 		std::string lastStatus;
 		double submitHoldoff = 0.0;
 		unsigned long long submitAttempts = 0;

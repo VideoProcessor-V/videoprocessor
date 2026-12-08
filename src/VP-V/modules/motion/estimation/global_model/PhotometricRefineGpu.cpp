@@ -713,7 +713,8 @@ namespace CameraModel
 
 		// The CPU reference's precheck (PhotometricRefiner::Refine), then the GPU's own limits (reported as no luma).
 		const double s = luma.sourcePxPerPixel;
-		const bool lumaOk = luma.from != nullptr && luma.to != nullptr && luma.width >= 8 && luma.height >= 8 && s > 0 && IsFiniteBits(s)
+		const bool lumaOk = luma.from != nullptr && luma.to != nullptr
+			&& luma.width >= 8 && luma.height >= 8 && luma.width <= 65535 && luma.height <= 65535 && s > 0 && IsFiniteBits(s)
 			&& luma.codeScale > 0 && IsFiniteBits(luma.codeScale) && !picture.Empty() && picture.left >= 0 && picture.top >= 0
 			&& picture.right <= luma.width * s + s && picture.bottom <= luma.height * s + s;
 		if (!m_ready || !context)

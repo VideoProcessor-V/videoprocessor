@@ -11,10 +11,8 @@
 //     - VpvHostAccess::BeforeStop
 //     - VpvHostAccess::AfterRetire
 //     - VpvHostAccess::BeforeRendererDestroying
+//     - VpvHostAccess::ImplState::~ImplState
 //     - VpvHostAccess::RendererState::~RendererState
-//   (ImplState::~ImplState in LvrHostAccess.inl delegates directly to Stage 6
-//   via TeardownAll(ImplDestroying) so CoreSegments.inl's S3 render-param
-//   table stays TU-consistent until Phase 4/5.)
 //
 // Ownership & Lifetime:
 //   - Executes in strict ascending stage order [Stage 0 .. Stage 6]:
@@ -27,8 +25,8 @@
 //       Stage 3 — Post-Worker Host-Owned GPU Textures, Dispatches & Pools
 //                 (16 releases moved out of CaptureHost.h:86-102; runs while
 //                 d3d11->gpu is live and strictly AFTER Stage 2 worker joins)
-//       Stage 4 — Fallback & Status Registry Cleanup (reserved for Phase 1b
-//                 live VP-V -> Original unified teardown)
+//       Stage 4 — Fallback & Status Registry Cleanup (unified live
+//                 VP-V -> Original pathway switch)
 //       Stage 5 — Test Shader Cache Override Save, Hold Flush & Store Cleanup
 //                 (DestroyImpl / DestroyRenderer outside StoreMutex)
 //       Stage 6 — ~ImplState() Destructor Safety Net

@@ -2201,11 +2201,13 @@ void VpvConfigDialog::buildStagedQueueCard(QWidget* stagingParent, int fixedUnit
         if (!hostSearchRoot) return;
         auto* policyPreset = hostSearchRoot->findChild<QComboBox*>(QStringLiteral("config.queue.policy_preset"));
         if (!policyPreset || boundPolicyPreset->data() == policyPreset) return;
+        if (QComboBox* prev = boundPolicyPreset->data())
+            prev->disconnect(queueList);
         *boundPolicyPreset = policyPreset;
         connect(policyPreset, qOverload<int>(&QComboBox::currentIndexChanged), queueList,
-            [self, queueList, policyPreset, state, fields](int idx)
+            [self, queueList, policyPreset, state, fields, boundPolicyPreset](int idx)
         {
-            if (!self || !queueList || queueList->window() != self.data() ||
+            if (!self || !queueList || boundPolicyPreset->data() != policyPreset || queueList->window() != self.data() ||
                 state->loading || state->section.isEmpty() || !self->vpvDoc_ || idx < 0) return;
             const QString presetId = policyPreset->itemData(idx).toString();
             if (presetId.isEmpty()) return;

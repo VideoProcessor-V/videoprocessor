@@ -138,6 +138,13 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		postCtx.renderer = ownerRenderer;
 		VpvHostTeardown::TeardownAll(postCtx);
 	}
+	else
+	{
+		// Live Original -> VP-V return: re-arm warm-up controllers previously latched by CaptureReleaseGpu().
+		rebaseWarmup.Resume();
+		motionWarmup.Resume();
+		contrastRecoveryWarmup.Resume();
+	}
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();

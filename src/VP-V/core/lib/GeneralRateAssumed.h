@@ -24,10 +24,17 @@ namespace GeneralRate
 
 	namespace Detail
 	{
+		struct AssumedEntry
+		{
+			double hz = 0.0;
+			size_t owners = 0;   // active FallbackNotice owners (AcquireAssumed / ReleaseAssumed)
+			bool direct = false; // set by idempotent MarkAssumed without a FallbackNotice owner
+		};
+
 		struct AssumedRegistry
 		{
 			std::mutex lock;
-			std::map<std::string, double> rates;   // sorted by site
+			std::map<std::string, AssumedEntry> rates;   // sorted by site
 			std::atomic<size_t> count{ 0 };
 			std::atomic<uint64_t> generation{ 0 };
 		};
@@ -36,22 +43,75 @@ namespace GeneralRate
 			static AssumedRegistry registry;
 			return registry;
 		}
+		// Caller must hold `r.lock`.
+		inline void AcquireAssumedLocked(AssumedRegistry& r, const char* site, double hz)
+		{
+			AssumedEntry& entry = r.rates[site ? site : ""];
+			entry.hz = hz;
+			++entry.owners;
+			r.count.store(r.rates.size(), std::memory_order_release);
+		}
+		// Caller must hold `r.lock`. Returns true iff the site entry was erased.
+		inline bool ReleaseAssumedLocked(AssumedRegistry& r, const char* site)
+		{
+			const auto it = r.rates.find(site ? site : "");
+			if (it == r.rates.end())
+				return false;
+			if (it->second.owners > 0)
+				--it->second.owners;
+			if (it->second.owners == 0 && !it->second.direct)
+			{
+				r.rates.erase(it);
+				r.count.store(r.rates.size(), std::memory_order_release);
+				return true;
+			}
+			return false;
+		}
 	}
 
-	// The site starts assuming `hz` (or its assumed value changed).
+	// One FallbackNotice instance enters the fallback for `site` (ref-counted so sibling instances sharing a site
+	// cannot cross-erase each other when one instance observes a measured rate).
+	inline void AcquireAssumed(const char* site, double hz)
+	{
+		Detail::AssumedRegistry& r = Detail::Registry();
+		{
+			std::lock_guard<std::mutex> guard(r.lock);
+			Detail::AcquireAssumedLocked(r, site, hz);
+		}
+		r.generation.fetch_add(1, std::memory_order_release);
+	}
+
+	// One FallbackNotice instance leaves the fallback for `site`; clears the site once its last owner releases it.
+	inline void ReleaseAssumed(const char* site)
+	{
+		Detail::AssumedRegistry& r = Detail::Registry();
+		if (r.count.load(std::memory_order_acquire) == 0)
+			return;
+		bool erased = false;
+		{
+			std::lock_guard<std::mutex> guard(r.lock);
+			erased = Detail::ReleaseAssumedLocked(r, site);
+		}
+		if (erased)
+			r.generation.fetch_add(1, std::memory_order_release);
+	}
+
+	// The site starts assuming `hz` (or its assumed value changed); idempotent for direct callers without FallbackNotice.
 	inline void MarkAssumed(const char* site, double hz)
 	{
 		Detail::AssumedRegistry& r = Detail::Registry();
 		{
 			std::lock_guard<std::mutex> guard(r.lock);
-			r.rates[site ? site : ""] = hz;
+			Detail::AssumedEntry& entry = r.rates[site ? site : ""];
+			entry.hz = hz;
+			entry.direct = true;
 			r.count.store(r.rates.size(), std::memory_order_release);
 		}
 		r.generation.fetch_add(1, std::memory_order_release);
 	}
 
-	// The site's rate is measured again (fast-path when no assumed rates exist so callers can clear stale
-	// entries left by an earlier renderer instance without per-frame locking).
+	// The site's rate is measured again (direct idempotent clear for callers/tests resetting a site outright;
+	// fast-path when no assumed rates exist so callers can clear stale entries without per-frame locking).
 	inline void MarkMeasured(const char* site)
 	{
 		Detail::AssumedRegistry& r = Detail::Registry();
@@ -82,7 +142,7 @@ namespace GeneralRate
 		std::lock_guard<std::mutex> guard(r.lock);
 		out.reserve(r.rates.size());
 		for (const auto& entry : r.rates)
-			out.push_back({ entry.first, entry.second });
+			out.push_back({ entry.first, entry.second.hz });
 		return out;
 	}
 }

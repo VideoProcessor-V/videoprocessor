@@ -6159,7 +6159,9 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 		{
 			const pl_tex inputs[] = {
 				in.receivedTex, in.cleanUvTex, in.prevPeak.cleanUvTex, in.nextPeak.cleanUvTex,
-				in.motionVecTex, in.motionMetaTex, in.cellPriorTex, in.faceMaskTex, in.fastObjectMaskTex
+				chromaAnchorUvTex_, in.motionVecTex, in.motionMetaTex, in.cellPriorTex,
+				in.faceMaskTex, in.fastObjectMaskTex, in.lumaFocusMapTex, in.lumaCellWeightsTex,
+				in.lumaCellDiagCTex, in.lumaMotionGateTex
 			};
 			const pl_tex outputs[] = {
 				out.outCodedDeltaTex, out.outDeliveredUvTex, out.outDeliveredRgbTex, out.outDeliveredDeltaTex
@@ -6828,7 +6830,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const int motionMetaComps = (motionMetaTex->params.format != nullptr) ? motionMetaTex->params.format->num_components : 2;
 		const float uMotionMetaHasConf = (motionMetaComps >= 3) ? 1.0f : 0.0f;
 		if (!stagedMotion)
-			motionMetaFbMask = (motionMetaComps >= 4) ? 0x7 : 0;
+			motionMetaFbMask = (motionMetaComps >= 4) ? static_cast<int>(in.motionMetaFbSlotMask & 0x7u) : 0;
 		const float uMotionMetaHasFb = static_cast<float>(motionMetaFbMask);
 		const float uEnableHardFbGate = cfg_.enableHardFbOcclusionGate ? 1.0f : 0.0f;
 

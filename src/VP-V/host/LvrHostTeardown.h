@@ -134,7 +134,7 @@ namespace VpvHostTeardown
 	template<class Impl>
 	inline void ReleasePostWorkerHostGpu(Impl& impl)
 	{
-		if (!impl.d3d11)
+		if (!impl.d3d11 || !impl.d3d11->gpu)
 			return;
 		const auto gpu = impl.d3d11->gpu;
 		SourceUnpack::ReleaseRangeTableCache(gpu);   // IN-A-05: per-gpu DV range table goes with its pl_gpu

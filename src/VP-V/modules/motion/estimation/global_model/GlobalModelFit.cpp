@@ -447,7 +447,7 @@ namespace CameraModel
 		//    strictly beat pHigh with exact (10 - ParamCount(pHigh)) extra-DOF complexity penalty.
 		//  - 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): fits r(u) ~ c0 + c1*u_n + g*max(0, u_n) via exact 3x3 normal
 		//    equations on union support; catches wide smooth NVOF sigmoid/hinge ramps with 3*complexityPenaltyPerParam
-		//    drop, kinkPx > absThr, and kinkPx > 0.5 * MaxCornerDifference(pHigh, pLow, pic) * diag.
+		//    drop, kinkPx > absThr, and kinkPx > 0.5 * highLowRmsPx (sample-weighted RMS upgrade over union support).
 		//  - 3.1-B Nested-Model Core-Preservation: pLow is nested inside pHigh, so a genuine planar upgrade preserves or
 		//    improves pLow's own inlier core S_low; if pHigh degrades S_low beyond (1 + complexityPenaltyPerParam * extraDOF),
 		//    reject pHigh as a shear bridge off the camera core.
@@ -473,6 +473,7 @@ namespace CameraModel
 			double costPlane = 0.0, tinyS = 0.0;
 			int nLowCore = 0;
 			double costLowOnLow = 0.0, costHighOnLow = 0.0, tinyLow = 0.0, costLowOnUnion = 0.0;
+			double sumHighLowW = 0.0, sumHighLowD2 = 0.0;
 			for (size_t i = 0; i < samples.size(); ++i)
 			{
 				const Sample& s = samples[i];
@@ -490,14 +491,16 @@ namespace CameraModel
 				const bool inHigh = (r2 <= t2);
 
 				bool inLow = false;
+				bool lowFinite = false;
+				double ldx = 0.0, ldy = 0.0;
 				double rLow2 = 0.0;
 				double lowTrunc = t2;
 				if (haveLow)
 				{
-					double ldx = 0.0, ldy = 0.0;
 					Disp(pLow, loAff, s.x, s.y, &ldx, &ldy);
 					if (IsFiniteBits(ldx) && IsFiniteBits(ldy))
 					{
+						lowFinite = true;
 						const double lrx = s.dx - ldx, lry = s.dy - ldy;
 						rLow2 = lrx * lrx + lry * lry;
 						const double lpm2 = ldx * ldx + ldy * ldy;
@@ -515,6 +518,12 @@ namespace CameraModel
 				}
 				if (!inHigh && !inLow)
 					continue;
+				if (lowFinite)
+				{
+					const double dhlx = dx - ldx, dhly = dy - ldy;
+					sumHighLowW += s.w;
+					sumHighLowD2 += s.w * (dhlx * dhlx + dhly * dhly);
+				}
 				// Union support in(pHigh) U in(pLow) with truncated MSAC cost so 3A-1/3A-2/3A-3 see the full divergence.
 				const double sc = s.w * ((r2 < t2) ? r2 : t2);
 				inl.push_back(s);
@@ -530,7 +539,12 @@ namespace CameraModel
 			if (M < 4u || !(std::max(costPlane, tinyS) > 0.0))
 				return BendRejectKind::None;
 
-			const double highLowCornerPx = MaxCornerDifference(pHigh, pLow, f.pic) * f.diag;
+			// Sample-weighted RMS displacement upgrade from pLow to pHigh over the exact union support `inl` on which
+			// 3A-3 evaluates `kinkPx` (matched to `kinkPx`'s distribution rather than worst-case single-corner
+			// extrapolation when `pLow` anchors on one plateau of a ramp/sigmoid).
+			const double highLowRmsPx = (haveLow && sumHighLowW > 0.0)
+				? std::sqrt(sumHighLowD2 / sumHighLowW)
+				: 0.0;
 			const double reqDrop2T = c.complexityPenaltyPerParam;                                              // 1 cut DOF
 			const double reqDrop2S = c.complexityPenaltyPerParam * static_cast<double>(10 - ParamCount(pHigh.type)); // 4+4+2 cut DOF
 			const double reqDropHinge = 3.0 * c.complexityPenaltyPerParam;                                     // 3 DOF: gx, gy, u_c
@@ -770,7 +784,7 @@ namespace CameraModel
 								const double kinkPx = std::hypot(coefX[2], coefY[2]) * std::min(uMax - uc, uc - uMin) / span;
 								if ((axisPlaneCost - ssrHinge) / axisDenom > reqDropHinge
 									&& kinkPx > absThr
-									&& kinkPx > 0.5 * highLowCornerPx)
+									&& kinkPx > 0.5 * highLowRmsPx)
 									anyHinge = true;
 							}
 						}
@@ -1194,6 +1208,7 @@ namespace CameraModel
 			std::vector<uint8_t>& support = supportScratch ? *supportScratch : localSupport;
 			support.assign(f.s.size(), 0);
 			double tiny = 0;
+			double supW = 0.0, supDx = 0.0, supDy = 0.0;
 			const bool wAff = AffineRow(w);
 			for (size_t i = 0; i < f.s.size(); ++i)
 			{
@@ -1203,7 +1218,19 @@ namespace CameraModel
 				{
 					support[i] = 1;
 					tiny += f.s[i].w * (0.5 * f.prec) * (0.5 * f.prec);
+					supW += f.s[i].w;
+					supDx += f.s[i].w * f.s[i].dx;
+					supDy += f.s[i].w * f.s[i].dy;
 				}
+			}
+			Params supportMeanTrans;
+			bool haveSupportMeanTrans = false;
+			if (supW > 1e-300 && IsFiniteBits(supDx / supW) && IsFiniteBits(supDy / supW))
+			{
+				supportMeanTrans = IdentityParams(ModelType::Translation);
+				supportMeanTrans.h[2] = supDx / supW;
+				supportMeanTrans.h[5] = supDy / supW;
+				haveSupportMeanTrans = !IsDegenerate(supportMeanTrans, f.pic);
 			}
 			const int quadrants = CountQuadrants(wbuf, c.quadrantMinShare);
 
@@ -1302,6 +1329,20 @@ namespace CameraModel
 							p = pSeed;
 							haveP = true;
 						}
+					}
+				}
+				// Zero-constant MSAC collapse guard: narrow-sigma IRLS (sigma = absThr / 3) can walk uphill in 1-band
+				// truncated MSAC cost on bimodal single-motion parallax (H < absThr / sqrt(p)), shedding inliers from
+				// one half while making truncated MSAC cost strictly worse. When the trust-weighted 1-band mean
+				// translation retains strictly more inliers AND strictly lower MSAC cost, keep it; genuine steps
+				// (H > absThr / sqrt(p)) have lower MSAC cost on the dominant mode and stay locked to `p`.
+				if (ty == ModelType::Translation && haveSupportMeanTrans)
+				{
+					if (!haveP || (ScoreOn(f, p, nullptr, 0).inliers < ScoreOn(f, supportMeanTrans, nullptr, 0).inliers
+						&& supportCost(p) > supportCost(supportMeanTrans)))
+					{
+						p = supportMeanTrans;
+						haveP = true;
 					}
 				}
 				if (!haveP)
@@ -1418,10 +1459,19 @@ namespace CameraModel
 							}
 						}
 					}
+					if (ty == ModelType::Translation && haveSupportMeanTrans)
+					{
+						if (!haveRp || (ScoreOn(f, rp, nullptr, 0).inliers < ScoreOn(f, supportMeanTrans, nullptr, 0).inliers
+							&& supportCost(rp) > supportCost(supportMeanTrans)))
+						{
+							rp = supportMeanTrans;
+							haveRp = true;
+						}
+					}
 					if (!haveRp)
 						continue;
 					if (ty == ModelType::Similarity
-						&& IsStepBendUpgrade(f, c, f.s, rp, haveRigid ? rigid : IdentityParams(ModelType::Translation), irls) != BendRejectKind::None)
+						&& IsStepBendUpgrade(f, c, f.s, rp, haveRigid ? rigid : Params{}, irls) != BendRejectKind::None)
 						continue;
 					const double rc = supportCost(rp);
 					if (!haveRigid)
@@ -1740,7 +1790,31 @@ namespace CameraModel
 				}
 			Params p = model;
 			if (RefineInBand(f, all, p, std::max(1, irls), &refineBuf))
-				model = p;
+			{
+				// Never accept a narrow-sigma IRLS polish that simultaneously sheds full-grid inliers AND strictly
+				// increases 1-band truncated MSAC cost (same bimodal single-motion parallax invariant as ChooseModel).
+				auto fullEval = [&](const Params& m, uint32_t& inlOut, double& costOut)
+				{
+					inlOut = 0;
+					costOut = 0.0;
+					const bool aff = AffineRow(m);
+					for (size_t i = 0; i < all.size(); ++i)
+					{
+						double r2, pm2;
+						ResidualSq(m, aff, all[i], &r2, &pm2);
+						const double t2 = Threshold2(f, pm2);
+						if (r2 <= t2)
+							++inlOut;
+						costOut += all[i].w * ((r2 < t2) ? r2 : t2);
+					}
+				};
+				uint32_t oldInl = 0, newInl = 0;
+				double oldCost = 0.0, newCost = 0.0;
+				fullEval(model, oldInl, oldCost);
+				fullEval(p, newInl, newCost);
+				if (!(newInl < oldInl && newCost > oldCost))
+					model = p;
+			}
 			// GEM-149 (P2-3): counter loop instead of allocating a 5 MB `used` vector solely for its size.
 			return CountWeightedInBand(f, all, model);
 		}

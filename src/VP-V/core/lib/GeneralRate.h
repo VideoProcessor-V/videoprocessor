@@ -132,16 +132,21 @@ namespace GeneralRate
 		{
 			if (measured)
 			{
-				inFallback.store(false, std::memory_order_relaxed);
+				inFallback.store(false, std::memory_order_release);
 				return false;
 			}
-			if (inFallback.exchange(true, std::memory_order_relaxed))
+			if (inFallback.exchange(true, std::memory_order_acq_rel))
 				return false;
 			uses.fetch_add(1, std::memory_order_relaxed);
 			return true;
 		}
+		// Leaves the fallback if active; returns true iff this call performed the true -> false transition.
+		bool Clear()
+		{
+			return inFallback.exchange(false, std::memory_order_acq_rel);
+		}
 		uint64_t Uses() const { return uses.load(std::memory_order_relaxed); }
-		bool InFallback() const { return inFallback.load(std::memory_order_relaxed); }
+		bool InFallback() const { return inFallback.load(std::memory_order_acquire); }
 
 	private:
 		std::atomic<bool> inFallback{ false };

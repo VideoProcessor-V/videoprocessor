@@ -202,6 +202,7 @@ namespace Gpu
 		//   faceMaskTex:   cw x ch R32F/R8   (Pass-1 non-rigid/face mask: > 0.5 => strict delta=0 passthrough)
 		pl_tex motionVecTex = nullptr;
 		pl_tex motionMetaTex = nullptr;
+		uint8_t motionMetaFbSlotMask = 0x7u;     // Bitmask of motion slots 0..2 carrying real FB error in prepacked RGBA32F motionMetaTex.w
 		pl_tex cellPriorTex = nullptr;
 		pl_tex faceMaskTex = nullptr;
 		pl_tex fastObjectMaskTex = nullptr;      // Pass 4: optional GPU per-cell fast-object veto mask (cw x ch R32F/R8, >0.5 => hard 0 weight)
@@ -783,6 +784,7 @@ namespace Gpu
 			bool hasCleanSplit = false;
 			pl_tex motionVecTex = nullptr;       // Optional pre-packed GPU motion (3*cw x ch, fixed slots 0/1/2)
 			pl_tex motionMetaTex = nullptr;      // Optional pre-packed GPU motion meta (3*cw x ch, fixed slots 0/1/2)
+			uint8_t motionMetaFbSlotMask = 0x7u; // Bitmask of slots 0..2 carrying real FB error in prepacked motionMetaTex.w
 			pl_tex cellPriorTex = nullptr;       // Optional pre-packed GPU cell prior (cw x ch)
 			pl_tex faceMaskTex = nullptr;        // Optional pre-packed GPU Pass-1 face/non-rigid mask (cw x ch)
 			pl_tex fastObjectMaskTex = nullptr;  // Pass 4: optional pre-packed GPU fast-object veto mask (cw x ch)
@@ -970,7 +972,8 @@ namespace Gpu
 		uint64_t lastSeq_ = 0;
 		double elapsedSec_ = 0.0;
 		A2ePriorHistory a2eHistory_;
-		std::array<A2ePriorHistory, kMaxGpuRefs> a2eHistoryPerRef_;
+		static constexpr int kMaxGpuEbRoles = 4; // Canonical RefRole EB slots: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry/AnchoredCarry
+		std::array<A2ePriorHistory, kMaxGpuEbRoles> a2eHistoryPerRef_;
 		CoverageAdaptiveKState coverageAdaptiveState_;
 		struct BandRingSlot
 		{

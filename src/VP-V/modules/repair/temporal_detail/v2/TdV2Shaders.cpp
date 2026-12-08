@@ -3780,10 +3780,11 @@ bool asymEbPrep = (u_enable_asym_blind_c > 0.5);
 for (int b = 0; b < 3; ++b)
 {
     vec4 outRec = vec4(0.0);
-    vec4 outRecPerRef[3];
+    vec4 outRecPerRef[4];
     outRecPerRef[0] = vec4(0.0);
     outRecPerRef[1] = vec4(0.0);
     outRecPerRef[2] = vec4(0.0);
+    outRecPerRef[3] = vec4(0.0);
     if (rtLmOnly && b == 2)
     {
         if (asymEbPrep)
@@ -3791,6 +3792,7 @@ for (int b = 0; b < 3; ++b)
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 0 * TD_CH + cell.y), vec4(0.0));
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 1 * TD_CH + cell.y), vec4(0.0));
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), vec4(0.0));
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 3 * TD_CH + cell.y), vec4(0.0));
         }
         else
         {
@@ -4096,7 +4098,7 @@ for (int b = 0; b < 3; ++b)
                         vec4 recK = vec4(cClip, cRaw, seSq, float(cellAc + 1));
                         if (asymEbPrep)
                         {
-                            int rs = min(td_ref_role(k), 2);
+                            int rs = (k == int(round(u_anchor_ref_idx))) ? 3 : min(td_ref_role(k), 3);
                             outRecPerRef[rs] = recK;
                         }
                         else
@@ -4118,6 +4120,7 @@ for (int b = 0; b < 3; ++b)
         imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 0 * TD_CH + cell.y), outRecPerRef[0]);
         imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 1 * TD_CH + cell.y), outRecPerRef[1]);
         imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), outRecPerRef[2]);
+        imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, 3 * TD_CH + cell.y), outRecPerRef[3]);
     }
     else
     {
@@ -5036,9 +5039,10 @@ for (int b = 0; b < 3; ++b)
         {
             anyEbValid = false;
             voterEbPriorU = 0.0;
+            int ancIdxEbV = int(round(u_anchor_ref_idx));
             for (int rk = 0; rk < K; ++rk)
             {
-                int rs = min(td_ref_role(rk), 2);
+                int rs = (rk == ancIdxEbV) ? 3 : min(td_ref_role(rk), 3);
                 vec4 ebR = texelFetch(eb_prior, ivec2(rs * 3 + b, cellAc), 0);
                 if (ebR.z > 0.5)
                 {
@@ -5172,7 +5176,7 @@ for (int b = 0; b < 3; ++b)
             bool ebValidK = ebValid;
             if (asymBlindC)
             {
-                int rsK = min(td_ref_role(k), 2);
+                int rsK = (k == ancRefIdx) ? 3 : min(td_ref_role(k), 3);
                 vec4 ebK0 = texelFetch(eb_prior, ivec2(rsK * 3 + b, 0), 0);
                 vec4 ebK1 = texelFetch(eb_prior, ivec2(rsK * 3 + b, 1), 0);
                 vec4 ebK = (cellAc == 1) ? ebK1 : ebK0;

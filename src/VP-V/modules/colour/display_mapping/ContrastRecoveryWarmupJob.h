@@ -745,23 +745,30 @@ namespace VpContrastRecoveryWarmup
 					retry = true;
 				if (retry && !key.empty() && now >= submitHoldoff)
 				{
-					if (!activeWorker)
-						activeWorker = std::make_shared<NlsPipelinePreparation>();
-					auto jobCancel = std::make_shared<std::atomic<bool>>(false);
-					if (Submit(*activeWorker, key, label, context, contract, wantRecovery, published, jobCancel))
+					if (stopped.load(std::memory_order_acquire))
 					{
-						AdoptCancelToken(std::move(jobCancel));
-						retry = false;
-						if (loggedKey != key)
-						{
-							loggedKey = key;
-							DebugLog::Log("Contrast-recovery warm-up: compiling %s in the background", label.c_str());
-						}
+						submitHoldoff = now + 0.25;
 					}
 					else
 					{
-						// Matches VpMotionWarmup::Controller submit-contention backoff (0.25 s); keep running job uncancelled.
-						submitHoldoff = now + 0.25;
+						if (!activeWorker)
+							activeWorker = std::make_shared<NlsPipelinePreparation>();
+						auto jobCancel = std::make_shared<std::atomic<bool>>(false);
+						if (Submit(*activeWorker, key, label, context, contract, wantRecovery, published, jobCancel))
+						{
+							AdoptCancelToken(std::move(jobCancel));
+							retry = false;
+							if (loggedKey != key)
+							{
+								loggedKey = key;
+								DebugLog::Log("Contrast-recovery warm-up: compiling %s in the background", label.c_str());
+							}
+						}
+						else
+						{
+							// Matches VpMotionWarmup::Controller submit-contention backoff (0.25 s); keep running job uncancelled.
+							submitHoldoff = now + 0.25;
+						}
 					}
 				}
 			}
@@ -828,19 +835,25 @@ namespace VpContrastRecoveryWarmup
 
 		void Stop()
 		{
+			stopped.store(true, std::memory_order_release);
 			std::shared_ptr<std::atomic<bool>> cancelToRetire;
 			{
 				std::lock_guard<std::mutex> lk(cancelMutex);
 				cancelToRetire = activeCancel;
 				if (activeCancel)
 					activeCancel->store(true, std::memory_order_release);
+				activeCancel.reset();
 			}
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
 		}
 
+		// Re-arms submission on a live renderer returning to VP-V after an Original-pathway Stop().
+		void Resume() noexcept { stopped.store(false, std::memory_order_release); }
+
 		void Reset()
 		{
+			stopped.store(false, std::memory_order_release);
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(true);
@@ -969,6 +982,7 @@ namespace VpContrastRecoveryWarmup
 		unsigned long long lastRevision = 0;
 		bool engaged = false;
 		bool retry = false;
+		std::atomic<bool> stopped{ false };
 		std::string lastStatus;
 		std::string loggedKey;
 		double submitHoldoff = 0.0;

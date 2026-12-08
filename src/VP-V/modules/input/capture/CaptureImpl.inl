@@ -34,6 +34,12 @@ void VpvHostAccess::ImplState::CaptureApplySettings()
 		original ? 0 : Vpv::Capture::EncodeSourceRangeOverride(vpvSettings.sourceRange),
 		std::memory_order_release);
 
+	if (!original)
+	{
+		rebaseWarmup.Resume();
+		motionWarmup.Resume();
+		contrastRecoveryWarmup.Resume();
+	}
 	if (!captureGpu)
 	{
 		captureGpuFailed.store(false, std::memory_order_release);

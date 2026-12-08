@@ -210,6 +210,7 @@ namespace Gpu
 		//               optional .z = cellStepScale [default 1.0], optional .w = retainedGrainVarCr [default .x]).
 		pl_tex motionVecTex = nullptr;
 		pl_tex motionMetaTex = nullptr;
+		uint8_t motionMetaFbSlotMask = 0x7u;     // Bitmask of motion slots 0..2 carrying real FB error in prepacked RGBA32F motionMetaTex.w
 		pl_tex cellPriorTex = nullptr;
 		pl_tex faceMaskTex = nullptr;
 		pl_tex fastObjectMaskTex = nullptr;      // Pass 4 optional per-cell hard-0 fast-object mask (cw x ch R32F)

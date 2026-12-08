@@ -3451,11 +3451,12 @@ namespace FastObjects
 			// Combine target-frame NIS with normalized window goodness-of-fit (2-DOF equivalent) so 2-point birth
 			// frames (where targetNis == 0 before velocity exists) still reflect the multi-frame trajectory chi^2.
 			// When a confirmed two-leg Impulse fit places the bounce discontinuity inside the causal association
-			// predictor stencil feeding targetPtIdx (spanning up to 2 prior history points for chord/ballistic prediction,
-			// or backward dtFromPrevSec/pairSeconds when coasting), the causal association NIS straddled the velocity
-			// discontinuity and is physically invalid; use the two-leg Impulse window goodness-of-fit directly.
-			const double stencilTauSec = (targetPtIdx >= 1)
-				? (trk.history[std::max(0, targetPtIdx - 2)].timestampSec - targetObs.timestampSec)
+			// predictor stencil feeding targetPtIdx (spanning up to 3 prior history points for parabolic Ballistic
+			// prediction, or the latest 3 history points when coasting after a bounce), the causal association NIS
+			// straddled the velocity discontinuity and is physically invalid; use the two-leg Impulse window fit directly.
+			const int nisPtIdx = (targetPtIdx >= 0) ? targetPtIdx : (trk.historyCount - 1);
+			const double stencilTauSec = (trk.historyCount >= 1)
+				? (trk.history[std::max(0, nisPtIdx - 3)].timestampSec - targetObs.timestampSec)
 				: -std::fmax(targetObs.dtFromPrevSec, pairSeconds);
 			const bool postImpulseJump = (cls.type == TrajectoryType::Impulse && cls.hasImpulse &&
 				cls.impulseTauSec <= 0.0 && cls.impulseTauSec >= stencilTauSec - 1e-6);

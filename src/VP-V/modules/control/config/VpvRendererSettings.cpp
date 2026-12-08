@@ -9,6 +9,7 @@
 #include <ConfigFile.h>
 #include <DebugLog.h>
 #include <DisplayRuleExpression.h>
+#include <QualityProfileMigration.h>
 #include <VP-V/core/lib/IntentDescriptor.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
@@ -261,6 +262,18 @@ namespace VpvRendererSettings
 			std::string fingerprintEntries;
 			for (const auto& value : *values)
 			{
+				// Stage C sidecar parity: ConfigFile::Load runs Bill's QualityProfileMigration on
+				// any config containing [vprenderer.*], synthesizing Bill's scaling/tone preset keys
+				// in memory. Those keys are already serialized by Bill's own EffectiveSettingsFingerprint,
+				// so exclude their non-VP-V entries here so empty/default vpv.cfg matches no-vpv.cfg
+				// without dropping any other Bill or future VP-V keys.
+				if (!Vpv::SidecarConfig::IsVpvOwnedKey(rule.section, value.first, value.second))
+				{
+					const std::string normKey = ConfigFile::NormalizeName(value.first);
+					if (QualityProfileMigration::ProcessingKey(normKey) ||
+						normKey == "peak_detection" || normKey == "contrast_recovery" || normKey == "quality")
+						continue;
+				}
 				if (!IsRetiredDefaultNormalizedEntry(value.first, value.second))
 					fingerprintEntries += value.first + "=" + value.second + ";";
 			}

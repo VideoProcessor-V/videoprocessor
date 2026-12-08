@@ -106,7 +106,28 @@ namespace Hdr10PlusCurve
 			c.anchors[0] = BezierIntercept(degree, c.kneeX, c.kneeY);
 			for (uint8_t i = 1; i < c.numAnchors; ++i)
 				c.anchors[i] = 1.0;
+			EnforceMonotonicAnchors(c.anchors, c.numAnchors);
 			ComputeBoundarySlopes(c);
+		}
+
+		// Algebraically identical SMPTE ST 2084 PQ encoding rewritten so the argument p = (L/10000)^m1
+		// appears only in the denominator: (c1 + c2*p)/(1 + c3*p) == a - b/(1 + c3*p) with a = c2/c3,
+		// b = (c2 - c1*c3)/c3 > 0. This eliminates IEEE-754 quotient ULP reversals near flat Bezier
+		// plateaus where both numerator and denominator grow simultaneously.
+		double MonotonicPqFromNits(double nits)
+		{
+			if (!(nits > 0.0))
+				return 0.0;
+			constexpr double m1 = 2610.0 / 16384.0;
+			constexpr double m2 = 2523.0 / 4096.0 * 128.0;
+			constexpr double c1 = 3424.0 / 4096.0;
+			constexpr double c2 = 2413.0 / 4096.0 * 32.0;
+			constexpr double c3 = 2392.0 / 4096.0 * 32.0;
+			constexpr double a = c2 / c3;
+			constexpr double b = (c2 - c1 * c3) / c3;
+			const double p = std::pow(nits / 10000.0, m1);
+			const double r = a - b / (1.0 + c3 * p);
+			return std::pow(r > 0.0 ? r : 0.0, m2);
 		}
 	}
 
@@ -235,7 +256,7 @@ namespace Hdr10PlusCurve
 		const double nitsOut = MapNits(nitsIn);
 		if (nitsOut == 0.0)
 			return 0.0;
-		return nitsOut < 0.0 ? -DvMath::PqFromNits(-nitsOut) : DvMath::PqFromNits(nitsOut);
+		return nitsOut < 0.0 ? -MonotonicPqFromNits(-nitsOut) : MonotonicPqFromNits(nitsOut);
 	}
 
 	Curve Build(double sceneMinNits, double sceneMaxNits, const SceneHdr10PlusOotf* ootf,

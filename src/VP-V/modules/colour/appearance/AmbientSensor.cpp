@@ -70,13 +70,15 @@ namespace Ambient
 	{
 		std::lock_guard<std::mutex> lifecycleGuard(lifecycle);
 		StopWorker();
-		std::lock_guard<std::mutex> guard(mutex);
-		portName = port;
-		baudRate = baud;
-		factory = std::move(portFactory);
-		timing = timingIn;
-		stopping = false;
-		status = "starting";
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			portName = port;
+			baudRate = baud;
+			factory = std::move(portFactory);
+			timing = timingIn;
+			stopping = false;
+			status = "starting";
+		}
 		worker = std::thread(&SensorReader::Run, this);
 	}
 

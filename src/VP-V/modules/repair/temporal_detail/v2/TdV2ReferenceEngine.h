@@ -591,7 +591,8 @@ namespace TdV2
 		uint64_t lastSeq_ = 0;
 		double elapsedSec_ = 0.0;
 		A2ePriorHistory a2eHistory_;
-		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryPerRef_;
+		static constexpr int kMaxEbRoleSlots = 4; // Canonical RefRole EB slots: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry/AnchoredCarry
+		std::array<A2ePriorHistory, kMaxEbRoleSlots> a2eHistoryPerRef_;
 		CoverageAdaptiveKState coverageAdaptiveState_;
 		std::array<SameRoleStatsSlot, 3> sameRoleStats_;
 	};

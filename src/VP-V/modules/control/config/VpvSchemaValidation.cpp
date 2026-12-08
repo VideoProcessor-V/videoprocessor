@@ -89,6 +89,18 @@ namespace Vpv
 
 		bool ValidateExtraSections(const ConfigFile& config, std::string& error)
 		{
+			const std::vector<std::string> sections = config.GetSectionNames();
+			for (const std::string& rawSection : sections)
+			{
+				const std::string sec = ConfigFile::NormalizeName(rawSection);
+				if (sec == "vpv" || sec == "vpv.camera" || sec == "vpv.skeleton")
+					continue;
+				if (sec.rfind("vpv.", 0) == 0)
+				{
+					error = "unknown VP-V section [" + sec + "]";
+					return false;
+				}
+			}
 			if (const auto* vpvValues = config.GetSectionValues("vpv"))
 			{
 				for (const auto& value : *vpvValues)

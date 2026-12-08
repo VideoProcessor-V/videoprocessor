@@ -621,23 +621,30 @@ namespace VpMotionWarmup
 			{
 				if (now >= submitHoldoff)
 				{
-					if (!activeWorker)
-						activeWorker = std::make_shared<NlsPipelinePreparation>();
-					auto jobCancel = std::make_shared<std::atomic<bool>>(false);
-					if (Submit(*activeWorker, k.key, k.label, context, contract, makePlan(), published, jobCancel))
+					if (stopped.load(std::memory_order_acquire))
 					{
-						AdoptCancelToken(std::move(jobCancel));
-						retry = false;
-						if (loggedKey != k.key)
-						{
-							loggedKey = k.key;
-							DebugLog::Log("Motion warm-up: compiling %s in the background", k.label.c_str());
-						}
+						submitHoldoff = now + 0.25;
 					}
 					else
 					{
-						// Worker busy or stopping: leave any already-running job uncancelled and retry after backoff.
-						submitHoldoff = now + 0.25;
+						if (!activeWorker)
+							activeWorker = std::make_shared<NlsPipelinePreparation>();
+						auto jobCancel = std::make_shared<std::atomic<bool>>(false);
+						if (Submit(*activeWorker, k.key, k.label, context, contract, makePlan(), published, jobCancel))
+						{
+							AdoptCancelToken(std::move(jobCancel));
+							retry = false;
+							if (loggedKey != k.key)
+							{
+								loggedKey = k.key;
+								DebugLog::Log("Motion warm-up: compiling %s in the background", k.label.c_str());
+							}
+						}
+						else
+						{
+							// Worker busy or stopping: leave any already-running job uncancelled and retry after backoff.
+							submitHoldoff = now + 0.25;
+						}
 					}
 				}
 			}
@@ -704,20 +711,25 @@ namespace VpMotionWarmup
 		// so Stop()+Destroy() never stalls on an in-flight D3DCompile call.
 		void Stop()
 		{
+			stopped.store(true, std::memory_order_release);
 			std::shared_ptr<std::atomic<bool>> cancelToRetire;
 			{
 				std::lock_guard<std::mutex> lk(cancelMutex);
 				cancelToRetire = activeCancel;
 				if (activeCancel)
 					activeCancel->store(true, std::memory_order_release);
+				activeCancel.reset();
 			}
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
 			worker.Invalidate(true);
 		}
+		// Re-arms submission on a live renderer returning to VP-V after an Original-pathway Stop().
+		void Resume() noexcept { stopped.store(false, std::memory_order_release); }
 		// A device / settings generation change: the compiled variants no longer apply.
 		void Reset()
 		{
+			stopped.store(false, std::memory_order_release);
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(true);
@@ -834,6 +846,7 @@ namespace VpMotionWarmup
 		bool engaged = false;
 		bool engageSeen = false;
 		bool retry = false;
+		std::atomic<bool> stopped{ false };
 		std::string lastStatus;
 		std::string loggedKey;
 		double submitHoldoff = 0.0;

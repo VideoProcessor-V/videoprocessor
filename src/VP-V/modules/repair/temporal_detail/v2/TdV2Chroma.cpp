@@ -3930,20 +3930,23 @@ namespace TdV2
 				const EmpiricalOwnErrorPrior effA2e = a2eHist.ApplyCapAndRecord(
 					rawA2e, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat, false, in.isPulldownRepeat);
 
-				// M1B-3: Per-reference EB prior & tau^2 on Chroma keyed by canonical RefRole slot (0=PrevPeak, 1=NextPeak, 2=PrevPeak2/Carry)
-				// ticking all 3 history slots every frame (1:1 parity with Luma CPU/GPU).
+				// M1B-3: Per-reference EB prior & tau^2 on Chroma keyed by canonical RefRole slot
+				// (0=PrevPeak, 1=NextPeak, 2=PrevPeak2/AnchorCanvas, 3=Carry/CarriedCfL), ticking all 4
+				// history slots every frame (1:1 parity with Luma CPU/GPU).
 				auto canonicalChRefSlot = [](RefRole r) -> int
 				{
 					if (r == RefRole::PrevPeak) return 0;
 					if (r == RefRole::NextPeak) return 1;
-					return 2;
+					if (r == RefRole::PrevPeak2) return 2;
+					return 3;
 				};
 				std::array<EmpiricalOwnErrorPrior, kMaxBlendRefs> perRefA2eCh{};
 				double ebTauSqPerRefCh[3][kA2eActivityClasses][kMaxBlendRefs] = {};
 				if (cfg_.enableAsymmetricBlindC)
 				{
 					auto& histPerRef = isCb ? a2eHistoryCbPerRef_ : a2eHistoryCrPerRef_;
-					std::array<int, kMaxBlendRefs> kForSlot = { -1, -1, -1 };
+					std::array<int, kMaxBlendRefs> kForSlot{};
+					kForSlot.fill(-1);
 					for (int k = 0; k < K; ++k)
 					{
 						const int rs = canonicalChRefSlot(refs[static_cast<size_t>(k)].role);
