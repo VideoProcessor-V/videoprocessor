@@ -749,6 +749,7 @@ struct VpvHostAccess::ImplState
 	AlphaD3D11FrameGpuTimer renderAheadExtraTimer;
 	AlphaD3D11FrameGpuTimer renderAheadEstimateTimer;
 	bool renderAheadTimersReady = false;
+	bool gpuCreatedNotified = false;
 	OpenLoopDisplayRate::Choice dejudderDisplayRateLogged;
 	ULONGLONG openLoopCandidatesTick = 0;
 	ULONGLONG openLoopCadenceTick = 0;

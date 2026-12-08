@@ -4638,6 +4638,7 @@ namespace TdV2
 				// Only when single-frame GrainSplit over-stripped temporally-coherent valley detail into ownGrain
 				// (covGD > 0 and correlation exceeds 3-sigma rMin = min(0.5, 3/sqrt(N_eff_H))) do we subtract the
 				// statistically proven redundant positive projection along delta (never touching candClean/carryClean).
+				double projScale = 0.0;
 				if (splitActive && covGd > 0.0 && varD > kEngineNumFloor)
 				{
 					const double meanVarG = ownGrainEnergy * invC;
@@ -4649,7 +4650,7 @@ namespace TdV2
 						const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
 						const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
 						const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
-						const double projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
+						projScale = (cohGate > 0.0) ? (RampMath::Clamp01(meanCovGd / meanVarD) * cohGate) : 0.0;
 						if (projScale > kEngineNumFloor)
 						{
 							for (int y = y0; y < y1; ++y)
@@ -4663,24 +4664,31 @@ namespace TdV2
 					continue;
 
 				const double leakedGrainFineE = cellRetainedGrain[cIdx] * gains.fine;
+				const double ownGrainFineMean = ownGrainFineE * invC;
 				double targetGrainFineE = inFineE * invC;
 				if (splitActive)
 				{
 					// ownGrain and leaked own grain inside curClean are 100% positively correlated fractions
 					// of the same grain field G, so their fine-band std-devs add linearly (not in quadrature).
-					const double targetStd = std::sqrt(ownGrainFineE * invC) + std::sqrt(leakedGrainFineE);
+					const double targetStd = std::sqrt(ownGrainFineMean) + std::sqrt(leakedGrainFineE);
 					targetGrainFineE = (std::min)(inFineE * invC, targetStd * targetStd);
 				}
 
 				// Texture-immune own-grain fine-band covariance check when leaked grain is reported:
 				// fine scene texture cancels out of Cov(out_H, ownGrain_H) / Cov(in_H, ownGrain_H),
 				// preventing textured cells from hiding lost leaked grain from TdGuardPort.
+				// Convexity lower bound: when Lever-3 did not subtract from ownGrain (projScale == 0),
+				// ownGrain is verbatim in candOut and convex clean weights (1 - W >= 0) cannot cancel it,
+				// so true output own-grain fine energy is mathematically >= ownGrainFineMean (eliminates
+				// finite-sample texture-vs-grain inner-product noise when restored delta_H is large).
 				double effOutFineE = outFineE * invC;
-				if (splitActive && ownGrainFineE * invC > kEngineNumFloor && cellRetainedGrain[cIdx] > kEngineNumFloor &&
+				if (splitActive && ownGrainFineMean > kEngineNumFloor && cellRetainedGrain[cIdx] > kEngineNumFloor &&
 				    inCovOwn > kEngineNumFloor)
 				{
 					const double covRatio = outCovOwn > 0.0 ? (outCovOwn / inCovOwn) : 0.0;
-					const double covImpliedOutE = targetGrainFineE * covRatio * covRatio;
+					double covImpliedOutE = targetGrainFineE * covRatio * covRatio;
+					if (projScale <= kEngineNumFloor && covImpliedOutE < ownGrainFineMean)
+						covImpliedOutE = ownGrainFineMean;
 					if (covImpliedOutE < effOutFineE)
 						effOutFineE = covImpliedOutE;
 				}

@@ -225,9 +225,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		dejudder = std::make_unique<Dejudder::MotionWarp>(log, d3d11->gpu, wanted(Dejudder::Settings()));
 		++vectorEngine.WorkCounters().matcherCreates;
 		vectorEngine.NoteVramRelease(false);
-		VpSkeleton::VramUsers::Instance().DeclareStepped(this, VpSkeleton::kUserMotionMatcher,
-			MotionEngineIdle::IdleBytes(estW, estH), VpSkeleton::Tier::T1,
-			"released (recreated when needed)");
+		VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserMotionMatcher,
+			MotionEngineIdle::IdleBytes(estW, estH));
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
 		vectorEstimate.declaredMatcherW = estW;
 		vectorEstimate.declaredMatcherH = estH;
@@ -243,9 +242,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		// or the matcher re-activates after idle demotion (ReleaseIdleConsumers cleared MarkActive).
 		if (estW != vectorEstimate.declaredMatcherW || estH != vectorEstimate.declaredMatcherH || !vectorEstimate.declaredMatcherActive)
 		{
-			VpSkeleton::VramUsers::Instance().DeclareStepped(this, VpSkeleton::kUserMotionMatcher,
-				MotionEngineIdle::IdleBytes(estW, estH), VpSkeleton::Tier::T1,
-				"released (recreated when needed)");
+			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserMotionMatcher,
+				MotionEngineIdle::IdleBytes(estW, estH));
 			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
 			vectorEstimate.declaredMatcherW = estW;
 			vectorEstimate.declaredMatcherH = estH;

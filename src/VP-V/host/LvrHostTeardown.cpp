@@ -276,6 +276,7 @@ namespace VpvHostTeardown
 			if (!s)
 				return;
 			RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s);
+			s->gpuCreatedNotified = false;
 		}
 
 		// ---- Stage 3: Post-Worker Host-Owned GPU Textures & Dispatches --

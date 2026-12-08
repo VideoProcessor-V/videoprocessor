@@ -44,7 +44,7 @@ void VpvHostAccess::AppendProfileDeltaText(const void* h, std::string& changedFi
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return;
-	const ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	const auto& staging = VpvHostStore::ThreadSettings();
 	if (!s || !staging.hasLastLoaded)
 		return;

@@ -108,14 +108,19 @@ namespace VpRepeatReuse
 
 		void Release()
 		{
+			m_fp16Copy.Release();
 			if (m_probe)
 				pl_mpv_user_shader_destroy(&m_probe);
 			m_mpvHookFn = nullptr;
+			m_gpu = nullptr;
 		}
 
 		// libplacebo's mpv hook entry, from a trivial parsed shader (once per GPU).
 		void Init(pl_gpu gpu)
 		{
+			if (m_gpu != gpu)
+				Release();
+			m_gpu = gpu;
 			if (m_probe || !gpu)
 				return;
 			static const char kProbe[] =
@@ -152,7 +157,19 @@ namespace VpRepeatReuse
 				rendered.hooks = m_output.empty() ? nullptr : m_output.data();
 				rendered.num_hooks = static_cast<int>(m_output.size());
 			}
-			const pl_frame image = DejudderRendered::Frame(cached, repr, color);
+			pl_tex drawTex = cached;
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			// When output_fbo_float32 is off on Beta 388, full renders hand OUTPUT hooks an rgba16f
+			// PRE_OUTPUT texture while GEM-217 keeps Cache::Apply in rgba32f; convert via compute copy
+			// (without disturbing the shared pl_renderer) so OUTPUT hooks run in identical float16 precision.
+			if (!params.output_fbo_float32 && m_gpu && cached->params.format &&
+				cached->params.format->type == PL_FMT_FLOAT && cached->params.format->component_depth[0] > 16)
+			{
+				if (pl_tex fp16 = m_fp16Copy.Copy(m_gpu, cached))
+					drawTex = fp16;
+			}
+#endif
+			const pl_frame image = DejudderRendered::Frame(drawTex, repr, color);
 			pl_frame target = destination;
 			target.crop = cacheTargetCrop;
 			target.lut = nullptr;
@@ -161,6 +178,8 @@ namespace VpRepeatReuse
 		}
 
 	private:
+		pl_gpu m_gpu = nullptr;
+		DejudderRendered::Fp16Copy m_fp16Copy;
 		const pl_hook* m_probe = nullptr;
 		const void* m_mpvHookFn = nullptr;
 		std::vector<const pl_hook*> m_hooks, m_output;

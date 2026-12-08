@@ -300,15 +300,11 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			Vpv::Dejudder::ReleaseIdleConsumers(this, d3d11 ? d3d11->gpu : nullptr, dejudderExtras, frameInterpolator,
 				dejudderNextTextures, dejudderRgbScratch, dejudderAheadTextures, dejudderAhead);
 			vectorEstimate.declaredMatcherActive = false;   // D3 #11: ReleaseIdleConsumers marked kUserMotionMatcher inactive
-			// D6 #8: when idle and the VRAM governor sheds kUserMotionMatcher to 0, release the idle matcher too.
-			if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserMotionMatcher))
-			{
-				dejudder.reset();
-				VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);
-				vectorEstimate.declaredMatcherW = 0;
-				vectorEstimate.declaredMatcherH = 0;
-				vectorEngine.NoteVramRelease(true);
-			}
+			// Owner decision (2026-12-08) + Bug hunt 3 F4: keep the idle hiccup-repair matcher loaded so
+			// mid-playback teardown/recreate never causes stutter; ReleaseIdleConsumers already freed heavy
+			// consumer buffers (~160 MB interpolator/caches) and VectorEngine::UpdateLaneAhead sheds optional
+			// ahead rings under VramGovernor pressure. Only MotionEngineIdle::Keeper's emergency valve (>=95%
+			// DXGI budget or real allocation failure, DejudderPolicyRunner.h) unloads the idle matcher.
 			SyncFallback(FallbackCatalog::Released("product.interpolator"));
 			dejudderNextUploadedSequence = 0;
 			dejudderNextUpload.Clear();

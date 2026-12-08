@@ -501,6 +501,7 @@ if (t.x < ts.x && t.y < ts.y) {
         float T1 = max(0.0, sE.x - EXCESS * sN.x);
         float T2 = max(0.0, sE.y - EXCESS * sN.y);
         float F = T2 / (T2 + sE.z + ft);
+        float band_ratio = (sN.x > 1e-6 * fg) ? (sN.y / sN.x) : WHITE_R21;
         bool restart = restart_all > 0.5;
         vec4 old = vec4(0.0);
         if (!restart) {
@@ -521,7 +522,6 @@ if (t.x < ts.x && t.y < ts.y) {
             // Low-band difference L2_cur - L2_prev carries grain variance from BOTH frames; transfer carried
             // previous-frame fine grain old.x into the mid band via the adapted physical band ratio sN.y / sN.x
             // (which equals n2Share / n1Share on white/structured tiles and f2 / f1 on soft-grain tiles).
-            float band_ratio = (sN.x > 1e-6 * fg) ? (sN.y / sN.x) : WHITE_R21;
             float g2_chg = max(g2_local, old.x * band_ratio);
             if (gt.z > allow2 + LOWN * g2_chg + fade_chg_allow) restart = true;
             if (F < PULL_LO * old.w) restart = true;
@@ -530,6 +530,9 @@ if (t.x < ts.x && t.y < ts.y) {
         vec4 cur = vec4(sN.x, T1, T2, F);
         vec4 r = restart ? cur : max(cur, old);
         imageStore(ref_out, t, r);
+        // P-TD E4: gate fine-band texture gain gT1 by the reference fine-band SNR r.y / (r.x + sig_floor)
+        // using the same [SIG_LO, SIG_HI] ramp as D2 (r.z), so a grain-only reference spike over mid-band
+        // texture never leaks through gT1 into D1 fine grain while real fine texture stays unattenuated.
         float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, min(cap, 1.0 + GRAIN_GAIN_BOUND));
         float gT1 = clamp(sqrt((r.y + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
         float gT2 = clamp(sqrt((r.z + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, cap);
@@ -538,7 +541,8 @@ if (t.x < ts.x && t.y < ts.y) {
                   smoothstep(MID_LO, MID_HI, (T2 + ft) / (r.z + ft)) *
                   smoothstep(SIG_LO, SIG_HI, r.z / (sN.y + sig_floor)) *
                   smoothstep(SIG_LO, SIG_HI, T2 / (sN.y + sig_floor));
-        imageStore(gains_out, t, vec4(gG, 1.0 + (gT1 - 1.0) * w, 1.0 + (gT2 - 1.0) * w, sN.x));
+        float w1 = w * smoothstep(SIG_LO, SIG_HI, r.y / (r.x + sig_floor));
+        imageStore(gains_out, t, vec4(gG, 1.0 + (gT1 - 1.0) * w1, 1.0 + (gT2 - 1.0) * w, sN.x));
     }
 }
 )GLSL";

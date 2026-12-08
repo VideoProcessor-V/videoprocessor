@@ -131,8 +131,19 @@ float td_guard_addback_quadrature(float vi, float vo, float c, float t, float ve
     if (!(veff < TD_MIN_VAR_RETENTION * t))
         return 0.0;
     float req = vo + (TD_MIN_VAR_RETENTION * t - veff);
+    bool hasGrainDomain = (veff < vo && t <= vi);
+    float fg = 1.0;
+    if (hasGrainDomain)
+    {
+        float tgtStd = sqrt(TD_MIN_VAR_RETENTION * t);
+        float curStd = sqrt(max(0.0, veff));
+        float denom = sqrt(t) - curStd;
+        fg = clamp((denom > TD_NUM_FLOOR) ? ((tgtStd - curStd) / denom) : 1.0, 0.0, 1.0);
+    }
     if (req > vi)
     {
+        if (hasGrainDomain)
+            return fg;
         unreachable = true;
         return 1.0;
     }
@@ -145,6 +156,8 @@ float td_guard_addback_quadrature(float vi, float vo, float c, float t, float ve
         f = (qb >= 0.0) ? (-2.0 * qc / (qb + disc)) : ((disc - qb) / (2.0 * qa));
     else if (abs(qb) > TD_NUM_FLOOR)
         f = -qc / qb;
+    if (hasGrainDomain && (vo - veff) > (vi - t) && fg < f)
+        f = fg;
     return clamp(f, 0.0, 1.0);
 }
 )GLSL";
@@ -7766,6 +7779,8 @@ if (tid == 0)
             {
                 float covRatio = (totOutCovOwn > 0.0) ? (totOutCovOwn / totInCovOwn) : 0.0;
                 float covImpliedOutE = targetFineE * covRatio * covRatio;
+                if (projScale <= TD_NUM_FLOOR && covImpliedOutE < ogFineMean)
+                    covImpliedOutE = ogFineMean;
                 if (covImpliedOutE < curOutFineE)
                     curOutFineE = covImpliedOutE;
             }

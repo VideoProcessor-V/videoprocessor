@@ -631,13 +631,14 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 		&s,
 		static_cast<pl_gpu>(gpu),
 		device);
+	s.gpuCreatedNotified = true;
 }
 
 void VpvHostAccess::OnRefreshSwitchDone(void* h, double inputHz, bool interlaced, bool switchWanted)
 {
 	if (OriginalPathwayOf(h))
 		return;
-	ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s || s->pipelineSlots.OriginalPathway())
 		return;
 	s->InvalidateOutputDepthCache();
@@ -657,7 +658,7 @@ void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dr
 {
 	if (OriginalPathwayOf(h))
 		return;
-	ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s || s->pipelineSlots.OriginalPathway())
 		return;
 	const FallbackCatalog::SubtitleLoss loss = failed > 0 ? FallbackCatalog::SubtitleLoss::WorkerError :
@@ -687,7 +688,7 @@ void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return;
-	ImplState* s = VpvHostStore::FindImpl(h);
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s)
 		return;
 	Vpv::RendererHost::RecordShaderSelection(

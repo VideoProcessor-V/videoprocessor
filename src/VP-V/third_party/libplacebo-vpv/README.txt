@@ -32,18 +32,19 @@ The historical translated ROI patch is retained as provenance and is already
 committed in this source; do not apply it again. Full source includes submodules.
 Library tests are not live player/HDMI or perceptual gamut qualification.
 
-VP-V patched build (2026-10-31): bin/libplacebo-388.dll is NOT upstream's binary.
+VP-V patched build (2026-12-08): bin/libplacebo-388.dll is NOT upstream's binary.
 It is upstream 388 source (a89f8241, the archive above) plus VP-V patches
-0001-0004 (limited-range output clamp keeping BTB/WTW on all channels;
+0001-0005 (limited-range output clamp keeping BTB/WTW on all channels;
 optional rgba32f FBOs output_fbo_float32/fbo_float32; the fork export
-pl_mpv_user_shader_set_texture).
-Build: MSYS2 mingw64 GCC 16.2.0; Meson 1.12.1; Ninja 1.13.2; tools/build-windows.sh
-(options as in VP-FORK.md). 16 library tests passed (d3d11.c not run on this
-machine: GPU reserved; the coordinator runs the GPU clamp check).
+pl_mpv_user_shader_set_texture; identity PQ pass-through skipping redundant
+linearize/delinearize round-trip so BTB/WTW stay unclipped and GPU pow() ULP
+drift is eliminated).
+Build: MSYS2 mingw64 GCC 16.2.0; Meson 1.12.1; Ninja 1.13.2; x64 Release -O3
+(options as in VP-FORK.md).
 Exports: upstream 539 + pl_mpv_user_shader_set_texture (540; the .def lists it).
 Every import resolves in the bundled runtime DLLs, which are upstream, unchanged.
-lib/libplacebo-388.lib regenerated: lib.exe /nologo /def:libplacebo-388.def /machine:x64 /out:libplacebo-388.lib
-DLL SHA256: b1952e5453473b2697e55051bfd4709d1c611ccd1113b82379c8baa515f43577
+lib/libplacebo-388.lib unchanged (identical 540 exports).
+DLL SHA256: 2208732b6fb9f7a768f1ae8b9f86ce5e7e1d717bfd79ba48d81bdf0416785b39
 Complete patched source archive SHA256: 1c835fe2d853ce76cb3d02fdc24256d44997f9680fc5500ec7bb8a368c89eedc
 API 388 fixed the output encoding after PRE_OUTPUT hooks, so VP's
 OutputEncodingRepair stays off. GPU check (pending, coordinator): BetaGpuTests code 40 -> 40, 980 -> 980.

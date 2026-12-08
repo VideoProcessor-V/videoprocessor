@@ -686,6 +686,40 @@ if (b.x < size.x && b.y < size.y) {
 		return none;
 	}
 
+	void Fp16Copy::Release()
+	{
+		if (gpu && tex)
+			pl_tex_destroy(gpu, &tex);
+		if (dispatch)
+			pl_dispatch_destroy(&dispatch);
+		tex = nullptr;
+		gpu = nullptr;
+	}
+
+	pl_tex Fp16Copy::Copy(pl_gpu gpuIn, pl_tex src)
+	{
+		if (!gpuIn || !src)
+			return nullptr;
+		if (gpu && gpu != gpuIn)
+			Release();
+		gpu = gpuIn;
+		if (!dispatch)
+		{
+			dispatch = pl_dispatch_create(nullptr, gpu);
+			if (!dispatch)
+				return nullptr;
+			GpuAttribution::Watch(dispatch, "repeat_reuse_fp16");
+		}
+		const int w = src->params.w, h = src->params.h;
+		if (!Ensure(gpu, tex, w, h, false, false, false))
+			return nullptr;
+		const pl_shader_desc all[2] = { Sampled("src", src), Storage(tex) };
+		if (!Compute(dispatch, "VideoProcessor repeat reuse: fp16 copy", nullptr,
+			COPY_BODY, all, 2, nullptr, 0, w, h))
+			return nullptr;
+		return tex;
+	}
+
 	Warp::Warp(pl_log log, pl_gpu gpuIn, bool hostReadableIn)
 		: gpu(gpuIn), hostReadable(hostReadableIn)
 	{

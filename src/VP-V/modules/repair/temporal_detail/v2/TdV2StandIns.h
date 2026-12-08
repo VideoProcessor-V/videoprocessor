@@ -346,8 +346,26 @@ namespace TdV2
 				return d;
 			d.violated = true;
 			const double required = outFineVar + (kMinVarianceRetention * targetVar - measuredOutVar);
+			const bool hasGrainDomain = (measuredOutVar < outFineVar && targetVar <= inFineVar);
+			double fg = 1.0;
+			if (hasGrainDomain)
+			{
+				const double targetStd = std::sqrt(kMinVarianceRetention * targetVar);
+				const double curStd = measuredOutVar > 0.0 ? std::sqrt(measuredOutVar) : 0.0;
+				const double denom = std::sqrt(targetVar) - curStd;
+				fg = (denom > kVarianceFloor) ? ((targetStd - curStd) / denom) : 1.0;
+				fg = fg < 0.0 ? 0.0 : (fg > 1.0 ? 1.0 : fg);
+			}
 			if (required > inFineVar)
 			{
+				// When restored texture pushes outFineVar - measuredOutVar > inFineVar - kMinVarianceRetention * targetVar
+				// while measuredOutVar < outFineVar and targetVar <= inFineVar, blending inH cannot reach `required`
+				// in total energy A(f). Use the correlated grain-amplitude solver directly.
+				if (hasGrainDomain)
+				{
+					d.addBackFraction = fg;
+					return d;
+				}
 				d.unreachable = true;
 				d.addBackFraction = 1.0;
 				if (standIns != nullptr)
@@ -367,6 +385,8 @@ namespace TdV2
 			{
 				f = -c / b;
 			}
+			if (hasGrainDomain && (outFineVar - measuredOutVar) > (inFineVar - targetVar) && fg < f)
+				f = fg;
 			d.addBackFraction = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
 			return d;
 		}

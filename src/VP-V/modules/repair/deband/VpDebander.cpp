@@ -154,11 +154,17 @@ if (p.x < sz.x && p.y < sz.y) {
     vec3 J = J_p11.xyz;
     // On incoherent P11 blocks, query the bound grain-free low band: accept unconditionally when P11 carries
     // isotropic noise (lmin_p11 > coh_eps), or on flat P11 blocks within a 1-threshold banding step's peak
-    // low-band half-res gradient squared (2 * thr_codes / (sqrt(2*pi) * 6))^2 = thr_codes^2 / (18*pi).
+    // low-band half-res gradient squared (2 * thr_codes / (sqrt(2*pi) * sigma_full))^2:
+    // P10 base uses kSigmaBase = 2.5 full-res px (thr_codes^2 / (3.125*pi));
+    // kBandMemo low uses kSigmaLow = 6.0 full-res px (thr_codes^2 / (18*pi)) (BandFromBase.h:76-77).
     if (eig_diff_p11 < coh_hi * (tr_p11 + coh_eps)) {
-        vec3 J_low = split_base_cov(pos, lowc, ar_lo, ar_hi, 2.0 * along_step, code_scale, SPLIT_CU_ARGS);
+        vec3 J_low = split_base_cov(pos, ar_lo, ar_hi, along_step, code_scale * along_step, SPLIT_CU_ARGS);
         float thr_codes = thr * code_scale;
+#ifdef P10_GRAIN
+        float band_j_max = (thr_codes * thr_codes) / (3.125 * 3.14159265);
+#else
         float band_j_max = (thr_codes * thr_codes) / (18.0 * 3.14159265);
+#endif
         if (lmin_p11 > coh_eps || (J_low.x + J_low.y) <= band_j_max)
             J = J_low;
     }
@@ -434,54 +440,79 @@ vec4 bm_low_at(vec2 q)
 )GLSL";
 
 		const char* const SPLIT_FOOT_HELPER_GLSL = R"GLSL(
-vec4 split_foot_low(vec2 cp, float cu, float cu_cr, float cu_b)
+vec4 split_foot_low(vec2 cp, ivec2 hi_i, float cu, float cu_cr, float cu_b)
 {
 #ifdef P10_GRAIN
-    ivec2 ci = ivec2(floor(cp));
 #ifdef P10_GRAIN_RGB
-    return vec4(gs_fetch(ci).w * cu, gs_fetch_cr(ci).w * cu_cr, gs_fetch_b(ci).w * cu_b, 0.0);
+    return p10_base_rgb_at(cp, hi_i, cu, cu_cr, cu_b);
 #elif defined(P10_GRAIN_DUAL)
-    return vec4(gs_fetch(ci).w * cu, gs_fetch_cr(ci).w * cu_cr, 0.0, 0.0);
+    return p10_base_dual_at(cp, hi_i, cu, cu_cr);
 #else
-    return vec4(gs_fetch(ci).w * cu, 0.0, 0.0, 0.0);
+    return p10_base_at(cp, hi_i, cu);
 #endif
 #else
     return bm_low_at(cp * 0.5 / vec2(textureSize(band_memo_low, 0)));
 #endif
 }
-vec3 split_base_cov(vec2 pos, vec4 center, vec2 lo, vec2 hi, float step_px, float cs, float cu, float cu_cr, float cu_b)
+vec3 split_base_cov(vec2 pos, vec2 lo, vec2 hi, float astep, float cs, float cu, float cu_cr, float cu_b)
 {
     vec4 cmask = vec4(1.0, (NCOMP > 1) ? 1.0 : 0.0, (NCOMP > 2) ? 1.0 : 0.0, 0.0);
-    vec4 s00 = split_foot_low(clamp(pos + vec2(-step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s10 = split_foot_low(clamp(pos + vec2(0.0,      -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s20 = split_foot_low(clamp(pos + vec2( step_px, -step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s01 = split_foot_low(clamp(pos + vec2(-step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s11 = center * cmask;
-    vec4 s21 = split_foot_low(clamp(pos + vec2( step_px,  0.0    ), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s02 = split_foot_low(clamp(pos + vec2(-step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s12 = split_foot_low(clamp(pos + vec2(0.0,       step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    vec4 s22 = split_foot_low(clamp(pos + vec2( step_px,  step_px), lo, hi), cu, cu_cr, cu_b) * cmask;
-    // Four symmetric 2x2 cell gradients over the 2*step_px (= kSplitTensorBlock * scale) neighbourhood,
-    // scaled to codes per 2*scale full-px (= 1 scaled half-res px) matching GrainModel::DebandSplit.
-    float k = cs / 4.0;
-    vec4 gx0 = k * ((s10 - s00) + (s11 - s01)); vec4 gy0 = k * ((s01 - s00) + (s11 - s10));
-    vec4 gx1 = k * ((s20 - s10) + (s21 - s11)); vec4 gy1 = k * ((s11 - s10) + (s21 - s20));
-    vec4 gx2 = k * ((s11 - s01) + (s12 - s02)); vec4 gy2 = k * ((s02 - s01) + (s12 - s11));
-    vec4 gx3 = k * ((s21 - s11) + (s22 - s12)); vec4 gy3 = k * ((s12 - s11) + (s22 - s21));
-    float jxx = dot(gx0, gx0) + dot(gx1, gx1) + dot(gx2, gx2) + dot(gx3, gx3);
-    float jyy = dot(gy0, gy0) + dot(gy1, gy1) + dot(gy2, gy2) + dot(gy3, gy3);
-    float jxy = dot(gx0, gy0) + dot(gx1, gy1) + dot(gx2, gy2) + dot(gx3, gy3);
-    return vec3(jxx, jyy, jxy) / 4.0;
+    // 4x4 central-difference structure tensor over the bound low band (matching GrainModel::DebandSplit's
+    // gx = 0.5 * (low(x+1,y) - low(x-1,y)) scaled by cs = code_scale * astep):
+    // P10 base uses kSigmaBase = 2.5 full-res px (BandFromBase.h:76; stride 1.0 * astep = 2 * scale);
+    // kBandMemo low uses kSigmaLow = 6.0 full-res px (BandFromBase.h:77; stride 1.5 * astep = 3 * scale,
+    // matching GrainModel::DebandSplit's 2x2-block bilinear support over 8x8 half-res px).
+    // Clamped active-rect coordinates with exact span normalization keep borders unbiased.
+    ivec2 hi_i = ivec2(floor(hi));
+#ifdef P10_GRAIN
+    float hstep = astep;
+#else
+    float hstep = 1.5 * astep;
+#endif
+    float xs[6];
+    float ys[6];
+    for (int i = 0; i < 6; ++i) {
+        float off = (float(i) - 2.5) * hstep;
+        xs[i] = clamp(pos.x + off, lo.x, hi.x);
+        ys[i] = clamp(pos.y + off, lo.y, hi.y);
+    }
+    vec4 g[36];
+    for (int j = 0; j < 6; ++j) {
+        for (int i = 0; i < 6; ++i) {
+            if ((i == 0 || i == 5) && (j == 0 || j == 5)) {
+                g[j * 6 + i] = vec4(0.0);
+            } else {
+                g[j * 6 + i] = split_foot_low(vec2(xs[i], ys[j]), hi_i, cu, cu_cr, cu_b) * cmask;
+            }
+        }
+    }
+    vec3 J = vec3(0.0);
+    float cnt = 0.0;
+    for (int j = 1; j <= 4; ++j) {
+        float dy = ys[j + 1] - ys[j - 1];
+        if (dy <= 0.5) continue;
+        float ky = cs / dy;
+        for (int i = 1; i <= 4; ++i) {
+            float dx = xs[i + 1] - xs[i - 1];
+            if (dx <= 0.5) continue;
+            vec4 gx = (cs / dx) * (g[j * 6 + (i + 1)] - g[j * 6 + (i - 1)]);
+            vec4 gy = ky * (g[(j + 1) * 6 + i] - g[(j - 1) * 6 + i]);
+            J += vec3(dot(gx, gx), dot(gy, gy), dot(gx, gy));
+            cnt += 1.0;
+        }
+    }
+    return J / max(cnt, 1.0);
 }
 float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float cu_cr, float cu_b)
 {
+    ivec2 hi_i = ivec2(floor(hi));
     float f = 0.0;
     for (int k = 0; k < 2; ++k) {
         vec2 d = r * vec2(1.0, (k == 0) ? 1.0 : -1.0);
-        vec4 vm1 = split_foot_low(clamp(sp - d, lo, hi), cu, cu_cr, cu_b);
-        vec4 vm5 = split_foot_low(clamp(sp - 0.5 * d, lo, hi), cu, cu_cr, cu_b);
-        vec4 vp5 = split_foot_low(clamp(sp + 0.5 * d, lo, hi), cu, cu_cr, cu_b);
-        vec4 vp1 = split_foot_low(clamp(sp + d, lo, hi), cu, cu_cr, cu_b);
+        vec4 vm1 = split_foot_low(clamp(sp - d, lo, hi), hi_i, cu, cu_cr, cu_b);
+        vec4 vm5 = split_foot_low(clamp(sp - 0.5 * d, lo, hi), hi_i, cu, cu_cr, cu_b);
+        vec4 vp5 = split_foot_low(clamp(sp + 0.5 * d, lo, hi), hi_i, cu, cu_cr, cu_b);
+        vec4 vp1 = split_foot_low(clamp(sp + d, lo, hi), hi_i, cu, cu_cr, cu_b);
         float dm = v_max_comp(abs(vm5 - 0.5 * (vm1 + ref)));
         float d0 = v_max_comp(abs(ref - 0.5 * (vm1 + vp1)));
         float dp = v_max_comp(abs(vp5 - 0.5 * (ref + vp1)));

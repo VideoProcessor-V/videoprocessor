@@ -4631,6 +4631,8 @@ if (tid == 0)
                 {
                     float covRatio = (outCov > 0.0) ? (outCov / inCov) : 0.0;
                     float covImplied = targetFineE * covRatio * covRatio;
+                    if (covImplied < ogFineMean)
+                        covImplied = ogFineMean;
                     if (covImplied < effOut) effOut = covImplied;
                 }
                 int fl = 2;

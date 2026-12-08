@@ -46,11 +46,11 @@ bool VpvHostAccess::AnalyzeScene(
 	const VideoState& state,
 	bool enabled)
 {
-	static_assert(std::is_same<AnalysisSourceT, AnalysisLumaSource>::value,
-		"VpvHostAccess::AnalyzeScene requires an AnalysisLumaSource");
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
 		return SceneSentinelResetThenBill(h, sceneDetectorGeneration);
+	static_assert(std::is_same<AnalysisSourceT, AnalysisLumaSource>::value,
+		"VpvHostAccess::AnalyzeScene requires an AnalysisLumaSource");
 	out = AnalyzeScene(
 		static_cast<void*>(&h), cadenceRepeat, static_cast<const void*>(&analysisSource),
 		yPixels, width, height, p010RowBytes, sourceSequence, timingTimestamp,

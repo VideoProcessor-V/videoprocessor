@@ -125,6 +125,25 @@ namespace DejudderRendered
 		uint64_t blits = 0;
 	};
 
+	// Optional rgba32f -> rgba16f compute copy for repeat-reuse when output_fbo_float32 is off on Beta 388
+	// (avoids touching the shared pl_renderer state and keeps Cache::Apply strictly rgba32f per GEM-217).
+	class Fp16Copy
+	{
+	public:
+		Fp16Copy() = default;
+		Fp16Copy(const Fp16Copy&) = delete;
+		Fp16Copy& operator=(const Fp16Copy&) = delete;
+		~Fp16Copy() { Release(); }
+
+		pl_tex Copy(pl_gpu gpuIn, pl_tex src);
+		void Release();
+
+	private:
+		pl_gpu gpu = nullptr;
+		pl_dispatch dispatch = nullptr;
+		pl_tex tex = nullptr;
+	};
+
 	class Warp
 	{
 	public:

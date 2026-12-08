@@ -140,10 +140,45 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	}
 	else
 	{
-		// Live Original -> VP-V return: re-arm warm-up controllers previously latched by CaptureReleaseGpu().
+		// Live Original -> VP-V return: re-arm warm-up controllers previously latched by CaptureReleaseGpu(),
+		// and restore render-ahead GPU timers released by Stage1_PreHubHostResources on PathwaySwitchOriginal.
 		rebaseWarmup.Resume();
 		motionWarmup.Resume();
 		contrastRecoveryWarmup.Resume();
+		if (!gpuCreatedNotified && d3d11 && d3d11->gpu && d3d11->device)
+		{
+			// Live Original (at startup) -> VP-V switch: OnGpuCreated returned early under Original,
+			// so deliver its sibling GPU-creation initialization and Lifecycle::GpuCreated now.
+			InvalidateOutputDepthCache();
+			delaySwapchainFrames.store(
+				static_cast<int>(bill.appliedPresentationDepth),
+				std::memory_order_release);
+			renderAheadTimersReady = renderTimingContext &&
+				renderAheadExtraTimer.Initialize(d3d11->device) &&
+				renderAheadEstimateTimer.Initialize(d3d11->device);
+			if (!renderAheadTimersReady)
+			{
+				renderAheadExtraTimer.ReleaseResources();
+				renderAheadEstimateTimer.ReleaseResources();
+			}
+			RendererExtension::NotifyLifecycle(
+				RendererExtension::Lifecycle::GpuCreated,
+				this,
+				d3d11->gpu,
+				d3d11->device);
+			gpuCreatedNotified = true;
+		}
+		else if (!renderAheadTimersReady && renderTimingContext && d3d11 && d3d11->device)
+		{
+			renderAheadTimersReady =
+				renderAheadExtraTimer.Initialize(d3d11->device) &&
+				renderAheadEstimateTimer.Initialize(d3d11->device);
+			if (!renderAheadTimersReady)
+			{
+				renderAheadExtraTimer.ReleaseResources();
+				renderAheadEstimateTimer.ReleaseResources();
+			}
+		}
 	}
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);

@@ -4782,12 +4782,15 @@ namespace TdV2
 						? (std::min)(inFineE * invC, targetStd * targetStd)
 						: (inFineE * invC);
 
+					const double ownGrainFineMean = ownGrainFineE * invC;
 					double effOutFineE = outFineE * invC;
-					if (splitActive && ownGrainFineE * invC > kEngineNumFloor && cellRetainedGrain[cIdx] > kEngineNumFloor &&
+					if (splitActive && ownGrainFineMean > kEngineNumFloor && cellRetainedGrain[cIdx] > kEngineNumFloor &&
 					    inCovOwn > kEngineNumFloor)
 					{
 						const double covRatio = outCovOwn > 0.0 ? (outCovOwn / inCovOwn) : 0.0;
-						const double covImpliedOutE = targetFineE * covRatio * covRatio;
+						double covImpliedOutE = targetFineE * covRatio * covRatio;
+						if (covImpliedOutE < ownGrainFineMean)
+							covImpliedOutE = ownGrainFineMean;
 						if (covImpliedOutE < effOutFineE)
 							effOutFineE = covImpliedOutE;
 					}
