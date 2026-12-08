@@ -101,94 +101,14 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (settings.pipelineOriginalPathway || settings.upscaleRoute == "off" || !pipelineSlots.Runs(PipelineSlots::Id::ScalingRoute4k)) entrance.ResetRoute4k();
 	if (settings.pipelineOriginalPathway)
 	{
-		VpMotion::ReleaseVpTimeline(dejudderPolicy, [this](const char* what) { VpvImpl::LogVpTimeline(*this, what); });
-		motionAheadFailures = FallbackCatalog::MotionAheadWorker();
-		{
-			std::lock_guard<std::mutex> guard(dejudderPairFailuresMutex);
-			dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
-		}
-		customHooks.Clear();
-		appliedTemporalDither.clear();
-		appliedCustomShaderParams.reset();
-		dynamicDrive.Release();
-		outputColour.ReleaseGpu();
-		sdrToneShape.Clear();
-		sdrToneShapeConfigured = false;
-		dvStage.ReleaseHooks();
-		extendedRange.Release();
-		if (activeGpu)
-		{
-			debander.Release(activeGpu);
-			detailPulse.Release(activeGpu);
-			textureRestore.Release(activeGpu);
-			calibrationHost.ReleaseGpu(activeGpu);
-			if (outputMerger)
-				outputMerger->Release();
-		}
-		ReleaseDejudder();
-		{
-			std::lock_guard<std::mutex> guard(dejudderStatusMutex);
-			dejudderStatus.clear();
-		}
-		{
-			auto& ledIntent = vpv.led.intent;
-			std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
-			ledIntent.intentBlackPublished = BlackIntentMode::Off;
-			ledIntent.blackIntentStatus = {};
-			ledIntent.intentDisplayPublished = false;
-			ledIntent.displayIntentStatus = {};
-		}
-		tdHost.Release();
-		fastObjectsHost.Release([this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
-		{
-			std::lock_guard<std::mutex> guard(shaderStatusMutex);
-			activeCustomShaders.clear();
-		}
-		for (const char* id : { "timeline", "calibration LUT", "calibration LUT BTB/WTW", "delay budget",
-			"look-ahead", "motion look-ahead", "motion look-ahead worker", "occlusion mask",
-			"calibration LUT stage", "calibration LUT slope", "output.encoding_repair",
-			"temporal entrance", "libplacebo errors", "picture precision",
-			"product.debander", "product.debander.extra", "product.debander.crop",
-			"product.detail_pulse", "product.detail_pulse.crop", "product.texture_restore",
-			"queue analysis floor", "re-base factor", "de-judder pair unpack",
-			"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1",
-			"shader warm-up teardown", "rate assumed", "invalid setting value",
-			"retired setting value", "bill settings replaced", "Dynamic Drive profile",
-			"vp_nls_shader", "low_latency_mode", "low_latency_slip",
-			"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
-			"output_depth_mismatch", "output_depth_query",
-			"HDR10+ metadata", "HDR10+ DTM fallback", "HDR10+ tone LUT",
-			"product.temporal_detail" })
-			ReleaseFallback(id);
-		passTimerHook.AttachCompileCounter(nullptr, nullptr);
-		shaderCompile.Disarm();
-		ClearSceneSeamDemand(vpv.sourceAnalysis, this);
-		vectorEngine.motionAheadP1BypassShown = false;
-		vectorEngine.motionAheadP1WaitSeq = 0;
-		vectorEngine.motionAheadP1WaitPasses = 0;
-		vectorEngine.motionAheadLastBypassedSeq = 0;
-		vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
-		vpPhasePlanesValid = false;
-		const VpRebaseWarmup::Controller::Outcome warm = rebaseWarmup.EnterOriginalPathway();
-		if (warm.fallbackChanged) SyncFallback(warm.fallback);
-		const VpMotionWarmup::Controller::Outcome motionWarm = motionWarmup.EnterOriginalPathway();   // fix soak-shader
-		if (motionWarm.fallbackChanged) SyncFallback(motionWarm.fallback);
-		const VpContrastRecoveryWarmup::Controller::Outcome crWarm = contrastRecoveryWarmup.EnterOriginalPathway();
-		if (crWarm.fallbackChanged) SyncFallback(crWarm.fallback);
-		Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(this);
+		// Phase 1b (SCO-S-3): unified pre-hub teardown on live VP-V -> Original (Stages 0, 1, 4).
+		VpvHostTeardown::TeardownContext preCtx;
+		preCtx.reason = VpvHostTeardown::TeardownReason::PathwaySwitchOriginal;
+		preCtx.impl = this;
+		preCtx.renderer = ownerRenderer;
+		preCtx.keepSettingsProblem = !settings.pipelineSettingsProblems.empty();
+		VpvHostTeardown::TeardownAll(preCtx);
 		ResetEntrancePlan();
-		// Clear any remaining latched VP-V fallbacks on live VP-V -> Original (keeping "pipeline settings"
-		// only if a broken/rejected vpv.cfg forced fail-closed onto Original).
-		const bool keepSettingsProblem = !settings.pipelineSettingsProblems.empty();
-		for (const FallbackStatus::Entry& entry : fallbacks.Entries())
-		{
-			if (keepSettingsProblem && entry.id == "pipeline settings")
-				continue;
-			ReleaseFallback(entry.id.c_str());
-		}
-		retiredChoiceSynced = ~uint64_t(0);
-		invalidChoiceSynced = ~uint64_t(0);
-		rateAssumedSynced = ~uint64_t(0);
 	}
 	VpFrameAnalysis::Host::SetLimitedDomain(settings.sourceCodingFixes);   // DIV-AN-01 either/or (Original: off = Bill's codes)
 	frameAnalysis.Owner(this).Configure(settings.frameAnalysisStore && !settings.pipelineOriginalPathway,
@@ -207,10 +127,17 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
 	RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, this, nullptr, nullptr, settings.resyncEvent.c_str(), nullptr,
 		settings.pipelineOriginalPathway ? 1 : 0, nullptr, static_cast<double>(settings.motionAheadFrames), &appliedSections); // VPV-HOOK
-	// LOW-3 teardown order: close EarlyUpload / capture GPU state strictly AFTER NotifyLifecycle(SettingsApplied, original=1)
+	// LOW-3 + Phase 1b teardown order: close EarlyUpload / capture GPU state, VectorEngine producer,
+	// and all 16 post-worker host GPU subsystems strictly AFTER NotifyLifecycle(SettingsApplied, original=1)
 	// so SkeletonModule and MotionAheadProducer workers have already stepped down on live VP-V -> Original.
 	if (settings.pipelineOriginalPathway)
-		CaptureReleaseGpu();
+	{
+		VpvHostTeardown::TeardownContext postCtx;
+		postCtx.reason = VpvHostTeardown::TeardownReason::PathwaySwitchOriginalPostWorker;
+		postCtx.impl = this;
+		postCtx.renderer = ownerRenderer;
+		VpvHostTeardown::TeardownAll(postCtx);
+	}
 	Vpv::MotionHost::SyncDejudderCameraSettings(dejudderPolicy.cameraBindings, this, settings.pipelineOriginalPathway);
 	Vpv::Segments::CoreSegmentCaches::Instance().RefreshTraceFlag(this, &ReadHookListTraceEnv);
 	entrance.Invalidate();

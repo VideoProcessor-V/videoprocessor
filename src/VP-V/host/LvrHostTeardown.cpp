@@ -58,6 +58,8 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
+#include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 
 // =========================================================================
 // 1. RendererState Friend-Access Teardown Helpers & Destructor
@@ -157,12 +159,40 @@ namespace VpvHostTeardown
 				ImplState* const s = ctx.impl;
 				if (!s)
 					return;
-				// Withdraw async demands & tracker state strictly before Stage 2 ExtensionHub
-				// teardown and device release (SCO-S-3).
-				// Phase 1a parity note: ClearSceneSeamDemand and HdrInference::SyncSceneDemand(false)
-				// are intentionally deferred to Phase 1b so Phase 1b's Red -> Green leak proof is isolated.
+				// Withdraw async demands, scene-seam / HDR-inference demands & tracker state strictly
+				// before Stage 2 ExtensionHub teardown and device release (SCO-S-3 / Phase 1b).
+				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
+				HdrInference::SyncSceneDemand(s, false);
 				s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
+				return;
+			}
+
+			if (ctx.reason == TeardownReason::PathwaySwitchOriginal)
+			{
+				ImplState* const s = ctx.impl;
+				if (!s)
+					return;
+				VpMotion::ReleaseVpTimeline(s->dejudderPolicy, [s](const char* what) { VpvImpl::LogVpTimeline(*s, what); });
+				s->tdHost.Release();
+				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
+				s->passTimerHook.AttachCompileCounter(nullptr, nullptr);
+				s->shaderCompile.Disarm();
+				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
+				HdrInference::SyncSceneDemand(s, false);
+				s->vectorEngine.motionAheadP1BypassShown = false;
+				s->vectorEngine.motionAheadP1WaitSeq = 0;
+				s->vectorEngine.motionAheadP1WaitPasses = 0;
+				s->vectorEngine.motionAheadLastBypassedSeq = 0;
+				s->vectorEngine.motionAheadP1DeferStreak.store(0, std::memory_order_relaxed);
+				s->vpPhasePlanesValid = false;
+				const VpRebaseWarmup::Controller::Outcome warm = s->rebaseWarmup.EnterOriginalPathway();
+				if (warm.fallbackChanged) s->SyncFallback(warm.fallback);
+				const VpMotionWarmup::Controller::Outcome motionWarm = s->motionWarmup.EnterOriginalPathway();   // fix soak-shader
+				if (motionWarm.fallbackChanged) s->SyncFallback(motionWarm.fallback);
+				const VpContrastRecoveryWarmup::Controller::Outcome crWarm = s->contrastRecoveryWarmup.EnterOriginalPathway();
+				if (crWarm.fallbackChanged) s->SyncFallback(crWarm.fallback);
+				Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(s);
 			}
 		}
 
@@ -175,6 +205,8 @@ namespace VpvHostTeardown
 				return;
 			s->vpUploadedRepr = VpvUploadedRepr{};
 			s->customHooks.Clear();
+			s->appliedTemporalDither.clear();
+			s->appliedCustomShaderParams.reset();
 			s->dynamicDrive.Release();
 			s->outputColour.ReleaseGpu();
 			s->sdrToneShape.Clear();
@@ -183,6 +215,7 @@ namespace VpvHostTeardown
 			s->dvStage.ResetHdr10PlusState();
 			s->drawHasHdr10Plus = false;
 			s->drawHdr10Plus = Hdr10PlusMetadata{};
+			s->extendedRange.Release();
 			Vpv::RendererHost::ReleaseVpNlsHook(s->vpNlsHook, s->vpNlsHookKey, s->vpNlsMissingReason);
 			s->ReleaseFallback("vp_nls_shader");
 			s->ResetLowLatencyState(true);
@@ -250,14 +283,73 @@ namespace VpvHostTeardown
 			ImplState* const s = ctx.impl;
 			if (!s)
 				return;
+			if (ctx.reason == TeardownReason::PathwaySwitchOriginalPostWorker)
+			{
+				// LOW-3 + Phase 1b teardown order: runs strictly AFTER NotifyLifecycle(SettingsApplied, original=1)
+				// has stepped down SkeletonModule and MotionAheadProducer workers while d3d11->gpu is still live.
+				s->CaptureReleaseGpu();
+				VpMotion::VectorEngine::ReleaseProducerFor(s);
+			}
 			ReleasePostWorkerHostGpu(*s);
 		}
 
 		// ---- Stage 4: Fallback & Status Registry Cleanup ----------------
-		// Reserved for Phase 1b unified live VP-V -> Original teardown
-		// (preserving "pipeline settings" on fail-closed corrupt vpv.cfg).
-		void Stage4_FallbackAndStatus(TeardownContext& /*ctx*/)
+		// Phase 1b unified live VP-V -> Original status and fallback cleanup
+		// (preserving "pipeline settings" only on fail-closed corrupt vpv.cfg).
+		void Stage4_FallbackAndStatus(TeardownContext& ctx)
 		{
+			ImplState* const s = ctx.impl;
+			if (!s)
+				return;
+			s->motionAheadFailures = FallbackCatalog::MotionAheadWorker();
+			{
+				std::lock_guard<std::mutex> guard(s->dejudderPairFailuresMutex);
+				s->dejudderPairFailures = FallbackCatalog::DejudderPairUnpackFailures();
+			}
+			{
+				std::lock_guard<std::mutex> guard(s->dejudderStatusMutex);
+				s->dejudderStatus.clear();
+			}
+			{
+				auto& ledIntent = s->vpv.led.intent;
+				std::lock_guard<std::mutex> guard(ledIntent.intentMutex);
+				ledIntent.intentBlackPublished = BlackIntentMode::Off;
+				ledIntent.blackIntentStatus = {};
+				ledIntent.intentDisplayPublished = false;
+				ledIntent.displayIntentStatus = {};
+			}
+			{
+				std::lock_guard<std::mutex> guard(s->shaderStatusMutex);
+				s->activeCustomShaders.clear();
+			}
+			for (const char* id : { "timeline", "calibration LUT", "calibration LUT BTB/WTW", "delay budget",
+				"look-ahead", "motion look-ahead", "motion look-ahead worker", "occlusion mask",
+				"calibration LUT stage", "calibration LUT slope", "output.encoding_repair",
+				"temporal entrance", "libplacebo errors", "picture precision",
+				"product.debander", "product.debander.extra", "product.debander.crop",
+				"product.detail_pulse", "product.detail_pulse.crop", "product.texture_restore",
+				"queue analysis floor", "re-base factor", "de-judder pair unpack",
+				"motion.u7_scene", "motion.pair_global_unavailable", "motion ahead P1",
+				"shader warm-up teardown", "rate assumed", "invalid setting value",
+				"retired setting value", "bill settings replaced", "Dynamic Drive profile",
+				"vp_nls_shader", "low_latency_mode", "low_latency_slip",
+				"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
+				"output_depth_mismatch", "output_depth_query",
+				"HDR10+ metadata", "HDR10+ DTM fallback", "HDR10+ tone LUT",
+				"product.temporal_detail" })
+				s->ReleaseFallback(id);
+			// Clear any remaining latched VP-V fallbacks on live VP-V -> Original (keeping "pipeline settings"
+			// only if a broken/rejected vpv.cfg forced fail-closed onto Original).
+			const bool keepSettingsProblem = ctx.keepSettingsProblem;
+			for (const FallbackStatus::Entry& entry : s->fallbacks.Entries())
+			{
+				if (keepSettingsProblem && entry.id == "pipeline settings")
+					continue;
+				s->ReleaseFallback(entry.id.c_str());
+			}
+			s->retiredChoiceSynced = ~uint64_t(0);
+			s->invalidChoiceSynced = ~uint64_t(0);
+			s->rateAssumedSynced = ~uint64_t(0);
 		}
 
 		// ---- Stage 5: Test Shader Cache Override & Host Store Cleanup ---
@@ -339,13 +431,15 @@ namespace VpvHostTeardown
 				"Stage0_StopAsyncDemands",
 				ReasonBit(TeardownReason::GpuReleased) |
 					ReasonBit(TeardownReason::BeforeStop) |
-					ReasonBit(TeardownReason::RendererDestroying),
+					ReasonBit(TeardownReason::RendererDestroying) |
+					ReasonBit(TeardownReason::PathwaySwitchOriginal),
 				&Stage0_StopAsyncDemands
 			},
 			{
 				TeardownStage::PreHubHostResources,
 				"Stage1_PreHubHostResources",
-				ReasonBit(TeardownReason::GpuReleased),
+				ReasonBit(TeardownReason::GpuReleased) |
+					ReasonBit(TeardownReason::PathwaySwitchOriginal),
 				&Stage1_PreHubHostResources
 			},
 			{
@@ -357,7 +451,8 @@ namespace VpvHostTeardown
 			{
 				TeardownStage::PostWorkerHostGpu,
 				"Stage3_PostWorkerHostGpu",
-				ReasonBit(TeardownReason::GpuReleased),
+				ReasonBit(TeardownReason::GpuReleased) |
+					ReasonBit(TeardownReason::PathwaySwitchOriginalPostWorker),
 				&Stage3_PostWorkerHostGpu
 			},
 			{

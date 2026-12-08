@@ -53,12 +53,13 @@ namespace VpvHostTeardown
 
 	enum class TeardownReason : uint8_t
 	{
-		GpuReleased = 0,           // RetireOutput / GPU device recreate / pre-base dtor release
-		BeforeStop = 1,            // Cooperative stop before worker thread joins
-		AfterRetire = 2,           // Post-RetireOutput orphan ImplState slot cleanup
-		RendererDestroying = 3,    // Derived ~Vpv::Renderer() teardown before base dtor
-		ImplDestroying = 4,        // ~ImplState() last-resort safety net
-		PathwaySwitchOriginal = 5  // Reserved for Phase 1b unified live VP-V -> Original teardown
+		GpuReleased = 0,                    // RetireOutput / GPU device recreate / pre-base dtor release
+		BeforeStop = 1,                     // Cooperative stop before worker thread joins
+		AfterRetire = 2,                    // Post-RetireOutput orphan ImplState slot cleanup
+		RendererDestroying = 3,             // Derived ~Vpv::Renderer() teardown before base dtor
+		ImplDestroying = 4,                 // ~ImplState() last-resort safety net
+		PathwaySwitchOriginal = 5,          // Phase 1b unified live VP-V -> Original pre-hub teardown (Stages 0, 1, 4)
+		PathwaySwitchOriginalPostWorker = 6 // Phase 1b post-SettingsApplied worker-stepdown GPU release (Stage 3)
 	};
 
 	constexpr uint32_t ReasonBit(TeardownReason reason) noexcept
@@ -101,6 +102,7 @@ namespace VpvHostTeardown
 		VpvHostAccess::ImplState* impl = nullptr;                // Caller-pinned ImplState* (may be null)
 		LibplaceboVideoRenderer* renderer = nullptr;             // Outer Bill renderer (when known)
 		VpvHostAccess::RendererState* rendererState = nullptr;   // Resolved RendererState* (populated internally)
+		bool keepSettingsProblem = false;                        // Stage 4: preserve "pipeline settings" on fail-closed corrupt vpv.cfg
 		// Stage 6 callback for CoreSegments.inl's S3 render-param table (kept TU-local in Phase 1a;
 		// moves into VpvHostStore.cpp when CoreSegments.inl is extracted in Phase 4/5).
 		void (*eraseS3RenderParams)(VpvHostAccess::ImplState*) noexcept = nullptr;
