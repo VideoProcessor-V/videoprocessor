@@ -3974,8 +3974,9 @@ namespace VideoProcessorTest
 			subOverflowSpike.Build(960, 540, 0.0052, true, 0.72f, 20261127603ull);
 			// Overflowing unflagged 6.5x grain jump:
 			heavyOverflowSpike.Build(960, 540, 0.026, false, 0.72f, 20261127604ull);
-			// Moderate-contrast 2x2 ball (DeltaY = +0.065): ~10.8 sigma on true 0.004 grain, < 2.4 sigma under lagged 1/2-EMA heavy grain!
-			modContrastBallLow.Build(960, 540, 0.004, false, 0.065f, 20261127605ull);
+			// Moderate-contrast 2x2 ball (DeltaY = +0.050): ~8.3 sigma on true 0.004 grain (strictly tighter detection bar),
+			// ~1.79 sigma/px (zQ = 3.57 < 4.235 Det-M1 2x2 matched-filter threshold) under lagged 1/2-EMA heavy grain!
+			modContrastBallLow.Build(960, 540, 0.004, false, 0.050f, 20261127605ull);
 
 			const ResidualInput inQuietLow = quietLow.ToInput();
 			const ResidualInput inBallLow = ballLow.ToInput();

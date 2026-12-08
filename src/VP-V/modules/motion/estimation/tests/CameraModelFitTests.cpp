@@ -749,8 +749,8 @@ namespace VideoProcessorTest
 		// The exclusive test only demotes (round-3 statement). Option (c) (layerChoiceBySize) and the round-4 split
 		// (exclusiveLayerSplit) DO change the model of a resolvable two-layer record by design, so "only demotes" is stated for the
 		// round-3 configuration (both off): exclusiveDominance on never raises ambiguity or confidence and never changes the model
-		// on any field of the set (two layers, one noisy motion, the crowd case's single pan, and a partial-overlap rotating/zooming
-		// second layer where raw searchCompetitor rejects the competitor due to ov*2 >= sup so off is confident while exclusiveDominance
+		// on any field of the set (two layers, one noisy motion, the crowd case's single pan, and a partial-overlap two-translation
+		// field where raw searchCompetitor rejects the competitor due to ov*2 >= sup so off is confident while exclusiveDominance
 		// demotes on). With the defaults field 0 is TwoLayersSharingTheInlierBandPublishTheLargerLayer's option-(c) record.
 		TEST_METHOD(ExclusiveDominanceOnlyDemotes)
 		{
@@ -805,7 +805,7 @@ namespace VideoProcessorTest
 				Require(SameParams(on.params, was.params), "field " + std::to_string(k) + ": the model is unchanged (confidence only)");
 			}
 			// Field 0 (55/45 1.5 px step two-layer) is already demoted under Mechanism 1A even with exclusiveDominance off,
-			// while Field 3 (partial-overlap zoom) is confident with exclusiveDominance off and demoted ONLY when on,
+			// while Field 3 (partial-overlap two-translation field) is confident with exclusiveDominance off and demoted ONLY when on,
 			// and single-motion controls (fields 1 and 2) stay confident on both.
 			{
 				Fitter a(round3), b(off);
@@ -4552,10 +4552,13 @@ namespace VideoProcessorTest
 				if ((r.verdictFlags & kVerdictStaticCamera) != 0)
 				{
 					++demoted;
+					Require(i < 3 || i == 6, "static-camera demotion only on boat-like or 56/44 static-ring cases, unexpected case " + std::to_string(i) + ": " + Flags(r));
 					Require(Usable(a) && r.reason == Reason::Ambiguous && r.confidence < 0.5, "a demotion only follows a usable record, case " + std::to_string(i));
 				}
 			}
-			Require(demoted > 0 && demoted <= 3, "expected 1..3 boat-like demotions, got " + std::to_string(demoted));
+			// Under Option (c) (layerChoiceBySize=true), set[6] (56/44 centred object over static ring, matching
+			// AlreadyAmbiguousRecordsAreNotJudged) is also usable off and demoted by SC(), alongside the 3 BoatLike cases (set[0..2]).
+			Require(demoted > 0 && demoted <= 4, "expected 1..4 static-ring/boat-like demotions, got " + std::to_string(demoted));
 			Require(usableCount > 0, "expected at least one usable non-demoted case, got 0");
 		}
 

@@ -471,10 +471,10 @@ namespace P6Cam16RebakeDecisionTestsNs
 				for (size_t c = 0; c < 3u; ++c)
 					m = (std::max)(m, std::fabs(a[i * 3u + c] - b[i * 3u + c]));
 			}
-			// Non-vacuity floor: certified knot volume must at least cover the 177-point BakedProbes lattice
-			// (4^3 = 64 interior cells = 125+ knots; >= BakedProbes::kCount ensures substantial in-gamut LUT coverage).
-			Assert::IsTrue(count >= Cam16LutCache::BakedProbes::kCount,
-				L"precondition: certified LUT domain must cover at least BakedProbes::kCount knots");
+			// Non-vacuity floor: certified knot volume must cover at least twice the 177-point BakedProbes lattice
+			// (2 * BakedProbes::kCount = 354 knots, strictly exceeding the prior 256-knot floor while derived from contract constants).
+			Assert::IsTrue(count >= 2u * Cam16LutCache::BakedProbes::kCount,
+				L"precondition: certified LUT domain must cover at least 2 * BakedProbes::kCount knots");
 			return m;
 		}
 
