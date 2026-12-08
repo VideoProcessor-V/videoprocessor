@@ -127,35 +127,72 @@ namespace FastObjects
 			return (dm > 0.0) ? mag : -mag;
 		}
 
-		// Inline 3x3 Sobel gradient magnitude normalized by 1/8 (exact first derivative scale for linear ramps).
-		inline double SobelGradMag(const float* img, int w, int h, int x, int y)
+		// 4-tap centered gradient magnitude at an integer sample (exact first-derivative scale for linear ramps).
+		inline double ContGradInt(const float* img, int w, int h, int x, int y)
 		{
 			const int xm = (x > 0) ? (x - 1) : 0;
 			const int xp = (x + 1 < w) ? (x + 1) : (w - 1);
 			const int ym = (y > 0) ? (y - 1) : 0;
 			const int yp = (y + 1 < h) ? (y + 1) : (h - 1);
-			const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
 			const size_t r0 = static_cast<size_t>(y) * static_cast<size_t>(w);
-			const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
-			const double a00 = img[rm + static_cast<size_t>(xm)];
-			const double a01 = img[rm + static_cast<size_t>(x)];
-			const double a02 = img[rm + static_cast<size_t>(xp)];
-			const double a10 = img[r0 + static_cast<size_t>(xm)];
-			const double a12 = img[r0 + static_cast<size_t>(xp)];
-			const double a20 = img[rp + static_cast<size_t>(xm)];
-			const double a21 = img[rp + static_cast<size_t>(x)];
-			const double a22 = img[rp + static_cast<size_t>(xp)];
-			const double gx = ((a02 - a00) + 2.0 * (a12 - a10) + (a22 - a20)) * 0.125;
-			const double gy = ((a20 - a00) + 2.0 * (a21 - a01) + (a22 - a02)) * 0.125;
+			const double gx = 0.5 * (static_cast<double>(img[r0 + static_cast<size_t>(xp)]) - static_cast<double>(img[r0 + static_cast<size_t>(xm)]));
+			const double gy = 0.5 * (static_cast<double>(img[static_cast<size_t>(yp) * static_cast<size_t>(w) + static_cast<size_t>(x)]) -
+				static_cast<double>(img[static_cast<size_t>(ym) * static_cast<size_t>(w) + static_cast<size_t>(x)]));
 			return std::sqrt(gx * gx + gy * gy);
 		}
 
-		// Evaluates fade-normalized 3x3 Sobel gradient magnitude at a warped reference coordinate (sx, sy).
-		inline double SobelGradAt(const float* img, int w, int h, double sx, double sy, bool fade, double fadeGain)
+		// C0-continuous, ridge-safe fade-normalized gradient magnitude at a warped reference coordinate (sx, sy).
+		// Blends the 4-corner central differences continuously across [x0, x1] x [y0, y1] and floors with the
+		// exact bilinear cell slope weighted by 2*min(f, 1-f) (vanishing at integer boundaries for strict C0
+		// continuity, eliminating both nearest-pixel 0.5 rounding cliffs and sub-pixel ridge-crest zeros).
+		inline double ContGradAt(const float* img, int w, int h, double sx, double sy, bool fade, double fadeGain)
 		{
-			const int ix = std::min(std::max(static_cast<int>(std::floor(sx + 0.5)), 0), w - 1);
-			const int iy = std::min(std::max(static_cast<int>(std::floor(sy + 0.5)), 0), h - 1);
-			double g = SobelGradMag(img, w, h, ix, iy);
+			if (sx < 0.0) sx = 0.0;
+			else if (sx > static_cast<double>(w - 1)) sx = static_cast<double>(w - 1);
+			if (sy < 0.0) sy = 0.0;
+			else if (sy > static_cast<double>(h - 1)) sy = static_cast<double>(h - 1);
+			const int x0 = static_cast<int>(std::floor(sx));
+			const int y0 = static_cast<int>(std::floor(sy));
+			const int x1 = (x0 + 1 < w) ? (x0 + 1) : (w - 1);
+			const int y1 = (y0 + 1 < h) ? (y0 + 1) : (h - 1);
+			const int xm = (x0 > 0) ? (x0 - 1) : 0;
+			const int xp = (x1 + 1 < w) ? (x1 + 1) : (w - 1);
+			const int ym = (y0 > 0) ? (y0 - 1) : 0;
+			const int yp = (y1 + 1 < h) ? (y1 + 1) : (h - 1);
+			const double fx = sx - static_cast<double>(x0);
+			const double fy = sy - static_cast<double>(y0);
+
+			const size_t r0 = static_cast<size_t>(y0) * static_cast<size_t>(w);
+			const size_t r1 = static_cast<size_t>(y1) * static_cast<size_t>(w);
+			const size_t rm = static_cast<size_t>(ym) * static_cast<size_t>(w);
+			const size_t rp = static_cast<size_t>(yp) * static_cast<size_t>(w);
+
+			const double a = static_cast<double>(img[r0 + static_cast<size_t>(x0)]);
+			const double b = static_cast<double>(img[r0 + static_cast<size_t>(x1)]);
+			const double c = static_cast<double>(img[r1 + static_cast<size_t>(x0)]);
+			const double d = static_cast<double>(img[r1 + static_cast<size_t>(x1)]);
+
+			const double am = static_cast<double>(img[r0 + static_cast<size_t>(xm)]);
+			const double bp = static_cast<double>(img[r0 + static_cast<size_t>(xp)]);
+			const double cm = static_cast<double>(img[r1 + static_cast<size_t>(xm)]);
+			const double dp = static_cast<double>(img[r1 + static_cast<size_t>(xp)]);
+
+			const double at = static_cast<double>(img[rm + static_cast<size_t>(x0)]);
+			const double bt = static_cast<double>(img[rm + static_cast<size_t>(x1)]);
+			const double cb = static_cast<double>(img[rp + static_cast<size_t>(x0)]);
+			const double db = static_cast<double>(img[rp + static_cast<size_t>(x1)]);
+
+			const double rx = 2.0 * std::fmin(fx, 1.0 - fx);
+			const double ry = 2.0 * std::fmin(fy, 1.0 - fy);
+			const double gx0 = std::fmax((1.0 - fx) * std::fabs(0.5 * (b - am)) + fx * std::fabs(0.5 * (bp - a)), rx * std::fabs(b - a));
+			const double gx1 = std::fmax((1.0 - fx) * std::fabs(0.5 * (d - cm)) + fx * std::fabs(0.5 * (dp - c)), rx * std::fabs(d - c));
+			const double gx = (1.0 - fy) * gx0 + fy * gx1;
+
+			const double gy0 = std::fmax((1.0 - fy) * std::fabs(0.5 * (c - at)) + fy * std::fabs(0.5 * (cb - a)), ry * std::fabs(c - a));
+			const double gy1 = std::fmax((1.0 - fy) * std::fabs(0.5 * (d - bt)) + fy * std::fabs(0.5 * (db - b)), ry * std::fabs(d - b));
+			const double gy = (1.0 - fx) * gy0 + fx * gy1;
+
+			double g = std::sqrt(gx * gx + gy * gy);
 			if (fade && std::fabs(fadeGain) > 1e-6)
 				g /= std::fabs(fadeGain);
 			return g;
@@ -1234,13 +1271,21 @@ namespace FastObjects
 				ws.bilinErrY[idx] = static_cast<float>(std::fmin(bPrevY, bNextY));
 				if (needRefGradY)
 				{
-					// Taylor bound on SamePolarityResidual(I_cur - I_prev(H_prev), I_cur - I_next(H_next)):
-					// registration error <= sigma_H * min(|grad I_prev(H_prev)|, |grad I_next(H_next)|).
-					// Static panning edges exist in both prev & next (full rejection); moving balls incur zero self-suppression.
-					const double gPrevY = SobelGradAt(in.lumaPrev, w, h, hPrevX, hPrevY, in.fadePrev, in.fadeGainPrev);
-					const double gMinY = (gPrevY > 0.0)
-						? std::fmin(gPrevY, SobelGradAt(in.lumaNext, w, h, hNextX, hNextY, in.fadeNext, in.fadeGainNext))
-						: 0.0;
+					// Exact 3-frame null-hypothesis Taylor bound on SamePolarityResidual(I_cur - I_prev(H_prev), I_cur - I_next(H_next)):
+					// under H0 (static background edge), the gradient exists in ALL 3 frames -> min(g_cur, g_prev, g_next).
+					// Moving balls on smooth bg have g_prev = g_next = 0 (zero self-suppression); balls crossing bright pitch lines
+					// have small g_cur (preventing background-line edge carving/splitting); static panning lines stay large in all 3!
+					const double gCurY = ContGradInt(in.lumaCur, w, h, hx, hy);
+					double gMinY = 0.0;
+					if (gCurY > 0.0)
+					{
+						const double gPrevY = ContGradAt(in.lumaPrev, w, h, hPrevX, hPrevY, in.fadePrev, in.fadeGainPrev);
+						if (gPrevY > 0.0)
+						{
+							const double gNextY = ContGradAt(in.lumaNext, w, h, hNextX, hNextY, in.fadeNext, in.fadeGainNext);
+							gMinY = std::fmin(gCurY, std::fmin(gPrevY, gNextY));
+						}
+					}
 					ws.refGradY[idx] = static_cast<float>(gMinY);
 				}
 				ws.bgLuma[idx] = static_cast<float>(0.5 * (prevY + nextY));
@@ -1301,16 +1346,30 @@ namespace FastObjects
 						ws.bilinErrCr[idx] = static_cast<float>(std::fmin(bPrevCr, bNextCr));
 						if (needRefGradChroma)
 						{
-							const double gPrevCb = SobelGradAt(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
-							const double gMinCb = (gPrevCb > 0.0)
-								? std::fmin(gPrevCb, SobelGradAt(in.cbNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext))
-								: 0.0;
+							const double gCurCb = ContGradInt(in.cbCur, chromaW, chromaH, chx, chy);
+							double gMinCb = 0.0;
+							if (gCurCb > 0.0)
+							{
+								const double gPrevCb = ContGradAt(in.cbPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+								if (gPrevCb > 0.0)
+								{
+									const double gNextCb = ContGradAt(in.cbNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext);
+									gMinCb = std::fmin(gCurCb, std::fmin(gPrevCb, gNextCb));
+								}
+							}
 							ws.refGradCb[idx] = static_cast<float>(gMinCb);
 
-							const double gPrevCr = SobelGradAt(in.crPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
-							const double gMinCr = (gPrevCr > 0.0)
-								? std::fmin(gPrevCr, SobelGradAt(in.crNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext))
-								: 0.0;
+							const double gCurCr = ContGradInt(in.crCur, chromaW, chromaH, chx, chy);
+							double gMinCr = 0.0;
+							if (gCurCr > 0.0)
+							{
+								const double gPrevCr = ContGradAt(in.crPrev, chromaW, chromaH, cPrevX, cPrevY, in.fadePrev, in.fadeGainPrev);
+								if (gPrevCr > 0.0)
+								{
+									const double gNextCr = ContGradAt(in.crNext, chromaW, chromaH, cNextX, cNextY, in.fadeNext, in.fadeGainNext);
+									gMinCr = std::fmin(gCurCr, std::fmin(gPrevCr, gNextCr));
+								}
+							}
 							ws.refGradCr[idx] = static_cast<float>(gMinCr);
 						}
 
@@ -1407,6 +1466,7 @@ namespace FastObjects
 				double quadSumZCb[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
 				double quadSumZCr[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
 				uint16_t quadAct[kSubQuadCount] = { 0, 0, 0, 0 };
+				uint8_t quadHasBorder[kSubQuadCount] = { 0, 0, 0, 0 };
 				uint16_t activeCnt = 0;
 				uint16_t growCnt = 0;
 
@@ -1449,6 +1509,8 @@ namespace FastObjects
 						sumSignedZ += zY;
 						++quadAct[qIdx];
 						quadSumZ[qIdx] += zY;
+						if ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0)
+							quadHasBorder[qIdx] = 1;
 						if (absZY > maxAbsZ)
 							maxAbsZ = absZY;
 
@@ -1520,19 +1582,27 @@ namespace FastObjects
 					uint8_t quadMask = 0u;
 					for (int q = 0; q < kSubQuadCount; ++q)
 					{
-						if (quadAct[q] > 0u)
+						// Exclude P8 large-object outer-border blocks from low-SNR 2x2 sub-quad triggers (preserves M9
+						// 6-sigma border limb veto) and require monopole consistency with the enclosing 4x4 cell so
+						// intra-cell bipolar zero-sum dipoles (edge ringing / mosquito noise) cannot trigger.
+						if (quadAct[q] > 0u && quadHasBorder[q] == 0u)
 						{
 							const double qInvSqrt = 1.0 / std::sqrt(static_cast<double>(quadAct[q]));
 							const double zQ = quadSumZ[q] * qInvSqrt;
 							desc.quadZ[q] = static_cast<float>(zQ);
-							double qChi2 = zQ * zQ;
-							if (hasChroma)
+							const bool lumaMonopole = (quadSumZ[q] * sumSignedZ >= 0.5 * quadSumZ[q] * quadSumZ[q]);
+							bool qTrig = (std::fabs(zQ) >= quadSeedSigma && lumaMonopole);
+							if (!qTrig && hasChroma)
 							{
 								const double zQCb = quadSumZCb[q] * qInvSqrt;
 								const double zQCr = quadSumZCr[q] * qInvSqrt;
-								qChi2 += zQCb * zQCb + zQCr * zQCr;
+								const double qChi2 = zQ * zQ + zQCb * zQCb + zQCr * zQCr;
+								const double dot3 = quadSumZ[q] * sumSignedZ + quadSumZCb[q] * sumSignedZCb + quadSumZCr[q] * sumSignedZCr;
+								const double norm2 = quadSumZ[q] * quadSumZ[q] + quadSumZCb[q] * quadSumZCb[q] + quadSumZCr[q] * quadSumZCr[q];
+								if (qChi2 >= quadSeedChi2Dof3 && dot3 >= 0.5 * norm2)
+									qTrig = true;
 							}
-							if (std::fabs(zQ) >= quadSeedSigma || (hasChroma && qChi2 >= quadSeedChi2Dof3))
+							if (qTrig)
 								quadMask |= static_cast<uint8_t>(1u << q);
 						}
 					}
@@ -1724,6 +1794,36 @@ namespace FastObjects
 					bool touchedLargeBorder = false;
 					int minHx = w, maxHx = -1, minHy = h, maxHy = -1;
 
+					auto samplePhotometricWeight = [&](size_t idx, int hx, int hy) -> double
+					{
+						// Weight foreground centroid & moments strictly by photometric signal-to-noise (excluding H0
+						// background-edge registration variance so a ball crossing a sharp pitch/court line does not
+						// suffer an artificial weighting cliff across its own interior).
+						double dVar = baseDiffVarLuma;
+						if (hasGrainGrid)
+						{
+							const double gsX = (static_cast<double>(hx) + 0.5) * scale;
+							const double gsY = (static_cast<double>(hy) + 0.5) * scale;
+							const int gbx = std::min(std::max(static_cast<int>(std::floor(gsX * invGrainBlock)), 0), in.grainGridW - 1);
+							const int gby = std::min(std::max(static_cast<int>(std::floor(gsY * invGrainBlock)), 0), in.grainGridH - 1);
+							const double gv = std::fmax(0.0, static_cast<double>(in.grainVarMap[static_cast<size_t>(gby) * static_cast<size_t>(in.grainGridW) + static_cast<size_t>(gbx)]));
+							dVar = 2.0 * gv + twoSigmaQ2;
+						}
+						const double bMul = ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0) ? kLargeObjBorderVarMul : 1.0;
+						const double rYVal = static_cast<double>(ws.signedResY[idx]);
+						double snr2 = (rYVal * rYVal) / std::fmax(dVar * bMul, 1e-24);
+						if (hasChroma)
+						{
+							const double cVarCb = hasGrainGrid ? dVar : baseDiffVarCb;
+							const double cVarCr = hasGrainGrid ? dVar : baseDiffVarCr;
+							const double rCbVal = static_cast<double>(ws.signedResCb[idx]);
+							const double rCrVal = static_cast<double>(ws.signedResCr[idx]);
+							snr2 += (rCbVal * rCbVal) / std::fmax(cVarCb * bMul, 1e-24) +
+								(rCrVal * rCrVal) / std::fmax(cVarCr * bMul, 1e-24);
+						}
+						return std::fmax(std::sqrt(snr2), 1e-6);
+					};
+
 					for (int idxInt : ws.componentIndices)
 					{
 						const size_t idx = static_cast<size_t>(idxInt);
@@ -1747,7 +1847,7 @@ namespace FastObjects
 						if (sampleSnr > peakSnr)
 							peakSnr = sampleSnr;
 
-						const double weight = std::fmax(sampleSnr, 1e-6);
+						const double weight = samplePhotometricWeight(idx, hx, hy);
 						const double spx = (static_cast<double>(hx) + 0.5) * scale;
 						const double spy = (static_cast<double>(hy) + 0.5) * scale;
 						sumW += weight;
@@ -1780,8 +1880,7 @@ namespace FastObjects
 						const size_t idx = static_cast<size_t>(idxInt);
 						const int hx = idxInt % w;
 						const int hy = idxInt / w;
-						const double absZY = std::fabs(static_cast<double>(ws.zMapY[idx]));
-						const double weight = std::fmax(hasChroma ? std::sqrt(std::fmax(static_cast<double>(ws.chi2Map[idx]), 0.0)) : absZY, 1e-6);
+						const double weight = samplePhotometricWeight(idx, hx, hy);
 						const double dx = (static_cast<double>(hx) + 0.5) * scale - centX;
 						const double dy = (static_cast<double>(hy) + 0.5) * scale - centY;
 						mxx += weight * dx * dx;
@@ -1812,10 +1911,12 @@ namespace FastObjects
 					float nvofDx = 0.0f, nvofDy = 0.0f, nvofResSpd = 0.0f;
 					const bool hasNvof = SampleSharedP7FlowAt(in, centX, centY, bbox, nvofDx, nvofDy, nvofResSpd);
 
-					// Minor-axis size gate (bounds 2*r_est only; M9 allows up to 2*maxMinorDiamSrcPx near balls
-					// when high circularity + shared P2/P7 NVOF vector support confirm a coherent near ball).
+					// Minor-axis size gate (bounds 2*r_est with exact half-working-pixel Nyquist sampling slack 0.5*scale
+					// to account for discrete pixel-box convolution + anti-aliased boundary; M9 allows up to 2*maxMinorDiamSrcPx
+					// near balls when high circularity + shared P2/P7 NVOF vector support confirm a coherent near ball).
 					bool largeNearGated = false;
-					if (2.0 * rEst > maxMinorDiamSrcPx)
+					const double minorDiamGateSrcPx = maxMinorDiamSrcPx + 0.5 * scale;
+					if (2.0 * rEst > minorDiamGateSrcPx)
 					{
 						const double largeMaxDiam = 2.0 * maxMinorDiamSrcPx;
 						const double nvofFloor = LargeBallNvofSpeedFloorPx(in);

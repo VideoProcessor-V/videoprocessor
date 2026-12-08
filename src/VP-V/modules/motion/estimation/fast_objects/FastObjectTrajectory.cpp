@@ -1969,7 +1969,7 @@ namespace FastObjects
 			ws.covXX = c2 + camVar * (jac[0] * jac[0] + jac[1] * jac[1]);
 			ws.covXY = camVar * (jac[0] * jac[2] + jac[1] * jac[3]);
 			ws.covYY = c2 + camVar * (jac[2] * jac[2] + jac[3] * jac[3]);
-			if (pt.lensCorroborated && pt.lensVarPx2 > 0.0)
+			if (pt.lensCorroborated && pt.lensVarPx2 > 0.0 && (trk.confirmed || pt.nvofSupported))
 			{
 				const double lax = jac[0] * pt.lensAxisX + jac[1] * pt.lensAxisY;
 				const double lay = jac[2] * pt.lensAxisX + jac[3] * pt.lensAxisY;
@@ -2569,6 +2569,9 @@ namespace FastObjects
 				}
 
 				// Independent corroboration gates for Det-M1 lens-regime & background-shift tolerance.
+				// Allow templateOk during association (so oscillatory clutter associates and heats the hotspot
+				// auto-mask via Stage B rejection, while balls crossing sharp court lines get background-shift
+				// flux tolerance), and gate WLS R_k lens-variance inflation strictly on confirmed/NVOF tracks.
 				const bool edgeCorroborated = trk.confirmed || templateOk || nvofOk;
 				const bool lensCorroborated = inLensRegime && (templateOk || nvofOk);
 				bool usedLensTolerance = lensCorroborated;
@@ -3248,7 +3251,7 @@ namespace FastObjects
 				double rXX = c2 + camVar * (jac[0] * jac[0] + jac[1] * jac[1]);
 				double rXY = camVar * (jac[0] * jac[2] + jac[1] * jac[3]);
 				double rYY = c2 + camVar * (jac[2] * jac[2] + jac[3] * jac[3]);
-				if (pt.lensCorroborated && pt.lensVarPx2 > 0.0)
+				if (pt.lensCorroborated && pt.lensVarPx2 > 0.0 && (trk.confirmed || pt.nvofSupported))
 				{
 					const double lax = jac[0] * pt.lensAxisX + jac[1] * pt.lensAxisY;
 					const double lay = jac[2] * pt.lensAxisX + jac[3] * pt.lensAxisY;
@@ -3348,8 +3351,31 @@ namespace FastObjects
 					++outSet.diag.clutterRejected;
 					if (cfg.enableHotspotAutoMask && (cls.rejectedStationary || cls.rejectedOscillatory || cls.rejectedIncoherent))
 					{
+						const float picW = static_cast<float>(targetObs.picture.Width());
+						const float picH = static_cast<float>(targetObs.picture.Height());
 						for (int w = 0; w < winCount; ++w)
-							AddHotspotHeat(static_cast<float>(win[w].x), static_cast<float>(win[w].y), targetObs.picture, 1.0f);
+						{
+							// Stamp every 64x36 hotspot cell physically overlapped by the clutter blob's own radius
+							// [x - r, x + r] x [y - r, y + r] so seam-straddling stationary/oscillatory clutter never
+							// escapes suppression across a hard cell boundary.
+							if (!targetObs.picture.Empty() && picW > 0.0f && picH > 0.0f)
+							{
+								const float r = static_cast<float>(std::fmax(0.0, win[w].radiusPx));
+								const float cx = static_cast<float>(win[w].x);
+								const float cy = static_cast<float>(win[w].y);
+								const int gx0 = std::min(std::max(static_cast<int>(std::floor(((cx - r) - static_cast<float>(targetObs.picture.left)) / picW * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
+								const int gx1 = std::min(std::max(static_cast<int>(std::floor(((cx + r) - static_cast<float>(targetObs.picture.left)) / picW * static_cast<float>(kHotspotGridW))), 0), kHotspotGridW - 1);
+								const int gy0 = std::min(std::max(static_cast<int>(std::floor(((cy - r) - static_cast<float>(targetObs.picture.top)) / picH * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
+								const int gy1 = std::min(std::max(static_cast<int>(std::floor(((cy + r) - static_cast<float>(targetObs.picture.top)) / picH * static_cast<float>(kHotspotGridH))), 0), kHotspotGridH - 1);
+								for (int gy = gy0; gy <= gy1; ++gy)
+									for (int gx = gx0; gx <= gx1; ++gx)
+										hotspotHeat_[gy * kHotspotGridW + gx] += 1.0f;
+							}
+							else
+							{
+								AddHotspotHeat(static_cast<float>(win[w].x), static_cast<float>(win[w].y), targetObs.picture, 1.0f);
+							}
+						}
 					}
 					// Only retire unconfirmed clutter tracks once a full window (>= 6 frames) at the leading edge fails.
 					if (!trk.confirmed && !hasLookAhead && winCount >= 6)
@@ -3394,7 +3420,14 @@ namespace FastObjects
 			// c = clamp(snrFactor * g_NIS * g_blur * g_age * h_agree, 0, 1).
 			// Combine target-frame NIS with normalized window goodness-of-fit (2-DOF equivalent) so 2-point birth
 			// frames (where targetNis == 0 before velocity exists) still reflect the multi-frame trajectory chi^2.
-			const double targetNis = (targetPtIdx >= 0) ? trk.history[targetPtIdx].nis : trk.lastNis;
+			// When a confirmed two-leg Impulse fit places the bounce discontinuity directly before the target frame
+			// (-pairSeconds <= impulseTauSec <= 0), the pre-bounce causal association NIS crossed the velocity
+			// discontinuity and is physically invalid; use the two-leg Impulse window goodness-of-fit directly.
+			const bool postImpulseJump = (cls.type == TrajectoryType::Impulse && cls.hasImpulse &&
+				cls.impulseTauSec <= 0.0 && cls.impulseTauSec >= -std::fmax(pairSeconds, 1e-6));
+			const double targetNis = postImpulseJump
+				? 0.0
+				: ((targetPtIdx >= 0) ? trk.history[targetPtIdx].nis : trk.lastNis);
 			const int fitRemDof = 2 * winCount - cls.modelDof;
 			const double windowNisDof2 = (fitRemDof >= 1) ? (2.0 * cls.chi2 / static_cast<double>(fitRemDof)) : 0.0;
 			const double effNis = std::fmax(targetNis, windowNisDof2);

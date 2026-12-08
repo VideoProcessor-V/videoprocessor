@@ -959,28 +959,14 @@ namespace Vpv
 			std::weak_ptr<LockState> lock;
 		};
 
-		std::atomic<int> g_liveSectionStateCount{ 0 };
+		std::atomic<int> g_liveShellStateCount{ 0 };
+		std::atomic<int> g_liveBodyStateCount{ 0 };
 
-		// Per-shell lifecycle token tracked by LiveSectionStateCount(): each vpv.section shell
-		// owns exactly one token so replacing vpv.section leaves the old shell's token alive
-		// until DeferredDelete destroys it and frees it deterministically on close or drain.
-		struct SectionStateToken final : QObject
-		{
-			explicit SectionStateToken(QObject* parent) : QObject(parent)
-			{
-				g_liveSectionStateCount.fetch_add(1, std::memory_order_relaxed);
-			}
-			~SectionStateToken() override
-			{
-				g_liveSectionStateCount.fetch_sub(1, std::memory_order_relaxed);
-			}
-		};
-
-		// Shared state of one VP-V page.
+		// Shared state of one VP-V page (heavy unit tabs + refreshers).
 		struct State : std::enable_shared_from_this<State>
 		{
-			State() = default;
-			~State() = default;
+			State() { g_liveBodyStateCount.fetch_add(1, std::memory_order_relaxed); }
+			~State() { g_liveBodyStateCount.fetch_sub(1, std::memory_order_relaxed); }
 			State(const State&) = delete;
 			State& operator=(const State&) = delete;
 
@@ -1000,9 +986,11 @@ namespace Vpv
 			bool vpvOn = true;                           // the pathway
 			bool reloading = false;                      // a profile (re)load: Custom boxes recompute both ways
 			bool rebuildPending = false;                 // coalesce bursts of list model signals into one rebuild
+			std::uint64_t activeShellGeneration = 0;     // monotonic shell generation; fences parked dying shells
+			bool liveToggleRefresherRegistered = false;  // ensures syncLiveToggle refresher is registered at most once
 			QPointer<RowFollowerManager> rowFollower;    // single event filter for all "Set by" field notes
 			QPointer<HiddenComboPopupCoalescer> popupCoalescer;   // single event filter for hidden VP-V combo popups
-			QPointer<QWidget> detachedHolder;            // single off-tree holder for detached staged duplicates (destroyed with tabs/root)
+			QPointer<QWidget> detachedHolder;            // single off-tree holder for detached staged duplicates
 			WidgetNameIndex upstreamIndex;               // populated during CreateSection, cleared before return
 			WidgetNameIndex rootIndex;                   // populated during CreateSection finish, cleared before return
 			std::vector<FieldNote> fieldNotes;           // the per-setting "Set by" lines
@@ -1044,6 +1032,29 @@ namespace Vpv
 				for (const auto& r : refreshers) r(self);
 				refreshing = false;
 			}
+		};
+
+		// Per-vpv.section shell owner: every PopulateSection and RebindSectionShell constructs a fresh
+		// ShellState owned by that shell's header controls (never a QObject proxy), sharing the reusable
+		// State body across RebindSectionShell while fencing parked dying shells via generation check.
+		struct ShellState
+		{
+			ShellState(std::shared_ptr<State> stateBody, std::uint64_t shellGen)
+				: body(std::move(stateBody)), generation(shellGen)
+			{
+				g_liveShellStateCount.fetch_add(1, std::memory_order_relaxed);
+			}
+			~ShellState()
+			{
+				g_liveShellStateCount.fetch_sub(1, std::memory_order_relaxed);
+			}
+			ShellState(const ShellState&) = delete;
+			ShellState& operator=(const ShellState&) = delete;
+
+			bool IsCurrent() const { return body && body->activeShellGeneration == generation; }
+
+			std::shared_ptr<State> body;
+			std::uint64_t generation = 0;
 		};
 
 		QString SlotLine(const Table& table, const char* id)
@@ -1132,9 +1143,15 @@ namespace Vpv
 		{
 			QWidget* const root = state->host.upstreamRoot;
 			if (!root) return;
-			QObject* const lifetimeOwner = state->tabs
-				? static_cast<QObject*>(state->tabs.data())
-				: (state->root ? static_cast<QObject*>(state->root) : static_cast<QObject*>(root));
+			// Standalone CreateSection callers may outlive vpv.section while holding pointers into upstreamRoot;
+			// tie detachedHolder to upstreamRoot outside VpvConfigDialog, and to tabs inside VpvConfigDialog.
+			const bool upstreamIsVpvDialog =
+				root->objectName() == QStringLiteral("vpv.configDialog");
+			QObject* const lifetimeOwner = !upstreamIsVpvDialog
+				? static_cast<QObject*>(root)
+				: (state->tabs
+					? static_cast<QObject*>(state->tabs.data())
+					: (state->root ? static_cast<QObject*>(state->root) : static_cast<QObject*>(root)));
 			QWidget* holder = state->detachedHolder.data();
 			for (QWidget* field : RowFields(root, key, &state->upstreamIndex))
 			{
@@ -4489,7 +4506,9 @@ namespace Vpv
 
 	int LiveSectionStateCount()
 	{
-		return g_liveSectionStateCount.load(std::memory_order_relaxed);
+		return (std::max)(
+			g_liveShellStateCount.load(std::memory_order_relaxed),
+			g_liveBodyStateCount.load(std::memory_order_relaxed));
 	}
 
 	std::uint64_t DeferredHiddenPopupEventCount()
@@ -4583,7 +4602,7 @@ namespace Vpv
 	namespace
 	{
 		// Holds reusable body references on vpv.units so RebindSectionShell can move vpv.units
-		// into a brand-new vpv.section shell while the old shell + its SectionStateToken are
+		// into a brand-new vpv.section shell while the old shell + its ShellState are
 		// parked pending DeferredDelete.
 		struct SectionShellHolder final : QObject
 		{
@@ -4681,9 +4700,9 @@ namespace Vpv
 		}
 
 		void BindFallbacksTimer(QWidget* root, QLabel* fallbacks, const std::function<void()>& mirror,
-			const std::shared_ptr<State>& state)
+			const std::shared_ptr<ShellState>& shell)
 		{
-			if (!root || !fallbacks) return;
+			if (!root || !fallbacks || !shell) return;
 			for (QTimer* existing : fallbacks->findChildren<QTimer*>(QString(), Qt::FindDirectChildrenOnly))
 			{
 				existing->stop();
@@ -4693,17 +4712,17 @@ namespace Vpv
 			auto* timer = new QTimer(fallbacks);
 			timer->setInterval(1000);
 			QPointer<QWidget> rootPtr(root);
-			std::weak_ptr<State> weakState(state);
-			QObject::connect(timer, &QTimer::timeout, fallbacks, [mirror, weakState, rootPtr, timer]()
+			std::weak_ptr<ShellState> weakShell(shell);
+			QObject::connect(timer, &QTimer::timeout, fallbacks, [mirror, weakShell, rootPtr, timer]()
 			{
-				const auto s = weakState.lock();
-				if (!rootPtr || !s || !IsAttachedAndVisible(rootPtr))
+				const auto sh = weakShell.lock();
+				if (!rootPtr || !sh || !sh->IsCurrent() || !IsAttachedAndVisible(rootPtr))
 				{
 					timer->stop();
 					return;
 				}
 				if (mirror) mirror();
-				s->RefreshAll();
+				sh->body->RefreshAll();
 			});
 			BindVisibilityTimer(root, timer);
 		}
@@ -4719,9 +4738,10 @@ namespace Vpv
 		};
 
 		ShellHeaderWidgets BuildShellHeader(QWidget* root, QVBoxLayout* layout,
-			const std::shared_ptr<State>& state, const Host& host,
-			HiddenComboPopupCoalescer* popupCoalescer, bool registerLiveToggleRefresher)
+			const std::shared_ptr<ShellState>& shell, const Host& host,
+			HiddenComboPopupCoalescer* popupCoalescer)
 		{
+			const std::shared_ptr<State>& state = shell->body;
 			ShellHeaderWidgets out;
 			// Pathway: VP-V (our units) or Original (upstream exactly as upstream).
 			auto* pathway = new QComboBox;
@@ -4769,9 +4789,10 @@ namespace Vpv
 				originalOpenCal->setMaximumWidth(220);
 				originalOpenCal->setToolTip(QStringLiteral("Display calibration (3D LUTs) works on both pathways; Dynamic Drive and room-light runs do nothing on Original."));
 				originalOpenCal->setVisible(false);
-				QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [state]()
+				QObject::connect(originalOpenCal, &QPushButton::clicked, originalOpenCal, [shell]()
 				{
-					if (state->host.openPage) state->host.openPage(QStringLiteral("Calibration"));
+					if (!shell->IsCurrent()) return;
+					if (shell->body->host.openPage) shell->body->host.openPage(QStringLiteral("Calibration"));
 				});
 				layout->addWidget(originalOpenCal);
 			}
@@ -4795,18 +4816,20 @@ namespace Vpv
 					? state->upstreamIndex.FindFirst<QListWidget>(host.upstreamRoot, listName)
 					: host.upstreamRoot->findChild<QListWidget*>(listName);
 			}
-			auto fillPicker = [state, profile]()
+			auto fillPicker = [shell, profile]()
 			{
+				if (!shell->IsCurrent()) return;
+				const std::shared_ptr<State>& st = shell->body;
 				QStringList sections, names;
-				if (state->upstreamList)
-					for (int i = 0; i < state->upstreamList->count(); ++i)
+				if (st->upstreamList)
+					for (int i = 0; i < st->upstreamList->count(); ++i)
 					{
-						sections << state->upstreamList->item(i)->data(Qt::UserRole).toString();
-						names << state->upstreamList->item(i)->data(Qt::UserRole + 1).toString();
+						sections << st->upstreamList->item(i)->data(Qt::UserRole).toString();
+						names << st->upstreamList->item(i)->data(Qt::UserRole + 1).toString();
 					}
 				if (sections.isEmpty())
 				{
-					sections = state->host.profileSections ? state->host.profileSections(kDefaultProfile) : QStringList();
+					sections = st->host.profileSections ? st->host.profileSections(kDefaultProfile) : QStringList();
 					if (sections.isEmpty()) sections << kDefaultProfile;
 					for (const QString& section : sections)
 						names << (section.compare(kDefaultProfile, Qt::CaseInsensitive) == 0 ? QStringLiteral("(unnamed)") :
@@ -4816,11 +4839,11 @@ namespace Vpv
 				profile->clear();
 				for (int i = 0; i < sections.size(); ++i)
 					profile->addItem(i == 0 ? QStringLiteral("%1 (default profile)").arg(names[i]) : names[i], sections[i]);
-				state->defaultProfile = sections.front();
-				if (state->upstreamList && state->upstreamList->currentItem())
-					state->profile = state->upstreamList->currentItem()->data(Qt::UserRole).toString();
-				int index = profile->findData(state->profile, Qt::UserRole, Qt::MatchFixedString);
-				if (index < 0) { index = 0; state->profile = sections.front(); }
+				st->defaultProfile = sections.front();
+				if (st->upstreamList && st->upstreamList->currentItem())
+					st->profile = st->upstreamList->currentItem()->data(Qt::UserRole).toString();
+				int index = profile->findData(st->profile, Qt::UserRole, Qt::MatchFixedString);
+				if (index < 0) { index = 0; st->profile = sections.front(); }
 				profile->setCurrentIndex(index);
 			};
 			fillPicker();
@@ -4840,9 +4863,10 @@ namespace Vpv
 					"Takes effect in VideoProcessor at once and is remembered when VP restarts. Needs a running target."));
 				liveToggle->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
 				state->liveToggle = liveToggle;
-				QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [state]()
+				QObject::connect(liveToggle, &QPushButton::clicked, liveToggle, [shell]()
 				{
-					if (state->host.useProfileLive) state->host.useProfileLive(state->profile);
+					if (!shell->IsCurrent()) return;
+					if (shell->body->host.useProfileLive) shell->body->host.useProfileLive(shell->body->profile);
 				});
 				auto syncLiveToggle = [](const std::shared_ptr<State>& st)
 				{
@@ -4852,15 +4876,18 @@ namespace Vpv
 					st->liveToggle->setText(active ? QStringLiteral("In use in VP") : QStringLiteral("Use in VP"));
 					st->liveToggle->setEnabled(available && !active);
 				};
-				if (registerLiveToggleRefresher)
+				if (!state->liveToggleRefresherRegistered)
+				{
+					state->liveToggleRefresherRegistered = true;
 					state->refreshers.push_back(syncLiveToggle);
+				}
 				if (host.watchActiveProfile)
 				{
-					std::weak_ptr<State> weakState = state;
-					host.watchActiveProfile(liveToggle, [weakState, syncLiveToggle]()
+					std::weak_ptr<ShellState> weakShell = shell;
+					host.watchActiveProfile(liveToggle, [weakShell, syncLiveToggle]()
 					{
-						if (auto st = weakState.lock())
-							syncLiveToggle(st);
+						if (auto sh = weakShell.lock(); sh && sh->IsCurrent())
+							syncLiveToggle(sh->body);
 					});
 				}
 			}
@@ -4881,40 +4908,47 @@ namespace Vpv
 				devRow->addWidget(liveToggle);
 			stripCol->addLayout(devRow);
 
-			QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), profile, [state, profile](int index)
+			QObject::connect(profile, qOverload<int>(&QComboBox::currentIndexChanged), profile, [shell, profile](int index)
 			{
-				if (index < 0) return;
-				if (state->upstreamList && index < state->upstreamList->count())
+				if (!shell->IsCurrent() || index < 0) return;
+				const std::shared_ptr<State>& st = shell->body;
+				if (st->upstreamList && index < st->upstreamList->count())
 				{
-					state->upstreamList->setCurrentRow(index);   // loads the moved rows; the list's signal refreshes below
+					st->upstreamList->setCurrentRow(index);   // loads the moved rows; the list's signal refreshes below
 					return;
 				}
-				state->profile = profile->itemData(index).toString();
-				state->RefreshAll();
+				st->profile = profile->itemData(index).toString();
+				st->RefreshAll();
 			});
 			if (QListWidget* list = state->upstreamList)
 			{
-				QObject::connect(list, &QListWidget::currentRowChanged, profile, [state, profile](int row)
+				QObject::connect(list, &QListWidget::currentRowChanged, profile, [shell, profile](int row)
 				{
-					if (row < 0 || !state->upstreamList) return;
-					state->profile = state->upstreamList->item(row)->data(Qt::UserRole).toString();
+					if (!shell->IsCurrent()) return;
+					const std::shared_ptr<State>& st = shell->body;
+					if (row < 0 || !st->upstreamList) return;
+					st->profile = st->upstreamList->item(row)->data(Qt::UserRole).toString();
 					const QSignalBlocker blocker(profile);
 					profile->setCurrentIndex((std::min)(row, profile->count() - 1));
-					state->reloading = true;
-					state->RefreshAll();
-					state->reloading = false;
+					st->reloading = true;
+					st->RefreshAll();
+					st->reloading = false;
 				});
-				auto rebuild = [profile, fillPicker, state]()
+				auto rebuild = [profile, fillPicker, shell]()
 				{
-					if (state->rebuildPending) return;
-					state->rebuildPending = true;
-					QTimer::singleShot(0, profile, [fillPicker, state]()
+					if (!shell->IsCurrent()) return;
+					const std::shared_ptr<State>& st = shell->body;
+					if (st->rebuildPending) return;
+					st->rebuildPending = true;
+					QTimer::singleShot(0, profile, [fillPicker, shell]()
 					{
-						state->rebuildPending = false;
+						if (!shell->IsCurrent()) return;
+						const std::shared_ptr<State>& st2 = shell->body;
+						st2->rebuildPending = false;
 						fillPicker();
-						state->reloading = true;
-						state->RefreshAll();
-						state->reloading = false;
+						st2->reloading = true;
+						st2->RefreshAll();
+						st2->reloading = false;
 					});
 				};
 				QAbstractItemModel* model = list->model();
@@ -4951,8 +4985,8 @@ namespace Vpv
 		auto state = std::make_shared<State>();
 		state->host = host;
 		state->upstreamIndex.Rebuild(host.upstreamRoot);
+		auto shell = std::make_shared<ShellState>(state, ++state->activeShellGeneration);
 
-		new SectionStateToken(root);
 		root->setObjectName(ObjectName(QStringLiteral("section")));
 		root->setProperty("vpvSection", true);
 		state->root = root;
@@ -4991,7 +5025,7 @@ namespace Vpv
 		// are reparented into VP-V cards so hidden popups do not storm MetaCalls during moves.
 		popupCoalescer->WatchVpvCombosUnder(host.upstreamRoot, upstreamIsVpvDialog);
 
-		ShellHeaderWidgets hdr = BuildShellHeader(root, layout, state, host, popupCoalescer, true);
+		ShellHeaderWidgets hdr = BuildShellHeader(root, layout, shell, host, popupCoalescer);
 		QComboBox* pathway = hdr.pathway;
 		QCheckBox* devToggle = hdr.devToggle;
 		QLabel* originalNote = hdr.originalNote;
@@ -5056,7 +5090,7 @@ namespace Vpv
 			const QString text = live ? live->text().trimmed() : QString();
 			fallbacks->setText(text.isEmpty() ? QStringLiteral("Fallbacks engaged: (no status from a running VP)") : text);
 		};
-		BindFallbacksTimer(root, fallbacks, mirror, state);
+		BindFallbacksTimer(root, fallbacks, mirror, shell);
 
 		// ---- Overview Card 2: Estimated GPU Budget (replaces Overall Processing Preset; OD:474, CR:CF-C5/CF-C6) ----
 		CardBox budgetCard = MakeCard(ObjectName(QStringLiteral("overview.card.budget")),
@@ -5354,8 +5388,9 @@ namespace Vpv
 			devTabIdx = tabs->addTab(devPage, QStringLiteral("Developer"));
 			tabs->setTabToolTip(devTabIdx, QStringLiteral("Developer tools: pipeline overrides, camera diagnostics, measured internals, pipeline inspector, and retirement manager."));
 			tabs->setTabVisible(devTabIdx, false);
-			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [tabs, devTabIdx](bool checked)
+			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [shell, tabs, devTabIdx](bool checked)
 			{
+				if (!shell->IsCurrent()) return;
 				if (!checked && tabs->currentIndex() == devTabIdx)
 					tabs->setCurrentIndex(0);
 				tabs->setTabVisible(devTabIdx, checked);
@@ -5539,14 +5574,14 @@ namespace Vpv
 			const QSignalBlocker blocker(pathway);
 			pathway->setCurrentIndex(PathwayIsVpv(host) ? 0 : 1);
 		}
-		QObject::connect(pathway, qOverload<int>(&QComboBox::currentIndexChanged), pathway, [state, pathway, applyPathway](int index)
+		QObject::connect(pathway, qOverload<int>(&QComboBox::currentIndexChanged), pathway, [shell, pathway, applyPathway](int index)
 		{
-			if (index < 0 || !state->host.setValue) return;
+			if (!shell->IsCurrent() || index < 0 || !shell->body->host.setValue) return;
 			const Table& t = TierTable();
 			const QString value = pathway->itemData(index).toString();
 			// Written explicitly, 'off' included: an absent [vpv] key would let a [vprenderer] value win
 			// (the renderer reads [vpv] first, then [vprenderer]; skeleton audit item 6).
-			state->host.setValue(Q(t.section), Q(t.pathwayKey), value);
+			shell->body->host.setValue(Q(t.section), Q(t.pathwayKey), value);
 			applyPathway(value != QStringLiteral("on"));
 		});
 		// Before the managed greying, so the Original pathway restores tooltips that keep the mark.
@@ -5574,7 +5609,7 @@ namespace Vpv
 		state->rootIndex.Clear();
 	}
 
-	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host)
+	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host, bool forceRefresh)
 	{
 		if (!oldRoot || !newRoot || oldRoot == newRoot) return false;
 		auto* holder = dynamic_cast<SectionShellHolder*>(
@@ -5584,7 +5619,12 @@ namespace Vpv
 		std::shared_ptr<State> state = holder->state;
 		QTabWidget* tabs = holder->tabs.data();
 
-		// Disconnect the old shell's 2 header combos (pathway, profile) before parking oldRoot.
+		// Fence the outgoing shell immediately and clear any coalesced rebuild flag so parked
+		// dying timers/slots can never mutate live State or wedge future picker rebuilds.
+		state->rebuildPending = false;
+		const std::uint64_t nextGen = ++state->activeShellGeneration;
+
+		// Disconnect/silence the old shell's header controls before parking oldRoot.
 		if (auto* oldProfile = oldRoot->findChild<QComboBox*>(ObjectName(QStringLiteral("profile")), Qt::FindDirectChildrenOnly))
 		{
 			oldProfile->blockSignals(true);
@@ -5603,11 +5643,17 @@ namespace Vpv
 			if (state->popupCoalescer)
 				state->popupCoalescer->UnwatchSubtree(oldPathway);
 		}
+		if (auto* oldLiveToggle = oldRoot->findChild<QPushButton*>(ObjectName(QStringLiteral("profile.live_toggle")), Qt::FindDirectChildrenOnly))
+			oldLiveToggle->blockSignals(true);
+		if (auto* oldOpenCal = oldRoot->findChild<QPushButton*>(ObjectName(QStringLiteral("original.open_calibration")), Qt::FindDirectChildrenOnly))
+			oldOpenCal->blockSignals(true);
+		if (auto* oldDevToggle = oldRoot->findChild<QCheckBox*>(ObjectName(QStringLiteral("developer.toggle")), Qt::FindDirectChildrenOnly))
+			oldDevToggle->blockSignals(true);
 		if (QLayout* oldLayout = oldRoot->layout())
 			oldLayout->removeWidget(tabs);
 
 		EnsureSectionStyleSheet();
-		new SectionStateToken(newRoot);
+		auto shell = std::make_shared<ShellState>(state, nextGen);
 		newRoot->setObjectName(ObjectName(QStringLiteral("section")));
 		newRoot->setProperty("vpvSection", true);
 		newRoot->setProperty("vpvMissing", oldRoot->property("vpvMissing"));
@@ -5645,27 +5691,36 @@ namespace Vpv
 		layout->setContentsMargins(0, 0, 0, 0);
 
 		const QString prevProfile = state->profile;
-		ShellHeaderWidgets hdr = BuildShellHeader(newRoot, layout, state, host, popupCoalescer, false);
+		const QString prevDefaultProfile = state->defaultProfile;
+		ShellHeaderWidgets hdr = BuildShellHeader(newRoot, layout, shell, host, popupCoalescer);
 		QComboBox* pathway = hdr.pathway;
 		QCheckBox* devToggle = hdr.devToggle;
 		QLabel* originalNote = hdr.originalNote;
 		QPushButton* originalOpenCal = hdr.originalOpenCal;
 
+		tabs->setAttribute(Qt::WA_WState_ExplicitShowHide, false);
 		layout->addWidget(tabs);
+		// Reparenting tabs via addWidget/setParent can mark WA_WState_Hidden when newRoot is hidden;
+		// ensure tabs is visible-to-parent and ExplicitShowHide is clear so a later
+		// visible-rebind -> hide -> hidden-rebind -> show sequence always reveals vpv.units cleanly.
+		if (tabs->isHidden())
+			tabs->setVisible(true);
+		tabs->setAttribute(Qt::WA_WState_ExplicitShowHide, false);
 		if (holder->devTabIdx >= 0 && holder->devTabIdx < tabs->count())
 		{
 			if (tabs->currentIndex() == holder->devTabIdx)
 				tabs->setCurrentIndex(0);
 			tabs->setTabVisible(holder->devTabIdx, false);
 			const int devIdx = holder->devTabIdx;
-			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [tabs, devIdx](bool checked)
+			QObject::connect(devToggle, &QCheckBox::toggled, devToggle, [shell, tabs, devIdx](bool checked)
 			{
+				if (!shell->IsCurrent()) return;
 				if (!checked && tabs->currentIndex() == devIdx)
 					tabs->setCurrentIndex(0);
 				tabs->setTabVisible(devIdx, checked);
 			});
 		}
-		BindFallbacksTimer(newRoot, holder->fallbacks.data(), holder->mirror, state);
+		BindFallbacksTimer(newRoot, holder->fallbacks.data(), holder->mirror, shell);
 
 		auto applyPathway = MakeApplyPathwayFn(state, holder->content,
 			QPointer<QWidget>(originalNote), QPointer<QWidget>(originalOpenCal),
@@ -5675,12 +5730,12 @@ namespace Vpv
 			const QSignalBlocker blocker(pathway);
 			pathway->setCurrentIndex(wantVpv ? 0 : 1);
 		}
-		QObject::connect(pathway, qOverload<int>(&QComboBox::currentIndexChanged), pathway, [state, pathway, applyPathway](int index)
+		QObject::connect(pathway, qOverload<int>(&QComboBox::currentIndexChanged), pathway, [shell, pathway, applyPathway](int index)
 		{
-			if (index < 0 || !state->host.setValue) return;
+			if (!shell->IsCurrent() || index < 0 || !shell->body->host.setValue) return;
 			const Table& t = TierTable();
 			const QString value = pathway->itemData(index).toString();
-			state->host.setValue(Q(t.section), Q(t.pathwayKey), value);
+			shell->body->host.setValue(Q(t.section), Q(t.pathwayKey), value);
 			applyPathway(value != QStringLiteral("on"));
 		});
 
@@ -5688,7 +5743,10 @@ namespace Vpv
 		{
 			if (originalNote) originalNote->setVisible(!wantVpv);
 			if (originalOpenCal) originalOpenCal->setVisible(!wantVpv);
-			if (prevProfile.compare(state->profile, Qt::CaseInsensitive) != 0)
+			const bool profileChanged =
+				prevProfile.compare(state->profile, Qt::CaseInsensitive) != 0 ||
+				prevDefaultProfile.compare(state->defaultProfile, Qt::CaseInsensitive) != 0;
+			if (forceRefresh || profileChanged)
 			{
 				state->reloading = true;
 				state->RefreshAll();

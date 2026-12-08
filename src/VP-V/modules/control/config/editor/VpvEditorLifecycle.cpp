@@ -544,6 +544,61 @@ private:
         bool loading = false;
     };
 
+    struct StructuralKey
+    {
+        std::uint64_t docRevision = 0;
+        std::uint64_t vpvDocRevision = 0;
+        std::uint64_t vpvDocContentHash = 0;
+        bool loaded = false;
+        bool noTarget = false;
+        bool configurationLoaded = false;
+        bool isRemote = false;
+        unsigned short remotePort = 0;
+        QString configPath;
+        QString remoteHost;
+        QStringList shaderSections;
+
+        bool operator==(const StructuralKey& o) const
+        {
+            return docRevision == o.docRevision &&
+                vpvDocRevision == o.vpvDocRevision &&
+                vpvDocContentHash == o.vpvDocContentHash &&
+                loaded == o.loaded &&
+                noTarget == o.noTarget &&
+                configurationLoaded == o.configurationLoaded &&
+                isRemote == o.isRemote &&
+                remotePort == o.remotePort &&
+                configPath == o.configPath &&
+                remoteHost == o.remoteHost &&
+                shaderSections == o.shaderSections;
+        }
+    };
+
+    struct ProfileRulesKey
+    {
+        QStringList rendererSections;
+        QStringList rendererWhenRules;
+        QStringList queueSections;
+        QStringList queueWhenRules;
+        QStringList scalingSections;
+        QStringList viewportSections;
+        QStringList motionSections;
+
+        bool operator==(const ProfileRulesKey& o) const
+        {
+            return rendererSections == o.rendererSections &&
+                rendererWhenRules == o.rendererWhenRules &&
+                queueSections == o.queueSections &&
+                queueWhenRules == o.queueWhenRules &&
+                scalingSections == o.scalingSections &&
+                viewportSections == o.viewportSections &&
+                motionSections == o.motionSections;
+        }
+    };
+
+    StructuralKey captureStructuralKey() const;
+    ProfileRulesKey captureProfileRulesKey() const;
+
     bool isRemoteTarget() const { return hostBridge_.isRemote && hostBridge_.isRemote(); }
     QString readHostBillFallback(const QString& section, const QString& key) const;
     QString readEffectiveRuleValue(const QString& section) const;
@@ -598,9 +653,12 @@ private:
     QPushButton* applyBtn_ = nullptr;
     QPushButton* okBtn_ = nullptr;
     QPointer<QListWidget> stagedRendererList_;
-    std::vector<std::function<void()>> rebindHostListHooks_;
+    std::vector<std::function<void(bool)>> rebindHostListHooks_;
     std::uint64_t docRevision_ = 0;
-    std::uint64_t builtDocRevision_ = 0;
+    std::uint64_t vpvDocRevision_ = 0;
+    StructuralKey builtStructuralKey_;
+    ProfileRulesKey builtProfileRulesKey_;
+    bool builtStructuralKeyValid_ = false;
     int cachedUnitFieldWidth_ = 0;
     QFont cachedUnitFieldFont_;
 };
@@ -910,6 +968,7 @@ void VpvConfigDialog::writeSidecarKnown(const QString& section, const QString& k
     {
         vpvDoc_->RemoveSection("vprenderer");
     }
+    ++vpvDocRevision_;
 }
 
 void VpvConfigDialog::removeSidecarKnown(const QString& section, const QString& key)
@@ -925,6 +984,7 @@ void VpvConfigDialog::removeSidecarKnown(const QString& section, const QString& 
     {
         vpvDoc_->RemoveSection("vprenderer");
     }
+    ++vpvDocRevision_;
 }
 
 QString VpvConfigDialog::readHostBillFallback(const QString& section, const QString& key) const
@@ -1024,8 +1084,81 @@ void VpvConfigDialog::updateDirtyUi()
 void VpvConfigDialog::markDirty(QObject*)
 {
     if (!loaded_ || !vpvDoc_ || migrating_) return;
+    ++vpvDocRevision_;
     dirty_ = !vpvDoc_->existedAtLoad || captureLifecycleSnapshot(*vpvDoc_) != savedSnapshot_;
     updateDirtyUi();
+}
+
+VpvConfigDialog::StructuralKey VpvConfigDialog::captureStructuralKey() const
+{
+    StructuralKey key;
+    key.docRevision = docRevision_;
+    key.vpvDocRevision = vpvDocRevision_;
+    key.loaded = loaded_;
+    key.noTarget = hostBridge_.noTarget && hostBridge_.noTarget();
+    key.configurationLoaded = !hostBridge_.configurationLoaded || hostBridge_.configurationLoaded();
+    key.isRemote = isRemoteTarget();
+    key.configPath = hostBridge_.configPath ? hostBridge_.configPath() : QString();
+    if (hostBridge_.remoteTarget)
+    {
+        const ConfigPageHost::EditorKit::RemoteTarget rt = hostBridge_.remoteTarget();
+        key.remoteHost = rt.host;
+        key.remotePort = rt.port;
+    }
+    if (vpvDoc_)
+    {
+        std::uint64_t h = 14695981039346656037ull;
+        auto mixByte = [&h](unsigned char b)
+        {
+            h ^= static_cast<std::uint64_t>(b);
+            h *= 1099511628211ull;
+        };
+        mixByte(vpvDoc_->existedAtLoad ? 1u : 0u);
+        for (wchar_t wc : vpvDoc_->path)
+        {
+            mixByte(static_cast<unsigned char>(wc & 0xFFu));
+            mixByte(static_cast<unsigned char>((wc >> 8) & 0xFFu));
+        }
+        mixByte(0u);
+        for (const std::string& line : vpvDoc_->lines)
+        {
+            for (char ch : line)
+                mixByte(static_cast<unsigned char>(ch));
+            mixByte(0x0Au);
+        }
+        key.vpvDocContentHash = h;
+    }
+    std::set<std::string> seenShaders;
+    auto collectShaders = [&](const ConfigEditorCore::ConfigDocument* doc)
+    {
+        if (!doc) return;
+        for (const std::string& name : doc->SectionNamesWithPrefix("shader.standard"))
+        {
+            const std::string norm = ConfigFile::NormalizeName(name);
+            if (seenShaders.insert(norm).second)
+                key.shaderSections << QString::fromStdString(name);
+        }
+    };
+    collectShaders(hostBridge_.document ? hostBridge_.document() : nullptr);
+    collectShaders(vpvDoc_.get());
+    return key;
+}
+
+VpvConfigDialog::ProfileRulesKey VpvConfigDialog::captureProfileRulesKey() const
+{
+    ProfileRulesKey key;
+    key.rendererSections = mergedProfileSections(QStringLiteral("vprenderer"));
+    key.rendererWhenRules.reserve(key.rendererSections.size());
+    for (const QString& sec : key.rendererSections)
+        key.rendererWhenRules << readEffectiveRuleValue(sec);
+    key.queueSections = mergedProfileSections(QStringLiteral("queue"));
+    key.queueWhenRules.reserve(key.queueSections.size());
+    for (const QString& sec : key.queueSections)
+        key.queueWhenRules << readEffectiveRuleValue(sec);
+    key.scalingSections = mergedProfileSections(QStringLiteral("vprenderer.scaling"));
+    key.viewportSections = mergedProfileSections(QStringLiteral("vprenderer.viewport"));
+    key.motionSections = mergedProfileSections(QStringLiteral("vprenderer.motion"));
+    return key;
 }
 
 void VpvConfigDialog::setStatus(const QString& text, bool error)
@@ -1191,6 +1324,7 @@ void VpvConfigDialog::bindDialogFormApi()
 void VpvConfigDialog::loadSidecarDocument()
 {
     ++docRevision_;
+    ++vpvDocRevision_;
     loaded_ = false;
     dirty_ = false;
     savedSnapshot_.clear();
@@ -1378,11 +1512,13 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
             }
             if (matchedPrev && list->count() > 0)
                 list->setCurrentRow(targetRow);
+            else if (list->count() == 0)
+                list->setCurrentRow(-1);
         }
         if (list->count() > 0 && list->currentRow() != targetRow)
             list->setCurrentRow(targetRow);
     };
-    auto attachToHostList = [self, list, billListPtr, sectionPrefix, syncList]()
+    auto attachToHostList = [self, list, billListPtr, sectionPrefix, syncList](bool forceSync)
     {
         if (!self || !list) return;
         QWidget* hostSearchRoot = (self->hostBridge_.pagesRoot && self->hostBridge_.pagesRoot())
@@ -1418,10 +1554,10 @@ QListWidget* VpvConfigDialog::createMirroredProfileList(QWidget* parent, const Q
                 });
             }
         }
-        if (hostChanged || list->count() == 0)
+        if (hostChanged || forceSync || list->count() == 0)
             syncList();
     };
-    attachToHostList();
+    attachToHostList(false);
     rebindHostListHooks_.push_back(attachToHostList);
     return list;
 }
@@ -2554,10 +2690,12 @@ void VpvConfigDialog::rebuildPages()
         }
     } pagesUpdatesGuard(pages_);
 
-    // Fast shell rebind path: when vpvDoc_ has not been reloaded (docRevision_ unchanged) and the
-    // dialog's static pages (Dynamic Drive, Calibration, stagingRoot_, vpv.units) are already built,
-    // replace vpv.section with a brand-new shell + SectionStateToken + HiddenComboPopupCoalescer
-    // and park the old shell in graveyard pending DeferredDelete, avoiding recreating ~2,000 widgets.
+    // Fast shell rebind path: when structural state (target/remote, docRevision_, vpvDoc_ mutations,
+    // [shader.standard.*] sections) is unchanged and static pages (Dynamic Drive, Calibration,
+    // stagingRoot_, vpv.units) are already built, replace vpv.section with a brand-new shell +
+    // ShellState and park the old shell in graveyard pending DeferredDelete, avoiding recreating ~2,000 widgets.
+    const StructuralKey curStructural = captureStructuralKey();
+    const ProfileRulesKey curProfiles = captureProfileRulesKey();
     const int existingVpvIdx = pageDir_.index(QStringLiteral("VP-V"));
     QWidget* existingVpvPage = (existingVpvIdx >= 0 && existingVpvIdx < pages_->count())
         ? pages_->widget(existingVpvIdx) : nullptr;
@@ -2566,11 +2704,79 @@ void VpvConfigDialog::rebuildPages()
     if (hasVpvConfigProviders() &&
         stagingRoot_ != nullptr &&
         stagedRendererList_ != nullptr &&
-        builtDocRevision_ == docRevision_ &&
+        builtStructuralKeyValid_ &&
+        builtStructuralKey_ == curStructural &&
         existingSection != nullptr)
     {
-        for (const auto& hook : rebindHostListHooks_)
-            if (hook) hook();
+        const bool profilesOrRulesChanged = !(builtProfileRulesKey_ == curProfiles);
+        const QString prevStagedSection = stagedRendererList_->currentItem()
+            ? stagedRendererList_->currentItem()->data(Qt::UserRole).toString()
+            : QString();
+
+        // Disconnect outgoing shell header controls from both stagedRendererList_ and Bill's host list
+        // BEFORE rebinding host lists so dying header slots never fire or wedge rebuildPending.
+        if (auto* oldProfile = existingSection->findChild<QComboBox*>(
+                Vpv::ObjectName(QStringLiteral("profile")), Qt::FindDirectChildrenOnly))
+        {
+            oldProfile->blockSignals(true);
+            stagedRendererList_->disconnect(oldProfile);
+            if (QAbstractItemModel* stagedModel = stagedRendererList_->model())
+                stagedModel->disconnect(oldProfile);
+        }
+        if (auto* oldLiveToggle = existingSection->findChild<QPushButton*>(
+                Vpv::ObjectName(QStringLiteral("profile.live_toggle")), Qt::FindDirectChildrenOnly))
+        {
+            oldLiveToggle->blockSignals(true);
+            if (hostWin_)
+            {
+                if (QListWidget* hostList = VpvConfigEditorAccess::FindHostProfileList(
+                        *hostWin_, QStringLiteral("vprenderer")))
+                {
+                    hostList->disconnect(oldLiveToggle);
+                    if (QAbstractItemModel* hostModel = hostList->model())
+                        hostModel->disconnect(oldLiveToggle);
+                }
+            }
+        }
+
+        // Block BOTH stagedRendererList_ and its model while rebinding host lists so model resets/inserts
+        // never trigger stale callbacks during shell handoff.
+        {
+            const QSignalBlocker listBlocker(stagedRendererList_.data());
+            const QSignalBlocker modelBlocker(stagedRendererList_->model());
+            for (const auto& hook : rebindHostListHooks_)
+                if (hook) hook(profilesOrRulesChanged);
+        }
+
+        const QString curStagedSection = stagedRendererList_->currentItem()
+            ? stagedRendererList_->currentItem()->data(Qt::UserRole).toString()
+            : QString();
+        const bool stagedSectionChanged =
+            curStagedSection.compare(prevStagedSection, Qt::CaseInsensitive) != 0;
+        const bool needsProfileRefresh = profilesOrRulesChanged || stagedSectionChanged;
+        if (needsProfileRefresh)
+        {
+            if (profilesOrRulesChanged)
+            {
+                for (QListWidget* stagedList : stagingRoot_->findChildren<QListWidget*>())
+                {
+                    if (!stagedList || stagedList->count() <= 0) continue;
+                    QListWidgetItem* item = stagedList->currentItem()
+                        ? stagedList->currentItem()
+                        : stagedList->item(0);
+                    if (item)
+                        emit stagedList->currentItemChanged(item, item);
+                }
+            }
+            else if (stagedRendererList_->count() > 0)
+            {
+                QListWidgetItem* item = stagedRendererList_->currentItem()
+                    ? stagedRendererList_->currentItem()
+                    : stagedRendererList_->item(0);
+                if (item)
+                    emit stagedRendererList_->currentItemChanged(item, item);
+            }
+        }
 
         QWidget* sectionHost = existingSection->parentWidget();
         auto* sectionHostLayout = sectionHost ? qobject_cast<QVBoxLayout*>(sectionHost->layout()) : nullptr;
@@ -2583,7 +2789,7 @@ void VpvConfigDialog::rebuildPages()
             sectionHostLayout->insertWidget(sectionPos, newVpvRoot);
 
             Vpv::Host vpvHost = buildVpvHost();
-            if (Vpv::RebindSectionShell(existingSection, newVpvRoot, vpvHost))
+            if (Vpv::RebindSectionShell(existingSection, newVpvRoot, vpvHost, needsProfileRefresh))
             {
                 existingSection->setUpdatesEnabled(false);
                 existingSection->hide();
@@ -2592,6 +2798,7 @@ void VpvConfigDialog::rebuildPages()
                 existingSection->setParent(graveyard);
                 graveyard->deleteLater();
 
+                builtProfileRulesKey_ = curProfiles;
                 selectPageIndex(existingVpvIdx);
                 updateDirtyUi();
                 return;
@@ -2736,7 +2943,9 @@ void VpvConfigDialog::rebuildPages()
     if (vpvIdx >= 0) selectPageIndex(vpvIdx);
     else if (pages_->count() > 0) selectPageIndex(0);
 
-    builtDocRevision_ = docRevision_;
+    builtStructuralKey_ = captureStructuralKey();
+    builtProfileRulesKey_ = captureProfileRulesKey();
+    builtStructuralKeyValid_ = true;
     updateDirtyUi();
 }
 

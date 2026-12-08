@@ -224,15 +224,25 @@ namespace CameraModel
 		}
 
 		// Inlier-band MAGSAC weights: sigma2 = Threshold2 / kMagCutoffSq so the support cutoff is exact 1 * Threshold2.
+		// On quantized Translation fields (quantumPx > 0), keep the hard cutoff strictly at 1 * Threshold2At(absThr, ...)
+		// while flooring the Gaussian kernel variance at 2 * quantumPx^2 (the squared 2D lattice cell diagonal) so IRLS
+		// averages all enclosing lattice vertices without mode-seeking collapse onto a single grid point.
 		void BuildWeightedInBandAt(const Field& f, double absThr, const std::vector<Sample>& samples, const Params& p, std::vector<Sample>& out)
 		{
 			out.clear();
 			const bool aff = AffineRow(p);
+			const double qSigma2 = (f.quantumPx > 0.0 && p.type == ModelType::Translation)
+				? (2.0 * f.quantumPx * f.quantumPx)
+				: 0.0;
 			for (size_t i = 0; i < samples.size(); ++i)
 			{
 				double r2, pm2;
 				ResidualSq(p, aff, samples[i], &r2, &pm2);
-				const double w = samples[i].w * MagW2(r2, Threshold2At(absThr, f.rel, pm2) / kMagCutoffSq);
+				const double t2 = Threshold2At(absThr, f.rel, pm2);
+				if (!(r2 < t2))
+					continue;
+				const double sig2 = (std::max)(t2 / kMagCutoffSq, qSigma2);
+				const double w = samples[i].w * MagW2(r2, sig2);
 				if (w > 0.0)
 				{
 					Sample q = samples[i];
@@ -333,12 +343,11 @@ namespace CameraModel
 
 		bool RefineInBand(const Field& f, const std::vector<Sample>& samples, Params& p, int iterations, std::vector<Sample>* scratchBuf = nullptr)
 		{
-			// On quantized fields (quantumPx > 0), BuildWeightedInBandAt divides bandThr^2 by kMagCutoffSq (= 9),
-			// so floor bandThr at sqrt(kMagCutoffSq * 2) * quantumPx = 3 * sqrt(2) * quantumPx: this sets the
-			// in-band Gaussian 1-sigma to the exact 2D lattice cell diagonal sqrt(2) * quantumPx so IRLS spans
-			// adjacent quantized vertices without collapsing onto one grid point.
-			const double bandThr = (f.quantumPx > 0.0)
-				? (std::max)(f.absThr, std::sqrt(kMagCutoffSq * 2.0) * f.quantumPx)
+			// On quantized Translation fields (quantumPx > 0), floor bandThr at the exact 2D lattice cell diagonal
+			// sqrt(2) * quantumPx (matching Voronoi EM's layerBand) so all enclosing lattice vertices stay in-band
+			// without widening Similarity/Affine/Homography bands across separate motion layers.
+			const double bandThr = (f.quantumPx > 0.0 && p.type == ModelType::Translation)
+				? (std::max)(f.absThr, kSqrt2 * f.quantumPx)
 				: f.absThr;
 			return RefineInBandAt(f, bandThr, f.prec, samples, p, iterations, scratchBuf);
 		}
@@ -445,10 +454,11 @@ namespace CameraModel
 		BendRejectKind IsStepBendUpgradeAt(const Field& f, double absThr, double prec, const Config& c,
 			const std::vector<Sample>& samples, const Params& pHigh, const Params& pLow, int irls)
 		{
-			if (pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
+			if (pHigh.type != ModelType::Similarity && pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
 				return BendRejectKind::None;
 			if (samples.size() < 4u || !(prec > 0.0) || !(absThr > 0.0))
 				return BendRejectKind::None;
+			const bool isSim = (pHigh.type == ModelType::Similarity);
 
 			const bool hiAff = AffineRow(pHigh);
 			const bool haveLow = (pLow.type != ModelType::None);
@@ -652,25 +662,38 @@ namespace CameraModel
 						continue;
 					const double uc = 0.5 * (proj[cut - 1u].proj + proj[cut].proj);
 
-					// 3A-1 + 3.2-B1 (5-DOF 2-Translation): exact 2-sample statistical step floor with 1-cut-DOF drop.
+					// 3A-1 + 3.2-B1 (5-DOF 2-Translation):
+					// For Similarity (4 DOF vs 5 DOF = 1 extra DOF), require step > absThr and both halves strictly beating
+					// pHigh on union inliers (blocking two-layer step bends while preserving genuine Similarity + movers).
+					// For Affine/Homography, use the exact 2-sample statistical step floor with 1-cut-DOF drop.
 					{
 						Params loT, hiT;
 						double cLo = 0.0, cHi = 0.0;
 						if (fitHalfModel(ModelType::Translation, 0, cut, loT, cLo)
 							&& fitHalfModel(ModelType::Translation, cut, Mp, hiT, cHi))
 						{
-							const double stepThr = std::max(0.5 * prec,
-								absThr * std::sqrt(2.0 / static_cast<double>(cut) + 2.0 / static_cast<double>(Mp - cut)));
+							const double stepThr = isSim
+								? absThr
+								: std::max(0.5 * prec,
+									absThr * std::sqrt(2.0 / static_cast<double>(cut) + 2.0 / static_cast<double>(Mp - cut)));
 							if (MaxCornerDifference(loT, hiT, f.pic) * f.diag > stepThr
 								&& (axisPlaneCost - (cLo + cHi)) / axisDenom > reqDrop2T)
-								return BendRejectKind::Step;
+							{
+								if (!isSim)
+									return BendRejectKind::Step;
+								double pLo = 0.0, pHi = 0.0;
+								for (size_t i = 0; i < cut; ++i) pLo += sortedPlaneCost[i];
+								for (size_t i = cut; i < Mp; ++i) pHi += sortedPlaneCost[i];
+								if (cLo < pLo && cHi < pHi)
+									return BendRejectKind::Step;
+							}
 						}
 					}
 
 					// 3A-2 + 3.2-A2 (10-DOF 2-Similarity: 4+4+2 cut DOF): require real displacement jump > absThr
 					// across the cut seam u = uc (not just far-corner tangent extrapolation!), both halves strictly
 					// beat pHigh, and exact (10 - ParamCount) drop.
-					if (cut >= 3u && Mp - cut >= 3u && haveV && IsFiniteBits(uc))
+					if (!isSim && cut >= 3u && Mp - cut >= 3u && haveV && IsFiniteBits(uc))
 					{
 						Params loS, hiS;
 						double cLo = 0.0, cHi = 0.0;
@@ -704,7 +727,7 @@ namespace CameraModel
 
 					// 3A-3 (3-DOF 1-Hinge piecewise-linear ramp): exact weighted 3x3 OLS on inlier residuals.
 					// Recorded and returned after step checks across all axes/quartiles so pure steps classify as Step.
-					if (!anyHinge && span > 0.0 && IsFiniteBits(span))
+					if (!isSim && !anyHinge && span > 0.0 && IsFiniteBits(span))
 					{
 						if (uc > uMin && uc < uMax)
 						{
@@ -760,7 +783,7 @@ namespace CameraModel
 			// (run after 3A-1/3A-2/3A-3 so smooth hinges still record Hinge):
 			// Allows true perspective upgrades expanding onto large newly-explained wings (coreLoss << margin * wingGain),
 			// while still rejecting shear bridges where coreLoss dominates (coreLoss > margin * wingGain).
-			if (haveLow && ParamCount(pHigh.type) > ParamCount(pLow.type)
+			if (!isSim && haveLow && ParamCount(pHigh.type) > ParamCount(pLow.type)
 				&& nLowCore >= MinimalCount(pHigh.type) + 1)
 			{
 				const double extraDof = static_cast<double>(ParamCount(pHigh.type) - ParamCount(pLow.type));
@@ -1264,9 +1287,9 @@ namespace CameraModel
 							haveP = true;
 					}
 				}
-				// When `w` was a higher-DOF bent compromise spanning two motion layers, FitWeighted(Translation, wbuf)
-				// lands in empty midpoint no-man's-land with 0 in-band inliers. Also evaluate the best single-layer
-				// RANSAC Translation hypothesis so Translation locks cleanly onto a real layer before the step-bend check.
+				// When `w` was a higher-DOF bent compromise spanning two disjoint motion layers, FitWeighted(Translation, wbuf)
+				// lands in empty midpoint no-man's-land with < 1/2 of a single-layer RANSAC Translation's support. Rescue with
+				// `bestTransSeed` ONLY in that midpoint-collapse regime so valid in-band translations are never overwritten.
 				if (ty == ModelType::Translation && bestTransSeed != nullptr && !IsDegenerate(*bestTransSeed, f.pic))
 				{
 					Params pSeed = *bestTransSeed;
@@ -1274,7 +1297,7 @@ namespace CameraModel
 					RefineInBand(f, f.s, pSeed, irls, refineScratch);
 					if (!IsDegenerate(pSeed, f.pic))
 					{
-						if (!haveP || Better(ScoreOn(f, pSeed, nullptr, 0), ScoreOn(f, p, nullptr, 0)))
+						if (!haveP || ScoreOn(f, p, nullptr, 0).inliers * 2 < ScoreOn(f, pSeed, nullptr, 0).inliers)
 						{
 							p = pSeed;
 							haveP = true;
@@ -1300,8 +1323,8 @@ namespace CameraModel
 				const double drop = (chosenCost - cost) / std::max(chosenCost, tiny);
 				if (drop > c.complexityPenaltyPerParam * extra)
 				{
-					// Mechanism 3A + 3.2-B3: verify Affine/Homography upgrades anchored to the rigid baseline (Translation/Similarity).
-					if (ty == ModelType::Affine || ty == ModelType::Homography)
+					// Mechanism 3A + 3.2-B3: verify Similarity/Affine/Homography upgrades anchored to the rigid baseline.
+					if (ty >= ModelType::Similarity)
 					{
 						const BendRejectKind rej = IsStepBendUpgrade(f, c, f.s, p, haveRigid ? chosenRigid : chosen, irls);
 						if (rej != BendRejectKind::None)
@@ -1356,13 +1379,14 @@ namespace CameraModel
 					}
 				}
 			}
-			// Mechanism 3A: guard inherited early-exit Affine/Homography models against step/hinge bends (inliers-only).
-			if (runEarly && haveChosen && (chosen.type == ModelType::Affine || chosen.type == ModelType::Homography))
+			// Mechanism 2C + 3A: guard inherited early-exit Similarity/Affine/Homography models against step/hinge bends (union inliers).
+			if (runEarly && haveChosen && chosen.type >= ModelType::Similarity)
 			{
 				Params rigid;
 				bool haveRigid = false;
 				double rigidCost = 0.0;
-				for (int ti = 0; ti <= 1; ++ti)
+				const int maxRigidIdx = (chosen.type == ModelType::Similarity) ? 0 : 1;
+				for (int ti = 0; ti <= maxRigidIdx; ++ti)
 				{
 					const ModelType ty = kAll[ti];
 					if (ty > ladderMax)
@@ -1387,7 +1411,7 @@ namespace CameraModel
 						RefineInBand(f, f.s, pSeed, irls, refineScratch);
 						if (!IsDegenerate(pSeed, f.pic))
 						{
-							if (!haveRp || Better(ScoreOn(f, pSeed, nullptr, 0), ScoreOn(f, rp, nullptr, 0)))
+							if (!haveRp || ScoreOn(f, rp, nullptr, 0).inliers * 2 < ScoreOn(f, pSeed, nullptr, 0).inliers)
 							{
 								rp = pSeed;
 								haveRp = true;
@@ -1395,6 +1419,9 @@ namespace CameraModel
 						}
 					}
 					if (!haveRp)
+						continue;
+					if (ty == ModelType::Similarity
+						&& IsStepBendUpgrade(f, c, f.s, rp, haveRigid ? rigid : IdentityParams(ModelType::Translation), irls) != BendRejectKind::None)
 						continue;
 					const double rc = supportCost(rp);
 					if (!haveRigid)
@@ -2148,7 +2175,13 @@ namespace CameraModel
 				if (biTrans >= 0 && !taken[static_cast<size_t>(biTrans)])
 				{
 					const Params& p = hyps[static_cast<size_t>(biTrans)].p;
-					consider(p, ScoreOn(f, p, nullptr, 0));
+					const Score s = ScoreOn(f, p, nullptr, 0);
+					if (!haveBestTrans || Better(s, bestTransScore))
+					{
+						bestTrans = p;
+						bestTransScore = s;
+						haveBestTrans = true;
+					}
 				}
 			}
 			rec.hypotheses = static_cast<uint32_t>(count);
@@ -2507,7 +2540,10 @@ namespace CameraModel
 					}
 					bool bendOnly = false;
 					auto demotes = [](int b, int a) { return b > 0 && 1.0 - RampMath::Clamp01<double>((a > 0 ? static_cast<double>(b) / a : 1.0) / 0.5) < kAmbiguousGate; };
-					if (bandRivals && c.exclusiveLayerSplit && xBr > xB && demotes(xBr, xAr) && !demotes(xB, xA))
+					// Do not let an outer-band bendOnly rival overwrite a genuine out-of-band rival when
+					// searchCompetitor already drove ambA below kAmbiguousGate (exclusiveLayerSplit resolves it directly).
+					const bool ambDemotesRival = ambA < kAmbiguousGate && xB >= minRivalSupport;
+					if (bandRivals && c.exclusiveLayerSplit && !ambDemotesRival && xBr > xB && demotes(xBr, xAr) && !demotes(xB, xA))
 					{
 						xB = xBr; xA = xAr; xP = xPr;
 						bendOnly = true;
@@ -2524,7 +2560,8 @@ namespace CameraModel
 						const double xRatio = xA > 0 ? static_cast<double>(xB) / xA : 1.0;
 						const double xAmb = 1.0 - RampMath::Clamp01<double>(xRatio / 0.5);
 						bool demote = xAmb < kAmbiguousGate;
-						if (demote && c.exclusiveLayerSplit && xB >= minRivalSupport)
+						bool resolveSplit = demote || (ambA < kAmbiguousGate && !bendOnly);
+						if (resolveSplit && c.exclusiveLayerSplit && xB >= minRivalSupport)
 						{
 							// Mechanism 3B + 3.1-A: order-invariant symmetric per-layer Rayleigh noise scale capped strictly
 							// in [floorPrec, f.prec] + unbiased Euclidean midpoint Voronoi EM (strictly no 2*ln(sigma) bias).
@@ -2880,10 +2917,15 @@ namespace CameraModel
 									lb = upB;
 									const int finalPasses = 2;
 									bool finalConv = false;
+									std::vector<Sample> exSa, exSb;
+									exSa.reserve(f.s.size());
+									exSb.reserve(f.s.size());
 									for (int pass = 0; pass <= finalPasses; ++pass)
 									{
 										sa.clear();
 										sb.clear();
+										exSa.clear();
+										exSb.clear();
 										const bool affA = AffineRow(la), affB = AffineRow(lb);
 										for (size_t i = 0; i < f.s.size(); ++i)
 										{
@@ -2892,6 +2934,10 @@ namespace CameraModel
 											ResidualSq(lb, affB, f.s[i], &rb2, &pb2);
 											const bool inA = ra2 <= Threshold2At(tA, f.rel, pa2);
 											const bool inB = rb2 <= Threshold2At(tB, f.rel, pb2);
+											if (inA && !inB)
+												exSa.push_back(f.s[i]);
+											else if (inB && !inA)
+												exSb.push_back(f.s[i]);
 											lab[i] = -1;
 											if (inB && (!inA || rb2 < ra2))
 											{
@@ -2908,20 +2954,22 @@ namespace CameraModel
 										nb = static_cast<int>(sb.size());
 										if (pass == finalPasses || finalConv)
 											break;
-										// Mechanism 3B: refit upgraded layers on Voronoi sa / sb (never starved exclusive sets)
-										// and recompute (sigmaA, sigmaB) symmetrically.
+										// Mechanism 2A + 3B: refit upgraded layers strictly on per-layer EXCLUSIVE samples
+										// (inA && !inB and inB && !inA under tA / tB) so a higher-DOF Affine/Homography
+										// cannot bend into an overlap zone and steal samples from a lower-DOF stationary layer,
+										// while recomputing per-layer (sigmaA, sigmaB) symmetrically on sa / sb.
 										Params ra = la, rb = lb;
 										bool okA = false, okB = false;
-										if (na >= MinimalCount(la.type)
-											&& CountQuadrants(sa, c.quadrantMinShare) >= requiredQuadrants(la.type)
-											&& FitWeighted(la.type, sa.data(), na, f.halfDiag, ra))
+										if (static_cast<int>(exSa.size()) >= MinimalCount(la.type)
+											&& CountQuadrants(exSa, c.quadrantMinShare) >= requiredQuadrants(la.type)
+											&& FitWeighted(la.type, exSa.data(), static_cast<int>(exSa.size()), f.halfDiag, ra))
 										{
 											ra.type = la.type;
 											okA = !IsDegenerate(ra, f.pic);
 										}
-										if (nb >= MinimalCount(lb.type)
-											&& CountQuadrants(sb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
-											&& FitWeighted(lb.type, sb.data(), nb, f.halfDiag, rb))
+										if (static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
+											&& CountQuadrants(exSb, c.quadrantMinShare) >= requiredQuadrants(lb.type)
+											&& FitWeighted(lb.type, exSb.data(), static_cast<int>(exSb.size()), f.halfDiag, rb))
 										{
 											rb.type = lb.type;
 											okB = !IsDegenerate(rb, f.pic);
@@ -2941,6 +2989,8 @@ namespace CameraModel
 										finalConv = convA && convB && convSig;
 									}
 									const bool upgradeOk = na >= MinimalCount(la.type) && nb >= MinimalCount(lb.type)
+										&& static_cast<int>(exSa.size()) >= MinimalCount(la.type)
+										&& static_cast<int>(exSb.size()) >= MinimalCount(lb.type)
 										&& !IsDegenerate(la, f.pic) && !IsDegenerate(lb, f.pic);
 									if (!upgradeOk)
 									{
@@ -3032,11 +3082,14 @@ namespace CameraModel
 									&& costWA > costLA && costWB > costLB
 									&& (costW - costSplit) / std::max(costW, tinyCost) > c.complexityPenaltyPerParam * extraSplitParams;
 								if (!(ok && distinct && (strongDep || stepBend)))
+								{
 									demote = false;   // round 5: not a bend (noise or parallax of one motion): leave record untouched
+									resolveSplit = false;
+								}
 							}
 							// C4-B2 fix: guard BOTH the coherent larger-layer choice AND the z >= layerSplitSigmas refit with
-							// `if (demote)` so a rejected bendOnly (one-motion parallax) NEVER falls through and mutates the camera.
-							if (demote)
+							// `if (resolveSplit)` so a rejected bendOnly (one-motion parallax) NEVER falls through and mutates the camera.
+							if (resolveSplit)
 							{
 								const bool coherentLayers = ok && distinct && c.layerChoiceBySize && !c.twoLayer
 									&& LayerCoherenceZ(f, lab, 0, F.m_scratchCellLab) >= c.layerSplitSigmas
@@ -3279,7 +3332,7 @@ namespace CameraModel
 									// Unweighted area and Kish trust-weighted support disagreed: abstain cleanly as Ambiguous (Rule 4).
 									++F.m_layerTrustDisagreed;
 								}
-								else
+								else if (demote)
 								{
 									Params pub = cdA.model;
 									if (ok && distinct && z >= c.layerSplitSigmas && !(zw >= c.layerSplitSigmas))
@@ -3897,17 +3950,7 @@ namespace CameraModel
 		}
 	};
 
-	namespace
-	{
-		RefineOptions MakePhotometricOptions(const Config& config)
-		{
-			RefineOptions o;
-			o.quadrantMinShare = config.quadrantMinShare;
-			return o;
-		}
-	}
-
-	Fitter::Fitter(const Config& config) : m_config(config), m_photometric(MakePhotometricOptions(config)) {}
+	Fitter::Fitter(const Config& config) : m_config(config) {}
 
 	void Fitter::Reset()
 	{

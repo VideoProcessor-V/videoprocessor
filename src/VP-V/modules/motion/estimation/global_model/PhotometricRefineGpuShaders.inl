@@ -9,6 +9,11 @@
 // after RobustStats::kMadToSigmaHlsl (core/RobustStatsShaders.h: VP_MAD_TO_SIGMA, the MAD -> sigma factor; C6-2 U24).
 static const char* const kRefineHlsl[] = {
 R"HLSL(
+double SigmaFromMad(double gMinScale, double med)
+{
+	return max(gMinScale, VP_MAD_TO_SIGMA * med);
+}
+
 cbuffer RefineCB : register(b0)
 {
 	uint gW, gH, gUseMask, gGridW;
@@ -675,8 +680,7 @@ void CSMedian(uint gi : SV_GroupIndex)
 		return;
 	}
 	double med = asdouble(gsMedSel[1], gsMedSel[0]);
-	double minScale = (uState[S_FILT].x != 0u) ? gMinScaleFilt : gMinScale;
-	PutD(S_SIGMA, max(minScale, VP_MAD_TO_SIGMA * med));
+	PutD(S_SIGMA, SigmaFromMad((uState[S_FILT].x != 0u) ? gMinScaleFilt : gMinScale, med));
 	uState[S_OKCOUNT] = uint2(count, 0);
 	if (uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
 }
@@ -1185,13 +1189,16 @@ groupshared uint gsCellThr;
 groupshared uint gsCellTies;
 groupshared uint gsCellTiePos;
 groupshared uint gsNeedScan;
+groupshared uint gsCnt;
 [numthreads(256, 1, 1)]
 void CSStratPhaseA(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
 	bool live = ((gOnlyIfFilt == 0u) || (uState[S_FILT].x != 0u)) && (uState[S_STOP].x == 0u) && (uState[S_STRAT].y != 0u) && (gid.x < gNCells);
 	uint cid = gid.x;
 	uint quota = live ? uState[S_STRAT].x : 0u;
-	uint cnt = live ? uCellInfo[cid].x : 0u;
+	if (gi == 0u) gsCnt = live ? uCellInfo[cid].x : 0u;
+	GroupMemoryBarrierWithGroupSync();
+	uint cnt = gsCnt;
 	bool needHist = live && (cnt > quota) && (quota > 0u);
 	if (live && !needHist && gi == 0u)
 		uCellInfo[cid] = (cnt == 0u) ? uint4(0u, 4096u, 0u, 0u) : uint4(cnt, 0u, 0xFFFFFFFFu, 0u);

@@ -1068,6 +1068,9 @@ namespace LedDrive
 		lastBrightCutSequence = 0;   // POD1-L2: reset bright-cut dedup sequence across stream restarts
 		pendingBrightCutSequence = 0;
 		pendingBrightCutCeiling = 1e9;
+		pendingRecovery = false;
+		pendingRecoverySequence = 0;
+		pendingRecoveryCeiling = 1.0;
 		restartSequence = 0;
 		walkAheadSeen = 0;   // GF-P3: a new stream re-measures the walk depth (the next walk re-declares only if the need moved)
 		walkLowSinceMs = -1.0;
@@ -1194,12 +1197,17 @@ namespace LedDrive
 		// predictions and look-ahead state no longer apply. A small step back
 		// (a repeated earlier frame) is not one: a restart at the stream's first
 		// frames, or further back than the prediction history.
-		if (sequence != 0 && lastFrameSequence != 0 && sequence < lastFrameSequence &&
-			(sequence <= 2 || sequence + PREDICTION_HISTORY < lastFrameSequence))
+		if (sequence != 0 && lastFrameSequence != 0 && sequence < lastFrameSequence)
 		{
-			DebugLog::Log("Dynamic Drive: source sequence restarted (%llu after %llu); look-ahead reset",
-				static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(lastFrameSequence));
-			ResetLookaheadLocked();
+			// Any backward sequence step invalidates a previously deferred bright-cut target.
+			pendingBrightCutSequence = 0;
+			pendingBrightCutCeiling = 1e9;
+			if (sequence <= 2 || sequence + PREDICTION_HISTORY < lastFrameSequence)
+			{
+				DebugLog::Log("Dynamic Drive: source sequence restarted (%llu after %llu); look-ahead reset",
+					static_cast<unsigned long long>(sequence), static_cast<unsigned long long>(lastFrameSequence));
+				ResetLookaheadLocked();
+			}
 		}
 		lastFrameSequence = sequence;
 		lastFrameWallMs = NowMs();   // audit 2026-10-16
@@ -1421,7 +1429,10 @@ namespace LedDrive
 			pendingBrightCutCeiling = out.cutCeiling;
 		}
 		if (pendingBrightCutSequence != 0 &&
-			(!led.lookahead || (sequence > pendingBrightCutSequence && sequence - pendingBrightCutSequence > 1)))
+			(!led.lookahead || sequence == 0 ||
+				(sequence > pendingBrightCutSequence && sequence - pendingBrightCutSequence > 1) ||
+				(pendingBrightCutSequence > sequence &&
+					pendingBrightCutSequence - sequence > (std::max)(commandSpan, cutSpan) + 1)))
 		{
 			pendingBrightCutSequence = 0;
 			pendingBrightCutCeiling = 1e9;

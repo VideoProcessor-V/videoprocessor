@@ -102,9 +102,11 @@ namespace Vpv
 	void PopulateSection(QWidget* root, const Host& host);
 
 	// Rebinds an existing VP-V section's heavy tab body (vpv.units) into a brand-new vpv.section
-	// shell with fresh lifecycle token, header controls, refresh timer, and popup coalescer,
-	// leaving oldRoot intact for DeferredDelete teardown. Returns false if oldRoot cannot be rebound.
-	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host);
+	// shell with fresh ShellState, header controls, refresh timer, and generation guard, leaving
+	// oldRoot intact for DeferredDelete teardown. When forceRefresh is true, refreshes all controls
+	// and SetBy lines even if the pathway and active profile name did not change. Returns false if
+	// oldRoot cannot be rebound.
+	bool RebindSectionShell(QWidget* oldRoot, QWidget* newRoot, const Host& host, bool forceRefresh = false);
 
 	// The VP-V page body (the host wraps it in its own page frame).
 	QWidget* CreateSection(const Host& host);
