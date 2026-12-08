@@ -571,6 +571,32 @@ public:
 
 		const double negLeak = ComputeMaxAbsDiffRect(resNegSharpH.outputY, resNeg.outputY, rx0, ry0, rx1, ry1);
 		Assert::IsTrue(negLeak > 15.0, WMsg("Negative control failed: ungated leak %.4f <= 15.0", negLeak).c_str());
+
+		// Isolate the M2B [4/29, 0.5] transition zone (0.25, 0.50) against the legacy [0.15, 0.25] ramp:
+		// at inFocusConf = 0.30 with skipFineBandInBokeh = true on both, legacy leaves W_H == 1.0 while M2B attenuates W_H < 1.0.
+		std::vector<double> midFocusConf(nCells, 0.30);
+		FrameProcessInput liMidBase = liMatch;
+		liMidBase.explicitFocusChangeCells = nullptr;
+		liMidBase.p11FocusConfidence = &midFocusConf;
+		FrameProcessInput liMidSharpH = liSharpH;
+		liMidSharpH.explicitFocusChangeCells = nullptr;
+		liMidSharpH.p11FocusConfidence = &midFocusConf;
+
+		Config cfgLegacyRamp = cfgM2b;
+		cfgLegacyRamp.enableFocusMapBokehGate = false;
+		cfgLegacyRamp.skipFineBandInBokeh = true;
+		TdV2ReferenceEngine engLegacyMidA(cfgLegacyRamp), engLegacyMidB(cfgLegacyRamp);
+		const FrameProcessResult resLegacyMidA = engLegacyMidA.ProcessFrame(liMidBase);
+		const FrameProcessResult resLegacyMidB = engLegacyMidB.ProcessFrame(liMidSharpH);
+		const double legacyMidLeak = ComputeMaxAbsDiffRect(resLegacyMidB.outputY, resLegacyMidA.outputY, rx0, ry0, rx1, ry1);
+
+		TdV2ReferenceEngine engM2bMidA(cfgM2b), engM2bMidB(cfgM2b);
+		const FrameProcessResult resM2bMidA = engM2bMidA.ProcessFrame(liMidBase);
+		const FrameProcessResult resM2bMidB = engM2bMidB.ProcessFrame(liMidSharpH);
+		const double m2bMidLeak = ComputeMaxAbsDiffRect(resM2bMidB.outputY, resM2bMidA.outputY, rx0, ry0, rx1, ry1);
+		Assert::IsTrue(m2bMidLeak < legacyMidLeak * 0.75,
+			WMsg("M2B [4/29, 0.5] ramp must attenuate H-band at inFocusConf=0.30 vs legacy [0.15, 0.25] (m2b=%.4f, legacy=%.4f)",
+			     m2bMidLeak, legacyMidLeak).c_str());
 	}
 
 	BEGIN_TEST_METHOD_ATTRIBUTE(ChromaFocusMapReuseSavesDispatchesAndMatchesWarp)
@@ -707,6 +733,112 @@ public:
 			WMsg("Standalone Chroma parity diff (%.5f, %.5f) >= 1e-2", chNoReuseDiffCb, chNoReuseDiffCr).c_str());
 		Assert::IsTrue(chReuseDiffCb < 1e-2 && chReuseDiffCr < 1e-2,
 			WMsg("Reuse Chroma parity diff (%.5f, %.5f) >= 1e-2", chReuseDiffCb, chReuseDiffCr).c_str());
+
+		// Zero-copy live GPU handoff: feed lumaGpu.LastLumaFocusMapTex() directly into ProcessChromaGpu with NULL CPU focus spans.
+		{
+			const int cW = sc.w / 2, cH = sc.h / 2;
+			const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
+			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+			Assert::IsNotNull(fmtRG32, L"RG32F format unavailable");
+			Assert::IsNotNull(fmtRGBA32, L"RGBA32F format unavailable");
+			auto makeUvTex = [&](const TdV2Plane& cb, const TdV2Plane& cr) -> pl_tex
+			{
+				pl_tex_params tp{};
+				tp.w = cW; tp.h = cH; tp.format = fmtRG32;
+				tp.sampleable = true; tp.host_writable = true;
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t, L"Failed to create RG32F chroma input texture");
+				std::vector<float> buf(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 2u);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						const size_t i = static_cast<size_t>(y) * static_cast<size_t>(cW) + static_cast<size_t>(x);
+						buf[i * 2u + 0u] = static_cast<float>(cb.at(x, y));
+						buf[i * 2u + 1u] = static_cast<float>(cr.at(x, y));
+					}
+				}
+				pl_tex_transfer_params xp{};
+				xp.tex = t; xp.ptr = buf.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &xp), L"Failed to upload RG32F chroma input");
+				return t;
+			};
+			pl_tex recUvTex = makeUvTex(sc.curRecCb, sc.curRecCr);
+			pl_tex cleanUvTex = makeUvTex(sc.curCleanCb, sc.curCleanCr);
+			pl_tex prevUvTex = makeUvTex(sc.refPrevCleanCb, sc.refPrevCleanCr);
+			pl_tex nextUvTex = makeUvTex(sc.refNextCleanCb, sc.refNextCleanCr);
+
+			pl_tex_params outDeltaP{};
+			outDeltaP.w = cW; outDeltaP.h = cH; outDeltaP.format = fmtRG32;
+			outDeltaP.sampleable = true; outDeltaP.storable = true; outDeltaP.host_readable = true;
+			pl_tex outDeltaTex = pl_tex_create(gpu, &outDeltaP);
+			pl_tex_params outUvP{};
+			outUvP.w = cW; outUvP.h = cH; outUvP.format = fmtRGBA32;
+			outUvP.sampleable = true; outUvP.storable = true; outUvP.host_readable = true;
+			pl_tex outUvTex = pl_tex_create(gpu, &outUvP);
+			Assert::IsNotNull(outDeltaTex, L"Failed to create outCodedDeltaTex");
+			Assert::IsNotNull(outUvTex, L"Failed to create outDeliveredUvTex");
+
+			ChromaGpuInput gIn;
+			gIn.seq = 1;
+			gIn.lumaW = sc.w;
+			gIn.lumaH = sc.h;
+			gIn.deliveredFormat = DeliveredChromaFormat::Yuv420;
+			gIn.codedSubsampling = ChromaSubsampling::Yuv420;
+			gIn.receivedTex = recUvTex;
+			gIn.cleanUvTex = cleanUvTex;
+			gIn.hasCleanSplit = true;
+			gIn.retainedGrainVarCb.assign(nCells, 0.25);
+			gIn.retainedGrainVarCr.assign(nCells, 0.25);
+			gIn.prevPeak.cleanUvTex = prevUvTex;
+			gIn.prevPeak.lumaMotion = &mf;
+			gIn.nextPeak.cleanUvTex = nextUvTex;
+			gIn.nextPeak.lumaMotion = &mf;
+			gIn.hasStepPrior = true;
+			gIn.estimatedStepDelta = 8.0;
+			gIn.lumaFocusMapTex = lumaGpu.LastLumaFocusMapTex();
+			gIn.lumaFocusChangeCells = nullptr;
+			gIn.lumaBokehFocusConf = nullptr;
+			gIn.explicitFocusChangeCells = nullptr;
+			gIn.p11FocusConfidence = nullptr;
+
+			ChromaGpuOutput gOut;
+			gOut.outCodedDeltaTex = outDeltaTex;
+			gOut.outDeliveredUvTex = outUvTex;
+			gOut.readbackCellDiagnostics = true;
+			TdV2ChromaGpuEngine chGpuZeroCopy(cfg);
+			const bool okZc = chGpuZeroCopy.ProcessChromaGpu(gpu, dispatch, gIn, gOut, nullptr);
+			Assert::IsTrue(okZc && gOut.succeeded, WMsg("Zero-copy ProcessChromaGpu failed: %s", gOut.lastError.c_str()).c_str());
+			Assert::IsTrue(gOut.reusedLumaFocusMap, L"Zero-copy ProcessChromaGpu must report reusedLumaFocusMap == true");
+			Assert::IsTrue(gOut.dispatchCount < chGpuNoReuse.dispatchCount,
+				WMsg("Zero-copy reuse dispatches (%d) must be strictly < standalone (%d)",
+				     gOut.dispatchCount, chGpuNoReuse.dispatchCount).c_str());
+
+			std::vector<float> dlUv(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 4u, 0.0f);
+			pl_tex_transfer_params dp{};
+			dp.tex = outUvTex; dp.ptr = dlUv.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dp), L"Failed to download zero-copy delivered UV");
+			double zcDiffCb = 0.0, zcDiffCr = 0.0;
+			for (int y = 0; y < cH; ++y)
+			{
+				for (int x = 0; x < cW; ++x)
+				{
+					const size_t i = static_cast<size_t>(y) * static_cast<size_t>(cW) + static_cast<size_t>(x);
+					zcDiffCb = (std::max)(zcDiffCb, std::fabs(static_cast<double>(dlUv[i * 4u + 0u]) - chRefReuse.outputCb.at(x, y)));
+					zcDiffCr = (std::max)(zcDiffCr, std::fabs(static_cast<double>(dlUv[i * 4u + 1u]) - chRefReuse.outputCr.at(x, y)));
+				}
+			}
+			Assert::IsTrue(zcDiffCb < 1e-2 && zcDiffCr < 1e-2,
+				WMsg("Zero-copy GPU focus-map handoff parity diff (%.5f, %.5f) >= 1e-2", zcDiffCb, zcDiffCr).c_str());
+
+			chGpuZeroCopy.Release(gpu);
+			pl_tex_destroy(gpu, &outUvTex);
+			pl_tex_destroy(gpu, &outDeltaTex);
+			pl_tex_destroy(gpu, &nextUvTex);
+			pl_tex_destroy(gpu, &prevUvTex);
+			pl_tex_destroy(gpu, &cleanUvTex);
+			pl_tex_destroy(gpu, &recUvTex);
+		}
 
 		const uint64_t chEst = TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(
 			sc.w, sc.h, ChromaSubsampling::Yuv420, DeliveredChromaFormat::Yuv420, cfg, true, true);

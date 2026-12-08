@@ -1859,18 +1859,35 @@ namespace VideoProcessorTest
 					&& ModelError(r, truth, f.picture) * f.Diagonal() < 0.75,
 					"planar trial " + std::to_string(t) + ": " + Describe(r));
 
-				// In-test negative control: unpenalized half-mean residual difference triggers on noisy planes.
+				// In-test negative control: unpenalized 2-half residual-shift MSAC split (no complexity penalty / SE floor)
+				// strictly reduces MSAC cost on noisy planes when the two halves fit independent residual means.
 				const std::vector<SplitSample> ss = SplitSamples(f, Config());
-				double mLo = 0, mHi = 0; int nLo = 0, nHi = 0;
+				const double tau2 = (2.5 * 0.25) * (2.5 * 0.25);
+				double mLoX = 0, mLoY = 0, mHiX = 0, mHiY = 0; int nLo = 0, nHi = 0;
+				double cPlane = 0.0;
 				for (const SplitSample& s : ss)
 				{
 					double dx = 0, dy = 0; Displacement(r.params, s.x, s.y, &dx, &dy);
-					if (s.x < 0.0) { mLo += s.dx - dx; ++nLo; } else { mHi += s.dx - dx; ++nHi; }
+					const double rx = s.dx - dx, ry = s.dy - dy;
+					cPlane += std::min(rx * rx + ry * ry, tau2);
+					if (s.x < 0.0) { mLoX += rx; mLoY += ry; ++nLo; } else { mHiX += rx; mHiY += ry; ++nHi; }
 				}
-				if (nLo > 0 && nHi > 0 && std::fabs(mHi / nHi - mLo / nLo) > 0.0) ++naiveFalseRej;
+				if (nLo > 0 && nHi > 0)
+				{
+					mLoX /= nLo; mLoY /= nLo; mHiX /= nHi; mHiY /= nHi;
+					double cSplit = 0.0;
+					for (const SplitSample& s : ss)
+					{
+						double dx = 0, dy = 0; Displacement(r.params, s.x, s.y, &dx, &dy);
+						const double rx = (s.dx - dx) - (s.x < 0.0 ? mLoX : mHiX);
+						const double ry = (s.dy - dy) - (s.x < 0.0 ? mLoY : mHiY);
+						cSplit += std::min(rx * rx + ry * ry, tau2);
+					}
+					if (cSplit < cPlane) ++naiveFalseRej;
+				}
 			}
 			Require(falseRej == 0, "expected 0/200 false bend rejections, got " + std::to_string(falseRej));
-			Require(naiveFalseRej > 100, "negative control: naive unpenalized split must reject noisy planes");
+			Require(naiveFalseRej > 100, "negative control: naive unpenalized 2-half MSAC split must reduce cost on noisy planes");
 		}
 
 		TEST_METHOD(LayerSplit_AsymmetricNoiseCrossing_OrderInvariant_NoisyWinnerFirst)

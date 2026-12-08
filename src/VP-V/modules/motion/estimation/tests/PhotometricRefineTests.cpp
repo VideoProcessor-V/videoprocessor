@@ -697,12 +697,12 @@ namespace VideoProcessorTest
 			const RefineResult rTukey = refTukey.Refine(start, view, pic, InlierMask());
 			const double errTukey = std::hypot(rTukey.model.h[2], rTukey.model.h[5]);
 
-			// In-test negative control: 1-iteration Huber warmup pulls past zero into positive crowd territory.
-			RefineOptions optHuber1 = opt;
-			optHuber1.maxIterations = 1;
-			PhotometricRefiner refHuber1(optHuber1);
-			const RefineResult rHuber1 = refHuber1.Refine(start, view, pic, InlierMask());
-			const double errHuber1 = std::hypot(rHuber1.model.h[2], rHuber1.model.h[5]);
+			// In-test negative control: identical maxIterations with Huber-only (tukeyBiweight = false) pulls toward moving crowd edges.
+			RefineOptions optHuber = opt;
+			optHuber.tukeyBiweight = false;
+			PhotometricRefiner refHuber(optHuber);
+			const RefineResult rHuber = refHuber.Refine(start, view, pic, InlierMask());
+			const double errHuber = std::hypot(rHuber.model.h[2], rHuber.model.h[5]);
 
 			// Clean-frame sub-pixel convergence guard (BiasedFourKPan bar < 0.05 px).
 			const int cW = 3840, cH = 2160;
@@ -720,8 +720,8 @@ namespace VideoProcessorTest
 			const RefineResult rClean = refClean.Refine(Translation(10.6, 0.0), View8(cA, cB, cw, ch, cs), Pic(cW, cH), InlierMask());
 			const double cleanErr = std::hypot(rClean.model.h[2] - 10.0, rClean.model.h[5]);
 
-			Assert::IsTrue(errHuber1 > 0.15, L"negative control: Huber-only must be pulled by moving crowd edges");
-			Assert::IsTrue(rTukey.status == RefineStatus::Refined && errTukey < 0.06 && errTukey < 0.35 * errHuber1,
+			Assert::IsTrue(errHuber > 0.15, L"negative control: Huber-only must be pulled by moving crowd edges");
+			Assert::IsTrue(rTukey.status == RefineStatus::Refined && errTukey < 0.06 && errTukey < 0.35 * errHuber,
 				L"Tukey iter>=1 must eliminate crowd edge pull and refine cleanly to static background");
 			Assert::IsTrue(rClean.status == RefineStatus::Refined && cleanErr < 0.05,
 				L"clean 4K pan must preserve sub-pixel convergence < 0.05 px");
