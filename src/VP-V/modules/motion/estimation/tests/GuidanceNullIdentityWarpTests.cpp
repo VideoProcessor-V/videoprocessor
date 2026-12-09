@@ -2701,5 +2701,145 @@ namespace VideoProcessorTest
 					L"#1131 #3 case C: CameraSeedError must clear to empty on cut-skip pair N+1");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PassConsolidationEliminatesSearchCopyAndFusesSubStillZero)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PassConsolidationEliminatesSearchCopyAndFusesSubStillZero)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo D3D11 GPU device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 160, height = 128;
+			const int dx = 8;
+			auto chroma = [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); };
+			// Left half is identical across A/B/C (still sub-blocks), right half shifts by +dx each frame (moving).
+			auto lumaAt = [width, dx](int step, int x, int y) -> double {
+				const bool rightHalf = x >= width / 2;
+				const int sx = rightHalf ? (x - step * dx) : x;
+				return DejudderTexture(sx, y);
+			};
+			const DejudderFrame fa = MakeDejudderFrame(width, height, [&](int x, int y) { return lumaAt(0, x, y); }, chroma);
+			const DejudderFrame fb = MakeDejudderFrame(width, height, [&](int x, int y) { return lumaAt(1, x, y); }, chroma);
+			const DejudderFrame fc = MakeDejudderFrame(width, height, [&](int x, int y) { return lumaAt(2, x, y); }, chroma);
+			DejudderGpuPlanes pa, pb, pc;
+			UploadDejudderFrame(gpu, fa, pa);
+			UploadDejudderFrame(gpu, fb, pb);
+			UploadDejudderFrame(gpu, fc, pc);
+			pa.planes.sequence = 1;
+			pb.planes.sequence = 2;
+			pc.planes.sequence = 3;
+
+			Dejudder::Settings s;
+			s.hostReadable = true;
+			s.opticalFlow = false;   // exercises non-NVOF software backup pathway
+			s.estCandidates = true;
+			s.estGate = true;
+			s.estSplit = true;
+			s.estStillZero = true;
+			s.pixelTrust = true;
+			s.pixelTrustedVectors = true;
+			s.pixelOwnTexture = 0.01f;
+			s.objectStrength = 0.5f;   // exercises camera texture creation + SnapshotForWarp CopyPair
+
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+			warp.SetPassTiming(true, true);
+			Assert::IsTrue(warp.Estimate(pa.planes, pb.planes), L"frame 1->2 Estimate");
+			pl_gpu_finish(gpu);
+			Assert::AreEqual(size_t(0), warp.PassMs().count("VideoProcessor de-judder: keep the searches (11a)"),
+				L"Estimate must rotate previousSearch via pointer swap instead of CopyPair GPU dispatch");
+			Assert::AreEqual(size_t(1), warp.PassMs().count("VideoProcessor de-judder: sub-block trust (11a E2)"),
+				L"fused sub-block trust + still-zero must dispatch");
+
+			// Frame 2->3 exercises swapped previousSearch temporal candidates + fused sub-block still-zero.
+			Assert::IsTrue(warp.Estimate(pb.planes, pc.planes), L"frame 2->3 Estimate with swapped previousSearch");
+			pl_gpu_finish(gpu);
+			Assert::AreEqual(size_t(0), warp.PassMs().count("VideoProcessor de-judder: keep the searches (11a)"),
+				L"frame 2->3 Estimate must also avoid CopyPair GPU dispatch");
+
+			auto downloadVec4f = [gpu](pl_tex tex, int& outW, int& outH) -> std::vector<float> {
+				Assert::IsNotNull(tex);
+				outW = tex->params.w;
+				outH = tex->params.h;
+				std::vector<uint16_t> half(static_cast<size_t>(outW) * outH * 4);
+				pl_tex_transfer_params dl{};
+				dl.tex = tex;
+				dl.ptr = half.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"sub-field texture must be host-readable");
+				std::vector<float> out(half.size());
+				for (size_t i = 0; i < half.size(); ++i)
+				{
+					const uint16_t h = half[i];
+					const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+					const uint32_t exp = (h >> 10) & 0x1Fu;
+					const uint32_t mant = h & 0x03FFu;
+					uint32_t bits = sign;
+					if (exp == 0)
+					{
+						if (mant != 0)
+						{
+							uint32_t m = mant;
+							int e = -14;
+							while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+							bits |= (static_cast<uint32_t>(e + 127) << 23) | ((m & 0x03FFu) << 13);
+						}
+					}
+					else if (exp == 31)
+						bits |= 0x7F800000u | (mant << 13);
+					else
+						bits |= ((exp + 112u) << 23) | (mant << 13);
+					std::memcpy(&out[i], &bits, sizeof(float));
+				}
+				return out;
+			};
+
+			// Verify fused sub-block still-zero produced exact (0, 0, 1, 1) on interior still left-half sub-blocks
+			// and non-zero moving vectors on interior moving right-half sub-blocks.
+			const pl_tex sub = warp.SubField();
+			Assert::IsNotNull(sub, L"subField must exist when estSplit=true");
+			int subW = 0, subH = 0;
+			const std::vector<float> subTexels = downloadVec4f(sub, subW, subH);
+			Assert::AreEqual(warp.BlocksX() * 2, subW);
+			Assert::AreEqual(warp.BlocksY() * 2, subH);
+			int stillChecked = 0, movingChecked = 0;
+			for (int sy = 2; sy < subH - 2; ++sy)
+			{
+				for (int sx = 2; sx < subW / 2 - 2; ++sx)
+				{
+					const size_t idx = (static_cast<size_t>(sy) * subW + sx) * 4;
+					Assert::AreEqual(0.0f, subTexels[idx + 0], 1e-6f, L"still sub-block vx must be exact 0");
+					Assert::AreEqual(0.0f, subTexels[idx + 1], 1e-6f, L"still sub-block vy must be exact 0");
+					Assert::AreEqual(1.0f, subTexels[idx + 2], 1e-6f, L"still sub-block trust must be 1");
+					Assert::AreEqual(1.0f, subTexels[idx + 3], 1e-6f, L"still sub-block split flag must be 1");
+					++stillChecked;
+				}
+				for (int sx = subW / 2 + 2; sx < subW - 2; ++sx)
+				{
+					const size_t idx = (static_cast<size_t>(sy) * subW + sx) * 4;
+					if (subTexels[idx + 2] > 0.5f && subTexels[idx + 0] > 4.0f)
+						++movingChecked;
+				}
+			}
+			Assert::IsTrue(stillChecked > 0, L"precondition: checked interior still sub-blocks");
+			Assert::IsTrue(movingChecked > 0, L"moving right-half sub-blocks must retain positive +dx motion");
+
+			// SnapshotForWarp must succeed using paired CopyPair dispatches and produce exact field + subField snapshots.
+			const DejudderField liveField = DownloadField(gpu, warp, warp.Field());
+			Assert::IsTrue(warp.SnapshotForWarp(), L"SnapshotForWarp must succeed with CopyPair consolidation");
+			pl_gpu_finish(gpu);
+			Assert::IsNotNull(warp.SnapField(), L"SnapField must be populated");
+			Assert::IsNotNull(warp.SnapSubField(), L"SnapSubField must be populated");
+			const DejudderField snapField = DownloadField(gpu, warp, warp.SnapField());
+			int snapSubW = 0, snapSubH = 0;
+			const std::vector<float> snapSubTexels = downloadVec4f(warp.SnapSubField(), snapSubW, snapSubH);
+			Assert::AreEqual(liveField.texels.size(), snapField.texels.size());
+			Assert::AreEqual(subW, snapSubW);
+			Assert::AreEqual(subH, snapSubH);
+			Assert::AreEqual(subTexels.size(), snapSubTexels.size());
+			for (size_t i = 0; i < liveField.texels.size(); ++i)
+				Assert::AreEqual(liveField.texels[i], snapField.texels[i], 0.0f, L"SnapField must be bit-identical");
+			for (size_t i = 0; i < subTexels.size(); ++i)
+				Assert::AreEqual(subTexels[i], snapSubTexels[i], 0.0f, L"SnapSubField must be bit-identical");
+		}
 	};
 }
