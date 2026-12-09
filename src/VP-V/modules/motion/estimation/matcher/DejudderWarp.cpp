@@ -2036,17 +2036,39 @@ void main_split()
 ivec2 sb = ivec2(gl_GlobalInvocationID.xy);
 ivec2 subs = imageSize(dst);
 if (sb.x < subs.x && sb.y < subs.y) {
-    vec4 s = texelFetch(sub_fwd, sb, 0);
-    if (s.w < 0.5) {
-        vec4 pf = texelFetch(field, sb / 2, 0);
-        imageStore(dst, sb, vec4(pf.xyz, 0.0));
+    bool sub_still = false;
+#ifdef WITH_STILL_ZERO
+    ivec2 o = sb * 8;
+    if (in_picture_(vec2(o) + vec2(4.0))) {
+        ivec2 psz = textureSize(luma_a, 0);
+        bool same = true;
+        bool any_px = false;
+        for (int y = 0; y < 8 && same; y++)
+            for (int x = 0; x < 8; x++) {
+                ivec2 p = o + ivec2(x, y);
+                if (p.x >= psz.x || p.y >= psz.y)
+                    continue;
+                any_px = true;
+                if (texelFetch(luma_a, p, 0).r != texelFetch(luma_b, p, 0).r) { same = false; break; }
+            }
+        sub_still = same && any_px;
+    }
+#endif
+    if (sub_still) {
+        imageStore(dst, sb, vec4(0.0, 0.0, 1.0, 1.0));
     } else {
-        vec2 landed = vec2(sb * 4) + vec2(2.0) + s.xy;
-        ivec2 st = clamp(ivec2(floor(landed / 4.0)), ivec2(0), subs - ivec2(1));
-        vec2 g = texelFetch(sub_bwd, st, 0).xy;
-        bool consistent = length(s.xy + g) <= consistency;
-        bool good = s.z <= tolerance;
-        imageStore(dst, sb, vec4(s.xy * 2.0, (consistent && good) ? 1.0 : 0.0, 1.0));
+        vec4 s = texelFetch(sub_fwd, sb, 0);
+        if (s.w < 0.5) {
+            vec4 pf = texelFetch(field, sb / 2, 0);
+            imageStore(dst, sb, vec4(pf.xyz, 0.0));
+        } else {
+            vec2 landed = vec2(sb * 4) + vec2(2.0) + s.xy;
+            ivec2 st = clamp(ivec2(floor(landed / 4.0)), ivec2(0), subs - ivec2(1));
+            vec2 g = texelFetch(sub_bwd, st, 0).xy;
+            bool consistent = length(s.xy + g) <= consistency;
+            bool good = s.z <= tolerance;
+            imageStore(dst, sb, vec4(s.xy * 2.0, (consistent && good) ? 1.0 : 0.0, 1.0));
+        }
     }
 }
 )GLSL";
@@ -2407,14 +2429,17 @@ if (q.x < size.x && q.y < size.y) {
 		}
 		const bool previousResized = !previousSearch[0] || previousSearch[0]->params.w != blocksX ||
 			previousSearch[0]->params.h != blocksY;
-		if (!make(&previousSearch[0], blocksX, blocksY, vec4f, readable) ||
-			!make(&previousSearch[1], blocksX, blocksY, vec4f, readable))
+		if (!make(&previousSearch[0], blocksX, blocksY, vec4f, readable, true) ||
+			!make(&previousSearch[1], blocksX, blocksY, vec4f, readable, true))
 		{
 			error = "cannot create the motion textures";
 			return false;
 		}
 		if (previousResized)
+		{
 			previousValid = false;
+			previousPendingSwap = false;
+		}
 		// 11a E2: allocated only while the split is on.
 		// Delta 9 H2: the hysteresis state (zero = held, no history) and the
 		// output it swaps with the field.
@@ -3369,7 +3394,7 @@ if (li == 0) {
 			error = "snapshot without an estimate";
 			return false;
 		}
-		auto copy = [this](pl_tex src, pl_tex* dst) -> bool
+		auto allocDst = [this](pl_tex src, pl_tex* dst) -> bool
 		{
 			pl_tex_params params{};
 			params.w = src->params.w;
@@ -3378,26 +3403,57 @@ if (li == 0) {
 			params.sampleable = true;
 			params.storable = true;
 			params.host_readable = settings.hostReadable && (src->params.format->caps & PL_FMT_CAP_HOST_READABLE);
-			return pl_tex_recreate(gpu, dst, &params) && Copy(src, *dst);
+			return pl_tex_recreate(gpu, dst, &params);
 		};
-		if (!copy(field, &snapField) || !copy(frameTrust, &snapTrust))
+		auto copy = [&](pl_tex src, pl_tex* dst) -> bool
+		{
+			return allocDst(src, dst) && Copy(src, *dst);
+		};
+		auto copyPair = [&](pl_tex s0, pl_tex* d0, pl_tex s1, pl_tex* d1) -> bool
+		{
+			return allocDst(s0, d0) && allocDst(s1, d1) && CopyPair(s0, *d0, s1, *d1);
+		};
+		// Consolidate same-geometry snapshot pairs into single CopyPair dispatches (field+vectorOk at blocksX*blocksY,
+		// frameTrust+camera at 1x1) so ahead-slot snapshots issue up to 2 fewer GPU compute passes per frame.
+		const pl_tex mask = PixelMask();
+		const bool copyVectorOk = mask && PixelOwnVectors() && vectorOk &&
+			vectorOk->params.w == field->params.w && vectorOk->params.h == field->params.h;
+		if (copyVectorOk)
+		{
+			if (!copyPair(field, &snapField, vectorOk, &snapVectorOk))
+				return false;
+		}
+		else if (!copy(field, &snapField))
+		{
 			return false;
+		}
+		const bool copyCamera = Camera() && camera &&
+			camera->params.w == frameTrust->params.w && camera->params.h == frameTrust->params.h;
+		if (copyCamera)
+		{
+			if (!copyPair(frameTrust, &snapTrust, camera, &snapCamera))
+				return false;
+		}
+		else
+		{
+			if (!copy(frameTrust, &snapTrust))
+				return false;
+			if (Camera() && !copy(camera, &snapCamera))
+				return false;
+		}
 		if (pl_tex sub = SubField())
 		{
 			if (!copy(sub, &snapSub))
 				return false;
 			snapSubValid = true;
 		}
-		// Delta 14 R-B's camera.
-		if (Camera() && !copy(camera, &snapCamera))
-			return false;
-		// M6's pixel weights (and its vector flags).
+		// M6's pixel weights (and its vector flags when not already paired with field above).
 		snapMaskValid = false;
-		if (pl_tex mask = PixelMask())
+		if (mask)
 		{
 			if (!copy(mask, &snapMask))
 				return false;
-			if (PixelOwnVectors() && !copy(vectorOk, &snapVectorOk))
+			if (PixelOwnVectors() && !copyVectorOk && !copy(vectorOk, &snapVectorOk))
 				return false;
 			snapMaskValid = true;
 		}
@@ -4301,6 +4357,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			if (previousValid || keptSequence != 0)
 				++historyRestarts;
 			previousValid = false;
+			previousPendingSwap = false;
 			holdResetPending = true;
 		}
 		if (!EnsureTextures(a)) return false;
@@ -4435,6 +4492,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			if (!LowResSearch(a, b))
 				return false;
 			previousValid = false;   // the full-resolution searches' history is stale
+			previousPendingSwap = false;
 			// The inner tested the fade on these planes: B here gets the same
 			// gain and offset, so M6's mask and the grain map see it (audit
 			// 2026-10-14: at 4K the weights fell towards the hold in a fade).
@@ -4470,6 +4528,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				if (!CameraSkipSearches())
 					return false;
 				previousValid = false;
+				previousPendingSwap = false;
 				opticalFlowUsed = false;
 				noPairAhead = false;
 				pairSizeMismatch = false;
@@ -4485,6 +4544,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			}
 			else
 			{
+			// Pass consolidation: rotate last frame's forward/backward directly into previousSearch
+			// before overwriting forward/backward (replaces CopyPair GPU dispatch, bit-identical).
+			if (previousPendingSwap)
+			{
+				std::swap(forward, previousSearch[0]);
+				std::swap(backward, previousSearch[1]);
+				previousPendingSwap = false;
+			}
 			ofWeighted = false;
 			noPairAhead = false;   // set by OpticalFlowSearch when optical flow is wanted and no pair computed ahead fits
 			pairSizeMismatch = false;
@@ -4638,12 +4705,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				return false;
 			if (settings.estCandidates || settings.estGate)
 			{
-				if (!CopyPair(forward, previousSearch[0], backward, previousSearch[1]))
-					return false;
+				previousPendingSwap = true;
 				previousValid = true;
 			}
 			else
+			{
+				previousPendingSwap = false;
 				previousValid = false;
+			}
 			}   // camera guidance: not skipped
 		}
 		if (searchOnly)
@@ -4761,13 +4830,36 @@ if (b.x < blocks.x && b.y < blocks.y) {
 						splitDesc, 4, splitVars, 1, blocksX, blocksY, 8))
 						return false;
 				}
-				const pl_shader_desc trustDesc2[4] = {
-					Sampled("sub_fwd", subSearch[0], false), Sampled("sub_bwd", subSearch[1], false),
-					Sampled("field", field, false), Storage("dst", subField) };
-				if (!Dispatch("VideoProcessor de-judder: sub-block trust (11a E2)", nullptr, SUB_TRUST_BODY,
-					trustDesc2, 4, variables, 2, blocksX * 2, blocksY * 2, 8))
+				const bool fuseSubStillZero = settings.estStillZero && !matcherSkipped && a.luma && b.luma;
+				const bool subStillSame = a.luma == b.luma;
+				const bool subStillPicture = settings.pictureArea && picture;
+				pl_shader_desc trustDesc2[7];
+				int numTrustDesc2 = 0;
+				trustDesc2[numTrustDesc2++] = Sampled("sub_fwd", subSearch[0], false);
+				trustDesc2[numTrustDesc2++] = Sampled("sub_bwd", subSearch[1], false);
+				trustDesc2[numTrustDesc2++] = Sampled("field", field, false);
+				trustDesc2[numTrustDesc2++] = Storage("dst", subField);
+				const char* subTrustHeader = nullptr;
+				if (fuseSubStillZero)
+				{
+					trustDesc2[numTrustDesc2++] = Sampled("luma_a", a.luma, false);
+					if (!subStillSame)
+						trustDesc2[numTrustDesc2++] = Sampled("luma_b", b.luma, false);
+					if (subStillPicture)
+						trustDesc2[numTrustDesc2++] = Sampled("picture", picture, false);
+					static ShaderHeaderCache subTrustHeaders;
+					const uint32_t stKey = 1u | (subStillSame ? 2u : 0u) | (subStillPicture ? 4u : 0u);
+					subTrustHeader = subTrustHeaders.Get(stKey, [&]() {
+						return std::string("#define WITH_STILL_ZERO 1\n") +
+							(subStillSame ? "#define luma_b luma_a\n" : "") +
+							(subStillPicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
+					});
+				}
+				if (!Dispatch("VideoProcessor de-judder: sub-block trust (11a E2)", subTrustHeader, SUB_TRUST_BODY,
+					trustDesc2, numTrustDesc2, variables, 2, blocksX * 2, blocksY * 2, 8))
 					return false;
-				if (settings.estStillZero && !matcherSkipped && !StillZero(subField, stillSub, a, b, blocksX * 2, blocksY * 2, 8, true))
+				if (settings.estStillZero && !matcherSkipped && !fuseSubStillZero &&
+					!StillZero(subField, stillSub, a, b, blocksX * 2, blocksY * 2, 8, true))
 					return false;
 			}
 			const float motionLo = settings.motionScaleLo;

@@ -620,6 +620,7 @@ namespace Dejudder
 		void ForgetHistory()
 		{
 			previousValid = false;
+			previousPendingSwap = false;
 			holdResetPending = true;
 			keptSequence = 0;
 			if (fadeState)
@@ -655,6 +656,7 @@ namespace Dejudder
 			{
 				inner.reset();
 				previousValid = false;
+				previousPendingSwap = false;
 			}
 			// H2's state belongs to the old settings (audit 2026-10-14).
 			if (value.holdHysteresis != settings.holdHysteresis || value.estSplit != settings.estSplit)
@@ -771,6 +773,7 @@ namespace Dejudder
 		pl_tex ofNone = nullptr;                            // bound in their place when there are none
 		pl_tex previousSearch[2] = { nullptr, nullptr };    // 11a: last frame's searches
 		bool previousValid = false;
+		bool previousPendingSwap = false;                 // pass consolidation: swap forward/backward into previousSearch on next Estimate instead of CopyPair
 		pl_tex qpelField = nullptr;                         // 11a E3: before D3
 		pl_tex subField = nullptr;                          // 11a E2
 		pl_tex subSearch[2] = { nullptr, nullptr };         // 11a E2: the split searches
