@@ -2704,6 +2704,86 @@ namespace TdV2SchedulerConfigNs
 				Assert::IsFalse(prob.empty());
 			}
 		}
+
+		// =========================================================================
+		// 11. Owner 2026-12-09 TD Pre-Compute Contract: Unified Horizon Ladder
+		//     (H0 -> H1 -> H2 render-assist -> H3 backward-only -> H4 2-frame carry -> Passthrough)
+		// =========================================================================
+		TEST_METHOD(UnifiedHorizonLadderStepsDownAssistsRecoversAndUnifiesLowLatency)
+		{
+			UnifiedHorizonLadder ladder;
+			StandInRegistry si;
+			HorizonInput in;
+			in.targetLeadE = 4;
+
+			// H0: Full pre-compute lead active.
+			HorizonDecision d = ladder.Step(in, &si);
+			Assert::IsTrue(d.level == HorizonLevel::FullH0 && d.activeLeadE == 4 && !d.backwardOnly && !d.allowRenderAssist,
+				L"H0: clean spare frames hold full targetLeadE=4");
+			Assert::IsFalse(si.IsActive(StandInKind::LeadReduced));
+
+			// H2 (Render Assist): farthest derivative missed spare slot, render has slack -> assist once AND trim E: 4 -> 3.
+			HorizonInput missAssist = in;
+			missAssist.farthestDerivativeMissing = true;
+			missAssist.renderHeadroomAllowsAssist = true;
+			d = ladder.Step(missAssist, &si);
+			Assert::IsTrue(d.level == HorizonLevel::RenderAssistH2 && d.allowRenderAssist && d.activeLeadE == 3,
+				L"H2: transient miss with render slack grants render assist and trims forward lead 4->3");
+			Assert::AreEqual(1ull, ladder.RenderAssistCount());
+			Assert::IsTrue(si.IsActive(StandInKind::LeadReduced), L"H2 must visibly engage LeadReduced");
+
+			// H1 -> H3 under sustained spare pressure (3 -> 2 -> 1 -> 0 backward-only).
+			HorizonInput tight = in;
+			tight.spareBudgetShort = true;
+			Assert::AreEqual(2, ladder.Step(tight, &si).activeLeadE);
+			Assert::AreEqual(1, ladder.Step(tight, &si).activeLeadE);
+			d = ladder.Step(tight, &si);
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && d.activeLeadE == 0 && d.backwardOnly && !d.allowRenderAssist,
+				L"H3: sustained spare pressure smoothly degrades to backward-only E=0");
+
+			// Damped recovery: fewer than kRecoveryStableFrames clean frames must NOT bounce E back up yet;
+			// the kRecoveryStableFrames-th clean frame steps E up by +1 (0 -> 1).
+			for (int i = 0; i < UnifiedHorizonLadder::kRecoveryStableFrames - 1; ++i)
+				Assert::AreEqual(0, ladder.Step(in, &si).activeLeadE, L"recovery must be damped before kRecoveryStableFrames");
+			d = ladder.Step(in, &si);
+			Assert::IsTrue(d.level == HorizonLevel::TrimmedH1 && d.activeLeadE == 1,
+				L"kRecoveryStableFrames clean frames step activeLeadE 0 -> 1");
+
+			// H4 Late Carry (max 2 frames) -> Passthrough on frame 3, and immediate passthrough on scene cut.
+			HorizonInput overload = in;
+			overload.renderBudgetExceeded = true;
+			d = ladder.Step(overload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::LateCarryH4 && d.allowLateCarry && d.lateStreak == 1);
+			d = ladder.Step(overload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::LateCarryH4 && d.allowLateCarry && d.lateStreak == 2);
+			d = ladder.Step(overload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && !d.allowLateCarry,
+				L"H4 must expire to passthrough after kMaxLateCarryFrames=2");
+			Assert::IsTrue(si.IsActive(StandInKind::LateCarryExpired));
+
+			// Negative control: scene cut during overload expires immediately on frame 1 (no stale carry across cut).
+			ladder.Reset(4);
+			HorizonInput cutOverload = overload;
+			cutOverload.sceneCut = true;
+			d = ladder.Step(cutOverload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && !d.allowLateCarry,
+				L"scene cut during overload must immediately pass through delta=0");
+
+			// Unified Low-Latency / Games & Competitive controls on the exact same ladder.
+			HorizonInput gamesOn = in;
+			gamesOn.latencyMode = VpSkeleton::Admission::LatencyMode::Games;
+			gamesOn.tdGamesMode = true;
+			d = ladder.Step(gamesOn, &si);
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && d.activeLeadE == 0 && d.backwardOnly,
+				L"Games with tdGamesMode=true uses the exact same H3 backward-only E=0 state");
+
+			HorizonInput comp = in;
+			comp.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			comp.tdGamesMode = true;
+			d = ladder.Step(comp, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && d.activeLeadE == 0,
+				L"Competitive mode forces PassthroughOff even if tdGamesMode=true");
+		}
 	};
 } // namespace TdV2SchedulerConfigNs
 } // namespace Tests
