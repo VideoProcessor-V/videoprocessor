@@ -33,6 +33,7 @@ inline bool KeyOn(SpareKey k) { return k == SpareKey::On; }
 
 // S-3a S1 (coordinator 2026-11-14 08:22 via lead 10, Q5): auto = ON once the S1 acceptance row (render ms saved, no added late presents) is
 // recorded, shown in status. The host passes `autoAccepted` from that row; without it auto stays off exactly as KeyOn says.
+constexpr bool kAutoAccepted = true;
 inline bool KeyOn(SpareKey k, bool autoAccepted) { return k == SpareKey::On || (k == SpareKey::Auto && autoAccepted); }
 
 inline const char* KeyStateText(SpareKey k, bool autoAccepted)

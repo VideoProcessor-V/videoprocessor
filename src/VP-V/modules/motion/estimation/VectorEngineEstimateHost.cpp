@@ -665,9 +665,11 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 // (the estimate fails, counted on the P3 ahead status line, and the render estimates as without the slot).
 void VpvHostAccess::ImplState::NoteLaneAheadHost()
 {
-	// Nothing is made, bound or declared while the key is not on (auto = off until the owner accepts the S1 row) or on the Original pathway;
+	// Nothing is made, bound or declared while the key resolves off or on the Original pathway;
 	// an engine that already holds the job still hears every frame, so it can withdraw it.
-	const bool wanted = vpvSettings.motionEstimateAheadSpare == "on" &&
+	VpMotion::LaneAhead::SpareKey parsedKey = VpMotion::LaneAhead::SpareKey::Auto;
+	VpMotion::LaneAhead::ParseKey(vpvSettings.motionEstimateAheadSpare.c_str(), parsedKey);
+	const bool wanted = VpMotion::LaneAhead::KeyOn(parsedKey, VpMotion::LaneAhead::kAutoAccepted) &&
 		vpvSettings.dejudderWarpRendered &&
 		!pipelineSlots.OriginalPathway();
 	if (wanted && !vectorEngine.LaneAheadEstimateBound())

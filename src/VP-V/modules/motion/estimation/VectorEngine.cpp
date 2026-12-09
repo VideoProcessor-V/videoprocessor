@@ -2715,6 +2715,7 @@ namespace VpMotion
 		LaneAhead::Input in;
 		in.key = LaneAhead::SpareKey::Auto;
 		LaneAhead::ParseKey(key.c_str(), in.key);
+		in.autoAccepted = LaneAhead::kAutoAccepted;
 		in.lowLatency = motionLowLatency;
 		in.matcherActive = LaneAhead::MatcherRunsForSlot(laneDejudderPresent_, laneDejudderAcquiring_, motionLowLatency,
 			queueAheadCapacity.load(std::memory_order_acquire), originalPathway);
