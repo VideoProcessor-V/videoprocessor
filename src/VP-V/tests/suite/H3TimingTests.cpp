@@ -15,6 +15,7 @@
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
 #include <VP-V/modules/motion/estimation/MotionEngineIdle.h>
+#include <VP-V/modules/motion/estimation/MotionEngineLifecycle.h>
 #include <VP-V/modules/input/queue_timing/PulldownDetector.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 
@@ -363,6 +364,222 @@ namespace Tests
             Assert::IsFalse(ExplicitZeroLookahead("4"));
             Assert::IsFalse(ExplicitZeroLookahead("auto"));
             Assert::IsTrue(std::string(QueueLookahead::kExplicitZeroLookaheadNotice).find("Auto") != std::string::npos);
+        }
+    };
+
+    // Vector Engine Phase 1: single MatcherLifecycle owner for kUserMotionMatcher VRAM accounting,
+    // idle demotion, re-activation, and emergency low-VRAM keeper policy.
+    TEST_CLASS(MotionEngineLifecycleTests)
+    {
+    public:
+        struct VramUsersGuard
+        {
+            VramUsersGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+            ~VramUsersGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+        };
+
+        static uint64_t MatcherHeldBytes(const VpSkeleton::VramUsers::Snapshot& snap)
+        {
+            for (const auto& h : snap.heldById)
+                if (h.first == VpSkeleton::kUserMotionMatcher)
+                    return h.second;
+            return 0;
+        }
+
+        TEST_METHOD(LifecycleTransitionsTrackVramUsersAndPreventSplitBrain)
+        {
+            VramUsersGuard guard;
+            VpSkeleton::VramUsers& vram = VpSkeleton::VramUsers::Instance();
+            VpMotion::MatcherLifecycle lc;
+            const int owner = 0;
+
+            Assert::AreEqual(0, lc.DeclaredWidth());
+            Assert::AreEqual(0, lc.DeclaredHeight());
+            Assert::IsFalse(lc.Active());
+            Assert::AreEqual(0ull, lc.Creates());
+            Assert::AreEqual(uint64_t(0), MatcherHeldBytes(vram.Take()), L"unloaded matcher declares no VRAM");
+
+            // Create at 1080p: declares IdleBytes(1920, 1080) and marks active.
+            Assert::AreEqual(1ull, lc.OnCreated(&owner, 1920, 1080, vram));
+            Assert::AreEqual(1920, lc.DeclaredWidth());
+            Assert::AreEqual(1080, lc.DeclaredHeight());
+            Assert::IsTrue(lc.Active());
+            {
+                const auto snap = vram.Take();
+                Assert::AreEqual(MotionEngineIdle::IdleBytes(1920, 1080), MatcherHeldBytes(snap));
+                Assert::IsTrue(snap.unpopulated.empty(), L"declared active matcher must not be unpopulated");
+            }
+
+            // Steady-state frame at same dimensions is a no-op (does not bump VramUsers version).
+            const uint64_t vSteady = vram.Version();
+            Assert::IsFalse(lc.EnsureActive(&owner, 1920, 1080, vram));
+            Assert::AreEqual(vSteady, vram.Version());
+
+            // Source dimension change refreshes VramUsers to 4K bytes.
+            Assert::IsTrue(lc.EnsureActive(&owner, 3840, 2160, vram));
+            Assert::AreEqual(3840, lc.DeclaredWidth());
+            Assert::AreEqual(2160, lc.DeclaredHeight());
+            Assert::AreEqual(MotionEngineIdle::IdleBytes(3840, 2160), MatcherHeldBytes(vram.Take()));
+
+            // Idle demotion clears both VramUsers::active AND local active_ atomically, while keeping bytes declared.
+            const uint64_t vBeforeIdle = vram.Version();
+            lc.OnConsumersIdled(&owner, vram);
+            Assert::IsFalse(lc.Active());
+            Assert::IsTrue(vram.Version() > vBeforeIdle, L"idle demotion must update VramUsers active state");
+            Assert::AreEqual(MotionEngineIdle::IdleBytes(3840, 2160), MatcherHeldBytes(vram.Take()),
+                L"idle matcher stays loaded in VRAM");
+
+            // Re-activation at the SAME dimensions must detect !Active() and re-mark VramUsers active.
+            const uint64_t vBeforeReactivate = vram.Version();
+            Assert::IsTrue(lc.EnsureActive(&owner, 3840, 2160, vram));
+            Assert::IsTrue(lc.Active());
+            Assert::IsTrue(vram.Version() > vBeforeReactivate, L"re-activation must restore VramUsers active flag");
+
+            // Full release clears tracked state and removes kUserMotionMatcher from VramUsers.
+            lc.OnReleased(&owner, vram);
+            Assert::AreEqual(0, lc.DeclaredWidth());
+            Assert::AreEqual(0, lc.DeclaredHeight());
+            Assert::IsFalse(lc.Active());
+            Assert::AreEqual(1ull, lc.Creates(), L"create counter is monotonic across releases");
+            {
+                const auto snap = vram.Take();
+                Assert::AreEqual(uint64_t(0), MatcherHeldBytes(snap), L"released matcher leaves no VramUsers bytes");
+                Assert::IsTrue(snap.unpopulated.empty(), L"released matcher leaves no dangling active mark");
+            }
+        }
+
+        TEST_METHOD(EmergencyBudgetPollAndIdleDecisionEnforce95PercentValveAndCooldown)
+        {
+            const uint64_t mb = 1024ull * 1024ull;
+            const uint64_t budget = 4096ull * mb;
+            VpMotion::MatcherLifecycle lc;
+            int queryCalls = 0;
+
+            // Negative control at 80% VRAM: idle matcher stays loaded (no 80% governor teardown).
+            const auto p80 = lc.PollBudget(3840, 2160, true, 1.0, [&](uint64_t& u, uint64_t& b) {
+                ++queryCalls;
+                u = 3276ull * mb;   // ~80%
+                b = budget;
+                return true;
+            });
+            Assert::IsTrue(p80.polled && p80.reported);
+            Assert::IsFalse(p80.pressured);
+            Assert::IsFalse(p80.vramRelease);
+            Assert::AreEqual(1, queryCalls);
+            const auto keep80 = lc.DecideIdle(true, true, true, false);
+            Assert::IsTrue(keep80.keepForGaps);
+            Assert::IsFalse(keep80.shouldRelease);
+            Assert::IsFalse(keep80.shouldLogPressureRelease);
+
+            // Sub-1-second poll is rate-limited without querying DXGI.
+            const auto pSkip = lc.PollBudget(3840, 2160, true, 1.5, [&](uint64_t&, uint64_t&) {
+                ++queryCalls;
+                return true;
+            });
+            Assert::IsFalse(pSkip.polled);
+            Assert::AreEqual(1, queryCalls);
+
+            // Emergency >= 95% VRAM pressure triggers release and logs once.
+            const auto p96 = lc.PollBudget(3840, 2160, true, 2.5, [&](uint64_t& u, uint64_t& b) {
+                ++queryCalls;
+                u = 3950ull * mb;   // ~96.4%
+                b = budget;
+                return true;
+            });
+            Assert::IsTrue(p96.polled && p96.pressured);
+            Assert::IsFalse(p96.vramRelease, L"held matcher is not in VramRelease until actually released");
+            Assert::IsTrue(lc.VramReleaseActive(false), L"released matcher reports VramReleaseActive");
+            const auto rel1 = lc.DecideIdle(true, true, true, false);
+            Assert::IsFalse(rel1.keepForGaps);
+            Assert::IsTrue(rel1.shouldRelease);
+            Assert::IsTrue(rel1.shouldClearWarmPending);
+            Assert::IsTrue(rel1.shouldLogPressureRelease);
+            Assert::AreEqual(uint64_t(1), rel1.pressures);
+
+            // Repeated decision during same pressure episode does not re-log.
+            const auto rel2 = lc.DecideIdle(true, true, true, false);
+            Assert::IsTrue(rel2.shouldRelease);
+            Assert::IsFalse(rel2.shouldLogPressureRelease);
+
+            // Cooldown (< 30 s) keeps pressure latched even when VRAM drops; after 30 s with headroom it clears.
+            const auto pEarly = lc.PollBudget(3840, 2160, false, 15.0, [&](uint64_t& u, uint64_t& b) {
+                u = 1000ull * mb;
+                b = budget;
+                return true;
+            });
+            Assert::IsTrue(pEarly.pressured && pEarly.vramRelease);
+            const auto pRecovered = lc.PollBudget(3840, 2160, false, 33.0, [&](uint64_t& u, uint64_t& b) {
+                u = 2000ull * mb;
+                b = budget;
+                return true;
+            });
+            Assert::IsFalse(pRecovered.pressured);
+            Assert::IsFalse(pRecovered.vramRelease);
+            const auto warm = lc.DecideIdle(true, true, false, true);
+            Assert::IsTrue(warm.keepForGaps && warm.shouldWarm && !warm.shouldRelease);
+
+            // Allocation failure without DXGI budget reporting also pressures and recovers after cooldown.
+            VpMotion::MatcherLifecycle allocLc;
+            allocLc.NoteAllocationFailure(100.0);
+            Assert::IsTrue(allocLc.VramReleaseActive(false));
+            const auto pNoReport = allocLc.PollBudget(1920, 1080, false, 131.0, [&](uint64_t&, uint64_t&) {
+                return false;
+            });
+            Assert::IsTrue(pNoReport.polled && !pNoReport.reported);
+            Assert::IsFalse(pNoReport.pressured, L"unreported budget still allows cooldown recovery");
+        }
+
+        // Opus A-M1 / B-M7 regression proof: kUserMotionMatcher has two declarers (MatcherLifecycle non-sheddable
+        // floor + VectorEngine stepped ahead ring). Both declaration orders must merge to Tier::T1 with
+        // levels = { matcher + ring, matcher } so the ahead ring stays T1-sheddable without demoting or
+        // promoting the merged tier. (On pre-fix DeclareFixed Tier::T0, declaring matcher first forced merged
+        // tier to Tier::T0, violating VramGovernor.h:55.)
+        TEST_METHOD(MatcherAndAheadRingMergeAsTierT1RegardlessOfDeclarationOrder)
+        {
+            const uint64_t matcherBytes = MotionEngineIdle::IdleBytes(3840, 2160);
+            const uint64_t ringBytes = 48ull * 1024ull * 1024ull;
+            const int matcherOwner = 1;
+            const int ringOwner = 2;
+
+            auto checkOrder = [&](bool matcherFirst)
+            {
+                VramUsersGuard guard;
+                VpSkeleton::VramUsers& vram = VpSkeleton::VramUsers::Instance();
+                VpMotion::MatcherLifecycle lc;
+
+                auto declareRing = [&]() {
+                    vram.DeclareStepped(&ringOwner, VpSkeleton::kUserMotionMatcher, ringBytes,
+                        VpSkeleton::Tier::T1, "ahead field ring off (render-time estimate runs)");
+                    vram.MarkActive(&ringOwner, VpSkeleton::kUserMotionMatcher, true);
+                };
+
+                if (matcherFirst)
+                {
+                    lc.OnCreated(&matcherOwner, 3840, 2160, vram);
+                    declareRing();
+                }
+                else
+                {
+                    declareRing();
+                    lc.OnCreated(&matcherOwner, 3840, 2160, vram);
+                }
+
+                const auto snap = vram.Take();
+                const VpSkeleton::VramUser* merged = nullptr;
+                for (const auto& u : snap.users)
+                    if (u.id == VpSkeleton::kUserMotionMatcher)
+                        merged = &u;
+                Assert::IsNotNull(merged);
+                Assert::AreEqual(int(VpSkeleton::Tier::T1), int(merged->tier),
+                    matcherFirst ? L"matcher-first must still merge as Tier::T1" : L"ring-first must merge as Tier::T1");
+                Assert::AreEqual(size_t(2), merged->levels.size(), L"merged user must preserve stepped levels");
+                Assert::AreEqual(matcherBytes + ringBytes, merged->levels[0], L"full level = matcher + ahead ring");
+                Assert::AreEqual(matcherBytes, merged->levels[1], L"shed level preserves non-sheddable matcher floor");
+                Assert::AreEqual(matcherBytes + ringBytes, MatcherHeldBytes(snap));
+            };
+
+            checkOrder(true);
+            checkOrder(false);
         }
     };
 }

@@ -678,10 +678,10 @@ namespace VideoProcessorTest
 		// SW-COLOUR S05 N12: the achromatic-neutral bound of the 4096-code ramp
 		// (TwelveBitMonotonic4096CodeRampAtPreOutputWithFloat32Fbo), derived PER CODE instead of one flat bound.
 		// - The hook's fp32 arithmetic (identical on both lanes: the same DV trims.glsl): dv_lms / dv_ilms with
-		//   ||dv_ilms||_inf = 6.0145 plus the PQ pow ULP -> <= 5e-5 between two channels (the Beta lane's derivation,
-		//   P7-04 05-#7b, unchanged).
+		//   ||dv_ilms||_inf = 6.0145 plus the PQ pow ULP between two channels: 5e-5 under IEEE fp32 pow (WARP), raised
+		//   2026-12-09 to the derived D3D11 SM5.0 SFU bound 7.201e-5 (hardware pow = exp2/log2, 2^-21; see RampNeutralBound).
 		// - The FBO storage: rgba32f (Beta, PL_RENDER_PARAMS_*FBO_FLOAT32): one binary32 ULP(v) <= 2^-24 for v < 1, inside
-		//   the fp32 term above, so the Beta bound stays 5e-5. rgba16f (standard libplacebo-360): two channels of a
+		//   the fp32 term above, so the Beta bound is the hook term alone. rgba16f (standard libplacebo-360): two channels of a
 		//   neutral pixel round to the same or to adjacent binary16 values: <= 1 binary16 ULP(v), v the larger channel.
 		//   The hook is a near-identity on neutral pixels (neutral trims, identity tone curve), so its output lands back
 		//   on those grid values and the output FBO's rounding adds no further step.
@@ -699,9 +699,12 @@ namespace VideoProcessorTest
 
 		inline float RampNeutralBound(float v)
 		{
-			// D3D11 SM5.0 hardware SFU precision for log2/exp2 (which implement pow() in PQ encode/decode)
-			// is 21-bit mantissa (2^-21). Across two PQ round-trips (tone-mapping LUT + DV trims.glsl) and
-			// two channels through dv_ilms (||dv_ilms||_inf = 6.0145, PQ inverse-m1 = 16384/2610 = 6.2774):
+			// Owner-approved 2026-12-09 (logged for Claude Code assessment; replaces the flat 5e-5 that the RTX 3050 Ti exceeded at
+			// c = 2310 by dRG = 5.2e-5 even with the vpv_identity_pq_passthrough opt-in on): DV trims.glsl encodes / decodes PQ with
+			// GLSL pow() (trims.glsl:474-483), which D3D11 SM5.0 hardware lowers to the SFU exp2(y * log2(x)) with a 21-bit
+			// mantissa (2^-21; WARP evaluates IEEE-754 fp32 on the CPU, which is why WARP stayed under 5e-5). Across two PQ
+			// round-trips (tone-mapping LUT + DV trims.glsl) and two channels through dv_ilms (||dv_ilms||_inf = 6.0145, PQ
+			// inverse-m1 = 16384/2610 = 6.2774):
 			//   4 * 6.0145 * (16384 / 2610) * 2^-21 = 7.201e-5 (still >3x below one 12-bit code 1/4095 = 2.442e-4).
 			constexpr float kSm5SfuUlp = 1.0f / 2097152.0f;
 			constexpr float kDvIlmsInfNorm = 6.0145f;
@@ -960,6 +963,10 @@ namespace VideoProcessorTest
 				out.color.hdr.max_luma = dstMaxNits;
 
 				pl_color_map_params cmap = pl_color_map_default_params;
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+				// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+				cmap.vpv_identity_pq_passthrough = true;
+#endif
 				cmap.tone_mapping_function = &DvDolbyStyle::Function();
 				cmap.contrast_recovery = 0.0f;
 				if (lutSize > 0)
@@ -991,11 +998,11 @@ namespace VideoProcessorTest
 				AssertAllRgbFinite(dlBuf, L"4096-code DV ramp float32");
 
 				// P7-04 (05-#7b): derived achromatic neutral bound across the 4096-code ramp:
-				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 5e-5f.
+				// - Beta (rgba32f FBO): fp32 dv_lms/dv_ilms (||dv_ilms||_inf = 6.0145) + PQ pow ULP -> <= 7.201e-5f (SM5.0 SFU pow).
 				// - Standard libplacebo-360 (rgba16f intermediate FBO): was 1 binary16 ULP in [0.5, 1.0) (2^-11 = 1/2048)
 				//   + fp32 transcendental margin (1e-4f) -> (1.0f / 2048.0f) + 1e-4f = 5.88e-4f for every code.
-				// SW-COLOUR S05 N12: per code now, RampNeutralBound(v) = binary16 ULP(v) + the 5e-5 fp32 hook error on the
-				// standard lane (the Beta lane is unchanged at 5e-5); derivation at RampNeutralBound.
+				// SW-COLOUR S05 N12: per code now, RampNeutralBound(v) = binary16 ULP(v) + the fp32 hook error on the
+				// standard lane (the Beta lane: the hook error alone); derivation at RampNeutralBound.
 				std::vector<float> row(kWidth, 0.0f);
 				const size_t rowOffset = static_cast<size_t>(2) * kWidth * 4u;
 				for (int c = 0; c < kWidth; ++c)
@@ -1051,6 +1058,10 @@ namespace VideoProcessorTest
 					outP.color.hdr.min_luma = 0.005f;
 					outP.color.hdr.max_luma = 1000.0f;
 					pl_color_map_params cmapP = pl_color_map_default_params;
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+					// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+					cmapP.vpv_identity_pq_passthrough = true;
+#endif
 					cmapP.tone_mapping_function = &DvDolbyStyle::Function();
 					cmapP.contrast_recovery = 0.0f;
 					pl_render_params paramsP = pl_render_fast_params;
@@ -1083,10 +1094,10 @@ namespace VideoProcessorTest
 
 				// SW-COLOUR S05 N12 negative control: ONE 12-bit code of green (1/4095 = 2.44e-4) at a LOW code must fail the
 				// per-code neutral bound. Code 120 (v = 0.0293, ~0.02 nits, above the 0.005-nit black of both ends, so the
-				// 1000 -> 1000 mapping is the identity there): RampNeutralBound(v) = 2^-16 + 5e-5 = 6.5e-5 on the standard
-				// lane, 5e-5 on Beta. The pipeline passes the green offset with derivative 1 (Pass A premise), so the
+				// 1000 -> 1000 mapping is the identity there): RampNeutralBound(v) = 2^-16 + 7.201e-5 = 8.7e-5 on the standard
+				// lane, 7.201e-5 on Beta (the derived SM5.0 SFU bound). The pipeline passes the green offset with derivative 1 (Pass A premise), so the
 				// observed dRG >= 2.44e-4 - (the pixel's own neutral error <= bound) > bound whenever 2.44e-4 > 2 x bound
-				// (1.3e-4 standard, 1e-4 Beta): the perturbation must be caught. The old standard-lane flat bound
+				// (1.75e-4 standard, 1.44e-4 Beta): the perturbation must be caught. The old standard-lane flat bound
 				// (1/2048 + 1e-4 = 5.88e-4) was above 2.44e-4: it could not see this.
 				{
 					constexpr int kLowCode = 120;
@@ -1115,6 +1126,10 @@ namespace VideoProcessorTest
 					outL.color.hdr.min_luma = 0.005f;
 					outL.color.hdr.max_luma = 1000.0f;
 					pl_color_map_params cmapL = pl_color_map_default_params;
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+					// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+					cmapL.vpv_identity_pq_passthrough = true;
+#endif
 					cmapL.tone_mapping_function = &DvDolbyStyle::Function();
 					cmapL.contrast_recovery = 0.0f;
 					pl_render_params paramsL = pl_render_fast_params;
@@ -1267,6 +1282,10 @@ namespace VideoProcessorTest
 				out8.color.hdr.max_luma = 1000.0f;
 
 				pl_color_map_params cmap = pl_color_map_default_params;
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+				// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+				cmap.vpv_identity_pq_passthrough = true;
+#endif
 				cmap.tone_mapping_function = &DvDolbyStyle::Function();
 				cmap.contrast_recovery = 0.0f;
 

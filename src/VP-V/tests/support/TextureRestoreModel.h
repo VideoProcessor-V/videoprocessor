@@ -822,15 +822,16 @@ namespace TextureRestoreModel
 					newRef.at(tx, ty) = r;
 					const double bandRatio = (sN1 > 1e-6 * fg) ? (sN2 / sN1) : whiteR21;
 					const double gG = Clamp(std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0 + kGrainMargin))), 1.0, (std::min)(cap, 1.0 + kGrainGainBound));
-					double gT1 = Clamp(std::sqrt((r.y + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
+					// P-TD E4 (mirrors the REF shader): same-band Parseval spillover subtraction, lambda = n1Share / n1Share = 1.
+					const double r1Sig = (std::max)(r.y - (std::max)(r.x - sN1, 0.0), T1);
+					double gT1 = Clamp(std::sqrt((r1Sig + ft) / (T1 + kTextureMargin * sN1 + ft)), 1.0, cap);
 					double gT2 = Clamp(std::sqrt((r.z + ft) / (T2 + kTextureMargin * sN2 + ft)), 1.0, cap);
 					const double w = RampMath::Smoothstep<double>(kFocusLo, kFocusHi, F, RampMath::SmoothRule::Unguarded) * RampMath::Smoothstep<double>(kFocusLo, kFocusHi, r.w, RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kPullLo, kPullHi, F / (std::max)(r.w, 1e-30), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kMidLossLo, kMidLossHi, (T2 + ft) / (r.z + ft), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.z / (sN2 + sf), RampMath::SmoothRule::Unguarded) *
 						RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, T2 / (sN2 + sf), RampMath::SmoothRule::Unguarded);
-					const double w1 = w * RampMath::Smoothstep<double>(kTextureSigLo, kTextureSigHi, r.y / (r.x + sf), RampMath::SmoothRule::Unguarded);
-					gT1 = 1.0 + (gT1 - 1.0) * w1;
+					gT1 = 1.0 + (gT1 - 1.0) * w;
 					gT2 = 1.0 + (gT2 - 1.0) * w;
 					Vec4& g = newGains.at(tx, ty);
 					g.x = gG; g.y = gT1; g.z = gT2; g.w = sN1;
@@ -1251,7 +1252,9 @@ namespace TextureRestoreModel
 					newRef.at(tx, ty) = r;
 					const float bandRatioG = (sN1 > 1e-6f * fg) ? (sN2 / sN1) : whiteR21;
 					const float gG = (std::max)(1.0f, (std::min)((std::min)(capF, 1.0f + static_cast<float>(kGrainGainBound)), std::sqrt((r.x + fg) / ((sN1 + fg) * (1.0f + static_cast<float>(kGrainMargin))))));
-					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.y + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
+					// P-TD E4 (mirrors the REF shader): same-band Parseval spillover subtraction, lambda = n1Share / n1Share = 1.
+					const float r1Sig = (std::max)(r.y - (std::max)(r.x - sN1, 0.0f), T1);
+					const float gT1 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r1Sig + ft) / (T1 + static_cast<float>(kTextureMargin) * sN1 + ft))));
 					const float gT2 = (std::max)(1.0f, (std::min)(capF, std::sqrt((r.z + ft) / (T2 + static_cast<float>(kTextureMargin) * sN2 + ft))));
 					const float w = ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), F) *
 						ssF(static_cast<float>(kFocusLo), static_cast<float>(kFocusHi), r.w) *
@@ -1259,8 +1262,7 @@ namespace TextureRestoreModel
 						ssF(static_cast<float>(kMidLossLo), static_cast<float>(kMidLossHi), (T2 + ft) / (r.z + ft)) *
 						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.z / (sN2 + sigFloor)) *
 						ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), T2 / (sN2 + sigFloor));
-					const float w1 = w * ssF(static_cast<float>(kTextureSigLo), static_cast<float>(kTextureSigHi), r.y / (r.x + sigFloor));
-					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w1, 1.0f + (gT2 - 1.0f) * w, sN1 };
+					newGains.at(tx, ty) = FVec4{ gG, 1.0f + (gT1 - 1.0f) * w, 1.0f + (gT2 - 1.0f) * w, sN1 };
 				}
 			ref = newRef;
 			gains = newGains;

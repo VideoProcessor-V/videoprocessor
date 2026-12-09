@@ -37,11 +37,13 @@ namespace VideoProcessorTest
 				return text;
 			};
 
-			// 1. The mask hook alone does not change the picture (use 0.25f = limited 8-bit 70.75, away
-			//    from the exact 125.5 half-step midpoint where 1-pass vs 2-pass FP16 FBO rounds oppositely).
-			const std::vector<int> plain = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.25f, 1);
+			// 1. The mask hook alone does not change the picture. Input 0.5 = limited 8-bit 125.5, the exact half-step (the most
+			//    rounding-sensitive input: any change to c.rgb flips the code). Both renders keep libplacebo's intermediate FBOs
+			//    float32 (RenderTenBitSequence float32Fbo) so the hook's PL_HOOK_OUTPUT pass adds no binary16 rounding step the
+			//    plain render does not have; the comparison is of the hook's own effect on the picture only.
+			const std::vector<int> plain = fixture.RenderTenBitSequence({}, PL_COLOR_LEVELS_LIMITED, 0.5f, 1, nullptr, 8, true);
 			mask.SetFrame(fresh, whole, whole);
-			const std::vector<int> masked = fixture.RenderTenBitSequence({ mask.Get() }, PL_COLOR_LEVELS_LIMITED, 0.25f, 1);
+			const std::vector<int> masked = fixture.RenderTenBitSequence({ mask.Get() }, PL_COLOR_LEVELS_LIMITED, 0.5f, 1, nullptr, 8, true);
 			Assert::AreEqual(plain[0], masked[0], L"Writing the mask into alpha changed the picture");
 			Assert::IsTrue(mask.Applied() > 0, L"The mask hook did not run");
 

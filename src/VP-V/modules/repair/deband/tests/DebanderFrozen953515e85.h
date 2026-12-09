@@ -7,6 +7,11 @@
 // constants). It is the oracle of the pre-change behaviour on the lane-ON path (shared P10 + lane P11 + lane P12): that path runs
 // no private pass at 953515e85, so this one pass reproduces it exactly. Never production code; never edited to follow the
 // production shader (a change there that alters the lane-ON picture is exactly what the bit-identity test must catch).
+// ORACLE UPDATE (Owner-approved 2026-12-09, pending Claude Code register entry; NOT a verbatim 953515e85 copy any more): the
+// SPLIT lane-ON (P10_GRAIN) text carries the Milestone 4 (29e5ab846) hunks vs the true 953515e85 copy (3652c6112): the P10
+// band-slope bound uses the P10 base's own sigma (kSigmaBase = 2.5 -> thr^2 / (3.125 pi), the kBandMemo branch keeps
+// kSigmaLow = 6 -> thr^2 / (18 pi)), split_foot_low reads the P10 base bilinearly (p10_base_at / p10_base_dual_at) and
+// split_base_cov is the 4x4 central-difference tensor of GrainModel::DebandSplit. Every other line is still verbatim.
 #pragma once
 
 #include <VP-V/core/vprenderer/GrainPreserve.h>

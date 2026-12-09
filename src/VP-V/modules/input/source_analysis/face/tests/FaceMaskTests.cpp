@@ -954,6 +954,15 @@ namespace VideoProcessorTest
 				const AcquireResult afterOff = memo->Acquire(kFaceMask, 2u, AcquireForm::Cpu);
 				Assert::IsFalse(afterOff.Ok());
 				Assert::IsTrue(afterOff.cause == AcquireCause::NoOwnerFill, L"on -> off unregisters kFaceMask owner fill");
+				// Wait for the async reaper triggered by ApplySettings(0) to finish joining the retired producer
+				// before asserting "faces:" is gone (while pending > 0, SkeletonModule intentionally shows "Faces: stopping").
+				const auto tRetire = std::chrono::steady_clock::now();
+				while (FaceMask::RetireStatus().pending != 0 &&
+				       std::chrono::steady_clock::now() - tRetire < std::chrono::seconds(2))
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(5));
+				}
+				Assert::AreEqual(size_t(0), FaceMask::RetireStatus().pending, L"async reaper drained within bound");
 				h.DriveFrame(3);
 				Assert::IsTrue(h.StatusCommand().find("faces:") == std::string::npos);
 			}
@@ -1000,6 +1009,54 @@ namespace VideoProcessorTest
 				ParseFaceSkeletonCfg("[vpv]\npipeline_original_pathway = on\n[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n");
 			Assert::IsTrue(originalState.originalPathway, L"fixture: the Original pathway is read");
 			Assert::IsFalse(originalState.FaceWanted(), L"Original pathway: no faces whatever the (greyed) control left in the file");
+		}
+
+		TEST_METHOD(ReaperStateDestructorDetachesFinishedJoinableThreadWithoutTerminating)
+		{
+			// Regression proof for DLL-unload std::terminate (0xC0000409):
+			// When FaceMask::ReaperLoop exits after draining its queue, rs->thread stays joinable() == true
+			// until ShutdownReaper() joins it. If DLL unload destroys the static ReaperState without a
+			// prior ShutdownReaper(), ~ReaperState() must detach (never join under loader lock and never
+			// let ~std::thread() call std::terminate()).
+			std::atomic<bool> finished{ false };
+			{
+				FaceMask::ReaperState rs;
+				rs.thread = std::thread([&finished]() { finished.store(true, std::memory_order_release); });
+				const auto t0 = std::chrono::steady_clock::now();
+				while (!finished.load(std::memory_order_acquire) &&
+				       std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2))
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsTrue(finished.load(std::memory_order_acquire), L"worker exited cleanly");
+				Assert::IsTrue(rs.thread.joinable(), L"precondition: thread is still joinable on ReaperState destruction");
+			}
+			// Self-release path: static owner drops its shared_ptr while the worker thread still holds the
+			// last reference, so ~ReaperState() executes on rs->thread itself (must detach without deadlock/terminate).
+			// Capture atomics via shared_ptr so no stack reference can outlive the test frame after detach.
+			auto callerDropped = std::make_shared<std::atomic<bool>>(false);
+			auto selfDone = std::make_shared<std::atomic<bool>>(false);
+			{
+				auto rs = std::make_shared<FaceMask::ReaperState>();
+				rs->thread = std::thread([rs, callerDropped, selfDone]() {
+					const auto t0 = std::chrono::steady_clock::now();
+					while (!callerDropped->load(std::memory_order_acquire) &&
+					       std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2))
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+					selfDone->store(true, std::memory_order_release);
+				});
+				rs.reset();
+				callerDropped->store(true, std::memory_order_release);
+			}
+			const auto tSelf = std::chrono::steady_clock::now();
+			while (!selfDone->load(std::memory_order_acquire) &&
+			       std::chrono::steady_clock::now() - tSelf < std::chrono::seconds(2))
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(selfDone->load(std::memory_order_acquire), L"self-release path completed without deadlock or terminate");
 		}
 	};
 

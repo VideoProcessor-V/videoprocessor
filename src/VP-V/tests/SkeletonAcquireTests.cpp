@@ -973,9 +973,11 @@ namespace SkeletonAcquireTestsNs
 				});
 				offThread.join();
 				Assert::IsTrue(offHadDevice, L"owner GPU device attached on lazy create");
-				Assert::IsTrue(offRes.status == AcquireStatus::Unavailable &&
-					(offRes.cause == AcquireCause::WrongThread || offRes.cause == AcquireCause::NoGpuDispatcher),
-					L"negative control: off-thread worker MUST NOT acquire GPU dispatcher before render thread");
+				// SkeletonAcquire.cpp checks the form/render-thread gate (Gpu form without a declared render thread -> WrongThread)
+				// BEFORE gpuPresent_ (NoGpuDispatcher), and an off-thread MemoFor never declares a render thread
+				// (SkeletonModule.cpp), so the off-thread acquire is refused with exactly WrongThread and the GPU fill never runs.
+				Assert::IsTrue(offRes.status == AcquireStatus::Unavailable && offRes.cause == AcquireCause::WrongThread && gpuCalls == 0,
+					L"negative control: off-thread worker MUST NOT acquire GPU dispatcher before render thread (WrongThread, 0 GPU fills)");
 
 				// Now render thread calls MemoFor(1) -> PlanNoLaneGpu runs real QueryCard + SetGpuDispatcherPresent(true).
 				const Vpv::Skeleton::FrameMemo fmRender = sk.MemoFor(&negHost, 1);

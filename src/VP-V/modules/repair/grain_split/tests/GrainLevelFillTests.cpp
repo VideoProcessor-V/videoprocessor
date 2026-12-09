@@ -1256,6 +1256,14 @@ namespace VideoProcessorTest
 					Assert::IsTrue(gpuCroppedActive[idx + 0] >= grainFloor,
 						L"B2 cropped P10g: active border block must preserve planted grain N_b with zero bar bleed");
 					Assert::AreEqual(0.0f, gpuCroppedActive[idx + 1], 0.0f, L"active block temporal gate == 0");
+					// Retained share z = f'^2 N_b with f' = f in [0, 1] while g = 0 (GrainLevelGpu.h header): on an active
+					// border block it is finite and inside [0, N_b]; z == 0 is legitimate (f = 0 on a pure-grain block: the
+					// Wiener share keeps nothing), and it never exceeds N_b (successor of the pre-B2 bar-block ch2 == 0 check).
+					const float retEdge = gpuCroppedActive[idx + 2];
+					const std::wstring retMsg = L"B2 cropped P10g: active border retained share must satisfy 0 <= f'^2 N_b <= N_b (by=" +
+						std::to_wstring(activeEdgeBy) + L" bx=" + std::to_wstring(bx) + L" z=" + std::to_wstring(retEdge) +
+						L" N_b=" + std::to_wstring(gpuCroppedActive[idx + 0]) + L")";
+					Assert::IsTrue(std::isfinite(retEdge) && retEdge >= 0.0f && retEdge <= gpuCroppedActive[idx + 0], retMsg.c_str());
 					Assert::AreEqual(-1.0f, gpuCroppedActive[idx + 3], 0.0f, L"active block rho1 == -1");
 				}
 			}
@@ -1315,6 +1323,9 @@ namespace VideoProcessorTest
 				const double nFull = gpuFull[blkIdx];
 				minCroppedBorder = (std::min)(minCroppedBorder, nCrop);
 				maxUncroppedBorder = (std::max)(maxUncroppedBorder, nFull);
+				// Retained share z = f'^2 N_b (f' in [0,1]) follows N_b: the naive pass collapses it on the same blocks too.
+				Assert::IsTrue(gpuFull[blkIdx + 2u] < collapseCeil,
+					L"naive uncropped letterbox negative control must collapse the active-border retained share below 0.05 * sigma^2");
 				sumCroppedBorder += nCrop;
 				sumUncroppedBorder += nFull;
 			}

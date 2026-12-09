@@ -1362,6 +1362,28 @@ namespace DetailPulseTestsNs
 					Assert::IsTrue(debander.Apply(g.gpu, g.dispatch, PulseGpu::LumaFrame(tex), dp, cur, 0), W(debander.LastError().c_str()).c_str());
 					Assert::IsTrue(VpvTestSupport::PauseReason(debander).empty(), W(("served: " + VpvTestSupport::PauseReason(debander)).c_str()).c_str());
 					const Image debandedIn = g.Readback(cur.planes[0].texture);
+					if (mode == 0 && k == 0)
+					{
+						// Precondition (the fixture discriminates; CPU reference DetailPulseModel, the shader's tile measure and
+						// winsorised reduce): (1) the debanded frame is MEASURED (a tile at or above FloorEnergy(10)), else g = (1, 1)
+						// by the !measured branch and "debanded look-ahead: worst change 0" would be vacuous; (2) the raw look-ahead
+						// carries more band energy than the debanded frame (ratio > 1: the band energy the debander removed, so the
+						// raw negative control can raise the gain) AND within kAheadMaxRatio (the look-ahead gate accepts it).
+						const DetailPulseModel::Settings ms{};
+						const double mscale = DetailPulse::Scale(h);
+						auto statsOf = [&](const Image& y) {
+							return DetailPulseModel::Reduce(DetailPulseModel::Measure(DetailPulseModel::MakeBands(y, mscale), ms, nullptr, nullptr), ms);
+						};
+						const DetailPulseModel::FrameStats rawStats = statsOf(banded), debStats = statsOf(debandedIn);
+						const double rawE = rawStats.e1 + rawStats.e2, debE = debStats.e1 + debStats.e2;
+						const double ratio = rawE / (std::max)(debE, 1e-20);
+						char pre[240];
+						snprintf(pre, sizeof(pre), "precondition: raw E %.4f debanded E %.4f codes^2 (floor %.4f), raw / debanded %.4f (gate %.2f)",
+							rawE, debE, DetailPulse::FloorEnergy(10), ratio, DetailPulse::kAheadMaxRatio);
+						Logger::WriteMessage(pre);
+						Assert::IsTrue(debStats.measured, W(pre).c_str());
+						Assert::IsTrue(ratio > 1.0 && ratio <= DetailPulse::kAheadMaxRatio, W(pre).c_str());
+					}
 					if (k > 0)
 					{
 						if (debandAhead)

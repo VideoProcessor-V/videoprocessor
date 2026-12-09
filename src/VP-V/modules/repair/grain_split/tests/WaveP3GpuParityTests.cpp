@@ -2367,6 +2367,9 @@ namespace WaveP3GpuParityTestsNs
 						}
 					return r;
 				};
+				// expectRing: frame 2 (history: real gains) - the bars must reach the untouched reference (ring non-empty). Frame 1 has no
+				// history (restart: r = cur, every gain clamps to exactly 1), so the reference is the input on active rows either way and
+				// the ring is NECESSARILY empty - asserted strictly (ring == 0) together with GPU output == input below, never skipped.
 				auto assertCropParity = [&](const CropParity& r, const char* label, bool expectRing) {
 					char line[256];
 					std::snprintf(line, sizeof line, "%s: interior %zu px (worst %.6f codes, %zu over), ring %zu px (worst %.6f codes, %zu over)",
@@ -2374,6 +2377,9 @@ namespace WaveP3GpuParityTestsNs
 					Logger::WriteMessage((std::string(line) + "\n").c_str());
 					if (expectRing)
 						Assert::IsTrue(r.ring > 0u, Wide(std::string(label) + ": the bars must reach the untouched reference (ring non-empty)").c_str());
+					else
+						Assert::AreEqual(static_cast<size_t>(0), r.ring,
+							Wide(std::string(label) + ": no history, unit gains: the bars cannot reach the reference (ring empty)").c_str());
 					Assert::IsTrue(r.interior > 0u, Wide(std::string(label) + ": interior non-empty").c_str());
 					Assert::AreEqual(static_cast<size_t>(0), r.interiorViolations,
 						Wide(std::string(label) + ": interior within the derived FP32 bound; first " + r.firstInterior).c_str());
@@ -2393,8 +2399,25 @@ namespace WaveP3GpuParityTestsNs
 				TextureRestoreModel::Model cpuCropReplicated;
 				const Image rcpu1 = cpuCropReplicated.Frame(rep1, cp1);
 				const Image rcpu2 = cpuCropReplicated.Frame(rep2, cp2);
-				// Frame 1 has no history (gains = 1 everywhere -> cpu1 == rcpu1 == input on active rows, so ring == 0).
 				assertCropParity(cropParity(cropDark1, cpu1, rcpu1, f1Dark, rep1, 16), "cropped localSplit frame 1 (cropA)", false);
+				{
+					// Frame 1 (restart, unit gains): the GPU output is the input bit for bit on every active row (the stored R16 input
+					// read back through the same download as the output, so both sides carry identical unorm -> code conversion).
+					const Image in1 = DownloadR16AsTenBitCodes(gpu, dev.dispatch, t1Dark.tex);
+					size_t changed = 0;
+					std::string firstChanged;
+					for (int y = 16; y < H - 16; ++y)
+						for (int x = 0; x < W; ++x)
+							if (cropDark1.at(x, y) != in1.at(x, y) && changed++ == 0)
+							{
+								char where[160];
+								std::snprintf(where, sizeof where, "(%d,%d) gpu %.6f input %.6f", x, y, cropDark1.at(x, y), in1.at(x, y));
+								firstChanged = where;
+							}
+					Assert::AreEqual(static_cast<size_t>(0), changed,
+						Wide("cropped localSplit frame 1 (cropA): no history -> GPU output bit-identical to the input on active rows; first " +
+							firstChanged).c_str());
+				}
 				const CropParity p2 = cropParity(cropDark2, cpu2, rcpu2, f2DarkShift, rep2, 18);
 				assertCropParity(p2, "cropped localSplit frame 2 (cropB shifted 2px)", true);
 

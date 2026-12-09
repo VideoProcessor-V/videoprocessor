@@ -675,9 +675,12 @@ namespace
 		// code of one pixel per refresh.
 		// colorDepth 8 = VP's swapchain set-up (8-bit precision in 10 bits);
 		// 10 = a true 10-bit output (delta 5).
+		// float32Fbo: keep libplacebo's intermediate FBOs (incl. the PL_HOOK_OUTPUT get_tex() target) rgba32f where the
+		// build exposes it (PL_RENDER_PARAMS_FBO_FLOAT32 / PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32, the Beta libplacebo-388), so
+		// a hook pass adds no binary16 rounding step of its own (an exact 8-bit half-step input stays exact); default off.
 		std::vector<int> RenderTenBitSequence(const std::vector<const pl_hook*>& hooks,
 			enum pl_color_levels levels, float value, int frames, std::vector<int>* alphas = nullptr,
-			int colorDepth = 8)
+			int colorDepth = 8, bool float32Fbo = false)
 		{
 			pl_gpu gpu = m_d3d11->gpu;
 			pl_fmt sourceFormat = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
@@ -723,6 +726,13 @@ namespace
 			params.error_diffusion = nullptr;
 			params.hooks = hooks.empty() ? nullptr : hooks.data();
 			params.num_hooks = static_cast<int>(hooks.size());
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+			params.fbo_float32 = float32Fbo;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+			params.output_fbo_float32 = float32Fbo;
+#endif
+			(void)float32Fbo;
 			std::vector<int> codes;
 			for (int frame = 0; frame < frames; ++frame)
 			{
