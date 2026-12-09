@@ -102,7 +102,7 @@ if (p.x < sz.x && p.y < sz.y) {
     // band (band_memo_low); the host requires both the low band and shared P11 (P11_TENSOR) and returns any unserved plane unchanged
     // with a visible reason. Coherent P11 edges (eig_diff_p11 >= coh_hi * (tr_p11 + coh_eps)) use J_p11 directly; when P11 is
     // incoherent (either swamped by isotropic grain lmin_p11 > coh_eps or flat inside a wide low-contrast band plateau where
-    // low-band gradient energy stays within a 1-threshold step's Gaussian peak slope^2 = thr_codes^2 / (18*pi)), contour orientation
+    // low-band gradient energy stays within a 1-threshold step's Gaussian peak slope^2 = thr_codes^2 / (pi * SPLIT_BAND_HALF_SIGMA_SQ)), contour orientation
     // and coherence fall back inline to split_base_cov on the already-bound grain-free low band (clamped to active_rect, zero extra
     // pass, zero private texture). BTB/WTW values pass unclamped via additive c + w * (avg - base).
 #ifndef P11_TENSOR
@@ -154,17 +154,13 @@ if (p.x < sz.x && p.y < sz.y) {
     vec3 J = J_p11.xyz;
     // On incoherent P11 blocks, query the bound grain-free low band: accept unconditionally when P11 carries
     // isotropic noise (lmin_p11 > coh_eps), or on flat P11 blocks within a 1-threshold banding step's peak
-    // low-band half-res gradient squared (2 * thr_codes / (sqrt(2*pi) * sigma_full))^2:
-    // P10 base uses kSigmaBase = 2.5 full-res px (thr_codes^2 / (3.125*pi));
-    // kBandMemo low uses kSigmaLow = 6.0 full-res px (thr_codes^2 / (18*pi)) (BandFromBase.h:76-77).
+    // low-band half-res gradient squared (2 * thr_codes / (sqrt(2*pi) * sigma))^2 = thr_codes^2 / (pi * sigma^2 / 2), with sigma the
+    // bound low band's own full-res sigma (A-L1: host-injected SPLIT_BAND_HALF_SIGMA_SQ = sigma^2 / 2 from BandFromBase, never a
+    // GLSL literal): P10 base -> kSigmaBase = 2.5 (sigma^2 / 2 = 3.125); kBandMemo low -> kSigmaLow = 6.0 (sigma^2 / 2 = 18).
     if (eig_diff_p11 < coh_hi * (tr_p11 + coh_eps)) {
         vec3 J_low = split_base_cov(pos, ar_lo, ar_hi, along_step, code_scale * along_step, SPLIT_CU_ARGS);
         float thr_codes = thr * code_scale;
-#ifdef P10_GRAIN
-        float band_j_max = (thr_codes * thr_codes) / (3.125 * 3.14159265);
-#else
-        float band_j_max = (thr_codes * thr_codes) / (18.0 * 3.14159265);
-#endif
+        float band_j_max = (thr_codes * thr_codes) / (SPLIT_BAND_HALF_SIGMA_SQ * 3.14159265);
         if (lmin_p11 > coh_eps || (J_low.x + J_low.y) <= band_j_max)
             J = J_low;
     }
@@ -428,14 +424,33 @@ vec4 p10_base_rgb_at(vec2 sp, ivec2 hi, float cu0, float cu1, float cu2)
 		// Same low as the body: P10 base (+ Cr) or the half-resolution band.
 		// The shared kBandMemo low band at q (normalised half-plane coordinates): one R32F band for a luma plane (as before: the texture read
 		// itself), the three component bands of a one-plane RGB frame (CF-D D3; BAND_LOW_RGB) packed as x, y, z with w = 1 like a luma read.
+		// The read is an exact fp32 bilinear (texelFetch + mix, clamp-to-edge: the sampler's address mode) rather than the hardware
+		// linear filter: D3D11 hardware filters with only D3D11_SUBTEXEL_FRACTIONAL_BIT_COUNT = 8 fractional weight bits (WARP
+		// filters in fp32), so on hardware every low-band read carried a weight error of up to 2^-9 of the local texel step and the
+		// split's binary foot/edge-stop decisions flipped against GrainModel::DebandSplit (exact Bilinear) - the lane-OFF
+		// "within a code on 99 %" bound failed on the RTX 3050 Ti while passing on WARP. Same values as the P10 path's p10_base_at.
 		const char* const BM_LOW_AT_GLSL = R"GLSL(
-vec4 bm_low_at(vec2 q)
+vec4 bm_low_tap(ivec2 i)
 {
 #ifdef BAND_LOW_RGB
-    return vec4(texture(band_memo_low, q).x, texture(band_memo_low_g, q).x, texture(band_memo_low_b, q).x, 1.0);
+    return vec4(texelFetch(band_memo_low, i, 0).x, texelFetch(band_memo_low_g, i, 0).x, texelFetch(band_memo_low_b, i, 0).x, 1.0);
 #else
-    return texture(band_memo_low, q);
+    return texelFetch(band_memo_low, i, 0);
 #endif
+}
+vec4 bm_low_at(vec2 q)
+{
+    ivec2 bsz = textureSize(band_memo_low, 0);
+    ivec2 bhi = bsz - ivec2(1);
+    vec2 t = clamp(q * vec2(bsz) - vec2(0.5), vec2(0.0), vec2(bhi));
+    ivec2 i0 = ivec2(floor(t));
+    ivec2 i1 = min(i0 + ivec2(1), bhi);
+    vec2 fr = t - vec2(i0);
+    vec4 a = bm_low_tap(i0);
+    vec4 b = bm_low_tap(ivec2(i1.x, i0.y));
+    vec4 c0 = bm_low_tap(ivec2(i0.x, i1.y));
+    vec4 d0 = bm_low_tap(i1);
+    return mix(mix(a, b, fr.x), mix(c0, d0, fr.x), fr.y);
 }
 )GLSL";
 
@@ -1872,6 +1887,15 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			if (useSplit)
 			{
 				headerScratch += "#define SPLIT 1\n";
+				{
+					// A-L1: the band-slope bound's sigma^2 / 2 from the bound low band's own sigma (BandFromBase), never a GLSL literal:
+					// the P10 base is G(kSigmaBase) (2.5 -> 3.125), the kBandMemo low band G(kSigmaLow) (6 -> 18). %.9e round-trips the
+					// float exactly (3.125 -> 3.125000000e+00, 18 -> 1.800000000e+01), so the folded constant equals the former literals.
+					const double sigma = useP10 ? VpUnit::BandFromBase::kSigmaBase : VpUnit::BandFromBase::kSigmaLow;
+					char def[96];
+					snprintf(def, sizeof(def), "#define SPLIT_BAND_HALF_SIGMA_SQ %.9e\n", 0.5 * sigma * sigma);
+					headerScratch += def;
+				}
 				headerScratch += AlongWeightsGlsl();
 				if (useP10)
 				{

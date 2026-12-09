@@ -14,8 +14,11 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\MotionAheadProducer.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\longpair\LongPairService.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\VectorEngine.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\EngineKeeperHost.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\VectorEngineEstimateHost.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\VectorEngineExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\consumers\DejudderExtension.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\consumers\DejudderPolicyRunnerHost.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\presentation\PresenterExtension.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\presentation\RenderAheadHostSteps.cpp" />
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\output\presentation\PresentationHostHelpers.cpp" />

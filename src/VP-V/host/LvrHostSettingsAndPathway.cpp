@@ -614,6 +614,8 @@ void VpvHostAccess::OnGpuCreated(void* h, const void* gpu, ID3D11Device* device)
 	if (originalPathway)
 		return;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	if (s.gpuCreatedNotified)
+		return;   // Opus A-M4: prevent double GpuCreated delivery if UpdatePipelineSlots replayed it first
 	s.InvalidateOutputDepthCache();
 	s.delaySwapchainFrames.store(
 		static_cast<int>(s.bill.appliedPresentationDepth),

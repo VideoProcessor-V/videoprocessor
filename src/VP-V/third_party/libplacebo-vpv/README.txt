@@ -48,3 +48,16 @@ DLL SHA256: 2208732b6fb9f7a768f1ae8b9f86ce5e7e1d717bfd79ba48d81bdf0416785b39
 Complete patched source archive SHA256: 1c835fe2d853ce76cb3d02fdc24256d44997f9680fc5500ec7bb8a368c89eedc
 API 388 fixed the output encoding after PRE_OUTPUT hooks, so VP's
 OutputEncodingRepair stays off. GPU check (pending, coordinator): BetaGpuTests code 40 -> 40, 980 -> 980.
+
+Patch 0005 gated (2026-12-09, audit A-H1): the identity PQ pass-through is now
+opt-in via pl_color_map_params.vpv_identity_pq_passthrough (default false,
+appended after the deprecated fields so every upstream field keeps its offset;
+feature macro PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH). Callers that do
+not set it (Bill's code, the Original pathway) get upstream's round-trip bit for
+bit; only the VP-V pathway opts in (CoreSegments.inl). The patched header ships
+as include/libplacebo/shaders/colorspace.h (overrides 3rdparty/libplacebo-beta;
+otherwise identical to it). Rebuilt from the same source + 0001-0005 with the same
+toolchain/options (ninja incremental: colorspace.c, renderer.c and dependents).
+Exports unchanged (540); lib/libplacebo-388.lib unchanged.
+DLL SHA256: 57c0eb5e6e6daa6c61292cb62e4ac05b7ef849c2a8c2f6fc0378e7366c9725d5
+(supersedes the 2208732b... DLL above).

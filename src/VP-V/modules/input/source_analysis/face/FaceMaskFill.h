@@ -429,6 +429,14 @@ namespace FaceMask
 		std::atomic<size_t> pending{ 0 };     // retired, not yet joined
 		std::atomic<uint64_t> overdue{ 0 };   // shutdown waits that exceeded their bound
 		std::atomic<int> liveThreads{ 0 };
+
+		~ReaperState()
+		{
+			// Never join inside a static destructor (DllMain DLL_PROCESS_DETACH holds the OS loader lock).
+			// Normal shutdown drains and joins via ShutdownReaper() prior to DLL unload.
+			if (thread.joinable())
+				thread.detach();
+		}
 	};
 
 	inline const std::shared_ptr<ReaperState>& Reaper()

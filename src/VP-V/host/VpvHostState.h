@@ -728,7 +728,6 @@ struct VpvHostAccess::ImplState
 	bool& vpTimelineActive = dejudderPolicy.vpTimelineActive;
 	bool& vpSkipOutput = dejudderPolicy.vpSkipOutput;
 	double& vpOutputPhase = dejudderPolicy.vpOutputPhase;
-	unsigned long long motionEngineIdleReleasesLogged = 0;
 	unsigned long long dejudderEstimates = 0;
 	unsigned long long dejudderFailures = 0;
 	HdrPeakAnalysisCrop::TrustedPicture dejudderPicture;

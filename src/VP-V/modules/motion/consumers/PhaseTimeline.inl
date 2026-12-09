@@ -208,10 +208,7 @@ void VpvHostAccess::ImplState::ReleaseDejudder()
 	frameInterpolator.reset();
 	dejudder.reset();
 	Vpv::MotionHost::ResetCameraBlend(this);
-	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserMotionMatcher);   // W2-C1 C1-3: the matcher's memory is freed
-	vectorEstimate.declaredMatcherW = 0;
-	vectorEstimate.declaredMatcherH = 0;
-	vectorEstimate.declaredMatcherActive = false;
+	vectorEstimate.motionLifecycle.OnReleased(this);   // W2-C1 C1-3 / Vector Engine Phase 1: release kUserMotionMatcher + state
 	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserInterpolator);    // W23-IR-H5
 	VpMotion::SyncPolicyMotionWarpRelease(VpMotion::DecisionOutcome::ReleaseBranch,
 		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });

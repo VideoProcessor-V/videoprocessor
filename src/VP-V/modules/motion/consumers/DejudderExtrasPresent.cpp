@@ -1470,7 +1470,8 @@ namespace Vpv
 			pl_tex (&nextTextures)[2], pl_tex& rgbScratch, pl_tex (&aheadTextures)[2],
 			::Dejudder::AheadSchedule& ahead)
 		{
-			VpSkeleton::VramUsers::Instance().MarkActive(owner, VpSkeleton::kUserMotionMatcher, false);
+			// Vector Engine Phase 1: MatcherLifecycle::OnConsumersIdled owns kUserMotionMatcher demotion;
+			// ReleaseIdleConsumers sheds only consumer-side buffers and kUserInterpolator.
 			extras.dejudderCache.Release();
 			extras.dejudderRenderedWarp.reset();
 			extras.dejudderVectorField.reset();

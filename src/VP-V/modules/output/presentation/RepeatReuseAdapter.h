@@ -18,6 +18,7 @@
 #include "RepeatReusePolicy.h"
 #include "TemporalShaders.h"
 
+#include <DebugLog.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 
@@ -113,7 +114,10 @@ namespace VpRepeatReuse
 				pl_mpv_user_shader_destroy(&m_probe);
 			m_mpvHookFn = nullptr;
 			m_gpu = nullptr;
+			m_fp16Fallbacks = 0;
 		}
+
+		uint64_t Fp16FallbackCount() const { return m_fp16Fallbacks; }
 
 		// libplacebo's mpv hook entry, from a trivial parsed shader (once per GPU).
 		void Init(pl_gpu gpu)
@@ -167,6 +171,8 @@ namespace VpRepeatReuse
 			{
 				if (pl_tex fp16 = m_fp16Copy.Copy(m_gpu, cached))
 					drawTex = fp16;
+				else if (++m_fp16Fallbacks == 1)   // VPV-FALLBACK repeat-reuse-fp16-copy: counted (Fp16FallbackCount) + logged once; draws the rgba32f cache texture
+					DebugLog::Log("RepeatReuse: fp16 compute copy unavailable; falling back to rgba32f cache texture");
 			}
 #endif
 			const pl_frame image = DejudderRendered::Frame(drawTex, repr, color);
@@ -180,6 +186,7 @@ namespace VpRepeatReuse
 	private:
 		pl_gpu m_gpu = nullptr;
 		DejudderRendered::Fp16Copy m_fp16Copy;
+		uint64_t m_fp16Fallbacks = 0;
 		const pl_hook* m_probe = nullptr;
 		const void* m_mpvHookFn = nullptr;
 		std::vector<const pl_hook*> m_hooks, m_output;

@@ -121,7 +121,9 @@ vec2 td_unpack_band_ld3(vec2 u) { return u; }
 
 	// P-TD C6 (spec C6 / API CONTRACT 2): add-back fraction in quadrature, FP32 twin of AddBackLaw::EvaluateQuadrature.
 	// A(f) = (1-f)^2 vo + f^2 vi + 2 f (1-f) c, the energy of (1-f)*out + f*in; the larger root of A(f) = R is used,
-	// in the cancellation-free form (identical algebra to (-b + sqrt(b^2 - 4 a cc)) / (2 a)).
+	// in the cancellation-free form (identical algebra to (-b + sqrt(b^2 - 4 a cc)) / (2 a)). Grain domain (veff < vo, t <= vi):
+	// f = min(fE, fg) with the own-grain amplitude law fg; R > vi always sets `unreachable` (fg or 1). Derivation and
+	// continuity: TdGuardPort::EvaluateQuadrature (TdV2StandIns.h), the CPU twin this must match.
 	extern const char* const kGuardAddBackLawGlsl = R"GLSL(
 float td_guard_addback_quadrature(float vi, float vo, float c, float t, float veff, out bool unreachable)
 {
@@ -142,10 +144,8 @@ float td_guard_addback_quadrature(float vi, float vo, float c, float t, float ve
     }
     if (req > vi)
     {
-        if (hasGrainDomain)
-            return fg;
         unreachable = true;
-        return 1.0;
+        return hasGrainDomain ? fg : 1.0;
     }
     float qa = vo + vi - 2.0 * c;
     float qb = 2.0 * (c - vo);
@@ -156,7 +156,7 @@ float td_guard_addback_quadrature(float vi, float vo, float c, float t, float ve
         f = (qb >= 0.0) ? (-2.0 * qc / (qb + disc)) : ((disc - qb) / (2.0 * qa));
     else if (abs(qb) > TD_NUM_FLOOR)
         f = -qc / qb;
-    if (hasGrainDomain && (vo - veff) > (vi - t) && fg < f)
+    if (hasGrainDomain && fg < f)
         f = fg;
     return clamp(f, 0.0, 1.0);
 }

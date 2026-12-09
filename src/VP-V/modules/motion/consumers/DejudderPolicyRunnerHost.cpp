@@ -1,9 +1,21 @@
-// Copyright(C) 2026 VP-V contributors
+﻿// Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
+// Vector Engine Reorganization Phase 2: compiled renderer host TU for de-judder policy runner
+// (RunDejudderPolicy, LogInterpolationDecision, LogDejudderAhead, DejudderHold, FlushDejudderHolds).
+// Moved out of DejudderPolicyRunner.inl (formerly textually included by LvrHostSubsystemBridges.cpp) with BOTH reorganization
+// phases applied (NOT verbatim): Phase 1 consolidated the matcher lifecycle (creation counter, kUserMotionMatcher VramUsers
+// accounting, idle demotion / release, budget polling) into MotionEngineLifecycle.h's MatcherLifecycle, so the bodies call it
+// instead of the former inline bookkeeping; Phase 2 extracted the result into this standalone compiled TU.
+// Compiled strictly into renderer DLLs via VpvRendererCommon.items.props.
+#include <pch.h>
+
+#include <VP-V/host/LvrHostInternal.h>
+
+//
 // M2 P5b-3 (doc 59 section 2.1 items d, e, f): the renderer side of the de-judder policy. Out-of-line member
-// definitions of the renderer's Impl, included ONCE by LibplaceboVideoRenderer.cpp right after the Impl struct
-// (with the other module .inl files). Moved VERBATIM out of LibplaceboVideoRenderer.cpp:
+// definitions of VpvHostAccess::ImplState / ImplFn, compiled as a standalone renderer host TU via
+// VpvRendererCommon.items.props:
 //   - RunDejudderPolicy = the old UpdateDejudderEstimate body (the Impl keeps a one-line forwarder with the same
 //     15 arguments, packed into DejudderEstimateCall with the same values); its arguments are unpacked into
 //     references of the old names, so the moved statements are unchanged. The decision part in the middle is
@@ -12,7 +24,6 @@
 //   - LogInterpolationDecision (via VpMotion::LogInterpolationDecisionFor), LogDejudderAhead, DejudderHold,
 //     FlushDejudderHolds: the old bodies.
 // Render thread (RenderLocked, renderMutex held); FlushDejudderHolds also from the shutdown path (renderMutex).
-#pragma once
 
 #include <VP-V/modules/motion/consumers/DejudderPolicyRunner.h>
 #include <VP-V/modules/motion/estimation/DitherVectorSource.h>
@@ -114,8 +125,8 @@ namespace
 			}
 		}
 		void PollMotionEngineBudget(int width, int height, bool held) { VpvImpl::PollMotionEngineBudget(impl, width, height, held); }
-		MotionEngineIdle::Keeper& IdleKeeper() { return impl.vectorEstimate.motionEngineIdle; }
-		unsigned long long& IdleReleasesLogged() { return impl.motionEngineIdleReleasesLogged; }
+		MotionEngineIdle::Keeper& IdleKeeper() { return impl.vectorEstimate.motionLifecycle.Keeper(); }
+		unsigned long long& IdleReleasesLogged() { return impl.vectorEstimate.motionLifecycle.IdleReleasesLogged(); }
 		void WarmIdleMotionEngine() { VpvImpl::WarmIdleMotionEngine(impl, call.contract, call.lossless422, call.nativeRgb); }
 		void ReleaseDejudder() { impl.ReleaseDejudder(); }
 	};
@@ -249,7 +260,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		vectorInput.wants[static_cast<int>(VectorDemand::Consumer::HiccupRepair)], vpvSettings.opticalFlow,
 		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire));
 	// The governor's release is a state of this frame: a held matcher is not released (the keeper's latch alone would stay set).
-	vectorEngine.NoteVramRelease(vectorEstimate.motionEngineIdle.Pressured() && !dejudder);
+	vectorEngine.NoteVramRelease(vectorEstimate.motionLifecycle.VramReleaseActive(dejudder != nullptr));
 	vectorEngine.UpdateVectorEngine(vectorInput, vectorFacts, vectorHost);
 	if (vectorDemand.mode != VectorDemand::Mode::Off && !cadenceRepeat)
 	{
@@ -299,7 +310,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		{
 			Vpv::Dejudder::ReleaseIdleConsumers(this, d3d11 ? d3d11->gpu : nullptr, dejudderExtras, frameInterpolator,
 				dejudderNextTextures, dejudderRgbScratch, dejudderAheadTextures, dejudderAhead);
-			vectorEstimate.declaredMatcherActive = false;   // D3 #11: ReleaseIdleConsumers marked kUserMotionMatcher inactive
+			vectorEstimate.motionLifecycle.OnConsumersIdled(this);   // Vector Engine Phase 1: atomic VramUsers + active_ demotion
 			// Owner decision (2026-12-08) + Bug hunt 3 F4: keep the idle hiccup-repair matcher loaded so
 			// mid-playback teardown/recreate never causes stutter; ReleaseIdleConsumers already freed heavy
 			// consumer buffers (~160 MB interpolator/caches) and VectorEngine::UpdateLaneAhead sheds optional
@@ -379,7 +390,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	dejudderNextUploadedSequence = 0;
 	if (!VpvImpl::UploadDejudderPlanes(*this, next, dejudderNextTextures, &dejudderNextUpload, nextSourceSequence))
 	{
-		vectorEstimate.motionEngineIdle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);   // Bug hunt 3 F4
+		vectorEstimate.motionLifecycle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);   // Bug hunt 3 F4
 		if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
 			DebugLog::Log("De-judder: uploading the next frame failed; off for this frame (%llu failures)",
 				dejudderFailures);

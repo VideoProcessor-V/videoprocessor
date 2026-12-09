@@ -530,19 +530,23 @@ if (t.x < ts.x && t.y < ts.y) {
         vec4 cur = vec4(sN.x, T1, T2, F);
         vec4 r = restart ? cur : max(cur, old);
         imageStore(ref_out, t, r);
-        // P-TD E4: gate fine-band texture gain gT1 by the reference fine-band SNR r.y / (r.x + sig_floor)
-        // using the same [SIG_LO, SIG_HI] ramp as D2 (r.z), so a grain-only reference spike over mid-band
-        // texture never leaks through gT1 into D1 fine grain while real fine texture stays unattenuated.
+        // P-TD E4: Parseval spillover subtraction on the held D1 texture reference (sibling of DetailPulse.cpp r2_sig).
+        // A grain-only reference spike raises the held D1 grain level r.x above the current sN.x; that surplus
+        // max(r.x - sN.x, 0) is D1 grain energy that the held D1 excess r.y may have absorbed. Both r.x and the
+        // grain part of sE.x are nv * n1_share (the P11 ingest's Parseval D1 share), so the same-band spillover
+        // weight is lambda = n1_share / n1_share = 1 (DetailPulse's cross-band D1 -> D2 weight is GrainBandEnergyRatio).
+        // The subtraction floors at the current T1, so with no reference grain surplus (r.x == sN.x) r1_sig == r.y and
+        // real fine texture is never attenuated, while a grain-only spike can never lift gT1 above the current frame.
+        float r1_sig = max(r.y - max(r.x - sN.x, 0.0), T1);
         float gG = clamp(sqrt((r.x + fg) / ((sN.x + fg) * (1.0 + GRAIN_MARGIN))), 1.0, min(cap, 1.0 + GRAIN_GAIN_BOUND));
-        float gT1 = clamp(sqrt((r.y + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
+        float gT1 = clamp(sqrt((r1_sig + ft) / (T1 + TEX_MARGIN * sN.x + ft)), 1.0, cap);
         float gT2 = clamp(sqrt((r.z + ft) / (T2 + TEX_MARGIN * sN.y + ft)), 1.0, cap);
         float w = smoothstep(FOCUS_LO, FOCUS_HI, F) * smoothstep(FOCUS_LO, FOCUS_HI, r.w) *
                   smoothstep(PULL_LO, PULL_HI, F / max(r.w, 1e-30)) *
                   smoothstep(MID_LO, MID_HI, (T2 + ft) / (r.z + ft)) *
                   smoothstep(SIG_LO, SIG_HI, r.z / (sN.y + sig_floor)) *
                   smoothstep(SIG_LO, SIG_HI, T2 / (sN.y + sig_floor));
-        float w1 = w * smoothstep(SIG_LO, SIG_HI, r.y / (r.x + sig_floor));
-        imageStore(gains_out, t, vec4(gG, 1.0 + (gT1 - 1.0) * w1, 1.0 + (gT2 - 1.0) * w, sN.x));
+        imageStore(gains_out, t, vec4(gG, 1.0 + (gT1 - 1.0) * w, 1.0 + (gT2 - 1.0) * w, sN.x));
     }
 }
 )GLSL";

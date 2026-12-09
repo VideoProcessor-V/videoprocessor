@@ -72,7 +72,7 @@ namespace TdV2
 		AnchorHomographyChainAbsent,
 		NoSplitCarryAndBankSkipped,   // P-TD C8: no upstream split -> carry/anchor/bank writes suppressed
 		NoSplitFineBandUntouched,     // P-TD C8b (owner 12-05 O2): no upstream split -> fine band left untouched
-		GuardTargetUnreachable,       // P-TD C6: add-back of the input fine band cannot reach the 0.98 energy bar (f = 1, counted)
+		GuardTargetUnreachable,       // P-TD C6: add-back of the input fine band cannot reach the 0.98 energy bar (counted; f = 1 or own-grain fg)
 		FaceMaskAbsent,   // FP4: face_detect is on but the shared face.mask is not produced for the frame (no face protection)
 		Count
 	};
@@ -191,7 +191,8 @@ namespace TdV2
 			{ StandInKind::NoSplitFineBandUntouched, "td.nosplit.fine_band_untouched",
 			  "no upstream split: fine band untouched", "Upstream P10g grain split (clean plane)" },
 			{ StandInKind::GuardTargetUnreachable, "td.guard.target_unreachable",
-			  "grain guard target unreachable by add-back (full add-back applied)", "Fine-band energy of the input" },
+			  "grain guard energy target unreachable by add-back (full add-back, or own-grain amplitude law under a split)",
+			  "Fine-band energy of the input" },
 			{ StandInKind::FaceMaskAbsent, "td.standin.face_mask_absent",
 			  "face mask: absent (face_detect on, no face protection)", "kFaceMask (id 37) produced for the frame" }
 		};
@@ -311,7 +312,7 @@ namespace TdV2
 		{
 			bool violated = false;
 			double addBackFraction = 0.0; // fraction of (inFine - outFine) to add back in [0, 1]
-			bool unreachable = false;     // P-TD C6: required energy exceeds the input fine energy (f = 1, counted, visible)
+			bool unreachable = false;     // P-TD C6: required energy exceeds the input fine energy (counted, visible)
 			bool nonFinite = false;       // P-TD C7: f came from the non-finite branch (excluded as a dilation source)
 		};
 
@@ -321,9 +322,23 @@ namespace TdV2
 		// R = Vo + (kMinVarianceRetention * T - Veff) (unsplit: Veff = Vo, T = Vi, so R = 0.9604 * Vi exactly).
 		// Solve A(f) = R: a = Vo + Vi - 2C, b = 2 (C - Vo), c = Vo - R (< 0). A is convex with A(0) = Vo < R, so the
 		// crossing is the larger root. Grain-faithful property: for f in [0, 1], A(f) <= max(Vo, Vi), so add-back never
-		// lifts grain above the input's fine energy. If R > A(1) = Vi the target is unreachable: f = 1 and
-		// Decision::unreachable is set (counted by the caller, never a silent cap). Non-finite input: violated, f = 1.
+		// lifts grain above the input's fine energy. If R > A(1) = Vi the energy target is unreachable: Decision::unreachable
+		// is set and GuardTargetUnreachable engaged (counted by the caller, never a silent cap) and f = 1, or f = fg below
+		// when the grain domain exists. Non-finite input: violated, f = 1.
 		// The larger root is evaluated in the cancellation-free form (algebraically identical to (-b + sqrt(disc)) / (2a)).
+		//
+		// Own-grain amplitude law (grain domain: Veff < Vo and T <= Vi, i.e. a split measured own grain below the output
+		// energy and the target fits inside the input energy). Decompose inH = G + Si_, outH = a G + So_ with Var(G) = T,
+		// a^2 T = Veff (the cov-implied own grain) and the scene parts uncorrelated with G, so Si = Vi - T, So = Vo - Veff,
+		// Cs = C - sqrt(T Veff). The own grain of the restored operand is coherent, so its std-dev adds linearly:
+		// grain(f) = ((1 - f) sqrt(Veff) + f sqrt(T))^2, and grain(fg) = kMinVarianceRetention * T exactly at
+		// fg = (sqrt(ret T) - sqrt(Veff)) / (sqrt(T) - sqrt(Veff)) in (0, 1) (always reachable). The energy root fE obeys
+		// grain(fE) - ret T = So - Scene(fE) with Scene(f) = (1-f)^2 So + f^2 Si + 2 f (1-f) Cs, so fE > fg exactly when
+		// blending toward inH lowers the scene energy (Scene(fE) < So: output-only detail such as restored texture is wiped);
+		// for So >= Si that holds for every f in (0, 1]. There the energy law adds back more own grain than the bar needs, so
+		// f = min(fE, fg): the C6 energy law is kept wherever it does not overshoot the own-grain bar. min() of two continuous
+		// laws is continuous, and as R -> Vi from below fE -> 1, so f -> fg = the unreachable-branch value (continuous across
+		// R = Vi). T (not ret T) is the input own-grain energy entering Si = Vi - T; ret T is only the bar.
 		static Decision EvaluateQuadrature(double inFineVar, double outFineVar, double covInOut, double targetVar,
 			double measuredOutVar, StandInRegistry* standIns = nullptr)
 		{
@@ -358,18 +373,14 @@ namespace TdV2
 			}
 			if (required > inFineVar)
 			{
-				// When restored texture pushes outFineVar - measuredOutVar > inFineVar - kMinVarianceRetention * targetVar
-				// while measuredOutVar < outFineVar and targetVar <= inFineVar, blending inH cannot reach `required`
-				// in total energy A(f). Use the correlated grain-amplitude solver directly.
-				if (hasGrainDomain)
-				{
-					d.addBackFraction = fg;
-					return d;
-				}
+				// A(f) <= max(Vo, Vi) < R: the energy target is unreachable. Always counted and visible; with a grain domain
+				// the own-grain bar is still met by fg (= the limit of min(fE, fg) as R -> Vi), otherwise full add-back.
 				d.unreachable = true;
-				d.addBackFraction = 1.0;
+				d.addBackFraction = hasGrainDomain ? fg : 1.0;
 				if (standIns != nullptr)
-					standIns->Engage(StandInKind::GuardTargetUnreachable, "TdGuardPort required energy exceeds input fine energy");
+					standIns->Engage(StandInKind::GuardTargetUnreachable, hasGrainDomain
+						? "TdGuardPort required energy exceeds input fine energy (own-grain amplitude law applied)"
+						: "TdGuardPort required energy exceeds input fine energy");
 				return d;
 			}
 			const double a = outFineVar + inFineVar - 2.0 * covInOut;
@@ -385,7 +396,7 @@ namespace TdV2
 			{
 				f = -c / b;
 			}
-			if (hasGrainDomain && (outFineVar - measuredOutVar) > (inFineVar - targetVar) && fg < f)
+			if (hasGrainDomain && fg < f)
 				f = fg;
 			d.addBackFraction = f < 0.0 ? 0.0 : (f > 1.0 ? 1.0 : f);
 			return d;

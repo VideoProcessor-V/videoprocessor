@@ -18,6 +18,7 @@
 #include <VP-V/modules/motion/consumers/InterpolationPolicy.h>
 #include <VP-V/modules/motion/consumers/InterpolationTimeline.h>
 #include <VP-V/modules/motion/estimation/MotionEngineIdle.h>
+#include <VP-V/modules/motion/estimation/MotionEngineLifecycle.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 
@@ -293,23 +294,22 @@ namespace VpMotion
 			// engine's bytes as headroom, so the pressure (and the engine's VramRelease state) clears when the memory comes back.
 			if ((held || motionEngineIdle.Pressured()) && activeSettings.interpolationFillGaps && repairPossible)
 				host.PollMotionEngineBudget(width, height, held);
-			const bool keepForGaps = motionEngineIdle.Keep(activeSettings.interpolationFillGaps, repairPossible);
+			const MatcherLifecycle::IdleDecision idle = MatcherLifecycle::EvaluateIdleDecision(
+				motionEngineIdle, activeSettings.interpolationFillGaps, repairPossible, held,
+				host.WarmPending(), host.IdleReleasesLogged());
 			// H3 F4 follow-up: loaded and idle from the source's start, not at its first hiccup.
-			if (!held && keepForGaps && host.WarmPending())
+			if (idle.shouldWarm)
 				host.WarmIdleMotionEngine();
-			else if (!keepForGaps)
+			else if (idle.shouldClearWarmPending)
 				host.SetWarmPending(false);   // not wanted for this source: the first gap pair creates it
-			if (held && !keepForGaps)
+			if (idle.shouldRelease)
 			{
 				host.SetWarmPending(false);   // recreated by the next gap pair, never mid-play
-				unsigned long long& motionEngineIdleReleasesLogged = host.IdleReleasesLogged();
-				if (activeSettings.interpolationFillGaps && repairPossible && motionEngineIdle.Pressured() &&
-					motionEngineIdleReleasesLogged != motionEngineIdle.Pressures())
+				if (idle.shouldLogPressureRelease)
 				{
-					motionEngineIdleReleasesLogged = motionEngineIdle.Pressures();
 					host.Log("Motion engine: released while idle (low video memory: an allocation failed or the "
 						"budget is under pressure; %llu times); hiccup repair recreates it once the pressure has passed",
-						static_cast<unsigned long long>(motionEngineIdle.Pressures()));
+						static_cast<unsigned long long>(idle.pressures));
 				}
 				host.ReleaseDejudder();
 			}

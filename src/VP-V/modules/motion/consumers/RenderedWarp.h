@@ -137,11 +137,14 @@ namespace DejudderRendered
 
 		pl_tex Copy(pl_gpu gpuIn, pl_tex src);
 		void Release();
+		// A-L4 (#1258): Copy() calls that met a pl_gpu change without a prior Release() (each one logged).
+		unsigned long long DeviceChangeDrops() const { return deviceChangeDrops; }
 
 	private:
 		pl_gpu gpu = nullptr;
 		pl_dispatch dispatch = nullptr;
 		pl_tex tex = nullptr;
+		unsigned long long deviceChangeDrops = 0;
 	};
 
 	class Warp

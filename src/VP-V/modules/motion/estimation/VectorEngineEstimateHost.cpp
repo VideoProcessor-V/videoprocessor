@@ -1,5 +1,17 @@
-// Copyright(C) 2026 VP-V contributors
+﻿// Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
+//
+// Vector Engine Reorganization Phase 2: compiled renderer host TU for motion estimation
+// (UploadDejudderPlanes, TakeNextPlanes, RunDejudderEstimate, NoteLaneAheadHost, EstimateAhead).
+// Moved out of VectorEngineEstimate.inl (formerly textually included by LvrHostSubsystemBridges.cpp) with BOTH reorganization
+// phases applied (NOT verbatim): Phase 1 consolidated the matcher lifecycle (creation counter, kUserMotionMatcher VramUsers
+// accounting, idle demotion / release, budget polling) into MotionEngineLifecycle.h's MatcherLifecycle, so the bodies call it
+// instead of the former inline bookkeeping; Phase 2 extracted the result into this standalone compiled TU.
+// Compiled strictly into renderer DLLs via VpvRendererCommon.items.props.
+#include <pch.h>
+
+#include <VP-V/host/LvrHostInternal.h>
+
 //
 // M2 P5a-5 (doc 52 section 3.1 item f): the vector engine's estimate - the plane uploads for estimation
 // (UploadDejudderPlanes, TakeNextPlanes), the matcher run (RunDejudderEstimate, the engine's Estimate) and the
@@ -12,9 +24,7 @@
 // (UpdateDejudderEstimate, EntranceOnceFieldAhead, the extras) call the same Impl member names, unchanged.
 // Render thread (renderMutex held), as before. The estimate state lives in VpMotion::EstimateState (EstimateState.h)
 // and VpMotion::VectorEngineState, reached through the Impl aliases (HOOKS.md section 4).
-#pragma once
 
-#include "EngineKeeper.inl"
 
 // The next frames' planes (B, or C ahead) in B's layout.
 // upload (efficiency_fixes): filled with how the planes were made, for the reuse when this
@@ -225,30 +235,16 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		dejudder = std::make_unique<Dejudder::MotionWarp>(log, d3d11->gpu, wanted(Dejudder::Settings()));
 		++vectorEngine.WorkCounters().matcherCreates;
 		vectorEngine.NoteVramRelease(false);
-		VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserMotionMatcher,
-			MotionEngineIdle::IdleBytes(estW, estH));
-		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
-		vectorEstimate.declaredMatcherW = estW;
-		vectorEstimate.declaredMatcherH = estH;
-		vectorEstimate.declaredMatcherActive = true;
-		if (++vectorEstimate.dejudderCreates <= 20 || vectorEstimate.dejudderCreates % 100 == 0)
+		const unsigned long long creates = vectorEstimate.motionLifecycle.OnCreated(this, estW, estH);
+		if (creates <= 20 || creates % 100 == 0)
 			DebugLog::Log("Motion engine: created (%llu times this renderer; hiccup repair %s)",
-				vectorEstimate.dejudderCreates,
+				creates,
 				vpvSettings.interpolationFillGaps ? "on: kept loaded and idle between gaps" : "off");
 	}
 	else
 	{
-		// D3 #11: update kUserMotionMatcher VRAM declaration whenever source dimensions change
-		// or the matcher re-activates after idle demotion (ReleaseIdleConsumers cleared MarkActive).
-		if (estW != vectorEstimate.declaredMatcherW || estH != vectorEstimate.declaredMatcherH || !vectorEstimate.declaredMatcherActive)
-		{
-			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserMotionMatcher,
-				MotionEngineIdle::IdleBytes(estW, estH));
-			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserMotionMatcher, true);
-			vectorEstimate.declaredMatcherW = estW;
-			vectorEstimate.declaredMatcherH = estH;
-			vectorEstimate.declaredMatcherActive = true;
-		}
+		// D3 #11 / Vector Engine Phase 1: refresh kUserMotionMatcher on dimension change or idle re-activation.
+		vectorEstimate.motionLifecycle.EnsureActive(this, estW, estH);
 		const Dejudder::Settings current = dejudder->GetSettings();
 		const Dejudder::Settings next = wanted(current);
 		const bool meaningChanged = current.matchTolerance != next.matchTolerance || current.minTrustedShare != next.minTrustedShare ||
@@ -469,7 +465,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	{
 		// Bug hunt 3 F4: a texture the engine could not create (low video memory).
 		if (dejudder->LastError().find("cannot create") != std::string::npos)
-			vectorEstimate.motionEngineIdle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);
+			vectorEstimate.motionLifecycle.NoteAllocationFailure(static_cast<double>(GetTickCount64()) / 1000.0);
 		if (++dejudderFailures == 1 || dejudderFailures % 2400 == 0)
 			DebugLog::Log("De-judder: motion estimate failed (%s; %llu failures)",
 				dejudder->LastError().c_str(), dejudderFailures);

@@ -41,6 +41,14 @@ void VpvHostAccess::ImplState::PlanEntrance(
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
 		renderParams.output_fbo_float32 = false;
 #endif
+		// A-H1 (#1258): CollectFrameHooks returns before CoreSegments.inl re-asserts the identity-PQ pass-through on Original, so
+		// clear it here explicitly (mirroring OUTFBO32 above): the Original pathway keeps upstream's PQ round-trip bit for bit
+		// even right after a VP-V-pathway frame left the field set (docs/design/upstream-divergence-register.md DR-M-PQIDENT).
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+		bill.colorMapParams.vpv_identity_pq_passthrough = false;
+#elif defined(VP_LIBPLACEBO_BETA)
+#error VP_LIBPLACEBO_BETA builds must see the VP-V patched libplacebo-388 colorspace.h (PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH): src/VP-V/third_party/libplacebo-vpv/include
+#endif
 		ResetEntrancePlan();
 		return;
 	}

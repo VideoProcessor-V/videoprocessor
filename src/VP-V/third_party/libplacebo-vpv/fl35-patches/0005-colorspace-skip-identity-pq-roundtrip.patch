@@ -1,24 +1,50 @@
 From: VP-V contributors <vp-v@local>
-Subject: [PATCH 5/5] colorspace: skip identity PQ linearize/delinearize round-trip
+Subject: [PATCH 5/5] colorspace: opt-in skip of identity PQ linearize/delinearize round-trip
 
-When pl_shader_color_map_ex determines that neither tone mapping nor gamut
-mapping is required (!need_tone_map && !need_gamut_map) and src/dst share
-identical primaries and PQ transfer (non-black-scaled), PQ EOTF and OETF
-are strictly independent of HDR metadata. Skipping the redundant round-trip
-preserves BTB/WTW unclipped and eliminates GPU SFU pow() ULP amplification.
+Adds pl_color_map_params.vpv_identity_pq_passthrough (default false, appended
+last so upstream field offsets are unchanged; feature macro
+PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH). Only when the caller sets it
+and pl_shader_color_map_ex determines that neither tone mapping nor gamut
+mapping is required and src/dst share identical primaries and PQ transfer
+(non-black-scaled) is the redundant round-trip skipped (PQ EOTF/OETF are
+independent of HDR metadata). Default-off keeps every other caller (including
+the original/upstream pathway) bit-identical to upstream.
 ---
+diff --git a/src/include/libplacebo/shaders/colorspace.h b/src/include/libplacebo/shaders/colorspace.h
+--- a/src/include/libplacebo/shaders/colorspace.h
++++ b/src/include/libplacebo/shaders/colorspace.h
+@@ -415,8 +415,19 @@ struct pl_color_map_params {
+     PL_DEPRECATED_IN(v6.269) enum pl_rendering_intent intent; // see `gamut_mapping`
+     PL_DEPRECATED_IN(v6.269) enum pl_gamut_mode gamut_mode;   // see `gamut_mapping`
+     PL_DEPRECATED_IN(v6.290) float hybrid_mix;                // removed
++
++    // VP-V fork (patch 0005): when true, an identity PQ pass-through (no tone
++    // mapping, no gamut mapping, matching primaries, PQ in and out, neither side
++    // black-scaled) skips the redundant linearize/delinearize round-trip, keeping
++    // BTB/WTW unclipped and avoiding GPU pow() ULP drift. Default false: upstream
++    // behaviour is unchanged unless the caller opts in. Appended last so every
++    // upstream field keeps its offset.
++    bool vpv_identity_pq_passthrough;
+ };
+ 
++// Feature-test macro for `pl_color_map_params.vpv_identity_pq_passthrough`.
++#define PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH 1
++
+ #define PL_COLOR_MAP_DEFAULTS                                   \
+     .gamut_mapping          = &pl_gamut_map_perceptual,         \
+     .tone_mapping_function  = &pl_tone_map_spline,              \
 diff --git a/src/shaders/colorspace.c b/src/shaders/colorspace.c
-index 499c5b7..283f5a6 100644
 --- a/src/shaders/colorspace.c
 +++ b/src/shaders/colorspace.c
-@@ -2176,6 +2176,22 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
+@@ -2176,6 +2176,23 @@ void pl_shader_color_map_ex(pl_shader sh, const struct pl_color_map_params *para
                           dt_exposure != 1.0f;
      bool need_gamut_map = !pl_gamut_map_params_noop(&gamut);
  
-+    // Fast path: identity PQ pass-through with matching primaries needs neither
++    // Fast path (opt-in, VP-V fork): identity PQ pass-through with matching primaries needs neither
 +    // linearization nor delinearization (PQ EOTF/OETF have zero HDR-metadata
 +    // dependence). Preserves BTB/WTW unclipped and avoids GPU pow() ULP drift.
-+    if (!need_tone_map && !need_gamut_map &&
++    if (params->vpv_identity_pq_passthrough &&
++        !need_tone_map && !need_gamut_map &&
 +        src.primaries == dst.primaries &&
 +        src.transfer == PL_COLOR_TRC_PQ &&
 +        dst.transfer == PL_COLOR_TRC_PQ &&

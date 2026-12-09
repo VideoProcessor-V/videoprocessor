@@ -10,7 +10,8 @@
 //   Detail connections, render-ahead / repeat-reuse, motion / de-judder /
 //   sigma-delta forwarding, hooks / LUT / NLS / shader status publishing,
 //   motion-producer planning, and de-judder extras presentation, plus the
-//   VectorEngineEstimate, DejudderPolicyRunner, and CaptureImpl .inl bodies.
+//   CaptureImpl .inl body (VectorEngineEstimate, EngineKeeper, and
+//   DejudderPolicyRunner now compile as standalone Host.cpp TUs).
 //
 // Thread-Affinity Contract:
 //   - Primarily Render thread (renderMutex held); ResetLowLatencyState and
@@ -41,8 +42,6 @@ namespace
 }
 
 // ImplState member bodies owned by this subsystem-bridges TU
-#include <VP-V/modules/motion/estimation/VectorEngineEstimate.inl>
-#include <VP-V/modules/motion/consumers/DejudderPolicyRunner.inl>
 #include <VP-V/modules/input/capture/CaptureImpl.inl>
 
 VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(

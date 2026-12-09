@@ -676,6 +676,12 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             h.temporalRenderer.ProcessingRenderer(h.renderer)
         });
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+    // A-H1: the patched libplacebo-388's identity-PQ pass-through (fl35 patch 0005) is default-off; only the VP-V
+    // pathway opts in, so the Original pathway keeps upstream's linearize/delinearize round-trip bit for bit
+    // (docs/design/upstream-divergence-register.md). Re-asserted every frame on the live colour-map parameters.
+    h.bill.colorMapParams.vpv_identity_pq_passthrough = !h.pipelineSlots.OriginalPathway();
+#endif
     h.dvStage.PrepareToneAndTrims(
         {
             dvVpMapping ? h.vpvSettings.dvToneMapping : dvOriginalTone,

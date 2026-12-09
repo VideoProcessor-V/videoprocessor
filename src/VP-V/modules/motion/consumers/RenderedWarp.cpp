@@ -8,6 +8,7 @@
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/ShaderHeaderCache.h>
+#include <DebugLog.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -701,11 +702,24 @@ if (b.x < size.x && b.y < size.y) {
 		if (!gpuIn || !src)
 			return nullptr;
 		if (gpu && gpu != gpuIn)
-			Release();
+		{
+			// SCO-S-3 / Opus A-L4: never dereference a potentially-dead prior pl_gpu on device change;
+			// normal teardown releases via Release() while the prior GPU is still live (PhaseTimeline.inl's
+			// release-before-teardown contract). Reaching this branch means that contract was violated: the prior
+			// texture / dispatch are dropped unreleased (a leak if that GPU is still alive, and a stale
+			// GpuAttribution watch), so it is counted (DeviceChangeDrops) and logged every time, never silent.
+			++deviceChangeDrops;
+			// VPV-FALLBACK repeat-reuse-fp16-device-change: counted (Fp16Copy::DeviceChangeDrops) + logged on every occurrence
+			DebugLog::Log("RepeatReuse: fp16 copy saw a pl_gpu change without Release() (occurrence %llu); prior texture/dispatch dropped unreleased (release-before-teardown contract violated)",
+				static_cast<unsigned long long>(deviceChangeDrops));
+			tex = nullptr;
+			dispatch = nullptr;
+			gpu = nullptr;
+		}
 		gpu = gpuIn;
 		if (!dispatch)
 		{
-			dispatch = pl_dispatch_create(nullptr, gpu);
+			dispatch = pl_dispatch_create(gpu->log, gpu);
 			if (!dispatch)
 				return nullptr;
 			GpuAttribution::Watch(dispatch, "repeat_reuse_fp16");

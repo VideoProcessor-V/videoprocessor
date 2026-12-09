@@ -20,6 +20,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
 #include <VP-V/modules/motion/estimation/MotionEngineIdle.h>
+#include <VP-V/modules/motion/estimation/MotionEngineLifecycle.h>
 #include <VP-V/modules/motion/consumers/DejudderAhead.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VideoFrameEncoding.h>
@@ -382,15 +383,10 @@ namespace VpMotion
 		uint64_t dejudderEstimatedNextSequence = 0;   // T-AR3-N1: the B of that pair (0 = A + 1, the adjacent pair); PairStillServes
 		// Bug hunt 3 F10: the source periods the estimated pair's field spans (a gap pair: k + 1).
 		int dejudderEstimatedPeriods = 1;
-		// Bug hunt 3 F4: the idle motion engine kept for hiccup repair, and its low-memory fallback.
-		MotionEngineIdle::Keeper motionEngineIdle;
+		// Bug hunt 3 F4 / Vector Engine Phase 1: single owner of matcher creation count,
+		// kUserMotionMatcher VRAM accounting, idle demotion, and emergency low-VRAM keeper.
+		MatcherLifecycle motionLifecycle;
 		CComPtr<IDXGIAdapter3> motionEngineBudgetAdapter;
-		unsigned long long dejudderCreates = 0;
-		// D3 #11: dimensions and active flag of the last kUserMotionMatcher declaration so resolution changes
-		// and re-activations after idle demotion refresh VramUsers accurately.
-		int declaredMatcherW = 0;
-		int declaredMatcherH = 0;
-		bool declaredMatcherActive = false;
 		// H3 F4 follow-up: load the idle engine (and the interpolator) once at a source's start, so
 		// the first hiccup does not pay its creation on the render thread (about 100 ms here, 9.7 s
 		// under CPU load: a backlog flush that swallowed the next gap). Set at renderer start and at
