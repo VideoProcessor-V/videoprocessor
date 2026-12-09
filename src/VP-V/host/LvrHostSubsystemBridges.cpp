@@ -979,6 +979,7 @@ void VpvHostAccess::ImplState::PlanMotionProducer()
 		 dejudderReason == DejudderPolicy::Reason::NextFrameDiffers);
 	pin.dejudderCanEngage = dejudder &&
 		DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring);
+	pin.tdNeedsForwardVectors = tdHost.WantsVectors() && tdHost.AheadDeclared() > 0;
 	vectorEngine.PlanProducer(pin);
 }
 

@@ -188,7 +188,7 @@ namespace VpMotion
 		// The producer runs while the de-judder does, with optical flow on, outside low latency and with a
 		// depth set; it stops otherwise (the matcher covers all).
 		laneDejudderPresent_ = in.dejudderPresent;   // CFA-3B: the slot's matcher facts (MatcherRunsForSlot)
-		laneDejudderAcquiring_ = in.dejudderEstimating || in.dejudderCanEngage;
+		laneDejudderAcquiring_ = in.dejudderEstimating || in.dejudderCanEngage || in.tdNeedsForwardVectors;
 		ProducerPlan::LifecycleInput life;
 		life.lowLatency = in.lowLatency->load(std::memory_order_acquire);
 		life.opticalFlow = in.opticalFlow;

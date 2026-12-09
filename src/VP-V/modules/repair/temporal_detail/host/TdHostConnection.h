@@ -160,9 +160,9 @@ namespace TdV2
 
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
-		// True while temporal detail wants to reuse vectors (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
-		// OD:1189: Consumer::TemporalDetail is ReuseOnly (Starts == false in VectorDemand.h), so TD reuses vectors when a
-		// motion starter is already running and NEVER starts the motion engine on its own.
+		// True while temporal detail wants motion vectors (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
+		// Owner 2026-12-09 TD Pre-Compute Contract (superseding OD:1189): Consumer::TemporalDetail is a standalone starter
+		// (Starts == true in VectorDemand.h) when TD is active outside Original/Competitive/SmoothMotion.
 		bool WantsVectors() const { return active_.load(std::memory_order_relaxed); }
 		uint16_t AheadDeclared() const { return aheadDeclared_; }
 		int UsableLeadE() const { return usableLeadE_; }

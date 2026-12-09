@@ -63,13 +63,15 @@ namespace VectorDemand
 		return Domain::Synthesis;
 	}
 
-	// Owner 2026-12-05 (OD:1176, OD:814 11-15 Q1, OD:634): the motion engine STARTS only for its users. The synthesis users
-	// (de-judder extras, hiccup repair) start it through their own standing demand (Input::synthesisRunsProducer); Starts() names
-	// the non-synthesis users that start it themselves: the output dither, every hybrid scaler (ResidualStabilise) and the camera
-	// fit (an integrated part of the engine). Interpolator / OcclusionMask keep their own synthesis policies.
+	// Owner 2026-12-09 (TD Pre-Compute Contract, superseding OD:1189; OD:1176, OD:814 11-15 Q1, OD:634): the motion engine STARTS
+	// only for its users. The synthesis users (de-judder extras, hiccup repair) start it through their own standing demand
+	// (Input::synthesisRunsProducer); Starts() names the non-synthesis users that start it themselves: the output dither, every
+	// hybrid scaler (ResidualStabilise), Temporal Detail (frame blending + detail carry pre-compute), and the camera fit (an
+	// integrated part of the engine). Interpolator / OcclusionMask keep their own synthesis policies.
 	inline bool Starts(Consumer c)
 	{
-		return c == Consumer::SigmaDelta || c == Consumer::ResidualStabilise || c == Consumer::CameraFit;
+		return c == Consumer::SigmaDelta || c == Consumer::ResidualStabilise ||
+			c == Consumer::TemporalDetail || c == Consumer::CameraFit;
 	}
 
 	// The reuse-only consumers read vectors that a user already produces; they never start the engine (deband_vp alone starts nothing,
@@ -84,8 +86,7 @@ namespace VectorDemand
 		case Consumer::EntranceSegment:
 		case Consumer::SourceMonitorPan:
 		case Consumer::MotionIntent:
-		case Consumer::TextureRestore:
-		case Consumer::TemporalDetail: return true;
+		case Consumer::TextureRestore: return true;
 		default: return false;
 		}
 	}

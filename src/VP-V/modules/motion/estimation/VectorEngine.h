@@ -216,6 +216,7 @@ namespace VpMotion
 			// hook block (one line, with the Z3 turn); until then false, and dejudderEstimating alone keeps the engine warm for the three
 			// estimating reasons.
 			bool dejudderCanEngage = false;
+			bool tdNeedsForwardVectors = false; // Owner 2026-12-09 TD Pre-Compute Contract: active TD with forward horizon E > 0
 			double sourceHz = 0.0;              // the measured content rate (0 = unmeasured)
 			pl_gpu gpu = nullptr;               // the device the engine needs; null = none
 			// W2-C5b: optical_flow_on_demand for a host that does not note it (tests). The renderer notes it every frame through

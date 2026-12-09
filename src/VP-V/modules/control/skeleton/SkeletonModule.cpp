@@ -3155,11 +3155,9 @@ namespace Vpv
 						continue;
 					}
 					consumers.push_back(c);
-					// OD:1189: TD is reuse-only and must never start the motion engine via CameraFit on its own.
-					constexpr uint16_t kCameraTdConsumerId = static_cast<uint16_t>(
-						CameraLink::kCameraConsumerIdBase + static_cast<int>(CameraLink::CameraConsumer::TemporalDetail));
-					const bool startsCameraFit = ReadsCameraProduct(c) && c.id != kCameraTdConsumerId;
-					wantsCameraFit = wantsCameraFit || startsCameraFit;
+					// Owner 2026-12-09 (TD Pre-Compute Contract, superseding OD:1189): active TD is a standalone
+					// motion/camera starter (off & Original withdraw TD's demand completely).
+					wantsCameraFit = wantsCameraFit || ReadsCameraProduct(c);
 				}
 				for (VpSkeleton::ProductId p : e.products)
 				{
