@@ -651,7 +651,7 @@ namespace VideoProcessorTest
 				reuseOnlyComp.slotsRun = true;
 				reuseOnlyComp.queueAheadCapacity = 4;
 				reuseOnlyComp.latencyMode = LatencyMode::Competitive;
-				reuseOnlyComp.wants[static_cast<int>(VectorDemand::Consumer::TemporalDetail)] = true;
+				reuseOnlyComp.wants[static_cast<int>(VectorDemand::Consumer::DebandHold)] = true;
 				const VectorDemand::Decision dReuse = VectorDemand::DecideForHost(reuseOnlyComp);
 				Require(dReuse.mode == VectorDemand::Mode::Off && dReuse.reason == VectorDemand::Reason::LowLatency,
 					"Competitive reuse-only demand must still report Mode::Off / Reason::LowLatency");

@@ -51,11 +51,11 @@ namespace VectorDemandStartersTest
 		bool Has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 		std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-		// The owner's users (OD:1176 / OD:814) that start the engine from VectorDemand (the integrator adds the camera fit, 91 D / OD:818).
-		const Consumer kStarters[] = { Consumer::SigmaDelta, Consumer::ResidualStabilise, Consumer::CameraFit };
-		// Every other non-synthesis consumer reuses the vectors of a running producer (spec CFA-2 Blue 1; TemporalDetail is not a starter).
+		// The owner's users (Owner 2026-12-09 TD Pre-Compute Contract; OD:1176 / OD:814 / OD:818) that start the engine from VectorDemand.
+		const Consumer kStarters[] = { Consumer::SigmaDelta, Consumer::ResidualStabilise, Consumer::TemporalDetail, Consumer::CameraFit };
+		// Every other non-synthesis consumer reuses the vectors of a running producer.
 		const Consumer kReuseOnly[] = { Consumer::GrainMap, Consumer::DebandHold, Consumer::DetailPulse, Consumer::EntranceSegment,
-			Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::TextureRestore, Consumer::TemporalDetail };
+			Consumer::SourceMonitorPan, Consumer::MotionIntent, Consumer::TextureRestore };
 
 		// The idle decision every reuse-only want set without a starter and without the synthesis demand gets.
 		void AssertIdle(const Decision& d, unsigned reuse, const wchar_t* what)
@@ -80,7 +80,8 @@ namespace VectorDemandStartersTest
 				Assert::IsTrue(Starts(c), W(std::string("starter: ") + Name(c)).c_str());
 			for (Consumer c : kReuseOnly)
 				Assert::IsFalse(Starts(c), W(std::string("reuse only: ") + Name(c)).c_str());
-			Assert::IsFalse(Starts(Consumer::TemporalDetail), L"temporal detail is not in the owner's list (owner question, not wired)");
+			Assert::IsTrue(Starts(Consumer::TemporalDetail), L"TD Pre-Compute Contract: temporal detail is a standalone starter");
+			Assert::IsFalse(ReuseOnly(Consumer::TemporalDetail), L"TD Pre-Compute Contract: temporal detail is not ReuseOnly");
 			// Append-only enum: NoStarter stays retired at 8, NoPairs at 9, ReuseOnly appended after them.
 			Assert::AreEqual(8, static_cast<int>(Reason::NoStarter));
 			Assert::AreEqual(9, static_cast<int>(Reason::NoPairs));

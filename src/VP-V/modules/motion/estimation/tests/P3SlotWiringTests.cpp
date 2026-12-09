@@ -1092,6 +1092,23 @@ namespace P3SlotWiringTest
 			step("off", false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching to key=off withdraws slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+
+			// TD Pre-Compute Contract: matched-rate TD (dejudderEstimating=false, dejudderCanEngage=false)
+			// with forward horizon E > 0 (tdNeedsForwardVectors=true) registers the P3 post-present slot,
+			// while backward-only E = 0 (tdNeedsForwardVectors=false) withdraws it cleanly.
+			pi.dejudderEstimating = false;
+			pi.dejudderCanEngage = false;
+			pi.tdNeedsForwardVectors = false;
+			step("auto", false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: dejudder off + TD backward-only E=0 does not register");
+			pi.tdNeedsForwardVectors = true;
+			step("auto", false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"TD Pre-Compute Contract: TD E>0 registers P3 slot even when dejudder is off");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
+			pi.tdNeedsForwardVectors = false;
+			step("auto", false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching TD back to E=0 / off withdraws P3 slot");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 		}
 	};
 }

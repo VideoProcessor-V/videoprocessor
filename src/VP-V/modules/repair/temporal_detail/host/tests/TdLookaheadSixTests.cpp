@@ -647,16 +647,16 @@ namespace TdLookaheadSixTestsNs
 			Assert::IsFalse(DelayBudget::NextLowerQueueFrames(in60, cur, &belowMin), L"cannot step below kMinimumDepth");
 		}
 
-		// Contract 4 (Blueprint 6.5, OD:1189): Active TD (WantsVectors() == true) does NOT start the motion engine
-		// when all starters are off (Mode::Off / Reason::ReuseOnly, producer == false, estimate == false).
-		// Negative control / active starter leg: on the exact same input with de-judder starter ON,
-		// VectorDemand::DecideForHost serves Consumer::TemporalDetail (reuse-only).
+		// Contract 4 (Owner 2026-12-09 TD Pre-Compute Contract, superseding OD:1189):
+		// Active TD (WantsVectors() == true) IS a standalone motion & camera starter outside Original/Competitive/SmoothMotion,
+		// so TD starts the vector engine and raises wantsCameraFit even when de-judder is off/bypassed (e.g. matched 24p/60p).
+		// Negative controls: once TD releases (or is off / Original / Competitive), neither the vector engine nor wantsCameraFit runs.
 		TEST_METHOD(TdDoesNotStartMotionEngine)
 		{
-			Assert::IsFalse(VectorDemand::Starts(VectorDemand::Consumer::TemporalDetail),
-				L"OD:1189: Consumer::TemporalDetail is never a motion-engine starter");
-			Assert::IsTrue(VectorDemand::ReuseOnly(VectorDemand::Consumer::TemporalDetail),
-				L"OD:1189: Consumer::TemporalDetail is ReuseOnly");
+			Assert::IsTrue(VectorDemand::Starts(VectorDemand::Consumer::TemporalDetail),
+				L"TD Pre-Compute Contract: Consumer::TemporalDetail is a standalone motion-engine starter");
+			Assert::IsFalse(VectorDemand::ReuseOnly(VectorDemand::Consumer::TemporalDetail),
+				L"TD Pre-Compute Contract: Consumer::TemporalDetail is no longer ReuseOnly");
 
 			const int kSix = static_cast<int>(VpSkeleton::kAheadCeiling);
 			const VpvRenderer::Fields shadowFields = FieldsWithMode("shadow");
@@ -680,60 +680,45 @@ namespace TdLookaheadSixTestsNs
 			in.smoothMotion = false;
 			in.interlaced = false;
 			in.pairsExpected = true;
-			in.synthesisRunsProducer = false;   // all motion starters OFF
+			in.synthesisRunsProducer = false;   // de-judder OFF (e.g. matched 24p->24Hz / 60p->60Hz)
 			in.wants[static_cast<int>(VectorDemand::Consumer::TemporalDetail)] = conn.WantsVectors();
 
-			const VectorDemand::Decision dIdle = VectorDemand::DecideForHost(in);
-			Assert::IsTrue(dIdle.mode == VectorDemand::Mode::Off, L"OD:1189: TD alone leaves motion engine Mode::Off");
-			Assert::IsTrue(dIdle.reason == VectorDemand::Reason::ReuseOnly, L"OD:1189: reason is Reason::ReuseOnly");
-			Assert::IsFalse(dIdle.producer, L"OD:1189: TD alone does not start vector producer");
-			Assert::IsFalse(dIdle.estimate, L"OD:1189: TD alone does not run matcher estimate");
-			Assert::IsFalse(dIdle.Serves(VectorDemand::Consumer::TemporalDetail),
-				L"OD:1189: TD is not served when no starter runs the engine");
-			const unsigned tdBit = 1u << static_cast<int>(VectorDemand::Consumer::TemporalDetail);
-			Assert::AreEqual(tdBit, dIdle.reuseOnly & tdBit, L"TD recorded in reuseOnly mask");
-			Assert::AreEqual(tdBit, dIdle.unserved & tdBit, L"TD recorded in unserved mask");
+			const VectorDemand::Decision dStandalone = VectorDemand::DecideForHost(in);
+			Assert::IsTrue(dStandalone.mode == VectorDemand::Mode::Forward,
+				L"TD Pre-Compute Contract: active TD alone starts motion engine in Mode::Forward");
+			Assert::IsTrue(dStandalone.producer, L"TD alone starts vector producer");
+			Assert::IsTrue(dStandalone.Serves(VectorDemand::Consumer::TemporalDetail),
+				L"TD is served as a standalone starter");
+			Assert::AreEqual(0u, dStandalone.reuseOnly, L"standalone TD clears reuseOnly mask");
 
-			// Negative control / active starter leg: exact same input with de-judder starter active -> TD reuses vectors.
-			VectorDemand::Input inWithDejudder = in;
-			inWithDejudder.wants[static_cast<int>(VectorDemand::Consumer::DejudderExtras)] = true;
-			inWithDejudder.synthesisRunsProducer = VectorDemand::SynthesisRunsProducer(
-				/*dejudderPresent=*/true,
-				/*dejudderEstimating=*/true,
-				/*dejudderCanEngage=*/true,
-				/*hiccupWanted=*/false,
-				/*opticalFlow=*/true,
-				/*motionAheadFrames=*/kSix,
-				/*lowLatency=*/false);
-			Assert::IsTrue(inWithDejudder.synthesisRunsProducer, L"control: de-judder starter runs producer");
+			// Non-NVOF software backup leg (pairsExpected == false): TD alone starts matcher estimate fallback.
+			VectorDemand::Input inNoNvof = in;
+			inNoNvof.pairsExpected = false;
+			const VectorDemand::Decision dNoNvof = VectorDemand::DecideForHost(inNoNvof);
+			Assert::IsTrue(dNoNvof.mode == VectorDemand::Mode::Forward && dNoNvof.estimate && dNoNvof.matcherFallback,
+				L"TD Pre-Compute Contract: non-NVOF backup starts matcher estimate for standalone TD");
+			Assert::IsTrue(dNoNvof.Serves(VectorDemand::Consumer::TemporalDetail),
+				L"non-NVOF backup serves standalone TD");
 
-			const VectorDemand::Decision dReuse = VectorDemand::DecideForHost(inWithDejudder);
-			Assert::IsTrue(dReuse.mode == VectorDemand::Mode::Forward,
-				L"active starter leg: engine runs Mode::Forward when de-judder starter is on");
-			Assert::IsTrue(dReuse.producer, L"active starter leg: producer runs for starter");
-			Assert::IsTrue(dReuse.Serves(VectorDemand::Consumer::TemporalDetail),
-				L"active starter leg: TD reuses vectors when de-judder starter is on");
-			Assert::AreEqual(0u, dReuse.reuseOnly, L"active starter leg: reuseOnly mask cleared when starter runs");
+			// Negative control 1: Competitive mode refuses TD and leaves motion engine Off / LowLatency.
+			VectorDemand::Input inComp = in;
+			inComp.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			const VectorDemand::Decision dComp = VectorDemand::DecideForHost(inComp);
+			Assert::IsTrue(dComp.mode == VectorDemand::Mode::Off && dComp.reason == VectorDemand::Reason::LowLatency,
+				L"negative control: Competitive mode keeps motion engine off even when TD wants vectors");
 
-			// Non-synthesis starter leg (SigmaDelta): also serves TD as a reuse-only consumer.
-			VectorDemand::Input inWithSigmaDelta = in;
-			inWithSigmaDelta.wants[static_cast<int>(VectorDemand::Consumer::SigmaDelta)] = true;
-			const VectorDemand::Decision dSigma = VectorDemand::DecideForHost(inWithSigmaDelta);
-			Assert::IsTrue(dSigma.mode == VectorDemand::Mode::Forward, L"SigmaDelta starter runs engine");
-			Assert::IsTrue(dSigma.Serves(VectorDemand::Consumer::TemporalDetail), L"TD reuses vectors under SigmaDelta starter");
-
-			// Negative control: once TD releases, WantsVectors() == false and de-judder no longer serves TD.
+			// Negative control 2: once TD releases, WantsVectors() == false and nothing starts when de-judder is off.
 			conn.Release();
 			Assert::IsFalse(conn.WantsVectors(), L"released TD no longer wants vectors");
-			VectorDemand::Input inAfterRelease = inWithDejudder;
+			VectorDemand::Input inAfterRelease = in;
 			inAfterRelease.wants[static_cast<int>(VectorDemand::Consumer::TemporalDetail)] = conn.WantsVectors();
 			const VectorDemand::Decision dNoTd = VectorDemand::DecideForHost(inAfterRelease);
-			Assert::IsFalse(dNoTd.Serves(VectorDemand::Consumer::TemporalDetail),
-				L"released TD is not served even while de-judder runs");
+			Assert::IsTrue(dNoTd.mode == VectorDemand::Mode::Off, L"negative control: released TD starts nothing");
+			Assert::IsFalse(dNoTd.Serves(VectorDemand::Consumer::TemporalDetail), L"released TD is not served");
 
-			// Direct SkeletonModule::CollectExternal check (OD:1189, commit 030b60327):
-			// Active TdHostConnection declares CameraConsumer::TemporalDetail on SkeletonModule, which MUST NOT
-			// raise wantsCameraFit / IVectorEngine::SetCameraFitWanted(true) when no motion starter runs.
+			// Direct SkeletonModule::CollectExternal check (Owner 2026-12-09 TD Pre-Compute Contract):
+			// Active TdHostConnection declares CameraConsumer::TemporalDetail on SkeletonModule, which RAISES
+			// wantsCameraFit / IVectorEngine::SetCameraFitWanted(true) while TD is active and clears it when TD releases.
 			{
 				RecordingVectorEngine engine;
 				CameraFitLaneRig camRig;
@@ -760,46 +745,25 @@ namespace TdLookaheadSixTestsNs
 				const std::shared_ptr<VpSkeleton::LaneState> laneState = lane->State();
 				Assert::IsTrue(laneState != nullptr && laneState->graph.valid,
 					L"fixture: skeleton lane graph valid (CollectExternal ran)");
-				Assert::IsFalse(engine.fitWanted,
-					L"OD:1189: TD's CameraConsumer::TemporalDetail must NOT raise wantsCameraFit");
-				Assert::AreEqual(0, engine.fitWantedTrueCalls,
-					L"OD:1189: SetCameraFitWanted(true) must never be called for TD alone");
+				Assert::IsTrue(engine.fitWanted,
+					L"TD Pre-Compute Contract: active TD CameraConsumer::TemporalDetail raises wantsCameraFit");
+				Assert::IsTrue(engine.fitWantedTrueCalls > 0,
+					L"TD Pre-Compute Contract: SetCameraFitWanted(true) called for active TD");
 
 				RE::Context cmdCtx;
 				cmdCtx.host = camRig.Host();
 				std::string statusReply;
 				Assert::IsTrue(camRig.sk.OnCommand(cmdCtx, "skeleton", "status", statusReply),
 					L"skeleton status command succeeded");
-				Assert::IsTrue(statusReply.find("camera fit wanted") == std::string::npos,
-					L"OD:1189: skeleton status must not report camera fit wanted for TD alone");
-
-				// Negative control on the exact same SkeletonModule: a non-TD starter camera consumer
-				// (CameraConsumer::DejudderWarp) DOES raise wantsCameraFit / SetCameraFitWanted(true).
-				int dejudderOwner = 0;
-				const std::vector<VpSkeleton::ConsumerDecl> dejudderCam = {
-					CameraLink::DeclarationOf(CameraLink::CameraConsumer::DejudderWarp)
-				};
-				camRig.sk.SetExternalDemand(camRig.Host(), &dejudderOwner, dejudderCam,
-					{ VpSkeleton::kP7CameraFit, VpSkeleton::kP8CameraLabels });
-				camRig.RunFrame(3);
-				camRig.RunFrame(4);
-
-				Assert::IsTrue(engine.fitWanted,
-					L"negative control: non-TD DejudderWarp camera consumer DOES raise wantsCameraFit");
-				Assert::IsTrue(engine.fitWantedTrueCalls > 0,
-					L"negative control: SetCameraFitWanted(true) called for DejudderWarp");
-				statusReply.clear();
-				Assert::IsTrue(camRig.sk.OnCommand(cmdCtx, "skeleton", "status", statusReply),
-					L"negative control: skeleton status command succeeded");
 				Assert::IsTrue(statusReply.find("camera fit wanted") != std::string::npos,
-					L"negative control: skeleton status reports camera fit wanted for DejudderWarp");
+					L"skeleton status reports camera fit wanted for active TD");
 
-				// Withdrawing DejudderWarp while TD stays active clears SetCameraFitWanted(false).
-				camRig.sk.ClearExternalDemand(camRig.Host(), &dejudderOwner);
-				camRig.RunFrame(5);
-				Assert::IsTrue(tdCamConn.Active(), L"TD remains active after DejudderWarp withdraws");
+				// Negative control: releasing TD clears wantsCameraFit / SetCameraFitWanted(false).
+				tdCamConn.Release();
+				camRig.RunFrame(3);
+				Assert::IsFalse(tdCamConn.Active(), L"TD released");
 				Assert::IsFalse(engine.fitWanted,
-					L"OD:1189: withdrawing non-TD starter while TD stays active drops wantsCameraFit to false");
+					L"negative control: releasing TD drops wantsCameraFit to false");
 			}
 		}
 
