@@ -926,6 +926,32 @@ namespace Gpu
 		                          pl_fmt fmtR16, pl_fmt fmtR32, pl_fmt fmtBandRG, pl_fmt fmtRG32, pl_fmt fmtRGBA32, ScratchSet& out);
 
 	public:
+		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2): read-only check whether a decoded frame's
+		// (seq, srcTex) band split is already warm in bandRing_.
+		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex) const
+		{
+			if (!cfg_.enableBandRingCache || srcTex == nullptr || seq == kInvalidBandRingSeq)
+				return false;
+			for (int i = 0; i < 3; ++i)
+			{
+				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq)
+					return true;
+			}
+			return false;
+		}
+
+		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2): pre-computes a queued future frame's L/M/H
+		// band decomposition into bandRing_ ahead of render (post-present spare slot) so both prevPeak and
+		// nextPeak hit warm bandRing_ slots with 0 cold-ref band splits on the render thread.
+		bool PrecomputeBandRingFrame(
+			pl_gpu gpu,
+			pl_dispatch dispatch,
+			uint64_t seq,
+			pl_tex srcTex,
+			const ActiveRect& active,
+			int sourceBits = 10,
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr);
+
 		bool ComputeQualityEvidenceGpu(
 			pl_gpu gpu,
 			pl_dispatch dp,

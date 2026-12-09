@@ -6135,6 +6135,269 @@ namespace Gpu
 		return true;
 	}
 
+	bool TdV2GpuEngine::PrecomputeBandRingFrame(
+		pl_gpu gpu,
+		pl_dispatch dispatch,
+		uint64_t seq,
+		pl_tex srcTex,
+		const ActiveRect& active,
+		int sourceBits,
+		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena)
+	{
+		if (!cfg_.enableBandRingCache || gpu == nullptr || dispatch == nullptr ||
+		    srcTex == nullptr || seq == kInvalidBandRingSeq)
+			return false;
+
+		const int w = srcTex->params.w;
+		const int h = srcTex->params.h;
+		if (w <= 0 || h <= 0)
+			return false;
+		ActiveRect ar = active.Empty() ? ActiveRect{ 0, 0, w, h } : active;
+		ar.x0 = (std::max)(0, (std::min)(ar.x0, w));
+		ar.y0 = (std::max)(0, (std::min)(ar.y0, h));
+		ar.x1 = (std::max)(ar.x0, (std::min)(ar.x1, w));
+		ar.y1 = (std::max)(ar.y0, (std::min)(ar.y1, h));
+		if (ar.Empty())
+			return false;
+
+		ownerGpu_ = gpu;
+		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
+		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
+		const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
+		const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+		if (fmtR32 == nullptr || fmtRG32 == nullptr || fmtRGBA32 == nullptr)
+			return false;
+
+		const bool compactBands = Detail::UseCompactHalfLow(cfg_);
+		const bool useNorm16Bands = compactBands && ShouldUseNorm16Bands(cfg_) && (fmtRG16 != nullptr);
+		const pl_fmt fmtBandRG = useNorm16Bands ? fmtRG16 : fmtRG32;
+		const VpSkeleton::TexFormat texFmtBandRG = useNorm16Bands ? VpSkeleton::TexFormat::RG16 : VpSkeleton::TexFormat::RG32F;
+		const int wHalf = (w + 1) / 2;
+		const int hHalf = (h + 1) / 2;
+
+		// Fast path: already warm with matching geometry, active rect, and band representation.
+		for (int i = 0; i < 3; ++i)
+		{
+			if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq &&
+			    bandRing_[i].w == w && bandRing_[i].h == h &&
+			    bandRing_[i].active.x0 == ar.x0 && bandRing_[i].active.y0 == ar.y0 &&
+			    bandRing_[i].active.x1 == ar.x1 && bandRing_[i].active.y1 == ar.y1 &&
+			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands)
+			{
+				bandRing_[i].lruTick = ++bandRingTick_;
+				return true;
+			}
+		}
+
+		if (!EnsureDummySampledTex(gpu, fmtRGBA32))
+			return false;
+		if (!Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false))
+			return false;
+
+		// Invalidate any stale entries from a different geometry / active rect / band representation.
+		for (BandRingSlot& s : bandRing_)
+		{
+			if (s.valid && (s.w != w || s.h != h ||
+			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
+			    s.compact != compactBands || s.norm16 != useNorm16Bands))
+			{
+				s.valid = false;
+				s.srcTex = nullptr;
+				s.seq = 0;
+			}
+		}
+
+		// Pick first empty slot, else LRU slot.
+		int pick = 0;
+		uint64_t bestTick = UINT64_MAX;
+		for (int i = 0; i < 3; ++i)
+		{
+			if (!bandRing_[i].valid) { pick = i; break; }
+			if (bandRing_[i].lruTick < bestTick) { bestTick = bandRing_[i].lruTick; pick = i; }
+		}
+		BandRingSlot& slot = bandRing_[pick];
+		bool okAlloc = false;
+		if (compactBands)
+		{
+			okAlloc = Detail::EnsureTex(gpu, slot.mhTex, w, h, fmtBandRG, true, true, false, false) &&
+			          Detail::EnsureTex(gpu, slot.ld3Tex, wHalf, hHalf, fmtBandRG, true, true, false, false);
+		}
+		else
+		{
+			okAlloc = Detail::EnsureTex(gpu, slot.fullTex, w, h, fmtRGBA32, true, true, false, false);
+		}
+		if (!okAlloc)
+		{
+			slot.valid = false;
+			slot.srcTex = nullptr;
+			slot.seq = 0;
+			return false;
+		}
+		slot.valid = false;
+		slot.srcTex = srcTex;
+		slot.seq = seq;
+		slot.w = w;
+		slot.h = h;
+		slot.active = ar;
+		slot.compact = compactBands;
+		slot.norm16 = useNorm16Bands;
+		slot.lruTick = ++bandRingTick_;
+
+		// Temporary intermediate texture (half_area_out or band_tmp_h) via arena or private scratch.
+		Detail::ArenaScopeGuard scopeGuard(arena, kArenaScope);
+		pl_tex tmpTex = nullptr;
+		if (arena != nullptr && scopeGuard.opened)
+		{
+			const VpSkeleton::TexShape shape = compactBands
+				? VpSkeleton::TexShape{ static_cast<uint32_t>(wHalf), static_cast<uint32_t>(hHalf), texFmtBandRG }
+				: VpSkeleton::TexShape{ static_cast<uint32_t>(w), static_cast<uint32_t>(h), VpSkeleton::TexFormat::RGBA32F };
+			tmpTex = arena->Acquire(kArenaOwner, shape);
+		}
+		if (tmpTex == nullptr)
+		{
+			if (compactBands)
+			{
+				if (!Detail::EnsureTex(gpu, privBandHalfTmp_, wHalf, hHalf, fmtBandRG, true, true, false, false))
+					return false;
+				tmpTex = privBandHalfTmp_;
+			}
+			else
+			{
+				if (!Detail::EnsureTex(gpu, privBandTmpH_, w, h, fmtRGBA32, true, true, false, false))
+					return false;
+				tmpTex = privBandTmpH_;
+			}
+		}
+
+		// Reset non-finite flag for `pick` slot.
+		float zeroSlot = 0.0f;
+		pl_tex_transfer_params tp{};
+		tp.tex = bandRingFiniteTex_;
+		tp.rc.x0 = pick;
+		tp.rc.x1 = pick + 1;
+		tp.rc.y0 = 0;
+		tp.rc.y1 = 1;
+		tp.rc.z0 = 0;
+		tp.rc.z1 = 1;
+		tp.ptr = &zeroSlot;
+		pl_tex_upload(gpu, &tp);
+
+		const LumaStaticPhysics& phys = GetLumaStaticPhysics();
+		const int rFine = phys.rFine;
+		const int rLow = phys.rLow;
+		const int rHLow = phys.rHLow;
+		const int effCellPx = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
+		const int cw = (w + effCellPx - 1) / effCellPx;
+		const int ch = (h + effCellPx - 1) / effCellPx;
+		const int fullGx = Detail::GroupsFor(w, 16);
+		const int fullGy = Detail::GroupsFor(h, 16);
+		const int halfGx = Detail::GroupsFor(wHalf, 16);
+		const int halfGy = Detail::GroupsFor(hHalf, 16);
+		const int effBits = sourceBits > 0 ? sourceBits : cfg_.sourceBits;
+
+		const std::string staticGeom = Detail::StaticGeomDefines(w, h, cw, ch, effCellPx);
+		std::string norm16Defines;
+		if (useNorm16Bands)
+		{
+			norm16Defines += VpvGpu::DefineInt("TD_BAND_NORM16", 1);
+			norm16Defines += VpvGpu::Define("TD_NORM16_PEAK", PeakCodeForBits(effBits));
+		}
+		const std::string phaseADefine = cfg_.enablePhaseATileEarlyOut ? VpvGpu::DefineInt("TD_PHASE_A_EARLY_OUT", 1) : std::string();
+
+		float uAx0 = static_cast<float>(ar.x0);
+		float uAy0 = static_cast<float>(ar.y0);
+		float uAx1 = static_cast<float>(ar.x1);
+		float uAy1 = static_cast<float>(ar.y1);
+		float uHAx0 = static_cast<float>(ar.x0 / 2);
+		float uHAy0 = static_cast<float>(ar.y0 / 2);
+		float uHAx1 = static_cast<float>((ar.x1 + 1) / 2);
+		float uHAy1 = static_cast<float>((ar.y1 + 1) / 2);
+		float uSameSrcCur = 1.0f;
+		float uRingSlotF = static_cast<float>(pick);
+
+		paramSsboPool_.BeginFrame();
+		auto runPass = [&](const char* name, const std::string& hdr, const char* body,
+		                   const pl_shader_desc* descs, int nDescs,
+		                   const pl_shader_var* vars, int nVars,
+		                   int gx, int gy, int bx, int by, size_t shmem) -> bool
+		{
+			return VpvGpu::PassWithParamSsboOverflow(
+				gpu, dispatch, paramSsboPool_, name, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, bx, by);
+		};
+
+		bool ok = false;
+		if (!compactBands)
+		{
+			const size_t shmemBandH = static_cast<size_t>(16 * (16 + 2 * rLow)) * sizeof(float);
+			const size_t shmemBandV = static_cast<size_t>((16 + 2 * rLow) * 16) * 4u * sizeof(float);
+			const std::string hdrH = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
+				staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
+			const std::string hdrV = staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kPass1BandVHeader;
+			pl_shader_var rectV[6] = {
+				VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
+				VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
+				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF)
+			};
+			pl_shader_desc dh[4] = {
+				VpvGpu::Sampled("src_tex", srcTex),
+				VpvGpu::Sampled("cur_fallback", dummySampledTex_[0]),
+				VpvGpu::Storage("band_tmp_h", tmpTex),
+				VpvGpu::Storage("ring_nonfinite_out", bandRingFiniteTex_)
+			};
+			pl_shader_desc dv[2] = {
+				VpvGpu::Sampled("band_tmp_h", tmpTex),
+				VpvGpu::Storage("bands_out", slot.fullTex)
+			};
+			ok = runPass("td_v2_p1_band_h_track", hdrH, Shaders::kPass1BandH, dh, 4, rectV, 6, fullGx, fullGy, 16, 16, shmemBandH) &&
+			     runPass("td_v2_p1_band_v", hdrV, Shaders::kPass1BandV, dv, 2, rectV, 4, fullGx, fullGy, 16, 16, shmemBandV);
+		}
+		else
+		{
+			const size_t fineTileDim = static_cast<size_t>(16 + 2 * rFine);
+			const size_t shmemCurFineDown = (fineTileDim * (fineTileDim + 1u) + fineTileDim * 17u) * sizeof(float);
+			const size_t halfTileDim = static_cast<size_t>(16 + 2 * rHLow);
+			const size_t shmemHalf2D = (halfTileDim * (halfTileDim + 1u) + halfTileDim * 17u * 2u) * sizeof(float);
+			const std::string hdrFine = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
+				staticGeom + norm16Defines + phaseADefine + Shaders::CachedFineTapHeader() + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
+			const std::string hdrHalf =
+				staticGeom + norm16Defines + phaseADefine + Shaders::CachedHalfBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1Half2DHeader;
+			pl_shader_var rectAllV[10] = {
+				VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
+				VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
+				VpvGpu::Var("u_hax0", &uHAx0), VpvGpu::Var("u_hay0", &uHAy0),
+				VpvGpu::Var("u_hax1", &uHAx1), VpvGpu::Var("u_hay1", &uHAy1),
+				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF)
+			};
+			pl_shader_desc dcf[5] = {
+				VpvGpu::Sampled("src_tex", srcTex),
+				VpvGpu::Sampled("cur_fallback", dummySampledTex_[0]),
+				VpvGpu::Storage("bands_mh_out", slot.mhTex),
+				VpvGpu::Storage("half_area_out", tmpTex),
+				VpvGpu::Storage("ring_nonfinite_out", bandRingFiniteTex_)
+			};
+			pl_shader_var halfRectV[4] = {
+				VpvGpu::Var("u_hax0", &uHAx0), VpvGpu::Var("u_hay0", &uHAy0),
+				VpvGpu::Var("u_hax1", &uHAx1), VpvGpu::Var("u_hay1", &uHAy1)
+			};
+			pl_shader_desc dh2d[2] = {
+				VpvGpu::Sampled("half_area_in", tmpTex),
+				VpvGpu::Storage("bands_ld3_out", slot.ld3Tex)
+			};
+			ok = runPass("td_v2_p1_cur_fine_down_track", hdrFine, Shaders::kPass1CurFineDown, dcf, 5, rectAllV, 10, fullGx, fullGy, 16, 16, shmemCurFineDown) &&
+			     runPass("td_v2_p1_half_2d", hdrHalf, Shaders::kPass1Half2D, dh2d, 2, halfRectV, 4, halfGx, halfGy, 16, 16, shmemHalf2D);
+		}
+
+		if (ok)
+		{
+			slot.valid = true;
+			return true;
+		}
+		slot.valid = false;
+		slot.srcTex = nullptr;
+		slot.seq = 0;
+		return false;
+	}
+
 	bool TdV2GpuEngine::ComputeQualityEvidenceGpu(
 		pl_gpu gpu,
 		pl_dispatch dp,

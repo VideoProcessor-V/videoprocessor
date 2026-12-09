@@ -1322,4 +1322,295 @@ namespace TdV2
 		int lateStreak_ = 0;
 		bool expired_ = false;
 	};
+
+	// ---- 5. Unified Forward-Horizon Degradation & Fallback Ladder (Owner 2026-12-09 TD Pre-Compute Contract) ----
+	// Single continuous forward-horizon ladder E = target -> ... -> 1 -> 0 (backward-only) -> 2-frame late carry -> passthrough,
+	// unifying spare-budget pressure (NoSpare / incomplete TdV2SliceWork) with Low-Latency / Games mode (backwardOnly).
+	// Every threshold is contract-derived (Rule 1: DelayBudget::kDesignDepth, VpSkeleton::kAheadCeiling, kMaxLateCarryFrames)
+	// and every degraded state is surfaced visibly via StandInRegistry + FallbackCatalog::Decision (Rule 4).
+	enum class HorizonLevel : uint8_t
+	{
+		FullH0 = 0,         // E == targetLeadE (all forward derivatives pre-computed in spare slot)
+		TrimmedH1,          // 1 <= E < targetLeadE (shortened forward horizon under spare pressure / queue ceiling)
+		RenderAssistH2,     // single transient miss of farthest derivative: render path computes only that derivative, trims E by 1
+		BackwardOnlyH3,     // E == 0 (causal prevPeak + carry only; unified path for heavy pressure AND Games low-latency)
+		LateCarryH4,        // render budget exceeded: carries clean TD delta up to kMaxLateCarryFrames (2)
+		PassthroughOff      // delta == 0 (disabled, Competitive, Games without tdGamesMode, cut during late carry, or late carry expired)
+	};
+
+	struct HorizonInput
+	{
+		VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+		bool tdEnabled = true;
+		bool tdGamesMode = false;
+		int targetLeadE = DelayBudget::kDesignDepth;   // clamped to [0, kAheadCeiling]
+		bool spareBudgetShort = false;                 // NoSpare / incomplete TdV2SliceWork slices on upcoming pair
+		bool farthestDerivativeMissing = false;        // needed farthest future ref derivative not warm yet on render frame t
+		bool renderHeadroomAllowsAssist = false;       // render thread has slack to compute that single missing derivative
+		bool renderBudgetExceeded = false;             // even E == 0 exceeds frame budget
+		bool sceneCut = false;                         // cuts expire late carry immediately to passthrough
+	};
+
+	struct HorizonDecision
+	{
+		HorizonLevel level = HorizonLevel::PassthroughOff;
+		int activeLeadE = 0;
+		bool backwardOnly = false;
+		bool allowRenderAssist = false;
+		bool allowLateCarry = false;
+		bool passthroughZero = false;
+		int lateStreak = 0;
+		FallbackCatalog::Decision fallback = FallbackCatalog::Released("product.temporal_detail");
+		std::string statusNote;
+	};
+
+	class UnifiedHorizonLadder
+	{
+	public:
+		// Damped recovery window: require one full design lookahead window (DelayBudget::kDesignDepth = 4) of
+		// consecutive clean spare frames before stepping activeLeadE back up by +1 (Rule 1: derived, zero magic constants).
+		static constexpr int kRecoveryStableFrames = DelayBudget::kDesignDepth;
+
+		void Reset(int initialLeadE = DelayBudget::kDesignDepth)
+		{
+			const int maxLead = static_cast<int>(VpSkeleton::kAheadCeiling);
+			activeLeadE_ = (std::max)(0, (std::min)(maxLead, initialLeadE));
+			initialized_ = true;
+			stableCleanFrames_ = 0;
+			lateStreak_ = 0;
+			renderAssistCount_ = 0;
+			trimStepDowns_ = 0;
+		}
+
+		HorizonDecision Step(const HorizonInput& in, StandInRegistry* standIns = nullptr)
+		{
+			HorizonDecision d;
+			const int maxLead = static_cast<int>(VpSkeleton::kAheadCeiling);
+			const int target = (std::max)(0, (std::min)(maxLead, in.targetLeadE));
+			if (!initialized_)
+			{
+				activeLeadE_ = target;
+				initialized_ = true;
+			}
+			else if (activeLeadE_ > target)
+			{
+				activeLeadE_ = target;
+			}
+
+			// 1. Off / Competitive / Games (td_games_mode=off): strict passthrough (0 forward demand).
+			if (!in.tdEnabled ||
+			    in.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
+			    (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games && !in.tdGamesMode))
+			{
+				activeLeadE_ = 0;
+				stableCleanFrames_ = 0;
+				lateStreak_ = 0;
+				d.level = HorizonLevel::PassthroughOff;
+				d.activeLeadE = 0;
+				d.passthroughZero = true;
+				if (!in.tdEnabled)
+				{
+					d.statusNote = "TD horizon: off";
+					if (standIns != nullptr)
+					{
+						standIns->Clear(StandInKind::LeadReduced);
+						standIns->Clear(StandInKind::LateCarryActive);
+						standIns->Clear(StandInKind::LateCarryExpired);
+					}
+				}
+				else
+				{
+					d.statusNote = (in.latencyMode == VpSkeleton::Admission::LatencyMode::Competitive)
+						? "TD horizon: competitive mode (zero TD products, E=0)"
+						: "TD horizon: games mode (TD off by default, E=0)";
+					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+					if (standIns != nullptr)
+					{
+						standIns->Clear(StandInKind::LeadReduced);
+						standIns->Engage(StandInKind::TierSteppedDown, d.statusNote.c_str());
+					}
+				}
+				return d;
+			}
+
+			// 2. Render budget exceeded even at E=0 -> H4 LateCarry (up to kMaxLateCarryFrames = 2, cut -> immediate passthrough).
+			if (in.renderBudgetExceeded)
+			{
+				activeLeadE_ = 0;
+				stableCleanFrames_ = 0;
+				if (in.sceneCut)
+				{
+					lateStreak_ = kMaxLateCarryFrames + 1;
+					d.level = HorizonLevel::PassthroughOff;
+					d.activeLeadE = 0;
+					d.backwardOnly = true;
+					d.passthroughZero = true;
+					d.lateStreak = lateStreak_;
+					d.statusNote = "TD horizon H4: scene cut during overload (passthrough delta=0)";
+					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+					if (standIns != nullptr)
+					{
+						standIns->Clear(StandInKind::LateCarryActive);
+						standIns->Engage(StandInKind::LateCarryExpired, d.statusNote.c_str());
+					}
+					return d;
+				}
+				++lateStreak_;
+				d.activeLeadE = 0;
+				d.backwardOnly = true;
+				d.lateStreak = lateStreak_;
+				if (lateStreak_ <= kMaxLateCarryFrames)
+				{
+					d.level = HorizonLevel::LateCarryH4;
+					d.allowLateCarry = true;
+					d.statusNote = "TD horizon H4: late carry active (E=0)";
+					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+					if (standIns != nullptr)
+					{
+						standIns->Clear(StandInKind::LateCarryExpired);
+						standIns->Engage(StandInKind::LateCarryActive, d.statusNote.c_str());
+					}
+				}
+				else
+				{
+					d.level = HorizonLevel::PassthroughOff;
+					d.passthroughZero = true;
+					d.statusNote = "TD horizon H4: late carry expired after 2 frames (passthrough delta=0)";
+					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+					if (standIns != nullptr)
+					{
+						standIns->Clear(StandInKind::LateCarryActive);
+						standIns->Engage(StandInKind::LateCarryExpired, d.statusNote.c_str());
+					}
+				}
+				return d;
+			}
+
+			// Frame fits render budget -> clear any prior H4 late-carry state.
+			lateStreak_ = 0;
+			if (standIns != nullptr)
+			{
+				standIns->Clear(StandInKind::LateCarryActive);
+				standIns->Clear(StandInKind::LateCarryExpired);
+				standIns->Clear(StandInKind::TierSteppedDown);
+			}
+
+			// 3. Games (td_games_mode=true) or explicit targetLeadE == 0: unified H3 backward-only (E=0).
+			if (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games || target == 0)
+			{
+				activeLeadE_ = 0;
+				stableCleanFrames_ = 0;
+				d.level = HorizonLevel::BackwardOnlyH3;
+				d.activeLeadE = 0;
+				d.backwardOnly = true;
+				d.statusNote = (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games)
+					? "TD horizon H3: games low-latency backward-only (E=0)"
+					: "TD horizon H3: backward-only (E=0)";
+				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				return d;
+			}
+
+			// 4. Transient miss of farthest needed future derivative while E > 0:
+			//    - If render headroom permits: allow single-frame render assist (H2) AND step E down by 1 for subsequent frames.
+			//    - Otherwise: trim E down by 1 immediately (H1 or H3) with zero render stall.
+			if (in.farthestDerivativeMissing && activeLeadE_ > 0)
+			{
+				stableCleanFrames_ = 0;
+				const int nextLead = activeLeadE_ - 1;
+				activeLeadE_ = nextLead;
+				++trimStepDowns_;
+				d.activeLeadE = activeLeadE_;
+				d.backwardOnly = (activeLeadE_ == 0);
+				if (in.renderHeadroomAllowsAssist)
+				{
+					++renderAssistCount_;
+					d.level = HorizonLevel::RenderAssistH2;
+					d.allowRenderAssist = true;
+					d.statusNote = "TD horizon H2: main render path computing missing farthest derivative; forward lead trimmed by 1";
+				}
+				else
+				{
+					d.level = (activeLeadE_ > 0) ? HorizonLevel::TrimmedH1 : HorizonLevel::BackwardOnlyH3;
+					d.statusNote = (activeLeadE_ > 0)
+						? "TD horizon H1: forward lead trimmed by 1 (farthest derivative missed spare slot, no render slack)"
+						: "TD horizon H3: stepped down to backward-only (E=0)";
+				}
+				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				return d;
+			}
+
+			// 5. Spare budget short (NoSpare / incomplete TdV2SliceWork) -> step forward lead down by 1 (H1 -> H3).
+			if (in.spareBudgetShort)
+			{
+				stableCleanFrames_ = 0;
+				if (activeLeadE_ > 0)
+				{
+					--activeLeadE_;
+					++trimStepDowns_;
+				}
+				d.activeLeadE = activeLeadE_;
+				d.backwardOnly = (activeLeadE_ == 0);
+				d.level = (activeLeadE_ > 0) ? HorizonLevel::TrimmedH1 : HorizonLevel::BackwardOnlyH3;
+				d.statusNote = (activeLeadE_ > 0)
+					? "TD horizon H1: spare budget tight, forward lead trimmed by 1"
+					: "TD horizon H3: spare budget exhausted, backward-only (E=0)";
+				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				return d;
+			}
+
+			// 6. Clean spare frame: damped step-up recovery toward target after kRecoveryStableFrames clean frames.
+			if (activeLeadE_ < target)
+			{
+				++stableCleanFrames_;
+				if (stableCleanFrames_ >= kRecoveryStableFrames)
+				{
+					++activeLeadE_;
+					stableCleanFrames_ = 0;
+				}
+			}
+			else
+			{
+				stableCleanFrames_ = 0;
+			}
+
+			d.activeLeadE = activeLeadE_;
+			d.backwardOnly = (activeLeadE_ == 0);
+			if (activeLeadE_ == target)
+			{
+				d.level = HorizonLevel::FullH0;
+				d.statusNote = "TD horizon H0: full pre-compute lead active";
+				if (standIns != nullptr)
+					standIns->Clear(StandInKind::LeadReduced);
+			}
+			else
+			{
+				d.level = (activeLeadE_ > 0) ? HorizonLevel::TrimmedH1 : HorizonLevel::BackwardOnlyH3;
+				d.statusNote = (activeLeadE_ > 0)
+					? "TD horizon H1: recovering forward lead"
+					: "TD horizon H3: recovering from backward-only (E=0)";
+				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+			}
+			return d;
+		}
+
+		int ActiveLeadE() const { return activeLeadE_; }
+		uint64_t RenderAssistCount() const { return renderAssistCount_; }
+		uint64_t TrimStepDowns() const { return trimStepDowns_; }
+
+	private:
+		int activeLeadE_ = DelayBudget::kDesignDepth;
+		bool initialized_ = false;
+		int stableCleanFrames_ = 0;
+		int lateStreak_ = 0;
+		uint64_t renderAssistCount_ = 0;
+		uint64_t trimStepDowns_ = 0;
+	};
 }
