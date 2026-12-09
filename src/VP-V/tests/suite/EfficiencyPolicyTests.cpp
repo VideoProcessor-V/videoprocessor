@@ -42,15 +42,28 @@ namespace VideoProcessorTest
 			EarlyUploadPolicy::Input in;
 			in.slots = 10;
 			in.frameBytes = 33 * MB;          // 330 MB by need
-			in.budgetBytes = 3584 * MB;       // 4 GB laptop budget
-			in.usageBytes = 2800 * MB;        // reserve 896 MB -> nothing free
+			in.budgetBytes = 3584 * MB;       // 4 GB laptop budget (reserve = min(25%, 256 MB) = 256 MB)
+			in.usageBytes = 2800 * MB;        // 3584 - 2800 - 256 = 528 MB free -> 330 MB fits
 			EarlyUploadPolicy::Decision d = EarlyUploadPolicy::Decide(in);
+			Assert::IsTrue(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::Active);
+			in.usageBytes = 3100 * MB;        // 3584 - 3100 - 256 = 228 MB free < 330 MB -> MemoryShort
+			d = EarlyUploadPolicy::Decide(in);
 			Assert::IsFalse(d.early);
 			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::MemoryShort);
 			const std::string why = d.FallbackReason();
 			Assert::IsTrue(why.find("video memory short, needs 330 MB") == 0);
+			// Sub-1 GB budget uses 25% reserve rather than 256 MB: 512 MB -> 128 MB reserve.
+			EarlyUploadPolicy::Input smallGpu;
+			smallGpu.slots = 4;
+			smallGpu.frameBytes = 33 * MB;    // 132 MB by need
+			smallGpu.budgetBytes = 512 * MB;  // reserve = 128 MB -> 256 MB free at 128 MB used
+			smallGpu.usageBytes = 128 * MB;
+			Assert::IsTrue(EarlyUploadPolicy::Decide(smallGpu).early);
+			smallGpu.usageBytes = 260 * MB;   // 512 - 260 - 128 = 124 MB free < 132 MB -> MemoryShort
+			Assert::IsTrue(EarlyUploadPolicy::Decide(smallGpu).reason == EarlyUploadPolicy::Reason::MemoryShort);
 			// An open pool's own bytes are in the usage: it is not counted against itself.
-			in.usageBytes = 2200 * MB + 330 * MB;
+			in.usageBytes = 2900 * MB + 330 * MB;
 			in.poolBytesHeld = 330 * MB;
 			d = EarlyUploadPolicy::Decide(in);
 			Assert::IsTrue(d.early);
