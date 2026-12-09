@@ -9714,7 +9714,9 @@ namespace Tests
 		// Bill's per-interval "reused_outputs" line is an enhanced-log line: switched on in the loaded renderer DLL for the run.
 		static void A1SetRendererEnhancedLogging(bool on)
 		{
-			const HMODULE dll = GetModuleHandleA("VideoProcessorVPRenderer.dll");
+			HMODULE dll = GetModuleHandleA("VideoProcessorVPRendererBeta.dll");
+			if (!dll)
+				dll = GetModuleHandleA("VideoProcessorVPRenderer.dll");
 			const FARPROC proc = dll ? GetProcAddress(dll, VP_LIBPLACEBO_ENHANCED_LOG_EXPORT) : nullptr;
 			if (proc)
 				reinterpret_cast<VideoProcessorLibplaceboSetEnhancedLoggingFn>(proc)(on);

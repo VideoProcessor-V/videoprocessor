@@ -745,5 +745,101 @@ namespace VideoProcessorTest
 					L"negative control: with dejudderConfigured=true, source warp is pre-warmed (0 compiles)");
 			}
 		}
+
+		TEST_METHOD(WarmCacheMarkerRoundTripEvictionAndInstantReady)
+		{
+			using namespace WarmupTeardownTestDetail;
+			auto insertDummy = [](pl_cache cache, uint64_t key, size_t bytes, uint8_t fill)
+			{
+				std::vector<uint8_t> data(bytes, fill);
+				pl_cache_obj obj{};
+				obj.key = key;
+				obj.data = data.data();
+				obj.size = data.size();
+				obj.free = nullptr;
+				Assert::IsTrue(pl_cache_try_set(cache, &obj));
+			};
+
+			OwnedCache seeded;
+			insertDummy(seeded.cache, 0x1001ULL, 4096, 0x11);
+			insertDummy(seeded.cache, 0x1002ULL, 4096, 0x22);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(seeded.cache);
+			Assert::AreEqual(static_cast<size_t>(2), seedKeys.size());
+
+			// Simulate worker adding 1 new shader object + writing marker for a persistent contract key.
+			insertDummy(seeded.cache, 0x2001ULL, 256, 0x33);
+			const std::string pkey = "|motion|0|0|1|r16|1|1|1920|1080";
+			const uint64_t markerKey = VpWarmCacheMarker::WriteMarker(seeded.cache, "motion", pkey, "build-aaa");
+			Assert::AreNotEqual(0ULL, markerKey, L"WriteMarker must succeed on non-empty cache");
+
+			// Delta blob must exclude the 2 large seed objects (8 KB) and carry only the new shader + marker.
+			std::vector<uint8_t> deltaBlob;
+			VpWarmCacheMarker::SaveDeltaBlob(seeded.cache, seedKeys, markerKey, deltaBlob);
+			Assert::IsFalse(deltaBlob.empty(), L"delta blob must contain new shader + marker");
+			Assert::IsTrue(deltaBlob.size() < 4096, L"delta blob must not re-serialize large pre-seeded objects");
+
+			// Re-load seeded shaders + delta blob into a fresh cache (simulating VideoProcessorShaderCache.bin load).
+			OwnedCache fresh;
+			insertDummy(fresh.cache, 0x1001ULL, 4096, 0x11);
+			insertDummy(fresh.cache, 0x1002ULL, 4096, 0x22);
+			Assert::IsTrue(pl_cache_load(fresh.cache, deltaBlob.data(), deltaBlob.size()) > 0);
+			const int objBefore = pl_cache_objects(fresh.cache);
+			const uint64_t sigBefore = pl_cache_signature(fresh.cache);
+
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(fresh.cache, "motion", pkey, "build-aaa"),
+				L"marker must verify when buildId, domain, contract, and all shader keys match");
+			Assert::AreEqual(objBefore, pl_cache_objects(fresh.cache), L"IsSatisfied must be read-only (object count)");
+			Assert::AreEqual(sigBefore, pl_cache_signature(fresh.cache), L"IsSatisfied must be read-only (signature)");
+
+			// Negative controls on the exact same cache: wrong build, wrong domain, wrong contract, evicted shader.
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(fresh.cache, "motion", pkey, "build-bbb"),
+				L"different buildId must miss");
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(fresh.cache, "rebase", pkey, "build-aaa"),
+				L"different domain must miss");
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(fresh.cache, "motion", pkey + "|changed", "build-aaa"),
+				L"different contract must miss");
+
+			// Evict one required shader object: IsSatisfied must immediately return false.
+			pl_cache_obj del{};
+			del.key = 0x1002ULL;
+			del.data = nullptr;
+			del.size = 0;
+			pl_cache_try_set(fresh.cache, &del);
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(fresh.cache, "motion", pkey, "build-aaa"),
+				L"evicting any required shader object must invalidate the warm marker");
+
+			// End-to-end Controller fast path: even after a pre-Prepare unkeyed Engage() (which sets retry=true),
+			// a fresh MotionWarmup::Controller handed a cache with a valid marker unlocks immediately without spawning a worker.
+			OwnedCache ctrlCache;
+			insertDummy(ctrlCache.cache, 0x3001ULL, 128, 0x44);
+			VpMotionWarmup::Contract contract = MakeYuvMotionContract(1920, 1080, "rgba8", true);
+			contract.revision = 7;
+			const std::string ctrlPkey = VpMotionWarmup::PersistentKey(contract);
+			Assert::IsFalse(ctrlPkey.empty());
+			Assert::AreNotEqual(0ULL, VpWarmCacheMarker::WriteMarker(ctrlCache.cache, "motion", ctrlPkey));
+
+			VpMotionWarmup::Controller ctrl;
+			const VpMotionWarmup::Controller::Outcome preHold = ctrl.Engage();   // pre-Prepare unkeyed hold sets retry=true
+			Assert::IsTrue(preHold.hold, L"precondition: pre-Prepare Engage holds on unkeyed contract");
+			pl_frame src{}, dst{};
+			pl_render_params params = pl_render_default_params;
+			const VpMotionWarmup::Context ctx{ src, dst, params, nullptr, ctrlCache.cache, true, false };
+			bool planCalled = false;
+			ctrl.Prepare(true, contract, ctx, [&]()
+			{
+				planCalled = true;
+				return VpMotionWarmup::Plan{};
+			});
+			Assert::IsFalse(planCalled, L"satisfied warm cache must not build a job plan");
+			Assert::IsNull(ActiveWorkerOf(ctrl).get(), L"satisfied warm cache must not spawn a background worker");
+			const VpMotionWarmup::Controller::Outcome postReady = ctrl.Engage();
+			Assert::IsFalse(postReady.hold, L"controller must unlock immediately once warm marker matches");
+
+			// Negative control: incrementing contract.revision must miss the persisted marker.
+			VpMotionWarmup::Contract bumped = contract;
+			bumped.revision = contract.revision + 1;
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(ctrlCache.cache, "motion", VpMotionWarmup::PersistentKey(bumped)),
+				L"incremented revision must miss warm marker");
+		}
 	};
 }
