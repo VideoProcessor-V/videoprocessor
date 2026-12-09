@@ -4,6 +4,7 @@
 
 #include <vprenderer/NlsPipelinePreparation.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
+#include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/modules/motion/consumers/FrameInterpolator.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/motion/estimation/MotionWarmup.h>
@@ -131,6 +132,17 @@ namespace VpMotionWarmup
 		}
 	}
 
+	// Persistent contract identity across renderer restarts (preserves `revision` so in-session
+	// device/settings revision bumps still force a fresh warm-up, while fresh startups at the
+	// initial revision match the persisted cache marker). Skips NLS user shaders since external
+	// shader text on disk can change without a rebuild.
+	inline std::string PersistentKey(const Contract& c)
+	{
+		if (c.nlsMapping)
+			return std::string();
+		return MakeKey(c);
+	}
+
 	// One request: CPU snapshots of the live frames and render parameters (hooks, callbacks and the info sink are
 	// dropped by the copy), the contract, the plan, and the adapter facts of the render device.
 	struct Job
@@ -227,6 +239,7 @@ namespace VpMotionWarmup
 				return false;
 			if (!seedBlob.empty() && pl_cache_load(priv.cache, seedBlob.data(), seedBlob.size()) < 0)
 				pl_cache_reset(priv.cache);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(priv.cache);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache))
 				return false;
@@ -250,9 +263,11 @@ namespace VpMotionWarmup
 			pl_gpu_finish(gpu);
 			if (Cancelled())
 				return false;
-			blob.assign(pl_cache_save(priv.cache, nullptr, 0), 0);
-			if (!blob.empty())
-				blob.resize(pl_cache_save(priv.cache, blob.data(), blob.size()));
+			const std::string pkey = PersistentKey(contract);
+			const uint64_t markerKey = pkey.empty()
+				? 0
+				: VpWarmCacheMarker::WriteMarker(priv.cache, "motion", pkey);
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
 			return true;
 		}
 
@@ -616,6 +631,22 @@ namespace VpMotionWarmup
 			const KeyInfo& k = Refresh(contract);
 			if (k.key.empty() || !context.cacheEnabled)
 				return out;
+			if (Lookup(k.key) == Status::Missing && context.cache)
+			{
+				const std::string pkey = PersistentKey(contract);
+				if (!pkey.empty() && VpWarmCacheMarker::IsSatisfied(context.cache, "motion", pkey))
+				{
+					adopted.insert(k.key);
+					gate.NoteReady(k.key);
+					retry = false;
+					if (loggedKey != k.key)
+					{
+						loggedKey = k.key;
+						DebugLog::Log("Motion warm-up: %s already satisfied by shader cache; skipping background compile", k.label.c_str());
+					}
+					return out;
+				}
+			}
 			const double now = Now();
 			if (Lookup(k.key) == Status::Missing || retry)
 			{
@@ -801,6 +832,8 @@ namespace VpMotionWarmup
 		// in the shared cache. A completed key whose blob is not adopted yet (also across a worker Invalidate(false)) is Pending.
 		Status Lookup(const std::string& key) const
 		{
+			if (adopted.count(key) > 0)
+				return Status::Ready;
 			const NlsPipelinePreparation::Status st = activeWorker ? activeWorker->Get(key) : NlsPipelinePreparation::Status::Missing;
 			switch (st)
 			{

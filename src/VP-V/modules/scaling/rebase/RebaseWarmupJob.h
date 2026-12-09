@@ -5,6 +5,7 @@
 #include <vprenderer/NlsPipelinePreparation.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
+#include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmup.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/core/GpuAttributionPl.h>
@@ -171,6 +172,7 @@ namespace VpRebaseWarmup
 		int featureLevel = 0;
 		bool noCompute = false;
 		std::vector<uint8_t> seedBlob;
+		std::string persistentKey;
 		std::shared_ptr<std::atomic<bool>> cancel;
 
 		// Throws (std::runtime_error / bad_alloc) when a frame carries state the snapshot refuses
@@ -261,16 +263,13 @@ namespace VpRebaseWarmup
 			} cacheGuard{ privateCache };
 			if (!seedBlob.empty() && pl_cache_load(privateCache, seedBlob.data(), seedBlob.size()) < 0)
 				pl_cache_reset(privateCache);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(privateCache);
 			if (!Compile(privateCache) || Cancelled())
 				return false;
-			const size_t required = pl_cache_save(privateCache, nullptr, 0);
-			if (required > 0)
-			{
-				outBlob.resize(required);
-				const size_t written = pl_cache_save(privateCache, outBlob.data(), outBlob.size());
-				if (written != required)
-					outBlob.clear();
-			}
+			const uint64_t markerKey = persistentKey.empty()
+				? 0
+				: VpWarmCacheMarker::WriteMarker(privateCache, "rebase", persistentKey);
+			VpWarmCacheMarker::SaveDeltaBlob(privateCache, seedKeys, markerKey, outBlob);
 			return !Cancelled();
 		}
 	};
@@ -318,6 +317,7 @@ namespace VpRebaseWarmup
 			job->factorY = factorY;
 			job->kernel = context.kernel;
 			job->cancel = cancel;
+			job->persistentKey = key;
 			if (context.cache && pl_cache_objects(context.cache) > 0)
 			{
 				const size_t required = pl_cache_save(context.cache, nullptr, 0);
@@ -424,7 +424,16 @@ namespace VpRebaseWarmup
 			if (!context.cacheEnabled)
 				step = gate.Skip("the shader cache is disabled by a diagnostic setting", k.label);
 			else
+			{
+				if (!k.key.empty() && adopted.count(k.key) == 0 && context.cache &&
+					VpWarmCacheMarker::IsSatisfied(context.cache, "rebase", k.key))
+				{
+					adopted.insert(k.key);
+					gate.NoteReady(k.key);
+					DebugLog::Log("Re-base warm-up: %s already satisfied by shader cache; skipping background compile", k.label.c_str());
+				}
 				step = gate.Evaluate(true, k.key, k.label, k.key.empty() ? Status::Missing : Lookup(k.key, context.cache), now);
+			}
 			if (step.submit && now >= submitHoldoff)
 			{
 				++submitAttempts;

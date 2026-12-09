@@ -5,6 +5,7 @@
 #include <vprenderer/NlsPipelinePreparation.h>
 #include <VP-V/core/ShaderCompileCounter.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
+#include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h>
 #include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
@@ -412,6 +413,7 @@ namespace VpContrastRecoveryWarmup
 				return false;
 			if (!seedBlob.empty() && pl_cache_load(priv.cache, seedBlob.data(), seedBlob.size()) < 0)
 				pl_cache_reset(priv.cache);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(priv.cache);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache) || Cancelled())
 				return false;
@@ -534,10 +536,12 @@ namespace VpContrastRecoveryWarmup
 					return false;
 			}
 #endif
-			blob.assign(pl_cache_save(priv.cache, nullptr, 0), 0);
-			if (!blob.empty())
-				blob.resize(pl_cache_save(priv.cache, blob.data(), blob.size()));
-			return !blob.empty();
+			const std::string pkey = MakeKey(contract);
+			const uint64_t markerKey = pkey.empty()
+				? 0
+				: VpWarmCacheMarker::WriteMarker(priv.cache, "contrast_recovery", pkey);
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
+			return !blob.empty() || !seedKeys.empty();
 		}
 	};
 
@@ -739,6 +743,20 @@ namespace VpContrastRecoveryWarmup
 			}
 			else
 			{
+				if (!key.empty() && Lookup(key) == Status::Missing && context.cache)
+				{
+					if (VpWarmCacheMarker::IsSatisfied(context.cache, "contrast_recovery", key))
+					{
+						adopted.insert(key);
+						gate.NoteReady(key);
+						retry = false;
+						if (loggedKey != key)
+						{
+							loggedKey = key;
+							DebugLog::Log("Contrast-recovery warm-up: %s already satisfied by shader cache; skipping background compile", label.c_str());
+						}
+					}
+				}
 				const Status status = key.empty() ? Status::Missing : Lookup(key);
 				step = gate.Evaluate(true, key, label, status, now);
 				if (step.submit)
@@ -911,6 +929,8 @@ namespace VpContrastRecoveryWarmup
 
 		Status Lookup(const std::string& key) const
 		{
+			if (adopted.count(key) > 0)
+				return Status::Ready;
 			const NlsPipelinePreparation::Status st = activeWorker
 				? activeWorker->Get(key)
 				: NlsPipelinePreparation::Status::Missing;
