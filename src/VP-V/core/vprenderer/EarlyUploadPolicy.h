@@ -52,10 +52,11 @@ namespace EarlyUploadPolicy
 		bool guard = true;               // efficiency_fixes: the VRAM guard (off: opened as before, unguarded)
 	};
 
-	// The reserve kept free after the pool: a quarter of the budget, at least 256 MB (the
-	// renderer's own textures grow with features; MotionEngineIdle presses at 95 %).
+	// The reserve kept free after the pool: the lesser of 25% of the budget or 256 MB
+	// (256 MB = ~4 full 4K 16-bit render targets of headroom; VramGovernor manages kUserEarlyUpload
+	// dynamically under pressure, so holding 25% of a 4-24 GB card empty at open time is unnecessary).
 	constexpr double kReserveShare = 0.25;
-	constexpr uint64_t kReserveMinBytes = uint64_t(256) << 20;
+	constexpr uint64_t kReserveMaxBytes = uint64_t(256) << 20;
 
 	struct Decision
 	{
@@ -113,7 +114,7 @@ namespace EarlyUploadPolicy
 			d.reason = Reason::NoBudget;
 			return d;
 		}
-		const uint64_t reserve = (std::max)(kReserveMinBytes, static_cast<uint64_t>(kReserveShare * static_cast<double>(in.budgetBytes)));
+		const uint64_t reserve = (std::min)(kReserveMaxBytes, static_cast<uint64_t>(kReserveShare * static_cast<double>(in.budgetBytes)));
 		const uint64_t used = in.usageBytes > in.poolBytesHeld ? in.usageBytes - in.poolBytesHeld : 0;
 		d.freeBytes = in.budgetBytes > used + reserve ? in.budgetBytes - used - reserve : 0;
 		if (d.needBytes > d.freeBytes) {
