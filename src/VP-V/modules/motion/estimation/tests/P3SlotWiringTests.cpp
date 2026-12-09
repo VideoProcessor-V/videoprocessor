@@ -1036,5 +1036,62 @@ namespace P3SlotWiringTest
 			Assert::AreEqual(1, ring.Held(),
 				L"negative control: ring still holds non-MadeHere entry for render-side ahead");
 		}
+
+		// S1 (motion_estimate_ahead_spare: auto -> on): verifies that NoteHostLaneAhead("auto", false)
+		// registers the P3 post-present slot on the non-NVOF software backup pathway (producer not running)
+		// while preserving pure KeyOn(Auto, false) == false and negative controls ("off" and Original pathway).
+		TEST_METHOD(S1AutoKeyRegistersSlotWithoutNvofAndRespectsOffAndOriginal)
+		{
+			Assert::IsFalse(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, false),
+				L"pure policy invariant: Auto with autoAccepted=false stays off");
+			Assert::IsTrue(VpMotion::LaneAhead::KeyOn(SpareKey::Auto, VpMotion::LaneAhead::kAutoAccepted),
+				L"S1 acceptance: Auto with kAutoAccepted resolves on");
+
+			const std::atomic<bool> lowLatency{ false };
+			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };
+			VectorEngine::ProducerInputs pi;
+			pi.lowLatency = &lowLatency;
+			pi.queuedFutureFrames = &queued;
+			pi.dejudderPresent = true;
+			pi.dejudderEstimating = true;
+			pi.dejudderCanEngage = true;   // gpu null -> non-NVOF software backup (producer not running)
+
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			Seam::Bind(engine, &spare, acq.Fn(), matcher.Fn());
+
+			uint64_t frame = kRenderFrame;
+			auto step = [&](const std::string& key, bool original) {
+				PublishQueueAt(board, frame++);
+				engine.PlanProducer(pi);
+				Seam::NoteHost(engine, key, original);
+			};
+
+			// Negative control 1: explicit "off" never registers.
+			step("off", false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: key=off must not register");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+
+			// S1 protected leg: "auto" registers even with no NVOF producer running (software backup pathway).
+			step("auto", false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"S1: key=auto must register P3 slot on VP-V");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
+
+			// Negative control 2: Original pathway immediately withdraws the slot even with key="auto".
+			step("auto", true);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"negative control: Original pathway must withdraw slot");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+
+			// Returning to VP-V with "auto" re-registers; switching to "off" withdraws again.
+			step("auto", false);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"returning to VP-V re-registers key=auto");
+			step("off", false);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching to key=off withdraws slot");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+		}
 	};
 }
