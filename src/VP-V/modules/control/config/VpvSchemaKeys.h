@@ -484,13 +484,38 @@ namespace ProfileSchemaHooks
 	inline bool RunRead(const ConfigFile& config, ModelT& model, std::string& error,
 		bool (*readHost)(const ConfigFile&, ModelT&, std::string&))
 	{
-		static bool (*sReadHost)(const ConfigFile&, ModelT&, std::string&) = nullptr;
-		sReadHost = readHost;
-		MainConfigSchema::SchemaHooks::ProfileFault() = [](const ConfigFile& cfg, std::string& hostErr) -> bool {
-			const HostOnlyScope scope;
-			ModelT probe;
-			return sReadHost && !sReadHost(cfg, probe, hostErr);
+		using ReadHostFn = bool (*)(const ConfigFile&, ModelT&, std::string&);
+		using ProfileFaultFn = bool (*)(const ConfigFile&, std::string&);
+		static thread_local ReadHostFn sReadHost = nullptr;
+		struct ReadScope
+		{
+			ReadHostFn& hostSlot;
+			ReadHostFn prevHost;
+			ProfileFaultFn prevFault;
+			ReadScope(ReadHostFn& slot, ReadHostFn nextHost, ProfileFaultFn nextFault)
+				: hostSlot(slot)
+				, prevHost(slot)
+				, prevFault(MainConfigSchema::SchemaHooks::ProfileFault())
+			{
+				hostSlot = nextHost;
+				MainConfigSchema::SchemaHooks::ProfileFault() = nextFault;
+			}
+			~ReadScope()
+			{
+				MainConfigSchema::SchemaHooks::ProfileFault() = prevFault;
+				hostSlot = prevHost;
+			}
+			ReadScope(const ReadScope&) = delete;
+			ReadScope& operator=(const ReadScope&) = delete;
 		};
+		const ReadScope readScope(
+			sReadHost,
+			readHost,
+			[](const ConfigFile& cfg, std::string& hostErr) -> bool {
+				const HostOnlyScope scope;
+				ModelT probe;
+				return sReadHost && !sReadHost(cfg, probe, hostErr);
+			});
 		if (HostOnlyFlag())
 			return readHost(config, model, error);
 		std::string firstError;

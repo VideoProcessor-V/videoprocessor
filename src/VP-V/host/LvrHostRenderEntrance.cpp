@@ -1095,6 +1095,8 @@ void VpvHostAccess::OnEntrance(
 			convertedPayloadPtr);
 	ImplState& s = VpvHostStore::ImplOf(h);
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(s);
+	if (s.pipelineSlots.OriginalPathway())
+		return;
 	s.ResolveAndApplyOutputDepth(target, nullptr);
 
 	// L2 stage A mark: everything since the dequeue (scene analysis, the raw / DV upload, the settings) is charged here.

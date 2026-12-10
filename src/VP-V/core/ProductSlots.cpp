@@ -619,14 +619,20 @@ GovernorPlan PlanVram(const GovernorInput& in, std::vector<size_t>* levels)
             t += CostBytes(in.users[i], level[i]);
         return t;
     };
-    // Deterministic shed rank: tier (T2 first), lossless before lossy, shed order, id.
+    // Deterministic shed rank: tier (T2 first), lossless step before lossy step, shed order, id.
+    auto stepIsLossless = [&](size_t idx) -> bool {
+        const VramUser& u = in.users[idx];
+        return u.losslessSteps > 0 ? (level[idx] < size_t(u.losslessSteps)) : u.lossless;
+    };
     auto before = [&](size_t a, size_t b) {
         const VramUser& x = in.users[a];
         const VramUser& y = in.users[b];
         if (x.tier != y.tier)
             return uint8_t(x.tier) > uint8_t(y.tier);
-        if (x.lossless != y.lossless)
-            return x.lossless;
+        const bool lx = stepIsLossless(a);
+        const bool ly = stepIsLossless(b);
+        if (lx != ly)
+            return lx;
         if (x.shedOrder != y.shedOrder)
             return x.shedOrder < y.shedOrder;
         return x.id < y.id;
@@ -794,6 +800,8 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
             inRenderLevel[i] = 1;
         }
         if (governed) {
+            if (canLane[i] && ringB[i] > 0 && u.lossless)
+                u.losslessSteps = 1;   // step 0 -> 1 drops the lane ring losslessly; steps >= 1 lose history (lossy)
             u.lossless = false;   // its last steps lose history (a reduced, non-identical mode)
             for (unsigned h = unsigned(n.historyFull); h-- > unsigned(n.historyMin);) {
                 u.levels.push_back(liveBase + bufB[i] * h);
@@ -807,9 +815,27 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
         for (size_t k = 0; k < gi.users.size(); ++k)
             if (gi.users[k].id == u.id) { existing = int(k); break; }
         if (existing >= 0) {
-            const uint64_t extra = LevelBytes(gi.users[size_t(existing)], 0);
-            for (uint64_t& b : u.levels) b += extra;
-            gi.users[size_t(existing)] = u; userOf[i] = existing;
+            const VramUser prev = gi.users[size_t(existing)];
+            VramUser merged = u;
+            if (uint8_t(prev.tier) < uint8_t(merged.tier))
+                merged.tier = prev.tier;
+            if (prev.losslessSteps == 0 && merged.losslessSteps == 0)
+                merged.lossless = prev.lossless && merged.lossless;
+            else if (!prev.lossless && prev.losslessSteps == 0)
+                merged.losslessSteps = 0;
+            if (prev.shedOrder > merged.shedOrder)
+                merged.shedOrder = prev.shedOrder;
+            merged.heldBytes = prev.heldBytes + u.heldBytes;
+            if (prev.holdLevel != VramUser::kNoHold)
+                merged.holdLevel = merged.holdLevel == VramUser::kNoHold ? prev.holdLevel : (std::min)(prev.holdLevel, merged.holdLevel);
+            const size_t maxLevels = (std::max)(prev.levels.size(), u.levels.size());
+            merged.levels.resize(maxLevels);
+            for (size_t k = 0; k < maxLevels; ++k)
+                merged.levels[k] = LevelBytes(prev, k) + LevelBytes(u, k);
+            if (prev.levelText.size() > merged.levelText.size())
+                merged.levelText = prev.levelText;
+            gi.users[size_t(existing)] = merged;
+            userOf[i] = existing;
         } else {
             userOf[i] = int(gi.users.size()); gi.users.push_back(u); }
     }
@@ -847,7 +873,7 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
             continue;
         const Node& n = g.nodes[i];
         for (size_t k = 0; k < n.inputCount; ++k) {
-            if (n.inputs[k].lag != 0)
+            if (n.inputs[k].lag != 0 || n.inputs[k].lead != 0)
                 continue;
             const int j = g.IndexOf(n.inputs[k].product);
             if (j >= 0 && g.nodes[size_t(j)].laneVisible)

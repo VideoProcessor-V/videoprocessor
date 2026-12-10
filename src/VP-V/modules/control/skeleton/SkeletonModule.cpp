@@ -205,7 +205,9 @@ namespace Vpv
 				for (size_t i = 0; i < c.count; ++i)
 				{
 					const VpSkeleton::ProductId p = c.consumes[i].product;
-					if (p == VpSkeleton::kP10GrainSplit || p == VpSkeleton::kP11RegionBlockStats || p == VpSkeleton::kP12LightLevel)
+					if (p == VpSkeleton::kP10GrainSplit || p == VpSkeleton::kP11RegionBlockStats || p == VpSkeleton::kP12LightLevel
+						|| p == VpSkeleton::kCodingEvidence || p == VpSkeleton::kQualityPattern
+						|| p == VpSkeleton::kQualityPatternCausal || p == VpSkeleton::kFocusMap)
 						return true;
 				}
 				return false;
@@ -4485,10 +4487,21 @@ namespace Vpv
 		// to the outcome) without an active lane for this host or with no sequence. Render thread.
 		void SkeletonModule::OnAfterPresent(RE::FrameContext& c, RE::PresentContext& p)
 		{
-			RecordRenderTid(c.host);
 			// fx/dv-frame-quiet (refs/121): the frame's native GPU work VP deferred (the monitor's tile pass + copy, the hooks' copies)
 			// is issued here, after the submit and outside libplacebo's frame, for every host and before any early return below.
 			FrameQuiet::Deferred::EndThisFrame();
+			if (c.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+			{
+				if (p.presenter != nullptr && records_.Find(c.host))
+				{
+					if (p.presenter->spareSlotMs.load(std::memory_order_relaxed) != 0.0)
+						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
+					if (p.presenter->overloadArbiterConnected)
+						p.presenter->SyncOverloadState(false, true);
+				}
+				return;
+			}
+			RecordRenderTid(c.host);
 			const std::shared_ptr<HostRecord> rec = records_.Find(c.host);
 			const std::shared_ptr<HostState> st = rec ? std::atomic_load(&rec->lane) : nullptr;
 			if (c.seq > 0)
@@ -4794,7 +4807,8 @@ namespace Vpv
 			const uint64_t memoNeed = memoLevels.empty() ? 0u : memoLevels.front();
 			const bool memoNeedMoved = b->configuredMemoNeed != memoNeed && b->framesSinceConfigure >= kReconfigureMinFrames;
 			const bool wantNonDiscontinuityReconfig = queueMoved || vramMoved || extMoved || memoNeedMoved
-				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames);
+				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames)
+				|| b->framesSinceConfigure >= kNoLaneReplanFrames;
 			const bool discontinuityRebuild = b->lane.NeedsDiscontinuityRebuild(seq);
 			if (rebuild || b->configuredGen != gen || discontinuityRebuild || (wantNonDiscontinuityReconfig && !b->lane.HasInFlightGpuJob()))
 			{

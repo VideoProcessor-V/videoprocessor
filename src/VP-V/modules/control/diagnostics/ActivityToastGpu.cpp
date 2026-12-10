@@ -50,7 +50,7 @@ namespace Vpv
 					uint64_t appliedSerial = 0;
 					VpvActivityToast::LiveActivitySnapshot latestSnapshot{};
 					bool snapshotValid = false;
-					uint64_t dvRelatchCount = 0;
+					std::atomic<uint64_t> dvRelatchCount{ 0 };
 					bool hasLastResyncKey = false;
 					uint64_t lastResyncKey = 0;
 					uint64_t resyncSeq = 0;
@@ -246,7 +246,7 @@ namespace Vpv
 			{
 				const std::shared_ptr<ToastState> state = EnsureState(host);
 				if (state)
-					++state->dvRelatchCount;
+					state->dvRelatchCount.fetch_add(1, std::memory_order_relaxed);
 			}
 
 			void ReleaseForOriginalPathway(const void* host)
@@ -359,7 +359,7 @@ namespace Vpv
 					state->lastResyncKey = key;
 				}
 				snap.resyncSeq = state->resyncSeq + in.resyncFlushes;
-				snap.dvRelatchCount = state->dvRelatchCount;
+				snap.dvRelatchCount = state->dvRelatchCount.load(std::memory_order_relaxed);
 				snap.dvTunnelRgbFallback = in.dvTunnelRgbFallback;
 				snap.dvTunnelActive = in.dvTunnelActive;
 				snap.dvVpMapping = in.dvVpMapping;

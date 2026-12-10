@@ -40,6 +40,7 @@ namespace Vpv
 		namespace
 		{
 			bool Latched() { return Value().load(std::memory_order_acquire) == kOriginal; }
+			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchOriginalOnSidecarError);
 		}
 
 		// SHOULD-W4-1 (no silent fallback): nothing latched yet (before the profile runtime's first snapshot, or when it
@@ -57,7 +58,7 @@ namespace Vpv
 			if (Value().load(std::memory_order_acquire) == kUnknown &&
 				!StartupTried().load(std::memory_order_acquire))
 			{
-				LatchFromConfigurationFile(ConfigFile::DEFAULT_FILENAME);
+				LatchFromConfigurationFileImpl(ConfigFile::DEFAULT_FILENAME, true);
 				StartupTried().store(true, std::memory_order_release);
 			}
 			return Latched();
@@ -104,48 +105,60 @@ namespace Vpv
 				sink(host, original);
 		}
 
+		namespace
+		{
+			bool LatchFromConfigurationFileImpl(const std::string& path, bool latchOriginalOnSidecarError)
+			{
+				if (Value().load(std::memory_order_acquire) != kUnknown)
+					return Latched();
+				ConfigFile hostConfig;
+				ConfigFile effectiveConfig;
+				if (hostConfig.Load(path))
+				{
+					std::string sidecarErr;
+					if (!Vpv::SidecarConfig::LoadEffective(hostConfig, effectiveConfig, nullptr, &sidecarErr))
+					{
+						// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
+						DebugLog::Log("VP-V running pathway sidecar config rejected (fail-closed): %s",
+							sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
+						if (latchOriginalOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
+							return Latch(true);
+						return Latched();
+					}
+				}
+				else
+				{
+					const std::string hostHint = !hostConfig.GetLoadedPath().empty()
+						? hostConfig.GetLoadedPath()
+						: path;
+					if (!Vpv::SidecarConfig::SidecarExistsFor(hostHint))
+						return Latched();
+					const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostHint);
+				if (!effectiveConfig.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) ||
+						!effectiveConfig.GetWarnings().empty())
+					{
+						const std::string detail = !effectiveConfig.GetWarnings().empty()
+							? effectiveConfig.GetWarnings().front()
+							: std::string("failed to read file");
+						// VPV-FALLBACK vpv-sidecar-load: standalone vpv.cfg load/parse error fails closed
+						DebugLog::Log("VP-V running pathway standalone vpv.cfg rejected (%s, fail-closed): %s",
+							vpvPath.c_str(), detail.c_str());
+						if (latchOriginalOnSidecarError && Value().load(std::memory_order_acquire) == kUnknown)
+							return Latch(true);
+						return Latched();
+					}
+				}
+				return Latch(OriginalPathwayForConfig(
+					[&effectiveConfig](const char* section, const char* key, std::string& out)
+					{
+						return effectiveConfig.TryGetString(section, key, out);
+					}));
+			}
+		}
+
 		bool LatchFromConfigurationFile(const std::string& path)
 		{
-			if (Value().load(std::memory_order_acquire) != kUnknown)
-				return Latched();
-			ConfigFile hostConfig;
-			ConfigFile effectiveConfig;
-			if (hostConfig.Load(path))
-			{
-				std::string sidecarErr;
-				if (!Vpv::SidecarConfig::LoadEffective(hostConfig, effectiveConfig, nullptr, &sidecarErr))
-				{
-					// VPV-FALLBACK vpv-sidecar-load: existing vpv.cfg load/parse error fails closed (no VideoProcessor.cfg fallback)
-					DebugLog::Log("VP-V running pathway sidecar config rejected (fail-closed): %s",
-						sidecarErr.empty() ? "failed to load vpv.cfg" : sidecarErr.c_str());
-					return Latched();
-				}
-			}
-			else
-			{
-				const std::string hostHint = !hostConfig.GetLoadedPath().empty()
-					? hostConfig.GetLoadedPath()
-					: path;
-				if (!Vpv::SidecarConfig::SidecarExistsFor(hostHint))
-					return Latched();
-				const std::string vpvPath = Vpv::SidecarConfig::ResolveVpvConfigPath(hostHint);
-				if (!effectiveConfig.Load(vpvPath, ConfigFile::ReadPolicy::Fresh) ||
-					!effectiveConfig.GetWarnings().empty())
-				{
-					const std::string detail = !effectiveConfig.GetWarnings().empty()
-						? effectiveConfig.GetWarnings().front()
-						: std::string("failed to read file");
-					// VPV-FALLBACK vpv-sidecar-load: standalone vpv.cfg load/parse error fails closed
-					DebugLog::Log("VP-V running pathway standalone vpv.cfg rejected (%s, fail-closed): %s",
-						vpvPath.c_str(), detail.c_str());
-					return Latched();
-				}
-			}
-			return Latch(OriginalPathwayForConfig(
-				[&effectiveConfig](const char* section, const char* key, std::string& out)
-				{
-					return effectiveConfig.TryGetString(section, key, out);
-				}));
+			return LatchFromConfigurationFileImpl(path, false);
 		}
 
 		void SetForTesting(int state)

@@ -649,8 +649,7 @@ namespace CrashState
 
 	void InstallLogRing()
 	{
-		Vpv::CrashLogObserver::Set(&LogLineObserver);
-		Vpv::Diagnostics::InstallLogSizeGuardObserver();
+		Vpv::Diagnostics::InstallLogSizeGuardObserverWithBase(&LogLineObserver);
 	}
 
 	void StartWithVersion(const wchar_t* versionDescribe, const wchar_t* versionBranch,

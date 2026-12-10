@@ -46,6 +46,7 @@ inline const char* VramUserName(uint16_t id)
     case kUserLongPair: return "long-pair optical flow";
     case kUserMotionMatcher: return "motion engine matcher";
     case kUserDitherNeed: return "dither need map";
+    case kUserEarlyUpload: return "early-upload pool";
     case kUserNvofCamera: return "camera optical-flow session";
     case kUserFastObjects: return "fast objects";
     default: break;
@@ -344,6 +345,22 @@ public:
                     merged.levels.clear();
                     merged.levelText.clear();
                     first = false;
+                } else {
+                    if (uint8_t(e.user.tier) < uint8_t(merged.tier))
+                        merged.tier = e.user.tier;
+                    merged.lossless = merged.lossless && e.user.lossless;
+                    if (!e.user.lossless && e.user.losslessSteps == 0)
+                        merged.losslessSteps = 0;
+                    else if (e.user.losslessSteps > 0 && (merged.losslessSteps == 0 || e.user.losslessSteps < merged.losslessSteps))
+                        merged.losslessSteps = e.user.losslessSteps;
+                    if (e.user.shedOrder > merged.shedOrder)
+                        merged.shedOrder = e.user.shedOrder;
+                    merged.heldBytes += e.user.heldBytes;
+                    if (e.user.holdLevel != VramUser::kNoHold) {
+                        merged.holdLevel = merged.holdLevel == VramUser::kNoHold
+                            ? e.user.holdLevel
+                            : (std::min)(merged.holdLevel, e.user.holdLevel);
+                    }
                 }
                 levels = levels > e.user.levels.size() ? levels : e.user.levels.size();
                 if (e.user.levels.size() > most) {

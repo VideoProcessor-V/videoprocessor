@@ -407,7 +407,7 @@ void VpvHostAccess::OnShaderSelection(HostImpl& h, const std::string& selector,
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return StageShaderSelectionOnOriginal(static_cast<void*>(&h), selector, selection);
 	OnShaderSelection(static_cast<void*>(&h), selector, selection);
 }
 

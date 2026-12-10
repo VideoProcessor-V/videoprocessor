@@ -43,20 +43,42 @@ namespace Vpv
 
 			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
 			{
-				if (f.kind == RendererExtension::Lifecycle::GpuCreated && ComputeOnce::RefreshFromEnvironment())
+				if (f.kind == RendererExtension::Lifecycle::GpuCreated)
 				{
+					if (f.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(f.host))
+						return;
+					if (!ComputeOnce::RefreshFromEnvironment())
+						return;
 					bool firstHost = false;
 					{
 						std::lock_guard<std::mutex> lock(activeMutex_);
 						firstHost = activeHosts_.empty();
 						activeHosts_.insert(f.host);
+						if (firstHost)
+							started_ = false;
 					}
 					// Process-global registries: a second host's creation must not wipe the survivor's rows.
 					if (firstHost)
 					{
 						ComputeOnce::Global().Reset();
 						GpuAttribution::Global().Reset();
-						started_ = false;
+					}
+				}
+				else if (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0)
+				{
+					bool lastHost = false;
+					bool wasActive = false;
+					{
+						std::lock_guard<std::mutex> lock(activeMutex_);
+						wasActive = (activeHosts_.erase(f.host) > 0);
+						lastHost = activeHosts_.empty();
+						if (wasActive && lastHost)
+							started_ = false;
+					}
+					if (wasActive && lastHost && ComputeOnce::Enabled())
+					{
+						ComputeOnce::Global().Reset();
+						GpuAttribution::Global().Reset();
 					}
 				}
 				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
@@ -67,6 +89,8 @@ namespace Vpv
 						std::lock_guard<std::mutex> lock(activeMutex_);
 						wasActive = (activeHosts_.erase(f.host) > 0);
 						lastHost = activeHosts_.empty();
+						if (wasActive && lastHost)
+							started_ = false;
 					}
 					if (!wasActive)
 						return;
@@ -79,7 +103,6 @@ namespace Vpv
 						ComputeOnce::Global().Reset();
 						GpuAttribution::Global().Reset();
 					}
-					started_ = false;
 				}
 			}
 
@@ -87,17 +110,25 @@ namespace Vpv
 			{
 				if (c.phase != RendererExtension::FramePhase::AfterRender || !ComputeOnce::Enabled())
 					return false;
+				if (c.host != nullptr && Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+					return false;
+				bool shouldLogPeriodic = false;
 				const auto now = std::chrono::steady_clock::now();
-				if (!started_)
 				{
-					started_ = true;
-					last_ = now;
+					std::lock_guard<std::mutex> lock(activeMutex_);
+					if (!started_)
+					{
+						started_ = true;
+						last_ = now;
+					}
+					else if (now - last_ >= std::chrono::seconds(30))
+					{
+						last_ = now;
+						shouldLogPeriodic = true;
+					}
 				}
-				else if (now - last_ >= std::chrono::seconds(30))
-				{
-					last_ = now;
+				if (shouldLogPeriodic)
 					LogReport("periodic");
-				}
 				return false;
 			}
 
@@ -137,8 +168,8 @@ namespace Vpv
 
 			std::mutex activeMutex_;
 			std::set<const void*> activeHosts_;
-			std::atomic<bool> started_{ false };
-			std::chrono::steady_clock::time_point last_;
+			bool started_ = false;
+			std::chrono::steady_clock::time_point last_{};
 		};
 
 		inline void RegisterComputeOnceModule()

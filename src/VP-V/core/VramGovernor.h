@@ -71,6 +71,7 @@ struct VramUser {
     Tier tier = Tier::T0;
     uint8_t shedOrder = 0;            // within a tier and lossless class: lower sheds first
     bool lossless = false;            // its steps keep the picture (latency, robustness or render time)
+    uint8_t losslessSteps = 0;        // > 0: first N steps (0 .. N-1) are lossless (lane-ring drop), remaining steps are lossy (history)
     std::vector<uint64_t> levels;     // bytes, non-increasing; levels[0] = full need
     std::vector<const char*> levelText;   // optional: the reduced mode at each level (status wording)
     // CB-B-4: a user the last plan stepped down that still physically holds more than that level gave it (its module frees the

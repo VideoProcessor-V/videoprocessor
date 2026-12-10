@@ -316,6 +316,7 @@ void SkeletonMemo::BumpEpoch(InvalidateCause cause)
     presented_ = 0;                 // POD1-H3: sequence numbering may restart; drop stale monotonic presented_
     presentKnown_ = false;
     presentNoted_ = false;
+    lastCause_.clear();
 }
 
 AheadNeed SkeletonMemo::MakeAheadNeed(const QueueWindow& w, QueueMode mode, const DelayBudget::Inputs* budget) const
@@ -925,6 +926,7 @@ void SkeletonMemo::Clear()
         presentKnown_ = false;
         presentNoted_ = false;
         stalledAcrossBump_ = false;
+        lastCause_.clear();
     }
     drop.clear();
 }

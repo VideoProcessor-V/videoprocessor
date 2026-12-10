@@ -963,7 +963,7 @@ namespace Vpv
 
 			bool IsVpvRestartKey(const std::string& section, const std::string& key)
 			{
-				if (section != "vpv")
+				if (section != "vpv" && section != "vprenderer" && section != "vpvr.display" && section != "display")
 					return false;
 				return key == "pipeline_original_pathway" || key == "pipeline_order" ||
 					key == "pipeline_entrance_once" || key == "output_segments_merged" ||

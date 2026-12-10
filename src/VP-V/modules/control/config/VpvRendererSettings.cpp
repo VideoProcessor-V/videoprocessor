@@ -1712,6 +1712,8 @@ namespace VpvRendererSettings
 		settings.grainSepRepeatGate = true;                // orig-key=grain_sep_repeat_gate (Wave B T-A4: reset to auto in Original)
 		settings.outputDepth = "auto";                     // orig-key=output_depth (Wave B T-A5: no-op in Original; never overrides Bill's display_bit_depth)
 		settings.hdr10Plus = "off";                        // orig-key=hdr10_plus (Wave B T-A6: Original matches Bill bit-exact)
+		settings.saturation = 0;                           // orig-key=saturation (Original matches Bill bit-exact)
+		settings.edgeBlanking = EdgeBlanking::Insets{};    // orig-key=blank_* (Original matches Bill bit-exact)
 		settings.tdLimitKappa = 1.0;                       // TD-U3: reset to default in Original pathway
 		settings.tdMode = "cell";                          // TD-S7: reset to default in Original pathway
 		settings.tdOverlay = "off";                        // TD-S7: overlay off in Original pathway
@@ -2208,6 +2210,7 @@ namespace VpvRendererSettings
 		currentTransport.renderAheadUtilisation = next.renderAheadUtilisation;
 		currentTransport.renderAheadQueueCredit = next.renderAheadQueueCredit;
 		currentTransport.profileValues = next.profileValues;
+		currentTransport.edgeBlanking = next.edgeBlanking;
 		currentTransport.vpvCameraSnapshot = next.vpvCameraSnapshot;
 		currentTransport.vpvSkeletonSnapshot = next.vpvSkeletonSnapshot;
 	}

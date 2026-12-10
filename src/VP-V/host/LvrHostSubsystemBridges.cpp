@@ -186,7 +186,8 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 	double nominalSourceRateHz,
 	const VideoState& /*state*/)
 {
-	const bool originalPath = pipelineSlots.OriginalPathway();
+	const bool originalPath = pipelineSlots.OriginalPathway() ||
+		!pipelineSlots.Runs(PipelineSlots::Id::MotionEstimation);
 	if (!fastObjectsHost.Active() && (originalPath || !vpvSettings.fastObjects))
 		return;
 
@@ -398,7 +399,7 @@ void VpvHostAccess::ImplState::ReleaseOutputDepthState()
 OutputDepthPolicy::OutputDepthDecision VpvHostAccess::ImplState::ResolveAndApplyOutputDepth(
 	pl_frame& primaryTarget, pl_frame* secondaryTarget)
 {
-	if (pipelineSlots.OriginalPathway())
+	if (pipelineSlots.OriginalPathway() || !pipelineSlots.Runs(PipelineSlots::Id::OutputDither))
 		return OutputDepthPolicy::OutputDepthDecision{};
 	const OutputDepthPolicy::OutputDepthMode mode =
 		OutputDepthPolicy::ParseMode(vpvSettings.outputDepth);

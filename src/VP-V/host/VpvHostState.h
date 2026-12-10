@@ -1082,7 +1082,7 @@ struct VpvHostAccess::ImplState
 	bool RenderAheadActive() const { return vpvSettings.renderAhead && !renderAheadBudgetVeto; }
 	VpSkeleton::Admission::LatencyMode EffectiveLatencyMode() const
 	{
-		if (pipelineSlots.OriginalPathway())
+		if (pipelineSlots.OriginalPathway() || !pipelineSlots.Runs(PipelineSlots::Id::InputQueueTiming))
 			return VpSkeleton::Admission::LatencyMode::Standard;
 		return static_cast<VpSkeleton::Admission::LatencyMode>(
 			activeLatencyMode.load(std::memory_order_acquire));

@@ -792,6 +792,7 @@ uint32_t AnalysisLane::Configure(const LaneSettings& s, const Registry& reg, con
             planMovedLastSeq_.store(fromSeq, std::memory_order_relaxed);
             planMovedRebuilds_.fetch_add(1, std::memory_order_relaxed);
         } else {
+            governor_ = probe;
             const std::shared_ptr<const GovernorPlan> users = CurrentGovernorPlan();
             if (!users || !SameUserGrants(probed.governor, *users)) {
                 std::shared_ptr<UsersPlan> up = std::make_shared<UsersPlan>();
@@ -1082,9 +1083,11 @@ AnalysisLane::DeferredReport AnalysisLane::RunDeferredLive(uint64_t seq)
         }
         const Node& n = st->table->NodeAt(size_t(idx));
         uint32_t missing = e.missing;
-        for (size_t k = 0; k < n.inputCount; ++k)
-            if (seq >= n.inputs[k].lag && IsFailed(n.inputs[k].product, seq - n.inputs[k].lag))
+        for (size_t k = 0; k < n.inputCount; ++k) {
+            uint64_t aseq = 0;
+            if (InputSeq(n.inputs[k], seq, &aseq) && IsFailed(n.inputs[k].product, aseq))
                 missing |= 1u << k;
+        }
         const bool ok = (missing == e.missing || n.missingInputForm)
                         && dispatcher_->DispatchLive(n, seq, e.live, e.hdr, missing);
         if (ok) {
@@ -2200,6 +2203,22 @@ bool AnalysisLane::RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, 
     const auto it = cpuLive_.find(n.id);
     if (it == cpuLive_.end())
         return false;
+    struct PinnedInput {
+        SlotSet* set = nullptr;
+        uint64_t seq = 0;
+        int live = -1;
+    };
+    struct PinnedInputsGuard {
+        std::array<PinnedInput, kMaxInputs> items{};
+        size_t count = 0;
+        ~PinnedInputsGuard()
+        {
+            for (size_t i = 0; i < count; ++i)
+                if (items[i].set)
+                    items[i].set->Unpin(items[i].seq, items[i].live);
+        }
+    } pins;
+
     std::array<const uint8_t*, kMaxInputs> in{};
     for (size_t k = 0; k < n.inputCount && k < in.size(); ++k) {
         if (((missing >> k) & 1u) != 0)
@@ -2208,13 +2227,17 @@ bool AnalysisLane::RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, 
         uint64_t aseq = 0;
         if (j < 0 || !st.bufs[size_t(j)] || !InputSeq(n.inputs[k], seq, &aseq))
             continue;
-        const ReadInfo ri = st.table->At(size_t(j)).Read(aseq, n.inputs[k].lead > 0 || allowPublishedInputs);   // a lead reads the published result; so does an AHEAD run (allowPublishedInputs): its lag-0 input is Published, not yet Sealed (GEM SK-LANE-AHEAD)
-        if (ri.kind == ReadInfo::Ring)
-            in[k] = st.bufs[size_t(j)]->Ring(size_t(ri.index));
-        else if (ri.kind == ReadInfo::Live)
-            in[k] = st.bufs[size_t(j)]->Live(size_t(ri.index));
-        else if (inputOf)
+        SlotSet& set = st.table->At(size_t(j));
+        const bool allowPub = n.inputs[k].lead > 0 || allowPublishedInputs;   // a lead reads the published result; so does an AHEAD run (allowPublishedInputs): its lag-0 input is Published, not yet Sealed (GEM SK-LANE-AHEAD)
+        AncestorRef ref{};
+        int liveIdx = -1;
+        if (set.PinRef(aseq, &ref, &liveIdx, !allowPub)) {
+            pins.items[pins.count++] = PinnedInput{ &set, aseq, liveIdx };
+            in[k] = liveIdx >= 0 ? st.bufs[size_t(j)]->Live(size_t(liveIdx))
+                                 : st.bufs[size_t(j)]->Ring(size_t(ref.slotIndex));
+        } else if (inputOf) {
             in[k] = inputOf(n.inputs[k].product, aseq, st.bufs[size_t(j)]->Bytes());
+        }
     }
     SourceFrameView view;
     // pinSourceKeepAlive (RunAheadNow or any non-render-frame ComputeCpuOwnerForm): the copy under the ring's lock carries the

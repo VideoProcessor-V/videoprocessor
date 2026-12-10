@@ -260,6 +260,7 @@ std::shared_ptr<Indicator> Indicator::Latest(std::shared_ptr<Indicator> ind)
 int Indicator::Register(const char* name, CounterMask reads, const std::array<Policy, kCounterCount>& policies,
                         std::function<void(const Change&)> onChange)
 {
+    std::lock_guard<std::mutex> lock(writeMutex_);
     const int n = readerCount_.load(std::memory_order_relaxed);
     if (n >= int(kMaxReaders) || observed_) {
         rejectedReaders_.fetch_add(1, std::memory_order_relaxed);

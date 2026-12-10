@@ -26,6 +26,7 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/core/RunningPathwayLatch.h>
 
 namespace
 {
@@ -99,6 +100,10 @@ namespace VpvLvrHelpers
 				s.renderParams.deband_params = &s.debandParams;
 			}
 			s.ApplyYieldedDebandGrainPolicy();
+		}
+		else if (s.renderParams.color_adjustment == &s.colorAdjustment)
+		{
+			s.renderParams.color_adjustment = nullptr;
 		}
 		s.vpv.calibration.calibrationStatusAvailable = false;
 		s.edgeBlanking = s.vpvSettings.edgeBlanking;
@@ -683,13 +688,23 @@ bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
 		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
 }
 
+void VpvHostAccess::StageShaderSelectionOnOriginal(void* h, const std::string& selector,
+	const std::vector<ConfiguredShaderRule>& selection)
+{
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
+		return;
+	Vpv::RendererHost::RecordShaderSelection(
+		s->shaderSelection, selector, selection, false);
+}
+
 // VPV-GATED
 void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 	const std::vector<ConfiguredShaderRule>& selection)
 {
 	const bool originalPathway = OriginalPathwayOf(h);
 	if (originalPathway)
-		return;
+		return StageShaderSelectionOnOriginal(h, selector, selection);
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s)
 		return;
@@ -861,6 +876,7 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 			[&vpvCfg](const char* section, const char* key, std::string& out) {
 				return vpvCfg.TryGetString(section, key, out);
 			});
+		Vpv::RunningPathway::Store(buildOriginal);
 		if (buildOriginal)
 			s.pipelineSlots.ApplyOriginalPathway();
 	}
@@ -1150,6 +1166,12 @@ void VpvHostAccess::OnApplyApplicationState(
 			std::atomic_store(&s->customShaderParams,
 				std::shared_ptr<const Vpv::TargetShaderPolicy::CustomShaderParamTable>(std::move(customParams)));
 		}
+	}
+
+	if (!unattachedLocked && (hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed))
+	{
+		Vpv::RunningPathway::Store(
+			sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway);
 	}
 
 	// Defer Dynamic Drive and lowLatencyQueue side effects whenever a live renderer requires a

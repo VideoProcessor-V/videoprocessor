@@ -77,5 +77,6 @@ namespace Vpv
 
 		// Chains the guard in front of the observer already installed (the crash ring).
 		void InstallLogSizeGuardObserver();
+		void InstallLogSizeGuardObserverWithBase(void(__cdecl* baseObserver)(int, const char*));
 	}
 }

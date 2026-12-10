@@ -7,6 +7,8 @@
 // out-of-line method definitions.
 #pragma once
 
+#include <VP-V/core/WarmupWorkerReaper.h>
+
 // Dynamic Drive (WP-15): what the host adapter needs from this renderer, built per call.
 LedDrive::HostContext VpvHostAccess::RendererState::DynamicDriveContext() const
 {
@@ -151,46 +153,21 @@ bool VpvHostAccess::RendererState::GetFallbacksStatus(CString& status) const
 	const std::shared_ptr<ImplState> impl = FindImplShared();
 	if (!impl)
 		return false;
-	std::string line = impl->fallbacks.Heading();
+	std::vector<FallbackStatus::Entry> merged = impl->fallbacks.Entries();
+	if (!impl->unattachedOriginalLock.load(std::memory_order_acquire) &&
+		!impl->pipelineSlots.OriginalPathway())
+	{
+		const FallbackCatalog::Decision retireFb = VpWarmupReaper::RetireFallbackDecision();
+		if (retireFb.engaged)
+			FallbackStatus::MergeEntry(merged, { retireFb.id, retireFb.reason });
+	}
 	std::vector<std::string> extra;
 	RendererExtension::CollectStatusLines(
 		RendererExtension::StatusKind::Fallbacks,
 		impl.get(),
 		extra);
-	for (const std::string& l : extra)
-	{
-		if (l.empty())
-			continue;
-		const size_t openParen = l.find('(');
-		const size_t sep = l.find(": ");
-		FallbackStatus::Entry entry;
-		if (sep != std::string::npos && sep > 0 && (openParen == std::string::npos || sep < openParen))
-		{
-			entry.id = l.substr(0, sep);
-			entry.reason = l.substr(sep + 2);
-		}
-		else if (openParen != std::string::npos && openParen > 0 && l.back() == ')')
-		{
-			size_t idEnd = openParen;
-			while (idEnd > 0 && l[idEnd - 1] == ' ')
-				--idEnd;
-			if (idEnd > 0)
-			{
-				entry.id = l.substr(0, idEnd);
-				entry.reason = l.substr(openParen + 1, l.size() - openParen - 2);
-			}
-			else
-			{
-				entry.id = l;
-			}
-		}
-		else
-		{
-			entry.id = l;
-		}
-		if (!impl->fallbacks.Engaged(entry.id))
-			line = FallbackStatus::AppendEntry(line, entry);
-	}
+	FallbackStatus::MergeStatusLines(merged, extra);
+	const std::string line = FallbackStatus::Format(merged);
 	status = CString(line.c_str());
 	return true;
 }

@@ -25,6 +25,7 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 
 namespace
 {
@@ -1026,6 +1027,7 @@ void VpvHostAccess::OnFrameDequeued(
 		s->rebaseWarmup.Adopt(s->shaderCompile, s->cache);
 		s->motionWarmup.Adopt(s->shaderCompile, s->cache);
 		s->contrastRecoveryWarmup.Adopt(s->shaderCompile, s->cache);
+		s->SyncFallback(VpWarmupReaper::RetireFallbackDecision());
 		// fix soak-shader: frame window opens. L2 stage A: growth since the previous frame end (the extras, the idle keeper) is named too.
 		ShaderCompileCounter::FrameResult beginLeaked;
 		const ShaderCompileCounter::FrameResult gapCompile = s->shaderCompile.FrameBegin(s->cache, &beginLeaked, sourceSequence);

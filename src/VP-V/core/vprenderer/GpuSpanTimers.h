@@ -35,7 +35,7 @@ public:
 			Span& s = spans[i];
 			if (s.state != State::Free)
 				continue;
-			if (!s.disjoint && !Make(s))
+			if ((!s.disjoint || !s.begin || !s.end) && !Make(s))
 				return -1;
 			s.name = name ? name : "(unnamed span)";
 			s.age = 0;
@@ -103,27 +103,42 @@ public:
 		D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
 		UINT64 t0 = 0, t1 = 0;
 		const UINT flags = wait ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH;
-		for (;;)
+		auto fetchQuery = [&](ID3D11Query* q, void* outData, UINT outBytes) -> HRESULT
 		{
-			const HRESULT hrD = context->GetData(s.disjoint, &dj, sizeof(dj), flags);
-			if (hrD == S_FALSE)
+			if (!q)
+				return E_FAIL;
+			for (;;)
 			{
-				if (!wait)
-					return false;
-				SwitchToThread();
-				continue;
+				const HRESULT hr = context->GetData(q, outData, outBytes, flags);
+				if (hr == S_FALSE && wait)
+				{
+					SwitchToThread();
+					continue;
+				}
+				return hr;
 			}
-			if (FAILED(hrD))
-			{
-				s.state = State::Free;
-				return false;
-			}
-			break;
+		};
+		const HRESULT hrD = fetchQuery(s.disjoint, &dj, sizeof(dj));
+		if (hrD == S_FALSE)
+			return false;
+		if (FAILED(hrD))
+		{
+			s.state = State::Free;
+			return false;
 		}
-		const bool got = context->GetData(s.begin, &t0, sizeof(t0), flags) == S_OK &&
-			context->GetData(s.end, &t1, sizeof(t1), flags) == S_OK && !dj.Disjoint && dj.Frequency > 0 && t1 >= t0;
+		const HRESULT hrB = fetchQuery(s.begin, &t0, sizeof(t0));
+		if (hrB == S_FALSE)
+			return false;
+		if (FAILED(hrB))
+		{
+			s.state = State::Free;
+			return false;
+		}
+		const HRESULT hrE = fetchQuery(s.end, &t1, sizeof(t1));
+		if (hrE == S_FALSE)
+			return false;
 		s.state = State::Free;
-		if (!got)
+		if (FAILED(hrE) || dj.Disjoint || dj.Frequency == 0 || t1 < t0)
 			return false;
 		msOut = static_cast<double>(t1 - t0) * 1000.0 / static_cast<double>(dj.Frequency);
 		return true;
@@ -166,10 +181,17 @@ private:
 	}
 	bool Make(Span& s)
 	{
+		s = Span{};
 		D3D11_QUERY_DESC dq{ D3D11_QUERY_TIMESTAMP_DISJOINT, 0 };
 		D3D11_QUERY_DESC tq{ D3D11_QUERY_TIMESTAMP, 0 };
-		return SUCCEEDED(device->CreateQuery(&dq, &s.disjoint)) && SUCCEEDED(device->CreateQuery(&tq, &s.begin)) &&
-			SUCCEEDED(device->CreateQuery(&tq, &s.end));
+		if (SUCCEEDED(device->CreateQuery(&dq, &s.disjoint)) &&
+			SUCCEEDED(device->CreateQuery(&tq, &s.begin)) &&
+			SUCCEEDED(device->CreateQuery(&tq, &s.end)))
+		{
+			return true;
+		}
+		s = Span{};
+		return false;
 	}
 
 	ID3D11Device* device = nullptr;

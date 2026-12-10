@@ -124,12 +124,13 @@ namespace VpvHostTeardown
 					if (RendererState* rs = VpvHostStore::FindRenderer(ctx.renderer))
 						rs->m_fileSlotGate.Cancel();
 				}
-				VpvHostStore::WithImplLocked(ctx.billImpl, [](ImplState& s) {
-					s.rebaseWarmup.Cancel();
-					s.motionWarmup.Cancel();
-					s.contrastRecoveryWarmup.Cancel();
-					HdrInference::SyncSceneDemand(&s, false);
-				});
+				if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl))
+				{
+					s->rebaseWarmup.Cancel();
+					s->motionWarmup.Cancel();
+					s->contrastRecoveryWarmup.Cancel();
+					HdrInference::SyncSceneDemand(s.get(), false);
+				}
 				return;
 			}
 
@@ -219,6 +220,7 @@ namespace VpvHostTeardown
 			s->sdrToneShape.Clear();
 			s->sdrToneShapeConfigured = false;
 			s->dvStage.ReleaseHooks();
+			s->dvStage.ResetParameterSwitches();
 			s->dvStage.ResetHdr10PlusState();
 			s->drawHasHdr10Plus = false;
 			s->drawHdr10Plus = Hdr10PlusMetadata{};
@@ -234,27 +236,27 @@ namespace VpvHostTeardown
 				if (RendererState* rs = VpvHostStore::FindRenderer(s->ownerRenderer))
 					rs->ClearPendingHdr10Plus();
 			}
-			if (s->d3d11 && s->d3d11->gpu)
+			if (s->outputMerger)
 			{
-				if (s->outputMerger)
-				{
-					s->outputMerger->Release();
-					s->outputMerger.reset();
-				}
-				s->dejudderExtras.dejudderOutput.Release();
-				s->dejudderExtras.dejudderOutputSwapchain = nullptr;
-				s->dejudderExtras.dejudderExtraIds.clear();
-				s->dejudderExtras.dejudderMainRefresh.clear();
-				s->dejudderExtras.dejudderIdsSwapchain = nullptr;
-				s->dejudderPredictedVsync = 0.0;
-				if (s->dejudderReasonChangesNotLogged > 0)
-				{
-					DebugLog::Log(
-						"De-judder: %s at teardown (%llu changes not logged)",
-						DejudderPolicy::Name(s->dejudderReason),
-						s->dejudderReasonChangesNotLogged);
-					s->dejudderReasonChangesNotLogged = 0;
-				}
+				s->outputMerger->Release();
+				s->outputMerger.reset();
+			}
+			if (!s->d3d11 || !s->d3d11->gpu)
+				s->outputFinish.ReleaseGpu(nullptr);
+			s->dejudderExtras.dejudderOutput.Release();
+			s->dejudderExtras.dejudderOutputSwapchain = nullptr;
+			s->dejudderExtras.dejudderOutputFailedSwapchain = nullptr;
+			s->dejudderExtras.dejudderExtraIds.clear();
+			s->dejudderExtras.dejudderMainRefresh.clear();
+			s->dejudderExtras.dejudderIdsSwapchain = nullptr;
+			s->dejudderPredictedVsync = 0.0;
+			if (s->dejudderReasonChangesNotLogged > 0)
+			{
+				DebugLog::Log(
+					"De-judder: %s at teardown (%llu changes not logged)",
+					DejudderPolicy::Name(s->dejudderReason),
+					s->dejudderReasonChangesNotLogged);
+				s->dejudderReasonChangesNotLogged = 0;
 			}
 			s->renderAheadExtraTimer.ReleaseResources();
 			s->renderAheadEstimateTimer.ReleaseResources();

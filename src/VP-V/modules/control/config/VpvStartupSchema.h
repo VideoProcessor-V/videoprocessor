@@ -91,7 +91,7 @@ namespace MainConfigSchema
 		// A function-local static, not an inline variable (the Lib project compiles as C++14).
 		inline bool (*&ProfileFault())(const ConfigFile&, std::string&)
 		{
-			static bool (*slot)(const ConfigFile&, std::string&) = nullptr;
+			static thread_local bool (*slot)(const ConfigFile&, std::string&) = nullptr;
 			return slot;
 		}
 

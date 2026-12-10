@@ -33,6 +33,17 @@
 //      loader lock if ShutdownReaper was skipped during DLL unload); it detaches if still joinable.
 namespace VpWarmupReaper
 {
+	inline void PinEnclosingModuleForDetach() noexcept
+	{
+#if defined(_WIN32)
+		HMODULE pinned = nullptr;
+		(void)GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			reinterpret_cast<LPCWSTR>(&PinEnclosingModuleForDetach),
+			&pinned);
+#endif
+	}
+
 	struct ReaperState
 	{
 		std::mutex mu;
@@ -49,7 +60,10 @@ namespace VpWarmupReaper
 			// Never join inside a static destructor (DllMain DLL_PROCESS_DETACH holds the OS loader lock).
 			// Normal shutdown drains and joins via ShutdownReaper() prior to DLL unload.
 			if (thread.joinable())
+			{
+				PinEnclosingModuleForDetach();
 				thread.detach();
+			}
 		}
 	};
 
@@ -143,7 +157,10 @@ namespace VpWarmupReaper
 		{
 			rs->overdue.fetch_add(1, std::memory_order_acq_rel);
 			if (rs->thread.joinable())
+			{
+				PinEnclosingModuleForDetach();
 				rs->thread.detach();
+			}
 			return false;
 		}
 		if (rs->thread.joinable())

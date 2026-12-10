@@ -52,6 +52,67 @@ namespace FallbackStatus
 	// A heading with one more (host-owned) entry; "none" or empty is replaced by the entry.
 	std::string AppendEntry(const std::string& heading, const Entry& entry);
 
+	// Merges `entry` into `entries` in engagement order: distinct reasons sharing the same `id`
+	// are concatenated with "; " instead of dropping or duplicating the id.
+	inline void MergeEntry(std::vector<Entry>& entries, const Entry& entry)
+	{
+		if (entry.id.empty())
+			return;
+		for (Entry& existing : entries)
+		{
+			if (existing.id == entry.id)
+			{
+				if (!entry.reason.empty())
+				{
+					if (existing.reason.empty())
+						existing.reason = entry.reason;
+					else if (existing.reason.find(entry.reason) == std::string::npos)
+						existing.reason += "; " + entry.reason;
+				}
+				return;
+			}
+		}
+		entries.push_back(entry);
+	}
+
+	// Parses "id: reason" or "id (reason)" extension status lines and merges them into `entries`.
+	inline void MergeStatusLines(std::vector<Entry>& entries, const std::vector<std::string>& lines)
+	{
+		for (const std::string& l : lines)
+		{
+			if (l.empty())
+				continue;
+			const size_t openParen = l.find('(');
+			const size_t sep = l.find(": ");
+			Entry entry;
+			if (sep != std::string::npos && sep > 0 && (openParen == std::string::npos || sep < openParen))
+			{
+				entry.id = l.substr(0, sep);
+				entry.reason = l.substr(sep + 2);
+			}
+			else if (openParen != std::string::npos && openParen > 0 && l.back() == ')')
+			{
+				size_t idEnd = openParen;
+				while (idEnd > 0 && l[idEnd - 1] == ' ')
+					--idEnd;
+				if (idEnd > 0)
+				{
+					entry.id = l.substr(0, idEnd);
+					entry.reason = l.substr(openParen + 1, l.size() - openParen - 2);
+				}
+				else
+				{
+					entry.id = l;
+				}
+			}
+			else
+			{
+				entry.id = l;
+			}
+			MergeEntry(entries, entry);
+		}
+	}
+
 	// The engaged fallbacks of one component (thread-safe). Engage/Release return true when the
 	// heading changed, so the caller can log once.
 	class Registry

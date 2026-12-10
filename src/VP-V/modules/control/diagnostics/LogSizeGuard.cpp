@@ -68,12 +68,35 @@ namespace Vpv
 				return ops;
 			}
 
-			CrashLogObserver::Fn g_previousObserver = nullptr;
+			std::atomic<CrashLogObserver::Fn> g_previousObserver{ nullptr };
+			std::atomic<CrashLogObserver::Fn> g_displacedObserver{ nullptr };
+			std::mutex g_installMutex;
 
 			void __cdecl GuardObserver(int level, const char* message)
 			{
-				if (g_previousObserver)
-					g_previousObserver(level, message);
+				static thread_local int s_guardDepth = 0;
+				if (s_guardDepth > 0)
+				{
+					if (s_guardDepth == 1)
+					{
+						const CrashLogObserver::Fn displaced = g_displacedObserver.load(std::memory_order_acquire);
+						if (displaced && displaced != &GuardObserver)
+						{
+							++s_guardDepth;
+							displaced(level, message);
+							--s_guardDepth;
+						}
+					}
+					return;
+				}
+				struct ReentrancyScope
+				{
+					ReentrancyScope() noexcept { ++s_guardDepth; }
+					~ReentrancyScope() noexcept { --s_guardDepth; }
+				} scope;
+				const CrashLogObserver::Fn prev = g_previousObserver.load(std::memory_order_acquire);
+				if (prev && prev != &GuardObserver)
+					prev(level, message);
 				GlobalLogSizeGuard().ObserveLine(message);
 			}
 		}
@@ -229,10 +252,38 @@ namespace Vpv
 
 		void InstallLogSizeGuardObserver()
 		{
+			std::lock_guard<std::mutex> lock(g_installMutex);
 			const CrashLogObserver::Fn current = CrashLogObserver::Load();
 			if (current == &GuardObserver)
 				return;
-			g_previousObserver = current;
+			const CrashLogObserver::Fn prev = g_previousObserver.load(std::memory_order_acquire);
+			if (current == nullptr)
+				g_displacedObserver.store(nullptr, std::memory_order_release);
+			else if (prev != nullptr && prev != current && prev != &GuardObserver)
+				g_displacedObserver.store(prev, std::memory_order_release);
+			g_previousObserver.store(current, std::memory_order_release);
+			CrashLogObserver::Set(&GuardObserver);
+		}
+
+		void InstallLogSizeGuardObserverWithBase(CrashLogObserver::Fn baseObserver)
+		{
+			std::lock_guard<std::mutex> lock(g_installMutex);
+			const CrashLogObserver::Fn current = CrashLogObserver::Load();
+			if (current == &GuardObserver &&
+				g_previousObserver.load(std::memory_order_acquire) == baseObserver)
+			{
+				return;
+			}
+			if (current != nullptr &&
+				current != &GuardObserver &&
+				current != baseObserver &&
+				g_previousObserver.load(std::memory_order_acquire) == baseObserver)
+			{
+				// An outer wrapper already sits above GuardObserver -> baseObserver: leave the chain intact.
+				return;
+			}
+			g_displacedObserver.store(nullptr, std::memory_order_release);
+			g_previousObserver.store(baseObserver != &GuardObserver ? baseObserver : nullptr, std::memory_order_release);
 			CrashLogObserver::Set(&GuardObserver);
 		}
 	}

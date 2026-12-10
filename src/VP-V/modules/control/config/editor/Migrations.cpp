@@ -12,6 +12,7 @@
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/config/editor/RetiredChoiceMigration.h>
 #include <VP-V/modules/control/config/editor/SharpResidualMigration.h>
+#include <VP-V/modules/control/config/VpvSchemaKeys.h>
 
 #include <QDir>
 #include <QString>
@@ -24,20 +25,10 @@
 
 namespace
 {
-	// Known global keys owned by the [vpv] section (kept in sync with VpvSchemaKeys.h).
+	// Known global keys owned by the [vpv] section (delegates directly to VpvSchemaKeys.h).
 	bool isKnownGlobalVpvKey(const std::string& normalizedKey)
 	{
-		static const char* const kVpvKeys[] = {
-			"pipeline_original_pathway", "pipeline_order", "pipeline_slots_off",
-			"calibration_lut_stage", "pipeline_entrance_once", "output_segments_merged",
-			"frame_analysis_store", "resync_event", "entrance_gpu_drain", "dither_need",
-			"hdr_inference", "retirement_a", "retirement_b", "retirement_c", "retirement_d",
-			"rpc_sidecar_allow_lan"
-		};
-		for (const char* candidate : kVpvKeys)
-			if (normalizedKey == candidate)
-				return true;
-		return false;
+		return RendererProfileConfig::ProfileSchemaHooks::IsKnownGlobalKey("vpv", normalizedKey);
 	}
 
 	// Only pipeline_order and pipeline_slots_off permit an empty string in [vpv]; all choice keys reject empty.

@@ -264,15 +264,18 @@ Graph BuildGraph(const Registry& reg, const std::vector<ConsumerDecl>& consumers
         }
     }
 
-    // Topological order over lag-0 edges of the needed set; the smallest ready id first.
+    // Topological order over lag-0 edges of the needed set (using effective clamped lead); the smallest ready id first.
     std::vector<int> indeg(n, 0);
     for (size_t p = 0; p < n; ++p) {
         if (!needed[p])
             continue;
         const ProductDecl& d = reg.Get(ProductId(p));
-        for (size_t k = 0; k < d.inputCount; ++k)
-            if (d.inputs[k].lag == 0 && d.inputs[k].lead == 0)
+        const uint8_t eff = EffectiveLead(d, gs);
+        for (size_t k = 0; k < d.inputCount; ++k) {
+            const uint8_t effLead = d.inputs[k].lead < eff ? d.inputs[k].lead : eff;
+            if (d.inputs[k].lag == 0 && effLead == 0)
                 ++indeg[p];
+        }
     }
     std::vector<char> placed(n, 0);
     std::vector<ProductId> order;
@@ -291,10 +294,13 @@ Graph BuildGraph(const Registry& reg, const std::vector<ConsumerDecl>& consumers
             if (!needed[p] || placed[p])
                 continue;
             const ProductDecl& d = reg.Get(ProductId(p));
-            for (size_t k = 0; k < d.inputCount; ++k)
-                if (d.inputs[k].lag == 0 && d.inputs[k].lead == 0
+            const uint8_t eff = EffectiveLead(d, gs);
+            for (size_t k = 0; k < d.inputCount; ++k) {
+                const uint8_t effLead = d.inputs[k].lead < eff ? d.inputs[k].lead : eff;
+                if (d.inputs[k].lag == 0 && effLead == 0
                     && Resolve(reg, d.inputs[k].product, gs) == next)
                     --indeg[p];
+            }
         }
     }
     size_t neededCount = 0;

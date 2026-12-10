@@ -89,12 +89,13 @@ void VpvHostAccess::SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool runn
 {
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
 	const bool rsOriginal = !rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire);
-	VpvHostStore::WithImplLocked(r.m_impl.get(), [running, rsOriginal](ImplState& s) {
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+	{
 		const bool active = running && !rsOriginal &&
-			!s.unattachedOriginalLock.load(std::memory_order_acquire) &&
-			!s.pipelineSlots.OriginalPathway();
-		HdrInference::SyncSceneDemand(&s, active);
-	});
+			!s->unattachedOriginalLock.load(std::memory_order_acquire) &&
+			!s->pipelineSlots.OriginalPathway();
+		HdrInference::SyncSceneDemand(s.get(), active);
+	}
 }
 
 bool VpvHostAccess::ResolveHdrVetoCaptureSequence(
@@ -107,14 +108,11 @@ bool VpvHostAccess::ResolveHdrVetoCaptureSequence(
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
-	bool ok = false;
-	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
-		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
-			return;
-		ok = VpSkeleton::SceneRecordReader::ResolveCaptureSequenceForOwner(
-			&s, captureCounter, timestampTicks, sourceSeqOut);
-	});
-	return ok;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return false;
+	return VpSkeleton::SceneRecordReader::ResolveCaptureSequenceForOwner(
+		s.get(), captureCounter, timestampTicks, sourceSeqOut);
 }
 
 bool VpvHostAccess::PeekHdrVetoSceneCut(
@@ -126,13 +124,10 @@ bool VpvHostAccess::PeekHdrVetoSceneCut(
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return false;
-	bool ok = false;
-	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
-		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
-			return;
-		ok = VpSkeleton::SceneRecordReader::CutOfForOwner(&s, sequence, cutOut);
-	});
-	return ok;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return false;
+	return VpSkeleton::SceneRecordReader::CutOfForOwner(s.get(), sequence, cutOut);
 }
 
 uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
@@ -144,13 +139,10 @@ uint64_t VpvHostAccess::LatestSealedHdrVetoSceneSequence(
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);
 	if (!rs || rs->m_unattachedOriginalLock.load(std::memory_order_acquire))
 		return 0;
-	uint64_t latest = 0;
-	VpvHostStore::WithImplLocked(r.m_impl.get(), [&](ImplState& s) {
-		if (s.unattachedOriginalLock.load(std::memory_order_acquire) || s.pipelineSlots.OriginalPathway())
-			return;
-		latest = VpSkeleton::SceneRecordReader::LatestSealedSceneSequenceForOwner(&s, storeDepthOut);
-	});
-	return latest;
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire) || s->pipelineSlots.OriginalPathway())
+		return 0;
+	return VpSkeleton::SceneRecordReader::LatestSealedSceneSequenceForOwner(s.get(), storeDepthOut);
 }
 
 

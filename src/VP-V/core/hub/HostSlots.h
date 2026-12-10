@@ -47,13 +47,19 @@ namespace Vpv
 			// Claims (or finds) the slot of `host` without a state: for `aux`. False when the table is full.
 			bool Claim(const void* host)
 			{
-				return host && ClaimSlot(host) != nullptr;
+				if (!host)
+					return false;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				return ClaimSlotLocked(host) != nullptr;
 			}
 
 			// Stores the state of `host` (replacing none: an existing state is kept and false returned).
 			bool Put(const void* host, std::shared_ptr<T> state)
 			{
-				Slot* s = host ? ClaimSlot(host) : nullptr;
+				if (!host)
+					return false;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				Slot* s = ClaimSlotLocked(host);
 				if (!s || std::atomic_load(&s->state))
 					return false;
 				std::atomic_store(&s->state, std::move(state));
@@ -67,15 +73,17 @@ namespace Vpv
 				std::shared_ptr<T> old;
 				if (!host)
 					return old;
+				std::lock_guard<std::mutex> lock(writeMutex_);
 				for (Slot& s : slots_)
-					if (s.key.load(std::memory_order_acquire) == host)
+					if (s.key.load(std::memory_order_relaxed) == host)
 					{
 						old = std::atomic_exchange(&s.state, std::shared_ptr<T>());
 						if (release)
 						{
+							s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // odd while releasing
 							s.aux.store(nullptr, std::memory_order_release);
 							s.key.store(nullptr, std::memory_order_release);
-							s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // C5-SKREDS: a key change (Aux's ABA check)
+							s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // C5-SKREDS: even once released (Aux's ABA check)
 						}
 						break;
 					}
@@ -84,7 +92,10 @@ namespace Vpv
 
 			void SetAux(const void* host, void* aux)
 			{
-				if (Slot* s = host ? ClaimSlot(host) : nullptr)
+				if (!host)
+					return;
+				std::lock_guard<std::mutex> lock(writeMutex_);
+				if (Slot* s = ClaimSlotLocked(host))
 					s->aux.store(aux, std::memory_order_release);
 			}
 			void* Aux(const void* host) const
@@ -93,10 +104,10 @@ namespace Vpv
 					return nullptr;
 				for (const Slot& s : slots_)
 				{
-					// C5-SKREDS (ABA): the tenancy count moves at every claim and release of the slot. Re-reading only the key missed a
-					// release, another host's claim + SetAux, its release and this host's claim again between the two key loads: the aux
-					// read in between was the OTHER host's (SkeletonModuleTests HostSlotsAuxOfAHost... caught it, intermittently).
+					// C5-SKREDS (ABA): the tenancy count moves (odd -> even) at every claim and release of the slot.
 					const uint64_t tenancy = s.tenancy.load(std::memory_order_acquire);
+					if ((tenancy & 1u) != 0u)
+						continue;
 					if (s.key.load(std::memory_order_acquire) == host)
 					{
 						void* aux = s.aux.load(std::memory_order_acquire);
@@ -152,23 +163,26 @@ namespace Vpv
 				mutable std::shared_ptr<T> state;   // accessed with std::atomic_load / atomic_store only
 			};
 
-			Slot* ClaimSlot(const void* host)
+			Slot* ClaimSlotLocked(const void* host)
 			{
 				for (Slot& s : slots_)
-					if (s.key.load(std::memory_order_acquire) == host)
+					if (s.key.load(std::memory_order_relaxed) == host)
 						return &s;
 				for (Slot& s : slots_)
 				{
-					const void* expected = nullptr;
-					if (s.key.compare_exchange_strong(expected, host, std::memory_order_acq_rel))
+					if (s.key.load(std::memory_order_relaxed) == nullptr)
 					{
-						s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // before the claimer's SetAux (Aux's ABA check)
+						s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // odd while claiming
+						s.aux.store(nullptr, std::memory_order_release);
+						s.key.store(host, std::memory_order_release);
+						s.tenancy.fetch_add(1, std::memory_order_acq_rel);   // even before the claimer's SetAux (Aux's ABA check)
 						return &s;
 					}
 				}
 				return nullptr;
 			}
 
+			mutable std::mutex writeMutex_;
 			std::array<Slot, kSlots> slots_;
 		};
 

@@ -259,12 +259,51 @@ namespace FallbackPlainText
 			{ "HDR10+ metadata", "HDR10+ dynamic scene metadata was invalid or out of range and fell back to safe mapping" },
 			{ "HDR10+ DTM fallback", "HDR10+ dynamic metadata is absent or dropped; using measured-luminance dynamic tone mapping" },
 			{ "HDR10+ tone LUT", "The HDR10+ tone-mapping lookup table exceeded its interpolation error budget at the largest size" },
+			// Camera extension, skeleton fault/acquire, and extension hub runtime fallback IDs.
+			{ "camera_fault", "A camera-motion callback hit an error and was contained" },
+			{ "camera_engine", "The camera-motion fitter is waiting for an active motion vector engine" },
+			{ "camera_fit", "Global camera-motion fitting is paused or skipped for this pair" },
+			{ "camera_graph", "The camera-motion analysis pipeline could not publish its inputs" },
+			{ "camera_gpu", "The camera-motion fitter has no render graphics device to read vector fields" },
+			{ "camera_guidance", "Camera-guided motion search is unavailable for this frame" },
+			{ "camera_scene", "Camera-motion pairs ran without a shared scene-change record" },
+			{ "camera_lag_bridge", "Camera-motion fitting is running on its private lag bridge instead of on-time shared slots" },
+			{ "camera_settings", "An invalid camera-motion setting was ignored and kept at its safe default" },
+			{ "camera_model", "The camera-motion model is switched on, but its link or vector engine is not active yet" },
+			{ "camera_model_overlay", "The camera-motion diagnostic overlay cannot draw in the current state" },
+			{ "camera_dump", "The camera-motion diagnostic dump writer fell behind and dropped items" },
+			{ "camera.no_model.late", "Camera-motion fit arrived too late for this frame, so steps ran without a camera model" },
+			{ "camera.no_model.ambiguous", "Camera-motion fit was ambiguous on this frame, so steps ran without a camera model" },
+			{ "camera.no_model.timing", "Camera-motion timing was incomplete for this pair, so steps ran without a camera model" },
+			{ "camera.no_model.readback", "Camera-motion vector readback was unavailable, so steps ran without a camera model" },
+			{ "camera.no_model.slip", "Camera-motion sequence slipped, so steps ran without a camera model for one pair" },
+			{ "camera.no_model.depth0", "Playback look-ahead depth is zero, so ahead camera-motion fitting is off" },
+			{ "camera.no_model.queue", "Playback queue depth was too low for ahead camera-motion fitting" },
+			{ "camera.photometric.not_running", "Photometric camera-motion refinement is not running; using geometric fit only" },
+			{ "camera.photometric.gpu_failed", "Photometric camera-motion refinement failed on the graphics card; using geometric fit" },
+			{ "camera.photometric.gpu_late", "Photometric camera-motion refinement finished late; using geometric fit for this pair" },
+			{ "camera.guidance.escalations_high", "Camera-guided narrow motion search paused briefly after high escalation counts" },
+			{ "camera.guidance.refused", "Camera-guided motion search was refused on recent pairs due to low confidence" },
+			{ "camera.guidance.narrow_idle", "Camera-guided narrow search is idle while optical-flow hints seed the matcher" },
+			{ "camera.guidance.unguided", "Camera-guided motion pairs fell back to unguided matching at the frame seal" },
+			{ "camera.ahead.no_target", "Ahead camera-motion fitting has no active shared lane target to publish into" },
+			{ "camera.smoothed.causal", "Camera-motion smoothing fell back to causal past-only frames" },
+			{ "skeleton_fault", "A shared analysis module callback hit an error and was contained" },
+			{ "hub", "An extension module callback hit an error and was contained by the hub" },
 		};
 		for (const Entry& e : table)
 			if (id == e.id)
 				return e.text;
 		if (const FallbackCatalog::ProductEntry* pe = FallbackCatalog::FindProductEntry(id.c_str()))
 			return pe->text;
+		if (id.compare(0, 17, "skeleton acquire ") == 0 && id.size() > 17)
+			return "A shared picture-analysis product was unavailable and fell back";
+		if (id.compare(0, 16, "camera.no_model.") == 0)
+			return "Camera-motion fitting was unavailable for this frame, so steps ran without a camera model";
+		if (id.compare(0, 19, "camera.photometric.") == 0)
+			return "Photometric camera-motion refinement fell back to the geometric camera fit";
+		if (id.compare(0, 16, "camera.guidance.") == 0)
+			return "Camera-guided motion search fell back to standard unguided matching";
 		return "";
 	}
 

@@ -109,9 +109,14 @@ namespace DelayBudget
 	// arrival jitter; one slot overflowed in the harness at 60p).
 	inline size_t QueueCapacityFor(double holdMs, double periodMs)
 	{
-		if (!(holdMs > 0.0) || !(periodMs > 0.0))
+		if (!std::isfinite(holdMs) || !std::isfinite(periodMs) || !(holdMs > 0.0) || !(periodMs > 0.0))
 			return 1;
-		return static_cast<size_t>(std::ceil(holdMs / periodMs - kExactFitTolerance)) + 2;
+		constexpr double kMaxHoldFrames = 65536.0;
+		const double needed = std::ceil(holdMs / periodMs - kExactFitTolerance);
+		if (!(needed > 0.0))
+			return 2;
+		const double clamped = needed < kMaxHoldFrames ? needed : kMaxHoldFrames;
+		return static_cast<size_t>(clamped) + 2;
 	}
 
 	// The longest hold a FIFO of `capacity` slots keeps without overflowing (QueueCapacityFor's inverse).
@@ -123,17 +128,27 @@ namespace DelayBudget
 	inline Plan Compute(const Inputs& in)
 	{
 		Plan plan;
-		if (!(in.sourceFps > 0.0) || !(in.budgetMs > 0.0))
+		if (!std::isfinite(in.sourceFps) || !std::isfinite(in.budgetMs) || !(in.sourceFps > 0.0) || !(in.budgetMs > 0.0))
 			return plan;
 		const double period = 1000.0 / in.sourceFps;
+		if (!std::isfinite(period) || !(period > 0.0))
+			return plan;
 		plan.fixedMs = FixedCostsMs(in);
+		if (!std::isfinite(plan.fixedMs))
+			return plan;
 		const double available = in.budgetMs - plan.fixedMs;
-		// A tiny tolerance so an exact fit (e.g. 4 x 41.6667 ms) is not lost to rounding.
-		const int fit = available > 0.0 ? static_cast<int>(std::floor(available / period + kExactFitTolerance)) : 0;
 		constexpr int kMaxAllowedDepth = static_cast<int>(VpSkeleton::kAheadCeiling);
 		static_assert(kMaxAllowedDepth >= kDesignDepth, "ahead ceiling must be at least design depth");
 		// VPV-FALLBACK delay budget: ahead-ceiling clamp is visibly surfaced by QueueWindowBoard and TdV2 status
 		const int capDepth = (std::min)(kMaxAllowedDepth, (std::max)(0, in.maxDepth));
+		// A tiny tolerance so an exact fit (e.g. 4 x 41.6667 ms) is not lost to rounding.
+		int fit = 0;
+		if (available > 0.0)
+		{
+			const double fitRaw = std::floor(available / period + kExactFitTolerance);
+			if (fitRaw > 0.0)
+				fit = fitRaw >= static_cast<double>(capDepth) ? capDepth : static_cast<int>(fitRaw);
+		}
 		plan.queueFrames = (std::min)(fit, capDepth);
 		plan.feasible = plan.queueFrames >= kMinimumDepth;
 		if (!plan.feasible)
@@ -146,8 +161,12 @@ namespace DelayBudget
 		plan.paddingMs = in.budgetMs - plan.fixedMs - plan.queueMs;
 		plan.holdMs = in.budgetMs - plan.fixedMs;
 		const double holdFrames = plan.holdMs / period;
-		plan.queueTargetFrames = (std::max)(static_cast<size_t>(plan.queueFrames),
-			static_cast<size_t>(std::floor(holdFrames + kExactFitTolerance)));
+		constexpr double kMaxTargetFrames = 65536.0;
+		const double targetFloor = std::floor(holdFrames + kExactFitTolerance);
+		const size_t targetFrames = targetFloor > 0.0
+			? static_cast<size_t>(targetFloor < kMaxTargetFrames ? targetFloor : kMaxTargetFrames)
+			: size_t(0);
+		plan.queueTargetFrames = (std::max)(static_cast<size_t>(plan.queueFrames), targetFrames);
 		plan.holdFraction = (std::max)(0.0, holdFrames - static_cast<double>(plan.queueTargetFrames));
 		return plan;
 	}

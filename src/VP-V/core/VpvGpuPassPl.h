@@ -11,10 +11,13 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <clocale>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <locale.h>
 #include <string>
 #include <vector>
 
@@ -22,10 +25,26 @@ namespace VpvGpu
 {
 	inline std::string Num(double v)
 	{
-		char s[48];
+		if (!std::isfinite(v))
+			return "0.0";
+		if (v == 0.0)
+			v = 0.0;   // canonicalize -0.0
+		char s[48]{};
+#if defined(_MSC_VER)
+		static const _locale_t cLocale = _create_locale(LC_NUMERIC, "C");
+		if (cLocale)
+			_snprintf_s_l(s, sizeof(s), _TRUNCATE, "%.9g", cLocale, v);
+		else
+			std::snprintf(s, sizeof(s), "%.9g", v);
+#else
 		std::snprintf(s, sizeof(s), "%.9g", v);
+#endif
 		std::string r = s;
-		if (r.find_first_of(".eEn") == std::string::npos) r += ".0";
+		std::replace(r.begin(), r.end(), ',', '.');
+		if (r.empty() || r.find_first_of("nNiI") != std::string::npos)
+			return "0.0";
+		if (r.find_first_of(".eE") == std::string::npos)
+			r += ".0";
 		return r;
 	}
 
@@ -235,38 +254,64 @@ namespace VpvGpu
 		return PassStatus::Ok;
 	}
 
-	inline PassStatus PassFragmentDetailed(pl_dispatch dispatch, pl_tex target, const char* description, const char* header,
-		const char* body, const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars,
-		pl_timer timer = nullptr)
+	namespace Detail
 	{
-		pl_custom_shader custom{};
-		custom.description = description;
-		custom.header = header;
-		custom.body = body;
-		custom.input = PL_SHADER_SIG_NONE;
-		custom.output = PL_SHADER_SIG_COLOR;
-		custom.descriptors = desc;
-		custom.num_descriptors = numDesc;
-		custom.variables = vars;
-		custom.num_variables = numVars;
-		pl_shader sh = pl_dispatch_begin(dispatch);
-		if (!sh)
-			return PassStatus::BeginFailed;
-		if (!pl_shader_custom(sh, &custom))
+		inline PassStatus PassFragmentRaw(pl_dispatch dispatch, pl_tex target, const char* description, const char* header,
+			const char* body, const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars,
+			pl_timer timer = nullptr)
 		{
-			pl_dispatch_abort(dispatch, &sh);
-			return PassStatus::ShaderRejected;
+			pl_custom_shader custom{};
+			custom.description = description;
+			custom.header = header;
+			custom.body = body;
+			custom.input = PL_SHADER_SIG_NONE;
+			custom.output = PL_SHADER_SIG_COLOR;
+			custom.descriptors = desc;
+			custom.num_descriptors = numDesc;
+			custom.variables = vars;
+			custom.num_variables = numVars;
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!sh)
+				return PassStatus::BeginFailed;
+			if (!pl_shader_custom(sh, &custom))
+			{
+				pl_dispatch_abort(dispatch, &sh);
+				return PassStatus::ShaderRejected;
+			}
+			pl_dispatch_params dp{};
+			dp.shader = &sh;
+			dp.target = target;
+			dp.timer = timer;
+			if (!pl_dispatch_finish(dispatch, &dp))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return PassStatus::DispatchFailed;
+			}
+			return PassStatus::Ok;
 		}
-		pl_dispatch_params dp{};
-		dp.shader = &sh;
-		dp.target = target;
-		dp.timer = timer;
-		if (!pl_dispatch_finish(dispatch, &dp))
+
+		inline pl_gpu ProbeDispatchGpu(pl_dispatch dispatch)
 		{
-			if (sh) pl_dispatch_abort(dispatch, &sh);
-			return PassStatus::DispatchFailed;
+			if (!dispatch)
+				return nullptr;
+			pl_shader probe = pl_dispatch_begin(dispatch);
+			if (!probe)
+				return nullptr;
+			pl_gpu gpu = nullptr;
+			pl_custom_shader pc{};
+			pc.description = "vpv_gpu_probe";
+			pc.body = "color = vec4(0.0);";
+			pc.input = PL_SHADER_SIG_NONE;
+			pc.output = PL_SHADER_SIG_COLOR;
+			if (pl_shader_custom(probe, &pc))
+			{
+				const pl_shader_res* res = pl_shader_finalize(probe);
+				if (res && res->info)
+					gpu = res->info->params.gpu;
+			}
+			pl_dispatch_abort(dispatch, &probe);
+			return gpu;
 		}
-		return PassStatus::Ok;
 	}
 
 	// One compute dispatch. group: the workgroup edge (groupW x groupH threads), groups: the grid.
@@ -404,8 +449,9 @@ namespace VpvGpu
 				slots.push_back(Slot{ created, frameGen });
 				return created;
 			}
-			// At hard capacity: wait for the oldest prior-frame slot to finish on the GPU and reuse it.
-			// If every capped slot was already consumed in this same frame, fail visibly rather than growing or clobbering.
+			// At baseline capacity: reuse the oldest prior-frame slot once the GPU finishes reading it.
+			// If every slot in the pool was already consumed in this SAME frame (> kMaxParamSsboPoolSlots
+			// overflow dispatches in one frame), allocate an overflow slot rather than failing or clobbering.
 			Slot* oldest = nullptr;
 			for (Slot& s : slots)
 			{
@@ -415,11 +461,32 @@ namespace VpvGpu
 					oldest = &s;
 			}
 			if (oldest == nullptr)
-				return nullptr;
+			{
+				pl_buf created = nullptr;
+				if (!ensureBufSize(created))
+					return nullptr;
+				slots.push_back(Slot{ created, frameGen });
+				return created;
+			}
 			while (pl_buf_poll(gpu, oldest->buf, UINT64_MAX)) {}
 			if (!ensureBufSize(oldest->buf))
 				return nullptr;
 			oldest->lastFrame = frameGen;
+			while (slots.size() > kMaxParamSsboPoolSlots)
+			{
+				Slot& tail = slots.back();
+				if (&tail == oldest || tail.lastFrame == frameGen)
+					break;
+				if (tail.buf != nullptr)
+				{
+					if (frameGen > tail.lastFrame && (frameGen - tail.lastFrame) < kParamSsboInFlightFrames)
+						break;
+					if (pl_buf_poll(gpu, tail.buf, 0))
+						break;
+					pl_buf_destroy(gpu, &tail.buf);
+				}
+				slots.pop_back();
+			}
 			return oldest->buf;
 		}
 	};
@@ -496,6 +563,80 @@ namespace VpvGpu
 			return PassDetailed(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
 				nullptr, 0, gx, gy, shmem, gw, gh, timer, width, height);
 		}
+
+		inline PassStatus DispatchFragmentDetailedWithParamSsbo(pl_gpu gpu, pl_dispatch dispatch, pl_buf ssbo, pl_tex target,
+			const char* description, const char* header, const char* body,
+			const pl_shader_desc* descs, int nDescs,
+			std::vector<pl_buffer_var>& bvars, const std::vector<uint8_t>& bytes, pl_timer timer)
+		{
+			pl_buf_write(gpu, ssbo, 0, bytes.data(), bytes.size());
+
+			std::vector<pl_shader_desc> extDescs(descs, descs + nDescs);
+			pl_shader_desc pb{};
+			pb.desc.name = "td_params";
+			pb.desc.type = PL_DESC_BUF_STORAGE;
+			pb.desc.access = PL_DESC_ACCESS_READONLY;
+			pb.binding.object = ssbo;
+			pb.buffer_vars = bvars.data();
+			pb.num_buffer_vars = static_cast<int>(bvars.size());
+			extDescs.push_back(pb);
+
+			return PassFragmentRaw(dispatch, target, description, header, body,
+				extDescs.data(), static_cast<int>(extDescs.size()), nullptr, 0, timer);
+		}
+	}
+
+	inline PassStatus PassFragmentDetailedWithParamSsboOverflow(pl_gpu gpu, pl_dispatch dispatch, ParamSsboPool& pool,
+		pl_tex target, const char* description, const char* header, const char* body,
+		const pl_shader_desc* descs, int nDescs, const pl_shader_var* vars, int nVars, pl_timer timer = nullptr)
+	{
+		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
+			return Detail::PassFragmentRaw(dispatch, target, description, header, body, descs, nDescs, vars, nVars, timer);
+		if (descs == nullptr || vars == nullptr)
+			return PassStatus::DispatchFailed;
+
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
+			return PassStatus::DispatchFailed;
+
+		pl_buf ssbo = pool.Acquire(gpu, totalBytes);
+		if (!ssbo)
+			return PassStatus::DispatchFailed;
+		return Detail::DispatchFragmentDetailedWithParamSsbo(gpu, dispatch, ssbo, target, description, header, body,
+			descs, nDescs, bvars, bytes, timer);
+	}
+
+	inline PassStatus PassFragmentDetailed(pl_dispatch dispatch, pl_tex target, const char* description, const char* header,
+		const char* body, const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars,
+		pl_timer timer = nullptr)
+	{
+		if (numDesc < kD3D11CommonShaderCbvSlotCount || numVars <= 0)
+			return Detail::PassFragmentRaw(dispatch, target, description, header, body, desc, numDesc, vars, numVars, timer);
+		if (desc == nullptr || vars == nullptr)
+			return PassStatus::DispatchFailed;
+		pl_gpu gpu = Detail::ProbeDispatchGpu(dispatch);
+		if (!gpu)
+			return Detail::PassFragmentRaw(dispatch, target, description, header, body, desc, numDesc, vars, numVars, timer);
+
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, numVars, bvars, bytes, totalBytes))
+			return PassStatus::DispatchFailed;
+
+		pl_buf_params bp{};
+		bp.size = (std::max)(kMinParamSsboBytes, totalBytes);
+		bp.storable = true;
+		bp.host_writable = true;
+		pl_buf ssbo = pl_buf_create(gpu, &bp);
+		if (!ssbo)
+			return PassStatus::DispatchFailed;
+		const PassStatus st = Detail::DispatchFragmentDetailedWithParamSsbo(gpu, dispatch, ssbo, target,
+			description, header, body, desc, numDesc, bvars, bytes, timer);
+		pl_buf_destroy(gpu, &ssbo);
+		return st;
 	}
 
 	// Compute dispatch that spills shader variables into a readonly std430 SSBO (D3D11 raw SRV slot,
@@ -517,7 +658,7 @@ namespace VpvGpu
 		if (!Detail::PackParamSsboVars(vars, nVars, bvars, bytes, totalBytes))
 			return PassStatus::DispatchFailed;
 
-		if (!paramSsbo || paramSsbo->params.size < totalBytes)
+		if (!paramSsbo || paramSsbo->params.size < totalBytes || pl_buf_poll(gpu, paramSsbo, 0))
 		{
 			pl_buf_destroy(gpu, &paramSsbo);
 			pl_buf_params bp{};
@@ -577,16 +718,19 @@ namespace VpvGpu
 	inline double CodeUnit(pl_tex tex, const pl_bit_encoding& bits, int colorDepth)
 	{
 		if (!tex || !tex->params.format) return 0.0;
-		const int sampleDepth = bits.sample_depth > 0 ? bits.sample_depth : tex->params.format->component_depth[0];
 		if (tex->params.format->type == PL_FMT_FLOAT)
 		{
-			double m = 1.0;
-			for (int i = 0; i < colorDepth; ++i) m *= 2.0;
-			return 1.0 / (m - 1.0);
+			if (colorDepth <= 0)
+				return 0.0;
+			const double m = std::ldexp(1.0, (std::min)(colorDepth, 64));
+			return m > 1.0 ? 1.0 / (m - 1.0) : 0.0;
 		}
-		double num = 1.0, den = 1.0;
-		for (int i = 0; i < bits.bit_shift; ++i) num *= 2.0;
-		for (int i = 0; i < sampleDepth; ++i) den *= 2.0;
-		return num / (den - 1.0);
+		const int sampleDepth = bits.sample_depth > 0 ? bits.sample_depth : tex->params.format->component_depth[0];
+		if (sampleDepth <= 0)
+			return 0.0;
+		const int clampedShift = (std::max)(-64, (std::min)(bits.bit_shift, 64));
+		const double num = std::ldexp(1.0, clampedShift);
+		const double den = std::ldexp(1.0, (std::min)(sampleDepth, 64));
+		return den > 1.0 ? num / (den - 1.0) : 0.0;
 	}
 }

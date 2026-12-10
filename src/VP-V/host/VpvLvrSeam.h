@@ -202,6 +202,9 @@ struct VpvHostAccess
 	static bool TakeDisplayLut(HostImpl& h, pl_frame& target);
 
 	// CF-C SHADERSEL: Bill's SetConfiguredShaderSelection hands VP-V the resolved selection (notify only).
+	static void StageShaderSelectionOnOriginal(void* h, const std::string& selector,
+		const std::vector<ConfiguredShaderRule>& selection);
+
 	static void OnShaderSelection(void* h, const std::string& selector,
 		const std::vector<ConfiguredShaderRule>& selection);
 

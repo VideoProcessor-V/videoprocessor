@@ -46,6 +46,48 @@ namespace RepeatRenderReuse
 			Add(text.size());
 			return Bytes(text.data(), text.size());
 		}
+		Signature& Add(const pl_rect2df& r)
+		{
+			return Add(r.x0).Add(r.y0).Add(r.x1).Add(r.y1);
+		}
+		Signature& Add(const pl_bit_encoding& b)
+		{
+			return Add(b.sample_depth).Add(b.color_depth).Add(b.bit_shift);
+		}
+		Signature& Add(const pl_color_repr& r)
+		{
+			return Add(r.sys).Add(r.levels).Add(r.alpha).Add(r.bits).Add(static_cast<const void*>(r.dovi));
+		}
+		Signature& Add(const pl_cie_xy& xy)
+		{
+			return Add(xy.x).Add(xy.y);
+		}
+		Signature& Add(const pl_raw_primaries& p)
+		{
+			return Add(p.red).Add(p.green).Add(p.blue).Add(p.white);
+		}
+		Signature& Add(const pl_hdr_bezier& bz)
+		{
+			Add(bz.target_luma).Add(bz.knee_x).Add(bz.knee_y).Add(bz.num_anchors);
+			const uint8_t n = bz.num_anchors <= 15u ? bz.num_anchors : uint8_t(15u);
+			for (uint8_t i = 0; i < n; ++i)
+				Add(bz.anchors[i]);
+			return *this;
+		}
+		Signature& Add(const pl_hdr_metadata& h)
+		{
+			return Add(h.prim).Add(h.min_luma).Add(h.max_luma).Add(h.max_cll).Add(h.max_fall)
+				.Add(h.scene_max[0]).Add(h.scene_max[1]).Add(h.scene_max[2]).Add(h.scene_avg)
+				.Add(h.ootf).Add(h.max_pq_y).Add(h.avg_pq_y);
+		}
+		Signature& Add(const pl_color_space& c)
+		{
+			return Add(c.primaries).Add(c.transfer).Add(c.hdr);
+		}
+		Signature& Add(const pl_overlay_part& p)
+		{
+			return Add(p.src).Add(p.dst).Add(p.color[0]).Add(p.color[1]).Add(p.color[2]).Add(p.color[3]);
+		}
 		uint64_t Value() const { return m_value; }
 	private:
 		uint64_t m_value = 14695981039346656037ull;
