@@ -5,6 +5,7 @@
 
 #include "VpvAnalysisLuma.h"
 #include <DolbyVisionTunnelInput.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/signal/DolbyVisionTunnelUnpackReference.h>
 
 #include <algorithm>
@@ -302,7 +303,9 @@ namespace
 			encoding == VideoFrameEncoding::HDYC ||
 			encoding == VideoFrameEncoding::V210 ||
 			encoding == VideoFrameEncoding::P210 ||
-			encoding == VideoFrameEncoding::P010;
+			encoding == VideoFrameEncoding::P010 ||
+			encoding == Vpv::FileEncoding::kNv12 ||
+			encoding == Vpv::FileEncoding::kP016;
 	}
 
 	void NativeContract(VpvPreparedAnalysisFrame& result, VideoFrameEncoding encoding)
@@ -312,8 +315,10 @@ namespace
 		const bool rgb12 = encoding == VideoFrameEncoding::R12B ||
 			encoding == VideoFrameEncoding::R12L;
 		const bool yuv8 = encoding == VideoFrameEncoding::UYVY ||
-			encoding == VideoFrameEncoding::HDYC;
-		result.colorDepth = rgb12 ? 12 : ((rgb8 || yuv8) ? 8 : 10);
+			encoding == VideoFrameEncoding::HDYC ||
+			encoding == Vpv::FileEncoding::kNv12;
+		const bool yuv16 = encoding == Vpv::FileEncoding::kP016;
+		result.colorDepth = yuv16 ? 16 : (rgb12 ? 12 : ((rgb8 || yuv8) ? 8 : 10));
 		result.bitShift = (encoding == VideoFrameEncoding::P210 ||
 			encoding == VideoFrameEncoding::P010) ? 6 : 0;
 		result.sampleRange = (rgb8 || rgb12) ? VideoFrameSampleRange::FULL :
@@ -336,6 +341,20 @@ bool VpvAnalysisLumaSource::IsValid() const
 	if (format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding))
 		return (rgbBitAlignment == 1 || rgbBitAlignment == 2) &&
 			rowBytes >= static_cast<size_t>(width) * 4;
+	if (format == AnalysisLumaFormat::P010 &&
+		(encoding == Vpv::FileEncoding::kNv12 || encoding == Vpv::FileEncoding::kP016))
+	{
+		const size_t minRow = encoding == Vpv::FileEncoding::kNv12
+			? static_cast<size_t>(width)
+			: static_cast<size_t>(width) * 2;
+		if ((width & 1) != 0 || rowBytes < minRow || chromaRowBytes < minRow)
+			return false;
+		size_t chromaBytes = 0;
+		const size_t chromaHeight = static_cast<size_t>((height + 1) / 2);
+		return CheckedMultiply(chromaRowBytes, chromaHeight, chromaBytes) &&
+			requiredBytes <= (std::numeric_limits<size_t>::max)() - chromaBytes &&
+			requiredBytes + chromaBytes <= dataBytes;
+	}
 	return AnalysisLumaSource::IsValid();
 }
 
@@ -396,6 +415,20 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 		{
 			if (!AnalysisLumaSource::Sample(x, y, result))
 				return false;
+			toLimited(result);
+			return true;
+		}
+		if (format == AnalysisLumaFormat::P010 && encoding == Vpv::FileEncoding::kNv12)
+		{
+			// PRECISION-OK WIRE-BYTES: raw byte offset into 8-bit NV12 planar file buffer
+			const uint8_t* yPtr = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x);
+			const size_t yPlaneBytes = rowBytes * static_cast<size_t>(height);
+			// PRECISION-OK WIRE-BYTES: raw byte offset into 8-bit NV12 interleaved UV plane
+			const uint8_t* uvPtr = data + yPlaneBytes + static_cast<size_t>(y / 2) * chromaRowBytes +
+				static_cast<size_t>(x / 2) * 2;
+			result.luma = static_cast<uint16_t>(*yPtr) << 2;
+			result.chromaU = static_cast<uint16_t>(uvPtr[0]) << 2;
+			result.chromaV = static_cast<uint16_t>(uvPtr[1]) << 2;
 			toLimited(result);
 			return true;
 		}
@@ -494,7 +527,9 @@ bool VpvAnalysisLumaSource::SampleRow(int y, int x, int step,
 {
 	const bool r10SdrTunnel =
 		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
-	if (!limitedDomain && !fullRangeYuv && !r10SdrTunnel &&
+	const bool vpFile420 =
+		encoding == Vpv::FileEncoding::kNv12 || encoding == Vpv::FileEncoding::kP016;
+	if (!vpFile420 && !limitedDomain && !fullRangeYuv && !r10SdrTunnel &&
 		format != Vpv::AnalysisLuma::kPackedDolbyVision422)
 		return AnalysisLumaSource::SampleRow(y, x, step, samples, count);
 	if (!samples || !count || step <= 0 || x < 0 || x >= width || y < 0 || y >= height ||
@@ -511,7 +546,9 @@ bool VpvAnalysisLumaSource::MeasureLumaRowContent(int y, int x0, int x1, int ste
 {
 	const bool r10SdrTunnel =
 		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
-	if (!fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
+	const bool vpFile420 =
+		encoding == Vpv::FileEncoding::kNv12 || encoding == Vpv::FileEncoding::kP016;
+	if (!vpFile420 && !fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
 		format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
 		format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422))
@@ -545,7 +582,9 @@ bool VpvAnalysisLumaSource::RowWithinLimits(int y, uint16_t lumaMax,
 {
 	const bool r10SdrTunnel =
 		format == AnalysisLumaFormat::SdrTunnelRgb && IsR10TunnelContainer(encoding);
-	if (!fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
+	const bool vpFile420 =
+		encoding == Vpv::FileEncoding::kNv12 || encoding == Vpv::FileEncoding::kP016;
+	if (!vpFile420 && !fullRangeYuv && ((!limitedDomain && !r10SdrTunnel &&
 		format != Vpv::AnalysisLuma::kPackedDolbyVision422) ||
 		format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422))
@@ -670,6 +709,18 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 		return table;
 	}();
 	const bool mapYuv = MapsToLimitedDomain();
+	if (format == AnalysisLumaFormat::P010 && encoding == Vpv::FileEncoding::kNv12)
+	{
+		// 8-bit planar NV12 Y plane: 1 byte per pixel shifted to 10-bit code units (matching SampleUnchecked).
+		const uint8_t* row = data + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x0);
+		if (mapYuv)
+			for (int i = 0; i < count; ++i)
+				out[i] = fullToLimited[static_cast<uint16_t>(row[i]) << 2];
+		else
+			for (int i = 0; i < count; ++i)
+				out[i] = static_cast<uint16_t>(row[i]) << 2;
+		return true;
+	}
 	if (format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210 ||
 		format == AnalysisLumaFormat::DecodedDolbyVision422)
 	{
@@ -814,7 +865,8 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 const uint16_t* VpvAnalysisLumaSource::LumaPlaneRow(int y) const
 {
 	if ((format != AnalysisLumaFormat::P010 && format != AnalysisLumaFormat::P210 &&
-		format != AnalysisLumaFormat::DecodedDolbyVision422) || y < 0 || y >= height || !IsValid())
+		format != AnalysisLumaFormat::DecodedDolbyVision422) ||
+		encoding == Vpv::FileEncoding::kNv12 || y < 0 || y >= height || !IsValid())
 		return nullptr;
 	// Little-endian lanes read in place (x86/x64).
 	const uint8_t* row = data + static_cast<size_t>(y) * rowBytes;
@@ -982,12 +1034,13 @@ VpvPreparedAnalysisFrame VpvPrepareAnalysisFrame(
 		}
 		else
 		{
+			const bool twoPlane420 = Vpv::FileEncoding::IsTwoPlane420(input.encoding);
 			backing = native(input.encoding == VideoFrameEncoding::P210 ? AnalysisLumaFormat::P210 :
-				input.encoding == VideoFrameEncoding::P010 ? AnalysisLumaFormat::P010 : AnalysisLumaFormat::NativeYuv422,
+				twoPlane420 ? AnalysisLumaFormat::P010 : AnalysisLumaFormat::NativeYuv422,
 				input.colorspace);
-			if (input.encoding == VideoFrameEncoding::P210 || input.encoding == VideoFrameEncoding::P010)
+			if (input.encoding == VideoFrameEncoding::P210 || twoPlane420)
 				backing.chromaRowBytes = input.nativeRowBytes;
-			result.domain = input.encoding == VideoFrameEncoding::P010 ?
+			result.domain = twoPlane420 ?
 				AnalysisFrameDomain::NativeYuv420 : AnalysisFrameDomain::NativeYuv422;
 		}
 		result.sourceOwner = input.nativeOwner;

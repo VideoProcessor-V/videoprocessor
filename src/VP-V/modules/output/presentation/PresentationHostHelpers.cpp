@@ -278,16 +278,24 @@ namespace Vpv
 				h.renderAheadChainWantedSince = -1.0;
 				return;
 			}
+			const double now = RenderAheadNow();
 			const RenderAhead::ChainDepth wanted = RenderAhead::ChainDepthFor(h.renderAheadActive, h.lowLatency, h.ratio);
-			if (!RenderAhead::HostSteps::ChainDepthSettled(h.renderAheadChainWantedSince, h.renderAheadPresenter.chainDepth, wanted, RenderAheadNow(), h.ratio, h.lowLatency))
+			if (!RenderAhead::HostSteps::ChainDepthSettled(h.renderAheadChainWantedSince, h.renderAheadPresenter.chainDepth, wanted, now, h.ratio, h.lowLatency))
 				return;
 			RenderAheadBreak(h.renderAheadPresenter);
 			h.renderAheadPresenter.epoch.Invalidate();   // another queue depth: the gate starts again
 			if (!h.recreateSwapchain || !h.recreateSwapchain())
 			{
-				// Keep the attempt from repeating every frame; ConfigureAndFallback recovers
-				// a missing chain as for any other recreation failure.
-				h.renderAheadPresenter.chainDepth = wanted;
+				// Keep chainDepth at the actual live swapchain depth so presentation scheduling never over-budgets
+				// an unapplied latency, and restart the settle timer to avoid per-frame recreation storms.
+				h.renderAheadChainWantedSince = now;
+				const std::string why = "swapchain recreation for depth " + std::to_string(wanted.buffers) +
+					" / latency " + std::to_string(wanted.latency) + " failed; keeping live depth " +
+					std::to_string(h.renderAheadPresenter.chainDepth.buffers) + " / " +
+					std::to_string(h.renderAheadPresenter.chainDepth.latency);
+				DebugLog::Log("Render-ahead swapchain: %s", why.c_str()); // VPV-FALLBACK render-ahead: reported via engageFallback
+				if (h.engageFallback)
+					h.engageFallback("render-ahead", why);
 				return;
 			}
 			if (h.ensureAutoLimitedFallback)

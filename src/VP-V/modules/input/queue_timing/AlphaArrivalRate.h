@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <VP-V/core/lib/GeneralRate.h>
 #include <vprenderer/AlphaCadenceCorrectionPolicy.h>
 
 #include <cstdint>
@@ -23,6 +24,11 @@ public:
 	static constexpr double kMaximumGapSeconds = 1.0;
 	static constexpr double kHintChangeShare = 0.01;
 
+	AlphaArrivalRateEstimator() = default;
+	~AlphaArrivalRateEstimator();
+	AlphaArrivalRateEstimator(const AlphaArrivalRateEstimator& other);
+	AlphaArrivalRateEstimator& operator=(const AlphaArrivalRateEstimator& other);
+
 	void Reset();
 	void Add(double arrivalSeconds, double rateHintHz);
 	double RateHz() const;
@@ -38,6 +44,7 @@ private:
 	double m_y = 0.0;
 	double m_xx = 0.0;
 	double m_xy = 0.0;
+	GeneralRate::FallbackNotice m_rateFallback;
 };
 
 namespace Vpv

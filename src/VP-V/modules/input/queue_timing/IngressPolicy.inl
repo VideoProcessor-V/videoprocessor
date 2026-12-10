@@ -436,9 +436,8 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 
 		const uint64_t missed =
 			m_captureMissedFrames.load(std::memory_order_relaxed) - missedBefore;
-		static GeneralRate::FallbackNotice pulldownRateFallback;
 		GeneralRate::NoteFallback(
-			pulldownRateFallback, signalHz > 0.0, "pulldown contradiction window", 60.0);
+			m_pulldownRateFallback, signalHz > 0.0, "pulldown contradiction window", 60.0);
 		const int missedArg = gapBefore && fixes
 			? static_cast<int>((std::min)(missed, uint64_t{ 1000 }))
 			: -1;

@@ -395,21 +395,32 @@ namespace CameraLink
 	{
 		if (!p7Lease.table || !p7Lease.bytes)
 			return false;
-		VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);
+		const VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);
 		if (!set)
 			return false;
-		const VpSkeleton::SlotState st = set->StateOf(seq);
-		if (st != VpSkeleton::SlotState::Published && st != VpSkeleton::SlotState::Sealed)
-			return false;
-		const uint16_t slot = set->SlotOf(seq);
-		const uint8_t* raw = p7Lease.bytes->Ring(static_cast<size_t>(slot));
-		if (!raw)
-			return false;
-		auto rec = std::make_shared<CameraModel::CameraMotion>();
-		if (!DecodeRecordPod(raw, p7Lease.bytes->Bytes(), *rec, /*withBlocks=*/false))
-			return false;
-		Push(rec);
-		return true;
+		for (int attempt = 0; attempt < 3; ++attempt)
+		{
+			const VpSkeleton::PublishedSlotView v0 = set->PublishedViewOf(seq);
+			if (!v0.present || (v0.state != VpSkeleton::SlotState::Published && v0.state != VpSkeleton::SlotState::Sealed) ||
+				v0.index < 0 || static_cast<uint16_t>(v0.index) >= set->Ring())
+			{
+				return false;
+			}
+			const uint8_t* raw = p7Lease.bytes->Ring(static_cast<size_t>(v0.index));
+			if (!raw)
+				return false;
+			auto rec = std::make_shared<CameraModel::CameraMotion>();
+			const bool decoded = DecodeRecordPod(raw, p7Lease.bytes->Bytes(), *rec, /*withBlocks=*/false);
+			std::atomic_thread_fence(std::memory_order_acquire);
+			const VpSkeleton::PublishedSlotView v1 = set->PublishedViewOf(seq);
+			if (decoded && v1.present && v1.state == v0.state && v1.index == v0.index && v1.seq == seq &&
+				v1.gen == v0.gen && v1.cgen == v0.cgen && rec->seq == seq)
+			{
+				Push(rec);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	bool CameraSmoother::Query(uint64_t seq, SmoothQueryResult& out) const

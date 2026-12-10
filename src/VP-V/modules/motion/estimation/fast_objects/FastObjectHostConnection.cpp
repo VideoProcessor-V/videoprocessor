@@ -84,6 +84,25 @@ namespace FastObjects
 				p.busy = false;
 		}
 
+		void AbandonDevice()
+		{
+			readback.AbandonDevice();
+			boundGpu = nullptr;
+			rbW = 0;
+			rbH = 0;
+			for (PendingSlot& p : pending)
+				p.busy = false;
+			for (CachedMap& c : cache)
+			{
+				c.valid = false;
+				c.seq = 0;
+				c.varNorm.clear();
+				c.varNorm.shrink_to_fit();
+			}
+			scratchNb.clear();
+			scratchNb.shrink_to_fit();
+		}
+
 		void Release()
 		{
 			readback.Release();
@@ -241,6 +260,8 @@ namespace FastObjects
 
 			if (boundGpu != gpu || rbW != gw || rbH != gh || !readback.Active())
 			{
+				if (boundGpu != nullptr && boundGpu != gpu)
+					readback.AbandonDevice();
 				for (PendingSlot& p : pending)
 					p.busy = false;
 				if (!readback.Create(log, gpu, kReadbackSlots, gw, gh, 1, LedDrive::CopyFormat::R32F))
@@ -427,7 +448,27 @@ namespace FastObjects
 
 	FastObjectHostConnection::~FastObjectHostConnection()
 	{
+		// If destroyed after pl_d3d11_destroy without an earlier OnGpuReleased/Release call,
+		// abandon any retained libplacebo wrapper pointers instead of dereferencing a dead pl_gpu.
+		if (p10gReader_)
+		{
+			p10gReader_->AbandonDevice();
+			p10gReader_.reset();
+		}
 		Release(nullptr);
+	}
+
+	void FastObjectHostConnection::AbandonGpuResources()
+	{
+		if (p10gReader_)
+		{
+			p10gReader_->AbandonDevice();
+			p10gReader_.reset();
+		}
+		gpu_.Release();
+		uploader_.Release();
+		device_ = nullptr;
+		UpdateVramDeclaration();
 	}
 
 	bool FastObjectHostConnection::LatestTrackSet(FastObjectTrackSet& out) const
@@ -562,6 +603,7 @@ namespace FastObjects
 		gpuSubmissions_ = 0;
 		dormantP7ScoutSkips_ = 0;
 		staleGpuReadbacksDiscarded_ = 0;
+		chromaHostLumaOnlyForced_ = 0;
 		++submissionEpoch_;
 		gpuFailureReason_.clear();
 		localTrackSet_ = FastObjectTrackSet{};
@@ -724,12 +766,12 @@ namespace FastObjects
 			gpuFailureReason_.clear();
 			return true;
 		}
-		// SCO-S-3 device-recreate safe: release all GPU/readback resources and clear stale snapshots before binding to a new device.
+		// SCO-S-3 device-recreate safe: abandon dead-device pl_gpu wrappers and release D3D11 resources before binding to a new device.
 		if (device_ != nullptr && device_ != device)
 		{
 			if (p10gReader_)
 			{
-				p10gReader_->Release();
+				p10gReader_->AbandonDevice();
 				p10gReader_.reset();
 			}
 			gpu_.Release();
@@ -1099,6 +1141,8 @@ namespace FastObjects
 		}
 		if (!gpuFailureReason_.empty() && line.find(gpuFailureReason_) == std::string::npos)
 			line += " | gpu: " + gpuFailureReason_;
+		if (cfg.enableChromaResidual && chromaHostLumaOnlyForced_ > 0u)
+			line += ", luma-only host residual (Cb/Cr upload unwired)";
 
 		status_ = line;
 		{
@@ -1546,6 +1590,8 @@ namespace FastObjects
 		gpuIn.writeZMap = false;
 		gpuIn.writeCellGrid = false;
 		gpuIn.dormantCoarseMode = planGpuIn.dormantCoarseMode;
+		if (cfg.enableChromaResidual && !planGpuIn.forceLumaOnly)
+			++chromaHostLumaOnlyForced_;
 		gpuIn.forceLumaOnly = true;
 		gpuIn.activeTiles = planGpuIn.activeTiles;
 		gpuIn.activeTileCount = planGpuIn.activeTileCount;

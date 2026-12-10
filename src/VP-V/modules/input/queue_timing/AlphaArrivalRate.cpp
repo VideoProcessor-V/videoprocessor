@@ -11,18 +11,62 @@
 #include <algorithm>
 #include <cmath>
 
+namespace
+{
+	constexpr const char* kArrivalRateFallbackSite = "arrival-rate estimator (no capture rate hint)";
+}
+
+AlphaArrivalRateEstimator::~AlphaArrivalRateEstimator()
+{
+	GeneralRate::NoteFallback(m_rateFallback, true, kArrivalRateFallbackSite, 0.0);
+}
+
+AlphaArrivalRateEstimator::AlphaArrivalRateEstimator(const AlphaArrivalRateEstimator& other)
+	: m_started(other.m_started), m_t0(other.m_t0), m_last(other.m_last), m_index(other.m_index),
+	m_hintHz(other.m_hintHz), m_w(other.m_w), m_x(other.m_x), m_y(other.m_y), m_xx(other.m_xx), m_xy(other.m_xy)
+{
+}
+
+AlphaArrivalRateEstimator& AlphaArrivalRateEstimator::operator=(const AlphaArrivalRateEstimator& other)
+{
+	if (this != &other)
+	{
+		GeneralRate::NoteFallback(m_rateFallback, true, kArrivalRateFallbackSite, 0.0);
+		m_started = other.m_started;
+		m_t0 = other.m_t0;
+		m_last = other.m_last;
+		m_index = other.m_index;
+		m_hintHz = other.m_hintHz;
+		m_w = other.m_w;
+		m_x = other.m_x;
+		m_y = other.m_y;
+		m_xx = other.m_xx;
+		m_xy = other.m_xy;
+	}
+	return *this;
+}
+
 void AlphaArrivalRateEstimator::Reset()
 {
-	*this = AlphaArrivalRateEstimator();
+	GeneralRate::NoteFallback(m_rateFallback, true, kArrivalRateFallbackSite, 0.0);
+	m_started = false;
+	m_t0 = 0.0;
+	m_last = 0.0;
+	m_index = 0.0;
+	m_hintHz = 0.0;
+	m_w = 0.0;
+	m_x = 0.0;
+	m_y = 0.0;
+	m_xx = 0.0;
+	m_xy = 0.0;
 }
 
 void AlphaArrivalRateEstimator::Add(double arrivalSeconds, double rateHintHz)
 {
 	if (!(arrivalSeconds > 0.0) || !std::isfinite(arrivalSeconds))
 		return;
-	static GeneralRate::FallbackNotice fallback;
 	const bool hinted = GeneralRate::NoteFallback(
-		fallback,
+		m_rateFallback,
 		CaptureRateBounds::Accepts(rateHintHz),
 		"arrival-rate estimator (no capture rate hint)",
 		60.0); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback

@@ -235,8 +235,101 @@ namespace Vpv
 				{
 					std::lock_guard<std::mutex> lock(h->m);
 					h->lastGeneration = generation;
+					if (!s.rgb && s.tex[0] != nullptr)
+					{
+						h->lastLumaLayoutValid = true;
+						h->lastLumaW = s.tex[0]->params.w;
+						h->lastLumaH = s.tex[0]->params.h;
+						h->lastLumaSourceBits = s.sourceBits;
+						h->lastLumaBits = s.repr.bits;
+						h->lastLumaSys = s.repr.sys;
+						h->lastLumaColor = s.color;
+						h->lastLumaCrop = s.crop;
+					}
 				}
 				return Offer(host, s);
+			}
+			// Records the active source-luma bit-depth/system layout known before the first Entrance (e.g. DejudderPolicyRunnerHost).
+			static void NoteHostLayout(const void* host, int width, int height, int colorDepth, int bitShift, bool bt2020)
+			{
+				if (!host || width <= 0 || height <= 0 || colorDepth <= 0)
+					return;
+				const std::shared_ptr<HostOffers> h = HostOf(host);
+				if (!h)
+					return;
+				std::lock_guard<std::mutex> lock(h->m);
+				if (h->lastLumaLayoutValid && h->lastLumaW == width && h->lastLumaH == height && h->lastLumaSourceBits == colorDepth)
+					return;
+				h->lastLumaLayoutValid = true;
+				h->lastLumaW = width;
+				h->lastLumaH = height;
+				h->lastLumaSourceBits = colorDepth;
+				h->lastLumaBits = {};
+				h->lastLumaBits.color_depth = colorDepth;
+				h->lastLumaBits.bit_shift = bitShift >= 0 ? bitShift : 0;
+				h->lastLumaBits.sample_depth = colorDepth + h->lastLumaBits.bit_shift;
+				h->lastLumaSys = bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
+				h->lastLumaColor = {};
+				h->lastLumaCrop = { 0.0f, 0.0f, 0.0f, 0.0f };
+			}
+			// Populates canonical repr.bits, sourceBits, repr.sys, componentMapping, and active crop on a matcher-uploaded plane set
+			// so ahead GPU AnalysisLane fills (BuildTapFromP13Luma / VpvGpu::CodeUnit) never see zeroed repr.bits = {0, 0, 0}.
+			static void PopulateMatcherDefaults(const void* host, SourcePlaneSet& s)
+			{
+				const int texW = s.tex[0] ? s.tex[0]->params.w : 0;
+				const int texH = s.tex[0] ? s.tex[0]->params.h : 0;
+				int texSampleDepth = 16;
+				bool texIsFloat = false;
+				if (s.tex[0] && s.tex[0]->params.format)
+				{
+					texIsFloat = s.tex[0]->params.format->type == PL_FMT_FLOAT;
+					if (s.tex[0]->params.format->component_depth[0] > 0)
+						texSampleDepth = s.tex[0]->params.format->component_depth[0];
+				}
+				bool matchedHost = false;
+				if (host)
+				{
+					if (const std::shared_ptr<HostOffers> h = Table().Find(host))
+					{
+						std::lock_guard<std::mutex> lock(h->m);
+						if (h->lastLumaLayoutValid && h->lastLumaW == texW && h->lastLumaH == texH && h->lastLumaSourceBits > 0)
+						{
+							s.sourceBits = h->lastLumaSourceBits;
+							s.repr.bits = h->lastLumaBits;
+							s.repr.sys = h->lastLumaSys != PL_COLOR_SYSTEM_UNKNOWN ? h->lastLumaSys : PL_COLOR_SYSTEM_BT_709;
+							s.color = h->lastLumaColor;
+							s.crop = h->lastLumaCrop;
+							matchedHost = true;
+						}
+					}
+				}
+				if (!matchedHost)
+				{
+					const int inferredBits = texSampleDepth <= 8 ? 8 : 10;
+					s.sourceBits = inferredBits;
+					s.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				}
+				if (texIsFloat)
+				{
+					s.repr.bits.color_depth = s.sourceBits > 0 ? s.sourceBits : 10;
+					s.repr.bits.sample_depth = s.repr.bits.color_depth;
+					s.repr.bits.bit_shift = 0;
+				}
+				else
+				{
+					const int sampleDepth = texSampleDepth >= 16 ? 16 : (texSampleDepth > 0 ? texSampleDepth : 16);
+					const int colorDepth = (s.sourceBits > 0 && s.sourceBits <= sampleDepth) ? s.sourceBits : (sampleDepth <= 8 ? 8 : 10);
+					s.sourceBits = colorDepth;
+					s.repr.bits.sample_depth = sampleDepth;
+					s.repr.bits.color_depth = colorDepth;
+					s.repr.bits.bit_shift = sampleDepth - colorDepth;
+				}
+				s.componentMapping[0] = { { 0, -1, -1, -1 } };
+				s.componentMapping[1] = s.tex[1] != nullptr
+					? std::array<int, 4>{ { 1, 2, -1, -1 } }
+					: std::array<int, 4>{ { -1, -1, -1, -1 } };
+				s.componentMapping[2] = { { -1, -1, -1, -1 } };
+				s.componentMapping[3] = { { -1, -1, -1, -1 } };
 			}
 			// The host's next render frame begins: every offer of the previous one (frames and stage pictures) is dropped (render thread).
 			// The slot-scoped sets are dropped with them (the previous frame's slot is over, whatever the seq of the frame that begins).
@@ -403,6 +496,12 @@ namespace Vpv
 				uint64_t stageOffered = 0, stageRefused = 0;
 				uint64_t slotKept = 0;
 				int64_t lastGeneration = 0;   // generation of the latest Entrance offer (CFA-3A slot match)
+				bool lastLumaLayoutValid = false;
+				int lastLumaW = 0, lastLumaH = 0, lastLumaSourceBits = 0;
+				pl_bit_encoding lastLumaBits{};
+				pl_color_system lastLumaSys = PL_COLOR_SYSTEM_UNKNOWN;
+				pl_color_space lastLumaColor{};
+				pl_rect2df lastLumaCrop{ 0.0f, 0.0f, 0.0f, 0.0f };
 			};
 			static Hub::HostSlots<HostOffers>& Table()
 			{

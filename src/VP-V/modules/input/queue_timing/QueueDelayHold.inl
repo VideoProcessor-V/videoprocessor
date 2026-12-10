@@ -104,10 +104,15 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 	{
 		const size_t clampedConfigured = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
 			m_frameQueueDesiredDepth, context.queueCapacity);
-		const size_t activeTarget = next.active
-			? AlphaQueuePolicy::ClampDesiredDepthToCapacity(
-				next.targetFrames, context.queueCapacity)
-			: LockedFilmQueueTarget(clampedConfigured);
+		QueueTimingPolicy::TargetContext targetCtx;
+		targetCtx.useFrameQueue = m_useFrameQueue;
+		targetCtx.configuredDepth = m_frameQueueDesiredDepth;
+		targetCtx.capacity = context.queueCapacity;
+		targetCtx.cadenceScaledDepth = LockedFilmQueueTarget(clampedConfigured);
+		targetCtx.hold = next;
+		targetCtx.renderAheadCreditFrames = context.renderAheadCreditFrames;
+		targetCtx.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+		const size_t activeTarget = QueuePolicy().QueueTarget(targetCtx);
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);
 		if (budgetNote.empty())

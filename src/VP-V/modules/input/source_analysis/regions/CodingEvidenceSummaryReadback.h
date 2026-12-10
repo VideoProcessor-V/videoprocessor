@@ -91,8 +91,10 @@ namespace CodingEvidence
 		pl_tex currentBlock_ = nullptr, currentPeriod_ = nullptr;   // the resolvers' answer during one Submit
 		std::vector<Pending> pending_;                               // ascending seq (submit order)
 		uint64_t newestSubmitted_ = 0;
+		uint64_t lastEpoch_ = 0;
 		uint64_t generation_ = 0;
 		bool haveGeneration_ = false;
+		bool haveEpoch_ = false;
 		bool anySubmitted_ = false;
 		SummaryReadbackCounters counters_;
 	};

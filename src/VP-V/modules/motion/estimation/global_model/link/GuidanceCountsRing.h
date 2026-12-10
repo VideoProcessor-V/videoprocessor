@@ -26,6 +26,7 @@ namespace CameraLink
 
 		bool Request(uint64_t pairSeq, pl_tex counts) override;
 		size_t Poll(std::vector<Done>& out) override;
+		void Clear() override;
 		uint64_t Dropped() const { return m_dropped; }
 		// Readbacks that reported an error (not "still drawing"). Each one is also delivered by Poll as a Done with
 		// failed = true and no counts, so the scheduler judges the pair and shows the failure (StatusLines).
@@ -34,7 +35,7 @@ namespace CameraLink
 	private:
 		struct Entry;
 		void Fail(Done& d, Entry* e, unsigned long hr);
-		struct Entry { pl_buf buf = nullptr; bool busy = false; bool native = false; uint64_t seq = 0; };
+		struct Entry { pl_buf buf = nullptr; bool busy = false; bool draining = false; bool native = false; uint64_t seq = 0; };
 		pl_gpu m_gpu;
 		pl_log m_log;
 		std::unique_ptr<NativeCopyReadback> m_native;   // D3D11: no buffer transfers there (NativeCopyReadback.h)

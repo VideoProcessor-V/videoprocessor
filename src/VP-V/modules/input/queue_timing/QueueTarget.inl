@@ -35,6 +35,7 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 		? impl->renderAheadPresenter.creditFrames.load(std::memory_order_acquire)
 		: 0;
 	context.lookaheadFloor = m_queueTargetFloor.load(std::memory_order_relaxed);
+	const size_t activeTarget = QueuePolicy().QueueTarget(context);
 	// Publish analysis floor, capacity, and active target to RenderAhead::Presenter.
 	if (impl)
 	{
@@ -43,20 +44,10 @@ size_t VpvHostAccess::RendererState::QueueTargetVp() const
 			std::memory_order_release);
 		impl->renderAheadPresenter.queueCapacity.store(
 			m_frameQueueMaxSize, std::memory_order_release);
-		size_t activeTarget = clampedConfigured;
-		if (context.hold.active)
-		{
-			activeTarget = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
-				context.hold.targetFrames, context.capacity);
-		}
-		else if (context.cadenceScaledDepth > 0)
-		{
-			activeTarget = context.cadenceScaledDepth;
-		}
 		impl->renderAheadPresenter.activeQueueTarget.store(
 			activeTarget, std::memory_order_release);
 	}
-	return QueuePolicy().QueueTarget(context);
+	return activeTarget;
 }
 
 // Hunt 2 (cadence_class_fixes, 06-interp M3: pulldown D2 wired). While a pulldown lock

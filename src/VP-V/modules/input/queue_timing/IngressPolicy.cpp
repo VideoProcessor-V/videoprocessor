@@ -5,6 +5,7 @@
 #include "IngressPolicy.h"
 #include "IngressPulldownStep.h"
 #include "IngressState.h"
+#include <VP-V/core/lib/GeneralRateLog.h>
 
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/core/RunningPathwayLatch.h>
@@ -215,6 +216,8 @@ namespace Vpv
 			queueTimingFixes.store(f.queueTimingFixes, std::memory_order_relaxed);
 			motionHistoryFixes.store(f.motionHistoryFixes, std::memory_order_relaxed);
 			const bool prevOriginal = m_originalPathway.exchange(f.originalPathway, std::memory_order_acq_rel);
+			if (f.originalPathway || !f.pulldownDetection)
+				GeneralRate::NoteFallback(m_pulldownRateFallback, true, "pulldown contradiction window", 0.0);
 			if (f.originalPathway)
 			{
 				ClearPulldownWhenOff();
@@ -230,8 +233,14 @@ namespace Vpv
 			return prevOriginal != f.originalPathway;
 		}
 
+		IngressState::~IngressState()
+		{
+			GeneralRate::NoteFallback(m_pulldownRateFallback, true, "pulldown contradiction window", 0.0);
+		}
+
 		void IngressState::ResetPulldown()
 		{
+			GeneralRate::NoteFallback(m_pulldownRateFallback, true, "pulldown contradiction window", 0.0);
 			m_pulldown.Reset();
 			m_pulldownClock.Reset();
 			m_pulldownSignature = 0;

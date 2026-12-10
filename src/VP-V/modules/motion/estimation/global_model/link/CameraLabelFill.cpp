@@ -195,16 +195,61 @@ namespace CameraLink
 		// P7 is resolved before P8 within the same seal (topological order), so its slot already says Sealed (a lane result the
 		// seal accepted): Read().kind == Ring. The record itself comes from that slot (CRD4: pose, thresholds and the block arrays).
 		Rebind();
-		VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
-		const bool p7Sealed = p7 && p7->Read(seq).kind == VpSkeleton::ReadInfo::Ring;
 		CameraModel::CameraMotion rec;
 		FieldCopy& field = m_field;   // reused decode target (render thread)
 		bool haveRec = false, haveField = false;
-		// The fit field product must be sealed too and carry P7's stamp (it is resolved before P8, like P7): else P8 stays absent (declined, counted).
-		if (p7Sealed)
+		// When ahead fit is active, TryParked publishes on-time P7 and kCameraFitField into SkeletonModule's SlotTable
+		// (m_p7OnTime / m_fieldOnTime) rather than the lag bridge (m_lease). Check the on-time table first, then fall back to bridge.
+		if (m_p7OnTime && m_fieldOnTime)
 		{
-			haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // a record without blocks (older slot, oversize section) declines, counted
-			haveField = haveRec && ReadFitField(m_lease, seq, field);               // content from the product slot, stamp-gated; a miss is counted by cause
+			const VpSkeleton::LaneLease pl = m_p7OnTime();
+			const VpSkeleton::LaneLease fl = m_fieldOnTime();
+			VpSkeleton::SlotSet* p7On = pl.table ? pl.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
+			if (p7On && p7On->Read(seq).kind == VpSkeleton::ReadInfo::Ring && pl.bytes && fl.table && fl.bytes && fl.generation == pl.generation)
+			{
+				P7SlotRead r;
+				if (ReadP7Slot(pl, seq, r, /*withBlocks=*/true, /*withHash=*/false) && r.rec.blocks)
+				{
+					rec = std::move(r.rec);
+					haveRec = true;
+					const FieldGate gate = FitFieldGate(pl, seq);
+					if (gate != FieldGate::Ok)
+					{
+						(gate == FieldGate::Missing ? m_counters.fieldMissing : m_counters.fieldStampMismatch).fetch_add(1, std::memory_order_relaxed);
+					}
+					else
+					{
+						VpSkeleton::SlotSet* pfOn = fl.table->Find(VpSkeleton::kCameraFitField);
+						const VpSkeleton::ReadInfo a = pfOn ? pfOn->Read(seq, true) : VpSkeleton::ReadInfo();
+						const uint8_t* bytes = (a.kind == VpSkeleton::ReadInfo::Ring && a.index >= 0)
+							? fl.bytes->Ring(static_cast<size_t>(a.index)) : nullptr;
+						if (bytes && DecodeFitFieldPod(bytes, fl.bytes->Bytes(), field))
+						{
+							CameraModel::CameraTestSeams::OnReadFitFieldBeforeReread(seq);
+							const VpSkeleton::ReadInfo b = pfOn->Read(seq, true);
+							if (b.kind == VpSkeleton::ReadInfo::Ring && b.index == a.index && FitFieldMatchesP7(pl, seq))
+								haveField = true;
+							else
+								m_counters.fieldUnreadable.fetch_add(1, std::memory_order_relaxed);
+						}
+						else
+						{
+							m_counters.fieldUnreadable.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
+		}
+		if (!haveRec)
+		{
+			VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
+			const bool p7Sealed = p7 && p7->Read(seq).kind == VpSkeleton::ReadInfo::Ring;
+			// The fit field product must be sealed too and carry P7's stamp (it is resolved before P8, like P7): else P8 stays absent (declined, counted).
+			if (p7Sealed)
+			{
+				haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // a record without blocks (older slot, oversize section) declines, counted
+				haveField = haveRec && ReadFitField(m_lease, seq, field);               // content from the product slot, stamp-gated; a miss is counted by cause
+			}
 		}
 		if (!haveRec || !haveField)
 		{

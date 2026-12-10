@@ -5,6 +5,7 @@
 #include <video_frame_formatter/IVideoFrameFormatter.h>
 #include <VP-V/modules/input/signal/DolbyVisionMetadataExtension.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
+#include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VideoFrameEncoding.h>
 #include <Windows.h>
@@ -229,6 +230,7 @@ private:
 	bool m_workerLeftAligned = false;
 	uint32_t m_workerFirstRow[MAX_WORKERS] = {};
 	uint32_t m_workerRowCount[MAX_WORKERS] = {};
+	GeneralRate::FallbackNotice m_rateFallback;
 };
 
 // Renderer-side host session for VpvDolbyVisionTunnelFormatter (OQ1(a) move).
@@ -248,6 +250,7 @@ public:
 	{
 		VpvDolbyVisionTunnelFormatter::FrameResult result = VpvDolbyVisionTunnelFormatter::FrameResult::REJECTED;
 		bool highAligned = false;
+		bool acceptR10Containers = false;
 		LONG byteCount = 0;
 		VideoFrameFormatterOutputContract contract;
 		VpvDolbyVisionMetadata dolby;
@@ -262,6 +265,7 @@ public:
 	};
 
 	void ApplySettings(bool dvTunnelFixes, std::mutex& formatterMutex);
+	bool FixesWanted() const;
 	void ApplyFidelity(bool anySwitchOn);
 	bool FidelityWanted() const;   // R2-FIX-DVFID L2
 	void ApplyResyncRelatch(bool active);
@@ -272,7 +276,8 @@ public:
 	FormatOutcome FormatFrame(std::mutex& formatterMutex, VideoStateComPtr& state, const VideoFrame& frame,
 		std::vector<BYTE>& pixels, bool* outHasFidelity = nullptr, uint64_t queueGeneration = 0);
 	bool UnpackPicture(std::mutex& formatterMutex, const void* rawData, VideoFrameEncoding rawEncoding,
-		size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels);
+		size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels,
+		bool acceptR10Override = false);
 
 private:
 	struct State;

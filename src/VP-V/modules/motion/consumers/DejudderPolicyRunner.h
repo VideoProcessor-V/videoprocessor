@@ -232,13 +232,16 @@ namespace VpMotion
 		}
 		// Vector engine on demand: a forward estimate for an analysis consumer although the de-judder's own
 		// policy says the extras do not run. dejudderReason / dejudderExtrasAllowed stay as decided above.
-		const bool analysisEstimate = vectorDemand.estimate && vectorDemand.mode == VectorDemand::Mode::Forward &&
-			in.planeFormatsUsable && in.haveNext && in.nextMatches &&
+		// Separate pair-availability (haveNext && nextMatches) from standing eligibility so a 1-frame queue dip
+		// at matched rate or UnknownRates never enters ReleaseBranch to tear down ReleaseDejudder() mid-playback.
+		const bool analysisEstimateEligible = vectorDemand.estimate && vectorDemand.mode == VectorDemand::Mode::Forward &&
+			in.planeFormatsUsable &&
 			(reason == DejudderPolicy::Reason::Off || reason == DejudderPolicy::Reason::VideoRateMaskOnly ||
-			reason == DejudderPolicy::Reason::IneligibleCadence ||
+			reason == DejudderPolicy::Reason::IneligibleCadence || reason == DejudderPolicy::Reason::UnknownRates ||
 			(reason == DejudderPolicy::Reason::LowLatency && vectorDemand.lowLatencyAllowed) ||
 			reason == DejudderPolicy::Reason::SmoothMotion ||
 			(reason == DejudderPolicy::Reason::NativeRgb && dejudderRgbLuma));
+		const bool analysisEstimate = analysisEstimateEligible && in.haveNext && in.nextMatches;
 		if (analysisEstimateOut)
 			*analysisEstimateOut = analysisEstimate;   // (tests: the recorded rows' column)
 		host.PublishDejudderStatus(reason != dejudderReason);
@@ -277,7 +280,7 @@ namespace VpMotion
 				dejudderReasonChangesNotLogged = 0;
 			}
 		}
-		if (!analysisEstimate && (reason == DejudderPolicy::Reason::Off || reason == DejudderPolicy::Reason::LowLatency ||
+		if (!analysisEstimateEligible && (reason == DejudderPolicy::Reason::Off || reason == DejudderPolicy::Reason::LowLatency ||
 			reason == DejudderPolicy::Reason::Interlaced || reason == DejudderPolicy::Reason::VideoRateMaskOnly ||
 			reason == DejudderPolicy::Reason::IneligibleCadence || reason == DejudderPolicy::Reason::NativeRgb ||
 			reason == DejudderPolicy::Reason::SmoothMotion ||

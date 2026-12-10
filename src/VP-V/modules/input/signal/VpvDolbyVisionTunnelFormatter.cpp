@@ -765,6 +765,7 @@ VpvDolbyVisionTunnelFormatter::VpvDolbyVisionTunnelFormatter()
 
 VpvDolbyVisionTunnelFormatter::~VpvDolbyVisionTunnelFormatter()
 {
+	GeneralRate::NoteFallback(m_rateFallback, true, "CRGB DV tunnel packet-loss limits", 24000.0 / 1001.0);
 	for (uint32_t i = 0; i < m_workerCount; ++i)
 	{
 		WaitForThreadpoolWorkCallbacks(m_conversionWork[i], TRUE);
@@ -855,8 +856,7 @@ void VpvDolbyVisionTunnelFormatter::OnVideoState(VideoStateComPtr& state)
 	// scramble the packet/raster order. Never lock DV on it (SDR only).
 	m_tunnelCapable = !state->displayMode->IsInterlaced();
 	const double rate = state->displayMode->RefreshRateHz();
-	static GeneralRate::FallbackNotice fallback;   // fixed-constant batch B7 2026-10-18: logged
-	m_frameRate = GeneralRate::NoteFallback(fallback, rate > 0, "CRGB DV tunnel packet-loss limits", 24000.0 / 1001.0) ?
+	m_frameRate = GeneralRate::NoteFallback(m_rateFallback, rate > 0, "CRGB DV tunnel packet-loss limits", 24000.0 / 1001.0) ?
 		rate : 24000.0 / 1001.0;
 	m_packetLossLimit = static_cast<uint32_t>((std::max)(1.0,
 		std::floor(m_frameRate * kPacketLossSeconds + 0.5)));
@@ -1871,6 +1871,11 @@ void VpvDvTunnelSession::ApplySettings(bool dvTunnelFixes, std::mutex& formatter
 	}
 }
 
+bool VpvDvTunnelSession::FixesWanted() const
+{
+	return m_state->fixesWanted.load(std::memory_order_acquire);
+}
+
 void VpvDvTunnelSession::ApplyFidelity(bool anySwitchOn)
 {
 	m_state->fidelityWanted.store(anySwitchOn, std::memory_order_release);
@@ -1926,6 +1931,7 @@ VpvDvTunnelSession::AnalyzeOutcome VpvDvTunnelSession::AnalyzeFrame(
 	if (out.result == VpvDolbyVisionTunnelFormatter::FrameResult::REJECTED)
 		throw std::runtime_error("frame conversion failed");
 	out.highAligned = dv.PlanesHighAligned();
+	out.acceptR10Containers = dv.AcceptR10Containers();
 	out.contract = dv.GetOutputContract();
 	out.dolby = dv.GetVpvDolbyVisionMetadata();
 	const bool wantFidelity = FidelityWanted();
@@ -1961,7 +1967,8 @@ VpvDvTunnelSession::FormatOutcome VpvDvTunnelSession::FormatFrame(
 
 bool VpvDvTunnelSession::UnpackPicture(
 	std::mutex& formatterMutex, const void* rawData, VideoFrameEncoding rawEncoding,
-	size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels)
+	size_t rawRowBytes, int width, int height, bool highAligned, std::vector<BYTE>& pixels,
+	bool acceptR10Override)
 {
 	if (!rawData || width <= 0 || height <= 0 || (width & 1) != 0)
 		return false;
@@ -1976,7 +1983,7 @@ bool VpvDvTunnelSession::UnpackPicture(
 	std::lock_guard<std::mutex> guard(formatterMutex);
 	if (!m_state->formatter)
 		return false;
-	const bool r10Container = m_state->formatter->AcceptR10Containers() &&
+	const bool r10Container = (m_state->formatter->AcceptR10Containers() || acceptR10Override) &&
 		(rawEncoding == VideoFrameEncoding::R10b || rawEncoding == VideoFrameEncoding::R10l);
 	if (!(DolbyVisionTunnelEncodingSupported(rawEncoding) || r10Container))
 		return false;

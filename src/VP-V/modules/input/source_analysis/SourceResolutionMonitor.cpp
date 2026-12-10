@@ -129,6 +129,7 @@ if (tile < int(tiles) && g.y < ts) {
 
 	Monitor::~Monitor()
 	{
+		GeneralRate::NoteFallback(cutJudgeRateFallback, true, "source-resolution cut judge", 0.0);
 		sceneDemand.Clear(this);   // the U7 raise never outlives the monitor
 		{
 			std::lock_guard<std::mutex> lock(outMutex);
@@ -388,7 +389,10 @@ if (tile < int(tiles) && g.y < ts) {
 			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
 				Vpv::Skeleton::kSceneDemandReasonSourceResolution);
 		else
+		{
+			GeneralRate::NoteFallback(cutJudgeRateFallback, true, "source-resolution cut judge", 0.0);
 			sceneDemand.Clear(this);
+		}
 	}
 
 	bool Monitor::ReadSharedScene(uint64_t seq, SharedSceneInput& out, const char** why) const
@@ -590,8 +594,7 @@ if (tile < int(tiles) && g.y < ts) {
 				else if (SourceResolution::PatternChange(aheadLastPattern, none, pattern, none, blackLevelSeen, noise, decorrelation, share, &jump))
 				{
 					// Consecutive frames ahead: the motion level per frame interval (the frame rate measured).
-					static GeneralRate::FallbackNotice fallback;   // fixed-constant batch B7 2026-10-18: logged
-					const bool measured = GeneralRate::NoteFallback(fallback, secondsPerFrame > 0.0, "source-resolution cut judge", 24.0); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
+					const bool measured = GeneralRate::NoteFallback(cutJudgeRateFallback, secondsPerFrame > 0.0, "source-resolution cut judge", 24.0); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
 					cut = aheadCutJudge.Judge(decorrelation, jump, measured ? secondsPerFrame : 1.0 / 24.0, ts); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
 					aheadLastPattern = pattern;
 				}
@@ -878,6 +881,7 @@ if (tile < int(tiles) && g.y < ts) {
 	{
 		// SR-10: the caller's text is copied (it may be a stack buffer); only owned text crosses to the worker.
 		const std::string text = cause ? cause : "discontinuity";
+		GeneralRate::NoteFallback(cutJudgeRateFallback, true, "source-resolution cut judge", 0.0);
 		{
 			std::lock_guard<std::mutex> aheadLock(aheadMutex);
 			ClearAheadEventLocked();

@@ -86,6 +86,7 @@ namespace CameraLink
 	void CameraGuidanceAdapter::OnDiscontinuity()
 	{
 		m_sched.ResetForDiscontinuity();   // bumps the epoch first: a lane pass mid-compute cannot store afterwards
+		m_hook.ResetForDiscontinuity();    // retires in-flight pre-discontinuity counts readbacks without emitting into new era
 		m_job.Reset();
 		++m_discontinuities;
 	}

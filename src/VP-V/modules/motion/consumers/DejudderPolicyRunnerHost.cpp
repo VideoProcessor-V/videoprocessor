@@ -359,6 +359,13 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	dejudderLayout.lossless422 = lossless422;
 	dejudderLayout.fullRange = contract.sampleRange == VideoFrameSampleRange::FULL;
 	dejudderLayout.contract = contract;
+	Vpv::Capture::SourcePlanes::NoteHostLayout(
+		this,
+		width,
+		height,
+		contract.colorDepth > 0 ? contract.colorDepth : (dejudderLayout.dvTunnelRaw ? 12 : 10),
+		contract.bitShift,
+		dejudderLayout.bt2020 || dejudderLayout.dvTunnelRaw);
 	// Owner 2026-10-13 (estimate ahead): this pair (A, B) was estimated in
 	// the last frame's extras, with B the same frame: the field, the trust,
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
@@ -409,7 +416,17 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];
 	int laneAheadSlot = -1;
 	const uint64_t estimateEpoch = motionValidity.Epoch();
-	if (vectorEngine.ConsumeLaneAheadAtRender(sourceSequence, nextSourceSequence, estimateEpoch, &laneAheadSlot))
+	// P0-2: the P3 post-present slot estimates from luma-only P13 views (a.chroma = b.chroma = nullptr),
+	// leaving chroma warp formats unset on MotionWarp. Only skip render-time RunDejudderEstimate when
+	// extras do not run or Stage 6d rendered-warp caching is actually eligible for this frame.
+	const bool nlsInChain = (vpNlsHook != nullptr) ||
+		nlsDecision.mode == NlsMappingMode::ACTIVE ||
+		nlsDecision.mode == NlsMappingMode::SAFE_FIT;
+	const bool renderedWarpEligible = !dejudderPolicy.dejudderExtrasAllowed ||
+		(vpvSettings.dejudderWarpRendered && !dejudderPolicy.interpolating && (!nlsInChain || KnownNlsMapping().valid));
+	const bool consumedLaneAhead = vectorEngine.ConsumeLaneAheadAtRender(
+		sourceSequence, nextSourceSequence, estimateEpoch, &laneAheadSlot);
+	if (consumedLaneAhead && renderedWarpEligible)
 	{
 		if (analysisEstimate)
 			++vectorEngine.WorkCounters().analysisEstimates;
@@ -419,6 +436,14 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;
 		vectorEstimate.dejudderEstimatedPeriods = 1;   // adjacent pairs only
 		return;
+	}
+	// P1 Seam 2,3: preserve live pair (N-1, N) in MotionWarp's snapshot slot before RunDejudderEstimate(N, N+1)
+	// overwrites fields_[0] with to = N+1, so Frame-N Acquire(kP3AnalysisField, N) still resolves (N-1, N).
+	if (dejudder && dejudderLiveFieldFrom != 0 && dejudderLiveFieldFrom < sourceSequence &&
+		vectorEstimate.dejudderEstimatedNextSequence == sourceSequence && vectorDemand.served != 0)
+	{
+		if (dejudder->SnapshotForWarp())
+			vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);
 	}
 	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence))
 	{

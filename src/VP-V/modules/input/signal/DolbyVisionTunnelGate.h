@@ -48,13 +48,16 @@ struct DolbyVisionTunnelGateInput
 	// delivers the bytes unconverted (VideoState::rgbTunnelBytesPreserved); r210 is judged by its
 	// CRC alone, as before.
 	bool bytesPreserved = true;
+	// DIV-DV-08 (dv_tunnel_fixes): when true, DeckLink R10b / R10l 10-bit RGB containers may also enter the tunnel gate.
+	bool acceptR10Containers = false;
 };
 
-// The containers the gate takes: r210 and Bill's byte-preserving RGB8 layouts (merge with
-// v1.4.02-beta, W4 #4; the same set as DolbyVisionTunnelEncodingSupported in DolbyVisionTunnelInput.h).
+// The containers the gate takes: r210, Bill's byte-preserving RGB8 layouts (merge with
+// v1.4.02-beta, W4 #4), and DeckLink R10b / R10l when acceptR10Containers (dv_tunnel_fixes) is enabled.
 inline bool DolbyVisionTunnelGateContainer(const DolbyVisionTunnelGateInput& in)
 {
 	return in.encoding == VideoFrameEncoding::R210 ||
+		(in.acceptR10Containers && (in.encoding == VideoFrameEncoding::R10b || in.encoding == VideoFrameEncoding::R10l)) ||
 		((in.encoding == VideoFrameEncoding::ARGB_8BIT || in.encoding == VideoFrameEncoding::BGRA_8BIT) &&
 			in.bytesPreserved);
 }

@@ -25,6 +25,7 @@ namespace Vpv
 			bool rgbWanted = false, rgbFailed = false;
 			bool captureWanted = false, captureFailed = false;
 			bool dvWanted = false, dvFailed = false;
+			bool dvFixesEnabled = true;
 		};
 
 		inline RouteFacts FactsOf(const VideoState& state, VideoConversionOverride conversionOverride, bool nativeRgbUpload,
@@ -45,7 +46,10 @@ namespace Vpv
 			facts.captureSupports = GpuCaptureUnpack::Supports(state.videoFrameEncoding);
 			facts.dvWanted = flags.dvWanted;
 			facts.dvFailed = flags.dvFailed;
-			facts.dvSupports = GpuDolbyVisionTunnelUnpack::Supports(state.videoFrameEncoding);
+			const bool isR10Container = state.videoFrameEncoding == VideoFrameEncoding::R10b ||
+				state.videoFrameEncoding == VideoFrameEncoding::R10l;
+			facts.dvSupports = GpuDolbyVisionTunnelUnpack::Supports(state.videoFrameEncoding) &&
+				(!isR10Container || flags.dvFixesEnabled);
 			return facts;
 		}
 	}

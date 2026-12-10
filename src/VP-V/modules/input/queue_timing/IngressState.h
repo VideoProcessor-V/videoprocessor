@@ -16,6 +16,7 @@
 #include <VP-V/modules/input/queue_timing/CallbackGate.h>
 #include <VP-V/modules/input/queue_timing/PulldownDetector.h>
 
+#include <VP-V/core/lib/GeneralRate.h>
 #include <atomic>
 #include <cstdint>
 
@@ -139,7 +140,9 @@ namespace Vpv
 	// M2 P10-8 (fix C F2): the capture / file callbacks run inside a Use of this gate; the renderer closes and drains
 	// it before it resets its Impl (Retire, FinalizeRetirementForShutdown, Build, the destructor).
 	CallbackGate m_ingressGate;
+	GeneralRate::FallbackNotice m_pulldownRateFallback;
 
+	~IngressState();
 	void ResetPulldown();
 	void RequestPulldownResetAfterFault();
 	bool ClearPulldownWhenOff();

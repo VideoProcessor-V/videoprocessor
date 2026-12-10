@@ -99,6 +99,10 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	ReleaseFallback("Dolby Vision GPU unpack");
 	pl_tex_destroy(d3d11->gpu, &rgbIngestLuma);
 	earlyUpload->LogClosedAndClose(earlyUsed, earlyFallback, earlyLate, earlyWaited);
+	earlyUpload->ResetEmergencyLatch();
+	earlyOpenFailed = false;
+	earlyGuardChecked = false;
+	earlyGuardBlocked.store(false, std::memory_order_release);
 }
 
 // Item h (P10-3): the conversion thread's capture routes.
@@ -129,6 +133,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 	flags.captureFailed = captureGpuFailed.load(std::memory_order_acquire);
 	flags.dvWanted = dvGpuWanted.load(std::memory_order_acquire);
 	flags.dvFailed = dvGpuFailed.load(std::memory_order_acquire);
+	flags.dvFixesEnabled = dvUnpack.Tunnel().FixesWanted();
 	const bool nativeRgb = IsNativeRgbUpload(
 		state->videoFrameEncoding, conversionOverride, state->dolbyVisionTunnel);
 	const Vpv::Capture::ConvertRoute route = Vpv::Capture::ChooseRoute(
@@ -141,6 +146,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 		 state->videoFrameEncoding == VideoFrameEncoding::R12L))
 	{
 		converted = host->AcquireConversionPayload();
+		converted->extension.reset();
 		converted->pixels.clear();
 		converted->contract = {};
 		converted->dolby = {};
@@ -162,6 +168,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 		{
 			auto raw = usePool ? host->AcquireConversionPayload()
 				: std::make_shared<ConvertedPayload>();
+			raw->extension.reset();
 			capture = std::make_shared<Vpv::Capture::PayloadExtension>();
 			frame.SourceBufferAddRef();
 			const int held = ++*rawBuffersHeld;
@@ -243,6 +250,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 			if (vpDvCpu)
 			{
 				converted = host->AcquireConversionPayload();
+				converted->extension.reset();
 				bool hasFidelity = false;
 				const VpvDvTunnelSession::FormatOutcome out =
 					dvUnpack.Tunnel().FormatFrame(
@@ -274,6 +282,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 					raw->pixels.clear();
 					capture->dvTunnelRaw = true;
 					capture->dvTunnelHighAligned = out.highAligned;
+					capture->dvAcceptR10Containers = out.acceptR10Containers;
 					capture->hasDvMetadata = true;
 					capture->dvMetadata = out.dolby;
 					capture->hasDvFidelity = hasFidelity;
@@ -304,9 +313,11 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 								w,
 								h,
 								capture->dvTunnelHighAligned,
-								raw->pixels))
+								raw->pixels,
+								capture->dvAcceptR10Containers))
 							{
 								raw->pixels.clear();
+								DebugLog::Log("Dolby Vision RGB tunnel: analysis plane unpack returned false (%dx%d)", w, h);
 							}
 						}
 					}
@@ -317,6 +328,7 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				{
 					// No lock / no valid DM: zero planes (render presents black or SDR RGB).
 					converted = host->AcquireConversionPayload();
+					converted->extension.reset();
 					converted->pixels.assign(static_cast<size_t>(out.byteCount), 0);
 					auto cap = std::make_shared<Vpv::Capture::PayloadExtension>();
 					cap->captureEncoding = state->videoFrameEncoding;
@@ -404,6 +416,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				static_cast<unsigned long long>(self.earlyLate),
 				static_cast<unsigned long long>(self.earlyWaited));
 		}
+		self.earlyUpload->ResetEmergencyLatch();
 		self.earlyOpenFailed = false;
 		self.earlyGuardChecked = false;
 		self.earlyGuardBlocked.store(false, std::memory_order_release);
@@ -418,6 +431,16 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	}
 
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
+	if (self.earlyUpload->IsEmergencyLatched())
+	{
+		self.earlyGuardBlocked.store(true, std::memory_order_release);
+		self.earlyPoolFullShown = 0;
+		self.earlyPoolFullAtMs = 0;
+		self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+		self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
+		self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, self.earlyUpload->EmergencyLatchReason()));
+		return;
+	}
 	// IN-C3: Stats::noFreeSlot is cumulative since the early upload opened (EarlyUpload::Open resets it).
 	// The reason text carries the count: published at once on the first engage, then when the count changed and
 	// at least 10 s passed since the last publish (the heading is not re-logged on every frame).
@@ -433,9 +456,34 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	// IN-A-09: reader-detach timeouts of the open pool (the counter restarts with the pool, so a closed pool releases).
 	self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(
 		self.earlyUpload->IsOpen() ? self.earlyUpload->GetStats().readerDetachTimeouts : 0));
-	if (self.earlyUpload->IsOpen())
-		return;
 	const SteadyClock::time_point now = SteadyClock::now();
+	if (self.earlyUpload->IsOpen())
+	{
+		if (self.earlyEfficiency.load(std::memory_order_acquire) &&
+			(!self.earlyGuardChecked || now - self.earlyGuardCheckedAt >= std::chrono::seconds(1)))
+		{
+			self.earlyGuardChecked = true;
+			self.earlyGuardCheckedAt = now;
+			uint64_t liveUsage = 0;
+			uint64_t liveBudget = 0;
+			if (VpvImpl::QueryMotionEngineBudget(self, liveUsage, liveBudget) &&
+				EarlyUploadPolicy::ShouldTripEmergencyShutdown(liveUsage, liveBudget, self.earlyUpload->AllocatedBytes()))
+			{
+				const std::string why = "emergency VRAM valve latched off for session (" +
+					std::to_string(liveUsage >> 20) + " MB used of " + std::to_string(liveBudget >> 20) + " MB budget)";
+				self.earlyUpload->TripEmergencyShutdown(why);
+				self.earlyGuardBlocked.store(true, std::memory_order_release);
+				self.earlyPoolFullShown = 0;
+				self.earlyPoolFullAtMs = 0;
+				self.SyncFallback(FallbackCatalog::EarlyUploadPoolFull(0));
+				self.SyncFallback(FallbackCatalog::EarlyUploadReaderDetach(0));
+				DebugLog::Log("Early upload: %s; switching to the render upload for the rest of this session", why.c_str());
+				self.SyncFallback(FallbackCatalog::EarlyUpload(true, false, why));
+				return;
+			}
+		}
+		return;
+	}
 	if (self.earlyGuardChecked && now - self.earlyGuardCheckedAt < std::chrono::seconds(5))
 		return;
 	self.earlyGuardChecked = true;
@@ -444,7 +492,8 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	// Frames in flight (queue, de-judder next/ahead, filling, cadence repeat) + margin of 3;
 	// capped at 1 GB and a quarter of card memory; follows queue target.
 	const int slots = VpQueueRules::EarlyUploadSlots(
-		self.earlyUploadQueueTarget.load(std::memory_order_acquire));
+		self.earlyUploadQueueTarget.load(std::memory_order_acquire),
+		self.lowLatencyQueueActive.load(std::memory_order_acquire));
 	EarlyUploadPolicy::Input guard;
 	guard.mode = self.earlyWanted.load(std::memory_order_acquire)
 		? EarlyUploadPolicy::Mode::Early
@@ -459,8 +508,11 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 		guard.usageBytes = usage;
 		guard.budgetBytes = budget;
 	}
+	guard.poolBytesHeld = self.earlyUpload->AllocatedBytes();
 	guard.openFailed = self.earlyOpenFailed;
 	guard.guard = self.earlyEfficiency.load(std::memory_order_acquire);
+	guard.emergencyLatched = self.earlyUpload->IsEmergencyLatched();
+	guard.emergencyReason = self.earlyUpload->EmergencyLatchReason();
 	const EarlyUploadPolicy::Decision decision = EarlyUploadPolicy::Decide(guard);
 	if (decision.reason == EarlyUploadPolicy::Reason::FrameSizeUnknown)
 	{
@@ -745,7 +797,8 @@ bool VpvHostAccess::ImplState::UnpackDolbyVisionOnCpu(
 		width,
 		height,
 		raw->dvTunnelHighAligned,
-		pixels);
+		pixels,
+		raw->dvAcceptR10Containers);
 }
 
 bool VpvHostAccess::ImplFn::UnpackDolbyVisionPayload(

@@ -142,6 +142,8 @@ namespace CameraLink
 		// v all -1 = no counts. failed: the readback reported an error (v stays -1): the pair is still judged, without counts.
 		struct Done { uint64_t pairSeq = 0; float v[4] = { -1, -1, -1, -1 }; bool failed = false; };
 		virtual size_t Poll(std::vector<Done>& out) = 0;
+		// Discontinuity / era reset: retire in-flight readbacks without emitting pre-discontinuity counts into the new era.
+		virtual void Clear() {}
 	};
 
 	class GuidanceScheduler
@@ -276,6 +278,12 @@ namespace CameraLink
 		void AfterEstimateEx(uint64_t pairSeq, const EstimateOutcome& outcome);
 		// Render thread, once per frame: finish the pairs whose counts arrived.
 		void Poll();
+		void ResetForDiscontinuity()
+		{
+			m_waiting.clear();
+			if (m_counts)
+				m_counts->Clear();
+		}
 		// The motion pass GPU ms of the Estimate of pair N (< 0 = not measured), for its bench row. Optional.
 		void NoteEstimateGpuMs(uint64_t pairSeq, double ms) { m_sched.NoteGpuMs(pairSeq, ms); }
 		uint64_t UsedPairs() const { return m_used; }

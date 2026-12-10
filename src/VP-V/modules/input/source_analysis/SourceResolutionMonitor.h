@@ -20,6 +20,7 @@
 #include <memory>
 
 #include <algorithm>
+#include <VP-V/core/lib/GeneralRate.h>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -1099,6 +1100,7 @@ namespace SourceResolutionMonitor
 		unsigned long long disengageCuts = 0;
 		unsigned long long disengageFrames = 0;
 		std::atomic<VpSkeleton::SkeletonMemo*> bandMemo;
+		GeneralRate::FallbackNotice cutJudgeRateFallback;
 	};
 
 	// The stats-line / status text.

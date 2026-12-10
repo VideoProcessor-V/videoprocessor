@@ -142,7 +142,10 @@ namespace Vpv
 					return;
 				Hosts().fetch_add(wanted ? 1 : -1, std::memory_order_relaxed);
 				if (!wanted)
+				{
 					Clear();
+					ReleaseGraveyard();
+				}
 			}
 			bool Wanted() const override { return wanted_.load(std::memory_order_acquire); }
 			// True when some ring (any renderer) is wanted (tests / diagnostics; the walk asks its own host's feed).

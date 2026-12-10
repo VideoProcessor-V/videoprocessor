@@ -124,9 +124,14 @@ namespace Vpv
 
 		void CaptureExtension::OnLifecycle(RE::LifecycleFacts& f)
 		{
-			if (f.kind != RE::Lifecycle::SettingsApplied && f.kind != RE::Lifecycle::GpuReleased)
+			if (f.kind != RE::Lifecycle::SettingsApplied && f.kind != RE::Lifecycle::GpuReleased &&
+				f.kind != RE::Lifecycle::Shutdown)
 				return;
 			const std::shared_ptr<HostEntry> entry = Find(f.host);
+			if (entry)
+				entry->sourceRing.ReleaseGraveyard();
+			if (f.kind == RE::Lifecycle::Shutdown)
+				return;
 			if (entry && entry->view)
 			{
 				if (f.kind == RE::Lifecycle::SettingsApplied)
@@ -444,6 +449,12 @@ namespace Vpv
 		{
 			// S-02 (audit 2026-11-27): Entrance runs on the render thread as a fan-out phase OUTSIDE m_queueMutex
 			// (unlike Begin which runs under m_queueMutex), guaranteeing EarlyUpload pool slot returns never run under the queue lock.
+			if (c.phase == RE::FramePhase::AfterRender)
+			{
+				if (const std::shared_ptr<HostEntry> entry = Find(c.host))
+					entry->sourceRing.ReleaseGraveyard();
+				return false;
+			}
 			if (c.phase != RE::FramePhase::Entrance)
 				return false;
 			const std::shared_ptr<HostEntry> entry = Find(c.host);

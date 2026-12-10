@@ -2324,10 +2324,11 @@ namespace VpMotion
 		s.tex[1] = static_cast<pl_tex>(chroma);
 		s.components[0] = 1;
 		s.components[1] = chroma != nullptr ? 2 : 0;
-		s.repr.levels = fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;   // the range only: the matcher's planes carry no system
+		s.repr.levels = fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
 		s.rgb = false;
 		s.fullRange = fullRange;
 		s.origin = "matcher upload";
+		Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(host_, s);
 		if (!Vpv::Capture::SourcePlanes::Offer(host_, s))
 			return false;
 		{
@@ -2834,8 +2835,14 @@ namespace VpMotion
 				"ahead field ring off (render-time estimate runs)");
 		}
 		LaneAhead::Input in = facts;
+		const int ringCap = s.ring->Capacity();
+		if (ringCap > 0)
+		{
+			in.requestedDepth = (std::min)(in.requestedDepth, ringCap);
+			in.queuedAfterNext = (std::min)(in.queuedAfterNext, ringCap);
+		}
 		in.held = s.ring->Held();
-		s.engine.SetFacts(facts, sourceFrame);
+		s.engine.SetFacts(in, sourceFrame);
 		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
 		// The analysis-lane raise (owner's demand-driven rule): only while the key resolves on, the matcher runs and the pathway is VP-V.
 		SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);

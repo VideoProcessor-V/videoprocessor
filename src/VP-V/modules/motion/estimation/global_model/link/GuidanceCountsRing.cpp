@@ -34,6 +34,27 @@ namespace CameraLink
 	{
 		if (!m_gpu || !counts)
 			return false;
+		// Drain any finished pre-discontinuity copies first so freed slots are reusable immediately.
+		for (Entry& e : m_entries)
+		{
+			if (!e.busy || !e.draining)
+				continue;
+			if (e.native)
+			{
+				const int idx = static_cast<int>(&e - m_entries.data());
+				const LedDrive::ReadState st = m_native ? m_native->Poll(idx) : LedDrive::ReadState::Failed;
+				if (st == LedDrive::ReadState::Pending)
+					continue;
+				if (st == LedDrive::ReadState::Ready && m_native)
+					m_native->Discard(idx);
+			}
+			else if (pl_buf_poll(m_gpu, e.buf, 0))
+			{
+				continue;
+			}
+			e.busy = false;
+			e.draining = false;
+		}
 		Entry* slot = nullptr;
 		for (Entry& e : m_entries)
 			if (!e.busy) { slot = &e; break; }
@@ -54,8 +75,10 @@ namespace CameraLink
 			const int idx = static_cast<int>(slot - m_entries.data());
 			if (!m_native->Start(idx, counts, nullptr))
 				return false;
+			(void)m_native->FlushPending();
 			slot->native = true;
 			slot->busy = true;
+			slot->draining = false;
 			slot->seq = pairSeq;
 			return true;
 		}
@@ -85,6 +108,7 @@ namespace CameraLink
 		if (!pl_tex_download(m_gpu, &d))
 			return false;
 		slot->busy = true;
+		slot->draining = false;
 		slot->seq = pairSeq;
 		return true;
 	}
@@ -95,6 +119,7 @@ namespace CameraLink
 			x = -1.0f;
 		d.failed = true;
 		e->busy = false;
+		e->draining = false;
 		++m_failed;
 		if (!m_failureLogged)
 		{
@@ -115,6 +140,25 @@ namespace CameraLink
 		std::sort(order.begin(), order.end(), [](const Entry* a, const Entry* b) { return a->seq < b->seq; });
 		for (Entry* e : order)
 		{
+			if (e->draining)
+			{
+				if (e->native)
+				{
+					const int idx = static_cast<int>(e - m_entries.data());
+					const LedDrive::ReadState state = m_native ? m_native->Poll(idx) : LedDrive::ReadState::Failed;
+					if (state == LedDrive::ReadState::Pending)
+						continue;
+					if (state == LedDrive::ReadState::Ready && m_native)
+						m_native->Discard(idx);
+				}
+				else if (pl_buf_poll(m_gpu, e->buf, 0))
+				{
+					continue;
+				}
+				e->busy = false;
+				e->draining = false;
+				continue;
+			}
 			Done d;
 			d.pairSeq = e->seq;
 			if (e->native)
@@ -146,8 +190,18 @@ namespace CameraLink
 			}
 			out.push_back(d);
 			e->busy = false;
+			e->draining = false;
 			++n;
 		}
 		return n;
+	}
+
+	void GuidanceCountsRing::Clear()
+	{
+		for (Entry& e : m_entries)
+		{
+			if (e.busy)
+				e.draining = true;
+		}
 	}
 }

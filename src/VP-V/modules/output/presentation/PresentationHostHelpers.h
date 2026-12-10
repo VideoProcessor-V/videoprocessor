@@ -118,6 +118,7 @@ namespace Vpv
 			RenderAhead::Presenter& renderAheadPresenter;
 			std::function<bool()> recreateSwapchain;
 			std::function<void()> ensureAutoLimitedFallback;
+			std::function<void(const char*, const std::string&)> engageFallback;
 		};
 
 		void CheckRenderAheadChainDepthLocked(ChainDepthHost& h);

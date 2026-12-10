@@ -92,6 +92,8 @@ namespace CodingEvidence
 				periodRing_->Reset();
 			anySubmitted_ = false;
 			newestSubmitted_ = 0;
+			haveEpoch_ = false;
+			lastEpoch_ = 0;
 		}
 		generation_ = gen;
 		haveGeneration_ = true;
@@ -105,7 +107,18 @@ namespace CodingEvidence
 		SummaryRegistry::Instance().SetActive(host, true);
 		if (out.blockTex == nullptr || out.periodTex == nullptr)
 			return;
-		if (blockRing_->HasPending(out.seq) || periodRing_->HasPending(out.seq))
+		if (haveEpoch_ && out.epoch != lastEpoch_)
+		{
+			counters_.droppedCleared += pending_.size();
+			pending_.clear();
+			blockRing_->Reset();
+			periodRing_->Reset();
+			anySubmitted_ = false;
+			newestSubmitted_ = 0;
+		}
+		lastEpoch_ = out.epoch;
+		haveEpoch_ = true;
+		if (blockRing_->HasPending(out.seq, out.epoch) || periodRing_->HasPending(out.seq, out.epoch))
 			return;   // the same frame published twice: its copy is already on the way
 		newestSubmitted_ = (anySubmitted_ && newestSubmitted_ > out.seq) ? newestSubmitted_ : out.seq;
 		anySubmitted_ = true;
@@ -123,13 +136,14 @@ namespace CodingEvidence
 		}
 		currentBlock_ = static_cast<pl_tex>(out.blockTex);
 		currentPeriod_ = static_cast<pl_tex>(out.periodTex);
-		const bool okBlock = blockRing_->Submit(VpSkeleton::kCodingEvidence, out.seq);
-		const bool okPeriod = periodRing_->Submit(VpSkeleton::kCodingEvidence, out.seq);
+		const bool okBlock = blockRing_->Submit(VpSkeleton::kCodingEvidence, out.seq, out.epoch);
+		const bool okPeriod = okBlock && periodRing_->Submit(VpSkeleton::kCodingEvidence, out.seq, out.epoch);
 		currentBlock_ = nullptr;
 		currentPeriod_ = nullptr;
 		if (!okBlock || !okPeriod)
 		{
-			// One grid may have been copied: its Ready slot is reclaimed by the stale eviction in Poll (older than the ring depth).
+			if (okBlock)
+				blockRing_->CancelPending(out.seq, out.epoch);
 			++counters_.missingNoStaging;
 			MarkMissing(host, p);
 			return;
@@ -172,30 +186,33 @@ namespace CodingEvidence
 		{
 			Pending& p = pending_[i];
 			const uint64_t seq = p.meta.seq;
-			if (blockRing_->WasFailed(seq) || periodRing_->WasFailed(seq))
+			const uint64_t ep = p.meta.epoch;
+			if (blockRing_->WasFailed(seq, ep) || periodRing_->WasFailed(seq, ep))
 			{
-				blockRing_->ConsumeFailed(seq);
-				periodRing_->ConsumeFailed(seq);
+				blockRing_->ConsumeFailed(seq, ep);
+				periodRing_->ConsumeFailed(seq, ep);
+				blockRing_->CancelPending(seq, ep);
+				periodRing_->CancelPending(seq, ep);
 				++counters_.missingFailed;
 				MarkMissing(host, p);
 				pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
 				continue;
 			}
 			const size_t floats = static_cast<size_t>(gridW_) * static_cast<size_t>(gridH_) * 4u;
-			if (!p.haveBlock && blockRing_->HasReady(seq))
+			if (!p.haveBlock && blockRing_->HasReady(seq, ep))
 				p.haveBlock = blockRing_->Take(seq, [&p, floats](const void* data, size_t bytes) {
 					if (bytes >= floats * sizeof(float))
 					{
 						p.block.assign(static_cast<const float*>(data), static_cast<const float*>(data) + floats);
 					}
-				}, keep) && p.block.size() == floats;
-			if (!p.havePeriod && periodRing_->HasReady(seq))
+				}, keep, ep) && p.block.size() == floats;
+			if (!p.havePeriod && periodRing_->HasReady(seq, ep))
 				p.havePeriod = periodRing_->Take(seq, [&p, floats](const void* data, size_t bytes) {
 					if (bytes >= floats * sizeof(float))
 					{
 						p.period.assign(static_cast<const float*>(data), static_cast<const float*>(data) + floats);
 					}
-				}, keep) && p.period.size() == floats;
+				}, keep, ep) && p.period.size() == floats;
 			if (p.haveBlock && p.havePeriod)
 			{
 				Finish(host, p);
@@ -219,8 +236,8 @@ namespace CodingEvidence
 				else
 					++i;
 			}
-			blockRing_->EvictReadyOlderThan(oldestKept);
-			periodRing_->EvictReadyOlderThan(oldestKept);
+			blockRing_->EvictReadyOlderThan(oldestKept, haveEpoch_ ? lastEpoch_ : 0u);
+			periodRing_->EvictReadyOlderThan(oldestKept, haveEpoch_ ? lastEpoch_ : 0u);
 		}
 	}
 
@@ -245,9 +262,12 @@ namespace CodingEvidence
 	{
 		blockRing_.reset();
 		periodRing_.reset();
-		// The D3D staging is not touched on a dead device: the devices are leaked on purpose (their destructors would call libplacebo).
-		blockDev_.release();
-		periodDev_.release();
+		if (blockDev_)
+			blockDev_->AbandonDevice();
+		if (periodDev_)
+			periodDev_->AbandonDevice();
+		blockDev_.reset();
+		periodDev_.reset();
 		pending_.clear();
 		gpu_ = nullptr;
 		gridW_ = gridH_ = 0;

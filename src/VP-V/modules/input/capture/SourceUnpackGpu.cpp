@@ -252,7 +252,9 @@ namespace SourceUnpack
 		if (gpu)
 		{
 			pl_tex_destroy(gpu, &raw);
-			ReleaseRangeTableCache(gpu);   // this wrapper owns the gpu context's lifetime
+			// Per-pl_gpu range-table cache is shared across sibling SourceUnpackGpu instances and UnpackToTarget();
+			// LvrHostTeardown calls ReleaseRangeTableCache(gpu) when the pl_gpu itself tears down.
+			rangeTable = nullptr;
 		}
 		pl_dispatch_destroy(&dispatch);
 	}

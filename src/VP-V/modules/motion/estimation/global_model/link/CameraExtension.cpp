@@ -618,6 +618,13 @@ namespace Vpv
 				st.labelFill.reset(new CameraLink::CameraLabelFill(p8Source, *st.core->Link(), *st.labelProducer));
 				st.labelFill->SetFieldSource(st.lane.Source(VpSkeleton::kCameraFitField));   // the field product's storage: P8's only field read
 				st.labelFill->SetP7Source(st.lane.Source(VpSkeleton::kP7CameraFit));         // P7's slot bytes: P8's only record read (no pool read)
+				if (st.demand)
+				{
+					Skeleton::IExternalDemand* onTimeDemand = st.demand;
+					st.labelFill->SetOnTimeSources(
+						[onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP7CameraFit); },
+						fieldOnTime);
+				}
 				st.lane.SetLabelFill(st.labelFill.get());
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
 				st.core->labelsProvider = [fill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {

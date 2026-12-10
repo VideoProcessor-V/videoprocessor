@@ -56,7 +56,12 @@ namespace VpRepeatReuse
 		static constexpr const char* kFallbackId = "repeat reuse";
 		Glue(EngageFn engage = nullptr, ReleaseFn release = nullptr) : m_engage(std::move(engage)), m_release(std::move(release)) {}
 
-		void SetOptions(const Options& o) { m_policy.SetOptions(o); }
+		void SetOptions(const Options& o)
+		{
+			m_policy.SetOptions(o);
+			if (!m_policy.Active())
+				SetFallback(std::string());
+		}
 		bool Active() const { return m_policy.Active(); }
 		void SetContext(const VpContext& c) { m_ctx = c; }
 		const RepeatFrameKey& Key() const { return m_key; }

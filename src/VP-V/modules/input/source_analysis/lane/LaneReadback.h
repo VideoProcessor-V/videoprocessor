@@ -74,21 +74,37 @@ public:
     }
 
     // Per-sequence device failure tracking (reclaimed in Poll/Take; never poisons unrelated sequences).
-    bool WasFailed(uint64_t seq) const
+    bool WasFailed(uint64_t seq, uint64_t epoch = 0) const
     {
         for (size_t i = 0; i < recentFailed_.size(); ++i)
-            if (recentFailed_[i].valid && recentFailed_[i].seq == seq)
+            if (recentFailed_[i].valid && recentFailed_[i].seq == seq && recentFailed_[i].epoch == epoch)
                 return true;
         return false;
     }
 
-    bool ConsumeFailed(uint64_t seq)
+    bool ConsumeFailed(uint64_t seq, uint64_t epoch = 0)
     {
         for (size_t i = 0; i < recentFailed_.size(); ++i)
-            if (recentFailed_[i].valid && recentFailed_[i].seq == seq) {
+            if (recentFailed_[i].valid && recentFailed_[i].seq == seq && recentFailed_[i].epoch == epoch) {
                 recentFailed_[i].valid = false;
                 return true;
             }
+        return false;
+    }
+
+    // Immediately cancels and reclaims an in-flight or ready slot for (seq, epoch) (e.g. paired submit rollback).
+    bool CancelPending(uint64_t seq, uint64_t epoch = 0)
+    {
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].state != State::Free && slots_[i].seq == seq && slots_[i].epoch == epoch) {
+                if (device_ != nullptr)
+                    device_->Discard(int(i));
+                slots_[i].state = State::Free;
+                slots_[i].seq = 0;
+                slots_[i].epoch = 0;
+                return true;
+            }
+        }
         return false;
     }
 
@@ -105,6 +121,7 @@ public:
         for (size_t i = 0; i < recentFailed_.size(); ++i) {
             recentFailed_[i].valid = false;
             recentFailed_[i].seq = 0;
+            recentFailed_[i].epoch = 0;
         }
         recentFailedNext_ = 0;
     }
@@ -166,7 +183,7 @@ public:
             slots_[i].state = State::Copying;
             slots_[i].seq = seq;
             slots_[i].epoch = epoch;
-            ClearFailedSeq(seq);
+            ClearFailedSeq(seq, epoch);
             ++counters_.submitted;
             return true;
         }
@@ -186,11 +203,13 @@ public:
                 slots_[i].state = State::Ready;
             } else if (device_->QueryFailed(int(i))) {
                 const uint64_t failedSeq = slots_[i].seq;
+                const uint64_t failedEpoch = slots_[i].epoch;
                 device_->Discard(int(i));
                 slots_[i].state = State::Free;
                 slots_[i].seq = 0;
+                slots_[i].epoch = 0;
                 ++counters_.pollFailed;
-                RecordFailedSeq(failedSeq);
+                RecordFailedSeq(failedSeq, failedEpoch);
             }
         }
     }
@@ -210,11 +229,13 @@ public:
             if (p == nullptr) {
                 if (device_->QueryFailed(int(i))) {
                     const uint64_t failedSeq = slots_[i].seq;
+                    const uint64_t failedEpoch = slots_[i].epoch;
                     device_->Discard(int(i));
                     slots_[i].state = State::Free;
                     slots_[i].seq = 0;
+                    slots_[i].epoch = 0;
                     ++counters_.pollFailed;
-                    RecordFailedSeq(failedSeq);
+                    RecordFailedSeq(failedSeq, failedEpoch);
                     return false;
                 }
                 ++counters_.mapBusy;
@@ -247,23 +268,25 @@ private:
     };
     struct FailedEntry {
         uint64_t seq = 0;
+        uint64_t epoch = 0;
         bool valid = false;
     };
 
-    void RecordFailedSeq(uint64_t seq)
+    void RecordFailedSeq(uint64_t seq, uint64_t epoch = 0)
     {
         for (size_t i = 0; i < recentFailed_.size(); ++i)
-            if (recentFailed_[i].valid && recentFailed_[i].seq == seq)
+            if (recentFailed_[i].valid && recentFailed_[i].seq == seq && recentFailed_[i].epoch == epoch)
                 return;
         recentFailed_[recentFailedNext_].seq = seq;
+        recentFailed_[recentFailedNext_].epoch = epoch;
         recentFailed_[recentFailedNext_].valid = true;
         recentFailedNext_ = (recentFailedNext_ + 1) % recentFailed_.size();
     }
 
-    void ClearFailedSeq(uint64_t seq)
+    void ClearFailedSeq(uint64_t seq, uint64_t epoch = 0)
     {
         for (size_t i = 0; i < recentFailed_.size(); ++i)
-            if (recentFailed_[i].valid && recentFailed_[i].seq == seq)
+            if (recentFailed_[i].valid && recentFailed_[i].seq == seq && recentFailed_[i].epoch == epoch)
                 recentFailed_[i].valid = false;
     }
 

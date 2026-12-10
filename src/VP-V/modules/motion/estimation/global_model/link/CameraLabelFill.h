@@ -89,6 +89,13 @@ namespace CameraLink
 		// The P7 product's bytes (AnalysisLane/CameraLane Lease(kP7CameraFit)): the P7 slot IS the record's storage for P8's reads (the
 		// seq's existence, the record with its block arrays). Not set (or a generation that differs from P8's): no record, so no labels / served absent.
 		void SetP7Source(VpSkeleton::LaneLeaseSource source) { m_p7Source = std::move(source); }
+		// Optional on-time skeleton P7 + fit-field sources (when camera_ahead_fit publishes on-time records into SkeletonModule's SlotTable
+		// while late lag-bridged frames fall back to m_p7Source / m_fieldSource).
+		void SetOnTimeSources(VpSkeleton::LaneLeaseSource p7OnTime, VpSkeleton::LaneLeaseSource fieldOnTime)
+		{
+			m_p7OnTime = std::move(p7OnTime);
+			m_fieldOnTime = std::move(fieldOnTime);
+		}
 		uint64_t LaneGeneration() const { return m_lease.generation; }
 
 		// Render thread, at the seal: the SlotTable::Resolve fill callback target for P8.
@@ -152,6 +159,8 @@ namespace CameraLink
 		VpSkeleton::LaneLeaseSource m_source;
 		VpSkeleton::LaneLeaseSource m_fieldSource;
 		VpSkeleton::LaneLeaseSource m_p7Source;
+		VpSkeleton::LaneLeaseSource m_p7OnTime;
+		VpSkeleton::LaneLeaseSource m_fieldOnTime;
 		FieldCopy m_field;                        // render thread only: the decode target, reused (no allocation at steady state)
 		uint64_t m_fieldMissNext = 0;             // NextSeq counts each frame's missing field once
 		ICameraLink& m_link;

@@ -107,6 +107,7 @@ namespace FastObjects
 		// Stops worker thread, releases all GPU/readback resources (0 B VRAM), withdraws VramUsers and
 		// Skeleton external demand, clears published track set/status, and releases fallbacks.
 		void Release(const FallbackSync& syncFallback = nullptr);
+		void AbandonGpuResources();
 
 		bool Active() const { return active_.load(std::memory_order_acquire); }
 		size_t AllocatedVramBytes() const { return declaredVramBytes_; }
@@ -114,6 +115,7 @@ namespace FastObjects
 		uint64_t GpuSubmissions() const { return gpuSubmissions_; }
 		uint64_t DormantP7ScoutSkips() const { return dormantP7ScoutSkips_; }
 		uint64_t StaleGpuReadbacksDiscarded() const { return staleGpuReadbacksDiscarded_; }
+		uint64_t ChromaHostLumaOnlyForced() const { return chromaHostLumaOnlyForced_; }
 		uint64_t LumaRingPlaneUploads() const { return uploader_.LumaRingPlaneUploads(); }
 		uint64_t LumaRingUploadedBytes() const { return uploader_.LumaRingUploadedBytes(); }
 		void FlushWorker()
@@ -269,6 +271,7 @@ namespace FastObjects
 		uint64_t gpuSubmissions_ = 0;
 		uint64_t dormantP7ScoutSkips_ = 0;
 		uint64_t staleGpuReadbacksDiscarded_ = 0;
+		uint64_t chromaHostLumaOnlyForced_ = 0;
 		uint64_t submissionEpoch_ = 1u;
 		uint64_t nextSubmissionToken_ = 1u;
 

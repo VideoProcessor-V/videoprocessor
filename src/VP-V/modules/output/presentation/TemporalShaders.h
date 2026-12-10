@@ -27,7 +27,7 @@ namespace VpRepeatReuse
 		if (!text)
 			return false;
 		const std::string s(text, length);
-		if (s.find("//!BUFFER") != std::string::npos)
+		if (s.find("//!BUFFER") != std::string::npos || s.find("//!STORAGE") != std::string::npos)
 			return true;
 		auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
 		size_t i = 0;
@@ -53,7 +53,7 @@ namespace VpRepeatReuse
 				while (j < s.size() && word(s[j]))
 					++j;
 				const std::string token = s.substr(i, j - i);
-				if (token == "frame" || token == "random")
+				if (token == "frame" || token == "random" || token == "imageStore")
 					return true;
 				i = j;
 				continue;

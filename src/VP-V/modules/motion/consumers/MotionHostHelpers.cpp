@@ -195,9 +195,9 @@ namespace Vpv
 			facts.timelineDrew = h.interpolating || h.vpTimelineActive;   // the timeline / hiccup repair drew refreshes: A was not at shift 0
 			facts.matcher = h.dejudder != nullptr;
 			facts.geometryValid = h.dejudderExtras.dejudderGeometryValid;
+			VpMotion::VerifiedField field;
 			if (facts.sequences && facts.matcher)
 			{
-				VpMotion::VerifiedField field;
 				facts.engineField = h.vectorEngine.FieldOf(nextSourceSequence, field) && field.pairFrom == sourceSequence;
 				facts.pairServes = h.motionValidity.PairServes(sourceSequence, nextSourceSequence, h.dejudderEstimatedEpoch, h.dejudderEstimatedEpoch);
 				facts.span = h.motionValidity.SpanStatus(sourceSequence, nextSourceSequence);
@@ -216,9 +216,34 @@ namespace Vpv
 					if (!h.dejudderExtras.dejudderNextVectorField)
 						h.dejudderExtras.dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(h.log, h.d3d11->gpu);
 					const ::Dejudder::Settings matcher = RenderedWarpSettings(*h.dejudder, vh);
+					const bool fromSnapshot = facts.engineField && field.fwd != nullptr && field.fwd != h.dejudder->Field();
+					pl_tex warpField = (facts.engineField && field.fwd != nullptr) ? field.fwd : h.dejudder->Field();
+					pl_tex warpTrust = (facts.engineField && field.trust != nullptr) ? field.trust : h.dejudder->FrameTrust();
+					pl_tex warpSub = fromSnapshot ? h.dejudder->SnapSubField() : h.dejudder->SubField();
+					pl_tex warpCamera = fromSnapshot ? h.dejudder->SnapCamera() : h.dejudder->Camera();
+					float camHomography[9] = {};
+					bool hasCamHomography = false;
+					VpSkeleton::AcquireResult camLabelsPin;
+					pl_tex camLabels = nullptr;
+					float camWeight = 0.0f;
+					if (h.host)
+					{
+						Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand();
+						const Vpv::Skeleton::FrameMemo fm = demand ? demand->MemoFor(h.host, nextSourceSequence) : Vpv::Skeleton::FrameMemo();
+						const int estW = (facts.engineField && field.gridW > 0) ? (field.gridW * field.blockSize)
+							: (warpField ? warpField->params.w * 16 : h.dejudder->BlocksX() * 16);
+						const int estH = (facts.engineField && field.gridH > 0) ? (field.gridH * field.blockSize)
+							: (warpField ? warpField->params.h * 16 : h.dejudder->BlocksY() * 16);
+						AcquireCameraHomographyAndLabels(h.host, fm.memo.get(), sourceSequence, nextSourceSequence,
+							estW, estH, camHomography, hasCamHomography, camLabelsPin, camLabels, 1.0f, &camWeight, nullptr, nullptr);
+					}
+					const float* const nextWarpHomography = (hasCamHomography && camWeight > 0.0f && camLabels != nullptr)
+						? camHomography : nullptr;
+					const pl_tex nextWarpLabels = nextWarpHomography ? camLabels : nullptr;
 					pl_tex next = nullptr;
-					if (h.dejudderExtras.dejudderNextVectorField->Run(h.dejudder->Field(), h.dejudder->FrameTrust(), h.dejudder->GetSettings().minTrustedShare, 0.0f,
-							h.dejudderExtras.dejudderGeometry, w, vh, next, h.dejudder->SubField(), &matcher, h.dejudder->Camera(), true) && next)
+					if (h.dejudderExtras.dejudderNextVectorField->Run(warpField, warpTrust, h.dejudder->GetSettings().minTrustedShare, 0.0f,
+							h.dejudderExtras.dejudderGeometry, w, vh, next, warpSub, &matcher, warpCamera, true,
+							nextWarpHomography, nextWarpLabels, camWeight) && next)
 					{
 						h.dejudderExtras.dejudderNextVectors = next;
 						h.dejudderExtras.dejudderNextVectorsSequence = nextSourceSequence;

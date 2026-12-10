@@ -299,6 +299,21 @@ if (p.x < d.x && p.y < d.y) {
 		m_format = CopyFormat::Rgba32F;
 	}
 
+	void NativeCopyReadback::AbandonDevice()
+	{
+		m_pendingFlush = false;
+		if (m_native)
+		{
+			m_native->Release(nullptr);
+			m_native.reset();
+		}
+		m_dispatch = nullptr;
+		m_gpu = nullptr;
+		m_w = m_h = 0;
+		m_planes = 1;
+		m_format = CopyFormat::Rgba32F;
+	}
+
 	// ---- NativeCopyReadbackDevice (VpSkeleton::IReadbackDevice) ---------------------------------------------------------
 
 	bool NativeCopyReadbackDevice::Create(pl_log log, pl_gpu gpu, int slots, int w, int h, CopyFormat fmt,
@@ -420,6 +435,18 @@ if (p.x < d.x && p.y < d.y) {
 	void NativeCopyReadbackDevice::Release()
 	{
 		m_copy.Release();
+		m_slotBufs.clear();
+		m_slotMapped.clear();
+		m_slotFailed.clear();
+		m_resolver = nullptr;
+		m_deferFlush = false;
+		m_lastError = S_OK;
+		m_failedCount = 0;
+	}
+
+	void NativeCopyReadbackDevice::AbandonDevice()
+	{
+		m_copy.AbandonDevice();
 		m_slotBufs.clear();
 		m_slotMapped.clear();
 		m_slotFailed.clear();

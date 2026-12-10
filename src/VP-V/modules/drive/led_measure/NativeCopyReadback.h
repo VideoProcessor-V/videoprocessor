@@ -91,6 +91,9 @@ namespace LedDrive
 		// dst: w * h * planes * Channels() floats. False while the GPU still holds the slot, and on an error.
 		bool Read(int slot, float* dst);
 		void Release();
+		// Dead pl_gpu path (device recreate / post-pl_d3d11_destroy teardown): releases D3D11 staging COM objects
+		// and drops stale libplacebo wrapper pointers without invoking pl_gpu_finish / pl_tex_destroy / pl_dispatch_destroy.
+		void AbandonDevice();
 
 	private:
 		std::unique_ptr<NativeTexReadback> m_native;
@@ -140,6 +143,7 @@ namespace LedDrive
 		HRESULT LastError() const { return m_lastError; }
 		uint64_t FailedCount() const { return m_failedCount; }
 		void Release();
+		void AbandonDevice();
 
 	private:
 		bool ValidSlot(int stagingIndex) const

@@ -137,7 +137,9 @@ namespace VpMotion
 		}
 		pl_tex LiveBwd() const override
 		{
-			return dejudder ? dejudder->Backward() : nullptr;
+			// VerifiedField::bwd advertises a 16x16 source-pixel verified field (trust in [0, 1]), whereas
+			// MotionWarp::Backward() is a half-resolution unverified SAD search texture not cleared on ForgetHistory.
+			return nullptr;
 		}
 		pl_tex SnapTrustAt(int slot) const override
 		{
