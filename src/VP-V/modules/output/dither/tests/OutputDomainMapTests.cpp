@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -323,6 +324,27 @@ namespace OutputDomainMapTestsNs
 			Require(inside[0] == 1 && Near(ox[0], 40.0, 1e-4) && Near(oy[0], 8.0, 1e-4), L"finite neighbor block maps normally");
 			Require(inside[1] == 0 && CameraModel::IsFiniteBits(ox[1]) && CameraModel::IsFiniteBits(oy[1]) && ox[1] == 0.0f && oy[1] == 0.0f,
 				L"NaN block in MapBlockVectors must yield finite (0, 0) and inside == 0");
+		}
+	};
+
+	TEST_CLASS(SigmaDeltaNonFiniteSanitizationTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(QuantiseStepSanitizesNonFiniteInputsToFiniteCodeAndResidual)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QuantiseStepSanitizesNonFiniteInputsToFiniteCodeAndResidual)
+		{
+			SigmaDeltaDomain::CodeLimits lim{};
+			lim.min = 4.0;
+			lim.black = 64.0;
+			lim.max = 1019.0;
+			double r = std::numeric_limits<double>::quiet_NaN();
+			const double k = SigmaDeltaDomain::QuantiseStep(
+				std::numeric_limits<double>::quiet_NaN(), r, std::numeric_limits<double>::infinity(), lim, 0.5);
+			Assert::IsTrue(std::isfinite(k) && k >= lim.min && k <= lim.max);
+			Assert::IsTrue(std::isfinite(r));
+			Assert::AreEqual(64.0, k, 0.0);
 		}
 	};
 }

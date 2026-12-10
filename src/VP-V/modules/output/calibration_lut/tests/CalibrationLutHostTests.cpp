@@ -700,4 +700,20 @@ namespace CalibrationLutHostTests
 		}
 #endif
 	};
+
+	TEST_CLASS(CalibrationLutTwelveBitPolicyAndReleaseTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(CodeBitsHonoursTwelveBitAndPreservesFloatSixteenContainer)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CodeBitsHonoursTwelveBitAndPreservesFloatSixteenContainer)
+		{
+			Assert::AreEqual(12u, CodeBits(12, "12"));
+			Assert::AreEqual(10u, CodeBits(10, "12"), L"12-bit request clamps to 10-bit integer container");
+			Assert::AreEqual(8u, CodeBits(8, "12"), L"12-bit request clamps to 8-bit integer container");
+			Assert::AreEqual(16u, CodeBits(16, "12"), L"float 16-bit swapchain container remains 16");
+			Assert::AreEqual(16u, CodeBits(16, "8"), L"float 16-bit swapchain container invariance preserved");
+		}
+	};
 }

@@ -830,4 +830,84 @@ namespace TdHostConnectionTestsNs
 			conn.Release();
 		}
 	};
+
+	TEST_CLASS(TdHostConnectionCropAndLatencySeamTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(CroppedLetterboxFaceAndFocusCellsAlignToCropOrigin)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CroppedLetterboxFaceAndFocusCellsAlignToCropOrigin)
+		{
+			// 320x240 full source raster letterboxed to 320x160 at cropOriginY = 48 (3 cells down).
+			// A focus-change region at full-frame x=[96,128), y=[64,96) overlaps crop y=[16,48) (TD cell rows 1..2),
+			// NOT crop y=[64,96) (TD cell rows 4..5).
+			const FocusMap::Geometry g = FocusMap::Geometry::Make(320, 240);
+			std::vector<uint8_t> bytes(g.Blocks() * size_t(FocusMap::kBytesPerBlock), 0u);
+			FocusMap::Block hot{};
+			hot.flags = FocusMap::kValid | FocusMap::kChanged;
+			hot.defocus = 0.8f;
+			hot.confidence = 1.0f;
+			for (int by = 64 / g.block; by < 96 / g.block; ++by)
+				for (int bx = 96 / g.block; bx < 128 / g.block; ++bx)
+					FocusMap::Pack(hot, bytes.data() + (size_t(by) * size_t(g.gw) + size_t(bx)) * size_t(FocusMap::kBytesPerBlock));
+
+			const TdV2::TdCellGrid tdCrop = TdV2::TdCellGrid::ForFrame(320, 160);
+			TdV2::StandInRegistry siCrop;
+			const TdV2::FocusCellsResult cropped = TdV2::FocusCellsFrom(
+				g, bytes.data(), bytes.size(), tdCrop, &siCrop, 0.0f, 48.0f, 320, 160, 320, 240);
+			Assert::IsTrue(cropped.produced);
+			// Block row 2 covers source y=[64, 96) -> crop-local y=[16, 48) -> TD 16-px cell rows dy=1 and dy=2 at dx=6..7.
+			Assert::AreEqual(uint8_t(1), cropped.focusChange.cells[size_t(1) * size_t(tdCrop.cellsW) + size_t(6)]);
+			Assert::AreEqual(uint8_t(1), cropped.focusChange.cells[size_t(2) * size_t(tdCrop.cellsW) + size_t(6)]);
+			Assert::AreEqual(uint8_t(0), cropped.focusChange.cells[size_t(0) * size_t(tdCrop.cellsW) + size_t(6)]);
+
+			// Negative control: uncropped stretch (cropOriginY=0, cropH=240) puts block row 2 at different normalized rows.
+			const TdV2::FocusCellsResult stretched = TdV2::FocusCellsFrom(
+				g, bytes.data(), bytes.size(), tdCrop, nullptr, 0.0f, 0.0f, 0, 0, 0, 0);
+			Assert::IsTrue(stretched.produced);
+			Assert::AreEqual(uint8_t(0), stretched.focusChange.cells[size_t(1) * size_t(tdCrop.cellsW) + size_t(6)]);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CompetitiveAndDefaultGamesLatencyModesRefuseTdHostActivation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CompetitiveAndDefaultGamesLatencyModesRefuseTdHostActivation)
+		{
+			VpvRenderer::Fields fields;
+			fields.temporalDetail = "on";
+			fields.latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+
+			TdV2::TdHostConnection conn;
+			TdV2::TdHostConnection::Frame f;
+			f.settings = &fields;
+			f.host = &conn;
+			f.seq = 1u;
+			f.width = 320;
+			f.height = 180;
+			conn.OnFrame(f);
+			Assert::IsTrue(conn.Active(), L"Standard latency mode activates TdHostConnection");
+
+			// Switching to Competitive withdraws demand and deactivates immediately.
+			fields.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			fields.tdGamesMode = true;
+			f.seq = 2u;
+			conn.OnFrame(f);
+			Assert::IsFalse(conn.Active(), L"Competitive mode must refuse TD products even when tdGamesMode is true");
+
+			// Games mode with tdGamesMode == false stays inactive; tdGamesMode == true activates with 0 lookahead.
+			fields.latencyMode = VpSkeleton::Admission::LatencyMode::Games;
+			fields.tdGamesMode = false;
+			f.seq = 3u;
+			conn.OnFrame(f);
+			Assert::IsFalse(conn.Active(), L"Games mode with default tdGamesMode=false must stay inactive");
+
+			fields.tdGamesMode = true;
+			f.seq = 4u;
+			conn.OnFrame(f);
+			Assert::IsTrue(conn.Active(), L"Games mode with tdGamesMode=true activates backward-only TD");
+			Assert::AreEqual(0, conn.UsableLeadE(), L"Games mode forces usable lookahead lead to 0");
+			conn.Release();
+		}
+	};
 }

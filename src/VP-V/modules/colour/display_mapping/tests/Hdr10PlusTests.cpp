@@ -1694,4 +1694,31 @@ namespace Tests
 			}
 		}
 	};
+
+	TEST_CLASS(Hdr10PlusZeroTargetLumaValidationTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ValidateOotfRejectsZeroTargetLumaVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ValidateOotfRejectsZeroTargetLumaVisibly)
+		{
+			SceneHdr10PlusOotf zeroTarget;
+			zeroTarget.present = true;
+			zeroTarget.targetLuma = 0.0f;
+			zeroTarget.kneeX = 0.2f;
+			zeroTarget.kneeY = 0.2f;
+			zeroTarget.numAnchors = 1u;
+			zeroTarget.anchors[0] = 0.6f;
+
+			std::string reason;
+			Assert::IsFalse(Hdr10PlusCurve::ValidateOotf(zeroTarget, &reason),
+				L"ST 2094-40 Annex A forbids tone_mapping_flag=1 when targeted_system_display_maximum_luminance == 0");
+			Assert::IsFalse(reason.empty());
+
+			// Positive control: positive targetLuma passes ValidateOotf.
+			zeroTarget.targetLuma = 400.0f;
+			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(zeroTarget, &reason));
+		}
+	};
 }

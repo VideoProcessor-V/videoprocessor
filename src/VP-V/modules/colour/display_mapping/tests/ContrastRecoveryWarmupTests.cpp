@@ -1409,4 +1409,30 @@ namespace VideoProcessorTest
 			}
 		}
 	};
+
+	TEST_CLASS(ContrastRecoveryWarmupSeamAndStopTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(AdapterEnvTagDistinguishesContractsAndStopClearsPending)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AdapterEnvTagDistinguishesContractsAndStopClearsPending)
+		{
+			using namespace ContrastRecoveryWarmupTestDetail;
+			SyntheticFrameRig rig;
+			VpContrastRecoveryWarmup::Contract cA = VpContrastRecoveryWarmup::BuildContract(
+				1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, true, false);
+			VpContrastRecoveryWarmup::Contract cB = cA;
+			cA.adapterEnvTag = "luid:0:101|fl:45312|nc:0";
+			cB.adapterEnvTag = "luid:0:202|fl:45312|nc:1";
+			Assert::AreNotEqual(VpContrastRecoveryWarmup::MakeKey(cA), VpContrastRecoveryWarmup::MakeKey(cB),
+				L"distinct adapter environment tags must yield distinct persistent contract keys");
+
+			ReaperDrainGuard reaperDrain;
+			VpContrastRecoveryWarmup::Controller ctrl;
+			ctrl.Stop();
+			Assert::IsFalse(ctrl.Pending(), L"Stop() must leave Pending() false");
+			ctrl.Resume();
+		}
+	};
 }

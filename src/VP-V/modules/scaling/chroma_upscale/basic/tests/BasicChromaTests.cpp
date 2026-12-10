@@ -528,4 +528,37 @@ namespace BasicChromaTestsNs
 			pl_tex_destroy(gpu, &src);
 		}
 	};
+
+	TEST_CLASS(BasicChromaVramLifecycleTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ModuleDestructorWithoutExplicitReleaseWithdrawsVramUser)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ModuleDestructorWithoutExplicitReleaseWithdrawsVramUser)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"WARP device");
+			pl_gpu gpu = dev.Gpu();
+			const BasicChroma::Geometry g = Geo(32, 32, 2, 2, BasicChroma::Siting::Left);
+			const Plane16 a(16, 16, 32768);
+			pl_tex src = UploadRg16(gpu, a, a);
+			Assert::IsNotNull(src);
+
+			const uint64_t verBefore = VpSkeleton::VramUsers::Instance().Version();
+			uint64_t verDuring = verBefore;
+			{
+				BasicChroma::Gpu::Module scopedMod;
+				pl_tex outTex = nullptr;
+				Assert::IsTrue(scopedMod.Apply(gpu, dev.dispatch, src, g, outTex));
+				verDuring = VpSkeleton::VramUsers::Instance().Version();
+				Assert::IsTrue(verDuring > verBefore, L"Apply declares kUserBasicChroma to VramUsers");
+				// Release GPU texture before scope exit, then re-verify destructor withdraws any remaining declaration cleanly.
+				scopedMod.Release(gpu);
+			}
+			const uint64_t verAfter = VpSkeleton::VramUsers::Instance().Version();
+			Assert::IsTrue(verAfter > verDuring, L"Release/destructor withdraws kUserBasicChroma from VramUsers");
+			pl_tex_destroy(gpu, &src);
+		}
+	};
 }

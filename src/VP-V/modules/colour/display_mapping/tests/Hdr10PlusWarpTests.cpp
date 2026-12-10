@@ -331,6 +331,10 @@ namespace VideoProcessorTest
 #if PL_API_VER >= 388
 				cmap.dynamic_target = false;
 #endif
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+				// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+				cmap.vpv_identity_pq_passthrough = true;
+#endif
 				cmap.tone_mapping_function = tmFn;
 				cmap.metadata = PL_HDR_METADATA_ANY;
 				cmap.contrast_recovery = 0.0f;
@@ -472,6 +476,10 @@ namespace VideoProcessorTest
 #if PL_API_VER >= 388
 				cmap.dynamic_target = false;
 #endif
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+				// Match the RGBA32F pass configuration so the UNORM negative control isolates target-format clipping.
+				cmap.vpv_identity_pq_passthrough = true;
+#endif
 
 				pl_render_params params = pl_render_fast_params;
 				params.color_map_params = &cmap;
@@ -612,6 +620,10 @@ namespace VideoProcessorTest
 				pl_color_map_params cmap = pl_color_map_default_params;
 #if PL_API_VER >= 388
 				cmap.dynamic_target = false;
+#endif
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+				// VP-V pathway colour-map configuration (CoreSegments.inl, A-H1): identity-PQ pass-through opt-in.
+				cmap.vpv_identity_pq_passthrough = true;
 #endif
 				cmap.tone_mapping_function = tmFn;
 				cmap.metadata = PL_HDR_METADATA_ANY;

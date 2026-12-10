@@ -706,4 +706,44 @@ namespace VideoProcessorTest
 			worker.Stop();
 		}
 	};
+
+	TEST_CLASS(RebaseWarmupCropAndNullAdoptSeamTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(CropRectChangeProducesDistinctContractKey)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CropRectChangeProducesDistinctContractKey)
+		{
+			using namespace VpRebaseWarmup;
+			RebaseWarmupJobTestDetail::FakePlaneTextures a;
+			RebaseWarmupJobTestDetail::FakePlaneTextures b;
+			b.src.crop = { 0.0f, 140.0f, 3840.0f, 2020.0f };
+			RebaseWarmupJobTestDetail::FakePlaneTextures c;
+			c.dst.crop = { 0.0f, 70.0f, 1920.0f, 1010.0f };
+
+			const std::string baseKey = MakeContractKey(1ull, a.src, a.dst, -1);
+			const std::string srcCropKey = MakeContractKey(1ull, b.src, b.dst, -1);
+			const std::string dstCropKey = MakeContractKey(1ull, c.src, c.dst, -1);
+			Assert::IsFalse(baseKey.empty());
+			Assert::AreNotEqual(baseKey, srcCropKey, L"source.crop change must invalidate rebase warm-up contract key");
+			Assert::AreNotEqual(baseKey, dstCropKey, L"target.crop change must invalidate rebase warm-up contract key");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(NullCacheAdoptDoesNotArmExternalAdoptLatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NullCacheAdoptDoesNotArmExternalAdoptLatch)
+		{
+			using namespace VpRebaseWarmup;
+			RebaseWarmupJobTestDetail::FakePlaneTextures f;
+			pl_render_params rp = pl_render_default_params;
+			Controller ctrl;
+			ShaderCompileCounter counter;
+			Assert::AreEqual(0, ctrl.Adopt(counter, nullptr));
+			Context ctx{ f.src, f.dst, rp, nullptr, nullptr, false, 1ull, false, -1 };
+			const Controller::Outcome o = ctrl.Frame(true, ctx, 0.5, 0.5, 1.0, 1.0);
+			Assert::IsFalse(o.hold, L"Adopt(nullptr) must not wedge controller in pending hold");
+		}
+	};
 }
