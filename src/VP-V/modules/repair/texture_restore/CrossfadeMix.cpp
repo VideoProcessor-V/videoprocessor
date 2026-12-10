@@ -166,14 +166,19 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 	{
 		const GpuAttribution::OwnerScope ownerScope("crossfade_mix");
 		Mixer* self = static_cast<Mixer*>(priv);
-		if (!params->tex)
+		auto failMix = [&]() -> pl_hook_res {
+			++self->failures;
+			self->capturedValid = false;
 			return Failure();
+		};
+		if (!params->tex)
+			return failMix();
 		// Nothing captured for this frame: leave the stage untouched rather than fail (a failure
 		// disables the hook for the renderer's life).
 		if (!self->capturedValid || !self->captured || self->owner != params->gpu)
 			return pl_hook_res{};
 		if (!self->EnsureFloat(params->gpu, self->mixedTex, params->tex->params.w, params->tex->params.h))
-			return Failure();
+			return failMix();
 		const pl_rect2df& r = params->rect;
 		const pl_rect2df& f = self->capturedRect;
 		const float outRect[4] = { r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0 };
@@ -206,13 +211,13 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 		if (!pl_shader_sample_direct(sh, &src) || !pl_shader_custom(sh, &custom))
 		{
 			pl_dispatch_abort(params->dispatch, &sh);
-			return Failure();
+			return failMix();
 		}
 		pl_dispatch_params dp{};
 		dp.shader = &sh;
 		dp.target = self->mixedTex;
 		if (!pl_dispatch_finish(params->dispatch, &dp))
-			return Failure();
+			return failMix();
 		++self->mixed;
 		self->capturedValid = false;   // used: once per RenderFrom
 		pl_hook_res res{};

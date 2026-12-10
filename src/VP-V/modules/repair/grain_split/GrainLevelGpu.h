@@ -253,6 +253,35 @@ namespace GrainSplit
 				lastKeff = nullptr;
 			}
 
+			void ForgetDeviceHandles()
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				estimator.ForgetGpuHandles();
+				lastDeviceHandle = nullptr;
+				hasOffer = false;
+				hasLastComputedSeq = false;
+				lastComputedSeq = 0;
+				releaseWorkingPending = false;
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				lastTemporalError.clear();
+			}
+
+			void DeferReleaseWorking()
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				estimator.Forget();
+				hasOffer = false;
+				hasLastComputedSeq = false;
+				lastComputedSeq = 0;
+				releaseWorkingPending = (lastDeviceHandle != nullptr);
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				lastTemporalError.clear();
+			}
+
 			void ReleaseDevice()
 			{
 				std::lock_guard<std::mutex> g(mutex);
@@ -377,7 +406,7 @@ namespace GrainSplit
 				{
 					rt->SetConfig(cfg);
 					if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
-						rt->ReleaseDevice();
+						rt->DeferReleaseWorking();
 				}
 			}
 
@@ -435,6 +464,21 @@ namespace GrainSplit
 				}
 				if (doomed)
 					doomed->ReleaseDevice();
+			}
+
+			void ForgetAllDevices()
+			{
+				std::vector<std::shared_ptr<TemporalRuntime>> all;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					all.push_back(defaultRuntime_);
+					for (const Entry& e : hosts_)
+						all.push_back(e.runtime);
+					hosts_.clear();
+				}
+				for (const std::shared_ptr<TemporalRuntime>& rt : all)
+					if (rt)
+						rt->ForgetDeviceHandles();
 			}
 
 			const std::shared_ptr<TemporalRuntime>& DefaultRuntime() const { return defaultRuntime_; }
@@ -577,14 +621,15 @@ if (gv_li == 0u)
 		}
 
 		// A fill published: counted, and the declined line releases (the cumulative count and the last reason are kept).
-		inline void NoteFill(Counters* c, bool temporal = false)
+		inline void NoteFill(Counters* c, bool temporal = false, bool aheadQuery = false)
 		{
 			if (c == nullptr)
 				return;
 			c->fills.fetch_add(1, std::memory_order_relaxed);
 			if (temporal)
 				c->temporalFills.fetch_add(1, std::memory_order_relaxed);
-			c->temporalActive.store(temporal, std::memory_order_release);
+			if (!aheadQuery)
+				c->temporalActive.store(temporal, std::memory_order_release);
 			c->lastDeclined.store(false, std::memory_order_release);
 		}
 
@@ -706,10 +751,17 @@ if (gv_li == 0u)
 				// When mode == Off (the default), zero temporal code executes and single-frame Unit-4 runs bit-identically.
 				bool temporalRan = false;
 				bool temporalHandledDst = false;
+				bool isAheadQuery = false;
 				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->GetOrCreate(req.host) : temporal;
 				if (rt != nullptr)
 				{
 					std::lock_guard<std::mutex> tg(rt->mutex);
+					if (rt->lastDeviceHandle != nullptr && rt->lastDeviceHandle != req.gpu->Gpu())
+					{
+						rt->estimator.ForgetGpuHandles();
+						rt->lastDeviceHandle = nullptr;
+						rt->releaseWorkingPending = false;
+					}
 					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
 					{
 						if (rt->releaseWorkingPending)
@@ -725,17 +777,21 @@ if (gv_li == 0u)
 						const bool haveFrameOffer = rt->hasOffer && (rt->offerSeq == req.seq);
 						if (!haveFrameOffer)
 						{
-							// Drop stale previous-frame history so skipped offers never warp a non-adjacent D_{t-1},
-							// while preserving ladder hysteresis timers cleanly and keeping repeat-gate-off visibility accurate.
-							rt->estimator.Forget();
-							rt->hasLastComputedSeq = false;
-							rt->lastComputedSeq = 0;
-							rt->lastCleanD = nullptr;
-							rt->lastGrainD = nullptr;
-							rt->lastKeff = nullptr;
-							rt->repeatGateOffDecision = orig
-								? FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId)
-								: GrainLevel::GrainSepRepeatGateOff(!rt->config.params.repeatGate);
+							// Look-ahead P10g consumers (e.g. FastObjects querying N+1 while offerSeq == N) run single-frame
+							// Unit-4 for N+1 without wiping the active render-timeline 8+4 temporal history for N -> N+1.
+							isAheadQuery = rt->hasOffer && (req.seq > rt->offerSeq);
+							if (!isAheadQuery)
+							{
+								rt->estimator.Forget();
+								rt->hasLastComputedSeq = false;
+								rt->lastComputedSeq = 0;
+								rt->lastCleanD = nullptr;
+								rt->lastGrainD = nullptr;
+								rt->lastKeff = nullptr;
+								rt->repeatGateOffDecision = orig
+									? FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId)
+									: GrainLevel::GrainSepRepeatGateOff(!rt->config.params.repeatGate);
+							}
 						}
 						else
 						{
@@ -875,7 +931,7 @@ if (gv_li == 0u)
 				lvlFacts->textureKeepAlive = std::move(out.gpu.keepAlive);
 				out.gpu.textureSet = GrainLevelFactsTag();
 				out.gpu.keepAlive = std::move(lvlFacts);
-				NoteFill(c, temporalRan);
+				NoteFill(c, temporalRan, isAheadQuery);
 				return true;
 			};
 			return f;
@@ -957,6 +1013,12 @@ if (gv_li == 0u)
 				{
 					temporalRegistry_->ReleaseHost(f.host);
 					Forget(f.host);
+				}
+				else if (!f.host && f.kind == RE::Lifecycle::Shutdown)
+				{
+					temporalRegistry_->ForgetAllDevices();
+					std::lock_guard<std::mutex> g(mutex_);
+					hosts_.clear();
 				}
 			}
 			bool OnFrame(RE::FrameContext& c) override

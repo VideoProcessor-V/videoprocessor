@@ -88,9 +88,13 @@ vec4 glt_flow_cell(ivec2 c)
     return texelFetch(glt_flow_tex, cc, 0);
 #endif
 }
+bool glt_scalar_finite(float v)
+{
+    return (floatBitsToUint(v) & 0x7f800000u) != 0x7f800000u;
+}
 bool glt_flow_finite(vec3 f)
 {
-    return !isnan(f.x) && !isinf(f.x) && !isnan(f.y) && !isinf(f.y) && !isnan(f.z) && !isinf(f.z);
+    return glt_scalar_finite(f.x) && glt_scalar_finite(f.y) && glt_scalar_finite(f.z);
 }
 vec3 glt_sample_flow(ivec2 p)
 {
@@ -210,7 +214,9 @@ vec4 lv = texelFetch(glt_luma, p, 0);
 float yVal = (GLT_COMP == 0) ? lv.r : ((GLT_COMP == 1) ? lv.g : ((GLT_COMP == 2) ? lv.b : lv.a));
 float yCodes = yVal / glt_code_unit;
 float baseCodes = gs_fetch(p).w * glt_base_scale;
-imageStore(glt_dst_d, p, vec4(yCodes - baseCodes, 0.0, 0.0, 0.0));
+float dVal = yCodes - baseCodes;
+if ((floatBitsToUint(dVal) & 0x7f800000u) == 0x7f800000u) dVal = 0.0;
+imageStore(glt_dst_d, p, vec4(dVal, 0.0, 0.0, 0.0));
 )GLSL";
 
 			// Exact single-frame unit-4 P10g pass (bit-identical to GrainLevelGpu.h kBodyGlslUniforms).
@@ -342,7 +348,9 @@ if (li == 0u)
     float rho = C / den;
     bool skip = (glt_skip_guard > 0) && (speed < glt_skip_speed) && (I < glt_skip_efrac * refN);
     imageStore(glt_reg_out, reg, vec4(E, C, rho, skip ? -1.0 : 1.0));
-    if (!skip)
+    bool finiteStats = ((floatBitsToUint(I) & 0x7f800000u) != 0x7f800000u) &&
+        ((floatBitsToUint(luma) & 0x7f800000u) != 0x7f800000u);
+    if (!skip && finiteStats)
     {
         float q10 = max(I / glt_es, 1.0 / 64.0);
         int key = clamp(int(floatBitsToUint(q10) >> 20u) - 968, 0, 159);
@@ -741,8 +749,12 @@ int ly = int(gl_LocalInvocationID.y);
 int kIdx = ly * 8 + lx;
 int tx = -8 + glt_shift_x + int(gl_WorkGroupID.x) * 8;
 int ty = -8 + glt_shift_y + int(gl_WorkGroupID.y) * 8;
-int xx = clamp(tx + lx, 0, GLT_W - 1);
-int yy = clamp(ty + ly, 0, GLT_H - 1);
+int xLo = clamp(glt_active_rect.x, 0, GLT_W - 1);
+int yLo = clamp(glt_active_rect.y, 0, GLT_H - 1);
+int xHi = clamp(glt_active_rect.z - 1, xLo, GLT_W - 1);
+int yHi = clamp(glt_active_rect.w - 1, yLo, GLT_H - 1);
+int xx = clamp(tx + lx, xLo, xHi);
+int yy = clamp(ty + ly, yLo, yHi);
 vec2 mk = texelFetch(glt_mean_in, ivec2(xx, yy), 0).xy;
 ivec2 blk = clamp((ivec2(xx, yy) - glt_origin) / GLT_B, ivec2(0), ivec2(GLT_BW - 1, GLT_BH - 1));
 float nb = texelFetch(glt_nb_in, blk, 0).x;
@@ -1453,12 +1465,69 @@ if (li == 0u)
 			m_ageFrames = 0;
 		}
 
+		void TemporalEstimator::ForgetGpuHandles()
+		{
+			m_curD = nullptr; m_curDShape = {};
+			m_prevD = nullptr; m_prevDShape = {};
+			for (int i = 0; i < kMaxNeighbours; ++i)
+			{
+				m_nbDCache[i] = nullptr;
+				m_nbDCacheShape[i] = {};
+			}
+			m_regTex = nullptr; m_regShape = {};
+			m_gateRegTex = nullptr; m_gateRegShape = {};
+			m_nbTex = nullptr; m_nbShape = {};
+			m_t1Tex = nullptr; m_t1Shape = {};
+			m_workA = nullptr; m_workAShape = {};
+			m_workB = nullptr; m_workBShape = {};
+			m_workC = nullptr; m_workCShape = {};
+			m_p10gOut = nullptr; m_p10gOutShape = {};
+			m_cleanDOut = nullptr; m_cleanDOutShape = {};
+			m_grainDOut = nullptr; m_grainDOutShape = {};
+			m_keffOut = nullptr; m_keffOutShape = {};
+			m_frameHistBuf = nullptr;
+			m_accBuf = nullptr;
+			m_levelTBuf = nullptr;
+			m_repFlagsBuf = nullptr;
+			m_psdStripBuf = nullptr;
+			for (int s = 0; s < kFlowBufSlots; ++s)
+			{
+				m_flowBufs[s] = nullptr;
+				m_flowBufElems[s] = 0;
+			}
+			for (int d = 0; d < kDiagSlots; ++d)
+				m_diagSlots[d] = DiagSlot{};
+			for (int s = 0; s < kTimerSets; ++s)
+				m_timerSets[s] = TimerSet{};
+			m_timerSetCursor = 0;
+			m_temporalFrameSeq = 0;
+			m_diagCursor = 0;
+			m_lastDiagDroppedByBlockTest = 0;
+			m_lastDiagRepeatJudged = 0;
+			m_lastDiagPsdWhite = false;
+			m_gpu = nullptr;
+			m_allocatedTexBytes = 0;
+			m_accInitialized = false;
+			m_hasPrev = false;
+			m_prevW = 0;
+			m_prevH = 0;
+			m_ageFrames = 0;
+			m_hasMeasuredGpuMs = false;
+			m_lastMeasuredGpuMs = 0.0;
+			m_error.clear();
+		}
+
 		void TemporalEstimator::Release(pl_gpu gpu)
 		{
-			// Never destroy handles on a mismatched device.
-			if (m_gpu != nullptr && gpu != nullptr && gpu != m_gpu)
+			if (gpu == nullptr)
+			{
+				ForgetGpuHandles();
 				return;
-			const pl_gpu targetGpu = (gpu != nullptr) ? gpu : m_gpu;
+			}
+			// Never destroy handles on a mismatched device.
+			if (m_gpu != nullptr && gpu != m_gpu)
+				return;
+			const pl_gpu targetGpu = gpu;
 
 			DestroyTex(targetGpu, m_curD, m_curDShape);
 			DestroyTex(targetGpu, m_prevD, m_prevDShape);
@@ -1528,9 +1597,14 @@ if (li == 0u)
 
 		void TemporalEstimator::ReleaseWorking(pl_gpu gpu)
 		{
-			if (m_gpu != nullptr && gpu != nullptr && gpu != m_gpu)
+			if (gpu == nullptr)
+			{
+				Forget();
 				return;
-			const pl_gpu targetGpu = (gpu != nullptr) ? gpu : m_gpu;
+			}
+			if (m_gpu != nullptr && gpu != m_gpu)
+				return;
+			const pl_gpu targetGpu = gpu;
 			if (targetGpu != nullptr)
 			{
 				DestroyTex(targetGpu, m_curD, m_curDShape);
@@ -2348,6 +2422,8 @@ if (li == 0u)
 					return false;
 				}
 				curDiag = &m_diagSlots[m_diagCursor];
+				if (curDiag->pending)
+					DrainCompletedDiagSlots(gpu, true);
 				curDiag->pending = false;
 				curDiag->hasRepeatTest = false;
 				curDiag->hasPsd = false;
@@ -2355,9 +2431,27 @@ if (li == 0u)
 				meanTex = m_workA;
 				dctAccTex = m_workB;
 
-				// Pass 5a: C8 repeat gate block test + GPU-resident repeat decision (0 blocking stalls on live path).
-				const uint32_t zeroCounts[kRepCountElems] = {};
-				pl_buf_write(gpu, curDiag->repCountsBuf, 0, zeroCounts, sizeof(zeroCounts));
+				// Pass 5a: C8 repeat gate block test + GPU-resident repeat decision (clear repCountsBuf on GPU timeline).
+				{
+					pl_buffer_var repClearVar = { MakeArrayVar(pl_var_uint("glt_rep_counts"), kRepCountElems), {} };
+					repClearVar.layout = pl_std430_layout(0, &repClearVar.var);
+					const pl_shader_desc clearDesc[1] = {
+						MakeSsboDesc("glt_rep_clear_blk", curDiag->repCountsBuf, &repClearVar, PL_DESC_ACCESS_WRITEONLY)
+					};
+					constexpr const char* kClearRepCountsBody = R"GLSL(
+uint idx = gl_LocalInvocationID.x;
+if (idx < uint(GLT_REP_ELEMS))
+    glt_rep_counts[idx] = 0u;
+)GLSL";
+					const std::string clearHdr = VpvGpu::DefineInt("GLT_REP_ELEMS", kRepCountElems);
+					if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: clear repeat counts", clearHdr, kClearRepCountsBody,
+							clearDesc, 1, nullptr, 0, 1, 1, 0, 32, 1))
+					{
+						m_error = "grain level temporal: repeat count clear pass failed";
+						out.error = m_error;
+						return false;
+					}
+				}
 				if (in.params.repeatGate)
 				{
 					const float repThr = static_cast<float>((std::max)(GrainLevel::kRepeatThresholdMin,
@@ -2645,8 +2739,9 @@ if (li == 0u)
 							VpvGpu::Sampled("glt_acc_in", accRead),
 							VpvGpu::Storage("glt_acc_out", accWrite),
 						};
-						const pl_shader_var vars[7] = {
+						const pl_shader_var vars[8] = {
 							{ pl_var_ivec2("glt_origin"), originPx, true },
+							{ pl_var_ivec4("glt_active_rect"), activeRect, true },
 							VpvGpu::VarInt("glt_shift_x", &sx),
 							VpvGpu::VarInt("glt_shift_y", &sy),
 							VpvGpu::VarInt("glt_min_nb", &minNb),
@@ -2656,7 +2751,7 @@ if (li == 0u)
 						};
 						const pl_timer pt = pickPassTimer();
 						if (!VpvGpu::Pass(dispatch, "VP-V grain level temporal: 8x8 DCT Wiener", header, kDctWienerShiftBody,
-							desc, 5, vars, 7, tilesX, tilesY, shmem, kGroup8, kGroup8, pt))
+							desc, 5, vars, 8, tilesX, tilesY, shmem, kGroup8, kGroup8, pt))
 						{
 							m_error = "grain level temporal: DCT Wiener pass failed";
 							out.error = m_error;

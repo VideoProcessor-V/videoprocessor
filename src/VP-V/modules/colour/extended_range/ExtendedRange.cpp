@@ -1127,6 +1127,7 @@ color.a = 1.0;
 		lutData = nullptr;
 		lutSize[0] = lutSize[1] = lutSize[2] = 0;
 		lutClampedBoundarySlopes = 0;
+		carryOnePassReason = CarryPassReason::None;
 	}
 
 	void Hooks::Release()

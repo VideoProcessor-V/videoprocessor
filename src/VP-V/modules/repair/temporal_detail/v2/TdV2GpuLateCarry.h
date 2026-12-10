@@ -204,8 +204,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		TdV2GpuLateCarryController() = default;
 		~TdV2GpuLateCarryController()
 		{
-			if (ownerGpu_ != nullptr)
-				Reset(ownerGpu_);
+			// Never dereference ownerGpu_ in destructor: pl_gpu may already be destroyed (SCO-S-3).
+			ForgetGpuHandles();
 		}
 		TdV2GpuLateCarryController(const TdV2GpuLateCarryController&) = delete;
 		TdV2GpuLateCarryController& operator=(const TdV2GpuLateCarryController&) = delete;
@@ -270,8 +270,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			curSlot_ = 0;
 			hasPresentedSeq_ = false;
 			lastPresentedSeq_ = 0;
-			pl_gpu effGpu = (gpu != nullptr) ? gpu : ownerGpu_;
-			const bool canDestroy = (effGpu != nullptr) && (ownerGpu_ == nullptr || effGpu == ownerGpu_);
+			const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || gpu == ownerGpu_);
 			if (canDestroy)
 			{
 				for (pl_tex* t : {
@@ -279,21 +278,14 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 					&validTex_[0], &validTex_[1], &motVecTex_, &motMetaTex_ })
 				{
 					if (*t != nullptr)
-						pl_tex_destroy(effGpu, t);
+						pl_tex_destroy(gpu, t);
 				}
+				ownerGpu_ = nullptr;
 			}
 			else
 			{
-				for (int i = 0; i < 2; ++i)
-				{
-					deltaTex_[i] = nullptr;
-					cleanTex_[i] = nullptr;
-					validTex_[i] = nullptr;
-				}
-				motVecTex_ = nullptr;
-				motMetaTex_ = nullptr;
+				ForgetGpuHandles();
 			}
-			ownerGpu_ = nullptr;
 		}
 
 		void OnCutOrReset(pl_gpu gpu = nullptr, StandInRegistry* standIns = nullptr)
@@ -420,20 +412,30 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				lastPresentedSeq_ = in.seq;
 			}
 
-			auto writeZeroOut = [&]()
+			auto writeZeroOut = [&]() -> bool
 			{
 				if (!gpu || !dispatch || !outDeltaTex)
-					return;
+					return false;
 				const int w = outDeltaTex->params.w;
 				const int h = outDeltaTex->params.h;
 				if (w <= 0 || h <= 0)
-					return;
+					return false;
 				const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 				const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 				pl_shader_desc dz[1] = { VpvGpu::Storage("out_delta", outDeltaTex) };
-				VpvGpu::Pass(dispatch, "td_v2_lc_zero", Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx),
-				             LateCarryShaders::kPassLateCarryZero, dz, 1, nullptr, 0,
-				             Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16);
+				if (VpvGpu::Pass(dispatch, "td_v2_lc_zero", Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx),
+				                 LateCarryShaders::kPassLateCarryZero, dz, 1, nullptr, 0,
+				                 Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
+					return true;
+				if (outDeltaTex->params.blit_dst)
+				{
+					const union pl_clear_color zeroClear = {};
+					pl_tex_clear_ex(gpu, outDeltaTex, zeroClear);
+					return true;
+				}
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::GpuDispatchFailed, "td_v2_lc_zero dispatch failed");
+				return false;
 			};
 
 			auto makeExpired = [&](const char* reason) -> GpuLateCarryDecision
@@ -503,8 +505,15 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				return makeExpired("FP32 formats unsupported");
 			}
 
-			pl_tex motVec = in.motionVecTex;
-			pl_tex motMeta = in.motionMetaTex;
+			pl_tex motVec = (in.motionVecTex && in.motionVecTex->params.w == cw && in.motionVecTex->params.h == ch)
+				? in.motionVecTex : nullptr;
+			pl_tex motMeta = (in.motionMetaTex && in.motionMetaTex->params.w == cw && in.motionMetaTex->params.h == ch)
+				? in.motionMetaTex : nullptr;
+			if (!motVec || !motMeta)
+			{
+				motVec = nullptr;
+				motMeta = nullptr;
+			}
 			if (!motVec || !motMeta)
 			{
 				if (in.cpuMotion == nullptr || !in.cpuMotion->IsWellFormed(cw, ch))

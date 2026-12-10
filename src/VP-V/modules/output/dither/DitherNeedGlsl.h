@@ -98,6 +98,7 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
             g_vis = dn_smoothstep(dn_p1.x, dn_p1.y, V * dn_qout / a_s);
         float g = (in_picture && !overlay) ? rs.banding * g_vis : 0.0;
         float tgt = g * (a_target - a_base);
+        if ((floatBitsToUint(tgt) & 0x7f800000u) == 0x7f800000u) tgt = 0.0;
         float prev = texelFetch(dn_prev, blk, 0).x;
         bool border_reveal = false;
 #if defined(DN_HAS_MOTION) || defined(DN_HAS_HOMOGRAPHY)
@@ -142,6 +143,7 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
             }
         }
 #endif
+        if ((floatBitsToUint(prev) & 0x7f800000u) == 0x7f800000u) border_reveal = true;
         if (dn_reset != 0 || border_reveal) {
             e = tgt;
         } else {

@@ -4,6 +4,7 @@
 
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -46,9 +47,9 @@ namespace Ambient
 
 		void Start(const std::string& port, int baud, PortFactory factory, Timing timing = Timing());
 		void Stop();
-		bool Running() const { return worker.joinable(); }
-		const std::string& Port() const { return portName; }
-		int Baud() const { return baudRate; }
+		bool Running() const { return running.load(std::memory_order_acquire); }
+		std::string Port() const;
+		int Baud() const;
 		// The newest reading, when newer than `sequence` (updated).
 		bool Newest(uint64_t& sequence, double& lux) const;
 		// What the reader is doing, for the log and the overlay.
@@ -65,6 +66,7 @@ namespace Ambient
 		mutable std::mutex mutex;
 		std::condition_variable wake;
 		std::thread worker;
+		std::atomic<bool> running{ false };
 		bool stopping = false;
 		std::string portName;
 		int baudRate = 115200;

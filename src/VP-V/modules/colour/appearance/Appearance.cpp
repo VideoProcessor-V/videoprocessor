@@ -67,11 +67,11 @@ namespace Cam16
 		d = (std::min)(1.0, (std::max)(0.0, d));
 		const Vec3 rw = XyzToM16(cond.whiteXyz);
 		for (int i = 0; i < 3; ++i)
-			p.dc[i] = d * cond.whiteXyz[1] / rw[i] + 1.0 - d;
+			p.dc[i] = d * ((std::max)(cond.whiteXyz[1], 1e-12) / (std::max)(std::fabs(rw[i]), 1e-12)) + 1.0 - d;
 		const double k = 1.0 / (5.0 * la + 1.0);
 		const double k4 = k * k * k * k;
 		p.fl = 0.2 * k4 * (5.0 * la) + 0.1 * (1.0 - k4) * (1.0 - k4) * std::cbrt(5.0 * la);
-		p.n = cond.backgroundY / cond.whiteXyz[1];
+		p.n = ((std::max)(cond.backgroundY, 1e-12) / (std::max)(cond.whiteXyz[1], 1e-12));
 		p.z = 1.48 + std::sqrt(p.n);
 		p.nbb = 0.725 * std::pow(p.n, -0.2);
 		p.c = cond.surround.c;

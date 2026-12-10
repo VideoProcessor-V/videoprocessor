@@ -55,7 +55,12 @@ namespace VpRebase
 			uint32_t width, uint32_t height)
 		{
 			SourceSetRef r;
-			const int index = plane1 >= 1 ? plane1 - 1 : 0;
+			if (plane1 < 1 || plane1 > 4)
+			{
+				r.why = "plane " + std::to_string(plane1) + " is out of range (1..4)";
+				return r;
+			}
+			const int index = plane1 - 1;
 			if (stage != 0)
 			{
 				if (stage != OwnerFills::RebasedStage())
@@ -72,7 +77,7 @@ namespace VpRebase
 					return r;
 				}
 				if (!OwnerFills::RebasedStampCurrent(host, r.facts)
-					|| index < 0 || index >= r.facts->planes
+					|| index < 0 || index >= r.facts->planes || index >= 4
 					|| r.facts->tex[size_t(index)] != static_cast<pl_tex>(r.res.gpu.resource))
 				{
 					r.facts = nullptr;
@@ -87,7 +92,7 @@ namespace VpRebase
 			{
 				r.hold = offered;
 				r.facts = offered.get();   // the facts are known even when the asked plane is absent (the caller says RGB has no such plane)
-				if (index >= offered->planes || offered->tex[size_t(index)] == nullptr)
+				if (index < 0 || index >= offered->planes || index >= 4 || offered->tex[size_t(index)] == nullptr)
 					r.why = "the RGB frame has no plane " + std::to_string(plane1);
 				else
 					r.first = offered->tex[size_t(index)];
@@ -101,7 +106,9 @@ namespace VpRebase
 				r.why = "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
 				return r;
 			}
-			r.first = index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)];
+			r.first = (index >= 0 && index < r.facts->planes && index < 4)
+				? (index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)])
+				: nullptr;
 			if (r.first == nullptr)
 				r.why = "the source frame has no plane " + std::to_string(plane1);
 			return r;

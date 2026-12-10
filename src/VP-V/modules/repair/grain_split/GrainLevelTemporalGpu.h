@@ -195,6 +195,9 @@ namespace GrainSplit
 			void ReleaseWorking(pl_gpu gpu);
 			void ReleaseWorkingOpaque(void* opaqueGpu);
 
+			// Forgets stale GPU handles without dereferencing a destroyed pl_gpu (SCO-S-3 device recreation / shutdown).
+			void ForgetGpuHandles();
+
 			// Destroys every internal pl_tex (via PlTexBackend::Destroy), pl_buf, and pl_timer cleanly.
 			void Release(pl_gpu gpu);
 			void ReleaseOpaque(void* opaqueGpu);

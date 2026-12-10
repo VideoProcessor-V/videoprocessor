@@ -42,7 +42,8 @@ namespace DitherNeed
 				for (size_t i = 0; i < n; ++i)
 				{
 					const BlockInT<T>& b = blocks[i];
-					const T target = TargetBlock<T>(a.params, b.N, b.V, b.Sout, b.banding, b.inPicture, b.overlay, q);
+					T target = TargetBlock<T>(a.params, b.N, b.V, b.Sout, b.banding, b.inPicture, b.overlay, q);
+					if (!std::isfinite(static_cast<double>(target))) target = T(0);
 					if (reset)
 					{
 						e[i] = target;
@@ -116,6 +117,7 @@ namespace DitherNeed
 							}
 						}
 					}
+					if (!std::isfinite(static_cast<double>(prev))) borderReveal = true;
 					if (borderReveal)
 					{
 						e[i] = target;

@@ -411,9 +411,7 @@ namespace VpContrastRecoveryWarmup
 			} priv;   // declared before `owned`: destroyed after the device that used it
 			if (!priv.cache || Cancelled())
 				return false;
-			if (!seedBlob.empty() && pl_cache_load(priv.cache, seedBlob.data(), seedBlob.size()) < 0)
-				pl_cache_reset(priv.cache);
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(priv.cache);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache) || Cancelled())
 				return false;
@@ -541,7 +539,7 @@ namespace VpContrastRecoveryWarmup
 				? 0
 				: VpWarmCacheMarker::WriteMarker(priv.cache, "contrast_recovery", pkey);
 			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
-			return !blob.empty() || !seedKeys.empty();
+			return !Cancelled() && !blob.empty();
 		}
 	};
 
@@ -634,6 +632,34 @@ namespace VpContrastRecoveryWarmup
 			DebugLog::Log("Contrast-recovery shader warm-up rejected for %s (%s)", label.c_str(), error.what());
 			return worker.Submit(key, [] { return false; });
 		}
+	}
+
+	inline std::string ResolveAdapterEnvTag(ID3D11Device* device, bool noCompute)
+	{
+		if (device == nullptr && !noCompute)
+			return std::string();
+		int32_t luidHigh = 0;
+		uint32_t luidLow = 0;
+		int featureLevel = 0;
+		if (device != nullptr)
+		{
+			featureLevel = static_cast<int>(device->GetFeatureLevel());
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+			if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgiDev.GetAddressOf()))) && dxgiDev)
+			{
+				Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+				if (SUCCEEDED(dxgiDev->GetAdapter(adapter.GetAddressOf())) && adapter)
+				{
+					DXGI_ADAPTER_DESC desc{};
+					if (SUCCEEDED(adapter->GetDesc(&desc)))
+					{
+						luidHigh = desc.AdapterLuid.HighPart;
+						luidLow = desc.AdapterLuid.LowPart;
+					}
+				}
+			}
+		}
+		return VpWarmCacheMarker::FormatAdapterEnvTag(luidHigh, luidLow, featureLevel, noCompute);
 	}
 
 	class Controller
@@ -732,7 +758,9 @@ namespace VpContrastRecoveryWarmup
 			}
 
 			// Crossing requested between effective contrast_recovery off and on.
-			const Contract contract = makeContract();
+			Contract contract = makeContract();
+			if (contract.adapterEnvTag.empty() && (context.device != nullptr || context.noCompute))
+				contract.adapterEnvTag = ResolveAdapterEnvTag(context.device, context.noCompute);
 			const std::string key = MakeKey(contract);
 			const std::string label = Label(contract);
 			const double now = Now();
@@ -864,6 +892,25 @@ namespace VpContrastRecoveryWarmup
 			}
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
+			gate.Reset();
+			adopted.clear();
+			hasLastPolarity = false;
+			lastPolarity = false;
+			lastPositiveRecovery = 0.0f;
+			lastBakedRecovery = 0.0f;
+			hasLastFilmStrength = false;
+			lastFilmStrength = 0.0f;
+			pending.store(false, std::memory_order_release);
+			engaged = false;
+			retry = false;
+			lastStatus.clear();
+			loggedKey.clear();
+			submitHoldoff = 0.0;
 		}
 
 		// Re-arms submission on a live renderer returning to VP-V after an Original-pathway Stop().
@@ -904,6 +951,13 @@ namespace VpContrastRecoveryWarmup
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(false);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
+			gate.Reset();
+			adopted.clear();
 			hasLastPolarity = false;
 			lastBakedRecovery = 0.0f;
 			hasLastFilmStrength = false;

@@ -29,6 +29,11 @@ namespace BasicChroma
 			return body.c_str();
 		}
 
+		Module::~Module()
+		{
+			Release(nullptr);
+		}
+
 		bool Module::Apply(pl_gpu gpu, pl_dispatch dispatch, pl_tex src, const Geometry& g, pl_tex& out)
 		{
 			m_error.clear();
@@ -47,6 +52,7 @@ namespace BasicChroma
 			if (m_ownerGpu && m_ownerGpu != gpu)
 			{
 				// SCO-S-3: handle belongs to another pl_gpu that may already be destroyed; forget without dereferencing it.
+				VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserBasicChroma);
 				m_out = nullptr;
 				m_ownerGpu = nullptr;
 				m_declared = ~uint64_t(0);
@@ -74,7 +80,7 @@ namespace BasicChroma
 			VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserBasicChroma);   // MV7
 			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserBasicChroma, false);
 			m_declared = ~uint64_t(0);
-			if (m_out && gpu && (!m_ownerGpu || m_ownerGpu == gpu))
+			if (m_out && gpu && m_ownerGpu == gpu)
 				pl_tex_destroy(gpu, &m_out);
 			else
 				m_out = nullptr;

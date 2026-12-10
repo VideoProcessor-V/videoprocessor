@@ -563,8 +563,16 @@ namespace VpRebase
 
 		const Vpv::Capture::SourcePlaneSet* RebasedFactsOf(const VpSkeleton::AcquireResult& r)
 		{
-			return r.Ok() && r.gpu.textureSet == RebasedFactsTag() && r.gpu.keepAlive
-				? static_cast<const Vpv::Capture::SourcePlaneSet*>(r.gpu.keepAlive.get()) : nullptr;
+			if (!r.Ok() || r.gpu.textureSet != RebasedFactsTag() || !r.gpu.keepAlive)
+				return nullptr;
+			const auto* set = static_cast<const Vpv::Capture::SourcePlaneSet*>(r.gpu.keepAlive.get());
+			State& st = HubState();
+			std::lock_guard<std::mutex> lk(st.mutex);
+			for (const auto& kv : st.rebased)
+				for (const StampedSet& s : kv.second.sets)
+					if (s.set.get() == set)
+						return StampedSetCurrentLocked(kv.second, s) ? set : nullptr;
+			return set;
 		}
 
 		const void* OwnedEntranceOf(const VpSkeleton::AcquireResult& r)

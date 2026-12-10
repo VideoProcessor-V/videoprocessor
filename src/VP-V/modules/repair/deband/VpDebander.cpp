@@ -316,11 +316,15 @@ if (p.x < sz.x && p.y < sz.y) {
         w *= 1.0 - smoothstep(veto_lo, veto_hi, share);
     }
 #endif
+    if ((floatBitsToUint(w) & 0x7f800000u) == 0x7f800000u) w = 0.0;
 #ifdef SPLIT
-    imageStore(dst, p, c + w * (avg - base));
+    vec4 outPix = c + w * (avg - base);
 #else
-    imageStore(dst, p, mix(c, avg, w));
+    vec4 outPix = mix(c, avg, w);
 #endif
+    if (((floatBitsToUint(outPix.x) | floatBitsToUint(outPix.y) | floatBitsToUint(outPix.z)) & 0x7f800000u) == 0x7f800000u)
+        outPix = c;
+    imageStore(dst, p, outPix);
     if (write_w != 0)
         imageStore(w_out, p, vec4(w, 0.0, 0.0, 1.0));
 }
@@ -646,8 +650,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 	bool Module::HoldsTextures() const
 	{
-		if (weightDummy || paramSsboPool.AnyAllocated())
+		if (weightDummy)
 			return true;
+		for (int s = 0; s < kSlots; ++s)
+			if (paramSsboPool[s].AnyAllocated())
+				return true;
 		for (int s = 0; s < kSlots; ++s)
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 				if (out[s][p] || guard[s][p])
@@ -699,7 +706,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			for (int p = 0; p < PL_MAX_PLANES; ++p)
 				weight[i][p] = nullptr;
 		weightDummy = nullptr;
-		paramSsboPool.Forget();
+		for (int s = 0; s < kSlots; ++s)
+			paramSsboPool[s].Forget();
 		ownerGpu = nullptr;
 		weightSequence = 0;
 		prevValid = false;
@@ -745,10 +753,13 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				if (guard[s][p] && sameGpu) pl_tex_destroy(gpu, &guard[s][p]);
 				guard[s][p] = nullptr;
 			}
-		if (sameGpu)
-			paramSsboPool.Destroy(gpu);
-		else
-			paramSsboPool.Forget();
+		for (int s = 0; s < kSlots; ++s)
+		{
+			if (sameGpu)
+				paramSsboPool[s].Destroy(gpu);
+			else
+				paramSsboPool[s].Forget();
+		}
 		ownerGpu = nullptr;
 		weightSequence = 0;
 		prevValid = false;
@@ -794,8 +805,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		if (ownerGpu != nullptr && ownerGpu != gpu)
 			ForgetGpuHandles();
 		ownerGpu = gpu;
-		paramSsboPool.BeginFrame();
 		slot = (std::max)(0, (std::min)(slot, kSlots - 1));
+		paramSsboPool[slot].BeginFrame();
 		const bool mainFrame = slot == 0;
 		const StatusScope resolvedScope = ResolveStatusScope(slot, statusScope);
 		const pl_tex luma = source.planes[0].texture;
@@ -1226,11 +1237,19 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					if (frameCropNote.empty() && (!cropNoteP11.empty() || !cropNoteP12.empty()))
 						frameCropNote = cropNoteP11 + (cropNoteP11.empty() || cropNoteP12.empty() ? "" : "; ")
 							+ (cropNoteP12.empty() ? "" : "P12 crop: ") + cropNoteP12;
-					memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
-						Vpv::Regions::EdgeMapVariantFor(lw, lh, lumaRect));
-					pl_tex emc = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
-						? static_cast<pl_tex>(memoEdgeMap.gpu.resource != nullptr ? memoEdgeMap.gpu.resource : memoEdgeMap.gpu.view) : nullptr;
-					if (emc != nullptr && emc->params.sampleable && emc->params.w == lw && emc->params.h == lh)
+					auto tryCropEdgeMap = [&](int askW, int askH, const GrainSplit::Gpu::ActiveRect& askRect) -> pl_tex {
+						memoEdgeMap = params.memo->Acquire(VpSkeleton::kEdgeMap, params.sequence, VpSkeleton::AcquireForm::Gpu,
+							Vpv::Regions::EdgeMapVariantFor(askW, askH, askRect));
+						pl_tex cand = (memoEdgeMap.Ok() && memoEdgeMap.gpu.Valid())
+							? static_cast<pl_tex>(memoEdgeMap.gpu.resource != nullptr ? memoEdgeMap.gpu.resource : memoEdgeMap.gpu.view) : nullptr;
+						if (cand != nullptr && cand->params.sampleable && cand->params.w == askW && cand->params.h == askH)
+							return cand;
+						return nullptr;
+					};
+					pl_tex emc = tryCropEdgeMap(nativeW, nativeH, nativeRect);
+					if (emc == nullptr && (lw != nativeW || lh != nativeH))
+						emc = tryCropEdgeMap(lw, lh, lumaRect);
+					if (emc != nullptr)
 					{
 						edgeMapTex = emc;
 						++edgeMapHits;
@@ -1936,7 +1955,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			const char* debandDesc = useHold ?
 				(useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
-			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailedWithParamSsboOverflow(gpu, dispatch, paramSsboPool,
+			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailedWithParamSsboOverflow(gpu, dispatch, paramSsboPool[slot],
 				debandDesc, headerScratch.c_str(), BODY,
 				descScratch.data(), static_cast<int>(descScratch.size()), v, nv, (w + 15) / 16, (h + 15) / 16);
 			if (debandStatus != VpvGpu::PassStatus::Ok)

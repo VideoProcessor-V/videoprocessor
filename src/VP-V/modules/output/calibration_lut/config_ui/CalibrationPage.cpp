@@ -646,13 +646,12 @@ void CalibrationPage::Run(State& st, const QString& command, const QString& argu
         outcome->text = QString::fromStdString(status);
         outcome->error = QString::fromStdString(error);
     });
-    worker->setParent(st.kit->window());
     st.rpcThread = worker;
     State* const stp = &st;
+    QObject::connect(worker, &QThread::finished, worker, &QObject::deleteLater);
     QObject::connect(worker, &QThread::finished, st.context, [this, stp, worker, outcome, command]()
     {
         if (stp->rpcThread == worker) stp->rpcThread = nullptr;
-        worker->deleteLater();
         Apply(*stp, outcome->ok ? outcome->text : QString(),
             outcome->ok ? QString() : outcome->error, command);
     });
@@ -767,7 +766,7 @@ void CalibrationPage::Apply(State& st, const QString& text, const QString& error
                 s.value(QStringLiteral("display_types")).replace(QLatin1Char('\n'), QStringLiteral("; "))
                     .replace(QLatin1Char('|'), QStringLiteral(" = "))));
     // The run changed the configuration VP uses: reload it here too.
-    if (state == QStringLiteral("applied") && previous != QStringLiteral("applied") && command == QStringLiteral("status"))
+    if (state == QStringLiteral("applied") && (previous != QStringLiteral("applied") || command == QStringLiteral("apply")))
     {
         st.kit->setStatus(s.value(QStringLiteral("kind")) == QStringLiteral("calibration") || s.value(QStringLiteral("kind")).isEmpty() ?
             QStringLiteral("Calibration applied: VP attached the new LUTs. Reloading the configuration.") :

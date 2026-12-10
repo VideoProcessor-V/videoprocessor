@@ -470,6 +470,9 @@ color = acc;
 		}
 		ownerGpu = gpu;
 
+		const bool hasExplicitCrop = (src.x0 != 0.0f || src.y0 != 0.0f || src.x1 != 0.0f || src.y1 != 0.0f);
+		if (hasExplicitCrop && !(src.x1 > src.x0 && src.y1 > src.y0))
+			return fail("invalid source crop rectangle");
 		const float sx0 = (src.x1 > src.x0 && src.y1 > src.y0) ? src.x0 : 0.0f;
 		const float sy0 = (src.x1 > src.x0 && src.y1 > src.y0) ? src.y0 : 0.0f;
 		const float sx1 = (src.x1 > src.x0 && src.y1 > src.y0) ? src.x1 : static_cast<float>(src.tex->params.w);
@@ -544,7 +547,11 @@ color = acc;
 			{
 				bool tempFellBackTo16 = false;
 				if (pl_fmt f = SelectFloatFormat(gpu, fmt->num_components, Precision::F32, false, tempFellBackTo16))
+				{
+					if (tempFellBackTo16 && newNote.empty())
+						newNote = "scaler intermediate: half float (f32 not renderable)";
 					return f;
+				}
 				if (newNote.empty())
 					newNote = "scaler intermediate: target format (no renderable float format)";
 			}

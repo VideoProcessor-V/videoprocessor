@@ -1130,8 +1130,11 @@ namespace EntranceSegment
 		{
 			BindHost(cf.host);
 			// Bridge B's luma + chroma planes into kP13SourceRing (0 extra VRAM) if not already offered by EntranceHostMembers.inl.
-			if (!Vpv::Capture::SourcePlanes::Find(cf.host, nextSequence) && rawB.planes[0].texture != nullptr)
-				OfferBPlanes(cf.host, nextSequence, 0, rawB);
+			{
+				const auto existingB = Vpv::Capture::SourcePlanes::Find(cf.host, nextSequence);
+				if ((!existingB || existingB->generation < 0) && rawB.planes[0].texture != nullptr)
+					OfferBPlanes(cf.host, nextSequence, 0, rawB);
+			}
 			// B-04: during the 1.0 s LowestLeadSample startup warm-up, the sealed queue window may not yet admit
 			// nextSequence > lastSeal_. Probe admission read-only before Acquire so we never poison lastCause_ with
 			// false NotQueued / NotPlannedAhead "Fallbacks engaged" entries, and record any warm-up bypass visibly.
@@ -1253,10 +1256,13 @@ namespace EntranceSegment
 		const TextureRestore::Params savedRestore = textureRestoreParams;
 		Host::Field bField = host.FieldOf(bSequence);
 		// H-02: acquire optional kP3AnalysisField ONLY here (stateful entrance, after FieldAhead succeeded).
-		if (acquireP3 && *acquireP3)
+		if (!bField.field && acquireP3 && *acquireP3)
 		{
 			if (pl_tex p3Tex = static_cast<pl_tex>((*acquireP3)(bSequence)))
+			{
 				bField.field = p3Tex;
+				bField.grainError = nullptr;
+			}
 		}
 		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
 		VpSkeleton::SkeletonMemo* bMemo = cf.Valid() ? Vpv::Skeleton::MemoForHost(cf.host, bSequence).memo.get() : nullptr;
@@ -1990,6 +1996,12 @@ namespace EntranceSegment
 			aheadPulse.memo = nextMemo;
 			VpDebander::Params aheadDeband = b.vpDebandParams ? *b.vpDebandParams : VpDebander::Params();
 			aheadDeband.memo = nextMemo;
+			if (cf.Valid() && next.sequence != 0)
+			{
+				const auto existingNext = Vpv::Capture::SourcePlanes::Find(cf.host, next.sequence);
+				if (!existingNext || existingNext->generation < 0)
+					OfferBPlanes(cf.host, next.sequence, 0, nextFrame);
+			}
 			if (!b.detailPulse->MeasureAhead(host.Gpu(), dispatch, nextFrame, next.sequence, aheadPulse,
 				lookAheadDebander, b.vpDebandParams ? &aheadDeband : nullptr) &&
 				lookAheadDebander && lookAheadDebander->Failures() > 0 && lookAheadDebander->LastFailureError() != debandFailLogged)

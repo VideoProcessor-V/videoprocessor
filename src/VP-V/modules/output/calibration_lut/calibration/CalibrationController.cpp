@@ -168,6 +168,8 @@ namespace Calibration
 		std::shared_ptr<RendererPatternSink> currentSink;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
+			if (starting)
+				startCancel = true;
 			current = session;
 			currentSink = sink;
 		}
@@ -193,6 +195,8 @@ namespace Calibration
 		std::shared_ptr<RendererPatternSink> currentSink;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
+			if (starting)
+				startCancel = true;
 			current = session;
 			currentSink = sink;
 		}
@@ -493,6 +497,17 @@ namespace Calibration
 		}
 
 		auto newSink = std::make_shared<RendererPatternSink>(hooks.renderer);
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			sink = newSink;
+			if (startCancel || stopping.load())
+			{
+				newSink->Block();
+				sink.reset();
+				starting = false;
+				return;
+			}
+		}
 		double floor = 0.0;
 		std::unique_ptr<IMeter> meter = CreateMeter(settings, *newSink, floor, error);
 		if (!meter)

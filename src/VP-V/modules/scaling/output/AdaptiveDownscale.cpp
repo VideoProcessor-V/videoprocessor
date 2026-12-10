@@ -406,6 +406,8 @@ if (q.x < size.x && q.y < size.y) {
 #define STABILISE_AND_STORE { \
     const vec3 kr = AD_KW; \
     float r = dot(o.rgb, kr) - dot(fa.rgb, kr); \
+    if (ad_nonfinite(r)) r = 0.0; \
+    r = clamp(r, -65504.0, 65504.0); \
     float rs = r; \
     vec2 sps = rs_crop.xy + (s - src_origin) / src_size * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
@@ -457,12 +459,12 @@ float rs_code(float y)
 {
     y = max(y, 0.0);
     if (rs_trc < 0.5)
-        return max(pow(y / rs_a, 1.0 / rs_g) - rs_b, 0.0);
+        return max(pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) - rs_b, 0.0);
     if (rs_trc < 1.5) {
         float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
         return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
     }
-    float v = pow(y / rs_a, 1.0 / rs_g) * 12.0;
+    float v = pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) * 12.0;
     float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
     return (x - rs_b) / max(1.0 - rs_b, 1e-6);
 }
@@ -506,6 +508,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 #define STABILISE_AND_STORE { \
     const vec3 kr = AD_KW; \
     float r = dot(o.rgb, kr) - dot(fa.rgb, kr); \
+    if (ad_nonfinite(r)) r = 0.0; \
+    r = clamp(r, -65504.0, 65504.0); \
     float rs = r; \
     vec2 sps = rs_crop.xy + (s - src_origin) / src_size * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
@@ -532,6 +536,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         ivec2 psz = textureSize(rs_prev, 0); \
         float rp = texelFetch(rs_prev, clamp(ivec2(floor(qprev)), ivec2(0), psz - ivec2(1)), 0).r; \
+        if (ad_nonfinite(rp)) rp = r; \
+        rp = clamp(rp, -65504.0, 65504.0); \
         float rs_held = mix(rp, r, rs_alpha); \
         float grainy = clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0); \
         rs_held = mix(rs_held, r, smoothstep(0.25, 0.75, grainy)); \
@@ -544,6 +550,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
             rs_held = r + clamp(rs_held - r, -lim, lim); \
         } \
         rs = mix(r, rs_held, hold_gate); \
+        if (ad_nonfinite(rs)) rs = r; \
+        rs = clamp(rs, -65504.0, 65504.0); \
     } \
     o.rgb += vec3(rs - r); \
     imageStore(rs_out, q, vec4(rs, 0.0, 0.0, 1.0)); \

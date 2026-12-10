@@ -158,7 +158,10 @@ namespace Gpu
 		Homography3x3 cameraHomography;          // Optional P7 3x3 camera homography (sited coded->luma->H->coded on Camera cells)
 		bool hasCameraHomography = false;        // Pass 4 convenience mirror of cameraHomography.valid
 		int frameSpan = 1;                       // Pass 4 frame separation |t_cur - t_ref| for per-frame speed normalization
+		uint64_t cleanSeq = 0;                   // Optional source sequence of cleanUvTex for anchor deduplication across ring slots
+		bool hasCleanSeq = false;
 
+		void SetCleanSeq(uint64_t seq) { cleanSeq = seq; hasCleanSeq = true; }
 		bool HasCameraHomography() const { return hasCameraHomography || cameraHomography.valid; }
 		Homography3x3 ResolvedCameraHomography() const
 		{
@@ -571,6 +574,9 @@ namespace Gpu
 		pl_tex inCleanUvTex_ = nullptr;
 		pl_tex inRefUvTex_ = nullptr;
 		pl_tex chromaAnchorUvTex_ = nullptr;
+		pl_tex chromaAnchorSourceTex_ = nullptr;
+		uint64_t chromaAnchorSeq_ = 0;
+		bool hasChromaAnchorSeq_ = false;
 		bool hasChromaAnchor_ = false;
 		int chromaAnchorW_ = 0;
 		int chromaAnchorH_ = 0;

@@ -142,7 +142,7 @@ namespace Hdr10PlusCurve
 			return fail("ST 2094-40 OOTF not present");
 		if (ootf.numAnchors > SceneHdr10PlusOotf::kMaxAnchors)
 			return fail("num_bezier_curve_anchors exceeds 15");
-		if (!std::isfinite(ootf.targetLuma) || ootf.targetLuma < 0.0f || ootf.targetLuma > 10000.0f)
+		if (!std::isfinite(ootf.targetLuma) || ootf.targetLuma <= 0.0f || ootf.targetLuma > 10000.0f)
 			return fail("targeted_system_display_maximum_luminance out of [0, 10000] nits");
 		if (!InUnit(ootf.kneeX) || !InUnit(ootf.kneeY))
 			return fail("knee_point out of [0, 1]");

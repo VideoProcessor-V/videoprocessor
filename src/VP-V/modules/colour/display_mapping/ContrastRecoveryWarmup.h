@@ -149,6 +149,7 @@ namespace VpContrastRecoveryWarmup
 		bool hasExtendedRangeRestore = false;
 		bool hasUntwinnedColorHook = false;
 		unsigned long long liveHooksSignature = 0;
+		std::string adapterEnvTag;
 	};
 
 	namespace detail
@@ -305,6 +306,8 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(c.hasExtendedRangeRestore ? 1 : 0);
 		sink.Int(c.hasUntwinnedColorHook ? 1 : 0);
 		sink.Int(static_cast<long long>(c.liveHooksSignature));
+		if (!c.adapterEnvTag.empty())
+			sink.Text(c.adapterEnvTag.c_str());
 		return true;
 	}
 

@@ -626,6 +626,11 @@ if (p.x < size.x && p.y < size.y) {
 		result.crop.y0 = static_cast<float>(source.crop.y0 * factorY);
 		result.crop.x1 = static_cast<float>(source.crop.x1 * factorX);
 		result.crop.y1 = static_cast<float>(source.crop.y1 * factorY);
+		if (!kernelUsed)
+		{
+			if (textures[slot][0]) pl_tex_destroy(gpu, &textures[slot][0]);
+			if (inverseTemp[slot]) pl_tex_destroy(gpu, &inverseTemp[slot]);
+		}
 		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
 			slotPlanes[slot][plane] = plane < result.num_planes ? result.planes[plane].texture : nullptr;
 		out = result;

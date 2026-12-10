@@ -157,13 +157,15 @@ vec3 ap_inverse(float J, float M, float h)
     if (t > 1e-12) {
         if (abs(sn) >= abs(cs)) {
             float p4 = p1 / sn;
-            b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-                (p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+            float den = p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0);
+            if ((sn >= 0.0 ? den : -den) <= 1e-9) return vec3(-1.0);
+            b = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
             a = b * (cs / sn);
         } else {
             float p5 = p1 / cs;
-            a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-                (p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+            float den = p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs);
+            if ((cs >= 0.0 ? den : -den) <= 1e-9) return vec3(-1.0);
+            a = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
             b = a * (sn / cs);
         }
     }
@@ -181,8 +183,16 @@ float ap_upper()
     return apx_pq > 0.5 ? 10000.0 / max(apx_ref_nits, 1e-6) : 1.0;
 }
 
+bool ap_finite3(vec3 c)
+{
+    return (floatBitsToUint(c.r) & 0x7f800000u) != 0x7f800000u &&
+           (floatBitsToUint(c.g) & 0x7f800000u) != 0x7f800000u &&
+           (floatBitsToUint(c.b) & 0x7f800000u) != 0x7f800000u;
+}
+
 bool ap_out_of_range(vec3 c)
 {
+    if (!ap_finite3(c)) return true;
     float upper = ap_upper();
     return !(c.r >= -1e-4 && c.r <= upper + 1e-4 &&
              c.g >= -1e-4 && c.g <= upper + 1e-4 &&
@@ -212,11 +222,11 @@ vec3 ap_eval_core(vec3 inRange, out bool wasOor)
             }
         }
         vec3 bisected = fromXyz * ap_inverse(jmh.x, lo, jmh.z) * 0.01;
-        if (foundInRange) {
+        if (foundInRange && ap_finite3(bisected)) {
             outLin = bisected;
         } else {
-            bool origFinite = all(greaterThanEqual(outLin, vec3(-1e30))) && all(lessThanEqual(outLin, vec3(1e30)));
-            outLin = clamp(origFinite ? outLin : bisected, vec3(0.0), vec3(ap_upper()));
+            vec3 fallbackLin = ap_finite3(outLin) ? outLin : (ap_finite3(bisected) ? bisected : vec3(0.0));
+            outLin = clamp(fallbackLin, vec3(0.0), vec3(ap_upper()));
         }
     }
     return vec3(ap_from_rel(outLin.r), ap_from_rel(outLin.g), ap_from_rel(outLin.b));
@@ -1470,6 +1480,8 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		{
 			m_hasKey = false;
 			m_bakedProbes.Reset();
+			if (m_bake) { pl_tex_destroy(gpu, &m_bake); m_bake = nullptr; }
+			if (m_lut) { pl_tex_destroy(gpu, &m_lut); m_lut = nullptr; }
 			RecordFallback("CAM16 3D LUT fallback: rgba32f 3D storage texture unavailable");
 			return nullptr;
 		}
@@ -1503,6 +1515,8 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		{
 			m_hasKey = false;
 			m_bakedProbes.Reset();
+			if (m_bake) { pl_tex_destroy(gpu, &m_bake); m_bake = nullptr; }
+			if (m_lut) { pl_tex_destroy(gpu, &m_lut); m_lut = nullptr; }
 			RecordFallback("CAM16 3D LUT fallback: bake pass 1 failed");
 			return nullptr;
 		}
@@ -1522,6 +1536,8 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		{
 			m_hasKey = false;
 			m_bakedProbes.Reset();
+			if (m_bake) { pl_tex_destroy(gpu, &m_bake); m_bake = nullptr; }
+			if (m_lut) { pl_tex_destroy(gpu, &m_lut); m_lut = nullptr; }
 			RecordFallback("CAM16 3D LUT fallback: certification pass 2 failed");
 			return nullptr;
 		}

@@ -172,7 +172,12 @@ namespace Vpv
 			{
 				mode_.store(GrainLevel::GrainSeparationMode::Off, std::memory_order_release);
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
+				{
+					GrainSplit::LevelGpu::TemporalRuntimeConfig offCfg;
+					offCfg.mode = GrainLevel::GrainSeparationMode::Off;
+					gm->SetTemporalConfigForHost(host, offCfg);
 					gm->ForgetTemporalHistory(host);
+				}
 				ReleaseFallbacks(syncFallback);
 			}
 

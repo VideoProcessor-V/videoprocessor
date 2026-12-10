@@ -112,7 +112,7 @@ namespace OutputEncodingRepair
 		pl_hook_res res{};
 		res.output = PL_HOOK_SIG_TEX;
 		res.tex = out;
-		res.repr = params->repr;
+		res.repr = target;
 		res.color = params->color;
 		res.components = params->components;
 		res.rect = params->rect;

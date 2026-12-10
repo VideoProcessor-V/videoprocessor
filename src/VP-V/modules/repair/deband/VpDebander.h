@@ -151,7 +151,7 @@ namespace VpDebander
 		pl_tex weight[2][PL_MAX_PLANES] = {};   // blur weights (slot 0): this source frame's and the previous one's
 		pl_tex weightDummy = nullptr;           // 1x1 r32f sink bound on non-main slots (reuses the compiled shader, no cold compile)
 		pl_tex guard[kSlots][PL_MAX_PLANES] = {};   // grainGuard: the spatial grain share per 16x16 block
-		VpvGpu::ParamSsboPool paramSsboPool;
+		VpvGpu::ParamSsboPool paramSsboPool[kSlots];
 		void ForgetGpuHandles();
 		static StatusScope ResolveStatusScope(int slot, StatusScope scope);
 		bool ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& out, int slot,

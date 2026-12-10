@@ -70,6 +70,7 @@ namespace CalibrationLutStage
 
 	void Hook::Release()
 	{
+		failures = 0;
 		pl_shader_obj_destroy(&state);
 		if (gpu && slopeTex)
 			pl_tex_destroy(gpu, &slopeTex);

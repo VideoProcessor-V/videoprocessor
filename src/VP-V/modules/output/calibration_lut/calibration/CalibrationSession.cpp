@@ -860,7 +860,10 @@ namespace Calibration
 				review << " Display drift during the run: " << Fixed(status.driftPercent, 2) << "% (corrected).";
 		}
 		std::string report = FormatReportHtml(environment.displayName, model, verified ? &verify : nullptr, journal);
-		WriteTextFile(folder.reportHtml, report, error);
+		{
+			std::string reportWriteError;
+			WriteTextFile(folder.reportHtml, report, reportWriteError);
+		}
 		std::lock_guard<std::mutex> g(mutex);
 		status.step = SessionStep::Review;
 		status.review = review.str();

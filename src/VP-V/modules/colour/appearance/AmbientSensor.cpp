@@ -79,6 +79,7 @@ namespace Ambient
 			stopping = false;
 			status = "starting";
 		}
+		running.store(true, std::memory_order_release);
 		worker = std::thread(&SensorReader::Run, this);
 	}
 
@@ -97,6 +98,7 @@ namespace Ambient
 		wake.notify_all();
 		if (worker.joinable())
 			worker.join();
+		running.store(false, std::memory_order_release);
 	}
 
 	bool SensorReader::Newest(uint64_t& sequence, double& lux) const
@@ -107,6 +109,18 @@ namespace Ambient
 		sequence = readingSequence;
 		lux = readingLux;
 		return true;
+	}
+
+	std::string SensorReader::Port() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return portName;
+	}
+
+	int SensorReader::Baud() const
+	{
+		std::lock_guard<std::mutex> guard(mutex);
+		return baudRate;
 	}
 
 	std::string SensorReader::Status() const
@@ -135,6 +149,19 @@ namespace Ambient
 
 	void SensorReader::Run()
 	{
+		std::string localPortName;
+		int localBaudRate = 115200;
+		PortFactory localFactory;
+		Timing localTiming;
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			if (stopping)
+				return;
+			localPortName = portName;
+			localBaudRate = baudRate;
+			localFactory = factory;
+			localTiming = timing;
+		}
 		for (;;)
 		{
 			{
@@ -142,16 +169,16 @@ namespace Ambient
 				if (stopping)
 					return;
 			}
-			std::unique_ptr<LedDrive::ISerialPort> port = factory ? factory() : nullptr;
+			std::unique_ptr<LedDrive::ISerialPort> port = localFactory ? localFactory() : nullptr;
 			std::string error;
-			if (!port || !port->Open(portName, baudRate, error))
+			if (!port || !port->Open(localPortName, localBaudRate, error))
 			{
-				SetStatus(portName + ": cannot open" + (error.empty() ? std::string() : " (" + error + ")"));
-				if (WaitStop(timing.retryMs))
+				SetStatus(localPortName + ": cannot open" + (error.empty() ? std::string() : " (" + error + ")"));
+				if (WaitStop(localTiming.retryMs))
 					return;
 				continue;
 			}
-			SetStatus(portName + " open, waiting for readings");
+			SetStatus(localPortName + " open, waiting for readings");
 			port->DiscardInput();
 			auto lastLine = std::chrono::steady_clock::now();
 			bool reading = false;
@@ -166,7 +193,7 @@ namespace Ambient
 					}
 				}
 				std::string line;
-				const bool complete = port->ReadLine(timing.readTimeoutMs, line);
+				const bool complete = port->ReadLine(localTiming.readTimeoutMs, line);
 				const auto now = std::chrono::steady_clock::now();
 				double lux = 0.0;
 				if (complete && ParseLuxLine(line, lux))
@@ -178,20 +205,20 @@ namespace Ambient
 						readingLux = lux;
 					}
 					if (!reading)
-						SetStatus(portName + " reading");
+						SetStatus(localPortName + " reading");
 					reading = true;
 				}
 				else if (complete)
 					lastLine = now;   // a banner or comment: the device is there
 				if (!port->IsOpen() ||
-					std::chrono::duration_cast<std::chrono::milliseconds>(now - lastLine).count() > timing.silenceReopenMs)
+					std::chrono::duration_cast<std::chrono::milliseconds>(now - lastLine).count() > localTiming.silenceReopenMs)
 				{
-					SetStatus(portName + ": no readings, reopening");
+					SetStatus(localPortName + ": no readings, reopening");
 					port->Close();
 					break;
 				}
 			}
-			if (WaitStop(timing.retryMs))
+			if (WaitStop(localTiming.retryMs))
 				return;
 		}
 	}

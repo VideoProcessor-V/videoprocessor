@@ -136,6 +136,109 @@ namespace TdV2
 		return out;
 	}
 
+	namespace DetailSharedCrop
+	{
+		inline bool HasActiveCropWindow(int prodW, int prodH, float cropOriginX, float cropOriginY,
+			int cropW, int cropH, int frameRasterW, int frameRasterH, double& outScaleX, double& outScaleY,
+			double& outOriginX, double& outOriginY)
+		{
+			const double ox = std::isfinite(cropOriginX) ? (std::max)(0.0, static_cast<double>(cropOriginX)) : 0.0;
+			const double oy = std::isfinite(cropOriginY) ? (std::max)(0.0, static_cast<double>(cropOriginY)) : 0.0;
+			if (prodW <= 0 || prodH <= 0 || cropW <= 0 || cropH <= 0)
+				return false;
+			const int effFrameW = frameRasterW > 0 ? frameRasterW : prodW;
+			const int effFrameH = frameRasterH > 0 ? frameRasterH : prodH;
+			if (effFrameW <= 0 || effFrameH <= 0)
+				return false;
+			const bool cropped = (ox > 0.0 || oy > 0.0 || cropW != effFrameW || cropH != effFrameH);
+			if (!cropped)
+				return false;
+			outScaleX = static_cast<double>(prodW) / static_cast<double>(effFrameW);
+			outScaleY = static_cast<double>(prodH) / static_cast<double>(effFrameH);
+			outOriginX = ox;
+			outOriginY = oy;
+			return true;
+		}
+
+		template <class On>
+		inline CellMask ResampleCellsWindow(int sw, int sh, int srcCellPx, int dw, int dh,
+			int cropW, int cropH, double originX, double originY, double scaleX, double scaleY, On on)
+		{
+			CellMask out;
+			if (sw <= 0 || sh <= 0 || srcCellPx <= 0 || dw <= 0 || dh <= 0)
+				return out;
+			out.cellsW = dw;
+			out.cellsH = dh;
+			out.cells.assign(size_t(dw) * size_t(dh), uint8_t(0));
+			const double tdCell = static_cast<double>(QualityPattern::kBlockGridCellEdge);
+			for (int dy = 0; dy < dh; ++dy)
+			{
+				const double fy0 = originY + static_cast<double>(dy) * tdCell;
+				const double fy1 = originY + (std::min)(static_cast<double>(cropH), static_cast<double>(dy + 1) * tdCell);
+				const double py0 = fy0 * scaleY;
+				const double py1 = (std::max)(py0 + 1e-6, fy1 * scaleY);
+				const int y0 = (std::max)(0, (std::min)(sh - 1, static_cast<int>(std::floor(py0 / srcCellPx))));
+				const int y1 = (std::max)(y0 + 1, (std::min)(sh, static_cast<int>(std::ceil(py1 / srcCellPx))));
+				for (int dx = 0; dx < dw; ++dx)
+				{
+					const double fx0 = originX + static_cast<double>(dx) * tdCell;
+					const double fx1 = originX + (std::min)(static_cast<double>(cropW), static_cast<double>(dx + 1) * tdCell);
+					const double px0 = fx0 * scaleX;
+					const double px1 = (std::max)(px0 + 1e-6, fx1 * scaleX);
+					const int x0 = (std::max)(0, (std::min)(sw - 1, static_cast<int>(std::floor(px0 / srcCellPx))));
+					const int x1 = (std::max)(x0 + 1, (std::min)(sw, static_cast<int>(std::ceil(px1 / srcCellPx))));
+					bool any = false;
+					for (int sy = y0; sy < y1 && !any; ++sy)
+						for (int sx = x0; sx < x1 && !any; ++sx)
+							any = on(sx, sy);
+					out.cells[size_t(dy) * size_t(dw) + size_t(dx)] = any ? uint8_t(1) : uint8_t(0);
+				}
+			}
+			return out;
+		}
+
+		template <class ValueAt>
+		inline std::vector<double> ResampleCellsMinDoubleWindow(int sw, int sh, int srcCellPx, int dw, int dh,
+			int cropW, int cropH, double originX, double originY, double scaleX, double scaleY, ValueAt valueAt)
+		{
+			std::vector<double> out;
+			if (sw <= 0 || sh <= 0 || srcCellPx <= 0 || dw <= 0 || dh <= 0)
+				return out;
+			out.assign(size_t(dw) * size_t(dh), 1.0);
+			const double tdCell = static_cast<double>(QualityPattern::kBlockGridCellEdge);
+			for (int dy = 0; dy < dh; ++dy)
+			{
+				const double fy0 = originY + static_cast<double>(dy) * tdCell;
+				const double fy1 = originY + (std::min)(static_cast<double>(cropH), static_cast<double>(dy + 1) * tdCell);
+				const double py0 = fy0 * scaleY;
+				const double py1 = (std::max)(py0 + 1e-6, fy1 * scaleY);
+				const int y0 = (std::max)(0, (std::min)(sh - 1, static_cast<int>(std::floor(py0 / srcCellPx))));
+				const int y1 = (std::max)(y0 + 1, (std::min)(sh, static_cast<int>(std::ceil(py1 / srcCellPx))));
+				for (int dx = 0; dx < dw; ++dx)
+				{
+					const double fx0 = originX + static_cast<double>(dx) * tdCell;
+					const double fx1 = originX + (std::min)(static_cast<double>(cropW), static_cast<double>(dx + 1) * tdCell);
+					const double px0 = fx0 * scaleX;
+					const double px1 = (std::max)(px0 + 1e-6, fx1 * scaleX);
+					const int x0 = (std::max)(0, (std::min)(sw - 1, static_cast<int>(std::floor(px0 / srcCellPx))));
+					const int x1 = (std::max)(x0 + 1, (std::min)(sw, static_cast<int>(std::ceil(px1 / srcCellPx))));
+					double lo = 1.0;
+					for (int sy = y0; sy < y1; ++sy)
+					{
+						for (int sx = x0; sx < x1; ++sx)
+						{
+							const double v = valueAt(sx, sy);
+							if (v < lo)
+								lo = v;
+						}
+					}
+					out[size_t(dy) * size_t(dw) + size_t(dx)] = lo;
+				}
+			}
+			return out;
+		}
+	}
+
 	// ---- P16: the shared coding-evidence summary as TD's coding-grid source ----
 	// The summary is per FRAME (ReduceGpuBlocks of the fused P16 grids), so the grid carries no cells: the frame values are filled with the
 	// same law the P15 producer uses (it IS that function: QualityPatternProducer::BuildEvidence), and the per-cell
@@ -215,7 +318,8 @@ namespace TdV2
 	};
 
 	// `view` = the kFaceMask CPU form (data null = absent). `faceDetectOn` = the face_detect setting (shapes only the visible wording).
-	inline FaceMaskCellsResult FaceMaskCellsFrom(const FaceMask::View& view, const TdCellGrid& td, bool faceDetectOn, StandInRegistry* standIns)
+	inline FaceMaskCellsResult FaceMaskCellsFrom(const FaceMask::View& view, const TdCellGrid& td, bool faceDetectOn, StandInRegistry* standIns,
+		float cropOriginX = 0.0f, float cropOriginY = 0.0f, int cropW = 0, int cropH = 0, int frameRasterW = 0, int frameRasterH = 0)
 	{
 		FaceMaskCellsResult r;
 		if (view.data == nullptr)
@@ -234,8 +338,18 @@ namespace TdV2
 		}
 		const uint8_t* cells = view.Cells();
 		const int sw = view.grid.CellsW();
-		r.mask = ResampleCells(sw, view.grid.CellsH(), td.cellsW, td.cellsH,
-			[cells, sw](int x, int y) { return cells[size_t(y) * size_t(sw) + size_t(x)] >= kFaceCellMaskedU8; });
+		const auto isMasked = [cells, sw](int x, int y) { return cells[size_t(y) * size_t(sw) + size_t(x)] >= kFaceCellMaskedU8; };
+		double scaleX = 1.0, scaleY = 1.0, ox = 0.0, oy = 0.0;
+		if (DetailSharedCrop::HasActiveCropWindow(view.grid.width, view.grid.height, cropOriginX, cropOriginY,
+				cropW, cropH, frameRasterW, frameRasterH, scaleX, scaleY, ox, oy))
+		{
+			r.mask = DetailSharedCrop::ResampleCellsWindow(sw, view.grid.CellsH(), FaceMask::kCellPx, td.cellsW, td.cellsH,
+				cropW, cropH, ox, oy, scaleX, scaleY, isMasked);
+		}
+		else
+		{
+			r.mask = ResampleCells(sw, view.grid.CellsH(), td.cellsW, td.cellsH, isMasked);
+		}
 		r.produced = r.mask.Valid();
 		r.detectorRan = view.DetectorRan();
 		r.faces = view.FaceCount();
@@ -257,7 +371,8 @@ namespace TdV2
 
 	// `bytes` = the kFocusMap CPU form (g.gw x g.gh blocks of FocusMap::kBytesPerBlock); null / another size = absent.
 	inline FocusCellsResult FocusCellsFrom(const FocusMap::Geometry& g, const uint8_t* bytes, size_t byteLen, const TdCellGrid& td,
-		StandInRegistry* standIns)
+		StandInRegistry* standIns, float cropOriginX = 0.0f, float cropOriginY = 0.0f, int cropW = 0, int cropH = 0,
+		int frameRasterW = 0, int frameRasterH = 0)
 	{
 		FocusCellsResult r;
 		const size_t expected = g.Blocks() * size_t(FocusMap::kBytesPerBlock);
@@ -287,8 +402,20 @@ namespace TdV2
 			const double conf = (std::max)(0.0, (std::min)(1.0, static_cast<double>(b.confidence)));
 			return (std::max)(0.0, (std::min)(1.0, 1.0 - conf * def));
 		};
-		r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);
-		r.inFocusConf = ResampleCellsMinDouble(g.gw, g.gh, td.cellsW, td.cellsH, blockInFocus);
+		double scaleX = 1.0, scaleY = 1.0, ox = 0.0, oy = 0.0;
+		if (g.block > 0 && DetailSharedCrop::HasActiveCropWindow(g.width, g.height, cropOriginX, cropOriginY,
+				cropW, cropH, frameRasterW, frameRasterH, scaleX, scaleY, ox, oy))
+		{
+			r.focusChange = DetailSharedCrop::ResampleCellsWindow(g.gw, g.gh, g.block, td.cellsW, td.cellsH,
+				cropW, cropH, ox, oy, scaleX, scaleY, changed);
+			r.inFocusConf = DetailSharedCrop::ResampleCellsMinDoubleWindow(g.gw, g.gh, g.block, td.cellsW, td.cellsH,
+				cropW, cropH, ox, oy, scaleX, scaleY, blockInFocus);
+		}
+		else
+		{
+			r.focusChange = ResampleCells(g.gw, g.gh, td.cellsW, td.cellsH, changed);
+			r.inFocusConf = ResampleCellsMinDouble(g.gw, g.gh, td.cellsW, td.cellsH, blockInFocus);
+		}
 		r.produced = r.focusChange.Valid() && r.inFocusConf.size() == td.Cells();
 		r.note = "focus map: " + std::to_string(r.focusChange.Count()) + " focus-change cells";
 		return r;

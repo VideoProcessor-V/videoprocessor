@@ -80,6 +80,9 @@ namespace SigmaDeltaDomain
 	// The input-side whole-code snap (shader 585-602) happens before the step and is not part of it.
 	inline double QuantiseStep(double x, double& r, double d, const CodeLimits& limits, double noiseAmplitude)
 	{
+		if (!std::isfinite(x)) x = limits.black;
+		if (!std::isfinite(r)) r = 0.0;
+		if (!std::isfinite(d)) d = 0.0;
 		const bool exact = x == std::floor(x + 0.5);
 		if (exact)
 		{

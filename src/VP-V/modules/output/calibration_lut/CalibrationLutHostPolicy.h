@@ -213,8 +213,9 @@ namespace CalibrationLutHost
 	// The link / dither target: display_bit_depth 8 or 10 limits an 8- or 10-bit container.
 	inline uint32_t CodeBits(uint32_t containerBits, const std::string& displayBitDepth)
 	{
-		if ((displayBitDepth == "8" || displayBitDepth == "10") && (containerBits == 8 || containerBits == 10))
-			return (std::min)(containerBits, static_cast<uint32_t>(displayBitDepth == "8" ? 8 : 10));
+		if ((displayBitDepth == "8" || displayBitDepth == "10" || displayBitDepth == "12") &&
+			(containerBits == 8 || containerBits == 10 || containerBits == 12))
+			return (std::min)(containerBits, static_cast<uint32_t>(displayBitDepth == "8" ? 8 : (displayBitDepth == "10" ? 10 : 12)));
 		return containerBits;
 	}
 

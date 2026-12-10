@@ -108,6 +108,10 @@ namespace VpRebaseWarmup
 				sink.Int(static_cast<long long>(frame->lut_type));
 				sink.Int(frame->icc ? 1 : 0);
 				sink.Int(static_cast<long long>(frame->film_grain.type));
+				sink.Real(frame->crop.x0);
+				sink.Real(frame->crop.y0);
+				sink.Real(frame->crop.x1);
+				sink.Real(frame->crop.y1);
 				for (int i = 0; i < frame->num_planes; ++i)
 				{
 					const pl_plane& plane = frame->planes[i];
@@ -261,16 +265,14 @@ namespace VpRebaseWarmup
 				pl_cache c = nullptr;
 				~CacheGuard() { if (c) pl_cache_destroy(&c); }
 			} cacheGuard{ privateCache };
-			if (!seedBlob.empty() && pl_cache_load(privateCache, seedBlob.data(), seedBlob.size()) < 0)
-				pl_cache_reset(privateCache);
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(privateCache);
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
 			if (!Compile(privateCache) || Cancelled())
 				return false;
 			const uint64_t markerKey = persistentKey.empty()
 				? 0
 				: VpWarmCacheMarker::WriteMarker(privateCache, "rebase", persistentKey);
 			VpWarmCacheMarker::SaveDeltaBlob(privateCache, seedKeys, markerKey, outBlob);
-			return !Cancelled();
+			return !Cancelled() && !outBlob.empty();
 		}
 	};
 
@@ -380,6 +382,46 @@ namespace VpRebaseWarmup
 
 	// The renderer-facing side of the warm-up: the gate, the worker, the cached key and the factors in
 	// force, behind ONE call per frame (render thread only). The host keeps generic call sites.
+	inline std::string ContextEnvSuffix(const Context& context)
+	{
+		std::string s;
+		s += "|rp:";
+		s += (context.params.upscaler && context.params.upscaler->name) ? context.params.upscaler->name : "null";
+		s += ",";
+		s += (context.params.downscaler && context.params.downscaler->name) ? context.params.downscaler->name : "null";
+		s += context.params.dynamic_constants ? ",dc1" : ",dc0";
+		s += context.params.sigmoid_params ? ",sig1" : ",sig0";
+		s += context.params.deband_params ? ",deb1" : ",deb0";
+		s += context.params.dither_params ? ",dith1" : ",dith0";
+		if (context.device != nullptr || context.noCompute)
+		{
+			int32_t luidHigh = 0;
+			uint32_t luidLow = 0;
+			int featureLevel = 0;
+			if (context.device != nullptr)
+			{
+				featureLevel = static_cast<int>(context.device->GetFeatureLevel());
+				Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+				if (SUCCEEDED(context.device->QueryInterface(IID_PPV_ARGS(dxgiDev.GetAddressOf()))) && dxgiDev)
+				{
+					Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+					if (SUCCEEDED(dxgiDev->GetAdapter(adapter.GetAddressOf())) && adapter)
+					{
+						DXGI_ADAPTER_DESC desc{};
+						if (SUCCEEDED(adapter->GetDesc(&desc)))
+						{
+							luidHigh = desc.AdapterLuid.HighPart;
+							luidLow = desc.AdapterLuid.LowPart;
+						}
+					}
+				}
+			}
+			s += "|";
+			s += VpWarmCacheMarker::FormatAdapterEnvTag(luidHigh, luidLow, featureLevel, context.noCompute);
+		}
+		return s;
+	}
+
 	class Controller
 	{
 	public:
@@ -474,7 +516,8 @@ namespace VpRebaseWarmup
 		// finished private-cache blobs into the renderer's shared pl_cache through the counter.
 		int Adopt(ShaderCompileCounter& counter, pl_cache shared)
 		{
-			externalAdoptWired = true;
+			if (shared != nullptr)
+				externalAdoptWired = true;
 			if (!shared || !published->any.load(std::memory_order_acquire))
 				return 0;
 			std::map<std::string, std::vector<uint8_t>> taken;
@@ -573,15 +616,18 @@ namespace VpRebaseWarmup
 		// The key and label are rebuilt only when the contract signature or the factors change.
 		const KeyInfo& Refresh(const Context& c, double factorX, double factorY)
 		{
+			const std::string envSuffix = ContextEnvSuffix(c);
 			detail::HashSink hash;
 			const bool keyed = detail::VisitContract(c.revision, c.source, c.target, c.kernel, hash);
+			if (keyed) hash.Text(envSuffix.c_str());
 			const unsigned long long signature = keyed ? hash.hash : 0ULL;
 			const bool contractChanged = !info.valid || keyed != info.keyed || signature != info.signature;
 			if (contractChanged)
 			{
 				info.keyed = keyed;
 				info.signature = signature;
-				info.contract = keyed ? MakeContractKey(c.revision, c.source, c.target, c.kernel) : std::string();
+				const std::string baseContract = keyed ? MakeContractKey(c.revision, c.source, c.target, c.kernel) : std::string();
+				info.contract = baseContract.empty() ? std::string() : (baseContract + envSuffix);
 			}
 			if (contractChanged || factorX != info.factorX || factorY != info.factorY)
 			{

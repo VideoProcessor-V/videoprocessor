@@ -351,8 +351,11 @@ namespace GrainSplit
 					return DeclineChroma(out, "grain split chroma variant: Scale not a whole number of eighths (not served)");
 				// Producer chain: source planes and encoding facts from P13 at stage 0, from the re-based planes at their stage (plane 2 = the
 				// first chroma plane, the size the key names); never a private source.
-				const VpRebase::RebasedPlanes::SourceSetRef src =
+				VpRebase::RebasedPlanes::SourceSetRef src =
 					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 2, v.width, v.height);
+				VpRebase::RebasedPlanes::SourceSetRef srcPlane3;
+				if (!isPair && v.plane == 2 && v.stage != 0 && src.facts != nullptr && src.facts->planes >= 3)
+					srcPlane3 = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 3, v.width, v.height);
 				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
 				if (facts == nullptr || (v.stage != 0 && !src.Ok()))
 					return DeclineChroma(out, "grain split chroma variant: " + src.why);
@@ -406,9 +409,9 @@ namespace GrainSplit
 				}
 				else
 				{
-					if (facts->planes >= 3 && facts->tex[2] != nullptr)
+					if (facts->planes >= 3)
 					{
-						chromaTex = facts->tex[2];
+						chromaTex = (v.stage != 0 && srcPlane3.Ok()) ? srcPlane3.first : facts->tex[2];
 						component = 0;
 					}
 					else if (facts->planes == 2 && facts->tex[1] != nullptr && facts->components[1] >= 2)

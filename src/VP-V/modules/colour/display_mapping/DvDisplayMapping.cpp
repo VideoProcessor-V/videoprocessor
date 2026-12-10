@@ -113,12 +113,19 @@ namespace DolbyVisionTrims
 	void LuminanceWeights(const double red[2], const double green[2], const double blue[2],
 		const double white[2], double& kr, double& kg, double& kb)
 	{
+		if (!red || !green || !blue || !white ||
+			!(std::fabs(red[1]) > 1e-12) || !(std::fabs(green[1]) > 1e-12) ||
+			!(std::fabs(blue[1]) > 1e-12) || !(std::fabs(white[1]) > 1e-12))
+		{
+			kr = 0.2126; kg = 0.7152; kb = 0.0722;
+			return;
+		}
 		auto xyz = [](const double c[2], double v[3]) {
 			v[0] = c[0] / c[1];
 			v[1] = 1.0;
 			v[2] = (1.0 - c[0] - c[1]) / c[1];
 		};
-		double R[3], G[3], B[3], W[3];
+		double R[3]{}, G[3]{}, B[3]{}, W[3]{};
 		xyz(red, R);
 		xyz(green, G);
 		xyz(blue, B);
@@ -128,6 +135,11 @@ namespace DolbyVisionTrims
 			return a[0] * (b[1] * c[2] - b[2] * c[1]) - b[0] * (a[1] * c[2] - a[2] * c[1]) + c[0] * (a[1] * b[2] - a[2] * b[1]);
 		};
 		const double d = det(R, G, B);
+		if (!(std::fabs(d) > 1e-12))
+		{
+			kr = 0.2126; kg = 0.7152; kb = 0.0722;
+			return;
+		}
 		kr = det(W, G, B) / d * R[1];
 		kg = det(R, W, B) / d * G[1];
 		kb = det(R, G, W) / d * B[1];
@@ -859,10 +871,11 @@ namespace DvDolbyStyle
 	void OutputToLms(const double red[2], const double green[2], const double blue[2], const double white[2], double m[3][3])
 	{
 		static const double r2020[2] = { 0.708, 0.292 }, g2020[2] = { 0.170, 0.797 }, b2020[2] = { 0.131, 0.046 }, d65[2] = { 0.3127, 0.3290 };
-		double outXyz[3][3], bt2020Xyz[3][3], xyzTo2020[3][3];
-		RgbToXyz(red, green, blue, white, outXyz);
+		double outXyz[3][3]{}, bt2020Xyz[3][3]{}, xyzTo2020[3][3]{};
 		RgbToXyz(r2020, g2020, b2020, d65, bt2020Xyz);
 		Invert(bt2020Xyz, xyzTo2020);
+		if (!RgbToXyz(red, green, blue, white, outXyz))
+			std::memcpy(outXyz, bt2020Xyz, sizeof(outXyz));
 		double outTo2020[3][3];
 		for (int r = 0; r < 3; ++r)
 			for (int c = 0; c < 3; ++c)
@@ -1136,8 +1149,13 @@ namespace DvDolbyStyle
 		const double b[2] = { prim ? prim->blue.x : 0.131, prim ? prim->blue.y : 0.046 };
 		const double w[2] = { prim ? prim->white.x : 0.3127, prim ? prim->white.y : 0.3290 };
 		OutputToLms(r, g, b, w, m);
-		double mi[3][3];
-		Invert(m, mi);   // passed in, not inverted per pixel (audit 2026-10-24)
+		double mi[3][3]{};
+		if (!Invert(m, mi))
+		{
+			static const double r2020[2] = { 0.708, 0.292 }, g2020[2] = { 0.170, 0.797 }, b2020[2] = { 0.131, 0.046 }, d65[2] = { 0.3127, 0.3290 };
+			OutputToLms(r2020, g2020, b2020, d65, m);
+			Invert(m, mi);
+		}
 		for (int k = 0; k < 9; ++k)
 			out.emplace_back(names[k], m[k / 3][k % 3]);
 		for (int k = 0; k < 9; ++k)
@@ -1647,6 +1665,19 @@ const AppearanceStage::Decision& DvHostStage::PrepareAppearance(AppearanceStage:
 			m_appearanceLut.Ensure(gpu, m_appearanceDecision.parameters, in.atCut, outputBits);
 		else if (gpu)
 			m_appearanceLut.RecordFallback(Cam16LutCache::kSetTextureUnavailableReason);
+	}
+	else
+	{
+		std::vector<const pl_hook*> hooks;
+		m_appearanceHook.Collect(false, hooks);
+		for (const pl_hook* hk : hooks)
+			m_appearanceLut.UnbindHook(hk);
+		if (!in.on)
+		{
+			m_appearanceLut.Release();
+			m_appearanceHook.Clear();
+			m_appearanceConfigured = false;
+		}
 	}
 	m_appearanceWanted = in.on;
 	return m_appearanceDecision;

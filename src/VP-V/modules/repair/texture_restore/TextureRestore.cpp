@@ -628,6 +628,7 @@ if (p.x < sz.x && p.y < sz.y) {
         vec4 g = gain_at(p);
         float f = clamp(1.0 - KAPPA * g.w / (e1 + eps), 0.0, 1.0);
         float o = y + (g.x - 1.0) * (1.0 - f) * d1 + (g.y - 1.0) * f * d1 + (g.z - 1.0) * f * d2;
+        if ((floatBitsToUint(o) & 0x7f800000u) == 0x7f800000u) o = y;
         imageStore(dst, p, vec4(o, c.yzw));
     }
 }

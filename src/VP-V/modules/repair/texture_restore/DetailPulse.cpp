@@ -214,7 +214,7 @@ if (acc.z > 0.0) {
     vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
-    if (f.z <= trust_min)
+    if (!(f.z > trust_min))
         acc.w = acc.z;
 }
 #endif
@@ -677,7 +677,7 @@ for (int q = 0; q < 4; q++) {
 #ifdef FIELD
         // The de-judder's block under the centre of the pixel's 2 x 2 cell (as before).
         vec2 lp = vec2(origin + (o / 2) * 2 + ivec2(1)) * to_field;
-        if (texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z <= trust_min)
+        if (!(texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z > trust_min))
             untrusted = 1.0;
 #endif
         acc += vec4(d1 * d1, d2 * d2, 1.0, untrusted);
@@ -801,7 +801,7 @@ for (int q = 0; q < 4; q++) {
     ivec2 p = origin + o;
     if (p.x < sz.x && p.y < sz.y && PIC_IN(p)) {
         vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
-        if (texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z <= trust_min)
+        if (!(texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z > trust_min))
             acc_u += 1.0;
     }
 }
@@ -865,7 +865,7 @@ if (acc.z > 0.0) {
     vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
-    if (f.z <= trust_min)
+    if (!(f.z > trust_min))
         acc.w = acc.z;
 }
 #endif
@@ -1005,6 +1005,7 @@ for (int q = 0; q < 4; q++) {
 #endif
             float w = top * (1.0 - tf.y) + bottom * tf.y;
             float delta = w * (gm.x * d1 + gm.y * d2);
+            if ((floatBitsToUint(delta) & 0x7f800000u) == 0x7f800000u) delta = 0.0;
 #ifdef DP_RGB
             vec4 t = texelFetch(src, p, 0);
             imageStore(dst, p, vec4(t.rgb + vec3(delta / luma_mul), t.a));
@@ -1087,22 +1088,45 @@ for (int q = 0; q < 4; q++) {
 			int count[4] = {};
 			void Drain()
 			{
+				if (!gpu) return;
 				for (int i = 0; i < 4; ++i)
 					if (timer[i])
 						for (uint64_t t; (t = pl_timer_query(gpu, timer[i])) != 0;) { ns[i] += static_cast<double>(t); ++count[i]; }
 			}
+			void ForgetIfOwner(pl_gpu deadGpu)
+			{
+				if (deadGpu && gpu == deadGpu)
+				{
+					gpu = nullptr;
+					for (int i = 0; i < 4; ++i) timer[i] = nullptr;
+				}
+			}
+			void DestroyIfOwner(pl_gpu targetGpu)
+			{
+				if (targetGpu && gpu == targetGpu)
+				{
+					for (pl_timer& t : timer)
+						if (t) pl_timer_destroy(targetGpu, &t);
+					gpu = nullptr;
+				}
+			}
 		};
+		std::mutex g_timersMutex;
 		PassTimers g_timers;
 
 		bool Compute(pl_dispatch dispatch, const char* description, const std::string& header, const char* body,
 			const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, size_t shmem, int groupsX, int groupsY,
-			int pass = -1)
+			int pass = -1, pl_gpu activeGpu = nullptr)
 		{
 			pl_timer timer = nullptr;
-			if (pass >= 0 && g_timers.gpu)
+			if (pass >= 0 && pass < 4)
 			{
-				g_timers.Drain();
-				timer = g_timers.timer[pass];
+				std::lock_guard<std::mutex> lock(g_timersMutex);
+				if (g_timers.gpu && (!activeGpu || g_timers.gpu == activeGpu))
+				{
+					g_timers.Drain();
+					timer = g_timers.timer[pass];
+				}
 			}
 			return VpvGpu::Pass(dispatch, description, header, body, desc, numDesc, vars, numVars,
 				groupsX, groupsY, shmem, 16, 16, timer);
@@ -1840,8 +1864,10 @@ for (int q = 0; q < 4; q++) {
 
 	void SetPassTimers(pl_gpu gpu, bool on)
 	{
-		if (g_timers.gpu)
-			for (pl_timer& t : g_timers.timer) pl_timer_destroy(g_timers.gpu, &t);
+		std::lock_guard<std::mutex> lock(g_timersMutex);
+		if (g_timers.gpu && (!gpu || g_timers.gpu == gpu))
+			for (pl_timer& t : g_timers.timer)
+				if (t) pl_timer_destroy(g_timers.gpu, &t);
 		g_timers = PassTimers();
 		if (on && gpu)
 		{
@@ -1852,6 +1878,7 @@ for (int q = 0; q < 4; q++) {
 
 	void PassTimes(double ms[4], bool reset)
 	{
+		std::lock_guard<std::mutex> lock(g_timersMutex);
 		g_timers.Drain();
 		for (int i = 0; i < 4; ++i)
 			ms[i] = g_timers.count[i] > 0 ? g_timers.ns[i] / g_timers.count[i] / 1e6 : 0.0;
@@ -1914,6 +1941,13 @@ for (int q = 0; q < 4; q++) {
 		if (impl)
 		{
 			const bool sameGpu = gpu != nullptr && (impl->ownerGpu == nullptr || impl->ownerGpu == gpu);
+			{
+				std::lock_guard<std::mutex> lock(g_timersMutex);
+				if (sameGpu)
+					g_timers.DestroyIfOwner(gpu);
+				else if (impl->ownerGpu)
+					g_timers.ForgetIfOwner(impl->ownerGpu);
+			}
 			for (pl_tex* tex : { &impl->out, &impl->outForeign, &impl->stats[0], &impl->stats[1], &impl->weight,
 				&impl->aheadStats, &impl->aheadWeight, &impl->ring, &impl->low, &impl->lowForeign })
 			{
@@ -1952,6 +1986,10 @@ for (int q = 0; q < 4; q++) {
 		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
 		{
 			// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
+			{
+				std::lock_guard<std::mutex> lock(g_timersMutex);
+				g_timers.ForgetIfOwner(impl->ownerGpu);
+			}
 			delete impl;
 			impl = nullptr;
 		}

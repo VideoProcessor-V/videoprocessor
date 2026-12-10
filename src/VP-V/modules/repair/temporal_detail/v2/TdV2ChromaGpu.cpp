@@ -856,7 +856,7 @@ for (int col = lx; col < tileW; col += 16)
     int gx = baseX - TD_RAD_BASE + col;
     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_CH_W - 1);
     vec2 sv = texelFetch(src_uv, ivec2(sx, safeY), 0).xy;
-    td_ch_h[ly][col] = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
+    td_ch_h[ly][col] = vec2(td_is_bad(sv.x) ? u_mid_code : sv.x, td_is_bad(sv.y) ? u_mid_code : sv.y);
 }
 memoryBarrierShared();
 barrier();
@@ -952,7 +952,7 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 int centerB = ly + TD_RAD_BASE;
 int centerF = ly + TD_RAD_FINE;
 vec2 sv = texelFetch(src_uv, p, 0).xy;
-vec2 srcVal = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
+vec2 srcVal = vec2(td_is_bad(sv.x) ? u_mid_code : sv.x, td_is_bad(sv.y) ? u_mid_code : sv.y);
 vec2 b0 = td_ch_vb[centerB][lx];
 vec2 vFineDH = TD_TAP_FINE[TD_RAD_FINE] * td_ch_vf[centerF][lx];
 vec2 dVFineB = vec2(0.0);
@@ -1029,7 +1029,7 @@ int tileN = tileDim * tileDim;
 int pedX = validRect ? clamp(baseX, xMin, xMax) : clamp(baseX, 0, TD_CH_W - 1);
 int pedY = validRect ? clamp(baseY, yMin, yMax) : clamp(baseY, 0, TD_CH_H - 1);
 vec2 cR = texelFetch(src_uv, ivec2(pedX, pedY), 0).xy;
-cR = vec2(td_is_bad(cR.x) ? 0.0 : cR.x, td_is_bad(cR.y) ? 0.0 : cR.y);
+cR = vec2(td_is_bad(cR.x) ? u_mid_code : cR.x, td_is_bad(cR.y) ? u_mid_code : cR.y);
 for (int idx = tid; idx < tileN; idx += 256)
 {
     int ty = idx / tileDim;
@@ -1039,7 +1039,7 @@ for (int idx = tid; idx < tileN; idx += 256)
     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_CH_W - 1);
     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_CH_H - 1);
     vec2 sv = texelFetch(src_uv, ivec2(sx, sy), 0).xy;
-    vec2 cleanSv = vec2(td_is_bad(sv.x) ? 0.0 : sv.x, td_is_bad(sv.y) ? 0.0 : sv.y);
+    vec2 cleanSv = vec2(td_is_bad(sv.x) ? u_mid_code : sv.x, td_is_bad(sv.y) ? u_mid_code : sv.y);
     td_ch_fd0[ty][tx] = cleanSv - cR;
 }
 memoryBarrierShared();
@@ -1203,19 +1203,22 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 int xMax = max(cax0, cax1 - 1);
 int rad = max(0, int(round(u_coarse_rad_x)));
 float inv2SigSq = (u_coarse_sigma_x > TD_NUM_FLOOR) ? (0.5 / (u_coarse_sigma_x * u_coarse_sigma_x)) : 0.0;
+vec2 centerVal = texelFetch(src_uv, p, 0).xy;
+if (td_is_bad(centerVal.x)) centerVal.x = u_mid_code;
+if (td_is_bad(centerVal.y)) centerVal.y = u_mid_code;
 vec2 acc = vec2(0.0);
 float wSum = 0.0;
 for (int k = -rad; k <= rad; ++k)
 {
     int sx = clamp(p.x + k, cax0, xMax);
     vec2 v = texelFetch(src_uv, ivec2(sx, p.y), 0).xy;
-    if (td_is_bad(v.x)) v.x = 0.0;
-    if (td_is_bad(v.y)) v.y = 0.0;
+    if (td_is_bad(v.x)) v.x = u_mid_code;
+    if (td_is_bad(v.y)) v.y = u_mid_code;
     float w = (rad == 0) ? 1.0 : exp(-float(k * k) * inv2SigSq);
-    acc += w * v;
+    acc += w * (v - centerVal);
     wSum += w;
 }
-vec2 outUv = (wSum > TD_NUM_FLOOR) ? (acc / wSum) : vec2(0.0);
+vec2 outUv = (wSum > TD_NUM_FLOOR) ? (centerVal + acc / wSum) : centerVal;
 imageStore(tmp_cb, p, vec4(outUv, 0.0, 0.0));
 )GLSL";
 
@@ -1237,17 +1240,22 @@ if (!validRect || p.x < cax0 || p.x >= cax1 || p.y < cay0 || p.y >= cay1)
 int yMax = max(cay0, cay1 - 1);
 int rad = max(0, int(round(u_coarse_rad_y)));
 float inv2SigSq = (u_coarse_sigma_y > TD_NUM_FLOOR) ? (0.5 / (u_coarse_sigma_y * u_coarse_sigma_y)) : 0.0;
+vec2 centerVal = texelFetch(tmp_cb, p, 0).xy;
+if (td_is_bad(centerVal.x)) centerVal.x = u_mid_code;
+if (td_is_bad(centerVal.y)) centerVal.y = u_mid_code;
 vec2 acc = vec2(0.0);
 float wSum = 0.0;
 for (int k = -rad; k <= rad; ++k)
 {
     int sy = clamp(p.y + k, cay0, yMax);
     vec2 v = texelFetch(tmp_cb, ivec2(p.x, sy), 0).xy;
+    if (td_is_bad(v.x)) v.x = u_mid_code;
+    if (td_is_bad(v.y)) v.y = u_mid_code;
     float w = (rad == 0) ? 1.0 : exp(-float(k * k) * inv2SigSq);
-    acc += w * v;
+    acc += w * (v - centerVal);
     wSum += w;
 }
-vec2 outUv = (wSum > TD_NUM_FLOOR) ? (acc / wSum) : vec2(0.0);
+vec2 outUv = (wSum > TD_NUM_FLOOR) ? (centerVal + acc / wSum) : centerVal;
 imageStore(bands_l, p, vec4(outUv, 0.0, 0.0));
 imageStore(bands_mh, p, vec4(0.0));
 )GLSL";
@@ -5763,6 +5771,9 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 		for (auto& h : a2eHistoryCrPerRef_)
 			h.Reset();
 		hasChromaAnchor_ = false;
+		chromaAnchorSourceTex_ = nullptr;
+		chromaAnchorSeq_ = 0;
+		hasChromaAnchorSeq_ = false;
 		chromaAnchorW_ = 0;
 		chromaAnchorH_ = 0;
 		chromaAnchorAge_ = 0;
@@ -6332,7 +6343,11 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 				    refCount < kMaxChromaGpuRefs &&
 				    (hasPrepackedMotion || in.hasAnchorMotion) &&
 				    chromaAnchorUvTex_ != in.prevPeak.cleanUvTex &&
-				    chromaAnchorUvTex_ != in.nextPeak.cleanUvTex)
+				    chromaAnchorUvTex_ != in.nextPeak.cleanUvTex &&
+				    chromaAnchorSourceTex_ != in.prevPeak.cleanUvTex &&
+				    chromaAnchorSourceTex_ != in.nextPeak.cleanUvTex &&
+				    !(in.prevPeak.hasCleanSeq && hasChromaAnchorSeq_ && in.prevPeak.cleanSeq == chromaAnchorSeq_) &&
+				    !(in.nextPeak.hasCleanSeq && hasChromaAnchorSeq_ && in.nextPeak.cleanSeq == chromaAnchorSeq_))
 				{
 					ChromaGpuRefInput ancRef;
 					ancRef.cleanUvTex = chromaAnchorUvTex_;
@@ -6493,6 +6508,9 @@ imageStore(dst_uv, p, vec4(texelFetch(src_uv, p, 0).xy, 0.0, 0.0));
 					}
 					++dispCount;
 					hasChromaAnchor_ = true;
+					chromaAnchorSourceTex_ = snapshotSrcTex;
+					chromaAnchorSeq_ = in.seq;
+					hasChromaAnchorSeq_ = true;
 					chromaAnchorW_ = cW;
 					chromaAnchorH_ = cH;
 					chromaAnchorAge_ = 1;
@@ -7293,46 +7311,49 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			if (coarseOnly)
 			{
 				const std::string& cCoarseHdr = getChromaGeomCoreHdr();
-				pl_shader_var rch[6] = {
+				pl_shader_var rch[7] = {
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
 					VpvGpu::Var("u_coarse_sigma_x", &uCoarseSigmaX),
-					VpvGpu::Var("u_coarse_rad_x", &uCoarseRadX)
+					VpvGpu::Var("u_coarse_rad_x", &uCoarseRadX),
+					VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
 				};
 				pl_shader_desc dch[2] = {
 					VpvGpu::Sampled("src_uv", srcUv),
 					VpvGpu::Storage("tmp_cb", sc.bandTmpCb)
 				};
-				if (!runPass("td_v2_c1_coarse_h", cCoarseHdr, ChromaShaders::kPassChromaCoarseH, dch, 2, rch, 6, cGx, cGy))
+				if (!runPass("td_v2_c1_coarse_h", cCoarseHdr, ChromaShaders::kPassChromaCoarseH, dch, 2, rch, 7, cGx, cGy))
 					return false;
-				pl_shader_var rcv[6] = {
+				pl_shader_var rcv[7] = {
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
 					VpvGpu::Var("u_coarse_sigma_y", &uCoarseSigmaY),
-					VpvGpu::Var("u_coarse_rad_y", &uCoarseRadY)
+					VpvGpu::Var("u_coarse_rad_y", &uCoarseRadY),
+					VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
 				};
 				pl_shader_desc dcv[3] = {
 					VpvGpu::Sampled("tmp_cb", sc.bandTmpCb),
 					VpvGpu::Storage("bands_l", dstL),
 					VpvGpu::Storage("bands_mh", dstMH)
 				};
-				return runPass("td_v2_c1_coarse_v", cCoarseHdr, ChromaShaders::kPassChromaCoarseV, dcv, 3, rcv, 6, cGx, cGy);
+				return runPass("td_v2_c1_coarse_v", cCoarseHdr, ChromaShaders::kPassChromaCoarseV, dcv, 3, rcv, 7, cGx, cGy);
 			}
 			if (halfChromaL)
 			{
 				// SC-07: 1-pass full coded-res G_fine (M/H full res!) + 2x2 downsample -> 1-pass 2D half-res L!
-				pl_shader_var rvF[8] = {
+				pl_shader_var rvF[9] = {
 					VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 					VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
 					VpvGpu::Var("u_chax0", &uCHAx0), VpvGpu::Var("u_chay0", &uCHAy0),
-					VpvGpu::Var("u_chax1", &uCHAx1), VpvGpu::Var("u_chay1", &uCHAy1)
+					VpvGpu::Var("u_chax1", &uCHAx1), VpvGpu::Var("u_chay1", &uCHAy1),
+					VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
 				};
 				pl_shader_desc df[3] = {
 					VpvGpu::Sampled("src_uv", srcUv),
 					VpvGpu::Storage("bands_mh", dstMH),
 					VpvGpu::Storage("half_area_out", sc.halfAreaTmp)
 				};
-				if (!runPass("td_v2_c1_fine_down", chromaCoreHeaderCache_.cFineDownHdr, ChromaShaders::kPassChromaFineDown, df, 3, rvF, 8, cGx, cGy, 16, 16, shChFineDown))
+				if (!runPass("td_v2_c1_fine_down", chromaCoreHeaderCache_.cFineDownHdr, ChromaShaders::kPassChromaFineDown, df, 3, rvF, 9, cGx, cGy, 16, 16, shChFineDown))
 					return false;
 				pl_shader_var rvH[4] = {
 					VpvGpu::Var("u_chax0", &uCHAx0), VpvGpu::Var("u_chay0", &uCHAy0),
@@ -7344,15 +7365,16 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				};
 				return runPass("td_v2_c1_half_l_2d", chromaCoreHeaderCache_.cHalfL2DHdr, ChromaShaders::kPassChromaHalfL2D, dh2, 2, rvH, 4, cHalfGx, cHalfGy, 16, 16, shChHalfL);
 			}
-			pl_shader_var rv[4] = {
+			pl_shader_var rv[5] = {
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
-				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1)
+				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
+				VpvGpu::Var("u_mid_code", &uMidCodeAnchor)
 			};
 			pl_shader_desc dh[2] = {
 				VpvGpu::Sampled("src_uv", srcUv),
 				VpvGpu::Storage("tmp_cb", sc.bandTmpCb)
 			};
-			if (!runPass("td_v2_c1_band_h", chromaCoreHeaderCache_.cBandHdrH, ChromaShaders::kPassChromaBandH, dh, 2, rv, 4, cGx, cGy, 16, 16, shBandH))
+			if (!runPass("td_v2_c1_band_h", chromaCoreHeaderCache_.cBandHdrH, ChromaShaders::kPassChromaBandH, dh, 2, rv, 5, cGx, cGy, 16, 16, shBandH))
 				return false;
 			pl_shader_desc dv[4] = {
 				VpvGpu::Sampled("src_uv", srcUv),
@@ -7360,7 +7382,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Storage("bands_l", dstL),
 				VpvGpu::Storage("bands_mh", dstMH)
 			};
-			return runPass("td_v2_c1_band_v", chromaCoreHeaderCache_.cBandHdrV, ChromaShaders::kPassChromaBandV, dv, 4, rv, 4, cGx, cGy, 16, 16, shBandV);
+			return runPass("td_v2_c1_band_v", chromaCoreHeaderCache_.cBandHdrV, ChromaShaders::kPassChromaBandV, dv, 4, rv, 5, cGx, cGy, 16, 16, shBandV);
 		};
 
 		if (!runChromaBands(codedCleanTex, sc.curL, sc.curMH))

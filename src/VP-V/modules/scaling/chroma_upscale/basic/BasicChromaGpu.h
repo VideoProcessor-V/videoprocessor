@@ -61,7 +61,7 @@ namespace BasicChroma
 		{
 		public:
 			Module() = default;
-			~Module() = default;
+			~Module();
 			Module(const Module&) = delete;
 			Module& operator=(const Module&) = delete;
 

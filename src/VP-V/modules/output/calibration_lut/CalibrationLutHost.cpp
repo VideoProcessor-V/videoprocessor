@@ -246,6 +246,8 @@ namespace CalibrationLutHost
 		DropPatchTexture(gpu);
 		stage.Release();   // R1: the VP calibration stage's LUT texture
 		slopeFallbackLogged = false;
+		stageFailed = false;
+		stageLogged = false;
 	}
 
 	// ---- automatic calibration: patterns (docs/calibration/AUTO-CALIBRATION.md) -------------------

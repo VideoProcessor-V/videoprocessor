@@ -488,7 +488,11 @@ if (p.x < sz.x && p.y < sz.y) {
 		pass.refined = t.refined;
 		pass.minTrustedShare = t.minTrustedShare;
 		pass.first = (prevIdx < 0) || t.cut;
-		pass.cropH = static_cast<float>(delivH);
+		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
+			? *activeCrop
+			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
+		const float activeCropH = pass.sourceCrop.y1 - pass.sourceCrop.y0;
+		pass.cropH = activeCropH > 0.0f ? activeCropH : static_cast<float>(delivH);
 		pass.frameSeconds = t.frameSeconds;
 		pass.speedLo = t.motionSpeedLo;
 		pass.speedHi = t.motionSpeedHi;
@@ -497,9 +501,6 @@ if (p.x < sz.x && p.y < sz.y) {
 		pass.fieldBlockPx = static_cast<float>(blockPx);
 		pass.fieldVecScale = t.fieldScaleToSourcePx > 0.0f ? t.fieldScaleToSourcePx : 1.0f;
 		pass.refinedBlockPx = static_cast<float>(t.refinedBlockPx > 0 ? t.refinedBlockPx : 8);
-		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
-			? *activeCrop
-			: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(delivW), static_cast<float>(delivH) };
 		if (!AdaptiveDownscale::DispatchMotionMap(dispatch, pass))
 		{
 			motionValid[writeIdx] = false;

@@ -390,7 +390,7 @@ namespace Calibration
 			(o == ReadOutcome::Ok ? "\"ok\"" : "\"unreadable\"") + (note.empty() ? std::string() : ",\"note\":" + JsonText(note)) + "}");
 		{
 			std::lock_guard<std::mutex> g(mutex);
-			++status.measured;
+			if (o == ReadOutcome::Ok) ++status.measured; else ++status.skipped;
 			if (floorLimited) ++status.floorLimited;
 		}
 		++index;

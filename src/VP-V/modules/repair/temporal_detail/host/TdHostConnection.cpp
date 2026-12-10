@@ -11,6 +11,7 @@
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternView.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
 
 #include <algorithm>
 #include <cmath>
@@ -249,7 +250,8 @@ namespace TdV2
 		const TdV2RuntimeSettings rs = settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*settings) : TdV2RuntimeSettings();
 		const Config config = BuildTdV2Config(rs, originalPathway);
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, originalPathway, true);
-		if (settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane)
+		if (settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane ||
+			!ShouldProduceTdProducts(true, settings->latencyMode, rs.gamesMode))
 			Release();
 	}
 
@@ -332,7 +334,8 @@ namespace TdV2
 			const int exactH = faceRasterH > 0 ? faceRasterH : f.sourceHeight;
 			faceGridResolved = ResolveFaceGrid(faceBytes, exactW, exactH, f.width, f.height, faceView.grid);
 		}
-		const FaceMaskCellsResult face = FaceMaskCellsFrom(faceView, input_.grid, faceWanted, &standIns_);
+		const FaceMaskCellsResult face = FaceMaskCellsFrom(faceView, input_.grid, faceWanted, &standIns_,
+			f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
 		input_.hasFaceMask = face.produced;
 		input_.faceMask = face.mask;
 
@@ -348,7 +351,7 @@ namespace TdV2
 				faceGridResolved ? &faceView.grid : nullptr, f.width, f.height)
 			: FocusMap::Geometry::Make((std::max)(f.width, 0), (std::max)(f.height, 0));
 		const FocusCellsResult focus = FocusCellsFrom(geometry, haveFocus ? focusBytes.data() : nullptr, haveFocus ? focusBytes.size() : 0,
-			input_.grid, &standIns_);
+			input_.grid, &standIns_, f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
 		input_.hasFocus = focus.produced;
 		input_.focusChange = focus.focusChange;
 		input_.inFocusConf = focus.inFocusConf;
@@ -453,10 +456,12 @@ namespace TdV2
 		in.wiredToLiveRenderer = true;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
 
-		const int requestedAhead = f.backwardOnly ? 0 : ClampLookaheadFrames(rs.lookaheadFrames);
+		const bool effBackwardOnly = f.backwardOnly ||
+			(f.settings != nullptr && f.settings->latencyMode == VpSkeleton::Admission::LatencyMode::Games);
+		const int requestedAhead = effBackwardOnly ? 0 : ClampLookaheadFrames(rs.lookaheadFrames);
 		int usableLead = 0;
 		std::string boundBy;
-		if (f.backwardOnly)
+		if (effBackwardOnly)
 		{
 			usableLead = 0;
 			boundBy = "games mode (backward-only)";
@@ -519,9 +524,10 @@ namespace TdV2
 			rs.lookaheadFrames = ClampLookaheadFrames(f.lookaheadFrames);
 		const Config config = BuildTdV2Config(rs, f.originalPathway);   // Original -> Mode::Off
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, f.originalPathway, true);
-		if (f.settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane)
+		if (f.settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane ||
+			!ShouldProduceTdProducts(true, f.settings->latencyMode, rs.gamesMode))
 		{
-			Release();   // off (or Original) after being on: withdraw the demand, clear the request, say nothing
+			Release();   // off, Original, or refused by low-latency mode: withdraw demand, clear request
 			return;
 		}
 		Vpv::Skeleton::IExternalDemand* demand = f.demand != nullptr ? f.demand : Vpv::Skeleton::Demand();
@@ -530,7 +536,9 @@ namespace TdV2
 			TdProducts::AddRequestingHost();   // once per activation; Release() takes it back
 		mode_ = rs.mode;
 		standIns_.Reset();
-		const uint16_t requestedAhead = f.backwardOnly ? 0u : static_cast<uint16_t>(rs.lookaheadFrames);
+		const bool effBackwardOnly = f.backwardOnly ||
+			(f.settings->latencyMode == VpSkeleton::Admission::LatencyMode::Games);
+		const uint16_t requestedAhead = effBackwardOnly ? 0u : static_cast<uint16_t>(rs.lookaheadFrames);
 		EnsureDemand(f, demand, faceWanted, requestedAhead);
 		ReadProducts(f, demand, faceWanted, rs);
 		PublishStatus();
