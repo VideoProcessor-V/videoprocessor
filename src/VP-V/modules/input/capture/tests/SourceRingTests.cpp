@@ -496,4 +496,30 @@ namespace VideoProcessorTest
 			Assert::IsTrue(text.find("last: full range") != std::string::npos);
 		}
 	};
+
+	TEST_CLASS(SourceRingGraveyardDrainAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(SetWantedFalseImmediatelyDrainsGraveyardHandoffs)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SetWantedFalseImmediatelyDrainsGraveyardHandoffs)
+		{
+			SourceRingTests::Ring r;
+			r.SetWanted(true);
+			auto h = std::make_shared<EarlyUploadHandoff>();
+			const VpSkeleton::AheadFrame s[2] = { SourceRingTests::Frame(1, h), SourceRingTests::Frame(2, h) };
+			SourceRingTests::Publish(r, 1, 0, 1, 2, 1, 1);
+			r.Update(s, 2);
+			SourceRingTests::Publish(r, 1, 0, 1, 2, 1, 2);
+			r.Update(s, 2);
+			Assert::AreEqual<size_t>(2, r.GetStats().graveyard, L"precondition: epoch flush leaves entries in graveyard");
+
+			// Turning the ring off must release both active entries and graveyard entries immediately.
+			r.SetWanted(false);
+			Assert::AreEqual<size_t>(0, r.GetStats().entries);
+			Assert::AreEqual<size_t>(0, r.GetStats().graveyard);
+			Assert::AreEqual<long>(3, h.use_count(), L"only local h plus s[0..1] remain after SetWanted(false)");
+		}
+	};
 }

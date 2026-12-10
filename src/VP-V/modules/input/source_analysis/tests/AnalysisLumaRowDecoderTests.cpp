@@ -11,6 +11,7 @@
 
 #include <DolbyVisionTunnelInput.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 
 #include <algorithm>
 #include <array>
@@ -193,7 +194,11 @@ namespace Tests
 					}
 				}
 
-				if (source.format == AnalysisLumaFormat::P010 ||
+				if (source.encoding == Vpv::FileEncoding::kNv12)
+				{
+					Assert::IsNull(source.LumaPlaneRow(y), tag);
+				}
+				else if (source.format == AnalysisLumaFormat::P010 ||
 					source.format == AnalysisLumaFormat::P210 ||
 					source.format == AnalysisLumaFormat::DecodedDolbyVision422)
 				{
@@ -871,6 +876,77 @@ namespace Tests
 			disallowed.dolby.allowSdrFallback = false;
 			Assert::IsFalse(VpvPrepareAnalysisFrame(disallowed).IsValid(),
 				L"negative control: allowSdrFallback=false must reject R10l SDR passthrough");
+		}
+	};
+
+	TEST_CLASS(AnalysisLumaTwoPlaneFileEncodingTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PrepareAndSampleNativeNv12AndP016IncludingOddHeight)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PrepareAndSampleNativeNv12AndP016IncludingOddHeight)
+		{
+			constexpr int w = 16;
+			constexpr int h = 9; // odd height exercises ceil(h / 2) chroma plane sizing
+			const size_t chromaH = static_cast<size_t>((h + 1) / 2);
+
+			// 1. Native NV12 (8-bit Y plane + interleaved UV plane).
+			auto nv12 = std::make_shared<std::vector<uint8_t>>(
+				static_cast<size_t>(w) * static_cast<size_t>(h) + static_cast<size_t>(w) * chromaH, 128u);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					(*nv12)[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+						static_cast<uint8_t>(16 + ((y * 13 + x * 7) % 219));
+
+			VpvAnalysisFrameInput nv12In{};
+			nv12In.encoding = Vpv::FileEncoding::kNv12;
+			nv12In.nativeData = nv12->data();
+			nv12In.nativeBytes = nv12->size();
+			nv12In.nativeRowBytes = static_cast<size_t>(w);
+			nv12In.nativeOwner = nv12;
+			nv12In.width = w;
+			nv12In.height = h;
+			nv12In.colorspace = ColorSpace::REC_709;
+			const char* reason = nullptr;
+			const VpvPreparedAnalysisFrame prepNv12 = VpvPrepareAnalysisFrame(nv12In, &reason);
+			Assert::IsTrue(prepNv12.IsValid(), L"native kNv12 odd-height buffer must prepare cleanly");
+			VerifySourceRowParity(prepNv12.source, L"kNv12");
+			bool nv12Within = false;
+			size_t nv12Checked = 0;
+			Assert::IsTrue(prepNv12.source.RowWithinLimits(h - 1, 940, 256, nv12Within, nv12Checked));
+			Assert::IsTrue(nv12Within);
+
+			// Negative control: truncated NV12 buffer (missing odd chroma row) must be refused.
+			VpvAnalysisFrameInput shortNv12 = nv12In;
+			shortNv12.nativeBytes = nv12->size() - static_cast<size_t>(w);
+			Assert::IsFalse(VpvPrepareAnalysisFrame(shortNv12).IsValid());
+
+			// 2. Native P016 (16-bit LE Y plane + interleaved 16-bit UV plane).
+			const size_t rowBytes16 = static_cast<size_t>(w) * 2u;
+			auto p016 = std::make_shared<std::vector<uint8_t>>(
+				rowBytes16 * static_cast<size_t>(h) + rowBytes16 * chromaH, 0u);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					const uint16_t code10 = static_cast<uint16_t>(64 + ((y * 29 + x * 17) % 876));
+					WriteLittleEndian16(
+						p016->data() + static_cast<size_t>(y) * rowBytes16 + static_cast<size_t>(x) * 2u,
+						static_cast<uint16_t>(code10 << 6));
+				}
+
+			VpvAnalysisFrameInput p016In{};
+			p016In.encoding = Vpv::FileEncoding::kP016;
+			p016In.nativeData = p016->data();
+			p016In.nativeBytes = p016->size();
+			p016In.nativeRowBytes = rowBytes16;
+			p016In.nativeOwner = p016;
+			p016In.width = w;
+			p016In.height = h;
+			p016In.colorspace = ColorSpace::REC_709;
+			const VpvPreparedAnalysisFrame prepP016 = VpvPrepareAnalysisFrame(p016In, &reason);
+			Assert::IsTrue(prepP016.IsValid(), L"native kP016 odd-height buffer must prepare cleanly");
+			VerifySourceRowParity(prepP016.source, L"kP016");
 		}
 	};
 }

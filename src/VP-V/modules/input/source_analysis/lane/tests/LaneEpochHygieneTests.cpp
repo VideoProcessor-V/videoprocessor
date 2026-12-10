@@ -365,4 +365,54 @@ namespace VideoProcessorTest
 				L"U7 manifest version == CutFadeJudge::kUnitVersion");
 		}
 	};
+
+	TEST_CLASS(ReadbackRingEpochFailureHygieneTests)
+	{
+	public:
+		struct ControllableReadbackDevice : public VpSkeleton::IReadbackDevice
+		{
+			bool failCopy = false;
+			bool failQuery = false;
+			uint32_t value = 77u;
+			bool CopyToStaging(VpSkeleton::ProductId, uint64_t, int) override { return !failCopy; }
+			bool QueryDone(int) override { return false; }
+			bool QueryFailed(int) const override { return failQuery; }
+			const void* MapNoWait(int, size_t* bytes) override
+			{
+				*bytes = sizeof(value);
+				return &value;
+			}
+			void Unmap(int) override {}
+		};
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FailedLatchAndCancelPendingStayScopedToTheirEpoch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FailedLatchAndCancelPendingStayScopedToTheirEpoch)
+		{
+			ControllableReadbackDevice dev;
+			VpLaneProducts::ReadbackRing ring(&dev, 4);
+
+			// 1. Poll failure on (seq=5, epoch=1) must not poison (seq=5, epoch=2).
+			Assert::IsTrue(ring.Submit(VpSkeleton::kP5MonitorTiles, 5, 1));
+			dev.failQuery = true;
+			ring.Poll();
+			dev.failQuery = false;
+			Assert::IsTrue(ring.WasFailed(5, 1));
+			Assert::IsFalse(ring.WasFailed(5, 2), L"failed latch must not leak across epochs");
+			Assert::IsFalse(ring.ConsumeFailed(5, 2));
+			Assert::IsTrue(ring.WasFailed(5, 1), L"wrong-epoch ConsumeFailed must leave epoch 1 intact");
+			Assert::IsTrue(ring.ConsumeFailed(5, 1));
+			Assert::IsFalse(ring.WasFailed(5, 1));
+
+			// 2. CancelPending(seq, epoch) cancels only the matching (seq, epoch) slot.
+			Assert::IsTrue(ring.Submit(VpSkeleton::kP5MonitorTiles, 7, 1));
+			Assert::IsTrue(ring.Submit(VpSkeleton::kP5MonitorTiles, 7, 2));
+			Assert::IsTrue(ring.HasPending(7, 1));
+			Assert::IsTrue(ring.HasPending(7, 2));
+			ring.CancelPending(7, 1);
+			Assert::IsFalse(ring.HasPending(7, 1), L"cancelled epoch-1 slot must release immediately");
+			Assert::IsTrue(ring.HasPending(7, 2), L"epoch-2 slot with identical seq must survive");
+		}
+	};
 }

@@ -390,4 +390,40 @@ namespace VideoProcessorTest
 			Assert::IsTrue(!cap.fx.empty() && cap.fx.front() == 42.5f && cap.fx.back() == 42.5f, L"the device got the slot's field, not the fit's input");
 		}
 	};
+
+	TEST_CLASS(P8OnTimeLeaseSourceAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveFillReadsOnTimeSourcesWhenLagBridgeLacksCurrentFrame)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveFillReadsOnTimeSourcesWhenLagBridgeLacksCurrentFrame)
+		{
+			// onTimeSetup holds the published + sealed P7 + kCameraFitField for seq = 1; emptyBridge has nothing published.
+			Setup onTimeSetup;
+			onTimeSetup.PublishP7(1);
+			onTimeSetup.rig.table->Resolve(1, onTimeSetup.rig.indicator->Seal(1),
+				[](const VpSkeleton::Node& n, uint64_t, int, VpAncestry::Header&, uint32_t) {
+					return n.id != VpSkeleton::kP8CameraLabels;
+				});
+
+			CameraLinkTest::Rig emptyBridge{ 2, CameraLinkTest::SynthDims() };
+			FakeDevice dev;
+			CameraLink::CameraLabelFill fill(*emptyBridge.table, *onTimeSetup.core.Link(), dev, emptyBridge.indicator.get());
+			fill.SetFieldSource(emptyBridge.FieldSource());
+			CameraLinkTest::TrySetP7Source(fill, CameraLinkTest::P7SourceOf(emptyBridge), 0);
+
+			// Negative control: without SetOnTimeSources, FillLive misses because emptyBridge lacks seq = 1.
+			VpAncestry::Header hdrMiss{};
+			Assert::IsFalse(fill.FillLive(1, 0, hdrMiss));
+			Assert::AreEqual(0, dev.produced);
+
+			// Wire SetOnTimeSources to onTimeSetup's leases: FillLive now succeeds from the on-time table.
+			fill.SetOnTimeSources(CameraLinkTest::P7SourceOf(onTimeSetup.rig), onTimeSetup.rig.FieldSource());
+			VpAncestry::Header hdrHit{};
+			Assert::IsTrue(fill.FillLive(1, 0, hdrHit));
+			Assert::AreEqual(1, dev.produced);
+			Assert::IsTrue(dev.targets[0].live);
+		}
+	};
 }

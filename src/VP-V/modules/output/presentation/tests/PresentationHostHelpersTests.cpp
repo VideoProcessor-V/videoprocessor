@@ -11,6 +11,7 @@
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
 #include <VP-V/modules/output/presentation/RenderAheadHostSteps.h>
 #include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
+#include <VP-V/modules/output/presentation/TemporalShaders.h>
 
 #include <atomic>
 #include <cmath>
@@ -378,6 +379,68 @@ namespace VideoProcessorTest
 			const MonitorRefreshReading nullReading = MonitorExactRefreshHz(nullptr);
 			Assert::AreEqual(0.0, nullReading.hz, 0.0, L"MonitorExactRefreshHz(nullptr).hz must be 0.0");
 			Assert::IsFalse(nullReading.exact, L"MonitorExactRefreshHz(nullptr).exact must be false");
+		}
+	};
+
+	TEST_CLASS(PresentationSeamAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(TemporalShaderClassifierDetectsStorageDirectivesAndImageStore)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TemporalShaderClassifierDetectsStorageDirectivesAndImageStore)
+		{
+			auto isTemporal = [](const char* s) { return VpRepeatReuse::ShaderTextIsTemporal(s, std::strlen(s)); };
+			Assert::IsTrue(isTemporal("//!HOOK MAIN\n//!STORAGE accum_buf\nvec4 hook(){return vec4(0);}"));
+			Assert::IsTrue(isTemporal("//!HOOK MAIN\n//!BUFFER state_buf\nvec4 hook(){return vec4(0);}"));
+			Assert::IsTrue(isTemporal("void run(){ imageStore(historyTex, ivec2(0), vec4(1.0)); }"));
+			Assert::IsTrue(isTemporal("vec4 hook(){ float f = float(frame); return vec4(f); }"));
+			Assert::IsTrue(isTemporal("vec4 hook(){ float r = random; return vec4(r); }"));
+			// Negative control: stateless spatial hook without STORAGE / BUFFER / imageStore / frame / random.
+			Assert::IsFalse(isTemporal("//!HOOK MAIN\nvec4 hook(){ return HOOKED_texOff(0); }"));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FailedSwapchainResizePreservesLiveChainDepthAndEngagesFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FailedSwapchainResizePreservesLiveChainDepthAndEngagesFallback)
+		{
+			const RenderAhead::ChainDepth liveDepth = RenderAhead::ChainDepthFor(false, false, 2.5);
+			const RenderAhead::ChainDepth wantedDepth = RenderAhead::ChainDepthFor(true, false, 2.5);
+			Assert::IsFalse(liveDepth == wantedDepth);
+
+			RenderAhead::Presenter presenter;
+			presenter.chainDepth = liveDepth;
+			double wantedSince = 0.0; // elapsed > kChainSettleSeconds against live RenderAheadNow()
+			int recreateCalls = 0;
+			std::string engagedId;
+			std::string engagedReason;
+
+			Vpv::PresentationHost::ChainDepthHost host{
+				true,  // renderAheadEnabled
+				true,  // renderAheadActive
+				true,  // hasVpOwnedSwapchain
+				false, // swapchainBlit
+				true,  // hasSwapchain
+				false, // lowLatency
+				2.5,   // ratio
+				wantedSince,
+				presenter,
+				[&]() { ++recreateCalls; return false; },
+				{},
+				[&](const char* id, const std::string& reason) { engagedId = id; engagedReason = reason; }
+			};
+
+			Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(host);
+			Assert::AreEqual(1, recreateCalls);
+			Assert::IsTrue(presenter.chainDepth == liveDepth, L"failed recreateSwapchain must keep chainDepth at live depth");
+			Assert::IsTrue(wantedSince > 0.0, L"failed resize must restart wantedSince cooldown timer");
+			Assert::AreEqual(std::string("render-ahead"), engagedId);
+			Assert::IsFalse(engagedReason.empty());
+
+			// Immediate retry must be throttled by the restarted settle timer (no recreation storm).
+			Vpv::PresentationHost::CheckRenderAheadChainDepthLocked(host);
+			Assert::AreEqual(1, recreateCalls, L"restarted cooldown must prevent immediate recreation storm");
 		}
 	};
 }

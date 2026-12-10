@@ -13,6 +13,8 @@
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/signal/DolbyVisionTunnelGate.h>
 #include <VideoFrame.h>
 
 #include <memory>
@@ -270,6 +272,124 @@ namespace VideoProcessorTest
 			Assert::AreEqual(static_cast<size_t>(5), Vpv::Capture::BytesOf(p));
 			Assert::IsNull(Vpv::Capture::RawFrameOf(p));
 			Assert::IsNotNull(Vpv::Capture::CaptureOf(p));
+		}
+	};
+
+	TEST_CLASS(CaptureSeamAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(FactsOfAndTunnelGateHonorDvFixesR10ContainerSwitch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FactsOfAndTunnelGateHonorDvFixesR10ContainerSwitch)
+		{
+			for (VideoFrameEncoding enc : { VideoFrameEncoding::R10b, VideoFrameEncoding::R10l })
+			{
+				VideoStateComPtr state = new VideoState();
+				state->videoFrameEncoding = enc;
+				state->dolbyVisionTunnel = true;
+				state->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+
+				Vpv::Capture::RouteFlags fixesOn;
+				fixesOn.dvWanted = true;
+				fixesOn.dvFixesEnabled = true;
+				const RouteFacts onFacts = Vpv::Capture::FactsOf(
+					*state, VideoConversionOverride::VIDEOCONVERSION_NONE, false, fixesOn);
+				Assert::IsTrue(onFacts.dvSupports);
+				Assert::IsTrue(Vpv::Capture::ChooseRoute(onFacts) == ConvertRoute::DvAnalyse);
+
+				Vpv::Capture::RouteFlags fixesOff = fixesOn;
+				fixesOff.dvFixesEnabled = false;
+				const RouteFacts offFacts = Vpv::Capture::FactsOf(
+					*state, VideoConversionOverride::VIDEOCONVERSION_NONE, false, fixesOff);
+				Assert::IsFalse(offFacts.dvSupports, L"R10b/R10l must not enter raw DV route when dv_tunnel_fixes is off");
+				Assert::IsTrue(Vpv::Capture::ChooseRoute(offFacts) == ConvertRoute::CpuFormatter);
+
+				DolbyVisionTunnelGateInput gateIn;
+				gateIn.tunnelSwitch = true;
+				gateIn.encoding = enc;
+				gateIn.acceptR10Containers = false;
+				Assert::IsFalse(DolbyVisionTunnelGateContainer(gateIn));
+				gateIn.acceptR10Containers = true;
+				Assert::IsTrue(DolbyVisionTunnelGateContainer(gateIn));
+			}
+
+			// Negative control: canonical R210 remains supported regardless of dvFixesEnabled.
+			VideoStateComPtr r210State = new VideoState();
+			r210State->videoFrameEncoding = VideoFrameEncoding::R210;
+			r210State->dolbyVisionTunnel = true;
+			r210State->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+			Vpv::Capture::RouteFlags r210Flags;
+			r210Flags.dvWanted = true;
+			r210Flags.dvFixesEnabled = false;
+			Assert::IsTrue(Vpv::Capture::FactsOf(
+				*r210State, VideoConversionOverride::VIDEOCONVERSION_NONE, false, r210Flags).dvSupports);
+
+			Vpv::Capture::PayloadExtension ext;
+			Assert::IsFalse(ext.dvAcceptR10Containers);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourcePlanesPopulateMatcherDefaultsPreservesBitShiftAndCrop)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourcePlanesPopulateMatcherDefaultsPreservesBitShiftAndCrop)
+		{
+			int hostTag = 0;
+			Vpv::Capture::SourcePlaneSet fallbackSet;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostTag, fallbackSet);
+			Assert::AreEqual(10, fallbackSet.sourceBits, L"unregistered 16-bit container defaults to 10-bit in 16-bit");
+			Assert::AreEqual(16, fallbackSet.repr.bits.sample_depth);
+			Assert::AreEqual(10, fallbackSet.repr.bits.color_depth);
+			Assert::AreEqual(6, fallbackSet.repr.bits.bit_shift);
+
+			pl_fmt_t fmt16{};
+			fmt16.type = PL_FMT_UNORM;
+			fmt16.component_depth[0] = 16;
+			pl_tex_t tex10{};
+			tex10.params.w = 3840;
+			tex10.params.h = 2160;
+			tex10.params.format = &fmt16;
+
+			pl_frame offered{};
+			offered.num_planes = 1;
+			offered.planes[0].texture = &tex10;
+			offered.planes[0].components = 1;
+			offered.planes[0].component_mapping[0] = 0;
+			offered.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+			offered.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			offered.repr.bits.sample_depth = 16;
+			offered.repr.bits.color_depth = 10;
+			offered.repr.bits.bit_shift = 6;
+			offered.crop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&hostTag, 1, 1, offered));
+
+			Vpv::Capture::SourcePlaneSet activeSet;
+			activeSet.tex[0] = &tex10;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostTag, activeSet);
+			Assert::AreEqual(10, activeSet.sourceBits);
+			Assert::AreEqual(16, activeSet.repr.bits.sample_depth);
+			Assert::AreEqual(10, activeSet.repr.bits.color_depth);
+			Assert::AreEqual(6, activeSet.repr.bits.bit_shift);
+			Assert::IsTrue(activeSet.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC);
+			Assert::AreEqual(3840.0f, activeSet.crop.x1, 1e-5f);
+			Assert::AreEqual(2160.0f, activeSet.crop.y1, 1e-5f);
+			Vpv::Capture::SourcePlanes::Forget(&hostTag);
+
+			int hostTag12 = 0;
+			pl_tex_t tex12{};
+			tex12.params.w = 1920;
+			tex12.params.h = 1080;
+			tex12.params.format = &fmt16;
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&hostTag12, 1920, 1080, 12, 4, true);
+			Vpv::Capture::SourcePlaneSet set12;
+			set12.tex[0] = &tex12;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostTag12, set12);
+			Assert::AreEqual(12, set12.sourceBits);
+			Assert::AreEqual(16, set12.repr.bits.sample_depth);
+			Assert::AreEqual(12, set12.repr.bits.color_depth);
+			Assert::AreEqual(4, set12.repr.bits.bit_shift);
+			Assert::IsTrue(set12.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC);
+			Vpv::Capture::SourcePlanes::Forget(&hostTag12);
 		}
 	};
 }

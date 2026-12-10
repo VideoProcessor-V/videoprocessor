@@ -744,4 +744,58 @@ namespace DejudderDecisionTableTest
 			}
 		}
 	};
+
+	TEST_CLASS(DejudderPolicyQueueDipAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(UnknownRatesServesAnalysisDemandAndSingleFrameQueueDipKeepsMatcherAlive)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UnknownRatesServesAnalysisDemandAndSingleFrameQueueDipKeepsMatcherAlive)
+		{
+			// 1. UnknownRates (e.g. startup/capture rate not yet locked) with active analysis vector demand
+			//    must set analysisEstimate = true and enter PairCheck rather than starving P3 consumers.
+			Facts unknownFacts;
+			unknownFacts.activeSettings.dejudderStrength = 0.5;
+			unknownFacts.sourceHz = 0.0;
+			unknownFacts.measuredDisplayHz = 60.0;
+			unknownFacts.sourceSequence = 1;
+			unknownFacts.haveNext = true;
+			unknownFacts.nextMatches = true;
+			unknownFacts.vectorDemand.estimate = true;
+			unknownFacts.vectorDemand.mode = VectorDemand::Mode::Forward;
+			unknownFacts.vectorDemand.served = 1u << static_cast<int>(VectorDemand::Consumer::TemporalDetail);
+			const Observed unknownObs = DejudderDecisionRunner::RunRow(unknownFacts);
+			Assert::IsTrue(unknownObs.reason == DejudderPolicy::Reason::UnknownRates);
+			Assert::IsTrue(unknownObs.analysisEstimate, L"UnknownRates with vector demand must permit analysisEstimate");
+			Assert::IsTrue(unknownObs.outcome == Outcome::PairCheck);
+			Assert::IsFalse(unknownObs.released);
+
+			// 2. Matched-rate 1-frame queue dip (haveNext == false, interpolationFillGaps == false) while
+			//    analysis vector demand remains active must return NoEstimate without tearing down dejudder.
+			Facts dipFacts;
+			dipFacts.activeSettings.dejudderStrength = 0.5;
+			dipFacts.sourceHz = 60.0;
+			dipFacts.measuredDisplayHz = 60.0;
+			dipFacts.sourceSequence = 2;
+			dipFacts.dejudder = true;
+			dipFacts.haveNext = false;
+			dipFacts.nextMatches = false;
+			dipFacts.activeSettings.interpolationFillGaps = false;
+			dipFacts.vectorDemand.estimate = true;
+			dipFacts.vectorDemand.mode = VectorDemand::Mode::Forward;
+			dipFacts.vectorDemand.served = 1u << static_cast<int>(VectorDemand::Consumer::TemporalDetail);
+			const Observed dipObs = DejudderDecisionRunner::RunRow(dipFacts);
+			Assert::IsFalse(dipObs.analysisEstimate, L"cannot estimate without haveNext");
+			Assert::IsTrue(dipObs.outcome == Outcome::NoEstimate, L"queue dip must not enter ReleaseBranch");
+			Assert::IsFalse(dipObs.released, L"live matcher must survive a 1-frame matched-rate queue dip");
+
+			// Negative control: when vectorDemand is off, matched-rate with no fill-gaps still releases cleanly.
+			Facts idleFacts = dipFacts;
+			idleFacts.vectorDemand = {};
+			const Observed idleObs = DejudderDecisionRunner::RunRow(idleFacts);
+			Assert::IsTrue(idleObs.outcome == Outcome::ReleaseBranch);
+			Assert::IsTrue(idleObs.released);
+		}
+	};
 }

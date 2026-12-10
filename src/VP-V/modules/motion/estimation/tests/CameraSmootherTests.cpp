@@ -274,4 +274,47 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, onCore.Smoother()->EffectiveLead());
 		}
 	};
+
+	TEST_CLASS(CameraSmootherSlotSeqlockAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PushFromP7SlotReadsPublishedPodAndRejectsUnpublishedOrMismatchedSeq)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PushFromP7SlotReadsPublishedPodAndRejectsUnpublishedOrMismatchedSeq)
+		{
+			CameraLinkTest::Rig rig(2);
+			CameraLink::CameraSmoother sm(0);
+			VpSkeleton::SlotSet* p7 = rig.table->Find(VpSkeleton::kP7CameraFit);
+			Assert::IsNotNull(p7);
+			const VpSkeleton::LaneLease lease = VpSkeleton::LaneLease::Borrow(
+				rig.table.get(), rig.bytes.get(), rig.indicator.get());
+
+			// Negative control 1: unpublished sequence is rejected cleanly.
+			Assert::IsFalse(sm.PushFromP7Slot(lease, 1));
+
+			// Publish valid P7 pod for seq = 1 and verify seqlock read succeeds.
+			VpSkeleton::LaneTicket t1;
+			Assert::IsTrue(p7->Claim(1, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t1) == VpSkeleton::ClaimResult::Claimed);
+			auto rec1 = MakePanRecord(1, 6.25, -1.5);
+			uint8_t* dst1 = rig.bytes->Ring(static_cast<size_t>(t1.slot));
+			Assert::IsTrue(CameraLink::EncodeRecordPod(*rec1, dst1, rig.bytes->Bytes()) > 0);
+			Assert::IsTrue(p7->Publish(t1) == VpSkeleton::PublishResult::Published);
+
+			Assert::IsTrue(sm.PushFromP7Slot(lease, 1));
+			CameraLink::SmoothQueryResult q1;
+			Assert::IsTrue(sm.Query(1, q1));
+			Assert::IsNotNull(q1.record.get());
+			Assert::AreEqual(6.25, q1.record->params.h[2], 1e-6);
+
+			// Negative control 2: slot published for seq = 2 carrying stale pod payload with rec.seq = 99 must be rejected.
+			VpSkeleton::LaneTicket t2;
+			Assert::IsTrue(p7->Claim(2, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &t2) == VpSkeleton::ClaimResult::Claimed);
+			auto badRec = MakePanRecord(99, 12.0, 0.0);
+			uint8_t* dst2 = rig.bytes->Ring(static_cast<size_t>(t2.slot));
+			Assert::IsTrue(CameraLink::EncodeRecordPod(*badRec, dst2, rig.bytes->Bytes()) > 0);
+			Assert::IsTrue(p7->Publish(t2) == VpSkeleton::PublishResult::Published);
+			Assert::IsFalse(sm.PushFromP7Slot(lease, 2), L"mismatched decoded pod seq must be rejected");
+		}
+	};
 }

@@ -12,6 +12,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/motion/estimation/VectorEngine.h>
+#include <VP-V/modules/motion/estimation/EstimateState.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/motion/estimation/MotionRecordPublish.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
@@ -916,6 +917,22 @@ namespace VectorEngineTest
 				L"epoch invalidation MUST block ForwardShallow (14, 15) substitution");
 			Assert::AreEqual(2ull, engine.motionAheadMisses);
 			Assert::AreEqual(2, host.monitorMotions);
+		}
+	};
+
+	TEST_CLASS(EstimateStateContractAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveBwdReturnsNullptrToPreserveVerifiedFieldContract)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveBwdReturnsNullptrToPreserveVerifiedFieldContract)
+		{
+			VpMotion::VectorEngine engine;
+			VpMotion::EstimateState<int> st(engine);
+			Assert::IsNull(st.LiveBwd());
+			st.dejudderLiveFieldFrom = 42;
+			Assert::IsNull(st.LiveBwd(), L"unverified half-res backward search texture must never masquerade as VerifiedField::bwd");
 		}
 	};
 }
