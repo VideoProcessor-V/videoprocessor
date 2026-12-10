@@ -143,6 +143,44 @@ namespace VpMotionWarmup
 		return MakeKey(c);
 	}
 
+	inline std::string PersistentKey(
+		const Contract& c,
+		LUID adapterLuid,
+		int featureLevel,
+		bool noCompute,
+		bool hasDeviceEnv = true)
+	{
+		std::string base = PersistentKey(c);
+		if (base.empty() || (!hasDeviceEnv && !noCompute))
+			return base;
+		base += VpWarmCacheMarker::FormatAdapterEnvTag(
+			adapterLuid.HighPart, adapterLuid.LowPart, featureLevel, noCompute);
+		return base;
+	}
+
+	inline std::string PersistentKey(const Contract& c, ID3D11Device* device, bool noCompute)
+	{
+		std::string base = PersistentKey(c);
+		if (base.empty() || (!device && !noCompute))
+			return base;
+		LUID luid{};
+		int fl = 0;
+		if (device)
+		{
+			fl = static_cast<int>(device->GetFeatureLevel());
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC desc{};
+			if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))) &&
+				SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())) &&
+				SUCCEEDED(adapter->GetDesc(&desc)))
+			{
+				luid = desc.AdapterLuid;
+			}
+		}
+		return PersistentKey(c, luid, fl, noCompute, device != nullptr);
+	}
+
 	// One request: CPU snapshots of the live frames and render parameters (hooks, callbacks and the info sink are
 	// dropped by the copy), the contract, the plan, and the adapter facts of the render device.
 	struct Job
@@ -153,6 +191,7 @@ namespace VpMotionWarmup
 		LUID adapter{};
 		int featureLevel = 0;
 		bool noCompute = false;
+		bool hasDeviceEnv = false;
 		std::shared_ptr<std::atomic<bool>> cancel;
 		std::vector<uint8_t> seedBlob;
 
@@ -237,9 +276,9 @@ namespace VpMotionWarmup
 			} priv;   // declared before `owned`: destroyed after the device that used it
 			if (!priv.cache || Cancelled())
 				return false;
-			if (!seedBlob.empty() && pl_cache_load(priv.cache, seedBlob.data(), seedBlob.size()) < 0)
-				pl_cache_reset(priv.cache);
-			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeys(priv.cache);
+			// Extract pre-existing keys from seedBlob WITHOUT loading unrelated shaders into priv.cache,
+			// so priv.cache and WriteMarker record ONLY this motion contract's exact shader keys.
+			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache))
 				return false;
@@ -263,10 +302,14 @@ namespace VpMotionWarmup
 			pl_gpu_finish(gpu);
 			if (Cancelled())
 				return false;
-			const std::string pkey = PersistentKey(contract);
+			const bool envKnown = hasDeviceEnv || adapter.HighPart != 0 || adapter.LowPart != 0 ||
+				featureLevel != 0 || noCompute;
+			const std::string pkey = PersistentKey(contract, adapter, featureLevel, noCompute, envKnown);
 			const uint64_t markerKey = pkey.empty()
 				? 0
 				: VpWarmCacheMarker::WriteMarker(priv.cache, "motion", pkey);
+			if (!pkey.empty() && markerKey == 0)
+				DebugLog::Log("Motion warm-up: warm-cache marker write failed (%d objects in private cache)", pl_cache_objects(priv.cache));
 			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, seedKeys, markerKey, blob);
 			return true;
 		}
@@ -360,6 +403,8 @@ namespace VpMotionWarmup
 				return false;
 			}
 			const bool second = o.matcher->Estimate(a, b, maskSlot < 0 ? -1 : 0, false);
+			if ((first || second) && !Cancelled())
+				(void)o.matcher->WarmSnapshot();
 			o.matcher->SetWarmUp(false);
 			return !Cancelled() && (first || second);
 		}
@@ -544,6 +589,7 @@ namespace VpMotionWarmup
 			job->adapter = description.AdapterLuid;
 			job->featureLevel = context.device->GetFeatureLevel();
 			job->noCompute = context.noCompute;
+			job->hasDeviceEnv = true;
 			job->cancel = cancel;
 			if (context.cache && pl_cache_objects(context.cache) > 0)
 			{
@@ -633,7 +679,7 @@ namespace VpMotionWarmup
 				return out;
 			if (Lookup(k.key) == Status::Missing && context.cache)
 			{
-				const std::string pkey = PersistentKey(contract);
+				const std::string pkey = PersistentKey(contract, context.device, context.noCompute);
 				if (!pkey.empty() && VpWarmCacheMarker::IsSatisfied(context.cache, "motion", pkey))
 				{
 					adopted.insert(k.key);

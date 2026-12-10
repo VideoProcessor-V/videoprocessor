@@ -7,6 +7,7 @@
 #include <libplacebo/dispatch.h>
 
 #include <map>
+#include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/core/lib/GeneralRate.h>
 #include <VP-V/core/FallbackCatalog.h>
@@ -74,6 +75,63 @@ namespace Dejudder
 	// both built from core/RobustStatsShaders.h kMedianUpper9Glsl.
 	const char* SweepMedianGlslForTest();
 	const char* SmoothHeaderGlslForTest();
+
+	// Pure host gate decision for NoteLaneAheadHost / P3 post-present spare-slot callback:
+	//   - P2-2: invalid motion_estimate_ahead_spare tokens resolve to Off (never Auto -> On);
+	//   - P1-9: standalone matched-rate P3 ahead consumers (!dejudderExtrasAllowed) run no source-plane
+	//           extra warps, so dejudderWarpRendered=false does not block registration or execution;
+	//   - P0-2: when dejudderExtrasAllowed && dejudderWarpRendered, Stage 6d source-warp fallback
+	//           (!dejudderGeometryValid) holds off luma-only ahead estimates to preserve chroma warp state;
+	//   - P1-2: callback refuses while MotionEstimateHeld() holds unwarmed shader contracts.
+	struct LaneAheadHostGateInput
+	{
+		const char* keyText = "auto";
+		bool autoAccepted = VpMotion::LaneAhead::kAutoAccepted;
+		bool dejudderWarpRendered = true;
+		bool dejudderExtrasAllowed = false;
+		bool dejudderGeometryValid = false;
+		bool dejudderActiveWithMatcher = false;
+		bool originalPathway = false;
+		bool motionEstimateHeld = false;
+		bool vpTimelineActive = false;
+		size_t vpPlannedDrawIndex = 0;
+		size_t vpPlannedPhaseCount = 0;
+		bool repeatNextQueued = false;
+	};
+
+	struct LaneAheadHostGateVerdict
+	{
+		bool keyValid = false;
+		bool keyOn = false;
+		bool stageAllowsRegistration = false;
+		bool wanted = false;
+		bool liveOutputsHeld = false;
+		bool callbackMayEstimate = false;
+		std::string effectiveKey = "off";
+	};
+
+	inline LaneAheadHostGateVerdict EvaluateLaneAheadHostGate(const LaneAheadHostGateInput& in)
+	{
+		LaneAheadHostGateVerdict v;
+		VpMotion::LaneAhead::SpareKey parsedKey = VpMotion::LaneAhead::SpareKey::Off;
+		v.keyValid = in.keyText != nullptr && VpMotion::LaneAhead::ParseKey(in.keyText, parsedKey);
+		if (!v.keyValid)
+			parsedKey = VpMotion::LaneAhead::SpareKey::Off;
+		v.keyOn = v.keyValid && VpMotion::LaneAhead::KeyOn(parsedKey, in.autoAccepted);
+		v.stageAllowsRegistration = !in.dejudderExtrasAllowed || in.dejudderWarpRendered;
+		v.wanted = v.keyOn && v.stageAllowsRegistration && !in.originalPathway && !in.motionEstimateHeld;
+		v.effectiveKey = (v.keyValid && v.stageAllowsRegistration) ? std::string(in.keyText) : std::string("off");
+		const bool timelineOrRepeatHeld = in.repeatNextQueued ||
+			(in.vpTimelineActive && (in.vpPlannedPhaseCount == 0 || in.vpPlannedDrawIndex < in.vpPlannedPhaseCount));
+		const bool stage6dSourceFallback = in.dejudderExtrasAllowed && in.dejudderWarpRendered &&
+			in.dejudderActiveWithMatcher && !in.dejudderGeometryValid;
+		v.liveOutputsHeld = timelineOrRepeatHeld || stage6dSourceFallback || in.motionEstimateHeld;
+		const bool stageSafeAtCallback = !in.dejudderExtrasAllowed ||
+			(in.dejudderWarpRendered && in.dejudderGeometryValid);
+		v.callbackMayEstimate = !in.originalPathway && !in.motionEstimateHeld &&
+			stageSafeAtCallback && !timelineOrRepeatHeld;
+		return v;
+	}
 
 
 	struct Planes
@@ -449,6 +507,12 @@ namespace Dejudder
 		// penalty can be tested on a constructed first sweep.
 		bool SecondSweep(pl_tex firstSweep)
 		{
+			if (previousPendingSwap)
+			{
+				std::swap(forward, previousSearch[0]);
+				std::swap(backward, previousSearch[1]);
+				previousPendingSwap = false;
+			}
 			return Refine(halfA, halfB, firstSweep, previousSearch[0], globalVector[0], forward);
 		}
 
@@ -546,6 +610,8 @@ namespace Dejudder
 		// field, the frame trust, the sub-field) for the extras still to come,
 		// taken before the next pair is estimated over them.
 		bool SnapshotForWarp();
+		// Pre-compiles SnapshotForWarp (both Copy and CopyPair variants) plus LookAheadTrust during background warm-up.
+		bool WarmSnapshot();
 		// TEMPORARY until P5c: with a field source bound these return the shared view captured when the snapshot was taken (the pair it
 		// copied), under the snapshot lease; if the lease is lost they return the member AND the source shows it (never silent). Unbound:
 		// the members, byte-identical.
@@ -850,9 +916,11 @@ namespace Dejudder
 		bool CameraSeedSearch();   // the camera stream's pair into camSearch (the bridge's camera seed)
 		bool HasOwnCameraSeedState() const;
 		bool HasCameraSeedState() const;
+		void ShedOwnCameraSeedTextures();
 		void ReleaseOwnCameraSeed();
 		void ReleaseCameraSeed();  // free the camera seed's textures and withdraw their VRAM declaration (outer + inner)
 		bool camSeedWanted = false;
+		uint64_t camSeedDeclaredBytes = 0;
 		bool opticalFlowFailed = false;   // logged once; the searches from then on
 		// The pair computed ahead (P2) lands in these D3D11 textures (the flow, written by the CPU), shared with libplacebo.
 		// SK-MV: no engine here and so no input / cost textures and no engine session (doc 83 MV2).
@@ -979,6 +1047,8 @@ namespace Dejudder
 		unsigned long long GlobalFallbacks() const { return globalFallbacks + (inner ? inner->GlobalFallbacks() : 0ull); }
 		// The last Estimate applied the engine's trust weights (cost / consistency).
 		bool EngineWeightsUsed() const { return ofWeighted || (inner && HalvesForSearch() && inner->EngineWeightsUsed()); }
+		uint64_t EngineWeightUploadDrops() const { return engineWeightUploadDrops + (inner ? inner->EngineWeightUploadDrops() : 0ull); }
+		uint64_t LookAheadTrustDrops() const { return lookAheadTrustDrops; }
 		// U10 C3 (Ruling 2): visible fallback decision for pair-global unavailability ("motion.pair_global_unavailable").
 		const FallbackCatalog::Decision& LastPairGlobalFallback() const;
 		// U10 C3: optional skeleton memo + sequence for kP2VectorPair / kP7CameraFit PairGlobal Acquire (null = standalone).
@@ -1073,6 +1143,7 @@ namespace Dejudder
 		bool CameraGuidedPass(const CameraModel::GuidanceFrame& g, int dir, bool e1, pl_tex fromHalf, pl_tex toHalf, pl_tex sweepIn);
 		bool CameraSkipSearches();
 		bool externalFlowUsed = false;
+		uint64_t engineWeightUploadDrops = 0, lookAheadTrustDrops = 0;
 		bool warmUpEstimate = false, fadeMatchApplied = false;
 	};
 }

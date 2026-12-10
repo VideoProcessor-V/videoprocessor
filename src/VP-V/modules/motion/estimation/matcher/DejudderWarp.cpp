@@ -2036,10 +2036,11 @@ void main_split()
 ivec2 sb = ivec2(gl_GlobalInvocationID.xy);
 ivec2 subs = imageSize(dst);
 if (sb.x < subs.x && sb.y < subs.y) {
+    bool in_pic = in_picture_(vec2(sb * 8) + vec2(4.0));
     bool sub_still = false;
 #ifdef WITH_STILL_ZERO
     ivec2 o = sb * 8;
-    if (in_picture_(vec2(o) + vec2(4.0))) {
+    if (in_pic) {
         ivec2 psz = textureSize(luma_a, 0);
         bool same = true;
         bool any_px = false;
@@ -2067,7 +2068,7 @@ if (sb.x < subs.x && sb.y < subs.y) {
             vec2 g = texelFetch(sub_bwd, st, 0).xy;
             bool consistent = length(s.xy + g) <= consistency;
             bool good = s.z <= tolerance;
-            imageStore(dst, sb, vec4(s.xy * 2.0, (consistent && good) ? 1.0 : 0.0, 1.0));
+            imageStore(dst, sb, vec4(s.xy * 2.0, (in_pic && consistent && good) ? 1.0 : 0.0, 1.0));
         }
     }
 }
@@ -3470,6 +3471,20 @@ if (li == 0) {
 		return true;
 	}
 
+	bool MotionWarp::WarmSnapshot()
+	{
+		if (!SnapshotForWarp())
+			return false;
+		if (frameTrust && snapTrust && !Copy(frameTrust, snapTrust))
+			return false;
+		if (globalVector[0] && globalSecond[0] && frameTrust && snapTrust &&
+			!CopyPair(globalVector[0], globalSecond[0], frameTrust, snapTrust))
+			return false;
+		if (settings.motionRolloff)
+			(void)LookAheadTrust();
+		return true;
+	}
+
 	namespace
 	{
 		// M5: the pixel check of each trusted block (see Settings).
@@ -3574,8 +3589,9 @@ ivec2 b = ivec2(gl_GlobalInvocationID.xy);
 ivec2 blocks = imageSize(dst);
 if (b.x < blocks.x && b.y < blocks.y) {
     vec4 f = texelFetch(field, b, 0);
-    float ok = f.z > 0.5 ? 1.0 : 0.0;
-    if (ok < 0.5 && f.w <= own_error) {
+    bool in_pic = in_picture_(vec2(b * 16) + vec2(8.0));
+    float ok = (in_pic && f.z > 0.5) ? 1.0 : 0.0;
+    if (in_pic && ok < 0.5 && f.w <= own_error) {
         ivec2 hs = textureSize(from_half, 0);
         ivec2 lim = hs - ivec2(2);
         ivec2 o = clamp(b * 8, ivec2(0), lim);
@@ -3731,12 +3747,19 @@ if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u) {
 		params.storable = true;
 		params.host_readable = settings.hostReadable && (params.format->caps & PL_FMT_CAP_HOST_READABLE);
 		if (!pl_tex_recreate(gpu, &aheadTrust, &params))
+		{
+			++lookAheadTrustDrops;
 			return snap;
+		}
 		const float minShare = settings.minTrustedShare;
 		const pl_shader_var v[1] = { { pl_var_float("min_share"), &minShare, true } };
 		const pl_shader_desc d[3] = { Sampled("snap", snap, false), Sampled("next_trust", frameTrust, false), Storage("dst", aheadTrust) };
-		return Dispatch("VideoProcessor de-judder: the roll-off ahead (Q7)", nullptr, LOOKAHEAD_TRUST_BODY, d, 3, v, 1, 1, 1, 1) ?
-			aheadTrust : snap;
+		if (!Dispatch("VideoProcessor de-judder: the roll-off ahead (Q7)", nullptr, LOOKAHEAD_TRUST_BODY, d, 3, v, 1, 1, 1, 1))
+		{
+			++lookAheadTrustDrops;
+			return snap;
+		}
+		return aheadTrust;
 	}
 
 	bool MotionWarp::CopyPair(pl_tex src0, pl_tex dst0, pl_tex src1, pl_tex dst1)
@@ -4000,14 +4023,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			params.sampleable = true;
 			params.host_writable = true;
 			if (!r32 || !pl_tex_recreate(gpu, t.weight, &params))
+			{
+				++engineWeightUploadDrops;
 				return true;   // no float texture: the weights are skipped (as without them)
+			}
 		}
 		pl_tex_transfer_params upload{};
 		upload.tex = *t.weight;
 		upload.ptr = t.weights->data();
 		upload.row_pitch = static_cast<size_t>(blocksX) * sizeof(float);
 		if (!pl_tex_upload(gpu, &upload))
+		{
+			++engineWeightUploadDrops;
 			return true;
+		}
 		*t.weighted = true;
 		return true;
 	}
@@ -4145,12 +4174,31 @@ if (b.x < blocks.x && b.y < blocks.y) {
 
 	bool MotionWarp::HasOwnCameraSeedState() const
 	{
-		return camSearch[0] || camSearch[1] || camFlowTex[0] || camFlowTex[1] || camWeight || !camSeedError.empty();
+		return camSearch[0] || camSearch[1] || camFlowTex[0] || camFlowTex[1] || camWeight ||
+			camSeedDeclaredBytes > 0 || !camSeedError.empty();
 	}
 
 	bool MotionWarp::HasCameraSeedState() const
 	{
 		return HasOwnCameraSeedState() || (inner && inner->HasCameraSeedState());
+	}
+
+	// Frees camera-seed textures on a VRAM governor shed while keeping level-0 demand declared
+	// with heldBytes = 0 so PlanVram neither leaks textures nor oscillates in a shed/unshed loop.
+	void MotionWarp::ShedOwnCameraSeedTextures()
+	{
+		for (pl_tex* tex : { &camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight })
+			pl_tex_destroy(gpu, tex);
+		for (int i = 0; i < 2; ++i)
+			camFlow[i].Release();
+		camW = camH = 0;
+		camSeedFed = false;
+		if (camSeedDeclaredBytes > 0)
+		{
+			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
+			VpSkeleton::VramUsers::Instance().DeclareSheddableHeld(
+				this, VpSkeleton::kUserNvofCamera, camSeedDeclaredBytes, VpSkeleton::Tier::T1, 0);
+		}
 	}
 
 	// Releases this instance's own camera seed textures and withdraws its kUserNvofCamera VRAM declaration.
@@ -4162,6 +4210,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			camFlow[i].Release();
 		camW = camH = 0;
 		camSeedFed = false;
+		camSeedDeclaredBytes = 0;
 		camSeedError.clear();
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, false);
@@ -4183,15 +4232,17 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const std::shared_ptr<const MotionAhead::Flow> cam = std::move(externalCameraFlow);
 		externalCameraFlow.reset();
 		camSeedError.clear();
-		if (!cam)
-			return false;
-		// D6 #8: honour live VRAM governor shed grants for kUserNvofCamera by freeing camera-seed textures visibly.
+		// D6 #8 / Seam 4: check IsShed(kUserNvofCamera) BEFORE `if (!cam) return false;` because
+		// MotionAhead::Producer drops `flow->camera` first when shed; release textures while keeping
+		// level-0 demand declared with heldBytes = 0.
 		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
 		{
-			ReleaseOwnCameraSeed();
+			ShedOwnCameraSeedTextures();
 			camSeedError = "camera seed shed by VRAM governor";
 			return false;
 		}
+		if (!cam)
+			return false;
 		if (!FlowFitsPair(cam.get()))
 		{
 			camSeedError = "camera flow size does not match the pair";
@@ -4228,6 +4279,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		uint64_t bytes = 0;
 		for (pl_tex tex : { camSearch[0], camSearch[1], camFlowTex[0], camFlowTex[1], camWeight })
 			bytes += VpSkeleton::TexBytesOf(tex);
+		camSeedDeclaredBytes = bytes;
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserNvofCamera, true);
 		VpSkeleton::VramUsers::Instance().DeclareSheddable(this, VpSkeleton::kUserNvofCamera, bytes, VpSkeleton::Tier::T1);
 		return true;
@@ -4347,6 +4399,32 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		activeFillOcclusion = nullptr;
 		searchSeedUsed = false;   // SK-MV gap seed: set again below only by the instance that searched with it (an early return reads false)
 		searchSeedRejected = false;
+		const bool hadPriorHistory = previousValid || keptSequence != 0;
+		bool restartedAtEntry = false;
+		bool commitEstimate = false;
+		struct EstimateHistoryRollback
+		{
+			MotionWarp& self;
+			bool& committed;
+			bool hadPrior;
+			bool& restarted;
+			~EstimateHistoryRollback()
+			{
+				if (!committed)
+				{
+					if (self.base.historyFixes && hadPrior && !restarted)
+						++self.historyRestarts;
+					self.keptSequence = 0;
+					self.keptOwned = false;
+					self.keptInK = false;
+					self.keptInPlaceFade = false;
+					self.keptInPlaceFadeFromInner = false;
+					self.previousValid = false;
+					self.previousPendingSwap = false;
+					self.holdResetPending = true;
+				}
+			}
+		} historyRollback{ *this, commitEstimate, hadPriorHistory, restartedAtEntry };
 		// Hunt 2 04 M1 (motion_history_fixes): the temporal state is the last estimated
 		// pair's; a pair whose A is not that pair's B (a pair in between was never
 		// estimated) starts it over - as ForgetHistory, the fade state kept. Before
@@ -4354,8 +4432,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		// sequences and decides for itself.
 		if (base.historyFixes && !DejudderPolicy::MatcherHistoryChained(a.sequence, keptSequence))
 		{
-			if (previousValid || keptSequence != 0)
+			if (hadPriorHistory)
+			{
 				++historyRestarts;
+				restartedAtEntry = true;
+			}
 			previousValid = false;
 			previousPendingSwap = false;
 			holdResetPending = true;
@@ -4429,7 +4510,6 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				return false;
 		}
 		reusedPlanesForTest += reuseA ? 1 : 0;
-		keptSequence = b.sequence;
 		keptOwned = !productBound;
 		keptInK = false;
 		keptInPlaceFade = false;
@@ -4535,9 +4615,16 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				globalFromEngine = false;
 				refineCarriesWeight = false;
 				externalFlow.reset();   // a pair computed ahead is for this Estimate only
+				const bool hadCamInputOrState = externalCameraFlow != nullptr || HasOwnCameraSeedState();
 				externalCameraFlow.reset();
 				camSeedFed = false;
 				camSeedError.clear();
+				if (camSeedWanted && hadCamInputOrState &&
+					VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
+				{
+					ShedOwnCameraSeedTextures();
+					camSeedError = "camera seed shed by VRAM governor";
+				}
 				externalFlowUsed = false;
 				cameraGuidanceUse.matcherSkipped = true;
 				seedSkipped = true;   // F2: no seed for this pair (LastSeed says why)
@@ -4564,8 +4651,19 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			const bool seeded = opticalFlowUsed && candidateMode && settings.opticalFlowSeed;
 			seedFed = seeded;   // F2: LastSeed (CPU record only)
 			camSeedError.clear();
-			camSeedFed = seeded && externalCameraFlow && CameraSeedSearch();   // P-NVOF-SPLIT: the camera stream's seed (LastCameraSeed)
-			externalCameraFlow.reset();
+			if (camSeedWanted && (externalCameraFlow != nullptr || HasOwnCameraSeedState()) &&
+				VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserNvofCamera))
+			{
+				externalCameraFlow.reset();
+				ShedOwnCameraSeedTextures();
+				camSeedError = "camera seed shed by VRAM governor";
+				camSeedFed = false;
+			}
+			else
+			{
+				camSeedFed = seeded && externalCameraFlow && CameraSeedSearch();   // P-NVOF-SPLIT: the camera stream's seed (LastCameraSeed)
+				externalCameraFlow.reset();
+			}
 			globalFromEngine = false;
 
 			// U10 C3: pair-global selection law + GPU fill live in ONE owner (global_model/PairGlobalFill.h).
@@ -4716,7 +4814,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			}   // camera guidance: not skipped
 		}
 		if (searchOnly)
+		{
+			keptSequence = b.sequence;
+			commitEstimate = true;
 			return true;   // lowRes inner: the outer refines (estimated stays false)
+		}
 		const float tolerance = settings.matchTolerance;
 		const float consistency = ConsistencyPixels();   // fixed-constant batch B4 2026-10-18
 		const pl_shader_var variables[2] = {
@@ -4839,22 +4941,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				trustDesc2[numTrustDesc2++] = Sampled("sub_bwd", subSearch[1], false);
 				trustDesc2[numTrustDesc2++] = Sampled("field", field, false);
 				trustDesc2[numTrustDesc2++] = Storage("dst", subField);
-				const char* subTrustHeader = nullptr;
 				if (fuseSubStillZero)
 				{
 					trustDesc2[numTrustDesc2++] = Sampled("luma_a", a.luma, false);
 					if (!subStillSame)
 						trustDesc2[numTrustDesc2++] = Sampled("luma_b", b.luma, false);
-					if (subStillPicture)
-						trustDesc2[numTrustDesc2++] = Sampled("picture", picture, false);
-					static ShaderHeaderCache subTrustHeaders;
-					const uint32_t stKey = 1u | (subStillSame ? 2u : 0u) | (subStillPicture ? 4u : 0u);
-					subTrustHeader = subTrustHeaders.Get(stKey, [&]() {
-						return std::string("#define WITH_STILL_ZERO 1\n") +
-							(subStillSame ? "#define luma_b luma_a\n" : "") +
-							(subStillPicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
-					});
 				}
+				if (subStillPicture)
+					trustDesc2[numTrustDesc2++] = Sampled("picture", picture, false);
+				static ShaderHeaderCache subTrustHeaders;
+				const uint32_t stKey = (fuseSubStillZero ? 1u : 0u) |
+					((fuseSubStillZero && subStillSame) ? 2u : 0u) |
+					(subStillPicture ? 4u : 0u);
+				const char* subTrustHeader = subTrustHeaders.Get(stKey, [&]() {
+					return std::string(fuseSubStillZero ? "#define WITH_STILL_ZERO 1\n" : "") +
+						((fuseSubStillZero && subStillSame) ? "#define luma_b luma_a\n" : "") +
+						(subStillPicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
+				});
 				if (!Dispatch("VideoProcessor de-judder: sub-block trust (11a E2)", subTrustHeader, SUB_TRUST_BODY,
 					trustDesc2, numTrustDesc2, variables, 2, blocksX * 2, blocksY * 2, 8))
 					return false;
@@ -5056,8 +5159,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				}
 				const float ownError = settings.pixelOwnError * settings.matchTolerance, ownTexture = settings.pixelOwnTexture;
 				const pl_shader_var okVars[2] = { { pl_var_float("own_error"), &ownError, true }, { pl_var_float("own_texture"), &ownTexture, true } };
-				const pl_shader_desc okDesc[3] = { Sampled("field", field, false), Sampled("from_half", halfA, false), Storage("dst", vectorOk) };
-				if (!Dispatch("VideoProcessor de-judder: pixel trust vectors (M6)", nullptr, VECTOR_OK_BODY, okDesc, 3, okVars, 2, blocksX, blocksY, 8))
+				const bool withOkPicture = settings.pictureArea && picture;
+				const pl_shader_desc okDesc[4] = {
+					Sampled("field", field, false),
+					Sampled("from_half", halfA, false),
+					Storage("dst", vectorOk),
+					Sampled("picture", picture, false)
+				};
+				static ShaderHeaderCache vectorOkHeaders;
+				const char* okHeader = vectorOkHeaders.Get(withOkPicture ? 1u : 0u, [&]() {
+					return std::string(withOkPicture ? "#define PICTURE 1\n" : "") + STILL_ZERO_HEADER;
+				});
+				if (!Dispatch("VideoProcessor de-judder: pixel trust vectors (M6)", okHeader, VECTOR_OK_BODY, okDesc, withOkPicture ? 4 : 3, okVars, 2, blocksX, blocksY, 8))
 					return false;
 			}
 			pl_shader_desc maskDescs[5];
@@ -5115,6 +5228,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				return false;
 			grainErrorValid = true;
 		}
+		keptSequence = b.sequence;
+		commitEstimate = true;
 		estimated = true;
 		return true;
 	}

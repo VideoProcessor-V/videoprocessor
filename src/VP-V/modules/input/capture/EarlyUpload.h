@@ -54,6 +54,15 @@ public:
 	void LogClosedAndClose(uint64_t used, uint64_t fallback, uint64_t late, uint64_t waited);
 	bool IsOpen() const { return ready.load(std::memory_order_acquire); }
 
+	// Session-latched emergency VRAM shutdown valve: trips when live DXGI usage reaches >= 95%
+	// while EarlyUpload holds shared textures, releasing all pool textures and the upload device
+	// immediately and remaining latched off until ResetEmergencyLatch() on stream reset / restart.
+	size_t AllocatedBytes() const;
+	bool IsEmergencyLatched() const { return emergencyLatched.load(std::memory_order_acquire); }
+	std::string EmergencyLatchReason() const;
+	bool TripEmergencyShutdown(const std::string& reason);
+	void ResetEmergencyLatch();
+
 	// Conversion thread: the raw frame into a free slot (width = rowBytes / 4
 	// rgba8 texels x height), then the "uploaded" signal. nullptr when no
 	// slot is free or anything fails (the caller uploads normally).
@@ -166,6 +175,8 @@ private:
 	int lastHeight = 0;
 	bool trimPending = false;   // some could not be freed yet (held or in GPU use)
 	std::atomic<bool> ready{ false };
+	std::atomic<bool> emergencyLatched{ false };
+	std::string emergencyReason;
 	Stats stats;
 	std::string error;
 	// Shared with every handle: a handle released after Close finds no owner.

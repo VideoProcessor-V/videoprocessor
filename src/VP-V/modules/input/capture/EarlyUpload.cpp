@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
 #include <DebugLog.h>
 
 #include <libplacebo/d3d11.h>
@@ -24,6 +25,13 @@ bool EarlyUpload::Open(ID3D11Device* renderDeviceIn, pl_gpu gpuIn, int slots, si
 	poolId.fetch_add(1, std::memory_order_acq_rel);
 	{
 		std::lock_guard<std::mutex> guard(lock);
+		if (emergencyLatched.load(std::memory_order_relaxed))
+		{
+			error = !emergencyReason.empty()
+				? emergencyReason
+				: std::string("emergency VRAM valve latched off for session");
+			return false;
+		}
 		if (!renderDeviceIn || !gpuIn || slots <= 0)
 		{
 			error = "no render device";
@@ -56,19 +64,24 @@ bool EarlyUpload::Open(ID3D11Device* renderDeviceIn, pl_gpu gpuIn, int slots, si
 		CloseLocked();
 		return false;
 	}
-	// The pool's bytes: the cap, and at most a quarter of the adapter's video
-	// memory budget (Windows' own figure: local memory on a discrete card, the
-	// shared budget on an integrated one, whose dedicated size is tiny); a
-	// 4 GB laptop GPU keeps room for the render.
+	// Reconciled with EarlyUploadPolicy::PoolCapBytes (budget - ReserveBytes(budget), up to capBytesIn)
+	// so Open never shrinks a pool EarlyUploadPolicy::Decide already approved via the stale budget / 4 clamp.
 	CComPtr<IDXGIAdapter3> adapter3;
 	DXGI_QUERY_VIDEO_MEMORY_INFO budget{};
 	DXGI_ADAPTER_DESC adapterDesc{};
 	if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))) &&
 		SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &budget)) && budget.Budget > 0)
-		capBytesIn = std::min<size_t>(capBytesIn, static_cast<size_t>(budget.Budget / 4));
+	{
+		capBytesIn = static_cast<size_t>(
+			EarlyUploadPolicy::PoolCapBytes(budget.Budget, static_cast<uint64_t>(capBytesIn)));
+	}
 	else if (SUCCEEDED(adapter->GetDesc(&adapterDesc)))
-		capBytesIn = std::min<size_t>(capBytesIn,
-			std::max<size_t>(adapterDesc.DedicatedVideoMemory, adapterDesc.SharedSystemMemory) / 4);
+	{
+		const uint64_t fallbackBudget = static_cast<uint64_t>(
+			std::max<size_t>(adapterDesc.DedicatedVideoMemory, adapterDesc.SharedSystemMemory));
+		capBytesIn = static_cast<size_t>(
+			EarlyUploadPolicy::PoolCapBytes(fallbackBudget, static_cast<uint64_t>(capBytesIn)));
+	}
 	budgetCap = capBytesIn;
 	const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0 };
 	CComPtr<ID3D11Device> device;
@@ -131,6 +144,48 @@ void EarlyUpload::Close()
 	ready.store(false, std::memory_order_release);
 	std::lock_guard<std::mutex> life(lifecycle);
 	CloseLocked();
+}
+
+size_t EarlyUpload::AllocatedBytes() const
+{
+	std::lock_guard<std::mutex> guard(lock);
+	size_t total = 0;
+	for (const Entry& e : entries)
+	{
+		if (e.uploadTex != nullptr)
+			total += e.rowBytes * static_cast<size_t>(e.height);
+	}
+	return total;
+}
+
+std::string EarlyUpload::EmergencyLatchReason() const
+{
+	std::lock_guard<std::mutex> guard(lock);
+	return emergencyReason;
+}
+
+bool EarlyUpload::TripEmergencyShutdown(const std::string& reason)
+{
+	std::lock_guard<std::mutex> life(lifecycle);
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (emergencyLatched.load(std::memory_order_relaxed))
+			return false;
+		emergencyReason = !reason.empty()
+			? reason
+			: std::string("emergency VRAM valve latched off for session");
+		error = emergencyReason;
+		emergencyLatched.store(true, std::memory_order_release);
+	}
+	CloseLocked();
+	return true;
+}
+
+void EarlyUpload::ResetEmergencyLatch()
+{
+	std::lock_guard<std::mutex> guard(lock);
+	emergencyLatched.store(false, std::memory_order_release);
+	emergencyReason.clear();
 }
 
 void EarlyUpload::CloseLocked()
@@ -352,23 +407,25 @@ void EarlyUpload::Return(int index)
 
 pl_tex EarlyUpload::Acquire(Slot& slot)
 {
-	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0 ||
-		static_cast<size_t>(slot.index) >= entries.size())
+	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
 		return nullptr;
+	std::lock_guard<std::mutex> guard(lock);
+	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
+		!renderDevice || !renderContext || !uploadedFenceR || !gpu || static_cast<size_t>(slot.index) >= entries.size())
+		return nullptr;
+	// audit 2026-10-16: render side of the size-change trim - the opened
+	// copies of freed slots go too (they keep the shared memory alive).
+	for (Entry& stale : entries)
 	{
-		// audit 2026-10-16: render side of the size-change trim - the opened
-		// copies of freed slots go too (they keep the shared memory alive).
-		std::lock_guard<std::mutex> guard(lock);
-		for (Entry& stale : entries)
-		{
-			if (stale.uploadTex || stale.busy || (!stale.wrapped && !stale.renderTex))
-				continue;
-			if (stale.wrapped)
-				pl_tex_destroy(gpu, &stale.wrapped);
-			stale.renderTex.Release();
-		}
+		if (stale.uploadTex || stale.busy || (!stale.wrapped && !stale.renderTex))
+			continue;
+		if (stale.wrapped)
+			pl_tex_destroy(gpu, &stale.wrapped);
+		stale.renderTex.Release();
 	}
 	Entry& e = entries[static_cast<size_t>(slot.index)];
+	if (!e.uploadTex || !e.shared)
+		return nullptr;
 	if (e.wrappedGeneration != e.generation || !e.wrapped)
 	{
 		if (e.wrapped)
@@ -378,7 +435,6 @@ pl_tex EarlyUpload::Acquire(Slot& slot)
 		if (FAILED(renderDevice->QueryInterface(IID_PPV_ARGS(&render1))) ||
 			FAILED(render1->OpenSharedResource1(e.shared, IID_PPV_ARGS(&e.renderTex))))
 		{
-			std::lock_guard<std::mutex> guard(lock);
 			error = "cannot open the shared texture on the render device";
 			return nullptr;
 		}
@@ -387,7 +443,6 @@ pl_tex EarlyUpload::Acquire(Slot& slot)
 		e.wrapped = pl_d3d11_wrap(gpu, &wrap);
 		if (!e.wrapped)
 		{
-			std::lock_guard<std::mutex> guard(lock);
 			error = "cannot wrap the shared texture for libplacebo";
 			return nullptr;
 		}
@@ -400,12 +455,15 @@ pl_tex EarlyUpload::Acquire(Slot& slot)
 
 void EarlyUpload::Used(Slot& slot)
 {
-	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0 ||
-		static_cast<size_t>(slot.index) >= entries.size())
+	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
+		return;
+	std::lock_guard<std::mutex> guard(lock);
+	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
+		!renderContext || !releasedFenceR || static_cast<size_t>(slot.index) >= entries.size())
 		return;
 	const uint64_t value = ++nextReleaseValue;
 	renderContext->Signal(releasedFenceR, value);
-	std::lock_guard<std::mutex> guard(lock);
+	renderContext->Flush();
 	entries[static_cast<size_t>(slot.index)].releaseValue = value;
 }
 

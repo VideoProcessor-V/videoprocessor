@@ -11,6 +11,7 @@
 #include <pch.h>
 
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 
 //
 // M2 P5a-5 (doc 52 section 3.1 item f): the vector engine's estimate - the plane uploads for estimation
@@ -667,12 +668,21 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 {
 	// Nothing is made, bound or declared while the key resolves off or on the Original pathway;
 	// an engine that already holds the job still hears every frame, so it can withdraw it.
-	VpMotion::LaneAhead::SpareKey parsedKey = VpMotion::LaneAhead::SpareKey::Auto;
-	VpMotion::LaneAhead::ParseKey(vpvSettings.motionEstimateAheadSpare.c_str(), parsedKey);
-	const bool wanted = VpMotion::LaneAhead::KeyOn(parsedKey, VpMotion::LaneAhead::kAutoAccepted) &&
-		vpvSettings.dejudderWarpRendered &&
-		!pipelineSlots.OriginalPathway();
-	if (wanted && !vectorEngine.LaneAheadEstimateBound())
+	Dejudder::LaneAheadHostGateInput gateIn;
+	gateIn.keyText = vpvSettings.motionEstimateAheadSpare.c_str();
+	gateIn.autoAccepted = VpMotion::LaneAhead::kAutoAccepted;
+	gateIn.dejudderWarpRendered = vpvSettings.dejudderWarpRendered;
+	gateIn.dejudderExtrasAllowed = dejudderExtrasAllowed;
+	gateIn.dejudderGeometryValid = dejudderExtras.dejudderGeometryValid;
+	gateIn.dejudderActiveWithMatcher = dejudder != nullptr && dejudderReason == DejudderPolicy::Reason::Active;
+	gateIn.originalPathway = pipelineSlots.OriginalPathway();
+	gateIn.motionEstimateHeld = MotionEstimateHeld();
+	gateIn.vpTimelineActive = vpTimelineActive;
+	gateIn.vpPlannedDrawIndex = vpPlannedDrawIndex;
+	gateIn.vpPlannedPhaseCount = vpPlannedPhases.size();
+	gateIn.repeatNextQueued = repeatNextQueued;
+	const Dejudder::LaneAheadHostGateVerdict gate = Dejudder::EvaluateLaneAheadHostGate(gateIn);
+	if (gate.wanted && !vectorEngine.LaneAheadEstimateBound())
 	{
 		vectorEngine.BindLaneAheadRing(&dejudderAhead.MutableRing());
 		vectorEngine.BindLaneAheadEstimate([this](const VpMotion::LaneAhead::EntryKey& pair, int, const VpSkeleton::AcquireResult& from,
@@ -682,9 +692,20 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 			const pl_tex lumaB = static_cast<pl_tex>(to.gpu.resource);
 			if (!dejudder || !d3d11 || !dejudderLayout.valid || !lumaA || !lumaB)
 				return -1.0;
-			if (!VpMotion::LaneAhead::LiveOutputsSafeForAheadSlot(
-				vpvSettings.dejudderWarpRendered, vpTimelineActive,
-				vpPlannedDrawIndex, vpPlannedPhases.size(), repeatNextQueued))
+			Dejudder::LaneAheadHostGateInput cbGate;
+			cbGate.dejudderWarpRendered = vpvSettings.dejudderWarpRendered;
+			cbGate.dejudderExtrasAllowed = dejudderExtrasAllowed;
+			cbGate.dejudderGeometryValid = dejudderExtras.dejudderGeometryValid;
+			cbGate.dejudderActiveWithMatcher = dejudderReason == DejudderPolicy::Reason::Active;
+			cbGate.originalPathway = pipelineSlots.OriginalPathway();
+			cbGate.vpTimelineActive = vpTimelineActive;
+			cbGate.vpPlannedDrawIndex = vpPlannedDrawIndex;
+			cbGate.vpPlannedPhaseCount = vpPlannedPhases.size();
+			cbGate.repeatNextQueued = repeatNextQueued;
+			if (!Dejudder::EvaluateLaneAheadHostGate(cbGate).callbackMayEstimate)
+				return -1.0;
+			cbGate.motionEstimateHeld = MotionEstimateHeld();
+			if (!Dejudder::EvaluateLaneAheadHostGate(cbGate).callbackMayEstimate)
 				return -1.0;
 			// #1131 #1: preserve the current live (A, B) pair in the matcher snapshot and engine snapshot slot
 			// before overwriting the matcher's single live field with (B, C).
@@ -694,11 +715,14 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 					return -1.0;
 				vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);
 			}
+			const Vpv::Capture::SourcePlaneSet* const factsA = Vpv::Capture::SourcePlanes::FactsOf(from);
+			const Vpv::Capture::SourcePlaneSet* const factsB = Vpv::Capture::SourcePlanes::FactsOf(to);
 			Dejudder::Planes a;
 			a.luma = lumaA;
-			a.fullRange = dejudderLayout.fullRange;
+			a.fullRange = factsA ? factsA->fullRange : dejudderLayout.fullRange;
 			Dejudder::Planes b = a;
 			b.luma = lumaB;
+			b.fullRange = factsB ? factsB->fullRange : dejudderLayout.fullRange;
 			const auto started = std::chrono::steady_clock::now();
 			const bool done = RunDejudderEstimate(a, b, pair.from, pair.to, true);
 			if (done && vectorEngine.motionProducer && vectorEngine.motionProducer->Running())
@@ -706,14 +730,8 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 			return done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() : -1.0;
 		});
 	}
-	if (wanted || vectorEngine.LaneAheadEstimateBound())
-	{
-		const bool liveOutputsHeld = !VpMotion::LaneAhead::LiveOutputsSafeForAheadSlot(
-			true, vpTimelineActive, vpPlannedDrawIndex, vpPlannedPhases.size(), repeatNextQueued);
-		const std::string effectiveKey =
-			vpvSettings.dejudderWarpRendered ? vpvSettings.motionEstimateAheadSpare : std::string("off");
-		vectorEngine.NoteHostLaneAhead(effectiveKey, pipelineSlots.OriginalPathway(), liveOutputsHeld);
-	}
+	if (gate.wanted || vectorEngine.LaneAheadEstimateBound())
+		vectorEngine.NoteHostLaneAhead(gate.effectiveKey, gateIn.originalPathway, gate.liveOutputsHeld);
 }
 
 // Owner 2026-10-13 (estimate ahead): after an extra of A, with C (the

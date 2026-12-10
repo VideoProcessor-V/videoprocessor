@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -24,22 +25,27 @@
 //   already present on disk.
 //
 // Safety contract:
-//   1. Keyed by (domain, VpBuildIdentity::Id(), persistentContractKey), so any rebuild
-//      or shader-contract change misses automatically and runs normal background warm-up.
+//   1. Keyed by (domain, VpBuildIdentity::Id(), persistentContractKey), so any rebuild,
+//      adapter/feature-level/noCompute environment change, or shader-contract change misses
+//      automatically and runs normal background warm-up.
 //   2. Payload records the exact sorted list of non-marker pl_cache shader object keys
-//      present when the warm-up job finished. IsSatisfied() walks the live pl_cache
-//      read-only via pl_cache_iterate (zero mutations, zero ShaderCompileCounter growth)
-//      and returns true ONLY if the marker matches AND every recorded shader key is
-//      still present in the cache (any eviction forces a clean background re-warm).
+//      present in the job's unseeded private cache when the warm-up job finished. IsSatisfied()
+//      walks the live pl_cache read-only via pl_cache_iterate (zero mutations, zero
+//      ShaderCompileCounter growth) and returns true ONLY if the marker matches AND every
+//      recorded shader key is still present in the cache (any eviction forces re-warm).
 //   3. SaveDeltaBlob() serializes ONLY newly compiled objects (not in seedKeys) plus
 //      the marker back to the render thread, avoiding multi-MB round-trip copies on
-//      Adopt().
+//      Adopt() while always emitting the marker even when all shaders existed in seedKeys.
 namespace VpWarmCacheMarker
 {
 	static constexpr uint64_t kMagic = 0x5650565741524D31ULL;   // "VPVWARM1"
 	static constexpr uint32_t kVersion = 1;
-	static constexpr uint32_t kMaxKeys = 4096;
 	static constexpr size_t kHeaderBytes = 32;   // magic(8) + version(4) + keyCount(4) + contractHash(8) + buildHash(8)
+	// Structurally derived from libplacebo's single-object cache cap (cp.max_object_size = 64 MB)
+	// and total shared-cache cap (256 MB), replacing the former arbitrary 4096-key drop ceiling.
+	static constexpr size_t kPlCacheObjectCapBytes = 64u * 1024u * 1024u;
+	static constexpr size_t kPlCacheTotalCapBytes = 256u * 1024u * 1024u;
+	static constexpr size_t kMaxPayloadKeys = (kPlCacheObjectCapBytes - kHeaderBytes) / sizeof(uint64_t);
 
 	namespace detail
 	{
@@ -87,7 +93,43 @@ namespace VpWarmCacheMarker
 		inline uint64_t ReadU64(const uint8_t* src) { uint64_t v = 0; std::memcpy(&v, src, sizeof(v)); return v; }
 	}
 
-	inline uint64_t MarkerKey(const char* domain, const std::string& persistentContractKey, const char* buildId)
+	// True iff `data` of `size` bytes carries the VPVWARM1 metadata marker header.
+	// Exposed so ShaderCompileCounter and callers can exclude warm-cache metadata entries
+	// from compiled-shader counts.
+	inline bool IsMarkerPayload(const void* data, size_t size)
+	{
+		return detail::IsMarkerPayload(data, size);
+	}
+
+	// Read-only count of non-marker shader objects currently stored in `cache`.
+	inline int CountShaderObjects(pl_cache cache)
+	{
+		if (!cache)
+			return 0;
+		int count = 0;
+		pl_cache_iterate(cache, [](void* priv, pl_cache_obj obj)
+		{
+			if (!detail::IsMarkerPayload(obj.data, obj.size))
+				++(*static_cast<int*>(priv));
+		}, &count);
+		return count;
+	}
+
+	// Canonical adapter / D3D feature-level / compute-capability tag appended to persistent
+	// warm-up contract keys so GPU switches or noCompute toggles never falsely match an old marker.
+	inline std::string FormatAdapterEnvTag(int32_t luidHigh, uint32_t luidLow, int featureLevel, bool noCompute)
+	{
+		char buf[96];
+		std::snprintf(buf, sizeof(buf), "|env:%08x:%08x:fl=%x:nc=%d",
+			static_cast<uint32_t>(luidHigh), luidLow,
+			static_cast<unsigned int>(featureLevel), noCompute ? 1 : 0);
+		return std::string(buf);
+	}
+
+	inline uint64_t MarkerKey(
+		const char* domain,
+		const std::string& persistentContractKey,
+		const char* buildId = VpBuildIdentity::Id())
 	{
 		if (!domain || !*domain || persistentContractKey.empty() || !buildId || !*buildId)
 			return 0;
@@ -112,9 +154,30 @@ namespace VpWarmCacheMarker
 		return keys;
 	}
 
+	// Extracts the sorted list of non-marker shader object keys from a serialized `seedBlob`
+	// using a temporary local pl_cache, so warm-up workers can compile into a clean unseeded
+	// private cache (recording only the domain's own shader keys in WriteMarker) while still
+	// omitting pre-existing shader binaries from SaveDeltaBlob.
+	inline std::vector<uint64_t> CollectShaderKeysFromBlob(const std::vector<uint8_t>& seedBlob)
+	{
+		std::vector<uint64_t> keys;
+		if (seedBlob.empty())
+			return keys;
+		pl_cache_params cp = pl_cache_default_params;
+		cp.max_object_size = kPlCacheObjectCapBytes;
+		cp.max_total_size = kPlCacheTotalCapBytes;
+		pl_cache temp = pl_cache_create(&cp);
+		if (!temp)
+			return keys;
+		if (pl_cache_load(temp, seedBlob.data(), seedBlob.size()) >= 0)
+			keys = CollectShaderKeys(temp);
+		pl_cache_destroy(&temp);
+		return keys;
+	}
+
 	// Inserts a verified warm-cache marker into `privCache` listing every non-marker shader
 	// object currently present in `privCache`. Returns the marker key on success, or 0 if
-	// inputs are empty / cache has 0 shaders / exceeds kMaxKeys / insertion failed.
+	// inputs are empty / cache has 0 shaders / exceeds libplacebo's 64 MB object bound / insertion failed.
 	inline uint64_t WriteMarker(
 		pl_cache privCache,
 		const char* domain,
@@ -127,7 +190,7 @@ namespace VpWarmCacheMarker
 		if (markerKey == 0)
 			return 0;
 		const std::vector<uint64_t> shaderKeys = CollectShaderKeys(privCache);
-		if (shaderKeys.empty() || shaderKeys.size() > kMaxKeys)
+		if (shaderKeys.empty() || shaderKeys.size() > kMaxPayloadKeys)
 			return 0;
 		std::vector<uint8_t> payload(kHeaderBytes + shaderKeys.size() * sizeof(uint64_t));
 		detail::WriteU64(payload.data() + 0, kMagic);
@@ -184,7 +247,7 @@ namespace VpWarmCacheMarker
 		const uint32_t keyCount = detail::ReadU32(scan.markerPayload.data() + 12);
 		const uint64_t contractHash = detail::ReadU64(scan.markerPayload.data() + 16);
 		const uint64_t buildHash = detail::ReadU64(scan.markerPayload.data() + 24);
-		if (magic != kMagic || version != kVersion || keyCount == 0 || keyCount > kMaxKeys)
+		if (magic != kMagic || version != kVersion || keyCount == 0 || static_cast<size_t>(keyCount) > kMaxPayloadKeys)
 			return false;
 		if (scan.markerPayload.size() != kHeaderBytes + static_cast<size_t>(keyCount) * sizeof(uint64_t))
 			return false;
@@ -226,6 +289,14 @@ namespace VpWarmCacheMarker
 			}
 			return;
 		}
+		std::vector<uint64_t> sortedSeedStorage;
+		const std::vector<uint64_t>* sortedSeeds = &seedKeys;
+		if (!std::is_sorted(seedKeys.begin(), seedKeys.end()))
+		{
+			sortedSeedStorage = seedKeys;
+			std::sort(sortedSeedStorage.begin(), sortedSeedStorage.end());
+			sortedSeeds = &sortedSeedStorage;
+		}
 		struct Entry
 		{
 			uint64_t key = 0;
@@ -236,7 +307,7 @@ namespace VpWarmCacheMarker
 			const std::vector<uint64_t>* seedKeys = nullptr;
 			uint64_t markerKey = 0;
 			std::vector<Entry> entries;
-		} col{ &seedKeys, markerKey, {} };
+		} col{ sortedSeeds, markerKey, {} };
 		pl_cache_iterate(privCache, [](void* priv, pl_cache_obj obj)
 		{
 			Collector* c = static_cast<Collector*>(priv);
@@ -254,8 +325,8 @@ namespace VpWarmCacheMarker
 		if (col.entries.empty())
 			return;
 		pl_cache_params cp = pl_cache_default_params;
-		cp.max_object_size = 64u * 1024u * 1024u;
-		cp.max_total_size = 256u * 1024u * 1024u;
+		cp.max_object_size = kPlCacheObjectCapBytes;
+		cp.max_total_size = kPlCacheTotalCapBytes;
 		pl_cache delta = pl_cache_create(&cp);
 		if (!delta)
 			return;

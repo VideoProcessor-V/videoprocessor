@@ -316,10 +316,16 @@ namespace VpQueueRules
 	// follow the queue target (target_frames up to 16), not a fixed 8. In flight: the
 	// queue at its target plus the backlog it tolerates before a flush (3), and next,
 	// ahead and the frame being filled (3); a margin of 3 (owner 2026-10-15). At the
-	// default target (5) this is the old 8 + 3. The pool stays capped by bytes.
-	inline int EarlyUploadSlots(size_t desiredDepth)
+	// default target (5) this is the old 8 + 3.
+	// In low-latency mode (Competitive target=1 -> 4 slots, Games target=2 -> 5 slots),
+	// there is no motion ahead or held backlog tolerance, so in-flight frames are strictly
+	// queued(NormalizeDesiredDepth(desiredDepth)) + rendering(1) + uploading(1) + releaseFenceMargin(1).
+	inline int EarlyUploadSlots(size_t desiredDepth, bool lowLatency = false)
 	{
-		const size_t inFlight = (std::max)(size_t{ 8 }, NormalizeDesiredDepth(desiredDepth) + 3);
+		const size_t depth = NormalizeDesiredDepth(desiredDepth);
+		if (lowLatency)
+			return static_cast<int>((std::min)(depth, size_t{ 64 })) + 3;
+		const size_t inFlight = (std::max)(size_t{ 8 }, depth + 3);
 		return static_cast<int>((std::min)(inFlight, size_t{ 64 })) + 3;
 	}
 
