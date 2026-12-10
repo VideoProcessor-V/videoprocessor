@@ -22,6 +22,8 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -268,6 +270,172 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("no render device"), std::string(early.LastError()));
 			Assert::IsFalse(early.AttachReader(nullptr));
 			Assert::AreEqual(std::string("no pool or no reader device"), std::string(early.LastError()));
+		}
+	};
+
+	TEST_CLASS(EarlyUploadEmergencyValveTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(EmergencyShutdownLatchesPoolRefusesReopenUntilReset)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EmergencyShutdownLatchesPoolRefusesReopenUntilReset)
+		{
+			EarlyUpload early;
+			auto stubDevice = std::make_shared<StubNoContextD3D11Device>();
+			const pl_gpu sentinelHandle = reinterpret_cast<pl_gpu>(uintptr_t(0x1));
+
+			Assert::AreEqual<size_t>(0u, early.AllocatedBytes());
+			Assert::IsFalse(early.IsEmergencyLatched());
+			Assert::IsTrue(early.EmergencyLatchReason().empty());
+
+			// First trip transitions unlatched -> latched (returns true) even while closed.
+			const std::string customReason = "DXGI usage 96% >= 95% ceiling";
+			Assert::IsTrue(early.TripEmergencyShutdown(customReason));
+			Assert::IsTrue(early.IsEmergencyLatched());
+			Assert::AreEqual(customReason, early.EmergencyLatchReason());
+			Assert::AreEqual(customReason, early.LastError());
+
+			// Idempotent repeat trip preserves the initial reason.
+			Assert::IsFalse(early.TripEmergencyShutdown("ignored second reason"));
+			Assert::AreEqual(customReason, early.EmergencyLatchReason());
+
+			// Open() must refuse immediately while latched without touching the render device.
+			Assert::IsFalse(early.Open(stubDevice.get(), sentinelHandle, 4));
+			Assert::IsFalse(early.IsOpen());
+			Assert::AreEqual(0, stubDevice->getImmediateContextCalls.load());
+			Assert::AreEqual(ULONG(1), stubDevice->comRefs.load());
+			Assert::AreEqual(customReason, early.LastError());
+
+			// Routine Close() must NOT clear the session emergency latch.
+			early.Close();
+			Assert::IsTrue(early.IsEmergencyLatched());
+			Assert::AreEqual(customReason, early.EmergencyLatchReason());
+
+			// Explicit ResetEmergencyLatch() on mode/device reset clears the latch, and empty reason uses default text.
+			early.ResetEmergencyLatch();
+			Assert::IsFalse(early.IsEmergencyLatched());
+			Assert::IsTrue(early.EmergencyLatchReason().empty());
+
+			Assert::IsTrue(early.TripEmergencyShutdown(std::string()));
+			Assert::IsTrue(early.IsEmergencyLatched());
+			Assert::AreEqual(std::string("emergency VRAM valve latched off for session"),
+				early.EmergencyLatchReason());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentAcquireUsedAndEmergencyLatchStayRaceSafe)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentAcquireUsedAndEmergencyLatchStayRaceSafe)
+		{
+			EarlyUpload early;
+			EarlyUpload::Slot dummySlot{ &early, 1, 0, 1 };
+			std::atomic<bool> workerReady{ false };
+			std::atomic<bool> stop{ false };
+			std::atomic<uint64_t> workerIters{ 0 };
+			std::atomic<int> unexpectedAcquire{ 0 };
+
+			std::thread renderWorker([&]()
+			{
+				workerReady.store(true, std::memory_order_release);
+				while (!stop.load(std::memory_order_acquire))
+				{
+					if (early.Acquire(dummySlot) != nullptr)
+						unexpectedAcquire.fetch_add(1, std::memory_order_relaxed);
+					early.Used(dummySlot);
+					const size_t bytes = early.AllocatedBytes();
+					if (bytes != 0u)
+						unexpectedAcquire.fetch_add(1, std::memory_order_relaxed);
+					(void)early.IsEmergencyLatched();
+					(void)early.EmergencyLatchReason();
+					(void)early.LastError();
+					workerIters.fetch_add(1, std::memory_order_relaxed);
+				}
+			});
+
+			while (!workerReady.load(std::memory_order_acquire))
+				std::this_thread::yield();
+
+			for (int i = 0; i < 1500; ++i)
+			{
+				early.TripEmergencyShutdown("pressure trip");
+				Assert::IsFalse(early.Open(nullptr, nullptr, 0));
+				early.Close();
+				early.ResetEmergencyLatch();
+			}
+
+			stop.store(true, std::memory_order_release);
+			renderWorker.join();
+
+			Assert::IsTrue(workerIters.load() > 0u);
+			Assert::AreEqual(0, unexpectedAcquire.load());
+			Assert::IsFalse(early.IsEmergencyLatched());
+		}
+	};
+
+	TEST_CLASS(EarlyUploadFenceFlushWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(UsedFlushesReleaseFenceForImmediateSlotReuseAndEmergencyShutdownFreesPool)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UsedFlushesReleaseFenceForImmediateSlotReuseAndEmergencyShutdownFreesPool)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1),
+				ExtendedRangeGpuProbe::ToWide("EarlyUpload::Open failed: " + early.LastError()).c_str());
+			Assert::AreEqual<size_t>(0u, early.AllocatedBytes());
+
+			constexpr size_t kRowBytes = 256;
+			constexpr int kHeight = 16;
+			constexpr size_t kFrameBytes = kRowBytes * static_cast<size_t>(kHeight);
+			std::vector<uint8_t> frame0(kFrameBytes, 0x3Cu);
+			std::vector<uint8_t> frame1(kFrameBytes, 0xA5u);
+
+			EarlyUpload::SlotHandle slot0 = early.Upload(frame0.data(), kRowBytes, kHeight);
+			Assert::IsTrue(slot0 != nullptr, L"initial upload into 1-slot pool must succeed");
+			Assert::AreEqual(kFrameBytes, early.AllocatedBytes());
+
+			// Negative control: while slot0 is still held, the 1-slot pool refuses a second upload.
+			Assert::IsTrue(early.Upload(frame1.data(), kRowBytes, kHeight) == nullptr);
+			Assert::AreEqual<uint64_t>(1ull, early.GetStats().noFreeHeld);
+
+			// Acquire + Used signals releasedFenceR AND flushes renderContext immediately (Input P0-1)
+			// without needing any subsequent render work or pl_gpu_finish on the render device.
+			EarlyUpload::Slot* raw0 = static_cast<EarlyUpload::Slot*>(slot0.get());
+			pl_tex acquired = early.Acquire(*raw0);
+			Assert::IsNotNull(acquired, L"Acquire on render device must open shared texture");
+			early.Used(*raw0);
+			slot0.reset();
+
+			EarlyUpload::SlotHandle slot1;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+			while (!slot1 && std::chrono::steady_clock::now() < deadline)
+			{
+				slot1 = early.Upload(frame1.data(), kRowBytes, kHeight);
+				if (!slot1)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(slot1 != nullptr, L"Used() must flush releasedFenceR so uploadDevice can reuse the slot");
+			Assert::AreEqual(kFrameBytes, early.AllocatedBytes());
+
+			// Emergency shutdown on an open pool returns true, releases all pool textures (AllocatedBytes == 0),
+			// and blocks Open() until ResetEmergencyLatch().
+			Assert::IsTrue(early.TripEmergencyShutdown("VRAM pressure >= 95%"));
+			Assert::IsFalse(early.IsOpen());
+			Assert::AreEqual<size_t>(0u, early.AllocatedBytes());
+			Assert::IsTrue(early.IsEmergencyLatched());
+			slot1.reset();
+
+			Assert::IsFalse(early.Open(fixture.Device(), fixture.Gpu(), 1),
+				L"latched pool must refuse Open() while emergencyLatched is set");
+			early.ResetEmergencyLatch();
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1),
+				L"ResetEmergencyLatch() must allow re-opening the pool");
+			early.Close();
 		}
 	};
 }

@@ -2842,4 +2842,367 @@ namespace VideoProcessorTest
 				Assert::AreEqual(subTexels[i], snapSubTexels[i], 0.0f, L"SnapSubField must be bit-identical");
 		}
 	};
+
+	TEST_CLASS(MatcherConsolidationShedAndCropWarpTests)
+	{
+		static std::vector<uint8_t> DownloadRawTex(pl_gpu gpu, pl_tex tex)
+		{
+			Assert::IsNotNull(tex, L"expected non-null texture for raw download");
+			Assert::IsNotNull(tex->params.format);
+			const size_t bytes = static_cast<size_t>(tex->params.w) *
+				static_cast<size_t>(tex->params.h) *
+				static_cast<size_t>(tex->params.format->texel_size);
+			std::vector<uint8_t> buf(bytes, 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = tex;
+			dl.ptr = buf.data();
+			Assert::IsTrue(pl_tex_download(gpu, &dl), L"raw texture download failed");
+			return buf;
+		}
+
+		struct GovernorPlanScope
+		{
+			int ownerTag = 0;
+			void PublishShed(uint16_t userId)
+			{
+				auto plan = std::make_shared<VpSkeleton::GovernorPlan>();
+				VpSkeleton::UserGrant g{};
+				g.id = userId;
+				g.bytes = 0;
+				g.reduced = true;
+				g.shed = true;
+				plan->grants.push_back(g);
+				VpSkeleton::VramUsers::Instance().SetGovernorPlan(&ownerTag, plan);
+			}
+			void Clear()
+			{
+				VpSkeleton::VramUsers::Instance().ClearGovernorPlan(&ownerTag);
+			}
+			~GovernorPlanScope() { Clear(); }
+		};
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(SnapshotForWarpCopiesAllSixOutputsBitIdenticallyAndSecondSweepFlushesPendingSwap)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SnapshotForWarpCopiesAllSixOutputsBitIdenticallyAndSecondSweepFlushesPendingSwap)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			constexpr int kW = 256, kH = 128;
+
+			const DejudderFrame f0 = MakeDejudderFrame(kW, kH,
+				[](int x, int y) { return DejudderTexture(x, y); },
+				[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame f1 = MakeDejudderFrame(kW, kH,
+				[](int x, int y) { return DejudderTexture(x - 8, y - 4); },
+				[](int x, int y, int c) { return DejudderTexture((x - 4) * 2, y - 4, 7 + c); });
+			const DejudderFrame f2 = MakeDejudderFrame(kW, kH,
+				[](int x, int y) { return DejudderTexture(x - 16, y - 8); },
+				[](int x, int y, int c) { return DejudderTexture((x - 8) * 2, y - 8, 7 + c); });
+			DejudderGpuPlanes p0, p1, p2;
+			UploadDejudderFrame(gpu, f0, p0);
+			UploadDejudderFrame(gpu, f1, p1);
+			UploadDejudderFrame(gpu, f2, p2);
+			p0.planes.sequence = 100;
+			p1.planes.sequence = 101;
+			p2.planes.sequence = 102;
+
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.historyFixes = true;
+			settings.hostReadable = true;
+			settings.estCandidates = true;
+			settings.estSplit = true;
+			settings.globalPrior = true;
+			settings.objectStrength = 0.5f;         // enables Camera() + SnapCamera()
+			settings.pixelTrust = true;             // enables PixelMask() + SnapPixelMask()
+			settings.pixelTrustedVectors = true;
+			settings.pixelOwnTexture = 0.5f;        // enables VectorOk() + SnapVectorOk()
+
+			Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+			warp.SetPassTiming(true, true);
+			Assert::IsTrue(warp.Estimate(p0.planes, p1.planes));
+			Assert::IsTrue(warp.Estimate(p1.planes, p2.planes));
+			Assert::AreEqual<uint64_t>(1ull, warp.ReusedPlanesForTest(),
+				L"consecutive (100->101) then (101->102) must reuse B's pyramid as next A");
+
+			// SnapshotForWarp must copy all 6 textures bit-identically via CopyPair + Copy.
+			Assert::IsTrue(warp.SnapshotForWarp());
+			pl_gpu_finish(gpu);
+			Assert::IsTrue(DownloadRawTex(gpu, warp.Field()) == DownloadRawTex(gpu, warp.SnapField()));
+			Assert::IsTrue(DownloadRawTex(gpu, warp.VectorOk()) == DownloadRawTex(gpu, warp.SnapVectorOk()));
+			Assert::IsTrue(DownloadRawTex(gpu, warp.FrameTrust()) == DownloadRawTex(gpu, warp.SnapFrameTrust()));
+			Assert::IsTrue(DownloadRawTex(gpu, warp.Camera()) == DownloadRawTex(gpu, warp.SnapCamera()));
+			Assert::IsTrue(DownloadRawTex(gpu, warp.SubField()) == DownloadRawTex(gpu, warp.SnapSubField()));
+			Assert::IsTrue(DownloadRawTex(gpu, warp.PixelMask()) == DownloadRawTex(gpu, warp.SnapPixelMask()));
+			Assert::IsFalse(warp.PassMs().empty(), L"drained pass timing must populate PassMs()");
+
+			// SecondSweep after Estimate must flush previousPendingSwap first so repeated SecondSweep calls
+			// use the newly swapped previousSearch[0] consistently (bit-identical across call 1 and call 2).
+			pl_tex_params sweepParams = warp.Forward()->params;
+			sweepParams.host_writable = true;
+			pl_tex firstSweep = pl_tex_create(gpu, &sweepParams);
+			Assert::IsNotNull(firstSweep);
+			const std::vector<uint8_t> seedSweep = DownloadRawTex(gpu, warp.Forward());
+			pl_tex_transfer_params up{};
+			up.tex = firstSweep;
+			up.ptr = const_cast<uint8_t*>(seedSweep.data());
+			Assert::IsTrue(pl_tex_upload(gpu, &up));
+
+			Assert::IsTrue(warp.SecondSweep(firstSweep));
+			pl_gpu_finish(gpu);
+			const std::vector<uint8_t> sweep1 = DownloadRawTex(gpu, warp.Forward());
+			Assert::IsTrue(warp.SecondSweep(firstSweep));
+			pl_gpu_finish(gpu);
+			const std::vector<uint8_t> sweep2 = DownloadRawTex(gpu, warp.Forward());
+			Assert::IsTrue(sweep1 == sweep2,
+				L"SecondSweep must flush previousPendingSwap before Refine so call 1 and call 2 read identical previousSearch[0]");
+			pl_tex_destroy(gpu, &firstSweep);
+
+			// Failed Estimate after a valid pair must roll back keptSequence and temporal history (never poison next pair).
+			const uint64_t restartsBefore = warp.HistoryRestartsForTest();
+			const uint64_t reusedBefore = warp.ReusedPlanesForTest();
+			Dejudder::Planes badB = p0.planes;
+			badB.luma = nullptr;
+			badB.sequence = 103;
+			Assert::IsFalse(warp.Estimate(p2.planes, badB));
+			Assert::AreEqual(restartsBefore + 1ull, warp.HistoryRestartsForTest(),
+				L"failed Estimate with live temporal history must record a history restart");
+
+			// Subsequent Estimate starting at sequence 103 must NOT falsely reuse planes from failed badB.
+			Dejudder::Planes freshA = p0.planes;
+			freshA.sequence = 103;
+			Dejudder::Planes freshB = p1.planes;
+			freshB.sequence = 104;
+			Assert::IsTrue(warp.Estimate(freshA, freshB));
+			Assert::AreEqual(reusedBefore, warp.ReusedPlanesForTest(),
+				L"failed Estimate must not latch keptSequence = 103");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSeedHonoursGovernorShedEvenWhenFlowStopsAndPreservesDemandWithoutThrash)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraSeedHonoursGovernorShedEvenWhenFlowStopsAndPreservesDemandWithoutThrash)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			constexpr int kW = 256, kH = 128;
+
+			const DejudderFrame fa = MakeDejudderFrame(kW, kH,
+				[](int x, int y) { return DejudderTexture(x, y); },
+				[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame fb = MakeDejudderFrame(kW, kH,
+				[](int x, int y) { return DejudderTexture(x - 8, y - 4); },
+				[](int x, int y, int c) { return DejudderTexture((x - 4) * 2, y - 4, 7 + c); });
+			DejudderGpuPlanes a, b;
+			UploadDejudderFrame(gpu, fa, a);
+			UploadDejudderFrame(gpu, fb, b);
+
+			auto makeFlow = [](int hw, int hh) {
+				auto flow = std::make_shared<MotionAhead::Flow>();
+				flow->halfW = hw;
+				flow->halfH = hh;
+				flow->gridW = (hw + 3) / 4;
+				flow->gridH = (hh + 3) / 4;
+				const size_t n = static_cast<size_t>(flow->gridW) * static_cast<size_t>(flow->gridH) * 2u;
+				flow->forward.assign(n, static_cast<int16_t>(32));
+				flow->backward.assign(n, static_cast<int16_t>(-32));
+				return flow;
+			};
+			auto nvofCameraHeld = []() -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				for (const auto& kv : snap.heldById)
+					if (kv.first == VpSkeleton::kUserNvofCamera)
+						return kv.second;
+				return 0u;
+			};
+			auto nvofCameraDemandLevel0 = []() -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				uint64_t sum = 0u;
+				for (const auto& u : snap.users)
+					if (u.id == VpSkeleton::kUserNvofCamera && !u.levels.empty())
+						sum += u.levels[0];
+				return sum;
+			};
+
+			const auto sharedFlow = makeFlow(kW / 2, kH / 2);
+			const auto camFlow = makeFlow(kW / 2, kH / 2);
+
+			Dejudder::Settings settings = DejudderTestSettings();
+			settings.opticalFlow = true;
+			settings.opticalFlowCandidate = true;
+			settings.opticalFlowSeed = true;
+			settings.estCandidates = true;
+			settings.opticalFlowCostTrust = false;
+			settings.opticalFlowFbCheck = false;
+
+			const uint64_t baseHeld = nvofCameraHeld();
+			const uint64_t baseDemand = nvofCameraDemandLevel0();
+			GovernorPlanScope govScope;
+			{
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, settings);
+				Dejudder::MotionWarp::SeedState camSeed;
+
+				// 1. Precondition: allocate camera-seed textures; both held bytes and level-0 demand increase.
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(sharedFlow);
+				warp.SetExternalCameraFlow(camFlow);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes));
+				Assert::IsTrue(warp.LastCameraSeed(camSeed));
+				const uint64_t liveHeld = nvofCameraHeld();
+				const uint64_t liveDemand = nvofCameraDemandLevel0();
+				Assert::IsTrue(liveHeld > baseHeld, L"allocated camera seed must report held VRAM");
+				Assert::IsTrue(liveDemand > baseDemand, L"allocated camera seed must declare level-0 demand");
+
+				// 2. Seam 4 P0 regression: governor sheds kUserNvofCamera AND MotionAheadProducer has already stopped
+				//    sending camera flow (externalCameraFlow == nullptr) while camSeedWanted remains true.
+				//    MotionWarp MUST still release its own camera-seed textures (held -> baseline) while keeping
+				//    level-0 demand declared so PlanVram does not oscillate in a shed/unshed thrash loop.
+				govScope.PublishShed(VpSkeleton::kUserNvofCamera);
+				warp.SetCameraSeedWanted(true);
+				warp.SetExternalFlow(sharedFlow);
+				warp.SetExternalCameraFlow(std::shared_ptr<const MotionAhead::Flow>());
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes));
+				Assert::IsFalse(warp.LastCameraSeed(camSeed));
+				Assert::AreEqual(baseHeld, nvofCameraHeld(),
+					L"Seam 4 P0: shed kUserNvofCamera must release camSearch/camFlowTex even when externalCameraFlow is null");
+				Assert::AreEqual(liveDemand, nvofCameraDemandLevel0(),
+					L"Seam 4 P0: shed kUserNvofCamera must keep level-0 demand visible via DeclareSheddableHeld(..., 0)");
+
+				// 3. Even if non-null camFlow is handed while shed, textures stay released and demand stays declared.
+				warp.SetExternalFlow(sharedFlow);
+				warp.SetExternalCameraFlow(camFlow);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes));
+				Assert::IsFalse(warp.LastCameraSeed(camSeed));
+				Assert::AreEqual(baseHeld, nvofCameraHeld());
+				Assert::AreEqual(liveDemand, nvofCameraDemandLevel0());
+
+				// 4. Clearing the governor shed grant restores camera-seed textures cleanly on the next pair.
+				govScope.Clear();
+				warp.SetExternalFlow(sharedFlow);
+				warp.SetExternalCameraFlow(camFlow);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes));
+				Assert::IsTrue(warp.LastCameraSeed(camSeed), L"clearing shed grant must restore camera seed");
+				Assert::AreEqual(liveHeld, nvofCameraHeld());
+			}
+			Assert::AreEqual(baseHeld, nvofCameraHeld());
+			Assert::AreEqual(baseDemand, nvofCameraDemandLevel0(), L"destructor withdraws kUserNvofCamera demand");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SubTrustAndVectorOkClampTexturedBarsOutsideActivePictureRect)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SubTrustAndVectorOkClampTexturedBarsOutsideActivePictureRect)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			constexpr int kW = 256, kH = 128;
+			constexpr int kBarH = 32;   // bars: y in [0, 32) and [96, 128)
+			constexpr int kPanX = 8;
+
+			// Textured bars move at a different pan (+12 px vs +8 px inside active picture) with local texture
+			// so unguarded SUB_TRUST_BODY and VECTOR_OK_BODY genuinely mark bar sub-blocks / blocks trusted.
+			const DejudderFrame fa = MakeDejudderFrame(kW, kH,
+				[kBarH, kH](int x, int y) -> uint16_t {
+					const bool bar = (y < kBarH || y >= kH - kBarH);
+					return DejudderTexture(x, y, bar ? 31 : 0);
+				},
+				[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame fb = MakeDejudderFrame(kW, kH,
+				[kBarH, kH, kPanX](int x, int y) -> uint16_t {
+					const bool bar = (y < kBarH || y >= kH - kBarH);
+					const int shift = bar ? 12 : kPanX;
+					return DejudderTexture(x - shift, y, bar ? 31 : 0);
+				},
+				[kPanX](int x, int y, int c) { return DejudderTexture((x - kPanX / 2) * 2, y, 7 + c); });
+			DejudderGpuPlanes a, b;
+			UploadDejudderFrame(gpu, fa, a);
+			UploadDejudderFrame(gpu, fb, b);
+
+			auto countBarTrusted = [&](bool guardPicture, int& outBarSubTrusted, int& outBarVecOk, int& outActiveSubTrusted)
+			{
+				Dejudder::Settings s = DejudderTestSettings();
+				s.hostReadable = true;
+				s.pictureArea = guardPicture;
+				s.estStillZero = false;
+				s.estSplit = true;
+				s.pixelTrust = true;
+				s.pixelTrustedVectors = true;
+				s.pixelOwnTexture = 0.1f;
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, s);
+				if (guardPicture)
+					warp.SetPictureArea(0, kBarH, kW, kH - kBarH);
+				Assert::IsTrue(warp.Estimate(a.planes, b.planes));
+				pl_gpu_finish(gpu);
+
+				pl_tex sf = warp.SubField();
+				pl_tex vok = warp.VectorOk();
+				Assert::IsNotNull(sf);
+				Assert::IsNotNull(vok);
+
+				std::vector<uint16_t> sfHalf(static_cast<size_t>(sf->params.w) * sf->params.h * 4u);
+				pl_tex_transfer_params dlSf{};
+				dlSf.tex = sf;
+				dlSf.ptr = sfHalf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dlSf));
+
+				std::vector<uint16_t> okHalf(static_cast<size_t>(vok->params.w) * vok->params.h * 4u);
+				pl_tex_transfer_params dlOk{};
+				dlOk.tex = vok;
+				dlOk.ptr = okHalf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dlOk));
+
+				outBarSubTrusted = 0;
+				outActiveSubTrusted = 0;
+				for (int sy = 0; sy < sf->params.h; ++sy)
+				{
+					const int cy = sy * 8 + 4;
+					const bool inBar = (cy < kBarH || cy >= kH - kBarH);
+					for (int sx = 2; sx + 2 < sf->params.w; ++sx)
+					{
+						const float trust = HalfBits(sfHalf[(static_cast<size_t>(sy) * sf->params.w + sx) * 4u + 2u]);
+						if (trust > 0.5f)
+						{
+							if (inBar)
+								++outBarSubTrusted;
+							else
+								++outActiveSubTrusted;
+						}
+					}
+				}
+
+				outBarVecOk = 0;
+				for (int by = 0; by < vok->params.h; ++by)
+				{
+					const int cy = by * 16 + 8;
+					if (cy >= kBarH && cy < kH - kBarH)
+						continue;
+					for (int bx = 1; bx + 1 < vok->params.w; ++bx)
+					{
+						const float okVal = HalfBits(okHalf[(static_cast<size_t>(by) * vok->params.w + bx) * 4u]);
+						if (okVal > 0.5f)
+							++outBarVecOk;
+					}
+				}
+			};
+
+			// Protected run with explicit active-picture rect [0, 32) .. [256, 96): zero bar sub-blocks or vectorOk blocks trusted.
+			int guardedBarSub = -1, guardedBarOk = -1, guardedActiveSub = 0;
+			countBarTrusted(true, guardedBarSub, guardedBarOk, guardedActiveSub);
+			Assert::AreEqual(0, guardedBarSub, L"SUB_TRUST_BODY must clamp out-of-picture sub-blocks to trust = 0");
+			Assert::AreEqual(0, guardedBarOk, L"VECTOR_OK_BODY must clamp out-of-picture 16x16 blocks to vector_ok = 0");
+			Assert::IsTrue(guardedActiveSub > 0, L"active-picture sub-blocks must remain trusted");
+
+			// Mandatory same-input negative control (pictureArea = false): textured moving bars ARE marked trusted.
+			int unguardedBarSub = 0, unguardedBarOk = 0, unguardedActiveSub = 0;
+			countBarTrusted(false, unguardedBarSub, unguardedBarOk, unguardedActiveSub);
+			Assert::IsTrue(unguardedBarSub > 0,
+				L"negative control: without pictureArea guard, textured moving bar sub-blocks are trusted");
+			Assert::IsTrue(unguardedBarOk > 0,
+				L"negative control: without pictureArea guard, textured moving bar blocks have vector_ok = 1");
+		}
+	};
 }

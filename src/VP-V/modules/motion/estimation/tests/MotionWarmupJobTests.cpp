@@ -862,4 +862,333 @@ namespace VideoProcessorTest
 			}
 		}
 	};
+
+	TEST_CLASS(WarmCacheMarkerContractTests)
+	{
+		struct LocalCache
+		{
+			pl_cache cache = nullptr;
+			LocalCache()
+			{
+				pl_cache_params cp{};
+				cache = pl_cache_create(&cp);
+			}
+			~LocalCache() { pl_cache_destroy(&cache); }
+		};
+
+		static void PutDummyObject(pl_cache cache, uint64_t key, uint32_t seed)
+		{
+			uint8_t payload[40] = {};
+			std::memcpy(payload, &key, sizeof(key));
+			std::memcpy(payload + 8, &seed, sizeof(seed));
+			pl_cache_obj obj{};
+			obj.key = key;
+			obj.data = payload;
+			obj.size = sizeof(payload);
+			pl_cache_set(cache, &obj);
+		}
+
+		static void EvictObject(pl_cache cache, uint64_t key)
+		{
+			pl_cache_obj obj{};
+			obj.key = key;
+			obj.data = nullptr;
+			obj.size = 0;
+			pl_cache_set(cache, &obj);
+		}
+
+		static std::vector<uint8_t> SaveAll(pl_cache cache)
+		{
+			const size_t need = pl_cache_save(cache, nullptr, 0);
+			std::vector<uint8_t> out(need);
+			if (need > 0)
+			{
+				const size_t wrote = pl_cache_save(cache, out.data(), out.size());
+				out.resize(wrote);
+			}
+			return out;
+		}
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(IsMarkerPayloadAndCountShaderObjectsExcludeMetadataMarkers)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(IsMarkerPayloadAndCountShaderObjectsExcludeMetadataMarkers)
+		{
+			Assert::IsFalse(VpWarmCacheMarker::IsMarkerPayload(nullptr, 64));
+			const uint64_t magicOnly = VpWarmCacheMarker::kMagic;
+			Assert::IsFalse(VpWarmCacheMarker::IsMarkerPayload(&magicOnly, sizeof(magicOnly)),
+				L"buffers shorter than 32-byte header must not match VPVWARM1 marker");
+
+			const uint8_t fakeShader[48] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+			Assert::IsFalse(VpWarmCacheMarker::IsMarkerPayload(fakeShader, sizeof(fakeShader)));
+
+			LocalCache c;
+			PutDummyObject(c.cache, 0x101ULL, 1u);
+			PutDummyObject(c.cache, 0x102ULL, 2u);
+			PutDummyObject(c.cache, 0x103ULL, 3u);
+			Assert::AreEqual(3, pl_cache_objects(c.cache));
+			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::CountShaderObjects(c.cache));
+
+			const uint64_t mkey = VpWarmCacheMarker::MarkerKey("motion", "contract-A", "build-1");
+			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::WriteMarker(c.cache, "motion", "contract-A", "build-1"));
+			Assert::AreEqual(4, pl_cache_objects(c.cache), L"raw pl_cache holds 3 shaders + 1 marker");
+			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::CountShaderObjects(c.cache),
+				L"CountShaderObjects must exclude VPVWARM1 metadata markers");
+
+			pl_cache_obj markerObj{};
+			markerObj.key = mkey;
+			Assert::IsTrue(pl_cache_get(c.cache, &markerObj));
+			const bool isMarker = VpWarmCacheMarker::IsMarkerPayload(markerObj.data, markerObj.size);
+			pl_cache_set(c.cache, &markerObj);
+			Assert::IsTrue(isMarker);
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(c.cache, "motion", "contract-A", "build-1"));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LargeShaderKeyCountAboveFourThousandRoundTripsWithoutSilentDrop)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LargeShaderKeyCountAboveFourThousandRoundTripsWithoutSilentDrop)
+		{
+			LocalCache c;
+			constexpr uint64_t kBaseKey = 0x500000ULL;
+			constexpr size_t kShaderCount = 5000u;   // > 4096 old kMaxKeys silent-drop threshold
+			for (size_t i = 0; i < kShaderCount; ++i)
+				PutDummyObject(c.cache, kBaseKey + static_cast<uint64_t>(i), static_cast<uint32_t>(i));
+
+			const uint64_t markerKey = VpWarmCacheMarker::WriteMarker(c.cache, "motion", "large-5000", "build-1");
+			Assert::AreEqual(VpWarmCacheMarker::MarkerKey("motion", "large-5000", "build-1"), markerKey,
+				L"WriteMarker must record > 4096 keys without silent drop");
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(c.cache, "motion", "large-5000", "build-1"));
+			Assert::AreEqual(static_cast<int>(kShaderCount), VpWarmCacheMarker::CountShaderObjects(c.cache));
+
+			// Negative control: evicting key #4999 (above 4096) must invalidate IsSatisfied.
+			EvictObject(c.cache, kBaseKey + 4999ULL);
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(c.cache, "motion", "large-5000", "build-1"));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CollectShaderKeysFromBlobIsolatesDomainAndPreservesMarkerOnZeroNewShaders)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CollectShaderKeysFromBlobIsolatesDomainAndPreservesMarkerOnZeroNewShaders)
+		{
+			// Seed cache has two unrelated domain shaders + one shared shader + an existing rebase marker.
+			LocalCache seed;
+			PutDummyObject(seed.cache, 0xAA01ULL, 10u);
+			PutDummyObject(seed.cache, 0xAA02ULL, 11u);
+			PutDummyObject(seed.cache, 0xBB01ULL, 20u);
+			Assert::AreEqual(VpWarmCacheMarker::MarkerKey("rebase", "rk", "build-1"),
+				VpWarmCacheMarker::WriteMarker(seed.cache, "rebase", "rk", "build-1"));
+			const std::vector<uint8_t> seedBlob = SaveAll(seed.cache);
+
+			const std::vector<uint64_t> extracted = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
+			Assert::AreEqual<size_t>(3u, extracted.size(), L"CollectShaderKeysFromBlob extracts only non-marker shader keys");
+
+			// Clean private worker cache compiles ONLY motion's shader (0xBB01, already present in seedBlob).
+			LocalCache priv;
+			PutDummyObject(priv.cache, 0xBB01ULL, 20u);
+			const uint64_t mkey = VpWarmCacheMarker::MarkerKey("motion", "mk", "build-1");
+			const uint64_t motionMarker = VpWarmCacheMarker::WriteMarker(priv.cache, "motion", "mk", "build-1");
+			Assert::AreEqual(mkey, motionMarker, L"motion marker records only motion's own 1 shader key");
+
+			// Pass deliberately unsorted seedKeys to verify defensive sort AND non-empty marker-only delta blob.
+			const std::vector<uint64_t> unsortedSeedKeys = { 0xBB01ULL, 0xAA02ULL, 0xAA01ULL };
+			std::vector<uint8_t> deltaBlob;
+			VpWarmCacheMarker::SaveDeltaBlob(priv.cache, unsortedSeedKeys, mkey, deltaBlob);
+			Assert::IsFalse(deltaBlob.empty(), L"deltaBlob must never be 0 bytes when markerKey is written");
+			Assert::AreEqual<size_t>(0u, VpWarmCacheMarker::CollectShaderKeysFromBlob(deltaBlob).size(),
+				L"SaveDeltaBlob skips already-seeded 0xBB01 while preserving markerKey");
+
+			// Adopt deltaBlob onto render cache loaded from seedBlob: evicting unrelated 0xAA01 leaves motion satisfied!
+			LocalCache render;
+			Assert::IsTrue(pl_cache_load(render.cache, seedBlob.data(), seedBlob.size()) > 0);
+			Assert::IsTrue(pl_cache_load(render.cache, deltaBlob.data(), deltaBlob.size()) > 0);
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(render.cache, "motion", "mk", "build-1"));
+
+			EvictObject(render.cache, 0xAA01ULL);
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(render.cache, "motion", "mk", "build-1"),
+				L"evicting an unrelated domain shader from seedBlob must not invalidate motion's isolated marker");
+
+			// Mandatory negative control: evicting motion's own 0xBB01 DOES invalidate motion's marker.
+			EvictObject(render.cache, 0xBB01ULL);
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(render.cache, "motion", "mk", "build-1"));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PersistentKeyIncludesAdapterEnvTagAndPreservesNullDeviceCompatibility)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PersistentKeyIncludesAdapterEnvTagAndPreservesNullDeviceCompatibility)
+		{
+			VpMotionWarmup::Contract c;
+			c.path = VpMotionWarmup::LumaPath::Yuv;
+			c.planeFormats = { "r16", "rg16" };
+			c.matchWidth = 1920;
+			c.matchHeight = 1080;
+			c.warp = true;
+			c.targetFormat = "rgb10a2";
+			c.revision = 1;
+
+			// Backward compatibility: 1-arg and (nullptr, false) produce MakeKey(c) verbatim.
+			const std::string baseKey = VpMotionWarmup::MakeKey(c);
+			Assert::AreEqual(baseKey, VpMotionWarmup::PersistentKey(c));
+			Assert::AreEqual(baseKey, VpMotionWarmup::PersistentKey(c, nullptr, false));
+
+			// Toggling noCompute appends the environment tag and produces a distinct persistent key.
+			const std::string noComputeKey = VpMotionWarmup::PersistentKey(c, nullptr, true);
+			Assert::AreNotEqual(baseKey, noComputeKey);
+			Assert::AreEqual(baseKey + VpWarmCacheMarker::FormatAdapterEnvTag(0, 0, 0, true), noComputeKey);
+
+			// Adapter LUID (high & low), feature level, and noCompute all disambiguate markers.
+			const std::string tagA = VpWarmCacheMarker::FormatAdapterEnvTag(0, 0x12345678u, 0xb100, false);
+			const std::string tagB = VpWarmCacheMarker::FormatAdapterEnvTag(0, 0x87654321u, 0xb100, false);
+			const std::string tagHigh = VpWarmCacheMarker::FormatAdapterEnvTag(1, 0x12345678u, 0xb100, false);
+			const std::string tagFl = VpWarmCacheMarker::FormatAdapterEnvTag(0, 0x12345678u, 0xb000, false);
+			const std::string tagNc = VpWarmCacheMarker::FormatAdapterEnvTag(0, 0x12345678u, 0xb100, true);
+			Assert::AreNotEqual(tagA, tagB);
+			Assert::AreNotEqual(tagA, tagHigh);
+			Assert::AreNotEqual(tagA, tagFl);
+			Assert::AreNotEqual(tagA, tagNc);
+
+			LocalCache cache;
+			PutDummyObject(cache.cache, 0x777ULL, 7u);
+			Assert::AreEqual(VpWarmCacheMarker::MarkerKey("motion", baseKey + tagA, "b1"),
+				VpWarmCacheMarker::WriteMarker(cache.cache, "motion", baseKey + tagA, "b1"));
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(cache.cache, "motion", baseKey + tagA, "b1"));
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(cache.cache, "motion", baseKey + tagB, "b1"));
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(cache.cache, "motion", baseKey + tagFl, "b1"));
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(cache.cache, "motion", baseKey + tagNc, "b1"));
+		}
+	};
+
+	TEST_CLASS(MotionWarmupSnapshotAndIsolationWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(WorkerWarmupCoversSnapshotForWarpAndIsolatesSeedBlobKeys)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WorkerWarmupCoversSnapshotForWarpAndIsolatesSeedBlobKeys)
+		{
+			using namespace MotionWarmupJobTestDetail;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			const int width = 256, height = 128;
+			const DejudderFrame fa = MakeDejudderFrame(width, height,
+				[](int x, int y) { return DejudderTexture(x, y); },
+				[](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+			const DejudderFrame fb = MakeDejudderFrame(width, height,
+				[](int x, int y) { return DejudderTexture(x - 12, y - 6); },
+				[](int x, int y, int c) { return DejudderTexture((x - 6) * 2, y - 6, 7 + c); });
+			DejudderGpuPlanes pa, pb;
+			UploadDejudderFrame(gpu, fa, pa);
+			UploadDejudderFrame(gpu, fb, pb);
+
+			pl_tex_params tp{};
+			tp.w = width;
+			tp.h = height;
+			tp.format = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 8, 8,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			tp.renderable = true;
+			tp.host_readable = true;
+			pl_tex targetTexture = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(targetTexture);
+
+			PathSetup setup = MakePath(VpMotionWarmup::LumaPath::Yuv, width, height, tp.format->name);
+			setup.plan.matcher.globalPrior = true;
+			setup.plan.matcher.objectStrength = 0.5f;   // exercises Camera() + SnapCamera() copy path too
+			const pl_frame source = SourceFrame(pa.planes);
+			const pl_frame target = TargetFrame(targetTexture);
+			const pl_render_params params = RenderParams();
+
+			// Negative control 1 (cold cache): SnapshotForWarp() after Estimate() compiles additional CopyPair/Copy shaders.
+			{
+				OwnedCache cold;
+				AttachCache attach(gpu, cold.cache);
+				Dejudder::MotionWarp coldWarp(fixture.Log(), gpu, setup.plan.matcher);
+				Assert::IsTrue(coldWarp.Estimate(pa.planes, pa.planes));
+				Assert::IsTrue(coldWarp.Estimate(pa.planes, pb.planes));
+				pl_gpu_finish(gpu);
+				const size_t afterEstimate = VpWarmCacheMarker::CountShaderObjects(cold.cache);
+				Assert::IsTrue(coldWarp.SnapshotForWarp());
+				(void)coldWarp.LookAheadTrust();
+				pl_gpu_finish(gpu);
+				const size_t afterSnapshot = VpWarmCacheMarker::CountShaderObjects(cold.cache);
+				Assert::IsTrue(afterSnapshot > afterEstimate,
+					L"negative control: SnapshotForWarp compiles CopyPair/Copy shaders when not pre-warmed");
+			}
+
+			// Seed shared cache with an unrelated foreign shader object before background Job::Compile.
+			ShaderCompileCounter counter;
+			OwnedCache shared;
+			constexpr uint64_t kForeignShaderKey = 0xDEADBEEFCAFE0001ULL;
+			const uint8_t foreignBytes[48] = { 9, 8, 7, 6, 5, 4, 3, 2 };
+			{
+				pl_cache_obj obj{};
+				obj.key = kForeignShaderKey;
+				obj.data = const_cast<uint8_t*>(foreignBytes);
+				obj.size = sizeof(foreignBytes);
+				pl_cache_set(shared.cache, &obj);
+			}
+			const size_t seedSize = pl_cache_save(shared.cache, nullptr, 0);
+			std::vector<uint8_t> seedBlob(seedSize);
+			seedBlob.resize(pl_cache_save(shared.cache, seedBlob.data(), seedBlob.size()));
+
+			Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+			Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+			DXGI_ADAPTER_DESC desc{};
+			Assert::IsTrue(SUCCEEDED(fixture.Device()->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()))));
+			Assert::IsTrue(SUCCEEDED(dxgiDevice->GetAdapter(adapter.GetAddressOf())));
+			Assert::IsTrue(SUCCEEDED(adapter->GetDesc(&desc)));
+
+			VpMotionWarmup::Job job(source, target, params, setup.contract, setup.plan);
+			job.adapter = desc.AdapterLuid;
+			job.featureLevel = fixture.Device()->GetFeatureLevel();
+			job.noCompute = false;
+			job.seedBlob = seedBlob;
+
+			std::vector<uint8_t> deltaBlob;
+			bool compiled = false;
+			std::thread worker([&]() { compiled = job.Compile(deltaBlob); });
+			worker.join();
+			Assert::IsTrue(compiled, L"background Job::Compile with seedBlob must succeed");
+			Assert::IsFalse(deltaBlob.empty());
+
+			counter.AdoptWorkerCache(shared.cache, deltaBlob.data(), deltaBlob.size());
+			const std::string pkeyComputeOn = VpMotionWarmup::PersistentKey(setup.contract, fixture.Device(), false);
+			const std::string pkeyNoCompute = VpMotionWarmup::PersistentKey(setup.contract, fixture.Device(), true);
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(shared.cache, "motion", pkeyComputeOn),
+				L"adopted motion marker must satisfy matching adapter/FL/noCompute persistent key");
+			Assert::IsFalse(VpWarmCacheMarker::IsSatisfied(shared.cache, "motion", pkeyNoCompute),
+				L"negative control: noCompute mismatch must not satisfy persistent marker");
+
+			// Evict the foreign seed key: motion marker MUST remain satisfied (P1-4 domain isolation).
+			{
+				pl_cache_obj del{};
+				del.key = kForeignShaderKey;
+				pl_cache_set(shared.cache, &del);
+			}
+			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(shared.cache, "motion", pkeyComputeOn),
+				L"evicting an unrelated seedBlob shader must not invalidate the motion warm-cache marker");
+
+			// Render-side Estimate + SnapshotForWarp + LookAheadTrust must incur ZERO render-thread shader compiles (P1-1).
+			{
+				AttachCache attach(gpu, shared.cache);
+				const unsigned long long renderBefore = RenderCompiles(counter);
+				const unsigned long long ambiguousBefore = AmbiguousCompiles(counter);
+				Dejudder::MotionWarp warp(fixture.Log(), gpu, setup.plan.matcher);
+				counter.FrameBegin(shared.cache);
+				Assert::IsTrue(warp.Estimate(pa.planes, pa.planes));
+				Assert::IsTrue(warp.Estimate(pa.planes, pb.planes));
+				Assert::IsTrue(warp.SnapshotForWarp());
+				(void)warp.LookAheadTrust();
+				pl_gpu_finish(gpu);
+				counter.FrameEnd(shared.cache, 20);
+				Assert::AreEqual(renderBefore, RenderCompiles(counter),
+					L"pre-warmed Estimate + SnapshotForWarp + LookAheadTrust must produce 0 render-thread compiles");
+				Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter));
+			}
+
+			pl_tex_destroy(gpu, &targetTexture);
+		}
+	};
 }

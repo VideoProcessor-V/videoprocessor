@@ -689,4 +689,30 @@ namespace Tests
 			Assert::IsTrue(offenders.empty(), std::wstring(list.begin(), list.end()).c_str());
 		}
 	};
+
+	TEST_CLASS(EarlyUploadLowLatencySlotsTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(LowLatencyEarlyUploadSlotsScaleDownToTargetPlusMargin)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LowLatencyEarlyUploadSlotsScaleDownToTargetPlusMargin)
+		{
+			// Low-latency modes (Competitive target_frames=1, Games target_frames=2) allocate
+			// min(NormalizeDesiredDepth(desiredDepth), 64) + 3 slots instead of flooring at 11.
+			Assert::AreEqual(4, VpQueueRules::EarlyUploadSlots(0, true));
+			Assert::AreEqual(4, VpQueueRules::EarlyUploadSlots(1, true));
+			Assert::AreEqual(5, VpQueueRules::EarlyUploadSlots(2, true));
+			Assert::AreEqual(19, VpQueueRules::EarlyUploadSlots(16, true));
+			Assert::AreEqual(67, VpQueueRules::EarlyUploadSlots(200, true));
+
+			// Negative controls: standard buffered playback (lowLatency=false and 1-arg default)
+			// keeps the existing 11-slot floor and target + 6 scaling.
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(1));
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(1, false));
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(2, false));
+			Assert::AreEqual(11, VpQueueRules::EarlyUploadSlots(5, false));
+			Assert::AreEqual(22, VpQueueRules::EarlyUploadSlots(16, false));
+		}
+	};
 }

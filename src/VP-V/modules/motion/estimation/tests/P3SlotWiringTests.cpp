@@ -70,6 +70,9 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -1109,6 +1112,252 @@ namespace P3SlotWiringTest
 			step("auto", false);
 			Assert::IsFalse(engine.LaneAheadRegistered(), L"switching TD back to E=0 / off withdraws P3 slot");
 			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+		}
+	};
+
+	TEST_CLASS(LaneAheadHostGateAndRangeWiringTests)
+	{
+		static Dejudder::LaneAheadHostGateInput BaseGateInput()
+		{
+			Dejudder::LaneAheadHostGateInput in;
+			in.keyText = "auto";
+			in.originalPathway = false;
+			in.motionEstimateHeld = false;
+			in.dejudderExtrasAllowed = true;
+			in.dejudderWarpRendered = true;
+			in.dejudderGeometryValid = true;
+			in.dejudderActiveWithMatcher = true;
+			return in;
+		}
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(EvaluateLaneAheadHostGateCoversInvalidTokenMatchedRateTdStage6dAndHold)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EvaluateLaneAheadHostGateCoversInvalidTokenMatchedRateTdStage6dAndHold)
+		{
+			// Baseline active configuration: keyText="auto" -> effectiveKey="auto", callbackMayEstimate=true.
+			Dejudder::LaneAheadHostGateInput base = BaseGateInput();
+			Dejudder::LaneAheadHostGateVerdict g = Dejudder::EvaluateLaneAheadHostGate(base);
+			Assert::AreEqual(std::string("auto"), g.effectiveKey);
+			Assert::IsTrue(g.wanted);
+			Assert::IsFalse(g.liveOutputsHeld);
+			Assert::IsTrue(g.callbackMayEstimate);
+
+			// P2-2: invalid / unrecognized motionEstimateAheadSpare token must map to "off" (never silently "auto" -> on!).
+			for (const char* bad : { "bogus", "1", "true", "ON", "Auto", "enabled" })
+			{
+				Dejudder::LaneAheadHostGateInput invalid = base;
+				invalid.keyText = bad;
+				const Dejudder::LaneAheadHostGateVerdict dg = Dejudder::EvaluateLaneAheadHostGate(invalid);
+				Assert::AreEqual(std::string("off"), dg.effectiveKey);
+				Assert::IsFalse(dg.wanted);
+			}
+			// Valid "on" and "off" tokens map verbatim.
+			{
+				Dejudder::LaneAheadHostGateInput onIn = base;
+				onIn.keyText = "on";
+				Assert::AreEqual(std::string("on"), Dejudder::EvaluateLaneAheadHostGate(onIn).effectiveKey);
+				onIn.keyText = "off";
+				Assert::AreEqual(std::string("off"), Dejudder::EvaluateLaneAheadHostGate(onIn).effectiveKey);
+			}
+
+			// P1-9: standalone matched-rate TD (!dejudderExtrasAllowed) with dejudderWarpRendered = false MUST NOT be blocked.
+			{
+				Dejudder::LaneAheadHostGateInput tdOnly = base;
+				tdOnly.dejudderExtrasAllowed = false;
+				tdOnly.dejudderWarpRendered = false;
+				tdOnly.dejudderGeometryValid = false;
+				const Dejudder::LaneAheadHostGateVerdict dg = Dejudder::EvaluateLaneAheadHostGate(tdOnly);
+				Assert::AreEqual(std::string("auto"), dg.effectiveKey);
+				Assert::IsTrue(dg.wanted, L"P1-9: standalone TD must not be blocked by dejudderWarpRendered=false");
+				Assert::IsFalse(dg.liveOutputsHeld);
+				Assert::IsTrue(dg.callbackMayEstimate);
+			}
+
+			// P0-2: when dejudderExtrasAllowed && dejudderWarpRendered, Stage 6d disarming rendered-warp cache
+			// (dejudderGeometryValid = false -> source-warp fallback requiring chroma planes) MUST block P3 luma-only ahead!
+			{
+				Dejudder::LaneAheadHostGateInput stage6dFallback = base;
+				stage6dFallback.dejudderExtrasAllowed = true;
+				stage6dFallback.dejudderWarpRendered = true;
+				stage6dFallback.dejudderGeometryValid = false;
+				const Dejudder::LaneAheadHostGateVerdict dg = Dejudder::EvaluateLaneAheadHostGate(stage6dFallback);
+				Assert::IsTrue(dg.liveOutputsHeld, L"P0-2: Stage 6d source-warp fallback must withdraw P3 luma-only ahead");
+				Assert::IsFalse(dg.callbackMayEstimate, L"P0-2: Stage 6d source-warp fallback must block P3 ahead callback");
+
+				// Same when dejudderExtrasAllowed && !dejudderWarpRendered (explicit source-plane warp mode).
+				Dejudder::LaneAheadHostGateInput sourceWarp = base;
+				sourceWarp.dejudderExtrasAllowed = true;
+				sourceWarp.dejudderWarpRendered = false;
+				sourceWarp.dejudderGeometryValid = true;
+				const Dejudder::LaneAheadHostGateVerdict sw = Dejudder::EvaluateLaneAheadHostGate(sourceWarp);
+				Assert::AreEqual(std::string("off"), sw.effectiveKey);
+				Assert::IsFalse(sw.wanted);
+				Assert::IsFalse(sw.callbackMayEstimate);
+			}
+
+			// P1-2: motionEstimateHeld (debug freeze / held vector field) must suppress both registration and callback.
+			{
+				Dejudder::LaneAheadHostGateInput held = base;
+				held.motionEstimateHeld = true;
+				const Dejudder::LaneAheadHostGateVerdict dg = Dejudder::EvaluateLaneAheadHostGate(held);
+				Assert::IsFalse(dg.wanted, L"P1-2: held motion estimate must withdraw P3 slot registration");
+				Assert::IsTrue(dg.liveOutputsHeld, L"P1-2: held motion estimate must hold live outputs");
+				Assert::IsFalse(dg.callbackMayEstimate, L"P1-2: held motion estimate must block post-present spare callback");
+			}
+
+			// End-to-end SpareHost + VectorEngine::NoteHostLaneAhead wiring through EvaluateLaneAheadHostGate:
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+
+			bool liveCallbackAllowed = true;
+			Seam::Bind(engine, &spare, acq.Fn(), [&](const EntryKey& k, int s, const AcquireResult& ra, const AcquireResult& rb) -> double {
+				if (!liveCallbackAllowed)
+					return -1.0;
+				return matcher.Fn()(k, s, ra, rb);
+			});
+
+			const std::atomic<bool> lowLatency{ false };
+			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };
+			VectorEngine::ProducerInputs pi;
+			pi.lowLatency = &lowLatency;
+			pi.queuedFutureFrames = &queued;
+			pi.dejudderPresent = true;
+			pi.tdNeedsForwardVectors = true;
+			pi.dejudderEstimating = false;
+			pi.dejudderCanEngage = false;
+
+			uint64_t seq = 50;
+			auto driveHost = [&](const Dejudder::LaneAheadHostGateInput& gin) {
+				const Dejudder::LaneAheadHostGateVerdict gate = Dejudder::EvaluateLaneAheadHostGate(gin);
+				liveCallbackAllowed = gate.callbackMayEstimate;
+				PublishQueueAt(board, seq);
+				engine.PlanProducer(pi);
+				engine.NoteHostLaneAhead(gate.effectiveKey, gin.originalPathway, gate.liveOutputsHeld);
+			};
+
+			// Invalid token -> unregistered.
+			Dejudder::LaneAheadHostGateInput invalidToken = base;
+			invalidToken.keyText = "invalid_token";
+			invalidToken.dejudderExtrasAllowed = false;
+			invalidToken.dejudderWarpRendered = false;
+			driveHost(invalidToken);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"invalid spare token must not register P3 slot");
+
+			// Standalone matched-rate TD with dejudderWarpRendered=false -> registers and fires!
+			Dejudder::LaneAheadHostGateInput tdActive = invalidToken;
+			tdActive.keyText = "auto";
+			driveHost(tdActive);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"standalone TD with dejudderWarpRendered=false must register");
+			Assert::IsTrue(Present(spare, seq).outcome == VpSkeleton::SpareOutcome::Ran);
+			Assert::AreEqual<size_t>(1u, matcher.pairs.size());
+
+			// Stage 6d !dejudderGeometryValid when dejudderExtrasAllowed -> immediately withdraws registration!
+			++seq;
+			Assert::IsTrue(Seam::ConsumeAtRender(engine, matcher.pairs[0].from, matcher.pairs[0].to, matcher.pairs[0].epoch),
+				L"render frame 51 consumes the pair (51, 52) estimated ahead at frame 50");
+			pi.dejudderEstimating = true;
+			pi.dejudderCanEngage = true;
+			Dejudder::LaneAheadHostGateInput fallback6d = base;
+			fallback6d.dejudderGeometryValid = false;
+			driveHost(fallback6d);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"Stage 6d fallback must unregister P3 slot");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
+
+			// Mid-frame motionEstimateHeld flipped true AFTER registration -> callback refuses (-1.0) without mutating matcher.
+			++seq;
+			driveHost(base);
+			Assert::IsTrue(engine.LaneAheadRegistered());
+			Dejudder::LaneAheadHostGateInput midFrameHeld = base;
+			midFrameHeld.motionEstimateHeld = true;
+			liveCallbackAllowed = Dejudder::EvaluateLaneAheadHostGate(midFrameHeld).callbackMayEstimate;
+			Present(spare, seq);
+			Assert::AreEqual<size_t>(1u, matcher.pairs.size(),
+				L"P1-2: mid-frame motionEstimateHeld=true before post-present fire must block matcher execution");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourcePlanesFactsPropagatePerFrameFullRangeIntoLaneAheadCallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourcePlanesFactsPropagatePerFrameFullRangeIntoLaneAheadCallback)
+		{
+			// Seam 1,2 P1 regression: DV / mixed-levels SourceRing P13 unpacks stamp SourcePlaneSet::fullRange = false
+			// (studio-limited unpacked Y), even if dejudderLayout.fullRange was true from an RGB/tunnel Entrance frame.
+			// Verify SourcePlanes::FactsOf(from/to)->fullRange carries each frame's own fullRange through LaneAhead::AcquireThrough.
+			int hostTag = 0;
+			const void* host = &hostTag;
+			pl_tex_t fakeLumaA{}, fakeLumaB{};
+			fakeLumaA.params.w = 64;
+			fakeLumaA.params.h = 36;
+			fakeLumaB.params.w = 64;
+			fakeLumaB.params.h = 36;
+
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetHost(host);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(false);
+			memo.SetGpuBudget(false, 0);
+			memo.SetGpuDevice(nullptr);
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			// Render frame N=100; post-present slot estimates (101, 102).
+			// Offer 101 as studio-limited (fullRange = false, e.g. DV SourceRing unpack) and 102 as full-range (fullRange = true)
+			// while stale dejudderLayoutFallback is true.
+			Vpv::Capture::SourcePlaneSet set101;
+			set101.seq = 101;
+			set101.planes = 1;
+			set101.tex[0] = &fakeLumaA;
+			set101.components[0] = 1;
+			set101.fullRange = false;
+
+			Vpv::Capture::SourcePlaneSet set102;
+			set102.seq = 102;
+			set102.planes = 1;
+			set102.tex[0] = &fakeLumaB;
+			set102.components[0] = 1;
+			set102.fullRange = true;
+
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(host, set101));
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(host, set102));
+
+			const bool staleDejudderLayoutFullRange = true;
+			bool observedFromFullRange = true;
+			bool observedToFullRange = false;
+			bool callbackRan = false;
+
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			PublishQueueAt(board, 100);
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			Seam::Bind(engine, &spare, VpMotion::LaneAhead::AcquireThrough(&memo),
+				[&](const EntryKey&, int, const AcquireResult& from, const AcquireResult& to) -> double {
+					const Vpv::Capture::SourcePlaneSet* fromFacts = Vpv::Capture::SourcePlanes::FactsOf(from);
+					const Vpv::Capture::SourcePlaneSet* toFacts = Vpv::Capture::SourcePlanes::FactsOf(to);
+					Assert::IsNotNull(fromFacts);
+					Assert::IsNotNull(toFacts);
+					observedFromFullRange = fromFacts ? fromFacts->fullRange : staleDejudderLayoutFullRange;
+					observedToFullRange = toFacts ? toFacts->fullRange : staleDejudderLayoutFullRange;
+					callbackRan = true;
+					return kFakePairMs;
+				});
+
+			Seam::Update(engine, OnFacts(), 100, false);
+			Assert::IsTrue(Present(spare, 100).outcome == VpSkeleton::SpareOutcome::Ran);
+			Assert::IsTrue(callbackRan);
+			Assert::IsFalse(observedFromFullRange,
+				L"Seam 1,2: studio-limited P13 frame 101 must keep fullRange=false instead of inheriting stale dejudderLayout.fullRange=true");
+			Assert::IsTrue(observedToFullRange,
+				L"Seam 1,2: full-range P13 frame 102 must report fullRange=true");
+
+			Vpv::Capture::SourcePlanes::Forget(host);
 		}
 	};
 }

@@ -5,6 +5,7 @@
 #include <VP-V/core/vprenderer/FeatureTextureIdle.h>
 
 #include <string>
+#include <limits>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -157,6 +158,139 @@ namespace VideoProcessorTest
 			FeatureTextureIdle::Releaser p;
 			p.Note(true, true, 0.0);
 			Assert::IsTrue(p.Note(false, true, 10.0, true));
+		}
+	};
+
+	TEST_CLASS(EarlyUploadSafetyValvePolicyTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReserveBytesEnforcesFivePercentPressureHeadroomOnLargeBudgets)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReserveBytesEnforcesFivePercentPressureHeadroomOnLargeBudgets)
+		{
+			// Sub-1 GB and 4 GB laptop negative controls preserve min(25%, 256 MB).
+			Assert::AreEqual(static_cast<unsigned long long>(128 * MB),
+				static_cast<unsigned long long>(EarlyUploadPolicy::ReserveBytes(512 * MB)));
+			Assert::AreEqual(static_cast<unsigned long long>(256 * MB),
+				static_cast<unsigned long long>(EarlyUploadPolicy::ReserveBytes(3584 * MB)));
+
+			// 8-24 GB cards enforce the 5% pressure headroom (1 - kPressureCeilingShare = 0.05)
+			// rather than the flat 256 MB cap that previously admitted pools above 95% budget.
+			for (uint64_t cardsGb : { uint64_t(8), uint64_t(12), uint64_t(16), uint64_t(24) })
+			{
+				const uint64_t budget = cardsGb * GB;
+				const uint64_t expected5Pct = static_cast<uint64_t>(
+					(1.0 - EarlyUploadPolicy::kPressureCeilingShare) * static_cast<double>(budget));
+				Assert::AreEqual(static_cast<unsigned long long>(expected5Pct),
+					static_cast<unsigned long long>(EarlyUploadPolicy::ReserveBytes(budget)));
+				Assert::IsTrue(EarlyUploadPolicy::ReserveBytes(budget) > 256 * MB);
+			}
+
+			// Concrete 12 GB admission guard: at 11500 MB used (93.6% of 12288 MB), 5% reserve
+			// leaves ~173.6 MB usable below the 95% ceiling, refusing a 330 MB 4K pool with MemoryShort
+			// (the old 256 MB flat reserve left 532 MB and admitted the pool past 95%).
+			EarlyUploadPolicy::Input in;
+			in.mode = EarlyUploadPolicy::Mode::Auto;
+			in.slots = 10;
+			in.frameBytes = 33 * MB;
+			in.budgetBytes = 12 * GB;
+			in.usageBytes = 11500 * MB;
+			EarlyUploadPolicy::Decision d = EarlyUploadPolicy::Decide(in);
+			Assert::IsFalse(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::MemoryShort);
+
+			// Same-input positive control below the 95% ceiling: 11000 MB used leaves ~673.6 MB usable >= 330 MB.
+			in.usageBytes = 11000 * MB;
+			d = EarlyUploadPolicy::Decide(in);
+			Assert::IsTrue(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::Active);
+
+			// Reconciled PoolCapBytes replaces EarlyUpload::Open's stale budget / 4 clamp (896 MB on 3584 MB).
+			Assert::AreEqual(static_cast<unsigned long long>(1 * GB),
+				static_cast<unsigned long long>(EarlyUploadPolicy::PoolCapBytes(3584 * MB)));
+			Assert::AreEqual(static_cast<unsigned long long>(384 * MB),
+				static_cast<unsigned long long>(EarlyUploadPolicy::PoolCapBytes(512 * MB)));
+			Assert::AreEqual(static_cast<unsigned long long>(1 * GB),
+				static_cast<unsigned long long>(EarlyUploadPolicy::PoolCapBytes(0)));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InvalidSlotsOverflowAndEmergencyShutdownLatchBehaveDeterministically)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InvalidSlotsOverflowAndEmergencyShutdownLatchBehaveDeterministically)
+		{
+			// Upfront slots <= 0 validation rejects non-positive slot counts even when guard = false.
+			EarlyUploadPolicy::Input badSlots;
+			badSlots.mode = EarlyUploadPolicy::Mode::Early;
+			badSlots.guard = false;
+			badSlots.frameBytes = 33 * MB;
+			badSlots.budgetBytes = 12 * GB;
+			badSlots.slots = 0;
+			EarlyUploadPolicy::Decision d = EarlyUploadPolicy::Decide(badSlots);
+			Assert::IsFalse(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::InvalidSlots);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(d.needBytes));
+			Assert::IsFalse(d.FallbackReason().empty());
+
+			badSlots.slots = -4;
+			Assert::IsTrue(EarlyUploadPolicy::Decide(badSlots).reason == EarlyUploadPolicy::Reason::InvalidSlots);
+
+			// Positive control: slots > 0 with identical inputs is accepted.
+			badSlots.slots = 4;
+			Assert::IsTrue(EarlyUploadPolicy::Decide(badSlots).early);
+
+			// Overflow-safe needBytes saturates to UINT64_MAX instead of wrapping modulo 2^64.
+			EarlyUploadPolicy::Input huge;
+			huge.slots = 16;
+			huge.frameBytes = std::numeric_limits<uint64_t>::max() / 4;
+			huge.budgetBytes = 24 * GB;
+			d = EarlyUploadPolicy::Decide(huge);
+			Assert::IsFalse(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::MemoryShort);
+			Assert::AreEqual(static_cast<unsigned long long>(std::numeric_limits<uint64_t>::max()),
+				static_cast<unsigned long long>(d.needBytes));
+
+			// Saturating freeBytes when usage exceeds budget + poolBytesHeld.
+			EarlyUploadPolicy::Input overBudget;
+			overBudget.slots = 4;
+			overBudget.frameBytes = 33 * MB;
+			overBudget.budgetBytes = 4 * GB;
+			overBudget.poolBytesHeld = 128 * MB;
+			overBudget.usageBytes = 5 * GB;
+			d = EarlyUploadPolicy::Decide(overBudget);
+			Assert::IsFalse(d.early);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(d.freeBytes));
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::MemoryShort);
+
+			// Runtime 95% emergency trip predicate requires live budget AND non-zero allocated pool bytes.
+			Assert::IsFalse(EarlyUploadPolicy::ShouldTripEmergencyShutdown(960, 0, 64 * MB));
+			Assert::IsFalse(EarlyUploadPolicy::ShouldTripEmergencyShutdown(960, 1000, 0));
+			Assert::IsFalse(EarlyUploadPolicy::ShouldTripEmergencyShutdown(949, 1000, 64 * MB));
+			Assert::IsTrue(EarlyUploadPolicy::ShouldTripEmergencyShutdown(950, 1000, 64 * MB));
+			Assert::IsTrue(EarlyUploadPolicy::ShouldTripEmergencyShutdown(1050, 1000, 64 * MB));
+
+			// Session emergency latch overrides Auto and Early (guarded or unguarded), while Render stays Off.
+			EarlyUploadPolicy::Input latched;
+			latched.mode = EarlyUploadPolicy::Mode::Early;
+			latched.guard = false;
+			latched.slots = 4;
+			latched.frameBytes = 0;
+			latched.emergencyLatched = true;
+			d = EarlyUploadPolicy::Decide(latched);
+			Assert::IsFalse(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::EmergencyLatched);
+			Assert::AreEqual(std::string("emergency VRAM valve latched off for session"), d.FallbackReason());
+
+			latched.emergencyReason = "VRAM hit 97% on 4K120";
+			d = EarlyUploadPolicy::Decide(latched);
+			Assert::AreEqual(std::string("VRAM hit 97% on 4K120"), d.FallbackReason());
+
+			latched.mode = EarlyUploadPolicy::Mode::Render;
+			d = EarlyUploadPolicy::Decide(latched);
+			Assert::IsFalse(d.early);
+			Assert::IsTrue(d.reason == EarlyUploadPolicy::Reason::SettingRender);
+			Assert::IsTrue(d.FallbackReason().empty());
 		}
 	};
 }
