@@ -28,6 +28,8 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <VP-V/modules/control/config/VpvApplyPolicy.h>
+#include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -925,6 +927,121 @@ namespace VideoProcessorTest
 				L"A-5: re-noting a known section moved the generation or the text");
 			Assert::IsTrue(text1 != text2, L"negative control: the two texts differ, so the check above is not vacuous");
 			RetiredChoice::ResetSessionForTests();
+		}
+	};
+
+	TEST_CLASS(VpvConfigThreadSafetyLiveCopyAndRestartPolicyTests)
+	{
+	public:
+		struct DummyModel
+		{
+			int tag = 0;
+		};
+		static bool ReadDummyOk(const ConfigFile&, DummyModel& m, std::string&)
+		{
+			m.tag = 11;
+			return true;
+		}
+		static bool ReadDummyFail(const ConfigFile&, DummyModel&, std::string& err)
+		{
+			err = "host profile fault";
+			return false;
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentRunReadIsolatesThreadLocalCallbacksAndCleansUpOnExit)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentRunReadIsolatesThreadLocalCallbacksAndCleansUpOnExit)
+		{
+			ConfigFile cfg;
+			std::atomic<int> failures{ 0 };
+			std::vector<std::thread> workers;
+			for (int t = 0; t < 6; ++t)
+			{
+				workers.emplace_back([&, t]() {
+					for (int i = 0; i < 80; ++i)
+					{
+						DummyModel m{};
+						std::string err;
+						const bool useOk = ((t + i) % 2 == 0);
+						const bool res = RendererProfileConfig::ProfileSchemaHooks::RunRead<DummyModel>(
+							cfg, m, err, useOk ? &ReadDummyOk : &ReadDummyFail);
+						if (useOk && (!res || m.tag != 11))
+							failures.fetch_add(1, std::memory_order_relaxed);
+						if (!useOk && (res || err != "host profile fault"))
+							failures.fetch_add(1, std::memory_order_relaxed);
+						if (MainConfigSchema::SchemaHooks::ProfileFault() != nullptr)
+							failures.fetch_add(1, std::memory_order_relaxed);
+					}
+				});
+			}
+			for (std::thread& th : workers)
+				th.join();
+			Assert::AreEqual(0, failures.load(), L"RunRead thread_local callbacks must not race or dangle after scope exit");
+			Assert::IsTrue(MainConfigSchema::SchemaHooks::ProfileFault() == nullptr);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ApplyOriginalResetsSaturationAndEdgeBlankingAndCopyLivePreservesBlanking)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ApplyOriginalResetsSaturationAndEdgeBlankingAndCopyLivePreservesBlanking)
+		{
+			VpvRenderer::Fields prev;
+			prev.pipelineOriginalPathway = false;
+			prev.edgeBlanking = { 0, 0, 0, 0 };
+
+			VpvRenderer::Fields next = prev;
+			next.saturation = 30;
+			next.edgeBlanking = { 12, 8, 16, 10 };
+
+			// CopyLive must copy edgeBlanking so non-live (restart) fingerprints match on live blank_* edits.
+			VpvRenderer::Fields transport = prev;
+			VpvRendererSettings::CopyLive(transport, next);
+			Assert::AreEqual(12, transport.edgeBlanking.left);
+			Assert::AreEqual(8, transport.edgeBlanking.top);
+			Assert::AreEqual(16, transport.edgeBlanking.right);
+			Assert::AreEqual(10, transport.edgeBlanking.bottom);
+			Assert::AreEqual(
+				VpvRendererSettings::Fingerprint(next, false),
+				VpvRendererSettings::Fingerprint(transport, false),
+				L"live edgeBlanking edit must not trigger a false restart fingerprint mismatch");
+
+			// PostLoad on Original pathway must reset both saturation and edgeBlanking to Bill defaults.
+			VpvRenderer::Fields orig = next;
+			orig.pipelineOriginalPathway = true;
+			VpvRendererSettings::PostLoad(orig, false, nullptr);
+			Assert::AreEqual(0, orig.saturation, L"Original pathway must reset saturation to 0");
+			Assert::AreEqual(0, orig.edgeBlanking.left, L"Original pathway must reset edgeBlanking.left to 0");
+			Assert::AreEqual(0, orig.edgeBlanking.top);
+			Assert::AreEqual(0, orig.edgeBlanking.right);
+			Assert::AreEqual(0, orig.edgeBlanking.bottom);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(IsVpvRestartKeyMatchesAllGlobalDisplaySectionsOnly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(IsVpvRestartKeyMatchesAllGlobalDisplaySectionsOnly)
+		{
+			const char* restartKeys[] = {
+				"pipeline_original_pathway", "pipeline_order", "pipeline_entrance_once",
+				"output_segments_merged", "frame_analysis_store", "resync_event", "entrance_gpu_drain"
+			};
+			const char* globalSections[] = { "vpv", "vprenderer", "vpvr.display", "display" };
+			for (const char* sec : globalSections)
+			{
+				for (const char* key : restartKeys)
+				{
+					Assert::IsTrue(Vpv::ApplyPolicyDetail::IsVpvRestartKey(sec, key),
+						L"restart key must be classified as restart across all global display sections");
+				}
+				Assert::IsFalse(Vpv::ApplyPolicyDetail::IsVpvRestartKey(sec, "deband_vp"),
+					L"negative control: live key must not classify as restart");
+			}
+			for (const char* key : restartKeys)
+			{
+				Assert::IsFalse(Vpv::ApplyPolicyDetail::IsVpvRestartKey("vprenderer.cinema", key),
+					L"negative control: named profile section is not a global restart section");
+			}
 		}
 	};
 }

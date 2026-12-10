@@ -23,6 +23,8 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#include <VP-V/modules/control/diagnostics/CrashLogObserver.h>
+#include <VP-V/modules/control/diagnostics/CrashState.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -601,6 +603,65 @@ namespace LogSizeGuardTestsNs
 			Assert::AreEqual(failureLines.size(), log->GuardLines().size(), L"no new failure lines while backing off");
 
 			log->Close();
+		}
+	};
+
+	TEST_CLASS(LogSizeGuardObserverChainSafetyTests)
+	{
+	public:
+		static std::atomic<int>& WrapperHits()
+		{
+			static std::atomic<int> s_hits{ 0 };
+			return s_hits;
+		}
+		static Vpv::CrashLogObserver::Fn& WrappedTarget()
+		{
+			static Vpv::CrashLogObserver::Fn s_fn = nullptr;
+			return s_fn;
+		}
+		static void __cdecl TestOuterWrapper(int level, const char* msg)
+		{
+			WrapperHits().fetch_add(1, std::memory_order_relaxed);
+			if (Vpv::CrashLogObserver::Fn next = WrappedTarget())
+				next(level, msg);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RepeatedInstallLogRingAndOuterWrapperNeverDropGuardOrRecurse)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RepeatedInstallLogRingAndOuterWrapperNeverDropGuardOrRecurse)
+		{
+			struct CleanObserver
+			{
+				~CleanObserver()
+				{
+					WrappedTarget() = nullptr;
+					Vpv::CrashLogObserver::Set(nullptr);
+				}
+			} cleanup;
+
+			Vpv::CrashLogObserver::Set(nullptr);
+			CrashState::InstallLogRing();
+			const Vpv::CrashLogObserver::Fn guardFn = Vpv::CrashLogObserver::Load();
+			Assert::IsTrue(guardFn != nullptr);
+
+			// Re-running InstallLogRing() must be an atomic no-op that keeps GuardObserver installed continuously.
+			CrashState::InstallLogRing();
+			Assert::IsTrue(Vpv::CrashLogObserver::Load() == guardFn,
+				L"InstallLogRing must not overwrite GuardObserver with bare LogLineObserver");
+
+			// Place an outer wrapper above GuardObserver, then re-run both InstallLogRing and InstallLogSizeGuardObserver:
+			// neither may create an infinite recursion cycle, and logging one line must invoke TestOuterWrapper once.
+			WrapperHits().store(0, std::memory_order_release);
+			WrappedTarget() = guardFn;
+			Vpv::CrashLogObserver::Set(&TestOuterWrapper);
+
+			CrashState::InstallLogRing();
+			Vpv::Diagnostics::InstallLogSizeGuardObserver();
+
+			Vpv::CrashLogObserver::Notify(Vpv::CrashLogObserver::Load(), "observer-chain-cycle-check");
+			Assert::AreEqual(1, WrapperHits().load(std::memory_order_acquire),
+				L"outer wrapper must execute once without cyclic recursion");
 		}
 	};
 }

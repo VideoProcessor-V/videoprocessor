@@ -442,4 +442,86 @@ namespace ProductGraphTestsNs
 				L"laneVisible = true view with 2 lane readers x 2 jobs stays at 11");
 		}
 	};
+
+	TEST_CLASS(ProductGraphCollapsedLeadTopologicalTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(LeadEdgeClampedToZeroOrdersAfterAncestorAndCatchesCollapsedCycle)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LeadEdgeClampedToZeroOrdersAfterAncestorAndCatchesCollapsedCycle)
+		{
+			// Product 0 reads Product 1 with declared lead=1 (and shortQueueSubstitute=2 which reads Product 1 at lag=0).
+			// When laneLead=0 clamps effective lead to 0, Product 0 resolves to substitute 2 and ancestor 1 MUST be ordered before 2.
+			// When laneLead=2 supplies effective lead=1, Product 0 stays active at lead=1 without a lag-0 edge on Product 1.
+			std::vector<ProductDecl> decls(3);
+			decls[0].id = 0;
+			decls[0].token = "lead_reader";
+			decls[0].name = "lead_reader";
+			decls[0].backend = Backend::Cpu;
+			decls[0].residency = Residency::SystemRam;
+			detail::AddLead(decls[0], ProductId(1), 1);
+			decls[0].shortQueueSubstitute = ProductId(2);
+			decls[0].size.fixedBytes = 64;
+
+			decls[1].id = 1;
+			decls[1].token = "lead_ancestor";
+			decls[1].name = "lead_ancestor";
+			decls[1].backend = Backend::Cpu;
+			decls[1].residency = Residency::SystemRam;
+			decls[1].sourceFrame = true;
+			decls[1].size.fixedBytes = 64;
+
+			decls[2].id = 2;
+			decls[2].token = "lead_reader_causal";
+			decls[2].name = "lead_reader_causal";
+			decls[2].backend = Backend::Cpu;
+			decls[2].residency = Residency::SystemRam;
+			detail::AddInput(decls[2], ProductId(1), 0);
+			decls[2].size.fixedBytes = 64;
+
+			const Registry reg(decls);
+			const std::vector<ConsumerDecl> consumers = { Consumer(1, ProductId(0)) };
+			GraphSettings gsCollapsed = Settings(0, 0);
+			gsCollapsed.laneLead = 0;
+			const Graph g = BuildGraph(reg, consumers, gsCollapsed);
+			Assert::IsTrue(g.valid, L"DAG with lead=1 clamped to 0 must build");
+			Assert::AreEqual(size_t(2), g.nodes.size());
+			Assert::AreEqual(int(1), int(g.nodes[0].id), L"ancestor (id 1) must be ordered before causal reader (id 2) when lead clamps to 0");
+			Assert::AreEqual(int(2), int(g.nodes[1].id));
+			Assert::IsTrue(g.nodes[1].shortQueue, L"collapsed lead resolves to short-queue substitute");
+
+			GraphSettings gsAhead = Settings(4, 2);
+			gsAhead.laneLead = 2;
+			const Graph gAhead = BuildGraph(reg, consumers, gsAhead);
+			Assert::IsTrue(gAhead.valid, L"negative control: lead=1 reader at laneLead=2 builds with effective lead 1");
+			Assert::IsNotNull(gAhead.Find(ProductId(0)));
+			Assert::AreEqual(int(1), int(gAhead.Find(ProductId(0))->lead));
+
+			// Collapsed cycle check: mutual lead=1 cycle 0 <-> 1 must always be rejected fail-closed.
+			std::vector<ProductDecl> cyclicDecls(3);
+			for (uint16_t id = 0; id < 2; ++id)
+			{
+				cyclicDecls[id].id = id;
+				cyclicDecls[id].token = id == 0 ? "cyc_a" : "cyc_b";
+				cyclicDecls[id].name = id == 0 ? "cyc_a" : "cyc_b";
+				cyclicDecls[id].backend = Backend::Cpu;
+				cyclicDecls[id].residency = Residency::SystemRam;
+				detail::AddLead(cyclicDecls[id], ProductId(1u - id), 1);
+				cyclicDecls[id].shortQueueSubstitute = ProductId(2);
+				cyclicDecls[id].size.fixedBytes = 64;
+			}
+			cyclicDecls[2].id = 2;
+			cyclicDecls[2].token = "cyc_sub";
+			cyclicDecls[2].name = "cyc_sub";
+			cyclicDecls[2].backend = Backend::Cpu;
+			cyclicDecls[2].residency = Residency::SystemRam;
+			cyclicDecls[2].sourceFrame = true;
+			cyclicDecls[2].size.fixedBytes = 64;
+
+			const Registry cyclic(cyclicDecls);
+			const Graph collapsedCycle = BuildGraph(cyclic, consumers, gsCollapsed);
+			Assert::IsFalse(collapsedCycle.valid, L"mutual lead=1 cycle must fail closed");
+		}
+	};
 }

@@ -55,6 +55,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <VP-V/core/DelayBudget.h>
+#include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/core/hub/HostSlots.h>
+#include <VP-V/core/vprenderer/RepeatRenderReuse.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -2268,6 +2272,209 @@ namespace VideoProcessorTest
 #else
 			Assert::Fail(L"Expected VP_LIBPLACEBO_BETA to be defined in VideoProcessor-Test");
 #endif
+		}
+	};
+
+	TEST_CLASS(CoreHostSlotsMathAndReuseSafetyTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(HostSlotsConcurrentClaimAndPutNeverCreatesDuplicateSlots)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HostSlotsConcurrentClaimAndPutNeverCreatesDuplicateSlots)
+		{
+			struct HostItem
+			{
+				const void* host = nullptr;
+				int tag = 0;
+			};
+			int hostKey = 0;
+			int auxVal = 7;
+			for (int round = 0; round < 200; ++round)
+			{
+				Vpv::Hub::HostSlots<HostItem, 8> slots;
+				std::atomic<bool> go{ false };
+				std::atomic<int> putWins{ 0 };
+				std::vector<std::thread> workers;
+				for (int t = 0; t < 6; ++t)
+				{
+					workers.emplace_back([&, t]() {
+						while (!go.load(std::memory_order_acquire))
+							std::this_thread::yield();
+						auto st = std::make_shared<HostItem>();
+						st->host = &hostKey;
+						st->tag = t + 1;
+						if (slots.Put(&hostKey, st))
+							putWins.fetch_add(1, std::memory_order_relaxed);
+						slots.SetAux(&hostKey, &auxVal);
+					});
+				}
+				go.store(true, std::memory_order_release);
+				for (std::thread& th : workers)
+					th.join();
+
+				Assert::AreEqual(size_t(1), slots.Used(), L"concurrent Claim/Put for one host must claim at most 1 slot");
+				Assert::AreEqual(size_t(1), slots.States());
+				Assert::AreEqual(1, putWins.load(), L"exactly one concurrent Put wins");
+				Assert::IsTrue(slots.Aux(&hostKey) == &auxVal);
+
+				slots.Remove(&hostKey, true);
+				Assert::AreEqual(size_t(0), slots.Used(), L"Remove(host, true) must leave zero leaked duplicate slots");
+				Assert::IsNull(slots.Find(&hostKey).get());
+				Assert::IsNull(slots.Aux(&hostKey));
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShaderNumericFormatAndCodeUnitHandleNonFiniteAndZeroDepths)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ShaderNumericFormatAndCodeUnitHandleNonFiniteAndZeroDepths)
+		{
+			Assert::AreEqual(std::string("0.0"), VpvGpu::Num(std::numeric_limits<double>::quiet_NaN()));
+			Assert::AreEqual(std::string("0.0"), VpvGpu::Num(std::numeric_limits<double>::infinity()));
+			Assert::AreEqual(std::string("0.0"), VpvGpu::Num(-std::numeric_limits<double>::infinity()));
+			Assert::AreEqual(std::string("42.0"), VpvGpu::Num(42.0));
+			const std::string frac = VpvGpu::Num(0.25);
+			Assert::AreEqual(std::string("0.25"), frac);
+			Assert::IsTrue(frac.find(',') == std::string::npos);
+
+			pl_fmt_t floatFmt{};
+			floatFmt.type = PL_FMT_FLOAT;
+			floatFmt.component_depth[0] = 16;
+			pl_tex_t floatTex{};
+			floatTex.params.format = &floatFmt;
+			pl_bit_encoding zeroBits{};
+			Assert::AreEqual(0.0, VpvGpu::CodeUnit(&floatTex, zeroBits, 0), 1e-15,
+				L"colorDepth=0 on float texture must return 0.0, never +Inf");
+			Assert::AreEqual(0.0, VpvGpu::CodeUnit(&floatTex, zeroBits, -8), 1e-15);
+			Assert::AreEqual(1.0 / 1023.0, VpvGpu::CodeUnit(&floatTex, zeroBits, 10), 1e-15,
+				L"negative control: 10-bit float CodeUnit == 1/1023");
+
+			pl_fmt_t unormFmt{};
+			unormFmt.type = PL_FMT_UNORM;
+			unormFmt.component_depth[0] = 0;
+			pl_tex_t unormTex{};
+			unormTex.params.format = &unormFmt;
+			Assert::AreEqual(0.0, VpvGpu::CodeUnit(&unormTex, zeroBits, 10), 1e-15,
+				L"sampleDepth=0 on unorm texture must return 0.0, never +Inf");
+
+			unormFmt.component_depth[0] = 16;
+			pl_bit_encoding msb10{};
+			msb10.sample_depth = 16;
+			msb10.color_depth = 10;
+			msb10.bit_shift = 6;
+			Assert::AreEqual(64.0 / 65535.0, VpvGpu::CodeUnit(&unormTex, msb10, 10), 1e-15,
+				L"negative control: 10-bit MSB-aligned R16 CodeUnit == 64/65535");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DelayBudgetClampsInfiniteAndHugeBudgetsWithoutOverflow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DelayBudgetClampsInfiniteAndHugeBudgetsWithoutOverflow)
+		{
+			Assert::AreEqual(size_t(1),
+				DelayBudget::QueueCapacityFor(std::numeric_limits<double>::infinity(), 16.6667));
+			Assert::AreEqual(size_t(1),
+				DelayBudget::QueueCapacityFor(std::numeric_limits<double>::quiet_NaN(), 16.6667));
+			Assert::IsTrue(DelayBudget::QueueCapacityFor(1.0e100, 16.6667) >= size_t(65538));
+
+			DelayBudget::Inputs infIn;
+			infIn.sourceFps = 24.0;
+			infIn.budgetMs = std::numeric_limits<double>::infinity();
+			Assert::IsFalse(DelayBudget::Compute(infIn).feasible,
+				L"+Inf budgetMs must fail closed rather than overflowing float-to-int");
+
+			DelayBudget::Inputs hugeIn;
+			hugeIn.sourceFps = 24.0;
+			hugeIn.budgetMs = 1.0e100;
+			const DelayBudget::Plan hugePlan = DelayBudget::Compute(hugeIn);
+			Assert::IsTrue(hugePlan.feasible,
+				L"finite huge budgetMs must clamp cleanly to max depth instead of wrapping int negative");
+			Assert::AreEqual(DelayBudget::kDesignDepth, hugePlan.queueFrames);
+
+			hugeIn.maxDepth = static_cast<int>(VpSkeleton::kAheadCeiling);
+			const DelayBudget::Plan hugeAheadPlan = DelayBudget::Compute(hugeIn);
+			Assert::IsTrue(hugeAheadPlan.feasible);
+			Assert::AreEqual(static_cast<int>(VpSkeleton::kAheadCeiling), hugeAheadPlan.queueFrames);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RepeatRenderKeyIgnoresStructPaddingBytes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RepeatRenderKeyIgnoresStructPaddingBytes)
+		{
+			auto makeFilledFrame = [](unsigned char fillByte, pl_overlay& ovOut, pl_overlay_part& partOut) -> pl_frame {
+				pl_frame f;
+				std::memset(&f, fillByte, sizeof(f));
+				std::memset(&ovOut, fillByte, sizeof(ovOut));
+				std::memset(&partOut, fillByte, sizeof(partOut));
+
+				f.num_planes = 0;
+				f.crop.x0 = 0.0f; f.crop.y0 = 0.0f; f.crop.x1 = 1920.0f; f.crop.y1 = 1080.0f;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				f.repr.alpha = PL_ALPHA_NONE;
+				f.repr.bits.sample_depth = 16;
+				f.repr.bits.color_depth = 10;
+				f.repr.bits.bit_shift = 6;
+				f.repr.dovi = nullptr;
+
+				f.color.primaries = PL_COLOR_PRIM_BT_2020;
+				f.color.transfer = PL_COLOR_TRC_PQ;
+				f.color.hdr.prim.red.x = 0.708f; f.color.hdr.prim.red.y = 0.292f;
+				f.color.hdr.prim.green.x = 0.170f; f.color.hdr.prim.green.y = 0.797f;
+				f.color.hdr.prim.blue.x = 0.131f; f.color.hdr.prim.blue.y = 0.046f;
+				f.color.hdr.prim.white.x = 0.3127f; f.color.hdr.prim.white.y = 0.3290f;
+				f.color.hdr.min_luma = 0.005f; f.color.hdr.max_luma = 1000.0f;
+				f.color.hdr.max_cll = 1000.0f; f.color.hdr.max_fall = 400.0f;
+				f.color.hdr.scene_max[0] = 0.0f; f.color.hdr.scene_max[1] = 0.0f; f.color.hdr.scene_max[2] = 0.0f;
+				f.color.hdr.scene_avg = 0.0f;
+				f.color.hdr.ootf.target_luma = 0.0f;
+				f.color.hdr.ootf.knee_x = 0.0f; f.color.hdr.ootf.knee_y = 0.0f;
+				f.color.hdr.ootf.num_anchors = 0;
+				f.color.hdr.max_pq_y = 0.0f; f.color.hdr.avg_pq_y = 0.0f;
+				f.lut = nullptr;
+				f.lut_type = PL_LUT_UNKNOWN;
+
+				partOut.src.x0 = 0.0f; partOut.src.y0 = 0.0f; partOut.src.x1 = 64.0f; partOut.src.y1 = 32.0f;
+				partOut.dst.x0 = 10.0f; partOut.dst.y0 = 20.0f; partOut.dst.x1 = 74.0f; partOut.dst.y1 = 52.0f;
+				partOut.color[0] = 1.0f; partOut.color[1] = 1.0f; partOut.color[2] = 1.0f; partOut.color[3] = 1.0f;
+
+				ovOut.tex = nullptr;
+				ovOut.mode = PL_OVERLAY_NORMAL;
+				ovOut.coords = PL_OVERLAY_COORDS_DST_FRAME;
+				ovOut.repr = f.repr;
+				ovOut.color = f.color;
+				ovOut.parts = &partOut;
+				ovOut.num_parts = 1;
+
+				f.overlays = &ovOut;
+				f.num_overlays = 1;
+				return f;
+			};
+
+			pl_overlay ovA, ovB, ovTgtA, ovTgtB;
+			pl_overlay_part partA, partB, partTgtA, partTgtB;
+			const pl_frame imgA = makeFilledFrame(0xAA, ovA, partA);
+			const pl_frame tgtA = makeFilledFrame(0xAA, ovTgtA, partTgtA);
+			pl_frame imgB = makeFilledFrame(0x55, ovB, partB);
+			const pl_frame tgtB = makeFilledFrame(0x55, ovTgtB, partTgtB);
+			pl_render_params rp{};
+
+			const RepeatRenderReuse::RepeatFrameKey keyA =
+				RepeatRenderReuse::KeyFrom(10, true, false, 1, 1, imgA, tgtA, rp, 0);
+			const RepeatRenderReuse::RepeatFrameKey keyB =
+				RepeatRenderReuse::KeyFrom(10, true, false, 1, 1, imgB, tgtB, rp, 0);
+
+			Assert::AreEqual(keyA.geometry, keyB.geometry, L"padding bytes must not alter geometry hash");
+			Assert::AreEqual(keyA.colour, keyB.colour, L"padding and inactive bezier slack must not alter colour hash");
+			Assert::AreEqual(keyA.overlays, keyB.overlays, L"padding bytes must not alter overlays hash");
+
+			// Negative control: mutating one active semantic field changes the hash.
+			imgB.color.hdr.max_luma = 4000.0f;
+			const RepeatRenderReuse::RepeatFrameKey keyChanged =
+				RepeatRenderReuse::KeyFrom(10, true, false, 1, 1, imgB, tgtB, rp, 0);
+			Assert::AreNotEqual(keyA.colour, keyChanged.colour, L"negative control: max_luma change must alter colour hash");
 		}
 	};
 }

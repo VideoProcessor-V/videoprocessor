@@ -1166,4 +1166,57 @@ namespace VideoProcessorTest
 				L"negative control: non-matching log lines yield empty output");
 		}
 	};
+
+	TEST_CLASS(ShaderCompileCounterWarmMarkerExcludeTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(AdoptWorkerCacheExcludesWarmMarkerObjectsFromWorkerCompiles)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AdoptWorkerCacheExcludesWarmMarkerObjectsFromWorkerCompiles)
+		{
+			using namespace ShaderCompileCounterTestDetail;
+			CacheOwner worker;
+			Insert(worker.cache, 0x9101ULL, 64);
+			Insert(worker.cache, 0x9102ULL, 96);
+			{
+				// Synthetic VPVWARM1 marker object (>= 32 bytes, leading uint64_t == 0x5650565741524D31ULL).
+				std::vector<uint8_t> marker(40, 0);
+				const uint64_t magic = 0x5650565741524D31ULL;
+				std::memcpy(marker.data(), &magic, sizeof(magic));
+				pl_cache_obj obj{};
+				obj.key = 0x91FFULL;
+				obj.data = marker.data();
+				obj.size = marker.size();
+				pl_cache_set(worker.cache, &obj);
+			}
+			const std::vector<uint8_t> blob = Save(worker.cache);
+
+			CacheOwner shared;
+			ShaderCompileCounter counter;
+			const int added = counter.AdoptWorkerCache(shared.cache, blob.data(), blob.size());
+			Assert::AreEqual(2, added, L"VPVWARM1 metadata marker must not count as a compiled shader");
+			const ShaderCompileCounter::Stats snap = counter.Snapshot();
+			Assert::AreEqual(2ull, static_cast<unsigned long long>(snap.workerCompiles),
+				L"workerCompiles must exclude VPVWARM1 marker object");
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(snap.renderCompiles));
+			Assert::AreEqual(3, static_cast<int>(snap.objects), L"shared pl_cache still holds all 3 objects");
+
+			// Subsequent frame window must record 0 render or gap compiles.
+			counter.FrameBegin(shared.cache);
+			counter.FrameEnd(shared.cache, 1);
+			Assert::AreEqual(0ull, static_cast<unsigned long long>(counter.Snapshot().renderCompiles));
+
+			// Negative control: 3 regular non-marker objects >= 32 bytes all count as workerCompiles.
+			CacheOwner plainWorker;
+			Insert(plainWorker.cache, 0xA201ULL, 40);
+			Insert(plainWorker.cache, 0xA202ULL, 40);
+			Insert(plainWorker.cache, 0xA203ULL, 40);
+			const std::vector<uint8_t> plainBlob = Save(plainWorker.cache);
+			CacheOwner plainShared;
+			ShaderCompileCounter plainCounter;
+			Assert::AreEqual(3, plainCounter.AdoptWorkerCache(plainShared.cache, plainBlob.data(), plainBlob.size()));
+			Assert::AreEqual(3ull, static_cast<unsigned long long>(plainCounter.Snapshot().workerCompiles));
+		}
+	};
 }

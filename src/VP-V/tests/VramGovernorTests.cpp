@@ -721,4 +721,166 @@ namespace VramGovernorTestsNs
 				&& pTight.lines[0].find("released") != std::string::npos, L"level 2 notice names released mode");
 		}
 	};
+
+	TEST_CLASS(VramGovernorLeadLosslessAndCoOwnerMergeTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(LookAheadConsumerKeepsLaneGrantWhenAncestorIsInRender)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LookAheadConsumerKeepsLaneGrantWhenAncestorIsInRender)
+		{
+			std::vector<ProductDecl> decls(4);
+			decls[0].id = 0;
+			decls[0].token = "render_only_anc";
+			decls[0].name = "render_only_anc";
+			decls[0].backend = Backend::RenderOnly;
+			decls[0].residency = Residency::Vram;
+			decls[0].sourceFrame = true;
+			decls[0].size.fixedBytes = uint32_t(4u * kMB);
+
+			decls[1].id = 1;
+			decls[1].token = "lead_lane_reader";
+			decls[1].name = "lead_lane_reader";
+			decls[1].backend = Backend::GpuCompute;
+			decls[1].tier = Tier::T1;
+			decls[1].residency = Residency::Vram;
+			decls[1].refRenderMs = 2.0f;
+			detail::AddLead(decls[1], ProductId(0), 1);
+			decls[1].shortQueueSubstitute = ProductId(3);
+			decls[1].size.fixedBytes = uint32_t(4u * kMB);
+
+			decls[2].id = 2;
+			decls[2].token = "same_frame_reader";
+			decls[2].name = "same_frame_reader";
+			decls[2].backend = Backend::GpuCompute;
+			decls[2].tier = Tier::T1;
+			decls[2].residency = Residency::Vram;
+			decls[2].refRenderMs = 2.0f;
+			detail::AddInput(decls[2], ProductId(0), 0);
+			decls[2].size.fixedBytes = uint32_t(4u * kMB);
+
+			decls[3].id = 3;
+			decls[3].token = "lead_lane_reader_causal";
+			decls[3].name = "lead_lane_reader_causal";
+			decls[3].backend = Backend::GpuCompute;
+			decls[3].tier = Tier::T1;
+			decls[3].residency = Residency::Vram;
+			decls[3].refRenderMs = 2.0f;
+			detail::AddInput(decls[3], ProductId(0), 0);
+			decls[3].size.fixedBytes = uint32_t(4u * kMB);
+
+			const Registry reg(decls);
+
+			ConsumerDecl c1{}; c1.id = 1; AddConsume(c1, ProductId(1));
+			ConsumerDecl c2{}; c2.id = 2; AddConsume(c2, ProductId(2));
+			GraphSettings gs;
+			gs.dims = { 1920, 1080 };
+			gs.queueDepth = 4;
+			gs.laneLead = 2;
+			const Graph g = BuildGraph(reg, { c1, c2 }, gs);
+			Assert::IsTrue(g.valid);
+
+			CardProfile card;
+			card.vramBudgetBytes = 2048 * kMB;
+			card.computeScale = 1.0;
+			const TierPlan tp = PlanTiers(reg, g, card, TierInput{});
+			const TierEntry* eLead = tp.Find(ProductId(1));
+			const TierEntry* eSame = tp.Find(ProductId(2));
+			Assert::IsNotNull(eLead);
+			Assert::IsNotNull(eSame);
+			Assert::IsTrue(eLead->grant == Grant::Lane,
+				L"look-ahead (lead > 0) consumer must not be forced InRender by an InRender ancestor");
+			Assert::IsTrue(eSame->grant == Grant::InRender && eSame->why == GrantWhy::InputInRender,
+				L"negative control: same-frame (lag=0, lead=0) consumer follows InRender ancestor");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GovernedProductShedsLosslessLaneRingBeforeLossyPeerAndHistoryAfter)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GovernedProductShedsLosslessLaneRingBeforeLossyPeerAndHistoryAfter)
+		{
+			VramUser governed;
+			governed.id = 0x101;
+			governed.name = "governed_t1";
+			governed.tier = Tier::T1;
+			governed.shedOrder = 5;
+			governed.lossless = false;
+			governed.losslessSteps = 1;   // step 0->1 is lossless lane-ring drop; 1->2.. are lossy history steps
+			governed.levels = { 100 * kMB, 60 * kMB, 30 * kMB };
+
+			VramUser lossyPeer;
+			lossyPeer.id = 0x102;
+			lossyPeer.name = "lossy_singleton_t1";
+			lossyPeer.tier = Tier::T1;
+			lossyPeer.shedOrder = 0;   // lower shedOrder, but lossy!
+			lossyPeer.lossless = false;
+			lossyPeer.levels = { 50 * kMB, 0 };
+
+			// 1. Mild pressure (total 150 MB > budget 120 MB): governed's lossless step 0->1 sheds FIRST (110 MB <= 120 MB),
+			//    leaving lossyPeer intact at level 0!
+			GovernorInput mild;
+			mild.card.vramBudgetBytes = 150 * kMB;
+			mild.headroom = 0.80;   // budget = 120 MB
+			mild.users = { governed, lossyPeer };
+			const GovernorPlan pMild = PlanVram(mild);
+			Assert::AreEqual(size_t(1), pMild.Find(0x101)->level, L"lossless lane-ring step must shed before lossy peer");
+			Assert::AreEqual(size_t(0), pMild.Find(0x102)->level, L"lossy peer must stay at level 0 when lossless step suffices");
+
+			// 2. Deeper pressure (budget 80 MB): after governed steps 0->1 (110 MB), governed's next step 1->2 is LOSSY
+			//    (shedOrder 5), so lossyPeer (shedOrder 0) sheds FIRST (60 MB <= 80 MB), keeping governed's full history at level 1!
+			GovernorInput deep = mild;
+			deep.card.vramBudgetBytes = 100 * kMB;   // budget = 80 MB
+			const GovernorPlan pDeep = PlanVram(deep);
+			Assert::AreEqual(size_t(1), pDeep.Find(0x101)->level, L"governed history must stay at level 1 while lower-order lossy peer can shed");
+			Assert::AreEqual(size_t(1), pDeep.Find(0x102)->level, L"lossy peer sheds before governed product loses history");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(VramUsersTakeMergesCoOwnersAndNamesEarlyUpload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(VramUsersTakeMergesCoOwnersAndNamesEarlyUpload)
+		{
+			Assert::AreEqual(std::string("early-upload pool"), std::string(VramUserName(kUserEarlyUpload)));
+
+			VramUsers& reg = VramUsers::Instance();
+			reg.ResetForTesting();
+			int ownerA = 0, ownerB = 0;
+
+			VramUser uA;
+			uA.id = kUserNvofCamera;
+			uA.tier = Tier::T2;
+			uA.lossless = true;
+			uA.shedOrder = 1;
+			uA.levels = { 40 * kMB, 0 };
+			uA.heldBytes = 15 * kMB;
+			uA.holdLevel = VramUser::kNoHold;
+			reg.Declare(&ownerA, uA, uA.heldBytes);
+
+			VramUser uB;
+			uB.id = kUserNvofCamera;
+			uB.tier = Tier::T1;
+			uB.lossless = false;
+			uB.shedOrder = 4;
+			uB.levels = { 60 * kMB, 20 * kMB, 0 };
+			uB.heldBytes = 25 * kMB;
+			uB.holdLevel = 1;
+			reg.Declare(&ownerB, uB, uB.heldBytes);
+
+			const VramUsers::Snapshot snap = reg.Take();
+			Assert::AreEqual(size_t(1), snap.users.size());
+			const VramUser& m = snap.users[0];
+			Assert::IsTrue(m.tier == Tier::T1, L"co-owner merge must keep stricter min(tier)");
+			Assert::IsFalse(m.lossless, L"co-owner merge is lossless only when all co-owners are lossless");
+			Assert::AreEqual(uint8_t(4), m.shedOrder);
+			Assert::AreEqual(40 * kMB, m.heldBytes, L"co-owner heldBytes must sum");
+			Assert::AreEqual(size_t(1), m.holdLevel, L"co-owner holdLevel must preserve active hold floor");
+			Assert::AreEqual(size_t(3), m.levels.size());
+			Assert::AreEqual(100 * kMB, m.levels[0]);
+			Assert::AreEqual(20 * kMB, m.levels[1]);
+			Assert::AreEqual(uint64_t(0), m.levels[2]);
+
+			reg.ResetForTesting();
+		}
+	};
 }

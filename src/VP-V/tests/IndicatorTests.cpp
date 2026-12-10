@@ -697,4 +697,55 @@ namespace IndicatorTestsNs
 			Assert::AreEqual(0, violations.load());
 		}
 	};
+
+	TEST_CLASS(IndicatorConcurrentRegisterTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentReaderRegistrationsClaimDistinctSlotsWithoutLoss)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentReaderRegistrationsClaimDistinctSlotsWithoutLoss)
+		{
+			const std::array<Policy, kCounterCount> pol{};
+			for (int round = 0; round < 100; ++round)
+			{
+				Indicator ind(NextEra(), 64);
+				constexpr int kThreads = 8;
+				std::atomic<bool> go{ false };
+				std::atomic<int> firedSum{ 0 };
+				std::vector<int> ids(kThreads, -1);
+				std::vector<std::thread> workers;
+				for (int t = 0; t < kThreads; ++t)
+				{
+					workers.emplace_back([&, t]() {
+						while (!go.load(std::memory_order_acquire))
+							std::this_thread::yield();
+						const int weight = 1 << t;
+						ids[size_t(t)] = ind.Register("concurrent", Bit(kContinuity), pol, [&, weight](const Indicator::Change&) {
+							firedSum.fetch_add(weight, std::memory_order_relaxed);
+						});
+					});
+				}
+				go.store(true, std::memory_order_release);
+				for (std::thread& th : workers)
+					th.join();
+
+				Assert::AreEqual(kThreads, ind.ReaderCount());
+				int mask = 0;
+				for (int id : ids)
+				{
+					Assert::IsTrue(id >= 0 && id < kThreads, L"every concurrent Register must receive a valid slot");
+					mask |= (1 << id);
+				}
+				Assert::AreEqual((1 << kThreads) - 1, mask, L"every concurrent Register must claim a unique slot index");
+
+				ind.SealAndObserve(1);
+				Assert::AreEqual((1 << kThreads) - 1, firedSum.load(), L"initial SealAndObserve must fire every registered callback");
+				firedSum.store(0, std::memory_order_relaxed);
+				ind.Advance(kContinuity, Cause::MissedFrames, 2);
+				ind.SealAndObserve(2);
+				Assert::AreEqual((1 << kThreads) - 1, firedSum.load(), L"every registered callback must fire with intact state");
+			}
+		}
+	};
 }

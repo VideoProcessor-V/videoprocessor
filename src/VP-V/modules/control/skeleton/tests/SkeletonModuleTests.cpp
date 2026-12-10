@@ -7132,4 +7132,49 @@ namespace SkeletonModuleTestsNs
 			rig.After(3);
 		}
 	};
+
+	TEST_CLASS(SkeletonModuleOriginalPresentAndRaisedProductsTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PureOriginalHostAfterPresentCreatesNoRecordAndLeavesPresenterUntouched)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PureOriginalHostAfterPresentCreatesNoRecordAndLeavesPresenterUntouched)
+		{
+			Vpv::Skeleton::SkeletonModule sk;
+			int pureOrigHost = 0;
+			struct CleanPathway
+			{
+				const void* h;
+				~CleanPathway() { Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(h, false); }
+			} guard{ &pureOrigHost };
+			Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&pureOrigHost, true);
+
+			RenderAhead::Presenter presenter;
+			presenter.spareSlotMs.store(3.75, std::memory_order_release);
+
+			RE::FrameContext fc;
+			fc.host = &pureOrigHost;
+			fc.seq = 1;
+			fc.phase = RE::FramePhase::AfterPresent;
+			RE::PresentContext pc;
+			pc.kind = RE::AfterPresentKind::NoExtras;
+			pc.presenter = &presenter;
+
+			sk.OnAfterPresent(fc, pc);
+			Assert::AreEqual(3.75, presenter.spareSlotMs.load(std::memory_order_acquire),
+				L"pure Original host must not mutate Presenter::spareSlotMs in OnAfterPresent");
+			Assert::IsNull(sk.LaneOf(&pureOrigHost));
+
+			// Negative control: on VP-V pathway with no active lane, stale spareSlotMs is cleared to 0.0.
+			Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&pureOrigHost, false);
+			sk.OnAfterPresent(fc, pc);
+			Assert::AreEqual(0.0, presenter.spareSlotMs.load(std::memory_order_acquire),
+				L"negative control: VP-V inactive lane clears stale spareSlotMs");
+			RE::LifecycleFacts rel;
+			rel.host = &pureOrigHost;
+			rel.kind = RE::Lifecycle::GpuReleased;
+			sk.OnLifecycle(rel);
+		}
+	};
 }

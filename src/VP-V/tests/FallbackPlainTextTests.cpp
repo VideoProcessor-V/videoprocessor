@@ -18,6 +18,7 @@
 #include <set>
 #include <string>
 #include <vector>
+#include <VP-V/core/FallbackStatus.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -278,6 +279,70 @@ namespace FallbackPlainTextTest
 			Assert::AreEqual(std::string("A processing step was switched off: __unknown_sentinel_id__"),
 				FallbackNoticeText("__unknown_sentinel_id__", "x"));
 			Assert::AreEqual(std::string("A processing step was switched off: nope"), FallbackNoticeText("nope", "x"));
+		}
+	};
+
+	TEST_CLASS(FallbackPlainTextCameraSkeletonAndMergeTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(CameraSkeletonAndHubIdsResolveToPlainSentencesWithReasons)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CameraSkeletonAndHubIdsResolveToPlainSentencesWithReasons)
+		{
+			const char* mappedIds[] = {
+				"camera_fault", "camera_engine", "camera_fit", "camera_graph", "camera_gpu",
+				"camera_guidance", "camera_scene", "camera_lag_bridge", "camera_settings",
+				"camera_model", "camera_model_overlay", "camera_dump",
+				"camera.no_model.late", "camera.no_model.ambiguous", "camera.no_model.timing",
+				"camera.no_model.readback", "camera.no_model.slip", "camera.no_model.depth0",
+				"camera.no_model.queue", "camera.no_model.future_subreason",
+				"camera.photometric.not_running", "camera.photometric.gpu_failed", "camera.photometric.gpu_late",
+				"camera.guidance.escalations_high", "camera.guidance.refused",
+				"camera.guidance.narrow_idle", "camera.guidance.unguided",
+				"camera.ahead.no_target", "camera.smoothed.causal",
+				"skeleton_fault", "skeleton acquire grain_split", "hub"
+			};
+			const std::string unknownPrefix = "A processing step was switched off";
+			for (const char* rawId : mappedIds)
+			{
+				const std::string id(rawId);
+				const std::string sentence = FallbackPlainText::Sentence(id);
+				Assert::IsFalse(sentence.empty(), L"runtime fallback id must map to a plain sentence");
+				const std::string notice = FallbackNoticeText(id, "specific cause");
+				Assert::IsTrue(notice.compare(0, unknownPrefix.size(), unknownPrefix) != 0);
+				Assert::IsTrue(notice.find("(specific cause)") != std::string::npos, L"mapped notice must preserve technical reason");
+				if (id.find('_') != std::string::npos || id.find('.') != std::string::npos)
+					Assert::IsTrue(sentence.find(id) == std::string::npos, L"technical id must not leak verbatim into sentence");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MergeStatusLinesCombinesDuplicateAndPreEngagedReasons)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MergeStatusLinesCombinesDuplicateAndPreEngagedReasons)
+		{
+			std::vector<FallbackStatus::Entry> entries = {
+				{ "skeleton_lane", "waiting for resync seal" }
+			};
+			const std::vector<std::string> extra = {
+				"skeleton_lane: queue depth below floor",
+				"skeleton_lane (no source frames yet)",
+				"skeleton_lane: queue depth below floor",   // duplicate reason deduplicated
+				"skeleton_fault: 1 callback exception contained"
+			};
+			FallbackStatus::MergeStatusLines(entries, extra);
+			Assert::AreEqual(size_t(2), entries.size(), L"shared skeleton_lane entries must merge under one id");
+			const std::string heading = FallbackStatus::Format(entries);
+			const std::vector<std::string> ids = FallbackStatus::Ids(heading);
+			Assert::AreEqual(size_t(2), ids.size());
+			Assert::AreEqual(std::string("skeleton_lane"), ids[0]);
+			Assert::AreEqual(std::string("skeleton_fault"), ids[1]);
+
+			const std::string mergedReason = FallbackPlainText::ExtractReasonFromHeading("skeleton_lane", heading);
+			Assert::IsTrue(mergedReason.find("waiting for resync seal") != std::string::npos);
+			Assert::IsTrue(mergedReason.find("queue depth below floor") != std::string::npos);
+			Assert::IsTrue(mergedReason.find("no source frames yet") != std::string::npos);
 		}
 	};
 }

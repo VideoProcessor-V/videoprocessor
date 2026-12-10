@@ -4560,4 +4560,128 @@ namespace AnalysisLaneTestsNs
 			Assert::AreEqual(size_t(0), cap.With("actions not logged").size(), L"negative control: no overflow line");
 		}
 	};
+
+	TEST_CLASS(AnalysisLaneGovernorPersistAndLeadPinTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(KeptGraphConfigurePersistsGovernorHeadroomAndPinsLeadCpuInput)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(KeptGraphConfigurePersistsGovernorHeadroomAndPinsLeadCpuInput)
+		{
+			// Part 1: Kept-graph AnalysisLane::Configure under sustained external VRAM pressure (>95% usage)
+			// must persist probe headroom_ into governor_ so budgetBytes steps down across consecutive replans.
+			VpIndicator::Indicator ind(VpIndicator::NextEra(), 64);
+			AnalysisLane lane(&ind, []() { return uint64_t(0); });
+
+			std::vector<ProductDecl> decls(3);
+			decls[0].id = 0;
+			decls[0].token = "cpu_base";
+			decls[0].name = "cpu_base";
+			decls[0].backend = Backend::Cpu;
+			decls[0].residency = Residency::SystemRam;
+			decls[0].sourceFrame = true;
+			decls[0].size.fixedBytes = 16;
+
+			decls[1].id = 1;
+			decls[1].token = "cpu_lead_reader";
+			decls[1].name = "cpu_lead_reader";
+			decls[1].backend = Backend::Cpu;
+			decls[1].residency = Residency::SystemRam;
+			detail::AddLead(decls[1], ProductId(0), 1);
+			decls[1].shortQueueSubstitute = ProductId(2);
+			decls[1].size.fixedBytes = 16;
+
+			decls[2].id = 2;
+			decls[2].token = "cpu_lead_reader_causal";
+			decls[2].name = "cpu_lead_reader_causal";
+			decls[2].backend = Backend::Cpu;
+			decls[2].residency = Residency::SystemRam;
+			detail::AddInput(decls[2], ProductId(0), 0);
+			decls[2].size.fixedBytes = 16;
+
+			const Registry reg(decls);
+
+			lane.RegisterCpuLiveCompute(ProductId(0),
+				[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>&, uint8_t* dst, size_t n) {
+					if (n < 1) return false;
+					dst[0] = 0x42;
+					return true;
+				});
+			lane.RegisterCpuLiveCompute(ProductId(1),
+				[](const Node&, const SourceFrameView*, const std::array<const uint8_t*, kMaxInputs>& in, uint8_t* dst, size_t n) {
+					if (!in[0] || n < 1) return false;
+					dst[0] = uint8_t(in[0][0] + 5u);
+					return true;
+				});
+
+			const ConsumerDecl c = Consumer(1, { ProductId(1) });
+
+			LaneSettings ls;
+			ls.mode = LaneSettings::Mode::On;
+			GraphSettings gs;
+			gs.dims = { 640, 360 };
+			gs.queueDepth = 4;
+			gs.laneLead = 2;
+
+			CardProfile card;
+			card.vramBudgetBytes = 1000ull * 1024ull * 1024ull;
+			card.vramUsageBytes = 1020ull * 1024ull * 1024ull;   // > vramBudgetBytes: triggers VramGovernor::Update OnPressure()
+			card.systemRamFreeBytes = 2048ull * 1024ull * 1024ull;
+
+			TierInput ti;
+			VramUser other;
+			other.id = kUserBasicChroma;
+			other.name = "basic chroma";
+			other.tier = Tier::T2;
+			// ownUsageBytes = 500 MB => usage by others = 520 MB => available before headroom = 480 MB.
+			// Under consecutive OnPressure() steps (0.80 * 0.85^k, floor 0.50), headroom steps:
+			//   Call 1: 0.68  (326.4 MB) -> 260 MB fits (level 0)
+			//   Call 2: 0.578 (277.4 MB) -> 260 MB still fits (level 0; kept graph persists governor_ = probe)
+			//   Call 3: 0.50  (240.0 MB) -> 260 MB sheds (level 1) ONLY if Call 2 persisted headroom!
+			other.levels = { 260ull * 1024ull * 1024ull, 0 };
+			ti.otherUsers = { other };
+			ti.ownUsageBytes = 500ull * 1024ull * 1024ull;
+
+			const uint32_t r0 = lane.Configure(ls, reg, { c }, gs, card, ti, 1, false);
+			Assert::IsTrue(r0 != 0u, L"initial Configure builds graph");
+			const auto plan0 = lane.CurrentGovernorPlan();
+			Assert::IsNotNull(plan0.get());
+			const uint64_t b0 = plan0->budgetBytes;
+			Assert::IsTrue(b0 > 0u, L"initial budget must be positive");
+
+			// Second Configure keeps the graph (r1 == 0) and steps headroom down once.
+			const uint32_t r1 = lane.Configure(ls, reg, { c }, gs, card, ti, 2, false);
+			Assert::AreEqual(uint32_t(0), r1);
+
+			// Third Configure also keeps the graph (r2 == 0): if governor_ = probe was persisted, headroom steps down AGAIN
+			// so other (360 MB) sheds and CurrentGovernorPlan publishes the lower budget (b2 < b0).
+			const uint32_t r2 = lane.Configure(ls, reg, { c }, gs, card, ti, 3, false);
+			Assert::AreEqual(uint32_t(0), r2);
+			const uint64_t b2 = lane.CurrentGovernorPlan()->budgetBytes;
+			Assert::IsTrue(b2 < b0, L"persisted governor_ headroom must reduce budget across kept-graph Configure calls under pressure");
+
+			// Part 2: RunAheadNow publishes Product 0 at seq=2 into its ring slot; ComputeCpuOwnerForm for Product 1 at seq=1
+			// pins and reads Product 0(seq=2) via SlotSet::PinRef cleanly and unpins on exit.
+			std::vector<uint16_t> dummyLuma(size_t(gs.dims.width) * gs.dims.height, 0);
+			SourceFrameView sf1{};
+			sf1.seq = 1;
+			sf1.luma = dummyLuma.data();
+			sf1.width = gs.dims.width;
+			sf1.height = gs.dims.height;
+			sf1.strideSamples = gs.dims.width;
+			SourceFrameView sf2 = sf1;
+			sf2.seq = 2;
+			lane.OnSourceFrame(sf1);
+			lane.OnSourceFrame(sf2);
+			ind.SealAndObserve(1);
+			lane.OnRenderStart(1, 0.0);
+			const auto ahead = lane.RunAheadNow(ProductId(0), 2);
+			Assert::IsTrue(ahead.kind == AnalysisLane::AheadRun::Ran);
+
+			std::vector<uint8_t> out(16, 0);
+			Assert::IsTrue(lane.ComputeCpuOwnerForm(ProductId(1), 1, out.data(), out.size()));
+			Assert::AreEqual(uint8_t(0x47), out[0], L"lead=1 CPU live compute must read pinned ring payload 0x42 + 5 = 0x47");
+		}
+	};
 }

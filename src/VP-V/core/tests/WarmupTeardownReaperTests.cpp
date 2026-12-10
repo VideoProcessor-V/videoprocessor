@@ -842,4 +842,47 @@ namespace VideoProcessorTest
 				L"incremented revision must miss warm marker");
 		}
 	};
+
+	TEST_CLASS(WarmupReaperDetachPinAndRetireDecisionTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(OverdueShutdownPinsEnclosingModuleAndEngagesRetireDecision)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OverdueShutdownPinsEnclosingModuleAndEngagesRetireDecision)
+		{
+			using namespace WarmupTeardownTestDetail;
+			ReaperCleanScope clean;
+
+			auto worker = std::make_shared<NlsPipelinePreparation>();
+			auto cancel = std::make_shared<std::atomic<bool>>(false);
+			std::shared_ptr<BlockingJob> job = StartBlockedWorker(*worker, "reaper-overdue-pin", std::chrono::milliseconds(500));
+			ReleaseOnExit guard{ job };
+
+			VpWarmupReaper::Retire(worker, cancel);
+			worker.reset();
+			Assert::IsTrue(cancel->load(std::memory_order_acquire));
+
+			const bool drained = VpWarmupReaper::ShutdownReaper(std::chrono::milliseconds(1));
+			Assert::IsFalse(drained, L"1 ms bound must time out while blocked job is still running");
+
+			const FallbackCatalog::Decision overdueFb = VpWarmupReaper::RetireFallbackDecision();
+			Assert::IsTrue(overdueFb.engaged, L"overdue warm-up reaper must engage shader warm-up teardown fallback");
+			Assert::AreEqual(std::string("shader warm-up teardown"), overdueFb.id);
+			Assert::IsTrue(overdueFb.reason.find("exceeded the bound") != std::string::npos);
+
+			HMODULE mod = nullptr;
+			const BOOL gotMod = GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&VpWarmupReaper::PinEnclosingModuleForDetach),
+				&mod);
+			Assert::IsTrue(gotMod != FALSE && mod != nullptr, L"enclosing module handle must stay valid and pinned");
+
+			job->Unblock();
+			Assert::IsTrue(WaitFor([&]() {
+				const VpWarmupReaper::RetireState st = VpWarmupReaper::RetireStatus();
+				return st.pending == 0 && st.threads == 0;
+			}, kWaitBound), L"detached reaper must finish cleanly once worker unblocks");
+		}
+	};
 }

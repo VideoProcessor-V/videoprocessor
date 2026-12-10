@@ -20,6 +20,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -896,6 +897,74 @@ namespace ComputeOnceTestsNs
 			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &host);
 			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(), L"the only active host's teardown resets");
 			Assert::AreEqual<uint64_t>(0, GpuAttribution::Global().Passes());
+		}
+	};
+
+	TEST_CLASS(ComputeOnceOriginalPathwayAndConcurrencyTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(OriginalPathwayHostIsIgnoredAndConcurrentFramesDoNotRace)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OriginalPathwayHostIsIgnoredAndConcurrentFramesDoNotRace)
+		{
+			using namespace ModuleHosts;
+			EnabledScope on;
+			Vpv::Diagnostics::ComputeOnceModule module;
+			int hostVp = 0;
+			int hostOrig = 0;
+			struct HubPathwayCleanup
+			{
+				const void* a;
+				const void* b;
+				~HubPathwayCleanup()
+				{
+					Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(a, false);
+					Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(b, false);
+				}
+			} cleanup{ &hostVp, &hostOrig };
+
+			Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&hostVp, false);
+			Vpv::Hub::ExtensionHub::Instance().NoteOriginalPathway(&hostOrig, true);
+
+			// Original-pathway host creation must not register or reset active VP-V host rows.
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostVp);
+			RecordActivity();
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size());
+
+			Lifecycle(module, RendererExtension::Lifecycle::GpuCreated, &hostOrig);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(),
+				L"Original-pathway host creation must not touch active VP-V registries");
+			Lifecycle(module, RendererExtension::Lifecycle::GpuReleased, &hostOrig);
+			Assert::AreEqual<size_t>(1, ComputeOnce::Global().Rows().size(),
+				L"Original-pathway host release must not wipe active VP-V registries");
+
+			// Concurrent AfterRender frames across multiple threads must not data-race on started_/last_.
+			std::vector<std::thread> workers;
+			for (int t = 0; t < 4; ++t)
+			{
+				workers.emplace_back([&]() {
+					for (int i = 0; i < 64; ++i)
+					{
+						RendererExtension::FrameContext fc;
+						fc.phase = RendererExtension::FramePhase::AfterRender;
+						fc.host = (i & 1) ? static_cast<const void*>(&hostVp) : static_cast<const void*>(&hostOrig);
+						fc.seq = i + 1;
+						module.OnFrame(fc);
+					}
+				});
+			}
+			for (std::thread& th : workers)
+				th.join();
+
+			// Live switch of hostVp to Original pathway (SettingsApplied code=1) retires hostVp cleanly.
+			RendererExtension::LifecycleFacts sw;
+			sw.kind = RendererExtension::Lifecycle::SettingsApplied;
+			sw.host = &hostVp;
+			sw.code = 1;
+			module.OnLifecycle(sw);
+			Assert::AreEqual<size_t>(0, ComputeOnce::Global().Rows().size(),
+				L"switching the last active VP-V host to Original pathway must retire and reset registries");
 		}
 	};
 }

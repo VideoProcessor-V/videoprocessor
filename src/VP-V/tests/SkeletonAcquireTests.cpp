@@ -2544,4 +2544,30 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(m.CountersOf(kP10GrainSplit).unavailable[size_t(AcquireCause::WrongThread)] == 0, L"no WrongThread");
 		}
 	};
+
+	TEST_CLASS(SkeletonMemoClearAndBumpEpochCauseResetTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(ClearAndBumpEpochDropLatchedFallbackDecisions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ClearAndBumpEpochDropLatchedFallbackDecisions)
+		{
+			SkeletonMemo m;
+			// Unregistered CPU product -> Unavailable (NoOwnerFill), engaging "skeleton acquire ..." in Decisions().
+			const AcquireResult miss1 = m.Acquire(kP10GrainSplit, 1, AcquireForm::Cpu);
+			Assert::IsTrue(miss1.status == AcquireStatus::Unavailable);
+			Assert::IsFalse(m.Decisions().empty(), L"precondition: unavailable Acquire latches a fallback decision");
+
+			m.BumpEpoch(SkeletonMemo::InvalidateCause::Discontinuity);
+			Assert::IsTrue(m.Decisions().empty(), L"BumpEpoch must clear stale lastCause_ fallback decisions");
+
+			const AcquireResult miss2 = m.Acquire(kP10GrainSplit, 2, AcquireForm::Cpu);
+			Assert::IsTrue(miss2.status == AcquireStatus::Unavailable);
+			Assert::IsFalse(m.Decisions().empty(), L"precondition: unavailable Acquire in new epoch latches again");
+
+			m.Clear();
+			Assert::IsTrue(m.Decisions().empty(), L"Clear() must clear stale lastCause_ fallback decisions");
+		}
+	};
 }
