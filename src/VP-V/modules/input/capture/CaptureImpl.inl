@@ -212,12 +212,23 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				const int frameH = static_cast<int>(state->displayMode->FrameHeight());
 				capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
 				capture->earlyHeight = frameH;
-				if (Vpv::FileEncoding::IsTwoPlane420(state->videoFrameEncoding))
-					capture->earlyUploadRows = frameH + (frameH / 2);
-				else if (state->videoFrameEncoding == VideoFrameEncoding::P210)
-					capture->earlyUploadRows = 2 * frameH;
-				else
-					capture->earlyUploadRows = frameH;
+				int totalRows = frameH;
+				if (frameH > 0 && capture->rawRowBytes > 0)
+				{
+					if (Vpv::FileEncoding::IsTwoPlane420(state->videoFrameEncoding))
+					{
+						const int twoPlaneRows = frameH + (frameH + 1) / 2;
+						if (capture->rawBytes >= capture->rawRowBytes * static_cast<size_t>(twoPlaneRows))
+							totalRows = twoPlaneRows;
+					}
+					else if (state->videoFrameEncoding == VideoFrameEncoding::P210)
+					{
+						const int twoPlaneRows = 2 * frameH;
+						if (capture->rawBytes >= capture->rawRowBytes * static_cast<size_t>(twoPlaneRows))
+							totalRows = twoPlaneRows;
+					}
+				}
+				capture->earlyUploadRows = totalRows;
 			}
 			return raw;
 		};
@@ -651,6 +662,7 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 		return false;
 	if (!rgbUnpack)
 		rgbUnpack = std::make_unique<GpuRgbUnpack>(log, d3d11->gpu);
+	rgbUnpack->SetRangeAwareLuma(!pipelineSlots.OriginalPathway());
 	VpvImpl::SyncEarlyUpload(*this, raw->rawBytes);
 	EarlyUpload::Slot* slot = nullptr;
 	const double uploadCpuStart = PassTimerHook::Hook::NowMs();

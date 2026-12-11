@@ -499,8 +499,19 @@ namespace Vpv
 				hold->facts.components[1] = 2;
 				const int subX = SourceUnpack::ChromaSubsampleX(unpackReq.packing);
 				const int subY = unpackReq.chromaSubsampleY;
-				hold->facts.shiftX[1] = subX > 1 ? -0.5f : 0.0f;
-				hold->facts.shiftY[1] = (subY > 1 && entry.bt2020) ? -0.5f : 0.0f;
+				if (entry.chromaLocation > static_cast<int32_t>(PL_CHROMA_UNKNOWN) &&
+					entry.chromaLocation < static_cast<int32_t>(PL_CHROMA_COUNT))
+				{
+					float locX = 0.0f, locY = 0.0f;
+					pl_chroma_location_offset(static_cast<enum pl_chroma_location>(entry.chromaLocation), &locX, &locY);
+					hold->facts.shiftX[1] = subX > 1 ? locX : 0.0f;
+					hold->facts.shiftY[1] = subY > 1 ? locY : 0.0f;
+				}
+				else
+				{
+					hold->facts.shiftX[1] = subX > 1 ? -0.5f : 0.0f;
+					hold->facts.shiftY[1] = (subY > 1 && entry.bt2020) ? -0.5f : 0.0f;
+				}
 			}
 			else
 			{

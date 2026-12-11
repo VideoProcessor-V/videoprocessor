@@ -628,6 +628,21 @@ if (p.x < sz.x && p.y < sz.y) {
         vec4 g = gain_at(p);
         float f = clamp(1.0 - KAPPA * g.w / (e1 + eps), 0.0, 1.0);
         float o = y + (g.x - 1.0) * (1.0 - f) * d1 + (g.y - 1.0) * f * d1 + (g.z - 1.0) * f * d2;
+#ifdef LOCAL_CLAMP
+        if (f > 0.0) {
+            int yc = lid.y + 1 + R1, xc = lid.x + 1 + R1;
+            float y_lo = y, y_hi = y;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    float yn = s_y[(yc + dy) * AA + (xc + dx)];
+                    y_lo = min(y_lo, yn);
+                    y_hi = max(y_hi, yn);
+                }
+            // Gaussian median absolute / interquartile grain allowance sqrt(2 * ln(2) * N)
+            float slack = sqrt(1.38629436 * max(g.w, 0.0));
+            o = clamp(o, y_lo - slack, y_hi + slack);
+        }
+#endif
         if ((floatBitsToUint(o) & 0x7f800000u) == 0x7f800000u) o = y;
         imageStore(dst, p, vec4(o, c.yzw));
     }
@@ -1003,7 +1018,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			std::string fusedHUnsharedHeader[2];
 			std::string tiledVHeader[2];
 			std::string lowVUnsharedHeader[2];
-			std::string applyHeader[2];
+			std::string applyHeader[4];
 			std::string refHeader[2];
 			std::string ingestHeader[32];
 
@@ -1037,8 +1052,10 @@ if (p.x < sz.x && p.y < sz.y) {
 					fusedHUnsharedHeader[c] = std::string(pic) + rlDef + FINITE_GLSL + w23;
 					tiledVHeader[c] = std::string(pic) + rlDef + w23 + TILED_LOWV_HEADER;
 					lowVUnsharedHeader[c] = std::string(pic) + w23;
-					applyHeader[c] = (isForeign ? std::string("#define XGEO 1\n") : std::string()) +
+					const std::string baseApply = (isForeign ? std::string("#define XGEO 1\n") : std::string()) +
 						tileDef + kappaDef + pic + FINITE_GLSL + w1 + LOW_AT_GLSL + APPLY_HEADER;
+					applyHeader[c] = baseApply;
+					applyHeader[c + 2] = std::string("#define LOCAL_CLAMP 1\n") + baseApply;
 				}
 				for (int m = 0; m < 32; ++m)
 					ingestHeader[m].clear();
@@ -1718,7 +1735,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			v[nv++] = { pl_var_float("eps"), &eps, true };
 			if (hasCrop)
 				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
-			if (!Pass(dispatch, "VideoProcessor texture restore", m.applyCache.applyHeader[hasCrop ? 1 : 0],
+			const int applyIdx = (hasCrop ? 1 : 0) + (params.localExtremaClamp ? 2 : 0);
+			if (!Pass(dispatch, "VideoProcessor texture restore", m.applyCache.applyHeader[applyIdx],
 				APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 				return fail("the apply pass failed");
 		}

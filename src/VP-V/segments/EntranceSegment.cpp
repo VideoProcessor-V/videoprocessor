@@ -197,6 +197,7 @@ namespace EntranceSegment
 				.Add(static_cast<double>(cfg.safeAntiring))
 				.Add(static_cast<double>(cfg.wBase))
 				.Add(cfg.preferFloat32 ? 1 : 0)
+				.Add(cfg.cflDownstream ? 1 : 0)
 				.Add(static_cast<double>(termDefaults.edgeLo))
 				.Add(static_cast<double>(termDefaults.edgeHi))
 				.Add(static_cast<double>(termDefaults.grainLo))
@@ -213,11 +214,12 @@ namespace EntranceSegment
 	void Segment::PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 		double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
 		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop,
-		const AdaptiveDownscale::Settings* adaptive, float frameSeconds, double wBase)
+		const AdaptiveDownscale::Settings* adaptive, float frameSeconds, double wBase, bool cflDownstream)
 	{
 		if (!route4k)
 			route4k.reset(new Route4kState());
 		Route4k::Config cfg;
+		cfg.cflDownstream = cflDownstream;
 		cfg.mode = Route4k::ParseMode(mode);
 		(void)Route4k::ParseKernel(sharp, cfg.sharpFilter);
 		(void)Route4k::ParseKernel(safe, cfg.safeFilter);
@@ -1309,9 +1311,11 @@ namespace EntranceSegment
 		detailPulseParams.field = bField.field;
 		detailPulseParams.sequence = bSequence;
 		detailPulseParams.memo = bMemo;
+		detailPulseParams.vectorVeto = savedPulse.vectorVeto && bMemo != nullptr;
 		textureRestoreParams.field = bField.field;
 		textureRestoreParams.sequence = bSequence;
 		textureRestoreParams.memo = bMemo;
+		textureRestoreParams.vectorVeto = savedRestore.vectorVeto && bMemo != nullptr;
 		StageRun run;
 		run.path = Path::Main;
 		run.factorX = fx;

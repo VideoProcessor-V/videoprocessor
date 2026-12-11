@@ -320,7 +320,9 @@ namespace Vpv
 			c.temporal.startupHoldBlack = h.startupHoldBlack;
 			c.temporal.deinterlacing = h.deinterlacing;
 			c.temporal.frameMixing = h.frameMixing;
-			c.temporal.ledMeasurePerRefresh = std::find(h.frameHooks.begin(), h.frameHooks.end(), h.ledMeasurementHook) != h.frameHooks.end();
+			const bool hasLedMeasure = h.ledMeasurementHook != nullptr &&
+				std::find(h.frameHooks.begin(), h.frameHooks.end(), h.ledMeasurementHook) != h.frameHooks.end();
+			c.temporal.ledMeasurePerRefresh = hasLedMeasure && !h.ledPerSourceFrame;
 			c.cache = h.cache;
 			c.gpu = h.gpu;
 			c.encodingRepair = h.encodingRepair;
@@ -330,28 +332,36 @@ namespace Vpv
 			c.extension = { h.rebaseFactor, h.rebaseFactorX, h.rebaseKernel, h.displayLutSignature, 0,
 				RepeatRenderReuse::Signature().Add(h.fallbacksHeading).Value(), VpRepeatReuse::RegistryFingerprint(h.pipelineSlots) };
 			using K = VpRepeatReuse::HookKind;
+			const uint64_t adaptiveGen = h.adaptiveDownscale.StateGeneration();
 			const VpRepeatReuse::KnownHook known[] = {
 				{ h.ledMeasurementHook, K::PictureNeutral, 0, "LED measurement" },
 				{ h.cache ? h.cache->Hook() : nullptr, K::PictureNeutral, 0, "rendered-picture cache" },
 				{ h.calibrationStageHook, K::Generation, h.displayLutSignature, "calibration LUT stage" },
 				{ h.encodingRepair, K::Static, 0, "output encoding repair" },
+				{ h.occlusionMaskHook, K::Static, 0, "occlusion mask" },
 				// Extended Range: a function of the source frame, the colours, the LUT and the settings
 				// (all in the key) - static per source frame (audit H1).
 				{ h.extendedRangeHooks.Carry(), K::Static, 0, "Extended Range carry" },
 				{ h.extendedRangeHooks.LateRestore(), K::Static, 0, "Extended Range late restore" },
 				{ h.extendedRangeHooks.Restore(false), K::Static, 0, "Extended Range restore" },
 				{ h.extendedRangeHooks.Restore(true), K::Static, 0, "Extended Range restore" },
-				// AdaptiveDownscale smooths its grain map over time: opaque until it exposes a state generation.
-				{ h.adaptiveDownscale.Measure(), K::Opaque, 0, "AdaptiveDownscale" },
-				{ h.adaptiveDownscale.Blend(), K::Opaque, 0, "AdaptiveDownscale" },
+				// M4-05: AdaptiveDownscale exposes its per-source-frame StateGeneration() for cadence-repeat reuse.
+				{ h.adaptiveDownscale.Measure(), K::Generation, adaptiveGen, "AdaptiveDownscale" },
+				{ h.adaptiveDownscale.Blend(), K::Generation, adaptiveGen, "AdaptiveDownscale" },
 			};
 			for (const auto& k : known)
-				if (c.knownCount < static_cast<int>(c.known.size()))
+				if (k.hook != nullptr && c.knownCount < static_cast<int>(c.known.size()))
 					c.known[c.knownCount++] = k;
+			const int extraLimit = (std::min)(h.extraKnownCount, static_cast<int>(h.extraKnown.size()));
+			for (int i = 0; i < extraLimit; ++i)
+				if (h.extraKnown[static_cast<size_t>(i)].hook != nullptr && c.knownCount < static_cast<int>(c.known.size()))
+					c.known[c.knownCount++] = h.extraKnown[static_cast<size_t>(i)];
 			// Left out of the reuse draw: picture-neutral only. The occlusion mask hook stays (audit M3): on a
 			// repeat it carries the sigma-delta's grain-tolerance map.
-			c.exclude[c.excludeCount++] = h.ledMeasurementHook;
-			c.exclude[c.excludeCount++] = h.cache ? h.cache->Hook() : nullptr;
+			if (h.ledMeasurementHook != nullptr && c.excludeCount < static_cast<int>(c.exclude.size()))
+				c.exclude[c.excludeCount++] = h.ledMeasurementHook;
+			if (h.cache != nullptr && h.cache->Hook() != nullptr && c.excludeCount < static_cast<int>(c.exclude.size()))
+				c.exclude[c.excludeCount++] = h.cache->Hook();
 			return c;
 		}
 

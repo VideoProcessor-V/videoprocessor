@@ -149,6 +149,10 @@ namespace Vpv
 			std::string fallbacksHeading;
 			const PipelineSlots::Registry& pipelineSlots;
 			const OutputEncodingRepair::DisableLatch* repairLatch = nullptr;   // SCO-O-1
+			const pl_hook* occlusionMaskHook = nullptr;                        // M4-05: OUTPUT-stage grain/occlusion carrier
+			std::array<VpRepeatReuse::KnownHook, 12> extraKnown{};             // M4-05: registered VP-V native C hooks
+			int extraKnownCount = 0;
+			bool ledPerSourceFrame = true;                                     // M4-05: LedDriveModule deduplicates per sourceSequence != 0
 		};
 
 		VpRepeatReuse::VpContext BuildRepeatReuseContext(const RepeatReuseHost& h,

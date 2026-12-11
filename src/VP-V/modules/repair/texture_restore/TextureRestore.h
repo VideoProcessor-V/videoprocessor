@@ -132,6 +132,8 @@ namespace TextureRestore
 		bool upstreamProcessed = false;
 		// true when detail pulse ran this frame: texture restore yields (same fine bands; stacking would double-correct).
 		bool pulseRan = false;
+		// M3-03: clamp restored luma to local 3x3 [min - slack, max + slack] (slack = sqrt(2 ln 2 * N)) to prevent DoG edge halos.
+		bool localExtremaClamp = false;
 	};
 
 	// Status line shown while texture restore yields to detail pulse (an honest non-fallback state).

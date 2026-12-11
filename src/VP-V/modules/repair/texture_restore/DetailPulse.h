@@ -229,6 +229,7 @@ namespace DetailPulse
 		bool vectorVeto = false;  // W23-IR-H2: default OFF per SceneRestart.h:7 and 115:1435
 		VpDetailRestore::VectorTrustReaderFn vectorTrustReader = nullptr;  // null = query memo P7/P2
 		VpSkeleton::SkeletonMemo* memo = nullptr;   // optional: acquire shared kBandMemo GPU wide low band
+		bool localExtremaClamp = false;             // M3-03: clamp restored luma to local 3x3 extrema to prevent DoG halos
 	};
 
 	// The active picture in plane px, inclusive (x0, y0, x1, y1): the pixels wholly inside the

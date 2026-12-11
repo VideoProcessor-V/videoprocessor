@@ -1251,7 +1251,8 @@ struct VpvHostAccess::ImplState
 		uint64_t generation,
 		bool rendererUsesNative = false,
 		bool converted422 = false,
-		const char** failureReason = nullptr);
+		const char** failureReason = nullptr,
+		AnalysisLumaRange sourceRangeOverride = AnalysisLumaRange::Unknown);
 	bool TakeNextPlanes(
 		const std::shared_ptr<const ConvertedPayload>& payload,
 		uint64_t sourceSequence,

@@ -552,6 +552,45 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         }));
     h.frameHooks.clear();
     h.frameSlotHooks.clear();
+    const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
+        Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
+    const VpvDolbyVisionMetadata* dvMetaPtr = convertedPayload ? &dvMeta : nullptr;
+    // M2-03 / M2-02: evaluate current-frame calibration_lut_stage=auto step demand BEFORE SDR tone shape,
+    // DvDisplayMapping, and Appearance inspect target.lut, eliminating the 1-frame startup / SDR->DV flash.
+    if (!h.pipelineSlots.OriginalPathway() && h.displayLutParsed && h.displayLut != nullptr)
+    {
+        const bool dvPictureNow = renderImage.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION &&
+            dvMetaPtr != nullptr && dvMetaPtr->valid && h.vpvSettings.dvDisplayMapping != "original";
+        const bool dvWantsLutAfterNow = dvPictureNow &&
+            ((h.vpvSettings.dvTrims && h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims)) ||
+             (h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve) &&
+              DvDolbyStyle::ParseMode(h.vpvSettings.dvToneMapping) == DvDolbyStyle::Mode::DolbyStyle));
+        const bool appWantsNow = h.vpvSettings.appearance && h.vpvSettings.appearanceStrength > 0.0 &&
+            h.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance);
+        const bool ddMeasuresNow = CalibrationLutHost::DynamicDriveMeasures(
+            h.dynamicDrive.Module() != nullptr, h.pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure), false);
+        h.calibrationHost.SetAutoNeed(
+            h.vpvSettings.calibrationLutStageConfigured == "auto",
+            CalibrationLutHost::AutoStepWants(appWantsNow, dvWantsLutAfterNow, ddMeasuresNow),
+            ddMeasuresNow);
+        const enum pl_lut_type curLutType = target.lut ? target.lut_type : PL_LUT_NORMALIZED;
+        const CalibrationLutHost::StageFacts lutFacts = CalibrationLutHost::FrameStageFacts(
+            h.vpvSettings.calibrationLutStageConfigured, h.vpvSettings.calibrationLutStage,
+            false, h.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+        const CalibrationLutHost::TakeResult lutTake = h.calibrationHost.TakeLut(
+            h.displayLut, lutFacts, h.displayLutPath, h.displayLutStatus, curLutType);
+        h.SyncFallback(h.calibrationHost.DomainFallbackDecision());
+        if (lutTake.vpStage && target.lut == h.displayLut)
+        {
+            target.lut = nullptr;
+            target.lut_type = PL_LUT_UNKNOWN;
+        }
+        else if (!lutTake.vpStage && target.lut == nullptr)
+        {
+            target.lut = h.displayLut;
+            target.lut_type = curLutType;
+        }
+    }
     // S2 (output colour + drive): the blocks below decide; outputColour.Collect adds the hooks.
     OutputSegments::ColourFrame colourFrame;
     int sdrToneShapeState = 0;
@@ -657,9 +696,6 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             &h.bill.colorMapParams);
         Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&h);
     }
-    const VpvDolbyVisionMetadata dvMeta = convertedPayload ?
-        Vpv::Capture::DvMetadataOf(*convertedPayload) : VpvDolbyVisionMetadata{};
-    const VpvDolbyVisionMetadata* dvMetaPtr = convertedPayload ? &dvMeta : nullptr;
     const DvFidelity::FrameExtension* dvFidelity =
         (dvSwitches.Any() && convertedPayload)
             ? DvFidelity::ExtensionFromPayloadSlot(convertedPayload->extension)
@@ -950,8 +986,14 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     // target is not an 8/10-bit code domain: the sigma-delta is left out
     // of that frame (audit delta5-beta.md).
     // Audit 2026-10-16 (bit depth): rgba32f output FBO support cached per (host, gpu, gpuEpoch) in CoreSegmentCaches.
+    SigmaDeltaDomain::Domain ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
     bool outputFloat32 = false;
 #if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+    if (!h.pipelineSlots.OriginalPathway() && ditherDomain.supported && ditherDomain.color >= 10 &&
+        PicturePrecision::FboFloat32(h.vpvSettings.fboFloat32))
+    {
+        h.renderParams.output_fbo_float32 = true;
+    }
     auto supportsFloat32 = [](const void* g) {
         const pl_fmt f = pl_find_fmt(static_cast<pl_gpu>(g), PL_FMT_FLOAT, 4, 32, 0,
             static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_SAMPLEABLE));
@@ -960,11 +1002,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     outputFloat32 = h.renderParams.output_fbo_float32 && h.d3d11 &&
         Vpv::Segments::CoreSegmentCaches::Instance().GpuSupportsFloat32Fbo(&h, h.d3d11->gpu, supportsFloat32);
 #endif
-    SigmaDeltaDomain::Domain ditherDomain;
     OutputSegments::DitherPrep ditherPrep;
     bool ditherAny = false;
     {
-        ditherDomain = SigmaDeltaDomain::FromTarget(target.repr);
         h.outputFinish.BeginFrame();   // S3 (output finish), step 1: the dither's code domain
         ditherPrep = h.outputFinish.PrepareDither(h.frameHooks, ditherDomain, outputFloat32, h.pipelineSlots);
         ditherAny = ditherPrep.found && !ditherPrep.slotOff;

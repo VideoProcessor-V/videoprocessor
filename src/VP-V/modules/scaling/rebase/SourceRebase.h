@@ -116,7 +116,9 @@ namespace SourceRebase
 		void InvalidateSlotStamp(int slot);
 		void InvalidateSlotStamps();
 		bool InversePlane(pl_gpu gpu, pl_dispatch dispatch, pl_tex in, int w, int h, bool acrossInverse, bool downInverse,
-			pl_tex out, int slot, std::string& note);
+			pl_tex out, int slot, std::string& note,
+			const int* inCropLo = nullptr, const int* inCropHi = nullptr,
+			const int* outCropLo = nullptr, const int* outCropHi = nullptr);
 		std::string error;
 		std::string formatNote;
 		unsigned long long failures = 0;

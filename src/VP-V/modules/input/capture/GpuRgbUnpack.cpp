@@ -61,9 +61,12 @@ if (g.x < pairs / 4 && g.y < frame_height) {
     #ifndef LUMA_ONLY
             imageStore(dst_rgb, at, vec4(ru_u16(p.x << 4), ru_u16(p.y << 4), ru_u16(p.z << 4), 1.0));
 #endif
-            // The matcher's luma: the CPU formatter's 12-to-10 scale and Q16
-            // full-range Y (10-bit code << 6).
-            if (luma_wide != 0) {
+            // The matcher's luma: full-range Q16 by default, or Q20 limited when source_range=limited is active.
+            if (luma_full == 0) {
+                ivec3 o = ivec3(p >> 2) - 64;
+                int y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+                imageStore(dst_luma, at, vec4(ru_u16(uint(y10) << 6), 0.0, 0.0, 1.0));
+            } else if (luma_wide != 0) {
                 // S-2a (default off): the 12-bit luma carried as Q6 fractions on the 10-bit axis (AnalysisAxis10.h,
                 // au_axis_q6_scale); the default branch below stays the CPU formatter's law, bit for bit.
                 int y12 = clamp((cy.x * int(p.x) + cy.y * int(p.y) + cy.z * int(p.z) + 32768) >> 16, 0, 4095);
@@ -89,8 +92,13 @@ if (g.x < frame_width && g.y < frame_height) {
 #ifndef LUMA_ONLY
     imageStore(dst_rgb, g, vec4(ru_u16(uint(v.x) << 6), ru_u16(uint(v.y) << 6), ru_u16(uint(v.z) << 6), 1.0));
 #endif
-    ivec3 o = v - 64;
-    int y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+    int y10;
+    if (luma_full != 0) {
+        y10 = ru_clamp10((cy.x * v.x + cy.y * v.y + cy.z * v.z + 32768) >> 16);
+    } else {
+        ivec3 o = v - 64;
+        y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+    }
     imageStore(dst_luma, g, vec4(ru_u16(uint(y10) << 6), 0.0, 0.0, 1.0));
 }
 )GLSL";
@@ -106,8 +114,14 @@ if (g.x < frame_width && g.y < frame_height) {
 #ifndef LUMA_ONLY
     imageStore(dst_rgb, g, vec4(ru_u16(v.x << 8), ru_u16(v.y << 8), ru_u16(v.z << 8), 1.0));
 #endif
-    ivec3 t = ivec3((v * 1023u + 127u) / 255u);
-    int y10 = ru_clamp10((cy.x * t.x + cy.y * t.y + cy.z * t.z + 32768) >> 16);
+    int y10;
+    if (luma_full != 0) {
+        ivec3 t = ivec3((v * 1023u + 127u) / 255u);
+        y10 = ru_clamp10((cy.x * t.x + cy.y * t.y + cy.z * t.z + 32768) >> 16);
+    } else {
+        ivec3 o = ivec3(v << 2) - 64;
+        y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+    }
     imageStore(dst_luma, g, vec4(ru_u16(uint(y10) << 6), 0.0, 0.0, 1.0));
 }
 )GLSL";
@@ -129,9 +143,14 @@ if (g.x < frame_width && g.y < frame_height) {
 #ifndef LUMA_ONLY
     imageStore(dst_rgb, g, vec4(ru_u16(q.x), ru_u16(q.y), ru_u16(q.z), 1.0));
 #endif
-    // The matcher's luma: the CPU formatter's Q20 limited matrix.
-    ivec3 o = v - 64;
-    int y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+    // The matcher's luma: Q16 full-range when luma_full != 0, else the CPU formatter's Q20 limited matrix.
+    int y10;
+    if (luma_full != 0) {
+        y10 = ru_clamp10((cy.x * v.x + cy.y * v.y + cy.z * v.z + 32768) >> 16);
+    } else {
+        ivec3 o = v - 64;
+        y10 = ru_clamp10(64 + ru_round_q20(cy.x * o.x + cy.y * o.y + cy.z * o.z));
+    }
     imageStore(dst_luma, g, vec4(ru_u16(uint(y10) << 6), 0.0, 0.0, 1.0));
 }
 )GLSL";
@@ -208,17 +227,18 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 		error = "cannot create the output planes";
 		return false;
 	}
-	// The CPU formatter's luma coefficients (CDeckLinkRGBToP010VideoFrameFormatter.Common.h):
-	// Q16 full range for R12, Q20 limited (r210's 64-960 span) for R210.
+	// M4-03: when rangeAwareLuma is enabled, honour resolved Repr(encoding, range).full for matcher luma;
+	// otherwise use the encoding's nominal range (r12 || rgb8) for INA2 test parity.
+	const bool lumaIsFull = rangeAwareLuma ? Repr(encoding, range).full : (r12 || rgb8);
 	int cy[3];
-	if (r12 || rgb8)
+	if (lumaIsFull)
 	{
 		const int bt709[3] = { 13933, 46871, 4732 }, rec2020[3] = { 17218, 44444, 3886 };
 		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : bt709[k];
 	}
-	else if (r10)
+	else if (r10 || r12 || rgb8)
 	{
-		// BT709_R10 / BT2020_R10 (64-940 input).
+		// BT709_R10 / BT2020_R10 (64-940 limited 10-bit input; R12 >> 2 and RGB8 << 2 map onto 64-940).
 		const int bt709[3] = { 222927, 749942, 75707 }, rec2020[3] = { 275461, 710935, 62181 };
 		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : bt709[k];
 	}
@@ -235,15 +255,17 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 		VpvGpu::Storage("dst_luma", luma),
 		VpvGpu::Storage("dst_rgb", rgb) };
 	const int lumaWide = wideLuma ? 1 : 0;
+	const int lumaFull = lumaIsFull ? 1 : 0;
 	const int r210Full = encoding == VideoFrameEncoding::R210 && range == GpuRgbUnpack::RangeOverride::Full ? 1 : 0;
-	pl_shader_var variables[7] = {
+	pl_shader_var variables[8] = {
 		{ pl_var_int("pairs"), &pairs, false },
 		{ pl_var_int("frame_width"), &width, false },
 		{ pl_var_int("frame_height"), &height, false },
 		{ pl_var_int("big_endian"), &bigEndian, false },
 		{ pl_var_ivec3("cy"), cy, false },
 		{ pl_var_int("luma_wide"), &lumaWide, false },
-		{ pl_var_int("r210_full"), &r210Full, false } };
+		{ pl_var_int("r210_full"), &r210Full, false },
+		{ pl_var_int("luma_full"), &lumaFull, false } };
 	const char* desc = r12 ? "VideoProcessor capture: R12 to RGB (GPU)" : r10 ? "VideoProcessor capture: R10 to RGB (GPU)" :
 		rgb8 ? "VideoProcessor capture: 8-bit RGB (GPU)" : "VideoProcessor capture: r210 to RGB (GPU)";
 	static const std::string fullHeader = std::string(RGB_UNPACK_HEADER) + Vpv::AnalysisDomain::AxisGlsl();
@@ -252,7 +274,7 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, desc,
 		lumaOnly ? lumaOnlyHeader.c_str() : fullHeader.c_str(),
 		r12 ? R12_BODY : r10 ? R10_BODY : rgb8 ? RGB8_BODY : R210_BODY,
-		descriptors, lumaOnly ? 2 : 3, variables, 7, (columns + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
+		descriptors, lumaOnly ? 2 : 3, variables, 8, (columns + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
 	if (st != VpvGpu::PassStatus::Ok)
 	{
 		error = st == VpvGpu::PassStatus::DispatchFailed ? "RGB unpack dispatch failed" : "RGB unpack shader rejected";

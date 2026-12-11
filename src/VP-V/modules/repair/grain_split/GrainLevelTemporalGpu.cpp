@@ -352,10 +352,17 @@ if (li == 0u)
         ((floatBitsToUint(luma) & 0x7f800000u) != 0x7f800000u);
     if (!skip && finiteStats)
     {
-        float q10 = max(I / glt_es, 1.0 / 64.0);
-        int key = clamp(int(floatBitsToUint(q10) >> 20u) - 968, 0, 159);
+        float eNorm = I / glt_es;
         int bin = clamp(int(floor((luma / glt_cs) * float(GLT_LEVEL_BINS) / 1024.0)), 0, GLT_LEVEL_BINS - 1);
-        atomicAdd(glt_frame_hist[bin * 160 + key], 1u);
+        // M3-01 (GS 155 parity, GrainLevel.h:248-252): exclude zero-energy (< 1/12 code^2) clipped rail patches
+        // in boundary bins so panning across crushed black or clipped white never collapses NLF_t.
+        bool railClipped = (bin == 0 || bin == GLT_LEVEL_BINS - 1) && (eNorm < (1.0 / 12.0));
+        if (!railClipped)
+        {
+            float q10 = max(eNorm, 1.0 / 64.0);
+            int key = clamp(int(floatBitsToUint(q10) >> 20u) - 968, 0, 159);
+            atomicAdd(glt_frame_hist[bin * 160 + key], 1u);
+        }
     }
 }
 )GLSL";

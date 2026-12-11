@@ -24,8 +24,15 @@ vec3 cf_from_at(vec2 q)
 {
     vec2 u = (q - cf_out_rect.xy) / cf_out_rect.zw;
     vec2 s = cf_from_rect.xy + u * cf_from_rect.zw;
-    ivec2 size = textureSize(cf_from, 0);
-    return texelFetch(cf_from, clamp(ivec2(floor(s)), ivec2(0), size - 1), 0).rgb;
+    ivec2 hi = textureSize(cf_from, 0) - ivec2(1);
+    vec2 p = s - vec2(0.5);
+    ivec2 i0 = ivec2(floor(p));
+    vec2 f = p - vec2(i0);
+    vec3 c00 = texelFetch(cf_from, clamp(i0, ivec2(0), hi), 0).rgb;
+    vec3 c10 = texelFetch(cf_from, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).rgb;
+    vec3 c01 = texelFetch(cf_from, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).rgb;
+    vec3 c11 = texelFetch(cf_from, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).rgb;
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 )GLSL";
 

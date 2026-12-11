@@ -75,15 +75,16 @@ bool VpvHostAccess::ImplFn::UploadDejudderPlanes(
 			return false;
 		if (!self.rgbUnpack)
 			self.rgbUnpack = std::make_unique<GpuRgbUnpack>(self.log, self.d3d11->gpu);
+		self.rgbUnpack->SetRangeAwareLuma(!self.pipelineSlots.OriginalPathway());
 		EarlyUpload::Slot* slot = nullptr;
 		const pl_tex early = VpvImpl::EarlyTexture(self, payload, slot);
 		bool unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
-			l.width, l.height, self.dejudderRgbScratch, dst[0], true, early);
+			l.width, l.height, self.dejudderRgbScratch, dst[0], true, early, self.drawRgbRange);
 		if (slot)
 			self.earlyUpload->Used(*slot);
 		if (!unpacked && early)
 			unpacked = self.rgbUnpack->Unpack(cap->rawEncoding, l.bt2020, cap->rawFrame->GetData(), cap->rawRowBytes,
-				l.width, l.height, self.dejudderRgbScratch, dst[0], true);
+				l.width, l.height, self.dejudderRgbScratch, dst[0], true, nullptr, self.drawRgbRange);
 		self.NoteDejudderPairUnpack(!unpacked, unpacked ? std::string() : self.rgbUnpack->Error());
 		if (unpacked)
 			return true;

@@ -55,6 +55,7 @@ namespace Vpv
 			std::shared_ptr<EarlyUploadHandoff> earlyHandoff;
 			int earlyHeight = 0;   // the frame height the early upload reads (AfterPublish)
 			int earlyUploadRows = 0;   // total raw rows uploaded early (H+H/2 for 4:2:0 two-plane, 2*H for P210, H otherwise)
+			int rawChromaLocation = 0; // pl_chroma_location when explicitly known from stream metadata (0 = PL_CHROMA_UNKNOWN)
 			// dv_tunnel_gpu_unpack: the raw frame is a Dolby Vision tunnel picture (the payload's `dolby` holds its
 			// checked DM); the render unpacks it with GpuDolbyVisionTunnelUnpack, RGB8 in the high (true) or low
 			// eight bits of the r210 channels.

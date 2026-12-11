@@ -121,17 +121,23 @@ for (int k = lid.x; k < loadSpan; k += SR_TW) {
 barrier();
 ivec2 p = org + lid;
 if (p.x < size.x && p.y < size.y) {
+    int domLo = p.x < out_crop_lo ? 0 : (p.x > out_crop_hi ? min(last.x, in_crop_hi + 1) : in_crop_lo);
+    int domHi = p.x < out_crop_lo ? max(0, in_crop_lo - 1) : (p.x > out_crop_hi ? last.x : in_crop_hi);
+    int kLo = domLo - x0;
+    int kHi = domHi - x0;
     vec4 acc = vec4(0.0);
-    int base = rowBase + 2 * lid.x;
+    int base = 2 * lid.x;
     for (int t = 0; t < taps; t++) {
-        acc += weights[t] * sr_h[base + t];
+        int k = clamp(base + t, kLo, kHi);
+        vec4 s = (k >= 0 && k < loadSpan) ? sr_h[rowBase + k] : texelFetch(src, ivec2(clamp(x0 + k, 0, last.x), sy), 0);
+        acc += weights[t] * s;
     }
     imageStore(dst, p, acc);
 }
 )GLSL";
 
 		// Shared-memory vertical kernel inverse Tier 1: 8x64 output tile (8x32 = 256 threads, 2 outputs/thread),
-		// 26,368 B shmem (< 32 KB D3D11 CS 5.0 limit); exact t=0..taps-1 order, zero inner-loop branches.
+		// 26,368 B shmem (< 32 KB D3D11 CS 5.0 limit); exact t=0..taps-1 order.
 		const char* const INVERSE_V64_HEADER = R"GLSL(
 #define SR_TC 8
 #define SR_TR64 64
@@ -158,10 +164,16 @@ if (px < size.x) {
         int ly = lid.y + r * SR_VG;
         int py = org.y + ly;
         if (py < size.y) {
+            int domLo = py < out_crop_lo ? 0 : (py > out_crop_hi ? min(last.y, in_crop_hi + 1) : in_crop_lo);
+            int domHi = py < out_crop_lo ? max(0, in_crop_lo - 1) : (py > out_crop_hi ? last.y : in_crop_hi);
+            int kLo = domLo - y0;
+            int kHi = domHi - y0;
             vec4 acc = vec4(0.0);
             int base = 2 * ly;
             for (int t = 0; t < taps; t++) {
-                acc += weights[t] * sr_v[(base + t) * SR_TC + lid.x];
+                int k = clamp(base + t, kLo, kHi);
+                vec4 s = (k >= 0 && k < loadSpan) ? sr_v[k * SR_TC + lid.x] : texelFetch(src, ivec2(sx, clamp(y0 + k, 0, last.y)), 0);
+                acc += weights[t] * s;
             }
             imageStore(dst, ivec2(px, py), acc);
         }
@@ -192,10 +204,16 @@ for (int k = lid.y; k < loadSpan; k += SR_TR32) {
 barrier();
 ivec2 p = org + lid;
 if (p.x < size.x && p.y < size.y) {
+    int domLo = p.y < out_crop_lo ? 0 : (p.y > out_crop_hi ? min(last.y, in_crop_hi + 1) : in_crop_lo);
+    int domHi = p.y < out_crop_lo ? max(0, in_crop_lo - 1) : (p.y > out_crop_hi ? last.y : in_crop_hi);
+    int kLo = domLo - y0;
+    int kHi = domHi - y0;
     vec4 acc = vec4(0.0);
     int base = 2 * lid.y;
     for (int t = 0; t < taps; t++) {
-        acc += weights[t] * sr_v[(base + t) * SR_TC + lid.x];
+        int k = clamp(base + t, kLo, kHi);
+        vec4 s = (k >= 0 && k < loadSpan) ? sr_v[k * SR_TC + lid.x] : texelFetch(src, ivec2(sx, clamp(y0 + k, 0, last.y)), 0);
+        acc += weights[t] * s;
     }
     imageStore(dst, p, acc);
 }
@@ -203,16 +221,20 @@ if (p.x < size.x && p.y < size.y) {
 
 		// Fallback separable pass (0 B shmem) when device max_shmem_size is below the tiled minimum.
 		// One separable pass of the kernel's inverse: each output sample from up to 80
-		// input samples along the axis (2i + first + t), clamped at the edges.
+		// input samples along the axis (2i + first + t), clamped to its active-picture or bar domain.
 		const char* const INVERSE_BODY = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (p.x < size.x && p.y < size.y) {
     ivec2 last = textureSize(src, 0) - ivec2(1);
+    int coord = horizontal != 0 ? p.x : p.y;
+    int axisLast = horizontal != 0 ? last.x : last.y;
+    int domLo = coord < out_crop_lo ? 0 : (coord > out_crop_hi ? min(axisLast, in_crop_hi + 1) : in_crop_lo);
+    int domHi = coord < out_crop_lo ? max(0, in_crop_lo - 1) : (coord > out_crop_hi ? axisLast : in_crop_hi);
     vec4 acc = vec4(0.0);
     for (int t = 0; t < taps; t++) {
-        int j = 2 * (horizontal != 0 ? p.x : p.y) + first + t;
-        ivec2 q = horizontal != 0 ? ivec2(clamp(j, 0, last.x), p.y) : ivec2(p.x, clamp(j, 0, last.y));
+        int j = clamp(2 * coord + first + t, domLo, domHi);
+        ivec2 q = horizontal != 0 ? ivec2(j, p.y) : ivec2(p.x, j);
         acc += weights[t] * texelFetch(src, q, 0);
     }
     imageStore(dst, p, acc);
@@ -262,7 +284,8 @@ if (p.x < size.x && p.y < size.y) {
 	}
 
 	bool Module::InversePlane(pl_gpu gpu, pl_dispatch dispatch, pl_tex in, int w, int h, bool acrossInverse, bool downInverse,
-		pl_tex out, int slot, std::string& note)
+		pl_tex out, int slot, std::string& note,
+		const int* inCropLo, const int* inCropHi, const int* outCropLo, const int* outCropHi)
 	{
 		const auto& list = KernelInverse::Candidates();
 		if (kernel < 0 || kernel >= static_cast<int>(list.size()) || (!acrossInverse && !downInverse))
@@ -288,38 +311,49 @@ if (p.x < size.x && p.y < size.y) {
 				&& gpu->glsl.max_group_threads >= static_cast<uint32_t>(gw * gh);
 		};
 		auto pass = [&](pl_tex src, pl_tex dst, int horizontal, int ow, int oh) {
+			const int axis = horizontal ? 0 : 1;
+			const int srcAxisLen = horizontal ? src->params.w : src->params.h;
+			const int dstAxisLen = horizontal ? ow : oh;
+			const int inLo = inCropLo ? (std::max)(0, (std::min)(srcAxisLen - 1, inCropLo[axis])) : 0;
+			const int inHi = inCropHi ? (std::max)(inLo, (std::min)(srcAxisLen - 1, inCropHi[axis])) : (srcAxisLen - 1);
+			const int outLo = outCropLo ? (std::max)(0, (std::min)(dstAxisLen - 1, outCropLo[axis])) : 0;
+			const int outHi = outCropHi ? (std::max)(outLo, (std::min)(dstAxisLen - 1, outCropHi[axis])) : (dstAxisLen - 1);
 			const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
 			pl_var weightVar = pl_var_float("weights");
 			weightVar.dim_a = kMaxTaps;
-			const pl_shader_var v[4] = {
+			const pl_shader_var v[8] = {
 				{ weightVar, weights, false },
 				{ pl_var_int("taps"), &taps, false },
 				{ pl_var_int("first"), &first, false },
+				{ pl_var_int("in_crop_lo"), &inLo, true },
+				{ pl_var_int("in_crop_hi"), &inHi, true },
+				{ pl_var_int("out_crop_lo"), &outLo, true },
+				{ pl_var_int("out_crop_hi"), &outHi, true },
 				{ pl_var_int("horizontal"), &horizontal, false } };
 			const char* desc = horizontal ? "VideoProcessor re-base: kernel inverse across" : "VideoProcessor re-base: kernel inverse down";
 			if (horizontal && maxShmem >= kHorizShmemBytes && groupFits(kHorizTileW, kHorizTileH))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_H_HEADER, INVERSE_H_BODY,
-					d, 2, v, 3,
+					d, 2, v, 7,
 					(ow + kHorizTileW - 1) / kHorizTileW, (oh + kHorizTileH - 1) / kHorizTileH,
 					kHorizShmemBytes, kHorizTileW, kHorizTileH);
 			}
 			if (!horizontal && maxShmem >= kVertShmem64Bytes && groupFits(kVertCols, kVertGroupH))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_V64_HEADER, INVERSE_V64_BODY,
-					d, 2, v, 3,
+					d, 2, v, 7,
 					(ow + kVertCols - 1) / kVertCols, (oh + kVertRows64 - 1) / kVertRows64,
 					kVertShmem64Bytes, kVertCols, kVertGroupH);
 			}
 			if (!horizontal && maxShmem >= kVertShmem32Bytes && groupFits(kVertCols, kVertRows32))
 			{
 				return VpvGpu::Pass(dispatch, desc, INVERSE_V32_HEADER, INVERSE_V32_BODY,
-					d, 2, v, 3,
+					d, 2, v, 7,
 					(ow + kVertCols - 1) / kVertCols, (oh + kVertRows32 - 1) / kVertRows32,
 					kVertShmem32Bytes, kVertCols, kVertRows32);
 			}
 			return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), INVERSE_BODY,
-				d, 2, v, 4, (ow + 15) / 16, (oh + 15) / 16);
+				d, 2, v, 8, (ow + 15) / 16, (oh + 15) / 16);
 		};
 		if (acrossInverse && downInverse)
 		{
@@ -527,7 +561,28 @@ if (p.x < size.x && p.y < size.y) {
 					++failures;
 					return false;
 				}
-				if (!InversePlane(gpu, dispatch, in, w, h, acrossHalf, downHalf, textures[slot][0], slot, note))
+				int inCropLo[2] = { 0, 0 };
+				int inCropHi[2] = { in->params.w - 1, in->params.h - 1 };
+				int outCropLo[2] = { 0, 0 };
+				int outCropHi[2] = { w - 1, h - 1 };
+				const float cx0 = (std::min)(source.crop.x0, source.crop.x1);
+				const float cx1 = (std::max)(source.crop.x0, source.crop.x1);
+				const float cy0 = (std::min)(source.crop.y0, source.crop.y1);
+				const float cy1 = (std::max)(source.crop.y0, source.crop.y1);
+				if (cx1 > cx0 && cy1 > cy0 &&
+					(cx0 > 0.5f || cy0 > 0.5f || cx1 < static_cast<float>(in->params.w) - 0.5f || cy1 < static_cast<float>(in->params.h) - 0.5f))
+				{
+					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::floor(cx0 + 1e-4f))));
+					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(cy0 + 1e-4f))));
+					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::ceil(cx1 - 1e-4f)) - 1));
+					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::ceil(cy1 - 1e-4f)) - 1));
+					outCropLo[0] = (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(cx0 * factorX + 1e-4f))));
+					outCropLo[1] = (std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(cy0 * factorY + 1e-4f))));
+					outCropHi[0] = (std::max)(outCropLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(cx1 * factorX - 1e-4f)) - 1));
+					outCropHi[1] = (std::max)(outCropLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(cy1 * factorY - 1e-4f)) - 1));
+				}
+				if (!InversePlane(gpu, dispatch, in, w, h, acrossHalf, downHalf, textures[slot][0], slot, note,
+					inCropLo, inCropHi, outCropLo, outCropHi))
 				{
 					++failures;
 					return false;

@@ -53,7 +53,8 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 	uint64_t generation,
 	bool rendererUsesNative,
 	bool converted422,
-	const char** failureReason)
+	const char** failureReason,
+	AnalysisLumaRange sourceRangeOverride)
 {
 	if (!cache || !state.displayMode)
 		return {};
@@ -89,6 +90,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 	input.dolbyVisionTunnel = state.dolbyVisionTunnel;
 	input.tunnelSdrRgbRange = state.tunnelSdrRgbRange;
 	input.vpLimitedDomain = VpFrameAnalysis::Host::LimitedDomain();
+	input.sourceRangeOverride = sourceRangeOverride;
 	if (converted)
 	{
 		input.convertedData = converted->pixels.data();
@@ -672,7 +674,11 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		DisplayLutSignature(),
 		fallbacks.Heading(),
 		pipelineSlots,
-		&outputFinish.RepairLatch()
+		&outputFinish.RepairLatch(),
+		occlusionMaskHook.Get(),
+		{},
+		0,
+		vpv.sourceAnalysis.sourceMonitorSequence != 0
 	};
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }

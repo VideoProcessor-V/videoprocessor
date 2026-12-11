@@ -1077,13 +1077,15 @@ if (p.x < sz.x && p.y < sz.y) {
 				static_cast<float>(cIn->params.w),
 				static_cast<float>(cIn->params.h)
 			};
+			const bool subsampledChroma = (cIn->params.w < srcW || cIn->params.h < srcH);
+			const bool useSafeChroma = plan.oneAxis || (cfg.cflDownstream && subsampledChroma);
 			ScalerPass::Settings cs;
-			cs.filter = plan.oneAxis ? cfg.safeFilter : cfg.sharpFilter;
+			cs.filter = useSafeChroma ? cfg.safeFilter : cfg.sharpFilter;
 			cs.axis = axisFor(cs.filter, cIn->params.w, cIn->params.h, cw, ch);
 			cs.plane = ScalerPass::Plane::Chroma;
 			cs.precision = prec;
 			cs.order = ScalerPass::Order::AcrossFirst;
-			cs.antiring = plan.oneAxis ? cfg.safeAntiring : cfg.sharpAntiring;
+			cs.antiring = useSafeChroma ? cfg.safeAntiring : cfg.sharpAntiring;
 
 			pl_tex cOut = nullptr;
 			if (!chromaPasses[plane].Apply(gpu, dispatch, cSrc, cw, ch, cs, cOut, slot))

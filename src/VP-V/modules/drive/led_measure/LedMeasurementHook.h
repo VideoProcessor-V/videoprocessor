@@ -73,7 +73,7 @@ namespace LedDrive
 		// describe the boosted picture, as the script's screenshots did), and
 		// the frame's source sequence, handed back with its measurement.
 		void SetFrame(const MeasurementRect& rect, const double weights[3], double boost = 1.0,
-			uint64_t sequence = 0);
+			uint64_t sequence = 0, double boostKnee = 0.0, double boostKneeWidth = 0.05);
 		// Hunt 2 (owner 2026-10-17), led_peak_full_coverage: the peak
 		// (RawMeasurement::maximum) as the largest area mean over boxes
 		// tiling the whole measured rectangle, each the script's share of
@@ -155,6 +155,8 @@ namespace LedDrive
 		MeasurementRect rect;
 		float weights[3] = { 0.114f, 0.587f, 0.299f };
 		float boost = 1.0f;
+		float boostKnee = 0.0f;
+		float boostKneeWidth = 0.05f;
 		bool peakFullCoverage = true;
 		float screenSize[2] = { 0.0f, 0.0f };
 		MeasurementRect masks[MAX_MASK_RECTS];

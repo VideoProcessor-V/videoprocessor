@@ -1759,15 +1759,19 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 	// CF1-FIN SHOULD A: a DV picture whose VP display mapping (the trims or the Dolby-style curve) wants to run: both stop
 	// with libplacebo's LUT before them, so calibration_lut_stage auto takes the VP stage for them (from the next frame).
 	m_dmWantsLutAfter = dvTonePicture && ((f.trims && f.trimsStageRuns) || dvToneDolby);
-	const bool hdr10PlusCandidate = !dvTonePicture && f.hdr10PlusEnabled && f.colourStageRuns &&
+	const bool hdr10PlusDynamic = !dvTonePicture && f.hdr10PlusEnabled && f.colourStageRuns &&
 		f.scene != nullptr && f.scene->source == SceneMetadataSource::Hdr10Plus;
+	const bool hdr10PlusDtmEpisode = !dvTonePicture && f.hdr10PlusEnabled && f.colourStageRuns &&
+		f.scene != nullptr && f.scene->source == SceneMetadataSource::Measured &&
+		m_hdr10PlusDtmFallback.Current().active;
+	const bool hdr10PlusCandidate = hdr10PlusDynamic || hdr10PlusDtmEpisode;
 	const bool hdr10PlusToneRunning = hdr10PlusCandidate && f.scene->valid;
 	m_hdr10PlusToneRunning = hdr10PlusToneRunning;
 	const pl_tone_map_function* toneFn = nullptr;
 	if (m_toneDolbyRunning)
 		toneFn = &DvDolbyStyle::Function();
 	else if (hdr10PlusToneRunning)
-		toneFn = &pl_tone_map_st2094_40;
+		toneFn = &Hdr10PlusCurve::Function();
 	// SCO-C-4: Dolby-style could not run: no substitute curve; the configured libplacebo curve stays in force
 	// (toneFn null restores it), and the fallback entry below names it.
 	m_toneSwitch.Apply(colorMapParams, toneFn);
@@ -1844,13 +1848,16 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 				m_hdr10PlusLutChoice = Hdr10PlusCurve::ChooseLutSize(m_lastHdr10PlusCurve);
 			}
 			m_mapSwitch.Apply(colorMapParams, true, m_hdr10PlusLutChoice.size, false, 0.0);
-			const double sceneAvgNits = f.scene->sceneAvg.present
-				? static_cast<double>(f.scene->sceneAvg.nits) : 0.0;
-			m_hdr10PlusDtmFallback.OnDynamicMetadataPresent(m_lastHdr10PlusCurve.sceneMaxNits, sceneAvgNits);
-			if (m_hdr10PlusFallbackEngaged)
+			if (hdr10PlusDynamic)
 			{
-				m_release("HDR10+ DTM fallback");
-				m_hdr10PlusFallbackEngaged = false;
+				const double sceneAvgNits = f.scene->sceneAvg.present
+					? static_cast<double>(f.scene->sceneAvg.nits) : 0.0;
+				m_hdr10PlusDtmFallback.OnDynamicMetadataPresent(m_lastHdr10PlusCurve.sceneMaxNits, sceneAvgNits);
+				if (m_hdr10PlusFallbackEngaged)
+				{
+					m_release("HDR10+ DTM fallback");
+					m_hdr10PlusFallbackEngaged = false;
+				}
 			}
 			if (!m_lastHdr10PlusCurve.metadataValid)
 			{
@@ -1882,7 +1889,10 @@ void DvHostStage::PrepareToneAndTrims(const Frame& f, pl_color_map_params& color
 				m_lastHdr10PlusCurve.identity ? ", identity" : "",
 				m_lastHdr10PlusCurve.metadataValid ? "" : ", OOTF fallback",
 				hdr10PlusLutOverBudget ? ", LUT budget exceeded" : "");
-			PublishHdr10PlusStatus(statusBuf, true);
+			if (hdr10PlusDtmEpisode && !m_hdr10PlusDtmFallback.Current().statusText.empty())
+				PublishHdr10PlusStatus(m_hdr10PlusDtmFallback.Current().statusText, true);
+			else
+				PublishHdr10PlusStatus(statusBuf, true);
 		}
 		else
 		{

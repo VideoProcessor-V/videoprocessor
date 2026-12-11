@@ -244,7 +244,7 @@ namespace SourceIdentity
 					cr = ChainReadingOf(g);
 					cr.timeUs = in.timeUs;
 					chainVoted = cr.axis[0].confident || cr.axis[1].confident;
-					if (g.quantStepCodes > 1.0f && g.bitDepthOrigin != 0u)
+					if (g.bitDepthOrigin != 0u && g.quantStepCodes > 0.0f && g.effectiveBits > 0.0f)
 					{
 						chainQuantStep = g.quantStepCodes;
 						chainEffectiveBits = g.effectiveBits;
@@ -326,7 +326,7 @@ namespace SourceIdentity
 			r.quantStepCodes = (in.quantStepCodes > 0.0f) ? in.quantStepCodes : 1.0f;
 			r.effectiveBits = (in.effectiveBits > 0.0f) ? in.effectiveBits : 10.0f;
 			r.bitDepthOrigin = in.bitDepthOrigin;
-			if (chainQuantStep > r.quantStepCodes && chainBitDepthOrigin != 0u)
+			if (chainBitDepthOrigin != 0u && (r.bitDepthOrigin == 0u || chainQuantStep > r.quantStepCodes))
 			{
 				r.quantStepCodes = chainQuantStep;
 				r.effectiveBits = chainEffectiveBits > 0.0f ? chainEffectiveBits : static_cast<float>(10.0 - std::log2(chainQuantStep));

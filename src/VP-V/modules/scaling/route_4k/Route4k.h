@@ -136,6 +136,8 @@ namespace Route4k
 		float grainTerm = 1.0f;
 		float motionTerm = 1.0f;
 		bool preferFloat32 = true;
+		// M1-05: use non-ringing safeFilter on subsampled chroma planes when CfL prediction runs downstream.
+		bool cflDownstream = false;
 	};
 
 	// Derived ratio summary consulting Scaling::GeometrySet::RatioForms / ConventionalPair

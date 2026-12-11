@@ -542,6 +542,11 @@ void VpvHostAccess::OnConvertedPublished(
 		const VideoState& analysedState = *analysed.state;
 		if (analysedState.displayMode)
 		{
+			const int rawRangeOvr = s->pipelineSlots.OriginalPathway()
+				? 0 : s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+			const AnalysisLumaRange analysisRangeOvr =
+				rawRangeOvr == 2 ? AnalysisLumaRange::Full :
+				rawRangeOvr == 1 ? AnalysisLumaRange::Limited : AnalysisLumaRange::Unknown;
 			const auto prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
 				analysed.frame,
 				analysedState,
@@ -550,7 +555,9 @@ void VpvHostAccess::OnConvertedPublished(
 				AnalysisSourceProfile::QueuedCapture,
 				analysed.activePictureIdentity.sourceFormatGeneration,
 				false,
-				analysedState.dolbyVisionTunnel);
+				analysedState.dolbyVisionTunnel,
+				nullptr,
+				analysisRangeOvr);
 			if (!s->pipelineSlots.OriginalPathway())
 			{
 				const FrameAnalysis::Cadence cadenceRecord =
@@ -1060,6 +1067,10 @@ void VpvHostAccess::OnFrameDequeued(
 			try
 			{
 				const auto tmpCache = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>();
+				const int rawRangeOvr = s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+				const AnalysisLumaRange analysisRangeOvr =
+					rawRangeOvr == 2 ? AnalysisLumaRange::Full :
+					rawRangeOvr == 1 ? AnalysisLumaRange::Limited : AnalysisLumaRange::Unknown;
 				VpvPreparedAnalysisFrame prepared = VpvHostAccess::ImplState::PrepareFrameAnalysis(
 					frame,
 					*state,
@@ -1068,7 +1079,9 @@ void VpvHostAccess::OnFrameDequeued(
 					AnalysisSourceProfile::QueuedCapture,
 					frameGeneration,
 					false,
-					false);
+					false,
+					nullptr,
+					analysisRangeOvr);
 				if (prepared.source.IsValid())
 				{
 					prepared.source.limitedDomain = s->vpvSettings.sourceCodingFixes;

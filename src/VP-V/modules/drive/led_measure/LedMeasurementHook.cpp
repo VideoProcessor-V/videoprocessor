@@ -53,8 +53,12 @@ float block_mean(ivec2 b, ivec2 lo, ivec2 hi)
         for (int dx = 0; dx < 3; dx++) {
             ivec2 p = clamp(origin + ivec2(dx, dy), lo, hi);
             vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
-            if (boost != 1.0)
-                rgb = pow(rgb, vec3(boost));
+            if (boost != 1.0) {
+                vec3 boosted = pow(rgb, vec3(boost));
+                if (boost_knee > 0.0)
+                    boosted = mix(rgb, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                rgb = boosted;
+            }
             acc += dot(rgb, weights);
         }
     return acc / 9.0;
@@ -188,8 +192,12 @@ if (b.x < int(peak_boxes.x) && b.y < int(peak_boxes.y)) {
                 continue;
             ivec2 p = clamp(ivec2(x, y), ivec2(rect_px.xy), last);
             vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
-            if (boost != 1.0)
-                rgb = pow(rgb, vec3(boost));
+            if (boost != 1.0) {
+                vec3 boosted = pow(rgb, vec3(boost));
+                if (boost_knee > 0.0)
+                    boosted = mix(rgb, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                rgb = boosted;
+            }
             float v = dot(rgb, weights);
             sum += wx * wy * v;
             area += wx * wy;
@@ -288,11 +296,13 @@ if (i < READBACK_WORDS) {
 	}
 
 	void MeasurementHook::SetFrame(const MeasurementRect& rectIn, const double weightsIn[3],
-		double boostIn, uint64_t sequenceIn)
+		double boostIn, uint64_t sequenceIn, double boostKneeIn, double boostKneeWidthIn)
 	{
 		rect = rectIn;
 		sequence = sequenceIn;
 		boost = static_cast<float>(boostIn);
+		boostKnee = static_cast<float>((std::max)(0.0, boostKneeIn));
+		boostKneeWidth = static_cast<float>((std::max)(1e-4, boostKneeWidthIn));
 		for (int i = 0; i < 3; ++i) weights[i] = static_cast<float>(weightsIn[i]);
 	}
 
@@ -451,12 +461,14 @@ if (i < READBACK_WORDS) {
 		const float peakBoxes[2] = { static_cast<float>(peakGrid.boxesX), static_cast<float>(peakGrid.boxesY) };
 		const float peakBox[2] = { static_cast<float>(peakGrid.boxW), static_cast<float>(peakGrid.boxH) };
 
-		const pl_shader_var variables[15] = {
+		const pl_shader_var variables[17] = {
 			{ pl_var_vec4("rect_px"), rectPx, true },
 			{ pl_var_vec2("blocks"), blocks, true },
 			{ pl_var_vec2("block_step"), step, true },
 			{ pl_var_vec3("weights"), weights, true },
 			{ pl_var_float("boost"), &boost, true },
+			{ pl_var_float("boost_knee"), &boostKnee, true },
+			{ pl_var_float("boost_knee_width"), &boostKneeWidth, true },
 			{ pl_var_vec4("mask0"), maskPx[0], true },
 			{ pl_var_vec4("mask1"), maskPx[1], true },
 			{ pl_var_vec4("mask2"), maskPx[2], true },
@@ -484,7 +496,7 @@ if (i < READBACK_WORDS) {
 		custom.descriptors = descriptors;
 		custom.num_descriptors = useGrain ? 3 : 2;
 		custom.variables = variables;
-		custom.num_variables = useGrain ? 15 : 11;
+		custom.num_variables = useGrain ? 17 : 13;
 		custom.compute = true;
 		custom.compute_group_size[0] = 16;
 		custom.compute_group_size[1] = 16;
@@ -511,10 +523,12 @@ if (i < READBACK_WORDS) {
 		if (fullPeak)
 		{
 			// Hunt 2: every pixel of the rectangle counts towards the peak.
-			const pl_shader_var peakVariables[11] = {
+			const pl_shader_var peakVariables[13] = {
 				{ pl_var_vec4("rect_px"), rectPx, true },
 				{ pl_var_vec3("weights"), weights, true },
 				{ pl_var_float("boost"), &boost, true },
+				{ pl_var_float("boost_knee"), &boostKnee, true },
+				{ pl_var_float("boost_knee_width"), &boostKneeWidth, true },
 				{ pl_var_vec4("mask0"), maskPx[0], true },
 				{ pl_var_vec4("mask1"), maskPx[1], true },
 				{ pl_var_vec4("mask2"), maskPx[2], true },
@@ -532,7 +546,7 @@ if (i < READBACK_WORDS) {
 			peak.descriptors = descriptors;
 			peak.num_descriptors = 2;
 			peak.variables = peakVariables;
-			peak.num_variables = 11;
+			peak.num_variables = 13;
 			peak.compute = true;
 			peak.compute_group_size[0] = 16;
 			peak.compute_group_size[1] = 16;

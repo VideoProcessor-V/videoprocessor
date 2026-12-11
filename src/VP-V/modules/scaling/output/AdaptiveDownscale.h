@@ -447,6 +447,34 @@ namespace AdaptiveDownscale
 		bool hostReadableMap = false;   // tests: the map can be downloaded
 		const pl_hook* Measure() const { return &measure; }
 		const pl_hook* Blend() const { return &blend; }
+		// M4-05: deterministic per-source-frame state generation for RepeatReusePolicy::HookKind::Generation.
+		uint64_t StateGeneration() const noexcept
+		{
+			uint64_t h = 14695981039346656037ull;
+			auto mix = [&h](uint64_t v) noexcept
+			{
+				for (unsigned b = 0; b < 8; ++b)
+				{
+					h ^= (v >> (b * 8)) & 0xffu;
+					h *= 1099511628211ull;
+				}
+			};
+			mix(sequence);
+			mix(advancedSequence);
+			mix(mapReady ? 1u : 0u);
+			mix(mapSequence);
+			mix(static_cast<uint64_t>(mapState));
+			mix(motionReady ? 1u : 0u);
+			mix(motionSequence);
+			mix(static_cast<uint64_t>(motionState));
+			mix(upscale.on ? 1u : 0u);
+			mix(upscale.oneAxis ? 1u : 0u);
+			mix(upscale.vectorsInvalid ? 1u : 0u);
+			mix(static_cast<uint64_t>(upscaleRatio));
+			mix(publishedGrainUsed ? 1u : 0u);
+			mix(motionFloorUsed ? 1u : 0u);
+			return h ? h : 1ull;
+		}
 		// True when the last measured frame downscaled (the blend ran on it).
 		bool Active() const { return active; }
 		// The newest statistics (meanLuma populated directly from P4 APL in ResolveCut; zero GPU readback).

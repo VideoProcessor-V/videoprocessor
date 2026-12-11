@@ -451,6 +451,20 @@ for (int q = 0; q < 4; q++) {
 #endif
         float w = top * (1.0 - tf.y) + bottom * tf.y;
         float delta = w * (gm.x * d1 + gm.y * d2);
+#ifdef LOCAL_CLAMP
+        {
+            int yc = o.y + R1, xc = o.x + R1;
+            float y0 = sy[yc * SW + xc];
+            float y_lo = y0, y_hi = y0;
+            for (int dy = -1; dy <= 1; dy++)
+                for (int dx = -1; dx <= 1; dx++) {
+                    float yn = sy[(yc + dy) * SW + (xc + dx)];
+                    y_lo = min(y_lo, yn);
+                    y_hi = max(y_hi, yn);
+                }
+            delta = clamp(y0 + delta, y_lo, y_hi) - y0;
+        }
+#endif
         // Added to the source sample itself: a gain of 1 gives it back exactly.
 #ifdef DP_RGB
         // The same delta on R, G and B: the luma moves by it, Cb and Cr stay.
@@ -1005,6 +1019,20 @@ for (int q = 0; q < 4; q++) {
 #endif
             float w = top * (1.0 - tf.y) + bottom * tf.y;
             float delta = w * (gm.x * d1 + gm.y * d2);
+#ifdef LOCAL_CLAMP
+            {
+                int yc = o.y + R1, xc = o.x + R1;
+                float y0 = sm[O_SY + yc * SWP + xc];
+                float y_lo = y0, y_hi = y0;
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dx = -1; dx <= 1; dx++) {
+                        float yn = sm[O_SY + (yc + dy) * SWP + (xc + dx)];
+                        y_lo = min(y_lo, yn);
+                        y_hi = max(y_hi, yn);
+                    }
+                delta = clamp(y0 + delta, y_lo, y_hi) - y0;
+            }
+#endif
             if ((floatBitsToUint(delta) & 0x7f800000u) == 0x7f800000u) delta = 0.0;
 #ifdef DP_RGB
             vec4 t = texelFetch(src, p, 0);
@@ -1229,15 +1257,17 @@ for (int q = 0; q < 4; q++) {
 				return built;
 			}
 
-			std::shared_ptr<const std::string> ApplyHeader(bool rgb, bool pict, bool fast, bool lowNormalised, bool xgeo) const
+			std::shared_ptr<const std::string> ApplyHeader(bool rgb, bool pict, bool fast, bool lowNormalised, bool xgeo,
+				bool localClamp = false) const
 			{
 				const uint32_t mask = (rgb ? 1u : 0u) | (pict ? 2u : 0u) | (fast ? 4u : 0u) | (lowNormalised ? 8u : 0u)
-					| (xgeo ? 16u : 0u);
+					| (xgeo ? 16u : 0u) | (localClamp ? 32u : 0u);
 				std::lock_guard<std::mutex> lock(subMutex);
 				for (size_t i = 0; i < applyCount; ++i)
 					if (applyCache[i].mask == mask)
 						return applyCache[i].text;
 				std::string h;
+				if (localClamp) h += "#define LOCAL_CLAMP 1\n";
 				if (xgeo) h += "#define XGEO 1\n";
 				if (lowNormalised) h += "#define LOW_NORMALISED 1\n";
 				h += DefinesFor(rgb, pict);
@@ -1330,6 +1360,7 @@ for (int q = 0; q < 4; q++) {
 			// Bug hunt 33 F1: the active picture in plane px (inclusive), when it is not the plane.
 			bool pict = false;
 			float picRect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+			bool localClamp = false;
 		};
 
 		// E3b-2: where a P11 CROP product sits in the plane (its grid is rect-anchored): the rect origin and size in luma pixels.
@@ -1394,6 +1425,7 @@ for (int q = 0; q < 4; q++) {
 
 		void Prepare(pl_tex luma, const Params& params, Constants& c, const pl_frame* frame)
 		{
+			c.localClamp = params.localExtremaClamp;
 			c.geometry.w = luma->params.w;
 			c.geometry.h = luma->params.h;
 			c.geometry.scale = Scale(params.planeLines > 0.0 ? params.planeLines : luma->params.h);
@@ -1850,7 +1882,7 @@ for (int q = 0; q < 4; q++) {
 			int nv = CodeVars(c, v);
 			if (tileRatio) v[nv++] = { pl_var_vec2("tile_ratio"), tileRatio, true };
 			const std::shared_ptr<const std::string> header = c.headers->ApplyHeader(
-				c.rgb, c.pict, fast, lowNormalised, tileRatio != nullptr);
+				c.rgb, c.pict, fast, lowNormalised, tileRatio != nullptr, c.localClamp);
 			const size_t shmem = fast ? c.fastShmem : c.bandShmem + sizeof(float) * 9;
 			if (!Compute(dispatch, tileRatio ? "VideoProcessor detail pulse: apply (other geometry)" : "VideoProcessor detail pulse: apply",
 				*header, fast ? FAST_APPLY_BODY : APPLY_BODY, d, nd, v, nv, shmem, c.tilesX, c.tilesY, tileRatio ? -1 : 2))

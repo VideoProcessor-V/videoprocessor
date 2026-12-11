@@ -48,7 +48,12 @@ namespace SigmaDeltaDomain
 		// quantised below it; one below it (BTB) may go down to min. The default 0.0 equals the default
 		// min; a caller that sets only min is never clamped below min (see Black()).
 		double black = 0.0;
+		// M4-04: symmetric nominal studio-white code (235 * 2^(n-8) in limited range: 235 at 8-bit, 940 at 10-bit;
+		// max in full range; 0.0 = unset so callers setting only min/max keep max). Legal pixels x <= white never
+		// dither into WTW (> white), while true WTW pixels x > white may use headroom up to max.
+		double white = 0.0;
 		double Black() const { return (std::max)(black, min); }
+		double White() const { return white > 0.0 ? (std::min)((std::max)(white, min), max) : max; }
 	};
 
 	inline CodeLimits Limits(int colorBits, bool full)
@@ -60,6 +65,7 @@ namespace SigmaDeltaDomain
 		l.max = full ? std::ldexp(1.0, bits) - 1.0 : 255.0 * unit - 1.0;
 		// Same as the shader's black_code: 16 * 2^(n-8) in limited range (8-bit 16, 10-bit 64), 0 in full range.
 		l.black = full ? 0.0 : 16.0 * unit;
+		l.white = full ? l.max : 235.0 * unit;
 		return l;
 	}
 
@@ -90,7 +96,8 @@ namespace SigmaDeltaDomain
 			d = 0.0;
 		}
 		const double codeMin = x >= limits.black ? limits.Black() : limits.min;
-		const double k = (std::min)((std::max)(std::floor(x + r + d + 0.5), codeMin), limits.max);
+		const double codeMax = (limits.white > 0.0 && x <= limits.white) ? limits.White() : limits.max;
+		const double k = (std::min)((std::max)(std::floor(x + r + d + 0.5), codeMin), codeMax);
 		const double bound = ResidualBound(noiseAmplitude);
 		r = exact ? 0.0 : (std::min)((std::max)(x + r - k, -bound), bound);
 		return k;

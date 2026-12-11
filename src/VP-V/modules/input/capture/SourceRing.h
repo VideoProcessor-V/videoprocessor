@@ -76,6 +76,8 @@ namespace Vpv
 				bool dvHighAligned = false;             // ... with RGB8 in the high eight bits of the channels
 				bool fullRange = false;                 // H-02: raw / DV tunnel sample range (true = FULL)
 				bool bt2020 = false;                    // Slice 6 HIGH-03: source colour system (true = BT.2020_NC)
+				int32_t uploadRows = 0;                 // M4-02: total uploaded raw rows (includes UV plane for 2-plane YCbCr)
+				int32_t chromaLocation = 0;             // M4-02: explicit pl_chroma_location (0 = PL_CHROMA_UNKNOWN)
 			};
 
 			// Decodes one walk frame (the capture payload lives in the opaque extension slot).
@@ -91,7 +93,9 @@ namespace Vpv
 				e.earlyHandoff = std::static_pointer_cast<void>(p->earlyHandoff);
 				e.rawEncoding = static_cast<int32_t>(p->rawEncoding);
 				e.rawRowBytes = static_cast<uint32_t>(p->rawRowBytes);
-				e.height = p->earlyHeight;
+				e.height = p->earlyHeight > 0 ? p->earlyHeight : f.height;
+				e.uploadRows = p->earlyUploadRows > 0 ? p->earlyUploadRows : e.height;
+				e.chromaLocation = p->rawChromaLocation;
 				e.dvTunnel = p->dvTunnelRaw;
 				e.dvHighAligned = p->dvTunnelHighAligned;
 				e.fullRange = p->rawFullRange;

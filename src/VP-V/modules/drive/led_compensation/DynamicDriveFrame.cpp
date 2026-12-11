@@ -264,7 +264,9 @@ namespace LedDrive
 			const LedDriveModule::MeasurementSettings config = led->MeasurementConfig();
 			measurement.SetFrame(ActivePictureRect(actValid, actL, actT, actR, actB,
 				image.crop.x0, image.crop.y0, image.crop.x1, image.crop.y1), config.aplWeights,
-				boostExponent, in.sourceSequence);
+				boostExponent, in.sourceSequence,
+				boostKnee.load(std::memory_order_acquire),
+				boostKneeWidth.load(std::memory_order_acquire));
 			// Bug hunt 2 (owner 2026-10-17, led_peak_full_coverage): the peak over every pixel, in
 			// boxes the share of the screen of the script's full-screen downscale. The screen is
 			// the whole output (the script's screenshot).

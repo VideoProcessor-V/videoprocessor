@@ -174,6 +174,8 @@ struct VpvAnalysisFrameInput : public AnalysisFrameInput
 	// full-range DV planes). The renderer sets it from source_coding_fixes
 	// (Original pathway: off); false = Bill's range-tagged delivered codes.
 	bool vpLimitedDomain = false;
+	// M4-03: user source_range override ("full" / "limited") propagated to NativeRgb analysis sampling.
+	AnalysisLumaRange sourceRangeOverride = AnalysisLumaRange::Unknown;
 
 	VpvAnalysisFrameInput() = default;
 	VpvAnalysisFrameInput(const AnalysisFrameInput& base)

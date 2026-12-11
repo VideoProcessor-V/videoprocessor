@@ -23,16 +23,17 @@ namespace CalibrationLutHost
 	// Facts the renderer already has when it configures the frame's target.
 	struct StageFacts
 	{
-		bool vpStageWanted = false;     // calibration_lut_stage == "vp"
-		bool originalPathway = false;   // pipeline_original_pathway on: always libplacebo's target LUT
-		bool slotRuns = false;          // pipelineSlots.Runs(OutputCalibrationLut)
+		bool vpStageWanted = false;        // calibration_lut_stage == "vp"
+		bool originalPathway = false;      // pipeline_original_pathway on: always libplacebo's target LUT
+		bool slotRuns = false;             // pipelineSlots.Runs(OutputCalibrationLut)
+		bool normalizedLutDomain = true;   // false when LUT is PL_LUT_LINEAR / PL_LUT_CONVERSION or uses non-identity shaper_out
 	};
 
-	// The VP stage takes the LUT when it is wanted, the Original pathway is off, the slot runs and
-	// the stage has not failed in this renderer instance. Otherwise libplacebo's target LUT.
+	// The VP stage takes the LUT when it is wanted, normalized-domain compatible, the Original pathway is off,
+	// the slot runs and the stage has not failed in this renderer instance. Otherwise libplacebo's target LUT.
 	inline bool UseVpStage(const StageFacts& facts, bool stageFailed)
 	{
-		return facts.vpStageWanted && !facts.originalPathway && facts.slotRuns && !stageFailed;
+		return facts.vpStageWanted && facts.normalizedLutDomain && !facts.originalPathway && facts.slotRuns && !stageFailed;
 	}
 
 	// CF-C LUT (owner 2026-12-05): the facts the host hands TakeLut each frame. The VP stage is WANTED when the resolved
@@ -224,6 +225,30 @@ namespace CalibrationLutHost
 	{
 		return format == DXGI_FORMAT_R10G10B10A2_UNORM ? 1023.0 :
 			format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM ? 255.0 : 0.0;
+	}
+
+	// Unpacks one 32-bit swapchain readback texel into integer (R, G, B) channel codes in the surface's native code range
+	// (0..1023 for R10G10B10A2_UNORM, 0..255 for R8G8B8A8_UNORM and B8G8R8A8_UNORM).
+	inline void UnpackReadbackPixel(DXGI_FORMAT format, uint32_t word, uint16_t outRgb[3])
+	{
+		if (format == DXGI_FORMAT_B8G8R8A8_UNORM) // PRECISION-OK 119#36: calibration pattern swapchain readback format decode
+		{
+			outRgb[0] = static_cast<uint16_t>((word >> 16) & 0xFFu);
+			outRgb[1] = static_cast<uint16_t>((word >> 8) & 0xFFu);
+			outRgb[2] = static_cast<uint16_t>(word & 0xFFu);
+		}
+		else if (format == DXGI_FORMAT_R8G8B8A8_UNORM) // PRECISION-OK 119#36: calibration pattern swapchain readback format decode
+		{
+			outRgb[0] = static_cast<uint16_t>(word & 0xFFu);
+			outRgb[1] = static_cast<uint16_t>((word >> 8) & 0xFFu);
+			outRgb[2] = static_cast<uint16_t>((word >> 16) & 0xFFu);
+		}
+		else
+		{
+			outRgb[0] = static_cast<uint16_t>(word & 0x3FFu);
+			outRgb[1] = static_cast<uint16_t>((word >> 10) & 0x3FFu);
+			outRgb[2] = static_cast<uint16_t>((word >> 20) & 0x3FFu);
+		}
 	}
 
 	// GetCalibrationOutput refreshes the render-thread format facts under renderMutex (try-lock with

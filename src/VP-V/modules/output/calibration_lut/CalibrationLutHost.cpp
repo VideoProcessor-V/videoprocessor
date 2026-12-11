@@ -88,12 +88,42 @@ namespace CalibrationLutHost
 
 	// ---- output.calibration_lut: the VP stage ----------------------------------------------------
 
+	namespace
+	{
+		bool HasNonIdentityShaperOut(const pl_custom_lut* lut)
+		{
+			if (!lut) return false;
+			auto isNonIdentityMatrix = [](const pl_matrix3x3& mat) -> bool {
+				bool anyNonZero = false;
+				for (int r = 0; r < 3; ++r)
+					for (int c = 0; c < 3; ++c)
+						if (mat.m[r][c] != 0.0f) anyNonZero = true;
+				if (!anyNonZero) return false;   // zero-initialized pl_matrix3x3 means no shaper in libplacebo
+				for (int r = 0; r < 3; ++r)
+					for (int c = 0; c < 3; ++c)
+						if (std::fabs(mat.m[r][c] - (r == c ? 1.0f : 0.0f)) > 1e-6f)
+							return true;
+				return false;
+			};
+			return isNonIdentityMatrix(lut->shaper_in) || isNonIdentityMatrix(lut->shaper_out);
+		}
+	}
+
+	FallbackCatalog::Decision Adapter::DomainFallbackDecision() const
+	{
+		return domainRefused
+			? FallbackCatalog::Engaged("calibration LUT stage", domainRefusedReason)
+			: FallbackCatalog::Released("calibration LUT stage");
+	}
+
 	TakeResult Adapter::TakeLut(const pl_custom_lut* lut, const StageFacts& facts, const std::string& path,
-		std::string& status)
+		std::string& status, enum pl_lut_type lutType)
 	{
 		TakeResult result;
 		if (!lut)
 		{
+			domainRefused = false;
+			domainRefusedReason.clear();
 			stage.SetLut(nullptr);
 			return result;
 		}
@@ -102,6 +132,29 @@ namespace CalibrationLutHost
 		// The Original pathway keeps libplacebo's target LUT, as upstream did.
 		StageFacts effective = facts;   // CF1-FIN SHOULD A: auto keeps the VP stage only while a step wants it
 		effective.vpStageWanted = facts.vpStageWanted && AutoKeepsVpStage(autoConfigured, autoStepWants);
+		const bool typeSupported = (lutType == PL_LUT_UNKNOWN || lutType == PL_LUT_NORMALIZED);
+		const bool shaperOutUnsupported = HasNonIdentityShaperOut(lut);
+		if (!typeSupported || shaperOutUnsupported)
+		{
+			effective.normalizedLutDomain = false;
+			if (effective.vpStageWanted && !effective.originalPathway && effective.slotRuns && !stageFailed)
+			{
+				domainRefused = true;
+				domainRefusedReason = !typeSupported
+					? "non-normalized LUT domain kept on libplacebo target LUT"
+					: "non-identity output shaper LUT kept on libplacebo target LUT";
+			}
+			else
+			{
+				domainRefused = false;
+				domainRefusedReason.clear();
+			}
+		}
+		else
+		{
+			domainRefused = false;
+			domainRefusedReason.clear();
+		}
 		if (UseVpStage(effective, stageFailed))
 		{
 			stage.SetLut(lut);
@@ -286,15 +339,18 @@ namespace CalibrationLutHost
 			DebugLog::Log("Calibration patterns: readback unavailable (%s)", error.c_str());
 			return;
 		}
-		readbackCenter.store(pixels[static_cast<size_t>(desc.Height / 2) * desc.Width + desc.Width / 2],
-			std::memory_order_release);
+		const DXGI_FORMAT rbFmt = desc.Format != DXGI_FORMAT_UNKNOWN ? desc.Format : surface.format;
+		readbackFormat.store(static_cast<int>(rbFmt), std::memory_order_release);
+		const uint32_t centre = pixels[static_cast<size_t>(desc.Height / 2) * desc.Width + desc.Width / 2];
+		readbackCenter.store(centre, std::memory_order_release);
 		readbackCorner.store(pixels[0], std::memory_order_release);
 		readbackGeneration.store(generation, std::memory_order_release);
-		const uint32_t centre = pixels[static_cast<size_t>(desc.Height / 2) * desc.Width + desc.Width / 2];
+		uint16_t centreRgb[3] = {}, cornerRgb[3] = {};
+		UnpackReadbackPixel(rbFmt, centre, centreRgb);
+		UnpackReadbackPixel(rbFmt, pixels[0], cornerRgb);
 		DebugLog::Log("Calibration patterns: read back generation %llu (%ux%u): centre %u,%u,%u corner %u,%u,%u",
 			static_cast<unsigned long long>(generation), desc.Width, desc.Height,
-			centre & 0x3FF, (centre >> 10) & 0x3FF, (centre >> 20) & 0x3FF,
-			pixels[0] & 0x3FF, (pixels[0] >> 10) & 0x3FF, (pixels[0] >> 20) & 0x3FF);
+			centreRgb[0], centreRgb[1], centreRgb[2], cornerRgb[0], cornerRgb[1], cornerRgb[2]);
 	}
 
 	// Writes the patch into fbo: the background, then the window (a cleared texture of the same
@@ -423,7 +479,15 @@ namespace CalibrationLutHost
 				readbackGeneration.load(std::memory_order_acquire) != request.generation)
 			{
 				pl_gpu_flush(surface.gpu);
-				ReadBack(surface, nullptr, request.generation);
+				CComPtr<ID3D11Texture2D> backbuffer;
+				if (surface.swapchain)
+				{
+					CComPtr<IDXGISwapChain> chain;
+					chain.Attach(pl_d3d11_swapchain_unwrap(surface.swapchain));
+					if (chain)
+						(void)chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer));
+				}
+				ReadBack(surface, backbuffer, request.generation);
 			}
 			if (!filled)
 			{
@@ -520,11 +584,9 @@ namespace CalibrationLutHost
 		info.readbackGeneration = readbackGeneration.load(std::memory_order_acquire);
 		const uint32_t center = readbackCenter.load(std::memory_order_acquire);
 		const uint32_t corner = readbackCorner.load(std::memory_order_acquire);
-		for (int c = 0; c < 3; ++c)
-		{
-			info.readbackCenter[c] = static_cast<uint16_t>((center >> (10 * c)) & 0x3FF);
-			info.readbackCorner[c] = static_cast<uint16_t>((corner >> (10 * c)) & 0x3FF);
-		}
+		const DXGI_FORMAT rbFmt = static_cast<DXGI_FORMAT>(readbackFormat.load(std::memory_order_acquire));
+		UnpackReadbackPixel(rbFmt, center, info.readbackCenter);
+		UnpackReadbackPixel(rbFmt, corner, info.readbackCorner);
 		if (info.transfer == Calibration::SignalTransfer::Pq)
 		{
 			std::lock_guard<std::mutex> guard(toneMutex);

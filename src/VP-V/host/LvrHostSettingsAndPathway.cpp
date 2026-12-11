@@ -676,16 +676,34 @@ void VpvHostAccess::OnSubtitleWorkerWindow(void* h, uint64_t failed, uint64_t dr
 
 // CF-C LUT: W6 called this at the top of ConfigureDisplayLutForTarget; REGRAFT-1 dropped it, so calibration_lut_stage
 // vp/auto never took effect. The decision stays in CalibrationLutHost (FrameStageFacts, AutoKeepsVpStage, UseVpStage).
-bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame&)
+bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame& target)
 {
 	if (OriginalPathwayOf(h))
 		return false;
 	ImplState& s = VpvHostStore::ImplOf(h);
+	const bool orig = s.pipelineSlots.OriginalPathway();
+	const bool appearanceActs = !orig &&
+		s.vpvSettings.appearance && s.vpvSettings.appearanceStrength > 0.0 &&
+		s.pipelineSlots.Runs(PipelineSlots::Id::ColourAppearance);
+	const bool dvConfigured = !orig &&
+		s.vpvSettings.dvDisplayMapping != "original" &&
+		((s.vpvSettings.dvTrims && s.pipelineSlots.Runs(PipelineSlots::Id::ColourDmTrims)) ||
+		 (s.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve) &&
+		  DvDolbyStyle::ParseMode(s.vpvSettings.dvToneMapping) == DvDolbyStyle::Mode::DolbyStyle));
+	const bool dvWantsNow = dvConfigured && s.dvStage.DisplayMappingWantsLutAfter();
+	const bool ddMeasuresNow = CalibrationLutHost::DynamicDriveMeasures(
+		s.dynamicDrive.Module() != nullptr, s.pipelineSlots.Runs(PipelineSlots::Id::DriveLedMeasure), orig);
+	s.calibrationHost.SetAutoNeed(
+		s.vpvSettings.calibrationLutStageConfigured == "auto",
+		CalibrationLutHost::AutoStepWants(appearanceActs, dvWantsNow, ddMeasuresNow),
+		ddMeasuresNow);
 	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
 		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
-		s.pipelineSlots.OriginalPathway(), s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
-	return static_cast<bool>(s.calibrationHost.TakeLut(
-		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus));
+		orig, s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	const CalibrationLutHost::TakeResult taken = s.calibrationHost.TakeLut(
+		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus, target.lut_type);
+	s.SyncFallback(s.calibrationHost.DomainFallbackDecision());
+	return static_cast<bool>(taken);
 }
 
 void VpvHostAccess::StageShaderSelectionOnOriginal(void* h, const std::string& selector,

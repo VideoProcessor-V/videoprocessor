@@ -34,7 +34,7 @@ namespace VpDebander
 		// centre reads the texel itself); four samples at a fixed random angle
 		// and distance (a hash of the position); the mean replaces the pixel by
 		// the soft decision w (1 at 0.6 x threshold, 0 at the threshold).
-		const char* const BODY = R"GLSL(
+		const char* const BODY_PART1 = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 ivec2 sz = imageSize(dst);
 if (p.x < sz.x && p.y < sz.y) {
@@ -95,6 +95,9 @@ if (p.x < sz.x && p.y < sz.y) {
         tex_damp = mix(1.0, 0.5, smoothstep(1.0, 2.0, lap_rms / max(thr_codes10, 1e-3)));
 #endif
         thr_local = thr * clamp(jnd_scale * tex_damp, 0.5, 1.5);
+        // M3-02: never shrink an active >= 1-step deband threshold below one 8-bit quantization step.
+        if (thr >= q_step_unit)
+            thr_local = max(thr_local, min(thr, 1.05 * q_step_unit));
     }
 #endif
 #ifdef SPLIT
@@ -208,7 +211,7 @@ if (p.x < sz.x && p.y < sz.y) {
     // W4-6.1 (T1#1) + REP-15: symmetric opposite-pair edge-stopped cross check (BBAND) with exact bilinear-footprint
     // texelFetch guard, reusing the already-fetched corners for fp32 bilinear s1..s4 (eliminates 4 redundant texture() fetches).
     ivec2 src_hi = textureSize(src, 0) - ivec2(1);
-    float foot_o = 0.0, foot_q = 0.0;
+    float foot_o = 0.0, foot_q = 0.0, box_o = 0.0, box_q = 0.0;
     vec4 s[4];
     {
         vec2 pts[4] = vec2[4](po1, po2, pq1, pq2);
@@ -234,8 +237,9 @@ if (p.x < sz.x && p.y < sz.y) {
                 c11 = texelFetch(src, i1, 0);
                 fd = max(fd, v_max_comp(abs(c11 - center)));
             }
+            float bd = v_max_comp(max(max(c00, c10), max(c01, c11)) - min(min(c00, c10), min(c01, c11)));
             s[ti] = mix(mix(c00, c10, fr.x), mix(c01, c11, fr.x), fr.y);
-            if (ti < 2) foot_o = max(foot_o, fd); else foot_q = max(foot_q, fd);
+            if (ti < 2) { foot_o = max(foot_o, fd); box_o = max(box_o, bd); } else { foot_q = max(foot_q, fd); box_q = max(box_q, bd); }
         }
     }
     vec4 s1 = s[0], s2 = s[1], s3 = s[2], s4 = s[3];
@@ -245,8 +249,10 @@ if (p.x < sz.x && p.y < sz.y) {
     float tap_q = max(v_max_comp(abs(s3 - center)), v_max_comp(abs(s4 - center)));
     float mid_o = v_max_comp(abs(0.5 * (s1 + s2) - center));
     float mid_q = v_max_comp(abs(0.5 * (s3 + s4) - center));
-    bool keep_o = (span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= 1.5 * thr_local);
-    bool keep_q = (span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= 1.5 * thr_local);
+    bool ramp_o = (box_o <= thr_local) && (mid_o <= 0.5 * thr_local) && (span_o <= 3.0 * thr_local) && (tap_o <= 1.75 * thr_local) && (foot_o <= 2.0 * thr_local);
+    bool ramp_q = (box_q <= thr_local) && (mid_q <= 0.5 * thr_local) && (span_q <= 3.0 * thr_local) && (tap_q <= 1.75 * thr_local) && (foot_q <= 2.0 * thr_local);
+    bool keep_o = ((span_o <= 2.0 * thr_local) && (tap_o <= 1.5 * thr_local) && (mid_o <= thr_local) && (foot_o <= 1.5 * thr_local)) || ramp_o;
+    bool keep_q = ((span_q <= 2.0 * thr_local) && (tap_q <= 1.5 * thr_local) && (mid_q <= thr_local) && (foot_q <= 1.5 * thr_local)) || ramp_q;
 #ifdef EDGE_MAP
     // kEdgeMap (BusyEdgeGlsl.h) stores 3x3 Sobel |G| = 4 * step in 10-bit codes;
     // normalized edge stop (0.25 * |G|) / (2 * thr_local_codes10) > 0.5 <=> |G| > 4 * thr_local_codes10.
@@ -266,6 +272,8 @@ if (p.x < sz.x && p.y < sz.y) {
     float m = (wsum > 0.0) ? v_max_comp(abs(center - avg)) : thr_local;
     float w = (wsum > 0.0) ? (1.0 - smoothstep(0.6 * thr_local, thr_local, m)) : 0.0;
 #endif
+)GLSL";
+		const char* const BODY_PART2 = R"GLSL(
 #if defined(HOLD) || defined(GRAIN)
     // The plane position in the de-judder field's source pixels.
     vec2 lp = pos * to_field;
@@ -329,6 +337,11 @@ if (p.x < sz.x && p.y < sz.y) {
         imageStore(w_out, p, vec4(w, 0.0, 0.0, 1.0));
 }
 )GLSL";
+		const std::string& BodyGlsl()
+		{
+			static const std::string body = std::string(BODY_PART1) + BODY_PART2;
+			return body;
+		}
 
 		// The spatial grain estimate per 16x16 block (one workgroup) is the owner's busy share
 		// (input.source_analysis/regions, RegionEvidence::BusyShareHeaderGlsl / BusyShareBodyGlsl,
@@ -999,6 +1012,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			bool p12Crop = false;
 			const float toEdge[2] = { 1.0f / static_cast<float>((std::max)(1, w)), 1.0f / static_cast<float>((std::max)(1, h)) };
 			const float thrCodes10 = static_cast<float>(params.thresholdCodes * std::ldexp(1.0, 10 - safeDepth));
+			const float qStepUnit = static_cast<float>(std::ldexp(1.0, (std::max)(0, safeDepth - 8)) * codeUnit);
 			float p10Cu = static_cast<float>(codeUnit);
 			float p10CuCr = static_cast<float>(codeUnit);
 			float p10CuB = static_cast<float>(codeUnit);
@@ -1845,7 +1859,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				}
 			}
 			const int writeW = weightOut ? 1 : 0;
-			pl_shader_var v[32];
+			pl_shader_var v[36];
 			int nv = 0;
 			v[nv++] = { pl_var_float("thr"), &thr, true };
 			v[nv++] = { pl_var_float("radius"), &radius, true };
@@ -1871,6 +1885,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				v[nv++] = { pl_var_vec2("to_edge"), toEdge, true };
 			if ((useP11 && !useSplit) || useEdgeMap)
 				v[nv++] = { pl_var_float("thr_codes10"), &thrCodes10, true };
+			if (useP12 || (useP11 && !useSplit))
+				v[nv++] = { pl_var_float("q_step_unit"), &qStepUnit, true };
 			if (useSplit)
 			{
 				if (useP10)
@@ -1956,7 +1972,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				(useSplit ? "VideoProcessor deband, grain split (held along the vectors)" : "VideoProcessor deband (held along the vectors)") :
 				(useSplit ? "VideoProcessor deband, grain split" : "VideoProcessor deband");
 			const VpvGpu::PassStatus debandStatus = VpvGpu::PassDetailedWithParamSsboOverflow(gpu, dispatch, paramSsboPool[slot],
-				debandDesc, headerScratch.c_str(), BODY,
+				debandDesc, headerScratch.c_str(), BodyGlsl().c_str(),
 				descScratch.data(), static_cast<int>(descScratch.size()), v, nv, (w + 15) / 16, (h + 15) / 16);
 			if (debandStatus != VpvGpu::PassStatus::Ok)
 			{

@@ -36,9 +36,9 @@ namespace VpRepeatReuse
 		pl_gpu gpu = nullptr;
 		const pl_hook* encodingRepair = nullptr;
 		const OutputEncodingRepair::DisableLatch* repairLatch = nullptr;   // SCO-O-1
-		std::array<KnownHook, 12> known{};           // registered hooks (no per-refresh allocation)
+		std::array<KnownHook, 24> known{};           // registered hooks (no per-refresh allocation)
 		int knownCount = 0;
-		std::array<const pl_hook*, 4> exclude{};     // picture-neutral hooks left out of the reuse draw
+		std::array<const pl_hook*, 8> exclude{};     // picture-neutral hooks left out of the reuse draw
 		int excludeCount = 0;
 		VpExtension extension;                       // re-base, LUT identity, fallbacks (H2); subtitles: NoteSubtitleComposition
 		const pl_frame* image = nullptr;             // this refresh's source frame and target (for the

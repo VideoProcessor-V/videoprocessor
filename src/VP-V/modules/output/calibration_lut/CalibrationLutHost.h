@@ -129,7 +129,9 @@ namespace CalibrationLutHost
 		// ConfigureDisplayLutForTarget, one call before its libplacebo branch. lut = the parsed LUT
 		// (null: none this frame). True = the VP stage applies the LUT this frame; the host then leaves
 		// target.lut empty and returns. Updates `status` (the renderer's LUT status) for the VP stage.
-		TakeResult TakeLut(const pl_custom_lut* lut, const StageFacts& facts, const std::string& path, std::string& status);
+		TakeResult TakeLut(const pl_custom_lut* lut, const StageFacts& facts, const std::string& path, std::string& status,
+			enum pl_lut_type lutType = PL_LUT_UNKNOWN);
+		FallbackCatalog::Decision DomainFallbackDecision() const;
 		// CF1-FIN SHOULD A: the colour segment, per frame, after its decisions: calibration_lut_stage is auto and whether a
 		// step that must follow the LUT wants to act (AutoKeepsVpStage). Read by the next TakeLut.
 		// CF-C LUT: dynamicDriveMeasures says Dynamic Drive's measurement is among the steps (only the log line names it).
@@ -224,6 +226,8 @@ namespace CalibrationLutHost
 		bool autoDynamicDrive = false; // CF-C LUT: SetAutoNeed's third argument (the one-time log line names it)
 		bool autoConfigured = true;    // CF1-FIN SHOULD A (SetAutoNeed; CF1-G7a: NoteConfiguredStage when settings apply)
 		bool autoStepWants = false;
+		bool domainRefused = false;
+		std::string domainRefusedReason;
 		ReloadPolicy reload;
 
 		// Patterns
@@ -244,8 +248,9 @@ namespace CalibrationLutHost
 		mutable std::mutex outputCacheMutex;
 		Calibration::PatternOutputInfo outputCache;
 		std::atomic<uint64_t> readbackGeneration{ 0 };
-		std::atomic<uint32_t> readbackCenter{ 0 };   // R10G10B10A2 words
+		std::atomic<uint32_t> readbackCenter{ 0 };   // raw 32-bit words in readbackFormat
 		std::atomic<uint32_t> readbackCorner{ 0 };
+		std::atomic<int> readbackFormat{ static_cast<int>(DXGI_FORMAT_UNKNOWN) };
 		uint64_t toneSignature = 0;
 		mutable std::mutex toneMutex;
 		LedDrive::ToneCurveSamples tone;

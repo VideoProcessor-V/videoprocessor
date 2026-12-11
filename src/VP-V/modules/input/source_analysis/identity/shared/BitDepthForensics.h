@@ -265,7 +265,7 @@ namespace Forensics
 					const double varC = (2.0 / (3.0 * omega1 * omega1)) * std::log(bestAmp1 / amp2);
 					res.broadenSigmaCodes = (varC > 0.0) ? (std::sqrt(varC) / scale) : 0.0;
 				}
-				else if (amp2 <= 1e-6)
+				else if (amp2 <= 1e-6 && gamma2 > 0.05 && res.effectiveRungs >= 32.0)
 				{
 					res.broadenSigmaCodes = 1.0;
 				}
@@ -363,11 +363,17 @@ namespace Forensics
 		const double kCb = (1023.0 / 896.0) * (bt2020 ? -0.164553 : -0.187324);
 		const double kCr = (1023.0 / 896.0) * (bt2020 ? -0.571353 : -0.468124);
 
-		for (size_t i = 0; i + 1 < count; ++i)
+		for (size_t i = 0; i + 2 < count; ++i)
 		{
-			const int dCb = std::abs(static_cast<int>(cb10[i + 1]) - static_cast<int>(cb10[i]));
-			const int dCr = std::abs(static_cast<int>(cr10[i + 1]) - static_cast<int>(cr10[i]));
-			if (dCb <= 1 && dCr <= 1)
+			// M4-06: skip studio clipping rails (Y <= 64 or Y >= 940) and require both 1-pel and 2-pel chroma
+			// flatness so 4:2:0 bilinear upsampling half-steps never dilute the reconstructed Green comb.
+			if (y10[i] <= 64u || y10[i] >= 940u)
+				continue;
+			const int dCb1 = std::abs(static_cast<int>(cb10[i + 1]) - static_cast<int>(cb10[i]));
+			const int dCr1 = std::abs(static_cast<int>(cr10[i + 1]) - static_cast<int>(cr10[i]));
+			const int dCb2 = std::abs(static_cast<int>(cb10[i + 2]) - static_cast<int>(cb10[i]));
+			const int dCr2 = std::abs(static_cast<int>(cr10[i + 2]) - static_cast<int>(cr10[i]));
+			if (dCb1 <= 1 && dCr1 <= 1 && dCb2 <= 1 && dCr2 <= 1)
 			{
 				const double g = kY * (static_cast<double>(y10[i]) - 64.0) +
 				                 kCb * (static_cast<double>(cb10[i]) - 512.0) +

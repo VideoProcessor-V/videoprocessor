@@ -129,10 +129,15 @@ public:
 	// (rule 33, reported), so only the unit/tests use it now.
 	// Plain bool: set and read on the render thread only, like the other setters here.
 	void SetWideLuma(bool on) { wideLuma = on; }
+	// M4-03: opt-in source_range-aware matcher luma (honours RangeOverride::Full / Limited across R210, R10b/R10l,
+	// R12B/R12L, and ARGB/BGRA on the live VP-V pathway; default false preserves INA2 fixed-formatter test parity).
+	void SetRangeAwareLuma(bool on) { rangeAwareLuma = on; }
+	bool RangeAwareLuma() const { return rangeAwareLuma; }
 
 private:
 	bool hostReadable = false;
 	bool wideLuma = false;
+	bool rangeAwareLuma = false;
 	bool forceFail = false;
 	pl_timer timer = nullptr;
 	pl_gpu gpu = nullptr;

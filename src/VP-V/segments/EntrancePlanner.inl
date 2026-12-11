@@ -396,6 +396,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 				p.codeLevels = image.repr.levels;
 				p.softReset = vpvSettings.cutSoftReset;
 				p.memo = frameMemo.memo.get();
+				p.vectorVeto = vpvSettings.motionHistoryFixes && p.memo != nullptr;
+				p.localExtremaClamp = true;
 				char text[200];
 				if (detailPulseInactive.empty())
 					snprintf(text, sizeof(text), "Detail pulse stabilise: on (cap %.2f%s)", p.cap,
@@ -420,6 +422,8 @@ void VpvHostAccess::ImplState::PlanEntrance(
 				p.picture = activePic;
 				p.softReset = vpvSettings.cutSoftReset;
 				p.memo = frameMemo.memo.get();
+				p.vectorVeto = vpvSettings.motionHistoryFixes && p.memo != nullptr;
+				p.localExtremaClamp = true;
 				char text[200];
 				if (textureRestore.LastYieldedToPulse())
 					snprintf(text, sizeof(text), "%s", TextureRestore::kPulseYieldStatus);
@@ -489,12 +493,16 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		route4kBitrateScale = AdaptiveDownscale::BitrateScale(quality, vpvSettings.ssimBitrateFloor);
 	}
 	const double route4kWBase = vpvSettings.adaptiveUpscaleWBase * route4kBitrateScale;
+	bool route4kCflDownstream = false;
+	for (const ConfiguredShaderRule& rule : shaderSelection.requested)
+		if (rule.filename.find("CfL_Prediction") != std::string::npos || rule.name.find("CfL") != std::string::npos)
+			route4kCflDownstream = true;
 	entrance.PlanRoute4k(
 		vpvSettings.upscaleRoute, vpvSettings.upscaleSharp, vpvSettings.upscaleSafe,
 		vpvSettings.upscaleSharpAntiring, vpvSettings.fboFloat32,
 		luma ? luma->params.w : 0, nativeHeight,
 		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
-		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase);
+		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase, route4kCflDownstream);
 	NoteRepairTextureIdle(d3d11 ? d3d11->gpu : nullptr);
 }
 }
