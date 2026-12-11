@@ -229,6 +229,7 @@ namespace FastObjects
 			uint32_t p8SplitRecoveries = 0;
 			uint32_t largeBallNvofAccepted = 0;
 			uint32_t subQuadTriggeredCells = 0;
+			uint32_t dirStreakTriggeredCells = 0;
 			uint32_t dormantHotspotSuppressed = 0;
 			SchedulerMode mode = SchedulerMode::Off;
 			bool valid = false;

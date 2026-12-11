@@ -32,6 +32,10 @@ namespace FastObjects
 		double intSnr = 4.0;           // Integrated SNR
 		bool overlapsMask = false;     // P8 Label::Overlay or CE-WATER waterProb >= 0.5
 		bool nearLargeObject = false;  // Within 2*r + blockSize of a large P8 Label::Object
+		bool nearObjectContact = false;// Adjacent to any P8 Label::Object (includes thin racquets / sticks / bats)
+		double camVxSec = 0.0;         // Local camera optical flow X at sample (stabilized -> sensor exposure velocity)
+		double camVySec = 0.0;         // Local camera optical flow Y at sample
+		bool hasCamFlow = false;
 	};
 
 	struct TrajectoryClassification
@@ -267,6 +271,7 @@ namespace FastObjects
 			bool templateVerified = false;
 			bool nvofSupported = false;
 			bool polarityFlipped = false;
+			bool bounceRestitutionUsed = false;
 			bool lensCorroborated = false;
 			bool usedLensTolerance = false;
 			double lensVarPx2 = 0.0;
@@ -286,6 +291,8 @@ namespace FastObjects
 			bool templateVerified = false;
 			TrajectoryType lastType = TrajectoryType::Unknown;
 			double lastNis = 0.0;
+			double sprtLlr = 0.0;          // Sequential Wald SPRT log-likelihood ratio in [B, A]
+			bool sprtConfirmedOnce = false;
 			double coastElapsedSec = 0.0;
 			uint32_t coastFrames = 0;
 			// M7-2: WLS fitted kinematic state cached at last confirmation for multi-frame occlusion coasting.
@@ -349,6 +356,9 @@ namespace FastObjects
 		uint32_t lastBirthsRefused_ = 0;
 		uint32_t stormSuppressed_ = 0;
 		uint32_t lastTemplateRejected_ = 0;
+		uint32_t lastPeriodicLatticeRejected_ = 0;
+		uint32_t lastBounceAssociations_ = 0;
+		uint32_t lastSprtOccludedCoasts_ = 0;
 		DebugReject debugRejects_[kDebugRejectCap];
 		uint32_t debugRejectCount_ = 0;   // births refused at the live-track cap in the latest frame
 	};

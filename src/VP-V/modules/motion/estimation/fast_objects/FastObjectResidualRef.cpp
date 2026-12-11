@@ -27,6 +27,18 @@ namespace FastObjects
 		constexpr uint8_t kCellGuardOk = 1u << 2;
 		constexpr uint8_t kCellQuadTrigger = 1u << 3;
 		constexpr uint8_t kCellFullStreakTrigger = 1u << 4;
+		constexpr uint8_t kCellDirLineTrigger = 1u << 5;
+
+		// Maps intra-cell coordinate (lx, ly) in [0..3]^2 to the 10-bit mask of 4-sample directional chords containing it.
+		inline uint16_t DirChordsForLocalXY(int lx, int ly)
+		{
+			uint16_t m = static_cast<uint16_t>((1u << ly) | (1u << (4 + lx)));
+			if (lx == ly)
+				m |= static_cast<uint16_t>(1u << 8);
+			if (lx + ly == 3)
+				m |= static_cast<uint16_t>(1u << 9);
+			return m;
+		}
 
 		inline double BilinearSafe(const float* img, int w, int h, double sx, double sy)
 		{
@@ -1149,6 +1161,34 @@ namespace FastObjects
 		out.chromaUsed = hasChroma;
 
 		BuildLargeObjectMasks(in, maxLargeObjAreaSrcPx2, cfg.enableP8NvofSplit, ws);
+		// Build 1-block dilated contact map around ANY P8 Label::Object block (including thin tennis racquets,
+		// baseball bats, and hockey sticks smaller than maxLargeObjAreaSrcPx2) for Stage B active-strike verification.
+		ws.anyObjectContactBlocks.clear();
+		if (in.blockLabels != nullptr && in.guardGridW > 0 && in.guardGridH > 0)
+		{
+			const size_t gn = static_cast<size_t>(in.guardGridW) * static_cast<size_t>(in.guardGridH);
+			ws.anyObjectContactBlocks.assign(gn, 0u);
+			for (int gy = 0; gy < in.guardGridH; ++gy)
+			{
+				for (int gx = 0; gx < in.guardGridW; ++gx)
+				{
+					if (in.blockLabels[static_cast<size_t>(gy) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(gx)] !=
+						static_cast<uint8_t>(CameraModel::Label::Object))
+						continue;
+					for (int dy = -1; dy <= 1; ++dy)
+					{
+						const int ny = gy + dy;
+						if (ny < 0 || ny >= in.guardGridH) continue;
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							const int nx = gx + dx;
+							if (nx < 0 || nx >= in.guardGridW) continue;
+							ws.anyObjectContactBlocks[static_cast<size_t>(ny) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(nx)] = 1u;
+						}
+					}
+				}
+			}
+		}
 
 		// Camera registration uncertainty converted to input-sample gradient units: sigma_H_src / sourceScale.
 		const double sigmaHInSamples = std::fmax(0.0, rIn.camSigmaPx) / scale;
@@ -1424,14 +1464,18 @@ namespace FastObjects
 		const double growSigma = cfg.growSigma;
 		// Exact uniform per-sample floor for a streak triggering the 4x4 matched filter: k_seed / 4 = 1.0 sigma.
 		const double streakSampleSigma = seedSigma / static_cast<double>(kCellSizeHalfPx);
-		// Exact Bonferroni-calibrated 2x2 sub-quad threshold (M = 4 disjoint quads per 4x4 cell) and uniform per-sample floor k_quad / 2.
+		// Exact Bonferroni-calibrated 2x2 sub-quad (M = 4) and joint 4-sample directional line chord (M_tot = 14) thresholds.
 		const double quadSeedSigma = BonferroniSigmaForTrials(seedSigma, kSubQuadCount);
 		const double quadSampleSigma = quadSeedSigma / static_cast<double>(kSubQuadSizeHalfPx);
+		const double dirLineSeedSigma = BonferroniSigmaForTrials(seedSigma, kCombinedSubCellFilterTrials);
 		const double seedChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(seedSigma) : 0.0;
 		const double growChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(growSigma) : 0.0;
 		const double streakChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(streakSampleSigma) : 0.0;
 		const double quadSeedChi2Dof3 = hasChroma
 			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kSubQuadCount))
+			: 0.0;
+		const double dirLineSeedChi2Dof3 = hasChroma
+			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kCombinedSubCellFilterTrials))
 			: 0.0;
 		// Uniform 2x2 sub-quad chi2 scales by N_q = 4 (chi2_quad = 4 * chi2_sample), so per-sample floor is quadSeedChi2Dof3 / 4.
 		const double quadSampleChi2Dof3 = hasChroma
@@ -1467,6 +1511,14 @@ namespace FastObjects
 				double quadSumZCr[kSubQuadCount] = { 0.0, 0.0, 0.0, 0.0 };
 				uint16_t quadAct[kSubQuadCount] = { 0, 0, 0, 0 };
 				uint8_t quadHasBorder[kSubQuadCount] = { 0, 0, 0, 0 };
+				double dirSumZ[kDirLineChordCount] = {};
+				double dirSumZCb[kDirLineChordCount] = {};
+				double dirSumZCr[kDirLineChordCount] = {};
+				uint8_t dirAct[kDirLineChordCount] = {};
+				uint8_t dirPosSup[kDirLineChordCount] = {};
+				uint8_t dirNegSup[kDirLineChordCount] = {};
+				uint8_t dirChrSup[kDirLineChordCount] = {};
+				uint8_t dirHasBorder[kDirLineChordCount] = {};
 				uint16_t activeCnt = 0;
 				uint16_t growCnt = 0;
 
@@ -1547,6 +1599,27 @@ namespace FastObjects
 							if (chi2 >= quadSampleChi2Dof3) isQuadPx = true;
 						}
 
+						const int lx = hx - x0;
+						const int ly = hy - y0;
+						const uint16_t dMask = DirChordsForLocalXY(lx, ly);
+						const uint8_t isBdr = ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0) ? 1u : 0u;
+						for (int dc = 0; dc < kDirLineChordCount; ++dc)
+						{
+							if ((dMask & (1u << dc)) == 0u)
+								continue;
+							++dirAct[dc];
+							dirSumZ[dc] += zY;
+							if (isBdr) dirHasBorder[dc] = 1u;
+							if (zY >= streakSampleSigma) ++dirPosSup[dc];
+							else if (zY <= -streakSampleSigma) ++dirNegSup[dc];
+							if (hasChroma)
+							{
+								dirSumZCb[dc] += static_cast<double>(ws.signedResCb[idx]) / std::sqrt(std::fmax(hasGrainGrid ? diffVar : baseDiffVarCb, 1e-24));
+								dirSumZCr[dc] += static_cast<double>(ws.signedResCr[idx]) / std::sqrt(std::fmax(hasGrainGrid ? diffVar : baseDiffVarCr, 1e-24));
+								if (static_cast<double>(ws.chi2Map[idx]) >= streakChi2Dof3) ++dirChrSup[dc];
+							}
+						}
+
 						if (isSeed) ws.sampleMask[idx] |= kSampleSeed;
 						if (isGrow)
 						{
@@ -1607,9 +1680,38 @@ namespace FastObjects
 						}
 					}
 					desc.quadTrigMask = quadMask;
+					uint16_t dirMask = 0u;
+					if (cfg.enableDirectionalStreakFilter)
+					for (int dc = 0; dc < kDirLineChordCount; ++dc)
+					{
+						// Require all 4 chord samples valid, non-border, >= 3 continuous streak-eligible samples along the chord,
+						// and strict monopole agreement with the 4x4 cell sum (vetoing 1D court-line pan-aliasing dipoles).
+						if (dirAct[dc] == 4u && dirHasBorder[dc] == 0u)
+						{
+							const double zD = 0.5 * dirSumZ[dc]; // 1 / sqrt(4) = 0.5
+							desc.dirLineZ[dc] = static_cast<float>(zD);
+							const uint8_t sameSignSup = (zD >= 0.0) ? dirPosSup[dc] : dirNegSup[dc];
+							const bool lumaMono = (dirSumZ[dc] * sumSignedZ >= 0.5 * dirSumZ[dc] * dirSumZ[dc]);
+							bool dTrig = (sameSignSup >= 3u && std::fabs(zD) >= dirLineSeedSigma && lumaMono);
+							if (!dTrig && hasChroma && dirChrSup[dc] >= 3u)
+							{
+								const double zDCb = 0.5 * dirSumZCb[dc];
+								const double zDCr = 0.5 * dirSumZCr[dc];
+								const double dChi2 = zD * zD + zDCb * zDCb + zDCr * zDCr;
+								const double dot3 = dirSumZ[dc] * sumSignedZ + dirSumZCb[dc] * sumSignedZCb + dirSumZCr[dc] * sumSignedZCr;
+								const double norm2 = dirSumZ[dc] * dirSumZ[dc] + dirSumZCb[dc] * dirSumZCb[dc] + dirSumZCr[dc] * dirSumZCr[dc];
+								if (dChi2 >= dirLineSeedChi2Dof3 && dot3 >= 0.5 * norm2)
+									dTrig = true;
+							}
+							if (dTrig)
+								dirMask |= static_cast<uint16_t>(1u << dc);
+						}
+					}
+					desc.dirLineTrigMask = dirMask;
 					const bool anyQuadTrig = (quadMask != 0u);
+					const bool anyDirTrig = (dirMask != 0u);
 					const bool cellStreakTrig = (std::fabs(zCell) >= seedSigma) || (hasChroma && cellChi2 >= seedChi2Dof3);
-					const bool streakTrig = cellStreakTrig || anyQuadTrig;
+					const bool streakTrig = cellStreakTrig || anyQuadTrig || anyDirTrig;
 					const bool peakTrig = (maxAbsZ >= seedSigma) || (hasChroma && maxChi2 >= seedChi2Dof3);
 					desc.flags = kCellGuardOk;
 					if (peakTrig || streakTrig)
@@ -1621,6 +1723,11 @@ namespace FastObjects
 						{
 							desc.flags |= kCellQuadTrigger;
 							++out.subQuadTriggeredCells;
+						}
+						if (anyDirTrig)
+						{
+							desc.flags |= kCellDirLineTrigger;
+							++out.dirStreakTriggeredCells;
 						}
 						if (cellStreakTrig)
 							desc.flags |= kCellFullStreakTrigger;
@@ -1685,6 +1792,21 @@ namespace FastObjects
 								canSeed = true;
 						}
 					}
+					if (!canSeed && cell.dirLineTrigMask != 0u && ((sm & kSampleStreakEligible) != 0))
+					{
+						const uint16_t activeChords = static_cast<uint16_t>(cell.dirLineTrigMask & DirChordsForLocalXY(sx - x0, sy - y0));
+						if (activeChords != 0u)
+						{
+							for (int dc = 0; dc < kDirLineChordCount; ++dc)
+							{
+								if ((activeChords & (1u << dc)) != 0u && (hasChroma || ws.zMapY[seedIdx] * cell.dirLineZ[dc] > 0.0f))
+								{
+									canSeed = true;
+									break;
+								}
+							}
+						}
+					}
 					if (!canSeed)
 						continue;
 
@@ -1745,6 +1867,21 @@ namespace FastObjects
 										accept = true;
 								}
 							}
+							if (!accept && nc.dirLineTrigMask != 0u && ((nm & kSampleStreakEligible) != 0))
+							{
+								const uint16_t activeChords = static_cast<uint16_t>(nc.dirLineTrigMask & DirChordsForLocalXY(nx & 3, ny & 3));
+								if (activeChords != 0u)
+								{
+									for (int dc = 0; dc < kDirLineChordCount; ++dc)
+									{
+										if ((activeChords & (1u << dc)) != 0u && (hasChroma || ws.zMapY[nidx] * nc.dirLineZ[dc] > 0.0f))
+										{
+											accept = true;
+											break;
+										}
+									}
+								}
+							}
 							if (!accept)
 								continue;
 
@@ -1789,7 +1926,9 @@ namespace FastObjects
 					double sumChi2 = 0.0;
 					double sumBg = 0.0;
 					double peakSnr = 0.0;
+					double minCompSnr = 1e30;
 					bool nearLarge = false;
+					bool nearAnyObj = false;
 					bool touchedP8Split = false;
 					bool touchedLargeBorder = false;
 					int minHx = w, maxHx = -1, minHy = h, maxHy = -1;
@@ -1846,6 +1985,8 @@ namespace FastObjects
 						}
 						if (sampleSnr > peakSnr)
 							peakSnr = sampleSnr;
+						if (sampleSnr < minCompSnr)
+							minCompSnr = sampleSnr;
 
 						const double weight = samplePhotometricWeight(idx, hx, hy);
 						const double spx = (static_cast<double>(hx) + 0.5) * scale;
@@ -1860,6 +2001,13 @@ namespace FastObjects
 						const uint8_t smask = ws.sampleMask[idx];
 						if ((smask & kSampleNearLargeObj) != 0)
 							nearLarge = true;
+						if (!nearAnyObj && hasGuardGrid && !ws.anyObjectContactBlocks.empty())
+						{
+							const int gbx = (std::min)((std::max)(static_cast<int>(std::floor(spx * invGuardBlock)), 0), in.guardGridW - 1);
+							const int gby = (std::min)((std::max)(static_cast<int>(std::floor(spy * invGuardBlock)), 0), in.guardGridH - 1);
+							if (ws.anyObjectContactBlocks[static_cast<size_t>(gby) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(gbx)] != 0u)
+								nearAnyObj = true;
+						}
 						if ((smask & kSampleP8Split) != 0)
 							touchedP8Split = true;
 						if ((smask & kSampleLargeObjBorder) != 0)
@@ -1896,8 +2044,25 @@ namespace FastObjects
 					const double disc = std::sqrt(diff * diff + 4.0 * mxy * mxy);
 					const double lambda1 = 0.5 * (tr + disc);
 					const double lambda2 = std::fmax(0.0, 0.5 * (tr - disc));
-					const double rEst = 2.0 * std::sqrt(lambda2);
+					double rEst = 2.0 * std::sqrt(lambda2);
 					const double lEst = std::sqrt(12.0 * std::fmax(0.0, lambda1 - lambda2));
+					// Exact analytical Abel / semi-circular capsule dwell-profile truncation recovery on attenuated streaks:
+					// When a fast shutter-blurred ball (lEst > sqrt(4/3)*rEst) has peakSnr moderately close to the hysteresis floor
+					// minCompSnr, the tapered chord wings |y| > R*sqrt(1 - tauRel^2) fall below threshold. Correct transverse radius
+					// and conserved luma/chroma flux by exact closed-form ratios 4*J_2/J_0 and 4*J_0/pi (identity -> 1 at high SNR).
+					double capsuleFluxRestore = 1.0;
+					if (lEst > rEst * kElongationRatioMin && peakSnr > 1e-6 && minCompSnr > 0.0 && minCompSnr < peakSnr)
+					{
+						const double effThr = (std::min)(minCompSnr, growSigma);
+						const double tauRel = effThr / peakSnr;
+						if (tauRel > 0.35)
+						{
+							double varRatio = 1.0, fluxRatio = 1.0;
+							CapsuleTruncationMoments(tauRel, varRatio, fluxRatio);
+							rEst /= std::sqrt(varRatio);
+							capsuleFluxRestore = 1.0 / fluxRatio;
+						}
+					}
 					const double angle = 0.5 * std::atan2(2.0 * mxy, diff);
 					const double areaSrcPx2 = static_cast<double>(area) * scale * scale;
 					const double circularity = ComputeBlobCircularity(areaSrcPx2, lambda1, lambda2, rEst, lEst);
@@ -1993,7 +2158,7 @@ namespace FastObjects
 					blob.streakLenPx = static_cast<float>(lEst);
 					blob.streakAngleRad = static_cast<float>(angle);
 					// Scale integrated flux by (scale/2)^2 to match areaHalfPx so flux & avgContrast stay pyramid-scale-invariant (M5-AUD-L3).
-					blob.flux = static_cast<float>(sumFluxY * areaToHalfScale);
+					blob.flux = static_cast<float>(sumFluxY * capsuleFluxRestore * areaToHalfScale);
 					if (lumaIntSnr >= growSigma)
 						blob.polarity = (sumFluxY >= 0.0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
 					else
@@ -2006,11 +2171,12 @@ namespace FastObjects
 					{
 						blob.cbContrast = static_cast<float>(sumCb / static_cast<double>(area));
 						blob.crContrast = static_cast<float>(sumCr / static_cast<double>(area));
-						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr) * areaToHalfScale);
+						blob.chromaFlux = static_cast<float>(std::hypot(sumCb, sumCr) * capsuleFluxRestore * areaToHalfScale);
 						blob.chromaSigma = static_cast<float>(std::sqrt(0.5 * (baseDiffVarCb + baseDiffVarCr)));
 					}
 					blob.meanBgLuma = static_cast<float>(sumBg / static_cast<double>(area));
 					blob.nearLargeObject = nearLarge;
+					blob.nearObjectContact = nearLarge || nearAnyObj;
 					blob.samplePitchPx = in.sourceScale;
 					blob.circularity = static_cast<float>(circularity);
 					blob.nvofDispX = nvofDx;

@@ -99,6 +99,35 @@ namespace FastObjects
 		outY = p0y + phi * trk.vy;
 	}
 
+	// Evaluates whether point (x, y) lies inside an oriented shutter-integrated pill/capsule of minor radius `radiusPx`,
+	// deconvolved shutter travel `streakLenPx`, and sensor exposure axis `streakAngleRad` centered at (cx, cy).
+	// Total major extent is L_tot = 2 * radiusPx + max(0, streakLenPx) (centerline segment half-length = 0.5 * streakLenPx).
+	inline bool ShutterCapsuleContains(
+		float cx, float cy,
+		float radiusPx,
+		float streakLenPx,
+		float streakAngleRad,
+		float x, float y,
+		float extraRadiusPx = 0.0f)
+	{
+		const float r = (std::max)(radiusPx, 1.0f) + extraRadiusPx;
+		if (!(r > 0.0f))
+			return false;
+		if (!(streakLenPx > radiusPx))
+		{
+			const float dx = x - cx;
+			const float dy = y - cy;
+			return (dx * dx + dy * dy) <= (r * r);
+		}
+		const float halfChord = 0.5f * streakLenPx;
+		const float ex = std::cos(streakAngleRad);
+		const float ey = std::sin(streakAngleRad);
+		return DistanceSqToSegment(
+			x, y,
+			cx - halfChord * ex, cy - halfChord * ey,
+			cx + halfChord * ex, cy + halfChord * ey) <= (r * r);
+	}
+
 	// Checks whether point (x, y) lies inside a track's swept disocclusion hull (handling both single-leg
 	// capsules and two-leg Impulse hulls through the bounce vertex).
 	inline bool IsInsideSweptHull(const FastObjectTrack& trk, float x, float y, float extraRadiusPx = 0.0f)
@@ -175,11 +204,14 @@ namespace FastObjects
 			}
 			else
 			{
-				const float dx = ax - trk.cx;
-				const float dy = ay - trk.cy;
-				const float r = std::max(trk.radiusPx, 1.0f);
-				hitMask = (dx * dx + dy * dy <= r * r);
+				hitMask = ShutterCapsuleContains(trk.cx, trk.cy, trk.radiusPx, trk.streakLenPx, trk.streakAngleRad, ax, ay, 0.0f);
 			}
+
+			// Endpoint shutter-capsule footprints at t (p0) and t+1 (p1): includes elongated shutter-blur wings so
+			// frame t / t+1 streak tails are cleanly classified as disoccluded rather than blended as ghost wings.
+			const float rFoot = (std::max)(trk.disocclusionCapsule.radiusPx, (std::max)(trk.radiusPx, 1.0f));
+			const bool under0 = ShutterCapsuleContains(trk.cx, trk.cy, rFoot, trk.streakLenPx, trk.streakAngleRad, x, y, 0.0f);
+			const bool under1 = ShutterCapsuleContains(trk.cx + trk.vx, trk.cy + trk.vy, rFoot, trk.streakLenPx, trk.streakAngleRad, x, y, 0.0f);
 
 			if (hitMask)
 			{
@@ -191,15 +223,10 @@ namespace FastObjects
 					bestPy = py;
 				}
 			}
-			else if (IsInsideSweptHull(trk, x, y, 0.0f))
+			else if (under0 || under1 || IsInsideSweptHull(trk, x, y, 0.0f))
 			{
 				anyDisocc = true;
-				// M3: the phase-correct source side from the ball's footprints at t (p0) and t+1 (p1).
-				const float r = std::max(trk.disocclusionCapsule.radiusPx, std::max(trk.radiusPx, 1.0f));
-				const float d0x = x - trk.cx, d0y = y - trk.cy;
-				const float d1x = x - (trk.cx + trk.vx), d1y = y - (trk.cy + trk.vy);
-				const bool under0 = (d0x * d0x + d0y * d0y) <= r * r;
-				const bool under1 = (d1x * d1x + d1y * d1y) <= r * r;
+				// M3: the phase-correct source side from the ball's shutter-capsule footprints at t (p0) and t+1 (p1).
 				if (under0 && !under1) anyNext = true;
 				else if (under1 && !under0) anyPrev = true;
 				else if (under0 && under1) anyNeither = true;
@@ -276,13 +303,17 @@ namespace FastObjects
 			const float d = std::max(dilatePx, 0.0f) + 3.0f * std::max(trk.posSigmaPx, 0.0f);
 			if (IsInsideSweptHull(trk, x, y, d))
 				return true;
-			// Non-Valid tracks carry no capsule (zero-vector contract): protect the disc at the position estimate.
+			// Wave-2 bidirectional TD corridor: protect the measured backward t-1 -> t swept capsule (also valid in causal
+			// Predicted mode!) and the oriented shutter-streak pill at frame t so TD backward/recurrent carry never smears trails.
+			const float rBase = (std::max)(trk.radiusPx, 1.0f);
+			if (trk.hasBackVector)
 			{
-				const float r = std::max(trk.radiusPx, 1.0f) + d;
-				const float dx = x - trk.cx, dy = y - trk.cy;
-				if (dx * dx + dy * dy <= r * r)
+				const float rTot = rBase + d;
+				if (DistanceSqToSegment(x, y, trk.cx - trk.backVx, trk.cy - trk.backVy, trk.cx, trk.cy) <= rTot * rTot)
 					return true;
 			}
+			if (ShutterCapsuleContains(trk.cx, trk.cy, rBase, trk.streakLenPx, trk.streakAngleRad, x, y, d))
+				return true;
 			if (!trk.maskBox.Empty())
 			{
 				if (x >= static_cast<float>(trk.maskBox.left) - d &&

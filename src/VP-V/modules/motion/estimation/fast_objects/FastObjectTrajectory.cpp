@@ -776,6 +776,12 @@ namespace FastObjects
 					vx = isLeft ? cls.vMinusX : cls.vPlusX;
 					vy = (isLeft ? cls.vMinusY : cls.vPlusY) + cls.aySec2 * dt;
 				}
+				// Sensor exposure blur forms along total sensor-plane image velocity v_img = v_stab + v_cam (never world velocity alone).
+				if (s.hasCamFlow)
+				{
+					vx += s.camVxSec;
+					vy += s.camVySec;
+				}
 
 				const double spd = std::sqrt(vx * vx + vy * vy);
 				if (!(spd > 1e-3))
@@ -1014,8 +1020,12 @@ namespace FastObjects
 			// If such a smooth parabola has unphysical upward anti-gravity (a_y < -3*sigma), it must be rejected as Clutter.
 			if (chi2Bal <= Chi2Critical99(2 * n - 6))
 				unconstrainedBalPasses99 = true;
-			// Downward gravity consistency (y-down): a_y >= -3 * sigma_{a_y}.
-			const bool gravOk = (balAy >= -3.0 * balSigAy);
+			// Aerodynamic Kutta-Joukowski Magnus backspin lift + downward gravity envelope (y-down):
+			// For any regulated spherical sports ball in air, minimum Magnus radius of curvature R_curv = 2*m/(rho*A*C_L,max) >= 2*W_FOV,
+			// while downward broadcast gravity contributes >= 1.0 * H_pic px/s^2. Thus net upward acceleration (a_y < 0) can occur
+			// ONLY when horizontal kinetic energy overcomes gravity: a_y >= min(0, H_pic - v_x^2 / (2 * W_pic)) - 3 * sigma_{a_y}.
+			const double magnusLiftFloorAy = (std::min)(0.0, picH - (balVx * balVx) / (std::max)(2.0 * picW, 1.0));
+			const bool gravOk = (balAy >= magnusLiftFloorAy - 3.0 * balSigAy);
 			if (gravOk && aMag <= maxPhysAccelPxSec2 && vMag <= maxSpeedPxSec)
 			{
 				okBal = true;
@@ -1033,7 +1043,8 @@ namespace FastObjects
 		{
 			for (int splitK = 1; splitK <= n - 3; ++splitK)
 			{
-				const bool nearObj = samples[splitK].nearLargeObject || samples[splitK + 1].nearLargeObject;
+				const bool nearObj = samples[splitK].nearLargeObject || samples[splitK + 1].nearLargeObject ||
+					samples[splitK].nearObjectContact || samples[splitK + 1].nearObjectContact;
 				for (int gMode = 0; gMode < ((n >= 5) ? 2 : 1); ++gMode)
 				{
 					const bool withGrav = (gMode == 1);
@@ -1066,6 +1077,63 @@ namespace FastObjects
 					{
 						bicImp = candBic;
 						bestImp = cand;
+					}
+				}
+			}
+
+			// Wave-2 Zero-Lag Post-Bounce Streak-Ray Intersection (splitK = n - 2, 1 post-bounce point with informative shutter streak):
+			// Pre-bounce leg [0..n-2] (>= 3 points, >= 6 coords) determines incoming ray p_-(tau); post-bounce sample n-1 supplies
+			// centroid x_{n-1} + shutter tangent e_{n-1} (2*n + 1 >= 9 scalar observations for d = 7 parameters -> remDof >= 2).
+			const WindowSample& sPost = samples[n - 1];
+			const WindowSample& sPreLast = samples[n - 2];
+			if (!(bicImp < 1e29) && sPost.streakLenPx >= 2.0 * (std::max)(1.0, sPost.radiusPx))
+			{
+				SampleWeights swPre;
+				BuildSampleWeights(samples, n - 1, swPre);
+				double preP0x = 0.0, preP0y = 0.0, preVx = 0.0, preVy = 0.0, chi2Pre = 1e30;
+				if (FitLinearCV(samples, n - 1, swPre, preP0x, preP0y, preVx, preVy, chi2Pre) &&
+					chi2Pre <= Chi2Critical99(2 * (n - 1) - 4))
+				{
+					// Solve ray intersection: (preP0 + preV * tau_s) - x_{n-1} parallel to post-bounce world streak axis.
+					double ex = sPost.streakDirX;
+					double ey = sPost.streakDirY;
+					const double cross = preVx * ey - preVy * ex;
+					if (std::fabs(cross) > 1e-3 * std::hypot(preVx, preVy))
+					{
+						const double rx = sPost.x - preP0x;
+						const double ry = sPost.y - preP0y;
+						const double tauS = (rx * ey - ry * ex) / cross;
+						if (tauS > sPreLast.tauSec + 1e-5 && tauS < sPost.tauSec - 1e-5)
+						{
+							const double impX = preP0x + preVx * tauS;
+							const double impY = preP0y + preVy * tauS;
+							const double dtPost = sPost.tauSec - tauS;
+							const double vPx = (sPost.x - impX) / dtPost;
+							const double vPy = (sPost.y - impY) / dtPost;
+							const double vMinMag = std::hypot(preVx, preVy);
+							const double vPlsMag = std::hypot(vPx, vPy);
+							const double dvMag = std::hypot(vPx - preVx, vPy - preVy);
+							const double sigPost = std::sqrt(0.5 * (sPost.covXX + sPost.covYY));
+							const double sigV = (kSqrt2 * sigPost) / (std::max)(sPost.tauSec - sPreLast.tauSec, 1e-4);
+							const bool nearObj = sPreLast.nearLargeObject || sPost.nearLargeObject ||
+								sPreLast.nearObjectContact || sPost.nearObjectContact;
+							const bool energyOk = (vPlsMag <= vMinMag + 3.0 * sigV) || nearObj;
+							if (energyOk && vMinMag <= maxSpeedPxSec && vPlsMag <= maxSpeedPxSec && dvMag > 3.0 * sigV)
+							{
+								bestImp.ok = true;
+								bestImp.tauS = tauS;
+								bestImp.psX = impX;
+								bestImp.psY = impY;
+								bestImp.vMinusX = preVx;
+								bestImp.vMinusY = preVy;
+								bestImp.vPlusX = vPx;
+								bestImp.vPlusY = vPy;
+								bestImp.sharedAy = 0.0; bestImp.splitIndex = n - 2;
+								bestImp.chi2 = chi2Pre;
+								bestImp.dofParams = 7;
+								bicImp = chi2Pre + 7.0 * log2N;
+							}
+						}
 					}
 				}
 			}
@@ -1557,10 +1625,15 @@ namespace FastObjects
 			}
 			if (needStep && !haveStep)
 				continue;
-			if (!IsBallLike(cb, stepX, stepY) || !IsBallLike(pb, stepX, stepY))
+			const double rawStepX = static_cast<double>(cb.cx) - static_cast<double>(pb.cx);
+			const double rawStepY = static_cast<double>(cb.cy) - static_cast<double>(pb.cy);
+			const bool worldMoved = !needStep || (std::hypot(stepX, stepY) >= (std::max)(1.0, static_cast<double>(cb.radiusPx)));
+			if (!worldMoved ||
+				!(IsBallLike(cb, stepX, stepY) || IsBallLike(cb, rawStepX, rawStepY)) ||
+				!(IsBallLike(pb, stepX, stepY) || IsBallLike(pb, rawStepX, rawStepY)))
 				continue;
-			const bool strongSnr = (cb.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
-				pb.peakSnr >= static_cast<float>(kIsolatedWakeSigma));
+			const bool strongSnr = (EffectiveMotionBlurSnr(cb) >= static_cast<float>(kIsolatedWakeSigma) &&
+				EffectiveMotionBlurSnr(pb) >= static_cast<float>(kIsolatedWakeSigma));
 			const bool corroborated = cur.nvofSupported || cur.templateVerified || t.templateVerified;
 			if (strongSnr || corroborated)
 				return true;
@@ -1640,10 +1713,39 @@ namespace FastObjects
 					if (dtPrev > 0.0)
 					{
 						const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
-						const double vx = (static_cast<double>(lastPt.blob.cx) - static_cast<double>(prevPt.blob.cx)) / dtPrev;
-						const double vy = (static_cast<double>(lastPt.blob.cy) - static_cast<double>(prevPt.blob.cy)) / dtPrev;
-						px = static_cast<double>(lastPt.blob.cx) + vx * totalDt;
-						py = static_cast<double>(lastPt.blob.cy) + vy * totalDt;
+						double basePrevX = static_cast<double>(prevPt.blob.cx);
+						double basePrevY = static_cast<double>(prevPt.blob.cy);
+						CameraModel::Params hPrevToLast;
+						double camVarTmp = 0.0;
+						if (ComposeHomographyBetween(prevPt.frameIndex, lastPt.frameIndex, hPrevToLast, camVarTmp))
+						{
+							const int pSlot = FindRingSlot(prevPt.frameIndex);
+							const int lSlot = FindRingSlot(lastPt.frameIndex);
+							const double pCx = (pSlot >= 0 && !ring_[pSlot].picture.Empty()) ? ring_[pSlot].picture.CentreX() : picCx;
+							const double pCy = (pSlot >= 0 && !ring_[pSlot].picture.Empty()) ? ring_[pSlot].picture.CentreY() : picCy;
+							const double lCx = (lSlot >= 0 && !ring_[lSlot].picture.Empty()) ? ring_[lSlot].picture.CentreX() : picCx;
+							const double lCy = (lSlot >= 0 && !ring_[lSlot].picture.Empty()) ? ring_[lSlot].picture.CentreY() : picCy;
+							double pmx = 0.0, pmy = 0.0;
+							CameraModel::Apply(hPrevToLast, basePrevX - pCx, basePrevY - pCy, &pmx, &pmy);
+							basePrevX = pmx + lCx;
+							basePrevY = pmy + lCy;
+						}
+						const double vxStab = (static_cast<double>(lastPt.blob.cx) - basePrevX) / dtPrev;
+						const double vyStab = (static_cast<double>(lastPt.blob.cy) - basePrevY) / dtPrev;
+						const double sx = static_cast<double>(lastPt.blob.cx) + vxStab * totalDt;
+						const double sy = static_cast<double>(lastPt.blob.cy) + vyStab * totalDt;
+						if (camPrevUsable)
+						{
+							double mx = 0.0, my = 0.0;
+							CameraModel::Apply(camPrevToCur, sx - picCx, sy - picCy, &mx, &my);
+							px = mx + picCx;
+							py = my + picCy;
+						}
+						else
+						{
+							px = sx;
+							py = sy;
+						}
 					}
 				}
 				else if (camPrevUsable)
@@ -1688,6 +1790,33 @@ namespace FastObjects
 			if (obs.blockLabels && obs.blockLabels[gidx] == static_cast<uint8_t>(CameraModel::Label::Object))
 				return true;
 			return false;
+		}
+
+		// Wave-2 thin static mesh / goalpost / court-net partial-occlusion detector:
+		// Thin stadium structures (tennis nets, goalposts, hockey glass stanchions) stay Label::Camera in 16x16 P8 blocks
+		// yet exhibit sharp local contrast edges |grad Y| >= 0.08 full-scale that attenuate or slice a passing ball's 3-frame residual.
+		bool IsPointOnHighContrastStaticStructure(const FrameObservation& obs, const Config& cfg, double sx, double sy)
+		{
+			if (obs.assocLumaW < 3 || obs.assocLumaH < 3 || !(obs.assocLumaScale > 0.0f))
+				return false;
+			const bool hasF = (obs.assocLumaCur != nullptr);
+			const bool hasU = (!hasF && obs.assocLumaCurU16 != nullptr);
+			if (!hasF && !hasU)
+				return false;
+			const int hx = static_cast<int>(std::floor(sx / static_cast<double>(obs.assocLumaScale)));
+			const int hy = static_cast<int>(std::floor(sy / static_cast<double>(obs.assocLumaScale)));
+			if (hx < 1 || hx >= obs.assocLumaW - 1 || hy < 1 || hy >= obs.assocLumaH - 1)
+				return false;
+			const double fullScale = (cfg.lumaFullScale > 0.0) ? cfg.lumaFullScale : 1.0;
+			auto rd = [&](int x, int y) -> double {
+				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(obs.assocLumaW) + static_cast<size_t>(x);
+				return hasF ? (static_cast<double>(obs.assocLumaCur[idx]) / fullScale)
+					: (static_cast<double>(obs.assocLumaCurU16[idx]) * (1.0 / 65535.0));
+			};
+			const double gx = 0.5 * (rd(hx + 1, hy) - rd(hx - 1, hy));
+			const double gy = 0.5 * (rd(hx, hy + 1) - rd(hx, hy - 1));
+			// Elementary 1/8 full-scale local contrast gradient threshold across 2 working samples (net cord / goalpost / bright line).
+			return std::hypot(gx, gy) >= 0.125;
 		}
 
 		// M7-3: Overdetermined (DOF >= 1) 2-frame high-SNR streak-aligned airborne birth promotion.
@@ -1777,8 +1906,6 @@ namespace FastObjects
 			// causal shutter bound (streakLenPx <= 1.25*d + 2.0), and consistent shutter speed across the pair
 			// (max(L0, L1) <= 2.0 * min(L0, L1)) so waving hands and random-walk confetti cannot mimic fast serves.
 			constexpr double kCos30 = 0.8660254037844386;
-			const double ux = dx / dist;
-			const double uy = dy / dist;
 			double minAlign = 1.0;
 			bool streakPathOk = true;
 			const WindowSample* pairSamples[2] = { &s0, &s1 };
@@ -1791,13 +1918,18 @@ namespace FastObjects
 					streakPathOk = false;
 					break;
 				}
+				const double expDx = s.hasCamFlow ? (dx + s.camVxSec * dt) : dx;
+				const double expDy = s.hasCamFlow ? (dy + s.camVySec * dt) : dy;
+				const double expDist = (std::max)(1e-6, std::hypot(expDx, expDy));
+				const double ux = expDx / expDist;
+				const double uy = expDy / expDist;
 				const double align = std::fabs(ux * s.streakDirX + uy * s.streakDirY);
 				if (align < kCos30)
 				{
 					streakPathOk = false;
 					break;
 				}
-				if (s.streakLenPx > 1.25 * dist + 2.0)
+				if (s.streakLenPx > 1.25 * expDist + 2.0)
 				{
 					streakPathOk = false;
 					break;
@@ -1993,13 +2125,30 @@ namespace FastObjects
 				ws.covXY += pt.lensVarPx2 * lax * lay;
 				ws.covYY += pt.lensVarPx2 * lay * lay;
 			}
+			const double ex0 = std::cos(static_cast<double>(pt.blob.streakAngleRad));
+			const double ey0 = std::sin(static_cast<double>(pt.blob.streakAngleRad));
+			double ex = jac[0] * ex0 + jac[1] * ey0;
+			double ey = jac[2] * ex0 + jac[3] * ey0;
+			const double eNorm = std::hypot(ex, ey);
+			if (eNorm > 1e-6) { ex /= eNorm; ey /= eNorm; } else { ex = 1.0; ey = 0.0; }
 			ws.radiusPx = static_cast<double>(pt.blob.radiusPx);
 			ws.streakLenPx = static_cast<double>(pt.blob.streakLenPx);
-			ws.streakDirX = std::cos(static_cast<double>(pt.blob.streakAngleRad));
-			ws.streakDirY = std::sin(static_cast<double>(pt.blob.streakAngleRad));
+			ws.streakDirX = ex;
+			ws.streakDirY = ey;
 			ws.intSnr = static_cast<double>(pt.blob.intSnr);
 			ws.overlapsMask = pt.blob.overlapsOverlay || pt.blob.overlapsWater;
 			ws.nearLargeObject = pt.blob.nearLargeObject;
+			ws.nearObjectContact = pt.blob.nearObjectContact;
+			if (rSlot >= 0 && ring_[rSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
+			{
+				double cdx = 0.0, cdy = 0.0;
+				CameraModel::Displacement(InvertHomography(ring_[rSlot].camPrevToCur), relX, relY, &cdx, &cdy);
+				const double cVx = -cdx / pt.dtFromPrevSec;
+				const double cVy = -cdy / pt.dtFromPrevSec;
+				ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
+				ws.camVySec = jac[2] * cVx + jac[3] * cVy;
+				ws.hasCamFlow = true;
+			}
 		}
 		if (winCount < 3)
 			return;
@@ -2097,9 +2246,11 @@ namespace FastObjects
 			// kOcclusionCoastSec (M4: 4 f at 60p, 2 f at 30p, from the measured dt; ring-capped) so a caught ball retires promptly.
 			// Unknown dt -> cap 0 -> an occluded track expires (never an assumed rate).
 			const uint32_t occlusionCap = FramesForSeconds(kOcclusionCoastSec, latestDt, 1u, static_cast<uint32_t>(kWindowBackMax));
+			const bool sprtTerminated = (trk.confirmed && trk.sprtConfirmedOnce && trk.sprtLlr <= WaldSprtTerminateBound());
 			const bool expire = (!trk.confirmed && trk.historyCount < 2) ||
 				(!trk.confirmed && trk.coastFrames > 2) ||
 				(trk.occludedByP8 && trk.occludedCoastFrames > occlusionCap) ||
+				sprtTerminated ||
 				(trk.coastElapsedSec > cfg.coastMaxSec);
 			if (expire)
 			{
@@ -2119,6 +2270,8 @@ namespace FastObjects
 		debugRejectCount_ = 0;
 		lastBirthsRefused_ = 0;
 		lastTemplateRejected_ = 0;
+		lastBounceAssociations_ = 0;
+		lastSprtOccludedCoasts_ = 0;
 		const FrameObservation& curObs = ring_[latestSlot];
 		const uint32_t blobCount = std::min(curObs.blobCount, kMaxBlobs);   // VPV-FALLBACK none: array bound (Stage A already counts droppedBlobs)
 		const double picW = curObs.picture.Empty() ? 1920.0 : static_cast<double>(curObs.picture.Width());
@@ -2144,6 +2297,7 @@ namespace FastObjects
 		bool pairNvofSupported[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairLensCorroborated[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairUsedLensTolerance[kMaxTracksHardCap][kMaxBlobs] = {};
+		bool pairUsedBounceGate[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensVar[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensAxisX[kMaxTracksHardCap][kMaxBlobs] = {};
 		double pairLensAxisY[kMaxTracksHardCap][kMaxBlobs] = {};
@@ -2217,14 +2371,12 @@ namespace FastObjects
 					const double fitCy = (fitSlot >= 0 && !ring_[fitSlot].picture.Empty()) ? ring_[fitSlot].picture.CentreY() : curCy;
 					const double relFx = trk.fittedX - fitCx;
 					const double relFy = trk.fittedY - fitCy;
-					double fMx = 0.0, fMy = 0.0;
-					CameraModel::Apply(hFitToCur, relFx, relFy, &fMx, &fMy);
-					double jac[4];
-					HomographyJacobian(hFitToCur, relFx, relFy, jac);
-					const double vxMapped = jac[0] * trk.fittedVxSec + jac[1] * trk.fittedVySec;
-					const double vyMapped = jac[2] * trk.fittedVxSec + jac[3] * trk.fittedVySec;
-					const double axMapped = jac[0] * trk.fittedAxSec2 + jac[1] * trk.fittedAySec2;
-					const double ayMapped = jac[2] * trk.fittedAxSec2 + jac[3] * trk.fittedAySec2;
+					double fMx = 0.0, fMy = 0.0, vxMapped = 0.0, vyMapped = 0.0, axMapped = 0.0, ayMapped = 0.0;
+					HomographyPushforwardKinematics(
+						hFitToCur, relFx, relFy,
+						trk.fittedVxSec, trk.fittedVySec,
+						trk.fittedAxSec2, trk.fittedAySec2,
+						fMx, fMy, vxMapped, vyMapped, axMapped, ayMapped);
 
 					px = (fMx + curCx) + vxMapped * dtFit + 0.5 * axMapped * dtFit * dtFit;
 					py = (fMy + curCy) + vyMapped * dtFit + 0.5 * ayMapped * dtFit * dtFit;
@@ -2442,6 +2594,8 @@ namespace FastObjects
 
 				double dKin2 = 0.0;
 				double dKin2Lens = 0.0;
+				bool bounceGateOk = false;
+				double dKin2Bounce = kForbiddenCost;
 				bool usedProjGate = false;
 				if (isSeedSinglePoint)
 				{
@@ -2469,21 +2623,28 @@ namespace FastObjects
 							}
 					}
 
-					// If either blob is motion-blur elongated, require displacement direction to align with streak axis!
+					// If either blob is motion-blur elongated, require raw sensor displacement (or stabilized displacement)
+					// to align with the sensor exposure streak axis (handles fast whip-pans perpendicular to ball flight).
 					if (dist2 > 4.0)
 					{
 						const double ux = dx / dist;
 						const double uy = dy / dist;
+						const double rawDx = static_cast<double>(b.cx) - static_cast<double>(lastPt.blob.cx);
+						const double rawDy = static_cast<double>(b.cy) - static_cast<double>(lastPt.blob.cy);
+						const double rawDist = std::hypot(rawDx, rawDy);
+						const double rux = (rawDist > 1e-6) ? (rawDx / rawDist) : ux;
+						const double ruy = (rawDist > 1e-6) ? (rawDy / rawDist) : uy;
 						auto checkStreakSeed = [&](const BlobCandidate& sb) -> bool
 						{
 							if (!(sb.streakLenPx > sb.radiusPx))
 								return true;
-							if (!ResidualOrientationInformative(dist, sb.radiusPx, sb.streakLenPx))
+							if (!ResidualOrientationInformative((std::max)(dist, rawDist), sb.radiusPx, sb.streakLenPx))
 								return true;   // residual lenses across the motion: orientation says nothing about the path
 							const double ex = std::cos(static_cast<double>(sb.streakAngleRad));
 							const double ey = std::sin(static_cast<double>(sb.streakAngleRad));
-							const double dot = std::fabs(ux * ex + uy * ey);
-							return dot >= 0.5; // Within 60 deg (exact cos(pi/3) = 1/2)
+							const double dotStab = std::fabs(ux * ex + uy * ey);
+							const double dotRaw = std::fabs(rux * ex + ruy * ey);
+							return (std::max)(dotStab, dotRaw) >= 0.5; // Within 60 deg (exact cos(pi/3) = 1/2)
 						};
 						if (!checkStreakSeed(b) || !checkStreakSeed(lastPt.blob))
 							{
@@ -2535,8 +2696,59 @@ namespace FastObjects
 							}
 						}
 					}
-					// Fast kinematic pre-reject before Stage B.5 template correlation (impossible even with lens corroboration).
-					if (std::fmin(dKin2, dKin2Lens) > kChi2Dof2_99)
+					// Wave-2 Newtonian Passive Restitution Bounce Gate for confirmed adjacent-frame tracks:
+					// Under any passive elastic impact tau_s = t_{k-1} + xi*dt (xi in [0, 1]) with ||v_+|| <= ||v_-||,
+					// by the triangle inequality ||p(t_k) - p(t_{k-1})|| <= ||v_-||*dt. When smooth prediction fails chi^2(2, 0.99),
+					// keep confirmed tracks unbroken across court/board/goalpost bounces if b lies inside the restitution disc AND is
+					// corroborated by post-bounce shutter-streak ray intersection xi in (0, 1) (or contact nearObjectContact).
+					if (std::fmin(dKin2, dKin2Lens) > kChi2Dof2_99 &&
+						trk.confirmed && trk.coastFrames == 0u && !polarityFlipped &&
+						lastPt.frameIndex + 1u == curObs.frameIndex && stepMag > 4.0 * rLens)
+					{
+						const double bxStep = static_cast<double>(b.cx) - lMappedX;
+						const double byStep = static_cast<double>(b.cy) - lMappedY;
+						const double bStepDist = std::hypot(bxStep, byStep);
+						const double posSig = std::sqrt(totalVar);
+						const bool nearContact = b.nearLargeObject || b.nearObjectContact || lastPt.blob.nearLargeObject || lastPt.blob.nearObjectContact;
+						const double maxReach = (nearContact ? 1.5 : 1.0) * stepMag + 3.0 * posSig;
+						if (bStepDist <= maxReach && bStepDist >= 2.0 * rLens)
+						{
+							bool rayHit = false;
+							double rayErr2 = 0.0;
+							if (b.streakLenPx >= 2.0f * (std::max)(1.0f, b.radiusPx))
+							{
+								const double ex = std::cos(static_cast<double>(b.streakAngleRad));
+								const double ey = std::sin(static_cast<double>(b.streakAngleRad));
+								const double cross = stepX * ey - stepY * ex;
+								if (std::fabs(cross) > 1e-3 * stepMag)
+								{
+									const double xi = (bxStep * ey - byStep * ex) / cross;
+									if (xi > 0.02 && xi < 0.98)
+									{
+										const double impX = lMappedX + xi * stepX;
+										const double impY = lMappedY + xi * stepY;
+										const double postLeg = std::hypot(static_cast<double>(b.cx) - impX, static_cast<double>(b.cy) - impY);
+										const double impliedPostStep = postLeg / (1.0 - xi);
+										if (impliedPostStep <= (nearContact ? 1.75 : 1.05) * stepMag + 3.0 * posSig &&
+											static_cast<double>(b.streakLenPx) <= 1.25 * impliedPostStep + 2.0 * rLens)
+										{
+											rayHit = true;
+											// Moderate bounded cost (< kChi2Dof2_99 = 9.21) so smooth continuation always wins if present.
+											rayErr2 = 4.5 + 2.0 * (postLeg / (std::max)(stepMag, 1.0));
+										}
+									}
+								}
+							}
+							if (rayHit)
+							{
+								bounceGateOk = true;
+								dKin2Bounce = (std::min)(rayErr2, kChi2Dof2_99 - 0.5);
+							}
+						}
+					}
+
+					// Fast kinematic pre-reject before Stage B.5 template correlation (impossible even with lens/bounce corroboration).
+					if (std::fmin(std::fmin(dKin2, dKin2Lens), dKin2Bounce) > kChi2Dof2_99)
 					{
 						diagReject(6);
 						continue;
@@ -2592,6 +2804,7 @@ namespace FastObjects
 				const bool lensCorroborated = inLensRegime && (templateOk || nvofOk);
 				bool usedLensTolerance = lensCorroborated;
 
+				bool usedBounceGate = false;
 				if (!isSeedSinglePoint)
 				{
 					if ((lensCorroborated || priorLensPropVar > 0.0) && dKin2Lens < dKin2)
@@ -2599,6 +2812,11 @@ namespace FastObjects
 						dKin2 = dKin2Lens;
 						if (lensCorroborated)
 							usedLensTolerance = true;
+					}
+					if (dKin2 > kChi2Dof2_99 && bounceGateOk)
+					{
+						dKin2 = dKin2Bounce;
+						usedBounceGate = true;
 					}
 					if (dKin2 > kChi2Dof2_99)
 					{
@@ -2722,6 +2940,24 @@ namespace FastObjects
 				pairNvofSupported[m][k] = nvofOk;
 				pairLensCorroborated[m][k] = lensCorroborated;
 				pairUsedLensTolerance[m][k] = usedLensTolerance;
+				pairUsedBounceGate[m][k] = usedBounceGate;
+				// Wave-2 Poisson spatial point-process clutter intensity penalty on unconfirmed births in busy multi-blob frames:
+				if (!trk.confirmed && blobCount > StormCeilingFor(cfg))
+				{
+					const double gateRad = 3.0 * (std::max)(predStd[m], 4.0 * (std::max)(1.0, static_cast<double>(b.radiusPx)));
+					const double gateRad2 = gateRad * gateRad;
+					uint32_t localNeighbors = 0u;
+					for (uint32_t j = 0; j < blobCount; ++j)
+					{
+						if (j == k) continue;
+						const double ndx = static_cast<double>(curObs.blobs[j].cx) - static_cast<double>(b.cx);
+						const double ndy = static_cast<double>(curObs.blobs[j].cy) - static_cast<double>(b.cy);
+						if (ndx * ndx + ndy * ndy <= gateRad2)
+							++localNeighbors;
+					}
+					if (localNeighbors >= 2u)
+						cost[m][k] += 2.0 * std::log(1.0 + static_cast<double>(localNeighbors));
+				}
 				pairLensVar[m][k] = lensCorroborated ? lensVar : 0.0;
 				pairLensAxisX[m][k] = lensAxisX;
 				pairLensAxisY[m][k] = lensAxisY;
@@ -2821,10 +3057,23 @@ namespace FastObjects
 				pt.polarityFlipped = pairPolarityFlip[m][k];
 				pt.lensCorroborated = pairLensCorroborated[m][k];
 				pt.usedLensTolerance = pairUsedLensTolerance[m][k];
+				pt.bounceRestitutionUsed = pairUsedBounceGate[m][k];
+				if (pt.bounceRestitutionUsed)
+					++lastBounceAssociations_;
 				pt.lensVarPx2 = pairLensVar[m][k];
 				pt.lensAxisX = pairLensAxisX[m][k];
 				pt.lensAxisY = pairLensAxisY[m][k];
 				pt.valid = true;
+				// Sequential Wald SPRT log-likelihood ratio update: excess photometric SNR + chi^2(2) kinematic innovation LLR.
+				{
+					const double snrCap = (std::min)(8.0, (std::max)(cfg.growSigma, static_cast<double>(b.intSnr)));
+					const double llrSnr = 0.5 * (snrCap * snrCap - cfg.growSigma * cfg.growSigma);
+					const double llrKin = 0.5 * (kChi2Dof2_99 - (std::min)(kChi2Dof2_99, pt.nis));
+					const double sprtA = WaldSprtConfirmBound();
+					trk.sprtLlr = (std::min)(sprtA, trk.sprtLlr + (std::max)(0.5, 0.5 * llrSnr + llrKin));
+					if (trk.confirmed && trk.sprtLlr >= sprtA)
+						trk.sprtConfirmedOnce = true;
+				}
 				if (pt.polarityFlipped)
 					trk.polarityFlipSurvived = true;
 				if (pt.templateVerified)
@@ -2872,17 +3121,32 @@ namespace FastObjects
 				// Unassociated track: increment coast counters; pruning runs AFTER AttemptImpulseStitching.
 				++trk.coastFrames;
 				trk.coastElapsedSec += std::fmax(0.0, curObs.dtFromPrevSec);
-				// M7-2: Detect whether a confirmed track's predicted centroid entered a P8 player/excluded mask.
+				// M7-2 + Wave-2 Wald SPRT occlusion-aware coasting: detect P8 player/excluded masks AND thin high-contrast
+				// static stadium structures (tennis nets, goalposts, glass stanchions) at predicted centroid.
+				bool sprtOccluded = false;
 				if (trk.confirmed && predValid[m])
 				{
 					const bool predInP8 = IsPointOccludedByP8(curObs, predX[m], predY[m]);
 					const bool nearBorder = (trk.coastFrames == 1 && trk.historyCount > 0 &&
 						trk.history[trk.historyCount - 1].blob.nearLargeObject);
+					const bool onThinStructure = IsPointOnHighContrastStaticStructure(curObs, cfg, predX[m], predY[m]);
 					if (predInP8 || nearBorder || trk.occludedByP8)
 					{
 						trk.occludedByP8 = true;
 						++trk.occludedCoastFrames;
+						sprtOccluded = true;
 					}
+					else if (onThinStructure)
+					{
+						sprtOccluded = true;
+					}
+				}
+				if (trk.confirmed)
+				{
+					const double missProb = sprtOccluded ? kSprtOccludedMissProb : kSprtOpenAirMissProb;
+					trk.sprtLlr += std::log(missProb);
+					if (sprtOccluded)
+						++lastSprtOccludedCoasts_;
 				}
 			}
 		}
@@ -2986,6 +3250,8 @@ namespace FastObjects
 				nt.history[0].nis = 0.0;
 				nt.history[0].crossingAmbiguous = false;
 				nt.history[0].valid = true;
+				const double seedSnrCap = (std::min)(8.0, (std::max)(cfg.growSigma, static_cast<double>(b.intSnr)));
+				nt.sprtLlr = (std::min)(0.5 * WaldSprtConfirmBound(), 0.25 * (seedSnrCap * seedSnrCap - cfg.growSigma * cfg.growSigma));
 			}
 		}
 		lastHotspotSuppressed_ = suppressed;
@@ -3090,11 +3356,22 @@ namespace FastObjects
 						ws.covXX = sig * sig + camVar;
 						ws.covXY = 0.0;
 						ws.covYY = sig * sig + camVar;
+						double jac[4];
+						HomographyJacobian(hToCur, pt.blob.cx - pCx, pt.blob.cy - pCy, jac);
+						const double ex0 = std::cos(static_cast<double>(pt.blob.streakAngleRad));
+						const double ey0 = std::sin(static_cast<double>(pt.blob.streakAngleRad));
+						double ex = jac[0] * ex0 + jac[1] * ey0;
+						double ey = jac[2] * ex0 + jac[3] * ey0;
+						const double eNorm = std::hypot(ex, ey);
+						if (eNorm > 1e-6) { ex /= eNorm; ey /= eNorm; } else { ex = 1.0; ey = 0.0; }
 						ws.radiusPx = pt.blob.radiusPx;
 						ws.streakLenPx = pt.blob.streakLenPx;
+						ws.streakDirX = ex;
+						ws.streakDirY = ey;
 						ws.intSnr = pt.blob.intSnr;
 						ws.overlapsMask = pt.blob.overlapsOverlay || pt.blob.overlapsWater;
 						ws.nearLargeObject = pt.blob.nearLargeObject;
+						ws.nearObjectContact = pt.blob.nearObjectContact;
 					}
 					return true;
 				};
@@ -3291,6 +3568,17 @@ namespace FastObjects
 				ws.intSnr = static_cast<double>(pt.blob.intSnr);
 				ws.overlapsMask = pt.blob.overlapsOverlay || pt.blob.overlapsWater;
 				ws.nearLargeObject = pt.blob.nearLargeObject;
+				ws.nearObjectContact = pt.blob.nearObjectContact;
+				if (pSlot >= 0 && ring_[pSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
+				{
+					double cdx = 0.0, cdy = 0.0;
+					CameraModel::Displacement(InvertHomography(ring_[pSlot].camPrevToCur), relX, relY, &cdx, &cdy);
+					const double cVx = -cdx / pt.dtFromPrevSec;
+					const double cVy = -cdy / pt.dtFromPrevSec;
+					ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
+					ws.camVySec = jac[2] * cVx + jac[3] * cVy;
+					ws.hasCamFlow = true;
+				}
 				winHistIdx[winCount] = h;
 
 				if (pt.frameIndex == targetFrameIndex)
@@ -3539,6 +3827,10 @@ namespace FastObjects
 				outTrk.flags |= TrackFlags::kTemplateVerified;
 			if (trk.polarityFlipSurvived || (targetPtIdx >= 0 && trk.history[targetPtIdx].polarityFlipped))
 				outTrk.flags |= TrackFlags::kPolarityFlipSurvived;
+			if (trk.sprtConfirmedOnce)
+				outTrk.flags |= TrackFlags::kSprtConfirmed;
+			if (targetPtIdx >= 0 && trk.history[targetPtIdx].bounceRestitutionUsed)
+				outTrk.flags |= TrackFlags::kBounceRestitutionAssoc;
 			if (targetPtIdx >= 0 && trk.history[targetPtIdx].usedLensTolerance)
 				++outSet.diag.lensCorroboratedAssociations;
 			if (trk.polarityFlipStitched)
@@ -3692,8 +3984,81 @@ namespace FastObjects
 			}
 		}
 
+		// Wave-2 Collinear Co-Moving Periodic Lattice Rejection (scrolling LED stadium boards / scoreboard tickers):
+		// If K >= 3 resolved LinearGlide tracks share a common non-zero velocity vector (||v_i - v_j||^2 <= chi^2(2, 0.99)*sigma_v^2)
+		// AND their centroids lie in single-file collinear formation along that velocity axis (|(p_j - p_i) x v_hat| <= 2*r_max + 3*sigma_p),
+		// veto the entire LED ticker train as Clutter, count visibly in diag.periodicLatticeRejected, and heat the hotspot auto-mask.
+		{
+			bool latticeVeto[kMaxTracksHardCap] = {};
+			for (uint32_t i = 0; i < outSet.count; ++i)
+			{
+				const FastObjectTrack& ti = outSet.tracks[i];
+				if (ti.type != TrajectoryType::LinearGlide)
+					continue;
+				const double spdI = std::hypot(static_cast<double>(ti.velXPerSec), static_cast<double>(ti.velYPerSec));
+				if (!(spdI > 1.0))
+					continue;
+				const double vHatX = static_cast<double>(ti.velXPerSec) / spdI;
+				const double vHatY = static_cast<double>(ti.velYPerSec) / spdI;
+				const double dtRef = (std::max)(static_cast<double>(ti.pairSeconds), 1.0 / 120.0);
+				const double sigVi = (std::max)(15.0, (kSqrt2 * (std::max)(1.0, static_cast<double>(ti.posSigmaPx))) / dtRef);
+
+				uint32_t members[kMaxTracksHardCap];
+				uint32_t mCnt = 0u;
+				members[mCnt++] = i;
+				for (uint32_t j = 0; j < outSet.count; ++j)
+				{
+					if (j == i) continue;
+					const FastObjectTrack& tj = outSet.tracks[j];
+					if (tj.type != TrajectoryType::LinearGlide)
+						continue;
+					const double dvx = static_cast<double>(tj.velXPerSec) - static_cast<double>(ti.velXPerSec);
+					const double dvy = static_cast<double>(tj.velYPerSec) - static_cast<double>(ti.velYPerSec);
+					const double sigVj = (std::max)(15.0, (kSqrt2 * (std::max)(1.0, static_cast<double>(tj.posSigmaPx))) / dtRef);
+					if (dvx * dvx + dvy * dvy > kChi2Dof2_99 * (sigVi * sigVi + sigVj * sigVj))
+						continue;
+					const double dpx = static_cast<double>(tj.cx) - static_cast<double>(ti.cx);
+					const double dpy = static_cast<double>(tj.cy) - static_cast<double>(ti.cy);
+					const double perp = std::fabs(dpx * vHatY - dpy * vHatX);
+					const double along = std::fabs(dpx * vHatX + dpy * vHatY);
+					const double rMax = (std::max)(static_cast<double>(ti.radiusPx), static_cast<double>(tj.radiusPx));
+					const double sigP = (std::max)(1.0, std::hypot(static_cast<double>(ti.posSigmaPx), static_cast<double>(tj.posSigmaPx)));
+					if (perp <= 2.0 * rMax + 3.0 * sigP && along >= 2.0 * rMax)
+						members[mCnt++] = j;
+				}
+				if (mCnt >= 3u)
+				{
+					for (uint32_t q = 0u; q < mCnt; ++q)
+						latticeVeto[members[q]] = true;
+				}
+			}
+			uint32_t writeIdx = 0u;
+			for (uint32_t i = 0; i < outSet.count; ++i)
+			{
+				if (latticeVeto[i])
+				{
+					++outSet.diag.periodicLatticeRejected;
+					++outSet.diag.clutterRejected;
+					++lastPeriodicLatticeRejected_;
+					if (cfg.enableHotspotAutoMask && !targetObs.picture.Empty())
+						AddHotspotHeat(outSet.tracks[i].cx, outSet.tracks[i].cy, targetObs.picture, 1.0f);
+					tracks_[outSrcTrackIdx[i]].confirmed = false;
+					continue;
+				}
+				if (writeIdx != i)
+				{
+					outSet.tracks[writeIdx] = outSet.tracks[i];
+					outSrcTrackIdx[writeIdx] = outSrcTrackIdx[i];
+				}
+				++writeIdx;
+			}
+			outSet.count = writeIdx;
+		}
+
 		// Enforce strict zero-vector emission contract for non-Valid tracks and tally final diagnostics.
 		outSet.diag.templateRejectedAssociations = lastTemplateRejected_;
+		outSet.diag.bounceRestitutionAssociations = lastBounceAssociations_;
+		outSet.diag.sprtOccludedCoasts = lastSprtOccludedCoasts_;
 		outSet.diag.validTracks = 0;
 		outSet.diag.uncertainTracks = 0;
 		outSet.diag.coastingTracks = 0;

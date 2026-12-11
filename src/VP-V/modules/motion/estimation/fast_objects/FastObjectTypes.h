@@ -31,6 +31,8 @@ namespace FastObjects
 	constexpr int kCellSizeHalfPx = 4;                         // 4x4 half-luma tile = 8x8 source px
 	constexpr int kSubQuadSizeHalfPx = kCellSizeHalfPx / 2;    // 2x2 disjoint sub-quad inside each 4x4 cell
 	constexpr int kSubQuadCount = (kCellSizeHalfPx / kSubQuadSizeHalfPx) * (kCellSizeHalfPx / kSubQuadSizeHalfPx); // M = 4 disjoint 2x2 sub-quads
+	constexpr int kDirLineChordCount = 10;                     // 4 horizontal + 4 vertical + 2 main/anti-diagonal 4-sample chords in 4x4 cell
+	constexpr int kCombinedSubCellFilterTrials = kSubQuadCount + kDirLineChordCount; // M = 14 joint sub-cell Bonferroni trials
 	constexpr uint32_t kMaxActiveCells = 256;                  // Base GPU->CPU compact tier (258 x 16 B = 4,128 B/slot -> 16,784 B total)
 	constexpr uint32_t kMaxActiveCellsCeiling = 2048;          // Area-scaled ceiling (2050 x 16 B = 32,800 B/slot -> 131,472 B expanded)
 	constexpr double kClutterOverflowAreaFrac = 0.02;          // 2% active picture area cap (1/50 elementary ratio: 256@<=540p, 288@720p, ~648@1080p, 2048@4K)
@@ -111,6 +113,11 @@ namespace FastObjects
 	constexpr double kHotspotDecaySec = 2.0;                   // 2.0 s exponential decay for clutter hotspots
 	constexpr double kManeuverAccelHeightFracPerSec2 = 1.0;    // 1.0 * H_pic px/s^2 broadcast gravity scale
 	constexpr float kDefaultMinConfidence = 0.25f;             // Elementary 1/4 floor (> g_NIS(chi2(2,0.99))=0.165)
+	// Wald (1945) Sequential Probability Ratio Test bounds: false-track confirmation alpha <= 10^-6, missed-track termination beta = 10^-2.
+	constexpr double kSprtFalseTrackAlpha = 1e-6;
+	constexpr double kSprtMissedTrackBeta = 1e-2;
+	constexpr double kSprtOpenAirMissProb = 0.10;              // Open-air miss tail outside 3-sigma hysteresis gate
+	constexpr double kSprtOccludedMissProb = 0.75;             // P8 player / thin net-mesh partial-occlusion miss probability
 
 	// -------------------------------------------------------------------------
 	// Exact Chi-Squared Statistical Helpers (Rule 1: zero hand-fitted tables)
@@ -335,6 +342,44 @@ namespace FastObjects
 		return x;
 	}
 
+	// Exact Wald (1945) SPRT upper confirmation boundary A = ln((1 - beta) / alpha) and lower termination boundary B = ln(beta / (1 - alpha)).
+	inline double WaldSprtConfirmBound(double alpha = kSprtFalseTrackAlpha, double beta = kSprtMissedTrackBeta)
+	{
+		const double a = (std::min)((std::max)(alpha, 1e-15), 0.25);
+		const double b = (std::min)((std::max)(beta, 1e-15), 0.25);
+		return std::log((1.0 - b) / a);
+	}
+
+	inline double WaldSprtTerminateBound(double alpha = kSprtFalseTrackAlpha, double beta = kSprtMissedTrackBeta)
+	{
+		const double a = (std::min)((std::max)(alpha, 1e-15), 0.25);
+		const double b = (std::min)((std::max)(beta, 1e-15), 0.25);
+		return std::log(b / (1.0 - a));
+	}
+
+	// Exact analytical Abel / semi-circular shutter-capsule dwell-profile truncation ratios at relative threshold tauRel = z_thr / z_peak in [0, 1):
+	// For a disc of radius R integrated along a motion-blur streak, transverse dwell profile is proportional to sqrt(1 - u^2) for u = y / R.
+	// Thresholding at tauRel clips support to |u| <= u_max = sqrt(1 - tauRel^2), attenuating transverse variance by 4 * J_2(u_max) / J_0(u_max)
+	// and integrated flux by 4 * J_0(u_max) / pi, where J_0(u) = int_0^u sqrt(1 - s^2) ds and J_2(u) = int_0^u s^2 sqrt(1 - s^2) ds.
+	inline void CapsuleTruncationMoments(double tauRel, double& outVarRatio, double& outFluxRatio)
+	{
+		if (!(tauRel > 0.0))
+		{
+			outVarRatio = 1.0;
+			outFluxRatio = 1.0;
+			return;
+		}
+		const double t = (std::min)(tauRel, 0.92);
+		const double u2 = (std::max)(0.0, 1.0 - t * t);
+		const double u = std::sqrt(u2);
+		const double root = std::sqrt((std::max)(0.0, 1.0 - u2)); // = t
+		const double as = std::asin((std::min)(1.0, u));
+		const double j0 = 0.5 * (u * root + as);
+		const double j2 = 0.125 * (as - u * root * (1.0 - 2.0 * u2));
+		outVarRatio = (j0 > 1e-9) ? (std::min)(1.0, (std::max)(0.25, (4.0 * j2) / j0)) : 1.0;
+		outFluxRatio = (std::min)(1.0, (std::max)(0.25, (4.0 * j0) / kPi));
+	}
+
 	// -------------------------------------------------------------------------
 	// Core Enums & Bitmasks
 	// -------------------------------------------------------------------------
@@ -405,6 +450,8 @@ namespace FastObjects
 		constexpr uint32_t kRecoveredFromP8Split = 1u << 13; // Recovered from P8 Object mask via NVOF velocity split / high-SNR border
 		constexpr uint32_t kTemplateVerified = 1u << 14; // Stage B.5 masked template correlation supported association
 		constexpr uint32_t kPolarityFlipSurvived = 1u << 15; // Confirmed track survived patterned-ball polarity flip
+		constexpr uint32_t kSprtConfirmed = 1u << 16;    // Multi-frame Wald SPRT log-likelihood ratio reached confirmation bound A
+		constexpr uint32_t kBounceRestitutionAssoc = 1u << 17; // Associated across sharp bounce via Newtonian passive restitution disc
 	}
 
 	// -------------------------------------------------------------------------
@@ -582,6 +629,47 @@ namespace FastObjects
 		return r;
 	}
 
+	// Exact second-order projective kinematic pushforward under 3x3 homography p (picture-centred coordinates):
+	// For y(t) = N(x(t)) / w(x(t)) with N(x) = A x + b and w(x) = c^T x + d:
+	//   y'  = J_H(x) v,   J_H(x) = (A - y c^T) / w
+	//   y'' = J_H(x) a - 2 * ((c^T v) / w) * y'
+	// Eliminates O(10^3 px/s^2) perspective whip-pan acceleration bias at 5 FMA operations.
+	inline bool HomographyPushforwardKinematics(
+		const CameraModel::Params& p,
+		double x, double y,
+		double vx, double vy,
+		double ax, double ay,
+		double& outX, double& outY,
+		double& outVx, double& outVy,
+		double& outAx, double& outAy)
+	{
+		const double nx = p.h[0] * x + p.h[1] * y + p.h[2];
+		const double ny = p.h[3] * x + p.h[4] * y + p.h[5];
+		const double w = p.h[6] * x + p.h[7] * y + p.h[8];
+		if (!CameraModel::IsFiniteBits(w) || !(std::fabs(w) > 1e-12))
+		{
+			outX = x; outY = y;
+			outVx = vx; outVy = vy;
+			outAx = ax; outAy = ay;
+			return false;
+		}
+		const double iw = 1.0 / w;
+		const double u = nx * iw;
+		const double v = ny * iw;
+		const double j0 = (p.h[0] - p.h[6] * u) * iw;
+		const double j1 = (p.h[1] - p.h[7] * u) * iw;
+		const double j2 = (p.h[3] - p.h[6] * v) * iw;
+		const double j3 = (p.h[4] - p.h[7] * v) * iw;
+		outX = u;
+		outY = v;
+		outVx = j0 * vx + j1 * vy;
+		outVy = j2 * vx + j3 * vy;
+		const double wDotOverW = (p.h[6] * vx + p.h[7] * vy) * iw;
+		outAx = (j0 * ax + j1 * ay) - 2.0 * wDotOverW * outVx;
+		outAy = (j2 * ax + j3 * ay) - 2.0 * wDotOverW * outVy;
+		return true;
+	}
+
 	// -------------------------------------------------------------------------
 	// Data Products: BlobCandidate, FastObjectTrack, Diagnostics, TrackSet
 	// -------------------------------------------------------------------------
@@ -606,7 +694,8 @@ namespace FastObjects
 		bool hasChroma = false;
 		bool overlapsOverlay = false;  // Touched P8 Label::Overlay
 		bool overlapsWater = false;    // Touched CE-WATER waterProb >= 0.5
-		bool nearLargeObject = false;  // Within 2*r + blockSize of a large P8 Label::Object (active strike check)
+		bool nearLargeObject = false;  // Within 2*r + blockSize of a large P8 Label::Object (player limb mask)
+		bool nearObjectContact = false;// Adjacent to any P8 Label::Object block (includes thin racquets / sticks / bats for active strike check)
 		float samplePitchPx = 1.0f;    // Working-plane sample spacing in source px (2.0 for P1, 4.0 for Q4; 1.0 for direct synthetic unit tests)
 		float circularity = 1.0f;      // Derived compactness in [0, 1] (min(minor/major, areaFill); 1.0 for direct synthetic unit tests)
 		float nvofDispX = 0.0f;        // Sampled P7 NVOF total displacement (model + res) at blob centroid (source px)
@@ -627,9 +716,19 @@ namespace FastObjects
 	//  - the streak lies along d, within the ellipse's own axis uncertainty: a minor radius r over a major length L blurs
 	//    the axis by atan2(2 r, L), so |cos(axis - angle(d))| >= cos(atan2(2 r, L)). The axis is undirected, hence |cos|.
 	// An articulating limb bar (elongated, strong, but moving ACROSS its axis or slower than its length) fails both tests.
+	// Radiometric flux conservation under shutter blur: peak pixel contrast attenuates as D / (D + L_s), while matched-filter
+	// integrated SNR scales with conserved excess flux. A blurred streak with L_est >= 2 * r_est whose pixel peak exceeds kGrowSigma
+	// and integrated SNR exceeds kIsolatedWakeSigma carries the radiometric energy of an unblurred >= 6-sigma ball.
+	inline float EffectiveMotionBlurSnr(const BlobCandidate& b)
+	{
+		if (b.streakLenPx >= 2.0f * b.radiusPx && b.peakSnr >= static_cast<float>(kGrowSigma))
+			return (std::max)(b.peakSnr, b.intSnr);
+		return b.peakSnr;
+	}
+
 	inline bool StreakIsMotionBlur(const BlobCandidate& b, double dispX, double dispY)
 	{
-		if (!(b.streakLenPx > b.radiusPx) || !(b.peakSnr >= static_cast<float>(kIsolatedWakeSigma)))
+		if (!(b.streakLenPx > b.radiusPx) || !(EffectiveMotionBlurSnr(b) >= static_cast<float>(kIsolatedWakeSigma)))
 			return false;
 		const double speed = std::hypot(dispX, dispY);
 		if (!(speed >= static_cast<double>(b.streakLenPx)))
@@ -644,7 +743,8 @@ namespace FastObjects
 	// no motion evidence, so the streak is NOT a ball candidate (it falls to the moderately-blurred storm-count rule).
 	inline bool StreakIsMotionBlur(const BlobCandidate& b)
 	{
-		return b.hasNvofVector && b.streakLenPx > b.radiusPx && b.peakSnr >= static_cast<float>(kIsolatedWakeSigma) &&
+		return b.hasNvofVector && b.streakLenPx > b.radiusPx &&
+			EffectiveMotionBlurSnr(b) >= static_cast<float>(kIsolatedWakeSigma) &&
 			b.nvofResSpeedPx >= b.streakLenPx;
 	}
 
@@ -749,9 +849,13 @@ namespace FastObjects
 		uint32_t templateRejectedAssociations = 0; // M9: Stage B.5 masked template mismatches penalized/rejected
 		uint32_t asyncQueueDrops = 0;      // M9: Stage B async worker queue drops (Rule 4 visible counter)
 		uint32_t subQuadTriggeredCells = 0;        // Det-M1: 4x4 cells triggered by Bonferroni 2x2 sub-quad matched filter
+		uint32_t dirStreakTriggeredCells = 0;      // Wave-2: 4x4 cells triggered by Bonferroni 4-sample directional line chord filter
 		uint32_t lensCorroboratedAssociations = 0; // Det-M1: Stage B associations aided by corroborated lens/bg-shift tolerance
 		uint32_t corroboratedTwoFrameBirths = 0;   // Det-M1: Stage B 2-frame sharp-ball births via NVOF + template corroboration
 		uint32_t polarityFlipStitches = 0;         // Det-M1: Stage B impulse stitches surviving confirmed polarity flip / occlusion gap
+		uint32_t periodicLatticeRejected = 0;      // Wave-2: co-moving collinear LED ad-board / periodic lattice tracks rejected
+		uint32_t bounceRestitutionAssociations = 0;// Wave-2: sharp bounces kept continuous via Newtonian passive restitution disc
+		uint32_t sprtOccludedCoasts = 0;           // Wave-2: Wald SPRT occlusion-protected coasting steps (P8 / net-ridge structure)
 
 		std::string StatusLine() const
 		{
@@ -883,6 +987,7 @@ namespace FastObjects
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
 		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
 		bool enableSteadyMadReuse = false;                         // Reuse GPU MAD on steady non-cut frames (refreshed every kWindowAheadMax frames)
+		bool enableDirectionalStreakFilter = false;                // Wave-2 Stage A 4-sample directional chord filter (CPU opt-in until GPU parity lands)
 		// TEST / EVALUATION REFERENCE ONLY (owner ruling 2026-11-28, audit H2). A private 2-DOF global-translation camera search that
 		// fills pairs the shared camera (P7) called unusable. It breaks the one-motion-source rule, so it is OFF by default and stays
 		// off in production; it exists so the truth-set evaluation has a camera while the shared camera is not yet accepted. Every

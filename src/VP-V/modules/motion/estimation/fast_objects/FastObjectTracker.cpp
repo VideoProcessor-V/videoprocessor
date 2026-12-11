@@ -280,6 +280,7 @@ namespace FastObjects
 		out.diag.p8SplitRecoveries = d.p8SplitRecoveries;
 		out.diag.largeBallNvofAccepted = d.largeBallNvofAccepted;
 		out.diag.subQuadTriggeredCells = d.subQuadTriggeredCells;
+		out.diag.dirStreakTriggeredCells = d.dirStreakTriggeredCells;
 		out.diag.clutterOverflowCount = totalClutterOverflows_;
 		out.diag.stormSuppressed = StormSuppressed();
 		out.diag.quietFrames = quietFrames_;
@@ -1696,6 +1697,7 @@ namespace FastObjects
 		rec.p8SplitRecoveries = stageA.p8SplitRecoveries;
 		rec.largeBallNvofAccepted = stageA.largeBallNvofAccepted;
 		rec.subQuadTriggeredCells = stageA.subQuadTriggeredCells;
+		rec.dirStreakTriggeredCells = stageA.dirStreakTriggeredCells;
 		rec.dormantP7ScoutUsed = dormantP7ScoutUsed;
 		rec.dormantQ4Heartbeat = dormantQ4Heartbeat;
 		if (gpuTileMeta)

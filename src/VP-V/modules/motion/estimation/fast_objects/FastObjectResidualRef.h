@@ -131,7 +131,9 @@ namespace FastObjects
 		uint16_t activeCount = 0;  // Valid unmasked samples in cell
 		uint8_t flags = 0;         // Bit 0: active cell, Bit 1: matched-filter streak/quad trigger, Bit 2: guard ok, Bit 3: 2x2 sub-quad trigger, Bit 4: full 4x4 streak trigger
 		uint8_t quadTrigMask = 0;  // Bits 0..3: which disjoint 2x2 sub-quads triggered the Bonferroni matched filter
+		uint16_t dirLineTrigMask = 0; // Bits 0..3: rows 0..3, Bits 4..7: cols 0..3, Bit 8: main diag, Bit 9: anti-diag
 		float quadZ[kSubQuadCount] = { 0.0f, 0.0f, 0.0f, 0.0f }; // Signed 2x2 sub-quad matched-filter z-scores
+		float dirLineZ[kDirLineChordCount] = {}; // Signed 4-sample directional line chord matched-filter z-scores
 	};
 
 	struct ResidualOutput
@@ -153,6 +155,7 @@ namespace FastObjects
 		uint32_t p8SplitRecoveries = 0;    // M9: blobs recovered via P8 NVOF split or high-SNR border erosion
 		uint32_t largeBallNvofAccepted = 0;// M9: near balls (> kMaxMinorAxisFrac) accepted via circularity + P2 NVOF support
 		uint32_t subQuadTriggeredCells = 0;// Det-M1: 4x4 cells triggered by Bonferroni 2x2 sub-quad matched filter
+		uint32_t dirStreakTriggeredCells = 0; // Wave-2: 4x4 cells triggered by Bonferroni 4-sample directional line filter
 
 		void Clear()
 		{
@@ -172,6 +175,7 @@ namespace FastObjects
 			p8SplitRecoveries = 0;
 			largeBallNvofAccepted = 0;
 			subQuadTriggeredCells = 0;
+			dirStreakTriggeredCells = 0;
 		}
 	};
 
@@ -200,6 +204,7 @@ namespace FastObjects
 		std::vector<uint8_t> largeObjectBorderBlocks; // M9: outer 1-block boundary of large components with genuine interior (high-SNR ball recovery)
 		std::vector<uint8_t> p8SplitBlocks;           // M9: small Object blocks split off from a large Object via P7 NVOF velocity/angle discontinuity
 		std::vector<uint8_t> nearLargeObjectBlocks;
+		std::vector<uint8_t> anyObjectContactBlocks;
 		std::vector<int> bfsQueue;
 		std::vector<int> componentIndices;
 		std::vector<float> madScratch;
