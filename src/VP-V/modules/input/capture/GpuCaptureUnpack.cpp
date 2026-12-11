@@ -3,6 +3,7 @@
 #include <pch.h>
 #include <VP-V/modules/input/capture/GpuCaptureUnpack.h>
 #include <VP-V/modules/input/capture/CaptureUnpackGlsl.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <DebugLog.h>
@@ -59,6 +60,59 @@ if (g.x < pairs && g.y < frame_height) {
     imageStore(dst_uv, ivec2(g.x, g.y), vec4(cu_u16(b.x << 8), cu_u16(b.z << 8), 0.0, 1.0));
 }
 )GLSL";
+
+	// P010 / P210 / P016: plane 0 holds 16-bit Y words (rows 0..frame_height-1),
+	// plane 1 holds interleaved 16-bit CbCr pairs (rows frame_height..frame_height+chroma_height-1).
+	const char* const TWO_PLANE_16_BODY = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.x < pairs && g.y < frame_height) {
+    uint wy = cu_word(g.x, g.y);
+    uint mask = uint(word_mask);
+    uint y0 = (wy & 65535u) & mask;
+    uint y1 = ((wy >> 16) & 65535u) & mask;
+    imageStore(dst_y, ivec2(2 * g.x, g.y), vec4(cu_u16(y0), 0.0, 0.0, 1.0));
+    if (2 * g.x + 1 < frame_width)
+        imageStore(dst_y, ivec2(2 * g.x + 1, g.y), vec4(cu_u16(y1), 0.0, 0.0, 1.0));
+    if (g.y < chroma_height) {
+        uint wuv = cu_word(g.x, frame_height + g.y);
+        uint cb = (wuv & 65535u) & mask;
+        uint cr = ((wuv >> 16) & 65535u) & mask;
+        imageStore(dst_uv, ivec2(g.x, g.y), vec4(cu_u16(cb), cu_u16(cr), 0.0, 1.0));
+    }
+}
+)GLSL";
+
+	// NV12: plane 0 holds 8-bit Y bytes (rows 0..frame_height-1),
+	// plane 1 holds interleaved 8-bit CbCr byte pairs (rows frame_height..frame_height+chroma_height-1).
+	const char* const NV12_BODY = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.x < pairs && g.y < frame_height) {
+    int wx = g.x >> 1;
+    bool hi = (g.x & 1) != 0;
+    uvec4 by = cu_bytes(wx, g.y);
+    uint y0 = hi ? by.z : by.x;
+    uint y1 = hi ? by.w : by.y;
+    imageStore(dst_y, ivec2(2 * g.x, g.y), vec4(cu_u16(y0 << 8), 0.0, 0.0, 1.0));
+    if (2 * g.x + 1 < frame_width)
+        imageStore(dst_y, ivec2(2 * g.x + 1, g.y), vec4(cu_u16(y1 << 8), 0.0, 0.0, 1.0));
+    if (g.y < chroma_height) {
+        uvec4 buv = cu_bytes(wx, frame_height + g.y);
+        uint cb = hi ? buv.z : buv.x;
+        uint cr = hi ? buv.w : buv.y;
+        imageStore(dst_uv, ivec2(g.x, g.y), vec4(cu_u16(cb << 8), cu_u16(cr << 8), 0.0, 1.0));
+    }
+}
+)GLSL";
+
+	const char* EncodingLabel(VideoFrameEncoding encoding) noexcept
+	{
+		if (encoding == VideoFrameEncoding::V210) return "V210";
+		if (encoding == VideoFrameEncoding::P010) return "P010";
+		if (encoding == VideoFrameEncoding::P210) return "P210";
+		if (encoding == Vpv::FileEncoding::kNv12) return "NV12";
+		if (encoding == Vpv::FileEncoding::kP016) return "P016";
+		return "UYVY/HDYC";
+	}
 }
 
 GpuCaptureUnpack::GpuCaptureUnpack(pl_log log, pl_gpu gpuIn)
@@ -90,16 +144,33 @@ GpuCaptureUnpack::~GpuCaptureUnpack()
 bool GpuCaptureUnpack::Supports(VideoFrameEncoding encoding)
 {
 	return encoding == VideoFrameEncoding::V210 || encoding == VideoFrameEncoding::UYVY ||
-		encoding == VideoFrameEncoding::HDYC;
+		encoding == VideoFrameEncoding::HDYC || encoding == VideoFrameEncoding::P010 ||
+		encoding == VideoFrameEncoding::P210 || encoding == Vpv::FileEncoding::kNv12 ||
+		encoding == Vpv::FileEncoding::kP016;
 }
 
 VideoFrameFormatterOutputContract GpuCaptureUnpack::Contract(VideoFrameEncoding encoding)
 {
-	// As CV210toP210 ({limited, 10, 6}) and CUYVYtoP210 ({limited, 8, 8}).
+	// Matches CV210toP210 / P010 / P210 ({limited, 10, 6}), CUYVYtoP210 / NV12 ({limited, 8, 8}),
+	// and CTwoPlane420VideoFrameFormatter P016 ({limited, 16, 0}).
 	VideoFrameFormatterOutputContract contract;
 	contract.sampleRange = VideoFrameSampleRange::LIMITED;
-	contract.colorDepth = encoding == VideoFrameEncoding::V210 ? 10 : 8;
-	contract.bitShift = encoding == VideoFrameEncoding::V210 ? 6 : 8;
+	if (encoding == Vpv::FileEncoding::kP016)
+	{
+		contract.colorDepth = 16;
+		contract.bitShift = 0;
+	}
+	else if (encoding == VideoFrameEncoding::V210 || encoding == VideoFrameEncoding::P010 ||
+		encoding == VideoFrameEncoding::P210)
+	{
+		contract.colorDepth = 10;
+		contract.bitShift = 6;
+	}
+	else
+	{
+		contract.colorDepth = 8;
+		contract.bitShift = 8;
+	}
 	return contract;
 }
 
@@ -111,14 +182,20 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 	if (forceFail) { error = "forced by VP_TEST_CAPTURE_UNPACK_FAIL"; return false; }
 	if (!gpu || !dispatch) { error = "no GPU"; return false; }
 	if (!Supports(encoding)) { error = "unsupported encoding"; return false; }
-	if ((!data && !uploaded) || width <= 0 || height <= 0 || (width & 1) || rowBytes % 4 != 0)
+	const bool twoPlane420 = Vpv::FileEncoding::IsTwoPlane420(encoding);
+	const bool twoPlane422 = encoding == VideoFrameEncoding::P210;
+	if ((!data && !uploaded) || width <= 0 || height <= 0 || (width & 1) ||
+		(twoPlane420 && (height & 1)) || rowBytes % 4 != 0)
 	{
 		error = "bad frame geometry";
 		return false;
 	}
-	const size_t needed = encoding == VideoFrameEncoding::V210 ?
-		static_cast<size_t>((width + 5) / 6) * 16 : static_cast<size_t>(width) * 2;
+	const size_t needed = encoding == VideoFrameEncoding::V210
+		? static_cast<size_t>((width + 5) / 6) * 16
+		: (encoding == Vpv::FileEncoding::kNv12 ? static_cast<size_t>(width) : static_cast<size_t>(width) * 2);
 	if (rowBytes < needed) { error = "row shorter than the frame"; return false; }
+	const int chromaHeight = twoPlane420 ? (height / 2) : height;
+	const int rawRows = twoPlane420 ? (height + chromaHeight) : (twoPlane422 ? (2 * height) : height);
 	// The raw bytes, as they are.
 	pl_fmt rgba8 = VpvGpu::RawRgba8Format(gpu);
 	pl_fmt r16 = VpvGpu::Unorm16Linear(gpu, 1);
@@ -126,11 +203,11 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 	if (!rgba8 || !r16 || !rg16) { error = "no rgba8 / storable r16 / rg16 format"; return false; }
 	if (!uploaded)
 	{
-		const pl_tex_params rawParams = VpvGpu::MakeRawUploadParams(static_cast<int>(rowBytes / 4), height, rgba8);
+		const pl_tex_params rawParams = VpvGpu::MakeRawUploadParams(static_cast<int>(rowBytes / 4), rawRows, rgba8);
 		if (!pl_tex_recreate(gpu, &raw, &rawParams)) { error = "cannot create the raw texture"; return false; }
 		if (!VpvGpu::UploadPlane(gpu, raw, data, rowBytes)) { error = "raw upload failed"; return false; }
 	}
-	else if (uploaded->params.w != static_cast<int>(rowBytes / 4) || uploaded->params.h != height)
+	else if (uploaded->params.w != static_cast<int>(rowBytes / 4) || uploaded->params.h != rawRows)
 	{
 		error = "the uploaded frame's size differs";
 		return false;
@@ -142,7 +219,7 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 		return pl_tex_recreate(gpu, tex, &params);
 	};
 	const int pairs = width / 2;
-	if (!plane(&planes[0], width, height, r16) || !plane(&planes[1], pairs, height, rg16))
+	if (!plane(&planes[0], width, height, r16) || !plane(&planes[1], pairs, chromaHeight, rg16))
 	{
 		error = "cannot create the planes";
 		return false;
@@ -151,15 +228,36 @@ bool GpuCaptureUnpack::Unpack(VideoFrameEncoding encoding, const void* data, siz
 		VpvGpu::Sampled("raw", source),
 		VpvGpu::Storage("dst_y", planes[0]),
 		VpvGpu::Storage("dst_uv", planes[1]) };
-	const pl_shader_var variables[3] = {
+	const int wordMask = (encoding == Vpv::FileEncoding::kP016) ? 0xFFFF : 0xFFC0;
+	const pl_shader_var variables[5] = {
 		{ pl_var_int("pairs"), &pairs, false },
 		{ pl_var_int("frame_width"), &width, false },
-		{ pl_var_int("frame_height"), &height, false } };
-	const char* desc = encoding == VideoFrameEncoding::V210 ? "VideoProcessor capture: V210 to P210 (GPU)" :
-		"VideoProcessor capture: UYVY to P210 (GPU)";
+		{ pl_var_int("frame_height"), &height, false },
+		{ pl_var_int("chroma_height"), &chromaHeight, false },
+		{ pl_var_int("word_mask"), &wordMask, false } };
+	const char* body = UYVY_BODY;
+	const char* desc = "VideoProcessor capture: UYVY to P210 (GPU)";
+	int numVars = 3;
+	if (encoding == VideoFrameEncoding::V210)
+	{
+		body = V210_BODY;
+		desc = "VideoProcessor capture: V210 to P210 (GPU)";
+	}
+	else if (encoding == Vpv::FileEncoding::kNv12)
+	{
+		body = NV12_BODY;
+		desc = "VideoProcessor capture: NV12 to P010/RG16 (GPU)";
+		numVars = 4;
+	}
+	else if (twoPlane420 || twoPlane422)
+	{
+		body = TWO_PLANE_16_BODY;
+		desc = twoPlane420 ? "VideoProcessor capture: TwoPlane420 to R16/RG16 (GPU)"
+			: "VideoProcessor capture: P210 to R16/RG16 (GPU)";
+		numVars = 5;
+	}
 	const VpvGpu::PassStatus st = VpvGpu::PassDetailed(dispatch, desc, CaptureUnpackGlsl::kHeader,
-		encoding == VideoFrameEncoding::V210 ? V210_BODY : UYVY_BODY,
-		descriptors, 3, variables, 3, (pairs + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
+		body, descriptors, 3, variables, numVars, (pairs + 15) / 16, (height + 15) / 16, 0, 16, 16, timer);
 	if (st != VpvGpu::PassStatus::Ok)
 	{
 		error = st == VpvGpu::PassStatus::DispatchFailed ? "unpack dispatch failed" : "unpack shader rejected";
@@ -176,7 +274,7 @@ bool GpuCaptureUnpack::FinishSession(bool unpacked, VideoFrameEncoding encoding,
 		if (!logged)
 		{
 			DebugLog::Log("Capture path gpu: %s unpacked on the GPU (%dx%d, no CPU conversion)",
-				encoding == VideoFrameEncoding::V210 ? "V210" : "UYVY/HDYC", width, height);
+				EncodingLabel(encoding), width, height);
 			logged = true;
 		}
 		return true;

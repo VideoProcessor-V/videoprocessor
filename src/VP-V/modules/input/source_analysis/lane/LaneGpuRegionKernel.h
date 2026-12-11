@@ -55,7 +55,7 @@ namespace VpLaneProducts
 		bool OptionalOutputWanted() const override { return m_p16Demand; }
 		// FP3: also read the fused P16 grids back and reduce them to the per-frame CPU summary (SummaryRegistry); only while the P16 pass runs.
 		void SetSummaryDemand(bool wanted) override;
-		bool SummaryWanted() const { return m_summaryDemand; }
+		bool SummaryWanted() const override { return m_summaryDemand; }
 		// The summary readback (null when not demanded / not yet prepared): counters for the status and the tests.
 		const VpUnit::CodingEvidence::SummaryReadback* Summary() const { return m_summary.get(); }
 		std::string StatusNote() const override;
@@ -91,11 +91,17 @@ namespace VpLaneProducts
 		static std::string FusedBodyGlsl();
 		static uint64_t FusedPassFingerprint();
 
+		// Workgroup-LDS cropped & overlay-masked 1024-bin histogram + smooth-step / 4x4 MSB-LSB forensic GLSL (<= 14 CBVs, 1 UAV).
+		static std::string ForensicAccumHeaderGlsl();
+		static std::string ForensicAccumBodyGlsl();
+		static std::string ForensicReduceBodyGlsl();
+
 	private:
 		struct P16Pool;
 		bool Fail(KernelContext& c, const std::string& why);
 		bool EnsureDummy(pl_gpu gpu);
-		bool AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, pl_tex& outBlock, pl_tex& outPeriod,
+		bool AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, bool withForensic,
+			pl_tex& outBlock, pl_tex& outPeriod, pl_tex& outForensic, pl_tex& outForensicPartial,
 			std::shared_ptr<void>& outKeepAlive);
 		void DrainRetiredPools(pl_gpu gpu);
 		void ReleaseP16(pl_gpu gpu);

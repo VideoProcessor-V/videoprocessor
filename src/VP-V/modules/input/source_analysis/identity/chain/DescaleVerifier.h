@@ -45,6 +45,7 @@
 #include "EwaJincProbe.h"
 #include "HdrNoiseFloor.h"
 #include "KernelBank.h"
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 
 // No contraction (fused multiply-add) in the descale arithmetic: the batched and the single-line solve must round identically under any /arch.
 #pragma fp_contract(off)
@@ -163,6 +164,10 @@ namespace SourceIdentity
 			bool phaseRefined = false;
 			bool phaseRefineFallback = false;
 			double phaseRefineStep = 0.0;
+			// D6 latent bit-depth comb probe weighted by inverse deconvolution variance alpha_j = [(U^T U)^{-1}]_{jj} <= 4.8634.
+			Forensics::CombBankResult latentComb;
+			bool latentIllConditioned = false;
+			int latentNodesAccepted = 0;
 		};
 
 		struct VerifyResult
@@ -197,6 +202,8 @@ namespace SourceIdentity
 				gnPred_.clear();
 				gnProj_.clear();
 				gnDw_.clear();
+				alphaScratch_.clear();
+				latentZScratch_.clear();
 			}
 			size_t CachedOperators() const { return cache_.size(); }
 			// Heap bytes of everything this verifier keeps for speed: operators + tap memo + (during a call) the kept solves. After every
@@ -1457,6 +1464,124 @@ namespace SourceIdentity
 						}
 					}
 				}
+				// D6 latent bit-depth comb probe on dipping SDR/code-domain exact candidates (stat < -0.03).
+				// Exact variance ceiling: sigma_{eta,j}^2 = alpha_j / 12 <= (Delta / (2 * pi))^2 at Delta = 4.0
+				// => alpha_max = (12 * 16) / (4 * pi^2) = 4.8634172.
+				// Probe every evaluated kernel in the candidate's residual equivalence class (kernelT[k] <= stat + 0.05,
+				// matching ReadingSettings::kernelClassMargin) because at exact 2:1 ratios symmetric kernels factor as
+				// U_k = U_bilinear * S_k (identical residual subspace, bilinear wins solely on boundary DoF while S_k
+				// blurs the latent 8-bit comb). Apply exact Bonferroni correction +2*ln(K_eq) across the K_eq kernels.
+				if (!screenOnly && !cr.hdrLinearizedUsed && cr.stat < -0.03 && cr.kernel >= 0)
+				{
+					constexpr double kKernelClassMargin = 0.05; // ChainReading.h::ReadingSettings::kernelClassMargin
+					int eqKernels[kKernelCount] = {};
+					int eqCount = 0;
+					eqKernels[eqCount++] = cr.kernel;
+					for (int k = 0; k < kKernelCount; ++k)
+					{
+						if (k == cr.kernel)
+							continue;
+						if ((cr.kernelMask & (1u << k)) != 0u && cr.kernelT[k] <= cr.stat + kKernelClassMargin)
+							eqKernels[eqCount++] = k;
+					}
+					const double kAlphaMax = (12.0 * 16.0) / (4.0 * Forensics::kPi * Forensics::kPi);
+					const double attenScale = (Forensics::kPi * Forensics::kPi) / (8.0 * 12.0);
+					const double eqBonfThreshold = Forensics::DerivedCombThreshold() +
+						(eqCount > 1 ? 2.0 * std::log(static_cast<double>(eqCount)) : 0.0);
+
+					bool anyWellConditioned = false;
+					bool haveProbe = false;
+					int bestNodesAccepted = 0;
+					Forensics::CombBankResult bestComb;
+
+					for (int ei = 0; ei < eqCount; ++ei)
+					{
+						OpKey latKey;
+						latKey.N = N;
+						latKey.n = cr.n;
+						latKey.kernel = eqKernels[ei];
+						latKey.phaseQ = PhaseQ(cr.phase);
+						latKey.origin = ls.origin;
+						latKey.length = L;
+						const double latPhi = static_cast<double>(latKey.phaseQ) / 1024.0;
+						const DescaleOperator* opLat = Op(latKey, latPhi);
+						if (opLat == nullptr || !opLat->Ok())
+							continue;
+
+						opLat->InverseDiagonal(alphaScratch_);
+						const int mNodes = opLat->Nodes();
+						const int nodeGuard = (std::max)(2, opLat->Taps());
+						int acceptedPerLine = 0;
+						for (int j = nodeGuard; j + nodeGuard < mNodes; ++j)
+						{
+							const double aj = alphaScratch_[static_cast<size_t>(j)];
+							if (std::isfinite(aj) && aj > 0.0 && aj <= kAlphaMax)
+								++acceptedPerLine;
+						}
+						const int totalAccepted = acceptedPerLine * nl;
+						if (totalAccepted > bestNodesAccepted)
+							bestNodesAccepted = totalAccepted;
+						if (acceptedPerLine <= 0)
+							continue;
+
+						anyWellConditioned = true;
+						double hLatWeighted[1024] = {};
+						for (int i = 0; i < nl; ++i)
+						{
+							opLat->SolveLatent(ls.Line(idxScratch_[static_cast<size_t>(i)]), latentZScratch_);
+							for (int j = nodeGuard; j + nodeGuard < mNodes; ++j)
+							{
+								const double aj = alphaScratch_[static_cast<size_t>(j)];
+								if (!std::isfinite(aj) || !(aj > 0.0) || aj > kAlphaMax)
+									continue;
+								const double zj = latentZScratch_[static_cast<size_t>(j)];
+								if (!std::isfinite(zj))
+									continue;
+								const int c10 = static_cast<int>(std::lround(zj));
+								if (c10 >= 0 && c10 < 1024)
+									hLatWeighted[c10] += std::exp(-attenScale * aj);
+							}
+						}
+						uint32_t hLat[1024] = {};
+						for (int c10 = 0; c10 < 1024; ++c10)
+						{
+							const double scaled = hLatWeighted[c10] * 16.0;
+							hLat[c10] = scaled > 0.0 ? static_cast<uint32_t>(std::lround(scaled)) : 0u;
+						}
+						Forensics::CombBankResult probe = Forensics::EvaluateCombBank(hLat, 1024, 1);
+						if (probe.detected)
+						{
+							if (probe.maxRCal > eqBonfThreshold)
+								probe.origin = Forensics::BitDepthOrigin::EightBitUpscaled;
+							else
+							{
+								probe.detected = false;
+								probe.origin = Forensics::BitDepthOrigin::NativeContainer;
+								probe.quantStepCodes = 1.0;
+								probe.reason = "no 8-bit comb peak (equivalence-class Bonferroni)";
+							}
+						}
+						const bool better = !haveProbe ||
+							(probe.detected && !bestComb.detected) ||
+							(probe.detected == bestComb.detected && probe.maxRCal > bestComb.maxRCal);
+						if (better)
+						{
+							bestComb = probe;
+							haveProbe = true;
+						}
+					}
+
+					cr.latentNodesAccepted = bestNodesAccepted;
+					if (!anyWellConditioned)
+					{
+						cr.latentIllConditioned = true;
+						cr.latentComb.reason = "abstain (ill-conditioned descale operator alpha_j > 4.86)";
+					}
+					else if (haveProbe)
+					{
+						cr.latentComb = bestComb;
+					}
+				}
 				cr.exactDone = true;
 				return 0u;
 			}
@@ -1489,6 +1614,8 @@ namespace SourceIdentity
 			std::vector<double> gnPred_;
 			std::vector<double> gnProj_;
 			std::vector<double> gnDw_;
+			std::vector<double> alphaScratch_;
+			std::vector<double> latentZScratch_;
 			int builds_ = 0;
 			int solves_ = 0;
 			int reused_ = 0;

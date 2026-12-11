@@ -1232,6 +1232,7 @@ namespace Vpv
 				DispatchersCreated().fetch_add(1, std::memory_order_relaxed);
 				if (!d->Valid())
 					return;   // no usable dispatch on this device: shown as "no render device"
+				d->BindHost(st.host);
 				VpLaneProducts::GrainSplitKernel* grain = new VpLaneProducts::GrainSplitKernel(storage);
 				st.dispatcherCompact = grain->Granted() == GrainSplit::Storage::Compact;
 				d->AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grain));
@@ -2442,6 +2443,8 @@ namespace Vpv
 			// P10 D5: the source ring is fed only while the lane runs with lane_tap_source = auto (Original: cpu, never fed).
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 				capture->sourceRing.SetWanted(s.TapRingWanted());
+			const std::shared_ptr<MemoHost> mhSync = MemoEntryOf(host);
+			SyncChromaAheadDemand(host, mhSync ? mhSync->memo.get() : nullptr, !s.TapRingWanted());
 			st->gpu = static_cast<pl_gpu>(rec->plGpu.load(std::memory_order_acquire));   // const pl_gpu_t*
 			UpdateDispatcher(*st);
 			st->settingsGen.fetch_add(1, std::memory_order_relaxed);
@@ -2600,7 +2603,14 @@ namespace Vpv
 			}
 			st->lastAfterRenderSeq = 0;
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
+			{
+				capture->sourceRing.SetChromaAheadWanted(false);
 				capture->sourceRing.SetWanted(false);   // no reader: the ring clears (its references drop at the next Begin)
+			}
+			else
+			{
+				SyncChromaAheadDemand(host, nullptr, true);
+			}
 			if (st->tapOn)
 			{
 				VpFrameAnalysis::SourceFrameTap::Unregister(host);
@@ -2709,6 +2719,78 @@ namespace Vpv
 			}
 		}
 
+		bool SkeletonModule::HasExternalAheadChromaConsumer(const void* host) const
+		{
+			auto namesChromaAhead = [](const char* s) -> bool {
+				if (s == nullptr || s[0] == '\0')
+					return false;
+				const std::string v(s);
+				return v == "temporal detail" || v.find("fast objects") == 0u || v == "entrance B-ahead";
+			};
+			std::lock_guard<std::mutex> lock(externalMutex_);
+			for (const ExternalEntry& e : external_)
+			{
+				if (e.host != host)
+					continue;
+				const bool entryAhead = e.aheadNeed > 0u;
+				if (entryAhead && (namesChromaAhead(e.aheadBy) || namesChromaAhead(e.raise.c_str())))
+					return true;
+				for (const VpSkeleton::ConsumerDecl& c : e.consumers)
+				{
+					const bool consumerAhead = entryAhead || c.aheadDepth > 0u;
+					if (!consumerAhead)
+						continue;
+					if (namesChromaAhead(c.name))
+						return true;
+					for (uint8_t k = 0; k < c.count && k < VpSkeleton::kMaxConsumes; ++k)
+					{
+						const VpSkeleton::ProductId pid = c.consumes[k].product;
+						if (pid == VpSkeleton::kP6EntranceAhead || pid == VpSkeleton::kP10cGrainSplitChroma)
+							return true;
+					}
+				}
+			}
+			return false;
+		}
+
+		void SkeletonModule::SyncChromaAheadDemand(const void* host, const VpSkeleton::SkeletonMemo* memo, bool originalOrOff) const
+		{
+			if (host == nullptr)
+				return;
+			Vpv::Capture::SourceRing* ring = nullptr;
+			const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host);
+			if (capture)
+				ring = &capture->sourceRing;
+			std::shared_ptr<VpSkeleton::ISourceRingFeed> feedHold;
+			if (ring == nullptr)
+			{
+				feedHold = VpSkeleton::SourceRingFeeds::Find(host);
+				ring = dynamic_cast<Vpv::Capture::SourceRing*>(feedHold.get());
+			}
+			if (ring == nullptr)
+				return;
+			if (originalOrOff || !ring->Wanted())
+			{
+				ring->SetChromaAheadWanted(false);
+				return;
+			}
+			bool memoHasChromaAhead = false;
+			if (memo != nullptr && memo->HasAheadDemands())
+			{
+				for (const VpSkeleton::SkeletonMemo::AheadDemand& d : memo->ActiveAheadDemands())
+				{
+					if (d.depth > 0u && (d.id == uint16_t(VpSkeleton::kP6EntranceAhead) ||
+						d.id == uint16_t(VpSkeleton::kP10cGrainSplitChroma)))
+					{
+						memoHasChromaAhead = true;
+						break;
+					}
+				}
+			}
+			const bool hasAheadChromaConsumer = memoHasChromaAhead || HasExternalAheadChromaConsumer(host);
+			ring->SetChromaAheadWanted(hasAheadChromaConsumer);
+		}
+
 		// 15c-c8 + OD:1125: the one entry writer. A raising entry (non-empty reason with a consumer) also moves raiseVersion_, so the host's next Begin
 		// reconciles its effective lane / store (render thread); a plain entry replacing a raising one withdraws the raise the same way.
 		// Optional `aheadNeed` (> 0 when consumers is non-empty) feeds QueueWindow::DeriveWindow while preserving K#10's zero-alloc fast path when 0.
@@ -2716,6 +2798,7 @@ namespace Vpv
 			const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason,
 			uint16_t aheadNeed, const char* aheadConsumer)
 		{
+			{
 			std::lock_guard<std::mutex> lock(externalMutex_);
 			ExternalEntry* entry = nullptr;
 			for (ExternalEntry& e : external_)
@@ -2749,6 +2832,13 @@ namespace Vpv
 			externalVersion_.fetch_add(1, std::memory_order_release);
 			if (wasRaising != nowRaising || (wasRaising && wasReason != reason) || wasWantsGpu != nowWantsGpu)
 				raiseVersion_.fetch_add(1, std::memory_order_release);
+			}
+			if (host != nullptr)
+			{
+				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
+				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+			}
 		}
 
 		std::string SkeletonModule::RaiseReasonLocked(const void* host) const
@@ -2917,48 +3007,56 @@ namespace Vpv
 
 		size_t SkeletonModule::EraseExternal(const void* host)
 		{
-			std::lock_guard<std::mutex> lock(externalMutex_);
 			size_t erased = 0;
-			bool raising = false;
-			for (size_t i = 0; i < external_.size();)
 			{
-				if (external_[i].host == host)
+				std::lock_guard<std::mutex> lock(externalMutex_);
+				bool raising = false;
+				for (size_t i = 0; i < external_.size();)
 				{
-					raising = raising || RaisingLocked(external_[i]);
-					const bool hadAhead = external_[i].aheadNeed > 0u;
-					external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
-					if (hadAhead)
-						externalAheadCount_.fetch_sub(1u, std::memory_order_release);
-					++erased;
-				}
-				else
-					++i;
-			}
-			if (erased != 0)
-			{
-				externalVersion_.fetch_add(1, std::memory_order_release);
-				// GF-P2b S3 / P-04: the declaring components learn that their entry went (ExternalErasures), the tap generation untouched.
-				// Bounded 64-entry LRU (never erased on GpuReleased; evicts oldest entry only when full).
-				bool counted = false;
-				for (size_t i = 0; i < externalErasures_.size(); ++i)
-					if (externalErasures_[i].first == host)
+					if (external_[i].host == host)
 					{
-						std::pair<const void*, uint64_t> item = externalErasures_[i];
-						++item.second;
-						externalErasures_.erase(externalErasures_.begin() + static_cast<std::ptrdiff_t>(i));
-						externalErasures_.push_back(item);
-						counted = true;
-						break;
+						raising = raising || RaisingLocked(external_[i]);
+						const bool hadAhead = external_[i].aheadNeed > 0u;
+						external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
+						if (hadAhead)
+							externalAheadCount_.fetch_sub(1u, std::memory_order_release);
+						++erased;
 					}
-				if (!counted)
-				{
-					if (externalErasures_.size() >= kMaxExternalErasures)
-						externalErasures_.erase(externalErasures_.begin());
-					externalErasures_.push_back(std::make_pair(host, uint64_t(1)));
+					else
+						++i;
 				}
+				if (erased != 0)
+				{
+					externalVersion_.fetch_add(1, std::memory_order_release);
+					// GF-P2b S3 / P-04: the declaring components learn that their entry went (ExternalErasures), the tap generation untouched.
+					// Bounded 64-entry LRU (never erased on GpuReleased; evicts oldest entry only when full).
+					bool counted = false;
+					for (size_t i = 0; i < externalErasures_.size(); ++i)
+						if (externalErasures_[i].first == host)
+						{
+							std::pair<const void*, uint64_t> item = externalErasures_[i];
+							++item.second;
+							externalErasures_.erase(externalErasures_.begin() + static_cast<std::ptrdiff_t>(i));
+							externalErasures_.push_back(item);
+							counted = true;
+							break;
+						}
+					if (!counted)
+					{
+						if (externalErasures_.size() >= kMaxExternalErasures)
+							externalErasures_.erase(externalErasures_.begin());
+						externalErasures_.push_back(std::make_pair(host, uint64_t(1)));
+					}
+				}
+				if (raising)
+					raiseVersion_.fetch_add(1, std::memory_order_release);
 			}
-			if (raising)
-				raiseVersion_.fetch_add(1, std::memory_order_release);
+			if (erased != 0 && host != nullptr)
+			{
+				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
+				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+			}
 			return erased;
 		}
 
@@ -3145,20 +3243,30 @@ namespace Vpv
 
 		void SkeletonModule::ClearExternalDemand(const void* host, const void* owner)
 		{
-			std::lock_guard<std::mutex> lock(externalMutex_);
-			for (size_t i = 0; i < external_.size(); ++i)
-				if (external_[i].host == host && external_[i].owner == owner)
-				{
-					const bool raising = RaisingLocked(external_[i]);
-					const bool hadAhead = external_[i].aheadNeed > 0u;
-					external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
-					if (hadAhead)
-						externalAheadCount_.fetch_sub(1u, std::memory_order_release);
-					externalVersion_.fetch_add(1, std::memory_order_release);
-					if (raising)
-						raiseVersion_.fetch_add(1, std::memory_order_release);   // withdrawn: the host's next Begin lowers the lane / store again
-					return;
-				}
+			bool cleared = false;
+			{
+				std::lock_guard<std::mutex> lock(externalMutex_);
+				for (size_t i = 0; i < external_.size(); ++i)
+					if (external_[i].host == host && external_[i].owner == owner)
+					{
+						const bool raising = RaisingLocked(external_[i]);
+						const bool hadAhead = external_[i].aheadNeed > 0u;
+						external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
+						if (hadAhead)
+							externalAheadCount_.fetch_sub(1u, std::memory_order_release);
+						externalVersion_.fetch_add(1, std::memory_order_release);
+						if (raising)
+							raiseVersion_.fetch_add(1, std::memory_order_release);   // withdrawn: the host's next Begin lowers the lane / store again
+						cleared = true;
+						break;
+					}
+			}
+			if (cleared && host != nullptr)
+			{
+				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
+				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+			}
 		}
 
 		// Adds this host's external consumers (ids not already in `consumers`: the first wins, the rest are counted) and products.
@@ -4344,6 +4452,8 @@ namespace Vpv
 			// P10 D5: the P13 ring's capacity and key epoch are DERIVED from this window (SourceRing::Update reads its own board).
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 				capture->sourceRing.Board().Publish(w);
+			const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+			SyncChromaAheadDemand(host, memo.get(), isOrig);
 		}
 
 		static Vpv::Capture::SourceRing::Stats TapRingStats(const void* host)

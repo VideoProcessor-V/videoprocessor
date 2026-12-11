@@ -11,6 +11,7 @@
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainWindowPolicy.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 #include <VP-V/modules/input/source_analysis/identity/SidDiagDump.h>
 #include <VP-V/modules/scaling/geometry/SourceGeometrySet.h>
@@ -159,6 +160,13 @@ namespace SourceResolutionMonitor
 		unsigned long long aheadReWalkFrames = 0;   // queued frames walked again in the current look-ahead era (after a reset)
 		std::string aheadReWalkCause;               // why that era began (the discontinuity cause or "frame-bound mode changed")
 		unsigned long long postedDropped = 0;       // PostDiscontinuity causes dropped by the queue bound (no frame ran to apply them); shown by Describe
+		// Forensic bit-depth SPRT state & visible fallback diagnostics (zero/empty when SourceIdMode::Off or OriginalPathway).
+		double forensicQuantStepCodes = 1.0;
+		uint8_t forensicBitDepthOrigin = 0;
+		bool forensicGpuSummaryUsed = false;
+		unsigned long long forensicTileFallbacks = 0;
+		unsigned long long forensicLowRungAbstains = 0;
+		std::string forensicStatusText;
 	};
 
 	// NEW-H1: value-captured snapshot of classical tracker ReferenceDetail readings used by BuildClassicalFreshForChain.
@@ -976,6 +984,12 @@ namespace SourceResolutionMonitor
 		std::string codingWhyNow;
 		bool codingWithoutMemoNow = false;   // worker only: the latest frame took P16's no-store fallback (visible)
 		unsigned long long codingWithoutMemoFrames = 0;   // worker only: frames that took it (shown)
+		SourceIdentity::Forensics::BitDepthSprtAccumulator bitDepthSprt;
+		double anchorHistNorm[1024] = {};
+		bool haveAnchorHist = false;
+		double lastForensicSeconds = -1.0;
+		unsigned long long forensicTileFallbackFrames = 0;
+		unsigned long long forensicLowRungFrames = 0;
 		Snapshot snapshot;
 		SourceHistory::Log historyLog;
 		uint64_t historyRotateBytes = 0;

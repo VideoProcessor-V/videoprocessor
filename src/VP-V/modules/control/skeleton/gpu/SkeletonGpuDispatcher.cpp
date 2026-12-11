@@ -8,6 +8,7 @@
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 
 #include <algorithm>
 
@@ -202,8 +203,12 @@ namespace Vpv
 				return Fail("no GPU device for the analysis products");
 			if (VpLaneProducts::IProductKernel* p11 = KernelOf(VpSkeleton::kP11RegionBlockStats))
 			{
-				p11->SetOptionalOutputDemand(GpuCodingEvidenceDemand(graph, plan));
-				p11->SetSummaryDemand(GpuQualityPatternSummaryDemand(graph, plan));
+				const bool p16Wanted = GpuCodingEvidenceDemand(graph, plan);
+				const bool summaryWanted = GpuQualityPatternSummaryDemand(graph, plan)
+					|| (p16Wanted && m_host != nullptr
+						&& VpUnit::CodingEvidence::SummaryRegistry::Instance().ForensicWanted(m_host));
+				p11->SetOptionalOutputDemand(p16Wanted);
+				p11->SetSummaryDemand(summaryWanted);
 			}
 			auto sameLayout = [](const VpSkeleton::ProductTexLayout& a, const VpSkeleton::ProductTexLayout& b) -> bool {
 				if (a.terms.size() != b.terms.size())
@@ -525,7 +530,7 @@ namespace Vpv
 				}
 				else if (kv.first == VpSkeleton::kP11RegionBlockStats)
 				{
-					key = Mix(key, k->OptionalOutputWanted() ? 1u : 0u);
+					key = Mix(Mix(key, k->OptionalOutputWanted() ? 1u : 0u), k->SummaryWanted() ? 1u : 0u);
 				}
 			}
 			key = Mix(key, anyTap ? 1u : 0u);

@@ -34,6 +34,7 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/LaneInterfaces.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/FrameRoleDetector.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 
 #include <atomic>
@@ -112,6 +113,8 @@ namespace QualityPattern
 		std::deque<Record> records_;        // bounded by kRecordsKept, ascending emission order
 		ProducerCounters counters_;
 		uint64_t reductionSeen_ = 0;        // lane thread: sum of the reduction counters (detector + short lead) at the last job
+		SourceIdentity::Forensics::BitDepthSprtAccumulator bitDepthSprt_;
+		std::deque<std::pair<uint64_t, SourceIdentity::Forensics::BitDepthSprtAccumulator::StateView>> forensicBySeq_;
 	};
 
 	// Builds the producer of `product` for the lane bundle of `host`; nullptr for any product that is not P15 / P15c.

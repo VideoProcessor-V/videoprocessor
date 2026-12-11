@@ -366,6 +366,8 @@ namespace Vpv
 				bool& wantsCameraFit, size_t& duplicates) const;
 			const char* InternAheadConsumerLocked(const char* explicitName, const std::string& fallbackReason) const;
 			void CollectExternalAheadDemands(const void* host, std::vector<VpSkeleton::AheadDemand>& out) const;
+			bool HasExternalAheadChromaConsumer(const void* host) const;
+			void SyncChromaAheadDemand(const void* host, const VpSkeleton::SkeletonMemo* memo, bool originalOrOff) const;
 			static void MergeAtomicBits(std::atomic<uint64_t>& bits, const std::function<void(QueueShape&)>& set);
 			uint64_t QueueBitsOf(const void* host) const;
 			void MergeHostQueue(const void* host, const std::function<void(QueueShape&)>& set);

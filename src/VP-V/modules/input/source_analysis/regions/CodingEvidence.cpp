@@ -952,6 +952,116 @@ namespace CodingEvidence
 		}
 	}
 
+	bool UnpackGpuForensics(const float* forensicRgba32f, size_t floatCount, uint64_t maxPixels,
+		GpuFrameSummary& inoutSummary)
+	{
+		inoutSummary.hasForensics = false;
+		std::memset(inoutSummary.hist10, 0, sizeof(inoutSummary.hist10));
+		std::memset(inoutSummary.smoothD1Counts, 0, sizeof(inoutSummary.smoothD1Counts));
+		std::memset(inoutSummary.msbLsbTable, 0, sizeof(inoutSummary.msbLsbTable));
+		if (forensicRgba32f == nullptr || floatCount < kForensicTotalWords)
+			return false;
+		const double cap = static_cast<double>(maxPixels > 0u ? maxPixels : 67108864ull);
+		uint64_t histTotal = 0;
+		for (size_t i = 0; i < kForensicHistBins; ++i)
+		{
+			const double v = static_cast<double>(forensicRgba32f[i]);
+			if (!std::isfinite(v) || v < -0.5 || v > cap + 0.5)
+				return false;
+			const uint32_t c = v > 0.0 ? static_cast<uint32_t>(std::llround(v)) : 0u;
+			inoutSummary.hist10[i] = c;
+			histTotal += c;
+		}
+		for (size_t i = 0; i < kForensicD1Bins; ++i)
+		{
+			const double v = static_cast<double>(forensicRgba32f[kForensicHistBins + i]);
+			if (!std::isfinite(v) || v < -0.5 || v > cap + 0.5)
+				return false;
+			inoutSummary.smoothD1Counts[i] = v > 0.0 ? static_cast<uint32_t>(std::llround(v)) : 0u;
+		}
+		for (size_t q = 0; q < 4u; ++q)
+		{
+			for (size_t r = 0; r < 4u; ++r)
+			{
+				const double v = static_cast<double>(forensicRgba32f[kForensicHistBins + kForensicD1Bins + q * 4u + r]);
+				if (!std::isfinite(v) || v < -0.5 || v > cap + 0.5)
+					return false;
+				inoutSummary.msbLsbTable[q][r] = v > 0.0 ? static_cast<uint32_t>(std::llround(v)) : 0u;
+			}
+		}
+		inoutSummary.hasForensics = (histTotal > 0u);
+		return inoutSummary.hasForensics;
+	}
+
+	void ComputeGpuForensicReference(const uint16_t* lumaMsbAligned, int stride, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom,
+		const float* auxS5Rgba32f, int gridW, int gridH,
+		std::vector<float>& outForensicRgba32f)
+	{
+		outForensicRgba32f.assign(kForensicTotalWords, 0.0f);
+		if (lumaMsbAligned == nullptr || stride < width || width <= 0 || height <= 0 || blockSize <= 0)
+			return;
+		const int loX = (std::max)(0, (std::min)(width, rectLeft));
+		const int loY = (std::max)(0, (std::min)(height, rectTop));
+		const int hiX = rectRight > loX ? (std::min)(width, rectRight) : width;
+		const int hiY = rectBottom > loY ? (std::min)(height, rectBottom) : height;
+		if (hiX <= loX || hiY <= loY)
+			return;
+		auto isOverlay = [&](int px, int py) -> bool {
+			if (auxS5Rgba32f == nullptr || gridW <= 0 || gridH <= 0)
+				return false;
+			const int bx = (std::max)(0, (std::min)(gridW - 1, px / blockSize));
+			const int by = (std::max)(0, (std::min)(gridH - 1, py / blockSize));
+			return auxS5Rgba32f[(static_cast<size_t>(by) * static_cast<size_t>(gridW) + static_cast<size_t>(bx)) * 4u] > 0.5f;
+		};
+		auto code10At = [&](int px, int py) -> int {
+			const int cx = (std::max)(loX, (std::min)(hiX - 1, px));
+			const int cy = (std::max)(loY, (std::min)(hiY - 1, py));
+			const uint16_t raw = lumaMsbAligned[static_cast<size_t>(cy) * static_cast<size_t>(stride) + static_cast<size_t>(cx)];
+			const float q6 = std::floor(static_cast<float>(raw) + 0.5f) / 64.0f;
+			const int c = static_cast<int>(std::floor(q6 + 0.5f));
+			return (std::max)(0, (std::min)(1023, c));
+		};
+		uint32_t hist[kForensicHistBins] = {};
+		uint32_t d1[kForensicD1Bins] = {};
+		uint32_t msb[4][4] = {};
+		for (int y = loY; y < hiY; ++y)
+		{
+			for (int x = loX; x < hiX; ++x)
+			{
+				if (isOverlay(x, y))
+					continue;
+				const int cc = code10At(x, y);
+				++hist[static_cast<size_t>(cc)];
+				if (cc != 0 && cc != 16 && cc != 64 && cc != 940 && cc != 1023)
+					++msb[(cc >> 8) & 3][cc & 3];
+				if (x > loX && x + 1 < hiX && y > loY && y + 1 < hiY && !isOverlay(x + 1, y))
+				{
+					const int cl = code10At(x - 1, y);
+					const int cr = code10At(x + 1, y);
+					const int cu = code10At(x, y - 1);
+					const int cd = code10At(x, y + 1);
+					const int cru = code10At(x + 1, y - 1);
+					const int crd = code10At(x + 1, y + 1);
+					const int adx = std::abs(cr - cc);
+					const int d2x = std::abs(cr - 2 * cc + cl);
+					const int d2y = std::abs(cd - 2 * cc + cu);
+					const int ady0 = std::abs(cd - cu);
+					const int ady1 = std::abs(crd - cru);
+					if (adx >= 1 && adx <= 8 && (std::max)(d2x, d2y) <= adx && ady0 <= 4 && ady1 <= 4)
+						++d1[static_cast<size_t>(adx - 1)];
+				}
+			}
+		}
+		for (size_t i = 0; i < kForensicHistBins; ++i)
+			outForensicRgba32f[i] = static_cast<float>(hist[i]);
+		for (size_t i = 0; i < kForensicD1Bins; ++i)
+			outForensicRgba32f[kForensicHistBins + i] = static_cast<float>(d1[i]);
+		for (size_t q = 0; q < 4u; ++q)
+			for (size_t r = 0; r < 4u; ++r)
+				outForensicRgba32f[kForensicHistBins + kForensicD1Bins + q * 4u + r] = static_cast<float>(msb[q][r]);
+	}
+
 	GpuRegistry& GpuRegistry::Instance()
 	{
 		static GpuRegistry* const instance = new GpuRegistry();
@@ -1158,6 +1268,30 @@ namespace CodingEvidence
 		return it != hosts_.end() && it->second.active;
 	}
 
+	void SummaryRegistry::SetForensicWanted(const void* host, bool wanted)
+	{
+		if (host == nullptr)
+			return;
+		std::lock_guard<std::mutex> g(mutex_);
+		if (!wanted)
+		{
+			const auto it = hosts_.find(host);
+			if (it != hosts_.end())
+				it->second.forensicWanted = false;
+			return;
+		}
+		hosts_[host].forensicWanted = true;
+	}
+
+	bool SummaryRegistry::ForensicWanted(const void* host) const
+	{
+		if (host == nullptr)
+			return false;
+		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		return it != hosts_.end() && it->second.forensicWanted;
+	}
+
 	size_t SummaryRegistry::CountOf(const void* host) const
 	{
 		std::lock_guard<std::mutex> g(mutex_);
@@ -1186,7 +1320,11 @@ namespace CodingEvidence
 	void SummaryRegistry::ClearHost(const void* host)
 	{
 		std::lock_guard<std::mutex> g(mutex_);
+		const auto it = hosts_.find(host);
+		const bool keepForensicWanted = (it != hosts_.end() && it->second.forensicWanted);
 		hosts_.erase(host);
+		if (keepForensicWanted)
+			hosts_[host].forensicWanted = true;
 		++generations_[host];
 	}
 

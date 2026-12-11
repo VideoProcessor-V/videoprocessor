@@ -208,6 +208,9 @@ namespace VpRebase
 				| (d.axis[kV].changed ? kFlagChangedV : 0u)
 				| (d.kernelChanged ? kFlagKernelChanged : 0u)
 				| (isPreview ? kFlagPreview : 0u);
+			rec.latentQuantStepCodes = (std::isfinite(d.latentQuantStepCodes) && d.latentQuantStepCodes > 0.0f)
+				? d.latentQuantStepCodes : 1.0f;
+			rec.bitDepthOrigin = d.bitDepthOrigin;
 			out.resize(sizeof(DecisionRecord));
 			std::memcpy(out.data(), &rec, sizeof(DecisionRecord));
 		}
@@ -232,6 +235,9 @@ namespace VpRebase
 			out.axis[kV].changed = (rec.flags & kFlagChangedV) != 0u;
 			out.kernel = static_cast<int>(rec.kernel);
 			out.kernelChanged = (rec.flags & kFlagKernelChanged) != 0u;
+			out.latentQuantStepCodes = (std::isfinite(rec.latentQuantStepCodes) && rec.latentQuantStepCodes > 0.0f)
+				? rec.latentQuantStepCodes : 1.0f;
+			out.bitDepthOrigin = rec.bitDepthOrigin;
 			if (isPreview)
 				*isPreview = (rec.flags & kFlagPreview) != 0u;
 			return true;

@@ -384,6 +384,9 @@ if (tile < int(tiles) && g.y < ts) {
 
 	void Monitor::SyncSceneDemand(const void* host, bool running)
 	{
+		if (host != nullptr)
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(
+				host, running && GetSourceIdMode() != SourceIdMode::Off);
 		sceneOwnerHost.store(running ? host : nullptr, std::memory_order_release);
 		if (running)
 			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
@@ -1010,6 +1013,8 @@ if (tile < int(tiles) && g.y < ts) {
 		const SourceIdMode mode = originalPathway.load(std::memory_order_acquire) ? SourceIdMode::Off
 			: static_cast<SourceIdMode>(sourceIdRequested.load(std::memory_order_acquire));
 		const int was = sourceIdMode.exchange(static_cast<int>(mode), std::memory_order_acq_rel);
+		if (const void* ownerHost = sceneOwnerHost.load(std::memory_order_acquire))
+			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(ownerHost, mode != SourceIdMode::Off);
 		if (was == static_cast<int>(SourceIdMode::Off) && mode != SourceIdMode::Off)
 		{
 			sourceId.Held().Reset();   // records from before an off period must not read as fresh (HeldState is mutex-guarded)
@@ -1068,6 +1073,12 @@ if (tile < int(tiles) && g.y < ts) {
 		SourceIdentity::Record rec;
 		const bool have = sourceId.Held().ReadLatest(0, rec);
 		std::string line = SourceIdentity::StatusLine(v, have ? &rec : nullptr);
+		if (have && SourceIdConsensus())
+		{
+			const Snapshot fs = Read();
+			if (!fs.forensicStatusText.empty())
+				line += " | " + fs.forensicStatusText;
+		}
 		// With a chain estimator wired: say what it reads, or why the classical voters decide ("classical (chain: ...)").
 		const SourceIdentity::Geometry::HeldState* source = geometrySource.load(std::memory_order_acquire);
 		if (source != nullptr && SourceIdConsensus())
@@ -2005,6 +2016,13 @@ if (tile < int(tiles) && g.y < ts) {
 		// already bumps both axes). The era's first sequence: P14g records sealed before it are never used (GeometryFloor).
 		sourceId.Discontinuity(sourceIdLastRowSeq + 1, streamKey.load(std::memory_order_acquire));
 		sourceIdLastCuts = tracker.Cuts();
+		bitDepthSprt.Reset();
+		haveAnchorHist = false;
+		lastForensicSeconds = -1.0;
+		snapshot.forensicQuantStepCodes = 1.0;
+		snapshot.forensicBitDepthOrigin = 0;
+		snapshot.forensicGpuSummaryUsed = false;
+		snapshot.forensicStatusText.clear();
 		snapshot.frameQuality = 1.0;
 		snapshot.frameNoise = -1.0;
 		snapshot.frameFade = false;
@@ -2075,8 +2093,13 @@ if (tile < int(tiles) && g.y < ts) {
 			if (!codingUnavailableNow)
 				for (size_t t = 0; t < spectra.size(); ++t) spectra[t].coding = std::move(measured[t]);
 		}
+		const SourceIdMode idModeEarly = GetSourceIdMode();
+		const int containerBits = (std::max)(8, (std::min)(12, static_cast<int>(std::lround(std::log2(j.codeMaximum + 1.0)))));
+		const double containerStep10 = std::ldexp(1.0, 10 - containerBits);
 		SourceResolution::Thresholds thresholds;
 		thresholds.codeMaximum = j.codeMaximum;
+		if (idModeEarly == SourceIdMode::On && snapshot.forensicQuantStepCodes > containerStep10)
+			thresholds.effectiveStepCodes = snapshot.forensicQuantStepCodes / containerStep10;
 		if (!textGuard.load(std::memory_order_acquire)) thresholds.textBand = 0.0;
 		thresholds.mixedGuard = mixedGuard.load(std::memory_order_acquire);
 		thresholds.codingFixes = codingFixes.load(std::memory_order_acquire);
@@ -2129,6 +2152,9 @@ if (tile < int(tiles) && g.y < ts) {
 			sourceId.Discontinuity(j.sequence != 0 ? j.sequence : snapshot.frames + 1, streamKey.load(std::memory_order_acquire));   // switched on: a clean start
 			chainWindowPolicy.Reset();
 			lastUpscaleRefTable.entries.clear();
+			bitDepthSprt.Reset();
+			haveAnchorHist = false;
+			lastForensicSeconds = -1.0;
 		}
 		sourceId.SetConsensusOn(idMode == SourceIdMode::On);
 		sourceId.SetShadow(idMode == SourceIdMode::Shadow);
@@ -2154,6 +2180,126 @@ if (tile < int(tiles) && g.y < ts) {
 					idNoise.push_back(SourceIdentity::FrameQuality::MeasureNoise(
 						codeTiles[static_cast<size_t>(t)].data(), T, haveOrigins ? memoPtr : nullptr, j.sequence, origin));
 				}
+		}
+
+		SourceIdentity::Forensics::BitDepthSprtAccumulator::StateView forensicView{};
+		forensicView.quantStepCodes = containerStep10;
+		forensicView.effectiveBits = static_cast<double>(containerBits);
+		bool forensicGpuUsedNow = false;
+		std::string forensicNoteNow;
+		if (idOn)
+		{
+			uint32_t hist10[1024] = {};
+			SourceIdentity::Forensics::SmoothLatticeInput lat{};
+			const void* sumHost = sceneOwnerHost.load(std::memory_order_acquire);
+			if (sumHost == nullptr)
+			{
+				const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+				if (owners.size() == 1u)
+					sumHost = owners[0];
+			}
+			VpUnit::CodingEvidence::SummaryEntry sumEntry;
+			if (sumHost != nullptr && j.sequence != 0 &&
+				VpUnit::CodingEvidence::SummaryRegistry::Instance().FindSeq(sumHost, j.sequence, &sumEntry) &&
+				!sumEntry.missing && sumEntry.summary.hasForensics)
+			{
+				forensicGpuUsedNow = true;
+				std::memcpy(hist10, sumEntry.summary.hist10, sizeof(hist10));
+				for (size_t b = 0; b < 8u; ++b)
+					lat.d1Counts[b] = sumEntry.summary.smoothD1Counts[b];
+				for (size_t q = 0; q < 4u; ++q)
+					for (size_t r = 0; r < 4u; ++r)
+						lat.msbLsbTable[q][r] = sumEntry.summary.msbLsbTable[q][r];
+			}
+			else
+			{
+				++forensicTileFallbackFrames;
+				const double to10 = 1023.0;
+				for (int t = 0; t < j.tiles; ++t)
+				{
+					const std::vector<float>& ct = codeTiles[static_cast<size_t>(t)];
+					for (int ty = 1; ty + 1 < T; ++ty)
+					{
+						const size_t row = static_cast<size_t>(ty) * static_cast<size_t>(T);
+						for (int tx = 1; tx + 1 < T; ++tx)
+						{
+							const int cc = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row + static_cast<size_t>(tx)] * to10))));
+							++hist10[cc];
+							if (cc != 0 && cc != 16 && cc != 64 && cc != 940 && cc != 1023)
+								++lat.msbLsbTable[(cc >> 8) & 3][cc & 3];
+							if (tx + 2 < T)
+							{
+								const int cl = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row + static_cast<size_t>(tx - 1)] * to10))));
+								const int cr = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row + static_cast<size_t>(tx + 1)] * to10))));
+								const int cu = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row - static_cast<size_t>(T) + static_cast<size_t>(tx)] * to10))));
+								const int cd = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row + static_cast<size_t>(T) + static_cast<size_t>(tx)] * to10))));
+								const int cru = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row - static_cast<size_t>(T) + static_cast<size_t>(tx + 1)] * to10))));
+								const int crd = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(ct[row + static_cast<size_t>(T) + static_cast<size_t>(tx + 1)] * to10))));
+								const int adx = std::abs(cr - cc);
+								const int d2x = std::abs(cr - 2 * cc + cl);
+								const int d2y = std::abs(cd - 2 * cc + cu);
+								const int ady0 = std::abs(cd - cu);
+								const int ady1 = std::abs(crd - cru);
+								if (adx >= 1 && adx <= 8 && (std::max)(d2x, d2y) <= adx && ady0 <= 4 && ady1 <= 4)
+									++lat.d1Counts[adx - 1];
+							}
+						}
+					}
+				}
+			}
+			uint64_t histTotal = 0;
+			for (int c10 = 0; c10 < 1024; ++c10)
+				histTotal += hist10[c10];
+			double l1Diff = 1.0;
+			if (histTotal > 0u)
+			{
+				const double invTot = 1.0 / static_cast<double>(histTotal);
+				if (haveAnchorHist)
+				{
+					l1Diff = 0.0;
+					for (int c10 = 0; c10 < 1024; ++c10)
+						l1Diff += std::fabs(static_cast<double>(hist10[c10]) * invTot - anchorHistNorm[c10]);
+				}
+				if (!haveAnchorHist || l1Diff >= 0.50 || (haveU7 && sharedScene.cut))
+				{
+					for (int c10 = 0; c10 < 1024; ++c10)
+						anchorHistNorm[c10] = static_cast<double>(hist10[c10]) * invTot;
+					haveAnchorHist = true;
+				}
+			}
+			SourceIdentity::Forensics::BitDepthSprtAccumulator::FrameUpdateInput fin;
+			fin.containerBits = containerBits;
+			fin.u7Cut = haveU7 && sharedScene.cut;
+			fin.u7FadeOrFlash = effectiveFade || effectiveBlank || effectiveBlack;
+			fin.dtSeconds = (lastForensicSeconds >= 0.0 && j.seconds > lastForensicSeconds)
+				? (j.seconds - lastForensicSeconds) : 0.5;
+			lastForensicSeconds = j.seconds;
+			fin.histL1DiffFromAnchor = l1Diff;
+			fin.primaryComb = SourceIdentity::Forensics::EvaluateCombBank(hist10, 1024, 1);
+			fin.lattice = SourceIdentity::Forensics::EvaluateSmoothStepLattice(lat, fin.primaryComb.effectiveRungs);
+			if (!fin.primaryComb.informative)
+				++forensicLowRungFrames;
+			// Fold D6 latent descale comb from latest fresh P14g record when present.
+			SourceIdentity::Geometry::Record grecForForensics;
+			unsigned geoCauseForensics = 0;
+			if (ReadGeometry(grecForForensics, geoCauseForensics, j.sequence) &&
+				grecForForensics.Cause(j.sequence != 0 ? j.sequence : SourceIdentity::Geometry::detail::kAnySeq,
+					static_cast<int64_t>(std::llround(j.seconds * 1e6))) == 0u &&
+				grecForForensics.bitDepthOrigin == static_cast<uint8_t>(SourceIdentity::Forensics::BitDepthOrigin::EightBitUpscaled) &&
+				grecForForensics.quantStepCodes > 1.0f)
+			{
+				fin.latentDescaleComb.informative = true;
+				fin.latentDescaleComb.detected = true;
+				fin.latentDescaleComb.maxRCal = SourceIdentity::Forensics::DerivedCombThreshold() + 12.0;
+				fin.latentDescaleComb.quantStepCodes = static_cast<double>(grecForForensics.quantStepCodes);
+				fin.latentDescaleComb.origin = SourceIdentity::Forensics::BitDepthOrigin::EightBitUpscaled;
+			}
+			forensicView = bitDepthSprt.Step(fin);
+			forensicNoteNow = bitDepthSprt.FormatStatusLine(containerBits);
+			if (!fin.primaryComb.informative && !forensicView.latchedEightBit && !forensicView.latchedNative)
+				forensicNoteNow += " (fallback: container default, N_eff < 16)";
+			else if (!forensicGpuUsedNow)
+				forensicNoteNow += " (tile fallback: no GPU P16 forensic summary)";
 		}
 
 		// Efficiency 2026-10-24: a unique_lock so the kernel fit (below) runs unlocked.
@@ -2366,7 +2512,9 @@ if (tile < int(tiles) && g.y < ts) {
 			if (fitsWanted && std::fabs(r - 0.5) <= 0.02 && frame.informative() && j.tiles > 0)
 			{
 				const int signalBits = static_cast<int>(std::lround(std::log2(j.codeMaximum + 1.0)));
-				const double floorCodes = KernelInverse::FloorCodes(bitsSmoothed > 0.0 ? bitsSmoothed : signalBits, signalBits);
+				double floorCodes = KernelInverse::FloorCodes(bitsSmoothed > 0.0 ? bitsSmoothed : signalBits, signalBits);
+				if (holdOn && forensicView.quantStepCodes > containerStep10)
+					floorCodes = (std::max)(floorCodes, KernelInverse::FloorCodesFromStep(forensicView.quantStepCodes, signalBits));
 				// Efficiency 2026-10-24 (module pass): the fits (~25 ms each at 2:1) used to run with
 				// `mutex` held, so the render thread's Read() (AutoFactor, the overlay) stalled ~50 ms
 				// twice a second. The inputs are chosen under the lock (the counter, the informative
@@ -2466,6 +2614,15 @@ if (tile < int(tiles) && g.y < ts) {
 		snapshot.codingWithoutMemo = codingWithoutMemoNow;
 		snapshot.codingWithoutMemoFrames = codingWithoutMemoFrames;
 		snapshot.aheadCodingNeutral = aheadRan.load(std::memory_order_acquire);
+		if (idOn)
+		{
+			snapshot.forensicQuantStepCodes = forensicView.quantStepCodes;
+			snapshot.forensicBitDepthOrigin = static_cast<uint8_t>(forensicView.origin);
+			snapshot.forensicGpuSummaryUsed = forensicGpuUsedNow;
+			snapshot.forensicTileFallbacks = forensicTileFallbackFrames;
+			snapshot.forensicLowRungAbstains = forensicLowRungFrames;
+			snapshot.forensicStatusText = forensicNoteNow;
+		}
 		VPV_COMPUTE_ONCE_AT("U12", static_cast<int64_t>(j.sequence != 0 ? j.sequence : snapshot.frames), ::ComputeOnce::Variant(j.nativeWidth, j.nativeHeight));   // compute-once detector 2
 		snapshot.coherenceV = frame.vertical.coherence;
 		snapshot.coherenceH = frame.horizontal.coherence;
@@ -2555,7 +2712,11 @@ if (tile < int(tiles) && g.y < ts) {
 			in.apl = effectiveMean;
 			in.blank = effectiveBlank;
 			in.cut = cutFlag;
+			in.fade = effectiveFade;
 			in.nativeHeight = j.nativeHeight;
+			in.quantStepCodes = static_cast<float>(forensicView.quantStepCodes);
+			in.effectiveBits = static_cast<float>(forensicView.effectiveBits);
+			in.bitDepthOrigin = static_cast<uint8_t>(forensicView.origin);
 			const unsigned long long eventsBefore = sourceId.Events();
 			sourceId.Push(in);
 			if (sourceId.Events() != eventsBefore)

@@ -78,6 +78,8 @@ namespace Vpv
 
 			// Setup: the lane whose ReadOf / SourceOf the live form reads (not owned), and the product kernels.
 			void SetLane(const VpSkeleton::AnalysisLane* lane) { m_lane = lane; }
+			// Step-B forensic demand: bind the owner host pointer so Configure() can query SummaryRegistry::ForensicWanted.
+			void BindHost(const void* host) { m_host = host; }
 			// G1: optional P13 GPU lookup wired by SkeletonModule so tap planes build directly on GPU without CPU UploadTapRows.
 			void SetP13Lookup(P13LookupFn f) { m_p13Lookup = std::move(f); }
 			// H-02: optional epoch provider (SkeletonMemo::Epoch) so GPU kernels tag cross-published outputs with the live epoch.
@@ -226,6 +228,7 @@ namespace Vpv
 			StaticStore m_statics{ &m_gpu };
 			std::string m_tapError;
 			std::shared_ptr<TexPool> m_texPool;
+			const void* m_host = nullptr;
 			const VpSkeleton::AnalysisLane* m_lane = nullptr;
 			P13LookupFn m_p13Lookup;
 			std::function<uint64_t()> m_epochOf;

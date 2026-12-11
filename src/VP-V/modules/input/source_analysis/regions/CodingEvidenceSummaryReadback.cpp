@@ -21,6 +21,7 @@ namespace CodingEvidence
 		// The rings point at the devices: they go first. The devices free their staging in their own destructors.
 		blockRing_.reset();
 		periodRing_.reset();
+		forensicRing_.reset();
 	}
 
 	bool SummaryReadback::Prepare(pl_gpu gpu, int gridW, int gridH)
@@ -31,25 +32,32 @@ namespace CodingEvidence
 			return true;
 		blockRing_.reset();
 		periodRing_.reset();
+		forensicRing_.reset();
 		blockDev_.reset();
 		periodDev_.reset();
+		forensicDev_.reset();
 		pending_.clear();
 		gpu_ = nullptr;
 		const int slots = static_cast<int>(Slots());
 		blockDev_.reset(new LedDrive::NativeCopyReadbackDevice());
 		periodDev_.reset(new LedDrive::NativeCopyReadbackDevice());
+		forensicDev_.reset(new LedDrive::NativeCopyReadbackDevice());
 		const bool ok = blockDev_->Create(nullptr, gpu, slots, gridW, gridH, LedDrive::CopyFormat::Rgba32F,
 				[this](VpSkeleton::ProductId, uint64_t) { return currentBlock_; })
 			&& periodDev_->Create(nullptr, gpu, slots, gridW, gridH, LedDrive::CopyFormat::Rgba32F,
-				[this](VpSkeleton::ProductId, uint64_t) { return currentPeriod_; });
+				[this](VpSkeleton::ProductId, uint64_t) { return currentPeriod_; })
+			&& forensicDev_->Create(nullptr, gpu, slots, kForensicTexWidth, 1, LedDrive::CopyFormat::Rgba32F,
+				[this](VpSkeleton::ProductId, uint64_t) { return currentForensic_; });
 		if (!ok)
 		{
 			blockDev_.reset();
 			periodDev_.reset();
+			forensicDev_.reset();
 			return false;
 		}
 		blockRing_.reset(new VpLaneProducts::ReadbackRing(blockDev_.get(), static_cast<uint8_t>(slots)));
 		periodRing_.reset(new VpLaneProducts::ReadbackRing(periodDev_.get(), static_cast<uint8_t>(slots)));
+		forensicRing_.reset(new VpLaneProducts::ReadbackRing(forensicDev_.get(), static_cast<uint8_t>(slots)));
 		gpu_ = gpu;
 		gridW_ = gridW;
 		gridH_ = gridH;
@@ -58,7 +66,9 @@ namespace CodingEvidence
 
 	uint64_t SummaryReadback::AllocatedBytes() const
 	{
-		return (blockDev_ ? blockDev_->AllocatedBytes() : 0u) + (periodDev_ ? periodDev_->AllocatedBytes() : 0u);
+		return (blockDev_ ? blockDev_->AllocatedBytes() : 0u)
+			+ (periodDev_ ? periodDev_->AllocatedBytes() : 0u)
+			+ (forensicDev_ ? forensicDev_->AllocatedBytes() : 0u);
 	}
 
 	void SummaryReadback::MarkMissingSeq(const void* host, uint64_t seq, uint64_t epoch, int sourceBits)
@@ -90,6 +100,8 @@ namespace CodingEvidence
 				blockRing_->Reset();
 			if (periodRing_)
 				periodRing_->Reset();
+			if (forensicRing_)
+				forensicRing_->Reset();
 			anySubmitted_ = false;
 			newestSubmitted_ = 0;
 			haveEpoch_ = false;
@@ -113,21 +125,28 @@ namespace CodingEvidence
 			pending_.clear();
 			blockRing_->Reset();
 			periodRing_->Reset();
+			if (forensicRing_)
+				forensicRing_->Reset();
 			anySubmitted_ = false;
 			newestSubmitted_ = 0;
 		}
 		lastEpoch_ = out.epoch;
 		haveEpoch_ = true;
-		if (blockRing_->HasPending(out.seq, out.epoch) || periodRing_->HasPending(out.seq, out.epoch))
+		if (blockRing_->HasPending(out.seq, out.epoch) || periodRing_->HasPending(out.seq, out.epoch)
+			|| (forensicRing_ && forensicRing_->HasPending(out.seq, out.epoch)))
 			return;   // the same frame published twice: its copy is already on the way
 		newestSubmitted_ = (anySubmitted_ && newestSubmitted_ > out.seq) ? newestSubmitted_ : out.seq;
 		anySubmitted_ = true;
+		const bool withForensic = (out.forensicTex != nullptr && forensicRing_ != nullptr && forensicDev_ != nullptr && forensicDev_->Active());
 		Pending p;
 		p.meta = out;
 		p.meta.blockTex = nullptr;
 		p.meta.periodTex = nullptr;
+		p.meta.forensicTex = nullptr;
 		p.meta.keepAlive.reset();
 		p.generation = SummaryRegistry::Instance().Generation(host);
+		p.expectForensic = withForensic;
+		p.haveForensic = !withForensic;
 		if (static_cast<int>(out.gridW) != gridW_ || static_cast<int>(out.gridH) != gridH_)
 		{
 			++counters_.missingInvalid;
@@ -136,14 +155,19 @@ namespace CodingEvidence
 		}
 		currentBlock_ = static_cast<pl_tex>(out.blockTex);
 		currentPeriod_ = static_cast<pl_tex>(out.periodTex);
+		currentForensic_ = withForensic ? static_cast<pl_tex>(out.forensicTex) : nullptr;
 		const bool okBlock = blockRing_->Submit(VpSkeleton::kCodingEvidence, out.seq, out.epoch);
 		const bool okPeriod = okBlock && periodRing_->Submit(VpSkeleton::kCodingEvidence, out.seq, out.epoch);
+		const bool okForensic = !withForensic || (okPeriod && forensicRing_->Submit(VpSkeleton::kCodingEvidence, out.seq, out.epoch));
 		currentBlock_ = nullptr;
 		currentPeriod_ = nullptr;
-		if (!okBlock || !okPeriod)
+		currentForensic_ = nullptr;
+		if (!okBlock || !okPeriod || !okForensic)
 		{
 			if (okBlock)
 				blockRing_->CancelPending(out.seq, out.epoch);
+			if (okPeriod)
+				periodRing_->CancelPending(out.seq, out.epoch);
 			++counters_.missingNoStaging;
 			MarkMissing(host, p);
 			return;
@@ -154,9 +178,14 @@ namespace CodingEvidence
 
 	void SummaryReadback::Finish(const void* host, Pending& p)
 	{
-		const GpuFrameSummary s = ReduceGpuBlocks(p.block.data(), p.period.data(), static_cast<int>(p.meta.gridW),
+		GpuFrameSummary s = ReduceGpuBlocks(p.block.data(), p.period.data(), static_cast<int>(p.meta.gridW),
 			static_cast<int>(p.meta.gridH), static_cast<int>(p.meta.width), static_cast<int>(p.meta.height), p.meta.blockSize,
 			p.meta.rectLeft, p.meta.rectTop, p.meta.rectRight, p.meta.rectBottom, p.meta.sourceBits);
+		if (p.expectForensic && p.forensic.size() >= kForensicTotalWords)
+		{
+			const uint64_t maxPixels = static_cast<uint64_t>(p.meta.width) * static_cast<uint64_t>(p.meta.height);
+			UnpackGpuForensics(p.forensic.data(), p.forensic.size(), maxPixels, s);
+		}
 		if (s.frameHash32 == 0u)
 		{
 			++counters_.missingInvalid;
@@ -181,18 +210,25 @@ namespace CodingEvidence
 		SyncGeneration(host);
 		blockRing_->Poll();
 		periodRing_->Poll();
+		if (forensicRing_)
+			forensicRing_->Poll();
 		const size_t keep = Slots();
 		for (size_t i = 0; i < pending_.size();)
 		{
 			Pending& p = pending_[i];
 			const uint64_t seq = p.meta.seq;
 			const uint64_t ep = p.meta.epoch;
-			if (blockRing_->WasFailed(seq, ep) || periodRing_->WasFailed(seq, ep))
+			const bool forensicFailed = p.expectForensic && forensicRing_ && forensicRing_->WasFailed(seq, ep);
+			if (blockRing_->WasFailed(seq, ep) || periodRing_->WasFailed(seq, ep) || forensicFailed)
 			{
 				blockRing_->ConsumeFailed(seq, ep);
 				periodRing_->ConsumeFailed(seq, ep);
+				if (forensicRing_)
+					forensicRing_->ConsumeFailed(seq, ep);
 				blockRing_->CancelPending(seq, ep);
 				periodRing_->CancelPending(seq, ep);
+				if (forensicRing_)
+					forensicRing_->CancelPending(seq, ep);
 				++counters_.missingFailed;
 				MarkMissing(host, p);
 				pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -213,7 +249,14 @@ namespace CodingEvidence
 						p.period.assign(static_cast<const float*>(data), static_cast<const float*>(data) + floats);
 					}
 				}, keep, ep) && p.period.size() == floats;
-			if (p.haveBlock && p.havePeriod)
+			if (!p.haveForensic && p.expectForensic && forensicRing_ && forensicRing_->HasReady(seq, ep))
+				p.haveForensic = forensicRing_->Take(seq, [&p](const void* data, size_t bytes) {
+					if (bytes >= kForensicTotalWords * sizeof(float))
+					{
+						p.forensic.assign(static_cast<const float*>(data), static_cast<const float*>(data) + kForensicTotalWords);
+					}
+				}, keep, ep) && p.forensic.size() == kForensicTotalWords;
+			if (p.haveBlock && p.havePeriod && p.haveForensic)
 			{
 				Finish(host, p);
 				pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -238,6 +281,8 @@ namespace CodingEvidence
 			}
 			blockRing_->EvictReadyOlderThan(oldestKept, haveEpoch_ ? lastEpoch_ : 0u);
 			periodRing_->EvictReadyOlderThan(oldestKept, haveEpoch_ ? lastEpoch_ : 0u);
+			if (forensicRing_)
+				forensicRing_->EvictReadyOlderThan(oldestKept, haveEpoch_ ? lastEpoch_ : 0u);
 		}
 	}
 
@@ -245,12 +290,16 @@ namespace CodingEvidence
 	{
 		blockRing_.reset();
 		periodRing_.reset();
+		forensicRing_.reset();
 		if (blockDev_)
 			blockDev_->Release();
 		if (periodDev_)
 			periodDev_->Release();
+		if (forensicDev_)
+			forensicDev_->Release();
 		blockDev_.reset();
 		periodDev_.reset();
+		forensicDev_.reset();
 		pending_.clear();
 		gpu_ = nullptr;
 		gridW_ = gridH_ = 0;
@@ -262,12 +311,16 @@ namespace CodingEvidence
 	{
 		blockRing_.reset();
 		periodRing_.reset();
+		forensicRing_.reset();
 		if (blockDev_)
 			blockDev_->AbandonDevice();
 		if (periodDev_)
 			periodDev_->AbandonDevice();
+		if (forensicDev_)
+			forensicDev_->AbandonDevice();
 		blockDev_.reset();
 		periodDev_.reset();
+		forensicDev_.reset();
 		pending_.clear();
 		gpu_ = nullptr;
 		gridW_ = gridH_ = 0;

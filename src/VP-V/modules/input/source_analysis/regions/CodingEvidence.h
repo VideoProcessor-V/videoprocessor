@@ -153,10 +153,22 @@ namespace CodingEvidence
 	// Opaque handle pair published by RegionStatsKernel::Step for (host, seq) on its single fused P11+P16 compute pass.
 	// u6 (`blockTex`):  rgba32f (sum_all, sum_b16, bandEdges*256 + flatBlocks, hash24)
 	// u7 (`periodTex`): rgba32f (sum_b8, sum_b12, sum_b24, sum_b48)
+	// Forensic bit-depth summary packed alongside P16 into a 262 x 1 Rgba32F texture (4192 B = 4 KB hist + 96 B lattice):
+	//   words [0..1023]:    cropped, overlay-masked 1024-bin 10-bit-axis code histogram (4096 B)
+	//   words [1024..1031]: zero-curvature smooth-patch 1st-difference counts d1 in [1..8] (32 B)
+	//   words [1032..1047]: 4x4 non-rail MSB-quadrant vs LSB contingency counts C[q][r] (64 B)
+	constexpr size_t kForensicHistBins = 1024u;
+	constexpr size_t kForensicD1Bins = 8u;
+	constexpr size_t kForensicMsbLsbCells = 16u;
+	constexpr size_t kForensicTotalWords = kForensicHistBins + kForensicD1Bins + kForensicMsbLsbCells; // 1048
+	constexpr int kForensicTexWidth = static_cast<int>(kForensicTotalWords / 4u);                       // 262
+	constexpr int kForensicPartialGroups = 64;
+
 	struct GpuBlockOutput
 	{
 		void* blockTex = nullptr;
 		void* periodTex = nullptr;
+		void* forensicTex = nullptr;
 		uint64_t seq = 0, epoch = 0;   // H-02: memo/queue epoch (invalidates cross-discontinuity stale reads)
 		uint32_t width = 0;
 		uint32_t height = 0;
@@ -185,6 +197,10 @@ namespace CodingEvidence
 		int flatBlocks = 0;             // 8x8 flat blocks matching MeasureTile::flatBlocks
 		int totalSubBlocks = 0;
 		uint32_t frameHash32 = 0;       // deterministic FNV-1a 32-bit reduction of block hash24 values (O(1) copy-flag check)
+		bool hasForensics = false;
+		uint32_t hist10[kForensicHistBins] = {};
+		uint32_t smoothD1Counts[kForensicD1Bins] = {};
+		uint32_t msbLsbTable[4][4] = {};
 
 		static bool ExactCopyOf(uint32_t a, uint32_t b);
 	};
@@ -201,6 +217,16 @@ namespace CodingEvidence
 	void ComputeGpuBlockReference(const uint16_t* lumaMsbAligned, int stride, int width, int height, int blockSize,
 		int rectLeft, int rectTop, int rectRight, int rectBottom, int sourceBits,
 		std::vector<float>& outBlockRgba32f, std::vector<float>& outPeriodRgba32f);
+
+	// Unpacks and bounds-checks the 262 x 1 Rgba32F (4192 B) GPU forensic summary into `inoutSummary`.
+	bool UnpackGpuForensics(const float* forensicRgba32f, size_t floatCount, uint64_t maxPixels,
+		GpuFrameSummary& inoutSummary);
+
+	// Deterministic CPU reference mirror of the cropped, overlay-masked GPU workgroup-LDS forensic pass.
+	void ComputeGpuForensicReference(const uint16_t* lumaMsbAligned, int stride, int width, int height, int blockSize,
+		int rectLeft, int rectTop, int rectRight, int rectBottom,
+		const float* auxS5Rgba32f, int gridW, int gridH,
+		std::vector<float>& outForensicRgba32f);
 
 	// Process-wide registry linking RegionStatsKernel::Step's fused P16 publication to (kCodingEvidence, AcquireForm::Gpu).
 	class GpuRegistry
@@ -249,6 +275,9 @@ namespace CodingEvidence
 		// The readback behind the registry is configured and running for the host (set by the pump, cleared with the host).
 		void SetActive(const void* host, bool active);
 		bool Active(const void* host) const;
+		// Demand flag raised when SourceResolutionMonitor wants GPU active-rect forensic summaries even without P15 in the graph.
+		void SetForensicWanted(const void* host, bool wanted);
+		bool ForensicWanted(const void* host) const;
 		// Bumped by every ClearHost: a readback that started before a clear carries the old value and its result is dropped, so a summary
 		// of a cleared era is never published into the next one.
 		uint64_t Generation(const void* host) const;
@@ -264,6 +293,7 @@ namespace CodingEvidence
 		{
 			std::vector<SummaryEntry> entries;
 			bool active = false;
+			bool forensicWanted = false;
 		};
 		mutable std::mutex mutex_;
 		std::map<const void*, HostEntries> hosts_;

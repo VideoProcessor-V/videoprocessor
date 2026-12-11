@@ -126,9 +126,11 @@ namespace VpLaneProducts
 		{
 			pl_tex block = nullptr;    // u6: re_p16_block (rgba32f, gw x gh)
 			pl_tex period = nullptr;   // u7: re_p16_period (rgba32f, gw x gh)
+			pl_tex forensic = nullptr; // optional 262 x 1 rgba32f (4 KB hist + 96 B smooth-step/MSB-LSB)
 			int gw = 0;
 			int gh = 0;
 			bool hostReadable = false;
+			bool hasForensic = false;
 			uint64_t bytes = 0;
 			uint64_t lastSeq = UINT64_MAX;   // H-02: last seq published from this slot (for GpuRegistry eviction)
 			bool hasPublishedSeq = false;
@@ -136,9 +138,19 @@ namespace VpLaneProducts
 		std::mutex mutex;
 		pl_gpu gpu = nullptr;
 		bool abandoned = false;
+		pl_tex forensicPartial = nullptr;   // reusable 262 x 64 rgba32f workgroup partial reduction scratch
+		uint64_t partialBytes = 0;
 		std::array<std::shared_ptr<TexPair>, kP16RingSlots> slots{};
 		std::vector<std::shared_ptr<TexPair>> graveyard;   // M-03: replaced pairs still pinned externally (use_count > 1)
 		std::vector<std::unique_ptr<TexPair>> retired;     // unpinned pairs queued for GPU-legal pl_tex_destroy
+
+		void DestroyPartial(pl_gpu activeGpu)
+		{
+			if (forensicPartial != nullptr && activeGpu != nullptr && !abandoned)
+				pl_tex_destroy(activeGpu, &forensicPartial);
+			forensicPartial = nullptr;
+			partialBytes = 0;
+		}
 
 		void DrainRetired(pl_gpu activeGpu)
 		{
@@ -168,6 +180,8 @@ namespace VpLaneProducts
 							pl_tex_destroy(activeGpu, &p->block);
 						if (p->period != nullptr)
 							pl_tex_destroy(activeGpu, &p->period);
+						if (p->forensic != nullptr)
+							pl_tex_destroy(activeGpu, &p->forensic);
 					}
 				}
 			}
@@ -180,6 +194,8 @@ namespace VpLaneProducts
 				std::lock_guard<std::mutex> lk(mutex);
 				abandoned = true;
 				gpu = nullptr;
+				forensicPartial = nullptr;
+				partialBytes = 0;
 				leftover.swap(retired);
 			}
 			for (std::unique_ptr<TexPair>& p : leftover)
@@ -188,6 +204,7 @@ namespace VpLaneProducts
 				{
 					p->block = nullptr;
 					p->period = nullptr;
+					p->forensic = nullptr;
 				}
 			}
 			graveyard.clear();
@@ -251,8 +268,17 @@ namespace VpLaneProducts
 			return 0u;
 		const int B = RegionEvidence::BlockSizeFor(int(dims.height));
 		const RegionEvidence::Grid g = RegionEvidence::MakeGrid(int(dims.width), int(dims.height), B);
-		const uint64_t oneTex = uint64_t(g.gw) * uint64_t(g.gh) * uint64_t(VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F));
-		return static_cast<uint64_t>(kP16RingSlots) * static_cast<uint64_t>(kP16Uavs) * oneTex;
+		const uint64_t texelBytes = uint64_t(VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F));
+		const uint64_t oneTex = uint64_t(g.gw) * uint64_t(g.gh) * texelBytes;
+		uint64_t total = static_cast<uint64_t>(kP16RingSlots) * static_cast<uint64_t>(kP16Uavs) * oneTex;
+		if (m_summaryDemand)
+		{
+			const uint64_t forensicSlotBytes = uint64_t(VpUnit::CodingEvidence::kForensicTexWidth) * texelBytes;
+			const uint64_t forensicPartialBytes = uint64_t(VpUnit::CodingEvidence::kForensicTexWidth)
+				* uint64_t(VpUnit::CodingEvidence::kForensicPartialGroups) * texelBytes;
+			total += static_cast<uint64_t>(kP16RingSlots) * forensicSlotBytes + forensicPartialBytes;
+		}
+		return total;
 	}
 
 	uint64_t RegionStatsKernel::ActualPrivateBytes(VpSkeleton::Dims dims) const
@@ -262,11 +288,13 @@ namespace VpLaneProducts
 		return m_p16AllocBytes;
 	}
 
-	bool RegionStatsKernel::AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable,
-		pl_tex& outBlock, pl_tex& outPeriod, std::shared_ptr<void>& outKeepAlive)
+	bool RegionStatsKernel::AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, bool withForensic,
+		pl_tex& outBlock, pl_tex& outPeriod, pl_tex& outForensic, pl_tex& outForensicPartial, std::shared_ptr<void>& outKeepAlive)
 	{
 		outBlock = nullptr;
 		outPeriod = nullptr;
+		outForensic = nullptr;
+		outForensicPartial = nullptr;
 		outKeepAlive.reset();
 		if (!gpu || gw <= 0 || gh <= 0)
 			return false;
@@ -283,6 +311,7 @@ namespace VpLaneProducts
 				}
 				if (!m_p16Pool->abandoned && m_p16Pool->gpu == gpu)
 				{
+					m_p16Pool->DestroyPartial(gpu);
 					m_p16Pool->DrainRetired(gpu);
 					if (!m_p16Pool->graveyard.empty())
 						m_retiredPools.push_back(std::move(m_p16Pool));
@@ -305,21 +334,43 @@ namespace VpLaneProducts
 			m_p16Pool->DrainRetired(gpu);
 		}
 		DrainRetiredPools(gpu);
+		if (withForensic)
+		{
+			if (m_p16Pool->forensicPartial == nullptr)
+			{
+				GpuTexBackend partialBackend(gpu, false);
+				const VpSkeleton::TexShape partialShape{
+					uint32_t(VpUnit::CodingEvidence::kForensicTexWidth),
+					uint32_t(VpUnit::CodingEvidence::kForensicPartialGroups),
+					VpSkeleton::TexFormat::RGBA32F };
+				m_p16Pool->forensicPartial = partialBackend.Create(partialShape);
+				if (!m_p16Pool->forensicPartial)
+				{
+					m_error = "P16 forensic partial texture: " + partialBackend.lastError;
+					return false;
+				}
+				m_p16Pool->partialBytes = VpSkeleton::ShapeBytes(partialShape);
+				m_p16AllocBytes += m_p16Pool->partialBytes;
+			}
+		}
+		else if (m_p16Pool->forensicPartial != nullptr)
+		{
+			if (m_p16AllocBytes >= m_p16Pool->partialBytes)
+				m_p16AllocBytes -= m_p16Pool->partialBytes;
+			m_p16Pool->DestroyPartial(gpu);
+		}
 		std::shared_ptr<P16Pool::TexPair>& s = m_p16Pool->slots[static_cast<size_t>(seq % kP16RingSlots)];
-		// H-02: before reusing or replacing slot s, evict its prior seq from GpuRegistry and clear m_lastP16 if it
-		// aliases s. Dropping internal registry/last references first ensures an unpinned slot has use_count() == 1
-		// (zero churn on normal ring wrap), while any externally pinned memo/consumer keepAlive keeps use_count() > 1
-		// so we move s to graveyard and allocate a fresh TexPair instead of overwriting a live consumer's pl_tex.
 		if (s && s->hasPublishedSeq)
 		{
 			if (m_host != nullptr)
 				VpUnit::CodingEvidence::GpuRegistry::Instance().Erase(m_host, s->lastSeq);
-			if (m_lastP16.blockTex == s->block || m_lastP16.periodTex == s->period)
+			if (m_lastP16.blockTex == s->block || m_lastP16.periodTex == s->period || m_lastP16.forensicTex == s->forensic)
 				m_lastP16 = VpUnit::CodingEvidence::GpuBlockOutput();
 			s->hasPublishedSeq = false;
 		}
+		const bool needForensicMismatch = (withForensic != (s != nullptr && s->hasForensic));
 		if (!s || s->block == nullptr || s->period == nullptr || s->gw != gw || s->gh != gh || s->hostReadable != hostReadable
-			|| s.use_count() > 1)
+			|| needForensicMismatch || s.use_count() > 1)
 		{
 			if (s)
 			{
@@ -346,13 +397,30 @@ namespace VpLaneProducts
 				m_error = "P16 u7 period texture: " + backend.lastError;
 				return false;
 			}
+			pl_tex forTex = nullptr;
+			uint64_t forBytes = 0;
+			if (withForensic)
+			{
+				const VpSkeleton::TexShape forShape{ uint32_t(VpUnit::CodingEvidence::kForensicTexWidth), 1u, VpSkeleton::TexFormat::RGBA32F };
+				forTex = backend.Create(forShape);
+				if (!forTex)
+				{
+					pl_tex_destroy(gpu, &per);
+					pl_tex_destroy(gpu, &blk);
+					m_error = "P16 forensic summary texture: " + backend.lastError;
+					return false;
+				}
+				forBytes = VpSkeleton::ShapeBytes(forShape);
+			}
 			std::unique_ptr<P16Pool::TexPair> rawPair(new P16Pool::TexPair());
 			rawPair->block = blk;
 			rawPair->period = per;
+			rawPair->forensic = forTex;
 			rawPair->gw = gw;
 			rawPair->gh = gh;
 			rawPair->hostReadable = hostReadable;
-			rawPair->bytes = static_cast<uint64_t>(kP16Uavs) * VpSkeleton::ShapeBytes(shape);
+			rawPair->hasForensic = withForensic;
+			rawPair->bytes = static_cast<uint64_t>(kP16Uavs) * VpSkeleton::ShapeBytes(shape) + forBytes;
 			const uint64_t pairBytes = rawPair->bytes;
 			std::weak_ptr<P16Pool> weakPool = m_p16Pool;
 			s = std::shared_ptr<P16Pool::TexPair>(
@@ -373,6 +441,7 @@ namespace VpLaneProducts
 					}
 					own->block = nullptr;
 					own->period = nullptr;
+					own->forensic = nullptr;
 				});
 			m_p16AllocBytes += pairBytes;
 		}
@@ -380,6 +449,8 @@ namespace VpLaneProducts
 		s->hasPublishedSeq = true;
 		outBlock = s->block;
 		outPeriod = s->period;
+		outForensic = s->forensic;
+		outForensicPartial = m_p16Pool->forensicPartial;
 		outKeepAlive = std::static_pointer_cast<void>(s);
 		return true;
 	}
@@ -532,6 +603,108 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		return Fnv1a64(FusedHeaderGlsl() + "\n" + FusedBodyGlsl());
 	}
 
+	std::string RegionStatsKernel::ForensicAccumHeaderGlsl()
+	{
+		return R"GLSL(
+shared uint wg_hist[1024];
+shared uint wg_lat[24];
+
+int re_forensic_code10(ivec2 p)
+{
+    ivec2 q = clamp(p, re_rect_lo, re_rect_hi - ivec2(1));
+    float q6 = floor(texelFetch(re_src, q, 0).x * 65535.0 + 0.5) / 64.0;
+    return clamp(int(floor(q6 + 0.5)), 0, 1023);
+}
+
+bool re_forensic_overlay(ivec2 p)
+{
+    ivec2 b = clamp(p / max(re_block, 1), ivec2(0), re_grid - ivec2(1));
+    return texelFetch(re_s5_srv, b, 0).x > 0.5;
+}
+)GLSL";
+	}
+
+	std::string RegionStatsKernel::ForensicAccumBodyGlsl()
+	{
+		return R"GLSL(
+uint li = gl_LocalInvocationIndex;
+for (uint k = li; k < 1024u; k += 256u)
+    wg_hist[k] = 0u;
+if (li < 24u)
+    wg_lat[li] = 0u;
+barrier();
+
+int wg_id = int(gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x);
+int stride_x = int(gl_NumWorkGroups.x) * 16;
+int stride_y = int(gl_NumWorkGroups.y) * 16;
+int start_x = re_rect_lo.x + int(gl_GlobalInvocationID.x);
+int start_y = re_rect_lo.y + int(gl_GlobalInvocationID.y);
+
+for (int y = start_y; y < re_rect_hi.y; y += stride_y) {
+    for (int x = start_x; x < re_rect_hi.x; x += stride_x) {
+        if (re_forensic_overlay(ivec2(x, y)))
+            continue;
+        int cc = re_forensic_code10(ivec2(x, y));
+        atomicAdd(wg_hist[cc], 1u);
+        if (cc != 0 && cc != 16 && cc != 64 && cc != 940 && cc != 1023) {
+            int cell = ((cc >> 8) & 3) * 4 + (cc & 3);
+            atomicAdd(wg_lat[8 + cell], 1u);
+        }
+        if (x > re_rect_lo.x && x + 1 < re_rect_hi.x && y > re_rect_lo.y && y + 1 < re_rect_hi.y) {
+            if (!re_forensic_overlay(ivec2(x + 1, y))) {
+                int cl = re_forensic_code10(ivec2(x - 1, y));
+                int cr = re_forensic_code10(ivec2(x + 1, y));
+                int cu = re_forensic_code10(ivec2(x, y - 1));
+                int cd = re_forensic_code10(ivec2(x, y + 1));
+                int cru = re_forensic_code10(ivec2(x + 1, y - 1));
+                int crd = re_forensic_code10(ivec2(x + 1, y + 1));
+                int adx = abs(cr - cc);
+                int d2x = abs(cr - 2 * cc + cl);
+                int d2y = abs(cd - 2 * cc + cu);
+                int ady0 = abs(cd - cu);
+                int ady1 = abs(crd - cru);
+                if (adx >= 1 && adx <= 8 && max(d2x, d2y) <= adx && ady0 <= 4 && ady1 <= 4)
+                    atomicAdd(wg_lat[adx - 1], 1u);
+            }
+        }
+    }
+}
+barrier();
+
+if (wg_id < re_out_size.y) {
+    for (uint col = li; col < 262u; col += 256u) {
+        if (int(col) < re_out_size.x) {
+            uint base = col * 4u;
+            vec4 packed;
+            if (col < 256u) {
+                packed = vec4(float(wg_hist[base + 0u]), float(wg_hist[base + 1u]),
+                              float(wg_hist[base + 2u]), float(wg_hist[base + 3u]));
+            } else {
+                uint lb = (col - 256u) * 4u;
+                packed = vec4(float(wg_lat[lb + 0u]), float(wg_lat[lb + 1u]),
+                              float(wg_lat[lb + 2u]), float(wg_lat[lb + 3u]));
+            }
+            imageStore(re_forensic_part, ivec2(int(col), wg_id), packed);
+        }
+    }
+}
+)GLSL";
+	}
+
+	std::string RegionStatsKernel::ForensicReduceBodyGlsl()
+	{
+		return R"GLSL(
+int col = int(gl_GlobalInvocationID.x);
+if (col < re_reduce_cfg.x) {
+    vec4 acc = vec4(0.0);
+    for (int r = 0; r < re_reduce_cfg.y; ++r)
+        acc += texelFetch(re_forensic_part_srv, ivec2(col, r), 0);
+    imageStore(re_forensic_out, ivec2(col, 0), acc);
+}
+)GLSL";
+	}
+
+
 	void RegionStatsKernel::SetDisplayFacts(int transfer, double sdrWhiteNits, const RegionEvidence::VisibilityParams& vis)
 	{
 		m_transfer = transfer;
@@ -630,6 +803,35 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 				: "P11 warm-up: stats pass failed to build or dispatch";
 			return false;
 		}
+		if (withP16 && m_summaryDemand)
+		{
+			const int grid1[2] = { 1, 1 }, out1[2] = { 1, 1 }, red1[2] = { 1, 1 };
+			const pl_shader_var fVars[5] = { { pl_var_ivec2("re_rect_lo"), lo, true },
+				{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
+				{ pl_var_ivec2("re_grid"), grid1, true }, { pl_var_ivec2("re_out_size"), out1, true } };
+			const pl_shader_desc fDesc[3] = { VpvGpu::Sampled("re_src", scratch.tapB),
+				VpvGpu::Sampled("re_s5_srv", scratch.rgba32f[5]),
+				VpvGpu::Storage("re_forensic_part", scratch.rgba32f[6]) };
+			const std::string fHdr = ForensicAccumHeaderGlsl();
+			const std::string fBody = ForensicAccumBodyGlsl();
+			constexpr size_t kForensicShmem = sizeof(uint32_t) * VpUnit::CodingEvidence::kForensicTotalWords;
+			if (!VpvGpu::Pass(dispatch, "VideoProcessor P16 forensic workgroup-LDS histogram and smooth-step lattice",
+				fHdr, fBody.c_str(), fDesc, 3, fVars, 5, 1, 1, kForensicShmem, 16, 16, nullptr))
+			{
+				error = "P11+P16 warm-up: forensic workgroup-LDS pass failed to build or dispatch";
+				return false;
+			}
+			const pl_shader_var rVars[1] = { { pl_var_ivec2("re_reduce_cfg"), red1, true } };
+			const pl_shader_desc rDesc[2] = { VpvGpu::Sampled("re_forensic_part_srv", scratch.rgba32f[6]),
+				VpvGpu::Storage("re_forensic_out", scratch.rgba32f[7]) };
+			const std::string rBody = ForensicReduceBodyGlsl();
+			if (!VpvGpu::Pass(dispatch, "VideoProcessor P16 forensic workgroup reduction",
+				std::string(), rBody.c_str(), rDesc, 2, rVars, 1, 1, 1, 0, 256, 1, nullptr))
+			{
+				error = "P11+P16 warm-up: forensic reduction pass failed to build or dispatch";
+				return false;
+			}
+		}
 		return true;
 	}
 
@@ -723,11 +925,15 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		const bool hostReadable = c.out[0] != nullptr && c.out[0]->params.host_readable;
 		pl_tex p16BlockTex = nullptr;
 		pl_tex p16PeriodTex = nullptr;
+		pl_tex p16ForensicTex = nullptr;
+		pl_tex p16ForensicPartial = nullptr;
 		std::shared_ptr<void> p16KeepAlive;
 		const bool withP16 = m_p16Demand;   // CE-1: no consumer = the P11-only pass, no P16 slot, nothing published
+		const bool withForensic = withP16 && m_summaryDemand;
 		if (withP16)
 		{
-			if (!AcquireP16Slot(c.gpu, c.seq, g.gw, g.gh, hostReadable, p16BlockTex, p16PeriodTex, p16KeepAlive))
+			if (!AcquireP16Slot(c.gpu, c.seq, g.gw, g.gh, hostReadable, withForensic,
+				p16BlockTex, p16PeriodTex, p16ForensicTex, p16ForensicPartial, p16KeepAlive))
 				return Fail(c, m_error.empty() ? "P11+P16: failed to allocate fused P16 textures" : m_error);
 			m_p16AllocDims = c.dims;
 		}
@@ -769,9 +975,41 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 		if (!withP16)
 			return true;
 
+		if (withForensic && p16ForensicTex != nullptr && p16ForensicPartial != nullptr)
+		{
+			const int gridSize[2] = { g.gw, g.gh };
+			const int outSize[2] = { VpUnit::CodingEvidence::kForensicTexWidth, VpUnit::CodingEvidence::kForensicPartialGroups };
+			const pl_shader_var fVars[5] = { { pl_var_ivec2("re_rect_lo"), lo, true },
+				{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
+				{ pl_var_ivec2("re_grid"), gridSize, true }, { pl_var_ivec2("re_out_size"), outSize, true } };
+			// Strictly 2 SRVs (re_src, re_s5 overlay mask) + 1 UAV + 1 CBV (<= 14 D3D11 CBVs, <= 8 UAVs) + 4192 B LDS.
+			const pl_shader_desc fDesc[3] = { VpvGpu::Sampled("re_src", c.extended),
+				VpvGpu::Sampled("re_s5_srv", c.out[5]),
+				VpvGpu::Storage("re_forensic_part", p16ForensicPartial) };
+			const std::string fHdr = ForensicAccumHeaderGlsl();
+			const std::string fBody = ForensicAccumBodyGlsl();
+			constexpr size_t kForensicShmem = sizeof(uint32_t) * VpUnit::CodingEvidence::kForensicTotalWords;
+			const bool accumOk = VpvGpu::Pass(c.dispatch,
+				"VideoProcessor P16 forensic workgroup-LDS histogram and smooth-step lattice",
+				fHdr, fBody.c_str(), fDesc, 3, fVars, 5, 8, 8, kForensicShmem, 16, 16, c.timer);
+			bool reduceOk = false;
+			if (accumOk)
+			{
+				const pl_shader_var rVars[1] = { { pl_var_ivec2("re_reduce_cfg"), outSize, true } };
+				const pl_shader_desc rDesc[2] = { VpvGpu::Sampled("re_forensic_part_srv", p16ForensicPartial),
+					VpvGpu::Storage("re_forensic_out", p16ForensicTex) };
+				const std::string rBody = ForensicReduceBodyGlsl();
+				reduceOk = VpvGpu::Pass(c.dispatch, "VideoProcessor P16 forensic workgroup reduction",
+					std::string(), rBody.c_str(), rDesc, 2, rVars, 1, 2, 1, 0, 256, 1, c.timer);
+			}
+			if (!accumOk || !reduceOk)
+				p16ForensicTex = nullptr;
+		}
+
 		VpUnit::CodingEvidence::GpuBlockOutput p16Out;
 		p16Out.blockTex = const_cast<void*>(static_cast<const void*>(p16BlockTex));
 		p16Out.periodTex = const_cast<void*>(static_cast<const void*>(p16PeriodTex));
+		p16Out.forensicTex = const_cast<void*>(static_cast<const void*>(p16ForensicTex));
 		p16Out.seq = c.seq;
 		p16Out.epoch = c.epoch;
 		p16Out.width = c.dims.width;
@@ -866,6 +1104,7 @@ int p16_code(float c_q6, float scale_q6, int code_max)
 			}
 			if (gpu != nullptr && m_p16Pool->gpu == gpu && !m_p16Pool->abandoned)
 			{
+				m_p16Pool->DestroyPartial(gpu);
 				m_p16Pool->DrainRetired(gpu);
 				if (!m_p16Pool->graveyard.empty())
 					m_retiredPools.push_back(std::move(m_p16Pool));

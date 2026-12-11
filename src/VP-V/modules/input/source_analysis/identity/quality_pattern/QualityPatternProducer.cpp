@@ -185,6 +185,8 @@ namespace QualityPattern
 			++counters_.chainStarts;
 			h1_ = HashMemo();
 			h2_ = HashMemo();
+			bitDepthSprt_.Reset();
+			forensicBySeq_.clear();
 		}
 		for (size_t i = 0; i < frames.size(); ++i)
 		{
@@ -207,6 +209,28 @@ namespace QualityPattern
 				else
 					++counters_.scenePairMissing;
 				ev.isResyncOrDiscontinuity = resyncFirst && i == 0;
+				SourceIdentity::Forensics::BitDepthSprtAccumulator::FrameUpdateInput fin;
+				fin.containerBits = (fr.entry.sourceBits >= 8 && fr.entry.sourceBits <= 12) ? fr.entry.sourceBits : 10;
+				fin.u7Cut = ev.isCut;
+				fin.u7FadeOrFlash = ev.isFade || ev.isFlash;
+				fin.fullDiscontinuity = ev.isResyncOrDiscontinuity;
+				fin.dtSeconds = 1.0 / 24.0;
+				fin.histL1DiffFromAnchor = ev.isCut ? 1.0 : 0.25;
+				if (fr.entry.summary.hasForensics)
+				{
+					fin.primaryComb = SourceIdentity::Forensics::EvaluateCombBank(fr.entry.summary.hist10, 1024, 1);
+					SourceIdentity::Forensics::SmoothLatticeInput lat;
+					for (size_t b = 0; b < 8u; ++b)
+						lat.d1Counts[b] = fr.entry.summary.smoothD1Counts[b];
+					for (size_t q = 0; q < 4u; ++q)
+						for (size_t r = 0; r < 4u; ++r)
+							lat.msbLsbTable[q][r] = fr.entry.summary.msbLsbTable[q][r];
+					fin.lattice = SourceIdentity::Forensics::EvaluateSmoothStepLattice(lat, fin.primaryComb.effectiveRungs);
+				}
+				const auto sv = bitDepthSprt_.Step(fin);
+				forensicBySeq_.push_back(std::make_pair(fr.seq, sv));
+				while (forensicBySeq_.size() > kRecordsKept)
+					forensicBySeq_.pop_front();
 				dec = detector_.PushAndClassify(ev);
 				h2_ = h1_;
 				h1_.seq = fr.seq;
@@ -245,6 +269,14 @@ namespace QualityPattern
 			rec.leadUsed = lead;
 			rec.causal = lead == 0 ? 1u : 0u;
 			rec.validityBits = kProvisional;
+		}
+		for (auto it = forensicBySeq_.rbegin(); it != forensicBySeq_.rend(); ++it)
+		{
+			if (it->first == seq)
+			{
+				rec.SetBitDepthForensics(static_cast<float>(it->second.quantStepCodes), static_cast<uint8_t>(it->second.origin));
+				break;
+			}
 		}
 		std::memcpy(job.out, &rec, sizeof(rec));
 		const uint64_t jobsNow = counters_.jobs.fetch_add(1, std::memory_order_acq_rel) + 1u;

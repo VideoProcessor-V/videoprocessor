@@ -8,6 +8,7 @@
 #pragma once
 
 #include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
 #include <VP-V/modules/input/capture/CaptureRoutes.h>
 
@@ -159,6 +160,17 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 		route == Vpv::Capture::ConvertRoute::CpuFormatter && state->dolbyVisionTunnel;
 	if (route == Vpv::Capture::ConvertRoute::CpuFormatter && !vpDvCpu)
 		return false;
+	if (route == Vpv::Capture::ConvertRoute::RawCapture)
+	{
+		const bool twoPlane420 = Vpv::FileEncoding::IsTwoPlane420(state->videoFrameEncoding);
+		if (!state->displayMode ||
+			(state->displayMode->FrameWidth() & 1u) != 0u ||
+			(twoPlane420 && (state->displayMode->FrameHeight() & 1u) != 0u) ||
+			(Vpv::FileEncoding::BytesPerRow(*state) % 4u) != 0u)
+		{
+			return false;
+		}
+	}
 
 	try
 	{
@@ -197,8 +209,15 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 			capture->captureEncoding = state->videoFrameEncoding;
 			if (EarlyActive() && earlyUpload->IsOpen() && state->displayMode)
 			{
+				const int frameH = static_cast<int>(state->displayMode->FrameHeight());
 				capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
-				capture->earlyHeight = static_cast<int>(state->displayMode->FrameHeight());
+				capture->earlyHeight = frameH;
+				if (Vpv::FileEncoding::IsTwoPlane420(state->videoFrameEncoding))
+					capture->earlyUploadRows = frameH + (frameH / 2);
+				else if (state->videoFrameEncoding == VideoFrameEncoding::P210)
+					capture->earlyUploadRows = 2 * frameH;
+				else
+					capture->earlyUploadRows = frameH;
 			}
 			return raw;
 		};
@@ -365,13 +384,13 @@ void VpvHostAccess::ImplState::CaptureAfterPublish(RendererExtension::PublishVie
 	const std::shared_ptr<EarlyUploadHandoff>& earlyHandoff = published->earlyHandoff;
 	const std::shared_ptr<VideoFrame>& earlyFrame = published->rawFrame;
 	const size_t earlyRowBytes = published->rawRowBytes;
-	const int earlyHeight = published->earlyHeight;
+	const int earlyRows = Vpv::Capture::EarlyUploadRowsOf(*published);
 	earlyHandoff->RunUpload([&]
 	{
 		if (!EarlyActive() || !earlyUpload->IsOpen())
 			return std::shared_ptr<void>();
 		return std::shared_ptr<void>(
-			earlyUpload->Upload(earlyFrame->GetData(), earlyRowBytes, earlyHeight));
+			earlyUpload->Upload(earlyFrame->GetData(), earlyRowBytes, earlyRows));
 	});
 }
 

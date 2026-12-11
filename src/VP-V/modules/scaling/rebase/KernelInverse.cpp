@@ -186,8 +186,19 @@ namespace KernelInverse
 	{
 		// Rounding to the content's step (step / sqrt(12)) in signal codes, 20% allowance,
 		// never below the signal's own rounding.
-		const double bits = effectiveBits > 0.0 ? (std::min)(static_cast<double>(signalBits), effectiveBits) : signalBits;
-		const double step = std::pow(2.0, signalBits - bits);
+		const int sBits = (std::max)(1, signalBits);
+		const double bits = (std::isfinite(effectiveBits) && effectiveBits > 0.0)
+			? (std::max)(1.0, (std::min)(static_cast<double>(sBits), effectiveBits))
+			: static_cast<double>(sBits);
+		const double step = std::exp2(static_cast<double>(sBits) - bits);
 		return 1.2 * step / std::sqrt(12.0) + 0.05;
+	}
+
+	double FloorCodesFromStep(double quantStepCodes10, int signalBits)
+	{
+		const int sBits = (std::max)(1, signalBits);
+		const double q10 = (std::isfinite(quantStepCodes10) && quantStepCodes10 > 0.0) ? quantStepCodes10 : 1.0;
+		const double stepSignal = (std::max)(1.0, q10 * std::ldexp(1.0, sBits - 10));
+		return 1.2 * stepSignal / std::sqrt(12.0) + 0.05;
 	}
 }

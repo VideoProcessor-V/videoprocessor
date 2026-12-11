@@ -109,6 +109,25 @@ namespace VpRebase
 			r.first = (index >= 0 && index < r.facts->planes && index < 4)
 				? (index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)])
 				: nullptr;
+			if (r.first == nullptr && index == 1 && index < r.facts->planes)
+			{
+				VpSkeleton::VariantKey ck;
+				ck.plane = 2;
+				VpSkeleton::AcquireResult cr = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, ck);
+				if (cr.Ok() && cr.gpu.resource != nullptr)
+				{
+					r.res = std::move(cr);
+					const Vpv::Capture::SourcePlaneSet* cf = Vpv::Capture::SourcePlanes::FactsOf(r.res);
+					if (cf != nullptr)
+						r.facts = cf;
+					r.first = static_cast<pl_tex>(r.res.gpu.resource);
+				}
+				else
+				{
+					r.why = "the source frame has no plane 2 (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
+					return r;
+				}
+			}
 			if (r.first == nullptr)
 				r.why = "the source frame has no plane " + std::to_string(plane1);
 			return r;

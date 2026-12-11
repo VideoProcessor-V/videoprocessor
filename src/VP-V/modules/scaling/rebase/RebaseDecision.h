@@ -36,6 +36,8 @@ struct Decision {
     AxisDecision axis[kAxes];
     int kernel = -1;
     bool kernelChanged = false;
+    float latentQuantStepCodes = 1.0f;
+    uint8_t bitDepthOrigin = 0;
 
     // The two-picture blend the renderer draws: `from` = each fading axis's from, else its factor;
     // weight = the smallest weight of the fading axes (the later fade governs), 1 when none fades.

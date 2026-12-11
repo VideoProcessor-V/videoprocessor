@@ -73,8 +73,9 @@ namespace CodingEvidence
 		{
 			GpuBlockOutput meta;       // dims, rect, sourceBits, epoch; the texture handles are NOT used after Submit
 			uint64_t generation = 0;   // SummaryRegistry generation at Submit
-			bool haveBlock = false, havePeriod = false;
-			std::vector<float> block, period;
+			bool expectForensic = false;
+			bool haveBlock = false, havePeriod = false, haveForensic = false;
+			std::vector<float> block, period, forensic;
 		};
 
 		// A cleared host (discontinuity, teardown, graph rebuild) starts a new era: in-flight frames are dropped, the rings are emptied and
@@ -86,9 +87,9 @@ namespace CodingEvidence
 
 		pl_gpu gpu_ = nullptr;
 		int gridW_ = 0, gridH_ = 0;
-		std::unique_ptr<LedDrive::NativeCopyReadbackDevice> blockDev_, periodDev_;
-		std::unique_ptr<VpLaneProducts::ReadbackRing> blockRing_, periodRing_;
-		pl_tex currentBlock_ = nullptr, currentPeriod_ = nullptr;   // the resolvers' answer during one Submit
+		std::unique_ptr<LedDrive::NativeCopyReadbackDevice> blockDev_, periodDev_, forensicDev_;
+		std::unique_ptr<VpLaneProducts::ReadbackRing> blockRing_, periodRing_, forensicRing_;
+		pl_tex currentBlock_ = nullptr, currentPeriod_ = nullptr, currentForensic_ = nullptr;   // the resolvers' answer during one Submit
 		std::vector<Pending> pending_;                               // ascending seq (submit order)
 		uint64_t newestSubmitted_ = 0;
 		uint64_t lastEpoch_ = 0;

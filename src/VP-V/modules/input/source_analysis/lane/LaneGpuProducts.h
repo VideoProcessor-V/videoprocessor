@@ -202,6 +202,7 @@ namespace VpLaneProducts
 		// (the P16 readback + reduction of CodingEvidenceSummaryReadback.h). Set at every Configure with SetOptionalOutputDemand, render
 		// thread. A kernel without such an output ignores it; the default for a kernel nobody told is "not wanted".
 		virtual void SetSummaryDemand(bool wanted) { (void)wanted; }
+		virtual bool SummaryWanted() const { return false; }
 		// A plain status line (not a fallback: nothing is degraded) the kernel wants on the lane status, "" = none.
 		virtual std::string StatusNote() const { return std::string(); }
 	};

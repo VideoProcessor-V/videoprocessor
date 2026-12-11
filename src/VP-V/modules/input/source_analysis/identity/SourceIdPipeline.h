@@ -129,6 +129,9 @@ namespace SourceIdentity
 		double apl = 0.5;                           // mean luma 0..1
 		bool blank = false, cut = false, fade = false;
 		int nativeHeight = 0;                       // for the notice wording (0 = unknown)
+		float quantStepCodes = 1.0f;
+		float effectiveBits = 10.0f;
+		uint8_t bitDepthOrigin = 0;
 	};
 
 	class Pipeline
@@ -227,20 +230,26 @@ namespace SourceIdentity
 			// The chain voter: the latest sealed P14g record with evalSeq <= this frame (lag <= one evaluation), when it is fresh, of this
 			// stream and of this unit version. Anything else submits an empty vote: the classical voters decide. An UNSURE axis is not voted.
 			bool chainVoted = false;
+			float chainQuantStep = 0.0f;
+			float chainEffectiveBits = 0.0f;
+			uint8_t chainBitDepthOrigin = 0;
 			const Geometry::HeldState* geometry = geometry_.load(std::memory_order_acquire);
 			if (geometry != nullptr)
 			{
 				ChainReading cr;
 				Geometry::Record g;
-				// Usable = decodable, sealed at or after the era's first sequence, of this stream, and fresh by ITS OWN maximum age (the
-				// writer's governed interval x 2): a fresh record is a live estimator whatever its cadence, so the vote is stamped with the
-				// frame's own time and the consensus's evidence age never judges it. The consensus counts DISTINCT evaluations (g.evalSeq).
 				if (geometry->ReadLatest(in.seq, g) && g.evalSeq >= geometryFloor_.load(std::memory_order_acquire) &&
 					g.Cause(in.seq, in.timeUs) == 0u && (in.streamKey == 0 || g.streamKey == 0 || g.streamKey == in.streamKey))
 				{
 					cr = ChainReadingOf(g);
 					cr.timeUs = in.timeUs;
 					chainVoted = cr.axis[0].confident || cr.axis[1].confident;
+					if (g.quantStepCodes > 1.0f && g.bitDepthOrigin != 0u)
+					{
+						chainQuantStep = g.quantStepCodes;
+						chainEffectiveBits = g.effectiveBits;
+						chainBitDepthOrigin = g.bitDepthOrigin;
+					}
 				}
 				consensus_.Submit(ChainVote(cr));
 			}
@@ -314,6 +323,15 @@ namespace SourceIdentity
 			r.rebaseCause[0] = rebaseCause_[0];
 			r.rebaseCause[1] = rebaseCause_[1];
 			r.discontinuities = discontinuities_;
+			r.quantStepCodes = (in.quantStepCodes > 0.0f) ? in.quantStepCodes : 1.0f;
+			r.effectiveBits = (in.effectiveBits > 0.0f) ? in.effectiveBits : 10.0f;
+			r.bitDepthOrigin = in.bitDepthOrigin;
+			if (chainQuantStep > r.quantStepCodes && chainBitDepthOrigin != 0u)
+			{
+				r.quantStepCodes = chainQuantStep;
+				r.effectiveBits = chainEffectiveBits > 0.0f ? chainEffectiveBits : static_cast<float>(10.0 - std::log2(chainQuantStep));
+				r.bitDepthOrigin = chainBitDepthOrigin;
+			}
 			held_.Publish(r);
 			lastResult_ = result;
 			return r;

@@ -62,4 +62,6 @@ namespace KernelInverse
 	// The floor for content of `effectiveBits` in a signal of `signalBits` (RMS codes of
 	// the signal): rounding to the content's step, with a 20% allowance.
 	double FloorCodes(double effectiveBits, int signalBits = 10);
+	// Direct physical quantization-step floor (quantStepCodes10 on VP-V's 10-bit reference axis: 4.0 = 8-bit -> 16x variance over 10-bit).
+	double FloorCodesFromStep(double quantStepCodes10, int signalBits = 10);
 }

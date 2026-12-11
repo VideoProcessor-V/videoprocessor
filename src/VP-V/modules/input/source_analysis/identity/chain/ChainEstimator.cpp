@@ -1570,7 +1570,7 @@ namespace SourceIdentity
 			static bool AxisConfident(const AxisReader& r) { return r.HasConfident(); }
 
 			Geometry::Record MakeRecord(const ReadingOutput out[2], uint64_t seq, int64_t timeUs, uint64_t recordStreamKey, const LineRect& area,
-				double costMs, double intervalSec)
+				double costMs, double intervalSec, double quantStep10 = 1.0, Forensics::BitDepthOrigin origin = Forensics::BitDepthOrigin::Unknown)
 			{
 				Geometry::Record rec;
 				rec.flags = static_cast<uint16_t>(modeA.load(std::memory_order_acquire) == static_cast<int>(EstimatorMode::Shadow) ? Geometry::kFlagShadow : 0);
@@ -1599,6 +1599,10 @@ namespace SourceIdentity
 					rec.codedRaster = Geometry::CodedRaster::PlayerUpscaled;
 				else if (l0 && l1)
 					rec.codedRaster = Geometry::CodedRaster::NativeCoded;
+				const double effQ = (std::isfinite(quantStep10) && quantStep10 > 0.0) ? quantStep10 : 1.0;
+				rec.quantStepCodes = static_cast<float>(effQ);
+				rec.effectiveBits = static_cast<float>((std::max)(1.0, (std::min)(12.0, 10.0 - std::log2(effQ))));
+				rec.bitDepthOrigin = static_cast<uint8_t>(origin);
 				return rec;
 			}
 
@@ -2763,11 +2767,17 @@ namespace SourceIdentity
 				const Forensics::CombBankResult snapComb = s3DepthForensics
 					? EvaluateSnapshotComb(s)
 					: Forensics::CombBankResult{};
-				const double quantStepCodes = cfg.outputStepOverride > 0
+				double quantStepCodes = cfg.outputStepOverride > 0
 					? static_cast<double>(cfg.outputStepOverride)
 					: (snapComb.detected ? snapComb.quantStepCodes : static_cast<double>(DetectStepCodes(s)));
-				const int step = static_cast<int>(std::lround(quantStepCodes));
-				const double theoreticalFloorCodes = quantStepCodes / 3.4641016151377544; // exact q_eff / sqrt(12)
+				Forensics::BitDepthOrigin evalBitDepthOrigin = snapComb.detected
+					? snapComb.origin
+					: (quantStepCodes >= 4.0 ? Forensics::BitDepthOrigin::EightBitZeroPad
+						: (snapComb.informative ? Forensics::BitDepthOrigin::NativeContainer : Forensics::BitDepthOrigin::Unknown));
+				int step = static_cast<int>(std::lround(quantStepCodes));
+				double theoreticalFloorCodes = (!s3DepthForensics && cfg.outputStepOverride <= 0)
+					? (step >= 4 ? 1.155 : 0.289)
+					: (quantStepCodes / 3.4641016151377544); // exact q_eff / sqrt(12)
 				double floorCodes = theoreticalFloorCodes;
 
 				AxisRun (&run)[2] = evalRun;
@@ -3033,7 +3043,41 @@ namespace SourceIdentity
 					}
 					if (r.vr.phaseRefineFallbacks > 0)
 						cPhaseRefineFallbacks.fetch_add(static_cast<uint64_t>(r.vr.phaseRefineFallbacks), std::memory_order_relaxed);
-					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, quantStepCodes, cfg.probe, r.pr, &probeWs[a]);
+					// D6 closed-loop latent comb promotion: when the deepest exact dipping candidate (< -0.03) reveals
+					// an 8-bit comb on its deconvolved latent samples, immediately promote roundStepCodes (~4.0) and
+					// theoreticalFloorCodes before PowerProbe::Run and ChainEvidence::Submit.
+					if (cfg.outputStepOverride <= 0)
+					{
+						const CandidateResult* bestDip = nullptr;
+						for (size_t ci = 0; ci < r.vr.candidates.size(); ++ci)
+						{
+							const CandidateResult& cr = r.vr.candidates[ci];
+							if (!cr.valid || !cr.exactDone || (cr.reason & kReasonScreenOnly) != 0u || !(cr.stat < -0.03))
+								continue;
+							if (bestDip == nullptr || cr.stat < bestDip->stat)
+								bestDip = &cr;
+						}
+						if (bestDip != nullptr && bestDip->latentComb.detected && bestDip->latentComb.quantStepCodes > quantStepCodes)
+						{
+							const bool wasTheoretical = std::fabs(floorCodes - theoreticalFloorCodes) <= 1e-12;
+							quantStepCodes = bestDip->latentComb.quantStepCodes;
+							step = static_cast<int>(std::lround(quantStepCodes));
+							evalBitDepthOrigin = Forensics::BitDepthOrigin::EightBitUpscaled;
+							theoreticalFloorCodes = quantStepCodes / 3.4641016151377544;
+							if (wasTheoretical)
+								floorCodes = theoreticalFloorCodes;
+							diagExtra.floorTheoretical = theoreticalFloorCodes;
+						}
+						else if (bestDip != nullptr && !bestDip->latentComb.detected && bestDip->latentComb.informative &&
+							evalBitDepthOrigin == Forensics::BitDepthOrigin::Unknown)
+						{
+							evalBitDepthOrigin = Forensics::BitDepthOrigin::NativeContainer;
+						}
+					}
+					const double probeRoundStep = (evalBitDepthOrigin != Forensics::BitDepthOrigin::Unknown &&
+						evalBitDepthOrigin != Forensics::BitDepthOrigin::NativeContainer && quantStepCodes >= 3.0)
+						? 4.0 : quantStepCodes;
+					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, probeRoundStep, cfg.probe, r.pr, &probeWs[a]);
 				}
 				// SOTA #2 (opt-in, default OFF): AI / Neural SR witness (strictly inert unless cfg.neuralSr.enabled).
 				bool neuralSrHit[2] = { false, false };
@@ -3873,7 +3917,8 @@ namespace SourceIdentity
 				nextDueMs.store(t0 + plan.intervalSec * 1000.0, std::memory_order_release);
 				intervalMs.store(plan.intervalSec * 1000.0, std::memory_order_release);
 
-				const Geometry::Record rec = MakeRecord(out, s.seq, s.timeUs, s.streamKey, s.active, cost, plan.intervalSec);
+				const Geometry::Record rec = MakeRecord(out, s.seq, s.timeUs, s.streamKey, s.active, cost, plan.intervalSec,
+					quantStepCodes, evalBitDepthOrigin);
 				held.Publish(rec);
 				haveEvaluated = true;
 				lastTimeUs = s.timeUs;
