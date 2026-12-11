@@ -69,6 +69,8 @@ namespace Vpv
 			int planes = 0;
 			std::array<pl_tex, 4> tex{ { nullptr, nullptr, nullptr, nullptr } };
 			std::array<int, 4> components{ { 0, 0, 0, 0 } };
+			std::array<float, 4> shiftX{ { 0.0f, 0.0f, 0.0f, 0.0f } };   // luma-pixel chroma siting shift_x (-0.5 = left)
+			std::array<float, 4> shiftY{ { 0.0f, 0.0f, 0.0f, 0.0f } };   // luma-pixel chroma siting shift_y (-0.5 = top)
 			std::array<std::array<int, 4>, 4> componentMapping{ {
 				{ { 0, -1, -1, -1 } },
 				{ { 1, 2, -1, -1 } },
@@ -221,6 +223,8 @@ namespace Vpv
 				{
 					s.tex[size_t(i)] = image.planes[i].texture;
 					s.components[size_t(i)] = image.planes[i].components;
+					s.shiftX[size_t(i)] = image.planes[i].shift_x;
+					s.shiftY[size_t(i)] = image.planes[i].shift_y;
 					for (int c = 0; c < 4; ++c)
 						s.componentMapping[size_t(i)][size_t(c)] = image.planes[i].component_mapping[c];
 				}

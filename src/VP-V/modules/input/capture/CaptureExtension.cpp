@@ -5,6 +5,7 @@
 #include "CaptureExtension.h"
 #include "CaptureHost.h"
 #include "SourcePlanes.h"
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #if defined(_WIN64)
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include "SourceUnpackGpu.h"
@@ -250,16 +251,10 @@ namespace Vpv
 				out.gpu.keepAlive = std::const_pointer_cast<void>(std::static_pointer_cast<const void>(set));
 				return true;
 			}
-			if (plane >= 1)
+			if (plane < 0 || plane > 1)
 			{
-				// The P3 matcher (P2 / P2m estimation) reads luma only; chroma is read by the synthesis warp, which runs at render on its
-				// own textures. No chroma reader of a queued frame, so no chroma ahead is built (CFA-3A).
-				out.declineReason = "p13: chroma ahead not built";
-				return false;
-			}
-			if (plane != 0)
-			{
-				out.declineReason = "p13: plane absent";
+				// Queued P13 serves plane 0 (R16 luma) and demand-gated plane 1 (packed semi-planar RG16 CbCr); plane >= 2 is absent.
+				out.declineReason = plane >= 2 ? "p13: chroma ahead not built" : "p13: plane absent";
 				return false;
 			}
 			const std::shared_ptr<HostEntry> hostEntry = Find(host);
@@ -269,6 +264,13 @@ namespace Vpv
 			{
 				feedHold = VpSkeleton::SourceRingFeeds::Find(host);
 				ring = dynamic_cast<SourceRing*>(feedHold.get());
+			}
+			if (plane == 1 && (!ring || !ring->ChromaAheadWanted()))
+			{
+				// Strictly demand-gated (CFA-3A): when no chroma-ahead consumer declared demand on SourceRing, 0 RG16 bytes
+				// are allocated and 0 chroma passes run, preserving the pinned decline reason.
+				out.declineReason = "p13: chroma ahead not built";
+				return false;
 			}
 			if (!ring)
 			{
@@ -292,14 +294,17 @@ namespace Vpv
 				return false;
 			}
 #if defined(_WIN64)
+			const bool wantChroma = (plane == 1);
 			SourceUnpack::Request unpackReq;
 			unpackReq.width = entry.width;
 			unpackReq.height = entry.height;
 			unpackReq.rowBytes = entry.rawRowBytes;
 			unpackReq.fullRange = entry.fullRange;
+			unpackReq.matrix = entry.bt2020 ? SourceUnpack::ColorMatrix::Bt2020 : SourceUnpack::ColorMatrix::Bt709;
 			const VideoFrameEncoding enc = static_cast<VideoFrameEncoding>(entry.rawEncoding);
 			if (entry.dvTunnel)
 			{
+				// Strict DV tunnel guard: never route a Dolby Vision tunnel RGB container through standard RGB->YCbCr matrices.
 				unpackReq.packing = SourceUnpack::Packing::DvTunnel;
 				unpackReq.container = enc;
 				unpackReq.rgbBitAlignment = entry.dvHighAligned ? 1 : 2;
@@ -317,6 +322,14 @@ namespace Vpv
 					unpackReq.packing = SourceUnpack::Packing::Planar16;
 					unpackReq.chromaSubsampleY = 1;
 					break;
+				case Vpv::FileEncoding::kNv12:
+					unpackReq.packing = SourceUnpack::Packing::Planar8;
+					unpackReq.chromaSubsampleY = 2;
+					break;
+				case Vpv::FileEncoding::kP016:
+					unpackReq.packing = SourceUnpack::Packing::Planar16P016;
+					unpackReq.chromaSubsampleY = 2;
+					break;
 				case VideoFrameEncoding::V210:
 					unpackReq.packing = SourceUnpack::Packing::V210;
 					unpackReq.chromaSubsampleY = 1;
@@ -326,13 +339,50 @@ namespace Vpv
 					unpackReq.packing = SourceUnpack::Packing::Uyvy8;
 					unpackReq.chromaSubsampleY = 1;
 					break;
+				case VideoFrameEncoding::R210:
+					unpackReq.packing = SourceUnpack::Packing::Rgb10R210;
+					unpackReq.containerBigEndian = true;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::R10b:
+					unpackReq.packing = SourceUnpack::Packing::Rgb10;
+					unpackReq.containerBigEndian = true;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::R10l:
+					unpackReq.packing = SourceUnpack::Packing::Rgb10;
+					unpackReq.containerBigEndian = false;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::R12B:
+					unpackReq.packing = SourceUnpack::Packing::Rgb12;
+					unpackReq.containerBigEndian = true;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::R12L:
+					unpackReq.packing = SourceUnpack::Packing::Rgb12;
+					unpackReq.containerBigEndian = false;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::ARGB_8BIT:
+					unpackReq.packing = SourceUnpack::Packing::Rgb8;
+					unpackReq.containerBigEndian = true;
+					unpackReq.chromaSubsampleY = 1;
+					break;
+				case VideoFrameEncoding::BGRA_8BIT:
+					unpackReq.packing = SourceUnpack::Packing::Rgb8;
+					unpackReq.containerBigEndian = false;
+					unpackReq.chromaSubsampleY = 1;
+					break;
 				default:
 					slotHandle.reset();   // SA10: release raw slot reference immediately
 					out.declineReason = "p13: unsupported queued raw encoding";
 					return false;
 				}
 			}
-			const SourceUnpack::Cause validCause = SourceUnpack::Validate(unpackReq);
+			const SourceUnpack::Cause validCause = wantChroma
+				? SourceUnpack::ValidateChroma(unpackReq)
+				: SourceUnpack::Validate(unpackReq);
 			if (validCause != SourceUnpack::Cause::None)
 			{
 				slotHandle.reset();   // SA10
@@ -373,9 +423,18 @@ namespace Vpv
 			VpSkeleton::GpuMemoHandle ownedTex;
 			std::string allocWhy;
 			VpSkeleton::TexShape shape;
-			shape.w = static_cast<uint32_t>(unpackReq.width);
-			shape.h = static_cast<uint32_t>(unpackReq.height);
-			shape.fmt = VpSkeleton::TexFormat::R16;
+			if (wantChroma)
+			{
+				shape.w = static_cast<uint32_t>(SourceUnpack::ChromaWidth(unpackReq));
+				shape.h = static_cast<uint32_t>(SourceUnpack::ChromaHeight(unpackReq));
+				shape.fmt = VpSkeleton::TexFormat::RG16;
+			}
+			else
+			{
+				shape.w = static_cast<uint32_t>(unpackReq.width);
+				shape.h = static_cast<uint32_t>(unpackReq.height);
+				shape.fmt = VpSkeleton::TexFormat::R16;
+			}
 			bool unpacked = false;
 			SourceUnpack::Cause unpackCause = SourceUnpack::Cause::None;
 			std::string unpackErr;
@@ -388,18 +447,28 @@ namespace Vpv
 						: allocWhy.empty() ? "p13: VRAM budget exceeded" : ("p13: " + allocWhy);
 					return false;
 				}
-				unpacked = SourceUnpack::UnpackToTarget(
-					static_cast<pl_gpu>(gpuCtx->Gpu()),
-					static_cast<pl_dispatch>(gpuCtx->Dispatch()),
-					unpackReq,
-					nullptr,
-					uploadedTex,
-					static_cast<pl_tex>(ownedTex.resource),
-					&unpackCause,
-					&unpackErr);
+				unpacked = wantChroma
+					? SourceUnpack::UnpackChromaToTarget(
+						static_cast<pl_gpu>(gpuCtx->Gpu()),
+						static_cast<pl_dispatch>(gpuCtx->Dispatch()),
+						unpackReq,
+						nullptr,
+						uploadedTex,
+						static_cast<pl_tex>(ownedTex.resource),
+						&unpackCause,
+						&unpackErr)
+					: SourceUnpack::UnpackToTarget(
+						static_cast<pl_gpu>(gpuCtx->Gpu()),
+						static_cast<pl_dispatch>(gpuCtx->Dispatch()),
+						unpackReq,
+						nullptr,
+						uploadedTex,
+						static_cast<pl_tex>(ownedTex.resource),
+						&unpackCause,
+						&unpackErr);
 			}
 			// SA10: rawSlot->owner->Used(*rawSlot) has already been signaled and slotHandle is now null;
-			// out.gpu.keepAlive holds ONLY the memo-owned R16 texture + facts (0 raw EarlyUpload slots retained).
+			// out.gpu.keepAlive holds ONLY the memo-owned R16 / RG16 texture + facts (0 raw EarlyUpload slots retained).
 			if (!unpacked)
 			{
 				out.declineReason = std::string("p13: unpack failed (") + SourceUnpack::CauseName(unpackCause) +
@@ -412,22 +481,39 @@ namespace Vpv
 				std::shared_ptr<void> texKeepAlive;
 			};
 			const int sourceBits = SourceUnpack::SourceBits(unpackReq.packing);
-			// M-01: for DvTunnel, DV_FULL_BODY maps full-range 12-bit intensity through FullLumaToLimited12 << 4 into
-			// studio-limited R16 codes, so the unpacked texture is limited-range even when unpackReq.fullRange is true.
-			const bool outputFullRange = unpackReq.packing == SourceUnpack::Packing::DvTunnel ? false : unpackReq.fullRange;
+			const int planeDepth = SourceUnpack::PlaneColorDepth(unpackReq.packing);
+			// M-01: both DvTunnel (DV_FULL_BODY) and RGB packings (SourceUnpack RGB shaders) output studio-limited
+			// YCbCr codes in R16 / RG16, so SetP13Lookup and downstream consumers receive limited-range planes.
+			const bool outputFullRange =
+				(unpackReq.packing == SourceUnpack::Packing::DvTunnel || SourceUnpack::IsRgbPacking(unpackReq.packing))
+				? false
+				: unpackReq.fullRange;
 			std::shared_ptr<OwnedPlaneHold> hold = std::make_shared<OwnedPlaneHold>();
 			hold->texKeepAlive = std::move(ownedTex.keepAlive);
 			hold->facts.seq = seq;
 			hold->facts.generation = static_cast<int64_t>(epoch);
-			hold->facts.planes = 1;
-			hold->facts.tex[0] = static_cast<pl_tex>(ownedTex.resource);
-			hold->facts.components[0] = 1;
+			if (wantChroma)
+			{
+				hold->facts.planes = 2;
+				hold->facts.tex[1] = static_cast<pl_tex>(ownedTex.resource);
+				hold->facts.components[1] = 2;
+				const int subX = SourceUnpack::ChromaSubsampleX(unpackReq.packing);
+				const int subY = unpackReq.chromaSubsampleY;
+				hold->facts.shiftX[1] = subX > 1 ? -0.5f : 0.0f;
+				hold->facts.shiftY[1] = (subY > 1 && entry.bt2020) ? -0.5f : 0.0f;
+			}
+			else
+			{
+				hold->facts.planes = 1;
+				hold->facts.tex[0] = static_cast<pl_tex>(ownedTex.resource);
+				hold->facts.components[0] = 1;
+			}
 			hold->facts.sourceBits = sourceBits;
 			hold->facts.repr.sys = entry.bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
 			hold->facts.repr.levels = outputFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
-			hold->facts.repr.bits.color_depth = sourceBits;
+			hold->facts.repr.bits.color_depth = planeDepth;
 			hold->facts.repr.bits.sample_depth = 16;
-			hold->facts.repr.bits.bit_shift = 16 - sourceBits;
+			hold->facts.repr.bits.bit_shift = 16 - planeDepth;
 			hold->facts.rgb = false;
 			hold->facts.fullRange = outputFullRange;
 			hold->facts.origin = "source ring (gpu unpack)";
@@ -435,7 +521,7 @@ namespace Vpv
 			out.scope = VpSkeleton::OwnerFillOutput::Scope::Window;
 			out.gpu = ownedTex;
 			out.gpu.textureSet = factsTag;
-			out.gpu.index = 0;
+			out.gpu.index = plane;
 			out.gpu.keepAlive = std::shared_ptr<void>(hold, static_cast<void*>(&hold->facts));
 			return true;
 #else

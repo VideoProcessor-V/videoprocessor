@@ -36,6 +36,8 @@
 //
 // Off by default: a ring does nothing until a reader declares itself with SetWanted(true) (the skeleton, when the lane is
 // active and lane_tap_source = auto). Wanted() is one acquire atomic load: the walk builds no list when nobody wants one.
+// Demand-gated chroma ahead (`SetChromaAheadWanted`): off by default (0 RG16 bytes, 0 chroma dispatches unless an ahead
+// chroma consumer declares demand; cleared automatically when `SetWanted(false)` runs).
 // Original pathway: the Original overlay turns the setting to cpu, so the ring is never fed. C++14, header-only.
 
 #include <VP-V/core/QueueWindow.h>
@@ -137,6 +139,8 @@ namespace Vpv
 			// Any thread. A reader declares itself (the skeleton, at its settings apply); idempotent per ring.
 			void SetWanted(bool wanted)
 			{
+				if (!wanted)
+					chromaAheadWanted_.store(false, std::memory_order_release);
 				const bool was = wanted_.exchange(wanted, std::memory_order_acq_rel);
 				if (was == wanted)
 					return;
@@ -150,6 +154,17 @@ namespace Vpv
 			bool Wanted() const override { return wanted_.load(std::memory_order_acquire); }
 			// True when some ring (any renderer) is wanted (tests / diagnostics; the walk asks its own host's feed).
 			static bool AnyWanted() { return Hosts().load(std::memory_order_relaxed) > 0; }
+
+			// Strictly demand-gated P13 queued chroma ahead (`VariantKey{plane=2}`, `RG16`): off by default so luma-only
+			// ahead consumers incur 0 RG16 bytes and 0 chroma unpack dispatches, and pinned decline tests stay intact.
+			void SetChromaAheadWanted(bool wanted) noexcept
+			{
+				chromaAheadWanted_.store(wanted, std::memory_order_release);
+			}
+			bool ChromaAheadWanted() const noexcept
+			{
+				return wanted_.load(std::memory_order_acquire) && chromaAheadWanted_.load(std::memory_order_acquire);
+			}
 
 			// ---- producer: render-loop thread, queue lock held ---------------------------------------------------
 			void Feed(const VpSkeleton::AheadFrame* frames, size_t count) override { Update(frames, count); }
@@ -306,6 +321,7 @@ namespace Vpv
 			}
 
 			std::atomic<bool> wanted_{ false };
+			std::atomic<bool> chromaAheadWanted_{ false };
 			VpSkeleton::QueueWindowBoard board_;   // the host's window, published by the skeleton at Begin (a seqlock)
 			mutable std::mutex m_;
 			std::vector<Entry> entries_;     // under m_
