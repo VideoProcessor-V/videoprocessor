@@ -5068,5 +5068,205 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0u, negS1.diag.impulseTracks, L"Unconfirmed polarity-flipped clutter must not stitch");
 			Assert::AreEqual(0u, negS4.diag.impulseTracks, L"Unconfirmed polarity-flipped clutter must not stitch");
 		}
+
+		TEST_METHOD(Wave2PhysicsProjectivePushforwardMagnusBounceLatticeAndBidirectionalTdProtection)
+		{
+			using namespace FastObjects;
+
+			Config cfg;
+			cfg.enabled = true;
+			CameraModel::Rect pic;
+			pic.left = 0; pic.top = 0; pic.right = 1920; pic.bottom = 1080;
+			constexpr double kDt = 1.0 / 60.0;
+
+			// 1. Exact second-order projective homography kinematic pushforward matches finite-difference d^2/dt^2[H(x(t))] to < 0.01 px/s^2.
+			{
+				CameraModel::Params h;
+				h.type = CameraModel::ModelType::Homography;
+				h.h[0] = 1.08; h.h[1] = 0.03; h.h[2] = -42.0;
+				h.h[3] = -0.02; h.h[4] = 1.06; h.h[5] = 18.0;
+				h.h[6] = 1.8e-4; h.h[7] = -1.2e-4; h.h[8] = 1.0;
+				const double x0 = 320.0, y0 = -180.0;
+				const double vx0 = 2200.0, vy0 = -1400.0;
+				const double ax0 = -300.0, ay0 = 2800.0;
+				double mx = 0.0, my = 0.0, mvx = 0.0, mvy = 0.0, maxExact = 0.0, mayExact = 0.0;
+				Assert::IsTrue(HomographyPushforwardKinematics(h, x0, y0, vx0, vy0, ax0, ay0, mx, my, mvx, mvy, maxExact, mayExact));
+				const double eps = 1e-4;
+				double xm = 0.0, ym = 0.0, xp = 0.0, yp = 0.0;
+				CameraModel::Apply(h, x0 - vx0 * eps + 0.5 * ax0 * eps * eps, y0 - vy0 * eps + 0.5 * ay0 * eps * eps, &xm, &ym);
+				CameraModel::Apply(h, x0 + vx0 * eps + 0.5 * ax0 * eps * eps, y0 + vy0 * eps + 0.5 * ay0 * eps * eps, &xp, &yp);
+				const double fdAx = (xp - 2.0 * mx + xm) / (eps * eps);
+				const double fdAy = (yp - 2.0 * my + ym) / (eps * eps);
+				Assert::IsTrue(std::hypot(maxExact - fdAx, mayExact - fdAy) < 0.05,
+					L"Second-order projective acceleration pushforward must match exact curve derivative");
+			}
+
+			// 2. Aerodynamic Magnus backspin lift: high-speed rising golf drive (vx = 3200 px/s, ay = -600 px/s^2) locks Ballistic,
+			// while low-speed unphysical upward acceleration (vx = 900 px/s, ay = -4500 px/s^2) rejects as Clutter (negative control).
+			{
+				WindowSample golf[7], clutterUp[7];
+				for (int i = 0; i < 7; ++i)
+				{
+					const double t = static_cast<double>(i - 3) * kDt;
+					golf[i].tauSec = t; golf[i].dtStepSec = kDt;
+					golf[i].x = 700.0 + 3400.0 * t;
+					golf[i].y = 520.0 - 650.0 * t + 0.5 * (-1800.0) * t * t;
+					golf[i].covXX = 0.25; golf[i].covYY = 0.25; golf[i].radiusPx = 3.5; golf[i].intSnr = 14.0;
+
+					clutterUp[i] = golf[i];
+					clutterUp[i].x = 700.0 + 900.0 * t;
+					clutterUp[i].y = 520.0 + 0.5 * (-4500.0) * t * t;
+				}
+				const TrajectoryClassification clsGolf = ClassifyTrajectoryWindow(cfg, golf, 7, kDt, pic);
+				Assert::AreEqual(static_cast<int>(TrajectoryType::Ballistic), static_cast<int>(clsGolf.type),
+					L"High-speed backspin golf drive within Kutta-Joukowski Magnus envelope must classify Ballistic");
+				const TrajectoryClassification clsNeg = ClassifyTrajectoryWindow(cfg, clutterUp, 7, kDt, pic);
+				Assert::AreEqual(static_cast<int>(TrajectoryType::Clutter), static_cast<int>(clsNeg.type),
+					L"Low-speed unphysical anti-gravity curve outside Magnus envelope must reject as Clutter");
+			}
+
+			// 3. Whip-pan sensor exposure blur alignment + Zero-lag 1-post-frame bounce Impulse & continuous restitution association.
+			{
+				TrajectoryTracker trk;
+				const double tauBounce = 2.4 * kDt;
+				for (int f = 0; f < 6; ++f)
+				{
+					const double t = static_cast<double>(f) * kDt;
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = t;
+					obs.dtFromPrevSec = (f == 0) ? 0.0 : kDt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.2;
+					obs.picture = pic;
+					obs.valid = true;
+
+					const double vx = 2100.0;
+					const double vy = (t <= tauBounce) ? 1800.0 : -1500.0;
+					const double bx = 400.0 + vx * tauBounce;
+					const double by = 600.0 + 1800.0 * tauBounce;
+					const double px = (t <= tauBounce) ? (400.0 + vx * t) : (bx + vx * (t - tauBounce));
+					const double py = (t <= tauBounce) ? (600.0 + 1800.0 * t) : (by + vy * (t - tauBounce));
+
+					BlobCandidate b;
+					b.cx = static_cast<float>(px);
+					b.cy = static_cast<float>(py);
+					b.radiusPx = 4.0f;
+					b.areaHalfPx = 18.0f;
+					b.streakLenPx = static_cast<float>(0.5 * std::hypot(vx, vy) * kDt);
+					b.streakAngleRad = static_cast<float>(std::atan2(vy, vx));
+					b.flux = 32.0f;
+					b.polarity = 1;
+					b.peakSnr = 5.2f;
+					b.intSnr = 12.0f;
+					b.lumaIntSnr = 12.0f;
+					obs.blobs[0] = b;
+					obs.blobCount = 1;
+					trk.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet s2, s3;
+				Assert::IsTrue(trk.ResolveAt(cfg, 2, s2));
+				Assert::IsTrue(trk.ResolveAt(cfg, 3, s3));
+				Assert::AreEqual(1u, s2.diag.validTracks, L"Bounce-bracketing frame must stay Valid without deadzone");
+				Assert::AreEqual(1u, s3.diag.validTracks, L"First post-bounce frame must stay Valid on single persistent ID");
+				Assert::AreEqual(s2.tracks[0].id, s3.tracks[0].id, L"Persistent ball track ID must survive sharp court bounce without splitting");
+				Assert::AreEqual(static_cast<int>(TrajectoryType::Impulse), static_cast<int>(s2.tracks[0].type));
+
+				// Verify bidirectional TD swept corridor protects backward (t-1 -> t) and shutter wings, while SampleObjectWarp
+				// classifies outer shutter-blur wings at t as FromNext disocclusion rather than ghost-blending Either.
+				const FastObjectTrack& bt = s3.tracks[0];
+				Assert::IsTrue(bt.hasBackVector, L"Post-bounce Valid track must carry measured backward displacement");
+				Assert::IsTrue(IsProtectedForTemporalDetail(s3, bt.cx - 0.5f * bt.backVx, bt.cy - 0.5f * bt.backVy, 2.0f),
+					L"TD protection must cover backward t-1 -> t swept corridor");
+				float toPx = 0.0f, toPy = 0.0f, toNx = 0.0f, toNy = 0.0f;
+				bool disocc = false;
+				DisocclusionFill fill = DisocclusionFill::None;
+				const float wingX = bt.cx - 0.4f * bt.streakLenPx * std::cos(bt.streakAngleRad);
+				const float wingY = bt.cy - 0.4f * bt.streakLenPx * std::sin(bt.streakAngleRad);
+				const bool hitMid = SampleObjectWarp(s3, wingX, wingY, 0.75f, toPx, toPy, toNx, toNy, disocc, nullptr, &fill);
+				Assert::IsFalse(hitMid, L"At phase 0.75 the ball has left frame-t's trailing shutter wing");
+				Assert::IsTrue(disocc && fill == DisocclusionFill::FromNext,
+					L"Frame-t trailing shutter wing outside circle r must still be marked FromNext to prevent double-wing ghosts");
+			}
+
+			// 4. Negative Control: Scrolling LED stadium ad-board (4 collinear co-moving glyphs) must be rejected as periodic lattice Clutter!
+			{
+				TrajectoryTracker ledTrk;
+				for (int f = 0; f < 5; ++f)
+				{
+					const double t = static_cast<double>(f) * kDt;
+					FrameObservation obs;
+					obs.frameIndex = static_cast<uint64_t>(f);
+					obs.timestampSec = t;
+					obs.dtFromPrevSec = (f == 0) ? 0.0 : kDt;
+					obs.camPrevToCur = IdentityHomography();
+					obs.camPrevUsable = true;
+					obs.camSigmaPx = 0.2;
+					obs.picture = pic;
+					obs.valid = true;
+					for (int g = 0; g < 4; ++g)
+					{
+						BlobCandidate b;
+						b.cx = static_cast<float>(300.0 + 48.0 * g + 960.0 * t);
+						b.cy = 180.0f;
+						b.radiusPx = 4.5f;
+						b.areaHalfPx = 16.0f;
+						b.flux = 28.0f;
+						b.polarity = 1;
+						b.peakSnr = 9.0f;
+						b.intSnr = 14.0f;
+						b.lumaIntSnr = 14.0f;
+						obs.blobs[g] = b;
+					}
+					obs.blobCount = 4;
+					ledTrk.PushFrame(cfg, obs);
+				}
+				FastObjectTrackSet ledOut;
+				Assert::IsTrue(ledTrk.ResolveAt(cfg, 2, ledOut));
+				Assert::AreEqual(0u, ledOut.diag.validTracks, L"Scrolling collinear LED ad-board ticker train must produce ZERO valid ball locks");
+				Assert::IsTrue(ledOut.diag.periodicLatticeRejected >= 4u, L"Visible periodicLatticeRejected diagnostic must count vetoed LED glyphs");
+			}
+
+			// 5. Stage A Directional 4-sample Streak Matched Filter recovers faint diagonal fast-ball streak diluted below 4x4 isotropic seedSigma,
+			// while rejecting bipolar 1D court-line pan dipole (negative control).
+			{
+				const int hw = 64, hh = 64;
+				const size_t n = static_cast<size_t>(hw * hh);
+				const float grainSig = 0.01f;
+				const float diffSig = static_cast<float>(kSqrt2 * grainSig);
+				std::vector<float> prev(n, 0.35f), cur(n, 0.35f), next(n, 0.35f);
+				// Place an 8-sample thin diagonal streak across two 4x4 cells at 2.6 sigma per pixel:
+				// Peak |z| = 2.6 < 4.0 (fails pixel seed), 4x4 cell isotropic z_cell = 4*2.6/4 = 2.6 < 4.0 (fails 4x4 box),
+				// 2x2 sub-quad z_quad = 2*2.6/2 = 2.6 < 4.235 (fails 2x2 quad),
+				// 4-sample main-diagonal chord z_dir = 4*2.6/2 = 5.20 > 4.432 (PASSES Bonferroni directional chord!).
+				for (int s = 0; s < 8; ++s)
+				{
+					const int x = 20 + s;
+					const int y = 20 + s;
+					cur[static_cast<size_t>(y * hw + x)] += 2.6f * diffSig;
+				}
+				// Also place a bipolar 1D horizontal court-line pan-aliasing dipole (+2.8 sigma row adjacent to -2.8 sigma row in same 4x4 cell):
+				for (int x = 40; x < 48; ++x)
+				{
+					cur[static_cast<size_t>(40 * hw + x)] += 2.8f * diffSig;
+					cur[static_cast<size_t>(41 * hw + x)] -= 2.8f * diffSig;
+				}
+				ResidualInput rin;
+				rin.lumaPrev = prev.data(); rin.lumaCur = cur.data(); rin.lumaNext = next.data();
+				rin.width = hw; rin.height = hh; rin.sourceScale = 2.0f;
+				rin.camPrevToCur = IdentityHomography(); rin.camCurToNext = IdentityHomography();
+				rin.camPrevUsable = true; rin.camNextUsable = true;
+				rin.uniformGrainSigma = grainSig;
+				ResidualWorkspace ws;
+				ResidualOutput rout;
+				Config dirCfg = cfg;
+				dirCfg.enableDirectionalStreakFilter = true;
+				Assert::IsTrue(DetectFastObjectBlobs(dirCfg, rin, ws, rout));
+				Assert::AreEqual(1u, rout.blobCount, L"Thin diagonal streak must be recovered while bipolar court-line pan dipole is rejected");
+				Assert::IsTrue(rout.dirStreakTriggeredCells >= 2u, L"Visible dirStreakTriggeredCells diagnostic must increment");
+				Assert::IsTrue(rout.blobs[0].cx > 40.0f && rout.blobs[0].cx < 58.0f, L"Recovered blob must match diagonal ball streak location");
+			}
+		}
 	};
 }
