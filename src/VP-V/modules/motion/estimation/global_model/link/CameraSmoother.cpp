@@ -64,7 +64,7 @@ namespace CameraLink
 				return false;
 
 			const double sec = centre.pairSeconds;
-			if (highest != CameraModel::ModelType::Affine && highest != CameraModel::ModelType::Homography)
+			if (highest != CameraModel::ModelType::Rotation3D && highest != CameraModel::ModelType::Affine && highest != CameraModel::ModelType::Homography)
 			{
 				double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
 				double wsum = 0.0;
@@ -169,8 +169,16 @@ namespace CameraLink
 			const CameraModel::CameraMotion* next1 = findPtr(seq + 1);
 			if (prev1 && next1 && SameSegmentUsable(*prev1, causal) && SameSegmentUsable(*next1, causal))
 			{
+				const CameraModel::CameraMotion* prev2 = (seq >= 2) ? findPtr(seq - 2) : nullptr;
+				const CameraModel::CameraMotion* next2 = findPtr(seq + 2);
+				const bool haveCubic4 = prev2 && next2 &&
+					SameSegmentUsable(*prev2, *prev1) && SameSegmentUsable(*next2, *next1);
+				const WeightedMember cubic4[4] = { { prev2, -1.0 }, { prev1, 4.0 }, { next1, 4.0 }, { next2, -1.0 } };
 				const WeightedMember pair1[2] = { { prev1, 1.0 }, { next1, 1.0 } };
-				if (InterpolateMembers(pair1, 2u, causal, eval.looHat))
+				const bool okHat = haveCubic4
+					? InterpolateMembers(cubic4, 4u, causal, eval.looHat)
+					: InterpolateMembers(pair1, 2u, causal, eval.looHat);
+				if (okHat)
 				{
 					eval.haveLoo = true;
 					const double diag = std::hypot(static_cast<double>(causal.picture.Width()),
@@ -181,9 +189,7 @@ namespace CameraLink
 						: (causal.absThresholdPx > 0.0
 							? causal.absThresholdPx
 							: DerivedLooBaseThresholdPx(causal.picture));
-					// Variance of symmetric LOO residual d_t - 0.5*(d_{t-1} + d_{t+1}) for independent pairs
-					// is (1 + 1/4 + 1/4) * sigma^2 = 1.5 * sigma^2 -> scale 3-sigma threshold by sqrt(1.5).
-					const double looThrPx = baseThrPx * std::sqrt(1.5);
+					const double looThrPx = baseThrPx * (haveCubic4 ? std::sqrt(35.0 / 18.0) : std::sqrt(1.5));
 					if (eval.innovationPx > looThrPx)
 						eval.spikeFlagged = true;
 				}

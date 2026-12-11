@@ -97,9 +97,9 @@ namespace CameraLink
 		out.fwdX.assign(blocks, 0.0f);
 		out.fwdY.assign(blocks, 0.0f);
 		out.fwdTrust.assign(blocks, 0.0f);
-		out.bwdX.clear();
-		out.bwdY.clear();
-		out.bwdTrust.clear();
+		out.bwdX.assign(blocks, 0.0f);
+		out.bwdY.assign(blocks, 0.0f);
+		out.bwdTrust.assign(blocks, 0.0f);
 		const float penalty = l.weightPenalty;
 		for (int ty = 0; ty < l.sourceGridH; ++ty)
 		{
@@ -107,8 +107,16 @@ namespace CameraLink
 			for (int tx = 0; tx < l.sourceGridW; ++tx)
 			{
 				const int sx = (std::min)(tx / l.per, l.gridW - 1);
-				const float* f = fwd + (static_cast<size_t>(sy) * static_cast<size_t>(l.gridW) + static_cast<size_t>(sx)) * 4;
 				const size_t o = static_cast<size_t>(ty) * static_cast<size_t>(l.sourceGridW) + static_cast<size_t>(tx);
+				const float* b0 = bwd + (static_cast<size_t>(sy) * static_cast<size_t>(l.gridW) + static_cast<size_t>(sx)) * 4;
+				if (std::isfinite(b0[0]) && std::isfinite(b0[1]) && std::isfinite(b0[2]) && std::isfinite(b0[3]) &&
+					(b0[2] + (1.0f - b0[3]) * penalty <= l.sadTrustMax))
+				{
+					out.bwdX[o] = b0[0] * l.scaleToSourcePx;
+					out.bwdY[o] = b0[1] * l.scaleToSourcePx;
+					out.bwdTrust[o] = 1.0f;
+				}
+				const float* f = fwd + (static_cast<size_t>(sy) * static_cast<size_t>(l.gridW) + static_cast<size_t>(sx)) * 4;
 				if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2]) || !std::isfinite(f[3]))
 					continue;   // zero motion, untrusted
 				out.fwdX[o] = f[0] * l.scaleToSourcePx;

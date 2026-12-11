@@ -20,7 +20,7 @@
 namespace SourceIdentity
 {
 	// Bump on ANY change of the record layout or of the law behind a field; core/ProductCatalog.h holds the expected number.
-	constexpr uint32_t kUnitVersion = 1;
+	constexpr uint32_t kUnitVersion = 2;
 	constexpr size_t kRecordBytes = 256;
 
 	// Why a field holds its value, as a compact code (FieldResult::reason strings, stable text via ReasonText).
@@ -97,6 +97,9 @@ namespace SourceIdentity
 		uint32_t rebaseGen[2] = {};
 		uint8_t rebaseCause[2] = {};      // 0 none, 1 ratio, 2 kernel, 3 veto
 		uint32_t discontinuities = 0;
+		float quantStepCodes = 1.0f;
+		float effectiveBits = 10.0f;
+		uint8_t bitDepthOrigin = 0;
 
 		bool Latched(Field f) const { return (latched & (1u << static_cast<unsigned>(f))) != 0; }
 		Hypothesis Value() const
@@ -188,6 +191,9 @@ namespace SourceIdentity
 		for (int i = 0; i < 2; ++i) w.Put(r.rebaseGen[i]);
 		for (int i = 0; i < 2; ++i) w.Put(r.rebaseCause[i]);
 		w.Put(r.discontinuities);
+		w.Put(r.quantStepCodes);
+		w.Put(r.effectiveBits);
+		w.Put(r.bitDepthOrigin);
 		return out;
 	}
 
@@ -223,6 +229,9 @@ namespace SourceIdentity
 		for (int i = 0; i < 2; ++i) t.rebaseGen[i] = rd.Get<uint32_t>();
 		for (int i = 0; i < 2; ++i) t.rebaseCause[i] = rd.Get<uint8_t>();
 		t.discontinuities = rd.Get<uint32_t>();
+		t.quantStepCodes = rd.Get<float>();
+		t.effectiveBits = rd.Get<float>();
+		t.bitDepthOrigin = rd.Get<uint8_t>();
 		if (t.unitVersion != kUnitVersion)
 			return false;
 		r = t;
@@ -232,7 +241,7 @@ namespace SourceIdentity
 	static_assert(sizeof(Packed) == kRecordBytes, "P14 record bytes");
 	// The packed fields must fit (a field added to the codec without checking the size would silently truncate).
 	constexpr size_t kPackedFieldBytes = 4 + 2 + 8 * 6 + 4 * 2 + 4 + 1 + 1 + 4 + 4 + 1 + kFieldCount + 4 * kFieldCount +
-		1 + 8 + 4 * 3 + 8 + 4 * 2 + 2 + 4;
+		1 + 8 + 4 * 3 + 8 + 4 * 2 + 2 + 4 + 4 + 4 + 1;
 	static_assert(kPackedFieldBytes <= kRecordBytes, "P14 record fields exceed the declared 256 bytes");
 
 	// ---- the held-state holder -------------------------------------------------------------------------------------

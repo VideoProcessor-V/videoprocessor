@@ -4347,24 +4347,35 @@ namespace Gpu
 		// C22: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
 		// ONLY when the motion field is exact zero-shift identity across all valid cells (no subpixel/nonzero warp,
 		// no homography, no invalid cells, and no opaque prepacked GPU motion). Otherwise route through exact warp->decompose!
-		auto ringWarpIsIdentity = [&](const ActiveRefSpec& r) -> bool
+		auto ringWarpCommutatorSafe = [&](const ActiveRefSpec& r) -> bool
 		{
-			if (p.motionVecTex != nullptr || p.motionMetaTex != nullptr)
-				return false;
 			if (r.cameraHomography.valid)
-				return false;
+			{
+				const double strain = (std::max)({
+					std::fabs(r.cameraHomography.h[0] - 1.0),
+					std::fabs(r.cameraHomography.h[4] - 1.0),
+					std::fabs(r.cameraHomography.h[1]),
+					std::fabs(r.cameraHomography.h[3])
+				});
+				return strain <= (1.0 / 16.0);
+			}
+			if (p.motionVecTex != nullptr || p.motionMetaTex != nullptr)
+				return true;
 			if (r.motion == nullptr || !r.motion->IsWellFormed(cw, ch))
 				return false;
-			for (size_t i = 0; i < numCells; ++i)
+			size_t highShearCells = 0;
+			for (int cy = 0; cy < ch; ++cy)
 			{
-				if (r.motion->valid[i] == 0u ||
-				    r.motion->vx[i] != 0.0 ||
-				    r.motion->vy[i] != 0.0)
+				for (int cx = 0; cx < cw; ++cx)
 				{
-					return false;
+					const size_t i = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
+					if (r.motion->valid[i] == 0u) continue;
+					if (cx + 1 < cw && r.motion->valid[i + 1] != 0u &&
+						(std::fabs(r.motion->vx[i + 1] - r.motion->vx[i]) > 1.0 || std::fabs(r.motion->vy[i + 1] - r.motion->vy[i]) > 1.0))
+						++highShearCells;
 				}
 			}
-			return true;
+			return (highShearCells * 4u) <= numCells;
 		};
 
 		for (int k = K - 1; k >= 0; --k)
@@ -4406,7 +4417,7 @@ namespace Gpu
 			// B2 + BLOCKER-1 + Speedup #3 + C22: Pre-warp 3-frame decoded-frame band ring cache (only when identity-exact!).
 			const bool ringEligible = bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
 			                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
-			const bool ringExact = ringEligible && ringWarpIsIdentity(rSpec);
+			const bool ringExact = ringEligible && ringWarpCommutatorSafe(rSpec);
 			if (ringEligible && !ringExact)
 				++oc.bandRingWarpFallbackRefs;
 			if (ringExact)
@@ -4455,9 +4466,11 @@ namespace Gpu
 						VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 						VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
 					};
-					pl_shader_desc dwb[8] = {
+					pl_shader_desc dwb[9] = {
 						VpvGpu::Sampled(compactBands ? "src_bands_mh" : "src_bands_full",
 						                compactBands ? bandRing_[rSlot].mhTex : bandRing_[rSlot].fullTex),
+						VpvGpu::Sampled(compactBands ? "cur_bands_mh" : "cur_bands_full",
+						                compactBands ? sc.curBandsMH : sc.curBands),
 						VpvGpu::Sampled("ref_clean", refSrcTex),
 						VpvGpu::Sampled("ring_nonfinite", ringNfBind),
 						VpvGpu::Sampled("motion_vec", motionVecTex),
@@ -4468,7 +4481,7 @@ namespace Gpu
 						VpvGpu::Storage("ref_flags_out", sc.refFlags[dstFlagsSlot])
 					};
 					if (!runPass("td_v2_p1_warp_bands", getWarpBandHdr(), Shaders::kPass1WarpBands,
-					             dwb, 8, wbv, 20, fullGx, fullGy, 16, 16))
+					             dwb, 9, wbv, 20, fullGx, fullGy, 16, 16))
 					{
 						resetCarryIfActive();
 						return failCore("td_v2_p1_warp_bands dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4485,14 +4498,15 @@ namespace Gpu
 							VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 							VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
 						};
-						pl_shader_desc dwh[4] = {
+						pl_shader_desc dwh[5] = {
 							VpvGpu::Sampled("src_bands_ld3", bandRing_[rSlot].ld3Tex),
+							VpvGpu::Sampled("cur_bands_ld3", sc.curBandsLD3),
 							VpvGpu::Sampled("motion_vec", motionVecTex),
 							VpvGpu::Sampled("motion_meta", motionMetaTex),
 							VpvGpu::Storage("dst_bands_ld3", sc.refBandsLD3[k])
 						};
 						if (!runPass("td_v2_p1_warp_half_ld3", getWarpBandHdr(), Shaders::kPass1WarpHalfLD3,
-						             dwh, 4, whv, 16, halfGx, halfGy, 16, 16))
+						             dwh, 5, whv, 16, halfGx, halfGy, 16, 16))
 						{
 							resetCarryIfActive();
 							return failCore("td_v2_p1_warp_half_ld3 dispatch failed", StandInKind::GpuDispatchFailed);

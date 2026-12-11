@@ -47,6 +47,9 @@ namespace SourceIdentity
 		std::string reason;                   // why the classical value is used while consensus is on ("" otherwise)
 		FallbackCatalog::Decision fallback;   // engaged exactly when consensusRequested && origin == Classical
 		bool abrDropSeen = false;             // an ABR Drop event is the newest event of a fresh record
+		double effectiveBits = 10.0;
+		double quantStepCodes = 1.0;
+		uint8_t bitDepthOrigin = 0;
 	};
 
 	inline int TierOf(double quality, const VoteSettings& vs = VoteSettings())
@@ -76,6 +79,8 @@ namespace SourceIdentity
 	{
 		QualityView v;
 		v.quality = snap.bitrateQuality;
+		v.effectiveBits = (snap.effectiveBits > 0.0) ? snap.effectiveBits : 10.0;
+		v.quantStepCodes = std::exp2(10.0 - v.effectiveBits);
 		v.tier = snap.reading ? TierOf(snap.bitrateQuality, vs) : -1;
 		v.consensusRequested = consensusOn;
 		if (!consensusOn)
@@ -101,6 +106,12 @@ namespace SourceIdentity
 		v.quality = VpUnit::SourceQuality::Combine(snap.bitrateQuality, static_cast<double>(record->level));   // U12
 		v.tier = record->tier;
 		v.abrDropSeen = (record->flags & kFlagDropEventSeen) != 0;
+		if (record->quantStepCodes > 0.0f && record->effectiveBits > 0.0f)
+		{
+			v.quantStepCodes = static_cast<double>(record->quantStepCodes);
+			v.effectiveBits = static_cast<double>(record->effectiveBits);
+			v.bitDepthOrigin = record->bitDepthOrigin;
+		}
 		v.fallback = FallbackCatalog::Released("product.source_quality");
 		return v;
 	}

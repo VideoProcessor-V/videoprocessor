@@ -61,7 +61,7 @@ namespace CameraModel
 	void TemporalFilter::Reset()
 	{
 		m_valid = false;
-		for (int c = 0; c < 4; ++c) { m_value[c] = 0; m_rate[c] = 0; m_var[c] = 1; }
+		for (int c = 0; c < 4; ++c) { m_value[c] = 0; m_rate[c] = 0; m_var[c] = 1; m_env[c] = 0; }
 	}
 
 	bool TemporalFilter::Predict(double dtSeconds, SimilarityRates& out) const
@@ -108,12 +108,14 @@ namespace CameraModel
 			{
 				m_value[c] = m[c];
 				m_rate[c] = 0;
+				m_env[c] = std::fabs(m[c]);
 				m_var[c] = Sq(kInitial * m[c]) + (floorSigma != nullptr ? Sq(floorSigma[c]) : 0.0) + 1e-12;
 			}
 			m_valid = true;
 			return;
 		}
 		const double dt = dtSeconds > 0 ? dtSeconds : 0;
+		const double envDecay = (dt > 0.0) ? std::exp(-dt / 0.5) : 1.0;
 		for (int c = 0; c < 4; ++c)
 		{
 			const double pred = m_value[c] + m_rate[c] * dt;
@@ -125,10 +127,12 @@ namespace CameraModel
 			const double gain = P / (P + R);
 			m_value[c] = pred + gain * innov;
 			m_var[c] = (1.0 - gain) * P;
+			m_env[c] = std::max(std::fabs(m_value[c]), envDecay * m_env[c]);
 			if (dt > 1e-12)
 			{
 				double r = m_rate[c] + kRate * gain * innov / dt;
-				const double lim = kRateLimit * std::fabs(m_value[c]);
+				const double fl = floorSigma != nullptr ? floorSigma[c] : 0.0;
+				const double lim = (1.5707963267948966 / std::max(dt, 1.0 / 120.0)) * m_env[c] + 3.0 * fl;
 				if (r > lim) r = lim;
 				if (r < -lim) r = -lim;
 				m_rate[c] = r;
@@ -221,7 +225,7 @@ namespace CameraModel
 
 		const double sec = centre->pairSeconds;
 
-		if (highest != ModelType::Affine && highest != ModelType::Homography)
+		if (highest != ModelType::Rotation3D && highest != ModelType::Affine && highest != ModelType::Homography)
 		{
 			double sum[4] = { 0, 0, 0, 0 };
 			double wsum = 0;

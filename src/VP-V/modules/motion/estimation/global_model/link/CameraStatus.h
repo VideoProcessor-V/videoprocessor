@@ -30,6 +30,7 @@ namespace Vpv
 			switch (t)
 			{
 			case CameraModel::ModelType::Translation: return "translation";
+			case CameraModel::ModelType::Rotation3D: return "rotation3d";
 			case CameraModel::ModelType::Similarity: return "similarity";
 			case CameraModel::ModelType::Affine: return "affine";
 			case CameraModel::ModelType::Homography: return "homography";

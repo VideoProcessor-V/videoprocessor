@@ -2756,12 +2756,19 @@ namespace SourceIdentity
 					cWindowClears.fetch_add(1, std::memory_order_relaxed);
 				}
 				const bool latchedMode = latchedPower.load(std::memory_order_acquire);
-				const int step = cfg.outputStepOverride > 0 ? cfg.outputStepOverride : DetectStepCodes(s);
-				const double theoreticalFloorCodes = step >= 4 ? 1.155 : 0.289;   // the dof-normalised rounding / dither sigma (ChainEvidence.h)
-				double floorCodes = theoreticalFloorCodes;
 				const EmpiricalFloorMode effFloorMode = (cfg.eightBitPromotion || cfg.useEmpiricalFloor)
 					? EmpiricalFloorMode::Live
 					: cfg.empiricalFloorMode;
+				const bool s3DepthForensics = (effFloorMode != EmpiricalFloorMode::Off || cfg.useDepthNullTables || cfg.eightBitPromotion);
+				const Forensics::CombBankResult snapComb = s3DepthForensics
+					? EvaluateSnapshotComb(s)
+					: Forensics::CombBankResult{};
+				const double quantStepCodes = cfg.outputStepOverride > 0
+					? static_cast<double>(cfg.outputStepOverride)
+					: (snapComb.detected ? snapComb.quantStepCodes : static_cast<double>(DetectStepCodes(s)));
+				const int step = static_cast<int>(std::lround(quantStepCodes));
+				const double theoreticalFloorCodes = quantStepCodes / 3.4641016151377544; // exact q_eff / sqrt(12)
+				double floorCodes = theoreticalFloorCodes;
 
 				AxisRun (&run)[2] = evalRun;
 				for (int a = 0; a < 2; ++a)
@@ -3026,7 +3033,7 @@ namespace SourceIdentity
 					}
 					if (r.vr.phaseRefineFallbacks > 0)
 						cPhaseRefineFallbacks.fetch_add(static_cast<uint64_t>(r.vr.phaseRefineFallbacks), std::memory_order_relaxed);
-					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, static_cast<double>(step), cfg.probe, r.pr, &probeWs[a]);
+					PowerProbe::Run(*probeVerifier, r.ls, floorCodes, quantStepCodes, cfg.probe, r.pr, &probeWs[a]);
 				}
 				// SOTA #2 (opt-in, default OFF): AI / Neural SR witness (strictly inert unless cfg.neuralSr.enabled).
 				bool neuralSrHit[2] = { false, false };
@@ -3941,7 +3948,9 @@ namespace SourceIdentity
 							}
 						}
 						const bool lazyLadder = DetectEightBitCodeLadder(s);
-						v4Extra.nullDepth = ClassifyBitDepthFromStep(step, outBitsV4, haveLazyFloor ? lazyFloor : 0.0, lazyLadder);
+						const Forensics::CombBankResult lazyComb = EvaluateSnapshotComb(s);
+						const int lazyStep = lazyComb.detected ? static_cast<int>(std::lround(lazyComb.quantStepCodes)) : step;
+						v4Extra.nullDepth = ClassifyBitDepthFromStep(lazyStep, outBitsV4, haveLazyFloor ? lazyFloor : 0.0, lazyLadder);
 					}
 					if (!floorMeasuredComputed)
 					{

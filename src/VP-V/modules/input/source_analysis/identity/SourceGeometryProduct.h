@@ -39,7 +39,7 @@
 namespace SourceGeometry
 {
 	// Bump on ANY change of the record layout or of the law behind a field; core/ProductCatalog.h holds the expected number.
-	constexpr uint32_t kUnitVersion = 1;
+	constexpr uint32_t kUnitVersion = 2;
 
 	// The product id is the core catalogue's (VpSkeleton::kSourceGeometry, core/Products.h): a module header declares no descriptor and no
 	// id alias of its own (NoModuleHeaderDefinesItsOwnProductDescriptor); the registry row is core/Products.h AppendSourceGeometryProduct.
@@ -482,6 +482,9 @@ namespace SourceGeometry
 		CodedRaster codedRaster = CodedRaster::Unknown;
 		float effectiveBandwidth[2] = { 0.0f, 0.0f };   // cycles / px per axis (reserved, SID-C3)
 		ChromaChain chroma[2];                          // Cb, Cr (reserved, SID-F)
+		float quantStepCodes = 1.0f;
+		float effectiveBits = 10.0f;
+		uint8_t bitDepthOrigin = 0;
 
 		// What the writer says about this record (the skeleton's Entry): the one input of Read() / CauseOf().
 		Entry AsEntry() const
@@ -619,6 +622,9 @@ namespace SourceGeometry
 				w.Put(r.chroma[i].siting);
 				w.Put(r.chroma[i].conf);
 			}
+			w.Put(r.quantStepCodes);
+			w.Put(r.effectiveBits);
+			w.Put(r.bitDepthOrigin);
 		}
 	}
 
@@ -629,7 +635,7 @@ namespace SourceGeometry
 
 	// The payload byte count: 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 axis blocks of 65 + area 20 + class 1 + 8 + 2 * 8 = 371 (header 8: 379 of 512).
 	constexpr size_t kAxisBytes = 1 + 4 * 4 + 1 + 1 + 4 * 3 + (1 + 4 * 3) + (1 + 4 + 4) + 4 + 4 + 4;   // = 65
-	constexpr size_t kPayloadBytes = 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 * kAxisBytes + 5 * 4 + 1 + 2 * 4 + 2 * 8;
+	constexpr size_t kPayloadBytes = 2 + 8 * 5 + 8 * 2 + 4 + 4 + 4 * kAxisBytes + 5 * 4 + 1 + 2 * 4 + 2 * 8 + 4 + 4 + 1;
 	static_assert(kPayloadBytes <= kPayloadBytesMax, "P14g payload exceeds the 504 B the header leaves");
 
 	inline Packed Pack(const Record& r)
@@ -705,6 +711,9 @@ namespace SourceGeometry
 			t.chroma[i].siting = rd.Get<int8_t>();
 			t.chroma[i].conf = rd.Get<float>();
 		}
+		t.quantStepCodes = rd.Get<float>();
+		t.effectiveBits = rd.Get<float>();
+		t.bitDepthOrigin = rd.Get<uint8_t>();
 		if (!ok)
 		{
 			if (cause)

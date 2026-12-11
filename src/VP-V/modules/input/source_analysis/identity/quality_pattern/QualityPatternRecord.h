@@ -18,6 +18,7 @@
 // Header-only, C++14.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace QualityPattern
 {
@@ -70,8 +71,24 @@ namespace QualityPattern
 		uint8_t gridPhaseX;       // 38 block-grid phase along x
 		uint8_t gridPhaseY;       // 39 block-grid phase along y
 		uint8_t exactCopyFlags;   // 40 kCopyOf*
-		uint8_t spareBytes[3];    // 41 reserved, zero
-		uint32_t spare[5];        // 44 reserved words (A3 item 8 spare channels), zero
+		uint8_t spareBytes[3];    // 41 [0] = bitDepthOrigin, [1..2] reserved zero
+		uint32_t spare[5];        // 44 [0] = IEEE-754 float bits of quantStepCodes (0 => 1.0f), [1..4] reserved zero
+
+		void SetBitDepthForensics(float quantStep10, uint8_t originCode) noexcept
+		{
+			spareBytes[0] = originCode;
+			uint32_t bits = 0;
+			std::memcpy(&bits, &quantStep10, sizeof(uint32_t));
+			spare[0] = bits;
+		}
+		float QuantStepCodes() const noexcept
+		{
+			if (spare[0] == 0u) return 1.0f;
+			float q = 1.0f;
+			std::memcpy(&q, &spare[0], sizeof(float));
+			return (q > 0.0f) ? q : 1.0f;
+		}
+		uint8_t BitDepthOriginCode() const noexcept { return spareBytes[0]; }
 	};
 
 	static_assert(sizeof(Record) == kRecordBytes, "the frame-pattern record is exactly 64 bytes (Products.h kQualityPatternBytes)");

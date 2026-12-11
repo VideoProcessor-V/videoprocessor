@@ -682,15 +682,29 @@ namespace TdV2
 
 	// ---- Per-Pixel 3-Sigma Huber Robust M-Estimator Taper (refs/111:254-255) ----
 	// psi(r) = min(1, 9 / r) where r = d^2 / max(C_kk, eps_num). Non-finite closes to 0.
+	inline double DerivedQuantSupremumKappa(double deadZonePhi, double zeroCoeffFrac)
+	{
+		const double phi = std::isfinite(deadZonePhi) ? (std::max)(0.0, (std::min)(0.5, deadZonePhi)) : 0.5;
+		const double pi0 = std::isfinite(zeroCoeffFrac) ? (std::max)(0.0, (std::min)(0.99, zeroCoeffFrac)) : 0.0;
+		const double oneMinusPhi = 1.0 - phi;
+		const double supHalf = (oneMinusPhi > 0.5) ? oneMinusPhi : 0.5;
+		const double varNorm = pi0 * oneMinusPhi * oneMinusPhi + 0.25 * (1.0 - pi0);
+		if (!(varNorm > kSolveNumericalFloor))
+			return std::sqrt(3.0);
+		const double kappa = std::sqrt(3.0) * supHalf / std::sqrt(varNorm);
+		return (std::max)(1.0, (std::min)(std::sqrt(kHuberKneeSq), kappa));
+	}
+
 	inline double HuberPixelTaper(double diff, double diagC)
 	{
 		if (!std::isfinite(diff) || !std::isfinite(diagC))
 			return 0.0;
 		const double denom = diagC > kSolveNumericalFloor ? diagC : kSolveNumericalFloor;
-		const double r = (diff * diff) / denom;
-		if (r <= kHuberKneeSq)
+		const double kneeAbs = std::sqrt(kHuberKneeSq * denom);
+		const double absDiff = std::fabs(diff);
+		if (absDiff <= kneeAbs)
 			return 1.0;
-		return kHuberKneeSq / r;
+		return kneeAbs / absDiff;
 	}
 
 	// ---- SOTA #5: Grain-Free 3x3 Neighborhood C^1 Soft Clamp on M/H Bands (Rule 1: Zero Invented Constants) ----
@@ -797,6 +811,69 @@ namespace TdV2
 	// ---- SOTA #2: Exact Parseval Fine-Band (H = I - G_fine) Bicubic Warp Variance Transfer Gain ----
 	// Computes beta_HP(vx, vy) = ||H * W(vx, vy)||_2^2 / ||H||_2^2 using shared VpComposed::CubicWeights
 	// and U2 VpUnit::BandFromBase::kSigmaFine taps (Rule 1: zero invented constants; exact 1.0 at integer shifts).
+	namespace DetailParseval
+	{
+		struct AxisRow { double A, Uf, Ub, Cwf, Cfb; };
+		struct Lut17
+		{
+			AxisRow bil[17]{};
+			AxisRow cub[17]{};
+			double denH = 1.0, denM = 1.0;
+			Lut17()
+			{
+				const auto gf = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+				const auto gb = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+				if (gf.size() < 7 || gb.size() < 17) return;
+				double nGf2 = 0.0, nGb2 = 0.0, dotFb = 0.0;
+				for (double v : gf) nGf2 += v * v;
+				for (double v : gb) nGb2 += v * v;
+				for (int k = -3; k <= 3; ++k) dotFb += gf[static_cast<size_t>(k + 3)] * gb[static_cast<size_t>(k + 8)];
+				denH = 1.0 - 2.0 * gf[3] * gf[3] + nGf2 * nGf2;
+				denM = nGf2 * nGf2 - 2.0 * dotFb * dotFb + nGb2 * nGb2;
+				auto build = [&](double f, bool isBil) -> AxisRow {
+					double w[4] = {};
+					if (isBil) { w[1] = 1.0 - f; w[2] = f; } else VpComposed::CubicWeights(f, w);
+					AxisRow r{};
+					for (int i = 0; i < 4; ++i) r.A += w[i] * w[i];
+					auto conv = [&](const std::vector<double>& g, int rad, int m) -> double {
+						double u = 0.0;
+						for (int i = 0; i < 4; ++i) { const int idx = (m - (i - 1)) + rad; if (idx >= 0 && idx < static_cast<int>(g.size())) u += w[i] * g[static_cast<size_t>(idx)]; }
+						return u;
+					};
+					for (int m = -12; m <= 14; ++m) {
+						const double uf = conv(gf, 3, m), ub = conv(gb, 8, m);
+						r.Uf += uf * uf; r.Ub += ub * ub; r.Cfb += uf * ub;
+						if (m >= -1 && m <= 2) r.Cwf += w[m + 1] * uf;
+					}
+					return r;
+				};
+				for (int i = 0; i <= 16; ++i) { const double f = static_cast<double>(i) / 32.0; bil[i] = build(f, true); cub[i] = build(f, false); }
+			}
+		};
+		inline const Lut17& Table() { static const Lut17 kLut; return kLut; }
+	}
+
+	inline double BandWarpVarianceGain(int bandIdx, bool bilinearWarp, double vx, double vy)
+	{
+		if (bandIdx <= 0 || !std::isfinite(vx) || !std::isfinite(vy)) return 1.0;
+		const auto& lut = DetailParseval::Table();
+		auto sampleAxis = [&](double v) -> DetailParseval::AxisRow {
+			double f = v - std::floor(v);
+			if (f > 0.5) f = 1.0 - f;
+			const double pos = f * 32.0;
+			const int i0 = (std::max)(0, (std::min)(15, static_cast<int>(std::floor(pos))));
+			const double t = pos - i0;
+			const auto* arr = bilinearWarp ? lut.bil : lut.cub;
+			const auto& a = arr[i0]; const auto& b = arr[i0 + 1];
+			return { a.A + t * (b.A - a.A), a.Uf + t * (b.Uf - a.Uf), a.Ub + t * (b.Ub - a.Ub), a.Cwf + t * (b.Cwf - a.Cwf), a.Cfb + t * (b.Cfb - a.Cfb) };
+		};
+		const auto rx = sampleAxis(vx), ry = sampleAxis(vy);
+		const double ratio = (bandIdx == 1)
+			? ((rx.Uf * ry.Uf - 2.0 * rx.Cfb * ry.Cfb + rx.Ub * ry.Ub) / lut.denM)
+			: ((rx.A * ry.A - 2.0 * rx.Cwf * ry.Cwf + rx.Uf * ry.Uf) / lut.denH);
+		return std::isfinite(ratio) ? (std::max)(0.05, (std::min)(1.0, ratio)) : 1.0;
+	}
+
 	inline double FineBandBicubicWarpVarianceGain(double vx, double vy)
 	{
 		if (!std::isfinite(vx) || !std::isfinite(vy))
@@ -980,7 +1057,9 @@ namespace TdV2
 		const double s2 = seSq > 0.0 ? seSq : 0.0;
 		const double denom = t2 + s2;
 		const double B = (denom > kSolveNumericalFloor) ? RampMath::Clamp01(t2 / denom) : 0.0;
-		const double shrunk = u + B * (cRaw - u);
+		const double maxShift = std::sqrt(2.0 * s2);
+		const double rawShift = (1.0 - B) * (cRaw - u);
+		const double shrunk = cRaw - (std::max)(-maxShift, (std::min)(maxShift, rawShift));
 		if (!std::isfinite(shrunk) || shrunk <= 0.0)
 			return 0.0;
 		return shrunk < cap ? shrunk : cap;
@@ -1111,7 +1190,8 @@ namespace TdV2
 		double ownCkk,
 		double gTerm,
 		double qMargin,
-		double nEffOwn)
+		double nEffOwn,
+		double warpGain = 1.0)
 	{
 		if (!std::isfinite(curBandE) || !std::isfinite(refBandE) || !std::isfinite(ownCkk) ||
 		    !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn))
@@ -1122,14 +1202,14 @@ namespace TdV2
 		const double refE = refBandE > 0.0 ? refBandE : 0.0;
 		const double ckk = ownCkk > 0.0 ? ownCkk : 0.0;
 		const double gT = gTerm > 0.0 ? gTerm : 0.0;
+		const double effGain = (std::isfinite(warpGain) && warpGain > 0.05 && warpGain <= 1.0) ? warpGain : 1.0;
 		const double curCleanE = (curE > gT) ? (curE - gT) : 0.0;
 		const double refCleanE = (refE > gT) ? (refE - gT) : 0.0;
+		const double expCurCleanE = effGain * curCleanE;
 		const double effN = nEffOwn > 1.0 ? nEffOwn : 1.0;
-		// Require genuine spatial attenuation (> 1/4 clean band energy drop, strictly above worst-case 2D
-		// half-pel bilinear warp attenuation ~14% and mild 1-tap smoothing ~16.7%) at 2-sigma (kMinLockSeparationZ = 2.0).
-		if (!(curCleanE > refCleanE + qMargin) || !(4.0 * refCleanE < 3.0 * curCleanE))
+		if (!(expCurCleanE > refCleanE + qMargin) || !(4.0 * refCleanE < 3.0 * expCurCleanE))
 			return false;
-		const double blurExcess = (curE - refE) - ckk;
+		const double blurExcess = (effGain * (curE - ckk)) - refE + (1.0 - effGain) * gT;
 		const double seMargin = 4.0 * std::sqrt((ckk * refE) / effN);
 		const double threshold = (qMargin > seMargin) ? qMargin : seMargin;
 		return blurExcess > threshold;

@@ -35,15 +35,16 @@ namespace CameraModel
 
 		// Evaluates the symmetric discrete vector curvature norm |nabla^2 v| and its derived noise sigma at (bx, by).
 		// Returns false when neither opposing pair (L+R or U+D) is valid (so linear motion cannot be cancelled).
-		inline bool EvalSymmetricCurvature(int bx, int by, int gw, int gh, const uint8_t* valid,
+		inline bool EvalSymmetricCurvatureStride(int bx, int by, int s, int gw, int gh, const uint8_t* valid,
 			const float* vxArr, const float* vyArr, double prec, double* curvMagOut, double* sigmaOut)
 		{
 			const size_t gws = static_cast<size_t>(gw);
 			const size_t b = static_cast<size_t>(by) * gws + static_cast<size_t>(bx);
-			const bool hasL = bx > 0 && valid[b - 1] != 0;
-			const bool hasR = bx + 1 < gw && valid[b + 1] != 0;
-			const bool hasU = by > 0 && valid[b - gws] != 0;
-			const bool hasD = by + 1 < gh && valid[b + gws] != 0;
+			const size_t st = static_cast<size_t>(s);
+			const bool hasL = bx >= s && valid[b - st] != 0;
+			const bool hasR = bx + s < gw && valid[b + st] != 0;
+			const bool hasU = by >= s && valid[b - st * gws] != 0;
+			const bool hasD = by + s < gh && valid[b + st * gws] != 0;
 			const bool hasLR = hasL && hasR;
 			const bool hasUD = hasU && hasD;
 			if (!hasLR && !hasUD)
@@ -51,27 +52,60 @@ namespace CameraModel
 			double avgX = 0.0, avgY = 0.0, sigma = 0.0;
 			if (hasLR && hasUD)
 			{
-				avgX = (static_cast<double>(vxArr[b - 1]) + static_cast<double>(vxArr[b + 1])
-					+ static_cast<double>(vxArr[b - gws]) + static_cast<double>(vxArr[b + gws])) / 4.0;
-				avgY = (static_cast<double>(vyArr[b - 1]) + static_cast<double>(vyArr[b + 1])
-					+ static_cast<double>(vyArr[b - gws]) + static_cast<double>(vyArr[b + gws])) / 4.0;
+				avgX = (static_cast<double>(vxArr[b - st]) + static_cast<double>(vxArr[b + st])
+					+ static_cast<double>(vxArr[b - st * gws]) + static_cast<double>(vxArr[b + st * gws])) / 4.0;
+				avgY = (static_cast<double>(vyArr[b - st]) + static_cast<double>(vyArr[b + st])
+					+ static_cast<double>(vyArr[b - st * gws]) + static_cast<double>(vyArr[b + st * gws])) / 4.0;
 				sigma = kCurvatureSigma4 * prec;
 			}
 			else if (hasLR)
 			{
-				avgX = 0.5 * (static_cast<double>(vxArr[b - 1]) + static_cast<double>(vxArr[b + 1]));
-				avgY = 0.5 * (static_cast<double>(vyArr[b - 1]) + static_cast<double>(vyArr[b + 1]));
+				avgX = 0.5 * (static_cast<double>(vxArr[b - st]) + static_cast<double>(vxArr[b + st]));
+				avgY = 0.5 * (static_cast<double>(vyArr[b - st]) + static_cast<double>(vyArr[b + st]));
 				sigma = kCurvatureSigma2 * prec;
 			}
 			else
 			{
-				avgX = 0.5 * (static_cast<double>(vxArr[b - gws]) + static_cast<double>(vxArr[b + gws]));
-				avgY = 0.5 * (static_cast<double>(vyArr[b - gws]) + static_cast<double>(vyArr[b + gws]));
+				avgX = 0.5 * (static_cast<double>(vxArr[b - st * gws]) + static_cast<double>(vxArr[b + st * gws]));
+				avgY = 0.5 * (static_cast<double>(vyArr[b - st * gws]) + static_cast<double>(vyArr[b + st * gws]));
 				sigma = kCurvatureSigma2 * prec;
 			}
 			*curvMagOut = Len(static_cast<double>(vxArr[b]) - avgX, static_cast<double>(vyArr[b]) - avgY);
 			*sigmaOut = sigma;
 			return true;
+		}
+
+		inline bool EvalSymmetricCurvature(int bx, int by, int gw, int gh, const uint8_t* valid,
+			const float* vxArr, const float* vyArr, double prec, double* curvMagOut, double* sigmaOut)
+		{
+			return EvalSymmetricCurvatureStride(bx, by, 1, gw, gh, valid, vxArr, vyArr, prec, curvMagOut, sigmaOut);
+		}
+
+		inline bool EvalFbCycleIncoherent(int bx, int by, int gw, int gh, double blockSize, const float* fwdX, const float* fwdY,
+			const float* bwdX, const float* bwdY, const float* bwdTrust, double sigmas, double prec)
+		{
+			if (!bwdX || !bwdY) return false;
+			const size_t b = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+			const double fx = static_cast<double>(fwdX[b]), fy = static_cast<double>(fwdY[b]);
+			const double lx = static_cast<double>(bx) + fx / blockSize, ly = static_cast<double>(by) + fy / blockSize;
+			if (!(lx >= 0.0 && ly >= 0.0 && lx <= gw - 1.0 && ly <= gh - 1.0)) return false;
+			const int x0 = static_cast<int>(std::floor(lx)), y0 = static_cast<int>(std::floor(ly));
+			const int x1 = (std::min)(gw - 1, x0 + 1), y1 = (std::min)(gh - 1, y0 + 1);
+			const double tx = lx - x0, ty = ly - y0;
+			const double w[4] = { (1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty };
+			const size_t idx[4] = {
+				static_cast<size_t>(y0) * gw + x0, static_cast<size_t>(y0) * gw + x1,
+				static_cast<size_t>(y1) * gw + x0, static_cast<size_t>(y1) * gw + x1
+			};
+			double bxVal = 0.0, byVal = 0.0, wSum2 = 0.0;
+			for (int k = 0; k < 4; ++k)
+			{
+				if (bwdTrust && !(bwdTrust[idx[k]] > 0.0f)) return false;
+				bxVal += w[k] * static_cast<double>(bwdX[idx[k]]);
+				byVal += w[k] * static_cast<double>(bwdY[idx[k]]);
+				wSum2 += w[k] * w[k];
+			}
+			return Len(fx + bxVal, fy + byVal) > sigmas * std::sqrt(1.0 + wSum2) * prec;
 		}
 
 		// Order-statistic 8-neighbour (3x3 excluding self) componentwise median of valid vectors around (bx, by).
@@ -404,10 +438,22 @@ namespace CameraModel
 					continue;
 				++stats.evaluated;
 
-				// Model-free symmetric discrete vector curvature (100% invariant to pan, zoom, rotation, affine speed).
-				double curvMag = 0.0, curvSigma = 0.0;
-				const bool haveCurv = EvalSymmetricCurvature(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &curvMag, &curvSigma);
-				const bool spatialIncoh = haveCurv && (curvMag > cfg.curvatureSigmas * curvSigma);
+				const double diagPic = std::hypot(static_cast<double>(in.picture.Width()), static_cast<double>(in.picture.Height()));
+				const double vMag = Len(static_cast<double>(in.fwdX[b]), static_cast<double>(in.fwdY[b]));
+				bool spatialIncoh = false;
+				{
+					double cMag = 0.0, cSig = 0.0;
+					if (EvalSymmetricCurvature(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &cMag, &cSig))
+					{
+						const double sb = static_cast<double>(in.blockSize);
+						const double betaS = (diagPic > 1.0) ? ((sb * sb) / (diagPic * diagPic)) * vMag : 0.0;
+						if (cMag > cfg.curvatureSigmas * cSig + betaS)
+							spatialIncoh = true;
+					}
+				}
+				const bool cycleIncoh = EvalFbCycleIncoherent(bx, by, gw, gh, in.blockSize,
+					in.fwdX, in.fwdY, in.bwdX, in.bwdY, in.bwdTrust, cfg.curvatureSigmas, prec);
+				const bool candIncoh = spatialIncoh || cycleIncoh;
 
 				// Motion-advected lookup into the previous pair (serves both temporal incoherence and short persistence).
 				// Avoids chaotic raw self-advection: uses the previous camera model when available for chaotic/camera-like
@@ -416,7 +462,7 @@ namespace CameraModel
 				bool haveTemporal = false;
 				bool temporalIncoh = false;
 				double carriedProb = 0.0;
-				if (prevOk && (spatialIncoh || havePrevProb))
+				if (prevOk && (candIncoh || havePrevProb))
 				{
 					const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
 					double advX = vx, advY = vy;
@@ -461,7 +507,7 @@ namespace CameraModel
 							const size_t pb = static_cast<size_t>(py0) * static_cast<size_t>(gw) + static_cast<size_t>(px0);
 							if (state.prev.valid[pb] != 0)
 							{
-								if (spatialIncoh)
+								if (candIncoh)
 								{
 									haveTemporal = true;
 									const double qx = static_cast<double>(state.prev.vx[pb]) * k;
@@ -475,7 +521,7 @@ namespace CameraModel
 					}
 				}
 
-				const bool rawDrop = spatialIncoh && (haveTemporal ? temporalIncoh : true);
+				const bool rawDrop = candIncoh && (haveTemporal ? temporalIncoh : true);
 				const double prob = std::max(rawDrop ? 1.0 : 0.0, carriedProb);
 				state.scratchProb[b] = static_cast<float>(prob);
 				if (rawDrop || prob >= 0.5)

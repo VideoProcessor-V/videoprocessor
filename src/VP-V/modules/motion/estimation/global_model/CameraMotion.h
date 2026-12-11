@@ -43,7 +43,7 @@ namespace CameraModel
 	constexpr uint8_t kVerdictPhotometricDisagreement = 4;   // Ambiguous because R3 pixel-domain verification disagreed with the vector fit (CE-WATER-C3)
 	constexpr uint8_t kVerdictAnyDemotion = kVerdictDynamicTexture | kVerdictStaticCamera | kVerdictPhotometricDisagreement;
 
-	enum class ModelType : uint8_t { None, Translation, Similarity, Affine, Homography };
+	enum class ModelType : uint8_t { None, Translation, Rotation3D, Similarity, Affine, Homography };
 
 	enum class Label : uint8_t { Unknown = 0, Camera = 1, Object = 2, Overlay = 3 };
 

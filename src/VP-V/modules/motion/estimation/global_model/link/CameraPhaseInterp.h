@@ -174,7 +174,7 @@ namespace CameraPhase
 
 		inline bool HasResidual(const CameraModel::Params& p)
 		{
-			return p.type == CameraModel::ModelType::Affine || p.type == CameraModel::ModelType::Homography;
+			return p.type == CameraModel::ModelType::Rotation3D || p.type == CameraModel::ModelType::Affine || p.type == CameraModel::ModelType::Homography;
 		}
 	}
 

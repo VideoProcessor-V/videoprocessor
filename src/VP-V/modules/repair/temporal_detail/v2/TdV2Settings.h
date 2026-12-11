@@ -296,7 +296,7 @@ namespace TdV2
 	inline Config BuildTdV2Config(const TdV2RuntimeSettings& s, bool originalPathway)
 	{
 		Config cfg = MakePreset(s.preset, s.mode);
-		if (s.preset == Preset::RealTime)
+		if (s.preset == Preset::RealTime && !originalPathway)
 			ApplyRealTime4k60Speedups(cfg);
 		cfg.residualMode = s.residualMode;
 		cfg.pixelBoundKappa = ClampPixelBoundKappa(s.limitKappa);

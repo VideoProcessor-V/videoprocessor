@@ -93,8 +93,8 @@ namespace CameraModel
 		double convergeLumaPx = 0.001;              // stop when a step moves no corner by more than this (luma px)
 		double minGain = 0.5, maxGain = 2.0;
 		double minImprovement = 1e-6;               // accept only when after < before * (1 - minImprovement) (rounding-level gains are not improvements)
-		double quadrantMinShare = 0.0;              // Mechanism 3C spatial stratification share (<= 0 disables; default off, opt-in pending real-clip acceptance; full CPU/GPU parity supported; 0.05 matches CameraModel::Config::quadrantMinShare)
-		bool tukeyBiweight = false;                 // Mechanism 3.1-C redescending Tukey biweight on iter >= 1 (default off, opt-in pending real-clip acceptance; full CPU/GPU parity supported)
+		double quadrantMinShare = 0.0625;           // Mechanism 3C 4x4 spatial stratification share (prevents localized sun glitter from evicting horizon cells)
+		bool tukeyBiweight = true;                 // Mechanism 3.1-C redescending Tukey biweight on iter >= 1 (default off, opt-in pending real-clip acceptance; full CPU/GPU parity supported)
 		RefineInterp interp = RefineInterp::Bicubic;// sampling of frame N (Keys a = -0.5); Bilinear is phase-biased (tests)
 	};
 

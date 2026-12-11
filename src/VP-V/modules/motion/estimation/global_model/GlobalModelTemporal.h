@@ -37,6 +37,7 @@ namespace CameraModel
 		double m_value[4] = { 0, 0, 0, 0 };
 		double m_rate[4] = { 0, 0, 0, 0 };
 		double m_var[4] = { 1, 1, 1, 1 };
+		double m_env[4] = { 0, 0, 0, 0 };
 	};
 
 	// Symmetric weighted window of +-lag pairs over time-normalised rates (similarity) or

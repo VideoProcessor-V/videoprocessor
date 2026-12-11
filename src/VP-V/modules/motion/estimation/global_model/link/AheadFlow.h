@@ -188,14 +188,16 @@ namespace CameraLink
 		out.fwdX.resize(cells);
 		out.fwdY.resize(cells);
 		out.fwdTrust = trust;
-		out.bwdX.clear();
-		out.bwdY.clear();
-		out.bwdTrust.clear();
+		out.bwdX.resize(cells);
+		out.bwdY.resize(cells);
+		out.bwdTrust = trust;
 		double trustSum = 0;
 		for (size_t i = 0; i < cells; ++i)
 		{
 			out.fwdX[i] = static_cast<float>(a.forward[i * 2] * toSource);
 			out.fwdY[i] = static_cast<float>(a.forward[i * 2 + 1] * toSource);
+			out.bwdX[i] = static_cast<float>(a.backward[i * 2] * toSource);
+			out.bwdY[i] = static_cast<float>(a.backward[i * 2 + 1] * toSource);
 			trustSum += trust[i];
 		}
 		if (info)

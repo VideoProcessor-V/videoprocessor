@@ -3732,18 +3732,18 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
         float q11v = td_vec_comp(d11, dSlot);
         if (td_is_bad(q00v) || td_is_bad(q10v) || td_is_bad(q01v) || td_is_bad(q11v))
             return 0.0;
-        float diffSq = diff * diff;
-        float k00 = TD_HUBER_KNEE_SQ * max(q00v, TD_NUM_FLOOR);
-        float k10 = TD_HUBER_KNEE_SQ * max(q10v, TD_NUM_FLOOR);
-        float k01 = TD_HUBER_KNEE_SQ * max(q01v, TD_NUM_FLOOR);
-        float k11 = TD_HUBER_KNEE_SQ * max(q11v, TD_NUM_FLOOR);
-        if (diffSq > min(min(k00, k10), min(k01, k11)))
+        float absDiff = abs(diff);
+        float k00 = sqrt(TD_HUBER_KNEE_SQ * max(q00v, TD_NUM_FLOOR));
+        float k10 = sqrt(TD_HUBER_KNEE_SQ * max(q10v, TD_NUM_FLOOR));
+        float k01 = sqrt(TD_HUBER_KNEE_SQ * max(q01v, TD_NUM_FLOOR));
+        float k11 = sqrt(TD_HUBER_KNEE_SQ * max(q11v, TD_NUM_FLOOR));
+        if (absDiff > min(min(k00, k10), min(k01, k11)))
         {
-            float invDiffSq = 1.0 / diffSq;
-            if (diffSq > k00) t00 *= k00 * invDiffSq;
-            if (diffSq > k10) t10 *= k10 * invDiffSq;
-            if (diffSq > k01) t01 *= k01 * invDiffSq;
-            if (diffSq > k11) t11 *= k11 * invDiffSq;
+            float invAbsDiff = 1.0 / absDiff;
+            if (absDiff > k00) t00 *= k00 * invAbsDiff;
+            if (absDiff > k10) t10 *= k10 * invAbsDiff;
+            if (absDiff > k01) t01 *= k01 * invAbsDiff;
+            if (absDiff > k11) t11 *= k11 * invAbsDiff;
         }
     }
     float wEff = a00 * t00 + a10 * t10 + a01 * t01 + a11 * t11;

@@ -971,8 +971,20 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		const bool havePrev2 = haveCur && f.seq >= 2u && products->ReadP16(f.seq - 2u, prev2);
 		const SharedCodingGridSource grid(haveCur ? &cur : nullptr, havePrev1 ? &prev1 : nullptr, havePrev2 ? &prev2 : nullptr);
 		input_.codingGrid = grid.Measure(nullptr, nullptr, nullptr, f.width, f.height, haveCur ? cur.sourceBits : 0, &standIns_);
-		input_.hasStepPrior = false;
-		input_.estimatedStepDelta = 0.0;
+		const double forensicStep10 = haveRec ? static_cast<double>(rec.QuantStepCodes()) : 1.0;
+		const double baseLsbStep = DepthScale(haveCur ? cur.sourceBits : 10) * (std::max)(1.0, forensicStep10);
+		if ((input_.codingGrid.valid && input_.codingGrid.stepMean > DepthScale(haveCur ? cur.sourceBits : 10)) || forensicStep10 > 1.05)
+		{
+			input_.hasStepPrior = true;
+			input_.estimatedStepDelta = (input_.codingGrid.valid && input_.codingGrid.stepMean > baseLsbStep)
+				? input_.codingGrid.stepMean : baseLsbStep;
+			standIns_.Clear(StandInKind::StepPriorDefault);
+		}
+		else
+		{
+			input_.hasStepPrior = false;
+			input_.estimatedStepDelta = 0.0;
+		}
 
 		// Face mask: read only while face_detect is on.
 		std::vector<uint8_t> faceBytes;

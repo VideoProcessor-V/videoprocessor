@@ -16,6 +16,7 @@
 #include "LineSampler.h"
 
 #include <VP-V/core/RobustStats.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 
 #include <algorithm>
 #include <cmath>
@@ -143,6 +144,22 @@ namespace SourceIdentity
 		// The output quantisation step of the delivered picture in 10-bit codes, from its own samples: 4 when every sampled code is
 		// a multiple of 4 on the 10-bit axis (an 8-bit picture carried in 10-bit or Q6 codes), else 1 (a 10-bit or deeper picture).
 		// Looks at up to ~4096 samples.
+		inline Forensics::CombBankResult EvaluateSnapshotComb(const LineSnapshot& s)
+		{
+			if (s.fracBits >= 2)
+			{
+				uint32_t hist12[4096] = {};
+				const int shift = static_cast<int>(s.fracBits) - 2;
+				for (uint16_t v : s.rows) { const uint32_t c12 = (shift > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift - 1))) >> shift) : v; if (c12 < 4096u) ++hist12[c12]; }
+				for (uint16_t v : s.cols) { const uint32_t c12 = (shift > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift - 1))) >> shift) : v; if (c12 < 4096u) ++hist12[c12]; }
+				return Forensics::EvaluateCombBank(hist12, 4096, 4);
+			}
+			uint32_t hist10[1024] = {};
+			for (uint16_t v : s.rows) if (v < 1024u) ++hist10[v];
+			for (uint16_t v : s.cols) if (v < 1024u) ++hist10[v];
+			return Forensics::EvaluateCombBank(hist10, 1024, 1);
+		}
+
 		inline int DetectStepCodes(const LineSnapshot& s)
 		{
 			// On the 10-bit axis, multiples of 4 (= 2^2) stored with `fracBits` fractional bits are multiples of 2^(2 + fracBits),

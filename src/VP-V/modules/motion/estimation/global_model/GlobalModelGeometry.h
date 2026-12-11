@@ -21,6 +21,10 @@ namespace CameraModel
 
 	// Minimal sample count: Translation 1, Similarity 2, Affine 3, Homography 4 (0 for None).
 	int MinimalCount(ModelType type);
+	Params ComposeRotation3D(double wx, double wy, double wz, double focalPx);
+	bool FitRotation3DMinimal(const Sample* s, double focal0Px, Params& out);
+	bool FitRotation3DWeighted(const Sample* s, int count, double focal0Px, double sigmaVPx,
+		double picW, double picH, Params& out, double* fisherCondOut = nullptr);
 
 	// Exact fit through exactly MinimalCount(type) samples. False when degenerate (coincident or
 	// collinear points for Affine/Homography, coincident points for Similarity).

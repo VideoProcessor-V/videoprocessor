@@ -413,7 +413,7 @@ namespace Vpv
 				return false;
 			const double cx = picture.CentreX(), cy = picture.CentreY();
 			const double invT = 1.0 / tEval;
-			if (params.type != CameraModel::ModelType::Homography)
+			if (params.type != CameraModel::ModelType::Homography && params.type != CameraModel::ModelType::Rotation3D)
 			{
 				// Translation / Similarity / Affine: AtPhase displacement is strictly affine in picture-centred (x, y),
 				// so dividing by tEval reproduces CameraPhase::AtPhase(params, picture, phase) exactly when the shader

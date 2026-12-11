@@ -357,6 +357,7 @@ namespace CameraModel
 			switch (t)
 			{
 			case ModelType::Translation: return 2;
+			case ModelType::Rotation3D: return 3;
 			case ModelType::Similarity: return 4;
 			case ModelType::Affine: return 6;
 			case ModelType::Homography: return 8;
@@ -1268,7 +1269,7 @@ namespace CameraModel
 			}
 			const bool runEarly = earlyExit && w.type <= ladderMax;
 
-			static const ModelType kAll[4] = { ModelType::Translation, ModelType::Similarity, ModelType::Affine, ModelType::Homography };
+			static const ModelType kAll[5] = { ModelType::Translation, ModelType::Rotation3D, ModelType::Similarity, ModelType::Affine, ModelType::Homography };
 			Params chosen;
 			bool haveChosen = false;
 			double chosenCost = 0;
@@ -1278,11 +1279,11 @@ namespace CameraModel
 			uint64_t localBendHingeRej = 0;
 			// Early exit: keep H0's (refined) type and try ONE step up from the same weighted set under the same
 			// complexity-penalty test; otherwise run the whole ladder from translation.
-			int tiFirst = 0, tiLast = 3;
+			int tiFirst = 0, tiLast = 4;
 			if (runEarly)
 			{
 				tiFirst = static_cast<int>(w.type) - static_cast<int>(ModelType::Translation);
-				tiLast = std::min(3, tiFirst + 1);
+				tiLast = std::min(4, tiFirst + 1);
 				chosen = w;
 				chosenCost = supportCost(w);
 				haveChosen = true;
@@ -1426,7 +1427,7 @@ namespace CameraModel
 				Params rigid;
 				bool haveRigid = false;
 				double rigidCost = 0.0;
-				const int maxRigidIdx = (chosen.type == ModelType::Similarity) ? 0 : 1;
+				const int maxRigidIdx = (chosen.type == ModelType::Similarity) ? 1 : 2;
 				for (int ti = 0; ti <= maxRigidIdx; ++ti)
 				{
 					const ModelType ty = kAll[ti];
@@ -2196,7 +2197,7 @@ namespace CameraModel
 				const int* subPtr = sub.empty() ? nullptr : sub.data();
 				const int subN = static_cast<int>(sub.size());
 
-				static const ModelType kTypes[4] = { ModelType::Translation, ModelType::Similarity, ModelType::Affine, ModelType::Homography };
+				static const ModelType kTypes[5] = { ModelType::Translation, ModelType::Rotation3D, ModelType::Similarity, ModelType::Affine, ModelType::Homography };
 				const int ntypes = static_cast<int>(maxModel) - static_cast<int>(ModelType::Translation) + 1;
 				const int maxAttempts = 4 * cap + 8;
 				const int halfCap = std::max(1, cap / 2);
@@ -3251,8 +3252,8 @@ namespace CameraModel
 									// threshold ladder step-down used symmetrically for both chosen camera layer and object layer.
 									auto fitAndStepDown = [&](ModelType startTy, const std::vector<Sample>& set, double layerSig, double layerAbsT, Params& outModel) -> bool
 									{
-										static const ModelType kStepLadder[4] = {
-											ModelType::Translation, ModelType::Similarity, ModelType::Affine, ModelType::Homography
+										static const ModelType kStepLadder[5] = {
+											ModelType::Translation, ModelType::Rotation3D, ModelType::Similarity, ModelType::Affine, ModelType::Homography
 										};
 										ModelType ty = startTy;
 										const int quads = CountQuadrants(set, c.quadrantMinShare);
@@ -3750,7 +3751,9 @@ namespace CameraModel
 			{
 				const int ringX = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.bx1 - f.bx0))));
 				const int ringY = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.by1 - f.by0))));
-				double qMass[4] = { 0.0, 0.0, 0.0, 0.0 }, inlMass = 0.0, inlRingMass = 0.0;
+				double qMass[4] = { 0.0, 0.0, 0.0, 0.0 }, inlMass = 0.0;
+				int inlCount = 0;
+				bool touchL = false, touchR = false, touchT = false, touchB = false;
 				for (size_t i = 0; i < f.s.size(); ++i)
 				{
 					if (!cam->inl[i])
@@ -3758,22 +3761,26 @@ namespace CameraModel
 					const double w = f.s[i].w;
 					qMass[Quadrant(f.s[i].x, f.s[i].y)] += w;
 					inlMass += w;
+					++inlCount;
 					const int b = f.blk[i];
 					const int bx = b % f.gridW, by = b / f.gridW;
-					if (bx < f.bx0 + ringX || bx >= f.bx1 - ringX || by < f.by0 + ringY || by >= f.by1 - ringY)
-						inlRingMass += w;
+					if (bx < f.bx0 + ringX) touchL = true;
+					if (bx >= f.bx1 - ringX) touchR = true;
+					if (by < f.by0 + ringY) touchT = true;
+					if (by >= f.by1 - ringY) touchB = true;
 				}
 				int rigidQuadrants = 0;
 				for (int q = 0; q < 4; ++q)
 					if (inlMass > 0.0 && qMass[q] / inlMass >= c.quadrantMinShare)
 						++rigidQuadrants;
-				const double borderSupport = f.preWaterRingMass > 0.0 ? (inlRingMass / f.preWaterRingMass) : 0.0;
-				const double preWaterInlierShare = f.preWaterTrustedMass > 0.0 ? (inlMass / f.preWaterTrustedMass) : 0.0;
 				const double sig = std::max(1.0, c.absThresholdSigmas);
 				const double minMajorVar = 1.0 / (3.0 * sig * sig);
+				const double postWaterInlierShare = f.trustSum > 0.0 ? (inlMass / f.trustSum) : 0.0;
+				const int minStatInliers = std::max(1, MinimalCount(rec.params.type)) * static_cast<int>(std::lround(sig * sig));
+				const bool oppositeBorderSpan = (touchL && touchR) || (touchT && touchB);
 				const SpatialSpread inlSpread = ComputeSpatialSpread(f.s, f.pic, &cam->inl);
-				if (rigidQuadrants < 2 || borderSupport < c.borderVetoRatio || preWaterInlierShare < c.inlierShareLo
-					|| inlSpread.lambdaMax < minMajorVar)
+				if (rigidQuadrants < 2 || !oppositeBorderSpan || postWaterInlierShare < (2.0 * c.inlierShareLo)
+					|| inlCount < minStatInliers || inlSpread.lambdaMax < minMajorVar)
 				{
 					rec.reason = Reason::Ambiguous;
 					rec.verdictFlags |= kVerdictDynamicTexture;

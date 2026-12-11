@@ -75,7 +75,7 @@ struct ProductRow {
 // expected number here in the same commit; a reader built against another number engages a visible fallback
 // (VerifyUnit). P10/P10c: the grain split unit defines GrainSplit::kUnitVersion with SA2 (2 = compact blocks carry
 // the band energies); the expectation is declared here so the catalog is complete.
-constexpr uint32_t kExpectedCameraUnit = 1;
+constexpr uint32_t kExpectedCameraUnit = 2;   // 2: ModelType::Rotation3D SO(3) rung added to CameraMotion / CRD4
 constexpr uint32_t kExpectedRegionUnit = 2;
 constexpr uint32_t kExpectedTemporalDetailUnit = 2;   // doc 72: ids 16-18 redefined (td.blocks / td.memory / td.anchor_pass), TemporalDetail v2
 constexpr uint32_t kExpectedLightLevelUnit = 3;
@@ -85,9 +85,9 @@ constexpr uint32_t kExpectedGrainSplitUnit = 5;   // 5: STATS per chunk + REDUCE
 constexpr uint32_t kExpectedRebaseUnit = 1;
 constexpr uint32_t kExpectedHalfLumaUnit = 1;
 constexpr uint32_t kExpectedMonitorUnit = 1;
-constexpr uint32_t kExpectedSourceIdentityUnit = 1;
+constexpr uint32_t kExpectedSourceIdentityUnit = 2;   // 2: P14 carries forensic quantStepCodes, effectiveBits, bitDepthOrigin
 constexpr uint32_t kExpectedFocusMapUnit = 2;         // FocusMap (P17 focus_map, job #1 L-FOCUS): input/source_analysis/focus_map/FocusMap.h (v2: the edge law, FOCUS-EDGEMAP-SWITCH)
-constexpr uint32_t kExpectedSourceGeometryUnit = 1;   // SourceGeometry (P14g source_geometry, doc 78 section 6): input/source_analysis/identity/SourceGeometryProduct.h
+constexpr uint32_t kExpectedSourceGeometryUnit = 2;   // SourceGeometry (P14g source_geometry, doc 78 section 6): input/source_analysis/identity/SourceGeometryProduct.h
 // The temporal-detail engine products (doc 72; repair/temporal_detail/products states the same numbers in TdProducts and a test
 // compares them): U13 CodingEvidence, QualityPattern, U15 FieldRefine and U19 TdMapsView at 1.
 constexpr uint32_t kExpectedCodingEvidenceUnit = 1;

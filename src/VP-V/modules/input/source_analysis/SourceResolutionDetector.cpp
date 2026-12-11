@@ -426,7 +426,8 @@ namespace SourceResolution
 		const int n = spectrum.n;
 		if (!PowerOfTwo(n) || spectrum.vertical.size() != static_cast<size_t>(n / 2 + 1) || spectrum.horizontal.size() != spectrum.vertical.size())
 			return false;
-		const double step = 1.0 / (std::max)(1, t.codeMaximum);
+		const double effStepCodes = (t.effectiveStepCodes > 0.0) ? t.effectiveStepCodes : 1.0;
+		const double step = effStepCodes / (std::max)(1, t.codeMaximum);
 		const double floor = std::log10(step * step / 12.0);
 		for (const std::vector<double>* power : { &spectrum.vertical, &spectrum.horizontal })
 		{
@@ -609,7 +610,8 @@ namespace SourceResolution
 			const double rate = both ? frame.ratio : (useV ? frame.ratioV : frame.ratioH);
 			const double rateV = frame.vertical.ratio, rateH = frame.horizontal.ratio;
 			const int n = tiles.front().n;
-			const double step = 1.0 / (std::max)(1, t.codeMaximum);
+			const double effStepCodes = (t.effectiveStepCodes > 0.0) ? t.effectiveStepCodes : 1.0;
+			const double step = effStepCodes / (std::max)(1, t.codeMaximum);
 			const double floorLevel = std::log10(step * step / 12.0) + t.mixedDetailFloorDecades;
 			const bool textGuard = t.textBand > 0.0 && t.textBand <= 1.0;
 			struct View { bool valid = false, coherent = false, incoherent = false, informative = false; double detail = 0.0, level = 0.0; };

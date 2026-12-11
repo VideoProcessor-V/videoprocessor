@@ -553,6 +553,41 @@ namespace SourceIdentity
 				}
 			}
 
+			// Exact O(m * u^2) Takahashi recursion for alphaOut[i] = [(U^T U + ridge * I)^{-1}]_{ii}.
+			void InverseDiagonal(std::vector<double>& alphaOut) const
+			{
+				const size_t bw = static_cast<size_t>(u_ + 1);
+				std::vector<double> zBand(static_cast<size_t>(m_) * bw, 0.0);
+				alphaOut.assign(static_cast<size_t>(m_), 0.0);
+				for (int i = m_ - 1; i >= 0; --i)
+				{
+					const double invLii = chol_[static_cast<size_t>(i) * bw];
+					const int kMax = (i + u_ < m_ - 1) ? (i + u_) : (m_ - 1);
+					for (int j = kMax; j >= i + 1; --j)
+					{
+						double sum = 0.0;
+						for (int k = i + 1; k <= kMax; ++k)
+						{
+							const double Lki = chol_[static_cast<size_t>(k) * bw + static_cast<size_t>(k - i)];
+							const int lo = (k < j) ? k : j;
+							const int hi = (k < j) ? j : k;
+							if (hi - lo <= u_)
+								sum += Lki * zBand[static_cast<size_t>(lo) * bw + static_cast<size_t>(hi - lo)];
+						}
+						zBand[static_cast<size_t>(i) * bw + static_cast<size_t>(j - i)] = -invLii * sum;
+					}
+					double diagSum = 0.0;
+					for (int k = i + 1; k <= kMax; ++k)
+					{
+						const double Lki = chol_[static_cast<size_t>(k) * bw + static_cast<size_t>(k - i)];
+						diagSum += Lki * zBand[static_cast<size_t>(i) * bw + static_cast<size_t>(k - i)];
+					}
+					const double zii = invLii * (invLii - diagSum);
+					zBand[static_cast<size_t>(i) * bw] = zii;
+					alphaOut[static_cast<size_t>(i)] = zii;
+				}
+			}
+
 			// Evaluates pred = U z over all L_ rows into caller-owned `predOut`.
 			void ApplyForward(const double* z, double* predOut) const
 			{

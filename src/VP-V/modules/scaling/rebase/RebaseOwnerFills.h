@@ -55,7 +55,10 @@ namespace VpRebase
 			double weightV = 1.0;
 			int32_t kernel = -1;
 			uint32_t flags = 0;   // bit 0: changedH, bit 1: changedV, bit 2: kernelChanged, bit 3: preview
-			uint8_t reserved[184] = {};
+			float latentQuantStepCodes = 1.0f;
+			uint8_t bitDepthOrigin = 0;
+			uint8_t padForensics[3] = {};
+			uint8_t reserved[176] = {};
 		};
 		static_assert(sizeof(DecisionRecord) == 256, "kP0RebaseDecision POD size must match Products.h fixedBytes (256)");
 

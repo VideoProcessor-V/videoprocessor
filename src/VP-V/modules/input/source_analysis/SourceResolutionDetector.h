@@ -106,6 +106,7 @@ namespace SourceResolution
 		// from text columns) sits above.
 		double singleAxisMaximumRatio = 0.8;
 		double informativeDecades = 1.5;  // lower band above the quantisation floor
+		double effectiveStepCodes = 1.0;  // forensic physical step in container codes (4.0 for 8-bit in 10-bit)
 		// Overlay text: a tile whose sharp steps sit this much in one band (a line of text) is
 		// no evidence - left out of the frame (safe: evidence only lost). <= 0 or > 1: off
 		// (source_resolution_text_guard off).
