@@ -843,6 +843,9 @@
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\ChainEstimatorTests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\ChainMeasuredFloorTests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\BitDepthForensicsTests.cpp" />
+    <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\SourceIdStepBWiringTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\ChainEvidenceLogTests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\source_analysis\identity\tests\ChainGovernorStatusTests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\tests\HdrInferenceChoiceWiringTests.cpp" />
@@ -850,6 +853,9 @@
     <ClCompile Include="..\VP-V\modules\input\signal\tests\DvTunnelTapLawExhaustiveTests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\signal\tests\VpvDolbyVisionTunnelFormatterAvx2Tests.cpp" />
     <ClCompile Include="..\VP-V\modules\input\capture\tests\SourceUnpackGpuTests.cpp">
+      <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\input\capture\tests\P13StepBWiringTests.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
     </ClCompile>
     <ClCompile Include="..\VP-V\tests\suite\DetailRestoreConfigTests.cpp" />
