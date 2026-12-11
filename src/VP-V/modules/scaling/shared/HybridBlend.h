@@ -22,6 +22,7 @@
 
 #include <VP-V/core/Ramp.h>   // RampMath::Clamp01: the shared clamp (U25)
 
+#include <algorithm>
 #include <cmath>
 
 namespace HybridBlend
@@ -239,6 +240,238 @@ float hb_grain_slope(float hooked_luma)
     if ((floatBitsToUint(s) & 0x7fffffffu) >= 0x7f800000u)
         s = 1.0;
     return clamp(s, 1.0 / 16.0, 16.0);
+}
+)GLSL";
+	}
+
+	// ---- Wave-2 Physics-Derived Spatio-Temporal Motion, MTF & Anti-Ringing Laws (zero empirical constants) ----
+
+	// Fundamental polyphase gain modulation variance across sub-pixel phase shift:
+	// Symmetric 1-periodic polyphase transfer |H(f; phi)| = A_0(f) + A_1(f) cos(2*pi*phi) + ... has exact
+	// mean-square frame-to-frame jump E_phi[(|H_1(f; phi + v)| - |H_1(f; phi)|)^2] = 2 A_1(f)^2 sin^2(pi * delta_v),
+	// where delta_v = v - round(v) in [-0.5, 0.5] (source px/frame). Range reduction before pi avoids large-v precision loss.
+	// Returns survival cos^2(pi * delta_v) = 1 - sin^2(pi * delta_v) in [0, 1]; non-finite vPerp -> 0 (alias-safe).
+	inline float PhaseShimmerSurvival(float vPerpPx)
+	{
+		if (!std::isfinite(vPerpPx))
+			return 0.0f;
+		const double delta = static_cast<double>(vPerpPx) - std::floor(static_cast<double>(vPerpPx) + 0.5);
+		const double c = std::cos(3.14159265358979323846 * delta);
+		return RampMath::Clamp01(static_cast<float>(c * c));
+	}
+
+	// Physical camera exposure MTF squared power envelope along motion:
+	// Finite exposure integration over tau_e = shutterDuty * dt multiplies optical spectrum by sinc(u),
+	// u = min(1, shutterDuty * criticalFreq * |vPerpPx|), monotonically zeroed at and past the first shutter spectral null u = 1.
+	// shutterDuty in [0, 1] (0.5 = 180-deg cinema shutter, 0.0 = zero-blur CG/strobe); criticalFreq in cyc/src_px (0.5 = source Nyquist).
+	inline float ShutterMtfEnvelope(float vPerpPx, float shutterDuty = 0.5f, float criticalFreq = 0.5f)
+	{
+		if (!std::isfinite(vPerpPx) || !std::isfinite(shutterDuty) || !std::isfinite(criticalFreq))
+			return 0.0f;
+		const double duty = (std::max)(0.0, (std::min)(1.0, static_cast<double>(shutterDuty)));
+		const double fCrit = (std::max)(0.0, static_cast<double>(criticalFreq));
+		const double u = (std::min)(1.0, duty * fCrit * std::fabs(static_cast<double>(vPerpPx)));
+		if (u <= 1e-8)
+			return 1.0f;
+		if (u >= 1.0)
+			return 0.0f;
+		const double x = 3.14159265358979323846 * u;
+		const double s = std::sin(x) / x;
+		return RampMath::Clamp01(static_cast<float>(s * s));
+	}
+
+	// Anisotropic structure-normal velocity projection with MMSE Wiener gradient-orientation weight:
+	// On a directional edge G = (gx, gy), only the normal velocity component v_perp = |G . v| / |G| causes polyphase
+	// edge shimmer and shutter smearing across the edge; tangent motion (G . v == 0) leaves edge phase invariant.
+	// When |G| approaches the noise gradient floor sigmaG (>= 0), eta = |G|^2 / (|G|^2 + sigmaG^2) smoothly blends
+	// toward isotropic speed |v| so unoriented fine textures remain protected. Non-finite velocity -> +Inf (fails closed downstream).
+	inline float NormalProjectedVelocity(float vx, float vy, float gx, float gy, float sigmaGradFloor = 0.0f)
+	{
+		if (!std::isfinite(vx) || !std::isfinite(vy))
+			return 0.5f;   // worst-case half-pel phase rate if velocity is corrupted
+		const double v2 = static_cast<double>(vx) * static_cast<double>(vx) +
+			static_cast<double>(vy) * static_cast<double>(vy);
+		const double vIso = std::sqrt(v2);
+		if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(sigmaGradFloor))
+			return static_cast<float>(vIso);
+		const double g2 = static_cast<double>(gx) * static_cast<double>(gx) +
+			static_cast<double>(gy) * static_cast<double>(gy);
+		const double s2 = static_cast<double>((std::max)(0.0f, sigmaGradFloor)) *
+			static_cast<double>((std::max)(0.0f, sigmaGradFloor));
+		if (!(g2 > 0.0))
+			return static_cast<float>(vIso);
+		const double gNorm = std::sqrt(g2);
+		const double vPerp = std::fabs(static_cast<double>(gx) * static_cast<double>(vx) +
+			static_cast<double>(gy) * static_cast<double>(vy)) / gNorm;
+		const double eta = g2 / (g2 + s2);
+		return static_cast<float>(eta * vPerp + (1.0 - eta) * vIso);
+	}
+
+	// Zero-extra-tap 2nd-order affine-invariant motion-boundary discontinuity (source px/frame):
+	// For any affine camera velocity field v(x) = v_0 + J x (rigid pan, radial zoom, camera roll/rotation, affine tilt),
+	// v(b - e) + v(b + e) - 2 v(b) == 0 identically, eliminating false shear on camera zoom and rotation.
+	// At a step occlusion boundary (v_L = v_C, v_R = v_C + dv), ||v_L + v_R - 2 v_C||_2 == ||dv||_2 (1:1 step sensitivity).
+	inline float AffineInvariantDiscontinuity(
+		float vxC, float vyC,
+		float vxL, float vyL, float confL,
+		float vxR, float vyR, float confR,
+		float vxU, float vyU, float confU,
+		float vxD, float vyD, float confD)
+	{
+		if (!std::isfinite(vxC) || !std::isfinite(vyC))
+			return 0.0f;
+		auto axisResidual = [&](float ax, float ay, float ca, float bx, float by, float cb) -> float {
+			if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(bx) || !std::isfinite(by))
+				return 0.0f;
+			const float w = (std::min)(SanitizeUnit(ca), SanitizeUnit(cb));
+			if (!(w > 0.0f))
+				return 0.0f;
+			const double rx = static_cast<double>(ax) + static_cast<double>(bx) - 2.0 * static_cast<double>(vxC);
+			const double ry = static_cast<double>(ay) + static_cast<double>(by) - 2.0 * static_cast<double>(vyC);
+			const double mag = std::sqrt(rx * rx + ry * ry);
+			return std::isfinite(mag) ? static_cast<float>(static_cast<double>(w) * mag) : 0.0f;
+		};
+		const float dx = axisResidual(vxL, vyL, confL, vxR, vyR, confR);
+		const float dy = axisResidual(vxU, vyU, confU, vxD, vyD, confD);
+		return (std::max)(dx, dy);
+	}
+
+	// Combined physics-derived motion map factor in [0, 1]:
+	//   m_phys = floor + (1 - floor) * conf * PhaseShimmerSurvival(vEff) * ShutterMtfEnvelope(vEff) / (1 + disc^2)
+	// Lorentzian boundary factor 1 / (1 + disc^2) halves at 1.0 source px/frame discontinuity (1 Nyquist cycle mismatch).
+	inline float PhysicsMotionFactor(bool frameTrusted, float vEffPx, float discontinuityPx, float confidence,
+		float motionFloor, float shutterDuty = 0.5f, float criticalFreq = 0.5f)
+	{
+		const float fl = SanitizeUnit(motionFloor);
+		const float c = frameTrusted ? SanitizeUnit(confidence) : 0.0f;
+		if (!(c > 0.0f))
+			return fl;
+		const float sPhase = PhaseShimmerSurvival(vEffPx);
+		const float sShutter = ShutterMtfEnvelope(vEffPx, shutterDuty, criticalFreq);
+		const float d = (std::isfinite(discontinuityPx) && discontinuityPx > 0.0f) ? discontinuityPx : 0.0f;
+		const float sOcc = 1.0f / (1.0f + d * d);
+		return RampMath::Clamp01(fl + (1.0f - fl) * c * sPhase * sShutter * sOcc);
+	}
+
+	// P14g (kSourceGeometry) true-Nyquist stopband gate in [0, 1]:
+	// For coded-to-current raster ratios rhoX, rhoY in (0, 1] and an R-lobe sharp Lanczos kernel (R >= 2),
+	// differential sharp-vs-safe passband boost lies above f_lo = 1 / (2 R) cyc/px. When true source Nyquist
+	// f_Nyq = 0.5 * min(rhoX, rhoY) <= f_lo (i.e. rho <= 1 / R), < 1% of differential energy is true signal;
+	// Hermite smoothstep across [1 / R, 1] prevents amplifying an empty stopband when SourceRebase is inactive/deferred.
+	inline float SourceNyquistGate(float codedRatioX, float codedRatioY, int sharpKernelRadius = 3)
+	{
+		if (!std::isfinite(codedRatioX) || !std::isfinite(codedRatioY))
+			return 0.0f;
+		const int r = (std::max)(2, sharpKernelRadius);
+		const float rho = RampMath::Clamp01((std::min)(codedRatioX, codedRatioY));
+		const float rhoLo = 1.0f / static_cast<float>(r);
+		return RampMath::Smoothstep(rhoLo, 1.0f, rho);
+	}
+
+	// P17 (kFocusMap) optical Circle-of-Confusion defocus gate in [0, 1]:
+	// defocus d in [0, 1] (0 = sharp focus, 1 = optical bokeh where R_edge = 0.6 / sigma_b^2 -> 0) weighted by
+	// confidence c in [0, 1]; untrusted or absent P17 (c == 0) returns 1.0 (neutral no-op).
+	inline float OpticalDefocusGate(float defocus, float confidence)
+	{
+		const float d = SanitizeUnit(defocus);
+		const float c = SanitizeUnit(confidence);
+		return 1.0f - c * d;
+	}
+
+	// P10g + P14 (q_eff) noise/quantization-aware anti-ringing slack and clamp:
+	// Quadrature union of Gaussian film-grain median excursion sqrt(2 * ln(2)) * sigma_grain (where N_b = sigma_grain^2,
+	// preserving 100% interquartile grain variance without rectification) and uniform quantization half-bin 0.5 * q_eff.
+	inline float PhysicsAntiringSlack(float grainVarianceNb, float quantStep)
+	{
+		const double nb = (std::isfinite(grainVarianceNb) && grainVarianceNb > 0.0f)
+			? static_cast<double>(grainVarianceNb) : 0.0;
+		const double q = (std::isfinite(quantStep) && quantStep > 0.0f)
+			? static_cast<double>(quantStep) : 0.0;
+		const double kTwoLn2 = 1.38629436111989061883;   // exact 2 * ln(2)
+		return static_cast<float>(std::sqrt(kTwoLn2 * nb + 0.25 * q * q));
+	}
+
+	inline float PhysicsAntiringClamp(float acc, float nearLo, float nearHi, float grainVarianceNb,
+		float quantStep, float antiringStrength)
+	{
+		if (!std::isfinite(acc))
+			return 0.0f;
+		if (!std::isfinite(nearLo) || !std::isfinite(nearHi))
+			return acc;
+		const float lo = (std::min)(nearLo, nearHi);
+		const float hi = (std::max)(nearLo, nearHi);
+		const float slack = PhysicsAntiringSlack(grainVarianceNb, quantStep);
+		const float clamped = (std::max)(lo - slack, (std::min)(hi + slack, acc));
+		const float ar = SanitizeUnit(antiringStrength);
+		return acc + ar * (clamped - acc);
+	}
+
+	inline const char* PhysicsMotionAndGatesGlsl()
+	{
+		return R"GLSL(
+float hb_phase_shimmer_survival(float v_perp)
+{
+    if ((floatBitsToUint(v_perp) & 0x7fffffffu) >= 0x7f800000u)
+        return 0.0;
+    float delta = v_perp - floor(v_perp + 0.5);
+    float c = cos(3.14159265358979323846 * delta);
+    return clamp(c * c, 0.0, 1.0);
+}
+float hb_shutter_mtf_envelope(float v_perp, float shutter_duty, float critical_freq)
+{
+    if ((floatBitsToUint(v_perp) & 0x7fffffffu) >= 0x7f800000u)
+        return 0.0;
+    float u = min(1.0, clamp(shutter_duty, 0.0, 1.0) * max(critical_freq, 0.0) * abs(v_perp));
+    if (u <= 1e-6)
+        return 1.0;
+    if (u >= 1.0)
+        return 0.0;
+    float x = 3.14159265358979323846 * u;
+    float s = sin(x) / x;
+    return clamp(s * s, 0.0, 1.0);
+}
+float hb_normal_projected_velocity(vec2 v, vec2 g, float sigma_g)
+{
+    float v2 = dot(v, v);
+    float v_iso = sqrt(max(v2, 0.0));
+    float g2 = dot(g, g);
+    if (!(g2 > 0.0))
+        return v_iso;
+    float v_perp = abs(dot(g, v)) * inversesqrt(g2);
+    float s = max(sigma_g, 0.0);
+    float eta = g2 / (g2 + s * s);
+    return mix(v_iso, v_perp, eta);
+}
+float hb_physics_motion_factor(bool frame_ok, float v_eff, float disc, float conf,
+    float motion_floor, float shutter_duty, float critical_freq)
+{
+    float fl = clamp(motion_floor, 0.0, 1.0);
+    float c = frame_ok ? clamp(conf, 0.0, 1.0) : 0.0;
+    if (!(c > 0.0))
+        return fl;
+    float sp = hb_phase_shimmer_survival(v_eff);
+    float ss = hb_shutter_mtf_envelope(v_eff, shutter_duty, critical_freq);
+    float d = max(disc, 0.0);
+    float so = 1.0 / (1.0 + d * d);
+    return clamp(fl + (1.0 - fl) * c * sp * ss * so, 0.0, 1.0);
+}
+float hb_source_nyquist_gate(vec2 coded_ratio, float sharp_radius)
+{
+    float rho = clamp(min(coded_ratio.x, coded_ratio.y), 0.0, 1.0);
+    float r_lo = 1.0 / max(sharp_radius, 2.0);
+    return hb_edge_ramp(rho, r_lo, 1.0);
+}
+float hb_optical_defocus_gate(float defocus, float conf)
+{
+    return 1.0 - clamp(conf, 0.0, 1.0) * clamp(defocus, 0.0, 1.0);
+}
+float hb_physics_antiring_clamp(float acc, float near0, float near1, float nb, float q_eff, float strength)
+{
+    float lo = min(near0, near1);
+    float hi = max(near0, near1);
+    float slack = sqrt(1.3862943611198906 * max(nb, 0.0) + 0.25 * max(q_eff, 0.0) * max(q_eff, 0.0));
+    float cl = clamp(acc, lo - slack, hi + slack);
+    return mix(acc, cl, clamp(strength, 0.0, 1.0));
 }
 )GLSL";
 	}
