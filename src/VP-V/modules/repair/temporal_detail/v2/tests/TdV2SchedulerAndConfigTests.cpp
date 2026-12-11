@@ -2784,6 +2784,115 @@ namespace TdV2SchedulerConfigNs
 			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && d.activeLeadE == 0,
 				L"Competitive mode forces PassthroughOff even if tdGamesMode=true");
 		}
+
+		TEST_METHOD(UnifiedHorizonLadderAssistAtOneNoSlackGamesOffRecoveryAndZeroStaleStandIns)
+		{
+			UnifiedHorizonLadder ladder;
+			StandInRegistry si;
+			HorizonInput base;
+			base.targetLeadE = DelayBudget::kDesignDepth;
+
+			auto assertExactHorizonFlags = [&](bool leadRed, bool tierDown, bool lateAct, bool lateExp, const wchar_t* msg)
+			{
+				Assert::AreEqual(leadRed, si.IsActive(StandInKind::LeadReduced), msg);
+				Assert::AreEqual(tierDown, si.IsActive(StandInKind::TierSteppedDown), msg);
+				Assert::AreEqual(lateAct, si.IsActive(StandInKind::LateCarryActive), msg);
+				Assert::AreEqual(lateExp, si.IsActive(StandInKind::LateCarryExpired), msg);
+			};
+
+			// 1. Step down to E=2 without assist (!renderHeadroomAllowsAssist -> TrimmedH1), then E=2 -> E=1 without assist.
+			ladder.Reset(2);
+			HorizonInput missNoSlack = base;
+			missNoSlack.targetLeadE = 4;
+			missNoSlack.farthestDerivativeMissing = true;
+			missNoSlack.renderHeadroomAllowsAssist = false;
+			HorizonDecision d = ladder.Step(missNoSlack, &si);
+			Assert::IsTrue(d.level == HorizonLevel::TrimmedH1 && d.activeLeadE == 1 && !d.backwardOnly && !d.allowRenderAssist,
+				L"!renderHeadroomAllowsAssist at E=2 must step immediately to TrimmedH1 (E=1) with zero render assist");
+			assertExactHorizonFlags(true, false, false, false, L"H1 engages only LeadReduced");
+
+			// 2. RenderAssistH2 at activeLeadE_ == 1: current frame MUST report activeLeadE=1, backwardOnly=false, allowRenderAssist=true,
+			//    while stepping persistent ActiveLeadE() to 0 for the next frame!
+			HorizonInput missWithSlack = missNoSlack;
+			missWithSlack.renderHeadroomAllowsAssist = true;
+			d = ladder.Step(missWithSlack, &si);
+			Assert::IsTrue(d.level == HorizonLevel::RenderAssistH2 && d.activeLeadE == 1 && !d.backwardOnly && d.allowRenderAssist,
+				L"RenderAssistH2 at E=1->0 must serve E=1 assisted forward derivative on current frame");
+			Assert::AreEqual(0, ladder.ActiveLeadE(), L"Persistent ActiveLeadE() must step to 0 for next frame");
+			assertExactHorizonFlags(true, false, false, false, L"H2 at E=1->0 engages only LeadReduced");
+
+			// Next frame without miss runs at E=0 (BackwardOnlyH3).
+			d = ladder.Step(base, &si);
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && d.activeLeadE == 0 && d.backwardOnly);
+
+			// Also verify !renderHeadroomAllowsAssist at E=1 steps directly to BackwardOnlyH3 (E=0, backwardOnly=true).
+			ladder.Reset(1);
+			d = ladder.Step(missNoSlack, &si);
+			Assert::IsTrue(d.level == HorizonLevel::BackwardOnlyH3 && d.activeLeadE == 0 && d.backwardOnly && !d.allowRenderAssist);
+
+			// 3. Stale StandInKind clearing across every transition:
+			//    H3 (LeadReduced) -> H4 (LateCarryActive) -> Competitive (TierSteppedDown) -> !tdEnabled (all cleared)
+			//    -> Games && !tdGamesMode (TierSteppedDown) -> H4 expired (LateCarryExpired) -> full recovery to FullH0 (all cleared).
+			HorizonInput overload = base;
+			overload.renderBudgetExceeded = true;
+			d = ladder.Step(overload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::LateCarryH4 && d.allowLateCarry);
+			assertExactHorizonFlags(false, false, true, false, L"H3 -> H4 must clear LeadReduced and engage LateCarryActive");
+
+			HorizonInput comp = base;
+			comp.latencyMode = VpSkeleton::Admission::LatencyMode::Competitive;
+			d = ladder.Step(comp, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && d.fallback.engaged);
+			assertExactHorizonFlags(false, true, false, false, L"H4 -> Competitive must clear LateCarryActive and engage TierSteppedDown");
+
+			HorizonInput disabled = base;
+			disabled.tdEnabled = false;
+			d = ladder.Step(disabled, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && !d.fallback.engaged);
+			assertExactHorizonFlags(false, false, false, false, L"Competitive -> !tdEnabled must clear TierSteppedDown");
+
+			HorizonInput gamesDefaultOff = base;
+			gamesDefaultOff.latencyMode = VpSkeleton::Admission::LatencyMode::Games;
+			gamesDefaultOff.tdGamesMode = false;
+			d = ladder.Step(gamesDefaultOff, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero && d.fallback.engaged);
+			assertExactHorizonFlags(false, true, false, false, L"Games && !tdGamesMode must engage TierSteppedDown");
+
+			// Overload 3 frames -> LateCarryExpired, then clean frames -> full damped recovery to FullH0 (E=4).
+			(void)ladder.Step(overload, &si);
+			(void)ladder.Step(overload, &si);
+			d = ladder.Step(overload, &si);
+			Assert::IsTrue(d.level == HorizonLevel::PassthroughOff && d.passthroughZero);
+			assertExactHorizonFlags(false, false, false, true, L"Expired H4 must clear TierSteppedDown/LateCarryActive and engage LateCarryExpired");
+
+			for (int stepUp = 1; stepUp <= DelayBudget::kDesignDepth; ++stepUp)
+			{
+				for (int f = 0; f < UnifiedHorizonLadder::kRecoveryStableFrames; ++f)
+					d = ladder.Step(base, &si);
+				Assert::AreEqual(stepUp, d.activeLeadE);
+			}
+			Assert::IsTrue(d.level == HorizonLevel::FullH0 && d.activeLeadE == DelayBudget::kDesignDepth && !d.fallback.engaged,
+				L"Full recovery to FullH0 must restore targetLeadE and release product.temporal_detail fallback");
+			assertExactHorizonFlags(false, false, false, false, L"FullH0 recovery must clear all horizon StandInKind flags");
+
+			// 4. Prerequisite Fix B4: BuildTdV2Config applies ApplyRealTime4k60Speedups in Preset::RealTime.
+			TdV2RuntimeSettings rtSettings;
+			rtSettings.mode = Mode::On;
+			rtSettings.preset = Preset::RealTime;
+			const Config rtCfg = BuildTdV2Config(rtSettings, false);
+			Assert::IsTrue(rtCfg.enableNorm16RealTimeBands && rtCfg.enableHalfResChromaL &&
+				rtCfg.enableLeanChromaLumaReuse && rtCfg.enablePhaseATileEarlyOut &&
+				rtCfg.enableBandRingCache && rtCfg.enableBilinearHardwareWarp &&
+				rtCfg.enableRoleAdaptiveK && rtCfg.enableActiveCornerHuberRenorm &&
+				!rtCfg.enableCheckerboardCellStats,
+				L"BuildTdV2Config(Preset::RealTime) must enable all Pass 3A RealTime 4K60 speedups");
+
+			TdV2RuntimeSettings refSettings = rtSettings;
+			refSettings.preset = Preset::Reference;
+			const Config refCfg = BuildTdV2Config(refSettings, false);
+			Assert::IsFalse(refCfg.enableNorm16RealTimeBands || refCfg.enableHalfResLowBandSplit,
+				L"Negative control: Preset::Reference keeps full-precision Reference band configuration");
+		}
 	};
 } // namespace TdV2SchedulerConfigNs
 } // namespace Tests

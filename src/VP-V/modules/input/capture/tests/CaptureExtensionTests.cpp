@@ -136,7 +136,7 @@ namespace VideoProcessorTest
 			FakeDispatch dispatchObject{ &log, 0 };
 			FakeDispatch* rebaseDispatch = &dispatchObject;
 			FakeGpuOwner motionEngineBudgetAdapter{ &log, "motionEngineBudgetAdapter" }, adaptiveDownscale{ &log, "adaptiveDownscale" },
-				sourceRebase{ &log, "sourceRebase" }, debander{ &log, "debander" }, detailPulse{ &log, "detailPulse" },
+				sourceRebase{ &log, "sourceRebase" }, tdHost{ &log, "tdHost" }, debander{ &log, "debander" }, detailPulse{ &log, "detailPulse" },
 				textureRestore{ &log, "textureRestore" }, entrance{ &log, "entrance" }, crossfadeMixer{ &log, "crossfadeMixer" },
 				entranceSpans{ &log, "entranceSpans" }, extendedRangeHooks{ &log, "extendedRangeHooks" },
 				calibrationHost{ &log, "calibrationHost" }, outputFinish{ &log, "outputFinish" };
@@ -152,7 +152,7 @@ namespace VideoProcessorTest
 		};
 		// The order RetireOutput listed them in at 57f9a545a (LibplaceboVideoRenderer.cpp 6391-6397, line 6395 = rebaseDispatch).
 		const std::vector<std::string> kVpReleaseOrder = { "ReleaseDejudder", "motionEngineBudgetAdapter", "adaptiveDownscale",
-			"sourceRebase", "sourceMonitor", "debander", "detailPulse", "textureRestore", "entrance", "crossfadeMixer", "entranceSpans",
+			"sourceRebase", "sourceMonitor", "tdHost", "debander", "detailPulse", "textureRestore", "entrance", "crossfadeMixer", "entranceSpans",
 			"rebaseDispatch", "extendedRangeHooks", "calibrationHost", "outputFinish" };
 
 		// The hub with lifecycle forwarding (production's forwarder passes every hook to the hub).
@@ -194,7 +194,7 @@ namespace VideoProcessorTest
 			std::vector<std::string> got = impl.log.calls;
 			Assert::AreEqual(std::string("CaptureReleaseGpu"), got.front(), L"capture's own release first");
 			got.erase(got.begin());
-			Assert::AreEqual(kVpReleaseOrder.size(), got.size(), L"fifteen releases");
+			Assert::AreEqual(kVpReleaseOrder.size(), got.size(), L"sixteen releases");
 			for (size_t k = 0; k < got.size(); ++k)
 				Assert::AreEqual(kVpReleaseOrder[k], got[k], (L"release " + std::to_wstring(k)).c_str());
 			Assert::IsTrue(impl.dispatchDestroyed(), L"rebaseDispatch was destroyed in call order");
@@ -516,10 +516,10 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("CaptureReleaseGpu"), captureOnly.log.calls[0]);
 			Assert::IsFalse(captureOnly.dispatchDestroyed(), L"Stage 2 capture-only must not touch Stage 3 rebaseDispatch");
 
-			// 2. Stage 3 ReleasePostWorkerHostGpu releases all 15 host GPU subsystems in exact RetireOutput order.
+			// 2. Stage 3 ReleasePostWorkerHostGpu releases all 16 host GPU subsystems in exact RetireOutput order.
 			FakeImpl stage3;
 			VpvHostTeardown::ReleasePostWorkerHostGpu(stage3);
-			Assert::AreEqual(kVpReleaseOrder.size(), stage3.log.calls.size(), L"Stage 3 releases all 15 host GPU items");
+			Assert::AreEqual(kVpReleaseOrder.size(), stage3.log.calls.size(), L"Stage 3 releases all 16 host GPU items");
 			for (size_t k = 0; k < kVpReleaseOrder.size(); ++k)
 				Assert::AreEqual(kVpReleaseOrder[k], stage3.log.calls[k], (L"Stage 3 order index " + std::to_wstring(k)).c_str());
 			Assert::IsTrue(stage3.dispatchDestroyed(), L"Stage 3 destroys rebaseDispatch");

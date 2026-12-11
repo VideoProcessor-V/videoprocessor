@@ -795,7 +795,8 @@ namespace TdHostConnectionTestsNs
 				const std::string line = conn.StatusLine();
 				Assert::AreEqual(line, conn.StatusShown(), L"the Ctrl+I / Config getter shows the same line");
 				Assert::IsTrue(line.find(std::string("Temporal detail: ") + mode) != std::string::npos, L"the mode, wired wording");
-				Assert::IsTrue(line.find("picture pass not connected") != std::string::npos, L"never silent: no picture pass yet");
+				Assert::IsTrue(line.find("picture pass not connected") == std::string::npos,
+					L"Stage 4: connected Entrance picture pass never claims it is disconnected");
 				Assert::IsTrue(line.find("not wired to live renderer") == std::string::npos, L"the read path IS wired: no stale wording");
 				for (StandInKind k : { StandInKind::P15FramePattern, StandInKind::P16BlockGrid, StandInKind::FocusMapK32 })
 				{
@@ -803,8 +804,21 @@ namespace TdHostConnectionTestsNs
 					Assert::IsTrue(line.find(TdV2::MetaOf(k).statusText) != std::string::npos, L"every engaged stand-in is named");
 				}
 				const bool on = std::string(mode) == "on";
-				Assert::AreEqual(on, line.find("picture pass not connected yet (shadow only)") != std::string::npos,
-					L"mode on says it runs as shadow only; shadow does not claim it");
+				Assert::AreEqual(on, line.find("picture pass active") != std::string::npos,
+					L"Stage 4: mode on reports picture pass active; shadow reports shadow evaluation only");
+				Assert::AreEqual(!on, line.find("shadow evaluation only (picture unchanged") != std::string::npos,
+					L"Stage 4: mode shadow explicitly reports non-mutating shadow evaluation");
+
+				// Disconnected fallback control: when picturePassConnected is false, the explicit unwired wording still surfaces.
+				TdHostConnection::Frame unwired = FrameOf(s, false, 6, demand, products);
+				unwired.picturePassConnected = false;
+				conn.OnFrame(unwired);
+				const std::string unwiredLine = conn.StatusLine();
+				Assert::IsTrue(unwiredLine.find("picture pass not connected") != std::string::npos,
+					L"never silent when picturePassConnected is false");
+				Assert::AreEqual(on, unwiredLine.find("picture pass not connected yet (shadow only)") != std::string::npos,
+					L"disconnected mode on says it runs as shadow only; shadow does not claim it");
+
 				conn.Release();
 				Assert::IsTrue(conn.StatusLine().empty(), L"released: no line");
 			}
@@ -821,12 +835,74 @@ namespace TdHostConnectionTestsNs
 			TdHostConnection conn;
 			conn.OnFrame(FrameOf(s, false, 7, demand, products));
 			const std::string line = conn.StatusLine();
-			Assert::IsTrue(line.find("picture pass not connected") != std::string::npos);
+			Assert::IsTrue(line.find("shadow evaluation only (picture unchanged") != std::string::npos);
+			Assert::IsTrue(line.find("picture pass not connected") == std::string::npos);
 			for (StandInKind k : { StandInKind::P15FramePattern, StandInKind::P16BlockGrid, StandInKind::FocusMapK32 })
 			{
 				Assert::IsFalse(conn.StandIns().IsActive(k), L"product present: its stand-in is not engaged");
 				Assert::IsTrue(line.find(TdV2::MetaOf(k).statusText) == std::string::npos, L"and not named on the line");
 			}
+			conn.Release();
+		}
+
+		TEST_METHOD(Stage4HorizonDrivesAheadDeclaredSyncsFallbackAndPreservesOffOriginalZeroCost)
+		{
+			const VpvRenderer::Fields offS = FieldsWith("off");
+			const VpvRenderer::Fields shadowS = FieldsWith("shadow");
+			const VpvRenderer::Fields onS = FieldsWith("on");
+			RecordingDemand demand;
+			RecordingProducts products;
+			TdHostConnection conn;
+
+			// 1. Negative controls: temporal_detail = off and OriginalPathway perform zero demand, zero GPU alloc, zero picture mutation.
+			conn.OnFrame(FrameOf(offS, false, 1, demand, products));
+			conn.OnFrame(FrameOf(onS, true, 2, demand, products));
+			Assert::AreEqual(0ull, demand.TotalCalls(), L"off and OriginalPathway must make zero demand calls");
+			Assert::IsFalse(conn.HoldsGpuResources(), L"off and OriginalPathway must hold zero GPU resources");
+			Assert::AreEqual(uint64_t(0), conn.AllocatedGpuBytes(), L"off and OriginalPathway must allocate zero GPU bytes");
+			Assert::AreEqual(uint64_t(0), conn.LastDispatches(), L"off and OriginalPathway must run zero dispatches");
+			Assert::AreEqual(uint64_t(0), conn.SparePrecomputeRuns(), L"off and OriginalPathway must run zero P3 spare slices");
+
+			pl_frame srcDummy{}, outDummy{};
+			srcDummy.num_planes = 1;
+			Assert::IsFalse(conn.ApplyEntrancePicturePass(nullptr, nullptr, srcDummy, outDummy, 2, 1.0, 1.0, 0, false, false, nullptr),
+				L"ApplyEntrancePicturePass must return false when inactive");
+
+			// 2. Live Mode::On drives AheadDeclared() from UnifiedHorizonLadder::ActiveLeadE() and syncs FallbackCatalog decisions.
+			FallbackCatalog::Decision lastFb{};
+			auto captureFb = [&](const FallbackCatalog::Decision& d) { lastFb = d; };
+
+			TdHostConnection::Frame f = FrameOf(onS, false, 10, demand, products);
+			f.syncFallback = captureFb;
+			conn.OnFrame(f);
+			Assert::AreEqual(uint16_t(DelayBudget::kDesignDepth), conn.AheadDeclared(), L"H0: full design lookahead declared");
+			Assert::IsTrue(conn.LastHorizonDecision().level == TdV2::HorizonLevel::FullH0);
+			Assert::IsFalse(lastFb.engaged, L"H0 releases product.temporal_detail fallback");
+
+			// H2 render assist trims persistent ActiveLeadE() 4 -> 3 and engages fallback visibly.
+			f.seq = 11;
+			f.farthestDerivativeMissing = true;
+			f.renderHeadroomAllowsAssist = true;
+			conn.OnFrame(f);
+			Assert::IsTrue(conn.LastHorizonDecision().level == TdV2::HorizonLevel::RenderAssistH2);
+			Assert::AreEqual(uint16_t(3), conn.AheadDeclared(), L"H2 trims AheadDeclared 4 -> 3");
+			Assert::IsTrue(lastFb.engaged && lastFb.id == std::string("product.temporal_detail"),
+				L"H2 must visibly engage product.temporal_detail fallback");
+
+			// Sustained spare shortfall steps AheadDeclared 3 -> 2 -> 1 -> 0 (H3 backward-only).
+			f.farthestDerivativeMissing = false;
+			f.spareBudgetShort = true;
+			f.seq = 12; conn.OnFrame(f); Assert::AreEqual(uint16_t(2), conn.AheadDeclared());
+			f.seq = 13; conn.OnFrame(f); Assert::AreEqual(uint16_t(1), conn.AheadDeclared());
+			f.seq = 14; conn.OnFrame(f);
+			Assert::AreEqual(uint16_t(0), conn.AheadDeclared(), L"H3 backward-only declares 0 ahead frames");
+			Assert::IsTrue(conn.LastHorizonDecision().level == TdV2::HorizonLevel::BackwardOnlyH3);
+
+			// Shadow mode never mutates output pixels in ApplyEntrancePicturePass.
+			TdHostConnection::Frame sh = FrameOf(shadowS, false, 15, demand, products);
+			conn.OnFrame(sh);
+			Assert::IsFalse(conn.ApplyEntrancePicturePass(nullptr, nullptr, srcDummy, outDummy, 15, 1.0, 1.0, 0, false, false, nullptr),
+				L"Mode::Shadow must never alter Entrance picture planes");
 			conn.Release();
 		}
 	};

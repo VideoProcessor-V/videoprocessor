@@ -1526,7 +1526,7 @@ public:
 		const uint64_t rtBytesNorm16Ring = TdV2GpuEngine::MakeVramUserForConfig(
 			w, h, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420, cfgRtNorm16Ring, false, false).levels[1];
 
-		const uint64_t ringTexels = 3ULL * static_cast<uint64_t>(w * h + (w / 2) * (h / 2));
+		const uint64_t ringTexels = static_cast<uint64_t>(DelayBudget::kDesignDepth) * static_cast<uint64_t>(w * h + (w / 2) * (h / 2));
 		Assert::AreEqual(ringTexels * VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RG32F),
 			rtBytesFp32Ring - rtBytesNoRing,
 			L"MakeVramUserForConfig RealTime FP32 bandRing_ byte delta mismatch");

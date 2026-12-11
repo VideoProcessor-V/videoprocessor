@@ -26,6 +26,8 @@
 
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Gpu.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2ReferenceEngine.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
@@ -353,8 +355,8 @@ namespace TdV2Sota10BandMemoNs
 				arena.BeginFrame();
 				const bool ok = eng.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gIn, gOut, &arena, &st);
 				Assert::IsTrue(ok && gOut.succeeded);
-				Assert::IsTrue(Detail::DownloadPlaneR32F(wc.gpu, tOutY.tex, w, h, outY));
-				Assert::IsTrue(Detail::DownloadPlaneR32F(wc.gpu, tOutClean.tex, w, h, outClean));
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutY.tex, w, h, outY));
+				Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutClean.tex, w, h, outClean));
 			};
 
 			// ---- Part A: Preset::Reference (-1 dispatch, exact BandFromBase parity) ----
@@ -538,6 +540,348 @@ namespace TdV2Sota10BandMemoNs
 
 			// 3. Non-float UNORM r8 texture -> visible rejection.
 			runMemoCase(Preset::RealTime, tUnormMemo.tex, false, L"UNORM r8 curLowBandTex must fail closed");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuPrecomputeBandRingFrameWarmHitsBitExactDepthGuardCapacityArenaAndOwnerReset)
+		{
+			WarpContext wc;
+			VpSkeleton::PlTexBackend backend(wc.gpu);
+
+			const int w = 64;
+			const int h = 48;
+			const int cw = w / 16;
+			const int ch = h / 16;
+			const ActiveRect full = ActiveRect::Full(w, h);
+
+			TdV2Plane master(w, h, 0.0);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const double fx = static_cast<double>(x);
+					const double fy = static_cast<double>(y);
+					master.at(x, y) = 420.0
+						+ 40.0 * std::sin(2.0 * kPi * fx / 24.0) * std::cos(2.0 * kPi * fy / 20.0)
+						+ 22.0 * std::cos(2.0 * kPi * (fx / 6.0 + fy / 7.0));
+				}
+			}
+
+			std::mt19937 rng(1210u);
+			std::normal_distribution<double> qn(0.0, 2.2);
+			std::normal_distribution<double> pn(0.0, 0.7);
+			TdV2Plane curY = master, prevY = master, nextY = master, f2Y = master, f3Y = master, f4Y = master;
+			for (size_t i = 0; i < master.v.size(); ++i)
+			{
+				curY.v[i] += qn(rng);
+				prevY.v[i] += pn(rng);
+				nextY.v[i] += pn(rng);
+				f2Y.v[i] += pn(rng);
+				f3Y.v[i] += pn(rng);
+				f4Y.v[i] += pn(rng);
+			}
+
+			const std::vector<float> curF = PlaneToFloats(curY);
+			const std::vector<float> prevF = PlaneToFloats(prevY);
+			const std::vector<float> nextF = PlaneToFloats(nextY);
+			const std::vector<float> f2F = PlaneToFloats(f2Y);
+			const std::vector<float> f3F = PlaneToFloats(f3Y);
+			const std::vector<float> f4F = PlaneToFloats(f4Y);
+
+			OwnedTex tCur(wc.gpu), tPrev(wc.gpu), tNext(wc.gpu), tF2(wc.gpu), tF3(wc.gpu), tF4(wc.gpu);
+			OwnedTex tOutWarm(wc.gpu), tOutCold(wc.gpu);
+			tCur.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, curF.data());
+			tPrev.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, prevF.data());
+			tNext.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, nextF.data());
+			tF2.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, f2F.data());
+			tF3.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, f3F.data());
+			tF4.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, f4F.data());
+			tOutWarm.tex = CreateFloatTex(wc.gpu, w, h, 1, true, true, nullptr);
+			tOutCold.tex = CreateFloatTex(wc.gpu, w, h, 1, true, true, nullptr);
+
+			TdV2RuntimeSettings rs;
+			rs.mode = Mode::On;
+			rs.preset = Preset::RealTime;
+			Config cfgWarm = BuildTdV2Config(rs, false);
+			cfgWarm.sourceBits = 10;
+			Assert::IsTrue(cfgWarm.enableBandRingCache && cfgWarm.enableNorm16RealTimeBands,
+				L"BuildTdV2Config(Preset::RealTime) must apply ApplyRealTime4k60Speedups");
+
+			Config cfgCold = cfgWarm;
+			cfgCold.enableBandRingCache = false;
+
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, w, h, cfgWarm), VpSkeleton::Tier::T2)));
+
+			LumaGpuGuard warmEng(wc.gpu, cfgWarm);
+			LumaGpuGuard coldEng(wc.gpu, cfgCold);
+
+			// 1. Arena refusal fail-closed check: unreserved non-null arena must return false with zero private scratch fallback.
+			{
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> emptyArena(backend);
+				emptyArena.BeginFrame();
+				Assert::IsFalse(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 10u, tPrev.tex, full, 10, &emptyArena),
+					L"PrecomputeBandRingFrame must fail closed when non-null ScratchArena has no reservation");
+				Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 10, full));
+			}
+
+			// 2. Invalid sourceBits fail-closed check + sourceBits == 0 inheritance from cfg_.sourceBits.
+			arena.BeginFrame();
+			Assert::IsFalse(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 10u, tPrev.tex, full, 7, &arena),
+				L"Unsupported sourceBits=7 must be rejected cleanly");
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 10u, tPrev.tex, full, 0, &arena),
+				L"sourceBits=0 must inherit cfg_.sourceBits=10");
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 12u, tNext.tex, full, 10, &arena));
+
+			// 8-bit / 10-bit / 12-bit sourceBits tag verification on HasWarmBandRingFrame.
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 0, full));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 10, full));
+			Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 8, full),
+				L"8-bit query must NOT match a 10-bit normalized bandRing_ slot");
+			Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 12, full),
+				L"12-bit query must NOT match a 10-bit normalized bandRing_ slot");
+
+			// 3. ProcessFrameGpu consumes warm prevPeak + nextPeak slots with bandRingHits >= 2, bandRingMisses == 0, bit-exact vs cold!
+			const CellMotionField zeroMf = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+			GpuFrameInput gIn{};
+			gIn.seq = 11u;
+			gIn.w = w;
+			gIn.h = h;
+			gIn.activeRect = full;
+			gIn.receivedYTex = tCur.tex;
+			gIn.cleanYTex = tCur.tex;
+			gIn.hasCleanSplit = true;
+			gIn.hasStepPrior = true;
+			gIn.estimatedStepDelta = 16.0;
+			gIn.prevPeak.cleanTex = tPrev.tex;
+			gIn.prevPeak.cleanSeq = 10u;
+			gIn.prevPeak.motion = &zeroMf;
+			gIn.nextPeak.cleanTex = tNext.tex;
+			gIn.nextPeak.cleanSeq = 12u;
+			gIn.nextPeak.motion = &zeroMf;
+
+			GpuFrameOutput outWarm{}, outCold{};
+			outWarm.outputYTex = tOutWarm.tex;
+			outWarm.readbackCellDiagnostics = true;
+			outCold.outputYTex = tOutCold.tex;
+			outCold.readbackCellDiagnostics = true;
+
+			arena.BeginFrame();
+			Assert::IsTrue(warmEng.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gIn, outWarm, &arena) && outWarm.succeeded);
+			arena.BeginFrame();
+			Assert::IsTrue(coldEng.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gIn, outCold, &arena) && outCold.succeeded);
+
+			Assert::IsTrue(outWarm.bandRingHits >= 2u, L"Both precomputed prevPeak and nextPeak must hit warm bandRing_ slots");
+			Assert::AreEqual(uint64_t(0), outWarm.bandRingMisses, L"Precomputed prevPeak + nextPeak must incur 0 cold bandRing misses");
+			Assert::IsTrue(outWarm.dispatchCount < outCold.dispatchCount,
+				L"Warm bandRing_ hits must reduce render-thread compute dispatches vs cold reference");
+
+			TdV2Plane pWarm, pCold;
+			Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutWarm.tex, w, h, pWarm));
+			Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutCold.tex, w, h, pCold));
+			Assert::IsTrue(MaxAbsDiff(pWarm, pCold) <= 1e-4,
+				FmtMsg("Warm bandRing_ output must match cold reference bit-exact: maxDiff=%.6g", MaxAbsDiff(pWarm, pCold)).c_str());
+
+			// Changing cfg.sourceBits to 12 invalidates 10-bit slots cleanly.
+			Config cfg12 = cfgWarm;
+			cfg12.sourceBits = 12;
+			warmEng.engine.SetConfig(cfg12);
+			Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(10u, tPrev.tex, 0, full),
+				L"Switching cfg_.sourceBits 10->12 must invalidate 10-bit warm slots");
+			warmEng.engine.SetConfig(cfgWarm);
+
+			// 4. 4-slot capacity (DelayBudget::kDesignDepth == 4) + SetProtectedBandRingSeqs bound-slot protection.
+			Assert::AreEqual(4, TdV2GpuEngine::kBandRingSlots);
+			warmEng.engine.FlushBandRingCache(wc.gpu);
+			arena.BeginFrame();
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 100u, tPrev.tex, full, 10, &arena));
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 101u, tCur.tex, full, 10, &arena));
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 102u, tNext.tex, full, 10, &arena));
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 103u, tF2.tex, full, 10, &arena));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(100u, tPrev.tex, 10, full));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(101u, tCur.tex, 10, full));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(102u, tNext.tex, 10, full));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(103u, tF2.tex, 10, full));
+
+			const uint64_t prot[3] = { 100u, 101u, 102u };
+			warmEng.engine.SetProtectedBandRingSeqs(prot, 3u);
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 104u, tF3.tex, full, 10, &arena));
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(100u, tPrev.tex, 10, full), L"Protected slot 100 must NOT be evicted");
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(101u, tCur.tex, 10, full), L"Protected slot 101 must NOT be evicted");
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(102u, tNext.tex, 10, full), L"Protected slot 102 must NOT be evicted");
+			Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(103u, tF2.tex, 10, full), L"Unprotected slot 103 must be chosen for eviction");
+			Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(104u, tF3.tex, 10, full));
+
+			// 5. ownerGpu_ device-recreate safety guard: switching to a fresh pl_gpu drops stale handles safely without dereferencing old device.
+			warmEng.engine.Release(wc.gpu);
+			arena.BeginFrame();
+			Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 200u, tF4.tex, full, 10, &arena));
+			{
+				WarpContext wc2;
+				VpSkeleton::PlTexBackend backend2(wc2.gpu);
+				VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena2(backend2);
+				Assert::IsTrue(arena2.Reserve(VpSkeleton::PlanArena(
+					TdV2GpuEngine::ArenaRequestsForConfig(wc2.gpu, w, h, cfgWarm), VpSkeleton::Tier::T2)));
+				OwnedTex tOnDev2(wc2.gpu);
+				tOnDev2.tex = CreateFloatTex(wc2.gpu, w, h, 1, true, false, f4F.data());
+				arena2.BeginFrame();
+				Assert::IsTrue(warmEng.engine.PrecomputeBandRingFrame(wc2.gpu, wc2.dispatch, 201u, tOnDev2.tex, full, 10, &arena2),
+					L"PrecomputeBandRingFrame on recreated pl_gpu must Release(nullptr) old handles and succeed cleanly");
+				Assert::IsFalse(warmEng.engine.HasWarmBandRingFrame(200u, tF4.tex, 10, full),
+					L"Old-device bandRing_ entries must be cleared on ownerGpu_ transition");
+				Assert::IsTrue(warmEng.engine.HasWarmBandRingFrame(201u, tOnDev2.tex, 10, full));
+				warmEng.engine.Release(wc2.gpu);
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuStage4OffOriginalShadowAndLiveOnPicturePassNegativeAndPositiveControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuStage4OffOriginalShadowAndLiveOnPicturePassNegativeAndPositiveControls)
+		{
+			WarpContext wc;
+			const int w = 64;
+			const int h = 48;
+			const int cw = w / 2;
+			const int ch = h / 2;
+
+			pl_fmt fmtY = pl_find_fmt(wc.gpu, PL_FMT_UNORM, 1, 16, 16,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			pl_fmt fmtUv = pl_find_fmt(wc.gpu, PL_FMT_UNORM, 2, 16, 16,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			Assert::IsNotNull(fmtY);
+			Assert::IsNotNull(fmtUv);
+
+			std::vector<uint16_t> yInit(static_cast<size_t>(w * h), 0u);
+			std::vector<uint16_t> uvInit(static_cast<size_t>(cw * ch * 2), 32768u);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const double v = 0.35 + 0.15 * std::sin(2.0 * kPi * static_cast<double>(x) / 16.0);
+					yInit[static_cast<size_t>(y * w + x)] = static_cast<uint16_t>(std::lround(v * 65535.0));
+				}
+			}
+
+			OwnedTex tSrcY(wc.gpu), tSrcUv(wc.gpu);
+			{
+				pl_tex_params tpY{};
+				tpY.w = w; tpY.h = h; tpY.format = fmtY;
+				tpY.sampleable = true; tpY.storable = true; tpY.host_readable = true;
+				tpY.initial_data = yInit.data();
+				tSrcY.tex = pl_tex_create(wc.gpu, &tpY);
+				Assert::IsNotNull(tSrcY.tex);
+
+				pl_tex_params tpC{};
+				tpC.w = cw; tpC.h = ch; tpC.format = fmtUv;
+				tpC.sampleable = true; tpC.storable = true; tpC.host_readable = true;
+				tpC.initial_data = uvInit.data();
+				tSrcUv.tex = pl_tex_create(wc.gpu, &tpC);
+				Assert::IsNotNull(tSrcUv.tex);
+			}
+
+			pl_frame srcFrame{};
+			srcFrame.num_planes = 2;
+			srcFrame.planes[0].texture = tSrcY.tex;
+			srcFrame.planes[0].components = 1;
+			srcFrame.planes[0].component_mapping[0] = 0;
+			srcFrame.planes[1].texture = tSrcUv.tex;
+			srcFrame.planes[1].components = 2;
+			srcFrame.planes[1].component_mapping[0] = 1;
+			srcFrame.planes[1].component_mapping[1] = 2;
+			srcFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			srcFrame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			srcFrame.repr.bits.sample_depth = 16;
+			srcFrame.repr.bits.color_depth = 10;
+			srcFrame.repr.bits.bit_shift = 6;
+			srcFrame.color.primaries = PL_COLOR_PRIM_BT_709;
+			srcFrame.crop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
+
+			const int hostTag = 42;
+			TdHostConnection conn;
+
+			// 1. Off and OriginalPathway negative controls: zero GPU allocations, zero dispatches, untouched planes.
+			for (int modeCase = 0; modeCase < 2; ++modeCase)
+			{
+				VpvRenderer::Fields s;
+				s.temporalDetail = (modeCase == 0) ? "off" : "on";
+				TdHostConnection::Frame f;
+				f.settings = &s;
+				f.originalPathway = (modeCase == 1);
+				f.host = &hostTag;
+				f.seq = 1u;
+				f.width = w;
+				f.height = h;
+				conn.OnFrame(f);
+				conn.ArmRenderContext(wc.gpu, wc.dispatch, srcFrame, nullptr, 24.0, false, nullptr);
+				pl_frame outFrame{};
+				const bool applied = conn.ApplyEntrancePicturePass(
+					wc.gpu, wc.dispatch, srcFrame, outFrame, 1u, 1.0, 1.0, 0, false, false, nullptr);
+				Assert::IsFalse(applied);
+				Assert::IsTrue(outFrame.planes[0].texture == tSrcY.tex && outFrame.planes[1].texture == tSrcUv.tex);
+				Assert::IsFalse(conn.HoldsGpuResources());
+				Assert::AreEqual(uint64_t(0), conn.AllocatedGpuBytes());
+				Assert::AreEqual(uint64_t(0), conn.LastDispatches());
+				Assert::AreEqual(uint64_t(0), conn.SparePrecomputeRuns());
+			}
+
+			// 2. Shadow control: runs non-mutating GPU shadow telemetry, while ApplyEntrancePicturePass leaves output bit-identical.
+			{
+				VpvRenderer::Fields s;
+				s.temporalDetail = "shadow";
+				TdHostConnection::Frame f;
+				f.settings = &s;
+				f.originalPathway = false;
+				f.host = &hostTag;
+				f.seq = 2u;
+				f.width = w;
+				f.height = h;
+				conn.OnFrame(f);
+				conn.ArmRenderContext(wc.gpu, wc.dispatch, srcFrame, nullptr, 24.0, false, nullptr);
+				Assert::IsTrue(conn.LastDispatches() > 0u, L"Mode::Shadow must execute non-mutating GPU telemetry dispatches");
+				pl_frame outShadow{};
+				const bool applied = conn.ApplyEntrancePicturePass(
+					wc.gpu, wc.dispatch, srcFrame, outShadow, 2u, 1.0, 1.0, 0, false, false, nullptr);
+				Assert::IsFalse(applied, L"Mode::Shadow must never replace displayed picture planes");
+				Assert::IsTrue(outShadow.planes[0].texture == tSrcY.tex && outShadow.planes[1].texture == tSrcUv.tex);
+
+				std::vector<uint16_t> yAfter(static_cast<size_t>(w * h), 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = tSrcY.tex;
+				dl.ptr = yAfter.data();
+				Assert::IsTrue(pl_tex_download(wc.gpu, &dl));
+				Assert::IsTrue(yAfter == yInit, L"Mode::Shadow must leave source luma pixels bit-identical");
+			}
+
+			// 3. Live Mode::On positive control: executes live luma + lean chroma picture pass and releases 100% of VRAM on Release(gpu).
+			{
+				VpvRenderer::Fields s;
+				s.temporalDetail = "on";
+				TdHostConnection::Frame f;
+				f.settings = &s;
+				f.originalPathway = false;
+				f.host = &hostTag;
+				f.seq = 3u;
+				f.width = w;
+				f.height = h;
+				conn.OnFrame(f);
+				conn.ArmRenderContext(wc.gpu, wc.dispatch, srcFrame, nullptr, 24.0, false, nullptr);
+				pl_frame outOn{};
+				const bool applied = conn.ApplyEntrancePicturePass(
+					wc.gpu, wc.dispatch, srcFrame, outOn, 3u, 1.0, 1.0, 0, false, false, nullptr);
+				Assert::IsTrue(applied, L"Mode::On must apply live Stage 4 picture pass");
+				Assert::IsTrue(outOn.planes[0].texture != nullptr && outOn.planes[0].texture != tSrcY.tex);
+				Assert::IsTrue(outOn.planes[1].texture != nullptr && outOn.planes[1].texture != tSrcUv.tex);
+				Assert::IsTrue(conn.HoldsGpuResources() && conn.AllocatedGpuBytes() > 0u);
+				Assert::IsTrue(conn.StatusLine().find("picture pass active") != std::string::npos);
+
+				conn.Release(wc.gpu);
+				Assert::IsFalse(conn.HoldsGpuResources(), L"Release(gpu) must free 100% of Stage 4 GPU resources");
+				Assert::AreEqual(uint64_t(0), conn.AllocatedGpuBytes());
+			}
 		}
 	};
 }
