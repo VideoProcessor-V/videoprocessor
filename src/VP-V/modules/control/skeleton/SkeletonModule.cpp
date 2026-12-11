@@ -2018,6 +2018,31 @@ namespace Vpv
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
 			return st ? &st->spare : nullptr;
 		}
+		void SkeletonModule::SetTdDeclaredSliceMs(const void* host, double sliceMs, uint8_t tdFullTier)
+		{
+			if (const std::shared_ptr<HostState> st = LaneStateOf(host))
+			{
+				const double cleanSlice = (std::isfinite(sliceMs) && sliceMs > 0.0) ? sliceMs : 0.0;
+				st->budgetFeed.SetDeclaredSliceMs(cleanSlice);
+				st->tdFullTier = tdFullTier;
+				const VpSkeleton::SlotBudget b = st->budgetFeed.Budget();
+				if (b.measured)
+					st->spare.SetBudget(b.budgetMs, cleanSlice);
+			}
+		}
+		bool SkeletonModule::SlotBudgetSnapshotOf(const void* host, double& periodMs, double& renderMs,
+			double& budgetMs, bool& measured) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st)
+				return false;
+			const VpSkeleton::SlotBudget b = st->budgetFeed.Budget();
+			periodMs = b.periodMs;
+			renderMs = b.renderMs;
+			budgetMs = b.budgetMs;
+			measured = b.measured;
+			return true;
+		}
 		const VpSkeleton::OverloadState* SkeletonModule::OverloadStateOf(const void* host) const
 		{
 			const std::shared_ptr<HostState> st = LaneStateOf(host);
@@ -2601,6 +2626,7 @@ namespace Vpv
 			// W23-SK-H4: clear spare-slot state and budget on teardown / switch to Original so zero stale budget survives.
 			st->spare.Reset();
 			st->spare.SetBudget(0.0, 0.0);
+			st->budgetFeed.SetDeclaredSliceMs(0.0);
 			st->budgetFeed.ResetSource();
 			st->resetSparePending.store(false, std::memory_order_release);
 			// W4-1 / G3: clear overload arbiter state on teardown / switch to Original.

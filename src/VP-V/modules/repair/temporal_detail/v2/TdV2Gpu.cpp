@@ -685,7 +685,7 @@ namespace Gpu
 		if (includeFastObjectMask)
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
 		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
-		total += 3u * bR32;                     // bandRingFiniteTex_ (3x1 R32F = 12 B, allocated alongside cellRefBandEnergyTex_)
+		total += static_cast<uint64_t>(kBandRingSlots) * bR32; // bandRingFiniteTex_ (4x1 R32F = 16 B, DelayBudget::kDesignDepth)
 		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuEbRoles) : 1u;
 		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 12x2 RGBA32F)
 		total += (3u * ebRefMul * cells) * bRGBA32;          // ebScratchTex_ (3*cw x ch or 3*cw x 4*ch RGBA32F)
@@ -712,9 +712,10 @@ namespace Gpu
 		}
 		if (includeBandRing)
 		{
-			// B2/M3: Explicit VRAM budget for 3-frame decoded-frame band ring cache (bandRing_[0..2]).
+			// B2/M3 + Stage 4: Explicit VRAM budget for DelayBudget::kDesignDepth (4-slot) decoded-frame band ring cache.
+			const uint64_t nSlots = static_cast<uint64_t>(kBandRingSlots);
 			const uint64_t bBandRG = useNorm16Bands ? bRG16 : bRG32;
-			total += compact ? (3u * (px + halfPx) * bBandRG) : (3u * px * bRGBA32);
+			total += compact ? (nSlots * (px + halfPx) * bBandRG) : (nSlots * px * bRGBA32);
 		}
 		// Reference preset (or CPU-staging ProcessFrame under RealTime) budgets all 6 full-res R32F staging/output
 		// textures (inRecYTex_, inCleanYTex_, inRefCleanTex_, inCodecModelPbTex_, outYTex_, outCleanTex_) +
@@ -853,6 +854,11 @@ namespace Gpu
 
 	void TdV2GpuEngine::FlushBandRingCache(pl_gpu gpu)
 	{
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+		{
+			Release(nullptr);
+			return;
+		}
 		const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
 		for (BandRingSlot& s : bandRing_)
 		{
@@ -861,19 +867,17 @@ namespace Gpu
 			s.srcTex = nullptr;
 			s.w = 0;
 			s.h = 0;
+			s.sourceBits = 0;
 			s.active = ActiveRect{};
 			s.compact = false;
 			s.norm16 = false;
+			s.boundInRender = false;
 			s.lruTick = 0;
 			if (canDestroy)
 			{
 				if (s.fullTex != nullptr) pl_tex_destroy(gpu, &s.fullTex);
 				if (s.mhTex != nullptr) pl_tex_destroy(gpu, &s.mhTex);
 				if (s.ld3Tex != nullptr) pl_tex_destroy(gpu, &s.ld3Tex);
-			}
-			else
-			{
-				// Note: preserve allocated pl_tex handles for reuse on non-Release flush; zeroed in Release(nullptr).
 			}
 		}
 	}
@@ -951,6 +955,9 @@ namespace Gpu
 		scratchShort_ = false;
 		lastError_.clear();
 		lastLumaFocusMapValid_ = false;
+
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
 
 		// Mode::Off -> reset any stale carry so Off->On never blends stale history, ZERO GPU dispatches.
 		if (!cfg_.IsEnabled())
@@ -1941,6 +1948,9 @@ namespace Gpu
 		const int w = in.receivedY.w;
 		const int h = in.receivedY.h;
 		res.outputY = in.receivedY;
+
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
 
 		// Mode::Off -> reset any stale carry so Off->On never blends stale history, ZERO GPU dispatches, byte-identical passthrough.
 		if (!cfg_.IsEnabled())
@@ -3506,7 +3516,7 @@ namespace Gpu
 			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
 
 		if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, false) ||
-		    !Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false) ||
+		    !Detail::EnsureTex(gpu, bandRingFiniteTex_, kBandRingSlots, 1, fmtR32, true, true, true, false) ||
 		    !EnsureDummySampledTex(gpu, fmtRGBA32))
 		{
 			resetCarryIfActive();
@@ -3967,7 +3977,7 @@ namespace Gpu
 			const bool sameSrcCur = (srcTex == p.curCleanTex);
 			float uSameSrcCur = sameSrcCur ? 1.0f : 0.0f;
 			pl_tex curFallbackBind = sameSrcCur ? sc.cellFocus : p.curCleanTex;
-			const bool trackRing = (ringSlot >= 0 && ringSlot < 3 && bandRingFiniteTex_ != nullptr);
+			const bool trackRing = (ringSlot >= 0 && ringSlot < kBandRingSlots && bandRingFiniteTex_ != nullptr);
 			float uRingSlotF = static_cast<float>(trackRing ? ringSlot : 0);
 			if (trackRing)
 			{
@@ -4042,27 +4052,52 @@ namespace Gpu
 			return runHalf2D(sc.bandHalfTmp, dstRtLD3);
 		};
 
-		// B2 + Speedup #3 + Pass 4: TRUE pre-warp 3-frame decoded-frame band ring cache with GPU-resident non-finite flag.
-		const bool bandRingActive = cfg_.enableBandRingCache &&
+		// B2 + Speedup #3 + Stage 4: TRUE pre-warp 4-slot (DelayBudget::kDesignDepth) decoded-frame band ring cache
+		// with sourceBits verification, bound-slot protection, and GPU-resident non-finite flag.
+		const bool bandRingActive = cfg_.enableBandRingCache && (PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
 			(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
 		if (bandRingActive)
 		{
 			for (BandRingSlot& s : bandRing_)
 			{
-				if (s.valid && (s.w != w || s.h != h || s.compact != compactBands || s.norm16 != useNorm16Bands ||
+				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
+				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
 				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 				{
 					s.valid = false;
 					s.srcTex = nullptr;
 					s.seq = 0;
+					s.sourceBits = 0;
+				}
+				// Pre-ensure backing textures across all kBandRingSlots (4) slots so AllocatedPersistentLumaVramBytes
+				// matches EstimatedPersistentVramBytes 1:1 on the first active frame (zero lazy-allocation VRAM drift).
+				if (compactBands)
+				{
+					(void)Detail::EnsureTex(gpu, s.mhTex, w, h, fmtBandRG, true, true, false, false);
+					(void)Detail::EnsureTex(gpu, s.ld3Tex, wHalf, hHalf, fmtBandRG, true, true, false, false);
+				}
+				else
+				{
+					(void)Detail::EnsureTex(gpu, s.fullTex, w, h, fmtRGBA32, true, true, false, false);
 				}
 			}
 		}
 		int boundRingSlotForCur = -1;
 		int boundRingSlotForRef[kMaxGpuRefs] = { -1, -1, -1 };
+		struct BandRingRenderGuard
+		{
+			BandRingSlot* slots = nullptr;
+			~BandRingRenderGuard()
+			{
+				if (slots != nullptr)
+					for (int i = 0; i < kBandRingSlots; ++i)
+						slots[i].boundInRender = false;
+			}
+		} bandRingRenderGuard{ bandRing_ };
 		auto ringSlotAlreadyBound = [&](int slotIdx) -> bool
 		{
 			if (slotIdx < 0) return true;
+			if (bandRing_[slotIdx].boundInRender) return true;
 			if (boundRingSlotForCur == slotIdx) return true;
 			for (int j = 0; j < kMaxGpuRefs; ++j)
 				if (boundRingSlotForRef[j] == slotIdx) return true;
@@ -4072,23 +4107,56 @@ namespace Gpu
 		{
 			if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 				return -1;
-			for (int i = 0; i < 3; ++i)
+			for (int i = 0; i < kBandRingSlots; ++i)
 			{
-				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seqKey)
+				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seqKey &&
+				    bandRing_[i].sourceBits == cfg_.sourceBits)
 				{
 					bandRing_[i].lruTick = ++bandRingTick_;
+					bandRing_[i].boundInRender = true;
 					return i;
 				}
 			}
 			return -1;
 		};
+		// Upfront pre-bind any already-warm current/reference slots so cold-ref allocation never evicts a sibling warm ref!
+		if (bandRingActive)
+		{
+			if (p.curLowBandTex == nullptr && p.curCleanTex != nullptr && p.seq != kInvalidBandRingSeq)
+			{
+				for (int i = 0; i < kBandRingSlots; ++i)
+				{
+					if (bandRing_[i].valid && bandRing_[i].srcTex == p.curCleanTex &&
+					    bandRing_[i].seq == p.seq && bandRing_[i].sourceBits == cfg_.sourceBits)
+					{
+						bandRing_[i].boundInRender = true;
+						break;
+					}
+				}
+			}
+			for (int rk = 0; rk < K; ++rk)
+			{
+				const ActiveRefSpec& rs = refSpecs[static_cast<size_t>(rk)];
+				if (rs.useGpuCarry || rs.gpuCleanTex == nullptr || rs.cleanSeq == kInvalidBandRingSeq)
+					continue;
+				for (int i = 0; i < kBandRingSlots; ++i)
+				{
+					if (bandRing_[i].valid && bandRing_[i].srcTex == rs.gpuCleanTex &&
+					    bandRing_[i].seq == rs.cleanSeq && bandRing_[i].sourceBits == cfg_.sourceBits)
+					{
+						bandRing_[i].boundInRender = true;
+						break;
+					}
+				}
+			}
+		}
 		auto allocBandRingSlot = [&](pl_tex srcTex, uint64_t seqKey) -> int
 		{
 			if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 				return -1;
 			int pick = -1;
 			uint64_t bestTick = UINT64_MAX;
-			for (int i = 0; i < 3; ++i)
+			for (int i = 0; i < kBandRingSlots; ++i)
 			{
 				if (ringSlotAlreadyBound(i)) continue;
 				if (!bandRing_[i].valid) { pick = i; break; }
@@ -4112,6 +4180,7 @@ namespace Gpu
 				slot.valid = false;
 				slot.srcTex = nullptr;
 				slot.seq = 0;
+				slot.sourceBits = 0;
 				return -1;
 			}
 			slot.valid = false; // Marked valid only after runBandDecomp succeeds!
@@ -4119,9 +4188,11 @@ namespace Gpu
 			slot.seq = seqKey;
 			slot.w = w;
 			slot.h = h;
+			slot.sourceBits = cfg_.sourceBits;
 			slot.active = ar;
 			slot.compact = compactBands;
 			slot.norm16 = useNorm16Bands;
+			slot.boundInRender = true;
 			slot.lruTick = ++bandRingTick_;
 			return pick;
 		};
@@ -6144,8 +6215,12 @@ namespace Gpu
 		int sourceBits,
 		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena)
 	{
-		if (!cfg_.enableBandRingCache || gpu == nullptr || dispatch == nullptr ||
-		    srcTex == nullptr || seq == kInvalidBandRingSeq)
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+
+		const int effBits = (sourceBits == 0) ? cfg_.sourceBits : sourceBits;
+		if (!cfg_.IsEnabled() || !cfg_.enableBandRingCache || gpu == nullptr || dispatch == nullptr ||
+		    srcTex == nullptr || seq == kInvalidBandRingSeq || !(PeakCodeForBits(effBits) > 0.0))
 			return false;
 
 		const int w = srcTex->params.w;
@@ -6161,6 +6236,7 @@ namespace Gpu
 			return false;
 
 		ownerGpu_ = gpu;
+		scratchShort_ = false;
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
 		const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
@@ -6169,17 +6245,17 @@ namespace Gpu
 			return false;
 
 		const bool compactBands = Detail::UseCompactHalfLow(cfg_);
-		const bool useNorm16Bands = compactBands && ShouldUseNorm16Bands(cfg_) && (fmtRG16 != nullptr);
+		const bool useNorm16Bands = compactBands && ShouldUseNorm16BandsForBits(cfg_, effBits) && (fmtRG16 != nullptr);
 		const pl_fmt fmtBandRG = useNorm16Bands ? fmtRG16 : fmtRG32;
 		const VpSkeleton::TexFormat texFmtBandRG = useNorm16Bands ? VpSkeleton::TexFormat::RG16 : VpSkeleton::TexFormat::RG32F;
 		const int wHalf = (w + 1) / 2;
 		const int hHalf = (h + 1) / 2;
 
-		// Fast path: already warm with matching geometry, active rect, and band representation.
-		for (int i = 0; i < 3; ++i)
+		// Fast path: already warm with matching geometry, sourceBits, active rect, and band representation.
+		for (int i = 0; i < kBandRingSlots; ++i)
 		{
 			if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq &&
-			    bandRing_[i].w == w && bandRing_[i].h == h &&
+			    bandRing_[i].w == w && bandRing_[i].h == h && bandRing_[i].sourceBits == effBits &&
 			    bandRing_[i].active.x0 == ar.x0 && bandRing_[i].active.y0 == ar.y0 &&
 			    bandRing_[i].active.x1 == ar.x1 && bandRing_[i].active.y1 == ar.y1 &&
 			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands)
@@ -6189,32 +6265,97 @@ namespace Gpu
 			}
 		}
 
-		if (!EnsureDummySampledTex(gpu, fmtRGBA32))
-			return false;
-		if (!Detail::EnsureTex(gpu, bandRingFiniteTex_, 3, 1, fmtR32, true, true, true, false))
-			return false;
-
-		// Invalidate any stale entries from a different geometry / active rect / band representation.
+		// Surgically invalidate only unbound stale entries (different geometry/sourceBits/mode or recycled srcTex pointer).
 		for (BandRingSlot& s : bandRing_)
 		{
-			if (s.valid && (s.w != w || s.h != h ||
+			if (!s.valid || s.boundInRender)
+				continue;
+			const bool shapeMismatch = (s.w != w || s.h != h || s.sourceBits != effBits ||
 			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
-			    s.compact != compactBands || s.norm16 != useNorm16Bands))
+			    s.compact != compactBands || s.norm16 != useNorm16Bands);
+			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
+			if (shapeMismatch || recycledTex)
 			{
 				s.valid = false;
 				s.srcTex = nullptr;
 				s.seq = 0;
+				s.sourceBits = 0;
 			}
 		}
 
-		// Pick first empty slot, else LRU slot.
-		int pick = 0;
-		uint64_t bestTick = UINT64_MAX;
-		for (int i = 0; i < 3; ++i)
+		auto isProtectedSlot = [&](const BandRingSlot& s) -> bool
 		{
+			if (s.boundInRender)
+				return true;
+			if (s.valid)
+			{
+				for (size_t pi = 0; pi < protectedBandRingCount_; ++pi)
+				{
+					if (protectedBandRingSeqs_[pi] != kInvalidBandRingSeq && s.seq == protectedBandRingSeqs_[pi])
+						return true;
+				}
+			}
+			return false;
+		};
+
+		// Pick first empty unprotected slot, else oldest LRU unprotected slot. Decline cleanly if all 4 slots are protected.
+		int pick = -1;
+		uint64_t bestTick = UINT64_MAX;
+		for (int i = 0; i < kBandRingSlots; ++i)
+		{
+			if (isProtectedSlot(bandRing_[i]))
+				continue;
 			if (!bandRing_[i].valid) { pick = i; break; }
 			if (bandRing_[i].lruTick < bestTick) { bestTick = bandRing_[i].lruTick; pick = i; }
 		}
+		if (pick < 0)
+			return false;
+
+		// Fail-closed ScratchArena acquisition BEFORE allocating persistent bandRing_ / dummy / finite textures:
+		// when arena != nullptr refuses BeginScope or Acquire, return false with ZERO unbudgeted private pl_tex!
+		Detail::ArenaScopeGuard scopeGuard(arena, kArenaScope);
+		pl_tex tmpTex = nullptr;
+		if (arena != nullptr)
+		{
+			DestroyPrivateScratch(gpu);
+			if (!scopeGuard.opened)
+			{
+				scratchShort_ = true;
+				lastError_ = "TdV2GpuEngine::PrecomputeBandRingFrame ScratchArena BeginScope failed";
+				return false;
+			}
+			const VpSkeleton::TexShape shape = compactBands
+				? VpSkeleton::TexShape{ static_cast<uint32_t>(wHalf), static_cast<uint32_t>(hHalf), texFmtBandRG }
+				: VpSkeleton::TexShape{ static_cast<uint32_t>(w), static_cast<uint32_t>(h), VpSkeleton::TexFormat::RGBA32F };
+			tmpTex = arena->Acquire(kArenaOwner, shape);
+			if (tmpTex == nullptr)
+			{
+				scratchShort_ = true;
+				lastError_ = "TdV2GpuEngine::PrecomputeBandRingFrame ScratchArena shortage";
+				return false;
+			}
+		}
+		else
+		{
+			if (compactBands)
+			{
+				if (!Detail::EnsureTex(gpu, privBandHalfTmp_, wHalf, hHalf, fmtBandRG, true, true, false, false))
+					return false;
+				tmpTex = privBandHalfTmp_;
+			}
+			else
+			{
+				if (!Detail::EnsureTex(gpu, privBandTmpH_, w, h, fmtRGBA32, true, true, false, false))
+					return false;
+				tmpTex = privBandTmpH_;
+			}
+		}
+
+		if (!EnsureDummySampledTex(gpu, fmtRGBA32))
+			return false;
+		if (!Detail::EnsureTex(gpu, bandRingFiniteTex_, kBandRingSlots, 1, fmtR32, true, true, true, false))
+			return false;
+
 		BandRingSlot& slot = bandRing_[pick];
 		bool okAlloc = false;
 		if (compactBands)
@@ -6231,6 +6372,7 @@ namespace Gpu
 			slot.valid = false;
 			slot.srcTex = nullptr;
 			slot.seq = 0;
+			slot.sourceBits = 0;
 			return false;
 		}
 		slot.valid = false;
@@ -6238,36 +6380,11 @@ namespace Gpu
 		slot.seq = seq;
 		slot.w = w;
 		slot.h = h;
+		slot.sourceBits = effBits;
 		slot.active = ar;
 		slot.compact = compactBands;
 		slot.norm16 = useNorm16Bands;
 		slot.lruTick = ++bandRingTick_;
-
-		// Temporary intermediate texture (half_area_out or band_tmp_h) via arena or private scratch.
-		Detail::ArenaScopeGuard scopeGuard(arena, kArenaScope);
-		pl_tex tmpTex = nullptr;
-		if (arena != nullptr && scopeGuard.opened)
-		{
-			const VpSkeleton::TexShape shape = compactBands
-				? VpSkeleton::TexShape{ static_cast<uint32_t>(wHalf), static_cast<uint32_t>(hHalf), texFmtBandRG }
-				: VpSkeleton::TexShape{ static_cast<uint32_t>(w), static_cast<uint32_t>(h), VpSkeleton::TexFormat::RGBA32F };
-			tmpTex = arena->Acquire(kArenaOwner, shape);
-		}
-		if (tmpTex == nullptr)
-		{
-			if (compactBands)
-			{
-				if (!Detail::EnsureTex(gpu, privBandHalfTmp_, wHalf, hHalf, fmtBandRG, true, true, false, false))
-					return false;
-				tmpTex = privBandHalfTmp_;
-			}
-			else
-			{
-				if (!Detail::EnsureTex(gpu, privBandTmpH_, w, h, fmtRGBA32, true, true, false, false))
-					return false;
-				tmpTex = privBandTmpH_;
-			}
-		}
 
 		// Reset non-finite flag for `pick` slot.
 		float zeroSlot = 0.0f;
@@ -6293,7 +6410,7 @@ namespace Gpu
 		const int fullGy = Detail::GroupsFor(h, 16);
 		const int halfGx = Detail::GroupsFor(wHalf, 16);
 		const int halfGy = Detail::GroupsFor(hHalf, 16);
-		const int effBits = sourceBits > 0 ? sourceBits : cfg_.sourceBits;
+		// effBits already resolved and validated against PeakCodeForBits(effBits) > 0.0 above.
 
 		const std::string staticGeom = Detail::StaticGeomDefines(w, h, cw, ch, effCellPx);
 		std::string norm16Defines;

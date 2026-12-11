@@ -296,6 +296,8 @@ namespace TdV2
 	inline Config BuildTdV2Config(const TdV2RuntimeSettings& s, bool originalPathway)
 	{
 		Config cfg = MakePreset(s.preset, s.mode);
+		if (s.preset == Preset::RealTime)
+			ApplyRealTime4k60Speedups(cfg);
 		cfg.residualMode = s.residualMode;
 		cfg.pixelBoundKappa = ClampPixelBoundKappa(s.limitKappa);
 		cfg.solverMode = s.solverMode;
@@ -391,6 +393,7 @@ namespace TdV2
 		bool lateCarried = false;
 		bool lateExpired = false;
 		bool wiredToLiveRenderer = false;   // the host unit sets this; only the wording of statusText changes
+		bool picturePassConnected = false;  // Stage 4: true when live Entrance picture pass is connected
 	};
 
 	struct LiveTdProductSnapshot
@@ -459,6 +462,9 @@ namespace TdV2
 			out.statusText = MetaOf(StandInKind::LateCarryExpired).statusText;
 		else if (in.lateCarried)
 			out.statusText = MetaOf(StandInKind::LateCarryActive).statusText;
+		else if (in.wiredToLiveRenderer && in.picturePassConnected)
+			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) +
+				(in.settings.mode == Mode::On ? ", picture pass active" : ", shadow telemetry active (picture untouched)");
 		else if (in.wiredToLiveRenderer)
 			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) + ", products read, picture pass not connected yet";
 		else
@@ -474,6 +480,8 @@ namespace TdV2
 		TdV2RuntimeSettings settings;
 		bool originalPathway = false;
 		bool wiredToLiveRenderer = false; // false: long wording; the host unit (FP4) sets true: shorter wording
+		bool picturePassConnected = false;   // Stage 4: true when live picture pass is connected (no unwired claim)
+		std::string picturePassSummary;      // Stage 4: optional live horizon/carry/bandRing status tag
 		bool transformIdentified8x8 = false; // True only on identified 8x8 AVC/MPEG transform with real encoder prediction
 		bool hasCodecModelPb = false;        // True only when real Field B CodecModel prediction P_B is available
 		TdTier tier = TdTier::Full;
@@ -519,7 +527,28 @@ namespace TdV2
 			line += ", mode=" + std::string(ResidualModeToken(in.settings.residualMode)) + " (inactive: transform unknown)";
 		}
 		if (in.wiredToLiveRenderer)
-			line += in.settings.mode == Mode::On ? ", picture pass not connected yet (shadow only)" : ", picture pass not connected";
+		{
+			if (in.picturePassConnected)
+			{
+				if (in.settings.mode == Mode::On)
+				{
+					line += ", picture pass active";
+					if (!in.picturePassSummary.empty())
+						line += " (" + in.picturePassSummary + ")";
+				}
+				else
+				{
+					line += ", shadow evaluation only (picture unchanged";
+					if (!in.picturePassSummary.empty())
+						line += ", " + in.picturePassSummary;
+					line += ")";
+				}
+			}
+			else
+			{
+				line += in.settings.mode == Mode::On ? ", picture pass not connected yet (shadow only)" : ", picture pass not connected";
+			}
+		}
 		if (in.settings.overlay != OverlayMode::Off)
 			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
 		line += ", tier=" + std::string(TdTierName(in.tier));

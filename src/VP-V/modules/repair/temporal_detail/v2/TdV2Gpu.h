@@ -33,6 +33,7 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 
+#include <VP-V/core/DelayBudget.h>
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/core/VramUsers.h>
@@ -411,7 +412,7 @@ namespace Gpu
 
 		inline bool EnsureTex(pl_gpu gpu, pl_tex& tex, int w, int h, pl_fmt fmt,
 		                      bool sampleable, bool storable, bool hostWritable, bool hostReadable,
-		                      bool blitDst = false)
+		                      bool blitDst = false, bool blitSrc = false)
 		{
 			if (!gpu || !fmt || w <= 0 || h <= 0)
 				return false;
@@ -424,6 +425,7 @@ namespace Gpu
 			tp.host_writable = hostWritable;
 			tp.host_readable = hostReadable;
 			tp.blit_dst = blitDst;
+			tp.blit_src = blitSrc;
 			return pl_tex_recreate(gpu, &tex, &tp);
 		}
 
@@ -926,31 +928,64 @@ namespace Gpu
 		                          pl_fmt fmtR16, pl_fmt fmtR32, pl_fmt fmtBandRG, pl_fmt fmtRG32, pl_fmt fmtRGBA32, ScratchSet& out);
 
 	public:
-		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2): read-only check whether a decoded frame's
-		// (seq, srcTex) band split is already warm in bandRing_.
-		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex) const
+		static constexpr int kBandRingSlots = DelayBudget::kDesignDepth;
+
+		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2 / Stage 4): read-only check whether a decoded frame's
+		// (seq, srcTex, sourceBits, w, h, active, compact, norm16) band split is already warm in bandRing_.
+		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex, int sourceBits = 0, const ActiveRect& active = ActiveRect{}) const
 		{
-			if (!cfg_.enableBandRingCache || srcTex == nullptr || seq == kInvalidBandRingSeq)
+			if (!cfg_.IsEnabled() || !cfg_.enableBandRingCache || srcTex == nullptr || seq == kInvalidBandRingSeq)
 				return false;
-			for (int i = 0; i < 3; ++i)
+			const int effBits = (sourceBits == 0) ? cfg_.sourceBits : sourceBits;
+			if (!(PeakCodeForBits(effBits) > 0.0))
+				return false;
+			const int w = srcTex->params.w;
+			const int h = srcTex->params.h;
+			if (w <= 0 || h <= 0)
+				return false;
+			ActiveRect ar = active.Empty() ? ActiveRect{ 0, 0, w, h } : active;
+			ar.x0 = (std::max)(0, (std::min)(ar.x0, w));
+			ar.y0 = (std::max)(0, (std::min)(ar.y0, h));
+			ar.x1 = (std::max)(ar.x0, (std::min)(ar.x1, w));
+			ar.y1 = (std::max)(ar.y0, (std::min)(ar.y1, h));
+			if (ar.Empty())
+				return false;
+			const bool compact = Detail::UseCompactHalfLow(cfg_);
+			const bool wantNorm16 = compact && ShouldUseNorm16BandsForBits(cfg_, effBits);
+			for (int i = 0; i < kBandRingSlots; ++i)
 			{
-				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq)
-					return true;
+				const BandRingSlot& s = bandRing_[i];
+				if (s.valid && s.srcTex == srcTex && s.seq == seq &&
+				    s.w == w && s.h == h && s.sourceBits == effBits &&
+				    s.compact == compact && s.norm16 == wantNorm16 &&
+				    (active.Empty() || (s.active.x0 == ar.x0 && s.active.y0 == ar.y0 &&
+				                        s.active.x1 == ar.x1 && s.active.y1 == ar.y1)))
+				{
+					return compact ? (s.mhTex != nullptr && s.ld3Tex != nullptr) : (s.fullTex != nullptr);
+				}
 			}
 			return false;
 		}
 
-		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2): pre-computes a queued future frame's L/M/H
+		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2 / Stage 4): pre-computes a queued future frame's L/M/H
 		// band decomposition into bandRing_ ahead of render (post-present spare slot) so both prevPeak and
 		// nextPeak hit warm bandRing_ slots with 0 cold-ref band splits on the render thread.
+		// sourceBits == 0 inherits cfg_.sourceBits (rejects PeakCodeForBits(effBits) <= 0.0).
 		bool PrecomputeBandRingFrame(
 			pl_gpu gpu,
 			pl_dispatch dispatch,
 			uint64_t seq,
 			pl_tex srcTex,
 			const ActiveRect& active,
-			int sourceBits = 10,
+			int sourceBits = 0,
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr);
+
+		void SetProtectedBandRingSeqs(const uint64_t* seqs, size_t count)
+		{
+			protectedBandRingCount_ = (std::min)(count, protectedBandRingSeqs_.size());
+			for (size_t i = 0; i < protectedBandRingCount_; ++i)
+				protectedBandRingSeqs_[i] = seqs[i];
+		}
 
 		bool ComputeQualityEvidenceGpu(
 			pl_gpu gpu,
@@ -1008,16 +1043,20 @@ namespace Gpu
 			pl_tex srcTex = nullptr;
 			int w = 0;
 			int h = 0;
+			int sourceBits = 0;
 			ActiveRect active;
 			bool compact = false;
 			bool norm16 = false;
+			bool boundInRender = false;
 			uint64_t lruTick = 0;
 			pl_tex fullTex = nullptr;
 			pl_tex mhTex = nullptr;
 			pl_tex ld3Tex = nullptr;
 		};
-		BandRingSlot bandRing_[3] = {};
+		BandRingSlot bandRing_[kBandRingSlots] = {};
 		uint64_t bandRingTick_ = 0;
+		std::array<uint64_t, kBandRingSlots> protectedBandRingSeqs_ = {};
+		size_t protectedBandRingCount_ = 0;
 		pl_tex carryCleanTex_ = nullptr;
 		pl_tex anchorCleanTex_ = nullptr;
 		pl_tex anchorBarredTex_[2] = {};

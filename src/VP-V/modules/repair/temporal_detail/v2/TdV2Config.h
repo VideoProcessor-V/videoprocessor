@@ -440,13 +440,18 @@ namespace TdV2
 		return cfg.skipFineBandInBokeh || cfg.bokehMode == BokehMode::LowMidCellOnly || cfg.enableFocusMapBokehGate;
 	}
 
-	// Exact guard for SC-06 16-bit normalized integer RealTime bands (NEVER activates in Reference or sourceBits > 12).
-	inline bool ShouldUseNorm16Bands(const Config& cfg)
+	// Exact guard for SC-06 16-bit normalized integer RealTime bands at explicit `sourceBits` (NEVER activates in Reference or sourceBits > 12).
+	inline bool ShouldUseNorm16BandsForBits(const Config& cfg, int sourceBits)
 	{
 		return HalfResLowBandSplitActive(cfg) &&
 		       cfg.enableNorm16RealTimeBands &&
-		       cfg.sourceBits > 0 &&
-		       cfg.sourceBits <= kNorm16BandsMaxSourceBits;
+		       sourceBits > 0 &&
+		       sourceBits <= kNorm16BandsMaxSourceBits;
+	}
+
+	inline bool ShouldUseNorm16Bands(const Config& cfg)
+	{
+		return ShouldUseNorm16BandsForBits(cfg, cfg.sourceBits);
 	}
 
 	// Deterministic stateful hysteresis controller for Coverage-Adaptive K (SC-10c: enter >= 0.75, exit <= 0.625).

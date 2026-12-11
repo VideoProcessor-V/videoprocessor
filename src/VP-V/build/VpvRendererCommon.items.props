@@ -120,6 +120,24 @@
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\host\TdHostConnection.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2FrameRole.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2ReferenceEngine.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2Chroma.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2Shaders.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2Gpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\repair\temporal_detail\v2\TdV2ChromaGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="$(MSBuildThisFileDirectory)..\modules\motion\estimation\fast_objects\FastObjectResidualRef.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>

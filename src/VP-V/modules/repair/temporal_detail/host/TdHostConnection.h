@@ -1,40 +1,46 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// repair/temporal_detail/host: the CONNECTION of temporal detail to the renderer host (FP4; plan T9 "TD reads shared products only").
-// The renderer gets call sites only (host/LvrHostAccess.inl NoteTemporalDetailHost, once per picture, and Release at GpuReleased); every
-// decision lives here.
+// repair/temporal_detail/host: the CONNECTION of temporal detail to the renderer host (Stage 4: live picture pass + P3 precompute).
+// The renderer gets call sites only (NoteTemporalDetailHost in PlanEntrance, Stage::TemporalDetail in EntranceSegment, and Release
+// at GpuReleased / PathwaySwitchOriginal); every decision lives here.
 //
 // What it does, per picture, ONLY for temporal_detail = shadow | on outside the Original pathway:
-//   * DEMAND: one raising external demand (P15, P16, focus map, face mask only while face_detect is on, plus the camera consumer of TD)
-//     so the lane, the frame-analysis store and the shared producers run for it; withdrawn when TD turns off, the pathway turns
-//     Original, or the host is released. The vector engine is asked through VectorDemand::Consumer::TemporalDetail (WantsVectors()).
-//   * READ: P15 (QualityPattern record -> FrameRoleInputFromView), P16 (the CPU summary -> SharedCodingGridSource), the focus map
-//     (FocusCellsFrom) and the face mask (FaceMaskCellsFrom) of the frame, filled into TdHostFrameInput (the CPU fields of the engine's
-//     GpuFrameInput; cell grids resampled by a derived ratio) with the real validity of each product in the LiveTdProductSnapshot.
-//   * STATUS: FormatTdCtrlIStatus(wiredToLiveRenderer = true) + the products' states + every engaged stand-in. "picture pass not
-//     connected" is said in the line: the engine (TdV2GpuEngine / ProcessFrameGpu) is NOT called here, so NO picture pixel changes in any mode.
+//   * HORIZON & DEMAND: steps UnifiedHorizonLadder (H0..H4), drives AheadDeclared() from UnifiedHorizonLadder::ActiveLeadE(),
+//     syncs HorizonDecision::fallback via SyncFallback, and registers one raising external demand (P15, P16, focus map, face mask
+//     only while face_detect is on, plus TD's camera consumer). VectorDemand::Consumer::TemporalDetail is driven by WantsVectors().
+//   * SPARE PRE-COMPUTE (P3): registers TdV2SliceWork on SpareHost when ActiveLeadE() > 0 in shadow | on, pre-computing queued
+//     P13 future reference luma band splits via TdV2GpuEngine::PrecomputeBandRingFrame under VramGovernor (kUserTemporalDetail).
+//   * PICTURE PASS (EntranceSegment Stage::TemporalDetail, order 75, pre-deband):
+//     - temporal_detail = off or OriginalPathway: ZERO TD GPU allocations, ZERO shader dispatches, ZERO pixel changes, ZERO P3 ahead work.
+//     - temporal_detail = shadow: runs telemetry / pre-compute / shadow analysis without altering displayed output pixels.
+//     - temporal_detail = on: runs live TdV2GpuEngine (luma) + TdV2ChromaGpuEngine (lean chroma reuse) + TdV2GpuLateCarryController (H4).
 //
-// temporal_detail = off (the default) or the Original pathway: OnFrame returns at its first statement while nothing was ever declared:
-// no allocation, no demand, no product read, no state change, TdProducts::EngineRequested() false while no host is active.
-//
-// Render thread only (the demand is any-thread safe; the readers are the render thread's). C++14.
+// Render thread only (the demand is any-thread safe; the readers and GPU passes run on the render thread). C++14.
 #pragma once
 
 #include <VP-V/core/AheadCeiling.h>
 #include <VP-V/core/DelayBudget.h>
+#include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/source_analysis/identity/quality_pattern/QualityPatternRecord.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
+#include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2FrameRoleInput.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2Scheduler.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2SharedProducts.h>
 
+#include <libplacebo/dispatch.h>
+#include <libplacebo/renderer.h>
+
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -43,7 +49,7 @@ namespace FastObjects { struct FastObjectTrackSet; }
 
 namespace TdV2
 {
-	// What one picture of the read path hands to the (later) picture pass: the CPU fields of GpuFrameInput, never pixels.
+	// What one picture of the read path hands to the picture pass: the CPU fields of GpuFrameInput, never pixels.
 	struct TdHostFrameInput
 	{
 		uint64_t seq = 0;
@@ -52,7 +58,7 @@ namespace TdV2
 		TdCellGrid grid;                 // TD cells of this frame (16-px cells derived from width / height)
 		FrameRoleInput role;             // P15: role, confirmed peak, provisional, produced
 		CodingGridSummary codingGrid;    // P16 (valid = the shared summary was present)
-		bool hasStepPrior = false;       // false: the P16 frame summary carries no quantization step (StepPriorDefault engaged)
+		bool hasStepPrior = false;       // true when P16 carries a positive quantisation step estimate
 		double estimatedStepDelta = 0.0;
 		bool hasFaceMask = false;
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
@@ -137,12 +143,22 @@ namespace TdV2
 			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
 			// Wave B (T-A3): true in Games mode with td_games_mode=true (backward-only; declares 0 ahead demand).
 			bool backwardOnly = false;
+			// Stage 4: live picture-pass & UnifiedHorizonLadder inputs.
+			bool picturePassConnected = true;
+			VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			bool tdGamesMode = false;
+			bool spareBudgetShort = false;
+			bool farthestDerivativeMissing = false;
+			bool renderHeadroomAllowsAssist = true;
+			bool renderBudgetExceeded = false;
+			bool sceneCut = false;
+			std::function<void(const FallbackCatalog::Decision&)> syncFallback;
 		};
 
-		TdHostConnection() = default;
+		TdHostConnection();
 		TdHostConnection(const TdHostConnection&) = delete;
 		TdHostConnection& operator=(const TdHostConnection&) = delete;
-		~TdHostConnection() { Release(); }
+		~TdHostConnection();
 
 		// Per picture. Returns at its first statement for temporal_detail off / Original while nothing is declared.
 		void OnFrame(const Frame& f)
@@ -152,20 +168,56 @@ namespace TdV2
 			OnFrameLive(f);
 		}
 
-		// Withdraws the demand and forgets the frame (GpuReleased / shutdown / TD off). Idempotent.
-		void Release();
-		// SettingsApplied seam (paused / idle switches): withdraws demand and releases TdProducts immediately
+		// Withdraws the demand, unregisters P3 spare precompute, releases GPU resources & VramUsers, and forgets the frame. Idempotent.
+		void Release(pl_gpu gpu = nullptr);
+		// Releases GPU textures / arena / VramUsers only (Stage 3 post-worker GPU release / idle reclaim). Idempotent.
+		void ReleaseGpu(pl_gpu gpu);
+		// Flushes recurrent carry, anchor, lateCarry, and bandRing history on seek / motion invalidate / rebase factor change.
+		void ForgetHistory();
+		// SettingsApplied seam (paused / idle switches): withdraws demand and releases TdProducts & GPU resources immediately
 		// when temporal_detail switches to off or Original, even if no further frames arrive. Idempotent.
-		void OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway);
+		void OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway, pl_gpu gpu = nullptr);
+
+		// Stage 4: attaches live GPU runtime for shadow | on outside Original, arms SpareHost P3 PrecomputeBandRingFrame
+		// when UnifiedHorizonLadder::ActiveLeadE() > 0, and executes non-mutating shadow GPU telemetry in Mode::Shadow.
+		void ArmRenderContext(
+			pl_gpu gpu,
+			pl_dispatch dispatch,
+			const pl_frame& renderImage,
+			VpMotion::IVectorEngine* vectorEngine,
+			double sourceRateHz,
+			bool discontinuity,
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
+
+		// Stage 4: live picture pass in EntranceSegment (Stage::TemporalDetail, order 75, pre-deband).
+		// Strictly passes through untouched (returns false, result = source) when off, Original, or shadow.
+		bool ApplyEntrancePicturePass(
+			pl_gpu gpu,
+			pl_dispatch dispatch,
+			const pl_frame& source,
+			pl_frame& result,
+			uint64_t seq,
+			double factorX,
+			double factorY,
+			int outSlot,
+			bool cadenceRepeat,
+			bool perPictureOnly,
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
+		bool PicturePassConnected() const { return picturePassConnected_; }
+		bool HoldsGpuResources() const;
+		uint64_t AllocatedGpuBytes() const;
+		uint64_t LastDispatches() const;
+		uint64_t SparePrecomputeRuns() const;
+		uint64_t EpochSignature() const;
 		// True while temporal detail wants motion vectors (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
-		// Owner 2026-12-09 TD Pre-Compute Contract (superseding OD:1189): Consumer::TemporalDetail is a standalone starter
-		// (Starts == true in VectorDemand.h) when TD is active outside Original/Competitive/SmoothMotion.
 		bool WantsVectors() const { return active_.load(std::memory_order_relaxed); }
 		uint16_t AheadDeclared() const { return aheadDeclared_; }
 		int UsableLeadE() const { return usableLeadE_; }
+		int ActiveHorizonLeadE() const { return horizonLadder_.ActiveLeadE(); }
+		const HorizonDecision& LastHorizonDecision() const { return horizonDecision_; }
 		const TdHostFrameInput& LastInput() const { return input_; }
 		const LiveTdProductSnapshot& Snapshot() const { return snapshot_; }
 		const StandInRegistry& StandIns() const { return standIns_; }
@@ -181,6 +233,8 @@ namespace TdV2
 		unsigned long long DemandDeclarations() const { return declarations_; }
 
 	private:
+		struct LiveGpuRuntime;
+
 		static bool IsOffOrOriginal(const Frame& f)
 		{
 			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off";
@@ -188,10 +242,13 @@ namespace TdV2
 		void OnFrameLive(const Frame& f);
 		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead);
 		void Withdraw();
+		void UnregisterSpareWork();
 		void ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs);
+		void RebuildStatusString();
 
 		std::atomic<bool> active_{ false };   // written by the render thread; WantsVectors may be read from any
 		Mode mode_ = Mode::Off;
+		bool picturePassConnected_ = true;
 		const void* declaredHost_ = nullptr;
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
 		bool demandInjected_ = false;   // declaredDemand_ was handed in (tests): Withdraw uses it, not the global slot
@@ -200,12 +257,24 @@ namespace TdV2
 		int usableLeadE_ = 0;
 		uint64_t declaredErasures_ = 0;
 		unsigned long long declarations_ = 0;
+		UnifiedHorizonLadder horizonLadder_;
+		HorizonDecision horizonDecision_;
+		bool horizonInitialized_ = false;
+		int lastConfiguredTargetLeadE_ = -1;
+		bool liveSpareShortfall_ = false;
+		bool liveFarthestMissing_ = false;
+		TdV2RuntimeSettings lastRuntimeSettings_;
+		Config lastConfig_;
+		std::string productStatusTail_;
+		std::string livePictureSummary_;
+		std::string aheadBoundBy_;
 		TdHostFrameInput input_;
 		LiveTdProductSnapshot snapshot_;
 		StandInRegistry standIns_;
 		std::string status_;
 		mutable std::mutex statusMutex_;
 		std::string statusShown_;   // status_ as last published for other threads (under statusMutex_)
+		std::unique_ptr<LiveGpuRuntime> gpu_;
 		void PublishStatus();
 	};
 }

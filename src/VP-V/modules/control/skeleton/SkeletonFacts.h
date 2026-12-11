@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
-namespace VpSkeleton { class SpareHost; struct Graph; class QueueWindowBoard; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B), core/QueueWindow.h
+namespace VpSkeleton { class SpareHost; struct Graph; class QueueWindowBoard; struct SlotBudget; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B), core/QueueWindow.h, core/RenderBudget.h
 
 namespace Vpv
 {
@@ -286,6 +286,9 @@ namespace Vpv
 			// slot job (JobRegistry). RENDER THREAD ONLY. Null = no lane (analysis_lane off and no raising demand) or the Original pathway:
 			// the caller shows that visibly and keeps its own path. The graph is held by the lane's state; a rebuild leaves the old one alive.
 			virtual VpSkeleton::SpareHost* SpareHostOf(const void* /*host*/) { return nullptr; }
+			virtual void SetTdDeclaredSliceMs(const void* /*host*/, double /*sliceMs*/, uint8_t /*tdFullTier*/ = 0) {}
+			virtual bool SlotBudgetSnapshotOf(const void* /*host*/, double& /*periodMs*/, double& /*renderMs*/,
+				double& /*budgetMs*/, bool& /*measured*/) const { return false; }
 			virtual std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* /*host*/) const { return nullptr; }
 			virtual void SetSealObserver(const void* /*host*/, SealObserver /*observer*/) {}
 			virtual void SetExternalLiveFill(const void* /*host*/, ExternalLiveFill /*fill*/) {}

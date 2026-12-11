@@ -172,6 +172,10 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 		textureRestore.Release(gpu);
 		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
 	}
+	if (vpvSettings.temporalDetail == "off" && tdHost.HoldsGpuResources())
+	{
+		tdHost.ReleaseGpu(gpu);
+	}
 }
 
 // ---- 2b1. Wave B: live Fast Objects / Sports Ball tracker connection ----
@@ -275,34 +279,69 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
 		f.sourceHeight = renderImage.planes[0].texture->params.h;
 	}
+	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
 	if (f.originalPathway || vpvSettings.temporalDetail == "off")
 	{
 		tdHost.OnFrame(f);
 		ReleaseFallback("product.temporal_detail");
+		ReleaseFallback("scratch_arena");
 		return;
 	}
-	// Wave B (T-A3 + T-A7): enforce LatencyMode priority (Competitive -> zero TD; Games -> optional backward-only)
-	// and forward effective lookahead depth (4 or 6) + live QueueWindowBoard.
+	// Wave B (T-A3 + T-A7) + Stage 4: enforce LatencyMode priority + UnifiedHorizonLadder + SpareHost P3 precompute.
+	const VpSkeleton::Admission::LatencyMode effLat = EffectiveLatencyMode();
 	TdV2::QueuePriorityInput qpi;
 	qpi.tdEnabled = true;
-	qpi.latencyMode = EffectiveLatencyMode();
+	qpi.latencyMode = effLat;
 	qpi.tdGamesMode = vpvSettings.tdGamesMode;
 	qpi.queuedAheadFrames = queueAheadCapacity.load(std::memory_order_acquire);
 	const TdV2::QueuePriorityDecision qp = TdV2::EvaluateQueuePriority(qpi);
 	SyncFallback(qp.tdLatencyFallback);
 	if (!qp.tdProductsAllowed)
 	{
-		tdHost.Release();
+		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
 		return;
 	}
+	f.picturePassConnected = EntranceSegment::Wired(EntranceSegment::Stage::TemporalDetail);
+	f.latencyMode = effLat;
+	f.tdGamesMode = vpvSettings.tdGamesMode;
 	f.lookaheadFrames = qp.tdBackwardOnly ? 0 : EffectiveTdLookaheadFrames();
 	f.backwardOnly = qp.tdBackwardOnly;
-	if (Vpv::Skeleton::IExternalDemand* demand = Vpv::Skeleton::Demand())
+	Vpv::Skeleton::IExternalDemand* const demand = Vpv::Skeleton::Demand();
+	if (demand != nullptr)
+	{
 		f.windowBoard = demand->WindowBoardOf(this);
+		const Vpv::Skeleton::SceneAnswer sa = demand->SceneOf(this, sourceSequence);
+		if (sa.known)
+			f.sceneCut = sa.cut;
+		double periodMs = 0.0, renderMs = 0.0, budgetMs = 0.0;
+		bool measured = false;
+		if (demand->SlotBudgetSnapshotOf(this, periodMs, renderMs, budgetMs, measured) && measured && periodMs > 0.0)
+		{
+			f.renderBudgetExceeded = (renderMs > periodMs);
+			f.renderHeadroomAllowsAssist = (budgetMs > 0.0 && !f.renderBudgetExceeded);
+		}
+	}
 	FastObjects::FastObjectTrackSet foTracks;
 	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
 		f.fastObjects = &foTracks;
 	tdHost.OnFrame(f);
+	if (d3d11 && d3d11->gpu)
+	{
+		EnsureRebaseDispatch();
+		if (rebaseDispatch)
+		{
+			const bool tdResyncDiscontinuity = resync.Driving() &&
+				((resyncDrive.Peek(VpResync::Reader::SourceMonitor) & VpIndicator::Bit(VpIndicator::kFull)) != 0);
+			tdHost.ArmRenderContext(
+				d3d11->gpu,
+				rebaseDispatch,
+				renderImage,
+				&vectorEngine,
+				dejudderSourceHz,
+				tdResyncDiscontinuity,
+				f.syncFallback);
+		}
+	}
 }
 
 void VpvHostAccess::ImplState::ResetLowLatencyState(bool releaseFallbacks)
@@ -719,7 +758,10 @@ void VpvHostAccess::ImplState::ApplyMotionInvalidate()
 			dejudderAheadPayload.reset();
 			dejudderAheadPayloadSequence = 0;
 			if (!pipelineSlots.OriginalPathway())
+			{
 				grainSeparationHost.ForgetHistory(this);
+				tdHost.ForgetHistory();
+			}
 		}
 	};
 	Vpv::MotionHost::ApplyMotionInvalidate(h);
@@ -934,7 +976,8 @@ EntranceSegment::Bindings VpvHostAccess::ImplState::EntranceBindings()
 		&textureRestoreRuns,
 		&detailPulseInactive,
 		&textureRestoreInactive,
-		&detailPulseAheadSequence
+		&detailPulseAheadSequence,
+		&tdHost
 	};
 }
 

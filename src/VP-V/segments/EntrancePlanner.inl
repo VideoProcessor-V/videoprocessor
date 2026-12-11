@@ -260,6 +260,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		debander.ForgetHold();
 		detailPulse.Forget();
 		textureRestore.Forget();
+		tdHost.ForgetHistory();
 		detailPulseAheadSequence = 0;
 		entrance.StatefulHistoriesRestarted(sourceSequence);
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),

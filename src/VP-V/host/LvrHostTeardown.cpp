@@ -171,7 +171,7 @@ namespace VpvHostTeardown
 				// before Stage 2 ExtensionHub teardown and device release (SCO-S-3 / Phase 1b).
 				VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
 				HdrInference::SyncSceneDemand(s, false);
-				s->tdHost.Release();   // FP4: withdraws the temporal-detail demand and the engine request
+				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);   // Stage 4: withdraws demand, spare work, VramUsers & live GPU state
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 				return;
 			}
@@ -182,7 +182,7 @@ namespace VpvHostTeardown
 				if (!s)
 					return;
 				VpMotion::ReleaseVpTimeline(s->dejudderPolicy, [s](const char* what) { VpvImpl::LogVpTimeline(*s, what); });
-				s->tdHost.Release();
+				s->tdHost.Release(s->d3d11 ? s->d3d11->gpu : nullptr);
 				s->fastObjectsHost.Release([s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 				s->passTimerHook.AttachCompileCounter(nullptr, nullptr);
 				s->shaderCompile.Disarm();
@@ -346,7 +346,7 @@ namespace VpvHostTeardown
 				"grain_separation_stepdown", "grain_separation_queue_clamp", "grain_sep_repeat_gate",
 				"output_depth_mismatch", "output_depth_query",
 				"HDR10+ metadata", "HDR10+ DTM fallback", "HDR10+ tone LUT",
-				"product.temporal_detail" })
+				"product.temporal_detail", "scratch_arena" })
 				s->ReleaseFallback(id);
 			// Clear any remaining latched VP-V fallbacks on live VP-V -> Original (keeping "pipeline settings"
 			// only if a broken/rejected vpv.cfg forced fail-closed onto Original).

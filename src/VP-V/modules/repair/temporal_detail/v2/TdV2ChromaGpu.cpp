@@ -6105,6 +6105,9 @@ imageStore(eb_prior_out, ivec2(ebBaseX + b * 2 + ac, chIdx), vec4(outOk ? max(0.
 			out.codedH = ChromaDetail::SubsampledDim(in.lumaH, SubsampleY(effCodedSub));
 		}
 
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
+
 		// Mode::Off -> 0 GPU dispatches!
 		if (!cfg_.IsEnabled())
 		{
@@ -8485,6 +8488,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			res.outputCb = in.receivedCb;
 			res.outputCr = in.receivedCr;
 		}
+
+		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
+			Release(nullptr);
 
 		if (!cfg_.IsEnabled())
 		{

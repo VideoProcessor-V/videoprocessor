@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include <pch.h>
 #include "EntranceSegment.h"
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 
 #include <VP-V/core/EntranceEpoch.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticOverrides.h>
@@ -118,7 +119,7 @@ namespace EntranceSegment
 
 	bool Wired(Stage stage)
 	{
-		return stage == Stage::Rebase || stage == Stage::Deband || stage == Stage::Detail || stage == Stage::Route4k;
+		return stage == Stage::Rebase || stage == Stage::TemporalDetail || stage == Stage::Deband || stage == Stage::Detail || stage == Stage::Route4k;
 	}
 
 	struct Segment::Route4kState
@@ -447,6 +448,7 @@ namespace EntranceSegment
 		};
 		run.aNeeded = request.phasePicture && !request.cadenceRepeat &&
 			((debandThreshold() > 0.0 && slots().Runs(Id::RepairDeband)) ||
+			 slots().Runs(Id::RepairTemporalDetail) ||
 			 (slots().Runs(Id::RepairTextureRestore) && historyNeeded()));
 		RunMain(run, frame);
 		return run.ready;
@@ -485,6 +487,8 @@ namespace EntranceSegment
 		// The registry's entrance (slot switches, order) changes the result as well.
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
+		if (b.tdHost != nullptr && slots().Runs(Id::RepairTemporalDetail))
+			key.Add(b.tdHost->EpochSignature());
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -544,11 +548,11 @@ namespace EntranceSegment
 			switch (StageFor(id))
 			{
 			case Stage::Rebase: Rebase(run, frame); break;
+			case Stage::TemporalDetail: TemporalDetail(run, frame); break;
 			case Stage::Deband: Deband(run, frame); break;
 			case Stage::Detail: Detail(run, frame); break;
 			case Stage::Route4k: Route4k(run, frame); break;
 			case Stage::RepairA:   // the held repair (A) slot: a placeholder until the net runner is wired
-			case Stage::TemporalDetail:
 			case Stage::Refine:
 			case Stage::Chroma:
 			{
@@ -1564,6 +1568,53 @@ namespace EntranceSegment
 		}
 		else
 			logDebandFailure();
+	}
+
+	// repair.temporal_detail (Stage 4): live TD v2 luma + lean chroma + H4 late-carry picture pass at order 75 (pre-deband).
+	void Segment::TemporalDetail(StageRun& run, pl_frame& frame)
+	{
+		if (b.tdHost == nullptr || slots().OriginalPathway() || !slots().Runs(Id::RepairTemporalDetail))
+			return;
+		const pl_gpu gpu = host.Gpu();
+		const pl_dispatch dispatch = host.Dispatch();
+		if (!gpu || !dispatch)
+			return;
+		auto syncFb = [this](const FallbackCatalog::Decision& d)
+		{
+			if (d.id.empty())
+				return;
+			if (d.engaged)
+				host.EngageFallback(d.id, d.reason);
+			else
+				host.ReleaseFallback(d.id);
+		};
+		if (run.path == Path::Main)
+		{
+			if (run.phasePicture && !run.cadenceRepeat && run.aNeeded && run.aReady)
+			{
+				pl_frame tdA{};
+				if (b.tdHost->ApplyEntrancePicturePass(
+					gpu, dispatch, run.aFrame, tdA, run.sequence, run.factorX, run.factorY, 0, false, false, syncFb))
+				{
+					run.aFrame = tdA;
+				}
+			}
+			pl_frame tdMain{};
+			if (b.tdHost->ApplyEntrancePicturePass(
+				gpu, dispatch, frame, tdMain, run.sequence, run.factorX, run.factorY,
+				run.phasePicture ? 1 : 0, run.cadenceRepeat, run.phasePicture, syncFb))
+			{
+				frame = tdMain;
+			}
+			return;
+		}
+		pl_frame tdAux{};
+		const int auxSlot = (run.path == Path::Extra) ? 1 : 2;
+		if (b.tdHost->ApplyEntrancePicturePass(
+			gpu, dispatch, frame, tdAux, run.pictureSequence, run.factorX, run.factorY, auxSlot, false, true, syncFb))
+		{
+			frame = tdAux;
+		}
 	}
 
 	// repair.texture_restore: detail_pulse_stabilise, then texture_restore (docs/VP-detail-restore.md).

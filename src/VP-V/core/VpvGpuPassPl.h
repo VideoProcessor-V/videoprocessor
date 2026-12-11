@@ -343,8 +343,8 @@ namespace VpvGpu
 	// Triple-buffered in-flight frame depth (backbuffer + 2 queued frames) before reusing a param-SSBO slot.
 	constexpr uint64_t kParamSsboInFlightFrames = 3;
 	// Upper bound on parameter-SSBO overflow passes (nDescs >= 14) per engine per frame:
-	// TD v2 Luma runs up to 3 (p2a, p2b, p3) and Chroma up to 3 (c2a, c2b, c3); next power-of-2 (4) gives 1-pass headroom.
-	constexpr size_t kMaxParamSsboOverflowPassesPerFrame = 4;
+	// TD v2 Luma runs up to 4 (p1_anchor_audit, p2a, p2b, p3) and Chroma up to 3 (c2a, c2b, c3); 8 gives multi-pass headroom.
+	constexpr size_t kMaxParamSsboOverflowPassesPerFrame = 8;
 	// Hard pool capacity ceiling: max overflow passes per frame x triple-buffered in-flight frame depth (12 slots).
 	constexpr size_t kMaxParamSsboPoolSlots = kMaxParamSsboOverflowPassesPerFrame * static_cast<size_t>(kParamSsboInFlightFrames);
 

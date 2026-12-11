@@ -1309,6 +1309,12 @@ namespace OutputSegments
 	PipelineSlotsPlan BuildPipelineSlotsPlan(const ::VpvRenderer::Fields& settings)
 	{
 		PipelineSlotsPlan out;
+		const bool tdPictureActive = !settings.pipelineOriginalPathway &&
+			settings.temporalDetail == "on" &&
+			settings.latencyMode != VpSkeleton::Admission::LatencyMode::Competitive &&
+			(settings.latencyMode != VpSkeleton::Admission::LatencyMode::Games || settings.tdGamesMode);
+		out.next.SetComponent(PipelineSlots::Id::RepairTemporalDetail, tdPictureActive);
+		out.next.SetEnabled(PipelineSlots::Id::RepairTemporalDetail, tdPictureActive);
 		if (settings.pipelineOriginalPathway)
 			out.next.ApplyOriginalPathway();
 		std::string problems = settings.pipelineSettingsProblems;

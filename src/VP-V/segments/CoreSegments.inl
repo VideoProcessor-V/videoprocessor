@@ -42,12 +42,16 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	if (settings.pipelineOriginalPathway || !VpQueueTiming::IsLowLatencyMode(nextLatencyMode))
 		ResetLowLatencyState(true);
 	if (settings.pipelineOriginalPathway ||
+		settings.temporalDetail == "off" ||
 		nextLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
 		(nextLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !settings.tdGamesMode))
 	{
-		tdHost.Release();
+		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
 		if (settings.pipelineOriginalPathway || settings.temporalDetail == "off")
+		{
 			ReleaseFallback("product.temporal_detail");
+			ReleaseFallback("scratch_arena");
+		}
 	}
 	SyncGrainSeparationConfig(settings);
 	if (settings.pipelineOriginalPathway)
@@ -121,7 +125,7 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		sourceAheadFailures = FallbackCatalog::SourceResolutionWorker();
 		ReleaseFallback("source resolution look-ahead");
 	}
-	tdHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway);
+	tdHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway, activeGpu);
 	fastObjectsHost.OnSettingsApplied(&settings, settings.pipelineOriginalPathway,
 		[this](const FallbackCatalog::Decision& d) { SyncFallback(d); });
 	const RendererExtension::AppliedVpvSections appliedSections{ &settings.vpvSkeletonValues, &settings.vpvCameraValues };
@@ -1452,8 +1456,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 #endif
     h.SyncFallback(PicturePrecision::Precision(
         h.pipelineSlots.OriginalPathway(), laneHasFloat32Fbo, h.vpvSettings.fboFloat32));
-    // SW-REPAIR TD-12(b): temporal_detail on/shadow does nothing at runtime in this build; say so (released when off).
-    h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(h.vpvSettings.temporalDetail != "off"));
+    // SW-REPAIR TD-12(b) / Stage 4: release unwired fallback once Stage::TemporalDetail is wired in EntranceSegment.
+    h.SyncFallback(FallbackCatalog::TemporalDetailNotWired(
+        h.vpvSettings.temporalDetail != "off" && !EntranceSegment::Wired(EntranceSegment::Stage::TemporalDetail)));
     // Bill's output negotiation, observed from VP-V (no Bill edit): the composed fallback is a blit swapchain created with Limited suppressed;
     // a request that is not honoured leaves requestedEncodingActive false with a reason while rendering stays safe.
     const bool composedLimited = h.swapchainBlit && h.suppressLimitedNegotiation;

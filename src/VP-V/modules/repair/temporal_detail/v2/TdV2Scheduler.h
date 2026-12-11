@@ -1382,6 +1382,26 @@ namespace TdV2
 			trimStepDowns_ = 0;
 		}
 
+		static void SyncHorizonStandIns(
+			StandInRegistry* standIns,
+			bool leadReduced,
+			bool tierDown,
+			bool lateActive,
+			bool lateExpired,
+			const char* note)
+		{
+			if (standIns == nullptr)
+				return;
+			if (leadReduced) standIns->Engage(StandInKind::LeadReduced, note);
+			else             standIns->Clear(StandInKind::LeadReduced);
+			if (tierDown)    standIns->Engage(StandInKind::TierSteppedDown, note);
+			else             standIns->Clear(StandInKind::TierSteppedDown);
+			if (lateActive)  standIns->Engage(StandInKind::LateCarryActive, note);
+			else             standIns->Clear(StandInKind::LateCarryActive);
+			if (lateExpired) standIns->Engage(StandInKind::LateCarryExpired, note);
+			else             standIns->Clear(StandInKind::LateCarryExpired);
+		}
+
 		HorizonDecision Step(const HorizonInput& in, StandInRegistry* standIns = nullptr)
 		{
 			HorizonDecision d;
@@ -1411,12 +1431,7 @@ namespace TdV2
 				if (!in.tdEnabled)
 				{
 					d.statusNote = "TD horizon: off";
-					if (standIns != nullptr)
-					{
-						standIns->Clear(StandInKind::LeadReduced);
-						standIns->Clear(StandInKind::LateCarryActive);
-						standIns->Clear(StandInKind::LateCarryExpired);
-					}
+					SyncHorizonStandIns(standIns, false, false, false, false, "");
 				}
 				else
 				{
@@ -1424,11 +1439,7 @@ namespace TdV2
 						? "TD horizon: competitive mode (zero TD products, E=0)"
 						: "TD horizon: games mode (TD off by default, E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					if (standIns != nullptr)
-					{
-						standIns->Clear(StandInKind::LeadReduced);
-						standIns->Engage(StandInKind::TierSteppedDown, d.statusNote.c_str());
-					}
+					SyncHorizonStandIns(standIns, false, true, false, false, d.statusNote.c_str());
 				}
 				return d;
 			}
@@ -1448,11 +1459,7 @@ namespace TdV2
 					d.lateStreak = lateStreak_;
 					d.statusNote = "TD horizon H4: scene cut during overload (passthrough delta=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					if (standIns != nullptr)
-					{
-						standIns->Clear(StandInKind::LateCarryActive);
-						standIns->Engage(StandInKind::LateCarryExpired, d.statusNote.c_str());
-					}
+					SyncHorizonStandIns(standIns, false, false, false, true, d.statusNote.c_str());
 					return d;
 				}
 				++lateStreak_;
@@ -1465,11 +1472,7 @@ namespace TdV2
 					d.allowLateCarry = true;
 					d.statusNote = "TD horizon H4: late carry active (E=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					if (standIns != nullptr)
-					{
-						standIns->Clear(StandInKind::LateCarryExpired);
-						standIns->Engage(StandInKind::LateCarryActive, d.statusNote.c_str());
-					}
+					SyncHorizonStandIns(standIns, false, false, true, false, d.statusNote.c_str());
 				}
 				else
 				{
@@ -1477,23 +1480,13 @@ namespace TdV2
 					d.passthroughZero = true;
 					d.statusNote = "TD horizon H4: late carry expired after 2 frames (passthrough delta=0)";
 					d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-					if (standIns != nullptr)
-					{
-						standIns->Clear(StandInKind::LateCarryActive);
-						standIns->Engage(StandInKind::LateCarryExpired, d.statusNote.c_str());
-					}
+					SyncHorizonStandIns(standIns, false, false, false, true, d.statusNote.c_str());
 				}
 				return d;
 			}
 
-			// Frame fits render budget -> clear any prior H4 late-carry state.
+			// Frame fits render budget -> clear any prior H4 late-carry streak.
 			lateStreak_ = 0;
-			if (standIns != nullptr)
-			{
-				standIns->Clear(StandInKind::LateCarryActive);
-				standIns->Clear(StandInKind::LateCarryExpired);
-				standIns->Clear(StandInKind::TierSteppedDown);
-			}
 
 			// 3. Games (td_games_mode=true) or explicit targetLeadE == 0: unified H3 backward-only (E=0).
 			if (in.latencyMode == VpSkeleton::Admission::LatencyMode::Games || target == 0)
@@ -1507,13 +1500,14 @@ namespace TdV2
 					? "TD horizon H3: games low-latency backward-only (E=0)"
 					: "TD horizon H3: backward-only (E=0)";
 				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-				if (standIns != nullptr)
-					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				SyncHorizonStandIns(standIns, true, false, false, false, d.statusNote.c_str());
 				return d;
 			}
 
 			// 4. Transient miss of farthest needed future derivative while E > 0:
-			//    - If render headroom permits: allow single-frame render assist (H2) AND step E down by 1 for subsequent frames.
+			//    - If render headroom permits: allow single-frame render assist (H2) on THIS frame
+			//      (activeLeadE = max(1, nextLead), backwardOnly = false) while stepping persistent activeLeadE_
+			//      down by 1 (including 1 -> 0) for subsequent frames.
 			//    - Otherwise: trim E down by 1 immediately (H1 or H3) with zero render stall.
 			if (in.farthestDerivativeMissing && activeLeadE_ > 0)
 			{
@@ -1521,25 +1515,26 @@ namespace TdV2
 				const int nextLead = activeLeadE_ - 1;
 				activeLeadE_ = nextLead;
 				++trimStepDowns_;
-				d.activeLeadE = activeLeadE_;
-				d.backwardOnly = (activeLeadE_ == 0);
 				if (in.renderHeadroomAllowsAssist)
 				{
 					++renderAssistCount_;
 					d.level = HorizonLevel::RenderAssistH2;
+					d.activeLeadE = (std::max)(1, nextLead);
+					d.backwardOnly = false;
 					d.allowRenderAssist = true;
 					d.statusNote = "TD horizon H2: main render path computing missing farthest derivative; forward lead trimmed by 1";
 				}
 				else
 				{
+					d.activeLeadE = activeLeadE_;
+					d.backwardOnly = (activeLeadE_ == 0);
 					d.level = (activeLeadE_ > 0) ? HorizonLevel::TrimmedH1 : HorizonLevel::BackwardOnlyH3;
 					d.statusNote = (activeLeadE_ > 0)
 						? "TD horizon H1: forward lead trimmed by 1 (farthest derivative missed spare slot, no render slack)"
 						: "TD horizon H3: stepped down to backward-only (E=0)";
 				}
 				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-				if (standIns != nullptr)
-					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				SyncHorizonStandIns(standIns, true, false, false, false, d.statusNote.c_str());
 				return d;
 			}
 
@@ -1559,8 +1554,7 @@ namespace TdV2
 					? "TD horizon H1: spare budget tight, forward lead trimmed by 1"
 					: "TD horizon H3: spare budget exhausted, backward-only (E=0)";
 				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-				if (standIns != nullptr)
-					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				SyncHorizonStandIns(standIns, true, false, false, false, d.statusNote.c_str());
 				return d;
 			}
 
@@ -1585,8 +1579,7 @@ namespace TdV2
 			{
 				d.level = HorizonLevel::FullH0;
 				d.statusNote = "TD horizon H0: full pre-compute lead active";
-				if (standIns != nullptr)
-					standIns->Clear(StandInKind::LeadReduced);
+				SyncHorizonStandIns(standIns, false, false, false, false, "");
 			}
 			else
 			{
@@ -1595,8 +1588,7 @@ namespace TdV2
 					? "TD horizon H1: recovering forward lead"
 					: "TD horizon H3: recovering from backward-only (E=0)";
 				d.fallback = FallbackCatalog::Engaged("product.temporal_detail", d.statusNote);
-				if (standIns != nullptr)
-					standIns->Engage(StandInKind::LeadReduced, d.statusNote.c_str());
+				SyncHorizonStandIns(standIns, true, false, false, false, d.statusNote.c_str());
 			}
 			return d;
 		}

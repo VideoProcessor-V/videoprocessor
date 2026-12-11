@@ -143,6 +143,7 @@ namespace VpvHostTeardown
 		impl.adaptiveDownscale.Release();
 		impl.sourceRebase.Release(gpu);
 		impl.vpv.sourceAnalysis.sourceMonitor.Release(gpu);
+		impl.tdHost.ReleaseGpu(gpu);
 		impl.debander.Release(gpu);
 		impl.detailPulse.Release(gpu);
 		impl.textureRestore.Release(gpu);

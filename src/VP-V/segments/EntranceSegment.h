@@ -46,6 +46,7 @@
 // motion consumers that interpolate/warp the processed A and B (EntranceOncePhasePicture,
 // EntranceOnceExtra). They reach the segment through Host and ProcessedA/ProcessedB.
 namespace VpRebase { struct Decision; }
+namespace TdV2 { class TdHostConnection; }
 namespace AdaptiveDownscale { struct Settings; }
 
 namespace EntranceSegment
@@ -208,6 +209,7 @@ namespace EntranceSegment
 		std::string* detailPulseInactive = nullptr;   // the status's "inactive (...)" reasons
 		std::string* textureRestoreInactive = nullptr;
 		uint64_t* detailPulseAheadSequence = nullptr;
+		TdV2::TdHostConnection* tdHost = nullptr;
 	};
 
 	// The ONE call per picture.
@@ -317,6 +319,7 @@ namespace EntranceSegment
 		const OwnedEntrance* ProcessBAsA(const pl_frame& rawB, uint64_t bSequence, uint64_t key,
 			double fx, double fy, bool hasKernelOverride = false, int kernelOverride = -1, const std::function<void*(uint64_t)>* acquireP3 = nullptr);
 		void Rebase(StageRun& run, pl_frame& frame);
+		void TemporalDetail(StageRun& run, pl_frame& frame);
 		void Deband(StageRun& run, pl_frame& frame);
 		void Detail(StageRun& run, pl_frame& frame);
 		void Route4k(StageRun& run, pl_frame& frame); void ReleaseRoute4kGpu();

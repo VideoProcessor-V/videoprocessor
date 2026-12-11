@@ -182,6 +182,9 @@ namespace Vpv
 			bool LaneExpected(const void* host) const override { return Active(host); }
 			// CFA-3B: IExternalDemand::SpareHostOf (the SpareOf slot) and LaneGraphOf (the lane's current product graph). Render thread.
 			VpSkeleton::SpareHost* SpareHostOf(const void* host) override { return SpareOf(host); }
+			void SetTdDeclaredSliceMs(const void* host, double sliceMs, uint8_t tdFullTier = 0) override;
+			bool SlotBudgetSnapshotOf(const void* host, double& periodMs, double& renderMs,
+				double& budgetMs, bool& measured) const override;
 			std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* host) const override;
 			// External-demand entries held for `host` (tests / diagnostics). Every entry of a host is erased at its GpuReleased / Shutdown and when
 			// a new renderer is found at the address of a dead one, so a renderer recreated at the same pointer never inherits a stale demand.

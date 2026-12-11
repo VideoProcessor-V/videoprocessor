@@ -1283,7 +1283,7 @@ for (int col = lx; col < tileW; col += 16)
     {
 #if defined(TD_RING_TRACK_NONFINITE) && TD_RING_TRACK_NONFINITE
         if (validRect && gx >= ax0 && gx < ax1 && safeY >= ay0 && safeY < ay1)
-            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 2), 0), vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 3), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
         float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, safeY), 0).x;
         sv = td_is_bad(fb) ? 0.0 : fb;
@@ -1559,7 +1559,7 @@ for (int idx = tid; idx < tileN; idx += 256)
     {
 #if defined(TD_RING_TRACK_NONFINITE) && TD_RING_TRACK_NONFINITE
         if (validRect && gx >= ax0 && gx < ax1 && gy >= ay0 && gy < ay1)
-            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 2), 0), vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 3), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
         float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, sy), 0).x;
         sv = td_is_bad(fb) ? 0.0 : fb;
@@ -1663,7 +1663,7 @@ for (int idx = tid; idx < tileN; idx += 256)
     {
 #if defined(TD_RING_TRACK_NONFINITE) && TD_RING_TRACK_NONFINITE
         if (validRect && gx >= ax0 && gx < ax1 && gy >= ay0 && gy < ay1)
-            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 2), 0), vec4(1.0, 0.0, 0.0, 0.0));
+            imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, 3), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
         float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, sy), 0).x;
         sv = td_is_bad(fb) ? 0.0 : fb;
@@ -9066,7 +9066,7 @@ bool mValid = mRawValid && !mBad;
 // Pass 4 (Workstream 4) + HIGH-A (BLOCKER-1c): GPU-resident per-ring-slot non-finite flag skips
 // all 17 raw ref_clean taps on clean frames (~1-2 ms saved at 4K60) while keeping NaN/Inf frames 100% exact!
 bool slotHasNonFinite = (u_ring_check_nonfinite > 0.5) &&
-                        (texelFetch(ring_nonfinite, ivec2(clamp(int(round(u_ring_slot)), 0, 2), 0), 0).x > 0.5);
+                        (texelFetch(ring_nonfinite, ivec2(clamp(int(round(u_ring_slot)), 0, 3), 0), 0).x > 0.5);
 bool selfBad = slotHasNonFinite && td_is_bad(texelFetch(ref_clean, p, 0).x);
 float sx = float(p.x) + mv.x;
 float sy = float(p.y) + mv.y;
