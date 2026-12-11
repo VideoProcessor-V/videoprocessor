@@ -289,38 +289,74 @@ float fo_dist2_seg(vec2 p, vec2 a, vec2 b)
     vec2 d = p - (a + u * ab);
     return dot(d, d);
 }
+float fo_dist2_pill(vec2 p, vec2 c, vec2 halfAxis)
+{
+    return (dot(halfAxis, halfAxis) > 1e-12)
+        ? fo_dist2_seg(p, c - halfAxis, c + halfAxis)
+        : dot(p - c, p - c);
+}
+vec2 fo_rotate_offset(vec2 dp, vec2 hFrom, vec2 hTo)
+{
+    float lFrom = length(hFrom);
+    float lTo = length(hTo);
+    if (lFrom <= 1e-4 || lTo <= 1e-4)
+        return dp;
+    vec2 eFrom = hFrom / lFrom;
+    vec2 eTo = hTo / lTo;
+    if (dot(eFrom, eTo) < 0.0)
+        eTo = -eTo;
+    vec2 nFrom = vec2(-eFrom.y, eFrom.x);
+    vec2 nTo = vec2(-eTo.y, eTo.x);
+    return eTo * (dot(dp, eFrom) * (lTo / lFrom)) + nTo * dot(dp, nFrom);
+}
 int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
 {
     outToPrev = vec2(0.0);
     outToNext = vec2(0.0);
-    vec4 posRad[4] = vec4[4](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3);
-    vec4 warp[4]   = vec4[4](fo_warp0, fo_warp1, fo_warp2, fo_warp3);
-    vec4 trail[4]  = vec4[4](fo_trail0, fo_trail1, fo_trail2, fo_trail3);
-    float capR[4]  = float[4](fo_cap_rad.x, fo_cap_rad.y, fo_cap_rad.z, fo_cap_rad.w);
+    vec4 posRad[8] = vec4[8](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3, fo_pos_rad4, fo_pos_rad5, fo_pos_rad6, fo_pos_rad7);
+    vec4 warp[8]   = vec4[8](fo_warp0, fo_warp1, fo_warp2, fo_warp3, fo_warp4, fo_warp5, fo_warp6, fo_warp7);
+    vec4 trail[8]  = vec4[8](fo_trail0, fo_trail1, fo_trail2, fo_trail3, fo_trail4, fo_trail5, fo_trail6, fo_trail7);
+    vec4 axis[8]   = vec4[8](fo_axis0, fo_axis1, fo_axis2, fo_axis3, fo_axis4, fo_axis5, fo_axis6, fo_axis7);
+    vec4 imp[8]    = vec4[8](fo_imp0, fo_imp1, fo_imp2, fo_imp3, fo_imp4, fo_imp5, fo_imp6, fo_imp7);
     int n = int(fo_count + 0.5);
     bool anyPrev = false;
     bool anyNext = false;
     bool anyNeither = false;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 8; i++) {
         if (i >= n) break;
         float r = posRad[i].z;
-        if (r > 0.0) {
-            vec2 dp = lp - posRad[i].xy;
-            if (dot(dp, dp) <= r * r) {
-                outToPrev = warp[i].xy;
-                outToNext = warp[i].zw;
-                return 1;
-            }
+        vec2 cAlpha = posRad[i].xy;
+        vec2 hAlpha = axis[i].xy;
+        vec2 hEnd = axis[i].zw;
+        if (r > 0.0 && fo_dist2_pill(lp, cAlpha, hAlpha) <= r * r) {
+            vec2 dp = lp - cAlpha;
+            vec2 dpEnd = (imp[i].w > 0.5) ? fo_rotate_offset(dp, hAlpha, hEnd) : dp;
+            outToPrev = (cAlpha + warp[i].xy + dpEnd) - lp;
+            outToNext = (cAlpha + warp[i].zw + dpEnd) - lp;
+            return 1;
         }
-        float cr = capR[i];
-        if (cr > 0.0 && fo_dist2_seg(lp, trail[i].xy, trail[i].zw) <= cr * cr) {
-            vec2 d0 = lp - trail[i].xy;
-            vec2 d1 = lp - trail[i].zw;
-            bool u0 = dot(d0, d0) <= cr * cr;
-            bool u1 = dot(d1, d1) <= cr * cr;
-            if (u0 && !u1) anyNext = true;
-            else if (u1 && !u0) anyPrev = true;
-            else if (u0 && u1) anyNeither = true;
+        float cr = imp[i].z;
+        if (cr > 0.0) {
+            float rEnd = max(cr, max(r, 0.0));
+            float rEnd2 = rEnd * rEnd;
+            bool u0 = fo_dist2_pill(lp, trail[i].xy, hEnd) <= rEnd2;
+            bool u1 = fo_dist2_pill(lp, trail[i].zw, hEnd) <= rEnd2;
+            bool inHull = u0 || u1;
+            if (!inHull) {
+                float dHull2 = (imp[i].w > 0.5)
+                    ? min(fo_dist2_seg(lp, trail[i].xy, imp[i].xy), fo_dist2_seg(lp, imp[i].xy, trail[i].zw))
+                    : fo_dist2_seg(lp, trail[i].xy, trail[i].zw);
+                inHull = (dHull2 <= cr * cr);
+            }
+            if (inHull) {
+                if (u0 && !u1) anyNext = true;
+                else if (u1 && !u0) anyPrev = true;
+                else if (u0 && u1) anyNeither = true;
+                else {
+                    if (phase < 0.5) anyNext = true;
+                    else anyPrev = true;
+                }
+            }
         }
     }
     if (!anyNeither) {
@@ -1171,10 +1207,11 @@ if (q.x < size.x && q.y < size.y)
 		const int foCount = (motion.fastObjectCount > 0)
 			? (std::min)(motion.fastObjectCount, Motion::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound (at most kMaxFastObjects regions)
 		const float foCountF = static_cast<float>(foCount);
-		float foPosRad[4][4] = {};
-		float foWarp[4][4] = {};
-		float foTrail[4][4] = {};
-		float foCapRad[4] = {};
+		float foPosRad[8][4] = {};
+		float foWarp[8][4] = {};
+		float foTrail[8][4] = {};
+		float foAxis[8][4] = {};
+		float foImp[8][4] = {};
 		for (int i = 0; i < foCount; ++i)
 		{
 			const Motion::FastObjectRegion& r = motion.fastObjects[i];
@@ -1190,9 +1227,16 @@ if (q.x < size.x && q.y < size.y)
 			foTrail[i][1] = r.p0Y;
 			foTrail[i][2] = r.p1X;
 			foTrail[i][3] = r.p1Y;
-			foCapRad[i] = r.capRadiusPx;
+			foAxis[i][0] = r.halfAxisAlphaX;
+			foAxis[i][1] = r.halfAxisAlphaY;
+			foAxis[i][2] = r.halfAxisEndX;
+			foAxis[i][3] = r.halfAxisEndY;
+			foImp[i][0] = r.impulseX;
+			foImp[i][1] = r.impulseY;
+			foImp[i][2] = r.capRadiusPx;
+			foImp[i][3] = r.hasImpulse ? 1.0f : 0.0f;
 		}
-		pl_shader_var vars[32];
+		pl_shader_var vars[64];
 		int numVars = 0;
 		vars[numVars++] = { pl_var_float("phase"), &t, true };
 		vars[numVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
@@ -1218,20 +1262,17 @@ if (q.x < size.x && q.y < size.y)
 		}
 		if (foCount > 0)
 		{
+			static const char* const kPosNames[8] = { "fo_pos_rad0", "fo_pos_rad1", "fo_pos_rad2", "fo_pos_rad3", "fo_pos_rad4", "fo_pos_rad5", "fo_pos_rad6", "fo_pos_rad7" };
+			static const char* const kWarpNames[8] = { "fo_warp0", "fo_warp1", "fo_warp2", "fo_warp3", "fo_warp4", "fo_warp5", "fo_warp6", "fo_warp7" };
+			static const char* const kTrailNames[8] = { "fo_trail0", "fo_trail1", "fo_trail2", "fo_trail3", "fo_trail4", "fo_trail5", "fo_trail6", "fo_trail7" };
+			static const char* const kAxisNames[8] = { "fo_axis0", "fo_axis1", "fo_axis2", "fo_axis3", "fo_axis4", "fo_axis5", "fo_axis6", "fo_axis7" };
+			static const char* const kImpNames[8] = { "fo_imp0", "fo_imp1", "fo_imp2", "fo_imp3", "fo_imp4", "fo_imp5", "fo_imp6", "fo_imp7" };
 			vars[numVars++] = { pl_var_float("fo_count"), &foCountF, true };
-			vars[numVars++] = { pl_var_vec4("fo_pos_rad0"), foPosRad[0], true };
-			vars[numVars++] = { pl_var_vec4("fo_pos_rad1"), foPosRad[1], true };
-			vars[numVars++] = { pl_var_vec4("fo_pos_rad2"), foPosRad[2], true };
-			vars[numVars++] = { pl_var_vec4("fo_pos_rad3"), foPosRad[3], true };
-			vars[numVars++] = { pl_var_vec4("fo_warp0"), foWarp[0], true };
-			vars[numVars++] = { pl_var_vec4("fo_warp1"), foWarp[1], true };
-			vars[numVars++] = { pl_var_vec4("fo_warp2"), foWarp[2], true };
-			vars[numVars++] = { pl_var_vec4("fo_warp3"), foWarp[3], true };
-			vars[numVars++] = { pl_var_vec4("fo_trail0"), foTrail[0], true };
-			vars[numVars++] = { pl_var_vec4("fo_trail1"), foTrail[1], true };
-			vars[numVars++] = { pl_var_vec4("fo_trail2"), foTrail[2], true };
-			vars[numVars++] = { pl_var_vec4("fo_trail3"), foTrail[3], true };
-			vars[numVars++] = { pl_var_vec4("fo_cap_rad"), foCapRad, true };
+			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kPosNames[i]), foPosRad[i], true };
+			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kWarpNames[i]), foWarp[i], true };
+			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kTrailNames[i]), foTrail[i], true };
+			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kAxisNames[i]), foAxis[i], true };
+			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kImpNames[i]), foImp[i], true };
 		}
 		pl_custom_shader custom{};
 		custom.description = description;
@@ -1311,7 +1352,7 @@ if (q.x < size.x && q.y < size.y)
 			int validFo = 0;
 			for (int i = 0; i < rawFo; ++i)
 			{
-				const Motion::FastObjectRegion& r = use.fastObjects[i];
+				Motion::FastObjectRegion r = use.fastObjects[i];
 				if (!std::isfinite(r.posX) || !std::isfinite(r.posY) || !std::isfinite(r.radiusPx) ||
 					!std::isfinite(r.toPrevX) || !std::isfinite(r.toPrevY) ||
 					!std::isfinite(r.toNextX) || !std::isfinite(r.toNextY) ||
@@ -1320,7 +1361,18 @@ if (q.x < size.x && q.y < size.y)
 					!std::isfinite(r.capRadiusPx) || r.radiusPx < 0.0f || r.capRadiusPx < 0.0f ||
 					!(r.radiusPx > 0.0f || r.capRadiusPx > 0.0f))
 					continue;
+				if (!std::isfinite(r.halfAxisAlphaX) || !std::isfinite(r.halfAxisAlphaY))
+					r.halfAxisAlphaX = r.halfAxisAlphaY = 0.0f;
+				if (!std::isfinite(r.halfAxisEndX) || !std::isfinite(r.halfAxisEndY))
+					r.halfAxisEndX = r.halfAxisEndY = 0.0f;
+				if (r.hasImpulse && (!std::isfinite(r.impulseX) || !std::isfinite(r.impulseY)))
+				{
+					r.hasImpulse = false;
+					r.impulseX = r.impulseY = 0.0f;
+				}
 				if (validFo != i)
+					use.fastObjects[validFo] = r;
+				else
 					use.fastObjects[validFo] = r;
 				++validFo;
 			}

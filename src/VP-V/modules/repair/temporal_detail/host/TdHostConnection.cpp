@@ -5,6 +5,10 @@
 #endif
 #include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 
+#ifdef _WIN32
+#include <libplacebo/d3d11.h>
+#endif
+
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
@@ -334,6 +338,12 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		pl_tex curUvCodeTex = nullptr;        // cw x ch RG32F (unpacked received chroma codes)
 		pl_tex codedDeltaTex = nullptr;       // cw x ch RG32F (chroma coded-grid delta output)
 		pl_tex outDelivUvTex = nullptr;       // cw x ch RGBA32F (chroma delivered UV code output)
+		pl_tex wrappedFoMaskTex = nullptr;    // wrapped D3D11 shared FastObjects swept corridor mask (R8_UNORM)
+#ifdef _WIN32
+		ID3D11Texture2D* wrappedFoMaskSrc = nullptr;
+#else
+		void* wrappedFoMaskSrc = nullptr;
+#endif
 		pl_tex outPlanes[3][3] = {};          // [slot 0=main, 1=phase/extra, 2=crossfade][plane 0..2]
 
 		int reservedW = 0;
@@ -487,6 +497,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				if (curUvCodeTex != nullptr) pl_tex_destroy(gpu, &curUvCodeTex);
 				if (codedDeltaTex != nullptr) pl_tex_destroy(gpu, &codedDeltaTex);
 				if (outDelivUvTex != nullptr) pl_tex_destroy(gpu, &outDelivUvTex);
+				if (wrappedFoMaskTex != nullptr) pl_tex_destroy(gpu, &wrappedFoMaskTex);
+				wrappedFoMaskSrc = nullptr;
 				for (int s = 0; s < 3; ++s)
 				{
 					for (int p = 0; p < 3; ++p)
@@ -518,6 +530,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				curUvCodeTex = nullptr;
 				codedDeltaTex = nullptr;
 				outDelivUvTex = nullptr;
+				wrappedFoMaskTex = nullptr;
+				wrappedFoMaskSrc = nullptr;
 				for (int s = 0; s < 3; ++s)
 					for (int p = 0; p < 3; ++p)
 						outPlanes[s][p] = nullptr;
@@ -538,6 +552,45 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				VpSkeleton::VramUsers::Instance().Release(vramOwner, VpSkeleton::kUserTemporalDetail);
 				vramDeclared = false;
 			}
+		}
+
+		pl_tex ResolveSharedFastObjectMaskTex(pl_gpu gpu, ID3D11Texture2D* d3dTex, int expectedCw, int expectedCh)
+		{
+#ifdef _WIN32
+			if (gpu == nullptr || d3dTex == nullptr || expectedCw <= 0 || expectedCh <= 0)
+			{
+				if (wrappedFoMaskTex != nullptr && gpu != nullptr && (ownerGpu == nullptr || ownerGpu == gpu))
+					pl_tex_destroy(gpu, &wrappedFoMaskTex);
+				else
+					wrappedFoMaskTex = nullptr;
+				wrappedFoMaskSrc = nullptr;
+				return nullptr;
+			}
+			if (wrappedFoMaskTex != nullptr && wrappedFoMaskSrc == d3dTex &&
+				wrappedFoMaskTex->params.w == expectedCw && wrappedFoMaskTex->params.h == expectedCh)
+			{
+				return wrappedFoMaskTex;
+			}
+			if (wrappedFoMaskTex != nullptr)
+				pl_tex_destroy(gpu, &wrappedFoMaskTex);
+			wrappedFoMaskSrc = nullptr;
+			pl_d3d11_wrap_params wp{};
+			wp.tex = reinterpret_cast<ID3D11Resource*>(d3dTex);
+			pl_tex wrapped = pl_d3d11_wrap(gpu, &wp);
+			if (wrapped == nullptr || !wrapped->params.sampleable ||
+				wrapped->params.w != expectedCw || wrapped->params.h != expectedCh)
+			{
+				if (wrapped != nullptr)
+					pl_tex_destroy(gpu, &wrapped);
+				return nullptr;
+			}
+			wrappedFoMaskTex = wrapped;
+			wrappedFoMaskSrc = d3dTex;
+			return wrappedFoMaskTex;
+#else
+			(void)gpu; (void)d3dTex; (void)expectedCw; (void)expectedCh;
+			return nullptr;
+#endif
 		}
 
 		void EnsureDeviceMatch(pl_gpu gpu, const void* vramOwner)
@@ -850,6 +903,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		livePictureSummary_.clear();
 		aheadBoundBy_.clear();
 		input_ = TdHostFrameInput();
+		lastFoMaskD3dTex_ = nullptr;
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
 		status_.clear();
@@ -1023,6 +1077,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		input_.focusChange = focus.focusChange;
 		input_.inFocusConf = focus.inFocusConf;
 
+		lastFoMaskD3dTex_ = (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->frameIndex == f.seq)
+			? f.fastObjectMaskD3dTex : nullptr;
 		// Wave B: Fast Objects / Sports Ball protection mask.
 		size_t fastObjProtectedCells = 0;
 		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
@@ -1074,6 +1130,28 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					maxX = (std::max)(maxX, trk.impulseX + capR + d);
 					minY = (std::min)(minY, trk.impulseY - capR - d);
 					maxY = (std::max)(maxY, trk.impulseY + capR + d);
+					if (std::isfinite(trk.vx) && std::isfinite(trk.vy))
+					{
+						minX = (std::min)(minX, trk.cx + trk.vx - capR - d);
+						maxX = (std::max)(maxX, trk.cx + trk.vx + capR + d);
+						minY = (std::min)(minY, trk.cy + trk.vy - capR - d);
+						maxY = (std::max)(maxY, trk.cy + trk.vy + capR + d);
+					}
+				}
+				if (trk.hasBackVector && std::isfinite(trk.backVx) && std::isfinite(trk.backVy))
+				{
+					minX = (std::min)(minX, trk.cx - trk.backVx - r - d);
+					maxX = (std::max)(maxX, trk.cx - trk.backVx + r + d);
+					minY = (std::min)(minY, trk.cy - trk.backVy - r - d);
+					maxY = (std::max)(maxY, trk.cy - trk.backVy + r + d);
+				}
+				if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > r)
+				{
+					const float halfStrk = 0.5f * trk.streakLenPx;
+					minX = (std::min)(minX, trk.cx - halfStrk - r - d);
+					maxX = (std::max)(maxX, trk.cx + halfStrk + r + d);
+					minY = (std::min)(minY, trk.cy - halfStrk - r - d);
+					maxY = (std::max)(maxY, trk.cy + halfStrk + r + d);
 				}
 				if (!trk.maskBox.Empty())
 				{
@@ -1501,8 +1579,11 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					gi.isConfirmedPeak = input_.role.isConfirmedPeak;
 					gi.explicitFocusChangeCells = input_.FocusChangeCells();
 					gi.p11FocusConfidence = input_.InFocusConfCells();
+					const int foCw = (w + cfg.cellPx - 1) / cfg.cellPx;
+					const int foCh = (h + cfg.cellPx - 1) / cfg.cellPx;
 					gi.faceMask = input_.FaceMaskCells();
-					gi.fastObjectMask = input_.FastObjectMaskCells();
+					gi.fastObjectMaskTex = gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, foCw, foCh);
+					gi.fastObjectMask = (gi.fastObjectMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
 					gi.isResync = discontinuity;
 					Gpu::GpuFrameOutput go{};
 					(void)gpu_->lumaEngine.ProcessFrameGpu(gpu, dispatch, gi, go, &gpu_->arena, &standIns_);
@@ -1817,6 +1898,10 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			lci.active = activeAr;
 			lci.motionVecTex = gpu_->motionVecAtlasTex;
 			lci.motionMetaTex = gpu_->motionMetaAtlasTex;
+			const int lcCw = (w + cfg.cellPx - 1) / cfg.cellPx;
+			const int lcCh = (h + cfg.cellPx - 1) / cfg.cellPx;
+			lci.fastObjectMaskTex = gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, lcCw, lcCh);
+			lci.fastObjectMask = (lci.fastObjectMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
 			lci.stepTotalVar = a2.stats.valid ? a2.stats.totalVar : 0.0;
 			lci.pixelBoundKappa = cfg.pixelBoundKappa;
 			lci.cellPx = cfg.cellPx;
@@ -1984,8 +2069,11 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		gi.motionMetaFbSlotMask = 0x7u;
 		gi.explicitFocusChangeCells = input_.FocusChangeCells(); // Owner 12-05: explicitDefocusedCells stays nullptr!
 		gi.p11FocusConfidence = input_.InFocusConfCells();
+		const pl_tex sharedFoMaskTex = gpu_->ResolveSharedFastObjectMaskTex(
+			gpu, lastFoMaskD3dTex_, (w + cfg.cellPx - 1) / cfg.cellPx, (h + cfg.cellPx - 1) / cfg.cellPx);
 		gi.faceMask = input_.FaceMaskCells();
-		gi.fastObjectMask = input_.FastObjectMaskCells();
+		gi.fastObjectMaskTex = sharedFoMaskTex;
+		gi.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
 		gi.hasStepPrior = input_.hasStepPrior;
 		gi.estimatedStepDelta = input_.estimatedStepDelta;
 		gi.transformIdentified8x8 = (input_.codingGrid.valid &&
@@ -2047,6 +2135,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			pl_tex curUvCodeTex = nullptr;
 			pl_tex codedDeltaTex = nullptr;
 			pl_tex outDelivUvTex = nullptr;
+		pl_tex wrappedFoMaskTex = nullptr;
+		ID3D11Texture2D* wrappedFoMaskSrc = nullptr;
 			if (Gpu::Detail::EnsureTex(gpu, gpu_->curUvCodeTex, cw, ch, fmtRG32, true, true, false, false) &&
 				Gpu::Detail::EnsureTex(gpu, gpu_->codedDeltaTex, cw, ch, fmtRG32, true, true, false, false) &&
 				Gpu::Detail::EnsureTex(gpu, gpu_->outDelivUvTex, cw, ch, fmtRGBA32, true, true, false, false))
@@ -2138,7 +2228,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					ci.explicitFocusChangeCells = input_.FocusChangeCells();
 					ci.p11FocusConfidence = input_.InFocusConfCells();
 					ci.faceMask = input_.FaceMaskCells();
-					ci.fastObjectMask = input_.FastObjectMaskCells();
+					ci.fastObjectMaskTex = sharedFoMaskTex;
+					ci.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
 					ci.hasStepPrior = gi.hasStepPrior;
 					ci.estimatedStepDelta = gi.estimatedStepDelta;
 					ci.transformIdentified8x8 = gi.transformIdentified8x8;

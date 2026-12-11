@@ -20,6 +20,7 @@
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
+struct ID3D11Texture2D;
 struct ID3D11ShaderResourceView;
 
 namespace FastObjects
@@ -282,12 +283,26 @@ namespace FastObjects
 		ResidualWorkspace& ws,
 		ResidualOutput& out);
 
+	// Input descriptor for the shared 16x16-cell (240x135 @ 4K = 32.4 KiB) R8_UNORM GPU bidirectional
+	// swept-corridor protection mask (CSBuildFastObjectSweptMask, 1/14 CBVs).
+	struct GpuSweptMaskInput
+	{
+		const FastObjectTrackSet* tracks = nullptr;
+		int activeWidth = 0;
+		int activeHeight = 0;
+		int cellPx = 16;
+		float cropOriginX = 0.0f;
+		float cropOriginY = 0.0f;
+		float baseDilationPx = 2.0f;
+	};
+
 	// Native Direct3D 11 CS 5.0 Stage A residual & 4x4 cell compaction engine.
 	// Owns its compiled shaders, transient UAVs, and 3-slot async staging readback ring on one ID3D11Device.
 	// Not thread-safe; call from the device context's owning thread.
 	class FastObjectGpu
 	{
 	public:
+		using GpuSweptMaskInput = FastObjects::GpuSweptMaskInput;
 		static constexpr int kStagingRingSlots = 3;
 
 		FastObjectGpu();
@@ -301,6 +316,7 @@ namespace FastObjects
 		// Explicitly releases all COM resources (textures, UAVs, staging buffers, queries, shaders).
 		// Guaranteed 0 VRAM leaks across create / resize / destroy cycles.
 		void Release();
+		void AbandonDevice();
 
 		// Explicit VRAM accounting helper (bytes) for VpSkeleton::VramUsers.
 		// Returns 0 when enabled == false or dimensions <= 0.
@@ -357,6 +373,25 @@ namespace FastObjects
 		ID3D11ShaderResourceView* ZMapSrv() const;
 		ID3D11ShaderResourceView* CellGridSrv() const;
 
+		// Builds one shared cellsW x cellsH (240x135 @ 4K) R8_UNORM GPU bidirectional swept-corridor protection
+		// mask (1.0 = protected, 0.0 = unprotected) matching IsProtectedForTemporalDetail 1:1. When 0 protectable
+		// tracks exist, returns true with outMaskSrv = nullptr and 0 compute dispatches.
+		bool BuildSweptCorridorMask(
+			ID3D11DeviceContext* context,
+			const GpuSweptMaskInput& in,
+			ID3D11ShaderResourceView*& outMaskSrv,
+			ID3D11Texture2D** outMaskTex = nullptr,
+			uint32_t* outActiveTrackCount = nullptr);
+		ID3D11ShaderResourceView* SweptCorridorMaskSrv() const;
+		ID3D11Texture2D* SweptCorridorMaskTexture() const;
+		size_t SweptCorridorMaskVramBytes() const;
+
+		// Sanctioned 1x1 D3D11 probe texture helper (owned by allow-listed FastObjectGpu.cpp) and SRV view builder
+		// for zero-copy binding of shared Skeleton pl_tex resources without private ring duplication.
+		static bool CreateProbeTexture1x1(ID3D11Device* device, ID3D11Texture2D*& outTex);
+		static bool CreateZeroCopySrvForResource(ID3D11Device* device, ID3D11Texture2D* tex2d,
+			int numComponents, ID3D11ShaderResourceView*& outSrv);
+
 	private:
 		FastObjectGpu(const FastObjectGpu&) = delete;
 		FastObjectGpu& operator=(const FastObjectGpu&) = delete;
@@ -385,6 +420,7 @@ namespace FastObjects
 
 		bool Init(ID3D11Device* device, std::string* why = nullptr);
 		void Release();
+		void AbandonDevice();
 
 		bool Upload(
 			ID3D11DeviceContext* context,
@@ -406,6 +442,15 @@ namespace FastObjects
 			const uint16_t* curU16,
 			uint64_t nextSeq,
 			const uint16_t* nextU16,
+			GpuResidualInput& outGpuIn,
+			std::string* why = nullptr);
+
+		// Uploads only auxiliary P10g grain-variance and P8 guard-grid maps (releasing any private luma ring)
+		// when zero-copy D3D11 luma SRVs are bound directly from shared Skeleton products.
+		bool UploadAuxMapsOnly(
+			ID3D11DeviceContext* context,
+			const Config& cfg,
+			const ResidualInput& cpuIn,
 			GpuResidualInput& outGpuIn,
 			std::string* why = nullptr);
 

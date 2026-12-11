@@ -76,6 +76,84 @@ vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
 bool rw_in(vec2 s, vec4 r) { return r.x < r.z && s.x >= r.x && s.y >= r.y && s.x < r.z && s.y < r.w; }
 bool rw_held(vec2 s) { return rw_in(s, hold0) || rw_in(s, hold1) || rw_in(s, hold2) || rw_in(s, hold3); }
 )GLSL";
+		// Wave-2 Step 5B: phase-advected fast-object shutter capsules (Geometry::fastObjects).
+		// Translates flying ball capsules smoothly from p0 to pShift (eliminating frozen hold judder)
+		// and fills frame-A's vacated capsule footprint from adjacent unoccluded background (zero ghost ball).
+		const char* const FAST_OBJECTS_RW_GLSL = R"GLSL(
+#define RW_FAST_OBJECTS 1
+float rw_fo_dist2_seg(vec2 p, vec2 a, vec2 b)
+{
+    vec2 ab = b - a;
+    float l2 = dot(ab, ab);
+    float u = (l2 > 1e-12) ? clamp(dot(p - a, ab) / l2, 0.0, 1.0) : 0.0;
+    vec2 d = p - (a + u * ab);
+    return dot(d, d);
+}
+float rw_fo_dist2_pill(vec2 p, vec2 c, vec2 hAxis)
+{
+    return (dot(hAxis, hAxis) > 1e-12)
+        ? rw_fo_dist2_seg(p, c - hAxis, c + hAxis)
+        : dot(p - c, p - c);
+}
+vec2 rw_fo_rotate(vec2 dp, vec2 hFrom, vec2 hTo)
+{
+    float lFrom = length(hFrom);
+    float lTo = length(hTo);
+    if (lFrom <= 1e-4 || lTo <= 1e-4)
+        return dp;
+    vec2 eFrom = hFrom / lFrom;
+    vec2 eTo = hTo / lTo;
+    if (dot(eFrom, eTo) < 0.0)
+        eTo = -eTo;
+    vec2 nFrom = vec2(-eFrom.y, eFrom.x);
+    vec2 nTo = vec2(-eTo.y, eTo.x);
+    return eTo * (dot(dp, eFrom) * (lTo / lFrom)) + nTo * dot(dp, nFrom);
+}
+int rw_fo_eval(vec2 sp, vec2 bgD, out vec2 outD)
+{
+    outD = bgD;
+    vec4 pos[8]  = vec4[8](rw_fo_pos0, rw_fo_pos1, rw_fo_pos2, rw_fo_pos3, rw_fo_pos4, rw_fo_pos5, rw_fo_pos6, rw_fo_pos7);
+    vec4 axis[8] = vec4[8](rw_fo_axis0, rw_fo_axis1, rw_fo_axis2, rw_fo_axis3, rw_fo_axis4, rw_fo_axis5, rw_fo_axis6, rw_fo_axis7);
+    float rad[8] = float[8](rw_fo_rad0.x, rw_fo_rad0.y, rw_fo_rad0.z, rw_fo_rad0.w, rw_fo_rad1.x, rw_fo_rad1.y, rw_fo_rad1.z, rw_fo_rad1.w);
+    int n = int(rw_fo_count + 0.5);
+    for (int i = 0; i < 8; i++) {
+        if (i >= n) break;
+        float r = rad[i];
+        if (!(r > 0.0)) continue;
+        vec2 p0 = pos[i].xy;
+        vec2 pS = pos[i].zw;
+        vec2 h0 = axis[i].xy;
+        vec2 hS = axis[i].zw;
+        if (rw_fo_dist2_pill(sp, pS, hS) <= r * r) {
+            vec2 dp0 = rw_fo_rotate(sp - pS, hS, h0);
+            // Sample cached frame A at (p0 + dp0), i.e., sp - d = p0 + dp0 => d = sp - (p0 + dp0).
+            outD = sp - (p0 + dp0);
+            return 1;
+        }
+    }
+    vec2 srcSample = sp - bgD;
+    for (int i = 0; i < 8; i++) {
+        if (i >= n) break;
+        float r = rad[i];
+        if (!(r > 0.0)) continue;
+        vec2 p0 = pos[i].xy;
+        vec2 pS = pos[i].zw;
+        vec2 h0 = axis[i].xy;
+        if (rw_fo_dist2_pill(srcSample, p0, h0) <= r * r) {
+            vec2 moveDir = pS - p0;
+            float moveLen = length(moveDir);
+            vec2 nrm = (moveLen > 1e-3) ? (-moveDir / moveLen) : vec2(0.0, -1.0);
+            float stepOut = r + length(h0) + 2.0;
+            vec2 cand1 = p0 + nrm * stepOut;
+            vec2 cand2 = p0 - nrm * stepOut;
+            vec2 pick = (dot(srcSample - cand1, srcSample - cand1) <= dot(srcSample - cand2, srcSample - cand2)) ? cand1 : cand2;
+            outD = sp - pick;
+            return 2;
+        }
+    }
+    return 0;
+}
+)GLSL";
 		// W4-6.8 (T2#5): exact per-pixel 3x3 projective camera flow on P8==Camera
 		// and exact camera subtraction for object_scale under zoom/rotation.
 		const char* const CAMERA_HOMOGRAPHY_GLSL = R"GLSL(
@@ -178,6 +256,19 @@ if (q.x < size.x && q.y < size.y) {
 #endif
 #endif
         vec2 d = sc * va;
+#ifdef RW_FAST_OBJECTS
+        vec2 foD = d;
+        int foMode = rw_fo_eval(sp, d, foD);
+        if (foMode != 0) {
+            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+            moved = rw_moved(p, sp, slope, foD);
+            o = all(equal(moved, vec2(0.0))) ? texelFetch(cached, q, 0) : rw_cubic(p - moved);
+            if (foMode == 2) moved = vec2(0.0);
+            imageStore(dst, q, o);
+            STORE_DISP();
+            return;
+        }
+#endif
 #ifdef HOLDS
         if (rw_held(sp) || rw_held(sp - d))
             o = texelFetch(cached, q, 0);
@@ -287,6 +378,21 @@ if (q.x < size.x && q.y < size.y) {
         if (field_vector(sp, v)) {
             has_vec = true;
             d = shift * strength_scale() * block_strength(sp) * v;
+        }
+#endif
+#ifdef RW_FAST_OBJECTS
+        {
+            vec2 foD = has_vec ? d : vec2(0.0);
+            int foMode = rw_fo_eval(sp, foD, foD);
+            if (foMode != 0) {
+                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                moved = rw_moved(p, sp, slope, foD);
+                o = all(equal(moved, vec2(0.0))) ? texelFetch(cached, q, 0) : rw_cubic(p - moved);
+                if (foMode == 2) moved = vec2(0.0);
+                imageStore(dst, q, o);
+                STORE_DISP();
+                return;
+            }
         }
 #endif
         if (has_vec) {
@@ -817,7 +923,7 @@ if (b.x < size.x && b.y < size.y) {
 			{ pl_var_float("taper_tol"), &taperTol, true },
 			{ pl_var_float("taper_sad"), &taperSad, true } };
 		// The variables in use, in order (feather, then taper).
-		pl_shader_var used[30];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 5
+		pl_shader_var used[64];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 5 + fastObjects 19
 		int n = 0;
 		for (int i = 0; i < 11; ++i) used[n++] = variables[i];
 		if (ms.holdFeatherPx > 0.0f) used[n++] = variables[11];
@@ -898,6 +1004,29 @@ if (b.x < size.x && b.y < size.y) {
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
 		}
+		const int foCount = (g.numFastObjects > 0)
+			? (std::min)(g.numFastObjects, Geometry::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound
+		const float foCountF = static_cast<float>(foCount);
+		float foPos[8][4] = {};
+		float foAxis[8][4] = {};
+		float foRad[2][4] = {};
+		if (foCount > 0)
+		{
+			for (int i = 0; i < foCount; ++i)
+			{
+				const Geometry::FastObjectWarpCapsule& c = g.fastObjects[static_cast<size_t>(i)];
+				foPos[i][0] = c.p0X; foPos[i][1] = c.p0Y; foPos[i][2] = c.pShiftX; foPos[i][3] = c.pShiftY;
+				foAxis[i][0] = c.h0X; foAxis[i][1] = c.h0Y; foAxis[i][2] = c.hShiftX; foAxis[i][3] = c.hShiftY;
+				foRad[i / 4][i % 4] = (std::max)(0.0f, c.radiusPx);
+			}
+			static const char* const kRwFoPosNames[8] = { "rw_fo_pos0", "rw_fo_pos1", "rw_fo_pos2", "rw_fo_pos3", "rw_fo_pos4", "rw_fo_pos5", "rw_fo_pos6", "rw_fo_pos7" };
+			static const char* const kRwFoAxisNames[8] = { "rw_fo_axis0", "rw_fo_axis1", "rw_fo_axis2", "rw_fo_axis3", "rw_fo_axis4", "rw_fo_axis5", "rw_fo_axis6", "rw_fo_axis7" };
+			used[n++] = { pl_var_float("rw_fo_count"), &foCountF, true };
+			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoPosNames[i]), foPos[i], true };
+			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoAxisNames[i]), foAxis[i], true };
+			used[n++] = { pl_var_vec4("rw_fo_rad0"), foRad[0], true };
+			used[n++] = { pl_var_vec4("rw_fo_rad1"), foRad[1], true };
+		}
 		const uint32_t headerKey =
 			(pixel ? 1u : 0u) |
 			(writeDisp ? 2u : 0u) |
@@ -913,7 +1042,8 @@ if (b.x < size.x && b.y < size.y) {
 			(g.numHolds > 0 ? 2048u : 0u) |
 			(useHomography ? 4096u : 0u) |
 			(hasLabels ? 8192u : 0u) |
-			(labelsRgba ? 16384u : 0u);
+			(labelsRgba ? 16384u : 0u) |
+			(foCount > 0 ? 32768u : 0u);
 		static Vpv::ShaderHeaderCache warpHeaderCache;
 		const char* header = warpHeaderCache.Get(headerKey, [&]() {
 			return std::string(pixel ? "#define PIXEL_TRUST\n" : "") + (writeDisp ? "#define WRITE_DISP 1\n" : "") +
@@ -928,6 +1058,7 @@ if (b.x < size.x && b.y < size.y) {
 				Dejudder::WarpHeader(ms, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
 				(pixel ? Dejudder::FieldAllGlsl() : "") +
 				(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
+				(foCount > 0 ? FAST_OBJECTS_RW_GLSL : "") +
 				WARP_FUNCTIONS_SOURCE_ONLY +
 				VpComposed::CubicGlslClamped();
 		});

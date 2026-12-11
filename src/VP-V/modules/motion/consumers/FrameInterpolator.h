@@ -46,13 +46,17 @@ namespace Interpolator
 		static constexpr int kMaxFastObjects = 4;
 		struct FastObjectRegion
 		{
-			float posX = 0.0f, posY = 0.0f;       // Exact p(t) center in source-luma px
-			float radiusPx = 0.0f;                // Object footprint radius in source-luma px
-			float toPrevX = 0.0f, toPrevY = 0.0f; // p(0) - p(t) in source-luma px
-			float toNextX = 0.0f, toNextY = 0.0f; // p(1) - p(t) in source-luma px
-			float p0X = 0.0f, p0Y = 0.0f;         // p(0) center in source-luma px
-			float p1X = 0.0f, p1Y = 0.0f;         // p(1) center in source-luma px
-			float capRadiusPx = 0.0f;             // Swept disocclusion capsule radius in source-luma px
+			float posX = 0.0f, posY = 0.0f;               // Exact p(t) center in source-luma px
+			float radiusPx = 0.0f;                        // Object minor radius in source-luma px
+			float toPrevX = 0.0f, toPrevY = 0.0f;         // p(0) - p(t) in source-luma px
+			float toNextX = 0.0f, toNextY = 0.0f;         // p(1) - p(t) in source-luma px
+			float p0X = 0.0f, p0Y = 0.0f;                 // p(0) center in source-luma px
+			float p1X = 0.0f, p1Y = 0.0f;                 // p(1) center in source-luma px
+			float capRadiusPx = 0.0f;                     // Swept disocclusion capsule radius in source-luma px
+			float halfAxisAlphaX = 0.0f, halfAxisAlphaY = 0.0f; // Phase-t oriented shutter half-chord (0 = disc)
+			float halfAxisEndX = 0.0f, halfAxisEndY = 0.0f;     // Endpoint frame-A/B shutter half-chord (0 = disc)
+			float impulseX = 0.0f, impulseY = 0.0f;       // Two-leg bounce vertex in source-luma px
+			bool hasImpulse = false;
 		};
 		FastObjectRegion fastObjects[kMaxFastObjects];
 		int fastObjectCount = 0;

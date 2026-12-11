@@ -18,8 +18,12 @@
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectSharedCamera.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/P10gCpu.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
+#include <libplacebo/d3d11.h>
 
 #include <algorithm>
 #include <cmath>
@@ -444,6 +448,180 @@ namespace FastObjects
 		}
 	}
 
+	// Zero-copy D3D11 SRV extractor over shared Skeleton GPU products (kP1HalfLuma, kP13SourceRing, kP10cGrainSplitChroma).
+	// Discovers the exact ID3D11Resource* field offset inside libplacebo's pl_tex_d3d11 once per (device, pl_gpu) using pure
+	// pointer equality against a sanctioned 1x1 probe texture (zero unknown pointer dereferences, zero private frame textures).
+	struct FastObjectHostConnection::ZeroCopySrvBridge
+	{
+		struct SrvCacheEntry
+		{
+			ID3D11Texture2D* tex = nullptr;
+			int components = 0;
+			ID3D11ShaderResourceView* srv = nullptr;
+		};
+
+		ID3D11Device* boundDevice = nullptr;
+		pl_gpu boundGpu = nullptr;
+		size_t plTexResOffset = 0u;
+		bool offsetProbed = false;
+		bool offsetValid = false;
+		bool p1GpuDefaultUnsupported = false;
+		static constexpr size_t kSrvCacheCap = 12u;
+		SrvCacheEntry srvCache[kSrvCacheCap];
+		size_t nextCacheSlot = 0u;
+
+		~ZeroCopySrvBridge()
+		{
+			Clear();
+		}
+
+		void Clear()
+		{
+			for (size_t i = 0; i < kSrvCacheCap; ++i)
+			{
+				if (srvCache[i].srv != nullptr)
+				{
+					srvCache[i].srv->Release();
+					srvCache[i].srv = nullptr;
+				}
+				srvCache[i].tex = nullptr;
+				srvCache[i].components = 0;
+			}
+			nextCacheSlot = 0u;
+			boundDevice = nullptr;
+			boundGpu = nullptr;
+			plTexResOffset = 0u;
+			offsetProbed = false;
+			offsetValid = false;
+			p1GpuDefaultUnsupported = false;
+		}
+
+		bool EnsureProbed(ID3D11Device* dev, pl_gpu gpu)
+		{
+			if (!dev || !gpu)
+				return false;
+			if (boundDevice != dev || boundGpu != gpu)
+			{
+				Clear();
+				boundDevice = dev;
+				boundGpu = gpu;
+			}
+			if (offsetProbed)
+				return offsetValid;
+			offsetProbed = true;
+
+			ID3D11Texture2D* probeTex = nullptr;
+			if (!FastObjectGpu::CreateProbeTexture1x1(dev, probeTex) || !probeTex)
+				return false;
+			ID3D11Resource* probeRes = nullptr;
+			(void)probeTex->QueryInterface(__uuidof(ID3D11Resource), reinterpret_cast<void**>(&probeRes));
+
+			pl_d3d11_wrap_params wp{};
+			wp.tex = probeRes ? probeRes : static_cast<ID3D11Resource*>(probeTex);
+			pl_tex wrapped = pl_d3d11_wrap(gpu, &wp);
+			if (wrapped != nullptr)
+			{
+				const size_t align = sizeof(void*);
+				const size_t start = (sizeof(pl_tex_t) + align - 1u) & ~(align - 1u);
+				const size_t stop = start + 16u * align;
+				const char* base = reinterpret_cast<const char*>(wrapped);
+				for (size_t off = start; off <= stop; off += align)
+				{
+					const void* cand = nullptr;
+					std::memcpy(&cand, base + off, sizeof(void*));
+					if (cand != nullptr && (cand == static_cast<const void*>(probeRes) || cand == static_cast<const void*>(probeTex)))
+					{
+						plTexResOffset = off;
+						offsetValid = true;
+						break;
+					}
+				}
+				pl_tex_destroy(gpu, &wrapped);
+			}
+			if (probeRes)
+				probeRes->Release();
+			probeTex->Release();
+			return offsetValid;
+		}
+
+		ID3D11ShaderResourceView* SrvFromRawView(ID3D11Device* dev, void* rawView, int expectedComponents)
+		{
+			if (!dev || !rawView)
+				return nullptr;
+			ID3D11ShaderResourceView* srv = static_cast<ID3D11ShaderResourceView*>(rawView);
+			ID3D11Device* vDev = nullptr;
+			srv->GetDevice(&vDev);
+			if (vDev) vDev->Release();
+			if (vDev != dev)
+				return nullptr;
+			D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+			srv->GetDesc(&sd);
+			if (sd.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D)
+				return nullptr;
+			if (expectedComponents == 1 && (sd.Format == DXGI_FORMAT_R16G16_UNORM || sd.Format == DXGI_FORMAT_R32G32_FLOAT))
+				return nullptr;
+			return srv;
+		}
+
+		ID3D11ShaderResourceView* SrvForPlTex(ID3D11Device* dev, pl_gpu gpu, pl_tex tex, int wantComponents, float* outNeutral = nullptr)
+		{
+			if (!dev || !gpu || !tex || !tex->params.sampleable || !tex->params.format ||
+				tex->params.w <= 0 || tex->params.h <= 0 || tex->params.format->num_components != wantComponents)
+				return nullptr;
+			if (!EnsureProbed(dev, gpu))
+				return nullptr;
+			ID3D11Resource* rawRes = nullptr;
+			std::memcpy(&rawRes, reinterpret_cast<const char*>(tex) + plTexResOffset, sizeof(void*));
+			if (!rawRes)
+				return nullptr;
+			D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+			rawRes->GetType(&dim);
+			if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+				return nullptr;
+			ID3D11Texture2D* tex2d = nullptr;
+			if (FAILED(rawRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d))) || !tex2d)
+				return nullptr;
+
+			if (outNeutral != nullptr)
+			{
+				D3D11_TEXTURE2D_DESC td{};
+				tex2d->GetDesc(&td);
+				if (td.Format == DXGI_FORMAT_NV12 || tex->params.format->component_depth[0] == 8)
+					*outNeutral = 128.0f / 255.0f;
+				else if (tex->params.format->type == PL_FMT_UNORM)
+					*outNeutral = 32768.0f / 65535.0f;
+				else
+					*outNeutral = 0.0f;
+			}
+
+			for (size_t i = 0; i < kSrvCacheCap; ++i)
+			{
+				if (srvCache[i].tex == tex2d && srvCache[i].components == wantComponents && srvCache[i].srv != nullptr)
+				{
+					tex2d->Release();
+					return srvCache[i].srv;
+				}
+			}
+
+			ID3D11ShaderResourceView* created = nullptr;
+			if (!FastObjectGpu::CreateZeroCopySrvForResource(dev, tex2d, wantComponents, created) || !created)
+			{
+				tex2d->Release();
+				return nullptr;
+			}
+			tex2d->Release();
+
+			SrvCacheEntry& slot = srvCache[nextCacheSlot % kSrvCacheCap];
+			nextCacheSlot = (nextCacheSlot + 1u) % kSrvCacheCap;
+			if (slot.srv != nullptr)
+				slot.srv->Release();
+			slot.tex = tex2d;
+			slot.components = wantComponents;
+			slot.srv = created;
+			return created;
+		}
+	};
+
 	FastObjectHostConnection::FastObjectHostConnection() = default;
 
 	FastObjectHostConnection::~FastObjectHostConnection()
@@ -465,8 +643,20 @@ namespace FastObjects
 			p10gReader_->AbandonDevice();
 			p10gReader_.reset();
 		}
-		gpu_.Release();
-		uploader_.Release();
+		if (zeroCopyBridge_)
+		{
+			zeroCopyBridge_->Clear();
+			zeroCopyBridge_.reset();
+		}
+		for (CachedFrame& c : frameCache_)
+		{
+			c.p1GpuPin = VpSkeleton::AcquireResult{};
+			c.p1LumaSrv = nullptr;
+		}
+		hasSweptMaskForFrame_ = false;
+		lastSweptMaskFrameIndex_ = 0u;
+		gpu_.AbandonDevice();
+		uploader_.AbandonDevice();
 		device_ = nullptr;
 		UpdateVramDeclaration();
 	}
@@ -512,6 +702,90 @@ namespace FastObjects
 		if (worker && worker->TryGetResolvedTrackSet(frameIndex, out) && out.hasFrame && out.frameIndex == frameIndex)
 			return true;
 		return false;
+	}
+
+	bool FastObjectHostConnection::BuildTdSweptMaskForFrame(
+		ID3D11DeviceContext* context,
+		uint64_t frameIndex,
+		int activeWidth,
+		int activeHeight,
+		float cropOriginX,
+		float cropOriginY,
+		ID3D11ShaderResourceView*& outSrv,
+		ID3D11Texture2D** outTex)
+	{
+		outSrv = nullptr;
+		if (outTex) *outTex = nullptr;
+		if (!active_.load(std::memory_order_acquire) || frameIndex == 0u || context == nullptr ||
+			device_ == nullptr || !gpu_.Available() || activeWidth <= 0 || activeHeight <= 0)
+		{
+			return false;
+		}
+		if (hasSweptMaskForFrame_ &&
+			lastSweptMaskFrameIndex_ == frameIndex &&
+			lastSweptMaskW_ == activeWidth &&
+			lastSweptMaskH_ == activeHeight &&
+			std::fabs(lastSweptMaskCropX_ - cropOriginX) < 1e-3f &&
+			std::fabs(lastSweptMaskCropY_ - cropOriginY) < 1e-3f)
+		{
+			outSrv = gpu_.SweptCorridorMaskSrv();
+			if (outTex) *outTex = gpu_.SweptCorridorMaskTexture();
+			return true;
+		}
+
+		FastObjectTrackSet ts;
+		if (!TrackSetForFrame(frameIndex, ts) || !ts.hasFrame || ts.count == 0u)
+		{
+			hasSweptMaskForFrame_ = false;
+			return true;
+		}
+
+		GpuSweptMaskInput smIn;
+		smIn.tracks = &ts;
+		smIn.activeWidth = activeWidth;
+		smIn.activeHeight = activeHeight;
+		smIn.cellPx = 16;
+		smIn.cropOriginX = cropOriginX;
+		smIn.cropOriginY = cropOriginY;
+		smIn.baseDilationPx = 2.0f;
+
+		const size_t beforeBytes = gpu_.AllocatedVramBytes();
+		uint32_t activeProtected = 0u;
+		const bool ok = gpu_.BuildSweptCorridorMask(context, smIn, outSrv, outTex, &activeProtected);
+		if (gpu_.AllocatedVramBytes() != beforeBytes)
+			UpdateVramDeclaration();
+		if (!ok)
+		{
+			hasSweptMaskForFrame_ = false;
+			return false;
+		}
+		hasSweptMaskForFrame_ = (activeProtected > 0u && outSrv != nullptr);
+		lastSweptMaskFrameIndex_ = frameIndex;
+		lastSweptMaskW_ = activeWidth;
+		lastSweptMaskH_ = activeHeight;
+		lastSweptMaskCropX_ = cropOriginX;
+		lastSweptMaskCropY_ = cropOriginY;
+		return true;
+	}
+
+	ID3D11ShaderResourceView* FastObjectHostConnection::TdSweptMaskSrvForFrame(uint64_t frameIndex) const
+	{
+		if (!active_.load(std::memory_order_acquire) || !hasSweptMaskForFrame_ || frameIndex == 0u ||
+			lastSweptMaskFrameIndex_ != frameIndex)
+		{
+			return nullptr;
+		}
+		return gpu_.SweptCorridorMaskSrv();
+	}
+
+	ID3D11Texture2D* FastObjectHostConnection::TdSweptMaskTextureForFrame(uint64_t frameIndex) const
+	{
+		if (!active_.load(std::memory_order_acquire) || !hasSweptMaskForFrame_ || frameIndex == 0u ||
+			lastSweptMaskFrameIndex_ != frameIndex)
+		{
+			return nullptr;
+		}
+		return gpu_.SweptCorridorMaskTexture();
 	}
 
 	std::string FastObjectHostConnection::StatusShown() const
@@ -606,6 +880,8 @@ namespace FastObjects
 		chromaHostLumaOnlyForced_ = 0;
 		++submissionEpoch_;
 		gpuFailureReason_.clear();
+		hasSweptMaskForFrame_ = false;
+		lastSweptMaskFrameIndex_ = 0u;
 		localTrackSet_ = FastObjectTrackSet{};
 	}
 
@@ -635,6 +911,8 @@ namespace FastObjects
 		inFlightNext_ = 0;
 		if (p10gReader_)
 			p10gReader_->ClearCache();
+		hasSweptMaskForFrame_ = false;
+		lastSweptMaskFrameIndex_ = 0u;
 		newestSubmittedFrame_ = 0;
 		lastSubmittedSeq_ = 0;
 		hasLastSubmittedSeq_ = false;
@@ -691,6 +969,11 @@ namespace FastObjects
 		{
 			p10gReader_->Release();
 			p10gReader_.reset();
+		}
+		if (zeroCopyBridge_)
+		{
+			zeroCopyBridge_->Clear();
+			zeroCopyBridge_.reset();
 		}
 		gpu_.Release();
 		uploader_.Release();
@@ -774,6 +1057,11 @@ namespace FastObjects
 				p10gReader_->AbandonDevice();
 				p10gReader_.reset();
 			}
+			if (zeroCopyBridge_)
+			{
+				zeroCopyBridge_->Clear();
+				zeroCopyBridge_.reset();
+			}
 			gpu_.Release();
 			uploader_.Release();
 			ResetPipelineState(/*resetSession=*/true, nullptr);
@@ -817,30 +1105,73 @@ namespace FastObjects
 	}
 
 	FastObjectHostConnection::CachedFrame* FastObjectHostConnection::StoreP1Frame(
-		VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH)
+		VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH, void* plGpu)
 	{
 		if (memo == nullptr || seq == 0u)
 			return nullptr;
+		pl_gpu gpuHandle = static_cast<pl_gpu>(plGpu);
+		auto tryResolveZeroCopyP1 = [&](CachedFrame& slot)
+		{
+			if (slot.p1LumaSrv != nullptr || device_ == nullptr)
+				return;
+			if (!zeroCopyBridge_)
+				zeroCopyBridge_ = std::make_unique<ZeroCopySrvBridge>();
+			if (zeroCopyBridge_->p1GpuDefaultUnsupported)
+				return;
+			const VpSkeleton::AcquireResult rg = memo->Acquire(
+				VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Gpu);
+			if (!rg.Ok() || !rg.gpu.Valid())
+			{
+				const std::string why = memo->LastCause(VpSkeleton::kP1HalfLuma);
+				if (why.find("matcher pyramid") != std::string::npos)
+					zeroCopyBridge_->p1GpuDefaultUnsupported = true;
+				return;
+			}
+			ID3D11ShaderResourceView* srv = zeroCopyBridge_->SrvFromRawView(device_, rg.gpu.view, 1);
+			if (!srv && gpuHandle != nullptr && rg.gpu.resource != nullptr)
+				srv = zeroCopyBridge_->SrvForPlTex(device_, gpuHandle, static_cast<pl_tex>(rg.gpu.resource), 1);
+			if (srv != nullptr)
+			{
+				if (slot.p1W <= 0 && rg.gpu.width > 0u) slot.p1W = static_cast<int>(rg.gpu.width);
+				if (slot.p1H <= 0 && rg.gpu.height > 0u) slot.p1H = static_cast<int>(rg.gpu.height);
+				if (slot.srcW <= 0 && slot.p1W > 0) slot.srcW = slot.p1W * 2;
+				if (slot.srcH <= 0 && slot.p1H > 0) slot.srcH = slot.p1H * 2;
+				slot.p1GpuPin = rg;
+				slot.p1LumaSrv = srv;
+			}
+		};
+
 		if (CachedFrame* existing = FindCachedFrame(seq))
+		{
+			if (existing->p1LumaSrv == nullptr && device_ != nullptr)
+				tryResolveZeroCopyP1(*existing);
 			return existing;
+		}
+
+		CachedFrame probeSlot{};
+		probeSlot.seq = seq;
+		probeSlot.srcW = srcW;
+		probeSlot.srcH = srcH;
+		tryResolveZeroCopyP1(probeSlot);
 
 		const VpSkeleton::AcquireResult r = memo->Acquire(
 			VpSkeleton::kP1HalfLuma, seq, VpSkeleton::AcquireForm::Cpu);
-		if (!r.Ok() || r.cpu == nullptr || r.cpuBytes == 0u)
+		const bool haveCpu = (r.Ok() && r.cpu != nullptr && r.cpuBytes > 0u);
+		if (!haveCpu && probeSlot.p1LumaSrv == nullptr)
 			return nullptr;
 
-		int effSrcW = srcW;
-		int effSrcH = srcH;
-		int pw = 0;
-		int ph = 0;
-		if (r.gpu.width > 0u && r.gpu.height > 0u)
+		int effSrcW = srcW > 0 ? srcW : probeSlot.srcW;
+		int effSrcH = srcH > 0 ? srcH : probeSlot.srcH;
+		int pw = probeSlot.p1W;
+		int ph = probeSlot.p1H;
+		if (haveCpu && r.gpu.width > 0u && r.gpu.height > 0u)
 		{
 			pw = static_cast<int>(r.gpu.width);
 			ph = static_cast<int>(r.gpu.height);
 			if (effSrcW <= 0) effSrcW = pw * 2;
 			if (effSrcH <= 0) effSrcH = ph * 2;
 		}
-		else if (effSrcW > 0 && effSrcH > 0)
+		else if ((pw <= 0 || ph <= 0) && effSrcW > 0 && effSrcH > 0)
 		{
 			pw = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcW)));
 			ph = static_cast<int>(VpUnit::HalfLuma::HalfDim(static_cast<uint32_t>(effSrcH)));
@@ -849,7 +1180,7 @@ namespace FastObjects
 			return nullptr;
 
 		const size_t nPix = static_cast<size_t>(pw) * static_cast<size_t>(ph);
-		if (r.cpuBytes < nPix * sizeof(uint16_t))
+		if (haveCpu && r.cpuBytes < nPix * sizeof(uint16_t) && probeSlot.p1LumaSrv == nullptr)
 			return nullptr;
 
 		if (frameCache_.size() < kFrameCacheSlots)
@@ -857,15 +1188,19 @@ namespace FastObjects
 		CachedFrame& slot = frameCache_[frameCacheNext_ % kFrameCacheSlots];
 		frameCacheNext_ = (frameCacheNext_ + 1u) % kFrameCacheSlots;
 
+		slot = CachedFrame{};
 		slot.seq = seq;
 		slot.p1W = pw;
 		slot.p1H = ph;
 		slot.srcW = effSrcW;
 		slot.srcH = effSrcH;
-		// Keep native uint16_t P1 luma plane in a refcounted buffer (zero u16->float loop, zero 24 MB/f deep-copies).
-		const uint16_t* srcU16 = reinterpret_cast<const uint16_t*>(r.cpu);
-		auto buf = std::make_shared<std::vector<uint16_t>>(srcU16, srcU16 + nPix);
-		slot.p1LumaU16 = std::move(buf);
+		slot.p1GpuPin = std::move(probeSlot.p1GpuPin);
+		slot.p1LumaSrv = probeSlot.p1LumaSrv;
+		if (haveCpu && r.cpuBytes >= nPix * sizeof(uint16_t))
+		{
+			const uint16_t* srcU16 = reinterpret_cast<const uint16_t*>(r.cpu);
+			slot.p1LumaU16 = std::make_shared<std::vector<uint16_t>>(srcU16, srcU16 + nPix);
+		}
 		slot.valid = true;
 		return &slot;
 	}
@@ -1184,31 +1519,28 @@ namespace FastObjects
 		if (!fm.Valid())
 			return false;
 
-		CachedFrame* curP1 = StoreP1Frame(fm.memo.get(), seq, f.sourceWidth, f.sourceHeight);
-		if (curP1 == nullptr || !curP1->p1LumaU16)
+		auto hasP1Data = [](const CachedFrame* cf) -> bool {
+			return cf != nullptr && (cf->p1LumaU16 != nullptr || cf->p1LumaSrv != nullptr);
+		};
+		CachedFrame* curP1 = StoreP1Frame(fm.memo.get(), seq, f.sourceWidth, f.sourceHeight, f.plGpu);
+		if (!hasP1Data(curP1))
 			return false;
 
 		// Resolve prev / prev2 sequences (sequential seq-1 preferred for ahead frontier, observed history fallback).
 		uint64_t prevSeq = (seq > 1u) ? (seq - 1u) : 0u;
-		CachedFrame* prevP1 = prevSeq != 0u ? FindCachedFrame(prevSeq) : nullptr;
-		if (prevP1 == nullptr && prevSeq != 0u)
+		CachedFrame* prevP1 = prevSeq != 0u ? StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight, f.plGpu) : nullptr;
+		if (!hasP1Data(prevP1) && prevSeq != 0u)
 		{
-			prevP1 = StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
-			if (prevP1 == nullptr)
-			{
-				const Vpv::Skeleton::FrameMemo fmPrev = demand->MemoFor(f.host, prevSeq);
-				if (fmPrev.Valid())
-					prevP1 = StoreP1Frame(fmPrev.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
-			}
+			const Vpv::Skeleton::FrameMemo fmPrev = demand->MemoFor(f.host, prevSeq);
+			if (fmPrev.Valid())
+				prevP1 = StoreP1Frame(fmPrev.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight, f.plGpu);
 		}
-		if (prevP1 == nullptr && !isAhead && prevObservedSeq_ != 0u && prevObservedSeq_ < seq)
+		if (!hasP1Data(prevP1) && !isAhead && prevObservedSeq_ != 0u && prevObservedSeq_ < seq)
 		{
 			prevSeq = prevObservedSeq_;
-			prevP1 = FindCachedFrame(prevSeq);
-			if (prevP1 == nullptr)
-				prevP1 = StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight);
+			prevP1 = StoreP1Frame(fm.memo.get(), prevSeq, f.sourceWidth, f.sourceHeight, f.plGpu);
 		}
-		if (prevP1 == nullptr || !prevP1->p1LumaU16)
+		if (!hasP1Data(prevP1))
 			return false;
 
 		uint64_t nextCandidate = 0u;
@@ -1222,14 +1554,12 @@ namespace FastObjects
 			else
 				nextCandidate = seq + 1u;
 
-			nextP1 = FindCachedFrame(nextCandidate);
-			if (nextP1 == nullptr)
-				nextP1 = StoreP1Frame(fm.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight);
-			if (nextP1 == nullptr)
+			nextP1 = StoreP1Frame(fm.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight, f.plGpu);
+			if (!hasP1Data(nextP1))
 			{
 				const Vpv::Skeleton::FrameMemo fmNext = demand->MemoFor(f.host, nextCandidate);
 				if (fmNext.Valid())
-					nextP1 = StoreP1Frame(fmNext.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight);
+					nextP1 = StoreP1Frame(fmNext.memo.get(), nextCandidate, f.sourceWidth, f.sourceHeight, f.plGpu);
 			}
 		}
 
@@ -1238,7 +1568,7 @@ namespace FastObjects
 		CachedFrame* thirdP1 = nullptr;
 		uint64_t thirdSeq = 0u;
 		uint64_t prev2Seq = 0u;
-		if (nextP1 != nullptr && nextP1->p1LumaU16 &&
+		if (hasP1Data(nextP1) &&
 			nextP1->p1W == curP1->p1W && nextP1->p1H == curP1->p1H &&
 			prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
 		{
@@ -1251,10 +1581,8 @@ namespace FastObjects
 			prev2Seq = (prevSeq > 1u && prevObservedSeq_ == prevSeq && prev2ObservedSeq_ != 0u && prev2ObservedSeq_ < prevSeq)
 				? prev2ObservedSeq_
 				: (prevSeq > 1u ? (prevSeq - 1u) : 0u);
-			CachedFrame* prev2P1 = prev2Seq != 0u ? FindCachedFrame(prev2Seq) : nullptr;
-			if (prev2P1 == nullptr && prev2Seq != 0u)
-				prev2P1 = StoreP1Frame(fm.memo.get(), prev2Seq, f.sourceWidth, f.sourceHeight);
-			if (prev2P1 != nullptr && prev2P1->p1LumaU16 &&
+			CachedFrame* prev2P1 = prev2Seq != 0u ? StoreP1Frame(fm.memo.get(), prev2Seq, f.sourceWidth, f.sourceHeight, f.plGpu) : nullptr;
+			if (hasP1Data(prev2P1) &&
 				prev2P1->p1W == curP1->p1W && prev2P1->p1H == curP1->p1H &&
 				prevP1->p1W == curP1->p1W && prevP1->p1H == curP1->p1H)
 			{
@@ -1284,7 +1612,11 @@ namespace FastObjects
 			UpdateVramDeclaration();
 		}
 
-		if (thirdP1 == nullptr || !thirdP1->p1LumaU16)
+		if (!hasP1Data(thirdP1))
+			return false;
+		const bool allZeroCopyLuma = (prevP1->p1LumaSrv != nullptr && curP1->p1LumaSrv != nullptr && thirdP1->p1LumaSrv != nullptr);
+		const bool allCpuLuma = (prevP1->p1LumaU16 != nullptr && curP1->p1LumaU16 != nullptr && thirdP1->p1LumaU16 != nullptr);
+		if (!allZeroCopyLuma && !allCpuLuma)
 			return false;
 
 		// Acquire P4 scene facts + shared U7 CutFadeJudge::FadeFit for backward and forward pairs.
@@ -1346,9 +1678,12 @@ namespace FastObjects
 		}
 
 		ResidualInput cpuIn;
-		cpuIn.lumaPrevU16 = prevP1->p1LumaU16->data();
-		cpuIn.lumaCurU16 = curP1->p1LumaU16->data();
-		cpuIn.lumaNextU16 = thirdP1->p1LumaU16->data();
+		if (allCpuLuma)
+		{
+			cpuIn.lumaPrevU16 = prevP1->p1LumaU16->data();
+			cpuIn.lumaCurU16 = curP1->p1LumaU16->data();
+			cpuIn.lumaNextU16 = thirdP1->p1LumaU16->data();
+		}
 		cpuIn.width = curP1->p1W;
 		cpuIn.height = curP1->p1H;
 		cpuIn.sourceScale = (curP1->p1W > 0 && srcW > 0)
@@ -1573,26 +1908,171 @@ namespace FastObjects
 				return false;
 		}
 
-		// Part 2B: Upload triplet through the 3-slot rotating DXGI_FORMAT_R16_UNORM ring (uploads each new seq once -> 6x bandwidth cut).
+		// Zero-copy kP1HalfLuma SRV binding when all 3 frames expose GPU SRVs (0 B private luma ring);
+		// otherwise fall back cleanly to 3-slot rotating R16_UNORM UploadLumaRingU16 for CPU-backed producers/tests.
 		GpuResidualInput gpuIn;
 		std::string uploadWhy;
-		if (!uploader_.UploadLumaRingU16(
-			f.context, cfg, cpuIn,
-			prevSeq, prevP1->p1LumaU16->data(),
-			seq, curP1->p1LumaU16->data(),
-			thirdSeq, thirdP1->p1LumaU16->data(),
-			gpuIn, &uploadWhy))
+		if (allZeroCopyLuma)
 		{
-			gpuFailureReason_ = uploadWhy.empty() ? "FastObjectGpuUploader::UploadLumaRingU16 failed" : uploadWhy;
-			UpdateVramDeclaration();
-			return false;
+			if (!uploader_.UploadAuxMapsOnly(f.context, cfg, cpuIn, gpuIn, &uploadWhy))
+			{
+				gpuFailureReason_ = uploadWhy.empty() ? "FastObjectGpuUploader::UploadAuxMapsOnly failed" : uploadWhy;
+				UpdateVramDeclaration();
+				return false;
+			}
+			gpuIn.lumaPrevSrv = prevP1->p1LumaSrv;
+			gpuIn.lumaCurSrv = curP1->p1LumaSrv;
+			gpuIn.lumaNextSrv = thirdP1->p1LumaSrv;
+		}
+		else
+		{
+			if (!uploader_.UploadLumaRingU16(
+				f.context, cfg, cpuIn,
+				prevSeq, prevP1->p1LumaU16->data(),
+				seq, curP1->p1LumaU16->data(),
+				thirdSeq, thirdP1->p1LumaU16->data(),
+				gpuIn, &uploadWhy))
+			{
+				gpuFailureReason_ = uploadWhy.empty() ? "FastObjectGpuUploader::UploadLumaRingU16 failed" : uploadWhy;
+				UpdateVramDeclaration();
+				return false;
+			}
 		}
 		gpuIn.writeZMap = false;
 		gpuIn.writeCellGrid = false;
 		gpuIn.dormantCoarseMode = planGpuIn.dormantCoarseMode;
-		if (cfg.enableChromaResidual && !planGpuIn.forceLumaOnly)
-			++chromaHostLumaOnlyForced_;
-		gpuIn.forceLumaOnly = true;
+
+		// Zero-copy P13 (VariantKey{plane=2} packed RG16/RG8 CbCr) or P10c (planar Cb/Cr clean split) chroma SRV binding.
+		VpSkeleton::AcquireResult chromaPins[6];
+		bool chromaBound = false;
+		const bool wantChroma = cfg.enableChromaResidual && !planGpuIn.dormantCoarseMode && !planGpuIn.forceLumaOnly;
+		if (wantChroma && device_ != nullptr)
+		{
+			if (!zeroCopyBridge_)
+				zeroCopyBridge_ = std::make_unique<ZeroCopySrvBridge>();
+			auto memoOfSeq = [&](uint64_t s) -> VpSkeleton::SkeletonMemo*
+			{
+				if (s == seq) return fm.memo.get();
+				const Vpv::Skeleton::FrameMemo fms = demand->MemoFor(f.host, s);
+				return fms.Valid() ? fms.memo.get() : fm.memo.get();
+			};
+			const uint64_t cSeqs[3] = { prevSeq, seq, thirdSeq };
+
+			// 1) Preferred zero-extra-VRAM path: kP13SourceRing plane=2 semi-planar CbCr views (RG16_UNORM / RG8_UNORM).
+			VpSkeleton::VariantKey p13ChromaKey;
+			p13ChromaKey.plane = 2u;
+			ID3D11ShaderResourceView* packedSrvs[3] = { nullptr, nullptr, nullptr };
+			int cw = 0, ch = 0;
+			float neutral = 32768.0f / 65535.0f;
+			bool p13Ok = true;
+			for (int k = 0; k < 3; ++k)
+			{
+				VpSkeleton::SkeletonMemo* m = memoOfSeq(cSeqs[k]);
+				if (!m) { p13Ok = false; break; }
+				chromaPins[k] = m->Acquire(VpSkeleton::kP13SourceRing, cSeqs[k], VpSkeleton::AcquireForm::Gpu, p13ChromaKey);
+				if (!chromaPins[k].Ok() || !chromaPins[k].gpu.Valid())
+				{
+					p13Ok = false;
+					break;
+				}
+				float kNeutral = neutral;
+				ID3D11ShaderResourceView* srv = zeroCopyBridge_->SrvFromRawView(device_, chromaPins[k].gpu.view, 2);
+				int kw = static_cast<int>(chromaPins[k].gpu.width);
+				int kh = static_cast<int>(chromaPins[k].gpu.height);
+				if (!srv && plGpuHandle != nullptr && chromaPins[k].gpu.resource != nullptr)
+				{
+					pl_tex pt = static_cast<pl_tex>(chromaPins[k].gpu.resource);
+					srv = zeroCopyBridge_->SrvForPlTex(device_, plGpuHandle, pt, 2, &kNeutral);
+					if (kw <= 0) kw = pt->params.w;
+					if (kh <= 0) kh = pt->params.h;
+				}
+				if (!srv || kw <= 0 || kh <= 0 || (k > 0 && (kw != cw || kh != ch)))
+				{
+					p13Ok = false;
+					break;
+				}
+				cw = kw;
+				ch = kh;
+				neutral = kNeutral;
+				packedSrvs[k] = srv;
+			}
+			if (p13Ok)
+			{
+				gpuIn.cbCrPrevSrv = packedSrvs[0];
+				gpuIn.cbCrCurSrv = packedSrvs[1];
+				gpuIn.cbCrNextSrv = packedSrvs[2];
+				gpuIn.chromaWidth = cw;
+				gpuIn.chromaHeight = ch;
+				gpuIn.packedChromaNeutral = neutral;
+				chromaBound = true;
+			}
+
+			// 2) Fallback zero-copy path: kP10cGrainSplitChroma planar Cb (plane=1) + Cr (plane=2) clean split textures.
+			if (!chromaBound && plGpuHandle != nullptr)
+			{
+				ID3D11ShaderResourceView* cbSrvs[3] = { nullptr, nullptr, nullptr };
+				ID3D11ShaderResourceView* crSrvs[3] = { nullptr, nullptr, nullptr };
+				int p10Cw = 0, p10Ch = 0;
+				bool p10cOk = true;
+				const int expCw = cpuIn.width;
+				const int expCh = cpuIn.height;
+				const double splitScale = (expCh > 0) ? (static_cast<double>(expCh) / 1080.0) : 1.0;
+				const VpSkeleton::VariantKey cbKey = GrainSplit::Gpu::ChromaVariantFor(1, expCw, expCh, splitScale, cfg.lumaBitDepth);
+				const VpSkeleton::VariantKey crKey = GrainSplit::Gpu::ChromaVariantFor(2, expCw, expCh, splitScale, cfg.lumaBitDepth);
+				for (int k = 0; k < 3; ++k)
+				{
+					VpSkeleton::SkeletonMemo* m = memoOfSeq(cSeqs[k]);
+					if (!m) { p10cOk = false; break; }
+					chromaPins[k] = m->Acquire(VpSkeleton::kP10cGrainSplitChroma, cSeqs[k], VpSkeleton::AcquireForm::Gpu, cbKey);
+					chromaPins[3 + k] = m->Acquire(VpSkeleton::kP10cGrainSplitChroma, cSeqs[k], VpSkeleton::AcquireForm::Gpu, crKey);
+					if (!chromaPins[k].Ok() || !chromaPins[3 + k].Ok())
+					{
+						p10cOk = false;
+						break;
+					}
+					const GrainSplit::Gpu::Frame* fCb = GrainSplit::Gpu::FrameOf(chromaPins[k]);
+					const GrainSplit::Gpu::Frame* fCr = GrainSplit::Gpu::FrameOf(chromaPins[3 + k]);
+					pl_tex tCb = (fCb != nullptr) ? fCb->split : nullptr;
+					pl_tex tCr = (fCr != nullptr) ? fCr->split : nullptr;
+					float nCb = 0.0f, nCr = 0.0f;
+					cbSrvs[k] = tCb ? zeroCopyBridge_->SrvForPlTex(device_, plGpuHandle, tCb, 1, &nCb) : nullptr;
+					crSrvs[k] = tCr ? zeroCopyBridge_->SrvForPlTex(device_, plGpuHandle, tCr, 1, &nCr) : nullptr;
+					if (!cbSrvs[k] || !crSrvs[k] || tCb->params.w != tCr->params.w || tCb->params.h != tCr->params.h ||
+						(k > 0 && (tCb->params.w != p10Cw || tCb->params.h != p10Ch)))
+					{
+						p10cOk = false;
+						break;
+					}
+					p10Cw = tCb->params.w;
+					p10Ch = tCb->params.h;
+					neutral = nCb;
+				}
+				if (p10cOk && neutral == 0.0f)
+				{
+					gpuIn.cbPrevSrv = cbSrvs[0];
+					gpuIn.cbCurSrv = cbSrvs[1];
+					gpuIn.cbNextSrv = cbSrvs[2];
+					gpuIn.crPrevSrv = crSrvs[0];
+					gpuIn.crCurSrv = crSrvs[1];
+					gpuIn.crNextSrv = crSrvs[2];
+					gpuIn.chromaWidth = p10Cw;
+					gpuIn.chromaHeight = p10Ch;
+					gpuIn.packedChromaNeutral = 0.0f;
+					chromaBound = true;
+				}
+			}
+		}
+
+		if (chromaBound)
+		{
+			gpuIn.forceLumaOnly = false;
+		}
+		else
+		{
+			if (wantChroma)
+				++chromaHostLumaOnlyForced_;
+			gpuIn.forceLumaOnly = true;
+		}
 		gpuIn.activeTiles = planGpuIn.activeTiles;
 		gpuIn.activeTileCount = planGpuIn.activeTileCount;
 		gpuIn.activeTileCap = planGpuIn.activeTileCap;
@@ -1768,10 +2248,11 @@ namespace FastObjects
 		hasLastRenderedSeq_ = true;
 
 		// Cache current P1 frame immediately so warm-up frames 1..2 populate the cache cleanly.
-		(void)StoreP1Frame(curFm.memo.get(), f.seq, f.sourceWidth, f.sourceHeight);
+		(void)StoreP1Frame(curFm.memo.get(), f.seq, f.sourceWidth, f.sourceHeight, f.plGpu);
 
 		// Query live Skeleton QueueWindowBoard for effective ahead compute depth (0 in Low-Latency / Competitive).
-		// Fail-closed: default effAhead = 0 when board is null or unread (matches TdHostConnection).
+		// When look-ahead frames are queued (win.ahead > 0 or win.aheadCompute > 0), advance up to
+		// max(min(win.aheadCompute, kAheadCeiling), min(win.ahead, kFastObjAheadNeed)) so TrackSetForFrame(f.seq) resolves without lag.
 		uint16_t effAhead = 0u;
 		const VpSkeleton::QueueWindowBoard* const board = f.windowBoard != nullptr
 			? f.windowBoard
@@ -1780,7 +2261,11 @@ namespace FastObjects
 		{
 			VpSkeleton::QueueWindow win;
 			if (board->Read(&win))
-				effAhead = (std::min<uint16_t>)(kFastObjAheadNeed, win.aheadCompute);
+			{
+				const uint16_t cappedCompute = (std::min<uint16_t>)(win.aheadCompute, VpSkeleton::kAheadCeiling);
+				const uint16_t cappedQueued = (std::min<uint16_t>)(win.ahead, kFastObjAheadNeed);
+				effAhead = (std::max)(cappedCompute, cappedQueued);
+			}
 		}
 
 		const uint64_t frontierMaxSeq = f.seq + static_cast<uint64_t>(effAhead);

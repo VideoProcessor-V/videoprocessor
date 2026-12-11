@@ -895,20 +895,16 @@ namespace Vpv
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
-					// Wave B: protect measured-valid fast-object regions in RenderedWarp holds (never Predicted; exact frame match).
-					// Zero work / untouched geometry when fastObjects is null, mismatched, or has no measured-valid tracks.
+					// Wave-2 Step 5B: advect measured-valid fast-object shutter capsules to phase `shift` in RenderedWarp
+					// instead of freezing them in static warpGeo.holds (eliminating frozen hold judder & double-ball ghosts).
 					DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
 					const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
 					if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
-						f.fastObjects->frameIndex == f.sourceSequence && warpGeo.numHolds < 4)
+						f.fastObjects->frameIndex == f.sourceSequence)
 					{
-						const float cropW = std::fabs(warpGeo.sourceCrop.x1 - warpGeo.sourceCrop.x0);
-						const float cropH = std::fabs(warpGeo.sourceCrop.y1 - warpGeo.sourceCrop.y0);
-						const float maxPad = (std::isfinite(cropW) && std::isfinite(cropH) && (cropW > 0.0f || cropH > 0.0f))
-							? 0.25f * (std::max)(cropW, cropH) : 256.0f;
 						const uint32_t tn = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
-						bool addedAny = false;
-						for (uint32_t ti = 0; ti < tn && warpGeo.numHolds < 4; ++ti)
+						warpGeo.numFastObjects = 0;
+						for (uint32_t ti = 0; ti < tn && warpGeo.numFastObjects < DejudderRendered::Geometry::kMaxFastObjects; ++ti)
 						{
 							const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
 							if (!FastObjects::IsMeasuredValid(trk))
@@ -919,16 +915,36 @@ namespace Vpv
 							FastObjects::EvaluateTrackPosition(trk, shift, px, py);
 							if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy))
 								continue;
-							const float pad = (std::min)((std::max)(trk.radiusPx, 1.0f) + 2.0f, maxPad);
-							pl_rect2df r{};
-							r.x0 = (std::min)(trk.cx, px) - pad;
-							r.y0 = (std::min)(trk.cy, py) - pad;
-							r.x1 = (std::max)(trk.cx, px) + pad;
-							r.y1 = (std::max)(trk.cy, py) + pad;
-							warpGeo.holds[warpGeo.numHolds++] = r;
-							addedAny = true;
+							DejudderRendered::Geometry::FastObjectWarpCapsule cap{};
+							cap.p0X = trk.cx;
+							cap.p0Y = trk.cy;
+							cap.pShiftX = px;
+							cap.pShiftY = py;
+							cap.radiusPx = (std::max)(trk.radiusPx, 1.0f);
+							if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > cap.radiusPx && std::isfinite(trk.streakAngleRad))
+							{
+								const float halfChord = 0.5f * trk.streakLenPx;
+								cap.h0X = halfChord * std::cos(trk.streakAngleRad);
+								cap.h0Y = halfChord * std::sin(trk.streakAngleRad);
+								const float eps = 1e-2f;
+								float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
+								FastObjects::EvaluateTrackPosition(trk, (std::max)(0.0f, shift - eps), xm, ym);
+								FastObjects::EvaluateTrackPosition(trk, (std::min)(1.0f, shift + eps), xp, yp);
+								const float tLen = std::hypot(xp - xm, yp - ym);
+								if (tLen > 1e-4f)
+								{
+									cap.hShiftX = halfChord * ((xp - xm) / tLen);
+									cap.hShiftY = halfChord * ((yp - ym) / tLen);
+								}
+								else
+								{
+									cap.hShiftX = cap.h0X;
+									cap.hShiftY = cap.h0Y;
+								}
+							}
+							warpGeo.fastObjects[static_cast<size_t>(warpGeo.numFastObjects++)] = cap;
 						}
-						if (addedAny)
+						if (warpGeo.numFastObjects > 0)
 							useGeo = &warpGeo;
 					}
 					if (!dejudderExtras.dejudderRenderedWarp->Run(cached, warpField, warpTrust,
@@ -987,7 +1003,13 @@ namespace Vpv
 						if (hasShiftCamera)
 							std::memcpy(motion.homography, shiftCameraHomography, sizeof(motion.homography));
 						motion.cameraLabels = extraCameraLabels;
-						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion, f.sourceSequence);
+						float foCropX = 0.0f, foCropY = 0.0f;
+						if (processedFrame != nullptr)
+						{
+							foCropX = (std::max)(0.0f, (std::min)(image.crop.x0, image.crop.x1) - (std::min)(processedFrame->crop.x0, processedFrame->crop.x1));
+							foCropY = (std::max)(0.0f, (std::min)(image.crop.y0, image.crop.y1) - (std::min)(processedFrame->crop.y0, processedFrame->crop.y1));
+						}
+						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion, f.sourceSequence, foCropX, foCropY);
 						if (!frameInterpolator)
 							frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, d3d11->gpu);
 						frameInterpolator->SetGrain(activeSettings.interpolationGrain);

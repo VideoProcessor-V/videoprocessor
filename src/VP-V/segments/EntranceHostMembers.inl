@@ -118,11 +118,13 @@ bool VpvHostAccess::ImplFn::EntranceOncePhasePicture(
 	const FastObjects::FastObjectTrackSet* foPtr =
 		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(sequence, foTracks))
 		? &foTracks : nullptr;
+	const float foCropX = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1) - (std::min)(drawnA.crop.x0, drawnA.crop.x1));
+	const float foCropY = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1) - (std::min)(drawnA.crop.y0, drawnA.crop.y1));
 	const bool ran = Vpv::MotionHost::RunEntranceOncePhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu,
 		self.vpvSettings, a, b, self.vpPhaseMotion, self.vpPhaseT, out,
 		self.vpPhaseA.luma->params.w, self.vpPhaseA.luma->params.h,
-		self.vectorEngine, sequence, nextSequence, foPtr);
+		self.vectorEngine, sequence, nextSequence, foPtr, foCropX, foCropY);
 	self.SyncFallback(self.dejudderExtras.motionConsumerFailures.Note(GetTickCount64(), ran ? nullptr : "interpolation failed"));
 	const std::string bmWhy = self.frameInterpolator ? self.frameInterpolator->LastBandMemoFallback() : std::string();
 	self.SyncFallback(bmWhy.empty()

@@ -90,6 +90,19 @@ namespace Vpv
 			for (int i = 0; i < a.numHolds && i < 4; ++i)
 				if (!same(a.holds[i], b.holds[i]))
 					return false;
+			if (a.numFastObjects != b.numFastObjects)
+				return false;
+			for (int i = 0; i < a.numFastObjects && i < DejudderRendered::Geometry::kMaxFastObjects; ++i)
+			{
+				const DejudderRendered::Geometry::FastObjectWarpCapsule& fa = a.fastObjects[static_cast<size_t>(i)];
+				const DejudderRendered::Geometry::FastObjectWarpCapsule& fb = b.fastObjects[static_cast<size_t>(i)];
+				if (std::fabs(fa.p0X - fb.p0X) > 0.01f || std::fabs(fa.p0Y - fb.p0Y) > 0.01f ||
+					std::fabs(fa.pShiftX - fb.pShiftX) > 0.01f || std::fabs(fa.pShiftY - fb.pShiftY) > 0.01f ||
+					std::fabs(fa.radiusPx - fb.radiusPx) > 0.01f ||
+					std::fabs(fa.h0X - fb.h0X) > 0.01f || std::fabs(fa.h0Y - fb.h0Y) > 0.01f ||
+					std::fabs(fa.hShiftX - fb.hShiftX) > 0.01f || std::fabs(fa.hShiftY - fb.hShiftY) > 0.01f)
+					return false;
+			}
 			return true;
 		}
 
@@ -618,13 +631,15 @@ namespace Vpv
 		}
 
 		void PopulateInterpolatorFastObjects(const FastObjects::FastObjectTrackSet* tracks, float phaseT, Interpolator::Motion& motion,
-			uint64_t expectedFrameIndex)
+			uint64_t expectedFrameIndex, float cropOriginX, float cropOriginY)
 		{
 			motion.fastObjectCount = 0;
 			if (tracks == nullptr || !tracks->hasFrame || tracks->count == 0u)
 				return;
 			if (expectedFrameIndex != 0u && tracks->frameIndex != expectedFrameIndex)
 				return;
+			const float offX = std::isfinite(cropOriginX) ? cropOriginX : 0.0f;
+			const float offY = std::isfinite(cropOriginY) ? cropOriginY : 0.0f;
 			const uint32_t n = (std::min)(tracks->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
 			int picked[Interpolator::Motion::kMaxFastObjects];
 			int pickedCount = 0;
@@ -658,21 +673,60 @@ namespace Vpv
 				if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
 					!std::isfinite(trk.vx) || !std::isfinite(trk.vy) || !std::isfinite(trk.radiusPx) || !(trk.radiusPx >= 0.0f))
 					continue;
-				Interpolator::Motion::FastObjectRegion& dst = motion.fastObjects[motion.fastObjectCount++];
-				dst.posX = px;
-				dst.posY = py;
+				Interpolator::Motion::FastObjectRegion dst{};
 				dst.radiusPx = (std::max)(trk.radiusPx, 1.0f);
-				dst.toPrevX = trk.cx - px;
-				dst.toPrevY = trk.cy - py;
-				dst.toNextX = (trk.cx + trk.vx) - px;
-				dst.toNextY = (trk.cy + trk.vy) - py;
-				dst.p0X = trk.cx;
-				dst.p0Y = trk.cy;
-				dst.p1X = trk.cx + trk.vx;
-				dst.p1Y = trk.cy + trk.vy;
+				dst.posX = px - offX;
+				dst.posY = py - offY;
+				dst.p0X = trk.cx - offX;
+				dst.p0Y = trk.cy - offY;
+				dst.p1X = (trk.cx + trk.vx) - offX;
+				dst.p1Y = (trk.cy + trk.vy) - offY;
+				dst.toPrevX = dst.p0X - dst.posX;
+				dst.toPrevY = dst.p0Y - dst.posY;
+				dst.toNextX = dst.p1X - dst.posX;
+				dst.toNextY = dst.p1Y - dst.posY;
 				const float capRad = (std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f)
 					? trk.disocclusionCapsule.radiusPx : dst.radiusPx;
 				dst.capRadiusPx = (std::max)(capRad, dst.radiusPx);
+
+				const bool twoLeg = (trk.type == FastObjects::TrajectoryType::Impulse && trk.hasImpulse &&
+					trk.impulseTau > 1e-4f && trk.impulseTau < 1.0f - 1e-4f &&
+					std::isfinite(trk.impulseX) && std::isfinite(trk.impulseY));
+				if (twoLeg)
+				{
+					dst.hasImpulse = true;
+					dst.impulseX = trk.impulseX - offX;
+					dst.impulseY = trk.impulseY - offY;
+				}
+
+				if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > dst.radiusPx && std::isfinite(trk.streakAngleRad))
+				{
+					const float halfChord = 0.5f * trk.streakLenPx;
+					dst.halfAxisEndX = halfChord * std::cos(trk.streakAngleRad);
+					dst.halfAxisEndY = halfChord * std::sin(trk.streakAngleRad);
+
+					// Evaluate instantaneous trajectory tangent at phaseT so post-bounce shutter capsules rotate smoothly.
+					const float eps = 1e-2f;
+					const float tMinus = (std::max)(0.0f, (std::min)(1.0f, phaseT) - eps);
+					const float tPlus = (std::min)(1.0f, (std::max)(0.0f, phaseT) + eps);
+					float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
+					FastObjects::EvaluateTrackPosition(trk, tMinus, xm, ym);
+					FastObjects::EvaluateTrackPosition(trk, tPlus, xp, yp);
+					const float tx = xp - xm;
+					const float ty = yp - ym;
+					const float tLen = std::hypot(tx, ty);
+					if (tLen > 1e-4f)
+					{
+						dst.halfAxisAlphaX = halfChord * (tx / tLen);
+						dst.halfAxisAlphaY = halfChord * (ty / tLen);
+					}
+					else
+					{
+						dst.halfAxisAlphaX = dst.halfAxisEndX;
+						dst.halfAxisAlphaY = dst.halfAxisEndY;
+					}
+				}
+				motion.fastObjects[motion.fastObjectCount++] = dst;
 			}
 		}
 
@@ -716,13 +770,14 @@ namespace Vpv
 			const ::Dejudder::Planes& a, const ::Dejudder::Planes& b, const Interpolator::Motion& motion,
 			float t, ::Dejudder::Planes& out, int estW, int estH, VpMotion::VectorEngine& vectorEngine,
 			uint64_t seqA, uint64_t seqB,
-			const FastObjects::FastObjectTrackSet* fastObjects)
+			const FastObjects::FastObjectTrackSet* fastObjects,
+			float cropOriginX, float cropOriginY)
 		{
 			if (!frameInterpolator)
 				frameInterpolator = std::make_unique<Interpolator::FrameInterpolator>(log, gpu);
 			frameInterpolator->SetGrain(activeSettings.interpolationGrain);
 			Interpolator::Motion localMotion = motion;
-			PopulateInterpolatorFastObjects(fastObjects, t, localMotion, seqA);
+			PopulateInterpolatorFastObjects(fastObjects, t, localMotion, seqA, cropOriginX, cropOriginY);
 			VpSkeleton::AcquireResult labelsPin;
 			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = vectorEngine.SkeletonMemoFor(seqA);
 			AcquireCameraHomographyAndLabels(host, memo.get(), seqA, seqB,

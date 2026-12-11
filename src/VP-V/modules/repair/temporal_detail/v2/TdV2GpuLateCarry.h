@@ -114,6 +114,24 @@ ivec2 p10 = ivec2(ax0 + i1.x, ay0 + i0.y);
 ivec2 p01 = ivec2(ax0 + i0.x, ay0 + i1.y);
 ivec2 p11 = ivec2(ax0 + i1.x, ay0 + i1.y);
 
+#ifdef TD_LC_HAS_FO_MASK
+if (u_has_fo_mask > 0.5)
+{
+    float foCur = texelFetch(fo_mask, ivec2(cx, cy), 0).x;
+    ivec2 sc = ivec2(clamp((ax0 + int(round(cl.x))) / TD_CELL_PX, 0, TD_CW - 1),
+                     clamp((ay0 + int(round(cl.y))) / TD_CELL_PX, 0, TD_CH - 1));
+    float foPrev = texelFetch(fo_mask, sc, 0).x;
+    if (max(foCur, foPrev) > 0.5)
+    {
+        imageStore(out_delta, p, vec4(0.0));
+        imageStore(next_delta, p, vec4(0.0));
+        imageStore(next_clean, p, vec4(curC, 0.0, 0.0, 0.0));
+        imageStore(next_valid, p, vec4(0.0));
+        return;
+    }
+}
+#endif
+
 float vMin = min(min(texelFetch(prev_valid, p00, 0).x, texelFetch(prev_valid, p10, 0).x),
                  min(texelFetch(prev_valid, p01, 0).x, texelFetch(prev_valid, p11, 0).x));
 if (vMin < 0.5)
@@ -182,6 +200,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		pl_tex motionVecTex = nullptr;      // Optional cw x ch RGBA32F (vx, vy, ...)
 		pl_tex motionMetaTex = nullptr;     // Optional cw x ch RG32F/RGBA32F (cls, valid, ...)
 		const CellMotionField* cpuMotion = nullptr; // Fallback if motionVecTex/motionMetaTex are null
+		pl_tex fastObjectMaskTex = nullptr;         // Optional cw x ch R8_UNORM / R32F fast-object swept corridor mask
+		const std::vector<uint8_t>* fastObjectMask = nullptr; // Optional CPU cw x ch mask fallback
 		double stepTotalVar = 0.0;
 		double pixelBoundKappa = kPixelBoundKappaDefault;
 		int cellPx = kCanonicalBlockPx;
@@ -230,7 +250,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			uint64_t total = 0;
 			for (pl_tex t : {
 				deltaTex_[0], deltaTex_[1], cleanTex_[0], cleanTex_[1],
-				validTex_[0], validTex_[1], motVecTex_, motMetaTex_ })
+				validTex_[0], validTex_[1], motVecTex_, motMetaTex_, foMaskUploadTex_ })
 			{
 				total += VpSkeleton::TexBytesOf(t);
 			}
@@ -257,6 +277,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			}
 			motVecTex_ = nullptr;
 			motMetaTex_ = nullptr;
+			foMaskUploadTex_ = nullptr;
 			ownerGpu_ = nullptr;
 		}
 
@@ -275,7 +296,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			{
 				for (pl_tex* t : {
 					&deltaTex_[0], &deltaTex_[1], &cleanTex_[0], &cleanTex_[1],
-					&validTex_[0], &validTex_[1], &motVecTex_, &motMetaTex_ })
+					&validTex_[0], &validTex_[1], &motVecTex_, &motMetaTex_, &foMaskUploadTex_ })
 				{
 					if (*t != nullptr)
 						pl_tex_destroy(gpu, t);
@@ -568,11 +589,44 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const float uStepVar = static_cast<float>(in.stepTotalVar);
 			const float uKappa = static_cast<float>(ClampPixelBoundKappa(in.pixelBoundKappa));
 
+			pl_tex foTex = in.fastObjectMaskTex;
+			if (foTex != nullptr && (foTex->params.w != cw || foTex->params.h != ch))
+				return makeExpired("fastObjectMaskTex dimension mismatch");
+			if (foTex == nullptr && in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
+			{
+				const size_t numCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+				std::vector<float> foBuf(numCells, 0.0f);
+				size_t foActive = 0u;
+				const size_t nMask = (std::min)(numCells, in.fastObjectMask->size());
+				for (size_t i = 0; i < nMask; ++i)
+				{
+					if ((*in.fastObjectMask)[i] != 0u)
+					{
+						foBuf[i] = 1.0f;
+						++foActive;
+					}
+				}
+				if (foActive > 0u)
+				{
+					if (!Detail::EnsureTex(gpu, foMaskUploadTex_, cw, ch, fmtR32, true, false, true, false) ||
+					    !Detail::UploadFloats(gpu, foMaskUploadTex_, foBuf.data()))
+					{
+						return makeExpired("fastObjectMask upload failed");
+					}
+					foTex = foMaskUploadTex_;
+				}
+			}
+			if (foTex != nullptr && standIns != nullptr)
+				standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2GpuLateCarryController fast-object mask suppressed H4 carry corridor");
+			const float uHasFoMask = (foTex != nullptr) ? 1.0f : 0.0f;
+
 			std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, cellPx);
 			hdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
 			hdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
+			if (foTex != nullptr)
+				hdr += "#define TD_LC_HAS_FO_MASK 1\n";
 			hdr += Shaders::kCoreHelpers;
-			pl_shader_desc d[10] = {
+			pl_shader_desc d[11] = {
 				VpvGpu::Sampled("cur_clean", in.curCleanTex),
 				VpvGpu::Sampled("prev_delta", deltaTex_[curSlot_]),
 				VpvGpu::Sampled("prev_clean", cleanTex_[curSlot_]),
@@ -582,19 +636,23 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Storage("out_delta", outDeltaTex),
 				VpvGpu::Storage("next_delta", deltaTex_[nextSlot]),
 				VpvGpu::Storage("next_clean", cleanTex_[nextSlot]),
-				VpvGpu::Storage("next_valid", validTex_[nextSlot])
+				VpvGpu::Storage("next_valid", validTex_[nextSlot]),
+				VpvGpu::Sampled("fo_mask", foTex)
 			};
-			pl_shader_var v[7] = {
+			pl_shader_var v[8] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
 				VpvGpu::Var("u_ay1", &uAy1),
 				VpvGpu::Var("u_decay_scale", &uDecay),
 				VpvGpu::Var("u_step_total_var", &uStepVar),
-				VpvGpu::Var("u_pixel_bound_kappa", &uKappa)
+				VpvGpu::Var("u_pixel_bound_kappa", &uKappa),
+				VpvGpu::Var("u_has_fo_mask", &uHasFoMask)
 			};
+			const int nDesc = (foTex != nullptr) ? 11 : 10;
+			const int nVars = (foTex != nullptr) ? 8 : 7;
 			if (!VpvGpu::Pass(dispatch, "td_v2_lc_warp_decay", hdr, LateCarryShaders::kPassLateCarryWarpDecay,
-			                  d, 10, v, 7, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
+			                  d, nDesc, v, nVars, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				return makeExpired("td_v2_lc_warp_decay dispatch failed");
 			}
@@ -644,6 +702,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		pl_tex validTex_[2] = {};
 		pl_tex motVecTex_ = nullptr;
 		pl_tex motMetaTex_ = nullptr;
+		pl_tex foMaskUploadTex_ = nullptr;
 		FeatureTextureIdle::Releaser idleReleaser_;
 	};
 

@@ -75,6 +75,19 @@ namespace DejudderRendered
 		// zero there. None = the shaders as before.
 		std::array<pl_rect2df, 4> holds{};
 		int numHolds = 0;
+		// Wave-2 Step 5B: phase-advected fast-object shutter capsules (replaces static holds freeze!).
+		// numFastObjects == 0 (default): shader, uniforms, and output are byte-identical.
+		static constexpr int kMaxFastObjects = 8;
+		struct FastObjectWarpCapsule
+		{
+			float p0X = 0.0f, p0Y = 0.0f;           // Frame-A center in source px
+			float pShiftX = 0.0f, pShiftY = 0.0f;   // Phase-shifted center p(shift) in source px
+			float radiusPx = 0.0f;                  // Ball minor radius in source px
+			float h0X = 0.0f, h0Y = 0.0f;           // Frame-A shutter half-chord in source px
+			float hShiftX = 0.0f, hShiftY = 0.0f;   // Phase-shifted shutter half-chord in source px
+		};
+		std::array<FastObjectWarpCapsule, kMaxFastObjects> fastObjects{};
+		int numFastObjects = 0;
 	};
 
 	class Cache

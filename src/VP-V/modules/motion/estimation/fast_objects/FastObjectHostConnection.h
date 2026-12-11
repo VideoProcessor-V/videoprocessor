@@ -41,6 +41,8 @@
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
+struct ID3D11Texture2D;
+struct ID3D11ShaderResourceView;
 
 namespace FastObjects
 {
@@ -134,11 +136,26 @@ namespace FastObjects
 		// Thread-safe copy of the EXACT frame-matched FastObjectTrackSet (Audit L1/L2: never borrows another frame).
 		bool TrackSetForFrame(uint64_t frameIndex, FastObjectTrackSet& out) const;
 
+		// Builds (or returns the already-built) shared 16x16-cell (240x135 @ 4K) R8_UNORM GPU bidirectional
+		// swept-corridor mask SRV/texture for `frameIndex`, updating VramUsers if lazy allocation occurred.
+		bool BuildTdSweptMaskForFrame(
+			ID3D11DeviceContext* context,
+			uint64_t frameIndex,
+			int activeWidth,
+			int activeHeight,
+			float cropOriginX,
+			float cropOriginY,
+			ID3D11ShaderResourceView*& outSrv,
+			ID3D11Texture2D** outTex = nullptr);
+		ID3D11ShaderResourceView* TdSweptMaskSrvForFrame(uint64_t frameIndex) const;
+		ID3D11Texture2D* TdSweptMaskTextureForFrame(uint64_t frameIndex) const;
+
 		// Thread-safe Ctrl+I status line ("" while off, on Original pathway, or after Release).
 		std::string StatusShown() const;
 
 	private:
 		struct P10gGpuReader;
+		struct ZeroCopySrvBridge;
 
 		struct CachedFrame
 		{
@@ -149,6 +166,8 @@ namespace FastObjects
 			int srcH = 0;
 			bool valid = false;
 			std::shared_ptr<const std::vector<uint16_t>> p1LumaU16;
+			VpSkeleton::AcquireResult p1GpuPin;
+			ID3D11ShaderResourceView* p1LumaSrv = nullptr;
 		};
 
 		struct InFlightSubmission
@@ -193,9 +212,9 @@ namespace FastObjects
 			std::vector<uint32_t> guardGrid;
 		};
 
-		static constexpr size_t kFrameCacheSlots = static_cast<size_t>(kFastObjAheadNeed) + 5u;
-		static constexpr size_t kInFlightSlots = 6u;
-		static constexpr size_t kResolvedHistorySlots = kInFlightSlots;
+		static constexpr size_t kFrameCacheSlots = 16u;
+		static constexpr size_t kInFlightSlots = 12u;
+		static constexpr size_t kResolvedHistorySlots = 12u;
 
 		static bool IsOffOrOriginal(const Frame& f)
 		{
@@ -221,7 +240,7 @@ namespace FastObjects
 		void ResetPublishedSnapshot();
 		std::shared_ptr<FastObjectAsyncWorker> AcquireWorker() const;
 		CachedFrame* FindCachedFrame(uint64_t seq);
-		CachedFrame* StoreP1Frame(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH);
+		CachedFrame* StoreP1Frame(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int srcW, int srcH, void* plGpu = nullptr);
 		InFlightSubmission* AllocInFlightSlot(uint64_t frameIndex, uint64_t submissionToken);
 		InFlightSubmission* FindInFlightSlot(uint64_t frameIndex, uint64_t submissionToken);
 		void ClearRuntimeBuffers();
@@ -247,6 +266,13 @@ namespace FastObjects
 		std::unique_ptr<GpuReadbackResult> readbackBuf_;
 		std::unique_ptr<GpuDispatchPlan> dispatchPlan_;
 		std::unique_ptr<P10gGpuReader> p10gReader_;
+		std::unique_ptr<ZeroCopySrvBridge> zeroCopyBridge_;
+		uint64_t lastSweptMaskFrameIndex_ = 0u;
+		int lastSweptMaskW_ = 0;
+		int lastSweptMaskH_ = 0;
+		float lastSweptMaskCropX_ = 0.0f;
+		float lastSweptMaskCropY_ = 0.0f;
+		bool hasSweptMaskForFrame_ = false;
 
 		std::vector<CachedFrame> frameCache_;
 		size_t frameCacheNext_ = 0;

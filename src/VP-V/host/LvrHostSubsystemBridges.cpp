@@ -323,7 +323,22 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	}
 	FastObjects::FastObjectTrackSet foTracks;
 	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
+	{
 		f.fastObjects = &foTracks;
+		if (d3d11 && d3d11->device && f.width > 0 && f.height > 0)
+		{
+			ID3D11DeviceContext* foCtx = nullptr;
+			d3d11->device->GetImmediateContext(&foCtx);
+			if (foCtx != nullptr)
+			{
+				ID3D11ShaderResourceView* foMaskSrv = nullptr;
+				(void)fastObjectsHost.BuildTdSweptMaskForFrame(
+					foCtx, sourceSequence, f.width, f.height, f.cropOriginX, f.cropOriginY,
+					foMaskSrv, &f.fastObjectMaskD3dTex);
+				foCtx->Release();
+			}
+		}
+	}
 	tdHost.OnFrame(f);
 	if (d3d11 && d3d11->gpu)
 	{

@@ -47,6 +47,8 @@
 
 namespace FastObjects { struct FastObjectTrackSet; }
 
+struct ID3D11Texture2D;
+
 namespace TdV2
 {
 	// What one picture of the read path hands to the picture pass: the CPU fields of GpuFrameInput, never pixels.
@@ -141,6 +143,7 @@ namespace TdV2
 			// Optional queue window board override (null = query demand->WindowBoardOf(host)).
 			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr;
 			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
+			ID3D11Texture2D* fastObjectMaskD3dTex = nullptr;                // Wave-2 Step 5B: shared 240x135 R8_UNORM GPU swept corridor mask
 			// Wave B (T-A3): true in Games mode with td_games_mode=true (backward-only; declares 0 ahead demand).
 			bool backwardOnly = false;
 			// Stage 4: live picture-pass & UnifiedHorizonLadder inputs.
@@ -269,6 +272,7 @@ namespace TdV2
 		std::string livePictureSummary_;
 		std::string aheadBoundBy_;
 		TdHostFrameInput input_;
+		ID3D11Texture2D* lastFoMaskD3dTex_ = nullptr;
 		LiveTdProductSnapshot snapshot_;
 		StandInRegistry standIns_;
 		std::string status_;
