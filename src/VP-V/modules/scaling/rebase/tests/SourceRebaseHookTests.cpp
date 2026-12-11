@@ -1494,6 +1494,75 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &readable);
 			Assert::IsTrue(downloaded, L"download re-based plane");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BRebaseNonIntegerFactorPreservesExactRoundedChromaSiting)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BRebaseNonIntegerFactorPreservesExactRoundedChromaSiting)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt r16 = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			const pl_fmt rg16 = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r16);
+			Assert::IsNotNull(rg16);
+
+			// 300x200 4:2:0 rebased with requested factor = 0.67 -> rounded outLumaW = lround(300 * 0.67) = 201,
+			// so actualFx = 201.0 / 300.0 = 0.67 exactly, whereas for 302x200 * (2.0 / 3.0):
+			// outLumaW = lround(302 * 2/3) = 201 -> actualFx = 201.0 / 302.0 = 0.66556291 != 0.66666667!
+			const int srcW = 302, srcH = 200;
+			const double reqFactor = 2.0 / 3.0;
+			std::vector<uint16_t> yData(static_cast<size_t>(srcW * srcH), 32768u);
+			std::vector<uint16_t> uvData(static_cast<size_t>((srcW / 2) * (srcH / 2) * 2), 32768u);
+
+			pl_tex_params yp{};
+			yp.w = srcW; yp.h = srcH; yp.format = r16; yp.sampleable = true; yp.initial_data = yData.data();
+			pl_tex yTex = pl_tex_create(gpu, &yp);
+			pl_tex_params cp{};
+			cp.w = srcW / 2; cp.h = srcH / 2; cp.format = rg16; cp.sampleable = true; cp.initial_data = uvData.data();
+			pl_tex uvTex = pl_tex_create(gpu, &cp);
+			Assert::IsNotNull(yTex);
+			Assert::IsNotNull(uvTex);
+
+			pl_frame src{};
+			src.num_planes = 2;
+			src.planes[0].texture = yTex; src.planes[0].components = 1; src.planes[0].component_mapping[0] = 0;
+			src.planes[1].texture = uvTex; src.planes[1].components = 2;
+			src.planes[1].component_mapping[0] = 1; src.planes[1].component_mapping[1] = 2;
+			src.planes[1].shift_x = -0.5f;
+			src.planes[1].shift_y = -0.25f;
+			src.crop = { 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH) };
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+
+			SourceRebase::Module rebase;
+			pl_frame out{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch, src, reqFactor, out));
+
+			const int outW = out.planes[0].texture->params.w;
+			const int outH = out.planes[0].texture->params.h;
+			Assert::AreEqual(201, outW);
+			Assert::AreEqual(133, outH);
+			const float wantShiftX = static_cast<float>(-0.5 * (static_cast<double>(outW) / static_cast<double>(srcW)));
+			const float wantShiftY = static_cast<float>(-0.25 * (static_cast<double>(outH) / static_cast<double>(srcH)));
+			const float unroundedShiftX = static_cast<float>(-0.5 * reqFactor);
+
+			Assert::AreEqual(wantShiftX, out.planes[1].shift_x, 1e-6f,
+				L"SourceRebase must scale chroma shift_x by exact rounded actualFx (outLumaW / srcLumaW)");
+			Assert::AreEqual(wantShiftY, out.planes[1].shift_y, 1e-6f,
+				L"SourceRebase must scale chroma shift_y by exact rounded actualFy (outLumaH / srcLumaH)");
+			Assert::IsTrue(std::fabs(out.planes[1].shift_x - unroundedShiftX) > 4e-4f,
+				L"Negative control: rounded actualFx differs measurably (>4e-4 px) from unrounded reqFactor on 302->201 rebase");
+
+			rebase.Release(gpu);
+			pl_tex_destroy(gpu, &uvTex);
+			pl_tex_destroy(gpu, &yTex);
+			pl_dispatch_destroy(&dispatch);
+		}
 	};
 
 	// Bill v1.4.02 merge (2026-10-31, worker geo) + TQ-SR-S6: pins the geometry authority between

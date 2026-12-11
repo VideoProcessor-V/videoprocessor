@@ -19,6 +19,8 @@
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCfl.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
+#include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
+#include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
 
 #include <microsoft_directshow/MadVRShaderLoader.h>
 
@@ -1959,6 +1961,67 @@ vec4 rw_cubic(vec2 pos)
 			Assert::AreEqual(uint64_t(4) * W * H, inArena, L"with arena temporaries, module owns only rg16 output");
 			Assert::IsTrue(priv - inArena == uint64_t(72) * cw * ch, L"the five chroma-grid temporaries (72 B/cpx) move to the arena");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BCflHookOffsetsPostRebaseScaleAnd444ResetCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BCflHookOffsetsPostRebaseScaleAnd444ResetCpu)
+		{
+			pl_var_data offX{}, offY{};
+			offX.f = -99.0f;
+			offY.f = -99.0f;
+			pl_hook_par pars[2]{};
+			pars[0].name = "chroma_offset_x";
+			pars[0].type = PL_VAR_FLOAT;
+			pars[0].minimum.f = -2.0f;
+			pars[0].maximum.f = 2.0f;
+			pars[0].data = &offX;
+			pars[1].name = "chroma_offset_y";
+			pars[1].type = PL_VAR_FLOAT;
+			pars[1].minimum.f = -2.0f;
+			pars[1].maximum.f = 2.0f;
+			pars[1].data = &offY;
+
+			pl_hook cflHook{};
+			cflHook.parameters = pars;
+			cflHook.num_parameters = 2;
+			std::vector<const pl_hook*> hooks = { &cflHook };
+			std::vector<ConfiguredShaderRule> noRules;
+
+			// Mock 2-plane 4:2:0 frame (luma 1920x1080, chroma 960x540, shift_x = -0.5, shift_y = -0.25):
+			pl_tex_t fakeLuma{}, fakeChroma{}, fake444{};
+			fakeLuma.params.w = 1920; fakeLuma.params.h = 1080;
+			fakeChroma.params.w = 960; fakeChroma.params.h = 540;
+			fake444.params.w = 1920; fake444.params.h = 1080;
+
+			pl_frame frame420{};
+			frame420.num_planes = 2;
+			frame420.planes[0].texture = &fakeLuma; frame420.planes[0].components = 1;
+			frame420.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			frame420.planes[1].texture = &fakeChroma; frame420.planes[1].components = 2;
+			frame420.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			frame420.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			frame420.planes[1].shift_x = -0.5f; frame420.planes[1].shift_y = -0.25f;
+
+			// 1) OriginalPathway negative control: 0 mutations!
+			ChromaUpscale::ApplyCflHookOffsets(frame420, hooks, noRules, true, 1.0, 1.0);
+			Assert::AreEqual(-99.0f, offX.f, 1e-6f, L"OriginalPathway must leave CfL hook parameters untouched");
+			Assert::AreEqual(-99.0f, offY.f, 1e-6f);
+
+			// 2) Active 4:2:0 post-entrance scaling propagation:
+			ChromaUpscale::ApplyCflHookOffsets(frame420, hooks, noRules, false, 1.0, 1.0);
+			Assert::AreEqual(-0.5f, offX.f, 1e-6f);
+			Assert::AreEqual(-0.25f, offY.f, 1e-6f);
+
+			// 3) Transition to 4:4:4 (e.g. after CflModule upsamples chroma to 1920x1080 with shift=0):
+			//    must reset stale (-0.5, -0.25) back to clean centered 4:4:4 (0.0, 0.0) rather than leaving stale offsets latched!
+			pl_frame frame444 = frame420;
+			frame444.planes[1].texture = &fake444;
+			frame444.planes[1].shift_x = 0.0f; frame444.planes[1].shift_y = 0.0f;
+			ChromaUpscale::ApplyCflHookOffsets(frame444, hooks, noRules, false, 1.0, 1.0);
+			Assert::AreEqual(0.0f, offX.f, 1e-6f, L"4:2:0 -> 4:4:4 switch must reset stale chroma_offset_x to 0.0");
+			Assert::AreEqual(0.0f, offY.f, 1e-6f, L"4:2:0 -> 4:4:4 switch must reset stale non-zero chroma_offset_y to 0.0");
+		}
 	};
 
 	TEST_CLASS(ChromaCflGpuTests)
@@ -3857,6 +3920,154 @@ vec4 rw_cubic(vec2 pos)
 				Assert::IsTrue(gpuExt.cb.at(8, H / 2) < -45.0, L"T1#3: BTB negative chroma (< 0) passes unclamped on GPU");
 				Assert::IsTrue(gpuExt.cr.at(W - 8, H / 2) > 1085.0, L"T1#3: WTW super-white chroma (> 1023) passes unclamped on GPU");
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BCropped239AndRebasedP38ChromaCflGpuParityWithBarBleedNegativeControl)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BCropped239AndRebasedP38ChromaCflGpuParityWithBarBleedNegativeControl)
+		{
+			GpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = dev.Gpu();
+			const int W = 192, H = 112, cw = W / 2, ch = H / 2;
+			const double sx = -0.5, sy = 0.0;
+
+			// Build a 2.40:1 (2.39:1 scope, 4-row / even-chroma-aligned like 1080p top=140 and 4K top=276) scene
+			// ({0, 16, 192, 96}) with high-contrast bar contamination in top/bottom letterbox bars
+			// so full-plane P10/P10c without cfl_gs_lorg/corg alignment or wrong crop origin visibly diverges!
+			Scene sc = MakeDynamicUniformScene(W, H, cw, ch, sx, sy, 20261210u);
+			for (int y = 0; y < H; ++y)
+			{
+				if (y < 16 || y >= 96)
+				{
+					for (int x = 0; x < W; ++x)
+						sc.y.at(x, y) = ((x / 2 + y) % 2 == 0) ? 940.0 : 64.0;
+				}
+			}
+			for (int y = 0; y < ch; ++y)
+			{
+				if (y < 8 || y >= 48)
+				{
+					for (int x = 0; x < cw; ++x)
+					{
+						sc.cb.at(x, y) = ((x + y) % 2 == 0) ? 900.0 : 120.0;
+						sc.cr.at(x, y) = ((x + y) % 2 == 0) ? 140.0 : 880.0;
+					}
+				}
+			}
+
+			ActiveRect crop239;
+			crop239.left = 0; crop239.top = 16; crop239.right = W; crop239.bottom = 96;
+			const ChromaUpscale::Result refCrop = RunModel(sc, sx, sy, crop239);
+
+			pl_tex lumaTex = UploadR16(gpu, sc.y);
+			pl_tex chromaTex = UploadRg16(gpu, sc.cb, sc.cr);
+			pl_frame src = Frame2(lumaTex, chromaTex, sx, sy);
+
+			// 1) Cropped 2.39:1 at stage = 0 via SkeletonMemo ONLY (zero pre-cropped gp.grain!) + ChromaPairVariantFor (7 vec2 passes):
+			{
+				CflMemoRig rig(gpu, W, H, cw, ch);
+				rig.Offer2Plane(71u, lumaTex, chromaTex);
+
+				ChromaUpscale::Gpu::CflModule mod;
+				ChromaUpscale::Gpu::Params gp;
+				gp.settings.mode = ChromaUpscale::Mode::Cfl;
+				gp.active = crop239;
+				gp.cfl.grainGuard = true;
+				gp.memo = &rig.memo;
+				gp.seq = 71u;
+				gp.stage = 0;
+				gp.enableMemoCropAndPackedChroma = true;
+
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, dev.dispatch, src, gp, out), Wide(mod.LastError()).c_str());
+				Assert::AreEqual(1ull, rig.owner.ChromaPairComputes(),
+					L"Semi-planar 2.39:1 cropped CfL must execute packed ChromaPairVariantFor (7 vec2 passes) once");
+				Assert::AreEqual(0ull, rig.owner.ChromaComputes(),
+					L"Semi-planar 2.39:1 cropped CfL must issue 0 unpacked scalar 14-pass chroma splits");
+
+				std::vector<uint16_t> raw;
+				int nc = 0;
+				Assert::IsTrue(DownloadRaw(gpu, out.planes[1].texture, raw, nc));
+				Plane gotCb(out.planes[1].texture->params.w, out.planes[1].texture->params.h);
+				Plane gotCr(gotCb.w, gotCb.h);
+				for (size_t i = 0; i < gotCb.v.size(); ++i)
+				{
+					gotCb.v[i] = raw[i * nc] / 64.0;
+					gotCr.v[i] = raw[i * nc + 1] / 64.0;
+				}
+				Assert::IsTrue(MaxDiff(gotCb, refCrop.cb) <= 0.05 && MaxDiff(gotCr, refCrop.cr) <= 0.05,
+					L"2.39:1 cropped Memo-backed ChromaCflGpu must match independent CPU ChromaCfl model within 0.05 codes");
+				mod.Release(gpu);
+			}
+
+			// 2) Cropped 2.39:1 POST-SourceRebase (stage = RebasedStage(), P38 kRebasedPlanes):
+			{
+				CflMemoRig rig(gpu, W, H, cw, ch);
+				Assert::IsTrue(rig.memo.RegisterOwnerFill(VpSkeleton::kRebasedPlanes, VpSkeleton::AcquireForm::Gpu,
+					VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP38OwnerFill())
+					== VpSkeleton::SkeletonMemo::Registration::Registered, L"Register P38 kRebasedPlanes");
+
+				// Deliberately do NOT offer seq=72 to P13: proves stage=RebasedStage() reads exclusively from P38 kRebasedPlanes!
+				pl_frame rebasedSrc = src;
+				rebasedSrc.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				rebasedSrc.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				rebasedSrc.repr.bits.sample_depth = 16;
+				rebasedSrc.repr.bits.color_depth = 10;
+				rebasedSrc.repr.bits.bit_shift = 6;
+				VpRebase::OwnerFills::PublishRebasedPlanes(&rig, 72u, rebasedSrc, 0, 1u);
+
+				ChromaUpscale::Gpu::CflModule modRebased;
+				ChromaUpscale::Gpu::Params gpR;
+				gpR.settings.mode = ChromaUpscale::Mode::Cfl;
+				gpR.active = crop239;
+				gpR.cfl.grainGuard = true;
+				gpR.memo = &rig.memo;
+				gpR.seq = 72u;
+				gpR.stage = VpRebase::OwnerFills::RebasedStage();
+				gpR.enableMemoCropAndPackedChroma = true;
+
+				pl_frame outR{};
+				Assert::IsTrue(modRebased.Apply(gpu, dev.dispatch, rebasedSrc, gpR, outR), Wide(modRebased.LastError()).c_str());
+				Assert::AreEqual(1ull, rig.owner.ChromaPairComputes(),
+					L"Post-SourceRebase P38 2.39:1 CfL must execute packed ChromaPairVariantFor on kRebasedPlanes");
+
+				std::vector<uint16_t> rawR;
+				int ncR = 0;
+				Assert::IsTrue(DownloadRaw(gpu, outR.planes[1].texture, rawR, ncR));
+				Plane gotCbR(outR.planes[1].texture->params.w, outR.planes[1].texture->params.h);
+				Plane gotCrR(gotCbR.w, gotCbR.h);
+				for (size_t i = 0; i < gotCbR.v.size(); ++i)
+				{
+					gotCbR.v[i] = rawR[i * ncR] / 64.0;
+					gotCrR.v[i] = rawR[i * ncR + 1] / 64.0;
+				}
+				Assert::IsTrue(MaxDiff(gotCbR, refCrop.cb) <= 0.05 && MaxDiff(gotCrR, refCrop.cr) <= 0.05,
+					L"Post-SourceRebase P38 2.39:1 CfL must match independent CPU ChromaCfl model within 0.05 codes");
+
+				// Mandatory negative control: asking stage = 0 on seq=72 (where only P38 was published, not P13) MUST refuse visibly!
+				ChromaUpscale::Gpu::Params gpWrongStage = gpR;
+				gpWrongStage.stage = 0;
+				pl_frame outFail{};
+				Assert::IsFalse(modRebased.Apply(gpu, dev.dispatch, rebasedSrc, gpWrongStage, outFail),
+					L"Negative control: stage=0 without P13 offer must refuse visibly instead of silently bypassing grain guard");
+
+				modRebased.Release(gpu);
+				VpRebase::OwnerFills::NoteRebaseRelease(&rig);
+			}
+
+			// 3) Mandatory crop-origin alignment negative control: feeding uncropped (0,0)-origin active=full vs active=crop239
+			//    diverges strongly (> 1.0 code) inside the active picture near y = 16 due to the contaminated bar rows!
+			const ChromaUpscale::Result refUncropped = RunModel(sc, sx, sy, ActiveRect());
+			ChromaUpscale::Rect cropInFull{ 0, 16, W, 96 };
+			const Plane uncroppedSliceCb = ChromaUpscale::CropPlane(refUncropped.cb, cropInFull);
+			const Plane croppedSliceCb = ChromaUpscale::CropPlane(refCrop.cb, cropInFull);
+			Assert::IsTrue(MaxDiff(uncroppedSliceCb, croppedSliceCb) > 1.0,
+				L"Negative control: uncropped full-plane CfL bleeds contaminated 2.39:1 bar rows by >1.0 code into active picture");
+
+			pl_tex_destroy(gpu, &chromaTex);
+			pl_tex_destroy(gpu, &lumaTex);
 		}
 	};
 

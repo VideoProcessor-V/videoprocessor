@@ -1438,6 +1438,66 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1.0f - std::exp(-1.0f), rel24, 1e-4f, L"24 Hz smooth-release after 250 ms == 1 - exp(-1)");
 			Assert::AreEqual(rel24, rel60, 1e-4f, L"24 Hz vs 60 Hz smooth-release framerate invariance");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BAffineZoomRollZeroFalseShearDilatedKernelsAndAntiringSlackCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BAffineZoomRollZeroFalseShearDilatedKernelsAndAntiringSlackCpu)
+		{
+			// 1) 2nd-order affine-invariant discontinuity returns exact 0.0f on radial zoom + camera roll,
+			//    whereas 1st-order MotionShearSpeed (same-input negative control) fires large false shear!
+			const int bw = 9, bh = 9;
+			std::vector<float> affineField(static_cast<size_t>(bw * bh * 4), 0.0f);
+			for (int y = 0; y < bh; ++y)
+			{
+				for (int x = 0; x < bw; ++x)
+				{
+					const float dx = static_cast<float>(x - 4);
+					const float dy = static_cast<float>(y - 4);
+					float* c = &affineField[(static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)) * 4u];
+					c[0] = 3.2f * dx - 2.4f * dy + 1.5f; // zoom + roll + pan
+					c[1] = 2.4f * dx + 3.2f * dy - 0.8f;
+					c[2] = 1.0f;
+				}
+			}
+			const float cropH = 240.0f, dt = 1.0f / 24.0f;
+			const float discAffine = AdaptiveDownscale::MotionAffineDiscontinuitySpeed(affineField.data(), bw, bh, 4, 4, cropH, dt);
+			const float shearFirstOrder = AdaptiveDownscale::MotionShearSpeed(affineField.data(), bw, bh, 4, 4, cropH, dt);
+			Assert::AreEqual(0.0f, discAffine, 1e-6f, L"2nd-order affine discontinuity must be 0.0 on pure radial zoom + camera roll");
+			Assert::IsTrue(shearFirstOrder > 0.35f, L"Negative control: 1st-order shear fires >0.35 screenH/s false shear on zoom + roll");
+
+			// True foreground object step edge at x >= 5: 2nd-order discontinuity fires strongly (> 0.50f)!
+			std::vector<float> stepField(static_cast<size_t>(bw * bh * 4), 0.0f);
+			for (int y = 0; y < bh; ++y)
+			{
+				for (int x = 0; x < bw; ++x)
+				{
+					float* c = &stepField[(static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)) * 4u];
+					c[0] = (x >= 5) ? 14.0f : 0.0f;
+					c[2] = 1.0f;
+				}
+			}
+			const float discStep = AdaptiveDownscale::MotionAffineDiscontinuitySpeed(stepField.data(), bw, bh, 4, 4, cropH, dt);
+			Assert::IsTrue(discStep > 0.50f, L"2nd-order discontinuity must detect genuine foreground object boundary strongly");
+
+			// 2) Dilated Lanczos3 (blur = 8/7) & Mitchell safe kernels vs cardinal Lanczos3 negative control:
+			ScalerKernels::Spec dilSpec{};
+			Assert::IsTrue(ScalerKernels::ParseToken("lanczos3_dilated", dilSpec));
+			Assert::AreEqual(8.0 / 7.0, dilSpec.blur, 1e-12);
+			Assert::AreEqual(3.0 * (8.0 / 7.0), ScalerKernels::Radius(dilSpec), 1e-12);
+			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(dilSpec));
+			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(ScalerKernels::DilatedLanczos3AliasSafe()));
+			Assert::IsTrue(ScalerKernels::IsAliasSafeKind(ScalerKernels::MitchellAliasSafe()));
+
+			ScalerKernels::Spec cardLanczos{};
+			Assert::IsTrue(ScalerKernels::ParseToken("lanczos3", cardLanczos));
+			Assert::IsFalse(ScalerKernels::IsAliasSafeKind(cardLanczos), L"Negative control: undilated cardinal Lanczos3 is not alias-safe");
+
+			// 3) Quadrature P10g + P14 q_eff anti-ringing slack law:
+			Assert::AreEqual(0.8f, ScalerPass::EffectiveAntiring(0.8f, 0.0f, 0.0f), 1e-7f, L"Zero noise/quant must stay bit-identical");
+			const float arNoisy = ScalerPass::EffectiveAntiring(0.8f, 0.0004f, 0.01f);
+			Assert::IsTrue(arNoisy < 0.72f && arNoisy > 0.0f, L"Non-zero P10g grain variance + P14 q_eff must relax anti-ringing clamp");
+		}
 	};
 
 	// =================================================================================================
@@ -3647,6 +3707,198 @@ namespace VideoProcessorTest
 				Assert::IsTrue(grainNlsFullRepeat <= 1e-5f,
 					(L"S4-H1 (2B): repeat frame full-frame NLS grain map parity failed, diff=" +
 						std::to_wstring(grainNlsFullRepeat)).c_str());
+			}
+
+			rig.fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BZoomRollZeroShearP17DefocusGateAndNormalProjectedPhaseGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BZoomRollZeroShearP17DefocusGateAndNormalProjectedPhaseGpu)
+		{
+			WarpRig rig;
+			Assert::IsTrue(rig.Create(), L"Could not create libplacebo WARP test device");
+			std::string log;
+			rig.fixture.CaptureLog(&log);
+
+			const int sw = 128, sh = 128, ow = 256, oh = 256;
+			const int bw = sw / 16, bh = sh / 16; // 8 x 8 motion blocks
+			pl_tex trust = rig.Trust(1.0f);
+			pl_tex src = rig.TexturedUnorm16(sw, sh);
+
+			// 1) GPU 2nd-order ad_axis_disc2: radial zoom + roll has 0.0 false shear at center block (4,4) (v=(0,0) -> m_env == 0),
+			//    whereas a velocity step edge at x >= 5 produces high m_env (> 0.50)!
+			{
+				pl_tex zoomRollField = rig.Field(bw, bh, [](int x, int y, float* c) {
+					const float dx = static_cast<float>(x - 4);
+					const float dy = static_cast<float>(y - 4);
+					c[0] = 2.0f * dx - 1.5f * dy;
+					c[1] = 1.5f * dx + 2.0f * dy;
+					c[2] = 1.0f;
+				});
+				pl_tex stepEdgeField = rig.Field(bw, bh, [](int x, int, float* c) {
+					c[0] = (x >= 5) ? 10.0f : 0.0f;
+					c[1] = 0.0f;
+					c[2] = 1.0f;
+				});
+
+				AdaptiveDownscale::Settings st;
+				st.motionStrength = 1.0f;
+				st.motionSmoothMs = 0.0f;
+				AdaptiveDownscale::Upscale up;
+				up.on = true;
+				up.nativeWidth = static_cast<float>(sw);
+				up.nativeHeight = static_cast<float>(sh);
+
+				AdaptiveDownscale::Module modZoom;
+				modZoom.hostReadableMap = true;
+				modZoom.SetFrame(st, 1, 1.0f / 24.0f);
+				modZoom.SetUpscale(up);
+				AdaptiveDownscale::Motion mz;
+				mz.field = zoomRollField; mz.frameTrust = trust;
+				mz.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				modZoom.SetMotion(mz);
+				(void)rig.RenderFloat32(src, ow, oh, { modZoom.Measure(), modZoom.Blend() });
+				const std::vector<float> zoomMap = rig.ReadRgba32f(modZoom.MotionMap());
+				Assert::AreEqual(1.0f, zoomMap[(4u * bw + 4u) * 4u + 0u], 1e-5f,
+					L"GPU MOTION_BODY ad_axis_disc2 must keep m_env == 1.0 (zero false shear) at radial zoom + roll center (4,4)");
+				// Verify RGBA channel layout (m_env, conf, vx, vy) at block (6, 4): vx = 4.0, vy = 3.0!
+				Assert::AreEqual(4.0f, zoomMap[(4u * bw + 6u) * 4u + 2u], 1e-2f, L"MotionMap.b must carry vx in source px/frame");
+				Assert::AreEqual(3.0f, zoomMap[(4u * bw + 6u) * 4u + 3u], 1e-2f, L"MotionMap.a must carry vy in source px/frame");
+				modZoom.Release();
+
+				AdaptiveDownscale::Module modStep;
+				modStep.hostReadableMap = true;
+				modStep.SetFrame(st, 1, 1.0f / 24.0f);
+				modStep.SetUpscale(up);
+				AdaptiveDownscale::Motion ms = mz;
+				ms.field = stepEdgeField;
+				modStep.SetMotion(ms);
+				(void)rig.RenderFloat32(src, ow, oh, { modStep.Measure(), modStep.Blend() });
+				const std::vector<float> stepMap = rig.ReadRgba32f(modStep.MotionMap());
+				Assert::IsTrue(stepMap[(4u * bw + 4u) * 4u + 0u] < 0.50f,
+					L"Positive control: genuine foreground velocity step at x=5 must drop m_env < 0.50 at neighbor (4,4)");
+				modStep.Release();
+			}
+
+			// 2) P17 OpticalDefocusGate folded into MOTION_BODY (0 added CBVs in BLEND_BODY, <= 14 D3D11 CBVs):
+			//    Left half sharp focus (defocus=0.0, conf=1.0 -> MotionMap.g == 1.0), right half bokeh (defocus=0.9, conf=1.0 -> ~0.10).
+			{
+				pl_tex slowPan = rig.Field(bw, bh, [](int, int, float* c) {
+					c[0] = 0.5f; c[1] = 0.0f; c[2] = 1.0f;
+				});
+				std::vector<uint16_t> focusRG16(static_cast<size_t>(bw * bh * 2), 0u);
+				for (int y = 0; y < bh; ++y)
+				{
+					for (int x = 0; x < bw; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(bw) + static_cast<size_t>(x)) * 2u;
+						focusRG16[idx + 0u] = (x >= bw / 2) ? static_cast<uint16_t>(std::lround(0.90 * 65535.0)) : 0u;
+						focusRG16[idx + 1u] = 65535u;
+					}
+				}
+				AdaptiveDownscale::Settings st;
+				st.motionStrength = 1.0f;
+				st.motionSmoothMs = 0.0f;
+				AdaptiveDownscale::Upscale up;
+				up.on = true;
+				up.nativeWidth = static_cast<float>(sw);
+				up.nativeHeight = static_cast<float>(sh);
+
+				AdaptiveDownscale::Module modFocus;
+				modFocus.hostReadableMap = true;
+				modFocus.SetFrame(st, 2, 1.0f / 24.0f);
+				modFocus.SetUpscale(up);
+				AdaptiveDownscale::Motion mf;
+				mf.field = slowPan; mf.frameTrust = trust;
+				mf.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+				mf.focusRG16 = focusRG16; mf.focusW = bw; mf.focusH = bh;
+				mf.physicsPhase = true;
+				modFocus.SetMotion(mf);
+				const std::vector<float> outFocus = rig.RenderFloat32(src, ow, oh, { modFocus.Measure(), modFocus.Blend() });
+				Assert::AreEqual(0ull, modFocus.Failures(), L"AD_FOCUS_TEX + AD_PHYSICS_PHASE + ParamSsboPool must render with 0 failures");
+				const std::vector<float> fmap = rig.ReadRgba32f(modFocus.MotionMap());
+				const float mEnvSharpLeft = fmap[(4u * bw + 1u) * 4u + 0u];
+				const float mEnvBokehRight = fmap[(4u * bw + 6u) * 4u + 0u];
+				Assert::AreEqual(1.0f, mEnvSharpLeft, 1e-2f, L"In-focus region must retain full m_env 1.0");
+				Assert::AreEqual(0.10f, mEnvBokehRight, 2e-2f, L"Bokeh region (d=0.9, c=1.0) must fold OpticalDefocusGate=0.10 into MotionMap.r");
+				modFocus.Release();
+
+				// Same-input negative control without focusRG16: right half keeps MotionMap.g == 1.0 and diverges in rendered pixels!
+				AdaptiveDownscale::Module modNoFocus;
+				modNoFocus.hostReadableMap = true;
+				modNoFocus.SetFrame(st, 2, 1.0f / 24.0f);
+				modNoFocus.SetUpscale(up);
+				AdaptiveDownscale::Motion mnf = mf;
+				mnf.focusRG16.clear(); mnf.focusW = 0; mnf.focusH = 0;
+				modNoFocus.SetMotion(mnf);
+				const std::vector<float> outNoFocus = rig.RenderFloat32(src, ow, oh, { modNoFocus.Measure(), modNoFocus.Blend() });
+				float rightHalfDiff = 0.0f;
+				for (int y = 24; y < oh - 24; ++y)
+					for (int x = ow / 2 + 16; x < ow - 16; ++x)
+						rightHalfDiff = (std::max)(rightHalfDiff, std::fabs(outFocus[(static_cast<size_t>(y) * ow + x) * 4u] - outNoFocus[(static_cast<size_t>(y) * ow + x) * 4u]));
+				Assert::IsTrue(rightHalfDiff > 1e-3f, L"Negative control: P17 defocus gate must measurably protect bokeh half from motion softening");
+				modNoFocus.Release();
+			}
+
+			// 3) AD_PHYSICS_PHASE normal-projected cos^2(pi*delta_perp)*sinc^2: vertical stripes (horizontal gradient only)
+			//    stay sharp under pure vertical pan (v parallel to edge -> delta_perp == 0) vs horizontal pan (v perp to edge -> delta_perp == 0.5)!
+			{
+				pl_tex vStripes = rig.FloatPicture(sw, sh, [](int x, int, float* p) {
+					const float v = 0.50f + 0.30f * std::sin(static_cast<float>(x) * 1.35f);
+					p[0] = p[1] = p[2] = v; p[3] = 1.0f;
+				});
+				pl_tex panParallelY = rig.Field(bw, bh, [](int, int, float* c) {
+					c[0] = 0.0f; c[1] = 2.5f; c[2] = 1.0f; // parallel to vertical stripes!
+				});
+				pl_tex panPerpX = rig.Field(bw, bh, [](int, int, float* c) {
+					c[0] = 2.5f; c[1] = 0.0f; c[2] = 1.0f; // perpendicular to vertical stripes (sub-pixel phase 0.5)!
+				});
+
+				const std::vector<float> sharpRef = rig.RenderFloat32(vStripes, ow, oh, {}, &pl_filter_lanczos);
+				AdaptiveDownscale::Settings st;
+				st.motionStrength = 1.0f;
+				st.motionSmoothMs = 0.0f;
+				AdaptiveDownscale::Upscale up;
+				up.on = true;
+				up.nativeWidth = static_cast<float>(sw);
+				up.nativeHeight = static_cast<float>(sh);
+
+				auto renderPhysics = [&](pl_tex fld) -> std::vector<float>
+				{
+					AdaptiveDownscale::Module mod;
+					// Production MotionMap without hostReadableMap uses 16-bit float RGBA16F!
+					mod.SetFrame(st, 3, 1.0f / 24.0f);
+					mod.SetUpscale(up);
+					AdaptiveDownscale::Motion mp;
+					mp.field = fld; mp.frameTrust = trust;
+					mp.sourceCrop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+					mp.physicsPhase = true; mp.shutterDuty = 0.5f;
+					mod.SetMotion(mp);
+					const std::vector<float> out = rig.RenderFloat32(vStripes, ow, oh, { mod.Measure(), mod.Blend() }, &pl_filter_lanczos);
+					Assert::IsNotNull(mod.MotionMap());
+					Assert::AreEqual(16, mod.MotionMap()->params.format->component_depth[0],
+						L"Production AdaptiveDownscale MotionMap must allocate 16-bit float RGBA16F");
+					mod.Release();
+					return out;
+				};
+
+				const std::vector<float> outParallel = renderPhysics(panParallelY);
+				const std::vector<float> outPerp = renderPhysics(panPerpX);
+				double errParallel = 0.0, errPerp = 0.0;
+				for (int y = 32; y < oh - 32; ++y)
+				{
+					for (int x = 32; x < ow - 32; ++x)
+					{
+						const size_t i = (static_cast<size_t>(y) * ow + x) * 4u;
+						errParallel += std::fabs(outParallel[i] - sharpRef[i]);
+						errPerp += std::fabs(outPerp[i] - sharpRef[i]);
+					}
+				}
+				Assert::IsTrue(errPerp > 3.0 * errParallel + 1.0,
+					L"Normal-projected physics phase law must soften edge-perpendicular half-texel motion >3x more than edge-parallel motion");
 			}
 
 			rig.fixture.CaptureLog(nullptr);

@@ -463,6 +463,32 @@ namespace Route4kTestsNs
 			Assert::IsTrue(fb.reason.rfind("4K route: off (", 0) == 0,
 				(L"Fallback reason must start with '4K route: off (', got: " + Wide(fb.reason)).c_str());
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BOriginalPathwayZeroDispatchAndKernelBlurInequalityCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BOriginalPathwayZeroDispatchAndKernelBlurInequalityCpu)
+		{
+			// 1) OriginalPathway must keep Route4k completely off (0 dispatches, factor 1.0).
+			Route4k::Config cfgOrig;
+			cfgOrig.mode = Route4k::Mode::Always4k;
+			const Route4k::PlanResult dOrig = Route4k::Plan(1920, 1080, 1920, 1080, 3840, 2160, false, true, true, cfgOrig);
+			Assert::IsFalse(dOrig.shouldRun, L"OriginalPathway must keep Route4k::Plan inactive");
+
+			Route4k::Module mod;
+			Assert::AreEqual(0ull, mod.MotionDispatches(), L"Fresh Route4k::Module must issue 0 motion dispatches");
+
+			// 2) Dilated Lanczos3 (blur = 8/7) vs cardinal Lanczos3 (EffectiveBlur = 1.0, libplacebo default blur = 0.0):
+			const ScalerKernels::Spec dil = ScalerKernels::DilatedLanczos3AliasSafe();
+			ScalerKernels::Spec card{};
+			Assert::IsTrue(ScalerKernels::ParseToken("lanczos3", card));
+			Assert::AreEqual(8.0 / 7.0, ScalerKernels::EffectiveBlur(dil), 1e-9);
+			Assert::AreEqual(1.0, ScalerKernels::EffectiveBlur(card), 1e-9);
+			const pl_filter_config fcDil = ScalerPass::FilterConfig(dil);
+			const pl_filter_config fcCard = ScalerPass::FilterConfig(card);
+			Assert::AreEqual(static_cast<float>(8.0 / 7.0), fcDil.blur, 1e-6f);
+			Assert::AreEqual(0.0f, fcCard.blur, 1e-6f);
+		}
 	};
 
 	TEST_CLASS(Route4kGpuTests)
@@ -3582,6 +3608,162 @@ namespace Route4kTestsNs
 			std::vector<float> pxRec;
 			Assert::IsTrue(DownloadFloats(gpu, outRec.planes[0].texture, pxRec));
 			Assert::IsTrue(maxDiff(pxRec, refMitchell) <= 2e-4f, L"NEW-04: recovered mitchell frame renders Mitchell accurately");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step6BPhysicsPhaseSourceNyquistGateP17FocusAndFloatCodeUnitGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step6BPhysicsPhaseSourceNyquistGateP17FocusAndFloatCodeUnitGpu)
+		{
+			GpuDevice rig;
+			Assert::IsTrue(rig.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = rig.Gpu();
+
+			const pl_fmt f32Fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_BLITTABLE));
+			const pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(f32Fmt);
+			Assert::IsNotNull(rgba32f);
+
+			// 1) B-13 Float CodeUnit bit-shift preservation check:
+			{
+				const float one = 0.5f;
+				pl_tex_params tp{};
+				tp.w = 4; tp.h = 4; tp.format = f32Fmt; tp.sampleable = true; tp.initial_data = &one;
+				TexGuard fltTex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(fltTex.tex);
+
+				pl_bit_encoding zeroBits{};
+				Assert::AreEqual(1.0 / 1023.0, VpvGpu::CodeUnit(fltTex.tex, zeroBits, 10), 1e-12,
+					L"Pure nominal float texture (sample_depth==0) must keep 1/(2^colorDepth - 1)");
+
+				pl_bit_encoding p010Bits{};
+				p010Bits.sample_depth = 16; p010Bits.color_depth = 10; p010Bits.bit_shift = 6;
+				Assert::AreEqual(64.0 / 65535.0, VpvGpu::CodeUnit(fltTex.tex, p010Bits, 10), 1e-12,
+					L"Float-resampled P010 (sample_depth=16, bit_shift=6) must preserve 64/65535 LSB scale");
+
+				pl_bit_encoding p012Bits{};
+				p012Bits.sample_depth = 16; p012Bits.color_depth = 12; p012Bits.bit_shift = 4;
+				Assert::AreEqual(16.0 / 65535.0, VpvGpu::CodeUnit(fltTex.tex, p012Bits, 12), 1e-12,
+					L"Float-resampled P012 (sample_depth=16, bit_shift=4) must preserve 16/65535 LSB scale");
+			}
+
+			// 2) Route4k::Module::Apply with P14g SourceNyquistGate (codedRatio=0.5 vs native 1.0), 16-bit RGBA16F motionMap,
+			//    R4K_PHYSICS_MOTION, P17 focusRG16, and edgeIsStageEightBit normalization:
+			const int sw = 64, sh = 64;
+			std::vector<float> srcY(static_cast<size_t>(sw * sh), 0.5f);
+			for (int y = 0; y < sh; ++y)
+				for (int x = 0; x < sw; ++x)
+					srcY[static_cast<size_t>(y * sw + x)] = 0.50f + 0.35f * std::sin(static_cast<float>(x) * 2.55f) * std::cos(static_cast<float>(y) * 2.35f);
+
+			pl_tex_params yp{};
+			yp.w = sw; yp.h = sh; yp.format = f32Fmt; yp.sampleable = true; yp.storable = true; yp.blit_src = true; yp.initial_data = srcY.data();
+			TexGuard lumaTex(gpu, pl_tex_create(gpu, &yp));
+			Assert::IsNotNull(lumaTex.tex);
+
+			const int bw = sw / 16, bh = sh / 16; // 4 x 4 blocks
+			std::vector<float> edge8Bit(static_cast<size_t>(bw * bh), 128.0f); // 4-sum 8-bit EdgeMapStageKey codes -> *0.25 = 32.0 inside [8, 40]
+			std::vector<float> p10gZero(static_cast<size_t>(bw * bh), 0.0f);
+			std::vector<float> fieldPan(static_cast<size_t>(bw * bh * 4), 0.0f);
+			for (int i = 0; i < bw * bh; ++i)
+			{
+				fieldPan[static_cast<size_t>(i * 4 + 0)] = 0.20f; // 0.20 px/f on 64px @ 24fps = 0.075 H/s < speedLo (0.10)
+				fieldPan[static_cast<size_t>(i * 4 + 2)] = 1.0f;
+			}
+			pl_tex_params ep{};
+			ep.w = bw; ep.h = bh; ep.format = f32Fmt; ep.sampleable = true; ep.initial_data = edge8Bit.data();
+			TexGuard edgeTex(gpu, pl_tex_create(gpu, &ep));
+			ep.initial_data = p10gZero.data();
+			TexGuard p10gTex(gpu, pl_tex_create(gpu, &ep));
+
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true; fp.initial_data = fieldPan.data();
+			TexGuard fieldTex(gpu, pl_tex_create(gpu, &fp));
+			const float trustVal = 1.0f;
+			pl_tex_params trp{};
+			trp.w = 1; trp.h = 1; trp.format = f32Fmt; trp.sampleable = true; trp.initial_data = &trustVal;
+			TexGuard trustTex(gpu, pl_tex_create(gpu, &trp));
+
+			pl_frame srcFrame{};
+			srcFrame.num_planes = 1;
+			srcFrame.planes[0].texture = lumaTex.tex;
+			srcFrame.planes[0].components = 1;
+			srcFrame.planes[0].component_mapping[0] = 0;
+			srcFrame.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			srcFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			srcFrame.repr.levels = PL_COLOR_LEVELS_FULL;
+
+			Route4k::Config cfg;
+			cfg.mode = Route4k::Mode::Always4k;
+			Assert::IsTrue(ScalerKernels::ParseToken("lanczos3", cfg.sharpFilter));
+			cfg.safeFilter = ScalerKernels::DilatedLanczos3AliasSafe();
+			cfg.wBase = 0.5f;
+			const Route4k::PlanResult plan = Route4k::Plan(sw, sh, sw, sh, sw * 2, sh * 2, false, true, false, cfg);
+			Assert::IsTrue(plan.shouldRun);
+
+			auto runRoute = [&](float codedRatio, uint64_t seq) -> std::vector<float>
+			{
+				Route4k::Module mod;
+				Route4kGuard guard(gpu, mod);
+				Route4k::Terms terms;
+				terms.liveTermsRequested = true;
+				terms.edgeTex = edgeTex.tex;
+				terms.edgeIsStageEightBit = true;
+				terms.p10gTex = p10gTex.tex;
+				terms.field = fieldTex.tex;
+				terms.frameTrust = trustTex.tex;
+				terms.sequence = seq;
+				terms.deliveredW = sw;
+				terms.deliveredH = sh;
+				terms.frameSeconds = 1.0f / 24.0f;
+				terms.motionStrength = 1.0f;
+				terms.physicsMotion = true;
+				terms.shutterDuty = 0.5f;
+				terms.codedRatioX = codedRatio;
+				terms.codedRatioY = codedRatio;
+				terms.quantStepCodes10 = 4.0f;
+				terms.grainVarianceCodes10 = 2.0f;
+				terms.focusW = bw; terms.focusH = bh;
+				terms.focusRG16.assign(static_cast<size_t>(bw * bh * 2), 0u);
+
+				pl_frame out{};
+				Assert::IsTrue(mod.Apply(gpu, rig.dispatch, srcFrame, plan, cfg, out, 0, terms), Wide(mod.LastError()).c_str());
+				Assert::IsNotNull(mod.ActiveMotionMap());
+				Assert::AreEqual(16, mod.ActiveMotionMap()->params.format->component_depth[0],
+					L"Route4k MotionMap must allocate 16-bit float RGBA16F");
+				std::vector<float> px;
+				Assert::IsTrue(DownloadFloats(gpu, out.planes[0].texture, px));
+				return px;
+			};
+
+			// Reference pure dilated alias-safe branch:
+			ScalerPass::Module safeMod;
+			ScalerGuard safeGuard(gpu, safeMod);
+			ScalerPass::Settings safeSet;
+			safeSet.filter = cfg.safeFilter;
+			safeSet.antiring = cfg.safeAntiring;
+			safeSet.quantStep = 4.0f / 1023.0f;
+			safeSet.grainVarianceNb = 2.0f / (1023.0f * 1023.0f);
+			ScalerPass::Source safeSrc{ lumaTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
+			pl_tex safeTex = nullptr;
+			Assert::IsTrue(safeMod.Apply(gpu, rig.dispatch, safeSrc, sw * 2, sh * 2, safeSet, safeTex), Wide(safeMod.LastError()).c_str());
+			Assert::IsNotNull(safeTex);
+			std::vector<float> safeRef;
+			Assert::IsTrue(DownloadFloats(gpu, safeTex, safeRef));
+
+			const std::vector<float> pxNative = runRoute(1.0f, 501u);
+			const std::vector<float> pxAlreadyUpscaled = runRoute(0.30f, 502u); // rho=0.30 <= 1/R (1/3 for Lanczos3) -> SourceNyquistGate = 0 -> forces w = 0 (safe branch)!
+
+			float errGatedVsSafe = 0.0f, diffNativeVsSafe = 0.0f;
+			for (size_t i = 0; i < safeRef.size(); ++i)
+			{
+				errGatedVsSafe = (std::max)(errGatedVsSafe, std::fabs(pxAlreadyUpscaled[i] - safeRef[i]));
+				diffNativeVsSafe = (std::max)(diffNativeVsSafe, std::fabs(pxNative[i] - safeRef[i]));
+			}
+			Assert::IsTrue(errGatedVsSafe <= 5e-4f,
+				L"P14g SourceNyquistGate (codedRatio=0.30 <= 1/3 for Lanczos3) must clamp sharp weight w to 0.0 (dilated alias-safe kernel)");
+			Assert::IsTrue(diffNativeVsSafe > 5e-3f,
+				L"Positive control: native Nyquist source (codedRatio=1.0) must engage sharp Lanczos branch (>5e-3 divergence from safe)");
 		}
 	};
 }
