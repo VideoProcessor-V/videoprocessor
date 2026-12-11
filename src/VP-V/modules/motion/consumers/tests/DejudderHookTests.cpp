@@ -4323,5 +4323,113 @@ namespace VideoProcessorTest
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BRenderedWarpAdvectsFastObjectCapsuleInsteadOfStaticHoldFreeze)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BRenderedWarpAdvectsFastObjectCapsuleInsteadOfStaticHoldFreeze)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 192, height = 112;
+			const pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+			const pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(rgba32f);
+			Assert::IsNotNull(r32f);
+
+			// Cached frame A: background horizontal gradient + bright shutter-blurred sports ball at p0 = (72, 56), half-chord (8, 0), r = 4.
+			std::vector<float> srcPx(static_cast<size_t>(width * height * 4), 1.0f);
+			for (int y = 0; y < height; ++y)
+			{
+				for (int x = 0; x < width; ++x)
+				{
+					float v = 0.15f + 0.20f * (static_cast<float>(x) / static_cast<float>(width));
+					const float dx = (static_cast<float>(x) + 0.5f) - 72.0f;
+					const float dy = (static_cast<float>(y) + 0.5f) - 56.0f;
+					const float t = (std::max)(-1.0f, (std::min)(1.0f, dx / 8.0f));
+					if (std::hypot(dx - t * 8.0f, dy) <= 4.0f)
+						v = 0.95f;
+					float* p = &srcPx[(static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 4u];
+					p[0] = p[1] = p[2] = v;
+					p[3] = 1.0f;
+				}
+			}
+
+			pl_tex_params cp{};
+			cp.w = width; cp.h = height; cp.format = rgba32f; cp.sampleable = true; cp.initial_data = srcPx.data();
+			pl_tex cachedTex = pl_tex_create(gpu, &cp);
+			Assert::IsNotNull(cachedTex);
+
+			const int bw = width / 16, bh = height / 16;
+			std::vector<float> fieldData(static_cast<size_t>(bw * bh * 4), 0.0f);
+			for (int i = 0; i < bw * bh; ++i)
+			{
+				fieldData[static_cast<size_t>(i) * 4u + 0u] = -4.0f; // background pans left by 4 px
+				fieldData[static_cast<size_t>(i) * 4u + 2u] = 1.0f;  // trusted
+			}
+			pl_tex_params fp{};
+			fp.w = bw; fp.h = bh; fp.format = rgba32f; fp.sampleable = true; fp.initial_data = fieldData.data();
+			pl_tex fieldTex = pl_tex_create(gpu, &fp);
+			const float trustVal = 1.0f;
+			pl_tex_params tp{};
+			tp.w = 1; tp.h = 1; tp.format = r32f; tp.sampleable = true; tp.initial_data = &trustVal;
+			pl_tex trustTex = pl_tex_create(gpu, &tp);
+
+			Dejudder::Settings warpSettings;
+			warpSettings.holdFeatherPx = 4.0f;
+
+			// 1) Negative control: legacy static Geometry::holds freezes the ball at p0=(72, 56) while leaving pShift=(104, 56) empty!
+			DejudderRendered::Geometry legacyHoldGeo;
+			legacyHoldGeo.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+			legacyHoldGeo.targetCrop = legacyHoldGeo.sourceCrop;
+			legacyHoldGeo.holds[0] = { 58.0f, 48.0f, 86.0f, 64.0f };
+			legacyHoldGeo.numHolds = 1;
+
+			DejudderRendered::Warp warpHold(fixture.Log(), gpu, true);
+			pl_tex holdOutTex = nullptr;
+			Assert::IsTrue(warpHold.Run(cachedTex, fieldTex, trustTex, 0.25f, 0.5f, legacyHoldGeo, holdOutTex, nullptr, &warpSettings));
+			std::vector<float> holdPx(static_cast<size_t>(width * height * 4), 0.0f);
+			{
+				pl_tex_transfer_params dl{}; dl.tex = holdOutTex; dl.ptr = holdPx.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+			}
+			Assert::IsTrue(holdPx[(56u * width + 72u) * 4u] > 0.90f && holdPx[(56u * width + 104u) * 4u] < 0.40f,
+				L"Negative control: static Geometry::holds freezes fast object at p0=(72,56) instead of advecting to pShift=(104,56)");
+
+			// 2) Step 5B FastObjectWarpCapsule: advects ball + blur wings smoothly to pShift=(104, 56) and disoccludes p0=(72, 56)!
+			DejudderRendered::Geometry foGeo;
+			foGeo.sourceCrop = legacyHoldGeo.sourceCrop;
+			foGeo.targetCrop = legacyHoldGeo.targetCrop;
+			foGeo.numFastObjects = 1;
+			foGeo.fastObjects[0].p0X = 72.0f; foGeo.fastObjects[0].p0Y = 56.0f;
+			foGeo.fastObjects[0].pShiftX = 104.0f; foGeo.fastObjects[0].pShiftY = 56.0f;
+			foGeo.fastObjects[0].radiusPx = 4.0f;
+			foGeo.fastObjects[0].h0X = 8.0f; foGeo.fastObjects[0].h0Y = 0.0f;
+			foGeo.fastObjects[0].hShiftX = 8.0f; foGeo.fastObjects[0].hShiftY = 0.0f;
+
+			DejudderRendered::Warp warpFo(fixture.Log(), gpu, true);
+			pl_tex foOutTex = nullptr;
+			Assert::IsTrue(warpFo.Run(cachedTex, fieldTex, trustTex, 0.25f, 0.5f, foGeo, foOutTex, nullptr, &warpSettings));
+			std::vector<float> foPx(static_cast<size_t>(width * height * 4), 0.0f);
+			{
+				pl_tex_transfer_params dl{}; dl.tex = foOutTex; dl.ptr = foPx.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+			}
+			Assert::IsTrue(foPx[(56u * width + 104u) * 4u] > 0.90f && foPx[(56u * width + 111u) * 4u] > 0.90f,
+				L"Step 5B FastObjectWarpCapsule must advect ball center (104,56) and blur wing (111,56) to phase shift");
+			Assert::IsTrue(foPx[(56u * width + 72u) * 4u] < 0.40f,
+				L"Step 5B FastObjectWarpCapsule must disocclude vacated p0=(72,56) cleanly without frozen double-ball");
+
+			pl_tex_destroy(gpu, &trustTex);
+			pl_tex_destroy(gpu, &fieldTex);
+			pl_tex_destroy(gpu, &cachedTex);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }

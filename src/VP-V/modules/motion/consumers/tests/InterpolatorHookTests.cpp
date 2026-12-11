@@ -1934,5 +1934,137 @@ if (q.x < size.x && q.y < size.y)
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BFastObjectOrientedShutterCapsuleAndTwoLegBounceDisocclusionGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BFastObjectOrientedShutterCapsuleAndTwoLegBounceDisocclusionGpu)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 256, height = 144;
+			const pl_fmt f32Fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(f32Fmt);
+
+			// Background is static (0.20f) with a subtle horizontal gradient; an elongated shutter-blurred ball bounces off the court:
+			// p0 = (80, 60) -> bounce apex p*(0.5) = (128, 104) -> p1 = (176, 60).
+			// Also place a bright stationary marker at the straight-chord midpoint (128, 60) in BOTH frames so a 1-leg straight chord
+			// mistakenly treats (128, 60) as ball trail while missing the true bounce apex (128, 104)!
+			auto paintCapsule = [](std::vector<float>& img, int w, int h, float cx, float cy, float hx, float hy, float r, float val)
+			{
+				const float len2 = hx * hx + hy * hy;
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const float dx = (static_cast<float>(x) + 0.5f) - cx;
+						const float dy = (static_cast<float>(y) + 0.5f) - cy;
+						const float t = len2 > 1e-4f ? (std::max)(-1.0f, (std::min)(1.0f, (dx * hx + dy * hy) / len2)) : 0.0f;
+						const float d = std::hypot(dx - t * hx, dy - t * hy);
+						if (d <= r)
+							img[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = val;
+					}
+				}
+			};
+
+			std::vector<float> imgA(static_cast<size_t>(width * height), 0.20f);
+			std::vector<float> imgB(static_cast<size_t>(width * height), 0.20f);
+			// Oriented shutter blur wings (hx = 11 px, hy = 0 px, minor radius = 4 px, bright luma = 0.92f).
+			paintCapsule(imgA, width, height, 80.0f, 60.0f, 11.0f, 0.0f, 4.0f, 0.92f);
+			paintCapsule(imgB, width, height, 176.0f, 60.0f, 11.0f, 0.0f, 4.0f, 0.92f);
+
+			auto uploadF32 = [&](const std::vector<float>& src) -> pl_tex
+			{
+				pl_tex_params tp{};
+				tp.w = width; tp.h = height; tp.format = f32Fmt;
+				tp.sampleable = true; tp.storable = true; tp.host_readable = true; tp.initial_data = src.data();
+				return pl_tex_create(gpu, &tp);
+			};
+			struct LocalTexGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				LocalTexGuard(pl_gpu gpuIn, pl_tex t) : g(gpuIn), tex(t) {}
+				~LocalTexGuard() { if (g && tex) pl_tex_destroy(g, &tex); }
+				LocalTexGuard(const LocalTexGuard&) = delete;
+				LocalTexGuard& operator=(const LocalTexGuard&) = delete;
+			};
+			LocalTexGuard texA(gpu, uploadF32(imgA)), texB(gpu, uploadF32(imgB));
+
+			InterpolatorField zeroField;
+			MakeInterpolatorField(gpu, width, height, 1.0f, [](int, int) {
+				return std::array<float, 4>{ 0.0f, 0.0f, 1.0f, 0.0f };
+			}, zeroField);
+
+			Dejudder::Planes pa{}, pb{};
+			pa.luma = texA.tex;
+			pb.luma = texB.tex;
+
+			auto runWithMotion = [&](const Interpolator::Motion& m) -> std::vector<float>
+			{
+				Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+				interp.SetGrain(InterpolationPolicy::Grain::Blend);
+				Dejudder::Planes pout{};
+				Assert::IsTrue(interp.Run(pa, pb, m, 0.5f, InterpolationPolicy::Fallback::Hold, pout),
+					InterpolatorError(interp, log).c_str());
+				std::vector<float> out(static_cast<size_t>(width * height), 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = pout.luma;
+				dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				return out;
+			};
+
+			// 1) Negative control A (no fastObject region): leaves ghosted 0.56f half-amplitude double balls at p0=(80,60) & p1=(176,60),
+			//    and 0.20f empty background at bounce apex (128, 104)!
+			Interpolator::Motion mNoFo = InterpolatorMotion(zeroField);
+			const std::vector<float> outNoFo = runWithMotion(mNoFo);
+			Assert::IsTrue(outNoFo[60u * width + 80u] > 0.50f && outNoFo[60u * width + 176u] > 0.50f,
+				L"Negative control A: without FastObjectRegion, p0 and p1 suffer ghosted double-ball persistence");
+			Assert::AreEqual(0.20f, outNoFo[104u * width + 128u], 1e-3f,
+				L"Negative control A: without FastObjectRegion, bounce apex (128,104) has no ball");
+
+			// 2) Negative control B (disc-only radius=4 without oriented shutter halfAxis): clips the blur wing at x = 128 + 9 = 137!
+			Interpolator::Motion mDiscOnly = InterpolatorMotion(zeroField);
+			mDiscOnly.fastObjectCount = 1;
+			{
+				Interpolator::Motion::FastObjectRegion& r = mDiscOnly.fastObjects[0];
+				r.posX = 128.0f; r.posY = 104.0f;
+				r.radiusPx = 4.0f;
+				r.toPrevX = -48.0f; r.toPrevY = -44.0f;
+				r.toNextX = 48.0f; r.toNextY = -44.0f;
+				r.p0X = 80.0f; r.p0Y = 60.0f;
+				r.p1X = 176.0f; r.p1Y = 60.0f;
+				r.capRadiusPx = 6.0f;
+			}
+			const std::vector<float> outDisc = runWithMotion(mDiscOnly);
+			Assert::AreEqual(0.20f, outDisc[104u * width + 137u], 1e-2f,
+				L"Negative control B: unoriented disc mask clips shutter blur wing at +9 px from center");
+
+			// 3) Step 5B oriented shutter capsule + 2-leg bounce hull: reconstructs BOTH center (128,104) AND blur wing (137,104)
+			//    while cleanly disoccluding vacated p0 (80,60) and p0 blur wing (90,60) back to clean 0.20f background!
+			Interpolator::Motion mStep5B = mDiscOnly;
+			{
+				Interpolator::Motion::FastObjectRegion& r = mStep5B.fastObjects[0];
+				r.halfAxisAlphaX = 11.0f; r.halfAxisAlphaY = 0.0f;
+				r.halfAxisEndX = 11.0f; r.halfAxisEndY = 0.0f;
+				r.hasImpulse = true;
+				r.impulseX = 128.0f; r.impulseY = 104.0f;
+			}
+			const std::vector<float> outStep5B = runWithMotion(mStep5B);
+			Assert::IsTrue(outStep5B[104u * width + 128u] > 0.88f, L"Step 5B must place ball cleanly at bounce apex (128,104)");
+			Assert::IsTrue(outStep5B[104u * width + 137u] > 0.85f, L"Step 5B oriented shutter capsule must preserve +9 px blur wing");
+			Assert::AreEqual(0.20f, outStep5B[60u * width + 80u], 1e-3f, L"Step 5B must disocclude vacated p0 center cleanly from frame B");
+			Assert::AreEqual(0.20f, outStep5B[60u * width + 90u], 1e-3f, L"Step 5B endpoint shutter extension must disocclude p0 blur wing cleanly");
+			Assert::AreEqual(0.20f, outStep5B[60u * width + 176u], 1e-3f, L"Step 5B must disocclude vacated p1 center cleanly from frame A");
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
 	};
 }

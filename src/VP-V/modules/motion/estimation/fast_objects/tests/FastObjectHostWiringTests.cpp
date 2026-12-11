@@ -1772,5 +1772,169 @@ namespace FastObjectHostWiringTestsNs
 			conn.Release();
 			Assert::AreEqual(0, validHits6to10, L"Null QueueWindowBoard must fail closed to effAhead == 0");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BHostSweptMaskVramAccountingAbandonDeviceAndOriginalZeroCost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BHostSweptMaskVramAccountingAbandonDeviceAndOriginalZeroCost)
+		{
+			ComPtr<ID3D11Device> dev1, dev2;
+			ComPtr<ID3D11DeviceContext> ctx1, ctx2;
+			Assert::IsTrue(CreateWarpDevice(dev1, ctx1), L"Primary WARP device must initialize");
+			Assert::IsTrue(CreateWarpDevice(dev2, ctx2), L"Secondary WARP device for T3-10 AbandonDevice check must initialize");
+
+			// 1) OriginalPathway and fastObjects=false negative controls: 0 bytes, 0 demand calls, null swept mask SRV.
+			{
+				RecordingDemand rec;
+				VpvRenderer::Fields origSettings;
+				origSettings.fastObjects = true;
+				origSettings.pipelineOriginalPathway = true;
+
+				FastObjectHostConnection origConn;
+				FastObjectHostConnection::Frame fOrig = MakeHostFrame(&origSettings, true, HostKeyA(), 1u, &rec, {});
+				fOrig.device = dev1.Get();
+				fOrig.context = ctx1.Get();
+				origConn.OnFrame(fOrig);
+
+				ID3D11ShaderResourceView* origSrv = nullptr;
+				ID3D11Texture2D* origTex = nullptr;
+				Assert::IsFalse(origConn.BuildTdSweptMaskForFrame(ctx1.Get(), 1u, 1920, 1080, 0.0f, 0.0f, origSrv, &origTex),
+					L"OriginalPathway must refuse swept-mask build without initializing GPU");
+				Assert::IsNull(origSrv, L"OriginalPathway must emit null swept mask SRV with 0 GPU dispatches");
+				Assert::IsNull(origTex);
+				Assert::AreEqual(0ull, rec.TotalCalls(), L"OriginalPathway must make 0 external demand calls");
+				Assert::AreEqual(0ull, FastObjectsDeclaredVramBytes(), L"OriginalPathway must hold 0 B in VramUsers");
+			}
+
+			// 2) Active D3D11 WARP run -> BuildTdSweptMaskForFrame emits shared R8_UNORM SRV, accounts VRAM,
+			//    refuses frame-mismatched queries, and survives T3-10 device switch via AbandonDevice.
+			const int srcW = 640, srcH = 360;
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 14; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				demand.SetFrame(seq, MakeSyntheticFrame(seq, srcW, srcH, dt, true, 120.0 + 14.0 * t, 180.0, 4.5, 14.0, 0.0, true, false));
+			}
+			demand.SetHighestSealed(14u);
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+			uint64_t lockedSeq = 0u;
+			ID3D11ShaderResourceView* builtSrv = nullptr;
+			ID3D11Texture2D* builtTex = nullptr;
+
+			for (uint64_t seq = 1; seq <= 11; ++seq)
+			{
+				demand.PublishWindow(seq, 3u);
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings; f.host = &hostKey; f.seq = seq; f.nextSeq = seq + 1u;
+				f.sourceWidth = srcW; f.sourceHeight = srcH; f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt; f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u; f.pairVectorsValid = true;
+				f.device = dev1.Get(); f.context = ctx1.Get(); f.demand = &demand;
+				f.windowBoard = demand.WindowBoardOf(&hostKey);
+				conn.OnFrame(f);
+
+				FastObjectTrackSet ts;
+				if (conn.TrackSetForFrame(seq, ts) && ts.diag.validTracks > 0u)
+				{
+					lockedSeq = seq;
+					Assert::IsTrue(conn.BuildTdSweptMaskForFrame(ctx1.Get(), seq, srcW, srcH, 0.0f, 0.0f, builtSrv, &builtTex));
+					Assert::IsNotNull(builtSrv, L"Active locked frame must emit shared R8_UNORM swept-corridor mask SRV");
+					Assert::IsNotNull(builtTex);
+					Assert::IsTrue(conn.TdSweptMaskSrvForFrame(seq) == builtSrv);
+					Assert::IsNull(conn.TdSweptMaskSrvForFrame(seq + 99u), L"Frame-mismatch query must never leak another frame's mask SRV");
+					Assert::IsTrue(FastObjectsDeclaredVramBytes() >= static_cast<uint64_t>((srcW / 16) * ((srcH + 15) / 16)),
+						L"VramUsers must account for FastObjectGpu + swept corridor mask bytes");
+					break;
+				}
+				SimulateEndOfFramePresent(dev1.Get(), ctx1.Get());
+			}
+			Assert::IsTrue(lockedSeq > 0u, L"Live WARP host connection must lock synthetic ball and build GPU swept mask");
+
+			// T3-10 device recreation: switching ID3D11Device* abandons old device COM pointers safely and re-inits on dev2.
+			{
+				const uint64_t nextFrame = lockedSeq + 1u;
+				demand.PublishWindow(nextFrame, 2u);
+				FastObjectHostConnection::Frame f2;
+				f2.settings = &settings; f2.host = &hostKey; f2.seq = nextFrame; f2.nextSeq = nextFrame + 1u;
+				f2.sourceWidth = srcW; f2.sourceHeight = srcH; f2.sourceBits = 10;
+				f2.timestampSec = static_cast<double>(nextFrame) * dt; f2.dtFromPrevSec = dt;
+				f2.resyncGeneration = 2u; f2.pairVectorsValid = true;
+				f2.device = dev2.Get(); f2.context = ctx2.Get(); f2.demand = &demand;
+				f2.windowBoard = demand.WindowBoardOf(&hostKey);
+				conn.OnFrame(f2);
+			}
+
+			conn.Release();
+			Assert::AreEqual(0ull, FastObjectsDeclaredVramBytes(), L"Release() must return VramUsers kUserFastObjects bytes to 0");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BPopulateInterpolatorShutterCapsulesTwoLegImpulseAndCropOffset)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BPopulateInterpolatorShutterCapsulesTwoLegImpulseAndCropOffset)
+		{
+			Assert::AreEqual(4, Interpolator::Motion::kMaxFastObjects, L"Interpolator::Motion::kMaxFastObjects preserves top-4 contract");
+
+			FastObjectTrackSet ts;
+			ts.hasFrame = true;
+			ts.frameIndex = 300u;
+			ts.count = 2u;
+
+			// Track 0: Court-bounce Impulse with shutter blur streak.
+			FastObjectTrack& imp = ts.tracks[0];
+			imp = MakeValidLinearTrack(1u, 400.0f, 520.0f, 120.0f, -40.0f, 8.0f, 0.95f);
+			imp.type = TrajectoryType::Impulse;
+			imp.hasImpulse = true;
+			imp.impulseTau = 0.5f;
+			imp.impulseX = 460.0f;
+			imp.impulseY = 600.0f;
+			imp.streakLenPx = 24.0f;
+			imp.streakAngleRad = 0.30f;
+			imp.flags = TrackFlags::kBlurStretched | TrackFlags::kImpulsePair;
+
+			// Track 1: Curved Ballistic lob with shutter blur streak (instantaneous tangent rotates across phaseT).
+			FastObjectTrack& lob = ts.tracks[1];
+			lob = MakeValidLinearTrack(2u, 800.0f, 400.0f, 100.0f, 20.0f, 7.0f, 0.95f);
+			lob.type = TrajectoryType::Ballistic;
+			lob.pairSeconds = 1.0f;
+			lob.ax = 0.0f;
+			lob.ay = 160.0f;
+			lob.streakLenPx = 20.0f;
+			lob.streakAngleRad = -0.60f;
+			lob.flags = TrackFlags::kBlurStretched;
+
+			Interpolator::Motion mEarly, mLate;
+			Vpv::MotionHost::PopulateInterpolatorFastObjects(&ts, 0.15f, mEarly, 300u, 40.0f, 140.0f);
+			Vpv::MotionHost::PopulateInterpolatorFastObjects(&ts, 0.85f, mLate, 300u, 40.0f, 140.0f);
+			Assert::AreEqual(2, mEarly.fastObjectCount);
+			Assert::AreEqual(2, mLate.fastObjectCount);
+
+			// Impulse vertex & crop-origin subtraction check:
+			const Interpolator::Motion::FastObjectRegion& rImp = mEarly.fastObjects[0];
+			Assert::IsTrue(rImp.hasImpulse, L"2-leg Impulse track must export hasImpulse=true");
+			Assert::AreEqual(420.0f, rImp.impulseX, 1e-4f, L"impulseX must subtract cropOriginX (460 - 40)");
+			Assert::AreEqual(460.0f, rImp.impulseY, 1e-4f, L"impulseY must subtract cropOriginY (600 - 140)");
+			Assert::AreEqual(360.0f, rImp.p0X, 1e-4f);
+			Assert::AreEqual(380.0f, rImp.p0Y, 1e-4f);
+			Assert::IsTrue(std::hypot(rImp.halfAxisAlphaX, rImp.halfAxisAlphaY) > 10.0f,
+				L"Blur-stretched track must export non-zero oriented phase-t shutter half-chord");
+
+			// Ballistic tangent rotation check: ascending early in arc vs descending late in arc!
+			Assert::IsTrue(mEarly.fastObjects[1].halfAxisAlphaY < 0.0f && mLate.fastObjects[1].halfAxisAlphaY > 0.0f,
+				L"Ballistic phase-alpha shutter half-chord must rotate from ascending (vy<0) to descending (vy>0) across arc apex");
+
+			// Negative control: unstretched ball (kBlurStretched absent) exports exact (0, 0) disc half-chords.
+			ts.tracks[0].flags = 0u;
+			ts.tracks[0].streakLenPx = 0.0f;
+			Interpolator::Motion mDisc;
+			Vpv::MotionHost::PopulateInterpolatorFastObjects(&ts, 0.5f, mDisc, 300u, 0.0f, 0.0f);
+			Assert::AreEqual(0.0f, mDisc.fastObjects[0].halfAxisAlphaX, 1e-6f);
+			Assert::AreEqual(0.0f, mDisc.fastObjects[0].halfAxisAlphaY, 1e-6f);
+		}
 	};
 }

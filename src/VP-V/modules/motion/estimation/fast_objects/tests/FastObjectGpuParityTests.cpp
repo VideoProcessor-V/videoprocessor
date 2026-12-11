@@ -24,6 +24,7 @@
 //     4K60 2-Ball Active, and exact allocated VRAM bytes).
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectFallbacks.h>
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectGpu.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/motion/estimation/fast_objects/tests/FastObjectSynthScenes.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
@@ -8125,6 +8126,396 @@ namespace VideoProcessorTest
 			gpu.Release();
 			Assert::AreEqual(static_cast<size_t>(0u), ringUp.AllocatedVramBytes());
 			Assert::AreEqual(static_cast<size_t>(0u), legacyUp.AllocatedVramBytes());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BDirectionalStreak10ChordAndZeroCopySrvParityWithNegativeControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BDirectionalStreak10ChordAndZeroCopySrvParityWithNegativeControls)
+		{
+			using namespace FastObjects;
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"D3D11 WARP CS 5.0 device must be available");
+			ID3D11Device* dev = rig.warp.device.Get();
+			ID3D11DeviceContext* ctx = rig.warp.context.Get();
+
+			const int hw = 320, hh = 180;
+			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+			Config cfg;
+			cfg.enabled = true;
+			cfg.enableChromaResidual = true;
+
+			auto renderHalfTriplet = [&](bool isoLumaChromaOnly,
+				std::vector<float>& yP, std::vector<float>& yC, std::vector<float>& yN,
+				std::vector<float>& cbP, std::vector<float>& cbC, std::vector<float>& cbN,
+				std::vector<float>& crP, std::vector<float>& crC, std::vector<float>& crN)
+			{
+				yP.assign(n, 0.30f); yC.assign(n, 0.30f); yN.assign(n, 0.30f);
+				cbP.assign(n, 0.0f); cbC.assign(n, 0.0f); cbN.assign(n, 0.0f);
+				crP.assign(n, 0.0f); crC.assign(n, 0.0f); crN.assign(n, 0.0f);
+
+				// Camera pans +4 source px/frame (+2 half-px/frame); draw textured turf + long 100-px court line (>32 px chord trigger).
+				auto fillBg = [&](int frameIdx, std::vector<float>& yDst)
+				{
+					const double panHalf = 2.0 * static_cast<double>(frameIdx);
+					for (int y = 0; y < hh; ++y)
+					{
+						for (int x = 0; x < hw; ++x)
+						{
+							const double wx = static_cast<double>(x) + panHalf;
+							const double wy = static_cast<double>(y);
+							double v = 0.30 + 0.025 * std::sin(wx * 0.19) * std::cos(wy * 0.17);
+							if (std::fabs(wy - 52.0) <= 1.2 && wx >= 40.0 && wx <= 260.0)
+								v = 0.82;
+							yDst[static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x)] = static_cast<float>(v);
+						}
+					}
+				};
+				fillBg(0, yP);
+				fillBg(1, yC);
+				fillBg(2, yN);
+
+				// Add an elongated shutter-blurred ball streak moving (20, 7) half-px/frame (= 40, 14 source px/frame),
+				// with minor diameter 2*1.5*2 = 6.0 source px (< 3% of 360p = 10.8 px size gate) and ~21 source px length.
+				auto paintStreak = [&](double cx, double cy, std::vector<float>& yD, std::vector<float>& cbD, std::vector<float>& crD)
+				{
+					const double hx = 5.0, hy = 1.7, r = 1.5;
+					const double len2 = hx * hx + hy * hy;
+					for (int y = 0; y < hh; ++y)
+					{
+						for (int x = 0; x < hw; ++x)
+						{
+							const double dx = (static_cast<double>(x) + 0.5) - cx;
+							const double dy = (static_cast<double>(y) + 0.5) - cy;
+							const double t = (std::max)(-1.0, (std::min)(1.0, (dx * hx + dy * hy) / len2));
+							const double px = dx - t * hx;
+							const double py = dy - t * hy;
+							const double d = std::sqrt(px * px + py * py);
+							if (d <= r + 1.0)
+							{
+								const float w = static_cast<float>((std::max)(0.0, (std::min)(1.0, r + 0.5 - d)));
+								const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(hw) + static_cast<size_t>(x);
+								if (!isoLumaChromaOnly)
+									yD[idx] = yD[idx] * (1.0f - w) + 0.92f * w;
+								cbD[idx] = cbD[idx] * (1.0f - w) - 0.34f * w;
+								crD[idx] = crD[idx] * (1.0f - w) + 0.42f * w;
+							}
+						}
+					}
+				};
+				paintStreak(110.0, 112.0, yP, cbP, crP);
+				paintStreak(130.0, 119.0, yC, cbC, crC);
+				paintStreak(150.0, 126.0, yN, cbN, crN);
+			};
+
+			auto makeR16UnormTex = [&](const std::vector<float>& fplane, bool biasedChroma, ComPtr<ID3D11Texture2D>& outTex, ComPtr<ID3D11ShaderResourceView>& outSrv)
+			{
+				std::vector<uint16_t> u16(fplane.size(), 0u);
+				for (size_t i = 0; i < fplane.size(); ++i)
+				{
+					const double norm = biasedChroma ? (static_cast<double>(fplane[i]) + 0.5) : static_cast<double>(fplane[i]);
+					const double cl = (std::max)(0.0, (std::min)(1.0, norm));
+					u16[i] = static_cast<uint16_t>(std::lround(cl * 65535.0));
+				}
+				D3D11_TEXTURE2D_DESC td = {};
+				td.Width = static_cast<UINT>(hw);
+				td.Height = static_cast<UINT>(hh);
+				td.MipLevels = 1u;
+				td.ArraySize = 1u;
+				td.Format = DXGI_FORMAT_R16_TYPELESS;
+				td.SampleDesc.Count = 1u;
+				td.Usage = D3D11_USAGE_IMMUTABLE;
+				td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+				D3D11_SUBRESOURCE_DATA sd = {};
+				sd.pSysMem = u16.data();
+				sd.SysMemPitch = static_cast<UINT>(hw * sizeof(uint16_t));
+				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&td, &sd, outTex.ReleaseAndGetAddressOf())));
+				ID3D11ShaderResourceView* rawSrv = nullptr;
+				Assert::IsTrue(FastObjectGpu::CreateZeroCopySrvForResource(dev, outTex.Get(), 1, rawSrv));
+				outSrv.Attach(rawSrv);
+			};
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader zeroCopyUp;
+			std::string why;
+			Assert::IsTrue(gpu.Init(dev, &why));
+			Assert::IsTrue(zeroCopyUp.Init(dev, &why));
+
+			// 1) Luma+Chroma motion-blurred streak ball + long court line: zero-copy SRVs match CPU DetectFastObjectBlobs
+			//    and reject the >32 px straight court line (0 false blobs on y=104 source / y=52 half-res).
+			{
+				std::vector<float> yP, yC, yN, cbP, cbC, cbN, crP, crC, crN;
+				renderHalfTriplet(false, yP, yC, yN, cbP, cbC, cbN, crP, crC, crN);
+
+				ResidualInput cpuIn;
+				cpuIn.lumaPrev = yP.data(); cpuIn.lumaCur = yC.data(); cpuIn.lumaNext = yN.data();
+				cpuIn.cbPrev = cbP.data(); cpuIn.cbCur = cbC.data(); cpuIn.cbNext = cbN.data();
+				cpuIn.crPrev = crP.data(); cpuIn.crCur = crC.data(); cpuIn.crNext = crN.data();
+				cpuIn.width = hw; cpuIn.height = hh; cpuIn.sourceScale = 2.0f;
+				cpuIn.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+				cpuIn.camPrevToCur = FastObjectSynth::MakePanZoomHomography(4.0, 0.0, 1.0);
+				cpuIn.camCurToNext = FastObjectSynth::MakePanZoomHomography(4.0, 0.0, 1.0);
+				cpuIn.camPrevUsable = true; cpuIn.camNextUsable = true;
+				cpuIn.uniformGrainSigma = 0.004f;
+
+				ResidualWorkspace wsCpu, wsGpu;
+				ResidualOutput outCpu, outGpu;
+				DetectFastObjectBlobs(cfg, cpuIn, wsCpu, outCpu);
+				Assert::AreEqual(1u, outCpu.blobCount, L"CPU reference must lock blurred streak ball and reject >32 px court line");
+
+				ComPtr<ID3D11Texture2D> tYP, tYC, tYN, tCbP, tCbC, tCbN, tCrP, tCrC, tCrN;
+				ComPtr<ID3D11ShaderResourceView> sYP, sYC, sYN, sCbP, sCbC, sCbN, sCrP, sCrC, sCrN;
+				makeR16UnormTex(yP, false, tYP, sYP); makeR16UnormTex(yC, false, tYC, sYC); makeR16UnormTex(yN, false, tYN, sYN);
+				makeR16UnormTex(cbP, true, tCbP, sCbP); makeR16UnormTex(cbC, true, tCbC, sCbC); makeR16UnormTex(cbN, true, tCbN, sCbN);
+				makeR16UnormTex(crP, true, tCrP, sCrP); makeR16UnormTex(crC, true, tCrC, sCrC); makeR16UnormTex(crN, true, tCrN, sCrN);
+
+				GpuResidualInput gIn;
+				Assert::IsTrue(zeroCopyUp.UploadAuxMapsOnly(ctx, cfg, cpuIn, gIn, &why));
+				Assert::AreEqual(0ull, zeroCopyUp.LumaRingPlaneUploads(), L"Zero-copy UploadAuxMapsOnly must upload 0 private luma ring planes");
+				gIn.lumaPrevSrv = sYP.Get(); gIn.lumaCurSrv = sYC.Get(); gIn.lumaNextSrv = sYN.Get();
+				gIn.cbPrevSrv = sCbP.Get(); gIn.cbCurSrv = sCbC.Get(); gIn.cbNextSrv = sCbN.Get();
+				gIn.crPrevSrv = sCrP.Get(); gIn.crCurSrv = sCrC.Get(); gIn.crNextSrv = sCrN.Get();
+				gIn.forceLumaOnly = false;
+
+				GpuReadbackResult rb;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gIn, rb, 10u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rb, wsGpu, outGpu));
+				Assert::AreEqual(1u, outGpu.blobCount, L"Zero-copy GPU 10-chord streak shader must lock ball and reject court line");
+				Assert::IsTrue(std::hypot(outGpu.blobs[0].cx - outCpu.blobs[0].cx, outGpu.blobs[0].cy - outCpu.blobs[0].cy) < 0.25f,
+					L"Zero-copy GPU streak centroid must match CPU reference within 0.25 source px");
+				Assert::IsTrue(outGpu.blobs[0].cy > 200.0f, L"Detected blob must be the ball (cy~238), never the y=104 court line");
+			}
+
+			// 2) Isoluminant colored streak ball (|Delta Y| == 0): zero-copy chroma SRVs (forceLumaOnly = false) detect it,
+			//    while forceLumaOnly = true (mandatory same-input negative control) detects 0 blobs.
+			{
+				std::vector<float> yP, yC, yN, cbP, cbC, cbN, crP, crC, crN;
+				renderHalfTriplet(true, yP, yC, yN, cbP, cbC, cbN, crP, crC, crN);
+
+				ResidualInput cpuIn;
+				cpuIn.lumaPrev = yP.data(); cpuIn.lumaCur = yC.data(); cpuIn.lumaNext = yN.data();
+				cpuIn.cbPrev = cbP.data(); cpuIn.cbCur = cbC.data(); cpuIn.cbNext = cbN.data();
+				cpuIn.crPrev = crP.data(); cpuIn.crCur = crC.data(); cpuIn.crNext = crN.data();
+				cpuIn.width = hw; cpuIn.height = hh; cpuIn.sourceScale = 2.0f;
+				cpuIn.picture = CameraModel::Rect{ 0, 0, hw * 2, hh * 2 };
+				cpuIn.camPrevToCur = FastObjectSynth::MakePanZoomHomography(4.0, 0.0, 1.0);
+				cpuIn.camCurToNext = FastObjectSynth::MakePanZoomHomography(4.0, 0.0, 1.0);
+				cpuIn.camPrevUsable = true; cpuIn.camNextUsable = true;
+				cpuIn.uniformGrainSigma = 0.004f;
+
+				ComPtr<ID3D11Texture2D> tYP, tYC, tYN, tCbP, tCbC, tCbN, tCrP, tCrC, tCrN;
+				ComPtr<ID3D11ShaderResourceView> sYP, sYC, sYN, sCbP, sCbC, sCbN, sCrP, sCrC, sCrN;
+				makeR16UnormTex(yP, false, tYP, sYP); makeR16UnormTex(yC, false, tYC, sYC); makeR16UnormTex(yN, false, tYN, sYN);
+				makeR16UnormTex(cbP, true, tCbP, sCbP); makeR16UnormTex(cbC, true, tCbC, sCbC); makeR16UnormTex(cbN, true, tCbN, sCbN);
+				makeR16UnormTex(crP, true, tCrP, sCrP); makeR16UnormTex(crC, true, tCrC, sCrC); makeR16UnormTex(crN, true, tCrN, sCrN);
+
+				GpuResidualInput gChroma;
+				Assert::IsTrue(zeroCopyUp.UploadAuxMapsOnly(ctx, cfg, cpuIn, gChroma, &why));
+				gChroma.lumaPrevSrv = sYP.Get(); gChroma.lumaCurSrv = sYC.Get(); gChroma.lumaNextSrv = sYN.Get();
+				gChroma.cbPrevSrv = sCbP.Get(); gChroma.cbCurSrv = sCbC.Get(); gChroma.cbNextSrv = sCbN.Get();
+				gChroma.crPrevSrv = sCrP.Get(); gChroma.crCurSrv = sCrC.Get(); gChroma.crNextSrv = sCrN.Get();
+				gChroma.forceLumaOnly = false;
+
+				ResidualWorkspace wsChroma, wsLumaNeg;
+				ResidualOutput outChroma, outLumaNeg;
+				GpuReadbackResult rbChroma, rbLumaNeg;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gChroma, rbChroma, 20u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rbChroma, wsChroma, outChroma));
+				Assert::AreEqual(1u, outChroma.blobCount, L"Zero-copy chroma SRVs (forceLumaOnly=false) must wake and lock isoluminant ball");
+
+				GpuResidualInput gLumaNeg = gChroma;
+				gLumaNeg.forceLumaOnly = true;
+				Assert::IsTrue(gpu.RunSync(ctx, cfg, gLumaNeg, rbLumaNeg, 21u));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, cpuIn, rbLumaNeg, wsLumaNeg, outLumaNeg));
+				Assert::AreEqual(0u, outLumaNeg.blobCount, L"Negative control: forceLumaOnly=true must miss isoluminant ball");
+			}
+
+			zeroCopyUp.Release();
+			gpu.Release();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BGpuSweptCorridorMaskMatchesCpuOverlayAndOriginalZeroDispatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BGpuSweptCorridorMaskMatchesCpuOverlayAndOriginalZeroDispatch)
+		{
+			using namespace FastObjects;
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"D3D11 WARP CS 5.0 device must be available");
+			ID3D11Device* dev = rig.warp.device.Get();
+			ID3D11DeviceContext* ctx = rig.warp.context.Get();
+
+			FastObjectGpu gpu;
+			std::string why;
+			Assert::IsTrue(gpu.Init(dev, &why));
+			Assert::AreEqual(static_cast<size_t>(0u), gpu.SweptCorridorMaskVramBytes(),
+				L"Swept-corridor mask must allocate 0 bytes before an active protectable track exists");
+
+			// 1) Zero-dispatch / 0-byte negative control when track set is empty or holds only Clutter / Invalid tracks
+			//    (per Audit M2, Valid/Predicted/Uncertain/Coasting are protectable; Clutter is never protectable).
+			{
+				FastObjectTrackSet nonProtectable;
+				nonProtectable.hasFrame = true;
+				nonProtectable.count = 1u;
+				nonProtectable.tracks[0].id = 1u;
+				nonProtectable.tracks[0].type = TrajectoryType::Clutter;
+				nonProtectable.tracks[0].state = ValidityState::Uncertain;
+				nonProtectable.tracks[0].cx = 500.0f;
+				nonProtectable.tracks[0].cy = 500.0f;
+				nonProtectable.tracks[0].vx = 40.0f;
+				nonProtectable.tracks[0].radiusPx = 8.0f;
+
+				GpuSweptMaskInput emptyIn;
+				emptyIn.tracks = &nonProtectable;
+				emptyIn.activeWidth = 3840;
+				emptyIn.activeHeight = 2160;
+				ID3D11ShaderResourceView* maskSrv = nullptr;
+				ID3D11Texture2D* maskTex = nullptr;
+				uint32_t activeCount = 99u;
+				Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, emptyIn, maskSrv, &maskTex, &activeCount));
+				Assert::IsNull(maskSrv, L"Clutter-only track set must emit null mask SRV (0 dispatches)");
+				Assert::AreEqual(0u, activeCount);
+				Assert::AreEqual(static_cast<size_t>(0u), gpu.SweptCorridorMaskVramBytes());
+			}
+
+			// 2) 4K (3840x2160 -> 240x135 R8_UNORM = 32,400 B) and cropped 2.39:1 (3840x1608, cropOriginY=276)
+			//    exact cell-by-cell agreement against FastObjects::IsProtectedForTemporalDetail across:
+			//    - Track 0: 2-leg court-bounce Impulse track (p_cur -> impulse vertex -> p_next + backward p_prev -> p_cur)
+			//    - Track 1: shutter-stretched LinearGlide track
+			FastObjectTrackSet ts;
+			ts.hasFrame = true;
+			ts.frameIndex = 42u;
+			ts.count = 2u;
+			{
+				FastObjectTrack& b = ts.tracks[0];
+				b.id = 7u;
+				b.state = ValidityState::Valid;
+				b.type = TrajectoryType::Impulse;
+				b.cx = 920.0f; b.cy = 780.0f;
+				b.vx = 180.0f; b.vy = -60.0f;
+				b.radiusPx = 11.0f;
+				b.hasBackVector = true; b.backVx = b.cx - 760.0f; b.backVy = b.cy - 660.0f;
+				b.hasImpulse = true; b.impulseTau = 0.5f; b.impulseX = 1010.0f; b.impulseY = 920.0f;
+				b.disocclusionCapsule = Capsule{ b.cx, b.cy, b.cx + b.vx, b.cy + b.vy, 13.0f };
+				b.streakLenPx = 28.0f;
+				b.streakAngleRad = 0.45f;
+				b.flags = TrackFlags::kBlurStretched | TrackFlags::kImpulsePair;
+
+				FastObjectTrack& g = ts.tracks[1];
+				g.id = 8u;
+				g.state = ValidityState::Coasting;
+				g.type = TrajectoryType::LinearGlide;
+				g.cx = 2400.0f; g.cy = 1120.0f;
+				g.vx = -140.0f; g.vy = 48.0f;
+				g.radiusPx = 9.0f;
+				g.hasBackVector = true; g.backVx = g.cx - 2540.0f; g.backVy = g.cy - 1072.0f;
+				g.disocclusionCapsule = Capsule{ g.cx, g.cy, g.cx + g.vx, g.cy + g.vy, 11.0f };
+			}
+
+			auto readMaskCells = [&](ID3D11Texture2D* tex, int& outCw, int& outCh) -> std::vector<uint8_t>
+			{
+				D3D11_TEXTURE2D_DESC d = {};
+				tex->GetDesc(&d);
+				outCw = static_cast<int>(d.Width);
+				outCh = static_cast<int>(d.Height);
+				Assert::AreEqual(static_cast<int>(DXGI_FORMAT_R8_UNORM), static_cast<int>(d.Format));
+				D3D11_TEXTURE2D_DESC sd = d;
+				sd.Usage = D3D11_USAGE_STAGING;
+				sd.BindFlags = 0u;
+				sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+				ComPtr<ID3D11Texture2D> stg;
+				Assert::IsTrue(SUCCEEDED(dev->CreateTexture2D(&sd, nullptr, stg.ReleaseAndGetAddressOf())));
+				ctx->CopyResource(stg.Get(), tex);
+				D3D11_MAPPED_SUBRESOURCE mp = {};
+				Assert::IsTrue(SUCCEEDED(ctx->Map(stg.Get(), 0u, D3D11_MAP_READ, 0u, &mp)));
+				std::vector<uint8_t> cells(static_cast<size_t>(outCw) * static_cast<size_t>(outCh), 0u);
+				for (int y = 0; y < outCh; ++y)
+				{
+					const uint8_t* row = static_cast<const uint8_t*>(mp.pData) + static_cast<size_t>(y) * mp.RowPitch;
+					for (int x = 0; x < outCw; ++x)
+						cells[static_cast<size_t>(y) * static_cast<size_t>(outCw) + static_cast<size_t>(x)] = (row[x] >= 128u) ? 1u : 0u;
+				}
+				ctx->Unmap(stg.Get(), 0u);
+				return cells;
+			};
+
+			// Full 4K (240x135 = 32,400 B):
+			GpuSweptMaskInput inFull;
+			inFull.tracks = &ts;
+			inFull.activeWidth = 3840;
+			inFull.activeHeight = 2160;
+			inFull.cellPx = 16;
+			inFull.baseDilationPx = 2.0f;
+			ID3D11ShaderResourceView* srvFull = nullptr;
+			ID3D11Texture2D* texFull = nullptr;
+			uint32_t actFull = 0u;
+			Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, inFull, srvFull, &texFull, &actFull));
+			Assert::IsNotNull(srvFull);
+			Assert::IsNotNull(texFull);
+			Assert::AreEqual(2u, actFull);
+			const size_t fullVramBytes = gpu.SweptCorridorMaskVramBytes();
+			Assert::IsTrue(fullVramBytes >= static_cast<size_t>(240u * 135u) &&
+				fullVramBytes <= static_cast<size_t>(240u * 135u + 1024u),
+				L"4K swept-corridor R8_UNORM mask (240x135 = 32,400 B) plus SweptMaskCB must be tightly accounted in VRAM");
+
+			int cw = 0, ch = 0;
+			const std::vector<uint8_t> gotFull = readMaskCells(texFull, cw, ch);
+			Assert::AreEqual(240, cw);
+			Assert::AreEqual(135, ch);
+			size_t mismatchesFull = 0u, onesFull = 0u;
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const float px = (static_cast<float>(cx) + 0.5f) * 16.0f;
+					const float py = (static_cast<float>(cy) + 0.5f) * 16.0f;
+					const uint8_t want = IsProtectedForTemporalDetail(ts, px, py, 2.0f + 8.0f * 1.41421356f) ? 1u : 0u;
+					const uint8_t got = gotFull[static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx)];
+					if (got != want)
+						++mismatchesFull;
+					onesFull += got;
+				}
+			}
+			Assert::AreEqual(static_cast<size_t>(0u), mismatchesFull,
+				L"CSBuildFastObjectSweptMask 240x135 must match CPU IsProtectedForTemporalDetail on 32,400/32,400 cells");
+			Assert::IsTrue(onesFull > 40u && onesFull < 1000u, L"Swept corridor mask must be non-empty and tightly localized");
+			// Explicitly verify the court-bounce apex cell (1010/16 = 63, 920/16 = 57) is protected (2-leg hull vs straight chord!).
+			Assert::AreEqual(static_cast<uint8_t>(1u), gotFull[57u * 240u + 63u],
+				L"Court-bounce impulse vertex cell (63, 57) must be protected in 2-leg swept mask");
+
+			// Cropped 2.39:1 (3840x1608, cropOriginY = 276):
+			GpuSweptMaskInput inCrop = inFull;
+			inCrop.activeHeight = 1608;
+			inCrop.cropOriginY = 276.0f;
+			ID3D11ShaderResourceView* srvCrop = nullptr;
+			ID3D11Texture2D* texCrop = nullptr;
+			Assert::IsTrue(gpu.BuildSweptCorridorMask(ctx, inCrop, srvCrop, &texCrop, nullptr));
+			int cwC = 0, chC = 0;
+			const std::vector<uint8_t> gotCrop = readMaskCells(texCrop, cwC, chC);
+			Assert::AreEqual(240, cwC);
+			Assert::AreEqual(101, chC);
+			size_t mismatchesCrop = 0u, diffVsUnshifted = 0u;
+			for (int cy = 0; cy < chC; ++cy)
+			{
+				for (int cx = 0; cx < cwC; ++cx)
+				{
+					const float px = (static_cast<float>(cx) + 0.5f) * 16.0f;
+					const float py = 276.0f + (static_cast<float>(cy) + 0.5f) * 16.0f;
+					const uint8_t want = IsProtectedForTemporalDetail(ts, px, py, 2.0f + 8.0f * 1.41421356f) ? 1u : 0u;
+					const uint8_t got = gotCrop[static_cast<size_t>(cy) * static_cast<size_t>(cwC) + static_cast<size_t>(cx)];
+					if (got != want)
+						++mismatchesCrop;
+					if (got != gotFull[static_cast<size_t>(cy) * 240u + static_cast<size_t>(cx)])
+						++diffVsUnshifted;
+				}
+			}
+			Assert::AreEqual(static_cast<size_t>(0u), mismatchesCrop,
+				L"2.39:1 cropped swept-corridor mask must match crop-shifted IsProtectedForTemporalDetail on 100% of cells");
+			Assert::IsTrue(diffVsUnshifted > 20u,
+				L"Negative control: cropOriginY=276 must shift masked rows relative to uncropped (0,0) origin");
+
+			gpu.Release();
+			Assert::AreEqual(static_cast<size_t>(0u), gpu.SweptCorridorMaskVramBytes());
 		}
 	};
 }

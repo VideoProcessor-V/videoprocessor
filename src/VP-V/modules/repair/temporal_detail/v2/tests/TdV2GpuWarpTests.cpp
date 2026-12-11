@@ -8513,6 +8513,100 @@ imageStore(dst_alias, p, vec4(v + 1.0, 0.0, 0.0, 0.0));
 				}
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Step5BLateCarryFastObjectSweptMaskProtectsCurrentAndWarpedCorridorOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Step5BLateCarryFastObjectSweptMaskProtectsCurrentAndWarpedCorridorOnGpu)
+		{
+			WarpGpuContext ctx;
+			const int w = 128, h = 96, cellPx = 16;
+			const int cw = w / cellPx, ch = h / cellPx; // 8 x 6 cells
+			const ActiveRect full{ 0, 0, w, h };
+
+			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(ctx.gpu, VpSkeleton::TexFormat::R32F);
+			const pl_fmt fmtR8 = pl_find_fmt(ctx.gpu, PL_FMT_UNORM, 1, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(fmtR32);
+			Assert::IsNotNull(fmtR8);
+
+			struct OwnedTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				explicit OwnedTex(pl_gpu g) : gpu(g) {}
+				~OwnedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+			OwnedTex onTimeDelta(ctx.gpu), onTimeClean(ctx.gpu), lateClean(ctx.gpu), outMasked(ctx.gpu), outUnmasked(ctx.gpu), maskTex(ctx.gpu);
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, onTimeDelta.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, onTimeClean.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, lateClean.tex, w, h, fmtR32, true, false, true, false));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outMasked.tex, w, h, fmtR32, true, true, false, true));
+			Assert::IsTrue(Detail::EnsureTex(ctx.gpu, outUnmasked.tex, w, h, fmtR32, true, true, false, true));
+
+			// Build a cw x ch (8x6) R8_UNORM fast-object swept corridor mask marking cell (4, 3) = 255.
+			std::vector<uint8_t> r8Mask(static_cast<size_t>(cw * ch), 0u);
+			r8Mask[3u * static_cast<size_t>(cw) + 4u] = 255u;
+			{
+				pl_tex_params mp{};
+				mp.w = cw; mp.h = ch; mp.format = fmtR8;
+				mp.sampleable = true; mp.initial_data = r8Mask.data();
+				maskTex.tex = pl_tex_create(ctx.gpu, &mp);
+				Assert::IsNotNull(maskTex.tex);
+			}
+
+			TdV2Plane master(w, h, 420.0);
+			TdV2Plane initDelta(w, h, 6.0);
+			TdV2Plane lateCur(w, h, 408.0); // master - lateCur = +12.0 > 0, aligned with +6.0 carry delta
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, onTimeDelta.tex, initDelta));
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, onTimeClean.tex, master));
+			Assert::IsTrue(Detail::UploadPlaneR32F(ctx.gpu, lateClean.tex, lateCur));
+
+			// Uniform +16 px horizontal motion so cell (3, 3) backward-samples cell (4, 3) (cl.x = ax0 + 16).
+			const CellMotionField panMf = CellMotionField::Uniform(
+				cw, ch, 16.0, 0.0, 16.0, 0.0, RegionMotionClass::Camera);
+
+			// 1) Positive control: shared R8_UNORM fastObjectMaskTex zeroes carry at BOTH current cell (4,3) AND warped cell (3,3)!
+			TdV2GpuLateCarryController lcMasked;
+			StandInRegistry standInsMasked;
+			Assert::IsTrue(lcMasked.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex, &standInsMasked));
+			GpuLateCarryInput inMasked{};
+			inMasked.seq = 51u;
+			inMasked.curCleanTex = lateClean.tex;
+			inMasked.active = full;
+			inMasked.cpuMotion = &panMf;
+			inMasked.fastObjectMaskTex = maskTex.tex;
+			inMasked.stepTotalVar = 64.0;
+			inMasked.pixelBoundKappa = 2.0;
+			inMasked.cellPx = cellPx;
+			const GpuLateCarryDecision decMasked = lcMasked.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inMasked, outMasked.tex, &standInsMasked);
+			Assert::IsTrue(decMasked.carried && !decMasked.expired);
+			Assert::IsTrue(standInsMasked.IsActive(StandInKind::FastObjectMaskActive),
+				L"H4 LateCarry with fastObjectMaskTex must engage StandInKind::FastObjectMaskActive");
+
+			TdV2Plane deltaMasked;
+			Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outMasked.tex, w, h, deltaMasked));
+			Assert::AreEqual(0.0, deltaMasked.at(4 * 16 + 8, 3 * 16 + 8), 1e-6,
+				L"Current fast-object masked cell (4, 3) must output exact 0.0 H4 carry delta");
+			Assert::AreEqual(0.0, deltaMasked.at(3 * 16 + 8, 3 * 16 + 8), 1e-6,
+				L"Warped source cell landing inside fast-object mask (3, 3 -> 4, 3) must output exact 0.0 H4 carry delta");
+			Assert::IsTrue(deltaMasked.at(1 * 16 + 8, 1 * 16 + 8) > 3.5,
+				L"Unmasked background cell (1, 1) must retain decayed +4.0 H4 carry delta");
+
+			// 2) Mandatory same-input negative control (fastObjectMaskTex = nullptr): stale carry bleeds into both cells!
+			TdV2GpuLateCarryController lcUnmasked;
+			Assert::IsTrue(lcUnmasked.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 50u, onTimeDelta.tex, onTimeClean.tex));
+			GpuLateCarryInput inUnmasked = inMasked;
+			inUnmasked.fastObjectMaskTex = nullptr;
+			const GpuLateCarryDecision decUnmasked = lcUnmasked.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inUnmasked, outUnmasked.tex);
+			Assert::IsTrue(decUnmasked.carried && !decUnmasked.expired);
+			TdV2Plane deltaUnmasked;
+			Assert::IsTrue(Detail::DownloadPlaneR32F(ctx.gpu, outUnmasked.tex, w, h, deltaUnmasked));
+			Assert::IsTrue(deltaUnmasked.at(4 * 16 + 8, 3 * 16 + 8) > 3.5 && deltaUnmasked.at(3 * 16 + 8, 3 * 16 + 8) > 3.5,
+				L"Negative control: without fastObjectMaskTex, H4 late-carry bleeds >3.5 codes across fast-object corridor");
+
+			lcMasked.Reset(ctx.gpu);
+			lcUnmasked.Reset(ctx.gpu);
+		}
 	};
 } // namespace TdV2GpuWarpNs
 } // namespace Tests
