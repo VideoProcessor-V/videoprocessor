@@ -25,19 +25,26 @@ namespace ScalerKernels
 		int radius = 3;
 		double B = 0.0;
 		double C = 0.5;
+		double blur = 1.0;   // Wave-2 support dilation (1.0 = cardinal; 8.0 / 7.0 = alias-safe dilated Lanczos3)
 	};
+
+	inline double EffectiveBlur(const Spec& s)
+	{
+		return (std::isfinite(s.blur) && s.blur > 0.0) ? s.blur : 1.0;
+	}
 
 	inline bool IsPolar(Kind k) { return k == Kind::EwaLanczosSharp; }
 
-	// The radius in source texels at ratio 1 (EWA lanczossharp: libplacebo's 3.2383154841662362).
+	// The radius in source texels at ratio 1 (EWA lanczossharp: libplacebo's 3.2383154841662362), scaled by EffectiveBlur.
 	inline double Radius(const Spec& s)
 	{
+		const double b = EffectiveBlur(s);
 		switch (s.kind)
 		{
-		case Kind::Lanczos: return s.radius;
-		case Kind::Bilinear: return 1.0;
-		case Kind::EwaLanczosSharp: return 3.2383154841662362;
-		default: return 2.0;
+		case Kind::Lanczos: return s.radius * b;
+		case Kind::Bilinear: return 1.0 * b;
+		case Kind::EwaLanczosSharp: return 3.2383154841662362 * b;
+		default: return 2.0 * b;
 		}
 	}
 
@@ -60,6 +67,9 @@ namespace ScalerKernels
 	// kernel: it has no 1-D weight here (returns 0) and is sampled by the polar pass only.
 	inline double Weight(const Spec& s, double x)
 	{
+		const double b = EffectiveBlur(s);
+		if (std::fabs(b - 1.0) > 1e-12)
+			x /= b;
 		switch (s.kind)
 		{
 		case Kind::Lanczos: return std::fabs(x) < s.radius ? Sinc(x) * Sinc(x / s.radius) : 0.0;
@@ -128,11 +138,14 @@ namespace ScalerKernels
 		return -1;
 	}
 
-	// Shared Config token parser and alias-safe default (defined in ScalerPass.cpp to avoid header TU growth).
+	// Shared Config token parser and alias-safe defaults (defined in ScalerPass.cpp to avoid header TU growth).
 	bool ParseToken(const std::string& token, Spec& out);
 	bool IsAliasSafeKind(const Spec& s);
 	constexpr const char* kDefaultAliasSafeToken = "catmull_rom";
+	constexpr double kDilatedLanczos3Blur = 8.0 / 7.0;   // (2R + 2)/(2R + 1) for R = 3: -13.8 dB 2x folded alias image
 	Spec DefaultAliasSafe();
+	Spec MitchellAliasSafe();
+	Spec DilatedLanczos3AliasSafe();
 
 	// The 2x upscale phase filter at source offset `s` (-0.25 / +0.25: KernelInverse's two phases): taps
 	// 2 * radius + 3 starting at first = -radius - 1, normalised, as KernelInverse::Make().
@@ -143,7 +156,11 @@ namespace ScalerKernels
 	};
 	inline PhaseTaps Phase(const Spec& spec, double s)
 	{
-		const int radius = spec.kind == Kind::Bilinear ? 1 : spec.kind == Kind::Lanczos ? spec.radius : 2;
+		const int baseR = spec.kind == Kind::Bilinear ? 1 : spec.kind == Kind::Lanczos ? spec.radius : 2;
+		const double b = EffectiveBlur(spec);
+		const int radius = (std::fabs(b - 1.0) > 1e-12)
+			? (std::max)(1, static_cast<int>(std::ceil(static_cast<double>(baseR) * b - 1e-12)))
+			: baseR;
 		PhaseTaps p;
 		p.first = -radius - 1;
 		const int n = 2 * radius + 3;

@@ -130,21 +130,26 @@ float ad_smoothstep_safe(float lo, float hi, float x)
     float t = clamp(ratio, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
-float ad_neighbor_dv(vec4 fn, vec2 fxy, bool f_xy_ok)
+// Wave-2 zero-extra-tap 2nd-order affine-invariant discontinuity:
+// For any affine camera velocity field v(x) = v_0 + J*x (rigid pan, radial zoom, camera roll/rotation),
+// v(b - e) + v(b + e) - 2*v(b) == 0 identically (0.0 false zoom/roll shear), while recovering 1:1 step jumps!
+float ad_axis_disc2(vec4 fa, vec4 fb, vec2 fxy, bool f_xy_ok)
 {
-    if (!f_xy_ok || ad_nonfinite(fn.z) || ad_nonfinite(fn.x) || ad_nonfinite(fn.y))
+    if (!f_xy_ok || ad_nonfinite(fa.z) || ad_nonfinite(fb.z) ||
+        ad_nonfinite(fa.x) || ad_nonfinite(fa.y) || ad_nonfinite(fb.x) || ad_nonfinite(fb.y))
         return 0.0;
-    float nc = clamp(fn.z, 0.0, 1.0);
-    if (!(nc > 0.0))
+    float w = min(clamp(fa.z, 0.0, 1.0), clamp(fb.z, 0.0, 1.0));
+    if (!(w > 0.0))
         return 0.0;
-    float dv = length(fn.xy - fxy);
-    return ad_nonfinite(dv) ? 0.0 : nc * dv;
+    float dv = length(fa.xy + fb.xy - 2.0 * fxy);
+    return ad_nonfinite(dv) ? 0.0 : w * dv;
 }
 )GLSL";
 
 		const std::string& MotionHeader()
 		{
-			static const std::string header = std::string(NONFINITE_GLSL) + MOTION_HEADER_BODY;
+			static const std::string header = std::string(NONFINITE_GLSL) + HybridBlend::EdgeRampGlsl() +
+				HybridBlend::PhysicsMotionAndGatesGlsl() + MOTION_HEADER_BODY;
 			return header;
 		}
 
@@ -183,21 +188,27 @@ if (b.x < blocks.x && b.y < blocks.y) {
     vec4 fn1 = texelFetch(field, clamp(b + ivec2( 1, 0), crop_blk_lo, crop_blk_hi), 0);
     vec4 fn2 = texelFetch(field, clamp(b + ivec2( 0,-1), crop_blk_lo, crop_blk_hi), 0);
     vec4 fn3 = texelFetch(field, clamp(b + ivec2( 0, 1), crop_blk_lo, crop_blk_hi), 0);
-    float max_dv = 0.0;
-    max_dv = max(max_dv, ad_neighbor_dv(fn0, f.xy, f_xy_ok));
-    max_dv = max(max_dv, ad_neighbor_dv(fn1, f.xy, f_xy_ok));
-    max_dv = max(max_dv, ad_neighbor_dv(fn2, f.xy, f_xy_ok));
-    max_dv = max(max_dv, ad_neighbor_dv(fn3, f.xy, f_xy_ok));
+    float max_dv = max(ad_axis_disc2(fn0, fn1, f.xy, f_xy_ok), ad_axis_disc2(fn2, fn3, f.xy, f_xy_ok));
     float denom = max(crop_h, 1e-3) * max(frame_seconds, 1e-6);
     float vscale = (!ad_nonfinite(field_vec_scale) && field_vec_scale > 0.0) ? field_vec_scale : 1.0;
-    vec2 fxy = f.xy * vscale;
+    vec2 fxy = (f_xy_ok && !ad_nonfinite(f.x * vscale) && !ad_nonfinite(f.y * vscale)) ? (f.xy * vscale) : vec2(0.0);
     float speed = f_xy_ok ? length(fxy) / denom : 0.0;
     float shear_speed = (max_dv * vscale) / denom;
-    // Option 4B: shear ramp across speed_lo..speed_hi; rigid cinema pans stay crisp up to 2*speed_hi..4*speed_hi.
+    // Option 4B + 2nd-order affine-invariant shear: zoom/roll have shear_speed == 0.0; true occlusion edges drop cleanly.
     float ramp_shear = ad_smoothstep_safe(speed_lo, speed_hi, shear_speed);
     float ramp_pan = ad_smoothstep_safe(2.0 * speed_hi, 4.0 * speed_hi, speed);
     float ramp = max(ramp_shear, ramp_pan);
     float target = fl + (1.0 - fl) * conf * (1.0 - ramp);
+#ifdef AD_FOCUS_TEX
+    {
+        ivec2 fcsz = textureSize(focus_tex, 0);
+        if (fcsz.x > 0 && fcsz.y > 0) {
+            ivec2 fc = clamp(ivec2(floor((vec2(b) + vec2(0.5)) * vec2(fcsz) / vec2(max(blocks, ivec2(1))))), ivec2(0), fcsz - ivec2(1));
+            vec2 fd = texelFetch(focus_tex, fc, 0).rg;
+            target *= hb_optical_defocus_gate(fd.x, fd.y);
+        }
+    }
+#endif
     float bpx = max(field_block_px, 1.0);
     vec2 c = (vec2(b) + vec2(0.5)) * bpx;
     vec2 pc = (conf > 0.0 && f_xy_ok) ? c - fxy : c;
@@ -208,20 +219,29 @@ if (b.x < blocks.x && b.y < blocks.y) {
     ivec2 p0 = ivec2(floor(ppos));
     ivec2 p1 = min(p0 + ivec2(1), crop_blk_hi);
     vec2 pt = ppos - vec2(p0);
-    float m00 = texelFetch(map_in, p0, 0).r;
-    float m10 = texelFetch(map_in, ivec2(p1.x, p0.y), 0).r;
-    float m01 = texelFetch(map_in, ivec2(p0.x, p1.y), 0).r;
-    float m11 = texelFetch(map_in, p1, 0).r;
-    m00 = ad_nonfinite(m00) ? target : clamp(m00, 0.0, 1.0);
-    m10 = ad_nonfinite(m10) ? target : clamp(m10, 0.0, 1.0);
-    m01 = ad_nonfinite(m01) ? target : clamp(m01, 0.0, 1.0);
-    m11 = ad_nonfinite(m11) ? target : clamp(m11, 0.0, 1.0);
+    vec4 prev00 = texelFetch(map_in, p0, 0);
+    vec4 prev10 = texelFetch(map_in, ivec2(p1.x, p0.y), 0);
+    vec4 prev01 = texelFetch(map_in, ivec2(p0.x, p1.y), 0);
+    vec4 prev11 = texelFetch(map_in, p1, 0);
+    float m00 = ad_nonfinite(prev00.r) ? target : clamp(prev00.r, 0.0, 1.0);
+    float m10 = ad_nonfinite(prev10.r) ? target : clamp(prev10.r, 0.0, 1.0);
+    float m01 = ad_nonfinite(prev01.r) ? target : clamp(prev01.r, 0.0, 1.0);
+    float m11 = ad_nonfinite(prev11.r) ? target : clamp(prev11.r, 0.0, 1.0);
     float prev = mix(mix(m00, m10, pt.x), mix(m01, m11, pt.x), pt.y);
     bool reset = first_map > 0.5 || texelFetch(state, ivec2(0), 0).a > 1.5;
     float alpha = ad_unit_safe(target < prev ? smooth_alpha_attack : smooth_alpha_release);
     float o = reset ? target : mix(prev, target, alpha);
     o = ad_nonfinite(o) ? fl : clamp(o, 0.0, 1.0);
-    imageStore(map_out, b, vec4(o, conf, 0.0, 1.0));
+    vec2 v_cur = (conf > 0.0 && f_xy_ok) ? fxy : vec2(0.0);
+    vec2 v00 = (ad_nonfinite(prev00.b) || ad_nonfinite(prev00.a)) ? v_cur : prev00.ba;
+    vec2 v10 = (ad_nonfinite(prev10.b) || ad_nonfinite(prev10.a)) ? v_cur : prev10.ba;
+    vec2 v01 = (ad_nonfinite(prev01.b) || ad_nonfinite(prev01.a)) ? v_cur : prev01.ba;
+    vec2 v11 = (ad_nonfinite(prev11.b) || ad_nonfinite(prev11.a)) ? v_cur : prev11.ba;
+    vec2 v_prev = mix(mix(v00, v10, pt.x), mix(v01, v11, pt.x), pt.y);
+    vec2 v_out = reset ? v_cur : mix(v_prev, v_cur, alpha);
+    if (ad_nonfinite(v_out.x) || ad_nonfinite(v_out.y))
+        v_out = vec2(0.0);
+    imageStore(map_out, b, vec4(o, conf, v_out.x, v_out.y));
 }
 )GLSL";
 
@@ -340,14 +360,32 @@ if (q.x < size.x && q.y < size.y) {
         vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
         float macc = 0.0;
         float mtrust = 0.0;
+        vec2 mv = vec2(0.0);
         for (int y = 0; y <= 1; y++)
             for (int x = 0; x <= 1; x++) {
                 vec4 mm = texelFetch(motion_map, clamp(m0 + ivec2(x, y), m_lo, m_hi), 0);
                 float mwt = (x == 1 ? mt.x : 1.0 - mt.x) * (y == 1 ? mt.y : 1.0 - mt.y);
                 macc += mwt * mm.r;
                 mtrust += mwt * clamp(mm.g, 0.0, 1.0);
+                vec2 mxy = (ad_nonfinite(mm.b) || ad_nonfinite(mm.a)) ? vec2(0.0) : mm.ba;
+                mv += mwt * mxy;
             }
-        mf = 1.0 - motion_strength * (1.0 - clamp(macc, 0.0, 1.0));
+        float menv = clamp(macc, 0.0, 1.0);
+#ifdef AD_PHYSICS_PHASE
+        {
+            const vec3 kg = AD_KW;
+            float yL = dot(texelFetch(faithful, clamp(q + ivec2(-1, 0), ivec2(0), size - ivec2(1)), 0).rgb, kg);
+            float yR = dot(texelFetch(faithful, clamp(q + ivec2( 1, 0), ivec2(0), size - ivec2(1)), 0).rgb, kg);
+            float yU = dot(texelFetch(faithful, clamp(q + ivec2( 0,-1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
+            float yD = dot(texelFetch(faithful, clamp(q + ivec2( 0, 1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
+            vec2 grad = vec2((yR - yL) / max(2.0 * src_per_dst.x, 1e-3), (yD - yU) / max(2.0 * src_per_dst.y, 1e-3));
+            float veff = hb_normal_projected_velocity(mv, grad, mw_sigma_grad);
+            float ps = hb_phase_shimmer_survival(veff) * hb_shutter_mtf_envelope(veff, mw_shutter_duty, mw_crit_freq);
+            float fl_m = clamp(mw_floor_raw, 0.0, 1.0);
+            menv = clamp(fl_m + (menv - fl_m) * ps, 0.0, 1.0);
+        }
+#endif
+        mf = 1.0 - motion_strength * (1.0 - menv);
         rs_motion_trust = clamp(mtrust, 0.0, 1.0);
     }
 #endif
@@ -535,11 +573,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
         vec2 sprev = s - (f.xy * vscale) * src_size / rs_crop.zw; \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         ivec2 psz = textureSize(rs_prev, 0); \
-        float rp = texelFetch(rs_prev, clamp(ivec2(floor(qprev)), ivec2(0), psz - ivec2(1)), 0).r; \
+        float rp_near = texelFetch(rs_prev, clamp(ivec2(floor(qprev)), ivec2(0), psz - ivec2(1)), 0).r; \
+        float rp_lin = texture(rs_prev, clamp(qprev, vec2(0.5), max(vec2(psz) - vec2(0.5), vec2(0.5))) / vec2(max(psz, ivec2(1)))).r; \
+        float grainy = clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0); \
+        float rp = mix(rp_lin, rp_near, smoothstep(0.05, 0.35, grainy)); \
         if (ad_nonfinite(rp)) rp = r; \
         rp = clamp(rp, -65504.0, 65504.0); \
         float rs_held = mix(rp, r, rs_alpha); \
-        float grainy = clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0); \
         rs_held = mix(rs_held, r, smoothstep(0.25, 0.75, grainy)); \
         if (rs_noise > 0.0) { \
             float lim = rs_noise; \
@@ -640,7 +680,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// the host calls Release() while the device lives (CaptureHost.h).
 		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
-		edgeLocal = nullptr;
+		edgeLocal = focusLocal = nullptr;
+		paramSsboPool.Forget();
 		gpu = nullptr;
 	}
 
@@ -669,7 +710,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		faithfulScaler.Release(nullptr);
 		faithful = lowres = edge = state = map[0] = map[1] = motionMap[0] = motionMap[1] = nullptr;
 		residual[0] = residual[1] = nullptr;
-		edgeLocal = nullptr;
+		edgeLocal = focusLocal = nullptr;
+		paramSsboPool.Forget();
+		motionPhysicsPhase = false;
 		edgeOrdinal.Reset();
 		residualIndex = 0;
 		residualPrevValid = false;
@@ -711,9 +754,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// The residual pair too (found 2026-10-31: it outlived Release and a new GPU recreated
 			// it through the old one's texture).
 			for (pl_tex* tex : { &lowres, &edge, &state, &map[0], &map[1], &motionMap[0], &motionMap[1],
-				&residual[0], &residual[1], &edgeLocal })
+				&residual[0], &residual[1], &edgeLocal, &focusLocal })
 				if (*tex)
 					pl_tex_destroy(gpu, tex);
+			paramSsboPool.Destroy(gpu);
 		}
 		faithfulScaler.Release(gpu);
 		ForgetGpuHandles();
@@ -879,6 +923,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			fs.axis = ScalerPass::Axis::Both;
 			fs.order = ScalerPass::Order::DownFirst;
 			fs.antiring = settings.antiring;
+			fs.quantStep = motion.quantStepNorm;
 			fs.precision = settings.float32Picture ? ScalerPass::Precision::F32 : ScalerPass::Precision::F16;
 			if (upscale.on && upscale.hasSafeFilter)
 			{
@@ -1183,6 +1228,11 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			v.push_back({ pl_var_float("refined_block_px"), &refinedBlockPx, true });
 			hdr = std::string("#define AD_REFINED 1\n") + hdr;
 		}
+		if (pass.focusTex != nullptr)
+		{
+			d.push_back(Sampled("focus_tex", pass.focusTex, false));
+			hdr = std::string("#define AD_FOCUS_TEX 1\n") + hdr;
+		}
 		return Compute(dispatch, "VideoProcessor adaptive scaling: motion-adapted weights", hdr.c_str(), MOTION_BODY,
 			d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()), (bw + 15) / 16, (bh + 15) / 16);
 	}
@@ -1223,15 +1273,39 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			return true;
 		}
 		const int bw = motion.field->params.w, bh = motion.field->params.h;
+		const int mapDepth = hostReadableMap ? 32 : 16;
 		const bool resized = !motionMap[0] || motionMap[0]->params.w != bw || motionMap[0]->params.h != bh;
-		if (!Ensure(gpu, motionMap[0], bw, bh, 4, 32, false, false, hostReadableMap) ||
-			!Ensure(gpu, motionMap[1], bw, bh, 4, 32, false, false, hostReadableMap))
+		if (!Ensure(gpu, motionMap[0], bw, bh, 4, mapDepth, false, false, hostReadableMap) ||
+			!Ensure(gpu, motionMap[1], bw, bh, 4, mapDepth, false, false, hostReadableMap))
 		{
 			motionReady = false;
 			motionSourceCrop = pl_rect2df{};
 			motionNls = NlsMaskMapping::Mapping{};
 			motionState = MotionState::NoVectors;
 			return false;
+		}
+		pl_tex activeFocusTex = motion.focusTex;
+		if (!activeFocusTex && motion.focusW > 0 && motion.focusH > 0 &&
+			motion.focusRG16.size() == static_cast<size_t>(motion.focusW) * static_cast<size_t>(motion.focusH) * 2u)
+		{
+			const pl_fmt fFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			if (fFmt)
+			{
+				pl_tex_params fp{};
+				fp.w = motion.focusW;
+				fp.h = motion.focusH;
+				fp.format = fFmt;
+				fp.sampleable = true;
+				fp.host_writable = true;
+				if (pl_tex_recreate(gpu, &focusLocal, &fp))
+				{
+					pl_tex_transfer_params xfer{};
+					xfer.tex = focusLocal;
+					xfer.ptr = const_cast<uint16_t*>(motion.focusRG16.data());
+					if (pl_tex_upload(gpu, &xfer))
+						activeFocusTex = focusLocal;
+				}
+			}
 		}
 		// A gap in the source sequence (the measure paused, a drop) starts over: the old map no
 		// longer follows the content.
@@ -1242,6 +1316,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		pass.state = state;
 		pass.mapIn = motionMap[motionIndex];
 		pass.mapOut = motionMap[next];
+		pass.focusTex = activeFocusTex;
 		pass.minTrustedShare = motion.minTrustedShare;
 		pass.first = resized || motionSequence == 0 || !motionReady || sequence != motionSequence + 1;
 		pass.cropH = motion.sourceCrop.y1 - motion.sourceCrop.y0;
@@ -1267,6 +1342,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		motionSourceCrop = motion.sourceCrop;
 		motionBlockPx = pass.fieldBlockPx;
 		motionNls = motion.nls;
+		motionPhysicsPhase = motion.physicsPhase;
+		motionShutterDuty = motion.shutterDuty;
+		motionSigmaGradFloor = motion.sigmaGradFloor;
 		motionState = MotionState::Used;
 		return true;
 	}
@@ -1343,7 +1421,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		const float prevValid = stabilise && readIndex >= 0 ? 1.0f : 0.0f;
 		const float rsCrop[4] = { motion.sourceCrop.x0, motion.sourceCrop.y0,
 			motion.sourceCrop.x1 - motion.sourceCrop.x0, motion.sourceCrop.y1 - motion.sourceCrop.y0 };
-		const float rsAlpha = 1.0f / 3.0f;
+		// Wave-2 B-05: cadence-invariant 50 ms flicker-fusion residual hold time constant when physicsPhase is active.
+		const float rsAlpha = motion.physicsPhase
+			? OnePole::AlphaForMs(frameSeconds * 1000.0f, 50.0f, OnePole::DtRule::AsGiven) // GENERAL-REF: Porter-Duff 10 Hz flicker-fusion half-period (1 / 20 Hz = 50 ms)
+			: (1.0f / 3.0f);
 		const float rsMinShare = motion.minTrustedShare;
 		const bool faithfulPlain = oneAxisUpscale && !stabilise;
 		if (faithfulPlain)
@@ -1442,15 +1523,21 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			const std::string p8Header = useRsP8
 				? (std::string("#define AD_RS_P8 1\n#define AD_RS_P8_CH ") + (p8UsesAlpha ? "a\n" : "r\n"))
 				: std::string();
+			const bool usePhysicsPhase = useMotion && motionPhysicsPhase;
+			const bool needEdgeRampGlsl = grainPublished || usePhysicsPhase;
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader + p8Header +
+				(needEdgeRampGlsl ? std::string(HybridBlend::EdgeRampGlsl()) : std::string()) +
 				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") + (grainHasOrigin ? "#define AD_GRAIN_ORG grain_origin\n" : "") +
-					HybridBlend::EdgeRampGlsl() + HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
+					HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
+				(usePhysicsPhase ? (std::string("#define AD_PHYSICS_PHASE 1\n") + HybridBlend::PhysicsMotionAndGatesGlsl()) : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
 				(stabilise ? (guard ? STABILISE_GUARD_DEFINE : STABILISE_DEFINE) : PLAIN_DEFINE);
-			const float wBase = upscale.on ? upscale.wBase : settings.wBase;
+			const float nyquistGate = (upscale.on && std::isfinite(motion.sourceNyquistGate))
+				? RampMath::Clamp01(motion.sourceNyquistGate) : 1.0f;
+			const float wBase = (upscale.on ? upscale.wBase : settings.wBase) * nyquistGate;
 			const float mapBlockPxVal = mapBlockPx > 0.0f ? mapBlockPx : 16.0f;
 			const float mwBlockPxVal = motionBlockPx > 0.0f ? motionBlockPx : 16.0f;
 			const float rsBlockPxVal = static_cast<float>(motion.fieldBlockPx > 0 ? motion.fieldBlockPx : 16);
@@ -1524,6 +1611,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			}
 			const float mwCrop[4] = { motionSourceCrop.x0, motionSourceCrop.y0,
 				motionSourceCrop.x1 - motionSourceCrop.x0, motionSourceCrop.y1 - motionSourceCrop.y0 };
+			const float mwCritFreq = 0.5f * (std::min)(1.0f,
+				(std::min)(srcPerDst[0] > 1e-4f ? 1.0f / srcPerDst[0] : 1.0f,
+				           srcPerDst[1] > 1e-4f ? 1.0f / srcPerDst[1] : 1.0f));
+			const float mwFloorRaw = MotionSanitizeUnit(settings.motionFloor);
 			if (useMotion)
 			{
 				v.push_back({ pl_var_vec2("mw_src_size"), srcSize, true });
@@ -1531,6 +1622,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("mw_block_px"), &mwBlockPxVal, true });
 				v.push_back({ pl_var_float("motion_strength"), &motionStrength, true });
 				v.push_back({ pl_var_float("mw_nls_active"), &mwNlsActive, true });
+				if (usePhysicsPhase)
+				{
+					v.push_back({ pl_var_float("mw_shutter_duty"), &motionShutterDuty, true });
+					v.push_back({ pl_var_float("mw_crit_freq"), &mwCritFreq, true });
+					v.push_back({ pl_var_float("mw_sigma_grad"), &motionSigmaGradFloor, true });
+					v.push_back({ pl_var_float("mw_floor_raw"), &mwFloorRaw, true });
+				}
 			}
 			const float motionFloorValue = HybridBlend::MotionTerm(false, 1.0f, settings.motionFloor, motionStrength);
 			if (motionFloor)
@@ -1558,8 +1656,10 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				v.push_back({ pl_var_float("gd_b"), &rsTransfer.b, true });
 				v.push_back({ pl_var_float("gd_g"), &rsTransfer.g, true });
 			}
-			if (!Compute(p->dispatch, upscale.on ? "VideoProcessor adaptive upscale: blend" : "VideoProcessor adaptive downscale: blend",
-				header.c_str(), BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
+			paramSsboPool.BeginFrame();
+			if (!VpvGpu::PassWithParamSsboOverflow(gpu, p->dispatch, paramSsboPool,
+				upscale.on ? "VideoProcessor adaptive upscale: blend" : "VideoProcessor adaptive downscale: blend",
+				header, BLEND_BODY, d.data(), static_cast<int>(d.size()), v.data(), static_cast<int>(v.size()),
 				(w + 15) / 16, (h + 15) / 16))
 			{
 				++failures;
@@ -1680,6 +1780,35 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				maxDv = wdv;
 		}
 		const float shear = maxDv / denom;
+		return std::isfinite(shear) ? shear : 0.0f;
+	}
+
+	float MotionAffineDiscontinuitySpeed(const float* fieldRgba, int bw, int bh, int bx, int by, float cropHeight, float frameSeconds)
+	{
+		if (!fieldRgba || bw <= 0 || bh <= 0 ||
+			!std::isfinite(cropHeight) || !std::isfinite(frameSeconds) ||
+			!(cropHeight > 0.0f) || !(frameSeconds > 0.0f))
+			return 0.0f;
+		const float denom = cropHeight * frameSeconds;
+		if (!std::isfinite(denom) || !(denom > 0.0f))
+			return 0.0f;
+		auto cell = [&](int x, int y) -> const float* {
+			const int cx = (std::max)(0, (std::min)(bw - 1, x));
+			const int cy = (std::max)(0, (std::min)(bh - 1, y));
+			return fieldRgba + (static_cast<size_t>(cy) * static_cast<size_t>(bw) + static_cast<size_t>(cx)) * 4;
+		};
+		const float* fc = cell(bx, by);
+		const float* fl = cell(bx - 1, by);
+		const float* fr = cell(bx + 1, by);
+		const float* fu = cell(bx, by - 1);
+		const float* fd = cell(bx, by + 1);
+		const float discPx = HybridBlend::AffineInvariantDiscontinuity(
+			fc[0], fc[1],
+			fl[0], fl[1], fl[2],
+			fr[0], fr[1], fr[2],
+			fu[0], fu[1], fu[2],
+			fd[0], fd[1], fd[2]);
+		const float shear = discPx / denom;
 		return std::isfinite(shear) ? shear : 0.0f;
 	}
 

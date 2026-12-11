@@ -19,6 +19,7 @@ namespace AdaptiveDownscale
 		pl_tex mapIn = nullptr;
 		pl_tex mapOut = nullptr;
 		pl_tex refined = nullptr;
+		pl_tex focusTex = nullptr;   // Wave-2 P17 kFocusMap 2-channel (defocus, confidence) folded into MOTION_BODY
 		float minTrustedShare = 0.25f;
 		bool first = false;
 		float cropH = 0.0f;

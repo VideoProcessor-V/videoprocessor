@@ -6,10 +6,14 @@
 #include <DebugLog.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/modules/scaling/output/DownscaleLight.h>
+#include <VP-V/modules/scaling/shared/HybridBlend.h>
 #include <libplacebo/filters.h>
 #include <VP-V/core/vprenderer/GrainPreserve.h>
 
@@ -66,6 +70,108 @@ namespace AdaptiveDownscaleStage
 				motion.scaleToSourcePx = (m.fieldScaleToSourcePx > 0.0f && std::isfinite(m.fieldScaleToSourcePx)) ? m.fieldScaleToSourcePx : 1.0f;
 				motion.sourceCrop = frame.sourceCrop;
 				motion.nls = frame.nlsSubmitted ? nlsMap : NlsMaskMapping::Mapping{};
+				motion.physicsPhase = true;
+				if (!host.acquire)
+				{
+					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+					if (fm.Valid())
+					{
+						// P17 kFocusMap: unpack 8 B/block CPU table into 2x uint16_t (defocus, confidence) for MOTION_BODY.
+						const int dw = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.x1 - frame.sourceCrop.x0)));
+						const int dh = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.y1 - frame.sourceCrop.y0)));
+						const VpSkeleton::AcquireResult rf = fm.memo->Acquire(VpSkeleton::kFocusMap, fm.seq, VpSkeleton::AcquireForm::Cpu);
+						if (rf.Ok() && rf.cpu != nullptr && rf.cpuBytes >= static_cast<size_t>(FocusMap::kBytesPerBlock) &&
+							(rf.cpuBytes % static_cast<size_t>(FocusMap::kBytesPerBlock)) == 0u)
+						{
+							const size_t nBlocks = rf.cpuBytes / static_cast<size_t>(FocusMap::kBytesPerBlock);
+							int fw = 0, fh = 0;
+							if (rf.gpu.width > 0u && rf.gpu.height > 0u)
+							{
+								if (static_cast<size_t>(rf.gpu.width) * static_cast<size_t>(rf.gpu.height) == nBlocks)
+								{
+									fw = static_cast<int>(rf.gpu.width);
+									fh = static_cast<int>(rf.gpu.height);
+								}
+								else
+								{
+									const FocusMap::Geometry fg = FocusMap::Geometry::Make(static_cast<int>(rf.gpu.width), static_cast<int>(rf.gpu.height));
+									if (static_cast<size_t>(fg.gw) * static_cast<size_t>(fg.gh) == nBlocks)
+									{
+										fw = fg.gw;
+										fh = fg.gh;
+									}
+								}
+							}
+							if ((fw <= 0 || fh <= 0) && dw > 0 && dh > 0)
+							{
+								const FocusMap::Geometry fg = FocusMap::Geometry::Make(dw, dh);
+								if (static_cast<size_t>(fg.gw) * static_cast<size_t>(fg.gh) == nBlocks)
+								{
+									fw = fg.gw;
+									fh = fg.gh;
+								}
+							}
+							if ((fw <= 0 || fh <= 0) && m.field != nullptr &&
+								static_cast<size_t>(m.field->params.w) * static_cast<size_t>(m.field->params.h) == nBlocks)
+							{
+								fw = m.field->params.w;
+								fh = m.field->params.h;
+							}
+							if (fw > 0 && fh > 0 && static_cast<size_t>(fw) * static_cast<size_t>(fh) == nBlocks)
+							{
+								motion.focusW = fw;
+								motion.focusH = fh;
+								motion.focusRG16.resize(nBlocks * 2u);
+								const uint8_t* raw = rf.cpu;
+								for (size_t i = 0; i < nBlocks; ++i)
+								{
+									const FocusMap::Block blk = FocusMap::Unpack(raw + i * static_cast<size_t>(FocusMap::kBytesPerBlock));
+									const bool validBlk = (blk.flags & FocusMap::kValid) != 0u;
+									const float d = validBlk ? HybridBlend::SanitizeUnit(blk.defocus) : 0.0f;
+									const float c = validBlk ? HybridBlend::SanitizeUnit(blk.confidence) : 0.0f;
+									motion.focusRG16[i * 2u + 0u] = static_cast<uint16_t>(std::lround(d * 65535.0f));
+									motion.focusRG16[i * 2u + 1u] = static_cast<uint16_t>(std::lround(c * 65535.0f));
+								}
+							}
+						}
+						// P14g kSourceGeometry true-Nyquist stopband gate when SourceRebase did not run on this frame.
+						const bool wasRebased = (frame.rebaseFactor < 1.0 - 1e-6 || frame.rebaseFactorX < 1.0 - 1e-6);
+						if (!wasRebased)
+						{
+							const VpSkeleton::AcquireResult rg = fm.memo->Acquire(VpSkeleton::kSourceGeometry, fm.seq, VpSkeleton::AcquireForm::Cpu);
+							SourceGeometry::Record gRec{};
+							if (rg.Ok() && rg.cpu != nullptr && rg.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
+							{
+								SourceGeometry::Packed gPacked{};
+								std::memcpy(gPacked.bytes, rg.cpu, (std::min)(rg.cpuBytes, sizeof(gPacked.bytes)));
+								if (SourceGeometry::Unpack(gPacked, gRec))
+								{
+									const SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ dw, dh });
+									if (cg.AnyConfident())
+									{
+										const float rx = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
+										const float ry = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+										motion.sourceNyquistGate = HybridBlend::SourceNyquistGate(rx, ry, 3);
+									}
+								}
+							}
+						}
+						// P14 kSourceIdentity forensic quantStepCodes -> normalized quantStep + gradient noise floor.
+						const VpSkeleton::AcquireResult ri = fm.memo->Acquire(VpSkeleton::kSourceIdentity, fm.seq, VpSkeleton::AcquireForm::Cpu);
+						SourceIdentity::Record idRec{};
+						if (ri.Ok() && ri.cpu != nullptr && ri.cpuBytes >= sizeof(SourceIdentity::Packed))
+						{
+							SourceIdentity::Packed idPacked{};
+							std::memcpy(idPacked.bytes, ri.cpu, sizeof(idPacked.bytes));
+							if (SourceIdentity::Unpack(idPacked, idRec) &&
+								idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+							{
+								motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
+								motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
+							}
+						}
+					}
+				}
 				module.SetMotion(motion);
 			}
 		}

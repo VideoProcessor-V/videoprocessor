@@ -6,6 +6,7 @@
 #include <libplacebo/shaders.h>
 
 #include <VP-V/core/LumaWeights.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleCut.h>
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 // Stage 8-2 (docs/VP-stage8-build-plan.md): adaptive downscale — a per-pixel
 // blend between a faithful downscale and igv's SSIM downscaler, luma only:
@@ -163,6 +165,16 @@ namespace AdaptiveDownscale
 		float minTrustedShare = 0.25f; int fieldBlockPx = 16; float scaleToSourcePx = 1.0f;
 		pl_rect2df sourceCrop{};         // the source crop libplacebo scales, in the field's source pixels
 		NlsMaskMapping::Mapping nls{};   // NLS coordinate mapping when active (residual hold stays off under NLS)
+		// Wave-2 Step 6B: optional P17 kFocusMap (packed 2x u16 defocus, confidence per P11 block) folded into MOTION_BODY
+		// and normal-projected cos^2(pi*delta_perp) * sinc^2(u) phase/shutter blend law (zero extra CBVs in BLEND_BODY).
+		pl_tex focusTex = nullptr;
+		std::vector<uint16_t> focusRG16;
+		int focusW = 0, focusH = 0;
+		bool physicsPhase = false;
+		float shutterDuty = 0.5f;
+		float sigmaGradFloor = 0.0f;
+		float sourceNyquistGate = 1.0f;
+		float quantStepNorm = 0.0f;
 	};
 
 	// Stage 12 §2c / delta 15 S8-2 (owner 2026-10-15): the weight scale for a
@@ -223,6 +235,7 @@ namespace AdaptiveDownscale
 	float MotionTarget(bool frameTrusted, float speed, float shearSpeed, float confidence, const Settings& s);
 	float MotionSpeed(float vx, float vy, float cropHeight, float frameSeconds);
 	float MotionShearSpeed(const float* fieldRgba, int bw, int bh, int bx, int by, float cropHeight, float frameSeconds);
+	float MotionAffineDiscontinuitySpeed(const float* fieldRgba, int bw, int bh, int bx, int by, float cropHeight, float frameSeconds);
 	float MotionAdvectBilinear(const float* map, int bw, int bh, float pcX, float pcY, int stride = 1);
 	void MotionAttackReleaseAlphas(float frameSeconds, float smoothMs, float& alphaAttack, float& alphaRelease);
 	float MotionStepAsymmetric(float previousAlongVector, float target, float alphaAttack, float alphaRelease, bool reset);
@@ -531,6 +544,11 @@ namespace AdaptiveDownscale
 		// CB-18 S3: the measure reads the edge map (P1 kEdgeMap, stage variant) instead of its own Sobel taps.
 		EdgeMapStageOrdinal edgeOrdinal{};   // the picture ordinal of this frame's measures (EDGEMAP-EXTRAS-KEY)
 		pl_tex edgeLocal = nullptr;          // no skeleton memo (Original pathway, test hosts): the module dispatches the shared fill
+		pl_tex focusLocal = nullptr;         // optional uploaded P17 kFocusMap 2-component 16-bit unorm texture for MOTION_BODY
+		VpvGpu::ParamSsboPool paramSsboPool; // D3D11 <= 14 CBV overflow guard for BLEND_BODY
+		bool motionPhysicsPhase = false;
+		float motionShutterDuty = 0.5f;
+		float motionSigmaGradFloor = 0.0f;
 		std::string edgeMapStatus;           // the status line of the edge map's source (empty: served by the memo)
 	};
 }

@@ -73,6 +73,11 @@ namespace ChromaUpscale
 			// when Params::grain does not fit. Null memo with a non-fitting shared product refuses the frame visibly (zero private fallback).
 			VpSkeleton::SkeletonMemo* memo = nullptr;
 			uint64_t seq = 0;
+			// Wave-2 Step 6B (P38): pipeline stage of the input planes (0 = native P13 source planes;
+			// VpRebase::OwnerFills::RebasedStage() = post-SourceRebase kRebasedPlanes).
+			uint8_t stage = 0;
+			// Wave-2 Step 6B: opt-in to cropped memo P10/P10c variants and 7-pass packed ChromaPairVariantFor on semi-planar CbCr.
+			bool enableMemoCropAndPackedChroma = false;
 			// SA7: the render thread's scratch arena (the owner thread; BeginFrame per frame is the host's). Non-null: the chroma-grid
 			// temporaries come from it (the module destroys its private copies). Null: private textures, byte-identical.
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr;

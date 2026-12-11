@@ -134,6 +134,7 @@ namespace EntranceSegment
 		// The next source frame's planes when the de-judder uploaded them (the detail look-ahead).
 		struct NextUpload { uint64_t sequence = 0; pl_tex luma = nullptr, chroma = nullptr; bool rgbLuma = false; };
 		virtual NextUpload Next() const = 0;
+		virtual pl_tex RgbIngestLuma() const { return nullptr; }
 		// Group D integration with groups A and E (no-ops by default): every call that runs at least one
 		// active entrance stage (entrance_gpu_drain's NoteEntranceRun), and a per-stage GPU span
 		// (WP-5 timers T2; -1 = not timed).
@@ -170,6 +171,10 @@ namespace EntranceSegment
 		NextUpload Next() const override
 		{
 			return { r.dejudderNextUploadedSequence, r.dejudderNextTextures[0], r.dejudderNextTextures[1], r.dejudderRgbLuma != nullptr };
+		}
+		pl_tex RgbIngestLuma() const override
+		{
+			return r.drawUploadedRgbRaw ? r.rgbIngestLuma : nullptr;
 		}
 		void OnStagesRun() override { r.entranceDrain.NoteEntranceRun(); }
 		int BeginStageSpan(const char* name) override

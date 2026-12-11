@@ -27,7 +27,9 @@
 #include <libplacebo/gpu.h>
 #include <libplacebo/renderer.h>
 
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace Route4k
 {
@@ -102,6 +104,19 @@ namespace Route4k
 		// resolves conservatively to HybridBlend::MotionTerm(false, 1, motionFloor, motionStrength), and any
 		// unavailable live map is surfaced visibly in Fallback() and Status().
 		bool liveTermsRequested = false;
+		bool edgeIsStageEightBit = false;   // true when edgeTex comes from 8-bit EdgeMapStageKey (RGB / post-rebase stage view)
+		pl_tex rgbIngestLuma = nullptr;     // optional GPU-unpacked native RGB luma tap (r210 / r12b)
+		pl_tex focusTex = nullptr;          // optional P17 kFocusMap texture (2-comp unorm: defocus, confidence)
+		std::vector<uint16_t> focusRG16;    // optional P17 kFocusMap packed 2x u16 table uploaded inside UpdateMotion
+		int focusW = 0;
+		int focusH = 0;
+		bool physicsMotion = true;          // Wave-2 normal-projected cos^2(pi*delta_perp) * sinc^2(u) blend law
+		float shutterDuty = 0.5f;
+		float codedRatioX = 1.0f;           // P14g kSourceGeometry coded-to-current raster ratio X (1.0 when rebased/native)
+		float codedRatioY = 1.0f;           // P14g kSourceGeometry coded-to-current raster ratio Y (1.0 when rebased/native)
+		float upstreamSharpenConf = 0.0f;   // P14g upstream ringing confidence [0, 1] when sharpen.present && overshoot > 0
+		float quantStepCodes10 = 0.0f;      // P14 kSourceIdentity forensic quantStepCodes (10-bit scale; 0 = unset)
+		float grainVarianceCodes10 = 0.0f;  // optional representative P10g N_b (10-bit codes^2) for anti-ringing slack
 		std::string edgeMissingWhy;
 		std::string p10gMissingWhy;
 		std::string motionMissingWhy;
@@ -223,6 +238,7 @@ namespace Route4k
 		bool motionValid[kMotionSlots] = {};
 		int activeMotionSlot = -1;
 		pl_tex motionState = nullptr;
+		pl_tex focusUploadTex = nullptr;
 		bool lastMotionReset = false;
 		unsigned long long motionDispatches = 0;
 		std::string error;

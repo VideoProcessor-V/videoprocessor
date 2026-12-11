@@ -613,13 +613,19 @@ if (p.x < size.x && p.y < size.y) {
 			}
 			result.planes[plane].texture = outTex;
 		}
-		// Chroma siting (research/chroma 2026-10-24): the planes were resampled edge-aligned by the
-		// factors, so their shifts scale with them; the old -0.5 moved colour by 1/4 of a re-based
-		// luma pixel at 2:1.
+		// Chroma siting (research/chroma 2026-10-24 + Wave-2 B-13/2.3.3 rounded-dimension fix):
+		// scale siting shifts and active crop by the actual integer-rounded luma output/input ratio
+		// (exact factorX/factorY when unrounded; prevents progressive sub-pel siting drift on odd dimensions).
+		const pl_tex srcLumaTex = (source.num_planes > 0) ? source.planes[0].texture : nullptr;
+		const pl_tex dstLumaTex = (result.num_planes > 0) ? result.planes[0].texture : nullptr;
+		const double actualFx = (srcLumaTex && dstLumaTex && srcLumaTex->params.w > 0 && dstLumaTex->params.w > 0)
+			? (static_cast<double>(dstLumaTex->params.w) / static_cast<double>(srcLumaTex->params.w)) : factorX;
+		const double actualFy = (srcLumaTex && dstLumaTex && srcLumaTex->params.h > 0 && dstLumaTex->params.h > 0)
+			? (static_cast<double>(dstLumaTex->params.h) / static_cast<double>(srcLumaTex->params.h)) : factorY;
 		for (int plane = 0; plane < result.num_planes; ++plane)
 		{
-			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, factorX);
-			result.planes[plane].shift_y = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_y, factorY);
+			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, actualFx);
+			result.planes[plane].shift_y = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_y, actualFy);
 		}
 		// The crop in the luma plane's (now re-based) pixels.
 		result.crop.x0 = static_cast<float>(source.crop.x0 * factorX);

@@ -8,6 +8,7 @@
 #include <pch.h>
 
 #include <VP-V/modules/scaling/shared/ScalerPass.h>
+#include <VP-V/modules/scaling/shared/HybridBlend.h>
 
 #include <libplacebo/shaders/custom.h>
 
@@ -31,6 +32,11 @@ namespace ScalerKernels
 		v.reserve(b - a);
 		for (size_t i = a; i < b; ++i)
 			v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(token[i]))));
+		if (v == "lanczos3_dilated" || v == "dilated_lanczos3")
+		{
+			out = DilatedLanczos3AliasSafe();
+			return true;
+		}
 		const char* tableName = nullptr;
 		if (v == "lanczos2") tableName = "lanczos2";
 		else if (v == "lanczos3") tableName = "lanczos3";
@@ -52,7 +58,9 @@ namespace ScalerKernels
 
 	bool IsAliasSafeKind(const Spec& s)
 	{
+		const double b = EffectiveBlur(s);
 		return s.kind == Kind::CatmullRom || s.kind == Kind::Hermite || s.kind == Kind::Bilinear ||
+			(s.kind == Kind::Lanczos && b >= (kDilatedLanczos3Blur - 1e-6)) ||
 			(s.kind == Kind::Bicubic &&
 				((std::fabs(s.B - 1.0 / 3.0) < 1e-9 && std::fabs(s.C - 1.0 / 3.0) < 1e-9) ||
 				 (std::fabs(s.B) < 1e-9 && std::fabs(s.C - 0.5) < 1e-9)));
@@ -63,6 +71,28 @@ namespace ScalerKernels
 		Spec s;
 		const bool ok = ParseToken(kDefaultAliasSafeToken, s);
 		(void)ok;
+		return s;
+	}
+
+	Spec MitchellAliasSafe()
+	{
+		Spec s;
+		s.kind = Kind::Bicubic;
+		s.radius = 2;
+		s.B = 1.0 / 3.0;
+		s.C = 1.0 / 3.0;
+		s.blur = 1.0;
+		return s;
+	}
+
+	Spec DilatedLanczos3AliasSafe()
+	{
+		Spec s;
+		s.kind = Kind::Lanczos;
+		s.radius = 3;
+		s.B = 0.0;
+		s.C = 0.0;
+		s.blur = kDilatedLanczos3Blur;
 		return s;
 	}
 }
@@ -114,7 +144,8 @@ for (int t = 0; t < u_taps; ++t) {
     }
 }
 if (u_antiring > 0.0 && u_near0 >= 0) {
-    acc = mix(acc, clamp(acc, lo, hi), u_antiring);
+    vec4 sl = vec4(max(u_slack, 0.0));
+    acc = mix(acc, clamp(acc, lo - sl, hi + sl), u_antiring);
 }
 color = acc;
 )GLSL";
@@ -127,7 +158,7 @@ color = acc;
 		}
 
 		bool OrthoUnitShift1D(pl_dispatch dispatch, pl_tex from, pl_tex to, bool alongX, float a0, int other0,
-			const ScalerKernels::Spec& spec, float antiring)
+			const ScalerKernels::Spec& spec, float antiring, float slack)
 		{
 			const double radius = ScalerKernels::Radius(spec);
 			const int first = static_cast<int>(std::ceil(static_cast<double>(a0) - radius));
@@ -162,13 +193,14 @@ color = acc;
 
 			pl_var weightVar = pl_var_float("u_w");
 			weightVar.dim_a = kMaxUnitShiftTaps;
-			const pl_shader_var vars[8] = {
+			const pl_shader_var vars[9] = {
 				{ weightVar, weights, true },
 				{ pl_var_int("u_taps"), &count, true },
 				{ pl_var_int("u_first"), &first, true },
 				{ pl_var_int("u_other0"), &other0, true },
 				{ pl_var_int("u_along_x"), &alongFlag, true },
 				{ pl_var_float("u_antiring"), &antiring, true },
+				{ pl_var_float("u_slack"), &slack, true },
 				{ pl_var_int("u_near0"), &near0, true },
 				{ pl_var_int("u_near1"), &near1, true },
 			};
@@ -181,7 +213,7 @@ color = acc;
 			cs.descriptors = &desc;
 			cs.num_descriptors = 1;
 			cs.variables = vars;
-			cs.num_variables = 8;
+			cs.num_variables = 9;
 
 			pl_shader sh = pl_dispatch_begin(dispatch);
 			pl_dispatch_params d{};
@@ -196,7 +228,7 @@ color = acc;
 		}
 
 		bool Ortho(pl_dispatch dispatch, pl_tex from, pl_tex to, float x0, float y0, float x1, float y1, int newW, int newH,
-			const ScalerKernels::Spec& spec, const pl_filter_config& cfg, float antiring, pl_shader_obj* lut)
+			const ScalerKernels::Spec& spec, const pl_filter_config& cfg, float antiring, float slack, float rawAntiring, pl_shader_obj* lut)
 		{
 			const bool sameW = std::fabs((static_cast<double>(x1) - static_cast<double>(x0)) - static_cast<double>(newW)) <= 1e-4;
 			const bool sameH = std::fabs((static_cast<double>(y1) - static_cast<double>(y0)) - static_cast<double>(newH)) <= 1e-4;
@@ -209,7 +241,7 @@ color = acc;
 					const bool alongX = !intX;
 					const float a0 = alongX ? x0 : y0;
 					const int other0 = static_cast<int>(std::lround(alongX ? y0 : x0));
-					return OrthoUnitShift1D(dispatch, from, to, alongX, a0, other0, spec, antiring);
+					return OrthoUnitShift1D(dispatch, from, to, alongX, a0, other0, spec, rawAntiring, slack);
 				}
 			}
 			pl_shader sh = pl_dispatch_begin(dispatch);
@@ -366,7 +398,23 @@ color = acc;
 			break;
 		default: c = pl_filter_ewa_lanczossharp; break;
 		}
+		const double b = ScalerKernels::EffectiveBlur(spec);
+		if (std::fabs(b - 1.0) > 1e-9)
+			c.blur = static_cast<float>(b);
 		return c;
+	}
+
+	float EffectiveAntiring(float antiring, float grainVarianceNb, float quantStep)
+	{
+		const float ar = HybridBlend::SanitizeUnit(antiring);
+		if (!(ar > 0.0f))
+			return 0.0f;
+		const float slack = HybridBlend::PhysicsAntiringSlack(grainVarianceNb, quantStep);
+		if (!(slack > 0.0f))
+			return ar;
+		constexpr float kLanczosStepGibbsRef = 0.06535f;
+		const float keep = kLanczosStepGibbsRef / (kLanczosStepGibbsRef + slack);
+		return HybridBlend::SanitizeUnit(ar * keep);
 	}
 
 	const char* Name(Axis a)
@@ -572,24 +620,26 @@ color = acc;
 			}
 		};
 
+		const float arSlack = HybridBlend::PhysicsAntiringSlack(st.grainVarianceNb, st.quantStep);
+		const float arEff = EffectiveAntiring(st.antiring, st.grainVarianceNb, st.quantStep);
 		bool ok = true;
 		const char* pathTag = "";
 		if (polar)
 		{
 			dropTemp();
-			ok = Polar(dispatch, src.tex, textures[slot], ax0, ay0, ax1, ay1, outW, outH, cfg, st.antiring, &luts[slot][0]);
+			ok = Polar(dispatch, src.tex, textures[slot], ax0, ay0, ax1, ay1, outW, outH, cfg, arEff, &luts[slot][0]);
 		}
 		else if (st.axis == Axis::X)
 		{
 			dropTemp();
 			ok = Ortho(dispatch, src.tex, textures[slot], ax0, static_cast<float>(wy.origin), ax1, static_cast<float>(wy.origin + wy.size),
-				outW, wy.size, st.filter, cfg, st.antiring, &luts[slot][0]);
+				outW, wy.size, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]);
 		}
 		else if (st.axis == Axis::Y)
 		{
 			dropTemp();
 			ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(wx.origin), ay0, static_cast<float>(wx.origin + wx.size), ay1,
-				wx.size, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
+				wx.size, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]);
 		}
 		else
 		{
@@ -616,7 +666,7 @@ color = acc;
 				else
 				{
 					ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(ix0), static_cast<float>(iy0),
-						static_cast<float>(ix0 + outW), static_cast<float>(iy0 + outH), outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
+						static_cast<float>(ix0 + outW), static_cast<float>(iy0 + outH), outW, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]);
 					pathTag = " [1:1 single-pass]";
 				}
 			}
@@ -624,14 +674,14 @@ color = acc;
 			{
 				dropTemp();
 				ok = Ortho(dispatch, src.tex, textures[slot], static_cast<float>(ix0), ay0, static_cast<float>(ix0 + outW), ay1,
-					outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
+					outW, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]);
 				pathTag = " [y-only bypass]";
 			}
 			else if (idY)
 			{
 				dropTemp();
 				ok = Ortho(dispatch, src.tex, textures[slot], ax0, static_cast<float>(iy0), ax1, static_cast<float>(iy0 + outH),
-					outW, outH, st.filter, cfg, st.antiring, &luts[slot][0]);
+					outW, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]);
 				pathTag = " [x-only bypass]";
 			}
 			else if (st.order == Order::AcrossFirst)
@@ -640,9 +690,9 @@ color = acc;
 				const ScalerGeometry::Window w = ScalerGeometry::IntegerWindow(ay0, ay1);
 				if (!ensure(temps[slot], outW, w.size, selectTempFormat())) return fail("texture allocation failed");
 				ok = Ortho(dispatch, src.tex, temps[slot], ax0, static_cast<float>(w.origin), ax1, static_cast<float>(w.origin + w.size),
-						outW, w.size, st.filter, cfg, st.antiring, &luts[slot][0]) &&
+						outW, w.size, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]) &&
 					Ortho(dispatch, temps[slot], textures[slot], 0.0f, ay0 - w.origin, static_cast<float>(outW), ay1 - w.origin,
-						outW, outH, st.filter, cfg, st.antiring, &luts[slot][1]);
+						outW, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][1]);
 			}
 			else
 			{
@@ -650,9 +700,9 @@ color = acc;
 				const ScalerGeometry::Window w = ScalerGeometry::IntegerWindow(ax0, ax1);
 				if (!ensure(temps[slot], w.size, outH, selectTempFormat())) return fail("texture allocation failed");
 				ok = Ortho(dispatch, src.tex, temps[slot], static_cast<float>(w.origin), ay0, static_cast<float>(w.origin + w.size), ay1,
-						w.size, outH, st.filter, cfg, st.antiring, &luts[slot][0]) &&
+						w.size, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][0]) &&
 					Ortho(dispatch, temps[slot], textures[slot], ax0 - w.origin, 0.0f, ax1 - w.origin, static_cast<float>(outH),
-						outW, outH, st.filter, cfg, st.antiring, &luts[slot][1]);
+						outW, outH, st.filter, cfg, arEff, arSlack, st.antiring, &luts[slot][1]);
 			}
 		}
 		if (!ok) return fail("sampling pass failed");

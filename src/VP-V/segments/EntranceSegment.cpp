@@ -12,9 +12,15 @@
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/Products.h>
+#include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
+#include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/P10gFacts.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/output/EdgeMapStageOrdinal.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 
 #include <VP-V/modules/control/diagnostics/DiagnosticsAdapter.h>
@@ -128,6 +134,7 @@ namespace EntranceSegment
 		Route4k::Config cfg;
 		Route4k::Terms termDefaults;
 		Route4k::PlanResult planned;
+		AdaptiveDownscale::EdgeMapStageOrdinal edgeOrdinal;
 		int deliveredW = 0, deliveredH = 0;
 		int outputW = 0, outputH = 0;
 		double postFactorX = 1.0, postFactorY = 1.0;
@@ -168,6 +175,7 @@ namespace EntranceSegment
 			return;
 		entranceCache.Invalidate();
 		route4k->mod.Release(gpu);
+		route4k->edgeOrdinal.Reset();
 		route4k->gpuAllocated = false;
 		route4k->statusLogged.clear();
 		++entranceGeneration;
@@ -1900,7 +1908,8 @@ namespace EntranceSegment
 		// When motion is enabled on a 2-axis frame, Path::Extra degrades conservatively to motionFloor and reports why visibly.
 		const bool motionEnabled = !plan.oneAxis && AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
 		const bool wantMotion = (run.path != Path::Extra) && motionEnabled;
-		VpSkeleton::AcquireResult rEdge, rP10g, rField;
+		terms.rgbIngestLuma = (frame.repr.sys == PL_COLOR_SYSTEM_RGB) ? host.RgbIngestLuma() : nullptr;
+		VpSkeleton::AcquireResult rEdge, rP10g, rRgbSplit, rField;
 		if (cf.Valid() && termSeq != 0)
 		{
 			const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(cf.host, termSeq);
@@ -1908,9 +1917,45 @@ namespace EntranceSegment
 			{
 				rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
+				{
 					terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
+				}
+				else if (frame.repr.sys == PL_COLOR_SYSTEM_RGB)
+				{
+					// Wave-2 B-13: native RGB (r210 / r12b) has no P13 plane-0 Y view; offer rgbIngestLuma (when un-rebased)
+					// or the RGB stage plane via P13 OfferStage and acquire kEdgeMap's 8-bit stage variant.
+					pl_tex stageTex = (terms.rgbIngestLuma != nullptr && !wasRebased) ? terms.rgbIngestLuma : lumaIn;
+					const uint8_t edgeStage = VpSkeleton::VariantKey::StageAfter(static_cast<uint8_t>(Id::ScalingRoute4k));
+					const uint16_t ordinal = route4k->edgeOrdinal.Next(termSeq);
+					Vpv::Capture::StagePicture pic{};
+					pic.seq = termSeq;
+					pic.stage = edgeStage;
+					pic.ordinal = ordinal;
+					pic.tex = stageTex;
+					pic.color = frame.color;
+					pic.system = (stageTex == terms.rgbIngestLuma) ? PL_COLOR_SYSTEM_BT_709 : frame.repr.sys;
+					pic.primaries = frame.color.primaries;
+					pic.origin = "scaling.route_4k (RGB)";
+					if (stageTex && Vpv::Capture::SourcePlanes::OfferStage(cf.host, pic))
+					{
+						rEdge = fm.memo->Acquire(VpSkeleton::kEdgeMap, termSeq, VpSkeleton::AcquireForm::Gpu,
+							Vpv::Regions::EdgeMapStageKey(edgeStage, static_cast<uint32_t>(stageTex->params.w),
+								static_cast<uint32_t>(stageTex->params.h), ordinal));
+					}
+					if (rEdge.Ok() && rEdge.gpu.Valid() && rEdge.gpu.resource != nullptr)
+					{
+						terms.edgeTex = static_cast<pl_tex>(rEdge.gpu.resource);
+						terms.edgeIsStageEightBit = true;
+					}
+					else
+					{
+						terms.edgeMissingWhy = rEdge.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rEdge.cause);
+					}
+				}
 				else
+				{
 					terms.edgeMissingWhy = rEdge.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rEdge.cause);
+				}
 
 				rP10g = fm.memo->Acquire(VpSkeleton::kP10gGrainLevel, termSeq, VpSkeleton::AcquireForm::Gpu);
 				if (rP10g.Ok() && rP10g.gpu.Valid() && rP10g.gpu.resource != nullptr)
@@ -1926,9 +1971,83 @@ namespace EntranceSegment
 						terms.p10gOriginPx[1] = gf->originPx[1];
 					}
 				}
+				else if (frame.repr.sys == PL_COLOR_SYSTEM_RGB)
+				{
+					// Wave-2 B-13: on single-plane RGB (r210 / r12b), acquire kP10GrainSplit on plane=2 (Green component)
+					// at the active stage and bind Frame::blocks (.x = N_b) directly with zero private allocations.
+					const int rgbBits = (frame.repr.bits.color_depth >= 8 && frame.repr.bits.color_depth <= 16)
+						? frame.repr.bits.color_depth : 10;
+					const double rgbScale = (std::max)(1.0, static_cast<double>(RegionEvidence::BlockSizeFor(inH)) / 16.0);
+					const uint8_t rgbStage = wasRebased ? VpRebase::OwnerFills::RebasedStage() : 0u;
+					VpSkeleton::VariantKey gvk = GrainSplit::Gpu::VariantFor(inW, inH, rgbScale, rgbBits, GrainSplit::Gpu::ActiveRect{}, rgbStage);
+					gvk.plane = 2u;   // G channel (1..3 = R, G, B in GrainSplitVariantOwner)
+					rRgbSplit = fm.memo->Acquire(VpSkeleton::kP10GrainSplit, termSeq, VpSkeleton::AcquireForm::Gpu, gvk);
+					const GrainSplit::Gpu::Frame* gFrame = GrainSplit::Gpu::FrameOf(rRgbSplit);
+					if (gFrame != nullptr && gFrame->blocks != nullptr)
+					{
+						terms.p10gTex = gFrame->blocks;
+						terms.p10gBlockPx = gFrame->B > 0 ? gFrame->B : 16;
+						terms.p10gCodeToEightBit = static_cast<float>(255.0 / static_cast<double>((1 << rgbBits) - 1));
+						const GrainSplit::Gpu::ActiveRect org = GrainSplit::Gpu::BlockOrigin(*gFrame);
+						terms.p10gOriginPx[0] = org.x0;
+						terms.p10gOriginPx[1] = org.y0;
+						if (!wasRebased)
+						{
+							terms.deliveredW = inW;
+							terms.deliveredH = inH;
+						}
+					}
+					else
+					{
+						terms.p10gMissingWhy = rP10g.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rP10g.cause);
+					}
+				}
 				else
 				{
 					terms.p10gMissingWhy = rP10g.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rP10g.cause);
+				}
+
+				// Wave-2 B-07: P14g kSourceGeometry true-Nyquist stopband gate when SourceRebase did not run on this frame.
+				if (!wasRebased)
+				{
+					const VpSkeleton::AcquireResult rGeom = fm.memo->Acquire(VpSkeleton::kSourceGeometry, termSeq, VpSkeleton::AcquireForm::Cpu);
+					SourceGeometry::Record gRec{};
+					if (rGeom.Ok() && rGeom.cpu != nullptr && rGeom.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
+					{
+						SourceGeometry::Packed gPacked{};
+						std::memcpy(gPacked.bytes, rGeom.cpu, (std::min)(rGeom.cpuBytes, sizeof(gPacked.bytes)));
+						if (SourceGeometry::Unpack(gPacked, gRec))
+						{
+							const SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
+							if (cg.AnyConfident())
+							{
+								terms.codedRatioX = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
+								terms.codedRatioY = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+							}
+							float sharpConf = 0.0f;
+							for (int a = 0; a < 2; ++a)
+							{
+								if (cg.axis[a].confident && cg.axis[a].sharpen.present && cg.axis[a].sharpen.amount > 0.0f)
+									sharpConf = (std::max)(sharpConf, HybridBlend::SanitizeUnit(cg.axis[a].sharpen.conf));
+							}
+							terms.upstreamSharpenConf = sharpConf;
+						}
+					}
+				}
+				// Wave-2 B-06: P14 kSourceIdentity forensic quantStepCodes (q_eff) for anti-ringing slack & SNR Sobel floor.
+				{
+					const VpSkeleton::AcquireResult rId = fm.memo->Acquire(VpSkeleton::kSourceIdentity, termSeq, VpSkeleton::AcquireForm::Cpu);
+					SourceIdentity::Record idRec{};
+					if (rId.Ok() && rId.cpu != nullptr && rId.cpuBytes >= sizeof(SourceIdentity::Packed))
+					{
+						SourceIdentity::Packed idPacked{};
+						std::memcpy(idPacked.bytes, rId.cpu, sizeof(idPacked.bytes));
+						if (SourceIdentity::Unpack(idPacked, idRec) &&
+							idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+						{
+							terms.quantStepCodes10 = idRec.quantStepCodes;
+						}
+					}
 				}
 
 				if (wantMotion)
@@ -1951,6 +2070,64 @@ namespace EntranceSegment
 					else
 					{
 						terms.motionMissingWhy = rField.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rField.cause);
+					}
+
+					// Wave-2 B-08: P17 kFocusMap per-block optical defocus gate folded into UpdateMotion (MOTION_BODY).
+					const VpSkeleton::AcquireResult rFocus = fm.memo->Acquire(VpSkeleton::kFocusMap, termSeq, VpSkeleton::AcquireForm::Cpu);
+					if (rFocus.Ok() && rFocus.cpu != nullptr &&
+						rFocus.cpuBytes >= static_cast<size_t>(FocusMap::kBytesPerBlock) &&
+						(rFocus.cpuBytes % static_cast<size_t>(FocusMap::kBytesPerBlock)) == 0u)
+					{
+						const size_t nBlocks = rFocus.cpuBytes / static_cast<size_t>(FocusMap::kBytesPerBlock);
+						int fw = 0, fh = 0;
+						if (rFocus.gpu.width > 0u && rFocus.gpu.height > 0u)
+						{
+							if (static_cast<size_t>(rFocus.gpu.width) * static_cast<size_t>(rFocus.gpu.height) == nBlocks)
+							{
+								fw = static_cast<int>(rFocus.gpu.width);
+								fh = static_cast<int>(rFocus.gpu.height);
+							}
+							else
+							{
+								const FocusMap::Geometry fg = FocusMap::Geometry::Make(static_cast<int>(rFocus.gpu.width), static_cast<int>(rFocus.gpu.height));
+								if (static_cast<size_t>(fg.gw) * static_cast<size_t>(fg.gh) == nBlocks)
+								{
+									fw = fg.gw;
+									fh = fg.gh;
+								}
+							}
+						}
+						if ((fw <= 0 || fh <= 0) && delivW > 0 && delivH > 0)
+						{
+							const FocusMap::Geometry fg = FocusMap::Geometry::Make(delivW, delivH);
+							if (static_cast<size_t>(fg.gw) * static_cast<size_t>(fg.gh) == nBlocks)
+							{
+								fw = fg.gw;
+								fh = fg.gh;
+							}
+						}
+						if ((fw <= 0 || fh <= 0) && terms.field != nullptr &&
+							static_cast<size_t>(terms.field->params.w) * static_cast<size_t>(terms.field->params.h) == nBlocks)
+						{
+							fw = terms.field->params.w;
+							fh = terms.field->params.h;
+						}
+						if (fw > 0 && fh > 0 && static_cast<size_t>(fw) * static_cast<size_t>(fh) == nBlocks)
+						{
+							terms.focusW = fw;
+							terms.focusH = fh;
+							terms.focusRG16.resize(nBlocks * 2u);
+							const uint8_t* raw = rFocus.cpu;
+							for (size_t i = 0; i < nBlocks; ++i)
+							{
+								const FocusMap::Block blk = FocusMap::Unpack(raw + i * static_cast<size_t>(FocusMap::kBytesPerBlock));
+								const bool validBlk = (blk.flags & FocusMap::kValid) != 0u;
+								const float d = validBlk ? HybridBlend::SanitizeUnit(blk.defocus) : 0.0f;
+								const float c = validBlk ? HybridBlend::SanitizeUnit(blk.confidence) : 0.0f;
+								terms.focusRG16[i * 2u + 0u] = static_cast<uint16_t>(std::lround(d * 65535.0f));
+								terms.focusRG16[i * 2u + 1u] = static_cast<uint16_t>(std::lround(c * 65535.0f));
+							}
+						}
 					}
 
 					::FrameAnalysis::Scene scene{};

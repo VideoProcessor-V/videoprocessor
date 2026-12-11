@@ -556,10 +556,13 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			// --- A: the grain guard (shared P10 / P10c product or memo variant; strictly BEFORE ArenaScopeGuard) ---
 			const double cuL = CodeUnit(luma, source.repr.bits, params.colorDepth);
 			const double cuC = CodeUnit(cbTex, source.repr.bits, params.colorDepth);
-			// The output carries the frame's one repr: write chroma in the input chroma's units (as the input would decode).
-			if (m.out->params.format->type == PL_FMT_FLOAT && cbTex->params.format->type != PL_FMT_FLOAT && source.repr.bits.bit_shift != 0)
-				return fail("chroma upscale: no storable unorm output for a bit-shifted chroma plane");
-			const double cuOut = cuC;
+			if (!(cuL > 0.0) || !(cuC > 0.0))
+				return fail("invalid plane code unit");
+			// Wave-2 B-13: CodeUnit(m.out, source.repr.bits, params.colorDepth) now preserves bit_shift / sample_depth
+			// uniformly across UNORM and float storage textures, so writing res * CodeUnit(m.out, ...) keeps frame.repr exact.
+			const double cuOut = CodeUnit(m.out, source.repr.bits, params.colorDepth);
+			if (!(cuOut > 0.0))
+				return fail("invalid output plane code unit");
 			const double lines = params.lumaLines > 0.0 ? params.lumaLines : static_cast<double>(H);
 			const double linesC = lines / fy;
 			// Shared grain.split products when they fit (one producer, many readers), else the skeleton memo's variant
@@ -571,35 +574,52 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			m_grainStatus = GrainSplit::GrainStatus::Ring;   // recomputed every frame: a fitting product is read again at once
 			if (guard)
 			{
+				const GrainSplit::Gpu::ActiveRect gsLumaRect = whole
+					? GrainSplit::Gpu::ActiveRect{}
+					: GrainSplit::Gpu::ActiveRect{ r.left, r.top, r.right, r.bottom };
+				const GrainSplit::Gpu::ActiveRect gsChromaRect = chromaWhole
+					? GrainSplit::Gpu::ActiveRect{}
+					: GrainSplit::Gpu::ActiveRect{ cRect.x0, cRect.y0, cRect.x1, cRect.y1 };
 				auto mergeGrainStatus = [&](GrainSplit::GrainStatus s) {
 					if (m_grainStatus == GrainSplit::GrainStatus::Ring || s == GrainSplit::GrainStatus::Shed ||
 						(s == GrainSplit::GrainStatus::Stale && m_grainStatus != GrainSplit::GrainStatus::Shed) ||
 						(s == GrainSplit::GrainStatus::WrongSize && m_grainStatus == GrainSplit::GrainStatus::Missing))
 						m_grainStatus = s;
 				};
-				auto pick = [&](const GrainSplit::Gpu::Frame* shared, bool isWhole, int tw, int th,
-					int comp, double cu, double ln, VpSkeleton::ProductId productId, int chromaPlane,
-					VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& outF) -> bool {
-					const double sc = Scale(ln);
-					const int B = BlockPx(ln);
-					const GrainSplit::Gpu::FitResult fit = GrainSplit::Gpu::CheckFit(shared, tw, th, B, sc, cu, comp, params.grainSeq);
-					if (fit == GrainSplit::Gpu::FitResult::Fits && !params.grainShed) { outF = shared; return true; }
+				auto checkSharedFit = [&](const GrainSplit::Gpu::Frame* shared, int cropW, int cropH, int planeW, int planeH,
+					const GrainSplit::Gpu::ActiveRect& planeRect, int B, double sc, double cu, int comp) -> GrainSplit::Gpu::FitResult {
+					// Accept either pre-cropped shared product (cropW x cropH, full rect) or plane-sized cropped product (planeW x planeH, planeRect).
+					const GrainSplit::Gpu::FitResult fitCrop = GrainSplit::Gpu::CheckFit(shared, cropW, cropH, B, sc, cu, comp, params.grainSeq);
+					if (fitCrop == GrainSplit::Gpu::FitResult::Fits)
+						return fitCrop;
+					const GrainSplit::Gpu::FitResult fitPlane = GrainSplit::Gpu::CheckFit(shared, planeW, planeH, B, sc, cu, comp, params.grainSeq, planeRect);
+					if (fitPlane == GrainSplit::Gpu::FitResult::Fits)
+						return fitPlane;
+					return fitCrop != GrainSplit::Gpu::FitResult::Missing ? fitCrop : fitPlane;
+				};
+				auto noteSharedMiss = [&](GrainSplit::Gpu::FitResult fit) {
 					const GrainSplit::GrainStatus planeStatus = params.grainShed ? GrainSplit::GrainStatus::Shed :
 						(fit == GrainSplit::Gpu::FitResult::Stale ? GrainSplit::GrainStatus::Stale :
 						(fit == GrainSplit::Gpu::FitResult::WrongSize ? GrainSplit::GrainStatus::WrongSize : GrainSplit::GrainStatus::Missing));
 					mergeGrainStatus(planeStatus);
+				};
+				const bool wave2MemoVariants = params.enableMemoCropAndPackedChroma || params.stage != 0;
+				auto acquireSingle = [&](int planeW, int planeH, const GrainSplit::Gpu::ActiveRect& planeRect,
+					int comp, double cu, double ln, VpSkeleton::ProductId productId, int chromaPlane,
+					VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& outF) -> bool {
+					const double sc = Scale(ln);
+					const int B = BlockPx(ln);
 					if (!params.memo)
 					{
 						m_acquireCause = VpSkeleton::AcquireCause::NoOwnerFill;
 						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
 						return fail("grain split unavailable: no skeleton memo");
 					}
-					if (!isWhole)
+					if (!wave2MemoVariants && !GrainSplit::Gpu::IsFull(planeRect, planeW, planeH))
 					{
-						// The variant key has no crop axis on this base: refuse visibly (never run a private split).
 						m_acquireCause = VpSkeleton::AcquireCause::VariantUndeclared;
 						m_acquireStatus = VpSkeleton::AcquireStatus::Unavailable;
-						return fail("grain split unavailable: variant not served by the owner (active-picture crop; no fitting shared product)");
+						return fail("grain split unavailable: variant not served by the owner (cropped active picture)");
 					}
 					if (!GrainSplit::Gpu::ScaleRepresentable(sc))
 					{
@@ -608,15 +628,15 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 						return fail("grain split unavailable: variant not served by the owner (Scale not a whole number of eighths)");
 					}
 					const VpSkeleton::VariantKey vk = (chromaPlane == 0)
-						? GrainSplit::Gpu::VariantFor(tw, th, sc, params.colorDepth)
-						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, tw, th, sc, params.colorDepth);
+						? GrainSplit::Gpu::VariantFor(planeW, planeH, sc, params.colorDepth, planeRect, params.stage)
+						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, planeW, planeH, sc, params.colorDepth, planeRect, params.stage);
 					pin = params.memo->Acquire(productId, params.seq, VpSkeleton::AcquireForm::Gpu, vk);
 					m_acquireCause = pin.cause;
 					m_acquireStatus = pin.status;
 					if (!pin.Ok())
 						return fail(std::string("grain split unavailable: ") + VpSkeleton::Token(pin.cause));
 					const GrainSplit::Gpu::Frame* split = GrainSplit::Gpu::FrameOf(pin);
-					const GrainSplit::Gpu::FitResult postFit = GrainSplit::Gpu::CheckFit(split, tw, th, B, sc, cu, comp, params.seq);
+					const GrainSplit::Gpu::FitResult postFit = GrainSplit::Gpu::CheckFit(split, planeW, planeH, B, sc, cu, comp, params.seq, planeRect);
 					if (postFit != GrainSplit::Gpu::FitResult::Fits)
 					{
 						m_acquireCause = VpSkeleton::AcquireCause::OwnerDeclined;
@@ -628,9 +648,74 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					return true;
 				};
 				using RegionEvidence::GrainPlane;
-				if (!pick(params.grain.Gpu(GrainPlane::Luma), whole, rw, rh, 0, cuL, lines, VpSkeleton::kP10GrainSplit, 0, pinL, gL)) return false;
-				if (!pick(params.grain.Gpu(GrainPlane::Cb), chromaWhole, pcw, pch, cbComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 1, pinB, gB)) return false;
-				if (!pick(params.grain.Gpu(GrainPlane::Cr), chromaWhole, pcw, pch, crComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 2, pinR, gR)) return false;
+				{
+					const double scL = Scale(lines);
+					const int BL = BlockPx(lines);
+					const GrainSplit::Gpu::Frame* sharedL = params.grain.Gpu(GrainPlane::Luma);
+					const GrainSplit::Gpu::FitResult fitL = checkSharedFit(sharedL, rw, rh, W, H, gsLumaRect, BL, scL, cuL, 0);
+					if (fitL == GrainSplit::Gpu::FitResult::Fits && !params.grainShed)
+					{
+						gL = sharedL;
+					}
+					else
+					{
+						noteSharedMiss(fitL);
+						if (!acquireSingle(W, H, gsLumaRect, 0, cuL, lines, VpSkeleton::kP10GrainSplit, 0, pinL, gL))
+							return false;
+					}
+				}
+				{
+					const double scC = Scale(linesC);
+					const int BC = BlockPx(linesC);
+					const GrainSplit::Gpu::Frame* sharedB = params.grain.Gpu(GrainPlane::Cb);
+					const GrainSplit::Gpu::Frame* sharedR = params.grain.Gpu(GrainPlane::Cr);
+					const GrainSplit::Gpu::FitResult fitB = checkSharedFit(sharedB, pcw, pch, cw, ch, gsChromaRect, BC, scC, cuC, cbComp);
+					const GrainSplit::Gpu::FitResult fitR = checkSharedFit(sharedR, pcw, pch, cw, ch, gsChromaRect, BC, scC, cuC, crComp);
+					const bool haveSharedB = (fitB == GrainSplit::Gpu::FitResult::Fits && !params.grainShed);
+					const bool haveSharedR = (fitR == GrainSplit::Gpu::FitResult::Fits && !params.grainShed);
+					if (haveSharedB) gB = sharedB; else noteSharedMiss(fitB);
+					if (haveSharedR) gR = sharedR; else noteSharedMiss(fitR);
+
+					// Wave-2 Step 6B (B-10): on semi-planar 2-component CbCr, acquire packed ChromaPairVariantFor
+					// (7 vec2 passes instead of 14 scalar passes), falling back cleanly to per-channel acquires if declined.
+					const bool canPair = wave2MemoVariants && !haveSharedB && !haveSharedR && sameTex && params.memo != nullptr &&
+						GrainSplit::Gpu::ScaleRepresentable(scC) &&
+						((cbComp == 0 && crComp == 1) || (cbComp == 1 && crComp == 0));
+					bool pairServed = false;
+					if (canPair)
+					{
+						const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(
+							cw, ch, scC, params.colorDepth, gsChromaRect, params.stage);
+						VpSkeleton::AcquireResult pairPin = params.memo->Acquire(
+							VpSkeleton::kP10cGrainSplitChroma, params.seq, VpSkeleton::AcquireForm::Gpu, pairKey);
+						if (pairPin.Ok() && pairPin.gpu.resource != nullptr)
+						{
+							const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairPin);
+							if (pair != nullptr)
+							{
+								// VariantOwner maps pair->cb to channel CB (comp cbComp) and pair->cr to channel CR (comp crComp).
+								const bool fitPairB = (GrainSplit::Gpu::CheckFit(&pair->cb, cw, ch, BC, scC, cuC, cbComp, params.seq, gsChromaRect) == GrainSplit::Gpu::FitResult::Fits);
+								const bool fitPairR = (GrainSplit::Gpu::CheckFit(&pair->cr, cw, ch, BC, scC, cuC, crComp, params.seq, gsChromaRect) == GrainSplit::Gpu::FitResult::Fits);
+								if (fitPairB && fitPairR)
+								{
+									m_acquireCause = pairPin.cause;
+									m_acquireStatus = pairPin.status;
+									pinB = std::move(pairPin);
+									gB = &pair->cb;
+									gR = &pair->cr;
+									pairServed = true;
+								}
+							}
+						}
+					}
+					if (!pairServed)
+					{
+						if (!haveSharedB && !acquireSingle(cw, ch, gsChromaRect, cbComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 1, pinB, gB))
+							return false;
+						if (!haveSharedR && !acquireSingle(cw, ch, gsChromaRect, crComp, cuC, linesC, VpSkeleton::kP10cGrainSplitChroma, 2, pinR, gR))
+							return false;
+					}
+				}
 			}
 
 			// --- The per-frame temporaries: the arena's (SA7) or this module's own ---
@@ -679,6 +764,18 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const int uCrect[4] = { cRect.x0, cRect.y0, cRect.x1, cRect.y1 };
 			const int uLorg[2] = { r.left, r.top };
 			const int uCorg[2] = { cRect.x0, cRect.y0 };
+			const int uGsLorg[2] = {
+				(guard && gL && !whole && gL->w == W) ? r.left : 0,
+				(guard && gL && !whole && gL->h == H) ? r.top : 0
+			};
+			const int uGsCorgB[2] = {
+				(guard && gB && !chromaWhole && gB->w == cw) ? cRect.x0 : 0,
+				(guard && gB && !chromaWhole && gB->h == ch) ? cRect.y0 : 0
+			};
+			const int uGsCorgR[2] = {
+				(guard && gR && !chromaWhole && gR->w == cw) ? cRect.x0 : 0,
+				(guard && gR && !chromaWhole && gR->h == ch) ? cRect.y0 : 0
+			};
 			const int uCsize[2] = { pcw, pch };
 			const float uScale[2] = { static_cast<float>(fx), static_cast<float>(fy) };
 			const float uShift[2] = { static_cast<float>(sx), static_cast<float>(sy) };
@@ -699,7 +796,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				AddGrainView(*gR, 2, chromaView, chromaDescs, chromaVars, uGsCu[2]);
 			}
 			const std::string lumaReader = guard ?
-				lumaView + "float cfl_yc(ivec2 p)\n{\n    vec4 s = gsL_fetch(p);\n    return s.w + s.x + s.y;\n}\n" :
+				lumaView + "float cfl_yc(ivec2 p)\n{\n    vec4 s = gsL_fetch(p + cfl_gs_lorg);\n    return s.w + s.x + s.y;\n}\n" :
 				"float cfl_yc(ivec2 p)\n{\n    return texelFetch(ysrc, p + cfl_lorg, 0).x * cfl_inv_cu_l;\n}\n";
 
 			const int cgx = Groups(pcw), cgy = Groups(pch);
@@ -716,11 +813,14 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					{ pl_var_vec2("cfl_shift"), uShift, true } };
 				if (guard)
 				{
-					hdr += chromaView + "vec2 cfl_cc(ivec2 j)\n{\n    vec4 b = gsB_fetch(j), r = gsR_fetch(j);\n    return vec2(b.w + b.x + b.y, r.w + r.x + r.y);\n}\n";
+					hdr += chromaView + "vec2 cfl_cc(ivec2 j)\n{\n    vec4 b = gsB_fetch(j + cfl_gs_corg_b), r = gsR_fetch(j + cfl_gs_corg_r);\n    return vec2(b.w + b.x + b.y, r.w + r.x + r.y);\n}\n";
 					d.insert(d.end(), lumaDescs.begin(), lumaDescs.end());
 					d.insert(d.end(), chromaDescs.begin(), chromaDescs.end());
 					v.insert(v.end(), lumaVars.begin(), lumaVars.end());
 					v.insert(v.end(), chromaVars.begin(), chromaVars.end());
+					v.push_back({ pl_var_ivec2("cfl_gs_lorg"), uGsLorg, true });
+					v.push_back({ pl_var_ivec2("cfl_gs_corg_b"), uGsCorgB, true });
+					v.push_back({ pl_var_ivec2("cfl_gs_corg_r"), uGsCorgR, true });
 				}
 				else
 				{
@@ -779,6 +879,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				{
 					d.insert(d.end(), lumaDescs.begin(), lumaDescs.end());
 					v.insert(v.end(), lumaVars.begin(), lumaVars.end());
+					v.push_back({ pl_var_ivec2("cfl_gs_lorg"), uGsLorg, true });
 				}
 				else
 				{

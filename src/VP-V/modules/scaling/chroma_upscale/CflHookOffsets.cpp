@@ -121,7 +121,27 @@ namespace ChromaUpscale
 			return;
 		CflOffsets off = CflOffsetsFromFrame(frame);
 		if (!off.valid)
+		{
+			// Wave-2 B-12: if an entrance chroma upscaler promoted YCbCr 4:2:0/4:2:2 -> 4:4:4 (cw == lumaW && ch == lumaH),
+			// zero any pre-entrance chroma_offset_x/y written before entrance ran so CfL_Prediction sees centered 4:4:4 siting.
+			if (frame.num_planes >= 2 && frame.repr.sys != PL_COLOR_SYSTEM_RGB && frame.repr.sys != PL_COLOR_SYSTEM_XYZ &&
+				frame.planes[0].texture && frame.planes[1].texture &&
+				frame.planes[0].texture->params.w == frame.planes[1].texture->params.w &&
+				frame.planes[0].texture->params.h == frame.planes[1].texture->params.h)
+			{
+				const bool skipX = RuleSetsCflParam(rules, "chroma_offset_x");
+				const bool skipY = RuleSetsCflParam(rules, "chroma_offset_y");
+				if (!(skipX && skipY))
+				{
+					for (const pl_hook* hook : hooks)
+					{
+						if (!skipX) CustomHookChain::SetHookParameter(hook, "chroma_offset_x", 0.0);
+						if (!skipY) CustomHookChain::SetHookParameter(hook, "chroma_offset_y", 0.0);
+					}
+				}
+			}
 			return;
+		}
 		// S5 PROD-M1: propagate post-entrance chroma siting (SourceRebase / Route4k) via ShiftAfterResample.
 		if (scaleX > 0.0 && std::isfinite(scaleX) && scaleX != 1.0)
 			off.x = static_cast<double>(ChromaSiting::ShiftAfterResample(static_cast<float>(off.x), scaleX));

@@ -403,8 +403,10 @@ bool VpvHostAccess::DrawFrame(
 		rq.perPicture = bAlreadyA && phasePicture;
 		(void)s.entrance.Run(rq, frame);
 	}
-	// Evaluate L2 Stage B contrast-recovery warm-up against the final post-entrance frame & post-merger hooks.
+	// Evaluate L2 Stage B contrast-recovery warm-up and post-entrance CfL chroma siting offsets against the final post-entrance frame.
 	applyContrastRecoveryWarmup(frame);
+	ChromaUpscale::ApplyCflHookOffsets(frame, s.frameHooks, s.shaderSelection.requested,
+		s.pipelineSlots.OriginalPathway());
 	if (s.rebaseFade < 1.0 && !s.temporalRenderer.Active())
 	{
 		pl_frame from = unrebased;

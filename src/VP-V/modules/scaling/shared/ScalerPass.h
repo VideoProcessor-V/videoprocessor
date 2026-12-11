@@ -43,6 +43,9 @@ namespace ScalerPass
 		Precision precision = Precision::F32;
 		Order order = Order::AcrossFirst;
 		float antiring = 0.0f;
+		// Wave-2 P10g + P14 q_eff quadrature anti-ringing slack inputs in normalised plane units (0 = zero slack, bit-identical).
+		float grainVarianceNb = 0.0f;
+		float quantStep = 0.0f;
 		// Chroma siting phase: source texels added to the span of each SCALED axis.
 		float sitingX = 0.0f;
 		float sitingY = 0.0f;
@@ -59,6 +62,8 @@ namespace ScalerPass
 
 	// libplacebo's filter configuration for a table spec (exposed for the tests).
 	pl_filter_config FilterConfig(const ScalerKernels::Spec& spec);
+	// Quadrature grain + quantization slack-adjusted anti-ringing strength (bit-identical to `antiring` when slack == 0).
+	float EffectiveAntiring(float antiring, float grainVarianceNb, float quantStep);
 	const char* Name(Axis a);
 
 	// Threading and lifetime: one Module is used from ONE thread, the thread that owns the pl_gpu / pl_dispatch it is

@@ -121,11 +121,37 @@ if (p.x < sz.x && p.y < sz.y) {
         vec2 mpos = clamp((u * motion_src_size) / mblk - vec2(0.5), vec2(m_lo), vec2(m_hi));
         ivec2 m0 = clamp(ivec2(floor(mpos)), m_lo, m_hi);
         vec2 mt = clamp(mpos - vec2(m0), vec2(0.0), vec2(1.0));
-        float m00 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
-        float m10 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0).r, 0.0, 1.0);
-        float m01 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
-        float m11 = clamp(texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0).r, 0.0, 1.0);
+        vec4 mm00 = texelFetch(motion_tex, clamp(m0 + ivec2(0, 0), m_lo, m_hi), 0);
+        vec4 mm10 = texelFetch(motion_tex, clamp(m0 + ivec2(1, 0), m_lo, m_hi), 0);
+        vec4 mm01 = texelFetch(motion_tex, clamp(m0 + ivec2(0, 1), m_lo, m_hi), 0);
+        vec4 mm11 = texelFetch(motion_tex, clamp(m0 + ivec2(1, 1), m_lo, m_hi), 0);
+        float m00 = clamp(mm00.r, 0.0, 1.0);
+        float m10 = clamp(mm10.r, 0.0, 1.0);
+        float m01 = clamp(mm01.r, 0.0, 1.0);
+        float m11 = clamp(mm11.r, 0.0, 1.0);
         float macc = mix(mix(m00, m10, mt.x), mix(m01, m11, mt.x), mt.y);
+#ifdef R4K_PHYSICS_MOTION
+        {
+            vec2 mv00 = ((floatBitsToUint(mm00.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm00.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm00.ba;
+            vec2 mv10 = ((floatBitsToUint(mm10.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm10.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm10.ba;
+            vec2 mv01 = ((floatBitsToUint(mm01.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm01.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm01.ba;
+            vec2 mv11 = ((floatBitsToUint(mm11.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm11.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm11.ba;
+            vec2 mv = mix(mix(mv00, mv10, mt.x), mix(mv01, mv11, mt.x), mt.y);
+            vec4 fL = texelFetch(safe_tex, clamp(p + ivec2(-1, 0), ivec2(0), sz - ivec2(1)), 0);
+            vec4 fR = texelFetch(safe_tex, clamp(p + ivec2( 1, 0), ivec2(0), sz - ivec2(1)), 0);
+            vec4 fU = texelFetch(safe_tex, clamp(p + ivec2( 0,-1), ivec2(0), sz - ivec2(1)), 0);
+            vec4 fD = texelFetch(safe_tex, clamp(p + ivec2( 0, 1), ivec2(0), sz - ivec2(1)), 0);
+            float yL = (rgb_luma_only != 0) ? dot(fL.rgb, kw) : fL.r;
+            float yR = (rgb_luma_only != 0) ? dot(fR.rgb, kw) : fR.r;
+            float yU = (rgb_luma_only != 0) ? dot(fU.rgb, kw) : fU.r;
+            float yD = (rgb_luma_only != 0) ? dot(fD.rgb, kw) : fD.r;
+            vec2 grad = vec2((yR - yL) * motion_grad_scale.x, (yD - yU) * motion_grad_scale.y);
+            float veff = hb_normal_projected_velocity(mv, grad, motion_sigma_grad);
+            float ps = hb_phase_shimmer_survival(veff) * hb_shutter_mtf_envelope(veff, motion_shutter_duty, 0.5);
+            float fl_m = clamp(motion_floor_raw, 0.0, 1.0);
+            macc = clamp(fl_m + (macc - fl_m) * ps, 0.0, 1.0);
+        }
+#endif
         m = 1.0 - motion_strength * (1.0 - macc);
     }
 #endif
@@ -215,6 +241,8 @@ if (p.x < sz.x && p.y < sz.y) {
 	bool SameKernel(const ScalerKernels::Spec& a, const ScalerKernels::Spec& b)
 	{
 		if (a.kind != b.kind)
+			return false;
+		if (std::fabs(ScalerKernels::EffectiveBlur(a) - ScalerKernels::EffectiveBlur(b)) > 1e-9)
 			return false;
 		if (a.kind == ScalerKernels::Kind::Lanczos)
 			return a.radius == b.radius;
@@ -374,6 +402,9 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (motionState && gpu)
 			pl_tex_destroy(gpu, &motionState);
 		motionState = nullptr;
+		if (focusUploadTex && gpu)
+			pl_tex_destroy(gpu, &focusUploadTex);
+		focusUploadTex = nullptr;
 		activeMotionSlot = -1;
 		lastMotionReset = false;
 		liveMapDegradedReason.clear();
@@ -386,8 +417,12 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (!gpu || !dispatch || !t.field || !t.frameTrust)
 			return false;
 		const int bw = t.field->params.w, bh = t.field->params.h;
+		const auto mapCaps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
+		pl_fmt mapFmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 16, 16, mapCaps);
+		if (!mapFmt)
+			mapFmt = VpvGpu::FloatFormat(gpu, 4);
 		const pl_fmt f32 = VpvGpu::FloatFormat(gpu, 4);
-		if (!f32)
+		if (!mapFmt || !f32)
 			return false;
 		// Check for geometry resize against any existing cached map.
 		bool resized = false;
@@ -407,7 +442,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		}
 		for (int m = 0; m < kMotionSlots; ++m)
 		{
-			if (!EnsureMotionTex(gpu, motionMap[m], bw, bh, f32))
+			if (!EnsureMotionTex(gpu, motionMap[m], bw, bh, mapFmt))
 				return false;
 		}
 		if (!motionState)
@@ -486,6 +521,30 @@ if (p.x < sz.x && p.y < sz.y) {
 		pass.mapIn = motionMap[readIdx];
 		pass.mapOut = motionMap[writeIdx];
 		pass.refined = t.refined;
+		pl_tex activeFocusTex = t.focusTex;
+		if (!activeFocusTex && t.focusW > 0 && t.focusH > 0 &&
+			t.focusRG16.size() == static_cast<size_t>(t.focusW) * static_cast<size_t>(t.focusH) * 2u)
+		{
+			const pl_fmt fFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			if (fFmt)
+			{
+				pl_tex_params fp{};
+				fp.w = t.focusW;
+				fp.h = t.focusH;
+				fp.format = fFmt;
+				fp.sampleable = true;
+				fp.host_writable = true;
+				if (pl_tex_recreate(gpu, &focusUploadTex, &fp))
+				{
+					pl_tex_transfer_params xfer{};
+					xfer.tex = focusUploadTex;
+					xfer.ptr = const_cast<uint16_t*>(t.focusRG16.data());
+					if (pl_tex_upload(gpu, &xfer))
+						activeFocusTex = focusUploadTex;
+				}
+			}
+		}
+		pass.focusTex = activeFocusTex;
 		pass.minTrustedShare = t.minTrustedShare;
 		pass.first = (prevIdx < 0) || t.cut;
 		pass.sourceCrop = (activeCrop && activeCrop->x1 > activeCrop->x0 && activeCrop->y1 > activeCrop->y0)
@@ -566,6 +625,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				motionValid[m] = false;
 			}
 			motionState = nullptr;
+			focusUploadTex = nullptr;
 			activeMotionSlot = -1;
 			lastMotionReset = false;
 		}
@@ -687,7 +747,13 @@ if (p.x < sz.x && p.y < sz.y) {
 			motionDispatchFailed = !hasLiveMotion;
 		}
 		const bool anyLiveMaps = hasLiveEdge || hasLiveP10g || hasLiveMotion;
-		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase);
+		const int sharpRadius = cfg.sharpFilter.kind == ScalerKernels::Kind::Lanczos ? (std::max)(2, cfg.sharpFilter.radius) : 2;
+		const float nyquistGate = (terms.codedRatioX < 1.0f - 1e-6f || terms.codedRatioY < 1.0f - 1e-6f ||
+			!std::isfinite(terms.codedRatioX) || !std::isfinite(terms.codedRatioY))
+			? HybridBlend::SourceNyquistGate(terms.codedRatioX, terms.codedRatioY, sharpRadius)
+			: 1.0f;
+		const float sharpenCap = 1.0f - HybridBlend::SanitizeUnit(terms.upstreamSharpenConf);
+		const float wBase = HybridBlend::SanitizeUnit(cfg.wBase) * nyquistGate * sharpenCap;
 		// NEW-02 / Audit #671 LOW-02 (HybridBlend.h:15, 17, 48-55; SCALING #4 / #16): in live-map mode,
 		// absent kEdgeMap forces e = 0 (matching "kEdgeMap unavailable (e=0)" telemetry), absent kP10gGrainLevel
 		// resolves conservatively to grainFloor (never full sharp 1.0), and absent/gated motion when
@@ -744,6 +810,20 @@ if (p.x < sz.x && p.y < sz.y) {
 			lumaSampleTex, 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH)
 		};
 
+		const int slackSrcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
+			? source.repr.bits.color_depth
+			: ((lumaIn->params.format->type == PL_FMT_UNORM &&
+				lumaIn->params.format->component_depth[0] >= 8 && lumaIn->params.format->component_depth[0] <= 16)
+				? lumaIn->params.format->component_depth[0] : 10);
+		const double slackCuRaw = VpvGpu::CodeUnit(lumaIn, source.repr.bits, slackSrcBits);
+		const double slackCu = (std::isfinite(slackCuRaw) && slackCuRaw > 0.0)
+			? slackCuRaw : (1.0 / static_cast<double>((1 << slackSrcBits) - 1));
+		const double toNativeCodes = std::ldexp(1.0, slackSrcBits - 10);
+		const float quantStepNorm = (std::isfinite(terms.quantStepCodes10) && terms.quantStepCodes10 > 0.0f)
+			? static_cast<float>(static_cast<double>(terms.quantStepCodes10) * toNativeCodes * slackCu) : 0.0f;
+		const float grainVarNorm = (std::isfinite(terms.grainVarianceCodes10) && terms.grainVarianceCodes10 > 0.0f)
+			? static_cast<float>(static_cast<double>(terms.grainVarianceCodes10) * (toNativeCodes * slackCu) * (toNativeCodes * slackCu)) : 0.0f;
+
 		pl_tex lumaOut = nullptr;
 		const char* branchLabel = "blend";
 		if (safeOnly)
@@ -755,6 +835,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			st.precision = prec;
 			st.order = ScalerPass::Order::AcrossFirst;
 			st.antiring = cfg.safeAntiring;
+			st.grainVarianceNb = grainVarNorm;
+			st.quantStep = quantStepNorm;
 			if (!safePass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, st, lumaOut, slot))
 				return fail("safe luma pass failed: " + safePass.LastError());
 			AppendNote(note, safePass.Note());
@@ -769,6 +851,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			st.precision = prec;
 			st.order = ScalerPass::Order::AcrossFirst;
 			st.antiring = cfg.sharpAntiring;
+			st.grainVarianceNb = grainVarNorm;
+			st.quantStep = quantStepNorm;
 			if (!sharpPass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, st, lumaOut, slot))
 				return fail("sharp luma pass failed: " + sharpPass.LastError());
 			AppendNote(note, sharpPass.Note());
@@ -783,6 +867,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			sharpSt.precision = prec;
 			sharpSt.order = ScalerPass::Order::AcrossFirst;
 			sharpSt.antiring = cfg.sharpAntiring;
+			sharpSt.grainVarianceNb = grainVarNorm;
+			sharpSt.quantStep = quantStepNorm;
 			pl_tex sharpTex = nullptr;
 			if (!sharpPass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, sharpSt, sharpTex, slot))
 				return fail("sharp luma pass failed: " + sharpPass.LastError());
@@ -795,6 +881,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			safeSt.precision = prec;
 			safeSt.order = ScalerPass::Order::AcrossFirst;
 			safeSt.antiring = cfg.safeAntiring;
+			safeSt.grainVarianceNb = grainVarNorm;
+			safeSt.quantStep = quantStepNorm;
 			pl_tex safeTex = nullptr;
 			if (!safePass.Apply(gpu, dispatch, lumaSrc, dstW, dstH, safeSt, safeTex, slot))
 				return fail("safe luma pass failed: " + safePass.LastError());
@@ -842,9 +930,9 @@ if (p.x < sz.x && p.y < sz.y) {
 			// 8-bit codes [0..255] before hb_edge_ramp(grad, edge_lo=8, edge_hi=40); derive limited-Y un-ranging
 			// via VpvGpu::CodeUnit before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds.
 			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
-			const float edgeCodeScale = limitedY
-				? (0.25f * (255.0f / 876.0f))
-				: (0.25f * (255.0f / 1023.0f));
+			const float edgeCodeScale = terms.edgeIsStageEightBit
+				? 0.25f
+				: (limitedY ? (0.25f * (255.0f / 876.0f)) : (0.25f * (255.0f / 1023.0f)));
 			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
 				? source.repr.bits.color_depth
 				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
@@ -896,14 +984,29 @@ if (p.x < sz.x && p.y < sz.y) {
 			};
 			if (anyLiveMaps)
 				vars.push_back({ pl_var_vec4("crop_uv"), cropUv, true });
+			// Wave-2 Strategy 3.3.2: 99% Rayleigh SNR Sobel floor 3 * sqrt(3/2) * (q_eff_8bit / sqrt(12)) = (3 / (2*sqrt(2))) * q_eff_8bit.
+			const float qEff8 = (std::isfinite(terms.quantStepCodes10) && terms.quantStepCodes10 > 0.0f)
+				? (terms.quantStepCodes10 * (limitedY ? (255.0f / 876.0f) : (255.0f / 1023.0f))) : 0.0f;
+			const float snrEdgeFloor = 1.06066017f * qEff8;
+			const float effEdgeLo = (terms.edgeHi > terms.edgeLo && snrEdgeFloor > terms.edgeLo)
+				? (std::min)(terms.edgeHi, snrEdgeFloor) : terms.edgeLo;
+			const float motionGradScale[2] = {
+				static_cast<float>(0.5 * fx),
+				static_cast<float>(0.5 * fy)
+			};
+			const float motionSigmaGrad = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(quantStepNorm) / std::sqrt(12.0)) +
+				std::sqrt(1.5 * static_cast<double>((std::max)(0.0f, grainVarNorm))));
+			const float motionShutterDuty = HybridBlend::SanitizeUnit(terms.shutterDuty);
+			const float motionFloorRaw = HybridBlend::SanitizeUnit(terms.motionFloor);
+
 			std::string header = HybridBlend::WeightGlsl();
-			if (hasLiveEdge || hasLiveP10g)
+			if (hasLiveEdge || hasLiveP10g || (hasLiveMotion && terms.physicsMotion))
 				header += HybridBlend::EdgeRampGlsl();
 			if (hasLiveEdge)
 			{
 				header = "#define R4K_EDGE_TEX 1\n" + header;
 				vars.push_back({ pl_var_float("edge_code_scale"), &edgeCodeScale, true });
-				vars.push_back({ pl_var_float("edge_lo"), &terms.edgeLo, true });
+				vars.push_back({ pl_var_float("edge_lo"), &effEdgeLo, true });
 				vars.push_back({ pl_var_float("edge_hi"), &terms.edgeHi, true });
 			}
 			if (hasLiveP10g)
@@ -932,6 +1035,14 @@ if (p.x < sz.x && p.y < sz.y) {
 				vars.push_back({ pl_var_vec2("motion_src_size"), motionSrcSize, true });
 				vars.push_back({ pl_var_float("motion_block_px"), &motionBlockPx, true });
 				vars.push_back({ pl_var_float("motion_strength"), &motionStrength, true });
+				if (terms.physicsMotion)
+				{
+					header = "#define R4K_PHYSICS_MOTION 1\n" + header + HybridBlend::PhysicsMotionAndGatesGlsl();
+					vars.push_back({ pl_var_vec2("motion_grad_scale"), motionGradScale, true });
+					vars.push_back({ pl_var_float("motion_sigma_grad"), &motionSigmaGrad, true });
+					vars.push_back({ pl_var_float("motion_shutter_duty"), &motionShutterDuty, true });
+					vars.push_back({ pl_var_float("motion_floor_raw"), &motionFloorRaw, true });
+				}
 			}
 
 			const VpvGpu::PassStatus blendStatus = VpvGpu::PassDetailed(dispatch,
