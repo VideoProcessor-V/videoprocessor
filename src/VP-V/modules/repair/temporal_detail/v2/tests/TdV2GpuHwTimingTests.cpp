@@ -24,6 +24,7 @@
 
 #include <dxgi1_4.h>
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -190,7 +191,7 @@ namespace TdV2GpuHwTimingNs
 			dp.allow_software = false;
 			dp.force_software = false;
 			dp.min_feature_level = D3D_FEATURE_LEVEL_11_0;
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			Assert::IsNotNull(d3d11, L"pl_d3d11_create on discrete NVIDIA hardware adapter failed");
 			Assert::IsFalse(d3d11->software, L"TD-U6 bound software/WARP adapter instead of hardware GPU");
 			Assert::IsNotNull(d3d11->device, L"pl_d3d11->device is null");
@@ -252,7 +253,7 @@ namespace TdV2GpuHwTimingNs
 			if (dispatch != nullptr)
 				pl_dispatch_destroy(&dispatch);
 			if (d3d11 != nullptr)
-				pl_d3d11_destroy(&d3d11);
+				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (boundAdapter != nullptr)
 			{
 				boundAdapter->Release();

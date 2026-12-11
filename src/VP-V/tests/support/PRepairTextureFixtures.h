@@ -13,6 +13,7 @@
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/renderer.h>
 
@@ -284,7 +285,7 @@ namespace PRepairTexture
 			if (dispatch)
 				pl_dispatch_destroy(&dispatch);
 			if (d3d11)
-				pl_d3d11_destroy(&d3d11);
+				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log)
 				pl_log_destroy(&log);
 		}
@@ -296,7 +297,7 @@ namespace PRepairTexture
 			std::string name;
 			const pl_d3d11_params params = ExtendedRangeGpuProbe::TestDeviceParams(&name);
 			Microsoft::VisualStudio::CppUnitTestFramework::Logger::WriteMessage(("P-REPAIR texture GPU tests on: " + name).c_str());
-			d3d11 = pl_d3d11_create(log, &params);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &params));
 			if (!d3d11)
 				return false;
 			dispatch = pl_dispatch_create(log, d3d11->gpu);

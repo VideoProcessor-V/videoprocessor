@@ -16,6 +16,7 @@
 #include "CppUnitTest.h"
 
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -617,7 +618,7 @@ public:
 		dp.allow_software = true;
 		dp.force_software = true;
 		dp.debug = false;
-		pl_d3d11 d3d = pl_d3d11_create(log, &dp);
+		pl_d3d11 d3d = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 		if (!d3d)
 		{
 			pl_log_destroy(&log);
@@ -849,7 +850,7 @@ public:
 		chGpuReuseEng.Release(gpu);
 		lumaGpu.Release(gpu);
 		pl_dispatch_destroy(&dispatch);
-		pl_d3d11_destroy(&d3d);
+		::vpv::tests::DetachCacheAndDestroyD3d11(&d3d);
 		pl_log_destroy(&log);
 	}
 };

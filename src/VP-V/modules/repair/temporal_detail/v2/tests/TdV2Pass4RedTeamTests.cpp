@@ -17,6 +17,7 @@
 
 #include <dxgi1_4.h>
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -95,7 +96,7 @@ namespace TdV2Pass4RedNs
 			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
 			gpu = d3d11->gpu;
 			Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
@@ -107,7 +108,7 @@ namespace TdV2Pass4RedNs
 		~WarpContext()
 		{
 			if (dispatch) pl_dispatch_destroy(&dispatch);
-			if (d3d11) pl_d3d11_destroy(&d3d11);
+			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
 	};
@@ -177,7 +178,7 @@ namespace TdV2Pass4RedNs
 			dp.allow_software = false;
 			dp.force_software = false;
 			dp.min_feature_level = D3D_FEATURE_LEVEL_11_0;
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			if (d3d11 == nullptr || d3d11->software || d3d11->gpu == nullptr)
 			{
 				outReason = "pl_d3d11_create failed on hardware NVIDIA adapter";
@@ -198,7 +199,7 @@ namespace TdV2Pass4RedNs
 		~HardwareNvidiaContext()
 		{
 			if (dispatch) pl_dispatch_destroy(&dispatch);
-			if (d3d11) pl_d3d11_destroy(&d3d11);
+			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (boundAdapter) boundAdapter->Release();
 			if (log) pl_log_destroy(&log);
 		}
