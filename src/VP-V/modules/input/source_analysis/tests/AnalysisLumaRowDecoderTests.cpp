@@ -19,6 +19,8 @@
 #include <cstring>
 #include <memory>
 #include <vector>
+#include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace Vpv::AnalysisDomain;
@@ -947,6 +949,120 @@ namespace Tests
 			const VpvPreparedAnalysisFrame prepP016 = VpvPrepareAnalysisFrame(p016In, &reason);
 			Assert::IsTrue(prepP016.IsValid(), L"native kP016 odd-height buffer must prepare cleanly");
 			VerifySourceRowParity(prepP016.source, L"kP016");
+		}
+	};
+
+	TEST_CLASS(GroupBAuditSourceAnalysisAndForensicsTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(M401_SourceQualityViewPreservesClassicalBitsWhenForensicsUnpopulated)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M401_SourceQualityViewPreservesClassicalBitsWhenForensicsUnpopulated)
+		{
+			::SourceIdentity::Record unpopulatedRecord = {};
+			unpopulatedRecord.unitVersion = ::SourceIdentity::kUnitVersion;
+			unpopulatedRecord.tier = 2;
+			unpopulatedRecord.latched = ::SourceIdentity::FieldBit(::SourceIdentity::Field::Quality);
+			unpopulatedRecord.timeUs = 1000000;
+			unpopulatedRecord.maxAgeUs = 2000000;
+			unpopulatedRecord.level = 1.0f;
+			unpopulatedRecord.bitDepthOrigin = 0;
+			unpopulatedRecord.effectiveBits = 10.0f;
+
+			::SourceIdentity::ClassicalQuality classical = {};
+			classical.reading = true;
+			classical.effectiveBits = 8.0;
+
+			// When forensics has not yet populated bitDepthOrigin (== 0), View must preserve classical 8.0-bit detection
+			// rather than clobbering it with Record's default 10.0f initializer.
+			const ::SourceIdentity::QualityView fallbackView =
+				::SourceIdentity::View(&unpopulatedRecord, classical, true, 1000000);
+			Assert::AreEqual(8.0, fallbackView.effectiveBits, 1e-5);
+			Assert::AreEqual<int>(0, static_cast<int>(fallbackView.bitDepthOrigin));
+
+			// Positive control: once forensics populates bitDepthOrigin != 0, forensics effectiveBits & quantStepCodes govern.
+			::SourceIdentity::Record populatedRecord = unpopulatedRecord;
+			populatedRecord.bitDepthOrigin = 1;
+			populatedRecord.effectiveBits = 8.0f;
+			populatedRecord.quantStepCodes = 4.0f;
+			const ::SourceIdentity::QualityView forensicsView =
+				::SourceIdentity::View(&populatedRecord, classical, true, 1000000);
+			Assert::AreEqual(8.0, forensicsView.effectiveBits, 1e-5);
+			Assert::AreEqual(4.0, forensicsView.quantStepCodes, 1e-5);
+			Assert::AreEqual<int>(1, static_cast<int>(forensicsView.bitDepthOrigin));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M403_LimitedRangeNativeRgbMapsStudioBlackTo64AndStudioWhiteTo940)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M403_LimitedRangeNativeRgbMapsStudioBlackTo64AndStudioWhiteTo940)
+		{
+			// 8-bit BGRA pixels at studio-limited black (16,16,16) and studio-limited white (235,235,235).
+			const uint8_t bgraRow[16] = {
+				16, 16, 16, 255,
+				235, 235, 235, 255,
+				16, 16, 16, 255,
+				235, 235, 235, 255
+			};
+
+			VpvAnalysisLumaSource limitedRgb(
+				bgraRow, sizeof(bgraRow), 4, 1, sizeof(bgraRow), 0,
+				AnalysisLumaFormat::NativeRgb, VideoFrameEncoding::BGRA_8BIT, ColorSpace::REC_709,
+				1, 0, nullptr, AnalysisLumaRange::Limited, false, true);
+
+			Assert::IsFalse(limitedRgb.FullRangeLevels());
+			uint16_t limitedOut[4] = { 0xFFFFu, 0xFFFFu, 0xFFFFu, 0xFFFFu };
+			Assert::IsTrue(limitedRgb.SampleLumaRow(0, 0, 4, limitedOut));
+			Assert::AreEqual<unsigned>(64u, limitedOut[0]);
+			Assert::AreEqual<unsigned>(940u, limitedOut[1]);
+
+			// Same-input negative control flipping ONLY range to AnalysisLumaRange::Full:
+			// code 16 is misinterpreted as lifted grey (~119 > 110) and code 235 as compressed white (~871 < 880).
+			VpvAnalysisLumaSource fullRgb = limitedRgb;
+			fullRgb.range = AnalysisLumaRange::Full;
+			Assert::IsTrue(fullRgb.FullRangeLevels());
+			uint16_t fullOut[4] = {};
+			Assert::IsTrue(fullRgb.SampleLumaRow(0, 0, 4, fullOut));
+			Assert::IsTrue(fullOut[0] > 110u);
+			Assert::IsTrue(fullOut[1] < 880u);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M406_BitDepthForensicsRejectsSparseUiRungsAndClippedRailInverseGreenSamples)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M406_BitDepthForensicsRejectsSparseUiRungsAndClippedRailInverseGreenSamples)
+		{
+			// Sparse 10-bit synthetic UI palette with only 8 discrete 3-bin clusters (N_eff ~ 23.6, between 16 and 32):
+			// must NOT hallucinate post-8-bit smoothing (broadenSigmaCodes must remain 0.0).
+			uint32_t sparseUiHist[1024] = {};
+			for (int k = 0; k < 8; ++k)
+			{
+				const int c = 100 + k * 80;
+				sparseUiHist[c - 1] = 120;
+				sparseUiHist[c] = 500;
+				sparseUiHist[c + 1] = 120;
+			}
+			const ::SourceIdentity::Forensics::CombBankResult sparseRes =
+				::SourceIdentity::Forensics::EvaluateCombBank(sparseUiHist, 1024, 1);
+			Assert::IsTrue(sparseRes.effectiveRungs >= 16.0 && sparseRes.effectiveRungs < 32.0);
+			Assert::AreEqual(0.0, sparseRes.broadenSigmaCodes, 1e-9);
+
+			// Clipped rail (Y <= 64 or Y >= 940) & high-chroma-gradient transitions must be excluded by EvaluateInverseGreenComb.
+			uint16_t railY[64] = {};
+			uint16_t railCb[64] = {};
+			uint16_t railCr[64] = {};
+			for (size_t i = 0; i < 64; ++i)
+			{
+				railY[i] = (i < 32) ? 64u : 940u;
+				railCb[i] = static_cast<uint16_t>((i & 1u) ? 560u : 460u);
+				railCr[i] = 512u;
+			}
+			const ::SourceIdentity::Forensics::CombBankResult railRes =
+				::SourceIdentity::Forensics::EvaluateInverseGreenComb(railY, railCb, railCr, 64, false);
+			Assert::IsFalse(railRes.informative);
+			Assert::IsFalse(railRes.detected);
+			Assert::AreEqual(0.0, railRes.maxRCal, 1e-9);
 		}
 	};
 }

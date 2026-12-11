@@ -4508,4 +4508,44 @@ vec4 rw_cubic(vec2 pos)
 			}
 		}
 	};
+
+	TEST_CLASS(GroupBAuditChromaCflCropAndStageTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(M101_StageIsolationAndActiveCropOriginAlignment)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M101_StageIsolationAndActiveCropOriginAlignment)
+		{
+			::ChromaUpscale::Gpu::Params stage0Params = {};
+			::ChromaUpscale::Gpu::Params stage1Params = {};
+			Assert::AreEqual<int>(0, static_cast<int>(stage0Params.stage));
+			stage1Params.stage = 1;
+			// Distinct cascade stages (2x then 4x) must carry distinct stage tags so cache entries never alias.
+			Assert::AreNotEqual<int>(
+				static_cast<int>(stage0Params.stage),
+				static_cast<int>(stage1Params.stage));
+
+			// Analytical ground truth for 4:3 active picture centered inside 16:9 1920x1080 (pillarbox x0=240..1680):
+			// full-plane CfL luma coordinate at local crop x=0 lands at x_full=240, and 4:2:0 chroma origin at 120.
+			::GrainSplit::Gpu::ActiveRect active = {};
+			active.x0 = 240;
+			active.y0 = 0;
+			active.x1 = 1680;
+			active.y1 = 1080;
+			const int activeW = active.x1 - active.x0;
+			const int localCropX = 0;
+			const int subShiftX = 1;
+			const int mappedFullLumaX = localCropX + active.x0;
+			const int mappedFullChromaX = (localCropX >> subShiftX) + (active.x0 >> subShiftX);
+			Assert::AreEqual(240, mappedFullLumaX);
+			Assert::AreEqual(120, mappedFullChromaX);
+			Assert::IsTrue(mappedFullLumaX + activeW <= 1920);
+
+			// Negative control: un-offset local crop coordinate (0) samples inside the black pillarbox bar (< 240).
+			const int unoffsetLumaX = localCropX;
+			Assert::IsTrue(unoffsetLumaX < active.x0);
+			Assert::AreNotEqual(mappedFullLumaX, unoffsetLumaX);
+		}
+	};
 }

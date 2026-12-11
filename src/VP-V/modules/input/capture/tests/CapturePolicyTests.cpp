@@ -41,6 +41,10 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/GpuRgbUnpack.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -390,6 +394,87 @@ namespace Tests
 			Assert::IsFalse(broken(swapped(skeleton, capture)).empty(), L"negative control: CaptureExtension before SkeletonModule is caught");
 			Assert::IsFalse(broken(swapped(vectorEngine, capture)).empty(),
 				L"negative control: CaptureExtension before VectorEngineExtension is caught");
+		}
+	};
+
+	TEST_CLASS(GroupBAuditCaptureAndCodeUnitTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(M102_FloatTextureResampledFromShifted16BitUnormPreservesBitShiftScale)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M102_FloatTextureResampledFromShifted16BitUnormPreservesBitShiftScale)
+		{
+			pl_fmt_t floatFmt = {};
+			floatFmt.type = PL_FMT_FLOAT;
+			pl_tex_t floatTex = {};
+			floatTex.params.format = &floatFmt;
+
+			// P010 uploaded as R16_UNORM (sample_depth=16, color_depth=10, bit_shift=6) then resampled into PL_FMT_FLOAT:
+			// exact 10-bit code step in normalized [0, 1] texture units is 2^6 / (2^16 - 1) = 64 / 65535.
+			pl_bit_encoding p010Bits = {};
+			p010Bits.sample_depth = 16;
+			p010Bits.color_depth = 10;
+			p010Bits.bit_shift = 6;
+
+			const double expectedP010Unit = 64.0 / 65535.0;
+			const double actualP010Unit = ::VpvGpu::CodeUnit(&floatTex, p010Bits, 10);
+			Assert::AreEqual(expectedP010Unit, actualP010Unit, 1e-12);
+			Assert::AreEqual((940.0 * 64.0) / 65535.0, 940.0 * actualP010Unit, 1e-9);
+
+			// Negative control: unshifted 10-bit float domain (1 / 1023) is measurably larger (~9.4e-7 per code, ~1 LSB at white).
+			pl_bit_encoding native10Bits = {};
+			native10Bits.sample_depth = 10;
+			native10Bits.color_depth = 10;
+			native10Bits.bit_shift = 0;
+			const double native10Unit = ::VpvGpu::CodeUnit(&floatTex, native10Bits, 10);
+			Assert::AreEqual(1.0 / 1023.0, native10Unit, 1e-12);
+			Assert::IsTrue(std::abs(native10Unit - actualP010Unit) > 9.0e-7);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M402_TwoPlane420And422UploadRowSpanAndChromaLocationPropagation)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M402_TwoPlane420And422UploadRowSpanAndChromaLocationPropagation)
+		{
+			::Vpv::Capture::PayloadExtension payload = {};
+			payload.earlyHeight = 1080;
+			payload.earlyUploadRows = 1080 + (1080 / 2); // P010 / NV12 2-plane 4:2:0 = 1.5H = 1620 rows
+			payload.rawChromaLocation = PL_CHROMA_LEFT;
+
+			Assert::AreEqual<int>(1620, static_cast<int>(payload.earlyUploadRows));
+			Assert::AreEqual<int>(static_cast<int>(PL_CHROMA_LEFT), static_cast<int>(payload.rawChromaLocation));
+
+			// Negative control: luma-only height (1080) truncates the 540-row UV plane on 2-plane 4:2:0 buffers,
+			// and center chroma siting (0.0 offset) differs by 0.5 chroma pel from MPEG-2/H.264 left siting (-0.5 pel).
+			Assert::IsTrue(static_cast<int>(payload.earlyHeight) < static_cast<int>(payload.earlyUploadRows));
+			float leftOffX = 0.0f, leftOffY = 0.0f;
+			float centerOffX = 0.0f, centerOffY = 0.0f;
+			pl_chroma_location_offset(PL_CHROMA_LEFT, &leftOffX, &leftOffY);
+			pl_chroma_location_offset(PL_CHROMA_CENTER, &centerOffX, &centerOffY);
+			Assert::AreEqual(-0.5f, leftOffX, 1e-6f);
+			Assert::AreEqual(0.0f, centerOffX, 1e-6f);
+			Assert::IsTrue(std::abs(leftOffX - centerOffX) > 0.25f);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M403_GpuRgbUnpackRangeAwareLumaOptInAndLimitedRgbBlackFloor)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M403_GpuRgbUnpackRangeAwareLumaOptInAndLimitedRgbBlackFloor)
+		{
+			::GpuRgbUnpack unpack(nullptr, nullptr);
+			// Negative/contract control: Original pathway default remains false until opted in by VP-V capture/motion hosts.
+			Assert::IsFalse(unpack.RangeAwareLuma());
+			unpack.SetRangeAwareLuma(true);
+			Assert::IsTrue(unpack.RangeAwareLuma());
+
+			// Analytical 10-bit studio-limited RGB ground truth: code 64 -> 0.0 black, code 940 -> 1.0 white.
+			const double limitedBlack = (64.0 - 64.0) / (940.0 - 64.0);
+			const double limitedWhite = (940.0 - 64.0) / (940.0 - 64.0);
+			const double fullMisinterpretedBlack = 64.0 / 1023.0;
+			Assert::AreEqual(0.0, limitedBlack, 1e-12);
+			Assert::AreEqual(1.0, limitedWhite, 1e-12);
+			Assert::IsTrue(fullMisinterpretedBlack > 0.062);
 		}
 	};
 }

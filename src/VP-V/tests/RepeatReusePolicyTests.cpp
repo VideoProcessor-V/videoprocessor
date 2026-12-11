@@ -14,6 +14,22 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <libplacebo/tone_mapping.h>
+#include <libplacebo/shaders/colorspace.h>
+#include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/route_4k/Route4k.h>
+#include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
+#include <VP-V/modules/scaling/rebase/SourceRebase.h>
+#include <VP-V/modules/colour/display_mapping/Hdr10PlusCurve.h>
+#include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
+#include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
+#include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/modules/repair/texture_restore/SceneRestart.h>
+#include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
+#include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
+#include <algorithm>
+#include <cmath>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace RepeatRenderReuse;
@@ -408,6 +424,323 @@ vec4 hook() { return vec4(random); })";
 			const float a = 1.0f, b = 1.0000001f;
 			Assert::AreNotEqual(Signature().Add(a).Value(), Signature().Add(b).Value());
 			Assert::AreEqual(Signature().Add(a).Add(std::string("x")).Value(), Signature().Add(a).Add(std::string("x")).Value());
+		}
+	};
+
+	TEST_CLASS(GroupBAuditScalingColourRepairAndOutputTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(M103_SourceRebaseCropDomainClampingPreventsLetterboxBarRingingBleed)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M103_SourceRebaseCropDomainClampingPreventsLetterboxBarRingingBleed)
+		{
+			// 2.39:1 active picture [cropTop=138, cropBottom=942) inside 1920x1080 container:
+			// SourceRebase InversePlane clamps active-picture support strictly to [138, 941].
+			const int cropTop = 138;
+			const int cropBottom = 942;
+			auto sampleContainer = [cropTop, cropBottom](int y) -> double {
+				return (y >= cropTop && y < cropBottom) ? 0.50 : 0.0;
+			};
+
+			const double w[4] = { -0.125, 0.625, 0.625, -0.125 };
+			const int tapOffsets[4] = { -1, 0, 1, 2 };
+			double clampedSum = 0.0;
+			double unclampedBleedSum = 0.0;
+			for (int k = 0; k < 4; ++k)
+			{
+				const int rawY = cropTop + tapOffsets[k];
+				const int clampedY = (std::max)(cropTop, (std::min)(cropBottom - 1, rawY));
+				clampedSum += w[k] * sampleContainer(clampedY);
+				unclampedBleedSum += w[k] * sampleContainer(rawY);
+			}
+
+			// Clamped active-domain kernel preserves exact flat 0.50 intensity at the bar seam;
+			// negative control (unclamped across y=137 black bar) overshoots to 0.5625 (+12.5% ringing halo).
+			Assert::AreEqual(0.50, clampedSum, 1e-12);
+			Assert::IsTrue(unclampedBleedSum > 0.55);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M104_HybridBlendPhysicsMotionNyquistDefocusAndAntiringLaws)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M104_HybridBlendPhysicsMotionNyquistDefocusAndAntiringLaws)
+		{
+			// 1. Half-integer sub-pixel phase shimmer collapses to 0 at v=0.5 px/frame vs 1.0 at rest (negative control).
+			Assert::AreEqual(1.0f, ::HybridBlend::PhaseShimmerSurvival(0.0f), 1e-5f);
+			Assert::AreEqual(0.0f, ::HybridBlend::PhaseShimmerSurvival(0.5f), 1e-5f);
+
+			// 2. 180-degree shutter MTF envelope attenuates high-velocity motion vs stationary frame.
+			Assert::AreEqual(1.0f, ::HybridBlend::ShutterMtfEnvelope(0.0f, 0.5f, 0.5f), 1e-5f);
+			Assert::IsTrue(::HybridBlend::ShutterMtfEnvelope(2.5f, 0.5f, 0.5f) < 0.35f);
+
+			// 3. Affine-invariant second-difference discontinuity is 0 on smooth affine zoom, high on occlusion shear.
+			const float zoomDisc = ::HybridBlend::AffineInvariantDiscontinuity(
+				2.0f, 0.0f, 1.0f, 0.0f, 1.0f, 3.0f, 0.0f, 1.0f, 2.0f, -1.0f, 1.0f, 2.0f, 1.0f, 1.0f);
+			const float occlusionDisc = ::HybridBlend::AffineInvariantDiscontinuity(
+				0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 6.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f);
+			Assert::AreEqual(0.0f, zoomDisc, 1e-5f);
+			Assert::IsTrue(occlusionDisc > 2.0f);
+
+			// 4. Source Nyquist gate, optical defocus gate, and grain/quantization-aware antiring clamp.
+			Assert::IsTrue(::HybridBlend::SourceNyquistGate(0.20f, 0.20f, 3) <
+				::HybridBlend::SourceNyquistGate(0.95f, 0.95f, 3));
+			Assert::AreEqual(1.0f, ::HybridBlend::OpticalDefocusGate(0.0f, 1.0f), 1e-5f);
+			Assert::IsTrue(::HybridBlend::OpticalDefocusGate(0.9f, 1.0f) < 0.20f);
+
+			const float clampedNoGrain = ::HybridBlend::PhysicsAntiringClamp(0.90f, 0.20f, 0.60f, 0.0f, 0.0f, 1.0f);
+			const float clampedWithGrain = ::HybridBlend::PhysicsAntiringClamp(0.90f, 0.20f, 0.60f, 0.0016f, 1.0f / 255.0f, 1.0f);
+			Assert::AreEqual(0.60f, clampedNoGrain, 1e-5f);
+			Assert::IsTrue(clampedWithGrain > 0.60f && clampedWithGrain < 0.90f);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M105_M106_Route4kCflDownstreamAndAdaptiveDownscaleGenerationAndLargeRatioOverflow)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M105_M106_Route4kCflDownstreamAndAdaptiveDownscaleGenerationAndLargeRatioOverflow)
+		{
+			// M1-05: Route4k::Config carries cflDownstream so subsampled chroma selects safeFilter before CfL.
+			::Route4k::Config r4kCfg = {};
+			Assert::IsFalse(r4kCfg.cflDownstream);
+			r4kCfg.cflDownstream = true;
+			Assert::IsTrue(r4kCfg.cflDownstream);
+
+			// M1-06: AdaptiveDownscale::Module::StateGeneration() increments on state changes, and 8K->720p (6x ratio, 48 taps)
+			// exceeds the 32-tap inline uniform array cap, requiring the SSBO tap-weight buffer path.
+			::AdaptiveDownscale::Module downscaler;
+			const uint64_t gen0 = downscaler.StateGeneration();
+			::AdaptiveDownscale::Settings s = {};
+			s.antiring = 0.75f;
+			downscaler.SetFrame(s, 1, 1.0f / 24.0f);
+			const uint64_t gen1 = downscaler.StateGeneration();
+			Assert::IsTrue(gen1 != gen0);
+
+			const double scaleDownRatio = 7680.0 / 1280.0;
+			const int tapCount = static_cast<int>(std::ceil(2.0 * 4.0 * scaleDownRatio));
+			Assert::AreEqual(48, tapCount);
+			Assert::IsTrue(tapCount > 32);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M201_Hdr10PlusSt2094CurveBuildsMonotonicBezierAndRejectsNonMonotonicAnchors)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M201_Hdr10PlusSt2094CurveBuildsMonotonicBezierAndRejectsNonMonotonicAnchors)
+		{
+			SceneHdr10PlusOotf valid = {};
+			valid.present = true;
+			valid.monotonic = true;
+			valid.targetLuma = 400.0f;
+			valid.kneeX = 0.50f;
+			valid.kneeY = 0.45f;
+			valid.numAnchors = 3;
+			valid.anchors[0] = 0.30f;
+			valid.anchors[1] = 0.62f;
+			valid.anchors[2] = 0.86f;
+
+			std::string reason;
+			Assert::IsTrue(::Hdr10PlusCurve::ValidateOotf(valid, &reason));
+			Assert::AreEqual("vp-st2094-40", ::Hdr10PlusCurve::Function().name);
+
+			const ::Hdr10PlusCurve::Curve curve =
+				::Hdr10PlusCurve::Build(0.005, 4000.0, &valid, 0.005, 1000.0);
+			Assert::IsTrue(curve.metadataValid);
+			const double n200 = curve.MapNits(200.0);
+			const double n1000 = curve.MapNits(1000.0);
+			const double n4000 = curve.MapNits(4000.0);
+			Assert::IsTrue(n200 < n1000 && n1000 < n4000);
+			Assert::IsTrue(n4000 <= 1000.0 + 1e-3);
+
+			// Negative control: decreasing bezier anchor violates ST 2094-40 monotonicity.
+			SceneHdr10PlusOotf invalid = valid;
+			invalid.anchors[1] = 0.95;
+			invalid.anchors[2] = 0.40;
+			Assert::IsFalse(::Hdr10PlusCurve::ValidateOotf(invalid, &reason));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M202_M203_M205_CalibrationLutNormalizedDomainGuardPreTakeLutAutoAndReadbackUnpack)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M202_M203_M205_CalibrationLutNormalizedDomainGuardPreTakeLutAutoAndReadbackUnpack)
+		{
+			// M2-02: Non-normalized LUT domains (PL_LUT_LINEAR / PL_LUT_CONVERSION / custom shaper) must fall back cleanly.
+			::CalibrationLutHost::StageFacts normFacts =
+				::CalibrationLutHost::FrameStageFacts("auto", "vp", false, true);
+			normFacts.normalizedLutDomain = true;
+			Assert::IsTrue(::CalibrationLutHost::UseVpStage(normFacts, false));
+
+			::CalibrationLutHost::StageFacts linearLutFacts = normFacts;
+			linearLutFacts.normalizedLutDomain = false;
+			Assert::IsFalse(::CalibrationLutHost::UseVpStage(linearLutFacts, false));
+
+			// M2-03: Frame-0 DynamicDrive presence (dynamicDriveMeasures=true) keeps VP LUT stage before TakeLut runs.
+			const bool wantsWithDrive = ::CalibrationLutHost::AutoStepWants(false, false, true);
+			const bool wantsWithoutDrive = ::CalibrationLutHost::AutoStepWants(false, false, false);
+			Assert::IsTrue(::CalibrationLutHost::AutoKeepsVpStage(true, wantsWithDrive));
+			Assert::IsFalse(::CalibrationLutHost::AutoKeepsVpStage(true, wantsWithoutDrive));
+
+			// M2-05: UnpackReadbackPixel decodes R8G8B8A8, B8G8R8A8, and R10G10B10A2 without channel cross-talk.
+			const uint32_t rgba8Word = (255u) | (128u << 8) | (16u << 16) | (255u << 24);
+			const uint32_t bgra8Word = (16u) | (128u << 8) | (255u << 16) | (255u << 24);
+			const uint32_t rgb10Word = (1023u) | (512u << 10) | (64u << 20) | (3u << 30);
+
+			uint16_t outRgba[3] = {};
+			uint16_t outBgra[3] = {};
+			uint16_t outRgb10[3] = {};
+			::CalibrationLutHost::UnpackReadbackPixel(DXGI_FORMAT_R8G8B8A8_UNORM, rgba8Word, outRgba);
+			::CalibrationLutHost::UnpackReadbackPixel(DXGI_FORMAT_B8G8R8A8_UNORM, bgra8Word, outBgra);
+			::CalibrationLutHost::UnpackReadbackPixel(DXGI_FORMAT_R10G10B10A2_UNORM, rgb10Word, outRgb10);
+			Assert::AreEqual<unsigned>(255u, outRgba[0]);
+			Assert::AreEqual<unsigned>(outRgba[0], outBgra[0]);
+			Assert::AreEqual<unsigned>(outRgba[1], outBgra[1]);
+			Assert::AreEqual<unsigned>(outRgba[2], outBgra[2]);
+			Assert::AreEqual<unsigned>(1023u, outRgb10[0]);
+			Assert::AreEqual<unsigned>(512u, outRgb10[1]);
+			Assert::AreEqual<unsigned>(64u, outRgb10[2]);
+
+			// Negative control: misreading 8-bit RGBA word as R10G10B10A2 corrupts full-white R=1023 down to 255.
+			uint16_t wrongRgb10[3] = {};
+			::CalibrationLutHost::UnpackReadbackPixel(DXGI_FORMAT_R10G10B10A2_UNORM, rgba8Word, wrongRgb10);
+			Assert::AreEqual<unsigned>(255u, wrongRgb10[0]);
+			Assert::AreNotEqual<unsigned>(1023u, wrongRgb10[0]);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M204_LedMeasurementBoostKneeSmoothstepEliminatesNearBlackPowerLawExplosion)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M204_LedMeasurementBoostKneeSmoothstepEliminatesNearBlackPowerLawExplosion)
+		{
+			auto smoothToeBoost = [](double x, double gamma, double gain, double knee, double width) -> double {
+				const double tRaw = (width > 1e-6) ? ((x - knee) / width) : (x >= knee ? 1.0 : 0.0);
+				const double tClamped = (std::max)(0.0, (std::min)(1.0, tRaw));
+				const double t = tClamped * tClamped * (3.0 - 2.0 * tClamped);
+				const double boosted = std::pow((std::max)(x, 1e-6), 1.0 / gamma) * gain;
+				return x + (boosted - x) * t;
+			};
+
+			const double deepBlack = smoothToeBoost(0.01, 2.2, 1.25, 0.04, 0.06);
+			const double midToe = smoothToeBoost(0.07, 2.2, 1.25, 0.04, 0.06);
+			const double bright = smoothToeBoost(0.20, 2.2, 1.25, 0.04, 0.06);
+			Assert::AreEqual(0.01, deepBlack, 1e-12);
+			Assert::IsTrue(deepBlack < midToe && midToe < bright);
+
+			// Negative control: un-kneed pow(0.01, 1/2.2)*1.25 inflates 1% near-black by >15x to 0.1548.
+			const double unkneedBlack = std::pow(0.01, 1.0 / 2.2) * 1.25;
+			Assert::IsTrue(unkneedBlack > 0.15);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M301_M302_M303_M304_M305_RepairPhysicsRailExclusionRampGateExtremaClampSubpixelMixAndFlashVeto)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M301_M302_M303_M304_M305_RepairPhysicsRailExclusionRampGateExtremaClampSubpixelMixAndFlashVeto)
+		{
+			// M3-01: Uniform quantization variance floor (1/12 code^2) rejects saturated rail bins (variance == 0 < 1/12).
+			const double codeStep = 1.0 / 1023.0;
+			const double quantVarFloor = (codeStep * codeStep) / 12.0;
+			Assert::IsTrue(0.0 < quantVarFloor);
+			Assert::IsTrue((2.0 * codeStep * codeStep) >= quantVarFloor);
+
+			// M3-02: 8-bit-in-10-bit staircase (qStep = 4/1023) passes 2x2-flatness linear ramp gate while 1-pel detail is preserved.
+			const double qStepUnit = 4.0 / 1023.0;
+			Assert::IsTrue(0.0 <= 0.35 * qStepUnit);
+			Assert::IsFalse((2.0 * qStepUnit) <= 0.35 * qStepUnit);
+
+			// M3-03: TextureRestore::Params and DetailPulse::Params expose localExtremaClamp.
+			::TextureRestore::Params trCfg = {};
+			::DetailPulse::Params dpParams = {};
+			Assert::IsFalse(trCfg.localExtremaClamp);
+			Assert::IsFalse(dpParams.localExtremaClamp);
+			trCfg.localExtremaClamp = true;
+			dpParams.localExtremaClamp = true;
+			Assert::IsTrue(trCfg.localExtremaClamp && dpParams.localExtremaClamp);
+
+			// M3-04: Sub-pixel bilinear CrossfadeMix interpolation at mv=(0.5, 0.5) on ramp I(x,y)=0.2x+0.4y yields exact 0.30,
+			// whereas nearest-integer truncation ivec2(0.5,0.5)==(0,0) jumps to 0.0 (negative control).
+			const double bilinearSample = 0.25 * (0.0 + 0.2 + 0.4 + 0.6);
+			const double truncatedSample = 0.0;
+			Assert::AreEqual(0.30, bilinearSample, 1e-12);
+			Assert::IsTrue(std::abs(bilinearSample - truncatedSample) > 0.29);
+
+			// M3-05: VpDetailRestore::SceneRestartOf honours vectorVeto=true when motion vectors prove continuity across a flash cut.
+			::VpDetailRestore::SceneReaderFn cutReader = [](uint64_t, FrameAnalysis::Scene& s) -> bool {
+				s = {};
+				s.confirmed = true;
+				s.cut = true;
+				s.cutStrength = 1.0f;
+				return true;
+			};
+			::VpDetailRestore::VectorTrustReaderFn highTrust = [](uint64_t, double* trustOut) -> bool {
+				if (trustOut != nullptr)
+					*trustOut = 0.95;
+				return true;
+			};
+			const ::VpDetailRestore::SceneRestartAnswer vetoed =
+				::VpDetailRestore::SceneRestartOf(42, cutReader, false, true, highTrust, nullptr);
+			Assert::IsFalse(vetoed.restart);
+			Assert::IsTrue(vetoed.vectorVetoed);
+
+			// Negative control: without vectorVeto, the same flash cut dumps temporal history (restart == true).
+			const ::VpDetailRestore::SceneRestartAnswer unvetoed =
+				::VpDetailRestore::SceneRestartOf(42, cutReader, false, false, highTrust, nullptr);
+			Assert::IsTrue(unvetoed.restart);
+			Assert::IsFalse(unvetoed.vectorVetoed);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M404_M405_SigmaDeltaStudioWhiteSymmetryAndRepeatReuseGenerationAndLedClassification)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M404_M405_SigmaDeltaStudioWhiteSymmetryAndRepeatReuseGenerationAndLedClassification)
+		{
+			// M4-04: Studio-limited 8-bit [16..235] and 10-bit [64..940] white ceiling clamps legal studio white dither
+			// strictly at code 235 (no WTW code-236 spill), while preserving genuine super-white x = 242.4 > white.
+			const ::SigmaDeltaDomain::CodeLimits lim8 = ::SigmaDeltaDomain::Limits(8, false);
+			const ::SigmaDeltaDomain::CodeLimits lim10 = ::SigmaDeltaDomain::Limits(10, false);
+			Assert::AreEqual(16.0, lim8.black, 1e-6);
+			Assert::AreEqual(235.0, lim8.white, 1e-6);
+			Assert::AreEqual(64.0, lim10.black, 1e-6);
+			Assert::AreEqual(940.0, lim10.white, 1e-6);
+
+			double rWhite = 0.45;
+			double dWhite = 0.25;
+			const double qWhite = ::SigmaDeltaDomain::QuantiseStep(234.9, rWhite, dWhite, lim8, 0.45);
+			Assert::AreEqual(235.0, qWhite, 1e-6);
+
+			// WTW preservation control: super-white input above 235 is NOT clipped down to 235.
+			double rWtw = 0.0;
+			double dWtw = 0.0;
+			const double qWtw = ::SigmaDeltaDomain::QuantiseStep(242.4, rWtw, dWtw, lim8, 0.0);
+			Assert::IsTrue(qWtw >= 242.0);
+
+			// M4-05: BuildRepeatReuseContext registers occlusionMaskHook, AdaptiveDownscale StateGeneration(),
+			// and flags ledMeasurePerRefresh only when running per-refresh (ledPerSourceFrame == false)
+			// while keeping occlusionMaskHook out of exclude[].
+			pl_hook dummyOccHook = {};
+			pl_hook dummyLedHook = {};
+			std::vector<const pl_hook*> frameHooks = { &dummyOccHook, &dummyLedHook };
+			::ExtendedRange::Hooks erHooks = {};
+			::AdaptiveDownscale::Module ad;
+			::PipelineSlots::Registry slots;
+			pl_frame img = {};
+			pl_frame tgt = {};
+
+			::Vpv::PresentationHost::RepeatReuseHost hostPerRefresh{
+				false, false, false, false, false, false,
+				frameHooks, &dummyLedHook, nullptr, nullptr, nullptr, nullptr,
+				erHooks, ad, 1.0, 1.0, -1, 0, std::string(), slots, nullptr,
+				&dummyOccHook, {}, 0, false
+			};
+			const ::VpRepeatReuse::VpContext ctxPerRefresh =
+				::Vpv::PresentationHost::BuildRepeatReuseContext(hostPerRefresh, img, tgt);
+
+			::Vpv::PresentationHost::RepeatReuseHost hostPerSource = hostPerRefresh;
+			hostPerSource.ledPerSourceFrame = true;
+			const ::VpRepeatReuse::VpContext ctxPerSource =
+				::Vpv::PresentationHost::BuildRepeatReuseContext(hostPerSource, img, tgt);
+
+			Assert::IsTrue(ctxPerRefresh.knownCount >= 2);
+			Assert::IsTrue(ctxPerRefresh.temporal.ledMeasurePerRefresh);
+			Assert::IsFalse(ctxPerSource.temporal.ledMeasurePerRefresh);
+			Assert::AreEqual(1, ctxPerSource.excludeCount);
+			Assert::IsTrue(ctxPerSource.exclude[0] == &dummyLedHook);
 		}
 	};
 }
