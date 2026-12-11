@@ -568,5 +568,160 @@ namespace SourcePlanesSlotTestsNs
 			early.Close();
 			SourcePlanes::Forget(&hostKey);
 		}
+
+		// P13 strictly demand-gated queued chroma ahead (VariantKey{plane=2}, RG16) + packed 12-bit RGB (R12B) luma/chroma
+		// ahead + RawSlotReleaseGuard zero-retention proof (a 1-slot EarlyUpload pool recycles its single raw slot for the
+		// next arrival while SkeletonMemo continues holding both unpacked Scope::Window R16 + RG16 planes).
+		BEGIN_TEST_METHOD_ATTRIBUTE(DemandGatedChromaAheadAndPackedRgbZeroSlotRetention)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DemandGatedChromaAheadAndPackedRgbZeroSlotRetention)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP D3D11 + libplacebo test device");
+
+			const int w = 64, hgt = 16;
+			const size_t p010RowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8u;
+			const size_t p010Rows = static_cast<size_t>(hgt + hgt / 2);
+			std::vector<uint8_t> p010Raw(p010RowBytes * p010Rows, 0u);
+			for (int cy = 0; cy < hgt / 2; ++cy)
+			{
+				uint8_t* uvRow = p010Raw.data() + static_cast<size_t>(hgt + cy) * p010RowBytes;
+				for (int cx = 0; cx < w / 2; ++cx)
+				{
+					const uint16_t cb = static_cast<uint16_t>((300 + cx) << 6);
+					const uint16_t cr = static_cast<uint16_t>((700 - cy) << 6);
+					uvRow[cx * 4 + 0] = static_cast<uint8_t>(cb & 0xFFu);
+					uvRow[cx * 4 + 1] = static_cast<uint8_t>(cb >> 8);
+					uvRow[cx * 4 + 2] = static_cast<uint8_t>(cr & 0xFFu);
+					uvRow[cx * 4 + 3] = static_cast<uint8_t>(cr >> 8);
+				}
+			}
+
+			// 1-slot EarlyUpload pool: proves RawSlotReleaseGuard releases the raw slot immediately inside FillSourcePlane!
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1), L"EarlyUpload::Open(1 slot)");
+			EarlyUpload::SlotHandle slot1 = early.Upload(p010Raw.data(), p010RowBytes, static_cast<int>(p010Rows));
+			Assert::IsTrue(slot1 != nullptr, L"slot1 uploaded");
+
+			static int hostKey = 0;
+			const uint64_t rendered = 100u, seqP010 = 101u, seqR12B = 102u;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			Assert::IsFalse(ring->ChromaAheadWanted(), L"ChromaAheadWanted defaults to false (strictly demand-gated)");
+
+			std::shared_ptr<EarlyUploadHandoff> handoff1 = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoff1->BeginUpload());
+			handoff1->Finish(std::static_pointer_cast<void>(slot1));
+			slot1.reset();
+
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payload1 = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload1->earlyHandoff = handoff1;
+			payload1->rawEncoding = VideoFrameEncoding::P010;
+			payload1->rawRowBytes = p010RowBytes;
+			payload1->earlyHeight = hgt;
+			payload1->rawBt2020 = true;
+			AheadFrame af1;
+			af1.seq = seqP010;
+			af1.width = w;
+			af1.height = hgt;
+			af1.extension = std::static_pointer_cast<void>(payload1);
+			payload1.reset();
+			handoff1.reset();
+
+			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
+			SkeletonMemo gateOffMemo, activeMemo;
+			auto initMemo = [&](SkeletonMemo& m) {
+				m.SetHost(&hostKey);
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuDispatcherPresent(true);
+				m.SetGpuDevice(&ownerGpu);
+				m.SetGpuBudget(true, 16ull << 20);
+				Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
+					== SkeletonMemo::Registration::Registered);
+				m.OnSeal(rendered);
+				const QueueWindow win = SlotWindow(rendered, m.Epoch(), "p13 chroma ahead test");
+				m.SetWindow(win);
+				ring->Board().Publish(win);
+				m.NotePresented(rendered);
+			};
+			initMemo(gateOffMemo);
+			SourceRingFeeds::Register(&hostKey, ring);
+			ring->Update(&af1, 1);
+
+			// Negative control: with ChromaAheadWanted() == false, VariantKey{plane=2} declines with 0 bytes allocated.
+			VariantKey chromaKey;
+			chromaKey.plane = 2;
+			const AcquireResult offRes = gateOffMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu, chromaKey);
+			Assert::IsTrue(!offRes.Ok() && Has(gateOffMemo.LastCause(kP13SourceRing), "p13: chroma ahead not built"));
+			Assert::AreEqual<uint64_t>(0u, gateOffMemo.GpuBytes(), L"0 bytes allocated when chroma ahead is not demanded");
+
+			// Enable chroma ahead demand and acquire BOTH plane 0 (R16) and plane 2 (RG16) on seqP010.
+			ring->SetChromaAheadWanted(true);
+			Assert::IsTrue(ring->ChromaAheadWanted());
+			initMemo(activeMemo);
+			ring->Update(&af1, 1);
+			af1 = AheadFrame{};
+
+			const AcquireResult p010Y = activeMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu);
+			const AcquireResult p010Uv = activeMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu, chromaKey);
+			Assert::IsTrue(p010Y.Ok() && p010Uv.Ok(), L"P010 luma + demand-gated RG16 chroma served");
+			Assert::IsTrue(p010Uv.gpu.width == uint32_t(w / 2) && p010Uv.gpu.height == uint32_t(hgt / 2) && p010Uv.gpu.index == 1);
+			const Vpv::Capture::SourcePlaneSet* uvFacts = SourcePlanes::FactsOf(p010Uv);
+			Assert::IsTrue(uvFacts != nullptr && uvFacts->planes == 2 && uvFacts->components[1] == 2 && uvFacts->sourceBits == 10);
+			Assert::IsTrue(uvFacts->shiftX[1] == -0.5f && uvFacts->shiftY[1] == -0.5f, L"BT.2020 4:2:0 carries PL_CHROMA_TOP_LEFT (-0.5, -0.5)");
+
+			// Drop seqP010 from SourceRing + ReleaseGraveyard + pl_gpu_finish: while activeMemo STILL holds p010Y + p010Uv,
+			// the 1-slot EarlyUpload pool MUST immediately recycle its single raw slot for seqR12B (0 raw slot retention!).
+			ring->Update(nullptr, 0);
+			Assert::AreEqual<size_t>(1u, ring->ReleaseGraveyard());
+			pl_gpu_finish(fixture.Gpu());
+
+			const size_t r12RowBytes = ((SourceUnpack::MinRowBytes(SourceUnpack::Packing::Rgb12, w) + 255u) / 256u) * 256u;
+			std::vector<uint8_t> r12Raw(r12RowBytes * static_cast<size_t>(hgt), 0u);   // all-zero 12-bit full-range black -> Y12=256 (4096), Cb12=Cr12=2048 (32768)
+			EarlyUpload::SlotHandle slot2 = early.Upload(r12Raw.data(), r12RowBytes, hgt);
+			Assert::IsTrue(slot2 != nullptr, L"1-slot EarlyUpload pool recycled cleanly while memo holds unpacked planes (0 slot retention!)");
+
+			std::shared_ptr<EarlyUploadHandoff> handoff2 = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoff2->BeginUpload());
+			handoff2->Finish(std::static_pointer_cast<void>(slot2));
+			slot2.reset();
+
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payload2 = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload2->earlyHandoff = handoff2;
+			payload2->rawEncoding = VideoFrameEncoding::R12B;
+			payload2->rawRowBytes = r12RowBytes;
+			payload2->earlyHeight = hgt;
+			payload2->rawFullRange = true;
+			payload2->rawBt2020 = false;
+			AheadFrame af2;
+			af2.seq = seqR12B;
+			af2.width = w;
+			af2.height = hgt;
+			af2.extension = std::static_pointer_cast<void>(payload2);
+			ring->Update(&af2, 1);
+
+			const AcquireResult r12Y = activeMemo.Acquire(kP13SourceRing, seqR12B, AcquireForm::Gpu);
+			const AcquireResult r12Uv = activeMemo.Acquire(kP13SourceRing, seqR12B, AcquireForm::Gpu, chromaKey);
+			Assert::IsTrue(r12Y.Ok() && r12Uv.Ok(), L"Queued R12B 12-bit packed RGB unpacked to studio-limited R16 + 4:4:4 RG16");
+			const Vpv::Capture::SourcePlaneSet* r12Facts = SourcePlanes::FactsOf(r12Y);
+			const Vpv::Capture::SourcePlaneSet* r12UvFacts = SourcePlanes::FactsOf(r12Uv);
+			Assert::IsTrue(r12Facts != nullptr && !r12Facts->rgb && !r12Facts->fullRange && r12Facts->sourceBits == 12 &&
+				r12Facts->repr.levels == PL_COLOR_LEVELS_LIMITED && r12Facts->repr.bits.bit_shift == 4);
+			Assert::IsTrue(r12UvFacts != nullptr && r12Uv.gpu.width == uint32_t(w) && r12Uv.gpu.height == uint32_t(hgt) &&
+				r12UvFacts->shiftX[1] == 0.0f && r12UvFacts->shiftY[1] == 0.0f);
+
+			// SetWanted(false) resets ChromaAheadWanted() automatically.
+			ring->SetWanted(false);
+			Assert::IsFalse(ring->ChromaAheadWanted());
+
+			SourceRingFeeds::Unregister(&hostKey);
+			ring->ReleaseGraveyard();
+			gateOffMemo.ReleaseGpuSpots();
+			activeMemo.ReleaseGpuSpots();
+			ownerGpu.Release();
+			early.Close();
+			SourcePlanes::Forget(&hostKey);
+		}
 	};
 }

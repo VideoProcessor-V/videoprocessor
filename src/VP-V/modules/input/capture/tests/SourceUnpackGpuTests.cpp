@@ -889,5 +889,443 @@ namespace VideoProcessorTest
 			early.Close();
 			Vpv::Capture::SourcePlanes::Forget(&host);
 		}
+		// P13 Packed & Native RGB (r210, R10b, R10l, R12B, R12L, ARGB, BGRA) bit-exact WARP luma (R16) & chroma (RG16)
+		// verification against independent 64-bit integer ITU-R BT.709 / BT.2020 / BT.601 studio & full-range laws,
+		// including 256-byte padded stride, SMPTE 268M C.4 36-byte/8-pixel R12B endian word reversal, and neutral gray
+		// zero-bias midpoint (32768 = 0x8000).
+		BEGIN_TEST_METHOD_ATTRIBUTE(PackedRgb10And12BitUnpackLumaAndChromaMatchIntegerLaws)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PackedRgb10And12BitUnpackLumaAndChromaMatchIntegerLaws)
+		{
+			Harness h;
+			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
+			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			Assert::IsNotNull(dispatch);
+			pl_fmt r16 = VpvGpu::Unorm16Linear(h.gpu, 1);
+			pl_fmt rg16 = VpvGpu::Unorm16Linear(h.gpu, 2);
+			Assert::IsNotNull(r16);
+			Assert::IsNotNull(rg16);
+
+			Assert::AreEqual(10, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb10R210));
+			Assert::AreEqual(10, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb10));
+			Assert::AreEqual(12, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb12));
+			Assert::AreEqual(8, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb8));
+			Assert::AreEqual(10, SourceUnpack::PlaneColorDepth(SourceUnpack::Packing::Rgb8));
+
+			const int w = 64, hgt = 16;   // 1024 pixels: covers every 10-bit code and 128 SMPTE 268M 8-px blocks
+			pl_tex_params yParams = VpvGpu::MakeStorablePlaneParams(w, hgt, r16, true);
+			pl_tex_params uvParams = VpvGpu::MakeStorablePlaneParams(w, hgt, rg16, true);
+			pl_tex dstY = pl_tex_create(h.gpu, &yParams);
+			pl_tex dstUv = pl_tex_create(h.gpu, &uvParams);
+			Assert::IsNotNull(dstY);
+			Assert::IsNotNull(dstUv);
+
+			auto roundDiv64 = [](int64_t num, int64_t den) -> int64_t {
+				return num >= 0 ? (num + den / 2) / den : -(((-num) + den / 2) / den);
+			};
+			auto roundQ20 = [](int64_t v) -> int {
+				const int64_t half = int64_t(1) << 19;
+				return v >= 0 ? static_cast<int>((v + half) >> 20) : -static_cast<int>(((-v) + half) >> 20);
+			};
+			auto clampInt = [](int v, int lo, int hi) -> int {
+				return v < lo ? lo : (v > hi ? hi : v);
+			};
+
+			struct RgbCase
+			{
+				SourceUnpack::Packing packing;
+				bool bigEndian;
+				bool fullRange;
+				SourceUnpack::ColorMatrix matrix;
+			};
+			const RgbCase cases[] = {
+				{ SourceUnpack::Packing::Rgb10R210, true,  false, SourceUnpack::ColorMatrix::Bt709 },
+				{ SourceUnpack::Packing::Rgb10R210, true,  true,  SourceUnpack::ColorMatrix::Bt2020 },
+				{ SourceUnpack::Packing::Rgb10,     true,  false, SourceUnpack::ColorMatrix::Bt709 },
+				{ SourceUnpack::Packing::Rgb10,     false, false, SourceUnpack::ColorMatrix::Bt2020 },
+				{ SourceUnpack::Packing::Rgb10,     false, true,  SourceUnpack::ColorMatrix::Bt601 },
+				{ SourceUnpack::Packing::Rgb12,     true,  true,  SourceUnpack::ColorMatrix::Bt709 },
+				{ SourceUnpack::Packing::Rgb12,     false, true,  SourceUnpack::ColorMatrix::Bt2020 },
+				{ SourceUnpack::Packing::Rgb12,     true,  false, SourceUnpack::ColorMatrix::Bt601 },
+				{ SourceUnpack::Packing::Rgb8,      true,  true,  SourceUnpack::ColorMatrix::Bt709 },
+				{ SourceUnpack::Packing::Rgb8,      false, false, SourceUnpack::ColorMatrix::Bt2020 },
+			};
+
+			for (const RgbCase& rc : cases)
+			{
+				SourceUnpack::Request req;
+				req.packing = rc.packing;
+				req.width = w;
+				req.height = hgt;
+				req.rowBytes = ((SourceUnpack::MinRowBytes(rc.packing, w) + 255u) / 256u) * 256u + 16u;   // padded stride
+				req.fullRange = rc.fullRange;
+				req.matrix = rc.matrix;
+				req.containerBigEndian = rc.bigEndian;
+				req.chromaSubsampleY = 1;
+				Assert::IsTrue(SourceUnpack::Validate(req) == SourceUnpack::Cause::None);
+				Assert::IsTrue(SourceUnpack::ValidateChroma(req) == SourceUnpack::Cause::None);
+
+				std::vector<uint8_t> raw(req.rowBytes * static_cast<size_t>(hgt), 0xA5u);
+				std::vector<uint16_t> refY(static_cast<size_t>(w) * static_cast<size_t>(hgt), 0u);
+				std::vector<uint16_t> refUv(static_cast<size_t>(w) * static_cast<size_t>(hgt) * 2u, 0u);
+
+				for (int y = 0; y < hgt; ++y)
+				{
+					uint8_t* row = raw.data() + static_cast<size_t>(y) * req.rowBytes;
+					for (int bx = 0; bx < w; bx += 8)
+					{
+						int rCh[8], gCh[8], bCh[8];
+						for (int i = 0; i < 8; ++i)
+						{
+							const int idx = y * w + bx + i;
+							const bool gray = (y == 0);   // row 0 sweeps neutral gray R == G == B
+							if (rc.packing == SourceUnpack::Packing::Rgb12)
+							{
+								const int g12 = (idx * 67) & 4095;
+								rCh[i] = gray ? g12 : ((idx * 371 + 19) & 4095);
+								gCh[i] = gray ? g12 : ((idx * 997 + 2048) & 4095);
+								bCh[i] = gray ? g12 : ((idx * 1613 + 4095) & 4095);
+							}
+							else if (rc.packing == SourceUnpack::Packing::Rgb8)
+							{
+								const int g8 = idx & 255;
+								rCh[i] = gray ? g8 : ((idx * 37 + 7) & 255);
+								gCh[i] = gray ? g8 : ((idx * 91 + 128) & 255);
+								bCh[i] = gray ? g8 : ((idx * 151 + 255) & 255);
+							}
+							else
+							{
+								const int g10 = idx & 1023;
+								rCh[i] = gray ? g10 : ((idx * 97 + 13) & 1023);
+								gCh[i] = gray ? g10 : ((idx * 251 + 512) & 1023);
+								bCh[i] = gray ? g10 : ((idx * 409 + 1023) & 1023);
+							}
+						}
+
+						if (rc.packing == SourceUnpack::Packing::Rgb12)
+						{
+							uint8_t stream[36]{};
+							for (int j = 0; j < 4; ++j)
+							{
+								const int r0 = rCh[2 * j], g0 = gCh[2 * j], b0 = bCh[2 * j];
+								const int r1 = rCh[2 * j + 1], g1 = gCh[2 * j + 1], b1 = bCh[2 * j + 1];
+								const int base = 9 * j;
+								stream[base + 0] = static_cast<uint8_t>(r0 & 0xFF);
+								stream[base + 1] = static_cast<uint8_t>(((r0 >> 8) & 0x0F) | ((g0 & 0x0F) << 4));
+								stream[base + 2] = static_cast<uint8_t>((g0 >> 4) & 0xFF);
+								stream[base + 3] = static_cast<uint8_t>(b0 & 0xFF);
+								stream[base + 4] = static_cast<uint8_t>(((b0 >> 8) & 0x0F) | ((r1 & 0x0F) << 4));
+								stream[base + 5] = static_cast<uint8_t>((r1 >> 4) & 0xFF);
+								stream[base + 6] = static_cast<uint8_t>(g1 & 0xFF);
+								stream[base + 7] = static_cast<uint8_t>(((g1 >> 8) & 0x0F) | ((b1 & 0x0F) << 4));
+								stream[base + 8] = static_cast<uint8_t>((b1 >> 4) & 0xFF);
+							}
+							uint8_t* dstBlk = row + static_cast<size_t>(bx / 8) * 36u;
+							for (int m = 0; m < 36; ++m)
+								dstBlk[m] = stream[rc.bigEndian ? (m ^ 3) : m];
+						}
+						else
+						{
+							for (int i = 0; i < 8; ++i)
+							{
+								uint8_t* px = row + static_cast<size_t>(bx + i) * 4u;
+								if (rc.packing == SourceUnpack::Packing::Rgb8)
+								{
+									if (rc.bigEndian)
+									{
+										px[0] = 0xFFu;
+										px[1] = static_cast<uint8_t>(rCh[i]);
+										px[2] = static_cast<uint8_t>(gCh[i]);
+										px[3] = static_cast<uint8_t>(bCh[i]);
+									}
+									else
+									{
+										px[0] = static_cast<uint8_t>(bCh[i]);
+										px[1] = static_cast<uint8_t>(gCh[i]);
+										px[2] = static_cast<uint8_t>(rCh[i]);
+										px[3] = 0xFFu;
+									}
+								}
+								else
+								{
+									const uint32_t w32 = rc.packing == SourceUnpack::Packing::Rgb10R210
+										? ((uint32_t(rCh[i]) << 20) | (uint32_t(gCh[i]) << 10) | uint32_t(bCh[i]))
+										: ((uint32_t(rCh[i]) << 22) | (uint32_t(gCh[i]) << 12) | (uint32_t(bCh[i]) << 2) | 3u);
+									const bool be = (rc.packing == SourceUnpack::Packing::Rgb10R210) || rc.bigEndian;
+									px[0] = static_cast<uint8_t>(be ? (w32 >> 24) : w32);
+									px[1] = static_cast<uint8_t>(be ? (w32 >> 16) : (w32 >> 8));
+									px[2] = static_cast<uint8_t>(be ? (w32 >> 8) : (w32 >> 16));
+									px[3] = static_cast<uint8_t>(be ? w32 : (w32 >> 24));
+								}
+							}
+						}
+
+						const Vpv::AnalysisDomain::FullRgbCoefficients& fc =
+							rc.matrix == SourceUnpack::ColorMatrix::Bt2020 ? Vpv::AnalysisDomain::BT2020_FULL :
+							(rc.matrix == SourceUnpack::ColorMatrix::Bt601 ? Vpv::AnalysisDomain::BT601_FULL :
+								Vpv::AnalysisDomain::BT709_FULL);
+						const int r10Mat[3][9] = {
+							{ 222927, 749942, 75707, -122880, -413378, 536258, 536258, -487086, -49172 },
+							{ 275461, 710935, 62181, -149755, -386503, 536258, 536258, -493128, -43130 },
+							{ 313524, 615514, 119538, -180972, -355286, 536258, 536258, -449049, -87209 },
+						};
+						const int r210Mat[3][9] = {
+							{ 217951, 733202, 74017, -120138, -404150, 524288, 524288, -476214, -48074 },
+							{ 269312, 695065, 60793, -146413, -377875, 524288, 524288, -482120, -42168 },
+							{ 306526, 601775, 116869, -176934, -347354, 524288, 524288, -439026, -85262 },
+						};
+						const int mi = rc.matrix == SourceUnpack::ColorMatrix::Bt2020 ? 1
+							: (rc.matrix == SourceUnpack::ColorMatrix::Bt601 ? 2 : 0);
+						const int* lim = rc.packing == SourceUnpack::Packing::Rgb10R210 ? r210Mat[mi] : r10Mat[mi];
+
+						for (int i = 0; i < 8; ++i)
+						{
+							const size_t at = static_cast<size_t>(y * w + bx + i);
+							if (rc.packing == SourceUnpack::Packing::Rgb12)
+							{
+								int y12 = 0, cb12 = 0, cr12 = 0;
+								if (rc.fullRange)
+								{
+									int64_t ys = int64_t(fc.yR) * rCh[i] + int64_t(fc.yG) * gCh[i] + int64_t(fc.yB) * bCh[i];
+									if (ys > 4095LL * 65536LL) ys = 4095LL * 65536LL;
+									const int64_t cbs = int64_t(fc.cbR) * rCh[i] + int64_t(fc.cbG) * gCh[i] + int64_t(fc.cbB) * bCh[i];
+									const int64_t crs = int64_t(fc.crR) * rCh[i] + int64_t(fc.crG) * gCh[i] + int64_t(fc.crB) * bCh[i];
+									y12 = clampInt(256 + static_cast<int>(roundDiv64(ys * 3504LL, 4095LL * 65536LL)), 0, 4095);
+									cb12 = clampInt(2048 + static_cast<int>(roundDiv64(cbs * 3584LL, 4095LL * 65536LL)), 0, 4095);
+									cr12 = clampInt(2048 + static_cast<int>(roundDiv64(crs * 3584LL, 4095LL * 65536LL)), 0, 4095);
+								}
+								else
+								{
+									const int64_t ox = rCh[i] - 256, oy = gCh[i] - 256, oz = bCh[i] - 256;
+									y12 = clampInt(256 + roundQ20(lim[0] * ox + lim[1] * oy + lim[2] * oz), 0, 4095);
+									cb12 = clampInt(2048 + roundQ20(lim[3] * ox + lim[4] * oy + lim[5] * oz), 0, 4095);
+									cr12 = clampInt(2048 + roundQ20(lim[6] * ox + lim[7] * oy + lim[8] * oz), 0, 4095);
+								}
+								refY[at] = static_cast<uint16_t>(y12 << 4);
+								refUv[at * 2u + 0u] = static_cast<uint16_t>(cb12 << 4);
+								refUv[at * 2u + 1u] = static_cast<uint16_t>(cr12 << 4);
+							}
+							else
+							{
+								int r10 = rCh[i], g10 = gCh[i], b10 = bCh[i];
+								if (rc.packing == SourceUnpack::Packing::Rgb8)
+								{
+									r10 = rc.fullRange ? ((r10 * 1023 + 127) / 255) : (r10 << 2);
+									g10 = rc.fullRange ? ((g10 * 1023 + 127) / 255) : (g10 << 2);
+									b10 = rc.fullRange ? ((b10 * 1023 + 127) / 255) : (b10 << 2);
+								}
+								int y10 = 0, cb10 = 0, cr10 = 0;
+								if (rc.fullRange)
+								{
+									const int64_t ys = int64_t(fc.yR) * r10 + int64_t(fc.yG) * g10 + int64_t(fc.yB) * b10;
+									const int64_t cbs = int64_t(fc.cbR) * r10 + int64_t(fc.cbG) * g10 + int64_t(fc.cbB) * b10;
+									const int64_t crs = int64_t(fc.crR) * r10 + int64_t(fc.crG) * g10 + int64_t(fc.crB) * b10;
+									y10 = Vpv::AnalysisDomain::FullLumaToLimited(ys, 65536);
+									cb10 = Vpv::AnalysisDomain::FullChromaToLimited(cbs, 65536);
+									cr10 = Vpv::AnalysisDomain::FullChromaToLimited(crs, 65536);
+								}
+								else
+								{
+									const int64_t ox = r10 - 64, oy = g10 - 64, oz = b10 - 64;
+									y10 = clampInt(64 + roundQ20(lim[0] * ox + lim[1] * oy + lim[2] * oz), 0, 1023);
+									cb10 = clampInt(512 + roundQ20(lim[3] * ox + lim[4] * oy + lim[5] * oz), 0, 1023);
+									cr10 = clampInt(512 + roundQ20(lim[6] * ox + lim[7] * oy + lim[8] * oz), 0, 1023);
+								}
+								refY[at] = static_cast<uint16_t>(y10 << 6);
+								refUv[at * 2u + 0u] = static_cast<uint16_t>(cb10 << 6);
+								refUv[at * 2u + 1u] = static_cast<uint16_t>(cr10 << 6);
+							}
+							if (y == 0)
+							{
+								Assert::AreEqual<uint16_t>(32768u, refUv[at * 2u + 0u], L"neutral gray Cb == 32768");
+								Assert::AreEqual<uint16_t>(32768u, refUv[at * 2u + 1u], L"neutral gray Cr == 32768");
+							}
+						}
+					}
+				}
+
+				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
+				std::string err;
+				Assert::IsTrue(SourceUnpack::UnpackToTarget(h.gpu, dispatch, req, raw.data(), nullptr, dstY, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+				Assert::IsTrue(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, req, raw.data(), nullptr, dstUv, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+
+				std::vector<uint16_t> gotY(refY.size(), 0u);
+				std::vector<uint16_t> gotUv(refUv.size(), 0u);
+				pl_tex_transfer_params dlY{};
+				dlY.tex = dstY;
+				dlY.ptr = gotY.data();
+				Assert::IsTrue(pl_tex_download(h.gpu, &dlY));
+				pl_tex_transfer_params dlUv{};
+				dlUv.tex = dstUv;
+				dlUv.ptr = gotUv.data();
+				Assert::IsTrue(pl_tex_download(h.gpu, &dlUv));
+				Assert::AreEqual(0, std::memcmp(refY.data(), gotY.data(), refY.size() * sizeof(uint16_t)),
+					L"RGB luma UnpackToTarget matches 64-bit integer studio-limited law bit-for-bit");
+				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
+					L"RGB chroma UnpackChromaToTarget matches 64-bit integer studio-limited law bit-for-bit");
+			}
+
+			// Negative control: R12 width not a multiple of 8 -> Cause::BadGeometry.
+			SourceUnpack::Request badR12;
+			badR12.packing = SourceUnpack::Packing::Rgb12;
+			badR12.width = 62;
+			badR12.height = 16;
+			badR12.rowBytes = 512;
+			Assert::IsTrue(SourceUnpack::Validate(badR12) == SourceUnpack::Cause::BadGeometry);
+
+			pl_tex_destroy(h.gpu, &dstY);
+			pl_tex_destroy(h.gpu, &dstUv);
+			pl_dispatch_destroy(&dispatch);
+		}
+
+		// Demand-gated RG16 YUV chroma unpack (P010, P210, NV12, P016, V210, UYVY) bit-exact WARP verification +
+		// negative controls: DV tunnel chroma refusal (Cause::DvChromaUnsupported) and two-plane short-upload guard.
+		BEGIN_TEST_METHOD_ATTRIBUTE(QueuedChromaUnpackRg16MatchesFormatBitsAndRefusesDvTunnel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QueuedChromaUnpackRg16MatchesFormatBitsAndRefusesDvTunnel)
+		{
+			Harness h;
+			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
+			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			Assert::IsNotNull(dispatch);
+			pl_fmt rg16 = VpvGpu::Unorm16Linear(h.gpu, 2);
+			pl_fmt rgba8 = VpvGpu::RawRgba8Format(h.gpu);
+			Assert::IsNotNull(rg16);
+			Assert::IsNotNull(rgba8);
+
+			struct YuvChromaCase
+			{
+				SourceUnpack::Packing packing;
+				int subY;
+			};
+			const YuvChromaCase cases[] = {
+				{ SourceUnpack::Packing::Planar16,     2 },   // P010 4:2:0
+				{ SourceUnpack::Packing::Planar16,     1 },   // P210 4:2:2
+				{ SourceUnpack::Packing::Planar8,      2 },   // NV12 4:2:0
+				{ SourceUnpack::Packing::Planar16P016, 2 },   // P016 4:2:0 (12-bit MSB)
+				{ SourceUnpack::Packing::V210,         1 },   // V210 4:2:2
+				{ SourceUnpack::Packing::Uyvy8,        1 },   // UYVY / HDYC 4:2:2
+			};
+
+			const int w = 66, hgt = 20;   // non-multiple-of-4 width (33 chroma columns) exercises V210 partial group & padded stride
+			for (const YuvChromaCase& yc : cases)
+			{
+				SourceUnpack::Request req;
+				req.packing = yc.packing;
+				req.width = w;
+				req.height = hgt;
+				req.chromaSubsampleY = yc.subY;
+				req.rowBytes = ((SourceUnpack::MinRowBytes(yc.packing, w) + 3u) & ~size_t(3u)) + 12u;
+				Assert::IsTrue(SourceUnpack::ValidateChroma(req) == SourceUnpack::Cause::None);
+
+				const int cW = SourceUnpack::ChromaWidth(req);
+				const int cH = SourceUnpack::ChromaHeight(req);
+				const int rawRows = SourceUnpack::RequiredRawRows(req, true);
+				std::vector<uint8_t> raw(req.rowBytes * static_cast<size_t>(rawRows), 0u);
+				for (size_t i = 0; i < raw.size(); ++i)
+					raw[i] = static_cast<uint8_t>(h.Next() >> 9);
+
+				std::vector<uint16_t> refUv(static_cast<size_t>(cW) * static_cast<size_t>(cH) * 2u, 0u);
+				for (int cy = 0; cy < cH; ++cy)
+				{
+					for (int cx = 0; cx < cW; ++cx)
+					{
+						uint16_t cb16 = 0, cr16 = 0;
+						if (yc.packing == SourceUnpack::Packing::Planar16 || yc.packing == SourceUnpack::Packing::Planar16P016)
+						{
+							const uint8_t* p = raw.data() + static_cast<size_t>(hgt + cy) * req.rowBytes + static_cast<size_t>(cx) * 4u;
+							const uint16_t uWord = static_cast<uint16_t>(uint16_t(p[0]) | (uint16_t(p[1]) << 8));
+							const uint16_t vWord = static_cast<uint16_t>(uint16_t(p[2]) | (uint16_t(p[3]) << 8));
+							const uint16_t mask = yc.packing == SourceUnpack::Packing::Planar16P016 ? 0xFFF0u : 0xFFC0u;
+							cb16 = uWord & mask;
+							cr16 = vWord & mask;
+						}
+						else if (yc.packing == SourceUnpack::Packing::Planar8)
+						{
+							const uint8_t* p = raw.data() + static_cast<size_t>(hgt + cy) * req.rowBytes + static_cast<size_t>(cx) * 2u;
+							cb16 = static_cast<uint16_t>(uint16_t(p[0]) << 8);
+							cr16 = static_cast<uint16_t>(uint16_t(p[1]) << 8);
+						}
+						else if (yc.packing == SourceUnpack::Packing::Uyvy8)
+						{
+							const uint8_t* p = raw.data() + static_cast<size_t>(cy) * req.rowBytes + static_cast<size_t>(cx) * 4u;
+							cb16 = static_cast<uint16_t>(uint16_t(p[0]) << 8);
+							cr16 = static_cast<uint16_t>(uint16_t(p[2]) << 8);
+						}
+						else
+						{
+							const int grp = cx / 3, ph = cx % 3;
+							const uint8_t* gPtr = raw.data() + static_cast<size_t>(cy) * req.rowBytes + static_cast<size_t>(grp) * 16u;
+							auto rd32 = [gPtr](int wi) -> uint32_t {
+								const uint8_t* q = gPtr + wi * 4;
+								return uint32_t(q[0]) | (uint32_t(q[1]) << 8) | (uint32_t(q[2]) << 16) | (uint32_t(q[3]) << 24);
+							};
+							const uint32_t cb10 = ph == 0 ? (rd32(0) & 1023u) : (ph == 1 ? ((rd32(1) >> 10) & 1023u) : ((rd32(2) >> 20) & 1023u));
+							const uint32_t cr10 = ph == 0 ? ((rd32(0) >> 20) & 1023u) : (ph == 1 ? (rd32(2) & 1023u) : ((rd32(3) >> 10) & 1023u));
+							cb16 = static_cast<uint16_t>(cb10 << 6);
+							cr16 = static_cast<uint16_t>(cr10 << 6);
+						}
+						const size_t at = (static_cast<size_t>(cy) * static_cast<size_t>(cW) + static_cast<size_t>(cx)) * 2u;
+						refUv[at + 0u] = cb16;
+						refUv[at + 1u] = cr16;
+					}
+				}
+
+				pl_tex_params uvParams = VpvGpu::MakeStorablePlaneParams(cW, cH, rg16, true);
+				pl_tex dstUv = pl_tex_create(h.gpu, &uvParams);
+				Assert::IsNotNull(dstUv);
+				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
+				std::string err;
+				Assert::IsTrue(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, req, raw.data(), nullptr, dstUv, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+				std::vector<uint16_t> gotUv(refUv.size(), 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = dstUv;
+				dl.ptr = gotUv.data();
+				Assert::IsTrue(pl_tex_download(h.gpu, &dl));
+				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
+					L"UnpackChromaToTarget matches independent format decode bit-for-bit");
+				pl_tex_destroy(h.gpu, &dstUv);
+			}
+
+			// Negative control 1: Dolby Vision tunnel chroma request MUST be refused visibly (never decoded as YCbCr).
+			SourceUnpack::Request dvReq;
+			dvReq.packing = SourceUnpack::Packing::DvTunnel;
+			dvReq.container = VideoFrameEncoding::R210;
+			dvReq.rgbBitAlignment = 1;
+			dvReq.width = 64;
+			dvReq.height = 16;
+			dvReq.rowBytes = 256;
+			Assert::IsTrue(SourceUnpack::Validate(dvReq) == SourceUnpack::Cause::None);
+			Assert::IsTrue(SourceUnpack::ValidateChroma(dvReq) == SourceUnpack::Cause::DvChromaUnsupported);
+			Assert::AreEqual(std::string("dv tunnel chroma uses reshaped IPT"),
+				std::string(SourceUnpack::CauseName(SourceUnpack::Cause::DvChromaUnsupported)));
+
+			// Negative control 2: Two-plane P010 uploaded with only luma rows (`hgt` < `hgt + hgt/2`) refuses chroma unpack
+			// with Cause::UploadedSizeDiffers instead of reading out of bounds.
+			SourceUnpack::Request p010Req;
+			p010Req.packing = SourceUnpack::Packing::Planar16;
+			p010Req.width = 64;
+			p010Req.height = 16;
+			p010Req.chromaSubsampleY = 2;
+			p010Req.rowBytes = 128;
+			const pl_tex_params shortRawParams = VpvGpu::MakeRawUploadParams(32, 16, rgba8);   // missing 8 UV rows
+			pl_tex shortUploaded = pl_tex_create(h.gpu, &shortRawParams);
+			pl_tex_params uv32x8Params = VpvGpu::MakeStorablePlaneParams(32, 8, rg16, true);
+			pl_tex dstUvShort = pl_tex_create(h.gpu, &uv32x8Params);
+			Assert::IsNotNull(shortUploaded);
+			Assert::IsNotNull(dstUvShort);
+			SourceUnpack::Cause shortCause = SourceUnpack::Cause::None;
+			std::string shortErr;
+			Assert::IsFalse(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, p010Req, nullptr, shortUploaded, dstUvShort, &shortCause, &shortErr));
+			Assert::IsTrue(shortCause == SourceUnpack::Cause::UploadedSizeDiffers);
+			pl_tex_destroy(h.gpu, &dstUvShort);
+			pl_tex_destroy(h.gpu, &shortUploaded);
+			pl_dispatch_destroy(&dispatch);
+		}
 	};
 }
