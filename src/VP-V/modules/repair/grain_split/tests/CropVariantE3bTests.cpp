@@ -507,5 +507,346 @@ namespace VideoProcessorTest
 			Assert::IsTrue(f10.cropAsks == asks10 && fEdge.cropAsks == asksEdge && fBand.cropAsks == asksBand,
 				L"uncropped frames ask no crop key (no new key, the lane / plain spot path unchanged)");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BandMemoHalfOddLetterboxAndViaPlanesZeroBarBleed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BandMemoHalfOddLetterboxAndViaPlanesZeroBarBleed)
+		{
+			// GSP-01: CropText compile-error guard when 0 replacement sites match + active-crop 2x2 box clamping for odd-straddling
+			// Stage::Half letterbox (both stage-0 YCbCr luma and viaPlanes 1-plane RGB).
+			const std::string unmatched = GB::Detail::CropText("void main() { int x = 1; }");
+			Assert::IsTrue(unmatched.find("no clamp/store site matched") != std::string::npos,
+				L"GSP-01 negative control: CropText appends error directive when no clamp/store site matches");
+			const std::string matched = GB::Detail::CropText(BM::AcrossBodyGlsl());
+			Assert::IsTrue(matched.find("no clamp/store site matched") == std::string::npos,
+				L"GSP-01: CropText matches AcrossBodyGlsl without error directive");
+
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP D3D11 device");
+			constexpr int kOddBar = 15;   // full active rows [15, 113) -> straddles half-rows hy = 7 (rows 14,15) and hy = 56 (rows 112,113)
+			G::ActiveRect oddFullRect;
+			oddFullRect.x0 = 0;
+			oddFullRect.y0 = kOddBar;
+			oddFullRect.x1 = kW;
+			oddFullRect.y1 = kH - kOddBar;
+			G::ActiveRect oddHalfRect;
+			oddHalfRect.x0 = 0;
+			oddHalfRect.y0 = kOddBar / 2;            // 7
+			oddHalfRect.x1 = kW / 2;                 // 128
+			oddHalfRect.y1 = (kH - kOddBar + 1) / 2; // 57
+
+			auto makeOddLetterboxCodes = [&](int barCode) {
+				std::vector<int> c(static_cast<size_t>(kW) * kH, barCode);
+				std::mt19937 rng(177u);
+				std::normal_distribution<double> grain(0.0, 2.0);
+				for (int y = kOddBar; y < kH - kOddBar; ++y)
+					for (int x = 0; x < kW; ++x)
+					{
+						const double ramp = 320.0 + 3.0 * (x / 8);
+						const double tex = ((x + y) % 2) ? 5.0 : -5.0;
+						c[static_cast<size_t>(y) * kW + x] = static_cast<int>(std::lround(ramp + tex + grain(rng)));
+					}
+				return c;
+			};
+
+			const std::vector<int> codesDark = makeOddLetterboxCodes(40);
+			const std::vector<int> codesBright = makeOddLetterboxCodes(980);
+			constexpr uint64_t kSeqOddDark = 6101u, kSeqOddBright = 6102u, kSeqRgbDark = 6103u, kSeqRgbBright = 6104u;
+			const FrameTex& fDark = w.FrameOf(kSeqOddDark, codesDark, kW, kH, oddFullRect);
+			const FrameTex& fBright = w.FrameOf(kSeqOddBright, codesBright, kW, kH, oddFullRect);
+
+			Side& s = w.AddSide();
+			s.ServeHalfLuma();
+			s.ServeBandMemo();
+			s.Offer(fDark);
+			s.Offer(fBright);
+
+			BM::BandKey hk;
+			hk.resolution = BM::Stage::Half;
+			hk.width = kW / 2;
+			hk.height = kH / 2;
+			hk.sigmaPx = 1.8;
+			hk.law = BM::Law::Taps;
+			hk.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+			const VK halfPlain = BM::ToVariant(hk);
+			const VK halfCrop = GB::BandMemoVariantFor(hk, oddHalfRect);
+
+			const VpSkeleton::AcquireResult rDark = s.Get(VpSkeleton::kBandMemo, kSeqOddDark, halfCrop);
+			const VpSkeleton::AcquireResult rBright = s.Get(VpSkeleton::kBandMemo, kSeqOddBright, halfCrop);
+			Assert::IsTrue(rDark.Ok() && TexOf(rDark) != nullptr && rBright.Ok() && TexOf(rBright) != nullptr,
+				L"GSP-01: odd-cropped Stage::Half kBandMemo served");
+			Assert::IsTrue(TexOf(rDark)->params.w == kW / 2 && TexOf(rDark)->params.h == kH / 2,
+				L"GSP-01: Stage::Half crop product is whole-half-plane sized");
+
+			const std::vector<float> vDark = Floats(w.gpu, TexOf(rDark));
+			const std::vector<float> vBright = Floats(w.gpu, TexOf(rBright));
+			int outNz = 0, inNz = 0;
+			for (int hy = 0; hy < kH / 2; ++hy)
+				for (int hx = 0; hx < kW / 2; ++hx)
+				{
+					const bool inside = hy >= oddHalfRect.y0 && hy < oddHalfRect.y1;
+					const bool nz = vDark[static_cast<size_t>(hy) * (kW / 2) + hx] != 0.0f;
+					outNz += (!inside && nz) ? 1 : 0;
+					inNz += (inside && nz) ? 1 : 0;
+				}
+			Assert::AreEqual(0, outNz, L"GSP-01: exactly 0 outside half crop rect");
+			Assert::IsTrue(inNz > 0, L"GSP-01: non-zero inside half crop rect");
+			Assert::IsTrue(vDark == vBright, L"GSP-01: odd letterbox bars (40 vs 980) cause zero bleed into Stage::Half crop product");
+
+			// Negative control: uncropped Stage::Half reads unclamped kP1HalfLuma where hy = 7 averages bar row 14 with row 15.
+			const std::vector<float> pDark = Floats(w.gpu, TexOf(s.Get(VpSkeleton::kBandMemo, kSeqOddDark, halfPlain)));
+			const std::vector<float> pBright = Floats(w.gpu, TexOf(s.Get(VpSkeleton::kBandMemo, kSeqOddBright, halfPlain)));
+			int boundaryDiffs = 0;
+			for (int hx = 0; hx < kW / 2; ++hx)
+				boundaryDiffs += pDark[static_cast<size_t>(oddHalfRect.y0) * (kW / 2) + hx]
+					!= pBright[static_cast<size_t>(oddHalfRect.y0) * (kW / 2) + hx] ? 1 : 0;
+			Assert::IsTrue(boundaryDiffs > 0, L"negative control: uncropped Stage::Half sees odd-straddling bar perturbation on hy=7");
+
+			// viaPlanes (1-plane RGB) Stage::Half crop clamping: green channel (plane=1) also clamps 2x2 box to active crop.
+			auto uploadRgba16 = [&](const std::vector<int>& gCodes) -> pl_tex {
+				std::vector<uint16_t> rgba(static_cast<size_t>(kW) * kH * 4u, 0u);
+				for (size_t i = 0; i < gCodes.size(); ++i)
+				{
+					const uint16_t raw = static_cast<uint16_t>(gCodes[i] << 6);
+					rgba[i * 4u + 0u] = raw;
+					rgba[i * 4u + 1u] = raw;
+					rgba[i * 4u + 2u] = raw;
+					rgba[i * 4u + 3u] = 65535u;
+				}
+				pl_tex_params tp{};
+				tp.w = kW;
+				tp.h = kH;
+				tp.format = pl_find_named_fmt(w.gpu, "rgba16");
+				Assert::IsNotNull(tp.format, L"rgba16 format");
+				tp.sampleable = true;
+				tp.blit_src = true;
+				tp.initial_data = rgba.data();
+				pl_tex t = pl_tex_create(w.gpu, &tp);
+				Assert::IsNotNull(t, L"rgba16 upload");
+				return t;
+			};
+
+			struct RgbaGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex a = nullptr, b = nullptr;
+				~RgbaGuard()
+				{
+					if (g && a) pl_tex_destroy(g, &a);
+					if (g && b) pl_tex_destroy(g, &b);
+				}
+			} rgbTex;
+			rgbTex.g = w.gpu;
+			rgbTex.a = uploadRgba16(codesDark);
+			rgbTex.b = uploadRgba16(codesBright);
+
+			auto offerRgb = [&](uint64_t seq, pl_tex tex) {
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = seq;
+				set.planes = 1;
+				set.rgb = true;
+				set.tex[0] = tex;
+				set.components[0] = 4;
+				set.componentMapping[0][0] = 0;
+				set.componentMapping[0][1] = 1;
+				set.componentMapping[0][2] = 2;
+				set.componentMapping[0][3] = 3;
+				set.repr.sys = PL_COLOR_SYSTEM_RGB;
+				set.repr.levels = PL_COLOR_LEVELS_FULL;
+				set.crop = { 0.0f, static_cast<float>(kOddBar), static_cast<float>(kW), static_cast<float>(kH - kOddBar) };
+				set.sourceBits = 10;
+				set.origin = "gsp-01 rgb odd crop test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&s.hostTag, set), L"RGB P13 offer");
+			};
+			offerRgb(kSeqRgbDark, rgbTex.a);
+			offerRgb(kSeqRgbBright, rgbTex.b);
+
+			BM::BandKey rgbHk = hk;
+			rgbHk.plane = 1;   // Green channel
+			const VK rgbHalfCrop = GB::BandMemoVariantFor(rgbHk, oddHalfRect);
+			const VpSkeleton::AcquireResult rgbDarkRes = s.Get(VpSkeleton::kBandMemo, kSeqRgbDark, rgbHalfCrop);
+			const VpSkeleton::AcquireResult rgbBrightRes = s.Get(VpSkeleton::kBandMemo, kSeqRgbBright, rgbHalfCrop);
+			Assert::IsTrue(rgbDarkRes.Ok() && rgbBrightRes.Ok(), L"GSP-01: viaPlanes RGB Stage::Half crop served");
+			Assert::IsTrue(Floats(w.gpu, TexOf(rgbDarkRes)) == Floats(w.gpu, TexOf(rgbBrightRes)),
+				L"GSP-01: viaPlanes RGB Stage::Half crop clamps 2x2 box to active crop with zero bar bleed");
+			s.memo->ReleaseGpuSpots();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BandMemoRadiusCapAndNanInputIsolation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BandMemoRadiusCapAndNanInputIsolation)
+		{
+			// GSP-06 (kMaxBandMemoRadius = 256 visible decline on GPU & CPU) + GSP-05 (NaN/Inf source texel isolation in BandMemoFill).
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP D3D11 device");
+			Side& s = w.AddSide();
+			s.ServeHalfLuma();
+			s.ServeBandMemo();
+			Assert::IsTrue(s.memo->RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Cpu,
+				GB::kBandMemoUnit, GB::MakeBandMemoCpuOwnerFill(s.band)) == Reg::Registered, L"CPU kBandMemo registered");
+
+			static constexpr int kSmallW = 64, kSmallH = 64;
+			VpSkeleton::OwnerFill cpuP13;
+			cpuP13.frameScoped = true;
+			cpuP13.renderThreadOnly = false;
+			cpuP13.fill = [](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				std::vector<float> luma(static_cast<size_t>(kSmallW) * kSmallH, 0.5f);
+				out.bytes.resize(luma.size() * sizeof(float));
+				std::memcpy(out.bytes.data(), luma.data(), out.bytes.size());
+				return true;
+			};
+			Assert::IsTrue(s.memo->RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Cpu,
+				Vpv::Capture::SourcePlanes::kUnit, std::move(cpuP13)) == Reg::Registered, L"CPU P13 stub registered");
+
+			const std::vector<int> cleanCodes(static_cast<size_t>(kSmallW) * kSmallH, 512);
+			constexpr uint64_t kSeqClean = 6201u, kSeqNanLuma = 6202u, kSeqNanRgb = 6203u;
+			const FrameTex& fClean = w.FrameOf(kSeqClean, cleanCodes, kSmallW, kSmallH, G::ActiveRect{});
+			s.Offer(fClean);
+
+			auto checkOverCapDecline = [&](const BM::BandKey& overKey, const wchar_t* label) {
+				const VK vk = BM::ToVariant(overKey);
+				const VpSkeleton::AcquireResult rg = s.memo->Acquire(VpSkeleton::kBandMemo, kSeqClean, VpSkeleton::AcquireForm::Gpu, vk);
+				Assert::IsFalse(rg.Ok(), label);
+				const std::string gpuCause = s.memo->LastCause(VpSkeleton::kBandMemo);
+				Assert::IsTrue(gpuCause.find("256 px") != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("GPU decline cause: " + gpuCause).c_str());
+				const VpSkeleton::AcquireResult rc = s.memo->Acquire(VpSkeleton::kBandMemo, kSeqClean, VpSkeleton::AcquireForm::Cpu, vk);
+				Assert::IsFalse(rc.Ok(), label);
+				const std::string fb = GB::FallbackLine(std::string(),
+					s.band->declines.load(), s.band->LastDecline(), s.band->lastDeclined.load());
+				Assert::IsTrue(fb.find(GB::kBandMemoFallbackId) != std::string::npos && fb.find("256 px") != std::string::npos,
+					ExtendedRangeGpuProbe::ToWide("FallbackLine: " + fb).c_str());
+			};
+
+			BM::BandKey overTaps;
+			overTaps.resolution = BM::Stage::Full;
+			overTaps.width = kSmallW;
+			overTaps.height = kSmallH;
+			overTaps.sigmaPx = 100.0;   // radius = ceil(3 * 100) = 300 > 256
+			overTaps.law = BM::Law::Taps;
+			overTaps.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+			checkOverCapDecline(overTaps, L"GSP-06: Taps sigma=100 (R=300 > 256) must visibly decline");
+
+			BM::BandKey hugeTaps = overTaps;
+			hugeTaps.sigmaPx = 1.0e6;   // inside codec (<= 4e6), rejected by ExceedsMaxBandRadius before TapsOf allocation
+			checkOverCapDecline(hugeTaps, L"GSP-06: Taps sigma=1e6 must decline before allocating multi-MB taps");
+
+			BM::BandKey overLow = overTaps;
+			overLow.law = BM::Law::Low;
+			overLow.sigmaPx = 200.0;    // Low radius = 372 > 256
+			checkOverCapDecline(overLow, L"GSP-06: Low sigma=200 (R=372 > 256) must visibly decline");
+
+			// In-cap positive control: sigma = 85.0 -> radius = 255 <= 256 succeeds on both GPU and CPU and clears lastDeclined.
+			BM::BandKey okTaps = overTaps;
+			okTaps.sigmaPx = 85.0;
+			const VK okVk = BM::ToVariant(okTaps);
+			Assert::IsTrue(s.memo->Acquire(VpSkeleton::kBandMemo, kSeqClean, VpSkeleton::AcquireForm::Gpu, okVk).Ok(),
+				L"GSP-06 control: radius 255 <= 256 succeeds on GPU");
+			Assert::IsTrue(s.memo->Acquire(VpSkeleton::kBandMemo, kSeqClean, VpSkeleton::AcquireForm::Cpu, okVk).Ok(),
+				L"GSP-06 control: radius 255 <= 256 succeeds on CPU");
+			Assert::IsFalse(s.band->lastDeclined.load(), L"GSP-06 control: successful fill clears lastDeclined");
+
+			// GSP-05: Plant quiet_NaN and +Inf in R32F / RGBA32F float source textures; verify zero NaN/Inf blooming in Full and Half outputs.
+			std::vector<float> nanLuma(static_cast<size_t>(kSmallW) * kSmallH, 0.5f);
+			nanLuma[20u * kSmallW + 20u] = std::numeric_limits<float>::quiet_NaN();
+			nanLuma[44u * kSmallW + 44u] = std::numeric_limits<float>::infinity();
+
+			std::vector<float> nanRgba(static_cast<size_t>(kSmallW) * kSmallH * 4u, 0.5f);
+			nanRgba[(20u * kSmallW + 20u) * 4u + 0u] = std::numeric_limits<float>::quiet_NaN();
+			nanRgba[(44u * kSmallW + 44u) * 4u + 0u] = -std::numeric_limits<float>::infinity();
+
+			struct FloatTexGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex r32 = nullptr, rgba32 = nullptr;
+				~FloatTexGuard()
+				{
+					if (g && r32) pl_tex_destroy(g, &r32);
+					if (g && rgba32) pl_tex_destroy(g, &rgba32);
+				}
+			} fg;
+			fg.g = w.gpu;
+			{
+				pl_tex_params tp{};
+				tp.w = kSmallW;
+				tp.h = kSmallH;
+				tp.format = pl_find_named_fmt(w.gpu, "r32f");
+				Assert::IsNotNull(tp.format, L"r32f format");
+				tp.sampleable = true;
+				tp.blit_src = true;
+				tp.initial_data = nanLuma.data();
+				fg.r32 = pl_tex_create(w.gpu, &tp);
+				Assert::IsNotNull(fg.r32, L"r32f upload");
+
+				pl_tex_params rp = tp;
+				rp.format = pl_find_named_fmt(w.gpu, "rgba32f");
+				Assert::IsNotNull(rp.format, L"rgba32f format");
+				rp.initial_data = nanRgba.data();
+				fg.rgba32 = pl_tex_create(w.gpu, &rp);
+				Assert::IsNotNull(fg.rgba32, L"rgba32f upload");
+			}
+
+			{
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = kSeqNanLuma;
+				set.planes = 1;
+				set.rgb = false;
+				set.tex[0] = fg.r32;
+				set.components[0] = 1;
+				set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				set.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				set.sourceBits = 10;
+				set.origin = "gsp-05 nan luma test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&s.hostTag, set), L"NaN R32F P13 offer");
+			}
+			{
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = kSeqNanRgb;
+				set.planes = 1;
+				set.rgb = true;
+				set.tex[0] = fg.rgba32;
+				set.components[0] = 4;
+				set.componentMapping[0][0] = 0;
+				set.componentMapping[0][1] = 1;
+				set.componentMapping[0][2] = 2;
+				set.componentMapping[0][3] = 3;
+				set.repr.sys = PL_COLOR_SYSTEM_RGB;
+				set.repr.levels = PL_COLOR_LEVELS_FULL;
+				set.sourceBits = 10;
+				set.origin = "gsp-05 nan rgb half test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&s.hostTag, set), L"NaN RGBA32F P13 offer");
+			}
+
+			BM::BandKey nanFull = overTaps;
+			nanFull.sigmaPx = 3.0;   // radius 9 -> exercises shared-memory tiled across & down
+			const VpSkeleton::AcquireResult rNanFull = s.Get(VpSkeleton::kBandMemo, kSeqNanLuma, BM::ToVariant(nanFull));
+			Assert::IsTrue(rNanFull.Ok() && TexOf(rNanFull) != nullptr, L"GSP-05: Full R32F band with NaN/Inf input served");
+			const std::vector<float> fNanFull = Floats(w.gpu, TexOf(rNanFull));
+			int nonFiniteFull = 0;
+			for (float v : fNanFull)
+				nonFiniteFull += std::isfinite(v) ? 0 : 1;
+			Assert::AreEqual(0, nonFiniteFull, L"GSP-05: zero NaN/Inf texels in Stage::Full kBandMemo output");
+			Assert::IsTrue(std::fabs(fNanFull[2u * kSmallW + 2u] - 0.5f) <= 1e-5f, L"GSP-05: uncorrupted region stays 0.5");
+			Assert::IsTrue(fNanFull[20u * kSmallW + 20u] < 0.5f, L"GSP-05: NaN texel sanitized to 0.0 instead of blooming NaN");
+
+			BM::BandKey nanHalf;
+			nanHalf.resolution = BM::Stage::Half;
+			nanHalf.plane = 0;
+			nanHalf.width = kSmallW / 2;
+			nanHalf.height = kSmallH / 2;
+			nanHalf.sigmaPx = 2.0;
+			nanHalf.law = BM::Law::Taps;
+			nanHalf.edge = VpUnit::BandFromBase::EdgeMode::Replicate;
+			const VpSkeleton::AcquireResult rNanHalf = s.Get(VpSkeleton::kBandMemo, kSeqNanRgb, BM::ToVariant(nanHalf));
+			Assert::IsTrue(rNanHalf.Ok() && TexOf(rNanHalf) != nullptr, L"GSP-05: HalfBoxPass + band with NaN/Inf input served");
+			const std::vector<float> fNanHalf = Floats(w.gpu, TexOf(rNanHalf));
+			int nonFiniteHalf = 0;
+			for (float v : fNanHalf)
+				nonFiniteHalf += std::isfinite(v) ? 0 : 1;
+			Assert::AreEqual(0, nonFiniteHalf, L"GSP-05: zero NaN/Inf texels in HalfBoxPass + Stage::Half kBandMemo output");
+			s.memo->ReleaseGpuSpots();
+		}
 	};
 }

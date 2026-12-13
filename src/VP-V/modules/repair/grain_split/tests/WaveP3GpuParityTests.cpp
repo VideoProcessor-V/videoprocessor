@@ -2789,5 +2789,352 @@ namespace WaveP3GpuParityTestsNs
 					Wide("negative control: the uncropped low band must bleed > 1.0 code from dark vs bright bar (got " + std::to_string(uncropBleed) + ")").c_str());
 			}
 		}
+
+		// GSP-02 + GSP-03: VariantOwner::FillChroma serves swapped NV21 (VU componentMapping {CR, CB}) and YV12
+		// (3-plane swapped tex[1]=Cr, tex[2]=Cb) with exact channel routing on both ChromaPairVariantFor and scalar
+		// ChromaVariantFor(1/2), declines RGB frames visibly, and succeeds under a tight GPU budget equal to ChromaReserveBytes.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaVariantOwnerSwappedNv21AndTightBudgetReserve)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaVariantOwnerSwappedNv21AndTightBudgetReserve)
+		{
+			using namespace VpSkeleton;
+			namespace G = GrainSplit::Gpu;
+
+			WarpGpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"create WARP D3D11 device");
+			pl_gpu gpu = dev.gpu;
+
+			const int LW = 256, LH = 144, CW = 128, CH = 72;
+			const std::vector<uint16_t> yCodes = MakeSyntheticCodes(LW, LH, 10, 2.0, 8800u);
+			const std::vector<uint16_t> cbCodes = MakeSyntheticCodes(CW, CH, 10, 1.6, 8801u);
+			const std::vector<uint16_t> crCodes = MakeSyntheticCodes(CW, CH, 10, 3.8, 8802u);
+
+			TexGuard yTex(gpu, UploadUnormLuma(gpu, yCodes, LW, LH, 10));
+			TexGuard nv12UvTex(gpu, UploadRg16(gpu, cbCodes, crCodes, CW, CH, 6));
+			TexGuard nv21VuTex(gpu, UploadRg16(gpu, crCodes, cbCodes, CW, CH, 6));
+			TexGuard yv12CrTex(gpu, UploadUnormLuma(gpu, crCodes, CW, CH, 10));
+			TexGuard yv12CbTex(gpu, UploadUnormLuma(gpu, cbCodes, CW, CH, 10));
+
+			// GSP-03: ChromaReserveBytes covers worst-case ChromaPairVariantFor across scale=0.5 and scale=1.0.
+			const Dims chromaDims{ static_cast<uint32_t>(CW), static_cast<uint32_t>(CH) };
+			const uint64_t pairBytes10 = G::VariantOwner::ChromaReserveFor(G::ChromaPairVariantFor(CW, CH, 1.0, 10));
+			const uint64_t pairBytes05 = G::VariantOwner::ChromaReserveFor(G::ChromaPairVariantFor(CW, CH, 0.5, 10));
+			const uint64_t chromaReserve = G::ChromaReserveBytes(chromaDims);
+			Assert::IsTrue(pairBytes05 > pairBytes10, L"precondition: scale=0.5 pair reserve exceeds scale=1.0 pair reserve");
+			Assert::AreEqual(pairBytes05, chromaReserve, L"GSP-03: ChromaReserveBytes equals worst-case pair reserve");
+
+			const Dims luma720{ 1280u, 720u }, luma4k{ 3840u, 2160u };
+			Assert::IsTrue(G::LumaReserveBytes(luma720) * 8u < G::LumaReserveBytes(luma4k),
+				L"GSP-03: LumaReserveBytes preserves 720p * 8 < 4K invariant while covering scale=0.5");
+
+			ReadableOwnerDevice ownerDev(gpu);
+			SkeletonMemo memo;
+			int hostTag = 0;
+			struct ScopeClean
+			{
+				SkeletonMemo& m;
+				const void* h;
+				~ScopeClean() { m.ReleaseGpuSpots(); Vpv::Capture::SourcePlanes::Forget(h); }
+			} clean{ memo, &hostTag };
+
+			memo.SetHost(&hostTag);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, uint64_t(1) << 28);
+			memo.SetGpuDevice(&ownerDev);
+			Assert::IsTrue(memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered);
+
+			G::VariantOwner owner;
+			Assert::IsTrue(owner.RegisterChroma(memo, CW, CH) == SkeletonMemo::Registration::Registered);
+
+			pl_color_repr ycbcrRepr{};
+			ycbcrRepr.sys = PL_COLOR_SYSTEM_BT_709;
+			ycbcrRepr.levels = PL_COLOR_LEVELS_LIMITED;
+			ycbcrRepr.bits.sample_depth = 16;
+			ycbcrRepr.bits.color_depth = 10;
+			ycbcrRepr.bits.bit_shift = 6;
+
+			// 1. NV12 reference (seq 9101) vs NV21 swapped VU (seq 9102).
+			{
+				Vpv::Capture::SourcePlaneSet nv12;
+				nv12.seq = 9101u;
+				nv12.planes = 2;
+				nv12.tex[0] = yTex.tex;
+				nv12.tex[1] = nv12UvTex.tex;
+				nv12.components[0] = 1;
+				nv12.components[1] = 2;
+				nv12.componentMapping[1][0] = PL_CHANNEL_CB;
+				nv12.componentMapping[1][1] = PL_CHANNEL_CR;
+				nv12.repr = ycbcrRepr;
+				nv12.sourceBits = 10;
+				nv12.origin = "gsp-02 nv12";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, nv12));
+
+				Vpv::Capture::SourcePlaneSet nv21 = nv12;
+				nv21.seq = 9102u;
+				nv21.tex[1] = nv21VuTex.tex;
+				nv21.componentMapping[1][0] = PL_CHANNEL_CR;
+				nv21.componentMapping[1][1] = PL_CHANNEL_CB;
+				nv21.origin = "gsp-02 nv21";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, nv21));
+			}
+
+			const VariantKey pairKey = G::ChromaPairVariantFor(CW, CH, 1.0, 10);
+			const AcquireResult rPairNv12 = memo.Acquire(kP10cGrainSplitChroma, 9101u, AcquireForm::Gpu, pairKey);
+			const AcquireResult rPairNv21 = memo.Acquire(kP10cGrainSplitChroma, 9102u, AcquireForm::Gpu, pairKey);
+			const G::ChromaPairFrame* pNv12 = G::ChromaPairFrameOf(rPairNv12);
+			const G::ChromaPairFrame* pNv21 = G::ChromaPairFrameOf(rPairNv21);
+			Assert::IsTrue(pNv12 != nullptr && pNv21 != nullptr, L"GSP-02: both NV12 and NV21 pair variants served");
+			Assert::AreEqual(1, pNv21->cb.component, L"GSP-02: NV21 pair.cb stamps component 1");
+			Assert::AreEqual(0, pNv21->cr.component, L"GSP-02: NV21 pair.cr stamps component 0");
+
+			const std::vector<float> nv12CbSplit = DownloadRgba32F(gpu, dev.dispatch, pNv12->cb.split);
+			const std::vector<float> nv12CrSplit = DownloadRgba32F(gpu, dev.dispatch, pNv12->cr.split);
+			const std::vector<float> nv21CbSplit = DownloadRgba32F(gpu, dev.dispatch, pNv21->cb.split);
+			const std::vector<float> nv21CrSplit = DownloadRgba32F(gpu, dev.dispatch, pNv21->cr.split);
+			Assert::AreEqual(0.0, MaxAbsDiffChannels(nv12CbSplit, nv21CbSplit, 4), 0.0,
+				L"GSP-02: NV21 pair.cb matches NV12 pair.cb bit-for-bit");
+			Assert::AreEqual(0.0, MaxAbsDiffChannels(nv12CrSplit, nv21CrSplit, 4), 0.0,
+				L"GSP-02: NV21 pair.cr matches NV12 pair.cr bit-for-bit");
+			Assert::IsTrue(MaxAbsDiffChannels(nv12CbSplit, nv12CrSplit, 4) > 1.0,
+				L"negative control: Cb and Cr splits are distinct (>1.0 code), so unswapped VU would mismatch");
+
+			// Scalar plane=1 (Cb) and plane=2 (Cr) on NV21 also resolve through ComponentOfChannel.
+			const VariantKey cbKey = G::ChromaVariantFor(1, CW, CH, 1.0, 10);
+			const VariantKey crKey = G::ChromaVariantFor(2, CW, CH, 1.0, 10);
+			const AcquireResult rScalarCbNv21 = memo.Acquire(kP10cGrainSplitChroma, 9102u, AcquireForm::Gpu, cbKey);
+			const AcquireResult rScalarCrNv21 = memo.Acquire(kP10cGrainSplitChroma, 9102u, AcquireForm::Gpu, crKey);
+			const G::Frame* fCbNv21 = G::FrameOf(rScalarCbNv21);
+			const G::Frame* fCrNv21 = G::FrameOf(rScalarCrNv21);
+			Assert::IsTrue(fCbNv21 != nullptr && fCrNv21 != nullptr, L"GSP-02: NV21 scalar Cb and Cr served");
+			Assert::AreEqual(1, fCbNv21->component, L"GSP-02: NV21 scalar Cb reads component 1");
+			Assert::AreEqual(0, fCrNv21->component, L"GSP-02: NV21 scalar Cr reads component 0");
+			Assert::IsTrue(MaxAbsDiffChannels(nv12CbSplit, DownloadRgba32F(gpu, dev.dispatch, fCbNv21->split), 4) <= 1e-4,
+				L"GSP-02: NV21 scalar Cb matches NV12 Cb");
+			Assert::IsTrue(MaxAbsDiffChannels(nv12CrSplit, DownloadRgba32F(gpu, dev.dispatch, fCrNv21->split), 4) <= 1e-4,
+				L"GSP-02: NV21 scalar Cr matches NV12 Cr");
+
+			// 2. Planar 3-plane YV12 (tex[1]=Cr, tex[2]=Cb) resolves plane=1->tex[2] (Cb) and plane=2->tex[1] (Cr).
+			{
+				Vpv::Capture::SourcePlaneSet yv12;
+				yv12.seq = 9103u;
+				yv12.planes = 3;
+				yv12.tex[0] = yTex.tex;
+				yv12.tex[1] = yv12CrTex.tex;
+				yv12.tex[2] = yv12CbTex.tex;
+				yv12.components[0] = 1;
+				yv12.components[1] = 1;
+				yv12.components[2] = 1;
+				yv12.componentMapping[1][0] = PL_CHANNEL_CR;
+				yv12.componentMapping[1][1] = -1;
+				yv12.componentMapping[2][0] = PL_CHANNEL_CB;
+				yv12.componentMapping[2][1] = -1;
+				yv12.repr = ycbcrRepr;
+				yv12.sourceBits = 10;
+				yv12.origin = "gsp-02 yv12";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, yv12));
+			}
+			const AcquireResult rYv12Cb = memo.Acquire(kP10cGrainSplitChroma, 9103u, AcquireForm::Gpu, cbKey);
+			const AcquireResult rYv12Cr = memo.Acquire(kP10cGrainSplitChroma, 9103u, AcquireForm::Gpu, crKey);
+			Assert::IsTrue(G::FrameOf(rYv12Cb) != nullptr && G::FrameOf(rYv12Cr) != nullptr, L"GSP-02: YV12 Cb and Cr served");
+			Assert::IsTrue(MaxAbsDiffChannels(nv12CbSplit, DownloadRgba32F(gpu, dev.dispatch, G::FrameOf(rYv12Cb)->split), 4) <= 1e-4,
+				L"GSP-02: YV12 plane=1 resolves swapped tex[2] (Cb)");
+			Assert::IsTrue(MaxAbsDiffChannels(nv12CrSplit, DownloadRgba32F(gpu, dev.dispatch, G::FrameOf(rYv12Cr)->split), 4) <= 1e-4,
+				L"GSP-02: YV12 plane=2 resolves swapped tex[1] (Cr)");
+
+			// 3. RGB frame declines visibly with RGB reason.
+			{
+				Vpv::Capture::SourcePlaneSet rgbSet;
+				rgbSet.seq = 9104u;
+				rgbSet.planes = 1;
+				rgbSet.rgb = true;
+				rgbSet.tex[0] = yTex.tex;
+				rgbSet.components[0] = 1;
+				rgbSet.repr.sys = PL_COLOR_SYSTEM_RGB;
+				rgbSet.origin = "gsp-02 rgb decline";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&hostTag, rgbSet));
+			}
+			Assert::IsFalse(memo.Acquire(kP10cGrainSplitChroma, 9104u, AcquireForm::Gpu, cbKey).Ok(),
+				L"GSP-02 negative control: RGB frame has no chroma plane");
+			Assert::IsTrue(owner.LastChromaError().find("RGB") != std::string::npos,
+				Wide("RGB decline reason: " + owner.LastChromaError()).c_str());
+
+			// 4. GSP-03: Tight GPU budget equal to exact ChromaReserveBytes({CW, CH}) serves ChromaPairVariantFor at scale=0.5.
+			{
+				SkeletonMemo tightMemo;
+				int tightHost = 0;
+				struct TightClean
+				{
+					SkeletonMemo& m;
+					const void* h;
+					~TightClean() { m.ReleaseGpuSpots(); Vpv::Capture::SourcePlanes::Forget(h); }
+				} tightClean{ tightMemo, &tightHost };
+
+				tightMemo.SetHost(&tightHost);
+				tightMemo.SetRenderThread(std::this_thread::get_id());
+				tightMemo.SetGpuDispatcherPresent(true);
+				tightMemo.SetGpuBudget(true, chromaReserve);
+				tightMemo.SetGpuDevice(&ownerDev);
+				Assert::IsTrue(tightMemo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+					Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+					== SkeletonMemo::Registration::Registered);
+
+				G::VariantOwner tightOwner;
+				Assert::IsTrue(tightOwner.RegisterChroma(tightMemo, CW, CH) == SkeletonMemo::Registration::Registered,
+					L"GSP-03: RegisterChroma fits inside exact ChromaReserveBytes tight budget");
+
+				Vpv::Capture::SourcePlaneSet set05;
+				set05.seq = 9105u;
+				set05.planes = 2;
+				set05.tex[0] = yTex.tex;
+				set05.tex[1] = nv12UvTex.tex;
+				set05.components[0] = 1;
+				set05.components[1] = 2;
+				set05.repr = ycbcrRepr;
+				set05.sourceBits = 10;
+				set05.origin = "gsp-03 tight budget";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&tightHost, set05));
+
+				const AcquireResult rTight05 = tightMemo.Acquire(kP10cGrainSplitChroma, 9105u, AcquireForm::Gpu,
+					G::ChromaPairVariantFor(CW, CH, 0.5, 10));
+				Assert::IsTrue(rTight05.Ok() && G::ChromaPairFrameOf(rTight05) != nullptr,
+					Wide("GSP-03: scale=0.5 pair succeeds under tight ChromaReserveBytes budget (" + tightOwner.LastChromaError() + ")").c_str());
+			}
+		}
+
+		// GSP-04 + GSP-07 + GSP-09: GPU Options::scaleX matches CPU anisotropic Compute, StepOn rejects mid-step
+		// device or dimension/grid changes cleanly, and Splitter::ArenaRequests honors custom subBlocks.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GrainSplitGpuAnisotropicScaleXStepGuardsAndArenaSubBlocks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GrainSplitGpuAnisotropicScaleXStepGuardsAndArenaSubBlocks)
+		{
+			namespace G = GrainSplit::Gpu;
+
+			WarpGpuDevice dev;
+			Assert::IsTrue(dev.Create(), L"create WARP D3D11 device");
+			pl_gpu gpu = dev.gpu;
+
+			const int W = 96, H = 64, B = 16;
+			const double cu10 = 64.0 / 65535.0;
+			const std::vector<uint16_t> codes = MakeSyntheticCodes(W, H, 10, 2.1, 9201u);
+			TexGuard tex96(gpu, UploadUnormLuma(gpu, codes, W, H, 10));
+			const std::vector<uint16_t> smallCodes = MakeSyntheticCodes(64, 64, 10, 2.1, 9202u);
+			TexGuard tex64(gpu, UploadUnormLuma(gpu, smallCodes, 64, 64, 10));
+
+			// 1. GSP-04: GPU anisotropic scaleX=2.0 matches CPU GrainSplit::Compute(..., scaleX=2.0) and differs from isotropic scale=1.0.
+			const GrainSplit::Params params = GrainSplit::DefaultParams();
+			const GrainSplit::Split cpuAniso = GrainSplit::Compute(CpuPlaneFromCodes(codes, W, H), 1.0, B, params, false, 2.0);
+
+			SplitterGuard spIso(gpu), spAniso(gpu);
+			G::Options optIso;
+			optIso.storage = GrainSplit::Storage::Full;
+			optIso.scaleX = 0.0;
+			Assert::IsTrue(spIso.splitter.Compute(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optIso),
+				Wide(spIso.splitter.LastError()).c_str());
+
+			G::Options optAniso = optIso;
+			optAniso.scaleX = 2.0;
+			Assert::IsTrue(spAniso.splitter.Compute(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optAniso),
+				Wide(spAniso.splitter.LastError()).c_str());
+
+			const std::vector<float> gpuIso = DownloadRgba32F(gpu, dev.dispatch, spIso.splitter.Out().split);
+			const std::vector<float> gpuAniso = DownloadRgba32F(gpu, dev.dispatch, spAniso.splitter.Out().split);
+			double maxGpuCpuErr = 0.0;
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+					maxGpuCpuErr = (std::max)(maxGpuCpuErr, std::fabs(static_cast<double>(gpuAniso[idx * 4u + 0u]) - cpuAniso.s1.at(x, y)));
+					maxGpuCpuErr = (std::max)(maxGpuCpuErr, std::fabs(static_cast<double>(gpuAniso[idx * 4u + 1u]) - cpuAniso.s2.at(x, y)));
+					maxGpuCpuErr = (std::max)(maxGpuCpuErr, std::fabs(static_cast<double>(gpuAniso[idx * 4u + 3u]) - cpuAniso.base.at(x, y)));
+				}
+			Assert::IsTrue(maxGpuCpuErr <= 1e-2,
+				Wide("GSP-04: GPU anisotropic scaleX=2.0 matches CPU reference (max err=" + std::to_string(maxGpuCpuErr) + ")").c_str());
+			Assert::IsTrue(MaxAbsDiffChannels(gpuAniso, gpuIso, 4) > 2.0,
+				L"GSP-04 negative control: GPU scaleX=2.0 differs from isotropic scale=1.0 by >2.0 codes");
+
+			// Negative control: negative scaleX is rejected visibly.
+			G::Options optNeg = optIso;
+			optNeg.scaleX = -1.0;
+			SplitterGuard spBad(gpu);
+			Assert::IsFalse(spBad.splitter.Compute(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optNeg),
+				L"GSP-04 negative control: negative scaleX rejected");
+
+			// 2. GSP-07: Mid-step plane dimension change and mid-step GPU device change fail cleanly.
+			SplitterGuard spStep(gpu);
+			Assert::IsTrue(spStep.splitter.Step(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optIso, 0),
+				Wide(spStep.splitter.LastError()).c_str());
+			Assert::IsFalse(spStep.splitter.Step(gpu, dev.dispatch, tex64.tex, 0, cu10, 1.0, B, params, optIso, 1),
+				L"GSP-07: changing plane dimensions at step 1 must fail");
+			Assert::IsTrue(spStep.splitter.LastError().find("changed mid-step") != std::string::npos,
+				Wide("GSP-07 dim error: " + spStep.splitter.LastError()).c_str());
+
+			Assert::IsTrue(spStep.splitter.Step(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optIso, 0),
+				Wide(spStep.splitter.LastError()).c_str());
+			Assert::IsFalse(spStep.splitter.Step(nullptr, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, params, optIso, 1),
+				L"GSP-07: changing GPU device handle at step 1 must fail");
+			Assert::IsTrue(spStep.splitter.LastError().find("GPU device changed mid-step") != std::string::npos,
+				Wide("GSP-07 gpu error: " + spStep.splitter.LastError()).c_str());
+
+			// 3. GSP-09: ArenaRequests with custom subBlocks=3 matches WorkingBytes and runs cleanly in ScratchArena.
+			GrainSplit::Params pSub3 = params;
+			pSub3.subBlocks = 3;
+			pSub3.quietSubBlocks = 3;
+			const auto reqs3 = G::Splitter::ArenaRequests(gpu, W, H, B, GrainSplit::Storage::Full, pSub3.subBlocks);
+			Assert::AreEqual(size_t(3), reqs3.size(), L"GSP-09: ArenaRequests returns 3 request entries");
+			uint64_t arenaBytes3 = 0;
+			for (const auto& ar : reqs3)
+				arenaBytes3 += VpSkeleton::ShapeBytes(ar.shape) * uint64_t(ar.count);
+			Assert::AreEqual(G::WorkingBytes(W, H, B, pSub3.subBlocks), arenaBytes3,
+				L"GSP-09: ArenaRequests(..., subBlocks=3) byte total equals WorkingBytes(..., sub=3)");
+
+			VpSkeleton::PlTexBackend backend(gpu);
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(reqs3, VpSkeleton::Tier::T2)), L"GSP-09: arena Reserve(subBlocks=3)");
+			G::Options optArena = optIso;
+			optArena.arena = &arena;
+			SplitterGuard spArena(gpu);
+			Assert::IsTrue(spArena.splitter.Compute(gpu, dev.dispatch, tex96.tex, 0, cu10, 1.0, B, pSub3, optArena),
+				Wide(spArena.splitter.LastError()).c_str());
+			arena.Release();
+
+			// 4. GSP-05: Scalar Splitter::Compute on R32F luma with NaN/+Inf/-Inf texels stays 100% finite in split and blocks.
+			std::vector<float> fClean(codes.size()), fPoison(codes.size());
+			for (size_t i = 0; i < codes.size(); ++i)
+			{
+				fClean[i] = static_cast<float>(codes[i]);
+				fPoison[i] = fClean[i];
+			}
+			const size_t pNan = static_cast<size_t>(12) * static_cast<size_t>(W) + 14u;
+			const size_t pInf = static_cast<size_t>(18) * static_cast<size_t>(W) + 22u;
+			const size_t pNInf = static_cast<size_t>(25) * static_cast<size_t>(W) + 9u;
+			fClean[pNan] = 0.0f; fClean[pInf] = 0.0f; fClean[pNInf] = 0.0f;
+			fPoison[pNan] = NAN; fPoison[pInf] = INFINITY; fPoison[pNInf] = -INFINITY;
+			TexGuard texCleanF(gpu, UploadR32F(gpu, fClean, W, H));
+			TexGuard texPoisonF(gpu, UploadR32F(gpu, fPoison, W, H));
+			SplitterGuard spCleanF(gpu), spPoisonF(gpu);
+			Assert::IsTrue(spCleanF.splitter.Compute(gpu, dev.dispatch, texCleanF.tex, 0, 1.0, 1.0, B, params, optIso),
+				Wide(spCleanF.splitter.LastError()).c_str());
+			Assert::IsTrue(spPoisonF.splitter.Compute(gpu, dev.dispatch, texPoisonF.tex, 0, 1.0, 1.0, B, params, optIso),
+				Wide(spPoisonF.splitter.LastError()).c_str());
+			const std::vector<float> splitCleanF = DownloadRgba32F(gpu, dev.dispatch, spCleanF.splitter.Out().split);
+			const std::vector<float> splitPoisonF = DownloadRgba32F(gpu, dev.dispatch, spPoisonF.splitter.Out().split);
+			const std::vector<float> blocksCleanF = DownloadRgba32F(gpu, dev.dispatch, spCleanF.splitter.Out().blocks);
+			const std::vector<float> blocksPoisonF = DownloadRgba32F(gpu, dev.dispatch, spPoisonF.splitter.Out().blocks);
+			for (size_t i = 0; i < splitPoisonF.size(); ++i)
+			{
+				Assert::IsTrue(std::isfinite(splitPoisonF[i]), L"GSP-05: Out().split finite under NaN/Inf R32F input");
+				Assert::AreEqual(splitCleanF[i], splitPoisonF[i], 1e-4f, L"GSP-05: NaN/Inf sanitized identically to 0.0 before low/fine taps");
+			}
+			for (size_t i = 0; i < blocksPoisonF.size(); ++i)
+			{
+				Assert::IsTrue(std::isfinite(blocksPoisonF[i]), L"GSP-05: Out().blocks finite under NaN/Inf R32F input");
+				Assert::AreEqual(blocksCleanF[i], blocksPoisonF[i], 1e-4f, L"GSP-05: Out().blocks matches zero-sanitized control");
+			}
+		}
 	};
 } // namespace WaveP3GpuParityTestsNs

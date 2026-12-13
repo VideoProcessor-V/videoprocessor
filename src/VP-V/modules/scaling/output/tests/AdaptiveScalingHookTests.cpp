@@ -4938,15 +4938,15 @@ if (q.x < size.x && q.y < size.y) {
 			pl_tex_destroy(gpu, &lvl12Tex);
 
 			// (3) POD2-M7 VerifiedField::blockSize (32 px -> 2x2 grid on 64x64) & scaleToSourcePx via Stage::Register:
-			//     f.xy = (2.0, 0.0), cropH = 64, fps = 24 -> speed = 2.0 * scale / (64/24) = 0.75 * scale.
-			//     With speedHi = 0.5 (rigid pan ramp 1.0..2.0): scale=4.0 -> speed=3.0 -> motionFloor=0 (faithful);
-			//     negative control scale=1.0 -> speed=0.75 -> sharp CNN (target=1.0).
+			//     f.xy = (0.02, 0.0), cropH = 64, fps = 24 -> speed = 0.02 * scale / (64/24) = 0.0075 * scale.
+			//     With speedHi = 0.005 (rigid pan ramp 0.010..0.020): scale=4.0 -> speed=0.030 -> motionFloor=0 (faithful);
+			//     negative control scale=1.0 -> speed=0.0075 (and sub-pixel shutter/phase envelope ~0.996) -> sharp CNN (target=1.0).
 			std::vector<float> zeroGrain(4 * 4 * 4, 0.0f);
 			pl_tex cleanGrainTex = makeTex(4, 4, rgba32f, zeroGrain.data());
 			std::vector<float> fieldData(2 * 2 * 4, 0.0f);
 			for (size_t i = 0; i < fieldData.size(); i += 4)
 			{
-				fieldData[i + 0] = 2.0f;
+				fieldData[i + 0] = 0.02f;
 				fieldData[i + 1] = 0.0f;
 				fieldData[i + 2] = 1.0f;   // full trust
 				fieldData[i + 3] = 1.0f;
@@ -4960,8 +4960,8 @@ if (q.x < size.x && q.y < size.y) {
 				st.edgeLo = 1.0e6f; st.edgeHi = 2.0e6f;
 				st.grainLo = 3.0f; st.grainHi = 6.0f; st.grainFloor = 0.0f;
 				st.motionStrength = 1.0f;
-				st.motionSpeedLo = 0.2f;
-				st.motionSpeedHi = 0.5f;
+				st.motionSpeedLo = 0.002f;
+				st.motionSpeedHi = 0.005f;
 				st.motionFloor = 0.0f;
 				st.motionSmoothMs = 0.0f;
 				st.upscaleSafe = "ewa_lanczossharp";   // match renderF32's pl_filter_ewa_lanczossharp faithfulRef

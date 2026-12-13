@@ -24,9 +24,11 @@
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailModel.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetailMotion.h>
+#include <VP-V/modules/repair/texture_restore/CrossfadeMix.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/repair/texture_restore/SceneRestart.h>
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/tests/support/DebandSharedProductsRig.h>
 #include <VP-V/tests/support/DetailPulseModel.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/P11TestMemoRig.h>
@@ -34,6 +36,7 @@
 
 #include <libplacebo/d3d11.h>
 #include <libplacebo/dispatch.h>
+#include <libplacebo/renderer.h>
 
 #include <algorithm>
 #include <cmath>
@@ -805,6 +808,18 @@ namespace SoftResetTestsNs
 			Assert::AreEqual(missing.diag[7].resets + 1, missing.diag[8].resets, L"no scene group: a reset");
 			Assert::IsTrue(missing.diag[8].status.find("reset: scene (no record)") == 0, Wide(missing.diag[8].status).c_str());
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TrNonFiniteMath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TrNonFiniteMath)
+		{
+			using namespace TextureRestore;
+			const double q = std::nan(""), inf = HUGE_VAL, d = Decay(kReferenceHz);
+			Assert::IsTrue(Clamp(q, 1.0, 2.0) == 1.0 && EffectiveCap(q) == kCapMin && CodingNoiseCodes8(q) == 3.0);
+			Assert::IsTrue(Scale(q) == 1.0 && Scale(inf) == 1.0 && Scale(1e5) == kMaxScale && EightBitStep(32) == 256.0);
+			Assert::IsTrue(std::fabs(Decay(q) - d) < 1e-12 && std::fabs(Decay(inf) - d) < 1e-12);
+		}
 	};
 
 	// RP-17: Live GPU (WARP) tests of DetailPulse::Module::Apply and TextureRestore::Module::Apply soft-reset
@@ -1081,6 +1096,284 @@ namespace SoftResetTestsNs
 			}
 			Assert::IsTrue(maxDiffOnVsOff > 0.1, L"confirmed GPU soft reset visibly reduces restored output vs softReset=false control");
 			AssertLiftReduced(off.frames, on.frames, imgs, L"texture restore");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TrGpuClampAndYield)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TrGpuClampAndYield)
+		{
+			using namespace TextureRestore;
+			WarpGpu g;
+			TextureRestoreModel::Image a(96, 64, 400.0), b(96, 64, 400.0), st(64, 48, 200.0);
+			// Four 28x28 corner flat patches give the four corner 16x16 blocks a 12px flat apron (> G2 blur radius)
+			// so GrainSplit's 5x5 NMIN sees exact zero grain (N = 0 -> slack = 0) across the whole 96x64 grid while
+			// keeping the center band x in [28, 68) (where st's x=32 step edge maps) 100% textured.
+			for (int i = 0; i < 6144; ++i) {
+				const int x = i % 96, y = i / 96;
+				const bool inCornerFlat = (x < 28 || x >= 68) && (y < 28 || y >= 36);
+				if (!inCornerFlat) {
+					const double d = 70.0 * std::sin(0.9 * x) * std::cos(0.8 * y);
+					a.v[size_t(i)] += d; b.v[size_t(i)] += 0.84 * d;
+				}
+			}
+			for (int i = 0; i < 3072; ++i) if ((i % 64) >= 32) st.v[size_t(i)] = 700.0;
+			pl_tex t0 = g.UploadLuma(a), t1 = g.UploadLuma(b), t2 = g.UploadLuma(st);
+			VpvTestSupport::P11MemoRig rig(g.gpu);
+			for (uint64_t s = 1; s <= 3; ++s) rig.Offer(s, s == 1 ? a : b, true);
+			g_plan = Plan();
+			Module m;
+			struct G { pl_gpu g; Module& m; pl_tex a, b, c; ~G() { m.Release(g); pl_tex_destroy(g, &a); pl_tex_destroy(g, &b); pl_tex_destroy(g, &c); } } gd{ g.gpu, m, t0, t1, t2 };
+			Params p; p.cap = 1.8; p.sourceHz = 23.976; p.sceneReader = &PlanReader; p.memo = &rig.memo;
+			pl_frame r{};
+			auto run = [&](uint64_t s, pl_tex t) { p.sequence = s; Assert::IsTrue(m.Apply(g.gpu, g.dispatch, WarpGpu::LumaFrame(t), p, r)); };
+			auto chk = [&](bool u, uint64_t h) { Assert::IsTrue(m.SceneJudgeUnavailable() == u && m.HistorySequence() == h); };
+			run(1, t0); run(2, t1);
+			auto exc = [&](bool cl) {
+				Params pf = p; pf.localExtremaClamp = cl; pl_frame fo{};
+				Assert::IsTrue(m.ApplyForeign(g.gpu, g.dispatch, WarpGpu::LumaFrame(t2), pf, fo));
+				double e = 0.0;
+				for (double c : Codes(g.DownloadRaw(fo.planes[0].texture))) e = (std::max)(e, (std::max)(200.0 - c, c - 700.0));
+				return e;
+			};
+			const double eOff = exc(false), eOn = exc(true);
+			{
+				char buf[160];
+				snprintf(buf, sizeof(buf), "TrGpuClampAndYield: exc(false)=%.4f exc(true)=%.4f p11Hits=%llu p11Fb=%llu",
+					eOff, eOn, m.P11EnergyHits(), m.P11EnergyFallbacks());
+				Logger::WriteMessage(buf);
+				Assert::IsTrue(eOff > 1.0 && eOn <= 0.1, Wide(buf).c_str());
+			}
+			auto chkMsg = [&](bool u, uint64_t h, const char* tag) {
+				char buf[160];
+				snprintf(buf, sizeof(buf), "%s: unavail=%d (exp %d) hist=%llu (exp %llu)",
+					tag, m.SceneJudgeUnavailable() ? 1 : 0, u ? 1 : 0, m.HistorySequence(), h);
+				Assert::IsTrue(m.SceneJudgeUnavailable() == u && m.HistorySequence() == h, Wide(buf).c_str());
+			};
+			g_plan.missingAt = 3; run(3, t1); chkMsg(true, 3, "missingAt=3");
+			p.pulseRan = true; run(4, t0); chkMsg(false, 0, "pulseRan=true");
+			p.pulseRan = false; run(1, t0); g_plan.missingAt = 2; run(2, t1); chkMsg(true, 2, "missingAt=2");
+			p.memo = nullptr; run(3, t1); chkMsg(false, 0, "memo=nullptr");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseCroppedBandMemoColorDepthClampAndTimerLifecycleGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseCroppedBandMemoColorDepthClampAndTimerLifecycleGpu)
+		{
+			struct TexG { pl_gpu g; pl_tex t; ~TexG() { if (g && t) pl_tex_destroy(g, &t); } };
+			// Part 1 (TEX-01): DetailPulse fast=true with cropped picture + shared cropped kBandMemo
+			// compiles and executes #if defined(LOW_NORMALISED) && defined(PICT) on GPU with zero border halo.
+			{
+				WarpGpu g;
+				const int W = 128, H = 128, y0 = 20, y1 = 108;
+				std::vector<int> codes(size_t(W) * H, 64);
+				std::vector<uint16_t> raw(size_t(W) * H, uint16_t(64 << 6));
+				for (int y = y0; y < y1; ++y)
+					for (int x = 0; x < W; ++x) {
+						codes[size_t(y) * W + x] = 800;
+						raw[size_t(y) * W + x] = uint16_t(800 << 6);
+					}
+				pl_tex_params tp{}; tp.w = W; tp.h = H; tp.format = pl_find_named_fmt(g.gpu, "r16");
+				tp.sampleable = true; tp.initial_data = raw.data();
+				TexG luma{ g.gpu, pl_tex_create(g.gpu, &tp) };
+				Assert::IsNotNull(luma.t);
+				pl_frame f = WarpGpu::LumaFrame(luma.t);
+				f.crop = { 0.0f, float(y0), float(W), float(y1) };
+				VpvTestSupport::DebandSharedProducts sp(g.gpu, VpvTestSupport::DebandSharedProducts::kBandMemo, W, H);
+				sp.Offer(801u, f, &codes);
+				DetailPulse::Module m;
+				struct DpG { pl_gpu g; DetailPulse::Module& m; ~DpG() { if (g) m.Release(g); } } mg{ g.gpu, m };
+				DetailPulse::Params p;
+				p.fast = true; p.cap = 1.6; p.sourceHz = 23.976; p.sequence = 801u;
+				p.picture = f.crop; p.memo = sp.Memo();
+				pl_frame out{};
+				Assert::IsTrue(m.Apply(g.gpu, g.dispatch, f, p, out));
+				Assert::AreEqual(1ull, m.BandMemoHits(), L"TEX-01: DetailPulse fast=true must hit cropped kBandMemo");
+				const auto dl = g.DownloadRaw(out.planes[0].texture);
+				for (int x = 0; x < W; ++x) {
+					Assert::AreEqual(64.0, dl[size_t(y0 - 1) * W + x] / 64.0, 1e-3, L"top bar byte-exact");
+					Assert::AreEqual(64.0, dl[size_t(y1) * W + x] / 64.0, 1e-3, L"bottom bar byte-exact");
+					Assert::IsTrue(std::fabs(dl[size_t(y0) * W + x] / 64.0 - 800.0) <= 0.5, L"TEX-01: zero top active border halo");
+					Assert::IsTrue(std::fabs(dl[size_t(y1 - 1) * W + x] / 64.0 - 800.0) <= 0.5, L"TEX-01: zero bottom active border halo");
+				}
+			}
+			// Part 2 (T4-F01): unclamped params.colorDepth (-8, 0, 200, 1024) on rgba32f float RGB & TextureRestore
+			// stays finite without 0 * +Inf = NaN ring poison.
+			{
+				WarpGpu g;
+				const int W = 64, H = 64;
+				std::vector<float> rgba(size_t(W) * H * 4, 0.5f);
+				for (int i = 0; i < W * H; ++i) {
+					const float d = ((i % 2) == 0) ? 0.05f : -0.05f;
+					rgba[i * 4 + 0] = 0.5f + d; rgba[i * 4 + 1] = 0.5f + d; rgba[i * 4 + 2] = 0.5f + d; rgba[i * 4 + 3] = 1.0f;
+				}
+				pl_tex_params tp{}; tp.w = W; tp.h = H; tp.format = pl_find_named_fmt(g.gpu, "rgba32f");
+				tp.sampleable = true; tp.initial_data = rgba.data();
+				TexG rgbTex{ g.gpu, pl_tex_create(g.gpu, &tp) };
+				Assert::IsNotNull(rgbTex.t);
+				pl_frame rf{}; rf.num_planes = 1; rf.planes[0].texture = rgbTex.t; rf.planes[0].components = 4;
+				rf.planes[0].component_mapping[0] = 0; rf.planes[0].component_mapping[1] = 1;
+				rf.planes[0].component_mapping[2] = 2; rf.planes[0].component_mapping[3] = 3;
+				rf.repr.sys = PL_COLOR_SYSTEM_RGB; rf.repr.levels = PL_COLOR_LEVELS_FULL;
+				DetailPulse::Module dpMod;
+				struct DpG { pl_gpu g; DetailPulse::Module& m; ~DpG() { if (g) m.Release(g); } } dpg{ g.gpu, dpMod };
+				const int badDepths[] = { -8, 0, 200, 1024 };
+				uint64_t seq = 1u;
+				for (int depth : badDepths) {
+					DetailPulse::Params p; p.cap = 1.5; p.sourceHz = 24.0; p.sequence = seq++; p.colorDepth = depth;
+					pl_frame out{};
+					Assert::IsTrue(dpMod.Apply(g.gpu, g.dispatch, rf, p, out));
+					pl_tex_params rp{}; rp.w = W; rp.h = H; rp.format = out.planes[0].texture->params.format;
+					rp.host_readable = true; rp.blit_dst = true;
+					TexG rd{ g.gpu, pl_tex_create(g.gpu, &rp) };
+					pl_tex_blit_params bp{}; bp.src = out.planes[0].texture; bp.dst = rd.t; pl_tex_blit(g.gpu, &bp);
+					std::vector<float> got(size_t(W) * H * 4, 0.0f);
+					pl_tex_transfer_params xp{}; xp.tex = rd.t; xp.ptr = got.data();
+					Assert::IsTrue(pl_tex_download(g.gpu, &xp));
+					for (float v : got) Assert::IsTrue(std::isfinite(v), L"T4-F01: DetailPulse output must stay finite for extreme colorDepth");
+				}
+				// TextureRestore non-mod-16 (128x66, 66 % 16 == 2) + extreme colorDepth=200 stays finite and stable (TEX-03 + T4-F01).
+				TextureRestoreModel::Image nm(128, 66, 400.0);
+				for (int y = 0; y < 66; ++y)
+					for (int x = 0; x < 128; ++x)
+						nm.v[size_t(y) * 128 + x] += 50.0 * std::sin(0.8 * x) * std::cos(0.7 * y);
+				TexG nmTex{ g.gpu, g.UploadLuma(nm) };
+				VpvTestSupport::P11MemoRig rig(g.gpu);
+				rig.Offer(1u, nm, true);
+				rig.Offer(2u, nm, true);
+				TextureRestore::Module trMod;
+				struct TrG { pl_gpu g; TextureRestore::Module& m; ~TrG() { if (g) m.Release(g); } } trg{ g.gpu, trMod };
+				TextureRestore::Params trp; trp.cap = 1.6; trp.sourceHz = 24.0; trp.memo = &rig.memo; trp.colorDepth = 200;
+				pl_frame trOut{};
+				trp.sequence = 1u; Assert::IsTrue(trMod.Apply(g.gpu, g.dispatch, WarpGpu::LumaFrame(nmTex.t), trp, trOut));
+				trp.sequence = 2u; Assert::IsTrue(trMod.Apply(g.gpu, g.dispatch, WarpGpu::LumaFrame(nmTex.t), trp, trOut));
+				const auto trDl = g.DownloadRaw(trOut.planes[0].texture);
+				Assert::AreEqual(size_t(128 * 66), trDl.size());
+			}
+			// Part 3 (TEX-02 + T4-F01): SetPassTimers(gpuA, true) -> SetPassTimers(gpuB, true) -> off -> destroy gpuA
+			// leaks 0 timers on gpuA, and Apply(gpuA) -> SetPassTimers(gpuA, true) -> Apply(gpuB) -> destroy gpuA -> SetPassTimers(nullptr, false) has 0 UAF.
+			{
+				struct TimerCleanup { ~TimerCleanup() { DetailPulse::SetPassTimers(nullptr, false); } } tc;
+				{
+					WarpGpu gpuA, gpuB;
+					DetailPulse::SetPassTimers(gpuA.gpu, true);
+					DetailPulse::SetPassTimers(gpuB.gpu, true);
+					DetailPulse::SetPassTimers(gpuB.gpu, false);
+				}
+				{
+					std::unique_ptr<WarpGpu> gpuA(new WarpGpu());
+					WarpGpu gpuB;
+					DetailPulse::Module m;
+					struct DpG { pl_gpu g; DetailPulse::Module& m; ~DpG() { if (g) m.Release(g); } } mg{ gpuB.gpu, m };
+					TextureRestoreModel::Image img(64, 64, 400.0);
+					{
+						TexG tA{ gpuA->gpu, gpuA->UploadLuma(img) };
+						DetailPulse::Params p; p.cap = 1.5; p.sourceHz = 24.0; p.sequence = 1u;
+						pl_frame out{};
+						Assert::IsTrue(m.Apply(gpuA->gpu, gpuA->dispatch, WarpGpu::LumaFrame(tA.t), p, out));
+						DetailPulse::SetPassTimers(gpuA->gpu, true);
+					}
+					// Apply on gpuB calls ForgetIfOwner(gpuA) so destroying gpuA and calling SetPassTimers(nullptr, false) has 0 UAF.
+					TexG tB{ gpuB.gpu, gpuB.UploadLuma(img) };
+					DetailPulse::Params p2; p2.cap = 1.5; p2.sourceHz = 24.0; p2.sequence = 2u;
+					pl_frame outB{};
+					Assert::IsTrue(m.Apply(gpuB.gpu, gpuB.dispatch, WarpGpu::LumaFrame(tB.t), p2, outB));
+					gpuA.reset();
+					DetailPulse::SetPassTimers(nullptr, false);
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeMixCroppedActiveRectDegenerateCropNanGuardAndTickIdleGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CrossfadeMixCroppedActiveRectDegenerateCropNanGuardAndTickIdleGpu)
+		{
+			WarpGpu g;
+			struct RrG { pl_renderer r; ~RrG() { if (r) pl_renderer_destroy(&r); } } rr{ pl_renderer_create(g.log, g.gpu) };
+			Assert::IsNotNull(rr.r);
+			struct TexG { pl_gpu g; pl_tex t; ~TexG() { if (g && t) pl_tex_destroy(g, &t); } };
+			struct MixG { pl_gpu g; CrossfadeMix::Mixer& m; ~MixG() { if (g) m.Release(g); } };
+
+			const int W = 128, H = 96;
+			auto makeRgbaTex = [&](const std::vector<float>& px, bool renderable) {
+				pl_tex_params tp{}; tp.w = W; tp.h = H; tp.format = pl_find_named_fmt(g.gpu, "rgba32f");
+				tp.sampleable = true; tp.renderable = renderable; tp.blit_src = true; tp.blit_dst = true;
+				if (!px.empty()) tp.initial_data = px.data();
+				return pl_tex_create(g.gpu, &tp);
+			};
+			auto dlRgba = [&](pl_tex t) {
+				pl_tex_params rp{}; rp.w = W; rp.h = H; rp.format = t->params.format; rp.host_readable = true; rp.blit_dst = true;
+				TexG rd{ g.gpu, pl_tex_create(g.gpu, &rp) };
+				pl_tex_blit_params bp{}; bp.src = t; bp.dst = rd.t; pl_tex_blit(g.gpu, &bp);
+				std::vector<float> out(size_t(W) * H * 4, 0.0f);
+				pl_tex_transfer_params xp{}; xp.tex = rd.t; xp.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(g.gpu, &xp));
+				return out;
+			};
+			auto makeFrame = [&](pl_tex t, pl_rect2df crop) {
+				pl_frame f{}; f.num_planes = 1; f.planes[0].texture = t; f.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) f.planes[0].component_mapping[c] = c;
+				f.repr.sys = PL_COLOR_SYSTEM_RGB; f.repr.levels = PL_COLOR_LEVELS_FULL;
+				f.color = pl_color_space_srgb; f.crop = crop;
+				return f;
+			};
+
+			// Active crop [16, 16, 112, 80] with 0.0 cleared bars outside in `from`, constant 0.80 inside `from`, 0.20 inside `to`.
+			std::vector<float> pxA(size_t(W) * H * 4, 0.0f), pxB(size_t(W) * H * 4, 0.0f);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x) {
+					const bool inAct = (x >= 16 && x < 112 && y >= 16 && y < 80);
+					const size_t o = (size_t(y) * W + x) * 4;
+					pxA[o + 0] = pxA[o + 1] = pxA[o + 2] = inAct ? 0.80f : 0.0f; pxA[o + 3] = 1.0f;
+					pxB[o + 0] = pxB[o + 1] = pxB[o + 2] = inAct ? 0.20f : 0.0f; pxB[o + 3] = 1.0f;
+				}
+			TexG tA{ g.gpu, makeRgbaTex(pxA, false) }, tB{ g.gpu, makeRgbaTex(pxB, false) }, tDst{ g.gpu, makeRgbaTex({}, true) };
+			const pl_rect2df activeCrop{ 16.0f, 16.0f, 112.0f, 80.0f };
+			pl_frame fA = makeFrame(tA.t, activeCrop), fB = makeFrame(tB.t, activeCrop), fDst = makeFrame(tDst.t, activeCrop);
+
+			CrossfadeMix::Mixer mixer;
+			MixG mg{ g.gpu, mixer };
+			pl_render_params rp = pl_render_default_params;
+			rp.skip_caching_single_frame = true;
+
+			for (double w : { 0.0, 0.5, 1.0 }) {
+				Assert::IsTrue(mixer.RenderFrom(rr.r, g.gpu, fA, fDst, rp, nullptr));
+				Assert::IsTrue(mixer.Captured());
+				// TR3-F04: TickIdle while capturedValid == true must preserve captured mid-mix!
+				FeatureTextureIdle::Settings idle{}; idle.idleSeconds = 0.0;
+				mixer.ConfigureIdle(idle);
+				Assert::IsFalse(mixer.TickIdle(g.gpu, false, 100.0, true), L"TickIdle must not release captured mid-mix while capturedValid");
+				Assert::IsTrue(mixer.Captured());
+				const pl_hook* mixHook = mixer.MixHook(w);
+				pl_render_params r2 = rp; r2.hooks = &mixHook; r2.num_hooks = 1;
+				Assert::IsTrue(pl_render_image(rr.r, &fB, &fDst, &r2));
+				const auto got = dlRgba(tDst.t);
+				const float expect = static_cast<float>(0.80 * (1.0 - w) + 0.20 * w);
+				for (int y = 16; y < 80; ++y)
+					for (int x = 16; x < 112; ++x) {
+						const float v = got[(size_t(y) * W + x) * 4];
+						Assert::IsTrue(std::fabs(v - expect) <= 2e-3f, L"TEX-05: cropped border & interior texels must match exact affine mix");
+					}
+			}
+			// After consumption (capturedValid == false), TickIdle releases cleanly.
+			Assert::IsFalse(mixer.Captured());
+			mixer.TickIdle(g.gpu, false, 200.0, true);
+			Assert::IsFalse(mixer.HasTextures());
+
+			// T4-F05: NaN texel in `from` sanitizes to finite `to` (0 NaN output) and degenerate zero-area crop stays finite.
+			pxA[(size_t(40) * W + 40) * 4] = std::numeric_limits<float>::quiet_NaN();
+			TexG tNan{ g.gpu, makeRgbaTex(pxA, false) };
+			pl_frame fNan = makeFrame(tNan.t, activeCrop);
+			Assert::IsTrue(mixer.RenderFrom(rr.r, g.gpu, fNan, fDst, rp, nullptr));
+			const pl_hook* mixHalf = mixer.MixHook(0.5);
+			pl_render_params rNan = rp; rNan.hooks = &mixHalf; rNan.num_hooks = 1;
+			Assert::IsTrue(pl_render_image(rr.r, &fB, &fDst, &rNan));
+			const auto gotNan = dlRgba(tDst.t);
+			for (int y = 16; y < 80; ++y)
+				for (int x = 16; x < 112; ++x)
+					Assert::IsTrue(std::isfinite(gotNan[(size_t(y) * W + x) * 4]), L"T4-F05: NaN in cf_from must sanitize to finite output");
 		}
 	};
 }

@@ -1091,5 +1091,320 @@ namespace VideoProcessorTest
 					L"other host entry must remain intact");
 			}
 		}
+
+		// Deep-Dive 03b REG-02: P11CropFill derives re_transfer from facts->color.transfer (1 = PQ, 2 = HLG, 0 = SDR)
+		// without changing held->product.note's grammar, so HDR PQ / HLG cropped P11 and P12 preserve exact luminance
+		// and PQ surround levels instead of crushing >= 100-nit HDR highlights under SDR gamma.
+		BEGIN_TEST_METHOD_ATTRIBUTE(HdrPqCropP11AndP12PreservePqSurroundLevel)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HdrPqCropP11AndP12PreservePqSurroundLevel)
+		{
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w);
+
+			const G::ActiveRect r = LetterboxRect();
+			std::vector<int> codes(static_cast<size_t>(kW) * kH, 64);
+			for (int y = r.y0; y < r.y1; ++y)
+				for (int x = r.x0; x < r.x1; ++x)
+					codes[static_cast<size_t>(y) * kW + x] = 765;   // studio PQ code 765 -> (765 - 64) / 876 = 0.800228 PQ (~1558 nits)
+			const FrameTex& f = w.FrameOf(kSeqA, codes, kW, kH, r);
+
+			auto offerWithTransfer = [&](RegionSide& rs, enum pl_color_transfer trc) {
+				rs.Init(w);
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = f.seq;
+				set.planes = 1;
+				set.tex[0] = f.luma;
+				set.components[0] = 1;
+				set.repr = LumaFrame(f.luma).repr;
+				set.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+				set.color.primaries = PL_COLOR_PRIM_BT_2020;
+				set.color.transfer = trc;
+				set.crop = { float(r.x0), float(r.y0), float(r.x1), float(r.y1) };
+				set.sourceBits = 10;
+				set.origin = "reg-02 hdr transfer test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rs.side->hostTag, set));
+				rs.side->halves.emplace_back(f.seq, f.half);
+			};
+
+			RegionSide pqSide, hlgSide, sdrSide;
+			offerWithTransfer(pqSide, PL_COLOR_TRC_PQ);
+			offerWithTransfer(hlgSide, PL_COLOR_TRC_HLG);
+			offerWithTransfer(sdrSide, PL_COLOR_TRC_BT_1886);
+
+			const VpSkeleton::AcquireResult r11Pq = pqSide.side->Get(VpSkeleton::kP11RegionBlockStats, kSeqA, R::P11VariantFor(kW, kH, r));
+			const R::P11CropProduct* p11Pq = R::P11CropOf(r11Pq);
+			Assert::IsNotNull(p11Pq);
+			// Note-string invariant: exact C4 grammar preserved on HDR PQ.
+			Assert::IsTrue(NoteHasForm(CropPrefix(r, p11Pq->block) + p11Pq->note, CropPrefix(r, p11Pq->block), kBandsLead),
+				ExtendedRangeGpuProbe::ToWide("HDR PQ preserves C4 note grammar: " + p11Pq->note).c_str());
+
+			const std::vector<float> s3Pq = FloatsOf(RawBytes(w.gpu, p11Pq->terms[3]));
+			const float expectedPq = (765.0f - 64.0f) / 876.0f;
+			Assert::IsTrue(s3Pq[2] > 1500.0f && s3Pq[2] < 1620.0f, L"REG-02: PQ code 765 decodes to ~1558 nits in re_s3.z");
+			Assert::AreEqual(expectedPq, s3Pq[3], 1.5e-3f, L"REG-02: PQ code 765 preserves exact ST.2084 PQ ~0.8002 in re_s3.w");
+
+			const P12Bytes p12Pq = ReadP12(w, *pqSide.side, kSeqA, r);
+			const std::vector<float> l12Pq = FloatsOf(p12Pq.bytes);
+			Assert::AreEqual(expectedPq, l12Pq[0], 1.5e-3f, L"REG-02: P12 J_surround preserves 0.8002 PQ surround level");
+			Assert::AreEqual(expectedPq, l12Pq[1], 1.5e-3f, L"REG-02: P12 J_local preserves 0.8002 PQ local level");
+
+			// HLG transfer == 2 check:
+			const VpSkeleton::AcquireResult r11Hlg = hlgSide.side->Get(VpSkeleton::kP11RegionBlockStats, kSeqA, R::P11VariantFor(kW, kH, r));
+			const R::P11CropProduct* p11Hlg = R::P11CropOf(r11Hlg);
+			Assert::IsNotNull(p11Hlg);
+			const std::vector<float> s3Hlg = FloatsOf(RawBytes(w.gpu, p11Hlg->terms[3]));
+			Assert::IsTrue(s3Hlg[2] > 250.0f && s3Hlg[2] < 310.0f, L"REG-02: HLG code 765 decodes to ~277 nits in re_s3.z");
+			Assert::AreEqual(0.6134f, s3Hlg[3], 3.0e-3f, L"REG-02: HLG code 765 maps to ~0.6134 PQ in re_s3.w");
+
+			// Same-input negative control: SDR transfer == 0 (pre-fix hardcoded behaviour) crushes code 765 to ~58.6 nits / ~0.455 PQ.
+			const VpSkeleton::AcquireResult r11Sdr = sdrSide.side->Get(VpSkeleton::kP11RegionBlockStats, kSeqA, R::P11VariantFor(kW, kH, r));
+			const R::P11CropProduct* p11Sdr = R::P11CropOf(r11Sdr);
+			Assert::IsNotNull(p11Sdr);
+			const std::vector<float> s3Sdr = FloatsOf(RawBytes(w.gpu, p11Sdr->terms[3]));
+			const P12Bytes p12Sdr = ReadP12(w, *sdrSide.side, kSeqA, r);
+			const std::vector<float> l12Sdr = FloatsOf(p12Sdr.bytes);
+			Assert::IsTrue(s3Sdr[2] < 65.0f && l12Pq[0] - l12Sdr[0] > 0.30f,
+				L"negative control: hardcoded SDR transfer=0 crushes HDR PQ surround by >0.30 PQ units");
+		}
+
+		// Deep-Dive 03b REG-03: Concurrent P12 variants within the SAME frame seq (full + crop on stage 0, and
+		// stage 0 + RebasedStage) maintain independent one-pole histories without thrashing or raising false
+		// p12_crop_smoothing_reset lines, while a genuine frame-to-frame rect change still resets visibly.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConcurrentSameFrameP12VariantsSmoothIndependentlyWhileSequentialRectChangeResets)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConcurrentSameFrameP12VariantsSmoothIndependentlyWhileSequentialRectChangeResets)
+		{
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+			LightRig light(w, true);
+
+			struct CleanupGuard
+			{
+				std::vector<const void*> hosts;
+				~CleanupGuard()
+				{
+					for (size_t i = 0; i < hosts.size(); ++i)
+						VpRebase::OwnerFills::ClearRebasedPlanes(hosts[i]);
+					std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+					for (size_t i = 0; i < hosts.size(); ++i)
+						R::P12CropDetail::States().erase(hosts[i]);
+				}
+			} guard;
+
+			RegionSide multi, freshFull, freshCrop, freshRebased, seqChange;
+			for (RegionSide* s : { &multi, &freshFull, &freshCrop, &freshRebased, &seqChange })
+			{
+				s->Init(w, false);
+				s->side->Register(VpSkeleton::kRebasedPlanes, VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP38OwnerFill());
+				guard.hosts.push_back(&s->side->hostTag);
+			}
+
+			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
+			const FrameTex& b = w.Frame(kSeqB, Bars::Flat, kLift);
+			const int rw = kW / 2, rh = kH / 2;
+			const G::ActiveRect rFull{ 0, 0, kW, kH };
+			const G::ActiveRect rCrop = LetterboxRect();
+			const G::ActiveRect rReb{ 0, kBar / 2, rw, rh - kBar / 2 };
+			const uint8_t rebStage = VpRebase::OwnerFills::RebasedStage();
+
+			for (RegionSide* s : { &multi, &freshFull, &freshCrop, &freshRebased, &seqChange })
+			{
+				s->side->Offer(a);
+				s->side->Offer(b);
+			}
+
+			auto publishRebased = [](Side& s, uint64_t seq, pl_tex halfTex) {
+				pl_frame rf = LumaFrame(halfTex);
+				VpRebase::OwnerFills::NoteRebaseApply(&s.hostTag, 0);
+				VpRebase::OwnerFills::PublishRebasedPlanes(&s.hostTag, seq, rf, 0, seq);
+			};
+
+			// Frame A on `multi`: acquire 3 concurrent P12 variants in the SAME frame (stage-0 full, stage-0 crop, RebasedStage crop).
+			publishRebased(*multi.side, kSeqA, a.half);
+			const VpSkeleton::AcquireResult aFull = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqA, R::P12VariantFor(kW, kH));
+			const VpSkeleton::AcquireResult aCrop = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqA, R::P12VariantFor(kW, kH, rCrop));
+			const VpSkeleton::AcquireResult aReb = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqA, R::P12VariantFor(rw, rh, rReb, rebStage));
+			Assert::IsTrue(R::P12CropOf(aFull) != nullptr && !R::P12CropOf(aFull)->smoothed, L"frame A full starts unsmoothed");
+			Assert::IsTrue(R::P12CropOf(aCrop) != nullptr && !R::P12CropOf(aCrop)->smoothed, L"frame A crop starts unsmoothed");
+			Assert::IsTrue(R::P12CropOf(aReb) != nullptr && !R::P12CropOf(aReb)->smoothed, L"frame A rebased starts unsmoothed");
+			Assert::IsFalse(ShowsP12Reset(*multi.side), L"REG-03: concurrent same-frame variants on frame A trigger zero false reset");
+
+			// Frame B on `multi`: all 3 concurrent variants must continue their own independent one-pole (smoothed == true, 0 resets).
+			publishRebased(*multi.side, kSeqB, b.half);
+			const VpSkeleton::AcquireResult bFull = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(kW, kH));
+			const VpSkeleton::AcquireResult bCrop = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(kW, kH, rCrop));
+			const VpSkeleton::AcquireResult bReb = multi.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(rw, rh, rReb, rebStage));
+			Assert::IsTrue(R::P12CropOf(bFull) != nullptr && R::P12CropOf(bFull)->smoothed && R::P12CropMatches(*R::P12CropOf(bFull), rFull),
+				L"REG-03: stage-0 full variant smoothed on frame B");
+			Assert::IsTrue(R::P12CropOf(bCrop) != nullptr && R::P12CropOf(bCrop)->smoothed && R::P12CropMatches(*R::P12CropOf(bCrop), rCrop),
+				L"REG-03: stage-0 crop variant smoothed on frame B");
+			Assert::IsTrue(R::P12CropOf(bReb) != nullptr && R::P12CropOf(bReb)->smoothed && R::P12CropMatches(*R::P12CropOf(bReb), rReb),
+				L"REG-03: RebasedStage crop variant smoothed on frame B");
+			Assert::IsFalse(ShowsP12Reset(*multi.side), L"REG-03: zero reset line when all concurrent variants continue on frame B");
+
+			// Observable smoothing check against fresh unsmoothed frame-B owners for each of the 3 variants:
+			publishRebased(*freshRebased.side, kSeqB, b.half);
+			const VpSkeleton::AcquireResult fFull = freshFull.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(kW, kH));
+			const VpSkeleton::AcquireResult fCrop = freshCrop.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(kW, kH, rCrop));
+			const VpSkeleton::AcquireResult fReb = freshRebased.side->Get(VpSkeleton::kP12LightLevel, kSeqB, R::P12VariantFor(rw, rh, rReb, rebStage));
+			Assert::IsFalse(RawBytes(w.gpu, R::P12CropOf(bFull)->light) == RawBytes(w.gpu, R::P12CropOf(fFull)->light),
+				L"REG-03: smoothed full variant carries frame-A history");
+			Assert::IsFalse(RawBytes(w.gpu, R::P12CropOf(bCrop)->light) == RawBytes(w.gpu, R::P12CropOf(fCrop)->light),
+				L"REG-03: smoothed crop variant carries frame-A history");
+			Assert::IsFalse(RawBytes(w.gpu, R::P12CropOf(bReb)->light) == RawBytes(w.gpu, R::P12CropOf(fReb)->light),
+				L"REG-03: smoothed RebasedStage variant carries frame-A history");
+
+			// Sequential negative control: changing rect across frames (rCrop on frame A -> OddRect on frame B) still resets visibly.
+			ReadP12(w, *seqChange.side, kSeqA, rCrop);
+			const P12Bytes moved = ReadP12(w, *seqChange.side, kSeqB, OddRect());
+			Assert::IsFalse(moved.smoothed, L"negative control: sequential frame-to-frame rect change resets smoothing");
+			Assert::IsTrue(ShowsP12Reset(*seqChange.side), L"negative control: sequential rect change reports p12_crop_smoothing_reset");
+		}
+
+		// Deep-Dive 03b REG-04: P11CropFill serves PL_FMT_FLOAT rebased luma planes (including NaN/Inf texel sanitization),
+		// R8_UNORM 8-bit luma planes, full-depth 16-bit UNORM luma planes, and full-range YCbCr luma planes onto the Q6
+		// 10-bit studio code tap axis while still declining non-sampleable or out-of-range bit-layout planes visibly.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P11CropServesFloatRebasedAndR8AndFullRangeYCbCrPlanes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P11CropServesFloatRebasedAndR8AndFullRangeYCbCrPlanes)
+		{
+			World w;
+			Assert::IsTrue(w.Create(), L"WARP device");
+
+			struct ScopedTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				ScopedTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+				~ScopedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			};
+
+			const G::ActiveRect r = LetterboxRect();
+
+			// (a) PL_FMT_FLOAT (R32F) limited-range 10-bit luma at code 500/1023, plus a NaN pixel outside/inside check:
+			pl_fmt r32f = pl_find_fmt(w.gpu, PL_FMT_FLOAT, 1, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r32f, L"r32f sampleable format");
+			std::vector<float> f32Data(static_cast<size_t>(kW) * kH, 500.0f / 1023.0f);
+			uint32_t nanBits = 0x7fc00000u;
+			float qnan = 0.0f;
+			std::memcpy(&qnan, &nanBits, sizeof(float));
+			f32Data[0] = qnan;   // bar NaN
+			pl_tex_params fp{};
+			fp.w = kW;
+			fp.h = kH;
+			fp.format = r32f;
+			fp.sampleable = true;
+			fp.initial_data = f32Data.data();
+			ScopedTex f32Tex(w.gpu, pl_tex_create(w.gpu, &fp));
+			Assert::IsNotNull(f32Tex.tex);
+
+			// (b) R8_UNORM 8-bit luma at code 128/255 (limited range -> 128 * 4 = 512 Q6; full range -> 64 + 876 * 128/255 = 503.72 Q6):
+			pl_fmt r8Fmt = pl_find_fmt(w.gpu, PL_FMT_UNORM, 1, 8, 8, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(r8Fmt, L"r8 sampleable format");
+			std::vector<uint8_t> r8Data(static_cast<size_t>(kW) * kH, 128u);
+			pl_tex_params r8p{};
+			r8p.w = kW;
+			r8p.h = kH;
+			r8p.format = r8Fmt;
+			r8p.sampleable = true;
+			r8p.initial_data = r8Data.data();
+			ScopedTex r8Tex(w.gpu, pl_tex_create(w.gpu, &r8p));
+			Assert::IsNotNull(r8Tex.tex);
+
+			// (c) Full-depth 16-bit UNORM limited-range luma (color_depth=16, sample_depth=16, bit_shift=0) at code 32000 -> 32000/64 = 500 Q6:
+			pl_fmt r16Fmt = pl_find_named_fmt(w.gpu, "r16");
+			Assert::IsNotNull(r16Fmt);
+			std::vector<uint16_t> r16FullDepth(static_cast<size_t>(kW) * kH, 32000u);
+			pl_tex_params r16p{};
+			r16p.w = kW;
+			r16p.h = kH;
+			r16p.format = r16Fmt;
+			r16p.sampleable = true;
+			r16p.initial_data = r16FullDepth.data();
+			ScopedTex r16Tex(w.gpu, pl_tex_create(w.gpu, &r16p));
+			Assert::IsNotNull(r16Tex.tex);
+
+			auto runMeanQ6 = [&](pl_tex tex, const pl_bit_encoding& bits, bool fullRange, uint64_t seq) -> float {
+				RegionSide rs;
+				rs.Init(w, false);
+				Vpv::Capture::SourcePlaneSet set;
+				set.seq = seq;
+				set.planes = 1;
+				set.tex[0] = tex;
+				set.components[0] = 1;
+				set.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				set.repr.levels = fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+				set.repr.bits = bits;
+				set.color = pl_color_space_bt709;
+				set.crop = { float(r.x0), float(r.y0), float(r.x1), float(r.y1) };
+				set.fullRange = fullRange;
+				set.origin = "reg-04 ycbcr tap test";
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&rs.side->hostTag, set));
+				const VpSkeleton::AcquireResult res = rs.side->Get(VpSkeleton::kP11RegionBlockStats, seq, R::P11VariantFor(kW, kH, r));
+				const R::P11CropProduct* prod = R::P11CropOf(res);
+				Assert::IsNotNull(prod, ExtendedRangeGpuProbe::ToWide("REG-04 P11 decline: "
+					+ rs.side->memo->LastCause(VpSkeleton::kP11RegionBlockStats)).c_str());
+				const std::vector<float> s0 = FloatsOf(RawBytes(w.gpu, prod->terms[0]));
+				for (size_t i = 0; i < s0.size(); ++i)
+					Assert::IsTrue(std::isfinite(s0[i]), L"REG-04: all re_s0 values finite");
+				return s0[0];
+			};
+
+			pl_bit_encoding bitsFloatDefault{};   // color_depth == 0 -> defaults to 10-bit axis on PL_FMT_FLOAT
+			Assert::AreEqual(500.0f, runMeanQ6(f32Tex.tex, bitsFloatDefault, false, 9101u), 1e-3f,
+				L"REG-04: R32F limited-range 10-bit luma maps 500/1023 -> exact 500.0 Q6 code");
+
+			// NaN inside the active rect on R32F sanitizes cleanly to 0.0f without poisoning the block mean with NaN:
+			std::vector<float> f32NanInside = f32Data;
+			f32NanInside[static_cast<size_t>(r.y0) * kW + static_cast<size_t>(r.x0)] = qnan;
+			pl_tex_params fpNan = fp;
+			fpNan.initial_data = f32NanInside.data();
+			ScopedTex f32NanInitTex(w.gpu, pl_tex_create(w.gpu, &fpNan));
+			const float meanWithOneZero = (63.0f * 500.0f) / 64.0f;
+			Assert::AreEqual(meanWithOneZero, runMeanQ6(f32NanInitTex.tex, bitsFloatDefault, false, 9102u), 1e-2f,
+				L"REG-04: NaN float texel inside active block sanitizes to 0.0 code instead of poisoning block stats");
+
+			pl_bit_encoding bits8{};
+			bits8.sample_depth = 8;
+			bits8.color_depth = 8;
+			Assert::AreEqual(512.0f, runMeanQ6(r8Tex.tex, bits8, false, 9103u), 1e-3f,
+				L"REG-04: R8_UNORM limited-range 8-bit code 128 maps to exact 512.0 Q6 code");
+			const float expectedFull8 = std::floor((64.0f + 876.0f * (128.0f / 255.0f)) * 64.0f + 0.5f) / 64.0f;
+			Assert::AreEqual(expectedFull8, runMeanQ6(r8Tex.tex, bits8, true, 9104u), 2e-2f,
+				L"REG-04: R8_UNORM full-range 8-bit code 128 maps to studio 64 + 876*(128/255) Q6 code");
+
+			pl_bit_encoding bits16{};
+			bits16.sample_depth = 16;
+			bits16.color_depth = 16;
+			bits16.bit_shift = 0;
+			Assert::AreEqual(500.0f, runMeanQ6(r16Tex.tex, bits16, false, 9105u), 1e-3f,
+				L"REG-04: 16-bit full-depth R16_UNORM limited-range code 32000 maps to exact 500.0 Q6 code");
+
+			// Mandatory negative control: invalid bit layout on UNORM (bit_shift 6 + color_depth 12 = 18 > 16) declines visibly.
+			RegionSide badSide;
+			badSide.Init(w, false);
+			Vpv::Capture::SourcePlaneSet badSet;
+			badSet.seq = 9106u;
+			badSet.planes = 1;
+			badSet.tex[0] = r16Tex.tex;
+			badSet.components[0] = 1;
+			badSet.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			badSet.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			badSet.repr.bits.sample_depth = 16;
+			badSet.repr.bits.color_depth = 12;
+			badSet.repr.bits.bit_shift = 6;
+			badSet.color = pl_color_space_bt709;
+			badSet.origin = "reg-04 invalid bit layout control";
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&badSide.side->hostTag, badSet));
+			const VpSkeleton::AcquireResult badRes = badSide.side->Get(VpSkeleton::kP11RegionBlockStats, 9106u, R::P11VariantFor(kW, kH, r));
+			Assert::IsFalse(badRes.Ok(), L"negative control: 12-bit shifted by 6 in R16_UNORM (>16 bits) must decline");
+			Assert::IsTrue(badSide.side->memo->LastCause(VpSkeleton::kP11RegionBlockStats).find("bit layout") != std::string::npos,
+				L"negative control: visible decline reason names invalid bit layout");
+		}
 	};
 }

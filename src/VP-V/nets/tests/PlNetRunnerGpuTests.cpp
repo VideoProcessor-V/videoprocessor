@@ -5,6 +5,7 @@
 #include <VP-V/nets/NetSlot.h>
 #include <VP-V/nets/NetFusion.h>
 #include <VP-V/nets/PlNetRunner.h>
+#include <VP-V/nets/RgbLumaDelta.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include "NetTestSupport.h"
@@ -660,6 +661,295 @@ namespace NetRunnerTestsNs
 			}
 			pl_tex_destroy(g.gpu, &tout);
 			pl_tex_destroy(g.gpu, &tsrc);
+		}
+
+		TEST_METHOD(SelfSavePingPongResizeAndStrictR16OutputMatchCpu)
+		{
+			NetGpu g;
+			// Exercises same-size self-SAVE (SRV+RTV hazard) and resized compute self-SAVE (TextureByPoolKey UAF hazard).
+			const ParseResult pr = ParseShaderText(
+				"//!DESC init S0\n//!HOOK LUMA\n//!BIND HOOKED\n//!SAVE S0\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float v = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    return vec4(v * 0.75 + 0.05, 0.0, 0.0, 1.0);\n"
+				"}\n\n"
+				"//!DESC self-save same-size S0\n//!HOOK LUMA\n//!BIND S0\n//!SAVE S0\n//!COMPONENTS 1\n\n"
+				"ivec2 mi(ivec2 p, ivec2 s) { p = abs(p); return max((s - 1) - abs((s - 1) - p), ivec2(0)); }\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    ivec2 s = ivec2(S0_size);\n"
+				"    float a = texelFetch(S0_raw, p, 0).x * S0_mul;\n"
+				"    float b = texelFetch(S0_raw, mi(p + ivec2(1, 0), s), 0).x * S0_mul;\n"
+				"    return vec4(0.6 * a + 0.4 * b, 0.0, 0.0, 1.0);\n"
+				"}\n\n"
+				"//!DESC self-save resize compute S0\n//!HOOK LUMA\n//!BIND S0\n//!COMPUTE 8 8\n//!SAVE S0\n"
+				"//!WIDTH HOOKED.w 2 / 0.25 +\n//!HEIGHT HOOKED.h 2 / 0.25 +\n//!COMPONENTS 1\n\n"
+				"void hook() {\n"
+				"    ivec2 P = ivec2(gl_GlobalInvocationID.xy);\n"
+				"    if (any(greaterThanEqual(P, imageSize(out_image)))) return;\n"
+				"    ivec2 q = min(P * 2, ivec2(S0_size) - ivec2(1));\n"
+				"    float v = texelFetch(S0_raw, q, 0).x * S0_mul;\n"
+				"    imageStore(out_image, P, vec4(v, 0.0, 0.0, 1.0));\n"
+				"}\n\n"
+				"//!DESC combine\n//!HOOK LUMA\n//!BIND HOOKED\n//!BIND S0\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float base = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    float h = texelFetch(S0_raw, p / 2, 0).x * S0_mul;\n"
+				"    return vec4(0.5 * base + 0.5 * h, 0.0, 0.0, 1.0);\n"
+				"}\n", "self_save_pingpong");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			CpuNetExecutor cpu;
+			PlNetRunner gpu;
+			std::string err;
+			Assert::IsNull(gpu.OwnerGpu());
+			Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+			Assert::IsTrue(gpu.OwnerGpu() == g.Device().gpu);
+
+			const int sizes[][2] = { { 19, 11 }, { 23, 15 } };
+			for (size_t s = 0; s < 2; ++s)
+			{
+				CpuTexture in = SyntheticPlane(sizes[s][0], sizes[s][1]);
+				pl_tex tin = g.Upload(in);
+				NetRunInputs cin, gin;
+				cin.textures["HOOKED"] = in.Ref();
+				gin.textures["HOOKED"] = in.Ref();
+				gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+				NetTexture cout_, gout;
+				Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
+				Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
+				const CpuTexture got = g.Download(static_cast<pl_tex>(gout.handle));
+				Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 0.005);
+				pl_tex_destroy(g.gpu, &tin);
+			}
+			gpu.Release();
+			Assert::IsNull(gpu.OwnerGpu());
+			gpu.ForgetGpuHandles();
+
+			// Strict R16Unorm output refuses Prepare when r16 is unavailable rather than falling back to float.
+			PlNetRunner strictR16;
+			strictR16.DisableFormat(TexFormat::R16Unorm);
+			NetPrepareParams r16pp;
+			r16pp.intermediate = TexFormat::Rgba32f;
+			r16pp.output = TexFormat::R16Unorm;
+			Assert::IsFalse(strictR16.Prepare(g.Device(), pr.package, r16pp, &err));
+		}
+
+		TEST_METHOD(PostKernelHookDci4kOutputAndRangeScaledMonoMatchCpu)
+		{
+			NetGpu g;
+			const ParseResult pr = ParseShaderText(
+				"//!DESC D src copy\n//!HOOK SCALER_SRC\n//!BIND HOOKED\n//!SAVE DSRC\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    return vec4(texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul, 0.0, 0.0, 1.0);\n"
+				"}\n\n"
+				"//!DESC D out blend\n//!HOOK SCALER_OUT\n//!BIND HOOKED\n//!BIND DSRC\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    float y = texelFetch(HOOKED_raw, ivec2(gl_FragCoord.xy), 0).x * HOOKED_mul;\n"
+				"    float s = DSRC_tex(HOOKED_pos).x;\n"
+				"    return vec4(y + 0.25 * (s - y), 0.0, 0.0, 1.0);\n"
+				"}\n", "d_postkernel_synth");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+
+			PlNetRunner gpu;
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			std::string err;
+			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+
+			// DCI-width SCALER_OUT (4096 > 3840) with UHD-legal 1-component SCALER_SRC (64x4) and full->limited range scaling.
+			const int ow = 4096, oh = 4, sw = 64, sh = 4;
+			CpuTexture outRgb(ow, oh, 4), srcMono(sw, sh, 1);
+			for (int y = 0; y < oh; ++y)
+				for (int x = 0; x < ow; ++x)
+				{
+					const float u = static_cast<float>((x * 5 + y * 3) % 17) / 16.0f;
+					float* px = &outRgb.rgba[(static_cast<size_t>(y) * ow + x) * 4];
+					px[0] = 0.20f + 0.30f * u;
+					px[1] = 0.35f + 0.20f * u;
+					px[2] = 0.50f - 0.10f * u;
+					px[3] = 0.875f;
+				}
+			for (size_t i = 0; i < srcMono.rgba.size(); i += 4) srcMono.rgba[i] = 0.60f;
+			pl_tex tout = g.Upload(outRgb), tsrc = g.Upload(srcMono);
+
+			pl_hook_params hp{};
+			hp.gpu = g.gpu;
+			hp.dispatch = g.dispatch;
+			hp.tex = tout;
+			hp.dst_rect = { 0, 0, ow, oh };
+			NetTexture srcTex = srcMono.Ref();
+			srcTex.handle = const_cast<pl_tex_t*>(tsrc);
+
+			PlNetRunner::PostKernelOptions opt;
+			opt.rangeScale = 876.0f / 1023.0f;
+			opt.rangeOffset = 64.0f / 1023.0f;
+			NetTexture resTex;
+			Assert::IsTrue(gpu.RunInPostKernelHook(&hp, srcTex, resTex, &err, opt), W(err).c_str());
+			const CpuTexture got = g.Download(static_cast<pl_tex>(resTex.handle));
+			Assert::AreEqual(ow, got.width);
+			Assert::AreEqual(oh, got.height);
+			for (int x = 0; x < ow; x += 257)
+			{
+				const float r0 = outRgb.At(x, 1, 0), g0 = outRgb.At(x, 1, 1), b0 = outRgb.At(x, 1, 2);
+				const float y0 = LumaCoeff::LumaOf(r0, g0, b0, opt.kr, opt.kb);
+				const float d = 0.25f * (0.60f - y0);
+				Assert::AreEqual(r0 + d, got.At(x, 1, 0), 1e-5f);
+				Assert::AreEqual(g0 + d, got.At(x, 1, 1), 1e-5f);
+				Assert::AreEqual(b0 + d, got.At(x, 1, 2), 1e-5f);
+				Assert::AreEqual(0.875f, got.At(x, 1, 3), 1e-6f);
+			}
+
+			// Non-positive or non-finite rangeScale is refused cleanly without division by zero.
+			PlNetRunner::PostKernelOptions badOpt = opt;
+			badOpt.rangeScale = 0.0f;
+			Assert::IsFalse(gpu.RunInPostKernelHook(&hp, srcTex, resTex, &err, badOpt));
+			badOpt.rangeScale = NAN;
+			Assert::IsFalse(gpu.RunInPostKernelHook(&hp, srcTex, resTex, &err, badOpt));
+
+			// 1-component SCALER_OUT with range scaling + clampToUnit keeps 1-component output in [0, 1].
+			CpuTexture outMono(16, 4, 1);
+			for (size_t i = 0; i < outMono.rgba.size(); i += 4) outMono.rgba[i] = 0.96f;
+			for (size_t i = 0; i < srcMono.rgba.size(); i += 4) srcMono.rgba[i] = 1.25f;
+			pl_tex toutMono = g.Upload(outMono), tsrcHi = g.Upload(srcMono);
+			hp.tex = toutMono;
+			hp.dst_rect = { 0, 0, 16, 4 };
+			srcTex.handle = const_cast<pl_tex_t*>(tsrcHi);
+			opt.clampToUnit = true;
+			Assert::IsTrue(gpu.RunInPostKernelHook(&hp, srcTex, resTex, &err, opt), W(err).c_str());
+			const CpuTexture gotMono = g.Download(static_cast<pl_tex>(resTex.handle));
+			Assert::AreEqual(1, gotMono.components);
+			Assert::AreEqual(1.0f, gotMono.At(0, 0, 0), 1e-5f);
+
+			gpu.Release();
+			pl_tex_destroy(g.gpu, &tout);
+			pl_tex_destroy(g.gpu, &tsrc);
+			pl_tex_destroy(g.gpu, &toutMono);
+			pl_tex_destroy(g.gpu, &tsrcHi);
+		}
+
+		TEST_METHOD(NestedParenthesisTanhClampsStayFiniteOnGpu)
+		{
+			NetGpu g;
+			const ParseResult pr = ParseShaderText(
+				"//!DESC nested tanh clamp\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"// tanh((comment_unclosed\n"
+				"float my_tanh(float v) { return v * 0.25; }\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float c = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    float pos = tanh((c + 1.0) * (250.0 + 150.0));\n"
+				"    float neg = tanh(-((c + 1.0) * 300.0));\n"
+				"    float nested = tanh(tanh((c * 200.0)) * 25.0);\n"
+				"    return vec4(0.25 * (pos - neg) + 0.25 * nested + my_tanh(c), 0.0, 0.0, 1.0);\n"
+				"}\n", "nested_tanh");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+
+			CpuTexture in = SyntheticPlane(8, 4);
+			pl_tex tin = g.Upload(in);
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			CpuNetExecutor cpu;
+			PlNetRunner gpu;
+			std::string err;
+			Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+			NetRunInputs cin, gin;
+			cin.textures["HOOKED"] = in.Ref();
+			gin.textures["HOOKED"] = in.Ref();
+			gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+			NetTexture cout_, gout;
+			Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
+			Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
+			const CpuTexture got = g.Download(static_cast<pl_tex>(gout.handle));
+			for (int y = 0; y < got.height; ++y)
+				for (int x = 0; x < got.width; ++x)
+					Assert::IsTrue(std::isfinite(got.At(x, y)));
+			Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 0.005);
+			gpu.Release();
+			pl_tex_destroy(g.gpu, &tin);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RgbLumaDeltaPassClampToUnitBtbWtwAndNanGuardOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RgbLumaDeltaPassClampToUnitBtbWtwAndNanGuardOnGpu)
+		{
+			// TRK2-02: execute kRgbLumaDeltaPass directly on 4-component rgba32f HOOKED on D3D11 GPU with
+			// vp_clamp_unit = 1.0 (headroom clamp), vp_clamp_unit = 0.0 (float BTB/WTW), and NaN/+Inf/-Inf texels.
+			NetGpu g;
+			const ParseResult pr = ParseShaderText(kRgbLumaDeltaPass, "vp_rgb_luma_delta_gpu");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+
+			PlNetRunner runner;
+			struct RunnerG { PlNetRunner& r; ~RunnerG() { r.Release(); } } rg{ runner };
+			struct TexG { pl_gpu gpu; pl_tex t; ~TexG() { if (gpu && t) pl_tex_destroy(gpu, &t); } };
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			pp.skipSizeBypass = true;
+			std::string err;
+			Assert::IsTrue(runner.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+
+			const int w = 4, h = 1;
+			CpuTexture rgb(w, h, 4), lb(w, h, 1), la(w, h, 1);
+			const float orig[16] = {
+				0.98f, 0.45f, 0.12f, 1.0f,
+				0.85f, 0.30f, 0.01f, 0.75f,
+				0.40f, 0.55f, 0.25f, 1.0f,
+				1.05f, 0.50f, -0.04f, 1.0f
+			};
+			const float lbV[4] = { 0.50f, 0.40f, 0.45f, 0.50f };
+			const float laV[4] = { 0.58f, 0.33f, 0.49f, 0.56f };
+			std::memcpy(rgb.rgba.data(), orig, sizeof(orig));
+			for (int x = 0; x < w; ++x) { lb.rgba[x * 4] = lbV[x]; la.rgba[x * 4] = laV[x]; }
+			TexG tRgb{ g.gpu, g.Upload(rgb) }, tLb{ g.gpu, g.Upload(lb) }, tLa{ g.gpu, g.Upload(la) };
+
+			auto runGpu = [&](bool clampUnit, pl_tex tr, pl_tex t0, pl_tex t1) {
+				NetRunInputs in;
+				in.textures["HOOKED"] = rgb.Ref(); in.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tr);
+				in.textures["LUMA_BEFORE"] = lb.Ref(); in.textures["LUMA_BEFORE"].handle = const_cast<pl_tex_t*>(t0);
+				in.textures["LUMA_AFTER"] = la.Ref(); in.textures["LUMA_AFTER"].handle = const_cast<pl_tex_t*>(t1);
+				in.params["vp_delta_scale"] = kLimitedToFullDeltaScale;
+				in.params["vp_clamp_unit"] = clampUnit ? 1.0 : 0.0;
+				NetTexture out;
+				Assert::IsTrue(runner.Run(g.Device(), in, out, &err), W(err).c_str());
+				return g.Download(static_cast<pl_tex>(out.handle));
+			};
+
+			// (a) vp_clamp_unit = 1.0 matches CPU AddLumaDeltaToRgb within 1e-5f and preserves chroma.
+			std::vector<float> refClamp(orig, orig + 16);
+			RgbDeltaOptions optC; optC.clampToUnit = true; optC.deltaScale = kLimitedToFullDeltaScale;
+			AddLumaDeltaToRgb(lbV, laV, w, refClamp.data(), w * 4, 4, w, h, optC);
+			const CpuTexture gotClamp = runGpu(true, tRgb.t, tLb.t, tLa.t);
+			for (int x = 0; x < w; ++x)
+				for (int ch = 0; ch < 4; ++ch)
+					Assert::AreEqual(refClamp[x * 4 + ch], gotClamp.At(x, 0, ch), 1e-5f, L"TRK2-02: GPU kRgbLumaDeltaPass clamp=1 must match CPU");
+
+			// (b) vp_clamp_unit = 0.0 preserves BTB/WTW float excursions unclamped.
+			std::vector<float> refFloat(orig, orig + 16);
+			RgbDeltaOptions optF; optF.clampToUnit = false; optF.deltaScale = kLimitedToFullDeltaScale;
+			AddLumaDeltaToRgb(lbV, laV, w, refFloat.data(), w * 4, 4, w, h, optF);
+			const CpuTexture gotFloat = runGpu(false, tRgb.t, tLb.t, tLa.t);
+			for (int ch = 0; ch < 4; ++ch)
+				Assert::AreEqual(refFloat[12 + ch], gotFloat.At(3, 0, ch), 1e-5f, L"TRK2-02: GPU kRgbLumaDeltaPass clamp=0 must preserve BTB/WTW");
+			Assert::IsTrue(gotFloat.At(3, 0, 0) > 1.05f);
+
+			// (c) IEEE NaN / +Inf / -Inf injected into HOOKED, LUMA_BEFORE, LUMA_AFTER stays 100% finite on D3D11 HLSL.
+			CpuTexture rgbNan = rgb, lbNan = lb, laNan = la;
+			rgbNan.rgba[0] = std::numeric_limits<float>::quiet_NaN();
+			lbNan.rgba[4] = std::numeric_limits<float>::infinity();
+			laNan.rgba[8] = -std::numeric_limits<float>::infinity();
+			TexG tRgbN{ g.gpu, g.Upload(rgbNan) }, tLbN{ g.gpu, g.Upload(lbNan) }, tLaN{ g.gpu, g.Upload(laNan) };
+			const CpuTexture gotNan = runGpu(true, tRgbN.t, tLbN.t, tLaN.t);
+			for (int x = 0; x < w; ++x)
+				for (int ch = 0; ch < 4; ++ch)
+					Assert::IsTrue(std::isfinite(gotNan.At(x, 0, ch)), L"TRK2-02: GPU kRgbLumaDeltaPass 0x7f800000u firewall must keep output finite");
 		}
 	};
 }

@@ -298,5 +298,27 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1.0f, ans.historyKeep, 1e-6f);
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseMathGuards)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseMathGuards)
+		{
+			using namespace DetailPulse;
+			const double qn = std::numeric_limits<double>::quiet_NaN(), pi = std::numeric_limits<double>::infinity(), ni = -pi;
+			Assert::IsTrue(ClampCap(qn) == kCapMin && ClampCap(ni) == kCapMin && ClampCap(pi) == kCapMax && ClampCap(1.35) == 1.35);
+			double g1 = 0.0, g2 = 0.0;
+			for (double b : { qn, pi, ni, 0.0, -24.0 })
+			{
+				BandGains(b, b, b, b, b, 1.0, g1, g2);
+				Assert::IsTrue(RateHz(b) == kReferenceHz && WindowFrames(b) == 4 && Gain(b, 2.0, 1.35) == 1.0 && Gain(4.0, b, 1.35) == 1.0 && g1 == 1.0 && g2 == 1.0);
+			}
+			Assert::IsTrue(RateHz(50.0) == 50.0 && WindowFrames(1e-9) == 1 && WindowFrames(1e20) == kRingSlots - 2 && Gain(4.0, 2.0, 1.5) > 1.35);
+			Assert::IsTrue(EightBitStep(-8) == 1.0 && EightBitStep(10) == 4.0 && EightBitStep(1000) == 256.0);
+			BandGains(4.0, 6.0, 2.0, 2.0, 1.35, 1.0, g1, g2);
+			Assert::IsTrue(g1 > 1.05 && g2 > 1.05);
+			BandGains(qn, 6.0, 2.0, 2.0, pi, 1.0, g1, g2);
+			Assert::IsTrue(g1 == 1.0 && std::isfinite(g2) && g2 > 1.1 && g2 <= kCapMax);
+		}
 	};
 }

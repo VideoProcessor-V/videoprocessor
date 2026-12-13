@@ -468,5 +468,134 @@ namespace VideoProcessorTest
 					std::to_wstring(maxCoordErr)).c_str());
 #endif
 		}
+
+		// GLV-10 regression test (CPU):
+		//   1) Non-finite (NaN / +-Inf) and huge (1e30f) motion vectors, non-finite pixel coordinates in PrevPixelExact,
+		//      and non-finite prev/cur residual samples never trigger float->int UB or leak NaN/Inf into out.data.
+		//   2) Letterbox active picture bounds [pic.x0, pic.x1) x [pic.y0, pic.y1) clamp prev-frame sampling in both
+		//      nearest and bilinear modes so camera warps near letterbox borders never pull bar garbage into active pixels
+		//      (with a same-input full-frame picture negative control proving bar leakage without picture clamping).
+		TEST_METHOD(NonFiniteVectorsAndLetterboxPictureBoundsStayFiniteAndClamped)
+		{
+			const float nanF = std::numeric_limits<float>::quiet_NaN();
+			const float infF = std::numeric_limits<float>::infinity();
+			const double nanD = std::numeric_limits<double>::quiet_NaN();
+			const double infD = std::numeric_limits<double>::infinity();
+
+			// (1) PrevPixelExact rejects non-finite input coordinates cleanly.
+			CameraModel::CameraMotion rec = MakeZoomRecord(64, 64, 16, 1.05, 1.5, -1.0, 0.98);
+			const ResidualCameraAlign::InvHomography inv = ResidualCameraAlign::InvertModel(rec.params);
+			Assert::IsTrue(inv.valid);
+			double pxOut = -7.0, pyOut = -9.0;
+			Assert::IsFalse(ResidualCameraAlign::PrevPixelExact(inv, rec.picture, nanD, 12.0, pxOut, pyOut));
+			Assert::IsFalse(ResidualCameraAlign::PrevPixelExact(inv, rec.picture, 12.0, infD, pxOut, pyOut));
+			const CameraModel::CameraMotion zoomOutRec = MakeZoomRecord(64, 64, 16, 0.5, 1.5, -1.0, 0.98);
+			const ResidualCameraAlign::InvHomography invZoomOut = ResidualCameraAlign::InvertModel(zoomOutRec.params);
+			Assert::IsTrue(invZoomOut.valid);
+			Assert::IsFalse(ResidualCameraAlign::PrevPixelExact(invZoomOut, zoomOutRec.picture, 1.0e308, 1.0e308, pxOut, pyOut));
+
+			// AlignResidualFrame sanitizes NaN / +-Inf / 1e30f vectors and NaN prev/cur samples on both nearest and bilinear.
+			ResidualCameraAlign::Plane prev, cur, outNear, outBilin;
+			prev.Resize(64, 64, 2.0f);
+			cur.Resize(64, 64, 4.0f);
+			prev.data[10] = nanF;
+			prev.data[99] = infF;
+			cur.data[20] = nanF;
+			cur.data[140] = -infF;
+
+			ResidualCameraAlign::BlockField bf;
+			bf.gridW = 4;
+			bf.gridH = 4;
+			bf.blockSize = 16.0;
+			bf.vx.assign(16, 0.0f);
+			bf.vy.assign(16, 0.0f);
+			bf.trusted.assign(16, 1);
+			bf.vx[0] = nanF;
+			bf.vy[1] = infF;
+			bf.vx[2] = -infF;
+			bf.vy[3] = 1.0e30f;
+			bf.vx[4] = -1.0e30f;
+			auto mutBlocks = std::make_shared<CameraModel::BlockData>(*rec.blocks);
+			mutBlocks->label[0] = static_cast<uint8_t>(CameraModel::Label::Object);
+			mutBlocks->label[1] = static_cast<uint8_t>(CameraModel::Label::Object);
+			mutBlocks->label[2] = static_cast<uint8_t>(CameraModel::Label::Object);
+			mutBlocks->label[3] = static_cast<uint8_t>(CameraModel::Label::Object);
+			mutBlocks->label[4] = static_cast<uint8_t>(CameraModel::Label::Object);
+			rec.blocks = mutBlocks;
+
+			CameraModel::Policy pol = CameraModel::PolicyFor(CameraModel::Consumer::ResidualStabilise);
+			pol.enabled = true;
+			CameraModel::BlendState st;
+			for (int i = 0; i < 6; ++i)
+				st.Update(pol, &rec);
+
+			ResidualCameraAlign::Settings sNear;
+			sNear.grainGuardNearest = true;
+			sNear.alpha = 0.25f;
+			ResidualCameraAlign::Settings sBilin = sNear;
+			sBilin.grainGuardNearest = false;
+
+			const auto r1 = ResidualCameraAlign::AlignResidualFrame(pol, st, &rec, true, prev, cur, bf, sNear, outNear);
+			const auto r2 = ResidualCameraAlign::AlignResidualFrame(pol, st, &rec, true, prev, cur, bf, sBilin, outBilin);
+			Assert::IsFalse(r1.badShape);
+			Assert::IsFalse(r2.badShape);
+			for (size_t i = 0; i < outNear.data.size(); ++i)
+			{
+				Assert::IsTrue(CameraModel::IsFiniteBits(static_cast<double>(outNear.data[i])),
+					L"GLV-10: nearest AlignResidualFrame output must be strictly finite");
+				Assert::IsTrue(CameraModel::IsFiniteBits(static_cast<double>(outBilin.data[i])),
+					L"GLV-10: bilinear AlignResidualFrame output must be strictly finite");
+			}
+
+			// (2) Letterbox active picture [0, 16, 64, 48) clamps prev sampling away from top/bottom bar sentinels.
+			CameraModel::CameraMotion lbRec = MakeZoomRecord(64, 64, 16, 1.0, 0.0, 4.0, 0.98);
+			lbRec.picture = { 0, 16, 64, 48 };
+			CameraModel::CameraMotion unmaskedRec = lbRec;
+			unmaskedRec.picture = { 0, 0, 64, 64 };
+
+			ResidualCameraAlign::Plane lbPrev, lbCur, lbOutNear, lbOutBilin, lbOutUnmasked;
+			lbPrev.Resize(64, 64, 10.0f);
+			lbCur.Resize(64, 64, 10.0f);
+			for (int y = 0; y < 64; ++y)
+			{
+				if (y < 16 || y >= 48)
+				{
+					for (int x = 0; x < 64; ++x)
+						lbPrev.data[static_cast<size_t>(y) * 64u + static_cast<size_t>(x)] = 500.0f;
+				}
+			}
+
+			ResidualCameraAlign::BlockField lbField;
+			lbField.gridW = 4;
+			lbField.gridH = 4;
+			lbField.blockSize = 16.0;
+			lbField.vx.assign(16, 0.0f);
+			lbField.vy.assign(16, 4.0f);
+			lbField.trusted.assign(16, 1);
+
+			ResidualCameraAlign::Settings sPurePrev;
+			sPurePrev.alpha = 0.0f;
+			sPurePrev.grainGuardNearest = true;
+			ResidualCameraAlign::Settings sPurePrevBilin = sPurePrev;
+			sPurePrevBilin.grainGuardNearest = false;
+
+			ResidualCameraAlign::AlignResidualFrame(pol, st, &lbRec, true, lbPrev, lbCur, lbField, sPurePrev, lbOutNear);
+			ResidualCameraAlign::AlignResidualFrame(pol, st, &lbRec, true, lbPrev, lbCur, lbField, sPurePrevBilin, lbOutBilin);
+			ResidualCameraAlign::AlignResidualFrame(pol, st, &unmaskedRec, true, lbPrev, lbCur, lbField, sPurePrev, lbOutUnmasked);
+
+			for (int y = 16; y < 48; ++y)
+			{
+				for (int x = 0; x < 64; ++x)
+				{
+					Assert::AreEqual(10.0f, lbOutNear.At(x, y), 1e-5f,
+						L"GLV-10: active letterbox picture must clamp nearest warp to active picture border");
+					Assert::AreEqual(10.0f, lbOutBilin.At(x, y), 1e-5f,
+						L"GLV-10: active letterbox picture must clamp bilinear warp to active picture border");
+				}
+			}
+			// Negative control: unmasked picture {0, 0, 64, 64} pulls 500.0f top-bar sentinel into y = 16..19.
+			Assert::AreEqual(500.0f, lbOutUnmasked.At(32, 16), 1e-5f,
+				L"negative control: unmasked full-frame picture pulls top-bar sentinel into active row 16");
+		}
 	};
 }

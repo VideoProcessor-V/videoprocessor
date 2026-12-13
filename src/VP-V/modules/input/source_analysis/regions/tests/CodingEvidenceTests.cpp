@@ -690,5 +690,80 @@ namespace VideoProcessorTest
 			Assert::IsTrue((tileGrid12Naive - 1.0) > 2.0 * (m10.blockinessRobust - 1.0),
 				L"same-input negative control: pre-fix unscaled 12-bit MeasureTile excess is > 2x inflated");
 		}
+
+		// Deep-Dive 03b REG-06: MeasureTile clamps/sanitizes non-finite float samples before std::lround, and
+		// ReduceGpuBlocks rejects NaN / Inf / negative / out-of-range GPU block readback values with frameHash32 == 0u
+		// so SummaryReadback marks corrupt readbacks missingInvalid instead of publishing poisoned metrics.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NonFiniteTileSamplesAndCorruptGpuBlockReadbacksDoNotPoisonSummaries)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NonFiniteTileSamplesAndCorruptGpuBlockReadbacksDoNotPoisonSummaries)
+		{
+			std::vector<float> cleanTile = Clean(77);
+			std::vector<float> dirtyTile = cleanTile;
+			std::vector<float> zeroedControl = cleanTile;
+			const float qnan = std::nanf("");
+			const float pinf = HUGE_VALF;
+			const float ninf = -HUGE_VALF;
+			dirtyTile[0] = qnan;
+			dirtyTile[1] = pinf;
+			dirtyTile[2] = ninf;
+			dirtyTile[3] = 1.0e20f;
+			dirtyTile[4] = -1.0e20f;
+			zeroedControl[0] = 0.0f;
+			zeroedControl[1] = 0.0f;
+			zeroedControl[2] = 0.0f;
+			zeroedControl[3] = 1.0f;
+			zeroedControl[4] = 0.0f;
+
+			const CE::TileMeasure mDirty = CE::MeasureTile(dirtyTile.data(), kN, kN, 1023);
+			const CE::TileMeasure mCtrl = CE::MeasureTile(zeroedControl.data(), kN, kN, 1023);
+			Assert::IsTrue(std::isfinite(mDirty.blockiness) && std::isfinite(mDirty.gradient)
+				&& std::isfinite(mDirty.blockinessRobust) && std::isfinite(mDirty.blockPeriod),
+				L"REG-06: MeasureTile stays finite on NaN / +-Inf / huge float samples");
+			Assert::IsTrue(Same(mDirty, mCtrl),
+				L"REG-06: non-finite samples sanitize to 0.0f and out-of-range finite samples clamp to [0, 1]");
+
+			// Positive baseline for ReduceGpuBlocks on a valid 64x64 10-bit blocked reference frame:
+			constexpr int kW = 64, kH = 64, kB = 16;
+			std::vector<uint16_t> msb10(size_t(kW) * size_t(kH), 0u);
+			const std::vector<float> blkSrc = Blocked(88);
+			for (size_t i = 0; i < msb10.size(); ++i)
+			{
+				const int c10 = (std::max)(0, (std::min)(1023, static_cast<int>(std::lround(blkSrc[i] * 1023.0f))));
+				msb10[i] = static_cast<uint16_t>(c10 << 6);
+			}
+			std::vector<float> blkRgba, perRgba;
+			CE::ComputeGpuBlockReference(msb10.data(), kW, kW, kH, kB, 0, 0, kW, kH, 10, blkRgba, perRgba);
+			const int gw = kW / kB, gh = kH / kB;
+			const CE::GpuFrameSummary good = CE::ReduceGpuBlocks(blkRgba.data(), perRgba.data(), gw, gh, kW, kH, kB, 0, 0, kW, kH, 10);
+			Assert::IsTrue(good.frameHash32 != 0u && good.blockiness > 1.2 && good.totalSubBlocks == 64,
+				L"positive control: valid GPU block reference reduces to non-zero frameHash32 and blocked summary");
+
+			// Corrupt cases in active blocks must fail closed to neutral GpuFrameSummary with frameHash32 == 0u:
+			struct BadMutation { bool periodBuf; size_t idx; float val; const wchar_t* label; };
+			const BadMutation cases[] = {
+				{ false, 0u, qnan, L"NaN sumAll in blockRgba32f[0]" },
+				{ false, 1u, -1.0f, L"negative sumB16 in blockRgba32f[1]" },
+				{ false, 2u, 70000.0f, L"out-of-range packed bandEdges/flatBlocks > 65535 in blockRgba32f[2]" },
+				{ false, 3u, pinf, L"+Inf block hash in blockRgba32f[3]" },
+				{ true,  0u, 2.0e9f, L"overflow > 1e9 sumB8 in periodRgba32f[0]" },
+				{ true,  3u, ninf, L"-Inf sumB48 in periodRgba32f[3]" },
+			};
+			for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci)
+			{
+				std::vector<float> b = blkRgba, p = perRgba;
+				if (cases[ci].periodBuf)
+					p[cases[ci].idx] = cases[ci].val;
+				else
+					b[cases[ci].idx] = cases[ci].val;
+				const CE::GpuFrameSummary bad = CE::ReduceGpuBlocks(b.data(), p.data(), gw, gh, kW, kH, kB, 0, 0, kW, kH, 10);
+				Assert::AreEqual<uint32_t>(0u, bad.frameHash32, cases[ci].label);
+				Assert::AreEqual(1.0, bad.blockiness, 0.0, cases[ci].label);
+				Assert::AreEqual(0, bad.bandEdges, cases[ci].label);
+				Assert::AreEqual(0, bad.flatBlocks, cases[ci].label);
+				Assert::AreEqual(0, bad.totalSubBlocks, cases[ci].label);
+			}
+		}
 	};
 }

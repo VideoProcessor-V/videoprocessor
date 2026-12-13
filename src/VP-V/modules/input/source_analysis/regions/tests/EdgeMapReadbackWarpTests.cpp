@@ -394,5 +394,391 @@ namespace VideoProcessorTest
 			rbActive.SetDemand(false);
 			rbUnclamped.SetDemand(false);
 		}
+
+		// Deep-Dive 03b REG-01 + REG-05 + REG-07:
+		//   1) EdgeMapModule::OnFrame acquires EdgeMapVariantFor(w, h, activeRect) BEFORE scheduling CPU block-sums
+		//      readback (0 bar-edge Sobel spike on row ay0, shared memo hit with cropped GPU readers; same-input
+		//      negative control on uncropped VariantKey{} spikes |G| = 1760 on row ay0).
+		//   2) Non-finite float pixels (NaN / +Inf / huge 1e20f) are sanitized via floatBitsToUint bit-mask in
+		//      EdgeMapHeaderGlsl, EdgeMapCropHeaderGlsl, MeasureLumaGlsl, and EdgeBlockSumsReadbackDevice.
+		//   3) PollAndTake queries ring_->WasFailed(seq, epoch_) so non-zero epoch failures report "failed"
+		//      and never leak into subsequent epochs on the same seq.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EdgeMapModuleOnFrameSchedulesCroppedVariantWithoutBarBleedAndHonoursEpochFailure)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EdgeMapModuleOnFrameSchedulesCroppedVariantWithoutBarBleedAndHonoursEpochFailure)
+		{
+			using namespace VpSkeleton;
+			using namespace Vpv::Regions;
+
+			VramUsersResetGuard vramGuard;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			pl_log log = fixture.Log();
+
+			struct ScopedDispatch
+			{
+				pl_dispatch dp = nullptr;
+				explicit ScopedDispatch(pl_dispatch d) : dp(d) {}
+				~ScopedDispatch() { if (dp) pl_dispatch_destroy(&dp); }
+			} disp(pl_dispatch_create(log, gpu));
+			Assert::IsNotNull(disp.dp, L"pl_dispatch created");
+
+			struct LocalOwnerDevice final : IOwnerGpuDevice
+			{
+				pl_gpu g = nullptr;
+				pl_dispatch d = nullptr;
+				LocalOwnerDevice(pl_gpu gpuIn, pl_dispatch dpIn) : g(gpuIn), d(dpIn) {}
+				void* OwnerGpu() const override { return const_cast<void*>(static_cast<const void*>(g)); }
+				void* OwnerDispatch() const override { return d; }
+				uint64_t OwnerMaxSharedMemory() const override { return g ? g->glsl.max_shmem_size : 0u; }
+				bool CreateOwnerTexture(const TexShape& shape, GpuMemoHandle& out, std::string& why) override
+				{
+					const int comps = shape.fmt == TexFormat::RG32F ? 2 : (shape.fmt == TexFormat::RGBA32F ? 4 : 1);
+					pl_fmt fmt = pl_find_fmt(g, PL_FMT_FLOAT, comps, 32, 32,
+						static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+					if (!fmt)
+					{
+						why = "no float format";
+						return false;
+					}
+					pl_tex_params tp{};
+					tp.w = static_cast<int>(shape.w);
+					tp.h = static_cast<int>(shape.h);
+					tp.format = fmt;
+					tp.sampleable = true;
+					tp.storable = true;
+					tp.blit_src = true;
+					pl_tex tex = pl_tex_create(g, &tp);
+					if (!tex)
+					{
+						why = "pl_tex_create failed";
+						return false;
+					}
+					pl_gpu gpuCap = g;
+					out.resource = const_cast<void*>(static_cast<const void*>(tex));
+					out.width = shape.w;
+					out.height = shape.h;
+					out.format = static_cast<uint32_t>(shape.fmt);
+					out.bytes = ShapeBytes(shape);
+					out.keepAlive = std::shared_ptr<void>(out.resource, [gpuCap](void* p) {
+						pl_tex t = static_cast<pl_tex>(p);
+						if (gpuCap && t)
+							pl_tex_destroy(gpuCap, &t);
+					});
+					return true;
+				}
+			};
+
+			struct LocalDemandModule final : Vpv::Hub::ISkeletonModule, Vpv::Skeleton::IExternalDemand
+			{
+				std::shared_ptr<SkeletonMemo> memo;
+				const void* expectedHost = nullptr;
+				pl_gpu hostGpu = nullptr;
+				const char* Name() const override { return "test.reg01.edgemap_demand"; }
+				void* Query(const char* id) override
+				{
+					return (id != nullptr && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* host, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (host == expectedHost && memo)
+					{
+						fm.memo = memo;
+						fm.host = host;
+						fm.seq = seq;
+						fm.gpu = hostGpu;
+					}
+					return fm;
+				}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::NotInCatalog;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo && memo->UnregisterOwnerFill(id, form, unit);
+				}
+			};
+
+			struct HubGuard
+			{
+				const void* host = nullptr;
+				explicit HubGuard(const void* h) : host(h) { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+				~HubGuard()
+				{
+					if (host)
+						Vpv::Capture::SourcePlanes::Forget(host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			};
+
+			int hostTag = 0;
+			HubGuard hubGuard(&hostTag);
+			LocalOwnerDevice ownerDev(gpu, disp.dp);
+			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(true);
+			memo->SetGpuBudget(true, uint64_t(1) << 26);
+			memo->SetGpuDevice(&ownerDev);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered, L"P13 registered");
+
+			std::unique_ptr<LocalDemandModule> demandMod(new LocalDemandModule());
+			demandMod->memo = memo;
+			demandMod->expectedHost = &hostTag;
+			demandMod->hostGpu = gpu;
+			LocalDemandModule* demandPtr = demandMod.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(demandMod));
+
+			constexpr int kW = 64, kH = 48, kBar = 16;
+			std::vector<uint16_t> raw10(size_t(kW) * size_t(kH), 0u);
+			for (int y = 0; y < kH; ++y)
+			{
+				const uint16_t code10 = (y < kBar || y >= kH - kBar) ? uint16_t(940u) : uint16_t(500u);
+				for (int x = 0; x < kW; ++x)
+					raw10[size_t(y) * size_t(kW) + size_t(x)] = static_cast<uint16_t>(code10 << 6);
+			}
+			pl_fmt r16Fmt = pl_find_named_fmt(gpu, "r16");
+			Assert::IsNotNull(r16Fmt, L"r16 format");
+			pl_tex_params lumaTp{};
+			lumaTp.w = kW;
+			lumaTp.h = kH;
+			lumaTp.format = r16Fmt;
+			lumaTp.sampleable = true;
+			lumaTp.initial_data = raw10.data();
+			ScopedPlTex lumaTex(gpu, pl_tex_create(gpu, &lumaTp));
+			Assert::IsNotNull(lumaTex.tex, L"r16 luma texture created");
+
+			pl_frame frame{};
+			frame.num_planes = 1;
+			frame.planes[0].texture = lumaTex.tex;
+			frame.planes[0].components = 1;
+			frame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			frame.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			frame.repr.bits.sample_depth = 16;
+			frame.repr.bits.color_depth = 10;
+			frame.repr.bits.bit_shift = 6;
+			frame.color = pl_color_space_bt709;
+			frame.crop = { 0.0f, float(kBar), float(kW), float(kH - kBar) };
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&hostTag, 10u, 1, frame), L"OfferFrame(10)");
+
+			EdgeMapModule edgeMod;
+			RendererExtension::LifecycleFacts gpuCreated{};
+			gpuCreated.host = &hostTag;
+			gpuCreated.kind = RendererExtension::Lifecycle::GpuCreated;
+			gpuCreated.gpu = gpu;
+			edgeMod.OnLifecycle(gpuCreated);
+			edgeMod.SetCpuDemand(&hostTag, true, demandPtr);
+
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = 10;
+			fc.image = &frame;
+			edgeMod.OnFrame(fc);
+
+			// REG-01: OnFrame computed the CROPPED kEdgeMap variant once; a cropped GPU reader reuses it (0 extra fills).
+			const GrainSplit::Gpu::ActiveRect cropRect{ 0, kBar, kW, kH - kBar };
+			const VariantKey cropKey = EdgeMapVariantFor(kW, kH, cropRect);
+			Assert::AreEqual(uint64_t(1), memo->CountersOf(kEdgeMap).ownerFillCalls, L"OnFrame ran 1 cropped kEdgeMap fill");
+			const AcquireResult reusedCrop = memo->Acquire(kEdgeMap, 10u, AcquireForm::Gpu, cropKey);
+			Assert::IsTrue(reusedCrop.Ok() && reusedCrop.status == AcquireStatus::Reused,
+				L"cropped GPU reader hits memo spot populated by EdgeMapModule::OnFrame");
+
+			EdgeMapCpuReadback* rb = edgeMod.ReadbackFor(&hostTag);
+			Assert::IsNotNull(rb, L"host readback active");
+			bool ready10 = false;
+			for (int ms = 0; ms < 2000; ++ms)
+			{
+				rb->Poll();
+				if (rb->HasReady(10u)) { ready10 = true; break; }
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(ready10, L"cropped OnFrame block-sums readback became Ready");
+			FocusMap::Geometry geom = FocusMap::Geometry::Make(kW, kH);
+			geom.SetActiveRect(0, kBar, kW, kH - kBar);
+
+			// Same-input negative control (run before OnSeal(11u) releases frame-scoped GPU spots for seq 10):
+			// uncropped VariantKey{} on frame 10 bleeds the 940->500 bar step onto active row y=16 (|G|=1760).
+			const AcquireResult uncroppedGpu = memo->Acquire(kEdgeMap, 10u, AcquireForm::Gpu, VariantKey{});
+			Assert::IsTrue(uncroppedGpu.Ok() && uncroppedGpu.status == AcquireStatus::FilledAtRead,
+				L"negative control: uncropped VariantKey{} was NOT what OnFrame acquired");
+			EdgeMapCpuReadback rbNaive;
+			rbNaive.SetDemand(true);
+			Assert::IsTrue(rbNaive.ScheduleBlockSumsGpu(log, gpu, 10u, static_cast<pl_tex>(uncroppedGpu.gpu.resource), 0, kBar, kW, kH - kBar));
+			bool naiveReady = false;
+			for (int ms = 0; ms < 2000; ++ms)
+			{
+				rbNaive.Poll();
+				if (rbNaive.HasReady(10u)) { naiveReady = true; break; }
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(naiveReady);
+			std::vector<uint8_t> naiveBytes;
+			bool pend = false;
+			std::string why;
+			Assert::IsTrue(rbNaive.PollAndTake(10u, naiveBytes, pend, why));
+			std::vector<float> naiveS2, naiveS4;
+			Assert::IsTrue(FocusMap::UnpackEdgeBlockSums(geom, naiveBytes.data(), naiveBytes.size(), naiveS2, naiveS4));
+			const size_t topActiveRowBlock = static_cast<size_t>(kBar / geom.block) * static_cast<size_t>(geom.gw);
+			Assert::IsTrue(naiveS2[topActiveRowBlock] > 2.0e7f,
+				L"negative control: uncropped Sobel bleeds >2e7 sum2 into top active block row y=16");
+			rbNaive.SetDemand(false);
+
+			memo->OnSeal(11u);
+			const AcquireResult cpu10 = memo->Acquire(kEdgeMap, 10u, AcquireForm::Cpu);
+			Assert::IsTrue(cpu10.Ok() && cpu10.cpu != nullptr, L"CPU kEdgeMap acquired");
+			std::vector<float> cropS2, cropS4;
+			Assert::IsTrue(FocusMap::UnpackEdgeBlockSums(geom, cpu10.cpu, cpu10.cpuBytes, cropS2, cropS4));
+			for (size_t i = 0; i < cropS2.size(); ++i)
+			{
+				Assert::AreEqual(0.0f, cropS2[i], 1e-4f, L"REG-01: uniform active picture has 0 bar-edge Sobel bleed in every block");
+				Assert::AreEqual(0.0f, cropS4[i], 1e-4f, L"REG-01: uniform active picture has 0 sum4 bar-edge bleed");
+			}
+
+			// REG-07: NaN / +Inf / 1e20f sanitization in EdgeMapCropHeaderGlsl, MeasureLumaGlsl (stage variant), and EdgeBlockSumsReadbackDevice.
+			uint32_t nanBits = 0x7fc00000u, infBits = 0x7f800000u;
+			float qnan = 0.0f, pinf = 0.0f;
+			std::memcpy(&qnan, &nanBits, sizeof(float));
+			std::memcpy(&pinf, &infBits, sizeof(float));
+
+			std::vector<float> nanLuma(size_t(kW) * size_t(kH), 0.5f);
+			nanLuma[size_t(20) * kW + 20] = qnan;
+			nanLuma[size_t(24) * kW + 30] = pinf;
+			ScopedPlTex nanLumaTex(gpu, MakeSampleableR32f(gpu, kW, kH, nanLuma.data()));
+			pl_frame nanFrame = frame;
+			nanFrame.planes[0].texture = nanLumaTex.tex;
+			nanFrame.repr.bits = {};
+			nanFrame.repr.bits.color_depth = 10;
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&hostTag, 12u, 1, nanFrame));
+			const AcquireResult nanCropEdge = memo->Acquire(kEdgeMap, 12u, AcquireForm::Gpu, cropKey);
+			Assert::IsTrue(nanCropEdge.Ok() && nanCropEdge.gpu.resource != nullptr, L"REG-07: cropped EdgeMap succeeds on NaN/Inf float luma");
+
+			// Stage variant with NaN/Inf HDR PQ RGBA32F stage picture:
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(rgba32f);
+			std::vector<float> stageData(size_t(kW) * size_t(kH) * 4u, 0.5f);
+			stageData[(size_t(10) * kW + 10) * 4u + 0] = qnan;
+			stageData[(size_t(15) * kW + 15) * 4u + 1] = pinf;
+			pl_tex_params stp{};
+			stp.w = kW;
+			stp.h = kH;
+			stp.format = rgba32f;
+			stp.sampleable = true;
+			stp.initial_data = stageData.data();
+			ScopedPlTex stageTex(gpu, pl_tex_create(gpu, &stp));
+			Vpv::Capture::StagePicture sp{};
+			sp.seq = 12u;
+			sp.stage = 1u;
+			sp.ordinal = 0u;
+			sp.tex = stageTex.tex;
+			sp.color.primaries = PL_COLOR_PRIM_BT_2020;
+			sp.color.transfer = PL_COLOR_TRC_PQ;
+			sp.system = PL_COLOR_SYSTEM_BT_2020_NC;
+			sp.primaries = PL_COLOR_PRIM_BT_2020;
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferStage(&hostTag, sp));
+			const AcquireResult stageEdge = memo->Acquire(kEdgeMap, 12u, AcquireForm::Gpu, EdgeMapStageKey(1u, kW, kH, 0u));
+			Assert::IsTrue(stageEdge.Ok() && stageEdge.gpu.resource != nullptr, L"REG-07: stage EdgeMap succeeds on NaN/Inf PQ stage picture");
+			{
+				pl_tex stOut = static_cast<pl_tex>(stageEdge.gpu.resource);
+				pl_tex_params dlTp{};
+				dlTp.w = kW;
+				dlTp.h = kH;
+				dlTp.format = stOut->params.format;
+				dlTp.host_readable = true;
+				dlTp.blit_dst = true;
+				ScopedPlTex readable(gpu, pl_tex_create(gpu, &dlTp));
+				pl_tex_blit_params bp{};
+				bp.src = stOut;
+				bp.dst = readable.tex;
+				pl_tex_blit(gpu, &bp);
+				std::vector<float> rg(size_t(kW) * size_t(kH) * 2u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = readable.tex;
+				dl.ptr = rg.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				for (size_t i = 0; i < rg.size(); ++i)
+					Assert::IsTrue(std::isfinite(rg[i]), L"REG-07: zero NaN/Inf Sobel or luma texels in stage EdgeMap output");
+			}
+
+			// EdgeBlockSumsReadbackDevice sanitizes NaN, +Inf, and 1e20f (v^4 overflow) texels:
+			std::vector<float> wildEdge(size_t(kW) * size_t(kH), 10.0f);
+			wildEdge[0] = qnan;
+			wildEdge[1] = pinf;
+			wildEdge[2] = 1.0e20f;
+			ScopedPlTex wildTex(gpu, MakeSampleableR32f(gpu, kW, kH, wildEdge.data()));
+			EdgeMapCpuReadback rbWild;
+			rbWild.SetDemand(true);
+			Assert::IsTrue(rbWild.ScheduleBlockSumsGpu(log, gpu, 14u, wildTex.tex));
+			bool wildReady = false;
+			for (int ms = 0; ms < 2000; ++ms)
+			{
+				rbWild.Poll();
+				if (rbWild.HasReady(14u)) { wildReady = true; break; }
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(wildReady);
+			std::vector<uint8_t> wildBytes;
+			Assert::IsTrue(rbWild.PollAndTake(14u, wildBytes, pend, why));
+			const FocusMap::Geometry gFull = FocusMap::Geometry::Make(kW, kH);
+			std::vector<float> wildS2, wildS4;
+			Assert::IsTrue(FocusMap::UnpackEdgeBlockSums(gFull, wildBytes.data(), wildBytes.size(), wildS2, wildS4));
+			for (size_t i = 0; i < wildS2.size(); ++i)
+			{
+				Assert::IsTrue(std::isfinite(wildS2[i]) && std::isfinite(wildS4[i]),
+					L"REG-07: block sums stay finite under NaN/Inf/1e20f texels");
+			}
+			Assert::AreEqual(61.0f * 100.0f, wildS2[0], 1e-1f, L"REG-07: block 0 sums the 61 finite 10.0f pixels and zeroes the 3 wild pixels");
+			rbWild.SetDemand(false);
+
+			// REG-05: WasFailed(seq, epoch_) reports "failed" at non-zero epoch and does NOT leak across epoch bumps.
+			struct FailingEpochDevice final : IReadbackDevice
+			{
+				bool failSlot = false;
+				bool CopyToStaging(ProductId, uint64_t, int) override { return true; }
+				bool QueryDone(int) override { return false; }
+				bool QueryFailed(int) const override { return failSlot; }
+				void Discard(int) override { failSlot = false; }
+				const void* MapNoWait(int, size_t*) override { return nullptr; }
+				void Unmap(int) override {}
+			} failDev;
+
+			EdgeMapCpuReadback rbEpoch;
+			rbEpoch.AttachExternalDevice(&failDev, kEdgeMapReadbackSlots, 0u);
+			rbEpoch.SetDemand(true);
+			rbEpoch.SetEpoch(2u);
+			Assert::IsTrue(rbEpoch.ScheduleExternal(7u), L"REG-05: scheduled seq=7 at epoch=2");
+			failDev.failSlot = true;
+			rbEpoch.Poll();
+			std::vector<uint8_t> epBytes;
+			bool epPend = false;
+			std::string epWhy;
+			Assert::IsFalse(rbEpoch.PollAndTake(7u, epBytes, epPend, epWhy));
+			Assert::IsFalse(epPend);
+			Assert::IsTrue(epWhy.find("failed") != std::string::npos,
+				L"REG-05: WasFailed(seq, epoch_) matches non-zero epoch=2 failure");
+
+			// Negative control across epoch boundary: bumping to epoch=3 on unscheduled seq=7 must NOT report epoch=2's failure.
+			rbEpoch.SetEpoch(3u);
+			std::string ep3Why;
+			Assert::IsFalse(rbEpoch.PollAndTake(7u, epBytes, epPend, ep3Why));
+			Assert::IsTrue(ep3Why.find("not scheduled") != std::string::npos,
+				L"REG-05 negative control: epoch=2 failure on seq=7 does not leak into epoch=3");
+			rbEpoch.SetDemand(false);
+			edgeMod.SetCpuDemand(&hostTag, false, demandPtr);
+		}
 	};
 }

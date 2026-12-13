@@ -802,6 +802,462 @@ namespace NetRunnerTestsNs
 					for (int ch = 0; ch < 4; ++ch)
 						Assert::AreEqual(rgba[(static_cast<size_t>(y) * w + x) * 4 + ch], ex.Output().At(x, y, ch), 1e-7f);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RgbLumaDeltaClampToUnitPreservesChromaAndMatchesDevicePass)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RgbLumaDeltaClampToUnitPreservesChromaAndMatchesDevicePass)
+		{
+			const int w = 4, h = 1;
+			const std::vector<float> orig = {
+				0.98f, 0.45f, 0.12f, 1.0f,
+				0.85f, 0.30f, 0.01f, 0.75f,
+				0.40f, 0.55f, 0.25f, 1.0f,
+				1.05f, 0.50f, -0.04f, 1.0f,
+			};
+			const std::vector<float> lb = { 0.50f, 0.40f, 0.45f, 0.50f };
+			const std::vector<float> la = { 0.58f, 0.33f, 0.49f, 0.56f };
+			// TRK2-08 negative control: naive per-channel clamp(C + dY, 0, 1) on px[0] twists R - Y chroma > 0.04.
+			{
+				const float d0 = (la[0] - lb[0]) * kLimitedToFullDeltaScale;
+				const float rN = (std::min)(1.0f, (std::max)(0.0f, orig[0] + d0));
+				const float gN = (std::min)(1.0f, (std::max)(0.0f, orig[1] + d0));
+				const float bN = (std::min)(1.0f, (std::max)(0.0f, orig[2] + d0));
+				const float y0 = LumaCoeff::LumaOf(orig[0], orig[1], orig[2], 0.2126f, 0.0722f);
+				const float yN = LumaCoeff::LumaOf(rN, gN, bN, 0.2126f, 0.0722f);
+				Assert::IsTrue(std::fabs((rN - yN) - (orig[0] - y0)) > 0.04f, L"negative control: naive clamp twists R - Y > 0.04");
+			}
+			std::vector<float> rgba = orig;
+			RgbDeltaOptions opt;
+			opt.clampToUnit = true;
+			opt.deltaScale = kLimitedToFullDeltaScale;
+			AddLumaDeltaToRgb(lb.data(), la.data(), w, rgba.data(), w * 4, 4, w, h, opt);
+			for (int i = 0; i < 3; ++i)
+			{
+				const float y0 = LumaCoeff::LumaOf(orig[i * 4], orig[i * 4 + 1], orig[i * 4 + 2], 0.2126f, 0.0722f);
+				const float y1 = LumaCoeff::LumaOf(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2], 0.2126f, 0.0722f);
+				Assert::AreEqual(orig[i * 4 + 0] - y0, rgba[i * 4 + 0] - y1, 1e-6f, L"R - Y invariant under headroom clamp");
+				Assert::AreEqual(orig[i * 4 + 1] - y0, rgba[i * 4 + 1] - y1, 1e-6f, L"G - Y invariant under headroom clamp");
+				Assert::AreEqual(orig[i * 4 + 2] - y0, rgba[i * 4 + 2] - y1, 1e-6f, L"B - Y invariant under headroom clamp");
+			}
+			for (int i = 0; i < w; ++i)
+			{
+				for (int c = 0; c < 3; ++c)
+					Assert::IsTrue(rgba[i * 4 + c] >= 0.0f && rgba[i * 4 + c] <= 1.0f);
+				Assert::AreEqual(orig[i * 4 + 3], rgba[i * 4 + 3], 1e-7f);
+			}
+			// TRK2-08: float BTB/WTW pixel 3 under clampToUnit = false preserves chroma & excursions unclamped.
+			{
+				std::vector<float> rgbaFloat = orig;
+				RgbDeltaOptions optF; optF.clampToUnit = false; optF.deltaScale = kLimitedToFullDeltaScale;
+				AddLumaDeltaToRgb(lb.data(), la.data(), w, rgbaFloat.data(), w * 4, 4, w, h, optF);
+				const float y0 = LumaCoeff::LumaOf(orig[12], orig[13], orig[14], 0.2126f, 0.0722f);
+				const float y1 = LumaCoeff::LumaOf(rgbaFloat[12], rgbaFloat[13], rgbaFloat[14], 0.2126f, 0.0722f);
+				Assert::AreEqual(orig[12] - y0, rgbaFloat[12] - y1, 1e-6f, L"float BTB/WTW R - Y preserved when clampToUnit=false");
+				Assert::IsTrue(rgbaFloat[12] > 1.05f, L"WTW R excursion preserved unclamped on float target");
+			}
+			ParseResult pr = ParseShaderText(kRgbLumaDeltaPass, "rgb_luma_delta_clamp");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+			CpuTexture rgb = CpuTexture::FromPlane(w, h, 4, orig.data());
+			CpuTexture lbT = CpuTexture::FromPlane(w, h, 1, lb.data());
+			CpuTexture laT = CpuTexture::FromPlane(w, h, 1, la.data());
+			CpuNetExecutor ex;
+			std::string err;
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			Assert::IsTrue(ex.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+			NetRunInputs in;
+			in.textures["HOOKED"] = rgb.Ref();
+			in.textures["LUMA_BEFORE"] = lbT.Ref();
+			in.textures["LUMA_AFTER"] = laT.Ref();
+			in.params["vp_delta_scale"] = kLimitedToFullDeltaScale;
+			in.params["vp_clamp_unit"] = 1.0;
+			NetTexture out;
+			Assert::IsTrue(ex.Run(NetDeviceContext(), in, out, &err), W(err).c_str());
+			for (int x = 0; x < w; ++x)
+				for (int ch = 0; ch < 4; ++ch)
+					Assert::AreEqual(rgba[x * 4 + ch], ex.Output().At(x, 0, ch), 1e-6f);
+		}
+
+		TEST_METHOD(ActiveRectContractValidatesCropsAndPadded4k)
+		{
+			const NetPackage pkg = SyntheticPackage();
+			CpuTexture dummy(16, 12, 1);
+			NetTexture t = dummy.Ref();
+			int aw = 0, ah = 0, ax0 = -1, ay0 = -1;
+			Assert::IsFalse(t.HasRect());
+			Assert::IsTrue(t.ActiveSize(aw, ah, &ax0, &ay0));
+			Assert::AreEqual(16, aw);
+			Assert::AreEqual(12, ah);
+			Assert::AreEqual(0, ax0);
+			Assert::AreEqual(0, ay0);
+
+			// Non-zero origin crop with x1/y1 within bounds.
+			t.rect[0] = 4.0f; t.rect[1] = 2.0f; t.rect[2] = 12.0f; t.rect[3] = 10.0f;
+			Assert::IsTrue(t.HasRect());
+			Assert::IsTrue(t.ActiveSize(aw, ah, &ax0, &ay0));
+			Assert::AreEqual(8, aw);
+			Assert::AreEqual(8, ah);
+			Assert::AreEqual(4, ax0);
+			Assert::AreEqual(2, ay0);
+
+			// Padded 3840x2176 decode surface cropped to active 3840x2160 must NOT trip the 8K bypass.
+			NetRunInputs padded;
+			padded.textures["HOOKED"] = dummy.Ref();
+			padded.textures["HOOKED"].width = 3840;
+			padded.textures["HOOKED"].height = 2176;
+			padded.textures["HOOKED"].rect[2] = 3840.0f;
+			padded.textures["HOOKED"].rect[3] = 2160.0f;
+			const ResolvedInputs rp = ResolveInputs(pkg, padded);
+			Assert::IsTrue(rp.ok && !rp.bypass, W(rp.reason).c_str());
+
+			// skipSizeBypass lets internal POST_KERNEL RGB helpers run on DCI-width SCALER_OUT after source check.
+			NetRunInputs dci;
+			dci.textures["HOOKED"] = dummy.Ref();
+			dci.textures["HOOKED"].width = 4096;
+			dci.textures["HOOKED"].height = 2160;
+			Assert::IsTrue(ResolveInputs(pkg, dci, false).bypass);
+			const ResolvedInputs rSkip = ResolveInputs(pkg, dci, true);
+			Assert::IsTrue(rSkip.ok && !rSkip.bypass);
+
+			// Malformed rects (fractional, flipped, zero-area, negative, out-of-bounds, non-finite) refuse with "fractional".
+			const float badRects[][4] = {
+				{ 0.5f, 0.0f, 8.0f, 8.0f },
+				{ 10.0f, 0.0f, 4.0f, 8.0f },
+				{ 4.0f, 2.0f, 4.0f, 8.0f },
+				{ -2.0f, 0.0f, 8.0f, 8.0f },
+				{ 0.0f, 0.0f, 17.0f, 8.0f },
+				{ NAN, 0.0f, 8.0f, 8.0f },
+			};
+			for (size_t k = 0; k < sizeof(badRects) / sizeof(badRects[0]); ++k)
+			{
+				NetRunInputs bad;
+				bad.textures["HOOKED"] = dummy.Ref();
+				for (int c = 0; c < 4; ++c) bad.textures["HOOKED"].rect[c] = badRects[k][c];
+				const ResolvedInputs rb = ResolveInputs(pkg, bad);
+				Assert::IsFalse(rb.ok);
+				Assert::IsTrue(rb.reason.find("fractional") != std::string::npos, W(rb.reason).c_str());
+			}
+
+			// Neighbour validation compares active sizes rather than padded allocations.
+			NetPackage motionPkg = pkg;
+			motionPkg.contract.inputs = { "HOOKED", "VPNN_PREV", "VPNN_NEXT", "VPNN_MASK" };
+			motionPkg.contract.neighbours = true;
+			CpuTexture nb(8, 8, 1), mask(8, 8, 2);
+			NetRunInputs mi;
+			mi.textures["HOOKED"] = dummy.Ref();
+			mi.textures["HOOKED"].rect[0] = 2.0f; mi.textures["HOOKED"].rect[1] = 2.0f;
+			mi.textures["HOOKED"].rect[2] = 10.0f; mi.textures["HOOKED"].rect[3] = 10.0f;
+			mi.textures["VPNN_PREV"] = nb.Ref();
+			mi.textures["VPNN_NEXT"] = nb.Ref();
+			mi.textures["VPNN_MASK"] = mask.Ref();
+			const ResolvedInputs rm = ResolveInputs(motionPkg, mi);
+			Assert::IsTrue(rm.ok && !rm.neighbourFallback, W(rm.reason).c_str());
+			mi.textures["VPNN_PREV"] = dummy.Ref();
+			Assert::IsFalse(ResolveInputs(motionPkg, mi).ok);
+
+			// CpuNetExecutor crops active sub-rects before mirroring at edges, matching an exact-size plane.
+			CpuTexture full = SyntheticPlane(12, 9);
+			const int cx0 = 2, cy0 = 3, cw = 7, ch = 5;
+			CpuTexture exact(cw, ch, 1);
+			for (int y = 0; y < ch; ++y)
+				for (int x = 0; x < cw; ++x)
+					exact.rgba[(static_cast<size_t>(y) * cw + x) * 4] = full.At(cx0 + x, cy0 + y);
+			CpuNetExecutor exCrop, exExact;
+			std::string err;
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			Assert::IsTrue(exCrop.Prepare(NetDeviceContext(), pkg, pp, &err), W(err).c_str());
+			Assert::IsTrue(exExact.Prepare(NetDeviceContext(), pkg, pp, &err), W(err).c_str());
+			NetRunInputs inCrop, inExact;
+			inCrop.textures["HOOKED"] = full.Ref();
+			inCrop.textures["HOOKED"].rect[0] = static_cast<float>(cx0);
+			inCrop.textures["HOOKED"].rect[1] = static_cast<float>(cy0);
+			inCrop.textures["HOOKED"].rect[2] = static_cast<float>(cx0 + cw);
+			inCrop.textures["HOOKED"].rect[3] = static_cast<float>(cy0 + ch);
+			inExact.textures["HOOKED"] = exact.Ref();
+			NetTexture outCrop, outExact;
+			Assert::IsTrue(exCrop.Run(NetDeviceContext(), inCrop, outCrop, &err), W(err).c_str());
+			Assert::IsTrue(exExact.Run(NetDeviceContext(), inExact, outExact, &err), W(err).c_str());
+			Assert::AreEqual(cw, outCrop.width);
+			Assert::AreEqual(ch, outCrop.height);
+			for (int y = 0; y < ch; ++y)
+				for (int x = 0; x < cw; ++x)
+					Assert::AreEqual(exExact.Output().At(x, y), exCrop.Output().At(x, y), 1e-6f);
+		}
+
+		TEST_METHOD(RgbLumaDeltaNonFiniteFirewallMatchesThePass)
+		{
+			// GlslMini hex literals, bitwise operators, floatBitsToUint/uintBitsToFloat and IEEE min/max/clamp.
+			Glsl::Program bitProg;
+			std::string err;
+			const char* bitSrc =
+				"vec4 hook() {\n"
+				"    uint bits = floatBitsToUint(-1.25);\n"
+				"    bool finiteOk = (bits & 0x7f800000u) != 0x7f800000u;\n"
+				"    uint m = ((0x00f0u | 0x000fu) ^ 0x00ffu) + (1u << 3u) - (16u >> 2u);\n"
+				"    float rt = uintBitsToFloat(bits);\n"
+				"    float nanVal = uintBitsToFloat(0x7fc00000u);\n"
+				"    return vec4(finiteOk ? rt : 0.0, float(m), min(nanVal, 0.5), clamp(nanVal, 0.25, 0.75));\n"
+				"}\n";
+			Assert::IsTrue(bitProg.Parse(bitSrc, &err), W(err).c_str());
+			Glsl::Context bitCtx;
+			bitCtx.externs.resize(bitProg.Externs().size());
+			Glsl::Value br;
+			Assert::IsTrue(bitProg.Call("hook", bitCtx, br), W(bitCtx.error).c_str());
+			Assert::AreEqual(-1.25f, br.f[0], 1e-6f);
+			Assert::AreEqual(4.0f, br.f[1], 1e-6f);
+			Assert::AreEqual(0.5f, br.f[2], 1e-6f);
+			Assert::AreEqual(0.25f, br.f[3], 1e-6f);
+
+			// Non-finite luma deltas and non-finite RGB channels match between AddLumaDeltaToRgb and kRgbLumaDeltaPass.
+			const int w = 4, h = 1;
+			const std::vector<float> orig = {
+				0.40f, 0.50f, 0.60f, 1.00f,
+				0.25f, 0.50f, 0.75f, 0.80f,
+				NAN, -INFINITY, 0.40f, 0.50f,
+				0.95f, 0.50f, 0.10f, 1.00f,
+			};
+			const std::vector<float> lb = { 0.50f, INFINITY, 0.30f, 0.50f };
+			const std::vector<float> la = { NAN, 0.55f, 0.42f, 0.60f };
+
+			std::vector<float> rgbaClamp = orig;
+			RgbDeltaOptions optClamp;
+			optClamp.clampToUnit = true;
+			optClamp.deltaScale = kLimitedToFullDeltaScale;
+			AddLumaDeltaToRgb(lb.data(), la.data(), w, rgbaClamp.data(), w * 4, 4, w, h, optClamp);
+			for (int c = 0; c < 4; ++c)
+			{
+				Assert::AreEqual(orig[c], rgbaClamp[c], 1e-7f);
+				Assert::AreEqual(orig[4 + c], rgbaClamp[4 + c], 1e-7f);
+			}
+			for (int x = 0; x < w; ++x)
+				for (int c = 0; c < 3; ++c)
+					Assert::IsTrue(std::isfinite(rgbaClamp[x * 4 + c]) && rgbaClamp[x * 4 + c] >= 0.0f && rgbaClamp[x * 4 + c] <= 1.0f);
+
+			ParseResult pr = ParseShaderText(kRgbLumaDeltaPass, "rgb_luma_delta_nonfinite");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+			CpuTexture rgb = CpuTexture::FromPlane(w, h, 4, orig.data());
+			CpuTexture lbT = CpuTexture::FromPlane(w, h, 1, lb.data());
+			CpuTexture laT = CpuTexture::FromPlane(w, h, 1, la.data());
+			CpuNetExecutor ex;
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			Assert::IsTrue(ex.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+			NetRunInputs in;
+			in.textures["HOOKED"] = rgb.Ref();
+			in.textures["LUMA_BEFORE"] = lbT.Ref();
+			in.textures["LUMA_AFTER"] = laT.Ref();
+			in.params["vp_delta_scale"] = kLimitedToFullDeltaScale;
+			in.params["vp_clamp_unit"] = 1.0;
+			NetTexture out;
+			Assert::IsTrue(ex.Run(NetDeviceContext(), in, out, &err), W(err).c_str());
+			for (int x = 0; x < w; ++x)
+				for (int ch = 0; ch < 4; ++ch)
+					Assert::AreEqual(rgbaClamp[x * 4 + ch], ex.Output().At(x, 0, ch), 1e-6f);
+
+			// Unclamped mode still firewalls NaN/Inf luma deltas on finite RGB pixels.
+			std::vector<float> rgbaFree = orig;
+			RgbDeltaOptions optFree;
+			optFree.clampToUnit = false;
+			optFree.deltaScale = kLimitedToFullDeltaScale;
+			AddLumaDeltaToRgb(lb.data(), la.data(), w, rgbaFree.data(), w * 4, 4, w, h, optFree);
+			in.params["vp_clamp_unit"] = 0.0;
+			Assert::IsTrue(ex.Run(NetDeviceContext(), in, out, &err), W(err).c_str());
+			for (int x = 0; x < 2; ++x)
+				for (int ch = 0; ch < 4; ++ch)
+				{
+					Assert::AreEqual(orig[x * 4 + ch], rgbaFree[x * 4 + ch], 1e-7f);
+					Assert::AreEqual(rgbaFree[x * 4 + ch], ex.Output().At(x, 0, ch), 1e-6f);
+				}
+
+			// kLumaFromRgbPass firewalls non-finite dot products to 0 before applying rangeScale/rangeOffset.
+			ParseResult lpr = ParseShaderText(kLumaFromRgbPass, "luma_from_rgb_nonfinite");
+			Assert::IsTrue(lpr.ok, W(lpr.error).c_str());
+			CpuNetExecutor lex;
+			Assert::IsTrue(lex.Prepare(NetDeviceContext(), lpr.package, pp, &err), W(err).c_str());
+			NetRunInputs lin;
+			lin.textures["HOOKED"] = rgb.Ref();
+			lin.params["vp_range_scale"] = kFullToLimitedScale;
+			lin.params["vp_range_offset"] = kFullToLimitedOffset;
+			Assert::IsTrue(lex.Run(NetDeviceContext(), lin, out, &err), W(err).c_str());
+			Assert::IsTrue(std::isfinite(lex.Output().At(2, 0)));
+			Assert::AreEqual(kFullToLimitedOffset, lex.Output().At(2, 0), 1e-6f);
+		}
+
+		TEST_METHOD(TexOffLinearSamplingAndCommentBoundaries)
+		{
+			// Fractional HOOKED_texOff requires linear filtering.
+			const ParseResult frac = ParseShaderText(
+				"//!DESC frac\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"vec4 hook() { return HOOKED_texOff(vec2(0.5, 0.0)); }\n", "frac_texoff");
+			Assert::IsTrue(frac.ok, W(frac.error).c_str());
+			Assert::IsTrue(frac.package.contract.usesLinearSampling);
+			NetCapabilities caps;
+			caps.renderableRgba32f = true;
+			{
+				NetPackage p = frac.package;
+				p.fingerprint.intermediate = TexFormat::Rgba32f;
+				Assert::IsFalse(CheckCapabilities(p, caps).ok);
+				caps.linearRgba32f = true;
+				Assert::IsTrue(CheckCapabilities(p, caps).ok);
+			}
+
+			// Non-hooked NAME_texOff(vec2(0.0)) samples a potentially different-size texture and needs linear filtering.
+			const ParseResult otherOff = ParseShaderText(
+				"//!DESC half\n//!HOOK LUMA\n//!BIND HOOKED\n//!SAVE H0\n"
+				"//!WIDTH HOOKED.w 2 /\n//!HEIGHT HOOKED.h 2 /\n//!COMPONENTS 1\n\n"
+				"vec4 hook() { return texelFetch(HOOKED_raw, ivec2(0), 0); }\n\n"
+				"//!DESC out\n//!HOOK LUMA\n//!BIND HOOKED\n//!BIND H0\n//!COMPONENTS 1\n\n"
+				"vec4 hook() { return H0_texOff(vec2(0.0)); }\n", "other_texoff");
+			Assert::IsTrue(otherOff.ok, W(otherOff.error).c_str());
+			Assert::IsTrue(otherOff.package.contract.usesLinearSampling);
+
+			// Commented-out _tex / _texOff and look-alike identifiers do NOT mark linear sampling.
+			const ParseResult commented = ParseShaderText(
+				"//!DESC exact\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"// HOOKED_tex(vec2(0.5)) and HOOKED_texOff(vec2(0.25))\n"
+				"/* OTHER_tex(vec2(0.1))\n   HOOKED_texOff(vec2(1.0, 0.0)) */\n"
+				"float my_HOOKED_tex(float v) { return v; }\n"
+				"float HOOKED_texOff_helper(float v) { return v; }\n"
+				"vec4 hook() {\n"
+				"    float v = texelFetch(HOOKED_raw, ivec2(gl_FragCoord.xy), 0).x * HOOKED_mul;\n"
+				"    return vec4(HOOKED_texOff_helper(my_HOOKED_tex(v)), 0.0, 0.0, 1.0);\n"
+				"}\n", "comment_only_tex");
+			Assert::IsTrue(commented.ok, W(commented.error).c_str());
+			Assert::IsFalse(commented.package.contract.usesLinearSampling);
+		}
+
+		TEST_METHOD(NetSlotClearsStaleEntriesOnSwitchAndDegradedRefusal)
+		{
+			FallbackStatus::Registry registry;
+			NetBypassSet bypass(registry);
+			CpuNetExecutor cpu;
+			NetSlot slot(cpu, bypass);
+			const NetPackage pkg1 = SyntheticPackage();
+			NetRuntimeContext ctx = ContextMatching(pkg1);
+			ctx.policy.upstreamKey = Requirement::IfDeclared;
+			Assert::IsTrue(slot.Load(NetDeviceContext(), pkg1, ctx));
+
+			// Frame 1: missing label records nets: degraded for T_tiny.
+			CpuTexture in = SyntheticPlane(6, 4);
+			NetRunInputs inputs;
+			inputs.textures["HOOKED"] = in.Ref();
+			NetTexture out;
+			Assert::IsTrue(slot.Run(NetDeviceContext(), inputs, out));
+			Assert::IsTrue(registry.Heading().find("nets: degraded (T_tiny:") != std::string::npos);
+
+			// Frame 2: per-frame refusal must clear stale nets: degraded so the net is not listed in both buckets.
+			Assert::IsFalse(slot.Run(NetDeviceContext(), NetRunInputs(), out));
+			Assert::IsTrue(registry.Heading().find("nets: degraded") == std::string::npos, W(registry.Heading()).c_str());
+			Assert::IsTrue(registry.Heading().find("nets: bypassed (T_tiny: no HOOKED texture)") != std::string::npos);
+
+			// Frame 3: back to degraded, then switch the slot to a second package T_other.
+			Assert::IsTrue(slot.Run(NetDeviceContext(), inputs, out));
+			Assert::IsTrue(registry.Heading().find("nets: degraded (T_tiny:") != std::string::npos);
+			const ParseResult pr2 = ParseShaderText(SyntheticShader(), "T_other");
+			Assert::IsTrue(pr2.ok);
+			NetRuntimeContext badCtx = ctx;
+			badCtx.labelSchema = "vpnn-labels-v99";
+			Assert::IsFalse(slot.Load(NetDeviceContext(), pr2.package, badCtx));
+			Assert::IsTrue(registry.Heading().find("T_tiny") == std::string::npos, W(registry.Heading()).c_str());
+			Assert::IsTrue(registry.Heading().find("nets: bypassed (T_other:") != std::string::npos);
+			Assert::IsTrue(slot.Load(NetDeviceContext(), pr2.package, ctx));
+			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
+			Assert::IsTrue(slot.Intermediate() == TexFormat::Rgba32f);
+
+			// ExtractConvLayers refuses gated conv groups with missing gateTile or mismatched taps without stale carryover.
+			const ParseResult badGated = ParseShaderText(
+				"//!DESC g0\n//!HOOK LUMA\n//!BIND F0\n//!BIND VPNNGATED\n//!SAVE G0\n//!COMPONENTS 4\n\n"
+				"ivec2 mi(ivec2 p, ivec2 s) { p = abs(p); return (s - 1) - abs((s - 1) - p); }\n"
+				"vec4 hook() {\n"
+				"    ivec2 o = ivec2(gl_FragCoord.xy);\n"
+				"    if (texelFetch(VPNNGATED_raw, o / 8, 0).x <= 0.0) return vec4(0.0);\n"
+				"    ivec2 s = ivec2(F0_size);\n"
+				"    vec4 r = vec4(0.1, 0.2, 0.3, 0.4);\n"
+				"    r += mat4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1) * texelFetch(F0_raw, mi(o + ivec2(0, 0), s), 0);\n"
+				"    return max(r, vec4(0.0));\n"
+				"}\n\n"
+				"//!DESC out\n//!HOOK LUMA\n//!BIND HOOKED\n//!BIND G0\n//!COMPONENTS 1\n\n"
+				"vec4 hook() { return texelFetch(G0_raw, ivec2(0), 0); }\n", "bad_gated_conv");
+			Assert::IsTrue(badGated.ok, W(badGated.error).c_str());
+			Assert::AreEqual(size_t(0), ExtractConvLayers(badGated.package).size());
+		}
+
+		TEST_METHOD(StageWriteMulOutputScaleAndClassicLocaleRpn)
+		{
+			// Pass 0 writes the hooked stage without //!SAVE: Pass 1 must see HOOKED_mul == 1.0 (not input mul twice),
+			// and outputScale on a 1-component output pass scales channel 0 while leaving alpha at 1.0.
+			const ParseResult pr = ParseShaderText(
+				"//!DESC stage0\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float v = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    return vec4(v + 0.1, 0.0, 0.0, 1.0);\n"
+				"}\n\n"
+				"//!DESC stage1\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float v = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    return vec4(v, 0.0, 0.0, 1.0);\n"
+				"}\n", "stage_mul_net");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+			CpuNetExecutor ex;
+			std::string err;
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			pp.outputScale = 0.5f;
+			Assert::IsTrue(ex.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+			CpuTexture src(2, 2, 1);
+			for (size_t i = 0; i < src.rgba.size(); i += 4) src.rgba[i] = 0.2f;
+			NetRunInputs in;
+			in.textures["HOOKED"] = src.Ref();
+			in.textures["HOOKED"].mul = 2.0f;
+			NetTexture out;
+			Assert::IsTrue(ex.Run(NetDeviceContext(), in, out, &err), W(err).c_str());
+			Assert::AreEqual(0.25f, ex.Output().At(0, 0, 0), 1e-6f, L"((0.2 * 2.0) + 0.1) * 1.0 * 0.5");
+			Assert::AreEqual(1.0f, ex.Output().At(0, 0, 3), 1e-6f, L"alpha is not scaled by outputScale on 1-comp pass");
+
+			// Partial-neighbour fallback (VPNN_PREV absent while VPNN_NEXT/VPNN_MASK have distinct mul)
+			// rebinds all 3 neighbours to (HOOKED, HOOKED, zeroMask) and applies (HOOKED.mul, HOOKED.mul, 1.0f).
+			const ParseResult nbPr = ParseShaderText(
+				"//!DESC nb fallback mul\n//!HOOK LUMA\n//!BIND HOOKED\n//!BIND VPNN_PREV\n//!BIND VPNN_NEXT\n//!BIND VPNN_MASK\n//!COMPONENTS 1\n\n"
+				"vec4 hook() {\n"
+				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+				"    float h = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+				"    float pr = texelFetch(VPNN_PREV_raw, p, 0).x * VPNN_PREV_mul;\n"
+				"    float nx = texelFetch(VPNN_NEXT_raw, p, 0).x * VPNN_NEXT_mul;\n"
+				"    float mk = texelFetch(VPNN_MASK_raw, p, 0).w * VPNN_MASK_mul;\n"
+				"    return vec4(0.25 * (h + pr + nx) + 0.1 * mk, 0.0, 0.0, 1.0);\n"
+				"}\n", "nb_fallback_mul");
+			Assert::IsTrue(nbPr.ok, W(nbPr.error).c_str());
+			NetPackage nbPkg = nbPr.package;
+			nbPkg.contract.neighbours = true;
+			CpuNetExecutor nbEx;
+			NetPrepareParams nbPp;
+			nbPp.intermediate = TexFormat::Rgba32f;
+			Assert::IsTrue(nbEx.Prepare(NetDeviceContext(), nbPkg, nbPp, &err), W(err).c_str());
+			CpuTexture nbNext(2, 2, 1), nbMask(2, 2, 2);
+			for (size_t i = 0; i < nbNext.rgba.size(); i += 4) nbNext.rgba[i] = 0.2f;
+			NetRunInputs nbIn;
+			nbIn.state.neighboursValid = true;
+			nbIn.textures["HOOKED"] = src.Ref();
+			nbIn.textures["HOOKED"].mul = 2.0f;
+			nbIn.textures["VPNN_NEXT"] = nbNext.Ref();
+			nbIn.textures["VPNN_NEXT"].mul = 4.0f;
+			nbIn.textures["VPNN_MASK"] = nbMask.Ref();
+			nbIn.textures["VPNN_MASK"].mul = 8.0f;
+			Assert::IsTrue(ResolveInputs(nbPkg, nbIn).neighbourFallback);
+			NetTexture nbOut;
+			Assert::IsTrue(nbEx.Run(NetDeviceContext(), nbIn, nbOut, &err), W(err).c_str());
+			Assert::AreEqual(0.40f, nbEx.Output().At(0, 0, 0), 1e-6f, L"0.25 * (0.4 + 0.4 + 0.4) + 0.1 * 1.0");
+
+			// Negative operands in RPN '=' compare equal cleanly.
+			auto lookup = [](const std::string&, char, int& v) { v = 16; return true; };
+			int rpnOut = 0;
+			Assert::IsTrue(EvalSizeExpr("0 5 - 0 5 - = 16 *", lookup, rpnOut, &err), W(err).c_str());
+			Assert::AreEqual(16, rpnOut);
+		}
 	};
 
 	// The kit-compatible settings hashes (U3) and the VP stamp sidecar (tools/net_stamp.py).

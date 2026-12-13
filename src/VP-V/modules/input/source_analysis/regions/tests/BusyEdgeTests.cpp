@@ -69,5 +69,30 @@ namespace VideoProcessorTest
 			Assert::AreEqual(160.0f, m[static_cast<size_t>(4) * w + 4], 1e-3f);
 			Assert::AreEqual(0.0f, m[static_cast<size_t>(4) * w + 1]);
 		}
+		TEST_METHOD(CroppedBusyShareNormalisesByActivePixelsAndIgnoresBars)
+		{
+			const int w = 32, h = 48;
+			std::vector<float> p(static_cast<size_t>(w) * h, 0.0f);
+			for (int y = 0; y < 15; ++y)
+				for (int x = 0; x < w; ++x) p[static_cast<size_t>(y) * w + x] = ((x + y) & 1) ? 900.0f : 0.0f;
+			for (int x = 0; x < w; ++x) p[static_cast<size_t>(15) * w + x] = (x & 1) ? 20.0f : 10.0f;
+			for (int y = 16; y < 33; ++y)
+				for (int x = 0; x < w; ++x) p[static_cast<size_t>(y) * w + x] = 10.0f;
+			for (int y = 33; y < h; ++y)
+				for (int x = 0; x < w; ++x) p[static_cast<size_t>(y) * w + x] = ((x + y) & 1) ? 800.0f : 0.0f;
+			RegionEvidence::BusyEdge::PlaneGroup g; g.w = w; g.h = h; g.n = 1; g.comp[0] = p.data();
+			const std::vector<float> c = RegionEvidence::BusyEdge::BusyShare(g, 16, 2.0f, 2.0f, 0, 15, w, 33);
+			Assert::AreEqual(size_t(2 * 3), c.size());
+			Assert::AreEqual(1.0f, c[0], 1e-6f, L"1 active noisy row in cell (0,0) normalises by 16 active px, not 256");
+			Assert::AreEqual(1.0f, c[1], 1e-6f);
+			Assert::AreEqual(8.0f / 256.0f, c[2], 1e-6f, L"only y=16 odd-x taps active noisy y=15 (8/256)");
+			Assert::AreEqual(8.0f / 256.0f, c[3], 1e-6f);
+			Assert::AreEqual(0.0f, c[4], 1e-6f, L"1 active flat row in cell (0,2) ignores noisy bottom bar rows 33..47");
+			Assert::AreEqual(0.0f, c[5], 1e-6f);
+			const std::vector<float> fullA = RegionEvidence::BusyEdge::BusyShare(g, 16, 2.0f, 2.0f);
+			const std::vector<float> fullB = RegionEvidence::BusyEdge::BusyShare(g, 16, 2.0f, 2.0f, 0, 0, w, h);
+			Assert::AreEqual(fullA.size(), fullB.size());
+			for (size_t i = 0; i < fullA.size(); ++i) Assert::AreEqual(fullA[i], fullB[i], 1e-7f);
+		}
 	};
 }

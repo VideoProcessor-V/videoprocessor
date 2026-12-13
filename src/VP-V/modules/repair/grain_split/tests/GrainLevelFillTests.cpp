@@ -1980,5 +1980,156 @@ namespace VideoProcessorTest
 			Assert::IsFalse(ownerVpvLines.empty(),
 				L"POD2-M4 negative control: GrainSplitOwnerModule::OnStatus must still emit fallback lines on VP-V pathway");
 		}
+
+		// GLV-06 + GLV-08 regression test (CPU):
+		//   1) Format-aware ColorDepthOf resolves floating-point formats without an explicit [1, 16] color_depth
+		//      to the 10-bit analysis domain (preventing 16/32 container sample_depth misinterpretation), while
+		//      preserving 16-bit UNORM kP016 depth=16 and Q6 MatchesQ6TapLaw LaneSlot reuse.
+		//   2) TemporalHostRegistry / GrainLevelModule::TemporalForHost returns nullptr for unregistered non-null
+		//      hosts and isolates per-host fallback decisions and status lines cleanly across live hosts.
+		TEST_METHOD(FloatColorDepthTapLawAndPerHostRuntimeIsolation)
+		{
+			namespace L = GrainSplit::LevelGpu;
+			namespace RE = ::RendererExtension;
+
+			// (1) GLV-06: ColorDepthOf(bits) and ColorDepthOf(bits, fmt).
+			pl_fmt_t float16Fmt{};
+			float16Fmt.type = PL_FMT_FLOAT;
+			float16Fmt.num_components = 1;
+			float16Fmt.component_depth[0] = 16;
+
+			pl_fmt_t float32Fmt{};
+			float32Fmt.type = PL_FMT_FLOAT;
+			float32Fmt.num_components = 1;
+			float32Fmt.component_depth[0] = 32;
+
+			pl_fmt_t unorm16Fmt{};
+			unorm16Fmt.type = PL_FMT_UNORM;
+			unorm16Fmt.num_components = 1;
+			unorm16Fmt.component_depth[0] = 16;
+
+			pl_bit_encoding fp16Bits{};
+			fp16Bits.sample_depth = 16;
+			fp16Bits.color_depth = 0;
+			Assert::AreEqual(10, L::ColorDepthOf(fp16Bits, &float16Fmt),
+				L"GLV-06: FP16 plane without explicit color_depth must resolve to 10-bit analysis depth");
+
+			pl_bit_encoding fp32Bits{};
+			fp32Bits.sample_depth = 32;
+			fp32Bits.color_depth = 0;
+			Assert::AreEqual(10, L::ColorDepthOf(fp32Bits, &float32Fmt),
+				L"GLV-06: FP32 plane without explicit color_depth must resolve to 10-bit analysis depth");
+			Assert::AreEqual(10, L::ColorDepthOf(fp32Bits),
+				L"GLV-06: 1-arg ColorDepthOf must clamp sample_depth > 16 without color_depth to 10");
+
+			pl_bit_encoding fp16With12BitDomain{};
+			fp16With12BitDomain.sample_depth = 16;
+			fp16With12BitDomain.color_depth = 12;
+			Assert::AreEqual(12, L::ColorDepthOf(fp16With12BitDomain, &float16Fmt),
+				L"GLV-06: explicit color_depth=12 on float plane is preserved");
+
+			pl_bit_encoding p016Implicit{};
+			p016Implicit.sample_depth = 16;
+			p016Implicit.color_depth = 0;
+			Assert::AreEqual(16, L::ColorDepthOf(p016Implicit, &unorm16Fmt),
+				L"GLV-06: 16-bit UNORM kP016 with color_depth=0 resolves to 16");
+
+			pl_bit_encoding p016Explicit{};
+			p016Explicit.sample_depth = 16;
+			p016Explicit.color_depth = 16;
+			Assert::AreEqual(16, L::ColorDepthOf(p016Explicit, &unorm16Fmt),
+				L"GLV-06: 16-bit UNORM kP016 with color_depth=16 resolves to 16");
+
+			// CodeToEightBitOf exact ldexp scaling and MatchesQ6TapLaw kP016 compatibility.
+			Assert::AreEqual(1.0, GrainSplit::CodeToEightBitOf(8), 1e-15);
+			Assert::AreEqual(255.0 / 1023.0, GrainSplit::CodeToEightBitOf(10), 1e-15);
+			Assert::AreEqual(255.0 / 4095.0, GrainSplit::CodeToEightBitOf(12), 1e-15);
+			Assert::AreEqual(255.0 / 65535.0, GrainSplit::CodeToEightBitOf(16), 1e-15);
+			Assert::AreEqual(255.0 / 1023.0, GrainSplit::CodeToEightBitOf(32), 1e-15);
+
+			Assert::IsTrue(L::MatchesQ6TapLaw(16, 16, 16, 0, 1.0 / 65535.0),
+				L"GLV-06: kP016 (16-bit UNORM, shift 0, cu=1/65535) must match Q6 LaneSlot tap law");
+			Assert::IsTrue(L::MatchesQ6TapLaw(12, 16, 16, 4, 16.0 / 65535.0),
+				L"P012 (12-bit in 16-bit UNORM, shift 4) matches Q6 tap law");
+			Assert::IsTrue(L::MatchesQ6TapLaw(8, 16, 16, 8, 256.0 / 65535.0),
+				L"8-bit MSB-shifted in 16-bit UNORM matches Q6 tap law");
+			Assert::IsTrue(L::MatchesQ6TapLaw(8, 8, 8, 0, 1.0 / 255.0),
+				L"8-bit native UNORM matches Q6 tap law");
+			Assert::IsFalse(L::MatchesQ6TapLaw(16, 16, 16, 4, 1.0 / 65535.0),
+				L"negative control: non-zero bitShift on depth=16 must not match Q6 tap law");
+			Assert::IsFalse(L::MatchesQ6TapLaw(16, 16, 16, 0, 64.0 / 65535.0),
+				L"negative control: 10-bit codeUnit on depth=16 must not match Q6 tap law");
+
+			// (2) GLV-08: Per-host TemporalForHost and FallbackLines / decision isolation.
+			L::GrainLevelModule mod;
+			int hostA = 1;
+			int hostB = 2;
+
+			Assert::IsNull(mod.TemporalForHost(&hostA).get(),
+				L"GLV-08: unregistered non-null hostA must return nullptr, never defaultRuntime_");
+			Assert::IsNull(mod.TemporalForHost(&hostB).get(),
+				L"GLV-08: unregistered non-null hostB must return nullptr");
+			Assert::IsTrue(mod.TemporalForHost(nullptr) == mod.Temporal(),
+				L"nullptr host resolves to defaultRuntime_");
+
+			L::TemporalRuntimeConfig cfgA;
+			cfgA.mode = GrainLevel::GrainSeparationMode::Auto;
+			cfgA.params.repeatGate = false;   // engages repeatGateOffDecision on hostA only
+			mod.SetTemporalConfigForHost(&hostA, cfgA);
+
+			const std::shared_ptr<L::TemporalRuntime> rtA = mod.TemporalForHost(&hostA);
+			Assert::IsNotNull(rtA.get(), L"configured hostA has its own TemporalRuntime");
+			Assert::IsTrue(rtA != mod.Temporal(), L"hostA runtime is distinct from defaultRuntime_");
+			Assert::IsNull(mod.TemporalForHost(&hostB).get(),
+				L"GLV-08: configuring hostA must leave unregistered hostB at nullptr");
+
+			Assert::IsTrue(mod.RepeatGateOffDecision(&hostA).engaged,
+				L"hostA repeatGateOffDecision is engaged");
+			Assert::IsFalse(mod.RepeatGateOffDecision(&hostB).engaged,
+				L"GLV-08: hostB must not inherit hostA or defaultRuntime_ decisions");
+
+			const std::vector<std::string> fbA = mod.FallbackLines(&hostA);
+			const std::vector<std::string> fbB = mod.FallbackLines(&hostB);
+			bool hasRepeatOffA = false;
+			for (const std::string& s : fbA)
+				if (s.find(GrainLevel::kRepeatGateOffFallbackId) != std::string::npos)
+					hasRepeatOffA = true;
+			bool hasRepeatOffB = false;
+			for (const std::string& s : fbB)
+				if (s.find(GrainLevel::kRepeatGateOffFallbackId) != std::string::npos)
+					hasRepeatOffB = true;
+			Assert::IsTrue(hasRepeatOffA, L"FallbackLines(&hostA) surfaces hostA repeat-gate-off decision");
+			Assert::IsFalse(hasRepeatOffB, L"GLV-08: FallbackLines(&hostB) must not leak hostA fallback lines");
+
+			// Per-host decline isolation: a fill decline on hostA must show on FallbackLines(&hostA) without leaking to hostB.
+			VpSkeleton::SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			GrainMemoDemand demand;
+			demand.memo = &memo;
+			Assert::IsTrue(mod.Observe(&hostA, GrainDims(64, 48), &demand));
+			VpSkeleton::OwnerFillRequest reqA;
+			reqA.id = VpSkeleton::kP10gGrainLevel;
+			reqA.seq = 9;
+			reqA.form = VpSkeleton::AcquireForm::Gpu;
+			reqA.host = &hostA;
+			VpSkeleton::OwnerFillOutput outA;
+			Assert::IsFalse(demand.lastLevelFill.fill(reqA, memo, outA));
+			bool hasDeclA = false, hasDeclB = false;
+			for (const std::string& s : mod.FallbackLines(&hostA))
+				if (s.find(L::kDeclinedId) == 0) hasDeclA = true;
+			for (const std::string& s : mod.FallbackLines(&hostB))
+				if (s.find(L::kDeclinedId) == 0) hasDeclB = true;
+			Assert::IsTrue(hasDeclA, L"GLV-08: hostA decline surfaces in FallbackLines(&hostA)");
+			Assert::IsFalse(hasDeclB, L"GLV-08: hostA decline must not leak into FallbackLines(&hostB)");
+
+			RE::LifecycleFacts relA{};
+			relA.host = &hostA;
+			relA.kind = RE::Lifecycle::GpuReleased;
+			mod.OnLifecycle(relA);
+			Assert::IsNull(mod.TemporalForHost(&hostA).get(),
+				L"GpuReleased(&hostA) removes hostA runtime cleanly");
+			Assert::IsFalse(mod.RepeatGateOffDecision(&hostA).engaged,
+				L"detached hostA reports released decisions");
+		}
 	};
 }

@@ -41,6 +41,24 @@ namespace VideoProcessorTest
 			Assert::AreEqual(6.0, VpDebander::Strength(8.0, 10, 1.0, true, true), 1e-9, L"exact 8-bit unchanged");
 			Assert::AreEqual(0.0, VpDebander::Strength(9.6, 10, 1.0, true, true), L"true 10-bit with grain (9.6) is not debanded");
 		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandRejectsNonFiniteAndOutOfBoundsInputs)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandRejectsNonFiniteAndOutOfBoundsInputs)
+		{
+			const double qn = std::nan(""), inf = HUGE_VAL;
+			for (double b : { qn, inf, -inf }) Assert::AreEqual(0.0, VpDebander::Strength(b, 10, 0.0, true, true));
+			for (int d : { -8, 0, 17, 99 }) Assert::AreEqual(0.0, VpDebander::Strength(8.0, d, 0.0, true, false));
+			Assert::AreEqual(0.0, VpDebander::Strength(10.0, 10, qn, true, false));
+			Assert::AreEqual(6.0, VpDebander::Strength(8.0, 10, -inf, true, false), 1e-9);
+			pl_gpu_t g{}; int dt = 0; pl_dispatch dp = reinterpret_cast<pl_dispatch>(&dt);
+			pl_frame s{}, o{}; s.num_planes = 1; VpDebander::Module m; VpDebander::Params p;
+			for (double t : { qn, inf, -inf, -1.0, 0.0 }) { p.thresholdCodes = t; Assert::IsFalse(m.Apply(&g, dp, s, p, o)); }
+			Assert::AreEqual(0ull, m.Failures());
+			p.thresholdCodes = 6.0; s.num_planes = PL_MAX_PLANES + 1;
+			Assert::IsFalse(m.Apply(&g, dp, s, p, o));
+			Assert::IsTrue(m.Failures() == 1ull && m.LastApplyFailed());
+		}
 	};
 
 	TEST_CLASS(VpDebanderHookTests)
@@ -4138,6 +4156,187 @@ if (p.x < sz.x && p.y < sz.y) {
 				Assert::IsTrue(outLaneOn == outLaneOff,
 					ExtendedRangeGpuProbe::ToWide(std::string(rc.name) + ": analysis_lane=on and analysis_lane=off produce bit-identical deband output").c_str());
 			}
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandCroppedBandMemoHoldPingPongAndGrainVetoOrder)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandCroppedBandMemoHoldPingPongAndGrainVetoOrder)
+		{
+			TargetLutGpuFixture fx; Assert::IsTrue(fx.Create());
+			pl_gpu g = fx.Gpu(); pl_dispatch dp = pl_dispatch_create(fx.Log(), g);
+			struct DG { pl_dispatch d; ~DG() { if (d) pl_dispatch_destroy(&d); } } dg{ dp };
+			struct TG { pl_gpu g; pl_tex t; ~TG() { if (g && t) pl_tex_destroy(g, &t); } };
+			struct DebandGuard { pl_gpu g; VpDebander::Module& m; ~DebandGuard() { if (g) m.Release(g); } };
+			const int W = 128, H = 64, B = 16, GW = W / 16, GH = H / 16;
+			auto upSz = [&](const std::vector<int>& c, int w, int h) {
+				std::vector<uint16_t> u(c.size()); for (size_t i = 0; i < c.size(); ++i) u[i] = uint16_t(c[i] << 6);
+				pl_tex_params p{}; p.w = w; p.h = h; p.format = pl_find_named_fmt(g, "r16"); p.sampleable = true; p.initial_data = u.data();
+				return pl_tex_create(g, &p);
+			};
+			auto up = [&](const std::vector<int>& c) { return upSz(c, W, H); };
+			auto mfSz = [&](pl_tex t, int w, float y0 = 0.f, float y1 = 0.f) {
+				pl_frame f{}; f.num_planes = 1; f.planes[0].texture = t; f.planes[0].components = 1;
+				f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED; f.repr.bits = { 16, 10, 6 };
+				if (y1 > y0) f.crop = { 0.f, y0, float(w), y1 };
+				return f;
+			};
+			auto mf = [&](pl_tex t, float y0 = 0.f, float y1 = 0.f) { return mfSz(t, W, y0, y1); };
+			auto dlSz = [&](pl_tex t, int w, int h) {
+				pl_tex_params p{}; p.w = w; p.h = h; p.format = t->params.format; p.host_readable = true; p.blit_dst = true;
+				TG r{ g, pl_tex_create(g, &p) }; pl_tex_blit_params b{}; b.src = t; b.dst = r.t; pl_tex_blit(g, &b);
+				std::vector<uint16_t> u(size_t(w) * h); pl_tex_transfer_params x{}; x.tex = r.t; x.ptr = u.data();
+				Assert::IsTrue(pl_tex_download(g, &x)); return u;
+			};
+			auto dl = [&](pl_tex t) { return dlSz(t, W, H); };
+			// AUD02-DEB-01: use H_crop = 128, B = 16 -> 96 active rows (> 2 * footR = 50 px) so split_foot cannot
+			// vacuously force w = 0 everywhere; verify bright stairs (876/884), dark flat (84), and dark stairs (82/86)
+			// smooth active banding by >= 50% with two-sided border bounds <= 2.35 codes and byte-exact bars.
+			{
+				const int CW = 128, CH = 128, CB = 16;
+				auto runCase = [&](const std::vector<int>& img, int barCode, double mid, double thr, uint64_t seq, bool expectStairDrop) {
+					TG t{ g, upSz(img, CW, CH) };
+					pl_frame cf = mfSz(t.t, CW, float(CB), float(CH - CB)), o{};
+					VpvTestSupport::DebandSharedProducts sp(g, VpvTestSupport::DebandSharedProducts::kBandMemo | VpvTestSupport::DebandSharedProducts::kP11, CW, CH);
+					sp.Offer(seq, cf, &img);
+					VpDebander::Params p; p.thresholdCodes = thr; p.sequence = seq; p.memo = sp.Memo();
+					VpDebander::Module m; DebandGuard mg{ g, m };
+					Assert::IsTrue(m.Apply(g, dp, cf, p, o) && m.BandMemoHits() == 1ull);
+					const auto u = dlSz(o.planes[0].texture, CW, CH);
+					for (int x = 0; x < CW; ++x) {
+						Assert::AreEqual(double(barCode), u[size_t(CB - 1) * CW + x] / 64.0, 1e-3, L"top bar byte-exact");
+						Assert::AreEqual(double(barCode), u[size_t(CH - CB) * CW + x] / 64.0, 1e-3, L"bottom bar byte-exact");
+						const double topActive = u[size_t(CB) * CW + x] / 64.0;
+						const double botActive = u[size_t(CH - CB - 1) * CW + x] / 64.0;
+						Assert::IsTrue(std::fabs(topActive - mid) <= 2.35, L"top active border bounded without bar ring or w=0 freeze");
+						Assert::IsTrue(std::fabs(botActive - mid) <= 2.35, L"bottom active border bounded without bar ring or w=0 freeze");
+					}
+					if (expectStairDrop) {
+						double inSq = 0.0, outSq = 0.0;
+						int cnt = 0;
+						for (int y = CB + 8; y < CH - CB - 8; ++y)
+							for (int x = 16; x < CW - 16; ++x) {
+								const double di = img[size_t(y) * CW + x] - mid;
+								const double do_ = u[size_t(y) * CW + x] / 64.0 - mid;
+								inSq += di * di; outSq += do_ * do_; ++cnt;
+							}
+						Assert::IsTrue(std::sqrt(outSq / cnt) <= 0.50 * std::sqrt(inSq / cnt),
+							L"DEB-02 active staircase RMS must drop by >= 50% (defeating w=0 vacuous pass)");
+					}
+				};
+				std::vector<int> brightStair(size_t(CW) * CH, 64), darkFlat(size_t(CW) * CH, 0), darkStair(size_t(CW) * CH, 0);
+				for (int y = CB; y < CH - CB; ++y)
+					for (int x = 0; x < CW; ++x) {
+						brightStair[size_t(y) * CW + x] = ((y / 3) % 2 == 0) ? 876 : 884;
+						darkFlat[size_t(y) * CW + x] = 84;
+						darkStair[size_t(y) * CW + x] = ((y / 3) % 2 == 0) ? 82 : 86;
+					}
+				runCase(brightStair, 64, 880.0, 16.0, 701u, true);
+				runCase(darkFlat, 0, 84.0, 18.0, 702u, false);
+				runCase(darkStair, 0, 84.0, 18.0, 703u, true);
+			}
+			std::vector<int> fc(size_t(W) * H, 300), rc = fc;
+			for (int y = 0; y < H; ++y) rc[size_t(y) * W + 64] = 305;
+			TG fT{ g, up(fc) }, rT{ g, up(rc) };
+			std::vector<float> fv(GW * GH * 4, 0.f), g0(GW * GH, 0.f), g8(GW * GH, 8.f);
+			for (int i = 0; i < GW * GH; ++i) fv[i * 4 + 2] = 1.f;
+			auto mg = [&](const char* fm, const float* d) {
+				pl_tex_params p{}; p.w = GW; p.h = GH; p.format = pl_find_named_fmt(g, fm); p.sampleable = true; p.initial_data = d;
+				return pl_tex_create(g, &p);
+			};
+			TG vT{ g, mg("rgba32f", fv.data()) }, gz{ g, mg("r32f", g0.data()) }, gh{ g, mg("r32f", g8.data()) };
+			VpDebander::Module pm, vm;
+			DebandGuard pmg{ g, pm }, vmg{ g, vm };
+			VpDebander::Params hp;
+			hp.thresholdCodes = 6.0; hp.radiusScale = 16.0; hp.field = vT.t; hp.holdAlpha = 0.05; hp.grainGuard = false;
+			pl_frame o{}; hp.sequence = 9u; Assert::IsTrue(pm.Apply(g, dp, mf(fT.t), hp, o));
+			hp.sequence = 10u; Assert::IsTrue(pm.Apply(g, dp, mf(fT.t), hp, o));
+			VpDebander::Params pp = hp; pp.sequence = 11u; pp.grainGuard = true; pp.grainSplit = true;
+			Assert::IsTrue(pm.Apply(g, dp, mf(fT.t), pp, o));
+			const auto hb = pm.HeldFrames();
+			hp.sequence = 12u; Assert::IsTrue(pm.Apply(g, dp, mf(rT.t), hp, o));
+			const uint16_t c1 = dl(o.planes[0].texture)[32 * W + 64];
+			Assert::IsTrue(pm.Apply(g, dp, mf(rT.t), hp, o));
+			Assert::IsTrue(pm.HeldFrames() == hb && dl(o.planes[0].texture)[32 * W + 64] == c1);
+			VpDebander::Params vp = hp; vp.grainError = gz.t; vp.sequence = 20u;
+			Assert::IsTrue(vm.Apply(g, dp, mf(fT.t), vp, o));
+			vp.grainError = gh.t; vp.sequence = 21u;
+			Assert::IsTrue(vm.Apply(g, dp, mf(rT.t), vp, o));
+			Assert::AreEqual(305.0, dl(o.planes[0].texture)[32 * W + 64] / 64.0, 1e-3);
+			// T4-F02: 4-neighbor velocity-shear NaN/+Inf guard must veto prev_w identically to a shear >= 2.0 disocclusion.
+			{
+				std::vector<float> fvNan = fv, fvDisocc = fv;
+				const int blkC = 2 * GW + 4; // covers (64, 32)
+				fvNan[(blkC - 1) * 4 + 0] = std::numeric_limits<float>::quiet_NaN();
+				fvNan[(blkC + 1) * 4 + 2] = std::numeric_limits<float>::infinity();
+				fvDisocc[(blkC - 1) * 4 + 0] = 4.0f;
+				TG vNan{ g, mg("rgba32f", fvNan.data()) }, vDis{ g, mg("rgba32f", fvDisocc.data()) };
+				VpDebander::Module mn, md; DebandGuard mng{ g, mn }, mdg{ g, md };
+				VpDebander::Params pn = hp; pn.field = vT.t; pn.sequence = 30u;
+				Assert::IsTrue(mn.Apply(g, dp, mf(fT.t), pn, o));
+				Assert::IsTrue(md.Apply(g, dp, mf(fT.t), pn, o));
+				pn.sequence = 31u; pn.field = vNan.t; Assert::IsTrue(mn.Apply(g, dp, mf(rT.t), pn, o));
+				const uint16_t cNan = dl(o.planes[0].texture)[32 * W + 64];
+				pn.field = vDis.t; Assert::IsTrue(md.Apply(g, dp, mf(rT.t), pn, o));
+				const uint16_t cDis = dl(o.planes[0].texture)[32 * W + 64];
+				Assert::AreEqual(cDis, cNan, L"T4-F02: NaN/+Inf neighbor velocity tap must veto prev_w identically to shear>=2.0 disocclusion");
+			}
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(DebandCroppedGuardMatchesCroppedBusyShareOracle)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DebandCroppedGuardMatchesCroppedBusyShareOracle)
+		{
+			TargetLutGpuFixture fx; Assert::IsTrue(fx.Create());
+			pl_gpu g = fx.Gpu(); pl_dispatch dp = pl_dispatch_create(fx.Log(), g);
+			struct DG { pl_dispatch d; ~DG() { if (d) pl_dispatch_destroy(&d); } } dg{ dp };
+			const int W = 64, H = 64, x0 = 5, y0 = 11, x1 = 59, y1 = 49;
+			std::vector<uint16_t> raw(size_t(W) * H, uint16_t(300 << 6));
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					if (x < x0 || x >= x1 || y < y0 || y >= y1)
+						raw[size_t(y) * W + x] = uint16_t((((x + y) & 1) ? 940 : 64) << 6);
+					else if (y < 16)
+						raw[size_t(y) * W + x] = uint16_t(((x & 1) ? 312 : 300) << 6);
+				}
+			pl_tex_params tp{}; tp.w = W; tp.h = H; tp.format = pl_find_named_fmt(g, "r16"); tp.sampleable = true; tp.initial_data = raw.data();
+			pl_tex lt = pl_tex_create(g, &tp); Assert::IsNotNull(lt);
+			struct TG { pl_gpu g; pl_tex t; ~TG() { if (g && t) pl_tex_destroy(g, &t); } } tg{ g, lt };
+			pl_frame f{}, out{}; f.num_planes = 1; f.planes[0].texture = lt; f.planes[0].components = 1;
+			f.repr.sys = PL_COLOR_SYSTEM_BT_709; f.repr.levels = PL_COLOR_LEVELS_LIMITED; f.repr.bits = { 16, 10, 6 };
+			f.crop = { float(x0), float(y0), float(x1), float(y1) };
+			VpDebander::Params p; p.thresholdCodes = 16.0; p.colorDepth = 10; p.grainGuard = true; p.grainSplit = false;
+			VpDebander::Module m;
+			struct DebandGuard { pl_gpu g; VpDebander::Module& m; ~DebandGuard() { if (g) m.Release(g); } } mg{ g, m };
+			Assert::IsTrue(m.Apply(g, dp, f, p, out));
+			const double cu = 64.0 / 65535.0;
+			const float lapMin = static_cast<float>(GrainPreserve::GuardLaplacianCodes(16.0, 10) * cu);
+			const float extMin = static_cast<float>(GrainPreserve::GuardExtremumCodes(16.0, 10) * cu);
+			std::vector<float> norm(raw.size());
+			for (size_t i = 0; i < raw.size(); ++i) norm[i] = static_cast<float>(raw[i] / 65535.0);
+			RegionEvidence::BusyEdge::PlaneGroup pg; pg.w = W; pg.h = H; pg.n = 1; pg.comp[0] = norm.data();
+			const std::vector<float> want = RegionEvidence::BusyEdge::BusyShare(pg, 16, lapMin, extMin, x0, y0, x1, y1);
+			pl_tex gt = m.GuardTextureForTest(0, 0); Assert::IsNotNull(gt);
+			const int gw = W / 16, gh = H / 16;
+			pl_tex_params rp{}; rp.w = gw; rp.h = gh; rp.format = gt->params.format; rp.host_readable = true; rp.blit_dst = true;
+			TG rTex{ g, pl_tex_create(g, &rp) }; pl_tex_blit_params bp{}; bp.src = gt; bp.dst = rTex.t; pl_tex_blit(g, &bp);
+			std::vector<uint8_t> bytes(size_t(gw) * gh * gt->params.format->texel_size);
+			pl_tex_transfer_params dlp{}; dlp.tex = rTex.t; dlp.ptr = bytes.data(); Assert::IsTrue(pl_tex_download(g, &dlp));
+			auto rd = [&](size_t i) -> float {
+				const uint8_t* q = bytes.data() + i * gt->params.format->texel_size;
+				if (gt->params.format->component_depth[0] == 32) { float v; std::memcpy(&v, q, 4); return v; }
+				uint16_t h16; std::memcpy(&h16, q, 2);
+				const int e = (h16 >> 10) & 31, mn = h16 & 1023;
+				const float v = e == 0 ? std::ldexp(float(mn), -24) : std::ldexp(float(mn + 1024), e - 25);
+				return (h16 & 0x8000) ? -v : v;
+			};
+			for (size_t i = 0; i < want.size(); ++i) Assert::AreEqual(want[i], rd(i), 2e-3f);
+			Assert::AreEqual(1.0f, want[1], 1e-6f);
+			Assert::AreEqual(0.0f, want[3 * gw + 1], 1e-6f);
+			pl_tex_params op{}; op.w = W; op.h = H; op.format = out.planes[0].texture->params.format; op.host_readable = true; op.blit_dst = true;
+			TG oTex{ g, pl_tex_create(g, &op) }; pl_tex_blit_params ob{}; ob.src = out.planes[0].texture; ob.dst = oTex.t; pl_tex_blit(g, &ob);
+			std::vector<uint16_t> outU(size_t(W) * H); pl_tex_transfer_params ox{}; ox.tex = oTex.t; ox.ptr = outU.data(); Assert::IsTrue(pl_tex_download(g, &ox));
+			Assert::AreEqual(312.0, outU[size_t(y0) * W + 21] / 64.0, 1e-3);
 		}
 	};
 }

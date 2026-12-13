@@ -1091,5 +1091,74 @@ namespace GrainSplitV3TestsNs
 				Require(static_cast<double>(agree) >= 0.995 * static_cast<double>(blocks), total);
 			}
 		}
+
+		// GSP-04: Opt-in anisotropic horizontal scaleX scales horizontal fine/base/low taps independently of vertical scale,
+		// while scaleX == 0.0 (default) and scaleX == scale remain bit-identical to isotropic Compute.
+		TEST_METHOD(AnisotropicScaleXSeparatesHorizontalAndVerticalBandRadii)
+		{
+			const int w = 96, h = 64, B = 16;
+			const GrainSplit::Params p = GrainSplit::DefaultParams();
+
+			auto maxPlaneDiff = [](const Plane& a, const Plane& b) {
+				double m = 0.0;
+				for (size_t i = 0; i < a.v.size(); ++i)
+					m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+				return m;
+			};
+
+			// 1. 2D textured plane: scaleX == 0.0 and scaleX == scale are bit-identical to 5-arg isotropic Compute,
+			// and anisotropic Compute preserves exact clean + grain == y and base + d1 + d2 == y identities.
+			Plane y2d(w, h);
+			for (int yy = 0; yy < h; ++yy)
+				for (int xx = 0; xx < w; ++xx)
+					y2d.at(xx, yy) = 420.0 + 35.0 * std::sin(0.55 * xx) * std::cos(0.45 * yy) + ((xx >= 48) ? 90.0 : 0.0);
+
+			const GrainSplit::Split isoDefault = GrainSplit::Compute(y2d, 1.0, B, p, false);
+			const GrainSplit::Split isoZero = GrainSplit::Compute(y2d, 1.0, B, p, false, 0.0);
+			const GrainSplit::Split isoEqual = GrainSplit::Compute(y2d, 1.0, B, p, false, 1.0);
+			Require(isoZero.base.v == isoDefault.base.v && isoZero.d1.v == isoDefault.d1.v &&
+				isoZero.clean.v == isoDefault.clean.v && isoZero.grain.v == isoDefault.grain.v &&
+				isoZero.N == isoDefault.N, "scaleX=0.0 is bit-identical to default isotropic Compute");
+			Require(isoEqual.base.v == isoDefault.base.v && isoEqual.d1.v == isoDefault.d1.v &&
+				isoEqual.clean.v == isoDefault.clean.v && isoEqual.N == isoDefault.N,
+				"scaleX==scale is bit-identical to default isotropic Compute");
+
+			const GrainSplit::Split aniso2d = GrainSplit::Compute(y2d, 1.0, B, p, false, 2.0);
+			double maxRecErr = 0.0, maxBandSumErr = 0.0;
+			for (size_t i = 0; i < y2d.v.size(); ++i)
+			{
+				maxRecErr = (std::max)(maxRecErr, std::fabs((aniso2d.clean.v[i] + aniso2d.grain.v[i]) - y2d.v[i]));
+				maxBandSumErr = (std::max)(maxBandSumErr, std::fabs((aniso2d.base.v[i] + aniso2d.d1.v[i] + aniso2d.d2.v[i]) - y2d.v[i]));
+			}
+			Require(maxRecErr <= 1e-11 && maxBandSumErr <= 1e-11, "anisotropic Compute preserves exact reconstruction identities");
+
+			// 2. 1D horizontal-only signal yH(x): vertical blur is identity, so (scale=1.0, scaleX=2.0) bands match isotropic scale=2.0.
+			Plane yH(w, h);
+			for (int yy = 0; yy < h; ++yy)
+				for (int xx = 0; xx < w; ++xx)
+					yH.at(xx, yy) = 400.0 + (xx >= 48 ? 160.0 : 0.0) + 24.0 * std::sin(0.75 * xx);
+			const GrainSplit::Split hAniso = GrainSplit::Compute(yH, 1.0, B, p, false, 2.0);
+			const GrainSplit::Split hIso1 = GrainSplit::Compute(yH, 1.0, B, p, false);
+			const GrainSplit::Split hIso2 = GrainSplit::Compute(yH, 2.0, B, p, false);
+			Require(maxPlaneDiff(hAniso.base, hIso2.base) < 1e-10 && maxPlaneDiff(hAniso.d1, hIso2.d1) < 1e-10 &&
+				maxPlaneDiff(hAniso.d2, hIso2.d2) < 1e-10 && maxPlaneDiff(hAniso.d3, hIso2.d3) < 1e-10,
+				"horizontal-only signal: (scale=1.0, scaleX=2.0) bands match isotropic scale=2.0");
+			Require(maxPlaneDiff(hAniso.base, hIso1.base) > 20.0 && maxPlaneDiff(hAniso.d1, hIso1.d1) > 20.0,
+				"negative control: horizontal-only signal under scaleX=2.0 differs from isotropic scale=1.0 by >20 codes");
+
+			// 3. 1D vertical-only signal yV(y): horizontal blur is identity, so (scale=1.0, scaleX=2.0) bands match isotropic scale=1.0.
+			Plane yV(w, h);
+			for (int yy = 0; yy < h; ++yy)
+				for (int xx = 0; xx < w; ++xx)
+					yV.at(xx, yy) = 400.0 + (yy >= 32 ? 160.0 : 0.0) + 24.0 * std::sin(0.75 * yy);
+			const GrainSplit::Split vAniso = GrainSplit::Compute(yV, 1.0, B, p, false, 2.0);
+			const GrainSplit::Split vIso1 = GrainSplit::Compute(yV, 1.0, B, p, false);
+			const GrainSplit::Split vIso2 = GrainSplit::Compute(yV, 2.0, B, p, false);
+			Require(maxPlaneDiff(vAniso.base, vIso1.base) < 1e-10 && maxPlaneDiff(vAniso.d1, vIso1.d1) < 1e-10 &&
+				maxPlaneDiff(vAniso.d2, vIso1.d2) < 1e-10 && maxPlaneDiff(vAniso.d3, vIso1.d3) < 1e-10,
+				"vertical-only signal: (scale=1.0, scaleX=2.0) bands match isotropic scale=1.0");
+			Require(maxPlaneDiff(vAniso.base, vIso2.base) > 20.0 && maxPlaneDiff(vAniso.d1, vIso2.d1) > 20.0,
+				"negative control: vertical-only signal under (scale=1.0, scaleX=2.0) differs from isotropic scale=2.0 by >20 codes");
+		}
 	};
 }

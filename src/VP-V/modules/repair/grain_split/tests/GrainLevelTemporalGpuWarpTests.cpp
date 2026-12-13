@@ -2159,5 +2159,696 @@ if (p.x < textureSize(src, 0).x && p.y < textureSize(src, 0).y)
 					"MEDIUM-3 negative control: unmasked static letterbox bars flood PSD flatTiles and falsely clear psdWhite");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpVsyncCadenceRepeatReplayAndNonBlockingDiagConsistency)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpVsyncCadenceRepeatReplayAndNonBlockingDiagConsistency)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Require(dev.Create(), "WARP D3D11 device creation failed");
+			ScopedSplitter splitter(dev.gpu);
+			LiveHostGrainLevelRig rig(dev.gpu);
+			ScopedTemporalEstimator asyncDiagEst(dev.gpu);
+
+			// ---- Part A (GLV-01): 2:3 VSync cadence repeats (seq 1,1 -> 2,2,2 -> 3,3) across OnSeal(seq) ----
+			{
+				constexpr int kW = 128;
+				constexpr int kH = 96;
+				constexpr int kB = 16;
+				constexpr double kSourceHz = 24.0;
+				rig.Observe(kW, kH);
+
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				std::vector<GpuSplitFrame> frames;
+				for (int k = 0; k < 4; ++k)
+				{
+					const GrainSplit::Plane y = MakeSyntheticPlane(kW, kH, 10, 0.75 * k, 0.0, 2.5, 9200u + static_cast<uint32_t>(k));
+					frames.push_back(ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter,
+						y, 10, kCodeUnit10, kB, lp.split, static_cast<uint64_t>(k + 1)));
+				}
+
+				GrainLevel::BlockField lag1;
+				lag1.Init(kW, kH, kB, -0.75, 0.0, true);
+
+				GrainSplit::LevelGpu::TemporalRuntimeConfig cfg;
+				cfg.mode = GrainLevel::GrainSeparationMode::Auto;
+				cfg.params = lp;
+				cfg.queueAhead = 0;
+				rig.module.SetTemporalConfig(cfg);
+
+				double nowMs = 0.0;
+				auto runVsyncTick = [&](uint64_t seq, pl_tex lumaTex) -> std::vector<float> {
+					nowMs += 1000.0 / 60.0;
+					rig.OfferLuma(seq, lumaTex);
+					GrainSplit::LevelGpu::TemporalFrameOffer offer;
+					offer.nowMs = nowMs;
+					offer.sourceHz = kSourceHz;
+					offer.sourcePeriodMs = 1000.0 / kSourceHz;
+					offer.queueAhead = 0;
+					offer.prevFlow.blockField = &lag1;
+					offer.wantPixelOutputs = false;
+					rig.module.OfferTemporalFrame(&rig, seq, offer);
+					const VpSkeleton::AcquireResult res = rig.memo.Acquire(VpSkeleton::kP10gGrainLevel, seq, VpSkeleton::AcquireForm::Gpu);
+					Require(res.Ok() && res.status == VpSkeleton::AcquireStatus::FilledAtRead && res.gpu.resource != nullptr,
+						"GLV-01: frameScoped P10g must re-run owner fill after OnSeal on VSync tick");
+					const std::vector<float> p10g = DownloadRGBA(dev.gpu, dev.dispatch, static_cast<pl_tex>(res.gpu.resource));
+					rig.EndFrame(seq);
+					return p10g;
+				};
+
+				auto anyTemporal = [](const std::vector<float>& p10g) -> bool {
+					for (size_t i = 0; i < p10g.size(); i += 4u)
+						if (p10g[i + 3u] >= 0.0f)
+							return true;
+					return false;
+				};
+				auto maxAbsDiff = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+					if (a.size() != b.size()) return 1.0e9f;
+					float m = 0.0f;
+					for (size_t i = 0; i < a.size(); ++i)
+						m = (std::max)(m, std::fabs(a[i] - b[i]));
+					return m;
+				};
+
+				// Seq 1 repeated across 2 VSyncs: repeat must NOT call Forget() and wipe m_prevD!
+				const std::vector<float> p1Tick0 = runVsyncTick(1u, frames[0].luma.tex);
+				const std::vector<float> p1Tick1 = runVsyncTick(1u, frames[0].luma.tex);
+				Require(!anyTemporal(p1Tick0) && maxAbsDiff(p1Tick0, p1Tick1) == 0.0f,
+					"GLV-01: seq 1 VSync repeat must replay exact single-frame P10g without wiping saved D_1");
+
+				// Seq 2 repeated across 3 VSyncs: tick 0 engages temporal against D_1; ticks 1 & 2 replay bit-identically!
+				const std::vector<float> p2Tick0 = runVsyncTick(2u, frames[1].luma.tex);
+				Require(anyTemporal(p2Tick0) && rig.module.Stats().temporalActive.load(),
+					"GLV-01: seq 2 after seq 1 VSync repeat must engage temporal L1/L2 (m_prevD preserved across seq 1 repeat)");
+				const std::vector<float> p2Tick1 = runVsyncTick(2u, frames[1].luma.tex);
+				const std::vector<float> p2Tick2 = runVsyncTick(2u, frames[1].luma.tex);
+				Require(maxAbsDiff(p2Tick0, p2Tick1) == 0.0f && maxAbsDiff(p2Tick0, p2Tick2) == 0.0f,
+					"GLV-01: seq 2 VSync repeats must replay bit-identical temporal P10g from m_lastP10gCache");
+				Require(rig.module.Stats().temporalActive.load(),
+					"GLV-01: temporalActive status must remain engaged across VSync cadence repeats");
+
+				// Seq 3 repeated across 2 VSyncs: seamlessly continues temporal against D_2!
+				const std::vector<float> p3Tick0 = runVsyncTick(3u, frames[2].luma.tex);
+				const std::vector<float> p3Tick1 = runVsyncTick(3u, frames[2].luma.tex);
+				Require(anyTemporal(p3Tick0) && maxAbsDiff(p3Tick0, p3Tick1) == 0.0f && rig.module.Stats().temporalActive.load(),
+					"GLV-01: seq 3 after seq 2 VSync repeats continues temporal L1/L2 cleanly");
+			}
+
+			// ---- Part B (GLV-07): 4-slot non-blocking async diagnostics never mix frame (t - 2) with frame t ----
+			{
+				constexpr int kW = 96;
+				constexpr int kH = 64;
+				constexpr int kB = 16;
+				constexpr double kSourceHz = 24.0;
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				std::vector<GpuSplitFrame> seqFrames;
+				for (int k = 0; k < 10; ++k)
+				{
+					const GrainSplit::Plane y = MakeSyntheticPlane(kW, kH, 10, 0.0, 0.0, 2.5, 9300u + static_cast<uint32_t>(k));
+					seqFrames.push_back(ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter,
+						y, 10, kCodeUnit10, kB, lp.split, static_cast<uint64_t>(k + 1)));
+				}
+				GrainLevel::BlockField zeroField;
+				zeroField.Init(kW, kH, kB, 0.0, 0.0, true);
+
+				// Prime frame 0 so frames 1..6 run full Option B asynchronously (readbackDiagnostics = false).
+				{
+					GrainSplit::LevelGpu::TemporalInput primeIn;
+					primeIn.curSplit = &seqFrames[0].frame;
+					primeIn.curLuma = seqFrames[0].luma.tex;
+					primeIn.curLumaCodeUnit = kCodeUnit10;
+					primeIn.prevFlow.blockField = &zeroField;
+					primeIn.sourceHz = kSourceHz;
+					primeIn.sourceBits = 10;
+					primeIn.activeTier = GrainLevel::ActiveGrainTier::Full;
+					primeIn.queueAhead = 0;
+					primeIn.params = lp;
+					GrainSplit::LevelGpu::TemporalResult primeOut;
+					Require(asyncDiagEst.estimator.Compute(dev.gpu, dev.dispatch, primeIn, primeOut) && primeOut.ok,
+						"GLV-07 prime frame failed");
+				}
+
+				for (int step = 1; step <= 6; ++step)
+				{
+					const GpuSplitFrame& cur = seqFrames[step];
+					std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs;
+					if (step <= 3)
+					{
+						// Offer 6 neighbours: 2 RepeatFact::Repeat + 2 unflagged exact duplicates of cur + 2 genuine independent grain.
+						nbs.resize(6);
+						for (int j = 0; j < 6; ++j)
+						{
+							const GpuSplitFrame& srcF = (j < 4) ? cur : seqFrames[7 + (j - 4)];
+							nbs[j].lumaTex = srcF.luma.tex;
+							nbs[j].split = &srcF.frame;
+							nbs[j].lumaCodeUnit = kCodeUnit10;
+							nbs[j].flow.blockField = &zeroField;
+							nbs[j].offset = -(j + 1);
+							nbs[j].repeatFact = (j < 2) ? GrainLevel::RepeatFact::Repeat : GrainLevel::RepeatFact::Unknown;
+						}
+					}
+					else
+					{
+						// Offer only 2 genuine neighbours (smaller than prior frame's droppedByBlockTest + droppedByFacts!).
+						nbs.resize(2);
+						for (int j = 0; j < 2; ++j)
+						{
+							const GpuSplitFrame& srcF = seqFrames[7 + j];
+							nbs[j].lumaTex = srcF.luma.tex;
+							nbs[j].split = &srcF.frame;
+							nbs[j].lumaCodeUnit = kCodeUnit10;
+							nbs[j].flow.blockField = &zeroField;
+							nbs[j].offset = -(j + 1);
+							nbs[j].repeatFact = GrainLevel::RepeatFact::Unknown;
+						}
+					}
+
+					GrainSplit::LevelGpu::TemporalInput tin;
+					tin.curSplit = &cur.frame;
+					tin.curLuma = cur.luma.tex;
+					tin.curLumaCodeUnit = kCodeUnit10;
+					tin.prevFlow.blockField = &zeroField;
+					tin.neighbours = nbs.data();
+					tin.neighbourCount = nbs.size();
+					tin.sourceHz = kSourceHz;
+					tin.sourceBits = 10;
+					tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin.queueAhead = 0;
+					tin.wantPixelOutputs = true;
+					tin.readbackDiagnostics = false;   // live non-blocking async path across 4 slots
+					tin.params = lp;
+
+					// Ensure prior GPU work finished so non-blocking pl_buf_poll retires aged slots naturally on WARP.
+					pl_gpu_finish(dev.gpu);
+
+					GrainSplit::LevelGpu::TemporalResult res;
+					Require(asyncDiagEst.estimator.Compute(dev.gpu, dev.dispatch, tin, res) && res.ok,
+						"GLV-07 async frame failed: " + res.error);
+					Require(res.offered >= 0 && res.droppedRepeat >= 0 && res.usedNeighbours >= 0,
+						"GLV-07: async telemetry counts must be non-negative");
+					Require(res.droppedRepeat == res.droppedByFacts + res.droppedByBlockTest,
+						"GLV-07: droppedRepeat must equal droppedByFacts + droppedByBlockTest from the same completed slot");
+					Require(res.droppedByFacts + res.blockTestRuns == res.offered,
+						"GLV-07: droppedByFacts + blockTestRuns must equal offered from the same completed slot");
+					Require(res.usedNeighbours + res.droppedRepeat == res.offered,
+						"GLV-07: usedNeighbours + droppedRepeat must equal offered (never mixing frame t-2 with frame t)");
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpActiveCropLetterboxBoundaryAndPartialRegionProtection)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpActiveCropLetterboxBoundaryAndPartialRegionProtection)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Require(dev.Create(), "WARP D3D11 device creation failed");
+			ScopedSplitter splitter(dev.gpu);
+			ScopedTemporalEstimator estMasked(dev.gpu);
+			ScopedTemporalEstimator estPartial(dev.gpu);
+			ScopedTemporalEstimator estPsdUnaligned(dev.gpu);
+
+			// ---- Part A (GLV-02): Active-crop letterbox boundary protection under vertical motion across bar edge ----
+			{
+				constexpr int kW = 128;
+				constexpr int kH = 96;
+				constexpr int kAy0 = 24;
+				constexpr int kAy1 = 72;
+				constexpr int kB = 16;
+				constexpr double kSourceHz = 24.0;
+
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				auto makeLetterboxCliffFrame = [&](double shiftY, uint32_t seed) -> GrainSplit::Plane {
+					GrainSplit::Plane p(kW, kH, 0.0);
+					std::mt19937 rng(seed);
+					std::normal_distribution<double> nd(0.0, 2.5);
+					for (int y = kAy0; y < kAy1; ++y)
+					{
+						for (int x = 0; x < kW; ++x)
+						{
+							const double ys = static_cast<double>(y) - shiftY;
+							double v = 520.0 + 14.0 * std::sin(0.25 * x + 0.22 * ys) + nd(rng);
+							v = (std::min)(1023.0, (std::max)(0.0, v));
+							p.at(x, y) = std::round(v);
+						}
+					}
+					return p;
+				};
+
+				// Compute E3a crop splits on [0, kAy0, kW, kAy1) where gs_fetch(bar) clamps to ~520 while luma(bar) == 0!
+				auto makeCropSplitFrame = [&](const GrainSplit::Plane& y, uint64_t seq) -> GpuSplitFrame {
+					GpuSplitFrame gf;
+					gf.luma = UploadLumaR16(dev.gpu, y, 10);
+					const int cropH = kAy1 - kAy0;
+					const int bw = (kW + kB - 1) / kB;
+					const int bh = (cropH + kB - 1) / kB;
+					gf.blocksTex = MakeStorageTex(dev.gpu, bw, bh, VpSkeleton::TexFormat::RGBA32F);
+					gf.splitTex = MakeStorageTex(dev.gpu, kW, kH, VpSkeleton::TexFormat::RGBA32F);
+					GrainSplit::Gpu::Options opts;
+					opts.storage = GrainSplit::Storage::Full;
+					opts.activeX0 = 0;
+					opts.activeY0 = kAy0;
+					opts.activeX1 = kW;
+					opts.activeY1 = kAy1;
+					opts.targets.blocks = gf.blocksTex.tex;
+					opts.targets.split = gf.splitTex.tex;
+					opts.seq = seq;
+					Require(splitter.splitter.Compute(dev.gpu, dev.dispatch, gf.luma.tex, 0, kCodeUnit10, 1.0, kB, lp.split, opts),
+						"crop Splitter::Compute failed: " + splitter.splitter.LastError());
+					gf.frame = splitter.splitter.Out();
+					return gf;
+				};
+
+				std::vector<GpuSplitFrame> cropFrames;
+				for (int k = 0; k < 4; ++k)
+					cropFrames.push_back(makeCropSplitFrame(makeLetterboxCliffFrame(3.0 * k, 9400u + static_cast<uint32_t>(k)), static_cast<uint64_t>(k + 1)));
+
+				// Motion dy = -3.0 pulls active top border rows y = 24..26 toward y = 21..23 (inside the 0-code black bar!).
+				const VpComposed::Plane flowPrev = MakeUniformComposedPlane(kW, kH, 0.0, -3.0);
+				std::vector<VpComposed::Plane> nbFlows(2);
+				std::vector<GrainSplit::LevelGpu::TemporalNeighbourInput> nbs(2);
+				for (int j = 0; j < 2; ++j)
+				{
+					nbFlows[j] = MakeUniformComposedPlane(kW, kH, 0.0, -3.0 * (j + 1));
+					nbs[j].lumaTex = cropFrames[2 - j].luma.tex;
+					nbs[j].split = &cropFrames[2 - j].frame;
+					nbs[j].lumaCodeUnit = kCodeUnit10;
+					nbs[j].flow.composedPlane = &nbFlows[j];
+					nbs[j].offset = -(j + 1);
+				}
+
+				GrainSplit::LevelGpu::TemporalResult resMasked;
+				for (int k = 2; k <= 3; ++k)
+				{
+					GrainSplit::LevelGpu::TemporalInput tin;
+					tin.curSplit = &cropFrames[k].frame;
+					tin.curLuma = cropFrames[k].luma.tex;
+					tin.curLumaCodeUnit = kCodeUnit10;
+					tin.prevFlow.composedPlane = &flowPrev;
+					tin.sourceHz = kSourceHz;
+					tin.sourceBits = 10;
+					tin.activeX0 = 0;
+					tin.activeY0 = kAy0;
+					tin.activeX1 = kW;
+					tin.activeY1 = kAy1;
+					tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin.queueAhead = 0;
+					tin.params = lp;
+					if (k == 3)
+					{
+						tin.neighbours = nbs.data();
+						tin.neighbourCount = nbs.size();
+						tin.wantPixelOutputs = true;
+						tin.readbackDiagnostics = true;
+					}
+					Require(estMasked.estimator.Compute(dev.gpu, dev.dispatch, tin, resMasked) && resMasked.ok,
+						"GLV-02 masked crop Compute failed: " + resMasked.error);
+				}
+
+				const std::vector<float> cleanMasked = DownloadR32F(dev.gpu, dev.dispatch, resMasked.cleanD);
+				const std::vector<float> grainMasked = DownloadR32F(dev.gpu, dev.dispatch, resMasked.grainD);
+
+				// Bar pixels outside [kAy0, kAy1) must have zero extracted D_t -> cleanD + grainD == 0.0!
+				float maxBarResidual = 0.0f;
+				for (int y = 0; y < kAy0; ++y)
+					for (int x = 0; x < kW; ++x)
+						maxBarResidual = (std::max)(maxBarResidual,
+							std::fabs(cleanMasked[static_cast<size_t>(y) * kW + x] + grainMasked[static_cast<size_t>(y) * kW + x]));
+				Require(maxBarResidual <= 1e-5f,
+					"GLV-02: kExtractDBody must zero D_t outside glt_active_rect so letterbox bars carry 0 residual");
+
+				// Active top border rows y = 24..27 must never ingest a -520 code bar cliff from BicubicRefGlsl!
+				float maxBorderClean = 0.0f;
+				for (int y = kAy0; y < kAy0 + 4; ++y)
+					for (int x = 8; x < kW - 8; ++x)
+						maxBorderClean = (std::max)(maxBorderClean, std::fabs(cleanMasked[static_cast<size_t>(y) * kW + x]));
+				Require(maxBorderClean < 60.0f,
+					"GLV-02: BicubicRefGlsl and kT1PixelBody must protect active crop boundary from -520 code bar bleed");
+			}
+
+			// ---- Part B (GLV-05): Non-mod-R / non-mod-B partial border regions & non-mod-8 PSD origin ----
+			{
+				constexpr int kW = 128;
+				constexpr int kH = 96;
+				constexpr int kB = 16;
+				constexpr double kSourceHz = 24.0;
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				// Active strip [3, 21, 123, 31) is 10 px tall, straddling R=8 boundary y=24:
+				// ry=2 [16,24) has 3 active rows [21,24), ry=3 [24,32) has 7 active rows [24,31) -> 0 full R=8 regions!
+				const GrainSplit::Plane f0 = MakeSyntheticPlane(kW, kH, 10, 0.0, 0.0, 2.0, 9500u);
+				const GrainSplit::Plane f1 = MakeSyntheticPlane(kW, kH, 10, 0.0, 0.0, 2.0, 9501u);
+				const GpuSplitFrame s0 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, f0, 10, kCodeUnit10, kB, lp.split, 1u);
+				const GpuSplitFrame s1 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, f1, 10, kCodeUnit10, kB, lp.split, 2u);
+				const VpComposed::Plane zeroFlow = MakeUniformComposedPlane(kW, kH, 0.0, 0.0);
+
+				GrainSplit::LevelGpu::TemporalInput tin;
+				tin.curSplit = &s0.frame;
+				tin.curLuma = s0.luma.tex;
+				tin.curLumaCodeUnit = kCodeUnit10;
+				tin.prevFlow.composedPlane = &zeroFlow;
+				tin.sourceHz = kSourceHz;
+				tin.sourceBits = 10;
+				tin.activeX0 = 3;
+				tin.activeY0 = 21;
+				tin.activeX1 = 123;
+				tin.activeY1 = 31;
+				tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+				tin.queueAhead = 0;
+				tin.params = lp;
+				GrainSplit::LevelGpu::TemporalResult r0, r1;
+				Require(estPartial.estimator.Compute(dev.gpu, dev.dispatch, tin, r0) && r0.ok, "GLV-05 prime failed");
+				tin.curSplit = &s1.frame;
+				tin.curLuma = s1.luma.tex;
+				Require(estPartial.estimator.Compute(dev.gpu, dev.dispatch, tin, r1) && r1.ok, "GLV-05 frame 1 failed");
+
+				const std::vector<float> p10gPartial = DownloadRGBA(dev.gpu, dev.dispatch, r1.p10g);
+				const int bw = s1.frame.bw;
+				// Check active blocks in row by=1 (y=[16,32), including partial right block bx=7 covering x=[112,123)):
+				int measuredBlocks = 0;
+				for (int bx = 1; bx <= 7; ++bx)
+				{
+					const float rho1 = p10gPartial[(static_cast<size_t>(1 * bw + bx)) * 4u + 3u];
+					if (rho1 >= 0.0f)
+						++measuredBlocks;
+				}
+				Require(measuredBlocks == 7,
+					"GLV-05: partial active border regions and partial right active block (bx=7) must report valid rho1 >= 0");
+
+				// Non-mod-8 active square [3, 21, 11, 29) (exact 8x8 flat tile at unaligned origin (3, 21)) with psdMinTiles=1:
+				GrainSplit::Plane flat0(kW, kH, 400.0), flat1(kW, kH, 400.0);
+				std::mt19937 rngA(9510u), rngB(9511u);
+				std::normal_distribution<double> nd(0.0, 2.0);
+				for (int y = 0; y < kH; ++y)
+					for (int x = 0; x < kW; ++x)
+					{
+						flat0.at(x, y) = std::round(400.0 + nd(rngA));
+						flat1.at(x, y) = std::round(400.0 + nd(rngB));
+					}
+				const GpuSplitFrame fs0 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, flat0, 10, kCodeUnit10, kB, lp.split, 10u);
+				const GpuSplitFrame fs1 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, flat1, 10, kCodeUnit10, kB, lp.split, 11u);
+
+				GrainSplit::LevelGpu::TemporalNeighbourInput nbFlat;
+				nbFlat.lumaTex = fs0.luma.tex;
+				nbFlat.split = &fs0.frame;
+				nbFlat.lumaCodeUnit = kCodeUnit10;
+				nbFlat.flow.composedPlane = &zeroFlow;
+				nbFlat.offset = -1;
+
+				GrainLevel::Params psdParams = lp;
+				psdParams.psdMinTiles = 1;
+				GrainSplit::LevelGpu::TemporalInput psdIn;
+				psdIn.curSplit = &fs0.frame;
+				psdIn.curLuma = fs0.luma.tex;
+				psdIn.curLumaCodeUnit = kCodeUnit10;
+				psdIn.prevFlow.composedPlane = &zeroFlow;
+				psdIn.sourceHz = kSourceHz;
+				psdIn.sourceBits = 10;
+				psdIn.activeX0 = 3;
+				psdIn.activeY0 = 21;
+				psdIn.activeX1 = 11;
+				psdIn.activeY1 = 29;
+				psdIn.activeTier = GrainLevel::ActiveGrainTier::Full;
+				psdIn.queueAhead = 0;
+				psdIn.params = psdParams;
+				GrainSplit::LevelGpu::TemporalResult pr0, pr1;
+				Require(estPsdUnaligned.estimator.Compute(dev.gpu, dev.dispatch, psdIn, pr0) && pr0.ok, "GLV-05 PSD prime failed");
+				psdIn.curSplit = &fs1.frame;
+				psdIn.curLuma = fs1.luma.tex;
+				psdIn.neighbours = &nbFlat;
+				psdIn.neighbourCount = 1;
+				psdIn.wantPixelOutputs = true;
+				psdIn.readbackDiagnostics = true;
+				Require(estPsdUnaligned.estimator.Compute(dev.gpu, dev.dispatch, psdIn, pr1) && pr1.ok, "GLV-05 PSD frame 1 failed");
+				Require(!pr1.psdWhite,
+					"GLV-05: kPsdStripBody anchored at glt_active_rect.xy=(3,21) must find the 8x8 active flat tile (!psdWhite)");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuWarpSentinelAndNonFiniteSanitizationAndRailSpatialEnergy)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GpuWarpSentinelAndNonFiniteSanitizationAndRailSpatialEnergy)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Require(dev.Create(), "WARP D3D11 device creation failed");
+			ScopedSplitter splitter(dev.gpu);
+			ScopedTemporalEstimator estSanitize(dev.gpu);
+			ScopedTemporalEstimator estDarkTex(dev.gpu);
+			ScopedTemporalEstimator estDarkRail(dev.gpu);
+
+			// ---- Part A (GLV-03): 1e30 sentinel, NaN, and +-Inf sanitization across single-frame & temporal passes ----
+			{
+				constexpr int kW = 64;
+				constexpr int kH = 48;
+				constexpr int kB = 16;
+				constexpr int kBw = kW / kB;
+				constexpr int kBh = kH / kB;
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				const GrainSplit::Plane y0 = MakeSyntheticPlane(kW, kH, 10, 0.0, 0.0, 2.5, 9600u);
+				const GrainSplit::Plane y1 = MakeSyntheticPlane(kW, kH, 10, 0.0, 0.0, 2.5, 9601u);
+				GpuSplitFrame gf0 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, y0, 10, kCodeUnit10, kB, lp.split, 1u);
+				GpuSplitFrame gf1 = ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter, y1, 10, kCodeUnit10, kB, lp.split, 2u);
+
+				const float nanF = std::numeric_limits<float>::quiet_NaN();
+				const float infF = std::numeric_limits<float>::infinity();
+
+				std::vector<float> badBlocks = DownloadRGBA(dev.gpu, dev.dispatch, gf1.frame.blocks);
+				badBlocks[0 * 4 + 0] = 1.0e30f;   // GrainSplitGpu.cpp:315 empty-neighbourhood sentinel
+				badBlocks[1 * 4 + 0] = infF;      // +Inf (tests 0.0 * Inf = NaN guard!)
+				badBlocks[2 * 4 + 0] = nanF;      // NaN
+				badBlocks[3 * 4 + 0] = -12.0f;    // negative invalid variance
+
+				std::vector<float> badSplit = DownloadRGBA(dev.gpu, dev.dispatch, gf1.frame.split);
+				// Force f = 0.0 in block 1 (where blocks.x = +Inf -> 0.0 * Inf trap) and f = NaN/Inf in block 2:
+				for (int y = 0; y < kB; ++y)
+				{
+					for (int x = kB; x < 2 * kB; ++x)
+						badSplit[(static_cast<size_t>(y) * kW + x) * 4u + 2u] = 0.0f;
+					for (int x = 2 * kB; x < 3 * kB; ++x)
+						badSplit[(static_cast<size_t>(y) * kW + x) * 4u + 2u] = (x % 2 == 0) ? nanF : infF;
+				}
+
+				pl_fmt fmtRgba32 = pl_find_fmt(dev.gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+				pl_fmt fmtR32 = pl_find_fmt(dev.gpu, PL_FMT_FLOAT, 1, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+				Require(fmtRgba32 != nullptr && fmtR32 != nullptr, "RGBA32F / R32F formats required");
+
+				pl_tex_params btp{};
+				btp.w = kBw; btp.h = kBh; btp.format = fmtRgba32; btp.sampleable = true; btp.storable = true;
+				btp.initial_data = badBlocks.data();
+				ScopedPlTex poisonedBlocksTex(dev.gpu, pl_tex_create(dev.gpu, &btp));
+
+				pl_tex_params stp{};
+				stp.w = kW; stp.h = kH; stp.format = fmtRgba32; stp.sampleable = true; stp.storable = true;
+				stp.initial_data = badSplit.data();
+				ScopedPlTex poisonedSplitTex(dev.gpu, pl_tex_create(dev.gpu, &stp));
+
+				std::vector<float> rawCurD(static_cast<size_t>(kW) * kH, 1.5f);
+				rawCurD[0] = nanF;
+				rawCurD[17] = infF;
+				rawCurD[35] = -infF;
+				rawCurD[kW * 5 + 5] = 1.0e25f;   // dv * dv overflows FP32 to +Inf in CrossRegions!
+				pl_tex_params dtp{};
+				dtp.w = kW; dtp.h = kH; dtp.format = fmtR32; dtp.sampleable = true; dtp.storable = true;
+				dtp.initial_data = rawCurD.data();
+				ScopedPlTex poisonedCurD(dev.gpu, pl_tex_create(dev.gpu, &dtp));
+				Require(poisonedBlocksTex.tex && poisonedSplitTex.tex && poisonedCurD.tex, "poisoned texture creation failed");
+
+				GrainSplit::Gpu::Frame poisonedFrame = gf1.frame;
+				poisonedFrame.blocks = poisonedBlocksTex.tex;
+				poisonedFrame.split = poisonedSplitTex.tex;
+
+				// 1. Standalone GrainLevelGpu.h single-frame pass on poisonedFrame:
+				const std::vector<float> unit4Out = RunStandaloneUnit4P10g(dev.gpu, dev.dispatch, poisonedFrame, 16.0f);
+				for (size_t i = 0; i < unit4Out.size(); ++i)
+					Require(std::isfinite(unit4Out[i]), "GLV-03: GrainLevelGpu.h single-frame output must be strictly finite");
+				for (int b = 0; b < 4; ++b)
+					Require(unit4Out[b * 4 + 0] == 0.0f && unit4Out[b * 4 + 2] == 0.0f,
+						"GLV-03: 1e30 / Inf / NaN / negative blocks.x must clamp to N_b == 0 and retained == 0");
+
+				// 2. TemporalEstimator::Compute (Off + Full temporal with poisoned curD & poisoned split):
+				GrainLevel::BlockField zeroField;
+				zeroField.Init(kW, kH, kB, 0.0, 0.0, true);
+
+				GrainSplit::LevelGpu::TemporalInput offIn;
+				offIn.curSplit = &poisonedFrame;
+				offIn.curD = poisonedCurD.tex;
+				offIn.nScale = 16.0f;
+				offIn.activeTier = GrainLevel::ActiveGrainTier::Off;
+				offIn.wantPixelOutputs = true;
+				offIn.params = lp;
+				GrainSplit::LevelGpu::TemporalResult offRes;
+				Require(estSanitize.estimator.Compute(dev.gpu, dev.dispatch, offIn, offRes) && offRes.ok,
+					"GLV-03 Off Compute failed");
+				for (float v : DownloadRGBA(dev.gpu, dev.dispatch, offRes.p10g))
+					Require(std::isfinite(v), "GLV-03: Off p10g must be strictly finite");
+				for (float v : DownloadR32F(dev.gpu, dev.dispatch, offRes.grainD))
+					Require(std::isfinite(v), "GLV-03: Off grainD must be strictly finite");
+
+				GrainSplit::LevelGpu::TemporalInput tIn0;
+				tIn0.curSplit = &gf0.frame;
+				tIn0.curLuma = gf0.luma.tex;
+				tIn0.curLumaCodeUnit = kCodeUnit10;
+				tIn0.prevFlow.blockField = &zeroField;
+				tIn0.sourceHz = 24.0;
+				tIn0.sourceBits = 10;
+				tIn0.activeTier = GrainLevel::ActiveGrainTier::Full;
+				tIn0.params = lp;
+				GrainSplit::LevelGpu::TemporalResult tRes0, tRes1;
+				Require(estSanitize.estimator.Compute(dev.gpu, dev.dispatch, tIn0, tRes0) && tRes0.ok,
+					"GLV-03 temporal prime failed");
+
+				GrainSplit::LevelGpu::TemporalInput tIn1 = tIn0;
+				tIn1.curSplit = &poisonedFrame;
+				tIn1.curLuma = nullptr;
+				tIn1.curD = poisonedCurD.tex;
+				tIn1.nScale = 16.0f;
+				tIn1.wantPixelOutputs = true;
+				Require(estSanitize.estimator.Compute(dev.gpu, dev.dispatch, tIn1, tRes1) && tRes1.ok && tRes1.usedTemporal,
+					"GLV-03 temporal poisoned frame failed: " + tRes1.error);
+				const std::vector<float> tp10g = DownloadRGBA(dev.gpu, dev.dispatch, tRes1.p10g);
+				const std::vector<float> tClean = DownloadR32F(dev.gpu, dev.dispatch, tRes1.cleanD);
+				const std::vector<float> tGrain = DownloadR32F(dev.gpu, dev.dispatch, tRes1.grainD);
+				for (float v : tp10g)
+					Require(std::isfinite(v), "GLV-03: temporal p10g must be strictly finite under NaN/Inf/1e30 inputs");
+				for (size_t i = 0; i < tClean.size(); ++i)
+					Require(std::isfinite(tClean[i]) && std::isfinite(tGrain[i]),
+						"GLV-03: temporal cleanD and grainD must be strictly finite under NaN/Inf/1e25 curD inputs");
+				for (int b = 0; b < 4; ++b)
+					Require(tp10g[b * 4 + 0] == 0.0f && tp10g[b * 4 + 2] == 0.0f,
+						"GLV-03: temporal poisoned blocks 0..3 must clamp N_b and retained to 0.0");
+			}
+
+			// ---- Part B (GLV-04): Bin-0 coherent moving dark HDR texture caps N_b while crushed black rail stays excluded ----
+			{
+				constexpr int kW = 128;
+				constexpr int kH = 96;
+				constexpr int kB = 16;
+				constexpr double kSourceHz = 24.0;
+				GrainLevel::Params lp;
+				lp.split = GrainSplit::DefaultParams();
+				lp.split.sourceBits = 10;
+
+				// 1. Coherent noiseless dark HDR micro-texture in bin 0 (codes in [30, 66] < 128) panning at +1.0 px/frame
+				//    (speed = 1.0 >= skipSpeedPx 0.25; exact integer shift -> I = E - C ~ 0 < 1/12 while E >> 1/12!).
+				GrainLevel::BlockField pan1Px;
+				pan1Px.Init(kW, kH, kB, -1.0, 0.0, true);
+
+				std::vector<GpuSplitFrame> darkFrames;
+				for (int k = 0; k < 4; ++k)
+				{
+					GrainSplit::Plane p(kW, kH, 48.0);
+					for (int y = 0; y < kH; ++y)
+						for (int x = 0; x < kW; ++x)
+						{
+							const double xs = static_cast<double>(x - k);
+							const double v = 48.0 + 10.0 * std::sin(1.7 * xs + 1.3 * y) + 8.0 * std::cos(1.4 * xs - 1.8 * y);
+							p.at(x, y) = std::round(v * 64.0) / 64.0;
+						}
+					darkFrames.push_back(ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter,
+						p, 10, kCodeUnit10, kB, lp.split, static_cast<uint64_t>(k + 1)));
+				}
+
+				const std::vector<float> darkSingleP10g = RunStandaloneUnit4P10g(dev.gpu, dev.dispatch, darkFrames[3].frame, 1.0f);
+				GrainSplit::LevelGpu::TemporalResult darkTempRes;
+				for (int k = 0; k < 4; ++k)
+				{
+					GrainSplit::LevelGpu::TemporalInput tin;
+					tin.curSplit = &darkFrames[k].frame;
+					tin.curLuma = darkFrames[k].luma.tex;
+					tin.curLumaCodeUnit = kCodeUnit10;
+					tin.prevFlow.blockField = &pan1Px;
+					tin.sourceHz = kSourceHz;
+					tin.sourceBits = 10;
+					tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin.params = lp;
+					Require(estDarkTex.estimator.Compute(dev.gpu, dev.dispatch, tin, darkTempRes) && darkTempRes.ok,
+						"GLV-04 dark coherent texture Compute failed");
+				}
+				const std::vector<float> darkTempP10g = DownloadRGBA(dev.gpu, dev.dispatch, darkTempRes.p10g);
+
+				double sumSingleN = 0.0, sumTempN = 0.0;
+				int interiorCnt = 0;
+				const int bw = darkFrames[3].frame.bw;
+				const int bh = darkFrames[3].frame.bh;
+				for (int by = 1; by < bh - 1; ++by)
+				{
+					for (int bx = 1; bx < bw - 1; ++bx)
+					{
+						const size_t bi = static_cast<size_t>(by * bw + bx) * 4u;
+						sumSingleN += darkSingleP10g[bi];
+						sumTempN += darkTempP10g[bi];
+						++interiorCnt;
+					}
+				}
+				const double meanSingleN = sumSingleN / static_cast<double>(interiorCnt);
+				const double meanTempN = sumTempN / static_cast<double>(interiorCnt);
+				Require(meanSingleN > 20.0 && meanTempN < 0.15 * meanSingleN,
+					"GLV-04: coherent dark bin-0 texture (E >> 1/12, I ~ 0) must not be discarded by railClipped and must cap N_b");
+
+				// 2. M3-01 preservation check: 75% crushed-black 0-energy rail (D_t = 0 -> E = 0 < 1/12) + 25% grainy dark strip
+				//    (luma 60 + sigma=3.0 grain -> E ~ 9) panning at 1 px/frame must STILL exclude the 0-energy crushed rail so
+				//    the 25th-percentile bin-0 NLF_t is not collapsed to 1/64!
+				constexpr int kRailH = 192;
+				const int railBh = kRailH / kB;   // 12 block rows: bottom 25% = 3 full block rows (by=9..11) outside NMIN 5x5 of by=0..8!
+				GrainLevel::BlockField pan1PxRail;
+				pan1PxRail.Init(kW, kRailH, kB, -1.0, 0.0, true);
+				std::vector<GpuSplitFrame> railFrames;
+				for (int k = 0; k < 4; ++k)
+				{
+					GrainSplit::Plane p(kW, kRailH, 0.0);
+					std::mt19937 rng(9700u + static_cast<uint32_t>(k));
+					std::normal_distribution<double> nd(0.0, 3.0);
+					for (int y = 0; y < kRailH; ++y)
+					{
+						for (int x = 0; x < kW; ++x)
+						{
+							if (y >= (kRailH * 3) / 4)
+								p.at(x, y) = std::round((std::max)(0.0, (std::min)(120.0, 60.0 + nd(rng))));
+							else
+								p.at(x, y) = 0.0;   // crushed black rail (E == 0 < 1/12)
+						}
+					}
+					railFrames.push_back(ComputeGpuSplitFrame(dev.gpu, dev.dispatch, splitter.splitter,
+						p, 10, kCodeUnit10, kB, lp.split, static_cast<uint64_t>(20 + k)));
+				}
+				GrainSplit::LevelGpu::TemporalResult railRes;
+				for (int k = 0; k < 4; ++k)
+				{
+					GrainSplit::LevelGpu::TemporalInput tin;
+					tin.curSplit = &railFrames[k].frame;
+					tin.curLuma = railFrames[k].luma.tex;
+					tin.curLumaCodeUnit = kCodeUnit10;
+					tin.prevFlow.blockField = &pan1PxRail;
+					tin.sourceHz = kSourceHz;
+					tin.sourceBits = 10;
+					tin.activeTier = GrainLevel::ActiveGrainTier::Full;
+					tin.params = lp;
+					Require(estDarkRail.estimator.Compute(dev.gpu, dev.dispatch, tin, railRes) && railRes.ok,
+						"GLV-04 crushed-black rail preservation Compute failed");
+				}
+				const std::vector<float> railP10g = DownloadRGBA(dev.gpu, dev.dispatch, railRes.p10g);
+				const float grainyRowNb = railP10g[static_cast<size_t>((railBh - 1) * bw + (bw / 2)) * 4u];
+				Require(grainyRowNb > 2.0f,
+					"M3-01 + GLV-04: crushed-black E=0 rail regions must remain excluded so grainy bin-0 N_b does not collapse");
+			}
+		}
 	};
 }
