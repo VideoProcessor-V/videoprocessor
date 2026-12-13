@@ -22,6 +22,11 @@
 | `TdV2ChromaGpu.h/.cpp` | Chroma GPU engine (`TdV2ChromaGpuEngine`) + all Chroma compute shaders (`Pass C0` .. `Pass C5`), `ArenaRequestsForConfig()` |
 | `TdV2GpuLateCarry.h` | Owner D5 GPU LateCarry controller (`FeatureTextureIdle::Releaser`, persistent VRAM budget) |
 | `TdV2GrainQ5.h`, `TdV2CameraStep.h`, `TdV2Metrics.h`, `TdV2StandIns.h` | Grain-floor Q5 coupling, camera step helpers, metrics, visible stand-in registry |
+| `shaders/TdV2Shaders{MotionDecompose,TemporalSolve,MergeAndAnchor,BlendAndGuard}.cpp` | Split Luma GLSL compute shader TUs for `TdV2Shaders.h` (Pass 1A–5, EB, DPB, Anchor, Chroma apply, Quality evidence) |
+| `gpu/TdV2Gpu{Internal.h,Resources.cpp,StagingAndAux.cpp,PassRunner.cpp}` | Split Luma GPU TUs for `TdV2Gpu.h` (Detail/VRAM/arena resources, CPU staging/BandRing/aux, `ExecuteGpuCore()` Pass 1–5 runner) |
+| `chroma/TdV2Chroma{SitingAndWarp,AnchorCanvas,GpuInternal.h,GpuResources,ShadersFront,ShadersBack}.*` | Split CPU & GPU Chroma TUs for `TdV2Chroma.h` and `TdV2ChromaGpu.h` (siting/warp, anchor canvas, VRAM/arena/staging, front & back shaders) |
+| `cpu/TdV2RefWarpAndFilters.cpp` | Split CPU Reference helper TU for `TdV2ReferenceEngine.h` (warp, band split, motion gate, spatial Huber/edge weights) |
+| `../host/TdHost{Internal.h,ProductReaders.cpp,Lifecycle.cpp}` | Split Stage-4 live host bridge TUs for `TdHostConnection.h` (`LiveGpuRuntime`, product/mask/shader readers, status/demand/lifecycle) |
 
 ---
 
