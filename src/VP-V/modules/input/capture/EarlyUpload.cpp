@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
 #include <DebugLog.h>
@@ -127,6 +128,8 @@ bool EarlyUpload::Open(ID3D11Device* renderDeviceIn, pl_gpu gpuIn, int slots, si
 		capBytes = capBytesIn;
 		nextUploadValue = 0;
 		nextReleaseValue = 0;
+		quietAlive = std::make_shared<int>(1);
+		pendingQuietReleaseValue = 0;
 		stats = Stats{};
 		lastRowBytes = 0;
 		lastHeight = 0;
@@ -240,6 +243,8 @@ void EarlyUpload::CloseLocked()
 	}
 	control = std::make_shared<Control>();
 	std::lock_guard<std::mutex> guard(lock);
+	quietAlive.reset();
+	pendingQuietReleaseValue = 0;
 	DetachReaderLocked();
 	for (Entry& e : entries)
 	{
@@ -495,18 +500,116 @@ pl_tex EarlyUpload::Acquire(Slot& slot)
 	return e.wrapped;
 }
 
+pl_tex EarlyUpload::AcquireQuietAware(Slot& slot, bool* uploadPendingOut)
+{
+	if (uploadPendingOut)
+		*uploadPendingOut = false;
+	const bool quietArmed = LedDrive::DeferredCopies::ForThisThread().Armed();
+	if (!quietArmed)
+		return Acquire(slot);
+	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
+		return nullptr;
+	std::lock_guard<std::mutex> guard(lock);
+	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
+		!renderDevice || !renderContext || !uploadedFence || !uploadedFenceR || !gpu || static_cast<size_t>(slot.index) >= entries.size())
+		return nullptr;
+	for (Entry& stale : entries)
+	{
+		if (stale.uploadTex || stale.busy || (!stale.wrapped && !stale.renderTex))
+			continue;
+		if (stale.wrapped)
+			pl_tex_destroy(gpu, &stale.wrapped);
+		stale.renderTex.Release();
+	}
+	Entry& e = entries[static_cast<size_t>(slot.index)];
+	if (!e.uploadTex || !e.shared)
+		return nullptr;
+	if (uploadedFence->GetCompletedValue() < slot.uploadValue)
+	{
+		if (uploadPendingOut)
+			*uploadPendingOut = true;
+		return nullptr;
+	}
+	if (e.wrappedGeneration != e.generation || !e.wrapped)
+	{
+		if (e.wrapped)
+			pl_tex_destroy(gpu, &e.wrapped);
+		e.renderTex.Release();
+		CComPtr<ID3D11Device1> render1;
+		if (FAILED(renderDevice->QueryInterface(IID_PPV_ARGS(&render1))) ||
+			FAILED(render1->OpenSharedResource1(e.shared, IID_PPV_ARGS(&e.renderTex))))
+		{
+			error = "cannot open the shared texture on the render device";
+			return nullptr;
+		}
+		pl_d3d11_wrap_params wrap{};
+		wrap.tex = e.renderTex;
+		e.wrapped = pl_d3d11_wrap(gpu, &wrap);
+		if (!e.wrapped)
+		{
+			error = "cannot wrap the shared texture for libplacebo";
+			return nullptr;
+		}
+		e.wrappedGeneration = e.generation;
+	}
+	// Upload fence already retired on GPU: return wrapped texture without touching renderContext.
+	return e.wrapped;
+}
+
+void EarlyUpload::FlushDeferredReleaseThunk(void* owner, int /*slot*/)
+{
+	if (owner)
+		static_cast<EarlyUpload*>(owner)->FlushDeferredRelease();
+}
+
+void EarlyUpload::FlushDeferredRelease()
+{
+	std::lock_guard<std::mutex> guard(lock);
+	if (!ready.load(std::memory_order_acquire) || !renderContext || !releasedFenceR ||
+		pendingQuietReleaseValue == 0)
+		return;
+	const uint64_t value = pendingQuietReleaseValue;
+	pendingQuietReleaseValue = 0;
+	if (gpu)
+		pl_gpu_flush(gpu);
+	renderContext->Signal(releasedFenceR, value);
+	renderContext->Flush();
+}
+
 void EarlyUpload::Used(Slot& slot)
 {
 	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
 		return;
-	std::lock_guard<std::mutex> guard(lock);
-	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
-		!renderContext || !releasedFenceR || static_cast<size_t>(slot.index) >= entries.size())
-		return;
-	const uint64_t value = ++nextReleaseValue;
-	renderContext->Signal(releasedFenceR, value);
-	renderContext->Flush();
-	entries[static_cast<size_t>(slot.index)].releaseValue = value;
+	std::shared_ptr<int> aliveForDefer;
+	bool deferSignal = false;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
+			!renderContext || !releasedFenceR || static_cast<size_t>(slot.index) >= entries.size())
+			return;
+		const uint64_t value = ++nextReleaseValue;
+		entries[static_cast<size_t>(slot.index)].releaseValue = value;
+		if (LedDrive::DeferredCopies::ForThisThread().Armed() && quietAlive)
+		{
+			if (value > pendingQuietReleaseValue)
+				pendingQuietReleaseValue = value;
+			aliveForDefer = quietAlive;
+			deferSignal = true;
+		}
+		else
+		{
+			renderContext->Signal(releasedFenceR, value);
+			renderContext->Flush();
+		}
+	}
+	if (deferSignal)
+	{
+		if (!LedDrive::DeferredCopies::ForThisThread().Defer(
+				aliveForDefer, this, 0, &EarlyUpload::FlushDeferredReleaseThunk))
+		{
+			FlushDeferredRelease();
+		}
+	}
 }
 
 bool EarlyUpload::AttachReader(ID3D11Device* readerDeviceIn)
@@ -525,6 +628,14 @@ bool EarlyUpload::AttachReader(ID3D11Device* readerDeviceIn)
 		error = "the previous reader's detach has not completed on the GPU";
 		return false;
 	}
+	CComPtr<ID3D11Multithread> mt;
+	if (FAILED(readerDeviceIn->QueryInterface(IID_PPV_ARGS(&mt))) || !mt)
+	{
+		DetachReaderLocked();
+		error = "the reader device has no multithread protection";
+		return false;
+	}
+	mt->SetMultithreadProtected(TRUE);
 	CComPtr<ID3D11Device5> reader5;
 	CComPtr<ID3D11DeviceContext> immediate;
 	readerDeviceIn->GetImmediateContext(&immediate);
@@ -625,11 +736,8 @@ bool EarlyUpload::HasReader() const
 	return readerDevice != nullptr;
 }
 
-ID3D11Texture2D* EarlyUpload::AcquireReader(Slot& slot)
+ID3D11Texture2D* EarlyUpload::AcquireReaderImplLocked(Slot& slot)
 {
-	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
-		return nullptr;
-	std::lock_guard<std::mutex> guard(lock);
 	if (!ready.load(std::memory_order_acquire) || slot.pool != poolId.load(std::memory_order_acquire) ||
 		!readerDevice || static_cast<size_t>(slot.index) >= entries.size())
 		return nullptr;
@@ -654,6 +762,22 @@ ID3D11Texture2D* EarlyUpload::AcquireReader(Slot& slot)
 	e.readerReleaseValue = kReaderPending;
 	readerContext->Wait(readerUploadedFenceR, slot.uploadValue);
 	return e.readerTex;
+}
+
+ID3D11Texture2D* EarlyUpload::AcquireReader(Slot& slot)
+{
+	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
+		return nullptr;
+	std::lock_guard<std::mutex> guard(lock);
+	return AcquireReaderImplLocked(slot);
+}
+
+CComPtr<ID3D11Texture2D> EarlyUpload::AcquireReaderShared(Slot& slot)
+{
+	if (!ready.load(std::memory_order_acquire) || slot.owner != this || slot.pool != poolId.load(std::memory_order_acquire) || slot.index < 0)
+		return CComPtr<ID3D11Texture2D>();
+	std::lock_guard<std::mutex> guard(lock);
+	return CComPtr<ID3D11Texture2D>(AcquireReaderImplLocked(slot));
 }
 
 void EarlyUpload::UsedReader(Slot& slot)

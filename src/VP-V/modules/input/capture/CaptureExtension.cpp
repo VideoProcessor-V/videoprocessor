@@ -157,6 +157,8 @@ namespace Vpv
 		std::shared_ptr<void> SourceRing::PeekAttached(uint64_t seq, uint64_t epoch, Entry& outEntry,
 			EarlyUploadHandoff::State* observedState, bool* found) const
 		{
+			if (observedState)
+				*observedState = EarlyUploadHandoff::State::None;
 			Entry snap;
 			const bool ok = Find(seq, epoch, snap);
 			if (found)
@@ -293,7 +295,9 @@ namespace Vpv
 			}
 			if (!slotHandle)
 			{
-				out.declineReason = (observed == EarlyUploadHandoff::State::Pending || observed == EarlyUploadHandoff::State::Uploading)
+				const bool retryable = (observed == EarlyUploadHandoff::State::Pending || observed == EarlyUploadHandoff::State::Uploading);
+				out.retryableDecline = retryable;
+				out.declineReason = retryable
 					? "p13: early upload not attached yet"
 					: "p13: early upload slot unavailable";
 				return false;
@@ -409,10 +413,16 @@ namespace Vpv
 				out.declineReason = "p13: invalid early upload slot";
 				return false;
 			}
-			const pl_tex uploadedTex = rawSlot->owner->Acquire(*rawSlot);
+			bool uploadPending = false;
+			const pl_tex uploadedTex = rawSlot->owner->AcquireQuietAware(*rawSlot, &uploadPending);
 			if (!uploadedTex)
 			{
 				slotHandle.reset();   // SA10
+				if (uploadPending)
+				{
+					out.pending = true;
+					return false;
+				}
 				out.declineReason = "p13: early upload slot acquire failed";
 				return false;
 			}

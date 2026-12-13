@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <utility>
 
@@ -478,7 +479,13 @@ namespace VpNets
 					scratchEvalStack.push_back(r);
 				}
 			}
-			result = static_cast<int>(std::round(scratchEvalStack[0]));
+			const float rounded = std::round(scratchEvalStack[0]);
+			if (!std::isfinite(rounded) || rounded < 1.0f || rounded > 32768.0f)
+			{
+				if (error) *error = "size expression '" + rawExpr + "': result out of range";
+				return false;
+			}
+			result = static_cast<int>(rounded);
 			return true;
 		}
 
@@ -1293,11 +1300,19 @@ namespace VpNets
 			{
 				const NetParam& prm = m.pkg.params[k];
 				const auto pv = in.params.find(prm.name);
-				const double val = pv != in.params.end() ? pv->second : prm.defaultValue;
+				double val = pv != in.params.end() ? pv->second : prm.defaultValue;
+				if (!std::isfinite(val)) return fail("non-finite parameter '" + prm.name + "'");
+				if (prm.hasMinimum && val < prm.minimum) val = prm.minimum;
+				if (prm.hasMaximum && val > prm.maximum) val = prm.maximum;
 				pl_shader_var v{};
 				if (prm.isInt)
 				{
-					m.scratchIvals[k] = static_cast<int>(std::lround(val));
+					const double rounded = std::round(val);
+					if (!std::isfinite(rounded) ||
+						rounded < static_cast<double>((std::numeric_limits<int>::min)()) ||
+						rounded > static_cast<double>((std::numeric_limits<int>::max)()))
+						return fail("integer parameter '" + prm.name + "' out of range");
+					m.scratchIvals[k] = static_cast<int>(rounded);
 					v.var = pl_var_int(prm.name.c_str());
 					v.data = &m.scratchIvals[k];
 				}

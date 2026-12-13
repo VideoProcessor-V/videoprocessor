@@ -302,12 +302,12 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
 		const int depth = renderImage.repr.bits.color_depth > 0 ? renderImage.repr.bits.color_depth : 10;
 		const bool useQuality = vpvSettings.lowBitrateHandling != "off";
+		double bits = 0.0;
 		double quality = snap.reading
-			? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::Deband)
+			? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::Deband, frameQuiet.Seconds(), &bits)
 			: 1.0;
 		if (vpvSettings.lowBitrateHandling == "on")
 			quality = (std::min)(quality, 0.4);
-		const double bits = snap.reading ? snap.effectiveBits : 0.0;
 		debandThreshold = VpDebander::Strength(bits, depth, quality, useQuality, vpvSettings.sourceCodingFixes);
 		if (vpvSettings.debandVp == "on")
 			debandThreshold = (std::max)(debandThreshold, 1.5 * std::pow(2.0, (std::max)(0, depth - 8)));
@@ -371,7 +371,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 			const double fieldScale = rebaseFactor > 0.0 ? 1.0 / rebaseFactor : 1.0;
 			const double fieldScaleX = rebaseFactorX > 0.0 ? 1.0 / rebaseFactorX : 1.0;
 			const double quality = snap.reading
-				? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::DetailPulse)
+				? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::DetailPulse, frameQuiet.Seconds())
 				: 1.0;
 			const double lines = nativeHeight * rebaseFactor;
 			const pl_rect2df activePic = EntranceSegment::NormalisedActivePicture(luma ? luma->params.w : 0, nativeHeight,
@@ -487,7 +487,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	{
 		const SourceResolutionMonitor::Snapshot snap = vpv.sourceAnalysis.sourceMonitor.Read();
 		double quality = snap.reading
-			? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling)
+			? vpv.sourceAnalysis.sourceMonitor.SharedQuality(snap, SourceIdentity::QualityConsumer::AdaptiveScaling, frameQuiet.Seconds())
 			: 1.0;
 		if (vpvSettings.lowBitrateHandling == "on")
 			quality = (std::min)(quality, 0.4);

@@ -2022,7 +2022,13 @@
         "src/VP-V/core/FallbackStatus.h",
         "src/VP-V/tests/VpvGuiDecisionTests.cpp",
         "src/VideoProcessor-GUI/StatsOverlayWindow.cpp",
-        "src/VideoProcessor-Lib/DebugLog.h"
+        "src/VideoProcessor-Lib/DebugLog.h",
+        "src/VP-V/modules/control/diagnostics/ActivityToastGpu.h",
+        "src/VP-V/modules/control/diagnostics/ActivityToastGpu.cpp",
+        "src/VP-V/modules/control/diagnostics/ActivityToastGpuCore.cpp",
+        "src/VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h",
+        "src/VP-V/modules/control/diagnostics/CrashLogObserver.h",
+        "src/VP-V/modules/control/diagnostics/DiagnosticOverrides.cpp"
       ],
       "components": {
         "files": {
@@ -2119,7 +2125,22 @@
         "src/VP-V/modules/control/config/editor/VpvProfileLiveToggle.cpp",
         "src/VP-V/modules/control/config/editor/VpvRemoteApply.cpp",
         "src/VP-V/modules/control/config/editor/VpvShortcutValidation.cpp",
-        "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp"
+        "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp",
+        "src/VP-V/modules/control/config/TargetShaderPolicy.h",
+        "src/VP-V/modules/control/config/VpvApplyPolicy.h",
+        "src/VP-V/modules/control/config/VpvProfilePolicy.h",
+        "src/VP-V/modules/control/config/VpvSidecarConfig.h",
+        "src/VP-V/modules/control/config/VpvSidecarConfig.cpp",
+        "src/VP-V/modules/control/config/VpvSidecarConfigDoc.cpp",
+        "src/VP-V/modules/control/config/VpvSidecarRpcWire.h",
+        "src/VP-V/modules/control/config/VpvTdV2Settings.h",
+        "src/VP-V/modules/control/config/editor/RetiredChoiceMigration.h",
+        "src/VP-V/modules/control/config/editor/VpvConfigEditorAccess.h",
+        "src/VP-V/modules/control/config/editor/VpvConfigEditorState.h",
+        "src/VP-V/modules/control/config/editor/VpvRpcClient.h",
+        "src/VP-V/modules/control/config/editor/VpvRpcClient.cpp",
+        "src/VP-V/modules/control/config/editor/VpvShortcutValidation.h",
+        "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.h"
       ],
       "components": {
         "files": {

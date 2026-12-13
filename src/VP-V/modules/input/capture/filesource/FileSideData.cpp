@@ -19,6 +19,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
 
 namespace FileSideData
@@ -39,9 +40,10 @@ namespace FileSideData
 		// V1 DOVI ends where the V2 Extensions block starts.
 		const size_t kDoviV1Size = offsetof(MediaSideDataDOVIMetadata, Extensions);
 
-		bool Finite(double value)
+		bool FiniteFloat(double value)
 		{
-			return std::isfinite(value) != 0;
+			return std::isfinite(value) != 0 &&
+				std::fabs(value) <= static_cast<double>((std::numeric_limits<float>::max)());
 		}
 
 		ParseResult CheckBuffer(const BYTE* data, size_t size, size_t minimum)
@@ -243,9 +245,9 @@ namespace FileSideData
 					if (!out.hasL9)
 					{
 						const auto& l9 = ext.Level9;
-						bool finite = Finite(l9.white_point_x) && Finite(l9.white_point_y);
+						bool finite = FiniteFloat(l9.white_point_x) && FiniteFloat(l9.white_point_y);
 						for (int p = 0; p < 3; ++p)
-							finite = finite && Finite(l9.display_primaries_x[p]) && Finite(l9.display_primaries_y[p]);
+							finite = finite && FiniteFloat(l9.display_primaries_x[p]) && FiniteFloat(l9.display_primaries_y[p]);
 						if (!finite)
 							break;
 						out.hasL9 = true;
@@ -333,7 +335,7 @@ namespace FileSideData
 			in.white_point_x, in.white_point_y,
 			in.max_display_mastering_luminance, in.min_display_mastering_luminance };
 		for (const double value : values)
-			if (!Finite(value) || value < 0.0)
+			if (!FiniteFloat(value) || value < 0.0)
 				return ParseResult::Invalid;
 		// LAV order is G-B-R (index 0 green, 1 blue, 2 red).
 		hdr.displayPrimaryGreenX = in.display_primaries_x[0];
@@ -395,21 +397,30 @@ namespace FileSideData
 		result.numWindows = in->num_windows;
 		for (int i = 0; i < 3; ++i)
 		{
-			if (!Finite(w.maxscl[i]))
+			if (!FiniteFloat(w.maxscl[i]) || w.maxscl[i] < 0.0)
 				return ParseResult::Invalid;
 			result.maxScl[i] = w.maxscl[i];
 			result.sceneMaxNits[i] = 10000.0 * w.maxscl[i];
 		}
-		if (!Finite(w.average_maxrgb) || !Finite(w.knee_point_x) || !Finite(w.knee_point_y) ||
-			!Finite(in->targeted_system_display_maximum_luminance))
+		if (!FiniteFloat(w.average_maxrgb) || w.average_maxrgb < 0.0 ||
+			!FiniteFloat(w.knee_point_x) || w.knee_point_x < 0.0 || w.knee_point_x > 1.0 ||
+			!FiniteFloat(w.knee_point_y) || w.knee_point_y < 0.0 || w.knee_point_y > 1.0 ||
+			!FiniteFloat(w.fraction_bright_pixels) || w.fraction_bright_pixels < 0.0 || w.fraction_bright_pixels > 1.0 ||
+			!FiniteFloat(w.color_saturation_weight) || w.color_saturation_weight < 0.0 ||
+			!FiniteFloat(in->targeted_system_display_maximum_luminance) ||
+			in->targeted_system_display_maximum_luminance < 0.0)
 			return ParseResult::Invalid;
 		result.averageMaxRgb = w.average_maxrgb;
 		result.sceneAvgNits = 10000.0 * w.average_maxrgb;
 		result.numPercentiles = w.num_distribution_maxrgb_percentiles;
 		for (uint32_t i = 0; i < result.numPercentiles; ++i)
 		{
-			result.percentilePercentage[i] = w.distribution_maxrgb_percentiles[i].percentage;
-			result.percentile[i] = w.distribution_maxrgb_percentiles[i].percentile;
+			const uint32_t pct = w.distribution_maxrgb_percentiles[i].percentage;
+			const double val = w.distribution_maxrgb_percentiles[i].percentile;
+			if (pct > 100u || !FiniteFloat(val) || val < 0.0)
+				return ParseResult::Invalid;
+			result.percentilePercentage[i] = pct;
+			result.percentile[i] = val;
 		}
 		result.fractionBrightPixels = w.fraction_bright_pixels;
 		result.toneMapping = w.tone_mapping_flag != 0;
@@ -417,7 +428,12 @@ namespace FileSideData
 		result.kneePointY = w.knee_point_y;
 		result.numBezierAnchors = w.num_bezier_curve_anchors;
 		for (uint32_t i = 0; i < result.numBezierAnchors; ++i)
-			result.bezierAnchors[i] = w.bezier_curve_anchors[i];
+		{
+			const double anchor = w.bezier_curve_anchors[i];
+			if (!FiniteFloat(anchor) || anchor < 0.0 || anchor > 1.0)
+				return ParseResult::Invalid;
+			result.bezierAnchors[i] = anchor;
+		}
 		result.colorSaturationMapping = w.color_saturation_mapping_flag != 0;
 		result.colorSaturationWeight = w.color_saturation_weight;
 		result.targetedSystemDisplayMaximumLuminance = in->targeted_system_display_maximum_luminance;
@@ -444,10 +460,10 @@ namespace FileSideData
 
 		const auto& color = md.ColorMetadata;
 		for (int i = 0; i < 9; ++i)
-			if (!Finite(color.ycc_to_rgb_matrix[i]) || !Finite(color.rgb_to_lms_matrix[i]))
+			if (!FiniteFloat(color.ycc_to_rgb_matrix[i]) || !FiniteFloat(color.rgb_to_lms_matrix[i]))
 				return ParseResult::Invalid;
 		for (int i = 0; i < 3; ++i)
-			if (!Finite(color.ycc_to_rgb_offset[i]))
+			if (!FiniteFloat(color.ycc_to_rgb_offset[i]))
 				return ParseResult::Invalid;
 
 		std::unique_ptr<DolbyVisionFileMetadata> resultHolder(new DolbyVisionFileMetadata);

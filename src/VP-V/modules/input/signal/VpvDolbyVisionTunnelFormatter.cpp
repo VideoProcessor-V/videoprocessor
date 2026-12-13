@@ -1013,6 +1013,8 @@ void VpvDolbyVisionTunnelFormatter::BeginTitle()
 	m_titleLevelsLogged = false;
 	m_titleTrimLogged[0] = m_titleTrimLogged[1] = false;
 	m_titleIntentLogged = false;   // content intent 2026-10-17
+	if (m_metadataExtension)
+		m_metadataExtension->OnBeginTitle();
 }
 
 void VpvDolbyVisionTunnelFormatter::LogTitleLevels(const char* reason)
@@ -1721,14 +1723,15 @@ bool VpvDolbyVisionTunnelFormatter::UnpackPicture(
 
 bool VpvDolbyVisionTunnelFormatter::UnpackPicture(
 	const void* source, BYTE* output, VideoFrameEncoding rawEncoding,
-	size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned)
+	size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned,
+	bool acceptR10Override)
 {
 	if (!source || !output || width == 0 || height == 0 || (width & 1U) != 0)
 		return false;
 	if (rawRowBytes < static_cast<size_t>(width) * 4U ||
 		rawRowBytes > static_cast<size_t>((std::numeric_limits<uint32_t>::max)()))
 		return false;
-	const bool r10Container = m_acceptR10Containers &&
+	const bool r10Container = (m_acceptR10Containers || acceptR10Override) &&
 		(rawEncoding == VideoFrameEncoding::R10b || rawEncoding == VideoFrameEncoding::R10l);
 	if (!(DolbyVisionTunnelEncodingSupported(rawEncoding) || r10Container))
 		return false;
@@ -1988,5 +1991,5 @@ bool VpvDvTunnelSession::UnpackPicture(
 	if (!(DolbyVisionTunnelEncodingSupported(rawEncoding) || r10Container))
 		return false;
 	pixels.resize(static_cast<size_t>(bytes64));
-	return m_state->formatter->UnpackPicture(rawData, pixels.data(), rawEncoding, rawRowBytes, w, h, highAligned);
+	return m_state->formatter->UnpackPicture(rawData, pixels.data(), rawEncoding, rawRowBytes, w, h, highAligned, acceptR10Override);
 }

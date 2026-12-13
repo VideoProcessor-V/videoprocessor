@@ -220,25 +220,27 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 			else
 			{
 				const uint64_t stateFormatKey = AlphaSourceFormatKey(state);
-				for (const ActiveImplCandidate& c : candidates)
+				auto findUnique = [&](auto&& pred) -> const ActiveImplCandidate*
 				{
-					if (generation != 0 && (c.currentGen == generation || c.currentFormatKey == generation))
-					{
-						matched = &c;
-						break;
-					}
-				}
-				if (!matched && stateFormatKey != 0)
-				{
+					const ActiveImplCandidate* hit = nullptr;
+					size_t count = 0;
 					for (const ActiveImplCandidate& c : candidates)
 					{
-						if (c.currentFormatKey == stateFormatKey)
+						if (pred(c))
 						{
-							matched = &c;
-							break;
+							hit = &c;
+							if (++count > 1)
+								return nullptr;
 						}
 					}
-				}
+					return count == 1 ? hit : nullptr;
+				};
+				if (generation != 0 && stateFormatKey != 0)
+					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentGen == generation && c.currentFormatKey == stateFormatKey; });
+				if (!matched && generation != 0)
+					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentGen == generation; });
+				if (!matched && stateFormatKey != 0)
+					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentFormatKey == stateFormatKey; });
 			}
 		}
 		const bool isOriginalPath = (matched && matched->havePublished)
@@ -875,7 +877,7 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		interpolating || VpvImpl::VpPhaseDrawn(*this, image),
 		dejudderReason == DejudderPolicy::Reason::Active && dejudderExtrasAllowed,
 		rebaseFade < 1.0,
-		startupHoldBlack,
+		startupHoldBlack || contrastRecoveryWarmupHeld || contrastRecoveryWarmup.Pending(),
 		temporalRenderer.Active(),
 		smoothMotionEngine || temporalRenderer.Mixing(),
 		frameHooks,
@@ -898,6 +900,24 @@ VpRepeatReuse::VpContext VpvHostAccess::ImplState::RepeatReuseContext(
 		0,
 		vpv.sourceAnalysis.sourceMonitorSequence != 0
 	};
+	auto addExtraKnown = [&](const pl_hook* hook, VpRepeatReuse::HookKind kind, uint64_t gen, const char* name)
+	{
+		if (hook != nullptr && h.extraKnownCount < static_cast<int>(h.extraKnown.size()))
+			h.extraKnown[static_cast<size_t>(h.extraKnownCount++)] = { hook, kind, gen, name };
+	};
+	const uint64_t apLutGen = RepeatRenderReuse::Signature()
+		.Add(dvStage.AppearanceLut().DeviceEpoch())
+		.Add(dvStage.AppearanceLut().Rebuilds())
+		.Add(static_cast<const void*>(dvStage.AppearanceLut().Texture()))
+		.Value();
+	std::vector<const pl_hook*> apHooks;
+	dvStage.AppearanceHook().Collect(false, apHooks);
+	for (const pl_hook* apHook : apHooks)
+		addExtraKnown(apHook, VpRepeatReuse::HookKind::Generation, apLutGen, "CAM16 appearance");
+	std::vector<const pl_hook*> tsHooks;
+	sdrToneShape.Collect(false, tsHooks);
+	for (const pl_hook* tsHook : tsHooks)
+		addExtraKnown(tsHook, VpRepeatReuse::HookKind::Generation, sdrToneShapeTexGen, "SDR tone shape");
 	return Vpv::PresentationHost::BuildRepeatReuseContext(h, image, target);
 }
 

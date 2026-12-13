@@ -42,6 +42,7 @@ bool PrivatePeer(const sockaddr_in& peer)
 	const uint8_t first = static_cast<uint8_t>(address >> 24);
 	const uint8_t second = static_cast<uint8_t>(address >> 16);
 	return first == 127 || first == 10 ||
+		(first == 100 && second >= 64 && second <= 127) ||
 		(first == 172 && second >= 16 && second <= 31) ||
 		(first == 192 && second == 168) ||
 		(first == 169 && second == 254);
@@ -366,6 +367,12 @@ void VpvRpcSidecarServer::Run()
 		}
 		else
 		{
+			refusedPeers_.fetch_add(1);
+			char text[INET_ADDRSTRLEN] = {};
+			if (!inet_ntop(AF_INET, &peer.sin_addr, text, sizeof(text)))
+				text[0] = 0;
+			if (loggedRefusals.insert(text).second)
+				DebugLog::Log("VP-V RPC sidecar refused non-private peer %s", text);
 			closesocket(client);
 		}
 	}

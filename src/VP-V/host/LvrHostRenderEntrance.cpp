@@ -740,6 +740,9 @@ int VpvHostAccess::TryUploadRawOrDv(
 		s.drawUploadedRgbRaw = true;
 		s.dejudderRgbLuma = s.rgbIngestLuma;
 		s.dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
+		s.dejudderRgbBt601 = (state.colorspace == ColorSpace::REC_601_525 ||
+			state.colorspace == ColorSpace::REC_601_576 ||
+			state.colorspace == ColorSpace::REC_601_625);
 		setIngressStatus("native RGB 4:4:4 (GPU unpack)");
 		return 1;
 	}
@@ -990,8 +993,23 @@ void VpvHostAccess::FinishUploadedImageRepr(
 	{
 		s->dejudderRgbLuma = s->rgbIngestLuma;
 		s->dejudderRgbBt2020 = state.colorspace == ColorSpace::BT_2020;
+		s->dejudderRgbBt601 = (state.colorspace == ColorSpace::REC_601_525 ||
+			state.colorspace == ColorSpace::REC_601_576 ||
+			state.colorspace == ColorSpace::REC_601_625);
+		GpuRgbUnpack::RangeOverride effectiveDrawRgbRange = s->drawRgbRange;
+		if (effectiveDrawRgbRange == GpuRgbUnpack::RangeOverride::Auto)
+		{
+			if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeFull)
+				effectiveDrawRgbRange = GpuRgbUnpack::RangeOverride::Full;
+			else if (s->drawFileNominalRange == FileFrameTiming::kNominalRangeLimited)
+				effectiveDrawRgbRange = GpuRgbUnpack::RangeOverride::Limited;
+		}
+		VideoFrameFormatterOutputContract dejudderContract = convertedPayload->contract;
+		dejudderContract.sampleRange = GpuRgbUnpack::Repr(Vpv::Capture::RawEncodingOf(*convertedPayload), effectiveDrawRgbRange).full
+			? VideoFrameSampleRange::FULL
+			: VideoFrameSampleRange::LIMITED;
 		s->UpdateDejudderEstimate(
-			s->dejudderNextConvertedPayload, convertedPayload, convertedPayload->contract,
+			s->dejudderNextConvertedPayload, convertedPayload, dejudderContract,
 			s->drawWidth, s->drawHeight, 0, 0, false, state.invertedVertical,
 			s->drawSourceSequence, s->drawCadenceRepeat, !s->vpvSettings.dejudderWarpRendered,
 			interlaced, sourceHz, s->dejudderNextSourceSequence);
@@ -1019,6 +1037,9 @@ void VpvHostAccess::FinishUploadedImageRepr(
 			contract.colorDepth = static_cast<uint8_t>(image.repr.bits.color_depth);
 			contract.bitShift = static_cast<uint8_t>(image.repr.bits.bit_shift);
 		}
+		contract.sampleRange = (image.repr.levels == PL_COLOR_LEVELS_FULL)
+			? VideoFrameSampleRange::FULL
+			: VideoFrameSampleRange::LIMITED;
 		const int chromaHeight = s->lastLossless422Upload
 			? s->drawHeight
 			: (s->drawHeight + 1) / 2;
@@ -1140,8 +1161,10 @@ void VpvHostAccess::OnEntrance(
 		  DolbyVisionTunnelR10SdrPassthrough(state.videoFrameEncoding, convertedPayload->dolby)));
 	s.dejudderExtras.vpPlanNativeRgb = rawRgb || billNativeRgb || dvSdrFallback;
 
-	const int width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
-	const int height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
+	const float cropSpanX = renderImage.crop.x1 - renderImage.crop.x0;
+	const float cropSpanY = renderImage.crop.y1 - renderImage.crop.y0;
+	const int width = std::isfinite(cropSpanX) ? static_cast<int>(std::fabs(cropSpanX)) : 0;
+	const int height = std::isfinite(cropSpanY) ? static_cast<int>(std::fabs(cropSpanY)) : 0;
 	const double nominalSourceRateHz = s.SourceRateHz(state);
 	if (s.grainSeparationHost.Active())
 	{
@@ -1151,6 +1174,8 @@ void VpvHostAccess::OnEntrance(
 			nominalSourceRateHz > 0.0 ? nominalSourceRateHz : captureRateHz,
 			videoFrame.IsSourceDiscontinuity());
 	}
+	if (!s.pipelineSlots.OriginalPathway())
+		FrameQuiet::Deferred::ForThisThread().PreArm(s.d3d11 ? s.d3d11->gpu : nullptr);
 	RendererExtension::NotifyEntrance(
 		&s,
 		static_cast<int64_t>(sourceSequence),
@@ -1206,6 +1231,7 @@ void VpvHostAccess::AfterRender(
 		s.dejudderExtras.dejudderGeometry.numHolds = 0;
 		s.dejudderExtras.dejudderNlsRetrySequence = sourceSequence;
 	}
+	s.repeatReuse.NoteRendered(s.repeatReuse.Key(), rendered && !retried);
 	s.ReportRenderErrors();
 	s.dynamicDrive.CollectMeasurements();
 	// Fix soak-shader / L2: AfterPresent always runs (even when !rendered) and is the single authoritative FrameEnd site,

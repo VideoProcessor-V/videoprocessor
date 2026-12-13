@@ -44,7 +44,17 @@ struct FrameInput
 bool SetOverlay(const void* host, const uint32_t* bgraPixels, int width, int height, int strideBytes, int corner);
 bool GetSnapshot(const void* host, VpvActivityToast::LiveActivitySnapshot& snapshot);
 void NoteDvRelatch(const void* host);
+static constexpr const char* kHostInstanceIdIid = "vpv.activity_toast.host_id.v1";
+
+struct IHostInstanceId
+{
+	virtual uint64_t GetHostInstanceId() const = 0;
+protected:
+	~IHostInstanceId() = default;
+};
+
 void ReleaseForOriginalPathway(const void* host);
+void ForgetHostOnDestroy(const void* host);
 bool UpdateFrameAndOverlay(const void* host, bool originalPathway, const FrameInput& in);
 bool ReattachOnRetry(const void* host, bool originalPathway, const pl_frame& destination, pl_frame& outDest);
 } } }

@@ -181,7 +181,7 @@ bool GpuRgbUnpack::Supports(VideoFrameEncoding encoding)
 }
 
 bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* data, size_t rowBytes, int width, int height,
-	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, GpuRgbUnpack::RangeOverride range)
+	pl_tex& rgb, pl_tex& luma, bool lumaOnly, pl_tex uploaded, GpuRgbUnpack::RangeOverride range, bool bt601)
 {
 	error.clear();
 	if (forceFail)
@@ -194,7 +194,7 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	const bool r12 = encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R12L;
 	const bool r10 = encoding == VideoFrameEncoding::R10b || encoding == VideoFrameEncoding::R10l;
 	const bool rgb8 = Is8Bit(encoding);
-	if ((!data && !uploaded) || width <= 0 || height <= 0 || (width & 1) || (r12 && width % 8 != 0) || rowBytes % 4 != 0)
+	if ((!data && !uploaded) || width <= 0 || height <= 0 || (r12 && width % 8 != 0) || rowBytes % 4 != 0)
 	{
 		error = "bad frame geometry";
 		return false;
@@ -233,19 +233,19 @@ bool GpuRgbUnpack::Unpack(VideoFrameEncoding encoding, bool bt2020, const void* 
 	int cy[3];
 	if (lumaIsFull)
 	{
-		const int bt709[3] = { 13933, 46871, 4732 }, rec2020[3] = { 17218, 44444, 3886 };
-		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : bt709[k];
+		const int bt709[3] = { 13933, 46871, 4732 }, rec2020[3] = { 17218, 44444, 3886 }, rec601[3] = { 19595, 38470, 7471 };
+		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : (bt601 ? rec601[k] : bt709[k]);
 	}
 	else if (r10 || r12 || rgb8)
 	{
-		// BT709_R10 / BT2020_R10 (64-940 limited 10-bit input; R12 >> 2 and RGB8 << 2 map onto 64-940).
-		const int bt709[3] = { 222927, 749942, 75707 }, rec2020[3] = { 275461, 710935, 62181 };
-		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : bt709[k];
+		// BT709_R10 / BT2020_R10 / BT601_R10 (64-940 limited 10-bit input; R12 >> 2 and RGB8 << 2 map onto 64-940).
+		const int bt709[3] = { 222927, 749942, 75707 }, rec2020[3] = { 275461, 710935, 62181 }, rec601[3] = { 313524, 615514, 119538 };
+		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : (bt601 ? rec601[k] : bt709[k]);
 	}
 	else
 	{
-		const int bt709[3] = { 217951, 733202, 74017 }, rec2020[3] = { 269312, 695065, 60793 };
-		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : bt709[k];
+		const int bt709[3] = { 217951, 733202, 74017 }, rec2020[3] = { 269312, 695065, 60793 }, rec601[3] = { 306526, 601775, 116869 };
+		for (int k = 0; k < 3; ++k) cy[k] = bt2020 ? rec2020[k] : (bt601 ? rec601[k] : bt709[k]);
 	}
 	const int pairs = width / 2;
 	const int bigEndian = encoding == VideoFrameEncoding::R12B || encoding == VideoFrameEncoding::R10b ||

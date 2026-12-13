@@ -303,7 +303,12 @@ namespace Vpv
 			SkeletonGpuDispatcher* dispatcher = nullptr;
 			bool gapAhead = false;       // skeleton_gpu_gap = after_render: the three GPU lane jobs are registered
 			bool compactGrain = false;   // P10 declared (and made) Compact
-			bool Same(const GpuWiring& o) const { return dispatcher == o.dispatcher && gapAhead == o.gapAhead && compactGrain == o.compactGrain; }
+			bool p13Tap = false;         // P2-08: lane_tap_source = auto (P13 GPU tap lookup active)
+			bool Same(const GpuWiring& o) const
+			{
+				return dispatcher == o.dispatcher && gapAhead == o.gapAhead
+					&& compactGrain == o.compactGrain && p13Tap == o.p13Tap;
+			}
 		};
 
 		// Everything that depends on the source dimensions: the producers (P4 is built for a size), the
@@ -314,7 +319,8 @@ namespace Vpv
 				std::shared_ptr<VpSkeleton::SkeletonMemo> hostMemo, VpSkeleton::LaneLeaseOf leaseOf,
 				const std::shared_ptr<const SkeletonModule::QualityPatternProducerFactory>& qualityFactory = nullptr,
 				const std::atomic<bool>* entranceDriven = nullptr, const void* hostPtr = nullptr,
-				VpSkeleton::AnalysisLane::LiveFill externalLiveFill = nullptr)
+				VpSkeleton::AnalysisLane::LiveFill externalLiveFill = nullptr,
+				Vpv::TapSource::Counters* tapCounters = nullptr)
 				: dims(d), createdSeq(seq), wiring(gpuWiring), memo(std::move(hostMemo)), host(hostPtr),
 				  // Without a GPU the registry is exactly the one the lane always used; with one, the tap form (P10 / P11 read
 				  // the tap plane, not the P13 ring that is RenderOnly and never filled: without this P10 is InputMissing).
@@ -380,31 +386,91 @@ namespace Vpv
 						const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
 						return m ? m->Epoch() : 0u;
 					});
-					wiring.dispatcher->SetP13Lookup([weakMemo](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
-						const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
-						if (!m || !out)
-							return false;
-						const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
-						const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
-						if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr || facts->rgb || facts->fullRange)
-							return false;
-						const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
-						if (!luma || !luma->params.format || luma->params.format->type != PL_FMT_UNORM ||
-							luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
-							return false;
-						const int sampleDepth = facts->repr.bits.sample_depth;
-						if (sampleDepth != 0 && sampleDepth != 16)
-							return false;
-						const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
-						const int bitShift = facts->repr.bits.bit_shift;
-						if (colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
-							return false;
-						out->tex = luma;
-						out->msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
-						out->dvRaw = false;
-						out->sourceBits = static_cast<uint32_t>(colorDepth);
-						return true;
-					});
+					if (!wiring.p13Tap)
+					{
+						wiring.dispatcher->SetP13Lookup(nullptr);
+					}
+					else
+					{
+						auto lastTapCounted = std::make_shared<std::pair<uint64_t, uint64_t>>(~uint64_t(0), ~uint64_t(0));
+						wiring.dispatcher->SetP13Lookup([weakMemo, tapCounters, lastTapCounted](uint64_t seq, SkeletonGpuDispatcher::P13TapSource* out) -> bool {
+							const std::shared_ptr<VpSkeleton::SkeletonMemo> m = weakMemo.lock();
+							if (!m || !out)
+								return false;
+							const uint64_t epoch = m->Epoch();
+							auto countOnce = [tapCounters, lastTapCounted, epoch, seq](Vpv::TapSource::Cause cause) {
+								if (!tapCounters)
+									return;
+								if (lastTapCounted->first == epoch && lastTapCounted->second == seq)
+									return;
+								lastTapCounted->first = epoch;
+								lastTapCounted->second = seq;
+								tapCounters->Count(cause);
+							};
+							const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+							const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
+							if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
+							{
+								Vpv::TapSource::Cause cause = Vpv::TapSource::Cause::AcquireFailed;
+								if (src.cause == VpSkeleton::AcquireCause::ReadbackPending)
+								{
+									cause = Vpv::TapSource::Cause::UploadPending;
+								}
+								else
+								{
+									const std::string why = m->LastCause(VpSkeleton::kP13SourceRing);
+									if (why.find("not attached") != std::string::npos)
+										cause = Vpv::TapSource::Cause::UploadPending;
+									else if (why.find("slot unavailable") != std::string::npos)
+										cause = Vpv::TapSource::Cause::NoEarlySlot;
+									else if (why.find("not offered") != std::string::npos)
+										cause = Vpv::TapSource::Cause::NotInRing;
+									else if (why.find("RGB") != std::string::npos)
+										cause = Vpv::TapSource::Cause::FormatRgb;
+									else if (why.find("unsupported") != std::string::npos)
+										cause = Vpv::TapSource::Cause::FormatOther;
+								}
+								countOnce(cause);
+								return false;
+							}
+							if (facts->rgb)
+							{
+								countOnce(Vpv::TapSource::Cause::FormatRgb);
+								return false;
+							}
+							if (facts->fullRange)
+							{
+								countOnce(Vpv::TapSource::Cause::FullRange);
+								return false;
+							}
+							const pl_tex luma = static_cast<pl_tex>(src.gpu.resource);
+							if (!luma || !luma->params.format || luma->params.format->type != PL_FMT_UNORM ||
+								luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
+							{
+								countOnce(Vpv::TapSource::Cause::FormatOther);
+								return false;
+							}
+							const int sampleDepth = facts->repr.bits.sample_depth;
+							if (sampleDepth != 0 && sampleDepth != 16)
+							{
+								countOnce(Vpv::TapSource::Cause::FormatOther);
+								return false;
+							}
+							const int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+							const int bitShift = facts->repr.bits.bit_shift;
+							if (colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16)
+							{
+								countOnce(Vpv::TapSource::Cause::FormatOther);
+								return false;
+							}
+							out->tex = luma;
+							out->msbShift = static_cast<uint32_t>(16 - colorDepth - bitShift);
+							out->dvRaw = false;
+							out->sourceBits = static_cast<uint32_t>(colorDepth);
+							countOnce(Vpv::TapSource::Cause::None);
+							return true;
+						});
+					}
 				}
 				else
 				{
@@ -2890,6 +2956,7 @@ namespace Vpv
 			const std::vector<VpSkeleton::ProductId>& publishedOutside, const std::string& reason,
 			uint16_t aheadNeed, const char* aheadConsumer)
 		{
+			bool aheadMoved = false;
 			{
 			std::lock_guard<std::mutex> lock(externalMutex_);
 			ExternalEntry* entry = nullptr;
@@ -2908,13 +2975,33 @@ namespace Vpv
 			const std::string wasReason = entry->raise;
 			const bool wasWantsGpu = wasRaising && std::any_of(entry->consumers.begin(), entry->consumers.end(), ReadsGpuProduct);
 			const bool wasAhead = entry->aheadNeed > 0u;
-			const uint16_t effectiveAhead = consumers.empty() ? uint16_t(0) : aheadNeed;
+			const uint16_t prevAheadNeed = entry->aheadNeed;
+			const std::string prevAheadBy = entry->aheadBy;
+			uint16_t maxDeclAhead = 0;
+			const char* maxDeclBy = nullptr;
+			for (const VpSkeleton::ConsumerDecl& c : consumers)
+			{
+				if (c.count > 0u && c.aheadDepth > maxDeclAhead)
+				{
+					maxDeclAhead = c.aheadDepth;
+					if (c.name != nullptr && c.name[0] != '\0')
+						maxDeclBy = c.name;
+				}
+				else if (c.count > 0u && c.aheadDepth > 0u && c.aheadDepth == maxDeclAhead && maxDeclBy == nullptr
+					&& c.name != nullptr && c.name[0] != '\0')
+				{
+					maxDeclBy = c.name;
+				}
+			}
+			const uint16_t effectiveAhead = consumers.empty() ? uint16_t(0) : (std::max)(aheadNeed, maxDeclAhead);
+			const char* const effectiveBy = (aheadConsumer != nullptr && aheadConsumer[0] != '\0') ? aheadConsumer : maxDeclBy;
 			entry->consumers = consumers;
 			entry->products = publishedOutside;
 			entry->raise = reason;
 			entry->aheadNeed = effectiveAhead;
-			entry->aheadBy = effectiveAhead > 0u ? InternAheadConsumerLocked(aheadConsumer, reason) : "";
+			entry->aheadBy = effectiveAhead > 0u ? InternAheadConsumerLocked(effectiveBy, reason) : "";
 			const bool nowAhead = entry->aheadNeed > 0u;
+			aheadMoved = (prevAheadNeed != entry->aheadNeed) || (prevAheadBy != entry->aheadBy);
 			if (nowAhead && !wasAhead)
 				externalAheadCount_.fetch_add(1u, std::memory_order_release);
 			else if (wasAhead && !nowAhead)
@@ -2928,8 +3015,17 @@ namespace Vpv
 			if (host != nullptr)
 			{
 				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
-				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
-				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				const uint32_t rtid = aheadMoved ? RenderTidOf(host) : 0u;
+				if (aheadMoved && mh && mh->memo && mh->memo->Seals() > 0 && rtid != 0u
+					&& static_cast<uint32_t>(GetCurrentThreadId()) == rtid)
+				{
+					DeriveMemoWindow(host, mh, mh->memo->Window().current, LaneStateOf(host), false);
+				}
+				else
+				{
+					const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+					SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				}
 			}
 		}
 
@@ -3100,6 +3196,7 @@ namespace Vpv
 		size_t SkeletonModule::EraseExternal(const void* host)
 		{
 			size_t erased = 0;
+			bool aheadMoved = false;
 			{
 				std::lock_guard<std::mutex> lock(externalMutex_);
 				bool raising = false;
@@ -3111,7 +3208,10 @@ namespace Vpv
 						const bool hadAhead = external_[i].aheadNeed > 0u;
 						external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
 						if (hadAhead)
+						{
 							externalAheadCount_.fetch_sub(1u, std::memory_order_release);
+							aheadMoved = true;
+						}
 						++erased;
 					}
 					else
@@ -3146,8 +3246,17 @@ namespace Vpv
 			if (erased != 0 && host != nullptr)
 			{
 				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
-				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
-				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				const uint32_t rtid = aheadMoved ? RenderTidOf(host) : 0u;
+				if (aheadMoved && mh && mh->memo && mh->memo->Seals() > 0 && rtid != 0u
+					&& static_cast<uint32_t>(GetCurrentThreadId()) == rtid)
+				{
+					DeriveMemoWindow(host, mh, mh->memo->Window().current, LaneStateOf(host), false);
+				}
+				else
+				{
+					const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+					SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				}
 			}
 			return erased;
 		}
@@ -3183,6 +3292,14 @@ namespace Vpv
 			out.gridH = g.gh;
 			out.blockPx = B;
 
+			const std::shared_ptr<VpSkeleton::LaneState> ls = b->lane.State();
+			auto ringParityOk = [&ls](VpSkeleton::ProductId pid, const VpLaneProducts::GpuProductTextures* set) -> bool {
+				if (!ls || !ls->graph.valid || !set)
+					return false;
+				const int ni = ls->IndexOf(pid);
+				return ni >= 0 && set->RingBuffers() == size_t(ls->graph.nodes[size_t(ni)].ring);
+			};
+
 			const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);
 			if (r10.state == AnalysisLane::ProductRead::Ring || r10.state == AnalysisLane::ProductRead::Live)
 			{
@@ -3190,7 +3307,9 @@ namespace Vpv
 				{
 					// Compact layout: [splitA, splitB, blocks] (term 2); Full layout: [split, blocks] (term 1).
 					const size_t blocksTerm = b->wiring.compactGrain ? 2u : 1u;
-					if (r10.info.index >= 0)
+					const bool ringOk = r10.state != AnalysisLane::ProductRead::Ring
+						|| ringParityOk(VpSkeleton::kP10GrainSplit, set10);
+					if (ringOk && r10.info.index >= 0 && blocksTerm < set10->TermCount())
 					{
 						const pl_tex tex = r10.state == AnalysisLane::ProductRead::Ring
 							? set10->Ring(static_cast<size_t>(r10.info.index), blocksTerm)
@@ -3210,7 +3329,9 @@ namespace Vpv
 			{
 				if (const VpLaneProducts::GpuProductTextures* set11 = disp->TexturesOf(VpSkeleton::kP11RegionBlockStats))
 				{
-					if (r11.info.index >= 0)
+					const bool ringOk = r11.state != AnalysisLane::ProductRead::Ring
+						|| ringParityOk(VpSkeleton::kP11RegionBlockStats, set11);
+					if (ringOk && r11.info.index >= 0 && set11->TermCount() >= DitherNeedGpuInputs::kPrecursors)
 					{
 						bool allOk = true;
 						for (size_t t = 0; t < DitherNeedGpuInputs::kPrecursors; ++t)
@@ -3336,6 +3457,7 @@ namespace Vpv
 		void SkeletonModule::ClearExternalDemand(const void* host, const void* owner)
 		{
 			bool cleared = false;
+			bool aheadMoved = false;
 			{
 				std::lock_guard<std::mutex> lock(externalMutex_);
 				for (size_t i = 0; i < external_.size(); ++i)
@@ -3345,7 +3467,10 @@ namespace Vpv
 						const bool hadAhead = external_[i].aheadNeed > 0u;
 						external_.erase(external_.begin() + static_cast<std::ptrdiff_t>(i));
 						if (hadAhead)
+						{
 							externalAheadCount_.fetch_sub(1u, std::memory_order_release);
+							aheadMoved = true;
+						}
 						externalVersion_.fetch_add(1, std::memory_order_release);
 						if (raising)
 							raiseVersion_.fetch_add(1, std::memory_order_release);   // withdrawn: the host's next Begin lowers the lane / store again
@@ -3356,8 +3481,17 @@ namespace Vpv
 			if (cleared && host != nullptr)
 			{
 				const std::shared_ptr<MemoHost> mh = MemoEntryOf(host);
-				const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
-				SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				const uint32_t rtid = aheadMoved ? RenderTidOf(host) : 0u;
+				if (aheadMoved && mh && mh->memo && mh->memo->Seals() > 0 && rtid != 0u
+					&& static_cast<uint32_t>(GetCurrentThreadId()) == rtid)
+				{
+					DeriveMemoWindow(host, mh, mh->memo->Window().current, LaneStateOf(host), false);
+				}
+				else
+				{
+					const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
+					SyncChromaAheadDemand(host, mh ? mh->memo.get() : nullptr, isOrig);
+				}
 			}
 		}
 
@@ -4560,7 +4694,11 @@ namespace Vpv
 			// K#10: fast lock-free zero-alloc path when neither owner fills nor external consumers declare an ahead depth.
 			const bool hasMemoAhead = memo->HasAheadDemands();
 			const bool hasExternalAhead = externalAheadCount_.load(std::memory_order_acquire) != 0u;
-			if (!hasMemoAhead && !hasExternalAhead)
+			const std::shared_ptr<Bundle> bGap = (st && st->active.load(std::memory_order_acquire)
+				&& st->settings.TapRingWanted() && t.laneLead > 0u)
+				? std::atomic_load(&st->bundle) : std::shared_ptr<Bundle>();
+			const bool hasGpuGapTapAhead = bGap && bGap->wiring.gapAhead;
+			if (!hasMemoAhead && !hasExternalAhead && !hasGpuGapTapAhead)
 			{
 				t.aheadNeed = 0;
 				t.aheadNeedBy = "";
@@ -4583,15 +4721,23 @@ namespace Vpv
 				}
 				if (hasExternalAhead)
 					CollectExternalAheadDemands(host, demands);
+				if (hasGpuGapTapAhead)
+				{
+					VpSkeleton::AheadDemand ad;
+					ad.need = t.laneLead;
+					ad.consumer = "skeleton GPU gap tap";
+					demands.push_back(ad);
+				}
 				VpSkeleton::SetAheadConsumers(t, demands);
 			}
 			const uint16_t prevAhead = memo->Window().aheadCompute;
 			const VpSkeleton::QueueWindow w = VpSkeleton::DeriveWindow(t, seq, memo->Epoch());
 			memo->SetWindow(w);
 			mh->board.Publish(w);
-			if (sampleTiming && st && w.aheadCompute != prevAhead)
+			if (w.aheadCompute != prevAhead)
 			{
-				if (const std::shared_ptr<Bundle> b = std::atomic_load(&st->bundle))
+				const std::shared_ptr<Bundle> b = st ? std::atomic_load(&st->bundle) : std::shared_ptr<Bundle>();
+				if (b)
 				{
 					bool memoGranted = false;
 					uint64_t memoBudget = 0;
@@ -4603,6 +4749,12 @@ namespace Vpv
 						}
 					VpSkeleton::AheadNeed an = memo->MakeAheadNeed(w);
 					an.grantBytes = memoGranted ? memoBudget : 0u;
+					memo->SetAheadPlan(VpSkeleton::PlanAheadLadder(an));
+				}
+				else if (mh->planned)
+				{
+					VpSkeleton::AheadNeed an = memo->MakeAheadNeed(w);
+					an.grantBytes = mh->grant.granted ? mh->grant.bytes : 0u;
 					memo->SetAheadPlan(VpSkeleton::PlanAheadLadder(an));
 				}
 			}
@@ -4792,6 +4944,7 @@ namespace Vpv
 					if (p.presenter->overloadArbiterConnected)
 						p.presenter->SyncOverloadState(false, true);
 				}
+				Vpv::Capture::SourcePlanes::EndSlot(c.host);
 				return;
 			}
 			RecordRenderTid(c.host);
@@ -4818,6 +4971,7 @@ namespace Vpv
 						p.presenter->spareSlotMs.store(0.0, std::memory_order_release);
 					p.presenter->SyncOverloadState(false, true);
 				}
+				Vpv::Capture::SourcePlanes::EndSlot(c.host);
 				return;
 			}
 			if (st->resetSparePending.exchange(false, std::memory_order_acq_rel))
@@ -4991,6 +5145,7 @@ namespace Vpv
 			}
 			wiring.gapAhead = wiring.dispatcher != nullptr && wantGapAhead;
 			wiring.compactGrain = wiring.dispatcher != nullptr && st.dispatcherCompact;
+			wiring.p13Tap = wiring.dispatcher != nullptr && st.settings.TapRingWanted();
 			const bool rebuild = !current || !SameDims(current->dims, dims) || !current->wiring.Same(wiring);
 			std::shared_ptr<Bundle> b = current;
 			if (rebuild)
@@ -5039,7 +5194,7 @@ namespace Vpv
 				};
 				b = std::make_shared<Bundle>(dims, seq, nowUs_, wiring, hostMemo, std::move(leaseOf),
 					std::atomic_load(&qualityFactory_),
-					&st.entranceLiveDriven, st.host, std::move(externalLiveFill));
+					&st.entranceLiveDriven, st.host, std::move(externalLiveFill), &st.tapCounters);
 				st.leadPeak = 0;   // a new lane: the best lead is measured again
 				st.leadPeakAtUs = now;
 				st.lastUsedLead = 0;
@@ -5098,7 +5253,8 @@ namespace Vpv
 			// no-lane path re-plans on plannedNeed). The lane's Configure re-plans a kept graph whose plan moved (AnalysisLane.h, MUST-4 (2)).
 			const std::vector<uint64_t> memoLevels = b->memo->GpuNeedLevels();
 			const uint64_t memoNeed = memoLevels.empty() ? 0u : memoLevels.front();
-			const bool memoNeedMoved = b->configuredMemoNeed != memoNeed && b->framesSinceConfigure >= kReconfigureMinFrames;
+			const bool memoNeedMoved = b->configuredMemoNeed != memoNeed
+				&& ((b->configuredMemoNeed == 0 && memoNeed != 0) || b->framesSinceConfigure >= kReconfigureMinFrames);
 			const bool wantNonDiscontinuityReconfig = queueMoved || vramMoved || extMoved || memoNeedMoved
 				|| ((periodMoved || periodKnown) && b->framesSinceConfigure >= kReconfigureMinFrames)
 				|| b->framesSinceConfigure >= kNoLaneReplanFrames;

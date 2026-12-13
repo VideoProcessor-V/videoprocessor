@@ -217,6 +217,9 @@ struct OwnerFillOutput {
     // Non-latched async readback pending (S#1 / R1): when the fill returns false with pending = true, Acquire reports
     // AcquireCause::ReadbackPending and does NOT latch Declined in memo_ so subsequent calls retry (mirrors LanePending).
     bool pending = false;
+    // P1-08: transient decline (e.g. EarlyUpload Pending/Uploading) that still reports OwnerDeclined
+    // without latching Entry::Declined in memo_ so later intra-frame slices can retry.
+    bool retryableDecline = false;
     // PER-RESULT lifetime (design s2.3): Frame = a one-render-frame VIEW (released at the next seal, e.g. P13 of the render
     // frame); Window = kept with its frame in the queue (an owned ahead texture); FillDefault = OwnerFill::frameScoped.
     enum class Scope : uint8_t { FillDefault, Frame, Window } scope = Scope::FillDefault;
@@ -694,7 +697,10 @@ public:
     bool CheckAheadAdmitted(ProductId id, uint64_t seq, AcquireCause& causeOut, VariantKey v = VariantKey()) const
     {
         std::lock_guard<std::mutex> g(mutex_);
-        return CheckAheadAdmittedLocked(id, seq, v, causeOut);
+        const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu));
+        if (ow == nullptr)
+            ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+        return CheckAheadAdmittedLocked(id, seq, v.Canonical(ow != nullptr ? ow->defaults : VariantKey()), causeOut);
     }
 
     // Lifetime: frame `seq` is sealed; memos of frames <= seq - 1 - keepFrames are released (pinned results stay valid; GPU spots

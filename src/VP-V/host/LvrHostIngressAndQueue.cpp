@@ -290,7 +290,7 @@ namespace
 void VpvHostAccess::OnQueueFlush(
 	LibplaceboVideoRenderer& r,
 	uint64_t generation,
-	const char* /*reason*/)
+	const char* reason)
 {
 	const bool originalPathway = OriginalPathwayOf(r);
 	if (originalPathway)
@@ -307,7 +307,6 @@ void VpvHostAccess::OnQueueFlush(
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
-	VpvClearAnalysisCaches(s);
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 	{
@@ -319,7 +318,11 @@ void VpvHostAccess::OnQueueFlush(
 	RendererExtension::NotifyQueue(
 		RendererExtension::QueueEvent::Flush,
 		s,
-		static_cast<int64_t>(generation));
+		-1,
+		static_cast<int64_t>(generation),
+		static_cast<uint32_t>(r.m_useFrameQueue ? r.m_frameQueueMaxSize : 1),
+		0,
+		reason);
 	{
 		std::lock_guard<std::mutex> lock(s->ingressStatusMutex);
 		s->sceneDescriptor = {};
@@ -442,6 +445,7 @@ bool VpvHostAccess::DecideIngress(
 	ic.host = &r;
 	ic.frame = &videoFrame;
 	ic.state = &frameState;
+	ic.queueGeneration = static_cast<int64_t>(generation);
 	ic.gapBefore = rs.m_ingressGapBefore;
 	ic.gapCause = rs.m_ingressGapCause;
 	ic.gapFrames = rs.m_ingressGapFrames;
@@ -860,6 +864,7 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
+	rs.ReleasePreviewAheadFrames();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
 	ImplState* s = sHold.get();
 	if (!s)
@@ -977,7 +982,14 @@ void VpvHostAccess::RunPreviewAheadWalks(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return;
 	RendererState* rs = VpvHostStore::FindRenderer(&r);
-	ImplState* s = rs ? rs->FindImpl() : nullptr;
+	if (!rs)
+		return;
+	struct PreviewAheadGuard
+	{
+		RendererState* rs;
+		~PreviewAheadGuard() noexcept { if (rs) rs->ReleasePreviewAheadFrames(); }
+	} previewAheadGuard{ rs };
+	ImplState* s = rs->FindImpl();
 	if (!s)
 		return;
 
@@ -1380,39 +1392,46 @@ void VpvHostAccess::OnFrameDequeued(
 			}
 		}
 	}
-	RendererExtension::NotifyFrame(
-		RendererExtension::FramePhase::Begin,
-		s,
-		static_cast<int64_t>(sourceSequence),
-		0,
-		frameW,
-		frameH);
-	if (dequeuedMeta.gapBefore)
+	if (!originalOnDequeue)
 	{
-		RendererExtension::NotifyQueue(
-			RendererExtension::QueueEvent::Gap,
+		RendererExtension::NotifyFrame(
+			RendererExtension::FramePhase::Begin,
 			s,
-			-1,
+			static_cast<int64_t>(sourceSequence),
 			0,
-			0,
-			0,
-			dequeuedMeta.gapCause);
+			frameW,
+			frameH);
+		if (dequeuedMeta.gapBefore)
+		{
+			RendererExtension::NotifyQueue(
+				RendererExtension::QueueEvent::Gap,
+				s,
+				-1,
+				0,
+				0,
+				0,
+				dequeuedMeta.gapCause);
+		}
+		if (dequeuedMeta.fileDiscontinuity || discontinuity)
+		{
+			RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Discontinuity, s);
+			s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
+				dequeuedMeta.fileDiscontinuity ?
+					"file discontinuity (seek, step or rate change)" :
+					"source discontinuity");
+		}
+		if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
+			rs.m_motionLastState = nullptr;
+		if (rs.m_motionLastState && state &&
+			rs.m_motionLastState->valid && state->valid &&
+			!VpvLvrUtil::SameDejudderVideoState(rs.m_motionLastState, state))
+		{
+			RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, s);
+		}
 	}
-	if (dequeuedMeta.fileDiscontinuity || discontinuity)
+	else if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
 	{
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::Discontinuity, s);
-		s->vpv.sourceAnalysis.sourceMonitor.Discontinuity(
-			dequeuedMeta.fileDiscontinuity ?
-				"file discontinuity (seek, step or rate change)" :
-				"source discontinuity");
-	}
-	if (s->motionLastStateReset.exchange(false, std::memory_order_acq_rel))
 		rs.m_motionLastState = nullptr;
-	if (rs.m_motionLastState && state &&
-		rs.m_motionLastState->valid && state->valid &&
-		!VpvLvrUtil::SameDejudderVideoState(rs.m_motionLastState, state))
-	{
-		RendererExtension::NotifyQueue(RendererExtension::QueueEvent::FormatChange, s);
 	}
 	if (state)
 		rs.m_motionLastState = state;
@@ -1854,6 +1873,7 @@ void VpvHostAccess::BeforeReset(LibplaceboVideoRenderer& r)
 		s->grainSeparationHost.ForgetHistory(s.get());
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity("resync or source change");   // SR-6: Reset runs off the render thread
 	}
+	rs.m_pulldownLiveResetRequested.store(false, std::memory_order_release);
 	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
 }
 
@@ -1881,7 +1901,7 @@ void VpvHostAccess::BeforeResetLiveQueue(LibplaceboVideoRenderer& r)
 		s->vpv.sourceAnalysis.sourceMonitor.PostDiscontinuity(
 			"live queue reset (seek or skip)");   // SR-6: ResetLiveQueue runs off the render thread
 	}
-	rs.m_pulldownResetRequested.store(true, std::memory_order_release);
+	rs.m_pulldownLiveResetRequested.store(true, std::memory_order_release);
 }
 
 

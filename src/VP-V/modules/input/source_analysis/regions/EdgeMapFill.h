@@ -441,6 +441,19 @@ namespace Vpv
 								const bool croppedTex = cropW > 0 && cropH > 0
 									&& (cropW != int(luma.width) || cropH != int(luma.height))
 									&& edgeTex->params.w == cropW && edgeTex->params.h == cropH;
+								float valScale = 1.0f;
+								const VpSkeleton::AcquireResult srcRes =
+									fm.memo->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+								if (const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(srcRes))
+								{
+									if (facts->fullRange)
+									{
+										const int bits = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+										const double rawSpan10 = static_cast<double>((1 << bits) - 1) * std::ldexp(1.0, 10 - bits);
+										if (rawSpan10 > 0.0)
+											valScale = static_cast<float>(876.0 / rawSpan10);
+									}
+								}
 								rb->SetEpoch(fm.memo->Epoch());   // LN-4
 								rb->ScheduleBlockSumsWithHostGpu(
 									seq,
@@ -448,7 +461,8 @@ namespace Vpv
 									croppedTex ? 0 : ax0,
 									croppedTex ? 0 : ay0,
 									croppedTex ? edgeTex->params.w : ax1,
-									croppedTex ? edgeTex->params.h : ay1);
+									croppedTex ? edgeTex->params.h : ay1,
+									valScale);
 							}
 						}
 					}

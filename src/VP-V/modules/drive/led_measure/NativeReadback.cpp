@@ -245,7 +245,14 @@ namespace LedDrive
 
 	void NativeTexReadback::Discard(int i)
 	{
-		if (Valid(i)) Unmap(slot[static_cast<size_t>(i)]);
+		if (!Valid(i)) return;
+		Slot& s = slot[static_cast<size_t>(i)];
+		Unmap(s);
+		s.deferred = false;
+		s.issued = false;
+		s.flushed = false;
+		s.failed = false;
+		s.signalValue = 0;
 	}
 
 	void NativeTexReadback::ReplaceStagingForTest(int i, ID3D11Texture2D* staging)

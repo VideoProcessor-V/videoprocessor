@@ -260,27 +260,34 @@ namespace Vpv
 			};
 			uint64_t key = Mix(Mix(0xCBF29CE484222325ull, dims.width), dims.height);
 			size_t maxGpuRing = 0;
+			bool allAllocated = true;
 			for (const Node& n : graph.nodes)
-				if (n.backend == VpSkeleton::Backend::GpuCompute && KernelOf(n.id))
-				{
-					key = Mix(Mix(Mix(Mix(key, n.id), n.ring), n.livePool), plan.Laned(n.id) ? 1u : 0u);
-					if (plan.Laned(n.id) && size_t(n.ring) > maxGpuRing)
-						maxGpuRing = size_t(n.ring);
-				}
+				if (n.backend == VpSkeleton::Backend::GpuCompute)
+					if (VpLaneProducts::IProductKernel* k = KernelOf(n.id))
+					{
+						key = Mix(Mix(Mix(Mix(key, n.id), n.ring), n.livePool), plan.Laned(n.id) ? 1u : 0u);
+						const VpSkeleton::ProductTexLayout wantLayout = k->Layout(dims);
+						key = Mix(key, wantLayout.terms.size());
+						for (const auto& t : wantLayout.terms)
+							key = Mix(Mix(Mix(Mix(key, uint64_t(uint32_t(t.shift))), uint64_t(t.fmt)), t.absW), t.absH);
+						if (plan.Laned(n.id) && size_t(n.ring) > maxGpuRing)
+							maxGpuRing = size_t(n.ring);
+						const auto pit = m_products.find(n.id);
+						if (pit == m_products.end() || !pit->second.tex || !pit->second.refusal.empty())
+							allAllocated = false;
+					}
 			// W23-SK-H2: size the tap ring from the backing lane-lead depth (at least kTapRing, capped at kMaxTapRing)
 			// so chunked P10 taps never evict an in-flight frame prematurely.
 			const size_t wantTaps = (std::min<size_t>)(kMaxTapRing, (std::max<size_t>)(kTapRing, 1u + maxGpuRing));
 			const bool sizeChanged = dims.width != m_dims.width || dims.height != m_dims.height;
-			if (key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && m_taps.size() == wantTaps)
+			if (key == m_graphKey && settingsGen == m_settingsGen && !m_products.empty() && allAllocated && m_taps.size() == wantTaps)
 			{
 				const uint64_t warmKey = ComputeWarmUpKey(dims);
 				if (m_warmedGpu == m_gpu && m_warmedKey == warmKey)
 					return true;
 				return WarmUpConfiguredShaders(dims, warmKey);
 			}
-			const bool rebuildTextures = key != m_graphKey || m_products.empty();
-			m_graphKey = key;
-			m_settingsGen = settingsGen;
+			const bool rebuildTextures = key != m_graphKey || m_products.empty() || !allAllocated;
 			bool ok = true;
 			if (rebuildTextures)
 			{
@@ -343,6 +350,7 @@ namespace Vpv
 					{
 						ProductState& ps = m_products[n.id];
 						ps = std::move(oldIt->second);
+						ps.refusal.clear();
 						ps.history = n.history;
 						oldProducts.erase(oldIt);
 						continue;
@@ -537,6 +545,7 @@ namespace Vpv
 			}
 			if (!ok)
 			{
+				m_graphKey = 0;
 				// The first refusal is the reason (the status lists every product's own).
 				std::string first;
 				for (const auto& kv : m_products)
@@ -544,6 +553,13 @@ namespace Vpv
 				if (first.empty() && !m_warmupError.empty())
 					first = "shader warm-up failed: " + m_warmupError;
 				m_error = "an analysis product is unavailable (see the status)" + (first.empty() ? std::string() : ": " + first);
+			}
+			else
+			{
+				m_graphKey = key;
+				m_settingsGen = settingsGen;
+				if (m_counters.failures == 0)
+					m_error.clear();
 			}
 			return ok;
 		}
@@ -1138,8 +1154,11 @@ namespace Vpv
 		{
 			const Dims d = m_dims;
 			const uint32_t bands = VpLaneProducts::TapBands(d);
-			const bool haveGpuTap = TryBuildTapFromP13(t, t.seq, timer) || (t.p13Built && t.bands == bands);
-			if (!haveGpuTap)
+			const bool haveCompleteCpuTap = !t.p13Built && t.bands == bands && t.tapLuma != nullptr
+				&& (view == nullptr || !view->Valid() || (t.tapLuma == view->luma && t.tapShift == view->msbShift));
+			const bool haveGpuTap = !haveCompleteCpuTap
+				&& (TryBuildTapFromP13(t, t.seq, timer) || (t.p13Built && t.bands == bands));
+			if (!haveGpuTap && !haveCompleteCpuTap)
 			{
 				if (view == nullptr || !view->Valid())
 					return Fail(missingSourceWhy ? missingSourceWhy : "the tap plane has no source frame");
@@ -1185,7 +1204,14 @@ namespace Vpv
 				if (!VpLaneProducts::ExtendTap(m_dispatch, t.tap, t.extended, picture, timer))
 					return Fail("the extend pass failed");
 				t.picture = picture;
-				VPV_COMPUTE_ONCE_AT("lane_tap_extend", t.seq, 0);
+				const bool fullFrame = picture.left == 0 && picture.top == 0
+					&& picture.right == int(d.width) && picture.bottom == int(d.height);
+				const uint64_t extendVariant = fullFrame ? 0ull
+					: ((uint64_t(uint16_t(picture.left)) << 48)
+					 | (uint64_t(uint16_t(picture.top)) << 32)
+					 | (uint64_t(uint16_t(picture.right)) << 16)
+					 | uint64_t(uint16_t(picture.bottom)));
+				VPV_COMPUTE_ONCE_AT("lane_tap_extend", t.seq, extendVariant);
 				t.extendedDone = true;
 				++m_counters.extends;
 			}

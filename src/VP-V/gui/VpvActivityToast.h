@@ -99,6 +99,7 @@ namespace VpvGui
 		UINT_PTR fadeTimerId_ = 0;
 		bool overlayShown_ = false;
 		std::string lastRenderSignature_;
+		uint64_t trackedHostInstanceId_ = 0;
 		RendererProvider rendererProvider_;
 		std::weak_ptr<IVideoRenderer> trackedRenderer_;
 		std::vector<uint32_t> bgraScratch_;

@@ -109,9 +109,10 @@ namespace MagewellBackend
 	{
 		if (framePeriod100ns == 0 || currentStart100ns <= previousStart100ns)
 			return 0;
-		const uint64_t delta = static_cast<uint64_t>(currentStart100ns - previousStart100ns);
+		const uint64_t delta = static_cast<uint64_t>(currentStart100ns) - static_cast<uint64_t>(previousStart100ns);
 		// Nearest whole number of frame periods; jitter below half a period is 0.
-		const uint64_t periods = (delta + framePeriod100ns / 2) / framePeriod100ns;
+		const uint64_t periods = delta / framePeriod100ns +
+			((delta % framePeriod100ns) + framePeriod100ns / 2u) / framePeriod100ns;
 		if (periods <= 1 || periods > maxGapFrames)
 			return 0;
 		return periods - 1;

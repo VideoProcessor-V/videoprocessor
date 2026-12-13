@@ -81,13 +81,14 @@ namespace Vpv
 				return registry;
 			}
 
-			void LifecycleRegistry::Register(const void* host, std::function<void()> releaseFn)
+			void LifecycleRegistry::Register(const void* host, std::function<void()> releaseFn,
+				std::function<void()> forgetOnShutdownFn)
 			{
 				if (!host)
 					return;
 				std::lock_guard<std::mutex> lock(mutex_);
 				if (releaseFn)
-					hosts_[host] = std::move(releaseFn);
+					hosts_[host] = Entry{ std::move(releaseFn), std::move(forgetOnShutdownFn) };
 				else
 					hosts_.erase(host);
 			}
@@ -102,11 +103,30 @@ namespace Vpv
 					const auto it = hosts_.find(host);
 					if (it != hosts_.end())
 					{
-						fn = std::move(it->second);
+						fn = std::move(it->second.releaseFn);
 						hosts_.erase(it);
 					}
 				}
 				if (fn)
+					fn();
+			}
+
+			void LifecycleRegistry::ReleaseAll()
+			{
+				std::vector<std::function<void()>> fns;
+				{
+					std::lock_guard<std::mutex> lock(mutex_);
+					fns.reserve(hosts_.size());
+					for (auto& kv : hosts_)
+					{
+						if (kv.second.forgetOnShutdownFn)
+							fns.push_back(std::move(kv.second.forgetOnShutdownFn));
+						else if (kv.second.releaseFn)
+							fns.push_back(std::move(kv.second.releaseFn));
+					}
+					hosts_.clear();
+				}
+				for (auto& fn : fns)
 					fn();
 			}
 
@@ -123,10 +143,16 @@ namespace Vpv
 
 			void ActivityToastLifecycleModule::OnLifecycle(RendererExtension::LifecycleFacts& f)
 			{
-				if (f.kind == RendererExtension::Lifecycle::GpuReleased ||
-					f.kind == RendererExtension::Lifecycle::Shutdown)
+				if (f.kind == RendererExtension::Lifecycle::GpuReleased)
 				{
 					LifecycleRegistry::Instance().ReleaseHost(f.host);
+				}
+				else if (f.kind == RendererExtension::Lifecycle::Shutdown)
+				{
+					if (f.host)
+						LifecycleRegistry::Instance().ReleaseHost(f.host);
+					else
+						LifecycleRegistry::Instance().ReleaseAll();
 				}
 			}
 

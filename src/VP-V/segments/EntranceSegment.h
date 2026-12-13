@@ -135,6 +135,20 @@ namespace EntranceSegment
 		struct NextUpload { uint64_t sequence = 0; pl_tex luma = nullptr, chroma = nullptr; bool rgbLuma = false; };
 		virtual NextUpload Next() const = 0;
 		virtual pl_tex RgbIngestLuma() const { return nullptr; }
+		struct ScalingForensics
+		{
+			bool haveCodedRatio = false;
+			float codedRatioX = 1.0f;
+			float codedRatioY = 1.0f;
+			float upstreamSharpenConf = 0.0f;
+			bool haveQuantStep = false;
+			float quantStepCodes10 = 0.0f;
+		};
+		virtual bool ReadScalingForensics(uint64_t seq, int delivW, int delivH, int cropW, int cropH, ScalingForensics& out) const
+		{
+			(void)seq; (void)delivW; (void)delivH; (void)cropW; (void)cropH; (void)out;
+			return false;
+		}
 		// Group D integration with groups A and E (no-ops by default): every call that runs at least one
 		// active entrance stage (entrance_gpu_drain's NoteEntranceRun), and a per-stage GPU span
 		// (WP-5 timers T2; -1 = not timed).
@@ -175,6 +189,17 @@ namespace EntranceSegment
 		pl_tex RgbIngestLuma() const override
 		{
 			return r.drawUploadedRgbRaw ? r.rgbIngestLuma : nullptr;
+		}
+		bool ReadScalingForensics(uint64_t seq, int delivW, int delivH, int cropW, int cropH, ScalingForensics& out) const override
+		{
+			const auto sf = r.vpv.sourceAnalysis.sourceMonitor.ReadScalingForensics(seq, delivW, delivH, cropW, cropH);
+			out.haveCodedRatio = sf.haveCodedRatio;
+			out.codedRatioX = sf.codedRatioX;
+			out.codedRatioY = sf.codedRatioY;
+			out.upstreamSharpenConf = sf.upstreamSharpenConf;
+			out.haveQuantStep = sf.haveQuantStep;
+			out.quantStepCodes10 = sf.quantStepCodes10;
+			return true;
 		}
 		void OnStagesRun() override { r.entranceDrain.NoteEntranceRun(); }
 		int BeginStageSpan(const char* name) override

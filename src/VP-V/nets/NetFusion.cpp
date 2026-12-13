@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <locale>
 #include <regex>
 #include <sstream>
@@ -113,8 +115,13 @@ namespace VpNets
 			size_t i = save.size();
 			while (i > 0 && std::isdigit(static_cast<unsigned char>(save[i - 1]))) --i;
 			if (i == save.size() || i == 0) return false;
+			errno = 0;
+			char* end = nullptr;
+			const long v = std::strtol(save.c_str() + i, &end, 10);
+			if (errno == ERANGE || end == save.c_str() + i || *end != '\0' || v < 0 || v > (std::numeric_limits<int>::max)())
+				return false;
 			prefix = save.substr(0, i);
-			index = std::atoi(save.c_str() + i);
+			index = static_cast<int>(v);
 			return true;
 		}
 	}
@@ -136,14 +143,29 @@ namespace VpNets
 			std::string prefix;
 			int index = -1;
 			const ParsedPass pp = p.save.empty() || !SplitSave(p.save, prefix, index) ? ParsedPass() : ParseConvPass(p);
-			if (!pp.ok || p.components != 4 || (!pp.gate.empty() && pp.gateTile <= 0))
+			const bool selfAliased = std::find(p.binds.begin(), p.binds.end(), p.save) != p.binds.end();
+			if (!pp.ok || p.components != 4 || (!pp.gate.empty() && pp.gateTile <= 0) || selfAliased)
 			{
 				flush();
 				continue;
 			}
 			std::vector<std::string> inputs;
 			for (const std::string& b : p.binds) if (b != pp.gate) inputs.push_back(b);
-			const bool continues = !cur.passes.empty() && prefix == curPrefix && index == static_cast<int>(cur.outputs.size()) &&
+			auto hasName = [](const std::vector<std::string>& v, const std::string& name)
+			{
+				return std::find(v.begin(), v.end(), name) != v.end();
+			};
+			bool hazard = false;
+			if (!cur.passes.empty())
+			{
+				for (const std::string& b : p.binds)
+					if (hasName(cur.outputs, b)) { hazard = true; break; }
+				if (!hazard && (hasName(cur.inputs, p.save) || (!cur.gate.empty() && cur.gate == p.save)))
+					hazard = true;
+				if (!hazard && hasName(cur.outputs, p.save))
+					hazard = true;
+			}
+			const bool continues = !cur.passes.empty() && !hazard && prefix == curPrefix && index == static_cast<int>(cur.outputs.size()) &&
 				inputs == cur.inputs && pp.relu == cur.relu && (!pp.skipTex.empty()) == cur.skip &&
 				pp.gate == cur.gate && pp.gateTile == cur.gateTile &&
 				p.width == cur.width && p.height == cur.height && p.hook == cur.hook;

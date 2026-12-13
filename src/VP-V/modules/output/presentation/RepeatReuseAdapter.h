@@ -69,8 +69,20 @@ namespace VpRepeatReuse
 			else if (k != known.end())
 			{
 				info.kind = k->kind;
-				info.value = k->generation;
 				info.name = k->name;
+				if (k->kind == HookKind::Generation && h->parameters && h->num_parameters > 0)
+				{
+					Signature s;
+					s.Add(k->generation);
+					for (int i = 0; i < h->num_parameters; ++i)
+						if (h->parameters[i].data)
+							s.Add(i).Add(h->parameters[i].type).Bytes(h->parameters[i].data, sizeof(pl_var_data));
+					info.value = s.Value();
+				}
+				else
+				{
+					info.value = k->generation;
+				}
 			}
 			else if (mpvHookFn && reinterpret_cast<const void*>(h->hook) == mpvHookFn)
 			{

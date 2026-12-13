@@ -552,6 +552,14 @@ struct VpvHostAccess::ImplState
 	std::atomic<bool> unattachedOriginalLock{ false };
 	bool hasLockedBillChromaUpscaler = false;
 	std::string lockedBillChromaUpscaler;
+	std::string preOverrideBillChromaUpscaler;
+	bool vpvChromaOverrideApplied = false;
+	static uint64_t NextHostInstanceId() noexcept
+	{
+		static std::atomic<uint64_t> next{ 1 };
+		return next.fetch_add(1, std::memory_order_relaxed);
+	}
+	uint64_t hostInstanceId = NextHostInstanceId();
 	mutable std::mutex publishedVpvMutex;
 	RendererSettingsExtension publishedVpvSettings;
 	bool publishedOriginalPathway = true;
@@ -597,6 +605,7 @@ struct VpvHostAccess::ImplState
 	pl_tex rgbIngestLuma = nullptr;
 	pl_tex dejudderRgbLuma = nullptr;
 	bool dejudderRgbBt2020 = false;
+	bool dejudderRgbBt601 = false;
 	pl_tex dejudderRgbScratch = nullptr;
 	bool rgbGpuLogged = false;
 	// IN-A-04: Bill's packed RGB formatter, called (never edited) for raw RGB frames queued before a GPU unpack failure.
@@ -655,6 +664,7 @@ struct VpvHostAccess::ImplState
 	// L2 Stage B: warm the opposite contrast_recovery polarity (0 <-> >0) on a private device before switching.
 	VpContrastRecoveryWarmup::Controller contrastRecoveryWarmup;
 	pl_color_map_params contrastRecoveryHeldColorMap{};
+	bool contrastRecoveryWarmupHeld = false;
 	ShaderCompileCounter shaderCompile;   // one per renderer: the render thread's frame window and the worker's jobs
 	std::vector<std::string> liveHooks;   // the last frame's hook chain by name, in the live order (NoteLiveHooks)
 	VpDebander::Module debander;
@@ -902,6 +912,8 @@ struct VpvHostAccess::ImplState
 	VpDiagnostics::RenderedFrameCaptures captures = DvCompareCapture::RendererCaptures();
 	bool sdrToneShapeConfigured = false;
 	int sdrToneShapeLogged = -1;
+	pl_tex lastSdrToneShapeTex = nullptr;
+	uint64_t sdrToneShapeTexGen = 0;
 	std::vector<const pl_hook*> frameHooks;
 	Vpv::NlsRetry::Hooks nlsRetryHooks;
 	// Wave B (T-A1): VP-V-only vp_NLS.glsl / vp_NLSPlus.glsl substitute hook (never created on Original).
@@ -1036,6 +1048,16 @@ struct VpvHostAccess::ImplState
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
 	uint8_t drawFileNominalRange = 0;
+	GpuRgbUnpack::RangeOverride EffectiveDrawRgbRange() const
+	{
+		if (drawRgbRange != GpuRgbUnpack::RangeOverride::Auto)
+			return drawRgbRange;
+		if (drawFileNominalRange == FileFrameTiming::kNominalRangeFull)
+			return GpuRgbUnpack::RangeOverride::Full;
+		if (drawFileNominalRange == FileFrameTiming::kNominalRangeLimited)
+			return GpuRgbUnpack::RangeOverride::Limited;
+		return GpuRgbUnpack::RangeOverride::Auto;
+	}
 	std::atomic<uint64_t> publishedFrameGeneration{ 0 };
 	std::atomic<uint64_t> publishedFormatKey{ 0 };
 	std::atomic<uint8_t> publishedDrawFileNominalRange{ 0 };
@@ -1446,6 +1468,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	VideoStateComPtr m_motionLastState;
 	std::vector<VpvMotionAheadFrame> m_motionAheadFrames;
 	std::vector<QueuedFrame> m_sourceAheadFrames;
+	void ReleasePreviewAheadFrames() noexcept;
 	// Pending ingress decision captured by DecideIngress and attached in OnFrameEnqueued (capture thread).
 	VpvQueuedFrameMeta m_pendingIngressMeta;
 	uint64_t m_pendingIngressGeneration = 0;

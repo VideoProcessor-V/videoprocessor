@@ -57,14 +57,19 @@ namespace
 		return true;
 	}
 
-	bool RecvAll(SOCKET sock, uint8_t* bytes, size_t size)
+	bool RecvAll(SOCKET sock, uint8_t* bytes, size_t size, bool& timedOut)
 	{
+		timedOut = false;
 		while (size != 0)
 		{
 			const int chunk = static_cast<int>((std::min)(size, static_cast<size_t>(INT_MAX)));
 			const int got = recv(sock, reinterpret_cast<char*>(bytes), chunk, 0);
 			if (got <= 0)
+			{
+				if (got == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT)
+					timedOut = true;
 				return false;
+			}
 			bytes += got;
 			size -= static_cast<size_t>(got);
 		}
@@ -164,10 +169,13 @@ namespace
 			error = "Failed to send request to VideoProcessor.";
 			return false;
 		}
+		bool timedOut = false;
 		std::array<uint8_t, VpvSidecarRpc::kHeaderBytes> header{};
-		if (!RecvAll(sock.value, header.data(), header.size()))
+		if (!RecvAll(sock.value, header.data(), header.size(), timedOut))
 		{
-			error = "VideoProcessor closed the connection before replying.";
+			error = timedOut
+				? "Timed out waiting for VideoProcessor to reply."
+				: "VideoProcessor closed the connection before replying.";
 			return false;
 		}
 		uint16_t respOp = 0;
@@ -178,9 +186,11 @@ namespace
 			return false;
 		}
 		std::vector<uint8_t> respPayload(respLen);
-		if (respLen != 0 && !RecvAll(sock.value, respPayload.data(), respLen))
+		if (respLen != 0 && !RecvAll(sock.value, respPayload.data(), respLen, timedOut))
 		{
-			error = "Incomplete RPC response payload from VideoProcessor.";
+			error = timedOut
+				? "Timed out waiting for VideoProcessor to reply."
+				: "Incomplete RPC response payload from VideoProcessor.";
 			return false;
 		}
 		if ((respOp & ErrorFlag) != 0)
@@ -213,7 +223,7 @@ namespace VpvRpcClient
 	{
 		result = {};
 		std::vector<uint8_t> resp;
-		if (!ExchangeFrame(host, port, kOpProjectorTest, {}, 20000, resp, error))
+		if (!ExchangeFrame(host, port, kOpProjectorTest, {}, 50000, resp, error))
 			return false;
 		if (resp.size() < 2)
 		{
@@ -249,7 +259,7 @@ namespace VpvRpcClient
 			return false;
 		}
 		std::vector<uint8_t> resp;
-		if (!ExchangeFrame(host, port, kOpCalibration, payload, 15000, resp, error))
+		if (!ExchangeFrame(host, port, kOpCalibration, payload, 50000, resp, error))
 			return false;
 		size_t cursor = 0;
 		if (!ConfigurationRpcProtocol::ReadString(resp, cursor, status))

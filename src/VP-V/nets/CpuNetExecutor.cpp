@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace VpNets
 {
@@ -324,8 +325,23 @@ namespace VpNets
 					const NetParam* prm = pkg.FindParam(x.name);
 					if (!prm) return fail("unknown name '" + x.name + "'");
 					const auto pv = in.params.find(x.name);
-					const double val = pv != in.params.end() ? pv->second : prm->defaultValue;
-					v = prm->isInt ? Glsl::Value::Int(static_cast<int>(std::lround(val))) : Glsl::Value::Float(static_cast<float>(val));
+					double val = pv != in.params.end() ? pv->second : prm->defaultValue;
+					if (!std::isfinite(val)) return fail("non-finite parameter '" + x.name + "'");
+					if (prm->hasMinimum && val < prm->minimum) val = prm->minimum;
+					if (prm->hasMaximum && val > prm->maximum) val = prm->maximum;
+					if (prm->isInt)
+					{
+						const double rounded = std::round(val);
+						if (!std::isfinite(rounded) ||
+							rounded < static_cast<double>((std::numeric_limits<int>::min)()) ||
+							rounded > static_cast<double>((std::numeric_limits<int>::max)()))
+							return fail("integer parameter '" + x.name + "' out of range");
+						v = Glsl::Value::Int(static_cast<int>(rounded));
+					}
+					else
+					{
+						v = Glsl::Value::Float(static_cast<float>(val));
+					}
 				}
 				break;
 			}
@@ -351,13 +367,13 @@ namespace VpNets
 				const float fx = x + 0.5f, fy = y + 0.5f;
 				for (size_t e : perPixelPos) { Glsl::Value& v = ctx.externs[e]; v = Glsl::Value::Vec(fx / w, fy / h, 0, 0); v.n = 2; }
 				for (size_t e : fragCoord) ctx.externs[e] = Glsl::Value::Vec(fx, fy, 0.0f, 1.0f);
-				auto ivec3 = [](int a, int b, int c) { Glsl::Value v; v.base = Glsl::Base::Int; v.n = 3; v.i[0] = a; v.i[1] = b; v.i[2] = c; return v; };
+				auto uvec3 = [](int a, int b, int c) { Glsl::Value v; v.base = Glsl::Base::Uint; v.n = 3; v.i[0] = a; v.i[1] = b; v.i[2] = c; return v; };
 				if (!invocation.empty() || !localId.empty() || !groupId.empty())
 				{
 					const int bx = pass.IsCompute() ? pass.computeX : 1, by = pass.IsCompute() ? pass.computeY : 1;
-					for (size_t e : invocation) ctx.externs[e] = ivec3(x, y, 0);
-					for (size_t e : localId) ctx.externs[e] = ivec3(x % bx, y % by, 0);
-					for (size_t e : groupId) ctx.externs[e] = ivec3(x / bx, y / by, 0);
+					for (size_t e : invocation) ctx.externs[e] = uvec3(x, y, 0);
+					for (size_t e : localId) ctx.externs[e] = uvec3(x % bx, y % by, 0);
+					for (size_t e : groupId) ctx.externs[e] = uvec3(x / bx, y / by, 0);
 				}
 				Glsl::Value r;
 				if (!prog.Call("hook", ctx, r))

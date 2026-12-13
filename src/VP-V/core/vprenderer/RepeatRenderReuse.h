@@ -54,9 +54,23 @@ namespace RepeatRenderReuse
 		{
 			return Add(b.sample_depth).Add(b.color_depth).Add(b.bit_shift);
 		}
+		Signature& Add(const pl_dovi_metadata& d)
+		{
+			Add(d.nonlinear.m).Add(d.linear.m).Add(d.nonlinear_offset);
+			for (int c = 0; c < 3; ++c)
+			{
+				const auto& comp = d.comp[c];
+				Add(comp.num_pivots).Add(comp.pivots).Add(comp.method).Add(comp.poly_coeffs)
+					.Add(comp.mmr_order).Add(comp.mmr_constant).Add(comp.mmr_coeffs);
+			}
+			return *this;
+		}
 		Signature& Add(const pl_color_repr& r)
 		{
-			return Add(r.sys).Add(r.levels).Add(r.alpha).Add(r.bits).Add(static_cast<const void*>(r.dovi));
+			Add(r.sys).Add(r.levels).Add(r.alpha).Add(r.bits).Add(r.dovi != nullptr);
+			if (r.dovi != nullptr)
+				Add(*r.dovi);
+			return *this;
 		}
 		Signature& Add(const pl_cie_xy& xy)
 		{
@@ -124,11 +138,24 @@ namespace RepeatRenderReuse
 		k.frameGeneration = frameGeneration;
 		k.settingsGeneration = settingsGeneration;
 		const pl_tex fb = target.num_planes > 0 ? target.planes[0].texture : nullptr;
-		k.geometry = Signature().Add(image.crop).Add(target.crop).Add(fb ? fb->params.w : 0).Add(fb ? fb->params.h : 0).Value();
+		Signature gSig;
+		gSig.Add(image.crop).Add(target.crop).Add(fb ? fb->params.w : 0).Add(fb ? fb->params.h : 0)
+			.Add(image.rotation).Add(image.num_planes);
+		for (int i = 0; i < image.num_planes && i < PL_MAX_PLANES; ++i)
+		{
+			const pl_plane& pl = image.planes[i];
+			gSig.Add(pl.flipped).Add(pl.shift_x).Add(pl.shift_y).Add(pl.components)
+				.Add(pl.component_mapping[0]).Add(pl.component_mapping[1])
+				.Add(pl.component_mapping[2]).Add(pl.component_mapping[3]);
+		}
+		k.geometry = gSig.Value();
 		const pl_color_adjustment adj = params.color_adjustment ? *params.color_adjustment : pl_color_adjustment_neutral;
 		Signature cSig;
 		cSig.Add(image.repr).Add(image.color).Add(target.repr).Add(target.color)
-			.Add(target.lut != nullptr).Add(target.lut_type).Add(lutGeneration)
+			.Add(image.lut != nullptr).Add(image.lut_type).Add(image.lut ? image.lut->signature : uint64_t(0))
+			.Add(target.lut != nullptr).Add(target.lut_type).Add(target.lut ? target.lut->signature : uint64_t(0))
+			.Add(params.lut != nullptr).Add(params.lut_type).Add(params.lut ? params.lut->signature : uint64_t(0))
+			.Add(lutGeneration)
 			.Add(adj.brightness).Add(adj.contrast).Add(adj.saturation)
 			.Add(adj.hue).Add(adj.gamma).Add(adj.temperature)
 			.Add(params.disable_linear_scaling).Add(params.sigmoid_params != nullptr);
@@ -138,6 +165,29 @@ namespace RepeatRenderReuse
 		if (params.deband_params != nullptr)
 			cSig.Add(params.deband_params->iterations).Add(params.deband_params->threshold)
 				.Add(params.deband_params->radius).Add(params.deband_params->grain);
+		cSig.Add(params.color_map_params != nullptr);
+		if (const pl_color_map_params* cm = params.color_map_params)
+		{
+			cSig.Add(std::string(cm->tone_mapping_function && cm->tone_mapping_function->name ? cm->tone_mapping_function->name : ""))
+				.Add(std::string(cm->gamut_mapping && cm->gamut_mapping->name ? cm->gamut_mapping->name : ""))
+				.Add(cm->tone_mapping_param)
+				.Add(cm->inverse_tone_mapping)
+				.Add(cm->lut_size)
+				.Add(cm->visualize_lut)
+				.Add(cm->contrast_recovery)
+				.Add(cm->contrast_smoothness)
+				.Add(cm->metadata)
+				.Add(cm->show_clipping);
+#if defined(VP_LIBPLACEBO_BETA)
+			cSig.Add(cm->mastering_clip)
+				.Add(cm->film_strength)
+				.Add(cm->dynamic_target)
+				.Add(cm->vp_gamut_compression);
+#endif
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+			cSig.Add(cm->vpv_identity_pq_passthrough);
+#endif
+		}
 		k.colour = cSig.Value();
 		Signature o;
 		o.Add(image.num_overlays);

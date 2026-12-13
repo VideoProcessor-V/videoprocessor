@@ -24,6 +24,7 @@ namespace SourceResolutionMonitor
 	{
 		std::function<int(int x, int y)> read;
 		uint32_t codeMaximum = Vpv::AnalysisDomain::kAxisMax;   // the largest code read() returns (default: the 10-bit axis)
+		double blackLevel = -1.0;   // < 0 = caller default (blackLevelSeen); >= 0 = sampler's normalised black code (0.0 for full range)
 		int operator()(int x, int y) const { return read(x, y); }
 	};
 }

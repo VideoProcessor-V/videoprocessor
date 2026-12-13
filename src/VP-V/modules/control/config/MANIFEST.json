@@ -74,7 +74,22 @@
     "src/VP-V/modules/control/config/editor/VpvProfileLiveToggle.cpp",
     "src/VP-V/modules/control/config/editor/VpvRemoteApply.cpp",
     "src/VP-V/modules/control/config/editor/VpvShortcutValidation.cpp",
-    "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp"
+    "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.cpp",
+    "src/VP-V/modules/control/config/TargetShaderPolicy.h",
+    "src/VP-V/modules/control/config/VpvApplyPolicy.h",
+    "src/VP-V/modules/control/config/VpvProfilePolicy.h",
+    "src/VP-V/modules/control/config/VpvSidecarConfig.h",
+    "src/VP-V/modules/control/config/VpvSidecarConfig.cpp",
+    "src/VP-V/modules/control/config/VpvSidecarConfigDoc.cpp",
+    "src/VP-V/modules/control/config/VpvSidecarRpcWire.h",
+    "src/VP-V/modules/control/config/VpvTdV2Settings.h",
+    "src/VP-V/modules/control/config/editor/RetiredChoiceMigration.h",
+    "src/VP-V/modules/control/config/editor/VpvConfigEditorAccess.h",
+    "src/VP-V/modules/control/config/editor/VpvConfigEditorState.h",
+    "src/VP-V/modules/control/config/editor/VpvRpcClient.h",
+    "src/VP-V/modules/control/config/editor/VpvRpcClient.cpp",
+    "src/VP-V/modules/control/config/editor/VpvShortcutValidation.h",
+    "src/VP-V/modules/control/config/editor/VpvStandardShaderSettings.h"
   ],
   "forwarding_headers": [],
   "components": {

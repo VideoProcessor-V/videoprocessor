@@ -18,6 +18,7 @@
 #include <VP-V/modules/input/queue_timing/QueueHardCapacity.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
+#include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 
 #include <cstdio>
@@ -371,6 +372,7 @@ namespace AppBootstrap
 			DebugLog::Log(
 				"Forced shutdown: terminating process exit_code=%u crash_state=kept",
 				ShutdownDeadline::ForcedExitCode);
+			Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 			CrashState::Global().Stop(false);
 			DEBUGLOG_SHUTDOWN();
 			TerminateProcess(GetCurrentProcess(), ShutdownDeadline::ForcedExitCode);
@@ -384,6 +386,7 @@ namespace AppBootstrap
 
 	void StopStartupCrashState(bool crashStateClean)
 	{
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 		if (crashStateClean)
 			DebugLog::Log("Application teardown complete: crash state marked clean");
 		CrashState::Global().Stop(crashStateClean);

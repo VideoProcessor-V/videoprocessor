@@ -1229,7 +1229,13 @@ namespace Vpv
 					value = false;
 					return true;
 				}
-				if (variable != "key")
+				if (variable == "key")
+				{
+					std::string canonicalActual;
+					if (RendererProfileConfig::CanonicalizeKeyChord(actual, canonicalActual))
+						actual = canonicalActual;
+				}
+				else
 				{
 					actual = IsProfileSelVar(variable)
 						? DisplayRuleExpression::NormalizeProfileComparisonName(actual)
@@ -1503,6 +1509,18 @@ namespace Vpv
 							error = "~= requires exactly one non-empty quoted substring";
 							return false;
 						}
+					}
+					if (variable == "key")
+					{
+						if (op != Op::Equal || expected.size() != 1 || !quoted.front() ||
+							!RendererProfileConfig::IsRegistrableKeyChord(expected.front()))
+						{
+							error = "'${key}' requires == with a single quoted registrable shortcut";
+							return false;
+						}
+						std::string canonicalChord;
+						if (RendererProfileConfig::CanonicalizeKeyChord(expected.front(), canonicalChord))
+							expected.front() = canonicalChord;
 					}
 					if (type == DisplayRuleExpression::ValueType::Boolean)
 					{

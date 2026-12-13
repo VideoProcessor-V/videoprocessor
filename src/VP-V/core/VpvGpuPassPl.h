@@ -131,8 +131,13 @@ namespace VpvGpu
 					return f;
 			return nullptr;
 		}
-		pl_fmt f = pl_find_fmt(gpu, PL_FMT_UNORM, n, 16, 16, caps);
-		return f ? f : pl_find_fmt(gpu, PL_FMT_FLOAT, n, 16, 32, caps); // PRECISION-OK: float fallback when UNORM16 unavailable
+		for (int c = n; c <= 4; ++c)
+			if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_UNORM, c, 16, 16, caps))
+				return f;
+		for (int c = n; c <= 4; ++c)
+			if (pl_fmt f = pl_find_fmt(gpu, PL_FMT_FLOAT, c, 16, 32, caps)) // PRECISION-OK: float fallback when UNORM16 unavailable
+				return f;
+		return nullptr;
 	}
 
 	inline pl_tex_params MakeRawUploadParams(int w, int h, pl_fmt fmt)
@@ -214,48 +219,52 @@ namespace VpvGpu
 
 	inline PassStatus PassDetailed(pl_dispatch dispatch, const char* description, const char* header, const char* body,
 		const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, int groupsX, int groupsY,
-		size_t shmem = 0, int groupW = 16, int groupH = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
-	{
-		pl_custom_shader custom{};
-		custom.description = description;
-		custom.header = header;
-		custom.body = body;
-		custom.input = PL_SHADER_SIG_NONE;
-		custom.output = PL_SHADER_SIG_NONE;
-		custom.descriptors = desc;
-		custom.num_descriptors = numDesc;
-		custom.variables = vars;
-		custom.num_variables = numVars;
-		custom.compute = true;
-		custom.compute_shmem = shmem;
-		custom.compute_group_size[0] = groupW;
-		custom.compute_group_size[1] = groupH;
-		pl_shader sh = pl_dispatch_begin(dispatch);
-		if (!sh)
-			return PassStatus::BeginFailed;
-		if (!pl_shader_custom(sh, &custom))
-		{
-			pl_dispatch_abort(dispatch, &sh);
-			return PassStatus::ShaderRejected;
-		}
-		pl_dispatch_compute_params compute{};
-		compute.shader = &sh;
-		compute.dispatch_size[0] = (std::max)(1, groupsX);
-		compute.dispatch_size[1] = (std::max)(1, groupsY);
-		compute.dispatch_size[2] = 1;
-		compute.width = width;
-		compute.height = height;
-		compute.timer = timer;
-		if (!pl_dispatch_compute(dispatch, &compute))
-		{
-			if (sh) pl_dispatch_abort(dispatch, &sh);
-			return PassStatus::DispatchFailed;
-		}
-		return PassStatus::Ok;
-	}
+		size_t shmem = 0, int groupW = 16, int groupH = 16, pl_timer timer = nullptr, int width = 0, int height = 0);
 
 	namespace Detail
 	{
+		inline PassStatus PassComputeRaw(pl_dispatch dispatch, const char* description, const char* header, const char* body,
+			const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, int groupsX, int groupsY,
+			size_t shmem = 0, int groupW = 16, int groupH = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
+		{
+			pl_custom_shader custom{};
+			custom.description = description;
+			custom.header = header;
+			custom.body = body;
+			custom.input = PL_SHADER_SIG_NONE;
+			custom.output = PL_SHADER_SIG_NONE;
+			custom.descriptors = desc;
+			custom.num_descriptors = numDesc;
+			custom.variables = vars;
+			custom.num_variables = numVars;
+			custom.compute = true;
+			custom.compute_shmem = shmem;
+			custom.compute_group_size[0] = groupW;
+			custom.compute_group_size[1] = groupH;
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			if (!sh)
+				return PassStatus::BeginFailed;
+			if (!pl_shader_custom(sh, &custom))
+			{
+				pl_dispatch_abort(dispatch, &sh);
+				return PassStatus::ShaderRejected;
+			}
+			pl_dispatch_compute_params compute{};
+			compute.shader = &sh;
+			compute.dispatch_size[0] = (std::max)(1, groupsX);
+			compute.dispatch_size[1] = (std::max)(1, groupsY);
+			compute.dispatch_size[2] = 1;
+			compute.width = width;
+			compute.height = height;
+			compute.timer = timer;
+			if (!pl_dispatch_compute(dispatch, &compute))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return PassStatus::DispatchFailed;
+			}
+			return PassStatus::Ok;
+		}
+
 		inline PassStatus PassFragmentRaw(pl_dispatch dispatch, pl_tex target, const char* description, const char* header,
 			const char* body, const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars,
 			pl_timer timer = nullptr)
@@ -572,7 +581,7 @@ namespace VpvGpu
 			pb.num_buffer_vars = static_cast<int>(bvars.size());
 			extDescs.push_back(pb);
 
-			return PassDetailed(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
+			return PassComputeRaw(dispatch, description, header, body, extDescs.data(), static_cast<int>(extDescs.size()),
 				nullptr, 0, gx, gy, shmem, gw, gh, timer, width, height);
 		}
 
@@ -651,6 +660,39 @@ namespace VpvGpu
 		return st;
 	}
 
+	inline PassStatus PassDetailed(pl_dispatch dispatch, const char* description, const char* header, const char* body,
+		const pl_shader_desc* desc, int numDesc, const pl_shader_var* vars, int numVars, int groupsX, int groupsY,
+		size_t shmem, int groupW, int groupH, pl_timer timer, int width, int height)
+	{
+		if (numDesc < kD3D11CommonShaderCbvSlotCount || numVars <= 0)
+			return Detail::PassComputeRaw(dispatch, description, header, body, desc, numDesc, vars, numVars,
+				groupsX, groupsY, shmem, groupW, groupH, timer, width, height);
+		if (desc == nullptr || vars == nullptr)
+			return PassStatus::DispatchFailed;
+		pl_gpu gpu = Detail::ProbeDispatchGpu(dispatch);
+		if (!gpu)
+			return Detail::PassComputeRaw(dispatch, description, header, body, desc, numDesc, vars, numVars,
+				groupsX, groupsY, shmem, groupW, groupH, timer, width, height);
+
+		std::vector<pl_buffer_var> bvars;
+		std::vector<uint8_t> bytes;
+		size_t totalBytes = 0;
+		if (!Detail::PackParamSsboVars(vars, numVars, bvars, bytes, totalBytes))
+			return PassStatus::DispatchFailed;
+
+		pl_buf_params bp{};
+		bp.size = (std::max)(kMinParamSsboBytes, totalBytes);
+		bp.storable = true;
+		bp.host_writable = true;
+		pl_buf ssbo = pl_buf_create(gpu, &bp);
+		if (!ssbo)
+			return PassStatus::DispatchFailed;
+		const PassStatus st = Detail::DispatchDetailedWithParamSsbo(gpu, dispatch, ssbo, description, header, body,
+			desc, numDesc, bvars, bytes, groupsX, groupsY, shmem, groupW, groupH, timer, width, height);
+		pl_buf_destroy(gpu, &ssbo);
+		return st;
+	}
+
 	// Compute dispatch that spills shader variables into a readonly std430 SSBO (D3D11 raw SRV slot,
 	// max 128) whenever nDescs >= kD3D11CommonShaderCbvSlotCount so libplacebo's auto-UBO never
 	// exceeds D3D11's 14 CBV register slots. Preserves GLSL shader text and pass-cache hits 1:1.
@@ -660,7 +702,7 @@ namespace VpvGpu
 		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
 	{
 		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
-			return PassDetailed(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
+			return Detail::PassComputeRaw(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
 		if (descs == nullptr || vars == nullptr)
 			return PassStatus::DispatchFailed;
 
@@ -691,7 +733,7 @@ namespace VpvGpu
 		int gx, int gy, size_t shmem = 0, int gw = 16, int gh = 16, pl_timer timer = nullptr, int width = 0, int height = 0)
 	{
 		if (nDescs < kD3D11CommonShaderCbvSlotCount || nVars <= 0 || gpu == nullptr)
-			return PassDetailed(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
+			return Detail::PassComputeRaw(dispatch, description, header, body, descs, nDescs, vars, nVars, gx, gy, shmem, gw, gh, timer, width, height);
 		if (descs == nullptr || vars == nullptr)
 			return PassStatus::DispatchFailed;
 

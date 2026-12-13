@@ -70,6 +70,11 @@ namespace HookSegment
 				destroy(e.tex);
 			entries.clear();
 		}
+		// Drops cached handles without invoking destroy (used when the owning GPU is already gone or mismatched).
+		void Abandon()
+		{
+			entries.clear();
+		}
 		size_t Size() const { return entries.size(); }
 		uint64_t Created() const { return created; }
 		uint64_t Reused() const { return reused; }

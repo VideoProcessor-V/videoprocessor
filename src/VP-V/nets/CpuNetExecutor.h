@@ -5,6 +5,7 @@
 #include "GlslMini.h"
 #include "NetRunner.h"
 
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -31,17 +32,30 @@ namespace VpNets
 		std::vector<float> rgba;   // 4 floats per texel (unused channels: g=b=0, a=1)
 
 		CpuTexture() {}
-		CpuTexture(int w, int h, int comps) : width(w), height(h), components(comps), rgba(static_cast<size_t>(w) * h * 4, 0.0f)
+		CpuTexture(int w, int h, int comps)
 		{
+			if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || comps <= 0)
+				return;
+			const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+			if (pixels > (std::numeric_limits<size_t>::max)() / 4u)
+				return;
+			width = w;
+			height = h;
+			components = comps > 4 ? 4 : comps;
+			rgba.assign(pixels * 4u, 0.0f);
 			for (size_t i = 0; i < rgba.size(); i += 4) rgba[i + 3] = 1.0f;
 		}
 		// From a packed plane of `comps` floats per pixel.
 		static CpuTexture FromPlane(int w, int h, int comps, const float* data)
 		{
+			if (!data || w <= 0 || h <= 0 || w > 32768 || h > 32768 || comps <= 0)
+				return CpuTexture();
 			CpuTexture t(w, h, comps);
-			for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i)
+			if (t.rgba.empty()) return t;
+			const size_t pixels = static_cast<size_t>(w) * static_cast<size_t>(h);
+			for (size_t i = 0; i < pixels; ++i)
 				for (int c = 0; c < comps && c < 4; ++c)
-					t.rgba[i * 4 + c] = data[i * comps + c];
+					t.rgba[i * 4 + c] = data[i * static_cast<size_t>(comps) + c];
 			return t;
 		}
 		float At(int x, int y, int c = 0) const { return rgba[(static_cast<size_t>(y) * width + x) * 4 + c]; }

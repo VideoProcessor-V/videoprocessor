@@ -32,6 +32,11 @@ public:
 		m_dmHold.Reset();
 	}
 
+	void OnBeginTitle() override
+	{
+		m_dmHold.Reset();
+	}
+
 	bool ParseExtensionBlock(uint8_t level, const uint8_t* payload, size_t length, VpvDolbyVisionMetadata& metadata) override
 	{
 		if (level == 10)   // feat/dv-l8: the targets L8 refers to

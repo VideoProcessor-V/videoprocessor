@@ -627,12 +627,12 @@ namespace Vpv
 			facts.fileFrame = c.fromFile;
 			facts.measuredRateHz = c.measuredRateHz;
 			facts.overflowSuccessorSeq = static_cast<uint64_t>(c.overflowSuccessor);
-			h->shadow.OnEnqueue(facts, SteadySeconds());
-			h->shadow.NoteEnqueued(facts.sequence);   // B2: the pulldown's cursor reads this frame's stamp next
-			h->measuredRateHz.store(c.measuredRateHz, std::memory_order_relaxed);
 			const double sourceSeconds = c.ticksPerSecond > 0 && c.timestamp != 0 ?
 				static_cast<double>(c.timestamp) / static_cast<double>(c.ticksPerSecond) : -1.0;
 			h->NoteSourceSeconds(facts.sequence, sourceSeconds);
+			h->shadow.OnEnqueue(facts, SteadySeconds(), sourceSeconds);
+			h->shadow.NoteEnqueued(facts.sequence);   // B2: the pulldown's cursor reads this frame's stamp next
+			h->measuredRateHz.store(c.measuredRateHz, std::memory_order_relaxed);
 			if (h->inject.Armed())
 				h->inject.Release(sourceSeconds, facts.sequence);
 		}
@@ -658,8 +658,12 @@ namespace Vpv
 				break;
 			case RE::QueueEvent::Drop:
 				if (f.seq > 0 && (f.cause == kDropKeptRunHole || f.cause == kDropDriftDrop))   // other codes: not a resync slip (yet)
+				{
+					const double lookedUp = h->SourceSecondsOf(static_cast<uint64_t>(f.seq));
+					const double srcSec = lookedUp >= 0.0 ? lookedUp : h->lastSealedSourceSeconds.load(std::memory_order_relaxed);
 					h->shadow.OnLateSlip(f.cause == kDropKeptRunHole ? VpResync::Cause::KeptRunHole : VpResync::Cause::DriftDrop,
-						static_cast<uint64_t>(f.seq), f.frames, SteadySeconds());
+						static_cast<uint64_t>(f.seq), f.frames, SteadySeconds(), srcSec);
+				}
 				break;
 			default:
 				break;
@@ -691,7 +695,9 @@ namespace Vpv
 				{
 					if (request.kind == VpResync::ResyncInject::Kind::Minor && seq != 0)
 					{
-						h->shadow.OnLateSlip(VpResync::Cause::GapOther, seq + 1, static_cast<uint32_t>(request.value), SteadySeconds());
+						const double lookedUp = h->SourceSecondsOf(seq + 1);
+						const double srcSec = lookedUp >= 0.0 ? lookedUp : h->lastSealedSourceSeconds.load(std::memory_order_relaxed);
+						h->shadow.OnLateSlip(VpResync::Cause::GapOther, seq + 1, static_cast<uint32_t>(request.value), SteadySeconds(), srcSec);
 					}
 					else if (request.kind == VpResync::ResyncInject::Kind::Full && seq != 0)
 					{
@@ -925,7 +931,7 @@ namespace Vpv
 		}
 
 		// ---- Pulldown cursor (capture thread) ------------------------------------------------------
-		PulldownStep PulldownResyncStep(const void* host, bool resetRequest)
+		PulldownStep PulldownResyncStep(const void* host, bool resetRequest, bool liveResetRequest, uint64_t queueGeneration)
 		{
 			PulldownStep step;
 			const Section h = SnapshotFor(host);
@@ -947,6 +953,7 @@ namespace Vpv
 						{
 							h->pulldownCursor.Reset();
 							h->pulldownEra = indicator->Era();
+							h->pulldownPreAbsorbedGen = 0;
 						}
 						const bool latched = h->pulldownCursor.Has();
 						const uint64_t fromSeq = h->pulldownSeq;
@@ -964,14 +971,38 @@ namespace Vpv
 					}
 				}
 				else if (h->pulldownCursor.Has())
+				{
 					h->pulldownCursor.Reset();   // left `on`: a later `on` latches afresh
+					h->pulldownPreAbsorbedGen = 0;
+				}
 			}
+			if (!step.driving)
+				resetRequest = resetRequest || liveResetRequest;
 			if (resetRequest || edge || action.reset)
 			{
 				step.reset = true;
 				// The request's own FULL (the new generation's first frame) must not reset it again.
-				if (resetRequest && h)
-					h->pulldownCursor.Reset();
+				if (h)
+				{
+					h->pulldownPreAbsorbedGen = 0;
+					if (resetRequest)
+						h->pulldownCursor.Reset();
+				}
+				return step;
+			}
+			if (action.absorb && h && h->pulldownPreAbsorbedGen != 0)
+			{
+				h->pulldownPreAbsorbedGen = 0;
+				action.absorb = false;
+			}
+			if (step.driving && liveResetRequest)
+			{
+				step.absorb = true;
+				if (h)
+				{
+					h->pulldownPreAbsorbedGen = queueGeneration != 0 ? queueGeneration : 1;
+					h->pulldownAbsorbs.fetch_add(1, std::memory_order_relaxed);
+				}
 				return step;
 			}
 			if (action.absorb)

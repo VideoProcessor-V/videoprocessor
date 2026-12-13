@@ -288,7 +288,6 @@ namespace LowLatency
 			{
 				// Duplicate source timestamp: immediate 1-frame drop without moving target time backwards
 				// or disturbing lastVsyncIndex_ / phaseResidualRefreshes_.
-				anchorVsyncTimeSeconds_ -= tDisp;
 				out.anchored = false;
 				out.targetVsyncIndex = lastVsyncIndex_;
 				out.vsyncDelta = 0;

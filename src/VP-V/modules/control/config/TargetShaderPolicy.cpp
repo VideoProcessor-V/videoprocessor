@@ -37,6 +37,19 @@ namespace
 		std::vector<Member> members;
 	};
 
+	std::string EscapeRuleString(const std::string& raw)
+	{
+		std::string escaped;
+		escaped.reserve(raw.size());
+		for (char ch : raw)
+		{
+			if (ch == '\\' || ch == '"')
+				escaped.push_back('\\');
+			escaped.push_back(ch);
+		}
+		return escaped;
+	}
+
 	std::string CombineRuleWhen(const ConfigFile& config, const std::string& section)
 	{
 		std::string when;
@@ -45,7 +58,11 @@ namespace
 		config.TryGetString(section, "shortcut", shortcut);
 		if (!shortcut.empty())
 		{
-			const std::string keyExpr = "${key} == \"" + shortcut + "\"";
+			std::string canonicalShortcut;
+			const std::string literal = RendererProfileConfig::CanonicalizeKeyChord(shortcut, canonicalShortcut)
+				? canonicalShortcut
+				: EscapeRuleString(shortcut);
+			const std::string keyExpr = "${key} == \"" + literal + "\"";
 			if (when.empty())
 				return keyExpr;
 			return "(" + when + ") && (" + keyExpr + ")";
@@ -67,12 +84,26 @@ namespace
 		std::string canonicalKey;
 		const bool haveKey = !key.empty() &&
 			RendererProfileConfig::CanonicalizeKeyChord(key, canonicalKey);
+		std::string expressionKey = canonicalKey;
+		if (haveKey)
+		{
+			for (const std::string& chord : expression.KeyChords())
+			{
+				std::string canonicalChord;
+				if (RendererProfileConfig::CanonicalizeKeyChord(chord, canonicalChord) &&
+					canonicalChord == canonicalKey)
+				{
+					expressionKey = chord;
+					break;
+				}
+			}
+		}
 		auto lookup = [&](const std::string& name, std::string& value) -> bool {
 			if (name == "key")
 			{
 				if (!haveKey)
 					return false;
-				value = canonicalKey;
+				value = expressionKey;
 				return true;
 			}
 			return source ? source(name, value) : false;

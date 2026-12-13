@@ -153,29 +153,40 @@ namespace Vpv
 			const std::shared_ptr<Entry> entry = Slots().Find(rendererHost);
 			if (!entry)
 				return;
-			uint64_t stateBefore = entry->pathwayState.load(std::memory_order_acquire);
+			uint64_t expected = entry->pathwayState.load(std::memory_order_acquire);
 			if (entry->implHost.exchange(implHost, std::memory_order_acq_rel) == implHost)
 				return;
 			if (!implHost)
 				return;
-			std::atomic_thread_fence(std::memory_order_seq_cst);
-			uint32_t fixBits = 0;
-			bool synced = false;
-			bool original = false;
-			if (Hub::ExtensionHub::Instance().FixSwitchBits(implHost, fixBits))
+			for (;;)
 			{
-				synced = true;
-				original = IngressState::FixSwitchesFromBits(fixBits).originalPathway;
-			}
-			else if (Hub::ExtensionHub::Instance().OriginalPathway(implHost))
-			{
-				synced = true;
-				original = true;
-			}
-			if (synced)
-			{
-				const uint64_t next = ((stateBefore & ~kOriginalBit) + kSeqStep) | (original ? kOriginalBit : 0u);
-				entry->pathwayState.compare_exchange_strong(stateBefore, next, std::memory_order_acq_rel, std::memory_order_relaxed);
+				std::atomic_thread_fence(std::memory_order_seq_cst);
+				uint32_t fixBits = 0;
+				bool synced = false;
+				bool original = false;
+				if (Hub::ExtensionHub::Instance().FixSwitchBits(implHost, fixBits))
+				{
+					synced = true;
+					original = IngressState::FixSwitchesFromBits(fixBits).originalPathway;
+				}
+				else if (Hub::ExtensionHub::Instance().OriginalPathway(implHost))
+				{
+					synced = true;
+					original = true;
+				}
+				if (!synced)
+					return;
+				if (((expected & kOriginalBit) != 0u) == original)
+				{
+					const uint64_t latest = entry->pathwayState.load(std::memory_order_acquire);
+					if (latest == expected)
+						return;
+					expected = latest;
+					continue;
+				}
+				const uint64_t next = ((expected & ~kOriginalBit) + kSeqStep) | (original ? kOriginalBit : 0u);
+				if (entry->pathwayState.compare_exchange_weak(expected, next, std::memory_order_acq_rel, std::memory_order_acquire))
+					return;
 			}
 		}
 
@@ -249,6 +260,7 @@ namespace Vpv
 			m_pulldownFilmIsFrameStart = false;
 			m_pulldownCadenceLatenessMaxMs.store(0.0, std::memory_order_relaxed);
 			m_pulldownAcquiring.store(false, std::memory_order_relaxed);
+			m_pulldownLiveResetRequested.store(false, std::memory_order_release);
 		}
 
 		void IngressState::RequestPulldownResetAfterFault()
@@ -276,16 +288,40 @@ namespace Vpv
 				return;
 			BindImplHost(rendererHost, implHost);
 			const std::shared_ptr<Entry> entry = Slots().Find(rendererHost);
-			uint64_t stateBefore = entry ? entry->pathwayState.load(std::memory_order_acquire) : 0u;
-			uint32_t fixBits = 0;
-			if (Hub::ExtensionHub::Instance().FixSwitchBits(implHost, fixBits))
+			if (!entry)
 			{
-				const IngressState::FixSwitches switches = IngressState::FixSwitchesFromBits(fixBits);
-				state.SyncIngressSwitches(switches, queueTimingFixes, motionHistoryFixes);
-				if (entry)
+				uint32_t fixBits = 0;
+				if (Hub::ExtensionHub::Instance().FixSwitchBits(implHost, fixBits))
 				{
-					const uint64_t next = ((stateBefore & ~kOriginalBit) + kSeqStep) | (switches.originalPathway ? kOriginalBit : 0u);
-					entry->pathwayState.compare_exchange_strong(stateBefore, next, std::memory_order_acq_rel, std::memory_order_acquire);
+					const IngressState::FixSwitches switches = IngressState::FixSwitchesFromBits(fixBits);
+					state.SyncIngressSwitches(switches, queueTimingFixes, motionHistoryFixes);
+				}
+				return;
+			}
+			uint64_t expected = entry->pathwayState.load(std::memory_order_acquire);
+			for (;;)
+			{
+				std::atomic_thread_fence(std::memory_order_seq_cst);
+				uint32_t fixBits = 0;
+				if (!Hub::ExtensionHub::Instance().FixSwitchBits(implHost, fixBits))
+					return;
+				const IngressState::FixSwitches switches = IngressState::FixSwitchesFromBits(fixBits);
+				if (((expected & kOriginalBit) != 0u) == switches.originalPathway)
+				{
+					const uint64_t latest = entry->pathwayState.load(std::memory_order_acquire);
+					if (latest == expected)
+					{
+						state.SyncIngressSwitches(switches, queueTimingFixes, motionHistoryFixes);
+						return;
+					}
+					expected = latest;
+					continue;
+				}
+				const uint64_t next = ((expected & ~kOriginalBit) + kSeqStep) | (switches.originalPathway ? kOriginalBit : 0u);
+				if (entry->pathwayState.compare_exchange_weak(expected, next, std::memory_order_acq_rel, std::memory_order_acquire))
+				{
+					state.SyncIngressSwitches(switches, queueTimingFixes, motionHistoryFixes);
+					return;
 				}
 			}
 		}

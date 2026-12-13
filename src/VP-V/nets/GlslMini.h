@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <string>
@@ -29,25 +30,65 @@ namespace VpNets
 {
 	namespace Glsl
 	{
-		enum class Base : uint8_t { Void, Float, Int, Bool, Sampler, Image };
+		enum class Base : uint8_t { Void, Float, Int, Uint, Bool, Sampler, Image };
 
 		struct Value
 		{
 			Base base = Base::Void;
 			uint8_t n = 0;                 // components: 1..4, or 16 for mat4 (column-major)
 			float f[16] = {};              // Float components
-			int i[4] = {};                 // Int/Bool components; Sampler/Image: binding index in i[0]
+			int i[4] = {};                 // Int/Uint/Bool components; Sampler/Image: binding index in i[0]
 			std::shared_ptr<std::vector<Value>> arr;   // arrays (const tables)
 
 			static Value Float(float x) { Value v; v.base = Base::Float; v.n = 1; v.f[0] = x; return v; }
 			static Value Int(int x) { Value v; v.base = Base::Int; v.n = 1; v.i[0] = x; return v; }
+			static Value Uint(uint32_t x)
+			{
+				Value v;
+				v.base = Base::Uint;
+				v.n = 1;
+				int32_t sv = 0;
+				std::memcpy(&sv, &x, sizeof(sv));
+				v.i[0] = static_cast<int>(sv);
+				return v;
+			}
 			static Value Bool(bool x) { Value v; v.base = Base::Bool; v.n = 1; v.i[0] = x ? 1 : 0; return v; }
 			static Value Vec(float x, float y, float z, float w)
 			{
 				Value v; v.base = Base::Float; v.n = 4; v.f[0] = x; v.f[1] = y; v.f[2] = z; v.f[3] = w; return v;
 			}
-			float F(int k) const { return base == Base::Float ? f[k] : static_cast<float>(i[k]); }
-			int I(int k) const { return base == Base::Float ? static_cast<int>(f[k]) : i[k]; }
+			uint32_t U(int k) const
+			{
+				if (base == Base::Float)
+				{
+					const float x = f[k];
+					if (!(x >= 0.0f)) return 0u;
+					if (x >= 4294967296.0f) return 0xFFFFFFFFu;
+					return static_cast<uint32_t>(x);
+				}
+				const int32_t sv = static_cast<int32_t>(i[k]);
+				uint32_t u = 0;
+				std::memcpy(&u, &sv, sizeof(u));
+				return u;
+			}
+			float F(int k) const
+			{
+				if (base == Base::Float) return f[k];
+				if (base == Base::Uint) return static_cast<float>(U(k));
+				return static_cast<float>(i[k]);
+			}
+			int I(int k) const
+			{
+				if (base == Base::Float)
+				{
+					const float x = f[k];
+					if (!(x == x)) return 0;
+					if (x <= -2147483648.0f) return (-2147483647 - 1);
+					if (x >= 2147483648.0f) return 2147483647;
+					return static_cast<int>(x);
+				}
+				return i[k];
+			}
 		};
 
 		// A texture the interpreter reads: 4 floats per texel, row-major.

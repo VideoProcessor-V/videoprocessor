@@ -42,6 +42,18 @@ namespace EntranceEpoch
 		uint64_t h = 0xCBF29CE484222325ull;
 	};
 
+	namespace Detail
+	{
+		template <class Plane>
+		auto AddPlanePlacement(Key& key, const Plane& p, int)
+			-> decltype((void)p.flipped, (void)p.shift_x, (void)p.shift_y, void())
+		{
+			key.Add(p.flipped ? 1 : 0).Add(p.shift_x).Add(p.shift_y);
+		}
+		template <class Plane>
+		void AddPlanePlacement(Key&, const Plane&, long) {}
+	}
+
 	// Every field of the frame the stages read or pass on: its planes (texture identity and
 	// component mapping), crop, representation and colour. textureIdentity false (B3's ring, whose
 	// pictures are owned copies keyed by the unique source sequence): the plane textures are left
@@ -56,6 +68,7 @@ namespace EntranceEpoch
 			if (textureIdentity)
 				key.Add(static_cast<const void*>(frame.planes[i].texture));
 			key.Add(frame.planes[i].components);
+			Detail::AddPlanePlacement(key, frame.planes[i], 0);
 			for (int c = 0; c < 4; ++c)
 				key.Add(frame.planes[i].component_mapping[c]);
 		}

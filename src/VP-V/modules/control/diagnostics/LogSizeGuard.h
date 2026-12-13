@@ -30,6 +30,7 @@ namespace Vpv
 			std::function<void(size_t, const std::string&, bool)> initialize;
 			std::function<bool()> enhanced;
 			std::function<void(const std::string&)> log;
+			std::function<bool(const std::string&)> writerActive;
 		};
 
 		struct LogSizeGuardResult

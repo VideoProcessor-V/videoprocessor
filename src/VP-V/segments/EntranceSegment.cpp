@@ -791,6 +791,7 @@ namespace EntranceSegment
 			const pl_tex t = raw.planes[i].texture;
 			key.Add(t ? t->params.w : 0).Add(t ? t->params.h : 0).Add(static_cast<const void*>(t ? t->params.format : nullptr));
 			key.Add(raw.planes[i].components);
+			key.Add(raw.planes[i].flipped ? 1 : 0).Add(raw.planes[i].shift_x).Add(raw.planes[i].shift_y);
 			for (int c = 0; c < 4; ++c)
 				key.Add(raw.planes[i].component_mapping[c]);
 		}
@@ -2003,7 +2004,27 @@ namespace EntranceSegment
 					pic.ordinal = ordinal;
 					pic.tex = stageTex;
 					pic.color = frame.color;
-					pic.system = (stageTex == terms.rgbIngestLuma) ? PL_COLOR_SYSTEM_BT_709 : frame.repr.sys;
+					if (stageTex == terms.rgbIngestLuma)
+					{
+						switch (frame.color.primaries)
+						{
+						case PL_COLOR_PRIM_BT_2020:
+							pic.system = PL_COLOR_SYSTEM_BT_2020_NC;
+							break;
+						case PL_COLOR_PRIM_BT_601_525:
+						case PL_COLOR_PRIM_BT_601_625:
+						case PL_COLOR_PRIM_FILM_C:
+							pic.system = PL_COLOR_SYSTEM_BT_601;
+							break;
+						default:
+							pic.system = PL_COLOR_SYSTEM_BT_709;
+							break;
+						}
+					}
+					else
+					{
+						pic.system = frame.repr.sys;
+					}
 					pic.primaries = frame.color.primaries;
 					pic.origin = "scaling.route_4k (RGB)";
 					if (stageTex && Vpv::Capture::SourcePlanes::OfferStage(cf.host, pic))
@@ -2077,45 +2098,66 @@ namespace EntranceSegment
 					terms.p10gMissingWhy = rP10g.Ok() ? "invalid GPU handle" : VpSkeleton::Token(rP10g.cause);
 				}
 
-				// Wave-2 B-07: P14g kSourceGeometry true-Nyquist stopband gate when SourceRebase did not run on this frame.
-				if (!wasRebased)
+				// Wave-2 B-07 / B-06: P14g kSourceGeometry & P14 kSourceIdentity live in HeldState on SourceResolutionMonitor.
+				// Query the monitor directly when bound; fall back to SkeletonMemo only when an explicit test fill is registered.
+				Host::ScalingForensics sf{};
+				const bool haveMonitorForensics = host.ReadScalingForensics(termSeq, delivW, delivH, inW, inH, sf);
+				if (haveMonitorForensics)
 				{
-					const VpSkeleton::AcquireResult rGeom = fm.memo->Acquire(VpSkeleton::kSourceGeometry, termSeq, VpSkeleton::AcquireForm::Cpu);
-					SourceGeometry::Record gRec{};
-					if (rGeom.Ok() && rGeom.cpu != nullptr && rGeom.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
+					if (!wasRebased && sf.haveCodedRatio)
 					{
-						SourceGeometry::Packed gPacked{};
-						std::memcpy(gPacked.bytes, rGeom.cpu, (std::min)(rGeom.cpuBytes, sizeof(gPacked.bytes)));
-						if (SourceGeometry::Unpack(gPacked, gRec))
+						terms.codedRatioX = sf.codedRatioX;
+						terms.codedRatioY = sf.codedRatioY;
+						terms.upstreamSharpenConf = sf.upstreamSharpenConf;
+					}
+					if (sf.haveQuantStep)
+						terms.quantStepCodes10 = sf.quantStepCodes10;
+				}
+				else
+				{
+					if (!wasRebased && fm.memo->HasOwnerFill(VpSkeleton::kSourceGeometry, VpSkeleton::AcquireForm::Cpu))
+					{
+						const VpSkeleton::AcquireResult rGeom = fm.memo->Acquire(VpSkeleton::kSourceGeometry, termSeq, VpSkeleton::AcquireForm::Cpu);
+						SourceGeometry::Record gRec{};
+						if (rGeom.Ok() && rGeom.cpu != nullptr && rGeom.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
 						{
-							const SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
-							if (cg.AnyConfident())
+							SourceGeometry::Packed gPacked{};
+							std::memcpy(gPacked.bytes, rGeom.cpu, (std::min)(rGeom.cpuBytes, sizeof(gPacked.bytes)));
+							if (SourceGeometry::Unpack(gPacked, gRec) &&
+								(gRec.flags & SourceIdentity::Geometry::kFlagShadow) == 0u)
 							{
-								terms.codedRatioX = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
-								terms.codedRatioY = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+								const SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
+								if (cg.AnyConfident())
+								{
+									terms.codedRatioX = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
+									terms.codedRatioY = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+								}
+								float sharpConf = 0.0f;
+								for (int a = 0; a < 2; ++a)
+								{
+									if (cg.axis[a].confident && cg.axis[a].sharpen.present && cg.axis[a].sharpen.amount > 0.0f)
+										sharpConf = (std::max)(sharpConf, HybridBlend::SanitizeUnit(cg.axis[a].sharpen.conf));
+								}
+								terms.upstreamSharpenConf = sharpConf;
 							}
-							float sharpConf = 0.0f;
-							for (int a = 0; a < 2; ++a)
-							{
-								if (cg.axis[a].confident && cg.axis[a].sharpen.present && cg.axis[a].sharpen.amount > 0.0f)
-									sharpConf = (std::max)(sharpConf, HybridBlend::SanitizeUnit(cg.axis[a].sharpen.conf));
-							}
-							terms.upstreamSharpenConf = sharpConf;
 						}
 					}
-				}
-				// Wave-2 B-06: P14 kSourceIdentity forensic quantStepCodes (q_eff) for anti-ringing slack & SNR Sobel floor.
-				{
-					const VpSkeleton::AcquireResult rId = fm.memo->Acquire(VpSkeleton::kSourceIdentity, termSeq, VpSkeleton::AcquireForm::Cpu);
-					SourceIdentity::Record idRec{};
-					if (rId.Ok() && rId.cpu != nullptr && rId.cpuBytes >= sizeof(SourceIdentity::Packed))
+					if (fm.memo->HasOwnerFill(VpSkeleton::kSourceIdentity, VpSkeleton::AcquireForm::Cpu))
 					{
-						SourceIdentity::Packed idPacked{};
-						std::memcpy(idPacked.bytes, rId.cpu, sizeof(idPacked.bytes));
-						if (SourceIdentity::Unpack(idPacked, idRec) &&
-							idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+						const VpSkeleton::AcquireResult rId = fm.memo->Acquire(VpSkeleton::kSourceIdentity, termSeq, VpSkeleton::AcquireForm::Cpu);
+						SourceIdentity::Record idRec{};
+						if (rId.Ok() && rId.cpu != nullptr && rId.cpuBytes >= sizeof(SourceIdentity::Packed))
 						{
-							terms.quantStepCodes10 = idRec.quantStepCodes;
+							SourceIdentity::Packed idPacked{};
+							std::memcpy(idPacked.bytes, rId.cpu, sizeof(idPacked.bytes));
+							if (SourceIdentity::Unpack(idPacked, idRec) &&
+								(idRec.flags & SourceIdentity::kFlagConsensusOn) != 0u &&
+								(idRec.flags & SourceIdentity::kFlagShadow) == 0u &&
+								idRec.maxAgeUs > 0 && idRec.bitDepthOrigin != 0u &&
+								idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+							{
+								terms.quantStepCodes10 = idRec.quantStepCodes;
+							}
 						}
 					}
 				}
@@ -2324,12 +2366,20 @@ namespace EntranceSegment
 			activePic.x1 = static_cast<float>(right) / static_cast<float>(nativeWidth);
 			activePic.y1 = static_cast<float>(bottom) / static_cast<float>(nativeHeight);
 		}
-		else if (crop.x1 > crop.x0 && crop.y1 > crop.y0)
+		else if (std::isfinite(crop.x0) && std::isfinite(crop.y0) &&
+			std::isfinite(crop.x1) && std::isfinite(crop.y1))
 		{
-			activePic.x0 = crop.x0 / static_cast<float>(nativeWidth);
-			activePic.y0 = crop.y0 / static_cast<float>(nativeHeight);
-			activePic.x1 = crop.x1 / static_cast<float>(nativeWidth);
-			activePic.y1 = crop.y1 / static_cast<float>(nativeHeight);
+			const float x0 = (std::min)(crop.x0, crop.x1);
+			const float x1 = (std::max)(crop.x0, crop.x1);
+			const float y0 = (std::min)(crop.y0, crop.y1);
+			const float y1 = (std::max)(crop.y0, crop.y1);
+			if (x1 > x0 && y1 > y0)
+			{
+				activePic.x0 = x0 / static_cast<float>(nativeWidth);
+				activePic.y0 = y0 / static_cast<float>(nativeHeight);
+				activePic.x1 = x1 / static_cast<float>(nativeWidth);
+				activePic.y1 = y1 / static_cast<float>(nativeHeight);
+			}
 		}
 		return activePic;
 	}

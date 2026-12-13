@@ -14,6 +14,7 @@
 #include <VP-V/core/lib/GuiLifecyclePolicy.h>
 #include <VP-V/core/lib/SessionEndShutdown.h>
 #include <VP-V/modules/control/diagnostics/CrashState.h>
+#include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/drive/projector_control/LedShutdownRestore.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 
@@ -318,6 +319,7 @@ void ForceExitProcess(VpvGuiInternal::DialogState& s,
 	DebugLog::Log(
 		"Forced shutdown: terminating process exit_code=%u crash_state=%s",
 		ShutdownDeadline::ForcedExitCode, plan.keepCrashState ? "kept" : "deleted");
+	Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 	CrashState::Global().Stop(!plan.keepCrashState);
 	DEBUGLOG_SHUTDOWN();
 	TerminateProcess(GetCurrentProcess(), ShutdownDeadline::ForcedExitCode);
@@ -436,6 +438,7 @@ void HandleEndSession(VpvGuiInternal::DialogState& s,
 	steps.finish = [&s]()
 	{
 		s.forcedShutdownStarted.store(true);
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 		DebugLog::Log("Windows session end: process exits (exit_code=0)");
 		DEBUGLOG_SHUTDOWN();
 		TerminateProcess(GetCurrentProcess(), 0);

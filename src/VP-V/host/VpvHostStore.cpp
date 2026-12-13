@@ -45,6 +45,7 @@
 
 #include <pch.h>
 
+#include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/host/VpvSceneTestHost.h>
 #include <VP-V/modules/control/config/VpvSettingsDump.h>
@@ -383,9 +384,9 @@ namespace
 	}
 
 	// Private storage for scene test host harnesses (guarded by VpvHostStore::StoreMutex).
-	std::map<const void*, std::unique_ptr<VpvSceneTestHost>>& SceneTestHosts()
+	std::map<const void*, std::shared_ptr<VpvSceneTestHost>>& SceneTestHosts()
 	{
-		static std::map<const void*, std::unique_ptr<VpvSceneTestHost>> hosts;
+		static std::map<const void*, std::shared_ptr<VpvSceneTestHost>> hosts;
 		return hosts;
 	}
 
@@ -739,8 +740,16 @@ bool VpvHostAccess::RegisterSceneTestHost(const void* h, double sourceRateHz) no
 	{
 		if (!h)
 			return false;
-		std::unique_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
-		std::shared_ptr<ImplState> impl(new ImplState(dummies->Bridge()));
+		std::shared_ptr<VpvSceneTestHost> dummies(new VpvSceneTestHost());
+		// Custom deleter keeps dummies alive strictly longer than ImplState even if a
+		// concurrent FindImplShared() holder outlives UnregisterSceneTestHost.
+		std::shared_ptr<VpvSceneTestHost> keepAlive = dummies;
+		std::shared_ptr<ImplState> impl(new ImplState(dummies->Bridge()),
+			[keepAlive](ImplState* p) mutable
+			{
+				delete p;
+				keepAlive.reset();
+			});
 		impl->pulldownFilmHz = sourceRateHz;
 		{
 			std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());
@@ -802,14 +811,22 @@ void VpvHostAccess::UnregisterSceneTestHost(const void* h) noexcept
 {
 	try
 	{
-		if (ImplState* s = VpvHostStore::FindImpl(h))
-			VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s);
+		if (std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h))
+		{
+			VpvHostInternal::ClearSceneSeamDemand(s->vpv.sourceAnalysis, s.get());
+			s->frameAnalysis.Configure(false);
+			if (s->gpuCreatedNotified || Vpv::Hub::ExtensionHub::Instance().HasHost(s.get()))
+			{
+				RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased, s.get());
+				s->gpuCreatedNotified = false;
+			}
+		}
 	}
 	catch (...)
 	{
 	}
 	VpvHostStore::DestroyImpl(h);
-	std::unique_ptr<VpvSceneTestHost> doomedHost;
+	std::shared_ptr<VpvSceneTestHost> doomedHost;
 	try
 	{
 		std::lock_guard<std::mutex> lock(VpvHostStore::StoreMutex());

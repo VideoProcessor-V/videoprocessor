@@ -279,6 +279,50 @@ namespace Forensics
 			res.origin = BitDepthOrigin::NativeContainer;
 			res.quantStepCodes = 1.0 / scale;
 			res.reason = "no 8-bit comb peak";
+			if (axisScale == 4)
+			{
+				// Probe 10-bit-in-12-bit period-4 comb variants (zero-pad/dither, MSB-rep with quadrant de-rotation, UNORM):
+				const double periods10In12[3] = {
+					4.0,
+					4.0,
+					4095.0 / 1023.0
+				};
+				double maxRCal10In12 = 0.0;
+				for (int m10 = 0; m10 < 3; ++m10)
+				{
+					const double omega = (2.0 * kPi) / periods10In12[m10];
+					const double gamma = HighPass7Calibration(omega);
+					if (!(gamma > 1e-9))
+						continue;
+					double re = 0.0;
+					double im = 0.0;
+					for (size_t c = 3; c + 3 < L; ++c)
+					{
+						const double v = hp[c];
+						const double ang = omega * static_cast<double>(c);
+						double cs = std::cos(ang);
+						double sn = std::sin(ang);
+						if (m10 == 1)
+						{
+							const size_t q = (c / 1024u) & 3u;
+							if (q == 1u) { const double t = cs; cs = sn; sn = -t; }
+							else if (q == 2u) { cs = -cs; sn = -sn; }
+							else if (q == 3u) { const double t = cs; cs = -sn; sn = t; }
+						}
+						re += v * cs;
+						im += v * sn;
+					}
+					const double mag2 = re * re + im * im;
+					const double rCal = (2.0 * mag2) / (gamma * hpEnergy);
+					if (rCal > maxRCal10In12)
+						maxRCal10In12 = rCal;
+				}
+				if (maxRCal10In12 > thr)
+				{
+					res.quantStepCodes = 1.0;
+					res.reason = "10-bit comb in 12-bit container";
+				}
+			}
 		}
 		return res;
 	}

@@ -561,12 +561,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1305,
+       1331,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1429,
+       1455,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -1120,7 +1120,7 @@
       ],
       [
        "input/source_analysis/identity/SourceIdPipeline.h",
-       221,
+       223,
        "ClassicalReading c = in.classical;"
       ]
      ],
@@ -1609,7 +1609,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       3186,
+       3303,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1628,12 +1628,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1368,
+       1390,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       3208,
+       3327,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1652,7 +1652,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       387,
+       410,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],

@@ -298,33 +298,60 @@ namespace filesource
 	// Same formulas as VideoState::BytesPerRow for these encodings; 0 = unsupported.
 	inline uint32_t FileRowBytes(VideoFrameEncoding e, uint32_t pixels)
 	{
+		if (pixels == 0)
+			return 0;
+		uint64_t bytes = 0;
 		switch (e)
 		{
-		case Vpv::FileEncoding::kNv12: return (pixels + 1) & ~1u;
+		case Vpv::FileEncoding::kNv12:
+			bytes = (static_cast<uint64_t>(pixels) + 1u) & ~uint64_t(1);
+			break;
 		case VideoFrameEncoding::P010:
-		case Vpv::FileEncoding::kP016: return ((pixels + 1) & ~1u) * 2;
-		case VideoFrameEncoding::BGRA_8BIT: return pixels * 4;
-		case VideoFrameEncoding::V210: return ((pixels + 47) / 48) * 128;
-		default: return 0;
+		case Vpv::FileEncoding::kP016:
+			bytes = ((static_cast<uint64_t>(pixels) + 1u) & ~uint64_t(1)) * 2u;
+			break;
+		case VideoFrameEncoding::BGRA_8BIT:
+			bytes = static_cast<uint64_t>(pixels) * 4u;
+			break;
+		case VideoFrameEncoding::V210:
+			bytes = ((static_cast<uint64_t>(pixels) + 47u) / 48u) * 128u;
+			break;
+		default:
+			return 0;
 		}
+		return bytes > UINT32_MAX ? 0u : static_cast<uint32_t>(bytes);
 	}
 
 	// VP's packed frame size (two-plane 4:2:0: luma + ceil(h/2) CbCr rows).
 	inline size_t FilePackedFrameBytes(VideoFrameEncoding e, uint32_t width, uint32_t height)
 	{
 		const size_t row = FileRowBytes(e, width);
+		if (row == 0 || height == 0)
+			return 0;
+		const size_t h = static_cast<size_t>(height);
+		size_t rows = h;
 		if (Vpv::FileEncoding::IsTwoPlane420(e))
-			return row * ((size_t)height + ((size_t)height + 1) / 2);
-		return row * (size_t)height;
+		{
+			const size_t chroma = (h / 2) + (h & 1u);
+			if (h > SIZE_MAX - chroma)
+				return 0;
+			rows = h + chroma;
+		}
+		if (rows > SIZE_MAX / row)
+			return 0;
+		return row * rows;
 	}
 
 	// Decoder stride in bytes for biWidth pixels (no even rounding: the stride
 	// is what the decoder wrote).
 	inline uint32_t FileSourceStrideBytes(VideoFrameEncoding e, uint32_t biWidth)
 	{
+		if (biWidth == 0)
+			return 0;
 		if (e == VideoFrameEncoding::V210)
 			return FileRowBytes(e, biWidth);
-		return biWidth * FileBytesPerSample(e);
+		const uint64_t bytes = static_cast<uint64_t>(biWidth) * static_cast<uint64_t>(FileBytesPerSample(e));
+		return bytes > UINT32_MAX ? 0u : static_cast<uint32_t>(bytes);
 	}
 
 	inline FileVideoFormat ParseFileMediaType(const AM_MEDIA_TYPE& mt)
@@ -393,9 +420,14 @@ namespace filesource
 
 		f.bufferWidth = (uint32_t)bih->biWidth;
 		f.bufferHeight = (uint32_t)std::labs(bih->biHeight);
+		constexpr uint32_t kMaxFileBufferDimension = 32768u;
+		if (f.bufferWidth > kMaxFileBufferDimension || f.bufferHeight > kMaxFileBufferDimension)
+			return Reject("buffer dimensions exceed maximum supported size");
 		// YUV is top-down whatever the sign; RGB with a positive height is bottom-up.
 		f.bottomUp = f.encoding == VideoFrameEncoding::BGRA_8BIT && bih->biHeight > 0;
 		f.sourceStrideBytes = FileSourceStrideBytes(f.encoding, f.bufferWidth);
+		if (f.sourceStrideBytes == 0)
+			return Reject("invalid or overflowing source stride");
 
 		const bool emptySource = rcSource.right <= rcSource.left || rcSource.bottom <= rcSource.top;
 		if (emptySource)
@@ -488,10 +520,23 @@ namespace filesource
 	inline size_t FileRequiredSourceBytes(const FileVideoFormat& f)
 	{
 		const size_t stride = f.sourceStrideBytes;
+		if (stride == 0)
+			return 0;
+		const size_t bufH = static_cast<size_t>(f.bufferHeight);
 		if (Vpv::FileEncoding::IsTwoPlane420(f.encoding))
-			return stride * (size_t)f.bufferHeight +
-				stride * ((size_t)f.sourceOffsetY / 2 + ((size_t)f.height + 1) / 2);
-		return stride * (size_t)f.bufferHeight;
+		{
+			const size_t h = static_cast<size_t>(f.height);
+			const size_t chroma = static_cast<size_t>(f.sourceOffsetY) / 2 + (h / 2) + (h & 1u);
+			if (bufH > SIZE_MAX - chroma)
+				return SIZE_MAX;
+			const size_t rows = bufH + chroma;
+			if (rows > SIZE_MAX / stride)
+				return SIZE_MAX;
+			return stride * rows;
+		}
+		if (bufH > SIZE_MAX / stride)
+			return SIZE_MAX;
+		return stride * bufH;
 	}
 
 	namespace detail

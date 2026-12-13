@@ -97,8 +97,19 @@ VpvHostAccess::ImplState::~ImplState()
 }
 
 // Thread affinity: Destructor thread (invoked outside VpvHostStore::StoreMutex).
+void VpvHostAccess::RendererState::ReleasePreviewAheadFrames() noexcept
+{
+	for (auto& qf : m_motionAheadFrames)
+		qf.frame.SourceBufferRelease();
+	m_motionAheadFrames.clear();
+	for (auto& qf : m_sourceAheadFrames)
+		qf.frame.SourceBufferRelease();
+	m_sourceAheadFrames.clear();
+}
+
 VpvHostAccess::RendererState::~RendererState()
 {
+	ReleasePreviewAheadFrames();
 	VpvHostStore::UnregisterUnattachedBuildConfig(m_unattachedBuildConfig);
 	m_unattachedBuildConfig = nullptr;
 }
@@ -203,6 +214,7 @@ namespace VpvHostTeardown
 				const VpMotionWarmup::Controller::Outcome motionWarm = s->motionWarmup.EnterOriginalPathway();   // fix soak-shader
 				if (motionWarm.fallbackChanged) s->SyncFallback(motionWarm.fallback);
 				const VpContrastRecoveryWarmup::Controller::Outcome crWarm = s->contrastRecoveryWarmup.EnterOriginalPathway();
+				s->contrastRecoveryWarmupHeld = false;
 				if (crWarm.fallbackChanged) s->SyncFallback(crWarm.fallback);
 				Vpv::Diagnostics::ActivityToastGpu::ReleaseForOriginalPathway(s);
 			}
@@ -236,17 +248,24 @@ namespace VpvHostTeardown
 			s->grainSeparationHost.Release(s, [s](const FallbackCatalog::Decision& d) { s->SyncFallback(d); });
 			s->ReleaseOutputDepthState();
 			s->linkDepthBackend.Shutdown();
+			s->contrastRecoveryWarmupHeld = false;
+			s->lastSdrToneShapeTex = nullptr;
+			++s->sdrToneShapeTexGen;
 			if (s->ownerRenderer)
 			{
 				if (RendererState* rs = VpvHostStore::FindRenderer(s->ownerRenderer))
+				{
 					rs->ClearPendingHdr10Plus();
+					rs->ReleasePreviewAheadFrames();
+				}
 			}
+			const pl_gpu activeGpu = (s->d3d11 && s->d3d11->gpu) ? s->d3d11->gpu : nullptr;
 			if (s->outputMerger)
 			{
-				s->outputMerger->Release();
+				s->outputMerger->Release(activeGpu);
 				s->outputMerger.reset();
 			}
-			if (!s->d3d11 || !s->d3d11->gpu)
+			if (!activeGpu)
 				s->outputFinish.ReleaseGpu(nullptr);
 			s->dejudderExtras.dejudderOutput.Release();
 			s->dejudderExtras.dejudderOutputSwapchain = nullptr;
@@ -365,6 +384,10 @@ namespace VpvHostTeardown
 			s->retiredChoiceSynced = ~uint64_t(0);
 			s->invalidChoiceSynced = ~uint64_t(0);
 			s->rateAssumedSynced = ~uint64_t(0);
+			s->outputEncodingRepairLogged = false;
+			s->dejudderMaskNlsLogged = false;
+			s->dejudderMaskNoSigmaLogged = false;
+			s->dejudderMaskState.clear();
 		}
 
 		// ---- Stage 5: Test Shader Cache Override & Host Store Cleanup ---
@@ -442,6 +465,7 @@ namespace VpvHostTeardown
 			VpvDrainEarlyUploadWorker(s);
 			VpvClearAnalysisCaches(s);
 			VpSkeleton::VramUsers::Instance().WithdrawAll(s);
+			Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(s);
 			s->FlushDejudderHolds();
 			VpvHostInternal::EraseS3RenderParams(s);
 		}

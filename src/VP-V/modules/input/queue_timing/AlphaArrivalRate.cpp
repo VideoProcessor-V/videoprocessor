@@ -65,30 +65,25 @@ void AlphaArrivalRateEstimator::Add(double arrivalSeconds, double rateHintHz)
 {
 	if (!(arrivalSeconds > 0.0) || !std::isfinite(arrivalSeconds))
 		return;
+	if (m_started && arrivalSeconds == m_last)
+		return;
+	const bool hintValid = CaptureRateBounds::Accepts(rateHintHz);
+	const double gapSeconds = m_started ? (arrivalSeconds - m_last) : 0.0;
+	const bool hintChanged = m_started && hintValid && m_hintHz > 0.0 &&
+		std::abs(rateHintHz - m_hintHz) > kHintChangeShare * m_hintHz;
+	if (m_started && (gapSeconds < 0.0 || gapSeconds > kMaximumGapSeconds || hintChanged))
+		Reset();
 	const bool hinted = GeneralRate::NoteFallback(
 		m_rateFallback,
-		CaptureRateBounds::Accepts(rateHintHz),
+		hintValid,
 		"arrival-rate estimator (no capture rate hint)",
 		60.0); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
 	const double rate = hinted ? rateHintHz : 60.0; // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
-	if (m_started && arrivalSeconds == m_last)
-		return;
-	if (m_started && arrivalSeconds < m_last)
-		Reset();
-	if (m_started && hinted && m_hintHz > 0.0 &&
-		std::abs(rateHintHz - m_hintHz) > kHintChangeShare * m_hintHz)
-		Reset();
 	if (hinted)
 		m_hintHz = rateHintHz;
 	double periods = 1.0;
 	if (m_started && hinted)
-	{
-		const double elapsed = (arrivalSeconds - m_last) * rateHintHz;
-		if (elapsed > kMaximumGapSeconds * rateHintHz)
-			Reset();
-		else
-			periods = (std::max)(1.0, std::floor(elapsed + 0.5));
-	}
+		periods = (std::max)(1.0, std::floor(gapSeconds * rateHintHz + 0.5));
 	if (!m_started)
 	{
 		m_started = true;

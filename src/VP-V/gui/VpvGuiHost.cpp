@@ -20,6 +20,7 @@
 #include <VP-V/modules/control/config/VpvProfileQueueAdvice.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/control/config/VpvSidecarRpcWire.h>
+#include <VP-V/modules/control/diagnostics/LogSizeGuard.h>
 #include <VP-V/modules/input/queue_timing/QueueLookahead.h>
 #include <VP-V/modules/input/signal/HdrInferenceChoice.h>
 
@@ -1449,6 +1450,7 @@ struct VpvGuiHost::Detail
 
 	static void OnClose(CVideoProcessorDlg& dlg)
 	{
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 		const auto state = VpvGuiInternal::FindState(&dlg);
 		if (!state)
 			return;
@@ -1590,6 +1592,7 @@ struct VpvGuiHost::Detail
 
 	static void OnWindowDestroy(HWND hwnd, CVideoProcessorDlg& dlg)
 	{
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(false);
 		DialogShortcuts::StopObserverForDialog();
 		if (const auto state = VpvGuiInternal::FindState(&dlg))
 		{

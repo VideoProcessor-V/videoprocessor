@@ -359,15 +359,42 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 	const bool hasMode = frameState->displayMode != nullptr;
 	const bool pulldownOn =
 		hasMode && m_pulldownDetection.load(std::memory_order_relaxed);
+	const bool wasLocked = m_pulldown.Locked();
+	const int previousCycle = m_pulldown.Cycle();
+	const int previousUnique = m_pulldown.Unique();
 	Vpv::Resync::PulldownStep pulldownResync{};
 	if (pulldownOn)
 	{
+		const bool resetReq = m_pulldownResetRequested.exchange(false, std::memory_order_acq_rel);
+		const bool liveResetReq = m_pulldownLiveResetRequested.exchange(false, std::memory_order_acq_rel);
 		pulldownResync = Vpv::Resync::PulldownResyncStep(
 			impl,
-			m_pulldownResetRequested.exchange(false, std::memory_order_acq_rel));
+			resetReq,
+			liveResetReq,
+			static_cast<uint64_t>(ic.queueGeneration > 0 ? ic.queueGeneration : 0));
 		m_pulldown.SetTimingRelatch(pulldownResync.driving);
 		if (pulldownResync.reset)
+		{
 			ResetPulldown();
+		}
+		else if (pulldownResync.absorb)
+		{
+			if (!m_pulldown.Locked())
+			{
+				ResetPulldown();
+				pulldownResync.absorb = false;
+			}
+			else
+			{
+				// A seek-class FULL: keep the lock, re-phase in place (P6-PULLDOWN).
+				m_pulldownSignature = 0;
+				m_pulldownFilmQpc = 0;
+				m_pulldownFilmIsFrameStart = false;
+				m_pulldownClock.Reanchor();
+				m_pulldown.MarkDiscontinuity();
+				m_pulldownForceGap = true;
+			}
+		}
 	}
 
 	uint64_t frameSignature = 0;
@@ -415,16 +442,6 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 				timingFixes ? "on" : "off");
 		}
 		m_pulldownClock.SetLateGuard(fixes);
-		const bool wasLocked = m_pulldown.Locked();
-		const int previousCycle = m_pulldown.Cycle();
-		const int previousUnique = m_pulldown.Unique();
-
-		if (pulldownResync.absorb)
-		{
-			// A seek-class FULL: keep the lock, re-phase in place (P6-PULLDOWN).
-			m_pulldown.MarkDiscontinuity();
-			m_pulldownForceGap = true;
-		}
 		if (pulldownResync.relatchTiming && m_pulldown.RelatchSignalHz(signalHz))
 		{
 			Vpv::Resync::NotePulldownLockDrop(impl);
@@ -438,11 +455,12 @@ bool VpvHostAccess::RendererState::IngressPulldown(RendererExtension::IngressCon
 			m_captureMissedFrames.load(std::memory_order_relaxed) - missedBefore;
 		GeneralRate::NoteFallback(
 			m_pulldownRateFallback, signalHz > 0.0, "pulldown contradiction window", GeneralRate::kFrameCountReferenceHz);
-		const int missedArg = gapBefore && fixes
+		const bool detectorGap = gapBefore && !pulldownResync.absorb;
+		const int missedArg = detectorGap && fixes
 			? static_cast<int>((std::min)(missed, uint64_t{ 1000 }))
 			: -1;
 		const Pulldown::Decision decision =
-			m_pulldown.Next(repeat, gapBefore, signalHz, missedArg);
+			m_pulldown.Next(repeat, detectorGap, signalHz, missedArg);
 		if (decision.locked != wasLocked || decision.relocked)
 		{
 			if (!gapBefore)

@@ -27,10 +27,13 @@ namespace OutputSegments
 	{
 	}
 
-	void Merger::Release()
+	void Merger::Release(pl_gpu activeGpu)
 	{
-		s3.ReleaseGpu(gpu);
-		runner.Release();
+		const pl_gpu releaseGpu = (activeGpu && activeGpu != gpu) ? nullptr : gpu;
+		s3.ReleaseGpu(releaseGpu);
+		runner.Release(activeGpu);
+		if (activeGpu && activeGpu != gpu)
+			gpu = nullptr;
 	}
 
 	bool Merger::Configure(const PipelineSlots::Registry& registry, bool mergedWanted, uint32_t sampleEvery,

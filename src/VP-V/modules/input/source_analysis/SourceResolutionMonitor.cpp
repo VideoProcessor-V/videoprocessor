@@ -371,7 +371,7 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::LookAheadFrame(uint64_t sequence, int width, int height, const CodedLumaSampler& luma,
 		int left, int top, int right, int bottom)
 	{
-		LookAheadFrameCoded(sequence, width, height, luma.read, luma.codeMaximum, left, top, right, bottom);
+		LookAheadFrameCoded(sequence, width, height, luma.read, luma.codeMaximum, left, top, right, bottom, luma.blackLevel);
 	}
 
 	void Monitor::SetSharedSceneReader(SharedSceneFn reader)
@@ -389,8 +389,11 @@ if (tile < int(tiles) && g.y < ts) {
 	void Monitor::SyncSceneDemand(const void* host, bool running)
 	{
 		if (host != nullptr)
+		{
+			boundHost.store(host, std::memory_order_release);
 			VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(
 				host, running && GetSourceIdMode() != SourceIdMode::Off);
+		}
 		sceneOwnerHost.store(running ? host : nullptr, std::memory_order_release);
 		if (running)
 			sceneDemand.Ensure(host, this, Vpv::Skeleton::kSceneDemandSourceResolution, "input.source_resolution (scene cuts)",
@@ -490,7 +493,7 @@ if (tile < int(tiles) && g.y < ts) {
 	}
 
 	void Monitor::LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
-		int left, int top, int right, int bottom)
+		int left, int top, int right, int bottom, double blackOverride)
 	{
 		// Host call order: the look-ahead walk runs BEFORE the render's AutoFactors. After a Discontinuity() or SetFrameBound()
 		// the era is already new but AutoFactors has not yet consumed autoReset and will start the ahead era (BeginAheadEra).
@@ -592,22 +595,23 @@ if (tile < int(tiles) && g.y < ts) {
 				const SourceResolution::Thresholds th;
 				const std::vector<char> none(pattern.size(), 0);
 				const double noise = th.flatSpreadCodes / axisRange;
+				const double black = (blackOverride >= 0.0 && std::isfinite(blackOverride)) ? blackOverride : blackLevelSeen;
 				double decorrelation = 0.0, share = 0.0, jump = 0.0;
 				if (CutFixes())
 				{
 					// Cut fixes: the per-frame judge with the dark and flash rules; its candidates are the
 					// look-ahead's cut events, and a candidate found to be a flash cancels its event below.
 					std::lock_guard<std::mutex> lock(frameJudgeMutex);
-					cut = frameJudge.Frame(sequence, pattern, blackLevelSeen, noise, secondsPerFrame, ts);
+					cut = frameJudge.Frame(sequence, pattern, black, noise, secondsPerFrame, ts);
 				}
-				else if (SourceResolution::PatternChange(aheadLastPattern, none, pattern, none, blackLevelSeen, noise, decorrelation, share, &jump))
+				else if (SourceResolution::PatternChange(aheadLastPattern, none, pattern, none, black, noise, decorrelation, share, &jump))
 				{
 					// Consecutive frames ahead: the motion level per frame interval (the frame rate measured).
 					const bool measured = GeneralRate::NoteFallback(cutJudgeRateFallback, secondsPerFrame > 0.0, "source-resolution cut judge", 24.0); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
 					cut = aheadCutJudge.Judge(decorrelation, jump, measured ? secondsPerFrame : 1.0 / 24.0, ts); // GENERAL-REF: measured-rate fallback reported via GeneralRate::NoteFallback
 					aheadLastPattern = pattern;
 				}
-				else if (SourceResolution::PatternChange(pattern, none, pattern, none, blackLevelSeen, noise, decorrelation, share))
+				else if (SourceResolution::PatternChange(pattern, none, pattern, none, black, noise, decorrelation, share))
 					aheadLastPattern = pattern;
 			}
 			else
@@ -622,7 +626,8 @@ if (tile < int(tiles) && g.y < ts) {
 			else if (fixes)
 			{
 				const SourceResolution::Thresholds th;
-				blank = spread < 3.0 / axisRange && mean <= blackLevelSeen + th.nearBlackShare * (1.0 - blackLevelSeen);
+				const double black = (blackOverride >= 0.0 && std::isfinite(blackOverride)) ? blackOverride : blackLevelSeen;
+				blank = spread < 3.0 / axisRange && mean <= black + th.nearBlackShare * (1.0 - black);
 			}
 			else
 			{
@@ -728,7 +733,7 @@ if (tile < int(tiles) && g.y < ts) {
 				aheadTileCount = tileCount;
 				aheadTileSize = tileSize;
 				aheadCodeMaximum = static_cast<int>(codeMaximum);
-				aheadBlackLevel = blackLevelSeen;   // SR-5: the source's own black (0 full range), as SubmitTiles carries it in the job
+				aheadBlackLevel = (blackOverride >= 0.0 && std::isfinite(blackOverride)) ? blackOverride : blackLevelSeen;   // SR-5: the source's own black (0 full range), as SubmitTiles carries it in the job
 				aheadTiles.resize(static_cast<size_t>(aheadTileCount) * tileSize * tileSize);
 				for (int i = 0; i < aheadTileCount; ++i)
 				{
@@ -903,6 +908,7 @@ if (tile < int(tiles) && g.y < ts) {
 		if (chainEnabled.load(std::memory_order_acquire)) chainEst->NoteDiscontinuity(text.c_str());   // any thread: a leaf lock
 		// A new era (results and jobs of the old one are dropped), taking effect at the render thread's next Frame / AutoFactor.
 		// SR-4: the epoch moves BEFORE the cause is published, so a worker that sees the cause also sees the new epoch.
+		lastFrameBoundSeconds.store(-1.0, std::memory_order_release);
 		const uint64_t newEpoch = epoch.fetch_add(1, std::memory_order_acq_rel) + 1;
 		discontinuityEpoch.store(newEpoch, std::memory_order_release);
 		{
@@ -1047,12 +1053,78 @@ if (tile < int(tiles) && g.y < ts) {
 		return QualityViewOf(Read(), seconds);
 	}
 
-	double Monitor::SharedQuality(const Snapshot& s, SourceIdentity::QualityConsumer who, double seconds) const
+	double Monitor::ViewNow(double seconds) const
+	{
+		if (seconds >= 0.0)
+			return ClockNow(seconds);
+		if (frameBound.load(std::memory_order_acquire))
+		{
+			const double lastSec = lastFrameBoundSeconds.load(std::memory_order_acquire);
+			if (lastSec >= 0.0)
+				return ClockNow(lastSec);
+		}
+		return ClockNow(-1.0);
+	}
+
+	double Monitor::SharedQuality(const Snapshot& s, SourceIdentity::QualityConsumer who, double seconds, double* effectiveBitsOut) const
 	{
 		const SourceIdentity::QualityView v = QualityViewOf(s, seconds);
 		if (v.fallback.engaged)
 			qualityFallbackReads[static_cast<size_t>(who)].fetch_add(1, std::memory_order_relaxed);
+		if (effectiveBitsOut != nullptr)
+			*effectiveBitsOut = v.effectiveBits;
 		return v.quality;
+	}
+
+	Monitor::ScalingForensics Monitor::ReadScalingForensics(uint64_t seq, int delivW, int delivH, int cropW, int cropH, double seconds) const
+	{
+		ScalingForensics out{};
+		if (!SourceIdConsensus())
+			return out;
+		const int64_t nowUs = static_cast<int64_t>(std::llround(ViewNow(seconds) * 1e6));
+		if (delivW > 0 && delivH > 0)
+		{
+			SourceGeometry::Record gRec{};
+			unsigned geoCause = 0u;
+			if (ReadGeometry(gRec, geoCause, seq) &&
+				(gRec.flags & SourceIdentity::Geometry::kFlagShadow) == 0u &&
+				gRec.Cause(seq != 0 ? seq : SourceIdentity::Geometry::detail::kAnySeq, nowUs) == 0u)
+			{
+				SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
+				if (!cg.AnyConfident() && (delivW != cropW || delivH != cropH) && cropW > 0 && cropH > 0)
+					cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ cropW, cropH });
+				if (cg.AnyConfident())
+				{
+					out.haveCodedRatio = true;
+					out.codedRatioX = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
+					out.codedRatioY = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+					float sharpConf = 0.0f;
+					for (int a = 0; a < 2; ++a)
+					{
+						if (cg.axis[a].confident && cg.axis[a].sharpen.present && cg.axis[a].sharpen.amount > 0.0f)
+						{
+							const float c = cg.axis[a].sharpen.conf;
+							const float unit = std::isfinite(c) ? (std::max)(0.0f, (std::min)(1.0f, c)) : 0.0f;
+							sharpConf = (std::max)(sharpConf, unit);
+						}
+					}
+					out.upstreamSharpenConf = sharpConf;
+				}
+			}
+		}
+		SourceIdentity::Record idRec{};
+		if (sourceId.Held().ReadLatest(seq, idRec) &&
+			idRec.unitVersion == SourceIdentity::kUnitVersion &&
+			(idRec.flags & SourceIdentity::kFlagConsensusOn) != 0u &&
+			(idRec.flags & SourceIdentity::kFlagShadow) == 0u &&
+			idRec.maxAgeUs > 0 && nowUs >= idRec.timeUs && (nowUs - idRec.timeUs) <= idRec.maxAgeUs &&
+			idRec.bitDepthOrigin != 0u &&
+			std::isfinite(idRec.quantStepCodes) && idRec.quantStepCodes > 0.0f)
+		{
+			out.haveQuantStep = true;
+			out.quantStepCodes10 = idRec.quantStepCodes;
+		}
+		return out;
 	}
 
 	SourceIdentity::QualityView Monitor::QualityViewOf(const Snapshot& s, double seconds) const
@@ -1066,7 +1138,7 @@ if (tile < int(tiles) && g.y < ts) {
 			return SourceIdentity::View(nullptr, c, false, 0);
 		SourceIdentity::Record rec;
 		const bool have = sourceId.Held().ReadLatest(0, rec);
-		return SourceIdentity::View(have ? &rec : nullptr, c, true, static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6)));
+		return SourceIdentity::View(have ? &rec : nullptr, c, true, static_cast<int64_t>(std::llround(ViewNow(seconds) * 1e6)));
 	}
 
 	std::string Monitor::SourceIdStatusLine(double seconds) const
@@ -1097,7 +1169,7 @@ if (tile < int(tiles) && g.y < ts) {
 			Geo::Delivered delivered;
 			delivered.width = s.nativeWidth;
 			delivered.height = s.nativeHeight;
-			const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
+			const int64_t nowUs = static_cast<int64_t>(std::llround(ViewNow(seconds) * 1e6));
 			const Geo::ConfidentGeometry confident = Geo::Confident(haveGeo ? &grec : nullptr, delivered, nowUs, Geo::Consumer::Status,
 				Geo::detail::kAnySeq, haveGeo ? 0u : geoCause);
 			const Geo::ProvisionalGeometry provisional = Geo::Provisional(haveGeo ? &grec : nullptr, delivered, nowUs,
@@ -1428,7 +1500,7 @@ if (tile < int(tiles) && g.y < ts) {
 		Geo::Delivered delivered;
 		delivered.width = s.nativeWidth;
 		delivered.height = s.nativeHeight;
-		const int64_t nowUs = static_cast<int64_t>(std::llround(ClockNow(seconds) * 1e6));
+		const int64_t nowUs = static_cast<int64_t>(std::llround(ViewNow(seconds) * 1e6));
 		v.confident = Geo::Confident(have ? &rec : nullptr, delivered, nowUs, Geo::Consumer::Status, ~0ull, cause);
 		v.provisional = Geo::Provisional(have ? &rec : nullptr, delivered, nowUs, Geo::Consumer::QualityPattern, ~0ull, cause);
 		return v;
@@ -1673,9 +1745,15 @@ if (tile < int(tiles) && g.y < ts) {
 			const bool hasCrop = ax1 > ax0 && ay1 > ay0;
 			if (!chainTapExplicit.load(std::memory_order_acquire) && (chainProbe++ % 60u) == 0u)
 			{
-				const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
-				if (owners.size() == 1)
-					chainEst->AttachTap(owners[0]);   // idempotent; a lost registration is made again
+				const void* tapHost = boundHost.load(std::memory_order_acquire);
+				if (tapHost != nullptr && VpFrameAnalysis::SourceFrameTap::StoreFor(tapHost) != nullptr)
+					chainEst->AttachTap(tapHost);
+				else
+				{
+					const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
+					if (owners.size() == 1)
+						chainEst->AttachTap(owners[0]);   // idempotent; a lost registration is made again
+				}
 			}
 			chainEst->NoteFrame(sourceSequence, raw, hasCrop ? static_cast<int>(std::lround(ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay0)) : 0,
 				hasCrop ? static_cast<int>(std::lround(ax1 - ax0)) : 0, hasCrop ? static_cast<int>(std::lround(ay1 - ay0)) : 0);
@@ -1712,6 +1790,8 @@ if (tile < int(tiles) && g.y < ts) {
 		const bool bound = frameBound.load(std::memory_order_acquire);
 		if (carry.valid)
 			NoteCopySkipped();   // the previous frame never reached FrameSubmit: counted, never silent
+		if (bound && seconds >= 0.0)
+			lastFrameBoundSeconds.store(seconds, std::memory_order_release);
 		carry.raw = seconds;
 		carry.seconds = bound ? BeginBoundFrame(sourceSequence, seconds) : seconds;
 		carry.bound = bound;
@@ -2027,6 +2107,7 @@ if (tile < int(tiles) && g.y < ts) {
 		bitDepthSprt.Reset();
 		haveAnchorHist = false;
 		lastForensicSeconds = -1.0;
+		lastForensicCutSeq = 0;
 		snapshot.forensicQuantStepCodes = 1.0;
 		snapshot.forensicBitDepthOrigin = 0;
 		snapshot.forensicGpuSummaryUsed = false;
@@ -2083,6 +2164,9 @@ if (tile < int(tiles) && g.y < ts) {
 			// down / re-created while jobs are still queued): the VISIBLE fallback calls the owning unit (rules 1/5, rule 25 addendum),
 			// the same MeasurePack its owner fill runs, counted there and here and shown in Describe. Not a private measurement.
 			// With a renderer present a failed acquire stays unavailable and visible.
+			const void* codingHost = boundHost.load(std::memory_order_acquire);
+			if (codingHost != nullptr && VpFrameAnalysis::SourceFrameTap::StoreFor(codingHost) == nullptr)
+				codingHost = nullptr;
 			const bool noStore = owners.empty();
 			bool got = false;
 			if (noStore)
@@ -2090,6 +2174,8 @@ if (tile < int(tiles) && g.y < ts) {
 				got = VpUnit::CodingEvidence::Hub::Instance().MeasureWithoutMemo(*codingPack, measured);
 				if (!got) why = "tile pack unreadable";
 			}
+			else if (codingHost != nullptr)
+				got = VpUnit::CodingEvidence::Hub::Instance().AcquireTiles(codingHost, memoSeq, codingPack, measured, why);
 			else if (owners.size() == 1)
 				got = VpUnit::CodingEvidence::Hub::Instance().AcquireTiles(owners[0], memoSeq, codingPack, measured, why);
 			else
@@ -2187,6 +2273,7 @@ if (tile < int(tiles) && g.y < ts) {
 			bitDepthSprt.Reset();
 			haveAnchorHist = false;
 			lastForensicSeconds = -1.0;
+			lastForensicCutSeq = 0;
 		}
 		sourceId.SetConsensusOn(idMode == SourceIdMode::On);
 		sourceId.SetShadow(idMode == SourceIdMode::Shadow);
@@ -2224,6 +2311,12 @@ if (tile < int(tiles) && g.y < ts) {
 			uint32_t hist10[1024] = {};
 			SourceIdentity::Forensics::SmoothLatticeInput lat{};
 			const void* sumHost = sceneOwnerHost.load(std::memory_order_acquire);
+			if (sumHost == nullptr)
+			{
+				const void* latched = boundHost.load(std::memory_order_acquire);
+				if (latched != nullptr && VpFrameAnalysis::SourceFrameTap::StoreFor(latched) != nullptr)
+					sumHost = latched;
+			}
 			if (sumHost == nullptr)
 			{
 				const std::vector<const void*> owners = VpFrameAnalysis::SourceFrameTap::StoreOwners();
@@ -2302,6 +2395,8 @@ if (tile < int(tiles) && g.y < ts) {
 			SourceIdentity::Forensics::BitDepthSprtAccumulator::FrameUpdateInput fin;
 			fin.containerBits = containerBits;
 			fin.u7Cut = haveU7 && sharedScene.cut;
+			if (fin.u7Cut && j.sequence != 0)
+				lastForensicCutSeq = j.sequence;
 			fin.u7FadeOrFlash = effectiveFade || effectiveBlank || effectiveBlack;
 			fin.dtSeconds = (lastForensicSeconds >= 0.0 && j.seconds > lastForensicSeconds)
 				? (j.seconds - lastForensicSeconds) : 0.5;
@@ -2315,6 +2410,8 @@ if (tile < int(tiles) && g.y < ts) {
 			SourceIdentity::Geometry::Record grecForForensics;
 			unsigned geoCauseForensics = 0;
 			if (ReadGeometry(grecForForensics, geoCauseForensics, j.sequence) &&
+				(GetSourceIdMode() != SourceIdMode::On || (grecForForensics.flags & SourceIdentity::Geometry::kFlagShadow) == 0u) &&
+				grecForForensics.evalSeq >= lastForensicCutSeq &&
 				grecForForensics.Cause(j.sequence != 0 ? j.sequence : SourceIdentity::Geometry::detail::kAnySeq,
 					static_cast<int64_t>(std::llround(j.seconds * 1e6))) == 0u &&
 				grecForForensics.bitDepthOrigin == static_cast<uint8_t>(SourceIdentity::Forensics::BitDepthOrigin::EightBitUpscaled) &&
@@ -2778,6 +2875,7 @@ if (tile < int(tiles) && g.y < ts) {
 			in.quantStepCodes = static_cast<float>(forensicView.quantStepCodes);
 			in.effectiveBits = static_cast<float>(forensicView.effectiveBits);
 			in.bitDepthOrigin = static_cast<uint8_t>(forensicView.origin);
+			in.sprtActive = true;
 			const unsigned long long eventsBefore = sourceId.Events();
 			sourceId.Push(in);
 			if (sourceId.Events() != eventsBefore)
@@ -3030,7 +3128,7 @@ if (tile < int(tiles) && g.y < ts) {
 		double gateH = 1.0, gateV = 1.0;
 		bool gateUsed = false;
 		{
-			const IdGate gate = SourceIdGate(now);
+			const IdGate gate = SourceIdGate(seconds >= 0.0 ? seconds : now);
 			if (latchCeilingPending)
 			{
 				// N2: the cue is used only through a fresh gate with the safety rules on (Shadow / Off / a stale record / rules off: dropped),
@@ -3316,7 +3414,7 @@ if (tile < int(tiles) && g.y < ts) {
 		double wanted[2] = { 1.0, 1.0 };
 		// Source identity (N1): with the consensus On and a fresh record the per-axis wish is the CONSENSUS's latched ratio of that axis
 		// (native for an axis it has not latched), in place of the tracker's per-axis reading; otherwise the tracker's.
-		const IdGate gate = SourceIdGate(now);
+		const IdGate gate = SourceIdGate(seconds >= 0.0 ? seconds : now);
 		if (!gate.fresh)
 		{
 			// F3: the consensus's single-axis hold lasts only while its record is fresh (also when no per-axis branch runs below).
@@ -3635,6 +3733,7 @@ if (tile < int(tiles) && g.y < ts) {
 		waitMissTimeoutCount.store(0, std::memory_order_relaxed);
 		deterministicWaitCalls.store(0, std::memory_order_relaxed);
 		deterministicWaitYields.store(0, std::memory_order_relaxed);
+		lastFrameBoundSeconds.store(-1.0, std::memory_order_release);
 		frameLead.store(lead, std::memory_order_release);
 		frameBound.store(on, std::memory_order_release);
 		// A fresh era on the render side (the clocks changed domain): no worker-side reset, so the
@@ -3646,6 +3745,19 @@ if (tile < int(tiles) && g.y < ts) {
 		}
 		epoch.fetch_add(1, std::memory_order_acq_rel);
 		autoReset.store(true, std::memory_order_release);
+	}
+
+	void Monitor::UpdateFrameLead(uint32_t leadFramesD)
+	{
+		if (!frameBound.load(std::memory_order_acquire))
+		{
+			SetFrameBound(true, leadFramesD);
+			return;
+		}
+		const uint32_t lead = (std::min)(leadFramesD, static_cast<uint32_t>(1u << 20));
+		const uint32_t prev = frameLead.exchange(lead, std::memory_order_acq_rel);
+		if (lead > prev)
+			outCv.notify_all();
 	}
 
 	void Monitor::InjectResultForTest(const Snapshot& result, uint64_t sequence)

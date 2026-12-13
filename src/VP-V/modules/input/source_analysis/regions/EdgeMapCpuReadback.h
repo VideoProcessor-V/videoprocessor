@@ -52,7 +52,7 @@ namespace Vpv
 		class EdgeBlockSumsReadbackDevice : public VpSkeleton::IReadbackDevice
 		{
 		public:
-			using SourceResolver = std::function<pl_tex(VpSkeleton::ProductId, uint64_t, int&, int&, int&, int&)>;
+			using SourceResolver = std::function<pl_tex(VpSkeleton::ProductId, uint64_t, int&, int&, int&, int&, float&)>;
 
 			EdgeBlockSumsReadbackDevice() = default;
 			EdgeBlockSumsReadbackDevice(const EdgeBlockSumsReadbackDevice&) = delete;
@@ -128,7 +128,8 @@ namespace Vpv
 					return false;
 				slotFailed_[static_cast<size_t>(stagingIndex)] = 0u;
 				int ax0 = 0, ay0 = 0, ax1 = srcW_, ay1 = srcH_;
-				pl_tex src = resolver_(id, seq, ax0, ay0, ax1, ay1);
+				float valScale = 1.0f;
+				pl_tex src = resolver_(id, seq, ax0, ay0, ax1, ay1, valScale);
 				if (!src || src->params.w != srcW_ || src->params.h != srcH_)
 					return false;
 				pl_tex dst = native_.Target(stagingIndex);
@@ -169,7 +170,7 @@ for (int y = y0 + ly; y < y1; y += 16) {
     if (y < ry0 || y >= ry1) continue;
     for (int x = x0 + lx; x < x1; x += 16) {
         if (x < rx0 || x >= rx1) continue;
-        float v = texelFetch(em_src, ivec2(x, y), 0).r;
+        float v = texelFetch(em_src, ivec2(x, y), 0).r * eb_val_scale;
         if ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) v = 0.0;
         float v2 = v * v;
         float v4 = v2 * v2;
@@ -202,7 +203,7 @@ if (li == 0u)
 				desc[1].desc.access = PL_DESC_ACCESS_WRITEONLY;
 				desc[1].binding.object = dst;
 
-				const pl_shader_var vars[7] = {
+				const pl_shader_var vars[8] = {
 					{ pl_var_int("eb_block"), &block_, true },
 					{ pl_var_int("eb_w"), &srcW_, true },
 					{ pl_var_int("eb_h"), &srcH_, true },
@@ -210,6 +211,7 @@ if (li == 0u)
 					{ pl_var_int("eb_ay0"), &ay0, true },
 					{ pl_var_int("eb_ax1"), &ax1, true },
 					{ pl_var_int("eb_ay1"), &ay1, true },
+					{ pl_var_float("eb_val_scale"), &valScale, true },
 				};
 				pl_custom_shader custom{};
 				custom.description = "VP-V edge_map per-block (sum2, sum4) reduction";
@@ -220,7 +222,7 @@ if (li == 0u)
 				custom.descriptors = desc;
 				custom.num_descriptors = 2;
 				custom.variables = vars;
-				custom.num_variables = 7;
+				custom.num_variables = 8;
 				custom.compute = true;
 				custom.compute_shmem = sizeof(float) * 256u * 2u;
 				custom.compute_group_size[0] = 16;
@@ -239,8 +241,9 @@ if (li == 0u)
 				compute.dispatch_size[2] = 1;
 				if (!pl_dispatch_compute(dispatch_, &compute))
 					return false;
-				native_.Queue(stagingIndex);
-				pendingFlush_ = true;
+				native_.QueueDeferred(stagingIndex);
+				const auto& deferred = LedDrive::DeferredCopies::ForThisThread();
+				pendingFlush_ = !(deferred.Armed() || deferred.Flushing());
 				return true;
 			}
 
@@ -248,7 +251,8 @@ if (li == 0u)
 			{
 				if (!Active() || stagingIndex < 0 || stagingIndex >= slots_)
 					return false;
-				if (pendingFlush_)
+				const auto& deferred = LedDrive::DeferredCopies::ForThisThread();
+				if (pendingFlush_ && !deferred.Armed() && !deferred.Flushing())
 				{
 					pl_gpu_flush(gpu_);
 					pendingFlush_ = false;
@@ -288,7 +292,8 @@ if (li == 0u)
 				if (bytes) *bytes = 0u;
 				if (!Active() || stagingIndex < 0 || stagingIndex >= slots_)
 					return nullptr;
-				if (pendingFlush_)
+				const auto& deferred = LedDrive::DeferredCopies::ForThisThread();
+				if (pendingFlush_ && !deferred.Armed() && !deferred.Flushing())
 				{
 					pl_gpu_flush(gpu_);
 					pendingFlush_ = false;
@@ -443,7 +448,7 @@ if (li == 0u)
 			// Reduces |G| to one (sum2, sum4) pair per P11 block on GPU strictly inside [activeX0, activeX1) x [activeY0, activeY1),
 			// ~510x smaller payload and ~254x less staging VRAM than full-res R32F readback.
 			bool ScheduleBlockSumsGpu(pl_log log, pl_gpu gpu, uint64_t seq, pl_tex edgeTex,
-				int activeX0 = 0, int activeY0 = 0, int activeX1 = -1, int activeY1 = -1)
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = -1, int activeY1 = -1, float valScale = 1.0f)
 			{
 				if (!demanded_)
 					return false;
@@ -462,10 +467,11 @@ if (li == 0u)
 					WithdrawVram();
 					externalDevice_ = nullptr;
 					externalVramBytes_ = 0;
-					auto resolver = [this](VpSkeleton::ProductId id, uint64_t s, int& ax0, int& ay0, int& ax1, int& ay1) -> pl_tex {
+					auto resolver = [this](VpSkeleton::ProductId id, uint64_t s, int& ax0, int& ay0, int& ax1, int& ay1, float& scale) -> pl_tex {
 						if (id != VpSkeleton::kEdgeMap || s != pendingSeq_)
 							return nullptr;
 						ax0 = pendingAx0_; ay0 = pendingAy0_; ax1 = pendingAx1_; ay1 = pendingAy1_;
+						scale = pendingValScale_;
 						return pendingTex_;
 					};
 					if (!blockSumsDevice_.Create(log, gpu, kEdgeMapReadbackSlots, w, h, std::move(resolver)))
@@ -487,6 +493,7 @@ if (li == 0u)
 				pendingAy0_ = activeY0;
 				pendingAx1_ = activeX1;
 				pendingAy1_ = activeY1;
+				pendingValScale_ = valScale;
 				const bool submitted = ring_->Submit(VpSkeleton::kEdgeMap, seq, epoch_);
 				pendingTex_ = nullptr;
 				return submitted;
@@ -494,9 +501,9 @@ if (li == 0u)
 
 			// Production convenience wrapper using the host pl_gpu recorded via SetHostGpu (keeps EdgeMapFill.h free of pl_gpu).
 			bool ScheduleBlockSumsWithHostGpu(uint64_t seq, pl_tex edgeTex,
-				int activeX0 = 0, int activeY0 = 0, int activeX1 = -1, int activeY1 = -1)
+				int activeX0 = 0, int activeY0 = 0, int activeX1 = -1, int activeY1 = -1, float valScale = 1.0f)
 			{
-				return ScheduleBlockSumsGpu(nullptr, hostGpu_, seq, edgeTex, activeX0, activeY0, activeX1, activeY1);
+				return ScheduleBlockSumsGpu(nullptr, hostGpu_, seq, edgeTex, activeX0, activeY0, activeX1, activeY1, valScale);
 			}
 
 			// Convenience wrapper using the host pl_gpu recorded via SetHostGpu (keeps EdgeMapFill.h free of pl_gpu).
@@ -637,6 +644,7 @@ if (li == 0u)
 			uint64_t pendingSeq_ = 0;
 			pl_tex pendingTex_ = nullptr;
 			int pendingAx0_ = 0, pendingAy0_ = 0, pendingAx1_ = -1, pendingAy1_ = -1;
+			float pendingValScale_ = 1.0f;
 			uint64_t declaredVramBytes_ = 0;
 		};
 	}

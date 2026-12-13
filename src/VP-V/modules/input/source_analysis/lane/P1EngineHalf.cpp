@@ -7,6 +7,7 @@
 #define NOMINMAX
 #endif
 #include <VP-V/modules/input/source_analysis/lane/P1EngineHalf.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/core/ComputeOnce.h>
@@ -176,7 +177,7 @@ namespace VpLaneProducts
 		const AnalysisLumaFormat format = source.format;
 		const VideoFrameEncoding encoding = source.encoding;
 		const bool fullRangeYuv = source.fullRangeYuv;
-		const bool planar16 = !fullRangeYuv && (format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210);
+		const bool planar16 = !fullRangeYuv && encoding != Vpv::FileEncoding::kNv12 && (format == AnalysisLumaFormat::P010 || format == AnalysisLumaFormat::P210) && source.LumaPlaneRow(0) != nullptr;
 		const bool yuv422 = !fullRangeYuv && format == AnalysisLumaFormat::NativeYuv422;
 		auto decodeRow = [&](int y, uint16_t* codes) {
 			if (const uint16_t* shared = source.SharedLumaRow(y))

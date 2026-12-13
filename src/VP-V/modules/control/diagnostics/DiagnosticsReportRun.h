@@ -152,6 +152,7 @@ namespace VpDiagnostics
 			std::condition_variable doneChanged;
 			bool done = false;
 			std::atomic<bool> cancel{ false };
+			std::atomic<bool> readyToFinish{ false };
 		};
 
 		bool Busy() const { return busy.load(); }
@@ -267,7 +268,24 @@ namespace VpDiagnostics
 			const bool thumbnail = thumbnailRequested;
 			const FILETIME since = requestTime;
 			auto state = std::make_shared<Worker>();
-			std::atomic_store_explicit(&worker, state, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> lock(workersMutex_);
+				workers_.erase(
+					std::remove_if(workers_.begin(), workers_.end(),
+						[](const std::shared_ptr<Worker>& w)
+						{
+							if (!w)
+								return true;
+							std::lock_guard<std::mutex> wlock(w->mutex);
+							if (w->done)
+								return true;
+							w->cancel.store(true, std::memory_order_release);
+							return false;
+						}),
+					workers_.end());
+				workers_.push_back(state);
+				currentWorker_ = state;
+			}
 			try
 			{
 				std::thread([inputs, window, doneMessage, logPath, recentLog, thumbnail, since, screenshotFolder, state]()
@@ -308,6 +326,7 @@ namespace VpDiagnostics
 					// Bug hunt 3 (C10): a failed post (a full message queue) used to leave the busy
 					// flag set for good, refusing every later report. The post is retried while
 					// the window lives; only a closed window drops it.
+					state->readyToFinish.store(true, std::memory_order_release);
 					bool posted = false;
 					for (int attempt = 0; attempt < 100 && !posted && ::IsWindow(window); ++attempt)
 					{
@@ -326,13 +345,20 @@ namespace VpDiagnostics
 			}
 			catch (const std::exception& exception)
 			{
-				busy.store(false);
+				state->readyToFinish.store(true, std::memory_order_release);
 				// No thread: nothing to wait for at exit (audit 2026-10-25; the dialog code it
 				// replaced left the published state "running", so the exit waited its full timeout).
 				{
 					std::lock_guard<std::mutex> lock(state->mutex);
 					state->done = true;
 				}
+				{
+					std::lock_guard<std::mutex> lock(workersMutex_);
+					if (currentWorker_ == state)
+						currentWorker_.reset();
+					workers_.erase(std::remove(workers_.begin(), workers_.end(), state), workers_.end());
+				}
+				busy.store(false);
 				state->doneChanged.notify_all();
 				DebugLog::Log("Problem report could not start: %s", exception.what());
 				return false;
@@ -344,7 +370,11 @@ namespace VpDiagnostics
 		std::string Finish(LPARAM resultParam)
 		{
 			std::unique_ptr<StateReport::Result> result(reinterpret_cast<StateReport::Result*>(resultParam));
-			busy.store(false);
+			{
+				std::lock_guard<std::mutex> lock(workersMutex_);
+				if (!currentWorker_ || currentWorker_->readyToFinish.load(std::memory_order_acquire))
+					busy.store(false);
+			}
 			if (!result)
 				return std::string();
 			if (result->ok)
@@ -363,18 +393,34 @@ namespace VpDiagnostics
 		// not killed mid-write. True when none runs or it finished by `deadline` (a tick).
 		bool WaitForExit(ULONGLONG deadline, unsigned long timeoutMsForLog)
 		{
-			const auto state = std::atomic_load_explicit(&worker, std::memory_order_acquire);
-			if (!state)
+			std::vector<std::shared_ptr<Worker>> active;
+			{
+				std::lock_guard<std::mutex> lock(workersMutex_);
+				active = workers_;
+			}
+			if (active.empty())
 				return true;
-			state->cancel.store(true);
-			const ULONGLONG now = GetTickCount64();
-			const DWORD remaining = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
-			std::unique_lock<std::mutex> lock(state->mutex);
-			const bool done = state->doneChanged.wait_for(lock, std::chrono::milliseconds(remaining),
-				[&state] { return state->done; });
-			if (!done)
+			for (const std::shared_ptr<Worker>& state : active)
+			{
+				if (state)
+					state->cancel.store(true, std::memory_order_release);
+			}
+			bool allDone = true;
+			for (const std::shared_ptr<Worker>& state : active)
+			{
+				if (!state)
+					continue;
+				const ULONGLONG now = GetTickCount64();
+				const DWORD remaining = now >= deadline ? 0 : static_cast<DWORD>(deadline - now);
+				std::unique_lock<std::mutex> lock(state->mutex);
+				const bool done = state->doneChanged.wait_for(lock, std::chrono::milliseconds(remaining),
+					[&state] { return state->done; });
+				if (!done)
+					allDone = false;
+			}
+			if (!allDone)
 				DebugLog::Log("Problem report still being written at exit (timeout_ms=%lu)", timeoutMsForLog);
-			return done;
+			return allDone;
 		}
 
 	private:
@@ -385,6 +431,8 @@ namespace VpDiagnostics
 		FILETIME requestTime = {};
 		std::wstring pendingLogPath;     // NewInputs -> Start (UI thread)
 		std::string pendingRecentLog;    // the log fallback when the log file cannot be read
-		std::shared_ptr<Worker> worker;
+		std::mutex workersMutex_;
+		std::vector<std::shared_ptr<Worker>> workers_;
+		std::shared_ptr<Worker> currentWorker_;
 	};
 }

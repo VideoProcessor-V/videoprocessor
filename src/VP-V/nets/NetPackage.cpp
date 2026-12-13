@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <set>
@@ -300,8 +301,8 @@ namespace VpNets
 			if (block == Block::Param)
 			{
 				if (key == "TYPE") param->isInt = Contains(arg, "int");
-				else if (key == "MINIMUM") { double mv = 0.0; Detail::ParseDoubleClassic(arg, mv); param->minimum = mv; }
-				else if (key == "MAXIMUM") { double mv = 0.0; Detail::ParseDoubleClassic(arg, mv); param->maximum = mv; }
+				else if (key == "MINIMUM") { double mv = 0.0; if (Detail::ParseDoubleClassic(arg, mv) && std::isfinite(mv)) { param->minimum = mv; param->hasMinimum = true; } }
+				else if (key == "MAXIMUM") { double mv = 0.0; if (Detail::ParseDoubleClassic(arg, mv) && std::isfinite(mv)) { param->maximum = mv; param->hasMaximum = true; } }
 				else if (key == "DESC") {}
 				else return fail(ln, "unknown PARAM directive //!" + key);
 				continue;

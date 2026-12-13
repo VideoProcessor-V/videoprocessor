@@ -132,6 +132,7 @@ namespace SourceIdentity
 		float quantStepCodes = 1.0f;
 		float effectiveBits = 10.0f;
 		uint8_t bitDepthOrigin = 0;
+		bool sprtActive = false;
 	};
 
 	class Pipeline
@@ -170,6 +171,7 @@ namespace SourceIdentity
 		void Discontinuity(uint64_t seq, uint64_t streamKey)
 		{
 			geometryFloor_.store(seq, std::memory_order_release);
+			lastCutSeq_ = 0;
 			consensus_.Discontinuity(seq);
 			detector_.Reset();
 			signal_.Reset();
@@ -229,6 +231,8 @@ namespace SourceIdentity
 
 			// The chain voter: the latest sealed P14g record with evalSeq <= this frame (lag <= one evaluation), when it is fresh, of this
 			// stream and of this unit version. Anything else submits an empty vote: the classical voters decide. An UNSURE axis is not voted.
+			if (in.cut)
+				lastCutSeq_ = in.seq;
 			bool chainVoted = false;
 			float chainQuantStep = 0.0f;
 			float chainEffectiveBits = 0.0f;
@@ -244,7 +248,9 @@ namespace SourceIdentity
 					cr = ChainReadingOf(g);
 					cr.timeUs = in.timeUs;
 					chainVoted = cr.axis[0].confident || cr.axis[1].confident;
-					if (g.bitDepthOrigin != 0u && g.quantStepCodes > 0.0f && g.effectiveBits > 0.0f)
+					if ((shadow_ || (g.flags & Geometry::kFlagShadow) == 0) &&
+						g.evalSeq >= lastCutSeq_ &&
+						g.bitDepthOrigin != 0u && g.quantStepCodes > 0.0f && g.effectiveBits > 0.0f)
 					{
 						chainQuantStep = g.quantStepCodes;
 						chainEffectiveBits = g.effectiveBits;
@@ -326,18 +332,21 @@ namespace SourceIdentity
 			r.quantStepCodes = (in.quantStepCodes > 0.0f) ? in.quantStepCodes : 1.0f;
 			r.effectiveBits = (in.effectiveBits > 0.0f) ? in.effectiveBits : 10.0f;
 			r.bitDepthOrigin = in.bitDepthOrigin;
-			if (in.bitDepthOrigin == 0u && in.classical.reading && in.effectiveBits > 0.0f)
+			if (!in.sprtActive)
 			{
-				r.effectiveBits = in.effectiveBits;
-				r.quantStepCodes = static_cast<float>(std::exp2(10.0 - static_cast<double>(in.effectiveBits)));
-				r.bitDepthOrigin = 1u;
-			}
-			if (chainBitDepthOrigin != 0u &&
-				(r.bitDepthOrigin == 0u || chainBitDepthOrigin >= 2u || chainQuantStep > r.quantStepCodes))
-			{
-				r.quantStepCodes = chainQuantStep;
-				r.effectiveBits = chainEffectiveBits > 0.0f ? chainEffectiveBits : static_cast<float>(10.0 - std::log2(chainQuantStep));
-				r.bitDepthOrigin = chainBitDepthOrigin;
+				if (in.bitDepthOrigin == 0u && in.classical.reading && in.effectiveBits > 0.0f)
+				{
+					r.effectiveBits = in.effectiveBits;
+					r.quantStepCodes = static_cast<float>(std::exp2(10.0 - static_cast<double>(in.effectiveBits)));
+					r.bitDepthOrigin = 1u;
+				}
+				if (!in.fade && !in.blank && chainBitDepthOrigin != 0u &&
+					(r.bitDepthOrigin == 0u || (chainBitDepthOrigin >= 2u && (r.bitDepthOrigin < 2u || chainQuantStep > r.quantStepCodes))))
+				{
+					r.quantStepCodes = chainQuantStep;
+					r.effectiveBits = chainEffectiveBits > 0.0f ? chainEffectiveBits : static_cast<float>(10.0 - std::log2(chainQuantStep));
+					r.bitDepthOrigin = chainBitDepthOrigin;
+				}
 			}
 			held_.Publish(r);
 			lastResult_ = result;
@@ -375,6 +384,7 @@ namespace SourceIdentity
 		HeldState held_;
 		std::atomic<const Geometry::HeldState*> geometry_{ nullptr };
 		std::atomic<uint64_t> geometryFloor_{ 0 };
+		uint64_t lastCutSeq_ = 0;
 		bool consensusOn_ = false;
 		bool shadow_ = false;
 		double level_ = 1.0;

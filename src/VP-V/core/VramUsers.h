@@ -99,6 +99,7 @@ public:
             if (e.owner == owner && e.user.id == user.id) {
                 const bool same = e.held == heldBytes && e.user.levels == user.levels && e.user.tier == user.tier;
                 e.user = user;
+                e.user.heldBytes = heldBytes;
                 e.held = heldBytes;
                 if (!same)
                     version_.fetch_add(1, std::memory_order_relaxed);
@@ -108,6 +109,7 @@ public:
         Entry e;
         e.owner = owner;
         e.user = user;
+        e.user.heldBytes = heldBytes;
         e.held = heldBytes;
         entries_.push_back(e);
         version_.fetch_add(1, std::memory_order_relaxed);
@@ -192,6 +194,11 @@ public:
                 active_.erase(active_.begin() + static_cast<std::ptrdiff_t>(i));
                 changed = true;
             }
+        for (size_t i = plans_.size(); i-- > 0;)
+            if (plans_[i].owner == owner || plans_[i].host == owner) {
+                plans_.erase(plans_.begin() + static_cast<std::ptrdiff_t>(i));
+                changed = true;
+            }
         if (changed)
             version_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -222,7 +229,7 @@ public:
 
     // D6 #8: live governor-plan publication so sheddable / stepped VRAM users can read CurrentGovernorPlan()->Find(id)
     // and genuinely release memory when the governor reduces or sheds them. Thread-safe.
-    void SetGovernorPlan(const void* owner, std::shared_ptr<const GovernorPlan> plan)
+    void SetGovernorPlan(const void* owner, std::shared_ptr<const GovernorPlan> plan, const void* host = nullptr)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!plan) {
@@ -235,11 +242,12 @@ public:
         }
         for (PlanEntry& p : plans_) {
             if (p.owner == owner) {
+                p.host = host;
                 p.plan = std::move(plan);
                 return;
             }
         }
-        plans_.push_back(PlanEntry{ owner, std::move(plan) });
+        plans_.push_back(PlanEntry{ owner, host, std::move(plan) });
     }
 
     void ClearGovernorPlan(const void* owner)
@@ -247,12 +255,14 @@ public:
         SetGovernorPlan(owner, std::shared_ptr<const GovernorPlan>());
     }
 
-    bool FindGrant(uint16_t id, UserGrant& out) const
+    bool FindGrant(uint16_t id, UserGrant& out, const void* host = nullptr) const
     {
         std::lock_guard<std::mutex> lock(mutex_);
         bool found = false;
         for (const PlanEntry& p : plans_) {
             if (!p.plan)
+                continue;
+            if (host != nullptr && p.host != nullptr && p.host != host)
                 continue;
             const UserGrant* g = p.plan->Find(id);
             if (!g)
@@ -269,16 +279,16 @@ public:
         return found;
     }
 
-    bool IsShed(uint16_t id) const
+    bool IsShed(uint16_t id, const void* host = nullptr) const
     {
         UserGrant g;
-        return FindGrant(id, g) && (g.shed || (g.reduced && g.bytes == 0));
+        return FindGrant(id, g, host) && (g.shed || (g.reduced && g.bytes == 0));
     }
 
-    bool IsReduced(uint16_t id) const
+    bool IsReduced(uint16_t id, const void* host = nullptr) const
     {
         UserGrant g;
-        return FindGrant(id, g) && g.reduced;
+        return FindGrant(id, g, host) && g.reduced;
     }
 
     // W2-C1 (B9): the last DXGI budget reading of an adapter (by LUID), so the motion engine's once-a-second reading also serves
@@ -417,6 +427,7 @@ private:
     };
     struct PlanEntry {
         const void* owner = nullptr;
+        const void* host = nullptr;
         std::shared_ptr<const GovernorPlan> plan;
     };
 

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
 
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
+
 // VP-V DIV-AN-01 (either/or; merge 2026-10-31): the limited (studio) analysis code domain.
 // Domain logic moved out of Bill's AnalysisLumaSource (M2 footprint, behaviour-free: the
 // arithmetic, evaluation order and integer widths are exactly what lived in
@@ -155,7 +157,8 @@ namespace Vpv { namespace AnalysisDomain
 	// range (fullRangeYuv) Sample() maps their codes, so they are decoded like every other format.
 	inline bool NeedsLumaPlane(const VpvAnalysisLumaSource& source)
 	{
-		const bool planeFormat = source.format == AnalysisLumaFormat::P010 || source.format == AnalysisLumaFormat::P210 ||
+		const bool planeFormat = (source.format == AnalysisLumaFormat::P010 && source.encoding != Vpv::FileEncoding::kNv12) ||
+			source.format == AnalysisLumaFormat::P210 ||
 			source.format == AnalysisLumaFormat::DecodedDolbyVision422;
 		return source.IsValid() && !(planeFormat && !source.fullRangeYuv);
 	}
@@ -205,5 +208,12 @@ namespace Vpv { namespace AnalysisDomain
 		for (int code = 0; code < 1024; ++code)
 			map[static_cast<size_t>(code)] = full ? FullLumaToLimited(code, 1) : static_cast<uint16_t>(code);
 		return map;
+	}
+
+	inline double NormalizedBlackLevel(const VpvAnalysisLumaSource& source, uint32_t codeMaximum)
+	{
+		if (source.CodesFullRange() || codeMaximum == 0u)
+			return 0.0;
+		return 16.0 * static_cast<double>(codeMaximum + 1u) / 256.0 / static_cast<double>(codeMaximum);
 	}
 } }

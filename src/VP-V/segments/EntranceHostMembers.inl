@@ -433,7 +433,8 @@ bool VpvHostAccess::DrawFrame(
 	// D6 #4: keep hooks unmerged through TryDrawRepeat, contrast-recovery warmup contract inspection,
 	// and RenderCrossfadeMix hook edits; apply OutputSegments::Merger::Scope strictly at leaf renders.
 	// WP-24 repeat reuse, call 2 of 3 (upstreamable): a reusable repeat runs the OUTPUT stage only.
-	if (s.repeatReuse.TryDrawRepeat(s.repeatReuse.Key(), s.renderer, destWithToast, parameters))
+	if (!s.contrastRecoveryWarmupHeld && !s.contrastRecoveryWarmup.Pending() &&
+		s.repeatReuse.TryDrawRepeat(s.repeatReuse.Key(), s.renderer, destWithToast, parameters))
 		return true;
 	// L2 Stage B: RAII guard restores parameters.color_map_params on every exit path from DrawFrame.
 	struct ColorMapRestore
@@ -461,6 +462,7 @@ bool VpvHostAccess::DrawFrame(
 					parameters.hooks, parameters.num_hooks, s.outputEncodingRepair.Get(),
 					wantActive, s.temporalRenderer.Active(), wantRecovery);
 			});
+		s.contrastRecoveryWarmupHeld = crWarm.hold;
 		if (crWarm.hold)
 		{
 			s.contrastRecoveryHeldColorMap = *parameters.color_map_params;

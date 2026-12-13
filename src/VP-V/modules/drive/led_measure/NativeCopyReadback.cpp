@@ -224,15 +224,17 @@ if (p.x < d.x && p.y < d.y) {
 		compute.dispatch_size[2] = 1;
 		if (!pl_dispatch_compute(m_dispatch, &compute))
 			return false;
-		m_native->Queue(slot);
-		// GEM-135 (AB1#3): defer flush so multiple Start() calls in a frame batch into ONE pl_gpu_flush(m_gpu).
-		m_pendingFlush = true;
+		m_native->QueueDeferred(slot);
+		// GEM-135 (AB1#3) + P1-19: when FrameQuiet is armed/flushing, EndFrame() owns the single post-present flush.
+		const auto& deferred = DeferredCopies::ForThisThread();
+		m_pendingFlush = !(deferred.Armed() || deferred.Flushing());
 		return true;
 	}
 
 	bool NativeCopyReadback::FlushPending()
 	{
-		if (!m_pendingFlush || !m_gpu)
+		const auto& deferred = DeferredCopies::ForThisThread();
+		if (!m_pendingFlush || !m_gpu || deferred.Armed() || deferred.Flushing())
 			return false;
 		pl_gpu_flush(m_gpu);   // submit all queued passes and copies in one batch; never waits
 		m_pendingFlush = false;

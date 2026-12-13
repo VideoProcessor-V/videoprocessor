@@ -237,17 +237,22 @@ namespace Vpv
 			}
 			// PHASE 1: the pathway fact, after the fan-out (a module's SettingsApplied handler compares the old fact
 			// with the new f.code).
-			if (f.kind == RE::Lifecycle::SettingsApplied && f.host && !NoteOriginalPathway(f.host, f.code != 0))
+			if (f.kind == RE::Lifecycle::SettingsApplied && f.host)
 			{
-				// T-AR3-N4: an unrecorded fact reads as "VP-V" for every gated call (the safe direction for a missed
-				// Original switch is NOT this one), so it is counted and surfaced, never silent.
-				pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
-				try
+				if (f.code != 0)
+					ForgetCurrentFrame(f.host);
+				if (!NoteOriginalPathway(f.host, f.code != 0))
 				{
-					std::vector<std::string> none;
-					OnStatus(f, RE::StatusKind::WorkerFault, none, "hub", "pathway table full: the Original-pathway gate was not recorded for this renderer");
+					// T-AR3-N4: an unrecorded fact reads as "VP-V" for every gated call (the safe direction for a missed
+					// Original switch is NOT this one), so it is counted and surfaced, never silent.
+					pathwayRefusals_.fetch_add(1, std::memory_order_relaxed);
+					try
+					{
+						std::vector<std::string> none;
+						OnStatus(f, RE::StatusKind::WorkerFault, none, "hub", "pathway table full: the Original-pathway gate was not recorded for this renderer");
+					}
+					catch (...) {}
 				}
-				catch (...) {}
 			}
 			// Released only for this host: a replacement renderer's state is untouched.
 			if ((f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown) && f.host)

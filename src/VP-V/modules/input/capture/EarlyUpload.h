@@ -76,6 +76,10 @@ public:
 	// upload queued first; nullptr on failure. Call Used after queuing the GPU
 	// work that reads it (every time it is read).
 	pl_tex Acquire(Slot& slot);
+	// Frame-quiet-aware render-thread acquire: when DeferredCopies is armed, checks
+	// uploadedFence->GetCompletedValue() on the CPU without issuing renderContext->Wait.
+	// Sets *uploadPendingOut = true and returns nullptr when the upload fence has not retired yet.
+	pl_tex AcquireQuietAware(Slot& slot, bool* uploadPendingOut = nullptr);
 	void Used(Slot& slot);
 
 	// refs/105 phase 5a (owner O3: one decode = one upload + one recipe per device): a SECOND reader of the same
@@ -93,6 +97,7 @@ public:
 	// with a GPU wait for its upload queued first on the reader's immediate context; nullptr on failure. From here the
 	// slot is held for the reader until UsedReader (call it after queuing the GPU work that reads it).
 	ID3D11Texture2D* AcquireReader(Slot& slot);
+	CComPtr<ID3D11Texture2D> AcquireReaderShared(Slot& slot);
 	void UsedReader(Slot& slot);
 	// The reuse law (unit-tested): free of payloads, the render side's last release complete, and - with a reader
 	// attached - the reader's last release complete (kReaderPending: acquired, not yet released).
@@ -145,6 +150,9 @@ private:
 	void DetachReaderLocked();               // lifecycle and lock held
 	void Return(int index);
 	bool MakeTexture(Entry& e, size_t rowBytes, int height);
+	ID3D11Texture2D* AcquireReaderImplLocked(Slot& slot);   // lock held
+	static void FlushDeferredReleaseThunk(void* owner, int slot);
+	void FlushDeferredRelease();
 
 	pl_gpu gpu = nullptr;
 	CComPtr<ID3D11Device> renderDevice;
@@ -155,6 +163,8 @@ private:
 	CComPtr<ID3D11Fence> uploadedFenceR, releasedFenceR;             // opened on the render device
 	uint64_t nextUploadValue = 0;                                    // conversion thread
 	uint64_t nextReleaseValue = 0;                                   // render thread
+	std::shared_ptr<int> quietAlive;                                 // invalidated in CloseLocked before renderContext.Release()
+	uint64_t pendingQuietReleaseValue = 0;                           // highest deferred release value (guarded by `lock`)
 	// refs/105 5a second reader (guarded by `lock`).
 	CComPtr<ID3D11Device1> readerDevice;
 	CComPtr<ID3D11DeviceContext4> readerContext;

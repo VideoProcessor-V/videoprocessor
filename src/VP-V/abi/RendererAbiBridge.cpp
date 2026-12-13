@@ -7,6 +7,7 @@
 #include <VP-V/modules/control/renderer/VpvRenderer.h>
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvActivityToastInterface.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/abi/VpvAttachGate.h>
 #include <VP-V/abi/VpvHdr10PlusInterface.h>
 #include <VP-V/abi/VpvHdrVetoSceneInterface.h>
@@ -71,6 +72,7 @@ namespace Vpv
 		public:
 			explicit LibplaceboAbiBridge(Renderer& renderer)
 				: activityToast_(renderer)
+				, activityToastHostId_(renderer)
 				, hdrVetoScene_(renderer)
 				, hdr10PlusSideData_(renderer)
 				, inner_(renderer)
@@ -81,6 +83,8 @@ namespace Vpv
 			{
 				if (iid && std::strcmp(iid, IVpvActivityToast::Iid()) == 0)
 					return static_cast<IVpvActivityToast*>(&activityToast_);
+				if (iid && std::strcmp(iid, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid) == 0)
+					return static_cast<Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId*>(&activityToastHostId_);
 				if (iid && std::strcmp(iid, IVpvHdrVetoScene::Iid()) == 0)
 					return static_cast<IVpvHdrVetoScene*>(&hdrVetoScene_);
 				if (iid && std::strcmp(iid, IVpvHdr10PlusSideData::Iid()) == 0)
@@ -99,6 +103,16 @@ namespace Vpv
 				bool GetSnapshot(VpvActivityToast::LiveActivitySnapshot& snapshot) const override
 				{
 					return VpvHostAccess::GetActivityToastSnapshot(renderer, snapshot);
+				}
+				LibplaceboVideoRenderer& renderer;
+			};
+
+			struct ActivityToastHostIdImpl final : Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId
+			{
+				explicit ActivityToastHostIdImpl(LibplaceboVideoRenderer& r) : renderer(r) {}
+				uint64_t GetHostInstanceId() const override
+				{
+					return VpvHostAccess::GetActivityToastHostInstanceId(renderer);
 				}
 				LibplaceboVideoRenderer& renderer;
 			};
@@ -144,6 +158,7 @@ namespace Vpv
 			};
 
 			ActivityToastImpl activityToast_;
+			ActivityToastHostIdImpl activityToastHostId_;
 			HdrVetoSceneImpl hdrVetoScene_;
 			Hdr10PlusSideDataImpl hdr10PlusSideData_;
 			RendererAbiBridgeT<Renderer> inner_;

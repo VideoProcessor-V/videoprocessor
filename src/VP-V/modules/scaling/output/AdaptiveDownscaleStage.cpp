@@ -8,6 +8,7 @@
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
+#include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
 #include <VP-V/modules/motion/estimation/P3FieldFill.h>
 #include <VP-V/modules/output/dither/CustomHookChain.h>
@@ -61,15 +62,35 @@ namespace AdaptiveDownscaleStage
 			const int delivW = fieldRasterW > 0 ? fieldRasterW : (symCropW > cropW ? symCropW : cropW);
 			const int delivH = fieldRasterH > 0 ? fieldRasterH : (symCropH > cropH ? symCropH : cropH);
 
-			// T3-02: acquire P14g kSourceGeometry (sourceNyquistGate) and P14 kSourceIdentity (quantStepNorm)
-			// even when motion vectors are off, unavailable, or 60fps so faithfulScaler and wBase stay protected.
+			// T3-02: read P14g kSourceGeometry (sourceNyquistGate) and P14 kSourceIdentity (quantStepNorm)
+			// from the bound SourceResolutionMonitor HeldState (falling back to SkeletonMemo only when an explicit
+			// test owner fill is registered) so faithfulScaler and wBase stay protected.
 			if (!host.acquire)
 			{
+				const bool wasRebased = (frame.rebaseFactor < 1.0 - 1e-6 || frame.rebaseFactorX < 1.0 - 1e-6);
 				const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
-				if (fm.Valid())
+				const SourceResolutionMonitor::Monitor* mon = SourceResolutionMonitor::CurrentRenderMonitor();
+				if (mon != nullptr)
 				{
-					const bool wasRebased = (frame.rebaseFactor < 1.0 - 1e-6 || frame.rebaseFactorX < 1.0 - 1e-6);
-					if (!wasRebased && delivW > 0 && delivH > 0)
+					const uint64_t seq = fm.Valid() ? fm.seq : 0u;
+					const SourceResolutionMonitor::Monitor::ScalingForensics sf =
+						mon->ReadScalingForensics(seq, delivW, delivH, cropW, cropH);
+					if (!wasRebased && sf.haveCodedRatio)
+					{
+						motion.sourceNyquistGate = HybridBlend::SourceNyquistGate(sf.codedRatioX, sf.codedRatioY, (std::max)(2, sharpRadius));
+						hasAnyState = true;
+					}
+					if (sf.haveQuantStep)
+					{
+						motion.quantStepNorm = sf.quantStepCodes10 / 1023.0f;
+						motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(sf.quantStepCodes10) / (1023.0 * std::sqrt(12.0))));
+						hasAnyState = true;
+					}
+				}
+				else if (fm.Valid())
+				{
+					if (!wasRebased && delivW > 0 && delivH > 0 &&
+						fm.memo->HasOwnerFill(VpSkeleton::kSourceGeometry, VpSkeleton::AcquireForm::Cpu))
 					{
 						const VpSkeleton::AcquireResult rg = fm.memo->Acquire(VpSkeleton::kSourceGeometry, fm.seq, VpSkeleton::AcquireForm::Cpu);
 						SourceGeometry::Record gRec{};
@@ -77,7 +98,8 @@ namespace AdaptiveDownscaleStage
 						{
 							SourceGeometry::Packed gPacked{};
 							std::memcpy(gPacked.bytes, rg.cpu, (std::min)(rg.cpuBytes, sizeof(gPacked.bytes)));
-							if (SourceGeometry::Unpack(gPacked, gRec))
+							if (SourceGeometry::Unpack(gPacked, gRec) &&
+								(gRec.flags & SourceIdentity::Geometry::kFlagShadow) == 0u)
 							{
 								SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
 								if (!cg.AnyConfident() && (delivW != cropW || delivH != cropH) && cropW > 0 && cropH > 0)
@@ -92,18 +114,24 @@ namespace AdaptiveDownscaleStage
 							}
 						}
 					}
-					const VpSkeleton::AcquireResult ri = fm.memo->Acquire(VpSkeleton::kSourceIdentity, fm.seq, VpSkeleton::AcquireForm::Cpu);
-					SourceIdentity::Record idRec{};
-					if (ri.Ok() && ri.cpu != nullptr && ri.cpuBytes >= sizeof(SourceIdentity::Packed))
+					if (fm.memo->HasOwnerFill(VpSkeleton::kSourceIdentity, VpSkeleton::AcquireForm::Cpu))
 					{
-						SourceIdentity::Packed idPacked{};
-						std::memcpy(idPacked.bytes, ri.cpu, sizeof(idPacked.bytes));
-						if (SourceIdentity::Unpack(idPacked, idRec) &&
-							idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+						const VpSkeleton::AcquireResult ri = fm.memo->Acquire(VpSkeleton::kSourceIdentity, fm.seq, VpSkeleton::AcquireForm::Cpu);
+						SourceIdentity::Record idRec{};
+						if (ri.Ok() && ri.cpu != nullptr && ri.cpuBytes >= sizeof(SourceIdentity::Packed))
 						{
-							motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
-							motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
-							hasAnyState = true;
+							SourceIdentity::Packed idPacked{};
+							std::memcpy(idPacked.bytes, ri.cpu, sizeof(idPacked.bytes));
+							if (SourceIdentity::Unpack(idPacked, idRec) &&
+								(idRec.flags & SourceIdentity::kFlagConsensusOn) != 0u &&
+								(idRec.flags & SourceIdentity::kFlagShadow) == 0u &&
+								idRec.maxAgeUs > 0 && idRec.bitDepthOrigin != 0u &&
+								idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+							{
+								motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
+								motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
+								hasAnyState = true;
+							}
 						}
 					}
 				}

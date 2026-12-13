@@ -41,6 +41,7 @@
 // (FactsOfStage).
 
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SourceRingFeed.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/core/hub/HostSlots.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
@@ -257,7 +258,7 @@ namespace Vpv
 				return Offer(host, s);
 			}
 			// Records the active source-luma bit-depth/system layout known before the first Entrance (e.g. DejudderPolicyRunnerHost).
-			static void NoteHostLayout(const void* host, int width, int height, int colorDepth, int bitShift, bool bt2020)
+			static void NoteHostLayout(const void* host, int width, int height, int colorDepth, int bitShift, bool bt2020, bool bt601 = false)
 			{
 				if (!host || width <= 0 || height <= 0 || colorDepth <= 0)
 					return;
@@ -265,7 +266,9 @@ namespace Vpv
 				if (!h)
 					return;
 				const int effShift = bitShift >= 0 ? bitShift : 0;
-				const pl_color_system effSys = bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
+				const pl_color_system effSys = bt2020
+					? PL_COLOR_SYSTEM_BT_2020_NC
+					: (bt601 ? PL_COLOR_SYSTEM_BT_601 : PL_COLOR_SYSTEM_BT_709);
 				std::lock_guard<std::mutex> lock(h->m);
 				if (h->lastLumaLayoutValid && h->lastLumaW == width && h->lastLumaH == height &&
 					h->lastLumaSourceBits == colorDepth && h->lastLumaBits.bit_shift == effShift && h->lastLumaSys == effSys)
@@ -455,10 +458,11 @@ namespace Vpv
 			// THE P13 owner fill (GPU form, hybrid view-or-owned, render thread):
 			//   Case (i):  offered render-frame planes or stage picture -> Scope::Frame, 0 bytes (MEMO-T9 intact).
 			//   Case (ii): queued frame in SourceRing (PeekAttached + SourceUnpackGpu) -> Scope::Window, memo-owned R16 (SA10).
-			static VpSkeleton::OwnerFill MakeOwnerFill()
+			static VpSkeleton::OwnerFill MakeOwnerFill(uint64_t reserveBytes = 0)
 			{
 				VpSkeleton::OwnerFill f;
 				f.variantAxes = kAxes;
+				f.reserveBytes = reserveBytes;
 				f.view = false;
 				f.hybridViewOrOwned = true;
 				f.frameScoped = true;
@@ -568,7 +572,10 @@ namespace Vpv
 			{
 				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown
 					|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
+				{
 					SourcePlanes::Forget(f.host);
+					SyncReserve(f.host, 0);
+				}
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
@@ -580,20 +587,46 @@ namespace Vpv
 				if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::Entrance)
 					return false;
 				EnsureRegistered();
+				const bool original = Hub::ExtensionHub::Instance().OriginalPathway(c.host);
 				if (c.phase == RE::FramePhase::Begin)
 					SourcePlanes::BeginFrame(c.host);
-				else if (c.image != nullptr && c.seq >= 0 && !Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				else if (c.image != nullptr && c.seq >= 0 && !original)
 					SourcePlanes::OfferFrame(c.host, uint64_t(c.seq), c.generation, *c.image);
+				if (original)
+				{
+					SyncReserve(c.host, 0);
+				}
+				else if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> ring = VpSkeleton::SourceRingFeeds::Find(c.host))
+				{
+					if (ring->Wanted())
+					{
+						int w = c.width;
+						int h = c.height;
+						if ((w <= 0 || h <= 0) && c.image != nullptr && c.image->num_planes > 0 && c.image->planes[0].texture != nullptr)
+						{
+							w = c.image->planes[0].texture->params.w;
+							h = c.image->planes[0].texture->params.h;
+						}
+						if (w > 0 && h > 0)
+						{
+							const uint64_t wantReserve = uint64_t(w) * uint64_t(h) * (ring->ChromaAheadWanted() ? 4u : 2u);
+							SyncReserve(c.host, wantReserve);
+						}
+					}
+				}
 				return false;
 			}
 			bool Registered() const { return registered_.load(std::memory_order_acquire); }
 			// Registers the P13 fill through the skeleton found by the hub (tests pass their own demand).
 			bool EnsureRegistered(Skeleton::IExternalDemand* demand = nullptr)
 			{
+				if (demand != nullptr)
+					demand_ = demand;
 				if (registered_.load(std::memory_order_acquire))
 					return true;
 				if (demand == nullptr)
-					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+					demand = demand_ != nullptr ? demand_
+						: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
 					return false;
 				const VpSkeleton::SkeletonMemo::Registration r =
@@ -604,7 +637,46 @@ namespace Vpv
 				return ok;
 			}
 		private:
+			void SyncReserve(const void* host, uint64_t wantReserve, Skeleton::IExternalDemand* demand = nullptr)
+			{
+				uint64_t target = 0;
+				{
+					std::lock_guard<std::mutex> lock(reserveMutex_);
+					bool found = false;
+					for (auto& kv : hostReserves_)
+					{
+						if (kv.first == host)
+						{
+							kv.second = wantReserve;
+							found = true;
+							break;
+						}
+					}
+					if (!found && host != nullptr && wantReserve > 0)
+						hostReserves_.push_back(std::make_pair(host, wantReserve));
+					for (size_t i = hostReserves_.size(); i-- > 0;)
+						if (hostReserves_[i].second == 0)
+							hostReserves_.erase(hostReserves_.begin() + static_cast<std::ptrdiff_t>(i));
+					for (const auto& kv : hostReserves_)
+						if (kv.second > target)
+							target = kv.second;
+					if (target == configuredReserve_)
+						return;
+					configuredReserve_ = target;
+				}
+				if (!registered_.load(std::memory_order_acquire))
+					return;
+				if (demand == nullptr)
+					demand = demand_ != nullptr ? demand_
+						: static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				if (demand != nullptr)
+					demand->ReplaceOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill(target));
+			}
 			std::atomic<bool> registered_{ false };
+			Skeleton::IExternalDemand* demand_ = nullptr;
+			std::mutex reserveMutex_;
+			std::vector<std::pair<const void*, uint64_t>> hostReserves_;
+			uint64_t configuredReserve_ = 0;
 		};
 
 		// Start-up only (HubBootstrap), after the skeleton module; idempotent.

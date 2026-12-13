@@ -53,6 +53,18 @@ public:
             Reset();
         // A frame missing without a flagged gap (the fit assumes consecutive frames): an interval
         // beyond 1.5 periods of the window's own rate restarts it (audit 2026-10-31).
+        else if (m_count == 2)
+        {
+            const double dtPrev = SpanSeconds();
+            const double dtNow = seconds - Newest();
+            if (dtNow > 1.5 * dtPrev)
+                Reset();
+            else if (dtPrev > 1.5 * dtNow && !m_times.empty())
+            {
+                m_head = (m_head + 1) % m_times.size();
+                --m_count;
+            }
+        }
         else if (m_count >= 3 && seconds - Newest() > 1.5 * SpanSeconds() / static_cast<double>(m_count - 1))
             Reset();
         const size_t cap = m_times.size();
@@ -62,7 +74,7 @@ public:
         else
             m_head = (m_head + 1) % cap;
         // Older than the window: dropped (the newest always stays).
-        while (m_count > 2 && seconds - m_times[m_head] > m_window)
+        while (m_count > 0 && seconds - m_times[m_head] > m_window)
         {
             m_head = (m_head + 1) % cap;
             --m_count;

@@ -44,11 +44,36 @@ namespace
 
 namespace VpvLvrHelpers
 {
+	void RestoreBillParamsForOriginalPathway(VpvHostAccess::ImplState& s)
+	{
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+		s.renderParams.output_fbo_float32 = false;
+#endif
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+		s.bill.colorMapParams.vpv_identity_pq_passthrough = false;
+#endif
+		if (!s.debandYieldedToVp && s.billDebandCaptured && s.hasBillDebandGrain &&
+			s.renderParams.deband_params == &s.debandParams)
+		{
+			s.debandParams.grain = s.billDebandGrain;
+		}
+		if (s.vpvChromaOverrideApplied)
+		{
+			std::string err;
+			Vpv::RenderParameters::ApplyBillChromaUpscaler(
+				s.preOverrideBillChromaUpscaler, s.renderParams, err);
+			s.vpvChromaOverrideApplied = false;
+		}
+		FrameQuiet::Deferred::ForThisThread().OriginalFrame(s.d3d11 ? s.d3d11->gpu : nullptr);
+		s.SyncFallback(FallbackCatalog::NativeReadback(0, 0));
+	}
+
 	// Original restores Bill's projected deband exactly (the snapshot), never the VP-V-graded grain.
 	void ApplyVpvSettingsToImpl(
 		VpvHostAccess::ImplState& s,
 		const RendererSettingsExtension& nextVpv)
 	{
+		const bool wasOriginal = s.pipelineSlots.OriginalPathway();
 		RendererSettingsExtension effectiveVpv = nextVpv;
 		if (s.unattachedOriginalLock.load(std::memory_order_acquire))
 		{
@@ -80,6 +105,20 @@ namespace VpvLvrHelpers
 		s.RefreshDebandYield(s.pipelineSlots.OriginalPathway());
 		if (!s.pipelineSlots.OriginalPathway())
 		{
+			if (wasOriginal)
+			{
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				s.renderParams.output_fbo_float32 = true;
+#endif
+				if (!s.preOverrideBillChromaUpscaler.empty() &&
+					s.activeSettings.chromaUpscaler != s.preOverrideBillChromaUpscaler)
+				{
+					std::string err;
+					if (Vpv::RenderParameters::ApplyBillChromaUpscaler(
+						s.activeSettings.chromaUpscaler, s.renderParams, err))
+						s.vpvChromaOverrideApplied = true;
+				}
+			}
 			Vpv::RenderParameters::ApplySaturation(
 				s.vpvSettings.saturation,
 				s.colorAdjustment,
@@ -101,9 +140,11 @@ namespace VpvLvrHelpers
 			}
 			s.ApplyYieldedDebandGrainPolicy();
 		}
-		else if (s.renderParams.color_adjustment == &s.colorAdjustment)
+		else
 		{
-			s.renderParams.color_adjustment = nullptr;
+			if (s.renderParams.color_adjustment == &s.colorAdjustment)
+				s.renderParams.color_adjustment = nullptr;
+			RestoreBillParamsForOriginalPathway(s);
 		}
 		s.vpv.calibration.calibrationStatusAvailable = false;
 		s.edgeBlanking = s.vpvSettings.edgeBlanking;
@@ -590,6 +631,12 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 	else if (staging.hasLastLoaded)
 	{
 		s.hasLockedBillChromaUpscaler = false;
+		if (staging.hasPreOverrideBillSettings)
+		{
+			s.preOverrideBillChromaUpscaler = staging.preOverrideChromaUpscaler;
+			s.vpvChromaOverrideApplied = !staging.lastLoaded.pipelineOriginalPathway &&
+				s.activeSettings.chromaUpscaler != staging.preOverrideChromaUpscaler;
+		}
 		std::atomic_store(&s.customShaderParams, staging.customShaderParams);
 		VpvLvrHelpers::ApplyVpvSettingsToImpl(s, staging.lastLoaded);
 		staging.hasLastLoaded = false;
@@ -981,14 +1028,30 @@ void VpvHostAccess::OnQueueFramePolicyUpdated(LibplaceboVideoRenderer& r)
 {
 	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
 	{
+		size_t desiredDepth = 0;
+		{
+			std::lock_guard<std::mutex> lock(r.m_queueMutex);
+			desiredDepth = r.m_frameQueueDesiredDepth;
+		}
 		s->earlyUploadQueueTarget.store(
-			r.m_frameQueueDesiredDepth,
+			desiredDepth,
 			std::memory_order_release);
 	}
 }
 
 void VpvHostAccess::OnFrameQueueMaxSizeUpdated(LibplaceboVideoRenderer& r)
 {
+	if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get()))
+	{
+		size_t desiredDepth = 0;
+		{
+			std::lock_guard<std::mutex> lock(r.m_queueMutex);
+			desiredDepth = r.m_frameQueueDesiredDepth;
+		}
+		s->earlyUploadQueueTarget.store(
+			desiredDepth,
+			std::memory_order_release);
+	}
 	if (RendererState* rs = VpvHostStore::FindRenderer(&r))
 		rs->m_fileSlotGate.Notify();
 }

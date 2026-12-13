@@ -631,24 +631,45 @@ namespace CodingEvidence
 		return true;
 	}
 
-	void Hub::Stage(uint64_t seq, std::shared_ptr<const TilePack> pack)
+	void Hub::Stage(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq, std::shared_ptr<const TilePack> pack)
 	{
 		std::lock_guard<std::mutex> g(mutex_);
-		staged_[seq] = std::move(pack);
-		while (staged_.size() > 8) staged_.erase(staged_.begin());   // bounded: the oldest unclaimed pack is dropped first
+		const StagedKey key{ memoKey, seq };
+		const bool existed = staged_.find(key) != staged_.end();
+		staged_[key] = std::move(pack);
+		if (!existed)
+			stagedOrder_.push_back(key);
+		size_t perMemo = 0u;
+		for (const auto& kv : staged_)
+			if (kv.first.first == memoKey)
+				++perMemo;
+		while (perMemo > 8u)
+		{
+			auto it = staged_.lower_bound(StagedKey{ memoKey, 0u });
+			if (it == staged_.end() || it->first.first != memoKey)
+				break;
+			staged_.erase(it);
+			--perMemo;
+		}
+		while (staged_.size() > 64u && !stagedOrder_.empty())
+		{
+			const StagedKey oldest = stagedOrder_.front();
+			stagedOrder_.pop_front();
+			staged_.erase(oldest);
+		}
 	}
 
-	std::shared_ptr<const TilePack> Hub::Staged(uint64_t seq) const
+	std::shared_ptr<const TilePack> Hub::Staged(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq) const
 	{
 		std::lock_guard<std::mutex> g(mutex_);
-		const auto it = staged_.find(seq);
+		const auto it = staged_.find(StagedKey{ memoKey, seq });
 		return it == staged_.end() ? nullptr : it->second;
 	}
 
-	void Hub::Unstage(uint64_t seq)
+	void Hub::Unstage(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq)
 	{
 		std::lock_guard<std::mutex> g(mutex_);
-		staged_.erase(seq);
+		staged_.erase(StagedKey{ memoKey, seq });
 	}
 
 	bool Hub::AcquireTiles(const void* host, uint64_t seq, std::shared_ptr<const TilePack> pack, std::vector<TileMeasure>& tiles, std::string& why)
@@ -666,9 +687,9 @@ namespace CodingEvidence
 			why = "no skeleton memo";
 			return false;
 		}
-		Stage(seq, std::move(pack));
+		Stage(memo.get(), seq, std::move(pack));
 		const VpSkeleton::AcquireResult r = memo->Acquire(VpSkeleton::kCodingEvidence, seq, VpSkeleton::AcquireForm::Cpu);
-		Unstage(seq);
+		Unstage(memo.get(), seq);
 		if (!r.Ok() || r.cpu == nullptr)
 		{
 			why = VpSkeleton::Token(r.cause);
@@ -687,8 +708,9 @@ namespace CodingEvidence
 		VpSkeleton::OwnerFill f;
 		f.keepFrames = keepFrames;
 		Hub* h = &hub;
-		f.fill = [h](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
-			const std::shared_ptr<const TilePack> pack = h->Staged(req.seq);
+		f.fill = [h](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
+			std::shared_ptr<const TilePack> pack = h->Staged(&memo, req.seq);
+			if (!pack) pack = h->Staged(nullptr, req.seq);
 			std::vector<TileMeasure> tiles;
 			if (!pack || pack->tiles <= 0 || !MeasurePack(*pack, tiles))
 				return false;   // nothing staged for this frame: declined (visible)
@@ -713,11 +735,11 @@ namespace CodingEvidence
 			return (std::min)(codeMax, (std::max)(0, v));
 		}
 
-		inline uint64_t BoundarySteps1D(int span, int period)
+		inline uint64_t BoundaryStepsInRange1D(int lo, int hi, int period)
 		{
-			if (span <= 1 || period <= 0)
+			if (hi - lo <= 1 || lo < 0 || period <= 0)
 				return 0u;
-			return static_cast<uint64_t>((span - 1) / period);
+			return static_cast<uint64_t>((hi - 1) / period - lo / period);
 		}
 	}
 
@@ -808,11 +830,11 @@ namespace CodingEvidence
 
 		const uint64_t cntAll = static_cast<uint64_t>(picW > 1 ? picW - 1 : 0) * static_cast<uint64_t>(picH)
 			+ static_cast<uint64_t>(picH > 1 ? picH - 1 : 0) * static_cast<uint64_t>(picW);
-		const uint64_t cntB8 = BoundarySteps1D(picW, 8) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 8) * static_cast<uint64_t>(picW);
-		const uint64_t cntB12 = BoundarySteps1D(picW, 12) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 12) * static_cast<uint64_t>(picW);
-		const uint64_t cntB16 = BoundarySteps1D(picW, 16) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 16) * static_cast<uint64_t>(picW);
-		const uint64_t cntB24 = BoundarySteps1D(picW, 24) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 24) * static_cast<uint64_t>(picW);
-		const uint64_t cntB48 = BoundarySteps1D(picW, 48) * static_cast<uint64_t>(picH) + BoundarySteps1D(picH, 48) * static_cast<uint64_t>(picW);
+		const uint64_t cntB8 = BoundaryStepsInRange1D(loX, hiX, 8) * static_cast<uint64_t>(picH) + BoundaryStepsInRange1D(loY, hiY, 8) * static_cast<uint64_t>(picW);
+		const uint64_t cntB12 = BoundaryStepsInRange1D(loX, hiX, 12) * static_cast<uint64_t>(picH) + BoundaryStepsInRange1D(loY, hiY, 12) * static_cast<uint64_t>(picW);
+		const uint64_t cntB16 = BoundaryStepsInRange1D(loX, hiX, 16) * static_cast<uint64_t>(picH) + BoundaryStepsInRange1D(loY, hiY, 16) * static_cast<uint64_t>(picW);
+		const uint64_t cntB24 = BoundaryStepsInRange1D(loX, hiX, 24) * static_cast<uint64_t>(picH) + BoundaryStepsInRange1D(loY, hiY, 24) * static_cast<uint64_t>(picW);
+		const uint64_t cntB48 = BoundaryStepsInRange1D(loX, hiX, 48) * static_cast<uint64_t>(picH) + BoundaryStepsInRange1D(loY, hiY, 48) * static_cast<uint64_t>(picW);
 		const double floorCodes = 0.25 * static_cast<double>(law.axisScale);
 
 		auto contrast = [floorCodes](double bSum, uint64_t bCnt, double inSum, uint64_t inCnt) -> double {
@@ -891,10 +913,10 @@ namespace CodingEvidence
 				uint32_t hash = 2166136261u;
 				for (int y = a0y; y < a1y; ++y)
 				{
-					const uint32_t upy = static_cast<uint32_t>(y - loY);
+					const uint32_t upy = static_cast<uint32_t>(y);
 					for (int x = a0x; x < a1x; ++x)
 					{
-						const uint32_t upx = static_cast<uint32_t>(x - loX);
+						const uint32_t upx = static_cast<uint32_t>(x);
 						const int cc = NativeCodeFromQ6(sampleQ6(x, y), law.scaleFromQ6, law.codeMax);
 						hash = (hash ^ static_cast<uint32_t>(cc)) * 16777619u;
 						if (x + 1 < hiX)

@@ -70,6 +70,8 @@ namespace VpNets
 	{
 		std::string name;
 		bool isInt = false;
+		bool hasMinimum = false;
+		bool hasMaximum = false;
 		double minimum = 0.0, maximum = 0.0, defaultValue = 0.0;
 	};
 

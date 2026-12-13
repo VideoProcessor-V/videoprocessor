@@ -296,7 +296,10 @@ namespace VpNets
 			st.push_back(static_cast<float>(v));
 		}
 		if (st.size() != 1) return fail("malformed stack");
-		result = static_cast<int>(std::round(st[0]));   // roundf: half away from zero
+		const float rounded = std::round(st[0]);   // roundf: half away from zero
+		if (!std::isfinite(rounded) || rounded < 1.0f || rounded > 32768.0f)
+			return fail("result out of range");
+		result = static_cast<int>(rounded);
 		return true;
 	}
 }

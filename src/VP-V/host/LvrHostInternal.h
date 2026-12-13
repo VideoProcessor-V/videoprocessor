@@ -102,6 +102,7 @@
 #include <VP-V/modules/control/skeleton/SceneRecordReader.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
+#include <VP-V/modules/input/source_analysis/FrameQuiet.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 #include <PresentationConfig.h>

@@ -112,7 +112,7 @@ public:
     void Reset()
     {
         for (size_t i = 0; i < slots_.size(); ++i) {
-            if (device_ != nullptr && slots_[i].state == State::Ready)
+            if (device_ != nullptr && slots_[i].state != State::Free)
                 device_->Discard(int(i));
             slots_[i].state = State::Free;
             slots_[i].seq = 0;
@@ -132,7 +132,7 @@ public:
         size_t evicted = 0;
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (slots_[i].state == State::Ready
-                && (slots_[i].epoch < epoch || slots_[i].seq < minKeepSeq)) {
+                && (slots_[i].epoch < epoch || (slots_[i].epoch == epoch && slots_[i].seq < minKeepSeq))) {
                 if (device_ != nullptr)
                     device_->Discard(int(i));
                 slots_[i].state = State::Free;
@@ -246,6 +246,7 @@ public:
             device_->Unmap(int(i));
             slots_[i].state = State::Free;
             slots_[i].seq = 0;
+            slots_[i].epoch = 0;
             ++counters_.taken;
             for (size_t j = 0; j < slots_.size(); ++j)
                 if (slots_[j].state == State::Ready &&
@@ -253,6 +254,7 @@ public:
                     device_->Discard(int(j));
                     slots_[j].state = State::Free;
                     slots_[j].seq = 0;
+                    slots_[j].epoch = 0;
                     ++counters_.staleDropped;
                 }
             return true;

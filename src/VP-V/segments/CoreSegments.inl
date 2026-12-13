@@ -89,7 +89,18 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 		outputFinish.ReleaseDitherNeedGpu(activeGpu);
 		SyncFallback(FallbackCatalog::Released("dither need"));
 	}
-	if (outputMerger && (settings.pipelineOriginalPathway || !settings.outputSegmentsMerged)) outputMerger->Configure(pipelineSlots, false, 30, fallbacks);
+	if (outputMerger && (settings.pipelineOriginalPathway || !settings.outputSegmentsMerged))
+	{
+		if (outputMerger->Gpu() != activeGpu)
+		{
+			outputMerger->Release(activeGpu);
+			outputMerger.reset();
+		}
+		else
+		{
+			outputMerger->Configure(pipelineSlots, false, 30, fallbacks);
+		}
+	}
 	if (!settings.frameAnalysisStore || settings.pipelineOriginalPathway) ReleaseFallback(FrameAnalysis::kFallbackId);
 	if (!pipelineSlots.Runs(PipelineSlots::Id::RepairDeband))
 	{
@@ -268,8 +279,8 @@ void VpvHostAccess::ImplState::ReportRenderErrors()
     // SCO-O-1: the latch stops Needed() re-inserting the repair; the entry is visible in every API build.
     outputFinish.RepairLatch().Note(hookErrors);
     SyncFallback(FallbackCatalog::OutputEncodingRepairDisabled(outputFinish.RepairLatch().Disabled()));
-    if (outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks))
-        SyncFallback(FallbackCatalog::OcclusionMaskDisabled(true));
+    outputFinish.NoteDisabledHooks(hookErrors.disabled_hooks, hookErrors.num_disabled_hooks);
+    SyncFallback(FallbackCatalog::OcclusionMaskDisabled(outputFinish.OcclusionMaskDisabled()));
     // output.calibration_lut (VP stage, R1): a disabled or failing hook reverts to libplacebo's
     // target LUT for the rest of the session, visibly (skeleton audit item 5).
     {
@@ -656,6 +667,16 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                     &h, sourceSequence, depth, colourFrame.tone,
                     &renderImage.crop, srcW, srcH, submittedNls != nullptr);
             }
+            if (colourFrame.tone.p10gTex != h.lastSdrToneShapeTex)
+            {
+                h.lastSdrToneShapeTex = colourFrame.tone.p10gTex;
+                ++h.sdrToneShapeTexGen;
+            }
+        }
+        else if (h.lastSdrToneShapeTex != nullptr)
+        {
+            h.lastSdrToneShapeTex = nullptr;
+            ++h.sdrToneShapeTexGen;
         }
         sdrToneShapeState = state;
     }
@@ -696,7 +717,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.pipelineSlots.Runs(PipelineSlots::Id::ColourDmCurve);
     SourceIdentity::QualityView dvQualityView;
     if (dvNeedsView)
-        dvQualityView = h.vpv.sourceAnalysis.sourceMonitor.QualityView();
+        dvQualityView = h.vpv.sourceAnalysis.sourceMonitor.QualityView(FrameQuiet::Deferred::ForThisThread().Seconds());
     static const std::string dvOriginalTone = "libplacebo";
     const char* const dvContainer = state.videoFrameEncoding == VideoFrameEncoding::R12B ? "R12B" :
         state.videoFrameEncoding == VideoFrameEncoding::R12L ? "R12L" : "";
@@ -967,7 +988,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         adaptiveHost.bitrate = [&h](double& quality) {
             const SourceResolutionMonitor::Snapshot snap = h.vpv.sourceAnalysis.sourceMonitor.Read();
             quality = h.vpv.sourceAnalysis.sourceMonitor.SharedQuality(
-                snap, SourceIdentity::QualityConsumer::AdaptiveScaling);
+                snap, SourceIdentity::QualityConsumer::AdaptiveScaling, FrameQuiet::Deferred::ForThisThread().Seconds());
             return snap.reading;
         };
         adaptiveHost.nlsMapping = [&h]() { return h.KnownNlsMapping(); };
@@ -988,8 +1009,11 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         };
         adaptiveHost.publishStatus = [&h]() { h.PublishCustomShaderStatus(); };
         adaptiveHost.isPrescaler = [&h](const pl_hook* hook) { return h.customHooks.IsPrescalerHook(hook); };
-        h.adaptiveStage.Register(adaptiveFrame, adaptiveHost,
-            { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
+        {
+            SourceResolutionMonitor::ScopedRenderMonitor renderMonitorScope(&h.vpv.sourceAnalysis.sourceMonitor);
+            h.adaptiveStage.Register(adaptiveFrame, adaptiveHost,
+                { h.bitrateWeightScale, h.adaptiveGrainMapWanted, h.adaptiveNoSsimLogged }, h.frameHooks);
+        }
         // ADR-0001 (findings 2026-10-25 #1): SSimDownscaler missing or a GPU failure is visible.
         const FallbackCatalog::Decision scalingFallback = h.adaptiveStage.Fallback();
         // CB-A-6: the kinds are exclusive per frame; the others are released so a stale one never lingers.
@@ -1318,9 +1342,9 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 renderImage.planes[0].texture != nullptr &&
                 renderImage.repr.bits.color_depth >= 12;
             dmIn.qualityAvailable = dmSnap.reading && !dmSnap.codingUnavailable;
-            dmIn.effectiveBits = dmSnap.reading ? dmSnap.effectiveBits : 12.0;
+            dmIn.effectiveBits = 12.0;
             dmIn.bitrateQuality = dmSnap.reading
-                ? h.vpv.sourceAnalysis.sourceMonitor.SharedQuality(dmSnap, SourceIdentity::QualityConsumer::Deband)
+                ? h.vpv.sourceAnalysis.sourceMonitor.SharedQuality(dmSnap, SourceIdentity::QualityConsumer::Deband, FrameQuiet::Deferred::ForThisThread().Seconds(), &dmIn.effectiveBits)
                 : 1.0;
             dmIn.snapLevels = h.vpvSettings.sourceCodingFixes;
             dmIn.grainGuard = h.vpvSettings.debandVpGrainGuard;
@@ -1393,10 +1417,14 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     if (h.repeatReuse.Active())
     {
         h.repeatReuse.SetContext(h.RepeatReuseContext(renderImage, target));
+        if (subtitleCompositionSucceeded)
+            h.repeatReuse.NoteSubtitleComposition(relocatedSubtitle, 0, true);
+        const uint64_t reuseSettingsGen =
+            h.activeSettingsGeneration ^ (h.pictureProcessingEpoch * 0x9E3779B97F4A7C15ULL);
         h.repeatReuse.PrepareFirstPresent(
             RepeatRenderReuse::KeyFrom(
                 sourceSequence, cadenceRepeat, h.repeatNextQueued, frameGeneration,
-                h.activeSettingsGeneration, renderImage, target, frameParams,
+                reuseSettingsGen, renderImage, target, frameParams,
                 h.DisplayLutSignature()),
             h.frameHooks);
     }
@@ -1444,7 +1472,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         SourceIdentity::QualityView dnQuality;
         if (h.vpvSettings.ditherNeed == "auto" && !h.pipelineSlots.OriginalPathway())
         {
-            dnQuality = h.vpv.sourceAnalysis.sourceMonitor.QualityView();
+            dnQuality = h.vpv.sourceAnalysis.sourceMonitor.QualityView(FrameQuiet::Deferred::ForThisThread().Seconds());
             OutputSegments::OutputFinishSegment::PopulateDitherNeedRequest(
                 h.d3d11 ? h.d3d11->gpu : nullptr,
                 &h,
@@ -1531,11 +1559,20 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         frameParams.error_diffusion = nullptr;
     }
     h.SyncFallback(VpWarmupReaper::RetireFallbackDecision());
-    if (!h.outputMerger)
-        h.outputMerger = std::make_unique<OutputSegments::Merger>(h.d3d11->gpu, h.outputColour, h.outputFinish);
-    h.outputMerger->Configure(h.pipelineSlots, h.vpvSettings.outputSegmentsMerged, 30, h.fallbacks);
-    if (h.outputMerger->FallbacksChanged())
-        DebugLog::Log("%s", h.fallbacks.Heading().c_str());
+    const pl_gpu currentGpu = h.d3d11 ? h.d3d11->gpu : nullptr;
+    if (h.outputMerger && h.outputMerger->Gpu() != currentGpu)
+    {
+        h.outputMerger->Release(nullptr);
+        h.outputMerger.reset();
+    }
+    if (!h.outputMerger && currentGpu)
+        h.outputMerger = std::make_unique<OutputSegments::Merger>(currentGpu, h.outputColour, h.outputFinish);
+    if (h.outputMerger)
+    {
+        h.outputMerger->Configure(h.pipelineSlots, h.vpvSettings.outputSegmentsMerged, 30, h.fallbacks);
+        if (h.outputMerger->FallbacksChanged())
+            DebugLog::Log("%s", h.fallbacks.Heading().c_str());
+    }
     h.s3Frame.temporalEntrance = TemporalHistoryPolicy::Decide(
         h.temporalRenderer.Active(), !h.pipelineSlots.ActiveEntrance().empty());
     if (h.s3Frame.temporalEntrance.showPause)

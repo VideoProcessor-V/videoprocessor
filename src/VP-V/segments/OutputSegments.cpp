@@ -649,6 +649,9 @@ namespace OutputSegments
 	void OutputFinishSegment::ReleaseGpu(pl_gpu releaseGpu)
 	{
 		repairLatch.Reset();
+		maskDisabled = false;
+		repairDisabled = false;
+		ditherNeedLogged.clear();
 		ReleaseDitherNeedGpu(releaseGpu);
 	}
 
@@ -1320,6 +1323,16 @@ namespace OutputSegments
 		if (settings.pipelineOriginalPathway)
 			out.next.ApplyOriginalPathway();
 		std::string problems = settings.pipelineSettingsProblems;
+		while (!problems.empty() && (problems.back() == ' ' || problems.back() == ';'))
+			problems.pop_back();
+		auto appendProblem = [&](const std::string& item)
+		{
+			if (item.empty())
+				return;
+			if (!problems.empty())
+				problems += "; ";
+			problems += item;
+		};
 		std::string token;
 		auto flush = [&]()
 		{
@@ -1327,9 +1340,9 @@ namespace OutputSegments
 				return;
 			const PipelineSlots::Id id = PipelineSlots::FromName(token.c_str());
 			if (id == PipelineSlots::Id::Count)
-				problems += "pipeline_slots_off: unknown slot '" + token + "'; ";
+				appendProblem("pipeline_slots_off: unknown slot '" + token + "'");
 			else if (!PipelineSlots::SwitchHonoured(id))
-				problems += "pipeline_slots_off: " + token + " has no slot switch yet; ";
+				appendProblem("pipeline_slots_off: " + token + " has no slot switch yet");
 			else
 				out.next.SetEnabled(id, false);
 			token.clear();
@@ -1343,10 +1356,7 @@ namespace OutputSegments
 		}
 		flush();
 		if (!problems.empty())
-		{
-			problems.resize(problems.size() - 2);
 			out.fallbacks.push_back(FallbackCatalog::Engaged("pipeline settings", "ignored: " + problems));
-		}
 		else
 			out.fallbacks.push_back(FallbackCatalog::Released("pipeline settings"));
 		out.fallbacks.push_back(FallbackCatalog::BillChoicesReplaced(settings.billChoicesReplaced));

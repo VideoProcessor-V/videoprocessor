@@ -88,7 +88,7 @@ namespace EngineLumaGpu
 		const bool fullRange = range == AnalysisLumaRange::Full;
 		switch (format)
 		{
-		case AnalysisLumaFormat::P010: return FormatCause(VideoFrameEncoding::P010, fullRange, packing);
+		case AnalysisLumaFormat::P010: return FormatCause(encoding == VideoFrameEncoding::UNKNOWN ? VideoFrameEncoding::P010 : encoding, fullRange, packing);
 		case AnalysisLumaFormat::P210: return FormatCause(VideoFrameEncoding::P210, fullRange, packing);
 		case AnalysisLumaFormat::NativeYuv422:
 			if (encoding != VideoFrameEncoding::V210 && encoding != VideoFrameEncoding::UYVY && encoding != VideoFrameEncoding::HDYC)

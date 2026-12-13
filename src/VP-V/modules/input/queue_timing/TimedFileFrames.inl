@@ -159,7 +159,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 					nextMeta.gapCause =
 						(queueTimingFixes && droppedHadGap && droppedGapCause)
 							? droppedGapCause
-							: "queue overflow";
+							: "queue overflow drop";
 				}
 			}
 			else
@@ -248,6 +248,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			queuedFrame.callbackQpc = callbackQpc;
 			queuedFrame.enqueueQpc = PerformanceCounterNow();
 
+			NativeRgbEarlyUploadJob uploadJob;
 			if (!queuedFrame.converted && impl && !impl->pipelineSlots.OriginalPathway() &&
 				queuedFrame.state && !queuedFrame.state->dolbyVisionTunnel &&
 				queuedFrame.frame.GetData() &&
@@ -290,6 +291,17 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 				capture->rawBt601 = (queuedFrame.state->colorspace == ColorSpace::REC_601_525 ||
 					queuedFrame.state->colorspace == ColorSpace::REC_601_576 ||
 					queuedFrame.state->colorspace == ColorSpace::REC_601_625);
+				if (impl->EarlyActive() && impl->earlyUpload && impl->earlyUpload->IsOpen() &&
+					queuedFrame.state->displayMode)
+				{
+					capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
+					capture->earlyHeight = static_cast<int>(queuedFrame.state->displayMode->FrameHeight());
+					uploadJob.impl = implHold;
+					uploadJob.handoff = capture->earlyHandoff;
+					uploadJob.frame = capture->rawFrame;
+					uploadJob.rowBytes = capture->rawRowBytes;
+					uploadJob.height = capture->earlyHeight;
+				}
 				raw->extension = std::move(capture);
 				queuedFrame.converted = std::move(raw);
 			}
@@ -302,7 +314,7 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			if (timing.discontinuity)
 				meta.gapCause = "file discontinuity (seek, step or rate change)";
 			else if (droppedBeforeNew)
-				meta.gapCause = droppedBeforeNewCause ? droppedBeforeNewCause : "queue overflow";
+				meta.gapCause = droppedBeforeNewCause ? droppedBeforeNewCause : "queue overflow drop";
 			else if (repeatDropGap)
 				meta.gapCause = "repeat-preserving queue drop";
 			meta.gapFrames = 0;
@@ -323,6 +335,8 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			insertedMetaSequence = sourceSequence;
 			m_frameQueue.push_back(std::move(queuedFrame));
 			pushed = true;
+			if (uploadJob.handoff)
+				EnqueueNativeRgbEarlyUpload(std::move(uploadJob));
 
 			if (impl)
 			{

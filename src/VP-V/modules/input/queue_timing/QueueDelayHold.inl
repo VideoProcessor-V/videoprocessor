@@ -87,9 +87,13 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		context.presentationFrames =
 			impl->delaySwapchainFrames.load(std::memory_order_acquire);
 	}
+	bool useFrameQueue = false;
+	size_t configuredDesiredDepth = 0;
 	{
 		std::lock_guard<std::mutex> guard(m_queueMutex);
-		context.queueCapacity = m_useFrameQueue ? m_frameQueueMaxSize : 1;
+		useFrameQueue = m_useFrameQueue;
+		configuredDesiredDepth = m_frameQueueDesiredDepth;
+		context.queueCapacity = useFrameQueue ? m_frameQueueMaxSize : 1;
 	}
 	const QueueTimingPolicy::HoldPlan plan = QueuePolicy().PlanHold(context);
 	const std::string& budgetNote = plan.note;
@@ -103,10 +107,10 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 	if (impl)
 	{
 		const size_t clampedConfigured = AlphaQueuePolicy::ClampDesiredDepthToCapacity(
-			m_frameQueueDesiredDepth, context.queueCapacity);
+			configuredDesiredDepth, context.queueCapacity);
 		QueueTimingPolicy::TargetContext targetCtx;
-		targetCtx.useFrameQueue = m_useFrameQueue;
-		targetCtx.configuredDepth = m_frameQueueDesiredDepth;
+		targetCtx.useFrameQueue = useFrameQueue;
+		targetCtx.configuredDepth = configuredDesiredDepth;
 		targetCtx.capacity = context.queueCapacity;
 		targetCtx.cadenceScaledDepth = LockedFilmQueueTarget(clampedConfigured);
 		targetCtx.hold = next;
@@ -124,7 +128,7 @@ void VpvHostAccess::RendererState::UpdateQueueDelayHold(
 		const size_t fallbackDepth = (std::min)(
 			context.queueCapacity,
 			(std::max)(
-				m_frameQueueDesiredDepth,
+				configuredDesiredDepth,
 				(std::max)(lookaheadFloor, AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH)));
 		const int analysisQueue = next.active
 			? (std::max)(plan.queueFrames, static_cast<int>(plan.targetFrames))

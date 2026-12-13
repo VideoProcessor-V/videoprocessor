@@ -11,6 +11,7 @@
 #include <VideoFrameEncoding.h>
 
 #include <atlstr.h>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -66,9 +67,33 @@ namespace
 	// std::filesystem).
 	void CreateDirectories(const std::string& path)
 	{
-		for (size_t at = path.find_first_of("\\/", 3); ; at = path.find_first_of("\\/", at + 1))
+		if (path.empty())
+			return;
+		size_t start = 0;
+		if (path.size() >= 3 &&
+			std::isalpha(static_cast<unsigned char>(path[0])) &&
+			path[1] == ':' && (path[2] == '\\' || path[2] == '/'))
 		{
-			CreateDirectoryA(path.substr(0, at).c_str(), nullptr);
+			start = 3;
+		}
+		else if (path.size() >= 2 &&
+			(path[0] == '\\' || path[0] == '/') &&
+			(path[1] == '\\' || path[1] == '/'))
+		{
+			const size_t serverEnd = path.find_first_of("\\/", 2);
+			if (serverEnd == std::string::npos)
+				return;
+			const size_t shareEnd = path.find_first_of("\\/", serverEnd + 1);
+			if (shareEnd == std::string::npos)
+				return;
+			start = shareEnd + 1;
+		}
+		if (start >= path.size())
+			return;
+		for (size_t at = path.find_first_of("\\/", start); ; at = path.find_first_of("\\/", at + 1))
+		{
+			if (at != 0)
+				CreateDirectoryA(path.substr(0, at).c_str(), nullptr);
 			if (at == std::string::npos)
 				break;
 		}

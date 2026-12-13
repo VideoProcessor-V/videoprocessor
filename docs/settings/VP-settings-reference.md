@@ -300,7 +300,7 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 |---|---|---|
 | `temporal_detail` | Enables Temporal Detail v2 multi-frame detail restoration (`off`, `shadow`, `on`). Original pathway forces `off`. | off |
 | `td_mode` | Solver operating mode (`cell`, `strict`). | cell |
-| `td_limit_kappa` | Upper bound multiplier on per-cell temporal detail gain (`1.0`–`3.0`). | 2.0 |
+| `td_limit_kappa` | Upper bound multiplier on per-cell temporal detail gain (`1.0`–`3.0`). | 1.0 |
 | `td_overlay` | Diagnostic overlay mode (`off`, `weights`, `maps`, `focus`, `motion`). | off |
 | `td_solver` | Optimization solver (`active_set`, `legacy_clip`). | active_set |
 | `td_quality_signal` | Quality-scoring signal selector (`aligned_a2e`, `non_block_step`, `legacy_block_8px`). | aligned_a2e |

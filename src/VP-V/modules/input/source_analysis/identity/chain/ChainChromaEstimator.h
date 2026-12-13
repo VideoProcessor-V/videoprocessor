@@ -2381,6 +2381,17 @@ namespace SourceIdentity
 			detail_chroma_estimator::BoxMpegProbeResult bmH;
 			if (s.detectBoxAndMpegChroma)
 				bmH = detail_chroma_estimator::ProbeAxisBoxAndMpeg(in.cbH, crH, in.floorCodes, s, *opsH, axH, work);
+			bool negLobeH = false;
+			if (!s.detectBoxAndMpegChroma && axH.kernelRms[0][0] > 0.0 && axH.kernelRms[1][0] > 0.0)
+			{
+				const double max01H = (std::max)(axH.kernelRms[0][0], axH.kernelRms[1][0]);
+				if (std::fabs(axH.kernelRms[0][0] - axH.kernelRms[1][0]) / (std::max)(max01H, 1e-12) < s.kernelMarginMin)
+				{
+					double medRingH = 0.0;
+					if (detail_chroma_estimator::DetectCenteredStepOvershoot(in.cbH, crH, in.floorCodes, *opsH, medRingH, work) > 0)
+						negLobeH = true;
+				}
+			}
 
 			const detail_chroma_estimator::ChromaAxisOperators* opsV = nullptr;
 			if (cache != nullptr)
@@ -2399,6 +2410,17 @@ namespace SourceIdentity
 			detail_chroma_estimator::BoxMpegProbeResult bmV;
 			if (s.detectBoxAndMpegChroma)
 				bmV = detail_chroma_estimator::ProbeAxisBoxAndMpeg(in.cbV, crV, in.floorCodes, s, *opsV, axV, work);
+			bool negLobeV = false;
+			if (!s.detectBoxAndMpegChroma && axV.kernelRms[0][0] > 0.0 && axV.kernelRms[1][0] > 0.0)
+			{
+				const double max01V = (std::max)(axV.kernelRms[0][0], axV.kernelRms[1][0]);
+				if (std::fabs(axV.kernelRms[0][0] - axV.kernelRms[1][0]) / (std::max)(max01V, 1e-12) < s.kernelMarginMin)
+				{
+					double medRingV = 0.0;
+					if (detail_chroma_estimator::DetectCenteredStepOvershoot(in.cbV, crV, in.floorCodes, *opsV, medRingV, work) > 0)
+						negLobeV = true;
+				}
+			}
 
 			if (qOkH && qOkV)
 			{
@@ -2568,7 +2590,15 @@ namespace SourceIdentity
 						: (std::min)(axV.kernelRms[k][0], axV.kernelRms[k][1]);
 					pooledRms[k] = 0.5 * (rH + rV);
 				}
-				if (s.detectBoxAndMpegChroma && (bmH.negativeLobeRinging || bmV.negativeLobeRinging))
+				bool excludeNonNegLinear420 = s.detectBoxAndMpegChroma && (bmH.negativeLobeRinging || bmV.negativeLobeRinging);
+				if (!excludeNonNegLinear420 && ((phaseIdxH == 0 && negLobeH) || (phaseIdxV == 0 && negLobeV)) &&
+					pooledRms[0] > 0.0 && pooledRms[1] > 0.0)
+				{
+					const double max01 = (std::max)(pooledRms[0], pooledRms[1]);
+					if (std::fabs(pooledRms[0] - pooledRms[1]) / (std::max)(max01, 1e-12) < s.kernelMarginMin)
+						excludeNonNegLinear420 = true;
+				}
+				if (excludeNonNegLinear420)
 					pooledRms[0] = 0.0; // Negative-lobe overshoot physically excludes non-negative [3,1]/4 bilinear.
 				selectKernel(pooledRms);
 
@@ -2632,7 +2662,15 @@ namespace SourceIdentity
 					pooledRms[k] = phaseIdxH >= 0 ? axH.kernelRms[k][phaseIdxH]
 						: (std::min)(axH.kernelRms[k][0], axH.kernelRms[k][1]);
 				}
-				if (s.detectBoxAndMpegChroma && bmH.negativeLobeRinging)
+				bool excludeNonNegLinear422 = s.detectBoxAndMpegChroma && bmH.negativeLobeRinging;
+				if (!excludeNonNegLinear422 && phaseIdxH == 0 && negLobeH &&
+					pooledRms[0] > 0.0 && pooledRms[1] > 0.0)
+				{
+					const double max01 = (std::max)(pooledRms[0], pooledRms[1]);
+					if (std::fabs(pooledRms[0] - pooledRms[1]) / (std::max)(max01, 1e-12) < s.kernelMarginMin)
+						excludeNonNegLinear422 = true;
+				}
+				if (excludeNonNegLinear422)
 					pooledRms[0] = 0.0; // Negative-lobe overshoot physically excludes non-negative [3,1]/4 bilinear.
 				selectKernel(pooledRms);
 

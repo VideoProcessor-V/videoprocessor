@@ -620,22 +620,25 @@ GovernorPlan PlanVram(const GovernorInput& in, std::vector<size_t>* levels)
         return t;
     };
     // Deterministic shed rank: tier (T2 first), lossless step before lossy step, shed order, id.
-    auto stepIsLossless = [&](size_t idx) -> bool {
+    auto stepIsLosslessAt = [&](size_t idx, size_t lvl) -> bool {
         const VramUser& u = in.users[idx];
-        return u.losslessSteps > 0 ? (level[idx] < size_t(u.losslessSteps)) : u.lossless;
+        return u.losslessSteps > 0 ? (lvl < size_t(u.losslessSteps)) : u.lossless;
     };
-    auto before = [&](size_t a, size_t b) {
+    auto stepBefore = [&](size_t a, size_t lvlA, size_t b, size_t lvlB) -> bool {
         const VramUser& x = in.users[a];
         const VramUser& y = in.users[b];
         if (x.tier != y.tier)
             return uint8_t(x.tier) > uint8_t(y.tier);
-        const bool lx = stepIsLossless(a);
-        const bool ly = stepIsLossless(b);
+        const bool lx = stepIsLosslessAt(a, lvlA);
+        const bool ly = stepIsLosslessAt(b, lvlB);
         if (lx != ly)
             return lx;
         if (x.shedOrder != y.shedOrder)
             return x.shedOrder < y.shedOrder;
         return x.id < y.id;
+    };
+    auto before = [&](size_t a, size_t b) {
+        return stepBefore(a, level[a], b, level[b]);
     };
     uint64_t t = total();
     while (t > plan.budgetBytes) {
@@ -652,6 +655,37 @@ GovernorPlan PlanVram(const GovernorInput& in, std::vector<size_t>* levels)
             break;
         ++level[pick];
         ++plan.steps;
+        t = total();
+    }
+    // P1-06: allow held CB-B-4 users to recover step-by-step once budget pressure clears,
+    // strictly ordered by recovery priority so lower-tier users never recover ahead of a reduced higher-priority peer.
+    while (t <= plan.budgetBytes) {
+        size_t pick = in.users.size();
+        for (size_t i = 0; i < in.users.size(); ++i) {
+            if (in.users[i].holdLevel == VramUser::kNoHold || level[i] == 0)
+                continue;
+            const size_t nextLvl = level[i] - 1;
+            const uint64_t curCost = CostBytes(in.users[i], level[i]);
+            const uint64_t nextCost = CostBytes(in.users[i], nextLvl);
+            if (t - curCost + nextCost > plan.budgetBytes)
+                continue;
+            bool higherPeerReduced = false;
+            for (size_t j = 0; j < in.users.size(); ++j) {
+                if (j == i || level[j] == 0)
+                    continue;
+                if (stepBefore(i, nextLvl, j, level[j] - 1)) {
+                    higherPeerReduced = true;
+                    break;
+                }
+            }
+            if (higherPeerReduced)
+                continue;
+            if (pick == in.users.size() || stepBefore(pick, level[pick] - 1, i, nextLvl))
+                pick = i;
+        }
+        if (pick == in.users.size())
+            break;
+        --level[pick];
         t = total();
     }
     FinishGovernorPlan(in, level, plan);

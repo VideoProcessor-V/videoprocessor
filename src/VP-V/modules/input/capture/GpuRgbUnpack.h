@@ -116,7 +116,7 @@ public:
 	// and ahead frames, which need no picture).
 	bool Unpack(VideoFrameEncoding encoding, bool bt2020, const void* data, size_t rowBytes, int width, int height,
 		pl_tex& rgb, pl_tex& luma, bool lumaOnly = false, pl_tex uploaded = nullptr,
-		RangeOverride range = RangeOverride::Auto);
+		RangeOverride range = RangeOverride::Auto, bool bt601 = false);
 	bool FinishSession(bool unpacked, VideoFrameEncoding encoding, int width, int height,
 		bool& logged, std::atomic<bool>& failed, const std::function<void(const char*, const std::string&)>& engageFallback) const;
 	// uploaded: the raw frame already on the GPU (EarlyUpload, rgba8, rowBytes / 4

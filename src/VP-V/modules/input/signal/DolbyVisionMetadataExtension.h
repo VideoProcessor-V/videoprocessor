@@ -40,6 +40,7 @@ public:
 		(void)frameRate;
 		(void)sdrFallbackSeconds;
 	}
+	virtual void OnBeginTitle() {}
 	virtual bool ParseExtensionBlock(uint8_t level, const uint8_t* payload, size_t length, VpvDolbyVisionMetadata& metadata)
 	{
 		(void)level;

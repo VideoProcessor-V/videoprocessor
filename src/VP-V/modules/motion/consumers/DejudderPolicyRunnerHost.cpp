@@ -360,7 +360,9 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	dejudderLayout.rgb = dejudderRgbLuma != nullptr;
 	dejudderLayout.bt2020 = dejudderRgbBt2020;
 	dejudderLayout.lossless422 = lossless422;
-	dejudderLayout.fullRange = contract.sampleRange == VideoFrameSampleRange::FULL;
+	dejudderLayout.fullRange = (dejudderRgbLuma != nullptr && dejudderLayout.raw)
+		? GpuRgbUnpack::Repr(dejudderLayout.rawEncoding, EffectiveDrawRgbRange()).full
+		: (contract.sampleRange == VideoFrameSampleRange::FULL);
 	dejudderLayout.contract = contract;
 	Vpv::Capture::SourcePlanes::NoteHostLayout(
 		this,
@@ -368,7 +370,8 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		height,
 		contract.colorDepth > 0 ? contract.colorDepth : (dejudderLayout.dvTunnelRaw ? 12 : 10),
 		contract.bitShift,
-		dejudderLayout.bt2020 || dejudderLayout.dvTunnelRaw);
+		dejudderLayout.bt2020 || dejudderLayout.dvTunnelRaw,
+		!dejudderLayout.bt2020 && !dejudderLayout.dvTunnelRaw && dejudderRgbBt601);
 	// Owner 2026-10-13 (estimate ahead): this pair (A, B) was estimated in
 	// the last frame's extras, with B the same frame: the field, the trust,
 	// A's mask and the grain are ready, and B's planes are the ahead ones.
@@ -413,7 +416,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	a.chroma = dejudderRgbLuma ? nullptr : textures[1];
 	a.chromaShiftX = 1;
 	a.chromaShiftY = lossless422 ? 0 : 1;
-	a.fullRange = contract.sampleRange == VideoFrameSampleRange::FULL;   // delta 5, D5-3
+	a.fullRange = dejudderLayout.fullRange;   // delta 5, D5-3
 	b = a;
 	b.luma = dejudderNextTextures[0];
 	b.chroma = dejudderRgbLuma ? nullptr : dejudderNextTextures[1];

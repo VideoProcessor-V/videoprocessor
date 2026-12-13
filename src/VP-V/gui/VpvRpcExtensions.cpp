@@ -74,10 +74,28 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 		return;
 	if (s.projectorTestPending)
 	{
-		pending->response = ConfigurationRpcError(pending->request.operation,
-			"A projector test is already running.");
-		rpcServer.Complete(pending);
-		return;
+		bool previousDone = false;
+		std::shared_ptr<VpvGuiInternal::ProjectorTestShared> previousShared;
+		{
+			std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
+			previousShared = s.projectorTestShared;
+		}
+		if (previousShared)
+		{
+			std::lock_guard<std::mutex> guard(previousShared->mutex);
+			previousDone = previousShared->done;
+		}
+		if (previousDone)
+		{
+			HandleProjectorTestDoneMessage(s, renderer, false, rpcServer);
+		}
+		else
+		{
+			pending->response = ConfigurationRpcError(pending->request.operation,
+				"A projector test is already running.");
+			rpcServer.Complete(pending);
+			return;
+		}
 	}
 	CString reason;
 	if (renderer && !VpvCalls::SuspendLedDriveForTest(renderer, reason))
@@ -96,7 +114,7 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 		std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
 		s.projectorTestShared = shared;
 	}
-	std::thread([shared, notifyHwnd]()
+	std::thread([shared, pending, notifyHwnd]()
 	{
 		ConfigFile config;
 		LedDrive::ConnectionTestResult result;
@@ -114,15 +132,23 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 		for (const std::string& line : result.lines)
 			details += line + "\n";
 		DebugLog::Log("RS-232 connection test: %s", result.summary.c_str());
+		ConfigurationRpcProtocol::Frame response = ProjectorTestResponse(
+			result.pass, false, result.summary, details);
 		{
 			std::lock_guard<std::mutex> guard(shared->mutex);
-			shared->response = ProjectorTestResponse(
-				result.pass, false, result.summary, details);
+			shared->response = response;
 			shared->done = true;
 		}
 		shared->doneChanged.notify_all();
-		if (notifyHwnd)
-			::PostMessageW(notifyHwnd, kWmProjectorTestDone, 0, 0);
+		if (!notifyHwnd || !::PostMessageW(notifyHwnd, kWmProjectorTestDone, 0, 0))
+		{
+			if (pending)
+			{
+				pending->response = std::move(response);
+				if (pending->completion)
+					::SetEvent(static_cast<HANDLE>(pending->completion));
+			}
+		}
 	}).detach();
 }
 
@@ -234,7 +260,9 @@ LRESULT HandleProjectorTestDoneMessage(VpvGuiInternal::DialogState& s,
 		std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
 		shared = std::move(s.projectorTestShared);
 	}
-	if (pending && shared)
+	if (pending && shared &&
+		(!pending->completion ||
+		 ::WaitForSingleObject(static_cast<HANDLE>(pending->completion), 0) != WAIT_OBJECT_0))
 	{
 		std::lock_guard<std::mutex> guard(shared->mutex);
 		pending->response = shared->response;

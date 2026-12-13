@@ -21,7 +21,9 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <deque>
 #include <map>
+#include <utility>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
@@ -110,19 +112,24 @@ namespace CodingEvidence
 		// The visible no-store fallback (no renderer store exists): MeasurePack, counted (MeasuredWithoutMemo). The CALLER shows it.
 		bool MeasureWithoutMemo(const TilePack& pack, std::vector<TileMeasure>& tiles);
 		unsigned long long MeasuredWithoutMemo() const { return withoutMemo_.load(std::memory_order_relaxed); }
-		// Stage the pack for `seq`; the fill takes it. Bounded (the oldest are dropped).
-		void Stage(uint64_t seq, std::shared_ptr<const TilePack> pack);
-		std::shared_ptr<const TilePack> Staged(uint64_t seq) const;
-		void Unstage(uint64_t seq);
+		// Stage the pack for `(memoKey, seq)` (or unscoped `seq` with `memoKey == nullptr`); the fill takes it.
+		void Stage(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq, std::shared_ptr<const TilePack> pack);
+		std::shared_ptr<const TilePack> Staged(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq) const;
+		void Unstage(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq);
+		void Stage(uint64_t seq, std::shared_ptr<const TilePack> pack) { Stage(nullptr, seq, std::move(pack)); }
+		std::shared_ptr<const TilePack> Staged(uint64_t seq) const { return Staged(nullptr, seq); }
+		void Unstage(uint64_t seq) { Unstage(nullptr, seq); }
 		// Stage + Acquire + Deserialise + Unstage. False (with `why` = the Acquire token or "no skeleton memo") = unavailable.
 		bool AcquireTiles(const void* host, uint64_t seq, std::shared_ptr<const TilePack> pack, std::vector<TileMeasure>& tiles, std::string& why);
 	private:
+		using StagedKey = std::pair<const VpSkeleton::SkeletonMemo*, uint64_t>;
 		mutable std::mutex mutex_;   // staged_
 		std::shared_timed_mutex providerMutex_;   // provider_ + providerToken_; shared while the provider is called
 		MemoProvider provider_;
 		uint64_t providerToken_ = 0, nextToken_ = 0;
 		std::atomic<unsigned long long> withoutMemo_{ 0 };
-		std::map<uint64_t, std::shared_ptr<const TilePack>> staged_;
+		std::map<StagedKey, std::shared_ptr<const TilePack>> staged_;
+		std::deque<StagedKey> stagedOrder_;
 	};
 
 	// The owner fill of (kCodingEvidence, Cpu): measures Hub::Staged(request.seq). keepFrames = how many frames after its own the

@@ -416,8 +416,11 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
 bool SkeletonMemo::WouldAdmitAhead(ProductId id, uint64_t seq, const VariantKey& v) const
 {
     std::lock_guard<std::mutex> g(mutex_);
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu));
+    if (ow == nullptr)
+        ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
     AcquireCause cause = AcquireCause::None;
-    return CheckAheadAdmittedLocked(id, seq, v, cause);
+    return CheckAheadAdmittedLocked(id, seq, v.Canonical(ow != nullptr ? ow->defaults : VariantKey()), cause);
 }
 
 void SkeletonMemo::SetNames(const Registry* reg)
@@ -639,9 +642,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     const std::string acquireUnitName = ComputeOnce::Enabled() ? ("acquire:" + NameOfLocked(id)) : std::string();
     const OwnerFill fill = *ow;   // a copy: a replacement / an unbind during the fill does not invalidate it
     IOwnerGpuDevice* const gpuDevice = gpuDevice_;
+    const void* const memoHost = host_;
     lk.unlock();
     OwnerFillRequest req;
-    req.host = host_;
+    req.host = memoHost;
     req.id = id;
     req.seq = seq;
     req.form = form;
@@ -662,15 +666,16 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     } catch (...) {
         ok = false;   // a throwing fill is a decline (counted, visible), never a stuck Filling entry
         out.pending = false;
+        out.retryableDecline = false;
     }
     FillingOnThisThread().pop_back();
     if (gpuContext)
         gpuContext->Close();   // a kept pointer gets nothing after the fill
     if (!ok && gpuContext && gpuContext->Refused() != 0 && out.declineReason.empty())
         out.declineReason = gpuContext->LastRefusal();   // a refused allocation is worded with the decline
-    if (ok && form == AcquireForm::Cpu && out.bytes.empty()) { ok = false; out.pending = false; }
-    if (ok && form == AcquireForm::Gpu && !out.gpu.Valid()) { ok = false; out.pending = false; }
-    if (ok && fill.view && !fill.hybridViewOrOwned && out.gpu.bytes != 0) { ok = false; out.pending = false; }
+    if (ok && form == AcquireForm::Cpu && out.bytes.empty()) { ok = false; out.pending = false; out.retryableDecline = false; }
+    if (ok && form == AcquireForm::Gpu && !out.gpu.Valid()) { ok = false; out.pending = false; out.retryableDecline = false; }
+    if (ok && fill.view && !fill.hybridViewOrOwned && out.gpu.bytes != 0) { ok = false; out.pending = false; out.retryableDecline = false; }
     lk.lock();
     AcquireCounters& c2 = counters_[id];
     if (gpuContext) {
@@ -704,9 +709,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (cause != AcquireCause::None) {
         e->state = Entry::Declined;
         e->cause = cause;
-        if (cause == AcquireCause::ReadbackPending) {
-            // Non-latched async readback pending (S#1 / R1): erase from memo_ BEFORE notifying waiters so concurrent
-            // waiters wake up with ReadbackPending while subsequent Acquire calls retry cleanly (never latched Declined).
+        if (cause == AcquireCause::ReadbackPending
+            || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)) {
+            // Non-latched async readback pending (S#1 / R1) or retryable OwnerDeclined (P1-08): erase from memo_ BEFORE
+            // notifying waiters so concurrent waiters see the cause while subsequent Acquire calls retry cleanly.
             const auto self = memo_.find(key);
             if (self != memo_.end() && self->second == e)
                 memo_.erase(self);
@@ -798,7 +804,9 @@ void SkeletonMemo::NoteGpuRead(const AcquireResult& r, uint64_t fence)
 bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n) const
 {
     std::lock_guard<std::mutex> g(mutex_);
-    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), VariantKey() });
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+    const VariantKey cv = VariantKey().Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
     if (it == memo_.end() || it->second->state != Entry::Ready || it->second->epoch != epoch_
         || it->second->bytes.size() != n || dst == nullptr)
         return false;
@@ -809,7 +817,9 @@ bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_
 bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t* outBytes) const
 {
     std::lock_guard<std::mutex> g(mutex_);
-    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), v });
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
     const bool ok = it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_;
     if (ok && outBytes) *outBytes = it->second->bytes.size();
     return ok;
@@ -1167,7 +1177,7 @@ bool SkeletonMemo::CheckAheadAdmittedLocked(ProductId id, uint64_t seq, const Va
     }
     if (planSet_ && haveSealed_ && seq > lastSeal_) {
         uint16_t d = 0;
-        if (plan_.Has(uint16_t(id), v.Hash(), &d) && seq - lastSeal_ > uint64_t(d)) {
+        if (plan_.Has(uint16_t(id), v.Canonical().Hash(), &d) && seq - lastSeal_ > uint64_t(d)) {
             causeOut = AcquireCause::NotPlannedAhead;
             return false;
         }

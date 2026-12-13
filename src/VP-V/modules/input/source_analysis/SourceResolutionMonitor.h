@@ -294,6 +294,7 @@ namespace SourceResolutionMonitor
 		// the render thread's next Frame / AutoFactor and must be called from that thread, in frame
 		// order. Call SetFrameBound at set-up (render thread); it starts a fresh era.
 		void SetFrameBound(bool on, uint32_t leadFramesD);
+		void UpdateFrameLead(uint32_t leadFramesD);
 		bool FrameBound() const { return frameBound.load(std::memory_order_acquire); }
 		uint32_t FrameLead() const { return frameLead.load(std::memory_order_acquire); }
 		// True when the analysis through s - D is available, or nothing is in flight (copied, queued
@@ -429,7 +430,17 @@ namespace SourceResolutionMonitor
 		// while consensus is on (record absent / stale / not latched: the engaged "product.source_quality" decision, shown by
 		// SourceIdStatusLine) is COUNTED per consumer (QualityFallbackReads), never silent.
 		SourceIdentity::QualityView QualityViewOf(const Snapshot& s, double seconds = -1.0) const;
-		double SharedQuality(const Snapshot& s, SourceIdentity::QualityConsumer who, double seconds = -1.0) const;
+		double SharedQuality(const Snapshot& s, SourceIdentity::QualityConsumer who, double seconds = -1.0, double* effectiveBitsOut = nullptr) const;
+		struct ScalingForensics
+		{
+			bool haveCodedRatio = false;
+			float codedRatioX = 1.0f;
+			float codedRatioY = 1.0f;
+			float upstreamSharpenConf = 0.0f;
+			bool haveQuantStep = false;
+			float quantStepCodes10 = 0.0f;
+		};
+		ScalingForensics ReadScalingForensics(uint64_t seq, int delivW, int delivH, int cropW, int cropH, double seconds = -1.0) const;
 		unsigned long long QualityFallbackReads(SourceIdentity::QualityConsumer who) const { return qualityFallbackReads[static_cast<size_t>(who)].load(std::memory_order_relaxed); }
 		// The Ctrl+I / Config status line ("Source identity: ...").
 		std::string SourceIdStatusLine(double seconds = -1.0) const;
@@ -698,7 +709,7 @@ namespace SourceResolutionMonitor
 			int left, int top, int right, int bottom);
 	private:
 		void LookAheadFrameCoded(uint64_t sequence, int width, int height, const LumaSampler& luma, uint32_t codeMaximum,
-			int left, int top, int right, int bottom);
+			int left, int top, int right, int bottom, double blackOverride = -1.0);
 	public:
 		struct AheadState
 		{
@@ -996,6 +1007,9 @@ namespace SourceResolutionMonitor
 		double anchorHistNorm[1024] = {};
 		bool haveAnchorHist = false;
 		double lastForensicSeconds = -1.0;
+		uint64_t lastForensicCutSeq = 0;
+		double ViewNow(double seconds) const;
+		std::atomic<double> lastFrameBoundSeconds{ -1.0 };
 		unsigned long long forensicTileFallbackFrames = 0;
 		unsigned long long forensicLowRungFrames = 0;
 		Snapshot snapshot;
@@ -1039,6 +1053,7 @@ namespace SourceResolutionMonitor
 		// Cut fixes: the per-frame judge (render thread writes, worker reads Evidence) under its mutex.
 		Vpv::Skeleton::SceneDemand sceneDemand;   // the U7 raise (SyncSceneDemand); owner key = this
 		std::atomic<const void*> sceneOwnerHost{ nullptr };   // bound renderer host key for multi-renderer SceneRecordReader queries
+		std::atomic<const void*> boundHost{ nullptr };        // latched renderer host key for multi-renderer P16/chain/summary isolation
 		SourceResolution::FrameCutJudge frameJudge;
 		struct U7AheadEntry
 		{
@@ -1128,4 +1143,20 @@ namespace SourceResolutionMonitor
 
 	// The stats-line / status text.
 	std::string Describe(const Snapshot& s, double autoRatio, bool autoSelected);
+
+	// Render-thread scoped monitor binding for stages whose host interface does not carry Monitor*.
+	inline Monitor*& RenderMonitorSlot()
+	{
+		static thread_local Monitor* current = nullptr;
+		return current;
+	}
+	inline Monitor* CurrentRenderMonitor() { return RenderMonitorSlot(); }
+	struct ScopedRenderMonitor
+	{
+		Monitor* prev = nullptr;
+		explicit ScopedRenderMonitor(Monitor* m) : prev(RenderMonitorSlot()) { RenderMonitorSlot() = m; }
+		~ScopedRenderMonitor() { RenderMonitorSlot() = prev; }
+		ScopedRenderMonitor(const ScopedRenderMonitor&) = delete;
+		ScopedRenderMonitor& operator=(const ScopedRenderMonitor&) = delete;
+	};
 }

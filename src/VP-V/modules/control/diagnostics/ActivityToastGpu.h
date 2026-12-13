@@ -68,13 +68,20 @@ namespace Vpv
 			{
 			public:
 				static LifecycleRegistry& Instance();
-				void Register(const void* host, std::function<void()> releaseFn);
+				void Register(const void* host, std::function<void()> releaseFn,
+					std::function<void()> forgetOnShutdownFn = nullptr);
 				void ReleaseHost(const void* host);
+				void ReleaseAll();
 				size_t RegisteredHostCount() const;
 
 			private:
+				struct Entry
+				{
+					std::function<void()> releaseFn;
+					std::function<void()> forgetOnShutdownFn;
+				};
 				mutable std::mutex mutex_;
-				std::map<const void*, std::function<void()>> hosts_;
+				std::map<const void*, Entry> hosts_;
 			};
 
 			class ActivityToastLifecycleModule : public Hub::ISkeletonModule

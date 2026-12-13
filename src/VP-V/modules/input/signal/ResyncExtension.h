@@ -84,6 +84,7 @@ namespace Vpv
 			VpResync::Drive::Cursor pulldownCursor;
 			uint32_t pulldownEra = 0;   // era of the Indicator the cursor latched on (0 = none)
 			uint64_t pulldownSeq = 0;   // cursor seq the pulldown last applied (the interval's exclusive start)
+			uint64_t pulldownPreAbsorbedGen = 0;   // live-reset generation pre-absorbed before Indicator stamp catches up
 			VpResync::ModeEdgeLatch pulldownModeEdge;   // on -> off/shadow edge: one reset
 			std::atomic<unsigned long long> pulldownAbsorbs{ 0 }, pulldownLockDrops{ 0 };   // status: seeks absorbed, locks dropped by a rate move
 			std::atomic<unsigned long long> faults{ 0 };   // exceptions the hub contained for this renderer
@@ -162,7 +163,7 @@ namespace Vpv
 			bool relatchTiming = false;  // a timing event: re-latch the signal rate
 		};
 		// Applies PulldownResyncPolicy (capture thread): seek absorb, on -> off/shadow edge reset, timing re-derive.
-		PulldownStep PulldownResyncStep(const void* host, bool resetRequest);
+		PulldownStep PulldownResyncStep(const void* host, bool resetRequest, bool liveResetRequest = false, uint64_t queueGeneration = 0);
 		// The pulldown dropped its lock because the signal rate moved beyond the lock's resolution (status count).
 		void NotePulldownLockDrop(const void* host);
 

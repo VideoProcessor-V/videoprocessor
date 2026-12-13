@@ -287,14 +287,14 @@
 //!PARAM dn_scale_x
 //!DESC Set by the renderer with dither_need: output pixel to block-grid source pixel scale, horizontal
 //!TYPE DYNAMIC float
-//!MINIMUM 0.000001
+//!MINIMUM -1000000.0
 //!MAXIMUM 1000000.0
 1.0
 
 //!PARAM dn_scale_y
 //!DESC Set by the renderer with dither_need: output pixel to block-grid source pixel scale, vertical
 //!TYPE DYNAMIC float
-//!MINIMUM 0.000001
+//!MINIMUM -1000000.0
 //!MAXIMUM 1000000.0
 1.0
 

@@ -20,10 +20,11 @@ namespace Vpv
 	{
 		void EnsureRebaseDispatch(pl_dispatch& rebaseDispatch, pl_log log, pl_d3d11 d3d11)
 		{
-			if (!rebaseDispatch)
+			if (!rebaseDispatch && d3d11 && d3d11->gpu)
 			{
 				rebaseDispatch = pl_dispatch_create(log, d3d11->gpu);
-				GpuAttribution::Watch(rebaseDispatch, "rebase");
+				if (rebaseDispatch)
+					GpuAttribution::Watch(rebaseDispatch, "rebase");
 			}
 		}
 
@@ -65,11 +66,16 @@ namespace Vpv
 				},
 				[&d3d11](const std::string& source) -> const pl_hook*
 				{
-					const pl_hook* hook = d3d11 ? pl_mpv_user_shader_parse(d3d11->gpu, source.data(), source.size()) : nullptr;
-					VpRepeatReuse::TemporalShaderRegistry::Global().Note(hook, source.data(), source.size());   // WP-24 M2
+					const pl_hook* hook = (d3d11 && d3d11->gpu) ? pl_mpv_user_shader_parse(d3d11->gpu, source.data(), source.size()) : nullptr;
+					if (hook != nullptr)
+						VpRepeatReuse::TemporalShaderRegistry::Global().Note(hook, source.data(), source.size());   // WP-24 M2
 					return hook;
 				},
-				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } };
+				[](const pl_hook*& hook) {
+					if (hook)
+						VpRepeatReuse::TemporalShaderRegistry::Global().Forget(hook);
+					pl_mpv_user_shader_destroy(&hook);
+				} };
 		}
 
 		void MaybeReloadDisplayLut(CalibrationLutHost::Adapter& calibrationHost,
@@ -394,7 +400,10 @@ namespace Vpv
 			if (cachedKey != key)
 			{
 				if (cachedHook)
+				{
+					VpRepeatReuse::TemporalShaderRegistry::Global().Forget(cachedHook);
 					pl_mpv_user_shader_destroy(&cachedHook);
+				}
 				cachedKey = key;
 				missingReason.clear();
 				std::string source;
@@ -433,7 +442,10 @@ namespace Vpv
 		void ReleaseVpNlsHook(const struct pl_hook*& cachedHook, std::string& cachedKey, std::string& missingReason)
 		{
 			if (cachedHook)
+			{
+				VpRepeatReuse::TemporalShaderRegistry::Global().Forget(cachedHook);
 				pl_mpv_user_shader_destroy(&cachedHook);
+			}
 			cachedKey.clear();
 			missingReason.clear();
 		}

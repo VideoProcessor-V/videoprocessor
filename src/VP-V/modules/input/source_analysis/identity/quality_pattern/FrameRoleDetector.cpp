@@ -104,6 +104,12 @@ namespace QualityPattern
 		++pulldownRepeatSkipCount_;
 	}
 
+	void ForensicGopCadenceLock::OnMissingUniqueFrame()
+	{
+		++uniqueFrameIndex_;
+		postCutIFramePending_ = false;
+	}
+
 	uint64_t ForensicGopCadenceLock::PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed, double alignedSharpness)
 	{
 		fadeSuspended_ = false;
@@ -513,6 +519,29 @@ namespace QualityPattern
 				window_[i].emitted = true;
 				pendingFlushed.push_back(std::move(fd));
 			}
+			window_.clear();
+			if (ev.isResyncOrDiscontinuity)
+			{
+				cadenceLock_.OnResync();
+				innovationHistory_.clear();
+			}
+			else if (ev.isCut)
+			{
+				cadenceLock_.OnHardCut();
+				innovationHistory_.clear();
+			}
+			else if (ev.isFade)
+			{
+				cadenceLock_.OnFade();
+			}
+			else if (ev.isFlash)
+			{
+				cadenceLock_.OnFlash();
+			}
+			else
+			{
+				cadenceLock_.OnMissingUniqueFrame();
+			}
 			Abstain(dec, AbstainReason::NonFiniteEvidence, ev.seq, leadFrames_, /*emitRecord=*/true);
 			dec.flushedBeforeCut = std::move(pendingFlushed);
 			return dec;
@@ -723,11 +752,16 @@ namespace QualityPattern
 		return outDec;
 	}
 
-	FrameRoleDecision FrameRoleDetector::PushMissingEvidence(uint64_t seq, int sourceBits)
+	FrameRoleDecision FrameRoleDetector::PushMissingEvidence(uint64_t seq, int sourceBits,
+		bool isCut, bool isFade, bool isFlash, bool isResync)
 	{
 		FrameRoleEvidence ev;
 		ev.seq = seq;
 		ev.sourceBits = sourceBits;
+		ev.isCut = isCut;
+		ev.isFade = isFade;
+		ev.isFlash = isFlash;
+		ev.isResyncOrDiscontinuity = isResync;
 		ev.qualityScore = std::numeric_limits<double>::quiet_NaN();   // the non-finite closure of PushAndClassify
 		return PushAndClassify(ev);
 	}

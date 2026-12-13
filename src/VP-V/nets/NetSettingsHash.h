@@ -6,6 +6,7 @@
 #include "NetPackage.h"
 #include "NetSha256.h"
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -165,8 +166,16 @@ namespace VpNets
 			{
 			case Json::Kind::Bool: return Value::Bool(j.boolean);
 			case Json::Kind::Number:
-				if (j.text.find_first_of(".eE") != std::string::npos || j.text == "NaN" || j.text == "Infinity") return Value::Float(j.number);
-				return Value::Int(std::strtoll(j.text.c_str(), nullptr, 10));
+				if (j.text.find_first_of(".eE") != std::string::npos || j.text == "NaN" || j.text == "Infinity" || j.text == "-Infinity")
+					return Value::Float(j.number);
+				{
+					errno = 0;
+					char* end = nullptr;
+					const long long iv = std::strtoll(j.text.c_str(), &end, 10);
+					if (errno != ERANGE && end != j.text.c_str() && *end == '\0')
+						return Value::Int(iv);
+					return Value::Float(j.number);
+				}
 			case Json::Kind::String: return Value::Str(j.text);
 			case Json::Kind::Array: { Value a; a.kind = Value::Kind::Array; for (const Json& x : j.items) a.items.push_back(FromJson(x)); return a; }
 			case Json::Kind::Object: { Value o = Value::Obj(); for (const auto& kv : j.fields) o.fields[kv.first] = FromJson(kv.second); return o; }

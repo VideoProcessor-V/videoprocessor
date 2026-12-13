@@ -123,8 +123,34 @@ namespace FrameQuiet
 		// Every VP-pathway render, before pl_render_image (PlanEntrance; the Original pathway calls OriginalFrame() instead): native
 		// copies a hook records are issued by End(). An End() that never came (the seam was not reached) is made up now, outside
 		// the new frame's libplacebo work, and counted (MissedEnds, named apart from late copies in the decision).
+		void PreArm(pl_gpu gpu)
+		{
+			if (armed && !preArmed)
+			{
+				++missedEnds;
+				EndFrame();
+			}
+			if (!armed)
+			{
+				armed = true;
+				preArmed = true;
+				armedGpu = gpu;
+				LedDrive::DeferredCopies::ForThisThread().Arm();
+			}
+			else
+			{
+				armedGpu = gpu;
+			}
+		}
+
 		void Arm(pl_gpu gpu)
 		{
+			if (preArmed)
+			{
+				preArmed = false;
+				armedGpu = gpu;
+				return;
+			}
 			if (armed)
 			{
 				++missedEnds;
@@ -142,6 +168,7 @@ namespace FrameQuiet
 		// live switch is ended here once (its copies issued, its decision dropped: Original shows no native readback entry).
 		void OriginalFrame(pl_gpu gpu)
 		{
+			preArmed = false;
 			if (armed)
 				EndFrame();
 			ReleaseLeadNotice();
@@ -166,7 +193,11 @@ namespace FrameQuiet
 				monitor.Frame(armedGpu, dispatch, image, sequence, wallSeconds);
 				return;
 			}
-			monitor.SetFrameBound(true, LeadFrames(sourceRateHz, leadNotice));   // idempotent
+			const uint32_t lead = LeadFrames(sourceRateHz, leadNotice);
+			if (!monitor.FrameBound())
+				monitor.SetFrameBound(true, lead);
+			else
+				monitor.UpdateFrameLead(lead);
 			boundNow = true;
 			time.Advance(sequence, sourceRateHz);
 			frame = image;
@@ -201,6 +232,7 @@ namespace FrameQuiet
 			if (!armed)
 				return;
 			armed = false;
+			preArmed = false;
 			LedDrive::DeferredCopies& deferred = LedDrive::DeferredCopies::ForThisThread();
 			bool ranWork = deferred.Flush() > 0;
 			if (pending)
@@ -243,7 +275,7 @@ namespace FrameQuiet
 		unsigned long long missedEnds = 0, flushes = 0;
 		static constexpr unsigned long long kRecentFrames = 600;   // about 25 s at 24p: a transient shows, then clears
 		unsigned long long endCount = 0, lastEventEnd = 0, lateSeen = 0, refusedSeen = 0;
-		bool pending = false, armed = false, boundNow = false;
+		bool pending = false, armed = false, preArmed = false, boundNow = false;
 		GeneralRate::FallbackNotice leadNotice;
 	};
 

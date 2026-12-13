@@ -113,6 +113,7 @@ namespace QualityPattern
 		std::deque<Record> records_;        // bounded by kRecordsKept, ascending emission order
 		ProducerCounters counters_;
 		uint64_t reductionSeen_ = 0;        // lane thread: sum of the reduction counters (detector + short lead) at the last job
+		int lastKnownContainerBits_ = 0;
 		SourceIdentity::Forensics::BitDepthSprtAccumulator bitDepthSprt_;
 		std::deque<std::pair<uint64_t, SourceIdentity::Forensics::BitDepthSprtAccumulator::StateView>> forensicBySeq_;
 	};

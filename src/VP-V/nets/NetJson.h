@@ -5,8 +5,10 @@
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <locale>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -62,9 +64,44 @@ namespace VpNets
 
 			static void PutUtf8(std::string& out, unsigned cp)
 			{
-				if (cp < 0x80) out += static_cast<char>(cp);
-				else if (cp < 0x800) { out += static_cast<char>(0xC0 | (cp >> 6)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
-				else { out += static_cast<char>(0xE0 | (cp >> 12)); out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F)); out += static_cast<char>(0x80 | (cp & 0x3F)); }
+				if (cp < 0x80u) out += static_cast<char>(cp);
+				else if (cp < 0x800u)
+				{
+					out += static_cast<char>(0xC0u | (cp >> 6));
+					out += static_cast<char>(0x80u | (cp & 0x3Fu));
+				}
+				else if (cp < 0x10000u)
+				{
+					out += static_cast<char>(0xE0u | (cp >> 12));
+					out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+					out += static_cast<char>(0x80u | (cp & 0x3Fu));
+				}
+				else if (cp <= 0x10FFFFu)
+				{
+					out += static_cast<char>(0xF0u | (cp >> 18));
+					out += static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+					out += static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+					out += static_cast<char>(0x80u | (cp & 0x3Fu));
+				}
+			}
+
+			bool ParseHex4(unsigned& outCp)
+			{
+				if (i + 4 > s.size()) return Fail("bad \\u escape");
+				unsigned cp = 0;
+				for (size_t k = 0; k < 4; ++k)
+				{
+					const unsigned char ch = static_cast<unsigned char>(s[i + k]);
+					if (!std::isxdigit(ch)) return Fail("bad \\u escape");
+					unsigned d = 0;
+					if (ch >= '0' && ch <= '9') d = static_cast<unsigned>(ch - '0');
+					else if (ch >= 'a' && ch <= 'f') d = static_cast<unsigned>(10 + (ch - 'a'));
+					else d = static_cast<unsigned>(10 + (ch - 'A'));
+					cp = (cp << 4) | d;
+				}
+				i += 4;
+				outCp = cp;
+				return true;
 			}
 
 			bool String(std::string& out)
@@ -79,6 +116,9 @@ namespace VpNets
 					c = s[i++];
 					switch (c)
 					{
+					case '"': out += '"'; break;
+					case '\\': out += '\\'; break;
+					case '/': out += '/'; break;
 					case 'n': out += '\n'; break;
 					case 't': out += '\t'; break;
 					case 'r': out += '\r'; break;
@@ -86,13 +126,27 @@ namespace VpNets
 					case 'f': out += '\f'; break;
 					case 'u':
 					{
-						if (i + 4 > s.size()) return Fail("bad \\u escape");
-						const unsigned cp = static_cast<unsigned>(std::strtoul(s.substr(i, 4).c_str(), nullptr, 16));
-						i += 4;
+						unsigned cp = 0;
+						if (!ParseHex4(cp)) return false;
+						if (cp >= 0xD800u && cp <= 0xDBFFu)
+						{
+							if (i + 2 > s.size() || s[i] != '\\' || s[i + 1] != 'u')
+								return Fail("unpaired high surrogate");
+							i += 2;
+							unsigned low = 0;
+							if (!ParseHex4(low)) return false;
+							if (low < 0xDC00u || low > 0xDFFFu)
+								return Fail("invalid low surrogate");
+							cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+						}
+						else if (cp >= 0xDC00u && cp <= 0xDFFFu)
+						{
+							return Fail("unpaired low surrogate");
+						}
 						PutUtf8(out, cp);
 						break;
 					}
-					default: out += c; break;   // \" \\ \/
+					default: return Fail("bad escape");
 					}
 				}
 				if (i >= s.size()) return Fail("unterminated string");
@@ -152,18 +206,47 @@ namespace VpNets
 				if (c == '-' || (c >= '0' && c <= '9'))
 				{
 					const size_t start = i;
-					++i;
-					while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.' || s[i] == 'e' || s[i] == 'E' || s[i] == '+' || s[i] == '-'))
+					if (s[i] == '-') ++i;
+					if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+						return Fail("malformed number");
+					if (s[i] == '0')
+					{
 						++i;
-					v.kind = Json::Kind::Number;
+						if (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
+							return Fail("leading zero in number");
+					}
+					else
+					{
+						while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+					}
+					if (i < s.size() && s[i] == '.')
+					{
+						++i;
+						if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+							return Fail("malformed number fraction");
+						while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+					}
+					if (i < s.size() && (s[i] == 'e' || s[i] == 'E'))
+					{
+						++i;
+						if (i < s.size() && (s[i] == '+' || s[i] == '-')) ++i;
+						if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
+							return Fail("malformed number exponent");
+						while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+					}
 					v.text = s.substr(start, i - start);
-					v.number = std::strtod(v.text.c_str(), nullptr);
+					std::istringstream numIn(v.text);
+					numIn.imbue(std::locale::classic());
+					double dv = 0.0;
+					if (!(numIn >> dv))
+						return Fail("malformed number");
+					v.kind = Json::Kind::Number;
+					v.number = dv;
 					return true;
 				}
 				// Python's json.dump writes NaN/Infinity for non-finite floats.
-				if (s.compare(i, 3, "NaN") == 0) { v.kind = Json::Kind::Number; v.text = "NaN"; v.number = std::strtod("nan", nullptr); i += 3; return true; }
+				if (s.compare(i, 3, "NaN") == 0) { v.kind = Json::Kind::Number; v.text = "NaN"; v.number = std::numeric_limits<double>::quiet_NaN(); i += 3; return true; }
 				if (s.compare(i, 8, "Infinity") == 0) { v.kind = Json::Kind::Number; v.text = "Infinity"; v.number = std::numeric_limits<double>::infinity(); i += 8; return true; }
-				if (s.compare(i, 9, "-Infinity") == 0) { v.kind = Json::Kind::Number; v.text = "-Infinity"; v.number = -std::numeric_limits<double>::infinity(); i += 9; return true; }
 				return Fail("unexpected character");
 			}
 		};

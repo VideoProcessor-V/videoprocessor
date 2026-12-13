@@ -61,8 +61,11 @@ public:
 	// '\\', a leading '/', a ".." component, or once Finish() has run.
 	bool Add(const std::string& name, const void* data, size_t size)
 	{
-		if (finished_ || !ValidName(name) || size >= 0xFFFFFFFFull ||
-			archive_.size() + size + name.size() + 64 >= 0xFFFFFFFFull)
+		if (finished_ || !ValidName(name) || entries_.size() >= 0xFFFFu || size >= 0xFFFFFFFFull)
+			return false;
+		const uint64_t newLocalBytes = 30ull + static_cast<uint64_t>(name.size()) + static_cast<uint64_t>(size);
+		const uint64_t newCentralBytes = 46ull + static_cast<uint64_t>(name.size());
+		if (static_cast<uint64_t>(archive_.size()) + newLocalBytes + centralDirBytes_ + newCentralBytes + 22ull > 0xFFFFFFFFull)
 			return false;
 		for (const Entry& entry : entries_)
 			if (entry.name == name)
@@ -91,6 +94,7 @@ public:
 			archive_.insert(archive_.end(), bytes, bytes + size);
 		}
 		entries_.push_back(entry);
+		centralDirBytes_ += newCentralBytes;
 		return true;
 	}
 
@@ -181,7 +185,7 @@ public:
 			const uint32_t offset = Get32(zip, position + 42);
 			if (method != 0 || compressed != size)
 				return fail("not stored");
-			if (position + 46 + nameLength > end)
+			if (static_cast<uint64_t>(position) + 46ull + nameLength + extraLength + commentLength > end)
 				return fail("name bounds");
 			ReadEntry entry;
 			entry.name.assign(reinterpret_cast<const char*>(&zip[position + 46]), nameLength);
@@ -203,6 +207,8 @@ public:
 			out.push_back(entry);
 			position += 46 + nameLength + extraLength + commentLength;
 		}
+		if (position != end)
+			return fail("directory bounds");
 		return true;
 	}
 
@@ -261,5 +267,6 @@ private:
 	DosTime time_;
 	std::vector<unsigned char> archive_;
 	std::vector<Entry> entries_;
+	uint64_t centralDirBytes_ = 0;
 	bool finished_ = false;
 };

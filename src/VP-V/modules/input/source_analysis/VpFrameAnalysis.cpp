@@ -503,7 +503,8 @@ namespace VpFrameAnalysis
 		view.strideSamples = view.width;
 		view.msbShift = 6;   // 10-bit sampler codes in the low bits of 16
 		// G8 / H-01: carry canonical source bit depth on CPU tap views so downstream kernels never assume 10-bit.
-		if (source.format == Vpv::AnalysisLuma::kPackedDolbyVision422)
+		if (source.format == Vpv::AnalysisLuma::kPackedDolbyVision422 ||
+			source.format == AnalysisLumaFormat::DecodedDolbyVision422)
 			view.sourceBits = 12;
 		else
 		{
@@ -947,6 +948,7 @@ namespace VpFrameAnalysis
 			// as a private site of the tap12 unit (ComputeOnce report), never uncounted. Resolved on the first sample only, so a
 			// frame the monitor skips (already looked at) is neither looked up nor counted.
 			tap.codeMaximum = static_cast<uint32_t>(DvTunnelTapLaw::kLevels - 1);
+			tap.blackLevel = Vpv::AnalysisDomain::NormalizedBlackLevel(state.source, tap.codeMaximum);
 			tap.read = [&state, sequence, host](int x, int y) {
 				if (state.how == 0)
 				{
@@ -963,6 +965,7 @@ namespace VpFrameAnalysis
 			};
 			return tap;
 		}
+		tap.blackLevel = Vpv::AnalysisDomain::NormalizedBlackLevel(state.source, tap.codeMaximum);
 		tap.read = [&state](int x, int y) {
 			uint16_t code = 0;   // WP-23: the shared decode when ready
 			return state.source.SampleLuma(x, y, code) ? static_cast<int>(code) : 0;

@@ -90,34 +90,51 @@ namespace CrashState
 		// filter) on the same thread does not run the handler's write again.
 		thread_local bool t_inCrashHandler = false;
 
+		struct CrashHandlerGuard
+		{
+			bool previous;
+			CrashHandlerGuard() noexcept : previous(t_inCrashHandler) { t_inCrashHandler = true; }
+			~CrashHandlerGuard() noexcept { t_inCrashHandler = previous; }
+			CrashHandlerGuard(const CrashHandlerGuard&) = delete;
+			CrashHandlerGuard& operator=(const CrashHandlerGuard&) = delete;
+		};
+
 		LONG WINAPI UnhandledFilter(EXCEPTION_POINTERS* pointers)
 		{
+			if (t_inCrashHandler)
+				return EXCEPTION_CONTINUE_SEARCH;
 			Recorder* recorder = g_handlerRecorder;
-			if (recorder && !t_inCrashHandler)
+			if (recorder)
 			{
 				char code[16];
 				std::snprintf(code, sizeof(code), "%08lX",
 					pointers && pointers->ExceptionRecord ? pointers->ExceptionRecord->ExceptionCode : 0ul);
 				recorder->WriteFromHandler(std::string("unhandled exception 0x") + code);
-				t_inCrashHandler = true;   // the dump is guarded against re-entry too
-				recorder->WriteMinidump(pointers);
-				t_inCrashHandler = false;
 			}
-			return g_previousFilter ? g_previousFilter(pointers) : EXCEPTION_CONTINUE_SEARCH;
+			CrashHandlerGuard guard;   // keep re-entry guard active across dump and chaining
+			if (recorder)
+				recorder->WriteMinidump(pointers);
+			if (g_previousFilter && g_previousFilter != &UnhandledFilter)
+				return g_previousFilter(pointers);
+			return EXCEPTION_CONTINUE_SEARCH;
 		}
 
 		void TerminateHandler()
 		{
-			Recorder* recorder = g_handlerRecorder;
-			if (recorder && !t_inCrashHandler)
+			if (!t_inCrashHandler)
 			{
-				recorder->WriteFromHandler("std::terminate");
-				t_inCrashHandler = true;   // the dump is guarded against re-entry too
-				recorder->WriteMinidump(nullptr);
-				t_inCrashHandler = false;
-				g_terminateRecorded.store(true);
+				Recorder* recorder = g_handlerRecorder;
+				if (recorder)
+					recorder->WriteFromHandler("std::terminate");
+				CrashHandlerGuard guard;   // keep re-entry guard active across dump and chaining
+				if (recorder)
+				{
+					recorder->WriteMinidump(nullptr);
+					g_terminateRecorded.store(true);
+				}
+				if (g_previousTerminate && g_previousTerminate != &TerminateHandler)
+					g_previousTerminate();
 			}
-			if (g_previousTerminate) g_previousTerminate();
 			std::abort();
 		}
 
@@ -545,8 +562,12 @@ namespace CrashState
 	void Recorder::InstallCrashHandler()
 	{
 		g_handlerRecorder = this;
-		g_previousFilter = SetUnhandledExceptionFilter(UnhandledFilter);
-		g_previousTerminate = std::set_terminate(TerminateHandler);
+		const LPTOP_LEVEL_EXCEPTION_FILTER previousFilter = SetUnhandledExceptionFilter(UnhandledFilter);
+		if (previousFilter != &UnhandledFilter)
+			g_previousFilter = previousFilter;
+		const std::terminate_handler previousTerminate = std::set_terminate(TerminateHandler);
+		if (previousTerminate != &TerminateHandler)
+			g_previousTerminate = previousTerminate;
 		// Bug hunt 2026-10-17: abort() on any thread records the crash state.
 		const AbortSignalHandler previousAbort = std::signal(SIGABRT, AbortHandler);
 		if (previousAbort != SIG_ERR && previousAbort != AbortHandler)
@@ -656,6 +677,7 @@ namespace CrashState
 		const wchar_t* versionUrl, bool versionDirty)
 	{
 		InstallLogRing();
+		Vpv::Diagnostics::GlobalLogSizeGuard().SetEnabled(true);
 		std::string logPath = DebugLog::GetExecutableLogFilePath();
 		std::string folder;
 		const size_t sep = logPath.find_last_of("\\/");
@@ -663,6 +685,8 @@ namespace CrashState
 			folder = logPath.substr(0, sep);
 		else
 			folder = "logs";
+		for (const std::string& kept : PreserveLeftover(folder))
+			DebugLog::Log("Crash state: the previous run did not exit cleanly; kept %s in %s", kept.c_str(), folder.c_str());
 		Recorder& recorder = Global();
 		auto toUtf8 = [](const wchar_t* ws) -> std::string {
 			if (!ws || !*ws) return std::string();

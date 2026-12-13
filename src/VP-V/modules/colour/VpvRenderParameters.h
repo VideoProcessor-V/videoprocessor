@@ -81,6 +81,11 @@ namespace Vpv
 			pl_render_params& renderParams,
 			std::string& error)
 		{
+			if (billChromaUpscaler == "none")
+			{
+				renderParams.plane_upscaler = nullptr;
+				return true;
+			}
 			const char* chromaExport = BillChromaUpscalerExport(billChromaUpscaler);
 			if (!chromaExport)
 			{

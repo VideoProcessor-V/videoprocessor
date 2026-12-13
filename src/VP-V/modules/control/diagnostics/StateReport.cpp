@@ -71,12 +71,30 @@ namespace StateReport
 				(index == 0 || !std::isalnum(static_cast<unsigned char>(text[index - 1])));
 		}
 
+		size_t UncPrefixLength(const std::string& text, size_t index)
+		{
+			if (index > 0 && text[index - 1] == '\\')
+				return 0;
+			if (index + 4 < text.size() &&
+				text[index] == '\\' && text[index + 1] == '\\' &&
+				text[index + 2] == '\\' && text[index + 3] == '\\' &&
+				(std::isalnum(static_cast<unsigned char>(text[index + 4])) || text[index + 4] == '?' ||
+					text[index + 4] == '.'))
+			{
+				return 4;
+			}
+			if (index + 2 < text.size() && text[index] == '\\' && text[index + 1] == '\\' &&
+				(std::isalnum(static_cast<unsigned char>(text[index + 2])) || text[index + 2] == '?' ||
+					text[index + 2] == '.'))
+			{
+				return 2;
+			}
+			return 0;
+		}
+
 		bool IsUncStart(const std::string& text, size_t index)
 		{
-			return index + 2 < text.size() && text[index] == '\\' && text[index + 1] == '\\' &&
-				(std::isalnum(static_cast<unsigned char>(text[index + 2])) || text[index + 2] == '?' ||
-					text[index + 2] == '.') &&
-				(index == 0 || text[index - 1] != '\\');
+			return UncPrefixLength(text, index) > 0;
 		}
 
 		bool IsPathDelimiter(char c)
@@ -90,14 +108,17 @@ namespace StateReport
 		// contain spaces; the last component ends at the first space.
 		size_t PathEnd(const std::string& text, size_t start)
 		{
-			size_t lastSeparator = start + 2;
-			size_t index = start + 2;
+			const size_t uncPrefix = UncPrefixLength(text, start);
+			const size_t bodyStart = uncPrefix > 0 ? start + uncPrefix : start + 2;
+			size_t lastSeparator = bodyStart;
+			size_t index = bodyStart;
 			for (; index < text.size(); ++index)
 			{
 				const char c = text[index];
-				if (IsPathDelimiter(c) && !(c == '?' && index == start + 2))
+				if (IsPathDelimiter(c) && !(c == '?' && index == bodyStart))
 					break;
-				if (index > start + 2 && (IsDriveStart(text, index) || IsUncStart(text, index)))
+				if (index > bodyStart && text[index - 1] == ' ' &&
+					(IsDriveStart(text, index) || IsUncStart(text, index)))
 					break;
 				if (c == '\\' || c == '/')
 					lastSeparator = index;
@@ -125,16 +146,30 @@ namespace StateReport
 					bool kept = false;
 					for (const auto& root : context.keptRoots)
 					{
-						if (root.first.size() < 3 || !StartsWithNoCase(path, 0, root.first))
-							continue;
-						const size_t after = root.first.size();
-						if (after == path.size() || path[after] == '\\' || path[after] == '/')
+						const auto tryKeepPrefix = [&](const std::string& prefix) -> bool
 						{
-							std::string rest = path.substr(after);
-							// A kept root's remainder may still hold a user name
-							// (rare); the word pass below handles it.
-							out += root.second;
-							out += rest;
+							if (prefix.size() < 3 || !StartsWithNoCase(path, 0, prefix))
+								return false;
+							const size_t after = prefix.size();
+							if (after == path.size() || path[after] == '\\' || path[after] == '/')
+							{
+								std::string rest = path.substr(after);
+								// A kept root's remainder may still hold a user name
+								// (rare); the word pass below handles it.
+								out += root.second;
+								out += rest;
+								return true;
+							}
+							return false;
+						};
+						if (tryKeepPrefix(root.first))
+						{
+							kept = true;
+							break;
+						}
+						const std::string escapedRoot = JsonEscape(root.first);
+						if (escapedRoot != root.first && tryKeepPrefix(escapedRoot))
+						{
 							kept = true;
 							break;
 						}
@@ -240,9 +275,10 @@ namespace StateReport
 					++keyEnd;
 				const std::string key = line.substr(index, keyEnd - index);
 				size_t cursor = keyEnd;
-				if (cursor < line.size() && line[cursor] == '"')
+				const bool jsonQuotedKey = cursor < line.size() && line[cursor] == '"';
+				if (jsonQuotedKey)
 					++cursor;
-				while (cursor < line.size() && line[cursor] == ' ')
+				while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
 					++cursor;
 				const bool assignment = cursor < line.size() && (line[cursor] == ':' || line[cursor] == '=') &&
 					!(line[cursor] == ':' && cursor + 1 < line.size() && (line[cursor + 1] == '\\' || line[cursor + 1] == '/'));
@@ -253,25 +289,39 @@ namespace StateReport
 					continue;
 				}
 				++cursor;
-				while (cursor < line.size() && line[cursor] == ' ')
+				while (cursor < line.size() && (line[cursor] == ' ' || line[cursor] == '\t'))
 					++cursor;
 				out.append(line, index, cursor - index);
 				size_t valueEnd = cursor;
 				if (cursor < line.size() && line[cursor] == '"')
 				{
-					valueEnd = line.find('"', cursor + 1);
-					valueEnd = valueEnd == std::string::npos ? line.size() : valueEnd + 1;
+					size_t i = cursor + 1;
+					while (i < line.size())
+					{
+						if (line[i] == '\\' && i + 1 < line.size())
+						{
+							i += 2;
+							continue;
+						}
+						if (line[i] == '"')
+						{
+							++i;
+							break;
+						}
+						++i;
+					}
+					valueEnd = i;
 					out += "\"<redacted>\"";
 				}
 				else
 				{
-					// A config value runs to the end of the line (or a comma/brace
+					// A config value runs to the end of the line (or a comma/brace/bracket
 					// in JSON-like text); an empty value stays empty.
 					while (valueEnd < line.size() && line[valueEnd] != ',' && line[valueEnd] != '}' &&
-						line[valueEnd] != '\r' && line[valueEnd] != '\n')
+						line[valueEnd] != ']' && line[valueEnd] != '\r' && line[valueEnd] != '\n')
 						++valueEnd;
 					if (valueEnd > cursor)
-						out += "<redacted>";
+						out += jsonQuotedKey ? "\"<redacted>\"" : "<redacted>";
 				}
 				index = valueEnd;
 			}

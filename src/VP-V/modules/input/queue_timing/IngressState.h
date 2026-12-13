@@ -115,6 +115,7 @@ namespace Vpv
 	// Capture timestamp breaks (UpdateFrameRateAndPPM's discontinuity branch).
 	std::atomic<uint64_t> m_captureTimestampBreaks{0};
 	std::atomic<bool> m_pulldownResetRequested{false};
+	std::atomic<bool> m_pulldownLiveResetRequested{false};
 	std::atomic<int> m_pulldownCadence{0};   // (cycle << 16) | new frames per cycle; 0 = not locked
 	std::atomic<bool> m_pulldownAcquiring{false};   // SK-MV: a film cadence is being acquired (Detector::Acquiring), not yet locked
 	std::atomic<uint64_t> m_pulldownSkipped{0};

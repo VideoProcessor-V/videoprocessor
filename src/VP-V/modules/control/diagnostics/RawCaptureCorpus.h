@@ -78,20 +78,36 @@ struct RawCorpusSegment
 	{
 		if (index >= frames.size())
 			return false;
-		std::ifstream in(folder + "\\" + frames[index].file, std::ios::binary);
+		if (width == 0 || height == 0 || static_cast<uint64_t>(width) * 4ull > 0xFFFFFFFFull)
+			return false;
+		const std::string& fileName = frames[index].file;
+		if (fileName.empty() || fileName.find("..") != std::string::npos ||
+			fileName.find('/') != std::string::npos || fileName.find('\\') != std::string::npos ||
+			fileName.find(':') != std::string::npos)
+			return false;
+		uint64_t minRowBytes = static_cast<uint64_t>(width) * 4ull;
+		if (encoding == VideoFrameEncoding::V210)
+			minRowBytes = ((static_cast<uint64_t>(width) + 47ull) / 48ull) * 128ull;
+		else if (encoding == VideoFrameEncoding::UYVY)
+			minRowBytes = static_cast<uint64_t>(width) * 2ull;
+		if (minRowBytes == 0 || minRowBytes > 0xFFFFFFFFull)
+			return false;
+		const uint32_t stride = rowBytes ? rowBytes : static_cast<uint32_t>(minRowBytes);
+		if (stride < minRowBytes)
+			return false;
+		std::ifstream in(folder + "\\" + fileName, std::ios::binary);
 		if (!in)
 			return false;
 		std::vector<uint8_t> raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-		const uint32_t stride = rowBytes ? rowBytes : width * 4;
-		if (raw.size() < static_cast<size_t>(stride) * height)
+		if (raw.size() / height < stride)
 			return false;
 		if (rgb8AsR210 && EightBitRgb())
 		{
 			std::vector<uint8_t> packed;
 			DvLoopback::EightBitRgbToR210(raw.data(), width, height, stride, encoding, packed);
 			// VP's r210 rows are padded to 64 pixels (VideoState::BytesPerRow).
-			const uint32_t vpStride = ((width + 63) / 64) * 256;
-			bytes.assign(static_cast<size_t>(vpStride) * height, 0);
+			const uint64_t vpStride = ((static_cast<uint64_t>(width) + 63ull) / 64ull) * 256ull;
+			bytes.assign(static_cast<size_t>(vpStride * height), 0);
 			for (uint32_t y = 0; y < height; ++y)
 				std::copy_n(packed.data() + static_cast<size_t>(y) * width * 4, static_cast<size_t>(width) * 4,
 					bytes.data() + static_cast<size_t>(y) * vpStride);

@@ -34,7 +34,7 @@ namespace VpNets
 					{ "void", { Base::Void, 0, 0 } },
 					{ "float", { Base::Float, 1, 0 } }, { "vec2", { Base::Float, 2, 0 } }, { "vec3", { Base::Float, 3, 0 } }, { "vec4", { Base::Float, 4, 0 } },
 					{ "int", { Base::Int, 1, 0 } }, { "ivec2", { Base::Int, 2, 0 } }, { "ivec3", { Base::Int, 3, 0 } }, { "ivec4", { Base::Int, 4, 0 } },
-					{ "uint", { Base::Int, 1, 0 } }, { "uvec2", { Base::Int, 2, 0 } }, { "uvec3", { Base::Int, 3, 0 } }, { "uvec4", { Base::Int, 4, 0 } },
+					{ "uint", { Base::Uint, 1, 0 } }, { "uvec2", { Base::Uint, 2, 0 } }, { "uvec3", { Base::Uint, 3, 0 } }, { "uvec4", { Base::Uint, 4, 0 } },
 					{ "bool", { Base::Bool, 1, 0 } }, { "bvec2", { Base::Bool, 2, 0 } }, { "bvec3", { Base::Bool, 3, 0 } }, { "bvec4", { Base::Bool, 4, 0 } },
 					{ "mat4", { Base::Float, 16, 0 } },
 				};
@@ -59,6 +59,16 @@ namespace VpNets
 				return u;
 			}
 
+			int ArithRightShift(int v, uint32_t sh)
+			{
+				sh &= 31u;
+				if (sh == 0u) return v;
+				const uint32_t u = IntToBits(v);
+				if (u & 0x80000000u)
+					return BitsToInt((u >> sh) | (~0u << (32u - sh)));
+				return BitsToInt(u >> sh);
+			}
+
 			bool ParseDoubleClassic(const std::string& s, double& out)
 			{
 				std::istringstream in(s);
@@ -77,6 +87,8 @@ namespace VpNets
 				std::string text;
 				double number = 0.0;
 				int intVal = 0;
+				uint32_t uintVal = 0;
+				bool isUint = false;
 				int line = 1;
 			};
 
@@ -98,9 +110,20 @@ namespace VpNets
 					}
 					if (c == '/' && i + 1 < s.size() && s[i + 1] == '*')
 					{
+						const int startLine = line;
 						i += 2;
-						while (i + 1 < s.size() && !(s[i] == '*' && s[i + 1] == '/')) { if (s[i] == '\n') ++line; ++i; }
-						i += 2;
+						bool closed = false;
+						while (i + 1 < s.size())
+						{
+							if (s[i] == '*' && s[i + 1] == '/') { i += 2; closed = true; break; }
+							if (s[i] == '\n') ++line;
+							++i;
+						}
+						if (!closed)
+						{
+							if (error) *error = "line " + std::to_string(startLine) + ": unterminated block comment";
+							return false;
+						}
 						continue;
 					}
 					if (c == '#')
@@ -132,11 +155,12 @@ namespace VpNets
 							}
 							while (i < s.size() && std::isxdigit(static_cast<unsigned char>(s[i]))) ++i;
 							t.text = s.substr(a, i - a);
-							if (i < s.size() && (s[i] == 'u' || s[i] == 'U')) ++i;
+							if (i < s.size() && (s[i] == 'u' || s[i] == 'U')) { t.isUint = true; ++i; }
 							t.kind = Tok::Int;
 							const uint32_t u = static_cast<uint32_t>(std::strtoull(t.text.c_str(), nullptr, 16));
+							t.uintVal = u;
 							t.intVal = BitsToInt(u);
-							t.number = static_cast<double>(t.intVal);
+							t.number = t.isUint ? static_cast<double>(u) : static_cast<double>(t.intVal);
 							out.push_back(t);
 							continue;
 						}
@@ -153,7 +177,7 @@ namespace VpNets
 						}
 						t.text = s.substr(a, i - a);
 						if (i < s.size() && (s[i] == 'f' || s[i] == 'F')) { isFloat = true; ++i; }
-						else if (i < s.size() && (s[i] == 'u' || s[i] == 'U')) ++i;
+						else if (!isFloat && i < s.size() && (s[i] == 'u' || s[i] == 'U')) { t.isUint = true; ++i; }
 						t.kind = isFloat ? Tok::Float : Tok::Int;
 						if (isFloat)
 						{
@@ -168,8 +192,9 @@ namespace VpNets
 						else
 						{
 							const uint32_t u = static_cast<uint32_t>(std::strtoull(t.text.c_str(), nullptr, 10));
+							t.uintVal = u;
 							t.intVal = BitsToInt(u);
-							t.number = static_cast<double>(t.intVal);
+							t.number = t.isUint ? static_cast<double>(u) : static_cast<double>(t.intVal);
 						}
 						out.push_back(t);
 						continue;
@@ -213,7 +238,7 @@ namespace VpNets
 				Dot, Length, Distance, Normalize, Any, All, Not,
 				GreaterThan, GreaterThanEqual, LessThan, LessThanEqual, Equal, NotEqual,
 				TexelFetch, Texture, ImageSize, ImageStore, IsNan, IsInf, Fma,
-				FloatBitsToUint, UintBitsToFloat,
+				FloatBitsToUint, FloatBitsToInt, UintBitsToFloat,
 			};
 
 			struct Node
@@ -277,8 +302,9 @@ namespace VpNets
 					const int src = v.n == 1 ? 0 : k;
 					if (src >= v.n) break;
 					if (t.base == Base::Float) r.f[k] = v.F(src);
-					else if (t.base == Base::Int) r.i[k] = v.base == Base::Float ? static_cast<int>(v.f[src]) : v.i[src];
-					else r.i[k] = v.base == Base::Float ? (v.f[src] != 0.0f) : (v.i[src] != 0);
+					else if (t.base == Base::Int) r.i[k] = v.I(src);
+					else if (t.base == Base::Uint) r.i[k] = BitsToInt(v.U(src));
+					else r.i[k] = v.base == Base::Float ? (v.f[src] != 0.0f ? 1 : 0) : (v.i[src] != 0 ? 1 : 0);
 				}
 				return r;
 			}
@@ -431,7 +457,7 @@ namespace VpNets
 					if (!IsLit(k)) return n;
 				Context dummy;
 				std::vector<Value> frame;
-				Value v = Eval(n, dummy, frame);
+				Value v = Eval(n, dummy, frame, nullptr);
 				if (!dummy.error.empty()) return n;
 				Node& again = nodes[n];
 				again.kind = NK::Lit;
@@ -646,7 +672,7 @@ namespace VpNets
 					{ "equal", BI::Equal }, { "notEqual", BI::NotEqual }, { "texelFetch", BI::TexelFetch }, { "texture", BI::Texture },
 					{ "textureLod", BI::Texture }, { "imageSize", BI::ImageSize }, { "imageStore", BI::ImageStore }, { "isnan", BI::IsNan },
 					{ "isinf", BI::IsInf }, { "fma", BI::Fma },
-					{ "floatBitsToUint", BI::FloatBitsToUint }, { "floatBitsToInt", BI::FloatBitsToUint },
+					{ "floatBitsToUint", BI::FloatBitsToUint }, { "floatBitsToInt", BI::FloatBitsToInt },
 					{ "uintBitsToFloat", BI::UintBitsToFloat }, { "intBitsToFloat", BI::UintBitsToFloat },
 				};
 				const auto it = kB.find(s);
@@ -668,7 +694,8 @@ namespace VpNets
 				{
 					++p;
 					const int n = NewNode(NK::Lit);
-					nodes[n].lit = t.kind == Tok::Float ? Value::Float(static_cast<float>(t.number)) : Value::Int(t.intVal);
+					nodes[n].lit = t.kind == Tok::Float ? Value::Float(static_cast<float>(t.number))
+						: (t.isUint ? Value::Uint(t.uintVal) : Value::Int(t.intVal));
 					return n;
 				}
 				if (IsOp("("))
@@ -1080,7 +1107,12 @@ namespace VpNets
 						const float s = a.n == 16 ? b.F(0) : a.F(0);
 						Value r = m;
 						for (int k = 0; k < 16; ++k)
-							r.f[k] = o == '*' ? m.f[k] * s : (o == '/' && a.n == 16) ? m.f[k] / s : o == '+' ? m.f[k] + s : m.f[k] - s;
+						{
+							if (o == '*') r.f[k] = m.f[k] * s;
+							else if (o == '+') r.f[k] = m.f[k] + s;
+							else if (o == '-') r.f[k] = a.n == 16 ? m.f[k] - s : s - m.f[k];
+							else r.f[k] = a.n == 16 ? m.f[k] / s : s / m.f[k];
+						}
 						return r;
 					}
 					RtFail(ctx, nd, "unsupported matrix operation " + op);
@@ -1095,7 +1127,9 @@ namespace VpNets
 				Value r;
 				r.n = static_cast<uint8_t>(n);
 				const bool fl = a.base == Base::Float || b.base == Base::Float;
-				r.base = fl ? Base::Float : Base::Int;
+				const bool isShift = (op == "<<" || op == ">>");
+				const bool isUint = !fl && (isShift ? (a.base == Base::Uint) : (a.base == Base::Uint || b.base == Base::Uint));
+				r.base = fl ? Base::Float : (isUint ? Base::Uint : Base::Int);
 				for (int k = 0; k < n; ++k)
 				{
 					if (fl)
@@ -1111,18 +1145,45 @@ namespace VpNets
 					}
 					else
 					{
-						const int x = a.i[a.n == 1 ? 0 : k], y = b.i[b.n == 1 ? 0 : k];
+						const int xi = a.i[a.n == 1 ? 0 : k], yi = b.i[b.n == 1 ? 0 : k];
+						const uint32_t xu = IntToBits(xi), yu = IntToBits(yi);
 						int z = 0;
-						if (op == "+") z = x + y;
-						else if (op == "-") z = x - y;
-						else if (op == "*") z = x * y;
-						else if (op == "/") { if (y == 0) { RtFail(ctx, nd, "integer division by zero"); return Value(); } z = x / y; }
-						else if (op == "%") { if (y == 0) { RtFail(ctx, nd, "integer modulo by zero"); return Value(); } z = x % y; }
-						else if (op == "&") z = BitsToInt(IntToBits(x) & IntToBits(y));
-						else if (op == "|") z = BitsToInt(IntToBits(x) | IntToBits(y));
-						else if (op == "^") z = BitsToInt(IntToBits(x) ^ IntToBits(y));
-						else if (op == "<<") z = BitsToInt(IntToBits(x) << (IntToBits(y) & 31u));
-						else if (op == ">>") z = BitsToInt(IntToBits(x) >> (IntToBits(y) & 31u));
+						if (op == "+") z = BitsToInt(xu + yu);
+						else if (op == "-") z = BitsToInt(xu - yu);
+						else if (op == "*") z = BitsToInt(xu * yu);
+						else if (op == "/")
+						{
+							if (isUint)
+							{
+								if (yu == 0u) { RtFail(ctx, nd, "integer division by zero"); return Value(); }
+								z = BitsToInt(xu / yu);
+							}
+							else
+							{
+								if (yi == 0) { RtFail(ctx, nd, "integer division by zero"); return Value(); }
+								if (xu == 0x80000000u && yi == -1) z = BitsToInt(0x80000000u);
+								else z = xi / yi;
+							}
+						}
+						else if (op == "%")
+						{
+							if (isUint)
+							{
+								if (yu == 0u) { RtFail(ctx, nd, "integer modulo by zero"); return Value(); }
+								z = BitsToInt(xu % yu);
+							}
+							else
+							{
+								if (yi == 0) { RtFail(ctx, nd, "integer modulo by zero"); return Value(); }
+								if (xu == 0x80000000u && yi == -1) z = 0;
+								else z = xi % yi;
+							}
+						}
+						else if (op == "&") z = BitsToInt(xu & yu);
+						else if (op == "|") z = BitsToInt(xu | yu);
+						else if (op == "^") z = BitsToInt(xu ^ yu);
+						else if (op == "<<") z = BitsToInt(xu << (yu & 31u));
+						else if (op == ">>") z = isUint ? BitsToInt(xu >> (yu & 31u)) : ArithRightShift(xi, yu);
 						else { RtFail(ctx, nd, "unsupported integer operator " + op); return Value(); }
 						r.i[k] = z;
 					}
@@ -1151,6 +1212,11 @@ namespace VpNets
 						const float x = a.F(0), y = b.F(0);
 						res = op == "<" ? x < y : op == ">" ? x > y : op == "<=" ? x <= y : x >= y;
 					}
+					else if (a.base == Base::Uint || b.base == Base::Uint)
+					{
+						const uint32_t x = a.U(0), y = b.U(0);
+						res = op == "<" ? x < y : op == ">" ? x > y : op == "<=" ? x <= y : x >= y;
+					}
 					else
 					{
 						const int x = a.i[0], y = b.i[0];
@@ -1172,7 +1238,8 @@ namespace VpNets
 					for (int k = 0; k < t.n; ++k)
 					{
 						if (t.base == Base::Float) r.f[k] = args[0].F(0);
-						else if (t.base == Base::Int) r.i[k] = args[0].base == Base::Float ? static_cast<int>(args[0].f[0]) : args[0].i[0];
+						else if (t.base == Base::Int) r.i[k] = args[0].I(0);
+						else if (t.base == Base::Uint) r.i[k] = BitsToInt(args[0].U(0));
 						else r.i[k] = Truthy(args[0]) ? 1 : 0;
 					}
 					return r;
@@ -1198,7 +1265,8 @@ namespace VpNets
 					{
 						if (k >= t.n) { RtFail(ctx, nd, "too many constructor components"); return Value(); }
 						if (t.base == Base::Float) r.f[k] = a.F(c);
-						else if (t.base == Base::Int) r.i[k] = a.base == Base::Float ? static_cast<int>(a.f[c]) : a.i[c];
+						else if (t.base == Base::Int) r.i[k] = a.I(c);
+						else if (t.base == Base::Uint) r.i[k] = BitsToInt(a.U(c));
 						else r.i[k] = (a.base == Base::Float ? a.f[c] != 0.0f : a.i[c] != 0) ? 1 : 0;
 						++k;
 					}
@@ -1279,6 +1347,11 @@ namespace VpNets
 							const float x = a[0].F(k), y = a[1].F(k);
 							res = mode == 0 ? x > y : mode == 1 ? x >= y : mode == 2 ? x < y : mode == 3 ? x <= y : mode == 4 ? x == y : x != y;
 						}
+						else if (a[0].base == Base::Uint || a[1].base == Base::Uint)
+						{
+							const uint32_t x = a[0].U(k), y = a[1].U(k);
+							res = mode == 0 ? x > y : mode == 1 ? x >= y : mode == 2 ? x < y : mode == 3 ? x <= y : mode == 4 ? x == y : x != y;
+						}
 						else
 						{
 							const int x = a[0].i[k], y = a[1].i[k];
@@ -1292,10 +1365,26 @@ namespace VpNets
 				{
 				case BI::Abs:
 					if (!need(1)) return Value();
-					if (a[0].base == Base::Int) { Value r = a[0]; for (int k = 0; k < r.n; ++k) r.i[k] = std::abs(r.i[k]); return r; }
+					if (a[0].base == Base::Uint) return a[0];
+					if (a[0].base == Base::Int)
+					{
+						Value r = a[0];
+						for (int k = 0; k < r.n; ++k)
+						{
+							const uint32_t u = IntToBits(r.i[k]);
+							r.i[k] = (u & 0x80000000u) ? BitsToInt(0u - u) : r.i[k];
+						}
+						return r;
+					}
 					return unaryF([](float x) { return std::fabs(x); });
 				case BI::Sign:
 					if (!need(1)) return Value();
+					if (a[0].base == Base::Uint)
+					{
+						Value r = a[0];
+						for (int k = 0; k < r.n; ++k) r.i[k] = BitsToInt(r.U(k) > 0u ? 1u : 0u);
+						return r;
+					}
 					if (a[0].base == Base::Int) { Value r = a[0]; for (int k = 0; k < r.n; ++k) r.i[k] = (r.i[k] > 0) - (r.i[k] < 0); return r; }
 					return unaryF([](float x) { return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f; });
 				case BI::Floor: return unaryF([](float x) { return std::floor(x); });
@@ -1327,13 +1416,22 @@ namespace VpNets
 					if (a[0].base != Base::Float && a[1].base != Base::Float)
 					{
 						const int n = (std::max)(a[0].n, a[1].n);
+						const bool isUint = a[0].base == Base::Uint || a[1].base == Base::Uint;
 						Value r;
-						r.base = Base::Int;
+						r.base = isUint ? Base::Uint : Base::Int;
 						r.n = static_cast<uint8_t>(n);
 						for (int k = 0; k < n; ++k)
 						{
-							const int x = a[0].i[a[0].n == 1 ? 0 : k], y = a[1].i[a[1].n == 1 ? 0 : k];
-							r.i[k] = isMin ? (std::min)(x, y) : (std::max)(x, y);
+							if (isUint)
+							{
+								const uint32_t x = a[0].U(a[0].n == 1 ? 0 : k), y = a[1].U(a[1].n == 1 ? 0 : k);
+								r.i[k] = BitsToInt(isMin ? (std::min)(x, y) : (std::max)(x, y));
+							}
+							else
+							{
+								const int x = a[0].i[a[0].n == 1 ? 0 : k], y = a[1].i[a[1].n == 1 ? 0 : k];
+								r.i[k] = isMin ? (std::min)(x, y) : (std::max)(x, y);
+							}
 						}
 						return r;
 					}
@@ -1346,9 +1444,21 @@ namespace VpNets
 					if (!need(3)) return Value();
 					if (a[0].base != Base::Float && a[1].base != Base::Float && a[2].base != Base::Float)
 					{
+						const bool isUint = a[0].base == Base::Uint || a[1].base == Base::Uint || a[2].base == Base::Uint;
 						Value r = a[0];
+						r.base = isUint ? Base::Uint : Base::Int;
 						for (int k = 0; k < r.n; ++k)
-							r.i[k] = (std::min)((std::max)(r.i[k], a[1].i[a[1].n == 1 ? 0 : k]), a[2].i[a[2].n == 1 ? 0 : k]);
+						{
+							if (isUint)
+							{
+								const uint32_t x = r.U(k), lo = a[1].U(a[1].n == 1 ? 0 : k), hi = a[2].U(a[2].n == 1 ? 0 : k);
+								r.i[k] = BitsToInt((std::min)((std::max)(x, lo), hi));
+							}
+							else
+							{
+								r.i[k] = (std::min)((std::max)(r.i[k], a[1].i[a[1].n == 1 ? 0 : k]), a[2].i[a[2].n == 1 ? 0 : k]);
+							}
+						}
 						return r;
 					}
 					Value r = Convert(a[0], { Base::Float, a[0].n, 0 });
@@ -1447,12 +1557,13 @@ namespace VpNets
 					return r;
 				}
 				case BI::FloatBitsToUint:
+				case BI::FloatBitsToInt:
 				{
 					if (!need(1)) return Value();
 					const Value src = Convert(a[0], { Base::Float, a[0].n, 0 });
 					if (src.n < 1 || src.n > 4) { RtFail(ctx, nd, "floatBitsToUint expects scalar or vector"); return Value(); }
 					Value r;
-					r.base = Base::Int;
+					r.base = b == BI::FloatBitsToUint ? Base::Uint : Base::Int;
 					r.n = src.n;
 					for (int k = 0; k < r.n; ++k)
 					{
@@ -1465,7 +1576,7 @@ namespace VpNets
 				case BI::UintBitsToFloat:
 				{
 					if (!need(1)) return Value();
-					if (a[0].base != Base::Int || a[0].n < 1 || a[0].n > 4)
+					if ((a[0].base != Base::Int && a[0].base != Base::Uint) || a[0].n < 1 || a[0].n > 4)
 					{
 						RtFail(ctx, nd, "uintBitsToFloat expects integer scalar or vector");
 						return Value();
@@ -1475,7 +1586,7 @@ namespace VpNets
 					r.n = a[0].n;
 					for (int k = 0; k < r.n; ++k)
 					{
-						const uint32_t bits = IntToBits(a[0].i[k]);
+						const uint32_t bits = a[0].U(k);
 						std::memcpy(&r.f[k], &bits, sizeof(float));
 					}
 					return r;
@@ -1536,7 +1647,7 @@ namespace VpNets
 				const Node& nd = nodes[n];
 				const int target = nd.kids[0];
 				const Node& tn = nodes[target];
-				Value rhs = Eval(nd.kids[1], ctx, frame);
+				Value rhs = Eval(nd.kids[1], ctx, frame, fn);
 				if (!ctx.error.empty()) return Value();
 				const std::string op = nd.op == "=" ? std::string() : nd.op.substr(0, nd.op.size() - 1);
 				if (tn.kind == NK::Local)
@@ -1578,10 +1689,7 @@ namespace VpNets
 				return t;
 			}
 
-			// The function whose frame is active (for declared slot types in assignments).
-			mutable const Function* active = nullptr;
-
-			Value Eval(int n, Context& ctx, std::vector<Value>& frame) const
+			Value Eval(int n, Context& ctx, std::vector<Value>& frame, const Function* activeFn) const
 			{
 				const Node& nd = nodes[n];
 				switch (nd.kind)
@@ -1594,41 +1702,49 @@ namespace VpNets
 					return ctx.externs[nd.slot];
 				case NK::Unary:
 				{
-					Value a = Eval(nd.kids[0], ctx, frame);
+					Value a = Eval(nd.kids[0], ctx, frame, activeFn);
 					if (nd.op == "!") return Value::Bool(!Truthy(a));
 					if (nd.op == "~")
 					{
-						if (a.base != Base::Int) { RtFail(ctx, nd, "'~' requires integer operand"); return Value(); }
+						if (a.base != Base::Int && a.base != Base::Uint) { RtFail(ctx, nd, "'~' requires integer operand"); return Value(); }
 						for (int k = 0; k < a.n && k < 4; ++k) a.i[k] = BitsToInt(~IntToBits(a.i[k]));
 						return a;
 					}
-					for (int k = 0; k < a.n; ++k) a.f[k] = -a.f[k];
-					for (int k = 0; k < a.n && k < 4; ++k) a.i[k] = -a.i[k];
+					if (a.base == Base::Float)
+						for (int k = 0; k < a.n; ++k) a.f[k] = -a.f[k];
+					else if (a.base == Base::Int || a.base == Base::Uint)
+						for (int k = 0; k < a.n && k < 4; ++k) a.i[k] = BitsToInt(0u - IntToBits(a.i[k]));
 					return a;
 				}
 				case NK::Binary:
 				{
-					const Value a = Eval(nd.kids[0], ctx, frame);
-					const Value b = Eval(nd.kids[1], ctx, frame);
+					const Value a = Eval(nd.kids[0], ctx, frame, activeFn);
+					const Value b = Eval(nd.kids[1], ctx, frame, activeFn);
 					if (!ctx.error.empty()) return Value();
 					return Binary(nd, a, b, ctx);
 				}
 				case NK::LogicAnd:
-					return Value::Bool(Truthy(Eval(nd.kids[0], ctx, frame)) && Truthy(Eval(nd.kids[1], ctx, frame)));
+					return Value::Bool(Truthy(Eval(nd.kids[0], ctx, frame, activeFn)) && Truthy(Eval(nd.kids[1], ctx, frame, activeFn)));
 				case NK::LogicOr:
-					return Value::Bool(Truthy(Eval(nd.kids[0], ctx, frame)) || Truthy(Eval(nd.kids[1], ctx, frame)));
+					return Value::Bool(Truthy(Eval(nd.kids[0], ctx, frame, activeFn)) || Truthy(Eval(nd.kids[1], ctx, frame, activeFn)));
 				case NK::Ternary:
-					return Truthy(Eval(nd.kids[0], ctx, frame)) ? Eval(nd.kids[1], ctx, frame) : Eval(nd.kids[2], ctx, frame);
+					return Truthy(Eval(nd.kids[0], ctx, frame, activeFn)) ? Eval(nd.kids[1], ctx, frame, activeFn) : Eval(nd.kids[2], ctx, frame, activeFn);
 				case NK::Assign:
-					return Assign(n, ctx, frame, active);
+					if (!activeFn) { RtFail(ctx, nd, "assignment outside function"); return Value(); }
+					return Assign(n, ctx, frame, activeFn);
 				case NK::PreInc: case NK::PostInc:
 				{
 					const Node& tn = nodes[nd.kids[0]];
 					if (tn.kind != NK::Local) { RtFail(ctx, nd, "++/-- on a non-variable"); return Value(); }
 					Value& v = frame[tn.slot];
 					const Value old = v;
-					const int d = nd.op == "++" ? 1 : -1;
-					for (int k = 0; k < v.n; ++k) { if (v.base == Base::Float) v.f[k] += static_cast<float>(d); else v.i[k] += d; }
+					const uint32_t du = nd.op == "++" ? 1u : 0xFFFFFFFFu;
+					const float df = nd.op == "++" ? 1.0f : -1.0f;
+					for (int k = 0; k < v.n; ++k)
+					{
+						if (v.base == Base::Float) v.f[k] += df;
+						else v.i[k] = BitsToInt(IntToBits(v.i[k]) + du);
+					}
 					return nd.kind == NK::PreInc ? v : old;
 				}
 				case NK::Call:
@@ -1637,7 +1753,7 @@ namespace VpNets
 					if (!fn.defined) { RtFail(ctx, nd, "call of undefined function " + fn.name); return Value(); }
 					std::vector<Value> callee(fn.nSlots);
 					for (size_t k = 0; k < nd.kids.size() && k < fn.paramSlots.size(); ++k)
-						callee[fn.paramSlots[k]] = Convert(Eval(nd.kids[k], ctx, frame), fn.slotTypes[fn.paramSlots[k]]);
+						callee[fn.paramSlots[k]] = Convert(Eval(nd.kids[k], ctx, frame, activeFn), fn.slotTypes[fn.paramSlots[k]]);
 					if (!ctx.error.empty()) return Value();
 					return Invoke(fn, ctx, callee);
 				}
@@ -1645,7 +1761,7 @@ namespace VpNets
 				{
 					std::vector<Value> args;
 					args.reserve(nd.kids.size());
-					for (int k : nd.kids) args.push_back(Eval(k, ctx, frame));
+					for (int k : nd.kids) args.push_back(Eval(k, ctx, frame, activeFn));
 					if (!ctx.error.empty()) return Value();
 					return CallBuiltin(nd, args, ctx);
 				}
@@ -1653,7 +1769,7 @@ namespace VpNets
 				{
 					std::vector<Value> args;
 					args.reserve(nd.kids.size());
-					for (int k : nd.kids) args.push_back(Eval(k, ctx, frame));
+					for (int k : nd.kids) args.push_back(Eval(k, ctx, frame, activeFn));
 					if (!ctx.error.empty()) return Value();
 					return Construct(nd, args, ctx);
 				}
@@ -1663,12 +1779,12 @@ namespace VpNets
 					r.base = nd.type.base;
 					r.n = nd.type.n;
 					r.arr = std::make_shared<std::vector<Value>>();
-					for (int k : nd.kids) r.arr->push_back(Convert(Eval(k, ctx, frame), { nd.type.base, nd.type.n, 0 }));
+					for (int k : nd.kids) r.arr->push_back(Convert(Eval(k, ctx, frame, activeFn), { nd.type.base, nd.type.n, 0 }));
 					return r;
 				}
 				case NK::Swizzle:
 				{
-					const Value a = Eval(nd.kids[0], ctx, frame);
+					const Value a = Eval(nd.kids[0], ctx, frame, activeFn);
 					Value r;
 					r.base = a.base;
 					r.n = nd.swzN;
@@ -1682,8 +1798,8 @@ namespace VpNets
 				}
 				case NK::Index:
 				{
-					const Value a = Eval(nd.kids[0], ctx, frame);
-					const int idx = Eval(nd.kids[1], ctx, frame).I(0);
+					const Value a = Eval(nd.kids[0], ctx, frame, activeFn);
+					const int idx = Eval(nd.kids[1], ctx, frame, activeFn).I(0);
 					if (!ctx.error.empty()) return Value();
 					if (a.arr)
 					{
@@ -1705,7 +1821,7 @@ namespace VpNets
 				}
 				case NK::TexSample:
 				{
-					const Value pos = Eval(nd.kids[0], ctx, frame);
+					const Value pos = Eval(nd.kids[0], ctx, frame, activeFn);
 					if (!ctx.error.empty()) return Value();
 					const TexView* tv = Texture(ctx.externs[nd.slot], ctx, nd);
 					if (!tv) return Value();
@@ -1716,7 +1832,7 @@ namespace VpNets
 				}
 				case NK::TexOff:
 				{
-					const Value off = Eval(nd.kids[0], ctx, frame);
+					const Value off = Eval(nd.kids[0], ctx, frame, activeFn);
 					if (!ctx.error.empty()) return Value();
 					const TexView* tv = Texture(ctx.externs[nd.slot], ctx, nd);
 					if (!tv) return Value();
@@ -1736,62 +1852,59 @@ namespace VpNets
 
 			Value Invoke(const Function& fn, Context& ctx, std::vector<Value>& frame) const
 			{
-				const Function* saved = active;
-				active = &fn;
 				Value ret;
-				Exec(fn.body, ctx, frame, ret);
-				active = saved;
+				Exec(fn.body, ctx, frame, ret, &fn);
 				return fn.ret.base == Base::Void ? Value() : Convert(ret, fn.ret);
 			}
 
-			Flow Exec(int s, Context& ctx, std::vector<Value>& frame, Value& ret) const
+			Flow Exec(int s, Context& ctx, std::vector<Value>& frame, Value& ret, const Function* activeFn) const
 			{
 				const Stmt& st = stmts[s];
 				switch (st.kind)
 				{
 				case SK::Empty: return Flow::Normal;
-				case SK::Expr: Eval(st.expr, ctx, frame); break;
+				case SK::Expr: Eval(st.expr, ctx, frame, activeFn); break;
 				case SK::Decl:
 					for (const auto& d : st.decls)
 					{
-						const Type& t = active->slotTypes[d.first];
-						frame[d.first] = d.second >= 0 ? Convert(Eval(d.second, ctx, frame), t) : Convert(Value::Int(0), t);
+						const Type& t = activeFn->slotTypes[d.first];
+						frame[d.first] = d.second >= 0 ? Convert(Eval(d.second, ctx, frame, activeFn), t) : Convert(Value::Int(0), t);
 					}
 					break;
 				case SK::Block:
 					for (int c : st.stmts)
 					{
-						const Flow f = Exec(c, ctx, frame, ret);
+						const Flow f = Exec(c, ctx, frame, ret, activeFn);
 						if (f != Flow::Normal || !ctx.error.empty()) return f;
 					}
 					break;
 				case SK::If:
 				{
-					const bool c = Truthy(Eval(st.expr, ctx, frame));
+					const bool c = Truthy(Eval(st.expr, ctx, frame, activeFn));
 					if (!ctx.error.empty()) return Flow::Return;
-					if (c) return Exec(st.body, ctx, frame, ret);
-					if (st.elseBody >= 0) return Exec(st.elseBody, ctx, frame, ret);
+					if (c) return Exec(st.body, ctx, frame, ret, activeFn);
+					if (st.elseBody >= 0) return Exec(st.elseBody, ctx, frame, ret, activeFn);
 					break;
 				}
 				case SK::For:
 				case SK::While:
 				{
-					if (st.init >= 0) Exec(st.init, ctx, frame, ret);
+					if (st.init >= 0) Exec(st.init, ctx, frame, ret, activeFn);
 					for (int guard = 0; ; ++guard)
 					{
 						if (guard > (1 << 24)) { ctx.error = "loop limit exceeded"; return Flow::Return; }
-						if (st.expr >= 0 && !Truthy(Eval(st.expr, ctx, frame))) break;
+						if (st.expr >= 0 && !Truthy(Eval(st.expr, ctx, frame, activeFn))) break;
 						if (!ctx.error.empty()) return Flow::Return;
-						const Flow f = Exec(st.body, ctx, frame, ret);
+						const Flow f = Exec(st.body, ctx, frame, ret, activeFn);
 						if (!ctx.error.empty()) return Flow::Return;
 						if (f == Flow::Return) return f;
 						if (f == Flow::Break) break;
-						if (st.expr2 >= 0) Eval(st.expr2, ctx, frame);
+						if (st.expr2 >= 0) Eval(st.expr2, ctx, frame, activeFn);
 					}
 					break;
 				}
 				case SK::Return:
-					if (st.expr >= 0) ret = Eval(st.expr, ctx, frame);
+					if (st.expr >= 0) ret = Eval(st.expr, ctx, frame, activeFn);
 					return Flow::Return;
 				case SK::Break: return Flow::Break;
 				case SK::Continue: return Flow::Continue;
@@ -1819,7 +1932,7 @@ namespace VpNets
 				if (g.second < 0) { m.globals[g.first] = Convert(Value::Int(0), m.globalTypes[g.first]); continue; }
 				Context c;
 				std::vector<Value> frame(64);
-				m.globals[g.first] = Convert(m.Eval(g.second, c, frame), m.globalTypes[g.first]);
+				m.globals[g.first] = Convert(m.Eval(g.second, c, frame, nullptr), m.globalTypes[g.first]);
 				if (!c.error.empty())
 				{
 					if (error) *error = "global initialiser: " + c.error;

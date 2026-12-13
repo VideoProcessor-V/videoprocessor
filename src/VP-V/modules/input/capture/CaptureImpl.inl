@@ -260,10 +260,29 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 			{
 				raw->contract = GpuCaptureUnpack::Contract(state->videoFrameEncoding);
 			}
+			uint8_t fileNominalRange = FileFrameTiming::kNominalRangeUnknown;
+			if (VpvHostAccess::RendererState* const rs = VpvHostStore::FindRenderer(host))
+			{
+				std::lock_guard<std::mutex> queueGuard(host->m_queueMutex);
+				for (const QueuedFrame& item : host->m_frameQueue)
+				{
+					if (item.conversionInProgress)
+					{
+						const auto it = rs->m_frameMeta.find(item.sourceSequence);
+						if (it != rs->m_frameMeta.end())
+							fileNominalRange = it->second.fileNominalRange;
+						break;
+					}
+				}
+			}
+			const bool defaultFullRange =
+				(fileNominalRange == FileFrameTiming::kNominalRangeFull) ? true :
+				(fileNominalRange == FileFrameTiming::kNominalRangeLimited) ? false :
+				(raw->contract.sampleRange == VideoFrameSampleRange::FULL);
 			const int rangeOverride =
 				vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
 			capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(
-				raw->contract.sampleRange == VideoFrameSampleRange::FULL,
+				defaultFullRange,
 				rangeOverride);
 			capture->rawBt2020 = state->colorspace == ColorSpace::BT_2020;
 			capture->rawBt601 = (state->colorspace == ColorSpace::REC_601_525 ||
@@ -693,6 +712,9 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 		DebugLog::Log("VP-V source_range '%s' is not full, limited or auto; treated as auto",
 			vpvSettings.sourceRange.c_str());
 	}
+	const GpuRgbUnpack::RangeOverride effectiveRgbRange = EffectiveDrawRgbRange();
+	const bool bt601 = !bt2020 && raw->rawBt601;
+	dejudderRgbBt601 = bt601;
 	bool unpacked = rgbUnpack->Unpack(
 		raw->rawEncoding,
 		bt2020,
@@ -704,7 +726,8 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 		luma,
 		false,
 		early,
-		drawRgbRange);
+		effectiveRgbRange,
+		bt601);
 	if (slot)
 		earlyUpload->Used(*slot);
 	VpvImpl::BookUploadTimers(*this, early, take, uploadCpuStart);
@@ -721,7 +744,8 @@ bool VpvHostAccess::ImplState::UnpackRgbPayload(
 			luma,
 			false,
 			nullptr,
-			drawRgbRange);
+			effectiveRgbRange,
+			bt601);
 	}
 	return rgbUnpack->FinishSession(
 		unpacked,

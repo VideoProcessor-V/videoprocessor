@@ -250,35 +250,88 @@ namespace SourceIdentity
 			// while retaining axis geometry and post-cutoff evidence.
 			void VoidBefore(int64_t cutoffTimeUs)
 			{
+				const int64_t dwellUs = static_cast<int64_t>(s_.minShotDwellSec * 1e6);
 				for (int a = 0; a < 2; ++a)
 				{
 					AxisState& st = ax_[a];
 					const bool openShotPreCutoff = st.haveShot && st.shotStartUs < cutoffTimeUs;
-					auto voidHyp = [&](Hypothesis& h) {
-						h.closed.erase(
-							std::remove_if(h.closed.begin(), h.closed.end(),
-								[cutoffTimeUs](const ClosedShot& cs) { return cs.timeUs < cutoffTimeUs; }),
-							h.closed.end());
-						if (openShotPreCutoff || h.shotTimeUs < cutoffTimeUs)
-						{
-							h.shotSum = 0.0;
-							h.shotTimeUs = -1;
-							h.shots = static_cast<int>(h.closed.size());
-							if (h.shots == 0)
-								h.evals = 0;
-						}
-					};
-					for (size_t i = 0; i < st.slots.size(); ++i)
-						voidHyp(st.slots[i]);
-					st.slots.erase(
-						std::remove_if(st.slots.begin(), st.slots.end(),
-							[](const Hypothesis& h) { return h.closed.empty() && h.shots == 0 && h.shotTimeUs < 0; }),
-						st.slots.end());
-					voidHyp(st.native);
+					const bool postCutoffMetDwell = !openShotPreCutoff
+						? st.shotMet
+						: (st.lastTimeUs >= cutoffTimeUs && st.lastTimeUs - cutoffTimeUs >= dwellUs);
+					const bool requeueToPending = openShotPreCutoff && !postCutoffMetDwell;
+
 					st.pending.erase(
 						std::remove_if(st.pending.begin(), st.pending.end(),
 							[cutoffTimeUs](const PendingEvidence& pe) { return pe.timeUs < cutoffTimeUs; }),
 						st.pending.end());
+
+					auto voidHyp = [&](Hypothesis& h, bool isCandidateSlot) {
+						h.closed.erase(
+							std::remove_if(h.closed.begin(), h.closed.end(),
+								[cutoffTimeUs](const ClosedShot& cs) { return cs.timeUs < cutoffTimeUs; }),
+							h.closed.end());
+						h.openSamples.erase(
+							std::remove_if(h.openSamples.begin(), h.openSamples.end(),
+								[cutoffTimeUs](const OpenSample& os) { return os.timeUs < cutoffTimeUs; }),
+							h.openSamples.end());
+						if (openShotPreCutoff || h.shotTimeUs < cutoffTimeUs)
+						{
+							if (isCandidateSlot && requeueToPending && !h.openSamples.empty())
+							{
+								for (size_t j = 0; j < h.openSamples.size(); ++j)
+								{
+									PendingEvidence pe;
+									pe.n = h.n;
+									pe.increment = h.openSamples[j].inc;
+									pe.shotId = st.shotKey;
+									pe.timeUs = h.openSamples[j].timeUs;
+									st.pending.push_back(pe);
+								}
+								h.openSamples.clear();
+								h.shotSum = 0.0;
+								h.shotTimeUs = -1;
+								h.shots = static_cast<int>(h.closed.size());
+								if (h.shots == 0)
+									h.evals = 0;
+							}
+							else if (!h.openSamples.empty())
+							{
+								double sum = 0.0;
+								int64_t latestUs = -1;
+								for (size_t j = 0; j < h.openSamples.size(); ++j)
+								{
+									sum += h.openSamples[j].inc;
+									if (h.openSamples[j].timeUs > latestUs)
+										latestUs = h.openSamples[j].timeUs;
+								}
+								h.shotSum = sum;
+								h.shotTimeUs = latestUs;
+								h.shots = static_cast<int>(h.closed.size()) + 1;
+								if (h.evals < static_cast<int>(h.openSamples.size()))
+									h.evals = static_cast<int>(h.openSamples.size());
+							}
+							else
+							{
+								h.shotSum = 0.0;
+								h.shotTimeUs = -1;
+								h.shots = static_cast<int>(h.closed.size());
+								if (h.shots == 0)
+									h.evals = 0;
+							}
+						}
+					};
+					for (size_t i = 0; i < st.slots.size(); ++i)
+						voidHyp(st.slots[i], true);
+					st.slots.erase(
+						std::remove_if(st.slots.begin(), st.slots.end(),
+							[](const Hypothesis& h) { return h.closed.empty() && h.shots == 0 && h.shotTimeUs < 0; }),
+						st.slots.end());
+					voidHyp(st.native, false);
+					if (requeueToPending && st.pending.size() > 1)
+					{
+						std::stable_sort(st.pending.begin(), st.pending.end(),
+							[](const PendingEvidence& lhs, const PendingEvidence& rhs) { return lhs.timeUs < rhs.timeUs; });
+					}
 					st.credits.erase(
 						std::remove_if(st.credits.begin(), st.credits.end(),
 							[cutoffTimeUs](const EvidenceCredit& ec) { return ec.timeUs < cutoffTimeUs; }),
@@ -286,7 +339,7 @@ namespace SourceIdentity
 					if (openShotPreCutoff)
 					{
 						st.shotStartUs = cutoffTimeUs;
-						st.shotMet = false;
+						st.shotMet = postCutoffMetDwell;
 					}
 					if (st.slots.empty() && st.native.closed.empty() && st.native.shots == 0)
 					{
@@ -719,10 +772,18 @@ namespace SourceIdentity
 				double value = 0.0;      // the shot's sum, capped
 			};
 
+			struct OpenSample
+			{
+				int64_t timeUs = -1;
+				double inc = 0.0;
+			};
+			static constexpr size_t kMaxOpenSamples = 64;
+
 			struct Hypothesis
 			{
 				int n = 0;               // 0 = the native hypothesis
 				std::vector<ClosedShot> closed;   // closed shots inside the recent window, each capped
+				std::vector<OpenSample> openSamples; // bounded timestamped increments of the open shot
 				double shotSum = 0.0;    // the open shot
 				int64_t shotTimeUs = -1; // source time of the open shot's newest increment
 				uint32_t shotId = 0;
@@ -867,12 +928,23 @@ namespace SourceIdentity
 						h.closed.push_back(c);
 					}
 					h.shotSum = 0.0;
+					h.openSamples.clear();
 					h.shotId = shotId;
 					++h.shots;
 				}
 				h.shotSum += inc;
 				h.shotTimeUs = timeUs;
 				++h.evals;
+				OpenSample os;
+				os.timeUs = timeUs;
+				os.inc = inc;
+				h.openSamples.push_back(os);
+				if (h.openSamples.size() > kMaxOpenSamples)
+				{
+					h.openSamples[0].inc += h.openSamples[1].inc;
+					h.openSamples[0].timeUs = h.openSamples[1].timeUs;
+					h.openSamples.erase(h.openSamples.begin() + 1);
+				}
 			}
 
 			// The running mean of the gaps between submitted evaluations (source time) and the window it implies; expires the closed
@@ -928,6 +1000,7 @@ namespace SourceIdentity
 					{
 						h.shotSum = 0.0;
 						h.shotTimeUs = -1;
+						h.openSamples.clear();
 					}
 				}
 			}

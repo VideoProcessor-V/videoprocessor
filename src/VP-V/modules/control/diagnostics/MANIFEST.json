@@ -43,7 +43,13 @@
     "src/VP-V/core/FallbackStatus.h",
     "src/VP-V/tests/VpvGuiDecisionTests.cpp",
     "src/VideoProcessor-GUI/StatsOverlayWindow.cpp",
-    "src/VideoProcessor-Lib/DebugLog.h"
+    "src/VideoProcessor-Lib/DebugLog.h",
+    "src/VP-V/modules/control/diagnostics/ActivityToastGpu.h",
+    "src/VP-V/modules/control/diagnostics/ActivityToastGpu.cpp",
+    "src/VP-V/modules/control/diagnostics/ActivityToastGpuCore.cpp",
+    "src/VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h",
+    "src/VP-V/modules/control/diagnostics/CrashLogObserver.h",
+    "src/VP-V/modules/control/diagnostics/DiagnosticOverrides.cpp"
   ],
   "forwarding_headers": [],
   "components": {

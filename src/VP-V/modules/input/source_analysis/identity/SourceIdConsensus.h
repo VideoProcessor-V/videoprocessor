@@ -212,6 +212,8 @@ namespace SourceIdentity
 			r.timeUs = timeUs;
 			r.before = cur_;
 			++stats_.evaluations;
+			if (abrSeen_ && timeUs < abrTimeUs_)
+				abrSeen_ = false;
 			const char* axisCause[2] = { nullptr, nullptr };
 			for (int fi = 0; fi < kFieldCount; ++fi)
 				EvaluateField(static_cast<Field>(fi), timeUs, r, axisCause);
@@ -294,8 +296,8 @@ namespace SourceIdentity
 
 		bool Fresh(int vi, int64_t now) const
 		{
-			const int64_t age = now - slot_[vi].vote.evidenceTimeUs;
-			return age <= s_.maxEvidenceAgeUs[vi];
+			const int64_t evTime = slot_[vi].vote.evidenceTimeUs;
+			return now >= evTime && (now - evTime) <= s_.maxEvidenceAgeUs[vi];
 		}
 
 		void EvaluateField(Field f, int64_t now, Result& r, const char** axisCause)
@@ -303,6 +305,11 @@ namespace SourceIdentity
 			const int fi = static_cast<int>(f);
 			FieldResult& fr = r.field[fi];
 			FieldState& st = fs_[fi];
+			if (st.hasChanged && now < st.lastChangeUs)
+			{
+				st.hasChanged = false;
+				st.lastChangeUs = 0;
+			}
 			const double cur = FieldValue(cur_, f);
 			fr.value = cur;
 
@@ -485,7 +492,7 @@ namespace SourceIdentity
 				}
 			}
 
-			if (!pending)
+			if (!pending || now < st.candSinceUs)
 			{
 				st.hasCandidate = true;
 				st.candSinceUs = now;

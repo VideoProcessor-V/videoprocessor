@@ -68,7 +68,8 @@ public:
 	// Explicit-geometry unpack for already-queued dvTunnelRaw payloads so conversion-thread
 	// DM resets or format transitions never break CPU fallback unpack on in-flight frames.
 	bool UnpackPicture(const void* source, BYTE* output, VideoFrameEncoding rawEncoding,
-		size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned);
+		size_t rawRowBytes, uint32_t width, uint32_t height, bool highAligned,
+		bool acceptR10Override = false);
 
 	// DV input fixes 2026-10-18: the formatter's own rules on a raw raster,
 	// without formatter state (the GUI's tunnel hand-off probe runs them on

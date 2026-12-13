@@ -682,6 +682,7 @@ struct VpvHostAccess
 	static bool GetActivityToastSnapshot(
 		const LibplaceboVideoRenderer& r,
 		VpvActivityToast::LiveActivitySnapshot& snapshot);
+	static uint64_t GetActivityToastHostInstanceId(const LibplaceboVideoRenderer& r);
 	static void SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running);
 	static bool ResolveHdrVetoCaptureSequence(
 		const LibplaceboVideoRenderer& r,

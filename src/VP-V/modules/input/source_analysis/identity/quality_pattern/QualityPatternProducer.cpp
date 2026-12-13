@@ -185,6 +185,7 @@ namespace QualityPattern
 			++counters_.chainStarts;
 			h1_ = HashMemo();
 			h2_ = HashMemo();
+			lastKnownContainerBits_ = 0;
 			bitDepthSprt_.Reset();
 			forensicBySeq_.clear();
 		}
@@ -210,6 +211,8 @@ namespace QualityPattern
 					++counters_.scenePairMissing;
 				ev.isResyncOrDiscontinuity = resyncFirst && i == 0;
 				SourceIdentity::Forensics::BitDepthSprtAccumulator::FrameUpdateInput fin;
+				if (fr.entry.sourceBits >= 8 && fr.entry.sourceBits <= 12)
+					lastKnownContainerBits_ = fr.entry.sourceBits;
 				fin.containerBits = (fr.entry.sourceBits >= 8 && fr.entry.sourceBits <= 12) ? fr.entry.sourceBits : 10;
 				fin.u7Cut = ev.isCut;
 				fin.u7FadeOrFlash = ev.isFade || ev.isFlash;
@@ -239,10 +242,41 @@ namespace QualityPattern
 			else
 			{
 				++counters_.codingEvidenceLate;
-				if (resyncFirst && i == 0)
-					detector_.Reset();   // a cold start has no summary to carry the resync flag: the window is wiped here (counted as dropped)
+				bool isCut = false;
+				bool isFade = false;
+				bool isFlash = false;
+				VpUnit::SourceStats::Record cur, prev;
+				if (P4RecordAt(job, offset, cur) && P4RecordAt(job, offset - 1, prev))
+				{
+					const VpUnit::CutFadeJudge::EventSignals e = VpUnit::CutFadeJudge::ClassifyEvents(prev, cur, false, false);
+					isCut = e.cut;
+					isFade = e.fade;
+					isFlash = e.flash;
+				}
+				else
+					++counters_.scenePairMissing;
+				const bool isResync = resyncFirst && i == 0;
+				const int entryBits = (fr.entry.sourceBits >= 8 && fr.entry.sourceBits <= 12) ? fr.entry.sourceBits : 0;
+				if (entryBits >= 8)
+					lastKnownContainerBits_ = entryBits;
+				const int effBits = entryBits >= 8 ? entryBits : lastKnownContainerBits_;
+				if (effBits >= 8)
+				{
+					SourceIdentity::Forensics::BitDepthSprtAccumulator::FrameUpdateInput fin;
+					fin.containerBits = effBits;
+					fin.u7Cut = isCut;
+					fin.u7FadeOrFlash = isFade || isFlash;
+					fin.fullDiscontinuity = isResync;
+					fin.dtSeconds = 1.0 / 24.0;
+					fin.histL1DiffFromAnchor = isCut ? 1.0 : 0.25;
+					const auto sv = bitDepthSprt_.Step(fin);
+					forensicBySeq_.push_back(std::make_pair(fr.seq, sv));
+					while (forensicBySeq_.size() > kRecordsKept)
+						forensicBySeq_.pop_front();
+				}
 				// RA1-I2: pass 0 (unknown bit depth) rather than an invented bit depth; PushMissingEvidence closes via the non-finite path.
-				dec = detector_.PushMissingEvidence(fr.seq, fr.entry.sourceBits > 0 ? fr.entry.sourceBits : 0);
+				dec = detector_.PushMissingEvidence(fr.seq, fr.entry.sourceBits > 0 ? fr.entry.sourceBits : 0,
+					isCut, isFade, isFlash, isResync);
 				h2_ = h1_;
 				h1_.seq = fr.seq;
 				h1_.hash = 0u;
@@ -274,7 +308,8 @@ namespace QualityPattern
 		{
 			if (it->first == seq)
 			{
-				rec.SetBitDepthForensics(static_cast<float>(it->second.quantStepCodes), static_cast<uint8_t>(it->second.origin));
+				if (it->second.origin != SourceIdentity::Forensics::BitDepthOrigin::Unknown)
+					rec.SetBitDepthForensics(static_cast<float>(it->second.quantStepCodes), static_cast<uint8_t>(it->second.origin));
 				break;
 			}
 		}

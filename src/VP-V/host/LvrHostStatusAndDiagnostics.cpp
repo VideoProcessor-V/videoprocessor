@@ -85,6 +85,12 @@ bool VpvHostAccess::GetActivityToastSnapshot(
 	return s && Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(s.get(), snapshot);
 }
 
+uint64_t VpvHostAccess::GetActivityToastHostInstanceId(const LibplaceboVideoRenderer& r)
+{
+	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(r.m_impl.get());
+	return s ? s->hostInstanceId : 0;
+}
+
 void VpvHostAccess::SyncHdrVetoSceneDemand(LibplaceboVideoRenderer& r, bool running)
 {
 	const RendererState* rs = VpvHostStore::FindRenderer(&r);

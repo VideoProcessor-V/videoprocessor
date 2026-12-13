@@ -116,6 +116,7 @@ namespace Vpv
 					}
 					if (state)
 					{
+						std::lock_guard<std::mutex> lock(state->mutex);
 						state->ReleaseTexture();
 						state->gpu = nullptr;
 					}
@@ -125,10 +126,10 @@ namespace Vpv
 				{
 					if (!host)
 						return;
-					LifecycleRegistry::Instance().Register(host, [host]()
-					{
-						ReleaseAndEraseHost(host);
-					});
+					LifecycleRegistry::Instance().Register(
+						host,
+						[host]() { ReleaseAndEraseHost(host); },
+						[host]() { ForgetHostOnDestroy(host); });
 				}
 
 				std::shared_ptr<ToastState> EnsureState(const void* host)
@@ -244,6 +245,8 @@ namespace Vpv
 
 			void NoteDvRelatch(const void* host)
 			{
+				if (Vpv::RunningPathway::Original())
+					return;
 				const std::shared_ptr<ToastState> state = EnsureState(host);
 				if (state)
 					state->dvRelatchCount.fetch_add(1, std::memory_order_relaxed);
@@ -254,16 +257,51 @@ namespace Vpv
 				const std::shared_ptr<ToastState> state = LoadState(host);
 				if (!state)
 					return;
+				std::lock_guard<std::mutex> lock(state->mutex);
 				state->ReleaseTexture();
 				state->gpu = nullptr;
-				std::lock_guard<std::mutex> lock(state->mutex);
 				state->pendingBgra.clear();
+				state->pendingBgra.shrink_to_fit();
 				state->pendingWidth = 0;
 				state->pendingHeight = 0;
 				state->snapshotValid = false;
 				state->latestSnapshot = VpvActivityToast::LiveActivitySnapshot();
 				state->latestSnapshot.originalPathway = true;
 				state->appliedSerial = state->pendingSerial;
+			}
+
+			void ForgetHostOnDestroy(const void* host)
+			{
+				if (!host)
+					return;
+				LifecycleRegistry::Instance().Register(host, nullptr);
+				std::shared_ptr<ToastState> state;
+				{
+					std::lock_guard<std::mutex> mapLock(HostStatesMutex());
+					const auto it = HostStates().find(host);
+					if (it != HostStates().end())
+					{
+						state = std::move(it->second);
+						HostStates().erase(it);
+						ActiveHostCount().fetch_sub(1u, std::memory_order_release);
+					}
+				}
+				if (state)
+				{
+					std::lock_guard<std::mutex> lock(state->mutex);
+					state->gpu = nullptr;
+					state->tex = nullptr;
+					state->texWidth = 0;
+					state->texHeight = 0;
+					state->toastAttachedThisFrame = false;
+					state->pendingBgra.clear();
+					state->pendingBgra.shrink_to_fit();
+					state->rgbaStaging.clear();
+					state->rgbaStaging.shrink_to_fit();
+					state->pendingWidth = 0;
+					state->pendingHeight = 0;
+					state->snapshotValid = false;
+				}
 			}
 
 			bool UpdateFrameAndOverlay(const void* host, bool originalPathway, const FrameInput& in)
@@ -273,8 +311,16 @@ namespace Vpv
 					if (ActiveHostCount().load(std::memory_order_acquire) == 0u)
 						return false;
 					const std::shared_ptr<ToastState> existing = LoadState(host);
-					if (existing && (existing->tex != nullptr || existing->snapshotValid))
-						ReleaseForOriginalPathway(host);
+					if (existing)
+					{
+						bool needsRelease = false;
+						{
+							std::lock_guard<std::mutex> lock(existing->mutex);
+							needsRelease = (existing->tex != nullptr || existing->snapshotValid || !existing->pendingBgra.empty());
+						}
+						if (needsRelease)
+							ReleaseForOriginalPathway(host);
+					}
 					return false;
 				}
 				if (!host || !in.baseTarget || !in.renderImage || !in.target)

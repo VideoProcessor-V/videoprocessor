@@ -1346,6 +1346,12 @@ namespace SourceIdentity
 			CloseSegment(timeUs, "discontinuity: " + cause);
 			// The evidence of the old source must not trigger against the new one.
 			probes_.clear();
+			ring_.clear();
+			frames_.clear();
+			haveLastEval_ = false;
+			lastEval_ = LogEval();
+			haveAgg_ = false;
+			lastAggUs_ = 0;
 			powerRaised_ = false;
 			for (int a = 0; a < 2; ++a)
 			{
@@ -1365,6 +1371,12 @@ namespace SourceIdentity
 				FlushRows();
 				SaveCoverage();
 			}
+			ring_.clear();
+			frames_.clear();
+			haveLastEval_ = false;
+			lastEval_ = LogEval();
+			haveAgg_ = false;
+			lastAggUs_ = 0;
 			PublishStatus();
 		}
 	}

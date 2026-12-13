@@ -121,11 +121,10 @@ namespace HookSegment
 			{
 				std::unique_ptr<Fused> f(new Fused());
 				f->owner = this;
-				pl_gpu g = gpu;
 				f->pool.reset(new TexturePool<pl_tex, pl_fmt>(
-					[g](int w, int h, pl_fmt fmt) -> pl_tex
+					[this](int w, int h, pl_fmt fmt) -> pl_tex
 					{
-						if (!fmt || !g)
+						if (!fmt || !gpu)
 							return nullptr;
 						pl_tex_params p{};
 						p.w = w;
@@ -136,9 +135,9 @@ namespace HookSegment
 						p.storable = (fmt->caps & PL_FMT_CAP_STORABLE) != 0;
 						p.blit_src = (fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
 						p.blit_dst = p.blit_src;
-						return pl_tex_create(g, &p);
+						return pl_tex_create(gpu, &p);
 					},
-					[g](pl_tex t) { if (g) pl_tex_destroy(g, &t); }));
+					[this](pl_tex t) { if (gpu) pl_tex_destroy(gpu, &t); }));
 				fused.push_back(std::move(f));
 			}
 			Fused& f = *fused[used++];
@@ -399,20 +398,28 @@ namespace HookSegment
 		return 0;
 	}
 
-	void Runner::Release()
+	void Runner::Release(pl_gpu activeGpu)
 	{
+		const bool canDestroy = gpu && (!activeGpu || activeGpu == gpu);
 		for (auto& f : fused)
 		{
 			for (auto& t : f->timers)
-				if (t.second && gpu)
+				if (t.second && canDestroy)
 					pl_timer_destroy(gpu, &t.second);
 			f->timers.clear();
 			if (f->pool)
-				f->pool->Clear();
+			{
+				if (canDestroy)
+					f->pool->Clear();
+				else
+					f->pool->Abandon();
+			}
 		}
 		fused.clear();
 		used = 0;
 		lastNs.clear();
 		fresh.clear();
+		if (!canDestroy)
+			gpu = nullptr;
 	}
 }

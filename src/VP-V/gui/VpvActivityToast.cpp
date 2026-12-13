@@ -9,6 +9,7 @@
 #include <DebugLog.h>
 #include <IRenderer.h>
 #include <VP-V/abi/VpvActivityToastInterface.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/core/FallbackPlainText.h>
 #include <VP-V/core/Ramp.h>
 
@@ -36,6 +37,15 @@ namespace VpvGui
 		constexpr int kMinCardWidthPx = 180;
 		constexpr int kMaxCardWidthPx = 680;
 		constexpr uint32_t kUntouchedAlphaSentinel = 0xFF000000u;
+
+		uint64_t QueryHostInstanceId(IVideoRenderer* renderer)
+		{
+			if (!renderer)
+				return 0;
+			auto* iface = static_cast<Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId*>(
+				Vpv::QueryExtension(renderer, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid));
+			return iface ? iface->GetHostInstanceId() : 0;
+		}
 
 		// UI-thread timer map keyed by Win32 timerId so multiple controller instances
 		// never alias or drop each other's timers.
@@ -324,6 +334,7 @@ namespace VpvGui
 	{
 		StopTimer();
 		trackedRenderer_.reset();
+		trackedHostInstanceId_ = 0;
 		overlayShown_ = false;
 		lastRenderSignature_.clear();
 		model_.Clear();
@@ -382,6 +393,7 @@ namespace VpvGui
 		StopTimer();
 		rendererProvider_ = nullptr;
 		trackedRenderer_.reset();
+		trackedHostInstanceId_ = 0;
 		overlayShown_ = false;
 		lastRenderSignature_.clear();
 	}
@@ -566,9 +578,11 @@ namespace VpvGui
 		bool dvTunnelHandedOff, const std::string& fallbackHeading, uint64_t nowMs)
 	{
 		const std::shared_ptr<IVideoRenderer> prev = trackedRenderer_.lock();
+		const uint64_t hostInstanceId = QueryHostInstanceId(renderer.get());
 		if (renderer.get() != prev.get())
 		{
 			TrackRenderer(renderer);
+			trackedHostInstanceId_ = hostInstanceId;
 			overlayShown_ = false;
 			lastRenderSignature_.clear();
 			model_.ResetBaseline();
@@ -577,6 +591,18 @@ namespace VpvGui
 				model_.Clear();
 				StopTimer();
 				return;
+			}
+		}
+		else if (hostInstanceId != 0 && hostInstanceId != trackedHostInstanceId_)
+		{
+			// Same renderer pointer but new ImplState instance (e.g. rebuild or address reuse):
+			// force overlay re-upload on the new GPU host without discarding visible toast entries.
+			const bool hadPreviousHost = (trackedHostInstanceId_ != 0);
+			trackedHostInstanceId_ = hostInstanceId;
+			if (hadPreviousHost)
+			{
+				overlayShown_ = false;
+				lastRenderSignature_.clear();
 			}
 		}
 

@@ -8,6 +8,7 @@
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 
@@ -46,7 +47,14 @@ void CTwoPlane420VideoFrameFormatter::OnVideoState(VideoStateComPtr& videoState)
 	m_rows = height + ChromaRows(height);
 	m_inRowBytes = Vpv::FileEncoding::BytesPerRow(*videoState);
 	m_outRowBytes = OutRowBytes(width);
-	m_outFrameBytes = m_outRowBytes * m_rows;
+	const size_t outFrameBytes = m_outRowBytes * static_cast<size_t>(m_rows);
+	if (m_outRowBytes == 0 || m_rows == 0 || outFrameBytes / m_rows != m_outRowBytes ||
+		outFrameBytes > static_cast<size_t>((std::numeric_limits<LONG>::max)()))
+	{
+		m_outFrameBytes = 0;
+		throw std::overflow_error("Two-plane 4:2:0 formatter: frame size exceeds LONG_MAX");
+	}
+	m_outFrameBytes = outFrameBytes;
 }
 
 

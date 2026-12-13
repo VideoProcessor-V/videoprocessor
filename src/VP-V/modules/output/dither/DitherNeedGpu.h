@@ -380,7 +380,7 @@ namespace DitherNeed
 			const float dstH = dstY1 - dstY0;
 			const float srcW = srcX1 - srcX0;
 			const float srcH = srcY1 - srcY0;
-			if (!(dstW > 0.0f) || !(dstH > 0.0f) || !(srcW > 0.0f) || !(srcH > 0.0f) || blockPx <= 0 ||
+			if (!(dstW > 0.0f) || !(dstH > 0.0f) || !(std::fabs(srcW) > 0.0f) || !(std::fabs(srcH) > 0.0f) || blockPx <= 0 ||
 				!std::isfinite(dstW) || !std::isfinite(dstH) || !std::isfinite(srcW) || !std::isfinite(srcH) ||
 				!std::isfinite(srcX0) || !std::isfinite(srcY0) || !std::isfinite(dstX0) || !std::isfinite(dstY0))
 				return false;
@@ -389,8 +389,11 @@ namespace DitherNeed
 			out.offX = srcX0 - dstX0 * out.scaleX;
 			out.offY = srcY0 - dstY0 * out.scaleY;
 			out.blockPx = blockPx;
+			const float absSX = std::fabs(out.scaleX);
+			const float absSY = std::fabs(out.scaleY);
 			return std::isfinite(out.scaleX) && std::isfinite(out.scaleY) &&
-				std::isfinite(out.offX) && std::isfinite(out.offY);
+				std::isfinite(out.offX) && std::isfinite(out.offY) &&
+				absSX >= 1e-6f && absSX <= 1e6f && absSY >= 1e-6f && absSY <= 1e6f;
 		}
 
 		// D6 #5: libplacebo's OUTPUT-stage hook FBO is crop-sized (0..dstW, 0..dstH), matching
@@ -402,8 +405,8 @@ namespace DitherNeed
 			if (!std::isfinite(targetCrop.x0) || !std::isfinite(targetCrop.y0) ||
 				!std::isfinite(targetCrop.x1) || !std::isfinite(targetCrop.y1))
 				return false;
-			const float dstW = targetCrop.x1 - targetCrop.x0;
-			const float dstH = targetCrop.y1 - targetCrop.y0;
+			const float dstW = std::fabs(targetCrop.x1 - targetCrop.x0);
+			const float dstH = std::fabs(targetCrop.y1 - targetCrop.y0);
 			return PlacementFromCrops(
 				srcCrop.x0, srcCrop.y0, srcCrop.x1, srcCrop.y1,
 				0.0f, 0.0f, dstW, dstH,

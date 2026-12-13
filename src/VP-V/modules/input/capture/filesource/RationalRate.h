@@ -16,6 +16,7 @@
 //      Stern-Brocot / continued-fraction walk) inside the tolerance interval.
 // The same snapping is applied to measured median PTS deltas.
 
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cmath>
@@ -56,15 +57,19 @@ namespace filesource
 	{
 		inline int64_t Gcd(int64_t a, int64_t b)
 		{
-			if (a < 0) a = -a;
-			if (b < 0) b = -b;
-			while (b != 0)
+			auto absU64 = [](int64_t v) -> uint64_t
 			{
-				const int64_t t = a % b;
-				a = b;
-				b = t;
+				return v < 0 ? (uint64_t(0) - static_cast<uint64_t>(v)) : static_cast<uint64_t>(v);
+			};
+			uint64_t ua = absU64(a);
+			uint64_t ub = absU64(b);
+			while (ub != 0)
+			{
+				const uint64_t t = ua % ub;
+				ua = ub;
+				ub = t;
 			}
-			return a;
+			return ua > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(ua);
 		}
 
 		inline RationalRate MakeReduced(int64_t num, int64_t den)
@@ -96,30 +101,43 @@ namespace filesource
 		inline bool SimplestBetween(int64_t an, int64_t ad, int64_t bn, int64_t bd,
 			int64_t& outNum, int64_t& outDen)
 		{
+			auto safeMulAdd = [](int64_t a, int64_t factor, int64_t add, int64_t& out) -> bool
+			{
+				if (a < 0 || factor < 0 || add < 0)
+					return false;
+				if (a > 0 && factor > (INT64_MAX - add) / a)
+					return false;
+				out = a * factor + add;
+				return true;
+			};
 			// Convergent matrix: value = (h1 * x + h0) / (k1 * x + k0), x = remainder.
 			int64_t h0 = 0, h1 = 1, k0 = 1, k1 = 0;
 			for (int iteration = 0; iteration < 64; ++iteration)
 			{
-				if (ad <= 0 || bd <= 0)
+				if (ad <= 0 || bd <= 0 || an < 0 || bn <= 0)
 					return false;
 				const int64_t fl = an / ad; // floor (an >= 0)
+				if (fl == INT64_MAX)
+					return false;
 				// Smallest integer strictly greater than a is fl + 1.
 				const int64_t candidate = fl + 1;
-				// candidate < b  <=>  candidate * bd < bn
-				if (candidate * bd < bn)
+				// candidate < b  <=>  candidate * bd < bn  <=>  candidate <= (bn - 1) / bd
+				if (candidate <= (bn - 1) / bd)
 				{
 					// Use the smallest integer strictly inside; if a itself is not an
 					// integer, fl < a, so fl + 1 is the smallest > a.
-					const int64_t p = h1 * candidate + h0;
-					const int64_t q = k1 * candidate + k0;
+					int64_t p = 0, q = 0;
+					if (!safeMulAdd(h1, candidate, h0, p) || !safeMulAdd(k1, candidate, k0, q))
+						return false;
 					outNum = p;
 					outDen = q;
 					return true;
 				}
 				// Both endpoints share the integer part fl (b <= fl + 1).
 				// Extend the convergent with fl.
-				const int64_t nh = h1 * fl + h0;
-				const int64_t nk = k1 * fl + k0;
+				int64_t nh = 0, nk = 0;
+				if (!safeMulAdd(h1, fl, h0, nh) || !safeMulAdd(k1, fl, k0, nk))
+					return false;
 				h0 = h1; h1 = nh;
 				k0 = k1; k1 = nk;
 				// Fractional parts: a' = (an - fl*ad)/ad, b' = (bn - fl*bd)/bd.
@@ -131,9 +149,15 @@ namespace filesource
 				if (ar == 0)
 				{
 					// Interval (bd/br, inf): simplest is floor(bd/br) + 1.
-					const int64_t x = bd / br + 1;
-					outNum = h1 * x + h0;
-					outDen = k1 * x + k0;
+					const int64_t qFloor = bd / br;
+					if (qFloor == INT64_MAX)
+						return false;
+					const int64_t x = qFloor + 1;
+					int64_t p = 0, q = 0;
+					if (!safeMulAdd(h1, x, h0, p) || !safeMulAdd(k1, x, k0, q))
+						return false;
+					outNum = p;
+					outDen = q;
 					return true;
 				}
 				const int64_t nan_ = bd, nad = br, nbn = ad, nbd = ar;
@@ -148,7 +172,7 @@ namespace filesource
 	inline RationalRate SnapPeriodToRational(int64_t period100ns)
 	{
 		RationalRate none;
-		if (period100ns <= 1)
+		if (period100ns <= 1 || period100ns > 3600LL * kUnitsPerSecond)
 			return none;
 
 		// Integer and 1001 family: within one 100 ns unit inclusive (covers
@@ -245,20 +269,31 @@ namespace filesource
 		{
 			if (m_haveLast)
 			{
-				const int64_t delta = rtStart - m_last;
-				if (delta <= 0)
+				if (rtStart <= m_last)
 				{
 					// Out of order / jump backwards: treat as a discontinuity.
 					Reset();
 				}
-				else if (m_deltas.size() < m_window)
-				{
-					m_deltas.push_back(delta);
-				}
 				else
 				{
-					m_deltas[m_next] = delta;
-					m_next = (m_next + 1) % m_window;
+					const uint64_t udelta = static_cast<uint64_t>(rtStart) - static_cast<uint64_t>(m_last);
+					if (udelta > static_cast<uint64_t>(INT64_MAX))
+					{
+						Reset();
+					}
+					else
+					{
+						const int64_t delta = static_cast<int64_t>(udelta);
+						if (m_deltas.size() < m_window)
+						{
+							m_deltas.push_back(delta);
+						}
+						else
+						{
+							m_deltas[m_next] = delta;
+							m_next = (m_next + 1) % m_window;
+						}
+					}
 				}
 			}
 			m_last = rtStart;

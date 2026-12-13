@@ -116,6 +116,9 @@ namespace QualityPattern
 		// s3.5 3:2 Pulldown Repeat (dt == 0 / exact-copy): NEVER advance uniqueFrameIndex_ or push into accumulator!
 		void OnPulldownRepeat();
 
+		// Missing/late evidence for a unique frame: advance uniqueFrameIndex_ so locked Mini-GOP phase stays aligned.
+		void OnMissingUniqueFrame();
+
 		// Push a unique non-fade, non-flash, non-repeat frame score (and optional AlignedSharpness score in [0, 1]
 		// for precision-gated cadence lock) and return its assigned unique source-frame index.
 		uint64_t PushUniqueFrame(double score, int sourceBits, bool& outWasPostCutSeed, double alignedSharpness = -1.0);
@@ -298,7 +301,8 @@ namespace QualityPattern
 		// Push a frame whose evidence does not exist (a late or missing reading): closes through the non-finite path, visibly. Earlier pending
 		// frames are flushed in order, the frame itself gets an Unknown record without kValidRole (abstain NonFiniteEvidence) and is counted in
 		// Counters().nonFiniteEvidence. Never guesses a role from nothing (no silent fallback).
-		FrameRoleDecision PushMissingEvidence(uint64_t seq, int sourceBits = 0);
+		FrameRoleDecision PushMissingEvidence(uint64_t seq, int sourceBits = 0,
+			bool isCut = false, bool isFade = false, bool isFlash = false, bool isResync = false);
 
 		// Flush ALL remaining un-emitted buffered frames at stream end in sequence order (each with its available
 		// reduced lead, marked provisional, and marked emitted so repeated calls produce zero duplicates).
