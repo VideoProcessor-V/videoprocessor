@@ -122,11 +122,33 @@ namespace VpContrastRecoveryWarmup
 			if (frame.repr.dovi)
 			{
 				for (int c = 0; c < 3; ++c)
-					fk.doviPivots[c] = static_cast<int>(frame.repr.dovi->comp[c].num_pivots);
+				{
+					const auto& comp = frame.repr.dovi->comp[c];
+					fk.doviPivots[c] = static_cast<int>(comp.num_pivots);
+					const int numSegs = comp.num_pivots > 1
+						? (std::min)(static_cast<int>(comp.num_pivots) - 1, 8)
+						: 0;
+					unsigned int packedReshape = 0u;
+					for (int s = 0; s < numSegs; ++s)
+					{
+						const unsigned int m = static_cast<unsigned int>(comp.method[s]) & 0x3u;
+						const unsigned int ord = (m != 0u) ? (static_cast<unsigned int>(comp.mmr_order[s]) & 0x3u) : 0u;
+						packedReshape |= ((m | (ord << 2)) << (s * 4));
+					}
+					fk.doviMethod[c] = packedReshape;
+				}
 			}
 			fk.primaries = static_cast<int>(frame.color.primaries);
 			fk.transfer = static_cast<int>(frame.color.transfer);
 			fk.isHdr = pl_color_space_is_hdr(&frame.color);
+			fk.hdrPrim[0] = static_cast<double>(frame.color.hdr.prim.red.x);
+			fk.hdrPrim[1] = static_cast<double>(frame.color.hdr.prim.red.y);
+			fk.hdrPrim[2] = static_cast<double>(frame.color.hdr.prim.green.x);
+			fk.hdrPrim[3] = static_cast<double>(frame.color.hdr.prim.green.y);
+			fk.hdrPrim[4] = static_cast<double>(frame.color.hdr.prim.blue.x);
+			fk.hdrPrim[5] = static_cast<double>(frame.color.hdr.prim.blue.y);
+			fk.hdrPrim[6] = static_cast<double>(frame.color.hdr.prim.white.x);
+			fk.hdrPrim[7] = static_cast<double>(frame.color.hdr.prim.white.y);
 			const double cw = std::fabs(static_cast<double>(frame.crop.x1) - static_cast<double>(frame.crop.x0));
 			const double ch = std::fabs(static_cast<double>(frame.crop.y1) - static_cast<double>(frame.crop.y0));
 			fk.cropW = cw > 0.0 ? cw : (!fk.planes.empty() ? static_cast<double>(fk.planes[0].w) : 0.0);
@@ -243,6 +265,9 @@ namespace VpContrastRecoveryWarmup
 		c.inverseToneMapping = cm.inverse_tone_mapping;
 		c.forceToneMappingLut = cm.force_tone_mapping_lut;
 		c.visualizeLut = cm.visualize_lut;
+#if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
+		c.vpvIdentityPqPassthrough = cm.vpv_identity_pq_passthrough;
+#endif
 
 		c.upscaler = detail::FilterIdentity(params.upscaler);
 		c.downscaler = detail::FilterIdentity(params.downscaler);
@@ -309,8 +334,14 @@ namespace VpContrastRecoveryWarmup
 				 h->signature == detail::kExtendedRangeLateRestoreSignature);
 			if (isRepair)
 				c.hasEncodingRepair = true;
+			if (h->signature == detail::kExtendedRangeRestoreTexSignature)
+				c.hasExtendedRangeRestoreTex = true;
 			if (isExtendedRangeRestore)
+			{
 				c.hasExtendedRangeRestore = true;
+				const unsigned int stMask = static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages;
+				c.barrierBeforeErRestoreStages |= (c.hookBarrierStages & stMask);
+			}
 			if (h->input == PL_HOOK_SIG_TEX)
 				c.hookBarrierStages |= (static_cast<unsigned int>(h->stages) & detail::kTrackedBarrierStages);
 			else if (h->input == PL_HOOK_SIG_COLOR && !isRepair)
@@ -412,6 +443,10 @@ namespace VpContrastRecoveryWarmup
 			if (!priv.cache || Cancelled())
 				return false;
 			const std::vector<uint64_t> seedKeys = VpWarmCacheMarker::CollectShaderKeysFromBlob(seedBlob);
+			// Free the multi-MB shared-cache snapshot immediately after extracting pre-warm keys.
+			// Never pl_cache_load seedBlob into priv.cache: WriteMarker records all keys in priv.cache
+			// into the "contrast_recovery" VPVWARM1 marker, which must stay strictly domain-isolated.
+			std::vector<uint8_t>().swap(seedBlob);
 			Owned owned(*this);
 			if (!CreateDevice(owned, priv.cache) || Cancelled())
 				return false;
@@ -451,25 +486,36 @@ namespace VpContrastRecoveryWarmup
 			}
 			for (enum pl_hook_stage st : kPreOutputStages)
 			{
+				const unsigned int stBit = static_cast<unsigned int>(st);
+				const pl_hook* erHook = nullptr;
 				if (owned.extendedRange)
 				{
 					if (st == PL_HOOK_RGB)
 					{
-						hooks.push_back(owned.extendedRange->Carry());
-						continue;
+						erHook = owned.extendedRange->Carry();
 					}
-					if (st == PL_HOOK_SCALED && erDecision.ScaledRestore())
+					else if (st == PL_HOOK_SCALED && erDecision.ScaledRestore())
 					{
-						hooks.push_back(owned.extendedRange->Restore(true));
-						continue;
+						erHook = owned.extendedRange->Restore(true);
+						if (erHook && ((erHook->input == PL_HOOK_SIG_TEX) != contract.hasExtendedRangeRestoreTex))
+							erHook = owned.extendedRange->Restore(false);
 					}
-					if (st == PL_HOOK_PRE_OUTPUT && erDecision.LateRestore())
+					else if (st == PL_HOOK_PRE_OUTPUT && erDecision.LateRestore())
 					{
-						hooks.push_back(owned.extendedRange->LateRestore());
-						continue;
+						erHook = owned.extendedRange->LateRestore();
 					}
 				}
-				if ((contract.hookBarrierStages & static_cast<unsigned int>(st)) != 0)
+				const bool needBarrier = (contract.hookBarrierStages & stBit) != 0 &&
+					(!erHook || erHook->input != PL_HOOK_SIG_TEX);
+				const bool barrierBeforeEr = needBarrier && (contract.barrierBeforeErRestoreStages & stBit) != 0;
+				if (barrierBeforeEr)
+				{
+					owned.barriers.push_back(detail::MakeBarrierHook(st));
+					hooks.push_back(&owned.barriers.back());
+				}
+				if (erHook)
+					hooks.push_back(erHook);
+				if (needBarrier && !barrierBeforeEr)
 				{
 					owned.barriers.push_back(detail::MakeBarrierHook(st));
 					hooks.push_back(&owned.barriers.back());
@@ -735,6 +781,7 @@ namespace VpContrastRecoveryWarmup
 				if (wantActive)
 					lastPositiveRecovery = wantRecovery;
 				RecordFilmStrength(wantFilmClamped);
+				Release(out);
 				return out;
 			}
 			const bool polarityChanged = (wantActive != lastPolarity);
@@ -906,9 +953,7 @@ namespace VpContrastRecoveryWarmup
 			hasLastFilmStrength = false;
 			lastFilmStrength = 0.0f;
 			pending.store(false, std::memory_order_release);
-			engaged = false;
 			retry = false;
-			lastStatus.clear();
 			loggedKey.clear();
 			submitHoldoff = 0.0;
 		}
@@ -936,9 +981,7 @@ namespace VpContrastRecoveryWarmup
 			hasLastFilmStrength = false;
 			lastFilmStrength = 0.0f;
 			pending.store(false, std::memory_order_release);
-			engaged = false;
 			retry = false;
-			lastStatus.clear();
 			loggedKey.clear();
 			submitHoldoff = 0.0;
 		}

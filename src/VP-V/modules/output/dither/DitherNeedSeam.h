@@ -111,9 +111,12 @@ namespace DitherNeedSeam
 			}
 			o.active = true;
 			unsigned missing = f.extraMissing;
+			auto isStaleAge = [](double ageSeconds)
+			{
+				return !std::isfinite(ageSeconds) || ageSeconds > kMaxProductAgeSeconds;
+			};
 			const bool stale =
-				(f.lutAgeSeconds > kMaxProductAgeSeconds) || (f.evidenceAgeSeconds > kMaxProductAgeSeconds) ||
-				(f.grainAgeSeconds > kMaxProductAgeSeconds);
+				isStaleAge(f.lutAgeSeconds) || isStaleAge(f.evidenceAgeSeconds) || isStaleAge(f.grainAgeSeconds);
 			if (!f.lut) missing |= DitherNeed::kNoLut;
 			if (!f.gpuGrainValid && (!f.grain || !f.grain->CpuValid())) missing |= DitherNeed::kNoGrain;
 			if (!f.gpuEvidenceValid && (!f.evidence || !f.evidence->Valid())) missing |= DitherNeed::kNoPrecursors;
@@ -124,14 +127,26 @@ namespace DitherNeedSeam
 			// Source quality decides how much of the wanted amplitude a source needs, floored by bit-depth quantization
 			// when the source is finer than the link (GEM-022).
 			bool classical = false;
-			if (f.quality)
+			if (f.quality && std::isfinite(f.quality->quality))
 			{
-				o.qualityNeed = SourceIdentity::DitherNeed(*f.quality);
-				o.tier = f.quality->tier;
-				classical = f.quality->fallback.engaged;
+				const double rawNeed = SourceIdentity::DitherNeed(*f.quality);
+				if (std::isfinite(rawNeed))
+				{
+					o.qualityNeed = (std::min)((std::max)(rawNeed, 0.0), 1.0);
+					o.tier = f.quality->tier;
+					classical = f.quality->fallback.engaged;
+				}
+				else
+				{
+					o.qualityNeed = 1.0;
+					classical = true;
+				}
 			}
 			else
-				classical = true;   // no view at all: the full designed amplitude, said in the status
+			{
+				o.qualityNeed = 1.0;
+				classical = true;   // no view at all (or non-finite): the full designed amplitude, said in the status
+			}
 			// Bit-depth quantization floor (GEM-022): when sourceBits > colorBits (with colorBits > 0), one source code is
 			// 2^(-sourceBits) and one link code is 2^(-colorBits), so the fraction of a link step not already quantized by
 			// the source is 1 - 2^(colorBits - sourceBits) (e.g. 10->8 = 0.75, 12->8 = 15/16, 9->8 = 0.5, <= link = 0).

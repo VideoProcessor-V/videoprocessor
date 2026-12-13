@@ -1375,6 +1375,7 @@
       "code_location": "legacy",
       "live_files": [
         "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp",
+        "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.h",
         "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.cpp",
         "src/VideoProcessor-Lib/ToneMappingTuning.h"
       ],
@@ -1399,7 +1400,7 @@
           "scaling.output"
         ]
       },
-      "fallback_when_missing": "Missing/invalid combined LUT -> libplacebo tone mapping."
+      "fallback_when_missing": "No combined LUT built yet; AUTO Limited and unsupported output requests fall back to Full/sRGB swapchain (logged)."
     },
     {
       "slot": "colour.dm_curve",
@@ -1409,7 +1410,12 @@
       "live_files": [
         "src/VP-V/modules/colour/display_mapping/DmCurve.h",
         "src/VP-V/modules/colour/display_mapping/DvDolbyStyle.h",
-        "src/VP-V/modules/colour/display_mapping/DvMath.h"
+        "src/VP-V/modules/colour/display_mapping/DvMath.h",
+        "src/VP-V/modules/colour/display_mapping/Hdr10PlusParser.h",
+        "src/VP-V/modules/colour/display_mapping/Hdr10PlusParser.cpp",
+        "src/VP-V/modules/colour/display_mapping/Hdr10PlusCurve.h",
+        "src/VP-V/modules/colour/display_mapping/Hdr10PlusCurve.cpp",
+        "src/VP-V/modules/colour/display_mapping/Hdr10PlusDtmFallback.h"
       ],
       "components": {
         "files": {
@@ -1476,14 +1482,12 @@
       "code_location": "partly migrated",
       "live_files": [
         "src/VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h",
-        "shaders/SDR tone shape.glsl",
-        "shaders/DV trims.glsl"
+        "shaders/SDR tone shape.glsl"
       ],
       "components": {
         "files": {
           "required": [
-            "shaders/SDR tone shape.glsl",
-            "shaders/DV trims.glsl"
+            "shaders/SDR tone shape.glsl"
           ],
           "optional": []
         },
@@ -1513,11 +1517,14 @@
       "live_files": [
         "src/VP-V/modules/colour/display_mapping/DolbyVisionTrims.h",
         "src/VP-V/modules/colour/display_mapping/DvTrimSelection.h",
-        "src/VP-V/modules/colour/display_mapping/DvHostStage.h"
+        "src/VP-V/modules/colour/display_mapping/DvHostStage.h",
+        "shaders/DV trims.glsl"
       ],
       "components": {
         "files": {
-          "required": [],
+          "required": [
+            "shaders/DV trims.glsl"
+          ],
           "optional": []
         },
         "hardware": {

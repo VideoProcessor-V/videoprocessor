@@ -429,7 +429,7 @@ float ap_to_rel(float v)
         return ap_nits_from_pq(v) / max(apx_ref_nits, 1e-6);
     if (apx_trc_kind > 0.5)
         return ap_trc_lin(v);
-    return pow(max(v, 0.0), apx_gamma);
+    return pow(max(v, 0.0), max(apx_gamma, 1e-6));
 }
 
 // Light relative to the nominal white -> encoded code (for ST.2084 PQ, preserve absolute nominal white scale).
@@ -440,7 +440,7 @@ float ap_from_rel(float r)
         return ap_pq_from_nits(r * max(apx_ref_nits, 1e-6));
     if (apx_trc_kind > 0.5)
         return ap_trc_enc(r);
-    return pow(r, 1.0 / apx_gamma);
+    return pow(r, 1.0 / max(apx_gamma, 1e-6));
 }
 
 // GLSL mat3 constructors are column-major: these are the published CAT16 matrices, written by column.
@@ -461,9 +461,9 @@ float ap_compress(float fl, float x)
 float ap_uncompress(float fl, float ra)
 {
     float d = ra - 0.1;
-    float ad = abs(d);
-    float p = pow(27.13 * ad / max(400.0 - ad, 1e-12), 1.0 / 0.42);
-    float v = 100.0 / max(fl, 1e-12) * p;
+    float ad = min(abs(d), 400.0);
+    float p = pow(27.13 * ad / max(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
+    float v = min(100.0 / max(fl, 1e-12) * p, 1e30);
     return d < 0.0 ? -v : v;
 }
 
@@ -476,12 +476,14 @@ vec3 ap_forward(vec3 xyz)
     float ra = ap_compress(apr_fl, apr_dc_r * r.x);
     float ga = ap_compress(apr_fl, apr_dc_g * r.y);
     float ba = ap_compress(apr_fl, apr_dc_b * r.z);
-    float a = ra - 12.0 * ga / 11.0 + ba / 11.0;
+    float a = (ra - ga) + (ba - ga) / 11.0;
     float b = (ra + ga - 2.0 * ba) / 9.0;
     float aa = (2.0 * ra + ga + 0.05 * ba - 0.305) * apr_nbb;
     float h = (a == 0.0 && b == 0.0) ? 0.0 : atan(b, a);
     if (h < 0.0)
         h += 2.0 * AP_PI;
+    if (h >= 2.0 * AP_PI)
+        h = 0.0;
     float J = 100.0 * pow(max(aa / max(apr_aw, 1e-12), 0.0), apr_cz);
     float denom = ra + ga + 1.05 * ba;
     float t = abs(denom) > 1e-12 ? (50000.0 / 13.0 * apr_nc * apr_nbb * ap_ecc(h) * sqrt(a * a + b * b)) / denom : 0.0;
@@ -508,13 +510,15 @@ vec3 ap_inverse(float J, float M, float h)
     if (t > 1e-12) {
         if (abs(sn) >= abs(cs)) {
             float p4 = p1 / sn;
-            b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-                (p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+            float den = p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0);
+            if ((sn >= 0.0 ? den : -den) <= 1e-9) return vec3(uintBitsToFloat(0x7fc00000u));
+            b = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
             a = b * (cs / sn);
         } else {
             float p5 = p1 / cs;
-            a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-                (p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+            float den = p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs);
+            if ((cs >= 0.0 ? den : -den) <= 1e-9) return vec3(uintBitsToFloat(0x7fc00000u));
+            a = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
             b = a * (sn / cs);
         }
     }
@@ -543,13 +547,35 @@ float ap_flare(float o, float f)
     return (o * (o + f) / (o + 2.0 * f)) * ((u + 2.0 * f) / (u + f));
 }
 
-// Negated in-range test so any NaN channel evaluates as out-of-range (true).
+bool ap_finite3(vec3 c)
+{
+    return (floatBitsToUint(c.r) & 0x7f800000u) != 0x7f800000u &&
+           (floatBitsToUint(c.g) & 0x7f800000u) != 0x7f800000u &&
+           (floatBitsToUint(c.b) & 0x7f800000u) != 0x7f800000u;
+}
+
+vec3 ap_sanitize_finite3(vec3 c)
+{
+    return vec3((floatBitsToUint(c.r) & 0x7f800000u) == 0x7f800000u ? 0.0 : c.r,
+                (floatBitsToUint(c.g) & 0x7f800000u) == 0x7f800000u ? 0.0 : c.g,
+                (floatBitsToUint(c.b) & 0x7f800000u) == 0x7f800000u ? 0.0 : c.b);
+}
+
+// Negated in-range test so any NaN/Inf channel evaluates as out-of-range (true).
 bool ap_out_of_range(vec3 c)
 {
     float upper = ap_upper();
-    return !(c.r >= -1e-4 && c.r <= upper + 1e-4 &&
+    return !(ap_finite3(c) &&
+             c.r >= -1e-4 && c.r <= upper + 1e-4 &&
              c.g >= -1e-4 && c.g <= upper + 1e-4 &&
              c.b >= -1e-4 && c.b <= upper + 1e-4);
+}
+
+float ap_oor_excess(vec3 c, float upper)
+{
+    float hi = max(c.r, max(c.g, c.b)) - upper;
+    float lo = -min(c.r, min(c.g, c.b));
+    return max(0.0, max(hi, lo));
 }
 
 // W4-6.6 (T2#3): 6-simplex tetrahedral interpolation on the certified 33^3 FP32 AP_LUT3D cube.
@@ -595,6 +621,7 @@ vec4 hook()
     vec4 color = HOOKED_texOff(0);
     if (apx_strength <= 0.0)
         return color;
+    color.rgb = ap_sanitize_finite3(color.rgb);
     // BTB / WTW (below black, above white), FIX1 SHOULD 4 / POD2-H2: a pixel wholly below black passes
     // exactly (allBelow -> inRange = 0, outLin = 0, excess < 0); WTW pixels (excess > 0) run the model on
     // the clamped boundary and restore excess afterwards for exact C^0 continuity across all faces/edges/corners of [0, 1]^3.
@@ -615,7 +642,7 @@ vec4 hook()
         if (c000.a <= 0.5) {
             vec3 outEnc = ap_tetra_from_cell(i0, scaled - vec3(i0), c000.rgb);
             if (apx_veil <= 0.0 && apx_knee <= 0.0 && apx_strength >= 1.0) {
-                color.rgb = outEnc + excess;
+                color.rgb = ap_sanitize_finite3(outEnc + excess);
                 return color;
             }
             lin = vec3(ap_to_rel(inRange.r), ap_to_rel(inRange.g), ap_to_rel(inRange.b));
@@ -650,15 +677,23 @@ vec4 hook()
                 }
             }
             vec3 bisected = fromXyz * ap_inverse(jmh.x, lo, jmh.z) * 0.01;
-            if (foundInRange) {
+            // When D < 1 at J ~ 100 (e.g. D65 white under dim screen with veil), M = 0 is equi-energy E
+            // (outside [0, upper] with a red cast). Blend C^0-continuously from bisected (e0 -> 1e-4+) toward
+            // pre-bisection outLin as out-of-range excess grows, preserving exact peak white while eliminating
+            // the 300+-code gamut-bisection highlight cliff. POD2-L11: FXC-safe bounded finite check.
+            float upper = ap_upper();
+            bool origFinite = all(greaterThanEqual(outLin, vec3(-1e30))) && all(lessThanEqual(outLin, vec3(1e30))) && ap_finite3(outLin);
+            bool bisFinite = all(greaterThanEqual(bisected, vec3(-1e30))) && all(lessThanEqual(bisected, vec3(1e30))) && ap_finite3(bisected);
+            if (foundInRange && bisFinite) {
                 outLin = bisected;
+            } else if (origFinite && bisFinite) {
+                float e0 = ap_oor_excess(bisected, upper);
+                float e1 = ap_oor_excess(outLin, upper);
+                float alpha = clamp((e0 - 1e-4) / max(e1 - 1e-4, 1e-12), 0.0, 1.0);
+                outLin = clamp(mix(bisected, outLin, alpha), vec3(0.0), vec3(upper));
             } else {
-                // When D < 1 at J ~ 100 (e.g. D65 white under dim screen with veil), M = 0 is equi-energy E
-                // (outside [0, upper] with a red cast) rather than D65 white. If no tested M is in-range,
-                // clamp the finite pre-bisection colour to [0, upper] instead of collapsing onto equi-energy E.
-                // POD2-L11: FXC-safe bounded finite check (false for NaN/+Inf/-Inf without relying on FXC isnan/isinf).
-                bool origFinite = all(greaterThanEqual(outLin, vec3(-1e30))) && all(lessThanEqual(outLin, vec3(1e30)));
-                outLin = clamp(origFinite ? outLin : bisected, vec3(0.0), vec3(ap_upper()));
+                vec3 fallbackLin = origFinite ? outLin : (bisFinite ? bisected : vec3(0.0));
+                outLin = clamp(fallbackLin, vec3(0.0), vec3(upper));
             }
         }
     }
@@ -680,6 +715,6 @@ vec4 hook()
     // The identity side on the nominal scale: both PQ and gamma preserve their nominal white at w = 0.
     vec3 inScreen = lin;
     vec3 res = mix(inScreen, outLin, w);
-    color.rgb = vec3(ap_from_rel(res.r), ap_from_rel(res.g), ap_from_rel(res.b)) + excess;   // the BTB / WTW excess kept
+    color.rgb = ap_sanitize_finite3(vec3(ap_from_rel(res.r), ap_from_rel(res.g), ap_from_rel(res.b)) + excess);   // the BTB / WTW excess kept
     return color;
 }

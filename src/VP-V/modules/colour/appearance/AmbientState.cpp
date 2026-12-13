@@ -60,14 +60,14 @@ namespace Ambient
 
 	bool State::AddReading(double lux, double now)
 	{
+		if (settings.mode != Mode::Sensor || !std::isfinite(lux) || lux < 0.0)
+			return false;
 		lastReading = now;
 		haveReading = true;
 		lastLux = lux;
-		if (settings.mode != Mode::Sensor || !std::isfinite(lux))
-			return false;
 		Room wanted = sensorRoom;
 		if (lux > settings.luxLit) wanted = Room::Lit;
-		else if (lux < settings.luxDark) wanted = Room::Dark;
+		else if (lux <= settings.luxDark) wanted = Room::Dark;
 		if (!sensed)
 		{
 			// The first reading decides at once (no hold at start).

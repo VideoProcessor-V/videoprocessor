@@ -328,7 +328,7 @@ namespace Calibration
 				JsonNumber(result.reflect, 6) + ",\"reflect_white\":" + JsonNumber(result.reflectFromWhite, 6) +
 				",\"dark_lux\":" + JsonNumber(dark.lux, 6) + ",\"lit_lux\":" + JsonNumber(lit.lux, 6) + "}}");
 			WriteTextFile(folder.reportHtml, "<!doctype html><html><head><meta charset=\"utf-8\"><title>VP ambient-light "
-				"check</title></head><body style=\"font-family:Segoe UI,Arial,sans-serif\"><pre>" + review +
+				"check</title></head><body style=\"font-family:Segoe UI,Arial,sans-serif\"><pre>" + HtmlText(review) +
 				"</pre></body></html>\n", error);
 			SetReview(review, AmbientEdits(result, targetSection), "[" + targetSection + "] ambient_screen_reflect");
 			return;

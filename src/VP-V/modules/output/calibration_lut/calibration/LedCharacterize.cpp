@@ -289,7 +289,15 @@ namespace Calibration
 	{
 		CntrFit fit;
 		std::map<int, std::map<int, std::vector<double>>> byCode;
-		for (const CntrSample& s : samples) byCode[s.code][s.cntr].push_back(s.luminance);
+		for (const CntrSample& s : samples)
+		{
+			if (!std::isfinite(s.luminance))
+			{
+				fit.error = "CNTR sweep contained non-finite sample";
+				return fit;
+			}
+			byCode[s.code][s.cntr].push_back(s.luminance);
+		}
 		if (byCode.empty()) { fit.error = "no samples"; return fit; }
 
 		double usable = -1e9;
@@ -319,9 +327,10 @@ namespace Calibration
 		if (!whiteSeen) { fit.error = "the white code was not measured"; return fit; }
 		if (usable < 0) { fit.error = "too few CNTR steps"; return fit; }
 		fit.usableExact = usable;
-		fit.cntrMaxUsable = (std::min)((std::max)(static_cast<int>(std::lround(usable)), 50), 100);
-		fit.dmdClipCntr = fit.clipReached
-			? (std::min)((std::max)(static_cast<int>(std::lround(fit.clipExact)), 50), 100) : -1;
+		const double clampedUsable = std::isfinite(usable) ? (std::min)((std::max)(usable, 50.0), 100.0) : 50.0;
+		const double clampedClip = std::isfinite(fit.clipExact) ? (std::min)((std::max)(fit.clipExact, 50.0), 100.0) : 50.0;
+		fit.cntrMaxUsable = static_cast<int>(std::lround(clampedUsable));
+		fit.dmdClipCntr = fit.clipReached ? static_cast<int>(std::lround(clampedClip)) : -1;
 		fit.ok = true;
 		return fit;
 	}
@@ -343,6 +352,21 @@ namespace Calibration
 		const StepResponseOptions& options)
 	{
 		StepResponseFit fit;
+		if (!std::isfinite(commandSeconds) || !std::isfinite(options.settledTailFraction) ||
+			!std::isfinite(options.maxDeadTimeSeconds) || !std::isfinite(options.maxRampSeconds) ||
+			!std::isfinite(options.rampSignificance))
+		{
+			fit.error = "step response options or command timestamp are non-finite";
+			return fit;
+		}
+		for (const TimedSample& sample : in)
+		{
+			if (!std::isfinite(sample.seconds) || !std::isfinite(sample.value))
+			{
+				fit.error = "step response contained non-finite timestamp or value";
+				return fit;
+			}
+		}
 		std::vector<TimedSample> samples = in;
 		std::sort(samples.begin(), samples.end(),
 			[](const TimedSample& a, const TimedSample& b) { return a.seconds < b.seconds; });
@@ -461,14 +485,18 @@ namespace Calibration
 		for (const StepResponseFit& f : fits)
 		{
 			if (!f.ok) continue;
+			const double settleSec = f.SettleSeconds();
+			if (!std::isfinite(f.deadTimeSeconds) || !std::isfinite(settleSec)) continue;
 			dead.push_back(f.deadTimeSeconds);
-			settle.push_back(f.SettleSeconds());
+			settle.push_back(settleSec);
 			if (f.rampDetected) ++ramps;
 		}
 		if (dead.empty()) return s;
 		s.ok = true;
-		s.latencyMs = static_cast<int>(std::lround(Median(dead) * 1000.0));
-		s.settleMs = static_cast<int>(std::lround(Median(settle) * 1000.0));
+		const double deadMs = (std::min)((std::max)(Median(dead) * 1000.0, 0.0), 1000000.0);
+		const double settleMs = (std::min)((std::max)(Median(settle) * 1000.0, 0.0), 1000000.0);
+		s.latencyMs = static_cast<int>(std::lround(deadMs));
+		s.settleMs = static_cast<int>(std::lround(settleMs));
 		s.rampDetected = ramps * 2 > static_cast<int>(dead.size());
 		return s;
 	}

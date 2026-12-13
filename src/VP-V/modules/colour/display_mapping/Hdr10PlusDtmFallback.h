@@ -36,6 +36,7 @@ namespace Hdr10PlusDtmFallback
 	// Perceptually derived envelope time constants (seconds, rate-independent).
 	constexpr double kDefaultTauAttackSeconds = 0.05;  // Bloch's-law flash response (~50 ms)
 	constexpr double kDefaultTauReleaseSeconds = 1.5;  // perceptual dark adaptation (30 * tau_attack)
+	constexpr double kMaxSt2084LuminanceNits = 10000.0; // SMPTE ST 2084 ceiling (prevents float +Inf overflow)
 
 	struct Params
 	{
@@ -65,6 +66,7 @@ namespace Hdr10PlusDtmFallback
 		void Reset()
 		{
 			m_initialized = false;
+			m_avgInitialized = false;
 			m_seenDynamicMetadata = false;
 			m_state = State{};
 		}
@@ -72,8 +74,9 @@ namespace Hdr10PlusDtmFallback
 		// Called when valid HDR10+ dynamic metadata is present on the current frame.
 		// Keeps the envelope seeded with the latest dynamic scene luminance so a
 		// mid-stream metadata drop transitions smoothly with zero step discontinuity.
-		void OnDynamicMetadataPresent(double scenePeakNits, double sceneAvgNits = 0.0)
+		void OnDynamicMetadataPresent(double scenePeakNits, double sceneAvgNits = -1.0)
 		{
+			auto clampSt2084 = [](double nits) { return nits > kMaxSt2084LuminanceNits ? kMaxSt2084LuminanceNits : nits; };
 			m_seenDynamicMetadata = true;
 			m_state.active = false;
 			m_state.droppedMidStream = false;
@@ -81,9 +84,16 @@ namespace Hdr10PlusDtmFallback
 			m_state.statusText.clear();
 			if (std::isfinite(scenePeakNits) && scenePeakNits > 0.0)
 			{
-				m_state.trackedPeakNits = scenePeakNits;
-				if (std::isfinite(sceneAvgNits) && sceneAvgNits >= 0.0)
-					m_state.trackedAvgNits = sceneAvgNits;
+				m_state.trackedPeakNits = clampSt2084(scenePeakNits);
+				if (std::isfinite(sceneAvgNits) && sceneAvgNits > 0.0)
+				{
+					m_state.trackedAvgNits = clampSt2084(sceneAvgNits);
+					m_avgInitialized = true;
+				}
+				else if (std::isfinite(sceneAvgNits) && sceneAvgNits == 0.0 && m_avgInitialized)
+				{
+					m_state.trackedAvgNits = 0.0;
+				}
 				m_initialized = true;
 			}
 		}
@@ -94,6 +104,7 @@ namespace Hdr10PlusDtmFallback
 		const State& StepFallback(double measuredPeakNits, double measuredAvgNits,
 			double sourceRateHz, bool confirmedCut)
 		{
+			auto clampSt2084 = [](double nits) { return nits > kMaxSt2084LuminanceNits ? kMaxSt2084LuminanceNits : nits; };
 			m_state.active = true;
 			m_state.droppedMidStream = m_seenDynamicMetadata;
 			m_state.snappedOnCut = false;
@@ -101,6 +112,8 @@ namespace Hdr10PlusDtmFallback
 
 			const bool peakValid = std::isfinite(measuredPeakNits) && measuredPeakNits > 0.0;
 			const bool avgValid = std::isfinite(measuredAvgNits) && measuredAvgNits >= 0.0;
+			const double clampedPeak = peakValid ? clampSt2084(measuredPeakNits) : 0.0;
+			const double clampedAvg = avgValid ? clampSt2084(measuredAvgNits) : 0.0;
 
 			if (!peakValid)
 			{
@@ -125,9 +138,17 @@ namespace Hdr10PlusDtmFallback
 			if (!m_initialized || confirmedCut)
 			{
 				const bool wasInitialized = m_initialized;
-				m_state.trackedPeakNits = measuredPeakNits;
+				m_state.trackedPeakNits = clampedPeak;
 				if (avgValid)
-					m_state.trackedAvgNits = measuredAvgNits;
+				{
+					m_state.trackedAvgNits = clampedAvg;
+					m_avgInitialized = clampedAvg > 0.0;
+				}
+				else if (confirmedCut)
+				{
+					m_state.trackedAvgNits = 0.0;
+					m_avgInitialized = false;
+				}
 				m_initialized = true;
 				if (wasInitialized && confirmedCut)
 				{
@@ -137,12 +158,20 @@ namespace Hdr10PlusDtmFallback
 			}
 			else
 			{
-				const double alphaPeak = AlphaForTransition(measuredPeakNits, m_state.trackedPeakNits, sourceRateHz);
-				m_state.trackedPeakNits += alphaPeak * (measuredPeakNits - m_state.trackedPeakNits);
+				const double alphaPeak = AlphaForTransition(clampedPeak, m_state.trackedPeakNits, sourceRateHz);
+				m_state.trackedPeakNits += alphaPeak * (clampedPeak - m_state.trackedPeakNits);
 				if (avgValid)
 				{
-					const double alphaAvg = AlphaForTransition(measuredAvgNits, m_state.trackedAvgNits, sourceRateHz);
-					m_state.trackedAvgNits += alphaAvg * (measuredAvgNits - m_state.trackedAvgNits);
+					if (!m_avgInitialized)
+					{
+						m_state.trackedAvgNits = clampedAvg;
+						m_avgInitialized = clampedAvg > 0.0;
+					}
+					else
+					{
+						const double alphaAvg = AlphaForTransition(clampedAvg, m_state.trackedAvgNits, sourceRateHz);
+						m_state.trackedAvgNits += alphaAvg * (clampedAvg - m_state.trackedAvgNits);
+					}
 				}
 			}
 
@@ -186,6 +215,7 @@ namespace Hdr10PlusDtmFallback
 		Params m_params;
 		State m_state;
 		bool m_initialized = false;
+		bool m_avgInitialized = false;
 		bool m_seenDynamicMetadata = false;
 	};
 }

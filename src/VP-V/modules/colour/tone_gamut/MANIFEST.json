@@ -7,6 +7,7 @@
   "code_location": "legacy",
   "live_files": [
     "src/VideoProcessor-Lib/vprenderer/LibplaceboRenderParameters.cpp",
+    "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.h",
     "src/VideoProcessor-Lib/vprenderer/LibplaceboOutputPolicy.cpp",
     "src/VideoProcessor-Lib/ToneMappingTuning.h"
   ],
@@ -31,6 +32,6 @@
       "scaling.output"
     ]
   },
-  "fallback_when_missing": "Missing/invalid combined LUT -> libplacebo tone mapping.",
-  "fallback_entry": "Tone map: libplacebo (combined LUT missing)"
+  "fallback_when_missing": "No combined LUT built yet; AUTO Limited and unsupported output requests fall back to Full/sRGB swapchain (logged).",
+  "fallback_entry": null
 }

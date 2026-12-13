@@ -30,6 +30,10 @@ namespace DmPreDeband
 		// Clamped to [1/4, 4] of the 1080p base radius (270..4320 lines -> [4.0, 64.0] px).
 		constexpr double kMinRadiusPx = kBaseRadiusPx / 4.0;
 		constexpr double kMaxRadiusPx = kBaseRadiusPx * 4.0;
+		// VpDebander spec 2b ceiling in 12-bit PQ codes: at most three 8-bit steps (3 * 2^(12 - 8) = 48 codes).
+		constexpr int kEightBitReferenceDepth = 8;
+		constexpr double kMaxEightBitSteps = 3.0;
+		constexpr double kMaxThresholdCodes = kMaxEightBitSteps * static_cast<double>(1u << (kDvCodeBits - kEightBitReferenceDepth));
 
 		std::string NormalizeToken(const std::string& raw)
 		{
@@ -107,8 +111,8 @@ namespace DmPreDeband
 			return d;
 		}
 
-		const double thresholdCodes = VpDebander::Strength(in.effectiveBits, kDvCodeBits, in.bitrateQuality, true, in.snapLevels);
-		if (!(thresholdCodes > 0.0) || !std::isfinite(thresholdCodes))
+		const double rawThresholdCodes = VpDebander::Strength(in.effectiveBits, kDvCodeBits, in.bitrateQuality, true, in.snapLevels);
+		if (!(rawThresholdCodes > 0.0) || !std::isfinite(rawThresholdCodes))
 		{
 			d.reason = "clean 12-bit picture (threshold 0)";
 			d.status = "DV deband: off (clean 12-bit picture)";
@@ -117,6 +121,7 @@ namespace DmPreDeband
 
 		d.active = true;
 		d.fallbackEngaged = false;
+		const double thresholdCodes = (std::min)(rawThresholdCodes, kMaxThresholdCodes); // VPV-FALLBACK not-a-fallback: VpDebander spec-2b 3x 8-bit-step threshold ceiling (48/4095 codes), reported in d.status
 		d.thresholdCodes = thresholdCodes;
 		d.thresholdNorm = thresholdCodes / kCode12Max;
 		d.grainGuardOn = in.grainGuard;
@@ -155,12 +160,12 @@ namespace DmPreDeband
 		double ax0 = 0.0, ay0 = 0.0;
 		double ax1 = static_cast<double>(frameWidth), ay1 = static_cast<double>(frameHeight);
 		if (std::isfinite(cropX0) && std::isfinite(cropY0) && std::isfinite(cropX1) && std::isfinite(cropY1) &&
-			cropX1 > cropX0 && cropY1 > cropY0)
+			cropX0 != cropX1 && cropY0 != cropY1)
 		{
-			ax0 = (std::max)(ax0, cropX0);
-			ay0 = (std::max)(ay0, cropY0);
-			ax1 = (std::min)(ax1, cropX1);
-			ay1 = (std::min)(ay1, cropY1);
+			ax0 = (std::max)(ax0, (std::min)(cropX0, cropX1));
+			ay0 = (std::max)(ay0, (std::min)(cropY0, cropY1));
+			ax1 = (std::min)(ax1, (std::max)(cropX0, cropX1));
+			ay1 = (std::min)(ay1, (std::max)(cropY0, cropY1));
 		}
 		if (hasTrusted && trustW == frameWidth && trustH == frameHeight &&
 			trustRight > trustLeft && trustBottom > trustTop)
@@ -173,6 +178,72 @@ namespace DmPreDeband
 		if (!(ax1 > ax0) || !(ay1 > ay0))
 			return ActiveRect{};
 		return NormalizedActiveRect(ax0, ay0, ax1, ay1, frameWidth, frameHeight);
+	}
+
+	ActiveRect IntersectNormalizedActiveRectInCrop(double cropX0, double cropY0, double cropX1, double cropY1,
+		bool hasL5, int l5Left, int l5Top, int l5Right, int l5Bottom,
+		bool hasTrusted, int trustLeft, int trustTop, int trustRight, int trustBottom, int trustW, int trustH,
+		int frameWidth, int frameHeight)
+	{
+		if (frameWidth <= 0 || frameHeight <= 0)
+			return ActiveRect{};
+		const double fullW = static_cast<double>(frameWidth);
+		const double fullH = static_cast<double>(frameHeight);
+		// libplacebo crops renderImage.crop before //!HOOK MAIN runs, so HOOKED_pos spans [crop0, crop1]
+		// in source-raster pixels (supporting normal and flipped crops). Fall back to full raster when unset.
+		double cx0 = 0.0, cx1 = fullW, cy0 = 0.0, cy1 = fullH;
+		bool flipX = false, flipY = false;
+		if (std::isfinite(cropX0) && std::isfinite(cropY0) && std::isfinite(cropX1) && std::isfinite(cropY1) &&
+			cropX0 != cropX1 && cropY0 != cropY1)
+		{
+			const double rawMinX = (std::max)(0.0, (std::min)(fullW, (std::min)(cropX0, cropX1)));
+			const double rawMaxX = (std::max)(0.0, (std::min)(fullW, (std::max)(cropX0, cropX1)));
+			const double rawMinY = (std::max)(0.0, (std::min)(fullH, (std::min)(cropY0, cropY1)));
+			const double rawMaxY = (std::max)(0.0, (std::min)(fullH, (std::max)(cropY0, cropY1)));
+			if (rawMaxX > rawMinX && rawMaxY > rawMinY)
+			{
+				cx0 = rawMinX; cx1 = rawMaxX; flipX = cropX1 < cropX0;
+				cy0 = rawMinY; cy1 = rawMaxY; flipY = cropY1 < cropY0;
+			}
+		}
+		double ax0 = cx0, ay0 = cy0, ax1 = cx1, ay1 = cy1;
+		if (hasL5 && l5Left >= 0 && l5Top >= 0 && l5Right >= 0 && l5Bottom >= 0)
+		{
+			const double lx0 = static_cast<double>(l5Left);
+			const double ly0 = static_cast<double>(l5Top);
+			const double lx1 = fullW - static_cast<double>(l5Right);
+			const double ly1 = fullH - static_cast<double>(l5Bottom);
+			if (lx1 > lx0 && ly1 > ly0)
+			{
+				ax0 = (std::max)(ax0, lx0);
+				ay0 = (std::max)(ay0, ly0);
+				ax1 = (std::min)(ax1, lx1);
+				ay1 = (std::min)(ay1, ly1);
+			}
+		}
+		if (hasTrusted && trustW == frameWidth && trustH == frameHeight &&
+			trustRight > trustLeft && trustBottom > trustTop)
+		{
+			ax0 = (std::max)(ax0, static_cast<double>(trustLeft));
+			ay0 = (std::max)(ay0, static_cast<double>(trustTop));
+			ax1 = (std::min)(ax1, static_cast<double>(trustRight));
+			ay1 = (std::min)(ay1, static_cast<double>(trustBottom));
+		}
+		const double spanX = cx1 - cx0;
+		const double spanY = cy1 - cy0;
+		if (!(ax1 > ax0) || !(ay1 > ay0) || !(spanX > 0.0) || !(spanY > 0.0))
+			return ActiveRect{};
+		const double nx0 = flipX ? (cx1 - ax1) / spanX : (ax0 - cx0) / spanX;
+		const double nx1 = flipX ? (cx1 - ax0) / spanX : (ax1 - cx0) / spanX;
+		const double ny0 = flipY ? (cy1 - ay1) / spanY : (ay0 - cy0) / spanY;
+		const double ny1 = flipY ? (cy1 - ay0) / spanY : (ay1 - cy0) / spanY;
+		const double ux0 = (std::max)(0.0, (std::min)(1.0, nx0));
+		const double ux1 = (std::max)(0.0, (std::min)(1.0, nx1));
+		const double uy0 = (std::max)(0.0, (std::min)(1.0, ny0));
+		const double uy1 = (std::max)(0.0, (std::min)(1.0, ny1));
+		if (!(ux1 > ux0) || !(uy1 > uy0))
+			return ActiveRect{};
+		return ActiveRect{ ux0, uy0, ux1, uy1 };
 	}
 
 	std::vector<std::pair<const char*, double>> ShaderParameters(const Decision& d, int frameHeight, bool ictcpInput,
@@ -193,7 +264,7 @@ namespace DmPreDeband
 		if (!(ay1 > ay0)) { ay0 = 0.0; ay1 = 1.0; }
 		return {
 			{ "dm_deband_active", d.active ? 1.0 : 0.0 },
-			{ "dm_deband_thr", d.active ? d.thresholdNorm : 0.0 },
+			{ "dm_deband_thr", (d.active && std::isfinite(d.thresholdNorm) && d.thresholdNorm > 0.0) ? d.thresholdNorm : 0.0 },
 			{ "dm_deband_radius", radius },
 			{ "dm_deband_grain_guard", d.grainGuardOn ? 1.0 : 0.0 },
 			{ "dm_deband_ictcp_input", ictcpInput ? 1.0 : 0.0 },

@@ -39,6 +39,7 @@ namespace CalibrationLutHost
 	bool Adapter::SetPatterns(const Calibration::PatternRequest& request, std::atomic_bool& patternsActive,
 		const PatternLifecycle& lifecycle)
 	{
+		std::lock_guard<std::mutex> lifecycleGuard(lifecycleMutex);
 		if (request.active)
 		{
 			SetPattern(request);
@@ -124,14 +125,19 @@ namespace CalibrationLutHost
 		{
 			domainRefused = false;
 			domainRefusedReason.clear();
+			stageLogged = false;
 			stage.SetLut(nullptr);
 			return result;
 		}
 		// R1 (calibration_lut_stage = vp): VP applies the LUT as its last colour hook, after the
 		// LED compensation, instead of libplacebo's target LUT (which runs before VP's hooks).
 		// The Original pathway keeps libplacebo's target LUT, as upstream did.
+		const bool isAuto = !facts.configuredAuto ? false : (noteConfiguredOverride ? autoConfigured : facts.configuredAuto);
+		noteConfiguredOverride = false;
+		autoConfigured = isAuto;
 		StageFacts effective = facts;   // CF1-FIN SHOULD A: auto keeps the VP stage only while a step wants it
-		effective.vpStageWanted = facts.vpStageWanted && AutoKeepsVpStage(autoConfigured, autoStepWants);
+		effective.configuredAuto = isAuto;
+		effective.vpStageWanted = facts.vpStageWanted && AutoKeepsVpStage(isAuto, autoStepWants);
 		const bool typeSupported = (lutType == PL_LUT_UNKNOWN || lutType == PL_LUT_NORMALIZED);
 		const bool shaperOutUnsupported = HasNonIdentityShaperOut(lut);
 		if (!typeSupported || shaperOutUnsupported)
@@ -270,7 +276,7 @@ namespace CalibrationLutHost
 
 	bool Adapter::LutReloadDue(const std::string& path, bool enabled, uint64_t nowMs)
 	{
-		if (reload.TakeCalibrationReload() && !path.empty() && enabled)
+		if (!path.empty() && enabled && reload.TakeCalibrationReload())
 		{
 			DebugLog::Log("display calibration LUT: %s: file=%s", ReloadPolicy::CalibrationReloadNotice(), path.c_str());
 			return true;
@@ -297,7 +303,7 @@ namespace CalibrationLutHost
 	void Adapter::ReleaseGpu(pl_gpu gpu)
 	{
 		DropPatchTexture(gpu);
-		stage.Release();   // R1: the VP calibration stage's LUT texture
+		stage.Release(gpu);   // R1: the VP calibration stage's LUT texture
 		slopeFallbackLogged = false;
 		stageFailed = false;
 		stageLogged = false;
@@ -334,17 +340,22 @@ namespace CalibrationLutHost
 		std::vector<uint32_t> pixels;
 		D3D11_TEXTURE2D_DESC desc{};
 		std::string error = "no reader";
-		if (!surface.readR10 || !surface.readR10(backbuffer, pixels, desc, error) || pixels.empty())
+		if (!surface.readR10 || !surface.readR10(backbuffer, pixels, desc, error) ||
+			desc.Width == 0 || desc.Height == 0 ||
+			pixels.size() < static_cast<size_t>(desc.Height) * static_cast<size_t>(desc.Width))
 		{
 			DebugLog::Log("Calibration patterns: readback unavailable (%s)", error.c_str());
 			return;
 		}
 		const DXGI_FORMAT rbFmt = desc.Format != DXGI_FORMAT_UNKNOWN ? desc.Format : surface.format;
-		readbackFormat.store(static_cast<int>(rbFmt), std::memory_order_release);
 		const uint32_t centre = pixels[static_cast<size_t>(desc.Height / 2) * desc.Width + desc.Width / 2];
-		readbackCenter.store(centre, std::memory_order_release);
-		readbackCorner.store(pixels[0], std::memory_order_release);
-		readbackGeneration.store(generation, std::memory_order_release);
+		{
+			std::lock_guard<std::mutex> guard(telemetryMutex);
+			readbackFormat.store(static_cast<int>(rbFmt), std::memory_order_release);
+			readbackCenter.store(centre, std::memory_order_release);
+			readbackCorner.store(pixels[0], std::memory_order_release);
+			readbackGeneration.store(generation, std::memory_order_release);
+		}
 		uint16_t centreRgb[3] = {}, cornerRgb[3] = {};
 		UnpackReadbackPixel(rbFmt, centre, centreRgb);
 		UnpackReadbackPixel(rbFmt, pixels[0], cornerRgb);
@@ -508,14 +519,17 @@ namespace CalibrationLutHost
 					static_cast<int>(surface.format));
 			return result;
 		}
-		surfaceWidth.store(width, std::memory_order_release);
-		surfaceHeight.store(height, std::memory_order_release);
-		if (presentedGeneration.load(std::memory_order_acquire) != request.generation)
 		{
-			presentsOfGeneration.store(0, std::memory_order_release);
-			presentedGeneration.store(request.generation, std::memory_order_release);
+			std::lock_guard<std::mutex> guard(telemetryMutex);
+			surfaceWidth.store(width, std::memory_order_release);
+			surfaceHeight.store(height, std::memory_order_release);
+			if (presentedGeneration.load(std::memory_order_acquire) != request.generation)
+			{
+				presentsOfGeneration.store(0, std::memory_order_release);
+				presentedGeneration.store(request.generation, std::memory_order_release);
+			}
+			presentsOfGeneration.fetch_add(1, std::memory_order_acq_rel);
 		}
-		presentsOfGeneration.fetch_add(1, std::memory_order_acq_rel);
 		result.presented = true;
 		// ADR-0001: a windowed patch shown full field is engaged under "Fallbacks engaged" (LCD/OLED
 		// readings depend on the window size); the renderer releases it when the patterns end.
@@ -577,14 +591,20 @@ namespace CalibrationLutHost
 			strncpy_s(info.reason, sizeof(info.reason), "the VP Renderer is busy; try again", _TRUNCATE);
 			return false;
 		}
-		info.width = surfaceWidth.load(std::memory_order_acquire);
-		info.height = surfaceHeight.load(std::memory_order_acquire);
-		info.presentedGeneration = presentedGeneration.load(std::memory_order_acquire);
-		info.presentsOfGeneration = presentsOfGeneration.load(std::memory_order_acquire);
-		info.readbackGeneration = readbackGeneration.load(std::memory_order_acquire);
-		const uint32_t center = readbackCenter.load(std::memory_order_acquire);
-		const uint32_t corner = readbackCorner.load(std::memory_order_acquire);
-		const DXGI_FORMAT rbFmt = static_cast<DXGI_FORMAT>(readbackFormat.load(std::memory_order_acquire));
+		uint32_t center = 0;
+		uint32_t corner = 0;
+		DXGI_FORMAT rbFmt = DXGI_FORMAT_UNKNOWN;
+		{
+			std::lock_guard<std::mutex> guard(telemetryMutex);
+			info.width = surfaceWidth.load(std::memory_order_acquire);
+			info.height = surfaceHeight.load(std::memory_order_acquire);
+			info.presentedGeneration = presentedGeneration.load(std::memory_order_acquire);
+			info.presentsOfGeneration = presentsOfGeneration.load(std::memory_order_acquire);
+			info.readbackGeneration = readbackGeneration.load(std::memory_order_acquire);
+			center = readbackCenter.load(std::memory_order_acquire);
+			corner = readbackCorner.load(std::memory_order_acquire);
+			rbFmt = static_cast<DXGI_FORMAT>(readbackFormat.load(std::memory_order_acquire));
+		}
 		UnpackReadbackPixel(rbFmt, center, info.readbackCenter);
 		UnpackReadbackPixel(rbFmt, corner, info.readbackCorner);
 		if (info.transfer == Calibration::SignalTransfer::Pq)

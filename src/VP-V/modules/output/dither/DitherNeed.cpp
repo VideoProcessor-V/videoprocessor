@@ -64,13 +64,19 @@ namespace DitherNeed
 							const int mx = (std::min)((std::max)(static_cast<int>(std::floor(cpx / T(motion->fieldPitchX))), 0), motion->fieldW - 1);
 							const int my = (std::min)((std::max)(static_cast<int>(std::floor(cpy / T(motion->fieldPitchY))), 0), motion->fieldH - 1);
 							const size_t mi = static_cast<size_t>(my) * static_cast<size_t>(motion->fieldW) + static_cast<size_t>(mx);
-							if (motion->fieldTrust[mi] > 0.5f)
+							if (std::isfinite(motion->fieldTrust[mi]) && motion->fieldTrust[mi] > 0.5f)
 							{
 								const T vx = T(motion->fieldVx[mi]) * T(motion->motionScale);
 								const T vy = T(motion->fieldVy[mi]) * T(motion->motionScale);
-								prevPxX = cpx - vx;
-								prevPxY = cpy - vy;
-								havePrev = true;
+								const T candPxX = cpx - vx;
+								const T candPxY = cpy - vy;
+								if (std::isfinite(static_cast<double>(vx)) && std::isfinite(static_cast<double>(vy)) &&
+									std::isfinite(static_cast<double>(candPxX)) && std::isfinite(static_cast<double>(candPxY)))
+								{
+									prevPxX = candPxX;
+									prevPxY = candPxY;
+									havePrev = true;
+								}
 							}
 						}
 						if (!havePrev && haveH)
@@ -79,11 +85,20 @@ namespace DitherNeed
 							const T hx = T(hInv[0]) * cpx + T(hInv[1]) * cpy + T(hInv[2]);
 							const T hy = T(hInv[3]) * cpx + T(hInv[4]) * cpy + T(hInv[5]);
 							const T hw = T(hInv[6]) * cpx + T(hInv[7]) * cpy + T(hInv[8]);
-							if (hw > T(1e-6))
+							if (std::isfinite(static_cast<double>(hw)) && hw > T(1e-6))
 							{
-								prevPxX = hx / hw;
-								prevPxY = hy / hw;
-								havePrev = true;
+								const T candPxX = hx / hw;
+								const T candPxY = hy / hw;
+								if (std::isfinite(static_cast<double>(candPxX)) && std::isfinite(static_cast<double>(candPxY)))
+								{
+									prevPxX = candPxX;
+									prevPxY = candPxY;
+									havePrev = true;
+								}
+								else
+								{
+									borderReveal = true;
+								}
 							}
 							else
 							{
@@ -94,7 +109,8 @@ namespace DitherNeed
 						{
 							const T pbx = prevPxX / T(a.grid.B) - T(0.5);
 							const T pby = prevPxY / T(a.grid.B) - T(0.5);
-							if (pbx >= T(0) && pbx <= T(a.grid.gw - 1) && pby >= T(0) && pby <= T(a.grid.gh - 1))
+							if (pbx >= T(-0.5) && pbx <= T(a.grid.gw) - T(0.5) &&
+								pby >= T(-0.5) && pby <= T(a.grid.gh) - T(0.5))
 							{
 								const T fx0 = std::floor(pbx), fy0 = std::floor(pby);
 								const T fx = pbx - fx0, fy = pby - fy0;

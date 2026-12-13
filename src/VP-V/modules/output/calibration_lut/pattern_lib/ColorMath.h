@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace Calibration
 {
@@ -130,6 +131,14 @@ namespace Calibration
 
 	inline Vec3 XyzToLab(const Vec3& xyz, const Vec3& white)
 	{
+		for (int c = 0; c < 3; ++c)
+		{
+			if (!std::isfinite(xyz[c]) || !std::isfinite(white[c]) || !(white[c] > 0.0))
+			{
+				const double nan = std::numeric_limits<double>::quiet_NaN();
+				return { nan, nan, nan };
+			}
+		}
 		const double fx = LabF(xyz[0] / white[0]), fy = LabF(xyz[1] / white[1]), fz = LabF(xyz[2] / white[2]);
 		return { 116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz) };
 	}

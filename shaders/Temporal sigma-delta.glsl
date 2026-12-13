@@ -515,20 +515,33 @@ float resid_bound(float a)
 // indices clamped to the grid. Mirrors DitherNeed::SampleExtra (DitherNeed.h).
 float dn_extra(vec2 posOut)
 {
+    ivec2 sz = textureSize(VPDN, 0);
+    if (sz.x <= 0 || sz.y <= 0 || !(dn_block > 0.0) ||
+        (floatBitsToUint(dn_block) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
     float sx = (posOut.x + 0.5) * dn_scale_x + dn_off_x;
     float sy = (posOut.y + 0.5) * dn_scale_y + dn_off_y;
     float u = sx / dn_block - 0.5;
     float v = sy / dn_block - 0.5;
-    float fx0 = floor(u), fy0 = floor(v);
-    float fx = u - fx0, fy = v - fy0;
-    ivec2 sz = textureSize(VPDN, 0);
+    if ((floatBitsToUint(u) & 0x7f800000u) == 0x7f800000u ||
+        (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
+    float cu = clamp(u, -1.0, float(sz.x)), cv = clamp(v, -1.0, float(sz.y));
+    float fx0 = floor(cu), fy0 = floor(cv);
+    float fx = (u >= -1.0 && u <= float(sz.x)) ? (u - fx0) : 0.0;
+    float fy = (v >= -1.0 && v <= float(sz.y)) ? (v - fy0) : 0.0;
     int x0 = int(fx0), y0 = int(fy0);
     int i0 = min(max(x0, 0), sz.x - 1), i1 = min(max(x0 + 1, 0), sz.x - 1);
     int j0 = min(max(y0, 0), sz.y - 1), j1 = min(max(y0 + 1, 0), sz.y - 1);
     float a = texelFetch(VPDN, ivec2(i0, j0), 0).x, b = texelFetch(VPDN, ivec2(i1, j0), 0).x;
     float c = texelFetch(VPDN, ivec2(i0, j1), 0).x, d = texelFetch(VPDN, ivec2(i1, j1), 0).x;
+    a = (floatBitsToUint(a) & 0x7f800000u) != 0x7f800000u ? a : 0.0;
+    b = (floatBitsToUint(b) & 0x7f800000u) != 0x7f800000u ? b : 0.0;
+    c = (floatBitsToUint(c) & 0x7f800000u) != 0x7f800000u ? c : 0.0;
+    d = (floatBitsToUint(d) & 0x7f800000u) != 0x7f800000u ? d : 0.0;
     float top = a + (b - a) * fx, bot = c + (d - c) * fx;
-    return top + (bot - top) * fy;
+    float res = top + (bot - top) * fy;
+    return (floatBitsToUint(res) & 0x7f800000u) != 0x7f800000u ? res : 0.0;
 }
 
 // Ping-pong (see the carry pass): true = this refresh writes RESID/PREV
@@ -599,6 +612,10 @@ void hook()
     vec3 code_max = vec3(limited ? 255.0 * code_unit - 1.0 : exp2(code_bits) - 1.0);
 
     vec4 src = HOOKED_mul * texelFetch(HOOKED_raw, pos, 0);
+    if (tsd_nonfinite3(src.rgb))
+        src.rgb = vec3(0.0);
+    if (tsd_nonfinite(src.a))
+        src.a = 1.0;
     vec3 x = src.rgb * in_scale;
     // The OUTPUT texture is rgba16f: above mid grey its step is 1/8 of an
     // 8-bit code, and a GPU may round or truncate into it, so an exact code

@@ -351,13 +351,17 @@ namespace Hdr10PlusCurve
 			// s10.2 / Annex A-B and libplacebo st2094_40:
 			//   - D == T: exact transmitted Basis OOTF.
 			//   - D < T: scale down knee by u = D / T, raise knee slope toward 1:1 bounded
-			//     by beta / (beta + 1) so P[1] <= 1, and adapt P[1] via C1 BezierIntercept.
-			//   - D > T: linearly interpolate in remaining headroom w = (S - D) / (S - T)
-			//     from Basis OOTF (w = 1) to linear identity (w = 0 at D == S), adapting
-			//     P[1] via C1 BezierIntercept and P[2..N-1] toward p / N.
+			//     by beta / (beta + 1) so P[1] <= 1, and adapt P[1] via C1 BezierIntercept
+			//     (matching the kx -> 0+ limit continuously when kx == 0).
+			//   - D > T (with kx < 1): linearly interpolate in remaining headroom
+			//     w = (S - D) / (S - T) from Basis OOTF (w = 1) to linear identity (w = 0 at D == S),
+			//     weighting the normalized Bernstein span by physical above-knee ratio
+			//     wSpan = w * T * (1 - kyBasis) / (D * (1 - ky)) and preserving any Basis C1 offset.
 			if (D < T && T > 0.0)
 			{
 				const double u = RampMath::Clamp01(D / T);
+				const double kxBasis = kx;
+				const double kyBasis = ky;
 				kx *= u;
 				ky *= u;
 				const double beta = kx < 1.0 ? (static_cast<double>(degree) * kx / (1.0 - kx)) : static_cast<double>(degree);
@@ -366,23 +370,42 @@ namespace Hdr10PlusCurve
 				for (uint8_t i = 1; i < n; ++i)
 					c.anchors[i] = RampMath::Mix(1.0, c.anchors[i], u);
 				if (n > 0)
-					c.anchors[0] = RampMath::Mix(BezierIntercept(degree, kx, ky), c.anchors[0], u);
+				{
+					if (kx > 0.0)
+					{
+						const double p1BasisC1 = BezierIntercept(degree, kxBasis, kyBasis);
+						const double p1TargetC1 = BezierIntercept(degree, kx, ky);
+						c.anchors[0] = RampMath::Clamp01(p1TargetC1 + u * (c.anchors[0] - p1BasisC1));
+					}
+					else
+					{
+						c.anchors[0] = RampMath::Mix(RampMath::Clamp01((S / D) / static_cast<double>(degree)), c.anchors[0], u);
+					}
+				}
 				EnforceMonotonicAnchors(c.anchors, n);
 			}
-			else if (D > T && S > T)
+			else if (D > T && S > T && kx < 1.0)
 			{
 				const double w = RampMath::Clamp01((S - D) / (S - T));
+				const double kyBasis = ky;
 				const double kyScaled = ky * (T / D);
-				const double beta = kx < 1.0 ? (static_cast<double>(degree) * kx / (1.0 - kx)) : static_cast<double>(degree);
+				const double beta = static_cast<double>(degree) * kx / (1.0 - kx);
 				const double kxy = RampMath::Clamp01((std::min)(kx * (S / D), beta / (beta + 1.0)));
 				ky = RampMath::Mix(kxy, kyScaled, w);
+				const double denom = D * (1.0 - ky);
+				const double wSpan = denom > 0.0
+					? RampMath::Clamp01((w * T * (1.0 - kyBasis)) / denom) : 0.0;
 				for (uint8_t i = 1; i < n; ++i)
 				{
 					const double linAnchor = static_cast<double>(i + 1) / static_cast<double>(degree);
-					c.anchors[i] = RampMath::Mix(linAnchor, c.anchors[i], w);
+					c.anchors[i] = RampMath::Mix(linAnchor, c.anchors[i], wSpan);
 				}
 				if (n > 0)
-					c.anchors[0] = RampMath::Mix(BezierIntercept(degree, kx, ky), c.anchors[0], w);
+				{
+					const double p1BasisC1 = BezierIntercept(degree, kx, kyBasis);
+					const double p1TargetC1 = BezierIntercept(degree, kx, ky);
+					c.anchors[0] = RampMath::Clamp01(p1TargetC1 + wSpan * (c.anchors[0] - p1BasisC1));
+				}
 				EnforceMonotonicAnchors(c.anchors, n);
 			}
 

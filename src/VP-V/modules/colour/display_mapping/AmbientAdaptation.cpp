@@ -14,6 +14,16 @@
 
 namespace AmbientAdapt
 {
+	void Filter::Configure(const Settings& settings)
+	{
+		const Settings defaults{};
+		m_settings = settings;
+		if (!std::isfinite(m_settings.tauUpSeconds) || m_settings.tauUpSeconds <= 0.0)
+			m_settings.tauUpSeconds = defaults.tauUpSeconds;
+		if (!std::isfinite(m_settings.tauDownSeconds) || m_settings.tauDownSeconds <= 0.0)
+			m_settings.tauDownSeconds = defaults.tauDownSeconds;
+	}
+
 	double Filter::Alpha(double dt, double tau)
 	{
 		return OnePole::AlphaFor(dt, tau, OnePole::DtRule::AsGiven);   // core/OnePole.h (ND05); callers clamp dt >= 0
@@ -29,7 +39,8 @@ namespace AmbientAdapt
 		if (m_windowCount < kMedianWindow)
 			++m_windowCount;
 		const double target = std::log2(RobustStats::MedianOf(m_window, m_windowCount) + kLuxOffset);
-		if (!m_haveState)
+		const bool m_haveStatePrior = m_haveState;
+		if (!m_haveStatePrior)
 		{
 			m_state = target;
 			m_haveState = true;
@@ -40,15 +51,15 @@ namespace AmbientAdapt
 			const double tau = target > m_state ? m_settings.tauUpSeconds : m_settings.tauDownSeconds;
 			m_state += (target - m_state) * Alpha(dt, tau);
 		}
-		m_lastUpdate = now;
-		m_lastReading = now;
+		m_lastUpdate = m_haveStatePrior ? (std::max)(m_lastUpdate, now) : now;
+		m_lastReading = m_haveStatePrior ? (std::max)(m_lastReading, now) : now;
 		m_valid = true;
 		m_phase = Phase::Tracking;
 	}
 
 	void Filter::Tick(double now)
 	{
-		if (!m_haveState || !std::isfinite(now))
+		if (!m_haveState || !std::isfinite(now) || now < m_lastUpdate)
 			return;
 		if (now - m_lastReading <= kSensorLossSeconds)
 			return;

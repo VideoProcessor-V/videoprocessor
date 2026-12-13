@@ -7,17 +7,26 @@
 #include <VP-V/core/lib/CaptureDisplayFixes.h>
 #include <DebugLog.h>
 
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 namespace
 {
+	constexpr const char* kDisplayRecoveryKey = "display_recovery.v1";
+
 	bool QueryTargetNativeSize(
 		const DISPLAYCONFIG_PATH_INFO& path, uint32_t& width, uint32_t& height)
 	{
@@ -32,6 +41,479 @@ namespace
 		width = preferred.width;
 		height = preferred.height;
 		return true;
+	}
+
+	bool IsAsciiPath(const std::string& path)
+	{
+		for (char ch : path)
+		{
+			if (static_cast<unsigned char>(ch) >= 0x80u)
+				return false;
+		}
+		return true;
+	}
+
+	std::string TrimStateField(const std::string& value)
+	{
+		size_t first = 0;
+		while (first < value.size() &&
+			std::isspace(static_cast<unsigned char>(value[first])))
+			++first;
+		size_t last = value.size();
+		while (last > first &&
+			std::isspace(static_cast<unsigned char>(value[last - 1])))
+			--last;
+		return value.substr(first, last - first);
+	}
+
+	bool ReadStateEntry(const std::string& line, std::string& key, std::string& value)
+	{
+		const size_t colon = line.find(':');
+		if (colon == std::string::npos)
+			return false;
+		key = TrimStateField(line.substr(0, colon));
+		value = TrimStateField(line.substr(colon + 1));
+		return !key.empty();
+	}
+
+#ifdef _WIN32
+	std::wstring Utf8PathToWide(const std::string& utf8)
+	{
+		if (utf8.empty() || utf8.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+			return std::wstring();
+		UINT codePage = CP_UTF8;
+		DWORD flags = MB_ERR_INVALID_CHARS;
+		int needed = ::MultiByteToWideChar(codePage, flags,
+			utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+		if (needed <= 0)
+		{
+			codePage = CP_ACP;
+			flags = 0;
+			needed = ::MultiByteToWideChar(codePage, flags,
+				utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+		}
+		if (needed <= 0)
+			return std::wstring();
+		std::wstring wide(static_cast<size_t>(needed), L'\0');
+		if (::MultiByteToWideChar(codePage, flags,
+			utf8.data(), static_cast<int>(utf8.size()), &wide[0], needed) != needed)
+			return std::wstring();
+		return wide;
+	}
+
+	bool WideToAsciiIfPure(const std::wstring& wide, std::string& asciiOut)
+	{
+		asciiOut.clear();
+		if (wide.empty())
+			return false;
+		asciiOut.reserve(wide.size());
+		for (wchar_t wc : wide)
+		{
+			if (wc == 0 || static_cast<unsigned int>(wc) >= 0x80u)
+			{
+				asciiOut.clear();
+				return false;
+			}
+			asciiOut.push_back(static_cast<char>(wc));
+		}
+		return true;
+	}
+
+	bool SplitWideParentAndLeaf(
+		const std::wstring& widePath,
+		std::wstring& wideParent,
+		std::wstring& wideLeaf)
+	{
+		wideParent.clear();
+		wideLeaf.clear();
+		const size_t sep = widePath.find_last_of(L"\\/");
+		if (sep == std::wstring::npos || sep + 1 >= widePath.size())
+			return false;
+		wideLeaf = widePath.substr(sep + 1);
+		if (wideLeaf == L"." || wideLeaf == L"..")
+			return false;
+		if (sep == 0)
+			wideParent = widePath.substr(0, 1);
+		else if (sep == 2 && widePath[1] == L':')
+			wideParent = widePath.substr(0, 3);
+		else
+			wideParent = widePath.substr(0, sep);
+		return !wideParent.empty() && !wideLeaf.empty();
+	}
+
+	bool TryShortAsciiDir(const std::wstring& wideDir, std::string& asciiDir)
+	{
+		asciiDir.clear();
+		if (wideDir.empty())
+			return false;
+		const DWORD needed = ::GetShortPathNameW(wideDir.c_str(), nullptr, 0);
+		if (needed == 0)
+			return false;
+		std::vector<wchar_t> buf(static_cast<size_t>(needed) + 1u, L'\0');
+		const DWORD written = ::GetShortPathNameW(wideDir.c_str(), buf.data(), needed);
+		if (written == 0 || written >= needed)
+			return false;
+		const std::wstring shortWide(buf.data(), static_cast<size_t>(written));
+		return WideToAsciiIfPure(shortWide, asciiDir);
+	}
+#endif
+
+	std::string JoinAsciiPath(const std::string& dir, const std::string& leaf)
+	{
+		if (dir.empty())
+			return leaf;
+		const char back = dir.back();
+#ifdef _WIN32
+		const char sep = '\\';
+#else
+		const char sep = '/';
+#endif
+		if (back == '\\' || back == '/')
+			return dir + leaf;
+		return dir + sep + leaf;
+	}
+
+	bool TryMakeInPlaceAsciiPath(const std::string& statePath, std::string& asciiInPlace)
+	{
+		asciiInPlace.clear();
+#ifdef _WIN32
+		const std::wstring widePath = Utf8PathToWide(statePath);
+		std::wstring wideParent;
+		std::wstring wideLeaf;
+		if (!SplitWideParentAndLeaf(widePath, wideParent, wideLeaf))
+			return false;
+		std::string asciiLeaf;
+		if (!WideToAsciiIfPure(wideLeaf, asciiLeaf))
+			return false;
+		std::string asciiParentShort;
+		if (!TryShortAsciiDir(wideParent, asciiParentShort))
+			return false;
+		const std::string candidate = JoinAsciiPath(asciiParentShort, asciiLeaf);
+		if (candidate.size() + 16u >= MAX_PATH)
+			return false;
+		asciiInPlace = candidate;
+		return true;
+#else
+		(void)statePath;
+		return false;
+#endif
+	}
+
+	void OpenUtf8Input(std::ifstream& in, const std::string& path)
+	{
+#if defined(_WIN32) && defined(_MSC_VER)
+		const std::wstring wide = Utf8PathToWide(path);
+		if (!wide.empty())
+			in.open(wide.c_str(), std::ios::in);
+#else
+		in.open(path.c_str(), std::ios::in);
+#endif
+	}
+
+	void OpenUtf8BinaryInput(std::ifstream& in, const std::string& path)
+	{
+#if defined(_WIN32) && defined(_MSC_VER)
+		const std::wstring wide = Utf8PathToWide(path);
+		if (!wide.empty())
+			in.open(wide.c_str(), std::ios::in | std::ios::binary);
+#else
+		in.open(path.c_str(), std::ios::in | std::ios::binary);
+#endif
+	}
+
+	void OpenUtf8OutputTrunc(std::ofstream& out, const std::string& path)
+	{
+#if defined(_WIN32) && defined(_MSC_VER)
+		const std::wstring wide = Utf8PathToWide(path);
+		if (!wide.empty())
+			out.open(wide.c_str(), std::ios::out | std::ios::trunc);
+#else
+		out.open(path.c_str(), std::ios::out | std::ios::trunc);
+#endif
+	}
+
+	void OpenUtf8BinaryOutputTrunc(std::ofstream& out, const std::string& path)
+	{
+#if defined(_WIN32) && defined(_MSC_VER)
+		const std::wstring wide = Utf8PathToWide(path);
+		if (!wide.empty())
+			out.open(wide.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+#else
+		out.open(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+#endif
+	}
+
+	void DeleteUtf8File(const std::string& path)
+	{
+#ifdef _WIN32
+		const std::wstring wide = Utf8PathToWide(path);
+		if (!wide.empty())
+			::DeleteFileW(wide.c_str());
+#else
+		std::remove(path.c_str());
+#endif
+	}
+
+	bool Utf8FileExists(const std::string& path)
+	{
+#ifdef _WIN32
+		const std::wstring wide = Utf8PathToWide(path);
+		if (wide.empty())
+			return false;
+		const DWORD attrs = ::GetFileAttributesW(wide.c_str());
+		return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+		std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+		return in.is_open();
+#endif
+	}
+
+	bool ReplaceUtf8File(const std::string& tmpPath, const std::string& dstPath)
+	{
+#ifdef _WIN32
+		const std::wstring wideTmp = Utf8PathToWide(tmpPath);
+		const std::wstring wideDst = Utf8PathToWide(dstPath);
+		if (wideTmp.empty() || wideDst.empty())
+			return false;
+		if (!::MoveFileExW(wideTmp.c_str(), wideDst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			const DWORD err = ::GetLastError();
+			::DeleteFileW(wideTmp.c_str());
+			::SetLastError(err);
+			return false;
+		}
+		return true;
+#else
+		if (std::rename(tmpPath.c_str(), dstPath.c_str()) != 0)
+		{
+			std::remove(tmpPath.c_str());
+			return false;
+		}
+		return true;
+#endif
+	}
+
+	bool ReadStreamBytes(std::ifstream& in, std::vector<char>& bytes)
+	{
+		bytes.clear();
+		if (!in.is_open())
+			return false;
+		char chunk[4096];
+		while (in.read(chunk, sizeof(chunk)) || in.gcount() > 0)
+		{
+			const std::streamsize got = in.gcount();
+			if (got > 0)
+				bytes.insert(bytes.end(), chunk, chunk + static_cast<size_t>(got));
+			if (in.eof())
+				break;
+			if (in.bad())
+				return false;
+		}
+		return !in.bad();
+	}
+
+	bool ReadBytesUtf8(const std::string& path, std::vector<char>& bytes)
+	{
+		std::ifstream in;
+		OpenUtf8BinaryInput(in, path);
+		return ReadStreamBytes(in, bytes);
+	}
+
+	bool WriteBytesUtf8Atomic(
+		const std::string& statePath,
+		const std::vector<char>& bytes,
+		std::string& error)
+	{
+		const std::string temporaryPath = statePath + ".display.tmp";
+		std::ofstream output;
+		OpenUtf8BinaryOutputTrunc(output, temporaryPath);
+		if (!output.is_open() || !output.good())
+		{
+			error = "cannot open display recovery temporary state '" +
+				temporaryPath + "'";
+			return false;
+		}
+		if (!bytes.empty())
+			output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		output.flush();
+		const bool flushed = output.good();
+		output.close();
+		if (!flushed || !output)
+		{
+			DeleteUtf8File(temporaryPath);
+			error = "cannot write display recovery state '" + temporaryPath + "'";
+			return false;
+		}
+		if (!ReplaceUtf8File(temporaryPath, statePath))
+		{
+#ifdef _WIN32
+			const DWORD code = ::GetLastError();
+			error = "cannot commit display recovery state (Windows error " +
+				std::to_string(code) + ")";
+#else
+			error = "cannot commit display recovery state";
+#endif
+			return false;
+		}
+		return true;
+	}
+
+	void DeleteAsciiFile(const std::string& path)
+	{
+#ifdef _WIN32
+		::DeleteFileA(path.c_str());
+#else
+		std::remove(path.c_str());
+#endif
+	}
+
+	bool AsciiFileExists(const std::string& path)
+	{
+#ifdef _WIN32
+		const DWORD attrs = ::GetFileAttributesA(path.c_str());
+		return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+		std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+		return in.is_open();
+#endif
+	}
+
+	bool ReadAsciiFileBytes(const std::string& path, std::vector<char>& bytes)
+	{
+		std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+		return ReadStreamBytes(in, bytes);
+	}
+
+	bool WriteAsciiFileBytes(const std::string& path, const std::vector<char>& bytes)
+	{
+		std::ofstream out(path.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+		if (!out.is_open() || !out.good())
+			return false;
+		if (!bytes.empty())
+			out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+		out.flush();
+		const bool ok = out.good();
+		out.close();
+		return ok && !out.fail();
+	}
+
+	struct StagingFileGuard
+	{
+		std::string path;
+		~StagingFileGuard()
+		{
+			if (path.empty())
+				return;
+			const std::string tmpPath = path + ".display.tmp";
+			DeleteAsciiFile(path);
+			DeleteAsciiFile(tmpPath);
+		}
+	};
+
+	bool ChooseAsciiStagingPath(const std::string& statePath, std::string& stagePath)
+	{
+		stagePath.clear();
+		static std::atomic<uint64_t> s_stageSeq{ 0 };
+		const uint64_t seq = s_stageSeq.fetch_add(1, std::memory_order_relaxed) + 1u;
+#ifdef _WIN32
+		const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+		const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+		const std::string leaf = "vp-disp-stage-" + std::to_string(pid) + "-" +
+			std::to_string(seq) + ".state";
+
+		std::vector<std::string> candidateDirs;
+#ifdef _WIN32
+		auto addCandidate = [&](const std::string& dir) {
+			if (dir.empty() || !IsAsciiPath(dir))
+				return;
+			for (const std::string& existing : candidateDirs)
+			{
+				if (existing == dir)
+					return;
+			}
+			candidateDirs.push_back(dir);
+		};
+
+		const std::wstring widePath = Utf8PathToWide(statePath);
+		std::wstring wideParent;
+		std::wstring wideLeaf;
+		if (SplitWideParentAndLeaf(widePath, wideParent, wideLeaf))
+		{
+			std::string shortParent;
+			if (TryShortAsciiDir(wideParent, shortParent))
+				addCandidate(shortParent);
+		}
+
+		wchar_t tempBuf[MAX_PATH + 1] = {};
+		const DWORD tempLen = ::GetTempPathW(MAX_PATH + 1, tempBuf);
+		if (tempLen > 0 && tempLen <= MAX_PATH)
+		{
+			const std::wstring wideTemp(tempBuf, static_cast<size_t>(tempLen));
+			std::string shortTemp;
+			if (TryShortAsciiDir(wideTemp, shortTemp) || WideToAsciiIfPure(wideTemp, shortTemp))
+				addCandidate(shortTemp);
+		}
+
+		wchar_t winBuf[MAX_PATH + 1] = {};
+		const UINT winLen = ::GetWindowsDirectoryW(winBuf, MAX_PATH + 1);
+		if (winLen > 0 && winLen <= MAX_PATH)
+		{
+			std::wstring wideWinTemp(winBuf, static_cast<size_t>(winLen));
+			if (!wideWinTemp.empty() && wideWinTemp.back() != L'\\' && wideWinTemp.back() != L'/')
+				wideWinTemp.push_back(L'\\');
+			wideWinTemp += L"Temp";
+			std::string asciiWinTemp;
+			if (TryShortAsciiDir(wideWinTemp, asciiWinTemp) || WideToAsciiIfPure(wideWinTemp, asciiWinTemp))
+				addCandidate(asciiWinTemp);
+		}
+#else
+		(void)statePath;
+		candidateDirs.push_back("/tmp");
+#endif
+
+		for (const std::string& dir : candidateDirs)
+		{
+			const std::string candidate = JoinAsciiPath(dir, leaf);
+			if (!IsAsciiPath(candidate))
+				continue;
+#ifdef _WIN32
+			if (candidate.size() + 16u >= MAX_PATH)
+				continue;
+#endif
+			const std::string probeTmp = candidate + ".display.tmp";
+			std::ofstream probe(probeTmp.c_str(), std::ios::out | std::ios::binary | std::ios::trunc);
+			if (!probe.is_open() || !probe.good())
+				continue;
+			probe.close();
+			DeleteAsciiFile(probeTmp);
+			DeleteAsciiFile(candidate);
+			stagePath = candidate;
+			return true;
+		}
+		return false;
+	}
+
+	bool ReadRecoveryUtf8(const std::string& statePath, std::string& encoded)
+	{
+		encoded.clear();
+		std::ifstream in;
+		OpenUtf8Input(in, statePath);
+		if (!in.is_open())
+			return false;
+		std::string line;
+		while (std::getline(in, line))
+		{
+			std::string key;
+			std::string value;
+			if (ReadStateEntry(line, key, value) && key == kDisplayRecoveryKey && !value.empty())
+			{
+				encoded = value;
+				return true;
+			}
+		}
+		return false;
 	}
 }
 
@@ -187,6 +669,171 @@ namespace Vpv
 			return true;
 		}
 
+		bool HasPendingRecovery(const std::string& statePath)
+		{
+			std::string encoded;
+			return ReadRecoveryUtf8(statePath, encoded);
+		}
+
+		bool RestorePending(
+			const std::string& statePath,
+			const char* reason,
+			bool& restored,
+			std::string& error)
+		{
+			restored = false;
+			error.clear();
+			const char* const safeReason = reason ? reason : "unspecified";
+			if (!HasPendingRecovery(statePath))
+				return true;
+			if (IsAsciiPath(statePath))
+				return DisplayTopologySession::RestorePending(statePath, safeReason, restored, error);
+
+			std::string asciiInPlace;
+			if (TryMakeInPlaceAsciiPath(statePath, asciiInPlace))
+				return DisplayTopologySession::RestorePending(asciiInPlace, safeReason, restored, error);
+
+			std::vector<char> originalBytes;
+			if (!ReadBytesUtf8(statePath, originalBytes))
+			{
+				error = "cannot read display recovery state '" + statePath + "'";
+				return false;
+			}
+
+			std::string stagePath;
+			if (!ChooseAsciiStagingPath(statePath, stagePath))
+			{
+				error = "cannot allocate ASCII staging path for display recovery state";
+				return false;
+			}
+			StagingFileGuard stageGuard{ stagePath };
+			if (!WriteAsciiFileBytes(stagePath, originalBytes))
+			{
+				error = "cannot write display recovery staging state '" + stagePath + "'";
+				return false;
+			}
+
+			const bool ok = DisplayTopologySession::RestorePending(stagePath, safeReason, restored, error);
+			if (ok && restored)
+			{
+				std::vector<char> updatedBytes;
+				if (!ReadAsciiFileBytes(stagePath, updatedBytes))
+				{
+					error = "cannot read updated display recovery staging state";
+					restored = false;
+					return false;
+				}
+				if (!WriteBytesUtf8Atomic(statePath, updatedBytes, error))
+				{
+					restored = false;
+					return false;
+				}
+			}
+			return ok;
+		}
+
+		bool BeginTargetOnly(
+			const std::wstring& friendlyName,
+			const std::string& statePath,
+			std::string& error)
+		{
+			error.clear();
+			if (friendlyName.empty())
+			{
+				error = "target-only display session requires fullscreen_monitor_name";
+				return false;
+			}
+			if (IsAsciiPath(statePath))
+				return DisplayTopologySession::BeginTargetOnly(friendlyName, statePath, error);
+
+			const std::string probeTmpPath = statePath + ".display.tmp";
+			{
+				std::ofstream probe;
+				OpenUtf8BinaryOutputTrunc(probe, probeTmpPath);
+				if (!probe.is_open() || !probe.good())
+				{
+					error = "cannot open display recovery temporary state '" + probeTmpPath + "'";
+					return false;
+				}
+				probe.flush();
+				const bool probeOk = probe.good();
+				probe.close();
+				DeleteUtf8File(probeTmpPath);
+				if (!probeOk)
+				{
+					error = "cannot open display recovery temporary state '" + probeTmpPath + "'";
+					return false;
+				}
+			}
+
+			std::string asciiInPlace;
+			if (TryMakeInPlaceAsciiPath(statePath, asciiInPlace))
+				return DisplayTopologySession::BeginTargetOnly(friendlyName, asciiInPlace, error);
+
+			const bool hadExistingState = Utf8FileExists(statePath);
+			std::vector<char> initialBytes;
+			if (hadExistingState && !ReadBytesUtf8(statePath, initialBytes))
+			{
+				error = "cannot read display recovery state '" + statePath + "'";
+				return false;
+			}
+
+			std::string stagePath;
+			if (!ChooseAsciiStagingPath(statePath, stagePath))
+			{
+				error = "cannot allocate ASCII staging path for display recovery state";
+				return false;
+			}
+			StagingFileGuard stageGuard{ stagePath };
+			if (hadExistingState && !WriteAsciiFileBytes(stagePath, initialBytes))
+			{
+				error = "cannot write display recovery staging state '" + stagePath + "'";
+				return false;
+			}
+
+			const bool ok = DisplayTopologySession::BeginTargetOnly(friendlyName, stagePath, error);
+			const bool stageExists = AsciiFileExists(stagePath);
+			std::vector<char> stagedBytes;
+			const bool stageReadOk = stageExists && ReadAsciiFileBytes(stagePath, stagedBytes);
+			const bool stageChanged = stageReadOk && (!hadExistingState || stagedBytes != initialBytes);
+
+			if (ok || stageChanged)
+			{
+				if (!stageReadOk)
+				{
+					const std::string readErr = "cannot read display recovery staging state";
+					if (ok)
+					{
+						bool rollbackRestored = false;
+						std::string rollbackError;
+						DisplayTopologySession::RestorePending(
+							stagePath, "target-only-state-commit-failure", rollbackRestored, rollbackError);
+						error = rollbackError.empty() ? readErr : (readErr + "; restore: " + rollbackError);
+						return false;
+					}
+					error = error.empty() ? readErr : (error + "; " + readErr);
+					return false;
+				}
+
+				std::string commitError;
+				if (!WriteBytesUtf8Atomic(statePath, stagedBytes, commitError))
+				{
+					if (ok)
+					{
+						bool rollbackRestored = false;
+						std::string rollbackError;
+						DisplayTopologySession::RestorePending(
+							stagePath, "target-only-state-commit-failure", rollbackRestored, rollbackError);
+						error = rollbackError.empty() ? commitError : (commitError + "; restore: " + rollbackError);
+						return false;
+					}
+					error = error.empty() ? commitError : (error + "; " + commitError);
+					return false;
+				}
+			}
+			return ok;
+		}
+
 		bool RecoverDisplayTopologyStartupPolicy(
 			const std::string& statePath,
 			const char* reason,
@@ -202,12 +849,14 @@ namespace Vpv
 			quarantined = false;
 			error.clear();
 			std::string exactError;
-			if (DisplayTopologySession::RestorePending(statePath, reason, restored, exactError))
+			if (Vpv::DisplayTopologyPolicy::RestorePending(statePath, reason, restored, exactError) && restored)
 				return true;
 
 			std::string encoded;
 			if (!readRecovery(encoded))
 			{
+				if (exactError.empty())
+					return true;
 				error = exactError;
 				return false;
 			}
@@ -248,9 +897,9 @@ namespace Vpv
 			restored = fallback != "none";
 			error = exactError;
 			if (!decodeError.empty())
-				error += "; " + decodeError;
+				error = error.empty() ? decodeError : (error + "; " + decodeError);
 			if (!quarantineError.empty())
-				error += "; quarantine: " + quarantineError;
+				error = error.empty() ? ("quarantine: " + quarantineError) : (error + "; quarantine: " + quarantineError);
 			// VPV-FALLBACK display-topology-recovery: pre-renderer startup Win32 DisplayConfig recovery diagnostic
 			DebugLog::Log(
 				"Display topology startup recovery: reason=%s exact=failed fallback=%s "
@@ -267,37 +916,8 @@ namespace Vpv
 			bool& quarantined,
 			std::string& error)
 		{
-			constexpr const char* kRecoveryKey = "display_recovery.v1";
-			auto readEntry = [](const std::string& line, std::string& key, std::string& value) {
-				const size_t colon = line.find(':');
-				if (colon == std::string::npos)
-					return false;
-				auto trim = [](std::string s) {
-					size_t b = 0;
-					while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n'))
-						++b;
-					size_t e = s.size();
-					while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n'))
-						--e;
-					return s.substr(b, e - b);
-				};
-				key = trim(line.substr(0, colon));
-				value = trim(line.substr(colon + 1));
-				return !key.empty();
-			};
 			auto readRecovery = [&](std::string& encoded) {
-				std::ifstream in(statePath);
-				std::string line;
-				while (std::getline(in, line))
-				{
-					std::string k, v;
-					if (readEntry(line, k, v) && k == kRecoveryKey && !v.empty())
-					{
-						encoded = v;
-						return true;
-					}
-				}
-				return false;
+				return ReadRecoveryUtf8(statePath, encoded);
 			};
 			auto tryAllowChanges = [](const std::string& encoded, std::string& decErr, LONG& status) {
 				decErr.clear();
@@ -399,12 +1019,13 @@ namespace Vpv
 				std::vector<std::string> lines;
 				std::string quarantinedValue;
 				{
-					std::ifstream in(statePath);
+					std::ifstream in;
+					OpenUtf8Input(in, statePath);
 					std::string line;
 					while (std::getline(in, line))
 					{
 						std::string k, v;
-						if (readEntry(line, k, v) && k == kRecoveryKey)
+						if (ReadStateEntry(line, k, v) && k == kDisplayRecoveryKey)
 						{
 							quarantinedValue = v;
 							continue;
@@ -418,7 +1039,8 @@ namespace Vpv
 					lines.push_back(qKey + ": " + quarantinedValue);
 				const std::string tmpPath = statePath + ".tmp";
 				{
-					std::ofstream out(tmpPath, std::ios::out | std::ios::trunc);
+					std::ofstream out;
+					OpenUtf8OutputTrunc(out, tmpPath);
 					if (!out)
 					{
 						qErr = "cannot write quarantined state file";
@@ -433,9 +1055,8 @@ namespace Vpv
 						return false;
 					}
 				}
-				if (!MoveFileExA(tmpPath.c_str(), statePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+				if (!ReplaceUtf8File(tmpPath, statePath))
 				{
-					DeleteFileA(tmpPath.c_str());
 					qErr = "cannot replace state file during quarantine";
 					return false;
 				}
@@ -444,7 +1065,7 @@ namespace Vpv
 			return RecoverDisplayTopologyStartupPolicy(
 				statePath,
 				reason,
-				kRecoveryKey,
+				kDisplayRecoveryKey,
 				readRecovery,
 				tryAllowChanges,
 				quarantineRecord,
@@ -483,7 +1104,7 @@ namespace Vpv
 						std::to_string(result) + ")";
 				bool restored = false;
 				std::string restoreError;
-				DisplayTopologySession::RestorePending(
+				Vpv::DisplayTopologyPolicy::RestorePending(
 					statePath, "target-only-inactive-activation-failure", restored, restoreError);
 				if (!restoreError.empty())
 					error += "; restore: " + restoreError;
@@ -495,7 +1116,7 @@ namespace Vpv
 				error = "cannot read the activated target's display path";
 				bool restored = false;
 				std::string restoreError;
-				DisplayTopologySession::RestorePending(
+				Vpv::DisplayTopologyPolicy::RestorePending(
 					statePath, "target-only-inactive-query-failure", restored, restoreError);
 				return false;
 			}
@@ -505,7 +1126,7 @@ namespace Vpv
 				error = maximumModeError;
 				bool restored = false;
 				std::string restoreError;
-				DisplayTopologySession::RestorePending(
+				Vpv::DisplayTopologyPolicy::RestorePending(
 					statePath, "target-only-maximum-mode-failure", restored, restoreError);
 				if (!restoreError.empty())
 					error += "; restore: " + restoreError;

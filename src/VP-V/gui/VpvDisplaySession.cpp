@@ -121,7 +121,7 @@ namespace AppBootstrap
 
 	void RecoverDisplayTopologyAtStartup(const std::string& statePath)
 	{
-		if (!DisplayTopologySession::HasPendingRecovery(statePath))
+		if (!Vpv::DisplayTopologyPolicy::HasPendingRecovery(statePath))
 			return;
 		// audit 2026-10-16: an unrestorable saved topology (e.g. a display is
 		// gone) used to exit silently on every start. Fall back, quarantine
@@ -151,7 +151,7 @@ namespace VpvGui
 			!AppBootstrap::LoadTargetOnlyDisplaySessionMode())
 			return false;
 		std::string error;
-		if (DisplayTopologySession::BeginTargetOnly(
+		if (Vpv::DisplayTopologyPolicy::BeginTargetOnly(
 			static_cast<LPCTSTR>(target), s.displayRecoveryStatePath, error))
 		{
 			s.targetOnlyDisplaySessionActive = true;
@@ -192,11 +192,11 @@ namespace VpvGui
 		const char* reason)
 	{
 		if (!s.targetOnlyDisplaySessionActive &&
-			!DisplayTopologySession::HasPendingRecovery(s.displayRecoveryStatePath))
+			!Vpv::DisplayTopologyPolicy::HasPendingRecovery(s.displayRecoveryStatePath))
 			return true;
 		bool restored = false;
 		std::string error;
-		const bool success = DisplayTopologySession::RestorePending(
+		const bool success = Vpv::DisplayTopologyPolicy::RestorePending(
 			s.displayRecoveryStatePath, reason, restored, error);
 		if (success)
 			s.targetOnlyDisplaySessionActive = false;

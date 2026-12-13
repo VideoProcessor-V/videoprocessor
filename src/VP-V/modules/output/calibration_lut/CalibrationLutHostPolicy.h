@@ -27,6 +27,7 @@ namespace CalibrationLutHost
 		bool originalPathway = false;      // pipeline_original_pathway on: always libplacebo's target LUT
 		bool slotRuns = false;             // pipelineSlots.Runs(OutputCalibrationLut)
 		bool normalizedLutDomain = true;   // false when LUT is PL_LUT_LINEAR / PL_LUT_CONVERSION or uses non-identity shaper_out
+		bool configuredAuto = true;        // false when calibration_lut_stage is explicitly configured
 	};
 
 	// The VP stage takes the LUT when it is wanted, normalized-domain compatible, the Original pathway is off,
@@ -46,6 +47,7 @@ namespace CalibrationLutHost
 		facts.vpStageWanted = resolvedStage == "vp" || configuredStage == "auto";
 		facts.originalPathway = originalPathway;
 		facts.slotRuns = slotRuns;
+		facts.configuredAuto = configuredStage == "auto";
 		return facts;
 	}
 
@@ -131,6 +133,26 @@ namespace CalibrationLutHost
 	{
 		const std::string::size_type separator = path.find_last_of("\\/");
 		return separator == std::string::npos ? path : path.substr(separator + 1);
+	}
+
+	// Single-pass wire unescape (\\ -> \, \n -> newline) for calibration RPC status and error lines.
+	inline std::string UnescapeWireText(const std::string& text)
+	{
+		std::string out;
+		out.reserve(text.size());
+		for (size_t i = 0; i < text.size(); ++i)
+		{
+			if (text[i] == '\\' && i + 1 < text.size())
+			{
+				++i;
+				out.push_back(text[i] == 'n' ? '\n' : text[i]);
+			}
+			else
+			{
+				out.push_back(text[i]);
+			}
+		}
+		return out;
 	}
 
 	// ---- LUT file reload: VP's automatic reload vs Bill's explicit Apply (either/or) -------------

@@ -8,7 +8,11 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstdlib>
+#include <locale>
+#include <sstream>
+#if defined(_HAS_CXX17) && _HAS_CXX17
+#include <charconv>
+#endif
 
 namespace Ambient
 {
@@ -34,6 +38,70 @@ namespace Ambient
 			}
 			return true;
 		}
+
+		bool IsAsciiDigit(char c)
+		{
+			return c >= '0' && c <= '9';
+		}
+
+		// Locale-independent, decimal-only unsigned floating-point prefix parser (rejects "0x...", "NaN", "Inf", signs, and comma decimals).
+		bool ParseDecimalLuxPrefix(const std::string& line, double& valueOut, size_t& consumedOut)
+		{
+			size_t pos = 0;
+			const size_t n = line.size();
+			size_t digits = 0;
+			while (pos < n && IsAsciiDigit(line[pos]))
+			{
+				++pos;
+				++digits;
+			}
+			if (pos < n && line[pos] == '.')
+			{
+				++pos;
+				while (pos < n && IsAsciiDigit(line[pos]))
+				{
+					++pos;
+					++digits;
+				}
+			}
+			if (digits == 0)
+				return false;
+			if (pos < n && (line[pos] == 'e' || line[pos] == 'E'))
+			{
+				size_t expPos = pos + 1;
+				if (expPos < n && (line[expPos] == '+' || line[expPos] == '-'))
+					++expPos;
+				size_t expDigits = 0;
+				while (expPos < n && IsAsciiDigit(line[expPos]))
+				{
+					++expPos;
+					++expDigits;
+				}
+				if (expDigits == 0)
+					return false;
+				pos = expPos;
+			}
+			if (pos < n && (line[pos] == 'x' || line[pos] == 'X' || line[pos] == '.' || line[pos] == ','))
+				return false;
+			double value = 0.0;
+#if defined(_HAS_CXX17) && _HAS_CXX17
+			const char* const first = line.data();
+			const char* const last = first + pos;
+			const auto res = std::from_chars(first, last, value, std::chars_format::general);
+			if (res.ec != std::errc{} || res.ptr != last)
+				return false;
+#else
+			std::istringstream iss(line.substr(0, pos));
+			iss.imbue(std::locale::classic());
+			if (!(iss >> value) || !iss.eof())
+				return false;
+#endif
+			if (!std::isfinite(value) || value < 0.0)
+				return false;
+			valueOut = value;
+			consumedOut = pos;
+			return true;
+		}
 	}
 
 	bool ParseLuxLine(const std::string& raw, double& lux)
@@ -47,13 +115,13 @@ namespace Ambient
 				return false;
 			line = Trim(line.substr(1));
 		}
-		if (line.empty() || !(std::isdigit(static_cast<unsigned char>(line[0])) || line[0] == '.'))
+		if (line.empty() || !(IsAsciiDigit(line[0]) || line[0] == '.'))
 			return false;
-		char* end = nullptr;
-		const double value = std::strtod(line.c_str(), &end);
-		if (end == line.c_str() || !std::isfinite(value) || value < 0.0)
+		double value = 0.0;
+		size_t consumed = 0;
+		if (!ParseDecimalLuxPrefix(line, value, consumed))
 			return false;
-		std::string rest = Trim(std::string(end));
+		std::string rest = Trim(line.substr(consumed));
 		if (!rest.empty())
 		{
 			std::string lower;

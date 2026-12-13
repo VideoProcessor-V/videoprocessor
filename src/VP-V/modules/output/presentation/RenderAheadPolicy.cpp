@@ -499,10 +499,30 @@ namespace RenderAhead
 		// fewer extras (none at hold), so their windows empty: the last p95 measured
 		// stands for them (KnownCost, 30 s), and with none known the ladder probes one
 		// step up with the extra's cost unknown.
-		const double saving = frame.ditherMsOwn > 0.0 && frame.ditherMsExternal > 0.0 ?
-			frame.ditherMsOwn - frame.ditherMsExternal : 0.0;
-		const GateCosts extra = ExtraCosts(extraCostOwn.Current(), extraCostExternal.Current(), saving,
-			g.l1Available);
+		const double ownCurrent = extraCostOwn.Current();
+		const double extCurrent = extraCostExternal.Current();
+		if (ownCurrent > 0.0 && extCurrent > 0.0 &&
+			(extraCostOwn.Measured() || !(latchedOwnSavingBaselineNewFrameMs > 0.0)))
+		{
+			latchedOwnSavingMs = (std::max)(0.0, ownCurrent - extCurrent);
+			if (g.costs.newFrameMs > 0.0)
+				latchedOwnSavingBaselineNewFrameMs = g.costs.newFrameMs;
+		}
+		else if (!extraCostOwn.Known() && latchedOwnSavingMs > 0.0)
+		{
+			const double requiredDropMs = Gate::kUpMargin * 1000.0 * frame.sourcePeriod;
+			if (requiredDropMs > 0.0 && latchedOwnSavingBaselineNewFrameMs > 0.0 &&
+				g.costs.newFrameMs > 0.0 &&
+				g.costs.newFrameMs <= latchedOwnSavingBaselineNewFrameMs - requiredDropMs)
+			{
+				latchedOwnSavingMs = 0.0;
+				latchedOwnSavingBaselineNewFrameMs = 0.0;
+			}
+		}
+		const double ditherSaving = frame.ditherMsOwn > 0.0 && frame.ditherMsExternal > 0.0 ?
+			(std::max)(0.0, frame.ditherMsOwn - frame.ditherMsExternal) : 0.0;
+		const double saving = (std::max)(ditherSaving, latchedOwnSavingMs);
+		const GateCosts extra = ExtraCosts(ownCurrent, extCurrent, saving, g.l1Available);
 		g.costs.extraMs = extra.extraMs;
 		g.costs.extraCheaperMs = extra.extraCheaperMs;
 		if (overloadArbiterConnected)
@@ -517,9 +537,29 @@ namespace RenderAhead
 		}
 		else
 		{
+			const int holdLvl = HoldLevel(frame.maxExtras);
 			const bool degraded = gate.Level() > 0;
 			const bool extraMeasured = extraCostOwn.Measured() || extraCostExternal.Measured();
-			const bool extraKnown = extraCostOwn.Known() || extraCostExternal.Known();
+			bool extraKnown = extraCostOwn.Known() || extraCostExternal.Known();
+			if (!extraKnown && frame.maxExtras > 0 && gate.Level() >= holdLvl && failedProbeExtraMs > 0.0)
+			{
+				const double requiredDropMs = Gate::kUpMargin * 1000.0 * frame.sourcePeriod;
+				if (!(requiredDropMs > 0.0) || g.costs.newFrameMs > holdBaselineNewFrameMs - requiredDropMs)
+				{
+					g.costs.extraMs = failedProbeExtraMs;
+					g.costs.extraCheaperMs = g.l1Available ? failedProbeExtraCheaperMs : 0.0;
+					if (!(g.costs.estimateMs > 0.0))
+						g.costs.estimateMs = failedProbeEstimateMs;
+					extraKnown = true;
+				}
+				else
+				{
+					failedProbeExtraMs = 0.0;
+					failedProbeExtraCheaperMs = 0.0;
+					failedProbeEstimateMs = 0.0;
+					holdBaselineNewFrameMs = 0.0;
+				}
+			}
 			result.probing = degraded && !extraKnown;
 			const bool measured = newFrameCost.Count() >= 10 &&
 				(frame.maxExtras == 0 || extraMeasured || degraded);
@@ -529,6 +569,31 @@ namespace RenderAhead
 					g.costs = GateCosts();
 				result.change = gate.Update(now, g, frame.late);
 				result.evaluated = true;
+				if (result.change.changed && result.change.to > result.change.from &&
+					frame.maxExtras > 0 && result.change.to >= holdLvl &&
+					(extra.extraMs > 0.0 || extra.extraCheaperMs > 0.0 || failedProbeExtraMs > 0.0))
+				{
+					if (extra.extraMs > 0.0)
+						failedProbeExtraMs = extra.extraMs;
+					if (extra.extraCheaperMs > 0.0)
+						failedProbeExtraCheaperMs = extra.extraCheaperMs;
+					if (g.costs.estimateMs > 0.0)
+						failedProbeEstimateMs = g.costs.estimateMs;
+					if (g.costs.newFrameMs > 0.0)
+						holdBaselineNewFrameMs = g.costs.newFrameMs;
+				}
+			}
+			if (gate.Level() == 0 && extraMeasured)
+			{
+				failedProbeExtraMs = 0.0;
+				failedProbeExtraCheaperMs = 0.0;
+				failedProbeEstimateMs = 0.0;
+				holdBaselineNewFrameMs = 0.0;
+				if (extraCostOwn.Measured() && !(ownCurrent > 0.0 && extCurrent > 0.0))
+				{
+					latchedOwnSavingMs = 0.0;
+					latchedOwnSavingBaselineNewFrameMs = 0.0;
+				}
 			}
 		}
 		result.level = gate.Level();
@@ -776,6 +841,8 @@ namespace RenderAhead
 		{
 			extraIds.clear();
 			mainRefresh.clear();
+			presentIntervals.clear();
+			expectedPresent = 0;
 			idsSwapchain = swapchain;
 		}
 	}
@@ -784,6 +851,8 @@ namespace RenderAhead
 	{
 		extraIds.clear();
 		mainRefresh.clear();
+		presentIntervals.clear();
+		expectedPresent = 0;
 		idsSwapchain = nullptr;
 	}
 

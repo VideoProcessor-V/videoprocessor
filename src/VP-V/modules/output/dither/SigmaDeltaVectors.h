@@ -73,13 +73,17 @@ namespace
 		// does not take the texture goes back to vector_source 0. True when any hook took them.
 		bool Apply(const pl_hook* const* hooks, int count, pl_tex vectors)
 		{
+			UnbindApplied();
 			// R1-W1-RES (doc 72 item 2): the sigma-delta's read path of the temporal-detail engine's products (td.maps stability,
 			// refined_field). Reset 1: not requested, nothing used, the vectors below are exactly today's; a requested engine with a
 			// product absent leaves the sigma-delta on its own vector search / these vectors, said by TemporalDetailRead().
 			td = TdProducts::ReadToday(TdProducts::Consumer::SigmaDelta);
+			if (!Supported() || !vectors || !hooks || count <= 0)
+				return false;
 			for (int i = 0; i < count; ++i)
 			{
 				const pl_hook* hook = hooks[i];
+				if (!hook) continue;
 				if (CustomHookChain::SetHookParameter(hook, "vector_source", 1.0))
 				{
 					if (Set(hook, vectors))
@@ -99,17 +103,22 @@ namespace
 
 		void Release()
 		{
-			for (const pl_hook* hook : applied) {
-				CustomHookChain::SetHookParameter(hook, "vector_source", 0.0);
-				Set(hook, nullptr);
-			}
-			applied.clear();
+			UnbindApplied();
 			std::vector<std::function<void()>> fns;
 			fns.swap(extraReleases);
 			for (auto& fn : fns) if (fn) fn();
 		}
 
 	private:
+		void UnbindApplied()
+		{
+			for (const pl_hook* hook : applied) {
+				CustomHookChain::SetHookParameter(hook, "vector_source", 0.0);
+				Set(hook, nullptr);
+			}
+			applied.clear();
+		}
+
 		std::vector<const pl_hook*> applied;
 		std::vector<std::function<void()>> extraReleases;
 		TdProducts::ReadResult td;

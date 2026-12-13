@@ -98,6 +98,7 @@ namespace Calibration
 	{
 		PixelRect r;
 		if (width <= 0 || height <= 0) return r;
+		if (!std::isfinite(areaPercent)) areaPercent = 100.0;
 		const double area = (std::min)((std::max)(areaPercent, 0.01), 100.0) / 100.0;
 		if (area >= 0.9999)
 		{

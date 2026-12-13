@@ -357,12 +357,12 @@ namespace ExtendedRange
 		static pl_hook_res RunCarry(void* priv, const pl_hook_params* params);
 		static bool EnsureFloat(pl_gpu gpu, pl_gpu& owner, pl_tex& tex, int w, int h, bool storable = false);
 		bool RunCarryOnePass(const pl_hook_params* params, const float& convertGamma, const float& convertPrimaries,
-			const float& sourceKind, const float& outputKind, const float& linearRemainder);
+			const float& sourceKind, const float& outputKind, const float& linearRemainder, const float& premul);
 		static pl_hook_res RunRestore(void* priv, const pl_hook_params* params);
 		static pl_hook_res RunRestoreTexture(void* priv, const pl_hook_params* params);
-		bool AppendRestore(pl_shader sh, pl_color_space& color, const pl_rect2df& rect) const;
+		bool AppendRestore(pl_shader sh, pl_color_space& color, const pl_rect2df& rect, bool premul) const;
 		static pl_hook_res RunLate(void* priv, const pl_hook_params* params);
-		bool AppendLate(pl_shader sh, const pl_rect2df& rect) const;
+		bool AppendLate(pl_shader sh, const pl_rect2df& rect, bool outputPremul) const;
 		int LateReady(pl_gpu gpu);
 		bool EnsureLut(pl_gpu gpu);
 
@@ -385,6 +385,7 @@ namespace ExtendedRange
 		// Audit 2026-10-16.
 		pl_rect2df scaledRect{};      // restoreTex's picture rectangle (SCALED)
 		bool scaledValid = false;     // restoreTex holds this frame's SCALED picture
+		bool scaledPremultiplied = false; // restoreTex stores premultiplied RGBA from SCALED
 		pl_tex lateTex = nullptr;     // the late restore's output
 		pl_tex lutTex = nullptr;      // the target LUT as an rgba32f 3D texture
 		uint64_t lutSignature = 0;

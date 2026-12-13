@@ -244,8 +244,13 @@ namespace ExtendedRangeStage
 	void Stage::Release()
 	{
 		hooks.Release();
+		decision = ExtendedRange::Decision{};
 		hookFailed = false;   // SCO-C-5: a rebuilt hook set starts clean (the next Prepare re-decides)
 		mixLogged = false;
+		mixClipsBtb = false;
+		slotRuns = true;
+		scannedLut = nullptr;
+		scannedLutSignature = 0;
 		hasDescribedDecision = false;
 		lastDescribeDecision = ExtendedRange::Decision{};
 		cachedDescription.clear();
@@ -264,12 +269,14 @@ namespace ExtendedRangeStage
 
 	void Stage::NoteDisabledHooks(const uint64_t* disabled, int count)
 	{
-		for (int i = 0; !hookFailed && i < count; ++i)
+		for (int i = 0; !hookFailed && disabled && i < count; ++i)
 			if (hooks.Owns(disabled[i]))
 			{
 				hookFailed = true;
+				decision = ExtendedRange::Decision{ ExtendedRange::Reason::HookFailed };
 				// VPV-FALLBACK colour.btb_wtw_clipped (published via Stage::Fallback -> FallbackCatalog::BtbWtw HookFailed)
 				DebugLog::Log("Extended range (BTB/WTW): WARNING libplacebo disabled its hook; off until the hooks are rebuilt (today's path)");
+				PublishStatus(publishedPreserve);
 			}
 	}
 

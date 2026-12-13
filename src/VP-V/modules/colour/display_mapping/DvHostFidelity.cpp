@@ -99,15 +99,16 @@ namespace DvHostFidelity
 		// T1.1 (dv_l1_authority) + T1.4 (dv_l3_scene_min): L1_eff = clamp(L1 [+ L3], 0, 4095); scene_avg + scene_max[0..2]
 		// follow it so live peak detection cannot overwrite L1 avg or ratchet tone.input_max above L1 max.
 		const DvFidelity::EffectiveL1 eff = DvFidelity::ComputeEffectiveL1(*dm, sw.l3SceneMin ? ext : nullptr);
-		if (sw.l1Authority && eff.valid)
+		const float blackAvgPq = static_cast<float>(DvMath::PqFromNits(PL_COLOR_HDR_BLACK));
+		if (sw.l1Authority && eff.valid && eff.maxPq > 0)
 		{
 			st.authoritativeDvL1 = true;
 			renderImage.color.hdr.max_pq_y = static_cast<float>(eff.maxPq) / 4095.0f;
-			renderImage.color.hdr.avg_pq_y = static_cast<float>(eff.avgPq) / 4095.0f;
+			renderImage.color.hdr.avg_pq_y = eff.avgPq > 0
+				? static_cast<float>(eff.avgPq) / 4095.0f : blackAvgPq;
 			renderImage.color.hdr.scene_avg = eff.avgPq > 0
-				? pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.avg_pq_y) : 0.0f;
-			const float maxNits = eff.maxPq > 0
-				? pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.max_pq_y) : 0.0f;
+				? pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.avg_pq_y) : PL_COLOR_HDR_BLACK;
+			const float maxNits = pl_hdr_rescale(PL_HDR_PQ, PL_HDR_NITS, renderImage.color.hdr.max_pq_y);
 			renderImage.color.hdr.scene_max[0] = maxNits;
 			renderImage.color.hdr.scene_max[1] = maxNits;
 			renderImage.color.hdr.scene_max[2] = maxNits;
@@ -117,10 +118,11 @@ namespace DvHostFidelity
 			// HIGH-2: when dv_l3_scene_min is ON alone (dv_l1_authority off), still write L3 max/avg offsets
 			// into hdr.max_pq_y / avg_pq_y without setting authoritativeDvL1 or suppressing peak_detect,
 			// matching DvDolbyStyle::ForDm and the documented switch behaviour.
-			if (!sw.l1Authority && ext && ext->hasL3)
+			if (!sw.l1Authority && ext && ext->hasL3 && eff.maxPq > 0)
 			{
 				renderImage.color.hdr.max_pq_y = static_cast<float>(eff.maxPq) / 4095.0f;
-				renderImage.color.hdr.avg_pq_y = static_cast<float>(eff.avgPq) / 4095.0f;
+				renderImage.color.hdr.avg_pq_y = eff.avgPq > 0
+					? static_cast<float>(eff.avgPq) / 4095.0f : blackAvgPq;
 			}
 			// T1.4: bounded per-scene min_pq into min_luma (capped at the ITU-R BT.2035 0.05-nit floor).
 			const double boundedMinPq = DvFidelity::ComputeBoundedSceneMinPq(*dm, ext);
@@ -291,13 +293,17 @@ namespace DvHostFidelity
 		DvTrimSelection::AppendShaderParameters(*in.extParams, out);
 		const auto& ictcp = in.primaries->ictcpParams;
 		out.insert(out.end(), ictcp.begin(), ictcp.end());
+		const double safeGamma = (std::isfinite(in.outputGamma) && in.outputGamma > 0.0) ? in.outputGamma : 2.4;
+		const int safeKind = (in.trcKind >= 0 && in.trcKind <= 2) ? in.trcKind : 0;
+		const double safeParam = (std::isfinite(in.trcParam) && in.trcParam >= 0.0) ? in.trcParam : 0.0;
+		const double safePeak = (std::isfinite(in.peakNits) && in.peakNits > 0.0) ? (std::max)(1.0, (std::min)(10000.0, in.peakNits)) : 100.0;
 		out.push_back({ "dv_signal_pq", in.pq ? 1.0 : 0.0 });
-		out.push_back({ "dv_gamma", in.outputGamma });
-		out.push_back({ "dv_trc_kind", static_cast<double>(in.trcKind) });   // GEM-008: 0 power, 1 BT.1886, 2 sRGB
-		out.push_back({ "dv_trc_param", in.trcParam });                      // GEM-008: BT.1886 black offset b
-		out.push_back({ "dv_peak_nits", in.peakNits });
+		out.push_back({ "dv_gamma", safeGamma });
+		out.push_back({ "dv_trc_kind", static_cast<double>(safeKind) });    // GEM-008: 0 power, 1 BT.1886, 2 sRGB
+		out.push_back({ "dv_trc_param", safeParam });                       // GEM-008: BT.1886 black offset b
+		out.push_back({ "dv_peak_nits", safePeak });
 		// GEM-012 (AMEND): per-pixel constants once per frame on the CPU, from the CPU reference's own maths.
-		out.push_back({ "dv_peak_pq", DvMath::PqFromNits(in.peakNits) });
+		out.push_back({ "dv_peak_pq", DvMath::PqFromNits(safePeak) });
 		out.push_back({ "dv_near_black_nits", DvMath::NitsFromPq(DolbyVisionTrims::kNearBlackPq) });
 		out.push_back({ "dv_kr", in.primaries->kr });
 		out.push_back({ "dv_kb", in.primaries->kb });

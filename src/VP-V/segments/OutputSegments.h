@@ -1,6 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include <VP-V/core/LumaWeights.h>
 
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/core/PipelineSlots.h>
@@ -57,6 +58,7 @@ namespace OutputSegments
 	{
 		double headroom = 0, kneeStart = 0, strength = 0, eotf = 2.2, recovery = 0, grainGate = 1.0, p10gScale = 1.0;
 		double p10gScaleX = 0.0, p10gScaleY = 0.0, p10gOffX = 0.0, p10gOffY = 0.0;
+		double lumaKr = LumaCoeff::kBt709Kr, lumaKb = LumaCoeff::kBt709Kb;
 		pl_tex p10gTex = nullptr;
 		std::shared_ptr<void> p10gKeepAlive;
 		std::string grainGateFallback;

@@ -161,6 +161,25 @@ namespace Calibration
 		return out + "\"";
 	}
 
+	std::string HtmlText(const std::string& text)
+	{
+		std::string out;
+		out.reserve(text.size());
+		for (const char c : text)
+		{
+			switch (c)
+			{
+			case '&': out += "&amp;"; break;
+			case '<': out += "&lt;"; break;
+			case '>': out += "&gt;"; break;
+			case '"': out += "&quot;"; break;
+			case '\'': out += "&#39;"; break;
+			default: out.push_back(c); break;
+			}
+		}
+		return out;
+	}
+
 	RunFolder BuildPhase2RunFolder(const std::string& vpRoot, const std::string& displayName, const RunTimestamp& stamp,
 		const std::string& suffix)
 	{
@@ -221,6 +240,12 @@ namespace Calibration
 		const RunFolder& folder, const RunTimestamp& stamp, const CandidateValidator& validate)
 	{
 		ApplyOutcome o;
+		if (edits.empty())
+		{
+			o.ok = false;
+			o.error = "nothing to apply";
+			return o;
+		}
 		ConfigEditorCore::ConfigDocument document;
 		std::string targetPath;
 		bool isVpv = false;

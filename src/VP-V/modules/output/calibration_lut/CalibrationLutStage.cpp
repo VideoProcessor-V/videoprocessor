@@ -25,7 +25,7 @@ namespace CalibrationLutStage
 
 	Hook::~Hook()
 	{
-		Release();
+		Release(nullptr);
 	}
 
 	void Hook::SetLut(const pl_custom_lut* value)
@@ -70,10 +70,23 @@ namespace CalibrationLutStage
 
 	void Hook::Release()
 	{
+		Release(gpu);
+	}
+
+	void Hook::Release(pl_gpu liveGpu)
+	{
 		failures = 0;
-		pl_shader_obj_destroy(&state);
-		if (gpu && slopeTex)
-			pl_tex_destroy(gpu, &slopeTex);
+		if (liveGpu && liveGpu == gpu)
+		{
+			pl_shader_obj_destroy(&state);
+			if (slopeTex)
+				pl_tex_destroy(liveGpu, &slopeTex);
+		}
+		else
+		{
+			state = nullptr;
+			slopeTex = nullptr;
+		}
 		slopeTex = nullptr;
 		slopeLut = nullptr;
 		slopeData = nullptr;
@@ -120,6 +133,7 @@ namespace CalibrationLutStage
 
 	pl_hook_res Hook::Run(void* priv, const pl_hook_params* params)
 	{
+		if (!priv) { pl_hook_res none{}; none.output = PL_HOOK_SIG_NONE; return none; }
 		return static_cast<Hook*>(priv)->Apply(params);
 	}
 
@@ -128,7 +142,7 @@ namespace CalibrationLutStage
 		const GpuAttribution::OwnerScope ownerScope("calibration_lut");
 		pl_hook_res none{};
 		none.output = PL_HOOK_SIG_NONE;
-		if (!params->tex || !lut)
+		if (!params || !params->tex || !lut)
 			return none;
 		auto failed = [this]()
 		{
@@ -137,8 +151,12 @@ namespace CalibrationLutStage
 			res.failed = true;
 			return res;
 		};
+		if (!params->dispatch || !params->get_tex)
+			return failed();
 
 		pl_shader sh = pl_dispatch_begin(params->dispatch);
+		if (!sh)
+			return failed();
 		pl_sample_src src{};
 		src.tex = params->tex;
 		src.components = params->components;
@@ -157,8 +175,13 @@ namespace CalibrationLutStage
 		const bool slope = EnsureSlopeTexture(params->gpu);
 		pl_custom_shader keep{};
 		keep.prelude = "vec3 vp_calibration_excess;\nvec3 vp_calibration_clamped;";
-		keep.body = "vp_calibration_clamped = clamp(color.rgb, 0.0, 1.0);\n"
-			"vp_calibration_excess = color.rgb - vp_calibration_clamped;\n"
+		keep.body =
+			"vec3 vp_cal_in = vec3(\n"
+			"    (floatBitsToUint(color.r) & 0x7f800000u) != 0x7f800000u ? color.r : 0.0,\n"
+			"    (floatBitsToUint(color.g) & 0x7f800000u) != 0x7f800000u ? color.g : 0.0,\n"
+			"    (floatBitsToUint(color.b) & 0x7f800000u) != 0x7f800000u ? color.b : 0.0);\n"
+			"vp_calibration_clamped = clamp(vp_cal_in, 0.0, 1.0);\n"
+			"vp_calibration_excess = vp_cal_in - vp_calibration_clamped;\n"
 			"color.rgb = vp_calibration_clamped;";
 		keep.description = "VideoProcessor calibration LUT: keep the out-of-range part";
 		keep.input = PL_SHADER_SIG_COLOR;

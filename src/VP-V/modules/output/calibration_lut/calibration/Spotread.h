@@ -108,6 +108,7 @@ namespace Calibration
 		std::vector<SpotreadEvent> Feed(const std::string& chunk);
 		// Everything seen (plain text), bounded, for error reports and the log.
 		const std::string& Transcript() const { return transcript; }
+		void OnInputSent();
 		void Reset();
 
 	private:

@@ -147,7 +147,7 @@ namespace DvTrimSelection
 	bool HueOf(const double C[3], double& x, double& y, double& degrees);
 	double HueInterp(const double v[kHues], double degrees);
 	// One pixel of the output signal (r, g, b in place).
-	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s);
+	void ApplyPixel(double rgb[3], const ExtParams& p, const Signal& s, bool wtwExcessGamutCap = true);
 
 	// ------------------------------------------------------------------ status and shader
 

@@ -26,6 +26,7 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -60,16 +61,16 @@ namespace VpRepeatReuse
 			info.id = h;
 			info.beforeOutput = (static_cast<unsigned>(h->stages) & ~static_cast<unsigned>(PL_HOOK_OUTPUT)) != 0;
 			const auto k = std::find_if(known.begin(), known.end(), [h](const KnownHook& x) { return x.hook == h; });
-			if (k != known.end())
+			if (MultiStageWithOutput(h) && (k == known.end() || k->kind != HookKind::PictureNeutral))
+			{
+				info.kind = HookKind::Opaque;
+				info.name = "a shader with an OUTPUT pass and an earlier stage";
+			}
+			else if (k != known.end())
 			{
 				info.kind = k->kind;
 				info.value = k->generation;
 				info.name = k->name;
-			}
-			else if (MultiStageWithOutput(h))
-			{
-				info.kind = HookKind::Opaque;
-				info.name = "a shader with an OUTPUT pass and an earlier stage";
 			}
 			else if (mpvHookFn && reinterpret_cast<const void*>(h->hook) == mpvHookFn)
 			{
@@ -82,9 +83,12 @@ namespace VpRepeatReuse
 				{
 					info.kind = HookKind::Parameters;
 					Signature s;
-					for (int i = 0; i < h->num_parameters; ++i)
-						if (h->parameters[i].data)
-							s.Add(i).Add(h->parameters[i].type).Bytes(h->parameters[i].data, sizeof(pl_var_data));
+					if (h->parameters)
+					{
+						for (int i = 0; i < h->num_parameters; ++i)
+							if (h->parameters[i].data)
+								s.Add(i).Add(h->parameters[i].type).Bytes(h->parameters[i].data, sizeof(pl_var_data));
+					}
 					info.value = s.Value();
 				}
 			}
@@ -143,7 +147,10 @@ namespace VpRepeatReuse
 			const std::vector<const pl_hook*>& exclude, const pl_hook* encodingRepair, const pl_frame& destination,
 			const OutputEncodingRepair::DisableLatch* repairLatch = nullptr)
 		{
-			if (!renderer || !cached)
+			if (!renderer || !cached ||
+				!std::isfinite(cacheTargetCrop.x0) || !std::isfinite(cacheTargetCrop.y0) ||
+				!std::isfinite(cacheTargetCrop.x1) || !std::isfinite(cacheTargetCrop.y1) ||
+				!(cacheTargetCrop.x1 > cacheTargetCrop.x0) || !(cacheTargetCrop.y1 > cacheTargetCrop.y0))
 				return false;
 			m_hooks.clear();
 			for (const pl_hook* h : hooks)

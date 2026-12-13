@@ -53,6 +53,7 @@ namespace CalibrationLutStage
 		size_t ClampedBoundarySlopes() const;
 		// Frees the LUT texture (with the renderer's other GPU resources, before the GPU goes).
 		void Release();
+		void Release(pl_gpu liveGpu);
 
 	private:
 		static pl_hook_res Run(void* priv, const pl_hook_params* params);

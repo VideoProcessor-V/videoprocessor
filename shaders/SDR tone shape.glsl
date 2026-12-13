@@ -77,16 +77,16 @@
 1.0
 
 //!PARAM p10g_scale_x
-//!DESC Active source crop width divided by P10G_TEX block size (0 = legacy full texture span)
+//!DESC Active source crop width divided by P10G_TEX block size (signed for flipped crops; 0 = legacy full texture span)
 //!TYPE DYNAMIC float
-//!MINIMUM 0.0
+//!MINIMUM -4096.0
 //!MAXIMUM 4096.0
 0.0
 
 //!PARAM p10g_scale_y
-//!DESC Active source crop height divided by P10G_TEX block size (0 = legacy full texture span)
+//!DESC Active source crop height divided by P10G_TEX block size (signed for flipped crops; 0 = legacy full texture span)
 //!TYPE DYNAMIC float
-//!MINIMUM 0.0
+//!MINIMUM -4096.0
 //!MAXIMUM 4096.0
 0.0
 
@@ -104,6 +104,20 @@
 //!MAXIMUM 4096.0
 0.0
 
+//!PARAM luma_kr
+//!DESC Output primaries red luminance weight (ITU-R BT.709 default 0.2126)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.2126
+
+//!PARAM luma_kb
+//!DESC Output primaries blue luminance weight (ITU-R BT.709 default 0.0722)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0722
+
 //!TEXTURE P10G_TEX
 //!SIZE 1 1
 //!FORMAT rgba32f
@@ -119,6 +133,21 @@
 vec3 to_linear(vec3 v)
 {
     return sign(v) * pow(abs(v), vec3(eotf));
+}
+
+#ifndef luma_kr
+#define luma_kr 0.2126
+#endif
+#ifndef luma_kb
+#define luma_kb 0.0722
+#endif
+
+vec3 sdr_pos_tap(vec3 raw, vec3 fallback_pos)
+{
+    uvec3 b = floatBitsToUint(raw);
+    if (((b.x | b.y | b.z) & 0x7f800000u) == 0x7f800000u)
+        return fallback_pos;
+    return max(to_linear(raw), vec3(0.0));
 }
 
 vec4 hook()
@@ -154,31 +183,38 @@ vec4 hook()
         {
             // W4-6.7 (T2#4): stride-1 smooth 3x3 binomial Gaussian ([1,2,1]x[1,2,1]/16, reusing center L)
             // + luminance-proportional hue-preserving recovery gated by P10g grain_gate.
-            vec3 s1 = to_linear(HOOKED_texOff(vec2(-1.0,  0.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2( 1.0,  0.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2( 0.0, -1.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2( 0.0,  1.0)).rgb);
-            vec3 s2 = to_linear(HOOKED_texOff(vec2(-1.0, -1.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2( 1.0, -1.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2(-1.0,  1.0)).rgb) +
-                      to_linear(HOOKED_texOff(vec2( 1.0,  1.0)).rgb);
+            // Evaluate recovery strictly on non-negative linear channels (with FXC-safe neighbor finiteness fallback)
+            // so negative out-of-gamut/BTB channels never cancel Y_shaped near zero, and cap scalar gain at
+            // peak_unshaped / peak_shaped so contrast recovery never invents artificial WTW above white.
+            L = max(L, vec3(0.0));
+            vec3 s1 = sdr_pos_tap(HOOKED_texOff(vec2(-1.0,  0.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2( 1.0,  0.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2( 0.0, -1.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2( 0.0,  1.0)).rgb, L);
+            vec3 s2 = sdr_pos_tap(HOOKED_texOff(vec2(-1.0, -1.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2( 1.0, -1.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2(-1.0,  1.0)).rgb, L) +
+                      sdr_pos_tap(HOOKED_texOff(vec2( 1.0,  1.0)).rgb, L);
             vec3 blur = (4.0 * L + 2.0 * s1 + s2) * (1.0 / 16.0);
-            const vec3 lumaW = vec3(0.2126, 0.7152, 0.0722);
+            vec3 lumaW = vec3(luma_kr, max(1.0 - luma_kr - luma_kb, 0.0), luma_kb);
+            vec3 shaped_pos = max(shaped, vec3(0.0));
             float Y = dot(L, lumaW);
             float Y_blur = dot(blur, lumaW);
-            float Y_shaped = dot(shaped, lumaW);
+            float Y_shaped = dot(shaped_pos, lumaW);
             float detail_Y = Y - Y_blur;
             float slope_Y = dot(slope, lumaW);
             float eff_grain_gate = grain_gate;
             if (p10g_use_tex > 0.5)
             {
                 vec2 p10g_sz = vec2(textureSize(P10G_TEX, 0));
-                bool has_geom = (p10g_scale_x > 0.0 && p10g_scale_y > 0.0);
+                bool has_geom = (abs(p10g_scale_x) > 0.0 && abs(p10g_scale_y) > 0.0);
                 vec2 p10g_sc = has_geom ? vec2(p10g_scale_x, p10g_scale_y) : p10g_sz;
                 vec2 p10g_of = has_geom ? vec2(p10g_off_x, p10g_off_y) : vec2(0.0);
+                vec2 p10g_min = min(p10g_of, p10g_of + p10g_sc);
+                vec2 p10g_end = max(p10g_of, p10g_of + p10g_sc);
                 ivec2 p10g_max = max(ivec2(p10g_sz) - ivec2(1), ivec2(0));
-                ivec2 p10g_lo = clamp(ivec2(floor(p10g_of + vec2(1e-6))), ivec2(0), p10g_max);
-                ivec2 p10g_hi = clamp(ivec2(ceil(p10g_of + p10g_sc - vec2(1e-6))) - ivec2(1), p10g_lo, p10g_max);
+                ivec2 p10g_lo = clamp(ivec2(floor(p10g_min + vec2(1e-6))), ivec2(0), p10g_max);
+                ivec2 p10g_hi = clamp(ivec2(ceil(p10g_end - vec2(1e-6))) - ivec2(1), p10g_lo, p10g_max);
                 vec2 p10g_u = clamp(HOOKED_pos * p10g_sc + p10g_of - vec2(0.5), vec2(p10g_lo), vec2(p10g_hi));
                 vec2 p10g_f0 = floor(p10g_u);
                 vec2 p10g_fr = clamp(p10g_u - p10g_f0, vec2(0.0), vec2(1.0));
@@ -192,7 +228,11 @@ vec4 hook()
                 float sigma10 = sqrt(nb) * p10g_scale;
                 eff_grain_gate *= 1.0 - smoothstep(0.5, 2.5, sigma10);
             }
-            float gain = (Y_shaped > 1e-6) ? max(0.0, (Y_shaped + recovery * eff_grain_gate * (1.0 - slope_Y) * (1.0 - headroom) * detail_Y) / Y_shaped) : 1.0;
+            float gain = (Y_shaped > 1e-4) ? max(0.0, (Y_shaped + recovery * eff_grain_gate * (1.0 - slope_Y) * (1.0 - headroom) * detail_Y) / Y_shaped) : 1.0;
+            float peak_shaped = max(max(shaped_pos.r, shaped_pos.g), shaped_pos.b);
+            float peak_unshaped = max(max(max(y.r, y.g), y.b), peak_shaped);
+            if (peak_shaped > 1e-6)
+                gain = min(gain, peak_unshaped / peak_shaped);
             // Scale positive channels proportionally (preserving exact R:G:B chromaticity and keeping BTB untouched).
             shaped = mix(shaped, shaped * gain, vec3(greaterThanEqual(color.rgb, vec3(0.0))));
         }

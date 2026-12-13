@@ -399,22 +399,22 @@
 //!PARAM dv_tm_c1
 //!DESC T2.1: ST 2094-10 rational tone curve coefficient c1
 //!TYPE DYNAMIC float
-//!MINIMUM -10000.0
-//!MAXIMUM 10000.0
+//!MINIMUM -1000000.0
+//!MAXIMUM 1000000.0
 0.0
 
 //!PARAM dv_tm_c2
 //!DESC T2.1: ST 2094-10 rational tone curve coefficient c2
 //!TYPE DYNAMIC float
-//!MINIMUM -10000.0
-//!MAXIMUM 10000.0
+//!MINIMUM -1000000.0
+//!MAXIMUM 1000000.0
 1.0
 
 //!PARAM dv_tm_c3
 //!DESC T2.1: ST 2094-10 rational tone curve coefficient c3
 //!TYPE DYNAMIC float
-//!MINIMUM -10000.0
-//!MAXIMUM 10000.0
+//!MINIMUM -1000000.0
+//!MAXIMUM 1000000.0
 0.0
 
 //!PARAM dv_tm_smin
@@ -449,14 +449,14 @@
 //!DESC T2.1: tone curve slope at sMin
 //!TYPE DYNAMIC float
 //!MINIMUM 0.0
-//!MAXIMUM 10000.0
+//!MAXIMUM 1000000.0
 1.0
 
 //!PARAM dv_tm_slope_max
 //!DESC T2.1: tone curve slope at sMax
 //!TYPE DYNAMIC float
 //!MINIMUM 0.0
-//!MAXIMUM 10000.0
+//!MAXIMUM 1000000.0
 1.0
 
 //!HOOK PREOUTPUT
@@ -518,6 +518,8 @@ float dv_trc_enc(float l)
 
 float to_nits(float v)
 {
+    if ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
     float peak = max(dv_peak_nits, 1e-6);
     float gam = max(dv_gamma, 1e-6);
     if (dv_signal_pq > 0.5)
@@ -576,10 +578,14 @@ float dv_clip_bend(float v)
 
 float dv_hue_interp(float a0, float a1, float a2, float a3, float a4, float a5, float hdeg)
 {
-    float pos = hdeg / 60.0;
+    if ((floatBitsToUint(hdeg) & 0x7f800000u) == 0x7f800000u)
+        return a0;
+    float pos = mod(hdeg / 60.0, 6.0);
+    if (pos < 0.0)
+        pos += 6.0;
     float fl = floor(pos);
-    int i0 = int(fl) % 6;
-    float f = pos - fl;
+    int i0 = clamp(int(fl), 0, 5);
+    float f = clamp(pos - fl, 0.0, 1.0);
     float v[7] = float[7](a0, a1, a2, a3, a4, a5, a0);
     return v[i0] * (1.0 - f) + v[i0 + 1] * f;
 }
@@ -605,7 +611,7 @@ vec4 dv_hook_ext(vec4 color)
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = pow(v, dv_power);   // GEM-012: pow(v, 1.0) skipped
+        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     v = dv_clip_bend(dv_mid_bend(v));
     if (t > 1.0)
         v += t - 1.0;
@@ -648,13 +654,29 @@ vec4 dv_hook_ext(vec4 color)
     float additive = 1.0 + (sat - 1.0) * clamp(Y / y_near, 0.0, 1.0);
     float multiplicative = sat * min(r, DV_MAX_CHROMA_RATIO);
     float gain = mix(additive, multiplicative, w);
-    for (int c = 0; c < 3; c++) {
-        if (L[c] >= 0.0 && C[c] < 0.0) {
-            float limit = Y2 / -C[c];
-            if (rotated)
-                gain = min(gain, limit);
-            else if (gain > 1.0)
-                gain = min(gain, max(limit, 1.0));
+    if (t > 1.0) {
+        if (rotated) {
+            for (int c = 0; c < 3; c++) {
+                if (L[c] >= 0.0 && C[c] < 0.0)
+                    gain = min(gain, max(Y2 + c_ex[c], 0.0) / -C[c]);
+            }
+        } else {
+            float wtw_blend = clamp((t - 1.0) / max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6), 0.0, 1.0);
+            float floor_gain = 1.0 - wtw_blend;
+            for (int c = 0; c < 3; c++) {
+                if (gain > floor_gain && L[c] >= 0.0 && C[c] < 0.0)
+                    gain = min(gain, max(max(Y2 + c_ex[c], 0.0) / -C[c], floor_gain));
+            }
+        }
+    } else {
+        for (int c = 0; c < 3; c++) {
+            if (L[c] >= 0.0 && C[c] < 0.0) {
+                float limit = Y2 / -C[c];
+                if (rotated)
+                    gain = min(gain, limit);
+                else if (gain > 1.0)
+                    gain = min(gain, max(limit, 1.0));
+            }
         }
     }
     vec3 outn = vec3(Y2) + gain * C;
@@ -696,7 +718,13 @@ vec3 dv_from_ictcp(vec3 ictcp)
 // A channel below the tolerance, or not finite (negated comparison), is out of gamut (GEM-W1B V1 MUST-2).
 bool dv_out_of_gamut(vec3 o, float tolerance)
 {
-    return !(o.r >= tolerance) || !(o.g >= tolerance) || !(o.b >= tolerance);
+    for (int c = 0; c < 3; c++) {
+        if ((floatBitsToUint(o[c]) & 0x7f800000u) == 0x7f800000u)
+            return true;
+        if (!(o[c] >= tolerance))
+            return true;
+    }
+    return false;
 }
 
 // T2.1 (dv_trims_tone_chroma): analytic inverse of VP's Dolby-style curve (mirrors DvFidelity::InverseToneMapIntensity;
@@ -734,9 +762,132 @@ float dv_ictcp_u_from_ctcp(float ct, float cp)
     return 0.0;
 }
 
+bool dv_out_of_gamut_ext(vec3 o, vec3 chan_floor)
+{
+    for (int c = 0; c < 3; c++) {
+        if ((floatBitsToUint(o[c]) & 0x7f800000u) == 0x7f800000u)
+            return true;
+        if (!(o[c] >= chan_floor[c]))
+            return true;
+    }
+    return false;
+}
+
 vec4 dv_hook_ictcp(vec4 color)
 {
     vec3 L = vec3(to_nits(color.r), to_nits(color.g), to_nits(color.b));
+    if (L.r < 0.0 || L.g < 0.0 || L.b < 0.0) {
+        vec3 r0 = vec3(dv_lms00, dv_lms01, dv_lms02);
+        vec3 r1 = vec3(dv_lms10, dv_lms11, dv_lms12);
+        vec3 r2 = vec3(dv_lms20, dv_lms21, dv_lms22);
+        vec3 ir0 = vec3(dv_ilms00, dv_ilms01, dv_ilms02);
+        vec3 ir1 = vec3(dv_ilms10, dv_ilms11, dv_ilms12);
+        vec3 ir2 = vec3(dv_ilms20, dv_ilms21, dv_ilms22);
+        vec3 lms_all = dv_mul_rows(r0, r1, r2, L / 10000.0);
+        vec3 lms_pos = max(lms_all, vec3(0.0));
+        vec3 lms_carry = lms_all - lms_pos;
+        float lms_pos_sum = lms_pos.x + lms_pos.y + lms_pos.z;
+        if (!(lms_pos_sum > 0.0))
+            return color;
+        vec3 lmspq = vec3(pq_from_nits(lms_pos.x * 10000.0), pq_from_nits(lms_pos.y * 10000.0), pq_from_nits(lms_pos.z * 10000.0));
+        vec3 ictcp = dv_lms_to_ictcp(lmspq);
+        if (!(ictcp.x > 0.0))
+            return color;
+        float peak_pq = max(dv_peak_pq, 1e-6);
+        float t = ictcp.x / peak_pq;
+        float inside = min(t, 1.0);
+        float fade = clamp(inside / max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6), 0.0, 1.0);
+        float v = inside * dv_slope + dv_offset * fade;
+        v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
+        v = clamp(v, 0.0, 1.0);
+        if (dv_power != 1.0)
+            v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);
+        if (dv_ext > 0.5)
+            v = dv_clip_bend(dv_mid_bend(v));
+        if (t > 1.0)
+            v += t - 1.0;
+        float I2 = v * peak_pq;
+        vec3 pos_rgb = dv_mul_rows(ir0, ir1, ir2, lms_pos) * 10000.0;
+        float hue_sat = 1.0;
+        float delta_rad = 0.0;
+        if (dv_ext > 0.5) {
+            bool sat_neutral = dv_sat_neutral();
+            if (dv_hue_ictcp > 0.5) {
+                if ((dv_rotate > 0.5 || !sat_neutral) && !(ictcp.y == 0.0 && ictcp.z == 0.0)) {
+                    float u = dv_ictcp_u_from_ctcp(ictcp.y, ictcp.z);
+                    float hdeg = u * 60.0;
+                    if (!sat_neutral)
+                        hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
+                    if (dv_rotate > 0.5)
+                        delta_rad = radians(dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg));
+                }
+            } else {
+                float kg = 1.0 - dv_kr - dv_kb;
+                float Y = dv_kr * pos_rgb.r + kg * pos_rgb.g + dv_kb * pos_rgb.b;
+                vec3 C = pos_rgb - vec3(Y);
+                float x = C.r - 0.5 * (C.g + C.b);
+                float y = 0.86602540378443864676 * (C.g - C.b);
+                if ((dv_rotate > 0.5 || !sat_neutral) && !(x == 0.0 && y == 0.0)) {
+                    float hdeg = degrees(atan(y, x));
+                    if (hdeg < 0.0)
+                        hdeg += 360.0;
+                    if (!sat_neutral)
+                        hue_sat = dv_hue_interp(dv_sat_r, dv_sat_y, dv_sat_g, dv_sat_c, dv_sat_b, dv_sat_m, hdeg);
+                    if (dv_rotate > 0.5)
+                        delta_rad = radians(dv_hue_interp(dv_hue_r, dv_hue_y, dv_hue_g, dv_hue_c, dv_hue_b, dv_hue_m, hdeg));
+                }
+            }
+        }
+        float ratio = I2 / ictcp.x;
+        if (dv_tm_active > 0.5) {
+            float i_src = dv_inv_tone_map(ictcp.x);
+            ratio = i_src > 1e-6 ? (I2 / i_src) : 1.0;
+        }
+        float gain = clamp(dv_sat_gain * hue_sat * (dv_chroma_weight == 0.0 ? 1.0 : pow(max(ratio, 1e-6), dv_chroma_weight)), 0.0, 2.0);
+        float ct_in = ictcp.y;
+        float cp_in = ictcp.z;
+        vec2 ex = vec2(0.0);
+        if (t > 1.0) {
+            ct_in = ictcp.y / t;
+            cp_in = ictcp.z / t;
+            ex = vec2(ictcp.y - ct_in, ictcp.z - cp_in);
+        }
+        float ct = ct_in;
+        float cp = cp_in;
+        if (delta_rad != 0.0) {
+            ct = ct_in * cos(delta_rad) - cp_in * sin(delta_rad);
+            cp = ct_in * sin(delta_rad) + cp_in * cos(delta_rad);
+        }
+        vec3 outn = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * gain + ex.x, cp * gain + ex.y) : vec3(I2, ct * gain, cp * gain));
+        float i1_nits = nits_from_pq(ictcp.x);
+        float i2_nits = nits_from_pq(I2);
+        float lum_scale = max(1.0, i1_nits > 1e-6 ? (i2_nits / i1_nits) : 1.0);
+        vec3 pos_clamped = max(pos_rgb, vec3(0.0));
+        float tolerance = -1e-4 * (pos_clamped.r + pos_clamped.g + pos_clamped.b);
+        vec3 floor_nits = min(pos_rgb, vec3(0.0)) * lum_scale;
+        vec3 chan_floor = floor_nits + vec3(tolerance);
+        if (dv_out_of_gamut_ext(outn, chan_floor)) {
+            float lo = 0.0;
+            float hi = gain;
+            vec3 best = dv_from_ictcp(t > 1.0 ? vec3(I2, ex.x, ex.y) : vec3(I2, 0.0, 0.0));
+            for (int iter = 0; iter < 10; iter++) {
+                float mid = 0.5 * (lo + hi);
+                vec3 cand = dv_from_ictcp(t > 1.0 ? vec3(I2, ct * mid + ex.x, cp * mid + ex.y) : vec3(I2, ct * mid, cp * mid));
+                if (!dv_out_of_gamut_ext(cand, chan_floor)) {
+                    lo = mid;
+                    best = cand;
+                } else {
+                    hi = mid;
+                }
+            }
+            outn = best;
+        }
+        vec3 carry_rgb = dv_mul_rows(ir0, ir1, ir2, lms_carry) * 10000.0;
+        float carry_scale = (I2 < ictcp.x && i1_nits > 1e-6) ? (i2_nits / i1_nits) : 1.0;
+        vec3 final_nits = max(outn, floor_nits) + carry_rgb * carry_scale;
+        color.rgb = vec3(from_nits(final_nits.r), from_nits(final_nits.g), from_nits(final_nits.b));
+        return color;
+    }
     vec3 pos = max(L, vec3(0.0));
     vec3 carry = L - pos;
     if (!(pos.r + pos.g + pos.b > 0.0))
@@ -755,7 +906,7 @@ vec4 dv_hook_ictcp(vec4 color)
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = pow(v, dv_power);   // GEM-012: pow(v, 1.0) skipped
+        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     if (dv_ext > 0.5)
         v = dv_clip_bend(dv_mid_bend(v));
     if (t > 1.0)
@@ -850,7 +1001,7 @@ vec4 hook()
     bool dv_l8_neutral = dv_ext < 0.5 || (dv_mid_contrast == 0.0 && dv_clip_trim == 0.0
         && dv_rotate < 0.5 && dv_sat_neutral());
     bool dv_base_neutral = dv_slope == 1.0 && dv_offset == 0.0 && dv_power == 1.0
-        && dv_sat_gain == 1.0 && (dv_chroma_weight == 0.0 || (dv_tm_active < 0.5 && dv_l8_neutral));
+        && dv_sat_gain == 1.0 && (dv_chroma_weight == 0.0 || ((dv_space < 0.5 || dv_tm_active < 0.5) && dv_l8_neutral));
     if (dv_base_neutral && dv_l8_neutral)
         return color;
     if (dv_space > 0.5)
@@ -870,7 +1021,7 @@ vec4 hook()
     v = dv_shoulder(max(v, 0.0), dv_slope + dv_offset);
     v = clamp(v, 0.0, 1.0);
     if (dv_power != 1.0)
-        v = pow(v, dv_power);   // GEM-012: pow(v, 1.0) skipped
+        v = dv_power <= 0.0 ? 1.0 : (v > 0.0 ? pow(v, dv_power) : 0.0);   // GEM-012: pow(v, 1.0) skipped; SM5 0^0 safe
     if (t > 1.0)
         v += t - 1.0;
     float Y2 = nits_from_pq(v * peak_pq);
@@ -890,10 +1041,19 @@ vec4 hook()
         c_in = c_all * (nits_from_pq(peak_pq) / Y);
         c_ex = c_all - c_in;
     }
-    // Gamut: a gain above 1 never pushes a channel at or above black below it.
-    for (int c = 0; c < 3; c++) {
-        if (gain > 1.0 && L[c] >= 0.0 && c_in[c] < 0.0)
-            gain = min(gain, max(Y2 / -c_in[c], 1.0));
+    // Gamut: a gain above 1 (or WTW excess c_ex < 0 with floor_gain faded across fade_t above t = 1) keeps channels non-negative.
+    if (t > 1.0) {
+        float wtw_blend = clamp((t - 1.0) / max(DV_OFFSET_FADE_PQ / peak_pq, 1e-6), 0.0, 1.0);
+        float floor_gain = 1.0 - wtw_blend;
+        for (int c = 0; c < 3; c++) {
+            if (gain > floor_gain && L[c] >= 0.0 && c_in[c] < 0.0)
+                gain = min(gain, max(max(Y2 + c_ex[c], 0.0) / -c_in[c], floor_gain));
+        }
+    } else {
+        for (int c = 0; c < 3; c++) {
+            if (gain > 1.0 && L[c] >= 0.0 && c_in[c] < 0.0)
+                gain = min(gain, max(Y2 / -c_in[c], 1.0));
+        }
     }
     vec3 outn = vec3(Y2) + gain * c_in;
     if (t > 1.0)

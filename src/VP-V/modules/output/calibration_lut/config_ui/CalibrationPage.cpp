@@ -8,6 +8,7 @@
 // order of cards are unchanged.
 
 #include "CalibrationPage.h"
+#include "../CalibrationLutHostPolicy.h"
 
 #include <ConfigurationRpcClient.h>
 #include <VP-V/modules/control/config/editor/VpvRpcClient.h>
@@ -686,7 +687,10 @@ void CalibrationPage::Apply(State& st, const QString& text, const QString& error
         instruction->setText(s.value(QStringLiteral("instruction")));
     QString note = s.value(QStringLiteral("message"));
     if (text.startsWith(QStringLiteral("error: ")))
-        note = text.section(QLatin1Char('\n'), 0, 0).mid(7).replace(QStringLiteral("\\n"), QStringLiteral("\n"));
+    {
+        const std::string rawError = text.section(QLatin1Char('\n'), 0, 0).mid(7).toStdString();
+        note = QString::fromStdString(CalibrationLutHost::UnescapeWireText(rawError));
+    }
     if (!s.value(QStringLiteral("format")).isEmpty())
         note += (note.isEmpty() ? QString() : QStringLiteral("\n")) + QStringLiteral("Output: ") + s.value(QStringLiteral("format"));
     message->setText(note);

@@ -40,6 +40,11 @@ namespace DitherNeed
 	inline std::string BlockPassHeaderGlsl()
 	{
 		return std::string(RegionEvidence::RegionEvidenceGlsl()) + LightLevel::LightLevelGlsl() + LightLevel::LightLevelOutGlsl() + R"GLSL(
+bool dn_finite(float x)
+{
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
 float dn_smoothstep(float e0, float e1, float x)
 {
     if (!(e1 > e0))
@@ -88,17 +93,21 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
         float sout = light_level_out_fetch(mean_y).y;
         bool in_picture = (rs.flags & 1) != 0;
         bool overlay = (rs.flags & 2) != 0;
-        float a_s = sout < 0.0 ? -sout : sout;
-        float sigma_out = sqrt(N > 0.0 ? N : 0.0) * a_s / dn_qout;
-        float a_base = dn_p0.x;
-        float hi = max(dn_p0.z, a_base);
-        float a_target = min(max(dn_p0.y - sigma_out, a_base), hi);
-        float g_vis = 0.0;
-        if (a_s > 1e-6)
-            g_vis = dn_smoothstep(dn_p1.x, dn_p1.y, V * dn_qout / a_s);
-        float g = (in_picture && !overlay) ? rs.banding * g_vis : 0.0;
-        float tgt = g * (a_target - a_base);
-        if ((floatBitsToUint(tgt) & 0x7f800000u) == 0x7f800000u) tgt = 0.0;
+        float tgt = 0.0;
+        if (dn_finite(N) && dn_finite(V) && dn_finite(sout) && dn_finite(rs.banding) &&
+            dn_finite(dn_qout) && dn_qout > 0.0) {
+            float a_s = sout < 0.0 ? -sout : sout;
+            float sigma_out = sqrt(N > 0.0 ? N : 0.0) * a_s / dn_qout;
+            float a_base = dn_p0.x;
+            float hi = max(dn_p0.z, a_base);
+            float a_target = min(max(dn_p0.y - sigma_out, a_base), hi);
+            float g_vis = 0.0;
+            if (a_s > 1e-6)
+                g_vis = dn_smoothstep(dn_p1.x, dn_p1.y, V * dn_qout / a_s);
+            float g = (in_picture && !overlay) ? rs.banding * g_vis : 0.0;
+            tgt = g * (a_target - a_base);
+            if (!dn_finite(tgt)) tgt = 0.0;
+        }
         float prev = texelFetch(dn_prev, blk, 0).x;
         bool border_reveal = false;
 #if defined(DN_HAS_MOTION) || defined(DN_HAS_HOMOGRAPHY)
@@ -112,9 +121,13 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
                 ivec2 msz = textureSize(dn_motion, 0);
                 ivec2 mblk = clamp(ivec2(floor(cp / dn_field_pitch)), ivec2(0), msz - ivec2(1));
                 vec4 mf = texelFetch(dn_motion, mblk, 0);
-                if (mf.z > 0.5) {
-                    prev_px = cp - mf.xy * dn_motion_scale;
-                    have_prev = true;
+                if (dn_finite(mf.z) && mf.z > 0.5) {
+                    vec2 dv = mf.xy * dn_motion_scale;
+                    vec2 cand_px = cp - dv;
+                    if (dn_finite(dv.x) && dn_finite(dv.y) && dn_finite(cand_px.x) && dn_finite(cand_px.y)) {
+                        prev_px = cand_px;
+                        have_prev = true;
+                    }
                 }
             }
 #endif
@@ -124,9 +137,14 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
                 float hx = dn_h0.x * cp.x + dn_h0.y * cp.y + dn_h0.z;
                 float hy = dn_h1.x * cp.x + dn_h1.y * cp.y + dn_h1.z;
                 float hw = dn_h2.x * cp.x + dn_h2.y * cp.y + dn_h2.z;
-                if (hw > 1e-6) {
-                    prev_px = vec2(hx / hw, hy / hw);
-                    have_prev = true;
+                if (dn_finite(hw) && hw > 1e-6) {
+                    vec2 cand_px = vec2(hx / hw, hy / hw);
+                    if (dn_finite(cand_px.x) && dn_finite(cand_px.y)) {
+                        prev_px = cand_px;
+                        have_prev = true;
+                    } else {
+                        border_reveal = true;
+                    }
                 } else {
                     border_reveal = true;
                 }
@@ -134,8 +152,8 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
 #endif
             if (have_prev) {
                 vec2 prev_blk = prev_px / float(re_block) - vec2(0.5);
-                if (prev_blk.x >= 0.0 && prev_blk.x <= float(re_grid.x - 1) &&
-                    prev_blk.y >= 0.0 && prev_blk.y <= float(re_grid.y - 1)) {
+                if (prev_blk.x >= -0.5 && prev_blk.x <= float(re_grid.x) - 0.5 &&
+                    prev_blk.y >= -0.5 && prev_blk.y <= float(re_grid.y) - 0.5) {
                     prev = dn_bilerp_prev(prev_blk);
                 } else {
                     border_reveal = true;
@@ -143,7 +161,7 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
             }
         }
 #endif
-        if ((floatBitsToUint(prev) & 0x7f800000u) == 0x7f800000u) border_reveal = true;
+        if (!dn_finite(prev)) border_reveal = true;
         if (dn_reset != 0 || border_reveal) {
             e = tgt;
         } else {
@@ -163,20 +181,33 @@ if (blk.x < re_grid.x && blk.y < re_grid.y) {
 	{
 		return R"GLSL(float dn_extra(vec2 posOut)
 {
+    ivec2 sz = textureSize(VPDN, 0);
+    if (sz.x <= 0 || sz.y <= 0 || !(dn_block > 0.0) ||
+        (floatBitsToUint(dn_block) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
     float sx = (posOut.x + 0.5) * dn_scale_x + dn_off_x;
     float sy = (posOut.y + 0.5) * dn_scale_y + dn_off_y;
     float u = sx / dn_block - 0.5;
     float v = sy / dn_block - 0.5;
-    float fx0 = floor(u), fy0 = floor(v);
-    float fx = u - fx0, fy = v - fy0;
-    ivec2 sz = textureSize(VPDN, 0);
+    if ((floatBitsToUint(u) & 0x7f800000u) == 0x7f800000u ||
+        (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u)
+        return 0.0;
+    float cu = clamp(u, -1.0, float(sz.x)), cv = clamp(v, -1.0, float(sz.y));
+    float fx0 = floor(cu), fy0 = floor(cv);
+    float fx = (u >= -1.0 && u <= float(sz.x)) ? (u - fx0) : 0.0;
+    float fy = (v >= -1.0 && v <= float(sz.y)) ? (v - fy0) : 0.0;
     int x0 = int(fx0), y0 = int(fy0);
     int i0 = min(max(x0, 0), sz.x - 1), i1 = min(max(x0 + 1, 0), sz.x - 1);
     int j0 = min(max(y0, 0), sz.y - 1), j1 = min(max(y0 + 1, 0), sz.y - 1);
     float a = texelFetch(VPDN, ivec2(i0, j0), 0).x, b = texelFetch(VPDN, ivec2(i1, j0), 0).x;
     float c = texelFetch(VPDN, ivec2(i0, j1), 0).x, d = texelFetch(VPDN, ivec2(i1, j1), 0).x;
+    a = (floatBitsToUint(a) & 0x7f800000u) != 0x7f800000u ? a : 0.0;
+    b = (floatBitsToUint(b) & 0x7f800000u) != 0x7f800000u ? b : 0.0;
+    c = (floatBitsToUint(c) & 0x7f800000u) != 0x7f800000u ? c : 0.0;
+    d = (floatBitsToUint(d) & 0x7f800000u) != 0x7f800000u ? d : 0.0;
     float top = a + (b - a) * fx, bot = c + (d - c) * fx;
-    return top + (bot - top) * fy;
+    float res = top + (bot - top) * fy;
+    return (floatBitsToUint(res) & 0x7f800000u) != 0x7f800000u ? res : 0.0;
 }
 )GLSL";
 	}

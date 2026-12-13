@@ -232,6 +232,7 @@ namespace OutputDomainMap
 		r.y = y;
 		if (!detail::Valid(c) || !detail::Fin(x) || !detail::Fin(y))
 		{
+			r.inside = false;
 			r.valid = false;   // the input is returned unchanged
 			return r;
 		}
@@ -251,34 +252,35 @@ namespace OutputDomainMap
 	// start points, so the non-linear stretch scales it by the local slope exactly. inside = start and end both inside.
 	inline Result MapVector(const Config& c, double x, double y, double vx, double vy)
 	{
-		const Result s = MapPoint(c, x, y), e = MapPoint(c, x + vx, y + vy);
 		Result r;
-		r.valid = s.valid && e.valid;
-		r.rebaseFading = s.rebaseFading;
-		if (!detail::Fin(vx) || !detail::Fin(vy))   // GEM-SD-VECTORS MUST-6: a non-finite vector is invalid and zero, never NaN downstream
+		r.inside = false;
+		if (!detail::Fin(x) || !detail::Fin(y) || !detail::Fin(vx) || !detail::Fin(vy))
 		{
+			// GEM-SD-VECTORS MUST-6: any non-finite start point or vector is invalid and zero, never unscaled or NaN downstream.
 			r.valid = false;
-			r.inside = false;
 			r.x = 0.0;
 			r.y = 0.0;
 			return r;
 		}
-		if (!s.valid)
+		if (!detail::Valid(c))
 		{
+			r.valid = false;
 			r.x = vx;
 			r.y = vy;
 			return r;
 		}
+		const Result s = MapPoint(c, x, y), e = MapPoint(c, x + vx, y + vy);
+		r.rebaseFading = s.rebaseFading;
 		const double dx = e.x - s.x;
 		const double dy = e.y - s.y;
-		if (!e.valid || !detail::Fin(dx) || !detail::Fin(dy))
+		if (!s.valid || !e.valid || !detail::Fin(dx) || !detail::Fin(dy))
 		{
 			r.valid = false;
-			r.inside = false;
 			r.x = 0.0;
 			r.y = 0.0;
 			return r;
 		}
+		r.valid = true;
 		r.x = dx;
 		r.y = dy;
 		r.inside = s.inside && e.inside;
@@ -288,6 +290,15 @@ namespace OutputDomainMap
 	// The record's picture-centred coordinates (CameraMotion.h) to output px; `picture` is the record's active picture.
 	inline Result MapPictureCentred(const Config& c, const CameraModel::Rect& picture, double cx, double cy)
 	{
+		if (picture.Empty())
+		{
+			Result r;
+			r.x = cx;
+			r.y = cy;
+			r.inside = false;
+			r.valid = false;
+			return r;
+		}
 		return MapPoint(c, cx + picture.CentreX(), cy + picture.CentreY());
 	}
 
@@ -298,11 +309,12 @@ namespace OutputDomainMap
 		const std::vector<float>& modelX, const std::vector<float>& modelY,
 		std::vector<float>& outVx, std::vector<float>& outVy, std::vector<uint8_t>& outInside)
 	{
-		const size_t n = static_cast<size_t>(gridW > 0 ? gridW : 0) * static_cast<size_t>(gridH > 0 ? gridH : 0);
+		const size_t n = (gridW > 0 && gridH > 0) ? (static_cast<size_t>(gridW) * static_cast<size_t>(gridH)) : 0u;
 		outVx.assign(n, 0.0f);
 		outVy.assign(n, 0.0f);
 		outInside.assign(n, 0);
-		if (!detail::Valid(c) || modelX.size() < n || modelY.size() < n)
+		if (n == 0 || !(blockSize > 0.0) || !detail::Fin(blockSize) || picture.Empty() ||
+			!detail::Valid(c) || modelX.size() < n || modelY.size() < n)
 			return false;
 		for (int by = 0; by < gridH; ++by)
 			for (int bx = 0; bx < gridW; ++bx)
@@ -311,9 +323,20 @@ namespace OutputDomainMap
 				double cx = 0, cy = 0;
 				CameraModel::BlockCentre(bx, by, blockSize, picture, &cx, &cy);
 				const Result r = MapVector(c, cx + picture.CentreX(), cy + picture.CentreY(), modelX[i], modelY[i]);
-				outInside[i] = r.inside ? 1 : 0;   // the vector is kept (linear extension) even when 0: a consumer decides
-				outVx[i] = static_cast<float>(r.x);
-				outVy[i] = static_cast<float>(r.y);
+				const float fx = static_cast<float>(r.x);
+				const float fy = static_cast<float>(r.y);
+				if (!r.valid || !CameraModel::IsFiniteBits(fx) || !CameraModel::IsFiniteBits(fy))
+				{
+					outInside[i] = 0;
+					outVx[i] = 0.0f;
+					outVy[i] = 0.0f;
+				}
+				else
+				{
+					outInside[i] = r.inside ? 1 : 0;   // the vector is kept (linear extension) even when 0: a consumer decides
+					outVx[i] = fx;
+					outVy[i] = fy;
+				}
 			}
 		return true;
 	}
@@ -326,8 +349,9 @@ namespace OutputDomainMap
 		Result r;
 		r.x = x * c.rebase.factorX;
 		r.y = y * c.rebase.factorY;
-		r.valid = detail::Valid(c);
-		r.rebaseFading = c.rebase.Fading();
+		r.inside = false;
+		r.valid = detail::Valid(c) && detail::Fin(x) && detail::Fin(y);
+		r.rebaseFading = r.valid && c.rebase.Fading();
 		return r;
 	}
 

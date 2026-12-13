@@ -39,6 +39,7 @@ namespace
 		switch (primaries)
 		{
 		case PL_COLOR_PRIM_BT_709: return DisplayGamut::Bt709;
+		case PL_COLOR_PRIM_DCI_P3:
 		case PL_COLOR_PRIM_DISPLAY_P3: return DisplayGamut::DisplayP3;
 		case PL_COLOR_PRIM_BT_2020: return DisplayGamut::Bt2020;
 		default: return DisplayGamut::Unknown;

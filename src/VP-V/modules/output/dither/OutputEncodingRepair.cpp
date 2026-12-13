@@ -12,8 +12,10 @@ namespace OutputEncodingRepair
 {
 	bool DisabledBy(const pl_render_errors& errors)
 	{
+		if (!errors.disabled_hooks || errors.num_disabled_hooks <= 0)
+			return false;
 		for (int i = 0; i < errors.num_disabled_hooks; ++i)
-			if (errors.disabled_hooks && errors.disabled_hooks[i] == kSignature)
+			if (errors.disabled_hooks[i] == kSignature)
 				return true;
 		return false;
 	}
@@ -40,7 +42,7 @@ namespace OutputEncodingRepair
 			if (!hook || !(hook->stages & PL_HOOK_PRE_OUTPUT) || hook->input != PL_HOOK_SIG_TEX)
 				continue;
 			bool disabled = false;
-			if (errors)
+			if (errors && errors->disabled_hooks)
 				for (int i = 0; i < errors->num_disabled_hooks; ++i)
 					disabled = disabled || errors->disabled_hooks[i] == hook->signature;
 			if (!disabled)
@@ -61,6 +63,12 @@ namespace OutputEncodingRepair
 
 	pl_hook_res Hook::Run(void* priv, const pl_hook_params* params)
 	{
+		if (!priv)
+		{
+			pl_hook_res none{};
+			none.output = PL_HOOK_SIG_NONE;
+			return none;
+		}
 		return static_cast<Hook*>(priv)->Repair(params);
 	}
 
@@ -69,7 +77,13 @@ namespace OutputEncodingRepair
 		const GpuAttribution::OwnerScope ownerScope("output_encoding_repair");
 		pl_hook_res none{};
 		none.output = PL_HOOK_SIG_NONE;
-		if (!params->tex) return none;
+		if (!params || !params->tex) return none;
+		if (!params->dispatch || !params->get_tex)
+		{
+			pl_hook_res failed{};
+			failed.failed = true;
+			return failed;
+		}
 
 		// What pass_output_target() would have done between PRE_OUTPUT and
 		// OUTPUT: encode to the normalised target representation, with the
@@ -80,6 +94,12 @@ namespace OutputEncodingRepair
 			repr.alpha = PL_ALPHA_NONE;
 
 		pl_shader sh = pl_dispatch_begin(params->dispatch);
+		if (!sh)
+		{
+			pl_hook_res failed{};
+			failed.failed = true;
+			return failed;
+		}
 		pl_sample_src src{};
 		src.tex = params->tex;
 		src.components = params->components;

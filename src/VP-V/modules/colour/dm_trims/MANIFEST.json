@@ -8,11 +8,14 @@
   "live_files": [
     "src/VP-V/modules/colour/display_mapping/DolbyVisionTrims.h",
     "src/VP-V/modules/colour/display_mapping/DvTrimSelection.h",
-    "src/VP-V/modules/colour/display_mapping/DvHostStage.h"
+    "src/VP-V/modules/colour/display_mapping/DvHostStage.h",
+    "shaders/DV trims.glsl"
   ],
   "components": {
     "files": {
-      "required": [],
+      "required": [
+        "shaders/DV trims.glsl"
+      ],
       "optional": []
     },
     "hardware": {

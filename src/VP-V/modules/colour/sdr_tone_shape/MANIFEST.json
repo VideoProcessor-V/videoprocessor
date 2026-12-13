@@ -7,15 +7,13 @@
   "code_location": "partly migrated",
   "live_files": [
     "src/VP-V/modules/colour/sdr_tone_shape/SdrToneShape.h",
-    "shaders/SDR tone shape.glsl",
-    "shaders/DV trims.glsl"
+    "shaders/SDR tone shape.glsl"
   ],
   "forwarding_headers": [],
   "components": {
     "files": {
       "required": [
-        "shaders/SDR tone shape.glsl",
-        "shaders/DV trims.glsl"
+        "shaders/SDR tone shape.glsl"
       ],
       "optional": []
     },
@@ -36,5 +34,5 @@
     ]
   },
   "fallback_when_missing": "A shader failure skips the stage; the Dolby-style curve falls back to the configured libplacebo curve (+ the luminance trims). SDR tone shape entry: call site in WP-4's silent-fallbacks patch.",
-  "fallback_entry": "DV tone mapping: <why>: <configured curve>[ + trims] | Dolby Vision trims: <state> | SDR tone shape: not applied (<why>)"
+  "fallback_entry": "SDR tone shape: not applied (<why>)"
 }

@@ -137,13 +137,17 @@ namespace CalibrationLutHost
 		// CF-C LUT: dynamicDriveMeasures says Dynamic Drive's measurement is among the steps (only the log line names it).
 		void SetAutoNeed(bool configuredAuto, bool stepWants, bool dynamicDriveMeasures = false) {
 			autoConfigured = configuredAuto;
+			noteConfiguredOverride = false;
 			autoStepWants = stepWants;
 			autoDynamicDrive = dynamicDriveMeasures;
 		}
 		// CF1-G7a: when settings apply (the settings seam, before the next TakeLut), the configured stage is taken at once:
 		// an explicit calibration_lut_stage = vp takes the VP stage on the first frame and right after an auto -> vp change,
 		// instead of one libplacebo frame until the colour segment's SetAutoNeed. The step need stays per frame (SetAutoNeed).
-		void NoteConfiguredStage(bool configuredAuto) { autoConfigured = configuredAuto; }
+		void NoteConfiguredStage(bool configuredAuto) {
+			autoConfigured = configuredAuto;
+			noteConfiguredOverride = true;
+		}
 
 		// The render path: the hook to push after the user PRE_OUTPUT shaders, or null.
 		const pl_hook* HookForFrame();
@@ -225,13 +229,16 @@ namespace CalibrationLutHost
 		bool slopeFallbackLogged = false; const pl_custom_lut* boundaryLoggedLut = nullptr; uint64_t boundaryLoggedSig = 0;
 		bool autoDynamicDrive = false; // CF-C LUT: SetAutoNeed's third argument (the one-time log line names it)
 		bool autoConfigured = true;    // CF1-FIN SHOULD A (SetAutoNeed; CF1-G7a: NoteConfiguredStage when settings apply)
+		bool noteConfiguredOverride = false;
 		bool autoStepWants = false;
 		bool domainRefused = false;
 		std::string domainRefusedReason;
 		ReloadPolicy reload;
 
 		// Patterns
+		std::mutex lifecycleMutex;
 		std::mutex patternMutex;
+		mutable std::mutex telemetryMutex;
 		Calibration::PatternRequest pattern;
 		std::atomic<uint64_t> presentedGeneration{ 0 };
 		std::atomic<uint64_t> presentsOfGeneration{ 0 };

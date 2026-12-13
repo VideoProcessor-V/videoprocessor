@@ -56,10 +56,11 @@ namespace SdrToneShape
 	}
 
 	// The contrast recovery the shader gets: auto follows the profile's
-	// (libplacebo's) value.
+	// (libplacebo's) value; non-finite / non-positive guards to 0, capped at 2.0.
 	inline double EffectiveRecovery(const Settings& settings, double profileRecovery)
 	{
-		return settings.recovery < 0.0 ? std::max(0.0, profileRecovery) : settings.recovery;
+		const double r = settings.recovery < 0.0 ? profileRecovery : settings.recovery;
+		return (!std::isfinite(r) || !(r > 0.0)) ? 0.0 : (r > 2.0 ? 2.0 : r);
 	}
 
 	// W4-6.7 (T2#4): P10g grain gate for highlight recovery, derived from quantization/grain SNR:
@@ -110,7 +111,8 @@ namespace SdrToneShape
 		if (slope)
 			*slope = 1.0;
 		const double yc = y < white ? y : white;
-		if (strength <= 0.0 || yc <= start)
+		if (!std::isfinite(y) || !std::isfinite(start) || !std::isfinite(strength) || !std::isfinite(white) ||
+			!(strength > 0.0) || !(yc > start) || !(1.0 > start))
 			return y;
 		const double k = 1.0 - start;
 		const double e = std::exp(-(yc - start) / k);
@@ -125,9 +127,12 @@ namespace SdrToneShape
 	// One channel of the output signal (sign-preserving: below-black kept).
 	inline double Map(double v, double gamma, double headroom, double start, double strength)
 	{
+		if (!std::isfinite(v) || !std::isfinite(gamma) || !(gamma > 0.0))
+			return v;
+		const double white = !std::isfinite(headroom) ? 1.0 : (headroom > 1.0 ? 0.0 : 1.0 - headroom);
 		const double sign = v < 0.0 ? -1.0 : 1.0;
-		const double linear = std::pow(std::fabs(v), gamma) * (1.0 - headroom);
-		const double shaped = v < 0.0 ? linear : Knee(linear, start, strength, nullptr, 1.0 - headroom);
+		const double linear = white > 0.0 ? std::pow(std::fabs(v), gamma) * white : 0.0;
+		const double shaped = v < 0.0 ? linear : Knee(linear, start, strength, nullptr, white);
 		return sign * std::pow(shaped, 1.0 / gamma);
 	}
 }

@@ -28,9 +28,15 @@ namespace CustomHookChain
 
         std::string FormatNumber(double value)
         {
-            char buffer[64];
-            std::snprintf(buffer, sizeof(buffer), "%.6g", value);
-            return buffer;
+            return HookParameterDetail::FormatNumber(value, 6);
+        }
+
+        bool HasNonWhitespace(const std::string& text)
+        {
+            for (char c : text)
+                if (!HookParameterDetail::IsAsciiSpace(c))
+                    return true;
+            return false;
         }
 
         std::vector<BuiltIn> BuiltIns(const TemplateValues& values)
@@ -209,12 +215,24 @@ namespace CustomHookChain
                 if (!loader.read || !loader.read(entry.rule.filename, entry.source, reason) ||
                     !ExpandVpIncludes(entry.source, reason))   // W2-C8: the module passes it names
                 {
+                    entry.quantizer = IsOutputQuantizer(entry.rule.filename, entry.source);
+                    entry.source.clear();
                     entry.loadFailed = true;
+                    entry.evaluated = true;
                     DebugLog::Log("Custom hooks: \"%s\" file=%s not loaded: %s",
                         entry.rule.name.c_str(), entry.rule.filename.c_str(), reason.c_str());
                     continue;
                 }
                 entry.quantizer = IsOutputQuantizer(entry.rule.filename, entry.source);
+                if (!HasNonWhitespace(entry.source))
+                {
+                    entry.source.clear();
+                    entry.loadFailed = true;
+                    entry.evaluated = true;
+                    DebugLog::Log("Custom hooks: \"%s\" file=%s not loaded: shader source is empty",
+                        entry.rule.name.c_str(), entry.rule.filename.c_str());
+                    continue;
+                }
                 // Owner 2026-11-11 22:39 (doc 91:108): the sigma-delta's motion compensation defaults ON (rule value kept).
                 if (entry.quantizer && entry.source.find("//!PARAM motion_compensation") != std::string::npos)
                     entry.rule.parameters.emplace("motion_compensation", SigmaDeltaCompensationDefault());
@@ -287,7 +305,7 @@ namespace CustomHookChain
         }
         settled = std::all_of(entries.begin(), entries.end(), [](const Entry& entry)
             {
-                return entry.runtimeFailed || (entry.sourceRead && entry.source.empty()) ||
+                return entry.runtimeFailed || (entry.sourceRead && entry.loadFailed && entry.source.empty()) ||
                     (entry.evaluated && !entry.pending);
             });
         lastValues = values;
@@ -377,10 +395,31 @@ namespace CustomHookChain
                 const auto configured = entry.rule.parameters.find(name);
                 if (configured != entry.rule.parameters.end())
                 {
-                    char* end = nullptr;
-                    const double v = std::strtod(configured->second.c_str(), &end);
-                    if (end != configured->second.c_str())
+                    double v = 0.0;
+                    if (HookParameterDetail::ParseNumber(configured->second, v))
                     {
+                        switch (parameter.type)
+                        {
+                        case PL_VAR_FLOAT:
+                            if (std::isfinite(parameter.minimum.f) && std::isfinite(parameter.maximum.f) &&
+                                parameter.minimum.f <= parameter.maximum.f)
+                            {
+                                v = HookParameterDetail::Bounded(v,
+                                    static_cast<double>(parameter.minimum.f),
+                                    static_cast<double>(parameter.maximum.f));
+                            }
+                            break;
+                        case PL_VAR_SINT:
+                            if (parameter.minimum.i <= parameter.maximum.i)
+                                v = static_cast<double>(HookParameterDetail::ClampRoundSint(v, parameter.minimum.i, parameter.maximum.i));
+                            break;
+                        case PL_VAR_UINT:
+                            if (parameter.minimum.u <= parameter.maximum.u)
+                                v = static_cast<double>(HookParameterDetail::ClampRoundUint(v, parameter.minimum.u, parameter.maximum.u));
+                            break;
+                        default:
+                            return false;
+                        }
                         value = v;
                         return true;
                     }
@@ -441,9 +480,8 @@ namespace CustomHookChain
                 words >> base >> factor >> op;
                 if (words >> extra) continue;   // a longer expression: not the plain prescale form
                 if ((base != "LUMA.w" && base != "LUMA.h" && base != "HOOKED.w" && base != "HOOKED.h") || op != "*") continue;
-                char* parsedEnd = nullptr;
-                const double k = std::strtod(factor.c_str(), &parsedEnd);
-                if (parsedEnd && *parsedEnd == '\0' && k > 1.0 + 1e-6)
+                double k = 0.0;
+                if (HookParameterDetail::ParseNumber(factor, k) && k > 1.0 + 1e-6)
                     return true;
             }
         }
@@ -484,8 +522,8 @@ namespace CustomHookChain
 
     bool Chain::MarkRuntimeFailures(const uint64_t* signatures, int count)
     {
+        if (!signatures || count <= 0) return false;
         bool changed = false;
-        settled = false;
         for (Entry& entry : entries)
         {
             if (!entry.hook || entry.runtimeFailed) continue;
@@ -500,6 +538,8 @@ namespace CustomHookChain
                 break;
             }
         }
+        if (changed)
+            settled = false;
         return changed;
     }
 

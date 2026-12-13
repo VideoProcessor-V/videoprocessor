@@ -80,10 +80,17 @@ namespace CalibrationLutHost
 
 	bool LibplaceboStageStatus(std::string& status)
 	{
-		if (!StartsWith(status, kVpReloadRejectedPrefix))
-			return false;
-		status = kReloadRejectedPrefix + status.substr(std::char_traits<char>::length(kVpReloadRejectedPrefix));
-		return true;
+		if (StartsWith(status, kVpReloadRejectedPrefix))
+		{
+			status = kReloadRejectedPrefix + status.substr(std::char_traits<char>::length(kVpReloadRejectedPrefix));
+			return true;
+		}
+		if (StartsWith(status, kVpStagePrefix))
+		{
+			status = "Active: " + status.substr(std::char_traits<char>::length(kVpStagePrefix));
+			return true;
+		}
+		return false;
 	}
 
 	FallbackCatalog::Decision SlopeFallbackDecision(unsigned long long slopeFallbacks)

@@ -22,6 +22,14 @@ namespace ExtendedRange
 		// odd below 0, analytic above 1, with CPU-precomputed BT.1886 constants (bt.x = k = p^2.4,
 		// bt.y = span = (1+p)^2.4 - k, bt.z = 1/span). Mirrors ToLinear / FromLinear below.
 		const char* const TRANSFER_GLSL = R"GLSL(
+vec3 er_sanitize_finite(vec3 v)
+{
+    uvec3 u = floatBitsToUint(v);
+    return vec3(
+        (u.x & 0x7f800000u) != 0x7f800000u ? v.x : 0.0,
+        (u.y & 0x7f800000u) != 0x7f800000u ? v.y : 0.0,
+        (u.z & 0x7f800000u) != 0x7f800000u ? v.z : 0.0);
+}
 vec3 er_to_linear_bt(vec3 v, float kind, float p, vec2 bt)
 {
     vec3 a = abs(v);
@@ -42,7 +50,7 @@ vec3 er_from_linear_bt(vec3 l, float kind, float p, vec2 bt)
     vec3 a = abs(l);
     vec3 r = a;
     if (kind < 0.5) {
-        r = pow(a, vec3(1.0 / p));
+        r = pow(a, vec3(1.0 / max(p, 1e-6)));
     } else if (kind < 1.5) {
         r = pow(a * bt.y + vec3(bt.x), vec3(1.0 / 2.4)) - vec3(p);
     } else if (kind < 2.5) {
@@ -72,30 +80,56 @@ vec3 er_from_linear(vec3 l, float kind, float p)
 		// a single linearisation (6 pow instead of 9); any other pair goes
 		// through relative linear light with CPU-precomputed BT.1886 constants.
 		const char* const CARRY_BODY = R"GLSL(
+color.rgb = er_sanitize_finite(color.rgb);
+float er_alpha_in = (er_premul > 0.5 && color.a > 1e-6) ? color.a : 1.0;
+if (er_premul > 0.5)
+    color.rgb /= er_alpha_in;
 if (er_convert_gamma > 0.5 || er_convert_primaries > 0.5) {
     if (er_src_kind < 0.5 && er_out_kind < 0.5) {
+        float er_inv_out = 1.0 / max(er_out_param, 1e-6);
         if (er_convert_primaries > 0.5) {
             vec3 er_l = sign(color.rgb) * pow(abs(color.rgb), vec3(er_src_param));
-            er_l = er_matrix * er_l;
-            color.rgb = sign(er_l) * pow(abs(er_l), vec3(1.0 / er_out_param));
+            if (er_gamut_clip > 0.5) {
+                vec3 er_l_in = clamp(er_l, 0.0, 1.0);
+                vec3 er_l_ex = er_l - er_l_in;
+                vec3 er_base = clamp(er_matrix * er_l_in, 0.0, 1.0);
+                vec3 er_ex_pos = max(er_l_ex, vec3(0.0));
+                vec3 er_ex_neg = min(er_l_ex, vec3(0.0));
+                er_l = max(er_base + er_matrix * er_ex_pos, vec3(0.0)) + min(er_matrix * er_ex_neg, vec3(0.0));
+            } else {
+                er_l = er_matrix * er_l;
+            }
+            color.rgb = sign(er_l) * pow(abs(er_l), vec3(er_inv_out));
         } else if (er_convert_gamma > 0.5) {
-            color.rgb = sign(color.rgb) * pow(abs(color.rgb), vec3(er_src_param / er_out_param));
+            color.rgb = sign(color.rgb) * pow(abs(color.rgb), vec3(er_src_param * er_inv_out));
         }
     } else {
         vec3 er_l = er_to_linear_bt(color.rgb, er_src_kind, er_src_param, vec2(er_src_bt.x, er_src_bt.z));
-        if (er_convert_primaries > 0.5)
-            er_l = er_matrix * er_l;
+        if (er_convert_primaries > 0.5) {
+            if (er_gamut_clip > 0.5) {
+                vec3 er_l_in = clamp(er_l, 0.0, 1.0);
+                vec3 er_l_ex = er_l - er_l_in;
+                vec3 er_base = clamp(er_matrix * er_l_in, 0.0, 1.0);
+                vec3 er_ex_pos = max(er_l_ex, vec3(0.0));
+                vec3 er_ex_neg = min(er_l_ex, vec3(0.0));
+                er_l = max(er_base + er_matrix * er_ex_pos, vec3(0.0)) + min(er_matrix * er_ex_neg, vec3(0.0));
+            } else {
+                er_l = er_matrix * er_l;
+            }
+        }
         color.rgb = er_from_linear(er_l, er_out_kind, er_out_param);
     }
 }
+color.rgb = er_sanitize_finite(color.rgb);
 vec3 er_clipped = clamp(color.rgb, 0.0, 1.0);
 #ifdef ER_REMAINDER
 if (er_linear_remainder > 0.5)
-    color = vec4(er_to_linear(color.rgb, er_out_kind, er_out_param) -
-        er_to_linear(er_clipped, er_out_kind, er_out_param), 1.0);
+    color = vec4(er_sanitize_finite(er_to_linear(color.rgb, er_out_kind, er_out_param) -
+        er_to_linear(er_clipped, er_out_kind, er_out_param)), 1.0);
 else
-    color = vec4(color.rgb - er_clipped, 1.0);
+    color = vec4(er_sanitize_finite(color.rgb - er_clipped), 1.0);
 #else
+if (er_premul > 0.5) er_clipped *= er_alpha_in;
 color.rgb = er_clipped;
 #endif
 )GLSL";
@@ -117,8 +151,10 @@ color.rgb = er_clipped;
             er_to_linear(er_clipped, er_out_kind, er_out_param);
     else
         er_rem = color.rgb - er_clipped;
+    er_rem = er_sanitize_finite(er_rem);
     imageStore(er_remainder_out, ivec2(gl_FragCoord.xy), vec4(er_rem, 1.0));
 }
+if (er_premul > 0.5) er_clipped *= er_alpha_in;
 color.rgb = er_clipped;
 )GLSL";
 
@@ -131,36 +167,61 @@ color.rgb = er_clipped;
 		const char* const RESTORE_HEADER_1TO1 = R"GLSL(
 vec3 er_remainder_at(vec2 q)
 {
+    if (er_out_rect.z == 0.0 || er_out_rect.w == 0.0)
+        return vec3(0.0);
     vec2 u = (q - er_out_rect.xy) / er_out_rect.zw;
+    if (!(u.x >= 0.0 && u.x <= 1.0 && u.y >= 0.0 && u.y <= 1.0))
+        return vec3(0.0);
     vec2 s = er_carry_rect.xy + u * er_carry_rect.zw;
+    vec2 c0 = er_carry_rect.xy, c1 = er_carry_rect.xy + er_carry_rect.zw;
     ivec2 isize = textureSize(er_remainder, 0);
-    return texelFetch(er_remainder, clamp(ivec2(floor(s)), ivec2(0), isize - 1), 0).rgb;
+    ivec2 cmin = max(ivec2(floor(min(c0, c1))), ivec2(0));
+    ivec2 cmax = min(max(ivec2(ceil(max(c0, c1))) - 1, cmin), isize - 1);
+    return texelFetch(er_remainder, clamp(ivec2(floor(s)), cmin, cmax), 0).rgb;
 }
 )GLSL";
 		const char* const RESTORE_HEADER_2X2 = R"GLSL(
 vec3 er_remainder_at(vec2 q)
 {
+    if (er_out_rect.z == 0.0 || er_out_rect.w == 0.0)
+        return vec3(0.0);
     vec2 u = (q - er_out_rect.xy) / er_out_rect.zw;
+    if (!(u.x >= 0.0 && u.x <= 1.0 && u.y >= 0.0 && u.y <= 1.0))
+        return vec3(0.0);
     vec2 s = er_carry_rect.xy + u * er_carry_rect.zw;
+    vec2 c0 = er_carry_rect.xy, c1 = er_carry_rect.xy + er_carry_rect.zw;
+    vec2 cmin = min(c0, c1) + vec2(0.5);
+    vec2 cmax = max(cmin, max(c0, c1) - vec2(0.5));
     vec2 size = vec2(textureSize(er_remainder, 0));
     vec3 sum = vec3(0.0);
     for (int j = 0; j < 2; j++)
-        for (int i = 0; i < 2; i++)
-            sum += textureLod(er_remainder, (s + ((vec2(i, j) + 0.5) / 2.0 - 0.5)) / size, 0.0).rgb;
+        for (int i = 0; i < 2; i++) {
+            vec2 p = clamp(s + ((vec2(i, j) + 0.5) / 2.0 - 0.5), cmin, cmax);
+            sum += textureLod(er_remainder, p / size, 0.0).rgb;
+        }
     return sum / 4.0;
 }
 )GLSL";
 		const char* const RESTORE_HEADER_4X4 = R"GLSL(
 vec3 er_remainder_at(vec2 q)
 {
+    if (er_out_rect.z == 0.0 || er_out_rect.w == 0.0)
+        return vec3(0.0);
     vec2 u = (q - er_out_rect.xy) / er_out_rect.zw;
+    if (!(u.x >= 0.0 && u.x <= 1.0 && u.y >= 0.0 && u.y <= 1.0))
+        return vec3(0.0);
     vec2 s = er_carry_rect.xy + u * er_carry_rect.zw;
-    vec2 fp = max(er_carry_rect.zw / er_out_rect.zw, vec2(1.0));
+    vec2 fp = max(abs(er_carry_rect.zw / er_out_rect.zw), vec2(1.0));
+    vec2 c0 = er_carry_rect.xy, c1 = er_carry_rect.xy + er_carry_rect.zw;
+    vec2 cmin = min(c0, c1) + vec2(0.5);
+    vec2 cmax = max(cmin, max(c0, c1) - vec2(0.5));
     vec2 size = vec2(textureSize(er_remainder, 0));
     vec3 sum = vec3(0.0);
     for (int j = 0; j < 4; j++)
-        for (int i = 0; i < 4; i++)
-            sum += textureLod(er_remainder, (s + ((vec2(i, j) + 0.5) / 4.0 - 0.5) * fp) / size, 0.0).rgb;
+        for (int i = 0; i < 4; i++) {
+            vec2 p = clamp(s + ((vec2(i, j) + 0.5) / 4.0 - 0.5) * fp, cmin, cmax);
+            sum += textureLod(er_remainder, p / size, 0.0).rgb;
+        }
     return sum / 16.0;
 }
 )GLSL";
@@ -169,15 +230,16 @@ vec3 er_remainder_at(vec2 q)
 		{
 			const float cw = carryRect.x1 - carryRect.x0, ch = carryRect.y1 - carryRect.y0;
 			const float ow = outRect.x1 - outRect.x0, oh = outRect.y1 - outRect.y0;
-			if (ow > 0.0f && oh > 0.0f)
+			if (ow != 0.0f && oh != 0.0f)
 			{
 				const float sx = carryRect.x0 - outRect.x0;
 				const float sy = carryRect.y0 - outRect.y0;
-				if (std::fabs(cw - ow) < 1e-4f && std::fabs(ch - oh) < 1e-4f &&
+				if (cw * ow > 0.0f && ch * oh > 0.0f &&
+					std::fabs(cw - ow) < 1e-4f && std::fabs(ch - oh) < 1e-4f &&
 					std::fabs(sx - std::floor(sx + 0.5f)) < 1e-4f &&
 					std::fabs(sy - std::floor(sy + 0.5f)) < 1e-4f)
 					return RESTORE_HEADER_1TO1;
-				if (cw / ow <= 1.0001f && ch / oh <= 1.0001f)
+				if (std::fabs(cw / ow) <= 1.0001f && std::fabs(ch / oh) <= 1.0001f)
 					return RESTORE_HEADER_2X2;
 			}
 			return RESTORE_HEADER_4X4;
@@ -203,66 +265,147 @@ vec3 er_remainder_at(vec2 q)
 		}
 
 		const char* const RESTORE_BODY = R"GLSL(
-color.rgb += er_remainder_at(gl_FragCoord.xy);
-color.a = 1.0;
+float er_alpha_scale = (er_premul > 0.5) ? max(color.a, 0.0) : 1.0;
+color.rgb += er_remainder_at(gl_FragCoord.xy) * er_alpha_scale;
 )GLSL";
 
-		// Audit 2026-10-16 + GEM-014 (PERF-4 AMEND): the LUT's edge slope (er_lut, er_lut_max);
-		// shared with CalibrationLutStage (LutSlopeGlsl()). On BTB/WTW pixels c[axis] lies on
-		// integer slice 0 or er_lut_max[axis], so hoisting base and sampling each axis as a
-		// 4-tap 2D slice cuts 3D texelFetches from up to 48 to 16 (3x fewer, exact on faces/edges/corners).
+		// Audit 2026-10-16 + GEM-014 (PERF-4 AMEND) + T3-P2-1: the LUT's edge slope (er_lut, er_lut_max);
+		// shared with CalibrationLutStage (LutSlopeGlsl()). Hoists base + 2D slices for additive axial
+		// slopes (preserving DisplayModel::BuildLut auto-calibration end slopes), and on multi-axis OOB
+		// smoothly blends in Freudenthal simplex chain slopes when the corner knots exhibit [0, 1]-clamped
+		// wide-to-narrow gamut clipping so neutral BTB/WTW greys remain tint-free.
 		const char* const LUT_SLOPE_GLSL = R"GLSL(
+bool er_lut_all_finite(vec3 v)
+{
+    uvec3 u = floatBitsToUint(v);
+    return (u.x & 0x7f800000u) != 0x7f800000u &&
+           (u.y & 0x7f800000u) != 0x7f800000u &&
+           (u.z & 0x7f800000u) != 0x7f800000u;
+}
+float er_lut_spread3(vec3 v)
+{
+    return max(v.r, max(v.g, v.b)) - min(v.r, min(v.g, v.b));
+}
+float er_lut_ramp_down(float val, float lo, float hi)
+{
+    return clamp((hi - val) / (hi - lo), 0.0, 1.0);
+}
+float er_lut_ramp_up(float val, float lo, float hi)
+{
+    return clamp((val - lo) / (hi - lo), 0.0, 1.0);
+}
+float er_lut_comp(vec3 v, int i)
+{
+    return i == 0 ? v.x : (i == 1 ? v.y : v.z);
+}
+vec3 er_lut_unit_step(int i, float s)
+{
+    return i == 0 ? vec3(s, 0.0, 0.0) : (i == 1 ? vec3(0.0, s, 0.0) : vec3(0.0, 0.0, s));
+}
+vec3 er_lut_pick3(int i, vec3 v0, vec3 v1, vec3 v2)
+{
+    return i == 0 ? v0 : (i == 1 ? v1 : v2);
+}
 vec3 er_lut_at(vec3 i)
 {
     return texelFetch(er_lut, ivec3(i + 0.5), 0).rgb;
+}
+vec3 er_lut_mix(vec3 a, vec3 b, float t)
+{
+    return t <= 0.0 ? a : (t >= 1.0 ? b : mix(a, b, t));
 }
 vec3 er_lut_sample(vec3 p)
 {
     vec3 g = clamp(p, 0.0, 1.0) * er_lut_max;
     vec3 i0 = min(floor(g), er_lut_max - 1.0);
     vec3 f = g - i0;
-    vec3 c00 = mix(er_lut_at(i0), er_lut_at(i0 + vec3(1.0, 0.0, 0.0)), f.x);
-    vec3 c10 = mix(er_lut_at(i0 + vec3(0.0, 1.0, 0.0)), er_lut_at(i0 + vec3(1.0, 1.0, 0.0)), f.x);
-    vec3 c01 = mix(er_lut_at(i0 + vec3(0.0, 0.0, 1.0)), er_lut_at(i0 + vec3(1.0, 0.0, 1.0)), f.x);
-    vec3 c11 = mix(er_lut_at(i0 + vec3(0.0, 1.0, 1.0)), er_lut_at(i0 + vec3(1.0, 1.0, 1.0)), f.x);
-    return mix(mix(c00, c10, f.y), mix(c01, c11, f.y), f.z);
+    vec3 c00 = er_lut_mix(er_lut_at(i0), er_lut_at(i0 + vec3(1.0, 0.0, 0.0)), f.x);
+    vec3 c10 = er_lut_mix(er_lut_at(i0 + vec3(0.0, 1.0, 0.0)), er_lut_at(i0 + vec3(1.0, 1.0, 0.0)), f.x);
+    vec3 c01 = er_lut_mix(er_lut_at(i0 + vec3(0.0, 0.0, 1.0)), er_lut_at(i0 + vec3(1.0, 0.0, 1.0)), f.x);
+    vec3 c11 = er_lut_mix(er_lut_at(i0 + vec3(0.0, 1.0, 1.0)), er_lut_at(i0 + vec3(1.0, 1.0, 1.0)), f.x);
+    return er_lut_mix(er_lut_mix(c00, c10, f.y), er_lut_mix(c01, c11, f.y), f.z);
 }
 vec3 er_lut_slice_x(float sx, vec2 gyz)
 {
     vec2 i0 = min(floor(gyz), er_lut_max.yz - 1.0);
     vec2 f = gyz - i0;
-    vec3 c0 = mix(er_lut_at(vec3(sx, i0.x, i0.y)), er_lut_at(vec3(sx, i0.x + 1.0, i0.y)), f.x);
-    vec3 c1 = mix(er_lut_at(vec3(sx, i0.x, i0.y + 1.0)), er_lut_at(vec3(sx, i0.x + 1.0, i0.y + 1.0)), f.x);
-    return mix(c0, c1, f.y);
+    vec3 c0 = er_lut_mix(er_lut_at(vec3(sx, i0.x, i0.y)), er_lut_at(vec3(sx, i0.x + 1.0, i0.y)), f.x);
+    vec3 c1 = er_lut_mix(er_lut_at(vec3(sx, i0.x, i0.y + 1.0)), er_lut_at(vec3(sx, i0.x + 1.0, i0.y + 1.0)), f.x);
+    return er_lut_mix(c0, c1, f.y);
 }
 vec3 er_lut_slice_y(float sy, vec2 gxz)
 {
     vec2 i0 = min(floor(gxz), er_lut_max.xz - 1.0);
     vec2 f = gxz - i0;
-    vec3 c0 = mix(er_lut_at(vec3(i0.x, sy, i0.y)), er_lut_at(vec3(i0.x + 1.0, sy, i0.y)), f.x);
-    vec3 c1 = mix(er_lut_at(vec3(i0.x, sy, i0.y + 1.0)), er_lut_at(vec3(i0.x + 1.0, sy, i0.y + 1.0)), f.x);
-    return mix(c0, c1, f.y);
+    vec3 c0 = er_lut_mix(er_lut_at(vec3(i0.x, sy, i0.y)), er_lut_at(vec3(i0.x + 1.0, sy, i0.y)), f.x);
+    vec3 c1 = er_lut_mix(er_lut_at(vec3(i0.x, sy, i0.y + 1.0)), er_lut_at(vec3(i0.x + 1.0, sy, i0.y + 1.0)), f.x);
+    return er_lut_mix(c0, c1, f.y);
 }
 vec3 er_lut_slice_z(float sz, vec2 gxy)
 {
     vec2 i0 = min(floor(gxy), er_lut_max.xy - 1.0);
     vec2 f = gxy - i0;
-    vec3 c0 = mix(er_lut_at(vec3(i0.x, i0.y, sz)), er_lut_at(vec3(i0.x + 1.0, i0.y, sz)), f.x);
-    vec3 c1 = mix(er_lut_at(vec3(i0.x, i0.y + 1.0, sz)), er_lut_at(vec3(i0.x + 1.0, i0.y + 1.0, sz)), f.x);
-    return mix(c0, c1, f.y);
+    vec3 c0 = er_lut_mix(er_lut_at(vec3(i0.x, i0.y, sz)), er_lut_at(vec3(i0.x + 1.0, i0.y, sz)), f.x);
+    vec3 c1 = er_lut_mix(er_lut_at(vec3(i0.x, i0.y + 1.0, sz)), er_lut_at(vec3(i0.x + 1.0, i0.y + 1.0, sz)), f.x);
+    return er_lut_mix(c0, c1, f.y);
+}
+float er_lut_clamped_gamut_weight(bool upper)
+{
+    const float lo12 = 1.0 / 4096.0;
+    const float hi10 = 1.0 / 1024.0;
+    const float hi8 = 1.0 / 256.0;
+    vec3 ic = upper ? er_lut_max : vec3(0.0);
+    vec3 iopp = upper ? vec3(0.0) : er_lut_max;
+    vec3 ii = upper ? max(er_lut_max - vec3(1.0), vec3(0.0)) : min(vec3(1.0), er_lut_max);
+    vec3 K0 = er_lut_at(ic);
+    vec3 Kopp = er_lut_at(iopp);
+    vec3 K1 = er_lut_at(ii);
+    if (!er_lut_all_finite(K0) || !er_lut_all_finite(Kopp) || !er_lut_all_finite(K1))
+        return 0.0;
+    float rail = upper ? 1.0 : 0.0;
+    float opp_rail = upper ? 0.0 : 1.0;
+    float rail_dist = max(abs(K0.r - rail), max(abs(K0.g - rail), abs(K0.b - rail)));
+    float opp_dist = max(abs(Kopp.r - opp_rail), max(abs(Kopp.g - opp_rail), abs(Kopp.b - opp_rail)));
+    float w = er_lut_ramp_down(rail_dist, lo12, hi10) *
+              er_lut_ramp_down(opp_dist, lo12, hi10) *
+              er_lut_ramp_down(er_lut_spread3(K0), lo12, hi10) *
+              er_lut_ramp_down(er_lut_spread3(Kopp), lo12, hi10) *
+              er_lut_ramp_down(er_lut_spread3(K1), lo12, hi10);
+    if (w <= 0.0)
+        return 0.0;
+    vec3 s_sum = vec3(0.0);
+    for (int a = 0; a < 3; ++a) {
+        vec3 ia = a == 0 ? vec3(ii.x, ic.y, ic.z) : (a == 1 ? vec3(ic.x, ii.y, ic.z) : vec3(ic.x, ic.y, ii.z));
+        vec3 Ka = er_lut_at(ia);
+        if (!er_lut_all_finite(Ka))
+            return 0.0;
+        float oob01 = max(0.0, max(max(Ka.r, max(Ka.g, Ka.b)) - 1.0, -min(Ka.r, min(Ka.g, Ka.b))));
+        w *= er_lut_ramp_down(oob01, lo12, hi10);
+        vec3 sa = (upper ? K0 - Ka : Ka - K0) * er_lut_comp(er_lut_max, a);
+        if (er_lut_comp(sa, a) > 0.0)
+            s_sum += sa;
+    }
+    return w * er_lut_ramp_up(er_lut_spread3(s_sum), hi10, hi8);
 }
 vec3 er_lut_slope(vec3 c, vec3 axis, float d)
 {
+    if (!er_lut_all_finite(c) || (floatBitsToUint(d) & 0x7f800000u) == 0x7f800000u)
+        return vec3(0.0);
     float n = dot(axis, er_lut_max);
+    if (!(n > 0.0))
+        return vec3(0.0);
     vec3 e = axis / n;
-    vec3 s = (d > 0.0 ? er_lut_sample(c) - er_lut_sample(c - e)
-                      : er_lut_sample(c + e) - er_lut_sample(c)) * n;
+    vec3 a = er_lut_sample(c);
+    vec3 b = er_lut_sample(d > 0.0 ? c - e : c + e);
+    if (!er_lut_all_finite(a) || !er_lut_all_finite(b))
+        return vec3(0.0);
+    vec3 s = (d > 0.0 ? a - b : b - a) * n;
     // S4-H4: never extrapolate with a non-positive diagonal outer-cell slope (clipped/overshooting external .cube).
     return dot(s, axis) > 0.0 ? s : vec3(0.0);
 }
 vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
 {
-    if (all(equal(d, vec3(0.0))))
+    if (!er_lut_all_finite(c) || !er_lut_all_finite(d) || all(equal(d, vec3(0.0))))
         return vec3(0.0);
     vec3 g = clamp(c, 0.0, 1.0) * er_lut_max;
     vec3 base;
@@ -272,59 +415,114 @@ vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
         base = er_lut_slice_y(d.g > 0.0 ? er_lut_max.y : 0.0, g.xz);
     else
         base = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z : 0.0, g.xy);
-    vec3 delta = vec3(0.0);
-    bool clampR = false, clampG = false, clampB = false;
+    if (!er_lut_all_finite(base))
+        return vec3(0.0);
+    vec3 stepX = base, stepY = base, stepZ = base;
+    vec3 axX = vec3(0.0), axY = vec3(0.0), axZ = vec3(0.0);
     // S4-H4 + W23-NX-S3-M1: clamp non-positive diagonal outer-cell slopes to zero and prevent
-    // unclipped axes' negative off-diagonal gamut terms from pulling a clipped axis backwards across 0..1.
+    // negative off-diagonal gamut terms from pulling any active OOB axis backwards across 0..1.
     if (d.r != 0.0) {
-        vec3 stepS = er_lut_slice_x(d.r > 0.0 ? er_lut_max.x - 1.0 : 1.0, g.yz);
-        vec3 s = (d.r > 0.0 ? base - stepS : stepS - base) * er_lut_max.x;
-        if (s.r > 0.0) delta += d.r * s; else clampR = true;
+        stepX = er_lut_slice_x(d.r > 0.0 ? max(er_lut_max.x - 1.0, 0.0) : min(1.0, er_lut_max.x), g.yz);
+        if (er_lut_all_finite(stepX)) {
+            vec3 s = (d.r > 0.0 ? base - stepX : stepX - base) * er_lut_max.x;
+            if (s.r > 0.0) axX = d.r * s;
+        }
     }
     if (d.g != 0.0) {
-        vec3 stepS = er_lut_slice_y(d.g > 0.0 ? er_lut_max.y - 1.0 : 1.0, g.xz);
-        vec3 s = (d.g > 0.0 ? base - stepS : stepS - base) * er_lut_max.y;
-        if (s.g > 0.0) delta += d.g * s; else clampG = true;
+        stepY = er_lut_slice_y(d.g > 0.0 ? max(er_lut_max.y - 1.0, 0.0) : min(1.0, er_lut_max.y), g.xz);
+        if (er_lut_all_finite(stepY)) {
+            vec3 s = (d.g > 0.0 ? base - stepY : stepY - base) * er_lut_max.y;
+            if (s.g > 0.0) axY = d.g * s;
+        }
     }
     if (d.b != 0.0) {
-        vec3 stepS = er_lut_slice_z(d.b > 0.0 ? er_lut_max.z - 1.0 : 1.0, g.xy);
-        vec3 s = (d.b > 0.0 ? base - stepS : stepS - base) * er_lut_max.z;
-        if (s.b > 0.0) delta += d.b * s; else clampB = true;
+        stepZ = er_lut_slice_z(d.b > 0.0 ? max(er_lut_max.z - 1.0, 0.0) : min(1.0, er_lut_max.z), g.xy);
+        if (er_lut_all_finite(stepZ)) {
+            vec3 s = (d.b > 0.0 ? base - stepZ : stepZ - base) * er_lut_max.z;
+            if (s.b > 0.0) axZ = d.b * s;
+        }
     }
-    if (clampR) delta.r = d.r > 0.0 ? max(delta.r, 0.0) : min(delta.r, 0.0);
-    if (clampG) delta.g = d.g > 0.0 ? max(delta.g, 0.0) : min(delta.g, 0.0);
-    if (clampB) delta.b = d.b > 0.0 ? max(delta.b, 0.0) : min(delta.b, 0.0);
+    vec3 delta = axX + axY + axZ;
+    int posCount = (d.r > 0.0 ? 1 : 0) + (d.g > 0.0 ? 1 : 0) + (d.b > 0.0 ? 1 : 0);
+    int negCount = (d.r < 0.0 ? 1 : 0) + (d.g < 0.0 ? 1 : 0) + (d.b < 0.0 ? 1 : 0);
+    if (posCount >= 2 || negCount >= 2) {
+        bool upper = posCount >= 2;
+        float w = er_lut_clamped_gamut_weight(upper);
+        if (w > 0.0) {
+            vec3 d_hemi = upper ? max(d, vec3(0.0)) : min(d, vec3(0.0));
+            vec3 td = abs(d_hemi) * er_lut_max;
+            int a0 = 0, a1 = 1, a2 = 2;
+            if (er_lut_comp(td, a1) > er_lut_comp(td, a0)) { int t = a0; a0 = a1; a1 = t; }
+            if (er_lut_comp(td, a2) > er_lut_comp(td, a1)) { int t = a1; a1 = a2; a2 = t; }
+            if (er_lut_comp(td, a1) > er_lut_comp(td, a0)) { int t = a0; a0 = a1; a1 = t; }
+            float td0 = er_lut_comp(td, a0), td1 = er_lut_comp(td, a1), td2 = er_lut_comp(td, a2);
+            float stepSign = upper ? -1.0 : 1.0;
+            vec3 e0 = td0 > 0.0 ? er_lut_unit_step(a0, stepSign / er_lut_comp(er_lut_max, a0)) : vec3(0.0);
+            vec3 e1 = td1 > 0.0 ? er_lut_unit_step(a1, stepSign / er_lut_comp(er_lut_max, a1)) : vec3(0.0);
+            vec3 e2 = td2 > 0.0 ? er_lut_unit_step(a2, stepSign / er_lut_comp(er_lut_max, a2)) : vec3(0.0);
+            vec3 P0 = base;
+            vec3 P1 = td0 > 0.0 ? er_lut_pick3(a0, stepX, stepY, stepZ) : P0;
+            vec3 P2 = td1 > 0.0 ? er_lut_sample(c + e0 + e1) : P1;
+            vec3 P3 = td2 > 0.0 ? er_lut_sample(c + e0 + e1 + e2) : P2;
+            if (er_lut_all_finite(P1) && er_lut_all_finite(P2) && er_lut_all_finite(P3)) {
+                vec3 st0 = upper ? (P0 - P1) : (P1 - P0);
+                if (!(er_lut_comp(st0, a0) > 0.0)) st0 = vec3(0.0);
+                vec3 st1 = upper ? (P1 - P2) : (P2 - P1);
+                if (!(er_lut_comp(st1, a1) > 0.0)) st1 = vec3(0.0);
+                vec3 st2 = upper ? (P2 - P3) : (P3 - P2);
+                if (!(er_lut_comp(st2, a2) > 0.0)) st2 = vec3(0.0);
+                vec3 delta_hemi_fr = (upper ? 1.0 : -1.0) * (td0 * st0 + td1 * st1 + td2 * st2);
+                vec3 delta_hemi_ax = ((upper ? d.r > 0.0 : d.r < 0.0) ? axX : vec3(0.0)) +
+                                     ((upper ? d.g > 0.0 : d.g < 0.0) ? axY : vec3(0.0)) +
+                                     ((upper ? d.b > 0.0 : d.b < 0.0) ? axZ : vec3(0.0));
+                delta += w * (delta_hemi_fr - delta_hemi_ax);
+            }
+        }
+    }
+    if (d.r > 0.0) delta.r = max(delta.r, 0.0); else if (d.r < 0.0) delta.r = min(delta.r, 0.0);
+    if (d.g > 0.0) delta.g = max(delta.g, 0.0); else if (d.g < 0.0) delta.g = min(delta.g, 0.0);
+    if (d.b > 0.0) delta.b = max(delta.b, 0.0); else if (d.b < 0.0) delta.b = min(delta.b, 0.0);
     return delta;
 }
 )GLSL";
 		const char* const SCALED_AT_GLSL = R"GLSL(
-vec3 er_scaled_at(vec2 q)
+vec4 er_scaled_at(vec2 q)
 {
+    if (er_out_rect.z == 0.0 || er_out_rect.w == 0.0)
+        return vec4(0.5, 0.5, 0.5, 1.0);
     vec2 u = (q - er_out_rect.xy) / er_out_rect.zw;
+    if (!(u.x >= 0.0 && u.x <= 1.0 && u.y >= 0.0 && u.y <= 1.0))
+        return vec4(0.5, 0.5, 0.5, 1.0);
     vec2 s = er_scaled_rect.xy + u * er_scaled_rect.zw;
+    vec2 s0 = er_scaled_rect.xy, s1 = er_scaled_rect.xy + er_scaled_rect.zw;
     ivec2 size = textureSize(er_scaled, 0);
-    return texelFetch(er_scaled, clamp(ivec2(floor(s)), ivec2(0), size - 1), 0).rgb;
+    ivec2 smin = max(ivec2(floor(min(s0, s1))), ivec2(0));
+    ivec2 smax = min(max(ivec2(ceil(max(s0, s1))) - 1, smin), size - 1);
+    return texelFetch(er_scaled, clamp(ivec2(floor(s)), smin, smax), 0);
 }
 )GLSL";
 
 		const char* const LATE_LUT_BODY = R"GLSL(
-vec3 er_v = er_scaled_at(gl_FragCoord.xy);
+vec4 er_vs = er_scaled_at(gl_FragCoord.xy);
+vec3 er_v = (er_scaled_premul > 0.5 && er_vs.a > 1e-6) ? (er_vs.rgb / er_vs.a) : er_vs.rgb;
 vec3 er_c = clamp(er_v, 0.0, 1.0);
 vec3 er_d = er_v - er_c;
 color.rgb += er_lut_extrapolate_delta(er_c, er_d);
-color.a = 1.0;
 )GLSL";
 
 		// Audit 2026-10-16: the late restore after libplacebo's gamut
 		// mapping: the linear remainder (source primaries) through the matrix,
-		// added in the output's relative linear light.
+		// added in the output's relative linear light without sign-inverting
+		// off-diagonal cross-talk.
 		const char* const LATE_GAMUT_BODY = R"GLSL(
 vec3 er_r = er_remainder_at(gl_FragCoord.xy);
 if (any(notEqual(er_r, vec3(0.0)))) {
-    vec3 er_l = er_to_linear(color.rgb, er_out_kind, er_out_param) + er_matrix * er_r;
+    vec3 er_base_l = er_to_linear(color.rgb, er_out_kind, er_out_param);
+    vec3 er_r_pos = max(er_r, vec3(0.0));
+    vec3 er_r_neg = min(er_r, vec3(0.0));
+    vec3 er_l = max(er_base_l + er_matrix * er_r_pos, vec3(0.0)) + min(er_matrix * er_r_neg, vec3(0.0));
     color.rgb = er_from_linear(er_l, er_out_kind, er_out_param);
 }
-color.a = 1.0;
 )GLSL";
 
 		bool ContainsBt709(enum pl_color_primaries primaries)
@@ -349,11 +547,126 @@ color.a = 1.0;
 			return true;
 		}
 
+		bool AllFinite3(const float v[3])
+		{
+			return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
+		}
+
 		void LutAt(const LutView& lut, int r, int g, int b, float out[3])
 		{
 			const size_t index = (static_cast<size_t>(b) * lut.size[1] + g) * lut.size[0] + r;
 			for (int c = 0; c < 3; ++c)
 				out[c] = lut.data[index * 3 + c];
+		}
+
+		float Spread3(const float v[3])
+		{
+			const float hi = (std::max)(v[0], (std::max)(v[1], v[2]));
+			const float lo = (std::min)(v[0], (std::min)(v[1], v[2]));
+			return hi - lo;
+		}
+
+		float RampDown(float val, float lo, float hi)
+		{
+			return (std::min)((std::max)((hi - val) / (hi - lo), 0.0f), 1.0f);
+		}
+
+		float RampUp(float val, float lo, float hi)
+		{
+			return (std::min)((std::max)((val - lo) / (hi - lo), 0.0f), 1.0f);
+		}
+
+		float CornerClampedGamutWeight(const LutView& lut, bool upper)
+		{
+			constexpr float kLo12 = 1.0f / 4096.0f;
+			constexpr float kHi10 = 1.0f / 1024.0f;
+			constexpr float kHi8 = 1.0f / 256.0f;
+			const int ic[3] = {
+				upper ? lut.size[0] - 1 : 0,
+				upper ? lut.size[1] - 1 : 0,
+				upper ? lut.size[2] - 1 : 0
+			};
+			const int iopp[3] = {
+				upper ? 0 : lut.size[0] - 1,
+				upper ? 0 : lut.size[1] - 1,
+				upper ? 0 : lut.size[2] - 1
+			};
+			const int ii[3] = {
+				upper ? (std::max)(lut.size[0] - 2, 0) : (std::min)(1, lut.size[0] - 1),
+				upper ? (std::max)(lut.size[1] - 2, 0) : (std::min)(1, lut.size[1] - 1),
+				upper ? (std::max)(lut.size[2] - 2, 0) : (std::min)(1, lut.size[2] - 1)
+			};
+			float K0[3], Kopp[3], K1[3];
+			LutAt(lut, ic[0], ic[1], ic[2], K0);
+			LutAt(lut, iopp[0], iopp[1], iopp[2], Kopp);
+			LutAt(lut, ii[0], ii[1], ii[2], K1);
+			if (!AllFinite3(K0) || !AllFinite3(Kopp) || !AllFinite3(K1))
+				return 0.0f;
+			const float rail = upper ? 1.0f : 0.0f;
+			const float oppRail = upper ? 0.0f : 1.0f;
+			const float railDist = (std::max)(std::fabs(K0[0] - rail),
+				(std::max)(std::fabs(K0[1] - rail), std::fabs(K0[2] - rail)));
+			const float oppDist = (std::max)(std::fabs(Kopp[0] - oppRail),
+				(std::max)(std::fabs(Kopp[1] - oppRail), std::fabs(Kopp[2] - oppRail)));
+			float w = RampDown(railDist, kLo12, kHi10) *
+				RampDown(oppDist, kLo12, kHi10) *
+				RampDown(Spread3(K0), kLo12, kHi10) *
+				RampDown(Spread3(Kopp), kLo12, kHi10) *
+				RampDown(Spread3(K1), kLo12, kHi10);
+			if (w <= 0.0f)
+				return 0.0f;
+			float sSum[3] = { 0.0f, 0.0f, 0.0f };
+			for (int a = 0; a < 3; ++a)
+			{
+				int ia[3] = { ic[0], ic[1], ic[2] };
+				ia[a] = ii[a];
+				float Ka[3];
+				LutAt(lut, ia[0], ia[1], ia[2], Ka);
+				if (!AllFinite3(Ka))
+					return 0.0f;
+				const float hiKa = (std::max)(Ka[0], (std::max)(Ka[1], Ka[2]));
+				const float loKa = (std::min)(Ka[0], (std::min)(Ka[1], Ka[2]));
+				const float oob01 = (std::max)(0.0f, (std::max)(hiKa - 1.0f, -loKa));
+				w *= RampDown(oob01, kLo12, kHi10);
+				const float n = static_cast<float>(lut.size[a] - 1);
+				float sa[3];
+				for (int k = 0; k < 3; ++k)
+					sa[k] = (upper ? K0[k] - Ka[k] : Ka[k] - K0[k]) * n;
+				if (sa[a] > 0.0f)
+					for (int k = 0; k < 3; ++k)
+						sSum[k] += sa[k];
+			}
+			return w * RampUp(Spread3(sSum), kHi10, kHi8);
+		}
+
+		void LutSampleRaw(const LutView& lut, const float p[3], float out[3])
+		{
+			int i0[3];
+			float f[3];
+			for (int k = 0; k < 3; ++k)
+			{
+				const int last = lut.size[k] - 1;
+				const float g = (std::min)((std::max)(p[k], 0.0f), 1.0f) * static_cast<float>(last);
+				i0[k] = (std::min)(static_cast<int>(std::floor(g)), last - 1);
+				f[k] = g - static_cast<float>(i0[k]);
+			}
+			float corner[8][3];
+			for (int n = 0; n < 8; ++n)
+				LutAt(lut, i0[0] + (n & 1), i0[1] + ((n >> 1) & 1), i0[2] + ((n >> 2) & 1), corner[n]);
+			auto lerpExact = [](float a, float b, float t) -> float
+			{
+				return t <= 0.0f ? a : (t >= 1.0f ? b : a + (b - a) * t);
+			};
+			for (int c = 0; c < 3; ++c)
+			{
+				const float x00 = lerpExact(corner[0][c], corner[1][c], f[0]);
+				const float x10 = lerpExact(corner[2][c], corner[3][c], f[0]);
+				const float x01 = lerpExact(corner[4][c], corner[5][c], f[0]);
+				const float x11 = lerpExact(corner[6][c], corner[7][c], f[0]);
+				const float y0 = lerpExact(x00, x10, f[1]);
+				const float y1 = lerpExact(x01, x11, f[1]);
+				out[c] = lerpExact(y0, y1, f[2]);
+			}
 		}
 
 		float TransferKindValue(const Transfer& t) { return static_cast<float>(static_cast<int>(t.kind)); }
@@ -482,7 +795,7 @@ color.a = 1.0;
 		switch (t.kind)
 		{
 		case TransferKind::Power:
-			r = std::pow(a, 1.0 / t.param);
+			r = std::pow(a, 1.0 / (std::max)(static_cast<double>(t.param), 1e-6));
 			break;
 		case TransferKind::Bt1886:
 		{
@@ -601,38 +914,30 @@ color.a = 1.0;
 
 	void LutSample(const LutView& lut, const float p[3], float out[3])
 	{
-		int i0[3];
-		float f[3];
+		if (!lut.data || lut.size[0] < 2 || lut.size[1] < 2 || lut.size[2] < 2 || !AllFinite3(p))
+		{
+			out[0] = out[1] = out[2] = 0.0f;
+			return;
+		}
+		LutSampleRaw(lut, p, out);
 		for (int k = 0; k < 3; ++k)
-		{
-			const int last = lut.size[k] - 1;
-			const float g = (std::min)((std::max)(p[k], 0.0f), 1.0f) * static_cast<float>(last);
-			i0[k] = (std::min)(static_cast<int>(std::floor(g)), last - 1);
-			f[k] = g - static_cast<float>(i0[k]);
-		}
-		float corner[8][3];
-		for (int n = 0; n < 8; ++n)
-			LutAt(lut, i0[0] + (n & 1), i0[1] + ((n >> 1) & 1), i0[2] + ((n >> 2) & 1), corner[n]);
-		for (int c = 0; c < 3; ++c)
-		{
-			const float x00 = corner[0][c] + (corner[1][c] - corner[0][c]) * f[0];
-			const float x10 = corner[2][c] + (corner[3][c] - corner[2][c]) * f[0];
-			const float x01 = corner[4][c] + (corner[5][c] - corner[4][c]) * f[0];
-			const float x11 = corner[6][c] + (corner[7][c] - corner[6][c]) * f[0];
-			const float y0 = x00 + (x10 - x00) * f[1];
-			const float y1 = x01 + (x11 - x01) * f[1];
-			out[c] = y0 + (y1 - y0) * f[2];
-		}
+			if (!std::isfinite(out[k]))
+				out[k] = 0.0f;
 	}
 
 	void LutEdgeSlope(const LutView& lut, const float c[3], int axis, bool upper, float out[3])
 	{
+		out[0] = out[1] = out[2] = 0.0f;
+		if (!lut.data || axis < 0 || axis > 2 || lut.size[axis] < 2 || !AllFinite3(c))
+			return;
 		const float n = static_cast<float>(lut.size[axis] - 1);
 		float q[3] = { c[0], c[1], c[2] };
 		q[axis] += upper ? -1.0f / n : 1.0f / n;
 		float a[3], b[3];
-		LutSample(lut, c, a);
-		LutSample(lut, q, b);
+		LutSampleRaw(lut, c, a);
+		LutSampleRaw(lut, q, b);
+		if (!AllFinite3(a) || !AllFinite3(b))
+			return;
 		for (int k = 0; k < 3; ++k)
 			out[k] = (upper ? a[k] - b[k] : b[k] - a[k]) * n;
 		// S4-H4: never extrapolate with a non-positive diagonal outer-cell slope (matches er_lut_extrapolate_delta).
@@ -642,37 +947,138 @@ color.a = 1.0;
 
 	void LutExtrapolate(const LutView& lut, const float v[3], float out[3])
 	{
-		float c[3];
+		if (!lut.data || lut.size[0] < 2 || lut.size[1] < 2 || lut.size[2] < 2 || !AllFinite3(v))
+		{
+			out[0] = out[1] = out[2] = 0.0f;
+			return;
+		}
+		float c[3], d[3], nmax[3];
 		for (int k = 0; k < 3; ++k)
+		{
 			c[k] = (std::min)((std::max)(v[k], 0.0f), 1.0f);
-		LutSample(lut, c, out);
-		float delta[3] = { 0.0f, 0.0f, 0.0f };
-		bool clamped[3] = { false, false, false };
+			d[k] = v[k] - c[k];
+			nmax[k] = static_cast<float>(lut.size[k] - 1);
+		}
+		LutSampleRaw(lut, c, out);
+		if (!AllFinite3(out))
+		{
+			out[0] = out[1] = out[2] = 0.0f;
+			return;
+		}
+		if (d[0] == 0.0f && d[1] == 0.0f && d[2] == 0.0f)
+			return;
+
+		float stepPts[3][3] = {
+			{ out[0], out[1], out[2] },
+			{ out[0], out[1], out[2] },
+			{ out[0], out[1], out[2] }
+		};
+		float axTerms[3][3] = {};
 		for (int axis = 0; axis < 3; ++axis)
 		{
-			const float d = v[axis] - c[axis];
-			if (d == 0.0f)
+			if (d[axis] == 0.0f)
+				continue;
+			float q[3] = { c[0], c[1], c[2] };
+			q[axis] += (d[axis] > 0.0f ? -1.0f : 1.0f) / nmax[axis];
+			LutSampleRaw(lut, q, stepPts[axis]);
+			if (!AllFinite3(stepPts[axis]))
 				continue;
 			float slope[3];
-			LutEdgeSlope(lut, c, axis, d > 0.0f, slope);
-			if (!(slope[axis] > 0.0f))
-			{
-				clamped[axis] = true;
-				continue;
-			}
 			for (int k = 0; k < 3; ++k)
-				delta[k] += d * slope[k];
+				slope[k] = (d[axis] > 0.0f ? out[k] - stepPts[axis][k] : stepPts[axis][k] - out[k]) * nmax[axis];
+			if (slope[axis] > 0.0f)
+				for (int k = 0; k < 3; ++k)
+					axTerms[axis][k] = d[axis] * slope[k];
 		}
-		// W23-NX-S3-M1: prevent unclipped axes' negative off-diagonal gamut terms from pulling a clipped axis backwards across 0..1.
+		float delta[3] = {
+			axTerms[0][0] + axTerms[1][0] + axTerms[2][0],
+			axTerms[0][1] + axTerms[1][1] + axTerms[2][1],
+			axTerms[0][2] + axTerms[1][2] + axTerms[2][2]
+		};
+
+		const int posCount = (d[0] > 0.0f ? 1 : 0) + (d[1] > 0.0f ? 1 : 0) + (d[2] > 0.0f ? 1 : 0);
+		const int negCount = (d[0] < 0.0f ? 1 : 0) + (d[1] < 0.0f ? 1 : 0) + (d[2] < 0.0f ? 1 : 0);
+		if (posCount >= 2 || negCount >= 2)
+		{
+			const bool upper = posCount >= 2;
+			const float w = CornerClampedGamutWeight(lut, upper);
+			if (w > 0.0f)
+			{
+				float td[3];
+				for (int k = 0; k < 3; ++k)
+				{
+					const float dHemi = upper ? (std::max)(d[k], 0.0f) : (std::min)(d[k], 0.0f);
+					td[k] = std::fabs(dHemi) * nmax[k];
+				}
+				int a0 = 0, a1 = 1, a2 = 2;
+				if (td[a1] > td[a0]) std::swap(a0, a1);
+				if (td[a2] > td[a1]) std::swap(a1, a2);
+				if (td[a1] > td[a0]) std::swap(a0, a1);
+
+				const float stepSign = upper ? -1.0f : 1.0f;
+				float e0[3] = {}, e1[3] = {}, e2[3] = {};
+				if (td[a0] > 0.0f) e0[a0] = stepSign / nmax[a0];
+				if (td[a1] > 0.0f) e1[a1] = stepSign / nmax[a1];
+				if (td[a2] > 0.0f) e2[a2] = stepSign / nmax[a2];
+
+				const float* const P0 = out;
+				const float* const P1 = td[a0] > 0.0f ? stepPts[a0] : P0;
+				float p2Buf[3] = { P1[0], P1[1], P1[2] };
+				if (td[a1] > 0.0f)
+				{
+					const float q2[3] = { c[0] + e0[0] + e1[0], c[1] + e0[1] + e1[1], c[2] + e0[2] + e1[2] };
+					LutSampleRaw(lut, q2, p2Buf);
+				}
+				float p3Buf[3] = { p2Buf[0], p2Buf[1], p2Buf[2] };
+				if (td[a2] > 0.0f)
+				{
+					const float q3[3] = {
+						c[0] + e0[0] + e1[0] + e2[0],
+						c[1] + e0[1] + e1[1] + e2[1],
+						c[2] + e0[2] + e1[2] + e2[2]
+					};
+					LutSampleRaw(lut, q3, p3Buf);
+				}
+				if (AllFinite3(P1) && AllFinite3(p2Buf) && AllFinite3(p3Buf))
+				{
+					float st0[3], st1[3], st2[3];
+					for (int k = 0; k < 3; ++k)
+					{
+						st0[k] = upper ? (P0[k] - P1[k]) : (P1[k] - P0[k]);
+						st1[k] = upper ? (P1[k] - p2Buf[k]) : (p2Buf[k] - P1[k]);
+						st2[k] = upper ? (p2Buf[k] - p3Buf[k]) : (p3Buf[k] - p2Buf[k]);
+					}
+					if (!(st0[a0] > 0.0f)) st0[0] = st0[1] = st0[2] = 0.0f;
+					if (!(st1[a1] > 0.0f)) st1[0] = st1[1] = st1[2] = 0.0f;
+					if (!(st2[a2] > 0.0f)) st2[0] = st2[1] = st2[2] = 0.0f;
+					const float signHemi = upper ? 1.0f : -1.0f;
+					for (int k = 0; k < 3; ++k)
+					{
+						const float fr = signHemi * (td[a0] * st0[k] + td[a1] * st1[k] + td[a2] * st2[k]);
+						float ax = 0.0f;
+						for (int a = 0; a < 3; ++a)
+							if (upper ? d[a] > 0.0f : d[a] < 0.0f)
+								ax += axTerms[a][k];
+						delta[k] += w * (fr - ax);
+					}
+				}
+			}
+		}
+
+		// W23-NX-S3-M1: prevent negative off-diagonal gamut terms from pulling any active OOB axis backwards across 0..1.
 		for (int k = 0; k < 3; ++k)
 		{
-			if (!clamped[k])
-				continue;
-			const float d = v[k] - c[k];
-			delta[k] = d > 0.0f ? (std::max)(delta[k], 0.0f) : (std::min)(delta[k], 0.0f);
+			if (d[k] > 0.0f)
+				delta[k] = (std::max)(delta[k], 0.0f);
+			else if (d[k] < 0.0f)
+				delta[k] = (std::min)(delta[k], 0.0f);
 		}
 		for (int k = 0; k < 3; ++k)
+		{
 			out[k] += delta[k];
+			if (!std::isfinite(out[k]))
+				out[k] = 0.0f;
+		}
 	}
 
 	const char* LutSlopeGlsl()
@@ -898,12 +1304,14 @@ color.a = 1.0;
 		self->gpu = params->gpu;
 		const float convertGamma = self->decision.convertGamma ? 1.0f : 0.0f;
 		const float convertPrimaries = self->decision.convertPrimaries ? 1.0f : 0.0f;
+		const float gamutClip = self->decision.gamutClip ? 1.0f : 0.0f;
 		const float sourceKind = TransferKindValue(self->decision.source);
 		const float outputKind = TransferKindValue(self->decision.output);
 		const float linearRemainder = self->decision.libplaceboMapsPrimaries ? 1.0f : 0.0f;
+		const float premul = params->repr.alpha == PL_ALPHA_PREMULTIPLIED ? 1.0f : 0.0f;
 		if (onePass)
 		{
-			if (self->RunCarryOnePass(params, convertGamma, convertPrimaries, sourceKind, outputKind, linearRemainder))
+			if (self->RunCarryOnePass(params, convertGamma, convertPrimaries, sourceKind, outputKind, linearRemainder, premul))
 			{
 				++self->carryOnePassFrames;
 				self->carryRect = params->rect;
@@ -931,14 +1339,16 @@ color.a = 1.0;
 			pl_sample_src src{};
 			src.tex = params->tex;
 			src.components = 4;
-			const pl_shader_var variables[10] = {
+			const pl_shader_var variables[12] = {
 				{ pl_var_float("er_convert_gamma"), &convertGamma, true },
 				{ pl_var_float("er_convert_primaries"), &convertPrimaries, true },
+				{ pl_var_float("er_gamut_clip"), &gamutClip, true },
 				{ pl_var_float("er_src_kind"), &sourceKind, true },
 				{ pl_var_float("er_src_param"), &self->decision.source.param, true },
 				{ pl_var_float("er_out_kind"), &outputKind, true },
 				{ pl_var_float("er_out_param"), &self->decision.output.param, true },
 				{ pl_var_float("er_linear_remainder"), &linearRemainder, true },
+				{ pl_var_float("er_premul"), &premul, true },
 				{ pl_var_mat3("er_matrix"), self->decision.matrix, true },
 				{ pl_var_vec3("er_src_bt"), srcBt, true },
 				{ pl_var_vec3("er_out_bt"), outBt, true } };
@@ -948,7 +1358,7 @@ color.a = 1.0;
 			custom.input = PL_SHADER_SIG_COLOR;
 			custom.output = PL_SHADER_SIG_COLOR;
 			custom.variables = variables;
-			custom.num_variables = 10;
+			custom.num_variables = 12;
 			custom.body = CARRY_BODY;
 			if (!pl_shader_sample_direct(sh, &src) || !pl_shader_custom(sh, &custom))
 			{
@@ -974,23 +1384,26 @@ color.a = 1.0;
 
 	bool Hooks::RunCarryOnePass(const pl_hook_params* params, const float& convertGamma,
 		const float& convertPrimaries, const float& sourceKind, const float& outputKind,
-		const float& linearRemainder)
+		const float& linearRemainder, const float& premul)
 	{
 		pl_shader sh = pl_dispatch_begin(params->dispatch);
 		pl_sample_src src{};
 		src.tex = params->tex;
 		src.components = 4;
+		const float gamutClip = decision.gamutClip ? 1.0f : 0.0f;
 		float srcBt[3], outBt[3];
 		Bt1886Constants(decision.source, srcBt);
 		Bt1886Constants(decision.output, outBt);
-		const pl_shader_var variables[10] = {
+		const pl_shader_var variables[12] = {
 			{ pl_var_float("er_convert_gamma"), &convertGamma, true },
 			{ pl_var_float("er_convert_primaries"), &convertPrimaries, true },
+			{ pl_var_float("er_gamut_clip"), &gamutClip, true },
 			{ pl_var_float("er_src_kind"), &sourceKind, true },
 			{ pl_var_float("er_src_param"), &decision.source.param, true },
 			{ pl_var_float("er_out_kind"), &outputKind, true },
 			{ pl_var_float("er_out_param"), &decision.output.param, true },
 			{ pl_var_float("er_linear_remainder"), &linearRemainder, true },
+			{ pl_var_float("er_premul"), &premul, true },
 			{ pl_var_mat3("er_matrix"), decision.matrix, true },
 			{ pl_var_vec3("er_src_bt"), srcBt, true },
 			{ pl_var_vec3("er_out_bt"), outBt, true } };
@@ -1005,7 +1418,7 @@ color.a = 1.0;
 		custom.input = PL_SHADER_SIG_COLOR;
 		custom.output = PL_SHADER_SIG_COLOR;
 		custom.variables = variables;
-		custom.num_variables = 10;
+		custom.num_variables = 12;
 		custom.descriptors = &out;
 		custom.num_descriptors = 1;
 		custom.body = CachedCarryOnePassBody().c_str();
@@ -1055,7 +1468,7 @@ color.a = 1.0;
 
 	// The restore on a shader: libplacebo's own delinearize when the stage
 	// is linear, then the offset back and the primaries matrix.
-	bool Hooks::AppendRestore(pl_shader sh, pl_color_space& color, const pl_rect2df& rect) const
+	bool Hooks::AppendRestore(pl_shader sh, pl_color_space& color, const pl_rect2df& rect, bool premul) const
 	{
 		if (!remainder)
 			return false;
@@ -1069,9 +1482,11 @@ color.a = 1.0;
 		}
 		const float outRect[4] = { rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0 };
 		const float carry[4] = { carryRect.x0, carryRect.y0, carryRect.x1 - carryRect.x0, carryRect.y1 - carryRect.y0 };
-		const pl_shader_var variables[2] = {
+		const float premulFlag = premul ? 1.0f : 0.0f;
+		const pl_shader_var variables[3] = {
 			{ pl_var_vec4("er_out_rect"), outRect, true },
-			{ pl_var_vec4("er_carry_rect"), carry, true } };
+			{ pl_var_vec4("er_carry_rect"), carry, true },
+			{ pl_var_float("er_premul"), &premulFlag, true } };
 		pl_shader_desc remainderDesc{};
 		remainderDesc.desc.name = "er_remainder";
 		remainderDesc.desc.type = PL_DESC_SAMPLED_TEX;
@@ -1086,7 +1501,7 @@ color.a = 1.0;
 		custom.descriptors = &remainderDesc;
 		custom.num_descriptors = 1;
 		custom.variables = variables;
-		custom.num_variables = 2;
+		custom.num_variables = 3;
 		custom.body = RESTORE_BODY;
 		return pl_shader_custom(sh, &custom);
 	}
@@ -1103,16 +1518,15 @@ color.a = 1.0;
 			return Failure();
 		}
 		pl_color_space color = params->color;
-		if (!self->AppendRestore(params->sh, color, params->rect))
+		if (!self->AppendRestore(params->sh, color, params->rect, params->repr.alpha == PL_ALPHA_PREMULTIPLIED))
 			return Failure();
 		++self->applied;
 		pl_hook_res res{};
 		res.output = PL_HOOK_SIG_COLOR;
 		res.sh = params->sh;
 		res.repr = params->repr;
-		res.repr.alpha = PL_ALPHA_NONE;
 		res.color = color;
-		res.components = 3;
+		res.components = params->components > 0 ? params->components : 4;
 		res.rect = params->rect;
 		return res;
 	}
@@ -1123,6 +1537,7 @@ color.a = 1.0;
 		gpu = nullptr;
 		clipped = remainder = restoreTex = lateTex = lutTex = nullptr;
 		scaledValid = false;
+		scaledPremultiplied = false;
 		lutSignature = 0;
 		lutData = nullptr;
 		lutSize[0] = lutSize[1] = lutSize[2] = 0;
@@ -1178,7 +1593,8 @@ color.a = 1.0;
 		src.tex = params->tex;
 		src.components = 4;
 		pl_color_space color = params->color;
-		if (!pl_shader_sample_direct(sh, &src) || !self->AppendRestore(sh, color, params->rect))
+		const bool premul = params->repr.alpha == PL_ALPHA_PREMULTIPLIED;
+		if (!pl_shader_sample_direct(sh, &src) || !self->AppendRestore(sh, color, params->rect, premul))
 		{
 			pl_dispatch_abort(params->dispatch, &sh);
 			return Failure();
@@ -1192,13 +1608,13 @@ color.a = 1.0;
 		// Audit 2026-10-16: the late LUT restore reads v back from here.
 		self->scaledRect = params->rect;
 		self->scaledValid = true;
+		self->scaledPremultiplied = premul;
 		pl_hook_res res{};
 		res.output = PL_HOOK_SIG_TEX;
 		res.tex = self->restoreTex;
 		res.repr = params->repr;
-		res.repr.alpha = PL_ALPHA_NONE;
 		res.color = color;
-		res.components = 3;
+		res.components = params->components > 0 ? params->components : 4;
 		res.rect = params->rect;
 		return res;
 	}
@@ -1246,6 +1662,10 @@ color.a = 1.0;
 			return true;
 		if (lutTex)
 			pl_tex_destroy(gpu, &lutTex);
+		lutSignature = 0;
+		lutData = nullptr;
+		lutSize[0] = lutSize[1] = lutSize[2] = 0;
+		lutClampedBoundarySlopes = 0;
 		CarryableLut3dUpload upload;
 		if (!PrepareCarryableLut3dUpload(gpu, lut, upload))
 			return false;
@@ -1265,7 +1685,7 @@ color.a = 1.0;
 	// the LUT's edge slope; gamut mode: the linear remainder through the
 	// matrix after libplacebo's gamut mapping.
 	// The late restore's shader, appended to VP's pass over the stage's texture.
-	bool Hooks::AppendLate(pl_shader sh, const pl_rect2df& rect) const
+	bool Hooks::AppendLate(pl_shader sh, const pl_rect2df& rect, bool outputPremul) const
 	{
 		const bool lutMode = decision.lut != nullptr;
 		const float outRect[4] = { rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0 };
@@ -1274,6 +1694,7 @@ color.a = 1.0;
 		const float carry[4] = { carryRect.x0, carryRect.y0, carryRect.x1 - carryRect.x0, carryRect.y1 - carryRect.y0 };
 		const float lutMax[3] = { static_cast<float>(lutSize[0] - 1), static_cast<float>(lutSize[1] - 1),
 			static_cast<float>(lutSize[2] - 1) };
+		const float scaledPremulFlag = (scaledPremultiplied && !outputPremul) ? 1.0f : 0.0f;
 		const float outputKind = TransferKindValue(decision.output);
 		float outBt[3];
 		Bt1886Constants(decision.output, outBt);
@@ -1288,6 +1709,7 @@ color.a = 1.0;
 			header = kLutLateHeader.c_str();
 			variables[numVariables++] = { pl_var_vec4("er_scaled_rect"), scaled, true };
 			variables[numVariables++] = { pl_var_vec3("er_lut_max"), lutMax, true };
+			variables[numVariables++] = { pl_var_float("er_scaled_premul"), &scaledPremulFlag, true };
 			pl_shader_desc& s = descriptors[numDescriptors++];
 			s.desc.name = "er_scaled";
 			s.desc.type = PL_DESC_SAMPLED_TEX;
@@ -1376,7 +1798,7 @@ color.a = 1.0;
 		pl_sample_src src{};
 		src.tex = params->tex;
 		src.components = 4;
-		if (!pl_shader_sample_direct(sh, &src) || !self->AppendLate(sh, params->rect))
+		if (!pl_shader_sample_direct(sh, &src) || !self->AppendLate(sh, params->rect, params->repr.alpha == PL_ALPHA_PREMULTIPLIED))
 		{
 			pl_dispatch_abort(params->dispatch, &sh);
 			return Failure();
@@ -1391,9 +1813,8 @@ color.a = 1.0;
 		res.output = PL_HOOK_SIG_TEX;
 		res.tex = self->lateTex;
 		res.repr = params->repr;
-		res.repr.alpha = PL_ALPHA_NONE;
 		res.color = params->color;
-		res.components = 3;
+		res.components = params->components > 0 ? params->components : 4;
 		res.rect = params->rect;
 		return res;
 	}

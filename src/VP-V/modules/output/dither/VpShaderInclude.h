@@ -34,8 +34,8 @@ namespace CustomHookChain
     // there is nothing to expand (the source is then untouched).
     inline bool ExpandVpIncludes(std::string& source, std::string& reason)
     {
-        static const char kPrefix[] = "// VP_INCLUDE ";
-        const size_t prefixLength = sizeof(kPrefix) - 1;
+        static const char kDirective[] = "// VP_INCLUDE";
+        const size_t directiveLength = sizeof(kDirective) - 1;
         std::string out;
         bool expanded = false;
         size_t start = 0;
@@ -48,9 +48,20 @@ namespace CustomHookChain
             size_t contentEnd = end;
             const bool crlf = contentEnd > start && source[contentEnd - 1] == '\r';
             if (crlf) --contentEnd;
-            if (contentEnd - start > prefixLength && source.compare(start, prefixLength, kPrefix) == 0)
+            size_t trimmedStart = start;
+            while (trimmedStart < contentEnd && (source[trimmedStart] == ' ' || source[trimmedStart] == '\t'))
+                ++trimmedStart;
+            const size_t trimmedLen = contentEnd - trimmedStart;
+            if (trimmedLen >= directiveLength &&
+                source.compare(trimmedStart, directiveLength, kDirective) == 0 &&
+                (trimmedLen == directiveLength ||
+                    source[trimmedStart + directiveLength] == ' ' ||
+                    source[trimmedStart + directiveLength] == '\t'))
             {
-                std::string id = source.substr(start + prefixLength, contentEnd - start - prefixLength);
+                size_t idStart = trimmedStart + directiveLength;
+                while (idStart < contentEnd && (source[idStart] == ' ' || source[idStart] == '\t'))
+                    ++idStart;
+                std::string id = source.substr(idStart, contentEnd - idStart);
                 while (!id.empty() && (id.back() == ' ' || id.back() == '\t')) id.pop_back();
                 std::string text;
                 if (!VpIncludeText(id, text))

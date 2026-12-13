@@ -316,8 +316,11 @@ namespace RenderAhead
 	//   Without f.matchedRatePlan, a rendered and submitted frame ends the chain as before.
 	// Then the present bookkeeping: the statistics' latest present is kept as a main
 	// present's refresh unless it is an extra or already the newest kept (idempotent:
-	// a second note of the same present changes nothing).
-	inline AfterPresentResult PresenterAfterPresent(Presenter& p, const AfterPresentFacts& f, IDXGISwapChain* native)
+	// a second note of the same present changes nothing). When preReadStats is provided by
+	// PresenterExtension::OnAfterPresent, reuses that single GetFrameStatistics sample instead
+	// of reading DXGI a second time.
+	inline AfterPresentResult PresenterAfterPresent(Presenter& p, const AfterPresentFacts& f, IDXGISwapChain* native,
+		const PresentStatistics* preReadStats = nullptr)
 	{
 		AfterPresentResult r;
 		if (f.originalPathway || p.originalPathway)   // the host's fact or the Presenter's (PHASE1 SetOriginalPathway)
@@ -366,7 +369,7 @@ namespace RenderAhead
 		r.committed = p.committed;
 		r.estimatedLeadMs = p.estimatedLeadMs.load(std::memory_order_relaxed);
 
-		r.statistics = ReadPresentStatistics(native);
+		r.statistics = preReadStats ? *preReadStats : ReadPresentStatistics(native);
 		if (r.statistics.available)
 		{
 			p.NoteIdsSwapchain(native);

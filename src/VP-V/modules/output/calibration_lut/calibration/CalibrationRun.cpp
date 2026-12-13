@@ -8,6 +8,7 @@
 #include <VideoProcessor-ConfigCore/ConfigEditorCore.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -87,6 +88,7 @@ namespace Calibration
 				else if (c == '>') out += "&gt;";
 				else if (c == '&') out += "&amp;";
 				else if (c == '"') out += "&quot;";
+				else if (c == '\'') out += "&#39;";
 				else out.push_back(c);
 			}
 			return out;
@@ -145,12 +147,64 @@ namespace Calibration
 
 	bool WriteTextFile(const std::string& path, const std::string& text, std::string& error)
 	{
+		if (path.empty()) { error = "could not write empty path"; return false; }
 		if (!CreateFolders(FolderOf(path), error)) return false;
-		std::ofstream file(Wide(path).c_str(), std::ios::binary | std::ios::trunc);
-		if (!file) { error = "could not write " + path; return false; }
-		file.write(text.data(), static_cast<std::streamsize>(text.size()));
-		if (!file) { error = "could not write " + path; return false; }
+		static std::atomic<unsigned long> tempSeq{ 0 };
+		const unsigned long seq = ++tempSeq;
+#ifdef _WIN32
+		const std::wstring widePath = Wide(path);
+		const std::wstring tempPath = widePath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq);
+		const HANDLE handle = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle == INVALID_HANDLE_VALUE)
+		{
+			error = "could not write " + path;
+			return false;
+		}
+		size_t offset = 0;
+		bool ok = true;
+		while (offset < text.size())
+		{
+			const DWORD chunk = static_cast<DWORD>((std::min)(text.size() - offset, static_cast<size_t>(1u << 20)));
+			DWORD written = 0;
+			if (!WriteFile(handle, text.data() + offset, chunk, &written, nullptr) || written != chunk)
+			{
+				ok = false;
+				break;
+			}
+			offset += written;
+		}
+		if (ok && !FlushFileBuffers(handle)) ok = false;
+		CloseHandle(handle);
+		if (!ok || !MoveFileExW(tempPath.c_str(), widePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			DeleteFileW(tempPath.c_str());
+			error = "could not write " + path;
+			return false;
+		}
 		return true;
+#else
+		const std::string tempPath = path + ".tmp." + std::to_string(seq);
+		{
+			std::ofstream file(tempPath.c_str(), std::ios::binary | std::ios::trunc);
+			if (!file) { error = "could not write " + path; return false; }
+			file.write(text.data(), static_cast<std::streamsize>(text.size()));
+			file.flush();
+			if (!file)
+			{
+				file.close();
+				std::remove(tempPath.c_str());
+				error = "could not write " + path;
+				return false;
+			}
+		}
+		if (std::rename(tempPath.c_str(), path.c_str()) != 0)
+		{
+			std::remove(tempPath.c_str());
+			error = "could not write " + path;
+			return false;
+		}
+		return true;
+#endif
 	}
 
 	bool AppendJournal(const std::string& path, const std::string& line, std::string& error)

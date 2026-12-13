@@ -297,6 +297,9 @@ namespace Hdr10PlusParser
 				return Fail(status, Error::Truncated, br.BitsConsumed(), "truncated tone_mapping_flag");
 			if (toneMappingFlag != 0u)
 			{
+				if (targetMaxLuma == 0u)
+					return Fail(status, Error::OutOfRangeValue, br.BitsConsumed(),
+						"tone_mapping_flag == 1 requires targeted_system_display_maximum_luminance > 0");
 				uint32_t kneeXRaw = 0u;
 				uint32_t kneeYRaw = 0u;
 				uint32_t numAnchors = 0u;
@@ -391,6 +394,9 @@ namespace Hdr10PlusParser
 			return Fail(status, Error::OutOfRangeValue, 0u, "fractionBrightPixels out of [0, 1]");
 		if (meta.toneMapping)
 		{
+			if (!(meta.targetedSystemDisplayMaximumLuminance > 0.0))
+				return Fail(status, Error::OutOfRangeValue, 0u,
+					"toneMapping requires targetedSystemDisplayMaximumLuminance > 0");
 			if (!InUnitRange(meta.kneePointX) || !InUnitRange(meta.kneePointY))
 				return Fail(status, Error::OutOfRangeValue, 0u, "kneePointX/Y out of [0, 1]");
 			for (uint32_t i = 0u; i < meta.numBezierAnchors; ++i)

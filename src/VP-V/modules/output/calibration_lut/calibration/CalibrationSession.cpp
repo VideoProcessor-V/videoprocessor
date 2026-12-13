@@ -727,6 +727,7 @@ namespace Calibration
 		int written = 0;
 		for (int s = 0; s < 3; ++s)
 		{
+			slotWritten[s] = false;
 			TargetOptions o = base;
 			o.primaries = SlotPrimaries(static_cast<LutSlot>(s));
 			std::string slotError;
@@ -736,6 +737,12 @@ namespace Calibration
 				continue;
 			}
 			luts[s] = BuildLut(model, targets[s], lutOptions);
+			if (luts[s].failedNodes > 0)
+			{
+				notes += std::string(SlotConfigKey(static_cast<LutSlot>(s))) + ": " +
+					std::to_string(luts[s].failedNodes) + " LUT node(s) failed to converge\n";
+				continue;
+			}
 			std::vector<std::string> comments = {
 				"VideoProcessor automatic calibration " + stamp.Format(),
 				"display: " + SanitizeDisplayName(environment.displayName.empty() ? std::string("display") : environment.displayName),

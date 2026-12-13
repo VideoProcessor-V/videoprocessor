@@ -50,10 +50,10 @@ namespace Cam16
 	double Uncompress(double fl, double ra)
 	{
 		const double d = ra - 0.1;
-		const double ad = std::fabs(d);
+		const double ad = (std::min)(std::fabs(d), 400.0);
 		const double den = 400.0 - ad;
 		const double p = std::pow(27.13 * ad / (den > 1e-12 ? den : 1e-12), 1.0 / 0.42);
-		const double v = 100.0 / fl * p;
+		const double v = (std::min)(100.0 / (std::max)(fl, 1e-12) * p, 1e30);
 		return d < 0.0 ? -v : v;
 	}
 
@@ -86,15 +86,17 @@ namespace Cam16
 		const double ra = Compress(p.fl, p.dc[0] * r[0]);
 		const double ga = Compress(p.fl, p.dc[1] * r[1]);
 		const double ba = Compress(p.fl, p.dc[2] * r[2]);
-		const double a = ra - 12.0 * ga / 11.0 + ba / 11.0;
+		const double a = (ra - ga) + (ba - ga) / 11.0;
 		const double b = (ra + ga - 2.0 * ba) / 9.0;
 		const double aa = (2.0 * ra + ga + 0.05 * ba - 0.305) * p.nbb;
 		Appearance o;
-		double hDeg = std::atan2(b, a) * 180.0 / kPi;
+		double hDeg = (a == 0.0 && b == 0.0) ? 0.0 : (std::atan2(b, a) * 180.0 / kPi);
 		if (hDeg < 0.0)
 			hDeg += 360.0;
+		if (hDeg >= 360.0)
+			hDeg = 0.0;
 		o.h = hDeg;
-		const double ratio = (std::max)(aa / p.aw, 0.0);
+		const double ratio = (std::max)(aa / (std::max)(p.aw, 1e-12), 0.0);
 		o.J = 100.0 * std::pow(ratio, p.c * p.z);
 		const double denom = ra + ga + 1.05 * ba;
 		const double et = Eccentricity(hDeg * kPi / 180.0);
@@ -106,39 +108,47 @@ namespace Cam16
 
 	Vec3 Inverse(const Prepared& p, double J, double M, double hDeg)
 	{
-		const double C = M / std::pow(p.fl, 0.25);
+		const double C = M / (std::max)(std::pow((std::max)(p.fl, 1e-12), 0.25), 1e-12);
 		const double jr = (std::max)(J, 0.0) / 100.0;
 		const double k = std::sqrt(jr) * std::pow(1.64 - std::pow(0.29, p.n), 0.73);
 		const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
 		const double hr = hDeg * kPi / 180.0;
 		const double et = Eccentricity(hr);
-		const double aa = p.aw * std::pow(jr, 1.0 / (p.c * p.z));
+		const double aa = p.aw * std::pow(jr, 1.0 / (std::max)(p.c * p.z, 1e-12));
 		const double p1 = (t > 1e-12) ? (50000.0 / 13.0 * p.nc * p.nbb * et) / t : 0.0;
-		const double p2 = aa / p.nbb + 0.305;
+		const double p2 = aa / (std::max)(p.nbb, 1e-12) + 0.305;
 		const double p3 = 21.0 / 20.0;
 		const double sn = std::sin(hr), cs = std::cos(hr);
+		const double qnan = std::numeric_limits<double>::quiet_NaN();
 		double a = 0.0, b = 0.0;
 		if (t > 1e-12)
 		{
 			if (std::fabs(sn) >= std::fabs(cs))
 			{
 				const double p4 = p1 / sn;
-				b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-					(p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+				const double den = p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0);
+				if ((sn >= 0.0 ? den : -den) <= 1e-9)
+					return { { qnan, qnan, qnan } };
+				b = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
 				a = b * (cs / sn);
 			}
 			else
 			{
 				const double p5 = p1 / cs;
-				a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-					(p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+				const double den = p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs);
+				if ((cs >= 0.0 ? den : -den) <= 1e-9)
+					return { { qnan, qnan, qnan } };
+				a = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
 				b = a * (sn / cs);
 			}
 		}
 		const double ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
 		const double ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
 		const double ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
-		const Vec3 rgb = { { Uncompress(p.fl, ra) / p.dc[0], Uncompress(p.fl, ga) / p.dc[1], Uncompress(p.fl, ba) / p.dc[2] } };
+		const Vec3 rgb = { {
+			Uncompress(p.fl, ra) / (std::max)(p.dc[0], 1e-12),
+			Uncompress(p.fl, ga) / (std::max)(p.dc[1], 1e-12),
+			Uncompress(p.fl, ba) / (std::max)(p.dc[2], 1e-12) } };
 		return M16ToXyz(rgb);
 	}
 
@@ -349,13 +359,30 @@ namespace RoomLight
 			return r;
 		}
 		r.fromSensor = true;
-		r.appliedLux = smoother.Step(record.smoothedLux, atCut, now);
-		r.surround = SurroundForLux(r.appliedLux, p.anchors);
-		r.veilNits = VeilNits(r.appliedLux, p.reflectNitsPerLux, p.maxBlackNits);
 		r.sensorHeld = record.holding && !record.decaying && !record.lost;
 		r.sensorDecaying = record.decaying && !record.lost;
 		r.sensorMissing = record.lost || (!record.valid && !record.holding && !record.decaying);
-		if (record.lost || (!record.valid && !record.holding && !record.decaying))
+		if (r.sensorMissing)
+		{
+			if (smoother.Initialised())
+			{
+				r.appliedLux = smoother.Step(0.0, atCut, now);
+				if (r.appliedLux < AmbientAdapt::kOffLux)
+				{
+					smoother.Reset();
+					r.appliedLux = 0.0;
+				}
+			}
+			else
+			{
+				r.appliedLux = 0.0;
+			}
+		}
+		else
+			r.appliedLux = smoother.Step(record.smoothedLux, atCut, now);
+		r.surround = SurroundForLux(r.appliedLux, p.anchors);
+		r.veilNits = VeilNits(r.appliedLux, p.reflectNitsPerLux, p.maxBlackNits);
+		if (r.sensorMissing)
 			r.status = "room: sensor (no reading; dark assumed)";
 		else if (record.decaying)
 			r.status = "room: sensor lost, value decaying toward dark";
@@ -401,7 +428,10 @@ namespace AppearanceStage
 		Cam16::Vec3 xyz = { { 0.0, 0.0, 0.0 } };
 		for (int r = 0; r < 3; ++r)
 			xyz[r] = 100.0 * (rgbToXyz[r * 3 + 0] * rgb[0] + rgbToXyz[r * 3 + 1] * rgb[1] + rgbToXyz[r * 3 + 2] * rgb[2]);
-		const Cam16::Appearance a = Cam16::Forward(Cam16::Prepare(Cam16::ReferenceConditions(ui)), xyz);
+		// Measure pure luminance/surround Hunt gain with matched output whitepoint so L11 CAT16 whitepoint shifts do not bias H.
+		Cam16::UniformInputs huntUi = ui;
+		huntUi.hasReferenceWhiteXyz = false;
+		const Cam16::Appearance a = Cam16::Forward(Cam16::Prepare(Cam16::ReferenceConditions(huntUi)), xyz);
 		const Cam16::Vec3 out = Cam16::Inverse(Cam16::Prepare(Cam16::ScreenConditions(ui)), a.J, a.M, a.h);
 		const double ws = ui.whiteXyz[0] + ui.whiteXyz[1] + ui.whiteXyz[2];
 		const double si = xyz[0] + xyz[1] + xyz[2], so = out[0] + out[1] + out[2];
@@ -452,12 +482,17 @@ namespace AppearanceStage
 		p.push_back({ "apx_trc_kind", static_cast<double>(in.transferKind) });
 		p.push_back({ "apx_trc_param", in.transferParam });
 		p.push_back({ "apx_knee", (std::min)(0.5, (std::max)(0.0, in.toeKnee)) });   // FIX1 SHOULD 3: gamma_boost_knee, not a fixed 0
-		for (int i = 0; i < 9; ++i)
-			p.push_back({ mat[i], in.rgbToXyz[i] });
-		// NIT 1: the inverse is published so the shader does not invert per pixel. Singular: the BT.709 inverse.
+		// NIT 1: publish a consistent invertible (apm_*, apn_*) matrix pair; fall back to BT.709 on singular primaries.
+		const Inputs defIn;
+		const double* toXyz = in.rgbToXyz;
 		double fromXyz[9];
 		if (!DvMath::Invert(in.rgbToXyz, fromXyz))
-			DvMath::Invert(Inputs().rgbToXyz, fromXyz);
+		{
+			toXyz = defIn.rgbToXyz;
+			DvMath::Invert(defIn.rgbToXyz, fromXyz);
+		}
+		for (int i = 0; i < 9; ++i)
+			p.push_back({ mat[i], toXyz[i] });
 		for (int i = 0; i < 9; ++i)
 			p.push_back({ inv[i], fromXyz[i] });
 		p.push_back({ "apx_hunt_scale", huntScale });   // FIX1 SHOULD 2
@@ -502,7 +537,7 @@ namespace AppearanceStage
 			d.room.status = "room: L11 reference mode (dim, no veil; room light ignored)";
 		}
 		else
-			d.room = RoomLight::Resolve(in.room, in.record, smoother, in.atCut, in.now);
+			d.room = RoomLight::Resolve(in.room, in.recordAvailable ? in.record : RoomLight::Record{}, smoother, in.atCut, in.now);
 		Cam16::UniformInputs ui;
 		ui.referenceWhiteNits = d.referenceWhiteNits;
 		ui.screenWhiteNits = in.screenWhiteNits > 0.0 ? in.screenWhiteNits : d.referenceWhiteNits;

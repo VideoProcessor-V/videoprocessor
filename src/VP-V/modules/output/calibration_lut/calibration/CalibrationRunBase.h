@@ -174,5 +174,6 @@ namespace Calibration
 	// JSON helpers for the runs' result files.
 	std::string JsonNumber(double value, int decimals = 6);
 	std::string JsonText(const std::string& text);
+	std::string HtmlText(const std::string& text);
 	std::string FixedText(double value, int decimals);
 }

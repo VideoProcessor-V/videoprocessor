@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace Calibration
 {
@@ -20,6 +21,9 @@ namespace Calibration
 
 	double DeltaE2000(const Vec3& lab1, const Vec3& lab2)
 	{
+		for (int c = 0; c < 3; ++c)
+			if (!std::isfinite(lab1[c]) || !std::isfinite(lab2[c]))
+				return std::numeric_limits<double>::quiet_NaN();
 		const double L1 = lab1[0], a1 = lab1[1], b1 = lab1[2];
 		const double L2 = lab2[0], a2 = lab2[1], b2 = lab2[2];
 		const double C1 = std::sqrt(a1 * a1 + b1 * b1), C2 = std::sqrt(a2 * a2 + b2 * b2);
@@ -64,6 +68,9 @@ namespace Calibration
 		const double Sh = 1.0 + 0.015 * Cbarp * T;
 		const double Rt = -std::sin(Rad(2.0 * dTheta)) * Rc;
 		const double tl = dLp / Sl, tc = dCp / Sc, th = dHp / Sh;
-		return std::sqrt((std::max)(0.0, tl * tl + tc * tc + th * th + Rt * tc * th));
+		const double rad = tl * tl + tc * tc + th * th + Rt * tc * th;
+		if (!std::isfinite(rad))
+			return std::numeric_limits<double>::quiet_NaN();
+		return std::sqrt((std::max)(0.0, rad));
 	}
 }

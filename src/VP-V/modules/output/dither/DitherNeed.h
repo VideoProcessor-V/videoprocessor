@@ -90,6 +90,9 @@ namespace DitherNeed
 	// Visibility gate of one LINK step at an input level (V, Sout from the LUT).
 	template <class T> inline T GateVis(const Params& p, T V, T Sout, T qOut)
 	{
+		if (!std::isfinite(static_cast<double>(V)) || !std::isfinite(static_cast<double>(Sout)) ||
+			!std::isfinite(static_cast<double>(qOut)) || !(qOut > T(0)))
+			return T(0);
 		const T aS = Sout < T(0) ? -Sout : Sout;
 		return aS > T(1e-6) ? RampMath::Smoothstep<T>(T(p.visLo), T(p.visHi), V * qOut / aS, RampMath::SmoothRule::StepWhenNotAscending) : T(0);
 	}
@@ -98,6 +101,10 @@ namespace DitherNeed
 	template <class T>
 	inline T TargetBlock(const Params& p, T N, T V, T Sout, T banding, bool inPicture, bool overlay, T qOut)
 	{
+		if (!std::isfinite(static_cast<double>(N)) || !std::isfinite(static_cast<double>(V)) ||
+			!std::isfinite(static_cast<double>(Sout)) || !std::isfinite(static_cast<double>(banding)) ||
+			!std::isfinite(static_cast<double>(qOut)) || !(qOut > T(0)))
+			return T(0);
 		const T aS = Sout < T(0) ? -Sout : Sout;
 		const T sigmaOut = std::sqrt(N > T(0) ? N : T(0)) * aS / qOut;
 		const T aBase = T(p.aBase);
@@ -105,7 +112,8 @@ namespace DitherNeed
 		const T aTarget = (std::min)((std::max)(T(p.aNeed) - sigmaOut, aBase), hi);
 		const T gVis = GateVis<T>(p, V, Sout, qOut);
 		const T g = (inPicture && !overlay) ? banding * gVis : T(0);
-		return g * (aTarget - aBase);
+		const T target = g * (aTarget - aBase);
+		return std::isfinite(static_cast<double>(target)) ? target : T(0);
 	}
 
 	// ---- frame-level gate -----------------------------------------------------------------------------------------------
@@ -136,26 +144,35 @@ namespace DitherNeed
 	// Is the link step visible at any code? false = the pass is skipped (cost ~0).
 	inline bool NeededAnywhere(const LightLevel::Lut& lut, double qOut, const Params& p) { return Gate(lut, qOut, p).needed; }
 
-	// NeededAnywhere once per (LUT fingerprint, qOut, visLo, visHi).
+	// NeededAnywhere once per non-empty (LUT fingerprint, qOut, visLo, visHi).
 	class NeedCache
 	{
 	public:
 		bool Get(const LightLevel::Lut& lut, double qOut, const Params& p)
 		{
-			rebuilt_ = !valid_ || fp_ != lut.fingerprint || qOut != q_ || p.visLo != lo_ || p.visHi != hi_;
+			const bool canCache = !lut.fingerprint.empty();
+			rebuilt_ = !canCache || !valid_ || fp_ != lut.fingerprint || qOut != q_ || p.visLo != lo_ || p.visHi != hi_;
 			if (rebuilt_)
 			{
 				needed_ = NeededAnywhere(lut, qOut, p);
-				fp_ = lut.fingerprint;
-				q_ = qOut;
-				lo_ = p.visLo;
-				hi_ = p.visHi;
-				valid_ = true;
+				if (canCache)
+				{
+					fp_ = lut.fingerprint;
+					q_ = qOut;
+					lo_ = p.visLo;
+					hi_ = p.visHi;
+					valid_ = true;
+				}
+				else
+				{
+					fp_.clear();
+					valid_ = false;
+				}
 			}
 			return needed_;
 		}
 		bool LastRebuilt() const { return rebuilt_; }
-		void Reset() { valid_ = false; }
+		void Reset() { valid_ = false; fp_.clear(); }
 	private:
 		std::string fp_;
 		double q_ = 0.0, lo_ = 0.0, hi_ = 0.0;
@@ -499,19 +516,32 @@ namespace DitherNeed
 		int posX, int posY)
 	{
 		if (!map || gw <= 0 || gh <= 0 || blockPx <= 0) return 0.0f;
+		if (!std::isfinite(scaleX) || !std::isfinite(scaleY) || !std::isfinite(offX) || !std::isfinite(offY))
+			return 0.0f;
 		const float srcX = (static_cast<float>(posX) + 0.5f) * scaleX + offX;
 		const float srcY = (static_cast<float>(posY) + 0.5f) * scaleY + offY;
 		const float u = srcX / static_cast<float>(blockPx) - 0.5f;
 		const float v = srcY / static_cast<float>(blockPx) - 0.5f;
-		const float fx0 = std::floor(u), fy0 = std::floor(v);
-		const float fx = u - fx0, fy = v - fy0;
+		if (!std::isfinite(u) || !std::isfinite(v)) return 0.0f;
+		const float hiU = static_cast<float>(gw);
+		const float hiV = static_cast<float>(gh);
+		const float cu = (std::min)((std::max)(u, -1.0f), hiU);
+		const float cv = (std::min)((std::max)(v, -1.0f), hiV);
+		const float fx0 = std::floor(cu), fy0 = std::floor(cv);
+		const float fx = (u >= -1.0f && u <= hiU) ? (u - fx0) : 0.0f;
+		const float fy = (v >= -1.0f && v <= hiV) ? (v - fy0) : 0.0f;
 		const int x0 = static_cast<int>(fx0), y0 = static_cast<int>(fy0);
 		const int i0 = (std::min)((std::max)(x0, 0), gw - 1), i1 = (std::min)((std::max)(x0 + 1, 0), gw - 1);
 		const int j0 = (std::min)((std::max)(y0, 0), gh - 1), j1 = (std::min)((std::max)(y0 + 1, 0), gh - 1);
-		const float a = map[static_cast<size_t>(j0) * gw + i0], b = map[static_cast<size_t>(j0) * gw + i1];
-		const float c = map[static_cast<size_t>(j1) * gw + i0], d = map[static_cast<size_t>(j1) * gw + i1];
+		float a = map[static_cast<size_t>(j0) * gw + i0], b = map[static_cast<size_t>(j0) * gw + i1];
+		float c = map[static_cast<size_t>(j1) * gw + i0], d = map[static_cast<size_t>(j1) * gw + i1];
+		a = std::isfinite(a) ? a : 0.0f;
+		b = std::isfinite(b) ? b : 0.0f;
+		c = std::isfinite(c) ? c : 0.0f;
+		d = std::isfinite(d) ? d : 0.0f;
 		const float top = a + (b - a) * fx, bot = c + (d - c) * fx;
-		return top + (bot - top) * fy;
+		const float res = top + (bot - top) * fy;
+		return std::isfinite(res) ? res : 0.0f;
 	}
 
 	// ---- setting ----------------------------------------------------------------------------------------------------------

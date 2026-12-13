@@ -52,6 +52,7 @@ namespace DmPreDeband
 	};
 	ActiveRect NormalizedActiveRect(double cropX0, double cropY0, double cropX1, double cropY1, int frameWidth, int frameHeight);
 	ActiveRect IntersectNormalizedActiveRect(double cropX0, double cropY0, double cropX1, double cropY1, bool hasTrusted, int trustLeft, int trustTop, int trustRight, int trustBottom, int trustW, int trustH, int frameWidth, int frameHeight);
+	ActiveRect IntersectNormalizedActiveRectInCrop(double cropX0, double cropY0, double cropX1, double cropY1, bool hasL5, int l5Left, int l5Top, int l5Right, int l5Bottom, bool hasTrusted, int trustLeft, int trustTop, int trustRight, int trustBottom, int trustW, int trustH, int frameWidth, int frameHeight);
 	Decision Decide(const Inputs& in);
 	std::vector<std::pair<const char*, double>> ShaderParameters(const Decision& d, int frameHeight, bool ictcpInput = false, const ActiveRect& activeRect = ActiveRect{});
 }

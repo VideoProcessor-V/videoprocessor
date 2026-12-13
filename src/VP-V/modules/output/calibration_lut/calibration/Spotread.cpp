@@ -332,6 +332,16 @@ namespace Calibration
 		return false;
 	}
 
+	void SpotreadParser::OnInputSent()
+	{
+		const std::string pending = TrimText(terminal.Pending());
+		if (!pending.empty())
+			AppendTranscript(pending);
+		terminal.Clear();
+		recent.clear();
+		promptLatched.clear();
+	}
+
 	void SpotreadParser::Reset()
 	{
 		terminal.Clear();
@@ -582,11 +592,15 @@ namespace Calibration
 		std::wstring Widen(const std::string& text)
 		{
 			if (text.empty()) return std::wstring();
+#ifdef _WIN32
 			const int n = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
 			if (n <= 0) return std::wstring(text.begin(), text.end());
 			std::wstring out(static_cast<size_t>(n), L'\0');
 			MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &out[0], n);
 			return out;
+#else
+			return std::wstring(text.begin(), text.end());
+#endif
 		}
 	}
 

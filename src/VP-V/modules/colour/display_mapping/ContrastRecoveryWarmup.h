@@ -5,10 +5,13 @@
 #include <VP-V/core/FallbackCatalog.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -62,9 +65,11 @@ namespace VpContrastRecoveryWarmup
 		int bitShift = 0;
 		bool hasDovi = false;
 		int doviPivots[3] = { 0, 0, 0 };
+		unsigned int doviMethod[3] = { 0u, 0u, 0u };
 		int primaries = 0;
 		int transfer = 0;
 		bool isHdr = false;
+		double hdrPrim[8] = { 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0 };
 		double cropW = 0.0;
 		double cropH = 0.0;
 		bool cropFlipX = false;
@@ -103,6 +108,7 @@ namespace VpContrastRecoveryWarmup
 		bool inverseToneMapping = false;
 		bool forceToneMappingLut = false;
 		bool visualizeLut = false;
+		bool vpvIdentityPqPassthrough = false;  // libplacebo Beta vpv_identity_pq_passthrough
 
 		// Render parameter fields that affect shader text and pass fusion.
 		std::string upscaler;
@@ -147,6 +153,8 @@ namespace VpContrastRecoveryWarmup
 		unsigned int colorHookStages = 0;
 		bool hasEncodingRepair = false;
 		bool hasExtendedRangeRestore = false;
+		bool hasExtendedRangeRestoreTex = false;
+		unsigned int barrierBeforeErRestoreStages = 0;
 		bool hasUntwinnedColorHook = false;
 		unsigned long long liveHooksSignature = 0;
 		std::string adapterEnvTag;
@@ -157,9 +165,19 @@ namespace VpContrastRecoveryWarmup
 		struct StringSink
 		{
 			std::ostringstream out;
+			StringSink() { out.imbue(std::locale::classic()); }
 			void Text(const char* text) { out << '|' << (text ? text : ""); }
 			void Int(long long value) { out << '|' << value; }
-			void Real(double value) { out << '|' << value; }
+			void Real(double value)
+			{
+				const double clean = std::isnan(value)
+					? std::numeric_limits<double>::quiet_NaN()
+					: (value == 0.0 ? 0.0 : value);
+				if (std::isnan(clean))
+					out << "|nan";
+				else
+					out << '|' << clean;
+			}
 		};
 
 		struct HashSink
@@ -187,8 +205,12 @@ namespace VpContrastRecoveryWarmup
 			void Int(long long value) { Mix(static_cast<unsigned long long>(value)); }
 			void Real(double value)
 			{
-				unsigned long long bits = 0;
-				std::memcpy(&bits, &value, sizeof(bits));
+				const double clean = std::isnan(value)
+					? std::numeric_limits<double>::quiet_NaN()
+					: (value == 0.0 ? 0.0 : value);
+				unsigned long long bits = 0x7ff8000000000000ULL;
+				if (!std::isnan(clean))
+					std::memcpy(&bits, &clean, sizeof(bits));
 				Mix(bits);
 			}
 		};
@@ -222,9 +244,13 @@ namespace VpContrastRecoveryWarmup
 			sink.Int(f.hasDovi ? 1 : 0);
 			for (int p : f.doviPivots)
 				sink.Int(p);
+			for (unsigned int m : f.doviMethod)
+				sink.Int(static_cast<long long>(m));
 			sink.Int(f.primaries);
 			sink.Int(f.transfer);
 			sink.Int(f.isHdr ? 1 : 0);
+			for (double pr : f.hdrPrim)
+				sink.Real(pr);
 			sink.Real(f.cropW);
 			sink.Real(f.cropH);
 			sink.Int(f.cropFlipX ? 1 : 0);
@@ -264,6 +290,7 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(c.inverseToneMapping ? 1 : 0);
 		sink.Int(c.forceToneMappingLut ? 1 : 0);
 		sink.Int(c.visualizeLut ? 1 : 0);
+		sink.Int(c.vpvIdentityPqPassthrough ? 1 : 0);
 		sink.Text(c.upscaler.c_str());
 		sink.Text(c.downscaler.c_str());
 		sink.Text(c.planeUpscaler.c_str());
@@ -304,6 +331,8 @@ namespace VpContrastRecoveryWarmup
 		sink.Int(static_cast<long long>(c.colorHookStages));
 		sink.Int(c.hasEncodingRepair ? 1 : 0);
 		sink.Int(c.hasExtendedRangeRestore ? 1 : 0);
+		sink.Int(c.hasExtendedRangeRestoreTex ? 1 : 0);
+		sink.Int(static_cast<long long>(c.barrierBeforeErRestoreStages));
 		sink.Int(c.hasUntwinnedColorHook ? 1 : 0);
 		sink.Int(static_cast<long long>(c.liveHooksSignature));
 		if (!c.adapterEnvTag.empty())
@@ -392,8 +421,11 @@ namespace VpContrastRecoveryWarmup
 			else if (resumed)
 			{
 				since = nowSeconds;
+				timedOut = false;
 				resumed = false;
 			}
+			if (nowSeconds < since)
+				since = nowSeconds;
 			if (IsKnownReady(key) || status == Status::Ready)
 			{
 				Remember(key);
@@ -410,6 +442,12 @@ namespace VpContrastRecoveryWarmup
 				epochActive = false;
 				epochBypass = false;
 				return step;
+			}
+			if (epochActive && nowSeconds < epochLast)
+			{
+				epochLast = nowSeconds;
+				if (nowSeconds < epochStart)
+					epochStart = nowSeconds;
 			}
 			if (!epochActive || nowSeconds - epochLast > kEpochGraceSeconds)
 			{

@@ -128,7 +128,7 @@ namespace OpenLoopDisplayRate
 	inline bool Changed(const Choice& before, const Choice& now)
 	{
 		return before.source != now.source ||
-			std::abs(before.hz - now.hz) > kLogChange * std::max(before.hz, now.hz);
+			std::abs(before.hz - now.hz) > kLogChange * (std::max)(before.hz, now.hz);
 	}
 
 	// The vblank cadence: the median interval between consecutive vblank times (s).
@@ -206,23 +206,32 @@ namespace OpenLoopDisplayRate
 				t0 = vblankSeconds;
 				index = 0.0;
 				nominal = nominalHz;
+				last = vblankSeconds;
+				w = 1.0;
+				mx = 0.0;
+				my = 0.0;
+				cxx = 0.0;
+				cxy = 0.0;
+				return;
 			}
-			else
-			{
-				const double periods = std::floor((vblankSeconds - last) * nominalHz + 0.5);
-				if (periods < 1.0)
-					return;   // a vblank read twice within one refresh
-				index += periods;
-			}
-			const double keep = last > 0.0 ? std::exp(-(vblankSeconds - last) / kWindowSeconds) : 1.0;
+			const double periods = std::floor((vblankSeconds - last) * nominalHz + 0.5);
+			if (periods < 1.0)
+				return;   // a vblank read twice within one refresh
+			index += periods;
+			const double decay = std::exp(-(vblankSeconds - last) / kWindowSeconds);
 			last = vblankSeconds;
 			const double x = index;
 			const double y = vblankSeconds - t0;
-			w = w * keep + 1.0;
-			sx = sx * keep + x;
-			sy = sy * keep + y;
-			sxx = sxx * keep + x * x;
-			sxy = sxy * keep + x * y;
+			const double wPrev = w * decay;
+			const double wNew = wPrev + 1.0;
+			const double dx = x - mx;
+			const double dy = y - my;
+			const double alpha = 1.0 / wNew;
+			mx += alpha * dx;
+			my += alpha * dy;
+			cxx = decay * cxx + (wPrev * alpha) * dx * dx;
+			cxy = decay * cxy + (wPrev * alpha) * dx * dy;
+			w = wNew;
 		}
 
 		// 0 until kMinimumSpanSeconds of vblanks are in.
@@ -230,10 +239,9 @@ namespace OpenLoopDisplayRate
 		{
 			if (!started || last - t0 < kMinimumSpanSeconds || w < 3.0)
 				return 0.0;
-			const double mx = sx / w, my = sy / w;
-			const double vxx = sxx / w - mx * mx;
-			const double vxy = sxy / w - mx * my;
-			if (!(vxx > 0.0) || !(vxy > 0.0))
+			const double vxx = cxx / w;
+			const double vxy = cxy / w;
+			if (!(vxx > 0.0) || !(vxy > 0.0) || !std::isfinite(vxx) || !std::isfinite(vxy))
 				return 0.0;
 			const double hz = vxx / vxy;
 			return DisplayRefreshBounds::Accepts(hz) ? hz : 0.0;
@@ -249,7 +257,7 @@ namespace OpenLoopDisplayRate
 	private:
 		bool started = false;
 		double t0 = 0.0, last = 0.0, index = 0.0, nominal = 0.0;
-		double w = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+		double w = 0.0, mx = 0.0, my = 0.0, cxx = 0.0, cxy = 0.0;
 	};
 
 	// Open-loop lateness by QPC (no statistics to say when a present was shown): a

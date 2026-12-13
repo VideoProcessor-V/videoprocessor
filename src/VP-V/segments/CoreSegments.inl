@@ -7,7 +7,9 @@
 // LibplaceboVideoRenderer.cpp right after the Impl struct. It is not a stand-alone header and no other translation unit may include it.
 // Render thread (renderMutex held; Initialize and ApplyProfileSettingsLiveLocked), as before.
 #pragma once
+#include <VP-V/core/LumaWeights.h>
 #include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/modules/colour/display_mapping/DolbyVisionTrims.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
@@ -628,6 +630,19 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             colourFrame.tone.kneeStart = h.vpvSettings.sdrTone.kneeStart;
             colourFrame.tone.strength = SdrToneShape::EffectiveStrength(h.vpvSettings.sdrTone);
             colourFrame.tone.eotf = h.LedDisplayGamma(target.color.transfer);
+            colourFrame.tone.lumaKr = LumaCoeff::kBt709Kr;
+            colourFrame.tone.lumaKb = LumaCoeff::kBt709Kb;
+            if (const pl_raw_primaries* tonePrim = pl_raw_primaries_get(target.color.primaries))
+            {
+                const double r[2] = { tonePrim->red.x, tonePrim->red.y };
+                const double g[2] = { tonePrim->green.x, tonePrim->green.y };
+                const double b[2] = { tonePrim->blue.x, tonePrim->blue.y };
+                const double w[2] = { tonePrim->white.x, tonePrim->white.y };
+                double kr = LumaCoeff::kBt709Kr, kg = LumaCoeff::kBt709Kg, kb = LumaCoeff::kBt709Kb;
+                DolbyVisionTrims::LuminanceWeights(r, g, b, w, kr, kg, kb);
+                colourFrame.tone.lumaKr = kr;
+                colourFrame.tone.lumaKb = kb;
+            }
             colourFrame.tone.recovery =
                 SdrToneShape::EffectiveRecovery(h.vpvSettings.sdrTone, colorMap->contrast_recovery);
             if (colourFrame.tone.strength > 0.0 && colourFrame.tone.recovery > 0.0)
@@ -1320,45 +1335,26 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             if (dmCollected > 0)
             {
                 h.TagSlotHooks(start, PipelineSlots::Id::ColourDmPre);
-                double dmCropX0 = renderImage.crop.x0;
-                double dmCropY0 = renderImage.crop.y0;
-                double dmCropX1 = renderImage.crop.x1;
-                double dmCropY1 = renderImage.crop.y1;
-                if (dvMetaPtr && dvMetaPtr->valid && dvMetaPtr->hasActiveArea)
-                {
-                    const double l5x0 = static_cast<double>(dvMetaPtr->activeAreaLeft);
-                    const double l5y0 = static_cast<double>(dvMetaPtr->activeAreaTop);
-                    const double l5x1 = static_cast<double>(width) -
-                        static_cast<double>(dvMetaPtr->activeAreaRight);
-                    const double l5y1 = static_cast<double>(height) -
-                        static_cast<double>(dvMetaPtr->activeAreaBottom);
-                    if (l5x1 > l5x0 && l5y1 > l5y0)
-                    {
-                        if (!(dmCropX1 > dmCropX0) || !(dmCropY1 > dmCropY0))
-                        {
-                            dmCropX0 = l5x0;
-                            dmCropY0 = l5y0;
-                            dmCropX1 = l5x1;
-                            dmCropY1 = l5y1;
-                        }
-                        else
-                        {
-                            dmCropX0 = (std::max)(dmCropX0, l5x0);
-                            dmCropY0 = (std::max)(dmCropY0, l5y0);
-                            dmCropX1 = (std::min)(dmCropX1, l5x1);
-                            dmCropY1 = (std::min)(dmCropY1, l5y1);
-                        }
-                    }
-                }
+                const VpvDolbyVisionMetadata* dmPreL5 = DvHostFidelity::EffectiveDvMetadataForStage(
+                    h.pipelineSlots.OriginalPathway() || !dvSwitches.l5Bounds, dvVpMapping, dvMetaPtr);
+                const bool hasDmPreL5 = dmPreL5 != nullptr && dmPreL5->valid && dmPreL5->hasActiveArea;
+                const bool trustedDmPrePicture = hdrTrustedPicture.available &&
+                    hdrTrustedPicture.sourceGeneration == frameGeneration;
                 const double dmHeightFactor = h.entrance.PostScalingFactorY() > 0.0
                     ? h.entrance.PostScalingFactorY()
                     : 1.0;
                 const int dmFrameHeight = SourceRebase::Scaled(height, dmHeightFactor);
                 const auto dmParams = DmPreDeband::ShaderParameters(
                     dmDec, dmFrameHeight, false,
-                    DmPreDeband::IntersectNormalizedActiveRect(
-                        dmCropX0, dmCropY0, dmCropX1, dmCropY1,
-                        hdrTrustedPicture.available,
+                    DmPreDeband::IntersectNormalizedActiveRectInCrop(
+                        renderImage.crop.x0, renderImage.crop.y0,
+                        renderImage.crop.x1, renderImage.crop.y1,
+                        hasDmPreL5,
+                        hasDmPreL5 ? static_cast<int>(dmPreL5->activeAreaLeft) : 0,
+                        hasDmPreL5 ? static_cast<int>(dmPreL5->activeAreaTop) : 0,
+                        hasDmPreL5 ? static_cast<int>(dmPreL5->activeAreaRight) : 0,
+                        hasDmPreL5 ? static_cast<int>(dmPreL5->activeAreaBottom) : 0,
+                        trustedDmPrePicture,
                         hdrTrustedPicture.left, hdrTrustedPicture.top,
                         hdrTrustedPicture.right, hdrTrustedPicture.bottom,
                         hdrTrustedPicture.rasterWidth, hdrTrustedPicture.rasterHeight,

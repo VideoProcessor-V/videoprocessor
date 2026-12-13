@@ -59,7 +59,8 @@ namespace DvFidelity
 
 	bool ValidPrimaries(const RawPrimaries& p)
 	{
-		if (!ValidXy(p.rx, p.ry) || !ValidXy(p.gx, p.gy) || !ValidXy(p.bx, p.by) || !ValidXy(p.wx, p.wy))
+		if (!ValidXy(p.rx, p.ry) || !ValidXy(p.gx, p.gy) || !ValidXy(p.bx, p.by) ||
+			!ValidXy(p.wx, p.wy) || !((p.wx + p.wy) < 1.0))
 			return false;
 		const double r[2] = { p.rx, p.ry }, g[2] = { p.gx, p.gy };
 		const double b[2] = { p.bx, p.by }, w[2] = { p.wx, p.wy };
@@ -169,7 +170,7 @@ namespace DvFidelity
 			out.minPq = out.maxPq;
 		if (out.avgPq > out.maxPq)
 			out.avgPq = out.maxPq;
-		if (out.avgPq > 0 && out.avgPq < out.minPq)
+		if (out.avgPq < out.minPq)
 			out.avgPq = out.minPq;
 		out.valid = true;
 		return out;
@@ -583,7 +584,7 @@ namespace DvFidelity
 
 	double IctcpPrimaryCoordFromCtCp(double ct, double cp, bool& valid)
 	{
-		if (ct == 0.0 && cp == 0.0)
+		if (!std::isfinite(ct) || !std::isfinite(cp) || (ct == 0.0 && cp == 0.0))
 		{
 			valid = false;
 			return 0.0;
@@ -608,9 +609,13 @@ namespace DvFidelity
 	double IctcpAngleFromPrimaryCoord(double u)
 	{
 		const double* a = CachedIctcpAngles();
+		if (!std::isfinite(u))
+			return a[0];
 		double w = std::fmod(u, 6.0);
 		if (w < 0.0)
 			w += 6.0;
+		if (!(w < 6.0))
+			w = 0.0;
 		const double fl = std::floor(w);
 		const int k = static_cast<int>(fl) % 6;
 		const int kn = (k + 1) % 6;
@@ -628,12 +633,17 @@ namespace DvFidelity
 			return;
 		bool valid = false;
 		const double u = IctcpPrimaryCoordFromCtCp(ct, cp, valid);
-		if (!valid)
+		if (!valid || !std::isfinite(u))
 			return;
-		const double fl = std::floor(u);
+		double w = std::fmod(u, 6.0);
+		if (w < 0.0)
+			w += 6.0;
+		if (!(w < 6.0))
+			w = 0.0;
+		const double fl = std::floor(w);
 		const int i0 = static_cast<int>(fl) % 6;
 		const int i1 = (i0 + 1) % 6;
-		const double f = u - fl;
+		const double f = w - fl;
 		if (evalSat)
 			outSat = sat[i0] * (1.0 - f) + sat[i1] * f;
 		if (evalHue)

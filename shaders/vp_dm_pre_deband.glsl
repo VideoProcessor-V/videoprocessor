@@ -128,12 +128,23 @@ vec3 dm_rgb2020_to_lms(vec3 rgb)
         (99.0 * rgb.r + 309.0 * rgb.g + 3688.0 * rgb.b) / 4096.0);
 }
 
+bool dm_finite1(float x)
+{
+    return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+bool dm_finite3(vec3 v)
+{
+    uvec3 b = floatBitsToUint(v);
+    return ((b.x | b.y | b.z) & 0x7f800000u) != 0x7f800000u;
+}
+
 vec3 dm_lms_to_rgb2020(vec3 lms)
 {
     return vec3(
-        dot(vec3(3.4366066943, -2.5064521187, 0.0698454243), lms),
-        dot(vec3(-0.7913295556, 1.9836004518, -0.1922708962), lms),
-        dot(vec3(-0.0259498997, -0.0989137147, 1.1248636144), lms));
+        dot(vec3(3.4366066943330789, -2.5064521186562705, 0.069845424323191518), lms),
+        dot(vec3(-0.79132955559892892, 1.9836004517922912, -0.19227089619336202), lms),
+        dot(vec3(-0.025949899690592672, -0.098913714711726455, 1.1248636144023192), lms));
 }
 
 // ITU-R BT.2100 Table 7: PQ LMS <-> ICtCp (DvMath::kLmsToIctcp and exact inverse).
@@ -148,25 +159,9 @@ vec3 dm_lms_to_ictcp(vec3 p)
 vec3 dm_ictcp_to_lms(vec3 c)
 {
     return vec3(
-        dot(vec3(1.0, 0.0086090370, 0.1110296250), c),
-        dot(vec3(1.0, -0.0086090370, -0.1110296250), c),
-        dot(vec3(1.0, 0.5600313357, -0.3206271750), c));
-}
-
-vec3 dm_rgb_pq_to_ictcp(vec3 rgb_pq)
-{
-    vec3 lin = vec3(dm_pq_to_lin(rgb_pq.r), dm_pq_to_lin(rgb_pq.g), dm_pq_to_lin(rgb_pq.b));
-    vec3 lms = dm_rgb2020_to_lms(lin);
-    vec3 lms_pq = vec3(dm_lin_to_pq(lms.x), dm_lin_to_pq(lms.y), dm_lin_to_pq(lms.z));
-    return dm_lms_to_ictcp(lms_pq);
-}
-
-vec3 dm_ictcp_to_rgb_pq(vec3 ictcp)
-{
-    vec3 lms_pq = dm_ictcp_to_lms(ictcp);
-    vec3 lms = vec3(dm_pq_to_lin(lms_pq.x), dm_pq_to_lin(lms_pq.y), dm_pq_to_lin(lms_pq.z));
-    vec3 lin = dm_lms_to_rgb2020(lms);
-    return vec3(dm_lin_to_pq(lin.r), dm_lin_to_pq(lin.g), dm_lin_to_pq(lin.b));
+        dot(vec3(1.0, 0.008609037037932761, 0.11102962500302598), c),
+        dot(vec3(1.0, -0.0086090370379327524, -0.11102962500302593), c),
+        dot(vec3(1.0, 0.56003133571067909, -0.3206271749873188), c));
 }
 
 float dm_rgb_pq_to_i(vec3 rgb_pq)
@@ -196,12 +191,25 @@ vec4 hook()
     if (HOOKED_pos.x < act_min.x || HOOKED_pos.x > act_max.x ||
         HOOKED_pos.y < act_min.y || HOOKED_pos.y > act_max.y)
         return c;
-    vec2 tap_min = min(act_min + 0.5 * HOOKED_pt, act_max);
-    vec2 tap_max = max(act_max - 0.5 * HOOKED_pt, act_min);
+    vec2 act_mid = 0.5 * (act_min + act_max);
+    vec2 tap_min = min(act_min + 0.5 * HOOKED_pt, act_mid);
+    vec2 tap_max = max(act_max - 0.5 * HOOKED_pt, act_mid);
 
     bool ictcp_in = dm_deband_ictcp_input > 0.5;
-    vec3 ictcp = ictcp_in ? c.rgb : dm_rgb_pq_to_ictcp(c.rgb);
-    float I_c = ictcp.x;
+    if (ictcp_in ? !dm_finite1(c.r) : !dm_finite3(c.rgb))
+        return c;
+
+    vec3 lin_in = vec3(0.0);
+    vec3 lms_pq_in = vec3(0.0);
+    float I_c = c.r;
+    if (!ictcp_in) {
+        lin_in = vec3(dm_pq_to_lin(c.r), dm_pq_to_lin(c.g), dm_pq_to_lin(c.b));
+        vec3 lms_in = dm_rgb2020_to_lms(lin_in);
+        lms_pq_in = vec3(dm_lin_to_pq(lms_in.x), dm_lin_to_pq(lms_in.y), dm_lin_to_pq(lms_in.z));
+        I_c = 0.5 * (lms_pq_in.x + lms_pq_in.y);
+    }
+    if (!dm_finite1(I_c))
+        return c;
 
     // VP-V deterministic per-pixel 4-sample ring hash (exact match to VpDebander.cpp).
     ivec2 p = ivec2(floor(HOOKED_pos * HOOKED_size));
@@ -214,8 +222,8 @@ vec4 hook()
     vec2 o = vec2(cos(r2 * 6.28318530718), sin(r2 * 6.28318530718)) * d;
     vec2 q = vec2(-o.y, o.x);
 
-    // Symmetric pair veto: only include an opposing ring pair (+o/-o or +q/-q) when both taps lie strictly
-    // inside [tap_min, tap_max], preventing any linear-sampler bleed across letterbox/blanked borders.
+    // Symmetric pair veto + VpDebander opposite-pair edge stop: only include an opposing ring pair (+o/-o or +q/-q)
+    // when both taps lie strictly inside [tap_min, tap_max], are finite, and do not straddle a multi-step object edge.
     vec2 p0 = HOOKED_pos + o * HOOKED_pt;
     vec2 p1 = HOOKED_pos - o * HOOKED_pt;
     vec2 p2 = HOOKED_pos + q * HOOKED_pt;
@@ -227,12 +235,26 @@ vec4 hook()
     float sum_I = 0.0;
     float n_taps = 0.0;
     if (ok_o) {
-        sum_I += dm_sample_i(p0, ictcp_in) + dm_sample_i(p1, ictcp_in);
-        n_taps += 2.0;
+        float i0 = dm_sample_i(p0, ictcp_in);
+        float i1 = dm_sample_i(p1, ictcp_in);
+        if (dm_finite1(i0) && dm_finite1(i1) &&
+            abs(i0 - i1) <= 3.0 * dm_deband_thr &&
+            max(abs(i0 - I_c), abs(i1 - I_c)) <= 1.75 * dm_deband_thr &&
+            abs(0.5 * (i0 + i1) - I_c) <= dm_deband_thr) {
+            sum_I += i0 + i1;
+            n_taps += 2.0;
+        }
     }
     if (ok_q) {
-        sum_I += dm_sample_i(p2, ictcp_in) + dm_sample_i(p3, ictcp_in);
-        n_taps += 2.0;
+        float i2 = dm_sample_i(p2, ictcp_in);
+        float i3 = dm_sample_i(p3, ictcp_in);
+        if (dm_finite1(i2) && dm_finite1(i3) &&
+            abs(i2 - i3) <= 3.0 * dm_deband_thr &&
+            max(abs(i2 - I_c), abs(i3 - I_c)) <= 1.75 * dm_deband_thr &&
+            abs(0.5 * (i2 + i3) - I_c) <= dm_deband_thr) {
+            sum_I += i2 + i3;
+            n_taps += 2.0;
+        }
     }
     if (n_taps <= 0.0)
         return c;
@@ -249,26 +271,45 @@ vec4 hook()
         float I_s = dm_sample_i(clamp(HOOKED_pos + vec2(0.0, 1.0) * HOOKED_pt, tap_min, tap_max), ictcp_in);
         float I_e = dm_sample_i(clamp(HOOKED_pos + vec2(1.0, 0.0) * HOOKED_pt, tap_min, tap_max), ictcp_in);
         float I_w = dm_sample_i(clamp(HOOKED_pos + vec2(-1.0, 0.0) * HOOKED_pt, tap_min, tap_max), ictcp_in);
-        float lap = abs(4.0 * I_c - I_n - I_s - I_e - I_w);
-        float lap_thr = dm_deband_thr / 3.0;    // GrainPreserve::kLapShareOfThreshold (1/3)
-        float ext_thr = 0.25 * dm_deband_thr;   // strict local extremum threshold (1/4)
-        bool ext_x = ((I_c - I_w) > ext_thr && (I_c - I_e) > ext_thr) ||
-                     ((I_w - I_c) > ext_thr && (I_e - I_c) > ext_thr);
-        bool ext_y = ((I_c - I_n) > ext_thr && (I_c - I_s) > ext_thr) ||
-                     ((I_n - I_c) > ext_thr && (I_s - I_c) > ext_thr);
-        bool non_mono = ((I_c - I_w) * (I_e - I_c) < 0.0) || ((I_c - I_n) * (I_s - I_c) < 0.0);
-        if (ext_x || ext_y) {
+        if (!dm_finite1(I_n) || !dm_finite1(I_s) || !dm_finite1(I_e) || !dm_finite1(I_w)) {
             w = 0.0;
-        } else if (non_mono) {
-            w *= 1.0 - smoothstep(0.5 * lap_thr, lap_thr, lap);
+        } else {
+            float lap = abs(4.0 * I_c - I_n - I_s - I_e - I_w);
+            float lap_thr = dm_deband_thr / 3.0;    // GrainPreserve::kLapShareOfThreshold (1/3)
+            float ext_thr = 0.25 * dm_deband_thr;   // strict local extremum threshold (1/4)
+            bool ext_x = ((I_c - I_w) > ext_thr && (I_c - I_e) > ext_thr) ||
+                         ((I_w - I_c) > ext_thr && (I_e - I_c) > ext_thr);
+            bool ext_y = ((I_c - I_n) > ext_thr && (I_c - I_s) > ext_thr) ||
+                         ((I_n - I_c) > ext_thr && (I_s - I_c) > ext_thr);
+            bool non_mono = ((I_c - I_w) * (I_e - I_c) < 0.0) || ((I_c - I_n) * (I_s - I_c) < 0.0);
+            if (ext_x || ext_y) {
+                w = 0.0;
+            } else if (non_mono) {
+                w *= 1.0 - smoothstep(0.5 * lap_thr, lap_thr, lap);
+            }
         }
     }
 
-    if (w <= 0.0)
+    if (!dm_finite1(w) || w <= 0.0)
         return c;
 
     float I_out = mix(I_c, I_avg, w);
+    if (!dm_finite1(I_out))
+        return c;
     if (ictcp_in)
         return vec4(I_out, c.g, c.b, c.a);
-    return vec4(dm_ictcp_to_rgb_pq(vec3(I_out, ictcp.y, ictcp.z)), c.a);
+
+    // Column 0 of M_{ICtCp->LMS} is identically (1, 1, 1)^T (chroma rows of kLmsToIctcp sum to 0),
+    // so shifting I_c -> I_out at constant (Ct, Cp) shifts lms_pq by delta_I = I_out - I_c. Reconstructing
+    // lin_out residually around lin_in eliminates ill-conditioned LMS<->RGB cancellation at delta_I = 0,
+    // while lin_floor prevents singular ST 2084 slope near 0 from flipping non-BTB channels negative when
+    // I_out >= 0 yet preserves genuine BTB inputs and crossing-zero staircases when I_out < 0.
+    vec3 lms_base = vec3(dm_pq_to_lin(lms_pq_in.x), dm_pq_to_lin(lms_pq_in.y), dm_pq_to_lin(lms_pq_in.z));
+    vec3 lms_pq_out = lms_pq_in + vec3(I_out - I_c);
+    vec3 lms_out = vec3(dm_pq_to_lin(lms_pq_out.x), dm_pq_to_lin(lms_pq_out.y), dm_pq_to_lin(lms_pq_out.z));
+    vec3 lin_out = lin_in + dm_lms_to_rgb2020(lms_out - lms_base);
+    vec3 lin_floor = min(lin_in, vec3(dm_pq_to_lin(min(I_out, 0.0))));
+    lin_out = max(lin_out, lin_floor);
+    vec3 rgb_out = vec3(dm_lin_to_pq(lin_out.r), dm_lin_to_pq(lin_out.g), dm_lin_to_pq(lin_out.b));
+    return dm_finite3(rgb_out) ? vec4(rgb_out, c.a) : c;
 }

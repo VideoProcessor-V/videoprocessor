@@ -114,7 +114,7 @@ namespace OutputSegments
 				if (renderCrop != nullptr &&
 					std::isfinite(renderCrop->x0) && std::isfinite(renderCrop->y0) &&
 					std::isfinite(renderCrop->x1) && std::isfinite(renderCrop->y1) &&
-					renderCrop->x1 > renderCrop->x0 && renderCrop->y1 > renderCrop->y0)
+					renderCrop->x1 != renderCrop->x0 && renderCrop->y1 != renderCrop->y0)
 				{
 					cx0 = static_cast<double>(renderCrop->x0);
 					cy0 = static_cast<double>(renderCrop->y0);
@@ -223,6 +223,8 @@ namespace OutputSegments
 					SetHookParameter(hooks[i], "eotf", f.tone.eotf);
 					SetHookParameter(hooks[i], "recovery", f.tone.recovery);
 					SetHookParameter(hooks[i], "grain_gate", f.tone.grainGate);
+					SetHookParameter(hooks[i], "luma_kr", f.tone.lumaKr);
+					SetHookParameter(hooks[i], "luma_kb", f.tone.lumaKb);
 					bool bound = false;
 #ifdef PL_VP_MPV_USER_SHADER_SET_TEXTURE
 					if (f.tone.p10gTex != nullptr && hooks[i] != nullptr && hooks[i]->priv != nullptr)

@@ -3,10 +3,24 @@
 #include <pch.h>
 #include "DisplayModel.h"
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <locale.h>
 #include <map>
 #include <sstream>
 
@@ -30,6 +44,25 @@ namespace Calibration
 		}
 
 		double Norm(const Vec3& v) { return std::sqrt(Dot(v, v)); }
+
+		bool ValidPrimaryMatrix(const Mat3& mat, double whiteSpan)
+		{
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					if (!std::isfinite(mat.m[r][c])) return false;
+			Chromaticity xy[3];
+			for (int c = 0; c < 3; ++c)
+			{
+				const Vec3 col = mat.Column(c);
+				if (!(col[1] > 1e-3 * whiteSpan)) return false;
+				const double sum = col[0] + col[1] + col[2];
+				if (!(sum > 1e-9)) return false;
+				xy[c] = { col[0] / sum, col[1] / sum };
+			}
+			const double twoArea = (xy[0].x - xy[2].x) * (xy[1].y - xy[2].y) -
+				(xy[1].x - xy[2].x) * (xy[0].y - xy[2].y);
+			return twoArea > 1e-4;
+		}
 
 		// Solve a 3x3 system (row-major a), false when singular.
 		bool Solve3(const double a[3][3], const double b[3], double x[3])
@@ -185,6 +218,12 @@ namespace Calibration
 	{
 		valid = false;
 		auto fail = [error](const char* text) { if (error) *error = text; return false; };
+		for (const Measurement& x : m)
+		{
+			for (int k = 0; k < 3; ++k)
+				if (!std::isfinite(x.device[k]) || !std::isfinite(x.xyz[k]))
+					return fail("measurements contain non-finite values");
+		}
 
 		auto average = [&m](const Vec3& device, bool& found)
 		{
@@ -204,6 +243,12 @@ namespace Calibration
 		const Vec3 red = average({ 1, 0, 0 }, fr), green = average({ 0, 1, 0 }, fg), blue = average({ 0, 0, 1 }, fbl);
 		const Vec3 measuredWhite = average({ 1, 1, 1 }, fw);
 		if (!fb || !fr || !fg || !fbl || !fw) return fail("need black, white and the full red, green and blue patches");
+		const double whiteSpan = measuredWhite[1] - black[1];
+		if (!(whiteSpan > 1e-6) || !(measuredWhite[1] > 1e-6))
+			return fail("measured white is not brighter than black");
+		for (const Measurement& x : m)
+			if (x.xyz[1] < -0.05 * whiteSpan)
+				return fail("measurements contain negative luminance");
 
 		primaryXyz[0] = Sub(red, black);
 		primaryXyz[1] = Sub(green, black);
@@ -211,7 +256,8 @@ namespace Calibration
 		matrix.SetColumn(0, Sub(red, black));
 		matrix.SetColumn(1, Sub(green, black));
 		matrix.SetColumn(2, Sub(blue, black));
-		if (!matrix.Inverse(matrixInverse)) return fail("the primaries are degenerate");
+		if (!ValidPrimaryMatrix(matrix, whiteSpan) || !matrix.Inverse(matrixInverse))
+			return fail("the primaries are degenerate");
 		const Vec3 sum = Sub(Add(Add(red, green), blue), Scale(black, 2.0));
 		additivity = measuredWhite[1] > 0.0 ? std::fabs(measuredWhite[1] - sum[1]) / measuredWhite[1] : 0.0;
 		whiteY = (std::max)(measuredWhite[1], 1e-12);
@@ -237,12 +283,13 @@ namespace Calibration
 				if (!curves[k].Fit(t, f[k])) return false;
 				// Gauge: f(1) = 1, the scale goes to the matrix column.
 				const double s = curves[k].Eval(1.0);
-				if (!(s > 1e-9)) return false;
+				if (!(s > 1e-9) || !(s > curves[k].Eval(0.0) + 1e-6)) return false;
 				for (double& v : f[k]) v /= s;
 				if (!curves[k].Fit(t, f[k])) return false;
+				if (!(curves[k].Eval(1.0) > curves[k].Eval(0.0) + 1e-6)) return false;
 				matrix.SetColumn(k, Scale(matrix.Column(k), s));
 			}
-			return matrix.Inverse(matrixInverse);
+			return ValidPrimaryMatrix(matrix, whiteSpan) && matrix.Inverse(matrixInverse);
 		};
 		auto fitMatrix = [&]() -> bool
 		{
@@ -271,7 +318,7 @@ namespace Calibration
 				next.m[k][0] = x[0]; next.m[k][1] = x[1]; next.m[k][2] = x[2];
 			}
 			Mat3 inv;
-			if (!next.Inverse(inv)) return true;
+			if (!ValidPrimaryMatrix(next, whiteSpan) || !next.Inverse(inv)) return true;
 			matrix = next;
 			matrixInverse = inv;
 			return true;
@@ -291,7 +338,8 @@ namespace Calibration
 			// Where the curve starts to rise (BTB-clipped: about 0; lifted: below).
 			const double bottom = curves[k].Eval(minDevice);
 			const double span = curves[k].Eval(1.0) - bottom;
-			responsiveFrom[k] = curves[k].Inverse(bottom + 1e-9 * (std::max)(span, 1e-12), minDevice, maxDevice);
+			responsiveFrom[k] = (std::min)(0.0,
+				curves[k].Inverse(bottom + 1e-9 * (std::max)(span, 1e-12), minDevice, maxDevice));
 		}
 		valid = true;
 		FitResidual(m, options);
@@ -518,17 +566,30 @@ namespace Calibration
 
 	bool DisplayModel::Inverse(const Vec3& xyz, Vec3& device, const Vec3* start, double tolerance) const
 	{
-		if (!valid) return false;
+		if (!valid || !std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2])) return false;
+		// When the display does not respond below zero (BTB clipped / crushed toe), check exact zero drive first
+		// so black targets on a flat crushed toe return 0.0 instead of lifting to the LM off-toe start (0.01).
+		if (responsiveFrom[0] >= 0.0 && responsiveFrom[1] >= 0.0 && responsiveFrom[2] >= 0.0)
+		{
+			const Vec3 dZero = { 0.0, 0.0, 0.0 };
+			const double scale = (std::max)(xyz[1], 0.0) + epsilon;
+			if (Norm(Scale(Sub(xyz, Forward(dZero)), 1.0 / scale)) <= tolerance)
+			{
+				device = dZero;
+				return true;
+			}
+		}
 		const double hi = maxDevice + 0.25;
-		// Starts: the warm start, the linear model's inverse (kept off the
+		// Starts: Clamp01(linear), the warm start, the linear model's inverse (kept off the
 		// curves' flat toe), mid grey. The best result wins.
-		Vec3 starts[3];
-		int count = 0;
-		if (start) starts[count++] = *start;
 		const Vec3 g = matrixInverse * Sub(xyz, black);
 		Vec3 linear;
 		for (int k = 0; k < 3; ++k)
 			linear[k] = (std::max)(responsiveFrom[k] + 0.01, curves[k].Inverse(g[k], responsiveFrom[k], hi));
+		Vec3 starts[4];
+		int count = 0;
+		starts[count++] = Clamp01(linear);
+		if (start) starts[count++] = *start;
 		starts[count++] = linear;
 		starts[count++] = { 0.5, 0.5, 0.5 };
 		double best = 1e300;
@@ -539,6 +600,34 @@ namespace Calibration
 			const double err = Refine(xyz, d, tolerance);
 			if (err < best) { best = err; bestD = d; }
 			if (best <= tolerance) break;
+		}
+		if (best <= tolerance && (bestD[0] < 0.0 || bestD[1] < 0.0 || bestD[2] < 0.0))
+		{
+			const double scale = (std::max)(xyz[1], 0.0) + epsilon;
+			auto relError = [&](const Vec3& p) { return Norm(Scale(Sub(xyz, Forward(p)), 1.0 / scale)); };
+			Vec3 allZero = bestD;
+			for (int k = 0; k < 3; ++k) if (allZero[k] < 0.0) allZero[k] = 0.0;
+			const double errAll = relError(allZero);
+			if (errAll <= tolerance)
+			{
+				bestD = allZero;
+				best = errAll;
+			}
+			else
+			{
+				for (int k = 0; k < 3; ++k)
+				{
+					if (bestD[k] >= 0.0) continue;
+					Vec3 trial = bestD;
+					trial[k] = 0.0;
+					const double errTrial = relError(trial);
+					if (errTrial <= tolerance)
+					{
+						bestD = trial;
+						best = errTrial;
+					}
+				}
+			}
 		}
 		device = bestD;
 		return best <= tolerance;
@@ -766,7 +855,8 @@ namespace Calibration
 				idx[a] = inner;
 				const Vec3 neighbour = lut.At(idx[0], idx[1], idx[2]);
 				axisSlope[a] = Scale(upper ? Sub(corner, neighbour) : Sub(neighbour, corner), step);
-				natural = Add(natural, axisSlope[a]);
+				if (axisSlope[a][a] > 0.0)
+					natural = Add(natural, axisSlope[a]);
 			}
 			(upper ? lut.endSlopes.naturalHigh : lut.endSlopes.naturalLow) = natural;
 			Vec3 wanted;
@@ -776,21 +866,58 @@ namespace Calibration
 				continue;
 			}
 			(upper ? lut.endSlopes.fittedHigh : lut.endSlopes.fittedLow) = true;
-			(upper ? lut.endSlopes.slopeHigh : lut.endSlopes.slopeLow) = wanted;
-			const Vec3 change = Sub(wanted, natural);
+			Vec3 s[3] = {};
+			for (int k = 0; k < 3; ++k)
+			{
+				const double capAxis = (std::max)(0.0, (upper ? corner[k] : (1.0 - corner[k])) * step);
+				double cap[3] = { capAxis, capAxis, capAxis };
+				double alloc[3] = { 0.0, 0.0, 0.0 };
+				bool freeAxis[3] = { cap[0] > 1e-12, cap[1] > 1e-12, cap[2] > 1e-12 };
+				double rem = (std::max)(0.0, wanted[k]);
+				for (int pass = 0; pass < 3 && rem > 1e-12; ++pass)
+				{
+					int freeCount = 0;
+					double wSum = 0.0;
+					for (int a = 0; a < 3; ++a)
+						if (freeAxis[a]) { ++freeCount; wSum += (std::max)(0.0, axisSlope[a][k]); }
+					if (freeCount == 0) break;
+					double trial[3] = { 0.0, 0.0, 0.0 };
+					bool anyCapped = false;
+					for (int a = 0; a < 3; ++a)
+					{
+						if (!freeAxis[a]) continue;
+						const double wAxis = (std::max)(0.0, axisSlope[a][k]);
+						const double share = wSum > 1e-6 ? (wAxis / wSum) : (1.0 / freeCount);
+						trial[a] = rem * share;
+						if (alloc[a] + trial[a] > cap[a] + 1e-12) anyCapped = true;
+					}
+					if (!anyCapped)
+					{
+						for (int a = 0; a < 3; ++a)
+							if (freeAxis[a]) alloc[a] += trial[a];
+						rem = 0.0;
+						break;
+					}
+					for (int a = 0; a < 3; ++a)
+					{
+						if (freeAxis[a] && alloc[a] + trial[a] >= cap[a] - 1e-12)
+						{
+							rem -= (cap[a] - alloc[a]);
+							alloc[a] = cap[a];
+							freeAxis[a] = false;
+						}
+					}
+					if (rem < 0.0) rem = 0.0;
+				}
+				for (int a = 0; a < 3; ++a) s[a][k] = alloc[a];
+				(upper ? lut.endSlopes.slopeHigh : lut.endSlopes.slopeLow)[k] = alloc[0] + alloc[1] + alloc[2];
+			}
 			for (int a = 0; a < 3; ++a)
 			{
-				Vec3 s = axisSlope[a];
-				for (int k = 0; k < 3; ++k)
-				{
-					const double total = axisSlope[0][k] + axisSlope[1][k] + axisSlope[2][k];
-					const double share = std::fabs(total) > 1e-6 ? axisSlope[a][k] / total : 1.0 / 3.0;
-					s[k] += change[k] * share;
-				}
 				int idx[3] = { c, c, c };
 				idx[a] = inner;
-				Vec3 neighbour = upper ? Sub(corner, Scale(s, 1.0 / step)) : Add(corner, Scale(s, 1.0 / step));
-				for (int k = 0; k < 3; ++k) neighbour[k] = (std::min)((std::max)(neighbour[k], -0.5), 1.5);
+				Vec3 neighbour = upper ? Sub(corner, Scale(s[a], 1.0 / step)) : Add(corner, Scale(s[a], 1.0 / step));
+				for (int k = 0; k < 3; ++k) neighbour[k] = (std::min)((std::max)(neighbour[k], 0.0), 1.0);
 				lut.Set(idx[0], idx[1], idx[2], neighbour);
 			}
 		}
@@ -811,26 +938,114 @@ namespace Calibration
 			out += "# " + line + "\n";
 		}
 		out += "LUT_3D_SIZE " + std::to_string(lut.size) + "\n";
-		char text[96];
 		const size_t count = lut.data.size() / 3;
 		out.reserve(out.size() + count * 30);
+#ifdef _MSC_VER
+		struct ClassicNumericLocale
+		{
+			_locale_t handle = _create_locale(LC_NUMERIC, "C");
+			~ClassicNumericLocale() { if (handle) _free_locale(handle); }
+		};
+		static const ClassicNumericLocale classicLocale;
+		char text[256] = {};
 		for (size_t i = 0; i < count; ++i)
 		{
-			std::snprintf(text, sizeof(text), "%.7f %.7f %.7f\n", lut.data[3 * i], lut.data[3 * i + 1], lut.data[3 * i + 2]);
+			text[0] = '\0';
+			if (classicLocale.handle)
+				_snprintf_s_l(text, sizeof(text), _TRUNCATE, "%.7f %.7f %.7f\n", classicLocale.handle,
+					lut.data[3 * i], lut.data[3 * i + 1], lut.data[3 * i + 2]);
+			else
+				std::snprintf(text, sizeof(text), "%.7f %.7f %.7f\n",
+					lut.data[3 * i], lut.data[3 * i + 1], lut.data[3 * i + 2]);
+			text[sizeof(text) - 1] = '\0';
 			out += text;
 		}
+#else
+		std::ostringstream lineOut;
+		lineOut.imbue(std::locale::classic());
+		lineOut << std::fixed << std::setprecision(7);
+		for (size_t i = 0; i < count; ++i)
+		{
+			lineOut.str(std::string());
+			lineOut.clear();
+			lineOut << lut.data[3 * i] << ' ' << lut.data[3 * i + 1] << ' ' << lut.data[3 * i + 2] << '\n';
+			out += lineOut.str();
+		}
+#endif
 		return out;
 	}
 
 	bool WriteCube(const Lut3D& lut, const std::string& path, const std::string& title,
 		const std::vector<std::string>& comments, std::string* error)
 	{
-		std::ofstream file(path, std::ios::binary | std::ios::trunc);
-		if (!file) { if (error) *error = "cannot open " + path; return false; }
+		if (path.empty()) { if (error) *error = "cannot open empty path"; return false; }
 		const std::string text = FormatCube(lut, title, comments);
-		file.write(text.data(), static_cast<std::streamsize>(text.size()));
-		if (!file) { if (error) *error = "cannot write " + path; return false; }
+		static std::atomic<unsigned long> tempSeq{ 0 };
+		const unsigned long seq = ++tempSeq;
+#ifdef _WIN32
+		auto widenPath = [](const std::string& utf8) -> std::wstring
+		{
+			if (utf8.empty()) return std::wstring();
+			int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+			const UINT page = n > 0 ? CP_UTF8 : CP_ACP;
+			n = MultiByteToWideChar(page, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
+			std::wstring wide(static_cast<size_t>((std::max)(n, 0)), L'\0');
+			if (n > 0) MultiByteToWideChar(page, 0, utf8.data(), static_cast<int>(utf8.size()), &wide[0], n);
+			return wide;
+		};
+		const std::wstring widePath = widenPath(path);
+		const std::wstring tempPath = widePath + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq);
+		const HANDLE handle = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle == INVALID_HANDLE_VALUE)
+		{
+			if (error) *error = "cannot open " + path;
+			return false;
+		}
+		size_t offset = 0;
+		bool ok = true;
+		while (offset < text.size())
+		{
+			const DWORD chunk = static_cast<DWORD>((std::min)(text.size() - offset, static_cast<size_t>(1u << 20)));
+			DWORD written = 0;
+			if (!WriteFile(handle, text.data() + offset, chunk, &written, nullptr) || written != chunk)
+			{
+				ok = false;
+				break;
+			}
+			offset += written;
+		}
+		if (ok && !FlushFileBuffers(handle)) ok = false;
+		CloseHandle(handle);
+		if (!ok || !MoveFileExW(tempPath.c_str(), widePath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+		{
+			DeleteFileW(tempPath.c_str());
+			if (error) *error = "cannot write " + path;
+			return false;
+		}
 		return true;
+#else
+		const std::string tempPath = path + ".tmp." + std::to_string(seq);
+		{
+			std::ofstream file(tempPath.c_str(), std::ios::binary | std::ios::trunc);
+			if (!file) { if (error) *error = "cannot open " + path; return false; }
+			file.write(text.data(), static_cast<std::streamsize>(text.size()));
+			file.flush();
+			if (!file)
+			{
+				file.close();
+				std::remove(tempPath.c_str());
+				if (error) *error = "cannot write " + path;
+				return false;
+			}
+		}
+		if (std::rename(tempPath.c_str(), path.c_str()) != 0)
+		{
+			std::remove(tempPath.c_str());
+			if (error) *error = "cannot write " + path;
+			return false;
+		}
+		return true;
+#endif
 	}
 
 	// ---------------------------------------------------------------- Verify
@@ -842,21 +1057,34 @@ namespace Calibration
 		report.entries = entries;
 		std::vector<double> values;
 		double sum = 0.0;
+		bool allFinite = true;
 		for (VerifyEntry& e : report.entries)
 		{
 			e.deltaE = DeltaE2000(XyzToLab(e.targetXyz, targetWhite), XyzToLab(e.measuredXyz, targetWhite));
+			if (!std::isfinite(e.deltaE))
+			{
+				allFinite = false;
+				continue;
+			}
 			values.push_back(e.deltaE);
 			sum += e.deltaE;
 			if (e.deltaE > report.maxDeltaE) { report.maxDeltaE = e.deltaE; report.worstLabel = e.label; }
 		}
-		if (!values.empty())
+		if (!allFinite)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			report.meanDeltaE = nan;
+			report.maxDeltaE = nan;
+			report.p95DeltaE = nan;
+		}
+		else if (!values.empty())
 		{
 			report.meanDeltaE = sum / values.size();
 			std::sort(values.begin(), values.end());
 			const size_t i = static_cast<size_t>(std::ceil(0.95 * values.size())) - 1;
 			report.p95DeltaE = values[(std::min)(i, values.size() - 1)];
 		}
-		report.pass = !values.empty() && report.meanDeltaE < report.passMean && report.maxDeltaE < report.passMax;
+		report.pass = allFinite && !values.empty() && report.meanDeltaE < report.passMean && report.maxDeltaE < report.passMax;
 
 		const double range = targetWhite[1] - targetBlack[1];
 		for (const auto& g : greys)
@@ -886,6 +1114,7 @@ namespace Calibration
 			return o;
 		};
 		std::ostringstream out;
+		out.imbue(std::locale::classic());
 		out.precision(6);
 		out << "{\n  \"mean_de2000\": " << report.meanDeltaE << ",\n  \"max_de2000\": " << report.maxDeltaE
 			<< ",\n  \"p95_de2000\": " << report.p95DeltaE << ",\n  \"worst\": \"" << escape(report.worstLabel)

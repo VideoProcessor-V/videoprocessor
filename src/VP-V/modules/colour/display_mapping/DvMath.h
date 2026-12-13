@@ -17,6 +17,8 @@ namespace DvMath
 	{
 		const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
 		const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+		if (!std::isfinite(nits))
+			return nits > 0.0 ? std::pow(c2 / c3, m2) : std::pow(c1, m2);
 		const double y = (nits < 0.0 ? 0.0 : nits) / 10000.0;
 		const double p = std::pow(y, m1);
 		return std::pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
@@ -26,6 +28,8 @@ namespace DvMath
 	{
 		const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
 		const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
+		if (!std::isfinite(pq))
+			return pq > 0.0 ? 10000.0 * std::pow((c2 / c3 - c1) / 1e-4, 1.0 / m1) : 0.0;
 		const double e = std::pow(pq < 0.0 ? 0.0 : pq, 1.0 / m2);
 		const double num = e - c1 > 0.0 ? e - c1 : 0.0;
 		// GEM-W1B V1 colour-dv-hdr MUST-2: c2 - c3*e reaches 0 at pq ~1.99 (whiter than white plus saturation/hue
@@ -50,7 +54,7 @@ namespace DvMath
 	{
 		const double d = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
 			m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-		if (!(std::fabs(d) > 1e-15))
+		if (!std::isfinite(d) || !(std::fabs(d) > 1e-15))
 			return false;
 		inv[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / d;
 		inv[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / d;
@@ -81,11 +85,16 @@ namespace DvMath
 	constexpr double kBt709Red[2] = { 0.640, 0.330 }, kBt709Green[2] = { 0.300, 0.600 }, kBt709Blue[2] = { 0.150, 0.060 };
 	constexpr double kD65[2] = { 0.3127, 0.3290 };
 
-	// RGB -> XYZ of primaries (CIE xy of R, G, B, W), the white at Y = 1. false (and m untouched): a y <= 0 or
-	// singular primaries.
+	// RGB -> XYZ of primaries (CIE xy of R, G, B, W), the white at Y = 1. false (and m untouched): a y <= 0,
+	// non-finite chromaticities, singular primaries, or a white point outside the primaries triangle (S_c <= 0).
 	inline bool RgbToXyz(const double red[2], const double green[2], const double blue[2], const double white[2], double m[3][3])
 	{
-		if (!(red[1] > 0.0) || !(green[1] > 0.0) || !(blue[1] > 0.0) || !(white[1] > 0.0))
+		if (!red || !green || !blue || !white ||
+			!std::isfinite(red[0]) || !std::isfinite(red[1]) ||
+			!std::isfinite(green[0]) || !std::isfinite(green[1]) ||
+			!std::isfinite(blue[0]) || !std::isfinite(blue[1]) ||
+			!std::isfinite(white[0]) || !std::isfinite(white[1]) ||
+			!(red[1] > 0.0) || !(green[1] > 0.0) || !(blue[1] > 0.0) || !(white[1] > 0.0))
 			return false;
 		auto xyz = [](const double c[2], double v[3]) {
 			v[0] = c[0] / c[1];
@@ -103,6 +112,9 @@ namespace DvMath
 			return false;
 		double S[3];
 		Mul(Pi, W, S);
+		if (!std::isfinite(S[0]) || !std::isfinite(S[1]) || !std::isfinite(S[2]) ||
+			!(S[0] > 0.0) || !(S[1] > 0.0) || !(S[2] > 0.0))
+			return false;
 		for (int r = 0; r < 3; ++r)
 			for (int c = 0; c < 3; ++c)
 				m[r][c] = P[r][c] * S[c];

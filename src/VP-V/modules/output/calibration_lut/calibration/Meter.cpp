@@ -256,6 +256,7 @@ namespace Calibration
 				e.text = "Could not send a key to spotread.";
 				return Fail(MeterStatus::Fatal, e);
 			}
+			parser.OnInputSent();
 			state = State::WaitingPrompt;
 		}
 		const double deadline = Now() + options.openTimeoutSeconds;

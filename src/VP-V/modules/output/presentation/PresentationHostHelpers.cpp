@@ -9,6 +9,7 @@
 #include <VP-V/modules/control/diagnostics/DiagnosticHistory.h>
 #include <VP-V/modules/control/renderer/VpvHostAccess.h>
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
+#include <VP-V/modules/output/presentation/MonitorRefreshQuery.h>
 #include <VP-V/modules/output/presentation/RepeatReuseRegistryKey.h>
 
 #include <atlbase.h>
@@ -54,13 +55,16 @@ namespace Vpv
 		double OpenLoopGridVsync(double displayHz, double now, double qpcFrequency,
 			bool (*dwmCompositionTiming)(double&, int64_t&))
 		{
+			if (!dwmCompositionTiming || !(displayHz > 0.0) || !std::isfinite(displayHz) ||
+				!std::isfinite(now) || !(qpcFrequency > 0.0) || !std::isfinite(qpcFrequency))
+				return 0.0;
 			double dwmHz = 0.0;
 			int64_t vblank = 0;
-			if (!dwmCompositionTiming || !dwmCompositionTiming(dwmHz, vblank) || vblank <= 0 || !(displayHz > 0.0) ||
+			if (!dwmCompositionTiming(dwmHz, vblank) || vblank <= 0 || !(dwmHz > 0.0) || !std::isfinite(dwmHz) ||
 				std::abs(dwmHz - displayHz) > OpenLoopDisplayRate::kDwmAgreesWithMode * displayHz)
 				return 0.0;
 			const double vblankSeconds = static_cast<double>(vblank) / qpcFrequency;
-			return std::abs(now - vblankSeconds) < 1.0 ? vblankSeconds : 0.0;
+			return std::isfinite(vblankSeconds) && std::abs(now - vblankSeconds) < 1.0 ? vblankSeconds : 0.0;
 		}
 
 		void ResolveRenderAheadTimers(RenderAhead::Presenter& presenter, bool timersReady,
@@ -159,15 +163,31 @@ namespace Vpv
 			// Hunt 2 05-renderahead M5 (queue_timing_fixes): in open loop the planned rate is
 			// refined to the display's real refresh, measured from DWM's vblank times, so the
 			// chain does not drift into a lateness correction (a dropped extra) every few
-			// minutes. Only DWM vblanks at the planned rate (the same display) are used.
+			// minutes. Only DWM vblanks at the planned rate (the same display) are used; when
+			// choice came from exact DisplayConfig timing, require NTSC-separating agreement so
+			// another monitor's integer DWM clock never hijacks a fractional display.
 			if (h.queueTimingFixes && choice.openLoop)
 			{
+				const bool exactDisplayConfig = choice.source == OpenLoopDisplayRate::Source::DisplayConfig;
+				const auto agreesWithPlanned = [&](double candidateHz)
+				{
+					const bool sameBand = std::abs(candidateHz - choice.hz) <=
+						OpenLoopDisplayRate::kDwmAgreesWithMode * choice.hz;
+					return sameBand && (!exactDisplayConfig || RefreshRateMatches(candidateHz, choice.hz, true));
+				};
 				LARGE_INTEGER frequency{};
-				if (dwmVblank > 0 && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 &&
-					DisplayRefreshBounds::Accepts(c.dwmHz) &&
-					std::abs(c.dwmHz - choice.hz) <= OpenLoopDisplayRate::kDwmAgreesWithMode * choice.hz)
+				if (DisplayRefreshBounds::Accepts(c.dwmHz) && !agreesWithPlanned(c.dwmHz))
+				{
+					h.openLoopGridRate.Reset();
+					h.openLoopGridRateLogged = false;
+				}
+				else if (dwmVblank > 0 && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 &&
+					DisplayRefreshBounds::Accepts(c.dwmHz) && agreesWithPlanned(c.dwmHz))
+				{
 					h.openLoopGridRate.Add(static_cast<double>(dwmVblank) / static_cast<double>(frequency.QuadPart), choice.hz);
-				const double refined = h.openLoopGridRate.Refine(choice.hz);
+				}
+				const double gridHz = h.openLoopGridRate.Hz();
+				const double refined = (gridHz > 0.0 && agreesWithPlanned(gridHz)) ? gridHz : choice.hz;
 				if (refined != choice.hz && !h.openLoopGridRateLogged)
 				{
 					h.openLoopGridRateLogged = true;
@@ -211,8 +231,14 @@ namespace Vpv
 			if (!h.renderAheadEnabled)
 			{
 				h.renderAheadBudgetVeto = false;
-				h.renderAheadPresenter.budgetVeto = false;
 				h.renderAheadBudgetCredit = 0;
+				h.renderAheadPresenter.ClearBudget();
+				if (!h.renderAheadPresenter.tdOn)
+				{
+					RenderAheadBreak(h.renderAheadPresenter);
+					h.renderAheadPresenter.credit.Reset();
+					h.renderAheadPresenter.creditFrames.store(0, std::memory_order_release);
+				}
 				if (h.releaseFallback)
 				{
 					h.releaseFallback("render-ahead");
@@ -220,9 +246,9 @@ namespace Vpv
 				}
 				return;
 			}
-			double displayHz = h.renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
-			if (!(displayHz > 0.0))
-				displayHz = h.presentationTelemetry.Snapshot().measuredDisplayHz;
+			const double measuredHz = h.presentationTelemetry.Snapshot().measuredDisplayHz;
+			const double nominalHz = h.renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+			const double displayHz = DisplayRefreshBounds::Accepts(measuredHz) ? measuredHz : nominalHz;
 			const size_t activeTarget = h.renderAheadPresenter.activeQueueTarget.load(std::memory_order_acquire);
 			const size_t queueFrames = activeTarget > 0 ? activeTarget : h.earlyUploadQueueTarget.load(std::memory_order_acquire);
 			const RenderAhead::HostSteps::BudgetStep step = RenderAhead::HostSteps::StepDelayBudget(
@@ -230,9 +256,11 @@ namespace Vpv
 			if (!step.decided)
 			{
 				h.renderAheadPresenter.budgetVeto = h.renderAheadBudgetVeto;
+				h.renderAheadPresenter.budgetCredit = h.renderAheadBudgetCredit;
 				return;   // rates not known yet: the last decision stands
 			}
 			h.renderAheadBudgetCredit = step.credit;
+			h.renderAheadPresenter.budgetCredit = step.credit;
 			if (step.changed)
 			{
 				if (step.veto)
@@ -298,6 +326,7 @@ namespace Vpv
 					h.engageFallback("render-ahead", why);
 				return;
 			}
+			h.renderAheadPresenter.ClearPresentIds();
 			if (h.ensureAutoLimitedFallback)
 				h.ensureAutoLimitedFallback();
 		}
@@ -352,7 +381,7 @@ namespace Vpv
 			for (const auto& k : known)
 				if (k.hook != nullptr && c.knownCount < static_cast<int>(c.known.size()))
 					c.known[c.knownCount++] = k;
-			const int extraLimit = (std::min)(h.extraKnownCount, static_cast<int>(h.extraKnown.size()));
+			const int extraLimit = (std::max)(0, (std::min)(h.extraKnownCount, static_cast<int>(h.extraKnown.size())));
 			for (int i = 0; i < extraLimit; ++i)
 				if (h.extraKnown[static_cast<size_t>(i)].hook != nullptr && c.knownCount < static_cast<int>(c.known.size()))
 					c.known[c.knownCount++] = h.extraKnown[static_cast<size_t>(i)];
@@ -375,8 +404,9 @@ namespace Vpv
 				return hostTargetLeadMs;
 			presenter.matchedRate.enabled = renderAheadOn && !presenter.budgetVeto;
 			presenter.matchedRate.sourceHz = sourceHz;
-			presenter.matchedRate.displayHz = displayHz > 0.0 ? displayHz :
-				(measuredDisplayHz > 0.0 ? measuredDisplayHz : presenter.displayRate.hz);
+			presenter.matchedRate.displayHz = DisplayRefreshBounds::Accepts(measuredDisplayHz) ? measuredDisplayHz :
+				(displayHz > 0.0 ? displayHz :
+					(measuredDisplayHz > 0.0 ? measuredDisplayHz : presenter.displayRate.hz));
 			CComPtr<IDXGISwapChain> native;
 			if (swapchain)
 				native.Attach(pl_d3d11_swapchain_unwrap(swapchain));

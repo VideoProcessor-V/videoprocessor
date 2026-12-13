@@ -17,6 +17,7 @@
 
 #include <DebugLog.h>
 
+#include <cmath>
 #include <utility>
 
 namespace Vpv
@@ -63,6 +64,35 @@ namespace Vpv
 				return;
 			static const int64_t qpcHz = []() { LARGE_INTEGER hz; hz.QuadPart = 0; QueryPerformanceFrequency(&hz); return static_cast<int64_t>(hz.QuadPart); }();
 			const std::shared_ptr<PresentEnd> end = EndFor(c.host, true);
+			if (end && pc.native != end->lastSwapchain)
+			{
+				const bool replaced = end->lastSwapchain != nullptr;
+				end->lastSwapchain = pc.native;
+				end->lastSyncQpc = 0;
+				if (replaced)
+					end->vsync.OnSwapchainChanged();
+				if (pc.native)
+				{
+					p->NoteIdsSwapchain(pc.native);
+					if (replaced)
+						p->RestartChain();
+				}
+				else if (replaced)
+				{
+					p->ClearPresentIds();
+					p->RestartChain();
+				}
+			}
+			const RenderAhead::PresentStatistics stats = RenderAhead::ReadPresentStatistics(pc.native);
+			if (stats.available)
+				p->NoteIdsSwapchain(pc.native);
+			if (end)
+			{
+				if (stats.disjoint)
+					end->lastSyncQpc = 0;
+				else if (stats.available && stats.syncQpc > 0)
+					end->lastSyncQpc = stats.syncQpc;
+			}
 			bool havePresentId = false;
 			uint32_t presentId = 0;
 			if (pc.native && pc.submitted && !pc.extrasSpentTime)
@@ -89,8 +119,9 @@ namespace Vpv
 			f.openLoop = pc.openLoop;
 			f.now = pc.now;
 			// P6-S4-MATCHED (Slice 5 HIGH-02 / Slice 6 HIGH-01): on the Plain path at matched rates
-			// (maxExtras == 0), plan and commit frame N+1 so Schedule continuity, targetLeadMs, open-loop
-			// estimatedLeadMs, and the B3-Z post-present slot stay alive across consecutive frames.
+			// (maxExtras == 0), observe the pre-read DXGI frame statistics first so cold-start Frame 1
+			// anchors on actual VBlank and consecutive frames close the Schedule loop, then plan and commit
+			// frame N+1.
 			if (f.kind == RenderAhead::AfterPresentKind::Plain && pc.rendered && pc.submitted && !p->committed &&
 				p->Active(p->matchedRate.enabled) && p->matchedRate.sourceHz > 0.0 && p->matchedRate.displayHz > 0.0)
 			{
@@ -99,21 +130,35 @@ namespace Vpv
 				in.sourcePeriod = 1.0 / p->matchedRate.sourceHz;
 				in.displayPeriod = 1.0 / p->matchedRate.displayHz;
 				in.mainPresentId = havePresentId ? presentId : 0;
+				const double ratio = in.sourcePeriod / in.displayPeriod;
+				if (std::isfinite(ratio) && RenderAhead::MaxExtras(ratio) == 0 &&
+					stats.available && !stats.disjoint && stats.syncQpc > 0 && qpcHz > 0)
+				{
+					const double syncSec = static_cast<double>(stats.syncQpc) / static_cast<double>(qpcHz);
+					const double shownAt = syncSec - static_cast<double>(
+						static_cast<int32_t>(stats.syncRefreshCount - stats.presentRefreshCount)) * in.displayPeriod;
+					if (p->schedule.Observe(stats.presentCount, shownAt, in.displayPeriod))
+					{
+						++p->late;
+						(void)p->schedule.TakeLateDrops();
+					}
+					p->NoteObservation();
+				}
 				if (pc.swapEndQpc > 0 && qpcHz > 0)
 				{
 					const double swapEndSec = static_cast<double>(pc.swapEndQpc) / static_cast<double>(qpcHz);
 					in.swapEndSeconds = swapEndSec;
-					in.now = (pc.now > 0.0 && std::abs(pc.now - swapEndSec) < 1.0) ? pc.now : swapEndSec;
-					if (end && end->lastSyncQpc > 0)
-					{
-						const double gridSec = static_cast<double>(end->lastSyncQpc) / static_cast<double>(qpcHz);
-						if (std::abs(gridSec - in.now) < 60.0)
-							in.gridVsync = gridSec;
-					}
+					in.now = (pc.now >= swapEndSec && (pc.now - swapEndSec) < 0.25) ? pc.now : swapEndSec;
 				}
 				else
 				{
 					in.now = pc.now;
+				}
+				if (end && end->lastSyncQpc > 0 && qpcHz > 0)
+				{
+					const double gridSec = static_cast<double>(end->lastSyncQpc) / static_cast<double>(qpcHz);
+					if (std::abs(gridSec - in.now) < OpenLoopDisplayRate::VBlankGridRate::kWindowSeconds)
+						in.gridVsync = gridSec;
 				}
 				const RenderAhead::MatchedRatePlan plan = RenderAhead::PlanMatchedRate(*p, in);
 				if (plan.valid && RenderAhead::CommitMatchedRate(*p, plan, in))
@@ -136,15 +181,13 @@ namespace Vpv
 				p->matchedRate.releaseAt = 0.0;
 				p->matchedRate.postPresentSlotSeconds = 0.0;
 			}
-			const RenderAhead::AfterPresentResult r = RenderAhead::PresenterAfterPresent(*p, f, pc.native);
+			const RenderAhead::AfterPresentResult r = RenderAhead::PresenterAfterPresent(*p, f, pc.native, &stats);
 			pc.outcome.committed = r.committed;
 			pc.outcome.targetLeadMs = r.targetLeadMs;
 			pc.outcome.raiseTargetLead = r.raised;
 			pc.outcome.estimatedLeadMs = r.estimatedLeadMs;
 			if (end)
 			{
-				if (r.statistics.available && r.statistics.syncQpc > 0)
-					end->lastSyncQpc = r.statistics.syncQpc;
 				end->qpc.store(pc.swapEndQpc, std::memory_order_relaxed);
 				end->extrasSpentTime.store(pc.extrasSpentTime, std::memory_order_relaxed);
 				end->valid.store(true, std::memory_order_release);
@@ -152,8 +195,8 @@ namespace Vpv
 			}
 		}
 
-		// CG-PVH: present-vs-vsync histogram. Log-only (nothing here reaches a present). The statistics are the read
-		// PresenterAfterPresent already made (no second GetFrameStatistics); the one extra DXGI call is
+		// CG-PVH: present-vs-vsync histogram. Log-only (nothing here reaches a present). The statistics are the single read
+		// OnAfterPresent already made (no second GetFrameStatistics); the one extra DXGI call is
 		// GetLastPresentCount, the id of the present just made, to pair its swap end with the statistics' PresentCount.
 		// An extras frame's last present is an extra, not the main one, so its lead is not recorded (the hold still is).
 		void PresenterExtension::ObservePresentVsync(PresentEnd& end, const RE::PresentContext& pc,

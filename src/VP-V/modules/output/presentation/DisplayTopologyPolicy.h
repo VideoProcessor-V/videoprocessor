@@ -48,6 +48,16 @@ namespace Vpv
 			const DISPLAYCONFIG_PATH_INFO& path,
 			const std::wstring& device,
 			std::string& error);
+		bool HasPendingRecovery(const std::string& statePath);
+		bool RestorePending(
+			const std::string& statePath,
+			const char* reason,
+			bool& restored,
+			std::string& error);
+		bool BeginTargetOnly(
+			const std::wstring& friendlyName,
+			const std::string& statePath,
+			std::string& error);
 		bool RecoverDisplayTopologyStartupPolicy(
 			const std::string& statePath,
 			const char* reason,

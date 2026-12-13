@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 
 // W4-6.6 (T2#3): GPU-cached 33^3 FP32 (rgba32f) certified tetrahedral 3D LUT for CAM16 appearance.
@@ -100,7 +101,7 @@ namespace Cam16LutCache
 		uint64_t DeviceEpoch() const;
 		unsigned long long Rebuilds() const;
 		unsigned long long LutFallbackCount() const;
-		const std::string& LastFallbackReason() const;
+		std::string LastFallbackReason() const;
 		void RecordFallback(const std::string& reason);
 		size_t VramBytes() const;
 
@@ -116,6 +117,12 @@ namespace Cam16LutCache
 
 	private:
 		using Clock = std::chrono::steady_clock;
+		void ForgetGpuHandlesLocked();
+		void RecordFallbackLocked(const std::string& reason);
+		double RebakesPerSecondLocked() const;
+		double BakedKeyAgeSecondsLocked() const;
+
+		mutable std::mutex m_mutex;
 		pl_gpu m_gpu = nullptr;
 		pl_dispatch m_dispatch = nullptr;
 		pl_tex m_bake = nullptr;

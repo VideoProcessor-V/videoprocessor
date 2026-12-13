@@ -37,8 +37,24 @@ namespace Calibration
 
 	namespace
 	{
-		int Shift(const PatternOutputInfo& f) { return static_cast<int>(f.codeBits) - 8; }
-		int MaxCode(const PatternOutputInfo& f) { return (1 << f.codeBits) - 1; }
+		int ClampedCodeBits(const PatternOutputInfo& f)
+		{
+			return static_cast<int>((std::min)((std::max)(f.codeBits, 8u), 16u));
+		}
+		int ClampedContainerBits(const PatternOutputInfo& f)
+		{
+			const uint32_t cb = static_cast<uint32_t>(ClampedCodeBits(f));
+			return static_cast<int>((std::min)((std::max)(f.containerBits, cb), 16u));
+		}
+		int Shift(const PatternOutputInfo& f) { return ClampedCodeBits(f) - 8; }
+		int MaxCode(const PatternOutputInfo& f) { return (1 << ClampedCodeBits(f)) - 1; }
+
+		bool IsNeutralMeasurementFirst(const Patch& p)
+		{
+			return p.space == PatchSpace::Device &&
+				(p.kind == PatchKind::Black || p.kind == PatchKind::Greyscale || p.kind == PatchKind::NearBlack ||
+					p.kind == PatchKind::Btb || p.kind == PatchKind::Wtw);
+		}
 	}
 
 	int BlackCode(const PatternOutputInfo& f) { return f.limitedRange ? 16 << Shift(f) : 0; }
@@ -51,11 +67,14 @@ namespace Calibration
 
 	uint16_t ContainerValue(const PatternOutputInfo& f, int code)
 	{
-		code = (std::min)((std::max)(code, 0), MaxCode(f));
-		if (f.containerBits == f.codeBits) return static_cast<uint16_t>(code);
+		const int codeBits = ClampedCodeBits(f);
+		const int containerBits = ClampedContainerBits(f);
+		const int maxCode = (1 << codeBits) - 1;
+		code = (std::min)((std::max)(code, 0), maxCode);
+		if (containerBits == codeBits) return static_cast<uint16_t>(code);
 		// 8-in-10: the code in the top 8 bits, as the sigma-delta writes it.
-		if (f.limitedRange) return static_cast<uint16_t>(code << (f.containerBits - f.codeBits));
-		const double scale = static_cast<double>((1 << f.containerBits) - 1) / MaxCode(f);
+		if (f.limitedRange) return static_cast<uint16_t>(code << (containerBits - codeBits));
+		const double scale = static_cast<double>((1 << containerBits) - 1) / maxCode;
 		return static_cast<uint16_t>(std::lround(code * scale));
 	}
 
@@ -68,7 +87,11 @@ namespace Calibration
 	int SignalToCode(const PatternOutputInfo& f, double signal)
 	{
 		const double black = BlackCode(f), white = WhiteCode(f);
-		return static_cast<int>(std::lround(black + signal * (white - black)));
+		const double lo = LowestLegalCode(f) - 1.0, hi = HighestLegalCode(f) + 1.0;
+		if (std::isnan(signal)) return BlackCode(f);
+		if (!std::isfinite(signal)) return static_cast<int>(std::lround(signal > 0.0 ? hi : lo));
+		const double raw = (std::min)((std::max)(black + signal * (white - black), lo), hi);
+		return static_cast<int>(std::lround(raw));
 	}
 
 	PatchCodes CodesForSignal(const PatternOutputInfo& f, const Vec3& signal)
@@ -77,11 +100,19 @@ namespace Calibration
 		const int lo = LowestLegalCode(f), hi = HighestLegalCode(f);
 		for (int c = 0; c < 3; ++c)
 		{
-			int code = SignalToCode(f, signal[c]);
-			if (code < lo || code > hi)
+			int code = BlackCode(f);
+			if (std::isnan(signal[c]))
 			{
 				p.clipped = true;
-				code = (std::min)((std::max)(code, lo), hi);
+			}
+			else
+			{
+				code = SignalToCode(f, signal[c]);
+				if (code < lo || code > hi)
+				{
+					p.clipped = true;
+					code = (std::min)((std::max)(code, lo), hi);
+				}
 			}
 			p.code[c] = code;
 			p.container[c] = ContainerValue(f, code);
@@ -92,12 +123,15 @@ namespace Calibration
 
 	bool PatchRepresentable(const PatternOutputInfo& f, const Patch& patch)
 	{
+		for (int c = 0; c < 3; ++c)
+			if (!std::isfinite(patch.rgb[c])) return false;
 		if (patch.space != PatchSpace::Device) return true;   // target-signal patches go through the LUT first
 		return !CodesForSignal(f, { patch.rgb[0], patch.rgb[1], patch.rgb[2] }).clipped;
 	}
 
 	double PqEncode(double nits)
 	{
+		if (!std::isfinite(nits)) return nits > 0.0 ? 1.0 : 0.0;
 		const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
 		const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
 		const double y = (std::min)((std::max)(nits / 10000.0, 0.0), 1.0);
@@ -107,6 +141,7 @@ namespace Calibration
 
 	double PqDecode(double signal)
 	{
+		if (!std::isfinite(signal)) return signal > 0.0 ? 10000.0 : 0.0;
 		const double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 4096.0 * 128.0;
 		const double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 4096.0 * 32.0, c3 = 2392.0 / 4096.0 * 32.0;
 		const double e = std::pow((std::min)((std::max)(signal, 0.0), 1.0), 1.0 / m2);
@@ -171,42 +206,93 @@ namespace Calibration
 	{
 		const int n = Count();
 		if (n == 0) return false;
+		bool allFinite = true;
+		for (int i = 0; i < n && allFinite; ++i)
+			for (int c = 0; c < 3; ++c)
+				if (!std::isfinite(readings[static_cast<size_t>(i)][c]))
+					allFinite = false;
+		if (!allFinite)
+			return n >= (std::max)((std::max)(policy.normalMaxReads, policy.nearBlackMaxReads), 1);
 		if (!NearBlack()) return n >= (std::max)(policy.normalMaxReads, 1);
 		const int maxReads = (std::max)(policy.nearBlackMaxReads, 1);
 		if (n >= maxReads) return true;
-		// Early out: two or more readings that agree, above the meter's floor.
+		// Early out: all accumulated readings agree across all 3 XYZ channels, above the meter's floor.
 		if (n >= 2 && !FloorLimited())
 		{
-			const double a = readings[n - 1][1], b = readings[n - 2][1];
-			const double scale = (std::max)(std::fabs(a), std::fabs(b));
-			return std::fabs(a - b) <= policy.tolerance * scale + 0.1 * policy.floorNits;
+			for (int c = 0; c < 3; ++c)
+			{
+				double lo = readings[0][c], hi = lo;
+				for (int i = 1; i < n; ++i)
+				{
+					const double v = readings[static_cast<size_t>(i)][c];
+					lo = (std::min)(lo, v);
+					hi = (std::max)(hi, v);
+				}
+				const double scale = (std::max)(std::fabs(lo), std::fabs(hi));
+				if ((hi - lo) > policy.tolerance * scale + 0.1 * policy.floorNits)
+					return false;
+			}
+			return true;
 		}
 		return false;
 	}
 
 	std::vector<Patch> OrderForMeasurement(const std::vector<Patch>& plan)
 	{
-		std::vector<Patch> grey, rest;
+		std::vector<Patch> drifts, grey, rest;
 		for (const Patch& p : plan)
 		{
-			const bool neutral = p.space == PatchSpace::Device &&
-				(p.kind == PatchKind::Black || p.kind == PatchKind::Greyscale || p.kind == PatchKind::NearBlack ||
-					p.kind == PatchKind::Btb || p.kind == PatchKind::Wtw);
-			(neutral ? grey : rest).push_back(p);
+			if (p.kind == PatchKind::DriftReference)
+				drifts.push_back(p);
+			else if (IsNeutralMeasurementFirst(p))
+				grey.push_back(p);
+			else
+				rest.push_back(p);
 		}
 		std::stable_sort(grey.begin(), grey.end(), [](const Patch& a, const Patch& b)
 		{
 			return a.rgb[0] + a.rgb[1] + a.rgb[2] > b.rgb[0] + b.rgb[1] + b.rgb[2];
 		});
-		// White (signal 1) first: it is the reference for everything after it.
-		std::stable_partition(grey.begin(), grey.end(), [](const Patch& p)
+		if (drifts.empty())
 		{
-			return std::fabs(p.rgb[0] - 1.0) < 1e-9 && std::fabs(p.rgb[1] - 1.0) < 1e-9 && std::fabs(p.rgb[2] - 1.0) < 1e-9;
-		});
+			// White (signal 1) first: it is the reference for everything after it.
+			std::stable_partition(grey.begin(), grey.end(), [](const Patch& p)
+			{
+				return std::fabs(p.rgb[0] - 1.0) < 1e-9 && std::fabs(p.rgb[1] - 1.0) < 1e-9 && std::fabs(p.rgb[2] - 1.0) < 1e-9;
+			});
+		}
 		std::vector<Patch> out;
 		out.reserve(plan.size());
+		if (drifts.empty())
+		{
+			out.insert(out.end(), grey.begin(), grey.end());
+			out.insert(out.end(), rest.begin(), rest.end());
+			return out;
+		}
+		out.push_back(drifts[0]);
 		out.insert(out.end(), grey.begin(), grey.end());
-		out.insert(out.end(), rest.begin(), rest.end());
+		const size_t remDrifts = drifts.size() - 1;
+		if (remDrifts == 0)
+		{
+			out.insert(out.end(), rest.begin(), rest.end());
+			return out;
+		}
+		size_t restPos = 0;
+		for (size_t d = 1; d <= remDrifts; ++d)
+		{
+			const size_t targetRestEnd = (d * rest.size()) / remDrifts;
+			while (restPos < targetRestEnd)
+			{
+				out.push_back(rest[restPos]);
+				++restPos;
+			}
+			out.push_back(drifts[d]);
+		}
+		while (restPos < rest.size())
+		{
+			out.push_back(rest[restPos]);
+			++restPos;
+		}
 		return out;
 	}
 }

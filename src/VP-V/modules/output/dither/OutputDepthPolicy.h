@@ -11,9 +11,10 @@
 namespace OutputDepthPolicy
 {
 	// Bit-depth domain bounds derived from existing VP-V contracts:
-	// - kMinSigmaDeltaBits (8): SigmaDeltaDomain::Limits minimum integer code depth (SigmaDeltaDomain.h).
+	// - kMinSigmaDeltaBits (8), kSigmaDeltaUpperBits (10): integer code domain supported by SigmaDeltaDomain.h.
 	// - kMinFloatSurfaceBits (16): floating-point display surface threshold (VpvRenderParameters.h).
 	constexpr int kMinSigmaDeltaBits = 8;
+	constexpr int kSigmaDeltaUpperBits = 10;
 	constexpr int kMinFloatSurfaceBits = 16;
 
 	enum class OutputDepthMode : int
@@ -51,10 +52,19 @@ namespace OutputDepthPolicy
 
 	inline OutputDepthMode ParseMode(const std::string& value, bool* recognized = nullptr)
 	{
+		auto isAsciiWs = [](char c)
+		{
+			return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+		};
+		size_t start = 0;
+		size_t end = value.size();
+		while (start < end && isAsciiWs(value[start])) ++start;
+		while (end > start && isAsciiWs(value[end - 1])) --end;
+
 		std::string lower;
-		lower.reserve(value.size());
-		for (unsigned char ch : value)
-			lower.push_back(static_cast<char>(std::tolower(ch)));
+		lower.reserve(end - start);
+		for (size_t i = start; i < end; ++i)
+			lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(value[i]))));
 
 		if (lower.empty() || lower == "auto")
 		{
@@ -102,6 +112,20 @@ namespace OutputDepthPolicy
 				return link.errorDetail;
 			return std::string(ToString(link.status));
 		}
+
+		inline void AppendSigmaDeltaDomainNotice(OutputDepthDecision& decision)
+		{
+			if (decision.effectiveColorDepth <= kSigmaDeltaUpperBits)
+				return;
+			const std::string sdNote = std::to_string(decision.effectiveColorDepth)
+				+ "-bit integer output exceeds sigma-delta 8/10-bit domain";
+			decision.hasMismatchNotice = true;
+			if (decision.mismatchNotice.empty())
+				decision.mismatchNotice = sdNote;
+			else
+				decision.mismatchNotice += "; " + sdNote;
+			decision.statusLine += " (" + sdNote + ")";
+		}
 	}
 
 	// Pure resolver: maps (setting, queried HDMI link result, swapchain sample depth, float flag)
@@ -112,8 +136,9 @@ namespace OutputDepthPolicy
 	//  2. Integer surfaces always satisfy effectiveColorDepth <= containerDepth (SigmaDeltaDomain contract).
 	//  3. Auto matches min(queriedLinkBpc, containerDepth); NV_BPC_6 (< 8-bit) is visibly refused for
 	//     sigma-delta and clamped to containerDepth; unavailable/unknown falls back visibly to containerDepth.
-	//  4. Manual (8/10/12) applies min(manualDepth, containerDepth) and emits a visible mismatchNotice
-	//     whenever a valid queried link BPC disagrees with manualDepth or manualDepth > containerDepth.
+	//  4. Manual (8/10/12) applies min(manualDepth, containerDepth), compares effectiveColorDepth against
+	//     linkBpc for truncation vs below-link diagnostics, and emits a visible notice whenever capped or
+	//     whenever effectiveColorDepth > 10 on an integer container.
 	inline OutputDepthDecision Resolve(
 		OutputDepthMode setting,
 		const LinkDepthResult& link,
@@ -153,6 +178,7 @@ namespace OutputDepthPolicy
 				decision.queryNotice = "HDMI link depth unavailable (" + detail::QueryReasonText(link)
 					+ "); following " + std::to_string(containerDepth) + "-bit swapchain";
 				decision.statusLine = decision.queryNotice;
+				detail::AppendSigmaDeltaDomainNotice(decision);
 				return decision;
 			}
 
@@ -165,6 +191,7 @@ namespace OutputDepthPolicy
 					+ "-bit (unsupported by sigma-delta); following "
 					+ std::to_string(containerDepth) + "-bit swapchain";
 				decision.statusLine = decision.queryNotice;
+				detail::AppendSigmaDeltaDomainNotice(decision);
 				return decision;
 			}
 
@@ -182,6 +209,7 @@ namespace OutputDepthPolicy
 				decision.statusLine = "auto-matched " + std::to_string(link.linkBpc)
 					+ "-bit HDMI link (" + std::to_string(containerDepth) + "-bit swapchain)";
 			}
+			detail::AppendSigmaDeltaDomainNotice(decision);
 			return decision;
 		}
 
@@ -190,12 +218,14 @@ namespace OutputDepthPolicy
 		decision.effectiveColorDepth = (std::min)(manualDepth, containerDepth);
 		decision.cappedToSwapchain = (manualDepth > containerDepth);
 
-		if (hasValidLink && link.linkBpc != manualDepth)
+		if (hasValidLink && decision.effectiveColorDepth != link.linkBpc)
 		{
 			decision.hasMismatchNotice = true;
-			const char* consequence = (manualDepth > link.linkBpc)
+			const char* consequence = (decision.effectiveColorDepth > link.linkBpc)
 				? "driver may truncate/dither"
-				: "manual override below HDMI link depth";
+				: (decision.cappedToSwapchain
+					? "capped swapchain depth below HDMI link depth"
+					: "manual override below HDMI link depth");
 			if (decision.cappedToSwapchain)
 			{
 				decision.mismatchNotice = "output depth set to " + std::to_string(manualDepth)
@@ -210,6 +240,7 @@ namespace OutputDepthPolicy
 					+ "-bit (" + consequence + ")";
 			}
 			decision.statusLine = decision.mismatchNotice;
+			detail::AppendSigmaDeltaDomainNotice(decision);
 			return decision;
 		}
 
@@ -218,6 +249,10 @@ namespace OutputDepthPolicy
 			decision.hasMismatchNotice = true;
 			decision.mismatchNotice = "output depth set to " + std::to_string(manualDepth)
 				+ "-bit; capped to " + std::to_string(containerDepth) + "-bit swapchain";
+			if (hasValidLink)
+			{
+				decision.mismatchNotice += " (matches " + std::to_string(link.linkBpc) + "-bit HDMI link)";
+			}
 		}
 
 		if (!hasValidLink)
@@ -246,6 +281,7 @@ namespace OutputDepthPolicy
 			decision.statusLine = "manual " + std::to_string(manualDepth)
 				+ "-bit (HDMI link unverified; " + std::to_string(containerDepth) + "-bit swapchain)";
 		}
+		detail::AppendSigmaDeltaDomainNotice(decision);
 		return decision;
 	}
 }

@@ -8,8 +8,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <iomanip>
+#include <locale.h>
+#include <locale>
 #include <sstream>
 
 namespace Calibration
@@ -194,6 +199,7 @@ namespace Calibration
 	std::string FormatDisplayProfile(const std::string& displayName, const DisplayProfileValues& v)
 	{
 		std::ostringstream out;
+		out.imbue(std::locale::classic());
 		out.precision(6);
 		out << "# VideoProcessor display profile, written by automatic calibration.\n"
 			<< "# The reserved [display.<name>] keys (DisplayProfile.h) plus the output fingerprint\n"
@@ -294,9 +300,26 @@ namespace Calibration
 		}
 		if (r.compensationEotf >= 1.0 && r.compensationEotf <= 3.0)
 		{
-			char text[32];
-			std::snprintf(text, sizeof(text), "%.2f", r.compensationEotf);
+#ifdef _MSC_VER
+			struct ClassicNumericLocale
+			{
+				_locale_t handle = _create_locale(LC_NUMERIC, "C");
+				~ClassicNumericLocale() { if (handle) _free_locale(handle); }
+			};
+			static const ClassicNumericLocale classicLocale;
+			char text[32] = {};
+			if (classicLocale.handle)
+				_snprintf_s_l(text, sizeof(text), _TRUNCATE, "%.2f", classicLocale.handle, r.compensationEotf);
+			else
+				std::snprintf(text, sizeof(text), "%.2f", r.compensationEotf);
+			text[sizeof(text) - 1] = '\0';
 			edits.push_back({ ledDrive, "compensation_eotf", text });
+#else
+			std::ostringstream eotfOut;
+			eotfOut.imbue(std::locale::classic());
+			eotfOut << std::fixed << std::setprecision(2) << r.compensationEotf;
+			edits.push_back({ ledDrive, "compensation_eotf", eotfOut.str() });
+#endif
 		}
 		return edits;
 	}

@@ -49,7 +49,7 @@ namespace AmbientAdapt
     class Filter
     {
     public:
-        void Configure(const Settings& settings) { m_settings = settings; }
+        void Configure(const Settings& settings);
         const Settings& GetSettings() const { return m_settings; }
 
         // A reading (lux >= 0; negative is clamped to 0). Non-finite readings

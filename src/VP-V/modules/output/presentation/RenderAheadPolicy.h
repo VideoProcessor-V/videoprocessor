@@ -759,6 +759,12 @@ namespace RenderAhead
 		// X per vector mode (bug hunt 05 M7): the sigma-delta's own search / the de-judder's
 		// vectors; E, the estimate ahead. Each holds its last p95 for a while when it empties.
 		KnownCost extraCostOwn{ 4 }, extraCostExternal{ 4 }, estimateCost{ 1 };
+		double latchedOwnSavingMs = 0.0;         // latched L0 - L1 extra cost saving across KnownCost expiry
+		double latchedOwnSavingBaselineNewFrameMs = 0.0;   // newFrameCost P95 when latchedOwnSavingMs was measured
+		double failedProbeExtraMs = 0.0;         // extra cost latched on overload step-down into Hold
+		double failedProbeExtraCheaperMs = 0.0;  // cheaper L1 extra cost latched on overload step-down into Hold
+		double failedProbeEstimateMs = 0.0;      // estimate cost latched on overload step-down into Hold
+		double holdBaselineNewFrameMs = 0.0;     // newFrameCost P95 when Hold was entered
 		GateEpoch epoch;                 // generation / cadence / render_ahead on (H3) / TD key
 		SustainedLateness driftLateness; // open-loop drift corrections (M5)
 		CreditLatch credit;              // render_ahead_queue_credit, latched (M4)
@@ -860,6 +866,12 @@ namespace RenderAhead
 			extraCostOwn.Reset();
 			extraCostExternal.Reset();
 			estimateCost.Reset();
+			latchedOwnSavingMs = 0.0;
+			latchedOwnSavingBaselineNewFrameMs = 0.0;
+			failedProbeExtraMs = 0.0;
+			failedProbeExtraCheaperMs = 0.0;
+			failedProbeEstimateMs = 0.0;
+			holdBaselineNewFrameMs = 0.0;
 			driftLateness.Reset();
 			credit.Reset();
 			creditFrames.store(0, std::memory_order_release);

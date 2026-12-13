@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <sstream>
 
 namespace Calibration
@@ -68,16 +69,12 @@ namespace Calibration
 
 	double ToneCurve::Map(double nits) const
 	{
-		if (!(nits > 0.0)) return kind == Kind::Bt2390 ? Bt2390Eetf(0.0, sourceBlack, sourcePeak, targetBlack, targetPeak) : 0.0;
-		switch (kind)
-		{
-		case Kind::Bt2390:
-			return Bt2390Eetf(nits, sourceBlack, sourcePeak, targetBlack, targetPeak);
-		case Kind::Samples:
+		if (std::isnan(nits)) return 0.0;
+		if (kind == Kind::Samples)
 		{
 			const size_t n = (std::min)(sourceNits.size(), outputNits.size());
-			if (n < 2) return nits;
-			if (nits <= sourceNits[0]) return outputNits[0] * nits / sourceNits[0];
+			if (n < 2) return !(nits > 0.0) ? 0.0 : nits;
+			if (nits <= sourceNits[0]) return outputNits[0];
 			if (nits >= sourceNits[n - 1]) return outputNits[n - 1];
 			size_t i = 1;
 			while (i < n && sourceNits[i] < nits) ++i;
@@ -89,9 +86,10 @@ namespace Calibration
 			const double t = x1 > x0 ? (PqEncode(nits) - x0) / (x1 - x0) : 0.0;
 			return PqDecode(y0 + t * (y1 - y0));
 		}
-		default:
-			return nits;
-		}
+		if (!(nits > 0.0)) return kind == Kind::Bt2390 ? Bt2390Eetf(0.0, sourceBlack, sourcePeak, targetBlack, targetPeak) : 0.0;
+		if (kind == Kind::Bt2390)
+			return Bt2390Eetf(nits, sourceBlack, sourcePeak, targetBlack, targetPeak);
+		return nits;
 	}
 
 	ToneCurve ChooseToneCurve(const PatternOutputInfo& o, const CalibrationSettings& s, double measuredPeak)
@@ -206,13 +204,24 @@ namespace Calibration
 		std::vector<double> values;
 		r.maxItp = 0.0;
 		r.worst.clear();
+		bool allFinite = true;
 		for (const HdrEntry& e : r.entries)
 		{
 			if (e.aboveDisplayPeak || e.informative) continue;
+			if (!std::isfinite(e.deltaEItp)) { allFinite = false; continue; }
 			values.push_back(e.deltaEItp);
 			if (e.deltaEItp > r.maxItp) { r.maxItp = e.deltaEItp; r.worst = e.label; }
 		}
 		r.counted = static_cast<int>(values.size());
+		if (!allFinite)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			r.meanItp = nan;
+			r.p95Itp = nan;
+			r.maxItp = nan;
+			r.pass = false;
+			return;
+		}
 		if (values.empty()) { r.meanItp = 0.0; r.p95Itp = 0.0; r.pass = false; return; }
 		double sum = 0.0;
 		for (const double v : values) sum += v;
@@ -274,13 +283,13 @@ namespace Calibration
 		std::ostringstream out;
 		out << "<!doctype html><html><head><meta charset=\"utf-8\"><title>VP HDR verify</title><style>body{font-family:Segoe UI,"
 			"Arial,sans-serif;margin:24px}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:3px 8px;"
-			"text-align:right}th{background:#eee}</style></head><body><h1>HDR (PQ) verify</h1><p>Target: " << r.curve
-			<< "<br>Metadata VP sends: " << r.metadata << "<br>Display peak (measured): " << FixedText(r.measuredPeak, 1)
+			"text-align:right}th{background:#eee}</style></head><body><h1>HDR (PQ) verify</h1><p>Target: " << HtmlText(r.curve)
+			<< "<br>Metadata VP sends: " << HtmlText(r.metadata) << "<br>Display peak (measured): " << FixedText(r.measuredPeak, 1)
 			<< " cd/m&sup2;<br>dE ITP mean " << FixedText(r.meanItp, 2) << ", max " << FixedText(r.maxItp, 2) << " - "
 			<< (r.pass ? "pass" : "outside the guide") << "</p><table><tr><th>Patch</th><th>Target Y</th><th>Measured Y</th>"
 			"<th>Tracking %</th><th>dE ITP</th></tr>";
 		for (const HdrEntry& e : r.entries)
-			out << "<tr><td style=\"text-align:left\">" << e.label << (e.aboveDisplayPeak ? " (above peak)" : "") << "</td><td>"
+			out << "<tr><td style=\"text-align:left\">" << HtmlText(e.label) << (e.aboveDisplayPeak ? " (above peak)" : "") << "</td><td>"
 				<< FixedText(e.targetXyz[1], 4) << "</td><td>" << FixedText(e.measuredXyz[1], 4) << "</td><td>"
 				<< FixedText(e.trackingPercent, 2) << "</td><td>" << FixedText(e.deltaEItp, 2) << "</td></tr>";
 		out << "</table></body></html>\n";
@@ -372,7 +381,7 @@ namespace Calibration
 		if (o == ReadOutcome::Stop) return;
 		if (o == ReadOutcome::Ok)
 		{
-			if (patch.peakProbe)
+			if (patch.peakProbe && std::isfinite(entry.measuredXyz[1]) && entry.measuredXyz[1] > 0.0)
 			{
 				report.measuredPeak = entry.measuredXyz[1];
 				whiteY = report.measuredPeak;
@@ -392,6 +401,11 @@ namespace Calibration
 			std::lock_guard<std::mutex> g(mutex);
 			if (o == ReadOutcome::Ok) ++status.measured; else ++status.skipped;
 			if (floorLimited) ++status.floorLimited;
+		}
+		if (patch.peakProbe && !(report.measuredPeak > 0.0) && !(format.targetPeakNits > 0.0f))
+		{
+			Fail("The display's peak luminance could not be measured" + (note.empty() ? std::string(".") : ": " + note));
+			return;
 		}
 		++index;
 		SetProgress(static_cast<int>(index), static_cast<int>(plan.size()));

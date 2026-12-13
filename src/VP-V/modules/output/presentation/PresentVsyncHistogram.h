@@ -66,6 +66,17 @@ namespace Vpv
 			static constexpr uint32_t kMinRefreshesForPeriod = 8;   // refreshes seen before T is trusted (a sample count, not a rate)
 			static constexpr double kReportSeconds = 10.0;
 
+			// Swapchain pointer changed without DXGI_ERROR_FRAME_STATISTICS_DISJOINT: clear old swapchain pairing
+			// and baseline counters while preserving accumulated window histogram counts.
+			void OnSwapchainChanged()
+			{
+				if (havePrev_)
+					++resets_;
+				havePrev_ = false;
+				havePeriodPrev_ = false;
+				ring_.clear();
+			}
+
 			// The present made at swap end `swapEndQpc` has id `presentId` (the swapchain's present count after it).
 			void NoteSubmitted(uint32_t presentId, int64_t swapEndQpc)
 			{
@@ -112,12 +123,18 @@ namespace Vpv
 					}
 					else if (dRef > 0 && dQpc > 0 && dRef < 1000000u)
 					{
-						sumRef_ += dRef;
-						sumQpc_ += static_cast<double>(dQpc);
-						if (sumRef_ > 4096.0)
+						const double knownPeriod = PeriodQpc();
+						const bool anomalousSleepGap = knownPeriod > 0.0 &&
+							(static_cast<double>(dQpc) / static_cast<double>(dRef) > 16.0 * knownPeriod);
+						if (!anomalousSleepGap)
 						{
-							sumRef_ *= 0.5;
-							sumQpc_ *= 0.5;
+							sumRef_ += dRef;
+							sumQpc_ += static_cast<double>(dQpc);
+							if (sumRef_ > 4096.0)
+							{
+								sumRef_ *= 0.5;
+								sumQpc_ *= 0.5;
+							}
 						}
 					}
 				}
@@ -135,9 +152,10 @@ namespace Vpv
 					return;   // the same present again: nothing new
 				const uint32_t dPresent = s.presentCount - prevCount_;
 				const int32_t dRefreshSigned = static_cast<int32_t>(s.presentRefreshCount - prevPresentRef_);
-				if (static_cast<int32_t>(dPresent) < 0 || dRefreshSigned < 0)
+				if (dPresent == 0u || static_cast<int32_t>(dPresent) < 0 || dRefreshSigned < 0 ||
+					dPresent > 1000000u || static_cast<uint32_t>(dRefreshSigned) > 1000000u)
 				{
-					++resets_;   // the present counters went backwards (a new swapchain, or a restart): the old ids mean nothing
+					++resets_;   // the present counters went backwards or jumped implausibly: the old ids mean nothing
 					ring_.clear();
 					Remember(s);
 					return;
@@ -278,6 +296,8 @@ namespace Vpv
 
 			void AddLead(double lead)
 			{
+				if (!std::isfinite(lead))
+					return;
 				if (lead < 0.0)
 				{
 					++leadNegative_;   // the pairing or the ids are wrong: shown in the line, in no bin
@@ -291,9 +311,10 @@ namespace Vpv
 
 			static double Percentile(const std::vector<double>& sorted, double fraction)
 			{
-				if (sorted.empty())
+				if (sorted.empty() || !std::isfinite(fraction))
 					return 0.0;
-				const size_t i = static_cast<size_t>(std::floor(fraction * static_cast<double>(sorted.size() - 1) + 0.5));
+				const double clamped = (std::max)(0.0, (std::min)(1.0, fraction));
+				const size_t i = static_cast<size_t>(std::floor(clamped * static_cast<double>(sorted.size() - 1) + 0.5));
 				return sorted[(std::min)(i, sorted.size() - 1)];
 			}
 

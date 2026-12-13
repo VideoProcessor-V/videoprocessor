@@ -8,16 +8,47 @@
 #include <DisplayRuleExpression.h>
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 
-#include <cstdlib>
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(_HAS_CXX17) && _HAS_CXX17
+#include <charconv>
+#endif
 
 namespace Ambient
 {
 	namespace
 	{
 		static const char* const AMBIENT_SECTION = "ambient";
+
+		bool ParseStrictIntInRange(const char* first, const char* last, int lo, int hi, int& out)
+		{
+			if (!first || !last || first >= last)
+				return false;
+			for (const char* p = first; p != last; ++p)
+				if (*p < '0' || *p > '9')
+					return false;
+#if defined(_HAS_CXX17) && _HAS_CXX17
+			int parsed = 0;
+			const auto res = std::from_chars(first, last, parsed, 10);
+			if (res.ec != std::errc{} || res.ptr != last || parsed < lo || parsed > hi)
+				return false;
+			out = parsed;
+			return true;
+#else
+			long long acc = 0;
+			for (const char* p = first; p != last; ++p)
+			{
+				acc = acc * 10 + (*p - '0');
+				if (acc > static_cast<long long>(hi))
+					return false;
+			}
+			if (acc < static_cast<long long>(lo))
+				return false;
+			out = static_cast<int>(acc);
+			return true;
+#endif
+		}
 	}
 
 	const std::vector<ConfigSchema::KeyRule>& SchemaRules()
@@ -31,9 +62,9 @@ namespace Ambient
 			ConfigSchema::KeyRule{ "port", [](const std::string& value)
 				{
 					const std::string port = ConfigFile::NormalizeName(value);
+					int portNum = 0;
 					return port.size() > 3 && port.compare(0, 3, "com") == 0 &&
-						port.find_first_not_of("0123456789", 3) == std::string::npos &&
-						std::atoi(port.c_str() + 3) >= 1 && std::atoi(port.c_str() + 3) <= 256;
+						ParseStrictIntInRange(port.data() + 3, port.data() + port.size(), 1, 256, portNum);
 				}, "COM1 through COM256" },
 			ConfigSchema::Integer("baud", 1200, 921600)
 		};
@@ -73,8 +104,9 @@ namespace Ambient
 			settings.port = ConfigFile::Trim(raw);
 		if (config.TryGetString(AMBIENT_SECTION, "baud", raw))
 		{
-			const int baud = std::atoi(ConfigFile::Trim(raw).c_str());
-			if (baud >= 1200 && baud <= 921600)
+			const std::string trimmed = ConfigFile::Trim(raw);
+			int baud = 0;
+			if (ParseStrictIntInRange(trimmed.data(), trimmed.data() + trimmed.size(), 1200, 921600, baud))
 				settings.baud = baud;
 			else
 			{

@@ -19,11 +19,13 @@
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <SubtitleCutPaste.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace VpRepeatReuse
@@ -60,7 +62,10 @@ namespace VpRepeatReuse
 		{
 			m_policy.SetOptions(o);
 			if (!m_policy.Active())
+			{
+				m_subtitleSignature = 0;
 				SetFallback(std::string());
+			}
 		}
 		bool Active() const { return m_policy.Active(); }
 		void SetContext(const VpContext& c) { m_ctx = c; }
@@ -71,9 +76,17 @@ namespace VpRepeatReuse
 		void Release()
 		{
 			SetFallback(std::string());
+			m_drawFailedThisStream = false;
 			m_adapter.Release();
 			m_policy.Reset();
+			m_ctx = VpContext{};
+			m_key = RepeatFrameKey{};
 			m_decision = Decision{};
+			m_failed = false;
+			m_subtitleSignature = 0;
+			m_generation = 0;
+			m_hooks = nullptr;
+			m_cacheTargetCrop = pl_rect2df{};
 		}
 
 		// From the subtitle composition (each refresh it composes): everything that shapes the composed
@@ -98,18 +111,24 @@ namespace VpRepeatReuse
 			m_decision = Decision{};
 			m_failed = false;
 			m_hooks = &hooks;
+			const uint64_t subtitleSignature = std::exchange(m_subtitleSignature, 0);
 			if (!Active() || !m_ctx.cache)
+			{
+				m_hooks = nullptr;
 				return;
+			}
 			m_adapter.Init(m_ctx.gpu);
-			const std::vector<KnownHook> known(m_ctx.known.begin(), m_ctx.known.begin() + m_ctx.knownCount);
+			const int knownCount = (std::max)(0, (std::min)(m_ctx.knownCount, static_cast<int>(m_ctx.known.size())));
+			const std::vector<KnownHook> known(m_ctx.known.begin(), m_ctx.known.begin() + knownCount);
 			m_key = Policy::Complete(host, m_ctx.temporal, m_adapter.HookInfos(hooks, known));
 			VpExtension extension = m_ctx.extension;
-			extension.subtitleSignature = m_subtitleSignature;
+			extension.subtitleSignature = subtitleSignature;
 			m_key.extension = extension.Signature();
 			const double now = NowSeconds();
 			if (m_key.frameGeneration != m_generation)
 			{
 				m_generation = m_key.frameGeneration;   // sticky per stream: a new stream starts clean
+				m_drawFailedThisStream = false;
 				SetFallback(std::string());
 			}
 			m_decision = m_policy.Decide(m_key, m_ctx.cache->Texture(m_key.sourceSequence) != nullptr, now);
@@ -129,11 +148,18 @@ namespace VpRepeatReuse
 				m_ctx.cache->Arm(m_key.sourceSequence);
 				hooks.push_back(m_ctx.cache->Hook());
 			}
-			if (!m_key.cadenceRepeat && m_ctx.image && m_ctx.target)
+			if (!m_key.cadenceRepeat)
 			{
-				const pl_tex fb = m_ctx.target->num_planes > 0 ? m_ctx.target->planes[0].texture : nullptr;
-				m_cacheTargetCrop = DejudderRendered::Rounded(m_ctx.image->crop, m_ctx.target->crop,
-					fb ? static_cast<float>(fb->params.w) : 0.0f, fb ? static_cast<float>(fb->params.h) : 0.0f).target;
+				if (m_ctx.image && m_ctx.target)
+				{
+					const pl_tex fb = m_ctx.target->num_planes > 0 ? m_ctx.target->planes[0].texture : nullptr;
+					m_cacheTargetCrop = DejudderRendered::Rounded(m_ctx.image->crop, m_ctx.target->crop,
+						fb ? static_cast<float>(fb->params.w) : 0.0f, fb ? static_cast<float>(fb->params.h) : 0.0f).target;
+				}
+				else
+				{
+					m_cacheTargetCrop = pl_rect2df{};
+				}
 			}
 		}
 
@@ -142,10 +168,13 @@ namespace VpRepeatReuse
 		{
 			if (!m_decision.reuse || !m_ctx.cache)
 				return false;
-			const std::vector<const pl_hook*> exclude(m_ctx.exclude.begin(), m_ctx.exclude.begin() + m_ctx.excludeCount);
+			const int excludeCount = (std::max)(0, (std::min)(m_ctx.excludeCount, static_cast<int>(m_ctx.exclude.size())));
+			const std::vector<const pl_hook*> exclude(m_ctx.exclude.begin(), m_ctx.exclude.begin() + excludeCount);
 			// The draw's own hook list (params), not the assembled one: it is what a full render of this
 			// refresh would run (e.g. with output_segments_merged the merged S3 hook - WP-6).
-			const std::vector<const pl_hook*> drawHooks(params.hooks, params.hooks + (params.hooks ? params.num_hooks : 0));
+			const std::vector<const pl_hook*> drawHooks = (params.hooks && params.num_hooks > 0) ?
+				std::vector<const pl_hook*>(params.hooks, params.hooks + params.num_hooks) :
+				std::vector<const pl_hook*>();
 			if (m_adapter.DrawFromCache(renderer, m_ctx.cache->Texture(m_key.sourceSequence), m_ctx.cache->Repr(),
 				m_ctx.cache->Color(), m_cacheTargetCrop, params, drawHooks, exclude, m_ctx.encodingRepair, destination, m_ctx.repairLatch))
 				return true;
@@ -162,6 +191,7 @@ namespace VpRepeatReuse
 				m_policy.NoteFullRender(m_key, rendered && m_ctx.cache->Texture(m_key.sourceSequence) != nullptr);
 			m_decision = Decision{};
 			m_subtitleSignature = 0;   // the next refresh's composition (or none) sets it again
+			m_hooks = nullptr;
 		}
 
 	private:
