@@ -422,6 +422,23 @@ namespace Gpu
 	{
 		if (!cfg.IsEnabled() && hasCarry_)
 			ResetCarry();
+		if (ClampHBandTopSigma(cfg.hBandTopSigma) != ClampHBandTopSigma(cfg_.hBandTopSigma))
+		{
+			for (BandRingSlot& s : bandRing_)
+			{
+				s.valid = false;
+				s.srcTex = nullptr;
+				s.seq = 0;
+				s.topSigma = 0.0;
+			}
+			ebHistResetPending_ = true;
+			gpuEbHistoryWarm_ = false;
+			ebPriorIsZeroed_ = false;
+			for (bool& b : hasPrevRoleStats_)
+				b = false;
+			coreHeaderCache_.Clear();
+			qualityEvHeaderCache_.Clear();
+		}
 		cfg_ = cfg;
 	}
 
@@ -876,6 +893,7 @@ namespace Gpu
 				s.seq = 0;
 				s.srcTex = nullptr;
 				s.sourceBits = 0;
+				s.topSigma = 0.0;
 			}
 		}
 	}
@@ -896,6 +914,7 @@ namespace Gpu
 			s.w = 0;
 			s.h = 0;
 			s.sourceBits = 0;
+			s.topSigma = 0.0;
 			s.active = ActiveRect{};
 			s.compact = false;
 			s.norm16 = false;
@@ -3705,11 +3724,12 @@ namespace Gpu
 
 		// Derived physics & pre-validated coding step prior (resolved upfront in ProcessFrame / ProcessFrameGpu).
 		const LumaStaticPhysics& phys = GetLumaStaticPhysics();
+		const double effTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 		const double effStepDelta = p.a2.effStepDelta;
 		const double effPhi = p.a2.effPhi;
 		const bool validPhi = std::isfinite(effPhi) && effPhi > 0.0 && effPhi < 1.0;
 		const RoundingCellStats& a2Stats = p.a2.stats;
-		const BandWhiteNoiseGains& gains = phys.gains;
+		const BandWhiteNoiseGains gains = (effTopSigma > 0.0) ? ComputeBandWhiteNoiseGains(effTopSigma) : phys.gains;
 		const double gainMD3 = phys.gainMD3;
 		const double depthScale = DepthScale(cfg_.sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
@@ -3818,7 +3838,8 @@ namespace Gpu
 			w, h, cw, ch, p.cellPx, cfg_.sourceBits,
 			compactBands, useNorm16Bands, phaseAEarlyOut, bilinearWarp, checkerboardStats,
 			cfg_.enableAqStepScaling, needLumaStats, anyRegionFeature, hasExtFocus,
-			cfg_.enableActiveCornerHuberRenorm, cfg_.enableFocusMapBokehGate, wantExportFocusMap
+			cfg_.enableActiveCornerHuberRenorm, cfg_.enableFocusMapBokehGate, wantExportFocusMap,
+			effTopSigma
 		};
 		if (!coreHeaderCache_.valid || !(coreHeaderCache_.key == coreHdrKey))
 		{
@@ -4016,7 +4037,7 @@ namespace Gpu
 		auto getRefBandHdrH = [&]() -> const std::string&
 		{
 			if (coreHeaderCache_.refBandHdrH.empty())
-				coreHeaderCache_.refBandHdrH = staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
+				coreHeaderCache_.refBandHdrH = staticGeom + Shaders::BuildBandTapsHeader(effTopSigma) + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
 			return coreHeaderCache_.refBandHdrH;
 		};
 		auto getRefBandHdrHTrack = [&]() -> const std::string&
@@ -4028,13 +4049,13 @@ namespace Gpu
 		auto getRefBandHdrV = [&]() -> const std::string&
 		{
 			if (coreHeaderCache_.refBandHdrV.empty())
-				coreHeaderCache_.refBandHdrV = staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kPass1BandVHeader;
+				coreHeaderCache_.refBandHdrV = staticGeom + Shaders::BuildBandTapsHeader(effTopSigma) + Shaders::kPass1BandVHeader;
 			return coreHeaderCache_.refBandHdrV;
 		};
 		auto getRtCurFineHdr = [&]() -> const std::string&
 		{
 			if (coreHeaderCache_.rtCurFineHdr.empty())
-				coreHeaderCache_.rtCurFineHdr = staticGeom + norm16Defines + phaseADefine + Shaders::CachedFineTapHeader() + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
+				coreHeaderCache_.rtCurFineHdr = staticGeom + norm16Defines + phaseADefine + Shaders::BuildFineTapHeader(effTopSigma) + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
 			return coreHeaderCache_.rtCurFineHdr;
 		};
 		auto getRtCurFineHdrWarped = [&]() -> const std::string&
@@ -4170,6 +4191,7 @@ namespace Gpu
 			{
 				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
 				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
+				                s.topSigma != effTopSigma ||
 				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 				{
 					s.valid = false;
@@ -4218,7 +4240,7 @@ namespace Gpu
 			for (int i = 0; i < kBandRingSlots; ++i)
 			{
 				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seqKey &&
-				    bandRing_[i].sourceBits == cfg_.sourceBits)
+				    bandRing_[i].sourceBits == cfg_.sourceBits && bandRing_[i].topSigma == effTopSigma)
 				{
 					bandRing_[i].lruTick = ++bandRingTick_;
 					bandRing_[i].boundInRender = true;
@@ -4235,7 +4257,8 @@ namespace Gpu
 				for (int i = 0; i < kBandRingSlots; ++i)
 				{
 					if (bandRing_[i].valid && bandRing_[i].srcTex == p.curCleanTex &&
-					    bandRing_[i].seq == p.seq && bandRing_[i].sourceBits == cfg_.sourceBits)
+					    bandRing_[i].seq == p.seq && bandRing_[i].sourceBits == cfg_.sourceBits &&
+					    bandRing_[i].topSigma == effTopSigma)
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -4315,6 +4338,7 @@ namespace Gpu
 			slot.active = ar;
 			slot.compact = compactBands;
 			slot.norm16 = useNorm16Bands;
+			slot.topSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 			slot.boundInRender = true;
 			slot.lruTick = ++bandRingTick_;
 			return pick;
@@ -4355,7 +4379,7 @@ namespace Gpu
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_COMPACT", compactBands ? 1 : 0);
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_IS_HALF", memoIsHalf ? 1 : 0);
 				memoHdr += VpvGpu::DefineInt("TD_MEMO_FULL_D3", memoFullD3 ? 1 : 0);
-				memoHdr += Shaders::CachedFineTapHeader();
+				memoHdr += Shaders::BuildFineTapHeader(effTopSigma);
 				memoHdr += memoFullD3 ? Shaders::CachedFullDiffTapHeader() : Shaders::CachedHalfDiffTapHeader();
 				memoHdr += Shaders::kCoreHelpers;
 				memoHdr += Shaders::kHalfBandSamplerHelper;
@@ -4533,8 +4557,25 @@ namespace Gpu
 			return true;
 		};
 
+		int pass1bOrder[kMaxGpuRefs] = { 0, 1, 2 };
+		int nPass1bOrder = 0;
+		const bool preserveWarpedAnchorForKalman =
+			(effTopSigma > 0.0) && p.isConfirmedPeak && cfg_.enableAnchoredCarry &&
+			cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
+			p.anchoredCarryRefIdx >= 0 && p.anchoredCarryRefIdx < K;
 		for (int k = K - 1; k >= 0; --k)
 		{
+			if (preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx)
+				continue;
+			pass1bOrder[nPass1bOrder++] = k;
+		}
+		if (preserveWarpedAnchorForKalman)
+			pass1bOrder[nPass1bOrder++] = p.anchoredCarryRefIdx;
+
+		bool warpedValHoldsAnchorClean = false;
+		for (int ordIdx = 0; ordIdx < nPass1bOrder; ++ordIdx)
+		{
+			const int k = pass1bOrder[ordIdx];
 			const ActiveRefSpec& rSpec = refSpecs[static_cast<size_t>(k)];
 			pl_tex refSrcTex = rSpec.gpuCleanTex;
 			if (refSrcTex == nullptr)
@@ -4548,7 +4589,7 @@ namespace Gpu
 				refSrcTex = inRefCleanTex_;
 			}
 
-			const bool isFirst = (k == K - 1);
+			const bool isFirst = (ordIdx == 0);
 			const int dstFlagsSlot = isFirst ? 0 : (1 - curFlagsSlot);
 			const int srcFlagsSlot = isFirst ? 1 : curFlagsSlot; // Always distinct from dstFlagsSlot (zero SRV/UAV alias!)
 			const bool sameRefCur = (refSrcTex == p.curCleanTex);
@@ -4570,7 +4611,9 @@ namespace Gpu
 			};
 
 			// B2 + BLOCKER-1 + Speedup #3 + C22: Pre-warp 3-frame decoded-frame band ring cache (only when identity-exact!).
-			const bool ringEligible = bandRingActive && !rSpec.useGpuCarry && rSpec.cleanSeq != kInvalidBandRingSeq &&
+			const bool ringEligible = bandRingActive && !rSpec.useGpuCarry &&
+			                          !(preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx) &&
+			                          rSpec.cleanSeq != kInvalidBandRingSeq &&
 			                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
 			const bool ringExact = ringEligible && ringWarpCommutatorSafe(rSpec);
 			if (ringEligible && !ringExact)
@@ -4740,6 +4783,7 @@ namespace Gpu
 				resetCarryIfActive();
 				return failCore("td_v2_p1_band ref dispatch failed", StandInKind::GpuDispatchFailed);
 			}
+			warpedValHoldsAnchorClean = (k == p.anchoredCarryRefIdx);
 		}
 		pl_tex finalRefFlagsTex = sc.refFlags[curFlagsSlot];
 
@@ -5160,9 +5204,9 @@ namespace Gpu
 				if (bilinearWarp)
 					p2bSharedHdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
 				p2bSharedHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
-				p2bSharedHdr += Shaders::CachedBandTapsHeader();
+				p2bSharedHdr += Shaders::BuildBandTapsHeader(effTopSigma);
 				p2bSharedHdr += Shaders::kCoreHelpers;
-				p2bSharedHdr += Shaders::kPass2MergeSolveHeader;
+				p2bSharedHdr += Shaders::CachedPass2MergeSolveHeader();
 			}
 			const std::string& p2bSharedHdr = coreHeaderCache_.p2bSharedHdr;
 
@@ -5831,7 +5875,7 @@ namespace Gpu
 				p4Hdr += VpvGpu::DefineInt("TD_P4_WRITE_OUT_CLEAN", p4WriteOutClean ? 1 : 0);
 				p4Hdr += VpvGpu::DefineInt("TD_P4_WRITE_CARRY_CLEAN", p4WriteCarryClean ? 1 : 0);
 				p4Hdr += VpvGpu::DefineInt("TD_P4_HAS_TD_MAPS", p4HasTdMaps ? 1 : 0);
-				p4Hdr += Shaders::CachedFineTapHeader();
+				p4Hdr += Shaders::BuildFineTapHeader(effTopSigma);
 				p4Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
 				p4Hdr += VpvGpu::Define("TD_MIN_VAR_RETENTION", TdGuardPort::kMinVarianceRetention);
 				p4Hdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
@@ -5972,11 +6016,13 @@ namespace Gpu
 					const float uMaxBankPrec = (baseQuantVar > 1e-12)
 						? static_cast<float>(static_cast<double>(maxAgeBank) / baseQuantVar)
 						: 32.0f;
-					if (coreHeaderCache_.dpbKalmanHdr.empty())
+					const bool kalmanUseDirectWarp = (effTopSigma > 0.0) && warpedValHoldsAnchorClean && (sc.warpedVal != nullptr);
+					std::string& kHdr = kalmanUseDirectWarp ? coreHeaderCache_.dpbKalmanDirectHdr : coreHeaderCache_.dpbKalmanHdr;
+					if (kHdr.empty())
 					{
-						std::string& kHdr = coreHeaderCache_.dpbKalmanHdr;
 						kHdr = staticGeom + norm16Defines;
 						kHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
+						kHdr += VpvGpu::DefineInt("TD_KALMAN_DIRECT_WARP", kalmanUseDirectWarp ? 1 : 0);
 						kHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
 						kHdr += VpvGpu::Define("TD_ANCHOR_DRIFT_BAR_PX", kAnchorDriftBarPx);
 						kHdr += Shaders::kCoreHelpers;
@@ -5993,10 +6039,15 @@ namespace Gpu
 						VpvGpu::Var("u_hay1", &uHAy1),
 						VpvGpu::Var("u_max_bank_prec", &uMaxBankPrec)
 					};
-					pl_tex refAncTex = compactBands ? sc.refBandsMH[p.anchoredCarryRefIdx] : sc.refBands[p.anchoredCarryRefIdx];
+					pl_tex refAncTex = kalmanUseDirectWarp
+						? sc.warpedVal
+						: (compactBands ? sc.refBandsMH[p.anchoredCarryRefIdx] : sc.refBands[p.anchoredCarryRefIdx]);
+					const char* refAncName = kalmanUseDirectWarp
+						? "warped_anchor_clean"
+						: (compactBands ? "ref_bands_mh_anc" : "ref_bands_anc");
 					pl_shader_desc dk[10] = {
 						VpvGpu::Sampled("cur_clean", dstOutClean),
-						VpvGpu::Sampled(compactBands ? "ref_bands_mh_anc" : "ref_bands_anc", refAncTex),
+						VpvGpu::Sampled(refAncName, refAncTex),
 						VpvGpu::Sampled("ref_flags", finalRefFlagsTex),
 						VpvGpu::Sampled("anchor_prec_in", anchorPrecTex_[anchorPrecSlot_]),
 						VpvGpu::Sampled("cell_drift", cellDriftBind),
@@ -6011,7 +6062,7 @@ namespace Gpu
 						dk[0], dk[1], dk[2], dk[3], dk[4], dk[5], dk[6], dk[7], dk[8], dk[9],
 						VpvGpu::Storage("anchor_prec_out", anchorPrecTex_[nextSlot])
 					};
-					if (runPass("td_v2_p4_dpb_kalman_update", coreHeaderCache_.dpbKalmanHdr, Shaders::kPassDpbKalmanUpdate, dkAll, 11, kv, 10, fullGx, fullGy, 16, 16))
+					if (runPass("td_v2_p4_dpb_kalman_update", kHdr, Shaders::kPassDpbKalmanUpdate, dkAll, 11, kv, 10, fullGx, fullGy, 16, 16))
 					{
 						anchorPrecSlot_ = nextSlot;
 						updatedOk = true;
@@ -6593,6 +6644,7 @@ namespace Gpu
 		slot.active = ar;
 		slot.compact = compactBands;
 		slot.norm16 = useNorm16Bands;
+		slot.topSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 		slot.lruTick = ++bandRingTick_;
 
 		// Reset non-finite flag for `pick` slot.
@@ -6655,13 +6707,15 @@ namespace Gpu
 		};
 
 		bool ok = false;
+		const double effRingTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 		if (!compactBands)
 		{
 			const size_t shmemBandH = static_cast<size_t>(16 * (16 + 2 * rLow)) * sizeof(float);
 			const size_t shmemBandV = static_cast<size_t>((16 + 2 * rLow) * 16) * 4u * sizeof(float);
+			const std::string bandTapsHdr = Shaders::BuildBandTapsHeader(effRingTopSigma);
 			const std::string hdrH = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
-				staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
-			const std::string hdrV = staticGeom + Shaders::CachedBandTapsHeader() + Shaders::kPass1BandVHeader;
+				staticGeom + bandTapsHdr + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
+			const std::string hdrV = staticGeom + bandTapsHdr + Shaders::kPass1BandVHeader;
 			pl_shader_var rectV[6] = {
 				VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
@@ -6687,7 +6741,7 @@ namespace Gpu
 			const size_t halfTileDim = static_cast<size_t>(16 + 2 * rHLow);
 			const size_t shmemHalf2D = (halfTileDim * (halfTileDim + 1u) + halfTileDim * 17u * 2u) * sizeof(float);
 			const std::string hdrFine = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
-				staticGeom + norm16Defines + phaseADefine + Shaders::CachedFineTapHeader() + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
+				staticGeom + norm16Defines + phaseADefine + Shaders::BuildFineTapHeader(effRingTopSigma) + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
 			const std::string hdrHalf =
 				staticGeom + norm16Defines + phaseADefine + Shaders::CachedHalfBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1Half2DHeader;
 			pl_shader_var rectAllV[10] = {
@@ -6767,11 +6821,13 @@ namespace Gpu
 		}
 
 		const LumaStaticPhysics& phys = GetLumaStaticPhysics();
-		const BandWhiteNoiseGains& gains = phys.gains;
+		const double effTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
+		const BandWhiteNoiseGains gains = (effTopSigma > 0.0) ? ComputeBandWhiteNoiseGains(effTopSigma) : phys.gains;
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
 
-		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits };
+		const bool qeBilinearWarp = (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp);
+		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits, effTopSigma, qeBilinearWarp };
 		if (!qualityEvHeaderCache_.valid || !(qualityEvHeaderCache_.key == qeKey))
 		{
 			qualityEvHeaderCache_.Clear();
@@ -6790,42 +6846,11 @@ namespace Gpu
 			hdr += VpvGpu::Define("TD_ACT_TEX_FLOOR", 2.0 * (gains.mid + gains.fine) * baseQuantVar);
 			hdr += VpvGpu::Define("TD_NATURAL_HM_RATIO", phys.naturalHM);
 			hdr += VpvGpu::Define("TD_DEADZONE_STEP_SCALE", phys.deadZoneStepScale);
-			if (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp)
+			if (qeBilinearWarp)
 				hdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
-			hdr += Shaders::CachedFineTapHeader();
+			hdr += Shaders::BuildFineTapHeader(effTopSigma);
 			hdr += Shaders::kCoreHelpers;
-			hdr += R"GLSL(
-void td_hp_warp_axis(float v, out float outWW, out float outUU, out float outWU, out float outGG, out float outG0)
-{
-    float f = v - floor(v);
-#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
-    vec4 w = vec4(0.0, 1.0 - f, f, 0.0);
-#else
-    vec4 w = td_cubic_weights(f);
-#endif
-    float c0 = dot(w, w);
-    float c1 = 2.0 * (w.x * w.y + w.y * w.z + w.z * w.w);
-    float c2 = 2.0 * (w.x * w.z + w.y * w.w);
-    float c3 = 2.0 * (w.x * w.w);
-    outWW = c0;
-    outGG = TD_AC_FF0;
-    outG0 = TD_TAP_F0;
-    outUU = c0 * TD_AC_FF0 + c1 * TD_AC_FF1 + c2 * TD_AC_FF2 + c3 * TD_AC_FF3;
-    outWU = c0 * TD_TAP_F0 + c1 * TD_TAP_F1 + c2 * TD_TAP_F2 + c3 * TD_TAP_F3;
-}
-float td_fine_hp_warp_gain(vec2 mv)
-{
-    if (td_is_bad(mv.x) || td_is_bad(mv.y)) return 1.0;
-    float wwX = 0.0, uuX = 0.0, wuX = 0.0, ggX = 0.0, g0X = 0.0;
-    float wwY = 0.0, uuY = 0.0, wuY = 0.0, ggY = 0.0, g0Y = 0.0;
-    td_hp_warp_axis(mv.x, wwX, uuX, wuX, ggX, g0X);
-    td_hp_warp_axis(mv.y, wwY, uuY, wuY, ggY, g0Y);
-    float den = 1.0 - 2.0 * g0X * g0Y + ggX * ggY;
-    if (!(den > TD_NUM_FLOOR)) return clamp(wwX * wwY, 0.0, 1.0);
-    float ratio = (wwX * wwY - 2.0 * wuX * wuY + uuX * uuY) / den;
-    return td_is_bad(ratio) ? clamp(wwX * wwY, 0.0, 1.0) : clamp(ratio, 0.0, 1.0);
-}
-)GLSL";
+			hdr += Shaders::kFineHpWarpGainHelpers;
 			hdr += Shaders::kPassQualityEvidenceHeader;
 		}
 		const std::string& hdr = qualityEvHeaderCache_.hdr;

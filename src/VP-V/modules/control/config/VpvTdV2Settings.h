@@ -15,7 +15,9 @@
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2Settings.h>
 
 #include <cstddef>
-#include <cstdio>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <string>
 
 namespace VpvTdV2Settings
@@ -28,6 +30,7 @@ namespace VpvTdV2Settings
 		double VpvRenderer::Fields::* number;
 		int VpvRenderer::Fields::* integer = nullptr;
 		bool VpvRenderer::Fields::* flag = nullptr;
+		double TdV2::TdV2RuntimeSettings::* runtimeNumber = nullptr;
 	};
 
 	inline const FieldRef* Fields(size_t& count)
@@ -37,7 +40,7 @@ namespace VpvTdV2Settings
 			{ "temporal_detail", &F::temporalDetail, nullptr },
 			{ "td_lookahead_frames", nullptr, nullptr, &F::tdLookaheadFrames },
 			{ "td_games_mode", nullptr, nullptr, nullptr, &F::tdGamesMode },
-			{ "td_limit_kappa", nullptr, &F::tdLimitKappa },
+			{ "td_limit_kappa", nullptr, &F::tdLimitKappa, nullptr, nullptr, &TdV2::TdV2RuntimeSettings::limitKappa },
 			{ "td_mode", &F::tdMode, nullptr },
 			{ "td_overlay", &F::tdOverlay, nullptr },
 			{ "td_solver", &F::tdSolver, nullptr },
@@ -54,6 +57,7 @@ namespace VpvTdV2Settings
 			{ "td_region_tailoring", &F::tdRegionTailoring, nullptr },
 			{ "td_bokeh_match_delta", &F::tdBokehMatchDelta, nullptr },
 			{ "td_region_deband", &F::tdRegionDeband, nullptr },
+			{ "td_h_band_top_sigma", nullptr, &F::tdHBandTopSigma, nullptr, nullptr, &TdV2::TdV2RuntimeSettings::hBandTopSigma },
 		};
 		count = sizeof(kFields) / sizeof(kFields[0]);
 		return kFields;
@@ -81,9 +85,10 @@ namespace VpvTdV2Settings
 			return std::to_string(f.*(r.integer));
 		if (r.flag != nullptr)
 			return (f.*(r.flag)) ? "on" : "off";
-		char buf[40];
-		std::snprintf(buf, sizeof(buf), "%.17g", f.*(r.number));
-		return std::string(buf);
+		std::ostringstream oss;
+		oss.imbue(std::locale::classic());
+		oss << std::setprecision(17) << (f.*(r.number));
+		return oss.str();
 	}
 
 	// Validates `raw` with TdV2::ParseTdV2Settings and, only when valid, stores it into the field
@@ -100,6 +105,8 @@ namespace VpvTdV2Settings
 			f.*(r.integer) = scratch.lookaheadFrames;
 		else if (r.flag != nullptr)
 			f.*(r.flag) = scratch.gamesMode;
+		else if (r.runtimeNumber != nullptr)
+			f.*(r.number) = scratch.*(r.runtimeNumber);
 		else
 			f.*(r.number) = scratch.limitKappa;
 		return true;

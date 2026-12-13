@@ -1333,6 +1333,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		int reservedCH = 0;
 		Preset reservedPreset = Preset::RealTime;
 		bool reservedNorm16 = false;
+		bool reservedOmitChroma = false;
 		bool vramDeclared = false;
 		bool arenaExtraDeclared = false;
 		uint64_t lastDispatches = 0;
@@ -1577,6 +1578,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 			reservedCW = 0;
 			reservedCH = 0;
+			reservedOmitChroma = false;
 		}
 
 		void ReleaseGpuTextures(pl_gpu gpu, const void* vramOwner)
@@ -1658,6 +1660,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			reservedH = 0;
 			reservedCW = 0;
 			reservedCH = 0;
+			reservedOmitChroma = false;
 			lastDispatches = 0;
 			lastBandRingHits = 0;
 			lastBandRingMisses = 0;
@@ -1756,18 +1759,19 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 		bool EnsureArenaReserved(pl_gpu gpu, int w, int h, int cw, int ch,
 			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg,
-			const void* vramOwner = nullptr)
+			const void* vramOwner = nullptr, bool omitChromaForTest = false)
 		{
 			const bool norm16 = ShouldUseNorm16Bands(cfg);
 			if (reservedW == w && reservedH == h && reservedCW == cw && reservedCH == ch &&
-				reservedPreset == cfg.preset && reservedNorm16 == norm16 && arena.ReservedBytes() > 0u)
+				reservedPreset == cfg.preset && reservedNorm16 == norm16 &&
+				reservedOmitChroma == omitChromaForTest && arena.ReservedBytes() > 0u)
 			{
 				DeclareScratchArenaExtra(vramOwner);
 				return true;
 			}
 			std::vector<VpSkeleton::ArenaRequest> allReqs =
 				Gpu::TdV2GpuEngine::ArenaRequestsForConfig(gpu, w, h, cfg);
-			if (cw > 0 && ch > 0)
+			if (cw > 0 && ch > 0 && !omitChromaForTest)
 			{
 				const std::vector<VpSkeleton::ArenaRequest> chromaReqs =
 					Gpu::TdV2ChromaGpuEngine::ArenaRequestsForConfig(
@@ -1785,6 +1789,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			reservedCH = ch;
 			reservedPreset = cfg.preset;
 			reservedNorm16 = norm16;
+			reservedOmitChroma = omitChromaForTest;
 			DeclareScratchArenaExtra(vramOwner);
 			return true;
 		}
@@ -2133,13 +2138,62 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			gpu_->UnbindSpare();
 	}
 
+	uint8_t TdHostConnection::DeclaredFullTierForMode() const noexcept
+	{
+		if (!active_.load(std::memory_order_relaxed) || mode_ == Mode::Off)
+			return 0u;
+		if (mode_ == Mode::On)
+			return static_cast<uint8_t>(TdTier::Full);
+		return (horizonLadder_.ActiveLeadE() > 0) ? static_cast<uint8_t>(TdTier::Full) : 0u;
+	}
+
+	TdTier TdHostConnection::ResolveEffectiveOverloadTier(
+		Vpv::Skeleton::IExternalDemand* demand,
+		uint8_t fullTier)
+	{
+		if (fullTier == 0u)
+		{
+			effectiveTier_ = TdTier::Full;
+			standIns_.Clear(StandInKind::TierSteppedDown);
+			return effectiveTier_;
+		}
+		const uint8_t cappedFull = (std::min<uint8_t>)(fullTier, static_cast<uint8_t>(TdTier::Full));
+		TdTier effective = static_cast<TdTier>(cappedFull);
+		const VpSkeleton::OverloadState* ov = (demand != nullptr && declaredHost_ != nullptr)
+			? demand->OverloadStateOf(declaredHost_)
+			: nullptr;
+		if (ov != nullptr)
+		{
+			if (ov->step == VpSkeleton::OverloadStep::FeatureOff)
+			{
+				effective = TdTier::OffBudget;
+			}
+			else if (static_cast<uint8_t>(ov->step) >= static_cast<uint8_t>(VpSkeleton::OverloadStep::TdStepDown) ||
+				(ov->tdTier > 0u && ov->tdTier < cappedFull))
+			{
+				const uint8_t clamped = (std::min<uint8_t>)(ov->tdTier, cappedFull);
+				effective = static_cast<TdTier>(clamped);
+			}
+		}
+		effectiveTier_ = effective;
+		if (effective != TdTier::Full)
+			standIns_.Engage(StandInKind::TierSteppedDown, TdTierName(effective));
+		else
+			standIns_.Clear(StandInKind::TierSteppedDown);
+		return effective;
+	}
+
 	void TdHostConnection::Withdraw()
 	{
 		UnregisterSpareWork();
+		lastDeclaredSliceMs_ = 0.0;
 		if (declaredHost_ == nullptr)
 			return;
 		if (Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand())
+		{
+			demand->SetTdDeclaredSliceMs(declaredHost_, 0.0, 0u);
 			demand->ClearExternalDemand(declaredHost_, this);
+		}
 		declaredHost_ = nullptr;
 		declaredDemand_ = nullptr;
 		declaredProducts_ = nullptr;
@@ -2199,12 +2253,15 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 	void TdHostConnection::Release(pl_gpu gpu)
 	{
+		omitChromaArenaForTest_ = false;
 		ReleaseGpu(gpu);
 		if (!active_.load() && declaredHost_ == nullptr)
 			return;
 		Withdraw();
 		const bool wasActive = active_.exchange(false);
 		mode_ = Mode::Off;
+		effectiveTier_ = TdTier::Full;
+		lastDeclaredSliceMs_ = 0.0;
 		usableLeadE_ = 0;
 		horizonInitialized_ = false;
 		lastConfiguredTargetLeadE_ = -1;
@@ -2304,6 +2361,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		mix(static_cast<uint64_t>(lastConfig_.sourceBits));
 		mixDouble(lastConfig_.pixelBoundKappa);
 		mixDouble(lastConfig_.bokehMatchDelta);
+		mixDouble(lastConfig_.hBandTopSigma);
 		mixDouble(lastRebaseFactorX_);
 		mixDouble(lastRebaseFactorY_);
 		uint64_t flags = 0;
@@ -2327,6 +2385,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		flags |= (lastConfig_.enableLeanChromaLumaReuse ? 1ull : 0ull) << 17;
 		flags |= (faceDeclared_ ? 1ull : 0ull) << 18;
 		mix(flags);
+		mix(static_cast<uint64_t>(effectiveTier_));
 		return h;
 	}
 
@@ -2565,6 +2624,17 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			: static_cast<uint16_t>((std::max)(0, horizonLadder_.ActiveLeadE()));
 		EnsureDemand(f, demand, faceWanted, requestedAhead);
 
+		const int activeLeadOnFrame = horizonLadder_.ActiveLeadE();
+		const uint8_t fullTierOnFrame = DeclaredFullTierForMode();
+		const TdTier effectiveOnFrame = ResolveEffectiveOverloadTier(demand, fullTierOnFrame);
+		if (demand != nullptr && declaredHost_ != nullptr)
+		{
+			const double declSlice = (activeLeadOnFrame > 0 && effectiveOnFrame != TdTier::OffBudget)
+				? lastDeclaredSliceMs_
+				: 0.0;
+			demand->SetTdDeclaredSliceMs(declaredHost_, declSlice, fullTierOnFrame);
+		}
+
 		char sumBuf[128] = {};
 		if (gpu_ && gpu_->ownerGpu != nullptr)
 		{
@@ -2640,8 +2710,13 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		double stage0CuY = 0.0;
 		ResolveTdPlaneCodeDomain(lumaTex, renderImage.repr.bits, resolvedBits, stage0CuY);
 
+		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
+		const uint8_t fullTier = DeclaredFullTierForMode();
+		const TdTier effectiveTier = ResolveEffectiveOverloadTier(demand, fullTier);
+
 		Config cfg = lastConfig_;
 		cfg.sourceBits = resolvedBits;
+		(void)ApplyTierToConfig(cfg, effectiveTier, &standIns_);
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
 
@@ -2681,6 +2756,16 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			lastMainHistorySeq_ = 0;
 			lastMainOutPlanes_ = 0;
 			VpSkeleton::VramUsers::Instance().Declare(this, vUser, 0u);
+			gpu_->UnbindSpare();
+			lastDeclaredSliceMs_ = 0.0;
+			if (demand != nullptr && declaredHost_ != nullptr)
+				demand->SetTdDeclaredSliceMs(declaredHost_, 0.0, 0u);
+			if (standIns_.IsActive(StandInKind::GpuScratchShortage))
+			{
+				standIns_.Clear(StandInKind::GpuScratchShortage);
+				if (syncFallback)
+					syncFallback(FallbackCatalog::Released("scratch_arena"));
+			}
 			if (syncFallback)
 				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
 					"Temporal detail shed by VRAM governor (insufficient video memory)"));
@@ -2705,7 +2790,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 		if (!boolRebaseOnly)
 		{
-			if (!gpu_->EnsureArenaReserved(gpu, effW, effH, allowChromaArm ? effCW : 0, allowChromaArm ? effCH : 0, delivFmt, codedSub, cfg, this))
+			if (!gpu_->EnsureArenaReserved(gpu, effW, effH, allowChromaArm ? effCW : 0, allowChromaArm ? effCH : 0, delivFmt, codedSub, cfg, this, omitChromaArenaForTest_))
 			{
 				standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation refused");
 				if (syncFallback)
@@ -2715,11 +2800,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 			VpSkeleton::VramUsers::Instance().Declare(this, vUser, gpu_->TotalAllocatedPersistentBytes());
 		}
+		standIns_.Clear(StandInKind::GpuScratchShortage);
+		gpu_->arena.BeginFrame();
+		if (syncFallback)
+			syncFallback(gpu_->arena.FrameDecision());
 		gpu_->bridgeSsboPool.BeginRenderFrame(renderKey);
 		gpu_->lumaEngine.BeginRenderFrame(renderKey);
 		gpu_->chromaEngine.BeginRenderFrame(renderKey);
 
-		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
 		double snapPeriodMs = 0.0, snapRenderMs = 0.0, snapBudgetMs = 0.0;
 		bool snapMeasured = false;
 		if (demand != nullptr && declaredHost_ != nullptr)
@@ -2737,7 +2825,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		// and SourceRebase is not downscaling stage-0 P13 frames.
 		const int activeLead = horizonLadder_.ActiveLeadE();
 
-		if (demand != nullptr && declaredHost_ != nullptr && activeLead > 0 && !rebaseDownscale)
+		if (demand != nullptr && declaredHost_ != nullptr && activeLead > 0 && !rebaseDownscale && effectiveTier != TdTier::OffBudget)
 		{
 			VpSkeleton::SpareHost* spare = demand->SpareHostOf(declaredHost_);
 			if (spare != nullptr)
@@ -2763,7 +2851,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					? (0.5 * budgetMs)
 					: (0.5 * (1000.0 / effHz));
 				const double sliceMs = (predMs > 0.0) ? predMs : fallbackSliceMs;
-				demand->SetTdDeclaredSliceMs(declaredHost_, sliceMs, 1u);
+				lastDeclaredSliceMs_ = sliceMs;
+				demand->SetTdDeclaredSliceMs(declaredHost_, sliceMs, fullTier);
 
 				const uint64_t baseSeq = input_.seq;
 				const ActiveRect fullAr = ActiveRectFromFrame(renderImage, w, h);
@@ -2840,14 +2929,23 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					rt->sliceWork.ClearPendingWork();
 				}
 			}
+			else
+			{
+				gpu_->UnbindSpare();
+				lastDeclaredSliceMs_ = 0.0;
+				demand->SetTdDeclaredSliceMs(declaredHost_, 0.0, fullTier);
+			}
 		}
 		else
 		{
 			gpu_->UnbindSpare();
+			lastDeclaredSliceMs_ = 0.0;
+			if (demand != nullptr && declaredHost_ != nullptr)
+				demand->SetTdDeclaredSliceMs(declaredHost_, 0.0, fullTier);
 		}
 
 		// In Mode::Shadow, run live non-mutating GPU shadow evaluation when stage-0 dims match reserved arena.
-		if (mode_ == Mode::Shadow && !rebaseDownscale)
+		if (mode_ == Mode::Shadow && !rebaseDownscale && effectiveTier != TdTier::OffBudget)
 		{
 			const double cu = stage0CuY;
 			if (cu > 0.0)
@@ -2908,6 +3006,12 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					syncFallback(gpu_->arena.FrameDecision());
 			}
 		}
+		else
+		{
+			if (mode_ == Mode::Shadow && effectiveTier == TdTier::OffBudget)
+				gpu_->lastDispatches = 0;
+			RebuildStatusString();
+		}
 	}
 
 	bool TdHostConnection::ApplyEntrancePicturePass(
@@ -2928,6 +3032,12 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		if (!active_.load(std::memory_order_relaxed) || mode_ != Mode::On ||
 			horizonDecision_.passthroughZero || gpu == nullptr || dispatch == nullptr)
 		{
+			if (standIns_.IsActive(StandInKind::GpuScratchShortage))
+			{
+				standIns_.Clear(StandInKind::GpuScratchShortage);
+				if (syncFallback)
+					syncFallback(FallbackCatalog::Released("scratch_arena"));
+			}
 			return false;
 		}
 		if (source.num_planes <= 0 || source.planes[0].texture == nullptr || !source.planes[0].texture->params.sampleable)
@@ -2952,13 +3062,36 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		if (w <= 0 || h <= 0)
 			return false;
 
+		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
+		const uint8_t fullTier = DeclaredFullTierForMode();
+		const TdTier effectiveTier = ResolveEffectiveOverloadTier(demand, fullTier);
+
 		int resolvedBits = 10;
 		double cuY = 0.0;
 		ResolveTdPlaneCodeDomain(srcY, source.repr.bits, resolvedBits, cuY);
 		Config cfg = lastConfig_;
 		cfg.sourceBits = resolvedBits;
+		const TierSpec tierSpec = ApplyTierToConfig(cfg, effectiveTier, &standIns_);
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
+		if (effectiveTier == TdTier::OffBudget || !tierSpec.tdActive)
+		{
+			if (standIns_.IsActive(StandInKind::GpuScratchShortage))
+			{
+				standIns_.Clear(StandInKind::GpuScratchShortage);
+				if (syncFallback)
+					syncFallback(FallbackCatalog::Released("scratch_arena"));
+			}
+			gpu_->lastDispatches = 0;
+			gpu_->lastActiveRefs = 0;
+			gpu_->lastLateCarryApplied = false;
+			char offBuf[96] = {};
+			std::snprintf(offBuf, sizeof(offBuf), "%s, tier=%s (passthrough)",
+				HorizonShortTag(horizonDecision_.level), TdTierName(effectiveTier));
+			livePictureSummary_ = offBuf;
+			RebuildStatusString();
+			return false;
+		}
 		if (!(cuY > 0.0))
 			return false;
 
@@ -2993,6 +3126,12 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			lastMainOutPlanes_ = 0;
 			if (gpu_->vramDeclared)
 				VpSkeleton::VramUsers::Instance().Declare(this, vUserCheck, 0u);
+			if (standIns_.IsActive(StandInKind::GpuScratchShortage))
+			{
+				standIns_.Clear(StandInKind::GpuScratchShortage);
+				if (syncFallback)
+					syncFallback(FallbackCatalog::Released("scratch_arena"));
+			}
 			if (syncFallback)
 				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
 					"Temporal detail shed by VRAM governor (insufficient video memory)"));
@@ -3000,7 +3139,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		}
 		VpSkeleton::UserGrant vGrant{};
 		const bool haveGrant = VpSkeleton::VramUsers::Instance().FindGrant(VpSkeleton::kUserTemporalDetail, vGrant);
-		const bool allowChromaByVram = hasChromaPlanes && (cuC > 0.0) &&
+		const bool allowChromaByVram = tierSpec.enableChroma && hasChromaPlanes && (cuC > 0.0) &&
 			(!haveGrant || (!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst)));
 		const bool allowLateCarryByVram = !haveGrant ||
 			(!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst + lcEst));
@@ -3009,7 +3148,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		if (!allowLateCarryByVram)
 			gpu_->lateCarry.Reset(gpu);
 
-		if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaByVram ? cw : 0, allowChromaByVram ? ch : 0, delivFmt, codedSub, cfg, this))
+		if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaByVram ? cw : 0, allowChromaByVram ? ch : 0, delivFmt, codedSub, cfg, this, omitChromaArenaForTest_))
 		{
 			standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation failed in Entrance");
 			if (syncFallback)
@@ -3017,6 +3156,10 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			RebuildStatusString();
 			return false;
 		}
+		standIns_.Clear(StandInKind::GpuScratchShortage);
+		gpu_->arena.BeginFrame();
+		if (syncFallback)
+			syncFallback(gpu_->arena.FrameDecision());
 
 		// Allocate persistent stage output textures matching source plane formats (StorableLike, preserving num_planes 1:1!).
 		const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
@@ -3047,7 +3190,6 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		int totalDispatches = 0;
 
 		const ActiveRect activeAr = ActiveRectFromFrame(source, w, h);
-		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
 		Vpv::Skeleton::FrameMemo curMemo = (demand != nullptr && declaredHost_ != nullptr)
 			? demand->MemoFor(declaredHost_, seq)
 			: Vpv::Skeleton::FrameMemo();
@@ -3788,13 +3930,21 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 						}
 					}
 
-					const int lumaRefK = (go.activeRefCount > 0u) ? gpu_->lumaEngine.LastLumaActiveRefCount() : 0;
+					const int freshLumaK = (go.lumaActiveRefCount > 0)
+						? go.lumaActiveRefCount
+						: ((go.activeRefCount > 0u) ? gpu_->lumaEngine.LastLumaActiveRefCount() : 0);
+					const bool hasFreshLumaExports = (freshLumaK > 0);
 					RefRole lumaRoles[3] = { RefRole::PrevPeak, RefRole::NextPeak, RefRole::Carry };
-					for (int ri = 0; ri < 3; ++ri)
+					if (hasFreshLumaExports)
 					{
-						const int lr = gpu_->lumaEngine.LastLumaRefRole(ri);
-						if (lr >= 0 && lr <= static_cast<int>(RefRole::Carry))
-							lumaRoles[ri] = static_cast<RefRole>(lr);
+						for (int ri = 0; ri < 3; ++ri)
+						{
+							const int lr = (go.lumaActiveRefCount > 0)
+								? go.lumaRefRoles[ri]
+								: gpu_->lumaEngine.LastLumaRefRole(ri);
+							if (lr >= 0 && lr <= static_cast<int>(RefRole::Carry))
+								lumaRoles[ri] = static_cast<RefRole>(lr);
+						}
 					}
 
 					Gpu::ChromaGpuInput ci{};
@@ -3842,19 +3992,30 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					ci.fadeKeep = fadeKeep;
 					ci.isPulldownRepeat = gi.isPulldownRepeat;
 					ci.isAnchorFrame = gi.isConfirmedPeak;
-					ci.lumaCellWeightsTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaCellWeightsTex() : nullptr;
-					ci.lumaCellDiagCTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaCellDiagCTex() : nullptr;
-					ci.lumaMotionGateTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaMotionGateTex() : nullptr;
-					ci.lumaFocusMapTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaFocusMapTex() : nullptr;
-					ci.lumaRefRoles = (lumaRefK > 0) ? lumaRoles : nullptr;
-					ci.lumaActiveRefCount = lumaRefK;
+					ci.lumaCellWeightsTex = hasFreshLumaExports
+						? ((go.lumaCellWeightsTex != nullptr) ? go.lumaCellWeightsTex : gpu_->lumaEngine.LastLumaCellWeightsTex())
+						: nullptr;
+					ci.lumaCellDiagCTex = hasFreshLumaExports
+						? ((go.lumaCellDiagCTex != nullptr) ? go.lumaCellDiagCTex : gpu_->lumaEngine.LastLumaCellDiagCTex())
+						: nullptr;
+					ci.lumaMotionGateTex = hasFreshLumaExports
+						? ((go.lumaMotionGateTex != nullptr) ? go.lumaMotionGateTex : gpu_->lumaEngine.LastLumaMotionGateTex())
+						: nullptr;
+					ci.lumaFocusMapTex = hasFreshLumaExports
+						? ((go.lumaFocusMapTex != nullptr) ? go.lumaFocusMapTex : gpu_->lumaEngine.LastLumaFocusMapTex())
+						: nullptr;
+					ci.lumaRefRoles = hasFreshLumaExports ? lumaRoles : nullptr;
+					ci.lumaActiveRefCount = freshLumaK;
 					ci.frameRole = gi.frameRole;
 
 					Gpu::ChromaGpuOutput co{};
 					co.outCodedDeltaTex = codedDeltaTex;
 					co.outDeliveredUvTex = outDelivUvTex;
 
-					if (gpu_->chromaEngine.ProcessChromaGpu(gpu, dispatch, ci, co, &gpu_->arena, &standIns_) && co.succeeded)
+					const bool chromaOk = gpu_->chromaEngine.ProcessChromaGpu(gpu, dispatch, ci, co, &gpu_->arena, &standIns_);
+					if (syncFallback)
+						syncFallback(gpu_->arena.FrameDecision());
+					if (chromaOk && co.succeeded)
 					{
 						totalDispatches += co.dispatchCount;
 						bool repackedUv = false;

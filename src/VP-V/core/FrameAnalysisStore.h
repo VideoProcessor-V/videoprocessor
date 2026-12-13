@@ -185,6 +185,7 @@ namespace FrameAnalysis
 		// reduces the history by this factor. < 0 = not given (a producer without the v3 law): a fade without it falls back to a
 		// full restart, visibly (texture_restore/SceneRestart.h).
 		float fadeKeep = -1.0f;
+		bool fadeBoundaryCompleted = false;
 	};
 
 	struct Labels

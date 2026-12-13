@@ -120,6 +120,13 @@ namespace FastObjects
 		int assocLumaW = 0;
 		int assocLumaH = 0;
 		float assocLumaScale = 2.0f;
+		uint32_t frameHotspotSuppressed = 0;
+		uint32_t frameBirthsRefused = 0;
+		uint32_t frameTemplateRejected = 0;
+		uint32_t frameBounceAssociations = 0;
+		uint32_t frameSprtOccludedCoasts = 0;
+		bool resolveClutterEffectsApplied = false;
+		bool resolvePriorEffectsApplied = false;
 		bool valid = false;
 	};
 
@@ -203,6 +210,9 @@ namespace FastObjects
 		// M9: Public read-only hotspot suppression query for Dormant scout candidates.
 		bool IsPointHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const;
 		uint32_t LastTemplateRejected() const { return lastTemplateRejected_; }
+		uint32_t LastPeriodicLatticeRejected() const { return lastPeriodicLatticeRejected_; }
+		uint32_t LastBounceAssociations() const { return lastBounceAssociations_; }
+		uint32_t LastSprtOccludedCoasts() const { return lastSprtOccludedCoasts_; }
 
 		// Diagnostic accessors (read-only).
 		const SessionBallPrior& Prior() const { return sessionPrior_; }

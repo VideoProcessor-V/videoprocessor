@@ -30,7 +30,7 @@ namespace CameraModel
 			if (resolvedPrecPx > 0.0)
 				return resolvedPrecPx;
 			const double base = in.precisionPx > 0.0 ? in.precisionPx : 0.25 * in.blockSize / 16.0;
-			return in.quantumPx > 0.0 ? std::max(base, in.quantumPx / std::sqrt(12.0)) : base;
+			return in.quantumPx > 0.0 ? (std::max)(base, in.quantumPx / std::sqrt(12.0)) : base;
 		}
 
 		// Evaluates the symmetric discrete vector curvature norm |nabla^2 v| and its derived noise sigma at (bx, by).
@@ -75,10 +75,187 @@ namespace CameraModel
 			return true;
 		}
 
+		// Smooth wave-arch progression guard along one axis for multi-scale strides s in {2, 4}.
+		// Cancels all linear camera motions identically while preventing 1-sided or plateau step-edge bleed across
+		// rigid foreground object boundaries (requires all samples in [-s, s] valid, two-sided curvature relative to
+		// the local centered gradient, and multi-scale sinusoidal arch progression across intermediate strides).
+		inline bool EvalSmoothWaveAxis(size_t b, int s, size_t step, const uint8_t* valid,
+			const float* vxArr, const float* vyArr, double prec, double* axCxOut, double* axCyOut)
+		{
+			for (int t = -s; t <= s; ++t)
+			{
+				const ptrdiff_t idx = static_cast<ptrdiff_t>(b) + static_cast<ptrdiff_t>(t) * static_cast<ptrdiff_t>(step);
+				if (valid[static_cast<size_t>(idx)] == 0)
+					return false;
+			}
+			const size_t st = static_cast<size_t>(s) * step;
+			const double vx0 = static_cast<double>(vxArr[b]), vy0 = static_cast<double>(vyArr[b]);
+			const double vxm = static_cast<double>(vxArr[b - st]), vym = static_cast<double>(vyArr[b - st]);
+			const double vxp = static_cast<double>(vxArr[b + st]), vyp = static_cast<double>(vyArr[b + st]);
+			const double csx = vx0 - 0.5 * (vxm + vxp);
+			const double csy = vy0 - 0.5 * (vym + vyp);
+			const double m = Len(csx, csy);
+			if (!(m > 1e-12))
+				return false;
+			const double ux = csx / m, uy = csy / m;
+
+			const double vx1m = static_cast<double>(vxArr[b - step]), vy1m = static_cast<double>(vyArr[b - step]);
+			const double vx1p = static_cast<double>(vxArr[b + step]), vy1p = static_cast<double>(vyArr[b + step]);
+			const double g1x = 0.5 * (vx1p - vx1m), g1y = 0.5 * (vy1p - vy1m);
+			const double dmx = (vx0 - static_cast<double>(s) * g1x) - vxm;
+			const double dmy = (vy0 - static_cast<double>(s) * g1y) - vym;
+			const double dpx = (vx0 + static_cast<double>(s) * g1x) - vxp;
+			const double dpy = (vy0 + static_cast<double>(s) * g1y) - vyp;
+			const double armMin = 0.20 * m;
+			if (dmx * ux + dmy * uy < armMin || dpx * ux + dpy * uy < armMin)
+				return false;
+
+			const double c1x = vx0 - 0.5 * (vx1m + vx1p), c1y = vy0 - 0.5 * (vy1m + vy1p);
+			const double c1Par = c1x * ux + c1y * uy;
+			if (s == 2)
+			{
+				if (c1Par < 0.12 * m || c1Par > 0.70 * m)
+					return false;
+			}
+			else if (s == 4)
+			{
+				const size_t st2 = 2u * step;
+				const double vx2m = static_cast<double>(vxArr[b - st2]), vy2m = static_cast<double>(vyArr[b - st2]);
+				const double vx2p = static_cast<double>(vxArr[b + st2]), vy2p = static_cast<double>(vyArr[b + st2]);
+				const double c2x = vx0 - 0.5 * (vx2m + vx2p), c2y = vy0 - 0.5 * (vy2m + vy2p);
+				const double c2Par = c2x * ux + c2y * uy;
+				if (c2Par < 0.12 * m || c2Par > 0.70 * m)
+					return false;
+				const double dm2x = (vx0 - 2.0 * g1x) - vx2m, dm2y = (vy0 - 2.0 * g1y) - vy2m;
+				const double dp2x = (vx0 + 2.0 * g1x) - vx2p, dp2y = (vy0 + 2.0 * g1y) - vy2p;
+				if (dm2x * ux + dm2y * uy < 0.15 * c2Par || dp2x * ux + dp2y * uy < 0.15 * c2Par)
+					return false;
+				if (c1Par < -0.5 * kCurvatureSigma2 * prec || c1Par > 0.45 * m)
+					return false;
+			}
+			*axCxOut = csx;
+			*axCyOut = csy;
+			return true;
+		}
+
+		// Multi-scale symmetric discrete vector curvature across strides {1, 2, 4} (marine swell Lambda in [80, 480] px).
+		// Selects the candidate with maximum perspective-adjusted normalized curvature ratio (cMag - betaS) / sigma.
+		inline bool EvalSymmetricCurvatureMultiScale(int bx, int by, int gw, int gh, const uint8_t* valid,
+			const float* vxArr, const float* vyArr, double prec, double blockSize, double diagPic, double vMag,
+			double* curvMagOut, double* sigmaOut, double* betaOut)
+		{
+			bool any = false;
+			double bestScore = -1e30;
+			double bestMag = 0.0, bestSig = 0.0, bestBeta = 0.0;
+			auto consider = [&](double cMag, double cSig, int s) {
+				if (!(cSig > 0.0))
+					return;
+				const double sb = static_cast<double>(s) * blockSize;
+				const double betaS = (diagPic > 1.0 && blockSize > 0.0) ? ((sb * sb) / (diagPic * diagPic)) * vMag : 0.0;
+				const double score = (cMag - betaS) / cSig;
+				if (!any || score > bestScore)
+				{
+					any = true;
+					bestScore = score;
+					bestMag = cMag;
+					bestSig = cSig;
+					bestBeta = betaS;
+				}
+			};
+
+			double cMag1 = 0.0, cSig1 = 0.0;
+			if (EvalSymmetricCurvatureStride(bx, by, 1, gw, gh, valid, vxArr, vyArr, prec, &cMag1, &cSig1))
+				consider(cMag1, cSig1, 1);
+
+			const size_t gws = static_cast<size_t>(gw);
+			const size_t b = static_cast<size_t>(by) * gws + static_cast<size_t>(bx);
+			const int extraStrides[2] = { 2, 4 };
+			for (int si = 0; si < 2; ++si)
+			{
+				const int s = extraStrides[si];
+				double axCx = 0.0, axCy = 0.0, ayCx = 0.0, ayCy = 0.0;
+				const bool okX = (bx >= s && bx + s < gw) &&
+					EvalSmoothWaveAxis(b, s, 1u, valid, vxArr, vyArr, prec, &axCx, &axCy);
+				const bool okY = (by >= s && by + s < gh) &&
+					EvalSmoothWaveAxis(b, s, gws, valid, vxArr, vyArr, prec, &ayCx, &ayCy);
+				if (okX)
+					consider(Len(axCx, axCy), kCurvatureSigma2 * prec, s);
+				if (okY)
+					consider(Len(ayCx, ayCy), kCurvatureSigma2 * prec, s);
+				if (okX && okY)
+					consider(Len(0.5 * (axCx + ayCx), 0.5 * (axCy + ayCy)), kCurvatureSigma4 * prec, s);
+			}
+			if (!any)
+				return false;
+			*curvMagOut = bestMag;
+			*sigmaOut = bestSig;
+			if (betaOut)
+				*betaOut = bestBeta;
+			return true;
+		}
+
 		inline bool EvalSymmetricCurvature(int bx, int by, int gw, int gh, const uint8_t* valid,
 			const float* vxArr, const float* vyArr, double prec, double* curvMagOut, double* sigmaOut)
 		{
-			return EvalSymmetricCurvatureStride(bx, by, 1, gw, gh, valid, vxArr, vyArr, prec, curvMagOut, sigmaOut);
+			return EvalSymmetricCurvatureMultiScale(bx, by, gw, gh, valid, vxArr, vyArr, prec, 0.0, 0.0, 0.0,
+				curvMagOut, sigmaOut, nullptr);
+		}
+
+		// Solves a 3x3 symmetric positive-definite linear system A * x = rhs1, A * y = rhs2 on the stack (zero heap allocs).
+		inline bool SolveAffine3x3(const double aIn[9], const double rhsXIn[3], const double rhsYIn[3],
+			double outX[3], double outY[3])
+		{
+			double a[9];
+			double bx[3], by[3];
+			double scale = 0.0;
+			for (int i = 0; i < 9; ++i) a[i] = aIn[i];
+			for (int i = 0; i < 3; ++i)
+			{
+				bx[i] = rhsXIn[i];
+				by[i] = rhsYIn[i];
+				scale = (std::max)(scale, std::fabs(a[i * 3 + i]));
+			}
+			if (!(scale > 0.0))
+				return false;
+			for (int c = 0; c < 3; ++c)
+			{
+				int piv = c;
+				for (int r = c + 1; r < 3; ++r)
+					if (std::fabs(a[r * 3 + c]) > std::fabs(a[piv * 3 + c]))
+						piv = r;
+				if (!(std::fabs(a[piv * 3 + c]) > 1e-10 * scale))
+					return false;
+				if (piv != c)
+				{
+					for (int k = c; k < 3; ++k)
+						std::swap(a[c * 3 + k], a[piv * 3 + k]);
+					std::swap(bx[c], bx[piv]);
+					std::swap(by[c], by[piv]);
+				}
+				const double inv = 1.0 / a[c * 3 + c];
+				for (int r = c + 1; r < 3; ++r)
+				{
+					const double f = a[r * 3 + c] * inv;
+					for (int k = c; k < 3; ++k)
+						a[r * 3 + k] -= f * a[c * 3 + k];
+					bx[r] -= f * bx[c];
+					by[r] -= f * by[c];
+				}
+			}
+			for (int r = 2; r >= 0; --r)
+			{
+				double vx = bx[r], vy = by[r];
+				for (int k = r + 1; k < 3; ++k)
+				{
+					vx -= a[r * 3 + k] * outX[k];
+					vy -= a[r * 3 + k] * outY[k];
+				}
+				outX[r] = vx / a[r * 3 + r];
+				outY[r] = vy / a[r * 3 + r];
+				if (!IsFiniteBits(outX[r]) || !IsFiniteBits(outY[r]))
+					return false;
+			}
+			return true;
 		}
 
 		inline bool EvalSmoothMultiStrideCurvature(int bx, int by, int gw, int gh, double blockSize, double diagPic, double vMag,
@@ -281,7 +458,7 @@ namespace CameraModel
 				const double rxv = fx - mx, ryv = fy - my;
 				const double m2 = mx * mx + my * my;
 				// GEM-149 (P2-3 AMEND): skip sqrt when strictly below absThr; keep exact sqrt whenever near or above it.
-				const double t = (cfg.rel <= 0.0 || rel2 * m2 < absThrSafeLo2) ? absThr : std::max(absThr, cfg.rel * std::sqrt(m2));
+				const double t = (cfg.rel <= 0.0 || rel2 * m2 < absThrSafeLo2) ? absThr : (std::max)(absThr, cfg.rel * std::sqrt(m2));
 				const double t2 = t * t;
 				const double tSafeLo2 = t2 * (1.0 - 1e-9);
 				const double tSafeHi2 = t2 * (1.0 + 1e-9);
@@ -345,7 +522,7 @@ namespace CameraModel
 						{
 							const double v2 = fx * fx + fy * fy;
 							const double q2 = qx * qx + qy * qy;
-							if (std::sqrt(df2) > std::max(absThr, cfg.agreeRatio * std::sqrt(std::max(v2, q2))))
+							if (std::sqrt(df2) > (std::max)(absThr, cfg.agreeRatio * std::sqrt(std::max(v2, q2))))
 								++fIncoh;
 						}
 					}
@@ -359,7 +536,7 @@ namespace CameraModel
 						const double td2 = dx * dx + dy * dy;
 						if (td2 >= tSafeLo2)
 						{
-							if (std::sqrt(td2) > std::max(t, cfg.agreeRatio * std::sqrt(std::max(r2, p2))))
+							if (std::sqrt(td2) > (std::max)(t, cfg.agreeRatio * std::sqrt(std::max(r2, p2))))
 								++tIncoh;
 						}
 					}
@@ -370,7 +547,7 @@ namespace CameraModel
 		// discrete vector curvature. No disagree >= minShare blind-spot gate: always computed whenever enough trusted blocks exist.
 		int sCompared = 0, sIncoh = 0;
 		int curvEvaluated = 0, curvIncoh = 0;
-		if (trusted >= std::max(1, cfg.minBlocks))
+		if (trusted >= (std::max)(1, cfg.minBlocks))
 		{
 			for (int by = 0; by < gh; ++by)
 				for (int bx = 0; bx < gw; ++bx)
@@ -406,13 +583,13 @@ namespace CameraModel
 						if (sd2 >= sthr * sthr * (1.0 - 1e-9))
 						{
 							const double mc2 = rxc * rxc + ryc * ryc;
-							if (std::sqrt(sd2) > std::max(sthr, cfg.agreeRatio * std::sqrt(std::max(ma2, mc2))))
+							if (std::sqrt(sd2) > (std::max)(sthr, cfg.agreeRatio * std::sqrt(std::max(ma2, mc2))))
 								++sIncoh;
 						}
 					}
 				}
 		}
-		if (trusted >= std::max(1, cfg.minBlocks))
+		if (trusted >= (std::max)(1, cfg.minBlocks))
 		{
 			out.computed = true;
 			out.share = static_cast<double>(disagree) / trusted;
@@ -424,7 +601,7 @@ namespace CameraModel
 			// not wired into out.detected so the camera_eval-calibrated whole-frame verdict stays invariant on non-water scenes.
 			out.spatialCurvature = curvEvaluated >= cfg.minCompared ? static_cast<double>(curvIncoh) / curvEvaluated : 0.0;
 			out.haveRhoTemp = rhoCompared >= cfg.minCompared && rhoDenCur > 1e-12 && rhoDenPrev > 1e-12;
-			out.rhoTemp = out.haveRhoTemp ? std::max(-1.0, std::min(1.0, rhoNum / std::sqrt(rhoDenCur * rhoDenPrev))) : 0.0;
+			out.rhoTemp = out.haveRhoTemp ? (std::max)(-1.0, (std::min)(1.0, rhoNum / std::sqrt(rhoDenCur * rhoDenPrev))) : 0.0;
 			const bool temporalOk = !out.haveTemporal || out.temporal >= cfg.minTemporal;
 			out.detected = out.share >= cfg.minShare && temporalOk && out.spatial >= cfg.minSpatial;
 			state.have = true;
@@ -494,6 +671,9 @@ namespace CameraModel
 		}
 
 		const double diagPic = std::hypot(static_cast<double>(in.picture.Width()), static_cast<double>(in.picture.Height()));
+		const double picCx = in.picture.CentreX(), picCy = in.picture.CentreY();
+		const double normL = (diagPic > 1.0) ? (0.5 * diagPic) : 1.0;
+
 		std::vector<uint8_t>& s1Flag = state.scratchRawMask;
 		s1Flag.assign(nb, 0);
 		for (int by = 0; by < gh; ++by)
@@ -504,7 +684,7 @@ namespace CameraModel
 				if (!valid[b])
 					continue;
 				double cMag = 0.0, cSig = 0.0;
-				if (EvalSymmetricCurvature(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &cMag, &cSig))
+				if (EvalSymmetricCurvatureStride(bx, by, 1, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &cMag, &cSig))
 				{
 					const double vMag = Len(static_cast<double>(in.fwdX[b]), static_cast<double>(in.fwdY[b]));
 					const double sb = static_cast<double>(in.blockSize);
@@ -512,6 +692,126 @@ namespace CameraModel
 					if (cMag > cfg.curvatureSigmas * cSig + betaS)
 						s1Flag[b] = 1;
 				}
+			}
+		}
+
+		// Stack-only 6-DOF affine fit over current valid vectors and temporal innovations when prevOk is true,
+		// so uniform whole-frame rigid camera pan/zoom/rotation/affine accelerations never false-trigger temporalOnlyDrop
+		// while localized planar surges and zero-curvature swell inflection nodes still trigger cleanly.
+		bool wholeFrameRigidNow = false;
+		bool wholeFrameRigidAccel = false;
+		double camNowAx[3] = { 0.0, 0.0, 0.0 }, camNowAy[3] = { 0.0, 0.0, 0.0 };
+		double etaAx[3] = { 0.0, 0.0, 0.0 }, etaAy[3] = { 0.0, 0.0, 0.0 };
+		bool haveEtaFit = false, haveCamNowFit = false;
+		if (prevOk)
+		{
+			double matNow[9] = {}, rhsNowX[3] = {}, rhsNowY[3] = {};
+			double matEta[9] = {}, rhsEtaX[3] = {}, rhsEtaY[3] = {};
+			int nValidNow = 0, nValidEta = 0;
+			for (int by = 0; by < gh; ++by)
+			{
+				for (int bx = 0; bx < gw; ++bx)
+				{
+					const size_t b = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+					if (!valid[b])
+						continue;
+					const double cx = (bx + 0.5) * in.blockSize, cy = (by + 0.5) * in.blockSize;
+					const double nx = (cx - picCx) / normL, ny = (cy - picCy) / normL;
+					const double phi[3] = { 1.0, nx, ny };
+					const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
+					for (int r = 0; r < 3; ++r)
+					{
+						rhsNowX[r] += phi[r] * vx;
+						rhsNowY[r] += phi[r] * vy;
+						for (int c = 0; c < 3; ++c)
+							matNow[r * 3 + c] += phi[r] * phi[c];
+					}
+					++nValidNow;
+
+					double medX = vx, medY = vy;
+					EvalNeighborMedian8(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, &medX, &medY);
+					const double sx = (cx - medX / k) / in.blockSize - 0.5;
+					const double sy = (cy - medY / k) / in.blockSize - 0.5;
+					if (IsFiniteBits(sx) && IsFiniteBits(sy) && sx > -0.5 && sy > -0.5 && sx < gw - 0.5 && sy < gh - 0.5)
+					{
+						const int px0 = static_cast<int>(std::floor(sx + 0.5));
+						const int py0 = static_cast<int>(std::floor(sy + 0.5));
+						if (px0 >= 0 && px0 < gw && py0 >= 0 && py0 < gh)
+						{
+							const size_t pb = static_cast<size_t>(py0) * static_cast<size_t>(gw) + static_cast<size_t>(px0);
+							if (state.prev.valid[pb] != 0)
+							{
+								const double ex = vx - static_cast<double>(state.prev.vx[pb]) * k;
+								const double ey = vy - static_cast<double>(state.prev.vy[pb]) * k;
+								for (int r = 0; r < 3; ++r)
+								{
+									rhsEtaX[r] += phi[r] * ex;
+									rhsEtaY[r] += phi[r] * ey;
+									for (int c = 0; c < 3; ++c)
+										matEta[r * 3 + c] += phi[r] * phi[c];
+								}
+								++nValidEta;
+							}
+						}
+					}
+				}
+			}
+			haveCamNowFit = (nValidNow >= 6) && SolveAffine3x3(matNow, rhsNowX, rhsNowY, camNowAx, camNowAy);
+			haveEtaFit = (nValidEta >= 6) && SolveAffine3x3(matEta, rhsEtaX, rhsEtaY, etaAx, etaAy);
+			if (haveCamNowFit || haveEtaFit)
+			{
+				int inliersNow = 0, inliersEta = 0, checkedEta = 0;
+				for (int by = 0; by < gh; ++by)
+				{
+					for (int bx = 0; bx < gw; ++bx)
+					{
+						const size_t b = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+						if (!valid[b])
+							continue;
+						const double cx = (bx + 0.5) * in.blockSize, cy = (by + 0.5) * in.blockSize;
+						const double nx = (cx - picCx) / normL, ny = (cy - picCy) / normL;
+						const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
+						if (haveCamNowFit)
+						{
+							const double fitX = camNowAx[0] + camNowAx[1] * nx + camNowAx[2] * ny;
+							const double fitY = camNowAy[0] + camNowAy[1] * nx + camNowAy[2] * ny;
+							const double beta1 = (diagPic > 1.0)
+								? ((in.blockSize * in.blockSize) / (diagPic * diagPic)) * Len(vx, vy) : 0.0;
+							if (Len(vx - fitX, vy - fitY) <= rigidAgreeThr + beta1)
+								++inliersNow;
+						}
+						if (haveEtaFit)
+						{
+							double medX = vx, medY = vy;
+							EvalNeighborMedian8(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, &medX, &medY);
+							const double sx = (cx - medX / k) / in.blockSize - 0.5;
+							const double sy = (cy - medY / k) / in.blockSize - 0.5;
+							if (IsFiniteBits(sx) && IsFiniteBits(sy) && sx > -0.5 && sy > -0.5 && sx < gw - 0.5 && sy < gh - 0.5)
+							{
+								const int px0 = static_cast<int>(std::floor(sx + 0.5));
+								const int py0 = static_cast<int>(std::floor(sy + 0.5));
+								if (px0 >= 0 && px0 < gw && py0 >= 0 && py0 < gh)
+								{
+									const size_t pb = static_cast<size_t>(py0) * static_cast<size_t>(gw) + static_cast<size_t>(px0);
+									if (state.prev.valid[pb] != 0)
+									{
+										++checkedEta;
+										const double ex = vx - static_cast<double>(state.prev.vx[pb]) * k;
+										const double ey = vy - static_cast<double>(state.prev.vy[pb]) * k;
+										const double hatX = etaAx[0] + etaAx[1] * nx + etaAx[2] * ny;
+										const double hatY = etaAy[0] + etaAy[1] * nx + etaAy[2] * ny;
+										if (Len(ex - hatX, ey - hatY) <= temporalThr)
+											++inliersEta;
+									}
+								}
+							}
+						}
+					}
+				}
+				wholeFrameRigidNow = haveCamNowFit && nValidNow > 0 &&
+					(static_cast<double>(inliersNow) >= 0.98 * static_cast<double>(nValidNow));
+				wholeFrameRigidAccel = haveEtaFit && checkedEta > 0 &&
+					(static_cast<double>(inliersEta) >= 0.85 * static_cast<double>(checkedEta));
 			}
 		}
 
@@ -524,25 +824,37 @@ namespace CameraModel
 					continue;
 				++stats.evaluated;
 
-				const double vMag = Len(static_cast<double>(in.fwdX[b]), static_cast<double>(in.fwdY[b]));
+				const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
+				const double vMag = Len(vx, vy);
 				const bool s1Incoh = (s1Flag[b] != 0);
 				const bool smoothMultiIncoh = !s1Incoh && EvalSmoothMultiStrideCurvature(bx, by, gw, gh, in.blockSize, diagPic, vMag,
 					valid.data(), s1Flag.data(), in.fwdX, in.fwdY, cfg.curvatureSigmas, prec);
-				const bool spatialIncoh = s1Incoh || smoothMultiIncoh;
+				bool multiScaleIncoh = false;
+				if (!s1Incoh && !smoothMultiIncoh)
+				{
+					double cMag = 0.0, cSig = 0.0, betaS = 0.0;
+					if (EvalSymmetricCurvatureMultiScale(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec,
+						static_cast<double>(in.blockSize), diagPic, vMag, &cMag, &cSig, &betaS))
+					{
+						if (cMag > cfg.curvatureSigmas * cSig + betaS)
+							multiScaleIncoh = true;
+					}
+				}
+				const bool spatialIncoh = s1Incoh || smoothMultiIncoh || multiScaleIncoh;
 				const bool cycleIncoh = EvalFbCycleIncoherent(bx, by, gw, gh, in.blockSize,
 					in.fwdX, in.fwdY, in.bwdX, in.bwdY, in.bwdTrust, cfg.curvatureSigmas, prec);
 				const bool candIncoh = spatialIncoh || cycleIncoh;
 
-				// Motion-advected lookup into the previous pair (serves both temporal incoherence and short persistence).
+				// Motion-advected lookup into the previous pair (serves both independent temporal incoherence and short persistence).
 				// Avoids chaotic raw self-advection: uses the previous camera model when available for chaotic/camera-like
 				// blocks, and the local 8-neighbour median when no camera model is available or when the block is locally
 				// coherent with a rigid moving object (|v - med8| <= curvatureSigmas * prec).
 				bool haveTemporal = false;
 				bool temporalIncoh = false;
+				bool temporalOnlyDrop = false;
 				double carriedProb = 0.0;
-				if (prevOk && (candIncoh || havePrevProb))
+				if (prevOk)
 				{
-					const double vx = static_cast<double>(in.fwdX[b]), vy = static_cast<double>(in.fwdY[b]);
 					double advX = vx, advY = vy;
 					bool haveCamVec = false;
 					double camX = 0.0, camY = 0.0;
@@ -553,25 +865,22 @@ namespace CameraModel
 						Displacement(*prevCameraModel, x, y, &camX, &camY);
 						haveCamVec = IsFiniteBits(camX) && IsFiniteBits(camY);
 					}
+					double medX = 0.0, medY = 0.0;
+					const bool haveMed8 = EvalNeighborMedian8(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, &medX, &medY);
 					if (haveCamVec && !spatialIncoh && Len(vx - camX, vy - camY) <= rigidAgreeThr)
 					{
 						advX = camX;
 						advY = camY;
 					}
-					else
+					else if (haveCamVec && (!haveMed8 || Len(vx - medX, vy - medY) > rigidAgreeThr))
 					{
-						double medX = 0.0, medY = 0.0;
-						const bool haveMed8 = EvalNeighborMedian8(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, &medX, &medY);
-						if (haveCamVec && (!haveMed8 || Len(vx - medX, vy - medY) > rigidAgreeThr))
-						{
-							advX = camX;
-							advY = camY;
-						}
-						else if (haveMed8)
-						{
-							advX = medX;
-							advY = medY;
-						}
+						advX = camX;
+						advY = camY;
+					}
+					else if (haveMed8)
+					{
+						advX = medX;
+						advY = medY;
 					}
 					const double cx = (bx + 0.5) * in.blockSize, cy = (by + 0.5) * in.blockSize;
 					const double sx = (cx - advX / k) / in.blockSize - 0.5;
@@ -585,22 +894,64 @@ namespace CameraModel
 							const size_t pb = static_cast<size_t>(py0) * static_cast<size_t>(gw) + static_cast<size_t>(px0);
 							if (state.prev.valid[pb] != 0)
 							{
-								if (candIncoh)
-								{
-									haveTemporal = true;
-									const double qx = static_cast<double>(state.prev.vx[pb]) * k;
-									const double qy = static_cast<double>(state.prev.vy[pb]) * k;
-									temporalIncoh = Len(vx - qx, vy - qy) > temporalThr;
-								}
+								haveTemporal = true;
+								const double qx = static_cast<double>(state.prev.vx[pb]) * k;
+								const double qy = static_cast<double>(state.prev.vy[pb]) * k;
+								temporalIncoh = Len(vx - qx, vy - qy) > temporalThr;
 								if (havePrevProb)
 									carriedProb = static_cast<double>(state.waterProb[pb]) * decay;
+
+								bool blockInWholeFrameRigidNow = false;
+								if (wholeFrameRigidNow && haveCamNowFit)
+								{
+									const double nxNow = (cx - picCx) / normL, nyNow = (cy - picCy) / normL;
+									const double fitNowX = camNowAx[0] + camNowAx[1] * nxNow + camNowAx[2] * nyNow;
+									const double fitNowY = camNowAy[0] + camNowAy[1] * nxNow + camNowAy[2] * nyNow;
+									const double betaNow = (diagPic > 1.0)
+										? ((in.blockSize * in.blockSize) / (diagPic * diagPic)) * vMag : 0.0;
+									blockInWholeFrameRigidNow = (Len(vx - fitNowX, vy - fitNowY) <= rigidAgreeThr + betaNow);
+								}
+								if (!candIncoh && temporalIncoh && !blockInWholeFrameRigidNow &&
+									haveMed8 && Len(vx - medX, vy - medY) <= rigidAgreeThr)
+								{
+									bool exceedsGlobalAccel = !wholeFrameRigidAccel;
+									if (!exceedsGlobalAccel && haveEtaFit)
+									{
+										const double nx = (cx - picCx) / normL, ny = (cy - picCy) / normL;
+										const double hatX = etaAx[0] + etaAx[1] * nx + etaAx[2] * ny;
+										const double hatY = etaAy[0] + etaAy[1] * nx + etaAy[2] * ny;
+										exceedsGlobalAccel = Len((vx - qx) - hatX, (vy - qy) - hatY) > temporalThr;
+									}
+									if (exceedsGlobalAccel)
+									{
+										double prevMedX = 0.0, prevMedY = 0.0;
+										const bool havePrevMed8 = EvalNeighborMedian8(px0, py0, gw, gh,
+											state.prev.valid.data(), state.prev.vx.data(), state.prev.vy.data(),
+											&prevMedX, &prevMedY);
+										double prevCMag = 0.0, prevCSig = 0.0;
+										const bool havePrevCurv1 = EvalSymmetricCurvatureStride(px0, py0, 1, gw, gh,
+											state.prev.valid.data(), state.prev.vx.data(), state.prev.vy.data(),
+											prec, &prevCMag, &prevCSig);
+										const double prevVMag = Len(qx, qy);
+										const double sb1 = static_cast<double>(in.blockSize);
+										const double prevBeta1 = (diagPic > 1.0)
+											? ((sb1 * sb1) / (diagPic * diagPic)) * prevVMag : 0.0;
+										const bool prevSmooth = havePrevMed8 &&
+											(Len(qx - prevMedX * k, qy - prevMedY * k) <= temporalThr) &&
+											(!havePrevCurv1 || (prevCMag * k <= cfg.curvatureSigmas * prevCSig * k + prevBeta1));
+										const bool matchesCam = haveCamVec && (Len(vx - camX, vy - camY) <= rigidAgreeThr) &&
+											(Len(qx - camX, qy - camY) <= temporalThr);
+										if (prevSmooth && !matchesCam)
+											temporalOnlyDrop = true;
+									}
+								}
 							}
 						}
 					}
 				}
 
-				const bool rawDrop = smoothMultiIncoh || (candIncoh && (haveTemporal ? temporalIncoh : true));
-				const double prob = std::max(rawDrop ? 1.0 : 0.0, carriedProb);
+				const bool rawDrop = smoothMultiIncoh || (candIncoh && (haveTemporal ? temporalIncoh : true)) || temporalOnlyDrop;
+				const double prob = (std::max)(rawDrop ? 1.0 : 0.0, carriedProb);
 				state.scratchProb[b] = static_cast<float>(prob);
 				if (rawDrop || prob >= 0.5)
 				{

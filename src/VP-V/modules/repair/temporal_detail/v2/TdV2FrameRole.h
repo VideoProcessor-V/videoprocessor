@@ -267,7 +267,8 @@ namespace TdV2
 		const std::vector<double>* revPrevFineEnergy = nullptr,
 		const std::vector<double>* revCurWarpedMidEnergy = nullptr,
 		const std::vector<double>* revCurWarpedFineEnergy = nullptr,
-		StandInRegistry* standIns = nullptr);
+		StandInRegistry* standIns = nullptr,
+		double hBandTopSigma = 0.0);
 
 	// =========================================================================
 	// Pass 3B — Forensic Blind Keyframe / Peak Detector (TD-GOP-PEAK-V2)

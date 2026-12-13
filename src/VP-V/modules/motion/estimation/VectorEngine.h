@@ -223,6 +223,8 @@ namespace VpMotion
 			// NoteHostOnDemandSetting (rule 32: no hook line of its own), which then wins; PlanProducer publishes the result
 			// (OnDemandSettingNow) for the walk's stage.
 			OnDemand::Setting onDemand = OnDemand::Setting::Auto;
+			VpSkeleton::Admission::LatencyMode latencyMode = VpSkeleton::Admission::LatencyMode::Standard;
+			bool hasLatencyMode = false;
 		};
 
 		// Render thread, renderMutex held, once per rendered source frame: starts, keeps or stops the
@@ -491,6 +493,9 @@ namespace VpMotion
 		void BindLaneAheadEstimate(LaneAhead::EstimateFn estimate);
 		bool LaneAheadEstimateBound() const;
 		void BindLaneAheadRing(LaneAhead::AheadRing* ring);
+		void NoteMatcherGpuPassMs(double gpuMs, uint64_t activePixels, bool fromAheadSlot = false);
+		double LastMatcherGpuPassMs() const { return lastMatcherGpuPassMs_; }
+		uint64_t ActiveEstimatePixels() const { return activeEstimatePixels_; }
 		// TEST SEAM: stands in for SpareOf(host), the memo's Acquire and the matcher; the product graph is the catalog's. Never used in the product.
 		void BindLaneAheadForTesting(VpSkeleton::SpareHost* spare, LaneAhead::AcquireFn acquire, LaneAhead::EstimateFn estimate);
 		// Contract: set AND clear on the render thread or under renderMutex (an estimate reads the pointer once and
@@ -586,6 +591,11 @@ namespace VpMotion
 		// The setting PlanProducer published (the host's noted value, else ProducerInputs::onDemand); the walk's stage reads it.
 		void SetOnDemandSetting(OnDemand::Setting s);
 		OnDemand::Setting OnDemandSettingNow() const { return static_cast<OnDemand::Setting>(onDemandSetting_.load(std::memory_order_acquire)); }
+		void SetLatencyMode(VpSkeleton::Admission::LatencyMode mode);
+		VpSkeleton::Admission::LatencyMode LatencyModeNow() const
+		{
+			return static_cast<VpSkeleton::Admission::LatencyMode>(latencyMode_.load(std::memory_order_acquire));
+		}
 		// Stall fix (W2-C5b re-check, MUST 3): the walk's stage only STAGES the predicted pair under the renderer's queue mutex
 		// (plain copies: the two frames' analysis caches as a peek closure, sequences, rate, wait); PostStagedOnDemand
 		// (OnDemandIssue.h), after the queue block, takes it and does every lock and the issue (cache peeks, P2 lookup, the
@@ -779,6 +789,11 @@ namespace VpMotion
 		OnDemand::Setting hostOnDemand_ = OnDemand::Setting::Auto;   // NoteHostOnDemandSetting (render thread)
 		bool hostOnDemandKnown_ = false;
 		std::atomic<unsigned char> onDemandSetting_{ static_cast<unsigned char>(OnDemand::Setting::Auto) };   // not under the mutex
+		VpSkeleton::Admission::LatencyMode hostLatencyMode_ = VpSkeleton::Admission::LatencyMode::Standard;
+		bool hostLatencyModeKnown_ = false;
+		std::atomic<unsigned char> latencyMode_{ static_cast<unsigned char>(VpSkeleton::Admission::LatencyMode::Standard) };
+		uint64_t activeEstimatePixels_ = 0;
+		double lastMatcherGpuPassMs_ = 0.0;
 		OnDemand::RenderBudget onDemandBudget_;
 		OnDemand::Clock::time_point onDemandLastCycle_;
 		bool onDemandCycleKnown_ = false;

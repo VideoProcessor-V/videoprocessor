@@ -1731,6 +1731,7 @@ namespace VpvRendererSettings
 		settings.tdRegionTailoring = "off";
 		settings.tdBokehMatchDelta = "off";
 		settings.tdRegionDeband = "off";
+		settings.tdHBandTopSigma = 0.0;
 	}
 
 	// deband_vp_exclusive: see Vpv::DebandYield::Decide (modules/repair/deband/DebandYield.h).
@@ -1982,7 +1983,8 @@ namespace VpvRendererSettings
 			<< settings.tdNeighborhoodClamp << '|'
 			<< settings.tdRegionTailoring << '|'
 			<< settings.tdBokehMatchDelta << '|'
-			<< settings.tdRegionDeband << '|';
+			<< settings.tdRegionDeband << '|'
+			<< settings.tdHBandTopSigma << '|';
 		if (includeLive)
 		{
 			// Planner Q4: the applied profiles' raw values (structural: any key, present or
@@ -2104,6 +2106,7 @@ namespace VpvRendererSettings
 		currentTransport.tdRegionTailoring = next.tdRegionTailoring;
 		currentTransport.tdBokehMatchDelta = next.tdBokehMatchDelta;
 		currentTransport.tdRegionDeband = next.tdRegionDeband;
+		currentTransport.tdHBandTopSigma = next.tdHBandTopSigma;
 		// Live-safe [vpv] and [vprenderer.*] fields (Slice 4 HIGH-03, Slice 6 HIGH-02, Slice 7 HIGH-02).
 		// Only the 7 restart-requiring [vpv] keys in VpvSchemaValidation::IsVpvRestartKey
 		// (pipelineOriginalPathway, pipelineOrder, pipelineEntranceOnce, outputSegmentsMerged,
@@ -2265,6 +2268,7 @@ namespace VpvRendererSettings
 		changed(current.tdRegionTailoring != next.tdRegionTailoring, "td_region_tailoring");
 		changed(current.tdBokehMatchDelta != next.tdBokehMatchDelta, "td_bokeh_match_delta");
 		changed(current.tdRegionDeband != next.tdRegionDeband, "td_region_deband");
+		changed(current.tdHBandTopSigma != next.tdHBandTopSigma, "td_h_band_top_sigma");
 		changed(current.pipelineOriginalPathway != next.pipelineOriginalPathway, "pipeline_original_pathway");
 		changed(current.pipelineOrder != next.pipelineOrder, "pipeline_order");
 		changed(current.pipelineSlotsOff != next.pipelineSlotsOff, "pipeline_slots_off");
@@ -2659,7 +2663,8 @@ namespace VpvRendererSettings
 		<< "td_neighborhood_clamp=" << s.tdNeighborhoodClamp << "\n"
 		<< "td_region_tailoring=" << s.tdRegionTailoring << "\n"
 		<< "td_bokeh_match_delta=" << s.tdBokehMatchDelta << "\n"
-		<< "td_region_deband=" << s.tdRegionDeband << "\n";
+		<< "td_region_deband=" << s.tdRegionDeband << "\n"
+		<< "td_h_band_top_sigma=" << s.tdHBandTopSigma << "\n";
 		return o.str();
 	}
 

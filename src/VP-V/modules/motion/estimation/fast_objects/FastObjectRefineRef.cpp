@@ -67,16 +67,19 @@ namespace FastObjects
 		}
 
 		// Convolve an ROI patch with a unit-area 1D line PSF of length `lenSamples` along unit vector (ax, ay),
-		// sampling directly from the full source plane (offset originX, originY) so blur wings never truncate at ROI borders.
-		void Apply1DLineBlurFromPlane(
-			const LumaPlaneView& fullPlane, int fullW, int fullH,
+		// sampling via `sampleFn(fx, fy)` on the full working plane so blur wings never truncate at ROI borders
+		// while preserving shutter-alpha background subtraction when active.
+		template <typename SampleFn>
+		void Apply1DLineBlurWithSampler(
+			SampleFn&& sampleFn,
+			const uint8_t* activeMask,
 			int originX, int originY, int roiW, int roiH,
 			float lenSamples, float ax, float ay,
 			std::vector<float>& dst)
 		{
 			const size_t n = static_cast<size_t>(roiW) * static_cast<size_t>(roiH);
 			dst.resize(n);
-			const int halfTaps = std::max(1, static_cast<int>(std::ceil(0.5f * lenSamples)));
+			const int halfTaps = (std::max)(1, static_cast<int>(std::ceil(0.5f * lenSamples)));
 			const int numTaps = 2 * halfTaps + 1;
 			const float step = lenSamples / static_cast<float>(numTaps - 1);
 			const float invTaps = 1.0f / static_cast<float>(numTaps);
@@ -86,14 +89,20 @@ namespace FastObjects
 				const float py = static_cast<float>(originY + y);
 				for (int x = 0; x < roiW; ++x)
 				{
+					const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(roiW) + static_cast<size_t>(x);
+					if (activeMask != nullptr && activeMask[idx] == 0u)
+					{
+						dst[idx] = 0.0f;
+						continue;
+					}
 					const float px = static_cast<float>(originX + x);
 					float sum = 0.0f;
 					for (int t = -halfTaps; t <= halfTaps; ++t)
 					{
 						const float s = static_cast<float>(t) * step;
-						sum += SampleBilinearClamp(fullPlane, fullW, fullH, px + s * ax, py + s * ay);
+						sum += sampleFn(px + s * ax, py + s * ay);
 					}
-					dst[static_cast<size_t>(y) * static_cast<size_t>(roiW) + static_cast<size_t>(x)] = sum * invTaps;
+					dst[idx] = sum * invTaps;
 				}
 			}
 		}
@@ -340,8 +349,50 @@ namespace FastObjects
 		}
 		out.usedBackgroundSub = useBgSub;
 
-		// Extract ROI template patch A and binary support mask strictly over M_t (no exterior collar).
-		// Spec B.5: subtract camera-warped background STRICTLY outside M_t (never inside the opaque ball).
+		// Translucent motion-blurred streaks (streakLenPx > 2 * radiusPx) expose the ball for shutter fraction
+		// alpha = min(1, 2*radiusPx / max(streakLenPx, 2*radiusPx)) and transmit (1 - alpha) of background clutter.
+		// Opaque balls (streakLenPx <= 2 * radiusPx) have alpha == 1 (bgTrans == 0). Exterior !onMask pixels are
+		// skipped by DownsampleMasked2x / EvalMaskedZncc and perform zero homography or sampling work.
+		const float diamPx = 2.0f * in.radiusPx;
+		const bool translucentBgSub = useBgSub && (in.streakLenPx > diamPx);
+		const float shutterAlpha = translucentBgSub
+			? (std::min)(1.0f, diamPx / (std::max)(in.streakLenPx, diamPx))
+			: 1.0f;
+		const float bgTrans = 1.0f - shutterAlpha;
+
+		auto sampleCleanA = [&](float fx, float fy) -> float
+		{
+			float val = SampleBilinearClamp(planeA, in.width, in.height, fx, fy);
+			if (translucentBgSub)
+			{
+				const double sxA = (static_cast<double>(fx) + 0.5) * static_cast<double>(scale);
+				const double syA = (static_cast<double>(fy) + 0.5) * static_cast<double>(scale);
+				double wx = 0.0, wy = 0.0;
+				CameraModel::Apply(in.camAToB, sxA - picCx, syA - picCy, &wx, &wy);
+				const float bx = static_cast<float>((wx + picCx) * static_cast<double>(invScale) - 0.5);
+				const float by = static_cast<float>((wy + picCy) * static_cast<double>(invScale) - 0.5);
+				val -= bgTrans * SampleBilinearClamp(planeB, in.width, in.height, bx, by);
+			}
+			return val;
+		};
+
+		auto sampleCleanB = [&](float fx, float fy) -> float
+		{
+			float val = SampleBilinearClamp(planeB, in.width, in.height, fx, fy);
+			if (translucentBgSub)
+			{
+				const double sxB = (static_cast<double>(fx) + 0.5) * static_cast<double>(scale);
+				const double syB = (static_cast<double>(fy) + 0.5) * static_cast<double>(scale);
+				double wxA = 0.0, wyA = 0.0;
+				CameraModel::Apply(invCam, sxB - picCx, syB - picCy, &wxA, &wyA);
+				const float axRef = static_cast<float>((wxA + picCx) * static_cast<double>(invScale) - 0.5);
+				const float ayRef = static_cast<float>((wyA + picCy) * static_cast<double>(invScale) - 0.5);
+				val -= bgTrans * SampleBilinearClamp(planeA, in.width, in.height, axRef, ayRef);
+			}
+			return val;
+		};
+
+		// Extract ROI template patch A and binary support mask strictly over M_t (zero dead work on !onMask pixels).
 		ws.patchA.resize(static_cast<size_t>(wA) * static_cast<size_t>(hA));
 		ws.maskA.assign(static_cast<size_t>(wA) * static_cast<size_t>(hA), 0);
 		int maskCount = 0;
@@ -356,22 +407,16 @@ namespace FastObjects
 				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(wA) + static_cast<size_t>(x);
 
 				const bool onMask = MaskContainsPoint(box, in.maskBits, in.hasMaskBits, sx, sy);
-				float valA = SampleBilinearClamp(planeA, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
 				if (onMask)
 				{
 					ws.maskA[idx] = 1;
 					++maskCount;
+					ws.patchA[idx] = sampleCleanA(static_cast<float>(px), static_cast<float>(py));
 				}
-				else if (useBgSub)
+				else
 				{
-					// Subtract camera-warped background strictly outside M_t.
-					double wx = 0.0, wy = 0.0;
-					CameraModel::Apply(in.camAToB, static_cast<double>(sx) - picCx, static_cast<double>(sy) - picCy, &wx, &wy);
-					const float bx = static_cast<float>((wx + picCx) * invScale - 0.5);
-					const float by = static_cast<float>((wy + picCy) * invScale - 0.5);
-					valA -= SampleBilinearClamp(planeB, in.width, in.height, bx, by);
+					ws.patchA[idx] = 0.0f;
 				}
-				ws.patchA[idx] = valA;
 			}
 		}
 
@@ -381,7 +426,7 @@ namespace FastObjects
 			return;
 		}
 
-		// Extract target ROI patch B (unmodified I_B so opaque ball pixels inside M_t match I_A cleanly).
+		// Extract target ROI patch B (unmodified I_B for opaque balls; shutter-alpha background-subtracted for translucent streaks).
 		ws.patchB.resize(static_cast<size_t>(wB) * static_cast<size_t>(hB));
 		for (int y = 0; y < hB; ++y)
 		{
@@ -390,7 +435,7 @@ namespace FastObjects
 			{
 				const int px = bx0 + x;
 				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(wB) + static_cast<size_t>(x);
-				ws.patchB[idx] = SampleBilinearClamp(planeB, in.width, in.height, static_cast<float>(px), static_cast<float>(py));
+				ws.patchB[idx] = sampleCleanB(static_cast<float>(px), static_cast<float>(py));
 			}
 		}
 
@@ -406,12 +451,12 @@ namespace FastObjects
 			const float uy = (axisNorm > 1e-6f) ? (in.blurAxisY / axisNorm) : std::sin(in.streakAngleRad);
 			if (deltaBlurSamples > 0.0f)
 			{
-				Apply1DLineBlurFromPlane(planeA, in.width, in.height, ax0, ay0, wA, hA, deltaBlurSamples, ux, uy, ws.patchABlurred);
+				Apply1DLineBlurWithSampler(sampleCleanA, ws.maskA.data(), ax0, ay0, wA, hA, deltaBlurSamples, ux, uy, ws.patchABlurred);
 				fullA = ws.patchABlurred.data();
 			}
 			else
 			{
-				Apply1DLineBlurFromPlane(planeB, in.width, in.height, bx0, by0, wB, hB, -deltaBlurSamples, ux, uy, ws.patchBBlurred);
+				Apply1DLineBlurWithSampler(sampleCleanB, nullptr, bx0, by0, wB, hB, -deltaBlurSamples, ux, uy, ws.patchBBlurred);
 				fullB = ws.patchBBlurred.data();
 			}
 			out.usedDifferentialBlur = true;

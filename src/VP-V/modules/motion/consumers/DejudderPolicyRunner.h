@@ -36,9 +36,10 @@ namespace VpMotion
 	// DejudderPolicy::CanEngageOrAcquiring(reason, pulldownAcquiring)), with or without optical flow and in games low latency. Released
 	// when the policy settles off, on smooth motion (reason SmoothMotion is not engaged) and in competitive low latency (lowLatency with no
 	// queue ahead: motion-free). The decision's synthesisOnly flag is deliberately not read. The Original pathway is the caller's gate.
-	inline bool MotionCutVetoWanted(const VectorDemand::Decision& d, bool policyEngaged, bool lowLatency, int queueAheadCapacity)
+	inline bool MotionCutVetoWanted(const VectorDemand::Decision& d, bool policyEngaged, bool lowLatency, int queueAheadCapacity,
+		VpSkeleton::Admission::LatencyMode mode = VpSkeleton::Admission::LatencyMode::Standard)
 	{
-		if (lowLatency && queueAheadCapacity <= 0)
+		if (mode == VpSkeleton::Admission::LatencyMode::Competitive || (lowLatency && queueAheadCapacity <= 0))
 			return false;
 		return d.producer || d.estimate || policyEngaged;
 	}

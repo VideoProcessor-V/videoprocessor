@@ -1944,6 +1944,72 @@ void CutTracker::Reset()
 {
     count_ = 0;
     hasPending_ = false;
+    preFadeAnchor_ = Entry();
+    hasPreFadeAnchor_ = false;
+    inFadeOrBlack_ = false;
+    fadeBoundariesCompleted_ = 0;
+}
+
+bool CutTracker::IsBlankOrFlat(const Entry& e)
+{
+    return e.flat || e.blank.blank || e.blank.black || e.blank.flat;
+}
+
+bool CutTracker::IsCollapsingFadeStep(const Entry& prev, const Entry& cur)
+{
+    if (IsBlankOrFlat(prev) || IsBlankOrFlat(cur))
+        return false;
+    const uint32_t spreadPrev = prev.rec.p99 > prev.rec.p01 ? prev.rec.p99 - prev.rec.p01 : 0u;
+    const uint32_t spreadCur = cur.rec.p99 > cur.rec.p01 ? cur.rec.p99 - cur.rec.p01 : 0u;
+    if (!(spreadCur < spreadPrev))
+        return false;
+    if (cur.scored && cur.score.S >= kSameStructure && cur.score.A < 1.0 - double(kFadeScaleEps))
+        return true;
+    return ClassifyEvents(prev.rec, cur.rec, false, false).fade;
+}
+
+bool CutTracker::IsExpandingFadeStep(const Entry& cur, const Entry& next)
+{
+    if (IsBlankOrFlat(cur) || IsBlankOrFlat(next))
+        return false;
+    const uint32_t spreadCur = cur.rec.p99 > cur.rec.p01 ? cur.rec.p99 - cur.rec.p01 : 0u;
+    const uint32_t spreadNext = next.rec.p99 > next.rec.p01 ? next.rec.p99 - next.rec.p01 : 0u;
+    if (!(spreadNext > spreadCur))
+        return false;
+    if (next.scored && next.score.S >= kSameStructure && next.score.A > 1.0 + double(kFadeScaleEps))
+        return true;
+    if (cur.grid.valid && next.grid.valid)
+    {
+        const double s = StructureCorrelation(cur.grid, next.grid);
+        if (s >= kSameStructure)
+        {
+            double curA[kGridH][kGridW], nextA[kGridH][kGridW];
+            double vx = 0.0, vy = 0.0;
+            AlignGridGuarded(cur.grid.g, next.grid.g, kShiftRadius, curA, nextA, &vx, &vy);
+            GridFadeFit fit = FitGridFadeAligned(curA, nextA, vx, vy);
+            if (!fit.valid && (vx != 0.0 || vy != 0.0))
+                fit = FitGridFadeAligned(cur.grid.g, next.grid.g, 0.0, 0.0);
+            if (fit.valid && fit.dir > 0 && fit.gain > 1.0 + double(kFadeScaleEps))
+                return true;
+        }
+    }
+    return ClassifyEvents(cur.rec, next.rec, false, false).fade;
+}
+
+bool CutTracker::DiffersFromAnchor(const Entry& anchor, const Entry& cur)
+{
+    const double hd = double(HistDistance(anchor.rec, cur.rec)) / 65535.0;
+    if (!anchor.grid.valid || !cur.grid.valid)
+        return hd > kCutPossibleHistFrac;
+    const double s = StructureCorrelation(anchor.grid, cur.grid);
+    if (s >= kSameStructure)
+        return false;
+    double lFwd = 0.0, gFwd = 1.0;
+    double lRev = 0.0, gRev = 1.0;
+    LocalResidual(anchor.grid, cur.grid, &lFwd, &gFwd);
+    LocalResidual(cur.grid, anchor.grid, &lRev, &gRev);
+    const double h = HistHalfL1(anchor.grid, cur.grid);
+    return (std::max)(lFwd, lRev) >= kLowTierL || h > kCutPossibleHistFrac || hd > kCutPossibleHistFrac;
 }
 
 CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
@@ -1951,9 +2017,9 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
     Entry next;
     next.seq = seq;
     GridOf(rec, &next.grid);
+    next.rec = rec;
+    next.blank = BlankOf(rec);
     next.fallbackRec = rec.gridFound == 0;
-    if (next.fallbackRec)
-        next.rec = rec;
     next.F = next.grid.valid ? Flatness(next.grid) : 1.0;
     next.flat = next.grid.valid && next.F < kFlatF;
     CutVerdict out;
@@ -1963,10 +2029,14 @@ CutVerdict CutTracker::Push(uint64_t seq, const SourceStats::Record& rec)
             ScoreAgainst(pending_, &next);
         out = Judge(&pending_, contiguous ? &next : nullptr);
         out.confirmed = true;
-        pending_.verdict.confirmed = true;
+        pending_.verdict = out;
         Commit(pending_);
-        if (!contiguous)
+        if (!contiguous) {
             count_ = 0;
+            preFadeAnchor_ = Entry();
+            hasPreFadeAnchor_ = false;
+            inFadeOrBlack_ = false;
+        }
     }
     next.partStart = count_ == 0;
     pending_ = next;
@@ -2008,10 +2078,65 @@ void CutTracker::ScoreAgainst(const Entry& prev, Entry* cur) const
 
 void CutTracker::Commit(const Entry& e)
 {
+    const Entry* const prev = Back(1);
     head_ = (head_ + 1) % kHistory;
     history_[(head_ + kHistory - 1) % kHistory] = e;
     if (count_ < kHistory)
         ++count_;
+
+    if (e.verdict.fadeBoundaryCompleted) {
+        ++fadeBoundariesCompleted_;
+        inFadeOrBlack_ = false;
+        preFadeAnchor_ = e;
+        hasPreFadeAnchor_ = true;
+        return;
+    }
+    if (e.verdict.cut) {
+        inFadeOrBlack_ = false;
+        if (!IsBlankOrFlat(e)) {
+            preFadeAnchor_ = e;
+            hasPreFadeAnchor_ = true;
+        } else {
+            preFadeAnchor_ = Entry();
+            hasPreFadeAnchor_ = false;
+        }
+        return;
+    }
+    if (e.verdict.flash)
+        return;
+
+    if (IsBlankOrFlat(e)) {
+        if (hasPreFadeAnchor_)
+            inFadeOrBlack_ = true;
+        return;
+    }
+
+    if (prev != nullptr && IsCollapsingFadeStep(*prev, e)) {
+        if (!hasPreFadeAnchor_ && !IsBlankOrFlat(*prev)) {
+            preFadeAnchor_ = *prev;
+            hasPreFadeAnchor_ = true;
+        }
+        if (hasPreFadeAnchor_)
+            inFadeOrBlack_ = true;
+        return;
+    }
+
+    if (inFadeOrBlack_) {
+        if (hasPreFadeAnchor_ && !DiffersFromAnchor(preFadeAnchor_, e) &&
+            prev != nullptr && !IsBlankOrFlat(*prev) && !IsExpandingFadeStep(*prev, e)) {
+            inFadeOrBlack_ = false;
+            const uint32_t anchorSpread = preFadeAnchor_.rec.p99 > preFadeAnchor_.rec.p01
+                ? preFadeAnchor_.rec.p99 - preFadeAnchor_.rec.p01
+                : 0u;
+            const uint32_t curSpread = e.rec.p99 > e.rec.p01 ? e.rec.p99 - e.rec.p01 : 0u;
+            if (curSpread >= anchorSpread)
+                preFadeAnchor_ = e;
+        }
+        return;
+    }
+
+    preFadeAnchor_ = e;
+    hasPreFadeAnchor_ = true;
 }
 
 bool CutTracker::Lit(const Entry& j, const Entry* before)
@@ -2038,6 +2163,13 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
             v.flash = e.flash;
             v.candidate = e.cutPossible;
             v.strength = e.cut ? 1.0f : 0.0f;
+            if (!v.cut && !v.flash && ahead != nullptr && ahead->fallbackRec &&
+                hasPreFadeAnchor_ && inFadeOrBlack_ && !IsBlankOrFlat(*k) && !IsBlankOrFlat(*ahead) &&
+                !IsCollapsingFadeStep(*prev, *k) && !IsExpandingFadeStep(*k, *ahead) &&
+                HistDistance(k->rec, ahead->rec) < uint32_t(kCutPossibleHistFrac * 65535.0) &&
+                DiffersFromAnchor(preFadeAnchor_, *k)) {
+                v.fadeBoundaryCompleted = true;
+            }
         }
         v.confirmed = true;
         k->verdict = v;
@@ -2075,9 +2207,70 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
         spike = true;
     const bool hard = k->score.H > kHardH && k->score.G >= kHardG;
     v.strength = L >= kSpikeL ? float(L / (bar + 1e-9) < 1.0 ? L / (bar + 1e-9) : 1.0) : 0.0f;
+    const auto evalFadeBoundaryCompleted = [&]() -> bool {
+        if (v.cut || v.flash || ahead == nullptr || !ahead->grid.valid)
+            return false;
+        if (!hasPreFadeAnchor_ || !inFadeOrBlack_)
+            return false;
+        if (IsBlankOrFlat(*k) || IsBlankOrFlat(*ahead))
+            return false;
+        if (IsCollapsingFadeStep(*prev, *k) || IsExpandingFadeStep(*k, *ahead))
+            return false;
+        const double aheadStruct = aheadScored ? aheadScore.S : StructureCorrelation(k->grid, ahead->grid);
+        if (aheadStruct < kSameStructure)
+            return false;
+        return DiffersFromAnchor(preFadeAnchor_, *k);
+    };
     if (!(spike || hard)) {
+        v.fadeBoundaryCompleted = evalFadeBoundaryCompleted();
         k->verdict = v;
         return v;
+    }
+    // Symmetric collapse of a verified monotone darkening fade-out into flat dark/black:
+    // Back(2) -> prev (or Back(3) -> Back(2) when prev already dipped below kFlatF on the penultimate dim tail step
+    // while still carrying > kBlackSpreadP4 above black) is a 576-cell darkening affine fade with collapse gain
+    // <= 1 / (1 + 1/kFadeMaxDiv) (0.80), and prev -> k darkens monotonically into flat dark (< kFadeMaxBlack)
+    // within kFadeMaxStepCodes.
+    if (k->flat) {
+        const uint32_t spreadPrevP4 = prev->rec.p99 > prev->rec.p01 ? prev->rec.p99 - prev->rec.p01 : 0u;
+        if (!prev->flat || spreadPrevP4 > kBlackSpreadP4) {
+            double prevMean = 0.0, kMean = 0.0;
+            for (int y = 0; y < kGridH; ++y)
+                for (int x = 0; x < kGridW; ++x) {
+                    prevMean += prev->grid.g[y][x];
+                    kMean += k->grid.g[y][x];
+                }
+            prevMean /= double(kGridH * kGridW);
+            kMean /= double(kGridH * kGridW);
+            if (kMean < double(kFadeMaxBlack) && kMean < prevMean && (prevMean - kMean) < double(kFadeMaxStepCodes)) {
+                int brightened = 0;
+                for (int y = kLocalRadius; y < kGridH - kLocalRadius; ++y)
+                    for (int x = kLocalRadius; x < kGridW - kLocalRadius; ++x)
+                        if (k->grid.g[y][x] - prev->grid.g[y][x] > kFadeCellStepEps)
+                            ++brightened;
+                if (brightened == 0) {
+                    auto HasPrecedingCollapseFit = [&](const Entry* refE, const Entry* curE) -> bool {
+                        if (refE == nullptr || curE == nullptr || !refE->grid.valid || !curE->grid.valid || refE->flat)
+                            return false;
+                        if (curE->scored && curE->score.G == 0.0)
+                            return false;
+                        double refA[kGridH][kGridW], curA[kGridH][kGridW];
+                        double vx = 0.0, vy = 0.0;
+                        AlignGridGuarded(refE->grid.g, curE->grid.g, kShiftRadius, refA, curA, &vx, &vy);
+                        GridFadeFit fit = FitGridFadeAligned(refA, curA, vx, vy);
+                        if (!fit.valid && (vx != 0.0 || vy != 0.0))
+                            fit = FitGridFadeAligned(refE->grid.g, curE->grid.g, 0.0, 0.0);
+                        return fit.valid && fit.dir < 0 &&
+                            fit.gain <= 1.0 / (1.0 + 1.0 / double(kFadeMaxDiv));
+                    };
+                    if (HasPrecedingCollapseFit(Back(2), prev) ||
+                        (prev->flat && HasPrecedingCollapseFit(Back(3), Back(2)))) {
+                        k->verdict = v;
+                        return v;
+                    }
+                }
+            }
+        }
     }
     // Emergence of a genuine brightening fade-in from flat dark/black: prev is flat dark (< kFadeMaxBlack),
     // prev -> k brightens monotonically within a single-frame fade step (< kFadeMaxStepCodes) with zero interior
@@ -2139,6 +2332,8 @@ CutVerdict CutTracker::Judge(Entry* k, const Entry* ahead) const
     }
     if (v.cut)
         v.strength = 1.0f;
+    else
+        v.fadeBoundaryCompleted = evalFadeBoundaryCompleted();
     k->verdict = v;
     return v;
 }

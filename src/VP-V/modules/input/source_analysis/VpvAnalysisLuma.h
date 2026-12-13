@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -176,12 +177,54 @@ struct VpvAnalysisFrameInput : public AnalysisFrameInput
 	bool vpLimitedDomain = false;
 	// M4-03: user source_range override ("full" / "limited") propagated to NativeRgb analysis sampling.
 	AnalysisLumaRange sourceRangeOverride = AnalysisLumaRange::Unknown;
+	// Non-DV resolved source sample range override (VP-V source_range / fileNominalRange / capture payload;
+	// UNKNOWN preserves NativeContract encoding defaults and keeps Original pathway unchanged).
+	VideoFrameSampleRange sourceSampleRangeOverride = VideoFrameSampleRange::UNKNOWN;
 
 	VpvAnalysisFrameInput() = default;
 	VpvAnalysisFrameInput(const AnalysisFrameInput& base)
 		: AnalysisFrameInput(base)
 	{}
 };
+
+// Pure non-DV source sample range resolver shared by VpvHostAccess::ImplState::PrepareFrameAnalysis and unit tests.
+// `queuedNominalRange` / `drawNominalRange` use FileFrameTiming::kNominalRange* (0 = Unknown, 1 = Full, 2 = Limited).
+inline VideoFrameSampleRange VpvResolveNonDvSampleRangeOverride(
+	bool isOriginalPathway,
+	const std::string& sourceRangeSetting,
+	uint8_t queuedNominalRange,
+	uint8_t drawNominalRange,
+	bool hasRawExt,
+	bool rawDvTunnel,
+	bool rawFullRange,
+	bool convertedPixelsEmpty,
+	VideoFrameSampleRange convertedContractRange)
+{
+	if (isOriginalPathway)
+		return VideoFrameSampleRange::UNKNOWN;
+	if (sourceRangeSetting == "full")
+		return VideoFrameSampleRange::FULL;
+	if (sourceRangeSetting == "limited")
+		return VideoFrameSampleRange::LIMITED;
+	const uint8_t nominal = (queuedNominalRange != 0u) ? queuedNominalRange : drawNominalRange;
+	if (nominal == 1u)
+		return VideoFrameSampleRange::FULL;
+	if (nominal == 2u)
+		return VideoFrameSampleRange::LIMITED;
+	if (hasRawExt)
+	{
+		if (!rawDvTunnel)
+			return rawFullRange ? VideoFrameSampleRange::FULL : VideoFrameSampleRange::LIMITED;
+		return VideoFrameSampleRange::UNKNOWN;
+	}
+	if (convertedPixelsEmpty &&
+		(convertedContractRange == VideoFrameSampleRange::FULL ||
+		convertedContractRange == VideoFrameSampleRange::LIMITED))
+	{
+		return convertedContractRange;
+	}
+	return VideoFrameSampleRange::UNKNOWN;
+}
 
 struct VpvPreparedAnalysisFrame
 {

@@ -96,6 +96,7 @@ namespace Vpv
 		struct FitSwitches
 		{
 			bool waterExclude = false, dynTexture = false, staticCamera = false;
+			bool waterExcludeExplicit = false, dynTextureExplicit = false;
 			bool Any() const { return waterExclude || dynTexture || staticCamera; }
 			bool operator==(const FitSwitches& o) const
 			{
@@ -137,6 +138,19 @@ namespace Vpv
 			bool AheadFit() const { return ModelWanted() && aheadFit; }
 			// The fitter refinements apply only with the model.
 			FitSwitches Fit() const { return ModelWanted() ? fit : FitSwitches(); }
+			// Profile-defaulted fit switches when camera_model is active: enables waterExclude and dynTexture by default
+			// when profileDefaultsOn is true unless explicitly overridden in [vpv.camera].
+			FitSwitches ActiveProfileFit(bool profileDefaultsOn = true) const
+			{
+				if (!ModelWanted())
+					return FitSwitches();
+				FitSwitches out = fit;
+				if (!out.waterExcludeExplicit)
+					out.waterExclude = profileDefaultsOn;
+				if (!out.dynTextureExplicit)
+					out.dynTexture = profileDefaultsOn;
+				return out;
+			}
 			// The same settings with every key forced off when the Original pathway is on (problems are dropped: nothing is shown).
 			CameraSettings Effective() const
 			{
@@ -221,7 +235,13 @@ namespace Vpv
 						s.overlay = value == "labels" ? OverlayMode::Labels : value == "residual" ? OverlayMode::Residual :
 							value == "vectors" ? OverlayMode::Vectors : OverlayMode::Off;
 					else if (bool* slot = Detail::BoolSlot(s, key))
+					{
 						*slot = value == "on";
+						if (key == "camera_fit_water_exclude")
+							s.fit.waterExcludeExplicit = true;
+						else if (key == "camera_fit_dyn_texture")
+							s.fit.dynTextureExplicit = true;
+					}
 					break;
 				}
 			}

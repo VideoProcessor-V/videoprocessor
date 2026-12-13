@@ -171,8 +171,9 @@ namespace TdV2
 	}
 
 	// `halfResLowBandSplit` (SC-05, HalfResLowBandSplitActive): L and D3 from the half-res twin above, M = G(kSigmaFine) - L.
+	// When `hBandTopSigma > 0` (< kSigmaFine), H = G(hBandTopSigma) - G(kSigmaFine) while G_top = I - G(hBandTopSigma) is omitted.
 	ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns = nullptr,
-	                                            bool halfResLowBandSplit = false);
+	                                            bool halfResLowBandSplit = false, double hBandTopSigma = 0.0);
 
 	struct CellMotionField
 	{

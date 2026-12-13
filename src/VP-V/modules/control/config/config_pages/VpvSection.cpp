@@ -1400,6 +1400,8 @@ namespace Vpv
 					return QStringLiteral("Default off. Matched-focus bokeh tailoring tolerance on |focus_ref - focus_cur| in [0, 1] focus space (off | 0.125 | 0.25 | 0.375): vetoes high-band import on rack-focus mismatch while allowing clean L-band stabilization on matched out-of-focus depth (Stage A4-1).\n\n");
 				if (k == "td_region_deband")
 					return QStringLiteral("Default off. Direct L-band region-aware temporal debanding on flat/shallow-gradient regions bounded by the quantization step, publishing coordination guidance to td.maps for downstream debanders (Stage A4-1).\n\n");
+				if (k == "td_h_band_top_sigma")
+					return QStringLiteral("Default 0.0 (disabled / full Nyquist, zero extra GPU work). Upper Gaussian cutoff sigma (< 1.0 px) for Temporal detail's high-frequency H band: splits H orthogonally into H_td = G(sigma) - G(1.0) (repaired by Temporal detail) and G_top = I - G(sigma) (fine top-octave film grain omitted from temporal accumulation and preserved 100% untouched).\n\n");
 				if (k == "latency_mode")
 					return QStringLiteral("Default Standard. Standard holds the constant cinema delay budget so AVR lip-sync stays fixed. AVR-safe caps the delay budget for AVRs with a shorter audio-delay limit. Games switches to a fixed 1-frame low-latency queue with backward-only processing and skips future look-ahead. Competitive drops to a 0-frame queue with motion estimation and temporal look-ahead turned off for the lowest possible input lag. Original pathway forces Standard.\n\n");
 				if (k == "td_games_mode")
@@ -6394,6 +6396,7 @@ bool IsVpvOnlyKey(const QString& key)
         "td_chroma_weights",
         "td_edge_upsample",
         "td_games_mode",
+        "td_h_band_top_sigma",
         "td_hard_fb_gate",
         "td_limit_kappa",
         "td_lookahead_frames",
@@ -6625,6 +6628,7 @@ bool VpvRenderingDefault(const QString& key, QString& out)
     if (key == QStringLiteral("td_region_tailoring")) { out = QStringLiteral("off"); return true; }      // Stage A4-1
     if (key == QStringLiteral("td_bokeh_match_delta")) { out = QStringLiteral("off"); return true; }     // Stage A4-1
     if (key == QStringLiteral("td_region_deband")) { out = QStringLiteral("off"); return true; }         // Stage A4-1
+    if (key == QStringLiteral("td_h_band_top_sigma")) { out = QStringLiteral("0.0"); return true; }      // H-band top grain-omission cutoff
         // The renderer's own defaults (LibplaceboVideoRenderer.cpp's
         // settings, AdaptiveDownscale.h), so an unset choice says what
         // it really is (audit 2026-10-14c: these all showed "Auto").

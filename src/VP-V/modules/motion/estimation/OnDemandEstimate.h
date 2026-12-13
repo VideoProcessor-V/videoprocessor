@@ -14,6 +14,7 @@
 // C++14 (VideoProcessor-Lib and the Test project compile at C++14).
 #pragma once
 
+#include <VP-V/core/AdmissionTable.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/core/SchedulerContract.h>
 #include <VP-V/modules/motion/estimation/VectorDemand.h>
@@ -300,8 +301,11 @@ namespace VpMotion
 		{
 			return s == Setting::On ? "on" : s == Setting::Off ? "off" : "auto";
 		}
-		inline bool Wanted(Setting s, bool lowLatency, int queueAheadCapacity)
+		inline bool Wanted(Setting s, bool lowLatency, int queueAheadCapacity,
+			VpSkeleton::Admission::LatencyMode mode = VpSkeleton::Admission::LatencyMode::Standard)
 		{
+			if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+				return false;
 			if (s != Setting::On)
 				return false;   // auto = off until the owner decides (see above); off = never
 			return !lowLatency || queueAheadCapacity >= 1;   // competitive (no queue ahead) stays motion-free

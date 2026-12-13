@@ -21,6 +21,7 @@ cbuffer RefineCB : register(b0)
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
 	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
 	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
+	uint gWriteIndirect, gPad0, gPad1, gPad2;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -340,6 +341,10 @@ void CSThr(uint gi : SV_GroupIndex)
 	{
 		uState[S_FLAGS] = uint2(1, 0);
 		uState[S_STOP] = uint2(1, 0);
+		if (gWriteIndirect != 0u)
+		{
+			[unroll] for (uint q = 0u; q < 6u; ++q) uBin[q] = 0u;
+		}
 		return;
 	}
 	int thr = 4095;
@@ -682,21 +687,41 @@ void CSMedian(uint gi : SV_GroupIndex)
 		}
 		GroupMemoryBarrierWithGroupSync();
 	}
-	if (gi != 0 || !live) return;
+	if (gi != 0) return;
+	if (!live)
+	{
+		if (gWriteIndirect != 0u && (gOnlyIfFilt == 0u || uState[S_FILT].x != 0u))
+		{
+			[unroll] for (uint q0 = 0u; q0 < 6u; ++q0) uBin[q0] = 0u;
+		}
+		return;
+	}
 	if (!enough || gsMedSel[6] != 6u)
 	{
 		uState[S_FLAGS] = uint2(uState[S_FLAGS].x, 1);
 		uState[S_STOP] = uint2(1, uState[S_STOP].y);
+		if (gWriteIndirect != 0u)
+		{
+			[unroll] for (uint q1 = 0u; q1 < 6u; ++q1) uBin[q1] = 0u;
+		}
 		return;
 	}
 	double med = asdouble(gsMedSel[1], gsMedSel[0]);
 	PutD(S_SIGMA, SigmaFromMad((uState[S_FILT].x != 0u) ? gMinScaleFilt : gMinScale, med));
 	uState[S_OKCOUNT] = uint2(count, 0);
-	if (uState[S_STOP].y != 0) uState[S_STOP] = uint2(1, 1);
+	if (uState[S_STOP].y != 0)
+	{
+		uState[S_STOP] = uint2(1, 1);
+		if (gWriteIndirect != 0u)
+		{
+			[unroll] for (uint q2 = 0u; q2 < 6u; ++q2) uBin[q2] = 0u;
+		}
+	}
 }
 
 // 7b. Physics-derived noise-activation gate (R3-GRAIN): engage 3x3 binomial pre-filter ONLY when
 // 2D halved-gradient noise RMS (robustSigma / sqrt(2)) > minGradientCodes / 2, i.e. robustSigma > (0.5 * sqrt(2)) * minGradientCodes.
+// When S_FILT stays 0, indirectFilt remains (0, 0, 0) so every filtered pass skips threadgroup launch via DispatchIndirect.
 [numthreads(1, 1, 1)]
 void CSGate()
 {
@@ -711,6 +736,16 @@ void CSGate()
 		uState[S_STRAT] = uint2(0u, 0u);
 		uState[S_STRAT2] = uint2(0u, 0u);
 		PutD(S_SIGMA, gMinScaleFilt);
+		if (gWriteIndirect != 0u)
+		{
+			uBin[0]  = (gW + 15u) / 16u; uBin[1]  = (gH + 15u) / 16u; uBin[2]  = 1u;
+			uBin[3]  = 64u;              uBin[4]  = 1u;               uBin[5]  = 1u;
+			uBin[6]  = (gW + 63u) / 64u; uBin[7]  = (gH + 63u) / 64u; uBin[8]  = 1u;
+			uBin[9]  = 1u;               uBin[10] = 1u;               uBin[11] = 1u;
+			uBin[12] = gNCells;          uBin[13] = 1u;               uBin[14] = 1u;
+			uBin[15] = gH;               uBin[16] = 1u;               uBin[17] = 1u;
+			uBin[18] = (gTarget + 63u) / 64u; uBin[19] = 1u;          uBin[20] = 1u;
+		}
 	}
 }
 
@@ -866,7 +901,15 @@ void CSSolve(uint gi : SV_GroupIndex)
 		for (uint g = 0; g < gNumGroups; ++g) s += LD(uPart[g * 32 + gi]);
 	gsSum[gi] = s;
 	GroupMemoryBarrierWithGroupSync();
-	if (gi != 0 || !live) return;
+	if (gi != 0) return;
+	if (!live)
+	{
+		if (gWriteIndirect != 0u)
+		{
+			[unroll] for (uint q0 = 0u; q0 < 6u; ++q0) uBin[q0] = 0u;
+		}
+		return;
+	}
 	uint n = gNPar;
 	double H[36], gv[6], d[6];
 	[unroll] for (uint z = 0; z < 36; ++z) H[z] = 0.0L;
@@ -941,6 +984,10 @@ void CSSolve(uint gi : SV_GroupIndex)
 	{
 		uState[S_FLAGS] = uint2(uState[S_FLAGS].x, 1);
 		uState[S_STOP] = uint2(1, uState[S_STOP].y);
+		if (gWriteIndirect != 0u)
+		{
+			[unroll] for (uint q1 = 0u; q1 < 6u; ++q1) uBin[q1] = 0u;
+		}
 		return;
 	}
 	double step = CornerStep(next, p);
@@ -1074,6 +1121,7 @@ cbuffer RefineCB : register(b0)
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
 	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
 	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
+	uint gWriteIndirect, gPad0, gPad1, gPad2;
 };
 
 Buffer<uint> tBin : register(t5);

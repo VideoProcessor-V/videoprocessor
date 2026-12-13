@@ -402,9 +402,24 @@ namespace CameraLink
 		{
 			const auto start = std::chrono::steady_clock::now();
 			const auto budget = std::chrono::duration<double>(budgetSeconds);
-			while (!collected && (blocking || std::chrono::steady_clock::now() - start < budget))
+			const auto maxPollSleep = std::chrono::microseconds(200);
+			while (!collected)
 			{
-				std::this_thread::yield();
+				if (!blocking)
+				{
+					const auto elapsed = std::chrono::steady_clock::now() - start;
+					if (elapsed >= budget)
+						break;
+					const auto rem = std::chrono::duration_cast<std::chrono::microseconds>(budget - elapsed);
+					if (rem.count() > 0)
+						std::this_thread::sleep_for((std::min)(maxPollSleep, rem));
+					else
+						std::this_thread::yield();
+				}
+				else
+				{
+					std::this_thread::sleep_for(maxPollSleep);
+				}
 				collected = poll();
 			}
 		}

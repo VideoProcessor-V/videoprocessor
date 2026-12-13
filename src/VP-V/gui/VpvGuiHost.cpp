@@ -653,6 +653,8 @@ struct VpvGuiHost::Detail
 					"vpv.cfg: SyncQueueDelayBudget rejected corrupt sidecar '%s'; falling back to Original pathway",
 					effectivePath.c_str());
 				Vpv::RunningPathway::Store(true);
+				if (renderer)
+					VpvCalls::SyncRunningPathway(renderer, true);
 				state.dvTunnelOriginalPathway.store(true, std::memory_order_release);
 				if (state.lastSyncedQueueDelayRenderer != renderer ||
 					state.lastSyncedQueueDelayBudgetMs != 0)

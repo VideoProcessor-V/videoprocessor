@@ -267,6 +267,7 @@ namespace TdV2
 		bool TryBindCachedMainOutput(uint64_t seq, pl_frame& ioFrame) const;
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
+		TdTier EffectiveTier() const noexcept { return effectiveTier_; }
 		bool PicturePassConnected() const { return picturePassConnected_; }
 		bool HoldsGpuResources() const;
 		uint64_t AllocatedGpuBytes() const;
@@ -292,6 +293,7 @@ namespace TdV2
 		}
 		bool FaceDeclared() const { return faceDeclared_; }
 		unsigned long long DemandDeclarations() const { return declarations_; }
+		void SetOmitChromaArenaReserveForTest(bool omit) noexcept { omitChromaArenaForTest_ = omit; }
 
 	private:
 		struct LiveGpuRuntime;
@@ -308,9 +310,13 @@ namespace TdV2
 		void UnregisterSpareWork();
 		void ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs);
 		void RebuildStatusString();
+		uint8_t DeclaredFullTierForMode() const noexcept;
+		TdTier ResolveEffectiveOverloadTier(Vpv::Skeleton::IExternalDemand* demand, uint8_t fullTier);
 
 		std::atomic<bool> active_{ false };   // written by the render thread; WantsVectors may be read from any
 		Mode mode_ = Mode::Off;
+		TdTier effectiveTier_ = TdTier::Full;
+		double lastDeclaredSliceMs_ = 0.0;
 		bool picturePassConnected_ = true;
 		const void* declaredHost_ = nullptr;
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
@@ -357,6 +363,7 @@ namespace TdV2
 		uint64_t lastMainHistorySeq_ = 0;
 		bool hasMainHistorySeq_ = false;
 		int lastMainOutPlanes_ = 0;
+		bool omitChromaArenaForTest_ = false;
 		std::unique_ptr<LiveGpuRuntime> gpu_;
 		std::unique_ptr<LiveGpuRuntime> retiredGpu_;
 		void PublishStatus();

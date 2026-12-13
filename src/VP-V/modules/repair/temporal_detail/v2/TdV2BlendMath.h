@@ -63,6 +63,34 @@ namespace TdV2
 		return kappa;
 	}
 
+	// H-band upper Gaussian cutoff bounds derived directly from U2 VpUnit::BandFromBase::kSigmaFine (Rule 1: zero magic numbers).
+	// Continuous 1D Gaussian half-power frequency normalized to Nyquist is f_{-3dB}(sigma) = sqrt(ln 2) / (pi * sigma):
+	//   - sigma == 0.0: disabled / full Nyquist (H_td = I - G(kSigmaFine), G_top = 0).
+	//   - 0.0 < sigma < kSigmaFine (1.0 px): f_{-3dB}(sigma) > f_{-3dB}(kSigmaFine) (~= 0.2650 Nyquist), forming a strictly
+	//     positive-gain Difference-of-Gaussians passband H_td = G(sigma) - G(kSigmaFine) while G_top = I - G(sigma) passes untouched.
+	//   - sigma >= kSigmaFine is physically invalid (phase-inverted / empty passband) and rejected by schema validation.
+	constexpr double kHBandTopSigmaOff = 0.0;
+	constexpr double kHBandTopSigmaUpperExclusive = VpUnit::BandFromBase::kSigmaFine;
+
+	inline bool IsValidHBandTopSigma(double sigmaTop)
+	{
+		return std::isfinite(sigmaTop) &&
+		       sigmaTop >= kHBandTopSigmaOff &&
+		       sigmaTop < kHBandTopSigmaUpperExclusive;
+	}
+
+	inline double ClampHBandTopSigma(double sigmaTop)
+	{
+		if (!std::isfinite(sigmaTop) || sigmaTop <= kHBandTopSigmaOff)
+			return kHBandTopSigmaOff;
+		if (sigmaTop >= kHBandTopSigmaUpperExclusive)
+		{
+			// Defensive engine clamp for programmatic Config callers; ParseTdV2Settings / VpvSchemaKeys reject >= kSigmaFine.
+			return std::nextafter(kHBandTopSigmaUpperExclusive, kHBandTopSigmaOff);
+		}
+		return sigmaTop;
+	}
+
 	// Zero temporal weight ramp invariant (99 s2.1 M2, refs/111:212): weights are interpolated spatially only.
 	constexpr double kTemporalWeightRamp = 0.0;
 
@@ -76,16 +104,19 @@ namespace TdV2
 	{
 		double low = 0.0;        // ||G(2.5)||_2^2 ~= 0.0127
 		double mid = 0.0;        // ||G(1.0) - G(2.5)||_2^2 ~= 0.0485
-		double fine = 0.0;       // ||I - G(1.0)||_2^2 ~= 0.7613
+		double fine = 0.0;       // ||I - G(1.0)||_2^2 ~= 0.7613 (or ||G(sigmaTop) - G(1.0)||_2^2 when sigmaTop > 0)
 		double d3 = 0.0;         // ||G(2.5) - G(6.0)||_2^2 ~= 0.0074
-		// Exact 2D white-noise projection <H_b G, G> / Var(G) = h_b[0, 0] (partition of unity: sum == 1.0).
+		double top = 0.0;        // ||I - G(sigmaTop)||_2^2 (0.0 when sigmaTop <= 0; omitted top-octave grain residual gain)
+		// Exact 2D white-noise projection <H_b G, G> / Var(G) = h_b[0, 0] (partition of unity: low+mid+fine+top == 1.0).
 		double originLow = 0.0;  // g2(0)^2 ~= 0.0255
 		double originMid = 0.0;  // g1(0)^2 - g2(0)^2 ~= 0.1338
-		double originFine = 0.0; // 1 - g1(0)^2 ~= 0.8408
+		double originFine = 0.0; // 1 - g1(0)^2 ~= 0.8408 (or g0(0)^2 - g1(0)^2 when sigmaTop > 0)
+		double originTop = 0.0;  // 1 - g0(0)^2 (0.0 when sigmaTop <= 0)
 	};
 
-	inline BandWhiteNoiseGains ComputeBandWhiteNoiseGains()
+	inline BandWhiteNoiseGains ComputeBandWhiteNoiseGains(double sigmaTop = 0.0)
 	{
+		const double effTop = ClampHBandTopSigma(sigmaTop);
 		const auto g1 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
 		const auto g2 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
 		const auto g3 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
@@ -121,11 +152,43 @@ namespace TdV2
 		BandWhiteNoiseGains out;
 		out.low = normG2Sq;
 		out.mid = normG1Sq - 2.0 * cross12Sq + normG2Sq;
-		out.fine = 1.0 - 2.0 * (g1_0 * g1_0) + normG1Sq;
 		out.d3 = normG2Sq - 2.0 * cross23Sq + normG3Sq;
 		out.originLow = g2_0 * g2_0;
 		out.originMid = g1_0 * g1_0 - g2_0 * g2_0;
-		out.originFine = 1.0 - g1_0 * g1_0;
+		if (!(effTop > 0.0))
+		{
+			out.fine = 1.0 - 2.0 * (g1_0 * g1_0) + normG1Sq;
+			out.originFine = 1.0 - g1_0 * g1_0;
+			return out;
+		}
+
+		// Exact 2D separable Parseval white-noise variance transfer for H_td = (g0 x g0) - (g1 x g1):
+		//   ||g0 x g0 - g1 x g1||_F^2 = (||g0||_2^2)^2 - 2 * (<g0, g1>)^2 + (||g1||_2^2)^2,
+		//   originFine = h_td[0, 0]   = g0(0)^2 - g1(0)^2,
+		//   top = ||I - g0 x g0||_F^2 = 1 - 2 * g0(0)^2 + (||g0||_2^2)^2,  originTop = 1 - g0(0)^2.
+		const auto g0 = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+		const int r0 = static_cast<int>(g0.size() / 2);
+		const int rMax01 = (std::max)(r0, r1);
+		double sum0Sq = 0.0;
+		for (double t : g0) sum0Sq += t * t;
+		double dd01 = 0.0, ss01 = 0.0, ds01 = 0.0;
+		for (int k = -rMax01; k <= rMax01; ++k)
+		{
+			const double v0 = (std::abs(k) <= r0) ? g0[static_cast<size_t>(k + r0)] : 0.0;
+			const double v1 = (std::abs(k) <= r1) ? g1[static_cast<size_t>(k + r1)] : 0.0;
+			const double dk = v0 - v1;
+			const double sk = v0 + v1;
+			dd01 += dk * dk;
+			ss01 += sk * sk;
+			ds01 += dk * sk;
+		}
+		const double g0_0 = g0[static_cast<size_t>(r0)];
+		const double normG0Sq = sum0Sq * sum0Sq;
+
+		out.fine = (std::max)(0.0, 0.5 * (dd01 * ss01 + ds01 * ds01));
+		out.top = (std::max)(0.0, 1.0 - 2.0 * (g0_0 * g0_0) + normG0Sq);
+		out.originFine = (std::max)(0.0, (g0_0 - g1_0) * (g0_0 + g1_0));
+		out.originTop = (std::max)(0.0, 1.0 - g0_0 * g0_0);
 		return out;
 	}
 
@@ -813,44 +876,109 @@ namespace TdV2
 	// and U2 VpUnit::BandFromBase::kSigmaFine taps (Rule 1: zero invented constants; exact 1.0 at integer shifts).
 	namespace DetailParseval
 	{
-		struct AxisRow { double A, Uf, Ub, Cwf, Cfb; };
+		struct AxisRow { double A, Uf, Ub, Cwf, Cfb, Ud, Us, Uds; };
 		struct Lut17
 		{
 			AxisRow bil[17]{};
 			AxisRow cub[17]{};
 			double denH = 1.0, denM = 1.0;
-			Lut17()
+			bool hasTop = false;
+			explicit Lut17(double sigmaTop = 0.0)
 			{
+				const double effTop = ClampHBandTopSigma(sigmaTop);
+				hasTop = (effTop > 0.0);
+				const auto gt = hasTop ? VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0) : std::vector<double>();
 				const auto gf = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
 				const auto gb = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
 				if (gf.size() < 7 || gb.size() < 17) return;
+				const int rt = hasTop ? static_cast<int>(gt.size() / 2) : 0;
+				const int rMaxTf = (std::max)(rt, 3);
 				double nGf2 = 0.0, nGb2 = 0.0, dotFb = 0.0;
 				for (double v : gf) nGf2 += v * v;
 				for (double v : gb) nGb2 += v * v;
 				for (int k = -3; k <= 3; ++k) dotFb += gf[static_cast<size_t>(k + 3)] * gb[static_cast<size_t>(k + 8)];
-				denH = 1.0 - 2.0 * gf[3] * gf[3] + nGf2 * nGf2;
+				if (!hasTop)
+				{
+					denH = 1.0 - 2.0 * gf[3] * gf[3] + nGf2 * nGf2;
+				}
+				else
+				{
+					double dd = 0.0, ss = 0.0, ds = 0.0;
+					for (int k = -rMaxTf; k <= rMaxTf; ++k)
+					{
+						const double vt = (std::abs(k) <= rt) ? gt[static_cast<size_t>(k + rt)] : 0.0;
+						const double vf = (std::abs(k) <= 3)  ? gf[static_cast<size_t>(k + 3)]  : 0.0;
+						const double dk = vt - vf;
+						const double sk = vt + vf;
+						dd += dk * dk;
+						ss += sk * sk;
+						ds += dk * sk;
+					}
+					denH = 0.5 * (dd * ss + ds * ds);
+				}
 				denM = nGf2 * nGf2 - 2.0 * dotFb * dotFb + nGb2 * nGb2;
 				auto build = [&](double f, bool isBil) -> AxisRow {
 					double w[4] = {};
 					if (isBil) { w[1] = 1.0 - f; w[2] = f; } else VpComposed::CubicWeights(f, w);
 					AxisRow r{};
-					for (int i = 0; i < 4; ++i) r.A += w[i] * w[i];
 					auto conv = [&](const std::vector<double>& g, int rad, int m) -> double {
 						double u = 0.0;
 						for (int i = 0; i < 4; ++i) { const int idx = (m - (i - 1)) + rad; if (idx >= 0 && idx < static_cast<int>(g.size())) u += w[i] * g[static_cast<size_t>(idx)]; }
 						return u;
 					};
+					if (!hasTop)
+					{
+						for (int i = 0; i < 4; ++i) r.A += w[i] * w[i];
+					}
 					for (int m = -12; m <= 14; ++m) {
 						const double uf = conv(gf, 3, m), ub = conv(gb, 8, m);
 						r.Uf += uf * uf; r.Ub += ub * ub; r.Cfb += uf * ub;
-						if (m >= -1 && m <= 2) r.Cwf += w[m + 1] * uf;
+						if (!hasTop)
+						{
+							if (m >= -1 && m <= 2) r.Cwf += w[m + 1] * uf;
+						}
+					}
+					if (hasTop)
+					{
+						for (int m = -rMaxTf - 1; m <= rMaxTf + 2; ++m)
+						{
+							double ud = 0.0, us = 0.0;
+							for (int i = 0; i < 4; ++i)
+							{
+								const int k = m - (i - 1);
+								if (std::abs(k) <= rMaxTf)
+								{
+									const double vt = (std::abs(k) <= rt) ? gt[static_cast<size_t>(k + rt)] : 0.0;
+									const double vf = (std::abs(k) <= 3)  ? gf[static_cast<size_t>(k + 3)]  : 0.0;
+									ud += w[i] * (vt - vf);
+									us += w[i] * (vt + vf);
+								}
+							}
+							r.Ud += ud * ud;
+							r.Us += us * us;
+							r.Uds += ud * us;
+						}
 					}
 					return r;
 				};
 				for (int i = 0; i <= 16; ++i) { const double f = static_cast<double>(i) / 32.0; bil[i] = build(f, true); cub[i] = build(f, false); }
 			}
 		};
-		inline const Lut17& Table() { static const Lut17 kLut; return kLut; }
+		inline const Lut17& Table() { static const Lut17 kLut(0.0); return kLut; }
+		inline const Lut17& TableFor(double sigmaTop)
+		{
+			const double effTop = ClampHBandTopSigma(sigmaTop);
+			if (!(effTop > 0.0))
+				return Table();
+			static thread_local double sCachedSigma = -1.0;
+			static thread_local Lut17 sCachedLut(0.0);
+			if (sCachedSigma != effTop)
+			{
+				sCachedLut = Lut17(effTop);
+				sCachedSigma = effTop;
+			}
+			return sCachedLut;
+		}
 		struct ExactTaps
 		{
 			std::vector<double> gf;
@@ -873,11 +1001,66 @@ namespace TdV2
 		inline const ExactTaps& ExactTable() { static const ExactTaps kExact; return kExact; }
 	}
 
-	inline double BandWarpVarianceGain(int bandIdx, bool bilinearWarp, double vx, double vy)
+	inline double BandWarpVarianceGain(int bandIdx, bool bilinearWarp, double vx, double vy, double sigmaTop = 0.0)
 	{
 		if (bandIdx <= 0 || !std::isfinite(vx) || !std::isfinite(vy)) return 1.0;
 		const auto& et = DetailParseval::ExactTable();
 		if (et.gf.size() < 7 || et.gb.size() < 17) return 1.0;
+		const double effTop = (bandIdx == 2) ? ClampHBandTopSigma(sigmaTop) : 0.0;
+		if (bandIdx == 2 && effTop > 0.0)
+		{
+			const auto gt = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+			if (gt.empty()) return 1.0;
+			const int rt = static_cast<int>(gt.size()) / 2;
+			const int rf = static_cast<int>(et.gf.size()) / 2;
+			const int rMax = (std::max)(rt, rf);
+			const int span = 2 * rMax + 1;
+			std::vector<double> dTap(static_cast<size_t>(span), 0.0);
+			std::vector<double> sTap(static_cast<size_t>(span), 0.0);
+			double dd = 0.0, ss = 0.0, ds = 0.0;
+			for (int k = -rMax; k <= rMax; ++k)
+			{
+				const double vt = (std::abs(k) <= rt) ? gt[static_cast<size_t>(k + rt)] : 0.0;
+				const double vf = (std::abs(k) <= rf) ? et.gf[static_cast<size_t>(k + rf)] : 0.0;
+				const double dk = vt - vf;
+				const double sk = vt + vf;
+				dTap[static_cast<size_t>(k + rMax)] = dk;
+				sTap[static_cast<size_t>(k + rMax)] = sk;
+				dd += dk * dk;
+				ss += sk * sk;
+				ds += dk * sk;
+			}
+			const double den = 0.5 * (dd * ss + ds * ds);
+			auto evalTopAxis = [&](double v) -> DetailParseval::AxisRow {
+				const double f = v - std::floor(v);
+				double w[4] = {};
+				if (bilinearWarp) { w[1] = 1.0 - f; w[2] = f; }
+				else VpComposed::CubicWeights(f, w);
+				DetailParseval::AxisRow r{};
+				for (int i = 0; i < 4; ++i) r.A += w[i] * w[i];
+				for (int m = -rMax - 1; m <= rMax + 2; ++m)
+				{
+					double ud = 0.0, us = 0.0;
+					for (int i = 0; i < 4; ++i)
+					{
+						const int idx = (m - (i - 1)) + rMax;
+						if (idx >= 0 && idx < span)
+						{
+							ud += w[i] * dTap[static_cast<size_t>(idx)];
+							us += w[i] * sTap[static_cast<size_t>(idx)];
+						}
+					}
+					r.Ud += ud * ud;
+					r.Us += us * us;
+					r.Uds += ud * us;
+				}
+				return r;
+			};
+			const auto rx = evalTopAxis(vx), ry = evalTopAxis(vy);
+			if (!(den > 0.0)) return (std::max)(0.05, RampMath::Clamp01(rx.A * ry.A));
+			const double ratio = 0.25 * (rx.Ud * ry.Us + 2.0 * rx.Uds * ry.Uds + rx.Us * ry.Ud) / den;
+			return std::isfinite(ratio) ? (std::max)(0.05, (std::min)(1.0, ratio)) : 1.0;
+		}
 		auto evalAxis = [&](double v) -> DetailParseval::AxisRow {
 			const double f = v - std::floor(v);
 			double w[4] = {};
@@ -913,17 +1096,89 @@ namespace TdV2
 		return std::isfinite(ratio) ? (std::max)(0.05, (std::min)(1.0, ratio)) : 1.0;
 	}
 
-	inline double FineBandBicubicWarpVarianceGain(double vx, double vy)
+	inline double FineBandBicubicWarpVarianceGain(double vx, double vy, double sigmaTop = 0.0)
 	{
 		if (!std::isfinite(vx) || !std::isfinite(vy))
 			return 1.0;
+		const double effTop = ClampHBandTopSigma(sigmaTop);
 		const auto g = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
 		if (g.empty())
 			return 1.0;
 		const int gLen = static_cast<int>(g.size());
 		const int r = gLen / 2;
 
-		auto axisFactors = [&](double v, double& outWW, double& outUU, double& outWU, double& outGG, double& outG0)
+		if (!(effTop > 0.0))
+		{
+			auto axisFactors = [&](double v, double& outWW, double& outUU, double& outWU, double& outGG, double& outG0)
+			{
+				const double f = v - std::floor(v);
+				double w[4] = {};
+				VpComposed::CubicWeights(f, w);
+				outWW = 0.0;
+				for (int i = 0; i < 4; ++i)
+					outWW += w[i] * w[i];
+				outGG = 0.0;
+				for (int j = 0; j < gLen; ++j)
+					outGG += g[static_cast<size_t>(j)] * g[static_cast<size_t>(j)];
+				outG0 = g[static_cast<size_t>(r)];
+				outUU = 0.0;
+				outWU = 0.0;
+				const int mMin = -r - 1;
+				const int mMax = (gLen - 1 - r) + 2;
+				for (int m = mMin; m <= mMax; ++m)
+				{
+					double u = 0.0;
+					for (int i = 0; i < 4; ++i)
+					{
+						const int idx = (m - (i - 1)) + r;
+						if (idx >= 0 && idx < gLen)
+							u += w[i] * g[static_cast<size_t>(idx)];
+					}
+					outUU += u * u;
+					if (m >= -1 && m <= 2)
+						outWU += w[m + 1] * u;
+				}
+			};
+
+			double wwX = 0.0, uuX = 0.0, wuX = 0.0, ggX = 0.0, g0X = 0.0;
+			double wwY = 0.0, uuY = 0.0, wuY = 0.0, ggY = 0.0, g0Y = 0.0;
+			axisFactors(vx, wwX, uuX, wuX, ggX, g0X);
+			axisFactors(vy, wwY, uuY, wuY, ggY, g0Y);
+
+			const double den = 1.0 - 2.0 * g0X * g0Y + ggX * ggY;
+			if (!(den > kSolveNumericalFloor))
+				return RampMath::Clamp01(wwX * wwY);
+			const double num = wwX * wwY - 2.0 * wuX * wuY + uuX * uuY;
+			const double ratio = num / den;
+			if (!std::isfinite(ratio))
+				return RampMath::Clamp01(wwX * wwY);
+			return RampMath::Clamp01(ratio);
+		}
+
+		// Exact 2D separable bicubic warp Parseval transfer for H_td = (gTop x gTop) - (gFine x gFine):
+		//   beta_HP(vx, vy) = ||W(vx, vy) * H_td||_F^2 / ||H_td||_F^2 (exact 1.0 at integer shifts, Rule 1).
+		const auto gt = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+		if (gt.empty())
+			return 1.0;
+		const int gtLen = static_cast<int>(gt.size());
+		const int rt = gtLen / 2;
+		const int rMax = (std::max)(rt, r);
+
+		// Cancellation-free 2D DoG factorization: g_t x g_t - g_f x g_f = 0.5 * (d x s + s x d)
+		// with d = g_t - g_f and s = g_t + g_f evaluated BEFORE squaring (matches GLSL kFineHpWarpGainHelpers 1:1).
+		double dd = 0.0, ss = 0.0, ds = 0.0;
+		for (int k = -rMax; k <= rMax; ++k)
+		{
+			const double vt = (std::abs(k) <= rt) ? gt[static_cast<size_t>(k + rt)] : 0.0;
+			const double vf = (std::abs(k) <= r)  ? g[static_cast<size_t>(k + r)]   : 0.0;
+			const double dk = vt - vf;
+			const double sk = vt + vf;
+			dd += dk * dk;
+			ss += sk * sk;
+			ds += dk * sk;
+		}
+
+		auto bandAxisFactors = [&](double v, double& outWW, double& outUd2, double& outUs2, double& outUds)
 		{
 			const double f = v - std::floor(v);
 			double w[4] = {};
@@ -931,38 +1186,39 @@ namespace TdV2
 			outWW = 0.0;
 			for (int i = 0; i < 4; ++i)
 				outWW += w[i] * w[i];
-			outGG = 0.0;
-			for (int j = 0; j < gLen; ++j)
-				outGG += g[static_cast<size_t>(j)] * g[static_cast<size_t>(j)];
-			outG0 = g[static_cast<size_t>(r)];
-			outUU = 0.0;
-			outWU = 0.0;
-			const int mMin = -r - 1;
-			const int mMax = (gLen - 1 - r) + 2;
-			for (int m = mMin; m <= mMax; ++m)
+			outUd2 = 0.0;
+			outUs2 = 0.0;
+			outUds = 0.0;
+			for (int m = -rMax - 1; m <= rMax + 2; ++m)
 			{
-				double u = 0.0;
+				double ud = 0.0;
+				double us = 0.0;
 				for (int i = 0; i < 4; ++i)
 				{
-					const int idx = (m - (i - 1)) + r;
-					if (idx >= 0 && idx < gLen)
-						u += w[i] * g[static_cast<size_t>(idx)];
+					const int k = m - (i - 1);
+					if (std::abs(k) <= rMax)
+					{
+						const double vt = (std::abs(k) <= rt) ? gt[static_cast<size_t>(k + rt)] : 0.0;
+						const double vf = (std::abs(k) <= r)  ? g[static_cast<size_t>(k + r)]   : 0.0;
+						ud += w[i] * (vt - vf);
+						us += w[i] * (vt + vf);
+					}
 				}
-				outUU += u * u;
-				if (m >= -1 && m <= 2)
-					outWU += w[m + 1] * u;
+				outUd2 += ud * ud;
+				outUs2 += us * us;
+				outUds += ud * us;
 			}
 		};
 
-		double wwX = 0.0, uuX = 0.0, wuX = 0.0, ggX = 0.0, g0X = 0.0;
-		double wwY = 0.0, uuY = 0.0, wuY = 0.0, ggY = 0.0, g0Y = 0.0;
-		axisFactors(vx, wwX, uuX, wuX, ggX, g0X);
-		axisFactors(vy, wwY, uuY, wuY, ggY, g0Y);
+		double wwX = 0.0, ud2X = 0.0, us2X = 0.0, udsX = 0.0;
+		double wwY = 0.0, ud2Y = 0.0, us2Y = 0.0, udsY = 0.0;
+		bandAxisFactors(vx, wwX, ud2X, us2X, udsX);
+		bandAxisFactors(vy, wwY, ud2Y, us2Y, udsY);
 
-		const double den = 1.0 - 2.0 * g0X * g0Y + ggX * ggY;
-		if (!(den > kSolveNumericalFloor))
+		const double den = 0.5 * (dd * ss + ds * ds);
+		if (!(den > 0.0))
 			return RampMath::Clamp01(wwX * wwY);
-		const double num = wwX * wwY - 2.0 * wuX * wuY + uuX * uuY;
+		const double num = 0.25 * (ud2X * us2Y + 2.0 * udsX * udsY + us2X * ud2Y);
 		const double ratio = num / den;
 		if (!std::isfinite(ratio))
 			return RampMath::Clamp01(wwX * wwY);
@@ -970,14 +1226,16 @@ namespace TdV2
 	}
 
 	// Shared sub-pixel bicubic H-band attenuation bias in E[d_p d_q] for partner pair (p, q):
-	//   alpha_p = sqrt(FineBandBicubicWarpVarianceGain(vx_p, vy_p)),  alpha_q = sqrt(FineBandBicubicWarpVarianceGain(vx_q, vy_q)),
+	//   alpha_p = sqrt(FineBandBicubicWarpVarianceGain(vx_p, vy_p, sigmaTop)),
+	//   alpha_q = sqrt(FineBandBicubicWarpVarianceGain(vx_q, vy_q, sigmaTop)),
 	//   bias    = (1 - alpha_p) * (1 - alpha_q) * max(0, curHVar - max(0, grainHVar)).
 	// Identically 0.0 whenever either partner is integer-shifted (alpha == 1.0).
 	inline double ComputeSubpixelBandAttenuationBias(
 		int bandIdx, bool bilinearWarp,
 		double vxP, double vyP,
 		double vxQ, double vyQ,
-		double curBandVar, double grainBandVar)
+		double curBandVar, double grainBandVar,
+		double sigmaTop = 0.0)
 	{
 		if (bandIdx <= 0 || !std::isfinite(vxP) || !std::isfinite(vyP) ||
 		    !std::isfinite(vxQ) || !std::isfinite(vyQ) ||
@@ -986,11 +1244,11 @@ namespace TdV2
 			return 0.0;
 		}
 		const double gainP = (bandIdx == 2 && !bilinearWarp)
-			? FineBandBicubicWarpVarianceGain(vxP, vyP)
-			: BandWarpVarianceGain(bandIdx, bilinearWarp, vxP, vyP);
+			? FineBandBicubicWarpVarianceGain(vxP, vyP, sigmaTop)
+			: BandWarpVarianceGain(bandIdx, bilinearWarp, vxP, vyP, sigmaTop);
 		const double gainQ = (bandIdx == 2 && !bilinearWarp)
-			? FineBandBicubicWarpVarianceGain(vxQ, vyQ)
-			: BandWarpVarianceGain(bandIdx, bilinearWarp, vxQ, vyQ);
+			? FineBandBicubicWarpVarianceGain(vxQ, vyQ, sigmaTop)
+			: BandWarpVarianceGain(bandIdx, bilinearWarp, vxQ, vyQ, sigmaTop);
 		const double alphaP = std::sqrt((std::max)(0.0, gainP));
 		const double alphaQ = std::sqrt((std::max)(0.0, gainQ));
 		const double cleanTexVar = (std::max)(0.0, curBandVar - (std::max)(0.0, grainBandVar));
@@ -1001,9 +1259,10 @@ namespace TdV2
 	inline double ComputeSubpixelHAttenuationBias(
 		double vxP, double vyP,
 		double vxQ, double vyQ,
-		double curHVar, double grainHVar)
+		double curHVar, double grainHVar,
+		double sigmaTop = 0.0)
 	{
-		return ComputeSubpixelBandAttenuationBias(2, false, vxP, vyP, vxQ, vyQ, curHVar, grainHVar);
+		return ComputeSubpixelBandAttenuationBias(2, false, vxP, vyP, vxQ, vyQ, curHVar, grainHVar, sigmaTop);
 	}
 
 	// ---- SOTA #6: P10g Spectral Grain PSD Shape Multipliers (1.0 = exact white-noise identity) ----
@@ -1066,13 +1325,15 @@ namespace TdV2
 	//   sigma_L = kSigmaBase (2.5 px) -> 2*pi*sigma_L^2 ~= 39.27 px^2 (~6.52/cell, ~163 per 5x5 pool)
 	//   sigma_M = kSigmaFine (1.0 px) -> 2*pi*sigma_M^2 ~=  6.28 px^2 (~40.7/cell, ~367 per 3x3 pool)
 	//   sigma_H = 0.5 px (Nyquist half-pixel correlation floor) -> 2*pi*(0.5)^2 = pi/2 (~163/cell)
-	inline double EffectiveSamplesForBand(int band, double sampleCountPx)
+	inline double EffectiveSamplesForBand(int band, double sampleCountPx, double sigmaTop = 0.0)
 	{
 		if (!std::isfinite(sampleCountPx) || sampleCountPx <= 0.0)
 			return 1.0;
+		const double effTop = ClampHBandTopSigma(sigmaTop);
+		const double sigmaH = effTop > 0.5 ? effTop : 0.5;
 		const double sigma = (band == 0)
 			? VpUnit::BandFromBase::kSigmaBase
-			: ((band == 1) ? VpUnit::BandFromBase::kSigmaFine : 0.5);
+			: ((band == 1) ? VpUnit::BandFromBase::kSigmaFine : sigmaH);
 		const double corrArea = 2.0 * kDctPi * sigma * sigma;
 		const double nEff = sampleCountPx / corrArea;
 		return (std::isfinite(nEff) && nEff > 1.0) ? nEff : 1.0;

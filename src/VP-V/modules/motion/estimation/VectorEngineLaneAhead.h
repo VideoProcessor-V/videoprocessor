@@ -13,6 +13,7 @@
 // textures the synthesis and the occlusion fill read, exactly as without the slot (a render hit skips only the estimate).
 // Capacity 1 (the schedule's ring today) keeps the live set: the pair's outputs are the matcher's live outputs until the render takes them.
 
+#include <VP-V/core/AdmissionTable.h>
 #include <VP-V/core/JobRegistry.h>
 #include <VP-V/core/PostPresentSpare.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
@@ -36,17 +37,21 @@ using PairFn = std::function<bool(uint64_t from, EntryKey* out)>;
 // RunDejudderEstimate runs under), outside the low-latency path without a queue ahead and outside the Original pathway. Independent of
 // whether optical-flow pairs are expected (the matcher estimates the slot's pair itself).
 inline bool MatcherRunsForSlot(bool dejudderMatcherPresent, bool dejudderEngagedOrAcquiring, bool lowLatency,
-    int queueAheadCapacity, bool originalPathway)
+    int queueAheadCapacity, bool originalPathway,
+    VpSkeleton::Admission::LatencyMode mode = VpSkeleton::Admission::LatencyMode::Standard)
 {
+    if (mode == VpSkeleton::Admission::LatencyMode::Competitive)
+        return false;
     return dejudderMatcherPresent && dejudderEngagedOrAcquiring && !(lowLatency && queueAheadCapacity == 0) && !originalPathway;
 }
 
 // Legacy 6-argument overload kept while P3SlotWiringTests passes the ignored `pairsExpected` parameter (RA1-M5).
 inline bool MatcherRunsForSlot(bool dejudderMatcherPresent, bool dejudderEngagedOrAcquiring, bool pairsExpected, bool lowLatency,
-    int queueAheadCapacity, bool originalPathway)
+    int queueAheadCapacity, bool originalPathway,
+    VpSkeleton::Admission::LatencyMode mode = VpSkeleton::Admission::LatencyMode::Standard)
 {
     (void)pairsExpected;
-    return MatcherRunsForSlot(dejudderMatcherPresent, dejudderEngagedOrAcquiring, lowLatency, queueAheadCapacity, originalPathway);
+    return MatcherRunsForSlot(dejudderMatcherPresent, dejudderEngagedOrAcquiring, lowLatency, queueAheadCapacity, originalPathway, mode);
 }
 
 // CFA-3B (#1131 #1): the matcher holds one live output set; running the post-present ahead slot

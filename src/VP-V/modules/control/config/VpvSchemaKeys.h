@@ -171,6 +171,7 @@ namespace ProfileSchemaHooks
 			if (key == "td_lookahead_frames") return V(IsChoice(value, { "4", "6" }));
 			if (key == "td_games_mode") return V(IsChoice(value, { "off", "on" }));
 			if (key == "td_limit_kappa") return V(IsNumberInRange(value, 1.0, 3.0));
+			if (key == "td_h_band_top_sigma") return V(value.find('/') == std::string::npos && value.find("0x") == std::string::npos && value.find("0X") == std::string::npos && IsNumberInRange(value, 0.0, 1.0, false));
 			if (key == "td_mode") return V(IsChoice(value, { "cell", "strict" }));
 			if (key == "td_overlay") return V(IsChoice(value, { "off", "weights", "maps", "focus", "motion" }));
 			if (key == "td_solver") return V(IsChoice(value, { "active_set", "legacy_clip" }));

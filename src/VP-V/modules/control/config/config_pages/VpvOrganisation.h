@@ -192,7 +192,8 @@ namespace Vpv
 				{ K::Toggle, "td_anchored_carry" }, { K::Toggle, "td_smooth_warp" }, { K::Toggle, "td_hard_fb_gate" },
 				{ K::Toggle, "td_chroma_weights" }, { K::Toggle, "td_smooth_grain_guard" }, { K::Toggle, "td_subpixel_debias" },
 				{ K::Toggle, "td_edge_upsample" }, { K::Toggle, "td_neighborhood_clamp" },
-				{ K::Toggle, "td_region_tailoring" }, { K::Toggle, "td_bokeh_match_delta" }, { K::Toggle, "td_region_deband" } },
+				{ K::Toggle, "td_region_tailoring" }, { K::Toggle, "td_bokeh_match_delta" }, { K::Toggle, "td_region_deband" },
+				{ K::Toggle, "td_h_band_top_sigma" } },
 				{ L::Feature, "Temporal detail", "temporal_detail", nullptr, "off", "off" } },
 			{ "repair", "grain_separation_tuning", "Grain separation: tuning",
 				"Overload step-down budget threshold and repeated-frame filter for multi-frame grain separation. Used only while Grain separation is on.", true, false, {

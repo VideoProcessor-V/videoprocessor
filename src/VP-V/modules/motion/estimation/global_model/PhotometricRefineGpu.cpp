@@ -60,6 +60,25 @@ namespace CameraModel
 		constexpr double kBinomialWhiteNoiseInvSd = 8.0 / 3.0;
 		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
+		// Indirect dispatch argument buffer slot indices (each slot = 3 x uint32_t = 12 bytes).
+		enum IndirectFiltSlot
+		{
+			kIndFiltPre = 0,
+			kIndFiltClear = 1,
+			kIndFiltCand = 2,
+			kIndFiltOne = 3,
+			kIndFiltCells = 4,
+			kIndFiltRows = 5,
+			kIndFiltResid = 6,
+			kIndFiltCount = 7
+		};
+		enum IndirectGnSlot
+		{
+			kIndGnNormal = 0,
+			kIndGnResid = 1,
+			kIndGnCount = 2
+		};
+
 		struct CB
 		{
 			uint32_t w, h, useMask, gridW;
@@ -67,6 +86,7 @@ namespace CameraModel
 			uint32_t target, minPixels, maxIter, onlyIfFilt;
 			uint32_t numGroups, candUntiled, tukeyBiweight, nCells;
 			uint32_t cellsX, cellsY, satRaw, satFilt;
+			uint32_t writeIndirect, pad0, pad1, pad2;
 			double s, invS;
 			double inv2S, k;
 			double cx, cy;
@@ -328,6 +348,7 @@ namespace CameraModel
 		Buf filtA, filtB;                                    // pre-filtered planes: u0 / u1 of CSPre, then t6 / t7
 		Buf colBx, rowBy, cell;                              // t2..t4
 		Buf colCell, rowCell, cellRect, cellInfo;            // Mechanism 3C (allocated only when nCells > 1): t8..t10 / u0 in kStratHlsl
+		Buf indirectFilt, indirectGn;                        // DRAWINDIRECT_ARGS buffers: skip S_FILT==0 passes & post-convergence GN passes
 		ComPtr<ID3D11Buffer> staging;
 		ComPtr<ID3D11Query> done;
 		GpuSpanTimers gpuTimers;
@@ -557,6 +578,40 @@ namespace CameraModel
 			return true;
 		}
 
+		bool EnsureIndirectArgs(Buf& b, UINT uintCount, std::string* why)
+		{
+			if (uintCount == 0)
+				uintCount = 3;
+			if (b.buf && b.count >= uintCount && b.stride == 4u)
+				return true;
+			b.buf.Reset();
+			b.uav.Reset();
+			b.srv.Reset();
+			D3D11_BUFFER_DESC bd = {};
+			bd.ByteWidth = uintCount * 4u;
+			bd.Usage = D3D11_USAGE_DEFAULT;
+			bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+			bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+			if (FAILED(device->CreateBuffer(&bd, nullptr, &b.buf)))
+			{
+				if (why) *why = "indirect dispatch buffer creation failed";
+				return false;
+			}
+			D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
+			ud.Format = DXGI_FORMAT_R32_UINT;
+			ud.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+			ud.Buffer.NumElements = uintCount;
+			if (FAILED(device->CreateUnorderedAccessView(b.buf.Get(), &ud, &b.uav)))
+			{
+				b.buf.Reset();
+				if (why) *why = "indirect dispatch view creation failed";
+				return false;
+			}
+			b.count = uintCount;
+			b.stride = 4u;
+			return true;
+		}
+
 		void ReleaseResources()
 		{
 			for (int e = 0; e < kKernels; ++e)
@@ -582,6 +637,8 @@ namespace CameraModel
 			rowCell = Buf();
 			cellRect = Buf();
 			cellInfo = Buf();
+			indirectFilt = Buf();
+			indirectGn = Buf();
 			gpuTimers.Release();
 			timingToken = -1;
 			tabKey = TabKey();
@@ -626,6 +683,8 @@ namespace CameraModel
 		addBuf(im.rowCell);
 		addBuf(im.cellRect);
 		addBuf(im.cellInfo);
+		addBuf(im.indirectFilt);
+		addBuf(im.indirectGn);
 		return total;
 	}
 
@@ -675,7 +734,9 @@ namespace CameraModel
 		if (m_why.empty())
 		{
 			std::string e;
-			if (!im.Ensure(im.hist, 4096, 4, true, &e) || !im.Ensure(im.state, kStateSlots, 8, true, &e))
+			if (!im.Ensure(im.hist, 4096, 4, true, &e) || !im.Ensure(im.state, kStateSlots, 8, true, &e)
+				|| !im.EnsureIndirectArgs(im.indirectFilt, kIndFiltCount * 3u, &e)
+				|| !im.EnsureIndirectArgs(im.indirectGn, kIndGnCount * 3u, &e))
 				m_why = e;
 		}
 		m_ready = m_why.empty();
@@ -700,6 +761,8 @@ namespace CameraModel
 			im.timingToken = -1;
 		}
 		m_lastFailure = RefineGpuFailure::None;
+		m_lastSubmittedDispatches = 0;
+		m_lastFilterEngaged = false;
 		im.pending = false;
 		im.isFinal = true;
 		im.timed = false;
@@ -782,10 +845,12 @@ namespace CameraModel
 		}
 		const uint32_t nCells = static_cast<uint32_t>(cellsX) * static_cast<uint32_t>(cellsY);
 		const bool useStrat = nCells > 1u;
+		const bool canEngageFilter = (o.minGradientCodes > 0.0) && IsFiniteBits(o.minGradientCodes);
 
 		std::string e;
 		const UINT planeCount = static_cast<UINT>(w) * static_cast<UINT>(h);
-		if (!im.EnsureTypedR16(im.bin, planeCount, &e) || !im.EnsureFloatPlane(im.filtA, planeCount, &e) || !im.EnsureFloatPlane(im.filtB, planeCount, &e)
+		if (!im.EnsureTypedR16(im.bin, planeCount, &e)
+			|| (canEngageFilter && (!im.EnsureFloatPlane(im.filtA, planeCount, &e) || !im.EnsureFloatPlane(im.filtB, planeCount, &e)))
 			|| !im.Ensure(im.row, static_cast<UINT>(h), 16, true, &e)
 			|| !im.Ensure(im.pts, target, 4, true, &e) || !im.Ensure(im.res, target, 16, true, &e) || !im.Ensure(im.part, numGroups * 32u, 8, true, &e)
 			|| !im.Ensure(im.ptGeom, target, 40, true, &e)
@@ -875,6 +940,10 @@ namespace CameraModel
 		cb.cellsY = static_cast<uint32_t>(cellsY);
 		cb.satRaw = ClippedCodeCeiling(!luma.r16, luma.codeScale);
 		cb.satFilt = 16u * cb.satRaw;
+		cb.writeIndirect = 1u;
+		cb.pad0 = 0u;
+		cb.pad1 = 0u;
+		cb.pad2 = 0u;
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);
@@ -895,6 +964,7 @@ namespace CameraModel
 		cb.minScaleFilt = o.minScaleCodes * kBinomialWhiteNoiseSd;
 		CB cbFilt = cb;
 		cbFilt.onlyIfFilt = 1u;
+		cbFilt.writeIndirect = 0u;
 
 		im.stateInit.assign(kStateSlots * 2, 0u);
 		for (int q = 0; q < 9; ++q)
@@ -909,7 +979,17 @@ namespace CameraModel
 
 		ID3D11DeviceContext* ctx = context;
 		ctx->UpdateSubresource(im.cb.Get(), 0, nullptr, &cb, 0, 0);
-		ctx->UpdateSubresource(im.cbFilt.Get(), 0, nullptr, &cbFilt, 0, 0);
+		if (canEngageFilter)
+		{
+			ctx->UpdateSubresource(im.cbFilt.Get(), 0, nullptr, &cbFilt, 0, 0);
+			const uint32_t filtIndirectZero[kIndFiltCount * 3u] = {};
+			ctx->UpdateSubresource(im.indirectFilt.buf.Get(), 0, nullptr, filtIndirectZero, 0, 0);
+		}
+		const uint32_t gnIndirectInit[kIndGnCount * 3u] = {
+			numGroups, 1u, 1u,
+			(target + 63u) / 64u, 1u, 1u
+		};
+		ctx->UpdateSubresource(im.indirectGn.buf.Get(), 0, nullptr, gnIndirectInit, 0, 0);
 		ctx->UpdateSubresource(im.state.buf.Get(), 0, nullptr, im.stateInit.data(), 0, 0);
 		D3D11_BOX box = {};
 		box.bottom = 1;
@@ -1018,6 +1098,8 @@ namespace CameraModel
 		ID3D11UnorderedAccessView* uavs[8] = { im.bin.uav.Get(), im.hist.uav.Get(), im.row.uav.Get(), im.pts.uav.Get(), im.res.uav.Get(),
 			im.part.uav.Get(), im.state.uav.Get(), im.ptGeom.uav.Get() };
 		ID3D11UnorderedAccessView* nullBinUav = nullptr;
+		ID3D11UnorderedAccessView* indFiltUav = im.indirectFilt.uav.Get();
+		ID3D11UnorderedAccessView* indGnUav = im.indirectGn.uav.Get();
 		ID3D11ShaderResourceView* binSrv = im.bin.srv.Get();
 		ID3D11UnorderedAccessView* cellInfoUav = useStrat ? im.cellInfo.uav.Get() : nullptr;
 		ID3D11ShaderResourceView* cellRectSrv = useStrat ? im.cellRect.srv.Get() : nullptr;
@@ -1029,17 +1111,25 @@ namespace CameraModel
 		auto run = [&](Kernel k, UINT x, UINT y) {
 			ctx->CSSetShader(im.cs[k].Get(), nullptr, 0);
 			ctx->Dispatch(x, y, 1);
+			++m_lastSubmittedDispatches;
 			GpuAttribution::NoteExternal(kEntry[k], "photometric_refine");   // compute-once detector 3: raw D3D11 pass
 		};
-		auto runSelectAndResid = [&]() {
+		auto runIndirect = [&](Kernel k, ID3D11Buffer* argsBuf, UINT slotIdx) {
+			ctx->CSSetShader(im.cs[k].Get(), nullptr, 0);
+			ctx->DispatchIndirect(argsBuf, slotIdx * 12u);
+			++m_lastSubmittedDispatches;
+			GpuAttribution::NoteExternal(kEntry[k], "photometric_refine");
+		};
+		auto runSelectAndResidRaw = [&]() {
 			run(kClear, 64, 1);
 			run(kCand, static_cast<UINT>((w + 63) / 64), static_cast<UINT>((h + 63) / 64));
 			if (!useStrat)
 			{
-				run(kThr, 1, 1);
-				// Transition im.bin from UAV u0 (write-only in CSCand) to SRV t5 (read-only in CSRowCount/CSCompact).
-				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+				// Transition im.bin from UAV u0 to SRV t5; bind indirectGn UAV at u0 so CSThr zeroes GN indirect args if cand < gMinPixels.
+				ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
 				ctx->CSSetShaderResources(5, 1, &binSrv);
+				run(kThr, 1, 1);
+				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
 			}
 			else
 			{
@@ -1059,39 +1149,79 @@ namespace CameraModel
 			run(kRowPrefix, 1, 1);
 			run(kCompact, static_cast<UINT>(h), 1);
 			run(kResid, (target + 63u) / 64u, 1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
 			run(kMedian, 1, 1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+		};
+		auto runSelectAndResidFilteredIndirect = [&]() {
+			ID3D11Buffer* const filtArgs = im.indirectFilt.buf.Get();
+			runIndirect(kClear, filtArgs, kIndFiltClear);
+			runIndirect(kCand, filtArgs, kIndFiltCand);
+			if (!useStrat)
+			{
+				runIndirect(kThr, filtArgs, kIndFiltOne);
+				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+				ctx->CSSetShaderResources(5, 1, &binSrv);
+			}
+			else
+			{
+				ctx->CSSetUnorderedAccessViews(0, 1, &cellInfoUav, nullptr);
+				ctx->CSSetShaderResources(5, 1, &binSrv);
+				ctx->CSSetShaderResources(8, 1, &cellRectSrv);
+				runIndirect(kStratCellCount, filtArgs, kIndFiltCells);
+				runIndirect(kStratQuota, filtArgs, kIndFiltOne);
+				runIndirect(kStratPhaseA, filtArgs, kIndFiltCells);
+				runIndirect(kStratGlobThr, filtArgs, kIndFiltOne);
+				ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+				ctx->CSSetShaderResources(8, 3, stratCompactSrvs);
+			}
+			runIndirect(kRowCount, filtArgs, kIndFiltRows);
+			runIndirect(kRowPrefix, filtArgs, kIndFiltOne);
+			runIndirect(kCompact, filtArgs, kIndFiltRows);
+			runIndirect(kResid, filtArgs, kIndFiltResid);
+			runIndirect(kMedian, filtArgs, kIndFiltOne);
 		};
 		// Phase 0: measure candidates and initial robustSigma on UNBLURRED raw planes first.
 		ctx->CSSetConstantBuffers(0, 1, cbsBase);
 		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
 		ctx->CSSetShaderResources(0, 11, srvsRaw);
-		runSelectAndResid();
+		runSelectAndResidRaw();
 
-		// Physics-derived noise-activation gate: set S_FILT when 2D halved-gradient noise RMS > minGradientCodes / 2
-		// (robustSigma > (0.5 * sqrt(2)) * minGradientCodes).
-		run(kGate, 1, 1);
+		// Physics-derived noise-activation gate: skip submitting the entire filtered sub-pipeline on CPU when
+		// minGradientCodes <= 0 (CSGate can never engage S_FILT); otherwise CSGate populates indirectFilt only when
+		// S_FILT == 1, leaving indirectFilt at (0, 0, 0) so S_FILT == 0 launches zero filtered threadgroups on GPU.
+		if (canEngageFilter)
+		{
+			ctx->CSSetUnorderedAccessViews(0, 1, &indFiltUav, nullptr);
+			run(kGate, 1, 1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
 
-		// Filtered setup stage (no-ops immediately when S_FILT == 0): CSPre writes filtA/filtB, then re-selects
-		// candidates with attenuated threshold and computes pass-0 residuals on filtered planes.
-		ID3D11ShaderResourceView* preSrvs[11] = { luma.from, luma.to, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
-		ID3D11UnorderedAccessView* preUavs[8] = { im.filtA.uav.Get(), im.filtB.uav.Get(), im.state.uav.Get(),
-			nullptr, nullptr, nullptr, nullptr, nullptr };
-		ctx->CSSetConstantBuffers(0, 1, cbsFilt);
-		ctx->CSSetShaderResources(0, 11, preSrvs);
-		ctx->CSSetUnorderedAccessViews(0, 8, preUavs, nullptr);
-		run(kPre, static_cast<UINT>((w + 15) / 16), static_cast<UINT>((h + 15) / 16));
-		ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
-		ctx->CSSetShaderResources(0, 11, srvsFilt);
-		runSelectAndResid();
+			ID3D11ShaderResourceView* preSrvs[11] = { luma.from, luma.to, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+			ID3D11UnorderedAccessView* preUavs[8] = { im.filtA.uav.Get(), im.filtB.uav.Get(), im.state.uav.Get(),
+				nullptr, nullptr, nullptr, nullptr, nullptr };
+			ctx->CSSetConstantBuffers(0, 1, cbsFilt);
+			ctx->CSSetShaderResources(0, 11, preSrvs);
+			ctx->CSSetUnorderedAccessViews(0, 8, preUavs, nullptr);
+			runIndirect(kPre, im.indirectFilt.buf.Get(), kIndFiltPre);
+			ctx->CSSetUnorderedAccessViews(0, 8, uavs, nullptr);
+			ctx->CSSetShaderResources(0, 11, srvsFilt);
+			runSelectAndResidFilteredIndirect();
+		}
 
-		// Shared Gauss-Newton loop (runs on raw planes when S_FILT == 0, filtered planes when S_FILT == 1).
+		// Shared Gauss-Newton loop (runs on raw planes when S_FILT == 0, filtered planes when S_FILT == 1;
+		// multi-group kNormal and kResid skip threadgroup launch via indirectGn once S_STOP.x != 0).
 		ctx->CSSetConstantBuffers(0, 1, cbsBase);
+		ID3D11Buffer* const gnArgs = im.indirectGn.buf.Get();
 		for (uint32_t iter = 0; iter < maxIter; ++iter)
 		{
-			run(kNormal, numGroups, 1);
+			runIndirect(kNormal, gnArgs, kIndGnNormal);
+			ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
 			run(kSolve, 1, 1);
-			run(kResid, (target + 63u) / 64u, 1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
+			runIndirect(kResid, gnArgs, kIndGnResid);
+			ctx->CSSetUnorderedAccessViews(0, 1, &indGnUav, nullptr);
 			run(kMedian, 1, 1);
+			ctx->CSSetUnorderedAccessViews(0, 1, &nullBinUav, nullptr);
 		}
 
 		// Final Huber verification runs on the active planes (filtered when S_FILT == 1) and rescales by exact 2D binomial
@@ -1137,7 +1267,7 @@ namespace CameraModel
 		bool queryOk = true;
 		for (;;)
 		{
-			const HRESULT hr = context->GetData(im.done.Get(), nullptr, 0, 0);
+			const HRESULT hr = context->GetData(im.done.Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
 			if (hr == S_OK)
 				break;
 			if (FAILED(hr))
@@ -1148,7 +1278,7 @@ namespace CameraModel
 			}
 			if (!wait)
 				return false;
-			std::this_thread::yield();
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
 		}
 		im.pending = false;
 		RefineResult& res = im.result;
@@ -1189,6 +1319,7 @@ namespace CameraModel
 		}
 		else
 		{
+			m_lastFilterEngaged = (st[kFilt * 2] != 0u);
 			res.candidates = st[kCounts * 2];
 			res.pixels = st[kCounts * 2 + 1];
 			const bool fewPixels = st[kFlags * 2] != 0;

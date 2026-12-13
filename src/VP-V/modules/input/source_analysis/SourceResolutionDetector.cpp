@@ -1467,6 +1467,7 @@ namespace SourceResolution
 	{
 		Discontinuity("reset");
 		cuts = 0;
+		fadeBoundariesCompleted = 0;
 		moments = flashes = coveredSteps = 0;
 		ditherFloorStarved = 0;
 		lastCutSeconds = -1.0;
@@ -1530,6 +1531,18 @@ namespace SourceResolution
 		lastCutSeconds = cutSeconds;
 		// A deferred confirmation: the frames analysed since the cut belong to the new shot.
 		for (auto it = window.rbegin(); it != window.rend() && it->seconds >= cutSeconds - 1e-9; ++it)
+			it->shot = shot;
+	}
+
+	void Tracker::NoteFadeBoundaryCompleted(double boundarySeconds)
+	{
+		++shot;
+		++fadeBoundariesCompleted;
+		haveLastNative = false;
+		streak = 0;
+		streakDetail.clear();
+		cutJudge.motion = (std::max)(cutJudge.motion, settings.cutMotionAfterCut);
+		for (auto it = window.rbegin(); it != window.rend() && it->seconds >= boundarySeconds - 1e-9; ++it)
 			it->shot = shot;
 	}
 
@@ -1619,12 +1632,14 @@ namespace SourceResolution
 			covered = ev.covered;
 		}
 		const double motionBefore = cutJudge.motion;
-		bool strong = false, nearMiss = false;
+		bool strong = false, nearMiss = false, fadeBoundaryConfirmed = false;
 		if (covered)
 		{
 			++coveredSteps;
 			strong = distributionMoved && ev.cut &&
 				((decorrelation >= s.cutDecorrelation && jump >= s.cutJump) || decorrelation >= s.coveredAlone);
+			fadeBoundaryConfirmed = !strong && !ev.cut && ev.fadeBoundaryCompleted &&
+				(decorrelation >= s.cutDecorrelation || distributionMoved);
 		}
 		else
 		{
@@ -1632,7 +1647,11 @@ namespace SourceResolution
 			nearMiss = distributionMoved && !strong && (!distributionUnknown && (moved < 0.0 || moved >= s.nearDistributionMinimum)) &&
 				NearRule(decorrelation, jump, motionBefore, s);
 		}
-		if (strong || nearMiss)
+		if (fadeBoundaryConfirmed)
+		{
+			NoteFadeBoundaryCompleted(seconds);
+		}
+		else if (strong || nearMiss)
 		{
 			cutJudge.motion = (std::max)(cutJudge.motion, s.cutMotionAfterCut);
 			if (strong)

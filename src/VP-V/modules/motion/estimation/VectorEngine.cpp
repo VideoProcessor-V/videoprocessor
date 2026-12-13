@@ -80,6 +80,7 @@ namespace VpMotion
 			f.opticalFlow = e.motionOpticalFlow;
 			f.lowLatency = e.motionLowLatency;
 			f.lowLatencyNoVectors = e.motionLowLatencyNoVectors;
+			f.latencyMode = e.motionLatencyMode;
 			const ProducerSnapshot producerSnap = SnapshotProducer(e.motionProducer);
 			f.producerRunning = producerSnap.running;
 			f.producerRecovering = producerSnap.recovering;
@@ -224,8 +225,16 @@ namespace VpMotion
 		// (competitive stays motion-free).
 		const OnDemand::Setting onDemand = hostOnDemandKnown_ ? hostOnDemand_ : in.onDemand;
 		SetOnDemandSetting(onDemand);
+		const VpSkeleton::Admission::LatencyMode effLatencyMode =
+			(in.hasLatencyMode || in.latencyMode != VpSkeleton::Admission::LatencyMode::Standard || !hostLatencyModeKnown_)
+			? in.latencyMode
+			: (!life.lowLatency && hostLatencyMode_ == VpSkeleton::Admission::LatencyMode::Competitive
+				? VpSkeleton::Admission::LatencyMode::Standard
+				: hostLatencyMode_);
+		motionLatencyMode = effLatencyMode;
+		SetLatencyMode(effLatencyMode);
 		life.queueAheadCapacity = queueAheadCapacity.load(std::memory_order_acquire);
-		life.onDemandWanted = OnDemand::Wanted(onDemand, life.lowLatency, life.queueAheadCapacity);
+		life.onDemandWanted = OnDemand::Wanted(onDemand, life.lowLatency, life.queueAheadCapacity, effLatencyMode);
 		const ProducerPlan::LifecycleOutput act = ProducerPlan::Lifecycle(life);
 		if (act.action == ProducerPlan::Action::Start)
 		{
@@ -506,6 +515,10 @@ namespace VpMotion
 		// "camera fit needs the optical-flow seed" status shows; the "motion engine" entry names it).
 		const bool cameraWanted = cameraFitWanted_.load(std::memory_order_acquire) || input.wants[cameraFit];
 		motionOpticalFlow = facts.opticalFlow;   // this frame's setting (PlanProducer refreshes it too)
+		hostLatencyMode_ = input.latencyMode;
+		hostLatencyModeKnown_ = true;
+		motionLatencyMode = input.latencyMode;
+		SetLatencyMode(input.latencyMode);
 		const bool cameraGatedBase = cameraWanted && (!motionOpticalFlow ||
 			(motionProducerStartRetry.Recovering() && now < motionProducerStartRetry.RetryAtMs()));
 		motionCameraGated = cameraGatedBase;
@@ -1233,6 +1246,8 @@ namespace VpMotion
 				engine.motionProducerStopLogged = false;
 				engine.motionProducerStartRetry = MotionAhead::ProducerRecovery();
 				engine.NoteFlowSourceSize(0, 0, 0, 0);
+				engine.activeEstimatePixels_ = 0;
+				engine.lastMatcherGpuPassMs_ = 0.0;
 				engine.ReleaseAheadRingVram();
 				engine.ReleaseSustainRateFallback();   // D3 #2: release sustain fallback on producer teardown / GPU release
 				if (producer)
@@ -1349,6 +1364,8 @@ namespace VpMotion
 			fields_[i] = FieldRecord();
 		snapshotOfFrom_ = 0;
 		eraFirstFrom_ = 0;
+		activeEstimatePixels_ = 0;
+		lastMatcherGpuPassMs_ = 0.0;
 		ReleaseSustainRateFallback();
 	}
 
@@ -2583,6 +2600,11 @@ namespace VpMotion
 	void VectorEngine::BindMatcher(const IMatcherView* matcher)
 	{
 		matcher_ = matcher;
+		if (matcher == nullptr)
+		{
+			activeEstimatePixels_ = 0;
+			lastMatcherGpuPassMs_ = 0.0;
+		}
 	}
 
 	void VectorEngine::SetQueueWindowBoard(const VpSkeleton::QueueWindowBoard* board)
@@ -2619,6 +2641,28 @@ namespace VpMotion
 	void VectorEngine::SetOnDemandSetting(OnDemand::Setting s)
 	{
 		onDemandSetting_.store(static_cast<unsigned char>(s), std::memory_order_release);
+	}
+
+	void VectorEngine::SetLatencyMode(VpSkeleton::Admission::LatencyMode mode)
+	{
+		latencyMode_.store(static_cast<unsigned char>(mode), std::memory_order_release);
+	}
+
+	void VectorEngine::NoteMatcherGpuPassMs(double gpuMs, uint64_t activePixels, bool fromAheadSlot)
+	{
+		if (activePixels > 0)
+			activeEstimatePixels_ = activePixels;
+		const bool freshGpuSample = (gpuMs > 0.0 && std::isfinite(gpuMs));
+		lastMatcherGpuPassMs_ = freshGpuSample ? gpuMs : 0.0;
+		if (freshGpuSample && !fromAheadSlot && laneAhead_ && laneAhead_->work)
+			laneAhead_->work->NoteGpuPairMs(gpuMs);
+		if (laneAhead_)
+		{
+			LaneAhead::Input cur = laneAhead_->engine.Facts();
+			cur.activePixels = activeEstimatePixels_;
+			cur.estimateIsGpuTimed = freshGpuSample;
+			laneAhead_->engine.SetFacts(cur, laneAhead_->engine.SourceFrame());
+		}
 	}
 
 	// ---- CFA-3B: P3 made once per queued pair in the post-present slot ------------------------------------------------------------
@@ -2718,8 +2762,11 @@ namespace VpMotion
 		LaneAhead::ParseKey(key.c_str(), in.key);
 		in.autoAccepted = LaneAhead::kAutoAccepted;
 		in.lowLatency = motionLowLatency;
+		in.competitive = (motionLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive);
 		in.matcherActive = LaneAhead::MatcherRunsForSlot(laneDejudderPresent_, laneDejudderAcquiring_, motionLowLatency,
-			queueAheadCapacity.load(std::memory_order_acquire), originalPathway);
+			queueAheadCapacity.load(std::memory_order_acquire), originalPathway, motionLatencyMode);
+		in.activePixels = activeEstimatePixels_;
+		in.estimateIsGpuTimed = (lastMatcherGpuPassMs_ > 0.0);
 		const std::shared_ptr<MotionAhead::Producer> producer = LoopProducer();
 		in.producerRunning = producer && producer->Running();
 		const VpSkeleton::QueueWindowBoard* board = queueBoard_.load(std::memory_order_acquire);

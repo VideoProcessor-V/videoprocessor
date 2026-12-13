@@ -856,6 +856,7 @@ namespace Vpv
 			bool sceneCacheFlash = false, sceneCacheCutPossible = false, sceneCacheConfirmed = false, sceneCacheLate = false, sceneCacheHere = false;
 			float sceneCacheStrength = 0.0f;
 			float sceneCacheFadeKeep = -1.0f;   // U7 v3: the frame's history keep (FrameAnalysis::Scene::fadeKeep)
+			bool sceneCacheFadeBoundaryCompleted = false;
 			std::atomic<uint64_t> sceneFadePartial{ 0 };   // U7 v3: fades classified with a history keep below 1 (partial reset, no restart)
 			// U7 v2 (CutFadeJudge sequence law, U7-accuracy): the tracker over this renderer's P4 records in frame order, the newest frame it
 			// holds (with a fingerprint of that record, so a frame number reused after a seek re-primes it) and the recent verdicts by frame
@@ -869,6 +870,9 @@ namespace Vpv
 				bool deliveredOwn = false;            // this frame's own cut went out with its group (confirmed at its publish)
 				bool deliveredLate = false;           // this frame's own cut went out late, with a later frame's group
 				bool carriesLate = false;             // this frame's group carries an earlier frame's late cut (a re-fill keeps it)
+				bool deliveredFadeOwn = false;        // this frame's own completed fade boundary went out with its group
+				bool deliveredFadeLate = false;       // this frame's own completed fade boundary went out late, with a later frame's group
+				bool carriesFadeLate = false;         // this frame's group carries an earlier frame's late completed fade boundary
 				bool provisionalCut = false;          // provisional verdict had v.cut == true (cleared on confirmation; counted if withdrawn)
 			};
 			static constexpr size_t kSceneVerdicts = 16;
@@ -1067,6 +1071,9 @@ namespace Vpv
 				n.deliveredOwn = samePicture && n.deliveredOwn;   // the same picture again keeps its delivery
 				n.deliveredLate = samePicture && n.deliveredLate;
 				n.carriesLate = samePicture && n.carriesLate;
+				n.deliveredFadeOwn = samePicture && n.deliveredFadeOwn;
+				n.deliveredFadeLate = samePicture && n.deliveredFadeLate;
+				n.carriesFadeLate = samePicture && n.carriesFadeLate;
 				n.provisionalCut = false;
 				n.used = true;
 				n.seq = s;
@@ -2075,6 +2082,17 @@ namespace Vpv
 			renderMs = b.renderMs;
 			budgetMs = b.budgetMs;
 			measured = b.measured;
+			return true;
+		}
+		bool SkeletonModule::LastFrameRenderMsOf(const void* host, double& lastRenderMs) const
+		{
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			if (!st)
+				return false;
+			const double ms = st->budgetFeed.LastFrameRenderMs();
+			if (!(ms > 0.0))
+				return false;
+			lastRenderMs = ms;
 			return true;
 		}
 		const VpSkeleton::OverloadState* SkeletonModule::OverloadStateOf(const void* host) const
@@ -3633,6 +3651,7 @@ namespace Vpv
 				out.cut = v.cut;
 				out.cutPossible = v.candidate;
 				out.flash = v.flash;
+				out.fadeBoundaryCompleted = v.fadeBoundaryCompleted;
 				out.confirmed = v.confirmed;
 				out.gridLaw = v.gridLaw;
 				out.cutStrength = v.strength;
@@ -3700,6 +3719,7 @@ namespace Vpv
 					scene.confirmed = st.sceneCacheConfirmed;
 					scene.cutStrength = st.sceneCacheStrength;
 					scene.fadeKeep = st.sceneCacheFadeKeep;
+					scene.fadeBoundaryCompleted = st.sceneCacheFadeBoundaryCompleted;
 					cached = true;
 				}
 			}
@@ -3747,6 +3767,7 @@ namespace Vpv
 					f.confirmed = true;
 					f.cut = own.v.cut;
 					f.flash = own.v.flash;
+					f.fadeBoundaryCompleted = own.v.fadeBoundaryCompleted;
 					f.cutPossible = own.v.candidate;
 					f.cutStrength = own.v.strength;
 				}
@@ -3839,10 +3860,63 @@ namespace Vpv
 					st.sceneHasFilled = true;
 					st.sceneLastFilled = seq;   // a seek back (far below the newest) starts the search over
 				}
+				bool fadeLate = false;
+				if (ownSlot && own.carriesFadeLate)
+				{
+					fadeLate = true;
+				}
+				else if (ahead)
+				{
+					const uint64_t d = seq - 1;
+					HostState::SceneVerdictSlot& c = st.sceneVerdicts[d % HostState::kSceneVerdicts];
+					if (d >= 1 && c.used && c.seq == d && c.v.known && c.v.confirmed && c.v.fadeBoundaryCompleted &&
+						!c.deliveredFadeOwn && !c.deliveredFadeLate)
+					{
+						bool claim = prevRendered;
+						if (!claim && deliveryStore != nullptr && deliveryStore->Enabled())
+						{
+							FrameAnalysis::Scene g;
+							claim = (deliveryStore->PeekScene(d, g) && g.origin == FrameAnalysis::SceneOrigin::Vp) || !deliveryStore->HasRecord(d);
+						}
+						else if (!claim)
+						{
+							claim = true;
+						}
+						if (claim && !ownSlot)
+							claim = deliveryStore != nullptr && deliveryStore->Enabled() && deliveryStore->HasRecord(seq);
+						if (claim)
+						{
+							fadeLate = true;
+							c.deliveredFadeLate = true;
+							if (ownSlot)
+								own.carriesFadeLate = true;
+						}
+					}
+				}
+				else if (seq > 1)
+				{
+					uint64_t fadeLowest = seq > HostState::kSceneVerdicts ? seq - (HostState::kSceneVerdicts - 1) : 1;
+					for (uint64_t d = fadeLowest; d < seq; ++d)
+					{
+						HostState::SceneVerdictSlot& c = st.sceneVerdicts[d % HostState::kSceneVerdicts];
+						if (c.used && c.seq == d && c.v.known && c.v.confirmed && c.v.fadeBoundaryCompleted &&
+							!c.deliveredFadeOwn && !c.deliveredFadeLate)
+						{
+							fadeLate = true;
+							c.deliveredFadeLate = true;
+							if (ownSlot)
+								own.carriesFadeLate = true;
+							break;
+						}
+					}
+				}
 				// Already delivered late with a later frame (that frame was filled first): not delivered again here.
 				const bool now = f.confirmed && f.cut && !(ownSlot && own.deliveredLate);
 				if (now && ownSlot)
 					own.deliveredOwn = true;
+				const bool fadeNow = f.confirmed && f.fadeBoundaryCompleted && !(ownSlot && own.deliveredFadeLate);
+				if (fadeNow && ownSlot)
+					own.deliveredFadeOwn = true;
 				scene.cut = now || late;
 				scene.cutLate = late;
 				scene.cutHere = f.cut;
@@ -3852,6 +3926,7 @@ namespace Vpv
 				scene.confirmed = f.confirmed;
 				scene.cutStrength = f.cutStrength;
 				scene.fadeKeep = f.fadeKeep;   // U7 v3: 1 on a frame that is no fade
+				scene.fadeBoundaryCompleted = fadeNow || fadeLate;
 				if (f.fade && f.fadeKeep < 1.0f)
 					st.sceneFadePartial.fetch_add(1, std::memory_order_relaxed);
 				if (!ahead)   // MUST-7: the cache is the render frame's (one frame's classification); an ahead fill never overwrites it
@@ -3867,6 +3942,7 @@ namespace Vpv
 					st.sceneCacheConfirmed = scene.confirmed;
 					st.sceneCacheStrength = scene.cutStrength;
 					st.sceneCacheFadeKeep = scene.fadeKeep;
+					st.sceneCacheFadeBoundaryCompleted = scene.fadeBoundaryCompleted;
 				}
 			}
 			if (answer)
@@ -3881,6 +3957,7 @@ namespace Vpv
 				answer->confirmed = scene.confirmed;
 				answer->cutStrength = scene.cutStrength;
 				answer->fadeKeep = scene.fadeKeep;
+				answer->fadeBoundaryCompleted = scene.fadeBoundaryCompleted;
 			}
 			if (cached)
 				st.sceneCacheHits.fetch_add(1, std::memory_order_relaxed);
@@ -3910,7 +3987,7 @@ namespace Vpv
 						if (!store->PeekScene(d, old) || old.origin != FrameAnalysis::SceneOrigin::Vp || old.confirmed)
 							continue;
 						// st.sceneMutex is held (sceneLock, MUST-8).
-						const HostState::SceneVerdictSlot& slot = st.sceneVerdicts[d % HostState::kSceneVerdicts];
+						HostState::SceneVerdictSlot& slot = st.sceneVerdicts[d % HostState::kSceneVerdicts];
 						if (!(slot.used && slot.seq == d && slot.v.known && slot.v.confirmed))
 							continue;
 						const VpUnit::CutFadeJudge::CutVerdict v = slot.v;
@@ -3918,6 +3995,11 @@ namespace Vpv
 						old.flash = v.flash;
 						old.cutPossible = v.candidate;
 						old.cutStrength = v.strength;
+						if (v.fadeBoundaryCompleted && !slot.deliveredFadeLate)
+						{
+							old.fadeBoundaryCompleted = true;
+							slot.deliveredFadeOwn = true;
+						}
 						old.confirmed = true;
 						if (store->PublishScene(d, old))
 							st.sceneRepublished.fetch_add(1, std::memory_order_relaxed);
@@ -3985,6 +4067,7 @@ namespace Vpv
 					a.confirmed = scene.confirmed;
 					a.cutStrength = scene.cutStrength;
 					a.fadeKeep = scene.fadeKeep;
+					a.fadeBoundaryCompleted = scene.fadeBoundaryCompleted;
 					a.from = SceneAnswer::From::Store;
 					st->sceneStoreReads.fetch_add(1, std::memory_order_relaxed);
 					return a;

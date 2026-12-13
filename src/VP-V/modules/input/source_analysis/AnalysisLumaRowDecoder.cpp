@@ -142,8 +142,13 @@ namespace
 			(source.range == AnalysisLumaRange::Limited && !nominalLim);
 	}
 
-	bool ReadR12BPixelRaw12(const uint8_t* source, int x, // PRECISION-OK WIRE-BYTES: raw packed R12B byte buffer input
-		uint16_t& red, uint16_t& green, uint16_t& blue)
+	uint16_t ScaleLimited12To10(uint16_t value)
+	{
+		return Clamp10(static_cast<int>((static_cast<uint32_t>(value) + 2U) >> 2)); // PRECISION-OK WIRE-BYTES: 12-bit limited RGB carrier to 10-bit analysis axis
+	}
+
+	bool ReadR12BPixel(const uint8_t* source, int x, // PRECISION-OK WIRE-BYTES: raw packed R12B byte buffer input
+		uint16_t& red, uint16_t& green, uint16_t& blue, bool limitedLevels = false)
 	{
 		const uint8_t* block = source + static_cast<size_t>(x / 8) * 36;
 		auto byte = [block](int word, int index) noexcept
@@ -201,25 +206,28 @@ namespace
 			blue = high(8, 1) | (static_cast<uint16_t>(byte(8, 0)) << 4);
 			break;
 		}
+		red = limitedLevels ? ScaleLimited12To10(red) : Round12To10(red);
+		green = limitedLevels ? ScaleLimited12To10(green) : Round12To10(green);
+		blue = limitedLevels ? ScaleLimited12To10(blue) : Round12To10(blue);
 		return true;
 	}
 
 	bool ReadRgb10(const AnalysisLumaSource& source, int x, int y,
-		uint16_t& red, uint16_t& green, uint16_t& blue, bool limitedScale = false)
+		uint16_t& red, uint16_t& green, uint16_t& blue, bool limitedLevels = false)
 	{
 		const uint8_t* row = source.data + static_cast<size_t>(y) * source.rowBytes;
 		const uint8_t* pixel = row + static_cast<size_t>(x) * 4; // PRECISION-OK WIRE-BYTES: raw packed BGRA/RGBA byte buffer input
 		switch (source.encoding)
 		{
 		case VideoFrameEncoding::BGRA_8BIT:
-			blue = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[0]) << 2) : Expand8To10(pixel[0]);
-			green = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[1]) << 2) : Expand8To10(pixel[1]);
-			red = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[2]) << 2) : Expand8To10(pixel[2]);
+			blue = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[0]) << 2) : Expand8To10(pixel[0]);
+			green = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[1]) << 2) : Expand8To10(pixel[1]);
+			red = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[2]) << 2) : Expand8To10(pixel[2]);
 			return true;
 		case VideoFrameEncoding::ARGB_8BIT:
-			red = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[1]) << 2) : Expand8To10(pixel[1]);
-			green = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[2]) << 2) : Expand8To10(pixel[2]);
-			blue = limitedScale ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[3]) << 2) : Expand8To10(pixel[3]);
+			red = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[1]) << 2) : Expand8To10(pixel[1]);
+			green = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[2]) << 2) : Expand8To10(pixel[2]);
+			blue = limitedLevels ? static_cast<uint16_t>(static_cast<uint16_t>(pixel[3]) << 2) : Expand8To10(pixel[3]);
 			return true;
 		case VideoFrameEncoding::R210:
 		{
@@ -260,20 +268,13 @@ namespace
 				green = static_cast<uint16_t>(pair[6] | ((pair[7] & 0x0f) << 8));
 				blue = static_cast<uint16_t>((pair[7] >> 4) | (pair[8] << 4));
 			}
-			red = limitedScale ? static_cast<uint16_t>(red >> 2) : Round12To10(red);
-			green = limitedScale ? static_cast<uint16_t>(green >> 2) : Round12To10(green);
-			blue = limitedScale ? static_cast<uint16_t>(blue >> 2) : Round12To10(blue);
+			red = limitedLevels ? ScaleLimited12To10(red) : Round12To10(red);
+			green = limitedLevels ? ScaleLimited12To10(green) : Round12To10(green);
+			blue = limitedLevels ? ScaleLimited12To10(blue) : Round12To10(blue);
 			return true;
 		}
 		case VideoFrameEncoding::R12B:
-		{
-			if (!ReadR12BPixelRaw12(row, x, red, green, blue))
-				return false;
-			red = limitedScale ? static_cast<uint16_t>(red >> 2) : Round12To10(red);
-			green = limitedScale ? static_cast<uint16_t>(green >> 2) : Round12To10(green);
-			blue = limitedScale ? static_cast<uint16_t>(blue >> 2) : Round12To10(blue);
-			return true;
-		}
+			return ReadR12BPixel(row, x, red, green, blue, limitedLevels);
 		default:
 			return false;
 		}
@@ -474,7 +475,8 @@ bool VpvAnalysisLumaSource::SampleUnchecked(int x, int y, AnalysisLumaSample& re
 	if (!limitedDomain && !r10SdrTunnel && !nonNominalRgbRange)
 		return AnalysisLumaSource::Sample(x, y, result);
 
-	const bool limitedRgb = !FullRangeLevels();
+	const bool limitedRgb = (format == AnalysisLumaFormat::SdrTunnelRgb && range == AnalysisLumaRange::Limited) ||
+		(format != AnalysisLumaFormat::SdrTunnelRgb && !FullRangeLevels());
 	uint16_t red = 0;
 	uint16_t green = 0;
 	uint16_t blue = 0;
@@ -793,9 +795,10 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 	if (format == AnalysisLumaFormat::NativeRgb)
 	{
 		// Sample()'s luma arithmetic without the chroma, honouring FullRangeLevels().
+		const bool fullLevels = FullRangeLevels();
 		const bool bt2020 = colorspace == ColorSpace::BT_2020;
 		const bool bt601 = limitedDomain && IsBt601(colorspace); // VP-V DIV-AN-01; Bill: BT.709
-		const bool limitedRgb = !FullRangeLevels();
+		const bool limitedRgb = !fullLevels;
 		uint16_t red = 0, green = 0, blue = 0;
 		if (limitedRgb && !NominalLimitedNativeRgb(encoding))
 		{
@@ -862,6 +865,8 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 			}
 			return true;
 		}
+		if (fullLevels)
+		{
 		const FullRgbCoefficients& f = bt2020 ? BT2020_FULL : (bt601 ? BT601_FULL : BT709_FULL);
 		const bool mapLimited = limitedDomain;
 		auto fullLuma = [&f, mapLimited](int64_t r, int64_t g, int64_t b)
@@ -890,6 +895,7 @@ bool VpvAnalysisLumaSource::SampleLumaRow(int x0, int y, int count, uint16_t* ou
 			out[i] = fullLuma(red, green, blue);
 		}
 		return true;
+		}
 	}
 	AnalysisLumaSample sample;
 	for (int i = 0; i < count; ++i)
@@ -1084,12 +1090,22 @@ VpvPreparedAnalysisFrame VpvPrepareAnalysisFrame(
 		}
 		result.sourceOwner = input.nativeOwner;
 		NativeContract(result, input.encoding);
-		if (nativeRgb)
+		if (input.sourceSampleRangeOverride == VideoFrameSampleRange::FULL ||
+			input.sourceSampleRangeOverride == VideoFrameSampleRange::LIMITED)
+		{
+			result.sampleRange = input.sourceSampleRangeOverride;
+		}
+		else if (nativeRgb)
 		{
 			if (input.sourceRangeOverride == AnalysisLumaRange::Full)
 				result.sampleRange = VideoFrameSampleRange::FULL;
 			else if (input.sourceRangeOverride == AnalysisLumaRange::Limited)
 				result.sampleRange = VideoFrameSampleRange::LIMITED;
+		}
+		if (nativeYuv)
+		{
+			backing.fullRangeYuv = input.vpLimitedDomain &&
+				result.sampleRange == VideoFrameSampleRange::FULL;
 		}
 	}
 

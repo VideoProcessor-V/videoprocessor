@@ -26,6 +26,29 @@ namespace Vpv
 		using HostPathwaySink = void (*)(const void* host, bool original);
 		void SetHostPathwaySink(HostPathwaySink sink);
 		void NotifyHostPathway(const void* host, bool original);
+		inline bool HandleSyncModuleCommand(
+			const char* module,
+			const char* command,
+			bool unattachedLocked,
+			const void* host,
+			bool& outCommandRecognized,
+			bool& outIsOriginalPath)
+		{
+			outCommandRecognized = false;
+			outIsOriginalPath = true;
+			if (!module || !command || std::string(module) != "vp")
+				return false;
+			const std::string cmd(command);
+			if (cmd != "sync_running_pathway:original" && cmd != "sync_running_pathway:vpv")
+				return false;
+			outCommandRecognized = true;
+			if (unattachedLocked)
+				return false;
+			outIsOriginalPath = (cmd == "sync_running_pathway:original");
+			Store(outIsOriginalPath);
+			NotifyHostPathway(host, outIsOriginalPath);
+			return true;
+		}
 		// Latches from a configuration file's pathway ([vpv] then [vprenderer], as the renderer reads it) when nothing is
 		// latched yet; a file that does not load latches nothing. Returns Original().
 		bool LatchFromConfigurationFile(const std::string& path);

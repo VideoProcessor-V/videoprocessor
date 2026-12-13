@@ -700,7 +700,7 @@ namespace Vpv
 			st.indicator = indicator;
 			st.lastFieldNoted = latest;
 			st.liveLabelsGpu = st.cam.LabelsGpu();
-			st.liveFit = st.cam.Fit();
+			st.liveFit = st.cam.ActiveProfileFit();
 			if (st.haveTiming && st.core)
 				st.core->SetTimingFacts(st.timing);
 			st.liveBuilt = true;
@@ -943,7 +943,7 @@ namespace Vpv
 			const bool aheadWanted = fitWanted && cam.AheadFit() && !deterministic;
 			st->aheadDeterministic = fitWanted && cam.AheadFit() && deterministic;
 			if (st->liveBuilt && (st->fitWanted != fitWanted || st->guideWanted != guideWanted || st->labelsWanted != labelsWanted ||
-				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu() || !(st->liveFit == cam.Fit())))
+				st->aheadWanted != aheadWanted || st->gpu != gpu || st->liveLabelsGpu != cam.LabelsGpu() || !(st->liveFit == cam.ActiveProfileFit())))
 				ReleaseLive(*st);   // rebuilt at the next frame over the new wants
 			st->fitWanted = fitWanted;
 			st->guideWanted = guideWanted;
@@ -984,7 +984,7 @@ namespace Vpv
 				settings.aheadFit = aheadWanted;
 				settings.fit.cpuLabels = !cam.LabelsGpu();
 				// camera_fit_*: the fitter refinements, default off; shown on the status line while on.
-				const Vpv::Camera::FitSwitches fs = cam.Fit();
+				const Vpv::Camera::FitSwitches fs = cam.ActiveProfileFit();
 				settings.fit.waterBlockExclude = fs.waterExclude;
 				settings.fit.dynTexture = fs.dynTexture;
 				settings.fit.staticCamera = fs.staticCamera;

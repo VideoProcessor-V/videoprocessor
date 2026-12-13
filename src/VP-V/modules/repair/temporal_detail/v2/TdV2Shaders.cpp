@@ -230,6 +230,8 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 			const double fb0 = symCorr(tFine, rFine, tBase, rBase, 0);
 
 			std::string s;
+			s += VpvGpu::DefineInt("TD_HAS_TOP_SIGMA", 0);
+			s += VpvGpu::Define("TD_SIGMA_H", 0.5);
 			s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
 			s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
 			s += VpvGpu::DefineInt("TD_RAD_LOW",  rLow);
@@ -261,6 +263,65 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 		return CachedBandTapsHeader();
 	}
 
+	std::string BuildBandTapsHeader(double hBandTopSigma)
+	{
+		const double effTop = ClampHBandTopSigma(hBandTopSigma);
+		if (!(effTop > 0.0))
+			return CachedBandTapsHeader();
+
+		const auto tTop  = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+		const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+		const auto tBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const auto tLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
+		const int rTop  = static_cast<int>(tTop.size() / 2);
+		const int rFine = static_cast<int>(tFine.size() / 2);
+		const int rBase = static_cast<int>(tBase.size() / 2);
+		const int rLow  = static_cast<int>(tLow.size() / 2);
+
+		auto symCorr = [](const std::vector<double>& a, int ra, const std::vector<double>& b, int rb, int d) -> double {
+			double acc = 0.0;
+			for (int k = -ra; k <= ra; ++k)
+			{
+				const int kb = k + d;
+				if (kb >= -rb && kb <= rb)
+					acc += a[static_cast<size_t>(k + ra)] * b[static_cast<size_t>(kb + rb)];
+			}
+			return acc;
+		};
+		const double ff0 = symCorr(tFine, rFine, tFine, rFine, 0);
+		const double bb0 = symCorr(tBase, rBase, tBase, rBase, 0);
+		const double fb0 = symCorr(tFine, rFine, tBase, rBase, 0);
+
+		std::string s;
+		s += VpvGpu::DefineInt("TD_HAS_TOP_SIGMA", 1);
+		s += VpvGpu::DefineInt("TD_RAD_TOP", rTop);
+		s += VpvGpu::Define("TD_SIGMA_H", effTop > 0.5 ? effTop : 0.5);
+		s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
+		s += VpvGpu::DefineInt("TD_RAD_BASE", rBase);
+		s += VpvGpu::DefineInt("TD_RAD_LOW",  rLow);
+		s += VpvGpu::ConstArray("TD_TAP_TOP", static_cast<int>(tTop.size()),
+			[&](int i) { return tTop[static_cast<size_t>(i)]; });
+		s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
+			[&](int i) { return tFine[static_cast<size_t>(i)]; });
+		s += VpvGpu::ConstArray("TD_TAP_BASE", static_cast<int>(tBase.size()),
+			[&](int i) { return tBase[static_cast<size_t>(i)]; });
+		s += VpvGpu::ConstArray("TD_TAP_LOW", static_cast<int>(tLow.size()),
+			[&](int i) { return tLow[static_cast<size_t>(i)]; });
+		for (int d = 0; d < 4; ++d)
+		{
+			const std::string kFF = "TD_AC_FF" + std::to_string(d);
+			const std::string kBB = "TD_AC_BB" + std::to_string(d);
+			const std::string kFB = "TD_AC_FB" + std::to_string(d);
+			const std::string kF  = "TD_TAP_F" + std::to_string(d);
+			s += VpvGpu::Define(kFF.c_str(), symCorr(tFine, rFine, tFine, rFine, d));
+			s += VpvGpu::Define(kBB.c_str(), symCorr(tBase, rBase, tBase, rBase, d));
+			s += VpvGpu::Define(kFB.c_str(), symCorr(tFine, rFine, tBase, rBase, d));
+			s += VpvGpu::Define(kF.c_str(), (d <= rFine) ? tFine[static_cast<size_t>(rFine + d)] : 0.0);
+		}
+		s += VpvGpu::Define("TD_DEN_M", ff0 * ff0 - 2.0 * fb0 * fb0 + bb0 * bb0);
+		return s;
+	}
+
 	// Build exact CPU-supplied U2 VpUnit::BandFromBase half-resolution tap arrays for compact RealTime (L, D3).
 	const std::string& CachedHalfBandTapsHeader()
 	{
@@ -290,6 +351,7 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 	}
 
 	// Build exact fine-band tap array only (for compact RealTime full-res (M, H) and Layer-4 TdGuardPort).
+	// CachedFineTapHeader() keeps TD_HAS_TOP_SIGMA=0 (leaving 4:2:0 TdV2ChromaGpu untouched).
 	const std::string& CachedFineTapHeader()
 	{
 		static const std::string cached = []() -> std::string {
@@ -306,6 +368,8 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 				return acc;
 			};
 			std::string s;
+			s += VpvGpu::DefineInt("TD_HAS_TOP_SIGMA", 0);
+			s += VpvGpu::Define("TD_SIGMA_H", 0.5);
 			s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
 			s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
 				[&](int i) { return tFine[static_cast<size_t>(i)]; });
@@ -324,6 +388,45 @@ vec2 td_sample_half_ld3(sampler2D halfTex, ivec2 p, ivec4 halfActive)
 	std::string BuildFineTapHeader()
 	{
 		return CachedFineTapHeader();
+	}
+
+	std::string BuildFineTapHeader(double hBandTopSigma)
+	{
+		const double effTop = ClampHBandTopSigma(hBandTopSigma);
+		if (!(effTop > 0.0))
+			return CachedFineTapHeader();
+
+		const auto tTop  = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+		const auto tFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+		const int rTop  = static_cast<int>(tTop.size() / 2);
+		const int rFine = static_cast<int>(tFine.size() / 2);
+		auto symCorr = [](const std::vector<double>& a, int ra, int d) -> double {
+			double acc = 0.0;
+			for (int k = -ra; k <= ra; ++k)
+			{
+				const int kb = k + d;
+				if (kb >= -ra && kb <= ra)
+					acc += a[static_cast<size_t>(k + ra)] * a[static_cast<size_t>(kb + ra)];
+			}
+			return acc;
+		};
+		std::string s;
+		s += VpvGpu::DefineInt("TD_HAS_TOP_SIGMA", 1);
+		s += VpvGpu::DefineInt("TD_RAD_TOP", rTop);
+		s += VpvGpu::Define("TD_SIGMA_H", effTop > 0.5 ? effTop : 0.5);
+		s += VpvGpu::DefineInt("TD_RAD_FINE", rFine);
+		s += VpvGpu::ConstArray("TD_TAP_TOP", static_cast<int>(tTop.size()),
+			[&](int i) { return tTop[static_cast<size_t>(i)]; });
+		s += VpvGpu::ConstArray("TD_TAP_FINE", static_cast<int>(tFine.size()),
+			[&](int i) { return tFine[static_cast<size_t>(i)]; });
+		for (int d = 0; d < 4; ++d)
+		{
+			const std::string kFF = "TD_AC_FF" + std::to_string(d);
+			const std::string kF  = "TD_TAP_F" + std::to_string(d);
+			s += VpvGpu::Define(kFF.c_str(), symCorr(tFine, rFine, d));
+			s += VpvGpu::Define(kF.c_str(), (d <= rFine) ? tFine[static_cast<size_t>(rFine + d)] : 0.0);
+		}
+		return s;
 	}
 
 	// Build exact half-res Gaussian semigroup complement taps for kBandMemo D3 = L - G(kSigmaLow):
@@ -1438,7 +1541,11 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 }
 
 int center = lx + TD_RAD_LOW;
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+float accTop = 0.0;
+#else
 float srcVal = td_sh_h[ly][center];
+#endif
 float accFine = 0.0;
 float accBase = 0.0;
 float accLow = 0.0;
@@ -1450,9 +1557,17 @@ for (int k = -TD_RAD_LOW; k <= TD_RAD_LOW; ++k)
         accBase += TD_TAP_BASE[k + TD_RAD_BASE] * v;
     if (abs(k) <= TD_RAD_FINE)
         accFine += TD_TAP_FINE[k + TD_RAD_FINE] * v;
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+    if (abs(k) <= TD_RAD_TOP)
+        accTop += TD_TAP_TOP[k + TD_RAD_TOP] * v;
+#endif
 }
 
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+imageStore(band_tmp_h, p, vec4(accFine, accBase, accLow, accTop));
+#else
 imageStore(band_tmp_h, p, vec4(accFine, accBase, accLow, srcVal));
+#endif
 )GLSL";
 
 	extern const char* const kPass1BandVHeader = R"GLSL(
@@ -1495,7 +1610,11 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 }
 
 int center = ly + TD_RAD_LOW;
-float srcVal = td_sh_v[center][lx].w;
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+float topSrc = 0.0;
+#else
+float topSrc = td_sh_v[center][lx].w;
+#endif
 float gFine = 0.0;
 float gBase = 0.0;
 float gLow = 0.0;
@@ -1507,11 +1626,15 @@ for (int k = -TD_RAD_LOW; k <= TD_RAD_LOW; ++k)
         gBase += TD_TAP_BASE[k + TD_RAD_BASE] * v.y;
     if (abs(k) <= TD_RAD_FINE)
         gFine += TD_TAP_FINE[k + TD_RAD_FINE] * v.x;
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+    if (abs(k) <= TD_RAD_TOP)
+        topSrc += TD_TAP_TOP[k + TD_RAD_TOP] * v.w;
+#endif
 }
 
 float bL  = gBase;
 float bM  = gFine - bL;
-float bH  = srcVal - gFine;
+float bH  = topSrc - gFine;
 float bD3 = bL - gLow;
 imageStore(bands_out, p, vec4(bL, bM, bH, bD3));
 )GLSL";
@@ -1718,6 +1841,32 @@ for (int idx = tid; idx < hN; idx += 256)
 memoryBarrierShared();
 barrier();
 
+int cyCenter = ly + TD_RAD_FINE;
+float gFine = 0.0;
+for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+    gFine += TD_TAP_FINE[k + TD_RAD_FINE] * td_sh_f1[cyCenter + k][lx];
+
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+barrier();
+for (int idx = tid; idx < hN; idx += 256)
+{
+    int ty = idx / 16;
+    int tx = idx % 16;
+    int c = tx + TD_RAD_FINE;
+    float accTop = 0.0;
+    for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+        accTop += TD_TAP_TOP[k + TD_RAD_TOP] * td_sh_f0[ty][c + k];
+    td_sh_f1[ty][tx] = accTop;
+}
+memoryBarrierShared();
+barrier();
+float topSrc = 0.0;
+for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+    topSrc += TD_TAP_TOP[k + TD_RAD_TOP] * td_sh_f1[cyCenter + k][lx];
+#else
+float topSrc = td_sh_f0[cyCenter][lx + TD_RAD_FINE];
+#endif
+
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 
@@ -1727,13 +1876,7 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     return;
 }
 
-int cyCenter = ly + TD_RAD_FINE;
-float gFine = 0.0;
-for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-    gFine += TD_TAP_FINE[k + TD_RAD_FINE] * td_sh_f1[cyCenter + k][lx];
-
-float srcVal = td_sh_f0[cyCenter][lx + TD_RAD_FINE];
-imageStore(bands_mh_out, p, vec4(gFine, srcVal - gFine, 0.0, 0.0));
+imageStore(bands_mh_out, p, vec4(gFine, topSrc - gFine, 0.0, 0.0));
 )GLSL";
 
 	// ---- PASS 1C-OPT2 (Luma Fusion 2): Fused Cur Fine + 2x2 Area Downsample + 1-Pass 2D Half-Res (L, D3) ----
@@ -1844,6 +1987,32 @@ for (int idx = tid; idx < hN; idx += 256)
 memoryBarrierShared();
 barrier();
 
+int cyCenter = ly + TD_RAD_FINE;
+float gFine = TD_TAP_FINE[TD_RAD_FINE] * td_sh_f1[cyCenter][lx];
+for (int k = 1; k <= TD_RAD_FINE; ++k)
+    gFine += TD_TAP_FINE[TD_RAD_FINE + k] * (td_sh_f1[cyCenter - k][lx] + td_sh_f1[cyCenter + k][lx]);
+
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+barrier();
+for (int idx = tid; idx < hN; idx += 256)
+{
+    int ty = idx / 16;
+    int tx = idx - ty * 16;
+    int c = tx + TD_RAD_FINE;
+    float accTop = TD_TAP_TOP[TD_RAD_TOP] * td_sh_f0[ty][c];
+    for (int k = 1; k <= TD_RAD_TOP; ++k)
+        accTop += TD_TAP_TOP[TD_RAD_TOP + k] * (td_sh_f0[ty][c - k] + td_sh_f0[ty][c + k]);
+    td_sh_f1[ty][tx] = accTop;
+}
+memoryBarrierShared();
+barrier();
+float topSrc = TD_TAP_TOP[TD_RAD_TOP] * td_sh_f1[cyCenter][lx];
+for (int k = 1; k <= TD_RAD_TOP; ++k)
+    topSrc += TD_TAP_TOP[TD_RAD_TOP + k] * (td_sh_f1[cyCenter - k][lx] + td_sh_f1[cyCenter + k][lx]);
+#else
+float topSrc = td_sh_f0[cyCenter][lx + TD_RAD_FINE];
+#endif
+
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 
@@ -1853,13 +2022,7 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     return;
 }
 
-int cyCenter = ly + TD_RAD_FINE;
-float gFine = TD_TAP_FINE[TD_RAD_FINE] * td_sh_f1[cyCenter][lx];
-for (int k = 1; k <= TD_RAD_FINE; ++k)
-    gFine += TD_TAP_FINE[TD_RAD_FINE + k] * (td_sh_f1[cyCenter - k][lx] + td_sh_f1[cyCenter + k][lx]);
-
-float srcVal = td_sh_f0[cyCenter][lx + TD_RAD_FINE];
-imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(gFine, srcVal - gFine)), 0.0, 0.0));
+imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(gFine, topSrc - gFine)), 0.0, 0.0));
 )GLSL";
 
 	// kPass1Half2D: 1-pass 2D LDS half-res Gaussian (L, D3) from half_area_in.x (9.2 KB LDS, eliminates H+V split!).
@@ -2136,6 +2299,31 @@ if (lx < 8 && ly < 8)
 }
 #endif
 
+int cyCenter = ly + TD_RAD_FINE;
+float gFine = 0.0;
+for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+    gFine += TD_TAP_FINE[k + TD_RAD_FINE] * td_sh_m1[cyCenter + k][lx];
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+barrier();
+for (int idx = tid; idx < fHN; idx += 256)
+{
+    int ty = idx / 16;
+    int tx = idx % 16;
+    int c = tx + TD_RAD_FINE;
+    float accTop = 0.0;
+    for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+        accTop += TD_TAP_TOP[k + TD_RAD_TOP] * td_sh_m0[ty][c + k];
+    td_sh_m1[ty][tx] = accTop;
+}
+memoryBarrierShared();
+barrier();
+float topSrc = 0.0;
+for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+    topSrc += TD_TAP_TOP[k + TD_RAD_TOP] * td_sh_m1[cyCenter + k][lx];
+#else
+float topSrc = td_sh_m0[cyCenter][lx + TD_RAD_FINE];
+#endif
+
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 
@@ -2149,12 +2337,6 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     return;
 }
 
-int cyCenter = ly + TD_RAD_FINE;
-float gFine = 0.0;
-for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-    gFine += TD_TAP_FINE[k + TD_RAD_FINE] * td_sh_m1[cyCenter + k][lx];
-float srcVal = td_sh_m0[cyCenter][lx + TD_RAD_FINE];
-
 #if TD_MEMO_FULL_D3
 float bL = td_sh_fd0[ly + TD_RAD_FDIFF][lx + TD_RAD_FDIFF];
 #elif TD_MEMO_IS_HALF
@@ -2165,7 +2347,7 @@ float rawL = texelFetch(cur_low_band, p, 0).x;
 float bL = td_is_bad(rawL) ? 0.0 : rawL;
 #endif
 float bM = gFine - bL;
-float bH = srcVal - gFine;
+float bH = topSrc - gFine;
 
 #if TD_MEMO_COMPACT
 imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(gFine, bH)), 0.0, 0.0));
@@ -3145,7 +3327,113 @@ if (tid < 3)
 	// Inputs: cell_stats, cell_focus, motion_gate, cell_prior.
 	// Outputs: cell_weights (3*cw x ch RGBA32F), cell_diag_c (3*cw x ch RGBA32F),
 	//          td_maps (cw x 3*ch RGBA32F), cell_diag_flags (cw x ch RGBA32F).
-	extern const char* const kPass2MergeSolveHeader = R"GLSL(
+	// Shared cancellation-free FP32 Parseval H-band / DoG warp variance transfer helper (luma P2B, chroma C2B, & QualityEvidence).
+	// Factors g_t x g_t - g_f x g_f = 0.5 * (d x s + s x d) with d = g_t - g_f and s = g_t + g_f BEFORE squaring,
+	// eliminating O(1) - O(1) FP32 catastrophic cancellation all the way across sigmaTop in (0.0, 1.0).
+	extern const char* const kFineHpWarpGainHelpers = R"GLSL(
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+void td_hp_band_warp_axis(float v, out float outWW, out float outUd2, out float outUs2, out float outUds, out float outDd, out float outSs, out float outDs)
+{
+    float f = v - floor(v);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    vec4 w = vec4(0.0, 1.0 - f, f, 0.0);
+#else
+    vec4 w = td_cubic_weights(f);
+#endif
+    outWW = dot(w, w);
+    int rMax = max(TD_RAD_TOP, TD_RAD_FINE);
+    outDd = 0.0;
+    outSs = 0.0;
+    outDs = 0.0;
+    for (int k = -rMax; k <= rMax; ++k)
+    {
+        float vt = (abs(k) <= TD_RAD_TOP) ? TD_TAP_TOP[k + TD_RAD_TOP] : 0.0;
+        float vf = (abs(k) <= TD_RAD_FINE) ? TD_TAP_FINE[k + TD_RAD_FINE] : 0.0;
+        float dk = vt - vf;
+        float sk = vt + vf;
+        outDd += dk * dk;
+        outSs += sk * sk;
+        outDs += dk * sk;
+    }
+    outUd2 = 0.0;
+    outUs2 = 0.0;
+    outUds = 0.0;
+    for (int m = -rMax - 1; m <= rMax + 2; ++m)
+    {
+        float ud = 0.0;
+        float us = 0.0;
+        for (int i = 0; i < 4; ++i)
+        {
+            int k = m - (i - 1);
+            if (abs(k) <= rMax)
+            {
+                float vt = (abs(k) <= TD_RAD_TOP) ? TD_TAP_TOP[k + TD_RAD_TOP] : 0.0;
+                float vf = (abs(k) <= TD_RAD_FINE) ? TD_TAP_FINE[k + TD_RAD_FINE] : 0.0;
+                ud += w[i] * (vt - vf);
+                us += w[i] * (vt + vf);
+            }
+        }
+        outUd2 += ud * ud;
+        outUs2 += us * us;
+        outUds += ud * us;
+    }
+}
+
+float td_fine_hp_warp_gain(vec2 mv)
+{
+    if (td_is_bad(mv.x) || td_is_bad(mv.y))
+        return 1.0;
+    float wwX = 0.0, ud2X = 0.0, us2X = 0.0, udsX = 0.0, ddX = 0.0, ssX = 0.0, dsX = 0.0;
+    float wwY = 0.0, ud2Y = 0.0, us2Y = 0.0, udsY = 0.0, ddY = 0.0, ssY = 0.0, dsY = 0.0;
+    td_hp_band_warp_axis(mv.x, wwX, ud2X, us2X, udsX, ddX, ssX, dsX);
+    td_hp_band_warp_axis(mv.y, wwY, ud2Y, us2Y, udsY, ddY, ssY, dsY);
+    float den = 0.5 * (ddX * ssY + dsX * dsY);
+    if (!(den > 0.0))
+        return clamp(wwX * wwY, 0.0, 1.0);
+    float num = 0.25 * (ud2X * us2Y + 2.0 * udsX * udsY + us2X * ud2Y);
+    float ratio = num / den;
+    return td_is_bad(ratio) ? clamp(wwX * wwY, 0.0, 1.0) : clamp(ratio, 0.0, 1.0);
+}
+#else
+void td_hp_warp_axis(float v, out float outWW, out float outUU, out float outWU, out float outGG, out float outG0)
+{
+    float f = v - floor(v);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    vec4 w = vec4(0.0, 1.0 - f, f, 0.0);
+#else
+    vec4 w = td_cubic_weights(f);
+#endif
+    float c0 = dot(w, w);
+    float c1 = 2.0 * (w.x * w.y + w.y * w.z + w.z * w.w);
+    float c2 = 2.0 * (w.x * w.z + w.y * w.w);
+    float c3 = 2.0 * (w.x * w.w);
+    outWW = c0;
+    outGG = TD_AC_FF0;
+    outG0 = TD_TAP_F0;
+    outUU = c0 * TD_AC_FF0 + c1 * TD_AC_FF1 + c2 * TD_AC_FF2 + c3 * TD_AC_FF3;
+    outWU = c0 * TD_TAP_F0 + c1 * TD_TAP_F1 + c2 * TD_TAP_F2 + c3 * TD_TAP_F3;
+}
+
+float td_fine_hp_warp_gain(vec2 mv)
+{
+    if (td_is_bad(mv.x) || td_is_bad(mv.y))
+        return 1.0;
+    float wwX = 0.0, uuX = 0.0, wuX = 0.0, ggX = 0.0, g0X = 0.0;
+    float wwY = 0.0, uuY = 0.0, wuY = 0.0, ggY = 0.0, g0Y = 0.0;
+    td_hp_warp_axis(mv.x, wwX, uuX, wuX, ggX, g0X);
+    td_hp_warp_axis(mv.y, wwY, uuY, wuY, ggY, g0Y);
+    float den = 1.0 - 2.0 * g0X * g0Y + ggX * ggY;
+    if (!(den > TD_NUM_FLOOR))
+        return clamp(wwX * wwY, 0.0, 1.0);
+    float num = wwX * wwY - 2.0 * wuX * wuY + uuX * uuY;
+    float ratio = num / den;
+    return td_is_bad(ratio) ? clamp(wwX * wwY, 0.0, 1.0) : clamp(ratio, 0.0, 1.0);
+}
+#endif
+)GLSL";
+
+	// Split Pass-2B merge/solve shared header into Part1 + Part2 (< 6 KB each) so every literal stays far below MSVC's 16,380 B C2026 limit.
+	extern const char* const kPass2MergeSolveHeaderPart1 = R"GLSL(
 float td_band_gain(int b)
 {
     if (b == 0) return TD_GAIN_LOW;
@@ -3184,41 +3472,6 @@ int td_p2b_motion_slot(int rk)
     if (rk == 0) return int(round(u_ref_motion_slot_0));
     if (rk == 1) return int(round(u_ref_motion_slot_1));
     return int(round(u_ref_motion_slot_2));
-}
-
-void td_hp_warp_axis(float v, out float outWW, out float outUU, out float outWU, out float outGG, out float outG0)
-{
-    float f = v - floor(v);
-#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
-    vec4 w = vec4(0.0, 1.0 - f, f, 0.0);
-#else
-    vec4 w = td_cubic_weights(f);
-#endif
-    float c0 = dot(w, w);
-    float c1 = 2.0 * (w.x * w.y + w.y * w.z + w.z * w.w);
-    float c2 = 2.0 * (w.x * w.z + w.y * w.w);
-    float c3 = 2.0 * (w.x * w.w);
-    outWW = c0;
-    outGG = TD_AC_FF0;
-    outG0 = TD_TAP_F0;
-    outUU = c0 * TD_AC_FF0 + c1 * TD_AC_FF1 + c2 * TD_AC_FF2 + c3 * TD_AC_FF3;
-    outWU = c0 * TD_TAP_F0 + c1 * TD_TAP_F1 + c2 * TD_TAP_F2 + c3 * TD_TAP_F3;
-}
-
-float td_fine_hp_warp_gain(vec2 mv)
-{
-    if (td_is_bad(mv.x) || td_is_bad(mv.y))
-        return 1.0;
-    float wwX = 0.0, uuX = 0.0, wuX = 0.0, ggX = 0.0, g0X = 0.0;
-    float wwY = 0.0, uuY = 0.0, wuY = 0.0, ggY = 0.0, g0Y = 0.0;
-    td_hp_warp_axis(mv.x, wwX, uuX, wuX, ggX, g0X);
-    td_hp_warp_axis(mv.y, wwY, uuY, wuY, ggY, g0Y);
-    float den = 1.0 - 2.0 * g0X * g0Y + ggX * ggY;
-    if (!(den > TD_NUM_FLOOR))
-        return clamp(wwX * wwY, 0.0, 1.0);
-    float num = wwX * wwY - 2.0 * wuX * wuY + uuX * uuY;
-    float ratio = num / den;
-    return td_is_bad(ratio) ? clamp(wwX * wwY, 0.0, 1.0) : clamp(ratio, 0.0, 1.0);
 }
 
 float td_band_warp_gain(int b, vec2 mv)
@@ -3389,7 +3642,9 @@ bool td_ref_spatially_blurrier(float curBandE, float refBandE, float ownCkk, flo
     float seMargin = 4.0 * sqrt((ckk * refE) / effN);
     return blurExcess > max(qMargin, seMargin);
 }
+)GLSL";
 
+	extern const char* const kPass2MergeSolveHeaderPart2 = R"GLSL(
 bool td_ref_spatially_blurrier(float curBandE, float refBandE, float ownCkk, float gTerm, float qMargin, float nEffOwn)
 {
     return td_ref_spatially_blurrier(curBandE, refBandE, ownCkk, gTerm, qMargin, nEffOwn, 1.0);
@@ -3434,7 +3689,7 @@ float td_effective_samples_for_band(int b, float sampleCountPx)
 {
     if (td_is_bad(sampleCountPx) || sampleCountPx <= 0.0)
         return 1.0;
-    float sigma = (b == 0) ? 2.5 : ((b == 1) ? 1.0 : 0.5);
+    float sigma = (b == 0) ? 2.5 : ((b == 1) ? 1.0 : TD_SIGMA_H);
     float corrArea = 6.283185307179586 * sigma * sigma;
     return max(1.0, sampleCountPx / corrArea);
 }
@@ -3533,6 +3788,18 @@ float td_asymmetric_parseval_deficit_c(
     return min(cProj, min(ckkOwn, ckkPool));
 }
 )GLSL";
+
+	const std::string& CachedPass2MergeSolveHeader()
+	{
+		static const std::string cached =
+			std::string(kFineHpWarpGainHelpers) + kPass2MergeSolveHeaderPart1 + kPass2MergeSolveHeaderPart2;
+		return cached;
+	}
+
+	std::string BuildPass2MergeSolveHeader()
+	{
+		return CachedPass2MergeSolveHeader();
+	}
 
 	// Split solver header into Part1 + Part2 (CHR-LOW-2 / UPG-MED-1: stay well below MSVC C2026 16,380 B limit!).
 	extern const char* const kPass2SolverHeaderPart1 = R"GLSL(
@@ -3744,10 +4011,6 @@ int td_solve_convex(int K, float C[3][3], float cVec[3], int solverMode, out flo
             continue;
 
         // Candidate A: unconstrained on subset S; Candidate B: simplex sum==1 KKT border on S.
-        float sumU = 0.0;
-        for (int i = 0; i < sz; ++i)
-            sumU += uSub[i];
-
         for (int pass = 0; pass < 2; ++pass)
         {
             float cand[3];
@@ -3764,21 +4027,48 @@ int td_solve_convex(int K, float C[3][3], float cVec[3], int solverMode, out flo
                 cand[idx[0]] = 1.0;
                 hasCand = true;
             }
-            else if (sumU > 1.0 - 1e-5)
+            else if (sz == 2)
             {
-                float onesSub[3];
-                onesSub[0] = 1.0; onesSub[1] = 1.0; onesSub[2] = 1.0;
-                float vSub[3];
-                if (td_cholesky_solve_3(Ls, onesSub, sz, vSub))
+                // Reduced-simplex nullspace solve (w_i0 = 1 - z1): avoids FP32 cancellation in uSub - mu * vSub
+                // when A_S is near-singular along (1, 1)^T (e.g. anti-correlated bi-prediction).
+                int i0 = idx[0];
+                int i1 = idx[1];
+                float h00 = A[i0][i0] + A[i1][i1] - 2.0 * A[i0][i1];
+                float g0 = (cVec[i1] - cVec[i0]) + (A[i0][i0] - A[i0][i1]);
+                if (!td_is_bad(h00) && h00 > pivotFloor)
                 {
-                    float sumV = 0.0;
-                    for (int i = 0; i < sz; ++i)
-                        sumV += vSub[i];
-                    if (!td_is_bad(sumV) && sumV > pivotFloor)
+                    float z1 = g0 / h00;
+                    cand[i0] = 1.0 - z1;
+                    cand[i1] = z1;
+                    hasCand = true;
+                }
+            }
+            else
+            {
+                // sz == 3 reduced-simplex nullspace solve (w_i0 = 1 - z1 - z2) via 2x2 SPD Cholesky.
+                int i0 = idx[0];
+                int i1 = idx[1];
+                int i2 = idx[2];
+                float h00 = A[i0][i0] + A[i1][i1] - 2.0 * A[i0][i1];
+                float h11 = A[i0][i0] + A[i2][i2] - 2.0 * A[i0][i2];
+                float h01 = A[i0][i0] - A[i0][i1] - A[i0][i2] + A[i1][i2];
+                float g0 = (cVec[i1] - cVec[i0]) + (A[i0][i0] - A[i0][i1]);
+                float g1 = (cVec[i2] - cVec[i0]) + (A[i0][i0] - A[i0][i2]);
+                if (!td_is_bad(h00) && h00 > pivotFloor)
+                {
+                    float l00 = sqrt(h00);
+                    float l10 = h01 / l00;
+                    float d1 = h11 - l10 * l10;
+                    if (!td_is_bad(d1) && d1 > pivotFloor)
                     {
-                        float mu = (sumU - 1.0) / sumV;
-                        for (int i = 0; i < sz; ++i)
-                            cand[idx[i]] = uSub[i] - mu * vSub[i];
+                        float l11 = sqrt(d1);
+                        float y0 = g0 / l00;
+                        float y1 = (g1 - l10 * y0) / l11;
+                        float z2 = y1 / l11;
+                        float z1 = (y0 - l10 * z2) / l00;
+                        cand[i0] = 1.0 - z1 - z2;
+                        cand[i1] = z1;
+                        cand[i2] = z2;
                         hasCand = true;
                     }
                 }
@@ -3996,6 +4286,9 @@ bool hasOwnCMEb = false;
     }
 }
 bool asymEbPrep = (u_enable_asym_blind_c > 0.5);
+)GLSL";
+
+	static const char* const kPass2EbPriorPrepPart1b = R"GLSL(
 for (int b = 0; b < 3; ++b)
 {
     vec4 outRec = vec4(0.0);
@@ -4355,7 +4648,8 @@ for (int b = 0; b < 3; ++b)
 
 	const std::string& CachedPass2EbPriorPrepBody()
 	{
-		static const std::string cached = std::string(kPass2EbPriorPrepPart1) + kPass2EbPriorPrepPart1Tail + kPass2EbPriorPrepPart2;
+		static const std::string cached =
+			std::string(kPass2EbPriorPrepPart1) + kPass2EbPriorPrepPart1b + kPass2EbPriorPrepPart1Tail + kPass2EbPriorPrepPart2;
 		return cached;
 	}
 
@@ -4751,7 +5045,9 @@ if (agreed && inActive)
     if ((td_unpack_ref_flags(pf, ancIdx) & 1) != 0)
     {
         ivec4 halfActive = ivec4(int(round(u_hax0)), int(round(u_hay0)), int(round(u_hax1)), int(round(u_hay1)));
-#if TD_COMPACT_BANDS
+#if defined(TD_KALMAN_DIRECT_WARP) && TD_KALMAN_DIRECT_WARP
+        float ancVal = td_unpack_band_l(texelFetch(warped_anchor_clean, p, 0).x);
+#elif TD_COMPACT_BANDS
         vec2 rMh = td_unpack_band_mh(texelFetch(ref_bands_mh_anc, p, 0).xy);
         float ancVal = rMh.x + rMh.y;
 #else
@@ -7579,11 +7875,91 @@ for (int subY = 0; subY < subTiles; ++subY)
         memoryBarrierShared();
         barrier();
 
+        float regGdFine = 0.0;
+        float regGgFine = 0.0;
+        float regGdTop = 0.0;
+        float regGgTop = 0.0;
+        if (!cellFastSkip)
+        {
+            int cyBase = ly + TD_RAD_FINE;
+            int hCenter = cyBase * 17 + lx;
+            float w0 = TD_TAP_FINE[TD_RAD_FINE];
+            regGdFine = w0 * td_sh_dh[hCenter];
+#if !TD_SAME_CLEAN_REC
+            regGgFine = w0 * td_sh_gh[hCenter];
+#endif
+            for (int k = 1; k <= TD_RAD_FINE; ++k)
+            {
+                float w = TD_TAP_FINE[TD_RAD_FINE + k];
+                int hM = (cyBase - k) * 17 + lx;
+                int hP = (cyBase + k) * 17 + lx;
+                regGdFine += w * (td_sh_dh[hM] + td_sh_dh[hP]);
+#if !TD_SAME_CLEAN_REC
+                regGgFine += w * (td_sh_gh[hM] + td_sh_gh[hP]);
+#endif
+            }
+        }
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+        barrier();
+        if (!cellFastSkip)
+        {
+            for (int idx = tid; idx < hN; idx += 256)
+            {
+                int ty = idx / 16;
+                int tx = idx - ty * 16;
+                int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
+                float wt0 = TD_TAP_TOP[TD_RAD_TOP];
+                float adT = wt0 * td_sh_d[rowBase];
+#if !TD_SAME_CLEAN_REC
+                float agT = wt0 * td_sh_g[rowBase];
+#endif
+                for (int k = 1; k <= TD_RAD_TOP; ++k)
+                {
+                    float wt = TD_TAP_TOP[TD_RAD_TOP + k];
+                    adT += wt * (td_sh_d[rowBase - k] + td_sh_d[rowBase + k]);
+#if !TD_SAME_CLEAN_REC
+                    agT += wt * (td_sh_g[rowBase - k] + td_sh_g[rowBase + k]);
+#endif
+                }
+                int hOutT = ty * 17 + tx;
+                td_sh_dh[hOutT] = adT;
+#if !TD_SAME_CLEAN_REC
+                td_sh_gh[hOutT] = agT;
+#endif
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        if (!cellFastSkip)
+        {
+            int cyBase = ly + TD_RAD_FINE;
+            int hCenter = cyBase * 17 + lx;
+            float wt0 = TD_TAP_TOP[TD_RAD_TOP];
+            regGdTop = wt0 * td_sh_dh[hCenter];
+#if !TD_SAME_CLEAN_REC
+            regGgTop = wt0 * td_sh_gh[hCenter];
+#endif
+            for (int k = 1; k <= TD_RAD_TOP; ++k)
+            {
+                float wt = TD_TAP_TOP[TD_RAD_TOP + k];
+                int hM = (cyBase - k) * 17 + lx;
+                int hP = (cyBase + k) * 17 + lx;
+                regGdTop += wt * (td_sh_dh[hM] + td_sh_dh[hP]);
+#if !TD_SAME_CLEAN_REC
+                regGgTop += wt * (td_sh_gh[hM] + td_sh_gh[hP]);
+#endif
+            }
+        }
+#endif
+
         int localCellX = subX * 16 + lx;
         int localCellY = subY * 16 + ly;
         bool inCell = (localCellX < TD_CELL_PX) && (localCellY < TD_CELL_PX) && (p.x < TD_W) && (p.y < TD_H);
         bool inAct = inCell && validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
 
+)GLSL";
+
+	extern const char* const kPass4FusedApplyGuardPart2 = R"GLSL(
         if (inCell && cellFastSkip)
         {
             float rawRec = texelFetch(rec_y, p, 0).x;
@@ -7707,36 +8083,24 @@ for (int subY = 0; subY < subTiles; ++subY)
 #if !defined(TD_P4_WRITE_CARRY_CLEAN) || TD_P4_WRITE_CARRY_CLEAN
                 imageStore(carry_clean, p, vec4(carryCleanVal, 0.0, 0.0, 0.0));
 #endif
-)GLSL";
-
-	extern const char* const kPass4FusedApplyGuardPart2 = R"GLSL(
-                int cyBase = ly + TD_RAD_FINE;
-                int hCenter = cyBase * 17 + lx;
-                float w0 = TD_TAP_FINE[TD_RAD_FINE];
-                float gd = w0 * td_sh_dh[hCenter];
-                float gg = 0.0;
-#if !TD_SAME_CLEAN_REC
-                gg = w0 * td_sh_gh[hCenter];
+                float gd = regGdFine;
+                float gg = regGgFine;
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+                float gdTopVal = regGdTop;
+                float ggTopVal = regGgTop;
+#else
+                float gdTopVal = effDvCenter;
+                float ggTopVal = og;
 #endif
-                for (int k = 1; k <= TD_RAD_FINE; ++k)
-                {
-                    float w = TD_TAP_FINE[TD_RAD_FINE + k];
-                    int hM = (cyBase - k) * 17 + lx;
-                    int hP = (cyBase + k) * 17 + lx;
-                    gd += w * (td_sh_dh[hM] + td_sh_dh[hP]);
-#if !TD_SAME_CLEAN_REC
-                    gg += w * (td_sh_gh[hM] + td_sh_gh[hP]);
-#endif
-                }
 
 #if TD_COMPACT_BANDS
                 float curH = td_unpack_band_mh(texelFetch(cur_bands_mh, p, 0).xy).y;
 #else
                 float curH = texelFetch(cur_bands, p, 0).z;
 #endif
-                float ogFineH = sameCleanRec ? 0.0 : (og - gg);
+                float ogFineH = sameCleanRec ? 0.0 : (ggTopVal - gg);
                 float inFullH = curH + ogFineH;
-                float fineDelta = effDvCenter - gd;
+                float fineDelta = gdTopVal - gd;
                 float outFullH = inFullH + fineDelta;
 
                 sumOgE += og * og;
@@ -7941,6 +8305,9 @@ if (lx == 0)
 memoryBarrierShared();
 barrier();
 
+)GLSL";
+
+	static const char* const kPass4FusedApplyGuardPart3 = R"GLSL(
 // Step 5: Thread 0 evaluates Layer-4 TdGuardPort and writes guard_cell.
 if (tid == 0)
 {
@@ -7972,7 +8339,7 @@ if (tid == 0)
             float meanCovGd = totCovGd * invC;
             if (meanVarG > 2.0 * TD_BASE_QUANT_VAR && meanVarD > TD_NUM_FLOOR)
             {
-                float nEffH = max(1.0, totCnt / 1.5707963267948966);
+                float nEffH = max(1.0, totCnt / (6.283185307179586 * TD_SIGMA_H * TD_SIGMA_H));
                 float rMin = min(0.5, sqrt(TD_HUBER_KNEE_SQ) / sqrt(nEffH));
                 float corr = meanCovGd / sqrt(meanVarG * meanVarD);
                 float tCoh = clamp((corr - rMin) / max(rMin, TD_NUM_FLOOR), 0.0, 1.0);
@@ -8135,6 +8502,50 @@ else
             memoryBarrierShared();
             barrier();
 
+            float subGdFine = 0.0;
+            if (applyAddBack)
+            {
+                int cyBase = ly + TD_RAD_FINE;
+                for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
+                {
+                    float w = TD_TAP_FINE[k + TD_RAD_FINE];
+                    int hIdx = (cyBase + k) * 17 + lx;
+                    subGdFine += w * td_sh_dh[hIdx];
+                }
+            }
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+            barrier();
+            for (int idx = tid; idx < hN; idx += 256)
+            {
+                int ty = idx / 16;
+                int tx = idx - ty * 16;
+                float adT = 0.0;
+                if (applyAddBack)
+                {
+                    int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
+                    for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+                    {
+                        float wt = TD_TAP_TOP[k + TD_RAD_TOP];
+                        adT += wt * td_sh_d[rowBase + k];
+                    }
+                }
+                int hOutT = ty * 17 + tx;
+                td_sh_dh[hOutT] = adT;
+            }
+            memoryBarrierShared();
+            barrier();
+            float subGdTop = 0.0;
+            if (applyAddBack)
+            {
+                int cyBase = ly + TD_RAD_FINE;
+                for (int k = -TD_RAD_TOP; k <= TD_RAD_TOP; ++k)
+                {
+                    float wt = TD_TAP_TOP[k + TD_RAD_TOP];
+                    int hIdx = (cyBase + k) * 17 + lx;
+                    subGdTop += wt * td_sh_dh[hIdx];
+                }
+            }
+#endif
             int localCellX = subX * 16 + lx;
             int localCellY = subY * 16 + ly;
             bool inCell = (localCellX < TD_CELL_PX) && (localCellY < TD_CELL_PX) && (p.x < TD_W) && (p.y < TD_H);
@@ -8151,16 +8562,12 @@ else
                 float outVal = (badPx || dv == 0.0) ? rv : (((cv + dv) + (rv - cv)) - cellProjScale * dv);
                 if (applyAddBack)
                 {
-                    float gd = 0.0;
-                    int cyBase = ly + TD_RAD_FINE;
-                    for (int k = -TD_RAD_FINE; k <= TD_RAD_FINE; ++k)
-                    {
-                        float w = TD_TAP_FINE[k + TD_RAD_FINE];
-                        int hIdx = (cyBase + k) * 17 + lx;
-                        gd += w * td_sh_dh[hIdx];
-                    }
-                    int cIdx2 = cyBase * tileDim + (lx + TD_RAD_FINE);
-                    outVal += cellAddBack * (gd - td_sh_d[cIdx2]);
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+                    outVal += cellAddBack * (subGdFine - subGdTop);
+#else
+                    int cIdx2 = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
+                    outVal += cellAddBack * (subGdFine - td_sh_d[cIdx2]);
+#endif
                 }
                 imageStore(out_y, p, vec4(outVal, 0.0, 0.0, 0.0));
             }
@@ -8174,7 +8581,8 @@ else
 
 	const std::string& CachedPass4FusedApplyGuardBody()
 	{
-		static const std::string cached = std::string(kPass4FusedApplyGuardPart1) + kPass4FusedApplyGuardPart2 + kPass4FusedApplyGuardPart2Tail;
+		static const std::string cached =
+			std::string(kPass4FusedApplyGuardPart1) + kPass4FusedApplyGuardPart2 + kPass4FusedApplyGuardPart2Tail + kPass4FusedApplyGuardPart3;
 		return cached;
 	}
 

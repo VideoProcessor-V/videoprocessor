@@ -357,6 +357,11 @@ namespace FastObjects
 		return std::log(b / (1.0 - a));
 	}
 
+	inline double WaldSprtRejectBound(double alpha = kSprtFalseTrackAlpha, double beta = kSprtMissedTrackBeta)
+	{
+		return WaldSprtTerminateBound(alpha, beta);
+	}
+
 	// Exact analytical Abel / semi-circular shutter-capsule dwell-profile truncation ratios at relative threshold tauRel = z_thr / z_peak in [0, 1):
 	// For a disc of radius R integrated along a motion-blur streak, transverse dwell profile is proportional to sqrt(1 - u^2) for u = y / R.
 	// Thresholding at tauRel clips support to |u| <= u_max = sqrt(1 - tauRel^2), attenuating transverse variance by 4 * J_2(u_max) / J_0(u_max)
@@ -970,6 +975,30 @@ namespace FastObjects
 				char storm[64];
 				std::snprintf(storm, sizeof(storm), ", storm: %u vetoes", diag.stormSuppressed);
 				s += storm;
+			}
+			if (diag.periodicLatticeRejected > 0u)
+			{
+				char lat[64];
+				std::snprintf(lat, sizeof(lat), ", lattice rejected: %u", diag.periodicLatticeRejected);
+				s += lat;
+			}
+			if (diag.bounceRestitutionAssociations > 0u)
+			{
+				char bnc[64];
+				std::snprintf(bnc, sizeof(bnc), ", bounce assoc: %u", diag.bounceRestitutionAssociations);
+				s += bnc;
+			}
+			if (diag.sprtOccludedCoasts > 0u)
+			{
+				char sprt[64];
+				std::snprintf(sprt, sizeof(sprt), ", sprt coasts: %u", diag.sprtOccludedCoasts);
+				s += sprt;
+			}
+			if (diag.polarityFlipStitches > 0u)
+			{
+				char pol[64];
+				std::snprintf(pol, sizeof(pol), ", polarity stitches: %u", diag.polarityFlipStitches);
+				s += pol;
 			}
 			return s;
 		}

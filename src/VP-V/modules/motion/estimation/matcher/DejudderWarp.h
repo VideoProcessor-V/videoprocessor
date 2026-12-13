@@ -675,6 +675,8 @@ namespace Dejudder
 		}
 		int BlocksX() const { return blocksX; }
 		int BlocksY() const { return blocksY; }
+		int EstimateWidth() const { return width; }
+		int EstimateHeight() const { return height; }
 		const std::string& LastError() const { return error; }
 		// The settings as given (the renderer compares these), and as in use
 		// for the current input (scaled for its height and source rate).
@@ -976,8 +978,6 @@ namespace Dejudder
 		bool OpticalFlowUsed() const { return opticalFlowUsed || (inner && HalvesForSearch() && inner->OpticalFlowUsed()); }
 		bool HasSearchHistory() const { return previousValid || (HalvesForSearch() && inner && inner->HasSearchHistory()); }
 		bool GivenPictureArea(int& l, int& t, int& r, int& b) const { l = pictureGiven[0]; t = pictureGiven[1]; r = pictureGiven[2]; b = pictureGiven[3]; return r > l && b > t; }
-		int EstimateWidth() const { return width; }
-		int EstimateHeight() const { return height; }
 		// SK-MV: optical flow was wanted for the last Estimate but no pair computed ahead (P2) fitted, so the block searches ran (P2m).
 		bool NoPairAhead() const { return noPairAhead || (inner && HalvesForSearch() && inner->NoPairAhead()); }
 		// ... and a pair was computed but at another size than the matcher searches at (a stale target size), not simply missing.

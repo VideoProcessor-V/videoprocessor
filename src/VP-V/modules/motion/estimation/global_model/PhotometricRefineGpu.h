@@ -147,9 +147,12 @@ namespace CameraModel
 		// The last call's GPU-side failure (None when the status came from the algorithm) and the per-kind counts.
 		RefineGpuFailure LastFailure() const { return m_lastFailure; }
 		const RefineGpuFailureCounters& Failures() const { return m_failures; }
-		// Test inspection hooks (GEM-219 / GEM-220): verify colTab/rowTab cache hits and tiled vs untiled CSCand parity.
+		// Test inspection hooks (GEM-219 / GEM-220 / M2-10): verify colTab/rowTab cache hits, tiled vs untiled CSCand parity,
+		// and skipped unused S_FILT==0 dispatches.
 		uint64_t TabUploadsForTest() const { return m_tabUploads; }
 		void SetCandTiledForTest(bool tiled) { m_candTiled = tiled; }
+		uint32_t LastSubmittedDispatchesForTest() const { return m_lastSubmittedDispatches; }
+		bool LastFilterEngagedForTest() const { return m_lastFilterEngaged; }
 		uint64_t AllocatedVramBytes() const;
 
 	private:
@@ -162,6 +165,8 @@ namespace CameraModel
 		bool m_ready = false;
 		bool m_timing = false;
 		bool m_candTiled = true;
+		bool m_lastFilterEngaged = false;
+		uint32_t m_lastSubmittedDispatches = 0;
 		uint64_t m_tabUploads = 0;
 		std::string m_why, m_lastError;
 		RefineGpuTiming m_lastTiming;

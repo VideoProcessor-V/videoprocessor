@@ -2234,10 +2234,20 @@ namespace FastObjects
 				++nvofBallHits;
 		}
 		const bool strongNvofBall = (nvofBallHits * 2 >= winCount && nvofBallHits >= 2);
+		const double sprtA = WaldSprtConfirmBound();
+		const double sprtB = WaldSprtRejectBound();
 		if (cls.type != TrajectoryType::Clutter && cls.type != TrajectoryType::Unknown &&
 			!IsCameraEpipolarParallax(cfg, curObs, cls, win, winCount, dtStep, strongNvofBall))
 		{
+			const int remDof = (std::max)(1, 2 * winCount - cls.modelDof);
+			const double chi2Crit = Chi2Critical99(remDof);
+			const double llrTraj = 0.5 * (chi2Crit - (std::min)(chi2Crit, (std::max)(0.0, cls.chi2)));
+			trk.sprtLlr = (std::min)(sprtA, trk.sprtLlr + llrTraj);
+			if (!trk.confirmed && !(trk.sprtLlr >= sprtA))
+				return;
 			trk.confirmed = true;
+			if (trk.sprtLlr >= sprtA)
+				trk.sprtConfirmedOnce = true;
 			trk.lastType = cls.type;
 			// M7-2: Cache WLS fitted kinematic state for accurate multi-frame occlusion coasting.
 			// Preserve an existing clean open-air fitted state if the latest detection is grazing a P8 player
@@ -2299,16 +2309,28 @@ namespace FastObjects
 				trk.fittedBetaQSec = betaQ;
 			}
 		}
+		else if (!trk.confirmed)
+		{
+			if (winCount >= 4)
+				trk.sprtLlr = (std::max)(sprtB, trk.sprtLlr + std::log(kSprtOpenAirMissProb));
+			if (winCount > kWindowBackMax)
+				trk = TrackRecord{};
+		}
 	}
 
 	void TrajectoryTracker::PruneExpiredTracks(const Config& cfg)
 	{
 		const CameraModel::Rect latestPic = (ringCount_ > 0) ? ring_[ringCount_ - 1].picture : CameraModel::Rect{};
 		const double latestDt = (ringCount_ > 0) ? ring_[ringCount_ - 1].dtFromPrevSec : 0.0;
+		const double sprtB = WaldSprtRejectBound();
 		for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
 		{
 			TrackRecord& trk = tracks_[i];
-			if (!trk.active || trk.coastFrames == 0)
+			if (!trk.active)
+				continue;
+			const bool sprtTerminated = (trk.sprtLlr <= sprtB) &&
+				(trk.confirmed || trk.coastFrames == 0 || trk.coastFrames > 2);
+			if (trk.coastFrames == 0 && !sprtTerminated)
 				continue;
 			// Unconfirmed 1-point seeds expire immediately on miss; unconfirmed 2-point seeds survive
 			// 2 frames so AttemptImpulseStitching can bridge a bounce across frames (k, k+1);
@@ -2316,7 +2338,6 @@ namespace FastObjects
 			// kOcclusionCoastSec (M4: 4 f at 60p, 2 f at 30p, from the measured dt; ring-capped) so a caught ball retires promptly.
 			// Unknown dt -> cap 0 -> an occluded track expires (never an assumed rate).
 			const uint32_t occlusionCap = FramesForSeconds(kOcclusionCoastSec, latestDt, 1u, static_cast<uint32_t>(kWindowBackMax));
-			const bool sprtTerminated = (trk.confirmed && trk.sprtConfirmedOnce && trk.sprtLlr <= WaldSprtTerminateBound());
 			const bool expire = (!trk.confirmed && trk.historyCount < 2) ||
 				(!trk.confirmed && trk.coastFrames > 2) ||
 				(trk.occludedByP8 && trk.occludedCoastFrames > occlusionCap) ||
@@ -2362,6 +2383,7 @@ namespace FastObjects
 
 		double cost[kMaxTracksHardCap][kMaxBlobs];
 		double kinCost[kMaxTracksHardCap][kMaxBlobs];
+		double appCost[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairPolarityFlip[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairTemplateVerified[kMaxTracksHardCap][kMaxBlobs] = {};
 		bool pairNvofSupported[kMaxTracksHardCap][kMaxBlobs] = {};
@@ -2375,6 +2397,7 @@ namespace FastObjects
 		double predY[kMaxTracksHardCap] = {};
 		double predStd[kMaxTracksHardCap] = {};
 		bool predValid[kMaxTracksHardCap] = {};
+		bool predIsSinglePoint[kMaxTracksHardCap] = {};
 
 		for (int m = 0; m < kMaxTracksHardCap; ++m)
 		{
@@ -2384,6 +2407,21 @@ namespace FastObjects
 				kinCost[m][k] = kForbiddenCost;
 			}
 		}
+
+		auto applyHomographyGuarded = [](const CameraModel::Params& p, double x, double y, double* ox, double* oy) -> bool
+		{
+			const double w = p.h[6] * x + p.h[7] * y + p.h[8];
+			if (!CameraModel::IsFiniteBits(w) || !(std::fabs(w) > 1e-12))
+			{
+				*ox = x;
+				*oy = y;
+				return false;
+			}
+			const double iw = 1.0 / w;
+			*ox = (p.h[0] * x + p.h[1] * y + p.h[2]) * iw;
+			*oy = (p.h[3] * x + p.h[4] * y + p.h[5]) * iw;
+			return true;
+		};
 
 		// Build predicted position & innovation covariance S for every active track in current frame coords.
 		for (int m = 0; m < activeCount; ++m)
@@ -2407,7 +2445,8 @@ namespace FastObjects
 			const double lastPicCy = (lastRingSlot >= 0 && !ring_[lastRingSlot].picture.Empty()) ? ring_[lastRingSlot].picture.CentreY() : curCy;
 
 			double lMappedX = 0.0, lMappedY = 0.0;
-			CameraModel::Apply(hLastToCur, lastPt.blob.cx - lastPicCx, lastPt.blob.cy - lastPicCy, &lMappedX, &lMappedY);
+			const bool lastMapFinite = applyHomographyGuarded(
+				hLastToCur, lastPt.blob.cx - lastPicCx, lastPt.blob.cy - lastPicCy, &lMappedX, &lMappedY);
 			lMappedX += curCx;
 			lMappedY += curCy;
 
@@ -2475,7 +2514,7 @@ namespace FastObjects
 				}
 			}
 
-			if (!usedWlsCoastPred && trk.historyCount >= 2)
+			if (!usedWlsCoastPred && lastMapFinite && trk.historyCount >= 2)
 			{
 				const TrackPoint& prevPt = trk.history[trk.historyCount - 2];
 				const double dtPrev = lastPt.timestampSec - prevPt.timestampSec;
@@ -2487,7 +2526,8 @@ namespace FastObjects
 					const double prevPicCx = (prevRingSlot >= 0 && !ring_[prevRingSlot].picture.Empty()) ? ring_[prevRingSlot].picture.CentreX() : curCx;
 					const double prevPicCy = (prevRingSlot >= 0 && !ring_[prevRingSlot].picture.Empty()) ? ring_[prevRingSlot].picture.CentreY() : curCy;
 					double pMappedX = 0.0, pMappedY = 0.0;
-					CameraModel::Apply(hPrevToCur, prevPt.blob.cx - prevPicCx, prevPt.blob.cy - prevPicCy, &pMappedX, &pMappedY);
+					if (applyHomographyGuarded(hPrevToCur, prevPt.blob.cx - prevPicCx, prevPt.blob.cy - prevPicCy, &pMappedX, &pMappedY))
+					{
 					pMappedX += curCx;
 					pMappedY += curCy;
 
@@ -2508,14 +2548,16 @@ namespace FastObjects
 							const double p2Cx = (p2Slot >= 0 && !ring_[p2Slot].picture.Empty()) ? ring_[p2Slot].picture.CentreX() : curCx;
 							const double p2Cy = (p2Slot >= 0 && !ring_[p2Slot].picture.Empty()) ? ring_[p2Slot].picture.CentreY() : curCy;
 							double p2Mx = 0.0, p2My = 0.0;
-							CameraModel::Apply(hPrev2ToCur, prev2Pt.blob.cx - p2Cx, prev2Pt.blob.cy - p2Cy, &p2Mx, &p2My);
-							p2Mx += curCx;
-							p2My += curCy;
-							const double vxOld = (pMappedX - p2Mx) / dtPrev2;
-							const double vyOld = (pMappedY - p2My) / dtPrev2;
-							const double dtMid = 0.5 * (dtPrev + dtPrev2);
-							ax = (vx - vxOld) / dtMid;
-							ay = (vy - vyOld) / dtMid;
+							if (applyHomographyGuarded(hPrev2ToCur, prev2Pt.blob.cx - p2Cx, prev2Pt.blob.cy - p2Cy, &p2Mx, &p2My))
+							{
+								p2Mx += curCx;
+								p2My += curCy;
+								const double vxOld = (pMappedX - p2Mx) / dtPrev2;
+								const double vyOld = (pMappedY - p2My) / dtPrev2;
+								const double dtMid = 0.5 * (dtPrev + dtPrev2);
+								ax = (vx - vxOld) / dtMid;
+								ay = (vy - vyOld) / dtMid;
+							}
 						}
 					}
 
@@ -2568,6 +2610,7 @@ namespace FastObjects
 							hasProjPred = true;
 						}
 					}
+					}
 				}
 				else
 				{
@@ -2579,6 +2622,7 @@ namespace FastObjects
 			predY[m] = py;
 			predStd[m] = std::sqrt(std::fmax(sVar, 1e-6));
 			predValid[m] = true;
+			predIsSinglePoint[m] = isSeedSinglePoint;
 
 			for (uint32_t k = 0; k < blobCount; ++k)
 			{
@@ -3101,6 +3145,7 @@ namespace FastObjects
 				pairLensAxisX[m][k] = lensAxisX;
 				pairLensAxisY[m][k] = lensAxisY;
 				kinCost[m][k] = isSeedSinglePoint ? 0.0 : dKin2;
+				appCost[m][k] = dFlux2 + dRad2;
 				cost[m][k] = std::fmax(0.0, dKin2 + dFlux2 + dRad2 + dChroma2 + dPolarity2 + dTemplate2 + dNvof2 + dClutter2 - SessionPriorBonus(cfg, b));
 			}
 		}
@@ -3116,11 +3161,11 @@ namespace FastObjects
 		for (int m1 = 0; m1 < activeCount; ++m1)
 		{
 			const int k1 = assignment[m1];
-			if (k1 >= 0)
+			if (k1 >= 0 && !predIsSinglePoint[m1])
 			{
 				for (int m2 = 0; m2 < activeCount; ++m2)
 				{
-					if (m1 == m2)
+					if (m1 == m2 || predIsSinglePoint[m2])
 						continue;
 					if (kinCost[m2][k1] <= kChi2Dof2_99 && std::fabs(cost[m2][k1] - cost[m1][k1]) < 4.0)
 					{
@@ -3131,7 +3176,7 @@ namespace FastObjects
 			}
 			for (int m2 = m1 + 1; m2 < activeCount; ++m2)
 			{
-				if (!predValid[m1] || !predValid[m2])
+				if (!predValid[m1] || !predValid[m2] || predIsSinglePoint[m1] || predIsSinglePoint[m2])
 					continue;
 				const TrackRecord& t1 = tracks_[activeTrackSlots[m1]];
 				const TrackRecord& t2 = tracks_[activeTrackSlots[m2]];
@@ -3203,13 +3248,20 @@ namespace FastObjects
 				pt.lensAxisX = pairLensAxisX[m][k];
 				pt.lensAxisY = pairLensAxisY[m][k];
 				pt.valid = true;
-				// Sequential Wald SPRT log-likelihood ratio update: excess photometric SNR + chi^2(2) kinematic innovation LLR.
+				// Sequential Wald SPRT log-likelihood ratio update: excess photometric SNR + chi^2(2) innovation LLR.
 				{
-					const double snrCap = (std::min)(8.0, (std::max)(cfg.growSigma, static_cast<double>(b.intSnr)));
-					const double llrSnr = 0.5 * (snrCap * snrCap - cfg.growSigma * cfg.growSigma);
-					const double llrKin = 0.5 * (kChi2Dof2_99 - (std::min)(kChi2Dof2_99, pt.nis));
+					const double chromaSnr = (b.hasChroma && b.chromaSigma > 1e-6f)
+						? (std::hypot(static_cast<double>(b.cbContrast), static_cast<double>(b.crContrast)) / static_cast<double>(b.chromaSigma))
+						: 0.0;
+					const double snrObs = (std::min)(8.0, (std::max)(0.0, (std::max)(static_cast<double>(b.intSnr), chromaSnr)));
+					const double llrSnr = 0.5 * (snrObs * snrObs - cfg.growSigma * cfg.growSigma);
+					const double innovDof2 = (trk.historyCount <= 2) ? appCost[m][k] : pt.nis;
+					const double llrInnov = 0.5 * (kChi2Dof2_99 - (std::min)(kChi2Dof2_99, (std::max)(0.0, innovDof2)));
 					const double sprtA = WaldSprtConfirmBound();
-					trk.sprtLlr = (std::min)(sprtA, trk.sprtLlr + (std::max)(0.5, 0.5 * llrSnr + llrKin));
+					const double preConfirmCap = (!trk.confirmed && trk.historyCount < static_cast<int>(kTentativeConfirmationFrames))
+						? ((static_cast<double>(trk.historyCount) / static_cast<double>(kTentativeConfirmationFrames)) * sprtA)
+						: sprtA;
+					trk.sprtLlr = (std::min)(preConfirmCap, trk.sprtLlr + 0.5 * llrSnr + llrInnov);
 					if (trk.confirmed && trk.sprtLlr >= sprtA)
 						trk.sprtConfirmedOnce = true;
 				}
@@ -3284,12 +3336,28 @@ namespace FastObjects
 						sprtOccluded = true;
 					}
 				}
-				if (trk.confirmed)
 				{
-					const double missProb = sprtOccluded ? kSprtOccludedMissProb : kSprtOpenAirMissProb;
-					trk.sprtLlr += std::log(missProb);
-					if (sprtOccluded)
+					const double sprtSpan = WaldSprtConfirmBound() - WaldSprtRejectBound();
+					const double openAirHorizonSec = (cfg.coastMaxSec > 0.0)
+						? (2.0 * (kOcclusionCoastSec / kCoastMaxSec) * cfg.coastMaxSec)
+						: (2.0 * kOcclusionCoastSec);
+					const double dtMiss = std::fmax(0.0, curObs.dtFromPrevSec);
+					const double openAirMissLlr = (openAirHorizonSec > 1e-6 && dtMiss > 0.0)
+						? std::fmin(std::log(kSprtOpenAirMissProb), -(sprtSpan * dtMiss) / openAirHorizonSec)
+						: std::log(kSprtOpenAirMissProb);
+					if (trk.confirmed && sprtOccluded)
+					{
+						trk.sprtLlr += std::log(kSprtOccludedMissProb);
 						++lastSprtOccludedCoasts_;
+					}
+					else if (trk.confirmed)
+					{
+						trk.sprtLlr += openAirMissLlr;
+					}
+					else
+					{
+						trk.sprtLlr += std::log(kSprtOpenAirMissProb);
+					}
 				}
 			}
 		}
@@ -3393,11 +3461,22 @@ namespace FastObjects
 				nt.history[0].nis = 0.0;
 				nt.history[0].crossingAmbiguous = false;
 				nt.history[0].valid = true;
-				const double seedSnrCap = (std::min)(8.0, (std::max)(cfg.growSigma, static_cast<double>(b.intSnr)));
-				nt.sprtLlr = (std::min)(0.5 * WaldSprtConfirmBound(), 0.25 * (seedSnrCap * seedSnrCap - cfg.growSigma * cfg.growSigma));
+				const double sprtA = WaldSprtConfirmBound();
+				const double sprtB = WaldSprtRejectBound();
+				const double seedChromaSnr = (b.hasChroma && b.chromaSigma > 1e-6f)
+					? (std::hypot(static_cast<double>(b.cbContrast), static_cast<double>(b.crContrast)) / static_cast<double>(b.chromaSigma))
+					: 0.0;
+				const double seedSnr = (std::min)(8.0, (std::max)(0.0, (std::max)(static_cast<double>(b.intSnr), seedChromaSnr)));
+				const double seedLlr = 0.25 * (seedSnr * seedSnr - cfg.growSigma * cfg.growSigma);
+				nt.sprtLlr = (std::max)(sprtB, (std::min)(sprtA / static_cast<double>(kTentativeConfirmationFrames), seedLlr));
 			}
 		}
 		lastHotspotSuppressed_ = suppressed;
+		ring_[latestSlot].frameHotspotSuppressed = lastHotspotSuppressed_;
+		ring_[latestSlot].frameBirthsRefused = lastBirthsRefused_;
+		ring_[latestSlot].frameTemplateRejected = lastTemplateRejected_;
+		ring_[latestSlot].frameBounceAssociations = lastBounceAssociations_;
+		ring_[latestSlot].frameSprtOccludedCoasts = lastSprtOccludedCoasts_;
 	}
 
 	// Recovers sharp bounce / strike Impulse tracks that momentarily broke across the vertex:
@@ -3622,17 +3701,22 @@ namespace FastObjects
 		outSet.diag.causalMode = causalMode;
 		outSet.diag.chromaUsed = targetObs.chromaUsed;
 		outSet.diag.usedCameraFallback = targetObs.usedCameraFallback;
-		outSet.diag.hotspotSuppressedBlobs = lastHotspotSuppressed_;
-		outSet.diag.birthsRefusedCap = lastBirthsRefused_;
+		const bool isLatestTarget = (targetFrameIndex == latestFrameIndex_);
+		outSet.diag.hotspotSuppressedBlobs = isLatestTarget ? lastHotspotSuppressed_ : targetObs.frameHotspotSuppressed;
+		outSet.diag.birthsRefusedCap = isLatestTarget ? lastBirthsRefused_ : targetObs.frameBirthsRefused;
 		if (causalMode)
 			outSet.abstainReason |= AbstainReason::CausalNoLookAhead;
 
+		const bool applyClutterEffects = !ring_[targetSlot].resolveClutterEffectsApplied;
+		const bool applyPriorEffects = !ring_[targetSlot].resolvePriorEffectsApplied;
+		bool clutterEffectAppliedThisCall = false;
+		uint32_t targetBounceAssocs = 0u;
 		const uint32_t maxOutTracks = std::min(std::max(cfg.maxTracks, 1u), kMaxTracksHardCap);   // VPV-FALLBACK none: tracks beyond it are counted (tracksDroppedCap)
 		uint32_t outSrcTrackIdx[kMaxTracksHardCap] = {};
 
 		for (uint32_t ti = 0; ti < kMaxTracksHardCap; ++ti)
 		{
-			TrackRecord& trk = tracks_[ti];
+			const TrackRecord& trk = tracks_[ti];
 			if (!trk.active || trk.historyCount <= 0)
 				continue;
 
@@ -3811,8 +3895,10 @@ namespace FastObjects
 				if (cls.type == TrajectoryType::Clutter)
 				{
 					++outSet.diag.clutterRejected;
-					if (cfg.enableHotspotAutoMask && (cls.rejectedStationary || cls.rejectedOscillatory || cls.rejectedIncoherent))
+					if (applyClutterEffects && cfg.enableHotspotAutoMask &&
+						(cls.rejectedStationary || cls.rejectedOscillatory || cls.rejectedIncoherent))
 					{
+						clutterEffectAppliedThisCall = true;
 						const float picW = static_cast<float>(targetObs.picture.Width());
 						const float picH = static_cast<float>(targetObs.picture.Height());
 						for (int w = 0; w < winCount; ++w)
@@ -3853,16 +3939,11 @@ namespace FastObjects
 							}
 						}
 					}
-					// Only retire unconfirmed clutter tracks once a full window (>= 6 frames) at the leading edge fails.
-					if (!trk.confirmed && !hasLookAhead && winCount >= 6)
-						trk = TrackRecord{};
 					continue;
 				}
 
-				trk.confirmed = true;
-				trk.lastType = cls.type;
-				if (trk.sprtLlr >= WaldSprtConfirmBound())
-					trk.sprtConfirmedOnce = true;
+				if (!trk.confirmed)
+					continue;
 			}
 
 			// Transform stabilized next position p(pairSeconds) from frame t back into frame t+1 image coords!
@@ -3990,7 +4071,10 @@ namespace FastObjects
 			if (trk.sprtConfirmedOnce)
 				outTrk.flags |= TrackFlags::kSprtConfirmed;
 			if (targetPtIdx >= 0 && trk.history[targetPtIdx].bounceRestitutionUsed)
+			{
 				outTrk.flags |= TrackFlags::kBounceRestitutionAssoc;
+				++targetBounceAssocs;
+			}
 			if (targetPtIdx >= 0 && trk.history[targetPtIdx].usedLensTolerance)
 				++outSet.diag.lensCorroboratedAssociations;
 			if (trk.polarityFlipStitched)
@@ -4260,9 +4344,13 @@ namespace FastObjects
 				{
 					++outSet.diag.periodicLatticeRejected;
 					++outSet.diag.clutterRejected;
-					++lastPeriodicLatticeRejected_;
-					if (cfg.enableHotspotAutoMask && !targetObs.picture.Empty())
-						AddHotspotHeat(outSet.tracks[i].cx, outSet.tracks[i].cy, targetObs.picture, 1.0f);
+					if (applyClutterEffects)
+					{
+						clutterEffectAppliedThisCall = true;
+						++lastPeriodicLatticeRejected_;
+						if (cfg.enableHotspotAutoMask && !targetObs.picture.Empty())
+							AddHotspotHeat(outSet.tracks[i].cx, outSet.tracks[i].cy, targetObs.picture, 1.0f);
+					}
 					continue;
 				}
 				if (writeIdx >= maxOutTracks)
@@ -4280,10 +4368,14 @@ namespace FastObjects
 			outSet.count = writeIdx;
 		}
 
+		if (!causalMode || clutterEffectAppliedThisCall)
+			ring_[targetSlot].resolveClutterEffectsApplied = true;
+
 		// Enforce strict zero-vector emission contract for non-Valid tracks and tally final diagnostics.
-		outSet.diag.templateRejectedAssociations = lastTemplateRejected_;
-		outSet.diag.bounceRestitutionAssociations = lastBounceAssociations_;
-		outSet.diag.sprtOccludedCoasts = lastSprtOccludedCoasts_;
+		outSet.diag.templateRejectedAssociations = isLatestTarget ? lastTemplateRejected_ : targetObs.frameTemplateRejected;
+		outSet.diag.bounceRestitutionAssociations = (std::max)(targetBounceAssocs,
+			isLatestTarget ? lastBounceAssociations_ : targetObs.frameBounceAssociations);
+		outSet.diag.sprtOccludedCoasts = isLatestTarget ? lastSprtOccludedCoasts_ : targetObs.frameSprtOccludedCoasts;
 		outSet.diag.validTracks = 0;
 		outSet.diag.uncertainTracks = 0;
 		outSet.diag.coastingTracks = 0;
@@ -4306,8 +4398,11 @@ namespace FastObjects
 				if (outTrk.type == TrajectoryType::Ballistic) ++outSet.diag.ballisticTracks;
 				else if (outTrk.type == TrajectoryType::LinearGlide) ++outSet.diag.linearGlideTracks;
 				else if (outTrk.type == TrajectoryType::Impulse) ++outSet.diag.impulseTracks;
-				if (cfg.enableSessionPrior)
+				if (applyPriorEffects && cfg.enableSessionPrior)
+				{
 					UpdateSessionPrior(tracks_[outSrcTrackIdx[i]]);
+					ring_[targetSlot].resolvePriorEffectsApplied = true;
+				}
 			}
 			else
 			{

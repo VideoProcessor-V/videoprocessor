@@ -7,6 +7,7 @@
 // out-of-line method definitions.
 #pragma once
 
+#include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 
 // Dynamic Drive (WP-15): what the host adapter needs from this renderer, built per call.
@@ -278,6 +279,29 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 	std::string text;
 	// Fix soak-shader: the render-thread shader-compile counter (any thread; atomics). Not a hub module: it needs the renderer's own state.
 	const std::shared_ptr<ImplState> counted = FindImplShared();
+	{
+		const bool unattachedLocked = !Vpv::IsAttached() ||
+			m_unattachedOriginalLock.load(std::memory_order_acquire) ||
+			(counted && counted->unattachedOriginalLock.load(std::memory_order_acquire));
+		bool pathwayCmdRecognized = false;
+		bool isOriginalPath = true;
+		const bool synced = Vpv::RunningPathway::HandleSyncModuleCommand(
+			module, command, unattachedLocked, &bill, pathwayCmdRecognized, isOriginalPath);
+		if (pathwayCmdRecognized)
+		{
+			if (!synced)
+				return false;
+			if (counted)
+			{
+				std::lock_guard<std::mutex> pubLock(counted->publishedVpvMutex);
+				counted->publishedOriginalPathway = isOriginalPath;
+				if (counted->publishedVpvAvailable)
+					counted->publishedVpvSettings.pipelineOriginalPathway = isOriginalPath;
+			}
+			reply = TEXT("status=ok");
+			return true;
+		}
+	}
 	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
 	{
 		reply = CString(VpShaderCompile::FormatStats(counted->shaderCompile.Snapshot()).c_str());

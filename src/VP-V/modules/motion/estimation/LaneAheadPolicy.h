@@ -107,6 +107,8 @@ struct Input {
     bool producerRunning = false;
     bool nextPairP2Ready = true;  // the first pair to estimate has its P2 in the slot
     bool autoAccepted = false;    // S-3a S1 / Q5: auto resolves to on (KeyOn(key, autoAccepted)); false = today's rule
+    uint64_t activePixels = 0;    // active estimate raster area (0 = unmeasured / test fake: zero prior)
+    bool estimateIsGpuTimed = true; // false while Estimate() returns async CPU submit ms without a completed GPU timestamp
 };
 
 struct Decision {

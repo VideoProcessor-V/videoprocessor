@@ -47,8 +47,10 @@ namespace Shaders
 	const std::string& CachedFullDiffTapHeader();
 	const std::string& CachedDctBasisHeader();
 	std::string BuildBandTapsHeader();
+	std::string BuildBandTapsHeader(double hBandTopSigma);
 	std::string BuildHalfBandTapsHeader();
 	std::string BuildFineTapHeader();
+	std::string BuildFineTapHeader(double hBandTopSigma);
 	std::string BuildHalfDiffTapHeader();
 	std::string BuildFullDiffTapHeader();
 	std::string BuildDctBasisHeader();
@@ -99,7 +101,11 @@ namespace Shaders
 	std::string BuildPass2CellStatsBody();
 
 	// ---- PASS 2B (Speedup 2): Exact Chan-Pebay 3x3 Moment Merge + Blind A1/A2/A3 + KxK Solve + TdMaps ----
-	extern const char* const kPass2MergeSolveHeader;
+	extern const char* const kFineHpWarpGainHelpers;
+	extern const char* const kPass2MergeSolveHeaderPart1;
+	extern const char* const kPass2MergeSolveHeaderPart2;
+	const std::string& CachedPass2MergeSolveHeader();
+	std::string BuildPass2MergeSolveHeader();
 	extern const char* const kPass2SolverHeaderPart1;
 	extern const char* const kPass2SolverHeaderPart2;
 	const std::string& CachedPass2SolverHeader();

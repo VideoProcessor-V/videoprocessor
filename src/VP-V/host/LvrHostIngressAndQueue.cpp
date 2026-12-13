@@ -964,6 +964,8 @@ void VpvHostAccess::OnFrameDequeued(
 	const uint64_t prevSourceSequence = s->currentSourceSequence;
 	s->currentSourceSequence = sourceSequence;
 	s->currentFrameGeneration = frameGeneration;
+	s->publishedFrameGeneration.store(frameGeneration, std::memory_order_release);
+	s->publishedFormatKey.store(state ? AlphaSourceFormatKey(*state) : 0u, std::memory_order_release);
 
 	VpvQueuedFrameMeta dequeuedMeta;
 	{
@@ -981,6 +983,7 @@ void VpvHostAccess::OnFrameDequeued(
 		{
 			s->drawFileNominalRange = FileFrameTiming::kNominalRangeUnknown;
 		}
+		s->publishedDrawFileNominalRange.store(s->drawFileNominalRange, std::memory_order_release);
 		VpvLvrHelpers::PruneFrameMetaBeforeLocked(rs.m_frameMeta, sourceSequence);
 		// Inspect next/ahead queued frames for de-judder B and C pairs.
 		s->repeatNextQueued = !r.m_frameQueue.empty() &&
@@ -1388,6 +1391,8 @@ void VpvHostAccess::PlanOutputs(
 	s->ownerRenderer = &r;
 	s->currentSourceSequence = sourceSequence;
 	s->currentFrameGeneration = frameGeneration;
+	s->publishedFrameGeneration.store(frameGeneration, std::memory_order_release);
+	s->publishedFormatKey.store(state ? AlphaSourceFormatKey(*state) : 0u, std::memory_order_release);
 	VpvLvrHelpers::ConsumePendingVpvSettingsLocked(*s);
 	if (s->pipelineSlots.OriginalPathway())
 		return;

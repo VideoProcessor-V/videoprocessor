@@ -3707,6 +3707,8 @@ if (chIdx == 0)
 shared vec4 td_c3_cw_cb[48];
 #if !TD_CH_REUSE_LUMA
 shared vec4 td_c3_cw_cr[48];
+#elif TD_CH_LEAN_REUSE
+shared vec4 td_c3_grad_floor[16];
 #endif
 shared vec4 td_c3_cd_cb[48];
 #if TD_CH_LEAN_REUSE
@@ -3722,7 +3724,8 @@ shared float td_c3_face[16];
 
 float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActiveMask, float mGateOwn,
                       float curV, float refV, vec4 w00, vec4 w10, vec4 w01, vec4 w11,
-                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, float a00, float a10, float a01, float a11, bool enableHuber,
+                      vec4 d00, vec4 d10, vec4 d01, vec4 d11, vec4 gfCorners,
+                      float a00, float a10, float a01, float a11, bool enableHuber,
                       float act00, float act10, float act01, float act11)
 {
     if (!refOk || wSlot < 0)
@@ -3756,10 +3759,10 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
         float diffSq = diff * diff;
         if (td_is_bad(diffSq))
             return 0.0;
-        float k00 = TD_HUBER_KNEE_SQ * max(q00v, TD_NUM_FLOOR);
-        float k10 = TD_HUBER_KNEE_SQ * max(q10v, TD_NUM_FLOOR);
-        float k01 = TD_HUBER_KNEE_SQ * max(q01v, TD_NUM_FLOOR);
-        float k11 = TD_HUBER_KNEE_SQ * max(q11v, TD_NUM_FLOOR);
+        float k00 = TD_HUBER_KNEE_SQ * max(max(q00v, gfCorners.x), TD_NUM_FLOOR);
+        float k10 = TD_HUBER_KNEE_SQ * max(max(q10v, gfCorners.y), TD_NUM_FLOOR);
+        float k01 = TD_HUBER_KNEE_SQ * max(max(q01v, gfCorners.z), TD_NUM_FLOOR);
+        float k11 = TD_HUBER_KNEE_SQ * max(max(q11v, gfCorners.w), TD_NUM_FLOOR);
         if (diffSq > min(min(k00, k10), min(k01, k11)))
         {
             float invDiffSq = 1.0 / diffSq;
@@ -3807,7 +3810,47 @@ vec4 td_c3_sanitize_luma_w(vec4 w)
         w.w);
 }
 
-vec4 td_c3_fetch_masked_luma_w(int b, int ncx, int ncy, bool leanLumaReuse, int K)
+vec4 td_c3_set_comp(vec4 v, int k, float x)
+{
+    if (k == 0) v.x = x;
+    else if (k == 1) v.y = x;
+    else if (k == 2) v.z = x;
+    return v;
+}
+
+vec4 td_c3_renorm_luma_w(vec4 w, int b, int K, int lumaActiveK, vec4 mg0, vec4 mg1, vec4 mg2)
+{
+    w = td_c3_sanitize_luma_w(w);
+    if (K >= lumaActiveK)
+        return w;
+    float wLuma = ((lumaActiveK > 0) ? w.x : 0.0) +
+                  ((lumaActiveK > 1) ? w.y : 0.0) +
+                  ((lumaActiveK > 2) ? w.z : 0.0);
+    float wCur = max(0.0, 1.0 - wLuma);
+    int s0 = td_luma_slot(0);
+    int s1 = td_luma_slot(1);
+    int s2 = td_luma_slot(2);
+    float g0 = (b == 0) ? mg0.x : ((b == 1) ? mg0.y : mg0.w);
+    float g1 = (b == 0) ? mg1.x : ((b == 1) ? mg1.y : mg1.w);
+    float g2 = (b == 0) ? mg2.x : ((b == 1) ? mg2.y : mg2.w);
+    float wc0 = (K > 0 && s0 >= 0 && s0 < lumaActiveK && g0 > 0.0) ? td_vec_comp(w, s0) : 0.0;
+    float wc1 = (K > 1 && s1 >= 0 && s1 < lumaActiveK && g1 > 0.0) ? td_vec_comp(w, s1) : 0.0;
+    float wc2 = (K > 2 && s2 >= 0 && s2 < lumaActiveK && g2 > 0.0) ? td_vec_comp(w, s2) : 0.0;
+    float wChroma = wc0 + wc1 + wc2;
+    vec4 outW = vec4(0.0, 0.0, 0.0, w.w);
+    if (wChroma > TD_NUM_FLOOR)
+    {
+        float scale = 1.0 / max(TD_NUM_FLOOR, wCur + wChroma);
+        if (wChroma * scale > 1.0)
+            scale = 1.0 / wChroma;
+        if (K > 0 && s0 >= 0 && s0 < lumaActiveK && g0 > 0.0) outW = td_c3_set_comp(outW, s0, wc0 * scale);
+        if (K > 1 && s1 >= 0 && s1 < lumaActiveK && g1 > 0.0) outW = td_c3_set_comp(outW, s1, wc1 * scale);
+        if (K > 2 && s2 >= 0 && s2 < lumaActiveK && g2 > 0.0) outW = td_c3_set_comp(outW, s2, wc2 * scale);
+    }
+    return outW;
+}
+
+vec4 td_c3_fetch_masked_luma_w(int b, int ncx, int ncy, bool leanLumaReuse, int K, int lumaActiveK)
 {
     vec4 cPrior = texelFetch(cell_prior, ivec2(ncx, ncy), 0);
     float cFace = (u_has_face_mask > 0.5) ? texelFetch(face_mask, ivec2(ncx, ncy), 0).x : 0.0;
@@ -3818,7 +3861,8 @@ vec4 td_c3_fetch_masked_luma_w(int b, int ncx, int ncy, bool leanLumaReuse, int 
     vec4 mg2 = (K > 2) ? texelFetch(motion_gate, ivec2(2 * TD_CW + ncx, ncy), 0) : vec4(0.0);
     if (td_c3_corner_band_vetoed(b, leanLumaReuse, K, cPrior, cFace, cDiag0W, cLeanWMask, mg0, mg1, mg2))
         return vec4(0.0);
-    return td_c3_sanitize_luma_w(texelFetch(cell_weights_cb, ivec2(b * TD_CW + ncx, ncy), 0));
+    return td_c3_renorm_luma_w(texelFetch(cell_weights_cb, ivec2(b * TD_CW + ncx, ncy), 0),
+                               b, K, lumaActiveK, mg0, mg1, mg2);
 }
 )GLSL";
 
@@ -3831,6 +3875,7 @@ int baseY = wg.y * 16;
 ivec2 p = ivec2(baseX + loc.x, baseY + loc.y);
 
 int K = int(round(u_k));
+int lumaActiveK = max(K, int(round(u_luma_active_k)));
 bool reuseLumaW = (u_reuse_luma_weights > 0.5);
 bool leanLumaReuse = (u_lean_luma_reuse > 0.5);
 
@@ -3897,11 +3942,18 @@ if (cellCacheOk)
 #if TD_CH_LEAN_REUSE
         td_c3_cd_cr[tid] = texelFetch(cell_diag_cr, ivec2(ncx, ncy), 0);
 #endif
+#if TD_CH_REUSE_LUMA && TD_CH_LEAN_REUSE
+        vec2 rawGf = texelFetch(cell_weights_cr, ivec2(ncx, ncy), 0).xy;
+        td_c3_grad_floor[tid] = vec4(
+            (!td_is_bad(rawGf.x) && rawGf.x > 0.0) ? rawGf.x : 0.0,
+            (!td_is_bad(rawGf.y) && rawGf.y > 0.0) ? rawGf.y : 0.0,
+            0.0, 0.0);
+#endif
     }
 }
 memoryBarrierShared();
 barrier();
-// Mask & sanitize reused luma weights per-cell per-band (mirrors CPU TdV2Chroma.h:3701-3710) so bilinear
+// Mask, sanitize & renormalize reused luma weights per-cell per-band (mirrors CPU TdV2Chroma.cpp) so bilinear
 // corners adjacent to bokeh/rack-focus/face/non-finite cells NEVER bleed unmasked weights across boundaries!
 #if TD_CH_REUSE_LUMA
 {
@@ -3925,7 +3977,7 @@ barrier();
         if (td_c3_corner_band_vetoed(bIdx, leanLumaReuse, K, td_c3_prior[ci], td_c3_face[ci], td_c3_cd_cb[ci].w, cLeanWMask, mg0, mg1, mg2))
             td_c3_cw_cb[slot] = vec4(0.0);
         else
-            td_c3_cw_cb[slot] = td_c3_sanitize_luma_w(td_c3_cw_cb[slot]);
+            td_c3_cw_cb[slot] = td_c3_renorm_luma_w(td_c3_cw_cb[slot], bIdx, K, lumaActiveK, mg0, mg1, mg2);
     }
     memoryBarrierShared();
     barrier();
@@ -4068,6 +4120,29 @@ int wSlot2 = reuseLumaW ? td_luma_slot(2) : 2;
 
 		extern const char* const kPassChromaBlendBoundPart2 = R"GLSL(
 bool realTimeLmOnly = (u_realtime_lm_only > 0.5);
+#if TD_CH_REUSE_LUMA && TD_CH_LEAN_REUSE
+vec2 gf00, gf10, gf01, gf11;
+if (useCache)
+{
+    gf00 = td_c3_grad_floor[ci00].xy;
+    gf10 = td_c3_grad_floor[ci10].xy;
+    gf01 = td_c3_grad_floor[ci01].xy;
+    gf11 = td_c3_grad_floor[ci11].xy;
+}
+else
+{
+    vec2 r00 = texelFetch(cell_weights_cr, ivec2(x0, y0), 0).xy;
+    vec2 r10 = texelFetch(cell_weights_cr, ivec2(x1, y0), 0).xy;
+    vec2 r01 = texelFetch(cell_weights_cr, ivec2(x0, y1), 0).xy;
+    vec2 r11 = texelFetch(cell_weights_cr, ivec2(x1, y1), 0).xy;
+    gf00 = vec2((!td_is_bad(r00.x) && r00.x > 0.0) ? r00.x : 0.0, (!td_is_bad(r00.y) && r00.y > 0.0) ? r00.y : 0.0);
+    gf10 = vec2((!td_is_bad(r10.x) && r10.x > 0.0) ? r10.x : 0.0, (!td_is_bad(r10.y) && r10.y > 0.0) ? r10.y : 0.0);
+    gf01 = vec2((!td_is_bad(r01.x) && r01.x > 0.0) ? r01.x : 0.0, (!td_is_bad(r01.y) && r01.y > 0.0) ? r01.y : 0.0);
+    gf11 = vec2((!td_is_bad(r11.x) && r11.x > 0.0) ? r11.x : 0.0, (!td_is_bad(r11.y) && r11.y > 0.0) ? r11.y : 0.0);
+}
+vec4 gfCornersCb = vec4(gf00.x, gf10.x, gf01.x, gf11.x);
+vec4 gfCornersCr = vec4(gf00.y, gf10.y, gf01.y, gf11.y);
+#endif
 vec2 totalDelta = vec2(0.0);
 vec2 sumBandVar = vec2(0.0);
 for (int b = 0; b < 3; ++b)
@@ -4102,11 +4177,11 @@ for (int b = 0; b < 3; ++b)
     }
     else
     {
-        ownW = td_c3_fetch_masked_luma_w(b, cx, cy, true, K);
-        w00  = td_c3_fetch_masked_luma_w(b, x0, y0, true, K);
-        w10  = td_c3_fetch_masked_luma_w(b, x1, y0, true, K);
-        w01  = td_c3_fetch_masked_luma_w(b, x0, y1, true, K);
-        w11  = td_c3_fetch_masked_luma_w(b, x1, y1, true, K);
+        ownW = td_c3_fetch_masked_luma_w(b, cx, cy, true, K, lumaActiveK);
+        w00  = td_c3_fetch_masked_luma_w(b, x0, y0, true, K, lumaActiveK);
+        w10  = td_c3_fetch_masked_luma_w(b, x1, y0, true, K, lumaActiveK);
+        w01  = td_c3_fetch_masked_luma_w(b, x0, y1, true, K, lumaActiveK);
+        w11  = td_c3_fetch_masked_luma_w(b, x1, y1, true, K, lumaActiveK);
         d00  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y0), 0);
         d10  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x1, y0), 0);
         d01  = texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y1), 0);
@@ -4143,15 +4218,15 @@ for (int b = 0; b < 3; ++b)
         float act01 = (sum01 > 0.0) ? 1.0 : 0.0;
         float act11 = (sum11 > 0.0) ? 1.0 : 0.0;
         vec2 bandDelta = vec2(0.0);
-        bandDelta.x += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.x, r0B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
-        bandDelta.y += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.y, r0B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.x += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.x, r0B.x, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCb, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk0, 0, wSlot0, true, 0, mg0, curB.y, r0B.y, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCr, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #if TD_REF_K > 1
-        bandDelta.x += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.x, r1B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
-        bandDelta.y += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.y, r1B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.x += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.x, r1B.x, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCb, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk1, 1, wSlot1, true, 0, mg1, curB.y, r1B.y, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCr, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #endif
 #if TD_REF_K > 2
-        bandDelta.x += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.x, r2B.x, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
-        bandDelta.y += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.y, r2B.y, w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.x += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.x, r2B.x, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCb, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+        bandDelta.y += td_c3_accum_ref(refOk2, 2, wSlot2, true, 0, mg2, curB.y, r2B.y, w00, w10, w01, w11, d00, d10, d01, d11, gfCornersCr, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #endif
         if (abs(bandDelta.x) > 0.0) bandDelta.x = clamp(bandDelta.x, -bound, bound);
         if (abs(bandDelta.y) > 0.0) bandDelta.y = clamp(bandDelta.y, -bound, bound);
@@ -4186,16 +4261,16 @@ for (int b = 0; b < 3; ++b)
         }
         else
         {
-            ownW = reuseLumaW ? td_c3_fetch_masked_luma_w(b, cx, cy, leanLumaReuse, K)
+            ownW = reuseLumaW ? td_c3_fetch_masked_luma_w(b, cx, cy, leanLumaReuse, K, lumaActiveK)
                               : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + cx, cy), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + cx, cy), 0));
             ownD = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + cx, cy), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + cx, cy), 0);
-            w00  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y0, leanLumaReuse, K)
+            w00  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y0, leanLumaReuse, K, lumaActiveK)
                               : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y0), 0));
-            w10  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y0, leanLumaReuse, K)
+            w10  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y0, leanLumaReuse, K, lumaActiveK)
                               : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y0), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y0), 0));
-            w01  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y1, leanLumaReuse, K)
+            w01  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x0, y1, leanLumaReuse, K, lumaActiveK)
                               : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x0, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x0, y1), 0));
-            w11  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y1, leanLumaReuse, K)
+            w11  = reuseLumaW ? td_c3_fetch_masked_luma_w(b, x1, y1, leanLumaReuse, K, lumaActiveK)
                               : (useCbWeights ? texelFetch(cell_weights_cb, ivec2(b * TD_CW + x1, y1), 0) : texelFetch(cell_weights_cr, ivec2(b * TD_CW + x1, y1), 0));
             d00 = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + x0, y0), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + x0, y0), 0);
             d10 = useCbDiag ? texelFetch(cell_diag_cb, ivec2(b * TD_CW + x1, y0), 0) : texelFetch(cell_diag_cr, ivec2(b * TD_CW + x1, y0), 0);
@@ -4242,14 +4317,14 @@ for (int b = 0; b < 3; ++b)
             float act01 = (sum01 > 0.0) ? 1.0 : 0.0;
             float act11 = (sum11 > 0.0) ? 1.0 : 0.0;
             bandDelta += td_c3_accum_ref(refOk0, 0, wSlot0, reuseLumaW, ownActiveMask, mg0, curV, (chIdx == 0) ? r0B.x : r0B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, vec4(0.0), a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #if TD_REF_K > 1
             bandDelta += td_c3_accum_ref(refOk1, 1, wSlot1, reuseLumaW, ownActiveMask, mg1, curV, (chIdx == 0) ? r1B.x : r1B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, vec4(0.0), a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #endif
 #if TD_REF_K > 2
             bandDelta += td_c3_accum_ref(refOk2, 2, wSlot2, reuseLumaW, ownActiveMask, mg2, curV, (chIdx == 0) ? r2B.x : r2B.y,
-                                         w00, w10, w01, w11, d00, d10, d01, d11, a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
+                                         w00, w10, w01, w11, d00, d10, d01, d11, vec4(0.0), a00, a10, a01, a11, enableHuber, act00, act10, act01, act11);
 #endif
         }
         if (abs(bandDelta) > 0.0)
@@ -4999,6 +5074,7 @@ for (int sy = 0; sy < subY; ++sy)
 		extern const char* const kPassChromaLeanDiagHeader = R"GLSL(
 shared uint td_ld_m[64];
 shared float td_ld_b[64];
+shared vec4 td_ld_g[64];
 float td_vec_comp(vec4 v, int k) { if (k == 0) return v.x; if (k == 1) return v.y; return v.z; }
 int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k == 1) return int(round(u_luma_slot_1)); return int(round(u_luma_slot_2)); }
 )GLSL";
@@ -5039,6 +5115,12 @@ int subY = max(1, (cellH + 7) / 8);
 
 uint badMask = 0u;
 float borderCnt = 0.0;
+vec2 gradSum = vec2(0.0);
+float validCnt = 0.0;
+int xClampHi = max(cax0, cax1 - 1);
+int yClampHi = max(cay0, cay1 - 1);
+float invTwoSubX = 0.5 / float(max(1, TD_CSUB_X));
+float invTwoSubY = 0.5 / float(max(1, TD_CSUB_Y));
 for (int sy = 0; sy < subY; ++sy)
 {
     for (int sx = 0; sx < subX; ++sx)
@@ -5056,6 +5138,25 @@ for (int sy = 0; sy < subY; ++sy)
                 vec2 cv = sameCleanRec ? rv : texelFetch(cur_uv, p, 0).xy;
                 if (td_is_bad(rv.x) || td_is_bad(rv.y) || td_is_bad(cv.x) || td_is_bad(cv.y))
                     badMask |= 32u;
+                int xm = max(cax0, px - 1);
+                int xp = min(xClampHi, px + 1);
+                int ym = max(cay0, py - 1);
+                int yp = min(yClampHi, py + 1);
+                vec2 cXm = sameCleanRec ? texelFetch(rec_uv, ivec2(xm, py), 0).xy : texelFetch(cur_uv, ivec2(xm, py), 0).xy;
+                vec2 cXp = sameCleanRec ? texelFetch(rec_uv, ivec2(xp, py), 0).xy : texelFetch(cur_uv, ivec2(xp, py), 0).xy;
+                vec2 cYm = sameCleanRec ? texelFetch(rec_uv, ivec2(px, ym), 0).xy : texelFetch(cur_uv, ivec2(px, ym), 0).xy;
+                vec2 cYp = sameCleanRec ? texelFetch(rec_uv, ivec2(px, yp), 0).xy : texelFetch(cur_uv, ivec2(px, yp), 0).xy;
+                if (!td_is_bad(cv.x) && !td_is_bad(cv.y) &&
+                    !td_is_bad(cXm.x) && !td_is_bad(cXm.y) &&
+                    !td_is_bad(cXp.x) && !td_is_bad(cXp.y) &&
+                    !td_is_bad(cYm.x) && !td_is_bad(cYm.y) &&
+                    !td_is_bad(cYp.x) && !td_is_bad(cYp.y))
+                {
+                    vec2 gx = (cXp - cXm) * invTwoSubX;
+                    vec2 gy = (cYp - cYm) * invTwoSubY;
+                    gradSum += (gx * gx + gy * gy) / 4.0;
+                }
+                validCnt += 1.0;
                 uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
                 if ((packedFl & 512u) != 0u)
                     badMask |= 16u;
@@ -5084,12 +5185,14 @@ for (int sy = 0; sy < subY; ++sy)
 
 td_ld_m[tid] = badMask;
 td_ld_b[tid] = borderCnt;
+td_ld_g[tid] = vec4(gradSum, validCnt, 0.0);
 memoryBarrierShared();
 barrier();
 if (tid < 32)
 {
     td_ld_m[tid] |= td_ld_m[tid + 32];
     td_ld_b[tid] += td_ld_b[tid + 32];
+    td_ld_g[tid] += td_ld_g[tid + 32];
 }
 memoryBarrierShared();
 barrier();
@@ -5098,10 +5201,14 @@ if (tid == 0)
 {
     uint totBadMask = 0u;
     float totBdr = 0.0;
+    vec2 totGrad = vec2(0.0);
+    float totValid = 0.0;
     for (int i = 0; i < 32; ++i)
     {
         totBadMask |= td_ld_m[i];
         totBdr += td_ld_b[i];
+        totGrad += td_ld_g[i].xy;
+        totValid += td_ld_g[i].z;
     }
     vec4 priorT = texelFetch(cell_prior, cell, 0);
     int expFocusBits = int(round(priorT.y));
@@ -5155,7 +5262,10 @@ if (tid == 0)
     }
 #endif
     float ogMeta = (cellFocus ? 1.0 : 0.0) + (cellNonFin ? 2.0 : 0.0) + (cellOverlay ? 4.0 : 0.0) + (cellBokehSkipH ? 8.0 : 0.0);
-    imageStore(cell_own_grain, cell, vec4(0.0, 0.0, 0.0, ogMeta));
+    vec2 meanGradE = (totValid > 0.5 && !cellNonFin) ? max(vec2(0.0), totGrad / totValid) : vec2(0.0);
+    if (td_is_bad(meanGradE.x)) meanGradE.x = 0.0;
+    if (td_is_bad(meanGradE.y)) meanGradE.y = 0.0;
+    imageStore(cell_own_grain, cell, vec4(meanGradE.x, meanGradE.y, totValid, ogMeta));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFin ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
     imageStore(cell_diag_flags, cell, vec4((cellFocus || cellDefoc) ? 1.0 : 0.0, cellNonFin ? 1.0 : 0.0, 0.0, 0.0));
@@ -7869,7 +7979,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c2bCommon += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
 				c2bCommon += Shaders::CachedBandTapsHeader();
 				c2bCommon += Shaders::kCoreHelpers;
-				c2bCommon += Shaders::kPass2MergeSolveHeader;
+				c2bCommon += Shaders::CachedPass2MergeSolveHeader();
 				chromaCoreHeaderCache_.c2ebPrepHdr = c2bCommon + ChromaShaders::kChromaProjIrHelpers;
 				chromaCoreHeaderCache_.c2bHdr = c2bCommon +
 					(useChromaFocusMap ? VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1) : std::string()) +
@@ -8153,7 +8263,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_luma_slot_1", &uLumaSlot1),
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2)
 			};
-			const size_t sh2ld = 64u * sizeof(uint32_t) + 64u * sizeof(float);
+			const size_t sh2ld = 64u * sizeof(uint32_t) + (64u + 64u * 4u) * sizeof(float);
 			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, nD2ld, v2ld, 14, cw, ch, 8, 8, sh2ld))
 				return failVisible("td_v2_c2_lean_diag dispatch failed", StandInKind::GpuDispatchFailed);
 		}
@@ -8192,10 +8302,11 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				c3Hdr += ChromaShaders::kPassChromaBlendHeader;
 			}
 
-			// RED-BUG-6 + Pass 3A lean reuse + HIGH-NEW-01: bind in.lumaCellWeightsTex on cell_weights_cb,
+			// RED-BUG-6 + Pass 3A lean reuse + HIGH-NEW-01 + M4-10: bind in.lumaCellWeightsTex on cell_weights_cb,
+			// sc.ownGrain (local chroma gradient Huber floor) on idle cell_weights_cr when leanLumaReuseGpu,
 			// in.lumaCellDiagCTex on cell_diag_cb, and dstWarpDiag on idle cell_diag_cr (16 SRVs exact, zero aliasing!).
 			pl_tex bindWeightsCb = reuseLumaWeightsGpu ? in.lumaCellWeightsTex : sc.weightsCb;
-			pl_tex bindWeightsCr = sc.weightsCr;
+			pl_tex bindWeightsCr = leanLumaReuseGpu ? sc.ownGrain : sc.weightsCr;
 			pl_tex bindDiagCb = leanLumaReuseGpu ? in.lumaCellDiagCTex : sc.diagCb;
 			pl_tex bindDiagCr = leanLumaReuseGpu ? dstWarpDiag : sc.diagCr;
 
@@ -8211,7 +8322,9 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Storage("coded_delta_raw", sc.codedDeltaRaw)
 			};
 			const float uEnableAsymBlindC3 = cfg_.enableAsymmetricBlindC ? 1.0f : 0.0f;
-			pl_shader_var v3[27] = {
+			const int effLumaActiveK = (in.lumaActiveRefCount > 0) ? (std::min)(in.lumaActiveRefCount, 3) : K;
+			const float uLumaActiveK = static_cast<float>(effLumaActiveK);
+			pl_shader_var v3[28] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -8231,15 +8344,16 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Var("u_luma_slot_0", &uLumaSlot0),
 				VpvGpu::Var("u_luma_slot_1", &uLumaSlot1),
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
+				VpvGpu::Var("u_luma_active_k", &uLumaActiveK),
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
 				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC3)
 			};
 			const size_t c3Vec4Slots =
-				48u + (reuseLumaWeightsGpu ? 0u : 48u) +
+				48u + (reuseLumaWeightsGpu ? (leanLumaReuseGpu ? 16u : 0u) : 48u) +
 				48u + (leanLumaReuseGpu ? 16u : 48u) +
 				(reuseLumaWeightsGpu ? static_cast<size_t>(effChK) * 16u : 0u) + 16u;
 			const size_t shC3 = (c3Vec4Slots * 4u + 16u) * sizeof(float);
-			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 27, cGx, cGy, 16, 16, shC3))
+			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 28, cGx, cGy, 16, 16, shC3))
 				return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);

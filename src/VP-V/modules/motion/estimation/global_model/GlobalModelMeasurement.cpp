@@ -15,19 +15,25 @@ namespace CameraModel
 {
 	namespace
 	{
-		// Why a previous record cannot drive a model-based saving; null = usable by reason.
+		// Why a previous record cannot drive a model-based saving; null = usable by reason (strictly aligned with ReasonUsable).
 		const char* UnusableReason(Reason r)
 		{
+			if (ReasonUsable(r))
+				return nullptr;
 			switch (r)
 			{
-			case Reason::Cut:
-			case Reason::PostCutSeeded: return "after a cut";
+			case Reason::Cut: return "after a cut";
 			case Reason::Flash: return "after a flash";
 			case Reason::GenerationReset: return "after a resync or re-base";
 			case Reason::DeadlineMissed: return "camera record deadline missed";
 			case Reason::NoInput:
 			case Reason::Disabled: return "no camera record";
-			default: return nullptr;
+			case Reason::Ambiguous: return "ambiguous camera motion";
+			case Reason::InverseMismatch: return "forward/backward mismatch";
+			case Reason::Degenerate: return "degenerate camera model";
+			case Reason::TooFewSamples: return "too few samples";
+			case Reason::LowConfidence: return "low confidence";
+			default: return "camera record not usable";
 			}
 		}
 
@@ -105,8 +111,8 @@ namespace CameraModel
 		if (in.cut) why = "scene cut";
 		else if (prev == nullptr) why = "no camera record";
 		else if (!prev->valid) { why = UnusableReason(prev->reason); if (why == nullptr) why = "camera record not valid"; }
-		else if (UnusableReason(prev->reason) != nullptr) why = UnusableReason(prev->reason);
 		else if (prev->confidence < cfg.minConfidence) why = "low confidence";
+		else if (UnusableReason(prev->reason) != nullptr) why = UnusableReason(prev->reason);
 		if (why != nullptr)
 		{
 			plan.fallbackReason = why;
@@ -162,6 +168,11 @@ namespace CameraModel
 		}
 
 		if (!wantBlocks) return plan;
+		if (prev->reason == Reason::PostCutSeeded)
+		{
+			plan.fallbackReason = "after a cut";
+			return plan;
+		}
 		if (!blocksOk)
 		{
 			plan.fallbackReason = prev->labelsOnGpu ? "labels on GPU only" : "no per-block record";

@@ -106,6 +106,7 @@ namespace VpMotion
 		unsigned long long motionEnginePairsBase = 0;     // producer pairs of producers already stopped (Work().producerPairs)
 		bool motionOpticalFlow = true;                    // the optical_flow setting as PlanProducer last saw it
 		bool motionLowLatency = false;                    // the low-latency path as PlanProducer last saw it
+		VpSkeleton::Admission::LatencyMode motionLatencyMode = VpSkeleton::Admission::LatencyMode::Standard;
 		bool motionVramRelease = false;                   // the idle keeper is pressured (set by the keeper, NoteVramRelease)
 		// The camera fit wanted the engine but optical flow is off or did not start (or P-NVOF-SPLIT: its own session failed).
 		bool motionCameraGated = false;

@@ -226,6 +226,7 @@ namespace SourceResolutionMonitor
 			bool cut = false;
 			bool fade = false;
 			float fadeKeep = -1.0f;
+			bool fadeBoundaryCompleted = false;
 		};
 		struct SharedP4Input
 		{
@@ -377,6 +378,11 @@ namespace SourceResolutionMonitor
 		// Copies and jobs dropped that way (diagnostics, tests).
 		unsigned long long StaleJobsDropped() const { return staleJobsDropped.load(std::memory_order_relaxed); }
 		Snapshot Read() const;
+		unsigned long long FadeBoundariesCompleted() const
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			return tracker.FadeBoundariesCompleted();
+		}
 
 		// ---- source identity (doc 61, P14; VP-V module identity/) -------------------------------------------------------
 		// source_id_consensus (default OFF: nothing below runs, every value is byte-identical to before). On: the analysis
@@ -806,6 +812,7 @@ namespace SourceResolutionMonitor
 		void ResetEvidence(const char* cause);   // with `mutex` held: back to native, all evidence cleared
 		std::string gapReason;                   // the last gap's text (ResetEvidence keeps a pointer)
 		double lastAnalysedSeconds = -1.0;
+		std::atomic<uint64_t> lastAnalysedSequence{ 0 };
 		// Frame-bound state.
 		std::atomic<bool> frameBound{ false };
 		std::atomic<uint32_t> frameLead{ 0 };
@@ -977,6 +984,7 @@ namespace SourceResolutionMonitor
 		std::deque<std::pair<double, double>> live;          // (seconds, ratio) of informative frames
 		std::deque<std::pair<double, double>> coherence;     // (seconds, min axis coherence)
 		unsigned long long lastCuts = 0;
+		unsigned long long lastFadeBoundaries = 0;
 		double qualitySmoothed = -1.0, bitsSmoothed = 0.0;
 		uint64_t codingSeq = 0;   // worker only: the memo sequence of a frame the host did not number
 		std::atomic<bool> aheadRan{ false };   // the look-ahead worker analysed a frame (coding neutral there)
@@ -1038,6 +1046,7 @@ namespace SourceResolutionMonitor
 			uint64_t seq = 0;
 			Verdict verdict = Verdict::None;
 			bool fromFrameJudge = false;   // true when judged by fallback frameJudge (flash-cancellable)
+			bool fadeBoundaryCompleted = false;
 		};
 		std::deque<U7AheadEntry> u7AheadHistory;   // guarded by `frameJudgeMutex` (MED-3: consecutive U7 verdicts for LookAheadEvidence)
 		mutable std::mutex frameJudgeMutex;

@@ -222,6 +222,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	dejudderSourceHz = sourceHz;
 	// Vector engine on demand: what wants vectors this frame (previous-frame state), and the forward statistics service.
 	// VPV-HOOK
+	VpSkeleton::Admission::LatencyMode activeLatencyMode = VpSkeleton::Admission::LatencyMode::Standard;
 	{
 	auto vectorHost = VpMotion::MakeVectorEngineHost(*this);
 	VpMotion::VectorEngine::UpdateFacts vectorFacts;
@@ -231,6 +232,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 	// Batch B (plan-motion-engine-switch.md): the engine is ONE switch (vector_demand); any registered want is served, there is no
 	// starter. The wants are previous-frame state (VectorDemandInput).
 	VectorDemand::Input vectorInput = VectorDemandInput(interlaced);
+	activeLatencyMode = vectorInput.latencyMode;
 	// W2-C8 (C8-FINDING): the sigma-delta asks the engine for vectors only when its motion compensation can use them (the
 	// configured motion_compensation of the loaded quantiser; DitherVectorSource.h). A VP-V predicate here, not in Bill's file.
 	vectorInput.wants[static_cast<int>(VectorDemand::Consumer::SigmaDelta)] =
@@ -258,7 +260,7 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 			dejudderReason == DejudderPolicy::Reason::NextFrameDiffers),
 		dejudder && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
 		vectorInput.wants[static_cast<int>(VectorDemand::Consumer::HiccupRepair)], vpvSettings.opticalFlow,
-		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire));
+		vpvSettings.motionAheadFrames, lowLatencyQueueActive.load(std::memory_order_acquire), vectorInput.latencyMode);
 	// The governor's release is a state of this frame: a held matcher is not released (the keeper's latch alone would stay set).
 	vectorEngine.NoteVramRelease(vectorEstimate.motionLifecycle.VramReleaseActive(dejudder != nullptr));
 	vectorEngine.UpdateVectorEngine(vectorInput, vectorFacts, vectorHost);
@@ -301,7 +303,8 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		// and the estimate, not this frame's outcome (a cadence repeat is NoEstimate and must not flap the store). See MotionCutVetoWanted.
 		vectorEngine.SyncSceneDemand(this, !pipelineSlots.OriginalPathway() && VpMotion::MotionCutVetoWanted(vectorDemand,
 			dejudder != nullptr && DejudderPolicy::CanEngageOrAcquiring(dejudderReason, pulldownAcquiring),
-			lowLatencyQueueActive.load(std::memory_order_acquire), queueAheadCapacity.load(std::memory_order_acquire)));
+			lowLatencyQueueActive.load(std::memory_order_acquire), queueAheadCapacity.load(std::memory_order_acquire),
+			activeLatencyMode));
 		// GF-P4 S4: the settled-off branch (de-judder off, 60p / video rate, smooth motion, low latency, native RGB, Original): no estimate
 		// runs, so the matcher builds no pyramid of its own. Its row (synced only in RunDejudderEstimate) is released here, never left
 		// engaged. A transient NoEstimate (cadence repeat, the same frame) keeps the row as the last estimate set it.

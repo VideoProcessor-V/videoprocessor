@@ -67,7 +67,7 @@ namespace MotionAhead
 			return;   // engine off: zero work
 		auto& engine = impl->vectorEngine;
 		if (!::VpMotion::OnDemand::Wanted(engine.OnDemandSettingNow(), impl->lowLatencyQueueActive.load(std::memory_order_acquire),
-			impl->queueAheadCapacity.load(std::memory_order_acquire)))
+			impl->queueAheadCapacity.load(std::memory_order_acquire), engine.LatencyModeNow()))
 			return;
 		using Engine = typename std::decay<decltype(engine)>::type;
 		typename Engine::OnDemandStaged staged;

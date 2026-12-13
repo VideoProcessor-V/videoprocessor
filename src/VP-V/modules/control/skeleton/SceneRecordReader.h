@@ -30,6 +30,7 @@ namespace VpSkeleton
 			bool cut = false;
 			bool fade = false;
 			float fadeKeep = -1.0f;
+			bool fadeBoundaryCompleted = false;
 		};
 
 		// Peek-only store reader of full scene verdict (out-of-line in SceneRecordReader.cpp).

@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace VpLaneProducts { class LightLevelKernel; }   // lane/LaneGpuLightKernel.h (not included here)
-namespace VpSkeleton { class SpareHost; struct Graph; class QueueWindowBoard; struct SlotBudget; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B), core/QueueWindow.h, core/RenderBudget.h
+namespace VpSkeleton { class SpareHost; struct Graph; class QueueWindowBoard; struct SlotBudget; struct OverloadState; }   // core/PostPresentSpare.h, core/ProductGraph.h (CFA-3B), core/QueueWindow.h, core/RenderBudget.h, core/OverloadOrder.h
 
 namespace Vpv
 {
@@ -53,7 +53,7 @@ namespace Vpv
 		{
 			bool valid = false;               // both P4 records were readable
 			const char* why = "";             // when !valid: the cause token (AcquireCause) or a short reason; static text, never freed
-			bool cut = false, cutPossible = false, fade = false, flash = false;
+			bool cut = false, cutPossible = false, fade = false, flash = false, fadeBoundaryCompleted = false;
 			bool confirmed = false;           // the verdict saw frame seq + 1 (false = provisional, rewritten at the next frame's seal)
 			bool gridLaw = false;             // the 32 x 18 grid judged it (false: no grid, the v1 pair law)
 			float cutStrength = 0.0f;         // 0..1, 1 = cut
@@ -82,6 +82,7 @@ namespace Vpv
 			bool flash = false, cutPossible = false, confirmed = false;   // U7 v2 (SceneFacts above)
 			float cutStrength = 0.0f;
 			float fadeKeep = -1.0f;           // U7 v3: FrameAnalysis::Scene::fadeKeep (< 0 = not given)
+			bool fadeBoundaryCompleted = false;
 			From from = From::None;
 			const char* why = "";             // when !known: why (AcquireCause token, "no store owner", "no analysis lane"); static text
 		};
@@ -289,6 +290,8 @@ namespace Vpv
 			virtual void SetTdDeclaredSliceMs(const void* /*host*/, double /*sliceMs*/, uint8_t /*tdFullTier*/ = 0) {}
 			virtual bool SlotBudgetSnapshotOf(const void* /*host*/, double& /*periodMs*/, double& /*renderMs*/,
 				double& /*budgetMs*/, bool& /*measured*/) const { return false; }
+			virtual const VpSkeleton::OverloadState* OverloadStateOf(const void* /*host*/) const { return nullptr; }
+			virtual bool LastFrameRenderMsOf(const void* /*host*/, double& /*lastRenderMs*/) const { return false; }
 			virtual std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void* /*host*/) const { return nullptr; }
 			virtual void SetSealObserver(const void* /*host*/, SealObserver /*observer*/) {}
 			virtual void SetExternalLiveFill(const void* /*host*/, ExternalLiveFill /*fill*/) {}

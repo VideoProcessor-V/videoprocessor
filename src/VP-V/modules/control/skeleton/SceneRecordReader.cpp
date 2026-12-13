@@ -271,6 +271,7 @@ namespace VpSkeleton
 			out.cut = scene.cut;
 			out.fade = scene.fade;
 			out.fadeKeep = scene.fadeKeep;
+			out.fadeBoundaryCompleted = scene.fadeBoundaryCompleted;
 			return true;
 		}
 
@@ -292,6 +293,7 @@ namespace VpSkeleton
 						out.cut = scene.cut;
 						out.fade = scene.fade;
 						out.fadeKeep = scene.fadeKeep;
+						out.fadeBoundaryCompleted = scene.fadeBoundaryCompleted;
 						if (why != nullptr)
 							*why = "";
 						return true;
@@ -341,6 +343,7 @@ namespace VpSkeleton
 						out.cut = a.cut;
 						out.fade = a.fade;
 						out.fadeKeep = a.fadeKeep;
+						out.fadeBoundaryCompleted = a.fadeBoundaryCompleted;
 						found = true;
 					}
 					else

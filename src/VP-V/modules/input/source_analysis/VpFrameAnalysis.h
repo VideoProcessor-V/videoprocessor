@@ -167,7 +167,7 @@ namespace VpFrameAnalysis
 	public:
 		// `studio` maps the sampler's codes to studio codes (StudioLumaMap); the reducer applies it on the Q6 axis,
 		// interpolated between whole codes (exact at every whole code).
-		Reducer(const FrameAnalysis::Rect& picture, const std::array<uint16_t, 1024>& studio);
+		Reducer(const FrameAnalysis::Rect& picture, const std::array<uint16_t, 1024>& studio, bool smoothFullToLimited16 = false);
 		// Row y's sampler values as Q6 (LumaRowReader::RowQ6) for [picture.left, picture.right). Rows outside are ignored.
 		// Mean / APL, BTB / WTW / near-black / clipped shares use the exact Q6 value; the record's
 		// histogram and its integer minimum / percentiles / maximum are whole studio codes (the Store contract).

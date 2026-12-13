@@ -554,6 +554,7 @@ struct VpvHostAccess::ImplState
 	std::string lockedBillChromaUpscaler;
 	mutable std::mutex publishedVpvMutex;
 	RendererSettingsExtension publishedVpvSettings;
+	bool publishedOriginalPathway = true;
 	bool publishedVpvAvailable = false;
 	std::mutex pendingVpvMutex;
 	RendererSettingsExtension pendingVpvSettings;
@@ -1035,6 +1036,9 @@ struct VpvHostAccess::ImplState
 	VideoFrameFormatterOutputContract drawRgbCpuContract{};
 	GpuRgbUnpack::RangeOverride drawRgbRange = GpuRgbUnpack::RangeOverride::Auto;
 	uint8_t drawFileNominalRange = 0;
+	std::atomic<uint64_t> publishedFrameGeneration{ 0 };
+	std::atomic<uint64_t> publishedFormatKey{ 0 };
+	std::atomic<uint8_t> publishedDrawFileNominalRange{ 0 };
 	std::string unknownSourceRangeLogged;
 	bool drawNativeRgbUpload = false;
 	bool lastLossless422Upload = false;

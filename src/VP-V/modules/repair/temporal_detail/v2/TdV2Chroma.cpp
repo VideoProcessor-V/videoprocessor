@@ -3371,6 +3371,9 @@ namespace TdV2
 						lumaSlotForChroma[k] = k;
 					}
 				}
+				const int effLumaActiveK = (in.lumaActiveRefCount > 0)
+					? (std::min)(in.lumaActiveRefCount, kMaxBlendRefs)
+					: K;
 				for (int b = 0; b < 3; ++b)
 				{
 					for (int k = 0; k < K; ++k)
@@ -3389,6 +3392,52 @@ namespace TdV2
 									continue;
 								const double wv = srcW[ci];
 								cellW[b][k][ci] = (std::isfinite(wv) && wv > 0.0) ? wv : 0.0;
+							}
+						}
+					}
+					if (K < effLumaActiveK)
+					{
+						for (size_t ci = 0; ci < numCells; ++ci)
+						{
+							if (isFaceMaskedCell(ci) || isFocusVetoedBand(ci, b) || nonFiniteCellFlag[ci] != 0u)
+								continue;
+							double wLuma = 0.0;
+							for (int lk = 0; lk < effLumaActiveK; ++lk)
+							{
+								const auto& srcL = (*in.lumaCellWeights)[b][lk];
+								if (ci < srcL.size())
+								{
+									const double lv = srcL[ci];
+									if (std::isfinite(lv) && lv > 0.0)
+										wLuma += lv;
+								}
+							}
+							const double wCur = (std::max)(0.0, 1.0 - wLuma);
+							double wChroma = 0.0;
+							for (int k = 0; k < K; ++k)
+							{
+								const int lk = lumaSlotForChroma[k];
+								const WarpedChromaRef& wr = refs[static_cast<size_t>(k)];
+								const double gk = (b == 0)
+									? wr.motionGate.gateL[ci]
+									: ((b == 1) ? wr.motionGate.gateMH[ci] : wr.motionGate.gateH[ci]);
+								if (lk < 0 || lk >= effLumaActiveK || wr.isExactCopy || gk <= 0.0)
+									cellW[b][k][ci] = 0.0;
+								else
+									wChroma += cellW[b][k][ci];
+							}
+							if (wChroma > kEngineNumFloor)
+							{
+								double scale = 1.0 / (std::max)(kEngineNumFloor, wCur + wChroma);
+								if (wChroma * scale > 1.0)
+									scale = 1.0 / wChroma;
+								for (int k = 0; k < K; ++k)
+									cellW[b][k][ci] *= scale;
+							}
+							else
+							{
+								for (int k = 0; k < K; ++k)
+									cellW[b][k][ci] = 0.0;
 							}
 						}
 					}
@@ -4439,10 +4488,56 @@ namespace TdV2
 				}
 			}
 
-			// Audit A-1 / SC-12 lean luma-reuse CPU/GPU parity: when enableLeanChromaLumaReuse && in.lumaCellDiagC != nullptr,
-			// map Luma's role-matched cellDiagC[b][lk] and step-prior band variance 1:1 with GPU TD_CH_LEAN_REUSE!
+			// Audit A-1 / SC-12 / M4-10 lean luma-reuse CPU/GPU parity: when enableLeanChromaLumaReuse && in.lumaCellDiagC != nullptr,
+			// map Luma's role-matched cellDiagC[b][lk] floored by local coded chroma gradient energy and step-prior band variance
+			// 1:1 with GPU TD_CH_LEAN_REUSE!
 			if (reuseLumaW && cfg_.enableLeanChromaLumaReuse && in.lumaCellDiagC != nullptr)
 			{
+				std::vector<double> cellGradFloor(numCells, 0.0);
+				if (!codedActive.Empty())
+				{
+					const int xMin = codedActive.x0;
+					const int xMax = (std::max)(codedActive.x0, codedActive.x1 - 1);
+					const int yMin = codedActive.y0;
+					const int yMax = (std::max)(codedActive.y0, codedActive.y1 - 1);
+					const double invTwoSubX = 0.5 / static_cast<double>((std::max)(1, cSubX));
+					const double invTwoSubY = 0.5 / static_cast<double>((std::max)(1, cSubY));
+					std::vector<double> cellGradSum(numCells, 0.0);
+					std::vector<size_t> cellGradCnt(numCells, 0u);
+					for (int py = codedActive.y0; py < codedActive.y1; ++py)
+					{
+						const double ly = in.siting.CodedToLumaY(static_cast<double>(py), cSubY);
+						const int cy = (std::max)(0, (std::min)(res.cellsH - 1, static_cast<int>(std::floor(ly)) / cellPx));
+						const int ym = (std::max)(yMin, py - 1);
+						const int yp = (std::min)(yMax, py + 1);
+						for (int px = codedActive.x0; px < codedActive.x1; ++px)
+						{
+							const double lx = in.siting.CodedToLumaX(static_cast<double>(px), cSubX);
+							const int cx = (std::max)(0, (std::min)(res.cellsW - 1, static_cast<int>(std::floor(lx)) / cellPx));
+							const size_t ci = static_cast<size_t>(cy) * static_cast<size_t>(res.cellsW) + static_cast<size_t>(cx);
+							const int xm = (std::max)(xMin, px - 1);
+							const int xp = (std::min)(xMax, px + 1);
+							const double cv = codedClean.at(px, py);
+							const double cXm = codedClean.at(xm, py);
+							const double cXp = codedClean.at(xp, py);
+							const double cYm = codedClean.at(px, ym);
+							const double cYp = codedClean.at(px, yp);
+							if (std::isfinite(cv) && std::isfinite(cXm) && std::isfinite(cXp) &&
+							    std::isfinite(cYm) && std::isfinite(cYp))
+							{
+								const double gx = (cXp - cXm) * invTwoSubX;
+								const double gy = (cYp - cYm) * invTwoSubY;
+								cellGradSum[ci] += (gx * gx + gy * gy) / 4.0;
+							}
+							++cellGradCnt[ci];
+						}
+					}
+					for (size_t ci = 0; ci < numCells; ++ci)
+					{
+						if (cellGradCnt[ci] > 0u && nonFiniteCellFlag[ci] == 0u)
+							cellGradFloor[ci] = (std::max)(0.0, cellGradSum[ci] / static_cast<double>(cellGradCnt[ci]));
+					}
+				}
 				for (int b = 0; b < 3; ++b)
 				{
 					for (size_t ci = 0; ci < numCells; ++ci)
@@ -4459,7 +4554,10 @@ namespace TdV2
 						if (srcD.size() == numCells)
 						{
 							for (size_t ci = 0; ci < numCells; ++ci)
-								cellDiagC[b][k][ci] = srcD[ci];
+							{
+								const double qv = srcD[ci];
+								cellDiagC[b][k][ci] = std::isfinite(qv) ? (std::max)(qv, cellGradFloor[ci]) : qv;
+							}
 						}
 					}
 				}

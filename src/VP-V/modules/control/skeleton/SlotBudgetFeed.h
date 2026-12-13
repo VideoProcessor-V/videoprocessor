@@ -59,6 +59,7 @@ namespace Vpv
 					usedSeen_ = false;
 					usedEwmaMs_ = 0.0;
 					sharedMs_ = 0.0;
+					lastFrameRenderMs_.store(0.0, std::memory_order_release);
 					host.SetBudget(0.0, 0.0);
 					host.Reset();
 					if (presenter != nullptr)
@@ -72,7 +73,10 @@ namespace Vpv
 				originalSeen_ = false;
 				// R1: a render sample only from a frame that rendered a new source frame.
 				if (f.rendered && !f.plain && !f.cadenceRepeat && f.renderMs > 0.0)
+				{
 					budget_.Note(f.renderMs);
+					lastFrameRenderMs_.store(f.renderMs, std::memory_order_release);
+				}
 				const double hz = f.captureRateHz > 0.0 ? f.captureRateHz : cachedRateHz_ > 0.0 ? cachedRateHz_ : f.nominalRateHz;   // measured first, nominal only when unmeasured (rule 6)
 				rateHz_ = hz;
 				periodMs_ = hz > 0.0 ? 1000.0 / hz : 0.0;
@@ -120,6 +124,7 @@ namespace Vpv
 				usedSeen_ = false;
 				usedEwmaMs_ = 0.0;
 				sharedMs_ = 0.0;
+				lastFrameRenderMs_.store(0.0, std::memory_order_release);
 				if (presenter != nullptr)
 					presenter->spareSlotMs.store(0.0, std::memory_order_release);
 			}
@@ -140,6 +145,7 @@ namespace Vpv
 			uint64_t BudgetFeeds() const { return budgetFeeds_; }
 			uint64_t Calls() const { return calls_; }
 			double SharedMs() const { return sharedMs_; }
+			double LastFrameRenderMs() const noexcept { return lastFrameRenderMs_.load(std::memory_order_acquire); }
 
 			// Ctrl+Alt+D / Ctrl+I status text (rule 5: the missing feed says so).
 			std::string StatusLine() const
@@ -175,6 +181,7 @@ namespace Vpv
 			bool usedSeen_ = false;
 			double declaredSliceMs_ = 0.0;
 			double sharedMs_ = 0.0;
+			std::atomic<double> lastFrameRenderMs_{ 0.0 };
 			uint64_t calls_ = 0;
 			uint64_t budgetFeeds_ = 0;
 		};

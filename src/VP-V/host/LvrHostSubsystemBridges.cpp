@@ -25,6 +25,7 @@
 // =========================================================================
 #include <pch.h>
 
+#include <VP-V/core/RunningPathway.h>
 #include <VP-V/host/LvrHostInternal.h>
 
 namespace
@@ -122,6 +123,110 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 			input.dolbyTunnelPackedAlignment =
 				Vpv::Capture::DvTunnelHighAlignedOf(*converted) ? 1u : 2u;
 		}
+	}
+	if (!state.dolbyVisionTunnel)
+	{
+		struct ActiveImplCandidate
+		{
+			LibplaceboVideoRenderer* renderer = nullptr;
+			bool originalPathway = true;
+			bool havePublished = false;
+			std::string sourceRange;
+			uint8_t drawNominalRange = FileFrameTiming::kNominalRangeUnknown;
+			uint64_t currentGen = 0;
+			uint64_t currentFormatKey = 0;
+		};
+		std::vector<ActiveImplCandidate> candidates;
+		{
+			std::lock_guard<std::mutex> storeLock(VpvHostStore::StoreMutex());
+			candidates.reserve(VpvHostStore::ImplMap().size());
+			for (const auto& kv : VpvHostStore::ImplMap())
+			{
+				if (!kv.second)
+					continue;
+				ActiveImplCandidate c;
+				c.renderer = kv.second->ownerRenderer;
+				{
+					std::lock_guard<std::mutex> pubLock(kv.second->publishedVpvMutex);
+					c.havePublished = kv.second->publishedVpvAvailable;
+					if (c.havePublished)
+					{
+						c.originalPathway = kv.second->publishedOriginalPathway;
+						c.sourceRange = kv.second->publishedVpvSettings.sourceRange;
+					}
+				}
+				c.drawNominalRange = kv.second->publishedDrawFileNominalRange.load(std::memory_order_acquire);
+				c.currentGen = kv.second->publishedFrameGeneration.load(std::memory_order_acquire);
+				c.currentFormatKey = kv.second->publishedFormatKey.load(std::memory_order_acquire);
+				candidates.push_back(std::move(c));
+			}
+		}
+		const ActiveImplCandidate* matched = nullptr;
+		uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+		for (const ActiveImplCandidate& c : candidates)
+		{
+			if (!c.renderer)
+				continue;
+			std::lock_guard<std::mutex> qLock(c.renderer->m_queueMutex);
+			for (const auto& entry : c.renderer->m_frameQueue)
+			{
+				if (entry.analysis == cache)
+				{
+					matched = &c;
+					if (const RendererState* rs = VpvHostStore::FindRenderer(c.renderer))
+					{
+						const auto metaIt = rs->m_frameMeta.find(entry.sourceSequence);
+						if (metaIt != rs->m_frameMeta.end() && metaIt->second.fileFrame)
+							queuedNominalRange = metaIt->second.fileNominalRange;
+					}
+					break;
+				}
+			}
+			if (matched)
+				break;
+		}
+		if (!matched)
+		{
+			if (candidates.size() == 1)
+				matched = &candidates[0];
+			else
+			{
+				const uint64_t stateFormatKey = AlphaSourceFormatKey(state);
+				for (const ActiveImplCandidate& c : candidates)
+				{
+					if (generation != 0 && (c.currentGen == generation || c.currentFormatKey == generation))
+					{
+						matched = &c;
+						break;
+					}
+				}
+				if (!matched && stateFormatKey != 0)
+				{
+					for (const ActiveImplCandidate& c : candidates)
+					{
+						if (c.currentFormatKey == stateFormatKey)
+						{
+							matched = &c;
+							break;
+						}
+					}
+				}
+			}
+		}
+		const bool isOriginalPath = (matched && matched->havePublished)
+			? matched->originalPathway
+			: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
+		const auto* rawExt = converted ? Vpv::Capture::RawOf(*converted) : nullptr;
+		input.sourceSampleRangeOverride = VpvResolveNonDvSampleRangeOverride(
+			isOriginalPath,
+			matched ? matched->sourceRange : std::string(),
+			queuedNominalRange,
+			matched ? matched->drawNominalRange : FileFrameTiming::kNominalRangeUnknown,
+			rawExt != nullptr,
+			rawExt != nullptr && rawExt->dvTunnelRaw,
+			rawExt != nullptr && rawExt->rawFullRange,
+			converted != nullptr && converted->pixels.empty(),
+			converted != nullptr ? converted->contract.sampleRange : VideoFrameSampleRange::UNKNOWN);
 	}
 	return VpvPrepareAnalysisFrame(input, failureReason);
 }
@@ -371,7 +476,12 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 		bool measured = false;
 		if (demand->SlotBudgetSnapshotOf(this, periodMs, renderMs, budgetMs, measured) && measured && periodMs > 0.0)
 		{
-			f.renderBudgetExceeded = (renderMs > periodMs);
+			double demandSingleMs = 0.0;
+			const bool haveDemandSingle = demand->LastFrameRenderMsOf(this, demandSingleMs) && demandSingleMs > 0.0;
+			const double singleFrameRenderMs = haveDemandSingle
+				? demandSingleMs
+				: ((lastRenderMs > 0.0) ? lastRenderMs : renderMs);
+			f.renderBudgetExceeded = (singleFrameRenderMs > periodMs);
 			f.renderHeadroomAllowsAssist = (budgetMs > 0.0 && !f.renderBudgetExceeded);
 		}
 	}
@@ -860,6 +970,7 @@ void VpvHostAccess::ImplState::ApplyMotionInvalidate()
 			dejudderAheadPayloadSequence = 0;
 			if (!pipelineSlots.OriginalPathway())
 			{
+				Vpv::MotionHost::ResetCameraBlend(this);
 				grainSeparationHost.ForgetHistory(this);
 				tdHost.ForgetHistory();
 			}

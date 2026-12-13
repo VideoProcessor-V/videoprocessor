@@ -353,6 +353,7 @@ inline void VpvDumpExtensionSettings(const RendererSettingsExtension& e, std::os
 	Put(o, "latencyMode", e.latencyMode);
 	Put(o, "tdGamesMode", e.tdGamesMode);
 	Put(o, "tdLookaheadFrames", e.tdLookaheadFrames);
+	Put(o, "tdHBandTopSigma", e.tdHBandTopSigma);
 	Put(o, "grainSeparation", e.grainSeparation);
 	Put(o, "grainSeparationStepdownShare", e.grainSeparationStepdownShare);
 	Put(o, "grainSepRepeatGate", e.grainSepRepeatGate);

@@ -737,7 +737,8 @@ namespace TdV2
 		const std::vector<double>* revPrevFineEnergy,
 		const std::vector<double>* revCurWarpedMidEnergy,
 		const std::vector<double>* revCurWarpedFineEnergy,
-		StandInRegistry* standIns)
+		StandInRegistry* standIns,
+		double hBandTopSigma)
 	{
 		AlignedSharpnessSummary out;
 		out.exactCopyFracPrev1 = exactCopyFracPrev1;
@@ -751,7 +752,8 @@ namespace TdV2
 			return out;
 		}
 
-		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+		const double effTopSigma = ClampHBandTopSigma(hBandTopSigma);
+		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(effTopSigma);
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
 		// Exact 0-dB SNR texture floor in the (M + H) band domain against 1-LSB quantization noise.
@@ -803,7 +805,7 @@ namespace TdV2
 			const double eCurH = (std::max)(0.0, ch - grainLeakH);
 			const double eCur = eCurM + eCurH;
 
-			const double betaHp = (std::max)(FineBandBicubicWarpVarianceGain(vx, vy), kRoleNumFloor);
+			const double betaHp = (std::max)(FineBandBicubicWarpVarianceGain(vx, vy, effTopSigma), kRoleNumFloor);
 			const double ePrevM = (std::max)(0.0, pm - grainLeakM);
 			// Debias bicubic sub-pixel H-band warp attenuation so fractional pans do not bias r_t.
 			const double ePrevH = (std::max)(0.0, (ph / betaHp) - grainLeakH);

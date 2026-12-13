@@ -108,7 +108,8 @@ namespace Vpv
 			// The renderer's post-present spare slot (null without host state). Render thread / single-threaded tests only.
 			VpSkeleton::SpareHost* SpareOf(const void* host) const;
 			// W4-1 / G3: the renderer's ONE OverloadArbiter and its state (null without host state). Render thread / single-threaded tests only.
-			const VpSkeleton::OverloadState* OverloadStateOf(const void* host) const;
+			const VpSkeleton::OverloadState* OverloadStateOf(const void* host) const override;
+			bool LastFrameRenderMsOf(const void* host, double& lastRenderMs) const override;
 			VpSkeleton::OverloadArbiter* OverloadArbiterOf(const void* host) const;
 			void SetTdFullTier(const void* host, uint8_t fullTier);
 			std::string OverloadFillNoticeOf(const void* host) const;

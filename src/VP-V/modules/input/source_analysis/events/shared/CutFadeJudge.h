@@ -217,6 +217,7 @@ struct EventSignals {
     bool cutPossible = false;
     bool fade = false;
     bool flash = false;
+    bool fadeBoundaryCompleted = false;
     uint32_t histDistance = 0;   // normalised L1 distance, 0..65535 (65535 = disjoint histograms)
 };
 
@@ -246,6 +247,7 @@ struct CutVerdict {
     bool confirmed = false;
     bool cut = false;
     bool flash = false;
+    bool fadeBoundaryCompleted = false;
     bool candidate = false;
     bool partStart = false;
     bool gridLaw = false;
@@ -259,12 +261,14 @@ public:
     void Reset();
     CutVerdict Push(uint64_t seq, const SourceStats::Record& rec);
     CutVerdict Provisional();
+    uint64_t FadeBoundariesCompleted() const { return fadeBoundariesCompleted_; }
 
 private:
     struct Entry {
         uint64_t seq = 0;
         Grid grid;
         SourceStats::Record rec;
+        BlankVerdict blank;
         bool fallbackRec = false;
         bool partStart = false;
         bool flat = false;
@@ -276,6 +280,10 @@ private:
     static constexpr int kHistory = kRefFrames + 1;
 
     static CutVerdict StartVerdict(uint64_t seq);
+    static bool IsBlankOrFlat(const Entry& e);
+    static bool IsCollapsingFadeStep(const Entry& prev, const Entry& cur);
+    static bool IsExpandingFadeStep(const Entry& cur, const Entry& next);
+    static bool DiffersFromAnchor(const Entry& anchor, const Entry& cur);
     const Entry* Back(int i) const;
     void ScoreAgainst(const Entry& prev, Entry* cur) const;
     void Commit(const Entry& e);
@@ -287,6 +295,10 @@ private:
     int count_ = 0;
     Entry pending_;
     bool hasPending_ = false;
+    Entry preFadeAnchor_;
+    bool hasPreFadeAnchor_ = false;
+    bool inFadeOrBlack_ = false;
+    uint64_t fadeBoundariesCompleted_ = 0;
 };
 
 // ---- the soft reset on a high-confidence non-cut candidate (cut_soft_reset; C5 batch B) --------------------------------------

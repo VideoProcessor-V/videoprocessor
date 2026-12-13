@@ -134,7 +134,8 @@
     "td_neighborhood_clamp": "off",
     "td_region_tailoring": "off",
     "td_bokeh_match_delta": "off",
-    "td_region_deband": "off"
+    "td_region_deband": "off",
+    "td_h_band_top_sigma": "0.0"
   },
   "units": [
     {
@@ -609,6 +610,18 @@
           "values": [
             "off",
             "on"
+          ],
+          "slot": "repair.encoding"
+        },
+        {
+          "key": "td_h_band_top_sigma",
+          "label": "Fine-band top grain-omission cutoff sigma (<1.0 px)",
+          "values": [
+            "0.0",
+            "0.35",
+            "0.50",
+            "0.70",
+            "0.85"
           ],
           "slot": "repair.encoding"
         }

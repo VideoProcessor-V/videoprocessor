@@ -173,12 +173,11 @@ namespace VpFrameAnalysis
 		{
 			// The lanes are on the 16-bit lane scale = Q6. P010 / P210 are ten-bit containers: their low six bits are padding
 			// (zero by the format; gate cb-chk r1 SHOULD 1), so they are masked off and never read as a fraction. Only the
-			// decoded DV plane (12-bit codes, code12 << 4) carries real fraction bits.
-			const bool twelveBitP016 = (m_source.encoding == Vpv::FileEncoding::kP016);
-			const bool tenBitLanes = (m_source.format != AnalysisLumaFormat::DecodedDolbyVision422) && !twelveBitP016;
-			const uint16_t laneMask = tenBitLanes
-				? static_cast<uint16_t>(0xFFC0u)
-				: (twelveBitP016 ? static_cast<uint16_t>(0xFFF0u) : static_cast<uint16_t>(0xFFFFu));
+			// decoded DV plane (12-bit codes, code12 << 4) and true 16-bit kP016 (bitShift 0, colorDepth 16) carry real fraction bits.
+			const bool true16BitPlane = m_source.format == AnalysisLumaFormat::P010 &&
+				m_source.encoding == Vpv::FileEncoding::kP016;
+			const bool tenBitLanes = m_source.format != AnalysisLumaFormat::DecodedDolbyVision422 && !true16BitPlane;
+			const uint16_t laneMask = tenBitLanes ? static_cast<uint16_t>(0xFFC0u) : static_cast<uint16_t>(0xFFFFu);
 			// A limited plane that needs no decode (NeedsLumaPlane false) with real fraction bits is read in place.
 			const bool needsDecode = Vpv::AnalysisDomain::NeedsLumaPlane(m_source);
 			if (!needsDecode && !tenBitLanes)
@@ -190,9 +189,28 @@ namespace VpFrameAnalysis
 					m_buffer[static_cast<size_t>(i)] = static_cast<uint16_t>(plane[x0 + i] & laneMask);
 				return m_buffer.data();
 			}
-			// Full range: Sample()'s remap (PlaneLuma, the source's own law) carried onto the Q6 axis.
+			// Full range: true 16-bit kP016 maps all 65536 Q6 values smoothly onto limited-domain Q6 [64*64..940*64];
+			// 10/12-bit plane formats carry Sample()'s PlaneLuma remap onto the Q6 axis.
 			if (m_planeQ6.empty())
-				BuildQ6Map(m_planeQ6, [this](int code) { return m_source.PlaneLuma(static_cast<uint16_t>(code)); });
+			{
+				if (true16BitPlane && m_source.MapsToLimitedDomain())
+				{
+					m_planeQ6.resize(kQ6Values);
+					const int64_t blackQ6 = static_cast<int64_t>(FrameAnalysis::kStudioBlack) * static_cast<int64_t>(kQ6PerCode);
+					const int64_t spanQ6 = static_cast<int64_t>(FrameAnalysis::kStudioWhite - FrameAnalysis::kStudioBlack) *
+						static_cast<int64_t>(kQ6PerCode);
+					const int64_t max16 = static_cast<int64_t>(kQ6Values - 1u);
+					for (uint32_t c16 = 0; c16 < kQ6Values; ++c16)
+					{
+						const int64_t mapped = blackQ6 + Vpv::AnalysisDomain::RoundDivide(static_cast<int64_t>(c16) * spanQ6, max16);
+						m_planeQ6[c16] = static_cast<uint16_t>((std::max)(int64_t(0), (std::min)(max16, mapped)));
+					}
+				}
+				else
+				{
+					BuildQ6Map(m_planeQ6, [this](int code) { return m_source.PlaneLuma(static_cast<uint16_t>(code)); });
+				}
+			}
 			for (int i = 0; i < count; ++i)
 				m_buffer[static_cast<size_t>(i)] = m_planeQ6[plane[x0 + i] & laneMask];
 			return m_buffer.data();
@@ -221,10 +239,41 @@ namespace VpFrameAnalysis
 		return m_buffer.data();
 	}
 
-	Reducer::Reducer(const FrameAnalysis::Rect& picture, const std::array<uint16_t, 1024>& studio)
+	Reducer::Reducer(const FrameAnalysis::Rect& picture, const std::array<uint16_t, 1024>& studio, bool smoothFullToLimited16)
 		: m_picture(picture)
 	{
-		BuildQ6Map(m_studioQ6, [&studio](int code) { return studio[static_cast<size_t>(code)]; });
+		bool identityStudio = true;
+		for (size_t code = 0; code < studio.size(); ++code)
+		{
+			if (studio[code] != static_cast<uint16_t>(code))
+			{
+				identityStudio = false;
+				break;
+			}
+		}
+		if (identityStudio)
+		{
+			m_studioQ6.resize(kQ6Values);
+			for (uint32_t q6 = 0; q6 < kQ6Values; ++q6)
+				m_studioQ6[q6] = static_cast<uint16_t>(q6);
+		}
+		else if (smoothFullToLimited16)
+		{
+			m_studioQ6.resize(kQ6Values);
+			const int64_t blackQ6 = static_cast<int64_t>(FrameAnalysis::kStudioBlack) * static_cast<int64_t>(kQ6PerCode);
+			const int64_t spanQ6 = static_cast<int64_t>(FrameAnalysis::kStudioWhite - FrameAnalysis::kStudioBlack) *
+				static_cast<int64_t>(kQ6PerCode);
+			const int64_t max16 = static_cast<int64_t>(kQ6Values - 1u);
+			for (uint32_t c16 = 0; c16 < kQ6Values; ++c16)
+			{
+				const int64_t mapped = blackQ6 + Vpv::AnalysisDomain::RoundDivide(static_cast<int64_t>(c16) * spanQ6, max16);
+				m_studioQ6[c16] = static_cast<uint16_t>((std::max)(int64_t(0), (std::min)(max16, mapped)));
+			}
+		}
+		else
+		{
+			BuildQ6Map(m_studioQ6, [&studio](int code) { return studio[static_cast<size_t>(code)]; });
+		}
 		m_q6Histogram.assign(kQ6Values, 0u);
 	}
 
@@ -381,7 +430,9 @@ namespace VpFrameAnalysis
 			picture.bottom = (std::min)(source.height, picture.bottom);
 			if (picture.Empty()) return false;
 			const std::array<uint16_t, 1024> studio = StudioLumaMap(source);
-			Reducer reducer(picture, studio);
+			const bool smoothFull16 = source.format == AnalysisLumaFormat::P010 &&
+				source.encoding == Vpv::FileEncoding::kP016 && (studio[0] == FrameAnalysis::kStudioBlack && studio[1023] == FrameAnalysis::kStudioWhite);
+			Reducer reducer(picture, studio, smoothFull16);
 			// W21-2: a valid packed DV tunnel source reads its 12-bit tap (the lane's TapRow12 law; IsValid() implies it, DvTunnelTapLaw.h),
 			// so the percentiles / mean / min / max carry the sub-code part; the histogram stays on the 1024-code axis (HistBinFromQ6).
 			if (source.format == Vpv::AnalysisLuma::kPackedDolbyVision422)

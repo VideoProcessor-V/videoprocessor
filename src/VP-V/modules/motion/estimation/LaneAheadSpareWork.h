@@ -30,6 +30,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/modules/motion/estimation/LaneAheadPolicy.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -85,9 +86,21 @@ public:
         Refresh();
         return m_pairsWanted > 0;
     }
+    static double PriorPairMsForPixels(uint64_t activePixels)
+    {
+        if (activePixels == 0)
+            return 0.0;
+        // GENERAL-REF: ADR-0018 reference raster pixel area for linear per-pixel GPU matcher cost prior
+        return (std::max)(0.25, 4.0 * static_cast<double>(activePixels) / 8294400.0);
+    }
+
+    void NoteGpuPairMs(double gpuMs) { m_cost.Note(gpuMs); }
+
     double PredictMs() const override
     {
-        const double perPair = m_cost.PredictMs();
+        const double perPair = m_cost.Samples() > 0
+            ? m_cost.PredictMs()
+            : PriorPairMsForPixels(m_engine ? m_engine->Facts().activePixels : 0);
         return perPair > 0.0 ? perPair * double(m_pairsWanted > 0 ? m_pairsWanted : 1) : 0.0;
     }
     // Splittable by whole pairs only when more than one pair is wanted: one pair is one matcher call, so a single pair that does not fit is
@@ -125,8 +138,14 @@ public:
             const double ms = m_engine->Estimate(k, slot, fromPlanes, toPlanes);
             if (!(ms >= 0.0)) { ++m_failed; if (done == 0) return -1.0; break; }
             if (m_ring.Push(k, slot) != PushResult::Held) { ++m_pushRefused; break; }
-            m_cost.Note(ms);
-            used += ms;
+            const Input facts = m_engine->Facts();
+            if (facts.estimateIsGpuTimed || facts.activePixels == 0) {
+                m_cost.Note(ms);
+                used += ms;
+            } else {
+                const double estCost = m_cost.Samples() > 0 ? m_cost.PredictMs() : PriorPairMsForPixels(facts.activePixels);
+                used += (std::max)(ms, estCost);
+            }
             ++done;
             ++m_estimated;
             if (k.to > m_lastTo) { m_lastTo = k.to; ++m_framesMade; }

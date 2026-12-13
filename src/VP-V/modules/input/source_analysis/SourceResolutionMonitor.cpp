@@ -230,6 +230,7 @@ if (tile < int(tiles) && g.y < ts) {
 			uint64_t expect = from + 1u;
 			bool anyConfirmedCut = false;
 			bool anyPendingCut = false;
+			bool anyFadeBoundary = false;
 			for (const U7AheadEntry& entry : u7AheadHistory)
 			{
 				if (entry.seq < expect)
@@ -258,11 +259,14 @@ if (tile < int(tiles) && g.y < ts) {
 					anyConfirmedCut = true;
 				else if (v == U7AheadEntry::Verdict::Pending)
 					anyPendingCut = true;
+				if (entry.fadeBoundaryCompleted)
+					anyFadeBoundary = true;
 				if (expect == to)
 				{
 					SourceResolution::FrameEvidence e;
 					e.covered = true;
 					e.cut = anyConfirmedCut || anyPendingCut;
+					e.fadeBoundaryCompleted = anyFadeBoundary;
 					e.unresolved = !anyConfirmedCut && anyPendingCut;
 					return e;
 				}
@@ -418,6 +422,7 @@ if (tile < int(tiles) && g.y < ts) {
 		out.cut = v.cut;
 		out.fade = v.fade;
 		out.fadeKeep = v.fadeKeep;
+		out.fadeBoundaryCompleted = v.fadeBoundaryCompleted;
 		return true;
 	}
 
@@ -539,6 +544,7 @@ if (tile < int(tiles) && g.y < ts) {
 		else
 			NoteP4Fallback(p4Why);
 
+		const bool fadeBoundary = haveU7 && sharedScene.fadeBoundaryCompleted;
 		bool cut = false, blank = false;
 		if (haveU7 && haveP4)
 		{
@@ -677,7 +683,7 @@ if (tile < int(tiles) && g.y < ts) {
 				frameJudge.Reset();
 			if (!u7AheadHistory.empty() && sequence <= u7AheadHistory.back().seq)
 				u7AheadHistory.clear();
-			u7AheadHistory.push_back(U7AheadEntry{ sequence, newVerdict, fromFallback });
+			u7AheadHistory.push_back(U7AheadEntry{ sequence, newVerdict, fromFallback, fadeBoundary });
 			while (u7AheadHistory.size() > kU7AheadHistoryCap)
 				u7AheadHistory.pop_front();
 		}
@@ -701,7 +707,7 @@ if (tile < int(tiles) && g.y < ts) {
 				}
 				if (flash) ClearAheadEventLocked();
 			}
-			if (ahead.eventSequence == 0 && (cut || blank))
+			if (ahead.eventSequence == 0 && (cut || fadeBoundary || blank))
 			{
 				ahead = AheadState{ sequence, 0, false, false, 1.0, ahead.verified, ahead.cancelled };
 				++aheadJobGeneration;   // a job still in flight for the previous event never lands on this one
@@ -2006,9 +2012,11 @@ if (tile < int(tiles) && g.y < ts) {
 		live.clear();
 		coherence.clear();
 		lastCuts = tracker.Cuts();
+		lastFadeBoundaries = tracker.FadeBoundariesCompleted();
 		qualitySmoothed = -1.0;
 		bitsSmoothed = 0.0;
 		lastAnalysedSeconds = -1.0;
+		lastAnalysedSequence.store(0, std::memory_order_release);
 		chainWasBlank = false;   // a new era: the first blank frame is an edge again
 		chainWindowPolicy.Reset();   // and a mixed episode of the old era neither ends nor arms a cut in the new one
 		lastUpscaleRefTable.entries.clear();   // NEW-H1: discard prior-era retained upscale reference details
@@ -2120,6 +2128,8 @@ if (tile < int(tiles) && g.y < ts) {
 		// O#5 M3: query shared U7 scene (cut + fade) and shared P4 stats (BlankOf + NormalisedMean) for sequenced frames
 		// before taking `mutex`; unavailable reads fall back visibly to tile-based measurements.
 		bool haveU7 = false, haveP4 = false;
+		bool spanFadeBoundaryCompleted = false;
+		uint64_t highestReadU7Seq = 0;
 		SharedSceneInput sharedScene;
 		SharedP4Input sharedP4;
 		if (j.sequence != 0)
@@ -2127,9 +2137,31 @@ if (tile < int(tiles) && g.y < ts) {
 			const char* u7Why = "";
 			haveU7 = ReadSharedScene(j.sequence, sharedScene, &u7Why);
 			if (haveU7)
+			{
 				u7SceneSharedCount.fetch_add(1, std::memory_order_relaxed);
+				highestReadU7Seq = j.sequence;
+				spanFadeBoundaryCompleted = sharedScene.fadeBoundaryCompleted;
+			}
 			else
 				NoteU7Fallback(u7Why);
+
+			const uint64_t prevSeq = lastAnalysedSequence.load(std::memory_order_acquire);
+			if (!spanFadeBoundaryCompleted && prevSeq > 0 && j.sequence > prevSeq + 1)
+			{
+				const uint64_t scanStart = (j.sequence - prevSeq > 64) ? (j.sequence - 64) : (prevSeq + 1);
+				for (uint64_t s = scanStart; s < j.sequence; ++s)
+				{
+					SharedSceneInput interScene;
+					const char* interWhy = "";
+					if (ReadSharedScene(s, interScene, &interWhy))
+					{
+						if (s > highestReadU7Seq)
+							highestReadU7Seq = s;
+						if (interScene.fadeBoundaryCompleted)
+							spanFadeBoundaryCompleted = true;
+					}
+				}
+			}
 
 			const char* p4Why = "";
 			haveP4 = ReadSharedP4(j.sequence, sharedP4, &p4Why);
@@ -2337,6 +2369,16 @@ if (tile < int(tiles) && g.y < ts) {
 			}
 		}
 		lastAnalysedSeconds = j.seconds;
+		if (j.sequence != 0)
+		{
+			const uint64_t prevSeq = lastAnalysedSequence.load(std::memory_order_acquire);
+			if (j.sequence < prevSeq)
+				lastAnalysedSequence.store(highestReadU7Seq > 0 ? highestReadU7Seq : j.sequence, std::memory_order_release);
+			else if (highestReadU7Seq > prevSeq)
+				lastAnalysedSequence.store(highestReadU7Seq, std::memory_order_release);
+			else if (prevSeq == 0)
+				lastAnalysedSequence.store(j.sequence, std::memory_order_release);
+		}
 		const unsigned long long trackerResets = tracker.Discontinuities();
 		// Cut fixes: what the look-ahead saw between the tracker's analysed frames.
 		const SourceResolution::EvidenceSource look = [this](uint64_t from, uint64_t to) { return LookAheadEvidence(from, to); };
@@ -2426,6 +2468,8 @@ if (tile < int(tiles) && g.y < ts) {
 			coherenceV.clear();
 			coherenceH.clear();
 			live.clear();
+			lastCuts = tracker.Cuts();
+			lastFadeBoundaries = tracker.FadeBoundariesCompleted();
 			trackerV.Discontinuity(gapReason.c_str());
 			trackerH.Discontinuity(gapReason.c_str());
 			lastUpscaleRefTable.entries.clear();
@@ -2446,8 +2490,24 @@ if (tile < int(tiles) && g.y < ts) {
 		// next copy on); back to the base grid once all are native again.
 		denseGrid.store(tracker.Ratio() < 1.0 || tracker.Candidate() < 1.0 || trackerV.Ratio() < 1.0 || trackerV.Candidate() < 1.0 ||
 			trackerH.Ratio() < 1.0 || trackerH.Candidate() < 1.0, std::memory_order_release);
-		// The live reading (spec 1a): ~2 s of informative frames, snapped on a cut.
-		if (tracker.Cuts() != lastCuts) { live.clear(); lastCuts = tracker.Cuts(); }
+		// The live reading (spec 1a): ~2 s of informative frames, snapped on a cut or a completed fade boundary.
+		const bool trackerFadeBoundaryNow = tracker.FadeBoundariesCompleted() != lastFadeBoundaries;
+		if (spanFadeBoundaryCompleted && !trackerFadeBoundaryNow)
+		{
+			tracker.NoteFadeBoundaryCompleted(j.seconds);
+			trackerV.NoteFadeBoundaryCompleted(j.seconds);
+			trackerH.NoteFadeBoundaryCompleted(j.seconds);
+		}
+		const bool snapBoundaryNow = (tracker.Cuts() != lastCuts) ||
+			(tracker.FadeBoundariesCompleted() != lastFadeBoundaries) ||
+			spanFadeBoundaryCompleted ||
+			(haveU7 && sharedScene.cut);
+		if (snapBoundaryNow)
+		{
+			live.clear();
+			lastCuts = tracker.Cuts();
+			lastFadeBoundaries = tracker.FadeBoundariesCompleted();
+		}
 		while (!live.empty() && j.seconds - live.front().first > 2.0) live.pop_front();
 		while (!coherence.empty() && j.seconds - coherence.front().first > 120.0) coherence.pop_front();
 		while (!coherenceV.empty() && j.seconds - coherenceV.front().first > 120.0) coherenceV.pop_front();
@@ -2493,11 +2553,12 @@ if (tile < int(tiles) && g.y < ts) {
 		const double evidence = evidenceOf(tracker);
 		const double clarity = (std::min)(1.0, (std::max)(0.0, (coherenceMean - thresholds.coherence) / 0.3));
 
-		// Spec 1b / 2d readings, smoothed over ~2 s (4 copies), snapped on a cut.
-		const bool cutNow = live.size() <= 1;
+		// Spec 1b / 2d readings, smoothed over ~2 s (4 copies), snapped on a cut or a completed fade boundary.
+		const bool cutNow = snapBoundaryNow || live.size() <= 1;
 		if (qualitySmoothed < 0.0 || cutNow) qualitySmoothed = frame.bitrateQuality;
 		else qualitySmoothed += 0.25 * (frame.bitrateQuality - qualitySmoothed);
 		if (frame.effectiveBits > 0.0) bitsSmoothed = bitsSmoothed <= 0.0 || cutNow ? frame.effectiveBits : bitsSmoothed + 0.25 * (frame.effectiveBits - bitsSmoothed);
+		else if (snapBoundaryNow) bitsSmoothed = 0.0;
 
 		// Kernel-matched re-base: at a 2:1 reading (declared, or the one being gathered),
 		// two informative tiles per analysed frame fitted against the candidate kernels;

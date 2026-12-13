@@ -51,6 +51,18 @@ namespace VpvCalls
 		return handled;
 	}
 
+	inline bool SyncRunningPathway(IVideoRenderer* renderer, bool isOriginalPath)
+	{
+		if (!renderer)
+			return false;
+		CString reply;
+		return InvokeModuleCommand(
+			renderer,
+			"vp",
+			isOriginalPath ? "sync_running_pathway:original" : "sync_running_pathway:vpv",
+			reply);
+	}
+
 	// ---- vpv.status.v1 -------------------------------------------------------------------------------
 	// Default: false, text empty.
 	inline bool GetDejudderStatus(IVideoRenderer* renderer, CString& status)

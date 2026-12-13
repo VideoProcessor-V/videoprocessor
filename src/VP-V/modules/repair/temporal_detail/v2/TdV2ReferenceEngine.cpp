@@ -331,7 +331,7 @@ namespace TdV2
 	} // namespace RefDetail
 
 	ThreeBandPlanes DecomposeActiveBands(const TdV2Plane& clean, const ActiveRect& active, StandInRegistry* standIns,
-	                                            bool useCompactHalfLow)
+	                                            bool useCompactHalfLow, double hBandTopSigma)
 	{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
@@ -353,12 +353,20 @@ namespace TdV2
 			for (int x = 0; x < aw; ++x)
 				sub[static_cast<size_t>(y) * aw + x] = clean.at(ar.x0 + x, ar.y0 + y);
 
+		const double effTop = ClampHBandTopSigma(hBandTopSigma);
+		const bool hasTop = (effTop > 0.0);
 		const auto tapsFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
 		const auto tapsBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
 		const auto tapsLow  = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaLow,  3.0, true, 0.0);
 
-		std::vector<double> gFine, gBase, gLow;
+		std::vector<double> gFine, gTop, gBase, gLow;
 		VpUnit::BandFromBase::BlurTaps(sub, gFine, aw, ah, tapsFine, VpUnit::BandFromBase::EdgeMode::Replicate);
+		if (hasTop)
+		{
+			const auto tapsTop = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+			VpUnit::BandFromBase::BlurTaps(sub, gTop, aw, ah, tapsTop, VpUnit::BandFromBase::EdgeMode::Replicate);
+		}
+		const std::vector<double>& topSrc = hasTop ? gTop : sub;
 		if (useCompactHalfLow)
 		{
 			RefDetail::ComputeCompactHalfLow(clean, ar, out.L, out.D3);
@@ -370,7 +378,7 @@ namespace TdV2
 					const int gx = ar.x0 + x;
 					const int gy = ar.y0 + y;
 					out.M.at(gx, gy) = gFine[si] - out.L.at(gx, gy);
-					out.H.at(gx, gy) = sub[si] - gFine[si];
+					out.H.at(gx, gy) = topSrc[si] - gFine[si];
 				}
 			}
 			return out;
@@ -387,7 +395,7 @@ namespace TdV2
 				const int gy = ar.y0 + y;
 				const double lVal = gBase[si];
 				const double mVal = gFine[si] - lVal;
-				const double hVal = sub[si] - gFine[si];
+				const double hVal = topSrc[si] - gFine[si];
 				out.L.at(gx, gy) = lVal;
 				out.M.at(gx, gy) = mVal;
 				out.H.at(gx, gy) = hVal;
@@ -1281,6 +1289,14 @@ namespace TdV2
 	{
 		if (cfg.mode == Mode::Off && hasCarry_)
 			ResetCarry();
+		if (ClampHBandTopSigma(cfg.hBandTopSigma) != ClampHBandTopSigma(cfg_.hBandTopSigma))
+		{
+			a2eHistory_.Reset();
+			for (auto& hRef : a2eHistoryPerRef_)
+				hRef.Reset();
+			for (auto& slot : sameRoleStats_)
+				slot.Reset();
+		}
 		cfg_ = cfg;
 	}
 
@@ -1822,9 +1838,10 @@ namespace TdV2
 			return res;
 		}
 
-		// Decompose current frame's grain-free clean into L, M, H, D3 via U2 BandFromBase (SC-05 parity in RealTime).
+		// Decompose current frame's grain-free clean into L, M, H_td, D3 via U2 BandFromBase (SC-05 parity in RealTime).
 		const bool useHalfLowSplit = RefDetail::UseCompactHalfLow(cfg_);
-		const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns, useHalfLowSplit);
+		const double effTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
+		const ThreeBandPlanes curBands = DecomposeActiveBands(curClean, active, standIns, useHalfLowSplit, effTopSigma);
 
 		struct WarpedRef
 		{
@@ -1867,7 +1884,7 @@ namespace TdV2
 				cfg_.enableSmoothWarpVectors,
 				(cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp);
 			res.borderBilinearPixels += wDiag.borderBilinearPixels;
-			wr.bands = DecomposeActiveBands(wr.clean, active, standIns, useHalfLowSplit);
+			wr.bands = DecomposeActiveBands(wr.clean, active, standIns, useHalfLowSplit, effTopSigma);
 			wr.motionGate = EvaluateCameraRelativeMotionGate(
 				*spec.motion, standIns, cfg_.enableHardFbOcclusionGate, spec.frameSpan,
 				in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx, cfg_.enableEvidenceMotionGate);
@@ -1900,7 +1917,7 @@ namespace TdV2
 
 		// Exact derived 2D separable white-noise transfer gains from U2 BandFromBase kernel taps (HIGH-1 + TD-U3/H-1:
 		// exact band shares ||H_b||_2^2; the old filter-peak 1.0 full-variance amplification is removed).
-		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(effTopSigma);
 		const double bandTransfer[3] = { gains.low, gains.mid, gains.fine };
 
 		// Resolve per-cell AQ/PQ step scale upfront so FocusGuard, A2, pixel bounds, and 8x8 POCS share identical scales.
@@ -2992,11 +3009,11 @@ namespace TdV2
 									b, useBilinWarp,
 									refs[k].motionVx[cIdx], refs[k].motionVy[cIdx],
 									refs[partner].motionVx[cIdx], refs[partner].motionVy[cIdx],
-									curBandVar2a, effRetainedGrainVar2a * bandTransfer[b] * psdScale);
+									curBandVar2a, effRetainedGrainVar2a * bandTransfer[b] * psdScale, effTopSigma);
 							}
 							const double grainTerm = (std::max)(0.0, effRetainedGrainVar2a) * bandTransfer[b] * (std::max)(0.0, psdScale);
 							const double rawIv = cm.C[k][partner] - grainTerm - (std::max)(0.0, subpixelBias);
-							const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
+							const double nEff = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), effTopSigma);
 							// Pass 4 Fix 1: Orthogonal Bi-Prediction Residual U_perp^clean + Asymmetric Parseval Clean-Energy Deficit.
 							// Gated by M-band structural phase alignment ComputeBiPredRefAlignGate so opposite-sign warp /
 							// disocclusion misalignment (which also gives C_{k,p} < 0) NEVER triggers false bi-prediction!
@@ -3023,7 +3040,7 @@ namespace TdV2
 							if (b == 1)
 							{
 								const double warpGainM2a = BandWarpVarianceGain(1, useBilinWarp, mvXk2a, mvYk2a);
-								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a);
+								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a, effTopSigma);
 								cleanCurE2a = (std::max)(0.0, curMVar - grainTerm);
 								cleanRefE2a = (std::max)(0.0, cellRefMidE[k][cIdx] - grainTerm);
 								const double gTermH2a = (std::max)(0.0, effRetainedGrainVar2a) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
@@ -3042,13 +3059,13 @@ namespace TdV2
 							}
 							else if (b == 2)
 							{
-								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a);
+								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a, effTopSigma);
 								cleanCurE2a = (std::max)(0.0, curHVar - grainTerm);
 								cleanRefE2a = (std::max)(0.0, cellRefFineE[k][cIdx] - grainTerm);
 								if (!blurrierRef2a && betaBiPred > 0.0)
 								{
 									const double nEffOwn2a = EffectiveSamplesForBand(
-										2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+										2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
 									blurrierRef2a = IsRefSpatiallyBlurrier(
 										curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainH2a);
 								}
@@ -3093,7 +3110,7 @@ namespace TdV2
 								const double curBandE2a = (b == 1) ? curMVar : curHVar;
 								const double refBandE2a = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
 								const double nEffOwnAsym = EffectiveSamplesForBand(
-									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
 								const double cAsym2a = EstimateAsymmetricParsevalDeficitC(
 									curBandE2a, refBandE2a, cm.ownCkk[k], cm.C[k][k], grainTerm, quantMargin2a, nEffOwnAsym);
 								if (cAsym2a > 0.0)
@@ -3281,7 +3298,7 @@ namespace TdV2
 						for (int k = 0; k < K; ++k)
 							cellDiagC[b][k][ci] = (std::min)(cellDiagC[b][k][ci], cm.C[k][k]);
 						cm.sampleCount = cm.sampleCount + pm.sampleCount;
-						const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
+						const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), effTopSigma);
 						const int ciMask = (b == 0) ? cellEffMaskL[ci] : ((b == 1) ? cellEffMaskMH[ci] : cellEffMaskH[ci]);
 						bool cellContributed = false;
 						for (int k = 0; k < K; ++k)
@@ -3327,7 +3344,7 @@ namespace TdV2
 				pmf.vx, pmf.vy, pmf.valid, &alignedExcludeFlag,
 				&cellRetainedGrain, cfg_.sourceBits,
 				refs[prevRefIdx].isExactCopy ? 1.0 : 0.0, 0.0,
-				nullptr, nullptr, nullptr, nullptr, standIns);
+				nullptr, nullptr, nullptr, nullptr, standIns, effTopSigma);
 		}
 
 		{
@@ -3625,7 +3642,7 @@ namespace TdV2
 								const double mvXk = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
 								const double mvYk = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
 								const double warpGainM = BandWarpVarianceGain(1, useBilinWarp, mvXk, mvYk);
-								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk);
+								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk, effTopSigma);
 								bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < warpGainH * curCleanH2b);
 								if (cfg_.enableAsymmetricBlindC && !hAlsoAtten)
 								{
@@ -3729,14 +3746,14 @@ namespace TdV2
 						const double gTermH2b = (std::max)(0.0, effRetainedGrainVar2b) * bandTransfer[2] * in.psdShape.ForBand(2);
 						const double qMarginH2b = effBlurNoise2b * bandTransfer[2] * cellStepScaleSq;
 						const double nEffOwnH2b = EffectiveSamplesForBand(
-							2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+							2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
 						for (int k = 0; k < K; ++k)
 						{
 							if (!refs[k].isExactCopy && !refBlurrierBand[k] && refs[k].motionGate.gateH[cIdx] > 0.0)
 							{
 								const double mvXk = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
 								const double mvYk = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
-								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk);
+								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk, effTopSigma);
 								refBlurrierBand[k] = IsRefSpatiallyBlurrier(
 									curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], gTermH2b, qMarginH2b, nEffOwnH2b, warpGainH);
 							}
@@ -3901,7 +3918,7 @@ namespace TdV2
 										b, useBilinWarp,
 										refs[k].motionVx[cIdx], refs[k].motionVy[cIdx],
 										refs[j].motionVx[cIdx], refs[j].motionVy[cIdx],
-										curBandVarCap, effRetainedGrainVar2b * bandTransfer[b] * psdScale);
+										curBandVarCap, effRetainedGrainVar2b * bandTransfer[b] * psdScale, effTopSigma);
 								}
 								const double cap = EstimateC_A1(C[k][j], C[k][k], C[j][j],
 								                                effRetainedGrainVar2b, bandTransfer[b], 1.0, psdScale, capBias);
@@ -3927,7 +3944,7 @@ namespace TdV2
 								const double curBandEAsym = (b == 1) ? cellCurMidE[cIdx] : curHVar;
 								const double refBandEAsym = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
 								const double nEffOwnAsym = EffectiveSamplesForBand(
-									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
 								const double cAsym = EstimateAsymmetricParsevalDeficitC(
 									curBandEAsym, refBandEAsym, cm.ownCkk[k], C[k][k], gTermAsym, qMarginAsym, nEffOwnAsym);
 								if (cAsym > cVec[k])
@@ -4638,10 +4655,10 @@ namespace TdV2
 		// so own grain NEVER enters frame t+1's recurrent carry as foreign grain (BLOCKER-2)!
 		if (!lmOnlyThisFrame)
 		{
-		const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr);
-		const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr);
+		const ThreeBandPlanes inFullBands = DecomposeActiveBands(in.receivedY, active, nullptr, false, effTopSigma);
+		const ThreeBandPlanes outFullBands = DecomposeActiveBands(candOut, active, nullptr, false, effTopSigma);
 		const ThreeBandPlanes ownGrainBands = splitActive
-			? DecomposeActiveBands(ownGrain, active, nullptr)
+			? DecomposeActiveBands(ownGrain, active, nullptr, false, effTopSigma)
 			: ThreeBandPlanes{};
 
 		std::vector<double> cellAddBackFrac(numCells, 0.0);
@@ -4710,7 +4727,7 @@ namespace TdV2
 					const double meanCovGd = covGd * invC;
 					if (meanVarG > 2.0 * baseQuantVar && meanVarD > kEngineNumFloor)
 					{
-						const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt));
+						const double nEffH = EffectiveSamplesForBand(2, static_cast<double>(cnt), effTopSigma);
 						const double rMin = (std::min)(0.5, std::sqrt(kHuberKneeSq) / std::sqrt(nEffH));
 						const double corr = meanCovGd / std::sqrt(meanVarG * meanVarD);
 						const double cohGate = SmoothstepC1(rMin, 2.0 * rMin, corr);
@@ -4918,9 +4935,9 @@ namespace TdV2
 										const size_t pIdx = static_cast<size_t>(y) * w + x;
 										if (ancRef.validPx[pIdx] == 0u)
 											continue;
-										const double ancVal = ancRef.bands.L.at(x, y) +
-										                      ancRef.bands.M.at(x, y) +
-										                      ancRef.bands.H.at(x, y);
+										const double ancVal = (effTopSigma > 0.0)
+											? ancRef.clean.at(x, y)
+											: (ancRef.bands.L.at(x, y) + ancRef.bands.M.at(x, y) + ancRef.bands.H.at(x, y));
 										if (std::isfinite(ancVal))
 										{
 											nextAnchor.at(x, y) = oneMinusA * ancVal + alpha * candClean.at(x, y);

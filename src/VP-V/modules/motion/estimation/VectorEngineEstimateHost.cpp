@@ -12,6 +12,7 @@
 
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/motion/estimation/global_model/link/GuidanceTimers.h>
 
 //
 // M2 P5a-5 (doc 52 section 3.1 item f): the vector engine's estimate - the plane uploads for estimation
@@ -463,7 +464,16 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		else
 			++vectorEngine.motionGapUnseeded;
 	}
-	passTimerHook.AddGpuGroups("motion: ", dejudder->TakePassGpuMs());
+	const auto passGpuMs = dejudder->TakePassGpuMs();
+	passTimerHook.AddGpuGroups("motion: ", passGpuMs);
+	if (!vectorEstimate.motionEngineWarming)
+	{
+		const double estGpuMs = CameraLink::EstimateGpuMs(CameraLink::MotionTimerRows(passGpuMs));
+		const uint64_t estArea = (dejudder->EstimateWidth() > 0 && dejudder->EstimateHeight() > 0)
+			? static_cast<uint64_t>(dejudder->EstimateWidth()) * static_cast<uint64_t>(dejudder->EstimateHeight())
+			: 0ull;
+		vectorEngine.NoteMatcherGpuPassMs(estGpuMs > 0.0 ? estGpuMs : 0.0, estArea, ahead);
+	}
 	if (!motionEstimated)
 	{
 		// Bug hunt 3 F4: a texture the engine could not create (low video memory).
@@ -727,11 +737,16 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 			Dejudder::Planes b = a;
 			b.luma = lumaB;
 			b.fullRange = factsB ? factsB->fullRange : dejudderLayout.fullRange;
+			const uint64_t slotArea = (lumaA->params.w > 0 && lumaA->params.h > 0)
+				? static_cast<uint64_t>(lumaA->params.w) * static_cast<uint64_t>(lumaA->params.h)
+				: 0ull;
+			vectorEngine.NoteMatcherGpuPassMs(0.0, slotArea, true);
 			const auto started = std::chrono::steady_clock::now();
 			const bool done = RunDejudderEstimate(a, b, pair.from, pair.to, true);
 			if (done && vectorEngine.motionProducer && vectorEngine.motionProducer->Running())
 				vectorEngine.PruneBehindRender(pair.from > 1 ? pair.from - 1 : 0);   // the render frame is the pair's A - 1 (adjacent frames)
-			return done ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() : -1.0;
+			const double cpuMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+			return done ? (vectorEngine.LastMatcherGpuPassMs() > 0.0 ? vectorEngine.LastMatcherGpuPassMs() : cpuMs) : -1.0;
 		});
 	}
 	if (gate.wanted || vectorEngine.LaneAheadEstimateBound())

@@ -438,6 +438,7 @@ namespace SourceResolution
 	{
 		bool covered = false;      // every frame of the step was judged (consecutive frames)
 		bool cut = false;          // a cut between two consecutive frames, not (yet) found to be a flash
+		bool fadeBoundaryCompleted = false;  // U7 completed fade/black transition into a new shot
 		bool unresolved = false;   // ... and every such cut is still inside its flash window
 		double maximumDecorrelation = 0.0;   // diagnostic
 	};
@@ -653,6 +654,8 @@ namespace SourceResolution
 		int Shots() const;                                       // shots in the window
 		double EvidenceSeconds() const;
 		unsigned long long Cuts() const { return cuts; }
+		unsigned long long FadeBoundariesCompleted() const { return fadeBoundariesCompleted; }
+		void NoteFadeBoundaryCompleted(double boundarySeconds);
 		// Latch fixes: the time between the two frames the last cut was found between (how well its
 		// moment is known: a lost tile copy widens it).
 		double LastCutSpan() const { return lastCutSpan; }
@@ -674,7 +677,7 @@ namespace SourceResolution
 		double declared = 1.0;
 		double lastMean = -1.0, lastSignature = 0.0, lastSeconds = -1.0, evidence = 0.0;
 		bool haveLast = false;
-		unsigned long long shot = 0, cuts = 0, discontinuities = 0, starved = 0, floorStarved = 0, ditherFloorStarved = 0;
+		unsigned long long shot = 0, cuts = 0, fadeBoundariesCompleted = 0, discontinuities = 0, starved = 0, floorStarved = 0, ditherFloorStarved = 0;
 		bool chainContradictsNative = false;     // N2: see SetChainContradictsNative
 		unsigned long long chainHeld = 0;
 		// latchFixes: the last frame whose shape could be judged (the cut test compares across black).

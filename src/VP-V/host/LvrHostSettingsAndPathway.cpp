@@ -114,6 +114,7 @@ namespace VpvLvrHelpers
 		{
 			std::lock_guard<std::mutex> lock(s.publishedVpvMutex);
 			s.publishedVpvSettings = s.vpvSettings;
+			s.publishedOriginalPathway = s.pipelineSlots.OriginalPathway();
 			s.publishedVpvAvailable = true;
 		}
 	}

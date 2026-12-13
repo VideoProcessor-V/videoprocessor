@@ -122,6 +122,7 @@ namespace TdV2
 		bool regionTailoring = false;      // Stage A4-1: continuous smoothstep region modulation + Pass 3A edge-aware blending
 		double bokehMatchDelta = 0.0;      // Stage A4-1: matched-focus bokeh gating tolerance (0.0 = off, else 0.125/0.25/0.375)
 		bool regionDeband = false;         // Stage A4-1: direct L-band region-aware debanding + td.maps guidance
+		double hBandTopSigma = kHBandTopSigmaOff; // H-band upper Gaussian cutoff (< kSigmaFine = 1.0 px; 0.0 = full Nyquist / off)
 		bool gamesMode = false;            // Wave A/B (T-A3 / OD:793): optional backward-only TD in latency_mode=games (default off; refused in competitive)
 	};
 
@@ -169,7 +170,9 @@ namespace TdV2
 	{
 		const std::string k = Detail::NormalizeChoiceToken(key);
 		const std::string vNum = Detail::NormalizeSettingToken(value);
-		const std::string v = (k == "td_limit_kappa" || k == "td_lookahead_frames") ? vNum : Detail::NormalizeChoiceToken(value);
+		const std::string v = (k == "td_limit_kappa" || k == "td_h_band_top_sigma" || k == "td_lookahead_frames")
+			? vNum
+			: Detail::NormalizeChoiceToken(value);
 		problem.clear();
 
 		if (k == "temporal_detail")
@@ -287,6 +290,25 @@ namespace TdV2
 			problem = "invalid td_bokeh_match_delta value '" + value + "' (expected off|0.125|0.25|0.375)";
 			return false;
 		}
+		if (k == "td_h_band_top_sigma")
+		{
+			if (v.empty() || v.find('/') != std::string::npos ||
+			    v.find("0x") != std::string::npos || v.find("0X") != std::string::npos)
+			{
+				problem = "invalid td_h_band_top_sigma value '" + value + "' (expected number in [0.0, 1.0))";
+				return false;
+			}
+			std::istringstream numIn(v);
+			numIn.imbue(std::locale::classic());
+			double parsed = 0.0;
+			if (!(numIn >> parsed) || !numIn.eof() || !IsValidHBandTopSigma(parsed))
+			{
+				problem = "invalid td_h_band_top_sigma value '" + value + "' (expected number in [0.0, 1.0))";
+				return false;
+			}
+			settings.hBandTopSigma = (parsed == 0.0) ? 0.0 : parsed;
+			return true;
+		}
 
 		problem = "unknown temporal detail key '" + key + "'";
 		return false;
@@ -327,6 +349,7 @@ namespace TdV2
 		cfg.enableRegionTailoring = s.regionTailoring;
 		cfg.bokehMatchDelta = ClampBokehMatchDelta(s.bokehMatchDelta);
 		cfg.enableRegionDeband = s.regionDeband;
+		cfg.hBandTopSigma = IsValidHBandTopSigma(s.hBandTopSigma) ? s.hBandTopSigma : kHBandTopSigmaOff;
 		if (originalPathway)
 			ApplyOriginalPathwayOverride(cfg);
 		return cfg;
@@ -462,13 +485,24 @@ namespace TdV2
 			out.statusText = MetaOf(StandInKind::LateCarryExpired).statusText;
 		else if (in.lateCarried)
 			out.statusText = MetaOf(StandInKind::LateCarryActive).statusText;
-		else if (in.wiredToLiveRenderer && in.picturePassConnected)
-			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) +
-				(in.settings.mode == Mode::On ? ", picture pass active" : ", shadow telemetry active (picture untouched)");
-		else if (in.wiredToLiveRenderer)
-			out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) + ", products read, picture pass not connected yet";
 		else
-			out.statusText = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; snapshot=") + ModeToken(in.settings.mode);
+		{
+			if (in.wiredToLiveRenderer && in.picturePassConnected)
+				out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) +
+					(in.settings.mode == Mode::On ? ", picture pass active" : ", shadow telemetry active (picture untouched)");
+			else if (in.wiredToLiveRenderer)
+				out.statusText = std::string("Temporal detail: ") + ModeToken(in.settings.mode) + ", products read, picture pass not connected yet";
+			else
+				out.statusText = std::string("Temporal detail v2: read path wired (shadow); picture pass not connected yet; snapshot=") + ModeToken(in.settings.mode);
+
+			if (IsValidHBandTopSigma(in.settings.hBandTopSigma) && in.settings.hBandTopSigma > kHBandTopSigmaOff)
+			{
+				std::ostringstream topOss;
+				topOss.imbue(std::locale::classic());
+				topOss << std::fixed << std::setprecision(in.settings.hBandTopSigma < 0.01 ? 4 : 2) << in.settings.hBandTopSigma;
+				out.statusText += ", h_top_sigma=" + topOss.str();
+			}
+		}
 
 		return out;
 	}
@@ -551,6 +585,13 @@ namespace TdV2
 		}
 		if (in.settings.overlay != OverlayMode::Off)
 			line += ", overlay=" + std::string(OverlayModeToken(in.settings.overlay));
+		if (IsValidHBandTopSigma(in.settings.hBandTopSigma) && in.settings.hBandTopSigma > kHBandTopSigmaOff)
+		{
+			std::ostringstream topOss;
+			topOss.imbue(std::locale::classic());
+			topOss << std::fixed << std::setprecision(in.settings.hBandTopSigma < 0.01 ? 4 : 2) << in.settings.hBandTopSigma;
+			line += ", h_top_sigma=" + topOss.str();
+		}
 		line += ", tier=" + std::string(TdTierName(in.tier));
 		line += ", lead E=" + std::to_string(clampedE) + "/" + std::to_string(requested);
 		if (clampedE < requested)

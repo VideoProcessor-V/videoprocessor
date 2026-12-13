@@ -315,6 +315,7 @@ then breathing reduction and texture restore. Grain is never removed or averaged
 | `td_neighborhood_clamp` | Clamps restored output to local spatial neighborhood bounds (`on`, `off`). | on |
 | `td_region_tailoring` | Tailors restoration limits per P11/P12 region class (`on`, `off`). | on |
 | `td_region_deband` | Coordinates region-aware deband weighting with temporal detail (`on`, `off`). | on |
+| `td_h_band_top_sigma` | Upper Gaussian scale for Temporal Detail v2 H-band top-octave grain preservation (`0` = off, range `0.0`–`0.65`). Original pathway forces `0`. | 0 |
 | `td_bokeh_match_delta` | Out-of-focus bokeh match delta threshold (`off`, `0.125`, `0.25`, `0.375`). | off |
 | `td_lookahead_frames` | Temporal Detail v2 look-ahead depth in frames (`4` or `6`). Original pathway keeps `4`. | 4 |
 | `td_games_mode` | Allows backward-only Temporal Detail in `latency_mode = games` (`off`, `on`). Refused in `competitive` and Original pathway. | off |

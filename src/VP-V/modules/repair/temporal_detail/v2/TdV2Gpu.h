@@ -956,12 +956,14 @@ namespace Gpu
 				return false;
 			const bool compact = Detail::UseCompactHalfLow(cfg_);
 			const bool wantNorm16 = compact && ShouldUseNorm16BandsForBits(cfg_, effBits);
+			const double effTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 			for (int i = 0; i < kBandRingSlots; ++i)
 			{
 				const BandRingSlot& s = bandRing_[i];
 				if (s.valid && s.srcTex == srcTex && s.seq == seq &&
 				    s.w == w && s.h == h && s.sourceBits == effBits &&
 				    s.compact == compact && s.norm16 == wantNorm16 &&
+				    s.topSigma == effTopSigma &&
 				    (active.Empty() || (s.active.x0 == ar.x0 && s.active.y0 == ar.y0 &&
 				                        s.active.x1 == ar.x1 && s.active.y1 == ar.y1)))
 				{
@@ -1098,6 +1100,7 @@ namespace Gpu
 			ActiveRect active;
 			bool compact = false;
 			bool norm16 = false;
+			double topSigma = 0.0;
 			bool boundInRender = false;
 			uint64_t lruTick = 0;
 			pl_tex fullTex = nullptr;
@@ -1258,11 +1261,14 @@ namespace Gpu
 			int ch = 0;
 			int cellPx = 0;
 			int sourceBits = 0;
+			double topSigma = 0.0;
+			bool bilinearWarp = false;
 
 			bool operator==(const QualityEvHeaderKey& o) const
 			{
 				return w == o.w && h == o.h && cw == o.cw && ch == o.ch &&
-				       cellPx == o.cellPx && sourceBits == o.sourceBits;
+				       cellPx == o.cellPx && sourceBits == o.sourceBits &&
+				       topSigma == o.topSigma && bilinearWarp == o.bilinearWarp;
 			}
 		};
 		struct QualityEvHeaderCache
@@ -1294,6 +1300,7 @@ namespace Gpu
 			bool enableActiveCornerHuberRenorm = false;
 			bool enableFocusMapBokehGate = false;
 			bool exportFocusMap = false;
+			double topSigma = 0.0;
 
 			bool operator==(const CoreHeaderKey& o) const
 			{
@@ -1308,7 +1315,8 @@ namespace Gpu
 				       hasExtFocus == o.hasExtFocus &&
 				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
 				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
-				       exportFocusMap == o.exportFocusMap;
+				       exportFocusMap == o.exportFocusMap &&
+				       topSigma == o.topSigma;
 			}
 		};
 		struct CoreHeaderCache
@@ -1343,6 +1351,7 @@ namespace Gpu
 			std::string sgHdr;
 			std::string dilGuardHdr; // P-TD C7: td_v2_p4c_dilate_guard header
 			std::string dpbKalmanHdr;
+			std::string dpbKalmanDirectHdr;
 			std::string dpbInitPrecHdr;
 			std::string csumHdr;
 

@@ -400,6 +400,14 @@ namespace TdV2
 		// also active automatically under BokehMode::LowMidCellOnly).
 		bool enableFocusStandInFeed = false;
 		bool realTimeLmOnly = false;
+		// Configurable H-band upper Gaussian cutoff sigmaTop (td_h_band_top_sigma, Rule 1):
+		//   - 0.0 (default): disabled / full Nyquist (H = I - G(kSigmaFine), G_top = 0, zero extra GPU work).
+		//   - 0.0 < hBandTopSigma < kSigmaFine (1.0 px; 1D Gaussian half-power cutoff f_{-3dB} = sqrt(ln 2) / (pi * sigma)
+		//     of Nyquist): splits original H orthogonally into H_td = G(sigmaTop) - G(kSigmaFine) (temporally repaired)
+		//     and G_top = I - G(sigmaTop) (top-octave fine film grain excluded from TD accumulation and preserved 100%).
+		//   - 4:2:0 chroma (TdV2Chroma / TdV2ChromaGpu) stays cleanly unaffected because 2x spatial subsampling already
+		//     places chroma Nyquist at 0.5x luma Nyquist (0.25 cyc/luma-px < f_{-3dB}(kSigmaFine) ~= 0.265x luma Nyquist).
+		double hBandTopSigma = 0.0;
 		bool enableTrajectoryMotionDilation = true;
 
 		// Pass 5 (Lever 2): Active-cell surviving-corner Huber weight renormalization (default OFF so
