@@ -548,10 +548,14 @@ if (tid == 0)
     float rFDeb0 = 1.0, rFDeb1 = 1.0, rFDeb2 = 1.0;
     float rE0 = 0.0, rE1 = 0.0, rE2 = 0.0;
     float rM2_0 = 0.0, rM2_1 = 0.0, rM2_2 = 0.0;
+    float rM2Raw_0 = 0.0, rM2Raw_1 = 0.0, rM2Raw_2 = 0.0;
     float rH2_0 = 0.0, rH2_1 = 0.0, rH2_2 = 0.0;
     if (totAct > 0.5 && K > 0)
     {
         float invC = 1.0 / totAct;
+        rM2Raw_0 = (K > 0) ? (t4 * invC) : 0.0;
+        rM2Raw_1 = (K > 1) ? (t6 * invC) : 0.0;
+        rM2Raw_2 = (K > 2) ? (t8 * invC) : 0.0;
         rH2_0 = (K > 0) ? (t12 * invC) : 0.0;
         rH2_1 = (K > 1) ? (t13 * invC) : 0.0;
         rH2_2 = (K > 2) ? (t14 * invC) : 0.0;
@@ -759,7 +763,7 @@ if (tid == 0)
     }
     focusFlags += (bokehFocusConf <= TD_NUM_FLOOR) ? 64.0 : 0.0;
     focusFlags += cellNonFinP2a ? 128.0 : 0.0;
-    imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(rM2_0, rM2_1, rM2_2, cM2));
+    imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(rM2Raw_0, rM2Raw_1, rM2Raw_2, cM2));
     imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0, rH2_1, rH2_2, bokehFocusConf));
     imageStore(cell_focus, cell, vec4(focusFlags, cellOwnGrainVar, spatialDetailRms, isFace ? 1.0 : 0.0));
 #if TD_EXPORT_FOCUS_MAP
@@ -1353,9 +1357,7 @@ float td_eb_shrink_c(float cRaw, float seSq, float priorU, float tauSq, float up
     float s2 = max(0.0, seSq);
     float denom = t2 + s2;
     float B = (denom > TD_NUM_FLOOR) ? clamp(t2 / denom, 0.0, 1.0) : 0.0;
-    float maxShift = sqrt(2.0 * s2);
-    float rawShift = (1.0 - B) * (cRaw - u);
-    float shrunk = cRaw - clamp(rawShift, -maxShift, maxShift);
+    float shrunk = u + B * (cRaw - u);
     if (td_is_bad(shrunk) || shrunk <= 0.0)
         return 0.0;
     return min(shrunk, cap);

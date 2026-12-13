@@ -1097,10 +1097,11 @@ float td_c3_accum_ref(bool refOk, int k, int wSlot, bool reuseLumaW, int ownActi
         float diffSq = diff * diff;
         if (td_is_bad(diffSq))
             return 0.0;
-        float k00 = TD_HUBER_KNEE_SQ * max(max(q00v, gfCorners.x), TD_NUM_FLOOR);
-        float k10 = TD_HUBER_KNEE_SQ * max(max(q10v, gfCorners.y), TD_NUM_FLOOR);
-        float k01 = TD_HUBER_KNEE_SQ * max(max(q01v, gfCorners.z), TD_NUM_FLOOR);
-        float k11 = TD_HUBER_KNEE_SQ * max(max(q11v, gfCorners.w), TD_NUM_FLOOR);
+        float minDiagFloor = TD_BASE_QUANT_VAR * TD_GAIN_LOW;
+        float k00 = TD_HUBER_KNEE_SQ * max((q00v >= minDiagFloor) ? max(q00v, gfCorners.x) : q00v, TD_NUM_FLOOR);
+        float k10 = TD_HUBER_KNEE_SQ * max((q10v >= minDiagFloor) ? max(q10v, gfCorners.y) : q10v, TD_NUM_FLOOR);
+        float k01 = TD_HUBER_KNEE_SQ * max((q01v >= minDiagFloor) ? max(q01v, gfCorners.z) : q01v, TD_NUM_FLOOR);
+        float k11 = TD_HUBER_KNEE_SQ * max((q11v >= minDiagFloor) ? max(q11v, gfCorners.w) : q11v, TD_NUM_FLOOR);
         if (diffSq > min(min(k00, k10), min(k01, k11)))
         {
             float invDiffSq = 1.0 / diffSq;

@@ -1393,9 +1393,7 @@ namespace TdV2
 		const double s2 = seSq > 0.0 ? seSq : 0.0;
 		const double denom = t2 + s2;
 		const double B = (denom > kSolveNumericalFloor) ? RampMath::Clamp01(t2 / denom) : 0.0;
-		const double maxShift = std::sqrt(2.0 * s2);
-		const double rawShift = (1.0 - B) * (cRaw - u);
-		const double shrunk = cRaw - (std::max)(-maxShift, (std::min)(maxShift, rawShift));
+		const double shrunk = u + B * (cRaw - u);
 		if (!std::isfinite(shrunk) || shrunk <= 0.0)
 			return 0.0;
 		return shrunk < cap ? shrunk : cap;

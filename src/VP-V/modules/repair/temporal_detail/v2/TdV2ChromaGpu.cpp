@@ -2185,6 +2185,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				c3Hdr += VpvGpu::Define("TD_GAIN_LOW", effLowGain);
 				c3Hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				c3Hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+				c3Hdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVarCh);
 				c3Hdr += VpvGpu::Define("TD_HUBER_KNEE_SQ", kHuberKneeSq);
 				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 				c3Hdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);

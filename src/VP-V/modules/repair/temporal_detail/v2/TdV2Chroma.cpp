@@ -3065,10 +3065,16 @@ namespace TdV2
 						const auto& srcD = (*in.lumaCellDiagC)[b][lk];
 						if (srcD.size() == numCells)
 						{
+							// Gate M4-10 spatial chroma-gradient floor on non-collapsed luma innovation variance
+							// (>= 1-LSB coarsest-band quantization floor Delta^2/12 * ||H_L||_2^2, Rule 1) so
+							// zero-innovation / collapsed luma diagC cells preserve fail-closed Huber gating.
+							const double minDiagFloor = baseQuantVarC * bandTransfer[0];
 							for (size_t ci = 0; ci < numCells; ++ci)
 							{
 								const double qv = srcD[ci];
-								cellDiagC[b][k][ci] = std::isfinite(qv) ? (std::max)(qv, cellGradFloor[ci]) : qv;
+								cellDiagC[b][k][ci] = (std::isfinite(qv) && qv >= minDiagFloor)
+									? (std::max)(qv, cellGradFloor[ci])
+									: qv;
 							}
 						}
 					}
