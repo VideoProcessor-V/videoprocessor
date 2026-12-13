@@ -388,6 +388,8 @@ namespace
 	public:
 		~TargetLutGpuFixture()
 		{
+			if (m_log)
+				CaptureLog(nullptr);
 			if (m_renderer)
 				pl_renderer_destroy(&m_renderer);
 			if (m_d3d11)

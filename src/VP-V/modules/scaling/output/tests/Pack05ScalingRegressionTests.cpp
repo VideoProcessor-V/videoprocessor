@@ -598,5 +598,98 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 				}
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveDownscaleStaleHandlesRebasedVelocityAndSuperResOneAxisGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AdaptiveDownscaleStaleHandlesRebasedVelocityAndSuperResOneAxisGpu)
+		{
+			using namespace AdaptiveDownscale;
+			using F = TargetLutGpuFixture;
+			using G = Pack05ScalingTexGuard;
+			auto mkT = [](pl_gpu g, int w, int h, const float* d, bool dst = false) {
+				pl_tex_params p{}; p.w = w; p.h = h; p.format = pl_find_named_fmt(g, "rgba32f");
+				p.sampleable = !dst; p.renderable = p.host_readable = dst; p.initial_data = d;
+				pl_tex t = pl_tex_create(g, &p); Assert::IsNotNull(t); return t;
+			};
+			auto draw = [&](F& f, int sw, int sh, int dw, int dh, const std::vector<float>& px,
+				const std::vector<const pl_hook*>& hk, bool nearUp = false) {
+				pl_gpu g = f.Gpu();
+				G sT{ g, mkT(g, sw, sh, px.data()) }, dT{ g, mkT(g, dw, dh, nullptr, true) };
+				pl_frame s = F::MakeRgbFrame(sT.tex), d = F::MakeRgbFrame(dT.tex);
+				s.repr.levels = d.repr.levels = PL_COLOR_LEVELS_FULL;
+				s.color.transfer = d.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_render_params rp = pl_render_fast_params; rp.disable_linear_scaling = true;
+				if (nearUp) rp.upscaler = &pl_filter_nearest;
+				rp.hooks = hk.empty() ? nullptr : hk.data(); rp.num_hooks = int(hk.size());
+				Assert::IsTrue(pl_render_image(f.Renderer(), &s, &d, &rp)); pl_gpu_finish(g);
+				std::vector<float> out(size_t(dw) * dh * 4, 0.0f);
+				pl_tex_transfer_params xp{}; xp.tex = dT.tex; xp.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(g, &xp)); return out;
+			};
+			auto pat = [](int w, int h, auto fn) {
+				std::vector<float> b(size_t(w) * h * 4, 1.0f);
+				for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+					const float v = fn(x, y); const size_t o = (size_t(y) * w + x) * 4; b[o] = b[o + 1] = b[o + 2] = v;
+				}
+				return b;
+			};
+			const auto e64 = pat(64, 64, [](int x, int) { return x < 32 ? 0.2f : 0.8f; });
+			{
+				F dvs[3];
+				for (int k = 0; k < 3; ++k) Assert::IsTrue(dvs[k].Create());
+				Module mod; struct MG { Module& m; ~MG() { m.Release(); } } mg{ mod };
+				std::vector<float> gd(64, 2.0f);
+				for (int k = 0; k < 3; ++k) {
+					F& dv = dvs[k];
+					auto step = [&](uint64_t seq, int d, bool bg, bool ex) {
+						G pg{ dv.Gpu(), bg ? mkT(dv.Gpu(), 4, 4, gd.data()) : nullptr };
+						Settings st{}; st.grainMap = false; mod.SetFrame(st, seq, 1.0f / 24.0f);
+						Upscale up; up.on = d > 64; up.nativeWidth = up.nativeHeight = 64.0f; mod.SetUpscale(up);
+						if (bg) { GrainLevelSource gl; gl.level = pg.tex; gl.sourceCrop = { 0, 0, 64, 64 }; mod.SetGrainLevel(gl); }
+						if (ex) draw(dv, 64, 64, d, d, e64, { mod.Measure(), mod.Blend() });
+					};
+					step(uint64_t(k * 2 + 1), 96, k == 0, true); Assert::AreEqual(k == 0, mod.PublishedGrainUsed());
+					step(uint64_t(k * 2 + 2), k == 0 ? 64 : 96, true, k != 1); Assert::AreEqual(k == 2, mod.Active());
+					Assert::AreEqual(0ull, mod.Failures());
+				}
+			}
+			std::string log; F fx; Assert::IsTrue(fx.Create()); Pack05ScopedLogCapture lg(fx, &log);
+			auto phys = [&](float cs, float vx) {
+				Module m; struct MG { Module& m; ~MG() { m.Release(); } } mg{ m };
+				const int b = int(cs) / 16; std::vector<float> fv(size_t(b) * b * 4, 0.0f);
+				for (size_t i = 0; i < fv.size(); i += 4) { fv[i] = vx; fv[i + 2] = 1.0f; }
+				const float td[4] = { 1, 1, 0, 1 };
+				G fl{ fx.Gpu(), mkT(fx.Gpu(), b, b, fv.data()) }, tr{ fx.Gpu(), mkT(fx.Gpu(), 1, 1, td) };
+				Settings st{}; st.grainMap = st.cnnResidualStabilise = false; st.grainFloor = 1.0f;
+				st.edgeLo = 1000.0f; st.edgeHi = 2000.0f; st.motionStrength = 1.0f; st.motionSpeedLo = 50.0f; st.motionSpeedHi = 100.0f;
+				m.SetFrame(st, 1, 1.0f / 24.0f);
+				Upscale up; up.on = true; up.nativeWidth = up.nativeHeight = 64.0f; m.SetUpscale(up);
+				Motion mo; mo.field = fl.tex; mo.frameTrust = tr.tex; mo.sourceCrop = { 0, 0, cs, cs };
+				mo.physicsPhase = true; mo.shutterDuty = 0.0f; m.SetMotion(mo);
+				const auto r = draw(fx, 64, 64, 96, 96, e64, { m.Measure(), m.Blend() }, true);
+				Assert::AreEqual(0ull, m.Failures()); return r;
+			};
+			const auto oR = phys(128, 1.0f), oH = phys(64, 0.5f), oI = phys(64, 1.0f);
+			float dH = 0, dI = 0;
+			for (size_t i = 0; i < oR.size(); i += 4) { dH = (std::max)(dH, std::fabs(oR[i] - oH[i])); dI = (std::max)(dI, std::fabs(oR[i] - oI[i])); }
+			Assert::IsTrue(dH <= 1e-4f && dI > 0.05f);
+
+			CustomHookChain::Chain ch(SigmaLoader(fx));
+			const auto sr = LoadShaderRule(ch, "sr1d", "SSimSuperRes.glsl", 48, 32);
+			const auto pW = pat(32, 32, [](int x, int y) { return y < 16 ? ((y & 1) ? 0.8f : 0.2f) : (x >= 16 ? 0.8f : 0.2f); });
+			const auto pH = pat(32, 32, [](int x, int y) { return x < 16 ? ((x & 1) ? 0.8f : 0.2f) : (y >= 16 ? 0.8f : 0.2f); });
+			const auto sW = draw(fx, 32, 32, 48, 32, pW, sr), bW = draw(fx, 32, 32, 48, 32, pW, {}), sH = draw(fx, 32, 32, 32, 48, pH, sr);
+			float mS = 0, mT = 0;
+			// D3D11 R16G16B16A16_FLOAT intermediate FBOs truncate toward zero (1 FP16 ULP at 0.8 = 2^-11 = 4.88e-4);
+			// pre-fix 1-axis SSimSuperRes MN(0.334,0.333) rings by ~0.1314 (>260x above 5e-4).
+			for (int y = 0; y < 32; ++y) for (int x = 0; x < 48; ++x) {
+				const size_t ow = (size_t(y) * 48 + x) * 4, oh = (size_t(x) * 32 + y) * 4;
+				if (y < 12) { const float ev = (y & 1) ? 0.8f : 0.2f; Assert::AreEqual(ev, sW[ow], 5e-4f); Assert::AreEqual(ev, sH[oh], 5e-4f); }
+				if (y >= 20) mS = (std::max)(mS, std::fabs(sW[ow] - bW[ow]));
+				mT = (std::max)(mT, std::fabs(sW[ow] - sH[oh]));
+			}
+			Assert::IsTrue(mS > 0.005f && mT <= 1e-5f);
+		}
 	};
 }

@@ -1406,5 +1406,45 @@ namespace VideoProcessorTest
 			Assert::IsTrue(badSide.side->memo->LastCause(VpSkeleton::kP11RegionBlockStats).find("bit layout") != std::string::npos,
 				L"negative control: visible decline reason names invalid bit layout");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DetailPulseOddCropDeclinesBandMemoAndP11ReadbackEpochFailure)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DetailPulseOddCropDeclinesBandMemoAndP11ReadbackEpochFailure)
+		{
+			World w; Assert::IsTrue(w.Create());
+			Side& s = w.AddSide(); s.ServeHalfLuma(); s.ServeBandMemo();
+			const G::ActiveRect oddR = OddRect();
+			auto runOdd = [&](int bar, uint64_t seq) {
+				std::vector<int> c(size_t(kW) * kH, bar);
+				for (int y = oddR.y0; y < oddR.y1; ++y) for (int x = 0; x < kW; ++x) c[size_t(y) * kW + x] = 320 + (((x + y) & 1) ? 10 : -10);
+				const FrameTex& ft = w.FrameOf(seq, c, kW, kH, oddR); s.Offer(ft);
+				DetailPulse::Module m; struct G2 { pl_gpu g; DetailPulse::Module& m; ~G2() { m.Release(g); } } gd{ w.gpu, m };
+				DetailPulse::Params p; p.fast = true; p.colorDepth = 10; p.sequence = seq; p.sceneReader = &NoCutReader; p.memo = s.memo.get();
+				p.picture = { 0.0f, float(oddR.y0) / kH, 1.0f, float(oddR.y1) / kH };
+				pl_frame out{}; Assert::IsTrue(m.Apply(w.gpu, w.dispatch, LumaFrame(ft.luma), p, out));
+				Assert::IsTrue(m.BandMemoHits() == 0ull && m.LastBandMemoFallback().find("odd") != std::string::npos);
+				return Codes(w.gpu, out.planes[0].texture);
+			};
+			const auto oD = runOdd(40, 9301u), oB = runOdd(980, 9302u);
+			for (int y = 0; y < kH; ++y) for (int x = 0; x < kW; ++x)
+				Assert::AreEqual((y >= oddR.y0 && y < oddR.y1) ? oB[size_t(y) * kW + x] : 40.0, oD[size_t(y) * kW + x], 0.0);
+			struct FailDev final : VpSkeleton::IReadbackDevice {
+				bool fail = false;
+				bool CopyToStaging(VpSkeleton::ProductId, uint64_t, int) override { return true; }
+				bool QueryDone(int) override { return false; }
+				bool QueryFailed(int) const override { return fail; }
+				void Discard(int) override { fail = false; }
+				const void* MapNoWait(int, size_t*) override { return nullptr; }
+				void Unmap(int) override {}
+			} fd;
+			R::P11CpuReadback rb; rb.AttachExternalDevice(&fd); rb.SetDemand(true); rb.SetEpoch(2u);
+			Assert::IsTrue(rb.ScheduleExternal(19u)); fd.fail = true; rb.Poll();
+			std::vector<unsigned char> pay; bool pend = false; std::string why;
+			Assert::IsTrue(!rb.PollAndTake(19u, pay, pend, why) && !pend && why.find("failed") != std::string::npos);
+			rb.SetEpoch(3u);
+			Assert::IsTrue(!rb.PollAndTake(19u, pay, pend, why) && why.find("not scheduled") != std::string::npos);
+			rb.SetDemand(false);
+		}
 	};
 }

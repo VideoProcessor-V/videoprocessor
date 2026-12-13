@@ -117,6 +117,22 @@ namespace GroupATdV2AuditFixNs
 		OwnedTex(OwnedTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.tex = nullptr; }
 	};
 
+	template <typename T>
+	struct ScopedGpuRelease
+	{
+		T* obj = nullptr;
+		pl_gpu gpu = nullptr;
+		~ScopedGpuRelease() { if (obj) obj->Release(gpu); }
+	};
+
+	template <typename T>
+	struct ScopedGpuReset
+	{
+		T* obj = nullptr;
+		pl_gpu gpu = nullptr;
+		~ScopedGpuReset() { if (obj) obj->Reset(gpu); }
+	};
+
 	pl_tex CreateFloatTex(pl_gpu gpu, int w, int h, int comps, bool storable, const float* initData = nullptr)
 	{
 		pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, comps, 32, 32,
@@ -355,6 +371,8 @@ public:
 			setNoBack.tracks[0] = trkNoBack;
 
 			TdHostConnection connBack, connNoBack;
+			ScopedGpuRelease<TdHostConnection> connBackGuard{ &connBack, nullptr };
+			ScopedGpuRelease<TdHostConnection> connNoBackGuard{ &connNoBack, nullptr };
 			TdHostConnection::Frame f{};
 			f.settings = &s;
 			f.host = &hostTag;
@@ -535,6 +553,7 @@ public:
 				prods.p16[10u] = se;
 
 				TdHostConnection conn;
+				ScopedGpuRelease<TdHostConnection> connGuard{ &conn, nullptr };
 				TdHostConnection::Frame f{};
 				f.settings = &s;
 				f.host = &hostTag;
@@ -695,6 +714,7 @@ public:
 		Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
 			TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
 		TdV2GpuEngine gpuEng(cfg);
+		ScopedGpuRelease<TdV2GpuEngine> gpuEngGuard{ &gpuEng, wc.gpu };
 		const auto fCur = PlaneToFloats(curValley), fP = PlaneToFloats(refPrevCrisp), fN = PlaneToFloats(refNextCrisp);
 		OwnedTex tCur(wc.gpu), tP(wc.gpu), tN(wc.gpu), tOut(wc.gpu);
 		tCur.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fCur.data());
@@ -770,6 +790,7 @@ public:
 			hKeystone.h[0] = 1.0; hKeystone.h[4] = 1.0; hKeystone.h[6] = 0.002; hKeystone.h[8] = 1.0; // |h6| * w = 0.192 > 1/16!
 
 			TdV2GpuEngine eng(cfgRing);
+			ScopedGpuRelease<TdV2GpuEngine> engGuard{ &eng, wc.gpu };
 			arena.BeginFrame();
 			Assert::IsTrue(eng.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 10u, tRefA.tex, full, 10, &arena));
 			Assert::IsTrue(eng.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 12u, tRefB.tex, full, 10, &arena));
@@ -868,6 +889,7 @@ public:
 			Config cfgNoEv = cfgRing;
 			cfgNoEv.enableEvidenceMotionGate = false;
 			TdV2GpuEngine engRing(cfgNoEv);
+			ScopedGpuRelease<TdV2GpuEngine> engRingGuard{ &engRing, wc.gpu };
 			arena.BeginFrame();
 			Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 20u, tPrev.tex, full, 10, &arena));
 			Assert::IsTrue(engRing.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 22u, tNext.tex, full, 10, &arena));
@@ -935,6 +957,7 @@ public:
 		const int cw = w / cellPx, ch = h / cellPx;
 
 		TdV2GpuLateCarryController lc;
+		ScopedGpuReset<TdV2GpuLateCarryController> lcGuard{ &lc, wc.gpu };
 		StandInRegistry standIns;
 
 		const auto fClean10 = PlaneToFloats(TdV2Plane(w, h, 300.0));
@@ -1110,6 +1133,7 @@ public:
 			tB3.tex = CreateFloatTex(wc.gpu, w, h, 1, false, fInit.data());
 			const ActiveRect fullAr = ActiveRect::Full(w, h);
 			TdV2GpuEngine brEng(cfgBr);
+			ScopedGpuRelease<TdV2GpuEngine> brEngGuard{ &brEng, wc.gpu };
 			arBr.BeginFrame();
 			Assert::IsTrue(brEng.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 100u, tB0.tex, fullAr, 10, &arBr));
 			const uint64_t protBase[1] = { 100u };
@@ -1142,6 +1166,7 @@ public:
 		prods.p15[2u] = rVal;
 
 		TdHostConnection conn;
+		ScopedGpuRelease<TdHostConnection> connGuard{ &conn, wc.gpu };
 		TdHostConnection::Frame f1{};
 		f1.settings = &s;
 		f1.host = &hostTag;

@@ -6,9 +6,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <afxwin.h>
 #include "CppUnitTest.h"
 
+#include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SourceRingFeed.h>
+#include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
@@ -274,6 +280,188 @@ namespace NeonAuditFixP13AndForensicsNs
 				L"AUD-20 positive control: populated consensus forensics (bitDepthOrigin != 0) overrides effectiveBits");
 			Assert::IsTrue(std::fabs(vPop.quantStepCodes - 0.25) <= 1.0e-6);
 			Assert::AreEqual(uint8_t(1), vPop.bitDepthOrigin);
+		}
+
+		// Live WARP Case (ii) queued chroma-only P13 unpack (VariantKey{plane=2} without prior luma acquire):
+		// proves SourcePlanes unpacks only RG16 UV into facts->tex[1] leaving facts->tex[0] == nullptr, and
+		// RebasedPlanes::AcquireSourceSet(stage=0, plane1=2) resolves facts->tex[1] with exact P010 Cb/Cr words.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Aud18_LiveWarpQueuedChromaOnlyP13UnpackNullTex0ViaRebasedPlanes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Aud18_LiveWarpQueuedChromaOnlyP13UnpackNullTex0ViaRebasedPlanes)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP device must initialize for P13 chroma-only unpack test");
+
+			const int w = 64, hgt = 16;
+			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8u;
+			const int uploadRows = Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P010, hgt);
+			Assert::AreEqual(24, uploadRows);
+			std::vector<uint8_t> raw(rowBytes * static_cast<size_t>(uploadRows), 0u);
+			std::vector<uint16_t> expectedUv(static_cast<size_t>(w / 2) * static_cast<size_t>(hgt / 2) * 2u, 0u);
+			for (int y = 0; y < hgt; ++y)
+			{
+				uint8_t* dst = raw.data() + static_cast<size_t>(y) * rowBytes;
+				for (int x = 0; x < w; ++x)
+				{
+					const uint16_t v = static_cast<uint16_t>((128 + ((y * 13 + x * 5) % 700)) << 6);
+					dst[x * 2 + 0] = static_cast<uint8_t>(v & 0xFFu);
+					dst[x * 2 + 1] = static_cast<uint8_t>(v >> 8);
+				}
+			}
+			for (int cy = 0; cy < hgt / 2; ++cy)
+			{
+				uint8_t* dst = raw.data() + static_cast<size_t>(hgt + cy) * rowBytes;
+				for (int cx = 0; cx < w / 2; ++cx)
+				{
+					const uint16_t uVal = static_cast<uint16_t>((280 + cx * 7 + cy * 3) << 6);
+					const uint16_t vVal = static_cast<uint16_t>((760 - cx * 5 - cy * 9) << 6);
+					dst[cx * 4 + 0] = static_cast<uint8_t>(uVal & 0xFFu);
+					dst[cx * 4 + 1] = static_cast<uint8_t>(uVal >> 8);
+					dst[cx * 4 + 2] = static_cast<uint8_t>(vVal & 0xFFu);
+					dst[cx * 4 + 3] = static_cast<uint8_t>(vVal >> 8);
+					const size_t idx = (static_cast<size_t>(cy) * static_cast<size_t>(w / 2) + static_cast<size_t>(cx)) * 2u;
+					expectedUv[idx + 0u] = uVal;
+					expectedUv[idx + 1u] = vVal;
+				}
+			}
+
+			EarlyUpload early;
+			static int hostTag = 0;
+			const uint64_t renderedSeq = 50u, queuedSeq = 51u;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
+			VpSkeleton::SkeletonMemo offMemo, chromaOnlyMemo;
+			struct CleanupGuard
+			{
+				const void* host;
+				std::shared_ptr<Vpv::Capture::SourceRing>& r;
+				VpSkeleton::SkeletonMemo& m0;
+				VpSkeleton::SkeletonMemo& m1;
+				Vpv::Skeleton::OwnerGpuDevice& og;
+				EarlyUpload& eu;
+				~CleanupGuard()
+				{
+					VpSkeleton::SourceRingFeeds::Unregister(host);
+					if (r)
+					{
+						r->SetWanted(false);
+						r->ReleaseGraveyard();
+					}
+					m0.ReleaseGpuSpots();
+					m1.ReleaseGpuSpots();
+					og.Release();
+					eu.Close();
+					Vpv::Capture::SourcePlanes::Forget(host);
+				}
+			} cleanup{ &hostTag, ring, offMemo, chromaOnlyMemo, ownerGpu, early };
+
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1));
+			EarlyUpload::SlotHandle slot = early.Upload(raw.data(), rowBytes, uploadRows);
+			Assert::IsTrue(slot != nullptr);
+
+			std::shared_ptr<EarlyUploadHandoff> handoff = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoff->BeginUpload());
+			handoff->Finish(std::static_pointer_cast<void>(slot));
+			slot.reset();
+
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payload = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload->earlyHandoff = handoff;
+			payload->rawEncoding = VideoFrameEncoding::P010;
+			payload->rawRowBytes = rowBytes;
+			payload->earlyHeight = hgt;
+			payload->earlyUploadRows = uploadRows;
+			VpSkeleton::AheadFrame af{};
+			af.seq = queuedSeq;
+			af.width = w;
+			af.height = hgt;
+			af.extension = std::static_pointer_cast<void>(payload);
+			payload.reset();
+			handoff.reset();
+
+			auto setupMemo = [&](VpSkeleton::SkeletonMemo& m) {
+				m.SetHost(&hostTag);
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuDispatcherPresent(true);
+				m.SetGpuDevice(&ownerGpu);
+				m.SetGpuBudget(true, 16ull << 20);
+				Assert::AreEqual(int(VpSkeleton::SkeletonMemo::Registration::Registered),
+					int(m.RegisterOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu,
+						Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())));
+				m.OnSeal(renderedSeq);
+				VpSkeleton::QueueWindowTerms terms;
+				terms.renderAhead = 1;
+				terms.history = 1;
+				terms.laneLead = 3;
+				terms.aheadNeed = 3;
+				terms.aheadNeedBy = "p13 chroma-only test";
+				terms.wired = VpSkeleton::QueueWindowTerms::kRenderAhead | VpSkeleton::QueueWindowTerms::kHistory |
+					VpSkeleton::QueueWindowTerms::kLaneLead | VpSkeleton::QueueWindowTerms::kAheadNeed;
+				const VpSkeleton::QueueWindow win = VpSkeleton::DeriveWindow(terms, renderedSeq, m.Epoch());
+				m.SetWindow(win);
+				ring->Board().Publish(win);
+				m.NotePresented(renderedSeq);
+			};
+
+			ring->SetWanted(true);
+			VpSkeleton::SourceRingFeeds::Register(&hostTag, ring);
+
+			// Negative control: ChromaAheadWanted == false declines stage-0 plane-2 P13 acquire with 0 GPU bytes,
+			// and RebasedPlanes::AcquireSourceSet also fails to obtain plane 2.
+			setupMemo(offMemo);
+			ring->Update(&af, 1);
+			VpSkeleton::VariantKey chromaOnlyKey;
+			chromaOnlyKey.plane = 2u;
+			const VpSkeleton::AcquireResult declinedP13 =
+				offMemo.Acquire(VpSkeleton::kP13SourceRing, queuedSeq, VpSkeleton::AcquireForm::Gpu, chromaOnlyKey);
+			Assert::IsFalse(declinedP13.Ok());
+			Assert::IsTrue(offMemo.LastCause(VpSkeleton::kP13SourceRing).find("p13: chroma ahead not built") != std::string::npos);
+			Assert::AreEqual(uint64_t(0), offMemo.GpuBytes());
+			const VpRebase::RebasedPlanes::SourceSetRef declined =
+				VpRebase::RebasedPlanes::AcquireSourceSet(offMemo, &hostTag, queuedSeq, /*stage=*/0, /*plane1=*/2, 0, 0);
+			Assert::IsFalse(declined.Ok());
+
+			// Positive Case (ii) chroma-only unpack: enable ChromaAheadWanted and request ONLY plane1=2 (never luma).
+			ring->SetChromaAheadWanted(true);
+			setupMemo(chromaOnlyMemo);
+			ring->Update(&af, 1);
+			af = VpSkeleton::AheadFrame{};
+
+			const VpRebase::RebasedPlanes::SourceSetRef chromaRef =
+				VpRebase::RebasedPlanes::AcquireSourceSet(chromaOnlyMemo, &hostTag, queuedSeq, /*stage=*/0, /*plane1=*/2, 0, 0);
+			Assert::IsTrue(chromaRef.Ok(), L"AUD-18: chroma-only queued P13 unpack must succeed via RebasedPlanes::AcquireSourceSet");
+			Assert::IsNotNull(chromaRef.facts);
+			Assert::IsNull(chromaRef.facts->tex[0],
+				L"AUD-18: chroma-only P13 unpack must not allocate luma tex[0] when only VariantKey{plane=2} was requested");
+			Assert::IsNotNull(chromaRef.facts->tex[1]);
+			Assert::IsTrue(chromaRef.first == chromaRef.facts->tex[1]);
+			Assert::AreEqual(w / 2, chromaRef.first->params.w);
+			Assert::AreEqual(hgt / 2, chromaRef.first->params.h);
+
+			pl_tex_params rp{};
+			rp.w = chromaRef.first->params.w;
+			rp.h = chromaRef.first->params.h;
+			rp.format = chromaRef.first->params.format;
+			rp.host_readable = true;
+			rp.blit_dst = true;
+			struct ReadTexGuard
+			{
+				pl_gpu gpu;
+				pl_tex tex;
+				~ReadTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			} copy{ fixture.Gpu(), pl_tex_create(fixture.Gpu(), &rp) };
+			Assert::IsNotNull(copy.tex);
+			pl_tex_blit_params bp{};
+			bp.src = chromaRef.first;
+			bp.dst = copy.tex;
+			pl_tex_blit(fixture.Gpu(), &bp);
+			std::vector<uint16_t> gotUv(expectedUv.size(), 0u);
+			pl_tex_transfer_params dl{};
+			dl.tex = copy.tex;
+			dl.ptr = gotUv.data();
+			Assert::IsTrue(pl_tex_download(fixture.Gpu(), &dl));
+			for (size_t i = 0; i < expectedUv.size(); ++i)
+				Assert::AreEqual(expectedUv[i], gotUv[i]);
 		}
 	};
 }

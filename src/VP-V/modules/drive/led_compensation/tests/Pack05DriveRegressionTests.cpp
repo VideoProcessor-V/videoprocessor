@@ -441,5 +441,24 @@ namespace VideoProcessorTest
 			Assert::IsTrue(codeAt32 > codeAt16 + 100,
 				L"LED-SH-02: gain=32.0 must scale dark input well above old gain=16.0 clamp");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BarcoQueueSequenceUpdatesLightAndContrastTelemetry)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BarcoQueueSequenceUpdatesLightAndContrastTelemetry)
+		{
+			using namespace LedDrive;
+			ProjectorConfig cfg; cfg.port = "COM9"; cfg.readBack = false; cfg.terminator = Terminator::Cr;
+			cfg.minCommandGapMs = 1; cfg.ackTimeoutMs = 50; cfg.lightMin = 10; cfg.lightMax = 220;
+			auto port = std::make_unique<Pack05FakeSerialPort>(); Pack05FakeSerialPort* raw = port.get();
+			BarcoAsciiDriver drv(cfg, std::move(port));
+			struct CG { BarcoAsciiDriver& d; ~CG() { d.Close(); } } cg{ drv };
+			std::string err; Assert::IsTrue(drv.Open(err));
+			Assert::IsTrue(drv.QueueSequenceNow({ { "LPW1", 400 }, { "CNTR", 72 } }, 1) && raw->WaitForWrites(2, 3000));
+			for (int i = 0; i < 500 && (drv.Status().sequenceBusy || drv.Status().sequencesDone < 1); ++i) Sleep(2);
+			const auto s = drv.Status();
+			Assert::IsTrue(s.lightSends == 1 && s.lastSentLight == 220 && s.lastLight == 220);
+			Assert::IsTrue(s.contrastSends == 1 && s.lastSentContrast == 72 && drv.ReadState().contrastKnown && drv.ReadState().contrast == 72);
+		}
 	};
 }

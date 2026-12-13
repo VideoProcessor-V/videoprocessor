@@ -191,6 +191,14 @@ namespace Tests
 				std::isfinite(static_cast<float>(negAsym)),
 				L"T3-04: ra = -399.9 Uncompress must cap at >= -1e30 so float32 never overflows to -Inf");
 		}
+
+		TEST_METHOD(UncompressDenominatorFloorMatchesHalfStepGuard)
+		{
+			const Cam16::Prepared s = Cam16::Prepare(Cam16::MakeConditions(48.0, Cam16::kSurroundDark, 0.2, 20.0));
+			const double exp = (100.0 / s.fl) * std::pow(27.13 * 400.0 * 32768.0, 1.0 / 0.42);
+			Assert::AreEqual(exp, Cam16::Uncompress(s.fl, 400.1), exp * 1e-12);
+			Assert::AreEqual(-exp, Cam16::Uncompress(s.fl, -399.9), exp * 1e-12);
+		}
 	};
 
 	TEST_CLASS(Cam16UniformsTests)

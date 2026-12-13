@@ -476,5 +476,33 @@ namespace Tests
 			Assert::AreEqual(1.0, limitedWhite, 1e-12);
 			Assert::IsTrue(fullMisinterpretedBlack > 0.062);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M403b_GpuRgbUnpackProductionReprAndContractDistinguishLimitedAndFullRgb)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M403b_GpuRgbUnpackProductionReprAndContractDistinguishLimitedAndFullRgb)
+		{
+			bool recognised = false;
+			Assert::IsTrue(::GpuRgbUnpack::ParseRangeOverride("limited", &recognised) == ::GpuRgbUnpack::RangeOverride::Limited && recognised);
+			Assert::IsTrue(::GpuRgbUnpack::ParseRangeOverride("full", &recognised) == ::GpuRgbUnpack::RangeOverride::Full && recognised);
+			Assert::IsTrue(::GpuRgbUnpack::ParseRangeOverride("bogus", &recognised) == ::GpuRgbUnpack::RangeOverride::Auto && !recognised);
+
+			const ::GpuRgbUnpack::TextureRepr r210Auto =
+				::GpuRgbUnpack::Repr(VideoFrameEncoding::R210, ::GpuRgbUnpack::RangeOverride::Auto);
+			const ::GpuRgbUnpack::TextureRepr r210Full =
+				::GpuRgbUnpack::Repr(VideoFrameEncoding::R210, ::GpuRgbUnpack::RangeOverride::Full);
+			const ::GpuRgbUnpack::TextureRepr r12Auto =
+				::GpuRgbUnpack::Repr(VideoFrameEncoding::R12L, ::GpuRgbUnpack::RangeOverride::Auto);
+			Assert::IsFalse(r210Auto.full);
+			Assert::AreEqual(16, r210Auto.colorDepth);
+			Assert::AreEqual(0, r210Auto.bitShift);
+			// Negative/override control: R210 under Full range keeps raw 10-bit words shifted by 6 instead of 16-bit limited levels.
+			Assert::IsTrue(r210Full.full);
+			Assert::AreEqual(10, r210Full.colorDepth);
+			Assert::AreEqual(6, r210Full.bitShift);
+			Assert::IsTrue(r12Auto.full && r12Auto.colorDepth == 12 && r12Auto.bitShift == 4);
+			const auto r210Contract = ::GpuRgbUnpack::Contract(VideoFrameEncoding::R210);
+			Assert::IsTrue(r210Contract.sampleRange == VideoFrameSampleRange::LIMITED);
+		}
 	};
 }

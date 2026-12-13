@@ -793,5 +793,122 @@ namespace VideoProcessorTest
 			Assert::IsTrue(pixFo[(32u * width + 36u) * 4u] < 0.30f,
 				L"M3-04: Frame-A origin p0=(36, 32) disocclusion filled with clean adjacent turf (no duplicate ghost ball)");
 		}
+
+  BEGIN_TEST_METHOD_ATTRIBUTE(P108AndP202PreserveActiveClampCatmullBorderTapClampAndFlippedCropWarp)
+   TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+  END_TEST_METHOD_ATTRIBUTE()
+  TEST_METHOD(P108AndP202PreserveActiveClampCatmullBorderTapClampAndFlippedCropWarp)
+  {
+   using namespace GroupAMotionWarpTestDetail;
+   TargetLutGpuFixture fixture;
+   if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+    "P108AndP202PreserveActiveClampCatmullBorderTapClampAndFlippedCropWarp",
+    fixture.Create(), "Could not create libplacebo D3D11 device"))
+    return;
+   pl_gpu gpu = fixture.Gpu();
+   const int width = 128, height = 64, barTop = 16, barBot = 48;
+   {
+    const uint16_t kBar = 1000u, kAct = 40000u;
+    const DejudderFrame fa = MakeDejudderFrame(width, height,
+     [&](int, int y) { return (y < barTop || y >= barBot) ? kBar : kAct; },
+     [&](int, int y, int) { return (y < barTop || y >= barBot) ? kBar : kAct; });
+    DejudderGpuPlanes pa, pb;
+    UploadDejudderFrame(gpu, fa, pa); UploadDejudderFrame(gpu, fa, pb);
+    InterpolatorField subFld;
+    MakeInterpolatorField(gpu, width, height, 1.0f,
+     [](int, int) { return std::array<float, 4>{ 0.0f, 0.75f, 1.0f, 0.0f }; }, subFld);
+    Interpolator::FrameInterpolator interp(fixture.Log(), gpu, true);
+    interp.SetGrain(InterpolationPolicy::Grain::Preserve);
+    Interpolator::Motion motUnclamped = InterpolatorMotion(subFld);
+    motUnclamped.softOcclusion = false;
+    Dejudder::Planes outU, outC;
+    Assert::IsTrue(interp.Run(pa.planes, pb.planes, motUnclamped, 0.5f, InterpolationPolicy::Fallback::Hold, outU));
+    Assert::IsTrue(DownloadPlane(gpu, outU.luma)[static_cast<size_t>(barTop) * width + 64u] > 41000u);
+    Interpolator::Motion motC = motUnclamped;
+    Assert::IsTrue(Interpolator::ApplyActivePictureRect(motC, true, width, height, 0, barTop, width, barBot, width, height));
+    motC.fastObjectCount = 1;
+    motC.fastObjects[0].posX = 32.0f; motC.fastObjects[0].posY = 26.0f;
+    motC.fastObjects[0].toPrevY = -16.0f; motC.fastObjects[0].toNextY = 16.0f;
+    motC.fastObjects[0].p0X = 32.0f; motC.fastObjects[0].p0Y = 10.0f;
+    motC.fastObjects[0].p1X = 32.0f; motC.fastObjects[0].p1Y = 42.0f;
+    motC.fastObjects[0].radiusPx = 4.0f; motC.fastObjects[0].capRadiusPx = 5.0f;
+    Assert::IsTrue(interp.Run(pa.planes, pb.planes, motC, 0.5f, InterpolationPolicy::Fallback::Hold, outC));
+    const std::vector<uint16_t> lC = DownloadPlane(gpu, outC.luma);
+    Assert::IsTrue(std::abs(int(lC[static_cast<size_t>(barTop) * width + 64u]) - int(kAct)) <= 8);
+    Assert::IsTrue(std::abs(int(lC[18u * width + 32u]) - int(kAct)) <= 8);
+    Assert::IsTrue(std::abs(int(lC[26u * width + 32u]) - int(kAct)) <= 8);
+   }
+   {
+    std::vector<float> cachedRgba(static_cast<size_t>(width) * height * 4u, 0.0f);
+    for (int y = 0; y < height; ++y)
+     for (int x = 0; x < width; ++x)
+     {
+      const float v = (y < barTop || y >= barBot) ? 0.02f : 0.85f;
+      const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
+      cachedRgba[i] = v; cachedRgba[i + 1] = v; cachedRgba[i + 2] = v; cachedRgba[i + 3] = 1.0f;
+     }
+    ScopedPlTex cachedTex{ gpu, MakeFloatTexture(gpu, width, height, cachedRgba) };
+    InterpolatorField subFld;
+    MakeInterpolatorField(gpu, width, height, 1.0f,
+     [](int, int) { return std::array<float, 4>{ 0.0f, -0.75f, 1.0f, 0.0f }; }, subFld);
+    DejudderRendered::Warp rw(fixture.Log(), gpu, true);
+    DejudderRendered::Geometry gFull{ { 0.0f, 0.0f, float(width), float(height) }, { 0.0f, 0.0f, float(width), float(height) } };
+    pl_tex outNo = nullptr, outYes = nullptr;
+    Assert::IsTrue(rw.Run(cachedTex.tex, subFld.field, subFld.trust, 0.25f, 0.5f, gFull, outNo));
+    Assert::IsTrue(DownloadRgba32f(gpu, outNo)[(static_cast<size_t>(barTop) * width + 64u) * 4u] > 0.89f);
+    DejudderRendered::Geometry gAct = gFull;
+    gAct.hasActiveSourceRect = true; gAct.activeSourceRect = { 0.0f, float(barTop), float(width), float(barBot) };
+    Assert::IsTrue(rw.Run(cachedTex.tex, subFld.field, subFld.trust, 0.25f, 0.5f, gAct, outYes));
+    Assert::AreEqual(0.85f, DownloadRgba32f(gpu, outYes)[(static_cast<size_t>(barTop) * width + 64u) * 4u], 1e-4f);
+
+    const int w2 = 256, h2 = 192, bt2 = 32, bb2 = 160;
+    const DejudderFrame faT = MakeDejudderFrame(w2, h2, [](int x, int y) { return DejudderTexture(x, y); }, [](int x, int y, int c) { return DejudderTexture(x * 2, y, 7 + c); });
+    const DejudderFrame fbT = MakeDejudderFrame(w2, h2, [](int x, int y) { return DejudderTexture(x, y + 6); }, [](int x, int y, int c) { return DejudderTexture(x * 2, y + 6, 7 + c); });
+    const DejudderFrame faB = MakeDejudderFrame(w2, h2, [&](int, int y) { return (y < bt2 || y >= bb2) ? uint16_t(500u) : uint16_t(40000u); }, [&](int, int y, int) { return (y < bt2 || y >= bb2) ? uint16_t(500u) : uint16_t(40000u); });
+    DejudderGpuPlanes paT, pbT, paB;
+    UploadDejudderFrame(gpu, faT, paT); UploadDejudderFrame(gpu, fbT, pbT); UploadDejudderFrame(gpu, faB, paB);
+    Dejudder::Settings sw = DejudderTestSettings();
+    sw.holdHysteresis = 1; sw.holdFeatherPx = 0.0f; sw.sourceWarpCatmull = true;
+    Dejudder::MotionWarp mwNo(fixture.Log(), gpu, sw), mwYes(fixture.Log(), gpu, sw);
+    mwNo.SetPictureArea(0, 0, 0, 0); mwYes.SetPictureArea(0, bt2, w2, bb2);
+    Assert::IsTrue(mwNo.Estimate(paT.planes, pbT.planes) && mwNo.Estimate(paT.planes, pbT.planes));
+    Assert::IsTrue(mwYes.Estimate(paT.planes, pbT.planes) && mwYes.Estimate(paT.planes, pbT.planes));
+    Dejudder::Planes wNo, wYes;
+    Assert::IsTrue(mwNo.Warp(paB.planes, 0.0625f, wNo, true) && mwYes.Warp(paB.planes, 0.0625f, wYes, true));
+    Assert::IsTrue(DownloadPlane(gpu, wNo.luma)[static_cast<size_t>(bt2) * w2 + 128u] > 41500u);
+    Assert::IsTrue(std::abs(int(DownloadPlane(gpu, wYes.luma)[static_cast<size_t>(bt2) * w2 + 128u]) - 40000) <= 8);
+   }
+   {
+    std::vector<float> rampRgba(static_cast<size_t>(width) * height * 4u, 0.0f);
+    for (int y = 0; y < height; ++y)
+     for (int x = 0; x < width; ++x)
+     {
+      const float v = 0.10f + 0.80f * (static_cast<float>(x) + 0.5f) / static_cast<float>(width);
+      const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
+      rampRgba[i] = v; rampRgba[i + 1] = v; rampRgba[i + 2] = v; rampRgba[i + 3] = 1.0f;
+     }
+    ScopedPlTex rampTex{ gpu, MakeFloatTexture(gpu, width, height, rampRgba) };
+    InterpolatorField panFld;
+    MakeInterpolatorField(gpu, width, height, 1.0f,
+     [](int, int) { return std::array<float, 4>{ 16.0f, 0.0f, 1.0f, 0.0f }; }, panFld);
+    Dejudder::Settings fs = DejudderTestSettings(); fs.holdFeatherPx = 4.0f;
+    DejudderRendered::Geometry gFlip{};
+    gFlip.sourceCrop = { 16.0f, 0.0f, 112.0f, float(height) };
+    gFlip.targetCrop = { 112.0f, 0.0f, 16.0f, float(height) };
+    gFlip.hasActiveSourceRect = true; gFlip.activeSourceRect = { 16.0f, float(barTop), 112.0f, float(barBot) };
+    DejudderRendered::Warp rwFlip(fixture.Log(), gpu, true);
+    pl_tex outFlip = nullptr, vecTex = nullptr;
+    Assert::IsTrue(rwFlip.Run(rampTex.tex, panFld.field, panFld.trust, 0.25f, 0.5f, gFlip, outFlip, nullptr, &fs));
+    Assert::AreEqual(0.10f + 0.80f * 72.5f / float(width), DownloadRgba32f(gpu, outFlip)[(32u * width + 64u) * 4u], 2e-3f);
+    DejudderRendered::VectorField vfFlip(fixture.Log(), gpu, true);
+    Assert::IsTrue(vfFlip.Run(panFld.field, panFld.trust, 0.25f, 0.5f, gFlip, width, height, vecTex, nullptr, &fs));
+    const int bw = DejudderRendered::VectorField::Blocks(width), bh = DejudderRendered::VectorField::Blocks(height);
+    std::vector<uint16_t> halfs(static_cast<size_t>(bw) * bh * 4u, 0u);
+    pl_tex_transfer_params dl{}; dl.tex = vecTex; dl.ptr = halfs.data();
+    Assert::IsTrue(pl_tex_download(gpu, &dl));
+    Assert::AreEqual(-8.0f, HalfBits(halfs[(2u * bw + 4u) * 4u]), 0.05f);
+    Assert::AreEqual(0.0f, HalfBits(halfs[(0u * bw + 4u) * 4u]), 1e-4f);
+   }
+  }
 	};
 }

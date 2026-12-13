@@ -6,6 +6,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <afxwin.h>
 #include "CppUnitTest.h"
 
 #include <VP-V/core/Indicator.h>
@@ -15,6 +16,10 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/core/VramGovernor.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/lib/FileFrameTiming.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
 #include <VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.h>
@@ -30,6 +35,12 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <atomic>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -568,6 +579,275 @@ namespace NeonAuditFixCoreAndCameraNs
 			LumaCoeff::ForSystem(PL_COLOR_SYSTEM_BT_2020_NC, PL_COLOR_PRIM_BT_2020, w2020);
 			Assert::IsTrue(std::fabs(w601[2] - w709[2]) > 0.04 && std::fabs(w2020[0] - w709[0]) > 0.05,
 				L"AUD-27 negative control: BT.601 / BT.2020 luma weights diverge significantly from hardcoded BT.709");
+		}
+
+		// P1-02: PrepareFrameAnalysis resolves owning ImplState + queued fileNominalRange in O(1) through
+		// production VpvAnalysisCacheRegistry slots with zero raw LibplaceboVideoRenderer* or m_queueMutex
+		// dereference, no live eviction above 256 in-flight frames, and zero re-entrant ClearForHost deadlock.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P102_PrepareFrameAnalysisCacheRegistryEliminatesSiblingRendererDereference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P102_PrepareFrameAnalysisCacheRegistryEliminatesSiblingRendererDereference)
+		{
+			struct FakeCache
+			{
+				int marker = 0;
+			};
+			struct FakeHost
+			{
+				VpvAnalysisCacheRegistry<FakeHost, FakeCache>* regOnDestroy = nullptr;
+				int* clearCalls = nullptr;
+				bool originalPathway = false;
+				std::string sourceRange;
+				uint8_t drawNominalRange = FileFrameTiming::kNominalRangeUnknown;
+				~FakeHost()
+				{
+					if (regOnDestroy)
+					{
+						if (clearCalls)
+							++(*clearCalls);
+						regOnDestroy->ClearForHost(this);
+					}
+				}
+			};
+
+			VpvAnalysisCacheRegistry<FakeHost, FakeCache> reg;
+			auto hostA = std::make_shared<FakeHost>();
+			hostA->sourceRange = "auto";
+			hostA->drawNominalRange = FileFrameTiming::kNominalRangeLimited;
+			auto hostB = std::make_shared<FakeHost>();
+			hostB->sourceRange = "auto";
+			hostB->drawNominalRange = FileFrameTiming::kNominalRangeLimited;
+
+			auto resolveRange = [&](const std::shared_ptr<FakeCache>& cache, const std::vector<std::shared_ptr<FakeHost>>& active) {
+				uint8_t queuedRange = FileFrameTiming::kNominalRangeUnknown;
+				std::shared_ptr<FakeHost> owner;
+				if (!reg.Lookup(cache, owner, queuedRange))
+					queuedRange = FileFrameTiming::kNominalRangeUnknown;
+				const FakeHost* matched = nullptr;
+				for (size_t i = 0; i < active.size(); ++i)
+				{
+					if (owner && active[i] == owner)
+						matched = active[i].get();
+				}
+				if (!matched)
+				{
+					queuedRange = FileFrameTiming::kNominalRangeUnknown;
+					if (active.size() == 1u)
+						matched = active[0].get();
+				}
+				return VpvResolveNonDvSampleRangeOverride(
+					matched ? matched->originalPathway : true,
+					matched ? matched->sourceRange : std::string(),
+					queuedRange,
+					matched ? matched->drawNominalRange : FileFrameTiming::kNominalRangeUnknown,
+					false, false, false, false, VideoFrameSampleRange::UNKNOWN);
+			};
+
+			auto cacheB = std::make_shared<FakeCache>();
+			reg.Track(hostB, cacheB, FileFrameTiming::kNominalRangeFull);
+			std::vector<std::shared_ptr<FakeHost>> twoHosts{ hostA, hostB };
+			Assert::AreEqual(int(VideoFrameSampleRange::FULL), int(resolveRange(cacheB, twoHosts)),
+				L"P1-02: production VpvAnalysisCacheRegistry resolves sibling hostB + queued FULL nominal range");
+
+			// ABA negative control: another shared_ptr aliasing the same FakeCache* with a distinct control block must NOT match!
+			FakeCache* rawAddr = cacheB.get();
+			std::shared_ptr<FakeCache> aliasedSameAddr(rawAddr, [](FakeCache*) {});
+			Assert::AreEqual(int(VideoFrameSampleRange::UNKNOWN), int(resolveRange(aliasedSameAddr, twoHosts)),
+				L"P1-02 negative control: owner_before rejects distinct control block at identical raw pointer address");
+
+			// Single-candidate fallback: untracked cache with 1 active host still matches candidates[0] drawNominalRange!
+			auto untracked = std::make_shared<FakeCache>();
+			std::vector<std::shared_ptr<FakeHost>> oneHost{ hostA };
+			Assert::AreEqual(int(VideoFrameSampleRange::LIMITED), int(resolveRange(untracked, oneHost)),
+				L"P1-02: untracked cache preserves single-candidate fallback");
+
+			// > 256 live payloads across two hosts must never evict active entries; expired entries sweep cleanly on growth.
+			std::vector<std::shared_ptr<FakeCache>> livePayloads;
+			livePayloads.reserve(300u);
+			for (size_t i = 0; i < 300u; ++i)
+			{
+				auto c = std::make_shared<FakeCache>();
+				c->marker = static_cast<int>(i);
+				reg.Track((i & 1u) ? hostB : hostA, c, FileFrameTiming::kNominalRangeFull);
+				livePayloads.push_back(c);
+			}
+			Assert::IsTrue(reg.Size() >= 300u, L"P1-02: VpvAnalysisCacheRegistry must retain all > 256 live payloads");
+			for (size_t i = 0; i < livePayloads.size(); ++i)
+			{
+				std::shared_ptr<FakeHost> gotHost;
+				uint8_t gotRange = 0u;
+				Assert::IsTrue(reg.Lookup(livePayloads[i], gotHost, gotRange));
+				Assert::IsTrue(gotHost == ((i & 1u) ? hostB : hostA));
+				Assert::AreEqual(uint8_t(FileFrameTiming::kNominalRangeFull), gotRange);
+			}
+			livePayloads.erase(livePayloads.begin(), livePayloads.begin() + 260);
+			for (size_t i = 0; i < 400u; ++i)
+			{
+				auto transient = std::make_shared<FakeCache>();
+				reg.Track(hostA, transient, FileFrameTiming::kNominalRangeLimited);
+			}
+			Assert::IsTrue(reg.Size() < 160u, L"P1-02: adaptive expired-only sweep reclaims expired payloads without dropping live ones");
+			Assert::AreEqual(int(VideoFrameSampleRange::FULL), int(resolveRange(livePayloads.front(), twoHosts)));
+
+			// Re-entrant destructor safety + host-scoped ClearForHost isolation:
+			int dtorClears = 0;
+			auto dyingSibling = std::make_shared<FakeHost>();
+			dyingSibling->regOnDestroy = &reg;
+			dyingSibling->clearCalls = &dtorClears;
+			auto siblingCache = std::make_shared<FakeCache>();
+			reg.Track(dyingSibling, siblingCache, FileFrameTiming::kNominalRangeFull);
+			dyingSibling.reset();
+			Assert::AreEqual(1, dtorClears);
+			std::shared_ptr<FakeHost> outDead;
+			uint8_t outDeadRange = 0u;
+			Assert::IsFalse(reg.Lookup(siblingCache, outDead, outDeadRange),
+				L"P1-02: ~FakeHost -> ClearForHost(this) removes sibling entries cleanly without deadlock");
+			Assert::AreEqual(int(VideoFrameSampleRange::FULL), int(resolveRange(cacheB, twoHosts)),
+				L"P1-02: sibling ClearForHost must not erase live hostB entries");
+			reg.ClearForHost(hostB.get());
+			Assert::AreEqual(int(VideoFrameSampleRange::UNKNOWN), int(resolveRange(cacheB, twoHosts)),
+				L"P1-02: ClearForHost(hostB) removes hostB's tracked entries");
+
+			// Structural verification on production LvrHostSubsystemBridges.cpp & LvrHostIngressAndQueue.cpp.
+			std::string filePath = __FILE__;
+			std::replace(filePath.begin(), filePath.end(), '/', '\\');
+			const size_t srcIdx = filePath.rfind("\\src\\");
+			Assert::IsTrue(srcIdx != std::string::npos);
+			const std::string root = filePath.substr(0u, srcIdx + 1u);
+			auto readSrc = [&](const char* rel) {
+				std::ifstream in((root + rel).c_str(), std::ios::binary);
+				Assert::IsTrue(in.is_open());
+				return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			};
+			const std::string bridges = readSrc("src\\VP-V\\host\\LvrHostSubsystemBridges.cpp");
+			const size_t fnAt = bridges.find("VpvHostAccess::ImplState::PrepareFrameAnalysis(");
+			const size_t fnEnd = bridges.find("VpvHostAccess::ImplState::ConfigureIntentInterpreter()", fnAt);
+			Assert::IsTrue(fnAt != std::string::npos && fnEnd != std::string::npos);
+			const std::string body = bridges.substr(fnAt, fnEnd - fnAt);
+			Assert::IsTrue(body.find("AnalysisCacheRegistry().Lookup(") != std::string::npos);
+			Assert::IsTrue(body.find("candidates.size() == 1") != std::string::npos);
+			Assert::IsTrue(body.find("ownerRenderer") == std::string::npos,
+				L"P1-02: PrepareFrameAnalysis must never copy or dereference raw ownerRenderer");
+			Assert::IsTrue(body.find("m_queueMutex") == std::string::npos,
+				L"P1-02: PrepareFrameAnalysis must never lock sibling LibplaceboVideoRenderer::m_queueMutex");
+			Assert::IsTrue(body.find("FindRenderer") == std::string::npos,
+				L"P1-02: PrepareFrameAnalysis must never look up raw RendererState* by LibplaceboVideoRenderer*");
+
+			const std::string ingress = readSrc("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+			Assert::IsTrue(ingress.find("VpvTrackAnalysisCache(") != std::string::npos);
+		}
+
+		// P1-03: Production EarlyUpload::SyncVramDeclaration / ReleaseVramDeclaration serialize IsOpen() + AllocatedBytes()
+		// -> VramUsers::DeclareFixed against Close() + Release(kUserEarlyUpload), preventing background upload completions
+		// from re-declaring leaked VRAM after close, while LvrHostTeardown Stages 5 & 6 call VramUsers::WithdrawAll.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P103_EarlyUploadCloseSerializesVramUsersAndTeardownWithdrawsAll)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P103_EarlyUploadCloseSerializesVramUsersAndTeardownWithdrawsAll)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP device must initialize for P1-03 EarlyUpload VRAM test");
+
+			static int p103OwnerA = 1;
+			static int p103OwnerB = 2;
+			struct VramCleanup
+			{
+				~VramCleanup()
+				{
+					VpSkeleton::VramUsers::Instance().WithdrawAll(&p103OwnerA);
+					VpSkeleton::VramUsers::Instance().WithdrawAll(&p103OwnerB);
+				}
+			} vramCleanup;
+
+			auto heldEarlyBytes = []() -> uint64_t {
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				for (size_t i = 0; i < snap.heldById.size(); ++i)
+				{
+					if (snap.heldById[i].first == VpSkeleton::kUserEarlyUpload)
+						return snap.heldById[i].second;
+				}
+				return 0u;
+			};
+			VpSkeleton::VramUsers::Instance().WithdrawAll(&p103OwnerA);
+			VpSkeleton::VramUsers::Instance().WithdrawAll(&p103OwnerB);
+			const uint64_t baselineBytes = heldEarlyBytes();
+
+			// 1. Direct open -> Upload -> SyncVramDeclaration -> Close -> ReleaseVramDeclaration contract + live 16-round WARP race.
+			EarlyUpload pool;
+			std::vector<uint8_t> frame(128u * 32u, 0x5Au);
+			Assert::IsTrue(pool.Open(fixture.Device(), fixture.Gpu(), 2));
+			{
+				EarlyUpload::SlotHandle h0 = pool.Upload(frame.data(), 128u, 32);
+				Assert::IsTrue(h0 != nullptr);
+				pool.SyncVramDeclaration(&p103OwnerA, true);
+				Assert::IsTrue(heldEarlyBytes() > baselineBytes,
+					L"P1-03: SyncVramDeclaration on open uploaded pool must declare non-zero kUserEarlyUpload bytes");
+			}
+			pool.Close();
+			EarlyUpload::ReleaseVramDeclaration(&p103OwnerA);
+			Assert::AreEqual(baselineBytes, heldEarlyBytes());
+
+			for (int round = 0; round < 16; ++round)
+			{
+				Assert::IsTrue(pool.Open(fixture.Device(), fixture.Gpu(), 2));
+				std::atomic<bool> start{ false };
+				std::thread worker([&]() {
+					while (!start.load(std::memory_order_acquire))
+						std::this_thread::yield();
+					EarlyUpload::SlotHandle h = pool.Upload(frame.data(), 128u, 32);
+					(void)h;
+					pool.SyncVramDeclaration(&p103OwnerA, true);
+				});
+				start.store(true, std::memory_order_release);
+				pool.Close();
+				worker.join();
+				EarlyUpload::ReleaseVramDeclaration(&p103OwnerA);
+				Assert::AreEqual(baselineBytes, heldEarlyBytes(),
+					L"P1-03: closed EarlyUpload pool must leave 0 leaked kUserEarlyUpload bytes after worker drain + ReleaseVramDeclaration");
+			}
+
+			// 2. Negative control + Stage5/Stage6 WithdrawAll proof: late unserialized DeclareFixed leaks non-zero bytes until WithdrawAll sweeps it.
+			VpSkeleton::VramUsers::Instance().DeclareFixed(&p103OwnerB, VpSkeleton::kUserEarlyUpload, 65536u);
+			VpSkeleton::VramUsers::Instance().DeclareFixed(&p103OwnerB, VpSkeleton::kUserFastObjects, 32768u);
+			Assert::AreEqual(baselineBytes + 65536u, heldEarlyBytes(),
+				L"P1-03 negative control: unserialized post-close DeclareFixed leaves phantom kUserEarlyUpload VRAM registered");
+			VpSkeleton::VramUsers::Instance().WithdrawAll(&p103OwnerB);
+			Assert::AreEqual(baselineBytes, heldEarlyBytes(),
+				L"P1-03: WithdrawAll sweeps every remaining declaration for a destroyed/retired ImplState");
+
+			// 3. Structural check on CaptureImpl.inl, LvrHostSubsystemBridges.cpp, LvrHostIngressAndQueue.cpp, and LvrHostTeardown.cpp.
+			std::string filePath = __FILE__;
+			std::replace(filePath.begin(), filePath.end(), '/', '\\');
+			const size_t srcIdx = filePath.rfind("\\src\\");
+			Assert::IsTrue(srcIdx != std::string::npos);
+			const std::string root = filePath.substr(0u, srcIdx + 1u);
+			auto readSrc = [&](const char* rel) {
+				std::ifstream in((root + rel).c_str(), std::ios::binary);
+				Assert::IsTrue(in.is_open());
+				return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+			};
+			const std::string cap = readSrc("src\\VP-V\\modules\\input\\capture\\CaptureImpl.inl");
+			Assert::IsTrue(cap.find("VpvCloseEarlyUploadVram(") != std::string::npos);
+			Assert::IsTrue(cap.find("VpvSyncEarlyUploadVram(") != std::string::npos);
+
+			const std::string bridges = readSrc("src\\VP-V\\host\\LvrHostSubsystemBridges.cpp");
+			Assert::IsTrue(bridges.find("SyncVramDeclaration(") != std::string::npos);
+			Assert::IsTrue(bridges.find("ReleaseVramDeclaration(") != std::string::npos);
+
+			const std::string ingress = readSrc("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+			Assert::IsTrue(ingress.find("VpvDrainEarlyUploadWorker(") != std::string::npos);
+			Assert::IsTrue(ingress.find("VpvSyncEarlyUploadVram(*job.impl)") != std::string::npos);
+
+			const std::string td = readSrc("src\\VP-V\\host\\LvrHostTeardown.cpp");
+			const size_t st5 = td.find("void Stage5_ShaderCacheAndHubForget(");
+			const size_t st6 = td.find("void Stage6_DestructorSafetyNet(", st5);
+			const size_t tbl = td.find("kHostTeardownTable", st6);
+			Assert::IsTrue(st5 != std::string::npos && st6 != std::string::npos && tbl != std::string::npos);
+			Assert::IsTrue(td.substr(st5, st6 - st5).find("VramUsers::Instance().WithdrawAll(") != std::string::npos,
+				L"P1-03: Stage5_ShaderCacheAndHubForget must call VramUsers::Instance().WithdrawAll");
+			Assert::IsTrue(td.substr(st6, tbl - st6).find("VramUsers::Instance().WithdrawAll(s)") != std::string::npos,
+				L"P1-03: Stage6_DestructorSafetyNet must call VramUsers::Instance().WithdrawAll(s)");
 		}
 	};
 }

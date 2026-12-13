@@ -488,12 +488,30 @@ namespace CalibrationLutHostTests
 			pl_log_params logParams{};
 			logParams.log_level = PL_LOG_NONE;
 			pl_log log = pl_log_create(PL_API_VER, &logParams);
+			pl_d3d11 d3d = nullptr;
+			pl_renderer renderer = nullptr;
+			struct ScopedCalibPlEnv
+			{
+				pl_log& log;
+				pl_d3d11& d3d;
+				pl_renderer& renderer;
+				~ScopedCalibPlEnv()
+				{
+					if (renderer)
+						pl_renderer_destroy(&renderer);
+					if (d3d)
+						pl_d3d11_destroy(&d3d);
+					if (log)
+						pl_log_destroy(&log);
+				}
+			} plEnvGuard{ log, d3d, renderer };
 			std::string deviceName;
 			const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
-			pl_d3d11 d3d = pl_d3d11_create(log, &deviceParams);
+			d3d = pl_d3d11_create(log, &deviceParams);
 			Assert::IsNotNull(d3d, L"Could not create libplacebo D3D11 test device");
 			pl_gpu gpu = d3d->gpu;
-			pl_renderer renderer = pl_renderer_create(log, gpu);
+			renderer = pl_renderer_create(log, gpu);
+			Assert::IsNotNull(renderer, L"Could not create libplacebo renderer");
 			{
 				// Build a 17^3 affine 3D LUT: out(x) = 0.10 + 0.50 * x (edge slope = 0.50, distinct from slope 1.0).
 				constexpr int kSide = 17;
@@ -528,6 +546,11 @@ namespace CalibrationLutHostTests
 				const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
 
 				CalibrationLutStage::Hook hook;
+				struct ScopedHookRelease
+				{
+					CalibrationLutStage::Hook& h;
+					~ScopedHookRelease() { h.Release(); }
+				} hookGuard{ hook };
 				OutputEncodingRepair::Hook repair;
 				pl_color_repr target{};
 				target.sys = PL_COLOR_SYSTEM_RGB;

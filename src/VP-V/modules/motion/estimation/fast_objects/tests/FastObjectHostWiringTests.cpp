@@ -16,6 +16,9 @@
 #include <VP-V/core/Products.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/SourceRingFeed.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/control/config/VpvRendererFields.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
@@ -2135,6 +2138,86 @@ namespace FastObjectHostWiringTestsNs
 				L"cropped kP10gGrainLevel CPU grid (40 x 15) must pass byte-count validation without engaging kFallbackNoiseId");
 			Assert::IsTrue(validTracksLocked >= 3,
 				L"live WARP FastObjectHostConnection must lock Valid fast-object track under cropped P10g grain map");
+		}
+
+		// P1-04: When SkeletonModule owns IExternalDemand, FastObjectHostConnection must never call
+		// ISourceRingFeed::SetChromaAheadWanted directly, preserving co-existing TD/P6/P10c chroma-ahead
+		// consumers across steady-state frames, chroma-residual toggles, and WithdrawDemand/Release.
+		BEGIN_TEST_METHOD_ATTRIBUTE(P104_SkeletonOwnedChromaAheadPreservesCoexistingConsumers)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P104_SkeletonOwnedChromaAheadPreservesCoexistingConsumers)
+		{
+			static int p104HostTag = 0;
+			const void* host = &p104HostTag;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			VpSkeleton::SourceRingFeeds::Register(host, ring);
+			Vpv::Skeleton::SkeletonModule skel;
+			FallbackRecorder fb;
+			FastObjectHostConnection conn;
+			int tdOwner = 0;
+			struct P104ScopeGuard
+			{
+				const void* h;
+				Vpv::Skeleton::SkeletonModule& s;
+				FastObjectHostConnection& c;
+				FallbackRecorder& f;
+				const void* td;
+				~P104ScopeGuard()
+				{
+					c.Release(f.Sink());
+					s.ClearExternalDemand(h, td);
+					VpSkeleton::SourceRingFeeds::Unregister(h);
+					Vpv::Hub::ExtensionHub::Instance().ForgetHost(h);
+				}
+			} guard{ host, skel, conn, fb, &tdOwner };
+
+			VpvRenderer::Fields foOn;
+			foOn.fastObjects = true;
+
+			Assert::IsFalse(ring->ChromaAheadWanted(), L"precondition: chroma ahead starts false");
+			conn.OnFrame(MakeHostFrame(&foOn, false, host, 1u, &skel, fb.Sink()));
+			Assert::IsTrue(ring->ChromaAheadWanted(),
+				L"P1-04: SkeletonModule::SyncChromaAheadDemand enables chroma ahead when Fast Objects declares kP13SourceRing");
+
+			// Steady-state Frame 2+: if SkeletonModule steps chroma ahead down (simulated via feed), EnsureDemand's
+			// steady-state early return must NOT clobber SetChromaAheadWanted(true) behind SkeletonModule's back.
+			ring->SetChromaAheadWanted(false);
+			conn.OnFrame(MakeHostFrame(&foOn, false, host, 2u, &skel, fb.Sink()));
+			Assert::IsFalse(ring->ChromaAheadWanted(),
+				L"P1-04: steady-state EnsureDemand must not directly overwrite SkeletonModule's chroma-ahead decision");
+
+			// Add a co-existing Temporal Detail external ahead consumer on the same SkeletonModule + host.
+			VpSkeleton::ConsumerDecl tdDecl;
+			tdDecl.id = 0x5444u; // TdHostConnection::kConsumerId ("TD")
+			tdDecl.name = "temporal detail";
+			tdDecl.aheadDepth = 3;
+			VpSkeleton::AddConsume(tdDecl, VpSkeleton::kP6EntranceAhead, 2);
+			std::vector<VpSkeleton::ConsumerDecl> tdConsumers(1, tdDecl);
+			skel.SetRaisingExternalDemandWithAhead(
+				host, &tdOwner, tdConsumers, std::vector<VpSkeleton::ProductId>(),
+				std::string("temporal detail"), 3u, "temporal detail");
+			Assert::IsTrue(ring->ChromaAheadWanted(), L"co-existing temporal detail consumer activates chroma ahead");
+
+			// Turning fastObjects OFF via OnSettingsApplied while TD is active must keep ChromaAheadWanted == true!
+			VpvRenderer::Fields foOff;
+			foOff.fastObjects = false;
+			conn.OnSettingsApplied(&foOff, false, fb.Sink());
+			Assert::IsTrue(ring->ChromaAheadWanted(),
+				L"P1-04: disabling Fast Objects must preserve co-existing TD chroma ahead");
+
+			// Re-enable Fast Objects, then withdraw/release Fast Objects completely while TD remains active.
+			conn.OnFrame(MakeHostFrame(&foOn, false, host, 4u, &skel, fb.Sink()));
+			Assert::IsTrue(ring->ChromaAheadWanted());
+			conn.Release(fb.Sink());
+			Assert::IsTrue(ring->ChromaAheadWanted(),
+				L"P1-04: FastObjectHostConnection::Release/WithdrawDemand must not slam SetChromaAheadWanted(false) over active TD");
+
+			// Negative/completion control: once TD also withdraws its external demand, SkeletonModule clears ChromaAheadWanted.
+			skel.ClearExternalDemand(host, &tdOwner);
+			Assert::IsFalse(ring->ChromaAheadWanted(),
+				L"P1-04 negative control: once last chroma-ahead consumer clears, SkeletonModule lowers ChromaAheadWanted to false");
 		}
 
 	private:

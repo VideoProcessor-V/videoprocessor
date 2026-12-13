@@ -650,6 +650,23 @@ namespace VideoProcessorTest
 				meter.Close();
 			}
 		}
+
+		TEST_METHOD(ReadClearsConsumedReadyPromptViaOnInputSent)
+		{
+			const std::string rp = "Place instrument on spot to be measured,\r\nHit ESC or Q to exit, any other key to take a reading: ";
+			double now = 0.0;
+			std::vector<SteppedTerminal::Step> st = {
+				{ 0.0, rp, false }, { 0.02, "\r\n" + rp, true }, { 0.02, "\r\nDark tile,\r\nHit any key to continue: ", true }
+			};
+			SpotreadMeterOptions o;
+			o.spotread = L"C:\\Argyll\\bin\\spotread.exe"; o.readTimeoutSeconds = o.openTimeoutSeconds = 2.0;
+			SpotreadMeter meter(o, [&]() { return std::unique_ptr<ITerminal>(new SteppedTerminal(st, &now)); }, [&]() { return now; });
+			Assert::IsTrue(meter.Open().status == MeterStatus::Ok);
+			const MeterResult m = meter.Read(), c = meter.Read();
+			Assert::IsTrue(m.status == MeterStatus::ReadFailed && m.error == SpotreadErrorKind::Misread);
+			Assert::IsTrue(c.status == MeterStatus::NeedsUserAction && c.message.find("take a reading") == std::string::npos);
+			meter.Close();
+		}
 	};
 
 	// Gated: a real meter on a real ArgyllCMS install (VP_TEST_METER=1). Optional:

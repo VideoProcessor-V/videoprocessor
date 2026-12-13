@@ -2547,5 +2547,66 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(report.c_str());
 			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
+
+		TEST_METHOD(ExtendedRangePremulLateRestoreEdgeAndAlphaInf)
+		{
+			Assert::IsTrue(std::string(ExtendedRange::CarryBody()).find("er_sanitize_finite1(color.a)") != std::string::npos);
+			TargetLutGpuFixture fx;
+			Assert::IsTrue(fx.Create());
+			pl_gpu gpu = fx.Gpu();
+			ExtendedRange::Hooks hk;
+			const pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				pl_fmt_caps(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_LINEAR));
+			auto run = [&](pl_color_primaries sp, pl_alpha_mode sa, pl_color_primaries op, pl_alpha_mode oa,
+				const pl_custom_lut* lut, int sw, int dw, float r, float g, float b, float a, int md = 0) {
+				std::vector<float> px(size_t(sw * sw * 4)), out(size_t(dw * dw * 4));
+				for (int i = 0; i < sw * sw; ++i) {
+					const float ea = md == 1 ? ((i & 1) ? 0.92f : 0.05f) : a, v = ((i & 1) ? 0.5f : 1.4f) * ea;
+					px[i * 4] = md == 1 ? v : r; px[i * 4 + 1] = md == 1 ? v : g; px[i * 4 + 2] = md == 1 ? v : b; px[i * 4 + 3] = ea;
+				}
+				if (md == 2) { px[523] = (std::numeric_limits<float>::infinity)(); px[479] = (std::numeric_limits<float>::quiet_NaN)(); }
+				pl_tex_params stp{}, dtp{};
+				stp.w = stp.h = sw; stp.format = fmt; stp.sampleable = true; stp.initial_data = px.data();
+				dtp.w = dtp.h = dw; dtp.format = fmt; dtp.renderable = dtp.host_readable = true;
+				pl_tex sT = pl_tex_create(gpu, &stp), dT = pl_tex_create(gpu, &dtp);
+				pl_frame im{}, tg{};
+				im.num_planes = 1; im.planes[0].texture = sT; im.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) im.planes[0].component_mapping[c] = c;
+				im.repr.sys = PL_COLOR_SYSTEM_RGB; im.repr.levels = PL_COLOR_LEVELS_FULL; im.repr.alpha = sa;
+				im.color.primaries = sp; im.color.transfer = PL_COLOR_TRC_GAMMA22; im.crop = { 0, 0, float(sw), float(sw) };
+				tg = im; tg.planes[0].texture = dT; tg.repr.alpha = oa; tg.color.primaries = op; tg.crop = { 0, 0, float(dw), float(dw) };
+				if (lut) { tg.lut = const_cast<pl_custom_lut*>(lut); tg.lut_type = PL_LUT_NORMALIZED; }
+				std::vector<const pl_hook*> hl;
+				if (md != 3) ExtendedRange::Prepare(ExtendedRange::Decide(true, {}, im.color, tg.color, lut, PL_LUT_NORMALIZED), hk, im.color, tg.color, hl, true);
+				pl_render_params rp = pl_render_default_params;
+				rp.dither_params = nullptr; rp.peak_detect_params = nullptr; rp.background_transparency = 1.0f;
+				if (md == 1) { rp.disable_linear_scaling = true; rp.sigmoid_params = nullptr; rp.downscaler = &pl_filter_bilinear; }
+				rp.hooks = hl.empty() ? nullptr : hl.data(); rp.num_hooks = hl.size();
+				const bool ok = pl_render_image(fx.Renderer(), &im, &tg, &rp);
+				pl_tex_transfer_params dl{}; dl.tex = dT; dl.ptr = out.data();
+				const bool dlOk = ok && pl_tex_download(gpu, &dl);
+				pl_tex_destroy(gpu, &sT); pl_tex_destroy(gpu, &dT);
+				Assert::IsTrue(dlOk);
+				return out;
+			};
+			float ld[24]{};
+			for (int i = 0; i < 8; ++i) { ld[i * 3] = .8f * (i & 1); ld[i * 3 + 1] = .8f * ((i >> 1) & 1); ld[i * 3 + 2] = .8f * ((i >> 2) & 1); }
+			pl_custom_lut lut{}; lut.signature = 0x50313039ull; lut.size[0] = lut.size[1] = lut.size[2] = 2; lut.data = ld;
+			const auto P7 = PL_COLOR_PRIM_BT_709, P2 = PL_COLOR_PRIM_BT_2020, PP = PL_COLOR_PRIM_DISPLAY_P3;
+			const auto AP = PL_ALPHA_PREMULTIPLIED, AI = PL_ALPHA_INDEPENDENT;
+			const float a = 0.37f;
+			Assert::AreEqual(0.8f * 1.08f * a, run(P7, AP, P7, AP, &lut, 8, 8, 1.08f * a, 1.02f * a, -0.04f * a, a)[144], 2e-3f);
+			const float gs = run(P2, AI, P7, AI, nullptr, 8, 8, 1.08f, 1.02f, -0.04f, a)[144];
+			Assert::AreEqual(gs * a, run(P2, AP, P7, AP, nullptr, 8, 8, 1.08f * a, 1.02f * a, -0.04f * a, a)[144], 2e-3f);
+			Assert::AreEqual(0.265f, run(P7, AP, PP, AP, nullptr, 16, 8, 0, 0, 0, 0, 1)[145], 3e-3f);
+			Assert::AreEqual(1.18f, run(P7, AP, PP, AI, nullptr, 8, 8, 1.18f * a, 1.18f * a, 1.18f * a, a)[145], 2e-3f);
+			Assert::AreEqual(1.18f * a, run(P7, AI, PP, AP, nullptr, 8, 8, 1.18f, 1.18f, 1.18f, a)[145], 2e-3f);
+			const float zeroAlphaBase = run(P7, AP, PP, AP, nullptr, 8, 8, 1.18f, 1.18f, 1.18f, 0.0f, 3)[145];
+			const float zeroAlphaEr = run(P7, AP, PP, AP, nullptr, 8, 8, 1.18f, 1.18f, 1.18f, 0.0f)[145];
+			Assert::IsTrue(std::isfinite(zeroAlphaEr));
+			Assert::AreEqual(zeroAlphaBase, zeroAlphaEr, 2e-3f);
+			for (float v : run(P2, AP, P7, AP, nullptr, 16, 24, 0.5f, 0.5f, 0.5f, 0.5f, 2)) Assert::IsTrue(std::isfinite(v));
+			hk.Release();
+		}
 	};
 }

@@ -150,6 +150,34 @@ namespace VideoProcessorTest
 			~WarpPlGpuScope() { Destroy(); }
 		};
 
+		struct ScopedPlDispatch
+		{
+			pl_dispatch& d;
+			~ScopedPlDispatch() { if (d) pl_dispatch_destroy(&d); }
+		};
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu;
+			pl_tex& tex;
+			~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+		};
+
+		struct ScopedEntranceSegDevice
+		{
+			EntranceSegment::Segment& seg;
+			pl_gpu gpu;
+			bool active = true;
+			~ScopedEntranceSegDevice() { if (active && gpu) seg.ReleaseDevice(gpu); }
+		};
+
+		struct ScopedTdHostTeardown
+		{
+			TdV2::TdHostConnection& td;
+			WarpPlGpuScope& dev;
+			~ScopedTdHostTeardown() { td.Release(dev.Gpu()); }
+		};
+
 		std::atomic<int> g_traceProbeCalls{ 0 };
 		std::atomic<int> g_f32ProbeCalls{ 0 };
 		std::atomic<bool> g_f32ProbeResult{ false };
@@ -557,6 +585,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
 			pl_gpu const gpu = dev.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard{ dispatch };
 			Assert::IsNotNull(dispatch);
 
 			const pl_fmt fmtR = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16,
@@ -566,6 +595,7 @@ namespace VideoProcessorTest
 			pl_tex_params tp{};
 			tp.w = 32; tp.h = 18; tp.format = fmtR; tp.sampleable = true; tp.storable = true; tp.initial_data = px.data();
 			pl_tex lumaTex = pl_tex_create(gpu, &tp);
+			ScopedPlTex lumaGuard{ gpu, lumaTex };
 			Assert::IsNotNull(lumaTex);
 
 			TestRoute4kHost segHost;
@@ -577,6 +607,7 @@ namespace VideoProcessorTest
 			DetailPulse::Module pulseMod;
 			TextureRestore::Module restoreMod;
 			TdV2::TdHostConnection tdHost;
+			ScopedTdHostTeardown tdGuard{ tdHost, dev };
 			PipelineSlots::Registry slots;
 			const bool entranceOnceOn = true;
 			const double factorOne = 1.0;
@@ -611,6 +642,7 @@ namespace VideoProcessorTest
 			bind.tdHost = &tdHost;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegDevice segGuard{ seg, gpu };
 			seg.PlanRoute4k("always_4k", "hermite", "hermite", 0.0, 1,
 				32, 18, { 0.0f, 0.0f, 64.0f, 36.0f }, 64, 36, false, { 0.0f, 0.0f, 32.0f, 18.0f });
 
@@ -662,6 +694,7 @@ namespace VideoProcessorTest
 			tf.originalPathway = true;
 			tdHost.OnFrame(tf);
 			seg.ReleaseDevice(gpu);
+			segGuard.active = false;
 			pl_tex_destroy(gpu, &lumaTex);
 			pl_dispatch_destroy(&dispatch);
 			dev.Destroy();
@@ -676,6 +709,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
 			pl_gpu const gpu = dev.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard{ dispatch };
 			Assert::IsNotNull(dispatch);
 
 			const pl_fmt fmtY = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
@@ -686,7 +720,9 @@ namespace VideoProcessorTest
 			pl_tex_params uvTp{};
 			uvTp.w = 32; uvTp.h = 18; uvTp.format = fmtUv; uvTp.sampleable = true;
 			pl_tex yTex = pl_tex_create(gpu, &yTp);
+			ScopedPlTex yGuard{ gpu, yTex };
 			pl_tex uvTex = pl_tex_create(gpu, &uvTp);
+			ScopedPlTex uvGuard{ gpu, uvTex };
 			Assert::IsTrue(yTex != nullptr && uvTex != nullptr);
 
 			TestRoute4kHost segHost;
@@ -708,6 +744,7 @@ namespace VideoProcessorTest
 			bind.textureRestoreRuns = &detailOff;
 
 			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegDevice segGuard{ seg, gpu };
 			const pl_rect2df srcCrop{ 0.0f, 0.0f, 64.0f, 36.0f };
 			const pl_rect2df dstCrop{ 0.0f, 0.0f, 128.0f, 72.0f };
 
@@ -751,6 +788,7 @@ namespace VideoProcessorTest
 				L"SEAM-26 positive control: ready GPU and sampleable planes must advertise 2.0x PostScalingFactorY");
 
 			seg.ReleaseDevice(gpu);
+			segGuard.active = false;
 			pl_tex_destroy(gpu, &uvTex);
 			pl_tex_destroy(gpu, &yTex);
 			pl_dispatch_destroy(&dispatch);

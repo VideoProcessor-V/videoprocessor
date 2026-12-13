@@ -90,6 +90,33 @@ namespace NeonAuditFixTdStage4Ns
 		~TexOwner() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
 	};
 
+	struct ScopedGovernorPlanClear
+	{
+		const void* owner = nullptr;
+		explicit ScopedGovernorPlanClear(const void* o) : owner(o) {}
+		~ScopedGovernorPlanClear()
+		{
+			if (owner)
+				VpSkeleton::VramUsers::Instance().ClearGovernorPlan(owner);
+		}
+	};
+
+	template <typename T>
+	struct ScopedGpuRelease
+	{
+		T* obj = nullptr;
+		pl_gpu gpu = nullptr;
+		~ScopedGpuRelease() { if (obj) obj->Release(gpu); }
+	};
+
+	template <typename T>
+	struct ScopedGpuReset
+	{
+		T* obj = nullptr;
+		pl_gpu gpu = nullptr;
+		~ScopedGpuReset() { if (obj) obj->Reset(gpu); }
+	};
+
 	struct FakeVectorEngine : public VpMotion::IVectorEngine
 	{
 		uint64_t era = 1;
@@ -353,6 +380,7 @@ namespace NeonAuditFixTdStage4Ns
 				const int hostDummy = 0;
 
 				TdHostConnection conn;
+				ScopedGpuRelease<TdHostConnection> connGuard{ &conn, wf.gpu };
 				const pl_frame f1 = MakeP010Frame(y1.tex, uv1.tex, kW, kH);
 				const pl_frame f2 = MakeP010Frame(y2.tex, uv2.tex, kW, kH);
 
@@ -429,6 +457,7 @@ namespace NeonAuditFixTdStage4Ns
 			// AUD-03 check: rebaseActive = true in Mode::On skips stage-0 ScratchArena reservation; rebaseActive = false reserves it.
 			{
 				TdHostConnection connRebased;
+				ScopedGpuRelease<TdHostConnection> connRebasedGuard{ &connRebased, wf.gpu };
 				TdHostConnection::Frame hf{};
 				hf.settings = &settings;
 				hf.host = &hostKey;
@@ -459,6 +488,7 @@ namespace NeonAuditFixTdStage4Ns
 				shedPlan->grants.push_back(shedGrant);
 				const int planOwner = 0;
 				VpSkeleton::VramUsers::Instance().SetGovernorPlan(&planOwner, shedPlan);
+				ScopedGovernorPlanClear planGuard(&planOwner);
 
 				connRebased.ArmRenderContext(wf.gpu, wf.dispatch, frame, nullptr, 24.0, false, nullptr, false);
 				Assert::AreEqual(uint64_t(0), connRebased.AllocatedGpuBytes(),
@@ -520,6 +550,7 @@ namespace NeonAuditFixTdStage4Ns
 			mmAtlas.tex = CreateRgba32Field(wf.gpu, 3 * kCW, kCH, mmData);
 
 			TdV2GpuLateCarryController lc;
+			ScopedGpuReset<TdV2GpuLateCarryController> lcGuard{ &lc, wf.gpu };
 			StandInRegistry standIns;
 			Assert::IsTrue(lc.OnOnTimeFrameGpu(wf.gpu, wf.dispatch, 5u, deltaTex.tex, cleanTex.tex, &standIns));
 
@@ -571,6 +602,7 @@ namespace NeonAuditFixTdStage4Ns
 			const int hostKey = 0;
 
 			TdHostConnection conn;
+			ScopedGpuRelease<TdHostConnection> connGuard{ &conn, wf.gpu };
 			TdHostConnection::Frame hf{};
 			hf.settings = &settings;
 			hf.host = &hostKey;
@@ -601,6 +633,7 @@ namespace NeonAuditFixTdStage4Ns
 			cfg.enableBandRingCache = true;
 			cfg.chromaReuseLumaWeights = true;
 			TdV2GpuEngine eng(cfg);
+			ScopedGpuRelease<TdV2GpuEngine> engGuard{ &eng, wf.gpu };
 			VpSkeleton::PlTexBackend backend(wf.gpu);
 			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
 			Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
@@ -693,6 +726,8 @@ namespace NeonAuditFixTdStage4Ns
 				tsNoBack.tracks[0].hasBackVector = false;
 
 				TdHostConnection connBack, connNoBack;
+				ScopedGpuRelease<TdHostConnection> connBackGuard{ &connBack, nullptr };
+				ScopedGpuRelease<TdHostConnection> connNoBackGuard{ &connNoBack, nullptr };
 				TdHostConnection::Frame fb{};
 				fb.settings = &settings;
 				fb.host = &hostKey;
@@ -759,6 +794,7 @@ namespace NeonAuditFixTdStage4Ns
 				const int hostKey = 0;
 
 				TdHostConnection conn;
+				ScopedGpuRelease<TdHostConnection> connGuard{ &conn, wf.gpu };
 				TdHostConnection::Frame hf{};
 				hf.settings = &settings;
 				hf.host = &hostKey;

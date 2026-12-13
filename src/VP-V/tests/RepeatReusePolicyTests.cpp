@@ -20,6 +20,8 @@
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
+#include <VP-V/modules/scaling/rebase/KernelInverse.h>
+#include <VP-V/modules/drive/led_measure/SourceStatsDisplay.h>
 #include <VP-V/modules/colour/display_mapping/Hdr10PlusCurve.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
@@ -741,6 +743,67 @@ vec4 hook() { return vec4(random); })";
 			Assert::IsFalse(ctxPerSource.temporal.ledMeasurePerRefresh);
 			Assert::AreEqual(1, ctxPerSource.excludeCount);
 			Assert::IsTrue(ctxPerSource.exclude[0] == &dummyLedHook);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M103b_SourceRebaseAndKernelInverseProductionClampedLineVsBarBleed)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M103b_SourceRebaseAndKernelInverseProductionClampedLineVsBarBleed)
+		{
+			Assert::AreEqual(1080, ::SourceRebase::ClassHeight("1080"));
+			Assert::AreEqual(0.5, ::SourceRebase::Factor("1080", 2160), 1e-12);
+			Assert::AreEqual(540, ::SourceRebase::Scaled(1080, 0.5));
+			const int idx = ::KernelInverse::Find("bicubic C0.5 (Catmull-Rom)");
+			Assert::IsTrue(idx >= 0);
+			const ::KernelInverse::Candidate& cand = ::KernelInverse::Candidates()[static_cast<size_t>(idx)];
+			// Clamped active-picture line (replicate border at y=cropTop) vs unclamped black-bar container line:
+			std::vector<float> clamped4k(64, 0.50f);
+			std::vector<float> unclamped4k(64, 0.50f);
+			for (int i = 0; i < 16; ++i)
+				unclamped4k[static_cast<size_t>(i)] = 0.0f;
+			std::vector<float> outClamped(32, 0.0f), outUnclamped(32, 0.0f);
+			::KernelInverse::InverseLine(cand, clamped4k.data(), 64, outClamped.data());
+			::KernelInverse::InverseLine(cand, unclamped4k.data(), 64, outUnclamped.data());
+			Assert::AreEqual(0.50f, outClamped[8], 1e-4f);
+			// Negative control: feeding unclamped 0.0 black-bar taps across the 2x inverse boundary rings above 0.50.
+			Assert::IsTrue(std::fabs(outUnclamped[8] - 0.50f) > 0.02f);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(M204b_SourceStatsDisplayProductionShadowToeMatchesLinearKneeSlope)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(M204b_SourceStatsDisplayProductionShadowToeMatchesLinearKneeSlope)
+		{
+			::LedDrive::SourceStatsDisplay::MeasureParams kneed{};
+			kneed.rect = { 0.0, 0.0, 1.0, 1.0 };
+			kneed.boost = 1.6;
+			kneed.boostKnee = 0.05;
+			kneed.boostKneeWidth = 0.05;
+			kneed.peakFullCoverage = false;
+
+			auto evalUniformCode = [&](double level, const ::LedDrive::SourceStatsDisplay::MeasureParams& mp) -> double {
+				const auto rec = ::LedDrive::SourceStatsDisplay::MeasureDisplayFrame(
+					12, 12, [level](int, int, double& r, double& g, double& b) {
+						r = g = b = level;
+						return true;
+					}, mp);
+				return rec.apl;
+			};
+
+			const double c0 = evalUniformCode(0.0, kneed);
+			const double cToe = evalUniformCode(0.02, kneed);
+			const double cMid = evalUniformCode(0.075, kneed);
+			const double cHi = evalUniformCode(0.15, kneed);
+			const double expectedToe = ::LedDrive::SourceStatsDisplay::kLimitedBlack +
+				::LedDrive::SourceStatsDisplay::kLimitedSpan * (0.02 * std::pow(0.05, 0.6));
+			Assert::AreEqual(expectedToe, cToe, 0.05);
+			Assert::IsTrue(c0 < cToe && cToe < cMid && cMid < cHi);
+
+			// Negative control: disabling boostKnee collapses near-black pow(0.02, 1.6) below the C1 linear toe.
+			::LedDrive::SourceStatsDisplay::MeasureParams unkneed = kneed;
+			unkneed.boostKnee = 0.0;
+			const double cUnkneed = evalUniformCode(0.02, unkneed);
+			Assert::IsTrue(cToe - cUnkneed > 0.25);
 		}
 	};
 }

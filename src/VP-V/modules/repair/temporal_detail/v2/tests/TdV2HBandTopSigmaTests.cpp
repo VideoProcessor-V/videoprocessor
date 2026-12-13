@@ -1171,6 +1171,156 @@ namespace TdV2HBandTopSigmaNs
 				Assert::IsTrue(gpuKalmanUpdates > 0, L"WARP GPU must execute kPassDpbKalmanUpdate with TD_KALMAN_DIRECT_WARP=1");
 			}
 		}
+
+  BEGIN_TEST_METHOD_ATTRIBUTE(P106CpuReducedSimplexConvexSolverHighBitDepthAndRankDeficientParity)
+   TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+  END_TEST_METHOD_ATTRIBUTE()
+  TEST_METHOD(P106CpuReducedSimplexConvexSolverHighBitDepthAndRankDeficientParity)
+  {
+   const double C16[kMaxBlendRefs][kMaxBlendRefs] = {
+    { 4.0e9, 1.0e9, 0.0, 0.0 }, { 1.0e9, 4.0e9, 0.0, 0.0 }, { 0.0, 0.0, 0.0, 0.0 }, { 0.0, 0.0, 0.0, 0.0 } };
+   const double c16[kMaxBlendRefs] = { 3.5e9, 3.5e9, 0.0, 0.0 };
+   const BlendSolveResult r16 = SolveConvexWeights(C16, c16, 2, 1e-4);
+   Assert::IsFalse(r16.singular || r16.nonFiniteClosed);
+   Assert::AreEqual(0.5, r16.weights[0], 1e-9, L"P1-06: 16-bit HDR simplex boundary w0=0.5");
+   Assert::AreEqual(0.5, r16.weights[1], 1e-9, L"P1-06: 16-bit HDR simplex boundary w1=0.5");
+
+   std::mt19937_64 rng(20261213ULL);
+   std::uniform_real_distribution<double> u01(0.0, 1.0);
+   std::normal_distribution<double> gn(0.0, 1.0);
+   int boundaryCount = 0, interiorCount = 0;
+   for (int trial = 0; trial < 256; ++trial)
+   {
+    const int K = 1 + (trial % kMaxBlendRefs);
+    const double scale = std::pow(10.0, -1.0 + 10.6 * u01(rng));
+    double C[kMaxBlendRefs][kMaxBlendRefs] = {}, c[kMaxBlendRefs] = {};
+    if (trial % 4 == 0)
+    {
+     double v[kMaxBlendRefs] = {};
+     for (int i = 0; i < K; ++i) v[i] = gn(rng);
+     for (int i = 0; i < K; ++i)
+      for (int j = 0; j < K; ++j) C[i][j] = scale * v[i] * v[j];
+    }
+    else
+    {
+     for (int r = 0; r < K + 2; ++r)
+     {
+      double row[kMaxBlendRefs] = {};
+      for (int i = 0; i < K; ++i) row[i] = gn(rng);
+      for (int i = 0; i < K; ++i)
+       for (int j = 0; j < K; ++j) C[i][j] += scale * row[i] * row[j];
+     }
+    }
+    const double cMult = (trial % 2 == 0) ? 2.2 : 0.35;
+    for (int i = 0; i < K; ++i) c[i] = scale * cMult * (0.5 + gn(rng));
+    const BlendSolveResult r = SolveConvexWeights(C, c, K, 1e-3);
+    double diagSum = 0.0;
+    for (int i = 0; i < K; ++i) diagSum += (C[i][i] > 0.0 ? C[i][i] : 0.0);
+    if (diagSum <= kSolveNumericalFloor) continue;
+    const double meanDiag = diagSum / static_cast<double>(K);
+    const double reg = (std::max)(1e-3 * meanDiag, kSolveNumericalFloor);
+    double A[kMaxBlendRefs][kMaxBlendRefs] = {}, grad[kMaxBlendRefs] = {}, sumW = 0.0;
+    for (int i = 0; i < K; ++i)
+     for (int j = 0; j < K; ++j)
+      A[i][j] = 0.5 * (C[i][j] + C[j][i]) + (i == j ? reg : 0.0);
+    for (int i = 0; i < K; ++i)
+    {
+     Assert::IsTrue(r.weights[i] >= -1e-12);
+     sumW += r.weights[i];
+     grad[i] = -c[i];
+     for (int j = 0; j < K; ++j) grad[i] += A[i][j] * r.weights[j];
+    }
+    Assert::IsTrue(sumW <= 1.0 + 1e-12);
+    double mu = 0.0;
+    if (sumW > 1.0 - 1e-9)
+    {
+     double wPos = 0.0, muAcc = 0.0;
+     for (int i = 0; i < K; ++i)
+      if (r.weights[i] > 1e-9) { muAcc += r.weights[i] * (-grad[i]); wPos += r.weights[i]; }
+     if (wPos > 0.0) mu = (std::max)(0.0, muAcc / wPos);
+     ++boundaryCount;
+    }
+    else if (sumW > 1e-9) ++interiorCount;
+    const double normScale = (std::max)(1.0, meanDiag);
+    for (int i = 0; i < K; ++i)
+    {
+     const double dual = (grad[i] + mu) / normScale;
+     if (r.weights[i] > 1e-7) Assert::IsTrue(std::fabs(dual) < 1e-9);
+     else Assert::IsTrue(dual > -1e-9);
+    }
+   }
+   Assert::IsTrue(boundaryCount > 32 && interiorCount > 32);
+  }
+
+  BEGIN_TEST_METHOD_ATTRIBUTE(P105GpuPass1ABandRingMaskSyncedWithCpuHomographyFallbackAndKalmanAnchor)
+   TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+  END_TEST_METHOD_ATTRIBUTE()
+  TEST_METHOD(P105GpuPass1ABandRingMaskSyncedWithCpuHomographyFallbackAndKalmanAnchor)
+  {
+   WarpContext wc;
+   const int w = 64, h = 64, cw = w / kCanonicalBlockPx, ch = h / kCanonicalBlockPx;
+   const ActiveRect full = ActiveRect::Full(w, h);
+   auto makeScene = [&](int shiftX, double amp) -> TdV2Plane {
+    TdV2Plane p(w, h, 320.0);
+    for (int y = 0; y < h; ++y)
+     for (int x = 0; x < w; ++x)
+     {
+      const bool inFg = (y >= 16 && y < 48 && (x - shiftX) >= 16 && (x - shiftX) < 48);
+      const double sx = inFg ? static_cast<double>(x - shiftX) : static_cast<double>(x);
+      p.at(x, y) = (inFg ? 620.0 : 260.0) + amp * std::cos(2.0 * kPi * sx / 5.5) * std::cos(2.0 * kPi * y / 5.5);
+     }
+    return p;
+   };
+   const TdV2Plane curRec = makeScene(0, 8.0), prevClean = makeScene(-12, 28.0), nextClean = makeScene(12, 28.0);
+   CellMotionField mvPrev = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+   CellMotionField mvNext = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Camera);
+   for (int cy = 1; cy <= 2; ++cy)
+    for (int cx = 1; cx <= 2; ++cx)
+    {
+     const size_t ci = static_cast<size_t>(cy * cw + cx);
+     mvPrev.vx[ci] = -12.0; mvPrev.camVx[ci] = -12.0;
+     mvNext.vx[ci] = 12.0;  mvNext.camVx[ci] = 12.0;
+    }
+   Config cfgRing = MakePreset(Preset::RealTime, Mode::On);
+   ApplyRealTime4k60Speedups(cfgRing);
+   cfgRing.sourceBits = 10; cfgRing.enableEvidenceMotionGate = false; cfgRing.hBandTopSigma = 0.75;
+   Config cfgNoRing = cfgRing; cfgNoRing.enableBandRingCache = false;
+   VpSkeleton::PlTexBackend backend(wc.gpu);
+   VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend> arena(backend);
+   Assert::IsTrue(arena.Reserve(VpSkeleton::PlanArena(
+    TdV2GpuEngine::ArenaRequestsForConfig(wc.gpu, w, h, cfgRing), VpSkeleton::Tier::T2)));
+   const auto curF = PlaneToFloats(curRec), prevF = PlaneToFloats(prevClean), nextF = PlaneToFloats(nextClean);
+   OwnedTex tCur(wc.gpu), tPrev(wc.gpu), tNext(wc.gpu), tOutRing(wc.gpu), tOutNoRing(wc.gpu);
+   tCur.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, curF.data());
+   tPrev.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, prevF.data());
+   tNext.tex = CreateFloatTex(wc.gpu, w, h, 1, true, false, nextF.data());
+   tOutRing.tex = CreateFloatTex(wc.gpu, w, h, 1, true, true, nullptr);
+   tOutNoRing.tex = CreateFloatTex(wc.gpu, w, h, 1, true, true, nullptr);
+   LumaGpuGuard gRing(wc.gpu, cfgRing), gNoRing(wc.gpu, cfgNoRing);
+   arena.BeginFrame();
+   Assert::IsTrue(gRing.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 300u, tPrev.tex, full, 10, &arena));
+   Assert::IsTrue(gRing.engine.PrecomputeBandRingFrame(wc.gpu, wc.dispatch, 302u, tNext.tex, full, 10, &arena));
+   GpuFrameInput gi{};
+   gi.seq = 301u; gi.w = w; gi.h = h; gi.activeRect = full;
+   gi.receivedYTex = tCur.tex; gi.cleanYTex = tCur.tex; gi.hasCleanSplit = true;
+   gi.hasStepPrior = true; gi.estimatedStepDelta = 18.0;
+   gi.prevPeak.cleanTex = tPrev.tex; gi.prevPeak.cleanSeq = 300u; gi.prevPeak.motion = &mvPrev;
+   gi.prevPeak.cameraHomography = Homography3x3::Identity(true);
+   gi.nextPeak.cleanTex = tNext.tex; gi.nextPeak.cleanSeq = 302u; gi.nextPeak.motion = &mvNext;
+   gi.nextPeak.cameraHomography = Homography3x3::Identity(true);
+   GpuFrameOutput goRing{}, goNoRing{};
+   goRing.outputYTex = tOutRing.tex; goNoRing.outputYTex = tOutNoRing.tex;
+   arena.BeginFrame();
+   Assert::IsTrue(gRing.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goRing, &arena) && goRing.succeeded);
+   arena.BeginFrame();
+   Assert::IsTrue(gNoRing.engine.ProcessFrameGpu(wc.gpu, wc.dispatch, gi, goNoRing, &arena) && goNoRing.succeeded);
+   Assert::AreEqual(uint64_t(0u), goRing.bandRingServedRefs);
+   Assert::AreEqual(uint64_t(2u), goRing.bandRingWarpFallbackRefs);
+   TdV2Plane pRing, pNoRing;
+   Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutRing.tex, w, h, pRing));
+   Assert::IsTrue(TdV2::Gpu::Detail::DownloadPlaneR32F(wc.gpu, tOutNoRing.tex, w, h, pNoRing));
+   Assert::IsTrue(MaxAbsPlaneDiff(pRing, pNoRing) <= 1e-4);
+  }
 	};
 }
 }

@@ -2087,5 +2087,21 @@ namespace Tests
 				Assert::AreEqual(10000.0, tClamp.Current().trackedAvgNits, 0.0);
 			}
 		}
+
+		TEST_METHOD(BelowTargetAdaptationIgnoresDeadAnchorsAtUnitBasisKnee)
+		{
+			SceneHdr10PlusOotf a0, a1;
+			a0.present = true; a0.targetLuma = 400.0f; a0.kneeX = a0.kneeY = 1.0f; a0.numAnchors = 3u;
+			a1 = a0; a1.anchors[0] = 0.25f; a1.anchors[1] = 0.5f; a1.anchors[2] = 0.75f;
+			const auto c0 = Hdr10PlusCurve::Build(0, 4000, &a0, 0, 200), c1 = Hdr10PlusCurve::Build(0, 4000, &a1, 0, 200);
+			for (uint8_t i = 0; i < 3u; ++i) Assert::AreEqual(c1.anchors[i], c0.anchors[i], 0.0);
+			const double e = 1e-7, fk = c0.EvaluateOotf(c0.kneeX);
+			Assert::AreEqual((fk - c0.EvaluateOotf(c0.kneeX - e)) / e, (c0.EvaluateOotf(c0.kneeX + e) - fk) / e, 1e-5);
+			for (int k = 1; k < 50; ++k) {
+				const double h = (1.0 - c0.kneeX) / 50.0, x = c0.kneeX + k * h;
+				Assert::IsTrue(c0.EvaluateOotf(x + h) - 2.0 * c0.EvaluateOotf(x) + c0.EvaluateOotf(x - h) <= 1e-12);
+				Assert::AreEqual(c1.MapNits(80.0 * k), c0.MapNits(80.0 * k), 0.0);
+			}
+		}
 	};
 }
