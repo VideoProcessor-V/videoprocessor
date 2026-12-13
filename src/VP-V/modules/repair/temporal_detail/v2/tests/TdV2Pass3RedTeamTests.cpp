@@ -3131,7 +3131,9 @@ public:
 			for (int x = 0; x < w; ++x)
 			{
 				const int sx = (std::max)(0, (std::min)(w - 1, x - 2));
-				curClean.at(x, y) = prevClean.at(sx, y);
+				// Model a late frame missing the previous frame's repair delta so desiredDir = wClean - curC = +prevDelta(sx, y)
+				// has genuine positive alignment under TdV2GpuLateCarry's convex-hull clamp.
+				curClean.at(x, y) = prevClean.at(sx, y) - prevDelta.at(sx, y);
 			}
 		}
 

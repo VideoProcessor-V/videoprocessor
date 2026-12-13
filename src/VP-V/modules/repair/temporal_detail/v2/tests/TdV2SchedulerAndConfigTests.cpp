@@ -1664,18 +1664,19 @@ namespace TdV2SchedulerConfigNs
 				Assert::IsTrue(fpOnlyTd != fpOnlyMode && fpOnlyMode != fpOnlyOverlay && fpOnlyTd != fpOnlyOverlay,
 					L"Distinct TD field edits produce distinct Fingerprints");
 
-				// Table-driven per-key Fingerprint sensitivity across ALL 20 keys in VpvTdV2Settings::Fields
-				// (replaces brittle positional token string check; includes Wave B td_lookahead_frames + td_games_mode):
+				// Table-driven per-key Fingerprint sensitivity across ALL 21 keys in VpvTdV2Settings::Fields
+				// (replaces brittle positional token string check; includes Wave B td_lookahead_frames + td_games_mode + td_h_band_top_sigma):
 				{
 					size_t fieldCount = 0;
 					const VpvTdV2Settings::FieldRef* fields = VpvTdV2Settings::Fields(fieldCount);
-					Assert::AreEqual(static_cast<size_t>(20u), fieldCount, L"VpvTdV2Settings::Fields must list all 20 TD v2 keys");
+					Assert::AreEqual(static_cast<size_t>(21u), fieldCount, L"VpvTdV2Settings::Fields must list all 21 TD v2 keys");
 
 					auto nonDefaultSample = [](const std::string& key) -> std::string
 					{
 						if (key == "temporal_detail") return "on";
 						if (key == "td_lookahead_frames") return "6";
 						if (key == "td_limit_kappa") return "2.25";
+						if (key == "td_h_band_top_sigma") return "0.70";
 						if (key == "td_mode") return "strict";
 						if (key == "td_overlay") return "maps";
 						if (key == "td_solver") return "legacy_clip";
@@ -2628,7 +2629,7 @@ namespace TdV2SchedulerConfigNs
 			// Collect union of ALL extracted valid TD tokens + numeric probes + explicit invalid-enum negative controls.
 			std::vector<std::string> allProbeTokens = {
 				"bogus_td_enum", "invalid_choice", "realtime", "reference", "auto", "true", "false", "",
-				"0.99", "1.0", "2.0", "3.0", "3.01", "nan", "inf"
+				"-0.01", "0.0", "0.004", "0.70", "0.99", "1/2", "0x1p-2", "1.0", "2.0", "3.0", "3.01", "nan", "inf"
 			};
 			auto addUniqueToken = [&](const std::string& tok)
 			{

@@ -33,6 +33,7 @@
 #if defined(_WIN32)
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #else
 #include <libplacebo/dummy.h>
 #endif
@@ -73,7 +74,7 @@ namespace GroupATdV2AuditFixNs
 			Assert::IsNotNull(log);
 #if defined(_WIN32)
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			Assert::IsNotNull(d3d11);
 			gpu = d3d11->gpu;
 #else
@@ -91,7 +92,7 @@ namespace GroupATdV2AuditFixNs
 				pl_dispatch_destroy(&dispatch);
 #if defined(_WIN32)
 			if (d3d11)
-				pl_d3d11_destroy(&d3d11);
+				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 #else
 			if (gpu)
 				pl_gpu_dummy_destroy(&gpu);

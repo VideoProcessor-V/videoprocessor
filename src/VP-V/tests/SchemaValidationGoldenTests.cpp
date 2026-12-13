@@ -502,6 +502,12 @@ namespace SchemaValidationGoldenTest
 			{ "screen_edge_padding", "-120" },
 			{ "screen_edge_padding", "-100000" },
 			{ "screen_edge_padding", "-100001" },
+			{ "td_h_band_top_sigma", "0.0" },
+			{ "td_h_band_top_sigma", "0.50" },
+			{ "td_h_band_top_sigma", "0.99" },
+			{ "td_h_band_top_sigma", "-0.01" },
+			{ "td_h_band_top_sigma", "1.0" },
+			{ "td_h_band_top_sigma", "zzz_invalid" },
 		};
 
 		// A line of a case list: "profile-key" (key=value) or "main-key" ([section] key=value).

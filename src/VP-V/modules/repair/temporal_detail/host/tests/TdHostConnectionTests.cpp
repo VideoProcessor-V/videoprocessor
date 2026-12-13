@@ -37,6 +37,7 @@
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2StandIns.h>
 #include <VP-V/segments/OutputSegments.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 
 #include <algorithm>
 #include <memory>
@@ -1061,7 +1062,7 @@ namespace TdHostConnectionTestsNs
 				log = pl_log_create(PL_API_VER, &lp);
 				Assert::IsNotNull(log, L"pl_log_create failed on WARP");
 				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-				d3d11 = pl_d3d11_create(log, &dp);
+				d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 				Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
 				gpu = d3d11->gpu;
 				Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
@@ -1072,7 +1073,7 @@ namespace TdHostConnectionTestsNs
 			~HostWarpCtx()
 			{
 				if (dispatch) pl_dispatch_destroy(&dispatch);
-				if (d3d11) pl_d3d11_destroy(&d3d11);
+				if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 				if (log) pl_log_destroy(&log);
 			}
 		};

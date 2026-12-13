@@ -7564,6 +7564,7 @@ namespace
 			QStringLiteral("td_region_tailoring"),
 			QStringLiteral("td_bokeh_match_delta"),
 			QStringLiteral("td_region_deband"),
+			QStringLiteral("td_h_band_top_sigma"),
 		};
 		auto isUnmergedTdOrSidKey = [](const QString& rawKey) -> bool
 		{
