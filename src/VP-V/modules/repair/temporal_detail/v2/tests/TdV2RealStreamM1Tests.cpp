@@ -13,6 +13,7 @@
 #include "CppUnitTest.h"
 
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -133,7 +134,7 @@ namespace TdV2M1SynthNs
 			log = pl_log_create(PL_API_VER, &lp);
 			Assert::IsNotNull(log, L"pl_log_create failed on WARP");
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			Assert::IsNotNull(d3d11, L"pl_d3d11_create (WARP) failed");
 			gpu = d3d11->gpu;
 			Assert::IsNotNull(gpu, L"pl_d3d11->gpu null");
@@ -144,7 +145,7 @@ namespace TdV2M1SynthNs
 		~WarpContext()
 		{
 			if (dispatch) pl_dispatch_destroy(&dispatch);
-			if (d3d11) pl_d3d11_destroy(&d3d11);
+			if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log) pl_log_destroy(&log);
 		}
 	};

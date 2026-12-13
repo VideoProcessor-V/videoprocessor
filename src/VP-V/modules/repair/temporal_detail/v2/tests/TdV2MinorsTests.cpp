@@ -23,6 +23,7 @@
 #include "CppUnitTest.h"
 
 #include <libplacebo/d3d11.h>
+#include <VP-V/tests/support/SharedTestPlCache.h>
 #include <libplacebo/dispatch.h>
 #include <libplacebo/log.h>
 
@@ -69,7 +70,7 @@ namespace TdV2MinorsTestsNs
 			Assert::IsNotNull(log);
 
 			const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
-			d3d11 = pl_d3d11_create(log, &dp);
+			d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
 			Assert::IsNotNull(d3d11);
 
 			gpu = d3d11->gpu;
@@ -84,7 +85,7 @@ namespace TdV2MinorsTestsNs
 			if (dispatch != nullptr)
 				pl_dispatch_destroy(&dispatch);
 			if (d3d11 != nullptr)
-				pl_d3d11_destroy(&d3d11);
+				::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
 			if (log != nullptr)
 				pl_log_destroy(&log);
 		}
