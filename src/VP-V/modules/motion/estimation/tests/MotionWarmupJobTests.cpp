@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md, section 5 items 4-6; entry points from
+// soak-shader (soak-shader-spec.md, section 5 items 4-6; entry points from
 // the integrator, blue 0a0bb061e): the motion warm-up worker really takes the compile off the render thread.
 // Judged by the render-thread compile counter (VP-V/core/ShaderCompileCounter.h), never by log text.
 //
@@ -252,15 +252,16 @@ namespace VideoProcessorTest
 			Assert::IsTrue(compiled, ExtendedRangeGpuProbe::ToWide("the motion warm-up job failed on its private device: " + error).c_str());
 			Assert::IsFalse(blob.empty(), L"the job published the warmed shaders");
 
-			const int objectsBefore = pl_cache_objects(shared);
+			const size_t objectsBefore = VpWarmCacheMarker::CountShaderObjects(shared);
 			const unsigned long long workerBefore = WorkerCompiles(counter);
 			const unsigned long long renderBefore = RenderCompiles(counter);
 			const unsigned long long ambiguousBefore = AmbiguousCompiles(counter);
 			counter.AdoptWorkerCache(shared, blob.data(), blob.size());
-			const int added = pl_cache_objects(shared) - objectsBefore;
+			const size_t objectsAfter = VpWarmCacheMarker::CountShaderObjects(shared);
+			const int added = static_cast<int>(objectsAfter > objectsBefore ? (objectsAfter - objectsBefore) : 0u);
 			Assert::IsTrue(added > 0, L"adoption brought the worker's shaders into the shared cache");
 			Assert::AreEqual(static_cast<unsigned long long>(added), WorkerCompiles(counter) - workerBefore,
-				L"adopted objects are counted as worker compiles, exactly");
+				L"adopted shader objects (excluding VPVWARM1 metadata markers) are counted as worker compiles, exactly");
 			Assert::AreEqual(renderBefore, RenderCompiles(counter), L"adoption is never a render compile");
 			Assert::AreEqual(ambiguousBefore, AmbiguousCompiles(counter), L"adoption is never ambiguous");
 		}
@@ -931,17 +932,23 @@ namespace VideoProcessorTest
 			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::CountShaderObjects(c.cache));
 
 			const uint64_t mkey = VpWarmCacheMarker::MarkerKey("motion", "contract-A", "build-1");
-			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::WriteMarker(c.cache, "motion", "contract-A", "build-1"));
+			Assert::AreEqual<uint64_t>(mkey, VpWarmCacheMarker::WriteMarker(c.cache, "motion", "contract-A", "build-1"));
 			Assert::AreEqual(4, pl_cache_objects(c.cache), L"raw pl_cache holds 3 shaders + 1 marker");
-			Assert::AreEqual<size_t>(3u, VpWarmCacheMarker::CountShaderObjects(c.cache),
+			Assert::AreEqual<size_t>(3u, static_cast<size_t>(VpWarmCacheMarker::CountShaderObjects(c.cache)),
 				L"CountShaderObjects must exclude VPVWARM1 metadata markers");
 
 			pl_cache_obj markerObj{};
 			markerObj.key = mkey;
 			Assert::IsTrue(pl_cache_get(c.cache, &markerObj));
 			const bool isMarker = VpWarmCacheMarker::IsMarkerPayload(markerObj.data, markerObj.size);
+			const bool exactSize = markerObj.size == (VpWarmCacheMarker::kHeaderBytes + 3u * sizeof(uint64_t));
+			const uint32_t keyCount = (markerObj.data && markerObj.size >= VpWarmCacheMarker::kHeaderBytes)
+				? VpWarmCacheMarker::detail::ReadU32(static_cast<const uint8_t*>(markerObj.data) + 12)
+				: 0u;
 			pl_cache_set(c.cache, &markerObj);
 			Assert::IsTrue(isMarker);
+			Assert::IsTrue(exactSize, L"marker payload must hold 32-byte header + 3 x uint64_t shader keys");
+			Assert::AreEqual<uint32_t>(3u, keyCount, L"decoded VPVWARM1 header keyCount must equal 3");
 			Assert::IsTrue(VpWarmCacheMarker::IsSatisfied(c.cache, "motion", "contract-A", "build-1"));
 		}
 

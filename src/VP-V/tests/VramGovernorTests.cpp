@@ -882,5 +882,135 @@ namespace VramGovernorTestsNs
 
 			reg.ResetForTesting();
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CoOwnerLosslessStepsMergeIsCommutativeAndNeverUpgradesLossyStep)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CoOwnerLosslessStepsMergeIsCommutativeAndNeverUpgradesLossyStep)
+		{
+			struct VramUsersResetGuard
+			{
+				~VramUsersResetGuard() { VramUsers::Instance().ResetForTesting(); }
+			} resetGuard;
+			VramUsers& vr = VramUsers::Instance();
+			vr.ResetForTesting();
+
+			int ownerA = 0, ownerB = 0;
+			VramUser uLossless;
+			uLossless.id = kUserNvofProducer;
+			uLossless.name = "co-lossless";
+			uLossless.tier = Tier::T1;
+			uLossless.lossless = true;
+			uLossless.losslessSteps = 0;
+			uLossless.levels = { 60 * kMB, 40 * kMB, 20 * kMB };
+			uLossless.levelText = { nullptr, "s1", "s2" };
+
+			VramUser uPartial;
+			uPartial.id = kUserNvofProducer;
+			uPartial.name = "co-partial";
+			uPartial.tier = Tier::T1;
+			uPartial.lossless = false;
+			uPartial.losslessSteps = 1;
+			uPartial.levels = { 60 * kMB, 40 * kMB, 20 * kMB };
+			uPartial.levelText = { nullptr, "s1", "s2" };
+
+			vr.Declare(&ownerA, uLossless, 60 * kMB);
+			vr.Declare(&ownerB, uPartial, 60 * kMB);
+			const VramUsers::Snapshot ab1 = vr.Take();
+			vr.ResetForTesting();
+
+			vr.Declare(&ownerB, uPartial, 60 * kMB);
+			vr.Declare(&ownerA, uLossless, 60 * kMB);
+			const VramUsers::Snapshot ba1 = vr.Take();
+			vr.ResetForTesting();
+
+			Assert::AreEqual(size_t(1), ab1.users.size());
+			Assert::AreEqual(size_t(1), ba1.users.size());
+			Assert::IsFalse(ab1.users[0].lossless);
+			Assert::IsFalse(ba1.users[0].lossless);
+			Assert::AreEqual(uint8_t(1), ab1.users[0].losslessSteps);
+			Assert::AreEqual(ab1.users[0].losslessSteps, ba1.users[0].losslessSteps, L"(A,B) and (B,A) must be 100% commutative");
+
+			VramUser uLossy0 = uPartial;
+			uLossy0.lossless = false;
+			uLossy0.losslessSteps = 0;
+
+			vr.Declare(&ownerA, uPartial, 60 * kMB);
+			vr.Declare(&ownerB, uLossy0, 60 * kMB);
+			const VramUsers::Snapshot ab2 = vr.Take();
+			vr.ResetForTesting();
+
+			vr.Declare(&ownerB, uLossy0, 60 * kMB);
+			vr.Declare(&ownerA, uPartial, 60 * kMB);
+			const VramUsers::Snapshot ba2 = vr.Take();
+			vr.ResetForTesting();
+
+			Assert::IsFalse(ab2.users[0].lossless);
+			Assert::IsFalse(ba2.users[0].lossless);
+			Assert::AreEqual(uint8_t(0), ab2.users[0].losslessSteps);
+			Assert::AreEqual(ab2.users[0].losslessSteps, ba2.users[0].losslessSteps);
+
+			const Registry reg = SkeletonProducts();
+			ConsumerDecl c;
+			c.id = 1;
+			AddConsume(c, kEdgeMap);
+			GraphSettings gs;
+			gs.dims.width = 1920;
+			gs.dims.height = 1080;
+			gs.renderAhead = 2;
+			gs.laneLead = 2;
+			const Graph g = BuildGraph(reg, { c }, gs);
+			Assert::IsTrue(g.valid);
+			const uint16_t edgeId = ProductVramUserId(kEdgeMap);
+
+			VramUser coLossy;
+			coLossy.id = edgeId;
+			coLossy.name = "edge co-owner lossy";
+			coLossy.tier = Tier::T1;
+			coLossy.lossless = false;
+			coLossy.losslessSteps = 0;
+			coLossy.shedOrder = 9;
+			coLossy.levels = { 40 * kMB, 0 };
+			coLossy.levelText = { nullptr, "shed" };
+
+			VramUser coPartial;
+			coPartial.id = edgeId;
+			coPartial.name = "edge co-owner partial";
+			coPartial.tier = Tier::T1;
+			coPartial.lossless = false;
+			coPartial.losslessSteps = 1;
+			coPartial.shedOrder = 9;
+			coPartial.levels = { 40 * kMB, 20 * kMB, 0 };
+			coPartial.levelText = { nullptr, "step1", "step2" };
+
+			VramUser lowerShedPeer;
+			lowerShedPeer.id = 0x777;
+			lowerShedPeer.name = "lower_shed_lossy_peer";
+			lowerShedPeer.tier = Tier::T1;
+			lowerShedPeer.lossless = false;
+			lowerShedPeer.losslessSteps = 0;
+			lowerShedPeer.shedOrder = 0;
+			lowerShedPeer.levels = { 60 * kMB, 0 };
+			lowerShedPeer.levelText = { nullptr, "shed" };
+
+			CardProfile tightCard = Card4GB();
+			const TierPlan baseBig = PlanTiers(reg, g, Card4GB(), TierInput());
+			const uint64_t edgeFullBytes = baseBig.governor.Find(edgeId)->bytes;
+			const uint64_t fullTotal = edgeFullBytes + 40 * kMB + 40 * kMB + 60 * kMB;
+			tightCard.vramUsageBytes = 0;
+			tightCard.vramBudgetBytes = ((fullTotal - 30 * kMB) * 5ull) / 4ull;
+
+			TierInput inOrder1, inOrder2;
+			inOrder1.otherUsers = { coLossy, coPartial, lowerShedPeer };
+			inOrder2.otherUsers = { coPartial, coLossy, lowerShedPeer };
+			const TierPlan plan1 = PlanTiers(reg, g, tightCard, inOrder1);
+			const TierPlan plan2 = PlanTiers(reg, g, tightCard, inOrder2);
+			Assert::IsNotNull(plan1.governor.Find(edgeId));
+			Assert::IsNotNull(plan2.governor.Find(edgeId));
+			Assert::AreEqual(plan1.governor.Find(edgeId)->level, plan2.governor.Find(edgeId)->level);
+			Assert::AreEqual(plan1.governor.Find(edgeId)->bytes, plan2.governor.Find(edgeId)->bytes);
+			Assert::AreEqual(size_t(0), plan1.governor.Find(edgeId)->level);
+			Assert::AreEqual(size_t(1), plan1.governor.Find(0x777)->level);
+		}
 	};
 }

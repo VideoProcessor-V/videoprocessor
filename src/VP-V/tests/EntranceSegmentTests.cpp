@@ -1,7 +1,11 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "CppUnitTest.h"
 
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/SlotRegistry.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/segments/EntranceSegment.h>
 
 #include <algorithm>
@@ -20,7 +24,7 @@ namespace EntranceSegmentTestsNs
 	using PipelineSlots::Id;
 	using EntranceSegment::Stage;
 
-	const Id kS1Slots[] = { Id::ScalingRebase, Id::RepairEncoding, Id::RepairDeband, Id::RepairTextureRestore,
+	const Id kS1Slots[] = { Id::ScalingRebase, Id::RepairEncoding, Id::RepairTemporalDetail, Id::RepairDeband, Id::RepairTextureRestore,
 		Id::ScalingRoute4k, Id::ScalingRefine, Id::ScalingChromaUpscale };
 
 	// Every S1 slot with a component (placeholders too, as when a net registers), enabled.
@@ -181,6 +185,7 @@ namespace EntranceSegmentTestsNs
 		TEST_METHOD(OnlyTheBuiltStagesAreWired)
 		{
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRebase)));
+			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairTemporalDetail)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairDeband)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::RepairTextureRestore)));
 			Assert::IsTrue(EntranceSegment::Wired(EntranceSegment::StageFor(Id::ScalingRoute4k)));
@@ -306,10 +311,10 @@ namespace EntranceSegmentTestsNs
 
 		TEST_METHOD(SegmentWithItsMovedSlotsOffLeavesTheFrameAndCallsNoModule)
 		{
-			// pipeline_slots_off = scaling.rebase, repair.deband, repair.texture_restore, scaling.route_4k
+			// pipeline_slots_off = scaling.rebase, repair.temporal_detail, repair.deband, repair.texture_restore, scaling.route_4k
 			// (every wired stage off so the segment never dispatches or touches null module pointers).
 			FakeState state;
-			for (Id id : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k })
+			for (Id id : { Id::ScalingRebase, Id::RepairTemporalDetail, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k })
 				state.slots.SetEnabled(id, false);
 			FakeHost host;
 			EntranceSegment::Segment segment(host, state.Bind());
@@ -329,11 +334,13 @@ namespace EntranceSegmentTestsNs
 
 		TEST_METHOD(SegmentSeesExactlyTheSlotSwitchedOff)
 		{
-			// One of the four wired slots off at a time: the segment's walk lacks exactly that stage.
-			const Id kWiredSlots[] = { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k };
+			// One of the five wired slots off at a time: the segment's walk lacks exactly that stage.
+			const Id kWiredSlots[] = { Id::ScalingRebase, Id::RepairTemporalDetail, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k };
 			for (Id off : kWiredSlots)
 			{
 				FakeState state;
+				state.slots.SetComponent(Id::RepairTemporalDetail, true);
+				state.slots.SetEnabled(Id::RepairTemporalDetail, true);
 				state.slots.SetEnabled(off, false);
 				const std::vector<Stage> plan = EntranceSegment::Plan(state.slots);
 				Assert::IsFalse(Contains(plan, EntranceSegment::StageFor(off)));
@@ -416,6 +423,64 @@ namespace EntranceSegmentTestsNs
 			Assert::AreEqual(in.crop.x0, out.crop.x0);
 			Assert::AreEqual(in.crop.y1, out.crop.y1);
 			Assert::AreEqual(in.repr.bits.color_depth, out.repr.bits.color_depth);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnlyHonouredSlotSwitchesAreAccepted)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnlyHonouredSlotSwitchesAreAccepted)
+		{
+			Assert::IsTrue(PipelineSlots::Get(Id::RepairTemporalDetail).status == PipelineSlots::Status::Placeholder,
+				L"repair.temporal_detail stays Status::Placeholder when off/shadow so UpstreamKey net fingerprints do not drift");
+			Assert::IsTrue(PipelineSlots::SwitchHonoured(Id::RepairTemporalDetail),
+				L"pipeline_slots_off = repair.temporal_detail must be honoured");
+			Assert::IsFalse(PipelineSlots::SwitchHonoured(Id::RepairEncoding),
+				L"Negative control: unbuilt placeholder repair.encoding switch is refused");
+
+			PipelineSlots::Registry reg;
+			Assert::IsFalse(reg.Runs(Id::RepairTemporalDetail), L"Bare registry leaves placeholder inactive until temporal_detail = on");
+			reg.SetComponent(Id::RepairTemporalDetail, true);
+			reg.SetEnabled(Id::RepairTemporalDetail, true);
+			Assert::IsTrue(reg.Runs(Id::RepairTemporalDetail), L"BuildPipelineSlotsPlan activates component when temporal_detail = on");
+			Assert::IsTrue(Contains(EntranceSegment::Plan(reg), Stage::TemporalDetail));
+			reg.SetEnabled(Id::RepairTemporalDetail, false);
+			Assert::IsFalse(reg.Runs(Id::RepairTemporalDetail), L"pipeline_slots_off disables repair.temporal_detail");
+			Assert::IsFalse(Contains(EntranceSegment::Plan(reg), Stage::TemporalDetail));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TdHostOffOrSwitchedOffSkipsPhasePictureAFrameDemand)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TdHostOffOrSwitchedOffSkipsPhasePictureAFrameDemand)
+		{
+			// Even if RepairTemporalDetail is marked active in the registry while TdHostConnection is in Mode::Off,
+			// phasePicture must NOT demand an unnecessary aFrame dispatch when deband and texture_restore are off!
+			FakeState state;
+			state.debandThreshold = 0.0;
+			state.pulseRuns = false;
+			state.restoreRuns = false;
+			for (Id id : { Id::ScalingRebase, Id::RepairDeband, Id::RepairTextureRestore, Id::ScalingRoute4k })
+				state.slots.SetEnabled(id, false);
+			state.slots.SetComponent(Id::RepairTemporalDetail, true);
+			state.slots.SetEnabled(Id::RepairTemporalDetail, true);
+			Assert::IsTrue(state.slots.Runs(Id::RepairTemporalDetail), L"TD slot is active in registry");
+
+			TdV2::TdHostConnection tdOff;
+			EntranceSegment::Bindings b = state.Bind();
+			b.tdHost = &tdOff;
+			FakeHost host;
+			EntranceSegment::Segment seg(host, b);
+
+			const pl_frame src = SourceFrame();
+			EntranceSegment::Request phaseReq;
+			phaseReq.sequence = 7u;
+			phaseReq.source = &src;
+			phaseReq.image = &src;
+			phaseReq.phasePicture = true;
+			pl_frame out = src;
+			Assert::IsTrue(seg.Run(phaseReq, out));
+			AssertSameFrame(src, out);
+			Assert::AreEqual(0, host.engaged);
 		}
 	};
 }

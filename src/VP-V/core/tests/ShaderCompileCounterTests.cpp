@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// soak-shader (spec D:\codex\vp-handover\p3-audit\soak-shader-spec.md, section 4b product side and
+// soak-shader (soak-shader-spec.md, section 4b product side and
 // section 5 item 3): the render-thread shader-compile counter that replaces the soak's duration- and
 // log-level-dependent text scan. Contract under test (VP-V/core/ShaderCompileCounter.h, header-only):
 //
@@ -23,7 +23,7 @@
 //  - ShaderCompileCounterWarpTests (GpuWarp): real libplacebo compiles on a D3D11 device sharing the
 //    cache, including a worker compile on a PRIVATE device on another thread.
 //
-// L2 Stage A (spec D:\codex\vp-handover\p3-audit\l2-warm-spec.md, "Stage A" and "Red" item 1-2): the counter
+// L2 Stage A (l2-warm-spec.md, "Stage A" and "Red" item 1-2): the counter
 // names the pass that compiled. ASSUMED blue signatures (red proposal; the integrator reconciles names):
 //
 //   ShaderCompileCounter (VP-V/core/ShaderCompileCounter.h)

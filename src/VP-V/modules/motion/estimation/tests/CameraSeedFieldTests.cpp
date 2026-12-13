@@ -99,12 +99,15 @@ namespace VideoProcessorTest
 			Assert::AreEqual(6, c.gridW);
 			Assert::AreEqual(4, c.gridH);
 			Assert::AreEqual(16.0, c.blockSize);
-			Assert::IsFalse(c.HaveBackward(), L"forward only, as the live field the fit read before");
+			Assert::IsTrue(c.HaveBackward(), L"Wave-1 bidirectional seed carries validated backward vectors alongside forward");
 			for (size_t i = 0; i < c.Blocks(); ++i)
 			{
 				Assert::AreEqual(4.0f, c.fwdX[i]);
 				Assert::AreEqual(-2.5f, c.fwdY[i]);
 				Assert::AreEqual(1.0f, c.fwdTrust[i]);
+				Assert::AreEqual(-4.0f, c.bwdX[i]);
+				Assert::AreEqual(2.5f, c.bwdY[i]);
+				Assert::AreEqual(1.0f, c.bwdTrust[i]);
 			}
 		}
 

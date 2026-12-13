@@ -825,6 +825,29 @@ namespace VideoProcessorTest
 			int host = 0;
 			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
 			VpSkeleton::SkeletonMemo memo;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			struct DvSlotScopeGuard
+			{
+				const void* hostKey;
+				std::shared_ptr<Vpv::Capture::SourceRing>& ringRef;
+				VpSkeleton::SkeletonMemo& memoRef;
+				Vpv::Skeleton::OwnerGpuDevice& ownerRef;
+				EarlyUpload& earlyRef;
+				~DvSlotScopeGuard()
+				{
+					VpSkeleton::SourceRingFeeds::Unregister(hostKey);
+					if (ringRef)
+					{
+						ringRef->SetWanted(false);
+						ringRef->ReleaseGraveyard();
+					}
+					memoRef.ReleaseGpuSpots();
+					ownerRef.Release();
+					earlyRef.Close();
+					Vpv::Capture::SourcePlanes::Forget(hostKey);
+				}
+			} scopeGuard{ &host, ring, memo, ownerGpu, early };
+
 			memo.SetHost(&host);
 			memo.SetRenderThread(std::this_thread::get_id());
 			memo.SetGpuDispatcherPresent(true);
@@ -834,7 +857,6 @@ namespace VideoProcessorTest
 				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
 				== VpSkeleton::SkeletonMemo::Registration::Registered);
 
-			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
 			ring->SetWanted(true);
 			VpSkeleton::QueueWindowTerms terms;
 			terms.renderAhead = 1;
@@ -859,9 +881,10 @@ namespace VideoProcessorTest
 			payload->rawEncoding = VideoFrameEncoding::R210;
 			payload->rawRowBytes = rowBytes;
 			payload->earlyHeight = hgt;
+			payload->earlyUploadRows = hgt;
 			payload->dvTunnelRaw = true;
-			payload->dvTunnelHighAligned = false;   // alignment 2
-			payload->rawFullRange = true;           // full-range DV tunnel input -> DV_FULL_BODY outputs studio-limited R16
+			payload->dvTunnelHighAligned = false;
+			payload->rawFullRange = true;
 			VpSkeleton::AheadFrame af;
 			af.seq = 12u;
 			af.width = w;
@@ -869,6 +892,7 @@ namespace VideoProcessorTest
 			af.extension = std::static_pointer_cast<void>(payload);
 			ring->Update(&af, 1);
 			payload.reset();
+			handoff.reset();
 
 			const VpSkeleton::AcquireResult res = memo.Acquire(VpSkeleton::kP13SourceRing, 12u, VpSkeleton::AcquireForm::Gpu);
 			const std::string lastCause = memo.LastCause(VpSkeleton::kP13SourceRing);
@@ -880,14 +904,6 @@ namespace VideoProcessorTest
 				L"M-01: DV_FULL_BODY outputs studio-limited R16 codes so repr.levels must be PL_COLOR_LEVELS_LIMITED");
 			Assert::IsFalse(facts->fullRange,
 				L"M-01: DV_FULL_BODY outputs limited-range codes so fullRange must be false (accepted by SetP13Lookup)");
-
-			VpSkeleton::SourceRingFeeds::Unregister(&host);
-			ring->SetWanted(false);
-			ring->ReleaseGraveyard();
-			memo.ReleaseGpuSpots();
-			ownerGpu.Release();
-			early.Close();
-			Vpv::Capture::SourcePlanes::Forget(&host);
 		}
 		// P13 Packed & Native RGB (r210, R10b, R10l, R12B, R12L, ARGB, BGRA) bit-exact WARP luma (R16) & chroma (RG16)
 		// verification against independent 64-bit integer ITU-R BT.709 / BT.2020 / BT.601 studio & full-range laws,
@@ -900,12 +916,19 @@ namespace VideoProcessorTest
 		{
 			Harness h;
 			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
-			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			struct DispatchGuard
+			{
+				pl_dispatch d = nullptr;
+				~DispatchGuard() { pl_dispatch_destroy(&d); }
+			} dispGuard{ pl_dispatch_create(h.fixture.Log(), h.gpu) };
+			pl_dispatch dispatch = dispGuard.d;
 			Assert::IsNotNull(dispatch);
 			pl_fmt r16 = VpvGpu::Unorm16Linear(h.gpu, 1);
 			pl_fmt rg16 = VpvGpu::Unorm16Linear(h.gpu, 2);
+			pl_fmt rgba8 = VpvGpu::RawRgba8Format(h.gpu);
 			Assert::IsNotNull(r16);
 			Assert::IsNotNull(rg16);
+			Assert::IsNotNull(rgba8);
 
 			Assert::AreEqual(10, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb10R210));
 			Assert::AreEqual(10, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb10));
@@ -913,11 +936,22 @@ namespace VideoProcessorTest
 			Assert::AreEqual(8, SourceUnpack::SourceBits(SourceUnpack::Packing::Rgb8));
 			Assert::AreEqual(10, SourceUnpack::PlaneColorDepth(SourceUnpack::Packing::Rgb8));
 
-			const int w = 64, hgt = 16;   // 1024 pixels: covers every 10-bit code and 128 SMPTE 268M 8-px blocks
+			const int w = 64, hgt = 16;
 			pl_tex_params yParams = VpvGpu::MakeStorablePlaneParams(w, hgt, r16, true);
 			pl_tex_params uvParams = VpvGpu::MakeStorablePlaneParams(w, hgt, rg16, true);
-			pl_tex dstY = pl_tex_create(h.gpu, &yParams);
-			pl_tex dstUv = pl_tex_create(h.gpu, &uvParams);
+			struct TexPairGuard
+			{
+				pl_gpu gpu;
+				pl_tex a = nullptr;
+				pl_tex b = nullptr;
+				~TexPairGuard()
+				{
+					if (gpu && a) pl_tex_destroy(gpu, &a);
+					if (gpu && b) pl_tex_destroy(gpu, &b);
+				}
+			} dstPair{ h.gpu, pl_tex_create(h.gpu, &yParams), pl_tex_create(h.gpu, &uvParams) };
+			pl_tex dstY = dstPair.a;
+			pl_tex dstUv = dstPair.b;
 			Assert::IsNotNull(dstY);
 			Assert::IsNotNull(dstUv);
 
@@ -1166,19 +1200,40 @@ namespace VideoProcessorTest
 					L"RGB luma UnpackToTarget matches 64-bit integer studio-limited law bit-for-bit");
 				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
 					L"RGB chroma UnpackChromaToTarget matches 64-bit integer studio-limited law bit-for-bit");
+
+				const pl_tex_params rawParams = VpvGpu::MakeRawUploadParams(static_cast<int>(req.rowBytes / 4u), hgt, rgba8);
+				struct SingleTexGuard
+				{
+					pl_gpu gpu;
+					pl_tex tex = nullptr;
+					~SingleTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				} uploadedGuard{ h.gpu, pl_tex_create(h.gpu, &rawParams) };
+				Assert::IsNotNull(uploadedGuard.tex);
+				pl_tex_transfer_params up{};
+				up.tex = uploadedGuard.tex;
+				up.ptr = raw.data();
+				up.row_pitch = req.rowBytes;
+				Assert::IsTrue(pl_tex_upload(h.gpu, &up));
+				Assert::IsTrue(SourceUnpack::UnpackToTarget(h.gpu, dispatch, req, nullptr, uploadedGuard.tex, dstY, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+				Assert::IsTrue(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, req, nullptr, uploadedGuard.tex, dstUv, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+				std::fill(gotY.begin(), gotY.end(), uint16_t(0));
+				std::fill(gotUv.begin(), gotUv.end(), uint16_t(0));
+				Assert::IsTrue(pl_tex_download(h.gpu, &dlY));
+				Assert::IsTrue(pl_tex_download(h.gpu, &dlUv));
+				Assert::AreEqual(0, std::memcmp(refY.data(), gotY.data(), refY.size() * sizeof(uint16_t)),
+					L"RGB luma (nullptr, uploadedTex) route matches 64-bit integer studio-limited law bit-for-bit");
+				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
+					L"RGB chroma (nullptr, uploadedTex) route matches 64-bit integer studio-limited law bit-for-bit");
 			}
 
-			// Negative control: R12 width not a multiple of 8 -> Cause::BadGeometry.
 			SourceUnpack::Request badR12;
 			badR12.packing = SourceUnpack::Packing::Rgb12;
 			badR12.width = 62;
 			badR12.height = 16;
 			badR12.rowBytes = 512;
 			Assert::IsTrue(SourceUnpack::Validate(badR12) == SourceUnpack::Cause::BadGeometry);
-
-			pl_tex_destroy(h.gpu, &dstY);
-			pl_tex_destroy(h.gpu, &dstUv);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// Demand-gated RG16 YUV chroma unpack (P010, P210, NV12, P016, V210, UYVY) bit-exact WARP verification +
@@ -1190,7 +1245,12 @@ namespace VideoProcessorTest
 		{
 			Harness h;
 			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
-			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			struct DispatchGuard
+			{
+				pl_dispatch d = nullptr;
+				~DispatchGuard() { pl_dispatch_destroy(&d); }
+			} dispGuard{ pl_dispatch_create(h.fixture.Log(), h.gpu) };
+			pl_dispatch dispatch = dispGuard.d;
 			Assert::IsNotNull(dispatch);
 			pl_fmt rg16 = VpvGpu::Unorm16Linear(h.gpu, 2);
 			pl_fmt rgba8 = VpvGpu::RawRgba8Format(h.gpu);
@@ -1276,7 +1336,13 @@ namespace VideoProcessorTest
 				}
 
 				pl_tex_params uvParams = VpvGpu::MakeStorablePlaneParams(cW, cH, rg16, true);
-				pl_tex dstUv = pl_tex_create(h.gpu, &uvParams);
+				struct SingleTexGuard
+				{
+					pl_gpu gpu;
+					pl_tex tex = nullptr;
+					~SingleTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				} dstUvGuard{ h.gpu, pl_tex_create(h.gpu, &uvParams) };
+				pl_tex dstUv = dstUvGuard.tex;
 				Assert::IsNotNull(dstUv);
 				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
 				std::string err;
@@ -1288,11 +1354,24 @@ namespace VideoProcessorTest
 				dl.ptr = gotUv.data();
 				Assert::IsTrue(pl_tex_download(h.gpu, &dl));
 				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
-					L"UnpackChromaToTarget matches independent format decode bit-for-bit");
-				pl_tex_destroy(h.gpu, &dstUv);
+					L"UnpackChromaToTarget (host route) matches independent format decode bit-for-bit");
+
+				const pl_tex_params fullRawParams = VpvGpu::MakeRawUploadParams(static_cast<int>(req.rowBytes / 4u), rawRows, rgba8);
+				SingleTexGuard uploadedGuard{ h.gpu, pl_tex_create(h.gpu, &fullRawParams) };
+				Assert::IsNotNull(uploadedGuard.tex);
+				pl_tex_transfer_params up{};
+				up.tex = uploadedGuard.tex;
+				up.ptr = raw.data();
+				up.row_pitch = req.rowBytes;
+				Assert::IsTrue(pl_tex_upload(h.gpu, &up));
+				Assert::IsTrue(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, req, nullptr, uploadedGuard.tex, dstUv, &cause, &err),
+					ExtendedRangeGpuProbe::ToWide(err).c_str());
+				std::fill(gotUv.begin(), gotUv.end(), uint16_t(0));
+				Assert::IsTrue(pl_tex_download(h.gpu, &dl));
+				Assert::AreEqual(0, std::memcmp(refUv.data(), gotUv.data(), refUv.size() * sizeof(uint16_t)),
+					L"UnpackChromaToTarget (nullptr, uploadedTex) route matches independent format decode bit-for-bit");
 			}
 
-			// Negative control 1: Dolby Vision tunnel chroma request MUST be refused visibly (never decoded as YCbCr).
 			SourceUnpack::Request dvReq;
 			dvReq.packing = SourceUnpack::Packing::DvTunnel;
 			dvReq.container = VideoFrameEncoding::R210;
@@ -1305,27 +1384,31 @@ namespace VideoProcessorTest
 			Assert::AreEqual(std::string("dv tunnel chroma uses reshaped IPT"),
 				std::string(SourceUnpack::CauseName(SourceUnpack::Cause::DvChromaUnsupported)));
 
-			// Negative control 2: Two-plane P010 uploaded with only luma rows (`hgt` < `hgt + hgt/2`) refuses chroma unpack
-			// with Cause::UploadedSizeDiffers instead of reading out of bounds.
 			SourceUnpack::Request p010Req;
 			p010Req.packing = SourceUnpack::Packing::Planar16;
 			p010Req.width = 64;
 			p010Req.height = 16;
 			p010Req.chromaSubsampleY = 2;
 			p010Req.rowBytes = 128;
-			const pl_tex_params shortRawParams = VpvGpu::MakeRawUploadParams(32, 16, rgba8);   // missing 8 UV rows
-			pl_tex shortUploaded = pl_tex_create(h.gpu, &shortRawParams);
+			const pl_tex_params shortRawParams = VpvGpu::MakeRawUploadParams(32, 16, rgba8);
 			pl_tex_params uv32x8Params = VpvGpu::MakeStorablePlaneParams(32, 8, rg16, true);
-			pl_tex dstUvShort = pl_tex_create(h.gpu, &uv32x8Params);
-			Assert::IsNotNull(shortUploaded);
-			Assert::IsNotNull(dstUvShort);
+			struct ShortPairGuard
+			{
+				pl_gpu gpu;
+				pl_tex a = nullptr;
+				pl_tex b = nullptr;
+				~ShortPairGuard()
+				{
+					if (gpu && a) pl_tex_destroy(gpu, &a);
+					if (gpu && b) pl_tex_destroy(gpu, &b);
+				}
+			} shortPair{ h.gpu, pl_tex_create(h.gpu, &shortRawParams), pl_tex_create(h.gpu, &uv32x8Params) };
+			Assert::IsNotNull(shortPair.a);
+			Assert::IsNotNull(shortPair.b);
 			SourceUnpack::Cause shortCause = SourceUnpack::Cause::None;
 			std::string shortErr;
-			Assert::IsFalse(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, p010Req, nullptr, shortUploaded, dstUvShort, &shortCause, &shortErr));
+			Assert::IsFalse(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, p010Req, nullptr, shortPair.a, shortPair.b, &shortCause, &shortErr));
 			Assert::IsTrue(shortCause == SourceUnpack::Cause::UploadedSizeDiffers);
-			pl_tex_destroy(h.gpu, &dstUvShort);
-			pl_tex_destroy(h.gpu, &shortUploaded);
-			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

@@ -44,6 +44,15 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
+#include <libplacebo/log.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/modules/control/skeleton/PlTexBackend.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/repair/grain_split/GrainLevelGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
+#include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -845,6 +854,9 @@ namespace TdHostConnectionTestsNs
 			conn.Release();
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Stage4HorizonDrivesAheadDeclaredSyncsFallbackAndPreservesOffOriginalZeroCost)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Stage4HorizonDrivesAheadDeclaredSyncsFallbackAndPreservesOffOriginalZeroCost)
 		{
 			const VpvRenderer::Fields offS = FieldsWith("off");
@@ -984,6 +996,586 @@ namespace TdHostConnectionTestsNs
 			Assert::IsTrue(conn.Active(), L"Games mode with tdGamesMode=true activates backward-only TD");
 			Assert::AreEqual(0, conn.UsableLeadE(), L"Games mode forces usable lookahead lead to 0");
 			conn.Release();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(FullSourceRasterCropBuildsFullPlaneGridAndPipelineSlotsOffReleasesImmediately)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FullSourceRasterCropBuildsFullPlaneGridAndPipelineSlotsOffReleasesImmediately)
+		{
+			// PROD-04: 2.39:1 letterboxed movie on 1920x1080 plane (crop 1920x800 at cropOriginY = 140).
+			// Full-raster FaceMask (1920x1080) has a face at source y=[540, 700). ReadProducts MUST build input_.grid
+			// over the full 1920x1080 source plane (120x68 cells) with zero FaceMaskSizeMismatch shutoff!
+			VpvRenderer::Fields fields = FieldsWith("on");
+			RecordingDemand demand;
+			demand.faceWanted = true;
+			RecordingProducts products;
+			PublishAll(products, 40u);
+			products.face[40u] = TdHostTestSupport::FaceBytes(1920, 1080,
+				{ TdHostTestSupport::BoxAt(800.0f, 540.0f, 960.0f, 700.0f) });
+
+			TdHostConnection conn;
+			TdHostConnection::Frame f = FrameOf(fields, false, 40u, demand, products);
+			f.width = 1920;
+			f.height = 800;
+			f.sourceWidth = 1920;
+			f.sourceHeight = 1080;
+			f.cropOriginX = 0.0f;
+			f.cropOriginY = 140.0f;
+			conn.OnFrame(f);
+
+			Assert::IsFalse(conn.StandIns().IsActive(StandInKind::FaceMaskSizeMismatch),
+				L"2.39:1 cropped frame with full-source 1920x1080 FaceMask must NOT trigger FaceMaskSizeMismatch");
+			const TdV2::TdHostFrameInput& in = conn.LastInput();
+			Assert::AreEqual(120, in.grid.cellsW);
+			Assert::AreEqual(68, in.grid.cellsH);
+			Assert::IsTrue(in.hasFaceMask);
+			// Source y=560 -> full-plane cell row 35 (560/16 = 35), col 52 (832/16 = 52) must be masked, while bottom active row 56 (y=896) is unmasked!
+			Assert::AreEqual(uint8_t(1), in.faceMask.cells[size_t(35) * size_t(in.grid.cellsW) + size_t(52)]);
+			Assert::AreEqual(uint8_t(0), in.faceMask.cells[size_t(56) * size_t(in.grid.cellsW) + size_t(52)],
+				L"Bottom active-picture quarter must NOT be shut off by fail-closed face mask");
+
+			// PROD-20: pipeline_slots_off = "repair.temporal_detail" must withdraw demand and deactivate immediately.
+			fields.pipelineSlotsOff = "scaling.rebase, repair.temporal_detail";
+			f.seq = 41u;
+			conn.OnFrame(f);
+			Assert::IsFalse(conn.Active(), L"pipeline_slots_off = repair.temporal_detail must deactivate TdHostConnection");
+			Assert::IsFalse(demand.registered[HostKey()], L"pipeline_slots_off must withdraw external demand");
+		}
+	};
+
+	TEST_CLASS(TdHostConnectionSeamAuditTests)
+	{
+	private:
+		struct HostWarpCtx
+		{
+			pl_log log = nullptr;
+			pl_d3d11 d3d11 = nullptr;
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+
+			HostWarpCtx()
+			{
+				pl_log_params lp = pl_log_default_params;
+				lp.log_level = PL_LOG_ERR;
+				log = pl_log_create(PL_API_VER, &lp);
+				Assert::IsNotNull(log, L"pl_log_create failed on WARP");
+				const pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+				d3d11 = pl_d3d11_create(log, &dp);
+				Assert::IsNotNull(d3d11, L"pl_d3d11_create failed on WARP");
+				gpu = d3d11->gpu;
+				Assert::IsNotNull(gpu, L"WARP pl_gpu is null");
+				dispatch = pl_dispatch_create(log, gpu);
+				Assert::IsNotNull(dispatch, L"pl_dispatch_create failed on WARP");
+			}
+
+			~HostWarpCtx()
+			{
+				if (dispatch) pl_dispatch_destroy(&dispatch);
+				if (d3d11) pl_d3d11_destroy(&d3d11);
+				if (log) pl_log_destroy(&log);
+			}
+		};
+
+		struct HostTexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			HostTexGuard(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			HostTexGuard(const HostTexGuard&) = delete;
+			HostTexGuard& operator=(const HostTexGuard&) = delete;
+			HostTexGuard(HostTexGuard&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.tex = nullptr; }
+			~HostTexGuard() { if (tex && gpu) pl_tex_destroy(gpu, &tex); }
+		};
+
+		struct ScopedGovernorPlanGuard
+		{
+			const void* owner = nullptr;
+			explicit ScopedGovernorPlanGuard(const void* o) : owner(o) {}
+			~ScopedGovernorPlanGuard()
+			{
+				if (owner != nullptr)
+					VpSkeleton::VramUsers::Instance().ClearGovernorPlan(owner);
+			}
+		};
+
+		static HostTexGuard UploadFloatTex(pl_gpu gpu, int w, int h, const std::vector<float>& vals)
+		{
+			pl_tex_params tp{};
+			tp.w = w;
+			tp.h = h;
+			tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
+			tp.sampleable = true;
+			tp.storable = false;
+			tp.host_writable = true;
+			tp.host_readable = true;
+			pl_tex t = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(t);
+			pl_tex_transfer_params x{};
+			x.tex = t;
+			x.ptr = const_cast<float*>(vals.data());
+			Assert::IsTrue(pl_tex_upload(gpu, &x));
+			return HostTexGuard(gpu, t);
+		}
+
+		static std::vector<float> DownloadFloatTex(pl_gpu gpu, pl_tex t)
+		{
+			Assert::IsNotNull(t);
+			std::vector<float> out(static_cast<size_t>(t->params.w) * static_cast<size_t>(t->params.h), 0.0f);
+			pl_tex srcTex = t;
+			HostTexGuard staging(gpu, nullptr);
+			if (!t->params.host_readable)
+			{
+				pl_tex_params sp{};
+				sp.w = t->params.w;
+				sp.h = t->params.h;
+				sp.format = t->params.format;
+				sp.blit_dst = true;
+				sp.host_readable = true;
+				staging.tex = pl_tex_create(gpu, &sp);
+				Assert::IsNotNull(staging.tex);
+				pl_tex_blit_params bp{};
+				bp.src = t;
+				bp.dst = staging.tex;
+				bp.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				pl_tex_blit(gpu, &bp);
+				srcTex = staging.tex;
+			}
+			pl_tex_transfer_params x{};
+			x.tex = srcTex;
+			x.ptr = out.data();
+			Assert::IsTrue(pl_tex_download(gpu, &x));
+			return out;
+		}
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(Seam04_FullPlaneGridOffsetsCropLocalProductsWithoutDoubleOffset)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Seam04_FullPlaneGridOffsetsCropLocalProductsWithoutDoubleOffset)
+		{
+			struct ScopedMemoDemand : public RecordingDemand
+			{
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					++memoFor;
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = h;
+					fm.seq = seq;
+					return fm;
+				}
+			};
+
+			const int fullW = 1920;
+			const int fullH = 1080;
+			const int cropW = 1920;
+			const int cropH = 800;
+			const float cropY = 144.0f;
+
+			std::shared_ptr<VpSkeleton::SkeletonMemo> memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetHost(HostKey());
+			memo->SetRenderThread(std::this_thread::get_id());
+
+			const FaceMask::Box localFaceBox = TdHostTestSupport::BoxAt(96.0f, 32.0f, 160.0f, 96.0f);
+			const std::vector<uint8_t> cropLocalFace = TdHostTestSupport::FaceBytes(cropW, cropH, { localFaceBox });
+			const std::vector<uint8_t> cropLocalFocus = TdHostTestSupport::FocusBytes(
+				cropW, cropH, 6, 2, uint16_t(FocusMap::kValid | FocusMap::kChanged), 0.8f);
+
+			const FaceMask::Box fullFaceBox = TdHostTestSupport::BoxAt(96.0f, 176.0f, 160.0f, 240.0f);
+			const std::vector<uint8_t> fullRasterFace = TdHostTestSupport::FaceBytes(fullW, fullH, { fullFaceBox });
+			const std::vector<uint8_t> fullRasterFocus = TdHostTestSupport::FocusBytes(
+				fullW, fullH, 6, 10, uint16_t(FocusMap::kValid | FocusMap::kChanged), 0.8f);
+
+			VpSkeleton::OwnerFill faceFill;
+			faceFill.frameScoped = true;
+			faceFill.fill = [&cropLocalFace, &fullRasterFace, cropW, cropH, fullW, fullH](
+				const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				const bool useCropLocal = (req.seq == 100u);
+				out.bytes = useCropLocal ? cropLocalFace : fullRasterFace;
+				out.gpu.width = uint32_t(useCropLocal ? cropW : fullW);
+				out.gpu.height = uint32_t(useCropLocal ? cropH : fullH);
+				return true;
+			};
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kFaceMask, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kFaceMask), std::move(faceFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			VpSkeleton::OwnerFill focusFill;
+			focusFill.frameScoped = true;
+			focusFill.fill = [&cropLocalFocus, &fullRasterFocus, cropW, cropH, fullW, fullH](
+				const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				const bool useCropLocal = (req.seq == 100u);
+				out.bytes = useCropLocal ? cropLocalFocus : fullRasterFocus;
+				out.gpu.width = uint32_t(useCropLocal ? cropW : fullW);
+				out.gpu.height = uint32_t(useCropLocal ? cropH : fullH);
+				return true;
+			};
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kFocusMap), std::move(focusFill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			VpvRenderer::Fields fields;
+			fields.temporalDetail = "shadow";
+			ScopedMemoDemand demand;
+			demand.memo = memo;
+			demand.faceWanted = true;
+
+			TdHostConnection conn;
+			TdHostConnection::Frame f;
+			f.settings = &fields;
+			f.host = HostKey();
+			f.seq = 100u;
+			f.width = cropW;
+			f.height = cropH;
+			f.sourceWidth = fullW;
+			f.sourceHeight = fullH;
+			f.cropOriginX = 0.0f;
+			f.cropOriginY = cropY;
+			f.timeUs = 100 * 41708;
+			f.demand = &demand;
+			conn.OnFrame(f);
+
+			Assert::AreEqual(fullW, conn.LastInput().width, L"SEAM-04: input width uses full source raster");
+			Assert::AreEqual(fullH, conn.LastInput().height, L"SEAM-04: input height uses full source raster");
+			Assert::AreEqual(120, conn.LastInput().grid.cellsW, L"SEAM-04: 1920px -> 120 TD cells");
+			Assert::AreEqual(68, conn.LastInput().grid.cellsH, L"SEAM-04: 1080px -> 68 TD cells");
+			Assert::IsTrue(conn.LastInput().hasFocus);
+			Assert::IsTrue(conn.LastInput().hasFaceMask);
+			Assert::IsFalse(conn.StandIns().IsActive(TdV2::StandInKind::FaceMaskSizeMismatch));
+			Assert::AreEqual(uint8_t(1), conn.LastInput().focusChange.cells[size_t(11) * 120u + 6u],
+				L"SEAM-04: crop-local focus y=[32,64) shifted by cropOriginY=144 lands on full-plane row 11");
+			Assert::AreEqual(uint8_t(0), conn.LastInput().focusChange.cells[size_t(2) * 120u + 6u],
+				L"negative control: un-offset row 2 stays 0");
+			Assert::AreEqual(uint8_t(1), conn.LastInput().faceMask.cells[size_t(11) * 120u + 6u],
+				L"SEAM-04: crop-local face y=[32,96) shifted by cropOriginY=144 lands on full-plane row 11");
+			Assert::AreEqual(uint8_t(0), conn.LastInput().faceMask.cells[size_t(2) * 120u + 6u],
+				L"negative control: un-offset face row 2 stays 0");
+
+			f.seq = 101u;
+			f.timeUs = 101 * 41708;
+			conn.OnFrame(f);
+			Assert::IsTrue(conn.LastInput().hasFocus);
+			Assert::IsTrue(conn.LastInput().hasFaceMask);
+			Assert::AreEqual(uint8_t(1), conn.LastInput().focusChange.cells[size_t(10) * 120u + 6u],
+				L"SEAM-04: already full-plane focus y=[160,192) lands at row 10 without double-offset");
+			Assert::AreEqual(uint8_t(0), conn.LastInput().focusChange.cells[size_t(19) * 120u + 6u],
+				L"negative control: full-plane focus is never double-offset by +144px to row 19");
+			Assert::AreEqual(uint8_t(1), conn.LastInput().faceMask.cells[size_t(11) * 120u + 6u],
+				L"SEAM-04: already full-plane face y=[176,240) lands at row 11 without double-offset");
+			Assert::AreEqual(uint8_t(0), conn.LastInput().faceMask.cells[size_t(20) * 120u + 6u],
+				L"negative control: full-plane face is never double-offset by +144px to row 20");
+			conn.Release();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Seam10_11_12_CameraDemandRebaseFactorsAndEpochSignature)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Seam10_11_12_CameraDemandRebaseFactorsAndEpochSignature)
+		{
+			TdHostConnection::Frame defFrame;
+			Assert::AreEqual(1.0, defFrame.rebaseFactorX, 1e-12, L"SEAM-12: rebaseFactorX defaults to 1.0");
+			Assert::AreEqual(1.0, defFrame.rebaseFactorY, 1e-12, L"SEAM-12: rebaseFactorY defaults to 1.0");
+
+			VpvRenderer::Fields fields;
+			fields.temporalDetail = "on";
+			fields.tdLimitKappa = 1.0;
+			RecordingDemand demand;
+			RecordingProducts products;
+			PublishAll(products, 200);
+
+			TdHostConnection conn;
+			TdHostConnection::Frame f = FrameOf(fields, false, 200, demand, products);
+			conn.OnFrame(f);
+			Assert::IsTrue(conn.Active());
+			Assert::IsFalse(demand.declarations.empty());
+
+			const VpSkeleton::ConsumerDecl camDecl =
+				CameraLink::DeclarationOf(CameraLink::CameraConsumer::TemporalDetail);
+			bool sawCameraConsumer = false;
+			for (const VpSkeleton::ConsumerDecl& c : demand.declarations.back().consumers)
+			{
+				if (c.id == camDecl.id)
+					sawCameraConsumer = true;
+			}
+			Assert::IsTrue(sawCameraConsumer, L"SEAM-10: EnsureDemand must declare CameraConsumer::TemporalDetail");
+
+			const uint64_t sigBase = conn.EpochSignature();
+			conn.OnFrame(f);
+			Assert::AreEqual(sigBase, conn.EpochSignature(),
+				L"negative control: unchanged seq, config, and rebase factors preserve EpochSignature");
+
+			f.rebaseFactorX = 0.5;
+			f.rebaseFactorY = 0.5;
+			conn.OnFrame(f);
+			const uint64_t sigRebased = conn.EpochSignature();
+			Assert::AreNotEqual(sigBase, sigRebased,
+				L"SEAM-11/12: changing rebaseFactorX/Y at same seq must update EpochSignature");
+
+			fields.tdLimitKappa = 2.0;
+			conn.OnFrame(f);
+			Assert::AreNotEqual(sigRebased, conn.EpochSignature(),
+				L"SEAM-11: changing non-sequence TD config tdLimitKappa at same seq must update EpochSignature");
+			conn.Release();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Seam25_TdProductsReadTodayReflectsLiveSnapshotAndClearsOnRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Seam25_TdProductsReadTodayReflectsLiveSnapshotAndClearsOnRelease)
+		{
+			const TdProducts::Consumer kAnyConsumer = static_cast<TdProducts::Consumer>(0);
+			TdProducts::ClearLiveSnapshot();
+			Assert::IsFalse(TdProducts::EngineRequested(), L"negative control: no active TD host initially");
+			const TdProducts::ReadResult idleRead = TdProducts::ReadToday(kAnyConsumer, 0);
+			Assert::IsFalse(idleRead.usable, L"negative control: idle ReadToday is not usable");
+			Assert::IsFalse(idleRead.fallback.engaged, L"negative control: idle ReadToday engages no fallback");
+
+			VpvRenderer::Fields fields;
+			fields.temporalDetail = "on";
+			RecordingDemand demand;
+			RecordingProducts products;
+			PublishAll(products, 300);
+
+			TdHostConnection conn;
+			TdHostConnection::Frame f = FrameOf(fields, false, 300, demand, products);
+			f.picturePassConnected = true;
+			conn.OnFrame(f);
+
+			Assert::IsTrue(TdProducts::EngineRequested());
+			TdProducts::Snapshot publishedSnap{};
+			Assert::IsTrue(TdProducts::TryGetLiveSnapshot(publishedSnap),
+				L"SEAM-25: active TdHostConnection must publish live TdProducts::Snapshot");
+			Assert::IsTrue(publishedSnap.Of(VpSkeleton::kCodingEvidence).published,
+				L"SEAM-25: OnFrame live snapshot must publish kCodingEvidence");
+			Assert::IsTrue(publishedSnap.Of(VpSkeleton::kQualityPattern).published,
+				L"SEAM-25: OnFrame live snapshot must publish kQualityPattern");
+			// Before ApplyEntrancePicturePass runs, Deband (needs kTdMaps + kCodingEvidence) sees kCodingEvidence
+			// present and ONLY kTdMaps absent (proving ReadToday reads the live snapshot, not PlaceholderSnapshot).
+			const TdProducts::ReadResult prePassDeband = TdProducts::ReadToday(TdProducts::Consumer::Deband, f.timeUs);
+			Assert::AreEqual(1u << unsigned(TdProducts::IndexOf(VpSkeleton::kTdMaps)), prePassDeband.missingMask,
+				L"SEAM-25: ReadToday must read live published kCodingEvidence and report only kTdMaps absent before picture pass");
+			// Once the picture pass publishes kTdMaps + kRefinedField, ReadToday reports usable with zero fallback.
+			TdProducts::Snapshot fullSnap = publishedSnap;
+			fullSnap.entry[TdProducts::IndexOf(VpSkeleton::kTdMaps)] = { true, TdProducts::kMapsViewUnit, f.timeUs, 0 };
+			fullSnap.entry[TdProducts::IndexOf(VpSkeleton::kRefinedField)] = { true, TdProducts::kFieldRefineUnit, f.timeUs, 0 };
+			TdProducts::PublishLiveSnapshot(fullSnap);
+			const TdProducts::ReadResult liveRead = TdProducts::ReadToday(kAnyConsumer, f.timeUs);
+			Assert::IsTrue(liveRead.usable,
+				L"SEAM-25: ReadToday must see published live snapshot products as usable");
+			Assert::IsFalse(liveRead.fallback.engaged,
+				L"SEAM-25: usable live snapshot must not engage classical stand-in fallback");
+
+			conn.Release();
+			Assert::IsFalse(TdProducts::EngineRequested());
+			Assert::IsFalse(TdProducts::TryGetLiveSnapshot(publishedSnap),
+				L"SEAM-25: releasing last requesting host clears published live snapshot");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Seam09_14_GrainSplitFrameScopedAndOriginalLifecycleRelease)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Seam09_14_GrainSplitFrameScopedAndOriginalLifecycleRelease)
+		{
+			::GrainSplit::Gpu::VariantOwner owner;
+			const VpSkeleton::OwnerFill lumaFill = owner.MakeOwnerFill(1920, 1080);
+			const VpSkeleton::OwnerFill chromaFill = owner.MakeChromaOwnerFill(960, 540);
+			Assert::IsTrue(lumaFill.frameScoped, L"SEAM-14: P10 luma owner fill must set frameScoped = true");
+			Assert::IsTrue(chromaFill.frameScoped, L"SEAM-14: P10c chroma owner fill must set frameScoped = true");
+
+			::GrainSplit::LevelGpu::GrainLevelModule gm;
+			int fakeHost = 42;
+			::GrainSplit::LevelGpu::TemporalRuntimeConfig cfg;
+			cfg.mode = static_cast<::GrainLevel::GrainSeparationMode>(1);
+			gm.SetTemporalConfigForHost(&fakeHost, cfg);
+
+			::GrainSplit::LevelGpu::TemporalFrameOffer offer;
+			offer.nowMs = 16.6;
+			offer.sourceHz = 24.0;
+			offer.engineOn = true;
+			gm.OfferTemporalFrame(&fakeHost, 12u, offer);
+
+			std::shared_ptr<::GrainSplit::LevelGpu::TemporalRuntime> rt = gm.TemporalForHost(&fakeHost);
+			Assert::IsNotNull(rt.get());
+			Assert::IsTrue(rt->hasOffer);
+
+			RendererExtension::LifecycleFacts keepVpv;
+			keepVpv.host = &fakeHost;
+			keepVpv.kind = RendererExtension::Lifecycle::SettingsApplied;
+			keepVpv.code = 0;
+			gm.OnLifecycle(keepVpv);
+			Assert::IsTrue(rt->hasOffer,
+				L"negative control: SettingsApplied with code == 0 preserves VP-V temporal offer state");
+
+			RendererExtension::LifecycleFacts switchOrig;
+			switchOrig.host = &fakeHost;
+			switchOrig.kind = RendererExtension::Lifecycle::SettingsApplied;
+			switchOrig.code = 1;
+			gm.OnLifecycle(switchOrig);
+			Assert::IsFalse(rt->hasOffer,
+				L"SEAM-09: SettingsApplied with code != 0 immediately clears temporal host state on Original switch");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Seam01_02_06_08_11_HostConnectionPhasePassScratchExtraShedDvAndProcessBAsA)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Seam01_02_06_08_11_HostConnectionPhasePassScratchExtraShedDvAndProcessBAsA)
+		{
+			HostWarpCtx ctx;
+			constexpr int w = 64, h = 48;
+
+			std::vector<float> mainVals(static_cast<size_t>(w * h), 0.25f);
+			std::vector<float> phaseVals(static_cast<size_t>(w * h), 0.88f);
+			std::vector<float> chromaVals(static_cast<size_t>((w / 2) * (h / 2)), 0.50f);
+			HostTexGuard tMainY = UploadFloatTex(ctx.gpu, w, h, mainVals);
+			HostTexGuard tPhaseY = UploadFloatTex(ctx.gpu, w, h, phaseVals);
+			HostTexGuard tCb = UploadFloatTex(ctx.gpu, w / 2, h / 2, chromaVals);
+			HostTexGuard tCr = UploadFloatTex(ctx.gpu, w / 2, h / 2, chromaVals);
+
+			struct MemoHostDemand : public RecordingDemand
+			{
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				Vpv::Skeleton::FrameMemo MemoFor(const void* hKey, uint64_t s) override
+				{
+					++memoFor;
+					Vpv::Skeleton::FrameMemo fm;
+					fm.memo = memo;
+					fm.host = hKey;
+					fm.seq = s;
+					return fm;
+				}
+			};
+
+			VpvRenderer::Fields fields;
+			fields.temporalDetail = "on";
+			int hostTag = 77;
+			MemoHostDemand demand;
+			demand.memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			demand.memo->SetHost(&hostTag);
+			demand.memo->SetRenderThread(std::this_thread::get_id());
+
+			VpSkeleton::OwnerFill p15Fill;
+			p15Fill.frameScoped = true;
+			p15Fill.fill = [](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				const QualityPattern::FrameRole role = (req.seq == 11u)
+					? QualityPattern::FrameRole::Peak
+					: QualityPattern::FrameRole::NonReference;
+				const QualityPattern::Record r = TdHostTestSupport::P15Record(req.seq, role, true);
+				out.bytes.resize(sizeof(r));
+				std::memcpy(out.bytes.data(), &r, sizeof(r));
+				return true;
+			};
+			Assert::IsTrue(demand.memo->RegisterOwnerFill(VpSkeleton::kQualityPattern, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kQualityPattern), std::move(p15Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			pl_frame mainFrame{};
+			mainFrame.num_planes = 3;
+			mainFrame.planes[0].texture = tMainY.tex;
+			mainFrame.planes[0].components = 1;
+			mainFrame.planes[0].component_mapping[0] = 0;
+			mainFrame.planes[1].texture = tCb.tex;
+			mainFrame.planes[1].components = 1;
+			mainFrame.planes[1].component_mapping[0] = 1;
+			mainFrame.planes[2].texture = tCr.tex;
+			mainFrame.planes[2].components = 1;
+			mainFrame.planes[2].component_mapping[0] = 2;
+			mainFrame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			mainFrame.repr.levels = PL_COLOR_LEVELS_PC;
+			mainFrame.repr.bits.color_depth = 10;
+			mainFrame.repr.bits.sample_depth = 10;
+			mainFrame.crop = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
+
+			TdHostConnection conn;
+			TdHostConnection::Frame hf;
+			hf.settings = &fields;
+			hf.host = &hostTag;
+			hf.seq = 10u;
+			hf.width = w;
+			hf.height = h;
+			hf.sourceWidth = w;
+			hf.sourceHeight = h;
+			hf.picturePassConnected = true;
+			hf.demand = &demand;
+			conn.OnFrame(hf);
+			conn.ArmRenderContext(ctx.gpu, ctx.dispatch, mainFrame, nullptr, 24.0, false, nullptr);
+
+			Assert::IsTrue(conn.AllocatedGpuBytes() > 0u, L"ArmRenderContext must reserve GPU arena and persistent buffers");
+			{
+				const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+				uint64_t arenaExtraHeld = 0;
+				for (const auto& kv : snap.heldById)
+				{
+					if (kv.first == VpSkeleton::kUserScratchArenaExtra)
+						arenaExtraHeld = kv.second;
+				}
+				Assert::IsTrue(arenaExtraHeld > 0u, L"SEAM-08: kUserScratchArenaExtra must declare non-zero reserved arena bytes");
+			}
+
+			pl_frame outMain10{};
+			Assert::IsTrue(conn.ApplyEntrancePicturePass(
+				ctx.gpu, ctx.dispatch, mainFrame, outMain10, 10u, 1.0, 1.0, 0, false, false, nullptr));
+
+			pl_frame phaseFrame = mainFrame;
+			phaseFrame.planes[0].texture = tPhaseY.tex;
+			pl_frame outPhase10{};
+			Assert::IsTrue(conn.ApplyEntrancePicturePass(
+				ctx.gpu, ctx.dispatch, phaseFrame, outPhase10, 10u, 1.0, 1.0, 1, false, true, nullptr),
+				L"SEAM-01: perPictureOnly phase pass must succeed using scratch texture without overwriting codeRing");
+			const std::vector<float> phaseOutVals = DownloadFloatTex(ctx.gpu, outPhase10.planes[0].texture);
+			Assert::IsTrue(std::fabs(phaseOutVals[static_cast<size_t>(h / 2) * static_cast<size_t>(w) + static_cast<size_t>(w / 2)] - 0.88f) < 0.05f,
+				L"SEAM-01: perPictureOnly phase pass must unpack phaseFrame luma rather than reading cached mainFrame codeRing");
+
+			pl_frame outBAsA11{};
+			Assert::IsTrue(conn.ApplyEntrancePicturePass(
+				ctx.gpu, ctx.dispatch, mainFrame, outBAsA11, 11u, 1.0, 1.0, 2, false, false, nullptr),
+				L"SEAM-11: ProcessBAsA pass at seq=11 while input_.seq==10 must succeed with seq=11 products");
+			Assert::AreEqual(static_cast<uint64_t>(10u), conn.LastInput().seq,
+				L"SEAM-11: ProcessBAsA pass for seq=11 must preserve Frame A LastInput().seq == 10");
+
+			pl_frame dvFrame = mainFrame;
+			dvFrame.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+			pl_frame outDv{};
+			Assert::IsTrue(conn.ApplyEntrancePicturePass(
+				ctx.gpu, ctx.dispatch, dvFrame, outDv, 10u, 1.0, 1.0, 0, false, true, nullptr));
+			Assert::AreEqual(reinterpret_cast<uintptr_t>(tCb.tex), reinterpret_cast<uintptr_t>(outDv.planes[1].texture),
+				L"SEAM-02: Dolby Vision frame must bypass YCbCr chroma TD pass and preserve chroma plane 1 untouched");
+			Assert::AreEqual(reinterpret_cast<uintptr_t>(tCr.tex), reinterpret_cast<uintptr_t>(outDv.planes[2].texture),
+				L"SEAM-02: Dolby Vision frame must bypass YCbCr chroma TD pass and preserve chroma plane 2 untouched");
+
+			int planOwnerTag = 99;
+			ScopedGovernorPlanGuard planGuard(&planOwnerTag);
+			std::shared_ptr<VpSkeleton::GovernorPlan> shedPlan = std::make_shared<VpSkeleton::GovernorPlan>();
+			VpSkeleton::UserGrant shedGrant{};
+			shedGrant.id = VpSkeleton::kUserTemporalDetail;
+			shedGrant.bytes = 0u;
+			shedGrant.reduced = true;
+			shedGrant.shed = true;
+			shedPlan->grants.push_back(shedGrant);
+			VpSkeleton::VramUsers::Instance().SetGovernorPlan(&planOwnerTag, shedPlan);
+
+			FallbackCatalog::Decision shedFb{};
+			conn.ArmRenderContext(ctx.gpu, ctx.dispatch, mainFrame, nullptr, 24.0, false,
+				[&](const FallbackCatalog::Decision& d) { shedFb = d; });
+			Assert::AreEqual(static_cast<uint64_t>(0u), conn.AllocatedGpuBytes(),
+				L"SEAM-06: ArmRenderContext when shed must destroy persistent and arena GPU allocations");
+			Assert::IsTrue(shedFb.engaged, L"SEAM-06: shed must engage visible fallback");
+			{
+				const VpSkeleton::VramUsers::Snapshot snapShed = VpSkeleton::VramUsers::Instance().Take();
+				uint64_t tdHeldShed = 999u, arenaExtraShed = 0u;
+				for (const auto& kv : snapShed.heldById)
+				{
+					if (kv.first == VpSkeleton::kUserTemporalDetail) tdHeldShed = kv.second;
+					if (kv.first == VpSkeleton::kUserScratchArenaExtra) arenaExtraShed = kv.second;
+				}
+				Assert::AreEqual(static_cast<uint64_t>(0u), tdHeldShed,
+					L"SEAM-06: shed must re-declare kUserTemporalDetail heldBytes == 0 to prevent CB-B-4 holdLevel deadlock");
+				Assert::AreEqual(static_cast<uint64_t>(0u), arenaExtraShed,
+					L"SEAM-08: shed must withdraw kUserScratchArenaExtra");
+			}
+
+			conn.Release(ctx.gpu);
 		}
 	};
 }

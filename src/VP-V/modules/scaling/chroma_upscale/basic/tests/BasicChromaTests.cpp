@@ -547,17 +547,31 @@ namespace BasicChromaTestsNs
 
 			const uint64_t verBefore = VpSkeleton::VramUsers::Instance().Version();
 			uint64_t verDuring = verBefore;
+			pl_tex orphanOutTex = nullptr;
 			{
 				BasicChroma::Gpu::Module scopedMod;
-				pl_tex outTex = nullptr;
-				Assert::IsTrue(scopedMod.Apply(gpu, dev.dispatch, src, g, outTex));
+				Assert::IsTrue(scopedMod.Apply(gpu, dev.dispatch, src, g, orphanOutTex));
+				Assert::IsNotNull(orphanOutTex);
 				verDuring = VpSkeleton::VramUsers::Instance().Version();
 				Assert::IsTrue(verDuring > verBefore, L"Apply declares kUserBasicChroma to VramUsers");
-				// Release GPU texture before scope exit, then re-verify destructor withdraws any remaining declaration cleanly.
-				scopedMod.Release(gpu);
+				const auto snapDuring = VpSkeleton::VramUsers::Instance().Take();
+				bool presentDuring = false;
+				for (const auto& u : snapDuring.users)
+					if (u.id == VpSkeleton::kUserBasicChroma) presentDuring = true;
+				Assert::IsTrue(presentDuring, L"kUserBasicChroma must be active in VramUsers while Module is alive");
+				// Intentionally OMIT scopedMod.Release(gpu) so ~Module() itself must withdraw kUserBasicChroma!
 			}
 			const uint64_t verAfter = VpSkeleton::VramUsers::Instance().Version();
-			Assert::IsTrue(verAfter > verDuring, L"Release/destructor withdraws kUserBasicChroma from VramUsers");
+			Assert::IsTrue(verAfter > verDuring, L"~Module() without Release(gpu) must increment VramUsers version via Withdraw");
+			const auto snapAfter = VpSkeleton::VramUsers::Instance().Take();
+			for (const auto& u : snapAfter.users)
+				Assert::AreNotEqual(static_cast<int>(VpSkeleton::kUserBasicChroma), static_cast<int>(u.id),
+					L"~Module() must withdraw kUserBasicChroma from VramUsers::users");
+			for (uint16_t id : snapAfter.unpopulated)
+				Assert::AreNotEqual(static_cast<int>(VpSkeleton::kUserBasicChroma), static_cast<int>(id),
+					L"~Module() must withdraw kUserBasicChroma from VramUsers::unpopulated");
+			// Reclaim the intentionally un-Released pl_tex on our still-alive test WARP device so pl_gpu_destroy stays clean.
+			pl_tex_destroy(gpu, &orphanOutTex);
 			pl_tex_destroy(gpu, &src);
 		}
 	};

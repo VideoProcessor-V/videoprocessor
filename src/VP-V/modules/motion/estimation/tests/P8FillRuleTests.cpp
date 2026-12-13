@@ -425,5 +425,75 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1, dev.produced);
 			Assert::IsTrue(dev.targets[0].live);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LaneGapLabelsForAndPartialOnTimeFallbackServeCleanly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LaneGapLabelsForAndPartialOnTimeFallbackServeCleanly)
+		{
+			// 1. PROD-08 / TEST-20: GapWork (RunLane) + Seal + LabelsFor end-to-end when on-time P7 + kCameraFitField
+			//    live in a separate on-time SlotTable while the lag-bridge table has not received seq = 1 yet.
+			{
+				Setup onTimeSetup;
+				onTimeSetup.PublishP7(1);
+
+				CameraLinkTest::Rig emptyBridge{ 2, CameraLinkTest::SynthDims() };
+				emptyBridge.PublishInputs(1);
+				FakeDevice dev;
+				CameraLink::CameraLabelFill fill(*emptyBridge.table, *onTimeSetup.core.Link(), dev, emptyBridge.indicator.get());
+				fill.SetFieldSource(emptyBridge.FieldSource());
+				CameraLinkTest::TrySetP7Source(fill, CameraLinkTest::P7SourceOf(emptyBridge), 0);
+
+				// Negative control: before SetOnTimeSources, GapWork sees no ready P7 on emptyBridge.
+				Assert::IsFalse(fill.GapWork()->HasWork(), L"Negative control: no work before SetOnTimeSources");
+
+				fill.SetOnTimeSources(CameraLinkTest::P7SourceOf(onTimeSetup.rig), onTimeSetup.rig.FieldSource());
+				Assert::IsTrue(fill.GapWork()->HasWork(), L"GapWork must discover published on-time P7 + fit field");
+				fill.GapWork()->RunChunk(1000);
+				Assert::AreEqual(1, dev.produced, L"RunLane produces P8 into bridge P8 ring using on-time P7 + field");
+				Assert::IsFalse(dev.targets[0].live);
+				Assert::AreEqual(uint64_t(1), fill.Counters().lane.load());
+
+				const VpIndicator::Stamp st = emptyBridge.indicator->Seal(1);
+				const auto& res = emptyBridge.table->Resolve(1, st,
+					[&fill](const VpSkeleton::Node& n, uint64_t s, int live, VpAncestry::Header& h, uint32_t) {
+						return n.id == VpSkeleton::kP8CameraLabels ? fill.FillLive(s, live, h) : true;
+					});
+				const auto* p8 = Setup::Of(res, VpSkeleton::kP8CameraLabels);
+				Assert::IsTrue(p8 && p8->final == VpSkeleton::SealOutcome::Sealed && !p8->liveFilled,
+					L"Seal accepts ahead-lane P8 produced from on-time leases without running a second live fill");
+				CameraLink::CameraLabelsView view;
+				Assert::IsTrue(fill.LabelsFor(1, CameraLink::CameraConsumer::GrainMap, view),
+					L"LabelsFor must serve texture when P7 record lives in on-time table");
+				Assert::IsTrue(view.available && view.tex != nullptr);
+				Assert::AreEqual(1, dev.produced, L"No duplicate production at Seal or LabelsFor");
+			}
+
+			// 2. Partial on-time miss (on-time P7 published WITHOUT on-time fit field, while lag bridge has BOTH sealed):
+			//    FillLive must NOT get stuck with haveRec=true && haveField=false; it must fall back cleanly to the sealed lag bridge!
+			{
+				Setup partialOnTime(/*workerField=*/false);
+				partialOnTime.PublishP7(1);
+				partialOnTime.rig.table->Resolve(1, partialOnTime.rig.indicator->Seal(1),
+					[](const VpSkeleton::Node& n, uint64_t, int, VpAncestry::Header&, uint32_t) {
+						return n.id != VpSkeleton::kP8CameraLabels;
+					});
+
+				Setup fullBridge(/*workerField=*/true);
+				fullBridge.PublishP7(1);
+				fullBridge.fill.SetOnTimeSources(CameraLinkTest::P7SourceOf(partialOnTime.rig), partialOnTime.rig.FieldSource());
+				const auto& res = fullBridge.Seal(1);
+				const auto* p8 = Setup::Of(res, VpSkeleton::kP8CameraLabels);
+				Assert::IsTrue(p8 && p8->final == VpSkeleton::SealOutcome::Sealed && p8->liveFilled,
+					L"Partial on-time miss (missing on-time fit field) must fall back to sealed lag-bridge P7 + fit field");
+				Assert::AreEqual(1, fullBridge.device.produced);
+
+				// Negative control: when lag bridge ALSO lacks seq = 2, partial on-time P7 without fit field declines cleanly.
+				partialOnTime.PublishP7(2);
+				VpAncestry::Header hdrDecline{};
+				Assert::IsFalse(fullBridge.fill.FillLive(2, 0, hdrDecline),
+					L"Negative control: partial on-time P7 without fit field and empty bridge must decline");
+			}
+		}
 	};
 }

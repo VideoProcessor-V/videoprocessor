@@ -17,6 +17,8 @@
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/modules/scaling/rebase/RebasedPlanes.h>
+#include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
+#include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 
@@ -1423,6 +1425,297 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &rawLuma);
 			pl_tex_destroy(gpu, &rawChroma);
 			pl_dispatch_destroy(&dispatch);
+		}
+	};
+
+	TEST_CLASS(RebaseSeamAuditTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(SettingsAppliedOriginalClearsHostWhileVpvKeepsPublishedState)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SettingsAppliedOriginalClearsHostWhileVpvKeepsPublishedState)
+		{
+			VpRebase::OwnerFills::RegisterRebaseOwnerModule();
+			int hostFlip = 0;
+			int hostOther = 0;
+			const RebaseOwnerCleanupGuard guardFlip(&hostFlip);
+			const RebaseOwnerCleanupGuard guardOther(&hostOther);
+
+			pl_tex_t fakeLuma{};
+			fakeLuma.params.w = 960;
+			fakeLuma.params.h = 540;
+			pl_frame rebased{};
+			rebased.num_planes = 1;
+			rebased.planes[0].texture = &fakeLuma;
+			rebased.planes[0].components = 1;
+			rebased.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+
+			VpRebase::Decision d{};
+			d.seq = 41;
+			d.axis[VpRebase::kH].factor = 0.5;
+			d.axis[VpRebase::kH].from = 0.5;
+			d.axis[VpRebase::kH].weight = 1.0;
+			d.axis[VpRebase::kV] = d.axis[VpRebase::kH];
+
+			VpRebase::OwnerFills::PublishDecision(&hostFlip, d, 0.0, 0.0, 16666.0);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostFlip, 41, rebased, 0, 3u);
+			VpRebase::OwnerFills::PublishDecision(&hostOther, d, 0.0, 0.0, 16666.0);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostOther, 41, rebased, 0, 3u);
+
+			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip));
+			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostOther));
+
+			// Negative control: SettingsApplied with code == 0 (VP-V pathway) preserves published state.
+			RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, &hostFlip, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0.0, nullptr);
+			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip),
+				L"SEAM-09 negative control: VP-V SettingsApplied (code=0) must keep published rebased planes");
+
+			SkeletonMemo vpvMemo;
+			vpvMemo.SetHost(&hostFlip);
+			vpvMemo.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(vpvMemo.RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(vpvMemo.Acquire(kP0RebaseDecision, 41, AcquireForm::Cpu).Ok(),
+				L"SEAM-09 negative control: VP-V SettingsApplied (code=0) must keep published P0 decision");
+
+			// Live VP-V -> OriginalPathway switch: SettingsApplied with code != 0 clears hostFlip immediately.
+			RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::SettingsApplied, &hostFlip, nullptr, nullptr, nullptr, nullptr, 1, nullptr, 0.0, nullptr);
+			Assert::IsFalse(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostFlip),
+				L"SEAM-09: SettingsApplied (code=1 OriginalPathway) must clear published rebased planes on hostFlip");
+
+			SkeletonMemo origMemo;
+			origMemo.SetHost(&hostFlip);
+			origMemo.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(origMemo.RegisterOwnerFill(kP0RebaseDecision, AcquireForm::Cpu,
+				VpRebase::OwnerFills::kUnit, VpRebase::OwnerFills::MakeP0OwnerFill()) == SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(origMemo.Acquire(kP0RebaseDecision, 41, AcquireForm::Cpu).cause == AcquireCause::OwnerDeclined,
+				L"SEAM-09: SettingsApplied (code=1 OriginalPathway) must clear published P0 decision on hostFlip");
+
+			// Isolation control: unrelated hostOther remains intact.
+			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(41, 0, &fakeLuma, 960, 540, &hostOther),
+				L"SEAM-09 isolation control: unrelated hostOther must remain untouched");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AcquireSourceSetPassesChromaPlaneVariantKeyAndExtractsGpuIndexResource)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AcquireSourceSetPassesChromaPlaneVariantKeyAndExtractsGpuIndexResource)
+		{
+			int host = 0;
+			const RebaseOwnerCleanupGuard guard(&host);
+
+			pl_tex_t queuedLuma{};
+			queuedLuma.params.w = 1920;
+			queuedLuma.params.h = 1080;
+			pl_tex_t queuedChroma{};
+			queuedChroma.params.w = 960;
+			queuedChroma.params.h = 540;
+
+			Vpv::Capture::SourcePlaneSet offeredSet{};
+			offeredSet.seq = 88u;
+			offeredSet.planes = 2;
+			offeredSet.tex[0] = &queuedLuma;
+			offeredSet.tex[1] = &queuedChroma;
+			offeredSet.components[0] = 1;
+			offeredSet.components[1] = 2;
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&host, offeredSet));
+
+			std::vector<VariantKey> seenKeys;
+			OwnerFill realP13 = Vpv::Capture::SourcePlanes::MakeOwnerFill();
+			const auto innerFill = realP13.fill;
+			realP13.fill = [&, innerFill](const OwnerFillRequest& req, SkeletonMemo& m, OwnerFillOutput& out) -> bool {
+				seenKeys.push_back(req.variant);
+				const bool ok = innerFill(req, m, out);
+				if (ok && req.variant.plane == 2)
+				{
+					// Match queued SourceRing P13 chroma output contract (CaptureExtension.cpp:524):
+					// out.gpu.index = 1, out.gpu.resource = &queuedChroma, facts->planes = 1 (tex[1] absent on facts).
+					auto queuedFacts = std::make_shared<Vpv::Capture::SourcePlaneSet>(offeredSet);
+					queuedFacts->planes = 1;
+					queuedFacts->tex[1] = nullptr;
+					out.gpu.keepAlive = queuedFacts;
+					out.gpu.index = 1;
+					out.gpu.resource = &queuedChroma;
+				}
+				return ok;
+			};
+
+			SkeletonMemo memo;
+			memo.SetHost(&host);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuBudget(true, 1024u * 1024u);
+			Assert::IsTrue(memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, Vpv::Capture::SourcePlanes::kUnit, realP13) ==
+				SkeletonMemo::Registration::Registered);
+
+			const auto rLuma = VpRebase::RebasedPlanes::AcquireSourceSet(memo, &host, 88u, 0, 1, 0u, 0u);
+			Assert::IsTrue(rLuma.Ok(), L"SEAM-18: plane1=1 luma AcquireSourceSet must succeed");
+			Assert::IsTrue(rLuma.first == &queuedLuma, L"SEAM-18: plane1=1 extracts queuedLuma");
+			Assert::AreEqual(static_cast<size_t>(1), seenKeys.size());
+			Assert::AreEqual(uint8_t(0), seenKeys[0].plane, L"SEAM-18: plane1=1 uses default VariantKey{plane=0}");
+
+			const auto rChroma = VpRebase::RebasedPlanes::AcquireSourceSet(memo, &host, 88u, 0, 2, 0u, 0u);
+			Assert::IsTrue(rChroma.Ok(), L"SEAM-18: plane1=2 queued chroma AcquireSourceSet must succeed");
+			Assert::IsTrue(rChroma.first == &queuedChroma, L"SEAM-18: plane1=2 extracts queuedChroma from r.res.gpu");
+			Assert::AreEqual(static_cast<size_t>(2), seenKeys.size());
+			Assert::AreEqual(uint8_t(2), seenKeys[1].plane, L"SEAM-18: plane1=2 passes VariantKey{plane=2} to kP13SourceRing");
+
+			// Negative control: unserved plane1=3 declines cleanly.
+			const auto rMissing = VpRebase::RebasedPlanes::AcquireSourceSet(memo, &host, 88u, 0, 3, 0u, 0u);
+			Assert::IsFalse(rMissing.Ok(), L"SEAM-18 negative control: unserved plane1=3 must not succeed");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaCflGpuRejectsDolbyVisionIptAndAcquiresRebasedStageGrainVariants)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaCflGpuRejectsDolbyVisionIptAndAcquiresRebasedStageGrainVariants)
+		{
+			TargetLutGpuFixture dev;
+			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
+			pl_gpu const gpu = dev.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(dispatch);
+
+			const int w = 64, h = 32, cw = 32, ch = 16;
+			const pl_fmt fmtY = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			const pl_fmt fmtUv = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(fmtY != nullptr && fmtUv != nullptr);
+
+			std::vector<uint16_t> yData(static_cast<size_t>(w * h), uint16_t(512u << 6));
+			std::vector<uint16_t> uvData(static_cast<size_t>(cw * ch * 2), uint16_t(512u << 6));
+			pl_tex_params yTp{};
+			yTp.w = w; yTp.h = h; yTp.format = fmtY; yTp.sampleable = true; yTp.initial_data = yData.data();
+			pl_tex_params uvTp{};
+			uvTp.w = cw; uvTp.h = ch; uvTp.format = fmtUv; uvTp.sampleable = true; uvTp.initial_data = uvData.data();
+			pl_tex yTex = pl_tex_create(gpu, &yTp);
+			pl_tex uvTex = pl_tex_create(gpu, &uvTp);
+			Assert::IsTrue(yTex != nullptr && uvTex != nullptr);
+
+			int hostTag = 0;
+			struct Cleanup
+			{
+				ChromaUpscale::Gpu::CflModule* mod;
+				pl_gpu g;
+				pl_dispatch* d;
+				pl_tex* yt;
+				pl_tex* uvt;
+				const void* h;
+				~Cleanup()
+				{
+					if (mod) mod->Release(g);
+					if (uvt && *uvt) pl_tex_destroy(g, uvt);
+					if (yt && *yt) pl_tex_destroy(g, yt);
+					if (d && *d) pl_dispatch_destroy(d);
+					VpRebase::OwnerFills::ClearHost(h);
+					Vpv::Hub::RecordCurrentFrame(RendererExtension::FrameContext{});
+				}
+			};
+
+			ChromaUpscale::Gpu::CflModule cfl;
+			Cleanup cleanup{ &cfl, gpu, &dispatch, &yTex, &uvTex, &hostTag };
+
+			pl_frame src{};
+			src.num_planes = 2;
+			src.planes[0].texture = yTex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.planes[1].texture = uvTex;
+			src.planes[1].components = 2;
+			src.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			src.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.repr.bits.sample_depth = 16;
+			src.repr.bits.color_depth = 10;
+			src.repr.bits.bit_shift = 6;
+
+			ChromaUpscale::Gpu::Params gp;
+			gp.settings.mode = ChromaUpscale::Mode::Cfl;
+			gp.cfl.grainGuard = false;
+			gp.colorDepth = 10;
+
+			// 1. SEAM-02: PL_COLOR_SYSTEM_DOLBYVISION must be rejected before pl_color_system_is_ycbcr_like.
+			pl_frame dvOut{};
+			Assert::IsFalse(cfl.Apply(gpu, dispatch, src, gp, dvOut),
+				L"SEAM-02: ChromaCflGpu must reject PL_COLOR_SYSTEM_DOLBYVISION IPT planes");
+			Assert::IsTrue(HasText(cfl.LastError(), "Dolby Vision"),
+				L"SEAM-02: failure message must identify Dolby Vision IPT rejection");
+
+			// Same-input negative control: BT.2020 NC YCbCr on the exact same textures succeeds.
+			src.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
+			pl_frame yuvOut{};
+			Assert::IsTrue(cfl.Apply(gpu, dispatch, src, gp, yuvOut),
+				L"SEAM-02 negative control: BT.2020 NC YCbCr on identical planes must succeed");
+
+			// 2. RebasedStage propagation on kP10GrainSplit and kP10cGrainSplitChroma variant requests.
+			std::vector<VariantKey> seenP10Keys;
+			std::vector<VariantKey> seenP10cKeys;
+			auto registerRecordingGrainFills = [&](SkeletonMemo& m) {
+				m.SetHost(&hostTag);
+				m.SetRenderThread(std::this_thread::get_id());
+				m.SetGpuBudget(true, 16u * 1024u * 1024u);
+				OwnerFill f10;
+				f10.variantAxes = GrainSplit::Gpu::VariantOwner::ServedAxes();
+				f10.view = true;
+				f10.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput&) -> bool {
+					seenP10Keys.push_back(r.variant);
+					return false;
+				};
+				OwnerFill f10c;
+				f10c.variantAxes = GrainSplit::Gpu::VariantOwner::ChromaServedAxes();
+				f10c.view = true;
+				f10c.reserveFor = [](const VariantKey&) -> uint64_t { return 64u; };
+				f10c.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput&) -> bool {
+					seenP10cKeys.push_back(r.variant);
+					return false;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, GrainSplit::Gpu::kOwnerUnit, f10) ==
+					SkeletonMemo::Registration::Registered);
+				Assert::IsTrue(m.RegisterOwnerFill(kP10cGrainSplitChroma, AcquireForm::Gpu, GrainSplit::Gpu::kOwnerUnit, f10c) ==
+					SkeletonMemo::Registration::Registered);
+			};
+
+			RendererExtension::FrameContext fc{};
+			fc.host = &hostTag;
+			fc.seq = 301;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			Vpv::Hub::RecordCurrentFrame(fc);
+
+			// Negative control (unrebased): stage == 0, whole-plane cropW == cropH == 0.
+			{
+				SkeletonMemo nativeMemo;
+				registerRecordingGrainFills(nativeMemo);
+				ChromaUpscale::Gpu::Params guardParams = gp;
+				guardParams.cfl.grainGuard = true;
+				guardParams.seq = 301u;
+				guardParams.memo = &nativeMemo;
+				pl_frame tmp{};
+				(void)cfl.Apply(gpu, dispatch, src, guardParams, tmp);
+				Assert::AreEqual(static_cast<size_t>(1), seenP10Keys.size());
+				Assert::AreEqual(uint8_t(0), seenP10Keys[0].stage,
+					L"negative control: unrebased frame requests stage 0 on kP10GrainSplit");
+				Assert::AreEqual(0u, seenP10Keys[0].cropW);
+				Assert::AreEqual(0u, seenP10Keys[0].cropH);
+			}
+
+			// Positive case (rebased planes published for hostTag, seq=301): stage == RebasedStage(), whole-plane crop 0.
+			seenP10Keys.clear();
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostTag, 301u, src, 0, 1u);
+			{
+				SkeletonMemo rebasedMemo;
+				registerRecordingGrainFills(rebasedMemo);
+				ChromaUpscale::Gpu::Params guardParams = gp;
+				guardParams.cfl.grainGuard = true;
+				guardParams.seq = 301u;
+				guardParams.memo = &rebasedMemo;
+				pl_frame tmp{};
+				(void)cfl.Apply(gpu, dispatch, src, guardParams, tmp);
+				Assert::AreEqual(static_cast<size_t>(1), seenP10Keys.size());
+				Assert::AreEqual(VpRebase::OwnerFills::RebasedStage(), seenP10Keys[0].stage,
+					L"ChromaCflGpu must request RebasedStage() on kP10GrainSplit when rebased planes are published");
+				Assert::AreEqual(0u, seenP10Keys[0].cropW);
+				Assert::AreEqual(0u, seenP10Keys[0].cropH);
+			}
 		}
 	};
 }

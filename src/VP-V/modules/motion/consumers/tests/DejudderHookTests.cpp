@@ -6,6 +6,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraGuidanceGpu.h>
 #include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h>
 
 namespace VideoProcessorTest
 {
@@ -4430,6 +4431,187 @@ namespace VideoProcessorTest
 			pl_tex_destroy(gpu, &cachedTex);
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
+		}
+	};
+
+	TEST_CLASS(DejudderFastObjectHoldsSeam23Tests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(EightHoldSlotsCoverSubtitleAndFastObjectHoldsInBothWarpAndVectorField)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EightHoldSlotsCoverSubtitleAndFastObjectHoldsInBothWarpAndVectorField)
+		{
+			Assert::AreEqual(8, int(DejudderRendered::Geometry::kMaxHolds));
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			std::string log;
+			fixture.CaptureLog(&log);
+
+			const int width = 320, height = 192;
+			std::vector<float> cachedRgba(static_cast<size_t>(width) * height * 4u, 1.0f);
+			for (int y = 0; y < height; ++y)
+				for (int x = 0; x < width; ++x)
+				{
+					const float v = static_cast<float>((2000.0 + 120.0 * x + 80.0 * y) / 65535.0);
+					const size_t i = (static_cast<size_t>(y) * width + x) * 4u;
+					cachedRgba[i] = cachedRgba[i + 1] = cachedRgba[i + 2] = v;
+				}
+			pl_tex cachedTex = MakeFloatTexture(gpu, width, height, cachedRgba);
+
+			// Trusted camera pan field (+4, +2) source px -> extra shift 0.5 moves unheld pixels by (+2, +1)
+			// in both toNext = false (0.5 * (4, 2)) and toNext = true ((1 - 0.5) * (4, 2)).
+			InterpolatorField field;
+			MakeInterpolatorField(gpu, width, height, 1.0f,
+				[](int, int) { return std::array<float, 4>{ 4.0f, 2.0f, 1.0f, 0.0f }; }, field);
+
+			// 4 subtitle hold boxes (slots 0..3) + 4 fast-object hold boxes derived from FastObjectTrack capsules (slots 4..7),
+			// placed on 8 distinct 32x32 block-aligned tiles so every slot covers 2x2 sigma-delta 16-px blocks cleanly.
+			DejudderRendered::Geometry geo8;
+			geo8.sourceCrop = { 0.0f, 0.0f, static_cast<float>(width), static_cast<float>(height) };
+			geo8.targetCrop = geo8.sourceCrop;
+			const pl_rect2df subtitleRects[4] = {
+				{ 16.0f, 16.0f, 48.0f, 48.0f },
+				{ 80.0f, 16.0f, 112.0f, 48.0f },
+				{ 144.0f, 16.0f, 176.0f, 48.0f },
+				{ 208.0f, 16.0f, 240.0f, 48.0f },
+			};
+			for (int i = 0; i < 4; ++i)
+				geo8.holds[geo8.numHolds++] = subtitleRects[i];
+
+			const float foCentres[4][2] = {
+				{ 32.0f, 128.0f },
+				{ 96.0f, 128.0f },
+				{ 160.0f, 128.0f },
+				{ 224.0f, 128.0f },
+			};
+			for (int i = 0; i < 4; ++i)
+			{
+				FastObjects::FastObjectTrack trk;
+				trk.id = static_cast<uint32_t>(i + 1);
+				trk.state = FastObjects::ValidityState::Valid;
+				trk.cx = foCentres[i][0];
+				trk.cy = foCentres[i][1];
+				trk.radiusPx = 12.0f;
+				trk.disocclusionCapsule.x0 = trk.cx - 4.0f;
+				trk.disocclusionCapsule.y0 = trk.cy;
+				trk.disocclusionCapsule.x1 = trk.cx + 4.0f;
+				trk.disocclusionCapsule.y1 = trk.cy;
+				trk.disocclusionCapsule.radiusPx = 12.0f;
+				geo8.holds[geo8.numHolds++] = TrackHoldRect(trk, width, height);
+			}
+			Assert::AreEqual(8, geo8.numHolds);
+
+			// Negative-control geometry: capped at 4 holds (slots 0..3 only, fast-object holds 4..7 dropped).
+			DejudderRendered::Geometry geo4 = geo8;
+			geo4.numHolds = 4;
+
+			DejudderRendered::Warp warp(fixture.Log(), gpu, true);
+			DejudderRendered::VectorField vectorField(fixture.Log(), gpu, true);
+
+			pl_tex warped8 = nullptr, vecExtra8 = nullptr, vecNext8 = nullptr, vecExtra4 = nullptr;
+			Assert::IsTrue(warp.Run(cachedTex, field.field, field.trust, 0.25f, 0.5f, geo8, warped8),
+				ExtendedRangeGpuProbe::ToWide(warp.Error()).c_str());
+			Assert::IsTrue(vectorField.Run(field.field, field.trust, 0.25f, 0.5f, geo8, width, height, vecExtra8,
+				nullptr, nullptr, nullptr, /*toNext=*/false),
+				ExtendedRangeGpuProbe::ToWide(vectorField.Error()).c_str());
+			const std::vector<float> blocksExtra8 = DownloadTex(gpu, vecExtra8);
+
+			Assert::IsTrue(vectorField.Run(field.field, field.trust, 0.25f, 0.5f, geo8, width, height, vecNext8,
+				nullptr, nullptr, nullptr, /*toNext=*/true),
+				ExtendedRangeGpuProbe::ToWide(vectorField.Error()).c_str());
+			const std::vector<float> blocksNext8 = DownloadTex(gpu, vecNext8);
+
+			Assert::IsTrue(vectorField.Run(field.field, field.trust, 0.25f, 0.5f, geo4, width, height, vecExtra4,
+				nullptr, nullptr, nullptr, /*toNext=*/false),
+				ExtendedRangeGpuProbe::ToWide(vectorField.Error()).c_str());
+			const std::vector<float> blocksExtra4 = DownloadTex(gpu, vecExtra4);
+
+			const std::vector<float> pic8 = DownloadTex(gpu, warped8);
+			const int blocksX = (width + 15) / 16;
+
+			// Verify every one of the 8 hold slots (0..3 subtitle + 4..7 fast-object) holds A's pixel in Warp::Run
+			// AND zeros sigma-delta vectors in VectorField::Run for BOTH toNext = false and toNext = true,
+			// whereas the 4-slot negative control leaks pan vectors (+2, +1) into slots 4..7.
+			for (int slot = 0; slot < 8; ++slot)
+			{
+				const pl_rect2df r = geo8.holds[slot];
+				const int px = static_cast<int>(0.5f * (r.x0 + r.x1));
+				const int py = static_cast<int>(0.5f * (r.y0 + r.y1));
+				const double seenCode = pic8[(static_cast<size_t>(py) * width + px) * 4u] * 65535.0;
+				const double heldCode = 2000.0 + 120.0 * px + 80.0 * py;
+				Assert::IsTrue(std::fabs(seenCode - heldCode) < 30.0,
+					(L"Warp::Run must hold pixel in hold slot " + std::to_wstring(slot)).c_str());
+
+				const int bx = px / 16, by = py / 16;
+				const size_t bi = (static_cast<size_t>(by) * blocksX + bx) * 4u;
+				Assert::AreEqual(0.0f, blocksExtra8[bi], 0.01f,
+					(L"VectorField(toNext=false) must zero vx in hold slot " + std::to_wstring(slot)).c_str());
+				Assert::AreEqual(0.0f, blocksExtra8[bi + 1u], 0.01f,
+					(L"VectorField(toNext=false) must zero vy in hold slot " + std::to_wstring(slot)).c_str());
+				Assert::AreEqual(0.0f, blocksNext8[bi], 0.01f,
+					(L"VectorField(toNext=true) must zero vx in hold slot " + std::to_wstring(slot)).c_str());
+				Assert::AreEqual(0.0f, blocksNext8[bi + 1u], 0.01f,
+					(L"VectorField(toNext=true) must zero vy in hold slot " + std::to_wstring(slot)).c_str());
+
+				if (slot >= 4)
+				{
+					Assert::AreEqual(2.0f, blocksExtra4[bi], 0.02f,
+						L"negative control: 4-slot cap / missing fast-object hold leaks camera pan vx into sigma-delta vectors");
+					Assert::AreEqual(1.0f, blocksExtra4[bi + 1u], 0.02f,
+						L"negative control: 4-slot cap / missing fast-object hold leaks camera pan vy into sigma-delta vectors");
+				}
+			}
+
+			// Background unheld block (bx = 18, by = 5 -> centre (296, 88)) still carries full (+2, +1) motion vector.
+			const size_t bgIdx = (static_cast<size_t>(5) * blocksX + 18u) * 4u;
+			Assert::AreEqual(2.0f, blocksExtra8[bgIdx], 0.02f);
+			Assert::AreEqual(1.0f, blocksExtra8[bgIdx + 1u], 0.02f);
+			Assert::AreEqual(2.0f, blocksNext8[bgIdx], 0.02f);
+			Assert::AreEqual(1.0f, blocksNext8[bgIdx + 1u], 0.02f);
+
+			pl_tex_destroy(gpu, &cachedTex);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
+		}
+
+	private:
+		static pl_rect2df TrackHoldRect(const FastObjects::FastObjectTrack& trk, int w, int h)
+		{
+			const FastObjects::Capsule& cap = trk.disocclusionCapsule;
+			const float pad = (std::max)(trk.radiusPx, cap.radiusPx) + 4.0f;
+			pl_rect2df hr;
+			hr.x0 = (std::max)(0.0f, (std::min)(trk.cx, (std::min)(cap.x0, cap.x1)) - pad);
+			hr.y0 = (std::max)(0.0f, (std::min)(trk.cy, (std::min)(cap.y0, cap.y1)) - pad);
+			hr.x1 = (std::min)(static_cast<float>(w), (std::max)(trk.cx, (std::max)(cap.x0, cap.x1)) + pad);
+			hr.y1 = (std::min)(static_cast<float>(h), (std::max)(trk.cy, (std::max)(cap.y0, cap.y1)) + pad);
+			return hr;
+		}
+
+		static std::vector<float> DownloadTex(pl_gpu gpu, pl_tex t)
+		{
+			Assert::IsNotNull(t);
+			pl_gpu_finish(gpu);
+			const size_t texels = static_cast<size_t>(t->params.w) * t->params.h;
+			std::vector<float> out(texels * 4u, 0.0f);
+			pl_tex_transfer_params d{};
+			d.tex = t;
+			if (t->params.format->component_depth[0] == 32)
+			{
+				d.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d));
+			}
+			else
+			{
+				std::vector<uint16_t> halfs(texels * 4u);
+				d.ptr = halfs.data();
+				Assert::IsTrue(pl_tex_download(gpu, &d));
+				for (size_t i = 0; i < halfs.size(); ++i)
+					out[i] = HalfBits(halfs[i]);
+			}
+			return out;
 		}
 	};
 }

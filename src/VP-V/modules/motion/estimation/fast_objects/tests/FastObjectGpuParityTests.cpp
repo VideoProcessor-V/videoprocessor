@@ -562,14 +562,14 @@ namespace VideoProcessorTest
 			// Exact derived structural VRAM formula for default sparse mode (writeZMap=false, writeCellGrid=false):
 			//   compactBuf = (256 + 2) * 16 B = 4,128 B
 			//   stagingRing = 3 * 4,128 B = 12,384 B
-			//   noiseBuf = 16 B, cbParams = 272 B (includes +16 B chromaCfg[4])
-			//   total = 16,800 B (16.40625 KiB <= 32 KiB) at ANY resolution including 4K60!
+			//   noiseBuf = 16 B, cbParams = 304 B (includes chromaCfg[4], dirCfg[4], grainOriginCfg[4])
+			//   total = 16,832 B (16.4375 KiB <= 32 KiB) at ANY resolution including 4K60!
 			constexpr size_t kExpectedCompactBytes = static_cast<size_t>(kMaxActiveCells + 2u) * sizeof(GpuActiveCell);
 			constexpr size_t kExpectedTotalSparseVramBytes =
-				kExpectedCompactBytes * static_cast<size_t>(1 + FastObjectGpu::kStagingRingSlots) + 16u + 272u;
+				kExpectedCompactBytes * static_cast<size_t>(1 + FastObjectGpu::kStagingRingSlots) + 16u + 304u;
 			constexpr size_t kVramBudgetCapBytes = 32u * 1024u; // 32 KiB ceiling
 
-			Assert::AreEqual(static_cast<size_t>(16800u), kExpectedTotalSparseVramBytes);
+			Assert::AreEqual(static_cast<size_t>(16832u), kExpectedTotalSparseVramBytes);
 			Assert::AreEqual(static_cast<size_t>(0u), FastObjectGpu::EstimatedVramBytes(1920, 1080, false, false, false),
 				L"EstimatedVramBytes must be strictly 0 when enabled == false");
 			Assert::AreEqual(static_cast<size_t>(0u), FastObjectGpu::EstimatedVramBytes(0, 0, false, true, false),
@@ -1476,6 +1476,7 @@ namespace VideoProcessorTest
 			Config cfg;
 			cfg.enabled = true;
 			cfg.enableChromaResidual = false;
+			cfg.enableDirectionalStreakFilter = false; // Isolate pure 1-active-cell + 4-halo-cell hysteresis BFS
 			cfg.quantizationStepOverride = 1e-6;
 
 			ResidualInput tailIn;
@@ -2010,12 +2011,12 @@ namespace VideoProcessorTest
 
 			// 4K UHD stream: 3840x2160 source -> 1920x1080 half-res -> 480x270 = 129,600 cells.
 			// Area-scaled cap: clamp(ceil(129600 * 0.02), 256, 2048) = 2048!
-			// Expanded VRAM: (2048 + 2) * 16 B * (1 + 3) + 16 B + 272 B = 131,488 B (128.41 KiB <= 140 KiB)!
+			// Expanded VRAM: (2048 + 2) * 16 B * (1 + 3) + 16 B + 304 B = 131,520 B (128.44 KiB <= 140 KiB)!
 			const int hw = 1920;
 			const int hh = 1080;
 			const size_t n = static_cast<size_t>(hw) * static_cast<size_t>(hh);
-			constexpr size_t kBaseVramBytes = 16800u;
-			constexpr size_t kExpandedVramBytes = 131488u;
+			constexpr size_t kBaseVramBytes = 16832u;
+			constexpr size_t kExpandedVramBytes = 131520u;
 			constexpr size_t kMaxExpandedBudgetBytes = 140u * 1024u; // 140 KiB ceiling
 
 			Assert::AreEqual(kExpandedVramBytes, FastObjectGpu::EstimatedVramBytes(hw, hh, false, true, false, kMaxActiveCellsCeiling));
@@ -8516,6 +8517,172 @@ namespace VideoProcessorTest
 
 			gpu.Release();
 			Assert::AreEqual(static_cast<size_t>(0u), gpu.SweptCorridorMaskVramBytes());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Wave2ThinObjectContactCapsuleTruncationAndDirectionalChordGpuParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Wave2ThinObjectContactCapsuleTruncationAndDirectionalChordGpuParity)
+		{
+			using namespace FastObjects;
+
+			const GpuTestRig& rig = EnsureGpuTestRig();
+			Assert::IsTrue(rig.warp.available, L"WARP CS 5.0 backend must be available");
+
+			FastObjectGpu gpu;
+			FastObjectGpuUploader uploader;
+			std::string why;
+			Assert::IsTrue(gpu.Init(rig.warp.device.Get(), &why));
+			Assert::IsTrue(uploader.Init(rig.warp.device.Get(), &why));
+
+			const int hw = 192, hh = 360;
+			const size_t n = static_cast<size_t>(hw * hh);
+			const float grainSig = 0.01f;
+			const float diffSig = static_cast<float>(kSqrt2 * grainSig);
+
+			// 1. Thin 1-block P8 Label::Object racquet contact + attenuated capsule streak truncation recovery (CPU vs GPU 1:1 parity):
+			{
+				std::vector<float> prev(n, 0.35f), cur(n, 0.35f), next(n, 0.35f);
+				std::vector<float> cbPrev(n, 0.0f), cbCur(n, 0.0f), cbNext(n, 0.0f);
+				std::vector<float> crPrev(n, 0.0f), crCur(n, 0.0f), crNext(n, 0.0f);
+				// Attenuated horizontal capsule streak (peak ~4.8 sigma -> tauRel = 3.0 / 4.8 = 0.625 > 0.35 triggers CapsuleTruncationMoments!)
+				// centered at half-res (24..34, 24), source px (48..68, 48).
+				for (int y = 22; y <= 26; ++y)
+				{
+					const double dy = static_cast<double>(y - 24) / 2.2;
+					if (std::fabs(dy) >= 1.0) continue;
+					const float profile = static_cast<float>(std::sqrt(1.0 - dy * dy));
+					for (int x = 24; x <= 34; ++x)
+					{
+						const size_t idx = static_cast<size_t>(y * hw + x);
+						cur[idx] += 4.8f * diffSig * profile;
+						cbCur[idx] += 2.2f * diffSig * profile;
+						crCur[idx] -= 1.8f * diffSig * profile;
+					}
+				}
+				// Place a single 16x16 P8 Label::Object block (thin tennis racquet head, area = 256 px^2 << maxLargeObjArea!)
+				// adjacent at block (3, 2) -> source px [48..64, 32..48), touching 1-block dilated neighborhood of y=48.
+				const int gw = 24, gh = 45;
+				std::vector<uint8_t> labels(static_cast<size_t>(gw * gh), static_cast<uint8_t>(CameraModel::Label::Camera));
+				labels[2 * gw + 3] = static_cast<uint8_t>(CameraModel::Label::Object);
+
+				ResidualInput rin;
+				rin.lumaPrev = prev.data(); rin.lumaCur = cur.data(); rin.lumaNext = next.data();
+				rin.cbPrev = cbPrev.data(); rin.cbCur = cbCur.data(); rin.cbNext = cbNext.data();
+				rin.crPrev = crPrev.data(); rin.crCur = crCur.data(); rin.crNext = crNext.data();
+				rin.width = hw; rin.height = hh; rin.sourceScale = 2.0f;
+				rin.camPrevToCur = CameraModel::Params{}; rin.camCurToNext = CameraModel::Params{};
+				rin.camPrevUsable = true; rin.camNextUsable = true;
+				rin.uniformGrainSigma = grainSig;
+				rin.uniformChromaGrainSigma = grainSig;
+				rin.blockLabels = labels.data();
+				rin.guardGridW = gw; rin.guardGridH = gh; rin.guardBlockSrcPx = 16.0;
+
+				Config cfg;
+				cfg.enabled = true;
+				cfg.enableChromaResidual = true;
+
+				ResidualWorkspace cpuWs, gpuWs;
+				ResidualOutput cpuOut, gpuOut;
+				Assert::IsTrue(DetectFastObjectBlobs(cfg, rin, cpuWs, cpuOut));
+				Assert::AreEqual(1u, cpuOut.blobCount);
+				Assert::IsFalse(cpuOut.blobs[0].nearLargeObject, L"1-block thin racquet is NOT a large player silhouette");
+				Assert::IsTrue(cpuOut.blobs[0].nearObjectContact, L"CPU Stage A sets nearObjectContact next to thin racquet");
+
+				GpuResidualInput gpuIn;
+				Assert::IsTrue(uploader.Upload(rig.warp.context.Get(), cfg, rin, gpuIn, &why));
+				GpuReadbackResult rb;
+				Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), cfg, gpuIn, rb, 1));
+				Assert::IsTrue(ExtractBlobsFromGpuCells(cfg, rin, rb, gpuWs, gpuOut));
+				Assert::AreEqual(1u, gpuOut.blobCount);
+				Assert::AreEqual(cpuOut.blobs[0].nearLargeObject, gpuOut.blobs[0].nearLargeObject);
+				Assert::IsTrue(gpuOut.blobs[0].nearObjectContact, L"GPU Stage A must set nearObjectContact next to thin racquet");
+				Assert::AreEqual(cpuOut.blobs[0].radiusPx, gpuOut.blobs[0].radiusPx, 1e-4f,
+					L"GPU Stage A must apply CapsuleTruncationMoments radius restoration matching CPU 1:1");
+				Assert::AreEqual(cpuOut.blobs[0].flux, gpuOut.blobs[0].flux, 1e-4f,
+					L"GPU Stage A must apply CapsuleTruncationMoments luma flux restoration matching CPU 1:1");
+				Assert::AreEqual(cpuOut.blobs[0].chromaFlux, gpuOut.blobs[0].chromaFlux, 1e-4f,
+					L"GPU Stage A must apply CapsuleTruncationMoments chroma flux restoration matching CPU 1:1");
+			}
+
+			// 2. 10-Chord Directional Streak Matched Filter on GPU (both Luma-only TileFast & 3-DOF Chroma Tile16!) + Dipole Negative Control:
+			for (int mode = 0; mode < 2; ++mode)
+			{
+				const bool withChroma = (mode == 1);
+				std::vector<float> prev(n, 0.35f), cur(n, 0.35f), next(n, 0.35f);
+				std::vector<float> cbPrev(n, 0.0f), cbCur(n, 0.0f), cbNext(n, 0.0f);
+				std::vector<float> crPrev(n, 0.0f), crCur(n, 0.0f), crNext(n, 0.0f);
+				// Faint 8-sample diagonal streak across two 4x4 cells:
+				// Luma-only: 2.6 sigma/px (fails pixel 4.0, 4x4 box 2.6 < 4.0, 2x2 quad 2.6 < 4.235; passes 4-sample chord 5.20 > 4.432!).
+				// Chroma mode: isoluminant-leaning 1.2Y + 2.1Cb + 2.0Cr (chi2/px = 9.85 < seedChi2 19.6, 4x4 cellChi2 = 9.85 < 19.6,
+				// 2x2 quadChi2 = 9.85 < 21.8; 4-sample diagonal chord dChi2 = 4 * 9.85 = 39.4 > dirSeedChi2 23.6!).
+				for (int s = 0; s < 8; ++s)
+				{
+					const size_t idx = static_cast<size_t>((20 + s) * hw + (20 + s));
+					if (!withChroma)
+					{
+						cur[idx] += 2.6f * diffSig;
+					}
+					else
+					{
+						cur[idx] += 1.2f * diffSig;
+						cbCur[idx] += 2.1f * diffSig;
+						crCur[idx] += 2.0f * diffSig;
+					}
+				}
+				// Bipolar 1D horizontal court-line pan dipole inside same 4x4 cell (+2.8 sigma row adjacent to -2.8 sigma row):
+				for (int x = 40; x < 48; ++x)
+				{
+					cur[static_cast<size_t>(40 * hw + x)] += 2.8f * diffSig;
+					cur[static_cast<size_t>(41 * hw + x)] -= 2.8f * diffSig;
+				}
+
+				ResidualInput rin;
+				rin.lumaPrev = prev.data(); rin.lumaCur = cur.data(); rin.lumaNext = next.data();
+				if (withChroma)
+				{
+					rin.cbPrev = cbPrev.data(); rin.cbCur = cbCur.data(); rin.cbNext = cbNext.data();
+					rin.crPrev = crPrev.data(); rin.crCur = crCur.data(); rin.crNext = crNext.data();
+					rin.uniformChromaGrainSigma = grainSig;
+				}
+				rin.width = hw; rin.height = hh; rin.sourceScale = 2.0f;
+				rin.camPrevToCur = CameraModel::Params{}; rin.camCurToNext = CameraModel::Params{};
+				rin.camPrevUsable = true; rin.camNextUsable = true;
+				rin.uniformGrainSigma = grainSig;
+
+				Config offCfg;
+				offCfg.enabled = true;
+				offCfg.enableChromaResidual = withChroma;
+				offCfg.enableDirectionalStreakFilter = false;
+
+				GpuResidualInput gpuIn;
+				Assert::IsTrue(uploader.Upload(rig.warp.context.Get(), offCfg, rin, gpuIn, &why));
+				GpuReadbackResult rbOff;
+				Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), offCfg, gpuIn, rbOff, 10 + mode * 2));
+				Assert::AreEqual(0u, rbOff.totalActiveCells,
+					L"Negative control: with enableDirectionalStreakFilter=false, diluted diagonal streak triggers 0 GPU cells");
+
+				Config dirCfg = offCfg;
+				dirCfg.enableDirectionalStreakFilter = true;
+				ResidualWorkspace cpuWs, gpuWs;
+				ResidualOutput cpuOut, gpuOut;
+				Assert::IsTrue(DetectFastObjectBlobs(dirCfg, rin, cpuWs, cpuOut));
+				Assert::AreEqual(1u, cpuOut.blobCount);
+				Assert::IsTrue(cpuOut.dirStreakTriggeredCells >= 2u);
+
+				GpuReadbackResult rbOn;
+				Assert::IsTrue(gpu.RunSync(rig.warp.context.Get(), dirCfg, gpuIn, rbOn, 11 + mode * 2));
+				Assert::AreEqual(cpuOut.activeCells, rbOn.totalActiveCells,
+					L"GPU CS 5.0 10-chord directional filter must match CPU activeCells 1:1 while rejecting bipolar dipole");
+				Assert::IsTrue(ExtractBlobsFromGpuCells(dirCfg, rin, rbOn, gpuWs, gpuOut));
+				Assert::AreEqual(1u, gpuOut.blobCount);
+				Assert::AreEqual(cpuOut.dirStreakTriggeredCells, gpuOut.dirStreakTriggeredCells);
+				Assert::AreEqual(cpuOut.blobs[0].cx, gpuOut.blobs[0].cx, 0.05f);
+				Assert::AreEqual(cpuOut.blobs[0].cy, gpuOut.blobs[0].cy, 0.05f);
+			}
+
+			uploader.Release();
+			gpu.Release();
 		}
 	};
 }

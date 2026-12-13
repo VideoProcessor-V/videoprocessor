@@ -1176,16 +1176,16 @@ namespace FastObjectHostWiringTestsNs
 
 		TEST_METHOD(TdHostConnectionCropOriginOffsetAndNonFiniteGeometryGuards)
 		{
-			TdV2::TdHostConnection td;
 			RecordingDemand demand;
 			EmptyTdProducts products;
+			TdV2::TdHostConnection td;
 			VpvRenderer::Fields fields;
 			fields.temporalDetail = "on";
 
 			const int cellEdge = static_cast<int>(QualityPattern::kBlockGridCellEdge);
 
 			auto runCropped = [&](uint64_t seq, const FastObjectTrackSet& set,
-				int deliveredW, int deliveredH, float cropOriginX, float cropOriginY)
+				int deliveredW, int deliveredH, int sourceW, int sourceH, float cropOriginX, float cropOriginY)
 			{
 				TdV2::TdHostConnection::Frame f;
 				f.settings = &fields;
@@ -1194,8 +1194,8 @@ namespace FastObjectHostWiringTestsNs
 				f.seq = seq;
 				f.width = deliveredW;
 				f.height = deliveredH;
-				f.sourceWidth = 1920;
-				f.sourceHeight = 1080;
+				f.sourceWidth = sourceW;
+				f.sourceHeight = sourceH;
 				f.cropOriginX = cropOriginX;
 				f.cropOriginY = cropOriginY;
 				f.timeUs = static_cast<int64_t>(seq) * 16667;
@@ -1205,8 +1205,8 @@ namespace FastObjectHostWiringTestsNs
 				td.OnFrame(f);
 			};
 
-			// 1) Active crop-origin translation: full-source ball at (640, 400) with crop origin (320, 160)
-			//    must land at crop-relative (320, 240), NOT at un-offset (640, 400)!
+			// 1a) Crop-local delivered grid (sourceWidth/Height == 0): full-source ball at (640, 400) with crop origin (320, 160)
+			//     must land at crop-relative (320, 240), NOT at un-offset (640, 400)!
 			{
 				FastObjectTrackSet set;
 				set.hasFrame = true;
@@ -1215,7 +1215,7 @@ namespace FastObjectHostWiringTestsNs
 				set.tracks[0] = MakeValidLinearTrack(1u, 640.0f, 400.0f, 0.0f, 0.0f, 6.0f, 0.95f);
 				set.tracks[0].posSigmaPx = 0.5f;
 
-				runCropped(300u, set, 1280, 720, 320.0f, 160.0f);
+				runCropped(300u, set, 1280, 720, 0, 0, 320.0f, 160.0f);
 				Assert::IsTrue(td.LastInput().hasFastObjectMask);
 				const TdV2::CellMask& mask = td.LastInput().fastObjectMask;
 				const int relCx = static_cast<int>(640.0f - 320.0f) / cellEdge;
@@ -1227,6 +1227,16 @@ namespace FastObjectHostWiringTestsNs
 				Assert::AreEqual(0, static_cast<int>(mask.cells[static_cast<size_t>(rawCy) * mask.cellsW + rawCx]),
 					L"Un-offset full-frame cell must NOT be protected when cropOrigin is non-zero");
 
+				// 1b) Full-plane grid (SEAM-04, sourceWidth/Height = 1920x1080): full-source ball at (640, 400) stays at full-plane
+				//     (640, 400) without premature crop subtraction (sliced at target remap time).
+				runCropped(300u, set, 1280, 720, 1920, 1080, 320.0f, 160.0f);
+				Assert::IsTrue(td.LastInput().hasFastObjectMask);
+				const TdV2::CellMask& fullMask = td.LastInput().fastObjectMask;
+				Assert::AreEqual(1, static_cast<int>(fullMask.cells[static_cast<size_t>(rawCy) * fullMask.cellsW + rawCx]),
+					L"SEAM-04: full-plane grid keeps full-source ball at full-plane (640,400) without double offset");
+				Assert::AreEqual(0, static_cast<int>(fullMask.cells[static_cast<size_t>(relCy) * fullMask.cellsW + relCx]),
+					L"SEAM-04: full-plane grid must NOT subtract cropOrigin into (320,240)");
+
 				// Negative control: ball sitting inside the cropped-out top-left bar (48, 48) -> 0 cells in delivered crop.
 				FastObjectTrackSet outside;
 				outside.hasFrame = true;
@@ -1234,7 +1244,7 @@ namespace FastObjectHostWiringTestsNs
 				outside.count = 1u;
 				outside.tracks[0] = MakeValidLinearTrack(2u, 48.0f, 48.0f, 0.0f, 0.0f, 5.0f, 0.9f);
 				outside.tracks[0].posSigmaPx = 0.5f;
-				runCropped(301u, outside, 1280, 720, 320.0f, 160.0f);
+				runCropped(301u, outside, 1280, 720, 0, 0, 320.0f, 160.0f);
 				Assert::IsFalse(td.LastInput().hasFastObjectMask,
 					L"Ball entirely outside active crop must mark 0 cells inside delivered crop");
 			}
@@ -1257,7 +1267,7 @@ namespace FastObjectHostWiringTestsNs
 				nanSet.tracks[4].impulseX = kNan;
 				nanSet.tracks[4].impulseY = 250.0f;
 
-				runCropped(310u, nanSet, 1920, 1080, 0.0f, 0.0f);
+				runCropped(310u, nanSet, 1920, 1080, 1920, 1080, 0.0f, 0.0f);
 				Assert::IsFalse(td.LastInput().hasFastObjectMask,
 					L"All tracks with non-finite core/impulse geometry must be safely skipped");
 			}
@@ -1273,7 +1283,7 @@ namespace FastObjectHostWiringTestsNs
 				partial.tracks[0] = MakeValidLinearTrack(60u, 320.0f, 240.0f, 0.0f, 0.0f, 6.0f, 0.9f);
 				partial.tracks[0].disocclusionCapsule.x1 = kNan;
 
-				runCropped(311u, partial, 1920, 1080, kNan, kNan);
+				runCropped(311u, partial, 1920, 1080, 0, 0, kNan, kNan);
 				Assert::IsTrue(td.LastInput().hasFastObjectMask,
 					L"Valid ball disc must still be protected when capsule or cropOrigin is NaN");
 				const TdV2::CellMask& mask = td.LastInput().fastObjectMask;
@@ -1935,6 +1945,243 @@ namespace FastObjectHostWiringTestsNs
 			Vpv::MotionHost::PopulateInterpolatorFastObjects(&ts, 0.5f, mDisc, 300u, 0.0f, 0.0f);
 			Assert::AreEqual(0.0f, mDisc.fastObjects[0].halfAxisAlphaX, 1e-6f);
 			Assert::AreEqual(0.0f, mDisc.fastObjects[0].halfAxisAlphaY, 1e-6f);
+		}
+	};
+
+	TEST_CLASS(FastObjectP10gScaleAndCropSeam22Tests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(P10gStageAVarianceNormalizationAppliesQuarterHalfLumaFactorAndActiveCropGrid)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(P10gStageAVarianceNormalizationAppliesQuarterHalfLumaFactorAndActiveCropGrid)
+		{
+			// Ground truth: P10g reports full-res variance N_b = 64.0 codes^2 at 10-bit (fullCode = 1023).
+			// Stage A operates on kP1HalfLuma (2x2 box average of 4 full-res pixels -> 0.25x independent noise variance).
+			const double nbCodesSq = 64.0;
+			const double expectedStageAVar10 = 0.25 * nbCodesSq / (1023.0 * 1023.0);
+			const double actualStageAVar10 = NormalizeP10gVarianceForStageA(nbCodesSq, 10, 2.0);
+			Assert::AreEqual(expectedStageAVar10, actualStageAVar10, 1e-15);
+
+			// Negative control: unscaled full-res normalization inflates Stage A variance by 4x, and when
+			// FastObjectTracker multiplies Stage A grainVarMap by 4 to recover full-res variance, inflates full-res to 256 codes^2.
+			const double naiveFullResVar10 = nbCodesSq / (1023.0 * 1023.0);
+			Assert::AreEqual(4.0, naiveFullResVar10 / actualStageAVar10, 1e-12);
+			Assert::AreEqual(naiveFullResVar10, 4.0 * actualStageAVar10, 1e-15,
+				L"4x tracker full-res recovery on Stage A grainVarMap recovers exact 64 / 1023^2 full-res variance");
+
+			// 8-bit and 12-bit scaling follow 0.25 / fullCode^2.
+			Assert::AreEqual(0.25 * 16.0 / (255.0 * 255.0), NormalizeP10gVarianceForStageA(16.0, 8, 2.0), 1e-15);
+			Assert::AreEqual(0.25 * 256.0 / (4095.0 * 4095.0), NormalizeP10gVarianceForStageA(256.0, 12, 2.0), 1e-15);
+
+			// Cropped 1080p letterbox active rect {0, 140, 1920, 940} -> B = 16, origin = (0, 140), grid = 120 x 50 (not full 120 x 68).
+			int gw = 0, gh = 0, blockPx = 0, ox = 0, oy = 0;
+			DeriveP10gCpuGridForPicture(1920, 1080, CameraModel::Rect{ 0, 140, 1920, 940 }, gw, gh, blockPx, ox, oy);
+			Assert::AreEqual(16, blockPx);
+			Assert::AreEqual(0, ox);
+			Assert::AreEqual(140, oy);
+			Assert::AreEqual(120, gw);
+			Assert::AreEqual(50, gh);
+			Assert::IsTrue(gh != (1080 + 15) / 16, L"negative control: cropped letterbox grid height differs from full-frame height");
+
+			// > 2160p active crop (activeW = 3904 > 3840 or activeH = 2200 > 2160) -> B = 32 matching GrainLevelCpu.
+			int gwLarge = 0, ghLarge = 0, blockLarge = 0, oxLarge = 0, oyLarge = 0;
+			DeriveP10gCpuGridForPicture(4096, 2304, CameraModel::Rect{ 96, 52, 4000, 2252 },
+				gwLarge, ghLarge, blockLarge, oxLarge, oyLarge);
+			Assert::AreEqual(32, blockLarge);
+			Assert::AreEqual(96, oxLarge);
+			Assert::AreEqual(52, oyLarge);
+			Assert::AreEqual((3904 + 31) / 32, gwLarge);
+			Assert::AreEqual((2200 + 31) / 32, ghLarge);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CroppedP10gOriginAndQuarterScaleAlignCpuResidualAndLiveWarpHostConnection)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CroppedP10gOriginAndQuarterScaleAlignCpuResidualAndLiveWarpHostConnection)
+		{
+			// Part 1: Direct DetectFastObjectBlobs 3-frame triplet discrimination with cropped active rect {0, 64, 640, 296}
+			// and two negative controls (missing grainOriginSrcY and 4x variance inflation).
+			const int srcW = 640, srcH = 360;
+			const int p1W = srcW / 2, p1H = srcH / 2;
+			const CameraModel::Rect activePic{ 0, 64, 640, 296 };
+			int cropGw = 0, cropGh = 0, cropBlock = 0, cropOx = 0, cropOy = 0;
+			DeriveP10gCpuGridForPicture(srcW, srcH, activePic, cropGw, cropGh, cropBlock, cropOx, cropOy);
+			Assert::AreEqual(40, cropGw);
+			Assert::AreEqual(15, cropGh);
+			Assert::AreEqual(64, cropOy);
+
+			std::vector<float> prevHalf(static_cast<size_t>(p1W) * p1H, 0.35f);
+			std::vector<float> curHalf(static_cast<size_t>(p1W) * p1H, 0.35f);
+			std::vector<float> nextHalf(static_cast<size_t>(p1W) * p1H, 0.35f);
+			// Subtle mover across 3 frames at full-res y = 112 (cropped gy = (112 - 64)/16 = 3, unshifted gy = 112/16 = 7).
+			StampSoftDiskFloat(prevHalf, p1W, p1H, 216.0, 112.0, 3.5, 0.085f);
+			StampSoftDiskFloat(curHalf, p1W, p1H, 240.0, 112.0, 3.5, 0.085f);
+			StampSoftDiskFloat(nextHalf, p1W, p1H, 264.0, 112.0, 3.5, 0.085f);
+
+			// Spatially banded cropped P10g map: rows gy = 0..4 are clean (N_b = 16 codes^2), rows gy = 6..14 have heavy grain (N_b = 14400 codes^2).
+			std::vector<float> bandedStageAVar(static_cast<size_t>(cropGw) * cropGh, 0.0f);
+			std::vector<float> inflated4xVar(static_cast<size_t>(cropGw) * cropGh, 0.0f);
+			for (int gy = 0; gy < cropGh; ++gy)
+			{
+				const double nb = (gy <= 4) ? 16.0 : 14400.0;
+				const float vFixed = static_cast<float>(NormalizeP10gVarianceForStageA(nb, 10, 2.0));
+				const float vInflated = static_cast<float>(NormalizeP10gVarianceForStageA(625.0, 10, 2.0) * 4.0);
+				for (int gx = 0; gx < cropGw; ++gx)
+				{
+					bandedStageAVar[static_cast<size_t>(gy) * cropGw + gx] = vFixed;
+					inflated4xVar[static_cast<size_t>(gy) * cropGw + gx] = vInflated;
+				}
+			}
+
+			Config cfg;
+			cfg.enabled = true;
+			ResidualWorkspace ws;
+			ResidualOutput outFixed;
+			const ResidualInput inFixed = MakeResidualInput(prevHalf, curHalf, nextHalf, p1W, p1H, activePic,
+				bandedStageAVar, cropGw, cropGh, cropOx, cropOy);
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, inFixed, ws, outFixed));
+			Assert::IsTrue(outFixed.blobCount > 0u,
+				L"cropped grainOriginSrcY = 64 maps sy = 112 to clean row gy = 3 and detects the subtle mover");
+
+			// Negative control 1: omitting grainOriginSrcY (0 instead of 64) maps sy = 112 to noisy row gy = 7 and suppresses detection.
+			ResidualInput inNoOrigin = inFixed;
+			inNoOrigin.grainOriginSrcX = 0.0;
+			inNoOrigin.grainOriginSrcY = 0.0;
+			ResidualOutput outNoOrigin;
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, inNoOrigin, ws, outNoOrigin));
+			Assert::AreEqual(0u, outNoOrigin.blobCount,
+				L"negative control: without grainOriginSrcY subtraction, sy = 112 indexes noisy row gy = 7 and suppresses detection");
+
+			// Negative control 2: 4x inflated grain variance (unscaled full-res codes^2) suppresses a moderate-SNR mover that 0.25x detects.
+			std::vector<float> quarterScaleVar(static_cast<size_t>(cropGw) * cropGh,
+				static_cast<float>(NormalizeP10gVarianceForStageA(625.0, 10, 2.0)));
+			const ResidualInput inQuarter = MakeResidualInput(prevHalf, curHalf, nextHalf, p1W, p1H, activePic,
+				quarterScaleVar, cropGw, cropGh, cropOx, cropOy);
+			const ResidualInput inInflated = MakeResidualInput(prevHalf, curHalf, nextHalf, p1W, p1H, activePic,
+				inflated4xVar, cropGw, cropGh, cropOx, cropOy);
+			ResidualOutput outQuarter, outInflated;
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, inQuarter, ws, outQuarter));
+			Assert::IsTrue(DetectFastObjectBlobs(cfg, inInflated, ws, outInflated));
+			Assert::IsTrue(outQuarter.blobCount > 0u && outInflated.blobCount == 0u,
+				L"negative control: 4x variance inflation suppresses mover that 0.25x half-luma variance detects");
+
+			// Part 2: Live D3D11 WARP FastObjectHostConnection end-to-end with cropped SceneFacts & cropped kP10gGrainLevel byte count.
+			ComPtr<ID3D11Device> dev;
+			ComPtr<ID3D11DeviceContext> ctx;
+			Assert::IsTrue(CreateWarpDevice(dev, ctx), L"D3D11 WARP device must initialize");
+
+			const double dt = 1.0 / 60.0;
+			MockExternalDemand demand;
+			for (uint64_t seq = 1; seq <= 12; ++seq)
+			{
+				const double t = static_cast<double>(seq - 1);
+				MockFrameData fd = MakeSyntheticFrame(seq, srcW, srcH, dt, true,
+					120.0 + 12.0 * t, 180.0, 3.5, 12.0, 0.0, true, false);
+				// Active 2.39:1 letterbox crop in half-luma coordinates: [0, 32) x [320, 148) -> full-res {0, 64, 640, 296}.
+				fd.sf.valid = true;
+				fd.sf.rectFound = true;
+				fd.sf.rectX0 = 0u;
+				fd.sf.rectY0 = 32u;
+				fd.sf.rectX1 = static_cast<uint32_t>(p1W);
+				fd.sf.rectY1 = 148u;
+				// Repack P10g CPU payload to the EXACT cropped 40 x 15 active grid (600 blocks, NOT full-frame 40 x 23 = 920 blocks).
+				std::vector<GrainSplit::LevelCpu::BlockLevel> croppedLevels(static_cast<size_t>(cropGw) * cropGh);
+				for (size_t i = 0; i < croppedLevels.size(); ++i)
+				{
+					croppedLevels[i].nb = 64.0f;
+					croppedLevels[i].gate = 1.0f;
+					croppedLevels[i].retained = 0.0f;
+					croppedLevels[i].rho1 = 0.0f;
+				}
+				fd.p10gBytes = GrainSplit::LevelCpu::Pack(croppedLevels);
+				demand.SetFrame(seq, std::move(fd));
+			}
+
+			VpvRenderer::Fields settings;
+			settings.fastObjects = true;
+			FallbackRecorder fb;
+			int hostKey = 0;
+			FastObjectHostConnection conn;
+			int validTracksLocked = 0;
+			for (uint64_t seq = 1; seq <= 10; ++seq)
+			{
+				demand.SetHighestSealed((std::min<uint64_t>)(12u, seq + 3u));
+				demand.PublishWindow(seq, 3u);
+				FastObjectHostConnection::Frame f;
+				f.settings = &settings;
+				f.host = &hostKey;
+				f.seq = seq;
+				f.sourceWidth = srcW;
+				f.sourceHeight = srcH;
+				f.sourceBits = 10;
+				f.timestampSec = static_cast<double>(seq) * dt;
+				f.dtFromPrevSec = dt;
+				f.resyncGeneration = 1u;
+				f.pairVectorsValid = true;
+				f.device = dev.Get();
+				f.context = ctx.Get();
+				f.demand = &demand;
+				f.syncFallback = fb.Sink();
+				conn.OnFrame(f);
+
+				FastObjectTrackSet ts;
+				if (conn.TrackSetForFrame(seq, ts) && seq >= 6u && ts.diag.validTracks > 0u)
+					++validTracksLocked;
+				SimulateEndOfFramePresent(dev.Get(), ctx.Get());
+			}
+			conn.Release();
+			Assert::IsFalse(fb.IsEngaged(kFallbackNoiseId),
+				L"cropped kP10gGrainLevel CPU grid (40 x 15) must pass byte-count validation without engaging kFallbackNoiseId");
+			Assert::IsTrue(validTracksLocked >= 3,
+				L"live WARP FastObjectHostConnection must lock Valid fast-object track under cropped P10g grain map");
+		}
+
+	private:
+		static void StampSoftDiskFloat(std::vector<float>& img, int w, int h,
+			double cxSrc, double cySrc, double radSrc, float delta)
+		{
+			for (int y = 0; y < h; ++y)
+			{
+				const double sy = (static_cast<double>(y) + 0.5) * 2.0;
+				for (int x = 0; x < w; ++x)
+				{
+					const double sx = (static_cast<double>(x) + 0.5) * 2.0;
+					const double r = std::hypot(sx - cxSrc, sy - cySrc);
+					if (r <= radSrc + 1.0)
+					{
+						const float cov = static_cast<float>((std::min)(1.0, (std::max)(0.0, (radSrc + 1.0 - r) * 0.5)));
+						img[static_cast<size_t>(y) * w + x] += delta * cov;
+					}
+				}
+			}
+		}
+
+		static ResidualInput MakeResidualInput(const std::vector<float>& prevHalf, const std::vector<float>& curHalf,
+			const std::vector<float>& nextHalf, int p1W, int p1H, const CameraModel::Rect& activePic,
+			const std::vector<float>& grainVar, int grainW, int grainH, int originX, int originY)
+		{
+			ResidualInput in;
+			in.lumaPrev = prevHalf.data();
+			in.lumaCur = curHalf.data();
+			in.lumaNext = nextHalf.data();
+			in.width = p1W;
+			in.height = p1H;
+			in.sourceScale = 2.0f;
+			in.camPrevToCur = IdentityHomography();
+			in.camPrevToCur.type = CameraModel::ModelType::Translation;
+			in.camCurToNext = IdentityHomography();
+			in.camCurToNext.type = CameraModel::ModelType::Translation;
+			in.camPrevUsable = true;
+			in.camNextUsable = true;
+			in.picture = activePic;
+			in.grainVarMap = grainVar.data();
+			in.grainGridW = grainW;
+			in.grainGridH = grainH;
+			in.grainBlockSrcPx = 16.0;
+			in.grainOriginSrcX = static_cast<double>(originX);
+			in.grainOriginSrcY = static_cast<double>(originY);
+			return in;
 		}
 	};
 }

@@ -35,6 +35,8 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/modules/repair/temporal_detail/v2/TdV2GpuLateCarry.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -1509,7 +1511,7 @@ public:
 			WMsg("Luma persistent VRAM mismatch: alloc=%.0f vs MakeVramUserForConfig=%.0f",
 				static_cast<double>(allocLuma), static_cast<double>(estLumaOnly)).c_str());
 
-		// Verify MakeVramUserForConfig accounts for BOTH FP32 (RG32F) and Norm16 (RG16) RealTime 3-slot bandRing_ byte deltas:
+		// Verify MakeVramUserForConfig accounts for BOTH FP32 (RG32F) and Norm16 (RG16) RealTime kBandRingSlots bandRing_ byte deltas:
 		Config cfgRtNoRing = MakePreset(Preset::RealTime, Mode::On);
 		cfgRtNoRing.enableBandRingCache = false;
 		Config cfgRtFp32Ring = cfgRtNoRing;
@@ -1526,7 +1528,7 @@ public:
 		const uint64_t rtBytesNorm16Ring = TdV2GpuEngine::MakeVramUserForConfig(
 			w, h, DeliveredChromaFormat::Yuv420, ChromaSubsampling::Yuv420, cfgRtNorm16Ring, false, false).levels[1];
 
-		const uint64_t ringTexels = static_cast<uint64_t>(DelayBudget::kDesignDepth) * static_cast<uint64_t>(w * h + (w / 2) * (h / 2));
+		const uint64_t ringTexels = static_cast<uint64_t>(TdV2GpuEngine::kBandRingSlots) * static_cast<uint64_t>(w * h + (w / 2) * (h / 2));
 		Assert::AreEqual(ringTexels * VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RG32F),
 			rtBytesFp32Ring - rtBytesNoRing,
 			L"MakeVramUserForConfig RealTime FP32 bandRing_ byte delta mismatch");
@@ -3007,6 +3009,23 @@ public:
 				Assert::AreEqual(static_cast<uint64_t>(2u), go.bandRingWarpFallbackRefs,
 					L"Negative control: valid[0]==0u must route through warp->decompose fallback");
 			}
+
+			// (1d) Vertical shear across horizontal cell boundary (dy > 1.0 px on even-pel vy=2.0 for cy >= 2): must route through warp->decompose!
+			{
+				CellMotionField vShearMv = zeroMv;
+				for (int cy = 2; cy < ch; ++cy)
+					for (int cx = 0; cx < cw; ++cx)
+						vShearMv.vy[static_cast<size_t>(cy * cw + cx)] = 2.0;
+				FrameProcessInput ci; GpuFrameInput gi;
+				makeInputs(5, refA, refB, tRefA.tex, tRefB.tex, 100u, 101u, vShearMv, vShearMv, noH, noH, ci, gi);
+				GpuFrameOutput go{}; go.outputYTex = tOut.tex;
+				ag.arena.BeginFrame();
+				Assert::IsTrue(gpu4k.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, gi, go, &ag.arena));
+				Assert::AreEqual(static_cast<uint64_t>(0u), go.bandRingServedRefs,
+					L"Negative control: vertical cell-boundary shear > 1.0 px must NOT use pre-warp bandRing_");
+				Assert::AreEqual(static_cast<uint64_t>(2u), go.bandRingWarpFallbackRefs,
+					L"Negative control: vertical cell-boundary shear must route through warp->decompose fallback");
+			}
 		}
 
 		// (2) 4K60 with FP32 bands (enableNorm16RealTimeBands = false): exact <= 1e-3 CPU/GPU parity on static, moving & homography,
@@ -3063,4 +3082,286 @@ public:
 	}
 };
 
+
+TEST_CLASS(TdV2SeamAuditRegressionTests)
+{
+private:
+	static TdV2Pass3RedNs::TexGuard UploadRgba32Tex(pl_gpu gpu, int w, int h, const std::vector<float>& vals)
+	{
+		pl_tex_params tp{};
+		tp.w = w;
+		tp.h = h;
+		tp.format = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+		tp.sampleable = true;
+		tp.storable = false;
+		tp.host_writable = true;
+		tp.host_readable = false;
+		pl_tex t = pl_tex_create(gpu, &tp);
+		Assert::IsNotNull(t, L"UploadRgba32Tex create failed");
+		pl_tex_transfer_params x{};
+		x.tex = t;
+		x.ptr = const_cast<float*>(vals.data());
+		Assert::IsTrue(pl_tex_upload(gpu, &x), L"UploadRgba32Tex upload failed");
+		return TdV2Pass3RedNs::TexGuard(gpu, t);
+	}
+
+public:
+	BEGIN_TEST_METHOD_ATTRIBUTE(Seam03_LateCarryAcceptsThreeTileMotionAtlasSlot2AndMatchesSingleTile)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Seam03_LateCarryAcceptsThreeTileMotionAtlasSlot2AndMatchesSingleTile)
+	{
+		using namespace TdV2Pass3RedNs;
+		WarpContext ctx;
+		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
+		const int cw = w / cellPx, ch = h / cellPx;
+
+		TdV2Plane prevClean(w, h, 0.0), prevDelta(w, h, 0.0), curClean(w, h, 0.0);
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				prevClean.at(x, y) = 400.0 + 30.0 * std::sin(0.25 * static_cast<double>(x)) + 20.0 * std::cos(0.20 * static_cast<double>(y));
+				prevDelta.at(x, y) = 6.0 * std::sin(0.35 * static_cast<double>(x) + 0.15 * static_cast<double>(y));
+			}
+		}
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				const int sx = (std::max)(0, (std::min)(w - 1, x - 2));
+				curClean.at(x, y) = prevClean.at(sx, y);
+			}
+		}
+
+		TexGuard tPrevClean = UploadR32Tex(ctx.gpu, prevClean);
+		TexGuard tPrevDelta = UploadR32Tex(ctx.gpu, prevDelta);
+		TexGuard tCurClean = UploadR32Tex(ctx.gpu, curClean);
+		TexGuard tOut1 = CreateStorableTex(ctx.gpu, w, h, VpSkeleton::TexFormat::R32F);
+		TexGuard tOut3 = CreateStorableTex(ctx.gpu, w, h, VpSkeleton::TexFormat::R32F);
+		TexGuard tOutBad = CreateStorableTex(ctx.gpu, w, h, VpSkeleton::TexFormat::R32F);
+
+		std::vector<float> mv1(static_cast<size_t>(cw * ch) * 4u, 0.0f);
+		std::vector<float> mm1(static_cast<size_t>(cw * ch) * 4u, 0.0f);
+		for (int i = 0; i < cw * ch; ++i)
+		{
+			mv1[static_cast<size_t>(i) * 4u + 0u] = -2.0f;
+			mv1[static_cast<size_t>(i) * 4u + 1u] = 0.0f;
+			mm1[static_cast<size_t>(i) * 4u + 0u] = static_cast<float>(static_cast<int>(RegionMotionClass::Camera));
+			mm1[static_cast<size_t>(i) * 4u + 1u] = 1.0f;
+		}
+		TexGuard tMv1 = UploadRgba32Tex(ctx.gpu, cw, ch, mv1);
+		TexGuard tMm1 = UploadRgba32Tex(ctx.gpu, cw, ch, mm1);
+
+		const int atlasW = 3 * cw;
+		std::vector<float> mv3(static_cast<size_t>(atlasW * ch) * 4u, 0.0f);
+		std::vector<float> mm3(static_cast<size_t>(atlasW * ch) * 4u, 0.0f);
+		for (int cy = 0; cy < ch; ++cy)
+		{
+			for (int cx = 0; cx < cw; ++cx)
+			{
+				for (int badTile = 0; badTile < 2; ++badTile)
+				{
+					const size_t bi = (static_cast<size_t>(cy) * static_cast<size_t>(atlasW) + static_cast<size_t>(badTile * cw + cx)) * 4u;
+					mv3[bi + 0u] = 28.0f;
+					mv3[bi + 1u] = -24.0f;
+					mm3[bi + 0u] = 0.0f;
+					mm3[bi + 1u] = 0.0f;
+				}
+				const size_t si = (static_cast<size_t>(cy) * static_cast<size_t>(atlasW) + static_cast<size_t>(2 * cw + cx)) * 4u;
+				mv3[si + 0u] = -2.0f;
+				mv3[si + 1u] = 0.0f;
+				mm3[si + 0u] = static_cast<float>(static_cast<int>(RegionMotionClass::Camera));
+				mm3[si + 1u] = 1.0f;
+			}
+		}
+		TexGuard tMv3 = UploadRgba32Tex(ctx.gpu, atlasW, ch, mv3);
+		TexGuard tMm3 = UploadRgba32Tex(ctx.gpu, atlasW, ch, mm3);
+
+		std::vector<float> mv2(static_cast<size_t>(2 * cw * ch) * 4u, 0.0f);
+		TexGuard tMv2 = UploadRgba32Tex(ctx.gpu, 2 * cw, ch, mv2);
+		TexGuard tMm2 = UploadRgba32Tex(ctx.gpu, 2 * cw, ch, mv2);
+
+		TdV2GpuLateCarryController lc1, lc3, lcBad;
+		Assert::IsTrue(lc1.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
+		Assert::IsTrue(lc3.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
+		Assert::IsTrue(lcBad.OnOnTimeFrameGpu(ctx.gpu, ctx.dispatch, 1u, tPrevDelta.tex, tPrevClean.tex));
+
+		GpuLateCarryInput in1{};
+		in1.seq = 2u;
+		in1.curCleanTex = tCurClean.tex;
+		in1.motionVecTex = tMv1.tex;
+		in1.motionMetaTex = tMm1.tex;
+		in1.stepTotalVar = 64.0;
+		in1.cellPx = cellPx;
+		const GpuLateCarryDecision d1 = lc1.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in1, tOut1.tex);
+		Assert::IsTrue(d1.carried && !d1.expired, L"Single-tile late carry baseline must carry");
+
+		GpuLateCarryInput in3 = in1;
+		in3.motionVecTex = tMv3.tex;
+		in3.motionMetaTex = tMm3.tex;
+		const GpuLateCarryDecision d3 = lc3.OnLateFrameGpu(ctx.gpu, ctx.dispatch, in3, tOut3.tex);
+		Assert::IsTrue(d3.carried && !d3.expired, L"SEAM-03: 3-tile motion atlas must be accepted for late carry");
+
+		const TdV2Plane outP1 = DownloadR32Tex(ctx.gpu, tOut1.tex);
+		const TdV2Plane outP3 = DownloadR32Tex(ctx.gpu, tOut3.tex);
+		Assert::IsTrue(RmsPlaneDiff(outP3, TdV2Plane(w, h, 0.0), 8, 8, w - 8, h - 8) > 0.5,
+			L"SEAM-03: carried delta from slot 2 must be non-zero");
+		Assert::IsTrue(MaxAbsPlaneDiff(outP1, outP3) <= 1e-5,
+			L"SEAM-03: 3-tile atlas carry slot 2 must match 1-tile bit-for-bit without reading poisoned tile 0");
+
+		GpuLateCarryInput inBad = in1;
+		inBad.motionVecTex = tMv2.tex;
+		inBad.motionMetaTex = tMm2.tex;
+		const GpuLateCarryDecision dBad = lcBad.OnLateFrameGpu(ctx.gpu, ctx.dispatch, inBad, tOutBad.tex);
+		Assert::IsFalse(dBad.carried, L"negative control: 2*cw mismatched motion atlas width must fail closed");
+		Assert::IsTrue(dBad.expired);
+
+		lc1.Reset(ctx.gpu);
+		lc3.Reset(ctx.gpu);
+		lcBad.Reset(ctx.gpu);
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(Seam10_RingWarpCommutatorRejectsPrepackedGpuMotionAndSubpixelCamera)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Seam10_RingWarpCommutatorRejectsPrepackedGpuMotionAndSubpixelCamera)
+	{
+		using namespace TdV2Pass3RedNs;
+		WarpContext ctx;
+		constexpr int w = 64, h = 48, cellPx = kCanonicalBlockPx;
+		const int cw = w / cellPx, ch = h / cellPx;
+		const CellMotionField zeroMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+		const TdV2Plane refA = SampleMasterGrid(w, h, 0.0, 0.0);
+		const TdV2Plane refB = AddUniformDither(refA, 1.0, 7001u);
+		const TdV2Plane curVal = DegradeValley(refA, 12.0, 7002u);
+
+		TexGuard tRefA = UploadR32Tex(ctx.gpu, refA);
+		TexGuard tRefB = UploadR32Tex(ctx.gpu, refB);
+		TexGuard tCur = UploadR32Tex(ctx.gpu, curVal);
+		TexGuard tOut = CreateStorableTex(ctx.gpu, w, h, VpSkeleton::TexFormat::R32F);
+
+		std::vector<float> zeroAtlasVec(static_cast<size_t>(3 * cw * ch) * 4u, 0.0f);
+		std::vector<float> validAtlasMeta(static_cast<size_t>(3 * cw * ch) * 4u, 0.0f);
+		for (int i = 0; i < 3 * cw * ch; ++i)
+			validAtlasMeta[static_cast<size_t>(i) * 4u + 1u] = 1.0f;
+		TexGuard tPrepackedVec = UploadRgba32Tex(ctx.gpu, 3 * cw, ch, zeroAtlasVec);
+		TexGuard tPrepackedMeta = UploadRgba32Tex(ctx.gpu, 3 * cw, ch, validAtlasMeta);
+
+		Config cfg = MakePreset(Preset::RealTime, Mode::On);
+		cfg.enableBandRingCache = true;
+		cfg.enableNorm16RealTimeBands = false;
+		cfg.enableCarryForward = false;
+
+		ArenaGuard ag(ctx.gpu);
+		Assert::IsTrue(ag.arena.Reserve(VpSkeleton::PlanArena(
+			TdV2GpuEngine::ArenaRequestsForConfig(ctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+		LumaGpuGuard gEng(ctx.gpu, cfg);
+
+		Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 500u, tRefA.tex, ActiveRect::Full(w, h), 10, &ag.arena));
+		Assert::IsTrue(gEng.eng.PrecomputeBandRingFrame(ctx.gpu, ctx.dispatch, 501u, tRefB.tex, ActiveRect::Full(w, h), 10, &ag.arena));
+
+		auto buildBaseInput = [&](uint64_t seq) -> GpuFrameInput {
+			GpuFrameInput gi{};
+			gi.seq = seq;
+			gi.w = w;
+			gi.h = h;
+			gi.receivedYTex = tCur.tex;
+			gi.cleanYTex = tCur.tex;
+			gi.hasCleanSplit = true;
+			gi.activeRect = ActiveRect::Full(w, h);
+			gi.hasStepPrior = true;
+			gi.estimatedStepDelta = 12.0;
+			gi.prevPeak.cleanTex = tRefA.tex;
+			gi.prevPeak.cleanSeq = 500u;
+			gi.prevPeak.motion = &zeroMv;
+			gi.nextPeak.cleanTex = tRefB.tex;
+			gi.nextPeak.cleanSeq = 501u;
+			gi.nextPeak.motion = &zeroMv;
+			return gi;
+		};
+
+		{
+			GpuFrameInput giId = buildBaseInput(1u);
+			const double idVals[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
+			giId.prevPeak.SetCameraHomography(idVals, true);
+			giId.nextPeak.SetCameraHomography(idVals, true);
+			GpuFrameOutput goId{};
+			goId.outputYTex = tOut.tex;
+			ag.arena.BeginFrame();
+			Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giId, goId, &ag.arena));
+			Assert::AreEqual(static_cast<uint64_t>(2u), goId.bandRingServedRefs,
+				L"Exact zero-shift identity camera + CPU zero motion must be served from bandRing_");
+			Assert::AreEqual(static_cast<uint64_t>(0u), goId.bandRingWarpFallbackRefs);
+		}
+
+		{
+			GpuFrameInput giPrepacked = buildBaseInput(2u);
+			giPrepacked.motionVecTex = tPrepackedVec.tex;
+			giPrepacked.motionMetaTex = tPrepackedMeta.tex;
+			GpuFrameOutput goPrepacked{};
+			goPrepacked.outputYTex = tOut.tex;
+			ag.arena.BeginFrame();
+			Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giPrepacked, goPrepacked, &ag.arena));
+			Assert::AreEqual(static_cast<uint64_t>(0u), goPrepacked.bandRingServedRefs,
+				L"SEAM-10: prepacked GPU motionVecTex/motionMetaTex must NEVER bypass warp via bandRing_");
+			Assert::AreEqual(static_cast<uint64_t>(2u), goPrepacked.bandRingWarpFallbackRefs);
+		}
+
+		{
+			GpuFrameInput giSubpx = buildBaseInput(3u);
+			const double subpxVals[9] = { 1.0, 0.0, 0.25, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0 };
+			giSubpx.prevPeak.SetCameraHomography(subpxVals, true);
+			const double projVals[9] = { 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1e-4, 0.0, 1.0 };
+			giSubpx.nextPeak.SetCameraHomography(projVals, true);
+			GpuFrameOutput goSubpx{};
+			goSubpx.outputYTex = tOut.tex;
+			ag.arena.BeginFrame();
+			Assert::IsTrue(gEng.eng.ProcessFrameGpu(ctx.gpu, ctx.dispatch, giSubpx, goSubpx, &ag.arena));
+			Assert::AreEqual(static_cast<uint64_t>(0u), goSubpx.bandRingServedRefs,
+				L"SEAM-10: subpixel translation h[2] and projective h[6] must route through warp->decompose");
+			Assert::AreEqual(static_cast<uint64_t>(2u), goSubpx.bandRingWarpFallbackRefs);
+		}
+	}
+
+	BEGIN_TEST_METHOD_ATTRIBUTE(Seam13_ParamSsboPoolBeginRenderFramePreservesThreeFrameRingAcrossRepeatedCalls)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Seam13_ParamSsboPoolBeginRenderFramePreservesThreeFrameRingAcrossRepeatedCalls)
+	{
+		using namespace TdV2Pass3RedNs;
+		WarpContext ctx;
+		VpvGpu::ParamSsboPool pool;
+
+		pool.BeginRenderFrame(10u);
+		const pl_buf b0 = pool.Acquire(ctx.gpu, 256u);
+		Assert::IsNotNull(b0);
+
+		for (int subPass = 0; subPass < 5; ++subPass)
+			pool.BeginRenderFrame(10u);
+		const pl_buf b1 = pool.Acquire(ctx.gpu, 256u);
+		Assert::IsNotNull(b1);
+		Assert::AreNotEqual(reinterpret_cast<uintptr_t>(b0), reinterpret_cast<uintptr_t>(b1),
+			L"SEAM-13: repeated BeginRenderFrame with identical renderKey must not advance frameGen_ or recycle b0");
+
+		pool.BeginRenderFrame(11u);
+		const pl_buf b2 = pool.Acquire(ctx.gpu, 256u);
+		Assert::AreNotEqual(reinterpret_cast<uintptr_t>(b0), reinterpret_cast<uintptr_t>(b2),
+			L"SEAM-13: 1 frame later (gen delta < 3), b0 remains protected");
+
+		pool.BeginRenderFrame(12u);
+		const pl_buf b3 = pool.Acquire(ctx.gpu, 256u);
+		Assert::AreNotEqual(reinterpret_cast<uintptr_t>(b0), reinterpret_cast<uintptr_t>(b3),
+			L"SEAM-13: 2 frames later (gen delta < 3), b0 remains protected");
+
+		pool.BeginRenderFrame(13u);
+		const pl_buf bReuse = pool.Acquire(ctx.gpu, 256u);
+		Assert::IsNotNull(bReuse);
+		Assert::AreEqual(reinterpret_cast<uintptr_t>(b0), reinterpret_cast<uintptr_t>(bReuse),
+			L"negative control: after 3 distinct renderKey frames (10 -> 13), b0 is eligible for reuse");
+
+		pool.Destroy(ctx.gpu);
+	}
+};
 } // namespace Tests

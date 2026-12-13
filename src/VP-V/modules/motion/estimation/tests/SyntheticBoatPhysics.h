@@ -83,5 +83,23 @@ namespace BoatPhysics
 		uWavePx = dtSec * (fPx / Z) * (dXdT - ((xPx - cx) / fPx) * dZdT);
 		vWavePx = dtSec * (-dy / Z) * dZdT;
 	}
+	// Picture-centred helper matching CameraModel::BlockCentre / ComposeRotation3D conventions:
+	// `x`, `y` are picture-centred source px (origin at `picture.CentreX(), picture.CentreY()`).
+	inline void MarineHorizonFlowCenteredPx(double x, double y, const CameraModel::Rect& picture,
+		double wx, double wy, double wz, double horizonTopLeftYPx, double fPx,
+		double camHeightM, double tSec, double dtSec, double swellBiasMps,
+		double& outDx, double& outDy, double* cameraOnlyDx = nullptr, double* cameraOnlyDy = nullptr)
+	{
+		const Mat3 H = PureRotationHomography(wx, wy, wz, fPx, 0.0, 0.0);
+		double camDx = 0.0, camDy = 0.0;
+		ApplyHomographyDelta(H, x, y, camDx, camDy);
+		if (cameraOnlyDx != nullptr) *cameraOnlyDx = camDx;
+		if (cameraOnlyDy != nullptr) *cameraOnlyDy = camDy;
+		double waveDx = 0.0, waveDy = 0.0;
+		DispersiveWaveFlowPx(x + picture.CentreX(), y + picture.CentreY(), picture.CentreX(),
+			horizonTopLeftYPx, fPx, camHeightM, tSec, dtSec, swellBiasMps, waveDx, waveDy);
+		outDx = camDx + waveDx;
+		outDy = camDy + waveDy;
+	}
 } // namespace BoatPhysics
 } // namespace VideoProcessorTest

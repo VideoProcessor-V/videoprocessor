@@ -9,6 +9,8 @@
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLane.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraLinkCore.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelGeometry.h>
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.h>
 
 #include <cmath>
 #include <cstring>
@@ -315,6 +317,239 @@ namespace VideoProcessorTest
 			Assert::IsTrue(CameraLink::EncodeRecordPod(*badRec, dst2, rig.bytes->Bytes()) > 0);
 			Assert::IsTrue(p7->Publish(t2) == VpSkeleton::PublishResult::Published);
 			Assert::IsFalse(sm.PushFromP7Slot(lease, 2), L"mismatched decoded pod seq must be rejected");
+		}
+	};
+
+	TEST_CLASS(CameraSmootherRotation3DSeam20Tests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(PureRotation3DWindowRefitsAllFourCornersInBothSmoothers)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PureRotation3DWindowRefitsAllFourCornersInBothSmoothers)
+		{
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 24.0;
+			const CameraModel::Params truth = CameraModel::ComposeRotation3D(0.008, -0.012, 0.003, 1200.0);
+			Assert::AreEqual(int(CameraModel::ModelType::Rotation3D), int(truth.type));
+			Assert::IsTrue(std::fabs(truth.h[6]) > 1e-6 || std::fabs(truth.h[7]) > 1e-6,
+				L"fixture: Rotation3D pan+tilt has non-zero projective keystone terms h[6], h[7]");
+
+			// Negative control: the pre-fix 2-corner SolveMinimal(Rotation3D, s, MinimalCount(Rotation3D), ...)
+			// fits only top corners (TL, TR) and leaves large displacement error on bottom corners (BL, BR).
+			CameraModel::Sample truthCorners[4] = {};
+			BuildCornerSamples(pic, truth, truthCorners);
+			Assert::AreEqual(2, CameraModel::MinimalCount(CameraModel::ModelType::Rotation3D));
+			CameraModel::Params naiveTwoCorner;
+			Assert::IsTrue(CameraModel::SolveMinimal(CameraModel::ModelType::Rotation3D, truthCorners,
+				CameraModel::MinimalCount(CameraModel::ModelType::Rotation3D), naiveTwoCorner));
+			const double naiveMaxCornerErr = MaxFourCornerError(pic, truth, naiveTwoCorner);
+			Assert::IsTrue(naiveMaxCornerErr > 4.0,
+				L"negative control: 2-corner SolveMinimal leaves > 4 px bottom-corner error on 3D tilt+pan");
+
+			CameraLink::CameraSmoother linkSmoother(2);
+			CameraModel::FixedLagSmoother temporalSmoother(2);
+			for (uint64_t s = 1; s <= 5; ++s)
+			{
+				auto rec = MakeModelRecord(s, pic, truth, dt);
+				linkSmoother.Push(rec);
+				temporalSmoother.Push(*rec);
+			}
+
+			CameraLink::SmoothQueryResult qr;
+			Assert::IsTrue(linkSmoother.Query(3, qr));
+			Assert::IsTrue(qr.smoothed);
+			Assert::AreEqual(int(CameraModel::ModelType::Rotation3D), int(qr.record->smoothedParams.type));
+			Assert::IsTrue(std::fabs(qr.record->smoothedParams.h[6]) > 1e-6 || std::fabs(qr.record->smoothedParams.h[7]) > 1e-6);
+			Assert::IsTrue(MaxFourCornerError(pic, truth, qr.record->smoothedParams) < 0.1,
+				L"CameraSmoother 4-corner FitWeighted preserves all 4 picture corners");
+
+			CameraModel::Params temporalOut;
+			Assert::IsTrue(temporalSmoother.Smoothed(3, temporalOut));
+			Assert::AreEqual(int(CameraModel::ModelType::Rotation3D), int(temporalOut.type));
+			Assert::IsTrue(std::fabs(temporalOut.h[6]) > 1e-6 || std::fabs(temporalOut.h[7]) > 1e-6);
+			Assert::IsTrue(MaxFourCornerError(pic, truth, temporalOut) < 0.1,
+				L"FixedLagSmoother 4-corner FitWeighted preserves all 4 picture corners");
+
+			// Outlier-spike suppression on pure Rotation3D window (LOO substitution + 4-corner refit).
+			CameraLink::CameraSmoother spikeSmoother(2);
+			const CameraModel::Params spike = CameraModel::ComposeRotation3D(0.045, -0.060, 0.015, 1200.0);
+			for (uint64_t s = 1; s <= 5; ++s)
+				spikeSmoother.Push(MakeModelRecord(s, pic, (s == 3) ? spike : truth, dt));
+			CameraLink::SmoothQueryResult qSpike;
+			Assert::IsTrue(spikeSmoother.Query(3, qSpike));
+			Assert::IsTrue(qSpike.smoothed);
+			Assert::IsTrue(MaxFourCornerError(pic, truth, qSpike.record->smoothedParams) < 0.25,
+				L"LOO outlier suppression + 4-corner Rotation3D refit rejects single-frame 3D spike");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MixedRotation3DAndAffineOrSimilarityWindowsPromoteToProjectiveHomography)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MixedRotation3DAndAffineOrSimilarityWindowsPromoteToProjectiveHomography)
+		{
+			const CameraModel::Rect pic{ 0, 0, 1920, 1080 };
+			const double dt = 1.0 / 24.0;
+			const CameraModel::Params rot3d = CameraModel::ComposeRotation3D(0.015, -0.018, 0.002, 950.0);
+			const double halfDiagFit = std::hypot(0.5 * pic.Width(), 0.5 * pic.Height());
+			CameraModel::Sample rotCorners[4] = {};
+			BuildCornerSamples(pic, rot3d, rotCorners);
+			CameraModel::Params simPan;
+			Assert::IsTrue(CameraModel::FitWeighted(CameraModel::ModelType::Similarity, rotCorners, 4, halfDiagFit, simPan));
+			CameraModel::Params affShear;
+			Assert::IsTrue(CameraModel::FitWeighted(CameraModel::ModelType::Affine, rotCorners, 4, halfDiagFit, affShear));
+
+			for (int mode = 0; mode < 2; ++mode)
+			{
+				const CameraModel::Params& middle2D = (mode == 0) ? simPan : affShear;
+				CameraLink::CameraSmoother linkSmoother(2);
+				CameraModel::FixedLagSmoother temporalSmoother(2);
+
+				std::vector<std::shared_ptr<CameraModel::CameraMotion>> recs;
+				for (uint64_t s = 1; s <= 5; ++s)
+				{
+					const CameraModel::Params& p = (s == 2) ? middle2D : rot3d;
+					auto r = MakeModelRecord(s, pic, p, dt);
+					recs.push_back(r);
+					linkSmoother.Push(r);
+					temporalSmoother.Push(*r);
+				}
+
+				// Non-circular ground truth: exact triangular-weighted mean of the 4 picture-centred corner displacements.
+				CameraModel::Sample expectedCorners[4] = {};
+				ComputeWeightedWindowCorners(pic, recs, 2, expectedCorners);
+
+				// Negative control: truncating the mixed window to Similarity or Affine drops h[6], h[7] = 0
+				// and cannot represent the 4-corner keystone displacement field.
+				const double halfDiag = std::hypot(0.5 * pic.Width(), 0.5 * pic.Height());
+				CameraModel::Params naive2D;
+				Assert::IsTrue(CameraModel::FitWeighted(middle2D.type, expectedCorners, 4, halfDiag, naive2D));
+				Assert::AreEqual(0.0, naive2D.h[6], 1e-12);
+				Assert::AreEqual(0.0, naive2D.h[7], 1e-12);
+				const double naiveErr = MaxSampleError(expectedCorners, naive2D);
+				Assert::IsTrue(naiveErr > 1.0,
+					L"negative control: 2D Similarity/Affine truncation drops pan/tilt keystone (> 1 px corner error)");
+
+				CameraLink::SmoothQueryResult qr;
+				Assert::IsTrue(linkSmoother.Query(3, qr));
+				Assert::IsTrue(qr.smoothed);
+				Assert::AreEqual(int(CameraModel::ModelType::Homography), int(qr.record->smoothedParams.type));
+				Assert::IsTrue(std::fabs(qr.record->smoothedParams.h[6]) > 1e-7 ||
+					std::fabs(qr.record->smoothedParams.h[7]) > 1e-7);
+				Assert::IsTrue(MaxSampleError(expectedCorners, qr.record->smoothedParams) < 1e-4,
+					L"CameraSmoother promotes mixed Rotation3D window to Homography preserving all 4 corners");
+
+				CameraModel::Params temporalOut;
+				Assert::IsTrue(temporalSmoother.Smoothed(3, temporalOut));
+				Assert::AreEqual(int(CameraModel::ModelType::Homography), int(temporalOut.type));
+				Assert::IsTrue(std::fabs(temporalOut.h[6]) > 1e-7 || std::fabs(temporalOut.h[7]) > 1e-7);
+				Assert::IsTrue(MaxSampleError(expectedCorners, temporalOut) < 1e-4,
+					L"FixedLagSmoother promotes mixed Rotation3D window to Homography preserving all 4 corners");
+			}
+		}
+
+	private:
+		static std::shared_ptr<CameraModel::CameraMotion> MakeModelRecord(uint64_t seq,
+			const CameraModel::Rect& pic, const CameraModel::Params& centredParams, double pairSeconds)
+		{
+			auto m = std::make_shared<CameraModel::CameraMotion>();
+			m->seq = seq;
+			m->pairFrom = seq > 0 ? seq - 1 : 0;
+			m->pairTo = seq;
+			m->pairSeconds = pairSeconds;
+			m->resyncGeneration = 1;
+			m->rebaseGeneration = 1;
+			m->valid = true;
+			m->reason = CameraModel::Reason::Ok;
+			m->confidence = 0.95;
+			m->picture = pic;
+			m->params = centredParams;
+			m->absThresholdPx = 12.0;
+			CameraModel::ToSimilarity(centredParams, pic, pairSeconds, m->rates);
+			return m;
+		}
+
+		static void BuildCornerSamples(const CameraModel::Rect& pic, const CameraModel::Params& p,
+			CameraModel::Sample out[4])
+		{
+			const double hw = 0.5 * pic.Width();
+			const double hh = 0.5 * pic.Height();
+			const double corners[4][2] = { { -hw, -hh }, { hw, -hh }, { -hw, hh }, { hw, hh } };
+			for (int c = 0; c < 4; ++c)
+			{
+				double dx = 0.0, dy = 0.0;
+				CameraModel::Displacement(p, corners[c][0], corners[c][1], &dx, &dy);
+				out[c].x = corners[c][0];
+				out[c].y = corners[c][1];
+				out[c].dx = dx;
+				out[c].dy = dy;
+				out[c].w = 1.0;
+			}
+		}
+
+		static void ComputeWeightedWindowCorners(const CameraModel::Rect& pic,
+			const std::vector<std::shared_ptr<CameraModel::CameraMotion>>& recs,
+			size_t centreIdx, CameraModel::Sample out[4])
+		{
+			const double hw = 0.5 * pic.Width();
+			const double hh = 0.5 * pic.Height();
+			const double corners[4][2] = { { -hw, -hh }, { hw, -hh }, { -hw, hh }, { hw, hh } };
+			const int lead = 2;
+			const double dtCentre = recs[centreIdx]->pairSeconds;
+			double cdx[4] = {}, cdy[4] = {}, wSum = 0.0;
+			for (size_t i = 0; i < recs.size(); ++i)
+			{
+				const int dist = std::abs(static_cast<int>(i) - static_cast<int>(centreIdx));
+				const double wTri = static_cast<double>(lead + 1 - dist);
+				const double wConf = (std::max)(0.05, recs[i]->confidence);
+				const double w = wTri * wConf;
+				const double scaleDt = dtCentre / recs[i]->pairSeconds;
+				for (int c = 0; c < 4; ++c)
+				{
+					double dx = 0.0, dy = 0.0;
+					CameraModel::Displacement(recs[i]->params, corners[c][0], corners[c][1], &dx, &dy);
+					cdx[c] += w * dx * scaleDt;
+					cdy[c] += w * dy * scaleDt;
+				}
+				wSum += w;
+			}
+			for (int c = 0; c < 4; ++c)
+			{
+				out[c].x = corners[c][0];
+				out[c].y = corners[c][1];
+				out[c].dx = cdx[c] / wSum;
+				out[c].dy = cdy[c] / wSum;
+				out[c].w = 1.0;
+			}
+		}
+
+		static double MaxFourCornerError(const CameraModel::Rect& pic,
+			const CameraModel::Params& truth, const CameraModel::Params& cand)
+		{
+			const double hw = 0.5 * pic.Width();
+			const double hh = 0.5 * pic.Height();
+			const double corners[4][2] = { { -hw, -hh }, { hw, -hh }, { -hw, hh }, { hw, hh } };
+			double maxErr = 0.0;
+			for (int c = 0; c < 4; ++c)
+			{
+				double tx = 0.0, ty = 0.0, qx = 0.0, qy = 0.0;
+				CameraModel::Displacement(truth, corners[c][0], corners[c][1], &tx, &ty);
+				CameraModel::Displacement(cand, corners[c][0], corners[c][1], &qx, &qy);
+				maxErr = (std::max)(maxErr, std::hypot(qx - tx, qy - ty));
+			}
+			return maxErr;
+		}
+
+		static double MaxSampleError(const CameraModel::Sample samples[4], const CameraModel::Params& cand)
+		{
+			double maxErr = 0.0;
+			for (int c = 0; c < 4; ++c)
+			{
+				double qx = 0.0, qy = 0.0;
+				CameraModel::Displacement(cand, samples[c].x, samples[c].y, &qx, &qy);
+				maxErr = (std::max)(maxErr, std::hypot(qx - samples[c].dx, qy - samples[c].dy));
+			}
+			return maxErr;
 		}
 	};
 }

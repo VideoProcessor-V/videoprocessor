@@ -376,6 +376,11 @@ namespace VideoProcessorTest
 			Vpv::Capture::SourcePlanes::Forget(&hostTag);
 
 			int hostTag12 = 0;
+			struct ForgetHostGuard
+			{
+				const void* h;
+				~ForgetHostGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forget12{ &hostTag12 };
 			pl_tex_t tex12{};
 			tex12.params.w = 1920;
 			tex12.params.h = 1080;
@@ -389,7 +394,50 @@ namespace VideoProcessorTest
 			Assert::AreEqual(12, set12.repr.bits.color_depth);
 			Assert::AreEqual(4, set12.repr.bits.bit_shift);
 			Assert::IsTrue(set12.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC);
-			Vpv::Capture::SourcePlanes::Forget(&hostTag12);
+
+			int hostLsb = 0;
+			ForgetHostGuard forgetLsb{ &hostLsb };
+			pl_tex_t texLsb{};
+			texLsb.params.w = 1920;
+			texLsb.params.h = 1080;
+			texLsb.params.format = &fmt16;
+
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&hostLsb, 1920, 1080, 10, 6, false);
+			Vpv::Capture::SourcePlaneSet setMsb10;
+			setMsb10.tex[0] = &texLsb;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostLsb, setMsb10);
+			Assert::AreEqual(16, setMsb10.repr.bits.sample_depth);
+			Assert::AreEqual(10, setMsb10.repr.bits.color_depth);
+			Assert::AreEqual(6, setMsb10.repr.bits.bit_shift);
+			Assert::IsTrue(setMsb10.repr.sys == PL_COLOR_SYSTEM_BT_709);
+
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&hostLsb, 1920, 1080, 10, 0, true);
+			Vpv::Capture::SourcePlaneSet setLsb10;
+			setLsb10.tex[0] = &texLsb;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostLsb, setLsb10);
+			Assert::AreEqual(10, setLsb10.sourceBits);
+			Assert::AreEqual(16, setLsb10.repr.bits.sample_depth, L"10-bit LSB-aligned R16 keeps 16-bit container sample_depth");
+			Assert::AreEqual(10, setLsb10.repr.bits.color_depth);
+			Assert::AreEqual(0, setLsb10.repr.bits.bit_shift, L"PopulateMatcherDefaults must preserve bit_shift == 0");
+			Assert::IsTrue(setLsb10.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC, L"NoteHostLayout must update bt2020 mid-stream");
+
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&hostLsb, 1920, 1080, 12, 0, false);
+			Vpv::Capture::SourcePlaneSet setLsb12;
+			setLsb12.tex[0] = &texLsb;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&hostLsb, setLsb12);
+			Assert::AreEqual(12, setLsb12.sourceBits);
+			Assert::AreEqual(16, setLsb12.repr.bits.sample_depth);
+			Assert::AreEqual(12, setLsb12.repr.bits.color_depth);
+			Assert::AreEqual(0, setLsb12.repr.bits.bit_shift, L"12-bit LSB-aligned R16 preserves bit_shift == 0");
+			Assert::IsTrue(setLsb12.repr.sys == PL_COLOR_SYSTEM_BT_709);
+
+			Assert::AreEqual(0, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P010, 0));
+			Assert::AreEqual(1620, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P010, 1080));
+			Assert::AreEqual(152, Vpv::Capture::EarlyUploadRowsFor(Vpv::FileEncoding::kNv12, 101));
+			Assert::AreEqual(152, Vpv::Capture::EarlyUploadRowsFor(Vpv::FileEncoding::kP016, 101));
+			Assert::AreEqual(2160, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P210, 1080));
+			Assert::AreEqual(1080, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::V210, 1080));
+			Assert::AreEqual(1080, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::R10b, 1080));
 		}
 	};
 }

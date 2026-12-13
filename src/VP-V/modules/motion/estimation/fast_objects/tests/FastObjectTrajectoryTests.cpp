@@ -5069,6 +5069,9 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0u, negS4.diag.impulseTracks, L"Unconfirmed polarity-flipped clutter must not stitch");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(Wave2PhysicsProjectivePushforwardMagnusBounceLatticeAndBidirectionalTdProtection)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Wave2PhysicsProjectivePushforwardMagnusBounceLatticeAndBidirectionalTdProtection)
 		{
 			using namespace FastObjects;
@@ -5099,6 +5102,13 @@ namespace VideoProcessorTest
 				const double fdAy = (yp - 2.0 * my + ym) / (eps * eps);
 				Assert::IsTrue(std::hypot(maxExact - fdAx, mayExact - fdAy) < 0.05,
 					L"Second-order projective acceleration pushforward must match exact curve derivative");
+
+				// Near-horizon projective guard (w -> 0): HomographyPushforwardKinematics returns false cleanly.
+				CameraModel::Params hHorizon = h;
+				hHorizon.h[6] = -1.0e-2; hHorizon.h[7] = 0.0; hHorizon.h[8] = 1.0;
+				Assert::IsFalse(HomographyPushforwardKinematics(hHorizon, 100.0, 0.0, vx0, vy0, ax0, ay0,
+					mx, my, mvx, mvy, maxExact, mayExact),
+					L"Near-horizon w <= 1e-6 must fail closed without NaN/Inf");
 			}
 
 			// 2. Aerodynamic Magnus backspin lift: high-speed rising golf drive (vx = 3200 px/s, ay = -600 px/s^2) locks Ballistic,
@@ -5173,6 +5183,36 @@ namespace VideoProcessorTest
 				Assert::AreEqual(s2.tracks[0].id, s3.tracks[0].id, L"Persistent ball track ID must survive sharp court bounce without splitting");
 				Assert::AreEqual(static_cast<int>(TrajectoryType::Impulse), static_cast<int>(s2.tracks[0].type));
 
+				// Verify post-bounce capsule orientation on the bounce-bracketing pair s2 (pre-bounce +40.6 deg vs post-bounce -35.5 deg):
+				// Endpoint p1 = (cx + vx, cy + vy) has post-bounce streak angle -35.5 deg, NOT pre-bounce +40.6 deg!
+				const FastObjectTrack& impTrk = s2.tracks[0];
+				Assert::IsTrue(impTrk.hasNextStreak, L"Bounce-bracketing Impulse track must carry t+1 post-bounce streak");
+				const float p1x = impTrk.cx + impTrk.vx;
+				const float p1y = impTrk.cy + impTrk.vy;
+				const float postAng = static_cast<float>(std::atan2(-1500.0, 2100.0)); // -35.54 deg
+				const float preAng = static_cast<float>(std::atan2(1800.0, 2100.0));   // +40.60 deg
+				{
+					float toPx = 0.0f, toPy = 0.0f, toNx = 0.0f, toNy = 0.0f;
+					bool disoccPost = false;
+					DisocclusionFill fillPost = DisocclusionFill::None;
+					const float postWingX = p1x + 0.42f * impTrk.nextStreakLenPx * std::cos(postAng);
+					const float postWingY = p1y + 0.42f * impTrk.nextStreakLenPx * std::sin(postAng);
+					const bool hitEarly = SampleObjectWarp(s2, postWingX, postWingY, 0.20f, toPx, toPy, toNx, toNy, disoccPost, nullptr, &fillPost);
+					Assert::IsFalse(hitEarly, L"At early phase 0.20 the ball is not yet at frame-(t+1)'s post-bounce wing");
+					Assert::IsTrue(disoccPost && fillPost == DisocclusionFill::FromPrev,
+						L"Post-bounce -35.5 deg wing at p1 must be marked FromPrev disocclusion");
+
+					// Negative control: the stale pre-bounce +40.6 deg axis around p1 is clean court background (zero disocclusion!).
+					bool disoccStale = false;
+					DisocclusionFill fillStale = DisocclusionFill::None;
+					const float staleWingX = p1x + 0.45f * impTrk.streakLenPx * std::cos(preAng);
+					const float staleWingY = p1y + 0.45f * impTrk.streakLenPx * std::sin(preAng);
+					const bool hitStale = SampleObjectWarp(s2, staleWingX, staleWingY, 0.20f, toPx, toPy, toNx, toNy, disoccStale, nullptr, &fillStale);
+					Assert::IsFalse(hitStale);
+					Assert::IsFalse(disoccStale,
+						L"Stale pre-bounce +40.6 deg axis around p1 must NOT trigger false disocclusion");
+				}
+
 				// Verify bidirectional TD swept corridor protects backward (t-1 -> t) and shutter wings, while SampleObjectWarp
 				// classifies outer shutter-blur wings at t as FromNext disocclusion rather than ghost-blending Either.
 				const FastObjectTrack& bt = s3.tracks[0];
@@ -5188,6 +5228,72 @@ namespace VideoProcessorTest
 				Assert::IsFalse(hitMid, L"At phase 0.75 the ball has left frame-t's trailing shutter wing");
 				Assert::IsTrue(disocc && fill == DisocclusionFill::FromNext,
 					L"Frame-t trailing shutter wing outside circle r must still be marked FromNext to prevent double-wing ghosts");
+
+				// 3B. True Whip-Pan Zero-Lag 1-Post-Bounce-Frame Test (4 frames f=0..3 ONLY, camVx = -2000 px/s!):
+				// World velocity: v_- = (2000, +1800) -> v_+ = (2000, -1500) at tauBounce = 2.4 * dt.
+				// Sensor velocity during f=3 exposure: v_+ + v_cam = (2000 - 2000, -1500) = (0, -1500) -> purely VERTICAL sensor streak!
+				// Without subtracting camera exposure blur flow, the vertical sensor ray misses (preP0, preV) (tauS == tau_3 -> rejected!).
+				{
+					TrajectoryTracker panTrk;
+					const double camVx = -2000.0;
+					const double camStep = camVx * kDt; // -33.333 px/frame background shift on sensor
+					for (int f = 0; f < 4; ++f)
+					{
+						const double t = static_cast<double>(f) * kDt;
+						FrameObservation obs;
+						obs.frameIndex = static_cast<uint64_t>(f);
+						obs.timestampSec = t;
+						obs.dtFromPrevSec = (f == 0) ? 0.0 : kDt;
+						obs.camPrevToCur = IdentityHomography();
+						if (f > 0)
+							obs.camPrevToCur.h[2] = camStep;
+						obs.camPrevUsable = true;
+						obs.camSigmaPx = 0.2;
+						obs.picture = pic;
+						obs.valid = true;
+
+						const double wVx = 2000.0;
+						const double wVy = (t <= tauBounce) ? 1800.0 : -1500.0;
+						const double wBx = 700.0 + wVx * tauBounce;
+						const double wBy = 500.0 + 1800.0 * tauBounce;
+						const double worldX = (t <= tauBounce) ? (700.0 + wVx * t) : (wBx + wVx * (t - tauBounce));
+						const double worldY = (t <= tauBounce) ? (500.0 + 1800.0 * t) : (wBy + wVy * (t - tauBounce));
+						// Sensor coordinates incorporate cumulative camera pan camVx * t:
+						const double sensX = worldX + camVx * t;
+						const double sensY = worldY;
+						const double sensVx = wVx + camVx; // 0.0 px/s!
+						const double sensVy = wVy;
+
+						BlobCandidate b;
+						b.cx = static_cast<float>(sensX);
+						b.cy = static_cast<float>(sensY);
+						b.radiusPx = 4.0f;
+						b.areaHalfPx = 18.0f;
+						b.streakLenPx = static_cast<float>(0.5 * std::hypot(sensVx, sensVy) * kDt);
+						b.streakAngleRad = static_cast<float>(std::atan2(sensVy, sensVx)); // -pi/2 on f=3 (vertical on sensor!)
+						b.flux = 32.0f;
+						b.polarity = 1;
+						b.peakSnr = 5.5f;
+						b.intSnr = 13.0f;
+						b.lumaIntSnr = 13.0f;
+						obs.blobs[0] = b;
+						obs.blobCount = 1;
+						panTrk.PushFrame(cfg, obs);
+					}
+					FastObjectTrackSet ps2, ps3Causal;
+					Assert::IsTrue(panTrk.ResolveAt(cfg, 2, ps2));
+					Assert::IsTrue(panTrk.ResolveAt(cfg, 3, ps3Causal));
+					Assert::AreEqual(1u, ps2.diag.validTracks,
+						L"Whip-pan 4-frame (1 post-bounce frame) bounce must classify Impulse Valid on frame 2");
+					Assert::AreEqual(1u, ps3Causal.count,
+						L"Whip-pan causal latest post-bounce frame 3 must stay associated on single persistent track ID");
+					Assert::AreEqual(static_cast<int>(ValidityState::Predicted), static_cast<int>(ps3Causal.tracks[0].state));
+					Assert::IsTrue((ps3Causal.tracks[0].flags & TrackFlags::kBounceRestitutionAssoc) != 0u);
+					Assert::AreEqual(ps2.tracks[0].id, ps3Causal.tracks[0].id);
+					Assert::AreEqual(static_cast<int>(TrajectoryType::Impulse), static_cast<int>(ps2.tracks[0].type));
+					Assert::IsTrue(ps2.tracks[0].hasImpulse && std::fabs(ps2.tracks[0].impulseTau - 0.4f) < 0.05f,
+						L"Camera-deblurred post-bounce streak ray must recover exact bounce phase tau = 0.4");
+				}
 			}
 
 			// 4. Negative Control: Scrolling LED stadium ad-board (4 collinear co-moving glyphs) must be rejected as periodic lattice Clutter!
@@ -5222,10 +5328,13 @@ namespace VideoProcessorTest
 					obs.blobCount = 4;
 					ledTrk.PushFrame(cfg, obs);
 				}
-				FastObjectTrackSet ledOut;
+				FastObjectTrackSet ledOut, ledOutRepeat;
 				Assert::IsTrue(ledTrk.ResolveAt(cfg, 2, ledOut));
+				Assert::IsTrue(ledTrk.ResolveAt(cfg, 2, ledOutRepeat));
 				Assert::AreEqual(0u, ledOut.diag.validTracks, L"Scrolling collinear LED ad-board ticker train must produce ZERO valid ball locks");
 				Assert::IsTrue(ledOut.diag.periodicLatticeRejected >= 4u, L"Visible periodicLatticeRejected diagnostic must count vetoed LED glyphs");
+				Assert::AreEqual(ledOut.diag.periodicLatticeRejected, ledOutRepeat.diag.periodicLatticeRejected,
+					L"ResolveAt must be pure/idempotent across repeated queries without mutating tracks_[].confirmed");
 			}
 
 			// 5. Stage A Directional 4-sample Streak Matched Filter recovers faint diagonal fast-ball streak diluted below 4x4 isotropic seedSigma,

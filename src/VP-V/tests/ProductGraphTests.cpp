@@ -523,5 +523,168 @@ namespace ProductGraphTestsNs
 			const Graph collapsedCycle = BuildGraph(cyclic, consumers, gsCollapsed);
 			Assert::IsFalse(collapsedCycle.valid, L"mutual lead=1 cycle must fail closed");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(UnsubstitutedLeadReaderClampedToZeroTopologicallyOrdersAfterAncestorAndRejectsMutualCycle)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(UnsubstitutedLeadReaderClampedToZeroTopologicallyOrdersAfterAncestorAndRejectsMutualCycle)
+		{
+			{
+				std::vector<ProductDecl> noSub(2);
+				noSub[0].id = 0;
+				noSub[0].token = "no_sub_lead_reader";
+				noSub[0].name = "no_sub_lead_reader";
+				noSub[0].backend = Backend::Cpu;
+				noSub[0].residency = Residency::SystemRam;
+				detail::AddLead(noSub[0], ProductId(1), 1);
+				noSub[0].shortQueueSubstitute = kNoProduct;
+				noSub[0].size.fixedBytes = 64;
+
+				noSub[1].id = 1;
+				noSub[1].token = "no_sub_ancestor";
+				noSub[1].name = "no_sub_ancestor";
+				noSub[1].backend = Backend::Cpu;
+				noSub[1].residency = Residency::SystemRam;
+				noSub[1].sourceFrame = true;
+				noSub[1].size.fixedBytes = 64;
+
+				GraphSettings gs0 = Settings(0, 0);
+				gs0.laneLead = 0;
+				const Graph gNoSub = BuildGraph(Registry(noSub), { Consumer(1, ProductId(0)) }, gs0);
+				Assert::IsFalse(gNoSub.valid, L"look-ahead product with shortQueueSubstitute == kNoProduct fails closed");
+				Assert::IsTrue(gNoSub.error != nullptr &&
+					std::string(gNoSub.error).find("short-queue substitute") != std::string::npos);
+			}
+
+			std::vector<ProductDecl> decls(5);
+			decls[0].id = 0;
+			decls[0].token = "entry_lead";
+			decls[0].name = "entry_lead";
+			decls[0].backend = Backend::Cpu;
+			decls[0].residency = Residency::SystemRam;
+			detail::AddLead(decls[0], ProductId(3), 1);
+			decls[0].shortQueueSubstitute = ProductId(1);
+			decls[0].size.fixedBytes = 64;
+
+			decls[1].id = 1;
+			decls[1].token = "ofa_short_sub";
+			decls[1].name = "ofa_short_sub";
+			decls[1].backend = Backend::Ofa;
+			decls[1].residency = Residency::SystemRam;
+			detail::AddInput(decls[1], ProductId(3), 0);
+			decls[1].noOfaSubstitute = ProductId(2);
+			decls[1].size.fixedBytes = 64;
+
+			decls[2].id = 2;
+			decls[2].token = "clamped_lead_reader";
+			decls[2].name = "clamped_lead_reader";
+			decls[2].backend = Backend::Cpu;
+			decls[2].residency = Residency::SystemRam;
+			detail::AddLead(decls[2], ProductId(3), 1);
+			decls[2].shortQueueSubstitute = ProductId(4);
+			decls[2].size.fixedBytes = 64;
+
+			decls[3].id = 3;
+			decls[3].token = "higher_id_ancestor";
+			decls[3].name = "higher_id_ancestor";
+			decls[3].backend = Backend::Cpu;
+			decls[3].residency = Residency::SystemRam;
+			decls[3].sourceFrame = true;
+			decls[3].size.fixedBytes = 64;
+
+			decls[4].id = 4;
+			decls[4].token = "leaf_fallback";
+			decls[4].name = "leaf_fallback";
+			decls[4].backend = Backend::Cpu;
+			decls[4].residency = Residency::SystemRam;
+			detail::AddInput(decls[4], ProductId(3), 0);
+			decls[4].size.fixedBytes = 64;
+
+			const Registry reg(decls);
+			const char* regWhy = nullptr;
+			Assert::IsTrue(reg.Validate(&regWhy), L"registry validates cleanly");
+			const std::vector<ConsumerDecl> consumers = { Consumer(1, ProductId(0)) };
+
+			GraphSettings gsCollapsed = Settings(0, 0);
+			gsCollapsed.laneLead = 0;
+			gsCollapsed.ofaPresent = false;
+			const Graph gCollapsed = BuildGraph(reg, consumers, gsCollapsed);
+			Assert::IsTrue(gCollapsed.valid, L"clamped lead=1 reader in needed[] at laneLead=0 must build");
+			Assert::AreEqual(size_t(2), gCollapsed.nodes.size());
+			Assert::AreEqual(int(3), int(gCollapsed.nodes[0].id),
+				L"higher-id ancestor (id 3) must be topologically ordered before clamped lead=1 reader (id 2)");
+			Assert::AreEqual(int(2), int(gCollapsed.nodes[1].id));
+			Assert::AreEqual(int(1), int(gCollapsed.nodes[1].declaredLead), L"reader node still has declaredLead == 1");
+			Assert::AreEqual(int(0), int(gCollapsed.nodes[1].lead), L"effective lead clamped to 0 at laneLead=0");
+
+			GraphSettings gsAhead = Settings(4, 2);
+			gsAhead.laneLead = 2;
+			gsAhead.ofaPresent = false;
+			const Graph gAhead = BuildGraph(reg, { Consumer(1, ProductId(2)) }, gsAhead);
+			Assert::IsTrue(gAhead.valid);
+			Assert::IsNotNull(gAhead.Find(ProductId(2)));
+			Assert::AreEqual(int(1), int(gAhead.Find(ProductId(2))->lead));
+
+			std::vector<ProductDecl> cyc(6);
+			cyc[0].id = 0;
+			cyc[0].token = "entry_cyc";
+			cyc[0].name = "entry_cyc";
+			cyc[0].backend = Backend::Cpu;
+			cyc[0].residency = Residency::SystemRam;
+			detail::AddLead(cyc[0], ProductId(5), 1);
+			cyc[0].shortQueueSubstitute = ProductId(1);
+			cyc[0].size.fixedBytes = 64;
+
+			cyc[1].id = 1;
+			cyc[1].token = "ofa_to_2";
+			cyc[1].name = "ofa_to_2";
+			cyc[1].backend = Backend::Ofa;
+			cyc[1].residency = Residency::SystemRam;
+			cyc[1].sourceFrame = true;
+			cyc[1].noOfaSubstitute = ProductId(2);
+			cyc[1].size.fixedBytes = 64;
+
+			cyc[2].id = 2;
+			cyc[2].token = "cyc_lead_2";
+			cyc[2].name = "cyc_lead_2";
+			cyc[2].backend = Backend::Cpu;
+			cyc[2].residency = Residency::SystemRam;
+			detail::AddLead(cyc[2], ProductId(4), 1);
+			cyc[2].shortQueueSubstitute = ProductId(5);
+			cyc[2].size.fixedBytes = 64;
+
+			cyc[3].id = 3;
+			cyc[3].token = "cyc_lag0_3";
+			cyc[3].name = "cyc_lag0_3";
+			cyc[3].backend = Backend::Cpu;
+			cyc[3].residency = Residency::SystemRam;
+			detail::AddInput(cyc[3], ProductId(0), 0);
+			cyc[3].size.fixedBytes = 64;
+
+			cyc[4].id = 4;
+			cyc[4].token = "ofa_to_3";
+			cyc[4].name = "ofa_to_3";
+			cyc[4].backend = Backend::Ofa;
+			cyc[4].residency = Residency::SystemRam;
+			cyc[4].sourceFrame = true;
+			cyc[4].noOfaSubstitute = ProductId(3);
+			cyc[4].size.fixedBytes = 64;
+
+			cyc[5].id = 5;
+			cyc[5].token = "cyc_leaf";
+			cyc[5].name = "cyc_leaf";
+			cyc[5].backend = Backend::Cpu;
+			cyc[5].residency = Residency::SystemRam;
+			cyc[5].sourceFrame = true;
+			cyc[5].size.fixedBytes = 64;
+
+			const Registry cycReg(cyc);
+			Assert::IsTrue(cycReg.Validate(&regWhy), L"substituted cycle registry passes raw Registry::Validate");
+			const Graph gCycle = BuildGraph(cycReg, consumers, gsCollapsed);
+			Assert::IsFalse(gCycle.valid, L"clamped mutual lead=1 cycle in needed[] must fail closed");
+			Assert::IsTrue(gCycle.error != nullptr &&
+				std::string(gCycle.error).find("lag-0 cycle between products") != std::string::npos,
+				L"clamped mutual lead=1 cycle must report lag-0 cycle between products");
+		}
 	};
 }

@@ -43,6 +43,10 @@
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneCpuProducts.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
+#include <VP-V/modules/input/capture/CaptureExtension.h>
+#include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
+#include <VP-V/core/WarmupWorkerReaper.h>
 
 #include <algorithm>
 #include <atomic>
@@ -7175,6 +7179,264 @@ namespace SkeletonModuleTestsNs
 			rel.host = &pureOrigHost;
 			rel.kind = RE::Lifecycle::GpuReleased;
 			sk.OnLifecycle(rel);
+		}
+	};
+
+	TEST_CLASS(SkeletonModuleSeamAuditTests)
+	{
+		struct BlockingWarmupState
+		{
+			std::mutex mu;
+			std::condition_variable cv;
+			bool released = false;
+			std::atomic<bool> started{ false };
+
+			void Unblock()
+			{
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					released = true;
+				}
+				cv.notify_all();
+			}
+		};
+
+		struct UnblockGuard
+		{
+			std::shared_ptr<BlockingWarmupState> st;
+			~UnblockGuard()
+			{
+				if (st)
+					st->Unblock();
+				VpWarmupReaper::ShutdownReaper(std::chrono::milliseconds(1500));
+			}
+		};
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(NullHostShutdownDrainsWarmupReaperWhileGpuReleasedDoesNot)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NullHostShutdownDrainsWarmupReaperWhileGpuReleasedDoesNot)
+		{
+			VpWarmupReaper::ShutdownReaper(std::chrono::milliseconds(1500));
+			auto state = std::make_shared<BlockingWarmupState>();
+			UnblockGuard guard{ state };
+
+			auto worker = std::make_shared<NlsPipelinePreparation>();
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+			bool submitted = false;
+			while (!submitted && std::chrono::steady_clock::now() < deadline)
+			{
+				submitted = worker->Submit("seam07-null-host-shutdown", [state]() {
+					state->started.store(true, std::memory_order_release);
+					std::unique_lock<std::mutex> lk(state->mu);
+					state->cv.wait_for(lk, std::chrono::milliseconds(1500), [&]() { return state->released; });
+					return true;
+				});
+				if (!submitted)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(submitted, L"precondition: NlsPipelinePreparation accepted job");
+			while (!state->started.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::IsTrue(state->started.load(std::memory_order_acquire), L"precondition: worker entered execution");
+
+			auto cancel = std::make_shared<std::atomic<bool>>(false);
+			VpWarmupReaper::Retire(std::move(worker), cancel);
+			Assert::IsTrue(VpWarmupReaper::RetireStatus().pending >= 1u,
+				L"precondition: retired warmup worker is pending on reaper thread");
+
+			Vpv::Skeleton::SkeletonModule sk;
+
+			// Negative control: null-host GpuReleased must return immediately without draining reaper while blocked.
+			RE::LifecycleFacts nullGpuRel;
+			nullGpuRel.host = nullptr;
+			nullGpuRel.kind = RE::Lifecycle::GpuReleased;
+			sk.OnLifecycle(nullGpuRel);
+			Assert::IsTrue(VpWarmupReaper::RetireStatus().pending >= 1u,
+				L"negative control: null-host GpuReleased must not invoke ShutdownReaper");
+
+			// Release the blocked job and deliver a null-host Lifecycle::Shutdown (process teardown broadcast).
+			state->Unblock();
+			RE::LifecycleFacts nullShutdown;
+			nullShutdown.host = nullptr;
+			nullShutdown.kind = RE::Lifecycle::Shutdown;
+			sk.OnLifecycle(nullShutdown);
+
+			const VpWarmupReaper::RetireState after = VpWarmupReaper::RetireStatus();
+			Assert::AreEqual(static_cast<size_t>(0), after.pending,
+				L"SEAM-07: null-host Lifecycle::Shutdown must execute VpWarmupReaper::ShutdownReaper and drain pending workers");
+			Assert::AreEqual(0, after.threads,
+				L"SEAM-07: reaper thread count must return to 0 after null-host Shutdown");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BundleFocusMapOwnerFillUsesSourcePlanesActiveRect)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BundleFocusMapOwnerFillUsesSourcePlanesActiveRect)
+		{
+			Rig rig(Lane("on"));
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+			rig.Frame(1);
+			rig.Frame(2);
+
+			struct ForgetPlanes
+			{
+				const void* h;
+				~ForgetPlanes() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forgetGuard{ rig.Host() };
+
+			VpSkeleton::SkeletonMemo* memo = rig.sk.MemoOf(rig.Host());
+			Assert::IsNotNull(memo, L"precondition: SkeletonModule created host memo and registered Bundle kFocusMap fill");
+			memo->SetRenderThread(std::this_thread::get_id());
+
+			const int w = int(kW);
+			const int h = int(kH);
+			const int barTop = 12;
+			const int barBottom = h - 12;
+
+			// Synthetic full-frame edge field: razor-sharp 240.0 step on letterbox bar boundary y == 11,
+			// uniform soft 4.0 inside the active picture [barTop, barBottom).
+			std::vector<float> edgeFloats(static_cast<size_t>(w * h), 4.0f);
+			for (int x = 0; x < w; ++x)
+				edgeFloats[static_cast<size_t>(11 * w + x)] = 240.0f;
+			std::vector<uint8_t> edgeBytes(edgeFloats.size() * sizeof(float));
+			std::memcpy(edgeBytes.data(), edgeFloats.data(), edgeBytes.size());
+
+			const int blockPx = RegionEvidence::BlockSizeFor(h);
+			const RegionEvidence::Grid grid = RegionEvidence::MakeGrid(w, h, blockPx);
+			const size_t gridBlocks = static_cast<size_t>(grid.gw) * static_cast<size_t>(grid.gh);
+			std::vector<float> p11Floats(gridBlocks * RegionEvidence::kPrecursorChannels, 0.0f);
+			for (size_t bi = 0; bi < gridBlocks; ++bi)
+			{
+				float* ch = p11Floats.data() + bi * RegionEvidence::kPrecursorChannels;
+				ch[RegionEvidence::kCoverage] = 1.0f;
+				ch[RegionEvidence::kStatN] = 2.0f;
+				ch[RegionEvidence::kE1] = 42.0f;
+				ch[RegionEvidence::kE2] = 10.0f;
+				ch[RegionEvidence::kE3] = 3.0f;
+			}
+			std::vector<uint8_t> p11Bytes(p11Floats.size() * sizeof(float));
+			std::memcpy(p11Bytes.data(), p11Floats.data(), p11Bytes.size());
+
+			VpSkeleton::OwnerFill fe;
+			fe.keepFrames = 4;
+			fe.fill = [edgeBytes](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& o) {
+				o.bytes = edgeBytes;
+				return true;
+			};
+			VpSkeleton::OwnerFill f11;
+			f11.keepFrames = 4;
+			f11.fill = [p11Bytes](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& o) {
+				o.bytes = p11Bytes;
+				return true;
+			};
+			(void)memo->ReplaceOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu, "input/source_analysis/regions", fe);
+			(void)memo->ReplaceOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, "input/source_analysis/regions", f11);
+
+			// Offer letterboxed SourcePlaneSet for sampleSeq = 2 (acquired by kFocusMap at seq = 3).
+			pl_tex_t dummyLumaTex{};
+			dummyLumaTex.params.w = w;
+			dummyLumaTex.params.h = h;
+			Vpv::Capture::SourcePlaneSet croppedSet{};
+			croppedSet.seq = 2;
+			croppedSet.planes = 1;
+			croppedSet.tex[0] = &dummyLumaTex;
+			croppedSet.crop = { 0.0f, static_cast<float>(barTop), static_cast<float>(w), static_cast<float>(barBottom) };
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(rig.Host(), croppedSet),
+				L"precondition: SourcePlanes::Offer accepted cropped plane set");
+
+			// Independent ground truth: standalone FocusMap::MakeOwnerFill with explicit activeRect [0, barTop, w, barBottom].
+			VpSkeleton::SkeletonMemo refMemo;
+			refMemo.SetRenderThread(std::this_thread::get_id());
+			(void)refMemo.RegisterOwnerFill(VpSkeleton::kEdgeMap, VpSkeleton::AcquireForm::Cpu, "input/source_analysis/regions", fe);
+			(void)refMemo.RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, "input/source_analysis/regions", f11);
+			FocusMap::FillConfig refCfg;
+			refCfg.geometry = [w, h](uint64_t, int& gw, int& gh) { gw = w; gh = h; return true; };
+			refCfg.activeRect = [w, barTop, barBottom](uint64_t seq, int& x0, int& y0, int& x1, int& y1) {
+				if (seq != 2u)
+					return false;
+				x0 = 0; y0 = barTop; x1 = w; y1 = barBottom;
+				return true;
+			};
+			(void)refMemo.RegisterOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu, FocusMap::kUnitPath, FocusMap::MakeOwnerFill(refCfg));
+
+			rig.Frame(3);
+			const VpSkeleton::AcquireResult rBundleCropped = memo->Acquire(VpSkeleton::kFocusMap, 3u, VpSkeleton::AcquireForm::Cpu);
+			const VpSkeleton::AcquireResult rRefCropped = refMemo.Acquire(VpSkeleton::kFocusMap, 3u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(rBundleCropped.Ok() && rRefCropped.Ok(), L"SEAM-05: kFocusMap Acquire(3) must succeed");
+			Assert::AreEqual(rRefCropped.cpuBytes, rBundleCropped.cpuBytes);
+
+			// Straddling block row by = 1 spans y = [8..15), straddling barTop = 12 and y = 11 sharp bar edge.
+			const size_t straddleIdx = static_cast<size_t>(1 * grid.gw + 2);
+			const FocusMap::Block gotCropped = FocusMap::Unpack(rBundleCropped.cpu + straddleIdx * FocusMap::kBytesPerBlock);
+			const FocusMap::Block expCropped = FocusMap::Unpack(rRefCropped.cpu + straddleIdx * FocusMap::kBytesPerBlock);
+			Assert::AreEqual(expCropped.defocus, gotCropped.defocus, 1e-5f,
+				L"SEAM-05: Bundle kFocusMap straddling block must match activeRect ground truth");
+
+			// Negative control: sampleSeq = 3 has no cropped SourcePlaneSet -> full-frame rect includes y = 11 sharp bar edge.
+			rig.Frame(4);
+			const VpSkeleton::AcquireResult rBundleUncropped = memo->Acquire(VpSkeleton::kFocusMap, 4u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(rBundleUncropped.Ok());
+			const FocusMap::Block gotUncropped = FocusMap::Unpack(rBundleUncropped.cpu + straddleIdx * FocusMap::kBytesPerBlock);
+			Assert::IsTrue(gotCropped.defocus > gotUncropped.defocus + 0.25f,
+				L"SEAM-05 negative control: activeRect exclusion of y=11 bar step must prevent false sharp-edge defocus drop");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChromaAheadDemandPushesSetChromaAheadWantedOnlyForAdmittedAheadP10c)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChromaAheadDemandPushesSetChromaAheadWantedOnlyForAdmittedAheadP10c)
+		{
+			Rig rig(Lane("on"));
+			rig.ResyncApply("on");
+			rig.Life(RE::Lifecycle::GpuCreated);
+
+			auto ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			struct FeedRegGuard
+			{
+				const void* h;
+				std::shared_ptr<Vpv::Capture::SourceRing> r;
+				~FeedRegGuard()
+				{
+					if (r) r->SetWanted(false);
+					VpSkeleton::SourceRingFeeds::Unregister(h);
+				}
+			} feedGuard{ rig.Host(), ring };
+			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Register(rig.Host(), ring));
+
+			// Negative control 1: active lane with no kP10cGrainSplitChroma ahead consumer keeps ChromaAheadWanted() false.
+			rig.Frame(1);
+			Assert::IsFalse(ring->ChromaAheadWanted(),
+				L"SEAM-18 negative control 1: default graph with no P10c ahead consumer must keep ChromaAheadWanted false");
+
+			// Negative control 2: consumer reading kP10cGrainSplitChroma with aheadDepth == 0 keeps ChromaAheadWanted() false.
+			int extOwner = 0;
+			VpSkeleton::ConsumerDecl syncChroma;
+			syncChroma.id = 910;
+			syncChroma.name = "test.sync_chroma";
+			syncChroma.aheadDepth = 0;
+			VpSkeleton::AddConsume(syncChroma, VpSkeleton::kP10cGrainSplitChroma);
+			rig.sk.SetExternalDemand(rig.Host(), &extOwner, { syncChroma }, {});
+			rig.Frame(2);
+			Assert::IsFalse(ring->ChromaAheadWanted(),
+				L"SEAM-18 negative control 2: aheadDepth=0 P10c consumer must not request queued chroma ahead");
+
+			// Positive case: consumer reading kP10cGrainSplitChroma with aheadDepth == 2 enables ChromaAheadWanted().
+			VpSkeleton::ConsumerDecl aheadChroma = syncChroma;
+			aheadChroma.aheadDepth = 2;
+			rig.sk.SetExternalDemand(rig.Host(), &extOwner, { aheadChroma }, {});
+			rig.Frame(3);
+			Assert::IsTrue(ring->ChromaAheadWanted(),
+				L"SEAM-18: admitted look-ahead kP10cGrainSplitChroma consumer must set ChromaAheadWanted(true)");
+
+			// Pathway switch to Original (SettingsApplied code = 1) immediately withdraws ChromaAheadWanted.
+			rig.Life(RE::Lifecycle::SettingsApplied, 1);
+			Assert::IsFalse(ring->ChromaAheadWanted(),
+				L"SEAM-18: switching to Original pathway must clear ChromaAheadWanted(false)");
+			rig.sk.ClearExternalDemand(rig.Host(), &extOwner);
 		}
 	};
 }

@@ -7,6 +7,9 @@
 #include <VP-V/modules/motion/estimation/global_model/PhotometricVerdict.h>
 #include "PhotometricRefineScenes.h"
 #include "SyntheticCameraFields.h"
+#include "SyntheticBoatPhysics.h"
+#include <VP-V/modules/motion/estimation/global_model/GlobalModelTemporal.h>
+#include <VP-V/modules/motion/estimation/global_model/link/AheadFlow.h>
 #include <VP-V/core/RobustStats.h>
 #include <VP-V/tests/support/D0Time.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
@@ -6331,6 +6334,285 @@ namespace VideoProcessorTest
 				const double bgErr2 = RegionP90Error(fb2, rec2.params, H_key, isBg);
 				Require(IsUsable(rec2) && rec2.params.type == ModelType::Homography && bgErr2 < 0.3,
 					Fmt("SymmetricLb 9b: must recover strongly nonlinear keystone Homography in lb (< 0.3 px)", rec2));
+			}
+		}
+	};
+
+	TEST_CLASS(MarineRotation3DBoatPhysicsTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(MarineSkyAndDispersiveOceanWavePhysicsRecovers3DRotationAndRejects2DRoll)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MarineSkyAndDispersiveOceanWavePhysicsRecovers3DRotationAndRejects2DRoll)
+		{
+			// PROD-09 / PROD-17 / TEST-02: Non-circular ground truth from exact 3D camera rotation K*R*K^-1
+			// (PureRotationHomography) + 12-mode capillary-gravity dispersive wave spectrum (DispersiveWaveFlowPx).
+			const int W = 1920, H = 1088, bs = 16;
+			const int gw = W / bs, gh = H / bs;
+			const Rect pic{ 0, 0, W, H };
+			const double fTrue = 1600.0;
+			const double diag = std::hypot(static_cast<double>(W), static_cast<double>(H));
+
+			// 1. Direct FitRotation3DWeighted vs non-circular PureRotationHomography ground truth on upper-frame rigid sky:
+			//    focal length fTrue = 1600 px differs from prior f0 = diag = 2206.9 px, proving Gauss-Newton log-focal
+			//    convergence and Schur-complement Fisher conditioning >= 0.25.
+			const double wxTrue = -0.008, wyTrue = 0.015, wzTrue = 0.012;
+			const BoatPhysics::Mat3 Hgt = BoatPhysics::PureRotationHomography(wxTrue, wyTrue, wzTrue, fTrue, 0.0, 0.0);
+			std::vector<Sample> skySamples;
+			for (int by = 0; by < gh; ++by)
+			{
+				if ((by + 0.5) * bs > 560.0)
+					continue;
+				for (int bx = 0; bx < gw; ++bx)
+				{
+					Sample s;
+					BlockCentre(bx, by, bs, pic, &s.x, &s.y);
+					BoatPhysics::ApplyHomographyDelta(Hgt, s.x, s.y, s.dx, s.dy);
+					s.w = 1.0;
+					skySamples.push_back(s);
+				}
+			}
+			Params fitted3D;
+			double fisherCond3D = 0.0;
+			Assert::IsTrue(FitRotation3DWeighted(skySamples.data(), static_cast<int>(skySamples.size()),
+				diag, 0.25, static_cast<double>(W), static_cast<double>(H), fitted3D, &fisherCond3D));
+			Assert::IsTrue(fisherCond3D >= 0.25, L"3D yaw/pitch/roll must satisfy Schur-complement Fisher conditioning >= 0.25");
+			double maxSkyErr = 0.0;
+			for (size_t i = 0; i < skySamples.size(); ++i)
+			{
+				double pdx = 0.0, pdy = 0.0;
+				Displacement(fitted3D, skySamples[i].x, skySamples[i].y, &pdx, &pdy);
+				maxSkyErr = (std::max)(maxSkyErr, std::hypot(pdx - skySamples[i].dx, pdy - skySamples[i].dy));
+			}
+			Assert::IsTrue(maxSkyErr < 0.05, L"FitRotation3DWeighted must match non-circular PureRotationHomography to < 0.05 px");
+
+			// Negative control 1: pure 2D rotation (wx = wy = 0, wz = 1 deg) carries zero perspective quadratic signal,
+			// so focal length u is unobservable and Schur-complement fisherCond MUST fall below 0.25 (preventing Rotation3D hijack).
+			std::vector<Sample> pure2DRoll;
+			const double th2d = BoatPhysics::kPi / 180.0;
+			for (int by = 0; by < gh; by += 2)
+			{
+				for (int bx = 0; bx < gw; bx += 2)
+				{
+					Sample s;
+					BlockCentre(bx, by, bs, pic, &s.x, &s.y);
+					s.dx = (std::cos(th2d) - 1.0) * s.x - std::sin(th2d) * s.y;
+					s.dy = std::sin(th2d) * s.x + (std::cos(th2d) - 1.0) * s.y;
+					s.w = 1.0;
+					pure2DRoll.push_back(s);
+				}
+			}
+			Params fitted2D;
+			double fisherCond2D = 1.0;
+			Assert::IsTrue(FitRotation3DWeighted(pure2DRoll.data(), static_cast<int>(pure2DRoll.size()),
+				diag, 0.25, static_cast<double>(W), static_cast<double>(H), fitted2D, &fisherCond2D));
+			Assert::IsTrue(fisherCond2D < 0.25, L"Negative control: pure 2D roll has unobservable focal length (fisherCond < 0.25)");
+
+			// 2. Full Fitter + multi-stride smooth water exclusion on marine horizon (rigid sky y <= 580 px, dispersive ocean waves y > 580 px).
+			const double horizonY = 580.0, camHeightM = 2.5, dt = 1.0 / 24.0, swellBiasMps = 1.5;
+			Config cfgWater;
+			cfgWater.maxModel = ModelType::Homography;
+			cfgWater.waterBlockExclude = true;
+			cfgWater.dynTexture = false;
+			Fitter fitterWater(cfgWater);
+
+			Config cfgNoWater = cfgWater;
+			cfgNoWater.waterBlockExclude = false;
+			Fitter fitterNoWater(cfgNoWater);
+
+			std::vector<float> fx(static_cast<size_t>(gw * gh)), fy(static_cast<size_t>(gw * gh)), tr(static_cast<size_t>(gw * gh), 1.0f);
+			double lastSkyRmsWater = 999.0, maxWaterExcludedShare = 0.0;
+			CameraMotion lastRec;
+			for (int frame = 1; frame <= 5; ++frame)
+			{
+				const double tSec = frame * dt;
+				for (int by = 0; by < gh; ++by)
+				{
+					for (int bx = 0; bx < gw; ++bx)
+					{
+						double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+						BlockCentre(bx, by, bs, pic, &x, &y);
+						BoatPhysics::MarineHorizonFlowCenteredPx(
+							x, y, pic, wxTrue, wyTrue, wzTrue, horizonY, fTrue, camHeightM, tSec, dt, swellBiasMps, dx, dy);
+						const size_t idx = static_cast<size_t>(by * gw + bx);
+						fx[idx] = static_cast<float>(dx);
+						fy[idx] = static_cast<float>(dy);
+					}
+				}
+				PairInput in;
+				in.seq = static_cast<uint64_t>(frame);
+				in.pairFrom = static_cast<uint64_t>(frame - 1);
+				in.pairTo = static_cast<uint64_t>(frame);
+				in.pairSeconds = dt;
+				in.gridW = gw;
+				in.gridH = gh;
+				in.blockSize = bs;
+				in.picture = pic;
+				in.fwdX = fx.data();
+				in.fwdY = fy.data();
+				in.fwdTrust = tr.data();
+				in.precisionPx = 0.25;
+
+				lastRec = fitterWater.Fit(in);
+				(void)fitterNoWater.Fit(in);
+				maxWaterExcludedShare = (std::max)(maxWaterExcludedShare, lastRec.signals.waterExcludedShare);
+
+				double sqSum = 0.0;
+				int skyCount = 0;
+				for (int by = 0; by < gh; ++by)
+				{
+					if ((by + 0.5) * bs > horizonY)
+						continue;
+					for (int bx = 0; bx < gw; ++bx)
+					{
+						double x = 0.0, y = 0.0, gdx = 0.0, gdy = 0.0, pdx = 0.0, pdy = 0.0;
+						BlockCentre(bx, by, bs, pic, &x, &y);
+						BoatPhysics::ApplyHomographyDelta(Hgt, x, y, gdx, gdy);
+						Displacement(lastRec.params, x, y, &pdx, &pdy);
+						const double e = std::hypot(pdx - gdx, pdy - gdy);
+						sqSum += e * e;
+						++skyCount;
+					}
+				}
+				lastSkyRmsWater = std::sqrt(sqSum / (std::max)(1, skyCount));
+			}
+			Require(CameraRdSynth::IsUsable(lastRec), Fmt("Marine horizon Rotation3D fit usable", lastRec));
+			Assert::IsTrue(maxWaterExcludedShare >= 0.20,
+				L"Multi-stride smooth curvature must exclude >= 20% dispersive ocean wave blocks");
+			Assert::IsTrue(lastSkyRmsWater < 0.25,
+				L"Marine horizon camera fit must recover rigid sky 3D rotation within 0.25 px RMS");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Rotation3DAlgebraTemporalRateClampAndAheadFlowCycleTrust)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Rotation3DAlgebraTemporalRateClampAndAheadFlowCycleTrust)
+		{
+			const Rect pic{ 0, 0, 1920, 1088 };
+			const Params r3d = ComposeRotation3D(-0.007, 0.013, 0.009, 1600.0);
+			const Params pan = PanModel(6.0, -3.5);
+
+			// 1. PROD-09: Invert(Rotation3D) & Compose(Rotation3D, Translation) preserve exact projective H without dropping h[6], h[7].
+			const Params r3dInv = Invert(r3d);
+			bool okId = false;
+			const Params idCheck = Compose(r3d, r3dInv, &okId);
+			Assert::IsTrue(okId);
+			Assert::IsTrue(MaxCornerDifference(idCheck, IdentityParams(ModelType::Homography), pic) * 2206.9 < 1e-6);
+
+			bool okComp = false;
+			const Params comp = Compose(pan, r3d, &okComp);
+			Assert::IsTrue(okComp);
+			Assert::IsTrue(comp.type == ModelType::Homography,
+				L"Compose(Translation, Rotation3D) must upgrade type to Homography so projective denominator is evaluated");
+			// Verify composition point-by-point: (pan o r3d)(x) == pan(r3d(x)).
+			double dx1 = 0.0, dy1 = 0.0, dx2 = 0.0, dy2 = 0.0, dxC = 0.0, dyC = 0.0;
+			Displacement(r3d, 640.0, -360.0, &dx1, &dy1);
+			Displacement(pan, 640.0 + dx1, -360.0 + dy1, &dx2, &dy2);
+			Displacement(comp, 640.0, -360.0, &dxC, &dyC);
+			Assert::AreEqual(dx1 + dx2, dxC, 1e-6);
+			Assert::AreEqual(dy1 + dy2, dyC, 1e-6);
+
+			// 2. PROD-09: FixedLagSmoother handles pure Rotation3D window AND mixed Rotation3D + Translation window without degenerating.
+			{
+				FixedLagSmoother pureSmoother(1);
+				for (uint64_t seq = 1; seq <= 3; ++seq)
+				{
+					CameraMotion m;
+					m.seq = seq;
+					m.pairFrom = seq - 1;
+					m.pairTo = seq;
+					m.valid = true;
+					m.reason = Reason::Ok;
+					m.confidence = 0.9;
+					m.pairSeconds = 1.0 / 24.0;
+					m.picture = pic;
+					m.params = r3d;
+					pureSmoother.Push(m);
+				}
+				Params smPure;
+				Assert::IsTrue(pureSmoother.Smoothed(2, smPure));
+				Assert::IsTrue(smPure.type == ModelType::Rotation3D);
+				Assert::IsTrue(MaxCornerDifference(smPure, r3d, pic) * 2206.9 < 0.05,
+					L"Pure Rotation3D smoother window must preserve corner displacements within 0.05 px");
+
+				FixedLagSmoother mixedSmoother(1);
+				for (uint64_t seq = 1; seq <= 3; ++seq)
+				{
+					CameraMotion m;
+					m.seq = seq;
+					m.pairFrom = seq - 1;
+					m.pairTo = seq;
+					m.valid = true;
+					m.reason = Reason::Ok;
+					m.confidence = 0.9;
+					m.pairSeconds = 1.0 / 24.0;
+					m.picture = pic;
+					m.params = (seq == 2) ? r3d : pan;
+					mixedSmoother.Push(m);
+				}
+				Params smMixed;
+				Assert::IsTrue(mixedSmoother.Smoothed(2, smMixed));
+				Assert::IsTrue(smMixed.type == ModelType::Homography,
+					L"Mixed Rotation3D + Translation window must solve 4-corner Homography rather than averaging linear coefficients");
+			}
+
+			// 3. PROD-09: TemporalFilter physical acceleration clamp (kRateLimit * m_env) prevents 60fps step blow-up.
+			{
+				TemporalFilter tf;
+				const double dt60 = 1.0 / 60.0;
+				SimilarityRates steady{};
+				steady.tx = 100.0;
+				for (int k = 0; k < 6; ++k)
+					tf.Update(dt60, steady, nullptr);
+				SimilarityRates reversal{};
+				reversal.tx = -100.0;
+				tf.Update(dt60, reversal, nullptr);
+				SimilarityRates pred{};
+				Assert::IsTrue(tf.Predict(dt60, pred));
+				// Under the old (pi/2)/dt = 94.25x rate limit, predicted tx overshot past -250 px/s in a single 16.7ms step;
+				// under physical kRateLimit = 4 s^-1, predicted tx stays bounded within [-150, +150] px/s.
+				Assert::IsTrue(std::fabs(pred.tx) < 150.0,
+					L"TemporalFilter acceleration clamp must stay physically bounded at 60 fps");
+			}
+
+			// 4. PROD-19: AheadToSourceGrid computes genuine forward-backward cycle-consistency bwdTrust instead of copying fwdTrust.
+			{
+				CameraLink::AheadCopy ac;
+				ac.seq = 10;
+				ac.pairFrom = 9;
+				ac.pairTo = 10;
+				ac.gridW = 16;
+				ac.gridH = 16;
+				ac.cellEnginePx = 8;
+				ac.engineW = 128;
+				ac.engineH = 128;
+				ac.unitsPerEnginePx = 32.0;
+				ac.enginePxToSource = 2.0;   // cellSourcePx = 16 px
+				ac.trustToleranceEnginePx = 1.5f;
+				const size_t cells = ac.Cells();
+				// Uniform +1 cell (+8 engine px = +256 raw units) forward, -1 cell (-256 raw units) backward -> cycle-consistent!
+				ac.forward.assign(cells * 2, 0);
+				ac.backward.assign(cells * 2, 0);
+				for (size_t i = 0; i < cells; ++i)
+				{
+					ac.forward[i * 2] = 256;
+					ac.backward[i * 2] = -256;
+				}
+				// Corrupt cell (8, 8)'s backward vector to +512 (+16 engine px -> 24 engine px cycle error >> 2 * 1.5 px tolerance)!
+				const size_t badIdx = 8u * 16u + 8u;
+				ac.backward[badIdx * 2] = 512;
+				ac.forwardCost.assign(cells, 10u);
+				ac.trust.assign(cells, 0.9f);
+
+				CameraLink::FieldCopy fc;
+				Assert::IsTrue(CameraLink::AheadToSourceGrid(ac, 16, 16, fc));
+				const size_t goodIdx = 8u * 16u + 4u;
+				Assert::AreEqual(0.9f, fc.fwdTrust[goodIdx], 1e-5f);
+				Assert::AreEqual(0.9f, fc.bwdTrust[goodIdx], 1e-5f, L"Cycle-consistent interior cell preserves full bwdTrust");
+				Assert::AreEqual(0.9f, fc.fwdTrust[badIdx], 1e-5f, L"fwdTrust remains untouched");
+				Assert::AreEqual(0.0f, fc.bwdTrust[badIdx], 1e-5f,
+					L"Negative control: cycle-inconsistent backward vector must get bwdTrust == 0 instead of blind fwdTrust copy");
 			}
 		}
 	};

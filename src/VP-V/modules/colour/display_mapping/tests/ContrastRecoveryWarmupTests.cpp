@@ -1420,18 +1420,71 @@ namespace VideoProcessorTest
 		{
 			using namespace ContrastRecoveryWarmupTestDetail;
 			SyntheticFrameRig rig;
+			rig.params.dynamic_constants = true;
+			const std::string envCompute = VpContrastRecoveryWarmup::ResolveAdapterEnvTag(nullptr, false);
+			const std::string envNoCompute = VpContrastRecoveryWarmup::ResolveAdapterEnvTag(nullptr, true);
+			Assert::IsTrue(envCompute.empty(), L"ResolveAdapterEnvTag(nullptr, false) returns empty baseline tag");
+			Assert::IsFalse(envNoCompute.empty(), L"ResolveAdapterEnvTag(nullptr, true) encodes nc=1");
+			Assert::IsTrue(envNoCompute.find("nc=1") != std::string::npos);
+
 			VpContrastRecoveryWarmup::Contract cA = VpContrastRecoveryWarmup::BuildContract(
 				1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, true, false);
 			VpContrastRecoveryWarmup::Contract cB = cA;
-			cA.adapterEnvTag = "luid:0:101|fl:45312|nc:0";
-			cB.adapterEnvTag = "luid:0:202|fl:45312|nc:1";
+			cA.adapterEnvTag = envCompute;
+			cB.adapterEnvTag = envNoCompute;
 			Assert::AreNotEqual(VpContrastRecoveryWarmup::MakeKey(cA), VpContrastRecoveryWarmup::MakeKey(cB),
-				L"distinct adapter environment tags must yield distinct persistent contract keys");
+				L"ResolveAdapterEnvTag compute vs noCompute must yield distinct persistent contract keys");
+
+			const std::string tagAdapter1 = VpWarmCacheMarker::FormatAdapterEnvTag(0, 101u, 0xb100, false);
+			const std::string tagAdapter2 = VpWarmCacheMarker::FormatAdapterEnvTag(0, 202u, 0xb100, false);
+			cA.adapterEnvTag = tagAdapter1;
+			cB.adapterEnvTag = tagAdapter2;
+			Assert::AreNotEqual(VpContrastRecoveryWarmup::MakeKey(cA), VpContrastRecoveryWarmup::MakeKey(cB),
+				L"distinct adapter LUID tags must yield distinct persistent contract keys");
 
 			ReaperDrainGuard reaperDrain;
+			OwnedCache shared;
 			VpContrastRecoveryWarmup::Controller ctrl;
+			const VpContrastRecoveryWarmup::Context ctx{
+				rig.source, rig.target, rig.params, nullptr, shared.cache, true, false
+			};
+			const auto base = ctrl.Evaluate(1, 0.3f, ctx, [&]() {
+				return VpContrastRecoveryWarmup::BuildContract(
+					1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, true, false);
+			});
+			Assert::IsFalse(base.hold);
+			Assert::IsFalse(ctrl.Pending());
+
+			const VpContrastRecoveryWarmup::Contract offContract = VpContrastRecoveryWarmup::BuildContract(
+				1, rig.source, rig.target, rig.params, nullptr, 0, nullptr, false, false);
+			const std::string offKey = VpContrastRecoveryWarmup::MakeKey(offContract);
+			auto worker = std::make_shared<NlsPipelinePreparation>();
+			auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+			ActiveWorkerOf(ctrl) = worker;
+			ActiveCancelOf(ctrl) = cancelFlag;
+
+			auto blockedJob = std::make_shared<BlockedJobState>();
+			ReleaseJobGuard releaseBlocked{ blockedJob };
+			Assert::IsTrue(SubmitBounded(*worker, offKey, [blockedJob, cancelFlag]() {
+				blockedJob->started.store(true, std::memory_order_release);
+				std::unique_lock<std::mutex> lk(blockedJob->mu);
+				blockedJob->cv.wait_for(lk, kWaitBound, [&]() {
+					return blockedJob->released || cancelFlag->load(std::memory_order_acquire);
+				});
+				blockedJob->finished.store(true, std::memory_order_release);
+				return !cancelFlag->load(std::memory_order_acquire);
+			}));
+			Assert::IsTrue(WaitFor([&]() { return blockedJob->started.load(std::memory_order_acquire); }, kWaitBound));
+
+			const auto held = ctrl.Evaluate(1, 0.0f, ctx, [&]() { return offContract; });
+			Assert::IsTrue(held.hold, L"0.3 -> 0.0 crossing must hold while worker job is in flight");
+			Assert::IsTrue(ctrl.Pending(), L"precondition: ctrl.Pending() must be true before Stop()");
+
 			ctrl.Stop();
-			Assert::IsFalse(ctrl.Pending(), L"Stop() must leave Pending() false");
+			Assert::IsFalse(ctrl.Pending(), L"Stop() while Pending() == true must immediately clear Pending() to false");
+			Assert::IsTrue(cancelFlag->load(std::memory_order_acquire), L"Stop() must signal cooperative cancel flag");
+			blockedJob->Unblock();
+			Assert::IsTrue(WaitFor([&]() { return blockedJob->finished.load(std::memory_order_acquire); }, kWaitBound));
 			ctrl.Resume();
 		}
 	};

@@ -637,6 +637,7 @@ namespace LogSizeGuardTestsNs
 				{
 					WrappedTarget() = nullptr;
 					Vpv::CrashLogObserver::Set(nullptr);
+					CrashState::InstallLogRing();
 				}
 			} cleanup;
 
@@ -645,23 +646,27 @@ namespace LogSizeGuardTestsNs
 			const Vpv::CrashLogObserver::Fn guardFn = Vpv::CrashLogObserver::Load();
 			Assert::IsTrue(guardFn != nullptr);
 
-			// Re-running InstallLogRing() must be an atomic no-op that keeps GuardObserver installed continuously.
 			CrashState::InstallLogRing();
 			Assert::IsTrue(Vpv::CrashLogObserver::Load() == guardFn,
 				L"InstallLogRing must not overwrite GuardObserver with bare LogLineObserver");
 
-			// Place an outer wrapper above GuardObserver, then re-run both InstallLogRing and InstallLogSizeGuardObserver:
-			// neither may create an infinite recursion cycle, and logging one line must invoke TestOuterWrapper once.
 			WrapperHits().store(0, std::memory_order_release);
 			WrappedTarget() = guardFn;
 			Vpv::CrashLogObserver::Set(&TestOuterWrapper);
 
 			CrashState::InstallLogRing();
-			Vpv::Diagnostics::InstallLogSizeGuardObserver();
+			Assert::IsTrue(Vpv::CrashLogObserver::Load() == &TestOuterWrapper,
+				L"InstallLogRing with outer wrapper above GuardObserver must keep outer wrapper installed");
 
-			Vpv::CrashLogObserver::Notify(Vpv::CrashLogObserver::Load(), "observer-chain-cycle-check");
+			Vpv::Diagnostics::InstallLogSizeGuardObserver();
+			Vpv::CrashLogObserver::Notify(Vpv::CrashLogObserver::Load(), "observer-chain-cycle-check-before-reinstall");
 			Assert::AreEqual(1, WrapperHits().load(std::memory_order_acquire),
-				L"outer wrapper must execute once without cyclic recursion");
+				L"outer wrapper must execute once after InstallLogSizeGuardObserver");
+
+			CrashState::InstallLogRing();
+			Vpv::CrashLogObserver::Notify(Vpv::CrashLogObserver::Load(), "observer-chain-cycle-check-after-reinstall");
+			Assert::AreEqual(2, WrapperHits().load(std::memory_order_acquire),
+				L"subsequent InstallLogRing() must never drop TestOuterWrapper from the observer chain");
 		}
 	};
 }

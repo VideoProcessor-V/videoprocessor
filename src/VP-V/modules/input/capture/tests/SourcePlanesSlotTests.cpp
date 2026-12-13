@@ -267,6 +267,21 @@ namespace SourcePlanesSlotTestsNs
 			const QueueWindow win = SlotWindow(40, r.m.Epoch(), "cfa-3a slot test");
 			r.m.SetWindow(win);
 			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			struct CpuSlotRingGuard
+			{
+				const void* host;
+				std::shared_ptr<Vpv::Capture::SourceRing>& ringRef;
+				~CpuSlotRingGuard()
+				{
+					SourceRingFeeds::Unregister(host);
+					if (ringRef)
+					{
+						ringRef->SetWanted(false);
+						ringRef->ReleaseGraveyard();
+					}
+					SourcePlanes::Forget(host);
+				}
+			} ringGuard{ &hostKey, ring };
 			ring->SetWanted(true);
 			ring->Board().Publish(win);
 			SourceRingFeeds::Register(&hostKey, ring);
@@ -303,10 +318,6 @@ namespace SourcePlanesSlotTestsNs
 
 			// The just-rendered frame is still served in the same slot (the queued declines do not disturb it).
 			Assert::IsTrue(r.Acquire(40).Ok(), L"slot of 40 still serves 40");
-
-			SourceRingFeeds::Unregister(&hostKey);
-			ring->SetWanted(false);
-			ring->ReleaseGraveyard();
 		}
 
 		// Original pathway: the observer offers nothing at Entrance, so nothing is kept for the slot (Bill's pathway untouched).
@@ -462,6 +473,7 @@ namespace SourcePlanesSlotTestsNs
 			payload->rawEncoding = VideoFrameEncoding::P010;
 			payload->rawRowBytes = rowBytes;
 			payload->earlyHeight = hgt;
+			payload->earlyUploadRows = int(size_t(hgt) + chromaRows);
 			AheadFrame af;
 			af.seq = queuedSeq;
 			af.width = w;
@@ -493,18 +505,40 @@ namespace SourcePlanesSlotTestsNs
 				memo.NotePresented(rendered);   // the post-present slot of `rendered`
 			};
 			SkeletonMemo shortMemo, fullMemo;
+			struct SlotGpuScopeGuard
+			{
+				const void* host;
+				std::shared_ptr<Vpv::Capture::SourceRing>& ring;
+				SkeletonMemo& shortM;
+				SkeletonMemo& fullM;
+				Vpv::Skeleton::OwnerGpuDevice& owner;
+				EarlyUpload& earlyUp;
+				~SlotGpuScopeGuard()
+				{
+					SourceRingFeeds::Unregister(host);
+					if (ring)
+					{
+						ring->SetWanted(false);
+						ring->ReleaseGraveyard();
+					}
+					shortM.ReleaseGpuSpots();
+					fullM.ReleaseGpuSpots();
+					owner.Release();
+					earlyUp.Close();
+					SourcePlanes::Forget(host);
+				}
+			} scopeGuard{ &hostKey, ring, shortMemo, fullMemo, ownerGpu, early };
 			slotMemo(shortMemo, planeBytes - 1u);
 			SourceRingFeeds::Register(&hostKey, ring);
 			ring->Update(&af, 1);
+			af = AheadFrame{};
 
-			// The short grant: a visible decline, by name, nothing allocated.
 			const AcquireResult refused = shortMemo.Acquire(kP13SourceRing, queuedSeq, AcquireForm::Gpu);
 			const std::string why = shortMemo.LastCause(kP13SourceRing);
 			Assert::IsTrue(!refused.Ok() && Has(why, "p13: no VRAM grant for queued unpack"),
 				(L"short grant: declined by name; cause: " + std::wstring(why.begin(), why.end())).c_str());
 			Assert::IsTrue(shortMemo.GpuBytes() == 0 && ownerGpu.GetStats().live == 0, L"short grant: nothing allocated");
 
-			// The full grant: served in the slot, a memo-owned R16 plane of the queued frame.
 			slotMemo(fullMemo, planeBytes);
 			const AcquireResult served = fullMemo.Acquire(kP13SourceRing, queuedSeq, AcquireForm::Gpu);
 			const std::string cause = fullMemo.LastCause(kP13SourceRing);
@@ -515,7 +549,6 @@ namespace SourcePlanesSlotTestsNs
 			Assert::IsTrue(facts != nullptr && facts->seq == queuedSeq && facts->sourceBits == 10 && !facts->fullRange,
 				L"full grant: the queued frame's facts (P010: 10-bit, limited)");
 
-			// Read the served plane back through a host-readable copy of the same format (a blit: no conversion).
 			const pl_tex plane = static_cast<pl_tex>(served.gpu.resource);
 			Assert::IsTrue(plane != nullptr && (plane->params.format->caps & PL_FMT_CAP_HOST_READABLE) != 0, L"R16 is host readable here");
 			pl_tex_params rp{};
@@ -524,20 +557,24 @@ namespace SourcePlanesSlotTestsNs
 			rp.format = plane->params.format;
 			rp.host_readable = true;
 			rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(fixture.Gpu(), &rp);
-			Assert::IsNotNull(readable, L"readable copy");
+			struct PlTexGuard
+			{
+				pl_gpu gpu;
+				pl_tex tex = nullptr;
+				~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			} readable{ fixture.Gpu(), pl_tex_create(fixture.Gpu(), &rp) };
+			Assert::IsNotNull(readable.tex, L"readable copy");
 			pl_tex_blit_params bp{};
 			bp.src = plane;
-			bp.dst = readable;
+			bp.dst = readable.tex;
 			pl_tex_blit(fixture.Gpu(), &bp);
 			std::vector<uint16_t> got(size_t(w) * size_t(hgt));
 			pl_tex_transfer_params d{};
-			d.tex = readable;
+			d.tex = readable.tex;
 			d.ptr = got.data();
 			Assert::IsTrue(pl_tex_download(fixture.Gpu(), &d), L"download");
-			pl_tex_destroy(fixture.Gpu(), &readable);
+			pl_tex_destroy(fixture.Gpu(), &readable.tex);
 
-			// The production CPU decode (AnalysisLumaSource, P010) of the same bytes: 0 code difference.
 			AnalysisLumaSource src;
 			src.data = raw.data();
 			src.dataBytes = raw.size();
@@ -558,15 +595,6 @@ namespace SourcePlanesSlotTestsNs
 						++differ;
 				}
 			Assert::AreEqual(size_t(0), differ, L"queued luma served in the slot equals the CPU unpack (integer law: 0 code difference)");
-
-			SourceRingFeeds::Unregister(&hostKey);
-			ring->SetWanted(false);
-			ring->ReleaseGraveyard();
-			shortMemo.ReleaseGpuSpots();
-			fullMemo.ReleaseGpuSpots();
-			ownerGpu.Release();
-			early.Close();
-			SourcePlanes::Forget(&hostKey);
 		}
 
 		// P13 strictly demand-gated queued chroma ahead (VariantKey{plane=2}, RG16) + packed 12-bit RGB (R12B) luma/chroma
@@ -578,12 +606,33 @@ namespace SourcePlanesSlotTestsNs
 		TEST_METHOD(DemandGatedChromaAheadAndPackedRgbZeroSlotRetention)
 		{
 			TargetLutGpuFixture fixture;
-			Assert::IsTrue(fixture.Create(), L"WARP D3D11 + libplacebo test device");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"DemandGatedChromaAheadAndPackedRgbZeroSlotRetention",
+				fixture.Create(),
+				"no D3D11 device for P13 chroma ahead test"))
+			{
+				return;
+			}
 
 			const int w = 64, hgt = 16;
 			const size_t p010RowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8u;
-			const size_t p010Rows = static_cast<size_t>(hgt + hgt / 2);
+			const size_t p010Rows = static_cast<size_t>(Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P010, hgt));
+			Assert::AreEqual<size_t>(24u, p010Rows, L"P010 64x16 earlyUploadRows == 16 + 8 == 24 while earlyHeight == 16");
 			std::vector<uint8_t> p010Raw(p010RowBytes * p010Rows, 0u);
+			std::vector<uint16_t> expectedP010Y(static_cast<size_t>(w) * static_cast<size_t>(hgt), 0u);
+			std::vector<uint16_t> expectedP010Uv(static_cast<size_t>(w / 2) * static_cast<size_t>(hgt / 2) * 2u, 0u);
+			for (int y = 0; y < hgt; ++y)
+			{
+				uint8_t* yRow = p010Raw.data() + static_cast<size_t>(y) * p010RowBytes;
+				for (int x = 0; x < w; ++x)
+				{
+					const uint16_t y16 = static_cast<uint16_t>((96 + ((y * 19 + x * 7) % 800)) << 6);
+					yRow[x * 2 + 0] = static_cast<uint8_t>(y16 & 0xFFu);
+					yRow[x * 2 + 1] = static_cast<uint8_t>(y16 >> 8);
+					expectedP010Y[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] = y16;
+				}
+			}
 			for (int cy = 0; cy < hgt / 2; ++cy)
 			{
 				uint8_t* uvRow = p010Raw.data() + static_cast<size_t>(hgt + cy) * p010RowBytes;
@@ -595,18 +644,73 @@ namespace SourcePlanesSlotTestsNs
 					uvRow[cx * 4 + 1] = static_cast<uint8_t>(cb >> 8);
 					uvRow[cx * 4 + 2] = static_cast<uint8_t>(cr & 0xFFu);
 					uvRow[cx * 4 + 3] = static_cast<uint8_t>(cr >> 8);
+					const size_t uvAt = (static_cast<size_t>(cy) * static_cast<size_t>(w / 2) + static_cast<size_t>(cx)) * 2u;
+					expectedP010Uv[uvAt + 0u] = cb;
+					expectedP010Uv[uvAt + 1u] = cr;
 				}
 			}
 
-			// 1-slot EarlyUpload pool: proves RawSlotReleaseGuard releases the raw slot immediately inside FillSourcePlane!
+			auto downloadPlane16 = [&](pl_tex srcTex, int components) -> std::vector<uint16_t> {
+				Assert::IsNotNull(srcTex);
+				pl_tex_params rp{};
+				rp.w = srcTex->params.w;
+				rp.h = srcTex->params.h;
+				rp.format = srcTex->params.format;
+				rp.host_readable = true;
+				rp.blit_dst = true;
+				struct PlTexGuard
+				{
+					pl_gpu gpu;
+					pl_tex tex = nullptr;
+					~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+				} copy{ fixture.Gpu(), pl_tex_create(fixture.Gpu(), &rp) };
+				Assert::IsNotNull(copy.tex);
+				pl_tex_blit_params bp{};
+				bp.src = srcTex;
+				bp.dst = copy.tex;
+				pl_tex_blit(fixture.Gpu(), &bp);
+				std::vector<uint16_t> out(static_cast<size_t>(rp.w) * static_cast<size_t>(rp.h) * static_cast<size_t>(components), 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = copy.tex;
+				dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(fixture.Gpu(), &dl));
+				return out;
+			};
+
 			EarlyUpload early;
+			static int hostKey = 0;
+			const uint64_t rendered = 100u, seqP010 = 101u, seqR12B = 102u;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
+			SkeletonMemo gateOffMemo, activeMemo;
+			struct ChromaSlotScopeGuard
+			{
+				const void* host;
+				std::shared_ptr<Vpv::Capture::SourceRing>& ring;
+				SkeletonMemo& offM;
+				SkeletonMemo& actM;
+				Vpv::Skeleton::OwnerGpuDevice& owner;
+				EarlyUpload& earlyUp;
+				~ChromaSlotScopeGuard()
+				{
+					SourceRingFeeds::Unregister(host);
+					if (ring)
+					{
+						ring->SetWanted(false);
+						ring->ReleaseGraveyard();
+					}
+					offM.ReleaseGpuSpots();
+					actM.ReleaseGpuSpots();
+					owner.Release();
+					earlyUp.Close();
+					SourcePlanes::Forget(host);
+				}
+			} scopeGuard{ &hostKey, ring, gateOffMemo, activeMemo, ownerGpu, early };
+
 			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1), L"EarlyUpload::Open(1 slot)");
 			EarlyUpload::SlotHandle slot1 = early.Upload(p010Raw.data(), p010RowBytes, static_cast<int>(p010Rows));
 			Assert::IsTrue(slot1 != nullptr, L"slot1 uploaded");
 
-			static int hostKey = 0;
-			const uint64_t rendered = 100u, seqP010 = 101u, seqR12B = 102u;
-			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
 			ring->SetWanted(true);
 			Assert::IsFalse(ring->ChromaAheadWanted(), L"ChromaAheadWanted defaults to false (strictly demand-gated)");
 
@@ -620,6 +724,7 @@ namespace SourcePlanesSlotTestsNs
 			payload1->rawEncoding = VideoFrameEncoding::P010;
 			payload1->rawRowBytes = p010RowBytes;
 			payload1->earlyHeight = hgt;
+			payload1->earlyUploadRows = static_cast<int>(p010Rows);
 			payload1->rawBt2020 = true;
 			AheadFrame af1;
 			af1.seq = seqP010;
@@ -629,8 +734,6 @@ namespace SourcePlanesSlotTestsNs
 			payload1.reset();
 			handoff1.reset();
 
-			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
-			SkeletonMemo gateOffMemo, activeMemo;
 			auto initMemo = [&](SkeletonMemo& m) {
 				m.SetHost(&hostKey);
 				m.SetRenderThread(std::this_thread::get_id());
@@ -649,36 +752,99 @@ namespace SourcePlanesSlotTestsNs
 			SourceRingFeeds::Register(&hostKey, ring);
 			ring->Update(&af1, 1);
 
-			// Negative control: with ChromaAheadWanted() == false, VariantKey{plane=2} declines with 0 bytes allocated.
 			VariantKey chromaKey;
 			chromaKey.plane = 2;
 			const AcquireResult offRes = gateOffMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu, chromaKey);
 			Assert::IsTrue(!offRes.Ok() && Has(gateOffMemo.LastCause(kP13SourceRing), "p13: chroma ahead not built"));
 			Assert::AreEqual<uint64_t>(0u, gateOffMemo.GpuBytes(), L"0 bytes allocated when chroma ahead is not demanded");
 
-			// Enable chroma ahead demand and acquire BOTH plane 0 (R16) and plane 2 (RG16) on seqP010.
 			ring->SetChromaAheadWanted(true);
 			Assert::IsTrue(ring->ChromaAheadWanted());
 			initMemo(activeMemo);
 			ring->Update(&af1, 1);
 			af1 = AheadFrame{};
+			{
+				Vpv::Capture::SourceRing::Entry decoded;
+				Assert::IsTrue(ring->Find(seqP010, activeMemo.Epoch(), decoded));
+				Assert::AreEqual<int32_t>(hgt, decoded.height, L"SourceRing preserves picture height 16 while earlyUploadRows == 24");
+			}
 
 			const AcquireResult p010Y = activeMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu);
 			const AcquireResult p010Uv = activeMemo.Acquire(kP13SourceRing, seqP010, AcquireForm::Gpu, chromaKey);
 			Assert::IsTrue(p010Y.Ok() && p010Uv.Ok(), L"P010 luma + demand-gated RG16 chroma served");
+			Assert::IsTrue(p010Y.gpu.width == uint32_t(w) && p010Y.gpu.height == uint32_t(hgt));
 			Assert::IsTrue(p010Uv.gpu.width == uint32_t(w / 2) && p010Uv.gpu.height == uint32_t(hgt / 2) && p010Uv.gpu.index == 1);
 			const Vpv::Capture::SourcePlaneSet* uvFacts = SourcePlanes::FactsOf(p010Uv);
 			Assert::IsTrue(uvFacts != nullptr && uvFacts->planes == 2 && uvFacts->components[1] == 2 && uvFacts->sourceBits == 10);
 			Assert::IsTrue(uvFacts->shiftX[1] == -0.5f && uvFacts->shiftY[1] == -0.5f, L"BT.2020 4:2:0 carries PL_CHROMA_TOP_LEFT (-0.5, -0.5)");
 
-			// Drop seqP010 from SourceRing + ReleaseGraveyard + pl_gpu_finish: while activeMemo STILL holds p010Y + p010Uv,
-			// the 1-slot EarlyUpload pool MUST immediately recycle its single raw slot for seqR12B (0 raw slot retention!).
+			const std::vector<uint16_t> gotP010Y = downloadPlane16(static_cast<pl_tex>(p010Y.gpu.resource), 1);
+			const std::vector<uint16_t> gotP010Uv = downloadPlane16(static_cast<pl_tex>(p010Uv.gpu.resource), 2);
+			Assert::IsTrue(gotP010Y == expectedP010Y, L"P010 luma texels match CPU reference bit-for-bit");
+			Assert::IsTrue(gotP010Uv == expectedP010Uv, L"P010 RG16 chroma texels match CPU reference bit-for-bit");
+
 			ring->Update(nullptr, 0);
 			Assert::AreEqual<size_t>(1u, ring->ReleaseGraveyard());
 			pl_gpu_finish(fixture.Gpu());
 
 			const size_t r12RowBytes = ((SourceUnpack::MinRowBytes(SourceUnpack::Packing::Rgb12, w) + 255u) / 256u) * 256u;
-			std::vector<uint8_t> r12Raw(r12RowBytes * static_cast<size_t>(hgt), 0u);   // all-zero 12-bit full-range black -> Y12=256 (4096), Cb12=Cr12=2048 (32768)
+			std::vector<uint8_t> r12Raw(r12RowBytes * static_cast<size_t>(hgt), 0u);
+			std::vector<uint16_t> expectedR12Y(static_cast<size_t>(w) * static_cast<size_t>(hgt), 0u);
+			std::vector<uint16_t> expectedR12Uv(static_cast<size_t>(w) * static_cast<size_t>(hgt) * 2u, 0u);
+			auto roundDiv64 = [](int64_t num, int64_t den) -> int64_t {
+				return num >= 0 ? (num + den / 2) / den : -(((-num) + den / 2) / den);
+			};
+			auto clamp12 = [](int v) -> int { return v < 0 ? 0 : (v > 4095 ? 4095 : v); };
+			const Vpv::AnalysisDomain::FullRgbCoefficients& fc = Vpv::AnalysisDomain::BT709_FULL;
+			for (int y = 0; y < hgt; ++y)
+			{
+				uint8_t* row = r12Raw.data() + static_cast<size_t>(y) * r12RowBytes;
+				for (int bx = 0; bx < w; bx += 8)
+				{
+					int rCh[8], gCh[8], bCh[8];
+					for (int i = 0; i < 8; ++i)
+					{
+						const int idx = y * w + bx + i;
+						const bool gray = (y == 0);
+						const int g12 = (idx * 67) & 4095;
+						rCh[i] = gray ? g12 : ((idx * 371 + 19) & 4095);
+						gCh[i] = gray ? g12 : ((idx * 997 + 2048) & 4095);
+						bCh[i] = gray ? g12 : ((idx * 1613 + 4095) & 4095);
+
+						int64_t ys = int64_t(fc.yR) * rCh[i] + int64_t(fc.yG) * gCh[i] + int64_t(fc.yB) * bCh[i];
+						if (ys > 4095LL * 65536LL) ys = 4095LL * 65536LL;
+						const int64_t cbs = int64_t(fc.cbR) * rCh[i] + int64_t(fc.cbG) * gCh[i] + int64_t(fc.cbB) * bCh[i];
+						const int64_t crs = int64_t(fc.crR) * rCh[i] + int64_t(fc.crG) * gCh[i] + int64_t(fc.crB) * bCh[i];
+						const int y12 = clamp12(256 + static_cast<int>(roundDiv64(ys * 3504LL, 4095LL * 65536LL)));
+						const int cb12 = clamp12(2048 + static_cast<int>(roundDiv64(cbs * 3584LL, 4095LL * 65536LL)));
+						const int cr12 = clamp12(2048 + static_cast<int>(roundDiv64(crs * 3584LL, 4095LL * 65536LL)));
+						const size_t at = static_cast<size_t>(idx);
+						expectedR12Y[at] = static_cast<uint16_t>(y12 << 4);
+						expectedR12Uv[at * 2u + 0u] = static_cast<uint16_t>(cb12 << 4);
+						expectedR12Uv[at * 2u + 1u] = static_cast<uint16_t>(cr12 << 4);
+					}
+					uint8_t stream[36]{};
+					for (int j = 0; j < 4; ++j)
+					{
+						const int r0 = rCh[2 * j], g0 = gCh[2 * j], b0 = bCh[2 * j];
+						const int r1 = rCh[2 * j + 1], g1 = gCh[2 * j + 1], b1 = bCh[2 * j + 1];
+						const int base = 9 * j;
+						stream[base + 0] = static_cast<uint8_t>(r0 & 0xFF);
+						stream[base + 1] = static_cast<uint8_t>(((r0 >> 8) & 0x0F) | ((g0 & 0x0F) << 4));
+						stream[base + 2] = static_cast<uint8_t>((g0 >> 4) & 0xFF);
+						stream[base + 3] = static_cast<uint8_t>(b0 & 0xFF);
+						stream[base + 4] = static_cast<uint8_t>(((b0 >> 8) & 0x0F) | ((r1 & 0x0F) << 4));
+						stream[base + 5] = static_cast<uint8_t>((r1 >> 4) & 0xFF);
+						stream[base + 6] = static_cast<uint8_t>(g1 & 0xFF);
+						stream[base + 7] = static_cast<uint8_t>(((g1 >> 8) & 0x0F) | ((b1 & 0x0F) << 4));
+						stream[base + 8] = static_cast<uint8_t>((b1 >> 4) & 0xFF);
+					}
+					uint8_t* dstBlk = row + static_cast<size_t>(bx / 8) * 36u;
+					for (int m = 0; m < 36; ++m)
+						dstBlk[m] = stream[m ^ 3];
+				}
+			}
+
 			EarlyUpload::SlotHandle slot2 = early.Upload(r12Raw.data(), r12RowBytes, hgt);
 			Assert::IsTrue(slot2 != nullptr, L"1-slot EarlyUpload pool recycled cleanly while memo holds unpacked planes (0 slot retention!)");
 
@@ -692,6 +858,7 @@ namespace SourcePlanesSlotTestsNs
 			payload2->rawEncoding = VideoFrameEncoding::R12B;
 			payload2->rawRowBytes = r12RowBytes;
 			payload2->earlyHeight = hgt;
+			payload2->earlyUploadRows = hgt;
 			payload2->rawFullRange = true;
 			payload2->rawBt2020 = false;
 			AheadFrame af2;
@@ -699,7 +866,10 @@ namespace SourcePlanesSlotTestsNs
 			af2.width = w;
 			af2.height = hgt;
 			af2.extension = std::static_pointer_cast<void>(payload2);
+			payload2.reset();
+			handoff2.reset();
 			ring->Update(&af2, 1);
+			af2 = AheadFrame{};
 
 			const AcquireResult r12Y = activeMemo.Acquire(kP13SourceRing, seqR12B, AcquireForm::Gpu);
 			const AcquireResult r12Uv = activeMemo.Acquire(kP13SourceRing, seqR12B, AcquireForm::Gpu, chromaKey);
@@ -711,17 +881,242 @@ namespace SourcePlanesSlotTestsNs
 			Assert::IsTrue(r12UvFacts != nullptr && r12Uv.gpu.width == uint32_t(w) && r12Uv.gpu.height == uint32_t(hgt) &&
 				r12UvFacts->shiftX[1] == 0.0f && r12UvFacts->shiftY[1] == 0.0f);
 
-			// SetWanted(false) resets ChromaAheadWanted() automatically.
+			const std::vector<uint16_t> gotR12Y = downloadPlane16(static_cast<pl_tex>(r12Y.gpu.resource), 1);
+			const std::vector<uint16_t> gotR12Uv = downloadPlane16(static_cast<pl_tex>(r12Uv.gpu.resource), 2);
+			Assert::IsTrue(gotR12Y == expectedR12Y, L"Queued R12B luma texels match 64-bit integer BT.709 studio-limited law bit-for-bit");
+			Assert::IsTrue(gotR12Uv == expectedR12Uv, L"Queued R12B RG16 chroma texels match 64-bit integer BT.709 studio-limited law bit-for-bit");
+
 			ring->SetWanted(false);
 			Assert::IsFalse(ring->ChromaAheadWanted());
+		}
+	};
 
-			SourceRingFeeds::Unregister(&hostKey);
-			ring->ReleaseGraveyard();
-			gateOffMemo.ReleaseGpuSpots();
-			activeMemo.ReleaseGpuSpots();
-			ownerGpu.Release();
-			early.Close();
-			SourcePlanes::Forget(&hostKey);
+	TEST_CLASS(SourcePlanesSeamAuditRegressionTests)
+	{
+	public:
+		// SEAM-02: offered Dolby Vision SourcePlaneSet (PL_COLOR_SYSTEM_DOLBYVISION) rejects plane >= 1
+		// ("p13: dv_chroma_unsupported") while serving plane 0 luma, and PopulateMatcherDefaults never
+		// propagates PL_COLOR_SYSTEM_DOLBYVISION onto non-DV matcher-uploaded sets.
+		TEST_METHOD(OfferedDolbyVisionPlaneSetRejectsChromaWhileServingLumaAndIsolatingMatcherDefaults)
+		{
+			int hostDv = 0, hostBt2020 = 0, hostPrior709 = 0;
+			CleanupGuard guardDv(&hostDv), guardBt(&hostBt2020), guard709(&hostPrior709);
+
+			SlotRig rigDv(&hostDv);
+			rigDv.Begin(1);
+			OfferTwoPlaneEntrance(rigDv, 1, PL_COLOR_SYSTEM_DOLBYVISION, 12);
+
+			const AcquireResult dvY = rigDv.m.Acquire(kP13SourceRing, 1, AcquireForm::Gpu);
+			Assert::IsTrue(dvY.Ok() && dvY.gpu.resource == &rigDv.luma,
+				L"DV offered plane 0 (reshaped luma/I) remains served");
+
+			VariantKey chromaKey;
+			chromaKey.plane = 2;
+			const AcquireResult dvUv = rigDv.m.Acquire(kP13SourceRing, 1, AcquireForm::Gpu, chromaKey);
+			Assert::IsFalse(dvUv.Ok(), L"DV offered plane >= 1 must be declined on P13");
+			Assert::AreEqual(std::string("owner fill declined, frame 1 (p13: dv_chroma_unsupported)"), rigDv.m.LastCause(kP13SourceRing),
+				L"exact SEAM-02 decline reason prevents IPT opponent channels from leaking to YCbCr consumers");
+
+			// Same-input negative control: identical 2-plane offer with BT.2020_NC serves plane 2 normally.
+			SlotRig rigBt(&hostBt2020);
+			rigBt.Begin(1);
+			OfferTwoPlaneEntrance(rigBt, 1, PL_COLOR_SYSTEM_BT_2020_NC, 12);
+			const AcquireResult btUv = rigBt.m.Acquire(kP13SourceRing, 1, AcquireForm::Gpu, chromaKey);
+			Assert::IsTrue(btUv.Ok() && btUv.gpu.resource == &rigBt.chroma,
+				L"same-input negative control: non-DV BT.2020_NC plane 2 succeeds");
+
+			// PopulateMatcherDefaults on DV-first host maps to BT_2020_NC (never PL_COLOR_SYSTEM_DOLBYVISION).
+			Vpv::Capture::SourcePlaneSet matcherFromDv;
+			matcherFromDv.seq = 2;
+			matcherFromDv.generation = 1;
+			matcherFromDv.planes = 2;
+			matcherFromDv.tex[0] = &rigDv.luma;
+			matcherFromDv.tex[1] = &rigDv.chroma;
+			SourcePlanes::PopulateMatcherDefaults(&hostDv, matcherFromDv);
+			Assert::IsTrue(matcherFromDv.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC,
+				L"DV-first host maps PopulateMatcherDefaults to BT_2020_NC, never DOLBYVISION");
+			Assert::IsTrue(SourcePlanes::Offer(&hostDv, matcherFromDv));
+			const AcquireResult matcherUv = rigDv.m.Acquire(kP13SourceRing, 2, AcquireForm::Gpu, chromaKey);
+			Assert::IsTrue(matcherUv.Ok() && matcherUv.gpu.resource == &rigDv.chroma,
+				L"matcher-uploaded YCbCr set on DV host is not blocked by inherited DOLBYVISION tag");
+
+			// Host that previously saw BT.709 preserves BT.709 across a DV OfferFrame.
+			SlotRig rig709(&hostPrior709);
+			rig709.Begin(1);
+			OfferTwoPlaneEntrance(rig709, 1, PL_COLOR_SYSTEM_BT_709, 10);
+			rig709.Begin(2);
+			OfferTwoPlaneEntrance(rig709, 2, PL_COLOR_SYSTEM_DOLBYVISION, 12);
+			Vpv::Capture::SourcePlaneSet matcherAfter709;
+			matcherAfter709.seq = 3;
+			matcherAfter709.generation = 1;
+			matcherAfter709.planes = 1;
+			matcherAfter709.tex[0] = &rig709.luma;
+			SourcePlanes::PopulateMatcherDefaults(&hostPrior709, matcherAfter709);
+			Assert::IsTrue(matcherAfter709.repr.sys == PL_COLOR_SYSTEM_BT_709,
+				L"DV OfferFrame does not overwrite prior non-DV lastLumaSys");
+		}
+
+		// SEAM-09: live VP-V -> OriginalPathway switch (SettingsApplied with code != 0) immediately forgets
+		// offered and slot-scoped SourcePlaneSets, while VP-V SettingsApplied (code == 0) retains them.
+		TEST_METHOD(SettingsAppliedOriginalPathwayForgetsOfferedAndSlotScopedPlanesImmediately)
+		{
+			int hostKey = 0;
+			CleanupGuard guard(&hostKey);
+
+			SlotRig rig(&hostKey);
+			rig.Begin(10);
+			rig.Entrance(10);
+			rig.AfterRender(10);
+			Assert::IsTrue(SourcePlanes::Find(&hostKey, 10) != nullptr);
+			Assert::AreEqual<size_t>(1u, SourcePlanes::SlotScopedCount(&hostKey));
+
+			// Negative control: SettingsApplied staying on VP-V (code == 0) keeps live offers & slot-kept sets.
+			RE::LifecycleFacts vpvApply{};
+			vpvApply.host = &hostKey;
+			vpvApply.kind = RE::Lifecycle::SettingsApplied;
+			vpvApply.code = 0;
+			rig.module.OnLifecycle(vpvApply);
+			Assert::IsTrue(SourcePlanes::Find(&hostKey, 10) != nullptr,
+				L"negative control: VP-V SettingsApplied (code == 0) preserves active offers");
+			Assert::AreEqual<size_t>(1u, SourcePlanes::SlotScopedCount(&hostKey));
+
+			// Live switch to OriginalPathway (code != 0) releases host offers immediately.
+			RE::LifecycleFacts origApply{};
+			origApply.host = &hostKey;
+			origApply.kind = RE::Lifecycle::SettingsApplied;
+			origApply.code = 1;
+			rig.module.OnLifecycle(origApply);
+			Assert::IsTrue(SourcePlanes::Find(&hostKey, 10) == nullptr,
+				L"OriginalPathway SettingsApplied (code != 0) drops offered SourcePlaneSet immediately");
+			Assert::AreEqual<size_t>(0u, SourcePlanes::SlotScopedCount(&hostKey),
+				L"OriginalPathway SettingsApplied (code != 0) drops slot-kept sets immediately");
+		}
+
+		// SEAM-17: two-plane PayloadExtension carries full buffer rows (H + ChromaH) in earlyUploadRows for
+		// AfterPublish upload while keeping earlyHeight == H so SourceRing::Decode never corrupts Entry::height.
+		TEST_METHOD(TwoPlaneEarlyUploadRowsPreservesPictureHeightInSourceRingDecode)
+		{
+			const int w = 1920;
+			const int pictureH = 1080;
+			const int totalRows = pictureH + pictureH / 2;   // P010 4:2:0: 1080 + 540 = 1620 rows
+			const size_t rowBytes = static_cast<size_t>(w) * sizeof(uint16_t);
+
+			auto payload = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payload->rawFrame = std::make_shared<VideoFrame>();
+			payload->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
+			payload->rawEncoding = VideoFrameEncoding::P010;
+			payload->rawRowBytes = rowBytes;
+			payload->rawBytes = rowBytes * static_cast<size_t>(totalRows);
+			payload->earlyHeight = pictureH;
+			payload->earlyUploadRows = static_cast<int>(payload->rawBytes / payload->rawRowBytes);
+
+			const std::shared_ptr<void> opaque = std::static_pointer_cast<void>(payload);
+			const Vpv::Capture::PayloadExtension* due = Vpv::Capture::EarlyUploadDue(opaque);
+			Assert::IsNotNull(due);
+			Assert::AreEqual(totalRows, due->earlyUploadRows > 0 ? due->earlyUploadRows : due->earlyHeight,
+				L"AfterPublish uploads all H + H/2 two-plane rows (1620)");
+
+			AheadFrame af;
+			af.seq = 42u;
+			af.width = w;
+			af.height = pictureH;
+			af.extension = opaque;
+
+			Vpv::Capture::SourceRing::Entry decoded;
+			Vpv::Capture::SourceRing::Decode(af, decoded);
+			Assert::AreEqual(pictureH, decoded.height,
+				L"SourceRing::Decode preserves picture height H (1080), never 1.5*H (1620)");
+
+			SourceUnpack::Request reqGood;
+			reqGood.packing = SourceUnpack::Packing::Planar16;
+			reqGood.width = decoded.width;
+			reqGood.height = decoded.height;
+			reqGood.rowBytes = decoded.rawRowBytes;
+			reqGood.chromaSubsampleY = 2;
+			Assert::IsTrue(SourceUnpack::ValidateChroma(reqGood) == SourceUnpack::Cause::None);
+			Assert::AreEqual(pictureH / 2, SourceUnpack::ChromaHeight(reqGood));
+
+			// Negative control: overwriting earlyHeight with 1.5*H corrupts decoded Entry::height and chroma height.
+			SourceUnpack::Request reqCorrupt = reqGood;
+			reqCorrupt.height = totalRows;
+			Assert::AreEqual(totalRows / 2, SourceUnpack::ChromaHeight(reqCorrupt),
+				L"negative control: 1.5*H in Entry::height inflates chroma height from 540 to 810");
+		}
+
+		// SEAM-18: polymorphic VpSkeleton::ISourceRingFeed::SetChromaAheadWanted / ChromaAheadWanted contract.
+		TEST_METHOD(ISourceRingFeedPolymorphicChromaAheadWantedBridge)
+		{
+			BaseOnlyFeedStub baseStub;
+			ISourceRingFeed* baseFeed = &baseStub;
+			Assert::IsFalse(baseFeed->ChromaAheadWanted(), L"base ISourceRingFeed defaults ChromaAheadWanted() to false");
+			baseFeed->SetChromaAheadWanted(true);
+			Assert::IsFalse(baseFeed->ChromaAheadWanted(), L"base ISourceRingFeed no-op keeps ChromaAheadWanted() false");
+
+			int hostKey = 0;
+			auto ring = std::make_shared<Vpv::Capture::SourceRing>();
+			Assert::IsTrue(SourceRingFeeds::Register(&hostKey, ring));
+			FeedUnregisterGuard feedGuard(&hostKey);
+
+			const std::shared_ptr<ISourceRingFeed> feed = SourceRingFeeds::Find(&hostKey);
+			Assert::IsTrue(feed != nullptr);
+			Assert::IsFalse(feed->ChromaAheadWanted(), L"SourceRing defaults ChromaAheadWanted() to false");
+
+			// While SetWanted(false), ChromaAheadWanted() stays gated false even after SetChromaAheadWanted(true).
+			feed->SetChromaAheadWanted(true);
+			Assert::IsFalse(feed->ChromaAheadWanted(), L"ChromaAheadWanted requires ring Wanted() == true");
+
+			ring->SetWanted(true);
+			Assert::IsTrue(feed->ChromaAheadWanted(), L"polymorphic SetChromaAheadWanted(true) takes effect on SourceRing");
+			feed->SetChromaAheadWanted(false);
+			Assert::IsFalse(feed->ChromaAheadWanted(), L"polymorphic SetChromaAheadWanted(false) clears demand");
+
+			feed->SetChromaAheadWanted(true);
+			Assert::IsTrue(feed->ChromaAheadWanted());
+			ring->SetWanted(false);
+			Assert::IsFalse(feed->ChromaAheadWanted(), L"SetWanted(false) resets ChromaAheadWanted() to false");
+		}
+
+	private:
+		struct CleanupGuard
+		{
+			const void* host;
+			explicit CleanupGuard(const void* h) : host(h) {}
+			~CleanupGuard() { SourcePlanes::Forget(host); }
+		};
+
+		struct FeedUnregisterGuard
+		{
+			const void* host;
+			explicit FeedUnregisterGuard(const void* h) : host(h) {}
+			~FeedUnregisterGuard() { SourceRingFeeds::Unregister(host); }
+		};
+
+		class BaseOnlyFeedStub : public ISourceRingFeed
+		{
+		public:
+			bool Wanted() const override { return false; }
+			void Feed(const AheadFrame*, size_t) override {}
+		};
+
+		static void OfferTwoPlaneEntrance(SlotRig& rig, uint64_t seq, pl_color_system sys, int colorDepth)
+		{
+			pl_frame image{};
+			image.num_planes = 2;
+			image.planes[0].texture = &rig.luma;
+			image.planes[0].components = 1;
+			image.planes[1].texture = &rig.chroma;
+			image.planes[1].components = 2;
+			image.repr.sys = sys;
+			image.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			image.repr.bits.color_depth = colorDepth;
+			image.repr.bits.sample_depth = 16;
+			RE::FrameContext c;
+			c.host = rig.host;
+			c.phase = RE::FramePhase::Entrance;
+			c.seq = int64_t(seq);
+			c.generation = 1;
+			c.image = &image;
+			rig.module.OnFrame(c);
 		}
 	};
 }

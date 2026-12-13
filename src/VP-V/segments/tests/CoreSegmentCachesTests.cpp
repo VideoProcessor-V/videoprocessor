@@ -9,12 +9,27 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/core/PipelineSlots.h>
+#include <VP-V/core/vprenderer/RepeatRenderReuse.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/output/presentation/RepeatReusePolicy.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
+#include <VP-V/modules/repair/deband/VpDebander.h>
+#include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
+#include <VP-V/modules/repair/texture_restore/DetailPulse.h>
+#include <VP-V/modules/repair/texture_restore/TextureRestore.h>
+#include <VP-V/modules/scaling/rebase/SourceRebase.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
+#include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 
 #include <libplacebo/d3d11.h>
+#include <libplacebo/dispatch.h>
 #include <libplacebo/gpu.h>
 #include <libplacebo/log.h>
+#include <libplacebo/renderer.h>
+
+#include <vector>
 
 #include <atomic>
 #include <cstdint>
@@ -397,6 +412,348 @@ namespace VideoProcessorTest
 				L"recreated WARP device must re-probe exactly once (1 cached + 4 uncached + 1 recreated = 6)");
 
 			caches.OnGpuReleased(host);
+			dev.Destroy();
+		}
+	};
+
+	TEST_CLASS(SegmentsSeamAuditTests)
+	{
+		class TestRoute4kHost final : public EntranceSegment::Host
+		{
+		public:
+			pl_gpu gpu = nullptr;
+			pl_dispatch dispatch = nullptr;
+			int stageRuns = 0;
+			std::string lastFallbackId;
+			std::string lastFallbackReason;
+
+			pl_gpu Gpu() const override { return gpu; }
+			pl_dispatch Dispatch() override { return dispatch; }
+			void EngageFallback(const std::string& id, const std::string& text) override
+			{
+				lastFallbackId = id;
+				lastFallbackReason = text;
+			}
+			void ReleaseFallback(const std::string& id) override
+			{
+				if (lastFallbackId == id)
+				{
+					lastFallbackId.clear();
+					lastFallbackReason.clear();
+				}
+			}
+			bool FieldAhead(uint64_t, uint64_t, std::string& why) override
+			{
+				why = "not estimated";
+				return false;
+			}
+			Field FieldOf(uint64_t) const override { return Field{}; }
+			NextUpload Next() const override { return NextUpload{}; }
+			void OnStagesRun() override { ++stageRuns; }
+		};
+
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(RepeatReuseKeyFromHashesColorAdjustmentDebandAndScalingLightParams)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RepeatReuseKeyFromHashesColorAdjustmentDebandAndScalingLightParams)
+		{
+			pl_frame image{};
+			pl_frame target{};
+			image.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			target.crop = { 0.0f, 0.0f, 3840.0f, 2160.0f };
+
+			pl_render_params baseParams = pl_render_default_params;
+			baseParams.peak_detect_params = nullptr;
+			baseParams.deband_params = nullptr;
+			baseParams.frame_mixer = nullptr;
+			baseParams.color_adjustment = nullptr;
+
+			const RepeatRenderReuse::RepeatFrameKey kNullAdj =
+				RepeatRenderReuse::KeyFrom(12u, false, true, 1u, 1u, image, target, baseParams, 5u);
+
+			// Neutral equivalence control: explicit pl_color_adjustment_neutral matches nullptr color_adjustment.
+			pl_color_adjustment adj = pl_color_adjustment_neutral;
+			baseParams.color_adjustment = &adj;
+			const RepeatRenderReuse::RepeatFrameKey kNeutralAdj =
+				RepeatRenderReuse::KeyFrom(12u, true, false, 1u, 1u, image, target, baseParams, 5u);
+			Assert::AreEqual(kNullAdj.colour, kNeutralAdj.colour,
+				L"SEAM-24 control: explicit neutral pl_color_adjustment must match nullptr colour key");
+			Assert::IsTrue(VpRepeatReuse::RepeatReuseRules::Compare(kNullAdj, true, kNeutralAdj).reuse,
+				L"SEAM-24 control: unchanged neutral colour adjustment reuses cached frame");
+
+			// SEAM-24: CoreSegments saturationGivenBack mutates frameParams.color_adjustment->saturation after renderParams copy.
+			adj.saturation = 1.25f;
+			const RepeatRenderReuse::RepeatFrameKey kSatChanged =
+				RepeatRenderReuse::KeyFrom(12u, true, false, 1u, 1u, image, target, baseParams, 5u);
+			Assert::AreNotEqual(kNullAdj.colour, kSatChanged.colour,
+				L"SEAM-24: saturation change on frameParams.color_adjustment must alter KeyFrom colour hash");
+			const RepeatRenderReuse::Decision satDec =
+				VpRepeatReuse::RepeatReuseRules::Compare(kNullAdj, true, kSatChanged);
+			Assert::IsFalse(satDec.reuse);
+			Assert::IsTrue(satDec.refusal == RepeatRenderReuse::Refusal::ColourChanged,
+				L"SEAM-24: saturation change must refuse stale cache reuse with ColourChanged");
+
+			// SEAM-24: ApplyLight linear/gamma toggle and grain-0 plane deband toggle must also alter colour hash.
+			adj = pl_color_adjustment_neutral;
+			pl_render_params lightParams = baseParams;
+			lightParams.disable_linear_scaling = !baseParams.disable_linear_scaling;
+			const RepeatRenderReuse::RepeatFrameKey kLightChanged =
+				RepeatRenderReuse::KeyFrom(12u, true, false, 1u, 1u, image, target, lightParams, 5u);
+			Assert::AreNotEqual(kNullAdj.colour, kLightChanged.colour,
+				L"SEAM-24: ApplyLight disable_linear_scaling change on frameParams must alter KeyFrom colour hash");
+
+			pl_deband_params grainlessDeband = pl_deband_default_params;
+			grainlessDeband.grain = 0.0f;
+			grainlessDeband.threshold = 3.5f;
+			pl_render_params debandParams = baseParams;
+			debandParams.deband_params = &grainlessDeband;
+			const RepeatRenderReuse::RepeatFrameKey kDebandChanged =
+				RepeatRenderReuse::KeyFrom(12u, true, false, 1u, 1u, image, target, debandParams, 5u);
+			Assert::AreNotEqual(kNullAdj.colour, kDebandChanged.colour,
+				L"SEAM-24: grain=0 plane deband toggle on frameParams must alter KeyFrom colour hash");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceOfferBPlanesPreservesChromaShiftsAndTdEpochInvalidatesRingKey)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceOfferBPlanesPreservesChromaShiftsAndTdEpochInvalidatesRingKey)
+		{
+			int hostTag = 0;
+			struct ForgetPlanes
+			{
+				const void* h;
+				~ForgetPlanes() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forgetGuard{ &hostTag };
+
+			// 1. SEAM-14: OfferBPlanes must preserve per-plane chroma siting shifts (shift_x / shift_y).
+			pl_tex_t fakeY{}, fakeUv{};
+			fakeY.params.w = 1920; fakeY.params.h = 1080;
+			fakeUv.params.w = 960; fakeUv.params.h = 540;
+			pl_frame rawB{};
+			rawB.num_planes = 2;
+			rawB.planes[0].texture = &fakeY;
+			rawB.planes[0].components = 1;
+			rawB.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			rawB.planes[0].shift_x = 0.0f;
+			rawB.planes[0].shift_y = 0.0f;
+			rawB.planes[1].texture = &fakeUv;
+			rawB.planes[1].components = 2;
+			rawB.planes[1].component_mapping[0] = PL_CHANNEL_CB;
+			rawB.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			rawB.planes[1].shift_x = -0.5f;
+			rawB.planes[1].shift_y = -0.25f;
+
+			EntranceSegment::OfferBPlanes(&hostTag, 77u, 2, rawB);
+			const auto offered = Vpv::Capture::SourcePlanes::Find(&hostTag, 77u);
+			Assert::IsTrue(offered != nullptr);
+			Assert::AreEqual(0.0f, offered->shiftX[0], 1e-6f, L"SEAM-14 control: plane 0 shiftX is 0");
+			Assert::AreEqual(0.0f, offered->shiftY[0], 1e-6f, L"SEAM-14 control: plane 0 shiftY is 0");
+			Assert::AreEqual(-0.5f, offered->shiftX[1], 1e-6f, L"SEAM-14: OfferBPlanes must copy plane 1 shift_x");
+			Assert::AreEqual(-0.25f, offered->shiftY[1], 1e-6f, L"SEAM-14: OfferBPlanes must copy plane 1 shift_y");
+
+			// 2. SEAM-11: Segment::RingKeyFor must mix tdHost->EpochSignature() so TD epoch transitions miss B3 ring cache.
+			WarpPlGpuScope dev;
+			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
+			pl_gpu const gpu = dev.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt fmtR = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+			Assert::IsNotNull(fmtR);
+			std::vector<uint16_t> px(32u * 18u, uint16_t(400u << 6));
+			pl_tex_params tp{};
+			tp.w = 32; tp.h = 18; tp.format = fmtR; tp.sampleable = true; tp.storable = true; tp.initial_data = px.data();
+			pl_tex lumaTex = pl_tex_create(gpu, &tp);
+			Assert::IsNotNull(lumaTex);
+
+			TestRoute4kHost segHost;
+			segHost.gpu = gpu;
+			segHost.dispatch = dispatch;
+
+			SourceRebase::Module rebaseMod;
+			VpDebander::Module debandMod;
+			DetailPulse::Module pulseMod;
+			TextureRestore::Module restoreMod;
+			TdV2::TdHostConnection tdHost;
+			PipelineSlots::Registry slots;
+			const bool entranceOnceOn = true;
+			const double factorOne = 1.0;
+			const double debandOff = 0.0;
+			const bool detailOff = false;
+			VpDebander::Params debandP{};
+			DetailPulse::Params pulseP{};
+			TextureRestore::Params restoreP{};
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &rebaseMod;
+			bind.debander = &debandMod;
+			bind.detailPulse = &pulseMod;
+			bind.textureRestore = &restoreMod;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnceOn;
+			bind.rebaseFactor = &factorOne;
+			bind.rebaseFactorX = &factorOne;
+			bind.rebaseFromFactor = &factorOne;
+			bind.rebaseFromFactorX = &factorOne;
+			bind.debandThreshold = &debandOff;
+			bind.vpDebandParams = &debandP;
+			bind.detailPulseParams = &pulseP;
+			bind.textureRestoreParams = &restoreP;
+			bind.detailPulseRuns = &detailOff;
+			bind.textureRestoreRuns = &detailOff;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+			bind.tdHost = &tdHost;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			seg.PlanRoute4k("always_4k", "hermite", "hermite", 0.0, 1,
+				32, 18, { 0.0f, 0.0f, 64.0f, 36.0f }, 64, 36, false, { 0.0f, 0.0f, 32.0f, 18.0f });
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = lumaTex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.crop = { 0.0f, 0.0f, 32.0f, 18.0f };
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.repr.bits.sample_depth = 16;
+			src.repr.bits.color_depth = 10;
+			src.repr.bits.bit_shift = 6;
+
+			const uint64_t tdSigBefore = tdHost.EpochSignature();
+			const EntranceSegment::OwnedEntrance* first = seg.ProcessedA(src, 50u, 51u, &src);
+			Assert::IsNotNull(first);
+			const int runsAfterFirst = segHost.stageRuns;
+			Assert::AreEqual(1, runsAfterFirst);
+
+			// Negative control: unchanged tdHost EpochSignature hits B3 ring cache (0 new stage runs).
+			const EntranceSegment::OwnedEntrance* hit = seg.ProcessedA(src, 50u, 51u, &src);
+			Assert::IsTrue(hit == first);
+			Assert::AreEqual(1, segHost.stageRuns, L"SEAM-11 control: identical tdHost EpochSignature hits B3 ring");
+
+			// Advance tdHost state (mode_ Off -> Shadow + seq 50) so tdHost.EpochSignature() changes without seg.Invalidate().
+			VpvRenderer::Fields vpvCfg{};
+			vpvCfg.temporalDetail = "shadow";
+			TdV2::TdHostConnection::Frame tf{};
+			tf.settings = &vpvCfg;
+			tf.originalPathway = false;
+			tf.host = &hostTag;
+			tf.seq = 50u;
+			tf.width = 32;
+			tf.height = 18;
+			tf.sourceWidth = 32;
+			tf.sourceHeight = 18;
+			tdHost.OnFrame(tf);
+			Assert::AreNotEqual(tdSigBefore, tdHost.EpochSignature(),
+				L"precondition: tdHost.OnFrame(shadow) changed EpochSignature()");
+
+			const EntranceSegment::OwnedEntrance* recomputed = seg.ProcessedA(src, 50u, 51u, &src);
+			Assert::IsNotNull(recomputed);
+			Assert::AreEqual(2, segHost.stageRuns,
+				L"SEAM-11: changed tdHost->EpochSignature() must invalidate RingKeyFor and recompute ProcessedA");
+
+			// Clean up TD demand & GPU objects.
+			tf.originalPathway = true;
+			tdHost.OnFrame(tf);
+			seg.ReleaseDevice(gpu);
+			pl_tex_destroy(gpu, &lumaTex);
+			pl_dispatch_destroy(&dispatch);
+			dev.Destroy();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PlanRoute4kPreflightsGpuAndSourcePlanesBeforeAdvertisingPostScalingFactor)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PlanRoute4kPreflightsGpuAndSourcePlanesBeforeAdvertisingPostScalingFactor)
+		{
+			WarpPlGpuScope dev;
+			Assert::IsTrue(dev.Create(), L"Could not create D3D11 WARP GPU");
+			pl_gpu const gpu = dev.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt fmtY = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			const pl_fmt fmtUv = pl_find_fmt(gpu, PL_FMT_UNORM, 2, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsTrue(fmtY != nullptr && fmtUv != nullptr);
+			pl_tex_params yTp{};
+			yTp.w = 64; yTp.h = 36; yTp.format = fmtY; yTp.sampleable = true;
+			pl_tex_params uvTp{};
+			uvTp.w = 32; uvTp.h = 18; uvTp.format = fmtUv; uvTp.sampleable = true;
+			pl_tex yTex = pl_tex_create(gpu, &yTp);
+			pl_tex uvTex = pl_tex_create(gpu, &uvTp);
+			Assert::IsTrue(yTex != nullptr && uvTex != nullptr);
+
+			TestRoute4kHost segHost;
+			SourceRebase::Module rebaseMod;
+			PipelineSlots::Registry slots;
+			const bool entranceOnceOff = false;
+			const double factorOne = 1.0;
+			const double debandOff = 0.0;
+			const bool detailOff = false;
+
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &rebaseMod;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnceOff;
+			bind.rebaseFactor = &factorOne;
+			bind.rebaseFactorX = &factorOne;
+			bind.debandThreshold = &debandOff;
+			bind.detailPulseRuns = &detailOff;
+			bind.textureRestoreRuns = &detailOff;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			const pl_rect2df srcCrop{ 0.0f, 0.0f, 64.0f, 36.0f };
+			const pl_rect2df dstCrop{ 0.0f, 0.0f, 128.0f, 72.0f };
+
+			// 1. Null GPU/dispatch pre-flight: must NOT advertise 2.0 to CoreSegments and must engage "4K route" fallback.
+			segHost.gpu = nullptr;
+			segHost.dispatch = nullptr;
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.5, 1, 64, 36, dstCrop, 128, 72, false, srcCrop);
+			Assert::AreEqual(1.0, seg.PostScalingFactorX(), 1e-6,
+				L"SEAM-26: null GPU pre-flight must keep PostScalingFactorX at rebase factor 1.0");
+			Assert::AreEqual(1.0, seg.PostScalingFactorY(), 1e-6,
+				L"SEAM-26: null GPU pre-flight must keep PostScalingFactorY at rebase factor 1.0");
+			Assert::AreEqual(std::string("4K route"), segHost.lastFallbackId,
+				L"SEAM-26: failed GPU pre-flight must visibly engage '4K route' fallback");
+
+			// 2. Unsampleable chroma plane pre-flight (matching EntrancePlanner.inl passing &renderImage).
+			segHost.gpu = gpu;
+			segHost.dispatch = dispatch;
+			segHost.lastFallbackId.clear();
+			pl_frame badFrame{};
+			badFrame.num_planes = 2;
+			badFrame.planes[0].texture = yTex;
+			badFrame.planes[1].texture = nullptr;
+			badFrame.crop = srcCrop;
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.5, 1, 64, 36, dstCrop, 128, 72, false, srcCrop,
+				nullptr, 1.0f / 24.0f, 0.5, &badFrame);
+			Assert::AreEqual(1.0, seg.PostScalingFactorX(), 1e-6,
+				L"SEAM-26: unsampleable plane 1 pre-flight must keep PostScalingFactorX at 1.0");
+			Assert::AreEqual(1.0, seg.PostScalingFactorY(), 1e-6,
+				L"SEAM-26: unsampleable plane 1 pre-flight must keep PostScalingFactorY at 1.0");
+			Assert::AreEqual(std::string("4K route"), segHost.lastFallbackId);
+			Assert::IsTrue(segHost.lastFallbackReason.find("plane 1 is not sampleable") != std::string::npos);
+
+			// 3. Positive ground-truth control: valid 2-plane sampleable frame on live WARP GPU advertises 2.0x.
+			pl_frame goodFrame = badFrame;
+			goodFrame.planes[1].texture = uvTex;
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.5, 1, 64, 36, dstCrop, 128, 72, false, srcCrop,
+				nullptr, 1.0f / 24.0f, 0.5, &goodFrame);
+			Assert::AreEqual(2.0, seg.PostScalingFactorX(), 1e-6,
+				L"SEAM-26 positive control: ready GPU and sampleable planes must advertise 2.0x PostScalingFactorX");
+			Assert::AreEqual(2.0, seg.PostScalingFactorY(), 1e-6,
+				L"SEAM-26 positive control: ready GPU and sampleable planes must advertise 2.0x PostScalingFactorY");
+
+			seg.ReleaseDevice(gpu);
+			pl_tex_destroy(gpu, &uvTex);
+			pl_tex_destroy(gpu, &yTex);
+			pl_dispatch_destroy(&dispatch);
 			dev.Destroy();
 		}
 	};

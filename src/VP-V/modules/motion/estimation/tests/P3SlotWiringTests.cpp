@@ -1,7 +1,7 @@
 // Copyright(C) 2026 VP-V contributors
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// CFA-3B red tests (spec D:\codex\vp-handover\p3-audit\cf-a-spec.md section "CFA-3B"; MO-11; LaneAheadSpareWork.h header):
+// CFA-3B red tests (spec cf-a-spec.md section "CFA-3B"; MO-11; LaneAheadSpareWork.h header):
 // P3 precompute wired to the post-present slot. On the base (08b3520a4) LaneAheadSpareWork has NO production ILaneAheadEngine and is
 // never registered: the renderer's SpareHost has WorkCount() == 0 (SkeletonModule.cpp OnAfterPresent comment "SpareHost::Fire returns
 // SpareOutcome::Off whenever WorkCount()==0 (current production state)"; SkeletonModuleTests pins the same 0). The render keeps its
@@ -1358,6 +1358,79 @@ namespace P3SlotWiringTest
 				L"Seam 1,2: full-range P13 frame 102 must report fullRange=true");
 
 			Vpv::Capture::SourcePlanes::Forget(host);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(StageAInterpolatingBlocksLaneAheadRegistrationAndCallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StageAInterpolatingBlocksLaneAheadRegistrationAndCallback)
+		{
+			// PROD-03 / TEST-12: Stage A interpolating mode (dejudderExtrasAllowed && interpolating) renders directly
+			// from source planes without populating the rendered-warp cache, so P3 luma-only ahead MUST be blocked
+			// both at registration (wanted == false, effectiveKey == "off") and at callback (callbackMayEstimate == false).
+			Dejudder::LaneAheadHostGateInput stageA = BaseGateInput();
+			stageA.dejudderExtrasAllowed = true;
+			stageA.dejudderWarpRendered = true;
+			stageA.interpolating = true;
+			stageA.dejudderGeometryValid = true;
+			const Dejudder::LaneAheadHostGateVerdict vStageA = Dejudder::EvaluateLaneAheadHostGate(stageA);
+			Assert::IsFalse(vStageA.stageAllowsRegistration, L"Stage A interpolating must forbid P3 slot registration");
+			Assert::IsFalse(vStageA.wanted, L"Stage A interpolating must report wanted == false");
+			Assert::AreEqual(std::string("off"), vStageA.effectiveKey, L"Stage A interpolating must clamp effectiveKey to off");
+			Assert::IsFalse(vStageA.callbackMayEstimate, L"Stage A interpolating must forbid post-present callback estimation");
+
+			// Negative control 1: non-interpolating Stage B rendered warp (interpolating == false) allows registration & callback.
+			Dejudder::LaneAheadHostGateInput stageB = stageA;
+			stageB.interpolating = false;
+			const Dejudder::LaneAheadHostGateVerdict vStageB = Dejudder::EvaluateLaneAheadHostGate(stageB);
+			Assert::IsTrue(vStageB.stageAllowsRegistration, L"Negative control: Stage B rendered warp allows registration");
+			Assert::IsTrue(vStageB.wanted);
+			Assert::AreEqual(std::string("auto"), vStageB.effectiveKey);
+			Assert::IsTrue(vStageB.callbackMayEstimate);
+
+			// Negative control 2: standalone matched-rate TD (dejudderExtrasAllowed == false) ignores stale interpolating flag.
+			Dejudder::LaneAheadHostGateInput tdOnly = stageA;
+			tdOnly.dejudderExtrasAllowed = false;
+			const Dejudder::LaneAheadHostGateVerdict vTd = Dejudder::EvaluateLaneAheadHostGate(tdOnly);
+			Assert::IsTrue(vTd.wanted, L"Negative control: standalone matched-rate TD stays active");
+			Assert::IsTrue(vTd.callbackMayEstimate);
+
+			// End-to-end SpareHost withdrawal when transitioning from Stage B (interpolating=false) into Stage A (interpolating=true).
+			SpareHost spare;
+			VpSkeleton::QueueWindowBoard board;
+			FakeAcquire acq;
+			FakeMatcher matcher;
+			VectorEngine engine;
+			engine.SetQueueWindowBoard(&board);
+			bool callbackAllowed = true;
+			Seam::Bind(engine, &spare, acq.Fn(), [&](const EntryKey& k, int s, const AcquireResult& ra, const AcquireResult& rb) -> double {
+				if (!callbackAllowed)
+					return -1.0;
+				return matcher.Fn()(k, s, ra, rb);
+			});
+
+			const std::atomic<bool> lowLatency{ false };
+			const std::atomic<size_t> queued{ static_cast<size_t>(1 + kQueuedAfterNext) };
+			VectorEngine::ProducerInputs pi;
+			pi.lowLatency = &lowLatency;
+			pi.queuedFutureFrames = &queued;
+			pi.dejudderPresent = true;
+			pi.dejudderEstimating = true;
+			pi.dejudderCanEngage = true;
+
+			PublishQueueAt(board, 80);
+			engine.PlanProducer(pi);
+			callbackAllowed = vStageB.callbackMayEstimate;
+			engine.NoteHostLaneAhead(vStageB.effectiveKey, stageB.originalPathway, vStageB.liveOutputsHeld);
+			Assert::IsTrue(engine.LaneAheadRegistered(), L"Precondition: Stage B registers P3 slot");
+			Assert::AreEqual<size_t>(1u, spare.Slot().WorkCount());
+
+			PublishQueueAt(board, 81);
+			engine.PlanProducer(pi);
+			callbackAllowed = vStageA.callbackMayEstimate;
+			engine.NoteHostLaneAhead(vStageA.effectiveKey, stageA.originalPathway, vStageA.liveOutputsHeld);
+			Assert::IsFalse(engine.LaneAheadRegistered(), L"Stage A interpolating transition immediately unregisters P3 slot");
+			Assert::AreEqual<size_t>(0u, spare.Slot().WorkCount());
 		}
 	};
 }

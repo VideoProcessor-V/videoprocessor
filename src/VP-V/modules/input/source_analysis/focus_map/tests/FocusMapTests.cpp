@@ -12,6 +12,7 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h>
 #include <VP-V/modules/input/source_analysis/regions/BusyEdge.h>
 #include <VP-V/modules/input/source_analysis/regions/EdgeMapFill.h>
+#include <VP-V/modules/input/source_analysis/regions/P11CropFill.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
 #include <atomic>
@@ -1349,5 +1350,386 @@ namespace VideoProcessorTest
 						L"negative control: inheriting sampleSeq's crop onto prevSeq masks y=8..11 on prevSeq and misses kChanged");
 				}
 			}
+	};
+
+	TEST_CLASS(FocusMapSeam05AndSeam19RegressionTests)
+	{
+	public:
+		// SEAM-05: P11CropModule demand-gates P11CpuReadback from LaneGraphOf(host)->Has(kFocusMap), registers
+		// (kP11RegionBlockStats, Cpu, kP11CropUnit), propagates non-latched ReadbackPending while in flight, serves
+		// 96 B/block float stats once polled ready, engages StatusDecision("product.focus_map") when lag-1 P11 is
+		// unavailable (never falsely Released!), and releases staging VRAM on un-admission / OriginalPathway / teardown.
+		TEST_METHOD(P11CpuReadbackAndFocusMapFillPropagatePendingHonestStatusAndVramLifecycle)
+		{
+			using namespace VpSkeleton;
+			using namespace Vpv::Regions;
+
+			VramHubScope scope;
+			const Geometry g = Geometry::Make(kW, kH);
+			const std::vector<float> p11Floats = ConfidentP11Scene(g);
+			const std::vector<uint8_t> p11Bytes = FloatBytes(p11Floats);
+			Assert::AreEqual(g.Blocks() * 96u, p11Bytes.size(), L"96 B/block float stats payload");
+			const std::vector<uint8_t> crispBytes = EdgeScene(g, [](int, int) { return true; });
+			const std::vector<uint8_t> softLeftBytes = EdgeScene(g, [](int bx, int) { return bx >= 8; });
+
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			int hostKey = 0;
+			memo.SetHost(&hostKey);
+
+			auto* demandMod = new FakeDemandModule(&memo);
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(demandMod));
+
+			std::unique_ptr<P11CropModule> p11Mod(new P11CropModule());
+			pl_tex_t lumaTex{};
+			lumaTex.params.w = kW;
+			lumaTex.params.h = kH;
+
+			// Negative control 1: graph without kFocusMap does NOT enable CPU demand or register CPU P11 fill.
+			demandMod->graph = MakeGraphWith({});
+			DriveEntrance(*p11Mod, &hostKey, 1u, &lumaTex, nullptr);
+			Assert::IsTrue(p11Mod->Registered(), L"GPU P11 crop owner registered");
+			Assert::IsFalse(p11Mod->HasCpuDemand(&hostKey), L"no CPU P11 demand when kFocusMap is not admitted");
+			Assert::IsFalse(p11Mod->CpuRegistered(), L"CPU P11 fill not registered without demand");
+
+			// Admit kFocusMap in LaneGraphOf(host): Entrance automatically enables P11 CPU readback & registers CPU fill.
+			demandMod->graph = MakeGraphWith({ kFocusMap });
+			DriveEntrance(*p11Mod, &hostKey, 2u, &lumaTex, nullptr);
+			Assert::IsTrue(p11Mod->HasCpuDemand(&hostKey), L"kFocusMap in LaneGraphOf enables P11 CPU demand automatically");
+			Assert::IsTrue(p11Mod->CpuRegistered(), L"P11CropModule registers (kP11RegionBlockStats, Cpu)");
+			Assert::IsTrue(memo.HasOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu));
+
+			const uint16_t p11VramId = ProductVramUserId(kP11RegionBlockStats);
+			const uint64_t kDeclaredBytes = 184320u;
+			FakeP11ReadbackDevice p11Dev(kP11ReadbackSlots, &p11Bytes);
+			P11CpuReadback* rb11 = p11Mod->ReadbackFor(&hostKey);
+			Assert::IsNotNull(rb11);
+			rb11->AttachExternalDevice(&p11Dev, kP11ReadbackSlots, kDeclaredBytes);
+			uint64_t heldBytes = 0;
+			Assert::IsTrue(FindVramHeld(p11VramId, &heldBytes) && heldBytes == kDeclaredBytes,
+				L"demanded P11CpuReadback declares staging bytes under ProductVramUserId(kP11RegionBlockStats)");
+
+			// Register kEdgeMap CPU (ready for seq 3 & 4) and FocusMapFill on the same memo.
+			OwnerFill fe;
+			fe.keepFrames = 2;
+			fe.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
+				o.bytes = (r.seq == 4u) ? softLeftBytes : crispBytes;
+				return true;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, kEdgeMapUnit, fe)
+				== SkeletonMemo::Registration::Registered);
+
+			FillConfig cfg;
+			cfg.geometry = [](uint64_t, int& w, int& h) { w = kW; h = kH; return true; };
+			Assert::IsTrue(memo.RegisterOwnerFill(kFocusMap, AcquireForm::Cpu, kUnitPath, MakeOwnerFill(cfg))
+				== SkeletonMemo::Registration::Registered);
+
+			// Negative control 2: before seq 6's lag-1 (seq 5) is scheduled in P11CpuReadback, Acquire(kFocusMap, 6)
+			// declines with "focus_map: P11 lag-1 unavailable" AND FocusMap::StatusDecision MUST engage product.focus_map!
+			const AcquireResult rMissingP11 = memo.Acquire(kFocusMap, 6u, AcquireForm::Cpu);
+			Assert::IsFalse(rMissingP11.Ok());
+			Assert::IsTrue(rMissingP11.cause == AcquireCause::OwnerDeclined);
+			Assert::AreEqual(uint64_t(1), cfg.stats->p11Unavailable.load());
+			Assert::IsTrue(cfg.stats->lastP11Unavailable.load(), L"missing P11 lag-1 latches lastP11Unavailable");
+			const FallbackCatalog::Decision dEngaged = StatusDecision(cfg.stats.get(), true);
+			Assert::IsTrue(dEngaged.engaged && dEngaged.id == "product.focus_map"
+				&& dEngaged.reason.find("P11 lag-1 CPU unavailable") != std::string::npos,
+				L"SEAM-05: StatusDecision honestly engages product.focus_map when P11 lag-1 fails");
+
+			// Schedule lag-2 (seq 3) and lag-1 (seq 4) in flight (done = 0) -> FocusMapFill propagates non-latched ReadbackPending.
+			Assert::IsTrue(rb11->ScheduleExternal(3u));
+			Assert::IsTrue(rb11->ScheduleExternal(4u));
+			const AcquireResult rPending = memo.Acquire(kFocusMap, 5u, AcquireForm::Cpu);
+			Assert::IsFalse(rPending.Ok());
+			Assert::IsTrue(rPending.cause == AcquireCause::ReadbackPending,
+				L"in-flight P11 readback returns non-latched ReadbackPending");
+
+			// Mark GPU copies complete -> retry on the SAME seq 5 succeeds, computes rack-focus delta, and releases fallback!
+			p11Dev.done[0] = 1;
+			p11Dev.done[1] = 1;
+			const AcquireResult rReady = memo.Acquire(kFocusMap, 5u, AcquireForm::Cpu);
+			Assert::IsTrue(rReady.Ok() && rReady.status == AcquireStatus::FilledAtRead,
+				L"Acquire(kFocusMap, 5) succeeds on retry once P11 readbacks complete");
+			Assert::AreEqual(0, CountPacked(rReady, g.Blocks(), kNoPrevious));
+			Assert::AreEqual(8 * 12, CountPacked(rReady, g.Blocks(), kChanged));
+			Assert::IsFalse(cfg.stats->lastP11Unavailable.load(), L"successful fill clears lastP11Unavailable");
+			Assert::IsFalse(StatusDecision(cfg.stats.get(), true).engaged,
+				L"StatusDecision returns Released once both kEdgeMap and P11 lag-1 succeed");
+
+			// Live switch to OriginalPathway (SettingsApplied code != 0) releases P11 staging and withdraws VRAM.
+			RendererExtension::LifecycleFacts origFacts{};
+			origFacts.host = &hostKey;
+			origFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			origFacts.code = 1;
+			p11Mod->OnLifecycle(origFacts);
+			Assert::IsFalse(p11Mod->HasCpuDemand(&hostKey));
+			Assert::IsFalse(FindVramHeld(p11VramId, nullptr),
+				L"SettingsApplied(OriginalPathway) withdraws P11 CPU readback VRAM immediately");
+
+			// Re-admit on VP-V, then un-admit from LaneGraphOf -> next Entrance releases staging & withdraws VRAM.
+			DriveEntrance(*p11Mod, &hostKey, 7u, &lumaTex, nullptr);
+			rb11->AttachExternalDevice(&p11Dev, kP11ReadbackSlots, kDeclaredBytes);
+			Assert::IsTrue(FindVramHeld(p11VramId, &heldBytes) && heldBytes == kDeclaredBytes);
+			demandMod->graph = MakeGraphWith({});
+			DriveEntrance(*p11Mod, &hostKey, 8u, &lumaTex, nullptr);
+			Assert::IsFalse(p11Mod->HasCpuDemand(&hostKey));
+			Assert::IsFalse(FindVramHeld(p11VramId, nullptr),
+				L"dropping kFocusMap from LaneGraphOf releases P11 CPU readback VRAM");
+
+			p11Mod.reset();
+			Assert::IsFalse(memo.HasOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu),
+				L"~P11CropModule() unregisters CPU owner fill cleanly");
+		}
+
+		// SEAM-05 + SEAM-19: EdgeMapModule auto-enables CPU readback when LaneGraphOf(host) admits kFocusMap (or kEdgeMap),
+		// acquires the CROPPED kEdgeMap GPU variant (EdgeMapVariantFor) so 3x3 Sobel clamp-replicates at c.image->crop
+		// instead of bleeding across letterbox borders, and withdraws VRAM on un-admission and OriginalPathway.
+		TEST_METHOD(EdgeMapModuleAutoAdmitsFromFocusMapGraphAndAcquiresCroppedSobelVariant)
+		{
+			using namespace VpSkeleton;
+			using namespace Vpv::Regions;
+
+			VramHubScope scope;
+			SkeletonMemo memo;
+			memo.SetRenderThread(std::this_thread::get_id());
+			int hostKey = 0;
+			memo.SetHost(&hostKey);
+
+			auto* demandMod = new FakeDemandModule(&memo);
+			pl_tex_t fakeEdgeTex{};
+			fakeEdgeTex.params.w = kW;
+			fakeEdgeTex.params.h = kH;
+			demandMod->interceptGpuEdgeTex = &fakeEdgeTex;
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(demandMod));
+
+			std::unique_ptr<EdgeMapModule> edgeMod(new EdgeMapModule());
+			pl_tex_t lumaTex{};
+			lumaTex.params.w = kW;
+			lumaTex.params.h = kH;
+			pl_rect2df letterboxCrop{ 0.0f, 12.0f, float(kW), float(kH - 12) };
+
+			// Negative control: empty graph (neither kFocusMap nor kEdgeMap admitted) -> no CPU demand, 0 GPU edge acquires.
+			demandMod->graph = MakeGraphWith({});
+			DriveEntrance(*edgeMod, &hostKey, 1u, &lumaTex, &letterboxCrop);
+			Assert::IsFalse(edgeMod->HasCpuDemand(&hostKey), L"negative control: no auto CPU demand without kFocusMap/kEdgeMap");
+			Assert::IsFalse(edgeMod->CpuRegistered());
+			Assert::AreEqual(0, demandMod->gpuEdgeAcquires, L"negative control: 0 GPU kEdgeMap acquires without CPU demand");
+
+			// Admit kFocusMap -> Entrance auto-enables CPU demand, registers (kEdgeMap, Cpu), and acquires CROPPED Sobel key!
+			demandMod->graph = MakeGraphWith({ kFocusMap });
+			DriveEntrance(*edgeMod, &hostKey, 2u, &lumaTex, &letterboxCrop);
+			Assert::IsTrue(edgeMod->HasCpuDemand(&hostKey), L"kFocusMap admission auto-enables EdgeMap CPU demand");
+			Assert::IsTrue(edgeMod->CpuRegistered());
+			Assert::IsTrue(memo.HasOwnerFill(kEdgeMap, AcquireForm::Cpu));
+			Assert::AreEqual(1, demandMod->gpuEdgeAcquires, L"Entrance acquires GPU kEdgeMap for readback");
+
+			GrainSplit::Gpu::ActiveRect expectedRect;
+			expectedRect.x0 = 0;
+			expectedRect.y0 = 12;
+			expectedRect.x1 = kW;
+			expectedRect.y1 = kH - 12;
+			const VariantKey expectedKey = EdgeMapVariantFor(kW, kH, expectedRect);
+			Assert::IsTrue(expectedKey.HasCrop(), L"letterbox crop produces a cropped VariantKey");
+			Assert::IsTrue(demandMod->lastGpuEdgeVariant == expectedKey,
+				L"SEAM-19: EdgeMapModule requests cropped EdgeMapVariantFor key (not uncropped default VariantKey)");
+
+			// Full-frame crop collapses back to default VariantKey{}.
+			DriveEntrance(*edgeMod, &hostKey, 3u, &lumaTex, nullptr);
+			Assert::AreEqual(2, demandMod->gpuEdgeAcquires);
+			Assert::IsFalse(demandMod->lastGpuEdgeVariant.HasCrop(),
+				L"uncropped frame requests default VariantKey{}");
+
+			// Attach external device to verify VRAM withdrawal on SettingsApplied(OriginalPathway) and un-admission.
+			const uint16_t edgeVramId = ProductVramUserId(kEdgeMap);
+			const uint64_t kEdgeVram = 65536u;
+			FakeP11ReadbackDevice dummyEdgeDev(kEdgeMapReadbackSlots, nullptr);
+			EdgeMapCpuReadback* rbEdge = edgeMod->ReadbackFor(&hostKey);
+			Assert::IsNotNull(rbEdge);
+			rbEdge->AttachExternalDevice(&dummyEdgeDev, kEdgeMapReadbackSlots, kEdgeVram);
+			uint64_t held = 0;
+			Assert::IsTrue(FindVramHeld(edgeVramId, &held) && held == kEdgeVram);
+
+			RendererExtension::LifecycleFacts origFacts{};
+			origFacts.host = &hostKey;
+			origFacts.kind = RendererExtension::Lifecycle::SettingsApplied;
+			origFacts.code = 1;
+			edgeMod->OnLifecycle(origFacts);
+			Assert::IsFalse(edgeMod->HasCpuDemand(&hostKey));
+			Assert::IsFalse(FindVramHeld(edgeVramId, nullptr),
+				L"SettingsApplied(OriginalPathway) releases EdgeMap CPU staging VRAM");
+
+			// Re-admit via kEdgeMap in graph, then un-admit -> withdraws VRAM cleanly.
+			demandMod->graph = MakeGraphWith({ kEdgeMap });
+			DriveEntrance(*edgeMod, &hostKey, 4u, &lumaTex, nullptr);
+			Assert::IsTrue(edgeMod->HasCpuDemand(&hostKey));
+			rbEdge->AttachExternalDevice(&dummyEdgeDev, kEdgeMapReadbackSlots, kEdgeVram);
+			Assert::IsTrue(FindVramHeld(edgeVramId, &held) && held == kEdgeVram);
+			demandMod->graph = MakeGraphWith({});
+			DriveEntrance(*edgeMod, &hostKey, 5u, &lumaTex, nullptr);
+			Assert::IsFalse(edgeMod->HasCpuDemand(&hostKey));
+			Assert::IsFalse(FindVramHeld(edgeVramId, nullptr),
+				L"un-admitting kEdgeMap/kFocusMap withdraws EdgeMap CPU staging VRAM");
+		}
+
+	private:
+		struct VramHubScope
+		{
+			VramHubScope()
+			{
+				VpSkeleton::VramUsers::Instance().ResetForTesting();
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			}
+			~VramHubScope()
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				VpSkeleton::VramUsers::Instance().ResetForTesting();
+			}
+		};
+
+		static bool FindVramHeld(uint16_t id, uint64_t* outHeld)
+		{
+			const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+			for (size_t i = 0; i < snap.heldById.size(); ++i)
+			{
+				if (snap.heldById[i].first == id)
+				{
+					if (outHeld)
+						*outHeld = snap.heldById[i].second;
+					return true;
+				}
+			}
+			return false;
+		}
+
+		static std::shared_ptr<const VpSkeleton::Graph> MakeGraphWith(std::initializer_list<VpSkeleton::ProductId> ids)
+		{
+			const VpSkeleton::Registry reg = VpSkeleton::SkeletonProducts(false, false, 1000.0 / 24.0);
+			std::vector<VpSkeleton::ConsumerDecl> consumers;
+			if (ids.size() > 0)
+			{
+				VpSkeleton::ConsumerDecl c;
+				c.name = "seam05_test_consumer";
+				for (VpSkeleton::ProductId id : ids)
+					VpSkeleton::AddConsume(c, id);
+				consumers.push_back(c);
+			}
+			VpSkeleton::GraphSettings gs;
+			gs.dims = VpSkeleton::Dims{ uint32_t(kW), uint32_t(kH) };
+			return std::make_shared<const VpSkeleton::Graph>(
+				VpSkeleton::BuildGraph(reg, consumers, gs));
+		}
+
+		static void DriveEntrance(Vpv::Hub::ISkeletonModule& mod, const void* host, uint64_t seq, pl_tex_t* lumaTex,
+			const pl_rect2df* crop)
+		{
+			pl_frame image{};
+			image.num_planes = 1;
+			image.planes[0].texture = lumaTex;
+			image.planes[0].components = 1;
+			if (crop != nullptr)
+				image.crop = *crop;
+			RendererExtension::FrameContext fc{};
+			fc.host = host;
+			fc.phase = RendererExtension::FramePhase::Entrance;
+			fc.seq = static_cast<int64_t>(seq);
+			fc.generation = 1;
+			fc.image = &image;
+			mod.OnFrame(fc);
+		}
+
+		class FakeP11ReadbackDevice : public VpSkeleton::IReadbackDevice
+		{
+		public:
+			std::vector<char> done;
+			const std::vector<uint8_t>* payload = nullptr;
+
+			FakeP11ReadbackDevice(size_t slots, const std::vector<uint8_t>* bytes)
+				: done(slots, 0), payload(bytes) {}
+
+			bool CopyToStaging(VpSkeleton::ProductId id, uint64_t, int slot) override
+			{
+				if (id != VpSkeleton::kP11RegionBlockStats || slot < 0 || size_t(slot) >= done.size() || payload == nullptr)
+					return false;
+				done[size_t(slot)] = 0;
+				return true;
+			}
+			bool QueryDone(int slot) override
+			{
+				return slot >= 0 && size_t(slot) < done.size() && done[size_t(slot)] != 0;
+			}
+			void Discard(int slot) override
+			{
+				if (slot >= 0 && size_t(slot) < done.size())
+					done[size_t(slot)] = 0;
+			}
+			const void* MapNoWait(int slot, size_t* bytes) override
+			{
+				if (slot < 0 || size_t(slot) >= done.size() || payload == nullptr)
+					return nullptr;
+				if (bytes)
+					*bytes = payload->size();
+				return payload->data();
+			}
+			void Unmap(int) override {}
+		};
+
+		class FakeDemandModule : public Vpv::Hub::ISkeletonModule, public Vpv::Skeleton::IExternalDemand
+		{
+		public:
+			VpSkeleton::SkeletonMemo* memo = nullptr;
+			std::shared_ptr<const VpSkeleton::Graph> graph;
+			pl_tex_t* interceptGpuEdgeTex = nullptr;
+			int gpuEdgeAcquires = 0;
+			VpSkeleton::VariantKey lastGpuEdgeVariant;
+
+			explicit FakeDemandModule(VpSkeleton::SkeletonMemo* m) : memo(m) {}
+			const char* Name() const override { return "test.seam05_external_demand"; }
+			void* Query(const char* id) override
+			{
+				return (id != nullptr && std::strcmp(id, Vpv::Skeleton::kExternalDemandQueryId) == 0)
+					? static_cast<Vpv::Skeleton::IExternalDemand*>(this)
+					: nullptr;
+			}
+			void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+				const std::vector<VpSkeleton::ProductId>&) override {}
+			void ClearExternalDemand(const void*, const void*) override {}
+			std::shared_ptr<const VpSkeleton::Graph> LaneGraphOf(const void*) const override { return graph; }
+			Vpv::Skeleton::FrameMemo MemoFor(const void* host, uint64_t) override
+			{
+				Vpv::Skeleton::FrameMemo fm;
+				fm.memo = std::shared_ptr<VpSkeleton::SkeletonMemo>(std::shared_ptr<void>{}, memo);
+				fm.host = host;
+				return fm;
+			}
+			VpSkeleton::SkeletonMemo::Registration RegisterOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form,
+				const std::string& unit, VpSkeleton::OwnerFill fill) override
+			{
+				if (!memo)
+					return VpSkeleton::SkeletonMemo::Registration::NotInCatalog;
+				if (id == VpSkeleton::kEdgeMap && form == VpSkeleton::AcquireForm::Gpu && interceptGpuEdgeTex != nullptr)
+				{
+					VpSkeleton::OwnerFill spy;
+					spy.variantAxes = fill.variantAxes;
+					spy.defaults = fill.defaults;
+					spy.view = true;
+					spy.frameScoped = true;
+					spy.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&,
+						VpSkeleton::OwnerFillOutput& out) -> bool {
+						++gpuEdgeAcquires;
+						lastGpuEdgeVariant = req.variant;
+						out.gpu.resource = interceptGpuEdgeTex;
+						out.gpu.width = uint32_t(interceptGpuEdgeTex->params.w);
+						out.gpu.height = uint32_t(interceptGpuEdgeTex->params.h);
+						return true;
+					};
+					return memo->RegisterOwnerFill(id, form, unit, std::move(spy));
+				}
+				return memo->RegisterOwnerFill(id, form, unit, std::move(fill));
+			}
+			bool UnregisterOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form, const std::string& unit) override
+			{
+				return memo && memo->UnregisterOwnerFill(id, form, unit);
+			}
+		};
 	};
 }

@@ -68,6 +68,11 @@ namespace TdV2PhysicsOracle
 		double lGhostCodes = 0.0;
 		double rRingRatio = 1.0;
 		double eGrainRatio = 1.0;
+
+		bool PassesSimultaneousBar() const
+		{
+			return gRec > 0.10 && lGhostCodes <= 15.0 && rRingRatio <= 1.15 && eGrainRatio >= 0.65;
+		}
 	};
 
 	inline void EvalContinuousBackground(double u, double v, double& y10, double& cb10, double& cr10)
@@ -79,20 +84,20 @@ namespace TdV2PhysicsOracle
 		if (u >= 0.5 && v < 0.5)
 		{
 			const double lu = (u - 0.5) * 2.0, lv = v * 2.0;
-			const double freq = 12.0 + 52.0 * (lu * lu + lv * lv);
-			lum += 0.022 * std::sin(2.0 * kPi * freq * lu) * std::cos(2.0 * kPi * 0.85 * freq * lv);
+			const double freq = 8.0 + 14.0 * (lu * lu + lv * lv);
+			lum += 0.026 * std::sin(2.0 * kPi * freq * lu) * std::cos(2.0 * kPi * 0.85 * freq * lv);
 		}
 		else if (u < 0.5 && v >= 0.5)
 		{
 			const double lu = u * 2.0, lv = (v - 0.5) * 2.0;
-			lum += 0.016 * (std::sin(2.0 * kPi * 38.0 * lu) + std::cos(2.0 * kPi * 41.0 * lv));
+			lum += 0.020 * (std::sin(2.0 * kPi * 16.0 * lu) + std::cos(2.0 * kPi * 19.0 * lv));
 		}
 		else
 		{
 			const double dx = u - 0.75, dy = v - 0.75;
 			const double r = std::sqrt(dx * dx + dy * dy);
-			if (r > 0.015 && r < 0.22)
-				lum += 0.024 * std::cos(24.0 * std::atan2(dy, dx)) * std::exp(-6.0 * r);
+			if (r > 0.020 && r < 0.22)
+				lum += 0.028 * std::cos(16.0 * std::atan2(dy, dx)) * std::exp(-5.0 * r);
 		}
 		lum = (std::max)(0.0, (std::min)(1.0, lum));
 		y10 = 64.0 + 876.0 * lum;
@@ -221,23 +226,10 @@ namespace TdV2PhysicsOracle
 				}
 			}
 
-			DetRng rng(seed + static_cast<uint32_t>(t) * 2654435761u);
-			const double rho = 0.42, drive = grainSigmaCodes * std::sqrt(1.0 - rho * rho);
-			for (int y = 0; y < height; ++y)
-			{
-				double prev = 0.0;
-				for (int x = 0; x < width; ++x)
-				{
-					prev = rho * prev + drive * rng.Normal();
-					const size_t idx = static_cast<size_t>(y) * width + x;
-					f.trueGrain10[idx] = static_cast<float>(prev);
-					f.codedLuma10[idx] = f.cleanLuma10[idx] + f.trueGrain10[idx];
-				}
-			}
-
-			double dQp = 0.0, dz = 1.0 / 6.0;
-			if (f.role == GopRole::PredPeak) { dQp = 1.0; dz = 0.25; }
-			else if (f.role == GopRole::BRefMid) { dQp = 3.0; dz = 1.0 / 3.0; }
+			f.codedLuma10 = f.cleanLuma10;
+			double dQp = -8.0, dz = 1.0 / 6.0;
+			if (f.role == GopRole::PredPeak) { dQp = -7.0; dz = 0.20; }
+			else if (f.role == GopRole::BRefMid) { dQp = 2.0; dz = 1.0 / 3.0; }
 			else if (f.role == GopRole::BLeafValley) { dQp = 5.0; dz = 1.0 / 3.0; }
 			const double baseStep10 = 4.0 * std::pow(2.0, ((qpBase + dQp) - 12.0) / 6.0);
 
@@ -258,7 +250,42 @@ namespace TdV2PhysicsOracle
 					for (int yy = 0; yy < 8; ++yy)
 						for (int xx = 0; xx < 8; ++xx)
 							f.codedLuma10[static_cast<size_t>(by + yy) * width + (bx + xx)] =
-								static_cast<float>((std::max)(64.0, (std::min)(940.0, std::floor(blk[yy][xx] + 0.5))));
+								static_cast<float>(blk[yy][xx]);
+				}
+			}
+
+			// Surviving post-decode film grain / synthesized FGS grain present on the received frame (P10 clean/grain split invariant).
+			DetRng rng(seed + static_cast<uint32_t>(t) * 2654435761u);
+			const double rho = 0.42, drive = grainSigmaCodes * std::sqrt(1.0 - rho * rho);
+			for (int y = 0; y < height; ++y)
+			{
+				double prev = 0.0;
+				for (int x = 0; x < width; ++x)
+				{
+					prev = rho * prev + drive * rng.Normal();
+					const size_t idx = static_cast<size_t>(y) * width + x;
+					f.trueGrain10[idx] = static_cast<float>(prev);
+					const double rec = std::floor(static_cast<double>(f.codedLuma10[idx]) + prev + 0.5);
+					f.codedLuma10[idx] = static_cast<float>((std::max)(64.0, (std::min)(940.0, rec)));
+				}
+			}
+
+			const int cw = width / 2;
+			const int ch = height / 2;
+			f.codedCb420.assign(static_cast<size_t>(cw * ch), 512.0f);
+			f.codedCr420.assign(static_cast<size_t>(cw * ch), 512.0f);
+			for (int cy = 0; cy < ch; ++cy)
+			{
+				for (int cx = 0; cx < cw; ++cx)
+				{
+					const size_t i00 = static_cast<size_t>(2 * cy) * width + static_cast<size_t>(2 * cx);
+					const size_t i10 = i00 + 1u;
+					const size_t i01 = i00 + static_cast<size_t>(width);
+					const size_t i11 = i01 + 1u;
+					f.codedCb420[static_cast<size_t>(cy * cw + cx)] =
+						0.25f * (f.cleanCb10[i00] + f.cleanCb10[i10] + f.cleanCb10[i01] + f.cleanCb10[i11]);
+					f.codedCr420[static_cast<size_t>(cy * cw + cx)] =
+						0.25f * (f.cleanCr10[i00] + f.cleanCr10[i10] + f.cleanCr10[i01] + f.cleanCr10[i11]);
 				}
 			}
 		}
