@@ -13,7 +13,11 @@
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/input/capture/SourceRing.h>
+#include <VP-V/modules/input/signal/ResyncExtension.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuGrainKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuLightKernel.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
@@ -27,7 +31,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <string>
@@ -1886,6 +1892,156 @@ namespace VideoProcessorTest
 				Assert::IsTrue(coldObjs > 0,
 					L"negative control: cold fused P11+P16 without warm-up must add > 0 objects to pl_cache");
 			}
+		}
+
+		// TEST-06 / P1-08: End-to-end WARP test through real SkeletonModule + SourcePlanesModule + SourceRing
+		// (analysis_lane=on, skeleton_gpu_gap=after_render, lane_tap_source=auto) with ZERO manual SetGpuBudget or SetWindow overrides.
+		BEGIN_TEST_METHOD_ATTRIBUTE(EndToEndSkeletonModuleAndSourcePlanesBootstrapQueuedP13WithoutManualOverrides)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EndToEndSkeletonModuleAndSourcePlanesBootstrapQueuedP13WithoutManualOverrides)
+		{
+			namespace RE = ::RendererExtension;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"D3D11 WARP fixture must initialize");
+			pl_gpu gpu = fixture.Gpu();
+			Assert::IsNotNull(gpu, L"WARP pl_gpu must be valid");
+
+			char dir[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, dir);
+			const std::string cfgPath = std::string(dir) + "vp-skeleton-warp-test06-" + std::to_string(GetCurrentProcessId()) + ".cfg";
+			{
+				std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+				out << "[vpv.skeleton]\nanalysis_lane=on\nskeleton_gpu_gap=after_render\nlane_tap_source=auto\n";
+			}
+			struct TempFileGuard { std::string path; ~TempFileGuard() { std::remove(path.c_str()); } } cfgGuard{ cfgPath };
+
+			struct WarpHost
+			{
+				VpResync::Shadow resync;
+				VpResync::Drive resyncDrive;
+				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
+			} hostObj;
+			const void* host = &hostObj;
+
+			uint64_t tickUs = 100000u;
+			Vpv::Skeleton::SkeletonModule sk(
+				[cfgPath](ConfigFile& c) { return c.Load(cfgPath, ConfigFile::ReadPolicy::Fresh); },
+				[&tickUs]() { tickUs += 1000u; return tickUs; });
+			sk.SetWorkerThreadsForTesting(false);
+			Vpv::Resync::ResyncExtension resync;
+			Vpv::Capture::SourcePlanesModule planes;
+
+			CardProfile card;
+			card.vramBudgetBytes = 4ull << 30;
+			card.vramUsageBytes = 0u;
+			sk.SetCardForTesting(card);
+
+			Vpv::Skeleton::SkeletonModule::QueueShape q;
+			q.renderAhead = 2;
+			q.laneLead = 2;
+			q.lookAheadWalk = 2;
+			q.wired = uint8_t(Vpv::Skeleton::SkeletonModule::QueueShape::kRenderAhead
+				| Vpv::Skeleton::SkeletonModule::QueueShape::kLaneLead
+				| Vpv::Skeleton::SkeletonModule::QueueShape::kLookAhead);
+			sk.SetQueueForTesting(host, q);
+
+			auto ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Register(host, ring));
+
+			struct CleanupGuard
+			{
+				Vpv::Skeleton::SkeletonModule* sk;
+				Vpv::Capture::SourcePlanesModule* planes;
+				std::shared_ptr<Vpv::Capture::SourceRing> ring;
+				const void* host;
+				~CleanupGuard()
+				{
+					RE::LifecycleFacts rel;
+					rel.host = host;
+					rel.kind = RE::Lifecycle::GpuReleased;
+					planes->OnLifecycle(rel);
+					sk->OnLifecycle(rel);
+					if (ring) ring->SetWanted(false);
+					VpSkeleton::SourceRingFeeds::Unregister(host);
+					Vpv::Capture::SourcePlanes::Forget(host);
+				}
+			} cleanup{ &sk, &planes, ring, host };
+
+			{
+				RE::LifecycleFacts ra;
+				ra.host = host;
+				ra.kind = RE::Lifecycle::SettingsApplied;
+				ra.subject = "on";
+				resync.OnLifecycle(ra);
+			}
+			{
+				RE::LifecycleFacts lc;
+				lc.host = host;
+				lc.kind = RE::Lifecycle::GpuCreated;
+				lc.gpu = gpu;
+				lc.device = fixture.Device();
+				sk.OnLifecycle(lc);
+			}
+			Assert::IsTrue(planes.EnsureRegistered(&sk), L"TEST-06: SourcePlanesModule must register P13 fill");
+			Assert::IsTrue(sk.Active(host), L"TEST-06: SkeletonModule must be active");
+
+			constexpr int kW = 128, kH = 64;
+			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+			auto driveFrame = [&](int64_t seq) {
+				RE::IngressContext ic;
+				ic.host = host; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x2000; ic.formatKey = 9;
+				ic.frameCounter = seq; ic.timestamp = seq * 1000; ic.ticksPerSecond = 24000; ic.measuredRateHz = 24.0;
+				resync.OnIngress(ic);
+
+				SourceFrameView v;
+				v.seq = uint64_t(seq);
+				v.luma = luma.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.msbShift = 6;
+				VpFrameAnalysis::SourceFrameTap::Deliver(host, v);
+
+				RE::FrameContext beg;
+				beg.host = host; beg.phase = RE::FramePhase::Begin; beg.seq = seq; beg.width = kW; beg.height = kH;
+				resync.OnFrame(beg);
+				sk.OnFrame(beg);
+				planes.OnFrame(beg);
+
+				RE::FrameContext ent;
+				ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = seq; ent.width = kW; ent.height = kH;
+				sk.OnFrame(ent);
+				planes.OnFrame(ent);
+
+				RE::FrameContext aft;
+				aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = seq; aft.width = kW; aft.height = kH;
+				sk.OnFrame(aft);
+				planes.OnFrame(aft);
+			};
+
+			driveFrame(1);
+			driveFrame(2);
+
+			const std::shared_ptr<SkeletonMemo> memo = sk.MemoFor(host, 2).memo;
+			Assert::IsNotNull(memo.get(), L"TEST-06: host memo must exist");
+			Assert::IsTrue(memo->GpuGranted(),
+				L"TEST-06 / P1-08: real SkeletonModule ledger must grant GPU memo budget without manual SetGpuBudget");
+			Assert::IsTrue(memo->GpuBudget() >= uint64_t(kW) * uint64_t(kH) * 2u,
+				L"TEST-06 / P1-08: real SkeletonModule ledger budget must cover P13 R16 reserve");
+			Assert::IsTrue(memo->Window().aheadCompute >= 2u,
+				L"TEST-06 / P1-08: after_render GPU gap tap must derive aheadCompute >= 2 without manual SetWindow");
+			Assert::IsTrue(memo->WouldAdmitAhead(kP13SourceRing, 4u),
+				L"TEST-06 / P1-08: queued ahead P13 seq=4 must be admitted without NotPlannedAhead");
+
+			std::vector<std::string> fallbacks;
+			RE::Context sc;
+			sc.host = host;
+			sk.OnStatus(sc, RE::StatusKind::Fallbacks, fallbacks, nullptr, nullptr);
+			for (const std::string& line : fallbacks)
+				Assert::IsTrue(line.find("not planned this far ahead") == std::string::npos,
+					L"TEST-06 / P1-08: after_render GPU gap must not emit NotPlannedAhead fallback");
 		}
 	};
 

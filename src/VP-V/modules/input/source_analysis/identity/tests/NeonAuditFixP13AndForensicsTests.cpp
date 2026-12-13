@@ -209,6 +209,11 @@ namespace NeonAuditFixP13AndForensicsNs
 				offered.repr.bits.sample_depth = 16;
 				offered.repr.bits.bit_shift = 6;
 				Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&dummyHost, offered));
+				struct ScopedSourcePlanesForget
+				{
+					const void* host;
+					~ScopedSourcePlanesForget() { Vpv::Capture::SourcePlanes::Forget(host); }
+				} forgetGuard{ &dummyHost };
 
 				VpSkeleton::OwnerFill p13Spy = Vpv::Capture::SourcePlanes::MakeOwnerFill();
 				const auto realFill = p13Spy.fill;
@@ -232,8 +237,6 @@ namespace NeonAuditFixP13AndForensicsNs
 				const VpRebase::RebasedPlanes::SourceSetRef lumaRef =
 					VpRebase::RebasedPlanes::AcquireSourceSet(memo, &dummyHost, 12, /*stage=*/0, /*plane1=*/1, 0, 0);
 				Assert::IsTrue(lumaRef.Ok() && lumaRef.first == &fakeYTex);
-
-				Vpv::Capture::SourcePlanes::Forget(&dummyHost);
 			}
 			(void)kTestTag;
 		}

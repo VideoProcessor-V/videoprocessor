@@ -121,8 +121,8 @@ namespace Tests
 	public:
 		TEST_METHOD(OnEngagesThroughTheConsensusWhenOnlyTheChainSeesTheUpscale)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, geo, 10.0);
@@ -140,9 +140,9 @@ namespace Tests
 
 		TEST_METHOD(TheEngageOfTheConsensusValueWaitsForTheCrossfadeAfterTheMaxWait)
 		{
+			GeoFx::G::HeldState geo;
 			SidGate::Mon m;
 			m.SetEngageTiming(4.0, 1.5, 0.25);   // a short max wait
-			GeoFx::G::HeldState geo;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			double firstEngaged = -1.0;
@@ -173,8 +173,8 @@ namespace Tests
 
 		TEST_METHOD(ARevertToNativeFollowsTheConsensusAndIsImmediateWhenTheTrackerSeesNative)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, geo, 10.0);
@@ -198,8 +198,8 @@ namespace Tests
 		// cue is used once.
 		TEST_METHOD(ANoCutCeilingReleaseOfTheLatchRevertsThroughTheCrossfade)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			m.ChainEstimatorRef().SetSafetyRules(true);   // N2: the cue is used only while the rules are on (it only exists then)
@@ -230,8 +230,8 @@ namespace Tests
 		TEST_METHOD(TheCeilingCueIsDroppedByTheFirstFreshRecordAfterItOrWithoutAFreshGate)
 		{
 			{
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				m.ChainEstimatorRef().SetSafetyRules(true);
@@ -266,8 +266,8 @@ namespace Tests
 			for (int variant = 0; variant < 2; ++variant)
 			{
 				// 0: Shadow (no fresh gate in use); 1: the safety rules turned off.
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				m.ChainEstimatorRef().SetSafetyRules(true);
@@ -291,8 +291,8 @@ namespace Tests
 		// the frame it is allowed to see; a release the estimator logged for a later frame is not visible yet.
 		TEST_METHOD(CeilingReleasesAreReadThroughTheFrameStampNotTheLiveCounter)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			const SidGate::Outcome o = SidGate::Script(m, geo, 10.0);
@@ -313,8 +313,8 @@ namespace Tests
 
 		TEST_METHOD(ShadowIsByteIdenticalToOffAndOnEngagesOnTheSameScript)
 		{
-			SidGate::Mon off, shadow, on;
 			GeoFx::G::HeldState geoOff, geoShadow, geoOn;
+			SidGate::Mon off, shadow, on;
 			off.SetGeometrySource(&geoOff);
 			shadow.SetGeometrySource(&geoShadow);
 			on.SetGeometrySource(&geoOn);
@@ -339,8 +339,8 @@ namespace Tests
 
 		TEST_METHOD(AConfidentChainStopsNativeLookingFramesFromVetoingAndClearing)
 		{
-			SidGate::Mon on, off;
 			GeoFx::G::HeldState geoOn, geoOff;
+			SidGate::Mon on, off;
 			on.SetGeometrySource(&geoOn);
 			off.SetGeometrySource(&geoOff);
 			on.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
@@ -356,8 +356,8 @@ namespace Tests
 
 		TEST_METHOD(ANativeLookingFrameIsEvidenceAgainWhenTheChainIsUnsureOrNative)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			// The chain reads native (confident native contradicts nothing): the trackers see every informative frame.
@@ -381,8 +381,8 @@ namespace Tests
 		// S2 (round 1): the hold reads the latest SEALED record with evalSeq <= the frame being analysed (the P14g contract), never a newer one.
 		TEST_METHOD(ARecordSealedAfterTheFrameNeverHoldsTheTrackers)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			geo.Publish(SidGate::Upscaled(1000, 15.9));   // sealed for frame 1000: frames 2..13 are of its past
@@ -399,8 +399,8 @@ namespace Tests
 		TEST_METHOD(AConfidentAxisHoldsOnlyItsOwnTracker)
 		{
 			auto held = [](bool h, bool v) {
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				uint64_t seq = 2;
@@ -423,8 +423,8 @@ namespace Tests
 		// S1 (a) (round 1): the hold lasts only while the record is fresh by ITS OWN maximum age.
 		TEST_METHOD(AStaleChainRecordNoLongerHoldsNativeLookingFrames)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			GeoFx::G::Record r = SidGate::Upscaled(2, 9.9);
@@ -443,6 +443,7 @@ namespace Tests
 
 		TEST_METHOD(TheGeometryFallbackIsVisibleWhileConsensusIsOnAndTheRecordIsUnusable)
 		{
+			GeoFx::G::HeldState geo;
 			SidGate::Mon m;
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			std::string why;
@@ -452,7 +453,6 @@ namespace Tests
 			Assert::IsTrue(m.SourceIdGeometryFallback().reason.find("absent") != std::string::npos, L"no estimator wired: a record that is not there");
 			Assert::AreEqual(1.0, fx);
 			Assert::IsTrue(m.SourceIdStatusLine(10.0).find("classical (chain:") == std::string::npos, L"no source set: the base line is unchanged");
-			GeoFx::G::HeldState geo;
 			GeoFx::G::Record g = SidGate::Upscaled(1, 0.0);
 			g.maxAgeUs = 1000000;
 			geo.Publish(g);
@@ -467,8 +467,8 @@ namespace Tests
 
 		TEST_METHOD(TheOriginalPathwayForcesSourceIdentityOffWhateverWasRequested)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetOriginalPathway(true);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
@@ -491,8 +491,8 @@ namespace Tests
 		// estimator keeps the rules off, counts no latch activity and shows no latch clause. Only an explicit setter turns them on.
 		TEST_METHOD(TheSafetyRulesAndTheAbrLatchTriggerAreOffByDefault)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			Assert::IsFalse(SourceIdentity::Chain::EstimatorSettings().safetyRules, L"the settings default is off");
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
@@ -512,8 +512,8 @@ namespace Tests
 		TEST_METHOD(ASingleAxisRebaseIsHeldAndVisibleInTheStatus)
 		{
 			auto run = [](bool singleAxisSwitch, double& fx, double& fy) {
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				m.SetSingleAxisRebase(singleAxisSwitch);
@@ -751,8 +751,8 @@ namespace Tests
 		// F3: the consensus's single-axis hold (L6) does not outlive its fresh record, also when no per-axis branch runs.
 		TEST_METHOD(TheSingleAxisHoldEndsWhenTheRecordIsNotFresh)
 		{
-			SidGate::Mon m;
 			GeoFx::G::HeldState geo;
+			SidGate::Mon m;
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 			uint64_t seq = 2;
@@ -834,8 +834,8 @@ namespace Tests
 			struct Out { SidGate::Outcome o; std::string note; bool latched = false; };
 			auto run = [](int nx, int ny, bool conventionOnly) {
 				Out out;
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				m.SetRebaseConventionOnly(conventionOnly);
@@ -1102,8 +1102,8 @@ namespace Tests
 		{
 			for (const char* detect : { "all", "2560x1440 1920x1080 1280x720 960x540 dci_2048x1080 dci_1998x1080 hdv_1440x1080 sd_720x576 sd_720x480 dvcprohd_1280x1080 dvcprohd_960x720" })
 			{
-				SidGate::Mon m;
 				GeoFx::G::HeldState geo;
+				SidGate::Mon m;
 				m.SetGeometrySource(&geo);
 				m.SetSourceIdMode(SidGate::Mon::SourceIdMode::On);
 				m.SetRebaseConventionOnly(true);

@@ -237,5 +237,36 @@ namespace VideoProcessorTest
 			recorder.Stop(true);
 			Assert::IsFalse(Exists(recorder.LiveDumpPath()), L"a clean exit removes the dump too");
 		}
+
+		TEST_METHOD(DoubleInstallCrashHandlerDoesNotSelfChain)
+		{
+			const LPTOP_LEVEL_EXCEPTION_FILTER origFilter = SetUnhandledExceptionFilter(nullptr);
+			SetUnhandledExceptionFilter(origFilter);
+			const std::terminate_handler origTerminate = std::get_terminate();
+			struct RestoreHandlers
+			{
+				LPTOP_LEVEL_EXCEPTION_FILTER filter;
+				std::terminate_handler terminate;
+				~RestoreHandlers()
+				{
+					SetUnhandledExceptionFilter(filter);
+					std::set_terminate(terminate);
+				}
+			} restore{ origFilter, origTerminate };
+
+			CrashState::Recorder recorder;
+			recorder.InstallCrashHandler();
+			const LPTOP_LEVEL_EXCEPTION_FILTER firstFilter = SetUnhandledExceptionFilter(nullptr);
+			SetUnhandledExceptionFilter(firstFilter);
+			const std::terminate_handler firstTerminate = std::get_terminate();
+
+			recorder.InstallCrashHandler();
+			const LPTOP_LEVEL_EXCEPTION_FILTER secondFilter = SetUnhandledExceptionFilter(nullptr);
+			SetUnhandledExceptionFilter(secondFilter);
+			const std::terminate_handler secondTerminate = std::get_terminate();
+
+			Assert::IsTrue(firstFilter != nullptr && firstFilter == secondFilter);
+			Assert::IsTrue(firstTerminate != nullptr && firstTerminate == secondTerminate);
+		}
 	};
 }

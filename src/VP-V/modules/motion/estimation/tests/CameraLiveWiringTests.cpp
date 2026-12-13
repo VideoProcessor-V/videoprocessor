@@ -742,8 +742,14 @@ namespace VideoProcessorTest
 			dir.host = &r;
 			dir.engine = &engine;
 			ResyncExtension resync;
+			struct ScopedTapStore
+			{
+				const void* host;
+				ScopedTapStore(const void* h, FrameAnalysis::Store* s) : host(h) { Tap::SetStore(host, s); }
+				~ScopedTapStore() { Tap::SetStore(host, nullptr); }
+			};
 			CameraExtension ext(cfg.Loader(), [&dir]() -> VpMotion::IVectorEngineDirectory* { return &dir; });
-			Tap::SetStore(&r, &r.store);
+			ScopedTapStore tapGuard(&r, &r.store);
 			RE::LifecycleFacts lf;
 			lf.host = &r; lf.kind = RE::Lifecycle::SettingsApplied; lf.subject = "on"; lf.code = 0; lf.value = 0;
 			resync.OnLifecycle(lf);
@@ -767,7 +773,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(ext.LaneOf(&r)->Lease(VpSkeleton::kP7CameraFit).Owned(), L"the fit holds an owned lease, not borrowed pointers");
 			lf.kind = RE::Lifecycle::GpuReleased;
 			ext.OnLifecycle(lf);
-			Tap::SetStore(&r, nullptr);
 		}
 
 		// Seam 2 visibility (verify-gemini-ce-seams-1bde9f30e.md:118 SHOULD 1): an undersized fit-field slot refused by

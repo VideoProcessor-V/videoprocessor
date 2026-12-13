@@ -12,6 +12,7 @@
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 #include <VP-V/modules/output/dither/SigmaDeltaVectors.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscaleStage.h>
+#include <VP-V/modules/control/config/VpvRendererSettings.h>
 #include <VP-V/segments/OutputSegments.h>
 
 #include <libplacebo/colorspace.h>
@@ -718,6 +719,62 @@ namespace VideoProcessorTest
 				pl_render_params params{};
 				bool maskParamSet = true;
 				Assert::IsFalse(hostEarly.outputFinish.OnDraw(params, maskParamSet), L"~S3FrameGuard() must call EndFrameDraws()");
+			}
+		}
+
+		// TEST-06 / P2-04: BuildPipelineSlotsPlan handles 1-char problems, single trailing semicolon
+		// ("bad_key;"), and combined problems + pipelineSlotsOff without truncating or underflowing.
+		TEST_METHOD(BuildPipelineSlotsPlanHandlesShortAndSemicolonDelimitedProblems)
+		{
+			auto findSettingsFallback = [](const OutputSegments::PipelineSlotsPlan& plan) -> const FallbackCatalog::Decision* {
+				for (const FallbackCatalog::Decision& d : plan.fallbacks)
+					if (d.id == "pipeline settings")
+						return &d;
+				return nullptr;
+			};
+
+			// Negative control: clean settings produce a released (not engaged) "pipeline settings" fallback entry.
+			{
+				VpvRenderer::Fields clean{};
+				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(clean);
+				const FallbackCatalog::Decision* d = findSettingsFallback(plan);
+				Assert::IsNotNull(d);
+				Assert::IsFalse(d->engaged);
+			}
+
+			// 1-character problem string must not underflow size() - 2.
+			{
+				VpvRenderer::Fields f{};
+				f.pipelineSettingsProblems = "x";
+				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(f);
+				const FallbackCatalog::Decision* d = findSettingsFallback(plan);
+				Assert::IsNotNull(d);
+				Assert::IsTrue(d->engaged);
+				Assert::AreEqual(std::string("ignored: x"), d->reason);
+			}
+
+			// Single trailing ';' without space must strip ';' only, never truncating "bad_key" to "bad_ke".
+			{
+				VpvRenderer::Fields f{};
+				f.pipelineSettingsProblems = "bad_key;";
+				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(f);
+				const FallbackCatalog::Decision* d = findSettingsFallback(plan);
+				Assert::IsNotNull(d);
+				Assert::IsTrue(d->engaged);
+				Assert::AreEqual(std::string("ignored: bad_key"), d->reason);
+			}
+
+			// "bad_key;" combined with an unknown slot in pipelineSlotsOff joins cleanly with "; ".
+			{
+				VpvRenderer::Fields f{};
+				f.pipelineSettingsProblems = "bad_key;";
+				f.pipelineSlotsOff = "no_such_slot";
+				const OutputSegments::PipelineSlotsPlan plan = OutputSegments::BuildPipelineSlotsPlan(f);
+				const FallbackCatalog::Decision* d = findSettingsFallback(plan);
+				Assert::IsNotNull(d);
+				Assert::AreEqual(
+					std::string("ignored: bad_key; pipeline_slots_off: unknown slot 'no_such_slot'"),
+					d->reason);
 			}
 		}
 	};

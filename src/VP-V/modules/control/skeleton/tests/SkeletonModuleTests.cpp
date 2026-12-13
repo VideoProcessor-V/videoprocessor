@@ -649,21 +649,24 @@ namespace SkeletonModuleTestsNs
 				sk.OnAfterPresent(c, pc);
 			};
 
-			// Negative control: lane off -> OnAfterPresent returns early, the kept set lives until the next Begin.
+			// Negative control (no AfterPresent): the kept set lives until the next Begin drops it.
+			// P2-02: when lane is off, OnAfterPresent still calls SourcePlanes::EndSlot so stale pl_tex pointers never survive idle/pause.
 			Rig off(Lane("off"));
 			off.Life(RE::Lifecycle::GpuCreated);
 			off.Life(RE::Lifecycle::SettingsApplied);
 			Vpv::Capture::SourcePlanesModule offPlanes;
 			keepForSlot(offPlanes, off.Host(), 7);
 			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 1u, L"precondition: frame 7 kept for its slot");
-			afterPresent(off.sk, off.Host(), 7);
-			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 1u, L"lane off: no slot, the kept set survives");
 			RE::FrameContext next;
 			next.host = off.Host();
 			next.seq = 8;
 			next.phase = RE::FramePhase::Begin;
 			offPlanes.OnFrame(next);
-			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 0u, L"lane off: the next Begin drops it");
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 0u, L"without AfterPresent: the next Begin drops it");
+			keepForSlot(offPlanes, off.Host(), 9);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 1u, L"precondition: frame 9 kept for its slot");
+			afterPresent(off.sk, off.Host(), 9);
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::SlotScopedCount(off.Host()) == 0u, L"P2-02: lane off AfterPresent still ends slot immediately");
 			Vpv::Capture::SourcePlanes::Forget(off.Host());
 
 			// Lane on: the skeleton's AfterPresent fires the spare slot and ends it -> the kept set is dropped there.
@@ -924,9 +927,15 @@ namespace SkeletonModuleTestsNs
 		TEST_METHOD(AReusedRendererAddressRebuildsTheStaleState)
 		{
 			// A renderer that died without GpuReleased (a failed device create) and a new one at its address.
-			Rig rig(Lane("on"));
+			struct ScopedTapStore
+			{
+				const void* host;
+				ScopedTapStore(const void* h, FrameAnalysis::Store* s) : host(h) { Tap::SetStore(host, s); }
+				~ScopedTapStore() { Tap::SetStore(host, nullptr); Tap::Unregister(host); }
+			};
 			FrameAnalysis::Store store(FrameAnalysis::RingDepth(4, 4));
-			Tap::SetStore(rig.Host(), &store);
+			Rig rig(Lane("on"));
+			ScopedTapStore tapGuard(rig.Host(), &store);
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			rig.Frame(1);
@@ -947,7 +956,6 @@ namespace SkeletonModuleTestsNs
 			rig.Life(RE::Lifecycle::SettingsApplied);
 			Assert::IsTrue(rig.sk.Active(rig.Host()) && rig.sk.TapRegistered(rig.Host()));
 			Assert::AreEqual<size_t>(1, rig.sk.HostStates());
-			Tap::SetStore(rig.Host(), nullptr);
 		}
 
 		TEST_METHOD(AReleasedHostLeavesTheOtherIntact)
@@ -7392,6 +7400,9 @@ namespace SkeletonModuleTestsNs
 			Rig rig(Lane("on"));
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
+			rig.sk.PublishRenderAhead(1.0);
+			rig.sk.PublishLaneLead(1.0);
+			rig.sk.PublishLookAheadWalk(8.0);
 
 			auto ring = std::make_shared<Vpv::Capture::SourceRing>();
 			ring->SetWanted(true);
@@ -7409,10 +7420,13 @@ namespace SkeletonModuleTestsNs
 
 			// Negative control 1: active lane with no kP10cGrainSplitChroma ahead consumer keeps ChromaAheadWanted() false.
 			rig.Frame(1);
+			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = rig.sk.MemoFor(rig.Host(), 1).memo;
+			Assert::IsNotNull(memo.get(), L"TEST-05: skeleton memo must exist");
 			Assert::IsFalse(ring->ChromaAheadWanted(),
 				L"SEAM-18 negative control 1: default graph with no P10c ahead consumer must keep ChromaAheadWanted false");
 
-			// Negative control 2: consumer reading kP10cGrainSplitChroma with aheadDepth == 0 keeps ChromaAheadWanted() false.
+			// Negative control 2: consumer reading kP10cGrainSplitChroma with aheadDepth == 0 keeps ChromaAheadWanted() false
+			// and does not admit ahead P10c compute.
 			int extOwner = 0;
 			VpSkeleton::ConsumerDecl syncChroma;
 			syncChroma.id = 910;
@@ -7423,14 +7437,29 @@ namespace SkeletonModuleTestsNs
 			rig.Frame(2);
 			Assert::IsFalse(ring->ChromaAheadWanted(),
 				L"SEAM-18 negative control 2: aheadDepth=0 P10c consumer must not request queued chroma ahead");
+			Assert::AreEqual(uint16_t(0), memo->Window().aheadCompute,
+				L"TEST-05 negative control: aheadDepth=0 must keep window_.aheadCompute == 0");
+			Assert::IsFalse(memo->WouldAdmitAhead(VpSkeleton::kP10cGrainSplitChroma, 4u),
+				L"TEST-05 negative control: aheadDepth=0 must not admit ahead kP10cGrainSplitChroma");
 
-			// Positive case: consumer reading kP10cGrainSplitChroma with aheadDepth == 2 enables ChromaAheadWanted().
+			// Positive case: consumer reading kP10cGrainSplitChroma with aheadDepth == 2 immediately updates ahead window
+			// on the same render frame (Entrance registration, P1-09) and enables ChromaAheadWanted().
 			VpSkeleton::ConsumerDecl aheadChroma = syncChroma;
 			aheadChroma.aheadDepth = 2;
 			rig.sk.SetExternalDemand(rig.Host(), &extOwner, { aheadChroma }, {});
+			Assert::AreEqual(uint16_t(2), memo->Window().aheadCompute,
+				L"TEST-05 / P1-09: same-frame SetExternalDemand on render thread must refresh window_.aheadCompute to 2");
+			Assert::IsTrue(memo->WouldAdmitAhead(VpSkeleton::kP10cGrainSplitChroma, 4u),
+				L"TEST-05 / P1-09: same-frame ahead P10c must be admitted immediately");
 			rig.Frame(3);
 			Assert::IsTrue(ring->ChromaAheadWanted(),
 				L"SEAM-18: admitted look-ahead kP10cGrainSplitChroma consumer must set ChromaAheadWanted(true)");
+			Assert::AreEqual(uint16_t(2), memo->Window().aheadCompute,
+				L"TEST-05: window_.aheadCompute must remain 2 on subsequent frame");
+			Assert::IsTrue(memo->WouldAdmitAhead(VpSkeleton::kP10cGrainSplitChroma, 5u),
+				L"TEST-05: seq=5 (3 + 2) must be admitted for kP10cGrainSplitChroma");
+			Assert::IsFalse(memo->WouldAdmitAhead(VpSkeleton::kP10cGrainSplitChroma, 6u),
+				L"TEST-05: seq=6 (3 + 3) beyond aheadDepth=2 must not be admitted");
 
 			// Pathway switch to Original (SettingsApplied code = 1) immediately withdraws ChromaAheadWanted.
 			rig.Life(RE::Lifecycle::SettingsApplied, 1);

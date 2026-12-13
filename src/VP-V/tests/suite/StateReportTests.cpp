@@ -437,15 +437,29 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(RedactionRemovesSecretValues)
 		{
-			const char* const lines[] = { "password: hunter2", "api_key = abc123", "#token: xyz",
-				"  \"secret\": \"s3\"", "serial: 1234", "url: http://x.y/z" };
-			const char* const secrets[] = { "hunter2", "abc123", "xyz", "s3", "1234", "x.y" };
+			const char* const lines[] = { "password: hunter2", "api_key = abc123", "api_key\t=\ttabsecret",
+				"#token: xyz", "  \"secret\": \"s3\"", "serial: 1234", "url: http://x.y/z" };
+			const char* const secrets[] = { "hunter2", "abc123", "tabsecret", "xyz", "s3", "1234", "x.y" };
 			for (size_t i = 0; i < sizeof(lines) / sizeof(lines[0]); ++i)
 			{
 				const std::string text = Redact(lines[i]);
 				Assert::IsTrue(Contains(text, "<redacted>"), Widen(text).c_str());
 				Assert::IsFalse(Contains(text, secrets[i]), Widen(text).c_str());
 			}
+
+			// Escaped quotes inside JSON strings and non-string JSON secret values stay valid JSON.
+			const std::string escapedQuote = Redact("{\"password\": \"ab\\\"cd\", \"session\": 1, \"serial\": 12345}");
+			Assert::AreEqual("{\"password\": \"<redacted>\", \"session\": \"<redacted>\", \"serial\": \"<redacted>\"}",
+				escapedQuote.c_str());
+
+			// JSON-escaped UNC paths and kept roots.
+			const std::string jsonUnc = Redact(R"({"unc": "\\\\server\\share\\file.mkv"})");
+			Assert::IsFalse(Contains(jsonUnc, "server"), Widen(jsonUnc).c_str());
+			Assert::IsFalse(Contains(jsonUnc, "share"), Widen(jsonUnc).c_str());
+			Assert::AreEqual(R"({"unc": "<path>"})", jsonUnc.c_str());
+
+			const std::string jsonKept = Redact(R"({"log": "C:\\Videoprocessor\\vp\\logs\\vp.log"})");
+			Assert::AreEqual(R"({"log": "<vp>\\logs\\vp.log"})", jsonKept.c_str());
 		}
 
 		TEST_METHOD(RedactionReplacesEmailUrlUserAndHost)

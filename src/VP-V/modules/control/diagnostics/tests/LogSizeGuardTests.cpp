@@ -604,6 +604,24 @@ namespace LogSizeGuardTestsNs
 
 			log->Close();
 		}
+
+		TEST_METHOD(SkipsRolloverWhenWriterIsAlreadyInactive)
+		{
+			TempFolderGuard folderGuard("inactive");
+			std::shared_ptr<FakeLog> log = MakeLog(folderGuard.path);
+			log->OpenExisting();
+			FillPast(log, "shutdown", 4096);
+
+			LogSizeGuardOps ops = MakeOps(log);
+			ops.writerActive = [](const std::string&) { return false; };
+
+			const LogSizeGuardResult result = log->guard.Check(ops, 1024);
+			Assert::IsTrue(result.skipped, L"must skip rollover when writer is no longer active");
+			Assert::IsFalse(result.rolled);
+			Assert::AreEqual(0, log->Shutdowns(), L"must not call Shutdown after logger closed");
+			Assert::AreEqual(0, log->Initializations(), L"must not resurrect DebugLog writer thread");
+			log->Close();
+		}
 	};
 
 	TEST_CLASS(LogSizeGuardObserverChainSafetyTests)
@@ -633,11 +651,20 @@ namespace LogSizeGuardTestsNs
 		{
 			struct CleanObserver
 			{
+				const Vpv::CrashLogObserver::Fn prior = Vpv::CrashLogObserver::Load();
 				~CleanObserver()
 				{
 					WrappedTarget() = nullptr;
-					Vpv::CrashLogObserver::Set(nullptr);
-					CrashState::InstallLogRing();
+					if (prior == nullptr)
+					{
+						Vpv::Diagnostics::InstallLogSizeGuardObserverWithBase(nullptr);
+						Vpv::CrashLogObserver::Set(nullptr);
+					}
+					else
+					{
+						Vpv::CrashLogObserver::Set(nullptr);
+						CrashState::InstallLogRing();
+					}
 				}
 			} cleanup;
 

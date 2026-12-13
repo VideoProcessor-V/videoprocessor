@@ -452,7 +452,24 @@ namespace NeonAuditFixCoreAndCameraNs
 			auto& vu = VpSkeleton::VramUsers::Instance();
 			const int ownerAllLossless = 1;
 			const int ownerOneStepLossless = 2;
+			const int ownerLossyFirst = 3;
+			struct VramCleanup
+			{
+				VpSkeleton::VramUsers* inst;
+				const void* a;
+				const void* b;
+				const void* c;
+				~VramCleanup()
+				{
+					inst->WithdrawAll(a);
+					inst->WithdrawAll(b);
+					inst->WithdrawAll(c);
+				}
+			} cleanup{ &vu, &ownerAllLossless, &ownerOneStepLossless, &ownerLossyFirst };
+
 			constexpr uint16_t kTestUserId = VpSkeleton::kUserBasicChroma;
+			constexpr uint16_t kPeerUserId = uint16_t(VpSkeleton::kUserBasicChroma + 100u);
+			constexpr uint64_t kMiB = 1024ull * 1024ull;
 
 			VpSkeleton::VramUser uAll{};
 			uAll.id = kTestUserId;
@@ -460,53 +477,102 @@ namespace NeonAuditFixCoreAndCameraNs
 			uAll.tier = VpSkeleton::Tier::T1;
 			uAll.lossless = true;
 			uAll.losslessSteps = 0;
-			uAll.levels = { 64u * 1024u * 1024u, 32u * 1024u * 1024u, 0u };
+			uAll.shedOrder = 10;
+			uAll.levels = { 64u * kMiB, 32u * kMiB, 0u };
 			uAll.levelText = { nullptr, "half", "off" };
 
 			VpSkeleton::VramUser uStep1 = uAll;
 			uStep1.lossless = false;
 			uStep1.losslessSteps = 1;
 
-			vu.Declare(&ownerAllLossless, uAll, 32u * 1024u * 1024u);
-			vu.Declare(&ownerOneStepLossless, uStep1, 32u * 1024u * 1024u);
+			vu.Declare(&ownerAllLossless, uAll, 32u * kMiB);
+			vu.Declare(&ownerOneStepLossless, uStep1, 32u * kMiB);
 
 			const VpSkeleton::VramUsers::Snapshot snap = vu.Take();
 			bool foundMerged = false;
+			VpSkeleton::VramUser mergedPositive{};
 			for (const VpSkeleton::VramUser& m : snap.users)
 			{
 				if (m.id == kTestUserId)
 				{
 					foundMerged = true;
+					mergedPositive = m;
 					Assert::IsFalse(m.lossless, L"AUD-09: Merged user cannot claim all steps are lossless when one owner has lossy step 2");
 					Assert::AreEqual(uint8_t(1), m.losslessSteps,
 						L"AUD-09: Merging lossless=true with losslessSteps=1 must preserve losslessSteps=1");
+					Assert::AreEqual(64u * kMiB, m.heldBytes,
+						L"P1-07: Merged VramUser must preserve summed heldBytes from Declare()");
 				}
 			}
 			Assert::IsTrue(foundMerged, L"Expected merged VramUser in snapshot");
 
+			// Direct PlanTiers verification: with 192 MiB effective budget (240 MiB * kHeadroomStart 0.80) and a competing lossy T1 peer (128 MiB, shedOrder=0 < 10),
+			// mergedPositive (losslessSteps=1) sheds its lossless step 0->1 first (128->64 MiB), sparing the lossy peer.
+			VpSkeleton::Registry reg;
+			VpSkeleton::Graph g;
+			VpSkeleton::CardProfile card;
+			card.vramBudgetBytes = 240u * kMiB;
+			card.vramUsageBytes = 0u;
+			VpSkeleton::VramUser peer{};
+			peer.id = kPeerUserId;
+			peer.name = "test-lossy-peer";
+			peer.tier = VpSkeleton::Tier::T1;
+			peer.lossless = false;
+			peer.losslessSteps = 0;
+			peer.shedOrder = 0;
+			peer.levels = { 128u * kMiB, 0u };
+			peer.levelText = { nullptr, "off" };
+			{
+				VpSkeleton::TierInput ti;
+				ti.headroom = VpSkeleton::kHeadroomStart;
+				ti.otherUsers = { mergedPositive, peer };
+				const VpSkeleton::TierPlan tp = VpSkeleton::PlanTiers(reg, g, card, ti);
+				const VpSkeleton::UserGrant* gMerged = tp.governor.Find(kTestUserId);
+				const VpSkeleton::UserGrant* gPeer = tp.governor.Find(kPeerUserId);
+				Assert::IsNotNull(gMerged, L"TEST-02: PlanTiers must grant merged user");
+				Assert::IsNotNull(gPeer, L"TEST-02: PlanTiers must grant peer user");
+				Assert::AreEqual(size_t(1), gMerged->level, L"TEST-02: lossless step 0->1 must shed before lossy peer");
+				Assert::AreEqual(size_t(0), gPeer->level, L"TEST-02: lossy peer must be spared when merged lossless step fits budget");
+			}
+
 			// Negative control: merging (false, 0) first and (false, 1) second MUST stay (false, 0) rather than upgrading to 1!
 			vu.WithdrawAll(&ownerAllLossless);
 			vu.WithdrawAll(&ownerOneStepLossless);
-			const int ownerLossyFirst = 3;
 			VpSkeleton::VramUser uLossy = uAll;
 			uLossy.lossless = false;
 			uLossy.losslessSteps = 0;
 			vu.Declare(&ownerLossyFirst, uLossy, 0u);
-			vu.Declare(&ownerOneStepLossless, uStep1, 32u * 1024u * 1024u);
+			vu.Declare(&ownerOneStepLossless, uStep1, 32u * kMiB);
 
 			const VpSkeleton::VramUsers::Snapshot snapLossy = vu.Take();
+			VpSkeleton::VramUser mergedLossy{};
+			bool foundLossy = false;
 			for (const VpSkeleton::VramUser& m : snapLossy.users)
 			{
 				if (m.id == kTestUserId)
 				{
+					foundLossy = true;
+					mergedLossy = m;
 					Assert::IsFalse(m.lossless);
 					Assert::AreEqual(uint8_t(0), m.losslessSteps,
 						L"AUD-09 negative control: merging (false, 0) with (false, 1) must keep losslessSteps = 0");
 				}
 			}
+			Assert::IsTrue(foundLossy, L"Expected lossy merged VramUser in snapshot");
 
-			vu.WithdrawAll(&ownerLossyFirst);
-			vu.WithdrawAll(&ownerOneStepLossless);
+			// Negative control in PlanTiers: when mergedLossy has losslessSteps=0, both users are lossy, so peer (shedOrder=0 < 10) sheds first.
+			{
+				VpSkeleton::TierInput ti;
+				ti.headroom = VpSkeleton::kHeadroomStart;
+				ti.otherUsers = { mergedLossy, peer };
+				const VpSkeleton::TierPlan tp = VpSkeleton::PlanTiers(reg, g, card, ti);
+				const VpSkeleton::UserGrant* gMerged = tp.governor.Find(kTestUserId);
+				const VpSkeleton::UserGrant* gPeer = tp.governor.Find(kPeerUserId);
+				Assert::IsNotNull(gMerged);
+				Assert::IsNotNull(gPeer);
+				Assert::AreEqual(size_t(0), gMerged->level, L"TEST-02 negative control: lossy merged user (shedOrder=10) must not shed before peer (shedOrder=0)");
+				Assert::AreEqual(size_t(1), gPeer->level, L"TEST-02 negative control: lossy peer (shedOrder=0) must shed first");
+			}
 		}
 
 		// AUD-10: Warmup Gate resets cleanly on Stop / EnterOriginalPathway instead of retaining stale

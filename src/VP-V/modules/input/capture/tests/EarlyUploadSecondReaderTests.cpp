@@ -141,8 +141,8 @@ namespace VideoProcessorTest
 			EarlyUpload::SlotHandle readerHold = a;
 			Assert::IsNotNull(early.Acquire(*a), wide().c_str());
 			early.Used(*a);
-			ID3D11Texture2D* readerTex = early.AcquireReader(*readerHold);
-			Assert::IsNotNull(readerTex, wide().c_str());
+			CComPtr<ID3D11Texture2D> readerTex = early.AcquireReaderShared(*readerHold);
+			Assert::IsNotNull(readerTex.p, wide().c_str());
 			Assert::IsTrue(ReadBytes(reader, readerContext, readerTex) == frames[0], L"the reader reads the uploaded bytes");
 			a.reset();
 			pl_gpu_finish(fixture.Gpu());
@@ -156,8 +156,8 @@ namespace VideoProcessorTest
 			//    side release; the slot stays held for the reader.
 			Assert::IsNotNull(early.Acquire(*b), wide().c_str());
 			early.Used(*b);
-			readerTex = early.AcquireReader(*b);
-			Assert::IsNotNull(readerTex, wide().c_str());
+			readerTex = early.AcquireReaderShared(*b);
+			Assert::IsNotNull(readerTex.p, wide().c_str());
 			Assert::IsTrue(ReadBytes(reader, readerContext, readerTex) == frames[1], L"the reused slot holds the new bytes");
 			b.reset();
 			pl_gpu_finish(fixture.Gpu());
@@ -169,7 +169,7 @@ namespace VideoProcessorTest
 			Assert::IsFalse(early.HasReader());
 			EarlyUpload::SlotHandle c = UploadWhenFree(early, frames[2], rowBytes, height);
 			Assert::IsTrue(c != nullptr, L"after DetachReader the slot comes back");
-			Assert::IsNull(early.AcquireReader(*c), L"no reader: nothing to read");
+			Assert::IsNull(early.AcquireReaderShared(*c).p, L"no reader: nothing to read");
 			Assert::IsNotNull(early.Acquire(*c), wide().c_str());
 			early.Used(*c);
 			c.reset();
@@ -178,8 +178,8 @@ namespace VideoProcessorTest
 			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
 			EarlyUpload::SlotHandle d = UploadWhenFree(early, frames[3], rowBytes, height);
 			Assert::IsTrue(d != nullptr, L"re-attached: a slot");
-			readerTex = early.AcquireReader(*d);
-			Assert::IsNotNull(readerTex, wide().c_str());
+			readerTex = early.AcquireReaderShared(*d);
+			Assert::IsNotNull(readerTex.p, wide().c_str());
 			Assert::IsTrue(ReadBytes(reader, readerContext, readerTex) == frames[3], L"re-attached reader reads the bytes");
 			EarlyUpload::SlotHandle dead = d;
 			d.reset();
@@ -195,7 +195,7 @@ namespace VideoProcessorTest
 			// 5. Close with a reader attached: nothing is left to read; a handle released after Close is harmless.
 			early.Close();
 			Assert::IsFalse(early.HasReader());
-			Assert::IsNull(early.AcquireReader(*e), L"closed: nothing to read");
+			Assert::IsNull(early.AcquireReaderShared(*e).p, L"closed: nothing to read");
 			e.reset();
 			Logger::WriteMessage(("EarlyUpload second reader: " + std::to_string(stats.uploads) + " uploads, " +
 				std::to_string(stats.noFreeSlot) + " with no free slot (" + std::to_string(stats.noFreeReader) + " held by the reader)\n").c_str());
@@ -261,8 +261,11 @@ namespace VideoProcessorTest
 						std::lock_guard<std::mutex> g(slotMutex);
 						s = sharedSlot;
 					}
-					if (early.AcquireReader(s) != nullptr)
+					CComPtr<ID3D11Texture2D> tex = early.AcquireReaderShared(s);
+					if (tex != nullptr)
 					{
+						D3D11_TEXTURE2D_DESC desc{};
+						tex->GetDesc(&desc);
 						liveReads.fetch_add(1, std::memory_order_relaxed);
 						early.UsedReader(s);
 					}
@@ -292,6 +295,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(liveReads.load(std::memory_order_relaxed) > 0u,
 				L"initial live AcquireReader must succeed within bounded timeout before churn begins");
 
+			const uint64_t preChurnReads = liveReads.load(std::memory_order_relaxed);
 			liveHandle.reset();
 			early.Close();
 
@@ -317,7 +321,7 @@ namespace VideoProcessorTest
 
 			readerGuard.Join();
 			Assert::IsTrue(readerIters.load() > 0u);
-			Assert::IsTrue(liveReads.load() > 0u, L"reader thread exercised live AcquireReader+UsedReader under lock");
+			Assert::IsTrue(liveReads.load() > preChurnReads, L"reader thread exercised live AcquireReaderShared+UsedReader during churn");
 			Assert::AreEqual(0, badErrors.load(), L"concurrent LastError() snapshots stayed valid");
 			Assert::IsFalse(early.IsOpen());
 		}
@@ -400,7 +404,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
 			EarlyUpload::SlotHandle a = early.Upload(frames[0].data(), rowBytes, height);
 			Assert::IsTrue(a != nullptr, L"the one slot");
-			Assert::IsNotNull(early.AcquireReader(*a), wide().c_str());
+			Assert::IsNotNull(early.AcquireReaderShared(*a).p, wide().c_str());
 			a.reset();
 			const uint64_t timeoutsBefore = early.GetStats().readerDetachTimeouts;
 			early.DetachReader();
@@ -414,7 +418,7 @@ namespace VideoProcessorTest
 
 			// 2. A reader that never signals in time: its queue waits on the blocker after acquiring the slot.
 			Assert::IsTrue(early.AttachReader(reader), wide().c_str());
-			Assert::IsNotNull(early.AcquireReader(*b), wide().c_str());
+			Assert::IsNotNull(early.AcquireReaderShared(*b).p, wide().c_str());
 			readerContext->Wait(blockerOnReader, 1);
 			readerContext->Flush();
 			b.reset();

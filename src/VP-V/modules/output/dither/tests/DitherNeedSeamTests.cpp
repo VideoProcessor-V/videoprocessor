@@ -368,9 +368,18 @@ namespace DitherNeedSeamTestsNs
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 0, 1920, 1080, 0, 50, 1920, 50, 16, bad), L"zero dstH");
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 0, 1920, 1080, 0, 100, 1920, 50, 16, bad), L"negative dstH");
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(100, 0, 100, 1080, 0, 0, 1920, 1080, 16, bad), L"zero srcW");
-			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(200, 0, 100, 1080, 0, 0, 1920, 1080, 16, bad), L"negative srcW");
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 50, 1920, 50, 0, 0, 1920, 1080, 16, bad), L"zero srcH");
-			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 100, 1920, 50, 0, 0, 1920, 1080, 16, bad), L"negative srcH");
+			// Flipped source crops (srcX0 > srcX1 or srcY0 > srcY1) are valid in libplacebo and must map endpoints exactly.
+			DitherNeed::Gpu::Placement flippedX{};
+			Assert::IsTrue(DitherNeed::Gpu::PlacementFromCrops(200, 0, 100, 1080, 0, 0, 100, 1080, 16, flippedX), L"flipped srcW");
+			Assert::AreEqual(-1.0, static_cast<double>(flippedX.scaleX), 1e-5);
+			Assert::AreEqual(199.5, static_cast<double>((0.0f + 0.5f) * flippedX.scaleX + flippedX.offX), 1e-4);
+			Assert::AreEqual(100.5, static_cast<double>((99.0f + 0.5f) * flippedX.scaleX + flippedX.offX), 1e-4);
+			DitherNeed::Gpu::Placement flippedY{};
+			Assert::IsTrue(DitherNeed::Gpu::PlacementFromCrops(0, 100, 1920, 50, 0, 0, 1920, 50, 16, flippedY), L"flipped srcH");
+			Assert::AreEqual(-1.0, static_cast<double>(flippedY.scaleY), 1e-5);
+			Assert::AreEqual(99.5, static_cast<double>((0.0f + 0.5f) * flippedY.scaleY + flippedY.offY), 1e-4);
+			Assert::AreEqual(50.5, static_cast<double>((49.0f + 0.5f) * flippedY.scaleY + flippedY.offY), 1e-4);
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 0, 1920, 1080, 0, 0, 1920, 1080, 0, bad), L"zero blockPx");
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(0, 0, 1920, 1080, 0, 0, 1920, 1080, -16, bad), L"negative blockPx");
 			Assert::IsFalse(DitherNeed::Gpu::PlacementFromCrops(nan, 0, 1920, 1080, 0, 0, 1920, 1080, 16, bad), L"NaN srcX0");

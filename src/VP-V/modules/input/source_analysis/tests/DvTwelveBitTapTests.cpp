@@ -584,5 +584,26 @@ namespace DvTwelveBitTapTestsNs
 			for (uint64_t seq = 3; seq <= 8; ++seq)
 				Assert::IsFalse(VpFrameAnalysis::FindSharedViewOf12(seq, ramp.source, found), L"released views are gone");
 		}
+
+		// P1-23: DecodedDolbyVision422 carries sourceBits == 12 on CPU tap views regardless of container encoding.
+		TEST_METHOD(DecodedDolbyVision422CarriesTwelveBitSourceBits)
+		{
+			PlanePoolScope poolScope;
+			const VideoFrameEncoding encodings[] = {
+				VideoFrameEncoding::BGRA_8BIT,
+				VideoFrameEncoding::R210,
+				VideoFrameEncoding::UNKNOWN
+			};
+			uint64_t seq = 100;
+			for (VideoFrameEncoding enc : encodings)
+			{
+				Frame frame = Make(Kind::DecodedDv422Full, 2);
+				frame.source.encoding = enc;
+				const Delivery d = ThroughHost(frame.source, ++seq);
+				Assert::IsTrue(d.got, L"DecodedDolbyVision422 tap delivered");
+				Assert::AreEqual<int>(12, d.view.sourceBits, L"DecodedDolbyVision422 reports 12 sourceBits");
+				Assert::AreEqual<int>(6, d.view.msbShift, L"DecodedDolbyVision422 preserves 10-bit msbShift");
+			}
+		}
 	};
 }

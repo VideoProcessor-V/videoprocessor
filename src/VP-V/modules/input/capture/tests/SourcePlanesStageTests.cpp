@@ -50,12 +50,34 @@ namespace SourcePlanesStageTestsNs
 		return p;
 	}
 
+	struct SourcePlanesHostGuard
+	{
+		const void* host;
+		~SourcePlanesHostGuard() { SourcePlanes::Forget(host); }
+	};
+
+	struct SourceRingFeedGuard
+	{
+		const void* host;
+		std::shared_ptr<Vpv::Capture::SourceRing> ring;
+		~SourceRingFeedGuard()
+		{
+			SourceRingFeeds::Unregister(host);
+			if (ring)
+			{
+				ring->SetWanted(false);
+				ring->ReleaseGraveyard();
+			}
+		}
+	};
+
 	TEST_CLASS(SourcePlanesStageTests)
 	{
 	public:
 		TEST_METHOD(StagePictureServedBySizeAndOrdinalFrameScoped)
 		{
 			int host = 0;
+			SourcePlanesHostGuard hostGuard{ &host };
 			pl_tex_t full{}, half{}, rerender{};
 			full.params.w = 64;
 			full.params.h = 48;
@@ -133,6 +155,7 @@ namespace SourcePlanesStageTestsNs
 		TEST_METHOD(StageTableBoundedRefusalCounted)
 		{
 			int host = 0;
+			SourcePlanesHostGuard hostGuard{ &host };
 			pl_tex_t tex{};
 			tex.params.w = 16;
 			tex.params.h = 16;
@@ -158,6 +181,7 @@ namespace SourcePlanesStageTestsNs
 		TEST_METHOD(SourcePlanesServeZeroByteFrameViewsCarrySourceBitsAndPeekRingWithoutConsuming)
 		{
 			int host = 0;
+			SourcePlanesHostGuard hostGuard{ &host };
 			pl_tex_t lumaTex{}, chromaTex{};
 			lumaTex.params.w = 1920;
 			lumaTex.params.h = 1080;
@@ -242,6 +266,7 @@ namespace SourcePlanesStageTestsNs
 			ring->Board().Publish(win);
 			m.SetWindow(win);
 			SourceRingFeeds::Register(&host, ring);
+			SourceRingFeedGuard feedGuard{ &host, ring };
 
 			std::shared_ptr<EarlyUploadHandoff> handoff = std::make_shared<EarlyUploadHandoff>();
 			Assert::IsTrue(handoff->BeginUpload());
@@ -323,6 +348,7 @@ namespace SourcePlanesStageTestsNs
 			// 2. Runtime proof: offering frame N at Entrance BEFORE Acquire(kP13SourceRing, N) serves Case (i) with
 			//    canonical 12-bit sourceBits; negative control proves inverted order permanently latches Entry::Declined!
 			int host = 0;
+			SourcePlanesHostGuard hostGuard{ &host };
 			pl_tex_t yTex{};
 			yTex.params.w = 1920;
 			yTex.params.h = 1080;

@@ -1045,6 +1045,13 @@ namespace VideoProcessorTest
 				Assert::AreEqual(double(period), sumP.dominantPeriod, 0.0, L"fused P16 identifies exact planted block period");
 				Assert::IsTrue(sumP.blockiness8 > 3.0 || sumP.blockiness12 > 3.0 || sumP.blockiness16 > 3.0
 					|| sumP.blockiness24 > 3.0 || sumP.blockiness48 > 3.0, L"planted block grid produces strong period contrast");
+
+				// P1-20: non-multiple-of-period active crop (loX=6, loY=10) preserves exact full-frame boundary phase and count.
+				const RegionEvidence::Rect oddPic{ 6, 10, w - 6, h - 10 };
+				const VpUnit::CodingEvidence::GpuFrameSummary sumOdd = runFusedGpu(++seq, gridMsb, oddPic, 10, blk, per);
+				Assert::AreEqual(double(period), sumOdd.dominantPeriod, 0.0, L"cropped fused P16 preserves exact planted block period");
+				Assert::IsTrue(sumOdd.blockiness8 > 3.0 || sumOdd.blockiness12 > 3.0 || sumOdd.blockiness16 > 3.0
+					|| sumOdd.blockiness24 > 3.0 || sumOdd.blockiness48 > 3.0, L"cropped planted block grid produces strong period contrast");
 			}
 
 			// 3. Exact Copy-Flag check: identical frame pair hashes match; single-pixel 1-LSB perturbation breaks ExactCopyOf.

@@ -341,6 +341,16 @@ namespace Tests
 			int key = 0;
 			ManualClock clk;
 			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+			struct ScopedTapGuard
+			{
+				const void* key;
+				C::ChainEstimator* est;
+				~ScopedTapGuard()
+				{
+					if (est) est->DetachTap();
+					Tap::UnregisterAll(key);
+				}
+			} tapGuard{ &key, &est };
 			est.SetSynchronous(true);
 			int skeletonFrames = 0;
 			Tap::Register(&key, [&skeletonFrames](const VpSkeleton::SourceFrameView&) { ++skeletonFrames; });   // the old API: the name ""
@@ -677,6 +687,16 @@ namespace Tests
 			int key = 0;
 			ManualClock clk;
 			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
+			struct ScopedTapGuard
+			{
+				const void* key;
+				C::ChainEstimator* est;
+				~ScopedTapGuard()
+				{
+					if (est) est->DetachTap();
+					Tap::UnregisterAll(key);
+				}
+			} tapGuard{ &key, &est };
 			est.SetSynchronous(true);
 			Assert::IsTrue(est.AttachTap(&key));
 			est.SetMode(C::EstimatorMode::Shadow);
@@ -1135,8 +1155,8 @@ namespace Tests
 
 		TEST_METHOD(TheChainGateAgeIsMeasuredOnTheRawSourceClockAfterABackwardsSeek)
 		{
-			Mon m;
 			GeoFx::G::HeldState geo;
+			Mon m;
 			m.SetFrameBound(true, 0);
 			m.SetGeometrySource(&geo);
 			m.SetSourceIdMode(Mon::SourceIdMode::On);

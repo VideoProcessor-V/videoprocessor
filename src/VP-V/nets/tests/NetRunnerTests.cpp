@@ -21,7 +21,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -1516,6 +1518,153 @@ namespace NetRunnerTestsNs
 					}
 				}
 			}
+		}
+
+		TEST_METHOD(GlslMiniUnsignedShiftsMatrixScalarCommentsAndConcurrency)
+		{
+			Glsl::Program prog;
+			std::string err;
+			Assert::IsFalse(prog.Parse("/* unterminated\nvec4 hook() { return vec4(0.0); }", &err));
+			Assert::IsTrue(err.find("unterminated block comment") != std::string::npos, W(err).c_str());
+
+			const char* src =
+				"float helper(float x) { float y = x * 2.0; return y + 1.0; }\n"
+				"vec4 hook() {\n"
+				"    uint a = 0x80000000u;\n"
+				"    uint b = 0xFFFFFFFFu;\n"
+				"    uint q = a / b;\n"
+				"    uint r = b % a;\n"
+				"    bool ok = (q == 0u) && (r == 0x7FFFFFFFu) && (a < b) && (b > 1u)\n"
+				"        && (min(a, b) == a) && (max(a, b) == b) && (clamp(b, 1u, a) == a)\n"
+				"        && (abs(b) == b) && (sign(0u) == 0u) && (sign(b) == 1u) && (float(a) > 2.0e9);\n"
+				"    int neg = -8;\n"
+				"    int asr = neg >> 1u;\n"
+				"    uint lsr = 0x80000000u >> 1;\n"
+				"    int imin = -2147483647 - 1;\n"
+				"    ok = ok && (asr == -4) && (lsr == 0x40000000u) && ((imin / -1) == imin) && ((imin % -1) == 0);\n"
+				"    mat4 sm = 10.0 - mat4(2.0);\n"
+				"    mat4 sd = 8.0 / mat4(2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0);\n"
+				"    ok = ok && (sm[0].x == 8.0) && (sm[0].y == 10.0) && (sd[0].x == 4.0);\n"
+				"    return vec4(ok ? 1.0 : 0.0, helper(3.0), float(asr), sm[0].x);\n"
+				"}\n";
+			Assert::IsTrue(prog.Parse(src, &err), W(err).c_str());
+
+			std::vector<std::thread> workers;
+			for (int t = 0; t < 4; ++t)
+			{
+				workers.emplace_back([&]() {
+					for (int k = 0; k < 50; ++k)
+					{
+						Glsl::Context ctx;
+						ctx.externs.resize(prog.Externs().size());
+						Glsl::Value out;
+						Assert::IsTrue(prog.Call("hook", ctx, out), W(ctx.error).c_str());
+						Assert::AreEqual(1.0f, out.f[0], 1e-6f);
+						Assert::AreEqual(7.0f, out.f[1], 1e-6f);
+						Assert::AreEqual(-4.0f, out.f[2], 1e-6f);
+						Assert::AreEqual(8.0f, out.f[3], 1e-6f);
+					}
+				});
+			}
+			for (auto& th : workers) th.join();
+		}
+
+		TEST_METHOD(JsonSurrogatesNumbersAndNegInfinityHash)
+		{
+			Json j;
+			std::string err;
+			Assert::IsTrue(ParseJson("-Infinity", j, &err), W(err).c_str());
+			const KitHash::Value v = KitHash::FromJson(j);
+			Assert::IsTrue(v.kind == KitHash::Value::Kind::Float);
+			Assert::AreEqual(std::string("-Infinity"), KitHash::Dumps(v));
+
+			Assert::IsTrue(ParseJson("\"\\uD83D\\uDE00\"", j, &err), W(err).c_str());
+			Assert::AreEqual(std::string("\xF0\x9F\x98\x80"), j.text);
+			Assert::AreEqual(std::string("\"\\ud83d\\ude00\""), KitHash::PyString(j.text));
+
+			Assert::IsFalse(ParseJson("\"\\uD83D\"", j, &err));
+			Assert::IsFalse(ParseJson("\"\\uDE00\"", j, &err));
+			Assert::IsFalse(ParseJson("\"\\u123G\"", j, &err));
+			Assert::IsFalse(ParseJson("\"\\x\"", j, &err));
+			Assert::IsFalse(ParseJson("-", j, &err));
+			Assert::IsFalse(ParseJson("1.2.3", j, &err));
+			Assert::IsFalse(ParseJson("1e+", j, &err));
+			Assert::IsFalse(ParseJson("01", j, &err));
+		}
+
+		TEST_METHOD(NetParamBoundsRpnLimitsCpuTextureAndFusionHazards)
+		{
+			auto lookup = [](const std::string& name, char wh, int& out) -> bool {
+				if (name != "HOOKED") return false;
+				out = wh == 'w' ? 100 : 100;
+				return true;
+			};
+			int r = 0;
+			std::string err;
+			Assert::IsFalse(EvalSizeExpr("HOOKED.w 1000 *", lookup, r, &err));
+			Assert::IsFalse(EvalSizeExpr("HOOKED.w 0 *", lookup, r, &err));
+			Assert::IsFalse(EvalSizeExpr("0 5 -", lookup, r, &err));
+
+			const CpuTexture badNeg(-1, 8, 4);
+			Assert::AreEqual(0, badNeg.width);
+			const CpuTexture badNull = CpuTexture::FromPlane(4, 4, 1, nullptr);
+			Assert::AreEqual(0, badNull.width);
+
+			const std::string shader =
+				"// VP-NN T_unb: test\n"
+				"//!PARAM p_unb\n"
+				"//!TYPE float\n"
+				"5.0\n"
+				"//!PARAM p_bnd\n"
+				"//!TYPE int\n"
+				"//!MINIMUM 1\n"
+				"//!MAXIMUM 10\n"
+				"3\n"
+				"//!DESC pass0\n"
+				"//!HOOK LUMA\n"
+				"//!BIND HOOKED\n"
+				"//!COMPONENTS 1\n"
+				"vec4 hook() { return vec4(p_unb + float(p_bnd), 0.0, 0.0, 1.0); }\n";
+			const ParseResult pr = ParseShaderText(shader, "T_unb");
+			Assert::IsTrue(pr.ok, W(pr.error).c_str());
+			Assert::IsFalse(pr.package.params[0].hasMinimum || pr.package.params[0].hasMaximum);
+			Assert::IsTrue(pr.package.params[1].hasMinimum && pr.package.params[1].hasMaximum);
+
+			CpuNetExecutor ex;
+			Assert::IsTrue(ex.Prepare(NetDeviceContext(), pr.package, NetPrepareParams(), &err), W(err).c_str());
+			CpuTexture inTex(2, 2, 1);
+			NetRunInputs in;
+			in.textures["HOOKED"] = inTex.Ref();
+			in.params["p_unb"] = 7.5;
+			in.params["p_bnd"] = 99.0;
+			NetTexture outTex;
+			Assert::IsTrue(ex.Run(NetDeviceContext(), in, outTex, &err), W(err).c_str());
+			Assert::AreEqual(17.5f, ex.Output().At(0, 0), 1e-5f);
+
+			in.params["p_unb"] = std::numeric_limits<double>::quiet_NaN();
+			Assert::IsFalse(ex.Run(NetDeviceContext(), in, outTex, &err));
+
+			// ExtractConvLayers must reject self-aliasing and break fusion on RAW/WAR/WAW hazards.
+			const std::string selfAliasShader =
+				"// VP-NN T_hz: test\n"
+				"//!DESC conv0\n"
+				"//!HOOK LUMA\n"
+				"//!BIND C0\n"
+				"//!SAVE C0\n"
+				"//!COMPONENTS 4\n"
+				"vec4 hook() {\n"
+				"    vec4 o = vec4(0.0, 0.0, 0.0, 0.0);\n"
+				"    o += mat4(1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1) * C0_texOff(vec2(0, 0));\n"
+				"    return max(o, 0.0);\n"
+				"}\n"
+				"//!DESC out\n"
+				"//!HOOK LUMA\n"
+				"//!BIND C0\n"
+				"//!COMPONENTS 1\n"
+				"vec4 hook() { return C0_texOff(vec2(0, 0)); }\n";
+			const ParseResult sa = ParseShaderText(selfAliasShader, "T_hz");
+			Assert::IsTrue(sa.ok, W(sa.error).c_str());
+			Assert::AreEqual(size_t(0), ExtractConvLayers(sa.package).size());
 		}
 	};
 }

@@ -343,9 +343,15 @@ namespace CameraExtensionTestsNs
 		TEST_METHOD(TeardownIsPerHost)
 		{
 			Rig a("[vpv.skeleton]\ncamera_link=report\n");
+			struct ScopedTapStore
+			{
+				const void* host;
+				ScopedTapStore(const void* h, FrameAnalysis::Store* s) : host(h) { Tap::SetStore(host, s); }
+				~ScopedTapStore() { Tap::SetStore(host, nullptr); }
+			};
 			FakeRenderer other;
 			const void* bh = &other;
-			Tap::SetStore(bh, &other.store);
+			ScopedTapStore tapGuard(bh, &other.store);
 			a.ResyncApply("on");
 			a.Life(RE::Lifecycle::GpuCreated);
 			RE::LifecycleFacts f;
@@ -365,7 +371,6 @@ namespace CameraExtensionTestsNs
 			f.kind = RE::Lifecycle::GpuReleased;
 			a.ext.OnLifecycle(f);
 			Assert::AreEqual<size_t>(0, a.ext.HostStates());
-			Tap::SetStore(bh, nullptr);
 		}
 	};
 }

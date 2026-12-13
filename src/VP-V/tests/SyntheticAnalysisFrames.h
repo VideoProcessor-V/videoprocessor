@@ -6,6 +6,7 @@
 // patch (code 1019), a bright highlight and white "subtitle" blocks in the bottom bar. Values are
 // written as 10-bit intent codes per format (8-bit formats take the upper eight bits).
 
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 
 #include <cstdint>
@@ -20,6 +21,7 @@ namespace SyntheticAnalysisFrames
 	{
 		P010,
 		P010Full,
+		Nv12,
 		P210,
 		DecodedDv422Full,
 		V210,
@@ -39,7 +41,7 @@ namespace SyntheticAnalysisFrames
 
 	inline const wchar_t* KindName(Kind kind)
 	{
-		static const wchar_t* names[] = { L"P010", L"P010Full", L"P210", L"DecodedDv422Full", L"V210", L"V210Full",
+		static const wchar_t* names[] = { L"P010", L"P010Full", L"Nv12", L"P210", L"DecodedDv422Full", L"V210", L"V210Full",
 			L"Uyvy", L"R210", L"R10b", L"R10l", L"Bgra", L"Argb", L"R12L", L"R12B", L"SdrTunnel", L"PackedDvR210" };
 		return names[static_cast<int>(kind)];
 	}
@@ -140,6 +142,28 @@ namespace SyntheticAnalysisFrames
 						uint8_t* c = &data[s.rowBytes * h + static_cast<size_t>(p010 ? y / 2 : y) * s.chromaRowBytes + static_cast<size_t>(x / 2) * 4];
 						Put16(c, static_cast<uint16_t>(u << 6));
 						Put16(c + 2, static_cast<uint16_t>(v << 6));
+					}
+				}
+			break;
+		}
+		case Kind::Nv12:
+		{
+			s.format = AnalysisLumaFormat::P010;
+			s.encoding = Vpv::FileEncoding::kNv12;
+			s.fullRangeYuv = false;
+			s.rowBytes = s.chromaRowBytes = static_cast<size_t>(w);
+			data.assign(s.rowBytes * h + s.chromaRowBytes * (h / 2), 0);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+				{
+					Pixel(x, y, frame, r, g, b);
+					Ycc(r, g, b, yy, u, v);
+					data[static_cast<size_t>(y) * s.rowBytes + static_cast<size_t>(x)] = static_cast<uint8_t>(yy >> 2);
+					if ((x & 1) == 0 && (y & 1) == 0)
+					{
+						uint8_t* c = &data[s.rowBytes * h + static_cast<size_t>(y / 2) * s.chromaRowBytes + static_cast<size_t>(x)];
+						c[0] = static_cast<uint8_t>(u >> 2);
+						c[1] = static_cast<uint8_t>(v >> 2);
 					}
 				}
 			break;

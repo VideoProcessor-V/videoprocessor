@@ -28,6 +28,8 @@
 #include <VP-V/modules/repair/texture_restore/TextureRestore.h>
 #include <VP-V/modules/repair/texture_restore/DetailPulse.h>
 #include <VP-V/modules/repair/texture_restore/SceneRestart.h>
+#include <VP-V/modules/repair/deband/VpDebander.h>
+#include <VP-V/modules/repair/texture_restore/CrossfadeMix.h>
 #include <VP-V/modules/output/dither/SigmaDeltaDomain.h>
 #include <VP-V/modules/output/presentation/PresentationHostHelpers.h>
 #include <algorithm>
@@ -427,6 +429,68 @@ vec4 hook() { return vec4(random); })";
 			Assert::AreNotEqual(Signature().Add(a).Value(), Signature().Add(b).Value());
 			Assert::AreEqual(Signature().Add(a).Add(std::string("x")).Value(), Signature().Add(a).Add(std::string("x")).Value());
 		}
+
+		TEST_METHOD(KeyFromHashesRotationPlanePlacementLutColorMapAndDoviAndGenerationHookParams)
+		{
+			pl_frame image{}, target{};
+			image.num_planes = 1;
+			image.crop = { 0, 0, 1920, 1080 };
+			target.crop = { 0, 0, 1920, 1080 };
+			pl_color_map_params cm = pl_color_map_default_params;
+			pl_render_params params = pl_render_default_params;
+			params.peak_detect_params = nullptr;
+			params.deband_params = nullptr;
+			params.frame_mixer = nullptr;
+			params.color_map_params = &cm;
+
+			const RepeatFrameKey base = KeyFrom(5, true, false, 1, 1, image, target, params, 0);
+
+			// Rotation & plane placement (flipped, shift_x) change geometry.
+			pl_frame rot = image;
+			rot.rotation = PL_ROTATION_90;
+			Assert::AreNotEqual(base.geometry, KeyFrom(5, true, false, 1, 1, rot, target, params, 0).geometry);
+
+			pl_frame flipped = image;
+			flipped.planes[0].flipped = true;
+			Assert::AreNotEqual(base.geometry, KeyFrom(5, true, false, 1, 1, flipped, target, params, 0).geometry);
+
+			pl_frame shifted = image;
+			shifted.planes[0].shift_x = 0.5f;
+			Assert::AreNotEqual(base.geometry, KeyFrom(5, true, false, 1, 1, shifted, target, params, 0).geometry);
+
+			// Color map params & DoVi metadata change colour.
+			pl_color_map_params cm2 = cm;
+			cm2.contrast_recovery = cm.contrast_recovery + 0.25f;
+			pl_render_params p2 = params;
+			p2.color_map_params = &cm2;
+			Assert::AreNotEqual(base.colour, KeyFrom(5, true, false, 1, 1, image, target, p2, 0).colour);
+
+			pl_dovi_metadata dovi1{}, dovi2{};
+			dovi1.nonlinear_offset[0] = 0.1f;
+			dovi2.nonlinear_offset[0] = 0.2f;
+			pl_frame imgDovi1 = image, imgDovi2 = image;
+			imgDovi1.repr.dovi = &dovi1;
+			imgDovi2.repr.dovi = &dovi2;
+			Assert::AreNotEqual(
+				KeyFrom(5, true, false, 1, 1, imgDovi1, target, params, 0).colour,
+				KeyFrom(5, true, false, 1, 1, imgDovi2, target, params, 0).colour);
+
+			// HookKind::Generation hashes dynamic pl_hook_par values in addition to generation.
+			pl_var_data v{};
+			v.f = 1.0f;
+			pl_hook_par par{};
+			par.type = PL_VAR_FLOAT;
+			par.data = &v;
+			pl_hook genHook{};
+			genHook.stages = PL_HOOK_PRE_OUTPUT;
+			genHook.parameters = &par;
+			genHook.num_parameters = 1;
+			const std::vector<KnownHook> known = { { &genHook, HookKind::Generation, 42u, "gen" } };
+			const uint64_t valA = ClassifyHooks({ &genHook }, known, nullptr)[0].value;
+			v.f = 2.0f;
+			const uint64_t valB = ClassifyHooks({ &genHook }, known, nullptr)[0].value;
+			Assert::AreNotEqual(valA, valB);
+		}
 	};
 
 	TEST_CLASS(GroupBAuditScalingColourRepairAndOutputTests)
@@ -437,30 +501,29 @@ vec4 hook() { return vec4(random); })";
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(M103_SourceRebaseCropDomainClampingPreventsLetterboxBarRingingBleed)
 		{
-			// 2.39:1 active picture [cropTop=138, cropBottom=942) inside 1920x1080 container:
-			// SourceRebase InversePlane clamps active-picture support strictly to [138, 941].
-			const int cropTop = 138;
-			const int cropBottom = 942;
-			auto sampleContainer = [cropTop, cropBottom](int y) -> double {
-				return (y >= cropTop && y < cropBottom) ? 0.50 : 0.0;
-			};
+			// TEST-03: Call production SourceRebase + KernelInverse directly instead of a local lambda.
+			Assert::AreEqual(1080, ::SourceRebase::ClassHeight("1080"));
+			Assert::AreEqual(0.5, ::SourceRebase::Factor("1080", 2160), 1e-12);
+			Assert::AreEqual(402, ::SourceRebase::Scaled(804, 0.5));
 
-			const double w[4] = { -0.125, 0.625, 0.625, -0.125 };
-			const int tapOffsets[4] = { -1, 0, 1, 2 };
-			double clampedSum = 0.0;
-			double unclampedBleedSum = 0.0;
-			for (int k = 0; k < 4; ++k)
-			{
-				const int rawY = cropTop + tapOffsets[k];
-				const int clampedY = (std::max)(cropTop, (std::min)(cropBottom - 1, rawY));
-				clampedSum += w[k] * sampleContainer(clampedY);
-				unclampedBleedSum += w[k] * sampleContainer(rawY);
-			}
+			const int idx = ::KernelInverse::Find("bicubic C0.5 (Catmull-Rom)");
+			Assert::IsTrue(idx >= 0);
+			const ::KernelInverse::Candidate& cand = ::KernelInverse::Candidates()[static_cast<size_t>(idx)];
 
-			// Clamped active-domain kernel preserves exact flat 0.50 intensity at the bar seam;
-			// negative control (unclamped across y=137 black bar) overshoots to 0.5625 (+12.5% ringing halo).
-			Assert::AreEqual(0.50, clampedSum, 1e-12);
-			Assert::IsTrue(unclampedBleedSum > 0.55);
+			std::vector<float> clampedActive(64, 0.50f);
+			std::vector<float> unclampedWithBar(64, 0.50f);
+			for (int i = 0; i < 16; ++i)
+				unclampedWithBar[static_cast<size_t>(i)] = 0.0f;
+
+			std::vector<float> outClamped(32, 0.0f);
+			std::vector<float> outUnclamped(32, 0.0f);
+			::KernelInverse::InverseLine(cand, clampedActive.data(), 64, outClamped.data());
+			::KernelInverse::InverseLine(cand, unclampedWithBar.data(), 64, outUnclamped.data());
+
+			// Clamped active-domain input preserves flat 0.50 intensity; negative control with black-bar
+			// taps across the boundary rings visibly above 0.50.
+			Assert::AreEqual(0.50f, outClamped[8], 1e-4f);
+			Assert::IsTrue(std::fabs(outUnclamped[8] - 0.50f) > 0.02f);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(M104_HybridBlendPhysicsMotionNyquistDefocusAndAntiringLaws)
@@ -611,23 +674,32 @@ vec4 hook() { return vec4(random); })";
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(M204_LedMeasurementBoostKneeSmoothstepEliminatesNearBlackPowerLawExplosion)
 		{
-			auto smoothToeBoost = [](double x, double gamma, double gain, double knee, double width) -> double {
-				const double tRaw = (width > 1e-6) ? ((x - knee) / width) : (x >= knee ? 1.0 : 0.0);
-				const double tClamped = (std::max)(0.0, (std::min)(1.0, tRaw));
-				const double t = tClamped * tClamped * (3.0 - 2.0 * tClamped);
-				const double boosted = std::pow((std::max)(x, 1e-6), 1.0 / gamma) * gain;
-				return x + (boosted - x) * t;
+			// TEST-03: Call production LedDrive::SourceStatsDisplay::MeasureDisplayFrame directly.
+			::LedDrive::SourceStatsDisplay::MeasureParams kneed{};
+			kneed.rect = { 0.0, 0.0, 1.0, 1.0 };
+			kneed.boost = 1.6;
+			kneed.boostKnee = 0.05;
+			kneed.boostKneeWidth = 0.05;
+			kneed.peakFullCoverage = false;
+
+			auto measureUniform = [](double level, const ::LedDrive::SourceStatsDisplay::MeasureParams& mp) -> double {
+				return ::LedDrive::SourceStatsDisplay::MeasureDisplayFrame(
+					8, 8, [level](int, int, double& r, double& g, double& b) {
+						r = g = b = level;
+						return true;
+					}, mp).apl;
 			};
 
-			const double deepBlack = smoothToeBoost(0.01, 2.2, 1.25, 0.04, 0.06);
-			const double midToe = smoothToeBoost(0.07, 2.2, 1.25, 0.04, 0.06);
-			const double bright = smoothToeBoost(0.20, 2.2, 1.25, 0.04, 0.06);
-			Assert::AreEqual(0.01, deepBlack, 1e-12);
+			const double deepBlack = measureUniform(0.01, kneed);
+			const double midToe = measureUniform(0.075, kneed);
+			const double bright = measureUniform(0.20, kneed);
 			Assert::IsTrue(deepBlack < midToe && midToe < bright);
 
-			// Negative control: un-kneed pow(0.01, 1/2.2)*1.25 inflates 1% near-black by >15x to 0.1548.
-			const double unkneedBlack = std::pow(0.01, 1.0 / 2.2) * 1.25;
-			Assert::IsTrue(unkneedBlack > 0.15);
+			// Negative control: disabling boostKnee collapses near-black power-law response below the kneed toe.
+			::LedDrive::SourceStatsDisplay::MeasureParams unkneed = kneed;
+			unkneed.boostKnee = 0.0;
+			const double unkneedDeepBlack = measureUniform(0.01, unkneed);
+			Assert::IsTrue(deepBlack - unkneedDeepBlack > 0.15);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(M301_M302_M303_M304_M305_RepairPhysicsRailExclusionRampGateExtremaClampSubpixelMixAndFlashVeto)
@@ -635,16 +707,15 @@ vec4 hook() { return vec4(random); })";
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(M301_M302_M303_M304_M305_RepairPhysicsRailExclusionRampGateExtremaClampSubpixelMixAndFlashVeto)
 		{
-			// M3-01: Uniform quantization variance floor (1/12 code^2) rejects saturated rail bins (variance == 0 < 1/12).
-			const double codeStep = 1.0 / 1023.0;
-			const double quantVarFloor = (codeStep * codeStep) / 12.0;
-			Assert::IsTrue(0.0 < quantVarFloor);
-			Assert::IsTrue((2.0 * codeStep * codeStep) >= quantVarFloor);
-
-			// M3-02: 8-bit-in-10-bit staircase (qStep = 4/1023) passes 2x2-flatness linear ramp gate while 1-pel detail is preserved.
-			const double qStepUnit = 4.0 / 1023.0;
-			Assert::IsTrue(0.0 <= 0.35 * qStepUnit);
-			Assert::IsFalse((2.0 * qStepUnit) <= 0.35 * qStepUnit);
+			// M3-01 / M3-02 (TEST-03): Call production VpDebander::Strength directly.
+			// 8-bit content in a 10-bit signal reading ~8.8 effective bits snaps to 8-bit (6.0 codes = 1.5 * 4),
+			// whereas snapLevels=false under-estimates (< 4.0 codes, negative control) and true 10-bit returns 0.
+			const double snapped8In10 = ::VpDebander::Strength(8.8, 10, 1.0, false, true);
+			const double unsnapped8In10 = ::VpDebander::Strength(8.8, 10, 1.0, false, false);
+			const double true10Bit = ::VpDebander::Strength(9.7, 10, 1.0, false, true);
+			Assert::AreEqual(6.0, snapped8In10, 1e-6);
+			Assert::IsTrue(unsnapped8In10 < 4.0);
+			Assert::AreEqual(0.0, true10Bit, 1e-6);
 
 			// M3-03: TextureRestore::Params and DetailPulse::Params expose localExtremaClamp.
 			::TextureRestore::Params trCfg = {};
@@ -655,12 +726,22 @@ vec4 hook() { return vec4(random); })";
 			dpParams.localExtremaClamp = true;
 			Assert::IsTrue(trCfg.localExtremaClamp && dpParams.localExtremaClamp);
 
-			// M3-04: Sub-pixel bilinear CrossfadeMix interpolation at mv=(0.5, 0.5) on ramp I(x,y)=0.2x+0.4y yields exact 0.30,
-			// whereas nearest-integer truncation ivec2(0.5,0.5)==(0,0) jumps to 0.0 (negative control).
-			const double bilinearSample = 0.25 * (0.0 + 0.2 + 0.4 + 0.6);
-			const double truncatedSample = 0.0;
-			Assert::AreEqual(0.30, bilinearSample, 1e-12);
-			Assert::IsTrue(std::abs(bilinearSample - truncatedSample) > 0.29);
+			// M3-04 (TEST-03): Call production CrossfadeMix::MixValue and MixInsertIndex directly.
+			Assert::AreEqual(0.10, ::CrossfadeMix::MixValue(0.10, 0.50, 0.0), 1e-12);
+			Assert::AreEqual(0.30, ::CrossfadeMix::MixValue(0.10, 0.50, 0.5), 1e-12);
+			Assert::AreEqual(0.50, ::CrossfadeMix::MixValue(0.10, 0.50, 1.0), 1e-12);
+			Assert::AreEqual(0.10, ::CrossfadeMix::MixValue(0.10, 0.50, -0.5), 1e-12);
+			Assert::AreEqual(0.50, ::CrossfadeMix::MixValue(0.10, 0.50, 1.5), 1e-12);
+			// Negative control: endpoints at w=0 vs w=0.5 must differ by 0.20.
+			Assert::IsTrue(std::fabs(::CrossfadeMix::MixValue(0.10, 0.50, 0.5) - ::CrossfadeMix::MixValue(0.10, 0.50, 0.0)) > 0.19);
+			pl_hook preHook{}, lateHook{}, outHook{};
+			preHook.stages = PL_HOOK_RGB;
+			lateHook.stages = PL_HOOK_PRE_OUTPUT;
+			outHook.stages = PL_HOOK_OUTPUT;
+			const pl_hook* chain[3] = { &preHook, &lateHook, &outHook };
+			const std::vector<const pl_hook*> fromHooks = ::CrossfadeMix::FromPathHooks(chain, 3, &lateHook);
+			Assert::AreEqual<size_t>(2, fromHooks.size());
+			Assert::AreEqual<size_t>(2, ::CrossfadeMix::MixInsertIndex(fromHooks, &lateHook));
 
 			// M3-05: VpDetailRestore::SceneRestartOf honours vectorVeto=true when motion vectors prove continuity across a flash cut.
 			::VpDetailRestore::SceneReaderFn cutReader = [](uint64_t, FrameAnalysis::Scene& s) -> bool {

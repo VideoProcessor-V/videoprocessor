@@ -9,6 +9,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/output/presentation/RepeatReuseAdapter.h>
+#include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
 
 #include <algorithm>
 #include <cmath>
@@ -753,6 +754,172 @@ namespace VideoProcessorTest
 				nullptr, targetTex.t, pl_color_repr_rgb, pl_color_space_bt709,
 				crop, params, {}, {}, nullptr, target),
 				L"DrawFromCache must refuse nullptr renderer cleanly");
+		}
+
+		// TEST-01 / P1-01: Drives the production VpRepeatReuse::Glue lifecycle
+		// (PrepareFirstPresent -> pl_render_image -> NoteRendered -> TryDrawRepeat) on WARP,
+		// proving 2-present byte parity, NoteRendered gating (negative control), HookKind::Generation
+		// dynamic parameter invalidation, NoteSubtitleComposition invalidation, and warmup hold gating.
+		BEGIN_TEST_METHOD_ATTRIBUTE(GlueTwoPresentWarpParityAndLifecycleInvalidation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GlueTwoPresentWarpParityAndLifecycleInvalidation)
+		{
+			std::string log;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			pl_gpu g = fixture.Gpu();
+			struct LogGuard
+			{
+				TargetLutGpuFixture& f;
+				explicit LogGuard(TargetLutGpuFixture& fix, std::string* dst) : f(fix) { f.CaptureLog(dst); }
+				~LogGuard() { f.CaptureLog(nullptr); }
+				LogGuard(const LogGuard&) = delete;
+				LogGuard& operator=(const LogGuard&) = delete;
+			};
+			LogGuard logGuard(fixture, &log);
+
+			struct GlueGuard
+			{
+				VpRepeatReuse::Glue glue;
+				~GlueGuard() { glue.Release(); }
+			};
+
+			const int srcW = 192, srcH = 108, targetW = 128, targetH = 80;
+			const float black[3] = { 0.0f, 0.0f, 0.0f };
+			TexGuard srcY, srcUV, targetFullTex, targetReuseTex;
+			pl_frame source = MakeP010Frame(g, srcW, srcH, false, 0, srcY, srcUV);
+			pl_frame targetFull = MakeTarget(g, targetW, targetH, nullptr, targetFullTex);
+			pl_frame targetReuse = MakeTarget(g, targetW, targetH, nullptr, targetReuseTex);
+
+			pl_render_params params = pl_render_default_params;
+			params.peak_detect_params = nullptr;
+			params.deband_params = nullptr;
+			params.frame_mixer = nullptr;
+			params.dither_params = nullptr;
+			params.error_diffusion = nullptr;
+
+			RendererGuard r(pl_renderer_create(fixture.Log(), g));
+			Assert::IsNotNull(r.r, L"Failed to create renderer");
+
+			// Dynamic-parameter HookKind::Generation hook (no-op callback, exercises parameter hashing).
+			pl_var_data paramVal{};
+			paramVal.f = 0.25f;
+			pl_hook_par hookPar{};
+			hookPar.name = "dynamic_gain";
+			hookPar.type = PL_VAR_FLOAT;
+			hookPar.data = &paramVal;
+			pl_hook genHook{};
+			genHook.stages = PL_HOOK_PRE_OUTPUT;
+			genHook.parameters = &hookPar;
+			genHook.num_parameters = 1;
+			genHook.hook = [](void*, const pl_hook_params*) -> pl_hook_res {
+				pl_hook_res res{};
+				res.output = PL_HOOK_SIG_NONE;
+				return res;
+			};
+
+			CacheGuard cacheGuard;
+			GlueGuard glueGuard;
+			glueGuard.glue.SetOptions({ true, false, true });
+
+			auto makeCtx = [&](bool warmupHold) {
+				VpRepeatReuse::VpContext ctx{};
+				ctx.temporal.startupHoldBlack = warmupHold;
+				ctx.cache = &cacheGuard.cache;
+				ctx.gpu = g;
+				ctx.known[0] = { &genHook, VpRepeatReuse::HookKind::Generation, 7u, "test_gen_hook" };
+				ctx.knownCount = 1;
+				ctx.image = &source;
+				ctx.target = &targetFull;
+				return ctx;
+			};
+
+			// Negative control (P1-01): omitting NoteRendered leaves reuse at 0% even when cache texture exists.
+			{
+				GlueGuard unnotified;
+				unnotified.glue.SetOptions({ true, false, true });
+				std::vector<const pl_hook*> h1 = { &genHook };
+				unnotified.glue.SetContext(makeCtx(false));
+				const RepeatRenderReuse::RepeatFrameKey k1 =
+					RepeatRenderReuse::KeyFrom(1, false, true, 1, 1, source, targetFull, params, 0);
+				unnotified.glue.PrepareFirstPresent(k1, h1);
+				pl_render_params p1 = params;
+				p1.hooks = h1.data();
+				p1.num_hooks = static_cast<int>(h1.size());
+				pl_frame_clear(g, &targetFull, black);
+				Assert::IsTrue(pl_render_image(r.r, &source, &targetFull, &p1), L"Unnotified present 1 failed");
+				Assert::IsNotNull(cacheGuard.cache.Texture(1), L"Cache must be captured on present 1");
+
+				std::vector<const pl_hook*> h2 = { &genHook };
+				unnotified.glue.SetContext(makeCtx(false));
+				const RepeatRenderReuse::RepeatFrameKey k2 =
+					RepeatRenderReuse::KeyFrom(1, true, false, 1, 1, source, targetReuse, params, 0);
+				unnotified.glue.PrepareFirstPresent(k2, h2);
+				Assert::IsFalse(unnotified.glue.TryDrawRepeat(unnotified.glue.Key(), r.r, targetReuse, params),
+					L"Negative control: without NoteRendered, Glue must not reuse");
+				Assert::AreEqual(uint64_t{ 0 }, unnotified.glue.GetStats().reused);
+			}
+
+			// Positive path: Present 1 -> NoteRendered -> Present 2 (reuse) byte-identical to Present 1.
+			std::vector<const pl_hook*> hooks1 = { &genHook };
+			glueGuard.glue.SetContext(makeCtx(false));
+			const RepeatRenderReuse::RepeatFrameKey key1 =
+				RepeatRenderReuse::KeyFrom(2, false, true, 1, 1, source, targetFull, params, 0);
+			glueGuard.glue.PrepareFirstPresent(key1, hooks1);
+			Assert::IsTrue(hooks1.size() == 2 && hooks1.back() == cacheGuard.cache.Hook(),
+				L"Glue must arm and append cache capture hook on first present");
+			pl_render_params pFull = params;
+			pFull.hooks = hooks1.data();
+			pFull.num_hooks = static_cast<int>(hooks1.size());
+			pl_frame_clear(g, &targetFull, black);
+			Assert::IsTrue(pl_render_image(r.r, &source, &targetFull, &pFull), L"Glue present 1 failed");
+			glueGuard.glue.NoteRendered(glueGuard.glue.Key(), true);
+			const std::vector<uint8_t> fullBytes = DownloadTarget(g, targetFullTex.t);
+
+			std::vector<const pl_hook*> hooks2 = { &genHook };
+			glueGuard.glue.SetContext(makeCtx(false));
+			const RepeatRenderReuse::RepeatFrameKey key2 =
+				RepeatRenderReuse::KeyFrom(2, true, false, 1, 1, source, targetReuse, params, 0);
+			glueGuard.glue.PrepareFirstPresent(key2, hooks2);
+			pl_frame_clear(g, &targetReuse, black);
+			Assert::IsTrue(glueGuard.glue.TryDrawRepeat(glueGuard.glue.Key(), r.r, targetReuse, params),
+				L"Glue TryDrawRepeat must succeed after NoteRendered");
+			Assert::AreEqual(uint64_t{ 1 }, glueGuard.glue.GetStats().reused);
+			const std::vector<uint8_t> reuseBytes = DownloadTarget(g, targetReuseTex.t);
+			Assert::AreEqual(fullBytes.size(), reuseBytes.size());
+			Assert::IsTrue(std::memcmp(fullBytes.data(), reuseBytes.data(), fullBytes.size()) == 0,
+				L"Glue 2-present repeat draw must be byte-identical to full render");
+
+			// Dynamic parameter change on HookKind::Generation hook (same integer generation) must invalidate reuse.
+			paramVal.f = 0.75f;
+			std::vector<const pl_hook*> hooksMut = { &genHook };
+			glueGuard.glue.SetContext(makeCtx(false));
+			glueGuard.glue.PrepareFirstPresent(key2, hooksMut);
+			Assert::IsFalse(glueGuard.glue.TryDrawRepeat(glueGuard.glue.Key(), r.r, targetReuse, params),
+				L"HookKind::Generation dynamic parameter change must refuse reuse");
+			paramVal.f = 0.25f;
+
+			// NoteSubtitleComposition change must invalidate reuse via extension signature.
+			SubtitleCutPasteGeometry move{};
+			move.valid = true;
+			move.destination = { 10, 20, 100, 60 };
+			glueGuard.glue.NoteSubtitleComposition(move, 0, true);
+			std::vector<const pl_hook*> hooksSub = { &genHook };
+			glueGuard.glue.SetContext(makeCtx(false));
+			glueGuard.glue.PrepareFirstPresent(key2, hooksSub);
+			Assert::IsFalse(glueGuard.glue.TryDrawRepeat(glueGuard.glue.Key(), r.r, targetReuse, params),
+				L"NoteSubtitleComposition must invalidate repeat reuse when subtitle geometry changes");
+
+			// Warmup/startup hold active must refuse reuse.
+			std::vector<const pl_hook*> hooksHold = { &genHook };
+			glueGuard.glue.SetContext(makeCtx(true));
+			glueGuard.glue.PrepareFirstPresent(key2, hooksHold);
+			Assert::IsFalse(glueGuard.glue.TryDrawRepeat(glueGuard.glue.Key(), r.r, targetReuse, params),
+				L"Active warmup/startup hold must refuse repeat reuse");
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(log, "RepeatReuseGpuTests Glue");
 		}
 	};
 }

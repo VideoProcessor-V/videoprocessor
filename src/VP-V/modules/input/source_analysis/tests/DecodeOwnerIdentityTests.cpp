@@ -41,7 +41,8 @@ namespace DecodeOwnerIdentityTestsNs
 	{
 		bool HasNativeLimitedPlane(const VpvAnalysisLumaSource& source)
 		{
-			const bool planar = source.format == AnalysisLumaFormat::P010 || source.format == AnalysisLumaFormat::P210 ||
+			const bool planar = (source.format == AnalysisLumaFormat::P010 && source.encoding != Vpv::FileEncoding::kNv12) ||
+				source.format == AnalysisLumaFormat::P210 ||
 				source.format == AnalysisLumaFormat::DecodedDolbyVision422;
 			return planar && !source.fullRangeYuv;
 		}

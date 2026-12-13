@@ -428,6 +428,31 @@ namespace Tests
 			GetTempPathA(MAX_PATH, temp);
 			const std::string root = std::string(temp) + "vp-dv-compare-test-" + std::to_string(GetCurrentProcessId());
 			CreateDirectoryA(root.c_str(), nullptr);
+			struct ScopedDirCleanup
+			{
+				std::string path;
+				static void RemoveTree(const std::string& dir)
+				{
+					WIN32_FIND_DATAA entry{};
+					HANDLE find = FindFirstFileA((dir + "\\*").c_str(), &entry);
+					if (find != INVALID_HANDLE_VALUE)
+					{
+						do
+						{
+							if (std::strcmp(entry.cFileName, ".") == 0 || std::strcmp(entry.cFileName, "..") == 0)
+								continue;
+							const std::string child = dir + "\\" + entry.cFileName;
+							if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+								RemoveTree(child);
+							else
+								DeleteFileA(child.c_str());
+						} while (FindNextFileA(find, &entry));
+						FindClose(find);
+					}
+					RemoveDirectoryA(dir.c_str());
+				}
+				~ScopedDirCleanup() { RemoveTree(path); }
+			} cleanupRoot{ root };
 			{ std::ofstream rec(root + "\\RECORD"); rec << "go"; }
 			DvCompareCapture::Options o;
 			o.root = root;
@@ -466,9 +491,6 @@ namespace Tests
 			Assert::IsTrue(FileExistsA(clip + "\\seg01\\capture.txt"));
 			Assert::IsTrue(FileExistsA(clip + "\\seg01\\frame_000001.bin"));
 			Logger::WriteMessage(("DV compare clip: " + clip + ", " + std::to_string(frames) + " metadata lines\n").c_str());
-			// Clean up the scratch (synthetic pixels only).
-			std::string cmd = "cmd /c rd /s /q \"" + root + "\"";
-			system(cmd.c_str());
 		}
 	};
 }

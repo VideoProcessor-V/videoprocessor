@@ -962,5 +962,31 @@ namespace FileSourceTests
 			Assert::IsTrue(p3.eotf == EOTF::UNKNOWN);
 			Assert::IsTrue(p3.colorSpace == ColorSpace::P3_DCI);
 		}
+
+		TEST_METHOD(RejectsOverflowingStridesAndExtremePeriods)
+		{
+			// P1-01: 32-bit stride wrap and oversized buffer dimensions must be rejected.
+			Assert::AreEqual<uint32_t>(0u, FileRowBytes(VideoFrameEncoding::BGRA_8BIT, 0x40000001u));
+			Assert::AreEqual<uint32_t>(0u, FileSourceStrideBytes(VideoFrameEncoding::BGRA_8BIT, 0x40000001u));
+			Assert::AreEqual<uint32_t>(0u, FileSourceStrideBytes(VideoFrameEncoding::P010, 0x7FFFFFFFu));
+			Assert::AreEqual<uint32_t>(0u, FileRowBytes(VideoFrameEncoding::V210, 0x60000000u));
+
+			MediaTypeFixture wrappedRgb = MakeVih2(MEDIASUBTYPE_RGB32, 0x40000001, 1080,
+				Rect(48, 0, 1968, 1080), 400000);
+			Assert::IsFalse(ParseFileMediaType(wrappedRgb.mt).ok);
+
+			MediaTypeFixture overMax = MakeVih2(FourCcSubtype(Fcc('N', 'V', '1', '2')), 32770, 1080,
+				Rect(0, 0, 1920, 1080), 400000);
+			Assert::IsFalse(ParseFileMediaType(overMax.mt).ok);
+
+			// P2-03: extreme int64_t periods and backward PTS jumps must not overflow.
+			Assert::IsFalse(SnapPeriodToRational((std::numeric_limits<int64_t>::max)()).IsValid());
+			Assert::IsFalse(SnapPeriodToRational((std::numeric_limits<int64_t>::max)() - 7).IsValid());
+
+			PtsRateVerifier verifier(15, 2);
+			verifier.AddSampleStart((std::numeric_limits<int64_t>::max)() - 10);
+			verifier.AddSampleStart((std::numeric_limits<int64_t>::min)() + 10);
+			Assert::AreEqual<size_t>(0u, verifier.DeltaCount());
+		}
 	};
 }

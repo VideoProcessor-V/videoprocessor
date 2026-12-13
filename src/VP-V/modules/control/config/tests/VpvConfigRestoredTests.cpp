@@ -343,10 +343,15 @@ namespace
 	{
 		const QString folder = QCoreApplication::applicationDirPath();
 		const std::string dllPath = QDir::toNativeSeparators(folder).toStdString() + "\\vprenderer\\VideoProcessorVPRenderer.dll";
-		HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-		require(dll != nullptr, ("cannot load " + dllPath).c_str());
+		struct ScopedLibrary
+		{
+			HMODULE handle = nullptr;
+			~ScopedLibrary() { if (handle) FreeLibrary(handle); }
+		};
+		ScopedLibrary dll{ LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) };
+		require(dll.handle != nullptr, ("cannot load " + dllPath).c_str());
 		using Describe = int(__cdecl*)(const char*, char*, int);
-		const auto describe = reinterpret_cast<Describe>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+		const auto describe = reinterpret_cast<Describe>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 		require(describe != nullptr, "the renderer DLL has no settings description");
 		QTemporaryDir run;
 		const QString host = writePair(run, "[vprenderer]\nquality: high\n",

@@ -180,6 +180,7 @@ namespace Tests
 			explicit ScopedSummaryHostCleanup(const void* h) : host(h) {}
 			~ScopedSummaryHostCleanup()
 			{
+				VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(host);
 				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
 			}
 		};
@@ -645,6 +646,11 @@ namespace Tests
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			struct ScopedDispatch
+			{
+				pl_dispatch* d;
+				~ScopedDispatch() { if (d && *d) pl_dispatch_destroy(d); }
+			} dispatchGuard{ &dispatch };
 			Assert::IsNotNull(dispatch);
 
 			int hostTag = 0;
@@ -694,13 +700,33 @@ namespace Tests
 				return pl_tex_create(gpu, &tp);
 			};
 
+			struct ScopedTex
+			{
+				pl_gpu g;
+				pl_tex* t;
+				~ScopedTex() { if (g && t && *t) pl_tex_destroy(g, t); }
+			};
 			pl_tex tapLuma = makeTex(W, H, r16, true, lumaMsb.data());
+			ScopedTex tapLumaGuard{ gpu, &tapLuma };
 			pl_tex extLuma = makeTex(W, H, r16, true, nullptr);
+			ScopedTex extLumaGuard{ gpu, &extLuma };
 			Assert::IsNotNull(tapLuma);
 			Assert::IsNotNull(extLuma);
 			Assert::IsTrue(VpLaneProducts::ExtendTap(dispatch, tapLuma, extLuma, pic));
 
 			pl_tex outTex[6] = {};
+			struct ScopedTexArray
+			{
+				pl_gpu g;
+				pl_tex* arr;
+				int count;
+				~ScopedTexArray()
+				{
+					if (!g || !arr) return;
+					for (int i = 0; i < count; ++i)
+						if (arr[i]) pl_tex_destroy(g, &arr[i]);
+				}
+			} outTexGuard{ gpu, outTex, 6 };
 			for (int i = 0; i < 6; ++i)
 			{
 				outTex[i] = makeTex(grid.gw, grid.gh, rgba32f, true, nullptr);
@@ -712,6 +738,12 @@ namespace Tests
 			dims.height = static_cast<uint32_t>(H);
 
 			VpLaneProducts::RegionStatsKernel kernel;
+			struct ScopedKernelRelease
+			{
+				VpLaneProducts::RegionStatsKernel* k;
+				pl_gpu g;
+				~ScopedKernelRelease() { if (k && g) k->Release(g); }
+			} kernelGuard{ &kernel, gpu };
 			kernel.SetStaticTextures(&staticStore);
 			kernel.BindHost(host);
 			Assert::IsTrue(kernel.Prepare(gpu, dispatch, dims));
@@ -888,12 +920,6 @@ namespace Tests
 				SourceIdentity::Forensics::EvaluateSmoothStepLattice(lat, cv.effectiveRungs);
 			Assert::IsTrue(sv.msbRepDetected);
 
-			kernel.Release(gpu);
-			for (int i = 0; i < 6; ++i)
-				pl_tex_destroy(gpu, &outTex[i]);
-			pl_tex_destroy(gpu, &extLuma);
-			pl_tex_destroy(gpu, &tapLuma);
-			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

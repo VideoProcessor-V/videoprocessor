@@ -461,6 +461,11 @@ namespace VideoProcessorTest
 		TEST_METHOD(TheFeedRegistryFindsTheRingPerHost)
 		{
 			int hostA = 0, hostB = 0;
+			struct FeedUnregisterGuard
+			{
+				const void* host;
+				~FeedUnregisterGuard() { VpSkeleton::SourceRingFeeds::Unregister(host); }
+			} feedGuard{ &hostA };
 			auto ring = std::make_shared<Ring>();
 			VpSkeleton::SourceRingFeeds::Register(&hostA, ring);
 			Assert::IsTrue(VpSkeleton::SourceRingFeeds::Find(&hostA) == ring);

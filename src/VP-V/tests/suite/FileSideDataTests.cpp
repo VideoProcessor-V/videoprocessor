@@ -524,5 +524,60 @@ namespace Tests
 			Assert::IsFalse(detector.HasMasteringDisplay());
 			Assert::IsTrue(detector.Update(full));
 		}
+
+		TEST_METHOD(RejectsNonFiniteAndOutOfRangeDynamicMetadata)
+		{
+			const double qnan = std::numeric_limits<double>::quiet_NaN();
+			const double hugeDouble = 1e300;
+
+			// P1-07: invalid HDR10+ fields must fail and must not suppress legacy fallback.
+			std::unique_ptr<MediaSideDataHDR10Plus> plus(new MediaSideDataHDR10Plus);
+			memset(plus.get(), 0, sizeof(*plus));
+			plus->num_windows = 1;
+			plus->windows[0].maxscl[0] = 0.1;
+			plus->windows[0].average_maxrgb = 0.05;
+			plus->windows[0].num_distribution_maxrgb_percentiles = 1;
+			plus->windows[0].distribution_maxrgb_percentiles[0].percentage = 99;
+			plus->windows[0].distribution_maxrgb_percentiles[0].percentile = 0.1;
+			plus->windows[0].fraction_bright_pixels = 0.2;
+			plus->windows[0].knee_point_x = 0.25;
+			plus->windows[0].knee_point_y = 0.5;
+			plus->windows[0].num_bezier_curve_anchors = 1;
+			plus->windows[0].bezier_curve_anchors[0] = 0.5;
+			plus->windows[0].color_saturation_weight = 1.0;
+			plus->targeted_system_display_maximum_luminance = 400.0;
+
+			std::unique_ptr<MediaSideDataHDR10Plus> badPlus(new MediaSideDataHDR10Plus(*plus));
+			badPlus->windows[0].fraction_bright_pixels = qnan;
+			Hdr10PlusMetadata outPlus;
+			Assert::IsTrue(ParseHdr10Plus(IID_MediaSideDataHDR10Plus, Bytes(*badPlus), sizeof(*badPlus), outPlus) == ParseResult::Invalid);
+
+			*badPlus = *plus;
+			badPlus->windows[0].bezier_curve_anchors[0] = 1.5;
+			Assert::IsTrue(ParseHdr10Plus(IID_MediaSideDataHDR10Plus, Bytes(*badPlus), sizeof(*badPlus), outPlus) == ParseResult::Invalid);
+
+			*badPlus = *plus;
+			badPlus->windows[0].distribution_maxrgb_percentiles[0].percentage = 101;
+			Assert::IsTrue(ParseHdr10Plus(IID_MediaSideDataHDR10Plus, Bytes(*badPlus), sizeof(*badPlus), outPlus) == ParseResult::Invalid);
+
+			// Invalid current GUID must not block valid legacy HDR10+ fallback in AddToSnapshot.
+			SideDataSnapshot snap;
+			Assert::IsTrue(AddToSnapshot(snap, IID_MediaSideDataHDR10Plus, Bytes(*badPlus), sizeof(*badPlus)) == ParseResult::Invalid);
+			const BYTE* legacy = Bytes(*plus) + 2 * sizeof(unsigned int);
+			const size_t legacySize = sizeof(*plus) - 2 * sizeof(unsigned int);
+			Assert::IsTrue(AddToSnapshot(snap, LegacyHdr10PlusGuid(), legacy, legacySize) == ParseResult::Ok);
+			Assert::IsTrue(snap.hasHdr10Plus);
+
+			// P1-07: finite double > FLT_MAX in Dolby Vision matrix must fail and not block V1 fallback.
+			auto badDovi = DoviSample();
+			badDovi->ColorMetadata.ycc_to_rgb_matrix[0] = hugeDouble;
+			DolbyVisionFileMetadata outDovi;
+			Assert::IsTrue(ParseDolbyVision(IID_MediaSideDataDOVIMetadataV2, Bytes(*badDovi), sizeof(*badDovi), outDovi) == ParseResult::Invalid);
+			Assert::IsTrue(AddToSnapshot(snap, IID_MediaSideDataDOVIMetadataV2, Bytes(*badDovi), sizeof(*badDovi)) == ParseResult::Invalid);
+			auto goodDovi = DoviSample();
+			const size_t v1Size = offsetof(MediaSideDataDOVIMetadata, Extensions);
+			Assert::IsTrue(AddToSnapshot(snap, DoviMetadataV1Guid(), Bytes(*goodDovi), v1Size) == ParseResult::Ok);
+			Assert::IsTrue(snap.hasDolbyVision);
+		}
 	};
 }

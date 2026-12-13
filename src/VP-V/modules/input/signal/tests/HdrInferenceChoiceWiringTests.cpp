@@ -56,17 +56,34 @@ namespace Tests
 			using namespace HdrChoiceWiring;
 			const std::string folder = Here();
 			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(folder, "vprenderer\\VideoProcessorVPRenderer.dll");
-			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr,
-				LOAD_WITH_ALTERED_SEARCH_PATH);
-			Assert::IsNotNull(dll, L"the renderer DLL next to the tests");
+			struct ScopedLibrary
+			{
+				HMODULE handle = nullptr;
+				~ScopedLibrary() { if (handle) FreeLibrary(handle); }
+			};
+			ScopedLibrary dll{ LoadLibraryExA(dllPath.c_str(), nullptr,
+				LOAD_WITH_ALTERED_SEARCH_PATH) };
+			Assert::IsNotNull(dll.handle, L"the renderer DLL next to the tests");
 			using Export = int(__cdecl*)(const char*, char*, int);
-			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboDescribeSettingsForTest"));
-			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			const auto describe = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboDescribeSettingsForTest"));
+			const auto fingerprintOf = reinterpret_cast<Export>(GetProcAddress(dll.handle, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
 			Assert::IsNotNull(reinterpret_cast<void*>(describe));
 			Assert::IsNotNull(reinterpret_cast<void*>(fingerprintOf));
 			int callIndex = 0;
 			std::vector<std::string> writtenFiles;
 			std::vector<std::string> writtenDirs;
+			struct ScopedTempCleanup
+			{
+				std::vector<std::string>& files;
+				std::vector<std::string>& dirs;
+				~ScopedTempCleanup()
+				{
+					for (const std::string& path : files)
+						DeleteFileA(path.c_str());
+					for (const std::string& dir : dirs)
+						RemoveDirectoryA(dir.c_str());
+				}
+			} tempCleanup{ writtenFiles, writtenDirs };
 			auto call = [&](Export function, const std::string& keys) {
 				const std::string runDir = folder + "vp-hdr-inference-wiring-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(callIndex++) + "\\";
 				CreateDirectoryA(runDir.c_str(), nullptr);
@@ -104,10 +121,6 @@ namespace Tests
 				L"the Original pathway selects Bill's heuristic");
 			Assert::AreNotEqual(call(fingerprintOf, ""), call(fingerprintOf, "[vpv]\nhdr_inference: original\n"),
 				L"the choice changes the fingerprint");
-			for (const std::string& path : writtenFiles)
-				DeleteFileA(path.c_str());
-			for (const std::string& dir : writtenDirs)
-				RemoveDirectoryA(dir.c_str());
 		}
 	};
 }
