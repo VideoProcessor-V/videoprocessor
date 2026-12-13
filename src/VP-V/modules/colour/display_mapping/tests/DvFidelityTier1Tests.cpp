@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -2301,6 +2302,136 @@ namespace Tests
 			const auto vpvOut = RenderGrid(fixture, vpvImg, target, vpvRp, stimulus, 4, 4);
 			Assert::IsTrue(std::memcmp(billOut.data(), vpvOut.data(), billOut.size() * sizeof(billOut[0])) != 0,
 				L"negative control: active VP-V Tier 1 path produces distinct output on the exact same DV input");
+		}
+	};
+
+	TEST_CLASS(DvFidelityHardeningCpuTests)
+	{
+	public:
+		// T1-04: 0/0/0 L1 must NOT claim authoritativeDvL1 or override metadata to CIE_Y (leaving peak_detect / fallback
+		// visible), whereas positive L1 peak with zero avg floors avg_pq_y to PqFromNits(PL_COLOR_HDR_BLACK) > 0.0f so
+		// libplacebo's PL_HDR_METADATA_CIE_Y completeness check does not discard the valid L1 peak.
+		TEST_METHOD(ZeroL1DoesNotClaimAuthorityWhilePositivePeakZeroAvgFloorsToHdrBlack)
+		{
+			using namespace DvFidelityTier1Support;
+			VpvDolbyVisionMetadata dmZero{};
+			dmZero.valid = true;
+			dmZero.sourceMinPq = 62;
+			dmZero.sourceMaxPq = Pq12(4000.0);
+			dmZero.hasSceneMetadata = true;
+			dmZero.sceneMinPq = 0;
+			dmZero.sceneAvgPq = 0;
+			dmZero.sceneMaxPq = 0;
+
+			pl_frame imgZero{};
+			imgZero.repr.sys = PL_COLOR_SYSTEM_DOLBYVISION;
+			imgZero.color = pl_color_space_hdr10;
+			imgZero.color.hdr.max_pq_y = 0.0f;
+			imgZero.color.hdr.avg_pq_y = 0.0f;
+
+			FallbackRegistry reg;
+			DvHostStage stage(NoShaderLoader(), reg.Engage(), reg.Release());
+			DvHostFidelity::FrameInputs in{};
+			in.dm = &dmZero;
+			in.switches = DvFidelity::AllSwitchesOn();
+			in.dolbyStyleWanted = true;
+			stage.PrepareDvFidelityFrame(imgZero, in);
+			Assert::IsFalse(stage.HasAuthoritativeDvL1(), L"0/0/0 L1 must not suppress peak detection via authoritativeDvL1");
+
+			pl_frame target{};
+			target.color.primaries = PL_COLOR_PRIM_BT_2020;
+			target.color.transfer = PL_COLOR_TRC_PQ;
+			target.color.hdr.max_luma = 100.0f;
+			pl_color_map_params cmp = pl_color_map_default_params;
+			cmp.metadata = PL_HDR_METADATA_HDR10;
+			CustomHookChain::TemplateValues tv;
+			bool tw = false;
+			DvHostStage::ParameterList tp;
+			VideoState vstate;
+			const std::string dolbyMode = "dolby_style", curve = "spline", folder;
+			stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, imgZero, target,
+				&dmZero, 2.4, vstate, nullptr, 1, true }, cmp, tv, tw, tp);
+			Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_HDR10, L"0/0/0 L1 must not force PL_HDR_METADATA_CIE_Y");
+			Assert::IsTrue(reg.Has("DV tone mapping scene values"), L"0/0/0 L1 must still list missing scene values fallback");
+
+			// Positive peak + zero average under dv_l1_authority: floors avg_pq_y to PqFromNits(PL_COLOR_HDR_BLACK) > 0.
+			VpvDolbyVisionMetadata dmPosPeak = dmZero;
+			dmPosPeak.sceneMaxPq = Pq12(1000.0);
+			dmPosPeak.sceneAvgPq = 0;
+			pl_frame imgPos = imgZero;
+			in.dm = &dmPosPeak;
+			stage.PrepareDvFidelityFrame(imgPos, in);
+			Assert::IsTrue(stage.HasAuthoritativeDvL1());
+			Assert::IsTrue(imgPos.color.hdr.max_pq_y > 0.0f && imgPos.color.hdr.avg_pq_y > 0.0f,
+				L"positive L1 peak with avgPq==0 must floor avg_pq_y above 0 so CIE_Y remains complete");
+			Assert::AreEqual(static_cast<float>(DvMath::PqFromNits(PL_COLOR_HDR_BLACK)), imgPos.color.hdr.avg_pq_y, 1e-7f);
+			Assert::AreEqual(static_cast<float>(PL_COLOR_HDR_BLACK), imgPos.color.hdr.scene_avg, 1e-7f);
+			stage.PrepareToneAndTrims({ dolbyMode, false, curve, folder, true, imgPos, target,
+				&dmPosPeak, 2.4, vstate, nullptr, 2, true }, cmp, tv, tw, tp);
+			Assert::IsTrue(cmp.metadata == PL_HDR_METADATA_CIE_Y);
+			Assert::IsFalse(reg.Has("DV tone mapping scene values"));
+		}
+
+		// T2-05 / T2-01 / T4-03: ComputeEffectiveL1 negative L3 avg offset clamp, ICtCp hue non-finite/negative guards,
+		// and ValidPrimaries zero-Z / out-of-triangle white rejection while keeping L9 indices 0..5 valid.
+		TEST_METHOD(NegativeL3AvgOffsetClampsToMinPqAndIctcpHueAndPrimariesGuardsHold)
+		{
+			using namespace DvFidelityTier1Support;
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			// T2-05: large negative L3 avg offset that clamps raw avg to 0 must still respect out.avgPq >= out.minPq.
+			VpvDolbyVisionMetadata dm{};
+			dm.valid = true;
+			dm.hasSceneMetadata = true;
+			dm.sceneMinPq = 120;
+			dm.sceneAvgPq = 200;
+			dm.sceneMaxPq = 3000;
+			DvFidelity::FrameExtension ext{};
+			ext.hasL3 = true;
+			ext.l3AvgPqOffset = -500; // 200 - 500 = -300 -> ClampPq12 = 0 < minPq (120)
+			const DvFidelity::EffectiveL1 eff = DvFidelity::ComputeEffectiveL1(dm, &ext);
+			Assert::IsTrue(eff.valid);
+			Assert::AreEqual<uint16_t>(120, eff.minPq);
+			Assert::AreEqual<uint16_t>(120, eff.avgPq, L"avgPq must clamp to minPq even when L3 offset pushed raw avg to 0");
+
+			// T2-01: IctcpPrimaryCoordFromCtCp, IctcpAngleFromPrimaryCoord, and IctcpHueEval handle NaN/Inf/negative safely.
+			bool valid = true;
+			Assert::AreEqual(0.0, DvFidelity::IctcpPrimaryCoordFromCtCp(nan, 0.1, valid), 0.0);
+			Assert::IsFalse(valid);
+			Assert::IsTrue(std::isfinite(DvFidelity::IctcpAngleFromPrimaryCoord(nan)));
+			Assert::IsTrue(std::isfinite(DvFidelity::IctcpAngleFromPrimaryCoord(-2.5)));
+			Assert::AreEqual(DvFidelity::IctcpAngleFromPrimaryCoord(3.5), DvFidelity::IctcpAngleFromPrimaryCoord(-2.5), 1e-12);
+			const double sat[6] = { 1.1, 1.2, 0.9, 1.0, 1.15, 0.85 }, hue[6] = { 2.0, -3.0, 4.0, -2.0, 1.0, 5.0 };
+			double outSat = 1.0, outRad = 0.0;
+			DvFidelity::IctcpHueEval(nan, inf, sat, hue, true, true, outSat, outRad);
+			Assert::AreEqual(1.0, outSat, 0.0);
+			Assert::AreEqual(0.0, outRad, 0.0);
+
+			// T4-03: L9 predefined indices 0..5 stay valid (incl. DCI-P3 0.68+0.32==1.0 and BT.2020 0.708+0.292==1.0),
+			// while indices 6..8, zero-Z white (wx + wy == 1.0), and out-of-triangle white are rejected.
+			DvFidelity::RawPrimaries p{};
+			for (uint8_t idx = 0; idx <= 5; ++idx)
+			{
+				Assert::IsTrue(DvFidelity::PredefinedSourcePrimaries(idx, p));
+				Assert::IsTrue(DvFidelity::ValidPrimaries(p));
+			}
+			for (uint8_t idx = 6; idx <= 8; ++idx)
+			{
+				Assert::IsTrue(DvFidelity::PredefinedSourcePrimaries(idx, p));
+				Assert::IsFalse(DvFidelity::ValidPrimaries(p));
+			}
+
+			Assert::IsTrue(DvFidelity::PredefinedSourcePrimaries(1, p)); // BT.709
+			DvFidelity::RawPrimaries zeroZWhite = p;
+			zeroZWhite.wx = 0.5;
+			zeroZWhite.wy = 0.5; // wx + wy == 1.0 -> Z_w == 0
+			Assert::IsFalse(DvFidelity::ValidPrimaries(zeroZWhite));
+
+			DvFidelity::RawPrimaries outOfTriangleWhite = p;
+			outOfTriangleWhite.wx = 0.75;
+			outOfTriangleWhite.wy = 0.20;
+			Assert::IsFalse(DvFidelity::ValidPrimaries(outOfTriangleWhite));
 		}
 	};
 }

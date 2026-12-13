@@ -17,6 +17,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -561,6 +562,241 @@ namespace Tests
 			r = DvDolbyStyle::Conditions(dm, sel, false, "bt2390");
 			Assert::IsFalse(r.masteringFromL6);
 			Assert::AreEqual(4000.0, r.masteringPeakNits, 4000.0 * 0.01);
+		}
+
+		// T4-01: opt-in coneSpaceExtendedCarry transforms extended-range display RGB into physical BT.2100 LMS cones
+		// before splitting positive vs negative cone carry, matching ground-truth BT.2020 ICtCp trims on wide-gamut
+		// BT.2020 colours carried in extended-range BT.709 / P3 while keeping default coneSpaceExtendedCarry=false bit-identical.
+		TEST_METHOD(ConeSpaceExtendedCarryPreservesWideGamutAndSubBlackConesWithDefaultBitIdentity)
+		{
+			const double r2020[2] = { 0.708, 0.292 }, g2020[2] = { 0.170, 0.797 }, b2020[2] = { 0.131, 0.046 };
+			const double d65[2] = { 0.3127, 0.3290 };
+			DolbyVisionTrims::Signal sig2020;
+			sig2020.pq = false;
+			sig2020.gamma = 1.0;
+			sig2020.peakNits = 100.0;
+			DolbyVisionTrims::LuminanceWeights(r2020, g2020, b2020, d65, sig2020.kr, sig2020.kg, sig2020.kb);
+			const DvDolbyStyle::IctcpSignal is2020 = DvDolbyStyle::MakeSignal(sig2020, r2020, g2020, b2020, d65);
+
+			DolbyVisionTrims::Signal sig709 = sig2020;
+			DolbyVisionTrims::LuminanceWeights(DvMath::kBt709Red, DvMath::kBt709Green, DvMath::kBt709Blue, d65,
+				sig709.kr, sig709.kg, sig709.kb);
+			const DvDolbyStyle::IctcpSignal is709 = DvDolbyStyle::MakeSignal(
+				sig709, DvMath::kBt709Red, DvMath::kBt709Green, DvMath::kBt709Blue, d65);
+
+			// Matrix converting BT.2020 linear nits -> extended-range BT.709 linear nits via LMS.
+			double m2020To709[3][3]{};
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					for (int k = 0; k < 3; ++k)
+						m2020To709[r][c] += is709.fromLms[r][k] * is2020.toLms[k][c];
+
+			// Wide-gamut BT.2020 green (4, 50, 2) nits stays interior to BT.2020 after darkening while carrying negative
+			// R (<-20 nits) and B (<-2 nits) in extended-range BT.709, with all three physical BT.2100 LMS cones positive.
+			const double bt2020GreenNits[3] = { 4.0, 50.0, 2.0 };
+			double ext709Nits[3]{};
+			DvMath::Mul(m2020To709, bt2020GreenNits, ext709Nits);
+			Assert::IsTrue(ext709Nits[0] < -20.0 && ext709Nits[1] > 50.0 && ext709Nits[2] < -2.0);
+
+			DvTrimSelection::ExtParams trim;
+			trim.base.slope = 0.80;
+			trim.base.saturationGain = 1.0;
+
+			// Ground truth: apply ICtCp trim directly in BT.2020, then transform resulting nits to extended-range BT.709.
+			double ref2020Sig[3] = {
+				DolbyVisionTrims::FromNits(bt2020GreenNits[0], sig2020),
+				DolbyVisionTrims::FromNits(bt2020GreenNits[1], sig2020),
+				DolbyVisionTrims::FromNits(bt2020GreenNits[2], sig2020),
+			};
+			DvDolbyStyle::ApplyPixelIctcp(ref2020Sig, trim, is2020, nullptr, true, false);
+			const double ref2020OutNits[3] = {
+				DolbyVisionTrims::ToNits(ref2020Sig[0], sig2020),
+				DolbyVisionTrims::ToNits(ref2020Sig[1], sig2020),
+				DolbyVisionTrims::ToNits(ref2020Sig[2], sig2020),
+			};
+			double expected709Nits[3]{};
+			DvMath::Mul(m2020To709, ref2020OutNits, expected709Nits);
+
+			double px709[3] = {
+				DolbyVisionTrims::FromNits(ext709Nits[0], sig709),
+				DolbyVisionTrims::FromNits(ext709Nits[1], sig709),
+				DolbyVisionTrims::FromNits(ext709Nits[2], sig709),
+			};
+			double legacyOut[3] = { px709[0], px709[1], px709[2] };
+			double defOut[3] = { px709[0], px709[1], px709[2] };
+			double coneOut[3] = { px709[0], px709[1], px709[2] };
+			DvDolbyStyle::ApplyPixelIctcp(legacyOut, trim, is709, nullptr, true, false);
+			DvDolbyStyle::ApplyPixelIctcp(defOut, trim, is709, nullptr, true);
+			DvDolbyStyle::ApplyPixelIctcp(coneOut, trim, is709, nullptr, true, true);
+
+			Assert::AreEqual(0, std::memcmp(coneOut, defOut, sizeof(defOut)),
+				L"default ApplyPixelIctcp must use coneSpaceExtendedCarry=true matching DV trims.glsl");
+			const double legacyErrR = std::fabs(DolbyVisionTrims::ToNits(legacyOut[0], sig709) - expected709Nits[0]);
+			Assert::IsTrue(legacyErrR > 10.0,
+				L"negative control: RGB-space carry split distorts extended-gamut BT.2020 green by >10 nits");
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(expected709Nits[c], DolbyVisionTrims::ToNits(coneOut[c], sig709), 1e-6,
+					L"T4-01: coneSpaceExtendedCarry=true matches ground-truth BT.2020 ICtCp trim");
+
+			// Sub-black negative LMS cone carry scales down proportionally when darkening (I2 < I1).
+			const double subBlack2020[3] = { -4.0, 40.0, 20.0 };
+			double subDark[3] = {
+				DolbyVisionTrims::FromNits(subBlack2020[0], sig2020),
+				DolbyVisionTrims::FromNits(subBlack2020[1], sig2020),
+				DolbyVisionTrims::FromNits(subBlack2020[2], sig2020),
+			};
+			double subLegacy[3] = { subDark[0], subDark[1], subDark[2] };
+			DvDolbyStyle::ApplyPixelIctcp(subLegacy, trim, is2020, nullptr, true, false);
+			DvDolbyStyle::ApplyPixelIctcp(subDark, trim, is2020, nullptr, true, true);
+			Assert::IsTrue(DolbyVisionTrims::ToNits(subDark[0], sig2020) > DolbyVisionTrims::ToNits(subLegacy[0], sig2020),
+				L"T4-01: darkening trim attenuates sub-black LMS carry proportionally instead of adding full unattenuated BTB");
+
+			// In-range non-negative pixel (L >= 0): coneSpaceExtendedCarry=true is bit-identical to false.
+			double inRangeA[3] = { 0.25, 0.55, 0.15 }, inRangeB[3] = { 0.25, 0.55, 0.15 };
+			DvDolbyStyle::ApplyPixelIctcp(inRangeA, trim, is709, nullptr, true, false);
+			DvDolbyStyle::ApplyPixelIctcp(inRangeB, trim, is709, nullptr, true, true);
+			Assert::AreEqual(0, std::memcmp(inRangeA, inRangeB, sizeof(inRangeA)),
+				L"non-negative RGB pixels must remain bit-identical under coneSpaceExtendedCarry=true");
+
+			// C0 continuity across L[0] = 0 (+1e-7 vs -1e-7 nits) under strong saturating trim:
+			DvTrimSelection::ExtParams satTrim;
+			satTrim.base.saturationGain = 1.5;
+			double pxPlus[3] = {
+				DolbyVisionTrims::FromNits(+1e-7, sig709),
+				DolbyVisionTrims::FromNits(50.0, sig709),
+				DolbyVisionTrims::FromNits(20.0, sig709),
+			};
+			double pxMinus[3] = {
+				DolbyVisionTrims::FromNits(-1e-7, sig709),
+				DolbyVisionTrims::FromNits(50.0, sig709),
+				DolbyVisionTrims::FromNits(20.0, sig709),
+			};
+			DvDolbyStyle::ApplyPixelIctcp(pxPlus, satTrim, is709, nullptr, true);
+			DvDolbyStyle::ApplyPixelIctcp(pxMinus, satTrim, is709, nullptr, true);
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(DolbyVisionTrims::ToNits(pxPlus[c], sig709),
+					DolbyVisionTrims::ToNits(pxMinus[c], sig709), 1e-3,
+					L"ApplyPixelIctcp must remain C0-continuous across L[c] = 0 gamut boundary");
+
+			// Adversarial bisection-threshold & hue+saturation octant-crossing continuity checks:
+			DvTrimSelection::ExtParams spikeTrim;
+			spikeTrim.base.saturationGain = 1.8;
+			double spPlus[3] = {
+				DolbyVisionTrims::FromNits(+1e-7, sig709),
+				DolbyVisionTrims::FromNits(38.941547, sig709),
+				DolbyVisionTrims::FromNits(10.138778, sig709),
+			};
+			double spMinus[3] = {
+				DolbyVisionTrims::FromNits(-1e-7, sig709),
+				DolbyVisionTrims::FromNits(38.941547, sig709),
+				DolbyVisionTrims::FromNits(10.138778, sig709),
+			};
+			DvDolbyStyle::ApplyPixelIctcp(spPlus, spikeTrim, is709, nullptr, true);
+			DvDolbyStyle::ApplyPixelIctcp(spMinus, spikeTrim, is709, nullptr, true);
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(DolbyVisionTrims::ToNits(spPlus[c], sig709),
+					DolbyVisionTrims::ToNits(spMinus[c], sig709), 1e-4,
+					L"ApplyPixelIctcp bisection tolerance norm must not jump across L[0] = 0");
+
+			DvTrimSelection::ExtParams hueSatTrim;
+			hueSatTrim.base.saturationGain = 1.3;
+			for (int k = 0; k < 6; ++k) hueSatTrim.hueDegrees[k] = 25.0;
+			double hsPlus[3] = { DolbyVisionTrims::FromNits(+1e-7, sig2020), 0.0, DolbyVisionTrims::FromNits(300.0, sig2020) };
+			double hsMinus[3] = { DolbyVisionTrims::FromNits(-1e-7, sig2020), 0.0, DolbyVisionTrims::FromNits(300.0, sig2020) };
+			DvDolbyStyle::ApplyPixelIctcp(hsPlus, hueSatTrim, is2020, nullptr, true);
+			DvDolbyStyle::ApplyPixelIctcp(hsMinus, hueSatTrim, is2020, nullptr, true);
+			for (int c = 0; c < 3; ++c)
+				Assert::AreEqual(DolbyVisionTrims::ToNits(hsPlus[c], sig2020),
+					DolbyVisionTrims::ToNits(hsMinus[c], sig2020), 1e-4,
+					L"ApplyPixelIctcp hue+saturation trim must remain C0-continuous across L[0] = 0");
+		}
+
+		// T2-04 / T2-05 / T2-06: finiteness & corrupt-code hardening in Build, ForDm, MakeSignal, ToNits/FromNits, and Conditions.
+		TEST_METHOD(BuildForDmMakeSignalAndConditionsHardenCorruptAndFadedInputs)
+		{
+			using namespace DvDolby;
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			// T2-04: Build returns identity on non-finite inputs.
+			Assert::IsTrue(DvDolbyStyle::Build(nan, 0.3, 0.8, 0.01, 0.5).identity);
+			Assert::IsTrue(DvDolbyStyle::Build(0.01, nan, 0.8, 0.01, 0.5).identity);
+			Assert::IsTrue(DvDolbyStyle::Build(0.01, 0.3, inf, 0.01, 0.5).identity);
+			Assert::IsTrue(DvDolbyStyle::Build(0.01, 0.3, 0.8, 0.01, nan).identity);
+
+			// T2-05: ForDm guards !dm.valid, clamps sourceMaxPq > 4095, and rejects corrupt/sub-sMin L1 back to sourceMaxPq.
+			VpvDolbyVisionMetadata invalidDm;
+			invalidDm.valid = false;
+			invalidDm.sourceMaxPq = 3696;
+			Assert::IsTrue(DvDolbyStyle::ForDm(invalidDm, 0.005, 100.0).identity);
+
+			VpvDolbyVisionMetadata corruptDm;
+			corruptDm.valid = true;
+			corruptDm.sourceMinPq = 200;
+			corruptDm.sourceMaxPq = 60000; // > 4095: clamps to 4095 (1.0 PQ)
+			corruptDm.hasSceneMetadata = true;
+			corruptDm.sceneMinPq = 50;
+			corruptDm.sceneAvgPq = 80;
+			corruptDm.sceneMaxPq = 150; // > sceneMinPq, but 150 <= sourceMinPq (200) -> rejected in favour of sourceMaxPq!
+			const DvDolbyStyle::Curve cCorrupt = DvDolbyStyle::ForDm(corruptDm, 0.005, 100.0);
+			Assert::IsFalse(cCorrupt.identity);
+			Assert::AreEqual(1.0, cCorrupt.sMax, 1e-12);
+
+			// Inverted L1 (sceneMinPq > sceneMaxPq) is rejected back to sourceMaxPq, while uniform flash L1 (min == max > sMin) is honoured:
+			VpvDolbyVisionMetadata invertedL1;
+			invertedL1.valid = true;
+			invertedL1.sourceMinPq = 62;
+			invertedL1.sourceMaxPq = 3696;
+			invertedL1.hasSceneMetadata = true;
+			invertedL1.sceneMinPq = 3000;
+			invertedL1.sceneAvgPq = 1500;
+			invertedL1.sceneMaxPq = 500;
+			Assert::AreEqual(3696.0 / 4095.0, DvDolbyStyle::ForDm(invertedL1, 0.005, 100.0).sMax, 1e-12);
+
+			VpvDolbyVisionMetadata uniformFlash = invertedL1;
+			uniformFlash.sceneMinPq = 3000;
+			uniformFlash.sceneAvgPq = 3000;
+			uniformFlash.sceneMaxPq = 3000;
+			Assert::AreEqual(3000.0 / 4095.0, DvDolbyStyle::ForDm(uniformFlash, 0.005, 100.0).sMax, 1e-12);
+
+			// T2-06: MakeSignal falls back to invertible BT.2020 LMS on collinear/singular primaries.
+			DolbyVisionTrims::Signal badSig;
+			badSig.pq = false;
+			badSig.gamma = -2.0; // invalid non-positive gamma
+			badSig.peakNits = nan; // invalid peak
+			Assert::IsTrue(std::isfinite(DolbyVisionTrims::ToNits(0.5, badSig)));
+			Assert::IsTrue(std::isfinite(DolbyVisionTrims::FromNits(25.0, badSig)));
+			const double collinear[2] = { 0.3, 0.3 };
+			const DvDolbyStyle::IctcpSignal fallbackSig = DvDolbyStyle::MakeSignal(
+				badSig, collinear, collinear, collinear, DvMath::kD65);
+			double prod[3][3]{};
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					for (int k = 0; k < 3; ++k)
+						prod[r][c] += fallbackSig.fromLms[r][k] * fallbackSig.toLms[k][c];
+			Assert::AreEqual(1.0, prod[0][0], 1e-12);
+			Assert::AreEqual(1.0, prod[1][1], 1e-12);
+			Assert::AreEqual(1.0, prod[2][2], 1e-12);
+
+			// T2-06: Conditions honours trims.targetMaxNits across fade-to-neutral and clamps sourceMaxPq > 4095.
+			VpvDolbyVisionMetadata fadeDm;
+			fadeDm.valid = true;
+			fadeDm.sourceMinPq = 62;
+			fadeDm.sourceMaxPq = static_cast<uint16_t>(std::lround(Pq(4000.0) * 4095.0));
+			VpvDolbyVisionMetadata::Trim t600;
+			t600.level = 2;
+			t600.targetMaxPq = static_cast<uint16_t>(std::lround(Pq(600.0) * 4095.0));
+			t600.slope = 2300;
+			t600.offset = t600.power = t600.chromaWeight = t600.saturationGain = 2048;
+			fadeDm.trims[fadeDm.trimCount++] = t600;
+			const DvTrimSelection::Selection fadedSel = DvTrimSelection::Select(fadeDm, 1800.0);
+			Assert::IsTrue(fadedSel.targetMaxNits > 1500.0);
+			const DvDolbyStyle::ReferenceConditions cond = DvDolbyStyle::Conditions(fadeDm, fadedSel, true, "bt2390");
+			Assert::AreEqual(fadedSel.targetMaxNits, cond.trimTargetMaxNits, 1e-9);
+
+			fadeDm.sourceMaxPq = 65000;
+			const DvDolbyStyle::ReferenceConditions clampedCond = DvDolbyStyle::Conditions(fadeDm, fadedSel, true, "bt2390");
+			Assert::AreEqual(10000.0, clampedCond.masteringPeakNits, 1e-3);
 		}
 	};
 }

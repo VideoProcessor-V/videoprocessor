@@ -16,6 +16,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -152,6 +153,39 @@ namespace VideoProcessorTest
 			Assert::IsTrue(Cam16LutCache::KeyEqual(baseKey, Cam16LutCache::KeyFromParameters(allFour, 3u)));
 			Assert::IsFalse(Cam16LutCache::KeyEqual(baseKey, Cam16LutCache::KeyFromParameters(allFour, 4u)),
 				L"a device epoch change must still invalidate the key");
+		}
+
+		// T2-P2-2: KeyFromParameters canonicalises -0.0f == +0.0f and rejects NaN/Inf, duplicate names, and size != 48.
+		TEST_METHOD(KeyCanonicalisesSignedZeroAndRejectsNonFiniteOrDuplicateParameters)
+		{
+			const AppearanceStage::Decision d = ActiveDecision();
+			AppearanceStage::ParameterList posZero = d.parameters;
+			AppearanceStage::ParameterList negZero = d.parameters;
+			posZero[24].second = +0.0; // apx_pq (baked)
+			negZero[24].second = -0.0;
+			const Cam16LutCache::Key kPos = Cam16LutCache::KeyFromParameters(posZero, 5u);
+			const Cam16LutCache::Key kNeg = Cam16LutCache::KeyFromParameters(negZero, 5u);
+			AppearanceStage::ParameterList revNeg(negZero.rbegin(), negZero.rend());
+			const Cam16LutCache::Key kRevNeg = Cam16LutCache::KeyFromParameters(revNeg, 5u);
+			Assert::IsTrue(kPos.valid && kNeg.valid && kRevNeg.valid);
+			Assert::IsTrue(Cam16LutCache::KeyEqual(kPos, kNeg), L"-0.0f and +0.0f must produce identical baked keys");
+			Assert::IsTrue(Cam16LutCache::KeyEqual(kPos, kRevNeg), L"by-name path must also canonicalise -0.0f");
+
+			AppearanceStage::ParameterList withNan = d.parameters;
+			withNan[3].second = std::numeric_limits<double>::quiet_NaN();
+			Assert::IsFalse(Cam16LutCache::KeyFromParameters(withNan, 5u).valid, L"NaN parameter must be rejected");
+
+			AppearanceStage::ParameterList withInf = d.parameters;
+			withInf[47].second = std::numeric_limits<double>::infinity();
+			Assert::IsFalse(Cam16LutCache::KeyFromParameters(withInf, 5u).valid, L"Inf parameter must be rejected");
+
+			AppearanceStage::ParameterList extraDup = d.parameters;
+			extraDup.push_back(d.parameters[0]); // size == 49
+			Assert::IsFalse(Cam16LutCache::KeyFromParameters(extraDup, 5u).valid, L"size != 48 must be rejected");
+
+			AppearanceStage::ParameterList sameSizeDup = d.parameters;
+			sameSizeDup[47].first = sameSizeDup[0].first; // size == 48 with duplicate apr_dc_r and missing apx_hunt_scale
+			Assert::IsFalse(Cam16LutCache::KeyFromParameters(sameSizeDup, 5u).valid, L"duplicate parameter name must be rejected");
 		}
 
 		// Old code: the status line is the decision's sentence (plus a fallback note); no rebake rate -> FAILS.

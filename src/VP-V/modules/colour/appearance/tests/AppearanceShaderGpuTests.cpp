@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -34,6 +35,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -233,22 +235,27 @@ namespace VideoProcessorTest
 			if (!(in.strength > 0.0))
 				return rgbIn;
 
+			const std::array<double, 3> rgbClean = { {
+				std::isfinite(rgbIn[0]) ? rgbIn[0] : 0.0,
+				std::isfinite(rgbIn[1]) ? rgbIn[1] : 0.0,
+				std::isfinite(rgbIn[2]) ? rgbIn[2] : 0.0
+			} };
 			const std::array<double, 3> inRange = { {
-				(std::min)(1.0, (std::max)(0.0, rgbIn[0])),
-				(std::min)(1.0, (std::max)(0.0, rgbIn[1])),
-				(std::min)(1.0, (std::max)(0.0, rgbIn[2]))
+				(std::min)(1.0, (std::max)(0.0, rgbClean[0])),
+				(std::min)(1.0, (std::max)(0.0, rgbClean[1])),
+				(std::min)(1.0, (std::max)(0.0, rgbClean[2]))
 			} };
 			const std::array<double, 3> excess = { {
-				rgbIn[0] - inRange[0],
-				rgbIn[1] - inRange[1],
-				rgbIn[2] - inRange[2]
+				rgbClean[0] - inRange[0],
+				rgbClean[1] - inRange[1],
+				rgbClean[2] - inRange[2]
 			} };
 			const bool outside = excess[0] != 0.0 || excess[1] != 0.0 || excess[2] != 0.0;
-			const bool allBelow = rgbIn[0] <= 0.0 && rgbIn[1] <= 0.0 && rgbIn[2] <= 0.0;
-			const bool allAbove = rgbIn[0] >= 1.0 && rgbIn[1] >= 1.0 && rgbIn[2] >= 1.0;
+			const bool allBelow = rgbClean[0] <= 0.0 && rgbClean[1] <= 0.0 && rgbClean[2] <= 0.0;
+			const bool allAbove = rgbClean[0] >= 1.0 && rgbClean[1] >= 1.0 && rgbClean[2] >= 1.0;
 			// W23-NEON-H3 (3ad95bc94): only wholly-BTB bypasses raw; wholly-WTW adapts (1,1,1) and adds excess for C0 corner continuity.
 			if (outside && (allBelow || (simulatePreFixSdrCeiling && allAbove)))
-				return rgbIn;
+				return rgbClean;
 
 			const double refNits = d.referenceWhiteNits;
 			const double screenNits = in.screenWhiteNits > 0.0 ? in.screenWhiteNits : refNits;
@@ -264,7 +271,7 @@ namespace VideoProcessorTest
 					return DvMath::NitsFromPq(v) / (std::max)(refNits, 1e-6);
 				if (in.transferKind > 0)
 					return ExtendedRange::ToLinear(trc, v);
-				return std::pow(v, in.outputGamma);
+				return std::pow((std::max)(v, 0.0), (std::max)(in.outputGamma, 1e-6));
 			};
 			auto fromRel = [&](double r) -> double
 			{
@@ -273,7 +280,7 @@ namespace VideoProcessorTest
 					return DvMath::PqFromNits(r * (simulatePreFixSdrCeiling ? screenNits : refNits));
 				if (in.transferKind > 0)
 					return ExtendedRange::FromLinear(trc, r);
-				return std::pow(r, 1.0 / in.outputGamma);
+				return std::pow(r, 1.0 / (std::max)(in.outputGamma, 1e-6));
 			};
 
 			double fromXyz[9] = {};
@@ -331,19 +338,42 @@ namespace VideoProcessorTest
 					}
 				}
 				const std::array<double, 3> bisected = invLin(lo);
-				if (simulatePreFixSdrCeiling || foundInRange)
+				const bool origFinite =
+					std::isfinite(outLin[0]) && std::fabs(outLin[0]) <= 1e30 &&
+					std::isfinite(outLin[1]) && std::fabs(outLin[1]) <= 1e30 &&
+					std::isfinite(outLin[2]) && std::fabs(outLin[2]) <= 1e30;
+				const bool bisFinite =
+					std::isfinite(bisected[0]) && std::fabs(bisected[0]) <= 1e30 &&
+					std::isfinite(bisected[1]) && std::fabs(bisected[1]) <= 1e30 &&
+					std::isfinite(bisected[2]) && std::fabs(bisected[2]) <= 1e30;
+				if (simulatePreFixSdrCeiling || (foundInRange && bisFinite))
 				{
 					outLin = bisected;
 				}
+				else if (origFinite && bisFinite)
+				{
+					// W6 fix B2 + T1-P1-1: when D < 1 at J ~ 100 makes even M = 0 (equi-energy E) leave [-1e-4, upper + 1e-4]^3,
+					// blend C^0-continuously from bisected (e0 -> 1e-4+) toward outLin so peak white still reaches alpha = 1
+					// (display-clipped outLin) while foundInRange -> !foundInRange transitions have zero discontinuity.
+					auto oorExcess = [upper](const std::array<double, 3>& c) -> double
+					{
+						const double hiCh = (std::max)(c[0], (std::max)(c[1], c[2])) - upper;
+						const double loCh = -(std::min)(c[0], (std::min)(c[1], c[2]));
+						return (std::max)(0.0, (std::max)(hiCh, loCh));
+					};
+					const double e0 = oorExcess(bisected);
+					const double e1 = oorExcess(outLin);
+					const double alpha = (std::min)(1.0, (std::max)(0.0, (e0 - 1e-4) / (std::max)(e1 - 1e-4, 1e-12)));
+					for (int c = 0; c < 3; ++c)
+					{
+						const double blended = bisected[c] + (outLin[c] - bisected[c]) * alpha;
+						outLin[c] = (std::min)(upper, (std::max)(0.0, blended));
+					}
+				}
 				else
 				{
-					// W6 fix B2 (waiver-full part 02 item 5): no tested M is displayable (with D < 1 the M = 0 axis at J ~ 100 is
-					// equi-energy E, itself outside the display). The reference then shows the colour as the display itself
-					// would: each channel clipped to the display range [0, upper]. This branch is NOT the oracle for the guard:
-					// the analytic peak-white case in SdrDimAdaptationNeutralGreysVeilAndBtbWtwMatchCpuReference checks the GPU
-					// output against the hand value (1, 1, 1), independently of this formula.
-					const bool origFinite = std::isfinite(outLin[0]) && std::isfinite(outLin[1]) && std::isfinite(outLin[2]);
-					const std::array<double, 3>& src = origFinite ? outLin : bisected;
+					const std::array<double, 3> zeroLin = { { 0.0, 0.0, 0.0 } };
+					const std::array<double, 3>& src = origFinite ? outLin : (bisFinite ? bisected : zeroLin);
 					for (int c = 0; c < 3; ++c)
 						outLin[c] = (std::min)(upper, (std::max)(0.0, src[c]));
 				}
@@ -813,14 +843,14 @@ namespace VideoProcessorTest
 				L"analytic peak white stays neutral (no equi-energy cast)");
 
 			// 5. Single-channel WTW and single-channel BTB preserve exact excess while adapting in-range channels identically.
-			Assert::AreEqual(0.0625, static_cast<double>(gpu[idxSingleWtw][0] - gpu[idxSingleWtwBase][0]), 2e-3,
+			Assert::AreEqual(0.0625, static_cast<double>(gpu[idxSingleWtw][0] - gpu[idxSingleWtwBase][0]), 1e-3,
 				L"Single-channel WTW excess must be preserved");
 			Assert::AreEqual(static_cast<double>(gpu[idxSingleWtwBase][1]), static_cast<double>(gpu[idxSingleWtw][1]), 1e-3,
 				L"Single-channel WTW must adapt in-range G identically to its in-range neighbour");
 			Assert::AreEqual(static_cast<double>(gpu[idxSingleWtwBase][2]), static_cast<double>(gpu[idxSingleWtw][2]), 1e-3,
 				L"Single-channel WTW must adapt in-range B identically to its in-range neighbour");
 
-			Assert::AreEqual(-0.0625, static_cast<double>(gpu[idxSingleBtb][0] - gpu[idxSingleBtbBase][0]), 2e-3,
+			Assert::AreEqual(-0.0625, static_cast<double>(gpu[idxSingleBtb][0] - gpu[idxSingleBtbBase][0]), 1e-3,
 				L"Single-channel BTB excess must be preserved");
 			Assert::AreEqual(static_cast<double>(gpu[idxSingleBtbBase][1]), static_cast<double>(gpu[idxSingleBtb][1]), 1e-3,
 				L"Single-channel BTB must adapt in-range G identically to its in-range neighbour");
@@ -2650,6 +2680,524 @@ if (g.y == 0 && g.x < ap_px_count) {
 			Assert::IsNull(cache.Texture(), L"Release() must clear cached LUT texture");
 			Assert::AreEqual(epochBeforeRelease + 1ull, cache.DeviceEpoch(),
 				L"Release() must bump DeviceEpoch()");
+		}
+
+		// T2-P0-1 / T2-P1-1 / T4-P0-2: lost-device Ensure(nullptr) clears dangling handles and VramBytes() without UAF,
+		// 2-device D3D11 recreate bumps DeviceEpoch(), 4-thread concurrent reader/Ensure access is race-free, and
+		// PQ 2,324..10,000-nit non-knot + upper-face f=(1,0.5,1) + veil/toeKnee/partial-strength AP_LUT3D probes match analytic.
+		BEGIN_TEST_METHOD_ATTRIBUTE(T4_Cam16LutLostDeviceRecreateThreadSafetyAndPqUpperFaceProbes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(T4_Cam16LutLostDeviceRecreateThreadSafetyAndPqUpperFaceProbes)
+		{
+			AppearanceStage::Inputs inPq;
+			inPq.on = true;
+			inPq.signalPq = true;
+			inPq.sourceSdr = false;
+			inPq.sdrTargetNits = 203.0;
+			inPq.screenWhiteNits = 100.0;
+			inPq.strength = 0.82;
+			inPq.toeKnee = 0.25;
+			inPq.room.room = RoomLight::Room::Auto;
+			inPq.room.reflectNitsPerLux = 0.01;
+			inPq.room.maxBlackNits = 1.0;
+			inPq.recordAvailable = true;
+			inPq.record.valid = true;
+			inPq.record.smoothedLux = 60.0;
+			inPq.atCut = true;
+			Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, inPq.rgbToXyz));
+			RoomLight::Smoother smPq;
+			const AppearanceStage::Decision decPq = AppearanceStage::Decide(inPq, smPq);
+			Assert::IsTrue(decPq.active);
+
+			// 1. Lost-device Ensure(nullptr) after active bake + 2-device D3D11 recreate without UAF:
+			{
+				Cam16LutCache::Cache lostCache;
+				{
+					TargetLutGpuFixture dev1;
+					if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+						"T4_Cam16LutLostDeviceRecreateThreadSafetyAndPqUpperFaceProbes",
+						dev1.Create(), "WARP D3D11 libplacebo device unavailable"))
+						return;
+					Assert::IsNotNull(lostCache.Ensure(dev1.Gpu(), decPq.parameters, false, 10));
+					Assert::AreEqual(static_cast<size_t>(33u * 33u * 33u * 16u), lostCache.VramBytes());
+					const uint64_t ep1 = lostCache.DeviceEpoch();
+					// Simulate lost device: dev1 is about to be destroyed without Release(); Ensure(nullptr) must forget handles!
+					Assert::IsNull(lostCache.Ensure(nullptr, decPq.parameters, false, 10));
+					Assert::AreEqual(size_t{ 0 }, lostCache.VramBytes(), L"Ensure(nullptr) must zero VramBytes() immediately");
+					Assert::IsNull(lostCache.Texture());
+					Assert::AreEqual(ep1 + 1ull, lostCache.DeviceEpoch(), L"Ensure(nullptr) after active GPU must bump DeviceEpoch()");
+				}
+				// dev1 is now destroyed; Release() and subsequent recreate on dev2 must not dereference dead dev1 handles:
+				TargetLutGpuFixture dev2;
+				Assert::IsTrue(dev2.Create());
+				struct ScopedCacheRelease
+				{
+					Cam16LutCache::Cache* c = nullptr;
+					~ScopedCacheRelease() { if (c) c->Release(); }
+				} lostCacheGuard{ &lostCache };
+				const uint64_t epBeforeDev2 = lostCache.DeviceEpoch();
+				Assert::IsNotNull(lostCache.Ensure(dev2.Gpu(), decPq.parameters, false, 10));
+				Assert::AreEqual(epBeforeDev2, lostCache.DeviceEpoch());
+				Assert::AreEqual(2ull, lostCache.Rebuilds());
+
+				// 2. 4-thread concurrent reader + fallback stress smoke test on Cache mutex:
+				Cam16LutCache::Cache mtCache;
+				std::atomic<bool> startFlag{ false };
+				std::vector<std::thread> workers;
+				for (int t = 0; t < 4; ++t)
+				{
+					workers.emplace_back([&, t]() {
+						while (!startFlag.load(std::memory_order_acquire))
+							std::this_thread::yield();
+						for (int it = 0; it < 200; ++it)
+						{
+							if ((t + it) % 2 == 0)
+								(void)mtCache.Ensure(nullptr, decPq.parameters, false, 10);
+							else
+								mtCache.RecordFallback("concurrent fallback reason check");
+							const std::string reason = mtCache.LastFallbackReason();
+							const std::string suffix = mtCache.StatusSuffix();
+							Assert::IsTrue(reason.empty() || reason.find("LUT") != std::string::npos || reason.find("concurrent") != std::string::npos);
+							(void)suffix;
+							(void)mtCache.VramBytes();
+							(void)mtCache.DeviceEpoch();
+						}
+					});
+				}
+				startFlag.store(true, std::memory_order_release);
+				for (auto& w : workers)
+					w.join();
+				Assert::IsTrue(mtCache.LutFallbackCount() >= 400ull);
+
+				// 3. PQ 2,324..10,000-nit non-knot + upper-face f=(1.0, 0.5, 1.0) + veil/toeKnee/partial-strength AP_LUT3D probes:
+				pl_gpu gpu = dev2.Gpu();
+				struct ScopedPlDispatch
+				{
+					pl_dispatch dp = nullptr;
+					~ScopedPlDispatch() { if (dp) pl_dispatch_destroy(&dp); }
+				} dispatchGuard{ pl_dispatch_create(dev2.Log(), gpu) };
+				pl_dispatch dispatch = dispatchGuard.dp;
+				Assert::IsNotNull(dispatch);
+				const std::string fullShaderSrc = LoadBundledShader("vp_cam16_appearance.glsl");
+				const size_t glslStart = fullShaderSrc.find("#define AP_PQ_M1");
+				Assert::IsTrue(glslStart != std::string::npos);
+				const std::string coreGlslHeader =
+					"#define HOOKED_texOff(off) texelFetch(ap_in_px, ivec2(gl_GlobalInvocationID.x, 0), 0)\n" +
+					fullShaderSrc.substr(glslStart);
+				const char* const coreGlslBody = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.y == 0 && g.x < ap_px_count) {
+    imageStore(ap_out_px, g, hook());
+}
+)GLSL";
+				const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+				Assert::IsNotNull(fmt32);
+
+				std::vector<std::array<float, 3>> hiProbes = {
+					PqPixelFromNits(2324.0, 2324.0, 2324.0),
+					PqPixelFromNits(3500.0, 2800.0, 2400.0),
+					PqPixelFromNits(6000.0, 4500.0, 3100.0),
+					PqPixelFromNits(9200.0, 8800.0, 8500.0),
+					PqPixelFromNits(10000.0, 10000.0, 10000.0),
+					{ { 1.0f, 30.5f / 32.0f, 1.0f } },   // upper-face f = (1.0, 0.5, 1.0) in cell (31, 30, 31)
+					{ { 30.5f / 32.0f, 1.0f, 1.0f } },   // upper-face f = (0.5, 1.0, 1.0) in cell (30, 31, 31)
+					{ { 1.0f, 1.0f, 30.5f / 32.0f } },   // upper-face f = (1.0, 1.0, 0.5) in cell (31, 31, 30)
+					PqPixelFromNits(4.0, 3.0, 2.5),      // inside toeKnee + veil + partial strength
+					PqPixelFromNits(45.0, 30.0, 20.0)
+				};
+				pl_tex lutTex = lostCache.Ensure(gpu, decPq.parameters, false, 10);
+				Assert::IsNotNull(lutTex);
+
+				auto evalProbes = [&](float useLut) -> std::vector<std::array<float, 3>> {
+					const int count = static_cast<int>(hiProbes.size());
+					std::vector<float> inRgba(static_cast<size_t>(count) * 4u, 1.0f);
+					for (int i = 0; i < count; ++i)
+					{
+						inRgba[static_cast<size_t>(i) * 4u + 0] = hiProbes[static_cast<size_t>(i)][0];
+						inRgba[static_cast<size_t>(i) * 4u + 1] = hiProbes[static_cast<size_t>(i)][1];
+						inRgba[static_cast<size_t>(i) * 4u + 2] = hiProbes[static_cast<size_t>(i)][2];
+					}
+					pl_tex_params ip{}; ip.w = count; ip.h = 1; ip.format = fmt32; ip.sampleable = true; ip.initial_data = inRgba.data();
+					pl_tex_params op{}; op.w = count; op.h = 1; op.format = fmt32; op.storable = true; op.host_readable = true;
+					struct ScopedPlTex
+					{
+						pl_gpu g = nullptr;
+						pl_tex t = nullptr;
+						~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+					};
+					ScopedPlTex inTexGuard{ gpu, pl_tex_create(gpu, &ip) };
+					ScopedPlTex outTexGuard{ gpu, pl_tex_create(gpu, &op) };
+					pl_tex inTex = inTexGuard.t;
+					pl_tex outTex = outTexGuard.t;
+					Assert::IsNotNull(inTex);
+					Assert::IsNotNull(outTex);
+					std::vector<float> fvals(decPq.parameters.size());
+					std::vector<pl_shader_var> vars;
+					vars.reserve(decPq.parameters.size() + 2);
+					for (size_t i = 0; i < decPq.parameters.size(); ++i)
+					{
+						fvals[i] = static_cast<float>(decPq.parameters[i].second);
+						vars.push_back({ pl_var_float(decPq.parameters[i].first), &fvals[i], true });
+					}
+					vars.push_back({ pl_var_float("apx_use_lut"), &useLut, true });
+					vars.push_back({ pl_var_int("ap_px_count"), &count, true });
+					pl_shader_desc descs[3]{};
+					descs[0].desc.name = "AP_LUT3D"; descs[0].desc.type = PL_DESC_SAMPLED_TEX; descs[0].binding.object = lutTex;
+					descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP; descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+					descs[1].desc.name = "ap_in_px"; descs[1].desc.type = PL_DESC_SAMPLED_TEX; descs[1].binding.object = inTex;
+					descs[1].binding.address_mode = PL_TEX_ADDRESS_CLAMP; descs[1].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+					descs[2].desc.name = "ap_out_px"; descs[2].desc.type = PL_DESC_STORAGE_IMG;
+					descs[2].desc.access = PL_DESC_ACCESS_WRITEONLY; descs[2].binding.object = outTex;
+					pl_custom_shader cs{};
+					cs.description = "T4 PQ upper-face LUT accuracy probe";
+					cs.header = coreGlslHeader.c_str(); cs.body = coreGlslBody;
+					cs.descriptors = descs; cs.num_descriptors = 3;
+					cs.variables = vars.data(); cs.num_variables = static_cast<int>(vars.size());
+					cs.compute = true; cs.compute_group_size[0] = 64; cs.compute_group_size[1] = 1;
+					pl_shader sh = pl_dispatch_begin(dispatch);
+					Assert::IsTrue(pl_shader_custom(sh, &cs));
+					pl_dispatch_compute_params cp{}; cp.shader = &sh; cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+					Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+					std::vector<float> outRgba(inRgba.size(), 0.0f);
+					pl_tex_transfer_params dl{}; dl.tex = outTex; dl.ptr = outRgba.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					std::vector<std::array<float, 3>> res(static_cast<size_t>(count));
+					for (int i = 0; i < count; ++i)
+						res[static_cast<size_t>(i)] = { { outRgba[i * 4 + 0], outRgba[i * 4 + 1], outRgba[i * 4 + 2] } };
+					return res;
+				};
+
+				const auto refHi = evalProbes(0.0f);
+				const auto lutHi = evalProbes(1.0f);
+				AssertAllFinite(lutHi, L"T4 PQ upper-face LUT pass");
+				for (size_t i = 0; i < hiProbes.size(); ++i)
+					for (int c = 0; c < 3; ++c)
+						Assert::IsTrue(std::fabs(static_cast<double>(lutHi[i][c]) - refHi[i][c]) * 1023.0 <= 0.75,
+							(L"T4 PQ upper-face LUT vs analytic exceeded 0.75 code at probe " + std::to_wstring(i)).c_str());
+			}
+		}
+
+		// T1-P1-1 / T1-P0-1 / T1-P0-2: C^0-continuous !foundInRange highlight gamut-bisection blend across
+		// SDR BT.709 yellow highlights and HDR PQ BT.2020 golden-flame highlights (eliminating > 300-code cliffs
+		// while preserving peak-white neutrality < 1e-3f), plus live vp_cam16_appearance.glsl (apx_use_lut = 0)
+		// projective-pole and ba > 400.1 parity with baked kBakeHeaderGlsl.
+		BEGIN_TEST_METHOD_ATTRIBUTE(T1_P1_1_HighlightGamutBisectionC0ContinuityAndLiveBakePoleParity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(T1_P1_1_HighlightGamutBisectionC0ContinuityAndLiveBakePoleParity)
+		{
+			std::string cleanLog;
+			TargetLutGpuFixture fixture;
+			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
+				"T1_P1_1_HighlightGamutBisectionC0ContinuityAndLiveBakePoleParity",
+				fixture.Create(), "WARP D3D11 libplacebo device unavailable"))
+				return;
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			fixture.CaptureLog(&cleanLog);
+			pl_gpu gpu = fixture.Gpu();
+			AppearanceHook apHook(fixture);
+
+			// 1. SDR BT.709 yellow highlight ramp (1.0, 1.0, b) for b = 0.688..0.700 on dim 48-nit screen with veil > 0:
+			{
+				AppearanceStage::Inputs inSdr;
+				inSdr.on = true;
+				inSdr.strength = 1.0;
+				inSdr.sourceSdr = true;
+				inSdr.signalPq = false;
+				inSdr.outputGamma = 2.4;
+				inSdr.screenWhiteNits = 48.0;
+				inSdr.room.room = RoomLight::Room::Auto;
+				inSdr.room.reflectNitsPerLux = 0.04;
+				inSdr.room.maxBlackNits = 1.0;
+				inSdr.recordAvailable = true;
+				inSdr.record.valid = true;
+				inSdr.record.smoothedLux = 5.0;
+				RoomLight::Smoother smSdr;
+				const AppearanceStage::Decision dSdr = AppearanceStage::Decide(inSdr, smSdr);
+				Assert::IsTrue(dSdr.active && dSdr.uniforms.veil > 0.0f);
+				ApplyParameters(apHook.hook, dSdr.parameters);
+
+				const std::vector<std::array<float, 3>> sdrRamp = {
+					{ { 1.0f, 1.0f, 0.688f } },
+					{ { 1.0f, 1.0f, 0.690f } },
+					{ { 1.0f, 1.0f, 0.692f } },
+					{ { 1.0f, 1.0f, 0.694f } },
+					{ { 1.0f, 1.0f, 0.695f } },
+					{ { 1.0f, 1.0f, 0.696f } },
+					{ { 1.0f, 1.0f, 0.700f } }
+				};
+				const auto outSdr = RenderFloatPixels(fixture, apHook.hook, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24, sdrRamp);
+				AssertAllFinite(outSdr, L"T1-P1-1 SDR yellow highlight ramp");
+				for (size_t i = 0; i < sdrRamp.size(); ++i)
+				{
+					const auto ref = CpuReferenceAppearancePixel(inSdr, dSdr, { { sdrRamp[i][0], sdrRamp[i][1], sdrRamp[i][2] } });
+					for (int c = 0; c < 3; ++c)
+						Assert::AreEqual(ref[c], static_cast<double>(outSdr[i][c]), 2e-3);
+					if (i > 0)
+					{
+						for (int c = 0; c < 3; ++c)
+						{
+							const double stepCodes = std::fabs(static_cast<double>(outSdr[i][c]) - outSdr[i - 1][c]) * 1023.0;
+							Assert::IsTrue(stepCodes <= 15.0,
+								(L"T1-P1-1 SDR yellow highlight cliff at step " + std::to_wstring(i) +
+									L" ch " + std::to_wstring(c) + L": " + std::to_wstring(stepCodes) + L" codes").c_str());
+						}
+					}
+				}
+
+				// Peak white (1, 1, 1) under matched-Dim 48-nit screen with veil > 0 stays neutral (< 1e-3f):
+				AppearanceStage::Inputs inDim = inSdr;
+				inDim.room.reflectNitsPerLux = 0.2;
+				inDim.room.maxBlackNits = 5.0;
+				inDim.record.smoothedLux = std::sqrt((inDim.room.anchors.luxDark + AmbientAdapt::kLuxOffset) *
+					(inDim.room.anchors.luxLit + AmbientAdapt::kLuxOffset)) - AmbientAdapt::kLuxOffset;
+				RoomLight::Smoother smDim;
+				const AppearanceStage::Decision dDim = AppearanceStage::Decide(inDim, smDim);
+				ApplyParameters(apHook.hook, dDim.parameters);
+				const auto outWhite = RenderFloatPixels(fixture, apHook.hook, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24,
+					{ { { 1.0f, 1.0f, 1.0f } } });
+				Assert::IsTrue(std::fabs(outWhite[0][0] - outWhite[0][1]) < 1e-3f &&
+					std::fabs(outWhite[0][1] - outWhite[0][2]) < 1e-3f &&
+					std::fabs(outWhite[0][0] - 1.0f) < 2e-3f,
+					L"T1-P1-1 peak white (1,1,1) must remain neutral (< 1e-3f) without equi-energy cast");
+			}
+
+			// 2. HDR PQ BT.2020 golden-flame ramp across 7350..7500 nits (ref = 100, scr = 48, dark):
+			{
+				AppearanceStage::Inputs inPq;
+				inPq.on = true;
+				inPq.strength = 1.0;
+				inPq.signalPq = true;
+				inPq.sourceSdr = false;
+				inPq.sdrTargetNits = 100.0;
+				inPq.screenWhiteNits = 48.0;
+				inPq.room.room = RoomLight::Room::Cinema;
+				Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, inPq.rgbToXyz));
+				RoomLight::Smoother smPq;
+				const AppearanceStage::Decision dPq = AppearanceStage::Decide(inPq, smPq);
+				Assert::IsTrue(dPq.active);
+				ApplyParameters(apHook.hook, dPq.parameters);
+
+				static const double kFlameNits[] = { 7350.0, 7380.0, 7410.0, 7440.0, 7460.0, 7470.0, 7485.0, 7500.0 };
+				std::vector<std::array<float, 3>> pqRamp;
+				for (const double n : kFlameNits)
+					pqRamp.push_back(PqPixelFromNits(n, 0.75 * n, 0.10 * n));
+				const auto outPq = RenderFloatPixels(fixture, apHook.hook, PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_PQ, pqRamp);
+				AssertAllFinite(outPq, L"T1-P1-1 PQ golden-flame highlight ramp");
+				for (size_t i = 0; i < pqRamp.size(); ++i)
+				{
+					const auto ref = CpuReferenceAppearancePixel(inPq, dPq, { { pqRamp[i][0], pqRamp[i][1], pqRamp[i][2] } });
+					for (int c = 0; c < 3; ++c)
+						Assert::AreEqual(ref[c], static_cast<double>(outPq[i][c]), 2e-3);
+					if (i > 0)
+					{
+						for (int c = 0; c < 3; ++c)
+						{
+							const double stepCodes = std::fabs(static_cast<double>(outPq[i][c]) - outPq[i - 1][c]) * 1023.0;
+							Assert::IsTrue(stepCodes <= 15.0,
+								(L"T1-P1-1 PQ golden-flame cliff at step " + std::to_wstring(i) +
+									L" ch " + std::to_wstring(c) + L": " + std::to_wstring(stepCodes) + L" codes").c_str());
+						}
+					}
+				}
+			}
+
+			// 3. Live vp_cam16_appearance.glsl (apx_use_lut = 0) in RGBA32F compute vs baked kBakeHeaderGlsl on
+			// projective-pole (signed_den <= 0) and ba > 400.1 extreme knots (20-nit dark screen, apx_hunt_scale = 4.0):
+			{
+				struct ScopedPlDispatch
+				{
+					pl_dispatch dp = nullptr;
+					~ScopedPlDispatch() { if (dp) pl_dispatch_destroy(&dp); }
+				} dispatchGuard{ pl_dispatch_create(fixture.Log(), gpu) };
+				pl_dispatch dispatch = dispatchGuard.dp;
+				Assert::IsNotNull(dispatch);
+				struct ScopedPlTex
+				{
+					pl_gpu g = nullptr;
+					pl_tex t = nullptr;
+					~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+				};
+				const std::string fullShaderSrc = LoadBundledShader("vp_cam16_appearance.glsl");
+				const size_t glslStart = fullShaderSrc.find("#define AP_PQ_M1");
+				Assert::IsTrue(glslStart != std::string::npos);
+				const std::string coreGlslHeader =
+					"#define HOOKED_texOff(off) texelFetch(ap_in_px, ivec2(gl_GlobalInvocationID.x, 0), 0)\n" +
+					fullShaderSrc.substr(glslStart);
+				const char* const coreGlslBody = R"GLSL(
+ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+if (g.x < ap_px_count) {
+    if (g.y == 0) {
+        imageStore(ap_out_px, g, hook());
+    } else if (g.y == 1) {
+        ivec3 knotIdx = clamp(ivec3(round(HOOKED_texOff(0).rgb * 32.0)), ivec3(0), ivec3(32));
+        imageStore(ap_out_px, g, texelFetch(AP_LUT3D, knotIdx, 0));
+    }
+}
+)GLSL";
+				const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE | PL_FMT_CAP_HOST_READABLE));
+				Assert::IsNotNull(fmt32);
+
+				AppearanceStage::Inputs inPole;
+				inPole.on = true;
+				inPole.strength = 1.0;
+				inPole.signalPq = true;
+				inPole.sourceSdr = false;
+				inPole.sdrTargetNits = 100.0;
+				inPole.screenWhiteNits = 20.0;
+				inPole.room.room = RoomLight::Room::Cinema;
+				Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, inPole.rgbToXyz));
+				RoomLight::Smoother smPole;
+				AppearanceStage::Decision dPole = AppearanceStage::Decide(inPole, smPole);
+				for (auto& kv : dPole.parameters)
+					if (std::string(kv.first) == "apx_hunt_scale")
+						kv.second = 4.0;
+
+				Cam16LutCache::Cache poleCache;
+				struct ScopedCacheRelease
+				{
+					Cam16LutCache::Cache* c = nullptr;
+					~ScopedCacheRelease() { if (c) c->Release(); }
+				} poleCacheGuard{ &poleCache };
+				pl_tex lutTex = poleCache.Ensure(gpu, dPole.parameters, false, 10);
+				Assert::IsNotNull(lutTex);
+
+				static const int kKnots[][3] = {
+					{ 0, 0, 32 },    // projective-pole crossing (signed_den < 0)
+					{ 16, 0, 32 },   // projective-pole crossing (signed_den < 0)
+					{ 24, 0, 32 },   // projective-pole crossing (signed_den < 0)
+					{ 30, 0, 32 },   // ba = 3719.7 > 400.1 decompression asymptote
+					{ 31, 0, 32 }    // ba = 484.2 > 400.1 decompression asymptote
+				};
+				const int count = static_cast<int>(sizeof(kKnots) / sizeof(kKnots[0]));
+				std::vector<float> inRgba(static_cast<size_t>(count) * 4u, 1.0f);
+				for (int i = 0; i < count; ++i)
+				{
+					inRgba[static_cast<size_t>(i) * 4u + 0] = static_cast<float>(kKnots[i][0]) / 32.0f;
+					inRgba[static_cast<size_t>(i) * 4u + 1] = static_cast<float>(kKnots[i][1]) / 32.0f;
+					inRgba[static_cast<size_t>(i) * 4u + 2] = static_cast<float>(kKnots[i][2]) / 32.0f;
+				}
+				pl_tex_params ip{}; ip.w = count; ip.h = 1; ip.format = fmt32; ip.sampleable = true; ip.initial_data = inRgba.data();
+				pl_tex_params op{}; op.w = count; op.h = 2; op.format = fmt32; op.storable = true; op.host_readable = true;
+				ScopedPlTex inTexGuard{ gpu, pl_tex_create(gpu, &ip) };
+				ScopedPlTex outTexGuard{ gpu, pl_tex_create(gpu, &op) };
+				pl_tex inTex = inTexGuard.t;
+				pl_tex outTex = outTexGuard.t;
+				Assert::IsNotNull(inTex);
+				Assert::IsNotNull(outTex);
+				float useLutZero = 0.0f;
+				std::vector<float> fvals(dPole.parameters.size());
+				std::vector<pl_shader_var> vars;
+				vars.reserve(dPole.parameters.size() + 2);
+				for (size_t i = 0; i < dPole.parameters.size(); ++i)
+				{
+					fvals[i] = static_cast<float>(dPole.parameters[i].second);
+					vars.push_back({ pl_var_float(dPole.parameters[i].first), &fvals[i], true });
+				}
+				vars.push_back({ pl_var_float("apx_use_lut"), &useLutZero, true });
+				vars.push_back({ pl_var_int("ap_px_count"), &count, true });
+				pl_shader_desc descs[3]{};
+				descs[0].desc.name = "AP_LUT3D"; descs[0].desc.type = PL_DESC_SAMPLED_TEX; descs[0].binding.object = lutTex;
+				descs[0].binding.address_mode = PL_TEX_ADDRESS_CLAMP; descs[0].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[1].desc.name = "ap_in_px"; descs[1].desc.type = PL_DESC_SAMPLED_TEX; descs[1].binding.object = inTex;
+				descs[1].binding.address_mode = PL_TEX_ADDRESS_CLAMP; descs[1].binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+				descs[2].desc.name = "ap_out_px"; descs[2].desc.type = PL_DESC_STORAGE_IMG;
+				descs[2].desc.access = PL_DESC_ACCESS_WRITEONLY; descs[2].binding.object = outTex;
+				pl_custom_shader cs{};
+				cs.description = "T1-P0-1/2 live vs baked pole & asymptote parity";
+				cs.header = coreGlslHeader.c_str(); cs.body = coreGlslBody;
+				cs.descriptors = descs; cs.num_descriptors = 3;
+				cs.variables = vars.data(); cs.num_variables = static_cast<int>(vars.size());
+				cs.compute = true; cs.compute_group_size[0] = 32; cs.compute_group_size[1] = 2;
+				pl_shader sh = pl_dispatch_begin(dispatch);
+				Assert::IsTrue(pl_shader_custom(sh, &cs));
+				pl_dispatch_compute_params cp{}; cp.shader = &sh; cp.dispatch_size[0] = 1; cp.dispatch_size[1] = 1; cp.dispatch_size[2] = 1;
+				Assert::IsTrue(pl_dispatch_compute(dispatch, &cp));
+				std::vector<float> outRgba(static_cast<size_t>(count) * 2u * 4u, 0.0f);
+				pl_tex_transfer_params dl{}; dl.tex = outTex; dl.ptr = outRgba.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+				for (int i = 0; i < count; ++i)
+				{
+					const auto cpuRef = CpuReferenceAppearancePixel(inPole, dPole,
+						{ { inRgba[i * 4 + 0], inRgba[i * 4 + 1], inRgba[i * 4 + 2] } }, -1.0, false, 4.0);
+					for (int c = 0; c < 3; ++c)
+					{
+						const float liveVal = outRgba[static_cast<size_t>(i) * 4u + static_cast<size_t>(c)];
+						const float bakedVal = outRgba[static_cast<size_t>(count + i) * 4u + static_cast<size_t>(c)];
+						Assert::IsTrue(std::isfinite(liveVal) && std::isfinite(bakedVal),
+							L"live vp_cam16_appearance.glsl and baked kBakeHeaderGlsl must both stay finite on pole/asymptote knots");
+						Assert::AreEqual(static_cast<double>(bakedVal), static_cast<double>(liveVal), 1e-4,
+							L"live vp_cam16_appearance.glsl (apx_use_lut=0) must match baked kBakeHeaderGlsl on pole/asymptote knots");
+						Assert::AreEqual(cpuRef[c], static_cast<double>(liveVal), 2e-3);
+					}
+				}
+
+				// 4. Upstream non-finite RGB firewall (qNaN, +Inf, -Inf) on both live (apx_use_lut=0) and LUT (apx_use_lut=1) paths:
+				const float qnanF = std::numeric_limits<float>::quiet_NaN();
+				const float pinfF = std::numeric_limits<float>::infinity();
+				const float ninfF = -std::numeric_limits<float>::infinity();
+				const float nonFiniteIn[12] = {
+					qnanF, 0.50f, 0.50f, 0.73f,
+					pinfF, 0.25f, ninfF, 0.42f,
+					ninfF, ninfF, ninfF, 0.91f
+				};
+				const int nfCount = 3;
+				pl_tex_params nfIp{}; nfIp.w = nfCount; nfIp.h = 1; nfIp.format = fmt32; nfIp.sampleable = true; nfIp.initial_data = nonFiniteIn;
+				pl_tex_params nfOp{}; nfOp.w = nfCount; nfOp.h = 2; nfOp.format = fmt32; nfOp.storable = true; nfOp.host_readable = true;
+				ScopedPlTex nfInTexGuard{ gpu, pl_tex_create(gpu, &nfIp) };
+				ScopedPlTex nfOutTexGuard{ gpu, pl_tex_create(gpu, &nfOp) };
+				pl_tex nfInTex = nfInTexGuard.t;
+				pl_tex nfOutTex = nfOutTexGuard.t;
+				Assert::IsTrue(nfInTex != nullptr && nfOutTex != nullptr);
+				for (const float useLutFlag : { 0.0f, 1.0f })
+				{
+					float useLutCur = useLutFlag;
+					std::vector<pl_shader_var> nfVars;
+					nfVars.reserve(dPole.parameters.size() + 2);
+					for (size_t i = 0; i < dPole.parameters.size(); ++i)
+						nfVars.push_back({ pl_var_float(dPole.parameters[i].first), &fvals[i], true });
+					nfVars.push_back({ pl_var_float("apx_use_lut"), &useLutCur, true });
+					nfVars.push_back({ pl_var_int("ap_px_count"), const_cast<int*>(&nfCount), true });
+					pl_shader_desc nfDescs[3] = { descs[0], descs[1], descs[2] };
+					nfDescs[1].binding.object = nfInTex;
+					nfDescs[2].binding.object = nfOutTex;
+					pl_custom_shader nfCs = cs;
+					nfCs.description = "upstream non-finite RGB firewall check";
+					nfCs.descriptors = nfDescs;
+					nfCs.variables = nfVars.data();
+					nfCs.num_variables = static_cast<int>(nfVars.size());
+					pl_shader nfSh = pl_dispatch_begin(dispatch);
+					Assert::IsTrue(pl_shader_custom(nfSh, &nfCs));
+					pl_dispatch_compute_params nfCp{}; nfCp.shader = &nfSh; nfCp.dispatch_size[0] = 1; nfCp.dispatch_size[1] = 1; nfCp.dispatch_size[2] = 1;
+					Assert::IsTrue(pl_dispatch_compute(dispatch, &nfCp));
+					float nfOut[24] = {};
+					pl_tex_transfer_params nfDl{}; nfDl.tex = nfOutTex; nfDl.ptr = nfOut;
+					Assert::IsTrue(pl_tex_download(gpu, &nfDl));
+					for (int i = 0; i < nfCount; ++i)
+					{
+						const auto expected = CpuReferenceAppearancePixel(inPole, dPole,
+							{ { nonFiniteIn[i * 4 + 0], nonFiniteIn[i * 4 + 1], nonFiniteIn[i * 4 + 2] } }, -1.0, false, 4.0);
+						for (int c = 0; c < 3; ++c)
+						{
+							const float got = nfOut[i * 4 + c];
+							Assert::IsTrue(std::isfinite(got), L"ap_sanitize_finite3 must block non-finite RGB channels");
+							Assert::AreEqual(expected[c], static_cast<double>(got), 2e-3);
+						}
+						Assert::AreEqual(nonFiniteIn[i * 4 + 3], nfOut[i * 4 + 3], 1e-6f, L"alpha channel must remain untouched");
+					}
+				}
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
 	};
 }

@@ -605,5 +605,55 @@ namespace OutputDepthPolicyTestsNs
 			Assert::AreEqual(uint64_t{ 1000 }, uncachedFake.calls,
 				L"Negative control: uncached per-frame queries hit the backend 1,000 times vs 1 cached");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04TrimmedParseModeCappedLinkComparisonAndAbove10BitIntegerNotice)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04TrimmedParseModeCappedLinkComparisonAndAbove10BitIntegerNotice)
+		{
+			// 1. ParseMode trims surrounding ASCII whitespace while still rejecting unrecognized tokens.
+			bool recognized = false;
+			Assert::IsTrue(ParseMode("  10 \t\r\n", &recognized) == OutputDepthMode::Bits10 && recognized);
+			Assert::IsTrue(ParseMode(" \tAUTO ", &recognized) == OutputDepthMode::Auto && recognized);
+			Assert::IsTrue(ParseMode(" 12 ", &recognized) == OutputDepthMode::Bits12 && recognized);
+			Assert::IsTrue(ParseMode("   ", &recognized) == OutputDepthMode::Auto && recognized);
+			Assert::IsTrue(ParseMode(" 10x ", &recognized) == OutputDepthMode::Auto && !recognized,
+				L"Negative control: trailing garbage after trimming must remain unrecognized");
+
+			const LinkDepthResult link8 = MakeOkLink(NvBpcCode::Bpc8);
+			const LinkDepthResult link10 = MakeOkLink(NvBpcCode::Bpc10);
+			const LinkDepthResult link12 = MakeOkLink(NvBpcCode::Bpc12);
+
+			// 2. Manual 12-bit capped to 10-bit swapchain on a 10-bit HDMI link has effectiveColorDepth == linkBpc (10):
+			//    must NOT falsely warn "driver may truncate/dither", while still surfacing swapchain cap notice.
+			const OutputDepthDecision cappedMatchesLink = Resolve(OutputDepthMode::Bits12, link10, 10, false);
+			Assert::AreEqual(10, cappedMatchesLink.effectiveColorDepth);
+			Assert::IsTrue(cappedMatchesLink.cappedToSwapchain && cappedMatchesLink.hasMismatchNotice);
+			Assert::IsTrue(cappedMatchesLink.mismatchNotice.find("truncate/dither") == std::string::npos,
+				L"DITH-P2-02: effective 10-bit matching 10-bit link must not warn driver may truncate/dither");
+			Assert::IsTrue(cappedMatchesLink.mismatchNotice.find("matches 10-bit HDMI link") != std::string::npos);
+
+			// 3. Manual 12-bit capped to 8-bit swapchain on a 10-bit HDMI link has effectiveColorDepth (8) < linkBpc (10):
+			//    must describe below-link swapchain cap rather than truncation.
+			const OutputDepthDecision cappedBelowLink = Resolve(OutputDepthMode::Bits12, link10, 8, false);
+			Assert::AreEqual(8, cappedBelowLink.effectiveColorDepth);
+			Assert::IsTrue(cappedBelowLink.cappedToSwapchain && cappedBelowLink.hasMismatchNotice);
+			Assert::IsTrue(cappedBelowLink.mismatchNotice.find("truncate/dither") == std::string::npos);
+			Assert::IsTrue(cappedBelowLink.mismatchNotice.find("below HDMI link depth") != std::string::npos);
+
+			// Positive control: Manual 12-bit capped to 10-bit swapchain on an 8-bit HDMI link has effective (10) > link (8),
+			// so truncation/dithering warning IS accurate and present.
+			const OutputDepthDecision cappedAboveLink = Resolve(OutputDepthMode::Bits12, link8, 10, false);
+			Assert::AreEqual(10, cappedAboveLink.effectiveColorDepth);
+			Assert::IsTrue(cappedAboveLink.hasMismatchNotice);
+			Assert::IsTrue(cappedAboveLink.mismatchNotice.find("driver may truncate/dither") != std::string::npos);
+
+			// 4. Integer container > 10-bit (12-bit integer surface) exceeds SigmaDeltaDomain's 8/10-bit support and must emit a notice.
+			const OutputDepthDecision auto12Int = Resolve(OutputDepthMode::Auto, link12, 12, false);
+			Assert::AreEqual(12, auto12Int.effectiveColorDepth);
+			Assert::IsTrue(auto12Int.hasMismatchNotice,
+				L"DITH-P2-02: 12-bit integer output exceeds sigma-delta 8/10-bit domain and must raise hasMismatchNotice");
+			Assert::IsTrue(auto12Int.mismatchNotice.find("8/10-bit") != std::string::npos);
+		}
 	};
 }

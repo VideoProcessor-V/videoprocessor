@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -92,6 +93,62 @@ namespace Tests
 						s += inv[r][k] * DvMath::kLmsToIctcp[k][c];
 					Assert::IsTrue(std::fabs(s - (r == c ? 1.0 : 0.0)) < 1e-12);
 				}
+		}
+
+		TEST_METHOD(NonFinitePqConversionsReturnBoundedFiniteValues)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			// Negative control: unguarded pre-T2-01 formulas propagate NaN.
+			Assert::IsTrue(std::isnan(OldPqFromNits(nan)));
+			Assert::IsTrue(std::isnan(OldNitsFromPq(nan)));
+
+			Assert::IsTrue(SameBits(DvMath::PqFromNits(nan), DvMath::PqFromNits(0.0)));
+			Assert::IsTrue(SameBits(DvMath::PqFromNits(-inf), DvMath::PqFromNits(0.0)));
+			Assert::IsTrue(std::isfinite(DvMath::PqFromNits(inf)) && DvMath::PqFromNits(inf) > 1.0);
+			Assert::AreEqual(0.0, DvMath::NitsFromPq(nan), 0.0);
+			Assert::AreEqual(0.0, DvMath::NitsFromPq(-inf), 0.0);
+			Assert::IsTrue(std::isfinite(DvMath::NitsFromPq(inf)) && DvMath::NitsFromPq(inf) > 10000.0);
+		}
+
+		TEST_METHOD(RgbToXyzAndLuminanceWeightsRejectNonFiniteAndOutOfTriangleWhite)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double sentinel[3][3] = {
+				{ 7.0, 8.0, 9.0 },
+				{ 4.0, 5.0, 6.0 },
+				{ 1.0, 2.0, 3.0 },
+			};
+			double m[3][3];
+			std::memcpy(m, sentinel, sizeof(m));
+
+			// Valid BT.709 succeeds and produces strictly positive Y row summing to 1.0.
+			double validM[3][3]{};
+			Assert::IsTrue(DvMath::RgbToXyz(DvMath::kBt709Red, DvMath::kBt709Green, DvMath::kBt709Blue, DvMath::kD65, validM));
+			Assert::IsTrue(validM[1][0] > 0.0 && validM[1][1] > 0.0 && validM[1][2] > 0.0);
+			Assert::AreEqual(1.0, validM[1][0] + validM[1][1] + validM[1][2], 1e-12);
+
+			// Out-of-triangle white point (outside BT.709 R-G-B simplex -> negative S_c) must return false without mutating m.
+			const double outWhite[2] = { 0.80, 0.25 };
+			Assert::IsFalse(DvMath::RgbToXyz(DvMath::kBt709Red, DvMath::kBt709Green, DvMath::kBt709Blue, outWhite, m));
+			Assert::AreEqual(0, std::memcmp(m, sentinel, sizeof(m)));
+
+			// Non-finite chromaticity must also return false without mutating m.
+			const double nanRed[2] = { nan, 0.33 };
+			Assert::IsFalse(DvMath::RgbToXyz(nanRed, DvMath::kBt709Green, DvMath::kBt709Blue, DvMath::kD65, m));
+			Assert::AreEqual(0, std::memcmp(m, sentinel, sizeof(m)));
+
+			// LuminanceWeights falls back to BT.709 (0.2126, 0.7152, 0.0722) on out-of-triangle white or NaN input.
+			double kr = -1.0, kg = -1.0, kb = -1.0;
+			DolbyVisionTrims::LuminanceWeights(DvMath::kBt709Red, DvMath::kBt709Green, DvMath::kBt709Blue, outWhite, kr, kg, kb);
+			Assert::AreEqual(0.2126, kr, 0.0);
+			Assert::AreEqual(0.7152, kg, 0.0);
+			Assert::AreEqual(0.0722, kb, 0.0);
+			DolbyVisionTrims::LuminanceWeights(nanRed, DvMath::kBt709Green, DvMath::kBt709Blue, DvMath::kD65, kr, kg, kb);
+			Assert::AreEqual(0.2126, kr, 0.0);
+			Assert::AreEqual(0.7152, kg, 0.0);
+			Assert::AreEqual(0.0722, kb, 0.0);
 		}
 	};
 }

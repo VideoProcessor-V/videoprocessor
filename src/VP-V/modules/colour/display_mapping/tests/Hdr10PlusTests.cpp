@@ -1564,7 +1564,7 @@ namespace Tests
 			Assert::IsTrue(regOff.engaged.empty());
 
 			// Mandatory in-test negative control: flipping ONLY hdr10PlusEnabled -> true on the exact same
-			// Frame/SceneDescriptor/colorMapParams switches to pl_tone_map_st2094_40 and populates status!
+			// Frame/SceneDescriptor/colorMapParams switches to Hdr10PlusCurve::Function() and populates status!
 			HostRegistry regOn;
 			DvHostStage stageOn(NoShadersLoader(), regOn.Engage(), regOn.Release());
 			pl_color_map_params cmapOn = pl_color_map_default_params;
@@ -1578,8 +1578,14 @@ namespace Tests
 			};
 			stageOn.PrepareToneAndTrims(frameOn, cmapOn, templates, trimsWanted, trimsParams);
 
-			Assert::IsTrue(cmapOn.tone_mapping_function == &pl_tone_map_st2094_40,
-				L"Negative control: hdr10PlusEnabled == true must switch tone_mapping_function to pl_tone_map_st2094_40");
+			Assert::IsTrue(cmapOn.tone_mapping_function == &Hdr10PlusCurve::Function(),
+				L"Negative control: hdr10PlusEnabled == true must switch tone_mapping_function to Hdr10PlusCurve::Function()");
+			Assert::IsTrue(cmapOn.tone_mapping_function != &pl_tone_map_st2094_40,
+				L"T2-01: hdr10PlusEnabled == true must not leave libplacebo's built-in pl_tone_map_st2094_40 active");
+			Assert::AreEqual(
+				static_cast<int>(Hdr10PlusCurve::ChooseLutSize(stageOn.LastHdr10PlusCurve()).size),
+				cmapOn.lut_size,
+				L"T2-01: hdr10PlusEnabled == true must apply ChooseLutSize to cmapOn.lut_size");
 			Assert::IsTrue(stageOn.Hdr10PlusToneRunning());
 			Assert::IsTrue(stageOn.Hdr10PlusStatus().find("ST 2094-40") != std::string::npos);
 			Assert::IsFalse(stageOn.LastHdr10PlusCurve().identity);
@@ -1719,6 +1725,367 @@ namespace Tests
 			// Positive control: positive targetLuma passes ValidateOotf.
 			zeroTarget.targetLuma = 400.0f;
 			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(zeroTarget, &reason));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ParseT35AndValidateMetadataRejectZeroTargetLumaWhenToneMappingActive)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ParseT35AndValidateMetadataRejectZeroTargetLumaWhenToneMappingActive)
+		{
+			// T3-05: SMPTE ST 2094-40 Annex A forbids tone_mapping_flag == 1 when
+			// targeted_system_display_maximum_luminance == 0, while allowing targetMaxLuma == 0
+			// when tone_mapping_flag == 0 across all windows.
+			T35PayloadSpec spec;
+			spec.numWindows = 1u;
+			spec.targetMaxLumaNits = 0u;
+			T35WindowSpec win;
+			win.toneMapping = true;
+			win.kneeXRaw = 819u;
+			win.kneeYRaw = 1024u;
+			win.bezierAnchorsRaw = { 300u, 600u, 850u };
+			spec.windows = { win };
+
+			const Hdr10PlusMetadata sentinel = MakeSentinelMetadata();
+			{
+				const std::vector<uint8_t> badBytes = EncodeT35Payload(spec);
+				Hdr10PlusMetadata out = sentinel;
+				Hdr10PlusParser::ParseStatus st;
+				Assert::IsFalse(Hdr10PlusParser::ParseT35(badBytes.data(), badBytes.size(), out, &st),
+					L"ParseT35 must reject tone_mapping_flag == 1 when targetMaxLuma == 0");
+				Assert::IsTrue(st.error == Hdr10PlusParser::Error::OutOfRangeValue);
+				Assert::IsFalse(st.reason.empty());
+				AssertMetadataExactEqual(sentinel, out, L"ParseT35 zero targetMaxLuma with tone_mapping_flag == 1 must not mutate out");
+			}
+
+			// Multi-window check: window 0 has tone_mapping_flag == 0, window 1 has tone_mapping_flag == 1 -> still rejected.
+			{
+				T35PayloadSpec multi = spec;
+				multi.numWindows = 2u;
+				T35WindowSpec w0 = win;
+				w0.toneMapping = false;
+				w0.bezierAnchorsRaw.clear();
+				multi.windows = { w0, win };
+				const std::vector<uint8_t> badMultiBytes = EncodeT35Payload(multi);
+				Hdr10PlusMetadata out = sentinel;
+				Hdr10PlusParser::ParseStatus st;
+				Assert::IsFalse(Hdr10PlusParser::ParseT35(badMultiBytes.data(), badMultiBytes.size(), out, &st),
+					L"ParseT35 must reject tone_mapping_flag == 1 on secondary window when targetMaxLuma == 0");
+				Assert::IsTrue(st.error == Hdr10PlusParser::Error::OutOfRangeValue);
+				AssertMetadataExactEqual(sentinel, out, L"ParseT35 multi-window rejection must not mutate out");
+			}
+
+			// Struct-level ValidateMetadata check for LAV/side-data path.
+			{
+				Hdr10PlusMetadata meta = sentinel;
+				meta.toneMapping = true;
+				meta.targetedSystemDisplayMaximumLuminance = 0.0;
+				Hdr10PlusParser::ParseStatus vs;
+				Assert::IsFalse(Hdr10PlusParser::ValidateMetadata(meta, &vs),
+					L"ValidateMetadata must reject toneMapping == true with targetedSystemDisplayMaximumLuminance == 0");
+				Assert::IsTrue(vs.error == Hdr10PlusParser::Error::OutOfRangeValue);
+				Assert::IsFalse(vs.reason.empty());
+			}
+
+			// Same-input negative/positive controls:
+			//   (a) targetMaxLuma == 0 with tone_mapping_flag == 0 (distribution-only payload) is valid.
+			//   (b) targetMaxLuma == 400 with tone_mapping_flag == 1 is valid.
+			{
+				T35PayloadSpec noTmSpec = spec;
+				noTmSpec.windows[0].toneMapping = false;
+				noTmSpec.windows[0].bezierAnchorsRaw.clear();
+				const std::vector<uint8_t> okNoTmBytes = EncodeT35Payload(noTmSpec);
+				Hdr10PlusMetadata decodedNoTm;
+				Hdr10PlusParser::ParseStatus stNoTm;
+				Assert::IsTrue(Hdr10PlusParser::ParseT35(okNoTmBytes.data(), okNoTmBytes.size(), decodedNoTm, &stNoTm),
+					L"Control: targetMaxLuma == 0 with tone_mapping_flag == 0 must parse cleanly");
+				Assert::IsFalse(decodedNoTm.toneMapping);
+				Assert::AreEqual(0.0, decodedNoTm.targetedSystemDisplayMaximumLuminance, 0.0);
+				Assert::IsTrue(Hdr10PlusParser::ValidateMetadata(decodedNoTm));
+
+				T35PayloadSpec posTargetSpec = spec;
+				posTargetSpec.targetMaxLumaNits = 400u;
+				const std::vector<uint8_t> okPosBytes = EncodeT35Payload(posTargetSpec);
+				Hdr10PlusMetadata decodedPos;
+				Hdr10PlusParser::ParseStatus stPos;
+				Assert::IsTrue(Hdr10PlusParser::ParseT35(okPosBytes.data(), okPosBytes.size(), decodedPos, &stPos),
+					L"Control: targetMaxLuma == 400 with tone_mapping_flag == 1 must parse cleanly");
+				Assert::IsTrue(decodedPos.toneMapping);
+				Assert::IsTrue(Hdr10PlusParser::ValidateMetadata(decodedPos));
+			}
+		}
+		BEGIN_TEST_METHOD_ATTRIBUTE(AboveTargetAdaptationPreservesConcavityC1AndLinearKneeOneBoundary)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AboveTargetAdaptationPreservesConcavityC1AndLinearKneeOneBoundary)
+		{
+			// T3-01A: Concave C1 Basis OOTF (S = 4000, T = 400, 1:1 linear below 100-nit knee:
+			// kneeX = 0.025, kneeY = 0.25, M = 15 anchors / degree N = 16, exact C1 P[1] = 13/16 = 0.8125).
+			// For every T <= D < S, physical Bernstein span weighting wSpan must:
+			//   - never expand highlights above 1:1 linear luminance (MapNits(L) <= L),
+			//   - remain monotonically non-decreasing in both L and D,
+			//   - preserve C1 slope continuity at kneeX, and
+			//   - approach linear identity smoothly as D -> S.
+			SceneHdr10PlusOotf concaveC1;
+			concaveC1.present = true;
+			concaveC1.targetLuma = 400.0f;
+			concaveC1.kneeX = 0.025f;
+			concaveC1.kneeY = 0.25f;
+			concaveC1.numAnchors = 15u;
+			const double kxF = static_cast<double>(concaveC1.kneeX);
+			const double kyF = static_cast<double>(concaveC1.kneeY);
+			const double p1ExactC1 = ((kyF / kxF) * ((1.0 - kxF) / (1.0 - kyF))) / 16.0;
+			concaveC1.anchors[0] = static_cast<float>(p1ExactC1);
+			for (uint8_t i = 1; i < 15u; ++i)
+			{
+				const double rem = static_cast<double>(15u - i) / 15.0;
+				concaveC1.anchors[i] = static_cast<float>(1.0 - (1.0 - p1ExactC1) * rem * rem);
+			}
+			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(concaveC1));
+
+			const double displayPeaks[7] = { 400.0, 600.0, 800.0, 1000.0, 1500.0, 2500.0, 3999.0 };
+			Hdr10PlusCurve::Curve curves[7];
+			for (int d = 0; d < 7; ++d)
+			{
+				curves[d] = Hdr10PlusCurve::Build(0.0, 4000.0, &concaveC1, 0.0, displayPeaks[d]);
+				Assert::IsTrue(curves[d].metadataValid);
+				Assert::IsTrue(curves[d].usedTransmittedOotf);
+
+				const double eps = 1e-7;
+				const double fk = curves[d].EvaluateOotf(curves[d].kneeX);
+				const double leftSlope = (fk - curves[d].EvaluateOotf(curves[d].kneeX - eps)) / eps;
+				const double rightSlope = (curves[d].EvaluateOotf(curves[d].kneeX + eps) - fk) / eps;
+				Assert::AreEqual(1.0, rightSlope / leftSlope, 1e-3,
+					L"T3-01: D >= T adaptation must preserve C1 slope continuity at the knee");
+			}
+
+			for (int step = 1; step <= 200; ++step)
+			{
+				const double L = 4000.0 * static_cast<double>(step) / 200.0;
+				const double Lprev = 4000.0 * static_cast<double>(step - 1) / 200.0;
+				for (int d = 0; d < 7; ++d)
+				{
+					const double outL = curves[d].MapNits(L);
+					Assert::IsTrue(outL <= L + 1e-5,
+						L"T3-01: Concave Basis OOTF adapted to D > T must never expand luminance above 1:1 input");
+					Assert::IsTrue(outL >= curves[d].MapNits(Lprev) - 1e-9,
+						L"T3-01: Adapted curve must remain monotonic in L_in");
+					if (d > 0)
+					{
+						Assert::IsTrue(outL >= curves[d - 1].MapNits(L) - 1e-9,
+							L"T3-01: Adapted luminance must be monotonically non-decreasing in display peak D");
+					}
+				}
+			}
+
+			// Same-input negative control for T3-01A: mixing normalized Bezier anchors directly with raw
+			// w = (S - D) / (S - T) (without physical span ratio wSpan) inflates 300 nits to > 450 nits at D = 1000!
+			{
+				const double wRaw = (4000.0 - 1000.0) / (4000.0 - 400.0);
+				double unscaledAnchors[15] = {};
+				for (uint8_t i = 0; i < 15u; ++i)
+				{
+					const double linA = static_cast<double>(i + 1u) / 16.0;
+					unscaledAnchors[i] = linA + (static_cast<double>(concaveC1.anchors[i]) - linA) * wRaw;
+				}
+				const double x300 = 300.0 / 4000.0;
+				const double u300 = (x300 - curves[3].kneeX) / (1.0 - curves[3].kneeX);
+				const double rawMixOut300 = 1000.0 * (curves[3].kneeY +
+					(1.0 - curves[3].kneeY) * Hdr10PlusCurve::EvaluateBezier(u300, unscaledAnchors, 15u));
+				Assert::IsTrue(rawMixOut300 > 450.0,
+					L"Negative control: raw-w normalized anchor mix expands 300-nit input above 450 nits");
+				Assert::IsTrue(curves[3].MapNits(300.0) <= 300.0,
+					L"Patched wSpan adaptation keeps 300-nit input <= 300 nits on 1000-nit display");
+			}
+
+			// D -> S convergence to linear identity.
+			const Hdr10PlusCurve::Curve nearIdentity = Hdr10PlusCurve::Build(0.0, 4000.0, &concaveC1, 0.0, 3999.99);
+			Assert::AreEqual(1200.0, nearIdentity.MapNits(1200.0), 0.05,
+				L"T3-01: D -> S must converge smoothly to linear 1:1 identity");
+
+			// T3-01B: Legal (kneeX == 1.0, kneeY == 1.0) linear OOTF at D > T must NOT lower kneeY < 1.0
+			// while leaving kneeX == 1.0 (eliminating the +583 cd/m^2 C0 cliff at x = 1).
+			SceneHdr10PlusOotf linearKneeOne;
+			linearKneeOne.present = true;
+			linearKneeOne.targetLuma = 400.0f;
+			linearKneeOne.kneeX = 1.0f;
+			linearKneeOne.kneeY = 1.0f;
+			linearKneeOne.numAnchors = 3u;
+			linearKneeOne.anchors[0] = 0.25f;
+			linearKneeOne.anchors[1] = 0.50f;
+			linearKneeOne.anchors[2] = 0.75f;
+			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(linearKneeOne));
+
+			const Hdr10PlusCurve::Curve cKneeOne = Hdr10PlusCurve::Build(0.0, 4000.0, &linearKneeOne, 0.0, 1000.0);
+			Assert::AreEqual(1.0, cKneeOne.kneeX, 0.0);
+			Assert::AreEqual(1.0, cKneeOne.kneeY, 0.0);
+			const double nearPeakNits = cKneeOne.MapNits(4000.0 * (1.0 - 1e-6));
+			const double atPeakNits = cKneeOne.MapNits(4000.0);
+			Assert::AreEqual(1000.0, atPeakNits, 1e-9);
+			Assert::IsTrue(std::fabs(atPeakNits - nearPeakNits) < 1e-2,
+				L"T3-01: Legal (kneeX=1, kneeY=1) OOTF must remain C0-continuous at scene peak under D > T");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BelowTargetAdaptationMatchesZeroKneeLimitContinuously)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BelowTargetAdaptationMatchesZeroKneeLimitContinuously)
+		{
+			// T3-02: Pure-Bezier OOTF (kneeX == 0, kneeY == 0) adapted to D < T must match the
+			// continuous kx -> 0+ limit (where ky / kx -> degree * P[1]_basis), rather than collapsing
+			// BezierIntercept to 1 / degree.
+			SceneHdr10PlusOotf zeroKnee;
+			zeroKnee.present = true;
+			zeroKnee.targetLuma = 400.0f;
+			zeroKnee.kneeX = 0.0f;
+			zeroKnee.kneeY = 0.0f;
+			zeroKnee.numAnchors = 15u;
+			zeroKnee.anchors[0] = 0.625f; // initial slope at T=400 on S=4000: (400 / 4000) * 16 * 0.625 = 1.0 (1:1)
+			for (uint8_t i = 1; i < 15u; ++i)
+			{
+				const double rem = static_cast<double>(15u - i) / 15.0;
+				zeroKnee.anchors[i] = static_cast<float>(1.0 - (1.0 - 0.625) * rem * rem);
+			}
+
+			SceneHdr10PlusOotf limitKnee = zeroKnee;
+			limitKnee.kneeX = 1e-5f;
+			limitKnee.kneeY = static_cast<float>(16.0 * 0.625 * 1e-5); // C1-matched infinitesimal knee
+
+			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(zeroKnee));
+			Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(limitKnee));
+
+			const Hdr10PlusCurve::Curve cZero = Hdr10PlusCurve::Build(0.0, 4000.0, &zeroKnee, 0.0, 100.0);
+			const Hdr10PlusCurve::Curve cLimit = Hdr10PlusCurve::Build(0.0, 4000.0, &limitKnee, 0.0, 100.0);
+			Assert::AreEqual(cLimit.anchors[0], cZero.anchors[0], 1e-3,
+				L"T3-02: Adapted P[1] at kx == 0 must match the kx -> 0+ limit");
+			Assert::AreEqual(cLimit.MapNits(20.0), cZero.MapNits(20.0), 1e-2,
+				L"T3-02: MapNits(20) at kx == 0 must match the kx -> 0+ limit smoothly");
+
+			// Negative control: unpatched BezierIntercept(16, 0, 0) = 1/16 collapses P[1] from ~0.9297 to ~0.2031,
+			// crushing 20-nit shadow luminance by > 3 nits relative to the kx -> 0+ limit!
+			const double u = 100.0 / 400.0;
+			double brokenAnchors[15] = {};
+			brokenAnchors[0] = (1.0 / 16.0) + (0.625 - (1.0 / 16.0)) * u;
+			for (uint8_t i = 1; i < 15u; ++i)
+				brokenAnchors[i] = 1.0 + (static_cast<double>(zeroKnee.anchors[i]) - 1.0) * u;
+			const double brokenOut20 = 100.0 * Hdr10PlusCurve::EvaluateBezier(20.0 / 4000.0, brokenAnchors, 15u);
+			Assert::IsTrue(cLimit.MapNits(20.0) - brokenOut20 > 3.0,
+				L"Negative control: collapsing kx==0 intercept to 1/N crushes 20-nit shadow output by > 3 nits");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(BelowTargetAdaptationPreservesC1ContinuityAtGentlerKnees)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BelowTargetAdaptationPreservesC1ContinuityAtGentlerKnees)
+		{
+			// T2-03: D < T adaptation of C1-matched gentler knees must preserve exact C1 slope continuity at the knee
+			// (|rightSlope / leftSlope - 1.0| <= 1e-3), eliminating the -27.64% kink produced by mixing BezierIntercept
+			// with unadapted c.anchors[0].
+			const struct Case { double kx, ky, T, D; } cases[] = {
+				{ 0.10, 0.15, 400.0, 200.0 },
+				{ 0.08, 0.12, 400.0, 100.0 },
+			};
+			for (const auto& tc : cases)
+			{
+				SceneHdr10PlusOotf ootf;
+				ootf.present = true;
+				ootf.targetLuma = static_cast<float>(tc.T);
+				ootf.kneeX = static_cast<float>(tc.kx);
+				ootf.kneeY = static_cast<float>(tc.ky);
+				ootf.numAnchors = 5u;
+				const int degree = 6;
+				const double p1Basis = ((tc.ky / tc.kx) * ((1.0 - tc.kx) / (1.0 - tc.ky))) / static_cast<double>(degree);
+				ootf.anchors[0] = static_cast<float>(p1Basis);
+				for (uint8_t i = 1; i < 5u; ++i)
+					ootf.anchors[i] = static_cast<float>(p1Basis + (1.0 - p1Basis) * (static_cast<double>(i) / 5.0));
+				Assert::IsTrue(Hdr10PlusCurve::ValidateOotf(ootf));
+
+				const Hdr10PlusCurve::Curve c = Hdr10PlusCurve::Build(0.0, 4000.0, &ootf, 0.0, tc.D);
+				Assert::IsTrue(c.kneeX > 0.0 && c.kneeX < 1.0);
+				const double leftSlope = c.kneeY / c.kneeX;
+				const double rightSlope = ((1.0 - c.kneeY) / (1.0 - c.kneeX)) * static_cast<double>(degree) * c.anchors[0];
+				const double slopeRatio = rightSlope / leftSlope;
+				Assert::IsTrue(std::fabs(slopeRatio - 1.0) <= 1e-3,
+					(L"T2-03: D < T knee C1 slope ratio drifted from 1.0: " + std::to_wstring(slopeRatio)).c_str());
+
+				// Negative control: pre-fix Mix(p1Target, p1Basis, u) produces a > 20% C1 kink on (0.10, 0.15, 400 -> 200).
+				if (tc.D == 200.0)
+				{
+					const double u = tc.D / tc.T;
+					const double p1Broken = c.anchors[0] + (p1Basis - c.anchors[0]) * u;
+					const double brokenRatio = (((1.0 - c.kneeY) / (1.0 - c.kneeX)) * static_cast<double>(degree) * p1Broken) / leftSlope;
+					Assert::IsTrue(std::fabs(brokenRatio - 1.0) > 0.20,
+						L"Negative control: pre-fix Mix(p1Target, c.anchors[0], u) must exhibit > 20% C1 kink");
+				}
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DtmFallbackSnapsUnseededAverageAndClampsSt2084Ceiling)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DtmFallbackSnapsUnseededAverageAndClampsSt2084Ceiling)
+		{
+			const double fps = 60000.0 / 1001.0;
+			const HDRData master = Bt2020Master(4000.0, 0.005, 4000.0, 400.0);
+			const SceneDescriptor staticBase = SceneDescriptorParsers::FromStaticHdr(&master);
+
+			// T3-07A: 1-arg OnDynamicMetadataPresent(peak) leaves m_avgInitialized == false so the first
+			// fallback frame with valid measuredAvgNits snaps trackedAvgNits immediately instead of ramping from 0.
+			{
+				Hdr10PlusDtmFallback::Tracker t1;
+				t1.OnDynamicMetadataPresent(1500.0);
+				const auto& st = t1.StepFallback(1500.0, 220.0, fps, false);
+				Assert::AreEqual(1500.0, st.trackedPeakNits, 1e-12);
+				Assert::AreEqual(220.0, st.trackedAvgNits, 1e-12,
+					L"T3-07: Unseeded trackedAvgNits after 1-arg OnDynamicMetadataPresent must snap on first fallback frame");
+
+				// Negative control: one-pole attack from 0.0 at 59.94 Hz reaches < 70 nits on frame 1 (lagging > 150 nits).
+				const double laggedAvg = OnePole::AlphaPerFrame(Hdr10PlusDtmFallback::kDefaultTauAttackSeconds, fps) * 220.0;
+				Assert::IsTrue(laggedAvg < 70.0);
+			}
+
+			// T3-07B: 2-arg OnDynamicMetadataPresent(peak, 0.0) (unseeded zero average) also snaps on first
+			// positive measuredAvgNits, and then smooths normally on subsequent frames.
+			{
+				Hdr10PlusDtmFallback::Tracker t2;
+				t2.OnDynamicMetadataPresent(1500.0, 0.0);
+				const auto& st1 = t2.StepFallback(1500.0, 220.0, fps, false);
+				Assert::AreEqual(220.0, st1.trackedAvgNits, 1e-12,
+					L"T3-07: Zero-avg OnDynamicMetadataPresent must snap to first positive measuredAvgNits");
+				const auto& st2 = t2.StepFallback(1500.0, 80.0, fps, false);
+				Assert::IsTrue(st2.trackedAvgNits > 200.0 && st2.trackedAvgNits < 220.0,
+					L"T3-07: Once seeded, subsequent average dips must smooth via slow release");
+			}
+
+			// T3-07C: StepFallback initialized with NaN measuredAvgNits snaps when valid measuredAvgNits arrives later.
+			{
+				Hdr10PlusDtmFallback::Tracker t3;
+				t3.StepFallback(1500.0, std::numeric_limits<double>::quiet_NaN(), fps, false);
+				const auto& st = t3.StepFallback(1500.0, 220.0, fps, false);
+				Assert::AreEqual(220.0, st.trackedAvgNits, 1e-12,
+					L"T3-07: First valid measuredAvgNits after NaN initialization must snap in 1 frame");
+			}
+
+			// T3-07D: Oversized double inputs (> FLT_MAX / > 10000 nits) clamp to SMPTE ST 2084 10000.0 nits
+			// so ToMeasuredScene() never overflows float to +Inf.
+			{
+				const double hugeNits = 1.0e300;
+				Assert::IsFalse(std::isfinite(static_cast<float>(hugeNits)),
+					L"Negative control: unclamped static_cast<float>(1e300) overflows to +Inf");
+
+				Hdr10PlusDtmFallback::Tracker tClamp;
+				const auto& st = tClamp.StepFallback(hugeNits, hugeNits, fps, false);
+				Assert::AreEqual(10000.0, st.trackedPeakNits, 0.0);
+				Assert::AreEqual(10000.0, st.trackedAvgNits, 0.0);
+				const SceneDescriptor measured = tClamp.ToMeasuredScene(staticBase);
+				Assert::IsTrue(measured.valid);
+				Assert::IsTrue(std::isfinite(measured.sceneMax.nits) && std::isfinite(measured.sceneAvg.nits));
+				Assert::AreEqual(10000.0f, measured.sceneMax.nits, 0.0f);
+				Assert::AreEqual(10000.0f, measured.sceneAvg.nits, 0.0f);
+
+				tClamp.OnDynamicMetadataPresent(hugeNits, hugeNits);
+				Assert::AreEqual(10000.0, tClamp.Current().trackedPeakNits, 0.0);
+				Assert::AreEqual(10000.0, tClamp.Current().trackedAvgNits, 0.0);
+			}
 		}
 	};
 }

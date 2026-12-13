@@ -660,6 +660,12 @@ namespace Tests
 				pl_render_params rparams = pl_render_fast_params;
 				rparams.dither_params = nullptr;
 				rparams.error_diffusion = nullptr;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+				rparams.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+				rparams.output_fbo_float32 = true;
+#endif
 				rparams.hooks = &activeHook;
 				rparams.num_hooks = 1;
 				Assert::IsTrue(pl_render_image(renderer, &image, &target, &rparams));
@@ -704,7 +710,7 @@ namespace Tests
 			const double stepAbove = std::fabs(px(5, 0) - px(4, 0));
 			Assert::IsTrue(stepBelow <= 0.004 && stepAbove <= 0.004,
 				L"W23-NEON-H3: wholly-WTW must stay C^0 continuous across 1.0");
-			Assert::AreEqual(px(4, 0) + 0.001, px(5, 0), 2e-3,
+			Assert::AreEqual(px(4, 0) + 0.001, px(5, 0), 1e-5,
 				L"W23-NEON-H3: wholly-WTW (1.001, 1.001, 1.001) must equal adapted (1,1,1) + 0.001");
 			Assert::IsTrue(px(3, 0) < px(4, 0) && px(4, 0) < px(5, 0));
 #endif

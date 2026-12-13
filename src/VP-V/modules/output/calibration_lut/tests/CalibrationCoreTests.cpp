@@ -16,10 +16,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <clocale>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -806,6 +811,153 @@ namespace VideoProcessorTest
 			Assert::IsTrue(again.ok);
 			Assert::IsFalse(again.Changed());
 			Assert::AreEqual(updated, doc.Serialize());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrushedToeAndDegenerateFitGuardsAndBoundedEndSlopes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CrushedToeAndDegenerateFitGuardsAndBoundedEndSlopes)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			const Vec3 nanLab1 = XyzToLab({ 10.0, 10.0, 10.0 }, { 0.0, 100.0, 100.0 });
+			Assert::IsTrue(std::isnan(nanLab1[0]) && std::isnan(nanLab1[1]) && std::isnan(nanLab1[2]));
+			const Vec3 nanLab2 = XyzToLab({ nan, 10.0, 10.0 }, { 95.0, 100.0, 108.0 });
+			Assert::IsTrue(std::isnan(nanLab2[0]));
+			Assert::IsTrue(std::isnan(DeltaE2000(nanLab1, { 50.0, 0.0, 0.0 })));
+			Assert::IsTrue(std::isnan(DeltaE2000({ 50.0, 0.0, 0.0 }, { inf, 0.0, 0.0 })));
+
+			SimulatedDisplay display((SimulatedDisplayParams()));
+			SimulatedMeter meter;
+			const std::vector<Patch> plan = BuildPlan(PlanKind::Standard, 50);
+			const std::vector<Measurement> base = Measure(plan, display, meter);
+
+			std::vector<Measurement> crushed = base;
+			const Vec3 crushedBlack = display.Emit({ 0.06, 0.06, 0.06 });
+			for (Measurement& cm : crushed)
+			{
+				if (cm.device[0] <= 0.06 && cm.device[1] <= 0.06 && cm.device[2] <= 0.06)
+					cm.xyz = crushedBlack;
+			}
+			DisplayModel crushedModel;
+			std::string fitErr;
+			Assert::IsTrue(crushedModel.Fit(crushed, ForwardModelOptions(), &fitErr));
+			Vec3 invBlack = { -1.0, -1.0, -1.0 };
+			Assert::IsTrue(crushedModel.Inverse(crushedModel.Forward({ 0.0, 0.0, 0.0 }), invBlack));
+			for (int k = 0; k < 3; ++k)
+				Assert::IsTrue(invBlack[k] >= 0.0 && invBlack[k] <= 1e-4,
+					L"OUT-T1-03: crushed-toe inverse at black must not lift to responsiveFrom (0.06)");
+			CalibrationTarget crushedTarget;
+			Assert::IsTrue(crushedTarget.Build(crushedModel, TargetOptions(), &fitErr));
+			const Lut3D crushedLut = BuildLut(crushedModel, crushedTarget, LutOptions());
+			Assert::AreEqual(0, crushedLut.failedNodes);
+			Assert::IsTrue(crushedLut.data.size() >= 3u);
+			for (size_t k = 0; k < 3u; ++k)
+				Assert::IsTrue(crushedLut.data[k] >= 0.0f && crushedLut.data[k] <= 1e-4f,
+					L"OUT-T1-03: crushed-toe LUT(0,0,0) must stay at black rather than 0.06 lift");
+
+			for (float v : crushedLut.data)
+				Assert::IsTrue(v >= 0.0f && v <= 1.0f);
+
+			{
+				std::vector<Measurement> badNan = base;
+				badNan[0].xyz[1] = nan;
+				DisplayModel m;
+				Assert::IsFalse(m.Fit(badNan, ForwardModelOptions(), &fitErr));
+			}
+			{
+				std::vector<Measurement> badNegY = base;
+				badNegY[3].xyz[1] = -20.0;
+				DisplayModel m;
+				Assert::IsFalse(m.Fit(badNegY, ForwardModelOptions(), &fitErr));
+			}
+			{
+				std::vector<Measurement> swappedPrimaries = base;
+				for (Measurement& x : swappedPrimaries)
+				{
+					if (std::fabs(x.device[0] - 1.0) < 1e-9 && x.device[1] == 0.0 && x.device[2] == 0.0)
+						x.xyz = display.Emit({ 0.0, 1.0, 0.0 });
+					else if (x.device[0] == 0.0 && std::fabs(x.device[1] - 1.0) < 1e-9 && x.device[2] == 0.0)
+						x.xyz = display.Emit({ 1.0, 0.0, 0.0 });
+				}
+				DisplayModel m;
+				Assert::IsFalse(m.Fit(swappedPrimaries, ForwardModelOptions(), &fitErr));
+			}
+
+			{
+				struct ScopedCommaNumericLocale
+				{
+					int prevPerThread = -1;
+					std::string savedC;
+					std::locale savedCpp;
+					bool commaActive = false;
+					ScopedCommaNumericLocale()
+					{
+						prevPerThread = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+						const char* cur = std::setlocale(LC_NUMERIC, nullptr);
+						savedC = cur ? cur : "C";
+						savedCpp = std::locale();
+						static const char* const kCommaLocales[] = {
+							"de-DE", "fr-FR", "de_DE.UTF-8", "fr_FR.UTF-8",
+							"German_Germany.1252", "French_France.1252"
+						};
+						for (const char* tag : kCommaLocales)
+						{
+							if (std::setlocale(LC_NUMERIC, tag) != nullptr)
+							{
+								const std::lconv* lc = std::localeconv();
+								if (lc && lc->decimal_point && lc->decimal_point[0] == ',')
+								{
+									try { std::locale::global(std::locale(tag)); } catch (...) {}
+									commaActive = true;
+									break;
+								}
+							}
+						}
+					}
+					~ScopedCommaNumericLocale()
+					{
+						try { std::locale::global(savedCpp); } catch (...) {}
+						std::setlocale(LC_NUMERIC, savedC.c_str());
+						if (prevPerThread != -1)
+							_configthreadlocale(prevPerThread);
+					}
+				} commaLocale;
+
+				Assert::IsTrue(commaLocale.commaActive,
+					L"OUT-T1-02: comma-decimal locale must activate so FormatCube/LedEdits locale invariance is actually tested");
+				const std::lconv* activeLc = std::localeconv();
+				Assert::IsTrue(activeLc != nullptr && activeLc->decimal_point != nullptr && activeLc->decimal_point[0] == ',');
+				char cBuf[32]{};
+				std::snprintf(cBuf, sizeof(cBuf), "%.2f", 1.25);
+				Assert::IsTrue(std::string(cBuf).find(',') != std::string::npos,
+					L"OUT-T1-02 negative control: C snprintf must emit comma under active comma locale");
+				std::ostringstream cppProbe;
+				cppProbe << 1.25;
+				Assert::IsTrue(cppProbe.str().find(',') != std::string::npos,
+					L"OUT-T1-02 negative control: default std::ostringstream must emit comma under active global locale");
+
+				const std::string cubeText = FormatCube(crushedLut, "LocaleCheck");
+				Assert::IsTrue(cubeText.find(',') == std::string::npos);
+				Assert::IsTrue(cubeText.find('.') != std::string::npos);
+				Lut3D extremeLut;
+				extremeLut.size = 2;
+				extremeLut.data.assign(24, 1e38f);
+				const std::string extremeCube = FormatCube(extremeLut, "ExtremeFloatCheck");
+				Assert::IsTrue(!extremeCube.empty() && extremeCube.back() == '\n');
+				Assert::IsTrue(extremeCube.find(',') == std::string::npos);
+				LedCalibrationResults ledRes;
+				ledRes.compensationEotf = 2.25;
+				const std::vector<ConfigEdit> eotfEdits = LedEdits(ledRes);
+				Assert::AreEqual(size_t(1), eotfEdits.size());
+				Assert::AreEqual(std::string("2.25"), eotfEdits[0].value);
+			}
+
+			const std::vector<CntrSample> badCntr = { { 50, 235, 100.0 }, { 55, 235, nan } };
+			Assert::IsFalse(FitCntrCurve(badCntr, 235).ok);
+			const std::vector<TimedSample> badStep = { { 0.0, 1.0 }, { 0.01, inf }, { 0.02, 2.0 } };
+			Assert::IsFalse(FitStepResponse(badStep, 0.005).ok);
 		}
 	};
 }

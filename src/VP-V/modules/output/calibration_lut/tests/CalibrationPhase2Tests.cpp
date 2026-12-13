@@ -1775,6 +1775,165 @@ namespace VideoProcessorTest
 			Assert::IsTrue(after != nullptr,
 				W("Arbiter mutex must be released after failed port open: " + holdReason).c_str());
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PatternOrderingAccumulatorCodeBoundsAndHdrAmbientSafetyGuards)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PatternOrderingAccumulatorCodeBoundsAndHdrAmbientSafetyGuards)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			{
+				const std::vector<Patch> rawPlan = BuildPlan(PlanKind::Standard, 50);
+				const std::vector<Patch> ordered = OrderForMeasurement(rawPlan);
+				Assert::AreEqual(rawPlan.size(), ordered.size());
+				Assert::IsTrue(ordered.front().kind == PatchKind::DriftReference);
+				Assert::IsTrue(ordered.back().kind == PatchKind::DriftReference);
+				double prevSum = 1e9;
+				size_t neutralCount = 0;
+				for (size_t i = 1; i < ordered.size(); ++i)
+				{
+					const Patch& p = ordered[i];
+					const bool neutral = p.space == PatchSpace::Device &&
+						(p.kind == PatchKind::Black || p.kind == PatchKind::Greyscale ||
+							p.kind == PatchKind::NearBlack || p.kind == PatchKind::Btb || p.kind == PatchKind::Wtw);
+					if (!neutral) break;
+					++neutralCount;
+					const double sum = p.rgb[0] + p.rgb[1] + p.rgb[2];
+					Assert::IsTrue(sum <= prevSum + 1e-9);
+					prevSum = sum;
+				}
+				Assert::IsTrue(neutralCount >= 15);
+			}
+
+			{
+				ReadingPolicy pol;
+				pol.floorNits = 0.05;
+				pol.nearBlackMaxReads = 4;
+				pol.tolerance = 0.01;
+				ReadingAccumulator acc(pol, 100.0);
+				acc.Add({ 0.30, 0.30, 0.30 });
+				acc.Add({ 0.85, 0.30, 0.30 });
+				Assert::IsFalse(acc.Done());
+				acc.Add({ 0.85, 0.30, 0.30 });
+				Assert::IsFalse(acc.Done());
+				acc.Add({ 0.85, 0.30, 0.30 });
+				Assert::IsTrue(acc.Done());
+			}
+
+			{
+				PatternOutputInfo zeroFmt;
+				Assert::AreEqual(16, BlackCode(zeroFmt));
+				Assert::AreEqual(32, static_cast<int>(ContainerValue(zeroFmt, 32)));
+				PatternOutputInfo lim8;
+				lim8.available = true;
+				lim8.containerBits = 8;
+				lim8.codeBits = 8;
+				lim8.limitedRange = true;
+				const PatchCodes extreme = CodesForSignal(lim8, { -inf, inf, nan });
+				Assert::IsTrue(extreme.clipped);
+				Assert::AreEqual(1, extreme.code[0]);
+				Assert::AreEqual(254, extreme.code[1]);
+				Assert::AreEqual(16, extreme.code[2]);
+				Patch nanPatch;
+				nanPatch.rgb[1] = nan;
+				nanPatch.space = PatchSpace::TargetSignal;
+				Assert::IsFalse(PatchRepresentable(lim8, nanPatch));
+				const PixelRect win = PatchWindowRect(640, 360, nan);
+				Assert::AreEqual(640, win.Width());
+				Assert::AreEqual(360, win.Height());
+			}
+
+			{
+				ToneCurve tc;
+				tc.kind = ToneCurve::Kind::Samples;
+				tc.sourceNits = { 0.0, 100.0, 1000.0 };
+				tc.outputNits = { 0.08, 90.0, 300.0 };
+				Assert::AreEqual(0.08, tc.Map(0.0), 1e-9);
+				tc.sourceNits[0] = 0.005;
+				Assert::AreEqual(0.08, tc.Map(0.0), 1e-9);
+			}
+
+			{
+				HdrReport rep;
+				rep.curve = "curve <script>&\"'x";
+				rep.metadata = "meta <tag>";
+				HdrEntry ent;
+				ent.label = "patch <b>&'\"";
+				rep.entries.push_back(ent);
+				const std::string html = FormatHdrHtml(rep);
+				Assert::IsTrue(html.find("<script>") == std::string::npos);
+				Assert::IsTrue(html.find("&lt;script&gt;&amp;&quot;&#39;x") != std::string::npos);
+				Assert::IsTrue(html.find("patch &lt;b&gt;&amp;&#39;&quot;") != std::string::npos);
+				Assert::AreEqual(std::string("&lt;&gt;&amp;&quot;&#39;"), HtmlText("<>&\"'"));
+
+				const ApplyOutcome emptyApply = ApplyKeyEdits("nonexistent.cfg", {}, RunFolder(), RunTimestamp(),
+					DefaultCandidateValidator());
+				Assert::IsFalse(emptyApply.ok);
+				Assert::AreEqual(std::string("nothing to apply"), emptyApply.error);
+			}
+
+			{
+				struct ZeroMeter final : IMeter
+				{
+					bool open = false;
+					MeterResult Open() override { open = true; MeterResult r; r.status = MeterStatus::Ok; return r; }
+					MeterResult Continue() override { MeterResult r; r.status = MeterStatus::Ok; return r; }
+					MeterResult Read() override
+					{
+						MeterResult r;
+						r.status = MeterStatus::ReadFailed;
+						r.message = "sensor dark";
+						return r;
+					}
+					void Abort() override {}
+					void Close() override { open = false; }
+					bool IsOpen() const override { return open; }
+					std::string Description() const override { return "zero meter"; }
+				};
+				struct FastPqSink final : IPatternSink
+				{
+					uint64_t gen = 0;
+					bool Show(const PatternRequest& req, std::string&) override { gen = req.generation; return true; }
+					bool GetOutput(PatternOutputInfo& info) override
+					{
+						info = PatternOutputInfo();
+						info.available = true;
+						info.containerBits = 10;
+						info.codeBits = 10;
+						info.limitedRange = true;
+						info.transfer = SignalTransfer::Pq;
+						info.bt2020 = true;
+						info.presentedGeneration = gen;
+						info.presentsOfGeneration = 2;
+						info.targetPeakNits = 0.0f;
+						return true;
+					}
+				};
+				struct InstantClock final : ISessionClock
+				{
+					double t = 0.0;
+					double Now() override { return t; }
+					void Sleep(double s) override { t += (s > 0.0 ? s : 0.0); }
+					RunTimestamp LocalTime() override { return RunTimestamp(); }
+				};
+				CalibrationSettings cfg;
+				cfg.warmupMinutes = 0;
+				SessionEnvironment env;
+				env.vpRoot = TempFolder("hdr-peak-fail");
+				FastPqSink sink;
+				InstantClock clk;
+				HdrVerifyRun run(cfg, env, std::unique_ptr<IMeter>(new ZeroMeter()), 0.01, sink, clk);
+				run.Start();
+				Assert::IsTrue(run.Step());
+				run.Continue();
+				Assert::IsTrue(run.Step());
+				for (int guard = 0; guard < 10 && !run.Finished(); ++guard)
+					run.Step();
+				Assert::IsTrue(run.Status().step == SessionStep::Failed);
+			}
+		}
 	};
 
 	// Gated: the Dynamic Drive restore on the real projector port

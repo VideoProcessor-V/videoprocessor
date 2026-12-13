@@ -160,6 +160,53 @@ namespace Tests
 			Assert::IsTrue(RoomLight::Resolve(p, rec, s, false, 2.0).status.find("no reading") != std::string::npos);
 		}
 
+		// T1-P1-3: startup sensorMissing frames assume dark (0 lux) without poisoning the smoother,
+		// so the first valid reading lands immediately on record.smoothedLux even when atCut == false,
+		// while a later transition to record.lost drains smoothly (< 1 %/s) instead of snapping in 1 frame.
+		TEST_METHOD(StartupSensorMissingDoesNotPoisonFirstValidReading)
+		{
+			RoomLight::Params p;
+			p.room = RoomLight::Room::Auto;
+			RoomLight::Smoother s;
+			RoomLight::Record missing;
+			const RoomLight::Resolved r0 = RoomLight::Resolve(p, missing, s, false, 0.0);
+			Assert::IsTrue(r0.sensorMissing);
+			Assert::AreEqual(0.0, r0.appliedLux, 0.0);
+			Assert::IsFalse(s.Initialised(), L"sensorMissing must leave smoother uninitialised");
+
+			RoomLight::Record live;
+			live.valid = true;
+			live.smoothedLux = 200.0;
+			const RoomLight::Resolved r1 = RoomLight::Resolve(p, live, s, false, 1.0);
+			Assert::IsFalse(r1.sensorMissing);
+			Assert::IsTrue(s.Initialised());
+			Assert::AreEqual(200.0, r1.appliedLux, 1e-6, L"first valid reading must land immediately without 10-min crawl from 0 lux");
+
+			// Once initialised, transitioning to record.lost mid-shot (atCut == false) must slew smoothly (< 1 %/s)
+			// rather than snapping appliedLux to 0.0 in a single frame.
+			RoomLight::Record lost;
+			lost.lost = true;
+			double prev = r1.appliedLux;
+			for (int t = 2; t <= 6; ++t)
+			{
+				const RoomLight::Resolved rl = RoomLight::Resolve(p, lost, s, false, static_cast<double>(t));
+				Assert::IsTrue(rl.sensorMissing);
+				Assert::IsTrue(s.Initialised(), L"active drain must remain initialised above kOffLux");
+				Assert::IsTrue(rl.appliedLux > 180.0 && rl.appliedLux < prev, L"lost sensor must not snap to 0 lux in 1 frame");
+				Assert::IsTrue(prev - rl.appliedLux <= (prev + 0.5) * 0.0125 + 1e-9, L"static drain must obey < 1 %/s slew");
+				prev = rl.appliedLux;
+			}
+
+			// Once decayed below kOffLux and landed at a cut, appliedLux drops to 0.0 and resets the smoother
+			// so a subsequent valid reading lands immediately again.
+			const RoomLight::Resolved rCut = RoomLight::Resolve(p, lost, s, true, 3600.0);
+			Assert::AreEqual(0.0, rCut.appliedLux, 0.0);
+			Assert::IsFalse(s.Initialised(), L"drained smoother must reset below kOffLux");
+			live.smoothedLux = 150.0;
+			const RoomLight::Resolved rReconnect = RoomLight::Resolve(p, live, s, false, 3601.0);
+			Assert::AreEqual(150.0, rReconnect.appliedLux, 1e-6);
+		}
+
 		TEST_METHOD(HeldStateIsSingleWriterLatestSealed)
 		{
 			RoomLight::HeldState h;

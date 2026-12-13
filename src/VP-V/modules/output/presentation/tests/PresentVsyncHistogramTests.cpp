@@ -555,5 +555,84 @@ namespace VpvTests
 			Assert::IsTrue(nullEnd != nullptr && nullEnd->vsync.Displayed() == 0u);
 			Assert::IsTrue(nullEnd->vsync.Line(hz.QuadPart).find("no stats") != std::string::npos);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(HistogramRejectsImplausibleCounterJumpsSleepGapsAndNonFiniteLeads)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HistogramRejectsImplausibleCounterJumpsSleepGapsAndNonFiniteLeads)
+		{
+			PresentVsyncHistogram h;
+			const Display d{ kQpcHz / 59.950 };
+			FeedMatched(h, d, 20, 1.25);
+			const double trustedPeriod = h.PeriodQpcMeasured();
+			Assert::AreEqual(d.periodQpc, trustedPeriod, d.periodQpc * 0.01);
+			Assert::AreEqual(0u, h.Hold(0));
+
+			// 1. DPMS monitor sleep QPC spike (30 seconds across 1 refresh) must not corrupt PeriodQpc().
+			PresentVsyncSample afterSleep = d.Stats(21u, d.baseRef + 20u);
+			afterSleep.syncQpc += 30 * kQpcHz;
+			h.Observe(afterSleep);
+			Assert::AreEqual(trustedPeriod, h.PeriodQpcMeasured(), trustedPeriod * 0.01,
+				L"anomalous sleep QPC spike must not poison refresh period estimator");
+
+			// 2. Implausible positive counter jump (> 1,000,000) resyncs instead of adding millions to Hold(0).
+			const uint32_t resetsBeforeJump = h.Resets();
+			h.Observe(d.Stats(5000000u, d.baseRef + 25u));
+			Assert::AreEqual(resetsBeforeJump + 1u, h.Resets(),
+				L"implausible >1M PresentCount jump must trigger a clean baseline reset");
+			Assert::AreEqual(0u, h.Hold(0), L"Hold(0) must never absorb bogus multi-million jump deltas");
+
+			// 3. Positive control: normal modular 32-bit unsigned wraparound across UINT32_MAX counts cleanly without reset.
+			PresentVsyncHistogram wrapHist;
+			const uint32_t startId = 0xFFFFFFFDu;
+			for (uint32_t step = 0; step < 8; ++step)
+			{
+				const uint32_t id = startId + step;   // wraps 0xFFFFFFFD -> 0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 1 ...
+				const uint32_t ref = d.baseRef + step;
+				wrapHist.NoteSubmitted(id, d.TimeOf(ref) - static_cast<int64_t>(1.0 * d.periodQpc));
+				wrapHist.Observe(d.Stats(id, ref));
+			}
+			Assert::AreEqual(0u, wrapHist.Resets(), L"modular UINT32_MAX wraparound by +1 must not reset");
+			Assert::AreEqual(7u, wrapHist.Hold(1), L"every wrapped step of +1 present / +1 refresh counts in Hold(1)");
+
+			// 4. Out-of-range and non-finite percentile fractions remain safe and bounded.
+			const double pMin = h.LeadPercentile(-1.0);
+			const double pMax = h.LeadPercentile(2.0);
+			volatile double zeroVal = 0.0;
+			const double pNan = h.LeadPercentile(zeroVal / zeroVal);
+			Assert::IsTrue(pMin >= 0.0 && pMax >= pMin);
+			Assert::AreEqual(0.0, pNan, 1e-12);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SwapchainChangePreservesWindowCountsWhileClearingStalePairings)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SwapchainChangePreservesWindowCountsWhileClearingStalePairings)
+		{
+			PresentVsyncHistogram h;
+			const Display dOld{ kQpcHz / 59.950, 1000000, 100 };
+			FeedMatched(h, dOld, 20, 1.5);
+			const uint32_t displayedBefore = h.Displayed();
+			const uint32_t leadsBefore = h.LeadCount();
+			Assert::AreEqual(19u, displayedBefore);
+			Assert::IsTrue(leadsBefore > 10u);
+
+			// Queue pending submissions 21..24 on the old swapchain that never displayed before swapchain replacement.
+			for (uint32_t id = 21u; id <= 24u; ++id)
+				h.NoteSubmitted(id, dOld.TimeOf(dOld.baseRef + id));
+
+			h.OnSwapchainChanged();
+			Assert::AreEqual(1u, h.Resets(), L"OnSwapchainChanged increments resets when prior baseline existed");
+			Assert::AreEqual(displayedBefore, h.Displayed(), L"accumulated window counts must survive swapchain change");
+
+			// New swapchain happens to emit PresentCount 21..24 at a later QPC epoch without NoteSubmitted:
+			// stale ring entries from the old swapchain must NOT pair or produce negative leads.
+			const Display dNew{ kQpcHz / 59.950, 900000000, 50 };
+			for (uint32_t id = 21u; id <= 24u; ++id)
+				h.Observe(dNew.Stats(id, dNew.baseRef + (id - 21u)));
+			Assert::AreEqual(leadsBefore, h.LeadCount(), L"old swapchain ring entries must never pair with new swapchain");
+			Assert::AreEqual(0u, h.LeadNegative(), L"no bogus negative lead from cross-swapchain ID collision");
+			Assert::AreEqual(displayedBefore + 3u, h.Displayed(), L"new swapchain resumes counting after first anchor sample");
+		}
 	};
 }

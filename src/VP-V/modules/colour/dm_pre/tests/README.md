@@ -1,3 +1,3 @@
 # Tests for `colour.dm_pre`
 
-Placeholder slot: no component yet. Standalone tests land here with the stage.
+CPU policy, 12-bit tap-law, active-picture crop/rect intersection, shader parameter sanitization, and `GpuWarp` `vp_dm_pre_deband.glsl` tests live in `src/VP-V/modules/colour/display_mapping/tests/DmPreDebandTests.cpp`.

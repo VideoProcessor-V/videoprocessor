@@ -533,5 +533,56 @@ namespace DitherNeedSeamTestsNs
 				Assert::AreEqual(base.aBase + 0.75 * (base.aNeed - base.aBase), o.params.aNeed, 1e-12);
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04NonFiniteProductAgesAndNanQualityNeedSanitized)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04NonFiniteProductAgesAndNanQualityNeedSanitized)
+		{
+			Products p(96, 64, 1.0);
+			const DitherNeed::Params base;
+			const double nanD = std::numeric_limits<double>::quiet_NaN();
+			const double infD = std::numeric_limits<double>::infinity();
+
+			// 1. Non-finite product ages (NaN / +Inf) must trigger kStaleProduct, while -1.0 (unknown) stays fresh.
+			{
+				DitherNeedSeam::Stage stage;
+				DitherNeedSeam::Feed fNan = p.Feed();
+				fNan.lutAgeSeconds = nanD;
+				const DitherNeedSeam::Outcome oLutNan = stage.Evaluate(true, false, fNan, p.grid, base);
+				Assert::IsTrue(oLutNan.result == DitherNeed::Result::Unavailable);
+				Assert::IsTrue((oLutNan.missing & DitherNeed::kStaleProduct) != 0u,
+					L"DITH-P1-03: NaN lutAgeSeconds must be rejected as stale");
+
+				DitherNeedSeam::Feed fInf = p.Feed();
+				fInf.grainAgeSeconds = infD;
+				const DitherNeedSeam::Outcome oGrainInf = stage.Evaluate(true, false, fInf, p.grid, base);
+				Assert::IsTrue(oGrainInf.result == DitherNeed::Result::Unavailable);
+				Assert::IsTrue((oGrainInf.missing & DitherNeed::kStaleProduct) != 0u);
+
+				DitherNeedSeam::Feed fUnknown = p.Feed();
+				fUnknown.evidenceAgeSeconds = -1.0;
+				fUnknown.sourceBits = 10;
+				fUnknown.colorBits = 8;
+				const DitherNeedSeam::Outcome oUnknown = stage.Evaluate(true, false, fUnknown, p.grid, base);
+				Assert::IsTrue(oUnknown.result == DitherNeed::Result::On,
+					L"Positive control: finite negative unknown age (-1.0) remains fresh");
+			}
+
+			// 2. NaN QualityView::quality must sanitize to classical qualityNeed == 1.0 instead of poisoning GEM-022 bitDepthFloor and aNeed.
+			{
+				Products nanProd(96, 64, nanD);
+				DitherNeedSeam::Stage stage;
+				DitherNeedSeam::Feed f = nanProd.Feed();
+				f.sourceBits = 10;
+				f.colorBits = 8;
+				const DitherNeedSeam::Outcome o = stage.Evaluate(true, false, f, nanProd.grid, base);
+				Assert::IsTrue(o.result == DitherNeed::Result::On && o.extraAllowed);
+				Assert::IsTrue(o.classicalQuality, L"DITH-P1-03: NaN source quality must engage classicalQuality fallback");
+				Assert::IsTrue(std::isfinite(o.qualityNeed) && std::isfinite(o.params.aNeed));
+				Assert::AreEqual(1.0, o.qualityNeed, 1e-12);
+				Assert::AreEqual(base.aNeed, o.params.aNeed, 1e-12);
+			}
+		}
 	};
 }

@@ -14,6 +14,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -716,6 +717,139 @@ namespace Tests
 
 				verifyFadeTargetNits(dmL2Fade, pq600, L"L2 fade-to-neutral");
 				verifyFadeTargetNits(dmL8Fade, pq100, L"L8 fade-to-neutral");
+			}
+		}
+
+		// T2-01: non-finite displayPeakNits, empty candidate lists in SelectAmong, non-finite HueOf, and negative/out-of-range HueInterp degrees.
+		TEST_METHOD(NonFinitePeaksEmptyCandidatesAndNegativeHueDegreesAreSafe)
+		{
+			using namespace DvL8Trims;
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+			const VpvDolbyVisionMetadata dm = Dm({ L2(2081, 2300) });
+
+			for (const double badPeak : { nan, inf, -inf, 0.0, -50.0 })
+			{
+				const auto s2 = DolbyVisionTrims::Select(dm, badPeak);
+				const auto s8 = DvTrimSelection::Select(dm, badPeak);
+				Assert::IsFalse(s2.apply);
+				Assert::IsFalse(s8.apply);
+				Assert::AreEqual(std::string("no display peak"), std::string(s2.reason));
+				Assert::AreEqual(std::string("no display peak"), std::string(s8.reason));
+			}
+
+			// Direct SelectAmong with empty CandidateList must never index cands[-1].
+			DvTrimSelection::Selection emptySel;
+			emptySel.displayPq = 2081.0;
+			DvTrimSelection::SelectAmong(dm, DvTrimSelection::CandidateList{}, emptySel);
+			Assert::IsFalse(emptySel.apply);
+			Assert::AreEqual(-1, emptySel.lowerIndex);
+			Assert::AreEqual(-1, emptySel.upperIndex);
+			Assert::AreEqual(std::string("no usable trim"), std::string(emptySel.reason));
+
+			// HueOf rejects non-finite chroma; HueInterp guards NaN/Inf and wraps negative & >=360 degrees cleanly.
+			double x = 0.0, y = 0.0, deg = 0.0;
+			const double badC[3] = { nan, 1.0, 0.0 };
+			Assert::IsFalse(DvTrimSelection::HueOf(badC, x, y, deg));
+			const double knots[DvTrimSelection::kHues] = { 1.0, 1.2, 0.8, 1.1, 0.9, 1.3 };
+			Assert::AreEqual(knots[0], DvTrimSelection::HueInterp(knots, nan), 0.0);
+			Assert::AreEqual(knots[0], DvTrimSelection::HueInterp(knots, inf), 0.0);
+			Assert::AreEqual(DvTrimSelection::HueInterp(knots, 330.0), DvTrimSelection::HueInterp(knots, -30.0), 1e-12);
+			Assert::AreEqual(DvTrimSelection::HueInterp(knots, 30.0), DvTrimSelection::HueInterp(knots, 390.0), 1e-12);
+			Assert::AreEqual(DvTrimSelection::HueInterp(knots, 0.0), DvTrimSelection::HueInterp(knots, -720.0), 1e-12);
+		}
+
+		// T2-02: symmetric C0 L8-to-L2 crossover continuity when ALL L8 trims are resolved (l8Unresolved == 0) AND on the
+		// lower tail below l8MinPq (both bracketed L2 and unbracketed L2 midpoint), across params, targetMaxNits, and msWeight.
+		TEST_METHOD(SymmetricLowerTailAndResolvedL8ToL2CrossoversAreC0Continuous)
+		{
+			using namespace DvL8Trims;
+			auto nitsAtPqCode = [](double pqCode) { return DolbyVisionTrims::NitsFromPq(pqCode / 4095.0); };
+			const uint16_t pq48 = Pq(48.0);
+			const uint16_t pq100 = 2081;
+			const uint16_t pq300 = Pq(300.0);
+			const uint16_t pq600 = Pq(600.0);
+			const uint16_t pq4000 = Pq(4000.0);
+
+			// 1. Resolved upper-tail crossover (l8Unresolved == 0): L8 has index 1 (100 nits, msWeight=512), L2 has 100 & 600 nits.
+			{
+				Trim l8_100 = L8(1, 2048 + 480, 2048 - 200);
+				l8_100.msWeight = 512;
+				l8_100.hasMidContrastAndClip = true;
+				l8_100.midContrast = 2048 + 360;
+				l8_100.clipTrim = 2048;
+				const VpvDolbyVisionMetadata dm = Dm({
+					l8_100,
+					L2(pq100, 2048 - 320, 2048 + 140),
+					L2(pq600, 2048 - 100, 2048 + 40)
+				}, pq4000);
+
+				const double eps = 0.05;
+				const auto below = DvTrimSelection::Select(dm, nitsAtPqCode(pq100 - eps));
+				const auto above = DvTrimSelection::Select(dm, nitsAtPqCode(pq100 + eps));
+				const auto atHi = DvTrimSelection::Select(dm, nitsAtPqCode(pq600));
+				Assert::AreEqual(0, above.l8Unresolved, L"precondition: all L8 trims resolved (l8Unresolved == 0)");
+				Assert::IsTrue(below.level == DvTrimSelection::Level::L8 && above.level == DvTrimSelection::Level::L2);
+
+				// Negative control: unfaded L2 selection jumps by >0.19 in slope and drops msWeight from 512 to -1 (2048 neutral).
+				DvTrimSelection::Selection rawL2;
+				rawL2.displayPq = pq100 + eps;
+				DvTrimSelection::SelectAmong(dm, DvTrimSelection::Candidates(dm, DvTrimSelection::Level::L2), rawL2);
+				Assert::IsTrue(std::fabs(below.params.base.slope - rawL2.params.base.slope) > 0.19);
+
+				Assert::AreEqual(below.params.base.slope, above.params.base.slope, 1e-3);
+				Assert::AreEqual(below.params.midContrast, above.params.midContrast, 1e-3);
+				Assert::AreEqual(below.targetMaxNits, above.targetMaxNits, 0.2);
+				Assert::IsTrue(std::abs(below.msWeight - above.msWeight) <= 2, L"msWeight must fade C0-continuously from 512 toward 2048");
+				Assert::AreEqual(1.0 - 100.0 / 4096.0, atHi.params.base.slope, 1e-9);
+			}
+
+			// 2. Lower-tail crossover (s.displayPq < l8MinPq): L8 resolved at 300 & 1000 nits via L10 (so L8 brackets [300, 1000]),
+			//    L2 has 48 & 600 nits (bracketed lower tail -> switchLoPq == pq300) and L2-only-48-nits (unbracketed midpoint).
+			{
+				const uint16_t pq1000 = Pq(1000.0);
+				Trim l8_300 = L8(24, 2048 + 440, 2048 - 180);
+				l8_300.msWeight = 400;
+				l8_300.hasMidContrastAndClip = true;
+				l8_300.midContrast = 2048 + 300;
+				l8_300.clipTrim = 2048;
+				Trim l8_1000 = L8(48, 2048 + 120, 2048 - 60);
+				l8_1000.msWeight = 1200;
+
+				VpvDolbyVisionMetadata dmBracketed = Dm({
+					l8_300, l8_1000,
+					L2(pq48, 2048 - 360, 2048 + 120),
+					L2(pq600, 2048 - 120, 2048 + 40)
+				}, pq4000);
+				AddL10(dmBracketed, 24, pq300);
+				AddL10(dmBracketed, 48, pq1000);
+
+				const double eps = 0.05;
+				const auto loSide = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq300 - eps));
+				const auto hiSide = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq300 + eps));
+				const auto atLoAnchor = DvTrimSelection::Select(dmBracketed, nitsAtPqCode(pq48));
+				Assert::IsTrue(loSide.level == DvTrimSelection::Level::L2 && hiSide.level == DvTrimSelection::Level::L8);
+				Assert::AreEqual(hiSide.params.base.slope, loSide.params.base.slope, 1e-3,
+					L"lower-tail bracketed L8->L2 crossover at l8MinPq must be C0-continuous");
+				Assert::AreEqual(hiSide.targetMaxNits, loSide.targetMaxNits, 0.5,
+					L"lower-tail targetMaxNits must be C0-continuous across l8MinPq");
+				Assert::IsTrue(std::abs(hiSide.msWeight - loSide.msWeight) <= 2);
+				Assert::AreEqual(1.0 - 360.0 / 4096.0, atLoAnchor.params.base.slope, 1e-9,
+					L"at l2Lo (48 nits), lower-tail fade completes to exact L2(48) trim");
+
+				// Unbracketed lower tail (!l2HasHigh): L2 has only 48 nits, L8 has 300 nits -> midpoint crossover.
+				VpvDolbyVisionMetadata dmMid = Dm({
+					l8_300,
+					L2(pq48, 2048 - 360, 2048 + 120)
+				}, pq4000);
+				AddL10(dmMid, 24, pq300);
+				const double midLoPq = 0.5 * (static_cast<double>(pq48) + static_cast<double>(pq300));
+				const auto belowMid = DvTrimSelection::Select(dmMid, nitsAtPqCode(midLoPq - eps));
+				const auto aboveMid = DvTrimSelection::Select(dmMid, nitsAtPqCode(midLoPq + eps));
+				Assert::IsTrue(belowMid.level == DvTrimSelection::Level::L2 && aboveMid.level == DvTrimSelection::Level::L8);
+				Assert::AreEqual(aboveMid.params.base.slope, belowMid.params.base.slope, 1e-3,
+					L"lower-tail unbracketed midpoint crossover must be C0-continuous");
+				Assert::AreEqual(aboveMid.targetMaxNits, belowMid.targetMaxNits, 0.5);
 			}
 		}
 

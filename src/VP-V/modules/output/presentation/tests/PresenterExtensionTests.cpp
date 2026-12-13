@@ -1297,5 +1297,452 @@ namespace VpvTests
 			Assert::IsTrue(DistinctChainDepths(RenderAhead::ChainDepthFor(true, false, ratio24),
 				RenderAhead::ChainDepthFor(true, false, ratio60)));
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(MatchedRatePreReadsVBlankClosesScheduleLoopAndHandlesDisjoint)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MatchedRatePreReadsVBlankClosesScheduleLoopAndHandlesDisjoint)
+		{
+			class LocalChain final : public IDXGISwapChain
+			{
+			public:
+				UINT statsPresentCount = 0, lastSubmittedId = 0;
+				UINT presentRefreshCount = 0, syncRefreshCount = 0;
+				LONGLONG syncQpc = 0;
+				HRESULT statsHr = S_OK;
+				int reads = 0;
+				HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* s) override
+				{
+					++reads;
+					if (FAILED(statsHr))
+						return statsHr;
+					s->PresentCount = statsPresentCount;
+					s->PresentRefreshCount = presentRefreshCount;
+					s->SyncRefreshCount = syncRefreshCount;
+					s->SyncQPCTime.QuadPart = syncQpc;
+					s->SyncGPUTime.QuadPart = 0;
+					return S_OK;
+				}
+				HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* c) override { *c = lastSubmittedId; return S_OK; }
+				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
+				ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+				ULONG STDMETHODCALLTYPE Release() override { return 1; }
+				HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return S_OK; }
+				HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL*, IDXGIOutput**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput**) override { return E_NOTIMPL; }
+			};
+
+			LARGE_INTEGER qpcFreq{};
+			Assert::IsTrue(QueryPerformanceFrequency(&qpcFreq) != FALSE && qpcFreq.QuadPart > 0);
+			const double qpcHz = static_cast<double>(qpcFreq.QuadPart);
+			const double hz = 60.0;
+			const double pd = 1.0 / hz;
+
+			PresenterExtension ext;
+			Presenter p;
+			p.matchedRate.enabled = true;
+			p.matchedRate.sourceHz = hz;
+			p.matchedRate.displayHz = hz;
+
+			int host = 0;
+			LocalChain chain;
+			const double vblank0Sec = 50.0;
+
+			// Cold-start Frame 1: swap completes 0.60 refreshes before VBlank 1, while DXGI reports VBlank 0.
+			// Pre-reading GetFrameStatistics before PlanMatchedRate must anchor Frame 1 on VBlank 1 (not swapEndSec)
+			// and read GetFrameStatistics exactly once.
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, 1);
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				Assert::IsTrue(ext.OnPlanPresent(cPlan, plan));
+
+				const double vblank1Sec = vblank0Sec + pd;
+				const double swapEnd1Sec = vblank1Sec - 0.60 * pd;
+				chain.statsPresentCount = 10u;
+				chain.lastSubmittedId = 11u;
+				chain.presentRefreshCount = 100u;
+				chain.syncRefreshCount = 100u;
+				chain.syncQpc = static_cast<LONGLONG>(vblank0Sec * qpcHz);
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 1);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chain;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.targetTimingKnown = true;
+				pc.swapEndQpc = static_cast<int64_t>(swapEnd1Sec * qpcHz);
+				pc.now = swapEnd1Sec + 0.02 * pd;
+				ext.OnAfterPresent(cAfter, pc);
+
+				Assert::AreEqual(1, chain.reads, L"single-read contract: exactly one GetFrameStatistics call on Frame 1");
+				Assert::IsTrue(pc.outcome.committed && p.matchedRate.active);
+				Assert::AreEqual(0.60 * pd * 1000.0, pc.outcome.targetLeadMs, 0.25,
+					L"cold-start Frame 1 must measure lead against real VBlank grid instead of swapEndSec");
+				Assert::IsTrue(p.matchedRate.postPresentSlotSeconds > 0.50 * pd,
+					L"cold-start Frame 1 must preserve full post-present worker slot until VBlank + margin");
+			}
+
+			// Frames 2..4: Frame 1 (submitted id 11) displays on time at refresh 101 on Frame 2's read,
+			// then Frame 2 (submitted id 12, planned for refresh 102) displays 1 refresh late at refresh 103
+			// on Frame 3's read, proving matched-rate frames close the Schedule::Observe + NoteObservation loop.
+			for (int frame = 2; frame <= 4; ++frame)
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, frame);
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				Assert::IsTrue(ext.OnPlanPresent(cPlan, plan));
+
+				const uint32_t observedId = static_cast<uint32_t>(9 + frame);
+				const uint32_t slip = (frame >= 3) ? 1u : 0u;
+				const uint32_t shownRefresh = 99u + static_cast<uint32_t>(frame) + slip;
+				const double syncSec = vblank0Sec + static_cast<double>(shownRefresh - 100u) * pd;
+				chain.statsPresentCount = observedId;
+				chain.lastSubmittedId = observedId + 1u;
+				chain.presentRefreshCount = shownRefresh;
+				chain.syncRefreshCount = shownRefresh;
+				chain.syncQpc = static_cast<LONGLONG>(syncSec * qpcHz);
+				const double nextVsyncSec = syncSec + pd;
+				const double swapEndSec = nextVsyncSec - 0.50 * pd;
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, frame);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chain;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.targetTimingKnown = true;
+				pc.swapEndQpc = static_cast<int64_t>(swapEndSec * qpcHz);
+				pc.now = swapEndSec;
+				ext.OnAfterPresent(cAfter, pc);
+			}
+			Assert::AreEqual(4, chain.reads, L"exactly one GetFrameStatistics read per frame across 4 frames");
+			Assert::IsTrue(p.observedSeen >= 3ull, L"matched-rate path must record closed-loop schedule observations");
+			Assert::IsTrue(p.late >= 1ull, L"1-refresh display slip must be detected closed-loop by schedule.Observe");
+
+			// Disjoint statistics clear end->lastSyncQpc so stale pre-disjoint VBlank QPC is never reused.
+			chain.statsHr = DXGI_ERROR_FRAME_STATISTICS_DISJOINT;
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, 5);
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 5);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chain;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.now = 51.0;
+				ext.OnAfterPresent(cAfter, pc);
+			}
+			const auto end = ext.PresentEndOf(&host);
+			Assert::IsTrue(end != nullptr);
+			Assert::AreEqual(int64_t{ 0 }, end->lastSyncQpc, L"disjoint statistics must clear lastSyncQpc");
+
+			// Negative control: Original pathway makes zero DXGI statistics reads.
+			const int readsBeforeOriginal = chain.reads;
+			p.SetOriginalPathway(true, 52.0);
+			{
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, 6);
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chain;
+				pc.rendered = true;
+				pc.submitted = true;
+				ext.OnAfterPresent(cAfter, pc);
+			}
+			Assert::AreEqual(readsBeforeOriginal, chain.reads, L"Original pathway must perform zero DXGI reads");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SwapchainReplacementResetsSyncAnchorHistogramBaselineAndPresentIds)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SwapchainReplacementResetsSyncAnchorHistogramBaselineAndPresentIds)
+		{
+			class DualIdChain final : public IDXGISwapChain
+			{
+			public:
+				UINT statsPresentCount = 0, lastSubmittedId = 0;
+				UINT presentRefreshCount = 0, syncRefreshCount = 0;
+				LONGLONG syncQpc = 0;
+				HRESULT STDMETHODCALLTYPE GetFrameStatistics(DXGI_FRAME_STATISTICS* s) override
+				{
+					s->PresentCount = statsPresentCount;
+					s->PresentRefreshCount = presentRefreshCount;
+					s->SyncRefreshCount = syncRefreshCount;
+					s->SyncQPCTime.QuadPart = syncQpc;
+					s->SyncGPUTime.QuadPart = 0;
+					return S_OK;
+				}
+				HRESULT STDMETHODCALLTYPE GetLastPresentCount(UINT* c) override { *c = lastSubmittedId; return S_OK; }
+				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override { *out = nullptr; return E_NOINTERFACE; }
+				ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+				ULONG STDMETHODCALLTYPE Release() override { return 1; }
+				HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetParent(REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE Present(UINT, UINT) override { return S_OK; }
+				HRESULT STDMETHODCALLTYPE GetBuffer(UINT, REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL, IDXGIOutput*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetFullscreenState(BOOL*, IDXGIOutput**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT, UINT, UINT, DXGI_FORMAT, UINT) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetContainingOutput(IDXGIOutput**) override { return E_NOTIMPL; }
+			};
+
+			LARGE_INTEGER qpcFreq{};
+			Assert::IsTrue(QueryPerformanceFrequency(&qpcFreq) != FALSE && qpcFreq.QuadPart > 0);
+			const double qpcHz = static_cast<double>(qpcFreq.QuadPart);
+			const double pd = 1.0 / 60.0;
+
+			PresenterExtension ext;
+			Presenter p;
+			p.matchedRate.enabled = true;
+			p.matchedRate.sourceHz = 60.0;
+			p.matchedRate.displayHz = 60.0;
+			p.presentIntervals.emplace_back(50u, 2);
+
+			int host = 0;
+			DualIdChain chainA, chainB;
+
+			for (uint32_t i = 1; i <= 12; ++i)
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, static_cast<int64_t>(i));
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+
+				chainA.statsPresentCount = 40u + i;
+				chainA.lastSubmittedId = 41u + i;
+				chainA.presentRefreshCount = 500u + i;
+				chainA.syncRefreshCount = 500u + i;
+				const double syncSec = 200.0 + static_cast<double>(i) * pd;
+				chainA.syncQpc = static_cast<LONGLONG>(syncSec * qpcHz);
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, static_cast<int64_t>(i));
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chainA;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.swapEndQpc = static_cast<int64_t>((syncSec + 0.5 * pd) * qpcHz);
+				pc.now = syncSec + 0.5 * pd;
+				ext.OnAfterPresent(cAfter, pc);
+			}
+
+			const auto end = ext.PresentEndOf(&host);
+			Assert::IsTrue(end != nullptr);
+			Assert::AreEqual(0u, end->vsync.Resets());
+			const uint32_t displayedBeforeSwap = end->vsync.Displayed();
+			Assert::IsTrue(displayedBeforeSwap > 0u);
+
+			// Replace chainA with chainB without returning DXGI_ERROR_FRAME_STATISTICS_DISJOINT.
+			for (uint32_t i = 1; i <= 4; ++i)
+			{
+				RE::FrameContext cPlan = Frame(&host, RE::FramePhase::PlanPresent, static_cast<int64_t>(20 + i));
+				RE::PresentPlan plan;
+				plan.presenter = &p;
+				ext.OnPlanPresent(cPlan, plan);
+
+				chainB.statsPresentCount = i;
+				chainB.lastSubmittedId = i + 1u;
+				chainB.presentRefreshCount = 10u + i;
+				chainB.syncRefreshCount = 10u + i;
+				const double syncSec = 201.0 + static_cast<double>(i) * pd;
+				chainB.syncQpc = static_cast<LONGLONG>(syncSec * qpcHz);
+
+				RE::FrameContext cAfter = Frame(&host, RE::FramePhase::AfterPresent, static_cast<int64_t>(20 + i));
+				RE::PresentContext pc;
+				pc.presenter = &p;
+				pc.native = &chainB;
+				pc.kind = RE::AfterPresentKind::NoExtras;
+				pc.rendered = true;
+				pc.submitted = true;
+				pc.swapEndQpc = static_cast<int64_t>((syncSec + 0.5 * pd) * qpcHz);
+				pc.now = syncSec + 0.5 * pd;
+				ext.OnAfterPresent(cAfter, pc);
+			}
+
+			Assert::IsTrue(end->lastSwapchain == &chainB);
+			Assert::AreEqual(1u, end->vsync.Resets(),
+				L"swapchain replacement resets histogram pairing exactly once and stays stable on subsequent frames");
+			Assert::IsTrue(end->vsync.Displayed() > displayedBeforeSwap,
+				L"window displayed counts continue accumulating cleanly on the replacement swapchain");
+			Assert::IsTrue(p.idsSwapchain == &chainB);
+			const bool hasStaleChainAId = std::any_of(p.presentIntervals.begin(), p.presentIntervals.end(),
+				[](const std::pair<uint32_t, int>& item) { return item.first >= 40u; });
+			Assert::IsFalse(hasStaleChainAId, L"stale swapchain presentIntervals must be purged on replacement");
+			Assert::IsFalse(p.presentIntervals.empty(), L"replacement swapchain records its own presentIntervals");
+			Assert::AreEqual(6u, p.expectedPresent, L"expectedPresent tracks chainB IDs cleanly (lastSubmittedId 5 + 1)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(GateHoldsSteadyAcrossNinetySecondsPastKnownCostExpiryAndRecoversOnRealDrop)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(GateHoldsSteadyAcrossNinetySecondsPastKnownCostExpiryAndRecoversOnRealDrop)
+		{
+			const double ps = 1.0 / 24.0;
+			const double pd = 1.0 / 60.0;
+
+			// 1. L1 steady-state over 90 seconds (2,160 frames, well beyond 30 s KnownCost expiry) +
+			// genuine workload-drop release of latchedOwnSavingMs onto L0:
+			// L0 own-vector extras (12 ms) overload the 0.85 * 41.67 ms = 35.42 ms budget (22 + 2*12 + 2 = 48 ms),
+			// while L1 external-vector extras (4 ms) fit (22 + 2*4 + 2 = 32 ms). Must step down to L1, retain
+			// latchedOwnSavingMs (8 ms) without oscillating back to L0 across 90 s or on a sub-threshold drop,
+			// and then release latchedOwnSavingMs and recover L1 -> L0 when newFrameCost drops by >= requiredDropMs.
+			{
+				Presenter pL1;
+				RenderAhead::PresenterGateFrame gf;
+				gf.sourcePeriod = ps;
+				gf.displayPeriod = pd;
+				gf.utilisation = 0.85;
+				gf.vpOwnedChain = true;
+				gf.l1Available = true;
+				gf.maxExtras = 2;
+
+				double now = 0.0;
+				bool reachedL1 = false;
+				int climbsToL0 = 0;
+				for (int i = 0; i < 24 * 90; ++i)
+				{
+					now += ps;
+					pL1.newFrameCost.Add(now, 22.0);
+					pL1.estimateCost.Add(now, 2.0);
+					if (pL1.gate.Level() == 0)
+						pL1.extraCostOwn.Add(now, 12.0);
+					else
+						pL1.extraCostExternal.Add(now, 4.0);
+					const RenderAhead::PresenterGateResult r = pL1.UpdateGate(now, gf);
+					if (r.level == 1)
+						reachedL1 = true;
+					if (reachedL1 && r.change.changed && r.change.to == 0)
+						++climbsToL0;
+				}
+				Assert::IsTrue(reachedL1);
+				Assert::AreEqual(0, climbsToL0, L"L1 must not oscillate back to L0 when extraCostOwn expires after 30 s");
+				Assert::AreEqual(1, pL1.gate.Level());
+				Assert::IsFalse(pL1.extraCostOwn.Known(), L"precondition: extraCostOwn KnownCost window expired past 30 s");
+				Assert::IsTrue(pL1.latchedOwnSavingMs >= 7.9);
+				Assert::AreEqual(22.0, pL1.latchedOwnSavingBaselineNewFrameMs, 1e-9);
+
+				// Negative control: a sub-threshold newFrameCost dip (22 -> 19.5 ms < requiredDropMs = 4.17 ms)
+				// keeps latchedOwnSavingMs active and holds L1.
+				for (int i = 0; i < 24 * 15; ++i)
+				{
+					now += ps;
+					pL1.newFrameCost.Add(now, 19.5);
+					pL1.estimateCost.Add(now, 1.5);
+					pL1.extraCostExternal.Add(now, 3.0);
+					(void)pL1.UpdateGate(now, gf);
+				}
+				Assert::AreEqual(1, pL1.gate.Level(), L"sub-threshold drop must retain latchedOwnSavingMs and stay at L1");
+				Assert::IsTrue(pL1.latchedOwnSavingMs >= 7.9);
+
+				// Genuine workload drop (22 -> 15 ms, drop 7.0 ms >= requiredDropMs = 4.17 ms; lighter 3.0 ms external
+				// and 4.5 ms own extras that fit L0, whereas stale 8 ms latched saving would falsely price L0 at
+				// 15 + 1.5 + 2*(3 + 8) + 1 = 39.5 ms > 31.25 ms and trap L1): releases latchedOwnSavingMs and climbs L1 -> L0.
+				bool clearedBeforeClimb = false;
+				for (int i = 0; i < 24 * 45; ++i)
+				{
+					now += ps;
+					pL1.newFrameCost.Add(now, 15.0);
+					pL1.estimateCost.Add(now, 1.5);
+					if (pL1.gate.Level() == 0)
+						pL1.extraCostOwn.Add(now, 4.5);
+					else
+						pL1.extraCostExternal.Add(now, 3.0);
+					(void)pL1.UpdateGate(now, gf);
+					if (pL1.gate.Level() == 1 && pL1.latchedOwnSavingMs == 0.0)
+						clearedBeforeClimb = true;
+				}
+				Assert::IsTrue(clearedBeforeClimb, L"genuine >= requiredDropMs drop past 30 s expiry must release latchedOwnSavingMs");
+				Assert::AreEqual(0, pL1.gate.Level(), L"released latchedOwnSavingMs must allow L1 -> L0 recovery and hold L0");
+				Assert::AreEqual(0.0, pL1.latchedOwnSavingMs, 1e-12);
+				Assert::AreEqual(0.0, pL1.latchedOwnSavingBaselineNewFrameMs, 1e-12);
+			}
+
+			// 2. Hold steady-state over 90 seconds + genuine workload drop recovery control + ResetGate cleanup.
+			{
+				Presenter pHold;
+				RenderAhead::PresenterGateFrame gf;
+				gf.sourcePeriod = ps;
+				gf.displayPeriod = pd;
+				gf.utilisation = 0.85;
+				gf.vpOwnedChain = true;
+				gf.l1Available = false;
+				gf.maxExtras = 2;
+				const int holdLvl = RenderAhead::HoldLevel(gf.maxExtras);
+
+				double now = 0.0;
+				bool reachedHold = false;
+				int climbsOutDuringOverload = 0;
+				for (int i = 0; i < 24 * 90; ++i)
+				{
+					now += ps;
+					pHold.newFrameCost.Add(now, 26.0);
+					if (pHold.gate.Level() < holdLvl)
+					{
+						pHold.extraCostOwn.Add(now, 18.0);
+						pHold.estimateCost.Add(now, 2.0);
+					}
+					const RenderAhead::PresenterGateResult r = pHold.UpdateGate(now, gf);
+					if (r.level == holdLvl)
+						reachedHold = true;
+					if (reachedHold && r.change.changed && r.change.to < holdLvl)
+						++climbsOutDuringOverload;
+				}
+				Assert::IsTrue(reachedHold);
+				Assert::AreEqual(0, climbsOutDuringOverload,
+					L"Hold must not re-probe every 35 s when newFrameCost has not materially improved");
+				Assert::AreEqual(holdLvl, pHold.gate.Level());
+
+				// In-test recovery control: when newFrameCost genuinely drops (from 26 ms to 8 ms) and extras are light (4 ms),
+				// the latched Hold cost releases and the gate climbs all the way back to L0.
+				for (int i = 0; i < 24 * 35; ++i)
+				{
+					now += ps;
+					pHold.newFrameCost.Add(now, 8.0);
+					if (pHold.gate.Level() < holdLvl)
+					{
+						pHold.extraCostOwn.Add(now, 4.0);
+						pHold.estimateCost.Add(now, 1.0);
+					}
+					(void)pHold.UpdateGate(now, gf);
+				}
+				Assert::AreEqual(0, pHold.gate.Level(),
+					L"genuine newFrameCost drop must release Hold latch and recover to L0");
+				Assert::AreEqual(0.0, pHold.failedProbeExtraMs, 1e-12);
+
+				pHold.latchedOwnSavingMs = 5.0;
+				pHold.latchedOwnSavingBaselineNewFrameMs = 22.0;
+				pHold.failedProbeExtraMs = 12.0;
+				pHold.holdBaselineNewFrameMs = 20.0;
+				pHold.ResetGate();
+				Assert::AreEqual(0.0, pHold.latchedOwnSavingMs, 1e-12);
+				Assert::AreEqual(0.0, pHold.latchedOwnSavingBaselineNewFrameMs, 1e-12);
+				Assert::AreEqual(0.0, pHold.failedProbeExtraMs, 1e-12);
+				Assert::AreEqual(0.0, pHold.holdBaselineNewFrameMs, 1e-12);
+			}
+		}
 	};
 }

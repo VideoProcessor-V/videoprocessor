@@ -7,6 +7,7 @@
 #include <VP-V/core/OrderValidator.h>
 #include <VP-V/core/OriginalPathway.h>
 #include <VP-V/core/SlotRegistry.h>
+#include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #if defined(_WIN64)
 #include <VP-V/modules/control/config/VpvRendererSettings.h>
@@ -14,7 +15,9 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -269,6 +272,118 @@ namespace Tests
 			Assert::IsTrue(on.engaged);
 			Assert::AreEqual(std::string("DV display mapping: container"), on.id);
 			Assert::IsFalse(FallbackCatalog::DvDisplayMappingContainer(false, "").engaged);
+		}
+	};
+
+	TEST_CLASS(ContrastRecoveryWarmupHeaderContractTests)
+	{
+		static VpContrastRecoveryWarmup::Contract MakeValidContract()
+		{
+			VpContrastRecoveryWarmup::PlaneKey srcPlane;
+			srcPlane.format = "r16";
+			srcPlane.w = 1920;
+			srcPlane.h = 1080;
+			srcPlane.components = 1;
+			VpContrastRecoveryWarmup::PlaneKey dstPlane;
+			dstPlane.format = "rgb10a2";
+			dstPlane.w = 1920;
+			dstPlane.h = 1080;
+			dstPlane.components = 3;
+			VpContrastRecoveryWarmup::Contract c;
+			c.revision = 1;
+			c.targetActive = true;
+			c.source.planes.push_back(srcPlane);
+			c.target.planes.push_back(dstPlane);
+			return c;
+		}
+
+	public:
+		TEST_METHOD(GateResumeAfterTimeoutClearsTimedOutAndGuardsNonMonotonicClock)
+		{
+			VpContrastRecoveryWarmup::Gate gate;
+			const std::string key = "cr-resume-key";
+			const std::string label = "contrast recovery on";
+
+			auto s0 = gate.Evaluate(true, key, label, VpContrastRecoveryWarmup::Status::Missing, 10.0);
+			Assert::IsFalse(s0.allow);
+			Assert::IsTrue(s0.pending && !s0.failed);
+
+			// Exceed single-attempt timeout -> enters timedOut (failed = true, pending = false).
+			auto sTimeout = gate.Evaluate(true, key, label, VpContrastRecoveryWarmup::Status::Pending,
+				10.0 + VpContrastRecoveryWarmup::Gate::kTimeoutSeconds + 1.0);
+			Assert::IsFalse(sTimeout.allow);
+			Assert::IsTrue(sTimeout.failed && !sTimeout.pending);
+
+			// Drop demand (wanted = false), then resume demand on the same key: timedOut must clear.
+			auto sIdle = gate.Evaluate(false, key, label, VpContrastRecoveryWarmup::Status::Pending, 60.0);
+			Assert::IsTrue(sIdle.allow);
+			auto sResumed = gate.Evaluate(true, key, label, VpContrastRecoveryWarmup::Status::Pending, 61.0);
+			Assert::IsFalse(sResumed.allow);
+			Assert::IsTrue(sResumed.pending, L"resumed evaluation must return to pending");
+			Assert::IsFalse(sResumed.failed, L"resumed evaluation must clear stale timedOut flag");
+
+			// Non-monotonic backward clock step clamps since and epochLast without premature timeout.
+			auto sBack = gate.Evaluate(true, key, label, VpContrastRecoveryWarmup::Status::Pending, 50.0);
+			Assert::IsFalse(sBack.allow);
+			Assert::IsTrue(sBack.pending && !sBack.failed);
+			auto sReady = gate.Evaluate(true, key, label, VpContrastRecoveryWarmup::Status::Ready, 52.0);
+			Assert::IsTrue(sReady.allow && !sReady.bypass);
+			Assert::IsTrue(sReady.log.find("after -") == std::string::npos, L"ready log duration must be non-negative");
+			Assert::IsTrue(sReady.log.find("after 2.0 s") != std::string::npos, L"ready log must report 2.0 s after non-monotonic clamp");
+		}
+
+		TEST_METHOD(ContractCanonicalizesNegativeZeroAndNaNAndTracksExtendedFields)
+		{
+			const VpContrastRecoveryWarmup::Contract posZero = MakeValidContract();
+			VpContrastRecoveryWarmup::Contract negZero = posZero;
+			const double nz = std::copysign(0.0, -1.0);
+			negZero.contrastRecoveryValue = nz;
+			negZero.filmStrength = nz;
+			negZero.source.planes[0].shiftX = nz;
+			negZero.source.hdrPrim[0] = nz;
+			Assert::AreEqual(VpContrastRecoveryWarmup::MakeKey(posZero), VpContrastRecoveryWarmup::MakeKey(negZero),
+				L"-0.0 and +0.0 must produce identical contract keys");
+			Assert::AreEqual(VpContrastRecoveryWarmup::Signature(posZero), VpContrastRecoveryWarmup::Signature(negZero),
+				L"-0.0 and +0.0 must produce identical contract hashes");
+
+			VpContrastRecoveryWarmup::Contract posNan = posZero;
+			VpContrastRecoveryWarmup::Contract negNan = posZero;
+			posNan.contrastSmoothness = std::numeric_limits<double>::quiet_NaN();
+			negNan.contrastSmoothness = std::copysign(std::numeric_limits<double>::quiet_NaN(), -1.0);
+			Assert::AreEqual(VpContrastRecoveryWarmup::MakeKey(posNan), VpContrastRecoveryWarmup::MakeKey(negNan),
+				L"+NaN and -NaN must canonicalize to the same key");
+			Assert::AreEqual(VpContrastRecoveryWarmup::Signature(posNan), VpContrastRecoveryWarmup::Signature(negNan),
+				L"+NaN and -NaN must canonicalize to the same hash");
+
+			// Negative controls: real shader-affecting fields (doviMethod, hdrPrim, vpvIdentityPqPassthrough,
+			// hasExtendedRangeRestoreTex, barrierBeforeErRestoreStages) must change both key and signature.
+			const std::string baseKey = VpContrastRecoveryWarmup::MakeKey(posZero);
+			const unsigned long long baseSig = VpContrastRecoveryWarmup::Signature(posZero);
+
+			VpContrastRecoveryWarmup::Contract cDovi = posZero;
+			cDovi.source.doviMethod[0] = 1u;
+			Assert::AreNotEqual(baseKey, VpContrastRecoveryWarmup::MakeKey(cDovi));
+			Assert::AreNotEqual(baseSig, VpContrastRecoveryWarmup::Signature(cDovi));
+
+			VpContrastRecoveryWarmup::Contract cPrim = posZero;
+			cPrim.source.hdrPrim[0] = 0.708;
+			Assert::AreNotEqual(baseKey, VpContrastRecoveryWarmup::MakeKey(cPrim));
+			Assert::AreNotEqual(baseSig, VpContrastRecoveryWarmup::Signature(cPrim));
+
+			VpContrastRecoveryWarmup::Contract cPqPass = posZero;
+			cPqPass.vpvIdentityPqPassthrough = true;
+			Assert::AreNotEqual(baseKey, VpContrastRecoveryWarmup::MakeKey(cPqPass));
+			Assert::AreNotEqual(baseSig, VpContrastRecoveryWarmup::Signature(cPqPass));
+
+			VpContrastRecoveryWarmup::Contract cErTex = posZero;
+			cErTex.hasExtendedRangeRestoreTex = true;
+			Assert::AreNotEqual(baseKey, VpContrastRecoveryWarmup::MakeKey(cErTex));
+			Assert::AreNotEqual(baseSig, VpContrastRecoveryWarmup::Signature(cErTex));
+
+			VpContrastRecoveryWarmup::Contract cErOrder = posZero;
+			cErOrder.barrierBeforeErRestoreStages = 0x40u;
+			Assert::AreNotEqual(baseKey, VpContrastRecoveryWarmup::MakeKey(cErOrder));
+			Assert::AreNotEqual(baseSig, VpContrastRecoveryWarmup::Signature(cErOrder));
 		}
 	};
 }

@@ -421,5 +421,126 @@ namespace Tests
 				Assert::IsFalse(std::memcmp(a, bumped, sizeof(a)) == 0, L"negative control: memcmp sees a minimal input change");
 			}
 		}
+
+		// T4-02: opt-in wtwExcessGamutCap prevents above-white excess chroma C_ex from driving non-negative channels
+		// below black (both when limit >= 1 on bright saturating trims and when limit < 1 on darkening+saturating trims)
+		// while preserving exact CIE luminance Y2 and keeping default wtwExcessGamutCap == false 100% bit-identical.
+		TEST_METHOD(WtwExcessGamutCapEliminatesNegativeExcursionsWhilePreservingLuminanceAndDefaultParity)
+		{
+			using namespace TrimsAboveWhite;
+			for (const Signal& s : { PqSignal(600.0), GammaSignal(100.0) })
+			{
+				const double scale = s.peakNits / 600.0;
+				const double wtwNits[3] = { 1200.0 * scale, 1200.0 * scale, 20.0 * scale };
+				double px[3];
+				for (int c = 0; c < 3; ++c)
+					px[c] = DolbyVisionTrims::FromNits(wtwNits[c], s);
+
+				// Darkening + saturating WTW trim where limit = (Y2 + Cex[2]) / -Cin[2] < 1.0 (~0.602).
+				Params l2Trim;
+				l2Trim.slope = 0.96;
+				l2Trim.saturationGain = 1.5;
+
+				double unguarded[3] = { px[0], px[1], px[2] };
+				DolbyVisionTrims::ApplyPixel(unguarded, l2Trim, s, false);
+				const double unguardedBlue = DolbyVisionTrims::ToNits(unguarded[2], s);
+				Assert::IsTrue(unguardedBlue < -100.0 * scale,
+					L"negative control: wtwExcessGamutCap=false drives blue channel deep below black on WTW pixel");
+
+				double capped[3] = { px[0], px[1], px[2] };
+				DolbyVisionTrims::ApplyPixel(capped, l2Trim, s, true);
+				double defCall[3] = { px[0], px[1], px[2] };
+				DolbyVisionTrims::ApplyPixel(defCall, l2Trim, s);
+				Assert::AreEqual(0, std::memcmp(capped, defCall, sizeof(defCall)),
+					L"default ApplyPixel must use wtwExcessGamutCap=true matching DV trims.glsl");
+				double cappedNits[3], unguardedNits[3];
+				for (int c = 0; c < 3; ++c)
+				{
+					cappedNits[c] = DolbyVisionTrims::ToNits(capped[c], s);
+					unguardedNits[c] = DolbyVisionTrims::ToNits(unguarded[c], s);
+					Assert::IsTrue(cappedNits[c] >= -1e-9 * s.peakNits,
+						L"T4-02 L2: wtwExcessGamutCap=true must prevent negative channel excursions");
+				}
+				const double yUnguarded = s.kr * unguardedNits[0] + s.kg * unguardedNits[1] + s.kb * unguardedNits[2];
+				const double yCapped = s.kr * cappedNits[0] + s.kg * cappedNits[1] + s.kb * cappedNits[2];
+				Assert::AreEqual(yUnguarded, yCapped, 1e-9 * s.peakNits,
+					L"T4-02 L2: WTW gamut cap must preserve target CIE luminance Y2");
+
+				// L8 ExtrasNeutral forwarding + L8 active extras path.
+				DvTrimSelection::ExtParams extNeutral;
+				extNeutral.base = l2Trim;
+				double l8Fwd[3] = { px[0], px[1], px[2] };
+				DvTrimSelection::ApplyPixel(l8Fwd, extNeutral, s, true);
+				Assert::AreEqual(0, std::memcmp(capped, l8Fwd, sizeof(capped)),
+					L"DvTrimSelection::ApplyPixel must forward wtwExcessGamutCap when ExtrasNeutral(p)");
+
+				DvTrimSelection::ExtParams extActive = extNeutral;
+				extActive.midContrast = -0.15;
+				extActive.saturation[1] = 1.25;
+				double l8Unguarded[3] = { px[0], px[1], px[2] }, l8Capped[3] = { px[0], px[1], px[2] };
+				DvTrimSelection::ApplyPixel(l8Unguarded, extActive, s, false);
+				DvTrimSelection::ApplyPixel(l8Capped, extActive, s, true);
+				Assert::IsTrue(DolbyVisionTrims::ToNits(l8Unguarded[2], s) < -50.0 * scale,
+					L"negative control: L8 wtwExcessGamutCap=false drives blue channel below black");
+				double l8UngNits[3], l8CapNits[3];
+				for (int c = 0; c < 3; ++c)
+				{
+					l8UngNits[c] = DolbyVisionTrims::ToNits(l8Unguarded[c], s);
+					l8CapNits[c] = DolbyVisionTrims::ToNits(l8Capped[c], s);
+					Assert::IsTrue(l8CapNits[c] >= -1e-9 * s.peakNits,
+						L"T4-02 L8: wtwExcessGamutCap=true must prevent negative channel excursions");
+				}
+				Assert::AreEqual(
+					s.kr * l8UngNits[0] + s.kg * l8UngNits[1] + s.kb * l8UngNits[2],
+					s.kr * l8CapNits[0] + s.kg * l8CapNits[1] + s.kb * l8CapNits[2],
+					1e-9 * s.peakNits, L"T4-02 L8: WTW gamut cap must preserve target CIE luminance Y2");
+
+				// In-range pixel (t <= 1.0): wtwExcessGamutCap=true is bit-identical to false.
+				double inPx[3];
+				for (int c = 0; c < 3; ++c)
+					inPx[c] = DolbyVisionTrims::FromNits((c == 2 ? 10.0 : 300.0) * scale, s);
+				double inDef[3] = { inPx[0], inPx[1], inPx[2] }, inCap[3] = { inPx[0], inPx[1], inPx[2] };
+				DolbyVisionTrims::ApplyPixel(inDef, l2Trim, s, false);
+				DolbyVisionTrims::ApplyPixel(inCap, l2Trim, s, true);
+				Assert::AreEqual(0, std::memcmp(inDef, inCap, sizeof(inDef)),
+					L"in-range pixels (t <= 1) must remain bit-identical with wtwExcessGamutCap=true");
+
+				// C0 continuity across reference white t = 1.0 (Y = Yw * (1 - 1e-7) vs Yw * (1 + 1e-7)):
+				const double Yw = DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::PqFromNits(s.peakNits));
+				double loWhite[3] = { DolbyVisionTrims::FromNits((Yw * (1.0 - 1e-7)) / s.kr, s), 0.0, 0.0 };
+				double hiWhite[3] = { DolbyVisionTrims::FromNits((Yw * (1.0 + 1e-7)) / s.kr, s), 0.0, 0.0 };
+				DolbyVisionTrims::ApplyPixel(loWhite, l2Trim, s);
+				DolbyVisionTrims::ApplyPixel(hiWhite, l2Trim, s);
+				for (int c = 0; c < 3; ++c)
+					Assert::AreEqual(DolbyVisionTrims::ToNits(loWhite[c], s),
+						DolbyVisionTrims::ToNits(hiWhite[c], s), 1e-2 * s.peakNits,
+						L"ApplyPixel must remain C0-continuous across reference white t = 1.0");
+
+				// Non-darkening saturating trim inside the 16-PQ-code shoulder midpoint (t = 1 + 0.5 * fadeT) never drives channels negative:
+				const double peakPq = DolbyVisionTrims::PqFromNits(s.peakNits);
+				const double fadeT = (DolbyVisionTrims::kOffsetFadePq / peakPq > 1e-6) ? (DolbyVisionTrims::kOffsetFadePq / peakPq) : 1e-6;
+				const double yMid = DolbyVisionTrims::NitsFromPq((1.0 + 0.5 * fadeT) * peakPq);
+				DolbyVisionTrims::Params boostSat;
+				boostSat.slope = 1.15;
+				boostSat.saturationGain = 1.80;
+				double shL2[3] = {
+					DolbyVisionTrims::FromNits(yMid / (1.0 - s.kb), s),
+					DolbyVisionTrims::FromNits(yMid / (1.0 - s.kb), s),
+					0.0,
+				};
+				double shL8[3] = { shL2[0], shL2[1], shL2[2] };
+				DvTrimSelection::ExtParams boostExt;
+				boostExt.base = boostSat;
+				DolbyVisionTrims::ApplyPixel(shL2, boostSat, s);
+				DvTrimSelection::ApplyPixel(shL8, boostExt, s);
+				for (int c = 0; c < 3; ++c)
+				{
+					Assert::IsTrue(DolbyVisionTrims::ToNits(shL2[c], s) >= -1e-9 * s.peakNits,
+						L"L2 WTW shoulder midpoint must never push saturated non-darkening channels negative");
+					Assert::IsTrue(DolbyVisionTrims::ToNits(shL8[c], s) >= -1e-9 * s.peakNits,
+						L"L8 WTW shoulder midpoint must never push saturated non-darkening channels negative");
+				}
+			}
+		}
 	};
 }

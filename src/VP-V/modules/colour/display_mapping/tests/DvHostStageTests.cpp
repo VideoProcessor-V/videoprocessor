@@ -54,6 +54,7 @@ DisplayProfile EvaluateSceneDisplayProfileShadow(const SceneDescriptor& frameSce
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
@@ -2159,6 +2160,290 @@ namespace Tests
 				stage.OnTunnelState(true, &dm);
 				Assert::IsTrue(rows.engaged.empty(), (L"recovered: both rows released" + at).c_str());
 			}
+		}
+	};
+
+	TEST_CLASS(DvHostStageWave1HardeningTests)
+	{
+	public:
+		// T2-03 / T1-07a / T1-07b / T2-06:
+		// - m_lutKey aligns sMax/sAvg with effective pl_hdr_metadata_type (HDR10 ignores max_pq_y/avg_pq_y and tracks max_cll).
+		// - Turning colour.dm_trims slot off (trimsStageRuns=false) clears m_trimsShaderMissing, unblocks dolby_style, omits
+		//   "+ trims" from FallbackName/StatusText, and PrepareToneAndTrims resets m_trimsEvaluated / m_trimsTargetNits every frame.
+		// - PrepareDmPreDeband clears DmPreHook() when turned off / slot off / OriginalPathway.
+		// - AppendTrimsFrameParams sanitizes non-finite or non-positive gamma/kind/param/peak.
+		TEST_METHOD(LutKeyFollowsEffectiveMetadataModeAndTrimsSlotOffUnblocksDolbyStyleAndClearsHooks)
+		{
+			using namespace DvHost;
+			const VpvDolbyVisionMetadata dm = TrimmedDm();
+
+			// 1. T2-03: under PL_HDR_METADATA_HDR10 (dv_l1_cie_y off), m_lastToneCurve.sMax (emitted via dv_tm_smax) follows
+			//    max_cll instead of unused max_pq_y, whereas PL_HDR_METADATA_ANY uses complete CIE_Y.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				Run run;
+				run.mode = "dolby_style";
+				run.trims = true;
+				pl_color_map_params cmp = pl_color_map_default_params;
+				cmp.metadata = PL_HDR_METADATA_HDR10;
+				std::vector<const pl_hook*> hooks;
+
+				pl_frame img = Picture(true);
+				img.color.hdr.max_luma = 4000.0f;
+				img.color.hdr.max_cll = 1200.0f;
+				img.color.hdr.max_pq_y = static_cast<float>(DvMath::PqFromNits(3000.0));
+				img.color.hdr.avg_pq_y = static_cast<float>(DvMath::PqFromNits(150.0));
+				DvHostFidelity::FrameInputs fin{};
+				fin.dm = &dm;
+				fin.switches.toneChroma = true; // emits m_lastToneCurve.ToToneCurveParams() into dv_tm_smax
+				fin.dolbyStyleWanted = true;
+				stage.PrepareDvFidelityFrame(img, fin);
+				run.Frame(stage, img, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, cmp, hooks);
+				Assert::AreEqual(DvMath::PqFromNits(1200.0), ParamOr(run.lastParams, "dv_tm_smax", -1.0), 1e-6,
+					L"T2-03: PL_HDR_METADATA_HDR10 must size LUT curve from max_cll, not unused max_pq_y");
+
+				// Changing max_cll invalidates m_lutKey and updates dv_tm_smax.
+				img.color.hdr.max_cll = 2200.0f;
+				run.Frame(stage, img, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, cmp, hooks);
+				Assert::AreEqual(DvMath::PqFromNits(2200.0), ParamOr(run.lastParams, "dv_tm_smax", -1.0), 1e-6);
+
+				// Negative control: under PL_HDR_METADATA_ANY, the exact same frame uses complete CIE_Y (3000 nits).
+				cmp.metadata = PL_HDR_METADATA_ANY;
+				run.Frame(stage, img, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, cmp, hooks);
+				Assert::AreEqual(static_cast<double>(img.color.hdr.max_pq_y), ParamOr(run.lastParams, "dv_tm_smax", -1.0), 1e-6);
+			}
+
+			// 2. T1-07a: trimsStageRuns=false clears m_trimsShaderMissing, unblocks dolby_style, and resets TakeTrimsSelection.
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				Run run;
+				run.mode = "dolby_style";
+				run.trims = true;
+				run.trimsSlot = 1;
+				run.curve = "spline";
+				pl_color_map_params cmp = pl_color_map_default_params;
+				cmp.tone_mapping_function = &pl_tone_map_spline;
+				std::vector<const pl_hook*> hooks;
+				const pl_frame img = Picture(true);
+				const pl_frame tgt = Target(PL_COLOR_TRC_PQ, 100.0f);
+
+				// Frame 1 latches m_trimsShaderMissing; frame 2 blocks dolby_style while trimsSlot == 1.
+				run.Frame(stage, img, tgt, &dm, cmp, hooks);
+				run.Frame(stage, img, tgt, &dm, cmp, hooks);
+				Assert::IsTrue(reg.Has("DV tone mapping"), L"negative control: missing shader with trimsSlot=1 blocks dolby_style");
+				Assert::IsNotNull(stage.TakeTrimsSelection(), L"frame 2 evaluated trims selection");
+
+				// Evaluate again without consuming TakeTrimsSelection, then turn trimsSlot = 0:
+				// m_trimsEvaluated and m_trimsTargetNits MUST reset, m_trimsShaderMissing clears, and dolby_style runs!
+				run.Frame(stage, img, tgt, &dm, cmp, hooks);
+				run.trimsSlot = 0;
+				run.Frame(stage, img, tgt, &dm, cmp, hooks);
+				Assert::IsFalse(reg.Has("DV tone mapping"), L"T1-07a: dm_trims slot off must unblock dolby_style");
+				Assert::IsTrue(cmp.tone_mapping_function == &DvDolbyStyle::Function());
+				Assert::IsNull(stage.TakeTrimsSelection(), L"T1-07a: stale TakeTrimsSelection must not leak into slot-off frame");
+				Assert::AreEqual(0.0, stage.TrimsTargetNits(), 0.0, L"T1-07a: TrimsTargetNits resets to 0 when trims do not evaluate");
+
+				// Under calibration LUT fallback with trims=true but trimsSlot=0, FallbackName omits "+ trims".
+				pl_frame lutTarget = tgt;
+				static const int dummyLut = 0;
+				lutTarget.lut = reinterpret_cast<const pl_custom_lut*>(&dummyLut);
+				run.Frame(stage, img, lutTarget, &dm, cmp, hooks);
+				Assert::AreEqual(std::string("a calibration LUT is active: spline"), reg.engaged["DV tone mapping"]);
+			}
+
+			// 3. T1-07b & T2-06: PrepareDmPreDeband clears DmPreHook on off/slotOff/originalPathway, and AppendTrimsFrameParams sanitizes.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				CustomHookChain::TemplateValues tv;
+				DmPreDeband::Inputs in{};
+				in.mode = "auto";
+				in.slotRuns = true;
+				in.originalPathway = false;
+				in.dolbyVisionPicture = true;
+				in.tapAvailable = true;
+				in.qualityAvailable = true;
+				in.effectiveBits = 8.0;
+				in.bitrateQuality = 0.35;
+				Assert::IsTrue(stage.PrepareDmPreDeband(in, tv).active);
+				Assert::IsTrue(stage.DmPreDebandHook().SubmittedCount(false) > 0, L"active DV deband loads hook");
+
+				in.mode = "off";
+				Assert::IsFalse(stage.PrepareDmPreDeband(in, tv).active);
+				Assert::AreEqual<size_t>(0, stage.DmPreDebandHook().SubmittedCount(false), L"T1-07b: mode=off clears DmPreHook");
+
+				const double nan = std::numeric_limits<double>::quiet_NaN();
+				DvTrimSelection::ExtParams ext;
+				DvHostFidelity::PrimariesCache cache;
+				DvHostFidelity::RefreshPrimariesCache(cache, PL_COLOR_PRIM_BT_2020, false);
+				DvHostFidelity::TrimsFrameParams tfp{};
+				tfp.extParams = &ext;
+				tfp.primaries = &cache;
+				tfp.outputGamma = -1.0;
+				tfp.trcKind = 99;
+				tfp.trcParam = nan;
+				tfp.peakNits = nan;
+				DvHostStage::ParameterList out;
+				DvHostFidelity::AppendTrimsFrameParams(tfp, out);
+				Assert::AreEqual(2.4, ParamOr(out, "dv_gamma", -1.0), 0.0);
+				Assert::AreEqual(0.0, ParamOr(out, "dv_trc_kind", -1.0), 0.0);
+				Assert::AreEqual(0.0, ParamOr(out, "dv_trc_param", -1.0), 0.0);
+				Assert::AreEqual(100.0, ParamOr(out, "dv_peak_nits", -1.0), 0.0);
+				Assert::IsTrue(std::isfinite(ParamOr(out, "dv_peak_pq", nan)));
+			}
+		}
+
+		// T3-03 / T3-04: Hdr10PlusCurve::MapLut target_luma-only OOTF + BTB sign preservation, and DvHostStage SDR source
+		// gating, absent-sceneAvg preservation, and active DTM fallback continuity on invalid HDR10+ packets.
+		TEST_METHOD(Hdr10PlusMapLutOotfTargetLumaBtbAndHostStageSdrAndInvalidFallbackGuards)
+		{
+			using namespace DvHost;
+
+			// 1. T3-03: MapLut honours target_luma > 0 with num_anchors == 0 && knee == (0, 0), and preserves BTB negative sign.
+			{
+				pl_tone_map_params tm{};
+				tm.input_scaling = PL_HDR_PQ;
+				tm.output_scaling = PL_HDR_NITS;
+				tm.input_min = 0.0f;
+				tm.input_max = static_cast<float>(DvMath::PqFromNits(4000.0));
+				tm.output_min = 0.0f;
+				tm.output_max = 400.0f;
+				tm.hdr.scene_max[0] = tm.hdr.scene_max[1] = tm.hdr.scene_max[2] = 4000.0f;
+				tm.hdr.ootf.target_luma = 400.0f; // D == T = 400 with degree-1 linear OOTF (num_anchors=0, knee=0,0)
+				tm.lut_size = 3;
+
+				float lutWithTarget[3] = { -0.05f, static_cast<float>(DvMath::PqFromNits(1000.0)), tm.input_max };
+				Hdr10PlusCurve::Function().map(lutWithTarget, &tm);
+				Assert::IsTrue(lutWithTarget[0] < 0.0f, L"T3-03: negative BTB PQ input must map to negative nits (not clamped to 0)");
+				Assert::AreEqual(100.0, static_cast<double>(lutWithTarget[1]), 1e-2,
+					L"T3-03: degree-1 linear OOTF at D==T=400 maps 1000/4000 (0.25) to 100 nits");
+
+				// Negative control: without target_luma (target_luma == 0), derived fallback OOTF uses kneeY=0.5 (lifting 1000 nits > 200 nits).
+				tm.hdr.ootf.target_luma = 0.0f;
+				float lutFallback[3] = { -0.05f, static_cast<float>(DvMath::PqFromNits(1000.0)), tm.input_max };
+				Hdr10PlusCurve::Function().map(lutFallback, &tm);
+				Assert::IsTrue(lutFallback[1] > 200.0f, L"negative control: ignoring target_luma falls back to derived kneeY=0.5 curve");
+			}
+
+			// 2. T3-04: SDR source gating, absent sceneAvg preservation, and invalid-HDR10+ active DTM fallback continuity.
+			{
+				Registry reg;
+				DvHostStage stage(NoShaders(), reg.Engage(), reg.Release());
+				CustomHookChain::TemplateValues tv;
+				bool tw = false;
+				DvHostStage::ParameterList tp;
+				VideoState vstate;
+				const std::string mode = "libplacebo", curve = "bt2390", folder;
+				const pl_frame target = Target(PL_COLOR_TRC_PQ, 200.0f);
+
+				SceneDescriptor validPlus{};
+				validPlus.source = SceneMetadataSource::Hdr10Plus;
+				validPlus.valid = true;
+				validPlus.mastering.min = SceneLuminance::FromNits(0.005f);
+				validPlus.mastering.peak = SceneLuminance::FromNits(4000.0f);
+				validPlus.sceneMax = SceneLuminance::FromNits(2000.0f);
+				validPlus.sceneAvg.present = false; // absent sceneAvg!
+
+				// SDR source frame must NOT run HDR10+ even when hdr10PlusEnabled == true and validPlus is passed.
+				pl_frame sdrImage{};
+				sdrImage.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				sdrImage.color.primaries = PL_COLOR_PRIM_BT_709;
+				sdrImage.color.transfer = PL_COLOR_TRC_BT_1886;
+				pl_color_map_params cmp = pl_color_map_default_params;
+				cmp.tone_mapping_function = &pl_tone_map_bt2390;
+				stage.PrepareToneAndTrims({ mode, false, curve, folder, true, sdrImage, target, nullptr, 2.4,
+					vstate, nullptr, 1, true, nullptr, nullptr, &validPlus, true, true }, cmp, tv, tw, tp);
+				Assert::IsFalse(stage.Hdr10PlusToneRunning(), L"T3-04: SDR source must never activate HDR10+ tone mapping");
+				Assert::IsTrue(cmp.tone_mapping_function == &pl_tone_map_bt2390);
+				Assert::AreEqual(std::string("HDR10+: off"), stage.Hdr10PlusStatus());
+
+				// Seed DTM fallback average (180 nits), then send HDR frame with validPlus (sceneAvg.present == false):
+				// trackedAvgNits must stay 180.0 (not clobbered to 0.0!).
+				stage.PrepareHdr10PlusDtmFallback(true, false, 1600.0, 180.0, 24.0, false, true);
+				Assert::AreEqual(180.0, stage.Hdr10PlusFallbackState().trackedAvgNits, 1e-9);
+				const pl_frame hdrImage = Picture(false);
+				stage.PrepareToneAndTrims({ mode, false, curve, folder, true, hdrImage, target, nullptr, 2.4,
+					vstate, nullptr, 2, true, nullptr, nullptr, &validPlus, true, true }, cmp, tv, tw, tp);
+				Assert::IsTrue(stage.Hdr10PlusToneRunning());
+				Assert::AreEqual(180.0, stage.Hdr10PlusFallbackState().trackedAvgNits, 1e-9,
+					L"T3-04: absent sceneAvg on valid HDR10+ frame must not overwrite trackedAvgNits with 0.0");
+
+				// Now simulate an invalid HDR10+ dynamic packet while DTM fallback steps active:
+				// Hdr10PlusCurve::Function() must STAY active on the measured fallback scene!
+				stage.PrepareHdr10PlusDtmFallback(true, false, 1500.0, 170.0, 24.0, false, true);
+				SceneDescriptor invalidPlus = validPlus;
+				invalidPlus.valid = false;
+				stage.PrepareToneAndTrims({ mode, false, curve, folder, true, hdrImage, target, nullptr, 2.4,
+					vstate, nullptr, 3, true, nullptr, nullptr, &invalidPlus, true, true }, cmp, tv, tw, tp);
+				Assert::IsTrue(stage.Hdr10PlusToneRunning(),
+					L"T3-04: invalid HDR10+ packet during active DTM fallback must keep Hdr10PlusCurve running on measured scene");
+				Assert::IsTrue(cmp.tone_mapping_function == &Hdr10PlusCurve::Function());
+				Assert::IsTrue(reg.Has("HDR10+ metadata"), L"invalid HDR10+ metadata diagnostic must still be engaged");
+			}
+		}
+
+		TEST_METHOD(ChromaWeightOnlyTrimSkipsDeadPassWithoutActiveToneCurveAndRunsWithToneChroma)
+		{
+			using namespace DvHost;
+			VpvDolbyVisionMetadata dm = TrimmedDm();
+			dm.trims[0].slope = 2048;          // neutral 1.0
+			dm.trims[0].offset = 2048;         // neutral 0.0
+			dm.trims[0].power = 2048;          // neutral 1.0
+			dm.trims[0].saturationGain = 2048; // neutral 1.0
+			dm.trims[0].chromaWeight = 3072;   // +0.25 non-zero chromaWeight only
+
+			// 1. [V1-D2] Without dv_trims_tone_chroma (or under libplacebo mode), shader returns color untouched;
+			//    host must NOT report TrimsWillRun / TrimAuthoredTargetNits or collect a dead pass.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				Run run;
+				run.mode = "dolby_style";
+				pl_color_map_params params = pl_color_map_default_params;
+				std::vector<const pl_hook*> hooks;
+				pl_frame img = Picture(true);
+				img.color.hdr.max_pq_y = 3000.0f / 4095.0f;
+				img.color.hdr.avg_pq_y = 1500.0f / 4095.0f;
+				run.Frame(stage, img, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+				Assert::IsFalse(run.lastTrimsWanted, L"chromaWeight-only without toneChroma must not request dead trims pass");
+				Assert::IsFalse(stage.TrimsWillRun(), L"TrimsWillRun must match shader no-op");
+				Assert::AreEqual(0.0, stage.TrimAuthoredTargetNits(), 0.0, L"CAM16 Lw_ref must not override when trims no-op");
+				Assert::AreEqual(size_t{ 0 }, run.trimsHooks);
+			}
+
+			// 2. Same-input negative control: enabling dv_trims_tone_chroma on compressing dolby_style activates dv_tm_active
+			//    so chromaWeight genuinely acts and host runs the trims pass.
+			{
+				Registry reg;
+				DvHostStage stage(DummyShaders(), reg.Engage(), reg.Release());
+				pl_frame img = Picture(true);
+				img.color.hdr.max_pq_y = 3000.0f / 4095.0f;
+				img.color.hdr.avg_pq_y = 1500.0f / 4095.0f;
+				DvHostFidelity::FrameInputs fin;
+				fin.dm = &dm;
+				fin.switches.toneChroma = true;
+				fin.dolbyStyleWanted = true;
+				fin.isFreshFrame = true;
+				stage.PrepareDvFidelityFrame(img, fin);
+				Run run;
+				run.mode = "dolby_style";
+				pl_color_map_params params = pl_color_map_default_params;
+				std::vector<const pl_hook*> hooks;
+				run.Frame(stage, img, Target(PL_COLOR_TRC_PQ, 100.0f), &dm, params, hooks);
+				Assert::IsTrue(run.lastTrimsWanted, L"negative control: active toneChroma must submit chromaWeight trim");
+				Assert::IsTrue(stage.TrimsWillRun());
+				Assert::IsTrue(stage.TrimAuthoredTargetNits() > 90.0);
+				Assert::AreEqual(size_t{ 1 }, run.trimsHooks);
+			}
+
+			// 3. [V1-D3] & [V1-D5] Zero-power 0^0 curve finiteness and sub-code DvDolbyStyle::Build identity guard.
+			DolbyVisionTrims::Params zeroPow;
+			zeroPow.power = 0.0;
+			Assert::AreEqual(1.0, DolbyVisionTrims::Curve(0.0, zeroPow, 0.004), 1e-12, L"0^0 must evaluate to finite 1.0");
+			Assert::IsTrue(DvDolbyStyle::Build(0.5, 0.50005, 0.5001, 0.0, 0.4).identity,
+				L"sub-code (< 1/4095 PQ) source luminance span must return clean identity");
 		}
 	};
 }

@@ -325,6 +325,60 @@ namespace OutputDomainMapTestsNs
 			Require(inside[1] == 0 && CameraModel::IsFiniteBits(ox[1]) && CameraModel::IsFiniteBits(oy[1]) && ox[1] == 0.0f && oy[1] == 0.0f,
 				L"NaN block in MapBlockVectors must yield finite (0, 0) and inside == 0");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04InvalidPointInsideFlagNanVectorOriginAndFloatCastOverflow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04InvalidPointInsideFlagNanVectorOriginAndFloatCastOverflow)
+		{
+			const Config c = Letterbox();
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			// 1. Invalid config or non-finite input point must set inside == false alongside valid == false.
+			const Result badCfgPt = MapPoint(Config{}, 500.0, 500.0);
+			Require(!badCfgPt.valid && !badCfgPt.inside, L"DITH-P1-04: MapPoint on invalid Config must report inside == false");
+			const Result nanPt = MapPoint(c, nan, 500.0);
+			Require(!nanPt.valid && !nanPt.inside, L"DITH-P1-04: MapPoint on NaN coordinate must report inside == false");
+
+			// 2. Non-finite vector origin (x or y) on a valid 2x scaled Config must zero (x, y) and mark invalid (never return unscaled vx, vy).
+			const Result nanStartX = MapVector(c, nan, 500.0, 20.0, -4.0);
+			Require(!nanStartX.valid && !nanStartX.inside && nanStartX.x == 0.0 && nanStartX.y == 0.0,
+				L"DITH-P1-04: NaN start x in MapVector must return finite (0, 0) instead of unscaled (vx, vy)");
+			const Result infStartY = MapVector(c, 500.0, inf, 20.0, -4.0);
+			Require(!infStartY.valid && !infStartY.inside && infStartY.x == 0.0 && infStartY.y == 0.0,
+				L"DITH-P1-04: +Inf start y in MapVector must return finite (0, 0)");
+
+			// Positive control: finite start + finite vector on the same 2x Letterbox config scales by 2x.
+			const Result okVec = MapVector(c, 500.0, 500.0, 20.0, -4.0);
+			Require(okVec.valid && okVec.inside && Near(okVec.x, 40.0, 1e-9) && Near(okVec.y, -8.0, 1e-9),
+				L"Positive control: finite start and vector scale cleanly by 2x");
+
+			// 3. MapBlockVectors must reject double->float overflow (2.0 * FLT_MAX -> +Inf float) to finite (0.0f, 0.0f) and inside == 0.
+			Config scale2 = Config::Identity(1920, 1080);
+			scale2.output = MakeBox(0, 0, 3840, 2160);
+			CameraModel::Rect fullPic;
+			fullPic.left = 0; fullPic.top = 0; fullPic.right = 1920; fullPic.bottom = 1080;
+			const float fltMax = (std::numeric_limits<float>::max)();
+			const std::vector<float> mx = { fltMax, 12.0f };
+			const std::vector<float> my = { 1.0f, -3.0f };
+			std::vector<float> ox, oy;
+			std::vector<uint8_t> inside;
+			Require(MapBlockVectors(scale2, fullPic, 2, 1, 16.0, mx, my, ox, oy, inside),
+				L"MapBlockVectors returns true on valid config");
+			Require(inside[0] == 0 && CameraModel::IsFiniteBits(ox[0]) && CameraModel::IsFiniteBits(oy[0]) &&
+				ox[0] == 0.0f && oy[0] == 0.0f,
+				L"DITH-P1-04: double->float overflow in MapBlockVectors must sanitize to (0.0f, 0.0f) and inside == 0");
+			Require(inside[1] == 1 && Near(ox[1], 24.0, 1e-4) && Near(oy[1], -6.0, 1e-4),
+				L"Positive control: neighboring finite block maps normally");
+
+			// 4. Empty picture or non-positive blockSize must fail cleanly with zeroed output arrays.
+			CameraModel::Rect emptyPic{};
+			Require(!MapBlockVectors(scale2, emptyPic, 2, 1, 16.0, mx, my, ox, oy, inside) && ox.size() == 2 && ox[1] == 0.0f,
+				L"Empty picture in MapBlockVectors must return false with zero-filled vectors");
+			Require(!MapPictureCentred(scale2, emptyPic, 0.0, 0.0).valid,
+				L"Empty picture in MapPictureCentred must return valid == false");
+		}
 	};
 
 	TEST_CLASS(SigmaDeltaNonFiniteSanitizationTests)

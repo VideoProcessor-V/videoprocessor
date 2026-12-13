@@ -588,6 +588,68 @@ namespace VideoProcessorTest
 				meter.Close();
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ConsecutiveCalibrationPromptsAndEchoedNewlinesResetOnInputSent)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ConsecutiveCalibrationPromptsAndEchoedNewlinesResetOnInputSent)
+		{
+			{
+				SpotreadParser parser;
+				const std::vector<SpotreadEvent> first = parser.Feed(
+					"Place dark cap over sensor,\r\nHit any key to continue: ");
+				Assert::AreEqual(size_t(1), first.size());
+				Assert::IsTrue(first[0].kind == SpotreadEventKind::CalibrationPrompt);
+				Assert::IsTrue(first[0].text.find("dark cap") != std::string::npos);
+
+				parser.OnInputSent();
+				Assert::IsTrue(parser.Transcript().find("Hit any key to continue:") != std::string::npos);
+				Assert::IsTrue(parser.Feed("\r\n").empty(),
+					L"Echoed newline after OnInputSent must not re-fire the consumed prompt");
+
+				const std::vector<SpotreadEvent> second = parser.Feed(
+					"Now place sensor on white tile,\r\nHit any key to continue: ");
+				Assert::AreEqual(size_t(1), second.size());
+				Assert::IsTrue(second[0].kind == SpotreadEventKind::CalibrationPrompt);
+				Assert::IsTrue(second[0].text.find("white tile") != std::string::npos);
+				Assert::IsTrue(second[0].text.find("dark cap") == std::string::npos);
+			}
+
+			{
+				double now = 0.0;
+				std::vector<SteppedTerminal::Step> steps = {
+					{ 0.0, "Place dark cap over sensor,\r\nHit any key to continue: ", false },
+					{ 0.05, "\r\nNow place sensor on white tile,\r\nHit any key to continue: ", true },
+					{ 0.05, "\r\nCalibration complete\r\nPlace instrument on spot to be measured,\r\nHit ESC or Q to exit, any other key to take a reading: ", true },
+					{ 0.05, "\r\n" + ResultBlock("31.0 32.0 33.0"), true }
+				};
+				SpotreadMeterOptions o;
+				o.spotread = L"C:\\Argyll\\bin\\spotread.exe";
+				o.readTimeoutSeconds = 5.0;
+				o.openTimeoutSeconds = 5.0;
+				o.closeTimeoutSeconds = 1.0;
+				SpotreadMeter meter(o,
+					[&steps, &now]() { return std::unique_ptr<ITerminal>(new SteppedTerminal(steps, &now)); },
+					[&now]() { return now; });
+
+				const MeterResult step1 = meter.Open();
+				Assert::IsTrue(step1.status == MeterStatus::NeedsUserAction, Message(step1).c_str());
+				Assert::IsTrue(step1.message.find("dark cap") != std::string::npos);
+
+				const MeterResult step2 = meter.Continue();
+				Assert::IsTrue(step2.status == MeterStatus::NeedsUserAction, Message(step2).c_str());
+				Assert::IsTrue(step2.message.find("white tile") != std::string::npos);
+				Assert::IsTrue(step2.message.find("dark cap") == std::string::npos);
+
+				const MeterResult ready = meter.Continue();
+				Assert::IsTrue(ready.status == MeterStatus::Ok, Message(ready).c_str());
+
+				const MeterResult rd = meter.Read();
+				Assert::IsTrue(rd.status == MeterStatus::Ok, Message(rd).c_str());
+				Assert::AreEqual(32.0, rd.xyz[1], 1e-6);
+				meter.Close();
+			}
+		}
 	};
 
 	// Gated: a real meter on a real ArgyllCMS install (VP_TEST_METER=1). Optional:

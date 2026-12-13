@@ -10,7 +10,14 @@
 #include <VP-V/modules/colour/extended_range/ExtendedRangeStage.h>
 #include <VP-V/core/vprenderer/PassTimerHook.h>
 
+#if defined(_WIN64)
+#include <libplacebo/d3d11.h>
+#endif
+
 #include <chrono>
+#include <cmath>
+#include <cstring>
+#include <limits>
 #include <thread>
 
 namespace VideoProcessorTest
@@ -262,7 +269,15 @@ namespace VideoProcessorTest
 				report += std::string(name) + ": " + Join(Columns(r, static_cast<int>(codes.size()), c.scale)) + "\n";
 				return r;
 			};
-			{ Case c; c.on = false; c.scale = 1.5; run("off up 1.5", c); }
+			{
+				Case offUp;
+				offUp.on = false;
+				offUp.scale = 1.5;
+				const auto offUpCodes = Columns(run("off up 1.5", offUp), static_cast<int>(codes.size()), offUp.scale);
+				Assert::AreEqual(codes.size(), offUpCodes.size());
+				Assert::IsTrue(offUpCodes.front() >= 63 && offUpCodes.back() <= 941 && std::abs(offUpCodes[5] - 502) <= 2,
+					ToWide("off up 1.5 negative control must clip BTB/WTW to studio range\n" + report).c_str());
+			}
 			for (double scale : { 1.0, 1.5, 0.5 })
 				for (bool owner : { false, true })
 				{
@@ -1563,6 +1578,974 @@ namespace VideoProcessorTest
 				Assert::IsTrue(got[6] >= got[4] && got[5] >= got[4],
 					ToWide("H4: negative outer-cell slope folded WTW darker than reference white (got " + Join(got) + ")").c_str());
 			}
+		}
+
+		// T3-P1-3 + T3-P2-2: NoteDisabledHooks immediately latches HookFailed, engages Fallback(true), and
+		// updates StatusShown away from "kept" even while paused (without waiting for another Prepare);
+		// unowned hook IDs are ignored; Release() resets decision, fallback, mixClipsBtb, and LUT scan state.
+		TEST_METHOD(ExtendedRangeStageHookFailureAndRelease)
+		{
+			auto space = [](enum pl_color_primaries p, enum pl_color_transfer t)
+			{
+				pl_color_space c{};
+				c.primaries = p;
+				c.transfer = t;
+				return c;
+			};
+			const pl_color_space target = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22);
+			PassTimerHook::Hook timers;
+			timers.sampler.SetEveryN(4);
+			timers.acc.AddGpuPassNs("VP extended range: restore", 250000);
+
+			ExtendedRangeStage::Stage stage;
+			stage.StatusShown(&timers);
+			ExtendedRangeStage::Frame f;
+			f.preserve = f.moreCases = true;
+			pl_color_space source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			std::vector<const pl_hook*> hooks;
+			Assert::IsTrue(stage.Prepare(f, source, target, hooks));
+			const std::string activeStatus = stage.StatusShown(&timers);
+			Assert::AreEqual(std::string("kept (GPU 0.250 ms avg per timed frame over 1 pass, 1 in 4 sampled)"), activeStatus);
+			Assert::IsFalse(stage.HookFailed());
+			Assert::IsFalse(stage.Fallback(true).engaged);
+
+			// Unowned and empty disabled-hook lists must be ignored.
+			const uint64_t unowned[] = { 0x1111222233334444ull, 0xdeadbeefull };
+			stage.NoteDisabledHooks(nullptr, 0);
+			stage.NoteDisabledHooks(unowned, 2);
+			Assert::IsFalse(stage.HookFailed());
+			Assert::IsFalse(stage.Fallback(true).engaged);
+			Assert::AreEqual(activeStatus, stage.StatusShown(&timers));
+
+			// Owned hook failure while paused (no subsequent Prepare call): Fallback and StatusShown update immediately.
+			const uint64_t ownedLate = stage.CarryHooks().LateRestore()->signature;
+			stage.NoteDisabledHooks(&ownedLate, 1);
+			Assert::IsTrue(stage.HookFailed());
+			Assert::IsTrue(stage.LastDecision().reason == ExtendedRange::Reason::HookFailed);
+			const FallbackCatalog::Decision fb = stage.Fallback(true);
+			Assert::IsTrue(fb.engaged);
+			const std::string failedStatus = stage.StatusShown(&timers);
+			Assert::IsFalse(failedStatus.empty());
+			Assert::IsTrue(failedStatus.rfind("kept", 0) != 0, L"paused hook failure must immediately replace 'kept' status");
+			Assert::AreEqual(fb.reason, failedStatus);
+
+			// Release() resets HookFailed, LastDecision, Fallback, StatusShown, and temporal/LUT state.
+			stage.Release();
+			Assert::IsFalse(stage.HookFailed());
+			Assert::IsTrue(stage.LastDecision().reason == ExtendedRange::Reason::Off);
+			Assert::IsFalse(stage.Fallback(true).engaged);
+			Assert::IsFalse(stage.MixClipsBtb());
+			Assert::IsTrue(stage.StatusShown(&timers).empty());
+
+			// Verify MixClipsBtb and LUT scan state also clear cleanly on Release().
+			ErLut identity;
+			identity.Build(17, 0x4552535447303031ull);
+			ExtendedRangeStage::Frame mixFrame = f;
+			mixFrame.temporalActive = mixFrame.temporalMixing = true;
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			Assert::IsTrue(stage.Prepare(mixFrame, source, target, hooks));
+			Assert::IsTrue(stage.MixClipsBtb());
+			Assert::IsTrue(stage.Fallback(true).engaged);
+
+			ExtendedRangeStage::Frame lutFrame = f;
+			lutFrame.targetLut = &identity.lut;
+			lutFrame.targetLutType = PL_LUT_NORMALIZED;
+			source = space(PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24);
+			hooks.clear();
+			Assert::IsTrue(stage.Prepare(lutFrame, source, target, hooks));
+			stage.Release();
+			Assert::IsFalse(stage.MixClipsBtb());
+			Assert::IsFalse(stage.Fallback(true).engaged);
+			Assert::IsTrue(stage.LastDecision().reason == ExtendedRange::Reason::Off);
+		}
+
+		// T3-P0-1: Letterbox/pillarbox black bars outside target.crop must stay at exact black (zero WTW/BTB smearing)
+		// across LATE_GAMUT_BODY, LATE_LUT_BODY, and RESTORE_BODY, and 1088-style macroblock padding outside image.crop
+		// (as well as flipped output rects) must not bleed into active pixels.
+		TEST_METHOD(ExtendedRangeLetterboxBlackBarsStayClean)
+		{
+			using namespace ExtendedRangeGpuProbe;
+			std::string log, report;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create());
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
+
+			ErLut affine;
+			const float a[3][3] = { { 0.94f, 0.03f, 0.01f }, { 0.02f, 0.95f, 0.02f }, { 0.01f, 0.02f, 0.96f } };
+			std::memcpy(affine.a, a, sizeof(a));
+			affine.Build(17, 0x45524C5442580001ull);
+
+			const std::vector<int> extremeCodes = { 1000, 20, 1000, 20 };
+			const Planes barsInput = Greys(extremeCodes, 48, 128);   // 192x128 active source
+
+			for (int geometry = 0; geometry < 2; ++geometry)   // 0 = letterbox (top/bottom 20), 1 = pillarbox (left/right 24)
+				for (int mode = 0; mode < 2; ++mode)           // 0 = LATE_GAMUT_BODY (BT.2020->709), 1 = LATE_LUT_BODY
+				{
+					ErMoreCase mc;
+					mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+					mc.c.scale = 1.0;
+					if (geometry == 0)
+					{
+						mc.c.blank[1] = 20;
+						mc.c.blank[3] = 20;
+					}
+					else
+					{
+						mc.c.blank[0] = 24;
+						mc.c.blank[2] = 24;
+					}
+					if (mode == 0)
+					{
+						mc.c.sourcePrimaries = PL_COLOR_PRIM_BT_2020;
+						mc.bt2020Matrix = true;
+					}
+					else
+					{
+						mc.lut = &affine.lut;
+					}
+					const ErMoreResult res = ErRender(gpu, fixture.Renderer(), barsInput, mc);
+					Assert::IsTrue(res.r.ok && res.r.decision.Active() && res.r.decision.LateRestore());
+
+					const int x0 = mc.c.blank[0], y0 = mc.c.blank[1];
+					const int x1 = res.r.width - mc.c.blank[2], y1 = res.r.height - mc.c.blank[3];
+					const std::string tag = std::string(geometry == 0 ? "letterbox " : "pillarbox ") + (mode == 0 ? "gamut" : "lut");
+
+					// Every black-bar sample outside [x0..x1) x [y0..y1) must remain at studio black (code 64 +/- 1).
+					if (geometry == 0)
+					{
+						for (int by : { 2, 10, 18, y1 + 1, y1 + 10, res.r.height - 3 })
+							for (int bx : { 24, 72, 120, 168 })
+								for (int ch = 0; ch < 3; ++ch)
+									Assert::IsTrue(std::abs(res.r.Channel(bx, by, ch) - 64) <= 1,
+										ToWide(tag + " black bar smeared at (" + std::to_string(bx) + "," + std::to_string(by) +
+											") got " + std::to_string(res.r.Channel(bx, by, ch))).c_str());
+					}
+					else
+					{
+						for (int bx : { 2, 12, 22, x1 + 1, x1 + 12, res.r.width - 3 })
+							for (int by : { 16, 64, 112 })
+								for (int ch = 0; ch < 3; ++ch)
+									Assert::IsTrue(std::abs(res.r.Channel(bx, by, ch) - 64) <= 1,
+										ToWide(tag + " black bar smeared at (" + std::to_string(bx) + "," + std::to_string(by) +
+											") got " + std::to_string(res.r.Channel(bx, by, ch))).c_str());
+					}
+
+					// Interior active-rect WTW and BTB columns must still preserve super-white and below-black.
+					const int midY = (y0 + y1) / 2;
+					const double activeW = static_cast<double>(x1 - x0);
+					const int wtwX = x0 + static_cast<int>((0.5 / 4.0) * activeW);
+					const int btbX = x0 + static_cast<int>((1.5 / 4.0) * activeW);
+					Assert::IsTrue(res.r.Channel(wtwX, midY, 1) > 960, ToWide(tag + " active WTW lost").c_str());
+					Assert::IsTrue(res.r.Channel(btbX, midY, 1) < 40, ToWide(tag + " active BTB lost").c_str());
+					report += tag + ": bars=64 activeWTW=" + std::to_string(res.r.Channel(wtwX, midY, 1)) +
+						" activeBTB=" + std::to_string(res.r.Channel(btbX, midY, 1)) + "\n";
+				}
+
+#if defined(_WIN64)
+			// Macroblock-padding (active height 88 inside 96-row texture filled with +25.0f poison in rows 88..95)
+			// across 1.5x upscale (2X2), 0.5x downscale (4X4), and vertically flipped target.crop.
+			const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_LINEAR));
+			Assert::IsNotNull(fmt32);
+			const int srcW = 64, activeH = 88, paddedH = 96;
+			std::vector<float> srcRgba(static_cast<size_t>(srcW) * paddedH * 4u, 0.0f);
+			for (int y = 0; y < paddedH; ++y)
+				for (int x = 0; x < srcW; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * srcW + x) * 4u;
+					const float val = (y < activeH) ? (x < srcW / 2 ? 1.08f : -0.05f) : 25.0f;
+					srcRgba[idx + 0] = val;
+					srcRgba[idx + 1] = val;
+					srcRgba[idx + 2] = val;
+					srcRgba[idx + 3] = 1.0f;
+				}
+			struct ScopedPlTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+			};
+			pl_tex_params sp{};
+			sp.w = srcW; sp.h = paddedH; sp.format = fmt32; sp.sampleable = true; sp.initial_data = srcRgba.data();
+			ScopedPlTex srcTexGuard{ gpu, pl_tex_create(gpu, &sp) };
+			pl_tex srcTex = srcTexGuard.t;
+			Assert::IsNotNull(srcTex);
+
+			for (int variant = 0; variant < 3; ++variant)   // 0 = 1.5x upscale, 1 = 0.5x downscale, 2 = flipped 0.5x downscale
+			{
+				const int dstW = variant == 0 ? 96 : 32;
+				const int dstH = variant == 0 ? 132 : 44;
+				pl_tex_params dp{};
+				dp.w = dstW; dp.h = dstH; dp.format = fmt32; dp.renderable = true; dp.host_readable = true;
+				ScopedPlTex dstTexGuard{ gpu, pl_tex_create(gpu, &dp) };
+				pl_tex dstTex = dstTexGuard.t;
+				Assert::IsNotNull(dstTex);
+
+				pl_frame image{};
+				image.num_planes = 1;
+				image.planes[0].texture = srcTex;
+				image.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
+				image.repr.sys = PL_COLOR_SYSTEM_RGB;
+				image.repr.levels = PL_COLOR_LEVELS_FULL;
+				image.repr.alpha = PL_ALPHA_NONE;
+				image.color.primaries = PL_COLOR_PRIM_BT_709;
+				image.color.transfer = PL_COLOR_TRC_GAMMA22;
+				image.crop = { 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(activeH) };
+
+				pl_frame target = image;
+				target.planes[0].texture = dstTex;
+				target.color.primaries = PL_COLOR_PRIM_DISPLAY_P3;
+				target.color.transfer = PL_COLOR_TRC_GAMMA22;
+				target.crop = (variant == 2)
+					? pl_rect2df{ 0.0f, static_cast<float>(dstH), static_cast<float>(dstW), 0.0f }
+					: pl_rect2df{ 0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH) };
+
+				const ExtendedRange::Decision d = ExtendedRange::Decide(true, ExtendedRange::Settings{}, image.color, target.color,
+					nullptr, PL_LUT_UNKNOWN);
+				Assert::IsTrue(d.Active());
+				ExtendedRange::Hooks hooks;
+				struct ScopedErHooks
+				{
+					ExtendedRange::Hooks* h = nullptr;
+					~ScopedErHooks() { if (h) h->Release(); }
+				} hooksGuard{ &hooks };
+				std::vector<const pl_hook*> hookList;
+				ExtendedRange::Prepare(d, hooks, image.color, target.color, hookList, true);
+
+				pl_render_params rparams = pl_render_default_params;
+				rparams.dither_params = nullptr;
+				rparams.error_diffusion = nullptr;
+				rparams.hooks = hookList.data();
+				rparams.num_hooks = hookList.size();
+				Assert::IsTrue(pl_render_image(fixture.Renderer(), &image, &target, &rparams));
+				pl_gpu_finish(gpu);
+
+				std::vector<float> out(static_cast<size_t>(dstW) * dstH * 4u, 0.0f);
+				pl_tex_transfer_params dl{};
+				dl.tex = dstTex; dl.ptr = out.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+				// Check bottom-edge (and top-edge for flipped) pixels never absorb +25.0f padding poison.
+				for (int y : { 0, dstH / 2, dstH - 1 })
+				{
+					const float wtwSample = out[(static_cast<size_t>(y) * dstW + dstW / 4) * 4u + 1];
+					const float btbSample = out[(static_cast<size_t>(y) * dstW + (3 * dstW) / 4) * 4u + 1];
+					Assert::IsTrue(std::isfinite(wtwSample) && wtwSample > 1.05f && wtwSample < 1.12f,
+						ToWide("padding poison leaked into WTW edge row y=" + std::to_string(y) + " got " + std::to_string(wtwSample)).c_str());
+					Assert::IsTrue(std::isfinite(btbSample) && btbSample < -0.03f && btbSample > -0.08f,
+						ToWide("padding poison leaked into BTB edge row y=" + std::to_string(y) + " got " + std::to_string(btbSample)).c_str());
+				}
+			}
+#endif
+
+			fixture.CaptureLog(nullptr);
+			Logger::WriteMessage(report.c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
+		}
+
+		// T3-P0-2: BT.2020 -> BT.709 + calibration LUT (d.gamutClip == true) must relative-colorimetric clip
+		// legal [0, 1]^3 saturated BT.2020 primaries without creating fake negative BTB remainders, and
+		// LATE_GAMUT_BODY must never sign-invert single-channel BTB into positive glowing magenta or single-channel
+		// WTW into negative fake BTB via off-diagonal matrix entries.
+		TEST_METHOD(ExtendedRangeWideGamutLutSaturatedAndSubBlackCrossTalk)
+		{
+			using namespace ExtendedRangeGpuProbe;
+			std::string log, report;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create());
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
+
+			ErLut identity;
+			identity.Build(17, 0x455247434C500001ull);
+			const double kr = 0.2627, kb = 0.0593;
+
+			// 1. Wide gamut + LUT (d.gamutClip == true): saturated legal [0, 1]^3 BT.2020 primaries + genuine BTB/WTW greys.
+			{
+				const std::vector<Patch> lutPatches = {
+					ErPatch(0.0, 1.0, 0.0, kr, kb),       // pure BT.2020 green (off-diagonal M_rg = -0.5876)
+					ErPatch(1.0, 0.0, 0.0, kr, kb),       // pure BT.2020 red   (off-diagonal M_gr = -0.1246)
+					ErPatch(0.0, 0.0, 1.0, kr, kb),       // pure BT.2020 blue  (off-diagonal M_rb = -0.0728)
+					ErPatch(-0.05, -0.05, -0.05, kr, kb), // genuine neutral BTB
+					ErPatch(1.08, 1.08, 1.08, kr, kb),    // genuine neutral WTW
+				};
+				const Planes lutPlanes = Patches(lutPatches, 32, 16);
+				ErMoreCase mc;
+				mc.c.sourcePrimaries = PL_COLOR_PRIM_BT_2020;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.bt2020Matrix = true;
+				mc.lut = &identity.lut;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), lutPlanes, mc);
+				Assert::IsTrue(res.r.ok && res.r.decision.Active() && res.r.decision.gamutClip && res.r.restores >= 2);
+				const int y = res.r.height / 2;
+				for (size_t i = 0; i < 3; ++i)
+				{
+					const int x = static_cast<int>(i * 32 + 16);
+					for (int ch = 0; ch < 3; ++ch)
+					{
+						const int got = res.r.Channel(x, y, ch);
+						Assert::IsTrue(got >= 63 && got <= 941,
+							ToWide("gamutClip primary " + std::to_string(i) + " ch " + std::to_string(ch) +
+								" produced fake BTB/WTW code " + std::to_string(got)).c_str());
+					}
+				}
+				Assert::IsTrue(res.r.Channel(3 * 32 + 16, y, 1) < 30, L"gamutClip neutral BTB must still be preserved");
+				Assert::IsTrue(res.r.Channel(4 * 32 + 16, y, 1) > 1000, L"gamutClip neutral WTW must still be preserved");
+			}
+
+			// 2. Wide gamut without LUT (LATE_GAMUT_BODY): sub-black (64, 20, 64) and saturated super-white (1019, 64, 64).
+			{
+				const double btbG = (20.0 - 64.0) / 876.0;
+				const double wtwR = (1019.0 - 64.0) / 876.0;
+				const std::vector<Patch> gamutPatches = {
+					ErPatch(0.0, btbG, 0.0, kr, kb),   // sub-black green: R and B must stay <= 65 (no +35-code magenta glow)
+					ErPatch(wtwR, 0.0, 0.0, kr, kb),   // super-white red: G and B must stay >= 63 (no -103-code fake BTB)
+				};
+				const Planes gamutPlanes = Patches(gamutPatches, 32, 16);
+				ErMoreCase mc;
+				mc.c.sourcePrimaries = PL_COLOR_PRIM_BT_2020;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.bt2020Matrix = true;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), gamutPlanes, mc);
+				Assert::IsTrue(res.r.ok && res.r.decision.Active() && res.r.decision.libplaceboMapsPrimaries && res.r.restores >= 1);
+				const int y = res.r.height / 2;
+
+				const int rSub = res.r.Channel(16, y, 0), gSub = res.r.Channel(16, y, 1), bSub = res.r.Channel(16, y, 2);
+				report += "sub-black (64,20,64) -> (" + std::to_string(rSub) + "," + std::to_string(gSub) + "," + std::to_string(bSub) + ")\n";
+				Assert::IsTrue(rSub <= 65 && bSub <= 65 && gSub < 30,
+					ToWide("sub-black green cross-talk glowed magenta: " + report).c_str());
+
+				const int rSup = res.r.Channel(48, y, 0), gSup = res.r.Channel(48, y, 1), bSup = res.r.Channel(48, y, 2);
+				report += "super-white (1019,64,64) -> (" + std::to_string(rSup) + "," + std::to_string(gSup) + "," + std::to_string(bSup) + ")\n";
+				Assert::IsTrue(rSup > 1000 && gSup >= 63 && bSup >= 63,
+					ToWide("super-white red created fake BTB in G/B: " + report).c_str());
+			}
+
+			fixture.CaptureLog(nullptr);
+			Logger::WriteMessage(report.c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
+		}
+
+		// T3-P1-1 + T3-P1-2 + T3-P2-1 + T4-P1-4:
+		// - Additive 3-axis LUT extrapolation agrees with auto-calibration end slopes and applies continuous directional clamping across s.r = 0,
+		// - Non-finite NaN/Inf inputs & LUT knots sanitize cleanly without 3x3 NaN bilinear bloom,
+		// - Independent ITU-R BT.1886 & IEC 61966-2-1 sRGB reference formulas match ToLinear/FromLinear,
+		// - HLG (PL_COLOR_TRC_HLG) passthrough decision & GPU downscale preserve BTB/WTW,
+		// - RGBA alpha (0.37f) survives Restore / LateRestore and Hooks recreates cleanly across two D3D11 devices.
+		TEST_METHOD(ExtendedRangePreservesRgbaAlphaAndSanitizesNonFinite)
+		{
+			// 1. Independent ITU-R BT.1886 & IEC 61966-2-1 sRGB reference formulas (no self-oracle).
+			{
+				const double b = 0.0596;
+				const ExtendedRange::Transfer bt1886{ ExtendedRange::TransferKind::Bt1886, static_cast<float>(b) };
+				const ExtendedRange::Transfer srgb{ ExtendedRange::TransferKind::Srgb, 0.0f };
+				const double k1886 = std::pow(b, 2.4);
+				const double span1886 = std::pow(1.0 + b, 2.4) - k1886;
+				for (double v : { -0.08, -0.02, 0.0, 0.015, 0.04045, 0.25, 0.5, 0.9, 1.0, 1.09, 1.18 })
+				{
+					const double sgn = v < 0.0 ? -1.0 : 1.0;
+					const double av = std::fabs(v);
+					const double refBt1886 = sgn * ((std::pow(av + b, 2.4) - k1886) / span1886);
+					const double refSrgb = sgn * (av <= 0.04045 ? av / 12.92 : std::pow((av + 0.055) / 1.055, 2.4));
+					Assert::AreEqual(refBt1886, ExtendedRange::ToLinear(bt1886, v), 1e-6);
+					Assert::AreEqual(v, ExtendedRange::FromLinear(bt1886, refBt1886), 1e-6);
+					Assert::AreEqual(refSrgb, ExtendedRange::ToLinear(srgb, v), 1e-6);
+					Assert::AreEqual(v, ExtendedRange::FromLinear(srgb, refSrgb), 1e-6);
+				}
+				// Zero-gamma safety guard in FromLinear(Power, 0.0f).
+				const ExtendedRange::Transfer zeroPow{ ExtendedRange::TransferKind::Power, 0.0f };
+				Assert::IsTrue(std::isfinite(ExtendedRange::FromLinear(zeroPow, 0.5)));
+			}
+
+			// 2. Coupled 3D gamut .cube LUT continuous directional clamping (zero C0 cliff across s.r = -1e-4 -> 0 -> +1e-4),
+			//    auto-calibration additive 3-axis end-slope agreement (DisplayModel::BuildLut contract),
+			//    and CPU NaN/Inf input & LUT knot finiteness guards.
+			const int lutN = 17;
+			std::vector<float> p3To709Data(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+			const pl_matrix3x3 mP3To709 = pl_get_color_mapping_matrix(
+				pl_raw_primaries_get(PL_COLOR_PRIM_DISPLAY_P3),
+				pl_raw_primaries_get(PL_COLOR_PRIM_BT_709),
+				PL_INTENT_RELATIVE_COLORIMETRIC);
+			for (int b = 0; b < lutN; ++b)
+				for (int g = 0; g < lutN; ++g)
+					for (int r = 0; r < lutN; ++r)
+					{
+						const double lin[3] = {
+							std::pow(static_cast<double>(r) / (lutN - 1), 2.4),
+							std::pow(static_cast<double>(g) / (lutN - 1), 2.4),
+							std::pow(static_cast<double>(b) / (lutN - 1), 2.4)
+						};
+						const size_t idx = (static_cast<size_t>(b) * lutN + g) * lutN + r;
+						for (int row = 0; row < 3; ++row)
+						{
+							const double mapped = mP3To709.m[row][0] * lin[0] + mP3To709.m[row][1] * lin[1] + mP3To709.m[row][2] * lin[2];
+							const double clamped = (std::min)(1.0, (std::max)(0.0, mapped));
+							p3To709Data[idx * 3u + row] = static_cast<float>(std::pow(clamped, 1.0 / 2.4));
+						}
+					}
+			pl_custom_lut p3Cube{};
+			p3Cube.signature = 0x4552503343554245ull;
+			p3Cube.size[0] = p3Cube.size[1] = p3Cube.size[2] = lutN;
+			p3Cube.data = p3To709Data.data();
+			ExtendedRange::LutView p3View{ { lutN, lutN, lutN }, p3To709Data.data() };
+
+			// (2a) Continuous directional clamping across s.r = -1e-4 -> 0 -> +1e-4 when off-diagonal s_g.r = -0.25 pulls backwards.
+			{
+				auto evalCoupledSlope = [](float srDiag, bool upper, float out[3])
+				{
+					std::vector<float> coupled(2u * 2u * 2u * 3u, 0.0f);
+					for (int b = 0; b < 2; ++b)
+						for (int g = 0; g < 2; ++g)
+							for (int r = 0; r < 2; ++r)
+							{
+								const size_t idx = (static_cast<size_t>(b) * 2u + g) * 2u + r;
+								coupled[idx * 3u + 0] = 0.5f + 0.4f * r;
+								coupled[idx * 3u + 1] = 0.1f + 0.8f * g;
+								coupled[idx * 3u + 2] = 0.1f + 0.8f * b;
+							}
+					if (upper)
+					{
+						// Corner (1, 1, b): base R = 0.9, step along R has slope srDiag, step along G has negative off-diagonal -0.25 in R.
+						for (int b = 0; b < 2; ++b)
+						{
+							coupled[((b * 2 + 1) * 2 + 1) * 3 + 0] = 0.90f;
+							coupled[((b * 2 + 1) * 2 + 0) * 3 + 0] = 0.90f - srDiag;
+							coupled[((b * 2 + 0) * 2 + 1) * 3 + 0] = 0.90f - (-0.25f);
+						}
+						const ExtendedRange::LutView view{ { 2, 2, 2 }, coupled.data() };
+						const float probe[3] = { 1.02f, 1.10f, 0.50f };
+						ExtendedRange::LutExtrapolate(view, probe, out);
+					}
+					else
+					{
+						// Corner (0, 0, b): base R = 0.1, step along R has slope srDiag, step along G has negative off-diagonal -0.25 in R.
+						for (int b = 0; b < 2; ++b)
+						{
+							coupled[((b * 2 + 0) * 2 + 0) * 3 + 0] = 0.10f;
+							coupled[((b * 2 + 0) * 2 + 1) * 3 + 0] = 0.10f + srDiag;
+							coupled[((b * 2 + 1) * 2 + 0) * 3 + 0] = 0.10f + (-0.25f);
+						}
+						const ExtendedRange::LutView view{ { 2, 2, 2 }, coupled.data() };
+						const float probe[3] = { -0.02f, -0.10f, 0.50f };
+						ExtendedRange::LutExtrapolate(view, probe, out);
+					}
+				};
+				float outNeg[3]{}, outZero[3]{}, outPos[3]{};
+				evalCoupledSlope(-1e-4f, true, outNeg);
+				evalCoupledSlope(0.0f, true, outZero);
+				evalCoupledSlope(+1e-4f, true, outPos);
+				Assert::IsTrue(outNeg[0] >= 0.90f && outZero[0] >= 0.90f && outPos[0] >= 0.90f,
+					L"WTW active axis folded backwards below boundary value");
+				Assert::IsTrue(std::fabs(outPos[0] - outZero[0]) < 1e-4f && std::fabs(outZero[0] - outNeg[0]) < 1e-4f,
+					L"C0 cliff detected across s.r = 0 on WTW directional clamp");
+
+				evalCoupledSlope(-1e-4f, false, outNeg);
+				evalCoupledSlope(0.0f, false, outZero);
+				evalCoupledSlope(+1e-4f, false, outPos);
+				Assert::IsTrue(outNeg[0] <= 0.10f && outZero[0] <= 0.10f && outPos[0] <= 0.10f,
+					L"BTB active axis folded backwards above boundary value");
+				Assert::IsTrue(std::fabs(outPos[0] - outZero[0]) < 1e-4f && std::fabs(outZero[0] - outNeg[0]) < 1e-4f,
+					L"C0 cliff detected across s.r = 0 on BTB directional clamp");
+			}
+
+			// (2b) Auto-calibration additive 3-axis end-slope contract (DisplayModel::BuildLut):
+			//      modifying only the three 1-axis neighbours of (N-1,N-1,N-1) and (0,0,0) reproduces
+			//      sum_{a=0}^2 slope_a within 1e-6.
+			{
+				std::vector<float> calData(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+				const float scale = 1.0f / static_cast<float>(lutN - 1);
+				for (int b = 0; b < lutN; ++b)
+					for (int g = 0; g < lutN; ++g)
+						for (int r = 0; r < lutN; ++r)
+						{
+							const size_t idx = (static_cast<size_t>(b) * lutN + g) * lutN + r;
+							calData[idx * 3u + 0] = 0.04f + 0.92f * (r * scale);
+							calData[idx * 3u + 1] = 0.04f + 0.92f * (g * scale);
+							calData[idx * 3u + 2] = 0.04f + 0.92f * (b * scale);
+						}
+				const float slopeHigh[3] = { 0.84f, 0.87f, 0.90f };
+				const float slopeLow[3] = { 0.75f, 0.78f, 0.81f };
+				// Split target neutral slope across the 3 axial neighbours of white (16,16,16) and black (0,0,0),
+				// leaving interior diagonal knots (15,15,15) and (1,1,1) untouched (exact DisplayModel::BuildLut encoding).
+				const int last = lutN - 1;
+				const size_t whiteIdx = (static_cast<size_t>(last) * lutN + last) * lutN + last;
+				const size_t highAxisIdx[3] = {
+					(static_cast<size_t>(last) * lutN + last) * lutN + (last - 1),
+					(static_cast<size_t>(last) * lutN + (last - 1)) * lutN + last,
+					(static_cast<size_t>(last - 1) * lutN + last) * lutN + last
+				};
+				const size_t lowAxisIdx[3] = { 1u, static_cast<size_t>(lutN), static_cast<size_t>(lutN) * lutN };
+				for (int a = 0; a < 3; ++a)
+					for (int ch = 0; ch < 3; ++ch)
+					{
+						const float shareHigh = (a == ch ? 0.80f : 0.10f) * slopeHigh[ch] * scale;
+						const float shareLow = (a == ch ? 0.80f : 0.10f) * slopeLow[ch] * scale;
+						calData[highAxisIdx[a] * 3u + ch] = calData[whiteIdx * 3u + ch] - shareHigh;
+						calData[lowAxisIdx[a] * 3u + ch] = calData[ch] + shareLow;
+					}
+				const ExtendedRange::LutView calView{ { lutN, lutN, lutN }, calData.data() };
+				const float over[3] = { 1.06f, 1.06f, 1.06f };
+				const float under[3] = { -0.05f, -0.05f, -0.05f };
+				float gotHigh[3]{}, gotLow[3]{};
+				ExtendedRange::LutExtrapolate(calView, over, gotHigh);
+				ExtendedRange::LutExtrapolate(calView, under, gotLow);
+				for (int ch = 0; ch < 3; ++ch)
+				{
+					Assert::AreEqual(calData[whiteIdx * 3u + ch] + 0.06f * slopeHigh[ch], gotHigh[ch], 1e-6f);
+					Assert::AreEqual(calData[ch] - 0.05f * slopeLow[ch], gotLow[ch], 1e-6f);
+				}
+			}
+			{
+				const float qnan = (std::numeric_limits<float>::quiet_NaN)();
+				const float pinf = (std::numeric_limits<float>::infinity)();
+				const float badIn[3] = { pinf, qnan, -pinf };
+				float out[3]{ 1.0f, 1.0f, 1.0f };
+				ExtendedRange::LutExtrapolate(p3View, badIn, out);
+				Assert::IsTrue(std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]));
+
+				std::vector<float> nanLutData = p3To709Data;
+				nanLutData[((16u * lutN + 16u) * lutN + 15u) * 3u + 0u] = qnan;
+				const ExtendedRange::LutView nanView{ { lutN, lutN, lutN }, nanLutData.data() };
+				const float wtwIn[3] = { 1.08f, 1.0f, 1.0f };
+				ExtendedRange::LutExtrapolate(nanView, wtwIn, out);
+				Assert::IsTrue(std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]));
+				Assert::AreEqual(1.0f, out[0], 1e-4f);
+			}
+
+#if defined(_WIN64)
+			// 3. GPU checks across two independent D3D11 devices:
+			//    - RGBA alpha = 0.37f preserved across Restore, LateRestore (LUT), and LateRestore (gamut),
+			//    - GPU neutral WTW 1.09f on clamped P3->BT.709 .cube stays neutral,
+			//    - +Inf / NaN source texel does not bloom into 3x3 NaN neighbours under 1.5x 2X2 upscale,
+			//    - HLG passthrough preserves BTB/WTW across 0.5x downscale,
+			//    - Same Hooks instance releases cleanly on device 1 and recreates textures/3D LUT on device 2.
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_ERR;
+			struct ScopedPlLog
+			{
+				pl_log l = nullptr;
+				~ScopedPlLog() { if (l) pl_log_destroy(&l); }
+			} logGuard{ pl_log_create(PL_API_VER, &logParams) };
+			pl_log plLog = logGuard.l;
+			ExtendedRange::Hooks sharedHooks;
+
+			for (int devIdx = 0; devIdx < 2; ++devIdx)
+			{
+				std::string devName;
+				const pl_d3d11_params devParams = ExtendedRangeGpuProbe::TestDeviceParams(&devName);
+				struct ScopedPlDevice
+				{
+					pl_d3d11 d3d = nullptr;
+					pl_renderer renderer = nullptr;
+					ExtendedRange::Hooks* hooks = nullptr;
+					~ScopedPlDevice()
+					{
+						if (hooks) hooks->Release();
+						if (renderer) pl_renderer_destroy(&renderer);
+						if (d3d) pl_d3d11_destroy(&d3d);
+					}
+				} devGuard;
+				devGuard.hooks = &sharedHooks;
+				devGuard.d3d = pl_d3d11_create(plLog, &devParams);
+				Assert::IsNotNull(devGuard.d3d, L"Could not create D3D11 test device");
+				pl_gpu gpu = devGuard.d3d->gpu;
+				devGuard.renderer = pl_renderer_create(plLog, gpu);
+				pl_renderer renderer = devGuard.renderer;
+				Assert::IsNotNull(renderer);
+				const pl_fmt fmt32 = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
+					static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE | PL_FMT_CAP_LINEAR));
+				Assert::IsNotNull(fmt32);
+
+				auto runRgbaCase = [&](enum pl_color_primaries srcP, enum pl_color_transfer srcT,
+					enum pl_color_primaries dstP, enum pl_color_transfer dstT,
+					const pl_custom_lut* lut, int srcW, int srcH, int dstW, int dstH,
+					const std::vector<float>& srcPixels) -> std::vector<float>
+				{
+					struct ScopedPlTex
+					{
+						pl_gpu g = nullptr;
+						pl_tex t = nullptr;
+						~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+					};
+					pl_tex_params sp{};
+					sp.w = srcW; sp.h = srcH; sp.format = fmt32; sp.sampleable = true; sp.initial_data = srcPixels.data();
+					pl_tex_params dp{};
+					dp.w = dstW; dp.h = dstH; dp.format = fmt32; dp.renderable = true; dp.host_readable = true;
+					ScopedPlTex srcTexGuard{ gpu, pl_tex_create(gpu, &sp) };
+					ScopedPlTex dstTexGuard{ gpu, pl_tex_create(gpu, &dp) };
+					pl_tex srcTex = srcTexGuard.t;
+					pl_tex dstTex = dstTexGuard.t;
+					Assert::IsNotNull(srcTex);
+					Assert::IsNotNull(dstTex);
+
+					pl_frame image{};
+					image.num_planes = 1;
+					image.planes[0].texture = srcTex;
+					image.planes[0].components = 4;
+					for (int c = 0; c < 4; ++c) image.planes[0].component_mapping[c] = c;
+					image.repr.sys = PL_COLOR_SYSTEM_RGB;
+					image.repr.levels = PL_COLOR_LEVELS_FULL;
+					image.repr.alpha = PL_ALPHA_INDEPENDENT;
+					image.color.primaries = srcP;
+					image.color.transfer = srcT;
+					image.crop = { 0.0f, 0.0f, static_cast<float>(srcW), static_cast<float>(srcH) };
+
+					pl_frame target = image;
+					target.planes[0].texture = dstTex;
+					target.color.primaries = dstP;
+					target.color.transfer = dstT;
+					target.crop = { 0.0f, 0.0f, static_cast<float>(dstW), static_cast<float>(dstH) };
+					if (lut)
+					{
+						target.lut = const_cast<pl_custom_lut*>(lut);
+						target.lut_type = PL_LUT_NORMALIZED;
+					}
+
+					const ExtendedRange::Decision d = ExtendedRange::Decide(true, ExtendedRange::Settings{},
+						image.color, target.color, lut, lut ? PL_LUT_NORMALIZED : PL_LUT_UNKNOWN);
+					Assert::IsTrue(d.Active());
+					std::vector<const pl_hook*> hookList;
+					ExtendedRange::Prepare(d, sharedHooks, image.color, target.color, hookList, true);
+
+					pl_render_params rparams = pl_render_default_params;
+					rparams.dither_params = nullptr;
+					rparams.error_diffusion = nullptr;
+					rparams.peak_detect_params = nullptr;
+					rparams.background_transparency = 1.0f;
+#if defined(PL_RENDER_PARAMS_FBO_FLOAT32)
+					rparams.fbo_float32 = true;
+#endif
+#if defined(PL_RENDER_PARAMS_OUTPUT_FBO_FLOAT32)
+					rparams.output_fbo_float32 = true;
+#endif
+					rparams.hooks = hookList.data();
+					rparams.num_hooks = hookList.size();
+					Assert::IsTrue(pl_render_image(renderer, &image, &target, &rparams));
+					Assert::AreEqual(0, pl_renderer_get_errors(renderer).num_disabled_hooks);
+					pl_gpu_finish(gpu);
+
+					std::vector<float> out(static_cast<size_t>(dstW) * dstH * 4u, 0.0f);
+					pl_tex_transfer_params dl{};
+					dl.tex = dstTex; dl.ptr = out.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dl));
+					return out;
+				};
+
+				// (a) RGBA alpha = 0.37f + GPU == CPU LutExtrapolate parity through clamped P3->BT.709 .cube LUT (Restore + LateRestore LUT).
+				{
+					const float probe[3] = { 1.08f, 1.02f, -0.04f };
+					float expected[3]{};
+					ExtendedRange::LutExtrapolate(p3View, probe, expected);
+					std::vector<float> px(8u * 8u * 4u, 0.0f);
+					for (size_t i = 0; i < 8u * 8u; ++i)
+					{
+						px[i * 4u + 0] = probe[0];
+						px[i * 4u + 1] = probe[1];
+						px[i * 4u + 2] = probe[2];
+						px[i * 4u + 3] = 0.37f;
+					}
+					const std::vector<float> out = runRgbaCase(
+						PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24,
+						PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA24,
+						&p3Cube, 8, 8, 8, 8, px);
+					const size_t mid = (4u * 8u + 4u) * 4u;
+					for (int ch = 0; ch < 3; ++ch)
+						Assert::AreEqual(expected[ch], out[mid + ch], 2e-3f, L"GPU vs CPU LutExtrapolate mismatch on clamped .cube");
+					Assert::IsTrue(out[mid + 0] >= 1.0f && out[mid + 1] >= 1.0f && out[mid + 2] <= 0.0f,
+						L"GPU directional clamp allowed active OOB channel to fold backwards across 0..1");
+					Assert::AreEqual(0.37f, out[mid + 3], 1e-4f, L"RGBA alpha must survive Restore + LateRestore (LUT)");
+				}
+
+				if (devIdx == 0)
+				{
+					// (b) RGBA alpha = 0.37f through LateRestore (gamut: BT.2020 -> BT.709) & plain Restore (BT.709 -> P3).
+					std::vector<float> px(8u * 8u * 4u, 0.0f);
+					for (size_t i = 0; i < 8u * 8u; ++i)
+					{
+						px[i * 4u + 0] = 1.07f;
+						px[i * 4u + 1] = 0.50f;
+						px[i * 4u + 2] = -0.04f;
+						px[i * 4u + 3] = 0.37f;
+					}
+					const std::vector<float> outGamut = runRgbaCase(
+						PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_GAMMA22,
+						PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
+						nullptr, 8, 8, 8, 8, px);
+					const std::vector<float> outScaled = runRgbaCase(
+						PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
+						PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_GAMMA22,
+						nullptr, 8, 8, 8, 8, px);
+					const size_t mid = (4u * 8u + 4u) * 4u;
+					Assert::AreEqual(0.37f, outGamut[mid + 3], 1e-4f, L"RGBA alpha must survive LateRestore (gamut)");
+					Assert::AreEqual(0.37f, outScaled[mid + 3], 1e-4f, L"RGBA alpha must survive RestoreTexture");
+					Assert::IsTrue(outGamut[mid + 0] > 1.05f && outGamut[mid + 2] < -0.02f);
+
+					// (c) +Inf / NaN texel sanitization under 1.5x upscale (2X2 bilinear remainder filter): zero NaN bloom.
+					std::vector<float> infPx(16u * 16u * 4u, 0.5f);
+					for (size_t i = 0; i < 16u * 16u; ++i) infPx[i * 4u + 3] = 0.37f;
+					const size_t bad = (8u * 16u + 8u) * 4u;
+					infPx[bad + 0] = (std::numeric_limits<float>::infinity)();
+					infPx[bad + 1] = (std::numeric_limits<float>::quiet_NaN)();
+					infPx[bad + 2] = -(std::numeric_limits<float>::infinity)();
+					const std::vector<float> outInf = runRgbaCase(
+						PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
+						PL_COLOR_PRIM_DISPLAY_P3, PL_COLOR_TRC_GAMMA24,
+						nullptr, 16, 16, 24, 24, infPx);
+					for (float v : outInf)
+						Assert::IsTrue(std::isfinite(v), L"non-finite source texel bloomed NaN/Inf into output");
+
+					// (d) HLG (PL_COLOR_TRC_HLG) passthrough preserves BTB (-0.05) and WTW (1.08) across 0.5x downscale.
+					std::vector<float> hlgPx(16u * 16u * 4u, 0.0f);
+					for (int y = 0; y < 16; ++y)
+						for (int x = 0; x < 16; ++x)
+						{
+							const size_t i = (static_cast<size_t>(y) * 16u + x) * 4u;
+							const float val = x < 8 ? -0.05f : 1.08f;
+							hlgPx[i + 0] = hlgPx[i + 1] = hlgPx[i + 2] = val;
+							hlgPx[i + 3] = 0.37f;
+						}
+					const std::vector<float> outHlg = runRgbaCase(
+						PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_HLG,
+						PL_COLOR_PRIM_BT_2020, PL_COLOR_TRC_HLG,
+						nullptr, 16, 16, 8, 8, hlgPx);
+					Assert::AreEqual(-0.05f, outHlg[(4u * 8u + 1u) * 4u + 1], 2e-3f, L"HLG passthrough BTB lost on downscale");
+					Assert::AreEqual(1.08f, outHlg[(4u * 8u + 6u) * 4u + 1], 2e-3f, L"HLG passthrough WTW lost on downscale");
+					Assert::AreEqual(0.37f, outHlg[(4u * 8u + 6u) * 4u + 3], 1e-4f, L"HLG passthrough RGBA alpha lost");
+				}
+
+				Assert::IsTrue(sharedHooks.HoldsTextures());
+				sharedHooks.Release();
+				Assert::IsFalse(sharedHooks.HoldsTextures());
+			}
+#endif
+		}
+
+		// T3-P2-1: External [0, 1]-clamped wide-to-narrow gamut .cube 3D LUTs (33^3 P3-D65 -> BT.709 in gamma 2.4
+		// and sRGB, and BT.2020 -> BT.709 in gamma 2.4) must extrapolate neutral WTW (code 1019) and neutral BTB
+		// (code 20) without pink/yellow/cyan tint (CPU spread < 1e-4f, GPU spread <= 1 code, GPU == CPU <= 1 code
+		// across neutral, multi-axis chromatic, and mixed-sign probes), while non-D65 / unclamped calibrated LUTs
+		// (DisplayModel::BuildLut contract) preserve exact additive 3-axis end slopes within 1e-6f.
+		TEST_METHOD(ExtendedRangeClampedGamutCubePreservesNeutralBtbWtw)
+		{
+			using namespace ExtendedRangeGpuProbe;
+			const int lutN = 33;
+			const ExtendedRange::Transfer srgbTrc{ ExtendedRange::TransferKind::Srgb, 0.0f };
+			const ExtendedRange::Transfer pow24Trc{ ExtendedRange::TransferKind::Power, 2.4f };
+
+			auto buildClampedGamutCube = [&](enum pl_color_primaries srcPrim, const ExtendedRange::Transfer& trc,
+				uint64_t sig, std::vector<float>& outData) -> pl_custom_lut
+			{
+				const pl_matrix3x3 m = pl_get_color_mapping_matrix(
+					pl_raw_primaries_get(srcPrim),
+					pl_raw_primaries_get(PL_COLOR_PRIM_BT_709),
+					PL_INTENT_RELATIVE_COLORIMETRIC);
+				outData.assign(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+				for (int b = 0; b < lutN; ++b)
+					for (int g = 0; g < lutN; ++g)
+						for (int r = 0; r < lutN; ++r)
+						{
+							const double lin[3] = {
+								ExtendedRange::ToLinear(trc, static_cast<double>(r) / (lutN - 1)),
+								ExtendedRange::ToLinear(trc, static_cast<double>(g) / (lutN - 1)),
+								ExtendedRange::ToLinear(trc, static_cast<double>(b) / (lutN - 1))
+							};
+							const size_t idx = (static_cast<size_t>(b) * lutN + g) * lutN + r;
+							for (int row = 0; row < 3; ++row)
+							{
+								const double mapped = m.m[row][0] * lin[0] + m.m[row][1] * lin[1] + m.m[row][2] * lin[2];
+								const double clamped = (std::min)(1.0, (std::max)(0.0, mapped));
+								outData[idx * 3u + row] = static_cast<float>(ExtendedRange::FromLinear(trc, clamped));
+							}
+						}
+				pl_custom_lut lut{};
+				lut.signature = sig;
+				lut.size[0] = lut.size[1] = lut.size[2] = lutN;
+				lut.data = outData.data();
+				return lut;
+			};
+
+			std::vector<float> p3PowData, p3SrgbData, bt2020PowData;
+			const pl_custom_lut p3PowLut = buildClampedGamutCube(PL_COLOR_PRIM_DISPLAY_P3, pow24Trc, 0x4552543332310001ull, p3PowData);
+			const pl_custom_lut p3SrgbLut = buildClampedGamutCube(PL_COLOR_PRIM_DISPLAY_P3, srgbTrc, 0x4552543332310002ull, p3SrgbData);
+			const pl_custom_lut bt2020PowLut = buildClampedGamutCube(PL_COLOR_PRIM_BT_2020, pow24Trc, 0x4552543332310003ull, bt2020PowData);
+
+			const struct CubeCase
+			{
+				const char* name;
+				const pl_custom_lut* lut;
+				const float* data;
+			} cubes[] = {
+				{ "P3->709 g2.4 33^3", &p3PowLut, p3PowData.data() },
+				{ "P3->709 sRGB 33^3", &p3SrgbLut, p3SrgbData.data() },
+				{ "2020->709 g2.4 33^3", &bt2020PowLut, bt2020PowData.data() },
+			};
+
+			const float wtwGrey = static_cast<float>((1019.0 - 64.0) / 876.0);
+			const float btbGrey = static_cast<float>((20.0 - 64.0) / 876.0);
+
+			// 1. CPU verification: neutral WTW 1019 & BTB 20 stay neutral (< 1e-4f spread) across all 3 clamped .cube LUTs.
+			for (const auto& cube : cubes)
+			{
+				const ExtendedRange::LutView view{ { lutN, lutN, lutN }, cube.data };
+				for (float grey : { wtwGrey, btbGrey })
+				{
+					const float in[3] = { grey, grey, grey };
+					float out[3]{};
+					ExtendedRange::LutExtrapolate(view, in, out);
+					const float hi = (std::max)(out[0], (std::max)(out[1], out[2]));
+					const float lo = (std::min)(out[0], (std::min)(out[1], out[2]));
+					Assert::IsTrue(hi - lo < 1e-4f,
+						ToWide(std::string(cube.name) + " CPU neutral spread " + std::to_string(hi - lo)).c_str());
+					Assert::AreEqual(grey, out[1], 1e-3f);
+				}
+			}
+
+			// 2. CPU non-D65 calibrated LUT & unclamped-neighbour calibrated LUT (DisplayModel::BuildLut contract):
+			//    must preserve exact additive 3-axis end slopes top + delta * slopeHigh within 1e-6f.
+			{
+				const float topNonD65[3] = { 1.0f, 0.964f, 0.939f };
+				const float k1NonD65[3] = { 0.05325f, 0.04374f, 0.05404f };
+				for (int calMode = 0; calMode < 2; ++calMode)   // 0 = non-D65 native white, 1 = D65 with neighbour > 1.0f
+				{
+					const float top[3] = {
+						calMode == 0 ? topNonD65[0] : 1.0f,
+						calMode == 0 ? topNonD65[1] : 1.0f,
+						calMode == 0 ? topNonD65[2] : 1.0f
+					};
+					std::vector<float> calData(static_cast<size_t>(lutN) * lutN * lutN * 3u, 0.0f);
+					const float scale = 1.0f / static_cast<float>(lutN - 1);
+					for (int b = 0; b < lutN; ++b)
+						for (int g = 0; g < lutN; ++g)
+							for (int r = 0; r < lutN; ++r)
+							{
+								const size_t idx = (static_cast<size_t>(b) * lutN + g) * lutN + r;
+								calData[idx * 3u + 0] = top[0] * (r * scale);
+								calData[idx * 3u + 1] = top[1] * (g * scale);
+								calData[idx * 3u + 2] = top[2] * (b * scale);
+							}
+					if (calMode == 0)
+					{
+						const size_t k1Idx = (1u * lutN + 1u) * lutN + 1u;
+						for (int ch = 0; ch < 3; ++ch)
+							calData[k1Idx * 3u + ch] = k1NonD65[ch];
+					}
+					const float slopeHigh[3] = { 0.85f, 0.93f, 0.79f };
+					const int last = lutN - 1;
+					const size_t whiteIdx = (static_cast<size_t>(last) * lutN + last) * lutN + last;
+					const size_t highAxisIdx[3] = {
+						(static_cast<size_t>(last) * lutN + last) * lutN + (last - 1),
+						(static_cast<size_t>(last) * lutN + (last - 1)) * lutN + last,
+						(static_cast<size_t>(last - 1) * lutN + last) * lutN + last
+					};
+					for (int a = 0; a < 3; ++a)
+						for (int ch = 0; ch < 3; ++ch)
+						{
+							// For calMode == 1, off-diagonal negative share pushes Ka > 1.002f (unclamped fitted table).
+							const float weight = calMode == 0 ? (a == ch ? 0.80f : 0.10f) : (a == ch ? 1.20f : -0.10f);
+							calData[highAxisIdx[a] * 3u + ch] = calData[whiteIdx * 3u + ch] - weight * slopeHigh[ch] * scale;
+						}
+					const ExtendedRange::LutView calView{ { lutN, lutN, lutN }, calData.data() };
+					const float over[3] = { 1.06f, 1.06f, 1.06f };
+					float got[3]{};
+					ExtendedRange::LutExtrapolate(calView, over, got);
+					for (int ch = 0; ch < 3; ++ch)
+						Assert::AreEqual(top[ch] + 0.06f * slopeHigh[ch], got[ch], 1e-6f);
+				}
+			}
+
+			// 3. Real D3D11 GPU LateRestore verification across neutral WTW 1019, neutral BTB 20,
+			//    mixed-sign (1.06, 1.04, -0.02), and multi-axis chromatic (1.08, 1.03, 0.50).
+			std::string log, report;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create());
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
+
+			const double kr = 0.2126, kb = 0.0722;
+			const float probes[][3] = {
+				{ wtwGrey, wtwGrey, wtwGrey },
+				{ btbGrey, btbGrey, btbGrey },
+				{ 1.06f, 1.04f, -0.02f },
+				{ 1.08f, 1.03f, 0.50f },
+			};
+			std::vector<Patch> patches;
+			for (const auto& p : probes)
+				patches.push_back(ErPatch(p[0], p[1], p[2], kr, kb));
+			// Force exact neutral chroma (512) on the two grey patches so YCbCr quantization introduces zero tint.
+			patches[0] = Patch{ 1019, 512, 512 };
+			patches[1] = Patch{ 20, 512, 512 };
+			const Planes frame = Patches(patches, 32, 16);
+
+			for (const auto& cube : cubes)
+			{
+				const ExtendedRange::LutView view{ { lutN, lutN, lutN }, cube.data };
+				ErMoreCase mc;
+				mc.c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				mc.c.scale = 1.0;
+				mc.lut = cube.lut;
+				const ErMoreResult res = ErRender(gpu, fixture.Renderer(), frame, mc);
+				Assert::IsTrue(res.r.ok && res.r.decision.Active() && res.r.restores >= 2);
+				const int y = res.r.height / 2;
+
+				// Neutral WTW 1019 (patch 0) and neutral BTB 20 (patch 1): spread <= 1 code.
+				for (int gi = 0; gi < 2; ++gi)
+				{
+					const int x = gi * 32 + 16;
+					const int r = res.r.Channel(x, y, 0), g = res.r.Channel(x, y, 1), b = res.r.Channel(x, y, 2);
+					const int spread = (std::max)(r, (std::max)(g, b)) - (std::min)(r, (std::min)(g, b));
+					const int targetCode = gi == 0 ? 1019 : 20;
+					report += std::string(cube.name) + (gi == 0 ? " WTW1019=" : " BTB20=") +
+						std::to_string(r) + "," + std::to_string(g) + "," + std::to_string(b) + "\n";
+					Assert::IsTrue(spread <= 1 && std::abs(g - targetCode) <= 1,
+						ToWide(std::string(cube.name) + " neutral tint spread=" + std::to_string(spread) + "\n" + report).c_str());
+				}
+
+				// GPU == CPU LutExtrapolate parity (<= 1 code) across all 4 probes.
+				for (size_t i = 0; i < patches.size(); ++i)
+				{
+					const double yv = (patches[i].y - 64) / 876.0;
+					const double cb = (patches[i].cb - 512) / 896.0;
+					const double cr = (patches[i].cr - 512) / 896.0;
+					const float inRgb[3] = {
+						static_cast<float>(yv + 2.0 * (1.0 - kr) * cr),
+						static_cast<float>(yv - 2.0 * kb * (1.0 - kb) / (1.0 - kr - kb) * cb - 2.0 * kr * (1.0 - kr) / (1.0 - kr - kb) * cr),
+						static_cast<float>(yv + 2.0 * (1.0 - kb) * cb)
+					};
+					float expectedRgb[3]{};
+					ExtendedRange::LutExtrapolate(view, inRgb, expectedRgb);
+					const int x = static_cast<int>(i * 32 + 16);
+					for (int ch = 0; ch < 3; ++ch)
+					{
+						const int expCode = (std::min)(1023, (std::max)(0, static_cast<int>(std::lround(64.0 + 876.0 * expectedRgb[ch]))));
+						const int gotCode = res.r.Channel(x, y, ch);
+						Assert::IsTrue(std::abs(gotCode - expCode) <= 1,
+							ToWide(std::string(cube.name) + " probe " + std::to_string(i) + " ch " + std::to_string(ch) +
+								" got " + std::to_string(gotCode) + " exp " + std::to_string(expCode)).c_str());
+					}
+				}
+			}
+
+			fixture.CaptureLog(nullptr);
+			Logger::WriteMessage(report.c_str());
+			AssertCleanLibplaceboLogExceptPreOutputBug(log);
 		}
 	};
 }

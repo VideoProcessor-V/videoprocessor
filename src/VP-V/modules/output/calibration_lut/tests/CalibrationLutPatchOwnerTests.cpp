@@ -32,18 +32,22 @@
 // exactly (derived: FillPattern clears with code / PatchMaxCode(format) and blits 1:1 with NEAREST, so a UNORM
 // round trip returns the integer code; no tolerance).
 
+#include <VP-V/modules/colour/extended_range/ExtendedRange.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHost.h>
 #include <VP-V/modules/output/calibration_lut/CalibrationLutHostPolicy.h>
 #include <VP-V/modules/output/calibration_lut/pattern_lib/CalibrationPattern.h>
+#include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 #include <VP-V/tests/support/ExtendedRangeGpuProbe.h>
 #include <VP-V/tests/support/VpvTestText.h>
 
 #include <libplacebo/d3d11.h>
+#include <libplacebo/renderer.h>
 #include <libplacebo/swapchain.h>
 
 #include <d3d11.h>
 #include <dxgi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -373,6 +377,187 @@ namespace CalibrationLutPatchOwnerTest
 			const std::string again = PresentAndCheck(adapter, a, 4);
 			Assert::IsTrue(again.empty(), Wide("after a release the next pattern rebuilds: " + again).c_str());
 			adapter.ReleaseGpu(a.Gpu());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CpuStageReleaseReloadOrderExplicitVpFrameOneAndLifecycleSerialization)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CpuStageReleaseReloadOrderExplicitVpFrameOneAndLifecycleSerialization)
+		{
+			CalibrationLutStage::Hook hook;
+			hook.Release(nullptr);
+			hook.Release();
+
+			CalibrationLutHost::Adapter adapter;
+			adapter.ReleaseGpu(nullptr);
+
+			adapter.Reload().RequestCalibrationReload();
+			Assert::IsFalse(adapter.LutReloadDue("", true, 100));
+			Assert::IsFalse(adapter.LutReloadDue("luts/cal.cube", false, 100));
+			Assert::IsTrue(adapter.LutReloadDue("luts/cal.cube", true, 100));
+			Assert::IsFalse(adapter.LutReloadDue("luts/cal.cube", true, 100));
+
+			pl_custom_lut lut{};
+			const pl_hook* h = hook.Get();
+			hook.SetLut(&lut);
+			Assert::IsTrue(h->hook(nullptr, nullptr).output == PL_HOOK_SIG_NONE &&
+				h->hook(h->priv, nullptr).output == PL_HOOK_SIG_NONE);
+			Assert::AreEqual(0ull, hook.Failures());
+			struct pl_tex_t tex{};
+			pl_hook_params hp{};
+			hp.tex = &tex;
+			hp.get_tex = [](void*, int, int) -> pl_tex { return nullptr; };
+			Assert::IsTrue(h->hook(h->priv, &hp).failed);
+			Assert::AreEqual(1ull, hook.Failures());
+			hp.dispatch = reinterpret_cast<pl_dispatch>(&hp);
+			hp.get_tex = nullptr;
+			Assert::IsTrue(h->hook(h->priv, &hp).failed);
+			Assert::AreEqual(2ull, hook.Failures());
+			const std::string sp = __FILE__;
+			std::ifstream sf(sp.substr(0, sp.find_last_of("\\/")) + "/../CalibrationLutStage.cpp");
+			std::string sc, ln;
+			while (std::getline(sf, ln))
+				sc += ln;
+			Assert::IsTrue(sc.find("0x7f800000u") != std::string::npos &&
+				sc.find("isnan(") == std::string::npos && sc.find("isinf(") == std::string::npos);
+			std::string status = "Loaded";
+			const CalibrationLutHost::TakeResult frame1 = adapter.TakeLut(
+				&lut, CalibrationLutHost::FrameStageFacts("vp", "vp", false, true), "luts/cal.cube", status);
+			Assert::IsTrue(frame1.vpStage);
+			Assert::AreEqual(std::string("Active (VP stage): cal.cube"), status);
+			const CalibrationLutHost::TakeResult cleared = adapter.TakeLut(
+				nullptr, CalibrationLutHost::FrameStageFacts("vp", "vp", false, true), "luts/cal.cube", status);
+			Assert::IsFalse(cleared.vpStage);
+			Assert::IsTrue(adapter.Stage().Lut() == nullptr);
+
+			std::atomic_bool active{ false };
+			int suspended = 0;
+			int resumed = 0;
+			CalibrationLutHost::PatternLifecycle lc;
+			lc.suspendDrive = [&suspended]() { ++suspended; return true; };
+			lc.beginQueueGeneration = [](const char*) {};
+			lc.notifyQueue = []() {};
+			lc.resumeDrive = [&resumed]() { ++resumed; };
+			lc.releasePatchFallback = []() {};
+			Calibration::PatternRequest on;
+			on.active = true;
+			on.generation = 1;
+			Assert::IsTrue(adapter.SetPatterns(on, active, lc));
+			Assert::IsTrue(active.load());
+			Assert::AreEqual(1, suspended);
+			Calibration::PatternRequest off;
+			off.active = false;
+			off.generation = 2;
+			Assert::IsTrue(adapter.SetPatterns(off, active, lc));
+			Assert::IsFalse(active.load());
+			Assert::AreEqual(1, resumed);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(HookAndHostReleaseNullptrAfterLive3dLutAndSlopeAllocationSurvivesDestroyedFirstDevice)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(HookAndHostReleaseNullptrAfterLive3dLutAndSlopeAllocationSurvivesDestroyedFirstDevice)
+		{
+			constexpr int kSide = 17;
+			std::vector<float> lutData(static_cast<size_t>(kSide * kSide * kSide * 3), 0.0f);
+			for (int b = 0; b < kSide; ++b)
+				for (int g = 0; g < kSide; ++g)
+					for (int r = 0; r < kSide; ++r)
+					{
+						const size_t idx = (static_cast<size_t>(b * kSide + g) * static_cast<size_t>(kSide) + static_cast<size_t>(r)) * 3u;
+						lutData[idx + 0] = 0.10f + 0.50f * (static_cast<float>(r) / static_cast<float>(kSide - 1));
+						lutData[idx + 1] = 0.10f + 0.50f * (static_cast<float>(g) / static_cast<float>(kSide - 1));
+						lutData[idx + 2] = 0.10f + 0.50f * (static_cast<float>(b) / static_cast<float>(kSide - 1));
+					}
+
+			pl_custom_lut carryLut{};
+			carryLut.signature = 0xCA110401ull;
+			carryLut.size[0] = carryLut.size[1] = carryLut.size[2] = kSide;
+			carryLut.data = lutData.data();
+			Assert::IsTrue(ExtendedRange::LutCarryable(&carryLut), L"17^3 affine LUT must be carryable so slopeTex is allocated");
+
+			const std::vector<int> codes = { 16, 64, 502, 940, 1000 };
+			const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Greys(codes, 32, 16);
+
+			CalibrationLutHost::Adapter adapter;
+			std::string status = "Loaded";
+			const CalibrationLutHost::TakeResult taken = adapter.TakeLut(
+				&carryLut, CalibrationLutHost::FrameStageFacts("vp", "vp", false, true), "luts/cal_uaf.cube", status);
+			Assert::IsTrue(taken.vpStage, L"VP calibration LUT stage must take the carryable 3D LUT");
+
+			struct ScopedRenderDevice
+			{
+				pl_log log = nullptr;
+				pl_d3d11 d3d = nullptr;
+				pl_renderer rr = nullptr;
+				~ScopedRenderDevice() { Destroy(); }
+				void Destroy()
+				{
+					if (rr) pl_renderer_destroy(&rr);
+					if (d3d) pl_d3d11_destroy(&d3d);
+					if (log) pl_log_destroy(&log);
+				}
+				bool Create()
+				{
+					pl_log_params lp{};
+					lp.log_level = PL_LOG_WARN;
+					log = pl_log_create(PL_API_VER, &lp);
+					pl_d3d11_params dp = ExtendedRangeGpuProbe::TestDeviceParams();
+					dp.debug = false;
+					d3d = pl_d3d11_create(log, &dp);
+					if (!d3d) return false;
+					rr = pl_renderer_create(log, d3d->gpu);
+					return rr != nullptr;
+				}
+			};
+
+			auto renderFrame = [&](ScopedRenderDevice& dev) -> std::vector<int>
+			{
+				OutputEncodingRepair::Hook repair;
+				pl_color_repr target{};
+				target.sys = PL_COLOR_SYSTEM_RGB;
+				target.levels = PL_COLOR_LEVELS_LIMITED;
+				target.bits.sample_depth = 10;
+				target.bits.color_depth = 10;
+				repair.SetTarget(target);
+
+				const pl_hook* hook = adapter.HookForFrame();
+				Assert::IsNotNull(hook, L"Adapter::HookForFrame must return live calibration LUT hook");
+				ExtendedRangeGpuProbe::Case c;
+				c.outputPrimaries = PL_COLOR_PRIM_BT_709;
+				c.extraHooks = { hook };
+				if (OutputEncodingRepair::Needed(c.extraHooks))
+					c.firstHook = repair.Get();
+				const ExtendedRangeGpuProbe::Result res = ExtendedRangeGpuProbe::Render(dev.d3d->gpu, dev.rr, planes, c);
+				Assert::IsTrue(res.ok, L"Render with live 3D LUT + slope texture must succeed");
+				return ExtendedRangeGpuProbe::Columns(res, static_cast<int>(codes.size()), 1.0);
+			};
+
+			std::vector<int> colsA;
+			{
+				ScopedRenderDevice devA;
+				Assert::IsTrue(devA.Create(), L"Could not create Device A");
+				colsA = renderFrame(devA);
+				Assert::AreEqual(1ull, adapter.Stage().Applied());
+				Assert::AreEqual(1ull, adapter.Stage().SlopeApplied(),
+					L"OUT-T1-01 precondition: live 3D LUT state and slopeTex must be allocated on Device A");
+			}
+			// Device A is ALREADY destroyed (matching DisplaySession teardown order): ReleaseGpu(nullptr) must orphan
+			// live state/slopeTex without touching the destroyed pl_gpu.
+			adapter.ReleaseGpu(nullptr);
+
+			{
+				ScopedRenderDevice devB;
+				Assert::IsTrue(devB.Create(), L"Could not create Device B");
+				const std::vector<int> colsB = renderFrame(devB);
+				Assert::AreEqual(2ull, adapter.Stage().Applied());
+				Assert::AreEqual(2ull, adapter.Stage().SlopeApplied());
+				Assert::AreEqual(colsA.size(), colsB.size());
+				for (size_t i = 0; i < colsA.size(); ++i)
+					Assert::IsTrue(std::abs(colsA[i] - colsB[i]) <= 1,
+						L"Device B output after dead-GPU ReleaseGpu(nullptr) must match Device A within 1 code");
+				adapter.ReleaseGpu(devB.d3d->gpu);
+			}
 		}
 	};
 }

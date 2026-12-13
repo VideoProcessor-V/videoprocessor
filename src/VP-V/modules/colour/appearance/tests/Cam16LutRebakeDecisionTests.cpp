@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -158,18 +159,19 @@ namespace P6Cam16RebakeDecisionTestsNs
 		// recomputed from FL and n. Checked against Cam16::Inverse in P6Cam16_DecideKeepsAOneUlpSurroundSlew.
 		Cam16::Vec3 InverseWithShaderUniforms(const ScreenSide& s, double J, double M, double hDeg)
 		{
-			const double C = M / s.flq;
+			const double C = M / (std::max)(s.flq, 1e-12);
 			const double jr = (std::max)(J, 0.0) / 100.0;
 			const double k = std::sqrt(jr) * s.t;
 			const double t = (k > 1e-12 && C > 0.0) ? std::pow(C / k, 1.0 / 0.9) : 0.0;
 			const double hr = hDeg * Cam16::kPi / 180.0;
 			const double et = Cam16::Eccentricity(hr);
-			const double aa = s.aw * std::pow(jr, 1.0 / s.cz);
+			const double aa = s.aw * std::pow(jr, 1.0 / (std::max)(s.cz, 1e-12));
 			const double p1 = (t > 1e-12) ? (50000.0 / 13.0 * s.nc * s.nbb * et) / t : 0.0;
-			const double p2 = aa / s.nbb + 0.305;
+			const double p2 = aa / (std::max)(s.nbb, 1e-12) + 0.305;
 			const double p3 = 21.0 / 20.0;
 			const double sn = std::sin(hr);
 			const double cs = std::cos(hr);
+			const double qnan = std::numeric_limits<double>::quiet_NaN();
 			double a = 0.0;
 			double b = 0.0;
 			if (t > 1e-12)
@@ -177,44 +179,93 @@ namespace P6Cam16RebakeDecisionTestsNs
 				if (std::fabs(sn) >= std::fabs(cs))
 				{
 					const double p4 = p1 / sn;
-					b = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-						(p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0));
+					const double den = p4 + (2.0 + p3) * (220.0 / 1403.0) * (cs / sn) - 27.0 / 1403.0 + p3 * (6300.0 / 1403.0);
+					if ((sn >= 0.0 ? den : -den) <= 1e-9)
+						return { { qnan, qnan, qnan } };
+					b = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
 					a = b * (cs / sn);
 				}
 				else
 				{
 					const double p5 = p1 / cs;
-					a = p2 * (2.0 + p3) * (460.0 / 1403.0) /
-						(p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs));
+					const double den = p5 + (2.0 + p3) * (220.0 / 1403.0) - (27.0 / 1403.0 - p3 * (6300.0 / 1403.0)) * (sn / cs);
+					if ((cs >= 0.0 ? den : -den) <= 1e-9)
+						return { { qnan, qnan, qnan } };
+					a = p2 * (2.0 + p3) * (460.0 / 1403.0) / den;
 					b = a * (sn / cs);
 				}
 			}
 			const double ra = (460.0 * p2 + 451.0 * a + 288.0 * b) / 1403.0;
 			const double ga = (460.0 * p2 - 891.0 * a - 261.0 * b) / 1403.0;
 			const double ba = (460.0 * p2 - 220.0 * a - 6300.0 * b) / 1403.0;
-			const Cam16::Vec3 rgb = { { Cam16::Uncompress(s.fl, ra) / s.dc[0], Cam16::Uncompress(s.fl, ga) / s.dc[1],
-				Cam16::Uncompress(s.fl, ba) / s.dc[2] } };
+			const Cam16::Vec3 rgb = { { Cam16::Uncompress(s.fl, ra) / (std::max)(s.dc[0], 1e-12),
+				Cam16::Uncompress(s.fl, ga) / (std::max)(s.dc[1], 1e-12),
+				Cam16::Uncompress(s.fl, ba) / (std::max)(s.dc[2], 1e-12) } };
 			return Cam16::M16ToXyz(rgb);
 		}
 
-		// Everything of the bake that does not depend on the screen side: the forward appearance of every grid point.
+		// Everything of the bake that does not depend on the slewed set (aps_* and apx_hunt_scale):
+		// the unscaled forward appearance of every grid point across power-law, BT.1886, sRGB, and ST.2084 PQ.
 		struct ForwardGrid
 		{
 			int n = 0;
+			double pq = 0.0;
+			double refNits = 100.0;
 			double gamma = 2.4;
+			double trcKind = 0.0;
+			double trcParam = 0.0;
 			double toXyz[9] = {};
 			double fromXyz[9] = {};
 			Cam16::Prepared ref{};
-			double hunt = 1.0;
 			std::vector<Cam16::Appearance> jmh;
-			std::vector<double> signature;   // the non-screen baked uniforms this grid was built from
+			std::vector<double> signature;   // the non-slewed baked uniforms this grid was built from
 		};
+
+		double GridToRel(const ForwardGrid& g, double v)
+		{
+			if (g.pq > 0.5)
+				return DvMath::NitsFromPq(v) / (std::max)(g.refNits, 1e-6);
+			if (g.trcKind > 0.5)
+			{
+				const double a = std::fabs(v);
+				double r;
+				if (g.trcKind < 1.5)
+				{
+					const double b = (std::max)(g.trcParam, 0.0);
+					const double k = std::pow(b, 2.4);
+					r = (std::pow(a + b, 2.4) - k) / (std::max)(std::pow(1.0 + b, 2.4) - k, 1e-6);
+				}
+				else
+					r = a <= 0.04045 ? a * (1.0 / 12.92) : std::pow((a + 0.055) * (1.0 / 1.055), 2.4);
+				return v < 0.0 ? -r : r;
+			}
+			return std::pow((std::max)(v, 0.0), (std::max)(g.gamma, 1e-6));
+		}
+
+		double GridFromRel(const ForwardGrid& g, double r)
+		{
+			r = (std::max)(r, 0.0);
+			if (g.pq > 0.5)
+				return DvMath::PqFromNits(r * (std::max)(g.refNits, 1e-6));
+			if (g.trcKind > 0.5)
+			{
+				const double a = std::fabs(r);
+				if (g.trcKind < 1.5)
+				{
+					const double b = (std::max)(g.trcParam, 0.0);
+					const double k = std::pow(b, 2.4);
+					return std::pow(a * (std::pow(1.0 + b, 2.4) - k) + k, 1.0 / 2.4) - b;
+				}
+				return a <= 0.0031308 ? a * 12.92 : 1.055 * std::pow(a, 1.0 / 2.4) - 0.055;
+			}
+			return std::pow(r, 1.0 / (std::max)(g.gamma, 1e-6));
+		}
 
 		std::vector<double> NonScreenSignature(const ParameterList& p)
 		{
 			std::vector<double> sig;
 			for (size_t i = 0; i < p.size(); ++i)
-				if (!IsPerPixelIndex(i) && !IsScreenSideIndex(i))
+				if (!IsPerPixelIndex(i) && !IsScreenSideIndex(i) && i != 47)
 					sig.push_back(static_cast<double>(static_cast<float>(p[i].second)));
 			return sig;
 		}
@@ -222,22 +273,22 @@ namespace P6Cam16RebakeDecisionTestsNs
 		ForwardGrid BuildForward(const ParameterList& p)
 		{
 			Assert::AreEqual(size_t{ 33 }, static_cast<size_t>(Cam16LutCache::kLutSize), L"the spec's grid is 33^3");
-			// The scenarios here use the power-law output (the shader's default branch); anything else fails loudly.
-			Assert::AreEqual(0.0, Get(p, "apx_pq"), L"reference covers the power-law output only");
-			Assert::AreEqual(0.0, Get(p, "apx_trc_kind"), L"reference covers the power-law output only");
 			ForwardGrid g;
 			g.n = Cam16LutCache::kLutSize;
-			g.gamma = Get(p, "apx_gamma");
+			g.pq = static_cast<double>(static_cast<float>(Get(p, "apx_pq")));
+			g.refNits = static_cast<double>(static_cast<float>(Get(p, "apx_ref_nits")));
+			g.gamma = static_cast<double>(static_cast<float>(Get(p, "apx_gamma")));
+			g.trcKind = static_cast<double>(static_cast<float>(Get(p, "apx_trc_kind")));
+			g.trcParam = static_cast<double>(static_cast<float>(Get(p, "apx_trc_param")));
 			g.signature = NonScreenSignature(p);
 			static const char* const kM[9] = { "apm_00", "apm_01", "apm_02", "apm_10", "apm_11", "apm_12", "apm_20", "apm_21", "apm_22" };
 			static const char* const kN[9] = { "apn_00", "apn_01", "apn_02", "apn_10", "apn_11", "apn_12", "apn_20", "apn_21", "apn_22" };
 			for (int i = 0; i < 9; ++i)
 			{
-				g.toXyz[i] = Get(p, kM[i]);
-				g.fromXyz[i] = Get(p, kN[i]);
+				g.toXyz[i] = static_cast<double>(static_cast<float>(Get(p, kM[i])));
+				g.fromXyz[i] = static_cast<double>(static_cast<float>(Get(p, kN[i])));
 			}
 			g.ref = SideFromParameters(p, "apr_");
-			g.hunt = Get(p, "apx_hunt_scale");
 			const double last = static_cast<double>(g.n - 1);
 			g.jmh.resize(static_cast<size_t>(g.n) * g.n * g.n);
 			size_t at = 0;
@@ -245,28 +296,32 @@ namespace P6Cam16RebakeDecisionTestsNs
 				for (int gr = 0; gr < g.n; ++gr)
 					for (int r = 0; r < g.n; ++r)
 					{
-						const double lin[3] = { std::pow(r / last, g.gamma) * 100.0, std::pow(gr / last, g.gamma) * 100.0,
-							std::pow(b / last, g.gamma) * 100.0 };
+						const double lin[3] = { GridToRel(g, r / last) * 100.0, GridToRel(g, gr / last) * 100.0,
+							GridToRel(g, b / last) * 100.0 };
 						const Cam16::Vec3 xyz = { { g.toXyz[0] * lin[0] + g.toXyz[1] * lin[1] + g.toXyz[2] * lin[2],
 							g.toXyz[3] * lin[0] + g.toXyz[4] * lin[1] + g.toXyz[5] * lin[2],
 							g.toXyz[6] * lin[0] + g.toXyz[7] * lin[1] + g.toXyz[8] * lin[2] } };
-						Cam16::Appearance a = Cam16::Forward(g.ref, xyz);
-						a.M *= g.hunt;
-						g.jmh[at++] = a;
+						g.jmh[at++] = Cam16::Forward(g.ref, xyz);
 					}
 			return g;
 		}
 
-		// The encoded RGB output of every grid point (3 values per point), the screen side taken from `p`.
+		// The encoded RGB output of every grid point (3 values per point), the screen side and hunt scale taken from `p`.
 		// Optional `inGamutOut` records `!outOfRange(lin)` (pre-bisection) per knot matching kBakePass2Body.
 		std::vector<double> EvalLut(const ForwardGrid& g, const ParameterList& p, std::vector<uint8_t>* inGamutOut = nullptr)
 		{
 			Assert::IsTrue(NonScreenSignature(p) == g.signature, L"forward grid reused for a different reference side");
 			const ScreenSide scr = ScreenFromParameters(p);
-			const double upper = 1.0;
+			const double hunt = static_cast<double>(static_cast<float>(Get(p, "apx_hunt_scale")));
+			const double upper = g.pq > 0.5 ? 10000.0 / (std::max)(g.refNits, 1e-6) : 1.0;
 			auto outOfRange = [upper](const Cam16::Vec3& c) {
 				return !(c[0] >= -1e-4 && c[0] <= upper + 1e-4 && c[1] >= -1e-4 && c[1] <= upper + 1e-4 &&
 					c[2] >= -1e-4 && c[2] <= upper + 1e-4);
+			};
+			auto oorExcess = [upper](const Cam16::Vec3& c) {
+				const double hiCh = (std::max)(c[0], (std::max)(c[1], c[2])) - upper;
+				const double loCh = -(std::min)(c[0], (std::min)(c[1], c[2]));
+				return (std::max)(0.0, (std::max)(hiCh, loCh));
 			};
 			if (inGamutOut)
 				inGamutOut->assign(g.jmh.size(), 0u);
@@ -274,6 +329,7 @@ namespace P6Cam16RebakeDecisionTestsNs
 			for (size_t i = 0; i < g.jmh.size(); ++i)
 			{
 				const Cam16::Appearance& a = g.jmh[i];
+				const double scaledM = a.M * hunt;
 				auto inverseLinear = [&](double m) {
 					const Cam16::Vec3 x = InverseWithShaderUniforms(scr, a.J, m, a.h);
 					const double* f = g.fromXyz;
@@ -281,7 +337,7 @@ namespace P6Cam16RebakeDecisionTestsNs
 						(f[3] * x[0] + f[4] * x[1] + f[5] * x[2]) * 0.01,
 						(f[6] * x[0] + f[7] * x[1] + f[8] * x[2]) * 0.01 } };
 				};
-				Cam16::Vec3 lin = inverseLinear(a.M);
+				Cam16::Vec3 lin = inverseLinear(scaledM);
 				const bool oor = outOfRange(lin);
 				if (inGamutOut)
 					(*inGamutOut)[i] = oor ? 0u : 1u;
@@ -289,7 +345,7 @@ namespace P6Cam16RebakeDecisionTestsNs
 				{
 					// The bake's gamut step: 6 bisections on M, else the display's own per-channel clip.
 					double lo = 0.0;
-					double hi = a.M;
+					double hi = scaledM;
 					bool foundInRange = !outOfRange(inverseLinear(0.0));
 					for (int k = 0; k < 6; ++k)
 					{
@@ -303,19 +359,35 @@ namespace P6Cam16RebakeDecisionTestsNs
 						}
 					}
 					const Cam16::Vec3 bisected = inverseLinear(lo);
-					if (foundInRange)
+					const bool origFinite = std::isfinite(lin[0]) && std::fabs(lin[0]) <= 1e30 &&
+						std::isfinite(lin[1]) && std::fabs(lin[1]) <= 1e30 &&
+						std::isfinite(lin[2]) && std::fabs(lin[2]) <= 1e30;
+					const bool bisFinite = std::isfinite(bisected[0]) && std::fabs(bisected[0]) <= 1e30 &&
+						std::isfinite(bisected[1]) && std::fabs(bisected[1]) <= 1e30 &&
+						std::isfinite(bisected[2]) && std::fabs(bisected[2]) <= 1e30;
+					if (foundInRange && bisFinite)
 						lin = bisected;
+					else if (origFinite && bisFinite)
+					{
+						const double e0 = oorExcess(bisected);
+						const double e1 = oorExcess(lin);
+						const double alpha = (std::min)(1.0, (std::max)(0.0, (e0 - 1e-4) / (std::max)(e1 - 1e-4, 1e-12)));
+						for (int c = 0; c < 3; ++c)
+						{
+							const double blended = bisected[c] + (lin[c] - bisected[c]) * alpha;
+							lin[c] = (std::min)(upper, (std::max)(0.0, blended));
+						}
+					}
 					else
 					{
-						const bool finite = std::isfinite(lin[0]) && std::isfinite(lin[1]) && std::isfinite(lin[2]);
-						const Cam16::Vec3 src = finite ? lin : bisected;
+						const Cam16::Vec3 src = origFinite ? lin : (bisFinite ? bisected : Cam16::Vec3{ { 0.0, 0.0, 0.0 } });
 						for (int c = 0; c < 3; ++c)
 							lin[c] = (std::min)(upper, (std::max)(0.0, src[c]));
 					}
 				}
 				for (int c = 0; c < 3; ++c)
 				{
-					const double enc = std::pow((std::max)(lin[c], 0.0), 1.0 / g.gamma);
+					const double enc = GridFromRel(g, lin[c]);
 					if (!std::isfinite(enc))
 						Assert::Fail((L"CPU reference LUT not finite at grid point " + std::to_wstring(i)).c_str());
 					out[i * 3u + static_cast<size_t>(c)] = enc;
@@ -342,6 +414,8 @@ namespace P6Cam16RebakeDecisionTestsNs
 			const int N = g.n, C = N - 1;
 			const double invSteps = 1.0 / static_cast<double>(C);
 			const ScreenSide scr = ScreenFromParameters(p);
+			const double hunt = static_cast<double>(static_cast<float>(Get(p, "apx_hunt_scale")));
+			const double upper = g.pq > 0.5 ? 10000.0 / (std::max)(g.refNits, 1e-6) : 1.0;
 			auto knotIdx = [N](int r, int gr, int b) -> size_t {
 				return (static_cast<size_t>(b) * static_cast<size_t>(N) + static_cast<size_t>(gr)) * static_cast<size_t>(N) + static_cast<size_t>(r);
 			};
@@ -385,10 +459,15 @@ namespace P6Cam16RebakeDecisionTestsNs
 					}
 				}
 			};
-			static constexpr double kCertProbes[10][3] = {
-				{ 0.5, 0.5, 0.5 }, { 0.75, 0.25, 0.25 }, { 0.25, 0.75, 0.25 }, { 0.25, 0.25, 0.75 },
-				{ 0.5, 0.0, 0.0 }, { 0.0, 0.5, 0.0 }, { 0.0, 0.0, 0.5 },
-				{ 0.5, 0.5, 0.0 }, { 0.5, 0.0, 0.5 }, { 0.0, 0.5, 0.5 }
+			static constexpr double kCertProbes[25][3] = {
+				{ 0.5, 0.5, 0.5 },
+				{ 0.75, 0.25, 0.25 }, { 0.25, 0.75, 0.25 }, { 0.25, 0.25, 0.75 },
+				{ 0.75, 0.75, 0.25 }, { 0.75, 0.25, 0.75 }, { 0.25, 0.75, 0.75 },
+				{ 0.5, 0.0, 0.0 }, { 0.5, 1.0, 0.0 }, { 0.5, 0.0, 1.0 }, { 0.5, 1.0, 1.0 },
+				{ 0.0, 0.5, 0.0 }, { 1.0, 0.5, 0.0 }, { 0.0, 0.5, 1.0 }, { 1.0, 0.5, 1.0 },
+				{ 0.0, 0.0, 0.5 }, { 1.0, 0.0, 0.5 }, { 0.0, 1.0, 0.5 }, { 1.0, 1.0, 0.5 },
+				{ 0.5, 0.5, 0.0 }, { 0.5, 0.5, 1.0 }, { 0.5, 0.0, 0.5 }, { 0.5, 1.0, 0.5 },
+				{ 0.0, 0.5, 0.5 }, { 1.0, 0.5, 0.5 }
 			};
 			constexpr double kCertTol = 0.20 / 1023.0;
 			std::vector<uint8_t> cert(inGamut.size(), 0u);
@@ -409,13 +488,13 @@ namespace P6Cam16RebakeDecisionTestsNs
 									corners[dx][dy][dz][2] = lut[ki * 3u + 2u];
 								}
 						if (!ok) continue;
-						for (int pr = 0; pr < 10 && ok; ++pr)
+						for (int pr = 0; pr < 25 && ok; ++pr)
 						{
 							const double f0 = kCertProbes[pr][0], f1 = kCertProbes[pr][1], f2 = kCertProbes[pr][2];
 							const double linIn[3] = {
-								std::pow((cr + f0) * invSteps, g.gamma) * 100.0,
-								std::pow((cg + f1) * invSteps, g.gamma) * 100.0,
-								std::pow((cb + f2) * invSteps, g.gamma) * 100.0
+								GridToRel(g, (cr + f0) * invSteps) * 100.0,
+								GridToRel(g, (cg + f1) * invSteps) * 100.0,
+								GridToRel(g, (cb + f2) * invSteps) * 100.0
 							};
 							const Cam16::Vec3 xyz = { {
 								g.toXyz[0] * linIn[0] + g.toXyz[1] * linIn[1] + g.toXyz[2] * linIn[2],
@@ -423,16 +502,16 @@ namespace P6Cam16RebakeDecisionTestsNs
 								g.toXyz[6] * linIn[0] + g.toXyz[7] * linIn[1] + g.toXyz[8] * linIn[2]
 							} };
 							Cam16::Appearance ap = Cam16::Forward(g.ref, xyz);
-							ap.M *= g.hunt;
+							ap.M *= hunt;
 							const Cam16::Vec3 x = InverseWithShaderUniforms(scr, ap.J, ap.M, ap.h);
 							const double linOut[3] = {
 								(g.fromXyz[0] * x[0] + g.fromXyz[1] * x[1] + g.fromXyz[2] * x[2]) * 0.01,
 								(g.fromXyz[3] * x[0] + g.fromXyz[4] * x[1] + g.fromXyz[5] * x[2]) * 0.01,
 								(g.fromXyz[6] * x[0] + g.fromXyz[7] * x[1] + g.fromXyz[8] * x[2]) * 0.01
 							};
-							if (!(linOut[0] >= -1e-4 && linOut[0] <= 1.0 + 1e-4 &&
-								linOut[1] >= -1e-4 && linOut[1] <= 1.0 + 1e-4 &&
-								linOut[2] >= -1e-4 && linOut[2] <= 1.0 + 1e-4))
+							if (!(linOut[0] >= -1e-4 && linOut[0] <= upper + 1e-4 &&
+								linOut[1] >= -1e-4 && linOut[1] <= upper + 1e-4 &&
+								linOut[2] >= -1e-4 && linOut[2] <= upper + 1e-4))
 							{
 								ok = false;
 								break;
@@ -441,7 +520,7 @@ namespace P6Cam16RebakeDecisionTestsNs
 							tetraInterp(corners, f0, f1, f2, approx);
 							for (int ch = 0; ch < 3; ++ch)
 							{
-								const double truth = std::pow((std::max)(linOut[ch], 0.0), 1.0 / g.gamma);
+								const double truth = GridFromRel(g, linOut[ch]);
 								if (!std::isfinite(truth) || std::fabs(truth - approx[ch]) > kCertTol)
 								{
 									ok = false;
@@ -1033,6 +1112,92 @@ namespace P6Cam16RebakeDecisionTestsNs
 			Assert::IsFalse(invCache.key.valid, L"Reset() must clear key.valid");
 			Assert::IsTrue(IsKeep(Cam16LutCache::DecideCached(otherBaked, otherNext, false, 10, invCache)));
 			Assert::AreEqual(4ull, invCache.fills, L"after Reset() the next slewed frame refills");
+		}
+
+		// T2-P1-1 / T2-P1-2 / T4-P0-3: Decide == DecideCached and KeepBound <= QuarterCode(10) across
+		// ST.2084 PQ (BT.2020), BT.1886 (transferKind = 1), sRGB (transferKind = 2), and slewed apx_hunt_scale.
+		TEST_METHOD(T4_DecideMatches25ProbeGroundTruthAcrossPqBt1886SrgbAndSlewedHuntScale)
+		{
+			constexpr double kBt2020Red[2] = { 0.708, 0.292 };
+			constexpr double kBt2020Green[2] = { 0.170, 0.797 };
+			constexpr double kBt2020Blue[2] = { 0.131, 0.046 };
+
+			for (int mode = 0; mode < 4; ++mode)
+			{
+				AppearanceStage::Inputs in = SensorRoomInputs(10.0);
+				if (mode == 0)
+				{
+					in.signalPq = true;
+					in.sourceSdr = false;
+					in.sdrTargetNits = 203.0;
+					in.screenWhiteNits = 100.0;
+					Assert::IsTrue(AppearanceStage::RgbToXyz(kBt2020Red, kBt2020Green, kBt2020Blue, DvMath::kD65, in.rgbToXyz));
+				}
+				else if (mode == 1)
+				{
+					in.transferKind = 1;
+					in.transferParam = 0.05;
+				}
+				else if (mode == 2)
+				{
+					in.transferKind = 2;
+					in.transferParam = 0.0;
+				}
+				else
+				{
+					in.trimApplied = true;
+					in.trimTargetNits = 100.0;
+					in.trimSaturationGain = 1.28;
+				}
+
+				RoomLight::Smoother smoother;
+				std::vector<ParameterList> seq;
+				const double dt = 1.0 / 60.0;
+				for (int f = 0; f < 90; ++f)
+				{
+					in.now = f * dt;
+					in.record.smoothedLux = (f == 0) ? 10.0 : 40.0;
+					const AppearanceStage::Decision d = AppearanceStage::Decide(in, smoother);
+					Assert::IsTrue(d.active);
+					seq.push_back(d.parameters);
+				}
+
+				const ForwardGrid g = BuildForward(seq[0]);
+				std::vector<uint8_t> ig0;
+				std::vector<double> bakedLut = EvalLut(g, seq[0], &ig0);
+				std::vector<uint8_t> bakedCert = CertifiedKnots(g, seq[0], bakedLut, ig0);
+				Cam16LutCache::Key bakedKey = KeyOf(seq[0]);
+				Cam16LutCache::BakedProbes probeCache;
+				int keptCount = 0, rebakeCount = 0;
+
+				for (size_t i = 1; i < seq.size(); ++i)
+				{
+					const Cam16LutCache::Key nextKey = KeyOf(seq[i]);
+					const auto dUncached = Cam16LutCache::Decide(bakedKey, nextKey, false, 10);
+					const auto dCached = Cam16LutCache::DecideCached(bakedKey, nextKey, false, 10, probeCache);
+					Assert::IsTrue(dUncached == dCached, L"Decide and DecideCached must agree across all transfers");
+					std::vector<uint8_t> igI;
+					const std::vector<double> lutI = EvalLut(g, seq[i], &igI);
+					if (IsKeep(dCached))
+					{
+						++keptCount;
+						for (size_t k = 0; k < bakedCert.size(); ++k)
+							if (bakedCert[k])
+								Assert::IsTrue(igI[k] != 0u, L"kept frame must never cross OOR on a certified knot");
+						const double diff = MaxDiffCertified(lutI, bakedLut, bakedCert);
+						Assert::IsTrue(diff <= QuarterCode(10),
+							(L"mode " + std::to_wstring(mode) + L" kept drift exceeded QuarterCode(10): " + std::to_wstring(diff)).c_str());
+					}
+					else
+					{
+						++rebakeCount;
+						bakedKey = nextKey;
+						bakedLut = lutI;
+						bakedCert = CertifiedKnots(g, seq[i], lutI, igI);
+					}
+				}
+				Assert::IsTrue(keptCount > 0 && rebakeCount > 0, L"90-frame slew must exercise both Keep and Rebake");
+			}
 		}
 	};
 }

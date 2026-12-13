@@ -2,12 +2,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "pch.h"
 #include "CppUnitTest.h"
+#include <VP-V/modules/colour/appearance/AmbientConfig.h>
 #include <VP-V/modules/colour/appearance/AmbientSensor.h>
+#include <VP-V/modules/colour/appearance/AmbientState.h>
+#include <ConfigFile.h>
+#include <ConfigSchema.h>
 
 #include <atomic>
 #include <chrono>
+#include <clocale>
+#ifdef _MSC_VER
+#include <locale.h>
+#endif
+#include <cmath>
 #include <condition_variable>
 #include <exception>
+#include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +119,36 @@ namespace AmbientSensorLifecycleTest
 		private:
 			std::shared_ptr<PortCensus> census;
 			bool isOpen = false;   // the reader's worker thread is the only user of a port
+		};
+
+		// Exception-safe and thread-safe RAII guard for temporary LC_NUMERIC mutations.
+		struct ScopedNumericLocale
+		{
+#ifdef _MSC_VER
+			int prevThreadLoc = -1;
+#endif
+			std::string savedLoc;
+
+			ScopedNumericLocale()
+			{
+#ifdef _MSC_VER
+				prevThreadLoc = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+#endif
+				const char* prev = std::setlocale(LC_NUMERIC, nullptr);
+				savedLoc = prev ? prev : "C";
+			}
+
+			~ScopedNumericLocale()
+			{
+				std::setlocale(LC_NUMERIC, savedLoc.c_str());
+#ifdef _MSC_VER
+				if (prevThreadLoc != -1)
+					_configthreadlocale(prevThreadLoc);
+#endif
+			}
+
+			ScopedNumericLocale(const ScopedNumericLocale&) = delete;
+			ScopedNumericLocale& operator=(const ScopedNumericLocale&) = delete;
 		};
 	}
 
@@ -232,6 +273,110 @@ namespace AmbientSensorLifecycleTest
 				Assert::AreEqual(0, census->open.load(),
 					(L"SCO-C-7: a worker was lost (a port still open) at iteration " + std::to_wstring(i)).c_str());
 			}
+		}
+
+		// T1-P2-1 / T1-P2-2 / T4-P1-3: ParseLuxLine locale-independent decimal parsing, Ambient::State::AddReading
+		// rejection of NaN/Inf/negative without resetting DetectorLost() + luxDark == 0.0 return to Dark, and
+		// Ambient::Read / SchemaRules rejection of trailing garbage ("115200abc") and overflow.
+		TEST_METHOD(ParseLuxLineStateAddReadingAndConfigIntegerHardening)
+		{
+			// 1. ParseLuxLine valid decimal lines, hex/NaN/negative rejection, and comma-locale invariance:
+			double lux = -1.0;
+			Assert::IsTrue(Ambient::ParseLuxLine("12.3", lux));
+			Assert::AreEqual(12.3, lux, 1e-9);
+			Assert::IsTrue(Ambient::ParseLuxLine("lux: 45.6 lx", lux));
+			Assert::AreEqual(45.6, lux, 1e-9);
+			Assert::IsTrue(Ambient::ParseLuxLine("LUX = .75 lux", lux));
+			Assert::AreEqual(0.75, lux, 1e-9);
+			Assert::IsFalse(Ambient::ParseLuxLine("-5.0", lux));
+			Assert::IsFalse(Ambient::ParseLuxLine("0x1A", lux));
+			Assert::IsFalse(Ambient::ParseLuxLine("lux: 0x1A", lux));
+			Assert::IsFalse(Ambient::ParseLuxLine("NaN", lux));
+			Assert::IsFalse(Ambient::ParseLuxLine("12,3", lux));
+
+			{
+				const ScopedNumericLocale localeGuard;
+				if (std::setlocale(LC_NUMERIC, "fr_FR.UTF-8") || std::setlocale(LC_NUMERIC, "de_DE.UTF-8") || std::setlocale(LC_NUMERIC, "French_France.1252"))
+				{
+					double locLux = 0.0;
+					Assert::IsTrue(Ambient::ParseLuxLine("lux: 12.34 lx", locLux), L"dot decimal must parse identically under comma LC_NUMERIC");
+					Assert::AreEqual(12.34, locLux, 1e-9);
+					Assert::IsFalse(Ambient::ParseLuxLine("12,34", locLux), L"comma decimal must still be rejected");
+				}
+			}
+
+			// 2. Ambient::State::AddReading: invalid readings must not reset lastReading / DetectorLost; luxDark == 0 returns to Dark:
+			Ambient::Settings st;
+			st.mode = Ambient::Mode::Sensor;
+			st.luxDark = 0.0;
+			st.luxLit = 10.0;
+			st.holdSeconds = 0.0;
+			st.lostSeconds = 5.0;
+			Ambient::State state;
+			state.Configure(st);
+			Assert::IsTrue(state.DetectorLost(0.0));
+			Assert::IsFalse(state.AddReading(std::numeric_limits<double>::quiet_NaN(), 1.0));
+			Assert::IsFalse(state.AddReading(std::numeric_limits<double>::infinity(), 1.0));
+			Assert::IsFalse(state.AddReading(-1.0, 1.0));
+			Assert::IsTrue(state.DetectorLost(1.5), L"rejected readings must not mark detector alive");
+
+			state.AddReading(25.0, 2.0);
+			Ambient::Room cur = Ambient::Room::Dark;
+			Assert::IsTrue(state.Current(2.5, cur) && cur == Ambient::Room::Lit);
+			Assert::IsFalse(state.AddReading(std::numeric_limits<double>::quiet_NaN(), 6.0));
+			Assert::IsFalse(state.AddReading(-0.5, 6.5));
+			Assert::IsTrue(state.DetectorLost(8.0), L"NaN/negative readings at t=6..6.5 must not extend lastReading=2.0 past lostSeconds=5");
+
+			state.ResetSensor();
+			state.AddReading(25.0, 10.0);
+			Assert::IsTrue(state.Current(10.1, cur) && cur == Ambient::Room::Lit);
+			Assert::IsTrue(state.AddReading(0.0, 11.0), L"0.0 lux must reach Room::Dark when luxDark == 0.0");
+			Assert::IsTrue(state.Current(11.1, cur) && cur == Ambient::Room::Dark);
+
+			// 3. Ambient::Read & SchemaRules reject trailing garbage ("115200abc") and integer overflow:
+			struct ScopedTempCfg
+			{
+				std::string path;
+				ScopedTempCfg()
+				{
+					char dir[MAX_PATH] = {};
+					GetTempPathA(ARRAYSIZE(dir), dir);
+					char tmp[MAX_PATH] = {};
+					GetTempFileNameA(dir, "amb", 0, tmp);
+					path = tmp;
+				}
+				~ScopedTempCfg()
+				{
+					if (!path.empty())
+						DeleteFileA(path.c_str());
+				}
+			} tempCfg;
+			{
+				std::ofstream out(tempCfg.path, std::ios::trunc);
+				Assert::IsTrue(out.is_open(), L"temp ambient cfg opened");
+				out << "[ambient]\nmode = sensor\nport = COM4\nbaud = 115200abc\n";
+			}
+			ConfigFile badBaudCfg;
+			Assert::IsTrue(badBaudCfg.Load(tempCfg.path, ConfigFile::ReadPolicy::Fresh));
+			Ambient::Settings parsedSettings;
+			std::string readErr;
+			Assert::IsFalse(Ambient::Read(badBaudCfg, parsedSettings, readErr), L"115200abc baud must be rejected");
+			Assert::IsTrue(readErr.find("ambient.baud") != std::string::npos);
+
+			bool sawPortRule = false;
+			for (const auto& rule : Ambient::SchemaRules())
+			{
+				if (rule.key == "port" && static_cast<bool>(rule.validator))
+				{
+					sawPortRule = true;
+					Assert::IsTrue(rule.validator("COM1"));
+					Assert::IsTrue(rule.validator("COM256"));
+					Assert::IsFalse(rule.validator("COM0"));
+					Assert::IsFalse(rule.validator("COM257"));
+					Assert::IsFalse(rule.validator("COM99999999999999999999"));
+				}
+			}
+			Assert::IsTrue(sawPortRule, L"Ambient::SchemaRules must include a port validator");
 		}
 	};
 }

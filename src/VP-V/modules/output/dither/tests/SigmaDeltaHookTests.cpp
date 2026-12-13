@@ -23,11 +23,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -2633,6 +2636,134 @@ void hook()
 			b.enabled = true;
 			Assert::IsTrue(t.Decide(b).reset);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04SlowPanPerimeterAdvectionAndCorruptP3HomographyFallback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04SlowPanPerimeterAdvectionAndCorruptP3HomographyFallback)
+		{
+			const RegionEvidence::Grid g = RegionEvidence::MakeGrid(64, 32, 16);
+			DitherNeed::FrameArgs fa;
+			fa.grid = g;
+			fa.dtSeconds = 1.0 / 60.0;
+			fa.lutFingerprint = "audit04_advect";
+
+			std::vector<DitherNeed::BlockIn> sky(g.Count()), calm(g.Count());
+			for (size_t i = 0; i < g.Count(); ++i)
+			{
+				sky[i].inPicture = true;
+				sky[i].V = 5.0;
+				sky[i].Sout = 1.0;
+				sky[i].N = 0.0;
+				sky[i].banding = 1.0;
+
+				calm[i].inPicture = true;
+				calm[i].V = 5.0;
+				calm[i].Sout = 1.0;
+				calm[i].N = 64.0;
+				calm[i].banding = 0.0;
+			}
+
+			// 1. Slow sub-half-block pan (+4 px on B=16 -> pbx = -0.25 within [-0.5, gw - 0.5]) keeps smoothed history.
+			DitherNeed::Map slowMap;
+			Assert::IsTrue(slowMap.Update(fa, sky) == DitherNeed::Result::On);
+			Assert::AreEqual(0.35, slowMap.Extra()[0], 1e-9);
+
+			std::vector<float> vxSlow(g.Count(), 4.0f), vyZero(g.Count(), 0.0f), trust(g.Count(), 1.0f);
+			DitherNeed::MotionAdvection motSlow;
+			motSlow.fieldVx = vxSlow.data();
+			motSlow.fieldVy = vyZero.data();
+			motSlow.fieldTrust = trust.data();
+			motSlow.fieldW = g.gw;
+			motSlow.fieldH = g.gh;
+			Assert::IsTrue(slowMap.Update(fa, calm, &motSlow) == DitherNeed::Result::On);
+			Assert::IsTrue(slowMap.Extra()[0] > 0.30,
+				L"DITH-P1-02: slow pan inside [-0.5, gw - 0.5] must keep smoothed perimeter history instead of border-resetting");
+
+			// Negative control: pan exceeding B/2 (+16 px -> pbx = -1.0 < -0.5) genuinely reveals off-raster border and resets to target (0).
+			DitherNeed::Map revealMap;
+			Assert::IsTrue(revealMap.Update(fa, sky) == DitherNeed::Result::On);
+			std::vector<float> vxFast(g.Count(), 16.0f);
+			DitherNeed::MotionAdvection motFast = motSlow;
+			motFast.fieldVx = vxFast.data();
+			Assert::IsTrue(revealMap.Update(fa, calm, &motFast) == DitherNeed::Result::On);
+			Assert::AreEqual(0.0, revealMap.Extra()[0], 1e-9,
+				L"Negative control: advection past -0.5 block boundary must trigger borderReveal reset to current target");
+
+			// 2. Corrupt non-finite P3 vector texel must NOT claim havePrev, allowing fallback to valid P7 homography.
+			DitherNeed::Map fallbackMap;
+			Assert::IsTrue(fallbackMap.Update(fa, sky) == DitherNeed::Result::On);
+			std::vector<float> vxCorrupt(g.Count(), std::nanf(""));
+			DitherNeed::MotionAdvection motCorruptP3;
+			motCorruptP3.fieldVx = vxCorrupt.data();
+			motCorruptP3.fieldVy = vyZero.data();
+			motCorruptP3.fieldTrust = trust.data();
+			motCorruptP3.fieldW = g.gw;
+			motCorruptP3.fieldH = g.gh;
+			motCorruptP3.hasHomography = true;
+			motCorruptP3.homography[0] = 1.0f;
+			motCorruptP3.homography[2] = 4.0f;
+			motCorruptP3.homography[4] = 1.0f;
+			motCorruptP3.homography[8] = 1.0f;
+			Assert::IsTrue(fallbackMap.Update(fa, calm, &motCorruptP3) == DitherNeed::Result::On);
+			Assert::IsTrue(fallbackMap.Extra()[1] > 0.30,
+				L"DITH-P1-02: NaN P3 displacement must fall back to valid P7 homography instead of poisoning havePrev");
+
+			// 3. GLSL shader body parity check for [-0.5, re_grid - 0.5] bounds and dn_finite P3 guard.
+			const std::string bodyGlsl = DitherNeed::BlockPassBodyGlsl();
+			Assert::IsTrue(bodyGlsl.find("prev_blk.x >= -0.5 && prev_blk.x <= float(re_grid.x) - 0.5") != std::string::npos);
+			Assert::IsTrue(bodyGlsl.find("dn_finite(dv.x) && dn_finite(dv.y)") != std::string::npos);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04TargetBlockNanGrainEmptyLutCacheAndSampleExtraOverflow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04TargetBlockNanGrainEmptyLutCacheAndSampleExtraOverflow)
+		{
+			const DitherNeed::Params p;
+			const double nanD = std::nan("");
+			const float nanF = std::nanf("");
+
+			// Positive control: clean 0-grain block gets +0.35 extra dither; high-grain block gets 0.0.
+			Assert::AreEqual(0.35, DitherNeed::TargetBlock<double>(p, 0.0, 5.0, 1.0, 1.0, true, false, 4.0), 1e-9);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 64.0, 5.0, 1.0, 1.0, true, false, 4.0), 1e-9);
+
+			// 1. Non-finite N, V, Sout, banding, or non-positive/NaN qOut must yield 0 rather than max +0.35 extra dither.
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, nanD, 5.0, 1.0, 1.0, true, false, 4.0), 1e-12);
+			Assert::AreEqual(0.0f, DitherNeed::TargetBlock<float>(p, nanF, 5.0f, 1.0f, 1.0f, true, false, 4.0f), 1e-6f);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 0.0, nanD, 1.0, 1.0, true, false, 4.0), 1e-12);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 0.0, 5.0, nanD, 1.0, true, false, 4.0), 1e-12);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 0.0, 5.0, 1.0, nanD, true, false, 4.0), 1e-12);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 0.0, 5.0, 1.0, 1.0, true, false, 0.0), 1e-12);
+			Assert::AreEqual(0.0, DitherNeed::TargetBlock<double>(p, 0.0, 5.0, 1.0, 1.0, true, false, -2.0), 1e-12);
+
+			// 2. NeedCache must never false-hit when lut.fingerprint is empty, while still caching non-empty fingerprints.
+			LightLevel::Lut emptyInvisible, emptyVisible;
+			for (int i = 0; i < LightLevel::kLutSize; ++i)
+			{
+				emptyInvisible.e[static_cast<size_t>(i)].V = 0.0;
+				emptyInvisible.e[static_cast<size_t>(i)].Sout = 1.0;
+				emptyVisible.e[static_cast<size_t>(i)].V = 5.0;
+				emptyVisible.e[static_cast<size_t>(i)].Sout = 1.0;
+			}
+			DitherNeed::NeedCache cache;
+			Assert::IsFalse(cache.Get(emptyInvisible, 4.0, p));
+			Assert::IsTrue(cache.LastRebuilt());
+			Assert::IsTrue(cache.Get(emptyVisible, 4.0, p),
+				L"DITH-P1-03: distinct LUTs with empty fingerprints must recompute rather than false-hitting stale cache");
+			Assert::IsTrue(cache.LastRebuilt());
+			emptyVisible.fingerprint = "named_lut";
+			Assert::IsTrue(cache.Get(emptyVisible, 4.0, p));
+			Assert::IsTrue(cache.LastRebuilt());
+			Assert::IsTrue(cache.Get(emptyVisible, 4.0, p));
+			Assert::IsFalse(cache.LastRebuilt(), L"Positive control: non-empty fingerprint caches repeat lookups");
+
+			// 3. SampleExtra clamps large float coordinates before int cast (no INT_MIN wrap) and sanitizes non-finite inputs.
+			const float gridVals[4] = { 0.05f, 0.25f, 0.10f, 0.35f };
+			Assert::AreEqual(0.25f, DitherNeed::SampleExtra(gridVals, 2, 2, 16, 1.0e30f, 1.0f, 0.0f, 0.0f, 10, 0), 1e-6f);
+			Assert::AreEqual(0.05f, DitherNeed::SampleExtra(gridVals, 2, 2, 16, -1.0e30f, 1.0f, 0.0f, 0.0f, 10, 0), 1e-6f);
+			Assert::AreEqual(0.0f, DitherNeed::SampleExtra(gridVals, 2, 2, 16, nanF, 1.0f, 0.0f, 0.0f, 0, 0), 1e-6f);
+		}
 	};
 
 	// ---- DitherNeed on the GPU (WARP unless VP_TEST_GPU=hardware): the block pass, the quantiser's use of the map -----------------
@@ -4740,6 +4871,426 @@ if (g.y == 0 && g.x < DN_N) {
 			const int good[3][2] = { { 8, 8 }, { 10, 8 }, { 10, 10 } };
 			for (const auto& p : good)
 				Assert::IsTrue(eval(p[0], p[1]).supported, L"8-bit and 10-bit domains (color <= sample) must be supported");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04ClassicLocaleHookParamsAndPreClampLlround)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04ClassicLocaleHookParamsAndPreClampLlround)
+		{
+			struct ScopedNumericLocale
+			{
+				int prevPerThread = -1;
+				std::string savedC;
+				std::locale savedCpp;
+				bool commaActive = false;
+				ScopedNumericLocale()
+				{
+					prevPerThread = _configthreadlocale(_ENABLE_PER_THREAD_LOCALE);
+					const char* cur = std::setlocale(LC_NUMERIC, nullptr);
+					savedC = cur ? cur : "C";
+					savedCpp = std::locale();
+					static const char* const kCommaLocales[] = {
+						"de-DE", "fr-FR", "de_DE.UTF-8", "fr_FR.UTF-8",
+						"German_Germany.1252", "French_France.1252"
+					};
+					for (const char* tag : kCommaLocales)
+					{
+						if (std::setlocale(LC_NUMERIC, tag) != nullptr)
+						{
+							const std::lconv* lc = std::localeconv();
+							if (lc && lc->decimal_point && lc->decimal_point[0] == ',')
+							{
+								try { std::locale::global(std::locale(tag)); } catch (...) {}
+								commaActive = true;
+								break;
+							}
+						}
+					}
+				}
+				~ScopedNumericLocale()
+				{
+					try { std::locale::global(savedCpp); } catch (...) {}
+					std::setlocale(LC_NUMERIC, savedC.c_str());
+					if (prevPerThread != -1)
+						_configthreadlocale(prevPerThread);
+				}
+			} localeGuard;
+
+			Assert::IsTrue(localeGuard.commaActive,
+				L"OUT-T1-02: Windows BCP-47 comma locale (de-DE/fr-FR) must activate before running locale-invariance checks");
+			const std::lconv* activeLc = std::localeconv();
+			Assert::IsTrue(activeLc != nullptr && activeLc->decimal_point != nullptr && activeLc->decimal_point[0] == ',');
+			char cProbe[32]{};
+			std::snprintf(cProbe, sizeof(cProbe), "%.2f", 1.25);
+			Assert::IsTrue(std::string(cProbe).find(',') != std::string::npos,
+				L"OUT-T1-02 negative control: C snprintf must emit comma under active comma locale");
+			std::ostringstream cppProbe;
+			cppProbe << 1.25;
+			Assert::IsTrue(cppProbe.str().find(',') != std::string::npos,
+				L"OUT-T1-02 negative control: std::ostringstream must emit comma under active global locale");
+
+			double parsed = 0.0;
+			Assert::IsTrue(CustomHookChain::HookParameterDetail::ParseNumber("1.5", parsed));
+			Assert::AreEqual(1.5, parsed, 1e-12);
+			Assert::IsTrue(CustomHookChain::HookParameterDetail::ParseNumber("  -2.25\t", parsed));
+			Assert::AreEqual(-2.25, parsed, 1e-12);
+			Assert::IsFalse(CustomHookChain::HookParameterDetail::ParseNumber("1,5", parsed),
+				L"Negative control: comma decimal must never parse as 1.5 or partial 1");
+			Assert::IsFalse(CustomHookChain::HookParameterDetail::ParseNumber("8garbage", parsed));
+			Assert::IsFalse(CustomHookChain::HookParameterDetail::ParseNumber("nan", parsed));
+			Assert::IsFalse(CustomHookChain::HookParameterDetail::ParseNumber("inf", parsed));
+			Assert::AreEqual(std::string("23.976"), CustomHookChain::HookParameterDetail::FormatNumber(23.976, 6));
+			Assert::AreEqual(std::string("0.375"), CustomHookChain::HookParameterDetail::FormatNumber(0.375, 6));
+
+			pl_var_data varData[3]{};
+			pl_hook_par pars[3]{};
+			pars[0].name = "quantize_bits";
+			pars[0].type = PL_VAR_SINT;
+			pars[0].data = &varData[0];
+			pars[0].initial.i = 10;
+			pars[0].minimum.i = 8;
+			pars[0].maximum.i = 12;
+
+			pars[1].name = "u_mode";
+			pars[1].type = PL_VAR_UINT;
+			pars[1].data = &varData[1];
+			pars[1].initial.u = 2u;
+			pars[1].minimum.u = 1u;
+			pars[1].maximum.u = 9u;
+
+			pars[2].name = "noise_amplitude";
+			pars[2].type = PL_VAR_FLOAT;
+			pars[2].data = &varData[2];
+			pars[2].initial.f = 0.5f;
+			pars[2].minimum.f = 0.0f;
+			pars[2].maximum.f = 2.0f;
+
+			pl_hook hook{};
+			hook.stages = PL_HOOK_OUTPUT;
+			hook.parameters = pars;
+			hook.num_parameters = 3;
+
+			// Clamp BEFORE std::llround so |value| >= 2^63 clamps to maximum instead of overflowing llround to LLONG_MIN.
+			CustomHookChain::ApplyHookParameters(&hook, {
+				{ "quantize_bits", "1e25" },
+				{ "u_mode", "1e25" },
+				{ "noise_amplitude", "1.25" }
+			});
+			Assert::AreEqual(12, varData[0].i, L"DITH-P1-01: +1e25 must clamp to maximum (12), not wrap via llround overflow");
+			Assert::AreEqual(9u, varData[1].u, L"DITH-P1-01: +1e25 UINT must clamp to maximum (9)");
+			Assert::AreEqual(1.25f, varData[2].f, 1e-6f);
+
+			Assert::IsTrue(CustomHookChain::SetHookParameter(&hook, "quantize_bits", -1e25));
+			Assert::AreEqual(8, varData[0].i);
+			Assert::IsTrue(CustomHookChain::SetHookParameter(&hook, "quantize_bits", 1e25));
+			Assert::AreEqual(12, varData[0].i);
+			Assert::IsTrue(CustomHookChain::SetHookParameter(&hook, "u_mode", -1e25));
+			Assert::AreEqual(1u, varData[1].u);
+			Assert::IsTrue(CustomHookChain::SetHookParameter(&hook, "u_mode", 1e25));
+			Assert::AreEqual(9u, varData[1].u);
+			Assert::IsFalse(CustomHookChain::SetHookParameter(&hook, "noise_amplitude", std::nan("")));
+
+			// IsLumaPrescaler and QuantizerConfigured under active locale + clamping/rejection of malformed rule strings.
+			Assert::IsTrue(CustomHookChain::IsLumaPrescaler("//!HOOK LUMA\n//!WIDTH HOOKED.w 1.5 *\n"));
+			Assert::IsFalse(CustomHookChain::IsLumaPrescaler("//!HOOK LUMA\n//!WIDTH HOOKED.w 1,5 *\n"));
+
+			CustomHookChain::Chain chain({
+				[](const std::string&, std::string& src, std::string&)
+				{
+					src = "//!HOOK OUTPUT\n// VP_OUTPUT_QUANTIZER\n";
+					return true;
+				},
+				[&hook](const std::string&) -> const pl_hook* { return &hook; },
+				[](const pl_hook*& h) { h = nullptr; }
+			});
+			ConfiguredShaderRule rule;
+			rule.name = "sd";
+			rule.filename = "Temporal sigma-delta.glsl";
+			rule.parameters["quantize_bits"] = "99";
+			rule.parameters["u_mode"] = "8garbage";
+			rule.parameters["noise_amplitude"] = "nan";
+			chain.Configure({ rule });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 1920;
+			tv.outputHeight = 1080;
+			chain.Ensure(tv);
+
+			double qVal = -1.0;
+			Assert::IsTrue(chain.QuantizerConfigured("quantize_bits", qVal));
+			Assert::AreEqual(12.0, qVal, 1e-12, L"DITH-P1-01: QuantizerConfigured must clamp configured 99 to parameter maximum 12");
+			Assert::IsTrue(chain.QuantizerConfigured("u_mode", qVal));
+			Assert::AreEqual(2.0, qVal, 1e-12, L"Trailing garbage must fall back to parameter initial value");
+			Assert::IsTrue(chain.QuantizerConfigured("noise_amplitude", qVal));
+			Assert::AreEqual(0.5, qVal, 1e-12, L"Non-finite string must fall back to parameter initial value");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04NextVectorGuardRejectsNullVectorsAndSkipsNullHooks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04NextVectorGuardRejectsNullVectorsAndSkipsNullHooks)
+		{
+			pl_var_data vsData{};
+			vsData.f = 0.75f;
+			pl_hook_par vsPar{};
+			vsPar.name = "vector_source";
+			vsPar.type = PL_VAR_FLOAT;
+			vsPar.data = &vsData;
+			vsPar.minimum.f = 0.0f;
+			vsPar.maximum.f = 1.0f;
+
+			pl_hook sdHook{};
+			sdHook.stages = PL_HOOK_OUTPUT;
+			sdHook.parameters = &vsPar;
+			sdHook.num_parameters = 1;
+
+			pl_hook plainHook{};
+			plainHook.stages = PL_HOOK_OUTPUT;
+
+			const pl_hook* withSd[2] = { nullptr, &sdHook };
+			pl_tex_t dummyVec{};
+			dummyVec.params.w = 16;
+			dummyVec.params.h = 16;
+
+			SigmaDeltaVectors::NextVectorGuard guard;
+			// 1. Non-zero start (0.75f): null vectors must be rejected up front without promoting vector_source to 1.0f.
+			Assert::IsFalse(guard.Apply(withSd, 2, nullptr));
+			Assert::AreEqual(0.75f, vsData.f, 1e-6f,
+				L"DITH-P1-05: Apply(..., nullptr) must reject up front without setting vector_source to 1.0");
+
+			// 2. Non-zero start with valid non-null vectors on unbound hook: Apply attempts vector_source=1.0 then
+			//    restores vector_source=0.0 when texture binding fails (proving live non-zero state is explicitly cleared).
+			Assert::IsFalse(guard.Apply(withSd, 2, &dummyVec));
+			Assert::AreEqual(0.0f, vsData.f, 1e-6f,
+				L"Non-zero vector_source must be reset to 0.0 when VPVEC texture binding fails");
+
+			// 3. Null hooks array or non-positive count must be rejected cleanly without flipping non-zero state to 1.0.
+			vsData.f = 0.5f;
+			Assert::IsFalse(guard.Apply(nullptr, 2, &dummyVec));
+			Assert::IsFalse(guard.Apply(withSd, 0, &dummyVec));
+			Assert::IsFalse(guard.Apply(withSd, -1, &dummyVec));
+			Assert::AreEqual(0.5f, vsData.f, 1e-6f);
+
+			// 4. Null hook entries inside a non-empty hook array with non-null vectors are skipped safely.
+			const pl_hook* plainAndNulls[3] = { nullptr, &plainHook, nullptr };
+			Assert::IsFalse(guard.Apply(plainAndNulls, 3, &dummyVec));
+
+			// 5. Attached release callbacks survive re-Apply (UnbindApplied only unbinds hooks) and fire exactly once on Release().
+			int releaseCalls = 0;
+			guard.AttachRelease([&releaseCalls]() { ++releaseCalls; });
+			Assert::IsFalse(guard.Apply(plainAndNulls, 3, nullptr));
+			Assert::AreEqual(0, releaseCalls, L"Re-Apply must not prematurely consume attached frame-end release callbacks");
+			guard.Release();
+			Assert::AreEqual(1, releaseCalls);
+			guard.Release();
+			Assert::AreEqual(1, releaseCalls, L"Negative control: second Release() must not re-fire consumed callbacks");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04EmptyShaderFailsVisiblySettledPreservedAndVpIncludeTrimmed)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04EmptyShaderFailsVisiblySettledPreservedAndVpIncludeTrimmed)
+		{
+			int readCalls = 0;
+			pl_hook parsedHook{};
+			parsedHook.stages = PL_HOOK_CHROMA_INPUT;
+			parsedHook.signature = 4242u;
+
+			CustomHookChain::Chain chain({
+				[&readCalls](const std::string& file, std::string& src, std::string&)
+				{
+					++readCalls;
+					src = (file == "good.glsl") ? "//!HOOK CHROMA\n" : "   \r\n\t  ";
+					return true;
+				},
+				[&parsedHook](const std::string&) -> const pl_hook* { return &parsedHook; },
+				[](const pl_hook*& h) { h = nullptr; }
+			});
+
+			ConfiguredShaderRule quantRule;
+			quantRule.name = "sd_quant";
+			quantRule.filename = "Temporal sigma-delta.glsl";
+			ConfiguredShaderRule emptyCustom;
+			emptyCustom.name = "empty_custom";
+			emptyCustom.filename = "empty.glsl";
+			ConfiguredShaderRule goodCustom;
+			goodCustom.name = "good_custom";
+			goodCustom.filename = "good.glsl";
+
+			chain.Configure({ quantRule, emptyCustom, goodCustom });
+			CustomHookChain::TemplateValues tv;
+			tv.outputWidth = 1920;
+			tv.outputHeight = 1080;
+			chain.Ensure(tv);
+
+			// 1. Whitespace-only/0-byte quantizer and custom shaders must fail visibly instead of silently disappearing.
+			Assert::AreEqual(std::string(CustomHookChain::Chain::kQuantizerNotLoaded), chain.QuantizerProblem(),
+				L"DITH-P2-01: empty/whitespace quantizer file must report not loaded rather than not in profile");
+			const std::vector<std::string> loadFailures = chain.LoadFailures();
+			Assert::AreEqual(size_t{ 1 }, loadFailures.size());
+			Assert::AreEqual(std::string("empty_custom"), loadFailures[0]);
+			Assert::AreEqual(3, readCalls);
+
+			// 2. MarkRuntimeFailures with empty or unrelated signatures must preserve settled fast-exit (zero redundant Ensure work).
+			const uint64_t unrelatedSig = 9999u;
+			Assert::IsFalse(chain.MarkRuntimeFailures(nullptr, 0));
+			Assert::IsFalse(chain.MarkRuntimeFailures(&unrelatedSig, 1));
+			Assert::IsFalse(chain.Ensure(tv));
+			Assert::AreEqual(3, readCalls);
+
+			// Negative control: matching runtime failure marks the active hook and returns true.
+			const uint64_t matchingSig = 4242u;
+			Assert::IsTrue(chain.MarkRuntimeFailures(&matchingSig, 1));
+			Assert::AreEqual(size_t{ 2 }, chain.LoadFailures().size());
+			Assert::AreEqual(size_t{ 0 }, chain.SubmittedCount(false));
+
+			// 3. ExpandVpIncludes trims leading horizontal whitespace and rejects bare empty directives.
+			std::string indented = "  \t// VP_INCLUDE   motion.output_domain_search  \r\n";
+			std::string reason;
+			Assert::IsTrue(CustomHookChain::ExpandVpIncludes(indented, reason));
+			Assert::IsTrue(indented.find("//!SAVE MV") != std::string::npos);
+
+			std::string bareSpace = "// VP_INCLUDE \n";
+			reason.clear();
+			Assert::IsFalse(CustomHookChain::ExpandVpIncludes(bareSpace, reason));
+			Assert::IsFalse(reason.empty());
+
+			std::string bareIndented = "   // VP_INCLUDE\n";
+			reason.clear();
+			Assert::IsFalse(CustomHookChain::ExpandVpIncludes(bareIndented, reason));
+			Assert::IsFalse(reason.empty());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04OutputEncodingRepairNullGuardsAndDisabledHooks)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04OutputEncodingRepairNullGuardsAndDisabledHooks)
+		{
+			// 1. DisabledBy and Needed safely handle corrupt pl_render_errors with null disabled_hooks and positive count.
+			pl_render_errors corruptErrors{};
+			corruptErrors.disabled_hooks = nullptr;
+			corruptErrors.num_disabled_hooks = 2;
+			Assert::IsFalse(OutputEncodingRepair::DisabledBy(corruptErrors));
+
+			const uint64_t repairSig = OutputEncodingRepair::kSignature;
+			pl_render_errors matchingErrors{};
+			matchingErrors.disabled_hooks = &repairSig;
+			matchingErrors.num_disabled_hooks = 1;
+			Assert::IsTrue(OutputEncodingRepair::DisabledBy(matchingErrors),
+				L"Positive control: valid disabled_hooks containing kSignature must report true");
+
+			pl_hook preOut{};
+			preOut.stages = PL_HOOK_PRE_OUTPUT;
+			preOut.input = PL_HOOK_SIG_TEX;
+			preOut.signature = 77u;
+			Assert::AreEqual(
+				OutputEncodingRepair::Needed({ &preOut }, nullptr),
+				OutputEncodingRepair::Needed({ &preOut }, &corruptErrors));
+
+			// 2. Hook::Get()->hook safely handles null priv, null params, null tex, and missing dispatch/get_tex callbacks.
+			OutputEncodingRepair::Hook repair;
+			const pl_hook* h = repair.Get();
+			Assert::IsNotNull(h);
+
+			pl_tex_t inTex{};
+			inTex.params.w = 64;
+			inTex.params.h = 32;
+			pl_hook_params hp{};
+			hp.tex = &inTex;
+
+			const pl_hook_res rNullPriv = h->hook(nullptr, &hp);
+			Assert::IsFalse(rNullPriv.failed);
+			Assert::IsTrue(rNullPriv.output == PL_HOOK_SIG_NONE);
+
+			const pl_hook_res rNullParams = h->hook(h->priv, nullptr);
+			Assert::IsFalse(rNullParams.failed);
+			Assert::IsTrue(rNullParams.output == PL_HOOK_SIG_NONE);
+
+			pl_hook_params hpNoTex{};
+			const pl_hook_res rNoTex = h->hook(h->priv, &hpNoTex);
+			Assert::IsFalse(rNoTex.failed);
+			Assert::IsTrue(rNoTex.output == PL_HOOK_SIG_NONE);
+
+			hp.get_tex = [](void*, int, int) -> pl_tex { return nullptr; };
+			hp.dispatch = nullptr;
+			const pl_hook_res rNoDispatch = h->hook(h->priv, &hp);
+			Assert::IsTrue(rNoDispatch.failed, L"DITH-P2-03: null dispatch must fail cleanly instead of dereferencing nullptr");
+
+			hp.dispatch = reinterpret_cast<pl_dispatch>(static_cast<size_t>(1));
+			hp.get_tex = nullptr;
+			const pl_hook_res rNoGetTex = h->hook(h->priv, &hp);
+			Assert::IsTrue(rNoGetTex.failed, L"DITH-P2-03: null get_tex must fail cleanly before dispatch");
+			Assert::AreEqual(uint64_t{ 0 }, repair.Applied());
+
+			// 3. P1-1: Repair() renders a full-texture 1:1 pass into out at non-resizable PL_HOOK_OUTPUT;
+			//    src.rect must stay unset ({0}) while res.rect forwards params->rect (no double-crop/double-flip).
+			std::string ditherDir = __FILE__;
+			for (int up = 0; up < 2; ++up)
+			{
+				const size_t sep = ditherDir.find_last_of("\\/");
+				Assert::IsTrue(sep != std::string::npos);
+				ditherDir.resize(sep);
+			}
+			std::ifstream repairIn(ditherDir + "/OutputEncodingRepair.cpp");
+			std::string line, repairSrc;
+			while (std::getline(repairIn, line))
+			{
+				repairSrc += line;
+				repairSrc.push_back('\n');
+			}
+			Assert::IsFalse(repairSrc.empty(), L"OutputEncodingRepair.cpp must be readable from module tree");
+			Assert::IsTrue(repairSrc.find("res.rect = params->rect;") != std::string::npos);
+			Assert::IsTrue(repairSrc.find("src.rect") == std::string::npos,
+				L"P1-1: OutputEncodingRepair::Hook::Repair must not set src.rect on full-texture PL_HOOK_OUTPUT pass");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Audit04SigmaDeltaShaderDnExtraClampAndHookedRawFiniteGuards)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Audit04SigmaDeltaShaderDnExtraClampAndHookedRawFiniteGuards)
+		{
+			const std::string shader = DwLf(LoadBundledShader("Temporal sigma-delta.glsl"));
+			Assert::IsFalse(shader.empty());
+			const std::string accessor = DwLf(DitherNeed::ExtraAccessorGlsl());
+			const size_t accAt = shader.find(accessor);
+			Assert::AreNotEqual(std::string::npos, accAt);
+			Assert::AreEqual(std::string::npos, shader.find(accessor, accAt + 1));
+			Assert::AreEqual(std::string::npos, accessor.find("tsd_nonfinite"));
+
+			std::string code;
+			code.reserve(shader.size());
+			for (size_t i = 0; i < shader.size();)
+			{
+				if (i + 1 < shader.size() && shader[i] == '/' && shader[i + 1] == '/')
+					while (i < shader.size() && shader[i] != '\n') ++i;
+				else if (i + 1 < shader.size() && shader[i] == '/' && shader[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < shader.size() && !(shader[i] == '*' && shader[i + 1] == '/')) ++i;
+					if (i + 1 < shader.size()) i += 2;
+				}
+				else
+					code.push_back(shader[i++]);
+			}
+			Assert::AreEqual(std::string::npos, code.find("isnan("));
+			Assert::AreEqual(std::string::npos, code.find("isinf("));
+
+			const size_t clampAt = accessor.find("clamp(u, -1.0,");
+			const size_t intAt = accessor.find("int(fx0)");
+			Assert::IsTrue(clampAt != std::string::npos && intAt != std::string::npos && clampAt < intAt);
+			Assert::AreNotEqual(std::string::npos, code.find("if (tsd_nonfinite3(src.rgb))"));
+			Assert::AreNotEqual(std::string::npos, code.find("if (tsd_nonfinite(src.a))"));
+
+			const float row[4] = { 0.05f, 0.15f, 0.25f, 0.45f };
+			Assert::AreEqual(row[3], DitherNeed::SampleExtra(row, 4, 1, 1, 1.0e6f, 1.0f, 1.0e6f, 0.0f, 3000, 0), 1e-6f);
+			Assert::AreEqual(row[0], DitherNeed::SampleExtra(row, 4, 1, 1, -1.0e6f, 1.0f, -1.0e6f, 0.0f, 3000, 0), 1e-6f);
+
+			const float nanF = std::numeric_limits<float>::quiet_NaN();
+			const float nanOne[1] = { nanF };
+			Assert::AreEqual(0.0f, DitherNeed::SampleExtra(nanOne, 1, 1, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0, 0), 1e-6f);
+			const float nanPair[2] = { nanF, 0.40f };
+			Assert::AreEqual(0.0f, DitherNeed::SampleExtra(nanPair, 2, 1, 1, 1.0f, 1.0f, 0.0f, 0.0f, 0, 0), 1e-6f);
+			Assert::AreEqual(0.20f, DitherNeed::SampleExtra(nanPair, 2, 1, 1, 1.0f, 1.0f, 0.5f, 0.0f, 0, 0), 1e-6f);
 		}
 	};
 }

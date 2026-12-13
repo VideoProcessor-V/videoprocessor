@@ -1566,6 +1566,288 @@ if (g.x < sz.x && g.y < sz.y) {
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
 		}
+		TEST_METHOD(SdrToneShapeDomainAndFinitenessGuards)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			SdrToneShape::Settings s;
+			s.recovery = nan;
+			Assert::AreEqual(0.0, SdrToneShape::EffectiveRecovery(s, 0.5), 0.0);
+			s.recovery = inf;
+			Assert::AreEqual(0.0, SdrToneShape::EffectiveRecovery(s, 0.5), 0.0);
+			s.recovery = 2.75;
+			Assert::AreEqual(2.0, SdrToneShape::EffectiveRecovery(s, 0.5), 0.0);
+			s.recovery = 1.35;
+			Assert::AreEqual(1.35, SdrToneShape::EffectiveRecovery(s, 0.5), 0.0);
+			s.recovery = -1.0;
+			Assert::AreEqual(0.45, SdrToneShape::EffectiveRecovery(s, 0.45), 0.0);
+			Assert::AreEqual(0.0, SdrToneShape::EffectiveRecovery(s, -0.25), 0.0);
+			Assert::AreEqual(0.0, SdrToneShape::EffectiveRecovery(s, nan), 0.0);
+			Assert::AreEqual(2.0, SdrToneShape::EffectiveRecovery(s, 3.2), 0.0);
+
+			double slope = -1.0;
+			Assert::IsTrue(std::isnan(SdrToneShape::Knee(nan, 0.8, 0.5, &slope)));
+			Assert::AreEqual(1.0, slope, 0.0);
+			Assert::AreEqual(0.9, SdrToneShape::Knee(0.9, nan, 0.5, &slope, 1.0), 0.0);
+			Assert::AreEqual(0.9, SdrToneShape::Knee(0.9, 0.8, nan, &slope, 1.0), 0.0);
+			Assert::AreEqual(0.9, SdrToneShape::Knee(0.9, 0.8, 0.5, &slope, nan), 0.0);
+			Assert::AreEqual(1.1, SdrToneShape::Knee(1.1, 1.0, 0.8, &slope, 1.2), 0.0);
+			Assert::AreEqual(1.0, slope, 0.0);
+			Assert::AreEqual(1.1, SdrToneShape::Knee(1.1, 1.15, 0.8, &slope, 1.2), 0.0);
+
+			Assert::IsTrue(std::isnan(SdrToneShape::Map(nan, 2.2, 0.15, 0.8, 0.5)));
+			Assert::IsTrue(std::isinf(SdrToneShape::Map(inf, 2.2, 0.15, 0.8, 0.5)));
+			Assert::AreEqual(0.75, SdrToneShape::Map(0.75, 0.0, 0.15, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.75, SdrToneShape::Map(0.75, -2.2, 0.15, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.75, SdrToneShape::Map(0.75, nan, 0.15, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.75, SdrToneShape::Map(0.75, inf, 0.15, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.0, SdrToneShape::Map(0.85, 2.2, 1.25, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.0, SdrToneShape::Map(-0.05, 2.2, 1.25, 0.8, 0.5), 0.0);
+			Assert::AreEqual(0.5, SdrToneShape::Map(0.5, 2.2, nan, 0.8, 0.0), 1e-12);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DolbyVisionTrimShaderFloat32Tier2ConeSpaceCarryAndWtwMatchReference)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DolbyVisionTrimShaderFloat32Tier2ConeSpaceCarryAndWtwMatchReference)
+		{
+			std::string cleanLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			fixture.CaptureLog(&cleanLog);
+			ShaderHook trims(fixture, "DV trims.glsl", "dv_trims");
+			const pl_hook* hook = trims.hook;
+
+			const double peakNits = 100.0;
+			const DvDolbyStyle::Curve curve = DvDolbyStyle::Build(
+				DolbyVisionTrims::PqFromNits(0.005),
+				DolbyVisionTrims::PqFromNits(80.0),
+				DolbyVisionTrims::PqFromNits(4000.0),
+				DolbyVisionTrims::PqFromNits(0.005),
+				DolbyVisionTrims::PqFromNits(peakNits));
+			Assert::IsFalse(curve.identity);
+			const DvFidelity::ToneCurveParams activeTc = curve.ToToneCurveParams();
+			Assert::IsTrue(activeTc.active);
+
+			DvTrimSelection::ExtParams ext;
+			ext.base.slope = 1.05;
+			ext.base.offset = 0.01;
+			ext.base.power = 0.96;
+			ext.base.chromaWeight = 0.40;
+			ext.base.saturationGain = 1.0;
+			ext.midContrast = 0.12;
+			ext.clipTrim = -0.08;
+			const double satVec[6] = { 1.20, 0.80, 1.15, 0.85, 1.18, 0.82 };
+			const double hueVec[6] = { 10.0, -8.0, 6.0, -10.0, 8.0, -6.0 };
+			for (int k = 0; k < 6; ++k)
+			{
+				ext.saturation[k] = satVec[k];
+				ext.hueDegrees[k] = hueVec[k];
+			}
+
+			const pl_raw_primaries* prim = pl_raw_primaries_get(PL_COLOR_PRIM_DISPLAY_P3);
+			Assert::IsNotNull(prim);
+			const double r[2] = { prim->red.x, prim->red.y }, g[2] = { prim->green.x, prim->green.y };
+			const double b[2] = { prim->blue.x, prim->blue.y }, w[2] = { prim->white.x, prim->white.y };
+
+			auto roundFp16 = [](double x) -> float
+			{
+				if (x == 0.0)
+					return 0.0f;
+				int e = 0;
+				const double m = std::frexp(x, &e);
+				return static_cast<float>(std::ldexp(std::round(m * 2048.0) / 2048.0, e));
+			};
+
+			auto configureHook = [&](const DolbyVisionTrims::Signal& signal, const DvFidelity::ToneCurveParams& tc, bool ictcpHue)
+			{
+				std::vector<std::pair<const char*, double>> params = DvTrimSelection::ShaderParameters(ext);
+				const auto ictcpParams = DvDolbyStyle::ShaderParameters(true, prim);
+				params.insert(params.end(), ictcpParams.begin(), ictcpParams.end());
+				params.emplace_back("dv_signal_pq", signal.pq ? 1.0 : 0.0);
+				params.emplace_back("dv_gamma", signal.gamma);
+				params.emplace_back("dv_trc_kind", 0.0);
+				params.emplace_back("dv_trc_param", 0.0);
+				params.emplace_back("dv_peak_nits", signal.peakNits);
+				params.emplace_back("dv_peak_pq", DolbyVisionTrims::PqFromNits(signal.peakNits));
+				params.emplace_back("dv_near_black_nits", DolbyVisionTrims::NitsFromPq(DolbyVisionTrims::kNearBlackPq));
+				params.emplace_back("dv_kr", signal.kr);
+				params.emplace_back("dv_kb", signal.kb);
+				DvHostFidelity::AppendToneCurveParams(tc, params);
+				params.emplace_back("dv_hue_ictcp", ictcpHue ? 1.0 : 0.0);
+				for (const auto& kv : params)
+					Assert::IsTrue(CustomHookChain::SetHookParameter(hook, kv.first, kv.second));
+			};
+
+			for (const bool pq : { false, true })
+			{
+				DolbyVisionTrims::Signal signal;
+				signal.pq = pq;
+				signal.gamma = 2.4;
+				signal.peakNits = peakNits;
+				DolbyVisionTrims::LuminanceWeights(r, g, b, w, signal.kr, signal.kg, signal.kb);
+				const DvDolbyStyle::IctcpSignal ictcpSig = DvDolbyStyle::MakeSignal(signal, r, g, b, w);
+
+				const float pixels[8][3] = {
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(88.0)) : 0.875f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(44.0)) : 0.625f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(20.0)) : 0.375f },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(30.0)) : 0.375f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(86.0)) : 0.875f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(42.0)) : 0.500f },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(36.0)) : 0.4375f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(46.0)) : 0.5625f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(90.0)) : 0.90625f },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(84.0)) : 0.84375f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(32.0)) : 0.4375f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(78.0)) : 0.78125f },
+					{ -0.0625f, -0.03125f, -0.015625f },
+					{ -0.75f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(70.0)) : 0.8125f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(55.0)) : 0.6875f },
+					{ pq ? roundFp16(DolbyVisionTrims::PqFromNits(280.0)) : 1.1875f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(210.0)) : 0.9375f,
+					  pq ? roundFp16(DolbyVisionTrims::PqFromNits(150.0)) : 0.750f },
+					{ pq ? 1.015625f : 1.25f,
+					  pq ? 1.0078125f : 1.125f,
+					  pq ? 0.984375f : 1.0625f },
+				};
+				const int width = 8, height = 1;
+				std::vector<float> source(static_cast<size_t>(width) * height * 4u, 1.0f);
+				for (int i = 0; i < width; ++i)
+				{
+					source[static_cast<size_t>(i) * 4u + 0u] = pixels[i][0];
+					source[static_cast<size_t>(i) * 4u + 1u] = pixels[i][1];
+					source[static_cast<size_t>(i) * 4u + 2u] = pixels[i][2];
+					source[static_cast<size_t>(i) * 4u + 3u] = 1.0f;
+				}
+
+				const std::vector<float> baseline = RenderFloatField(fixture, nullptr, width, height, source);
+				configureHook(signal, activeTc, true);
+				const std::vector<float> gpuTier2 = RenderFloatField(fixture, hook, width, height, source);
+				configureHook(signal, DvFidelity::ToneCurveParams(), true);
+				const std::vector<float> gpuNoTm = RenderFloatField(fixture, hook, width, height, source);
+				configureHook(signal, activeTc, false);
+				const std::vector<float> gpuNoIctcpHue = RenderFloatField(fixture, hook, width, height, source);
+
+				double maxDeltaTm = 0.0, maxDeltaHue = 0.0;
+				for (int i = 0; i < width; ++i)
+				{
+					const size_t base = static_cast<size_t>(i) * 4u;
+					double cpuTier2[3] = { baseline[base + 0u], baseline[base + 1u], baseline[base + 2u] };
+					double cpuNoTm[3] = { cpuTier2[0], cpuTier2[1], cpuTier2[2] };
+					double cpuNoHue[3] = { cpuTier2[0], cpuTier2[1], cpuTier2[2] };
+					DvDolbyStyle::ApplyPixelIctcp(cpuTier2, ext, ictcpSig, &curve, true);
+					DvDolbyStyle::ApplyPixelIctcp(cpuNoTm, ext, ictcpSig, nullptr, true);
+					DvDolbyStyle::ApplyPixelIctcp(cpuNoHue, ext, ictcpSig, &curve, false);
+
+					auto assertGpuMatchesCpu = [&signal](const double expected[3], const std::vector<float>& gpuBuf, size_t offset)
+					{
+						double linScale = 1.0;
+						for (int k = 0; k < 3; ++k)
+							linScale = (std::max)(linScale, std::fabs(DolbyVisionTrims::ToNits(expected[k], signal)));
+						for (int k = 0; k < 3; ++k)
+						{
+							const double gotVal = static_cast<double>(gpuBuf[offset + static_cast<size_t>(k)]);
+							const double sigTol = 3e-3 * (std::max)(1.0, std::fabs(expected[k]));
+							const double sigDiff = std::fabs(gotVal - expected[k]);
+							const double linDiff = std::fabs(
+								DolbyVisionTrims::ToNits(gotVal, signal) - DolbyVisionTrims::ToNits(expected[k], signal));
+							Assert::IsTrue(sigDiff <= sigTol || linDiff <= 2e-3 * linScale + 1e-3);
+						}
+					};
+					assertGpuMatchesCpu(cpuTier2, gpuTier2, base);
+					assertGpuMatchesCpu(cpuNoTm, gpuNoTm, base);
+					assertGpuMatchesCpu(cpuNoHue, gpuNoIctcpHue, base);
+					for (int c = 0; c < 3; ++c)
+					{
+						const double got = static_cast<double>(gpuTier2[base + static_cast<size_t>(c)]);
+						maxDeltaTm = (std::max)(maxDeltaTm, std::fabs(got - static_cast<double>(gpuNoTm[base + static_cast<size_t>(c)])));
+						maxDeltaHue = (std::max)(maxDeltaHue, std::fabs(got - static_cast<double>(gpuNoIctcpHue[base + static_cast<size_t>(c)])));
+					}
+				}
+
+				Assert::AreEqual(-0.0625, static_cast<double>(gpuTier2[4u * 4u + 0u]), 2e-4);
+				Assert::IsTrue(gpuTier2[5u * 4u + 0u] < -0.45f);
+				Assert::IsTrue(gpuTier2[7u * 4u + 0u] > (pq ? 1.01f : 1.20f) && gpuTier2[7u * 4u + 1u] > (pq ? 1.005f : 1.10f));
+				Assert::IsTrue(maxDeltaTm > (pq ? 0.015 : 0.05));
+				Assert::IsTrue(maxDeltaHue > (pq ? 0.004 : 0.05));
+			}
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SdrToneShapeMixedSignRecoveryNeverExplodesAndCapsArtificialWtw)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SdrToneShapeMixedSignRecoveryNeverExplodesAndCapsArtificialWtw)
+		{
+			// 1. CPU contract check on bundled shader parameters (luma_kr, luma_kb, signed p10g_scale_x/y, centre-tap reuse).
+			const std::string src = LoadBundledShader("SDR tone shape.glsl");
+			Assert::IsFalse(src.empty());
+			Assert::IsTrue(src.find("//!PARAM luma_kr") != std::string::npos);
+			Assert::IsTrue(src.find("//!PARAM luma_kb") != std::string::npos);
+			Assert::IsTrue(src.find("4.0 * L + 2.0 * s1 + s2") != std::string::npos);
+			Assert::IsTrue(src.find("abs(p10g_scale_x) > 0.0 && abs(p10g_scale_y) > 0.0") != std::string::npos);
+
+			// 2. GPU WARP verification: above-knee mixed-sign pixel (-1.1715, 0.80, -0.45) (0.80^2.2 = 0.612 > 0.5 knee)
+			//    next to black actually enters the recovery branch and matches closed-form non-negative recovery without
+			//    blowing up Y_shaped, and 0.995 white adjacent to 0.0 black border never invents artificial WTW > 1.0.
+			std::string cleanLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			struct ScopedLogCapture
+			{
+				TargetLutGpuFixture* fx = nullptr;
+				~ScopedLogCapture() { if (fx) fx->CaptureLog(nullptr); }
+			} logGuard{ &fixture };
+			fixture.CaptureLog(&cleanLog);
+			ShaderHook current(fixture, "SDR tone shape.glsl", "sdr_tone_shape");
+
+			const int W = 16, H = 16;
+			std::vector<float> field(static_cast<size_t>(W) * H * 4u, 0.0f);
+			for (int y = 0; y < H; ++y)
+				for (int x = 0; x < W; ++x)
+				{
+					const size_t i = (static_cast<size_t>(y) * W + x) * 4u;
+					if (x >= 8)
+						field[i + 0] = field[i + 1] = field[i + 2] = 0.995f;
+					field[i + 3] = 1.0f;
+				}
+			// Above-knee mixed-sign stimulus: 0.80^2.2 = 0.6121 > kneeStart (0.5), forcing entry into recovery branch.
+			// Closed-form non-negative 3x3 binomial recovery caps gain at peak_unshaped/peak_shaped, recovering exact 0.80f.
+			const size_t mIdx = (4u * static_cast<size_t>(W) + 4u) * 4u;
+			field[mIdx + 0] = -1.1715f;
+			field[mIdx + 1] = 0.80f;
+			field[mIdx + 2] = -0.45f;
+
+			SetToneShape(current.hook, /*headroom=*/0.0, /*kneeStart=*/0.5, /*strength=*/1.0, /*eotf=*/2.2, /*recovery=*/2.0);
+			Assert::IsTrue(CustomHookChain::SetHookParameter(current.hook, "luma_kr", 0.2126));
+			Assert::IsTrue(CustomHookChain::SetHookParameter(current.hook, "luma_kb", 0.0722));
+			const std::vector<float> out = RenderFloatField(fixture, current.hook, W, H, field);
+
+			Assert::IsTrue(std::isfinite(out[mIdx + 1]), L"mixed-sign above-knee recovery must stay finite");
+			Assert::AreEqual(0.80f, out[mIdx + 1], 2e-3f,
+				(L"T2-02: above-knee mixed-sign green recovery must match closed-form 0.80f without blow-up or crush, got " +
+					std::to_wstring(out[mIdx + 1])).c_str());
+			Assert::AreEqual(-1.1715f, out[mIdx + 0], 2e-3f, L"negative BTB red channel preserved untouched");
+			Assert::AreEqual(-0.45f, out[mIdx + 2], 2e-3f, L"negative BTB blue channel preserved untouched");
+
+			const size_t bIdx = (8u * static_cast<size_t>(W) + 8u) * 4u;
+			for (int c = 0; c < 3; ++c)
+				Assert::IsTrue(std::isfinite(out[bIdx + c]) && out[bIdx + c] <= 1.001f,
+					(L"1-px dark border recovery must never create artificial WTW > 1.0, got " + std::to_wstring(out[bIdx + c])).c_str());
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLogExceptPreOutputBug(cleanLog);
+		}
 
 	};
 }

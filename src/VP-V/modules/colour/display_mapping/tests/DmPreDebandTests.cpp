@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
 #include <utility>
@@ -669,6 +670,131 @@ namespace VideoProcessorTest
 			}
 			Assert::AreEqual(3072, lost10Bit,
 				L"Negative control: 10-bit truncation loses exactly 3072 of 4096 twelve-bit codes");
+		}
+
+		TEST_METHOD(FlippedCropActiveRectAndNonFiniteThresholdSanitization)
+		{
+			// Bottom-up flipped crop (cropY1 < cropY0: (0, 940, 1920, 140)) must resolve identically
+			// to top-down crop (0, 140, 1920, 940) rather than falling back to [0, 1].
+			const DmPreDeband::ActiveRect flippedY = DmPreDeband::IntersectNormalizedActiveRect(
+				0.0, 940.0, 1920.0, 140.0,
+				false, 0, 0, 0, 0, 0, 0,
+				1920, 1080);
+			const DmPreDeband::ActiveRect normalY = DmPreDeband::IntersectNormalizedActiveRect(
+				0.0, 140.0, 1920.0, 940.0,
+				false, 0, 0, 0, 0, 0, 0,
+				1920, 1080);
+			Assert::AreEqual(0.0, flippedY.x0, 1e-12);
+			Assert::AreEqual(140.0 / 1080.0, flippedY.y0, 1e-12, L"flipped cropY1 < cropY0 must preserve top bar y0");
+			Assert::AreEqual(1.0, flippedY.x1, 1e-12);
+			Assert::AreEqual(940.0 / 1080.0, flippedY.y1, 1e-12, L"flipped cropY1 < cropY0 must preserve bottom bar y1");
+			Assert::AreEqual(normalY.y0, flippedY.y0, 1e-12);
+			Assert::AreEqual(normalY.y1, flippedY.y1, 1e-12);
+
+			// Flipped crop intersected with a tighter trusted active rect.
+			const DmPreDeband::ActiveRect flippedWithTrust = DmPreDeband::IntersectNormalizedActiveRect(
+				1800.0, 940.0, 120.0, 140.0,
+				true, 160, 160, 1760, 920, 1920, 1080,
+				1920, 1080);
+			Assert::AreEqual(160.0 / 1920.0, flippedWithTrust.x0, 1e-12);
+			Assert::AreEqual(160.0 / 1080.0, flippedWithTrust.y0, 1e-12);
+			Assert::AreEqual(1760.0 / 1920.0, flippedWithTrust.x1, 1e-12);
+			Assert::AreEqual(920.0 / 1080.0, flippedWithTrust.y1, 1e-12);
+
+			// Negative control: unset zero crop (0, 0, 0, 0) without trusted rect keeps full [0, 1] active rect.
+			const DmPreDeband::ActiveRect unsetCrop = DmPreDeband::IntersectNormalizedActiveRect(
+				0.0, 0.0, 0.0, 0.0,
+				false, 0, 0, 0, 0, 0, 0,
+				1920, 1080);
+			Assert::AreEqual(0.0, unsetCrop.x0, 0.0);
+			Assert::AreEqual(0.0, unsetCrop.y0, 0.0);
+			Assert::AreEqual(1.0, unsetCrop.x1, 0.0);
+			Assert::AreEqual(1.0, unsetCrop.y1, 0.0);
+
+			// Non-finite or non-positive thresholdNorm in ShaderParameters must sanitize dm_deband_thr to 0.0.
+			for (double badThr : {
+				std::numeric_limits<double>::quiet_NaN(),
+				std::numeric_limits<double>::infinity(),
+				-std::numeric_limits<double>::infinity(),
+				-0.05,
+				0.0 })
+			{
+				DmPreDeband::Decision bad;
+				bad.active = true;
+				bad.thresholdNorm = badThr;
+				const auto params = DmPreDeband::ShaderParameters(bad, 1080, true, flippedY);
+				const double* pThr = FindParam(params, "dm_deband_thr");
+				Assert::IsNotNull(pThr);
+				Assert::IsTrue(std::isfinite(*pThr), L"dm_deband_thr must always be finite");
+				Assert::AreEqual(0.0, *pThr, 0.0, L"non-finite or <= 0 thresholdNorm must sanitize to 0.0");
+			}
+
+			// Negative control: positive finite thresholdNorm on active Decision passes through unchanged.
+			DmPreDeband::Decision good;
+			good.active = true;
+			good.thresholdNorm = 0.025;
+			const auto goodParams = DmPreDeband::ShaderParameters(good, 1080, true, flippedY);
+			const double* pGoodThr = FindParam(goodParams, "dm_deband_thr");
+			Assert::IsNotNull(pGoodThr);
+			Assert::AreEqual(0.025, *pGoodThr, 1e-12);
+		}
+
+		TEST_METHOD(CropRelativeActiveRectAndThresholdCeilingGuards)
+		{
+			// 1. [S-P0-1] 2.39:1 4K letterbox {0, 276, 3840, 1884} already cropped by renderImage.crop -> [0, 1] (zero double-crop).
+			const DmPreDeband::ActiveRect autoCropped = DmPreDeband::IntersectNormalizedActiveRectInCrop(
+				0.0, 276.0, 3840.0, 1884.0,
+				true, 0, 276, 0, 276,
+				true, 0, 276, 3840, 1884, 3840, 2160,
+				3840, 2160);
+			Assert::AreEqual(0.0, autoCropped.x0, 0.0);
+			Assert::AreEqual(0.0, autoCropped.y0, 0.0, L"auto-cropped 2.39:1 top edge must be 0.0 (no double-clamping)");
+			Assert::AreEqual(1.0, autoCropped.x1, 0.0);
+			Assert::AreEqual(1.0, autoCropped.y1, 0.0, L"auto-cropped 2.39:1 bottom edge must be 1.0 (no double-clamping)");
+
+			// Same-input uncropped full-raster negative control {0, 0, 3840, 2160} clamps top/bottom 276 px bars.
+			const DmPreDeband::ActiveRect uncropped = DmPreDeband::IntersectNormalizedActiveRectInCrop(
+				0.0, 0.0, 3840.0, 2160.0,
+				true, 0, 276, 0, 276,
+				true, 0, 276, 3840, 1884, 3840, 2160,
+				3840, 2160);
+			Assert::AreEqual(276.0 / 2160.0, uncropped.y0, 1e-12);
+			Assert::AreEqual(1884.0 / 2160.0, uncropped.y1, 1e-12);
+
+			// Asymmetric partial bottom-subtitle crop {0, 276, 3840, 2000} -> (0.0, 1608/1724), and flipped crop {0, 2000, 3840, 276} -> (116/1724, 1.0).
+			const DmPreDeband::ActiveRect partialSub = DmPreDeband::IntersectNormalizedActiveRectInCrop(
+				0.0, 276.0, 3840.0, 2000.0,
+				true, 0, 276, 0, 276,
+				false, 0, 0, 0, 0, 0, 0,
+				3840, 2160);
+			Assert::AreEqual(0.0, partialSub.y0, 0.0);
+			Assert::AreEqual(1608.0 / 1724.0, partialSub.y1, 1e-12);
+			const DmPreDeband::ActiveRect partialFlipped = DmPreDeband::IntersectNormalizedActiveRectInCrop(
+				0.0, 2000.0, 3840.0, 276.0,
+				true, 0, 276, 0, 276,
+				false, 0, 0, 0, 0, 0, 0,
+				3840, 2160);
+			Assert::AreEqual(116.0 / 1724.0, partialFlipped.y0, 1e-12);
+			Assert::AreEqual(1.0, partialFlipped.y1, 0.0);
+
+			// 2. [S-P2-1] Sparse fade-to-black effectiveBits = 1.0 caps thresholdCodes at 48.0 (3 x 8-bit steps in 12-bit), leaving 8-bit untouched.
+			DmPreDeband::Inputs sparse;
+			sparse.dolbyVisionPicture = true;
+			sparse.slotRuns = true;
+			sparse.mode = "auto";
+			sparse.tapAvailable = true;
+			sparse.qualityAvailable = true;
+			sparse.effectiveBits = 1.0;
+			sparse.bitrateQuality = 0.5;
+			const DmPreDeband::Decision dSparse = DmPreDeband::Decide(sparse);
+			Assert::IsTrue(dSparse.active);
+			Assert::AreEqual(48.0, dSparse.thresholdCodes, 1e-12, L"sparse low effectiveBits must cap at 48/4095 codes");
+			Assert::AreEqual(48.0 / kCode12Max, dSparse.thresholdNorm, 1e-12);
+
+			sparse.effectiveBits = 8.0;
+			sparse.bitrateQuality = 0.4;
+			const DmPreDeband::Decision dEight = DmPreDeband::Decide(sparse);
+			Assert::AreEqual(24.0, dEight.thresholdCodes, 1e-12, L"normal 8-bit-in-12-bit threshold (24 codes) stays untouched");
 		}
 	};
 

@@ -165,6 +165,32 @@ namespace Tests
 			// Negative control: the comparison discriminates laws (cos(h - 2) gives other bits at h = 1).
 			Assert::IsTrue(Cam16::Eccentricity(1.0) != 0.25 * (std::cos(1.0 - 2.0) + 3.8), L"control: cos(h - 2) is a different law");
 		}
+
+		// T1-P0-1 / T1-P0-2: Cam16::Inverse returns quiet-NaN across the projective cone-plane pole (h = 264/270 deg at high M)
+		// instead of sign-flipping across the asymptote, and Cam16::Uncompress remains finite at/past the +/-400.1 asymptote.
+		TEST_METHOD(ProjectivePoleReturnsQuietNanAndUncompressAsymptoteStaysFinite)
+		{
+			const Cam16::Prepared scr = Cam16::Prepare(Cam16::MakeConditions(48.0, Cam16::kSurroundDark, 0.2, 20.0));
+			for (const double hDeg : { 264.0, 270.0 })
+			{
+				const Vec3 poleXyz = Cam16::Inverse(scr, 50.0, 250.0, hDeg);
+				for (int i = 0; i < 3; ++i)
+					Assert::IsTrue(std::isnan(poleXyz[i]), L"projective-pole crossing must return quiet-NaN sentinel");
+
+				// Moderate chroma on the exact same hue remains finite and well-behaved (negative control):
+				const Vec3 validXyz = Cam16::Inverse(scr, 50.0, 10.0, hDeg);
+				for (int i = 0; i < 3; ++i)
+					Assert::IsTrue(std::isfinite(validXyz[i]), L"in-cone chroma at same hue must remain finite");
+			}
+			const double posAsym = Cam16::Uncompress(scr.fl, 400.1);
+			const double negAsym = Cam16::Uncompress(scr.fl, -399.9);
+			Assert::IsTrue(std::isfinite(posAsym) && posAsym > 0.0 && posAsym <= 1e30 &&
+				std::isfinite(static_cast<float>(posAsym)),
+				L"T3-04: ra = 400.1 Uncompress must cap at <= 1e30 so float32 never overflows to +Inf");
+			Assert::IsTrue(std::isfinite(negAsym) && negAsym < 0.0 && negAsym >= -1e30 &&
+				std::isfinite(static_cast<float>(negAsym)),
+				L"T3-04: ra = -399.9 Uncompress must cap at >= -1e30 so float32 never overflows to -Inf");
+		}
 	};
 
 	TEST_CLASS(Cam16UniformsTests)

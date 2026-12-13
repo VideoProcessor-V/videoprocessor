@@ -13,6 +13,8 @@
 #include <VP-V/modules/colour/display_mapping/DvMath.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 
+#include <cmath>
+#include <limits>
 #include <string>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -89,6 +91,40 @@ namespace Tests
 		{
 			Assert::AreEqual(4095.0, DmCurve::kCodeScale);
 			Assert::AreEqual(12, DmCurve::kCodeBits);
+		}
+
+		TEST_METHOD(NonFiniteAndOutOfUnitRangeCurvesAreBoundedInLutInterpolationError)
+		{
+			const double nan = std::numeric_limits<double>::quiet_NaN();
+			const double inf = std::numeric_limits<double>::infinity();
+
+			DvDolbyStyle::Curve nanCurve = SceneCurve(4000.0, 200.0, 600.0);
+			Assert::IsFalse(nanCurve.identity);
+			// Positive control: valid curve has measurable positive error at 256 samples.
+			Assert::IsTrue(DmCurve::LutInterpolationError(nanCurve, 256) > 0.0);
+
+			nanCurve.c2 = nan;
+			Assert::AreEqual(0.0, DmCurve::LutInterpolationError(nanCurve, 256), 0.0);
+			Assert::AreEqual<size_t>(0, DmCurve::ChooseLutSize(nanCurve).size);
+
+			DvDolbyStyle::Curve infRange = SceneCurve(4000.0, 200.0, 600.0);
+			infRange.sMin = -inf;
+			infRange.sMax = inf;
+			Assert::AreEqual(0.0, DmCurve::LutInterpolationError(infRange, 256), 0.0);
+			Assert::AreEqual<size_t>(0, DmCurve::ChooseLutSize(infRange).size);
+
+			// Huge finite [sMin, sMax] clamps code walk safely to [0, 4095] without long overflow or hang.
+			DvDolbyStyle::Curve hugeRange = SceneCurve(4000.0, 200.0, 600.0);
+			hugeRange.sMin = -1e20;
+			hugeRange.sMax = 1e20;
+			const double hugeErr = DmCurve::LutInterpolationError(hugeRange, 256);
+			Assert::IsTrue(std::isfinite(hugeErr) && hugeErr >= 0.0);
+
+			// Range completely outside [0, 1] evaluates zero 12-bit codes cleanly.
+			DvDolbyStyle::Curve aboveOne = SceneCurve(4000.0, 200.0, 600.0);
+			aboveOne.sMin = 1.5;
+			aboveOne.sMax = 2.5;
+			Assert::AreEqual(0.0, DmCurve::LutInterpolationError(aboveOne, 256), 0.0);
 		}
 	};
 

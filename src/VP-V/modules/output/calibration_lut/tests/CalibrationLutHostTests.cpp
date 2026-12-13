@@ -451,6 +451,28 @@ namespace CalibrationLutHostTests
 				L"registry must return to 'Fallbacks engaged: none' after Original-pathway release");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(LibplaceboStageStatusFrameStageFactsAndSinglePassWireUnescape)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LibplaceboStageStatusFrameStageFactsAndSinglePassWireUnescape)
+		{
+			std::string vpActive = std::string(kVpStagePrefix) + "cal_bt709.cube";
+			Assert::IsTrue(LibplaceboStageStatus(vpActive));
+			Assert::AreEqual(std::string("Active: cal_bt709.cube"), vpActive);
+			Assert::IsFalse(LibplaceboStageStatus(vpActive));
+
+			const StageFacts explicitVp = FrameStageFacts("vp", "vp", false, true);
+			Assert::IsTrue(explicitVp.vpStageWanted);
+			Assert::IsFalse(explicitVp.configuredAuto);
+			const StageFacts autoFacts = FrameStageFacts("auto", "libplacebo", false, true);
+			Assert::IsTrue(autoFacts.vpStageWanted);
+			Assert::IsTrue(autoFacts.configuredAuto);
+
+			Assert::AreEqual(
+				std::string("cannot open path\\new\\lut.cube\ntry again"),
+				UnescapeWireText("cannot open path\\\\new\\\\lut.cube\\ntry again"));
+		}
+
 #if defined(_WIN64)
 		// S4-B2 + S4-H4: Real D3D11 WARP execution of CalibrationLutStage::Hook + SlopeFallbackDecision
 		// across (a) carryable 3D LUT (edge-slope BTB/WTW extrapolation, fallback clear),

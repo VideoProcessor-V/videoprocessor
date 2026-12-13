@@ -260,5 +260,93 @@ namespace Tests
 						L") failed to invalidate LutCacheKey").c_str());
 			}
 		}
+
+		// T1-P1-2 / T1-P1-3 / T2-P2-1: recordAvailable=false ignores stale in.record, singular rgbToXyz publishes
+		// a consistent BT.709 (apm_*, apn_*) inverse pair, and L11 whitepoints 1..15 isolate pure HuntChromaGain
+		// from CAT16 whitepoint shifts while still adapting apr_dc_*.
+		TEST_METHOD(RecordAvailableGateSingularPrimariesPairAndL11HuntIsolation)
+		{
+			auto findParam = [](const AppearanceStage::Decision& dec, const char* name) -> double
+			{
+				for (const auto& p : dec.parameters)
+					if (std::strcmp(p.first, name) == 0)
+						return p.second;
+				Assert::Fail(L"expected shader parameter missing");
+				return 0.0;
+			};
+
+			// 1. recordAvailable == false must ignore stale populated in.record and report sensorMissing (0 lux):
+			{
+				RoomLight::Smoother s;
+				AppearanceStage::Inputs in;
+				in.on = true;
+				in.room.room = RoomLight::Room::Auto;
+				in.recordAvailable = false;
+				in.record.valid = true;
+				in.record.smoothedLux = 250.0;
+				const AppearanceStage::Decision dUnavailable = AppearanceStage::Decide(in, s);
+				Assert::IsTrue(dUnavailable.room.sensorMissing, L"recordAvailable=false must mark sensorMissing");
+				Assert::AreEqual(0.0, dUnavailable.room.appliedLux, 0.0);
+				Assert::AreEqual(0.0, dUnavailable.room.veilNits, 0.0);
+				Assert::IsFalse(s.Initialised(), L"missing sensor record must not poison smoother");
+
+				in.recordAvailable = true;
+				const AppearanceStage::Decision dAvailable = AppearanceStage::Decide(in, s);
+				Assert::IsFalse(dAvailable.room.sensorMissing);
+				Assert::AreEqual(250.0, dAvailable.room.appliedLux, 1e-6);
+			}
+
+			// 2. Singular rgbToXyz falls back both apm_* and apn_* to a consistent BT.709 inverse pair (M * N == I):
+			{
+				RoomLight::Smoother s;
+				AppearanceStage::Inputs in;
+				in.on = true;
+				for (int i = 0; i < 9; ++i)
+					in.rgbToXyz[i] = 0.0;
+				const AppearanceStage::Decision d = AppearanceStage::Decide(in, s);
+				static const char* const kM[9] = { "apm_00", "apm_01", "apm_02", "apm_10", "apm_11", "apm_12", "apm_20", "apm_21", "apm_22" };
+				static const char* const kN[9] = { "apn_00", "apn_01", "apn_02", "apn_10", "apn_11", "apn_12", "apn_20", "apn_21", "apn_22" };
+				double m[9] = {}, n[9] = {};
+				for (int i = 0; i < 9; ++i)
+				{
+					m[i] = findParam(d, kM[i]);
+					n[i] = findParam(d, kN[i]);
+				}
+				for (int r = 0; r < 3; ++r)
+					for (int c = 0; c < 3; ++c)
+					{
+						double prod = 0.0;
+						for (int k = 0; k < 3; ++k)
+							prod += m[r * 3 + k] * n[k * 3 + c];
+						Assert::AreEqual(r == c ? 1.0 : 0.0, prod, 1e-9, L"published apm_* and apn_* must be exact inverses");
+					}
+			}
+
+			// 3. L11 whitepoints 1..15 keep HuntChromaGain == 1.0 at matched luminance & surround while adapting apr_dc_*:
+			{
+				RoomLight::Smoother s0;
+				AppearanceStage::Inputs baseIn;
+				baseIn.on = true;
+				baseIn.sourceSdr = true;
+				baseIn.screenWhiteNits = 100.0;
+				baseIn.room.room = RoomLight::Room::LivingLow; // Dim surround, veil = 0
+				baseIn.honourL11 = true;
+				baseIn.l11Whitepoint = 0;
+				const AppearanceStage::Decision d0 = AppearanceStage::Decide(baseIn, s0);
+				Assert::AreEqual(1.0, d0.huntGain, 1e-6);
+
+				for (uint8_t wp = 1; wp <= 15; ++wp)
+				{
+					RoomLight::Smoother sw;
+					AppearanceStage::Inputs wpIn = baseIn;
+					wpIn.l11Whitepoint = wp;
+					const AppearanceStage::Decision dw = AppearanceStage::Decide(wpIn, sw);
+					Assert::AreEqual(1.0, dw.huntGain, 1e-6,
+						(L"HuntChromaGain must stay 1.0 at matched luminance/surround for L11 wp=" + std::to_wstring(wp)).c_str());
+					Assert::IsTrue(findParam(dw, "apr_dc_b") != findParam(d0, "apr_dc_b"),
+						L"PackUniforms must still adapt apr_dc_* to the L11 reference whitepoint");
+				}
+			}
+		}
 	};
 }
