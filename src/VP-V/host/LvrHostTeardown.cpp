@@ -55,7 +55,11 @@
 
 #include <pch.h>
 
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/host/LvrHostInternal.h>
+
+void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
+void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 #include <VP-V/modules/motion/consumers/TimelinePlanner.h>
 
@@ -211,6 +215,7 @@ namespace VpvHostTeardown
 			ImplState* const s = ctx.impl;
 			if (!s)
 				return;
+			VpvClearAnalysisCaches(s);
 			s->vpUploadedRepr = VpvUploadedRepr{};
 			s->customHooks.Clear();
 			s->appliedTemporalDither.clear();
@@ -376,6 +381,7 @@ namespace VpvHostTeardown
 					return;
 				VpvHostInternal::SaveTestShaderCacheOverride(*s);
 				s->FlushDejudderHolds();
+				VpSkeleton::VramUsers::Instance().WithdrawAll(s);
 				VpvHostStore::DestroyImpl(ctx.billImpl);
 				return;
 			}
@@ -387,6 +393,8 @@ namespace VpvHostTeardown
 				RendererState* const rs = VpvHostStore::FindRenderer(ctx.renderer);
 				if (rs && !RendererState::BillImplPtr(*ctx.renderer) && rs->m_boundImpl)
 				{
+					if (const auto bound = VpvHostStore::FindImplShared(rs->m_boundImpl))
+						VpSkeleton::VramUsers::Instance().WithdrawAll(bound.get());
 					VpvHostStore::DestroyImpl(rs->m_boundImpl);
 					rs->m_boundImpl = nullptr;
 				}
@@ -411,6 +419,8 @@ namespace VpvHostTeardown
 					}
 					else
 					{
+						if (const auto bound = VpvHostStore::FindImplShared(rs->m_boundImpl))
+							VpSkeleton::VramUsers::Instance().WithdrawAll(bound.get());
 						VpvHostStore::DestroyImpl(rs->m_boundImpl);
 					}
 					rs->m_boundImpl = nullptr;
@@ -429,6 +439,9 @@ namespace VpvHostTeardown
 			ImplState* const s = ctx.impl;
 			if (!s)
 				return;
+			VpvDrainEarlyUploadWorker(s);
+			VpvClearAnalysisCaches(s);
+			VpSkeleton::VramUsers::Instance().WithdrawAll(s);
 			s->FlushDejudderHolds();
 			VpvHostInternal::EraseS3RenderParams(s);
 		}

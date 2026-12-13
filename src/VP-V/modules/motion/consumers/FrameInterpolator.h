@@ -116,8 +116,10 @@ namespace Interpolator
 		struct GrainBands { pl_tex half = nullptr, tmp = nullptr, lowA = nullptr, lowB = nullptr; };
 		bool Ensure(pl_tex& tex, pl_tex like);
 		bool EnsureFloat(pl_tex& tex, int w, int h, int components);
-		bool LowBand(const char* description, pl_tex src, pl_tex half, pl_tex tmp, pl_tex low);
-		bool PrepareFallbackLow(int index, bool isB, pl_tex src, pl_tex& lowOut);
+		bool LowBand(const char* description, pl_tex src, pl_tex half, pl_tex tmp, pl_tex low,
+			const int* pxLo = nullptr, const int* pxHi = nullptr);
+		bool PrepareFallbackLow(int index, bool isB, pl_tex src, pl_tex& lowOut,
+			const int* pxLo = nullptr, const int* pxHi = nullptr);
 		bool Plane(const char* description, pl_tex srcA, pl_tex srcB, pl_tex dst, const Motion& motion, float t,
 			const float planeScale[2], const std::string& header, pl_tex lowA, pl_tex lowB);
 		InterpolationPolicy::Grain grain = InterpolationPolicy::Grain::Preserve;

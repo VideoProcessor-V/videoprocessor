@@ -504,7 +504,7 @@ if (idx.x < 33 && idx.y < 33 && idx.z < 33) {
 		{
 			const double d = ra - 0.1;
 			const double ad = (std::min)(std::fabs(d), 400.0);
-			const double p = std::pow(27.13 * ad / (std::max)(400.0 - ad, 1e-12), 1.0 / 0.42);
+			const double p = std::pow(27.13 * ad / (std::max)(400.0 - ad, 1.0 / 32768.0), 1.0 / 0.42);
 			const double v = (std::min)(100.0 / (std::max)(fl, 1e-12) * p, 1e30);
 			return d < 0.0 ? -v : v;
 		}

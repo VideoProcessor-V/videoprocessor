@@ -83,12 +83,12 @@
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1542,
+       1592,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1689,
+       1739,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -128,17 +128,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2697,
+       2725,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2728,
+       2756,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2731,
+       2759,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -179,17 +179,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2697,
+       2725,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2728,
+       2756,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2731,
+       2759,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -208,12 +208,12 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3838,
+       3919,
        "inner->SetExternalFlow(std::move(externalFlow));"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3839,
+       3920,
        "externalFlow.reset();"
       ]
      ],
@@ -315,7 +315,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       707,
+       722,
        "const VpSkeleton::AcquireResult rP0 = memo.Acquire(VpSkeleton::kP0RebaseDecision, req.seq, VpSkeleton::Acquire"
       ]
      ],
@@ -334,7 +334,7 @@
      "evidence": [
       [
        "scaling/rebase/RebaseOwnerFills.cpp",
-       725,
+       740,
        "const VpSkeleton::AcquireResult rP3 = memo.Acquire(VpSkeleton::kP3AnalysisField, targetSeq, VpSkeleton::Acquir"
       ]
      ],
@@ -376,13 +376,13 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       202,
-       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
+       205,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       209,
-       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
+       211,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],
      "kind": "",
@@ -400,17 +400,17 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       271,
+       284,
        "if (!engine.CameraFlowOf(seq, v))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       552,
+       565,
        "if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       729,
+       749,
        "if (engine->CameraSeedFieldOf(s, sf))"
       ]
      ],
@@ -454,8 +454,8 @@
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       95,
-       "if (!ReadP7Slot(pl, seq, r, withBlocks, false))"
+       105,
+       "if (ReadP7Slot(pl, seq, r, withBlocks, false))"
       ]
      ],
      "kind": "",
@@ -478,7 +478,7 @@
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       69,
+       79,
        "VpSkeleton::SlotSet* pf = fl.table->Find(VpSkeleton::kCameraFitField);"
       ]
      ],
@@ -519,8 +519,8 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraSmoother.cpp",
-       398,
-       "VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);"
+       415,
+       "const VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);"
       ]
      ],
      "kind": "",
@@ -561,12 +561,12 @@
      "evidence": [
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1256,
+       1305,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ],
       [
        "control/skeleton/gpu/SkeletonGpuDispatcher.cpp",
-       1380,
+       1429,
        "const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);"
       ]
      ],
@@ -585,8 +585,13 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       96,
-       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
+       104,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, p13Key);"
+      ],
+      [
+       "scaling/rebase/RebasedPlanes.h",
+       109,
+       "VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu)"
       ]
      ],
      "kind": "",
@@ -604,7 +609,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       66,
+       71,
        "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
@@ -643,9 +648,14 @@
      "status": "R",
      "evidence": [
       [
+       "repair/grain_split/GrainSplitVariantOwner.h",
+       490,
+       "crPlane3 = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu, ck);"
+      ],
+      [
        "scaling/rebase/RebasedPlanes.h",
-       96,
-       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
+       104,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, p13Key);"
       ]
      ],
      "kind": "",
@@ -663,7 +673,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       66,
+       71,
        "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
@@ -706,12 +716,12 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       669,
+       871,
        "const GpuInput* p10 = c.Input(VpSkeleton::kP10GrainSplit);"
       ],
       [
        "input/source_analysis/regions/P11CropFill.h",
-       277,
+       310,
        "const VpSkeleton::AcquireResult split = rgb ? VpSkeleton::AcquireResult() : memo.Acquire(VpSkeleton::kP10Grain"
       ]
      ],
@@ -730,7 +740,7 @@
      "evidence": [
       [
        "input/source_analysis/lane/LaneGpuRegionKernel.cpp",
-       735,
+       941,
        "const RegionEvidence::Rect pic = RegionEvidence::PictureOrFrame(c.picture, w, h);"
       ]
      ],
@@ -749,8 +759,13 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       96,
-       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);"
+       104,
+       "r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, p13Key);"
+      ],
+      [
+       "scaling/rebase/RebasedPlanes.h",
+       109,
+       "VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu)"
       ]
      ],
      "kind": "",
@@ -768,7 +783,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       66,
+       71,
        "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
@@ -813,7 +828,7 @@
       ],
       [
        "input/source_analysis/regions/P12CropFill.h",
-       123,
+       138,
        "const VpSkeleton::AcquireResult in11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acq"
       ]
      ],
@@ -1105,7 +1120,7 @@
       ],
       [
        "input/source_analysis/identity/SourceIdPipeline.h",
-       218,
+       221,
        "ClassicalReading c = in.classical;"
       ]
      ],
@@ -1197,7 +1212,7 @@
      "evidence": [
       [
        "repair/grain_split/BandMemoFill.h",
-       493,
+       684,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP1HalfLuma, req.seq, VpSkeleton::AcquireForm::"
       ]
      ],
@@ -1216,7 +1231,7 @@
      "evidence": [
       [
        "scaling/rebase/RebasedPlanes.h",
-       66,
+       71,
        "r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKe"
       ]
      ],
@@ -1275,12 +1290,12 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       135,
+       138,
        "const AcquireResult rp = havePrevSeq ? memo.Acquire(kEdgeMap, prevSeq, AcquireForm::Cpu) : AcquireResult();"
       ],
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       136,
+       139,
        "const AcquireResult re = memo.Acquire(kEdgeMap, sampleSeq, AcquireForm::Cpu);"
       ]
      ],
@@ -1300,12 +1315,12 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       192,
+       195,
        "const AcquireResult p11 = memo.Acquire(kP11RegionBlockStats, sampleSeq, AcquireForm::Cpu);"
       ],
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       211,
+       231,
        "const AcquireResult pp = prevGeomSame ? memo.Acquire(kP11RegionBlockStats, prevSeq, AcquireForm::Cpu) : Acquir"
       ]
      ],
@@ -1324,7 +1339,7 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       181,
+       184,
        "const AcquireResult r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);"
       ]
      ],
@@ -1343,7 +1358,7 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       251,
+       279,
        "const AcquireResult r7 = memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu);"
       ]
      ],
@@ -1382,12 +1397,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       114,
+       115,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ],
       [
        "input/source_analysis/regions/EdgeMapFill.h",
-       187,
+       188,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1464,7 +1479,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       661,
+       990,
        "const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireF"
       ]
      ],
@@ -1483,7 +1498,7 @@
      "evidence": [
       [
        "repair/grain_split/GrainLevelGpu.h",
-       622,
+       951,
        "const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireFor"
       ]
      ],
@@ -1549,13 +1564,13 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       202,
-       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))"
+       205,
+       "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       209,
-       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))"
+       211,
+       "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],
      "kind": "",
@@ -1594,7 +1609,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       2968,
+       3186,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1613,12 +1628,12 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1215,
+       1368,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       2990,
+       3208,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],
@@ -1637,7 +1652,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       385,
+       387,
        "const VpSkeleton::AcquireResult src = m->Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu"
       ]
      ],

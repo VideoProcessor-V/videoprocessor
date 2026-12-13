@@ -1109,14 +1109,31 @@ namespace FastObjects
 		}
 	}
 
+	namespace
+	{
+		bool IsSkeletonDemandOwner(const Vpv::Skeleton::IExternalDemand* demand) noexcept
+		{
+			if (demand == nullptr)
+				return false;
+			if (demand == Vpv::Skeleton::Demand())
+				return true;
+			const Vpv::Hub::ISkeletonModule* mod = dynamic_cast<const Vpv::Hub::ISkeletonModule*>(demand);
+			return mod != nullptr && mod->Name() != nullptr && std::strcmp(mod->Name(), "skeleton") == 0;
+		}
+	}
+
 	void FastObjectHostConnection::WithdrawDemand()
 	{
 		if (declaredHost_ == nullptr)
 			return;
-		if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(declaredHost_))
-			feed->SetChromaAheadWanted(false);
-		if (Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand())
+		Vpv::Skeleton::IExternalDemand* const demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
+		if (demand != nullptr)
 			demand->ClearExternalDemand(declaredHost_, this);
+		if (!IsSkeletonDemandOwner(demand) && declaredChromaDemand_)
+		{
+			if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(declaredHost_))
+				feed->SetChromaAheadWanted(false);
+		}
 		declaredHost_ = nullptr;
 		declaredDemand_ = nullptr;
 		demandInjected_ = false;
@@ -1357,8 +1374,6 @@ namespace FastObjects
 	{
 		if (demand == nullptr || f.host == nullptr)
 			return;
-		if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(f.host))
-			feed->SetChromaAheadWanted(cfg.enableChromaResidual);
 		const uint64_t erasures = demand->ExternalErasures(f.host);
 		if (declaredHost_ == f.host && declaredDemand_ == demand &&
 			declaredErasures_ == erasures && declaredChromaDemand_ == cfg.enableChromaResidual)
@@ -1367,8 +1382,6 @@ namespace FastObjects
 		}
 		if (declaredHost_ != nullptr)
 			WithdrawDemand();
-		if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(f.host))
-			feed->SetChromaAheadWanted(cfg.enableChromaResidual);
 
 		VpSkeleton::ConsumerDecl d;
 		d.id = kConsumerId;
@@ -1390,6 +1403,11 @@ namespace FastObjects
 		demand->SetRaisingExternalDemandWithAhead(
 			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(),
 			std::string("fast objects"), kFastObjAheadNeed, "fast objects");
+		if (!IsSkeletonDemandOwner(demand))
+		{
+			if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(f.host))
+				feed->SetChromaAheadWanted(cfg.enableChromaResidual);
+		}
 		declaredHost_ = f.host;
 		declaredDemand_ = demand;
 		demandInjected_ = (f.demand != nullptr);

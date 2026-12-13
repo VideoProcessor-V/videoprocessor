@@ -14,11 +14,14 @@
 #undef VPV_ANALYSIS_LUMA_DEFINED_NOMINMAX
 #endif
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -185,6 +188,119 @@ struct VpvAnalysisFrameInput : public AnalysisFrameInput
 	VpvAnalysisFrameInput(const AnalysisFrameInput& base)
 		: AnalysisFrameInput(base)
 	{}
+};
+
+// Thread-safe O(1) weak-handle registry mapping queued AnalysisPayload* -> (owning HostT, control-block-checked
+// PayloadT weak_ptr, queued fileNominalRange) without copying or locking raw LibplaceboVideoRenderer* handles.
+// ClearForHost compares `hostKey` directly without calling `host.lock()`, preventing re-entrant self-deadlock if a
+// dying sibling host's destructor invokes ClearForHost while `mu_` is held, and Track uses an adaptive expired-only
+// sweep watermark so live queued payloads are never evicted across > 256 in-flight frames or multiple active hosts.
+template <class HostT, class PayloadT>
+class VpvAnalysisCacheRegistry
+{
+public:
+	void Track(const std::shared_ptr<HostT>& host, const std::shared_ptr<const PayloadT>& payload, uint8_t nominalRange) noexcept
+	{
+		if (!host || !payload)
+			return;
+		try
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			if (reg_.size() >= nextSweep_)
+			{
+				SweepExpiredLocked();
+				nextSweep_ = (std::max)(size_t(32u), reg_.size() * 2u);
+			}
+			Slot slot;
+			slot.hostKey = host.get();
+			slot.host = host;
+			slot.payload = payload;
+			slot.range = nominalRange;
+			reg_[payload.get()] = std::move(slot);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	template <class PtrPayloadT>
+	bool Lookup(const std::shared_ptr<PtrPayloadT>& payload, std::shared_ptr<HostT>& outOwner, uint8_t& outRange) const noexcept
+	{
+		outOwner.reset();
+		outRange = 0u;
+		if (!payload)
+			return false;
+		try
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			const auto it = reg_.find(payload.get());
+			if (it == reg_.end() || it->second.payload.expired() ||
+				it->second.payload.owner_before(payload) || payload.owner_before(it->second.payload))
+			{
+				return false;
+			}
+			outOwner = it->second.host.lock();
+			if (!outOwner)
+				return false;
+			outRange = it->second.range;
+			return true;
+		}
+		catch (...)
+		{
+			outOwner.reset();
+			outRange = 0u;
+			return false;
+		}
+	}
+
+	void ClearForHost(const HostT* host) noexcept
+	{
+		try
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			for (auto it = reg_.begin(); it != reg_.end();)
+			{
+				if (it->second.payload.expired() || it->second.host.expired() || (host && it->second.hostKey == host))
+					it = reg_.erase(it);
+				else
+					++it;
+			}
+			nextSweep_ = (std::max)(size_t(32u), reg_.size() * 2u);
+		}
+		catch (...)
+		{
+		}
+	}
+
+	size_t Size() const noexcept
+	{
+		std::lock_guard<std::mutex> lk(mu_);
+		return reg_.size();
+	}
+
+private:
+	struct Slot
+	{
+		const HostT* hostKey = nullptr;
+		std::weak_ptr<HostT> host;
+		std::weak_ptr<const PayloadT> payload;
+		uint8_t range = 0u;
+	};
+
+	void SweepExpiredLocked() noexcept
+	{
+		for (auto it = reg_.begin(); it != reg_.end();)
+		{
+			if (it->second.payload.expired() || it->second.host.expired())
+				it = reg_.erase(it);
+			else
+				++it;
+		}
+	}
+
+	mutable std::mutex mu_;
+	std::unordered_map<const void*, Slot> reg_;
+	size_t nextSweep_ = 32u;
 };
 
 // Pure non-DV source sample range resolver shared by VpvHostAccess::ImplState::PrepareFrameAnalysis and unit tests.

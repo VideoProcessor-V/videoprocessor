@@ -367,9 +367,15 @@ namespace Hdr10PlusCurve
 				const double beta = kx < 1.0 ? (static_cast<double>(degree) * kx / (1.0 - kx)) : static_cast<double>(degree);
 				const double kxy = (std::min)(kx * (S / D), beta / (beta + 1.0));
 				ky = RampMath::Mix(kxy, ky, u);
-				for (uint8_t i = 1; i < n; ++i)
+				if (kxBasis >= 1.0)
+				{
+					const double p1 = kx > 0.0 ? BezierIntercept(degree, kx, ky) : RampMath::Clamp01((S / D) / degree);
+					for (uint8_t i = 0; i < n; ++i)
+						c.anchors[i] = p1 + (1.0 - p1) * (static_cast<double>(i) / n);
+				}
+				for (uint8_t i = 1; kxBasis < 1.0 && i < n; ++i)
 					c.anchors[i] = RampMath::Mix(1.0, c.anchors[i], u);
-				if (n > 0)
+				if (kxBasis < 1.0 && n > 0)
 				{
 					if (kx > 0.0)
 					{

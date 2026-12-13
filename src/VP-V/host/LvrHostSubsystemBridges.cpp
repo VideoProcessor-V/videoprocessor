@@ -61,6 +61,49 @@ namespace
 	}
 }
 
+void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept;
+
+namespace
+{
+	using HostAnalysisCacheRegistry = VpvAnalysisCacheRegistry<
+		VpvHostAccess::ImplState,
+		void>;
+
+	HostAnalysisCacheRegistry& AnalysisCacheRegistry()
+	{
+		static HostAnalysisCacheRegistry reg;
+		return reg;
+	}
+}
+
+void VpvSyncEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept
+{
+	const bool active = !s.pipelineSlots.OriginalPathway() && s.EarlyActive() && s.earlyUpload != nullptr;
+	if (active)
+		s.earlyUpload->SyncVramDeclaration(&s, true);
+	else
+		EarlyUpload::ReleaseVramDeclaration(&s);
+}
+
+void VpvCloseEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept
+{
+	VpvDrainEarlyUploadWorker(&s);
+	EarlyUpload::ReleaseVramDeclaration(&s);
+}
+
+void VpvTrackAnalysisCache(
+	const std::shared_ptr<VpvHostAccess::ImplState>& host,
+	const std::shared_ptr<const void>& cache,
+	uint8_t nominalRange) noexcept
+{
+	AnalysisCacheRegistry().Track(host, cache, nominalRange);
+}
+
+void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept
+{
+	AnalysisCacheRegistry().ClearForHost(host);
+}
+
 // ImplState member bodies owned by this subsystem-bridges TU
 #include <VP-V/modules/input/capture/CaptureImpl.inl>
 
@@ -126,9 +169,12 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 	}
 	if (!state.dolbyVisionTunnel)
 	{
+		uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+		std::shared_ptr<ImplState> cacheOwner;
+		if (!AnalysisCacheRegistry().Lookup(cache, cacheOwner, queuedNominalRange))
+			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
 		struct ActiveImplCandidate
 		{
-			LibplaceboVideoRenderer* renderer = nullptr;
 			bool originalPathway = true;
 			bool havePublished = false;
 			std::string sourceRange;
@@ -137,6 +183,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 			uint64_t currentFormatKey = 0;
 		};
 		std::vector<ActiveImplCandidate> candidates;
+		size_t matchedIdx = ~size_t(0);
 		{
 			std::lock_guard<std::mutex> storeLock(VpvHostStore::StoreMutex());
 			candidates.reserve(VpvHostStore::ImplMap().size());
@@ -145,7 +192,6 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 				if (!kv.second)
 					continue;
 				ActiveImplCandidate c;
-				c.renderer = kv.second->ownerRenderer;
 				{
 					std::lock_guard<std::mutex> pubLock(kv.second->publishedVpvMutex);
 					c.havePublished = kv.second->publishedVpvAvailable;
@@ -158,33 +204,15 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 				c.drawNominalRange = kv.second->publishedDrawFileNominalRange.load(std::memory_order_acquire);
 				c.currentGen = kv.second->publishedFrameGeneration.load(std::memory_order_acquire);
 				c.currentFormatKey = kv.second->publishedFormatKey.load(std::memory_order_acquire);
+				if (cacheOwner && kv.second == cacheOwner)
+					matchedIdx = candidates.size();
 				candidates.push_back(std::move(c));
 			}
 		}
-		const ActiveImplCandidate* matched = nullptr;
-		uint8_t queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		for (const ActiveImplCandidate& c : candidates)
-		{
-			if (!c.renderer)
-				continue;
-			std::lock_guard<std::mutex> qLock(c.renderer->m_queueMutex);
-			for (const auto& entry : c.renderer->m_frameQueue)
-			{
-				if (entry.analysis == cache)
-				{
-					matched = &c;
-					if (const RendererState* rs = VpvHostStore::FindRenderer(c.renderer))
-					{
-						const auto metaIt = rs->m_frameMeta.find(entry.sourceSequence);
-						if (metaIt != rs->m_frameMeta.end() && metaIt->second.fileFrame)
-							queuedNominalRange = metaIt->second.fileNominalRange;
-					}
-					break;
-				}
-			}
-			if (matched)
-				break;
-		}
+		if (matchedIdx == ~size_t(0))
+			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
+		const ActiveImplCandidate* matched =
+			matchedIdx < candidates.size() ? &candidates[matchedIdx] : nullptr;
 		if (!matched)
 		{
 			if (candidates.size() == 1)

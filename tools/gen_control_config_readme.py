@@ -52,8 +52,8 @@ def describe(expr):
     parts = []
     for m in re.finditer(r"IsChoice\(value,\s*\{([^}]*)\}\)", expr):
         parts.append("choice: " + ", ".join(re.findall(r'"([^"]*)"', m.group(1))))
-    for m in re.finditer(r"IsNumberInRange\(\w+,\s*([-\w.]+),\s*([-\w.]+)\)", expr):
-        parts.append("number %s..%s" % (m.group(1), m.group(2)))
+    for m in re.finditer(r"IsNumberInRange\(\w+,\s*([-\w.]+),\s*([-\w.]+)(?:,\s*(true|false))?\)", expr):
+        parts.append("number %s..%s%s" % (m.group(1), "<" if m.group(3) == "false" else "", m.group(2)))
     for m in re.finditer(r"ParseInteger\(\w+,\s*([-\w.]+),\s*([-\w.]+),", expr):
         parts.append("integer %s..%s" % (m.group(1), m.group(2)))
     if "IsBoolean(" in expr:

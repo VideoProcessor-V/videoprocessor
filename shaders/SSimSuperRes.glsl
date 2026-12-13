@@ -45,6 +45,8 @@
 #define Luma(rgb)   dot(rgb*rgb, vec3(0.2126, 0.7152, 0.0722))
 
 vec4 hook() {
+    if (abs(input_size[axis] - HOOKED_size[axis]) < 0.5)
+        return vec4(textureLod(HOOKED_raw, HOOKED_pos, 0.0).rgb * HOOKED_mul, 0.0);
     float eff_sz = min(input_size[axis], HOOKED_size[axis]);
     float low  = ceil((HOOKED_pos[axis] - taps/eff_sz) * HOOKED_size[axis] - offset[axis] - 0.5);
     float high = floor((HOOKED_pos[axis] + taps/eff_sz) * HOOKED_size[axis] - offset[axis] - 0.5);
@@ -89,6 +91,8 @@ vec4 hook() {
 #define Luma(rgb)   dot(rgb*rgb, vec3(0.2126, 0.7152, 0.0722))
 
 vec4 hook() {
+    if (abs(input_size[axis] - LOWRES_size[axis]) < 0.5)
+        return vec4(textureLod(LOWRES_raw, LOWRES_pos, 0.0).rgb * LOWRES_mul, max(LOWRES_texOff(0).a, 5e-7));
     float eff_sz = min(input_size[axis], LOWRES_size[axis]);
     float low  = ceil((LOWRES_pos[axis] - taps/eff_sz) * LOWRES_size[axis] - offset[axis] - 0.5);
     float high = floor((LOWRES_pos[axis] + taps/eff_sz) * LOWRES_size[axis] - offset[axis] - 0.5);

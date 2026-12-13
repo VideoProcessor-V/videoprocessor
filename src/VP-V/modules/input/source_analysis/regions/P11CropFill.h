@@ -814,7 +814,7 @@ namespace Vpv
 					outReason = "P11 CPU: readback in flight";
 					return false;
 				}
-				if (ring_->WasFailed(seq))
+				if (ring_->WasFailed(seq, epoch_))
 				{
 					outReason = "P11 CPU: readback device failed";
 					return false;

@@ -27,6 +27,13 @@
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 
+void VpvSyncEarlyUploadVram(VpvHostAccess::ImplState& s) noexcept;
+void VpvTrackAnalysisCache(
+	const std::shared_ptr<VpvHostAccess::ImplState>& host,
+	const std::shared_ptr<const void>& cache,
+	uint8_t nominalRange) noexcept;
+void VpvClearAnalysisCaches(const VpvHostAccess::ImplState* host) noexcept;
+
 namespace
 {
 	using VpvHostInternal::AlphaSourceFormatKey;
@@ -61,7 +68,9 @@ namespace
 	struct NativeRgbEarlyUploadWorker
 	{
 		std::mutex mu;
+		std::condition_variable idleCv;
 		std::deque<NativeRgbEarlyUploadJob> queue;
+		const VpvHostAccess::ImplState* activeImpl = nullptr;
 		std::thread thread;
 		bool running = false;
 
@@ -95,9 +104,7 @@ namespace
 			}
 			std::shared_ptr<void> uploaded(
 				job.impl->earlyUpload->Upload(job.frame->GetData(), job.rowBytes, job.height));
-			const uint64_t allocBytes = static_cast<uint64_t>(job.impl->earlyUpload->AllocatedBytes());
-			if (allocBytes > 0)
-				VpSkeleton::VramUsers::Instance().DeclareFixed(job.impl.get(), VpSkeleton::kUserEarlyUpload, allocBytes);
+			VpvSyncEarlyUploadVram(*job.impl);
 			return uploaded;
 		});
 	}
@@ -109,14 +116,20 @@ namespace
 		{
 			if (w->queue.empty())
 			{
+				w->activeImpl = nullptr;
 				w->running = false;
+				w->idleCv.notify_all();
 				return;
 			}
 			NativeRgbEarlyUploadJob job = std::move(w->queue.front());
 			w->queue.pop_front();
+			w->activeImpl = job.impl.get();
 			lk.unlock();
 			RunNativeRgbUploadJob(job);
+			job = NativeRgbEarlyUploadJob{};
 			lk.lock();
+			w->activeImpl = nullptr;
+			w->idleCv.notify_all();
 		}
 	}
 
@@ -126,6 +139,12 @@ namespace
 			return;
 		const std::shared_ptr<NativeRgbEarlyUploadWorker>& w = NativeRgbUploadWorker();
 		std::unique_lock<std::mutex> lk(w->mu);
+		if (!job.impl || !job.impl->EarlyActive() || !job.impl->earlyUpload || !job.impl->earlyUpload->IsOpen())
+		{
+			lk.unlock();
+			job.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
+			return;
+		}
 		w->queue.push_back(std::move(job));
 		if (w->running)
 			return;
@@ -138,14 +157,68 @@ namespace
 		}
 		catch (...)
 		{
+			w->activeImpl = nullptr;
 			w->running = false;
 			std::deque<NativeRgbEarlyUploadJob> drained;
 			drained.swap(w->queue);
+			w->idleCv.notify_all();
 			lk.unlock();
 			for (const NativeRgbEarlyUploadJob& pending : drained)
 				pending.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
 		}
 	}
+}
+
+void VpvDrainEarlyUploadWorker(const VpvHostAccess::ImplState* target) noexcept
+{
+	if (!target)
+		return;
+	try
+	{
+		const auto& w = NativeRgbUploadWorker();
+		std::unique_lock<std::mutex> lk(w->mu);
+		for (;;)
+		{
+			std::deque<NativeRgbEarlyUploadJob> purged;
+			for (auto it = w->queue.begin(); it != w->queue.end();)
+			{
+				if (it->impl.get() == target)
+				{
+					purged.push_back(std::move(*it));
+					it = w->queue.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
+			if (!purged.empty())
+			{
+				lk.unlock();
+				for (const auto& p : purged)
+				{
+					if (p.handoff)
+						p.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
+				}
+				purged.clear();
+				lk.lock();
+				continue;
+			}
+			if (w->activeImpl == target && w->thread.get_id() != std::this_thread::get_id())
+			{
+				w->idleCv.wait(lk, [&w, target]() { return w->activeImpl != target; });
+				continue;
+			}
+			break;
+		}
+	}
+	catch (...)
+	{
+	}
+}
+
+namespace
+{
 
 	template <typename QueuedFrameT>
 	FrameAnalysis::Rect ResolveArrivalPictureRect(
@@ -234,6 +307,7 @@ void VpvHostAccess::OnQueueFlush(
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
+	VpvClearAnalysisCaches(s);
 	s->lowLatencyDiscontinuityPending.store(true, std::memory_order_release);
 	s->lastLowLatencyRepeatVsyncs.store(0u, std::memory_order_release);
 	{
@@ -552,6 +626,8 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 	ImplState* const s = sHold.get();
 	if (!s)
 		return;
+	VpvTrackAnalysisCache(sHold, queued.analysis,
+		meta.fileFrame ? meta.fileNominalRange : FileFrameTiming::kNominalRangeUnknown);
 
 	// Native RGB formats (R10b / R10l / ARGB_8BIT / BGRA_8BIT) bypass Bill's conversion thread
 	// because IsNativeRgbUpload is true. When VP-V native_rgb_ingest is enabled, attach a RawRgb
@@ -696,6 +772,8 @@ void VpvHostAccess::OnConvertedPublished(
 				const auto it = rs->m_frameMeta.find(sequence);
 				if (it != rs->m_frameMeta.end())
 					analysedMeta = it->second;
+				VpvTrackAnalysisCache(sHold, entry.analysis,
+					analysedMeta.fileFrame ? analysedMeta.fileNominalRange : FileFrameTiming::kNominalRangeUnknown);
 				analyse = true;
 			}
 			break;
@@ -782,7 +860,8 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	if (originalPathway)
 		return;
 	RendererState& rs = VpvHostStore::RendererOf(r);
-	ImplState* s = rs.FindImpl();
+	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+	ImplState* s = sHold.get();
 	if (!s)
 		return;
 	const size_t futureCount = r.m_frameQueue.size() > 1 ? r.m_frameQueue.size() - 1 : 0;
@@ -794,6 +873,16 @@ void VpvHostAccess::CollectPreviewAhead(LibplaceboVideoRenderer& r)
 	s->queuedAheadCounts[(std::min)(futureCount, size_t{ 9 })].fetch_add(
 		1,
 		std::memory_order_relaxed);
+	for (const auto& qf : r.m_frameQueue)
+	{
+		if (qf.cadenceRepeat || !qf.analysis)
+			continue;
+		const auto mIt = rs.m_frameMeta.find(qf.sourceSequence);
+		VpvTrackAnalysisCache(sHold, qf.analysis,
+			(mIt != rs.m_frameMeta.end() && mIt->second.fileFrame)
+				? mIt->second.fileNominalRange
+				: FileFrameTiming::kNominalRangeUnknown);
+	}
 
 	MotionAhead::CollectQueueAhead(s, r.m_frameQueue, rs.m_motionAheadFrames);
 	if (r.m_frameQueue.size() >= 2)
@@ -1250,6 +1339,7 @@ void VpvHostAccess::OnFrameDequeued(
 			try
 			{
 				const auto tmpCache = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::AnalysisPayload>();
+				VpvTrackAnalysisCache(sHold, tmpCache, s->drawFileNominalRange);
 				const int rawRangeOvr = s->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
 				const AnalysisLumaRange analysisRangeOvr =
 					rawRangeOvr == 2 ? AnalysisLumaRange::Full :

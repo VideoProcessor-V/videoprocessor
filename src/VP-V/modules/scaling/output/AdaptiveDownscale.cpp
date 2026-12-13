@@ -379,7 +379,8 @@ if (q.x < size.x && q.y < size.y) {
             float yU = dot(texelFetch(faithful, clamp(q + ivec2( 0,-1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
             float yD = dot(texelFetch(faithful, clamp(q + ivec2( 0, 1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
             vec2 grad = vec2((yR - yL) / max(2.0 * src_per_dst.x, 1e-3), (yD - yU) / max(2.0 * src_per_dst.y, 1e-3));
-            float veff = hb_normal_projected_velocity(mv, grad, mw_sigma_grad);
+            vec2 mv_base = mv * (mw_src_size / max(mw_crop.zw, vec2(1e-6)));
+            float veff = hb_normal_projected_velocity(mv_base, grad, mw_sigma_grad);
             float ps = hb_phase_shimmer_survival(veff) * hb_shutter_mtf_envelope(veff, mw_shutter_duty, mw_crit_freq);
             float fl_m = clamp(mw_floor_raw, 0.0, 1.0);
             menv = clamp(fl_m + (menv - fl_m) * ps, 0.0, 1.0);
@@ -751,6 +752,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			motion = Motion();
 			motionFreshForFrame = false;
 		}
+		if (!keepFreshExternal) framePendingMeasure = false;
 		gpu = nullptr;
 		active = false;
 		blendHalfFloatPicture = false;
@@ -819,6 +821,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 
 	void Module::SetFrame(const Settings& value, uint64_t sourceSequence, float seconds)
 	{
+		if (framePendingMeasure) { grainField = {}; grainLevel = {}; motion = {}; ClearFreshExternal(); }
+		framePendingMeasure = true;
+		active = false;
 		settings = value;
 		sequence = sourceSequence;
 		static GeneralRate::FallbackNotice fallback;   // fixed-constant batch B7 2026-10-18: logged
@@ -846,13 +851,17 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 	pl_hook_res Module::Measuring(const pl_hook_params* p)
 	{
 		const pl_hook_res unchanged = Unchanged(p);
+		framePendingMeasure = false;
+		if (p && p->gpu && gpu && gpu != p->gpu) ForgetGpuHandles(true);
+		if (p && p->gpu) gpu = p->gpu;
 		active = false;
 		upscaleRatio = 0;
 		motionState = MotionState::Off;   // set again by UpdateMotionMap when the measure runs
 		motionFloorUsed = false;           // FIX1: set again by the blend (a frame it skips leaves no stale floor)
 		motionFloorCause.clear();
 		edgeMapStatus.clear();            // set again when the measure reads its edge map (CB-18 S3)
-		if (!p->tex)
+		struct FG { Module& m; ~FG() { if (!m.active) m.ClearFreshExternal(); } } fg{ *this };
+		if (!p || !p->tex)
 			return unchanged;
 		float sx0 = std::fmin(p->src_rect.x0, p->src_rect.x1), sx1 = std::fmax(p->src_rect.x0, p->src_rect.x1);
 		float sy0 = std::fmin(p->src_rect.y0, p->src_rect.y1), sy1 = std::fmax(p->src_rect.y0, p->src_rect.y1);
@@ -875,9 +884,6 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		// renderer's NATIVE_CROPPED.h > POSTKERNEL.h); and this picture too.
 		else if (!sourceDownscales || !(sy1 - sy0 > static_cast<float>(dh) + 0.5f || sx1 - sx0 > static_cast<float>(dw) + 0.5f))   // either axis (audit 2026-10-16)
 			return unchanged;
-		if (gpu && gpu != p->gpu)
-			ForgetGpuHandles(/*keepFreshExternal=*/true);
-		gpu = p->gpu;
 		pl_tex base = p->tex;
 		if (ratio == 2)
 		{
@@ -1365,10 +1371,13 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 	pl_hook_res Module::Blending(const pl_hook_params* p)
 	{
 		const pl_hook_res unchanged = Unchanged(p);
+		struct FG { Module& m; ~FG() { m.ClearFreshExternal(); } } fg{ *this };
+		if (!p) return unchanged;
+		if (p->gpu && gpu && gpu != p->gpu) { ForgetGpuHandles(false); gpu = p->gpu; return unchanged; }
 		// The image is the destination rectangle's size; libplacebo may hand a
 		// larger pooled texture, and POST_KERNEL may not be resized.
 		const int w = std::abs(p->dst_rect.x1 - p->dst_rect.x0), h = std::abs(p->dst_rect.y1 - p->dst_rect.y0);
-		if (!active || !p->tex || !faithful || (gpu && gpu != p->gpu) || w != faithful->params.w || h != faithful->params.h ||
+		if (!active || !p->tex || !faithful || w != faithful->params.w || h != faithful->params.h ||
 			p->tex->params.w < w || p->tex->params.h < h)
 			return unchanged;
 		pl_tex out = p->get_tex(p->priv, w, h);

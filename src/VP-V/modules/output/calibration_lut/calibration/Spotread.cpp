@@ -339,7 +339,15 @@ namespace Calibration
 			AppendTranscript(pending);
 		terminal.Clear();
 		recent.clear();
-		promptLatched.clear();
+		// Real Windows ConPTY can deliver line 1 ("Place instrument on spot to be measured,")
+		// before the trailing key-waiting line ("Hit ESC or Q to exit, any other key to take a reading:").
+		// If Read() sent a key before the tail arrived, keep suppressing only non-header tail lines of
+		// that same prompt while immediately re-arming on a new prompt header or any calibration prompt.
+		if (promptLatched == "ready" && !readyPromptComplete)
+			promptLatched = "ready_tail";
+		else
+			promptLatched.clear();
+		readyPromptComplete = false;
 	}
 
 	void SpotreadParser::Reset()
@@ -348,6 +356,7 @@ namespace Calibration
 		transcript.clear();
 		recent.clear();
 		calibrationPending = false;
+		readyPromptComplete = false;
 		promptLatched.clear();
 	}
 
@@ -372,6 +381,11 @@ namespace Calibration
 				return PromptKind::Ready;
 			return PromptKind::None;
 		}
+
+		bool HasReadyPromptTail(const std::string& lower)
+		{
+			return Contains(lower, "to take a reading") || lower.find(':') != std::string::npos;
+		}
 	}
 
 	void SpotreadParser::ClassifyLine(const std::string& rawLine, std::vector<SpotreadEvent>& out)
@@ -390,6 +404,7 @@ namespace Calibration
 			e.xyz = xyz;
 			out.push_back(e);
 			promptLatched.clear();
+			readyPromptComplete = false;
 			recent.clear();
 			return;
 		}
@@ -430,6 +445,7 @@ namespace Calibration
 			e.kind = SpotreadEventKind::CalibrationComplete;
 			out.push_back(e);
 			calibrationPending = false;
+			readyPromptComplete = false;
 			promptLatched.clear();
 			recent.clear();
 			return;
@@ -450,6 +466,7 @@ namespace Calibration
 				SpotreadErrorKind::TooDark : SpotreadErrorKind::Misread;
 			out.push_back(e);
 			promptLatched.clear();
+			readyPromptComplete = false;
 			recent.clear();
 			return;
 		}
@@ -485,10 +502,18 @@ namespace Calibration
 		const std::string latch = kind == PromptKind::Ready ? "ready" : "calibration";
 		if (promptLatched == latch)
 		{
+			if (kind == PromptKind::Ready && HasReadyPromptTail(window))
+				readyPromptComplete = true;
+			if (!includePending) recent.clear();
+			return;
+		}
+		if (promptLatched == "ready_tail" && kind == PromptKind::Ready && !Contains(window, "spot to be measured"))
+		{
 			if (!includePending) recent.clear();
 			return;
 		}
 		promptLatched = latch;
+		readyPromptComplete = (kind == PromptKind::Ready) && HasReadyPromptTail(window);
 		SpotreadEvent e;
 		if (kind == PromptKind::Calibration)
 		{

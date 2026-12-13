@@ -4,6 +4,7 @@
 #include <VP-V/modules/input/capture/EarlyUpload.h>
 #include <VP-V/modules/input/capture/EarlyUploadBudget.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/core/vprenderer/EarlyUploadPolicy.h>
 #include <DebugLog.h>
 
@@ -156,6 +157,47 @@ size_t EarlyUpload::AllocatedBytes() const
 			total += e.rowBytes * static_cast<size_t>(e.height);
 	}
 	return total;
+}
+
+namespace
+{
+	std::mutex& EarlyUploadVramSyncMu()
+	{
+		static std::mutex m;
+		return m;
+	}
+}
+
+void EarlyUpload::SyncVramDeclaration(const void* owner, bool active) const noexcept
+{
+	if (!owner)
+		return;
+	try
+	{
+		std::lock_guard<std::mutex> lk(EarlyUploadVramSyncMu());
+		const uint64_t bytes = (active && IsOpen()) ? static_cast<uint64_t>(AllocatedBytes()) : 0u;
+		if (bytes > 0u)
+			VpSkeleton::VramUsers::Instance().DeclareFixed(owner, VpSkeleton::kUserEarlyUpload, bytes);
+		else
+			VpSkeleton::VramUsers::Instance().Release(owner, VpSkeleton::kUserEarlyUpload);
+	}
+	catch (...)
+	{
+	}
+}
+
+void EarlyUpload::ReleaseVramDeclaration(const void* owner) noexcept
+{
+	if (!owner)
+		return;
+	try
+	{
+		std::lock_guard<std::mutex> lk(EarlyUploadVramSyncMu());
+		VpSkeleton::VramUsers::Instance().Release(owner, VpSkeleton::kUserEarlyUpload);
+	}
+	catch (...)
+	{
+	}
 }
 
 std::string EarlyUpload::EmergencyLatchReason() const

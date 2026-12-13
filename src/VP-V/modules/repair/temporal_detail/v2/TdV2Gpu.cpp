@@ -3910,6 +3910,83 @@ namespace Gpu
 		const int cellGx8 = Detail::GroupsFor(cw, 8);
 		const int cellGy8 = Detail::GroupsFor(ch, 8);
 
+		// P1-05: Hoist bandRingActive (with backing-slot EnsureTex readiness), preserveWarpedAnchorForKalman, and
+		// ringWarpCommutatorSafe above Pass 1A so u_band_ring_ref_mask sets (1 << rk) iff Pass 1B serves rk from bandRing_.
+		bool bandRingReady = cfg_.enableBandRingCache && (cfg_.sourceBits >= 8 && cfg_.sourceBits <= 16) &&
+			(PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
+			(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
+		if (bandRingReady)
+		{
+			for (BandRingSlot& s : bandRing_)
+			{
+				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
+				                s.compact != compactBands || s.norm16 != useNorm16Bands || s.topSigma != effTopSigma ||
+				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
+				{
+					s.valid = false; s.srcTex = nullptr; s.seq = 0; s.sourceBits = 0;
+				}
+				const bool okTex = compactBands
+					? (Detail::EnsureTex(gpu, s.mhTex, w, h, fmtBandRG, true, true, false, false) &&
+					   Detail::EnsureTex(gpu, s.ld3Tex, wHalf, hHalf, fmtBandRG, true, true, false, false))
+					: Detail::EnsureTex(gpu, s.fullTex, w, h, fmtRGBA32, true, true, false, false);
+				if (!okTex) { bandRingReady = false; break; }
+			}
+		}
+		const bool bandRingActive = bandRingReady;
+		const bool preserveWarpedAnchorForKalman =
+			(effTopSigma > 0.0) && p.isConfirmedPeak && cfg_.enableAnchoredCarry &&
+			cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
+			p.anchoredCarryRefIdx >= 0 && p.anchoredCarryRefIdx < K;
+		auto ringWarpCommutatorSafe = [&](const ActiveRefSpec& r) -> bool
+		{
+			if (r.cpuMotionOverriddenByPrepacked) return false;
+			const bool hasPrepackedTex = (p.motionVecTex != nullptr || p.motionMetaTex != nullptr);
+			if (hasPrepackedTex && r.motion != nullptr) return false;
+			const bool prepackedGpuOnly = (r.motion == nullptr) && hasPrepackedTex;
+			if (r.cameraHomography.valid)
+			{
+				const double h8 = r.cameraHomography.h[8];
+				if (!std::isfinite(h8) || std::fabs(h8) <= kHomographyDenominatorFloor) return false;
+				const double invH8 = 1.0 / h8;
+				const double h0 = r.cameraHomography.h[0] * invH8, h1 = r.cameraHomography.h[1] * invH8;
+				const double h2 = r.cameraHomography.h[2] * invH8, h3 = r.cameraHomography.h[3] * invH8;
+				const double h4 = r.cameraHomography.h[4] * invH8, h5 = r.cameraHomography.h[5] * invH8;
+				const double h6 = r.cameraHomography.h[6] * invH8, h7 = r.cameraHomography.h[7] * invH8;
+				if (!std::isfinite(h0) || !std::isfinite(h1) || !std::isfinite(h2) || !std::isfinite(h3) ||
+				    !std::isfinite(h4) || !std::isfinite(h5) || !std::isfinite(h6) || !std::isfinite(h7))
+					return false;
+				if (prepackedGpuOnly)
+				{
+					const double strain = (std::max)({ std::fabs(h0 - 1.0), std::fabs(h4 - 1.0),
+						std::fabs(h1), std::fabs(h3), std::fabs(h6) * static_cast<double>(w), std::fabs(h7) * static_cast<double>(h) });
+					return std::isfinite(strain) && (strain <= (1.0 / 16.0));
+				}
+				if (std::fabs(h6) * static_cast<double>(w) + std::fabs(h7) * static_cast<double>(h) > 0.0) return false;
+				if (std::fabs(h0 - 1.0) > 1e-6 || std::fabs(h1) > 1e-6 || std::fabs(h2) > 1e-6 ||
+				    std::fabs(h3) > 1e-6 || std::fabs(h4 - 1.0) > 1e-6 || std::fabs(h5) > 1e-6)
+					return false;
+			}
+			if (prepackedGpuOnly) return true;
+			if (r.motion == nullptr || !r.motion->IsWellFormed(cw, ch)) return false;
+			for (size_t i = 0; i < numCells; ++i)
+				if (r.motion->valid[i] == 0u || !std::isfinite(r.motion->vx[i]) || !std::isfinite(r.motion->vy[i]) ||
+				    std::fabs(r.motion->vx[i]) > 1e-6 || std::fabs(r.motion->vy[i]) > 1e-6)
+					return false;
+			return true;
+		};
+		int ringMaskBits = 0;
+		if (bandRingActive)
+		{
+			for (int rk = 0; rk < K; ++rk)
+			{
+				const ActiveRefSpec& r = refSpecs[static_cast<size_t>(rk)];
+				if (!r.useGpuCarry && !(preserveWarpedAnchorForKalman && rk == p.anchoredCarryRefIdx) &&
+				    r.cleanSeq != kInvalidBandRingSeq && r.gpuCleanTex != nullptr && r.gpuCleanTex != inRefCleanTex_ &&
+				    ringWarpCommutatorSafe(r))
+					ringMaskBits |= (1 << rk);
+			}
+		}
+
 		// ---- PASS 1A: Camera-Relative Motion Gate + C^1 Trajectory Silhouette Dilation + C^1 FB Occlusion Gate (Pass 4) ----
 		pl_tex activeMotionGate = sc.motionGate;
 		{
@@ -3953,43 +4030,6 @@ namespace Gpu
 				VpvGpu::Sampled("fast_object_mask", fastObjBind),
 				VpvGpu::Storage("motion_gate", activeMotionGate)
 			};
-			const bool ringActiveMg = cfg_.enableBandRingCache && (cfg_.sourceBits >= 8 && cfg_.sourceBits <= 16) &&
-				(PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
-				(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
-			int ringMaskBits = 0;
-			if (ringActiveMg)
-			{
-				for (int rk = 0; rk < K; ++rk)
-				{
-					const ActiveRefSpec& r = refSpecs[static_cast<size_t>(rk)];
-					if (r.useGpuCarry || r.cpuMotionOverriddenByPrepacked || r.cleanSeq == kInvalidBandRingSeq || r.gpuCleanTex == nullptr || r.gpuCleanTex == inRefCleanTex_)
-						continue;
-					bool commOk = false;
-					if (r.cameraHomography.valid)
-					{
-						const double h8 = r.cameraHomography.h[8];
-						if (std::isfinite(h8) && std::fabs(h8) > kHomographyDenominatorFloor)
-						{
-							const double invH8 = 1.0 / h8;
-							const double st = (std::max)({
-								std::fabs(r.cameraHomography.h[0] * invH8 - 1.0),
-								std::fabs(r.cameraHomography.h[4] * invH8 - 1.0),
-								std::fabs(r.cameraHomography.h[1] * invH8),
-								std::fabs(r.cameraHomography.h[3] * invH8),
-								std::fabs(r.cameraHomography.h[6] * invH8) * static_cast<double>(w),
-								std::fabs(r.cameraHomography.h[7] * invH8) * static_cast<double>(h) });
-							commOk = std::isfinite(st) && (st <= (1.0 / 16.0));
-						}
-					}
-					else if (r.motion == nullptr && !r.cpuMotionOverriddenByPrepacked &&
-					         (p.motionVecTex != nullptr || p.motionMetaTex != nullptr))
-					{
-						commOk = true;
-					}
-					if (commOk)
-						ringMaskBits |= (1 << rk);
-				}
-			}
 			const float uBandRingRefMask = static_cast<float>(ringMaskBits);
 			const float uEnableEvidenceMotionGate = cfg_.enableEvidenceMotionGate ? 1.0f : 0.0f;
 			pl_shader_var v[14] = {
@@ -4183,35 +4223,7 @@ namespace Gpu
 
 		// B2 + Speedup #3 + Stage 4: TRUE pre-warp 4-slot (DelayBudget::kDesignDepth) decoded-frame band ring cache
 		// with sourceBits verification, bound-slot protection, and GPU-resident non-finite flag.
-		const bool bandRingActive = cfg_.enableBandRingCache && (PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
-			(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
-		if (bandRingActive)
-		{
-			for (BandRingSlot& s : bandRing_)
-			{
-				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
-				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
-				                s.topSigma != effTopSigma ||
-				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
-				{
-					s.valid = false;
-					s.srcTex = nullptr;
-					s.seq = 0;
-					s.sourceBits = 0;
-				}
-				// Pre-ensure backing textures across all kBandRingSlots (4) slots so AllocatedPersistentLumaVramBytes
-				// matches EstimatedPersistentVramBytes 1:1 on the first active frame (zero lazy-allocation VRAM drift).
-				if (compactBands)
-				{
-					(void)Detail::EnsureTex(gpu, s.mhTex, w, h, fmtBandRG, true, true, false, false);
-					(void)Detail::EnsureTex(gpu, s.ld3Tex, wHalf, hHalf, fmtBandRG, true, true, false, false);
-				}
-				else
-				{
-					(void)Detail::EnsureTex(gpu, s.fullTex, w, h, fmtRGBA32, true, true, false, false);
-				}
-			}
-		}
+
 		int boundRingSlotForCur = -1;
 		int boundRingSlotForRef[kMaxGpuRefs] = { -1, -1, -1 };
 		struct BandRingRenderGuard
@@ -4273,7 +4285,8 @@ namespace Gpu
 				for (int i = 0; i < kBandRingSlots; ++i)
 				{
 					if (bandRing_[i].valid && bandRing_[i].srcTex == rs.gpuCleanTex &&
-					    bandRing_[i].seq == rs.cleanSeq && bandRing_[i].sourceBits == cfg_.sourceBits)
+					    bandRing_[i].seq == rs.cleanSeq && bandRing_[i].sourceBits == cfg_.sourceBits &&
+					    bandRing_[i].topSigma == effTopSigma)
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -4490,79 +4503,8 @@ namespace Gpu
 		const size_t shmemWarp = (24u * 25u + 33u) * sizeof(float);
 		int curFlagsSlot = 0;
 
-		// C22 / AUD-06 / SEAM-10: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
-		// Pre-warp bandRing_ commutator guard:
-		//  - When CPU CellMotionField is provided (r.motion != nullptr): require exact zero-shift identity across all valid cells (AUD-06).
-		//  - When prepacked GPU motion atlas is provided without CPU motion (r.motion == nullptr): allow bandRing_ when homography strain
-		//    <= 1/16 and rely on kPass1MotionGate's per-cell shear commutator veto via u_band_ring_ref_mask (M4-06).
-		auto ringWarpCommutatorSafe = [&](const ActiveRefSpec& r) -> bool
-		{
-			if (r.cpuMotionOverriddenByPrepacked)
-				return false;
-			const bool hasPrepackedTex = (p.motionVecTex != nullptr || p.motionMetaTex != nullptr);
-			if (hasPrepackedTex && r.motion != nullptr)
-				return false;
-			const bool prepackedGpuOnly = (r.motion == nullptr) && hasPrepackedTex;
-			if (r.cameraHomography.valid)
-			{
-				const double h8 = r.cameraHomography.h[8];
-				if (!std::isfinite(h8) || std::fabs(h8) <= kHomographyDenominatorFloor)
-					return false;
-				const double invH8 = 1.0 / h8;
-				const double h0 = r.cameraHomography.h[0] * invH8;
-				const double h1 = r.cameraHomography.h[1] * invH8;
-				const double h2 = r.cameraHomography.h[2] * invH8;
-				const double h3 = r.cameraHomography.h[3] * invH8;
-				const double h4 = r.cameraHomography.h[4] * invH8;
-				const double h5 = r.cameraHomography.h[5] * invH8;
-				const double h6 = r.cameraHomography.h[6] * invH8;
-				const double h7 = r.cameraHomography.h[7] * invH8;
-				if (!std::isfinite(h0) || !std::isfinite(h1) || !std::isfinite(h2) ||
-				    !std::isfinite(h3) || !std::isfinite(h4) || !std::isfinite(h5) ||
-				    !std::isfinite(h6) || !std::isfinite(h7))
-				{
-					return false;
-				}
-				if (prepackedGpuOnly)
-				{
-					const double strain = (std::max)({
-						std::fabs(h0 - 1.0), std::fabs(h4 - 1.0),
-						std::fabs(h1), std::fabs(h3),
-						std::fabs(h6) * static_cast<double>(w),
-						std::fabs(h7) * static_cast<double>(h) });
-					return std::isfinite(strain) && (strain <= (1.0 / 16.0));
-				}
-				const double projTilt = std::fabs(h6) * static_cast<double>(w) + std::fabs(h7) * static_cast<double>(h);
-				if (projTilt > 0.0)
-					return false;
-				if (std::fabs(h0 - 1.0) > 1e-6 || std::fabs(h1) > 1e-6 || std::fabs(h2) > 1e-6 ||
-				    std::fabs(h3) > 1e-6 || std::fabs(h4 - 1.0) > 1e-6 || std::fabs(h5) > 1e-6)
-				{
-					return false;
-				}
-			}
-			if (prepackedGpuOnly)
-				return true;
-			if (r.motion == nullptr || !r.motion->IsWellFormed(cw, ch))
-				return false;
-			for (size_t i = 0; i < numCells; ++i)
-			{
-				if (r.motion->valid[i] == 0u)
-					return false;
-				if (!std::isfinite(r.motion->vx[i]) || !std::isfinite(r.motion->vy[i]))
-					return false;
-				if (std::fabs(r.motion->vx[i]) > 1e-6 || std::fabs(r.motion->vy[i]) > 1e-6)
-					return false;
-			}
-			return true;
-		};
-
 		int pass1bOrder[kMaxGpuRefs] = { 0, 1, 2 };
 		int nPass1bOrder = 0;
-		const bool preserveWarpedAnchorForKalman =
-			(effTopSigma > 0.0) && p.isConfirmedPeak && cfg_.enableAnchoredCarry &&
-			cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
-			p.anchoredCarryRefIdx >= 0 && p.anchoredCarryRefIdx < K;
 		for (int k = K - 1; k >= 0; --k)
 		{
 			if (preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx)
@@ -4615,7 +4557,7 @@ namespace Gpu
 			                          !(preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx) &&
 			                          rSpec.cleanSeq != kInvalidBandRingSeq &&
 			                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
-			const bool ringExact = ringEligible && ringWarpCommutatorSafe(rSpec);
+			const bool ringExact = ((ringMaskBits & (1 << k)) != 0);
 			if (ringEligible && !ringExact)
 				++oc.bandRingWarpFallbackRefs;
 			if (ringExact)

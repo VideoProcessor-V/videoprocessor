@@ -30,6 +30,7 @@ vec3 er_sanitize_finite(vec3 v)
         (u.y & 0x7f800000u) != 0x7f800000u ? v.y : 0.0,
         (u.z & 0x7f800000u) != 0x7f800000u ? v.z : 0.0);
 }
+float er_sanitize_finite1(float x) { return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u ? x : 0.0; }
 vec3 er_to_linear_bt(vec3 v, float kind, float p, vec2 bt)
 {
     vec3 a = abs(v);
@@ -81,6 +82,7 @@ vec3 er_from_linear(vec3 l, float kind, float p)
 		// through relative linear light with CPU-precomputed BT.1886 constants.
 		const char* const CARRY_BODY = R"GLSL(
 color.rgb = er_sanitize_finite(color.rgb);
+color.a = er_sanitize_finite1(color.a);
 float er_alpha_in = (er_premul > 0.5 && color.a > 1e-6) ? color.a : 1.0;
 if (er_premul > 0.5)
     color.rgb /= er_alpha_in;
@@ -128,6 +130,7 @@ if (er_linear_remainder > 0.5)
         er_to_linear(er_clipped, er_out_kind, er_out_param)), 1.0);
 else
     color = vec4(er_sanitize_finite(color.rgb - er_clipped), 1.0);
+color.rgb = er_sanitize_finite(color.rgb * er_alpha_in);
 #else
 if (er_premul > 0.5) er_clipped *= er_alpha_in;
 color.rgb = er_clipped;
@@ -151,7 +154,7 @@ color.rgb = er_clipped;
             er_to_linear(er_clipped, er_out_kind, er_out_param);
     else
         er_rem = color.rgb - er_clipped;
-    er_rem = er_sanitize_finite(er_rem);
+    er_rem = er_sanitize_finite(er_rem * er_alpha_in);
     imageStore(er_remainder_out, ivec2(gl_FragCoord.xy), vec4(er_rem, 1.0));
 }
 if (er_premul > 0.5) er_clipped *= er_alpha_in;
@@ -265,8 +268,12 @@ vec3 er_remainder_at(vec2 q)
 		}
 
 		const char* const RESTORE_BODY = R"GLSL(
-float er_alpha_scale = (er_premul > 0.5) ? max(color.a, 0.0) : 1.0;
-color.rgb += er_remainder_at(gl_FragCoord.xy) * er_alpha_scale;
+bvec4 er_f = notEqual(floatBitsToUint(color) & 0x7f800000u, uvec4(0x7f800000u));
+color = vec4(er_f.x ? color.r : 0.0, er_f.y ? color.g : 0.0, er_f.z ? color.b : 0.0, er_f.w ? color.a : 0.0);
+vec3 er_rem = er_remainder_at(gl_FragCoord.xy);
+if (er_premul > 0.5 && color.a > 1e-6) er_rem *= color.a;
+else if (er_premul < -0.5 && color.a > 1e-6) er_rem /= color.a;
+color.rgb += er_rem;
 )GLSL";
 
 		// Audit 2026-10-16 + GEM-014 (PERF-4 AMEND) + T3-P2-1: the LUT's edge slope (er_lut, er_lut_max);
@@ -486,6 +493,8 @@ vec3 er_lut_extrapolate_delta(vec3 c, vec3 d)
 }
 )GLSL";
 		const char* const SCALED_AT_GLSL = R"GLSL(
+float er_sanitize_finite1(float x) { return (floatBitsToUint(x) & 0x7f800000u) != 0x7f800000u ? x : 0.0; }
+vec3 er_sanitize_finite(vec3 v) { return vec3(er_sanitize_finite1(v.x), er_sanitize_finite1(v.y), er_sanitize_finite1(v.z)); }
 vec4 er_scaled_at(vec2 q)
 {
     if (er_out_rect.z == 0.0 || er_out_rect.w == 0.0)
@@ -503,11 +512,13 @@ vec4 er_scaled_at(vec2 q)
 )GLSL";
 
 		const char* const LATE_LUT_BODY = R"GLSL(
+color = vec4(er_sanitize_finite(color.rgb), er_sanitize_finite1(color.a));
 vec4 er_vs = er_scaled_at(gl_FragCoord.xy);
+er_vs = vec4(er_sanitize_finite(er_vs.rgb), er_sanitize_finite1(er_vs.a));
 vec3 er_v = (er_scaled_premul > 0.5 && er_vs.a > 1e-6) ? (er_vs.rgb / er_vs.a) : er_vs.rgb;
 vec3 er_c = clamp(er_v, 0.0, 1.0);
-vec3 er_d = er_v - er_c;
-color.rgb += er_lut_extrapolate_delta(er_c, er_d);
+vec3 er_d = er_lut_extrapolate_delta(er_c, er_v - er_c);
+color.rgb += (er_out_premul > 0.5 && color.a > 1e-6) ? (er_d * color.a) : er_d;
 )GLSL";
 
 		// Audit 2026-10-16: the late restore after libplacebo's gamut
@@ -515,13 +526,14 @@ color.rgb += er_lut_extrapolate_delta(er_c, er_d);
 		// added in the output's relative linear light without sign-inverting
 		// off-diagonal cross-talk.
 		const char* const LATE_GAMUT_BODY = R"GLSL(
+color = vec4(er_sanitize_finite(color.rgb), er_sanitize_finite1(color.a));
 vec3 er_r = er_remainder_at(gl_FragCoord.xy);
 if (any(notEqual(er_r, vec3(0.0)))) {
-    vec3 er_base_l = er_to_linear(color.rgb, er_out_kind, er_out_param);
-    vec3 er_r_pos = max(er_r, vec3(0.0));
-    vec3 er_r_neg = min(er_r, vec3(0.0));
-    vec3 er_l = max(er_base_l + er_matrix * er_r_pos, vec3(0.0)) + min(er_matrix * er_r_neg, vec3(0.0));
-    color.rgb = er_from_linear(er_l, er_out_kind, er_out_param);
+    if (er_scaled_premul > 0.5 && color.a > 1e-6) er_r /= color.a;
+    float er_a = (er_out_premul > 0.5 && color.a > 1e-6) ? color.a : 1.0;
+    vec3 er_base_l = er_to_linear(color.rgb / er_a, er_out_kind, er_out_param);
+    vec3 er_l = max(er_base_l + er_matrix * max(er_r, vec3(0.0)), vec3(0.0)) + min(er_matrix * min(er_r, vec3(0.0)), vec3(0.0));
+    color.rgb = er_from_linear(er_l, er_out_kind, er_out_param) * er_a;
 }
 )GLSL";
 
@@ -1237,6 +1249,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		output = outputIn;
 		gammaRatio = decision.outputGamma > 0.0f ? decision.sourceGamma / decision.outputGamma : 1.0f;
 		scaledValid = false;   // audit 2026-10-16: set again by this frame's SCALED restore
+		scaledPremultiplied = false;
 	}
 
 	bool Hooks::EnsureFloat(pl_gpu gpu, pl_gpu& owner, pl_tex& tex, int w, int h, bool storable)
@@ -1315,6 +1328,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			{
 				++self->carryOnePassFrames;
 				self->carryRect = params->rect;
+				self->scaledPremultiplied = premul > 0.5f;
 				pl_hook_res res{};
 				res.output = PL_HOOK_SIG_TEX;
 				res.tex = self->clipped;
@@ -1372,6 +1386,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 				return Failure();
 		}
 		self->carryRect = params->rect;
+		self->scaledPremultiplied = premul > 0.5f;
 		pl_hook_res res{};
 		res.output = PL_HOOK_SIG_TEX;
 		res.tex = self->clipped;
@@ -1482,7 +1497,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		}
 		const float outRect[4] = { rect.x0, rect.y0, rect.x1 - rect.x0, rect.y1 - rect.y0 };
 		const float carry[4] = { carryRect.x0, carryRect.y0, carryRect.x1 - carryRect.x0, carryRect.y1 - carryRect.y0 };
-		const float premulFlag = premul ? 1.0f : 0.0f;
+		const float premulFlag = (premul ? 1.0f : 0.0f) - (scaledPremultiplied ? 1.0f : 0.0f);
 		const pl_shader_var variables[3] = {
 			{ pl_var_vec4("er_out_rect"), outRect, true },
 			{ pl_var_vec4("er_carry_rect"), carry, true },
@@ -1694,15 +1709,17 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 		const float carry[4] = { carryRect.x0, carryRect.y0, carryRect.x1 - carryRect.x0, carryRect.y1 - carryRect.y0 };
 		const float lutMax[3] = { static_cast<float>(lutSize[0] - 1), static_cast<float>(lutSize[1] - 1),
 			static_cast<float>(lutSize[2] - 1) };
-		const float scaledPremulFlag = (scaledPremultiplied && !outputPremul) ? 1.0f : 0.0f;
+		const float scaledPremulFlag = scaledPremultiplied ? 1.0f : 0.0f;
+		const float outPremulFlag = outputPremul ? 1.0f : 0.0f;
 		const float outputKind = TransferKindValue(decision.output);
 		float outBt[3];
 		Bt1886Constants(decision.output, outBt);
 		const char* header = nullptr;
-		pl_shader_var variables[6];
+		pl_shader_var variables[8];
 		pl_shader_desc descriptors[2]{};
 		int numVariables = 0, numDescriptors = 0;
 		variables[numVariables++] = { pl_var_vec4("er_out_rect"), outRect, true };
+		variables[numVariables++] = { pl_var_float("er_out_premul"), &outPremulFlag, true };
 		if (lutMode)
 		{
 			static const std::string kLutLateHeader = std::string(LUT_SLOPE_GLSL) + SCALED_AT_GLSL;
@@ -1731,6 +1748,7 @@ if (any(notEqual(er_r, vec3(0.0)))) {
 			variables[numVariables++] = { pl_var_float("er_out_param"), &decision.output.param, true };
 			variables[numVariables++] = { pl_var_mat3("er_matrix"), decision.matrix, true };
 			variables[numVariables++] = { pl_var_vec3("er_out_bt"), outBt, true };
+			variables[numVariables++] = { pl_var_float("er_scaled_premul"), &scaledPremulFlag, true };
 			pl_shader_desc& rem = descriptors[numDescriptors++];
 			rem.desc.name = "er_remainder";
 			rem.desc.type = PL_DESC_SAMPLED_TEX;

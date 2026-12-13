@@ -58,6 +58,10 @@ public:
 	// while EarlyUpload holds shared textures, releasing all pool textures and the upload device
 	// immediately and remaining latched off until ResetEmergencyLatch() on stream reset / restart.
 	size_t AllocatedBytes() const;
+	// Serialized kUserEarlyUpload VRAM accounting for `owner`: reads IsOpen() + AllocatedBytes() and updates
+	// VramUsers::DeclareFixed / Release atomically with respect to Close() + ReleaseVramDeclaration(owner).
+	void SyncVramDeclaration(const void* owner, bool active = true) const noexcept;
+	static void ReleaseVramDeclaration(const void* owner) noexcept;
 	bool IsEmergencyLatched() const { return emergencyLatched.load(std::memory_order_acquire); }
 	std::string EmergencyLatchReason() const;
 	bool TripEmergencyShutdown(const std::string& reason);

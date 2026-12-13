@@ -7,6 +7,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/input/source_analysis/lane/shared/HalfLuma.h>
 #include <VP-V/modules/repair/grain_split/BandMemo.h>
+#include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/ShaderHeaderCache.h>
 
@@ -435,30 +436,55 @@ float bilerp_occ(vec2 lp)
 shared vec4 gp_hf[256];
 shared vec4 gp_tg[256];
 shared float gp_n[256];
+vec2 gp_clamp_p(vec2 p) { vec2 lo = pic_min / plane_scale + vec2(0.5); return clamp(p, lo, max(lo, pic_max / plane_scale - vec2(0.5))); }
+void gp_bounds(ivec2 hi, vec2 sc, out ivec2 lo, out ivec2 phi)
+{
+    lo = clamp(ivec2(floor(pic_min / sc + vec2(1e-4))), ivec2(0), hi);
+    phi = clamp(ivec2(ceil(pic_max / sc - vec2(1e-4))) - ivec2(1), lo, hi);
+}
+ivec2 gp_clamp_tc(vec2 p, ivec2 hi) { ivec2 lo, phi; gp_bounds(hi, plane_scale, lo, phi); return clamp(ivec2(floor(gp_clamp_p(p))), lo, phi); }
 #define DEFINE_LOWBI(NAME, TEX) \
 vec4 NAME(vec2 p) \
 { \
-    ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
-    vec2 g = p - vec2(0.5); \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
+    vec2 s2 = plane_scale * 2.0, plo = pic_min / s2 + vec2(0.25); \
+    gp_bounds(hi, s2, lo, phi); \
+    vec2 g = clamp(p, plo, max(plo, pic_max / s2 - vec2(0.25))) - vec2(0.5); \
     ivec2 i0 = ivec2(floor(g)); \
     vec2 f = g - vec2(i0); \
-    vec4 c00 = texelFetch(TEX, clamp(i0, ivec2(0), hi), 0); \
-    vec4 c10 = texelFetch(TEX, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0); \
-    vec4 c01 = texelFetch(TEX, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0); \
-    vec4 c11 = texelFetch(TEX, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0); \
+    vec4 c00 = texelFetch(TEX, clamp(i0, lo, phi), 0); \
+    vec4 c10 = texelFetch(TEX, clamp(i0 + ivec2(1, 0), lo, phi), 0); \
+    vec4 c01 = texelFetch(TEX, clamp(i0 + ivec2(0, 1), lo, phi), 0); \
+    vec4 c11 = texelFetch(TEX, clamp(i0 + ivec2(1, 1), lo, phi), 0); \
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y); \
 }
 DEFINE_LOWBI(low_half_a, low_a)
 DEFINE_LOWBI(low_half_b, low_b)
-// The low band at p (this plane's pixels): the half-resolution band at p / 2.
 #define LOW_A(P) low_half_a((P) * 0.5)
 #define LOW_B(P) low_half_b((P) * 0.5)
-DEFINE_CATMULL(cat_a, src_a)
-DEFINE_CATMULL(cat_b, src_b)
-// The source frame's own high band at the texel nearest p, squared (the energy target).
-#define HF2_AT(SRC, LOWF, P) gp_sq(texelFetch(SRC, clamp(ivec2(floor(P)), ivec2(0), textureSize(SRC, 0) - ivec2(1)), 0) - \
-                               LOWF(floor(P) + vec2(0.5)))
+#define DEFINE_PIC_CATMULL(NAME, TEX) \
+vec4 NAME(vec2 p) \
+{ \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
+    gp_bounds(hi, plane_scale, lo, phi); \
+    vec2 g = gp_clamp_p(p) - vec2(0.5); \
+    ivec2 i0 = ivec2(floor(g)); \
+    vec2 f = g - vec2(i0); \
+    vec4 wx = gp_catmull_w(f.x), wy = gp_catmull_w(f.y), acc = vec4(0.0); \
+    for (int j = 0; j < 4; j++) { \
+        int yy = clamp(i0.y + j - 1, lo.y, phi.y); \
+        vec4 row = vec4(0.0); \
+        for (int i = 0; i < 4; i++) \
+            row += wx[i] * texelFetch(TEX, ivec2(clamp(i0.x + i - 1, lo.x, phi.x), yy), 0); \
+        acc += wy[j] * row; \
+    } \
+    return acc; \
+}
+DEFINE_PIC_CATMULL(cat_a, src_a)
+DEFINE_PIC_CATMULL(cat_b, src_b)
 vec4 gp_sq(vec4 x) { return x * x; }
+#define HF2_AT(SRC, LOWF, P) gp_sq(texelFetch(SRC, gp_clamp_tc((P), textureSize(SRC, 0) - ivec2(1)), 0) - \
+                               LOWF(vec2(gp_clamp_tc((P), textureSize(SRC, 0) - ivec2(1))) + vec2(0.5)))
 )GLSL";
 
 		const char* const PRESERVE_BODY = R"GLSL(
@@ -813,6 +839,24 @@ if (q.x < size.x && q.y < size.y)
     imageStore(dst, q, vpu_half_luma_rgba_at(src, ivec2(0), q));
 )GLSL";
 
+		const char* const LOW_HALF_CROP_BODY = R"GLSL(
+ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+ivec2 size = imageSize(dst);
+if (q.x < size.x && q.y < size.y) {
+    ivec2 p0 = clamp(q * 2, pic_px_lo, pic_px_hi);
+    ivec2 p1 = clamp(q * 2 + ivec2(1), pic_px_lo, pic_px_hi);
+    vec4 a = texelFetch(src, p0, 0);
+    vec4 b = texelFetch(src, ivec2(p1.x, p0.y), 0);
+    vec4 c = texelFetch(src, ivec2(p0.x, p1.y), 0);
+    vec4 d = texelFetch(src, p1, 0);
+    imageStore(dst, q, vec4(
+        vpu_half_luma_mean4(a.r, b.r, c.r, d.r),
+        vpu_half_luma_mean4(a.g, b.g, c.g, d.g),
+        vpu_half_luma_mean4(a.b, b.b, c.b, d.b),
+        vpu_half_luma_mean4(a.a, b.a, c.a, d.a)));
+}
+)GLSL";
+
 		const char* const LOW_H_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
@@ -910,8 +954,18 @@ if (q.x < size.x && q.y < size.y)
 			});
 		}
 
+		const std::string& BandLowCropGlsl(int planeLines)
+		{
+			static Vpv::BasicShaderHeaderCache<int> cache;
+			const int key = planeLines > 2160 ? planeLines : 0;
+			return cache.GetString(key, [&]() {
+				return Vpv::GrainBand::Detail::CropText(BandLowGlsl(planeLines));
+			});
+		}
+
 		// Acquire shared kBandMemo GPU product for single-component luma plane; false = visible fallback reason in `why`.
 		bool TryAcquireBandMemo(VpSkeleton::SkeletonMemo* memo, uint64_t seq, int planeIndex, bool processed, pl_tex src,
+			const int* pxLo, const int* pxHi, const GrainSplit::Gpu::ActiveRect* halfRect,
 			VpSkeleton::AcquireResult& pin, pl_tex& texOut, std::string& why)
 		{
 			texOut = nullptr;
@@ -931,8 +985,26 @@ if (q.x < size.x && q.y < size.y)
 				return false;
 			}
 			const int hw = (src->params.w + 1) / 2, hh = (src->params.h + 1) / 2;
+			if (pxLo != nullptr && pxHi != nullptr)
+			{
+				if ((pxLo[0] & 1) != 0 || (pxLo[1] & 1) != 0 ||
+					(pxHi[0] + 1 < src->params.w && ((pxHi[0] + 1) & 1) != 0) ||
+					(pxHi[1] + 1 < src->params.h && ((pxHi[1] + 1) & 1) != 0))
+				{
+					why = "odd-aligned active-picture crop border straddles half-resolution band_memo grid";
+					return false;
+				}
+				if (halfRect == nullptr || halfRect->x1 <= halfRect->x0 || halfRect->y1 <= halfRect->y0)
+				{
+					why = "active-picture crop leaves no half-resolution samples for band_memo";
+					return false;
+				}
+			}
 			const VpUnit::BandMemo::BandKey key = LowBandKey(src->params.h, hw, hh);
-			pin = memo->Acquire(VpSkeleton::kBandMemo, seq, VpSkeleton::AcquireForm::Gpu, VpUnit::BandMemo::ToVariant(key));
+			const VpSkeleton::VariantKey variant = (halfRect != nullptr)
+				? Vpv::GrainBand::BandMemoVariantFor(key, *halfRect)
+				: VpUnit::BandMemo::ToVariant(key);
+			pin = memo->Acquire(VpSkeleton::kBandMemo, seq, VpSkeleton::AcquireForm::Gpu, variant);
 			if (!pin.Ok() || !pin.gpu.Valid() || pin.gpu.resource == nullptr)
 			{
 				const std::string detail = memo->LastCause(VpSkeleton::kBandMemo);
@@ -1067,27 +1139,46 @@ if (q.x < size.x && q.y < size.y)
 		return tex != nullptr;
 	}
 
-	bool FrameInterpolator::LowBand(const char* description, pl_tex src, pl_tex half, pl_tex tmp, pl_tex low)
+	bool FrameInterpolator::LowBand(const char* description, pl_tex src, pl_tex half, pl_tex tmp, pl_tex low,
+		const int* pxLo, const int* pxHi)
 	{
 		const int w = half->params.w, h = half->params.h;
 		const int gx = (w + 15) / 16, gy = (h + 15) / 16;
-		const std::string& header = BandLowGlsl(src->params.h);
+		const bool cropped = (pxLo != nullptr && pxHi != nullptr);
+		const std::string& header = cropped ? BandLowCropGlsl(src->params.h) : BandLowGlsl(src->params.h);
 		static const std::string halfHeaderStr = VpUnit::HalfLuma::GlslRgbaAt();
-		const char* const halfHeader = halfHeaderStr.c_str();
+		static const std::string halfCropHeaderStr = VpUnit::HalfLuma::GlslMean4();
+		const char* const halfHeader = cropped ? halfCropHeaderStr.c_str() : halfHeaderStr.c_str();
+		const char* const halfBody = cropped ? LOW_HALF_CROP_BODY : LOW_HALF_BODY;
+		const int loVal[2] = { cropped ? pxLo[0] : 0, cropped ? pxLo[1] : 0 };
+		const int hiVal[2] = { cropped ? pxHi[0] : 0, cropped ? pxHi[1] : 0 };
+		const pl_shader_var halfVars[2] = {
+			{ pl_var_ivec2("pic_px_lo"), loVal, true },
+			{ pl_var_ivec2("pic_px_hi"), hiVal, true }
+		};
 		const pl_shader_desc passHalf[2] = { Sampled("src", src, false), Storage("dst", half) };
-		if (!Compute(dispatch, description, halfHeader, LOW_HALF_BODY, passHalf, 2, nullptr, 0, gx, gy))
+		if (!Compute(dispatch, description, halfHeader, halfBody, passHalf, 2,
+			cropped ? halfVars : nullptr, cropped ? 2 : 0, gx, gy))
 		{
 			error = std::string("grain low band (half) failed: ") + description;
 			return false;
 		}
+		const int hx0 = (std::max)(0, (std::min)(w - 1, loVal[0] / 2));
+		const int hy0 = (std::max)(0, (std::min)(h - 1, loVal[1] / 2));
+		const int hx1 = (std::max)(hx0 + 1, (std::min)(w, (hiVal[0] + 2) / 2));
+		const int hy1 = (std::max)(hy0 + 1, (std::min)(h, (hiVal[1] + 2) / 2));
+		const int bmRect[4] = { hx0, hy0, hx1, hy1 };
+		const pl_shader_var bandVars[1] = { { pl_var_ivec4("bm_rect"), bmRect, true } };
 		const pl_shader_desc passH[2] = { Sampled("src", half, false), Storage("dst", tmp) };
-		if (!Compute(dispatch, description, header.c_str(), LOW_H_BODY, passH, 2, nullptr, 0, gx, gy))
+		if (!Compute(dispatch, description, header.c_str(), LOW_H_BODY, passH, 2,
+			cropped ? bandVars : nullptr, cropped ? 1 : 0, gx, gy))
 		{
 			error = std::string("grain low band (across) failed: ") + description;
 			return false;
 		}
 		const pl_shader_desc passV[2] = { Sampled("tmp", tmp, false), Storage("dst", low) };
-		if (!Compute(dispatch, description, header.c_str(), LOW_V_BODY, passV, 2, nullptr, 0, gx, gy))
+		if (!Compute(dispatch, description, header.c_str(), LOW_V_BODY, passV, 2,
+			cropped ? bandVars : nullptr, cropped ? 1 : 0, gx, gy))
 		{
 			error = std::string("grain low band (down) failed: ") + description;
 			return false;
@@ -1095,7 +1186,8 @@ if (q.x < size.x && q.y < size.y)
 		return true;
 	}
 
-	bool FrameInterpolator::PrepareFallbackLow(int index, bool isB, pl_tex src, pl_tex& lowOut)
+	bool FrameInterpolator::PrepareFallbackLow(int index, bool isB, pl_tex src, pl_tex& lowOut,
+		const int* pxLo, const int* pxHi)
 	{
 		GrainBands& bands = grainBands[index];
 		const int w = (src->params.w + 1) / 2, h = (src->params.h + 1) / 2, n = src->params.format->num_components;
@@ -1103,7 +1195,7 @@ if (q.x < size.x && q.y < size.y)
 		if (!EnsureFloat(bands.half, w, h, n) || !EnsureFloat(bands.tmp, w, h, n) || !EnsureFloat(target, w, h, n))
 			return false;
 		if (!LowBand(isB ? "VideoProcessor interpolator: low band B" : "VideoProcessor interpolator: low band A",
-			src, bands.half, bands.tmp, target))
+			src, bands.half, bands.tmp, target, pxLo, pxHi))
 			return false;
 		lowOut = target;
 		return true;
@@ -1488,27 +1580,54 @@ if (q.x < size.x && q.y < size.y)
 		// first (blend: today's pass alone, byte for byte).
 		const bool preserve = grain == InterpolationPolicy::Grain::Preserve;
 		lastBandMemoFallback.clear();
-		auto resolvePlaneBands = [&](int planeIndex, pl_tex srcA, pl_tex srcB,
+		auto resolvePlaneBands = [&](int planeIndex, pl_tex srcA, pl_tex srcB, const float planeScale[2],
 			VpSkeleton::AcquireResult& pinA, VpSkeleton::AcquireResult& pinB, pl_tex& lowA, pl_tex& lowB) -> bool {
 			lowA = nullptr;
 			lowB = nullptr;
 			if (!preserve)
 				return true;
+			const int fullW = srcA->params.w, fullH = srcA->params.h;
+			const int hw = (fullW + 1) / 2, hh = (fullH + 1) / 2;
+			int pxLo[2] = { 0, 0 }, pxHi[2] = { fullW - 1, fullH - 1 };
+			GrainSplit::Gpu::ActiveRect halfRect{ 0, 0, hw, hh };
+			bool hasActiveCrop = false;
+			if (use.hasActivePicture && fullW > 0 && fullH > 0 && planeScale[0] > 0.0f && planeScale[1] > 0.0f)
+			{
+				const int loX = static_cast<int>(std::floor(static_cast<double>(use.picX0) / static_cast<double>(planeScale[0]) + 1.0e-4));
+				const int loY = static_cast<int>(std::floor(static_cast<double>(use.picY0) / static_cast<double>(planeScale[1]) + 1.0e-4));
+				const int hiX = static_cast<int>(std::ceil(static_cast<double>(use.picX1) / static_cast<double>(planeScale[0]) - 1.0e-4)) - 1;
+				const int hiY = static_cast<int>(std::ceil(static_cast<double>(use.picY1) / static_cast<double>(planeScale[1]) - 1.0e-4)) - 1;
+				pxLo[0] = (std::max)(0, (std::min)(fullW - 1, loX));
+				pxLo[1] = (std::max)(0, (std::min)(fullH - 1, loY));
+				pxHi[0] = (std::max)(pxLo[0], (std::min)(fullW - 1, hiX));
+				pxHi[1] = (std::max)(pxLo[1], (std::min)(fullH - 1, hiY));
+				hasActiveCrop = (pxLo[0] > 0 || pxLo[1] > 0 || pxHi[0] < fullW - 1 || pxHi[1] < fullH - 1);
+				if (hasActiveCrop)
+				{
+					halfRect.x0 = (std::max)(0, (std::min)(hw - 1, pxLo[0] / 2));
+					halfRect.y0 = (std::max)(0, (std::min)(hh - 1, pxLo[1] / 2));
+					halfRect.x1 = (std::max)(halfRect.x0 + 1, (std::min)(hw, (pxHi[0] + 2) / 2));
+					halfRect.y1 = (std::max)(halfRect.y0 + 1, (std::min)(hh, (pxHi[1] + 2) / 2));
+				}
+			}
+			const int* const loPtr = hasActiveCrop ? pxLo : nullptr;
+			const int* const hiPtr = hasActiveCrop ? pxHi : nullptr;
+			const GrainSplit::Gpu::ActiveRect* const rectPtr = hasActiveCrop ? &halfRect : nullptr;
 			// kBandMemo serves single-component luma (plane 0); multi-component chroma (plane 1) uses PrepareFallbackLow
 			// directly without clobbering luma's live BandMemo fallback status (POD1-H1).
 			if (planeIndex != 0)
 			{
-				if (!PrepareFallbackLow(planeIndex, false, srcA, lowA))
+				if (!PrepareFallbackLow(planeIndex, false, srcA, lowA, loPtr, hiPtr))
 					return false;
 				if (srcB == srcA)
 				{
 					lowB = lowA;
 					return true;
 				}
-				return PrepareFallbackLow(planeIndex, true, srcB, lowB);
+				return PrepareFallbackLow(planeIndex, true, srcB, lowB, loPtr, hiPtr);
 			}
 			std::string why;
-			if (TryAcquireBandMemo(memo, seqA, planeIndex, processed, srcA, pinA, lowA, why))
+			if (TryAcquireBandMemo(memo, seqA, planeIndex, processed, srcA, loPtr, hiPtr, rectPtr, pinA, lowA, why))
 			{
 				++bandMemoHits;
 			}
@@ -1516,7 +1635,7 @@ if (q.x < size.x && q.y < size.y)
 			{
 				++bandMemoFallbacks;
 				lastBandMemoFallback = why;
-				if (!PrepareFallbackLow(planeIndex, false, srcA, lowA))
+				if (!PrepareFallbackLow(planeIndex, false, srcA, lowA, loPtr, hiPtr))
 					return false;
 			}
 			if (srcB == srcA)
@@ -1525,7 +1644,7 @@ if (q.x < size.x && q.y < size.y)
 				return true;
 			}
 			why.clear();
-			if (TryAcquireBandMemo(memo, seqB, planeIndex, processed, srcB, pinB, lowB, why))
+			if (TryAcquireBandMemo(memo, seqB, planeIndex, processed, srcB, loPtr, hiPtr, rectPtr, pinB, lowB, why))
 			{
 				++bandMemoHits;
 			}
@@ -1533,7 +1652,7 @@ if (q.x < size.x && q.y < size.y)
 			{
 				++bandMemoFallbacks;
 				lastBandMemoFallback = why;
-				if (!PrepareFallbackLow(planeIndex, true, srcB, lowB))
+				if (!PrepareFallbackLow(planeIndex, true, srcB, lowB, loPtr, hiPtr))
 					return false;
 			}
 			return true;
@@ -1544,7 +1663,7 @@ if (q.x < size.x && q.y < size.y)
 		{
 			VpSkeleton::AcquireResult pinA, pinB;
 			pl_tex lowA = nullptr, lowB = nullptr;
-			if (!resolvePlaneBands(0, a.luma, b.luma, pinA, pinB, lowA, lowB))
+			if (!resolvePlaneBands(0, a.luma, b.luma, lumaScale, pinA, pinB, lowA, lowB))
 				return false;
 			if (!Plane(preserve ? "VideoProcessor interpolator: luma (grain preserved)" : "VideoProcessor interpolator: luma",
 				a.luma, b.luma, outLuma, use, t, lumaScale, header, lowA, lowB))
@@ -1560,7 +1679,7 @@ if (q.x < size.x && q.y < size.y)
 				processed ? static_cast<float>(estimateHeight) / static_cast<float>(a.chroma->params.h) : static_cast<float>(1 << a.chromaShiftY) };
 			VpSkeleton::AcquireResult pinA, pinB;
 			pl_tex lowA = nullptr, lowB = nullptr;
-			if (!resolvePlaneBands(1, a.chroma, b.chroma, pinA, pinB, lowA, lowB))
+			if (!resolvePlaneBands(1, a.chroma, b.chroma, chromaScale, pinA, pinB, lowA, lowB))
 				return false;
 			if (!Plane(preserve ? "VideoProcessor interpolator: chroma (grain preserved)" : "VideoProcessor interpolator: chroma",
 				a.chroma, b.chroma, outChroma, use, t, chromaScale, header, lowA, lowB))

@@ -12,10 +12,10 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Count | Value |
 |---|---|
 | Modules | 50 |
-| Documented rows | 461 |
-| VP-V keys in code (outside Bill's schema lists) | 461 |
-| of which documented | 455 |
-| of which undocumented (appendix A) | 6 |
+| Documented rows | 464 |
+| VP-V keys in code (outside Bill's schema lists) | 458 |
+| of which documented | 458 |
+| of which undocumented (appendix A) | 0 |
 | Documented keys with no code entry (appendix B) | 0 |
 
 ## Modules index
@@ -37,7 +37,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Motion | `motion.vector_delivery` | partial | [README](../../src/VP-V/modules/motion/vector_delivery/README.md) | 0 | 9 | 0/9 |
 | Motion | `motion.consumers` | built | [README](../../src/VP-V/modules/motion/consumers/README.md) | 33 | 35 | 28/35 |
 | Repair | `repair.encoding` | placeholder | [README](../../src/VP-V/modules/repair/encoding/README.md) | 0 | 1 | 0/1 |
-| Repair | `repair.temporal_detail` | placeholder | [README](../../src/VP-V/modules/repair/temporal_detail/README.md) | 23 | 22 | 22/22 |
+| Repair | `repair.temporal_detail` | placeholder | [README](../../src/VP-V/modules/repair/temporal_detail/README.md) | 24 | 23 | 23/23 |
 | Repair | `repair.deband` | built | [README](../../src/VP-V/modules/repair/deband/README.md) | 5 | 7 | 5/7 |
 | Repair | `repair.grain_split` | draft | [README](../../src/VP-V/modules/repair/grain_split/README.md) | 3 | 0 | 0/0 |
 | Repair | `repair.grain_split.shared.band_from_base` | draft | [README](../../src/VP-V/modules/repair/grain_split/shared/README.md) | 0 | 0 | 0/0 |
@@ -69,7 +69,7 @@ Checked against the code by `tools/check_master_settings.py` (see `docs/settings
 | Output | `output.presentation` | built | [README](../../src/VP-V/modules/output/presentation/README.md) | 5 | 5 | 5/5 |
 | Control | `control.net_runtime` | placeholder | [README](../../src/VP-V/modules/control/net_runtime/README.md) | 0 | 1 | 0/1 |
 | Control | `control.diagnostics` | partial | [README](../../src/VP-V/modules/control/diagnostics/README.md) | 10 | 5 | 1/5 |
-| Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 12 | 0 | 0/0 |
+| Control | `control.config` | partial | [README](../../src/VP-V/modules/control/config/README.md) | 14 | 0 | 0/0 |
 | Control | `control.skeleton` | draft | [README](../../src/VP-V/modules/control/skeleton/README.md) | 15 | 8 | 8/8 |
 | Control | `control.renderer` | draft | [README](../../src/VP-V/modules/control/renderer/README.md) | 0 | 0 | 0/0 |
 
@@ -255,6 +255,7 @@ Modules: `repair.encoding`, `repair.temporal_detail`, `repair.deband`, `repair.g
 | `td_bokeh_match_delta` | `repair.temporal_detail` | profile | enum | off, 0.125, 0.25, 0.375 | off | off | VP-V > Repair > Advanced > Temporal detail: tuning | off (VP-only) | Temporal detail v2 Stage A4-1 modular switch (OFF by default; inert when `temporal_detail = off`); matched-focus bokeh gating tolerance on `abs(focus_ref - focus_cur)` in `[0, 1]` focus space — vetoes mismatched high-band import and allows matched-depth L-band stabilization | same as `temporal_detail` |
 | `td_chroma_weights` | `repair.temporal_detail` | profile | enum | independent, reuse_luma | independent | independent | VP-V > Repair > Advanced > Temporal detail: tuning | independent (VP-only) | Temporal detail v2 modular switch (inert when `temporal_detail = off`); solves independent chroma weights or reuses luma cell weights (skipping chroma Pass C2A/C2B) for speed ablation | same as `temporal_detail` |
 | `td_edge_upsample` | `repair.temporal_detail` | profile | enum | off, on | off | off | VP-V > Repair > Advanced > Temporal detail: tuning | off (VP-only) | Temporal detail v2 modular switch (OFF by default; inert when `temporal_detail = off`); enables bilateral edge-aware weight upsampling across strong luma edges | same as `temporal_detail` |
+| `td_h_band_top_sigma` | `repair.temporal_detail` | profile | float | 0.0 .. <1.0 (select: 0.0, 0.35, 0.50, 0.70, 0.85) | 0 | 0 | VP-V > Repair > Advanced > Temporal detail: tuning | 0.0 (VP-only) | Configurable H-band upper Gaussian cutoff sigma (`< kSigmaFine = 1.0 px`; default `0.0` = disabled / full Nyquist, zero extra GPU work); splits `H` orthogonally into `H_td = G(sigma) - G(1.0)` (temporally repaired) and `G_top = I - G(sigma)` (fine top-octave film grain excluded from TD accumulation and preserved 100% untouched; visible in Ctrl+I as `h_top_sigma=<sigma>` when `> 0`) | same as `temporal_detail` |
 | `td_hard_fb_gate` | `repair.temporal_detail` | profile | enum | on, off | on | on | VP-V > Repair > Advanced > Temporal detail: tuning | on (VP-only) | Temporal detail v2 modular switch (inert when `temporal_detail = off`); hard-zeros reference weight when forward/backward flow disagreement exceeds 1.0 px | same as `temporal_detail` |
 | `td_limit_kappa` | `repair.temporal_detail` | profile | float | 1.0 .. 3.0 (select: 1.0, 1.5, 2.0, 2.5, 3.0) | 1 | 1 | VP-V > Repair > Main > Temporal detail | 1.0 (VP-only) | Temporal detail v2: read path wired (shadow); picture pass not connected yet; controls statistical per-band and joint cross-band output cap `kappa * sqrt(U)` on transform-unknown streams (Ctrl+I reports `limit: statistical (transform unknown)` vs `limit: cell (AVC 8x8)` with active `kappa`) | same as `temporal_detail` |
 | `td_lookahead_frames` | `repair.temporal_detail` | profile | enum | 4, 6 | 4 | 4 | VP-V > Repair > Main > Temporal detail | 4 (VP-only) | Number of future queued frames Temporal detail may inspect when choosing cleaner reference peaks (`4` standard design depth or `6` extended ahead ceiling); locked when `temporal_detail = off` and overridden to 0 ahead in Games/Competitive latency modes | same as `temporal_detail` |
@@ -560,6 +561,8 @@ Modules: `control.net_runtime`, `control.diagnostics`, `control.config`, `contro
 | `general.file_led_holdover_ms` | `control.config` | general (startup) | int | 0 to 30000 | 3000 |  | Config > VP-V page > On both pathways > File playback (VP Renderer filter) > Dynamic Drive hold between files | n/a (VP-only) | The filter keeps Dynamic Drive running this long between files so the next file continues from the current LED level; 0 = restore full light at once. (Owning module may be drive.led_compensation.) | not tiered |
 | `general.fullscreen_monitor_name` | `control.config` | general (startup) | string | display name (empty = unset) | empty |  | Legacy upstream key (Config migrates to Display profile monitor) | unchanged by Original (upstream key) | Read by `VpvRpcExtensions.cpp` as the configured fullscreen monitor name for RPC display queries. | not tiered |
 | `general.fullscreen_monitor_session_mode` | `control.config` | general (startup) | enum | existing, target-only | existing |  | Upstream key (General > Fullscreen monitor session mode) | unchanged by Original (upstream key) | Read by `VpvDisplaySession.cpp` at startup for target-only fullscreen display topology sessions. | not tiered |
+| `general.renderer` | `control.config` | general (startup) | string | VP Renderer, VP Renderer (Beta), VP Renderer (Legacy) | VP Renderer |  | Upstream key (General > Renderer) | unchanged by Original (upstream key) | Read by `FileHostSettings.h` so the DirectShow filter plugin flavor tracks the configured renderer unless overridden by `general.use_beta_libplacebo`. | not tiered |
+| `general.use_beta_libplacebo` | `control.config` | general (startup) | bool | true, false | true |  | File playback DirectShow filter override ([general] hand-edit key) | n/a (VP-only) | Explicitly selects `VPRendererBeta.dll` (true) or legacy `VPRenderer.dll` (false) for the VP Renderer DirectShow filter in `FileHostSettings.h`. | not tiered |
 | `intent_display` | `control.diagnostics` | profile ([vprenderer.Default] and matching profiles) | enum | off, report | off | off | VP-V > Developer > Readouts (diagnostics) | Original pathway sets `off` (ADR-0019) | Display mapping readout (experimental): shows the scene-to-display compression and the trim in use on the stats overlay and log; changes nothing in the picture | same on all (not tiered) |
 | `logging.auto_report` | `control.diagnostics` | [logging] | bool | true, false | false |  | Config > VP-V page > Problem reports > Save a problem report automatically | n/a (VP-only) | VP saves a problem report itself on renderer recovery resets and render stalls, at most one per 10 minutes and five per run. | not tiered |
 | `logging.debug_log_retention` | `control.diagnostics` | [logging] | int | 1 to 100 (files kept, including the active log) | 10 |  | Config > Logs > Log retention (Bill's control) | Bill's key, read unchanged: Original keeps only his startup rotation (one file per session, no size cap) | Read-only for VP-V: on the VP-V pathway the log size guard (`LogSizeGuard`, P-LOST A12) reuses this count when it rolls `vp.log` over in-session at `kLogRolloverBytes` (100 MiB); it parses the value with Bill's `DebugLogRetention::ResolveSetting`, so a bad value gets his default and his diagnostic. Each rollover logs "VP-V log rollover:". | not tiered |
@@ -603,12 +606,7 @@ the defaults golden and `vpv-tiers.json`; they are not documentation.
 
 | Key | Module hint (manifest) | Golden default | VpvSection hint | Found in |
 |---|---|---|---|---|
-| `description` | unassigned |  |  | VpvRendererSettings.cpp |
-| `general.renderer` | unassigned |  |  | FileHostSettings.h |
-| `general.use_beta_libplacebo` | unassigned |  |  | FileHostSettings.h |
-| `label` | unassigned |  |  | VpvRendererSettings.cpp |
-| `order` | unassigned |  |  | VpvRendererSettings.cpp |
-| `priority` | unassigned |  |  | VpvRendererSettings.cpp |
+| (none) | | | | |
 
 ## Appendix B: documented keys with no entry in code
 

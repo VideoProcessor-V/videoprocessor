@@ -599,7 +599,8 @@ namespace AdaptiveDownscale
 		Motion motion{};
 		bool grainLevelFreshForFrame = false;
 		bool grainFieldFreshForFrame = false;
-		bool motionFreshForFrame = false;
+		bool motionFreshForFrame = false, framePendingMeasure = false;
+		void ClearFreshExternal() { grainFieldFreshForFrame = grainLevelFreshForFrame = motionFreshForFrame = false; }
 		pl_tex residual[2] = { nullptr, nullptr };   // luma residual: this source frame's and the previous one's
 		int residualIndex = 0, residualW = 0, residualH = 0;   // residual[residualIndex] = residualSequence's; size (audit 2026-10-16)
 		bool residualPrevValid = false, residualCropValid = false;

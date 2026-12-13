@@ -1595,6 +1595,12 @@ for (int q = 0; q < 4; q++) {
 			GrainSplit::Gpu::ActiveRect halfRect;
 			if (c.pict)
 			{
+				if ((static_cast<int>(c.picRect[0]) & 1) != 0 || (static_cast<int>(c.picRect[1]) & 1) != 0 ||
+					((static_cast<int>(c.picRect[2]) + 1) & 1) != 0 || ((static_cast<int>(c.picRect[3]) + 1) & 1) != 0)
+				{
+					why = "odd-aligned active-picture crop border straddles half-resolution band_memo grid";
+					return false;
+				}
 				halfRect.x0 = (static_cast<int>(c.picRect[0]) + 1) / 2;
 				halfRect.y0 = (static_cast<int>(c.picRect[1]) + 1) / 2;
 				halfRect.x1 = (std::min)(c.halfW, (static_cast<int>(c.picRect[2]) + 1) / 2);

@@ -120,6 +120,7 @@ namespace Calibration
 		std::string transcript;
 		std::vector<std::string> recent;   // lines since the last prompt (calibration instructions)
 		bool calibrationPending = false;
+		bool readyPromptComplete = false;  // true once the latched ready prompt reached its key-waiting tail line
 		std::string promptLatched;         // the pending text a prompt event was raised for
 	};
 

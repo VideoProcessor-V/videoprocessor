@@ -1731,7 +1731,7 @@ namespace VpvRendererSettings
 		settings.tdRegionTailoring = "off";
 		settings.tdBokehMatchDelta = "off";
 		settings.tdRegionDeband = "off";
-		settings.tdHBandTopSigma = 0.0;
+		settings.tdHBandTopSigma = 0.0;                    // orig-key=td_h_band_top_sigma (Original forces 0)
 	}
 
 	// deband_vp_exclusive: see Vpv::DebandYield::Decide (modules/repair/deband/DebandYield.h).

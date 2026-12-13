@@ -585,6 +585,28 @@ namespace TdV2
 			}
 		}
 
+		auto choleskyFactor = [&](const double M[kMaxBlendRefs][kMaxBlendRefs], int sz,
+		                          double outL[kMaxBlendRefs][kMaxBlendRefs]) -> bool
+		{
+			for (int i = 0; i < sz; ++i)
+			{
+				for (int j = 0; j < i; ++j)
+				{
+					double s = M[i][j];
+					for (int p = 0; p < j; ++p)
+						s -= outL[i][p] * outL[j][p];
+					outL[i][j] = s / outL[j][j];
+				}
+				double d = M[i][i];
+				for (int p = 0; p < i; ++p)
+					d -= outL[i][p] * outL[i][p];
+				if (!std::isfinite(d) || d <= pivotFloor)
+					return false;
+				outL[i][i] = std::sqrt(d);
+			}
+			return true;
+		};
+
 		// Helper: solve L L^T x = rhs for SPD Cholesky factor L of size sz <= 4.
 		auto choleskySolve = [](const double L[kMaxBlendRefs][kMaxBlendRefs], const double rhs[kMaxBlendRefs],
 		                        int sz, double outX[kMaxBlendRefs]) -> bool
@@ -715,25 +737,23 @@ namespace TdV2
 				candB[idx[0]] = 1.0;
 				tryCandidate(candB);
 			}
-			else if (sumU > 1.0 - kSolveNumericalFloor)
+			else
 			{
-				double onesSub[kMaxBlendRefs] = {};
-				for (int i = 0; i < sz; ++i)
-					onesSub[i] = 1.0;
-				double vSub[kMaxBlendRefs] = {};
-				if (choleskySolve(Ls, onesSub, sz, vSub))
+				const int rDim = sz - 1, i0 = idx[0];
+				double H[kMaxBlendRefs][kMaxBlendRefs] = {}, Lh[kMaxBlendRefs][kMaxBlendRefs] = {}, g[kMaxBlendRefs] = {}, z[kMaxBlendRefs] = {};
+				for (int m = 0; m < rDim; ++m)
 				{
-					double sumV = 0.0;
-					for (int i = 0; i < sz; ++i)
-						sumV += vSub[i];
-					if (std::isfinite(sumV) && sumV > pivotFloor)
-					{
-						const double mu = (sumU - 1.0) / sumV;
-						double candB[kMaxBlendRefs] = {};
-						for (int i = 0; i < sz; ++i)
-							candB[idx[i]] = uSub[i] - mu * vSub[i];
-						tryCandidate(candB);
-					}
+					const int im = idx[m + 1];
+					g[m] = (c[im] - c[i0]) + (A[i0][i0] - A[i0][im]);
+					for (int n = 0; n < rDim; ++n)
+						H[m][n] = A[i0][i0] - A[i0][im] - A[i0][idx[n + 1]] + A[im][idx[n + 1]];
+				}
+				if (choleskyFactor(H, sz - 1, Lh) && choleskySolve(Lh, g, sz - 1, z))
+				{
+					double candB[kMaxBlendRefs] = {}, zSum = 0.0;
+					for (int m = 0; m < rDim; ++m) { candB[idx[m + 1]] = z[m]; zSum += z[m]; }
+					candB[i0] = 1.0 - zSum;
+					tryCandidate(candB);
 				}
 			}
 		}

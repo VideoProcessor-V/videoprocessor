@@ -49,6 +49,8 @@ vec2 rw_source(vec2 p)
 // slope is exact (d / slope, as before). With NLS (owner 2026-10-14) two
 // Newton steps on the separable map make it exact near the sides, where the
 // slope changes across a large displacement.
+vec2 rw_safe_slope(vec2 s) { return vec2(s.x < 0.0 ? min(s.x, -1e-4) : max(s.x, 1e-4), s.y < 0.0 ? min(s.y, -1e-4) : max(s.y, 1e-4)); }
+vec2 rw_local_slope(vec2 p) { return rw_safe_slope(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5))); }
 vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
 {
     if (all(equal(d, vec2(0.0))))
@@ -58,7 +60,7 @@ vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
     if (nls_active > 0.5) {
         vec2 target = sp - d;
         for (int k = 0; k < 2; k++) {
-            vec2 sl = max(rw_source(q + vec2(0.5)) - rw_source(q - vec2(0.5)), vec2(1e-4));
+            vec2 sl = rw_local_slope(q);
             q -= (rw_source(q) - target) / sl;
         }
         if (any(isnan(q)) || any(isinf(q)) || any(greaterThan(abs(q - q0), abs(d / slope) + vec2(2.0))))
@@ -201,8 +203,27 @@ vec2 rw_object_scale(vec2 sp, vec2 va)
 #endif
 )GLSL";
 		// W4-3b-D2 (near-dup D2): rw_cubic GLSL body is shared from VpComposed::CubicGlslClamped() (WarpSampler.h).
-		const char* const WARP_CUBIC_CLAMP_GLSL =
-			"vec4 rw_c(vec2 p){vec2 a=active_min+vec2(0.5);return rw_cubic(clamp(p,a,max(a,active_max-vec2(0.5))));}\n#define rw_cubic(p) rw_c(p)\n";
+		const char* const WARP_CUBIC_CLAMP_GLSL = R"GLSL(
+vec4 rw_c(vec2 p)
+{
+    ivec2 hi = textureSize(cached, 0) - ivec2(1);
+    ivec2 actLo = clamp(ivec2(floor(active_min + vec2(1e-4))), ivec2(0), hi);
+    ivec2 actHi = max(actLo, clamp(ivec2(ceil(active_max - vec2(1e-4))) - ivec2(1), actLo, hi));
+    vec2 a = active_min + vec2(0.5), f = clamp(p, a, max(a, active_max - vec2(0.5))) - vec2(0.5), i = floor(f), t = f - i;
+    vec2 w0 = t * (-0.5 + t * (1.0 - 0.5 * t)), w1 = 1.0 + t * t * (-2.5 + 1.5 * t);
+    vec2 w2 = t * (0.5 + t * (2.0 - 1.5 * t)), w3 = t * t * (-0.5 + 0.5 * t);
+    vec2 wx[4] = vec2[4](vec2(w0.x, 0.0), vec2(w1.x, 0.0), vec2(w2.x, 0.0), vec2(w3.x, 0.0));
+    float ky[4] = float[4](w0.y, w1.y, w2.y, w3.y);
+    vec4 sum = vec4(0.0);
+    for (int y = 0; y < 4; y++) {
+        int yy = clamp(int(i.y) + y - 1, actLo.y, actHi.y);
+        for (int x = 0; x < 4; x++)
+            sum += wx[x].x * ky[y] * texelFetch(cached, ivec2(clamp(int(i.x) + x - 1, actLo.x, actHi.x), yy), 0);
+    }
+    return sum;
+}
+#define rw_cubic(p) rw_c(p)
+)GLSL";
 
 		const char* const WARP_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -268,7 +289,7 @@ if (q.x < size.x && q.y < size.y) {
         vec2 foD = d;
         int foMode = rw_fo_eval(sp, d, foD);
         if (foMode != 0) {
-            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+            vec2 slope = rw_local_slope(p);
             moved = rw_moved(p, sp, slope, foD);
             o = all(equal(moved, vec2(0.0))) ? texelFetch(cached, q, 0) : rw_cubic(p - moved);
             if (foMode == 2) moved = vec2(0.0);
@@ -283,7 +304,7 @@ if (q.x < size.x && q.y < size.y) {
         else
 #endif
         {
-            vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+            vec2 slope = rw_local_slope(p);
             float m = texture(pix_mask, (sp - d) / vec2(textureSize(pix_mask, 0) * 2)).r;
 #ifdef LAND_A
             {
@@ -393,7 +414,7 @@ if (q.x < size.x && q.y < size.y) {
             vec2 foD = has_vec ? d : vec2(0.0);
             int foMode = rw_fo_eval(sp, foD, foD);
             if (foMode != 0) {
-                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                vec2 slope = rw_local_slope(p);
                 moved = rw_moved(p, sp, slope, foD);
                 o = all(equal(moved, vec2(0.0))) ? texelFetch(cached, q, 0) : rw_cubic(p - moved);
                 if (foMode == 2) moved = vec2(0.0);
@@ -414,14 +435,14 @@ if (q.x < size.x && q.y < size.y) {
             {
                 // The source displacement in output pixels: the map's local slope
                 // per axis (the maps are separable).
-                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                vec2 slope = rw_local_slope(p);
                 moved = rw_moved(p, sp, slope, d);
                 if (all(equal(moved, vec2(0.0)))) {
                     o = texelFetch(cached, q, 0);
                 } else {
 #ifdef FEATHER
                     // Delta 9 H1 + POD1-M5: per-axis output feather mapped into source pixels by slope.
-                    float hw = hold_weight_xy(sp, feather_px * slope);
+                    float hw = hold_weight_xy(sp, feather_px * abs(slope));
                     if (hw == 0.0) {
                         o = texelFetch(cached, q, 0);
                     } else {
@@ -452,7 +473,8 @@ ivec2 size = imageSize(dst);
 if (b.x < size.x && b.y < size.y) {
     vec2 p = vec2(b * 16) + vec2(8.0);
     vec4 o = vec4(0.0, 0.0, 1.0, 0.0);   // held or outside the picture: no motion
-    if (all(greaterThanEqual(p, crop_min)) && all(lessThan(p, crop_max))) {
+    if (all(greaterThanEqual(p, crop_min)) && all(lessThan(p, crop_max)) &&
+        all(greaterThanEqual(p, active_min)) && all(lessThan(p, active_max))) {
         vec2 sp = rw_source(p);
         vec2 v;
         bool held = false;
@@ -512,7 +534,7 @@ if (b.x < size.x && b.y < size.y) {
             }
 #endif
             if (has_field) {
-                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                vec2 slope = rw_local_slope(p);
                 o.xy = rw_moved(p, sp, slope, d);
             }
         }
@@ -568,7 +590,7 @@ if (b.x < size.x && b.y < size.y) {
             }
 #endif
             if (has_field) {
-                vec2 slope = max(rw_source(p + vec2(0.5)) - rw_source(p - vec2(0.5)), vec2(1e-4));
+                vec2 slope = rw_local_slope(p);
                 o.xy = rw_moved(p, sp, slope, d);
             }
         }
@@ -732,10 +754,12 @@ if (b.x < size.x && b.y < size.y) {
 		const float ry0 = std::roundf(std::fmin(std::fmax(y0, 0.0f), h));
 		const float rx1 = std::roundf(std::fmin(std::fmax(x1, 0.0f), w));
 		const float ry1 = std::roundf(std::fmin(std::fmax(y1, 0.0f), h));
-		const float scaleX = x1 > x0 ? (source.x1 - source.x0) / (x1 - x0) : 1.0f;
-		const float scaleY = y1 > y0 ? (source.y1 - source.y0) / (y1 - y0) : 1.0f;
-		r.source = { source.x0 + (rx0 - x0) * scaleX, source.y0 + (ry0 - y0) * scaleY,
-			source.x0 + (rx1 - x0) * scaleX, source.y0 + (ry1 - y0) * scaleY };
+		const float sx0 = target.x1 < target.x0 ? source.x1 : source.x0, sx1 = target.x1 < target.x0 ? source.x0 : source.x1;
+		const float sy0 = target.y1 < target.y0 ? source.y1 : source.y0, sy1 = target.y1 < target.y0 ? source.y0 : source.y1;
+		const float scaleX = x1 > x0 ? (sx1 - sx0) / (x1 - x0) : 1.0f;
+		const float scaleY = y1 > y0 ? (sy1 - sy0) / (y1 - y0) : 1.0f;
+		r.source = { sx0 + (rx0 - x0) * scaleX, sy0 + (ry0 - y0) * scaleY,
+			sx0 + (rx1 - x0) * scaleX, sy0 + (ry1 - y0) * scaleY };
 		r.target = { rx0, ry0, rx1, ry1 };
 		return r;
 	}
@@ -894,10 +918,11 @@ if (b.x < size.x && b.y < size.y) {
 			std::fmax(0.0f, std::fmin(static_cast<float>(h), dstOrigin[1])) };
 		const float cropMax[2] = { std::fmax(cropMin[0], std::fmin(static_cast<float>(w), dstOrigin[0] + (targetW > 0.0f ? targetW : static_cast<float>(w)))),
 			std::fmax(cropMin[1], std::fmin(static_cast<float>(h), dstOrigin[1] + (targetH > 0.0f ? targetH : static_cast<float>(h)))) };
-		const float srcOrigin[2] = { g.sourceCrop.x0, g.sourceCrop.y0 };
+		const bool flipTx = g.targetCrop.x1 < g.targetCrop.x0, flipTy = g.targetCrop.y1 < g.targetCrop.y0;
+		const float srcOrigin[2] = { flipTx ? g.sourceCrop.x1 : g.sourceCrop.x0, flipTy ? g.sourceCrop.y1 : g.sourceCrop.y0 };
 		const float srcPerDst[2] = {
-			targetW > 0.0f ? (g.sourceCrop.x1 - g.sourceCrop.x0) / targetW : 1.0f,
-			targetH > 0.0f ? (g.sourceCrop.y1 - g.sourceCrop.y0) / targetH : 1.0f };
+			targetW > 0.0f ? ((flipTx ? (g.sourceCrop.x0 - g.sourceCrop.x1) : (g.sourceCrop.x1 - g.sourceCrop.x0)) / targetW) : 1.0f,
+			targetH > 0.0f ? ((flipTy ? (g.sourceCrop.y0 - g.sourceCrop.y1) : (g.sourceCrop.y1 - g.sourceCrop.y0)) / targetH) : 1.0f };
 		const float nlsActive = g.nls.valid ? 1.0f : 0.0f;
 		const float nlsCurve = static_cast<float>(g.nls.curve);
 		const float nlsGeometry = static_cast<float>(g.nls.geometry);
@@ -1166,13 +1191,17 @@ if (b.x < size.x && b.y < size.y) {
 		const float targetH = std::fabs(g.targetCrop.y1 - g.targetCrop.y0);
 		const bool cropSized = std::fabs(targetW - static_cast<float>(w)) < 1.0f &&
 			std::fabs(targetH - static_cast<float>(h)) < 1.0f;
-		const float dstOrigin[2] = { cropSized ? 0.0f : g.targetCrop.x0, cropSized ? 0.0f : g.targetCrop.y0 };
-		const float cropMin[2] = { dstOrigin[0], dstOrigin[1] };
-		const float cropMax[2] = { dstOrigin[0] + targetW, dstOrigin[1] + targetH };
-		const float srcOrigin[2] = { g.sourceCrop.x0, g.sourceCrop.y0 };
+		const bool flipTx = g.targetCrop.x1 < g.targetCrop.x0, flipTy = g.targetCrop.y1 < g.targetCrop.y0;
+		const float dstOrigin[2] = { cropSized ? 0.0f : std::fmin(g.targetCrop.x0, g.targetCrop.x1),
+			cropSized ? 0.0f : std::fmin(g.targetCrop.y0, g.targetCrop.y1) };
+		const float cropMin[2] = { std::fmax(0.0f, std::fmin(static_cast<float>(w), dstOrigin[0])),
+			std::fmax(0.0f, std::fmin(static_cast<float>(h), dstOrigin[1])) };
+		const float cropMax[2] = { std::fmax(cropMin[0], std::fmin(static_cast<float>(w), dstOrigin[0] + (targetW > 0.0f ? targetW : static_cast<float>(w)))),
+			std::fmax(cropMin[1], std::fmin(static_cast<float>(h), dstOrigin[1] + (targetH > 0.0f ? targetH : static_cast<float>(h)))) };
+		const float srcOrigin[2] = { flipTx ? g.sourceCrop.x1 : g.sourceCrop.x0, flipTy ? g.sourceCrop.y1 : g.sourceCrop.y0 };
 		const float srcPerDst[2] = {
-			targetW > 0.0f ? (g.sourceCrop.x1 - g.sourceCrop.x0) / targetW : 1.0f,
-			targetH > 0.0f ? (g.sourceCrop.y1 - g.sourceCrop.y0) / targetH : 1.0f };
+			targetW > 0.0f ? ((flipTx ? (g.sourceCrop.x0 - g.sourceCrop.x1) : (g.sourceCrop.x1 - g.sourceCrop.x0)) / targetW) : 1.0f,
+			targetH > 0.0f ? ((flipTy ? (g.sourceCrop.y0 - g.sourceCrop.y1) : (g.sourceCrop.y1 - g.sourceCrop.y0)) / targetH) : 1.0f };
 		const float nlsActive = g.nls.valid ? 1.0f : 0.0f;
 		const float nlsCurve = static_cast<float>(g.nls.curve);
 		const float nlsGeometry = static_cast<float>(g.nls.geometry);
@@ -1202,7 +1231,32 @@ if (b.x < size.x && b.y < size.y) {
 			holds[i][2] = (std::max)(r.x0, r.x1);
 			holds[i][3] = (std::max)(r.y0, r.y1);
 		}
-		pl_shader_var used[32];
+		float activeMin[2] = { cropMin[0], cropMin[1] }, activeMax[2] = { cropMax[0], cropMax[1] };
+		if (g.hasActiveSourceRect && std::isfinite(g.activeSourceRect.x0) && std::isfinite(g.activeSourceRect.y0) &&
+			std::isfinite(g.activeSourceRect.x1) && std::isfinite(g.activeSourceRect.y1) &&
+			std::fabs(srcPerDst[0]) > 1e-8f && std::fabs(srcPerDst[1]) > 1e-8f)
+		{
+			auto invA = [&](int a, float sT) -> float {
+				if (!g.nls.valid) return dstOrigin[a] + (sT - srcOrigin[a]) / srcPerDst[a];
+				double lo = cropMin[a], hi = cropMax[a];
+				auto ev = [&](double pV) {
+					double u = ((srcOrigin[a] + (pV - dstOrigin[a]) * srcPerDst[a]) - domain[a]) / domain[a + 2];
+					return domain[a] + std::fmax(0.0, std::fmin(1.0, NlsMaskMapping::MapCoordinate(
+						u, a ? g.nls.yScale : g.nls.xScale, g.nls.curve, g.nls.geometry, a ? g.nls.yProtect : g.nls.xProtect))) * domain[a + 2];
+				};
+				const bool inc = ev(hi) >= ev(lo);
+				for (int it = 0; it < 22; ++it) { const double m = 0.5 * (lo + hi); if ((ev(m) < sT) == inc) lo = m; else hi = m; }
+				return static_cast<float>(0.5 * (lo + hi));
+			};
+			const float px0 = invA(0, g.activeSourceRect.x0), px1 = invA(0, g.activeSourceRect.x1);
+			const float py0 = invA(1, g.activeSourceRect.y0), py1 = invA(1, g.activeSourceRect.y1);
+			const float mx0 = std::fmax(cropMin[0], std::fmin(cropMax[0], std::fmin(px0, px1)));
+			const float mx1 = std::fmax(cropMin[0], std::fmin(cropMax[0], std::fmax(px0, px1)));
+			const float my0 = std::fmax(cropMin[1], std::fmin(cropMax[1], std::fmin(py0, py1)));
+			const float my1 = std::fmax(cropMin[1], std::fmin(cropMax[1], std::fmax(py0, py1)));
+			if (mx1 > mx0 && my1 > my0) { activeMin[0] = mx0; activeMin[1] = my0; activeMax[0] = mx1; activeMax[1] = my1; }
+		}
+		pl_shader_var used[36];
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -1217,6 +1271,8 @@ if (b.x < size.x && b.y < size.y) {
 		used[n++] = { pl_var_float("min_trusted_share"), &minTrustedShare, true };
 		used[n++] = { pl_var_vec2("crop_min"), cropMin, true };
 		used[n++] = { pl_var_vec2("crop_max"), cropMax, true };
+		used[n++] = { pl_var_vec2("active_min"), activeMin, true };
+		used[n++] = { pl_var_vec2("active_max"), activeMax, true };
 		if (fieldSettings.blockTaper)
 		{
 			used[n++] = { pl_var_float("taper_tol"), &taperTol, true };

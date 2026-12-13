@@ -5403,6 +5403,28 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			(settings.holdFeatherPx > 0.0f ? 512u : 0u) |
 			(settings.blockTaper ? 1024u : 0u) |
 			(settings.sourceWarpCatmull ? 2048u : 0u);
+		static const char* const kWarpCatmullPicClampGlsl = R"GLSL(
+#undef DEFINE_CATMULL
+#define DEFINE_CATMULL(NAME, TEX) \
+vec4 NAME(vec2 p) \
+{ \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
+    ivec2 actLo = clamp(ivec2(floor(pic_rect.xy + vec2(1e-4))), ivec2(0), hi); \
+    ivec2 actHi = max(actLo, clamp(ivec2(ceil(pic_rect.zw - vec2(1e-4))) - ivec2(1), actLo, hi)); \
+    vec2 g = p - vec2(0.5); \
+    ivec2 i0 = ivec2(floor(g)); \
+    vec2 f = g - vec2(i0); \
+    vec4 wx = gp_catmull_w(f.x), wy = gp_catmull_w(f.y), acc = vec4(0.0); \
+    for (int j = 0; j < 4; j++) { \
+        int yy = clamp(i0.y + j - 1, actLo.y, actHi.y); \
+        vec4 row = vec4(0.0); \
+        for (int i = 0; i < 4; i++) \
+            row += wx[i] * texelFetch(TEX, ivec2(clamp(i0.x + i - 1, actLo.x, actHi.x), yy), 0); \
+        acc += wy[j] * row; \
+    } \
+    return acc; \
+}
+)GLSL";
 		const char* header = warpHeaders.Get(wKey, [&]() {
 			return std::string(fill ? "#define FILL\n" : "") + (pixel ? "#define PIXEL_TRUST\n" : "") +
 				(pixel && settings.pixelTrustedVectors ? "#define PIXEL_TRUSTED_VECTORS 1\n" : "") +
@@ -5410,7 +5432,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				(pixel && settings.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
 				(landCheck ? "#define LAND_A 1\n" : "") +
 				WarpHeader(settings, split, withCamera) + (fill ? FILL_HEADER : "") + (pixel ? FIELD_ALL_GLSL : "") +
-				(settings.sourceWarpCatmull ? std::string(GrainPreserve::CatmullGlsl()) + WARP_SAMPLE_CATMULL : std::string(WARP_SAMPLE_BILINEAR));
+				(settings.sourceWarpCatmull ? std::string(GrainPreserve::CatmullGlsl()) + kWarpCatmullPicClampGlsl + WARP_SAMPLE_CATMULL : std::string(WARP_SAMPLE_BILINEAR));
 		});
 		const float objectStrength = settings.objectStrength;
 		// Delta 9: H1 in luma (source) pixels; H3 thresholds.
@@ -5447,6 +5469,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			hi[0] = std::fmax(lo[0], (pHi[0] / sc[0] - .5f) / float(pw)); hi[1] = std::fmax(lo[1], (pHi[1] / sc[1] - .5f) / float(ph));
 		};
 		uvB(lumaScale, a.luma->params.w, a.luma->params.h, lUvLo, lUvHi);
+		const float lPicRect[4] = { pLo[0] / lumaScale[0], pLo[1] / lumaScale[1], pHi[0] / lumaScale[0], pHi[1] / lumaScale[1] };
 		pl_shader_var lumaVars[16];
 		int numLumaVars = 0;
 		lumaVars[numLumaVars++] = { pl_var_float("shift"), &shift, true };
@@ -5454,6 +5477,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		lumaVars[numLumaVars++] = { pl_var_vec2("pic_max"), pHi, true };
 		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_min"), lUvLo, true };
 		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_max"), lUvHi, true };
+		if (settings.sourceWarpCatmull) lumaVars[numLumaVars++] = { pl_var_vec4("pic_rect"), lPicRect, true };
 		lumaVars[numLumaVars++] = { pl_var_vec2("luma_scale"), lumaScale, true };
 		lumaVars[numLumaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) lumaVars[numLumaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };
@@ -5495,6 +5519,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		if (withCamera)
 			chromaDesc[numChromaDesc++] = Sampled("camera", camera, false);
 		uvB(chromaScale, a.chroma->params.w, a.chroma->params.h, cUvLo, cUvHi);
+		const float cPicRect[4] = { pLo[0] / chromaScale[0], pLo[1] / chromaScale[1], pHi[0] / chromaScale[0], pHi[1] / chromaScale[1] };
 		pl_shader_var chromaVars[16];
 		int numChromaVars = 0;
 		chromaVars[numChromaVars++] = { pl_var_float("shift"), &shift, true };
@@ -5502,6 +5527,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		chromaVars[numChromaVars++] = { pl_var_vec2("pic_max"), pHi, true };
 		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_min"), cUvLo, true };
 		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_max"), cUvHi, true };
+		if (settings.sourceWarpCatmull) chromaVars[numChromaVars++] = { pl_var_vec4("pic_rect"), cPicRect, true };
 		chromaVars[numChromaVars++] = { pl_var_vec2("chroma_scale"), chromaScale, true };
 		chromaVars[numChromaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) chromaVars[numChromaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };

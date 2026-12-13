@@ -904,18 +904,25 @@ namespace LedDrive
 					lock.unlock();
 					{
 						std::lock_guard<std::timed_mutex> guard(portMutex);
+						const bool isL = command.first == "LPW1", isC = command.first == "CNTR";
 						bool skip = false;
+						int val = command.second, ack = -1;
 						{
 							std::lock_guard<std::mutex> stateGuard(stateMutex);
-							skip = shuttingDown;
+							skip = stopping || shuttingDown || !opened;
+							if (!skip) {
+								nextSendAllowed = std::max(clock->Now(), replyBackoffUntil);
+								sinceBurst = 0;
+								if (isL) { val = Clamp(val); scriptLight = -1; }
+								else if (isC) { val = std::max(0, std::min(100, val)); scriptContrast = -1; }
+							}
 						}
-						if (!skip)
+						if (!skip && Transact(Format(command.first.c_str(), std::to_string(val)),
+							command.first.c_str(), &ack, config.ackTimeoutMs, -1, isL ? val : -1, true, isC ? val : -1) && (isL || isC))
 						{
-							int val = command.second;
-							if (command.first == "LPW1") val = Clamp(val);
-							else if (command.first == "CNTR") val = std::max(0, std::min(100, val));
-							Transact(Format(command.first.c_str(), std::to_string(val)),
-								command.first.c_str(), nullptr, config.ackTimeoutMs, -1, -1, true);
+							std::lock_guard<std::mutex> stateGuard(stateMutex);
+							if (isL) lastLight = ack >= 0 ? ack : val;
+							if (isC) { state.contrastKnown = true; state.contrast = ack >= 0 ? ack : val; }
 						}
 					}
 					lock.lock();
