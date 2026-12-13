@@ -295,6 +295,9 @@ namespace GrainSplit
 			// Diagnostic/test: ChunkedOnly forces the 16x16 chunked STATS (the pre-fast-path kernel) for A/B timing and parity;
 			// production leaves Auto. Disables both the Unit-5 and the Unit-6 whole-block STATS; no other pass changes.
 			StatsVariant statsVariant = StatsVariant::Auto;
+			// GSP-04: Optional horizontal scale factor (0.0 = isotropic, uses `scale` on both axes; > 0.0 = horizontal band sigmas
+			// use `scaleX` while vertical sigmas use `scale`, e.g. 4:2:2 chroma where horizontal subsampling is 2x vertical).
+			double scaleX = 0.0;
 		};
 
 		// THE size law of a Compute made through a fill's GPU context (Full layout): every texture it makes. The four working
@@ -416,7 +419,8 @@ namespace GrainSplit
 				const Options& options, uint32_t step);
 			// The scratch-arena requests of one Compute (scope kArenaScope, owner "grain_split", T0): two half-size rg32f planes,
 			// the rgba32f per-(sub-block, chunk) partial sums of the grain level pass and the rgba32f block grid (the same for both layouts).
-			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int w, int h, int B, GrainSplit::Storage storage);
+			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int w, int h, int B, GrainSplit::Storage storage,
+				int subBlocks = DefaultParams().subBlocks);
 			bool ScratchShort() const { return m_scratchShort; }
 			// "" or why the requested Compact storage was replaced by Full (ChooseStorage); StorageDecision() is the
 			// FallbackCatalog entry (engaged while the last Compute had to fall back).
@@ -449,7 +453,8 @@ namespace GrainSplit
 				bool compact = false;
 				bool unit6 = false;
 				GrainSplit::Storage storage = GrainSplit::Storage::Full;
-				int w = 0, h = 0, bw = 0, bh = 0;
+				pl_gpu gpu = nullptr;
+				int w = 0, h = 0, B = 0, bw = 0, bh = 0;
 				pl_tex tmp = nullptr, low = nullptr, part = nullptr, quiet = nullptr, level = nullptr, blocks = nullptr, outFull = nullptr, outA = nullptr, outB = nullptr;
 				pl_tex g1H = nullptr, g1 = nullptr;
 			};

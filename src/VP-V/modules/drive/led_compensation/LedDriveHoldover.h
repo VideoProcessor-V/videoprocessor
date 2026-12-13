@@ -159,6 +159,14 @@ namespace LedDrive
 			return adopted;
 		}
 
+		// Extracts any parked drive without stopping it yet so StopForShutdown can stop it
+		// alongside active drives and propagate its restore confirmation boolean.
+		Ptr TakeParked()
+		{
+			std::lock_guard<std::mutex> guard(mutex);
+			return slot.Take();
+		}
+
 		// Stops a parked drive at once (the filter is going away). True when one was parked.
 		bool EndNow(const char* reason)
 		{

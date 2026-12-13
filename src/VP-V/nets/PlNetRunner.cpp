@@ -11,11 +11,11 @@
 #include "RgbLumaDelta.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <regex>
 #include <sstream>
 #include <utility>
 
@@ -29,6 +29,38 @@ namespace VpNets
 		// per-frame input scaling factors (e.g. SDR/HDR/POST_KERNEL mul variants) without
 		// unbounded growth if a caller varies mul dynamically (#822).
 		constexpr size_t kMaxHeaderCacheEntries = 8;
+
+		constexpr const char* kMonoLumaDeltaPass =
+			"//!PARAM vp_delta_scale\n"
+			"//!TYPE float\n"
+			"//!MINIMUM 0.0\n"
+			"//!MAXIMUM 4.0\n"
+			"1.0\n"
+			"\n"
+			"//!PARAM vp_clamp_unit\n"
+			"//!TYPE float\n"
+			"//!MINIMUM 0.0\n"
+			"//!MAXIMUM 1.0\n"
+			"0.0\n"
+			"\n"
+			"//!DESC VP luma delta (1-component POST_KERNEL range splice)\n"
+			"//!HOOK LUMA\n"
+			"//!BIND HOOKED\n"
+			"//!BIND LUMA_BEFORE\n"
+			"//!BIND LUMA_AFTER\n"
+			"//!COMPONENTS 1\n"
+			"\n"
+			"vec4 hook() {\n"
+			"    ivec2 p = ivec2(HOOKED_pos * HOOKED_size);\n"
+			"    float y0 = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n"
+			"    float d = (texelFetch(LUMA_AFTER_raw, p, 0).x * LUMA_AFTER_mul - texelFetch(LUMA_BEFORE_raw, p, 0).x * LUMA_BEFORE_mul) * vp_delta_scale;\n"
+			"    if ((floatBitsToUint(d) & 0x7f800000u) == 0x7f800000u) d = 0.0;\n"
+			"    if (vp_clamp_unit > 0.5) {\n"
+			"        y0 = ((floatBitsToUint(y0) & 0x7f800000u) == 0x7f800000u) ? 0.0 : y0;\n"
+			"        return vec4(clamp(y0 + d, 0.0, 1.0), 0.0, 0.0, 1.0);\n"
+			"    }\n"
+			"    return vec4(y0 + d, 0.0, 0.0, 1.0);\n"
+			"}\n";
 
 		const char* FamilyName(TexFormat intermediate, int comps)
 		{
@@ -83,9 +115,8 @@ namespace VpNets
 					out.ops.push_back(std::move(op));
 					continue;
 				}
-				char* end = nullptr;
-				const float num = std::strtof(tok.c_str(), &end);
-				if (end && *end == '\0')
+				float num = 0.0f;
+				if (Detail::ParseFloatClassic(tok, num))
 				{
 					++depth;
 					ParsedSizeOp op;
@@ -121,6 +152,92 @@ namespace VpNets
 			if (a.size() != b.size()) return false;
 			return a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 		}
+
+		std::string ClampTanhCalls(const std::string& src)
+		{
+			std::string out;
+			out.reserve(src.size() + 64);
+			size_t i = 0;
+			while (i < src.size())
+			{
+				if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '/')
+				{
+					const size_t nl = src.find('\n', i + 2);
+					if (nl == std::string::npos)
+					{
+						out.append(src, i, std::string::npos);
+						break;
+					}
+					out.append(src, i, nl - i + 1);
+					i = nl + 1;
+					continue;
+				}
+				if (src[i] == '/' && i + 1 < src.size() && src[i + 1] == '*')
+				{
+					const size_t close = src.find("*/", i + 2);
+					if (close == std::string::npos)
+					{
+						out.append(src, i, std::string::npos);
+						break;
+					}
+					out.append(src, i, close - i + 2);
+					i = close + 2;
+					continue;
+				}
+				if (i + 4 < src.size() && src.compare(i, 4, "tanh") == 0 &&
+					(i == 0 || (!Detail::IsIdentChar(src[i - 1]) && src[i - 1] != '.')))
+				{
+					size_t lp = i + 4;
+					while (lp < src.size() && std::isspace(static_cast<unsigned char>(src[lp])))
+						++lp;
+					if (lp < src.size() && src[lp] == '(')
+					{
+						int depth = 1;
+						size_t rp = lp + 1;
+						while (rp < src.size() && depth > 0)
+						{
+							if (src[rp] == '/' && rp + 1 < src.size() && src[rp + 1] == '/')
+							{
+								const size_t nl = src.find('\n', rp + 2);
+								rp = (nl == std::string::npos) ? src.size() : (nl + 1);
+								continue;
+							}
+							if (src[rp] == '/' && rp + 1 < src.size() && src[rp + 1] == '*')
+							{
+								const size_t close = src.find("*/", rp + 2);
+								rp = (close == std::string::npos) ? src.size() : (close + 2);
+								continue;
+							}
+							if (src[rp] == '(') ++depth;
+							else if (src[rp] == ')') --depth;
+							if (depth > 0) ++rp;
+						}
+						if (depth == 0 && rp < src.size())
+						{
+							const std::string inner = ClampTanhCalls(src.substr(lp + 1, rp - (lp + 1)));
+							out += "tanh(clamp(" + inner + ", -15.0, 15.0))";
+							i = rp + 1;
+							continue;
+						}
+					}
+				}
+				out.push_back(src[i]);
+				++i;
+			}
+			return out;
+		}
+
+		std::string BuildScaledOutputBody(int components, float scale)
+		{
+			const std::string s = VpvGpu::Num(scale);
+			if (components <= 1)
+				return "vec4 vp_c = hook(); color = vec4(vp_c.x * " + s + ", 0.0, 0.0, 1.0);";
+			if (components == 2)
+				return "vec4 vp_c = hook(); color = vec4(vp_c.xy * " + s + ", 0.0, 1.0);";
+			if (components == 3)
+				return "vec4 vp_c = hook(); color = vec4(vp_c.xyz * " + s + ", vp_c.w);";
+			return "color = hook() * " + s + ";";
+		}
 	}
 
 	struct PlNetRunner::Impl
@@ -145,7 +262,7 @@ namespace VpNets
 			std::vector<std::string> bindRawNames;     // b + "_raw"
 			std::vector<std::string> bindStageKeys;    // "@stage:" + (b == "HOOKED" ? pass.hook : b)
 			std::vector<bool> bindIsHooked;
-			std::vector<bool> bindUsesTex;             // pass.body.find(b + "_tex(") != npos
+			std::vector<bool> bindUsesTex;             // identifier-bounded _tex/_texOff linear sampling
 			std::vector<size_t> usedParamIndices;      // indices into pkg.params referenced by pass.body
 			std::vector<std::string> headerParts;      // static macro template pieces split around each *_mul literal
 			std::vector<HeaderCacheEntry> headerCache; // bounded mul-keyed fullHeader cache (#822)
@@ -223,6 +340,7 @@ namespace VpNets
 		std::vector<PreparedFusedLayer> preparedFused;
 		std::vector<pl_tex> scratchFusedIns;
 		std::vector<pl_tex> scratchFusedOuts;
+		std::vector<pl_tex> scratchBusyTex;
 		std::vector<pl_shader_desc> scratchDescs;
 		std::vector<pl_shader_var> scratchVars;
 		std::vector<float> scratchFvals;
@@ -230,9 +348,16 @@ namespace VpNets
 		std::vector<float> scratchMuls;
 		std::vector<float> scratchEvalStack;
 		VpvGpu::ParamSsboPool paramSsboPool;
+		std::unique_ptr<PlNetRunner> monoDeltaRunner;
 
 		void Destroy(bool forgetOnly = false)
 		{
+			if (monoDeltaRunner)
+			{
+				if (forgetOnly) monoDeltaRunner->ForgetGpuHandles();
+				else monoDeltaRunner->Release();
+				monoDeltaRunner.reset();
+			}
 			if (gpu && !forgetOnly)
 			{
 				for (auto& kv : pool) pl_tex_destroy(gpu, &kv.second);
@@ -343,7 +468,7 @@ namespace VpNets
 					case '%': r = std::fmod(a, b); break;
 					case '>': r = a > b ? 1.0f : 0.0f; break;
 					case '<': r = a < b ? 1.0f : 0.0f; break;
-					default: r = std::fabs(a - b) <= 1e-6f * std::fmax(a, b) ? 1.0f : 0.0f; break;
+					default: r = std::fabs(a - b) <= 1e-6f * std::fmax(std::fabs(a), std::fabs(b)) ? 1.0f : 0.0f; break;
 					}
 					if (!std::isfinite(r))
 					{
@@ -379,7 +504,37 @@ namespace VpNets
 			return t;
 		}
 
-		pl_fmt PassFormat(const NetPass& pass, bool isLast) const
+		// Acquires an output texture that never collides with any bound input/gate/sibling-output
+		// pl_tex of this pass or fused layer (prevents self-SAVE resize UAF and D3D11 SRV+RTV/UAV hazard).
+		pl_tex AcquireOutputTexture(const std::string& basePoolKey, int w, int h, pl_fmt fmt, bool compute,
+			const pl_tex* disallow, size_t numDisallow)
+		{
+			std::string altKey;
+			for (size_t attempt = 0; ; ++attempt)
+			{
+				const std::string& key = (attempt == 0)
+					? basePoolKey
+					: (altKey = basePoolKey + (attempt == 1 ? std::string("#ping") : ("#ping" + std::to_string(attempt))));
+				const auto it = pool.find(key);
+				const pl_tex existing = (it != pool.end()) ? it->second : nullptr;
+				bool busy = false;
+				if (existing != nullptr)
+				{
+					for (size_t k = 0; k < numDisallow; ++k)
+					{
+						if (disallow[k] == existing)
+						{
+							busy = true;
+							break;
+						}
+					}
+				}
+				if (!busy)
+					return TextureByPoolKey(key, w, h, fmt, compute);
+			}
+		}
+
+		pl_fmt PassFormat(const NetPass& pass, bool isLast, bool r16Disabled) const
 		{
 			const unsigned need = static_cast<unsigned>(PL_FMT_CAP_SAMPLEABLE) | static_cast<unsigned>(pass.IsCompute() ? PL_FMT_CAP_STORABLE : PL_FMT_CAP_RENDERABLE);
 			auto ok = [&](pl_fmt f) { return f && (static_cast<unsigned>(f->caps) & need) == need; };
@@ -388,8 +543,8 @@ namespace VpNets
 				// The net output keeps full precision: fp16 has ~0.5 code steps near white.
 				if (params.output == TexFormat::R16Unorm)
 				{
-					pl_fmt f = pl_find_named_fmt(gpu, "r16");
-					if (ok(f)) return f;
+					const pl_fmt f = r16Disabled ? nullptr : pl_find_named_fmt(gpu, "r16");
+					return ok(f) ? f : nullptr;
 				}
 				pl_fmt f = pl_find_named_fmt(gpu, FamilyName(TexFormat::Rgba32f, pass.components));
 				if (ok(f)) return f;
@@ -428,7 +583,10 @@ namespace VpNets
 				!m.EvalSize(pf->heightExpr, L.height, L.hook, h, nullptr))
 				return 0;
 		}
+		if (w < 2 || h < 2 || static_cast<uint32_t>(w) > m.gpu->limits.max_tex_2d_dim || static_cast<uint32_t>(h) > m.gpu->limits.max_tex_2d_dim)
+			return 0;
 		m.scratchFusedIns.clear();
+		m.scratchBusyTex.clear();
 		for (size_t g = 0; g < L.inputs.size(); ++g)
 		{
 			const pl_tex t = m.LookupPrecomputed(L.inputs[g], pf->inputStageKeys[g], pf->inputIsHooked[g]);
@@ -436,9 +594,16 @@ namespace VpNets
 				m.MulOfPrecomputed(L.inputs[g], pf->inputStageKeys[g], pf->inputIsHooked[g]) != 1.0f)
 				return 0;
 			m.scratchFusedIns.push_back(t);
+			m.scratchBusyTex.push_back(t);
 		}
 		pl_tex gate = nullptr;
-		if (!L.gate.empty() && !(gate = m.LookupPrecomputed(L.gate, pf->gateStageKey, pf->gateIsHooked))) return 0;
+		if (!L.gate.empty())
+		{
+			gate = m.LookupPrecomputed(L.gate, pf->gateStageKey, pf->gateIsHooked);
+			if (!gate || m.MulOfPrecomputed(L.gate, pf->gateStageKey, pf->gateIsHooked) != 1.0f)
+				return 0;
+			m.scratchBusyTex.push_back(gate);
+		}
 		if (!pf->format)
 		{
 			if (error) *error = m.pkg.name + ": fused layer: texture creation failed";
@@ -447,13 +612,15 @@ namespace VpNets
 		m.scratchFusedOuts.clear();
 		for (size_t o = 0; o < L.outputs.size(); ++o)
 		{
-			const pl_tex t = m.TextureByPoolKey(pf->outputPoolKeys[o], w, h, pf->format, true);
+			const pl_tex t = m.AcquireOutputTexture(pf->outputPoolKeys[o], w, h, pf->format, true,
+				m.scratchBusyTex.data(), m.scratchBusyTex.size());
 			if (!t)
 			{
 				if (error) *error = m.pkg.name + ": fused layer: texture creation failed";
 				return -1;
 			}
 			m.scratchFusedOuts.push_back(t);
+			m.scratchBusyTex.push_back(t);
 		}
 		m.scratchDescs.clear();
 		for (size_t g = 0; g < m.scratchFusedIns.size(); ++g)
@@ -557,12 +724,9 @@ namespace VpNets
 		m.pkg = pkg;
 		m.params = params;
 		// HLSL tanh can return NaN for |x| above ~44; tanh(15) is already 1 in float, so clamping the
-		// argument changes nothing else (audit 2026-10-24).
-		{
-			static const std::regex kTanh(R"(tanh\(([^()]*)\))");
-			for (NetPass& p : m.pkg.passes)
-				p.body = std::regex_replace(p.body, kTanh, "tanh(clamp($1, -15.0, 15.0))");
-		}
+		// argument across arbitrarily nested expressions changes nothing else (audit 2026-10-24, NET-06).
+		for (NetPass& p : m.pkg.passes)
+			p.body = ClampTanhCalls(p.body);
 		m.layers.clear();
 		m.fused.clear();
 		m.layerAt.clear();
@@ -624,8 +788,9 @@ namespace VpNets
 		// template pieces ONCE in Prepare() (after the tanh body rewrite above) so steady-state
 		// Run() does zero body scans, zero header template rebuilds, and minimal heap allocs.
 		const bool postKernel = m.pkg.contract.site == RunSite::PostKernelHook;
+		const bool r16Disabled = std::find(disabled.begin(), disabled.end(), TexFormat::R16Unorm) != disabled.end();
 		m.hookedName = postKernel ? "SCALER_OUT" : "HOOKED";
-		m.scaledOutputBody = "color = hook() * " + VpvGpu::Num(m.params.outputScale) + ";";
+		m.scaledOutputBody = BuildScaledOutputBody(m.pkg.passes.back().components, m.params.outputScale);
 		m.stageBinds.clear();
 		m.preparedPasses.clear();
 		m.preparedPasses.reserve(m.pkg.passes.size());
@@ -636,6 +801,8 @@ namespace VpNets
 			const NetPass& pass = m.pkg.passes[i];
 			const bool isLast = i + 1 == m.pkg.passes.size();
 			const std::string stageKey = "@stage:" + pass.hook;
+			const std::string strippedBody = Detail::StripGlslComments(pass.body);
+			const bool sameSizePass = pass.width.empty() && pass.height.empty();
 			bool seenStage = false;
 			for (const Impl::StageBind& sb : m.stageBinds)
 				if (sb.stageKey == stageKey) { seenStage = true; break; }
@@ -667,7 +834,7 @@ namespace VpNets
 				const bool isHooked = (b == "HOOKED");
 				pp.bindIsHooked.push_back(isHooked);
 				pp.bindStageKeys.push_back(isHooked ? stageKey : ("@stage:" + b));
-				pp.bindUsesTex.push_back(pass.body.find(b + "_tex(") != std::string::npos);
+				pp.bindUsesTex.push_back(Detail::BindingUsesLinearTex(strippedBody, b, isHooked && sameSizePass));
 				cur += "#define " + b + "_pos VPNN_POS\n";
 				cur += "#define " + b + "_size vec2(textureSize(" + b + "_raw, 0))\n";
 				cur += "#define " + b + "_pt (vec2(1.0) / " + b + "_size)\n";
@@ -681,7 +848,7 @@ namespace VpNets
 			pp.headerParts.push_back(std::move(cur));
 			for (size_t k = 0; k < m.pkg.params.size(); ++k)
 			{
-				if (pass.body.find(m.pkg.params[k].name) != std::string::npos)
+				if (Detail::ContainsGlslIdent(strippedBody, m.pkg.params[k].name))
 					pp.usedParamIndices.push_back(k);
 			}
 			if (!pass.width.empty())
@@ -689,7 +856,12 @@ namespace VpNets
 				pp.widthExpr = PreparseSizeExpr(pass.width, pass.hook);
 				pp.heightExpr = PreparseSizeExpr(pass.height, pass.hook);
 			}
-			pp.format = m.PassFormat(pass, isLast);
+			pp.format = m.PassFormat(pass, isLast, r16Disabled);
+			if (!pp.format)
+			{
+				if (error) *error = m.pkg.name + ": pass " + std::to_string(i) + " '" + pass.desc + "': no usable texture format for this pass";
+				return false;
+			}
 			maxBinds = (std::max)(maxBinds, pass.binds.size());
 			maxDescs = (std::max)(maxDescs, pass.binds.size() + 1);
 			m.preparedPasses.push_back(std::move(pp));
@@ -703,6 +875,7 @@ namespace VpNets
 		}
 		m.scratchFusedIns.reserve(maxFusedIns);
 		m.scratchFusedOuts.reserve(maxFusedOuts);
+		m.scratchBusyTex.reserve(maxDescs + 1);
 		m.scratchDescs.reserve(maxDescs);
 		m.scratchVars.reserve(m.pkg.params.size() + 1);
 		m.scratchFvals.resize(m.pkg.params.size());
@@ -723,6 +896,11 @@ namespace VpNets
 		if (deltaRunner) { deltaRunner->ForgetGpuHandles(); deltaRunner.reset(); }
 		impl->Destroy(true);
 		impl->prepared = false;
+	}
+
+	void* PlNetRunner::OwnerGpu() const
+	{
+		return impl ? static_cast<void*>(const_cast<pl_gpu_t*>(impl->gpu)) : nullptr;
 	}
 
 	void PlNetRunner::Release()
@@ -774,6 +952,12 @@ namespace VpNets
 			if (error) *error = "POST_KERNEL: no hook texture or scaler source";
 			return false;
 		}
+		if (!std::isfinite(opt.rangeScale) || !(opt.rangeScale > 0.0f) || !std::isfinite(opt.rangeOffset) ||
+			!std::isfinite(opt.kr) || !std::isfinite(opt.kb) || !std::isfinite(opt.mulOut) || !std::isfinite(opt.mulSrc))
+		{
+			if (error) *error = "invalid PostKernelOptions range/luma parameters";
+			return false;
+		}
 		const NetDeviceContext device = DeviceFromHook(params);
 		// The picture is the destination rect's size at the texture origin (AdaptiveDownscale::Blending).
 		const int w = static_cast<int>(std::abs(params->dst_rect.x1 - params->dst_rect.x0));
@@ -793,17 +977,35 @@ namespace VpNets
 		so.rect[3] = static_cast<float>(h);
 		NetTexture ss = scalerSrc;
 		ss.mul = opt.mulSrc;
-		if (so.components == 1 && ss.components == 1)
+		int soW = 0, soH = 0, ssW = 0, ssH = 0;
+		if (!so.ActiveSize(soW, soH))
+		{
+			if (error) *error = "SCALER_OUT: a fractional or out-of-range picture rect is not supported (exact copy impossible)";
+			return false;
+		}
+		if (!ss.ActiveSize(ssW, ssH))
+		{
+			if (error) *error = "SCALER_SRC: a fractional or out-of-range picture rect is not supported (exact copy impossible)";
+			return false;
+		}
+		if (!impl->params.skipSizeBypass && NeuralBypassForSize(ssW, ssH))
+		{
+			if (error) *error = "bypass: source above 3840x2160 (8K rule)";
+			return false;
+		}
+		const bool unitRange = opt.rangeScale == 1.0f && opt.rangeOffset == 0.0f;
+		if (so.components == 1 && ss.components == 1 && unitRange && !opt.clampToUnit)
 		{
 			NetRunInputs in;
 			in.textures["SCALER_OUT"] = so;
 			in.textures["SCALER_SRC"] = ss;
 			return Run(device, in, output, error);
 		}
-		// RGB: luma of both (the trained range), D on luma, the luma delta onto R, G and B.
+		// RGB or range-scaled luma: convert to the trained luma range, run D on luma, apply the delta back.
 		auto prepareHelper = [&](std::unique_ptr<PlNetRunner>& r, const char* text, const char* name) -> bool
 		{
-			if (r) return true;
+			if (r && r->OwnerGpu() == device.gpu) return true;
+			if (r) { r->ForgetGpuHandles(); r.reset(); }
 			ParseResult pr = ParseShaderText(text, name);
 			if (!pr.ok)
 			{
@@ -813,6 +1015,7 @@ namespace VpNets
 			std::unique_ptr<PlNetRunner> tmp(new PlNetRunner());
 			NetPrepareParams pp;
 			pp.intermediate = TexFormat::Rgba32f;
+			pp.skipSizeBypass = true;
 			// The helpers carry no fingerprint: prepared directly (they are VP's own passes).
 			pr.package.fingerprint.intermediate = TexFormat::Rgba32f;
 			if (!tmp->Prepare(device, pr.package, pp, error))
@@ -820,26 +1023,48 @@ namespace VpNets
 			r = std::move(tmp);
 			return true;
 		};
-		if (!prepareHelper(lumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb") || !prepareHelper(srcLumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb_src") ||
-			!prepareHelper(deltaRunner, kRgbLumaDeltaPass, "vp_rgb_luma_delta"))
-			return false;
-		const std::map<std::string, double> lumaParams = { { "vp_kr", opt.kr }, { "vp_kb", opt.kb }, { "vp_range_scale", opt.rangeScale },
-			{ "vp_range_offset", opt.rangeOffset } };
-		NetTexture yOut, ySrc, yNet;
+		auto makeLumaParams = [](const PostKernelOptions& opt)
 		{
-			NetRunInputs in;
-			in.textures["HOOKED"] = so;
-			in.params = lumaParams;
-			if (!lumaRunner->Run(device, in, yOut, error)) return false;
+			return std::map<std::string, double>{ { "vp_kr", opt.kr }, { "vp_kb", opt.kb },
+				{ "vp_range_scale", opt.rangeScale }, { "vp_range_offset", opt.rangeOffset } };
+		};
+		PostKernelOptions monoOpt = opt;
+		monoOpt.kr = 1.0f;
+		monoOpt.kb = 0.0f;
+
+		NetTexture yOut, ySrc, yNet;
+		if (so.components == 1 && unitRange)
+		{
+			yOut = so;
 		}
-		if (ss.components == 1)
-			ySrc = ss;
 		else
 		{
+			if (!prepareHelper(lumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb"))
+				return false;
+			NetRunInputs in;
+			in.textures["HOOKED"] = so;
+			in.params = makeLumaParams(so.components == 1 ? monoOpt : opt);
+			if (!lumaRunner->Run(device, in, yOut, error)) return false;
+		}
+		if (ss.components == 1 && unitRange)
+		{
+			ySrc = ss;
+		}
+		else
+		{
+			if (!prepareHelper(srcLumaRunner, kLumaFromRgbPass, "vp_luma_from_rgb_src"))
+				return false;
 			NetRunInputs in;
 			in.textures["HOOKED"] = ss;
-			in.params = lumaParams;
+			in.params = makeLumaParams(ss.components == 1 ? monoOpt : opt);
 			if (!srcLumaRunner->Run(device, in, ySrc, error)) return false;
+		}
+		if (so.components == 1 && unitRange && !opt.clampToUnit)
+		{
+			NetRunInputs in;
+			in.textures["SCALER_OUT"] = so;
+			in.textures["SCALER_SRC"] = ySrc;
+			return Run(device, in, output, error);
 		}
 		{
 			NetRunInputs in;
@@ -851,7 +1076,16 @@ namespace VpNets
 		in.textures["HOOKED"] = so;
 		in.textures["LUMA_BEFORE"] = yOut;
 		in.textures["LUMA_AFTER"] = yNet;
-		in.params["vp_delta_scale"] = opt.rangeScale != 0.0f ? 1.0 / opt.rangeScale : 1.0;
+		in.params["vp_delta_scale"] = 1.0 / static_cast<double>(opt.rangeScale);
+		in.params["vp_clamp_unit"] = opt.clampToUnit ? 1.0 : 0.0;
+		if (so.components == 1)
+		{
+			if (!prepareHelper(impl->monoDeltaRunner, kMonoLumaDeltaPass, "vp_mono_luma_delta"))
+				return false;
+			return impl->monoDeltaRunner->Run(device, in, output, error);
+		}
+		if (!prepareHelper(deltaRunner, kRgbLumaDeltaPass, "vp_rgb_luma_delta"))
+			return false;
 		return deltaRunner->Run(device, in, output, error);
 	}
 
@@ -869,7 +1103,7 @@ namespace VpNets
 			if (error) *error = "the call site's gpu is not the one the net was prepared on";
 			return false;
 		}
-		const ResolvedInputs res = ResolveInputs(m.pkg, in);
+		const ResolvedInputs res = ResolveInputs(m.pkg, in, m.params.skipSizeBypass);
 		if (!res.ok || res.bypass)
 		{
 			if (error) *error = res.bypass ? "bypass: " + res.reason : res.reason;
@@ -900,15 +1134,14 @@ namespace VpNets
 				// texture first. Fractional crops cannot be copied exactly: refused, visibly.
 				if (kv.second.HasRect())
 				{
-					const float* r = kv.second.rect;
-					const int x0 = static_cast<int>(std::lround(r[0])), y0 = static_cast<int>(std::lround(r[1]));
-					const int x1 = static_cast<int>(std::lround(r[2])), y1 = static_cast<int>(std::lround(r[3]));
-					if (std::fabs(r[0] - x0) > 1e-3f || std::fabs(r[1] - y0) > 1e-3f || std::fabs(r[2] - x1) > 1e-3f || std::fabs(r[3] - y1) > 1e-3f ||
-						x0 < 0 || y0 < 0 || x1 > t->params.w || y1 > t->params.h || x1 <= x0 || y1 <= y0)
+					int aw = 0, ah = 0, x0 = 0, y0 = 0;
+					if (!kv.second.ActiveSize(aw, ah, &x0, &y0) ||
+						x0 < 0 || y0 < 0 || x0 + aw > t->params.w || y0 + ah > t->params.h)
 					{
 						if (error) *error = kv.first + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
 						return false;
 					}
+					const int x1 = x0 + aw, y1 = y0 + ah;
 					if (x0 != 0 || y0 != 0 || x1 != t->params.w || y1 != t->params.h)
 					{
 						if (!(t->params.format->caps & PL_FMT_CAP_BLITTABLE))
@@ -917,12 +1150,12 @@ namespace VpNets
 							return false;
 						}
 						pl_tex& c = m.pool["@crop:" + kv.first];
-						if (!c || c->params.w != x1 - x0 || c->params.h != y1 - y0 || c->params.format != t->params.format)
+						if (!c || c->params.w != aw || c->params.h != ah || c->params.format != t->params.format)
 						{
 							pl_tex_destroy(m.gpu, &c);
 							pl_tex_params cp{};
-							cp.w = x1 - x0;
-							cp.h = y1 - y0;
+							cp.w = aw;
+							cp.h = ah;
 							cp.format = t->params.format;
 							cp.sampleable = true;
 							cp.blit_dst = true;
@@ -937,7 +1170,7 @@ namespace VpNets
 						bp.src = t;
 						bp.dst = c;
 						bp.src_rc = { x0, y0, 0, x1, y1, 1 };
-						bp.dst_rc = { 0, 0, 0, x1 - x0, y1 - y0, 1 };
+						bp.dst_rc = { 0, 0, 0, aw, ah, 1 };
 						pl_tex_blit(m.gpu, &bp);
 						t = c;
 					}
@@ -1026,12 +1259,13 @@ namespace VpNets
 			}
 			if (w <= 0 || h <= 0 || static_cast<uint32_t>(w) > m.gpu->limits.max_tex_2d_dim || static_cast<uint32_t>(h) > m.gpu->limits.max_tex_2d_dim) return fail("unsupported pass size");
 			if (!pp.format) return fail("no usable texture format for this pass");
-			const pl_tex target = m.TextureByPoolKey(pp.poolKey, w, h, pp.format, pass.IsCompute());
-			if (!target) return fail("texture creation failed");
 
-			// Descriptors (inputs), variables (out size, labels) and mul-keyed cached mpv macros.
+			// Resolve all bound input descriptors BEFORE acquiring `target` from `m.pool` so a
+			// self-`//!SAVE` pass (e.g. `//!BIND X` + `//!SAVE X`) neither destroys its own bound
+			// input on resize nor binds the same pl_tex simultaneously as SRV and RTV/UAV (NET-01).
 			m.scratchDescs.clear();
 			m.scratchMuls.clear();
+			m.scratchBusyTex.clear();
 			for (size_t j = 0; j < pass.binds.size(); ++j)
 			{
 				const std::string& b = pass.binds[j];
@@ -1042,7 +1276,11 @@ namespace VpNets
 					return fail(b + " is sampled bilinearly (" + b + "_tex) but its format is not linear-filterable");
 				m.scratchDescs.push_back(VpvGpu::Sampled(pp.bindRawNames[j].c_str(), t, filterable));
 				m.scratchMuls.push_back(m.MulOfPrecomputed(b, pp.bindStageKeys[j], pp.bindIsHooked[j]));
+				m.scratchBusyTex.push_back(t);
 			}
+			const pl_tex target = m.AcquireOutputTexture(pp.poolKey, w, h, pp.format, pass.IsCompute(),
+				m.scratchBusyTex.data(), m.scratchBusyTex.size());
+			if (!target) return fail("texture creation failed");
 			if (pass.IsCompute())
 				m.scratchDescs.push_back(VpvGpu::Storage("out_image", target));
 			m.scratchVars.clear();

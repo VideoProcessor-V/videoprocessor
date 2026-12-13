@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <locale>
 #include <set>
+#include <sstream>
 
 // The GlslMini interpreter (see GlslMini.h for why and what is supported).
 // Layout: tokenizer -> recursive-descent parser building node/statement pools with locals
@@ -42,6 +44,31 @@ namespace VpNets
 				return true;
 			}
 
+			int BitsToInt(uint32_t u)
+			{
+				int32_t sv = 0;
+				std::memcpy(&sv, &u, sizeof(sv));
+				return static_cast<int>(sv);
+			}
+
+			uint32_t IntToBits(int v)
+			{
+				const int32_t sv = static_cast<int32_t>(v);
+				uint32_t u = 0;
+				std::memcpy(&u, &sv, sizeof(u));
+				return u;
+			}
+
+			bool ParseDoubleClassic(const std::string& s, double& out)
+			{
+				std::istringstream in(s);
+				in.imbue(std::locale::classic());
+				double v = 0.0;
+				if (!(in >> v)) return false;
+				out = v;
+				return true;
+			}
+
 			// ------------------------------------------------------------------ tokens
 			enum class Tok { End, Ident, Float, Int, Op };
 			struct Token
@@ -49,13 +76,14 @@ namespace VpNets
 				Tok kind = Tok::End;
 				std::string text;
 				double number = 0.0;
+				int intVal = 0;
 				int line = 1;
 			};
 
 			bool Tokenize(const std::string& s, std::vector<Token>& out, std::string* error)
 			{
 				static const char* kOps3[] = { "<<=", ">>=" };
-				static const char* kOps2[] = { "++", "--", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>" };
+				static const char* kOps2[] = { "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "==", "!=", "<=", ">=", "&&", "||", "<<", ">>" };
 				int line = 1;
 				size_t i = 0;
 				while (i < s.size())
@@ -93,6 +121,25 @@ namespace VpNets
 					}
 					if (std::isdigit(static_cast<unsigned char>(c)) || (c == '.' && i + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[i + 1]))))
 					{
+						if (c == '0' && i + 1 < s.size() && (s[i + 1] == 'x' || s[i + 1] == 'X'))
+						{
+							const size_t a = i;
+							i += 2;
+							if (i >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[i])))
+							{
+								if (error) *error = "line " + std::to_string(line) + ": malformed hex literal";
+								return false;
+							}
+							while (i < s.size() && std::isxdigit(static_cast<unsigned char>(s[i]))) ++i;
+							t.text = s.substr(a, i - a);
+							if (i < s.size() && (s[i] == 'u' || s[i] == 'U')) ++i;
+							t.kind = Tok::Int;
+							const uint32_t u = static_cast<uint32_t>(std::strtoull(t.text.c_str(), nullptr, 16));
+							t.intVal = BitsToInt(u);
+							t.number = static_cast<double>(t.intVal);
+							out.push_back(t);
+							continue;
+						}
 						const size_t a = i;
 						bool isFloat = false;
 						while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
@@ -108,7 +155,22 @@ namespace VpNets
 						if (i < s.size() && (s[i] == 'f' || s[i] == 'F')) { isFloat = true; ++i; }
 						else if (i < s.size() && (s[i] == 'u' || s[i] == 'U')) ++i;
 						t.kind = isFloat ? Tok::Float : Tok::Int;
-						t.number = std::strtod(t.text.c_str(), nullptr);
+						if (isFloat)
+						{
+							double dv = 0.0;
+							if (!ParseDoubleClassic(t.text, dv))
+							{
+								if (error) *error = "line " + std::to_string(line) + ": malformed float literal '" + t.text + "'";
+								return false;
+							}
+							t.number = dv;
+						}
+						else
+						{
+							const uint32_t u = static_cast<uint32_t>(std::strtoull(t.text.c_str(), nullptr, 10));
+							t.intVal = BitsToInt(u);
+							t.number = static_cast<double>(t.intVal);
+						}
 						out.push_back(t);
 						continue;
 					}
@@ -151,6 +213,7 @@ namespace VpNets
 				Dot, Length, Distance, Normalize, Any, All, Not,
 				GreaterThan, GreaterThanEqual, LessThan, LessThanEqual, Equal, NotEqual,
 				TexelFetch, Texture, ImageSize, ImageStore, IsNan, IsInf, Fma,
+				FloatBitsToUint, UintBitsToFloat,
 			};
 
 			struct Node
@@ -257,7 +320,7 @@ namespace VpNets
 			std::vector<std::map<std::string, int>> scopes;
 
 			// ---------------------------------------------------------------- parse helpers
-			const Token& Peek(size_t k = 0) const { return toks[std::min(p + k, toks.size() - 1)]; }
+			const Token& Peek(size_t k = 0) const { return toks[(std::min)(p + k, toks.size() - 1)]; }
 			bool IsOp(const char* op, size_t k = 0) const { const Token& t = Peek(k); return t.kind == Tok::Op && t.text == op; }
 			bool IsIdent(const char* id) const { const Token& t = Peek(); return t.kind == Tok::Ident && t.text == id; }
 			bool Fail(const std::string& why)
@@ -390,7 +453,7 @@ namespace VpNets
 			{
 				const int lhs = ParseTernary();
 				if (lhs < 0) return -1;
-				static const char* kAssign[] = { "=", "+=", "-=", "*=", "/=", "%=" };
+				static const char* kAssign[] = { "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=" };
 				for (const char* op : kAssign)
 					if (IsOp(op))
 					{
@@ -437,11 +500,11 @@ namespace VpNets
 
 			int ParseAnd()
 			{
-				int a = ParseEquality();
+				int a = ParseBitOr();
 				while (a >= 0 && IsOp("&&"))
 				{
 					++p;
-					const int b = ParseEquality();
+					const int b = ParseBitOr();
 					if (b < 0) return -1;
 					const int n = NewNode(NK::LogicAnd);
 					nodes[n].kids = { a, b };
@@ -470,14 +533,18 @@ namespace VpNets
 				}
 			}
 
+			int ParseBitOr() { return ParseBinaryLevel({ "|" }, &Impl::ParseBitXor); }
+			int ParseBitXor() { return ParseBinaryLevel({ "^" }, &Impl::ParseBitAnd); }
+			int ParseBitAnd() { return ParseBinaryLevel({ "&" }, &Impl::ParseEquality); }
 			int ParseEquality() { return ParseBinaryLevel({ "==", "!=" }, &Impl::ParseRelational); }
-			int ParseRelational() { return ParseBinaryLevel({ "<=", ">=", "<", ">" }, &Impl::ParseAdditive); }
+			int ParseRelational() { return ParseBinaryLevel({ "<=", ">=", "<", ">" }, &Impl::ParseShift); }
+			int ParseShift() { return ParseBinaryLevel({ "<<", ">>" }, &Impl::ParseAdditive); }
 			int ParseAdditive() { return ParseBinaryLevel({ "+", "-" }, &Impl::ParseMultiplicative); }
 			int ParseMultiplicative() { return ParseBinaryLevel({ "*", "/", "%" }, &Impl::ParseUnary); }
 
 			int ParseUnary()
 			{
-				if (IsOp("-") || IsOp("+") || IsOp("!"))
+				if (IsOp("-") || IsOp("+") || IsOp("!") || IsOp("~"))
 				{
 					const std::string op = Peek().text;
 					++p;
@@ -579,6 +646,8 @@ namespace VpNets
 					{ "equal", BI::Equal }, { "notEqual", BI::NotEqual }, { "texelFetch", BI::TexelFetch }, { "texture", BI::Texture },
 					{ "textureLod", BI::Texture }, { "imageSize", BI::ImageSize }, { "imageStore", BI::ImageStore }, { "isnan", BI::IsNan },
 					{ "isinf", BI::IsInf }, { "fma", BI::Fma },
+					{ "floatBitsToUint", BI::FloatBitsToUint }, { "floatBitsToInt", BI::FloatBitsToUint },
+					{ "uintBitsToFloat", BI::UintBitsToFloat }, { "intBitsToFloat", BI::UintBitsToFloat },
 				};
 				const auto it = kB.find(s);
 				if (it == kB.end()) return false;
@@ -599,7 +668,7 @@ namespace VpNets
 				{
 					++p;
 					const int n = NewNode(NK::Lit);
-					nodes[n].lit = t.kind == Tok::Float ? Value::Float(static_cast<float>(t.number)) : Value::Int(static_cast<int>(t.number));
+					nodes[n].lit = t.kind == Tok::Float ? Value::Float(static_cast<float>(t.number)) : Value::Int(t.intVal);
 					return n;
 				}
 				if (IsOp("("))
@@ -625,7 +694,7 @@ namespace VpNets
 					{
 						++p;
 						int len = 0;
-						if (Peek().kind == Tok::Int) { len = static_cast<int>(Peek().number); ++p; }
+						if (Peek().kind == Tok::Int) { len = Peek().intVal; ++p; }
 						if (!Expect("]")) return -1;
 						std::vector<int> args;
 						if (!ParseArgs(args)) return -1;
@@ -728,7 +797,7 @@ namespace VpNets
 					if (IsOp("["))
 					{
 						++p;
-						if (Peek().kind == Tok::Int) { vt.arrayLen = static_cast<int>(Peek().number); ++p; }
+						if (Peek().kind == Tok::Int) { vt.arrayLen = Peek().intVal; ++p; }
 						else vt.arrayLen = -1;
 						if (!Expect("]")) return -1;
 					}
@@ -930,7 +999,7 @@ namespace VpNets
 						if (IsOp("["))
 						{
 							++p;
-							if (Peek().kind == Tok::Int) { gt.arrayLen = static_cast<int>(Peek().number); ++p; }
+							if (Peek().kind == Tok::Int) { gt.arrayLen = Peek().intVal; ++p; }
 							if (!Expect("]")) return false;
 						}
 						int init = -1;
@@ -970,7 +1039,7 @@ namespace VpNets
 			Value Arith(const std::string& op, const Value& a, const Value& b, Context& ctx, const Node& nd) const
 			{
 				const char o = op[0];
-				if (o == '*' && a.n == 16 && b.n == 4)
+				if (op == "*" && a.n == 16 && b.n == 4)
 				{
 					Value r = Value::Vec(0, 0, 0, 0);
 					for (int row = 0; row < 4; ++row)
@@ -981,7 +1050,7 @@ namespace VpNets
 					}
 					return r;
 				}
-				if (o == '*' && a.n == 4 && b.n == 16)
+				if (op == "*" && a.n == 4 && b.n == 16)
 				{
 					Value r = Value::Vec(0, 0, 0, 0);
 					for (int col = 0; col < 4; ++col)
@@ -994,7 +1063,7 @@ namespace VpNets
 				}
 				if (a.n == 16 || b.n == 16)
 				{
-					if (a.n == 16 && b.n == 16 && (o == '+' || o == '-'))
+					if (a.n == 16 && b.n == 16 && (op == "+" || op == "-"))
 					{
 						Value r = a;
 						for (int k = 0; k < 16; ++k) r.f[k] = o == '+' ? a.f[k] + b.f[k] : a.f[k] - b.f[k];
@@ -1002,6 +1071,11 @@ namespace VpNets
 					}
 					if ((a.n == 16 && b.n == 1) || (a.n == 1 && b.n == 16))
 					{
+						if (op != "*" && op != "/" && op != "+" && op != "-")
+						{
+							RtFail(ctx, nd, "unsupported matrix operation " + op);
+							return Value();
+						}
 						const Value& m = a.n == 16 ? a : b;
 						const float s = a.n == 16 ? b.F(0) : a.F(0);
 						Value r = m;
@@ -1017,7 +1091,7 @@ namespace VpNets
 					RtFail(ctx, nd, "component count mismatch in " + op);
 					return Value();
 				}
-				const int n = std::max(a.n, b.n);
+				const int n = (std::max)(a.n, b.n);
 				Value r;
 				r.n = static_cast<uint8_t>(n);
 				const bool fl = a.base == Base::Float || b.base == Base::Float;
@@ -1028,29 +1102,28 @@ namespace VpNets
 					{
 						const float x = Comp(a, k), y = Comp(b, k);
 						float z = 0.0f;
-						switch (o)
-						{
-						case '+': z = x + y; break;
-						case '-': z = x - y; break;
-						case '*': z = x * y; break;
-						case '/': z = x / y; break;
-						default: RtFail(ctx, nd, "'%' on floats"); return Value();
-						}
+						if (op == "+") z = x + y;
+						else if (op == "-") z = x - y;
+						else if (op == "*") z = x * y;
+						else if (op == "/") z = x / y;
+						else { RtFail(ctx, nd, "'" + op + "' on floats"); return Value(); }
 						r.f[k] = z;
 					}
 					else
 					{
 						const int x = a.i[a.n == 1 ? 0 : k], y = b.i[b.n == 1 ? 0 : k];
 						int z = 0;
-						switch (o)
-						{
-						case '+': z = x + y; break;
-						case '-': z = x - y; break;
-						case '*': z = x * y; break;
-						case '/': if (y == 0) { RtFail(ctx, nd, "integer division by zero"); return Value(); } z = x / y; break;
-						case '%': if (y == 0) { RtFail(ctx, nd, "integer modulo by zero"); return Value(); } z = x % y; break;
-						default: break;
-						}
+						if (op == "+") z = x + y;
+						else if (op == "-") z = x - y;
+						else if (op == "*") z = x * y;
+						else if (op == "/") { if (y == 0) { RtFail(ctx, nd, "integer division by zero"); return Value(); } z = x / y; }
+						else if (op == "%") { if (y == 0) { RtFail(ctx, nd, "integer modulo by zero"); return Value(); } z = x % y; }
+						else if (op == "&") z = BitsToInt(IntToBits(x) & IntToBits(y));
+						else if (op == "|") z = BitsToInt(IntToBits(x) | IntToBits(y));
+						else if (op == "^") z = BitsToInt(IntToBits(x) ^ IntToBits(y));
+						else if (op == "<<") z = BitsToInt(IntToBits(x) << (IntToBits(y) & 31u));
+						else if (op == ">>") z = BitsToInt(IntToBits(x) >> (IntToBits(y) & 31u));
+						else { RtFail(ctx, nd, "unsupported integer operator " + op); return Value(); }
 						r.i[k] = z;
 					}
 				}
@@ -1135,8 +1208,8 @@ namespace VpNets
 
 			static Value Fetch(const TexView& tv, int x, int y)
 			{
-				x = std::min(std::max(x, 0), tv.width - 1);
-				y = std::min(std::max(y, 0), tv.height - 1);
+				x = (std::min)((std::max)(x, 0), tv.width - 1);
+				y = (std::min)((std::max)(y, 0), tv.height - 1);
 				const float* px = tv.rgba + (static_cast<size_t>(y) * tv.width + x) * 4;
 				return Value::Vec(px[0], px[1], px[2], px[3]);
 			}
@@ -1184,7 +1257,7 @@ namespace VpNets
 				auto binaryF = [&](float (*fn)(float, float)) -> Value
 				{
 					if (!need(2)) return Value();
-					const int n = std::max(a[0].n, a[1].n);
+					const int n = (std::max)(a[0].n, a[1].n);
 					Value r;
 					r.base = Base::Float;
 					r.n = static_cast<uint8_t>(n);
@@ -1253,18 +1326,20 @@ namespace VpNets
 					const bool isMin = b == BI::Min;
 					if (a[0].base != Base::Float && a[1].base != Base::Float)
 					{
-						const int n = std::max(a[0].n, a[1].n);
+						const int n = (std::max)(a[0].n, a[1].n);
 						Value r;
 						r.base = Base::Int;
 						r.n = static_cast<uint8_t>(n);
 						for (int k = 0; k < n; ++k)
 						{
 							const int x = a[0].i[a[0].n == 1 ? 0 : k], y = a[1].i[a[1].n == 1 ? 0 : k];
-							r.i[k] = isMin ? std::min(x, y) : std::max(x, y);
+							r.i[k] = isMin ? (std::min)(x, y) : (std::max)(x, y);
 						}
 						return r;
 					}
-					return isMin ? binaryF([](float x, float y) { return y < x ? y : x; }) : binaryF([](float x, float y) { return x < y ? y : x; });
+					return isMin
+						? binaryF([](float x, float y) { return std::fmin(x, y); })
+						: binaryF([](float x, float y) { return std::fmax(x, y); });
 				}
 				case BI::Clamp:
 				{
@@ -1273,17 +1348,17 @@ namespace VpNets
 					{
 						Value r = a[0];
 						for (int k = 0; k < r.n; ++k)
-							r.i[k] = std::min(std::max(r.i[k], a[1].i[a[1].n == 1 ? 0 : k]), a[2].i[a[2].n == 1 ? 0 : k]);
+							r.i[k] = (std::min)((std::max)(r.i[k], a[1].i[a[1].n == 1 ? 0 : k]), a[2].i[a[2].n == 1 ? 0 : k]);
 						return r;
 					}
 					Value r = Convert(a[0], { Base::Float, a[0].n, 0 });
-					for (int k = 0; k < r.n; ++k) r.f[k] = std::min(std::max(r.f[k], Comp(a[1], k)), Comp(a[2], k));
+					for (int k = 0; k < r.n; ++k) r.f[k] = std::fmin(std::fmax(r.f[k], Comp(a[1], k)), Comp(a[2], k));
 					return r;
 				}
 				case BI::Mix:
 				{
 					if (!need(3)) return Value();
-					const int n = std::max(a[0].n, a[1].n);
+					const int n = (std::max)(a[0].n, a[1].n);
 					Value r;
 					r.base = Base::Float;
 					r.n = static_cast<uint8_t>(n);
@@ -1301,7 +1376,7 @@ namespace VpNets
 					for (int k = 0; k < r.n; ++k)
 					{
 						const float e0 = Comp(a[0], k), e1 = Comp(a[1], k);
-						float t = std::min(std::max((r.f[k] - e0) / (e1 - e0), 0.0f), 1.0f);
+						const float t = std::fmin(std::fmax((r.f[k] - e0) / (e1 - e0), 0.0f), 1.0f);
 						r.f[k] = t * t * (3.0f - 2.0f * t);
 					}
 					return r;
@@ -1371,6 +1446,40 @@ namespace VpNets
 					for (int k = 0; k < r.n; ++k) r.i[k] = b == BI::IsNan ? std::isnan(a[0].F(k)) : std::isinf(a[0].F(k));
 					return r;
 				}
+				case BI::FloatBitsToUint:
+				{
+					if (!need(1)) return Value();
+					const Value src = Convert(a[0], { Base::Float, a[0].n, 0 });
+					if (src.n < 1 || src.n > 4) { RtFail(ctx, nd, "floatBitsToUint expects scalar or vector"); return Value(); }
+					Value r;
+					r.base = Base::Int;
+					r.n = src.n;
+					for (int k = 0; k < r.n; ++k)
+					{
+						uint32_t bits = 0;
+						std::memcpy(&bits, &src.f[k], sizeof(bits));
+						r.i[k] = BitsToInt(bits);
+					}
+					return r;
+				}
+				case BI::UintBitsToFloat:
+				{
+					if (!need(1)) return Value();
+					if (a[0].base != Base::Int || a[0].n < 1 || a[0].n > 4)
+					{
+						RtFail(ctx, nd, "uintBitsToFloat expects integer scalar or vector");
+						return Value();
+					}
+					Value r;
+					r.base = Base::Float;
+					r.n = a[0].n;
+					for (int k = 0; k < r.n; ++k)
+					{
+						const uint32_t bits = IntToBits(a[0].i[k]);
+						std::memcpy(&r.f[k], &bits, sizeof(float));
+					}
+					return r;
+				}
 				case BI::GreaterThan: return compare(0);
 				case BI::GreaterThanEqual: return compare(1);
 				case BI::LessThan: return compare(2);
@@ -1414,7 +1523,7 @@ namespace VpNets
 					float* px = ctx.image.rgba + (static_cast<size_t>(y) * ctx.image.width + x) * 4;
 					static const float kDefault[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 					for (int k = 0; k < 4; ++k)
-						px[k] = k < ctx.image.components ? a[2].F(std::min<int>(k, a[2].n - 1)) : kDefault[k];
+						px[k] = k < ctx.image.components ? a[2].F((std::min)(k, static_cast<int>(a[2].n) - 1)) : kDefault[k];
 					return Value();
 				}
 				}
@@ -1429,7 +1538,7 @@ namespace VpNets
 				const Node& tn = nodes[target];
 				Value rhs = Eval(nd.kids[1], ctx, frame);
 				if (!ctx.error.empty()) return Value();
-				const std::string op = nd.op == "=" ? std::string() : nd.op.substr(0, 1);
+				const std::string op = nd.op == "=" ? std::string() : nd.op.substr(0, nd.op.size() - 1);
 				if (tn.kind == NK::Local)
 				{
 					Value& v = frame[tn.slot];
@@ -1487,6 +1596,12 @@ namespace VpNets
 				{
 					Value a = Eval(nd.kids[0], ctx, frame);
 					if (nd.op == "!") return Value::Bool(!Truthy(a));
+					if (nd.op == "~")
+					{
+						if (a.base != Base::Int) { RtFail(ctx, nd, "'~' requires integer operand"); return Value(); }
+						for (int k = 0; k < a.n && k < 4; ++k) a.i[k] = BitsToInt(~IntToBits(a.i[k]));
+						return a;
+					}
 					for (int k = 0; k < a.n; ++k) a.f[k] = -a.f[k];
 					for (int k = 0; k < a.n && k < 4; ++k) a.i[k] = -a.i[k];
 					return a;

@@ -15,7 +15,7 @@
 //   - Rotating multi-timer pl_timer pool (<= 12 queries per timer per frame, never overflowing libplacebo's 16-query
 //     ring) feeds GrainTierLadder with complete-frame GPU ms for 12% step-down / <10% 10 s calm return.
 //   - Zero blocking CPU-GPU readbacks on the live render path (C8 repeat rejection and PSD white flag stay GPU-resident;
-//     diagnostics read back non-blockingly with 2-frame delay unless readbackDiagnostics=true is explicitly requested).
+//     diagnostics read back non-blockingly across 4 async slots unless readbackDiagnostics=true is explicitly requested).
 //   - Supports both standalone GPU callers and GrainLevelGpu.h via OwnerGpuContext.
 
 #include <VP-V/core/GpuAllocator.h>
@@ -176,11 +176,23 @@ namespace GrainSplit
 			// OwnerGpuContext entry point for GrainLevelGpu.h (never requires the caller to name pl_gpu).
 			bool Compute(VpSkeleton::OwnerGpuContext& ctx, const TemporalInput& in, TemporalResult& out);
 
+			// GLV-01: Same-sequence VSync cadence repeat replay cache (replays bw x bh RGBA32F P10g without forgetting
+			// or corrupting m_prevD / glt_acc when frameScoped P10g is re-acquired for the same source sequence number).
+			bool CanReplayLastP10g(const void* opaqueGpu, int w, int h, int bw, int bh,
+				int ax0, int ay0, int ax1, int ay1, int depth, GrainLevel::ActiveGrainTier tier) const;
+			bool SaveLastP10g(pl_gpu gpu, pl_dispatch dispatch, pl_tex srcP10g, int w, int h, int bw, int bh,
+				int ax0, int ay0, int ax1, int ay1, int depth, GrainLevel::ActiveGrainTier tier);
+			bool SaveLastP10g(VpSkeleton::OwnerGpuContext& ctx, pl_tex srcP10g, int w, int h, int bw, int bh,
+				int ax0, int ay0, int ax1, int ay1, int depth, GrainLevel::ActiveGrainTier tier);
+			bool ReplayLastP10g(pl_gpu gpu, pl_dispatch dispatch, pl_tex dstP10g);
+			bool ReplayLastP10g(VpSkeleton::OwnerGpuContext& ctx, pl_tex dstP10g);
+
 			// Drops L1 temporal histogram and previous-frame band history (e.g. source change / resync).
 			void Forget();
 
 			// Non-blocking drain of completed internal timer sets; updates LastMeasuredGpuMs() only on complete frames.
 			double PollMeasuredGpuMs(pl_gpu gpu);
+			double PollMeasuredGpuMsOpaque(void* opaqueGpu);
 			bool HasMeasuredGpuMs() const { return m_hasMeasuredGpuMs; }
 			double LastMeasuredGpuMs() const { return m_lastMeasuredGpuMs; }
 
@@ -222,6 +234,9 @@ namespace GrainSplit
 				pl_buf psdBuf = nullptr;
 				int candidateSlots[kMaxNeighbours] = {};
 				int candidateCount = 0;
+				int offered = 0;
+				int droppedByFacts = 0;
+				int blockTestRuns = 0;
 				double repeatShare = 0.9;
 				uint64_t submittedFrame = 0;
 				bool hasRepeatTest = false;
@@ -235,12 +250,15 @@ namespace GrainSplit
 			bool EnsureOptionBBuffers(pl_gpu gpu);
 			void DestroyOptionBResources(pl_gpu gpu);
 			void DrainAndResetPendingState(pl_gpu gpu);
+			void ClearLastP10gCacheMeta();
+			void ResetDiagTelemetry();
 			bool EnsureFlowBuffer(pl_gpu gpu, int slot, size_t vec4Count);
 			bool UploadFlow(pl_gpu gpu, int slot, const TemporalFlowInput& flow,
 				int& flowW, int& flowH, int& flowStepPx, bool& bilinear, bool& useSsbo, int& ssboElemCount);
 			bool DispatchCopyTexR32F(pl_dispatch dispatch, pl_tex src, pl_tex dst, int w, int h, pl_timer timer);
+			bool DispatchCopyTexRGBA32F(pl_dispatch dispatch, pl_tex src, pl_tex dst, int w, int h, pl_timer timer);
 			bool DispatchExtractD(pl_dispatch dispatch, const Gpu::Frame& split, pl_tex luma, int comp,
-				double codeUnit, float baseScale, pl_tex dstD, pl_timer timer);
+				double codeUnit, float baseScale, int ax0, int ay0, int ax1, int ay1, pl_tex dstD, pl_timer timer);
 			bool DispatchSingleFrameP10g(pl_dispatch dispatch, const Gpu::Frame& split,
 				int ax0, int ay0, int ax1, int ay1, float nScale, pl_tex dstP10g, pl_timer timer);
 			bool DispatchSingleFramePixels(pl_dispatch dispatch, const Gpu::Frame& split, pl_tex curD,
@@ -265,6 +283,7 @@ namespace GrainSplit
 			pl_tex m_workB = nullptr;
 			pl_tex m_workC = nullptr;
 			pl_tex m_p10gOut = nullptr;
+			pl_tex m_lastP10gCache = nullptr;
 			pl_tex m_cleanDOut = nullptr;
 			pl_tex m_grainDOut = nullptr;
 			pl_tex m_keffOut = nullptr;
@@ -280,6 +299,7 @@ namespace GrainSplit
 			VpSkeleton::TexShape m_workBShape{};
 			VpSkeleton::TexShape m_workCShape{};
 			VpSkeleton::TexShape m_p10gOutShape{};
+			VpSkeleton::TexShape m_lastP10gCacheShape{};
 			VpSkeleton::TexShape m_cleanDOutShape{};
 			VpSkeleton::TexShape m_grainDOutShape{};
 			VpSkeleton::TexShape m_keffOutShape{};
@@ -290,13 +310,21 @@ namespace GrainSplit
 			pl_buf m_levelTBuf = nullptr;
 			pl_buf m_repFlagsBuf = nullptr;
 			pl_buf m_psdStripBuf = nullptr;
+			pl_buf m_gpuRepCountsScratch = nullptr;
+			pl_buf m_gpuPsdScratch = nullptr;
 			pl_buf m_flowBufs[kFlowBufSlots] = {};
 			size_t m_flowBufElems[kFlowBufSlots] = {};
 
-			// Triple-buffered diagnostic readback slots (zero blocking readback on live path; >= 2-frame latency avoids D3D11 pl_buf_poll no-op stall).
-			static constexpr int kDiagSlots = 3;
+			// Quad-buffered diagnostic readback slots (GLV-07: zero blocking readback on live path; self-consistent per-slot C8 telemetry).
+			static constexpr int kDiagSlots = 4;
 			DiagSlot m_diagSlots[kDiagSlots] = {};
 			int m_diagCursor = 0;
+			uint64_t m_lastCompletedDiagFrame = 0;
+			bool m_hasCompletedRepeatDiag = false;
+			int m_lastDiagOffered = 0;
+			int m_lastDiagDroppedByFacts = 0;
+			int m_lastDiagCandidates = 0;
+			int m_lastDiagBlockTestRuns = 0;
 			int m_lastDiagDroppedByBlockTest = 0;
 			int m_lastDiagRepeatJudged = 0;
 			bool m_lastDiagPsdWhite = false;
@@ -305,6 +333,19 @@ namespace GrainSplit
 			TimerSet m_timerSets[kTimerSets] = {};
 			int m_timerSetCursor = 0;
 			uint64_t m_temporalFrameSeq = 0;
+
+			// GLV-01: same-sequence VSync cadence repeat cache metadata.
+			bool m_hasLastP10gCache = false;
+			int m_cacheW = 0;
+			int m_cacheH = 0;
+			int m_cacheBw = 0;
+			int m_cacheBh = 0;
+			int m_cacheAx0 = 0;
+			int m_cacheAy0 = 0;
+			int m_cacheAx1 = 0;
+			int m_cacheAy1 = 0;
+			int m_cacheDepth = 0;
+			GrainLevel::ActiveGrainTier m_cacheTier = GrainLevel::ActiveGrainTier::Off;
 
 			bool m_accInitialized = false;
 			bool m_hasPrev = false;

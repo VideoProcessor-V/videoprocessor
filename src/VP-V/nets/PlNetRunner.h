@@ -49,6 +49,8 @@ namespace VpNets
 		bool Prepare(const NetDeviceContext& device, const NetPackage& pkg, const NetPrepareParams& params, std::string* error) override;
 		bool Run(const NetDeviceContext& device, const NetRunInputs& in, NetTexture& output, std::string* error) override;
 		void Release() override;
+		void ForgetGpuHandles();
+		void* OwnerGpu() const;
 
 		// POST_KERNEL entry (AdaptiveDownscale's blend hook, PL_HOOK_SIG_TEX).
 		//   SCALER_OUT = params->tex over [0, dst_rect size) (libplacebo may hand a larger pooled
@@ -64,6 +66,7 @@ namespace VpNets
 			float kr = static_cast<float>(LumaCoeff::kBt709Kr), kb = static_cast<float>(LumaCoeff::kBt709Kb);   // BT.709 (core/LumaWeights.h, ND02)
 			float rangeScale = 1.0f, rangeOffset = 0.0f;   // hook luma -> the trained range
 			float mulOut = 1.0f, mulSrc = 1.0f;
+			bool clampToUnit = false;
 		};
 		bool RunInPostKernelHook(const pl_hook_params* params, const NetTexture& scalerSrc, NetTexture& output, std::string* error,
 			const PostKernelOptions& options = PostKernelOptions());
@@ -90,7 +93,6 @@ namespace VpNets
 	private:
 		struct Impl;
 		std::unique_ptr<Impl> impl;
-		void ForgetGpuHandles();
 		int RunFusedLayer(const ConvLayer& layer, const FusedShader& shader, void* dispatch, void* timer, std::string* error);
 		std::vector<TexFormat> disabled;
 		std::unique_ptr<PlNetRunner> lumaRunner, srcLumaRunner, deltaRunner;   // the POST_KERNEL RGB splice

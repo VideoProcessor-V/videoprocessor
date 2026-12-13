@@ -209,6 +209,8 @@ namespace LedDrive
 		std::shared_ptr<const RawTransfer> transfer;
 		std::vector<float> boosted;
 		double boostedExponent = 0.0;   // the boost the table was built with
+		double boostedKnee = -1.0;
+		double boostedKneeWidth = -1.0;
 		mutable std::mutex geometryMutex;
 		RawMeasureOptions geometry;     // under geometryMutex
 		std::string lastP11LookaheadFallback;        // under geometryMutex

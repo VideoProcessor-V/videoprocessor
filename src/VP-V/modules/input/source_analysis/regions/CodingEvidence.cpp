@@ -70,7 +70,8 @@ namespace CodingEvidence
 			int* const cRow = c + static_cast<size_t>(y) * static_cast<size_t>(n);
 			for (int x = 0; x < n; ++x)
 			{
-				const int v = (std::min)(codes, (std::max)(0, static_cast<int>(std::lround(lumaRow[x] * codes))));
+				const float raw = std::isfinite(lumaRow[x]) ? (std::max)(0.0f, (std::min)(1.0f, lumaRow[x])) : 0.0f;
+				const int v = (std::min)(codes, (std::max)(0, static_cast<int>(std::lround(raw * codes))));
 				cRow[x] = v;
 				++hist[static_cast<size_t>(v)];
 			}
@@ -774,19 +775,33 @@ namespace CodingEvidence
 				if (a1x <= a0x || a1y <= a0y)
 					continue;
 				const size_t idx = (static_cast<size_t>(by) * static_cast<size_t>(gridW) + static_cast<size_t>(bx)) * 4u;
-				sumAll += static_cast<double>(blockRgba32f[idx + 0]);
-				sumB16 += static_cast<double>(blockRgba32f[idx + 1]);
-				const int packed = static_cast<int>(std::lround(blockRgba32f[idx + 2]));
+				const float b0 = blockRgba32f[idx + 0], b1 = blockRgba32f[idx + 1];
+				const float b2 = blockRgba32f[idx + 2], b3 = blockRgba32f[idx + 3];
+				const float p0 = periodRgba32f[idx + 0], p1 = periodRgba32f[idx + 1];
+				const float p2 = periodRgba32f[idx + 2], p3 = periodRgba32f[idx + 3];
+				const auto validSum = [](float v) { return std::isfinite(v) && v >= 0.0f && v <= 1.0e9f; };
+				if (!validSum(b0) || !validSum(b1)
+					|| !(std::isfinite(b2) && b2 >= 0.0f && b2 <= 65535.0f)
+					|| !(std::isfinite(b3) && b3 >= 0.0f && b3 <= 3.3554432e7f)
+					|| !validSum(p0) || !validSum(p1) || !validSum(p2) || !validSum(p3))
+				{
+					out = GpuFrameSummary{};
+					out.frameHash32 = 0u;
+					return out;
+				}
+				sumAll += static_cast<double>(b0);
+				sumB16 += static_cast<double>(b1);
+				const int packed = static_cast<int>(std::lround(b2));
 				out.bandEdges += packed / 256;
 				out.flatBlocks += packed % 256;
 				out.totalSubBlocks += ((a1x - a0x) / 8) * ((a1y - a0y) / 8);
-				const uint32_t blkHash = static_cast<uint32_t>(std::lround(blockRgba32f[idx + 3])) & 0x00FFFFFFu;
+				const uint32_t blkHash = static_cast<uint32_t>(std::lround(b3)) & 0x00FFFFFFu;
 				frameHash = (frameHash ^ blkHash) * 16777619u;
 
-				sumB8 += static_cast<double>(periodRgba32f[idx + 0]);
-				sumB12 += static_cast<double>(periodRgba32f[idx + 1]);
-				sumB24 += static_cast<double>(periodRgba32f[idx + 2]);
-				sumB48 += static_cast<double>(periodRgba32f[idx + 3]);
+				sumB8 += static_cast<double>(p0);
+				sumB12 += static_cast<double>(p1);
+				sumB24 += static_cast<double>(p2);
+				sumB48 += static_cast<double>(p3);
 			}
 		}
 		out.frameHash32 = frameHash == 0u ? 1u : frameHash;

@@ -409,38 +409,47 @@ namespace Vpv
 					if (fm.memo != nullptr)
 					{
 						int ax0 = 0, ay0 = 0, ax1 = int(luma.width), ay1 = int(luma.height);
-						if (c.image->crop.x1 > c.image->crop.x0 && c.image->crop.y1 > c.image->crop.y0)
+						if (std::isfinite(c.image->crop.x0) && std::isfinite(c.image->crop.y0)
+							&& std::isfinite(c.image->crop.x1) && std::isfinite(c.image->crop.y1)
+							&& c.image->crop.x1 > c.image->crop.x0 && c.image->crop.y1 > c.image->crop.y0)
 						{
-							ax0 = (std::max)(0, (std::min)(int(luma.width), static_cast<int>(std::floor(c.image->crop.x0))));
-							ay0 = (std::max)(0, (std::min)(int(luma.height), static_cast<int>(std::floor(c.image->crop.y0))));
-							ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(c.image->crop.x1))));
-							ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(c.image->crop.y1))));
+							const double cx0 = (std::max)(0.0, (std::min)(double(luma.width), double(c.image->crop.x0)));
+							const double cy0 = (std::max)(0.0, (std::min)(double(luma.height), double(c.image->crop.y0)));
+							const double cx1 = (std::max)(0.0, (std::min)(double(luma.width), double(c.image->crop.x1)));
+							const double cy1 = (std::max)(0.0, (std::min)(double(luma.height), double(c.image->crop.y1)));
+							ax0 = (std::max)(0, (std::min)(int(luma.width), static_cast<int>(std::floor(cx0))));
+							ay0 = (std::max)(0, (std::min)(int(luma.height), static_cast<int>(std::floor(cy0))));
+							ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(cx1))));
+							ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(cy1))));
 						}
-						GrainSplit::Gpu::ActiveRect activeRect;
-						activeRect.x0 = ax0;
-						activeRect.y0 = ay0;
-						activeRect.x1 = ax1;
-						activeRect.y1 = ay1;
-						const VpSkeleton::VariantKey edgeVariant =
-							EdgeMapVariantFor(int(luma.width), int(luma.height), activeRect);
-						const VpSkeleton::AcquireResult res =
-							fm.memo->Acquire(VpSkeleton::kEdgeMap, seq, VpSkeleton::AcquireForm::Gpu, edgeVariant);
-						if (res.Ok() && res.gpu.Valid() && res.gpu.resource != nullptr && rb)
+						if (ax1 > ax0 && ay1 > ay0)
 						{
-							const pl_tex edgeTex = static_cast<pl_tex>(res.gpu.resource);
-							const int cropW = ax1 - ax0;
-							const int cropH = ay1 - ay0;
-							const bool croppedTex = cropW > 0 && cropH > 0
-								&& (cropW != int(luma.width) || cropH != int(luma.height))
-								&& edgeTex->params.w == cropW && edgeTex->params.h == cropH;
-							rb->SetEpoch(fm.memo->Epoch());   // LN-4
-							rb->ScheduleBlockSumsWithHostGpu(
-								seq,
-								edgeTex,
-								croppedTex ? 0 : ax0,
-								croppedTex ? 0 : ay0,
-								croppedTex ? edgeTex->params.w : ax1,
-								croppedTex ? edgeTex->params.h : ay1);
+							GrainSplit::Gpu::ActiveRect activeRect;
+							activeRect.x0 = ax0;
+							activeRect.y0 = ay0;
+							activeRect.x1 = ax1;
+							activeRect.y1 = ay1;
+							const VpSkeleton::VariantKey edgeVariant =
+								EdgeMapVariantFor(int(luma.width), int(luma.height), activeRect);
+							const VpSkeleton::AcquireResult res =
+								fm.memo->Acquire(VpSkeleton::kEdgeMap, seq, VpSkeleton::AcquireForm::Gpu, edgeVariant);
+							if (res.Ok() && res.gpu.Valid() && res.gpu.resource != nullptr && rb)
+							{
+								const pl_tex edgeTex = static_cast<pl_tex>(res.gpu.resource);
+								const int cropW = ax1 - ax0;
+								const int cropH = ay1 - ay0;
+								const bool croppedTex = cropW > 0 && cropH > 0
+									&& (cropW != int(luma.width) || cropH != int(luma.height))
+									&& edgeTex->params.w == cropW && edgeTex->params.h == cropH;
+								rb->SetEpoch(fm.memo->Epoch());   // LN-4
+								rb->ScheduleBlockSumsWithHostGpu(
+									seq,
+									edgeTex,
+									croppedTex ? 0 : ax0,
+									croppedTex ? 0 : ay0,
+									croppedTex ? edgeTex->params.w : ax1,
+									croppedTex ? edgeTex->params.h : ay1);
+							}
 						}
 					}
 				}

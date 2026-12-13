@@ -80,6 +80,8 @@ namespace Scaling
 				{ "anamorphic DVCPRO HD 1280x1080", 1280, 1080, 16.0 / 9.0, true, false, "dvcprohd_1280x1080" },
 				{ "anamorphic DVCPRO HD 960x720", 960, 720, 16.0 / 9.0, true, false, "dvcprohd_960x720" },
 			};
+			static_assert(sizeof(kGeometries) / sizeof(kGeometries[0]) < 32u,
+				"DetectMask (32-bit unsigned) requires fewer than 32 Geometry entries");
 			count = sizeof(kGeometries) / sizeof(kGeometries[0]);
 			return kGeometries;
 		}
@@ -146,7 +148,9 @@ namespace Scaling
 
 		inline bool Near(double r, double ref, double tol = kConventionTolerance)
 		{
-			return std::fabs(r - ref) <= tol * ref + 1e-12;
+			if (!std::isfinite(r) || !std::isfinite(ref) || !std::isfinite(tol) || tol < 0.0)
+				return false;
+			return std::fabs(r - ref) <= tol * std::fabs(ref) + 1e-12;
 		}
 
 		// Expected per-axis ratios of `g` on a delivered Rx x Ry raster. False when the raster is unknown or the size is not an upscaled source

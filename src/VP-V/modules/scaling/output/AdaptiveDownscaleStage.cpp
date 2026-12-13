@@ -42,12 +42,75 @@ namespace AdaptiveDownscaleStage
 		// blend warps through nls_coordinate while residual hold stays off; optionally wires P8 camera labels from
 		// MotionSource or the live skeleton memo when host.acquire is not overridden).
 		void SetResidualMotion(AdaptiveDownscale::Module& module, const Frame& frame, const Host& host, const MotionSource& m,
-			const std::shared_ptr<const void>& pin, const NlsMaskMapping::Mapping& nlsMap, bool nlsUnknown)
+			const std::shared_ptr<const void>& pin, const NlsMaskMapping::Mapping& nlsMap, bool nlsUnknown, int sharpRadius = 3)
 		{
 			module.ClearMotion();
+			AdaptiveDownscale::Motion motion;
+			bool hasAnyState = false;
+			const int cropW = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.x1 - frame.sourceCrop.x0)));
+			const int cropH = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.y1 - frame.sourceCrop.y0)));
+			// Estimate full delivered raster dimensions by factoring symmetric active-crop origins (letterbox/pillarbox)
+			// or P3 field grid extent when available so ConfidentOf sees the delivered container rather than cropped height.
+			const int blockPx = m.fieldBlockPx > 0 ? m.fieldBlockPx : 16;
+			const int fieldRasterW = (m.field && m.field->params.w > 0) ? (m.field->params.w * blockPx) : 0;
+			const int fieldRasterH = (m.field && m.field->params.h > 0) ? (m.field->params.h * blockPx) : 0;
+			const int symCropW = static_cast<int>(std::lround((std::max)(frame.sourceCrop.x0, frame.sourceCrop.x1) +
+				(std::max)(0.0f, (std::min)(frame.sourceCrop.x0, frame.sourceCrop.x1))));
+			const int symCropH = static_cast<int>(std::lround((std::max)(frame.sourceCrop.y0, frame.sourceCrop.y1) +
+				(std::max)(0.0f, (std::min)(frame.sourceCrop.y0, frame.sourceCrop.y1))));
+			const int delivW = fieldRasterW > 0 ? fieldRasterW : (symCropW > cropW ? symCropW : cropW);
+			const int delivH = fieldRasterH > 0 ? fieldRasterH : (symCropH > cropH ? symCropH : cropH);
+
+			// T3-02: acquire P14g kSourceGeometry (sourceNyquistGate) and P14 kSourceIdentity (quantStepNorm)
+			// even when motion vectors are off, unavailable, or 60fps so faithfulScaler and wBase stay protected.
+			if (!host.acquire)
+			{
+				const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
+				if (fm.Valid())
+				{
+					const bool wasRebased = (frame.rebaseFactor < 1.0 - 1e-6 || frame.rebaseFactorX < 1.0 - 1e-6);
+					if (!wasRebased && delivW > 0 && delivH > 0)
+					{
+						const VpSkeleton::AcquireResult rg = fm.memo->Acquire(VpSkeleton::kSourceGeometry, fm.seq, VpSkeleton::AcquireForm::Cpu);
+						SourceGeometry::Record gRec{};
+						if (rg.Ok() && rg.cpu != nullptr && rg.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
+						{
+							SourceGeometry::Packed gPacked{};
+							std::memcpy(gPacked.bytes, rg.cpu, (std::min)(rg.cpuBytes, sizeof(gPacked.bytes)));
+							if (SourceGeometry::Unpack(gPacked, gRec))
+							{
+								SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ delivW, delivH });
+								if (!cg.AnyConfident() && (delivW != cropW || delivH != cropH) && cropW > 0 && cropH > 0)
+									cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ cropW, cropH });
+								if (cg.AnyConfident())
+								{
+									const float rx = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
+									const float ry = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
+									motion.sourceNyquistGate = HybridBlend::SourceNyquistGate(rx, ry, (std::max)(2, sharpRadius));
+									hasAnyState = true;
+								}
+							}
+						}
+					}
+					const VpSkeleton::AcquireResult ri = fm.memo->Acquire(VpSkeleton::kSourceIdentity, fm.seq, VpSkeleton::AcquireForm::Cpu);
+					SourceIdentity::Record idRec{};
+					if (ri.Ok() && ri.cpu != nullptr && ri.cpuBytes >= sizeof(SourceIdentity::Packed))
+					{
+						SourceIdentity::Packed idPacked{};
+						std::memcpy(idPacked.bytes, ri.cpu, sizeof(idPacked.bytes));
+						if (SourceIdentity::Unpack(idPacked, idRec) &&
+							idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
+						{
+							motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
+							motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
+							hasAnyState = true;
+						}
+					}
+				}
+			}
+
 			if (!nlsUnknown && m.live && m.field && m.frameTrust)
 			{
-				AdaptiveDownscale::Motion motion;
 				motion.field = m.field;
 				motion.frameTrust = m.frameTrust;
 				motion.pin = pin;
@@ -66,7 +129,7 @@ namespace AdaptiveDownscaleStage
 					}
 				}
 				motion.minTrustedShare = m.minTrustedShare;
-				motion.fieldBlockPx = m.fieldBlockPx > 0 ? m.fieldBlockPx : 16;
+				motion.fieldBlockPx = blockPx;
 				motion.scaleToSourcePx = (m.fieldScaleToSourcePx > 0.0f && std::isfinite(m.fieldScaleToSourcePx)) ? m.fieldScaleToSourcePx : 1.0f;
 				motion.sourceCrop = frame.sourceCrop;
 				motion.nls = frame.nlsSubmitted ? nlsMap : NlsMaskMapping::Mapping{};
@@ -76,9 +139,6 @@ namespace AdaptiveDownscaleStage
 					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
 					if (fm.Valid())
 					{
-						// P17 kFocusMap: unpack 8 B/block CPU table into 2x uint16_t (defocus, confidence) for MOTION_BODY.
-						const int dw = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.x1 - frame.sourceCrop.x0)));
-						const int dh = static_cast<int>(std::lround(std::fabs(frame.sourceCrop.y1 - frame.sourceCrop.y0)));
 						const VpSkeleton::AcquireResult rf = fm.memo->Acquire(VpSkeleton::kFocusMap, fm.seq, VpSkeleton::AcquireForm::Cpu);
 						if (rf.Ok() && rf.cpu != nullptr && rf.cpuBytes >= static_cast<size_t>(FocusMap::kBytesPerBlock) &&
 							(rf.cpuBytes % static_cast<size_t>(FocusMap::kBytesPerBlock)) == 0u)
@@ -102,9 +162,9 @@ namespace AdaptiveDownscaleStage
 									}
 								}
 							}
-							if ((fw <= 0 || fh <= 0) && dw > 0 && dh > 0)
+							if ((fw <= 0 || fh <= 0) && cropW > 0 && cropH > 0)
 							{
-								const FocusMap::Geometry fg = FocusMap::Geometry::Make(dw, dh);
+								const FocusMap::Geometry fg = FocusMap::Geometry::Make(cropW, cropH);
 								if (static_cast<size_t>(fg.gw) * static_cast<size_t>(fg.gh) == nBlocks)
 								{
 									fw = fg.gw;
@@ -134,46 +194,12 @@ namespace AdaptiveDownscaleStage
 								}
 							}
 						}
-						// P14g kSourceGeometry true-Nyquist stopband gate when SourceRebase did not run on this frame.
-						const bool wasRebased = (frame.rebaseFactor < 1.0 - 1e-6 || frame.rebaseFactorX < 1.0 - 1e-6);
-						if (!wasRebased)
-						{
-							const VpSkeleton::AcquireResult rg = fm.memo->Acquire(VpSkeleton::kSourceGeometry, fm.seq, VpSkeleton::AcquireForm::Cpu);
-							SourceGeometry::Record gRec{};
-							if (rg.Ok() && rg.cpu != nullptr && rg.cpuBytes >= SourceGeometry::kHeaderBytes + SourceGeometry::kPayloadBytes)
-							{
-								SourceGeometry::Packed gPacked{};
-								std::memcpy(gPacked.bytes, rg.cpu, (std::min)(rg.cpuBytes, sizeof(gPacked.bytes)));
-								if (SourceGeometry::Unpack(gPacked, gRec))
-								{
-									const SourceGeometry::ConfidentGeometry cg = SourceGeometry::ConfidentOf(gRec, SourceGeometry::Delivered{ dw, dh });
-									if (cg.AnyConfident())
-									{
-										const float rx = cg.axis[0].confident ? static_cast<float>(cg.axis[0].ratio) : 1.0f;
-										const float ry = cg.axis[1].confident ? static_cast<float>(cg.axis[1].ratio) : 1.0f;
-										motion.sourceNyquistGate = HybridBlend::SourceNyquistGate(rx, ry, 3);
-									}
-								}
-							}
-						}
-						// P14 kSourceIdentity forensic quantStepCodes -> normalized quantStep + gradient noise floor.
-						const VpSkeleton::AcquireResult ri = fm.memo->Acquire(VpSkeleton::kSourceIdentity, fm.seq, VpSkeleton::AcquireForm::Cpu);
-						SourceIdentity::Record idRec{};
-						if (ri.Ok() && ri.cpu != nullptr && ri.cpuBytes >= sizeof(SourceIdentity::Packed))
-						{
-							SourceIdentity::Packed idPacked{};
-							std::memcpy(idPacked.bytes, ri.cpu, sizeof(idPacked.bytes));
-							if (SourceIdentity::Unpack(idPacked, idRec) &&
-								idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
-							{
-								motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
-								motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
-							}
-						}
 					}
 				}
-				module.SetMotion(motion);
+				hasAnyState = true;
 			}
+			if (hasAnyState)
+				module.SetMotion(motion);
 		}
 
 		// M1#1: upscale motion term via Acquire(kP3AnalysisField, AcquireForm::Gpu), symmetric with ReadGrain.
@@ -321,7 +347,13 @@ namespace AdaptiveDownscaleStage
 			return FallbackCatalog::Engaged("output scaling: missing input",
 				"adaptive upscale: no grain level, alias-safe grain weight (" + in.grainCause + ")");
 		if (!in.edgeMapStatus.empty())
-			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + in.edgeMapStatus);
+		{
+			static const std::string kDownscalePrefix = "Adaptive downscale: ";
+			const std::string detail = (in.edgeMapStatus.rfind(kDownscalePrefix, 0) == 0)
+				? in.edgeMapStatus.substr(kDownscalePrefix.size())
+				: in.edgeMapStatus;
+			return FallbackCatalog::Engaged("output scaling", "adaptive upscale: " + detail);
+		}
 		return base;
 	}
 
@@ -488,7 +520,8 @@ namespace AdaptiveDownscaleStage
 			// Switch-over: the upscale form's grain term is kP10gGrainLevel (ReadGrain), so no private grain map here; the
 			// estimate is still wanted for the residual hold and the motion-adapted blend.
 			module.ClearGrainField();
-			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown);
+			const int sharpRadius = sharpSpec.kind == ScalerKernels::Kind::Lanczos ? (std::max)(2, sharpSpec.radius) : 2;
+			SetResidualMotion(module, frame, host, um.motion, um.pin, nlsMap, nlsUnknown, sharpRadius);
 			state.grainMapWanted = (AdaptiveDownscale::MotionSanitizeUnit(adaptive.motionStrength) > 0.0f) && module.Active() && frame.vectorsRun;
 			hooks.insert(hooks.begin(), module.Measure());
 			// The blend before SSimSuperRes (both POST_KERNEL): SuperRes refines the blended picture

@@ -8,6 +8,7 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <cmath>
 
 // Hunt 3 F1 (CrossfadeMix.h has the design).
 namespace CrossfadeMix
@@ -25,19 +26,36 @@ vec3 cf_from_at(vec2 q)
     vec2 u = (q - cf_out_rect.xy) / cf_out_rect.zw;
     vec2 s = cf_from_rect.xy + u * cf_from_rect.zw;
     ivec2 hi = textureSize(cf_from, 0) - ivec2(1);
+    vec2 f0 = min(cf_from_rect.xy, cf_from_rect.xy + cf_from_rect.zw) - vec2(0.5);
+    vec2 f1 = max(cf_from_rect.xy, cf_from_rect.xy + cf_from_rect.zw) - vec2(0.5);
+    ivec2 lo = clamp(ivec2(ceil(f0)), ivec2(0), hi);
+    hi = clamp(ivec2(floor(f1)), lo, hi);
     vec2 p = s - vec2(0.5);
     ivec2 i0 = ivec2(floor(p));
     vec2 f = p - vec2(i0);
-    vec3 c00 = texelFetch(cf_from, clamp(i0, ivec2(0), hi), 0).rgb;
-    vec3 c10 = texelFetch(cf_from, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0).rgb;
-    vec3 c01 = texelFetch(cf_from, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0).rgb;
-    vec3 c11 = texelFetch(cf_from, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0).rgb;
+    vec3 c00 = texelFetch(cf_from, clamp(i0, lo, hi), 0).rgb;
+    vec3 c10 = texelFetch(cf_from, clamp(i0 + ivec2(1, 0), lo, hi), 0).rgb;
+    vec3 c01 = texelFetch(cf_from, clamp(i0 + ivec2(0, 1), lo, hi), 0).rgb;
+    vec3 c11 = texelFetch(cf_from, clamp(i0 + ivec2(1, 1), lo, hi), 0).rgb;
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 )GLSL";
 
 		const char* const MIX_BODY = R"GLSL(
-color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_weight;
+vec3 cf_to = vec3(
+    ((floatBitsToUint(color.r) & 0x7f800000u) == 0x7f800000u) ? 0.0 : color.r,
+    ((floatBitsToUint(color.g) & 0x7f800000u) == 0x7f800000u) ? 0.0 : color.g,
+    ((floatBitsToUint(color.b) & 0x7f800000u) == 0x7f800000u) ? 0.0 : color.b);
+if (cf_weight >= 1.0) {
+    color.rgb = cf_to;
+} else {
+    vec3 cf_f = cf_from_at(gl_FragCoord.xy);
+    cf_f = vec3(
+        ((floatBitsToUint(cf_f.r) & 0x7f800000u) == 0x7f800000u) ? cf_to.r : cf_f.r,
+        ((floatBitsToUint(cf_f.g) & 0x7f800000u) == 0x7f800000u) ? cf_to.g : cf_f.g,
+        ((floatBitsToUint(cf_f.b) & 0x7f800000u) == 0x7f800000u) ? cf_to.b : cf_f.b);
+    color.rgb = (cf_weight <= 0.0) ? cf_f : (cf_f * (1.0 - cf_weight) + cf_to * cf_weight);
+}
 )GLSL";
 
 		pl_hook_res Failure()
@@ -182,6 +200,7 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 			return failMix();
 		// Nothing captured for this frame: leave the stage untouched rather than fail (a failure
 		// disables the hook for the renderer's life).
+		if (self->owner != params->gpu) self->capturedValid = false;
 		if (!self->capturedValid || !self->captured || self->owner != params->gpu)
 			return pl_hook_res{};
 		if (!self->EnsureFloat(params->gpu, self->mixedTex, params->tex->params.w, params->tex->params.h))
@@ -190,6 +209,8 @@ color.rgb = cf_from_at(gl_FragCoord.xy) * (1.0 - cf_weight) + color.rgb * cf_wei
 		const pl_rect2df& f = self->capturedRect;
 		const float outRect[4] = { r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0 };
 		const float fromRect[4] = { f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0 };
+		auto okR = [](const float q[4]) { return std::isfinite(q[0]) && std::isfinite(q[1]) && std::isfinite(q[2]) && std::isfinite(q[3]) && std::fabs(q[2]) > 1e-6f && std::fabs(q[3]) > 1e-6f; };
+		if (!okR(outRect) || !okR(fromRect)) { self->capturedValid = false; return pl_hook_res{}; }
 		const float weight = self->weight;
 		const pl_shader_var variables[3] = {
 			{ pl_var_vec4("cf_out_rect"), outRect, true },

@@ -107,11 +107,18 @@ namespace LedDrive
 			return false;
 		}
 		DWORD written = 0;
-		if (!WriteFile(static_cast<HANDLE>(handle), bytes.data(),
-			static_cast<DWORD>(bytes.size()), &written, nullptr) ||
-			written != bytes.size())
+		const BOOL ok = WriteFile(static_cast<HANDLE>(handle), bytes.data(),
+			static_cast<DWORD>(bytes.size()), &written, nullptr);
+		if (!ok || written != bytes.size())
 		{
-			error = "write failed (Windows error " + std::to_string(GetLastError()) + ")";
+			const DWORD err = GetLastError();
+			PurgeComm(static_cast<HANDLE>(handle), PURGE_TXABORT | PURGE_TXCLEAR);
+			if (!ok && (err == ERROR_ACCESS_DENIED || err == ERROR_GEN_FAILURE ||
+				err == ERROR_BAD_COMMAND || err == ERROR_DEVICE_NOT_CONNECTED))
+			{
+				Close();
+			}
+			error = "write failed (Windows error " + std::to_string(err) + ")";
 			return false;
 		}
 		return true;

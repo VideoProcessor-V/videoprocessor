@@ -57,9 +57,10 @@ namespace TextureRestore
 	constexpr double kLowChangeNoise = 4.0;    // ... plus this many mid-band grain levels (the low band's grain, noisy)
 	constexpr double kEnergyEps = 1e-6;        // codes^2
 
-	inline double Clamp(double v, double lo, double hi) { return v < lo ? lo : (v > hi ? hi : v); }
+	constexpr double kMaxScale = 2.5;
+	inline double Clamp(double v, double lo, double hi) { return !(v >= lo) ? lo : (v > hi ? hi : v); }
 	// Grain-sized distances grow with the plane's height above 2160 lines (GrainPreserve::GrainScale).
-	inline double Scale(double planeLines) { return planeLines > 2160.0 ? planeLines / 2160.0 : 1.0; }
+	inline double Scale(double planeLines) { return !(std::isfinite(planeLines) && planeLines > 2160.0) ? 1.0 : (std::min)(kMaxScale, planeLines / 2160.0); } // VPV-FALLBACK not-a-fallback: shmem tap ceiling
 	// The tile in plane px: a multiple of kSubBlocks.
 	inline int TilePx(double scale)
 	{
@@ -87,7 +88,7 @@ namespace TextureRestore
 	// D2 = G(s1)Y - Low2(s2)Y relative to D = D1 + D2, plus their cross-band correlation rhoW.
 	void BandWhiteShares(double scale, float& n1Share, float& n2Share, float& rhoW);
 	// One 8-bit code in the signal's codes.
-	inline double EightBitStep(int colorDepth) { return std::pow(2.0, (std::max)(0, colorDepth - 8)); }
+	inline double EightBitStep(int colorDepth) { return std::pow(2.0, (std::max)(0, (std::min)(16, colorDepth) - 8)); }
 	// The expected coding-noise RMS in 8-bit codes (as GrainPreserve::CodingNoiseCodes).
 	inline double CodingNoiseCodes8(double bitrateQuality)
 	{
@@ -102,7 +103,7 @@ namespace TextureRestore
 	// The per-frame decay of the reference energies.
 	inline double Decay(double sourceHz)
 	{
-		const double hz = sourceHz > 0.0 ? sourceHz : kReferenceHz;
+		const double hz = (std::isfinite(sourceHz) && sourceHz > 0.0) ? sourceHz : kReferenceHz;
 		return std::pow(2.0, -1.0 / (hz * kHoldHalfLifeSeconds));
 	}
 	inline double EffectiveCap(double cap) { return Clamp(cap, kCapMin, kCapMax); }

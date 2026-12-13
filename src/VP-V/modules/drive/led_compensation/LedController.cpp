@@ -86,7 +86,7 @@ namespace LedDrive
 			level = static_cast<int>(std::floor(a.level - static_cast<double>(a.apl - apl) *
 				(b.level - a.level) / (b.apl - a.apl)));
 		}
-		int target = std::max(lowest, std::min(level, config.ledCeiling));
+		int target = std::max(std::min(lowest, config.ledCeiling), std::min(level, config.ledCeiling));
 		if (lightHold >= 0) target = std::max(target, std::min(lightHold, config.ledCeiling));
 		// Intent limits (2026-10-17): never below the intent floor.
 		if (intentFloor > 0) target = std::max(target, std::min(intentFloor, config.ledCeiling));
@@ -574,13 +574,14 @@ namespace LedDrive
 		// highlight_persist_ms never reaches it.
 		const double highlightLinear = linearOf(stats.sustainedHighlight);
 		// The LED's share of full light, by flux (flux_table), not by level.
-		const double fraction = flux.Flux(level) / flux.Flux(ceiling);
+		const double ceilingFlux = flux.Flux(ceiling);
+		const double fraction = ceilingFlux > 0.0 ? (flux.Flux(level) / ceilingFlux) : 1.0;
 		// Would it reach the knee once compensated for the current LED level?
 		// The shader's knee width is knee_at(g) = min(knee, a (g - 1)) <= knee (OWNER 11-29 ~10:00, option 2), so
 		// its onset 1 - knee_at(g) is never below 1 - knee: this fixed threshold flags a highlight at or before the
 		// shader compresses it, for every gain (safe upper bound). Pinned by the "A4 knee onset" check in
 		// LedCompensationHookTests::LedCompensationUpSmooth41kSyntheticLattice.
-		const bool exceeds = highlightLinear / fraction > 1.0 - knee;
+		const bool exceeds = fraction > 0.0 ? (highlightLinear / fraction > 1.0 - knee) : (highlightLinear > 0.0);
 		// Engage within ~100 ms of a sustained highlight, relax over
 		// highlight_release_ms: continuous, never a threshold to toggle.
 		protection = exceeds ? std::min(1.0, protection + elapsed / 100.0) :

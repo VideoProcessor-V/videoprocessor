@@ -111,15 +111,38 @@ namespace GrainSplit
 				Gpu::VariantFor(static_cast<int>(luma.width), static_cast<int>(luma.height), 1.0, 10));
 		}
 
-		// The signal's colour depth from the frame's bit encoding (the P10 variant key's code-unit axis): color_depth, else
-		// sample_depth, else 10 (the house default of VariantFor).
+		// The signal's colour depth from the frame's bit encoding (the P10 variant key's code-unit axis): color_depth in [1, 16],
+		// else sample_depth in [1, 16] on integer/UNORM formats, else 10 (the house default of VariantFor; GLV-06).
 		inline int ColorDepthOf(const pl_bit_encoding& bits)
 		{
-			if (bits.color_depth > 0)
+			if (bits.color_depth >= 1 && bits.color_depth <= 16)
 				return bits.color_depth;
-			if (bits.sample_depth > 0)
+			if (bits.sample_depth >= 1 && bits.sample_depth <= 16)
 				return bits.sample_depth;
 			return 10;
+		}
+
+		// Format-aware colour depth (GLV-06): floating-point planes without an explicit color_depth in [1, 16] resolve to the
+		// 10-bit house analysis code domain instead of treating FP16/FP32 container sample_depth (16/32) as integer code depth.
+		inline int ColorDepthOf(const pl_bit_encoding& bits, pl_fmt fmt)
+		{
+			if (fmt != nullptr && fmt->type == PL_FMT_FLOAT)
+			{
+				if (bits.color_depth >= 1 && bits.color_depth <= 16)
+					return bits.color_depth;
+				return 10;
+			}
+			return ColorDepthOf(bits);
+		}
+
+		// Q6 depth-scaled LaneSlot P10 tap-law compatibility predicate (P3-OPPORTUNITY-1b + GLV-06 kP016 16-bit UNORM support).
+		inline bool MatchesQ6TapLaw(int depth, int compDepth, int sampleDepth, int bitShift, double cu)
+		{
+			const double q6Cu = 64.0 / 65535.0;
+			return (depth == 16 && compDepth == 16 && sampleDepth == 16 && bitShift == 0 && std::fabs(cu * DepthScale(16) - q6Cu) <= 1e-12) ||
+				(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && std::fabs(cu * DepthScale(12) - q6Cu) <= 1e-12) ||
+				(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && std::fabs(cu * DepthScale(8) - q6Cu) <= 1e-12) ||
+				(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
 		}
 
 		using GrainLevelFacts = P10gFacts;
@@ -139,6 +162,70 @@ namespace GrainSplit
 			mutable std::mutex mutex;
 			std::string lastDecline;
 			std::string LastDecline() const { std::lock_guard<std::mutex> g(mutex); return lastDecline; }
+		};
+
+		// GLV-08: Bounded per-host Counters table (kMaxHosts = 16) so per-host FallbackLines(host) / OnStatus(ctx, Fallbacks)
+		// never leak another host's fills or active declines onto an idle or independent host.
+		class HostCountersRegistry
+		{
+		public:
+			static constexpr size_t kMaxHosts = 16;
+
+			std::shared_ptr<Counters> GetOrCreate(const void* host)
+			{
+				if (host == nullptr)
+					return nullptr;
+				std::lock_guard<std::mutex> g(mutex_);
+				for (const Entry& e : entries_)
+					if (e.host == host)
+						return e.counters;
+				if (entries_.size() >= kMaxHosts)
+					return nullptr;
+				std::shared_ptr<Counters> c = std::make_shared<Counters>();
+				entries_.push_back({ host, c });
+				return c;
+			}
+
+			std::shared_ptr<Counters> Find(const void* host) const
+			{
+				if (host == nullptr)
+					return nullptr;
+				std::lock_guard<std::mutex> g(mutex_);
+				for (const Entry& e : entries_)
+					if (e.host == host)
+						return e.counters;
+				return nullptr;
+			}
+
+			void Forget(const void* host)
+			{
+				if (host == nullptr)
+					return;
+				std::lock_guard<std::mutex> g(mutex_);
+				for (size_t i = 0; i < entries_.size(); ++i)
+				{
+					if (entries_[i].host == host)
+					{
+						entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+						return;
+					}
+				}
+			}
+
+			void Clear()
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				entries_.clear();
+			}
+
+		private:
+			struct Entry
+			{
+				const void* host = nullptr;
+				std::shared_ptr<Counters> counters;
+			};
+			mutable std::mutex mutex_;
+			std::vector<Entry> entries_;
 		};
 
 		// Configuration for live temporal grain separation (Wave B Config keys wire directly into this struct).
@@ -187,11 +274,15 @@ namespace GrainSplit
 			TemporalFrameOffer offer;
 			uint64_t lastComputedSeq = 0;
 			bool hasLastComputedSeq = false;
+			bool lastTemporalRan = false;
+			GrainLevel::Reset lastComputedReset = GrainLevel::Reset::None;
 			bool releaseWorkingPending = false;
 			void* lastDeviceHandle = nullptr;
 			pl_tex lastCleanD = nullptr;
 			pl_tex lastGrainD = nullptr;
 			pl_tex lastKeff = nullptr;
+			std::atomic<uint64_t> hostFills{ 0 };
+			std::atomic<bool> hostTemporalActive{ false };
 
 			// Latest visible status & FallbackCatalog decisions (Rule 4).
 			GrainLevel::ActiveGrainTier activeTier = GrainLevel::ActiveGrainTier::Off;
@@ -214,6 +305,9 @@ namespace GrainSplit
 					estimator.Forget();
 					hasLastComputedSeq = false;
 					lastComputedSeq = 0;
+					lastTemporalRan = false;
+					lastComputedReset = GrainLevel::Reset::None;
+					hostTemporalActive.store(false, std::memory_order_release);
 					releaseWorkingPending = (lastDeviceHandle != nullptr);
 					lastCleanD = nullptr;
 					lastGrainD = nullptr;
@@ -249,6 +343,9 @@ namespace GrainSplit
 				hasOffer = false;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastTemporalRan = false;
+				lastComputedReset = GrainLevel::Reset::None;
+				hostTemporalActive.store(false, std::memory_order_release);
 				lastCleanD = nullptr;
 				lastGrainD = nullptr;
 				lastKeff = nullptr;
@@ -262,6 +359,9 @@ namespace GrainSplit
 				hasOffer = false;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastTemporalRan = false;
+				lastComputedReset = GrainLevel::Reset::None;
+				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
 				lastCleanD = nullptr;
 				lastGrainD = nullptr;
@@ -276,6 +376,9 @@ namespace GrainSplit
 				hasOffer = false;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastTemporalRan = false;
+				lastComputedReset = GrainLevel::Reset::None;
+				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = (lastDeviceHandle != nullptr);
 				lastCleanD = nullptr;
 				lastGrainD = nullptr;
@@ -294,6 +397,9 @@ namespace GrainSplit
 				hasOffer = false;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastTemporalRan = false;
+				lastComputedReset = GrainLevel::Reset::None;
+				hostTemporalActive.store(false, std::memory_order_release);
 				releaseWorkingPending = false;
 				lastCleanD = nullptr;
 				lastGrainD = nullptr;
@@ -318,6 +424,9 @@ namespace GrainSplit
 				hasOffer = false;
 				hasLastComputedSeq = false;
 				lastComputedSeq = 0;
+				lastTemporalRan = false;
+				lastComputedReset = GrainLevel::Reset::None;
+				hostTemporalActive.store(false, std::memory_order_release);
 				lastCleanD = nullptr;
 				lastGrainD = nullptr;
 				lastKeff = nullptr;
@@ -338,7 +447,8 @@ namespace GrainSplit
 		};
 
 		// Per-host table of TemporalRuntime instances (keyed by renderer host pointer, matching kMaxHosts = 16).
-		// Ensures GpuReleased(host) destroys ONLY that host's GPU handles on that host's own device, never another live host's.
+		// Ensures GpuReleased(host) destroys ONLY that host's GPU handles on that host's own device, never another live host's,
+		// and GLV-08 ensures Find(non-null unregistered host) returns nullptr rather than leaking defaultRuntime_.
 		class TemporalHostRegistry
 		{
 		public:
@@ -365,6 +475,32 @@ namespace GrainSplit
 				return rt;
 			}
 
+			// Used on MakeOwnerFill: avoids allocating a TemporalRuntime for unregistered Off hosts while seamlessly
+			// materialising a host entry when global SetTemporalConfig enabled a non-Off default mode.
+			std::shared_ptr<TemporalRuntime> FindOrCreateForFill(const void* host)
+			{
+				std::lock_guard<std::mutex> g(mutex_);
+				if (host == nullptr)
+					return defaultRuntime_;
+				for (const Entry& e : hosts_)
+					if (e.host == host)
+						return e.runtime;
+				if (defaultConfig_.mode == GrainLevel::GrainSeparationMode::Off || hosts_.size() >= kMaxHosts)
+					return nullptr;
+				auto rt = std::make_shared<TemporalRuntime>();
+				rt->SetConfig(defaultConfig_);
+				{
+					std::lock_guard<std::mutex> dg(defaultRuntime_->mutex);
+					if (defaultRuntime_->hasOffer)
+						rt->OfferFrame(defaultRuntime_->offerSeq, defaultRuntime_->offer);
+				}
+				Entry e;
+				e.host = host;
+				e.runtime = rt;
+				hosts_.push_back(std::move(e));
+				return rt;
+			}
+
 			std::shared_ptr<TemporalRuntime> Find(const void* host) const
 			{
 				std::lock_guard<std::mutex> g(mutex_);
@@ -373,7 +509,7 @@ namespace GrainSplit
 				for (const Entry& e : hosts_)
 					if (e.host == host)
 						return e.runtime;
-				return defaultRuntime_;
+				return nullptr;
 			}
 
 			// Snapshot of all active runtimes (default + per-host) for module-wide status aggregation.
@@ -418,8 +554,9 @@ namespace GrainSplit
 					}
 					if (!rt)
 					{
-						// 0 allocation / 0 VRAM when grain_separation is Off for this host.
-						if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+						// 0 allocation / 0 VRAM when both this host and defaultConfig_ are Off.
+						if (cfg.mode == GrainLevel::GrainSeparationMode::Off &&
+							defaultConfig_.mode == GrainLevel::GrainSeparationMode::Off)
 							return;
 						if (hosts_.size() < kMaxHosts)
 						{
@@ -647,7 +784,12 @@ for (int y = int(gl_LocalInvocationID.y); y < GV_B; y += 16)
         if (p.x >= GV_AX0 && p.x < GV_AX1 && p.y >= GV_AY0 && p.y < GV_AY1)
         {
             float f = gs_fetch(p).z;
-            gv_acc += vec2(f * f, 1.0);
+            if ((floatBitsToUint(f) & 0x7f800000u) != 0x7f800000u)
+            {
+                float f2 = f * f;
+                if ((floatBitsToUint(f2) & 0x7f800000u) != 0x7f800000u)
+                    gv_acc += vec2(f2, 1.0);
+            }
         }
     }
 gv_sum[gv_li] = gv_acc;
@@ -661,17 +803,21 @@ for (uint s = 128u; s > 0u; s >>= 1u)
 if (gv_li == 0u)
 {
     vec2 t = gv_sum[0];
+    float rawN = gs_blocks(gv_blk).x;
+    float n = ((floatBitsToUint(rawN) & 0x7f800000u) != 0x7f800000u && rawN >= 0.0 && rawN < 1.0e29) ? rawN : 0.0;
     if (t.y > 0.0)
     {
-        float n = gs_blocks(gv_blk).x;
         float mf2 = t.x / t.y;
-        imageStore(gv_out, gv_blk, vec4(n, 0.0, mf2 * n, -1.0));
+        if ((floatBitsToUint(mf2) & 0x7f800000u) == 0x7f800000u) mf2 = 0.0;
+        float ret = mf2 * n;
+        if ((floatBitsToUint(ret) & 0x7f800000u) == 0x7f800000u) ret = 0.0;
+        imageStore(gv_out, gv_blk, vec4(n, 0.0, ret, -1.0));
     }
     else
     {
         // W23-NEON-M2: extend border active block grain level N_b (not 0.0) into bar blocks so
         // bilinear sampling across letterbox edges in AdaptiveDownscale never creates sharpening halos.
-        imageStore(gv_out, gv_blk, vec4(gs_blocks(gv_blk).x, 0.0, 0.0, -1.0));
+        imageStore(gv_out, gv_blk, vec4(n, 0.0, 0.0, -1.0));
     }
 }
 )GLSL";
@@ -696,7 +842,12 @@ for (int y = int(gl_LocalInvocationID.y); y < GV_B; y += 16)
         if (p.x >= gv_active_rect.x && p.x < gv_active_rect.z && p.y >= gv_active_rect.y && p.y < gv_active_rect.w)
         {
             float f = gs_fetch(p).z;
-            gv_acc += vec2(f * f, 1.0);
+            if ((floatBitsToUint(f) & 0x7f800000u) != 0x7f800000u)
+            {
+                float f2 = f * f;
+                if ((floatBitsToUint(f2) & 0x7f800000u) != 0x7f800000u)
+                    gv_acc += vec2(f2, 1.0);
+            }
         }
     }
 gv_sum[gv_li] = gv_acc;
@@ -710,17 +861,23 @@ for (uint s = 128u; s > 0u; s >>= 1u)
 if (gv_li == 0u)
 {
     vec2 t = gv_sum[0];
+    float rawN = gs_blocks(gv_blk).x;
+    float safeScale = ((floatBitsToUint(gv_n_scale) & 0x7f800000u) != 0x7f800000u && gv_n_scale >= 0.0) ? gv_n_scale : 0.0;
+    float n = ((floatBitsToUint(rawN) & 0x7f800000u) != 0x7f800000u && rawN >= 0.0 && rawN < 1.0e29) ? (rawN * safeScale) : 0.0;
+    if ((floatBitsToUint(n) & 0x7f800000u) == 0x7f800000u) n = 0.0;
     if (t.y > 0.0)
     {
-        float n = gs_blocks(gv_blk).x * gv_n_scale;
         float mf2 = t.x / t.y;
-        imageStore(gv_out, gv_blk, vec4(n, 0.0, mf2 * n, -1.0));
+        if ((floatBitsToUint(mf2) & 0x7f800000u) == 0x7f800000u) mf2 = 0.0;
+        float ret = mf2 * n;
+        if ((floatBitsToUint(ret) & 0x7f800000u) == 0x7f800000u) ret = 0.0;
+        imageStore(gv_out, gv_blk, vec4(n, 0.0, ret, -1.0));
     }
     else
     {
         // W23-NEON-M2: extend border active block grain level N_b (not 0.0) into bar blocks so
         // bilinear sampling across letterbox edges in AdaptiveDownscale never creates sharpening halos.
-        imageStore(gv_out, gv_blk, vec4(gs_blocks(gv_blk).x * gv_n_scale, 0.0, 0.0, -1.0));
+        imageStore(gv_out, gv_blk, vec4(n, 0.0, 0.0, -1.0));
     }
 }
 )GLSL";
@@ -772,27 +929,34 @@ if (gv_li == 0u)
 
 		inline VpSkeleton::OwnerFill MakeOwnerFill(uint64_t reserveBytes, std::shared_ptr<Counters> counters,
 			std::shared_ptr<TemporalRuntime> temporal = nullptr,
-			std::shared_ptr<TemporalHostRegistry> temporalRegistry = nullptr)
+			std::shared_ptr<TemporalHostRegistry> temporalRegistry = nullptr,
+			std::shared_ptr<HostCountersRegistry> hostCounters = nullptr)
 		{
 			VpSkeleton::OwnerFill f;
 			f.variantAxes = 0;
 			f.reserveBytes = reserveBytes;
 			f.frameScoped = true;
 			f.jobClass = VpSkeleton::JobClass::Derived;   // LaneSpareWork.h StaticClassOf: Derived, never a job
-			f.fill = [counters, temporal, temporalRegistry](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
+			f.fill = [counters, temporal, temporalRegistry, hostCounters](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
 				Counters* c = counters.get();
+				const std::shared_ptr<Counters> hc = (hostCounters && req.host != nullptr) ? hostCounters->GetOrCreate(req.host) : nullptr;
+				auto declineFill = [&](const std::string& why) -> bool {
+					if (hc != nullptr)
+						Decline(out, hc.get(), why);
+					return Decline(out, c, why);
+				};
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
-					return Decline(out, c, "no GPU context");
+					return declineFill("no GPU context");
 				// The frame's luma facts (size, bit encoding) from P13: the same plane the P10 variant fill splits.
 				const VpSkeleton::AcquireResult src = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
 				const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(src);
 				if (!src.Ok() || facts == nullptr || src.gpu.resource == nullptr)
-					return Decline(out, c, "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
+					return declineFill("no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")");
 				if (facts->rgb)
-					return Decline(out, c, "RGB source (no luma plane to split)");
+					return declineFill("RGB source (no luma plane to split)");
 				const pl_tex plane = static_cast<pl_tex>(src.gpu.resource);
 				const int w = plane->params.w, h = plane->params.h;
-				const int depth = ColorDepthOf(facts->repr.bits);
+				const int depth = ColorDepthOf(facts->repr.bits, plane->params.format);
 				const double p10Scale = ScaleForHeight(h);
 				const int B = Gpu::BlockFor(p10Scale);
 				int ax0 = 0, ay0 = 0, ax1 = w, ay1 = h;
@@ -826,16 +990,16 @@ if (gv_li == 0u)
 				const VpSkeleton::AcquireResult split = memo.Acquire(VpSkeleton::kP10GrainSplit, req.seq, VpSkeleton::AcquireForm::Gpu,
 					Gpu::VariantFor(w, h, p10Scale, depth, rect));
 				if (!split.Ok())
-					return Decline(out, c, std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
+					return declineFill(std::string("grain split unavailable: ") + VpSkeleton::Token(split.cause));
 				// The code unit reads the plane's texture format: only the fit test needs it, and a plane without one declines.
 				if (plane->params.format == nullptr)
-					return Decline(out, c, "the source plane has no texture format");
+					return declineFill("the source plane has no texture format");
 				const bool hasActiveCrop = (ax0 > 0 || ay0 > 0 || ax1 < w || ay1 < h);
 				const double cu = VpvGpu::CodeUnit(plane, facts->repr.bits, depth);
 				const Gpu::Frame* gs = Gpu::FrameOf(split);
 				float gvNScale = 1.0f;
 				bool fits = (Gpu::CheckFit(gs, w, h, B, p10Scale, cu, 0, req.seq, rect) == Gpu::FitResult::Fits);
-				// P3-OPPORTUNITY-1b: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8-bit/12-bit/16-bit(P016) limited-range UNORM planes.
+				// P3-OPPORTUNITY-1b + GLV-06: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8/12/16-bit limited-range UNORM planes.
 				if (!fits && split.source == VpSkeleton::AcquireSource::LaneSlot &&
 					(depth == 8 || depth == 12 || depth == 16) && !facts->fullRange && !hasActiveCrop &&
 					plane->params.format->type == PL_FMT_UNORM && plane->params.format->num_components == 1)
@@ -844,12 +1008,8 @@ if (gv_li == 0u)
 					const int sampleDepth = facts->repr.bits.sample_depth > 0 ? facts->repr.bits.sample_depth : compDepth;
 					const int bitShift = facts->repr.bits.bit_shift;
 					const double q6Cu = 64.0 / 65535.0;
-					const bool matchesTapLaw =
-						(depth == 16 && compDepth == 16 && sampleDepth == 16 && bitShift == 0 && cu * DepthScale(16) == q6Cu) ||
-						(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && cu * DepthScale(12) == q6Cu) ||
-						(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && cu * DepthScale(8) == q6Cu) ||
-						(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
-					if (matchesTapLaw && Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq, rect) == Gpu::FitResult::Fits)
+					if (MatchesQ6TapLaw(depth, compDepth, sampleDepth, bitShift, cu) &&
+						Gpu::CheckFit(gs, w, h, B, p10Scale, q6Cu, 0, req.seq, rect) == Gpu::FitResult::Fits)
 					{
 						const double ds = DepthScale(depth);
 						gvNScale = static_cast<float>(ds * ds);
@@ -857,14 +1017,14 @@ if (gv_li == 0u)
 					}
 				}
 				if (!fits)
-					return Decline(out, c, "the grain split variant does not fit the frame's luma");
+					return declineFill("the grain split variant does not fit the frame's luma");
 				VpSkeleton::TexShape shape;
 				shape.w = uint32_t(gs->bw);
 				shape.h = uint32_t(gs->bh);
 				shape.fmt = VpSkeleton::TexFormat::RGBA32F;
 				std::string why;
 				if (!req.gpu->Allocate(shape, out.gpu, why))
-					return Decline(out, c, why);
+					return declineFill(why);
 				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
 				const Gpu::ActiveRect originRect = Gpu::BlockOrigin(*gs);
 
@@ -873,7 +1033,7 @@ if (gv_li == 0u)
 				bool temporalRan = false;
 				bool temporalHandledDst = false;
 				bool isAheadQuery = false;
-				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->GetOrCreate(req.host) : temporal;
+				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->FindOrCreateForFill(req.host) : temporal;
 				if (temporalRegistry && req.gpu != nullptr && req.gpu->Gpu() != nullptr)
 					temporalRegistry->NoteOwnerGpu(req.host, req.gpu->Gpu());
 				if (rt != nullptr)
@@ -883,6 +1043,10 @@ if (gv_li == 0u)
 					{
 						rt->estimator.ForgetGpuHandles();
 						rt->lastDeviceHandle = nullptr;
+						rt->hasLastComputedSeq = false;
+						rt->lastComputedSeq = 0;
+						rt->lastTemporalRan = false;
+						rt->lastComputedReset = GrainLevel::Reset::None;
 						rt->releaseWorkingPending = false;
 					}
 					if (rt->config.mode == GrainLevel::GrainSeparationMode::Off)
@@ -908,6 +1072,8 @@ if (gv_li == 0u)
 								rt->estimator.Forget();
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
+								rt->lastTemporalRan = false;
+								rt->lastComputedReset = GrainLevel::Reset::None;
 								rt->lastCleanD = nullptr;
 								rt->lastGrainD = nullptr;
 								rt->lastKeff = nullptr;
@@ -918,6 +1084,8 @@ if (gv_li == 0u)
 						}
 						else
 						{
+							if (rt->lastDeviceHandle != nullptr && rt->lastDeviceHandle == req.gpu->Gpu())
+								rt->estimator.PollMeasuredGpuMsOpaque(req.gpu->Gpu());
 							GrainLevel::GrainTierStepInput stepIn;
 							stepIn.mode = rt->config.mode;
 							stepIn.nowMs = rt->offer.nowMs;
@@ -942,69 +1110,95 @@ if (gv_li == 0u)
 							{
 								if (rt->lastDeviceHandle == nullptr)
 									rt->lastDeviceHandle = req.gpu->Gpu();
-								// Non-adjacent sequence gap invalidates saved D_{t-1} and L1 history before temporal compute.
-								if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
-									rt->estimator.Forget();
-								TemporalInput tin;
-								tin.curSplit = gs;
-								tin.curLuma = plane;
-								tin.curLumaComponent = 0;
-								tin.curLumaCodeUnit = cu;
-								tin.curD = rt->offer.curD;
-								tin.prevD = rt->offer.prevD;
-								tin.prevFlow = rt->offer.prevFlow;
-								tin.neighbours = rt->offer.neighbours.empty() ? nullptr : rt->offer.neighbours.data();
-								tin.neighbourCount = rt->offer.neighbours.size();
-								tin.sourceHz = rt->offer.sourceHz;
-								tin.reset = rt->offer.reset;
-								tin.epochCause = rt->offer.epochCause;
-								tin.fading = rt->offer.fading;
-								tin.engineOn = rt->offer.engineOn;
-								tin.pairTrusted = rt->offer.pairTrusted;
-								tin.lagged = rt->offer.lagged;
-								tin.dynamicTexture = rt->offer.dynamicTexture;
-								tin.curEpoch = rt->offer.curEpoch;
-								tin.sourceBits = depth;
-								tin.activeX0 = ax0;
-								tin.activeY0 = ay0;
-								tin.activeX1 = ax1;
-								tin.activeY1 = ay1;
-								tin.nScale = gvNScale;
-								tin.activeTier = stepRes.activeTier;
-								tin.queueAhead = stepIn.queueAhead;
-								tin.lowLatency = stepIn.lowLatency;
-								tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
-								tin.readbackDiagnostics = false;
-								tin.params = rt->config.params;
-								tin.targets = rt->offer.targets;
-								tin.targets.p10g = dst;
-
-								TemporalResult tres;
-								if (rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok)
+								// GLV-01: on VSync cadence repeats (same source seq re-acquired across frames because P10g is
+								// frameScoped), replay cached RGBA32F P10g directly without calling Forget(), decaying glt_acc,
+								// or overwriting m_prevD with a zero-motion duplicate pair.
+								const bool sameResetOrNone = (rt->offer.reset == GrainLevel::Reset::None) ||
+									(rt->offer.reset == rt->lastComputedReset);
+								const bool pixelReplayOk = !rt->offer.wantPixelOutputs ||
+									(rt->lastCleanD != nullptr && rt->lastGrainD != nullptr && rt->lastKeff != nullptr &&
+									 rt->offer.targets.cleanD == nullptr && rt->offer.targets.grainD == nullptr && rt->offer.targets.keff == nullptr);
+								if (rt->hasLastComputedSeq && req.seq == rt->lastComputedSeq &&
+									sameResetOrNone && pixelReplayOk &&
+									rt->estimator.CanReplayLastP10g(req.gpu->Gpu(), w, h, gs->bw, gs->bh,
+										ax0, ay0, ax1, ay1, depth, stepRes.activeTier) &&
+									rt->estimator.ReplayLastP10g(*req.gpu, dst))
 								{
 									temporalHandledDst = true;
-									temporalRan = tres.usedTemporal;
-									rt->lastComputedSeq = req.seq;
-									rt->hasLastComputedSeq = true;
-									rt->lastCleanD = tres.cleanD;
-									rt->lastGrainD = tres.grainD;
-									rt->lastKeff = tres.keff;
-									rt->lastTemporalError.clear();
-									const bool keyOff = !rt->config.params.repeatGate;
-									rt->repeatStatusLine = FallbackCatalog::GrainSepRepeatStatus(
-										keyOff, tres.offered, tres.blockTestRuns, tres.droppedByBlockTest);
-									rt->repeatDiagLine = FallbackCatalog::GrainSepRepeatDiagLine(
-										keyOff, tres.offered, tres.droppedByFacts, tres.droppedByBlockTest, tres.blockTestRuns);
+									temporalRan = rt->lastTemporalRan;
 								}
 								else
 								{
-									rt->estimator.Forget();
-									rt->hasLastComputedSeq = false;
-									rt->lastComputedSeq = 0;
-									rt->lastCleanD = nullptr;
-									rt->lastGrainD = nullptr;
-									rt->lastKeff = nullptr;
-									rt->lastTemporalError = tres.error.empty() ? std::string("temporal grain separation failed; using single-frame law") : tres.error;
+									// Non-adjacent sequence gap invalidates saved D_{t-1} and L1 history before temporal compute.
+									if (rt->hasLastComputedSeq && req.seq != rt->lastComputedSeq + 1u)
+										rt->estimator.Forget();
+									TemporalInput tin;
+									tin.curSplit = gs;
+									tin.curLuma = plane;
+									tin.curLumaComponent = 0;
+									tin.curLumaCodeUnit = cu;
+									tin.curD = rt->offer.curD;
+									tin.prevD = rt->offer.prevD;
+									tin.prevFlow = rt->offer.prevFlow;
+									tin.neighbours = rt->offer.neighbours.empty() ? nullptr : rt->offer.neighbours.data();
+									tin.neighbourCount = rt->offer.neighbours.size();
+									tin.sourceHz = rt->offer.sourceHz;
+									tin.reset = rt->offer.reset;
+									tin.epochCause = rt->offer.epochCause;
+									tin.fading = rt->offer.fading;
+									tin.engineOn = rt->offer.engineOn;
+									tin.pairTrusted = rt->offer.pairTrusted;
+									tin.lagged = rt->offer.lagged;
+									tin.dynamicTexture = rt->offer.dynamicTexture;
+									tin.curEpoch = rt->offer.curEpoch;
+									tin.sourceBits = depth;
+									tin.activeX0 = ax0;
+									tin.activeY0 = ay0;
+									tin.activeX1 = ax1;
+									tin.activeY1 = ay1;
+									tin.nScale = gvNScale;
+									tin.activeTier = stepRes.activeTier;
+									tin.queueAhead = stepIn.queueAhead;
+									tin.lowLatency = stepIn.lowLatency;
+									tin.wantPixelOutputs = rt->offer.wantPixelOutputs;
+									tin.readbackDiagnostics = false;
+									tin.params = rt->config.params;
+									tin.targets = rt->offer.targets;
+									tin.targets.p10g = dst;
+
+									TemporalResult tres;
+									if (rt->estimator.Compute(*req.gpu, tin, tres) && tres.ok)
+									{
+										temporalHandledDst = true;
+										temporalRan = tres.usedTemporal;
+										rt->lastComputedSeq = req.seq;
+										rt->hasLastComputedSeq = true;
+										rt->lastTemporalRan = tres.usedTemporal;
+										rt->lastComputedReset = rt->offer.reset;
+										rt->lastCleanD = tres.cleanD;
+										rt->lastGrainD = tres.grainD;
+										rt->lastKeff = tres.keff;
+										rt->lastTemporalError.clear();
+										rt->estimator.SaveLastP10g(*req.gpu, dst, w, h, gs->bw, gs->bh,
+											ax0, ay0, ax1, ay1, depth, stepRes.activeTier);
+										const bool keyOff = !rt->config.params.repeatGate;
+										rt->repeatStatusLine = FallbackCatalog::GrainSepRepeatStatus(
+											keyOff, tres.offered, tres.blockTestRuns, tres.droppedByBlockTest);
+										rt->repeatDiagLine = FallbackCatalog::GrainSepRepeatDiagLine(
+											keyOff, tres.offered, tres.droppedByFacts, tres.droppedByBlockTest, tres.blockTestRuns);
+									}
+									else
+									{
+										rt->estimator.Forget();
+										rt->hasLastComputedSeq = false;
+										rt->lastComputedSeq = 0;
+										rt->lastTemporalRan = false;
+										rt->lastComputedReset = GrainLevel::Reset::None;
+										rt->lastCleanD = nullptr;
+										rt->lastGrainD = nullptr;
+										rt->lastKeff = nullptr;
+										rt->lastTemporalError = tres.error.empty() ? std::string("temporal grain separation failed; using single-frame law") : tres.error;
+									}
 								}
 							}
 							else
@@ -1016,6 +1210,8 @@ if (gv_li == 0u)
 									rt->estimator.Forget();
 								rt->hasLastComputedSeq = false;
 								rt->lastComputedSeq = 0;
+								rt->lastTemporalRan = false;
+								rt->lastComputedReset = GrainLevel::Reset::None;
 								rt->lastCleanD = nullptr;
 								rt->lastGrainD = nullptr;
 								rt->lastKeff = nullptr;
@@ -1043,7 +1239,7 @@ if (gv_li == 0u)
 					if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V grain level (single-frame)", header,
 							hasOrigin ? OriginBodyGlslUniforms().c_str() : kBodyGlslUniforms,
 							desc.data(), int(desc.size()), vars, hasOrigin ? 3 : 2, gs->bw, gs->bh, shmem, kGroupEdge, kGroupEdge))
-						return Decline(out, c, "shader rejected or dispatch failed");
+						return declineFill("shader rejected or dispatch failed");
 				}
 				std::shared_ptr<GrainLevelFacts> lvlFacts = std::make_shared<GrainLevelFacts>();
 				lvlFacts->sourceBits = depth;
@@ -1054,6 +1250,14 @@ if (gv_li == 0u)
 				lvlFacts->textureKeepAlive = std::move(out.gpu.keepAlive);
 				out.gpu.textureSet = GrainLevelFactsTag();
 				out.gpu.keepAlive = std::move(lvlFacts);
+				if (rt != nullptr)
+				{
+					rt->hostFills.fetch_add(1, std::memory_order_relaxed);
+					if (!isAheadQuery)
+						rt->hostTemporalActive.store(temporalRan, std::memory_order_release);
+				}
+				if (hc != nullptr)
+					NoteFill(hc.get(), temporalRan, isAheadQuery);
 				NoteFill(c, temporalRan, isAheadQuery);
 				return true;
 			};
@@ -1124,7 +1328,7 @@ if (gv_li == 0u)
 		public:
 			static constexpr const char* kQueryId = "vpv.grain_level.v1";
 
-			GrainLevelModule() : counters_(std::make_shared<Counters>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>()) {}
+			GrainLevelModule() : counters_(std::make_shared<Counters>()), hostCounters_(std::make_shared<HostCountersRegistry>()), temporalRegistry_(std::make_shared<TemporalHostRegistry>()) {}
 			const char* Name() const override { return "repair.grain_split.grain_level"; }
 			void* Query(const char* id) override
 			{
@@ -1145,6 +1349,7 @@ if (gv_li == 0u)
 				else if (!f.host && f.kind == RE::Lifecycle::Shutdown)
 				{
 					temporalRegistry_->ForgetAllDevices();
+					hostCounters_->Clear();
 					std::lock_guard<std::mutex> g(mutex_);
 					hosts_.clear();
 				}
@@ -1203,17 +1408,28 @@ if (gv_li == 0u)
 					std::lock_guard<std::mutex> g(mutex_);
 					level = levelProblem_;
 				}
+				const std::shared_ptr<TemporalRuntime> hostRt = (host != nullptr) ? temporalRegistry_->Find(host) : nullptr;
+				const std::shared_ptr<Counters> hc = (host != nullptr) ? hostCounters_->Find(host) : nullptr;
+				const uint64_t fillCount = (host != nullptr)
+					? (hc ? hc->fills.load(std::memory_order_relaxed) : (hostRt ? hostRt->hostFills.load(std::memory_order_relaxed) : uint64_t(0)))
+					: counters_->fills.load(std::memory_order_relaxed);
+				const bool tempActive = (host != nullptr)
+					? (hostRt ? hostRt->hostTemporalActive.load(std::memory_order_acquire) : (hc ? hc->temporalActive.load(std::memory_order_acquire) : false))
+					: counters_->temporalActive.load(std::memory_order_acquire);
+				const std::string declineText = (host != nullptr)
+					? (hc ? DeclineLineOf(*hc) : std::string())
+					: DeclineLineOf(*counters_);
 				std::vector<std::string> out;
 				const std::string texts[3] = {
-					FallbackLine(counters_->fills.load(std::memory_order_relaxed), counters_->temporalActive.load(std::memory_order_acquire)),
-					DeclineLineOf(*counters_),
+					FallbackLine(fillCount, tempActive),
+					declineText,
 					UnregisteredLine(kUnregisteredId, level)
 				};
 				for (const std::string& t : texts)
 					if (!t.empty())
 						out.push_back(t);
 				const std::vector<std::shared_ptr<TemporalRuntime>> rts = (host != nullptr)
-					? std::vector<std::shared_ptr<TemporalRuntime>>{ temporalRegistry_->Find(host) }
+					? std::vector<std::shared_ptr<TemporalRuntime>>{ hostRt }
 					: temporalRegistry_->AllRuntimes();
 				for (const std::shared_ptr<TemporalRuntime>& rt : rts)
 				{
@@ -1324,6 +1540,7 @@ if (gv_li == 0u)
 			}
 			void Forget(const void* host, Skeleton::IExternalDemand* demand = nullptr)
 			{
+				hostCounters_->Forget(host);
 				std::lock_guard<std::mutex> g(mutex_);
 				for (size_t i = 0; i < hosts_.size(); ++i)
 				{
@@ -1384,7 +1601,7 @@ if (gv_li == 0u)
 				{
 					// POD2-M4: atomic ReplaceOwnerFill eliminates the unregistered gap between Unregister and Register;
 					// a failed replace preserves the previous active registration and reports the failure visibly.
-					const R r = demand->ReplaceOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_));
+					const R r = demand->ReplaceOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_, hostCounters_));
 					if (r == R::Replaced || r == R::Registered)
 					{
 						reserve_ = want;
@@ -1394,7 +1611,7 @@ if (gv_li == 0u)
 					levelProblem_ = "P10g owner fill " + RegistrationText(r) + " (reserve " + std::to_string(want) + " B; retried at the next size change)";
 					return true;   // previous registration remains intact
 				}
-				const R r = demand->RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_));
+				const R r = demand->RegisterOwnerFill(VpSkeleton::kP10gGrainLevel, VpSkeleton::AcquireForm::Gpu, kOwnerUnit, MakeOwnerFill(want, counters_, nullptr, temporalRegistry_, hostCounters_));
 				const bool now = r == R::Registered;
 				reserve_ = now ? want : uint64_t(0);
 				registered_.store(now, std::memory_order_release);
@@ -1405,6 +1622,7 @@ if (gv_li == 0u)
 			mutable std::mutex mutex_;
 			std::vector<HostSize> hosts_;
 			std::shared_ptr<Counters> counters_;
+			std::shared_ptr<HostCountersRegistry> hostCounters_;
 			std::shared_ptr<TemporalHostRegistry> temporalRegistry_;
 			uint64_t reserve_ = 0;
 			uint64_t tried_ = 0;

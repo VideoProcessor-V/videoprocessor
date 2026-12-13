@@ -971,6 +971,7 @@ namespace LedDrive
 		if (!runningAfter)
 			runningAfter = std::atomic_load(&module);
 		addUnique(std::move(runningAfter));
+		addUnique(ProcessLedDriveHoldover().TakeParked());
 		if (toStop.empty())
 			return true;
 		DebugLog::Log("Dynamic Drive: stopping for the forced shutdown (restoring full light)");

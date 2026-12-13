@@ -99,8 +99,22 @@ namespace LedDrive
 		return count;
 	}
 
+	namespace
+	{
+		template <typename HookT>
+		auto ForwardGrainNls(HookT& hook, const NlsMaskMapping::Mapping& nls, int)
+			-> decltype(hook.SetGrainNls(nls), void())
+		{
+			hook.SetGrainNls(nls);
+		}
+		template <typename HookT>
+		void ForwardGrainNls(HookT&, const NlsMaskMapping::Mapping&, long) {}
+	}
+
 	std::string DynamicDriveFrame::CompensationUnavailable(bool slotRuns, size_t collected, bool runtimeDisabled)
 	{
+		if (slotRuns && runtimeDisabled)
+			return LedDriveModule::CompensationUnavailableReason(true, true, false);
 		if (collected > 0)
 			return std::string();
 		// Nothing was collected: either the slot is off, or (slot on) the chain's one entry was
@@ -299,6 +313,8 @@ namespace LedDrive
 			led->SetSourceFrameWidth(activeW);
 			measurement.SetGrain(config.highlightGrainSuppress ? in.grainMap : nullptr, in.grainFloor, image.crop,
 				srcPlane0 ? srcPlane0->params.w : 0, srcPlane0 ? srcPlane0->params.h : 0);
+			if (config.highlightGrainSuppress && in.grainMap != nullptr && in.nlsSubmitted && in.nlsMapping)
+				ForwardGrainNls(measurement, in.nlsMapping(), 0);
 			// S2 pushes the measurement hook (and tags it) when its slot runs.
 			colour.ledMeasure = in.measureSlotRuns;
 		}
@@ -355,7 +371,8 @@ namespace LedDrive
 		// GEM-200 (PERF-3): an identity frame intentionally skips pushing the hook when loaded;
 		// preserve missing-shader detection by checking compensationLoaded (or SubmittedCount for 2-arg callers).
 		const size_t effectiveHooks = compensationHooks > 0 ? compensationHooks :
-			(identity && in.compensationSlotRuns ? (compensationLoaded > 0 ? compensationLoaded : compensation.SubmittedCount(false)) : 0);
+			(identity && in.compensationSlotRuns && !compensationRuntimeDisabled ?
+				(compensationLoaded > 0 ? compensationLoaded : compensation.SubmittedCount(false)) : 0);
 		// Module findings 2026-10-24 item 1: compensate dims the LED only because this hook
 		// brightens the picture by the same amount. When it does not run this frame (slot off,
 		// shader not loaded, or disabled by libplacebo) the module holds full drive and shows

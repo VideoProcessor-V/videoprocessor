@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -411,8 +412,8 @@ namespace AdaptiveDownscale
 		// 2 (a doubler's output averaged), 0 not applied; tests and the log.
 		int LastUpscaleRatio() const { return upscaleRatio; }
 		// CF-2 switch-over: per frame (the stage): the published grain level, or none (grain_floor on the upscale form).
-		void SetGrainLevel(const GrainLevelSource& value) { grainLevel = value; }
-		void ClearGrainLevel() { grainLevel = GrainLevelSource(); }
+		void SetGrainLevel(const GrainLevelSource& value) { grainLevel = value; grainLevelFreshForFrame = true; }
+		void ClearGrainLevel() { grainLevel = GrainLevelSource(); grainLevelFreshForFrame = false; }
 		// The last blended frame read the published grain level / refused it on linear-HDR domain / used the motion floor (status, tests).
 		bool PublishedGrainUsed() const { return publishedGrainUsed; }
 		bool PublishedGrainDomainRefused() const { return publishedGrainDomainRefused; }
@@ -423,13 +424,13 @@ namespace AdaptiveDownscale
 		const std::string& ScalerError() const { return faithfulScaler.LastError(); }
 		// 8-3: after SetFrame, the field for this source frame (none: the
 		// scalar). Call every frame; the textures are the matcher's.
-		void SetGrainField(const GrainField& field) { grainField = field; }
-		void ClearGrainField() { grainField = GrainField(); }
+		void SetGrainField(const GrainField& field) { grainField = field; grainFieldFreshForFrame = true; }
+		void ClearGrainField() { grainField = GrainField(); grainFieldFreshForFrame = false; }
 		bool LastGrainFromSharedProducts() const { return publishedGrainUsed; }
 		// Stage 12 §2c / S8-1: after SetFrame, the motion for this source frame
 		// (call every frame; ClearMotion when there is none or NLS is active).
-		void SetMotion(const Motion& value) { motion = value; }
-		void ClearMotion() { motion = Motion(); }
+		void SetMotion(const Motion& value) { motion = value; motionFreshForFrame = true; }
+		void ClearMotion() { motion = Motion(); motionFreshForFrame = false; }
 		// Frames whose residual was held along the vectors (stats line, tests).
 		unsigned long long StabilisedFrames() const { return stabilised; }
 		// Motion-adapted blend: its state on the last blended frame, and the newest map
@@ -473,6 +474,53 @@ namespace AdaptiveDownscale
 			mix(static_cast<uint64_t>(upscaleRatio));
 			mix(publishedGrainUsed ? 1u : 0u);
 			mix(motionFloorUsed ? 1u : 0u);
+			mix(sourceDownscales ? 1u : 0u);
+			auto mixFloat = [&mix](float f) noexcept {
+				uint32_t bits = 0;
+				std::memcpy(&bits, &f, sizeof(bits));
+				mix(bits);
+			};
+			auto mixDouble = [&mix](double d) noexcept {
+				uint64_t bits = 0;
+				std::memcpy(&bits, &d, sizeof(bits));
+				mix(bits);
+			};
+			auto mixStr = [&h](const std::string& s) noexcept {
+				for (unsigned char c : s)
+				{
+					h ^= c;
+					h *= 1099511628211ull;
+				}
+			};
+			mixFloat(settings.wBase);
+			mixFloat(settings.edgeLo);
+			mixFloat(settings.edgeHi);
+			mixFloat(settings.grainLo);
+			mixFloat(settings.grainHi);
+			mixFloat(settings.grainFloor);
+			mixFloat(settings.antiring);
+			mixFloat(settings.motionStrength);
+			mixFloat(settings.motionSpeedLo);
+			mixFloat(settings.motionSpeedHi);
+			mixFloat(settings.motionFloor);
+			mix(settings.chromaSsim ? 1u : 0u);
+			mix(settings.grainMap ? 1u : 0u);
+			mix(settings.faithfulOrtho ? 1u : 0u);
+			mix(settings.faithfulAuto ? 1u : 0u);
+			mix(settings.cnnResidualStabilise ? 1u : 0u);
+			mix(settings.ssimResidualStabilise ? 1u : 0u);
+			mix(settings.residualGrainGuard ? 1u : 0u);
+			mix(settings.float32Picture ? 1u : 0u);
+			mixDouble(settings.upscaleSharpAntiring);
+			mixStr(settings.upscaleSharp);
+			mixStr(settings.upscaleSafe);
+			mixFloat(upscale.wBase);
+			mix(upscale.superresAlpha ? 1u : 0u);
+			mix(upscale.hasSafeFilter ? 1u : 0u);
+			mix(static_cast<uint64_t>(upscale.safeFilter.kind));
+			mix(static_cast<uint64_t>(upscale.safeFilter.radius));
+			mixDouble(upscale.safeFilter.B);
+			mixDouble(upscale.safeFilter.C);
 			return h ? h : 1ull;
 		}
 		// True when the last measured frame downscaled (the blend ran on it).
@@ -490,7 +538,7 @@ namespace AdaptiveDownscale
 		void Release();
 
 	private:
-		void ForgetGpuHandles();
+		void ForgetGpuHandles(bool keepFreshExternal = false);
 		static pl_hook_res RunMeasure(void* priv, const pl_hook_params* params);
 		static pl_hook_res RunBlend(void* priv, const pl_hook_params* params);
 		pl_hook_res Measuring(const pl_hook_params* params);
@@ -549,6 +597,9 @@ namespace AdaptiveDownscale
 		MapState mapState = MapState::Off;
 		GrainField grainField{};
 		Motion motion{};
+		bool grainLevelFreshForFrame = false;
+		bool grainFieldFreshForFrame = false;
+		bool motionFreshForFrame = false;
 		pl_tex residual[2] = { nullptr, nullptr };   // luma residual: this source frame's and the previous one's
 		int residualIndex = 0, residualW = 0, residualH = 0;   // residual[residualIndex] = residualSequence's; size (audit 2026-10-16)
 		bool residualPrevValid = false, residualCropValid = false;

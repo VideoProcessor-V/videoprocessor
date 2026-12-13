@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -86,7 +87,7 @@ namespace ResidualCameraAlign
 	inline bool PrevPixelExact(const InvHomography& inv, const CameraModel::Rect& pic, double px, double py,
 		double& prevX, double& prevY)
 	{
-		if (!inv.valid || pic.Empty())
+		if (!inv.valid || pic.Empty() || !CameraModel::IsFiniteBits(px) || !CameraModel::IsFiniteBits(py))
 			return false;
 		const double cx = pic.CentreX(), cy = pic.CentreY();
 		const double x = px - cx, y = py - cy;
@@ -97,8 +98,12 @@ namespace ResidualCameraAlign
 		const double oy = (inv.h[3] * x + inv.h[4] * y + inv.h[5]) / w;
 		if (!CameraModel::IsFiniteBits(ox) || !CameraModel::IsFiniteBits(oy))
 			return false;
-		prevX = ox + cx;
-		prevY = oy + cy;
+		const double rx = ox + cx;
+		const double ry = oy + cy;
+		if (!CameraModel::IsFiniteBits(rx) || !CameraModel::IsFiniteBits(ry))
+			return false;
+		prevX = rx;
+		prevY = ry;
 		return true;
 	}
 
@@ -147,25 +152,58 @@ namespace ResidualCameraAlign
 
 	namespace detail
 	{
-		inline float SampleNearest(const Plane& p, double fx, double fy)
+		inline float AtClamped(const Plane& p, int x, int y, int xLo, int yLo, int xHi, int yHi)
 		{
-			const int ix = static_cast<int>(std::floor(fx));
-			const int iy = static_cast<int>(std::floor(fy));
-			return p.At(ix, iy);
+			const int cx = x < xLo ? xLo : (x > xHi ? xHi : x);
+			const int cy = y < yLo ? yLo : (y > yHi ? yHi : y);
+			const float v = p.At(cx, cy);
+			return CameraModel::IsFiniteBits(static_cast<double>(v)) ? v : 0.0f;
 		}
 
-		inline float SampleBilinear(const Plane& p, double fx, double fy)
+		inline float SampleNearest(const Plane& p, double fx, double fy, int xLo, int yLo, int xHi, int yHi)
 		{
-			const double sx = fx - 0.5, sy = fy - 0.5;
+			const double loX = static_cast<double>(xLo) - 1.0;
+			const double hiX = static_cast<double>(xHi) + 2.0;
+			const double loY = static_cast<double>(yLo) - 1.0;
+			const double hiY = static_cast<double>(yHi) + 2.0;
+			const double cfx = CameraModel::IsFiniteBits(fx) ? (fx < loX ? loX : (fx > hiX ? hiX : fx)) : static_cast<double>(xLo);
+			const double cfy = CameraModel::IsFiniteBits(fy) ? (fy < loY ? loY : (fy > hiY ? hiY : fy)) : static_cast<double>(yLo);
+			const int ix = static_cast<int>(std::floor(cfx));
+			const int iy = static_cast<int>(std::floor(cfy));
+			return AtClamped(p, ix, iy, xLo, yLo, xHi, yHi);
+		}
+
+		inline float SampleNearest(const Plane& p, double fx, double fy)
+		{
+			return SampleNearest(p, fx, fy, 0, 0, (std::max)(0, p.w - 1), (std::max)(0, p.h - 1));
+		}
+
+		inline float SampleBilinear(const Plane& p, double fx, double fy, int xLo, int yLo, int xHi, int yHi)
+		{
+			const double loX = static_cast<double>(xLo) - 1.0;
+			const double hiX = static_cast<double>(xHi) + 1.0;
+			const double loY = static_cast<double>(yLo) - 1.0;
+			const double hiY = static_cast<double>(yHi) + 1.0;
+			const double rawSx = CameraModel::IsFiniteBits(fx) ? (fx - 0.5) : static_cast<double>(xLo);
+			const double rawSy = CameraModel::IsFiniteBits(fy) ? (fy - 0.5) : static_cast<double>(yLo);
+			const double sx = rawSx < loX ? loX : (rawSx > hiX ? hiX : rawSx);
+			const double sy = rawSy < loY ? loY : (rawSy > hiY ? hiY : rawSy);
 			const int x0 = static_cast<int>(std::floor(sx));
 			const int y0 = static_cast<int>(std::floor(sy));
 			const double tx = sx - static_cast<double>(x0);
 			const double ty = sy - static_cast<double>(y0);
-			const float a = p.At(x0, y0), b = p.At(x0 + 1, y0);
-			const float c = p.At(x0, y0 + 1), d = p.At(x0 + 1, y0 + 1);
+			const float a = AtClamped(p, x0, y0, xLo, yLo, xHi, yHi);
+			const float b = AtClamped(p, x0 + 1, y0, xLo, yLo, xHi, yHi);
+			const float c = AtClamped(p, x0, y0 + 1, xLo, yLo, xHi, yHi);
+			const float d = AtClamped(p, x0 + 1, y0 + 1, xLo, yLo, xHi, yHi);
 			const double top = a + (b - a) * tx;
 			const double bot = c + (d - c) * tx;
 			return static_cast<float>(top + (bot - top) * ty);
+		}
+
+		inline float SampleBilinear(const Plane& p, double fx, double fy)
+		{
+			return SampleBilinear(p, fx, fy, 0, 0, (std::max)(0, p.w - 1), (std::max)(0, p.h - 1));
 		}
 	}
 
@@ -183,7 +221,7 @@ namespace ResidualCameraAlign
 		if (prev.w <= 0 || prev.h <= 0 || prev.w != cur.w || prev.h != cur.h ||
 			prev.data.size() < static_cast<size_t>(prev.w) * static_cast<size_t>(prev.h) ||
 			cur.data.size() < static_cast<size_t>(cur.w) * static_cast<size_t>(cur.h) ||
-			field.gridW <= 0 || field.gridH <= 0 || !(field.blockSize > 0.0))
+			field.gridW <= 0 || field.gridH <= 0 || !(field.blockSize > 0.0) || !CameraModel::IsFiniteBits(field.blockSize))
 		{
 			r.badShape = true;
 			out = cur;
@@ -201,7 +239,8 @@ namespace ResidualCameraAlign
 			record->blocks->gridH == field.gridH && record->blocks->blockSize == field.blockSize;
 		const CameraModel::Params activeParams = record ? (record->smoothed ? record->smoothedParams : record->params) : CameraModel::Params();
 		const InvHomography inv = (gridOk && CameraModel::ModelUsable(policy, record)) ? InvertModel(activeParams) : InvHomography();
-		const double weight = state.Weight();
+		const double rawWeight = state.Weight();
+		const double weight = (CameraModel::IsFiniteBits(rawWeight) && rawWeight > 0.0) ? (std::min)(1.0, rawWeight) : 0.0;
 		const bool usable = policy.enabled && p8Available && gridOk && inv.valid && weight > 0.0;
 		r.cameraLate = policy.enabled && !usable;
 
@@ -215,21 +254,37 @@ namespace ResidualCameraAlign
 		const uint8_t* labels = usable ? record->blocks->label.data() : nullptr;
 		const size_t labelCount = usable ? record->blocks->label.size() : 0;
 		const CameraModel::Rect pic = usable ? record->picture : CameraModel::Rect{ 0, 0, cur.w, cur.h };
+		int xLo = 0, yLo = 0, xHi = prev.w - 1, yHi = prev.h - 1;
+		if (!pic.Empty())
+		{
+			xLo = (std::max)(0, (std::min)(prev.w - 1, pic.left));
+			yLo = (std::max)(0, (std::min)(prev.h - 1, pic.top));
+			xHi = (std::max)(xLo, (std::min)(prev.w - 1, pic.right - 1));
+			yHi = (std::max)(yLo, (std::min)(prev.h - 1, pic.bottom - 1));
+		}
 
 		for (int py = 0; py < cur.h; ++py)
 		{
-			const int by = (std::min)(field.gridH - 1, static_cast<int>(static_cast<double>(py) / field.blockSize));
+			const double byF = static_cast<double>(py) / field.blockSize;
+			const int by = (byF <= 0.0) ? 0
+				: ((byF >= static_cast<double>(field.gridH - 1)) ? (field.gridH - 1) : static_cast<int>(byF));
 			for (int px = 0; px < cur.w; ++px)
 			{
-				const int bx = (std::min)(field.gridW - 1, static_cast<int>(static_cast<double>(px) / field.blockSize));
+				const double bxF = static_cast<double>(px) / field.blockSize;
+				const int bx = (bxF <= 0.0) ? 0
+					: ((bxF >= static_cast<double>(field.gridW - 1)) ? (field.gridW - 1) : static_cast<int>(bxF));
 				const size_t bi = static_cast<size_t>(by) * static_cast<size_t>(field.gridW) + static_cast<size_t>(bx);
 				const size_t pi = static_cast<size_t>(py) * static_cast<size_t>(cur.w) + static_cast<size_t>(px);
 				const bool trusted = field.trusted[bi] != 0;
 				const double fx = static_cast<double>(px) + 0.5;
 				const double fy = static_cast<double>(py) + 0.5;
-				// Uncompensated previous position: block-constant measured vector for trusted blocks, own pixel if untrusted.
-				double prevX = trusted ? fx - static_cast<double>(field.vx[bi]) : fx;
-				double prevY = trusted ? fy - static_cast<double>(field.vy[bi]) : fy;
+				// Uncompensated previous position: block-constant measured vector for trusted blocks (non-finite treated as 0), own pixel if untrusted.
+				const double rawVx = trusted ? static_cast<double>(field.vx[bi]) : 0.0;
+				const double rawVy = trusted ? static_cast<double>(field.vy[bi]) : 0.0;
+				const double mvX = CameraModel::IsFiniteBits(rawVx) ? rawVx : 0.0;
+				const double mvY = CameraModel::IsFiniteBits(rawVy) ? rawVy : 0.0;
+				double prevX = fx - mvX;
+				double prevY = fy - mvY;
 
 				bool usedCamera = false;
 				if (usable && bi < labelCount && labels[bi] == static_cast<uint8_t>(CameraModel::Label::Camera))
@@ -237,9 +292,14 @@ namespace ResidualCameraAlign
 					double camPrevX = prevX, camPrevY = prevY;
 					if (PrevPixelExact(inv, pic, fx, fy, camPrevX, camPrevY))
 					{
-						prevX = (1.0 - weight) * prevX + weight * camPrevX;
-						prevY = (1.0 - weight) * prevY + weight * camPrevY;
-						usedCamera = true;
+						const double bxPrev = (1.0 - weight) * prevX + weight * camPrevX;
+						const double byPrev = (1.0 - weight) * prevY + weight * camPrevY;
+						if (CameraModel::IsFiniteBits(bxPrev) && CameraModel::IsFiniteBits(byPrev))
+						{
+							prevX = bxPrev;
+							prevY = byPrev;
+							usedCamera = true;
+						}
 					}
 				}
 				if (usedCamera)
@@ -247,9 +307,11 @@ namespace ResidualCameraAlign
 				else
 					++r.measuredPixels;
 
-				const float pv = s.grainGuardNearest ? detail::SampleNearest(prev, prevX, prevY)
-					: detail::SampleBilinear(prev, prevX, prevY);
-				out.data[pi] = pv * (1.0f - s.alpha) + cur.data[pi] * s.alpha;
+				const float pv = s.grainGuardNearest
+					? detail::SampleNearest(prev, prevX, prevY, xLo, yLo, xHi, yHi)
+					: detail::SampleBilinear(prev, prevX, prevY, xLo, yLo, xHi, yHi);
+				const float cv = CameraModel::IsFiniteBits(static_cast<double>(cur.data[pi])) ? cur.data[pi] : 0.0f;
+				out.data[pi] = pv * (1.0f - s.alpha) + cv * s.alpha;
 			}
 		}
 		r.variant = r.cameraPixels > 0 ? Variant::Camera : Variant::Uncompensated;
@@ -265,20 +327,30 @@ namespace ResidualCameraAlign
 		std::string t;
 		t += "#define VPU_RESIDUAL_CAMERA_ALIGN_VERSION " + std::to_string(kUnitVersion) + "\n";
 		t += R"GLSL(
+bool rca_vec2_finite(vec2 v)
+{
+    return (floatBitsToUint(v.x) & 0x7f800000u) != 0x7f800000u &&
+           (floatBitsToUint(v.y) & 0x7f800000u) != 0x7f800000u;
+}
 vec2 rca_prev_pixel(vec2 p, vec2 pic_centre, vec2 measured_prev, bool is_camera_block, float cam_weight, mat3 rca_inv_h, out bool used_camera)
 {
     used_camera = false;
-    if (!is_camera_block || !(cam_weight > 0.0))
-        return measured_prev;
+    vec2 safe_meas = rca_vec2_finite(measured_prev) ? measured_prev : p;
+    if (!is_camera_block || (floatBitsToUint(cam_weight) & 0x7f800000u) == 0x7f800000u || !(cam_weight > 0.0))
+        return safe_meas;
+    float w = clamp(cam_weight, 0.0, 1.0);
     vec2 rel = p - pic_centre;
     // S5-M1: InvHomography::h[9] is row-major; pl_var_mat3 loads float[9] column-major (M = H^-T),
     // so vec3(rel, 1.0) * rca_inv_h evaluates H^-1 * [rel, 1]^T identically to PrevPixelExact.
     vec3 q = vec3(rel, 1.0) * rca_inv_h;
-    if (!(q.z > 1e-9))
-        return measured_prev;
+    if ((floatBitsToUint(q.z) & 0x7f800000u) == 0x7f800000u || !(q.z > 1e-9))
+        return safe_meas;
     vec2 cam_prev = (q.xy / q.z) + pic_centre;
+    if (!rca_vec2_finite(cam_prev))
+        return safe_meas;
     used_camera = true;
-    return mix(measured_prev, cam_prev, cam_weight);
+    vec2 out_prev = mix(safe_meas, cam_prev, w);
+    return rca_vec2_finite(out_prev) ? out_prev : cam_prev;
 }
 )GLSL";
 		return t;

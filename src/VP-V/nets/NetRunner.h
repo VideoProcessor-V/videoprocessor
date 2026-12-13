@@ -7,6 +7,7 @@
 #include <VP-V/core/PipelineSlots.h>
 #include <VP-V/core/SlotTiming.h>
 
+#include <cmath>
 #include <map>
 #include <string>
 #include <vector>
@@ -38,7 +39,40 @@ namespace VpNets
 		float mul = 1.0f;
 		// The picture's rect inside the texture (x0, y0, x1, y1 in texels); all 0 = the whole texture.
 		float rect[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-		bool HasRect() const { return rect[2] > rect[0] && rect[3] > rect[1]; }
+		bool HasRect() const { return !(rect[0] == 0.0f && rect[1] == 0.0f && rect[2] == 0.0f && rect[3] == 0.0f); }
+		bool ActiveSize(int& outW, int& outH, int* outX0 = nullptr, int* outY0 = nullptr) const
+		{
+			if (width <= 0 || height <= 0)
+				return false;
+			if (!HasRect())
+			{
+				outW = width;
+				outH = height;
+				if (outX0) *outX0 = 0;
+				if (outY0) *outY0 = 0;
+				return true;
+			}
+			int rc[4] = {};
+			for (int k = 0; k < 4; ++k)
+			{
+				if (!std::isfinite(rect[k]))
+					return false;
+				const double rounded = std::round(static_cast<double>(rect[k]));
+				const double limit = static_cast<double>(k % 2 == 0 ? width : height);
+				if (rounded < 0.0 || rounded > limit)
+					return false;
+				if (std::fabs(rect[k] - static_cast<float>(rounded)) > 1e-3f)
+					return false;
+				rc[k] = static_cast<int>(rounded);
+			}
+			if (rc[2] <= rc[0] || rc[3] <= rc[1])
+				return false;
+			outW = rc[2] - rc[0];
+			outH = rc[3] - rc[1];
+			if (outX0) *outX0 = rc[0];
+			if (outY0) *outY0 = rc[1];
+			return true;
+		}
 		bool Valid() const { return handle && width > 0 && height > 0; }
 	};
 
@@ -126,6 +160,9 @@ namespace VpNets
 		// The net output is multiplied by this before it is stored: writing back into the plane's
 		// own encoding (an r16 plane holding 10-bit codes MSB-aligned: 65472 / 65535 = 1 / NAME_mul).
 		float outputScale = 1.0f;
+		// Internal POST_KERNEL RGB-splice helpers operate on SCALER_OUT (which may exceed UHD width,
+		// e.g. DCI 4K output while SCALER_SRC is <= UHD) after D's own source-size check has passed.
+		bool skipSizeBypass = false;
 	};
 
 	// The 8K rule (owner; every exported header): no neural stage for sources above 3840x2160 on
@@ -147,7 +184,7 @@ namespace VpNets
 
 	// Validates `in` against the package's binding contract. A_motion's single-frame fallback
 	// (all-zero mask) is the net's own trained behaviour, so invalid vectors are not a bypass.
-	inline ResolvedInputs ResolveInputs(const NetPackage& pkg, const NetRunInputs& in)
+	inline ResolvedInputs ResolveInputs(const NetPackage& pkg, const NetRunInputs& in, bool skipSizeBypass = false)
 	{
 		ResolvedInputs r;
 		const BindingContract& c = pkg.contract;
@@ -159,14 +196,30 @@ namespace VpNets
 			return r;
 		}
 		const NetTexture& ht = h->second;
-		// The 8K rule applies to the source the net works on: SCALER_SRC for D.
-		const auto src = in.textures.find(c.site == RunSite::PostKernelHook ? "SCALER_SRC" : "HOOKED");
-		if (src != in.textures.end() && NeuralBypassForSize(src->second.width, src->second.height))
+		int hookW = 0, hookH = 0;
+		if (!ht.ActiveSize(hookW, hookH))
 		{
-			r.ok = true;
-			r.bypass = true;
-			r.reason = "source above 3840x2160 (8K rule)";
+			r.reason = std::string(hooked) + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
 			return r;
+		}
+		// The 8K rule applies to the source the net works on: SCALER_SRC for D.
+		const char* srcName = c.site == RunSite::PostKernelHook ? "SCALER_SRC" : "HOOKED";
+		const auto src = in.textures.find(srcName);
+		if (src != in.textures.end() && src->second.Valid())
+		{
+			int srcW = 0, srcH = 0;
+			if (!src->second.ActiveSize(srcW, srcH))
+			{
+				r.reason = std::string(srcName) + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
+				return r;
+			}
+			if (!skipSizeBypass && NeuralBypassForSize(srcW, srcH))
+			{
+				r.ok = true;
+				r.bypass = true;
+				r.reason = "source above 3840x2160 (8K rule)";
+				return r;
+			}
 		}
 		for (const std::string& name : c.inputs)
 		{
@@ -176,9 +229,15 @@ namespace VpNets
 			if (neighbour)
 			{
 				if (!have || !in.state.neighboursValid) { r.neighbourFallback = true; continue; }
-				if (it->second.width != ht.width || it->second.height != ht.height)
+				int nbW = 0, nbH = 0;
+				if (!it->second.ActiveSize(nbW, nbH))
 				{
-					r.reason = name + " is " + std::to_string(it->second.width) + "x" + std::to_string(it->second.height) +
+					r.reason = name + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
+					return r;
+				}
+				if (nbW != hookW || nbH != hookH)
+				{
+					r.reason = name + " is " + std::to_string(nbW) + "x" + std::to_string(nbH) +
 						", the contract needs the hooked size";
 					return r;
 				}
@@ -193,6 +252,12 @@ namespace VpNets
 			if (!have)
 			{
 				r.reason = "no " + name + " texture";
+				return r;
+			}
+			int inW = 0, inH = 0;
+			if (!it->second.ActiveSize(inW, inH))
+			{
+				r.reason = name + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
 				return r;
 			}
 		}

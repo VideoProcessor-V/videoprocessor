@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <locale>
 #include <map>
+#include <sstream>
 #include <string>
 
 // Stage 6c-2: the NLS / NLS+ coordinate map, for the occlusion mask.
@@ -33,9 +35,14 @@ namespace NlsMaskMapping
 		const auto found = p.find(key);
 		if (found == p.end() || found->second.empty())
 			return false;
-		char* end = nullptr;
-		const double parsed = std::strtod(found->second.c_str(), &end);
-		if (end == found->second.c_str() || !std::isfinite(parsed))
+		std::istringstream iss(found->second);
+		iss.imbue(std::locale::classic());
+		double parsed = 0.0;
+		iss >> parsed;
+		if (iss.fail() || !std::isfinite(parsed))
+			return false;
+		iss >> std::ws;
+		if (!iss.eof())
 			return false;
 		value = parsed;
 		return true;

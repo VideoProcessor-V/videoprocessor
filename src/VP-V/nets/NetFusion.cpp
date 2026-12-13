@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <locale>
 #include <regex>
 #include <sstream>
 
@@ -33,11 +34,20 @@ namespace VpNets
 		{
 			std::vector<float> v;
 			const size_t open = literal.find('(');
-			std::string inner = literal.substr(open + 1, literal.rfind(')') - open - 1);
+			const size_t close = literal.rfind(')');
+			if (open == std::string::npos || close == std::string::npos || close <= open)
+				return v;
+			const std::string inner = literal.substr(open + 1, close - open - 1);
 			std::stringstream ss(inner);
 			std::string item;
 			while (std::getline(ss, item, ','))
-				v.push_back(static_cast<float>(std::strtod(item.c_str(), nullptr)));
+			{
+				std::istringstream numIn(item);
+				numIn.imbue(std::locale::classic());
+				double val = 0.0;
+				if (numIn >> val)
+					v.push_back(static_cast<float>(val));
+			}
 			return v;
 		}
 
@@ -126,7 +136,7 @@ namespace VpNets
 			std::string prefix;
 			int index = -1;
 			const ParsedPass pp = p.save.empty() || !SplitSave(p.save, prefix, index) ? ParsedPass() : ParseConvPass(p);
-			if (!pp.ok || p.components != 4)
+			if (!pp.ok || p.components != 4 || (!pp.gate.empty() && pp.gateTile <= 0))
 			{
 				flush();
 				continue;
@@ -134,7 +144,8 @@ namespace VpNets
 			std::vector<std::string> inputs;
 			for (const std::string& b : p.binds) if (b != pp.gate) inputs.push_back(b);
 			const bool continues = !cur.passes.empty() && prefix == curPrefix && index == static_cast<int>(cur.outputs.size()) &&
-				inputs == cur.inputs && pp.relu == cur.relu && (!pp.skipTex.empty()) == cur.skip && pp.gate == cur.gate &&
+				inputs == cur.inputs && pp.relu == cur.relu && (!pp.skipTex.empty()) == cur.skip &&
+				pp.gate == cur.gate && pp.gateTile == cur.gateTile &&
 				p.width == cur.width && p.height == cur.height && p.hook == cur.hook;
 			if (!continues)
 			{
@@ -175,7 +186,11 @@ namespace VpNets
 			}
 			if (!good)
 			{
-				cur.outputs.pop_back();
+				cur.outputs.resize(o);
+				cur.bias.resize(o);
+				cur.biasText.resize(o);
+				cur.matText.resize(o * cur.inputs.size() * 9);
+				cur.mat.resize(o * cur.inputs.size() * 9);
 				flush();
 				continue;
 			}
@@ -193,9 +208,11 @@ namespace VpNets
 		const bool gated = !L.gate.empty() && L.gateTile > 0;
 		const size_t gateShmem = gated ? sizeof(uint32_t) : 0;
 		int tx = 16, ty = 16;
-		while (G * static_cast<size_t>((tx + 2) * (ty + 2)) * texel + gateShmem > 32768 && ty > 4)
+		while (G * static_cast<size_t>((tx + 2) * (ty + 2)) * texel + gateShmem > 32768 && (tx > 4 || ty > 4))
 		{
-			if (ty >= tx) ty /= 2; else tx /= 2;
+			if (ty >= tx && ty > 4) ty /= 2;
+			else if (tx > 4) tx /= 2;
+			else ty /= 2;
 		}
 		fs.tileX = tx;
 		fs.tileY = ty;
@@ -204,7 +221,7 @@ namespace VpNets
 		const int W = tx + 2, H = ty + 2;
 		fs.sharedBytes = G * static_cast<size_t>(W * H) * texel + gateShmem;
 		std::ostringstream s;
-		s << "ivec2 mi(ivec2 p, ivec2 s) { p = abs(p); return (s - 1) - abs((s - 1) - p); }\n";
+		s << "ivec2 mi(ivec2 p, ivec2 s) { p = abs(p); return max((s - 1) - abs((s - 1) - p), ivec2(0)); }\n";
 		s << "#define NF_W " << W << "\n#define NF_TS " << W * H << "\n";
 		if (fp16Shared)
 		{
@@ -371,7 +388,7 @@ namespace VpNets
 		const size_t chunk = 1;   // output groups per pass over the inputs: 1 keeps 16 accumulators live (2 spilled on the 3050 Ti: 99 ms vs 43 direct)
 		for (size_t o0 = 0; o0 < O; o0 += chunk)
 		{
-			const size_t o1 = std::min(O, o0 + chunk);
+			const size_t o1 = (std::min)(O, o0 + chunk);
 			s << "    {\n";
 			for (size_t o = o0; o < o1; ++o)
 				for (int k = 0; k < 16; ++k) s << "        vec4 m" << o << "_" << k << " = vec4(0.0);\n";

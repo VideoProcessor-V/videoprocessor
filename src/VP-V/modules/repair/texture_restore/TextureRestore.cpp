@@ -263,7 +263,7 @@ vec2 vec_at(vec2 pp)
     vec2 lp = pp * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
-    return f.z > 0.5 ? f.xy / to_field : vec2(0.0);
+    return (all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f.z > 0.5) ? f.xy / to_field : vec2(0.0);
 }
 #endif
 )GLSL";
@@ -319,9 +319,10 @@ if (t.x < ts.x && t.y < ts.y) {
             }
 #else
             vec4 s2 = texelFetch(p11_s2, q, 0);
+            if (any(equal(floatBitsToUint(s2.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)))) continue;
 #ifdef HAVE_P11_S4
             float nb = texelFetch(p11_s4, q, 0).w;
-            if (nb >= 0.0) {
+            if (((floatBitsToUint(nb) & 0x7f800000u) != 0x7f800000u) && nb >= 0.0) {
                 e_acc += area * max(s2.xyz, vec3(0.0));
                 n_acc += area * nb;
                 a_acc += area;
@@ -383,28 +384,27 @@ if (t.x < ts.x && t.y < ts.y) {
 		// tile centre, native px; false = an untrusted block) and bilinear reads of tile grids.
 		const char* const CARRY_GLSL = R"GLSL(
 #define DEFINE_TILEBI(NAME, TEX) \
-vec4 NAME(vec2 uv) \
+vec4 NAME(vec2 uv, ivec2 tlo, ivec2 thi) \
 { \
-    ivec2 tm = textureSize(TEX, 0) - ivec2(1); \
     ivec2 i0 = ivec2(floor(uv)); \
     vec2 f = uv - vec2(i0); \
-    vec4 a = texelFetch(TEX, clamp(i0, ivec2(0), tm), 0); \
-    vec4 b = texelFetch(TEX, clamp(i0 + ivec2(1, 0), ivec2(0), tm), 0); \
-    vec4 c = texelFetch(TEX, clamp(i0 + ivec2(0, 1), ivec2(0), tm), 0); \
-    vec4 d = texelFetch(TEX, clamp(i0 + ivec2(1, 1), ivec2(0), tm), 0); \
+    vec4 a = texelFetch(TEX, clamp(i0, tlo, thi), 0); \
+    vec4 b = texelFetch(TEX, clamp(i0 + ivec2(1, 0), tlo, thi), 0); \
+    vec4 c = texelFetch(TEX, clamp(i0 + ivec2(0, 1), tlo, thi), 0); \
+    vec4 d = texelFetch(TEX, clamp(i0 + ivec2(1, 1), tlo, thi), 0); \
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y); \
 }
 #ifdef FIELD
-bool carry(ivec2 t, out vec2 uv)
+bool carry(ivec2 t, ivec2 plo, ivec2 phi, out vec2 uv)
 {
-    vec2 c = min((vec2(t) + vec2(0.5)) * float(TPX), plane_size - vec2(0.5));
+    vec2 c = clamp((vec2(t) + vec2(0.5)) * float(TPX), vec2(plo) + vec2(0.5), max(vec2(plo), vec2(phi)) + vec2(0.5));
     vec2 lp = c * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
     uv = vec2(t);
-    if (!(f.z > 0.5))
+    if (!(all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f.z > 0.5))
         return false;
-    uv = (lp - f.xy) / to_field / float(TPX) - vec2(0.5);
+    uv = vec2(t) - f.xy / (to_field * float(TPX));
     return true;
 }
 #endif
@@ -505,14 +505,18 @@ if (t.x < ts.x && t.y < ts.y) {
         bool restart = restart_all > 0.5;
         vec4 old = vec4(0.0);
         if (!restart) {
-            old = texelFetch(ref_old, clamp(t, ivec2(0), textureSize(ref_old, 0) - ivec2(1)), 0);
+            ivec2 hi_p = max(plane_sz - ivec2(1), ivec2(0));
+            ivec2 plo = PIC_LO(hi_p), phi = PIC_HI(hi_p);
+            ivec2 tlo = clamp(plo / TPX, ivec2(0), tm), thi = clamp(phi / TPX, tlo, tm);
+            old = texelFetch(ref_old, clamp(t, tlo, thi), 0);
 #ifdef FIELD
             vec2 uv;
-            if (!carry(t, uv))
+            if (!carry(t, plo, phi, uv))
                 restart = true;
             else
-                old = ref_bi(uv);
+                old = ref_bi(uv, tlo, thi);
 #endif
+            for (int k = 0; k < 4; ++k) if ((floatBitsToUint(old[k]) & 0x7f800000u) == 0x7f800000u) old[k] = 0.0;
             old *= dec;
             old.xyz *= fade_keep2;   // U7 v3 partial reset: the energies only (w = F is a focus ratio, contrast-free); 1 off a fade
             // Exact AC low-band change energy ((1 - k) / k)^2 * sE.z expected under confirmed partial contrast scaling k = sqrt(fade_keep2) (0 off a fade).
@@ -832,15 +836,16 @@ if (p.x < sz.x && p.y < sz.y) {
 				? source.repr.bits.sample_depth
 				: compDepth;
 			const int bitShift = source.repr.bits.bit_shift;
+			const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));
 			const bool q6DepthLayoutOk = unorm1 && source.repr.levels != PL_COLOR_LEVELS_FULL && (
-				(params.colorDepth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4) ||
-				(params.colorDepth == 8 && ((compDepth == 16 && sampleDepth == 16 && bitShift == 8) ||
+				(safeDepth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4) ||
+				(safeDepth == 8 && ((compDepth == 16 && sampleDepth == 16 && bitShift == 8) ||
 					(compDepth == 8 && sampleDepth == 8 && bitShift == 0))));
 			constexpr double kLaneQ6CodeUnit = 64.0 / 65535.0;
 
 			auto tryScale = [&](double candScale) -> bool {
 				const int candB = GrainSplit::Gpu::BlockFor(candScale);
-				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, params.colorDepth, picRect);
+				const VpSkeleton::VariantKey key = GrainSplit::Gpu::VariantFor(w, h, candScale, safeDepth, picRect);
 				VpSkeleton::AcquireResult res = params.memo->Acquire(
 					VpSkeleton::kP10GrainSplit, params.sequence, VpSkeleton::AcquireForm::Gpu, key);
 				if (!res.Ok() || res.gpu.resource == nullptr)
@@ -1019,7 +1024,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			std::string tiledVHeader[2];
 			std::string lowVUnsharedHeader[2];
 			std::string applyHeader[4];
-			std::string refHeader[2];
+			std::string refHeader[4];
 			std::string ingestHeader[32];
 
 			void Ensure(double scale, int tilePx, bool isForeign)
@@ -1077,13 +1082,12 @@ if (p.x < sz.x && p.y < sz.y) {
 						"\n#define FOCUS_LO " + Num(kFocusLo) + "\n#define FOCUS_HI " + Num(kFocusHi) + "\n#define PULL_LO " + Num(kPullLo) +
 						"\n#define PULL_HI " + Num(kPullHi) + "\n#define MID_LO " + Num(kMidLossLo) + "\n#define MID_HI " + Num(kMidLossHi) +
 						"\n#define SIG_LO " + Num(kTextureSigLo) + "\n#define SIG_HI " + Num(kTextureSigHi) + "\n" + CARRY_GLSL + REF_HEADER;
-					refHeader[0] = tileDef + lowDef + refTail;
-					refHeader[1] = tileDef + "#define FIELD 1\n" + lowDef + refTail;
+					for (int c = 0; c < 4; ++c)
+						refHeader[c] = std::string(PictureDefGlsl((c & 2) != 0)) + tileDef + ((c & 1) ? "#define FIELD 1\n" : "") + lowDef + refTail;
 				}
 				else
 				{
-					refHeader[0].clear();
-					refHeader[1].clear();
+					for (std::string& s : refHeader) s.clear();
 				}
 			}
 
@@ -1291,7 +1295,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			fTmpTex = m.fTmp;
 			fLowTex = m.fLow;
 		}
-		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
+		const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));
+		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, safeDepth);
 		m.foreignCache.Ensure(scale, m.tile, true);
 		int picBounds[4] = {};
 		const bool hasCrop = PictureBounds(params.picture, w, h, picBounds);
@@ -1315,7 +1320,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			v[nv++] = { pl_var_vec2("tile_ratio"), ratio, true };
 			if (hasCrop)
 				v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
-			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", m.foreignCache.applyHeader[hasCrop ? 1 : 0],
+			if (!Pass(dispatch, "VideoProcessor texture restore (other geometry)", m.foreignCache.applyHeader[(hasCrop ? 1 : 0) + (params.localExtremaClamp ? 2 : 0)],
 				APPLY_BODY, d, 4, v, nv, (w + 15) / 16, (h + 15) / 16, shmem))
 			{
 				error = "the apply pass failed";
@@ -1339,14 +1344,13 @@ if (p.x < sz.x && p.y < sz.y) {
 			error = "nothing to restore";
 			return false;
 		}
+		auto clearHeld = [&]() { if (impl) impl->forget = true; if (rateNotice.InFallback()) GeneralRate::NoteFallback(rateNotice, true, "texture_restore", kReferenceHz); sceneUnavailable = false; sceneWhy = nullptr; };
 		const double cap = EffectiveCap(params.cap);
 		if (!(cap > 1.0))
 		{
 			// cap 1.0: the input itself, bit for bit; the references restart when it rises.
 			// W23-IR-B1: clear sceneUnavailable so "texture restore scene judge" does not stay stuck when cap == 1.0.
-			if (impl) impl->forget = true;
-			sceneUnavailable = false;
-			sceneWhy = nullptr;
+			clearHeld();
 			result = source;
 			return true;
 		}
@@ -1380,7 +1384,8 @@ if (p.x < sz.x && p.y < sz.y) {
 		const bool repeat = sameSize && !m.forget && params.sequence != 0 && params.sequence == m.sequence;
 		const bool restartAll = !repeat && (!m.have || !sameSize || m.forget || params.sequence == 0 || params.sequence != m.sequence + 1);
 		// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
-		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, params.colorDepth);
+		const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));
+		const double cu = VpvGpu::CodeUnit(luma, source.repr.bits, safeDepth);
 		// W6-CARBON BLOCKER-01 + B7 M-2 (REPAIR #33): acquire shared P11 (with re_s4) or, on cropped/rebased planes
 		// where P11 does not span the plane, post-rebase/active-picture P10 (kP10GrainSplit blocks) BEFORE allocating
 		// any textures or dispatching any GPU passes. When an upstream entrance stage (deband/pulse) processed the
@@ -1388,6 +1393,7 @@ if (p.x < sz.x && p.y < sz.y) {
 		// this frame yields (same fine bands; not a fallback: no fallback counter, no fallback text).
 		if (params.pulseRan)
 		{
+			clearHeld();
 			++pulseYields;
 			lastYieldedToPulse = true;
 			lastP11EnergyFallback.clear();
@@ -1434,7 +1440,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				// rgba32f Full split texture; ChooseStorage downgrades float planes cleanly) as a visible fallback
 				// (counted in p11EnergyFallbacks below; never a silent hit).
 				GrainSplit::Params gsLaw = GrainSplit::DefaultParams();
-				gsLaw.sourceBits = params.colorDepth;
+				gsLaw.sourceBits = safeDepth;
 				GrainSplit::Gpu::Options gsOpts;
 				gsOpts.storage = GrainSplit::Storage::Compact;
 				gsOpts.seq = params.sequence;
@@ -1494,6 +1500,7 @@ if (p.x < sz.x && p.y < sz.y) {
 			}
 			if ((!useP11 || p11Tex.s4 == nullptr) && !useP10)
 			{
+				clearHeld();
 				++p11EnergyFallbacks;
 				lastP11EnergyFallback = useP11 ? "P11 re_s4 absent: inactive (neutral gain; shared P11 unavailable)" : p11Why;
 				if (params.upstreamProcessed)
@@ -1575,8 +1582,8 @@ if (p.x < sz.x && p.y < sz.y) {
 
 		if (!repeat)
 		{
-			const double eight = EightBitStep(params.colorDepth);
-			const double allowCodes = MeanAllowanceCodes(params.bitrateQuality, params.colorDepth);
+			const double eight = EightBitStep(safeDepth);
+			const double allowCodes = MeanAllowanceCodes(params.bitrateQuality, safeDepth);
 			const float allow2 = static_cast<float>(allowCodes * allowCodes * cu * cu);
 			// The cut / fade verdict: the shared judge's, from the scene group (U7 over P4; registered fix D8). A frame with no
 			// readable group restarts (no private fallback) and is counted. U7 v3: a fade is a partial reset: the references (energies)
@@ -1625,9 +1632,9 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float fadeKeep2 = static_cast<float>(historyKeep2);   // U7 v3: the fade keep^2 on the energies (1 off a fade)
 			const float sigFloor = static_cast<float>(std::pow(CodingNoiseCodes8(params.bitrateQuality) * eight * cu, 2.0));
 			const float capF = static_cast<float>(cap);
-			const float planeSize[2] = { static_cast<float>(w), static_cast<float>(h) };
-			const float toField[2] = { static_cast<float>(params.fieldScaleX > 0.0 ? params.fieldScaleX : params.fieldScale),
-				static_cast<float>(params.fieldScale) };
+			const double fsY = (std::isfinite(params.fieldScale) && params.fieldScale > 0.0) ? params.fieldScale : 1.0;
+			const double fsX = (std::isfinite(params.fieldScaleX) && params.fieldScaleX > 0.0) ? params.fieldScaleX : fsY;
+			const float toField[2] = { static_cast<float>(fsX), static_cast<float>(fsY) };
 			const bool useField = params.field != nullptr && !restartAll;
 
 			const float n1Share = m.applyCache.n1Share;
@@ -1653,8 +1660,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				const int p11Grid[2] = { fromP10 ? p10Frame->bw : p11Tex.s2->params.w, fromP10 ? p10Frame->bh : p11Tex.s2->params.h };
 				const int blkSize = fromP10 ? p10Frame->B : p11Block;
 				const double codeStep = fromP10
-					? (p10FromLaneQ6 ? (cu * GrainSplit::DepthScale(params.colorDepth)) : p10Frame->codeUnit)
-					: (cu * std::pow(2.0, params.colorDepth - 10));
+					? (p10FromLaneQ6 ? (cu * GrainSplit::DepthScale(safeDepth)) : p10Frame->codeUnit)
+					: (cu * std::pow(2.0, safeDepth - 10));
 				const float p11EScale = static_cast<float>(codeStep * codeStep);
 				// B2: a crop P10 split's blocks start at its rect origin; plane splits and the P11 grid keep the plane-anchored lattice.
 				const GrainSplit::Gpu::ActiveRect p10Org = fromP10 ? GrainSplit::Gpu::BlockOrigin(*p10Frame) : GrainSplit::Gpu::ActiveRect{};
@@ -1703,7 +1710,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				d[nd++] = Storage("ref_out", m.ref[next]);
 				d[nd++] = Storage("gains_out", m.gains);
 				if (useField) d[nd++] = Sampled("field", params.field);
-				pl_shader_var v[10];
+				const int refSz[2] = { w, h };
+				pl_shader_var v[11];
 				int nv = 0;
 				v[nv++] = { pl_var_float("restart_all"), &restartF, true };
 				v[nv++] = { pl_var_float("allow2"), &allow2, true };
@@ -1713,12 +1721,10 @@ if (p.x < sz.x && p.y < sz.y) {
 				v[nv++] = { pl_var_float("dec"), &dec, true };
 				v[nv++] = { pl_var_float("cap"), &capF, true };
 				v[nv++] = { pl_var_float("sig_floor"), &sigFloor, true };
-				if (useField)
-				{
-					v[nv++] = { pl_var_vec2("to_field"), toField, true };
-					v[nv++] = { pl_var_vec2("plane_size"), planeSize, true };
-				}
-				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", m.applyCache.refHeader[useField ? 1 : 0],
+				v[nv++] = { pl_var_ivec2("plane_sz"), refSz, true };
+				if (useField) v[nv++] = { pl_var_vec2("to_field"), toField, true };
+				if (hasCrop) v[nv++] = { pl_var_ivec4("pic_bounds"), picBounds, true };
+				if (!Pass(dispatch, "VideoProcessor texture restore: references and gains", m.applyCache.refHeader[(useField ? 1 : 0) + (hasCrop ? 2 : 0)],
 					REF_BODY, d, nd, v, nv, (tw + 15) / 16, (th + 15) / 16, 0))
 					return fail("the reference pass failed");
 			}

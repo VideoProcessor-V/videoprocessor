@@ -31,8 +31,14 @@ namespace ScalerGeometry
 	inline Window IntegerWindow(float lo, float hi)
 	{
 		Window w;
-		w.origin = static_cast<int>(std::floor(lo));
-		w.size = (std::max)(1, static_cast<int>(std::ceil(hi)) - w.origin);
+		constexpr double kMaxCoord = 1.0e7;
+		if (!std::isfinite(lo) || !std::isfinite(hi) || std::fabs(lo) > kMaxCoord || std::fabs(hi) > kMaxCoord)
+			return w;
+		const double flo = std::floor(static_cast<double>(lo));
+		const double chi = std::ceil(static_cast<double>(hi));
+		w.origin = static_cast<int>(flo);
+		// VPV-FALLBACK Invalid crop geometry: finite window clamp; invalid crops fail visibly in ScalerPass::Run.
+		w.size = (std::max)(1, static_cast<int>((std::max)(1.0, (std::min)(kMaxCoord, chi - flo))));
 		return w;
 	}
 

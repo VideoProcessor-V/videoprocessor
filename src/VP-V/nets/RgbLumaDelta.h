@@ -5,6 +5,7 @@
 #include <VP-V/core/LumaWeights.h>
 
 #include <algorithm>
+#include <cmath>
 
 // RGB capture: repair the luma, then add the luma delta to R, G and B (barrier B1, owner
 // 2026-10-24).
@@ -17,8 +18,10 @@
 // repair stays luma-only, as the nets were trained (neutral chroma).
 //
 // The luma the net saw and the RGB must be in the SAME transfer domain (both gamma/PQ coded, as
-// captured). No clamp by default: float targets keep BTB/WTW (owner rule vp-btb-wtw-preserve);
-// an UNORM target clamps on store anyway.
+// captured). No clamp by default: float targets keep BTB/WTW (owner rule vp-btb-wtw-preserve).
+// When clampToUnit / vp_clamp_unit is enabled for a [0, 1] UNORM target, the scalar delta d is
+// clamped to per-pixel gamut headroom [min(0, -min_c), max(0, 1 - max_c)] before adding to R, G, B
+// so colour differences (C_i - Y') stay invariant instead of hue-twisting under per-channel clip.
 //
 // Two forms with ONE behaviour: the CPU helper below, and the GPU pass text (kRgbLumaDeltaPass)
 // the pl_dispatch runner executes; NetRunnerTests runs the pass through the CPU executor and
@@ -52,12 +55,26 @@ namespace VpNets
 			float* px = rgba + static_cast<size_t>(y) * rgbaStride;
 			for (int x = 0; x < width; ++x, px += channels)
 			{
-				const float d = (la[x] - lb[x]) * opt.deltaScale;
-				for (int c = 0; c < 3; ++c)
+				float d = (la[x] - lb[x]) * opt.deltaScale;
+				if (!std::isfinite(d)) d = 0.0f;
+				if (opt.clampToUnit && channels >= 3)
 				{
-					float v = px[c] + d;
-					if (opt.clampToUnit) v = std::min(std::max(v, 0.0f), 1.0f);
-					px[c] = v;
+					const float c0 = std::isfinite(px[0]) ? px[0] : 0.0f;
+					const float c1 = std::isfinite(px[1]) ? px[1] : 0.0f;
+					const float c2 = std::isfinite(px[2]) ? px[2] : 0.0f;
+					const float cMin = (std::min)(c0, (std::min)(c1, c2));
+					const float cMax = (std::max)(c0, (std::max)(c1, c2));
+					const float dLo = (std::min)(0.0f, -cMin);
+					const float dHi = (std::max)(0.0f, 1.0f - cMax);
+					d = (std::max)(dLo, (std::min)(dHi, d));
+					px[0] = (std::max)(0.0f, (std::min)(1.0f, c0 + d));
+					px[1] = (std::max)(0.0f, (std::min)(1.0f, c1 + d));
+					px[2] = (std::max)(0.0f, (std::min)(1.0f, c2 + d));
+				}
+				else
+				{
+					for (int c = 0; c < 3 && c < channels; ++c)
+						px[c] += d;
 				}
 			}
 		}
@@ -72,6 +89,12 @@ namespace VpNets
 		"//!MAXIMUM 4.0\n"
 		"1.0\n"
 		"\n"
+		"//!PARAM vp_clamp_unit\n"
+		"//!TYPE float\n"
+		"//!MINIMUM 0.0\n"
+		"//!MAXIMUM 1.0\n"
+		"0.0\n"
+		"\n"
 		"//!DESC VP RGB luma delta (repaired luma - luma, added to R, G and B)\n"
 		"//!HOOK RGB\n"
 		"//!BIND HOOKED\n"
@@ -83,6 +106,16 @@ namespace VpNets
 		"    ivec2 p = ivec2(HOOKED_pos * HOOKED_size);\n"
 		"    vec4 c = texelFetch(HOOKED_raw, p, 0) * HOOKED_mul;\n"
 		"    float d = (texelFetch(LUMA_AFTER_raw, p, 0).x * LUMA_AFTER_mul - texelFetch(LUMA_BEFORE_raw, p, 0).x * LUMA_BEFORE_mul) * vp_delta_scale;\n"
+		"    if ((floatBitsToUint(d) & 0x7f800000u) == 0x7f800000u) d = 0.0;\n"
+		"    if (vp_clamp_unit > 0.5) {\n"
+		"        c.x = ((floatBitsToUint(c.x) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c.x;\n"
+		"        c.y = ((floatBitsToUint(c.y) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c.y;\n"
+		"        c.z = ((floatBitsToUint(c.z) & 0x7f800000u) == 0x7f800000u) ? 0.0 : c.z;\n"
+		"        float d_lo = min(0.0, -min(c.x, min(c.y, c.z)));\n"
+		"        float d_hi = max(0.0, 1.0 - max(c.x, max(c.y, c.z)));\n"
+		"        d = clamp(d, d_lo, d_hi);\n"
+		"        return vec4(clamp(c.x + d, 0.0, 1.0), clamp(c.y + d, 0.0, 1.0), clamp(c.z + d, 0.0, 1.0), c.w);\n"
+		"    }\n"
 		"    return vec4(c.x + d, c.y + d, c.z + d, c.w);\n"
 		"}\n";
 
@@ -104,6 +137,7 @@ namespace VpNets
 		"    ivec2 p = ivec2(HOOKED_pos * HOOKED_size);\n"
 		"    vec4 c = texelFetch(HOOKED_raw, p, 0) * HOOKED_mul;\n"
 		"    float y = " VP_LUMA_DOT_PARAM_GLSL_TEXT ";\n"
+		"    if ((floatBitsToUint(y) & 0x7f800000u) == 0x7f800000u) y = 0.0;\n"
 		"    return vec4(y * vp_range_scale + vp_range_offset, 0.0, 0.0, 1.0);\n"
 		"}\n";
 }

@@ -40,8 +40,9 @@ namespace LedDrive
 		{
 			if (transfer == PL_COLOR_TRC_BT_1886)
 			{
-				const double lw = std::pow(white, 1.0 / 2.4), lb = std::pow(std::max(black, 0.0), 1.0 / 2.4);
-				const double a = std::pow(lw - lb, 2.4), b = lb / (lw - lb);
+				const double lw = std::pow(std::max(white, 0.0), 1.0 / 2.4), lb = std::pow(std::max(black, 0.0), 1.0 / 2.4);
+				const double span = std::max(lw - lb, 1e-6);
+				const double a = std::pow(span, 2.4), b = lb / span;
 				return a * std::pow(std::max(x + b, 0.0), 2.4);
 			}
 			const double relative = transfer == PL_COLOR_TRC_SRGB ?
@@ -86,8 +87,9 @@ namespace LedDrive
 				return NitsToHlg(nits);
 			if (transfer == PL_COLOR_TRC_BT_1886)
 			{
-				const double lw = std::pow(white, 1.0 / 2.4), lb = std::pow(std::max(black, 0.0), 1.0 / 2.4);
-				const double a = std::pow(lw - lb, 2.4), b = lb / (lw - lb);
+				const double lw = std::pow(std::max(white, 0.0), 1.0 / 2.4), lb = std::pow(std::max(black, 0.0), 1.0 / 2.4);
+				const double span = std::max(lw - lb, 1e-6);
+				const double a = std::pow(span, 2.4), b = lb / span;
 				return std::max(0.0, std::min(std::pow(std::max(nits, 0.0) / a, 1.0 / 2.4) - b, 1.0));
 			}
 			const double v = std::max(0.0, std::min((nits - black) / std::max(white - black, 1e-9), 1.0));

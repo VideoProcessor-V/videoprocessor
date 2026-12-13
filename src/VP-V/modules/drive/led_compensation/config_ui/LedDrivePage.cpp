@@ -56,6 +56,27 @@ public:
     QWidget* createLedDrivePage();
     ProjectorCards& projectorCards() { return projectorCards_; }
 
+protected:
+    QLineEdit* bindTextField(const QString& section, const QString& key, const QString& fallback = QString())
+    {
+        QLineEdit* w = kit_.bindTextField(storedSection(section), key, fallback);
+        if (w) w->setObjectName(controlName(section, key));
+        return w;
+    }
+    QComboBox* bindChoiceField(const QString& section, const QString& key, const QStringList& values,
+        const QStringList& labels = QStringList())
+    {
+        QComboBox* w = kit_.bindChoiceField(storedSection(section), key, values, labels);
+        if (w) w->setObjectName(controlName(section, key));
+        return w;
+    }
+    QCheckBox* bindCheckField(const QString& label, const QString& section, const QString& key, bool defaultValue = false)
+    {
+        QCheckBox* w = kit_.bindCheckField(label, storedSection(section), key, defaultValue);
+        if (w) w->setObjectName(controlName(section, key));
+        return w;
+    }
+
 private:
     ProjectorCards projectorCards_;
 };

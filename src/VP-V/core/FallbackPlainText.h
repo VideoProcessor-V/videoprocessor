@@ -180,6 +180,8 @@ namespace FallbackPlainText
 			{ "LED drive", "Dynamic LED drive is held at full brightness" },
 			{ "LED restore", "The projector LED could not be returned to its level from before VP started, so it was set to the configured LED ceiling" },
 			{ "projector", "Projector connection is unavailable; LED drive is running in dry-run mode" },
+			{ "projector connection", "Projector serial connection was lost; dynamic LED drive paused at safe level" },
+			{ "Invalid crop geometry", "An invalid or out-of-range crop rectangle was rejected; using safe scaler geometry" },
 			{ "LED cut judge", "Scene-change detection for dynamic LED drive is unavailable on this frame" },
 			{ "LED look-ahead cut judge", "Look-ahead scene-change prediction for dynamic LED drive is unavailable" },
 			{ "projector framing", "Projector command framing fell back to script mode after no response" },

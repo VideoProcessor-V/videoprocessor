@@ -136,7 +136,7 @@ if (p.x < sz.x && p.y < sz.y) {
             vec2 mv10 = ((floatBitsToUint(mm10.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm10.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm10.ba;
             vec2 mv01 = ((floatBitsToUint(mm01.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm01.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm01.ba;
             vec2 mv11 = ((floatBitsToUint(mm11.b) & 0x7fffffffu) >= 0x7f800000u || (floatBitsToUint(mm11.a) & 0x7fffffffu) >= 0x7f800000u) ? vec2(0.0) : mm11.ba;
-            vec2 mv = mix(mix(mv00, mv10, mt.x), mix(mv01, mv11, mt.x), mt.y);
+            vec2 mv = mix(mix(mv00, mv10, mt.x), mix(mv01, mv11, mt.x), mt.y) * motion_vel_scale;
             vec4 fL = texelFetch(safe_tex, clamp(p + ivec2(-1, 0), ivec2(0), sz - ivec2(1)), 0);
             vec4 fR = texelFetch(safe_tex, clamp(p + ivec2( 1, 0), ivec2(0), sz - ivec2(1)), 0);
             vec4 fU = texelFetch(safe_tex, clamp(p + ivec2( 0,-1), ivec2(0), sz - ivec2(1)), 0);
@@ -398,6 +398,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			motionMap[m] = nullptr;
 			motionSeq[m] = 0;
 			motionValid[m] = false;
+			motionWasCut[m] = false;
+			motionField[m] = nullptr;
 		}
 		if (motionState && gpu)
 			pl_tex_destroy(gpu, &motionState);
@@ -436,6 +438,8 @@ if (p.x < sz.x && p.y < sz.y) {
 			for (int m = 0; m < kMotionSlots; ++m)
 			{
 				motionValid[m] = false;
+				motionWasCut[m] = false;
+				motionField[m] = nullptr;
 				motionSeq[m] = 0;
 			}
 			activeMotionSlot = -1;
@@ -458,24 +462,23 @@ if (p.x < sz.x && p.y < sz.y) {
 		// from clobbering A = N's active motion map or forcing pass.first = true on cadence repeats.
 		// HIGH #4: guard sequence > 0 (sequence == 0 never caches/poisons slot 0), and on cut == true
 		// invalidate any existing slot with motionSeq == t.sequence so stale pre-cut slots cannot survive.
-		if (!t.cut && t.sequence > 0)
+		if (t.sequence > 0)
 		{
 			for (int m = 0; m < kMotionSlots; ++m)
 			{
 				if (motionValid[m] && motionSeq[m] == t.sequence)
 				{
-					activeMotionSlot = m;
-					lastMotionReset = false;
-					return true;
-				}
-			}
-		}
-		if (t.cut && t.sequence > 0)
-		{
-			for (int m = 0; m < kMotionSlots; ++m)
-			{
-				if (motionValid[m] && motionSeq[m] == t.sequence)
+					if (!t.cut || (motionWasCut[m] && motionField[m] == t.field))
+					{
+						activeMotionSlot = m;
+						lastMotionReset = false;
+						return true;
+					}
+					// Pre-cut slot (or cut with updated motion field): invalidate and recompute with pass.first = true.
 					motionValid[m] = false;
+					motionWasCut[m] = false;
+					motionField[m] = nullptr;
+				}
 			}
 		}
 		int prevIdx = -1;
@@ -563,10 +566,14 @@ if (p.x < sz.x && p.y < sz.y) {
 		if (!AdaptiveDownscale::DispatchMotionMap(dispatch, pass))
 		{
 			motionValid[writeIdx] = false;
+			motionWasCut[writeIdx] = false;
+			motionField[writeIdx] = nullptr;
 			activeMotionSlot = -1;
 			return false;
 		}
 		motionValid[writeIdx] = (t.sequence > 0);
+		motionWasCut[writeIdx] = (t.sequence > 0) && t.cut;
+		motionField[writeIdx] = (t.sequence > 0) ? t.field : nullptr;
 		motionSeq[writeIdx] = t.sequence;
 		activeMotionSlot = writeIdx;
 		lastMotionReset = pass.first;
@@ -623,6 +630,8 @@ if (p.x < sz.x && p.y < sz.y) {
 				motionMap[m] = nullptr;
 				motionSeq[m] = 0;
 				motionValid[m] = false;
+				motionWasCut[m] = false;
+				motionField[m] = nullptr;
 			}
 			motionState = nullptr;
 			focusUploadTex = nullptr;
@@ -758,15 +767,15 @@ if (p.x < sz.x && p.y < sz.y) {
 		// absent kEdgeMap forces e = 0 (matching "kEdgeMap unavailable (e=0)" telemetry), absent kP10gGrainLevel
 		// resolves conservatively to grainFloor (never full sharp 1.0), and absent/gated motion when
 		// !plan.oneAxis && motionStrength > 0 resolves to HybridBlend::MotionTerm(false, 1, motionFloor, motionStrength).
-		const float edgeTerm = (terms.liveTermsRequested && !hasLiveEdge)
+		const float edgeTerm = terms.liveTermsRequested
 			? 0.0f
 			: HybridBlend::SanitizeUnit(cfg.edgeTerm);
-		const float grainTerm = (terms.liveTermsRequested && !hasLiveP10g)
-			? HybridBlend::SanitizeUnit(terms.grainFloor)
+		const float grainTerm = terms.liveTermsRequested
+			? (hasLiveP10g ? 1.0f : HybridBlend::SanitizeUnit(terms.grainFloor))
 			: HybridBlend::SanitizeUnit(cfg.grainTerm);
 		const float motionTerm = (wantLiveMotion && !hasLiveMotion)
 			? HybridBlend::MotionTerm(false, 1.0f, terms.motionFloor, motionStrength)
-			: HybridBlend::SanitizeUnit(cfg.motionTerm);
+			: (terms.liveTermsRequested ? 1.0f : HybridBlend::SanitizeUnit(cfg.motionTerm));
 		HybridBlend::Terms blendTerms;
 		blendTerms.wBase = wBase;
 		blendTerms.edge = edgeTerm;
@@ -988,11 +997,18 @@ if (p.x < sz.x && p.y < sz.y) {
 			const float qEff8 = (std::isfinite(terms.quantStepCodes10) && terms.quantStepCodes10 > 0.0f)
 				? (terms.quantStepCodes10 * (limitedY ? (255.0f / 876.0f) : (255.0f / 1023.0f))) : 0.0f;
 			const float snrEdgeFloor = 1.06066017f * qEff8;
-			const float effEdgeLo = (terms.edgeHi > terms.edgeLo && snrEdgeFloor > terms.edgeLo)
-				? (std::min)(terms.edgeHi, snrEdgeFloor) : terms.edgeLo;
+			const bool raiseEdgeFloor = (terms.edgeHi > terms.edgeLo && snrEdgeFloor > terms.edgeLo);
+			const float effEdgeLo = raiseEdgeFloor ? snrEdgeFloor : terms.edgeLo;
+			const float effEdgeHi = raiseEdgeFloor
+				? (std::max)(terms.edgeHi, effEdgeLo + (terms.edgeHi - terms.edgeLo))
+				: terms.edgeHi;
 			const float motionGradScale[2] = {
 				static_cast<float>(0.5 * fx),
 				static_cast<float>(0.5 * fy)
+			};
+			const float motionVelScale[2] = {
+				motionSrcSize[0] > 0.0f ? (static_cast<float>(srcW) / motionSrcSize[0]) : 1.0f,
+				motionSrcSize[1] > 0.0f ? (static_cast<float>(srcH) / motionSrcSize[1]) : 1.0f
 			};
 			const float motionSigmaGrad = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(quantStepNorm) / std::sqrt(12.0)) +
 				std::sqrt(1.5 * static_cast<double>((std::max)(0.0f, grainVarNorm))));
@@ -1007,7 +1023,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				header = "#define R4K_EDGE_TEX 1\n" + header;
 				vars.push_back({ pl_var_float("edge_code_scale"), &edgeCodeScale, true });
 				vars.push_back({ pl_var_float("edge_lo"), &effEdgeLo, true });
-				vars.push_back({ pl_var_float("edge_hi"), &terms.edgeHi, true });
+				vars.push_back({ pl_var_float("edge_hi"), &effEdgeHi, true });
 			}
 			if (hasLiveP10g)
 			{
@@ -1039,6 +1055,7 @@ if (p.x < sz.x && p.y < sz.y) {
 				{
 					header = "#define R4K_PHYSICS_MOTION 1\n" + header + HybridBlend::PhysicsMotionAndGatesGlsl();
 					vars.push_back({ pl_var_vec2("motion_grad_scale"), motionGradScale, true });
+					vars.push_back({ pl_var_vec2("motion_vel_scale"), motionVelScale, true });
 					vars.push_back({ pl_var_float("motion_sigma_grad"), &motionSigmaGrad, true });
 					vars.push_back({ pl_var_float("motion_shutter_duty"), &motionShutterDuty, true });
 					vars.push_back({ pl_var_float("motion_floor_raw"), &motionFloorRaw, true });

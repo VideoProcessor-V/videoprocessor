@@ -34,8 +34,10 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
+#include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -52,6 +54,7 @@ namespace Vpv
 		namespace RE = RendererExtension;
 		static constexpr const char* kBandMemoUnit = "repair/grain_split";   // the catalog's kBandMemo owner
 		static constexpr const char* kBandMemoFallbackId = "product.band_memo_unavailable";   // FallbackCatalog.h entry
+		static constexpr int kMaxBandMemoRadius = 256;
 
 		// Two R32F planes (scratch + output) at the source luma size, or three R32F half-planes
 		// (boxed + scratch + output) for viaPlanes && half (governs 1x1 where 3*1*1*4 > 2*1*1*4); 0 = no size known yet.
@@ -156,6 +159,35 @@ namespace Vpv
 				c->lastDeclined.store(false, std::memory_order_release);
 			}
 
+			// GSP-06: Pre-check the expected kernel tap radius in IEEE-754 double BEFORE calling BandMemo::TapsOf(key),
+			// rejecting over-max sigmas (up to kMaxSigmaPx = 4e6) without allocating multi-megabyte tap vectors or strings.
+			inline bool ExceedsMaxBandRadius(const VpUnit::BandMemo::BandKey& k)
+			{
+				if (!std::isfinite(k.sigmaPx) || !(k.sigmaPx > 0.0))
+					return true;
+				if (k.law == VpUnit::BandMemo::Law::Low)
+				{
+					if (k.sigmaPx <= 0.5)
+						return false;
+					const double hs0 = GrainPreserve::LowHalfSigma(GrainPreserve::kLowSigma);
+					const double hs = GrainPreserve::LowHalfSigma(k.sigmaPx);
+					const double rRaw = std::ceil(double(GrainPreserve::kLowRadius) * hs / hs0 - 1e-9);
+					return !std::isfinite(rRaw) || rRaw > double(kMaxBandMemoRadius);
+				}
+				if (!std::isfinite(k.factor) || !(k.factor > 0.0) || !std::isfinite(k.eps))
+					return true;
+				const double rRaw = std::ceil(k.factor * k.sigmaPx - k.eps);
+				const double r = k.minOne ? (std::max)(1.0, rRaw) : rRaw;
+				return !std::isfinite(r) || r > double(kMaxBandMemoRadius);
+			}
+
+			// GSP-05: IEEE-754 bit-mask NaN/Inf sanitization (immune to FXC fast-math eliding isnan()/isinf()).
+			inline const char* NanSafeGlslPrelude()
+			{
+				return "float bm_finite1(float v) { return (floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u ? 0.0 : v; }\n"
+					"vec4 bm_finite4(vec4 v) { return vec4(bm_finite1(v.x), bm_finite1(v.y), bm_finite1(v.z), bm_finite1(v.w)); }\n";
+			}
+
 			// REP-05: Shared-memory tiled across (64x4 tile, 16x16 workgroup) and down (16x64 tile, 16x16 workgroup)
 			// passes reusing BandFromBase::GlslFromTaps (`VPU_BAND_FROM_BASE_R`, `vpu_band_from_base_w(k)`) in exact -R..R order.
 			inline const char* TiledAcrossHeaderGlsl()
@@ -176,7 +208,7 @@ ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(BM_TW, BM_TH);
 for (uint i = li; i < uint(BM_TH * BM_SW); i += 256u) {
     int r = int(i / uint(BM_SW)), c = int(i % uint(BM_SW));
     ivec2 sq = clamp(ivec2(org.x - VPU_BAND_FROM_BASE_R + c, org.y + r), ivec2(0), hi);
-    bm_sr[i] = texelFetch(bm_src, sq, 0).r;
+    bm_sr[i] = bm_finite1(texelFetch(bm_src, sq, 0).r);
 }
 barrier();
 int lx = int(li & 63u), ly = int(li >> 6u);
@@ -210,7 +242,7 @@ ivec2 org = ivec2(gl_WorkGroupID.xy) * ivec2(BM_TC, BM_TR);
 for (uint i = li; i < uint(BM_SH * BM_TC); i += 256u) {
     int r = int(i / uint(BM_TC)), c = int(i % uint(BM_TC));
     ivec2 sq = clamp(ivec2(org.x + c, org.y - VPU_BAND_FROM_BASE_R + r), ivec2(0), hi);
-    bm_sc[i] = texelFetch(bm_src, sq, 0).r;
+    bm_sc[i] = bm_finite1(texelFetch(bm_src, sq, 0).r);
 }
 barrier();
 for (int s = 0; s < BM_TR / 16; s++) {
@@ -237,6 +269,24 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				return s;
 			}
 
+			inline std::string SanitizeBaseHeaderGlsl(std::string s)
+			{
+				s = ReplaceAll(std::move(s),
+					"texelFetch(src, clamp(q + ivec2(i, 0), ivec2(0), hi), 0)",
+					"bm_finite4(texelFetch(src, clamp(q + ivec2(i, 0), ivec2(0), hi), 0))");
+				s = ReplaceAll(std::move(s),
+					"texelFetch(src, clamp(q + ivec2(0, i), ivec2(0), hi), 0)",
+					"bm_finite4(texelFetch(src, clamp(q + ivec2(0, i), ivec2(0), hi), 0))");
+				return std::string(NanSafeGlslPrelude()) + s;
+			}
+
+			inline std::string SanitizeHalfBoxGlsl(std::string s)
+			{
+				s = ReplaceAll(std::move(s), " = texelFetch(src, ", " = bm_finite1(texelFetch(src, ");
+				s = ReplaceAll(std::move(s), ")[comp];", ")[comp]);");
+				return std::string(NanSafeGlslPrelude()) + s;
+			}
+
 			// The 2x2 mean of component BM_COMP of bm_src at half size (the U3 half-plane law), one R32F texel per output sample.
 			inline const char* HalfBoxBodyGlsl()
 			{
@@ -244,6 +294,79 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				       "ivec2 bm_sz = imageSize(bm_out);\n"
 				       "if (bm_q.x < bm_sz.x && bm_q.y < bm_sz.y)\n"
 				       "    imageStore(bm_out, bm_q, vec4(vpu_half_luma_comp(bm_src, bm_q, BM_COMP), 0.0, 0.0, 1.0));\n";
+			}
+
+			// GSP-01: Clamped full-resolution active-picture box bounds [loX..hiX] x [loY..hiY] for cropped Stage::Half 2x2 box downsampling.
+			struct BoxClampBounds
+			{
+				int loX = 0, loY = 0, hiX = 0, hiY = 0;
+			};
+
+			inline BoxClampBounds ComputeFullBoxBounds(int fullW, int fullH, const GrainSplit::Gpu::ActiveRect& rectStore,
+				const Capture::SourcePlaneSet* facts)
+			{
+				int loX = 2 * rectStore.x0;
+				int loY = 2 * rectStore.y0;
+				int hiX = (std::min)(fullW, 2 * rectStore.x1) - 1;
+				int hiY = (std::min)(fullH, 2 * rectStore.y1) - 1;
+				if (facts != nullptr)
+				{
+					const float cx0 = facts->crop.x0, cy0 = facts->crop.y0, cx1 = facts->crop.x1, cy1 = facts->crop.y1;
+					if (std::isfinite(cx0) && std::isfinite(cy0) && std::isfinite(cx1) && std::isfinite(cy1)
+						&& cx1 > cx0 && cy1 > cy0)
+					{
+						const double fx0 = std::ceil(static_cast<double>(cx0) - 1e-4);
+						const double fy0 = std::ceil(static_cast<double>(cy0) - 1e-4);
+						const double fx1 = std::floor(static_cast<double>(cx1) + 1e-4) - 1.0;
+						const double fy1 = std::floor(static_cast<double>(cy1) + 1e-4) - 1.0;
+						if (fx0 > static_cast<double>(loX) && fx0 <= static_cast<double>(loX + 1))
+							loX = static_cast<int>(fx0);
+						if (fy0 > static_cast<double>(loY) && fy0 <= static_cast<double>(loY + 1))
+							loY = static_cast<int>(fy0);
+						if (fx1 < static_cast<double>(hiX) && fx1 >= static_cast<double>(hiX - 1))
+							hiX = static_cast<int>(fx1);
+						if (fy1 < static_cast<double>(hiY) && fy1 >= static_cast<double>(hiY - 1))
+							hiY = static_cast<int>(fy1);
+					}
+				}
+				loX = (std::max)(0, (std::min)(fullW - 1, loX));
+				loY = (std::max)(0, (std::min)(fullH - 1, loY));
+				hiX = (std::max)(loX, (std::min)(fullW - 1, hiX));
+				hiY = (std::max)(loY, (std::min)(fullH - 1, hiY));
+				BoxClampBounds b;
+				b.loX = loX;
+				b.loY = loY;
+				b.hiX = hiX;
+				b.hiY = hiY;
+				return b;
+			}
+
+			inline bool BoxBoundsEven(const BoxClampBounds& b, int fullW, int fullH)
+			{
+				return (b.loX & 1) == 0 && (b.loY & 1) == 0
+					&& ((b.hiX + 1 == fullW) || (((b.hiX + 1) & 1) == 0))
+					&& ((b.hiY + 1 == fullH) || (((b.hiY + 1) & 1) == 0));
+			}
+
+			inline bool HalfBoxPass(const VpSkeleton::OwnerFillRequest& req, pl_tex in, pl_tex dst, int comp,
+				const BoxClampBounds* boxBounds, int groupsX, int groupsY)
+			{
+				const pl_shader_desc desc[2] = {
+					VpvGpu::Sampled("bm_src", in),
+					VpvGpu::Storage("bm_out", dst)
+				};
+				const std::string compGlsl = boxBounds != nullptr
+					? VpUnit::HalfLuma::GlslComponentClamped("bm_box_lo", "bm_box_hi")
+					: VpUnit::HalfLuma::GlslComponent();
+				const std::string boxHeader = "#define BM_COMP " + std::to_string(comp) + "\n" + SanitizeHalfBoxGlsl(compGlsl);
+				const int lo[2] = { boxBounds ? boxBounds->loX : 0, boxBounds ? boxBounds->loY : 0 };
+				const int hi[2] = { boxBounds ? boxBounds->hiX : 0, boxBounds ? boxBounds->hiY : 0 };
+				const pl_shader_var vars[2] = {
+					{ pl_var_ivec2("bm_box_lo"), lo, true },
+					{ pl_var_ivec2("bm_box_hi"), hi, true }
+				};
+				return VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VP-V band memo half plane", boxHeader,
+					HalfBoxBodyGlsl(), desc, 2, boxBounds ? vars : nullptr, boxBounds ? 2 : 0, groupsX, groupsY, 0);
 			}
 
 			// One compute pass: `body` over `in` (sampled, clamp, nearest) into `dst` (storage r32f). `rect` non-null = the crop
@@ -265,7 +388,7 @@ for (int s = 0; s < BM_TR / 16; s++) {
 			// plane, and every store writes 0 outside the rect. A pattern that is not found appends #error (the pass fails visibly).
 			inline std::string CropText(std::string s)
 			{
-				static const char* const kPairs[][2] = {
+				static const char* const kReplacements[][2] = {
 					{ "ivec2 hi = textureSize(src, 0) - ivec2(1);", "ivec2 hi = bm_rect.zw - ivec2(1);" },
 					{ "ivec2 hi = textureSize(bm_src, 0) - ivec2(1);", "ivec2 hi = bm_rect.zw - ivec2(1);" },
 					{ "clamp(q + ivec2(i, 0), ivec2(0), hi)", "clamp(q + ivec2(i, 0), bm_rect.xy, hi)" },
@@ -280,15 +403,19 @@ for (int s = 0; s < BM_TR / 16; s++) {
 						"vec4((all(greaterThanEqual(bm_q, bm_rect.xy)) && all(lessThan(bm_q, bm_rect.zw)))"
 						" ? vpu_band_from_base_down(bm_src, bm_q).x : 0.0, 0.0, 0.0, 1.0)" },
 				};
-				for (const auto& pr : kPairs)
+				size_t replaced = 0;
+				for (const auto& pr : kReplacements)
 				{
 					size_t at = s.find(pr[0]);
 					while (at != std::string::npos)
 					{
 						s.replace(at, std::char_traits<char>::length(pr[0]), pr[1]);
+						++replaced;
 						at = s.find(pr[0], at + std::char_traits<char>::length(pr[1]));
 					}
 				}
+				if (replaced == 0)
+					s += "\n#error band_memo CropText: no clamp/store site matched\n";
 				return s;
 			}
 		}
@@ -325,29 +452,81 @@ for (int s = 0; s < BM_TR / 16; s++) {
 					return Detail::Decline(out, c, "only the source luma plane is served (chroma waits for the C6/C7 planes)");
 				if (req.gpu == nullptr || req.gpu->Gpu() == nullptr || req.gpu->Dispatch() == nullptr)
 					return Detail::Decline(out, c, "no GPU context");
+				if (Detail::ExceedsMaxBandRadius(key))
+					return Detail::Decline(out, c, "band radius exceeds maximum supported kernel radius (256 px)");
+				// GSP-01: Decode crop rect up front before selecting or running Stage::Half 2x2 box downsampling.
+				const bool crop = key.cropW != 0u && key.cropH != 0u;
+				GrainSplit::Gpu::ActiveRect rectStore;
+				if (crop && key.width <= uint32_t(INT_MAX) && key.height <= uint32_t(INT_MAX))
+					rectStore = GrainSplit::Gpu::RectOfKey(req.variant, int(key.width), int(key.height));
 				pl_tex in = nullptr;
 				int comp = 0;   // the texture component the band is made from (an RGB channel; 0 for a luma plane)
 				VpSkeleton::AcquireResult src;
 				VpRebase::RebasedPlanes::SourceSetRef planeSrc;
-				VpSkeleton::GpuMemoHandle boxed;   // the half-size mean of a stage > 0 / RGB component (released with the scratch)
+				VpSkeleton::GpuMemoHandle boxed;   // the half-size mean of a stage > 0 / RGB / odd-cropped component (released with the scratch)
 				if (!viaPlanes)
 				{
-					const VpSkeleton::ProductId srcProduct = half ? VpSkeleton::kP1HalfLuma : VpSkeleton::kP13SourceRing;
-					src = memo.Acquire(srcProduct, req.seq, VpSkeleton::AcquireForm::Gpu);
-					if (!src.Ok() || !src.gpu.Valid() || src.gpu.resource == nullptr)
+					// GSP-01: When Stage::Half is cropped and the offered active crop straddles odd full-res boundaries,
+					// compute a crop-clamped 2x2 half plane from full-res P13 luma so bar texels never bleed into boundary
+					// half-texels; keep acquiring kP1HalfLuma when uncropped, even-aligned (e.g. kBar = 16), or P13-less stubs.
+					if (half && crop && offered != nullptr && !offered->rgb && offered->tex[0] != nullptr
+						&& offered->tex[0]->params.w > 0 && offered->tex[0]->params.h > 0)
 					{
-						const std::string cause = memo.LastCause(srcProduct);
-						return Detail::Decline(out, c,
-							(half ? std::string("no GPU P1 half-res plane (P1 has no GPU form yet)") : std::string("no source luma view"))
-							+ (cause.empty() ? std::string() : " (" + cause + ")"));
+						const int fullW = offered->tex[0]->params.w;
+						const int fullH = offered->tex[0]->params.h;
+						const uint32_t halfW = uint32_t((fullW + 1) / 2);
+						const uint32_t halfH = uint32_t((fullH + 1) / 2);
+						if (key.width == halfW && key.height == halfH && !GrainSplit::Gpu::IsFull(rectStore, int(halfW), int(halfH)))
+						{
+							const Detail::BoxClampBounds boxBounds = Detail::ComputeFullBoxBounds(fullW, fullH, rectStore, offered.get());
+							if (!Detail::BoxBoundsEven(boxBounds, fullW, fullH))
+							{
+								VpSkeleton::AcquireResult fullSrc = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu);
+								if (fullSrc.Ok() && fullSrc.gpu.Valid() && fullSrc.gpu.resource != nullptr)
+								{
+									const Capture::SourcePlaneSet* facts = Capture::SourcePlanes::FactsOf(fullSrc);
+									if (facts != nullptr && facts->rgb)
+										return Detail::Decline(out, c, "RGB source has no luma plane");
+									const pl_tex fullIn = static_cast<pl_tex>(fullSrc.gpu.resource);
+									if (fullIn->params.w == fullW && fullIn->params.h == fullH
+										&& fullIn->params.format != nullptr && fullIn->params.format->num_components >= 1)
+									{
+										VpSkeleton::TexShape halfShape;
+										halfShape.w = halfW;
+										halfShape.h = halfH;
+										halfShape.fmt = VpSkeleton::TexFormat::R32F;
+										std::string boxWhy;
+										if (!req.gpu->Allocate(halfShape, boxed, boxWhy))
+											return Detail::Decline(out, c, boxWhy);
+										if (!Detail::HalfBoxPass(req, fullIn, static_cast<pl_tex>(boxed.resource), 0, &boxBounds,
+											int((halfShape.w + 15u) / 16u), int((halfShape.h + 15u) / 16u)))
+											return Detail::Decline(out, c, "the half-plane pass failed");
+										src = std::move(fullSrc);
+										in = static_cast<pl_tex>(boxed.resource);
+									}
+								}
+							}
+						}
 					}
-					if (!half)
+					if (in == nullptr)
 					{
-						const Capture::SourcePlaneSet* facts = Capture::SourcePlanes::FactsOf(src);
-						if (facts != nullptr && facts->rgb)
-							return Detail::Decline(out, c, "RGB source has no luma plane");
+						const VpSkeleton::ProductId srcProduct = half ? VpSkeleton::kP1HalfLuma : VpSkeleton::kP13SourceRing;
+						src = memo.Acquire(srcProduct, req.seq, VpSkeleton::AcquireForm::Gpu);
+						if (!src.Ok() || !src.gpu.Valid() || src.gpu.resource == nullptr)
+						{
+							const std::string cause = memo.LastCause(srcProduct);
+							return Detail::Decline(out, c,
+								(half ? std::string("no GPU P1 half-res plane (P1 has no GPU form yet)") : std::string("no source luma view"))
+								+ (cause.empty() ? std::string() : " (" + cause + ")"));
+						}
+						if (!half)
+						{
+							const Capture::SourcePlaneSet* facts = Capture::SourcePlanes::FactsOf(src);
+							if (facts != nullptr && facts->rgb)
+								return Detail::Decline(out, c, "RGB source has no luma plane");
+						}
+						in = static_cast<pl_tex>(src.gpu.resource);
 					}
-					in = static_cast<pl_tex>(src.gpu.resource);
 				}
 				else
 				{
@@ -380,12 +559,19 @@ for (int s = 0; s < BM_TR / 16; s++) {
 							return Detail::Decline(out, c, "requested size " + std::to_string(key.width) + "x" + std::to_string(key.height)
 								+ " does not match input plane " + std::to_string(halfShape.w) + "x" + std::to_string(halfShape.h));
 						}
+						Detail::BoxClampBounds boxBounds;
+						if (crop)
+						{
+							rectStore = GrainSplit::Gpu::RectOfKey(req.variant, int(halfShape.w), int(halfShape.h));
+							if (GrainSplit::Gpu::IsFull(rectStore, int(halfShape.w), int(halfShape.h)))
+								return Detail::Decline(out, c, "crop rect covers the whole plane (ask the full-plane key)");
+							boxBounds = Detail::ComputeFullBoxBounds(in->params.w, in->params.h, rectStore, planeSrc.facts);
+						}
 						std::string boxWhy;
 						if (!req.gpu->Allocate(halfShape, boxed, boxWhy))
 							return Detail::Decline(out, c, boxWhy);
-						const std::string boxHeader = "#define BM_COMP " + std::to_string(comp) + "\n" + VpUnit::HalfLuma::GlslComponent();
-						if (!Detail::BandPass(req, in, static_cast<pl_tex>(boxed.resource), boxHeader, Detail::HalfBoxBodyGlsl(),
-							"VP-V band memo half plane", int((halfShape.w + 15u) / 16u), int((halfShape.h + 15u) / 16u)))
+						if (!Detail::HalfBoxPass(req, in, static_cast<pl_tex>(boxed.resource), comp, crop ? &boxBounds : nullptr,
+							int((halfShape.w + 15u) / 16u), int((halfShape.h + 15u) / 16u)))
 							return Detail::Decline(out, c, "the half-plane pass failed");
 						in = static_cast<pl_tex>(boxed.resource);
 						comp = 0;
@@ -402,27 +588,27 @@ for (int s = 0; s < BM_TR / 16; s++) {
 					return Detail::Decline(out, c, "requested size " + std::to_string(key.width) + "x" + std::to_string(key.height)
 						+ " does not match input plane " + std::to_string(shape.w) + "x" + std::to_string(shape.h));
 				}
-				VpSkeleton::GpuMemoHandle scratch;
-				std::string why;
-				if (!req.gpu->Allocate(shape, scratch, why))
-					return Detail::Decline(out, c, why);
-				if (!req.gpu->Allocate(shape, out.gpu, why))
-					return Detail::Decline(out, c, why);
 				// E3b: a crop key = the rect (from the key only); the product is the whole plane, 0 outside the rect.
-				GrainSplit::Gpu::ActiveRect rectStore;
-				const bool crop = key.cropW != 0u && key.cropH != 0u;
 				if (crop)
 				{
 					rectStore = GrainSplit::Gpu::RectOfKey(req.variant, int(shape.w), int(shape.h));
 					if (GrainSplit::Gpu::IsFull(rectStore, int(shape.w), int(shape.h)))
 						return Detail::Decline(out, c, "crop rect covers the whole plane (ask the full-plane key)");
 				}
+				const std::vector<double> taps = VpUnit::BandMemo::TapsOf(key);
+				if (taps.size() / 2 > size_t(kMaxBandMemoRadius))
+					return Detail::Decline(out, c, "band radius exceeds maximum supported kernel radius (256 px)");
+				VpSkeleton::GpuMemoHandle scratch;
+				std::string why;
+				if (!req.gpu->Allocate(shape, scratch, why))
+					return Detail::Decline(out, c, why);
+				if (!req.gpu->Allocate(shape, out.gpu, why))
+					return Detail::Decline(out, c, why);
 				const GrainSplit::Gpu::ActiveRect* const rect = crop ? &rectStore : nullptr;
 				const pl_tex mid = static_cast<pl_tex>(scratch.resource);
 				const pl_tex dst = static_cast<pl_tex>(out.gpu.resource);
-				const std::vector<double> taps = VpUnit::BandMemo::TapsOf(key);
 				const int radius = static_cast<int>(taps.size() / 2);
-				const std::string baseHeader = VpUnit::BandFromBase::GlslFromTaps(taps);
+				const std::string baseHeader = Detail::SanitizeBaseHeaderGlsl(VpUnit::BandFromBase::GlslFromTaps(taps));
 				const uint64_t maxShmem = req.gpu->MaxSharedMemory();
 				const uint64_t acrossCap = maxShmem / (sizeof(float) * 4u);
 				const bool useTiledAcross = (comp == 0 && radius >= 1 && acrossCap > 64u && uint64_t(radius) <= (acrossCap - 64u) / 2u);
@@ -485,6 +671,11 @@ for (int s = 0; s < BM_TR / 16; s++) {
 				const uint64_t totalSamples = uint64_t(key.width) * uint64_t(key.height);
 				if (totalSamples == 0u || totalSamples > uint64_t(SIZE_MAX / sizeof(float)))
 					return Detail::Decline(out, c, "CPU plane sample count overflow");
+				if (Detail::ExceedsMaxBandRadius(key))
+					return Detail::Decline(out, c, "band radius exceeds maximum supported kernel radius (256 px)");
+				const std::vector<double> tapsDouble = VpUnit::BandMemo::TapsOf(key);
+				if (tapsDouble.size() / 2 > size_t(kMaxBandMemoRadius))
+					return Detail::Decline(out, c, "band radius exceeds maximum supported kernel radius (256 px)");
 				const size_t nSamples = static_cast<size_t>(totalSamples);
 				const bool half = key.resolution == VpUnit::BandMemo::Stage::Half;
 				std::vector<float> plane;
@@ -534,6 +725,9 @@ for (int s = 0; s < BM_TR / 16; s++) {
 					plane.resize(nSamples);
 					std::memcpy(plane.data(), src.cpu, expectedBytes);
 				}
+				std::vector<float> taps(tapsDouble.size());
+				for (size_t i = 0; i < tapsDouble.size(); ++i)
+					taps[i] = static_cast<float>(tapsDouble[i]);
 				const bool hasCrop = (key.cropW != 0u && key.cropH != 0u);
 				std::vector<float> band;
 				if (hasCrop)
@@ -547,12 +741,11 @@ for (int s = 0; s < BM_TR / 16; s++) {
 						const size_t srcOff = (static_cast<size_t>(key.cropY) + row) * stride + static_cast<size_t>(key.cropX);
 						std::memcpy(tile.data() + row * cw, plane.data() + srcOff, cw * sizeof(float));
 					}
-					band = VpUnit::BandMemo::CpuBand<float>(tile, static_cast<int>(key.cropW), static_cast<int>(key.cropH), key);
+					VpUnit::BandFromBase::BlurTaps<float>(tile, band, static_cast<int>(key.cropW), static_cast<int>(key.cropH), taps, key.edge);
 				}
 				else
 				{
-					band = VpUnit::BandMemo::CpuBand<float>(
-						plane, static_cast<int>(key.width), static_cast<int>(key.height), key);
+					VpUnit::BandFromBase::BlurTaps<float>(plane, band, static_cast<int>(key.width), static_cast<int>(key.height), taps, key.edge);
 				}
 				out.bytes.resize(band.size() * sizeof(float));
 				if (!band.empty())

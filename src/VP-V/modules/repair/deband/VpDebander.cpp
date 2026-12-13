@@ -57,7 +57,8 @@ if (p.x < sz.x && p.y < sz.y) {
     float r2 = float(h >> 16u) / 65535.0;
     float d = mix(1.0, radius, r1);
     vec2 o = vec2(cos(r2 * 6.2831853), sin(r2 * 6.2831853)) * d;
-    vec2 q = vec2(-o.y, o.x);
+    vec2 q = vec2(-o.y * RX_SCALE, o.x);
+    o.x *= RX_SCALE;
     vec2 po1 = clamp(pos + o, ar_lo, ar_hi);
     vec2 po2 = clamp(pos - o, ar_lo, ar_hi);
     vec2 pq1 = clamp(pos + q, ar_lo, ar_hi);
@@ -111,7 +112,7 @@ if (p.x < sz.x && p.y < sz.y) {
 #ifndef P11_TENSOR
 #error SPLIT needs the shared P11 tensor
 #endif
-    ivec2 hi = sz - ivec2(1);
+    ivec2 hi = ivec2(floor(ar_hi));
 #ifdef P10_GRAIN
 #ifdef P10_GRAIN_RGB
     vec4 lowc = vec4(gs_fetch(p).w * p10_cu, gs_fetch_cr(p).w * p10_cu_cr, gs_fetch_b(p).w * p10_cu_b, 0.0);
@@ -170,7 +171,7 @@ if (p.x < sz.x && p.y < sz.y) {
     float jd = J.x - J.y;
     float coh = sqrt(jd * jd + 4.0 * J.z * J.z) / (J.x + J.y + coh_eps);
     float theta = (abs(jd) + abs(J.z) > 0.0) ? 0.5 * atan(2.0 * J.z, jd) : 0.0;
-    vec2 along = vec2(-sin(theta), cos(theta)) * along_step;
+    vec2 along = vec2(-sin(theta) * RX_SCALE, cos(theta)) * along_step;
     vec4 ra = vec4(0.0), ra2 = vec4(0.0);
     for (int k = -ALONG_N; k <= ALONG_N; k++) {
         vec2 sp = clamp(pos + float(k) * along, ar_lo, ar_hi);
@@ -281,13 +282,6 @@ if (p.x < sz.x && p.y < sz.y) {
     ivec2 blk = clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1));
     vec4 f = texelFetch(field, blk, 0);
 #endif
-#ifdef GRAIN
-    if (f.z > 0.5) {
-        ivec2 gs = textureSize(grain, 0);
-        float g = texelFetch(grain, clamp(ivec2(floor(lp / 16.0)), ivec2(0), gs - ivec2(1)), 0).r;
-        if (g > grain_codes) w = 0.0;   // texture or grain: never blurred
-    }
-#endif
 #ifdef HOLD
     // Held only inside this frame's own blur band (below the threshold): the
     // hold steadies the near-threshold decisions that flicker, and never
@@ -301,17 +295,30 @@ if (p.x < sz.x && p.y < sz.y) {
         vec4 f_r = texelFetch(field, clamp(blk + ivec2(1, 0), ivec2(0), fhi), 0);
         vec4 f_u = texelFetch(field, clamp(blk + ivec2(0, -1), ivec2(0), fhi), 0);
         vec4 f_d = texelFetch(field, clamp(blk + ivec2(0, 1), ivec2(0), fhi), 0);
+        bool fl_ok = all(notEqual(floatBitsToUint(f_l.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f_l.z > 0.5;
+        bool fr_ok = all(notEqual(floatBitsToUint(f_r.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f_r.z > 0.5;
+        bool fu_ok = all(notEqual(floatBitsToUint(f_u.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f_u.z > 0.5;
+        bool fd_ok = all(notEqual(floatBitsToUint(f_d.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u))) && f_d.z > 0.5;
         float shear = 0.0;
-        shear = max(shear, (f_l.z > 0.5) ? length(f.xy - f_l.xy) : 2.0);
-        shear = max(shear, (f_r.z > 0.5) ? length(f.xy - f_r.xy) : 2.0);
-        shear = max(shear, (f_u.z > 0.5) ? length(f.xy - f_u.xy) : 2.0);
-        shear = max(shear, (f_d.z > 0.5) ? length(f.xy - f_d.xy) : 2.0);
+        shear = max(shear, fl_ok ? length(f.xy - f_l.xy) : 2.0);
+        shear = max(shear, fr_ok ? length(f.xy - f_r.xy) : 2.0);
+        shear = max(shear, fu_ok ? length(f.xy - f_u.xy) : 2.0);
+        shear = max(shear, fd_ok ? length(f.xy - f_d.xy) : 2.0);
         // 0.5..2.0 source px: sub-pixel motion stability vs object occlusion boundary.
         float hold_alpha_eff = mix(hold_alpha, 1.0, smoothstep(0.5, 2.0, shear));
         // The previous frame's weight where this content was (constant motion).
         vec2 prev = (lp - f.xy) / to_field;
-        float wp = texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r;
-        w = mix(wp, w, hold_alpha_eff);
+        if (all(notEqual(floatBitsToUint(f.xyz) & uvec3(0x7f800000u), uvec3(0x7f800000u)))
+            && prev.x >= active_rect.x && prev.x <= active_rect.z && prev.y >= active_rect.y && prev.y <= active_rect.w) {
+            float wp = clamp(texture(prev_w, prev / vec2(textureSize(prev_w, 0))).r, 0.0, 1.0);
+            w = mix(wp, w, hold_alpha_eff);
+        }
+    }
+#endif
+#ifdef GRAIN
+    if ((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u && f.z > 0.5) {
+        ivec2 gs = textureSize(grain, 0);
+        if (texelFetch(grain, clamp(ivec2(floor(lp / 16.0)), ivec2(0), gs - ivec2(1)), 0).r > grain_codes) w = 0.0;
     }
 #endif
 #ifdef SPATIAL_GUARD
@@ -320,7 +327,9 @@ if (p.x < sz.x && p.y < sz.y) {
     // Laplacian above bz_lap or a local extremum; a band is flat but for its edges, grain is busy
     // everywhere), bilinear between block centres; blur vetoed from veto_lo to veto_hi.
     {
-        float share = texture(grain_spatial, pos / 16.0 / vec2(textureSize(grain_spatial, 0))).r;
+        vec2 gp_lo = floor(ar_lo / 16.0) * 16.0 + vec2(8.0);
+        vec2 gp = (active_rect != vec4(0.0, 0.0, vec2(sz))) ? clamp(pos, gp_lo, max(gp_lo, floor(ar_hi / 16.0) * 16.0 + vec2(8.0))) : pos;
+        float share = texture(grain_spatial, gp / 16.0 / vec2(textureSize(grain_spatial, 0))).r;
         w *= 1.0 - smoothstep(veto_lo, veto_hi, share);
     }
 #endif
@@ -353,12 +362,6 @@ if (p.x < sz.x && p.y < sz.y) {
 		// container), so the taps stay in the plane's normalised units (bz_scale 1) and the
 		// thresholds are passed in those units: the comparisons are the ones the private copy made.
 
-		const char* const CROP_CLAMP_BODY = R"GLSL(
-ivec2 q = ivec2(gl_GlobalInvocationID.xy);
-ivec2 size = imageSize(dst);
-if (q.x < size.x && q.y < size.y)
-    imageStore(dst, q, texelFetch(src, clamp(q, active_lo, active_hi), 0));
-)GLSL";
 		const char* const MAX_COMP_HELPER_GLSL = R"GLSL(
 float v_max_comp(vec4 v)
 {
@@ -458,10 +461,9 @@ vec4 bm_low_tap(ivec2 i)
 vec4 bm_low_at(vec2 q)
 {
     ivec2 bsz = textureSize(band_memo_low, 0);
-    ivec2 bhi = bsz - ivec2(1);
-    vec2 t = clamp(q * vec2(bsz) - vec2(0.5), vec2(0.0), vec2(bhi));
+    vec2 t = clamp(q * vec2(bsz) - vec2(0.5), vec2(bm_lo), vec2(bm_hi));
     ivec2 i0 = ivec2(floor(t));
-    ivec2 i1 = min(i0 + ivec2(1), bhi);
+    ivec2 i1 = min(i0 + ivec2(1), bm_hi);
     vec2 fr = t - vec2(i0);
     vec4 a = bm_low_tap(i0);
     vec4 b = bm_low_tap(ivec2(i1.x, i0.y));
@@ -505,7 +507,7 @@ vec3 split_base_cov(vec2 pos, vec2 lo, vec2 hi, float astep, float cs, float cu,
     float ys[6];
     for (int i = 0; i < 6; ++i) {
         float off = (float(i) - 2.5) * hstep;
-        xs[i] = clamp(pos.x + off, lo.x, hi.x);
+        xs[i] = clamp(pos.x + off * RX_SCALE, lo.x, hi.x);
         ys[i] = clamp(pos.y + off, lo.y, hi.y);
     }
     vec4 g[36];
@@ -525,7 +527,7 @@ vec3 split_base_cov(vec2 pos, vec2 lo, vec2 hi, float astep, float cs, float cu,
         if (dy <= 0.5) continue;
         float ky = cs / dy;
         for (int i = 1; i <= 4; ++i) {
-            float dx = xs[i + 1] - xs[i - 1];
+            float dx = (xs[i + 1] - xs[i - 1]) / RX_SCALE;
             if (dx <= 0.5) continue;
             vec4 gx = (cs / dx) * (g[j * 6 + (i + 1)] - g[j * 6 + (i - 1)]);
             vec4 gy = ky * (g[(j + 1) * 6 + i] - g[(j - 1) * 6 + i]);
@@ -540,7 +542,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
     ivec2 hi_i = ivec2(floor(hi));
     float f = 0.0;
     for (int k = 0; k < 2; ++k) {
-        vec2 d = r * vec2(1.0, (k == 0) ? 1.0 : -1.0);
+        vec2 d = r * vec2(RX_SCALE, (k == 0) ? 1.0 : -1.0);
         vec4 vm1 = split_foot_low(clamp(sp - d, lo, hi), hi_i, cu, cu_cr, cu_b);
         vec4 vm5 = split_foot_low(clamp(sp - 0.5 * d, lo, hi), hi_i, cu, cu_cr, cu_b);
         vec4 vp5 = split_foot_low(clamp(sp + 0.5 * d, lo, hi), hi_i, cu, cu_cr, cu_b);
@@ -626,6 +628,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 
 	double Strength(double effectiveBits, int colorDepth, double bitrateQuality, bool useQuality, bool snapLevels)
 	{
+		if (!std::isfinite(effectiveBits) || colorDepth <= 0 || colorDepth > 16) return 0.0;
+		if (!std::isfinite(bitrateQuality)) bitrateQuality = 1.0;
 		double threshold = 0.0;
 		// The content's own level step: a band is one step high.
 		if (snapLevels)
@@ -726,8 +730,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		prevValid = false;
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
-			weightW[p] = 0;
-			weightH[p] = 0;
+			weightW[0][p] = weightW[1][p] = weightH[0][p] = weightH[1][p] = 0;
 		}
 	}
 
@@ -778,8 +781,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		prevValid = false;
 		for (int p = 0; p < PL_MAX_PLANES; ++p)
 		{
-			weightW[p] = 0;
-			weightH[p] = 0;
+			weightW[0][p] = weightW[1][p] = weightH[0][p] = weightH[1][p] = 0;
 		}
 		lastFailureError.clear();
 		lastGrainGuardFallback.clear();
@@ -805,16 +807,23 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		return ok;
 	}
 
-	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& params, pl_frame& result, int slot,
+	bool Module::ApplyImpl(pl_gpu gpu, pl_dispatch dispatch, const pl_frame& source, const Params& inP, pl_frame& result, int slot,
 		StatusScope statusScope)
 	{
 		error.clear();
 		tdRead = TdProducts::ReadToday(TdProducts::Consumer::Deband);   // absent in reset 1: nothing below changes
-		if (!gpu || !dispatch || source.num_planes <= 0 || !(params.thresholdCodes > 0.0))
+		if (!gpu || !dispatch || source.num_planes <= 0 || !std::isfinite(inP.thresholdCodes) || !(inP.thresholdCodes > 0.0))
 		{
 			error = "nothing to deband";
 			return false;
 		}
+		if (source.num_planes > PL_MAX_PLANES) { error = lastFailureError = "invalid plane count"; ++failures; return false; }
+		Params params = inP;
+		if (params.colorDepth < 1 || params.colorDepth > 16) params.colorDepth = GrainSplit::DefaultParams().sourceBits;
+		auto cs = [](double v, double d) { return (std::isfinite(v) && v > 0.0) ? (std::min)(64.0, v) : d; };
+		params.fieldScale = cs(params.fieldScale, 1.0); params.fieldScaleX = cs(params.fieldScaleX, 0.0); params.radiusScale = cs(params.radiusScale, 1.0);
+		params.holdAlpha = std::isfinite(params.holdAlpha) ? (std::max)(0.0, (std::min)(1.0, params.holdAlpha)) : 0.5;
+		if (!std::isfinite(static_cast<float>(params.grainCodes))) params.grainCodes = 2.0;
 		if (ownerGpu != nullptr && ownerGpu != gpu)
 			ForgetGpuHandles();
 		ownerGpu = gpu;
@@ -841,11 +850,11 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 		else if (consecutive) readIndex = curIndex;
 		const bool hold = haveField && readIndex >= 0;
 		const int next = writeIndex;
-		const float rawCx0 = (std::min)(source.crop.x0, source.crop.x1);
-		const float rawCx1 = (std::max)(source.crop.x0, source.crop.x1);
-		const float rawCy0 = (std::min)(source.crop.y0, source.crop.y1);
-		const float rawCy1 = (std::max)(source.crop.y0, source.crop.y1);
-		const bool hasSourceCrop = (rawCx1 > rawCx0) && (rawCy1 > rawCy0);
+		const bool cropFinite = std::isfinite(0.0 + source.crop.x0 + source.crop.y0 + source.crop.x1 + source.crop.y1);
+		auto cc = [cropFinite](float v, int m) { return cropFinite ? (std::max)(0.0f, (std::min)(float((std::max)(0, m)), v)) : 0.0f; };
+		const float rawCx0 = cc((std::min)(source.crop.x0, source.crop.x1), luma->params.w), rawCx1 = cc((std::max)(source.crop.x0, source.crop.x1), luma->params.w);
+		const float rawCy0 = cc((std::min)(source.crop.y0, source.crop.y1), luma->params.h), rawCy1 = cc((std::max)(source.crop.y0, source.crop.y1), luma->params.h);
+		const bool hasSourceCrop = cropFinite && (rawCx1 > rawCx0) && (rawCy1 > rawCy0);
 
 		pl_frame frame = source;
 		bool anyHeld = false;   // a plane really read the previous weights (finding D5)
@@ -863,19 +872,20 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			}
 			const int w = in->params.w, h = in->params.h;
 			// POD2-H4 + W23-NEON-L3: derive one code of the signal in THIS plane's normalised texture units (guard colorDepth <= 0).
-			const int safeDepth = (params.colorDepth > 0 && params.colorDepth < 256) ? params.colorDepth : GrainSplit::DefaultParams().sourceBits;
+			const int safeDepth = (params.colorDepth >= 1 && params.colorDepth <= 16) ? params.colorDepth : GrainSplit::DefaultParams().sourceBits;
 			const double codeUnit = VpvGpu::CodeUnit(in, source.repr.bits, safeDepth);
 			const float thr = static_cast<float>(params.thresholdCodes * codeUnit);
+			if (!(std::isfinite(thr) && thr > 1e-6f)) { if (mainFrame) for (int p = 0; p < plane; ++p) weightW[next][p] = weightH[next][p] = 0; error = "nothing to deband"; return false; }
 			// Active picture rect in this plane's pixel coordinates (empty source.crop -> full plane).
 			float activeRect[4] = { 0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h) };
 			if (hasSourceCrop && luma->params.w > 0 && luma->params.h > 0)
 			{
 				const float sx = static_cast<float>(w) / static_cast<float>(luma->params.w);
 				const float sy = static_cast<float>(h) / static_cast<float>(luma->params.h);
-				const float ax0 = (std::max)(0.0f, (std::min)(static_cast<float>(w - 1), rawCx0 * sx));
-				const float ay0 = (std::max)(0.0f, (std::min)(static_cast<float>(h - 1), rawCy0 * sy));
-				const float ax1 = (std::max)(ax0 + 1.0f, (std::min)(static_cast<float>(w), rawCx1 * sx));
-				const float ay1 = (std::max)(ay0 + 1.0f, (std::min)(static_cast<float>(h), rawCy1 * sy));
+				const float ax0 = (std::max)(0.0f, (std::min)(static_cast<float>(w - 1), std::ceil(rawCx0 * sx - 1e-4f)));
+				const float ay0 = (std::max)(0.0f, (std::min)(static_cast<float>(h - 1), std::ceil(rawCy0 * sy - 1e-4f)));
+				const float ax1 = (std::max)(ax0 + 1.0f, (std::min)(static_cast<float>(w), std::floor(rawCx1 * sx + 1e-4f)));
+				const float ay1 = (std::max)(ay0 + 1.0f, (std::min)(static_cast<float>(h), std::floor(rawCy1 * sy + 1e-4f)));
 				activeRect[0] = ax0;
 				activeRect[1] = ay0;
 				activeRect[2] = ax1;
@@ -924,6 +934,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				wp.format = StorableLike(gpu, pl_find_named_fmt(gpu, "r32f"));
 				wp.sampleable = true;
 				wp.storable = true;
+				weightW[next][plane] = weightH[next][plane] = 0;
 				if (!wp.format || !pl_tex_recreate(gpu, &weight[next][plane], &wp))
 				{
 					error = "no weight texture";
@@ -932,7 +943,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					return false;
 				}
 				weightOut = weight[next][plane];
-				if (hold && weight[readIndex][plane] && weightW[plane] == w && weightH[plane] == h)
+				if (hold && weight[readIndex][plane] && weightW[readIndex][plane] == w && weightH[readIndex][plane] == h)
 					weightIn = weight[readIndex][plane];
 			}
 			else if (!weightDummy)
@@ -1745,8 +1756,7 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 						frameGrainMissing = why;
 					if (mainFrame)
 					{
-						weightW[plane] = 0;
-						weightH[plane] = 0;
+						weightW[next][plane] = weightH[next][plane] = 0;
 					}
 					continue;
 				}
@@ -1772,37 +1782,23 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 					++failures;
 					return false;
 				}
-				pl_tex guardSrc = in;
-				// W23-NEON-M1: when source.crop excludes bars, clamp in -> out[slot][plane] (already allocated,
-				// zero extra VRAM, overwritten by BODY below) so BusyShare never computes Laplacians across bars.
-				if (hasActiveCrop)
-				{
-					static const std::string kEmptyHdr;
-					const pl_shader_desc cd[2] = { Sampled("src", in, false), Storage("dst", out[slot][plane]) };
-					const pl_shader_var cv[2] = {
-						{ pl_var_ivec2("active_lo"), activePxLo, true },
-						{ pl_var_ivec2("active_hi"), activePxHi, true } };
-					if (!Pass(dispatch, "VideoProcessor deband: active crop clamp", kEmptyHdr, CROP_CLAMP_BODY, cd, 2, cv, 2, (w + 15) / 16, (h + 15) / 16))
-					{
-						error = "the active crop clamp pass failed";
-						lastFailureError = error;
-						++failures;
-						return false;
-					}
-					guardSrc = out[slot][plane];
-				}
-				const pl_shader_desc gd[2] = { Sampled("bz_src", guardSrc, false), Storage("bz_out", guard[slot][plane]) };
+				const pl_shader_desc gd[2] = { Sampled("bz_src", in, false), Storage("bz_out", guard[slot][plane]) };
 				// The owner kernel: one 16 x 16 workgroup per 16 px cell, the plane's components (bz_ncomp),
-				// taps in the plane's normalised units (scale 1), thresholds in the same units.
+				// taps in the plane's normalised units (scale 1), thresholds in the same units. When cropped,
+				// BusyShareCropHeaderGlsl clamps taps to bz_rect and normalises each cell by its active pixels.
 				const int busyBlock = 16;
 				const float busyScale = 1.0f;
-				const pl_shader_var gv[5] = { { pl_var_int("bz_block"), &busyBlock, true }, { pl_var_int("bz_ncomp"), &ncomp, true },
-					{ pl_var_float("bz_scale"), &busyScale, true }, { pl_var_float("bz_lap"), &lapMin, true }, { pl_var_float("bz_ext"), &extMin, true } };
+				const int bzRect[4] = { activePxLo[0], activePxLo[1], activePxHi[0] + 1, activePxHi[1] + 1 };
+				pl_shader_var gv[6] = { { pl_var_int("bz_block"), &busyBlock, true }, { pl_var_int("bz_ncomp"), &ncomp, true },
+					{ pl_var_float("bz_scale"), &busyScale, true }, { pl_var_float("bz_lap"), &lapMin, true }, { pl_var_float("bz_ext"), &extMin, true }, {} };
+				int gnv = 5;
+				if (hasActiveCrop) gv[gnv++] = { pl_var_ivec4("bz_rect"), bzRect, true };
 				static const std::string guardHeader = RegionEvidence::BusyShareHeaderGlsl();
+				static const std::string guardCropHeader = RegionEvidence::BusyShareCropHeaderGlsl();
 				static const std::string guardBody = RegionEvidence::BusyShareBodyGlsl();
 				const VpvGpu::PassStatus guardStatus = VpvGpu::PassDetailed(dispatch,
 					"VideoProcessor deband: grain guard (regions busy share)",
-					guardHeader.c_str(), guardBody.c_str(), gd, 2, gv, 5, gp.w, gp.h, sizeof(float) * 256 * 2);
+					(hasActiveCrop ? guardCropHeader : guardHeader).c_str(), guardBody.c_str(), gd, 2, gv, gnv, gp.w, gp.h, sizeof(float) * 256 * 2);
 				if (guardStatus != VpvGpu::PassStatus::Ok)
 				{
 					error = guardStatus == VpvGpu::PassStatus::DispatchFailed
@@ -1908,8 +1904,17 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 				v[nv++] = { pl_var_float("along_inv_neff"), &alongInvNeff, true };
 				v[nv++] = { pl_var_float("foot_r"), &footR, true };
 			}
+			const int hw = (w + 1) / 2, hh = (h + 1) / 2;
+			int bmLo[2] = { hasActiveCrop ? activePxLo[0] / 2 : 0, hasActiveCrop ? activePxLo[1] / 2 : 0 };
+			int bmHi[2] = { (std::max)(bmLo[0], (hasActiveCrop ? (std::min)(hw, (activePxHi[0] + 2) / 2) : hw) - 1),
+				(std::max)(bmLo[1], (hasActiveCrop ? (std::min)(hh, (activePxHi[1] + 2) / 2) : hh) - 1) };
+			if (useSplit && !useP10) { v[nv++] = { pl_var_ivec2("bm_lo"), bmLo, true }; v[nv++] = { pl_var_ivec2("bm_hi"), bmHi, true }; }
+			const float rxScale = static_cast<float>((double(w) * (std::max)(1, luma->params.h)) / (double((std::max)(1, luma->params.w)) * (std::max)(1, h)));
+			const bool anisoX = std::fabs(rxScale - 1.0f) > 1e-5f;
+			if (anisoX) v[nv++] = { pl_var_float("rx_scale"), &rxScale, true };
 			headerScratch.clear();
 			headerScratch += NcompDefine(ncomp);
+			headerScratch += anisoX ? "#define RX_SCALE rx_scale\n" : "#define RX_SCALE 1.0\n";
 			headerScratch += MAX_COMP_HELPER_GLSL;
 			if (useHold) headerScratch += "#define HOLD 1\n";
 			if (useGrain) headerScratch += "#define GRAIN 1\n";
@@ -1985,8 +1990,8 @@ float split_foot(vec2 sp, vec4 ref, vec2 lo, vec2 hi, float r, float cu, float c
 			frame.planes[plane].texture = out[slot][plane];
 			if (mainFrame)
 			{
-				weightW[plane] = w;
-				weightH[plane] = h;
+				weightW[next][plane] = w;
+				weightH[next][plane] = h;
 			}
 		}
 		// W23-NX-S5-L2 / D-L2 / D5 #11: commit per-Apply fallback status strictly to its own scope so

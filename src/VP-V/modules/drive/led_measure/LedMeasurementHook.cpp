@@ -55,8 +55,10 @@ float block_mean(ivec2 b, ivec2 lo, ivec2 hi)
             vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
             if (boost != 1.0) {
                 vec3 boosted = pow(rgb, vec3(boost));
-                if (boost_knee > 0.0)
-                    boosted = mix(rgb, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                if (boost_knee > 0.0) {
+                    vec3 toe = boost > 1.0 ? rgb * pow(boost_knee, max(boost - 1.0, 0.0)) : rgb;
+                    boosted = mix(toe, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                }
                 rgb = boosted;
             }
             acc += dot(rgb, weights);
@@ -85,9 +87,35 @@ shared uint s_peak;
 		// R2 (GRAIN) + GEM-199: cooperative 18x18 shared tile of block means (9x fewer fetches/pows).
 		const char* const GRAIN_HEADER = R"GLSL(
 shared float s_mean[18][18];
+float led_nls_radius(float r, float scale, float protect)
+{
+    if (grain_nls_geom < 0.5 || protect <= 0.0)
+        return scale * r - (scale - 1.0) * pow(max(r, 0.0), grain_nls_curve);
+    if (r <= protect)
+        return r * scale;
+    float span = 1.0 - protect;
+    float t = clamp((r - protect) / max(span, 1e-6), 0.0, 1.0);
+    float t2 = t * t, t3 = t2 * t, t4 = t3 * t, t5 = t4 * t;
+    float h00 = 1.0 - 10.0 * t3 + 15.0 * t4 - 6.0 * t5;
+    float h10 = t - 6.0 * t3 + 8.0 * t4 - 3.0 * t5;
+    float h01 = 10.0 * t3 - 15.0 * t4 + 6.0 * t5;
+    float h11 = -4.0 * t3 + 7.0 * t4 - 3.0 * t5;
+    float edge_slope = max(0.20, 1.0 - 0.5 * (scale - 1.0) * grain_nls_curve);
+    return h00 * protect * scale + h10 * span * scale + h01 + h11 * span * edge_slope;
+}
+float led_nls_coord(float u, float scale, float protect)
+{
+    float c = u * 2.0 - 1.0;
+    float r = led_nls_radius(abs(c), scale, protect);
+    return clamp((c < 0.0 ? -r : r) * 0.5 + 0.5, 0.0, 1.0);
+}
 float grain_at(vec2 picture_px)
 {
-    vec2 s = src_crop.xy + (picture_px - pic_rect.xy) * src_crop.zw / pic_rect.zw;
+    vec2 u = (picture_px - pic_rect.xy) / max(pic_rect.zw, vec2(1e-6));
+    if (grain_nls_active > 0.5)
+        u = vec2(led_nls_coord(u.x, grain_nls_scale.x, grain_nls_protect.x),
+                 led_nls_coord(u.y, grain_nls_scale.y, grain_nls_protect.y));
+    vec2 s = src_crop.xy + u * src_crop.zw;
     ivec2 gs = textureSize(grain_map, 0);
     vec4 m = texelFetch(grain_map, clamp(ivec2(floor(s / max(grain_pitch, vec2(1.0)))), ivec2(0), gs - ivec2(1)), 0);
     return m.g > 0.5 ? clamp((1.0 - m.r) / max(1.0 - grain_floor, 1e-3), 0.0, 1.0) : 0.0;
@@ -194,8 +222,10 @@ if (b.x < int(peak_boxes.x) && b.y < int(peak_boxes.y)) {
             vec3 rgb = clamp(texelFetch(src, p, 0).rgb, vec3(0.0), vec3(1.0));
             if (boost != 1.0) {
                 vec3 boosted = pow(rgb, vec3(boost));
-                if (boost_knee > 0.0)
-                    boosted = mix(rgb, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                if (boost_knee > 0.0) {
+                    vec3 toe = boost > 1.0 ? rgb * pow(boost_knee, max(boost - 1.0, 0.0)) : rgb;
+                    boosted = mix(toe, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), rgb));
+                }
                 rgb = boosted;
             }
             float v = dot(rgb, weights);
@@ -461,7 +491,12 @@ if (i < READBACK_WORDS) {
 		const float peakBoxes[2] = { static_cast<float>(peakGrid.boxesX), static_cast<float>(peakGrid.boxesY) };
 		const float peakBox[2] = { static_cast<float>(peakGrid.boxW), static_cast<float>(peakGrid.boxH) };
 
-		const pl_shader_var variables[17] = {
+		const float grainNlsActive = (useGrain && grainNls.valid) ? 1.0f : 0.0f;
+		const float grainNlsCurve = static_cast<float>(grainNls.curve);
+		const float grainNlsGeom = static_cast<float>(grainNls.geometry);
+		const float grainNlsScale[2] = { static_cast<float>(grainNls.xScale), static_cast<float>(grainNls.yScale) };
+		const float grainNlsProtect[2] = { static_cast<float>(grainNls.xProtect), static_cast<float>(grainNls.yProtect) };
+		const pl_shader_var variables[22] = {
 			{ pl_var_vec4("rect_px"), rectPx, true },
 			{ pl_var_vec2("blocks"), blocks, true },
 			{ pl_var_vec2("block_step"), step, true },
@@ -478,7 +513,12 @@ if (i < READBACK_WORDS) {
 			{ pl_var_vec4("src_crop"), srcCrop, true },
 			{ pl_var_vec4("pic_rect"), picRect, true },
 			{ pl_var_float("grain_floor"), &grainFloorValue, true },
-			{ pl_var_vec2("grain_pitch"), grainPitch, true } };
+			{ pl_var_vec2("grain_pitch"), grainPitch, true },
+			{ pl_var_float("grain_nls_active"), &grainNlsActive, true },
+			{ pl_var_float("grain_nls_curve"), &grainNlsCurve, true },
+			{ pl_var_float("grain_nls_geom"), &grainNlsGeom, true },
+			{ pl_var_vec2("grain_nls_scale"), grainNlsScale, true },
+			{ pl_var_vec2("grain_nls_protect"), grainNlsProtect, true } };
 
 		const bool fullPeak = peakFullCoverage;
 		static const std::string headers[4] = {
@@ -496,7 +536,7 @@ if (i < READBACK_WORDS) {
 		custom.descriptors = descriptors;
 		custom.num_descriptors = useGrain ? 3 : 2;
 		custom.variables = variables;
-		custom.num_variables = useGrain ? 17 : 13;
+		custom.num_variables = useGrain ? 22 : 13;
 		custom.compute = true;
 		custom.compute_group_size[0] = 16;
 		custom.compute_group_size[1] = 16;

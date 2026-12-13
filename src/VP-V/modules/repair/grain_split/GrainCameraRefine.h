@@ -66,8 +66,9 @@ namespace GrainCameraRefine
 		{
 			w = gw;
 			h = gh;
-			value.assign(static_cast<size_t>(gw) * static_cast<size_t>(gh), v);
-			valid.assign(static_cast<size_t>(gw) * static_cast<size_t>(gh), 0);
+			const size_t cnt = static_cast<size_t>(gw > 0 ? gw : 0) * static_cast<size_t>(gh > 0 ? gh : 0);
+			value.assign(cnt, v);
+			valid.assign(cnt, 0);
 		}
 		size_t Index(int x, int y) const { return static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x); }
 	};
@@ -103,11 +104,25 @@ namespace GrainCameraRefine
 	inline int ClampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 	// The previous texel for a block: nearest, clamped to the grid (floor of centre - vector over the block size).
+	// GLV-10: sanitize non-finite vectors to 0 and clamp floating cell coordinates before float->int cast.
 	inline size_t PrevIndex(const Grid& g, int bx, int by, double blockSize, double vx, double vy)
 	{
-		const double cx = (bx + 0.5) * blockSize - vx, cy = (by + 0.5) * blockSize - vy;
-		const int px = ClampInt(static_cast<int>(std::floor(cx / blockSize)), 0, g.w - 1);
-		const int py = ClampInt(static_cast<int>(std::floor(cy / blockSize)), 0, g.h - 1);
+		if (g.w <= 0 || g.h <= 0 || !(blockSize > 0.0) || !CameraModel::IsFiniteBits(blockSize))
+			return 0;
+		const double svx = CameraModel::IsFiniteBits(vx) ? vx : 0.0;
+		const double svy = CameraModel::IsFiniteBits(vy) ? vy : 0.0;
+		const double gx = ((static_cast<double>(bx) + 0.5) * blockSize - svx) / blockSize;
+		const double gy = ((static_cast<double>(by) + 0.5) * blockSize - svy) / blockSize;
+		const double maxX = static_cast<double>(g.w - 1);
+		const double maxY = static_cast<double>(g.h - 1);
+		const double cgx = CameraModel::IsFiniteBits(gx)
+			? (gx < 0.0 ? 0.0 : (gx > maxX ? maxX : gx))
+			: static_cast<double>(ClampInt(bx, 0, g.w - 1));
+		const double cgy = CameraModel::IsFiniteBits(gy)
+			? (gy < 0.0 ? 0.0 : (gy > maxY ? maxY : gy))
+			: static_cast<double>(ClampInt(by, 0, g.h - 1));
+		const int px = ClampInt(static_cast<int>(std::floor(cgx)), 0, g.w - 1);
+		const int py = ClampInt(static_cast<int>(std::floor(cgy)), 0, g.h - 1);
 		return g.Index(px, py);
 	}
 
@@ -146,6 +161,12 @@ namespace GrainCameraRefine
 	{
 		FrameResult r;
 		r.cameraWanted = policy.enabled;
+		if (prev.w <= 0 || prev.h <= 0 || !(s.blockSize > 0.0) || !CameraModel::IsFiniteBits(s.blockSize))
+		{
+			out = prev;
+			r.badShape = true;
+			return r;
+		}
 		// P8 must describe the same block grid as the map (same block size and grid), else it is as good as late.
 		const bool gridOk = record && record->blocks && record->blocks->gridW == prev.w && record->blocks->gridH == prev.h &&
 			record->blocks->blockSize == s.blockSize;
@@ -167,14 +188,18 @@ namespace GrainCameraRefine
 			{
 				const size_t i = prev.Index(bx, by);
 				const bool trusted = in.trusted[i] != 0;
-				// Today's vector (an untrusted block reads its own cell: vector 0).
-				float tx = trusted ? in.vx[i] : 0.0f, ty = trusted ? in.vy[i] : 0.0f;
+				// Today's vector (an untrusted block reads its own cell: vector 0; non-finite treated as 0).
+				const float rawVx = trusted ? in.vx[i] : 0.0f;
+				const float rawVy = trusted ? in.vy[i] : 0.0f;
+				float tx = CameraModel::IsFiniteBits(static_cast<double>(rawVx)) ? rawVx : 0.0f;
+				float ty = CameraModel::IsFiniteBits(static_cast<double>(rawVy)) ? rawVy : 0.0f;
 				bool camera = false;
 				if (usable)
 				{
 					float ox = tx, oy = ty;
 					const CameraModel::Choice c = CameraModel::FieldVector(policy, state, record, bx, by, false, tx, ty, ox, oy);
-					if (c == CameraModel::Choice::Model || c == CameraModel::Choice::Blend)
+					if ((c == CameraModel::Choice::Model || c == CameraModel::Choice::Blend) &&
+						CameraModel::IsFiniteBits(static_cast<double>(ox)) && CameraModel::IsFiniteBits(static_cast<double>(oy)))
 					{
 						camera = true;
 						tx = ox;
@@ -211,10 +236,15 @@ namespace GrainCameraRefine
 		t += R"GLSL(
 vec2 gcr_prev_centre(ivec2 b, vec2 c, vec2 todays, out bool compensated)
 {
+    bool tFinite = (floatBitsToUint(todays.x) & 0x7f800000u) != 0x7f800000u &&
+                   (floatBitsToUint(todays.y) & 0x7f800000u) != 0x7f800000u;
+    vec2 safeTodays = tFinite ? todays : vec2(0.0);
     vec2 o;
-    int choice = camera_field_vector(b, false, todays, o);
-    compensated = (choice == 1 || choice == 2);
-    return c - (compensated ? o : todays);
+    int choice = camera_field_vector(b, false, safeTodays, o);
+    bool oFinite = (floatBitsToUint(o.x) & 0x7f800000u) != 0x7f800000u &&
+                   (floatBitsToUint(o.y) & 0x7f800000u) != 0x7f800000u;
+    compensated = (choice == 1 || choice == 2) && oFinite;
+    return c - (compensated ? o : safeTodays);
 }
 )GLSL";
 		return t;

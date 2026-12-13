@@ -32,15 +32,17 @@
 
 #define offset      vec2(0,0)
 
-#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C))
+#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (x < 2.0 ? (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C) : 0.0))
 #define Kernel(x)   MN(.0, .5, abs(x))
 #define taps        2.0
 
 vec4 hook() {
     vec2 base = PREKERNEL_pt * (PREKERNEL_pos * input_size + tex_offset);
+    float eff_pt = max(POSTKERNEL_pt[axis], 1.0 / input_size[axis]);
+    float eff_sz = min(POSTKERNEL_size[axis], input_size[axis]);
 
-    float low  = ceil((PREKERNEL_pos - taps*POSTKERNEL_pt) * input_size - offset + tex_offset - 0.5)[axis];
-    float high = floor((PREKERNEL_pos + taps*POSTKERNEL_pt) * input_size - offset + tex_offset - 0.5)[axis];
+    float low  = ceil((PREKERNEL_pos[axis] - taps*eff_pt) * input_size[axis] - offset[axis] + tex_offset[axis] - 0.5);
+    float high = floor((PREKERNEL_pos[axis] + taps*eff_pt) * input_size[axis] - offset[axis] + tex_offset[axis] - 0.5);
 
     float W = 0.0;
     vec4 avg = vec4(0);
@@ -48,7 +50,7 @@ vec4 hook() {
 
     for (float k = low; k <= high; k++) {
         pos[axis] = PREKERNEL_pt[axis] * (k - offset[axis] + 0.5);
-        float rel = (pos[axis] - base[axis])*POSTKERNEL_size[axis];
+        float rel = (pos[axis] - base[axis])*eff_sz;
         float w = Kernel(rel);
 
         vec4 tex = textureLod(PREKERNEL_raw, pos, 0.0) * PREKERNEL_mul;
@@ -72,7 +74,7 @@ vec4 hook() {
 
 #define offset      vec2(0,0)
 
-#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C))
+#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (x < 2.0 ? (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C) : 0.0))
 #define Kernel(x)   MN(.0, .5, abs(x))
 #define taps        2.0
 
@@ -159,7 +161,9 @@ vec4 hook() {
 
     float Sl = Luma(max(avg[1] - avg[0] * avg[0], 0.));
     float Sh = Luma(max(avg[2] - avg[0] * avg[0], 0.));
-    return vec4(avg[0], mix(sqrt((Sh + sigma_nsq) / (Sl + sigma_nsq)) * (1. + oversharp), clamp(Sh / max(Sl, 1e-30), 0., 1.), float(Sl > Sh)));
+    float ym = max(Luma(avg[0]), 1.0);
+    float eff_sigma_nsq = sigma_nsq * ym * ym;
+    return vec4(avg[0], mix(sqrt((Sh + eff_sigma_nsq) / (Sl + eff_sigma_nsq)) * (1. + oversharp), clamp(Sh / max(Sl, 1e-30), 0., 1.), float(Sl > Sh)));
 }
 
 //!HOOK POSTKERNEL

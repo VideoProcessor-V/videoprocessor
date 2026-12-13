@@ -4,6 +4,7 @@
 
 #include <VP-V/modules/drive/led_measure/LedMeasurement.h>
 #include <VP-V/modules/drive/led_measure/ReadbackRing.h>
+#include <VP-V/modules/scaling/output/NlsMaskMapping.h>
 
 #include <libplacebo/gpu.h>
 #include <libplacebo/shaders/custom.h>
@@ -110,6 +111,11 @@ namespace LedDrive
 			crop = sourceCrop;
 			grainSourceW = sourceWidth;
 			grainSourceH = sourceHeight;
+			grainNls = NlsMaskMapping::Mapping{};
+		}
+		void SetGrainNls(const NlsMaskMapping::Mapping& nls)
+		{
+			grainNls = nls;
 		}
 		// After rendering: finished measurements in frame order, and their
 		// sequences when asked. wait > 0 blocks up to that many milliseconds
@@ -166,6 +172,7 @@ namespace LedDrive
 		pl_rect2df crop{};
 		int grainSourceW = 0;
 		int grainSourceH = 0;
+		NlsMaskMapping::Mapping grainNls{};
 		int dropped = 0;
 		int measured = 0;
 		uint64_t frames = 0;   // measurement passes queued (the schedule's clock)

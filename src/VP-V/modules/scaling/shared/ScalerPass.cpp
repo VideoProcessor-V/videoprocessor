@@ -609,21 +609,21 @@ color = acc;
 
 	void Module::Release(pl_gpu gpu)
 	{
-		// SCO-S-3: handles of another device are forgotten, never destroyed through this one.
-		const bool stale = ownerGpu && gpu && ownerGpu != gpu;
+		// SCO-S-3 + SCLR-SH-01: handles of another device (or a lost/null device) are forgotten, never destroyed.
+		const bool canDestroy = (gpu != nullptr && ownerGpu == gpu);
 		for (int s = 0; s < kSlots; ++s)
 		{
-			if (textures[s] && gpu && !stale) pl_tex_destroy(gpu, &textures[s]);
+			if (textures[s] && canDestroy) pl_tex_destroy(gpu, &textures[s]);
 			textures[s] = nullptr;
-			if (temps[s] && gpu && !stale) pl_tex_destroy(gpu, &temps[s]);
+			if (temps[s] && canDestroy) pl_tex_destroy(gpu, &temps[s]);
 			temps[s] = nullptr;
-			if (stale)
-				luts[s][0] = luts[s][1] = nullptr;
-			else
+			if (canDestroy)
 			{
 				pl_shader_obj_destroy(&luts[s][0]);
 				pl_shader_obj_destroy(&luts[s][1]);
 			}
+			else
+				luts[s][0] = luts[s][1] = nullptr;
 		}
 		ownerGpu = nullptr;
 	}
@@ -702,6 +702,15 @@ color = acc;
 			}
 		}
 		ownerGpu = gpu;
+		if (src.tex == textures[slot] || src.tex == temps[slot])
+			return fail("source texture aliases active output slot");
+		constexpr float kMaxCoord = 1.0e7f;
+		if (!std::isfinite(src.x0) || !std::isfinite(src.y0) || !std::isfinite(src.x1) || !std::isfinite(src.y1) ||
+			!std::isfinite(st.sitingX) || !std::isfinite(st.sitingY) ||
+			std::fabs(src.x0) > kMaxCoord || std::fabs(src.y0) > kMaxCoord ||
+			std::fabs(src.x1) > kMaxCoord || std::fabs(src.y1) > kMaxCoord ||
+			std::fabs(st.sitingX) > kMaxCoord || std::fabs(st.sitingY) > kMaxCoord)
+			return fail("non-finite or out-of-range geometry");
 
 		const bool hasExplicitCrop = (src.x0 != 0.0f || src.y0 != 0.0f || src.x1 != 0.0f || src.y1 != 0.0f);
 		if (hasExplicitCrop && !(src.x1 > src.x0 && src.y1 > src.y0))

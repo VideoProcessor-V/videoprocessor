@@ -191,6 +191,33 @@ namespace GrainSplit
 		return o;
 	}
 
+	// GSP-04: Anisotropic separable half-resolution blur (horizontal taps from fullSigmaX, vertical taps from fullSigmaY).
+	inline Plane V3HalfBlurAniso(const Plane& h, double fullSigmaX, double fullSigmaY)
+	{
+		const int rx = V3HalfRadius(fullSigmaX);
+		const int ry = V3HalfRadius(fullSigmaY);
+		std::vector<double> kx(static_cast<size_t>(2 * rx + 1));
+		std::vector<double> ky(static_cast<size_t>(2 * ry + 1));
+		for (int i = -rx; i <= rx; ++i) kx[static_cast<size_t>(i + rx)] = V3HalfWeight(i, fullSigmaX);
+		for (int i = -ry; i <= ry; ++i) ky[static_cast<size_t>(i + ry)] = V3HalfWeight(i, fullSigmaY);
+		Plane t(h.w, h.h), o(h.w, h.h);
+		for (int y = 0; y < h.h; ++y)
+			for (int x = 0; x < h.w; ++x)
+			{
+				double a = 0.0;
+				for (int i = -rx; i <= rx; ++i) a += kx[static_cast<size_t>(i + rx)] * h.get(x + i, y);
+				t.at(x, y) = a;
+			}
+		for (int y = 0; y < h.h; ++y)
+			for (int x = 0; x < h.w; ++x)
+			{
+				double a = 0.0;
+				for (int i = -ry; i <= ry; ++i) a += ky[static_cast<size_t>(i + ry)] * t.get(x, y + i);
+				o.at(x, y) = a;
+			}
+		return o;
+	}
+
 	// A half-resolution plane at a full-resolution pixel: bilinear at (p + 0.5) / 2 - 0.5 with clamped indices
 	// (texture_restore low_at); the weights are exactly 0.25 / 0.75 per axis.
 	inline double V3LowAt(const Plane& h, int x, int y)
@@ -209,6 +236,44 @@ namespace GrainSplit
 		if (!(sigma > 0.0)) return in;
 		Plane o(in.w, in.h);
 		o.v = VpUnit::BandFromBase::Blur(in.v, in.w, in.h, sigma);
+		return o;
+	}
+
+	// GSP-04: Anisotropic separable full-resolution Gaussian (horizontal BandRadius/BandWeight(sigmaX), vertical(sigmaY)).
+	inline Plane GaussAniso(const Plane& in, double sigmaX, double sigmaY)
+	{
+		if (!(sigmaX > 0.0) && !(sigmaY > 0.0))
+			return in;
+		VPV_COMPUTE_ONCE("U2", ::ComputeOnce::Variant(in.w, in.h,
+			static_cast<int64_t>(sigmaX * 1024.0), static_cast<int64_t>(sigmaY * 1024.0)));
+		Plane t = in;
+		if (sigmaX > 0.0)
+		{
+			const int rx = VpUnit::BandFromBase::BandRadius(sigmaX);
+			std::vector<double> kx(static_cast<size_t>(2 * rx + 1));
+			for (int i = -rx; i <= rx; ++i) kx[static_cast<size_t>(i + rx)] = VpUnit::BandFromBase::BandWeight(i, sigmaX);
+			t = Plane(in.w, in.h);
+			for (int y = 0; y < in.h; ++y)
+				for (int x = 0; x < in.w; ++x)
+				{
+					double a = 0.0;
+					for (int i = -rx; i <= rx; ++i) a += kx[static_cast<size_t>(i + rx)] * in.get(x + i, y);
+					t.at(x, y) = a;
+				}
+		}
+		if (!(sigmaY > 0.0))
+			return t;
+		const int ry = VpUnit::BandFromBase::BandRadius(sigmaY);
+		std::vector<double> ky(static_cast<size_t>(2 * ry + 1));
+		for (int i = -ry; i <= ry; ++i) ky[static_cast<size_t>(i + ry)] = VpUnit::BandFromBase::BandWeight(i, sigmaY);
+		Plane o(in.w, in.h);
+		for (int y = 0; y < in.h; ++y)
+			for (int x = 0; x < in.w; ++x)
+			{
+				double a = 0.0;
+				for (int i = -ry; i <= ry; ++i) a += ky[static_cast<size_t>(i + ry)] * t.get(x, y + i);
+				o.at(x, y) = a;
+			}
 		return o;
 	}
 
@@ -415,18 +480,23 @@ namespace GrainSplit
 	//   resolution bilinearly (V3LowAt). G1 (sigmaFine s) stays at full resolution.
 	//   base = Gb(p), d1 = Y - G1, d2 = G1 - base, d3 = base - G6(p), D = d1 + d2 = Y - base.
 	// sigmaBase s and sigmaLow s must be >= kV3MinLowSigma (the GPU form refuses the law otherwise).
-	inline Split Compute(const Plane& y, double scale, int B, const Params& p = Params(), bool isChroma = false)
+	// GSP-04: optional `scaleX` (> 0.0) scales horizontal band sigmas independently of vertical `scale` (0.0 = isotropic `scale`).
+	inline Split Compute(const Plane& y, double scale, int B, const Params& p = Params(), bool isChroma = false, double scaleX = 0.0)
 	{
 		Split a;
-		VPV_COMPUTE_ONCE("U1", ::ComputeOnce::Variant(y.w, y.h, B, 1));
+		const bool aniso = (scaleX > 0.0 && std::fabs(scaleX - scale) > 1e-9);
+		const double effScaleX = aniso ? scaleX : scale;
+		VPV_COMPUTE_ONCE("U1", ::ComputeOnce::Variant(y.w, y.h, B,
+			aniso ? static_cast<int64_t>(std::llround(effScaleX * 1024.0)) : 1));
 		a.w = y.w;
 		a.h = y.h;
 		a.B = B;
 		a.bw = (y.w + B - 1) / B;
 		a.bh = (y.h + B - 1) / B;
-		const Plane g1 = Gauss(y, p.sigmaFine * scale);
+		const Plane g1 = aniso ? GaussAniso(y, p.sigmaFine * effScaleX, p.sigmaFine * scale) : Gauss(y, p.sigmaFine * scale);
 		const Plane yh = V3Half(y);
-		const Plane gbh = V3HalfBlur(yh, p.sigmaBase * scale), g6h = V3HalfBlur(yh, p.sigmaLow * scale);
+		const Plane gbh = aniso ? V3HalfBlurAniso(yh, p.sigmaBase * effScaleX, p.sigmaBase * scale) : V3HalfBlur(yh, p.sigmaBase * scale);
+		const Plane g6h = aniso ? V3HalfBlurAniso(yh, p.sigmaLow * effScaleX, p.sigmaLow * scale) : V3HalfBlur(yh, p.sigmaLow * scale);
 		a.base = Plane(y.w, y.h);
 		a.d1 = Plane(y.w, y.h);
 		a.d2 = Plane(y.w, y.h);

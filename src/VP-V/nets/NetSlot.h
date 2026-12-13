@@ -26,8 +26,14 @@ namespace VpNets
 		// `ctx.intermediate` is overwritten with the format the capability check picks.
 		bool Load(const NetDeviceContext& device, const NetPackage& package, NetRuntimeContext ctx)
 		{
+			if (!pkg.name.empty() && pkg.name != package.name)
+			{
+				bypass.Clear(pkg.name);
+				bypass.Restore(pkg.name);
+			}
 			pkg = package;
 			ready = false;
+			lastRunOk = false;
 			const CapabilityResult caps = CheckCapabilities(pkg, runner.Capabilities(device));
 			if (!caps.ok)
 				return Refuse(caps.reason);
@@ -43,9 +49,11 @@ namespace VpNets
 			std::string err;
 			if (!runner.Prepare(device, pkg, pp, &err))
 				return Refuse(err);
-			intermediate = caps.intermediate;
+			intermediate = ctx.intermediate;
 			ready = true;
-			bypass.Clear(pkg.name);
+			const std::string n = pkg.name.empty() ? std::string("net") : pkg.name;
+			bypass.Clear(n);
+			bypass.Restore(n);
 			return true;
 		}
 
@@ -92,7 +100,9 @@ namespace VpNets
 		bool Refuse(const std::string& reason, bool unload = true)
 		{
 			if (unload) ready = false;
-			bypass.Bypass(pkg.name.empty() ? std::string("net") : pkg.name, reason);
+			const std::string n = pkg.name.empty() ? std::string("net") : pkg.name;
+			bypass.Restore(n);
+			bypass.Bypass(n, reason);
 			return false;
 		}
 

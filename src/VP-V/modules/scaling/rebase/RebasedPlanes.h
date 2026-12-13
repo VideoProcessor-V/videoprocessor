@@ -70,13 +70,13 @@ namespace VpRebase
 				}
 				r.res = memo.Acquire(VpSkeleton::kRebasedPlanes, seq, VpSkeleton::AcquireForm::Gpu, OwnerFills::RebasedPlaneKey(plane1, width, height));
 				r.facts = OwnerFills::RebasedFactsOf(r.res);
-				if (!r.res.Ok() || r.facts == nullptr || r.res.gpu.resource == nullptr)
+				if (!r.res.Ok() || r.res.gpu.resource == nullptr)
 				{
 					r.facts = nullptr;
 					r.why = "no re-based plane for the frame (rebased planes: " + memo.LastCause(VpSkeleton::kRebasedPlanes) + ")";
 					return r;
 				}
-				if (!OwnerFills::RebasedStampCurrent(host, r.facts)
+				if (r.facts == nullptr || !OwnerFills::RebasedStampCurrent(host, r.facts)
 					|| index < 0 || index >= r.facts->planes || index >= 4
 					|| r.facts->tex[size_t(index)] != static_cast<pl_tex>(r.res.gpu.resource))
 				{

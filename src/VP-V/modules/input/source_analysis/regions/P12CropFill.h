@@ -76,9 +76,21 @@ namespace Vpv
 				std::shared_ptr<void> inputKeep;  // the P11 crop product the pass read (pinned while this one is alive)
 			};
 
-			// One host's one-pole state (the previous crop product) and the visible reset reason.
+			struct PoleStream
+			{
+				bool active = false;
+				GrainSplit::Gpu::ActiveRect rect;
+				uint64_t seq = 0;
+				uint64_t epoch = 0;
+				uint8_t stage = 0;
+				std::shared_ptr<Held> prev;
+				const void* gpu = nullptr;
+			};
+
+			// One host's one-pole state (up to kMaxStreams concurrent same-frame rect/stage streams) and the visible reset reason.
 			struct HostState
 			{
+				static constexpr size_t kMaxStreams = 4;
 				bool have = false;
 				GrainSplit::Gpu::ActiveRect rect;
 				uint64_t seq = 0;
@@ -86,8 +98,11 @@ namespace Vpv
 				uint8_t stage = 0;   // the planes' stage `prev` was measured on (0 = source, StageAfter(scaling.rebase)); another stage never continues the pole
 				std::shared_ptr<Held> prev;
 				const void* gpu = nullptr;   // the device `prev` was made on (a different device never continues the pole)
+				PoleStream streams[kMaxStreams];
 				std::string resetWhy;   // non-empty while the last frame RESET the pole for a reason (cleared when it continues)
 				uint64_t resets = 0;
+				uint64_t lastResetSeq = 0;
+				bool haveLastResetSeq = false;
 			};
 			inline std::mutex& StateMutex() { static std::mutex m; return m; }
 			inline std::map<const void*, HostState>& States() { static std::map<const void*, HostState> s; return s; }
@@ -145,28 +160,134 @@ namespace Vpv
 				held->gridKeep = tex.keepAlive;
 				held->inputKeep = in11.gpu.keepAlive;
 
-				// The per-rect one-pole: continue only for the same rect, epoch, stage, device, and next frame.
+				// The per-(rect, stage) one-pole: continue only for the same rect, epoch, stage, device, and next frame.
+				// Up to kMaxStreams concurrent variants within the same frame `req.seq` (e.g. stage 0 + RebasedStage, or full + crop)
+				// maintain independent poles without resetting each other, while sequential frame-to-frame rect/stage/device/epoch/gap
+				// transitions reset visibly on the Fallbacks status lines.
 				std::shared_ptr<Held> prev;
 				std::string resetWhy;
+				size_t targetSlot = 0;
+				bool clearAllSlots = false;
 				const void* const gpuKey = static_cast<const void*>(req.gpu->Gpu());
 				const uint64_t memoEpoch = memo.Epoch();
 				{
 					std::lock_guard<std::mutex> g(StateMutex());
 					HostState& st = States()[req.host];
-					if (st.have && st.epoch != memoEpoch)
+					bool anyActive = false;
+					for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+						if (st.streams[i].active)
+							anyActive = true;
+					if (!anyActive && st.have)
+					{
+						st.streams[0].active = true;
+						st.streams[0].rect = st.rect;
+						st.streams[0].seq = st.seq;
+						st.streams[0].epoch = st.epoch;
+						st.streams[0].stage = st.stage;
+						st.streams[0].prev = st.prev;
+						st.streams[0].gpu = st.gpu;
+						anyActive = true;
+					}
+					bool badEpoch = false, badGpu = false;
+					for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+					{
+						if (!st.streams[i].active)
+							continue;
+						if (st.streams[i].epoch != memoEpoch)
+							badEpoch = true;
+						if (st.streams[i].gpu != gpuKey)
+							badGpu = true;
+					}
+					if (badEpoch)
+					{
 						resetWhy = "discontinuity epoch changed; the surround restarts unsmoothed";
-					else if (st.have && !SameRect(st.rect, rect))
-						resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
-					else if (st.have && st.stage != v.stage)
-						resetWhy = "the plane stage changed; the surround restarts unsmoothed";
-					else if (st.have && st.gpu != gpuKey)
+						clearAllSlots = true;
+						targetSlot = 0;
+					}
+					else if (badGpu)
+					{
 						resetWhy = "the GPU device changed; the surround restarts unsmoothed";
-					else if (st.have && st.seq + 1 != req.seq)
-						resetWhy = "frame gap (last frame " + std::to_string(st.seq) + ", now " + std::to_string(req.seq)
-							+ "); the surround restarts unsmoothed";
-					else if (st.have && st.prev && st.prev->product.light != nullptr && st.prev->product.gw == cp->gw
-						&& st.prev->product.gh == cp->gh)
-						prev = st.prev;
+						clearAllSlots = true;
+						targetSlot = 0;
+					}
+					else if (!anyActive)
+					{
+						targetSlot = 0;
+					}
+					else
+					{
+						int matchIdx = -1;
+						bool hasSameSeq = false;
+						int priorSameStage = -1;
+						int firstActive = -1;
+						for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+						{
+							const PoleStream& s = st.streams[i];
+							if (!s.active)
+								continue;
+							if (firstActive < 0)
+								firstActive = static_cast<int>(i);
+							if (s.seq == req.seq)
+								hasSameSeq = true;
+							if (SameRect(s.rect, rect) && s.stage == v.stage && matchIdx < 0)
+								matchIdx = static_cast<int>(i);
+							if (s.seq != req.seq && s.stage == v.stage && priorSameStage < 0)
+								priorSameStage = static_cast<int>(i);
+						}
+						if (matchIdx >= 0)
+						{
+							const PoleStream& s = st.streams[size_t(matchIdx)];
+							targetSlot = static_cast<size_t>(matchIdx);
+							if (s.seq + 1 != req.seq)
+								resetWhy = "frame gap (last frame " + std::to_string(s.seq) + ", now " + std::to_string(req.seq)
+									+ "); the surround restarts unsmoothed";
+							else if (s.prev && s.prev->product.light != nullptr && s.prev->product.gw == cp->gw
+								&& s.prev->product.gh == cp->gh)
+								prev = s.prev;
+						}
+						else if (priorSameStage >= 0)
+						{
+							const PoleStream& ref = st.streams[size_t(priorSameStage)];
+							targetSlot = static_cast<size_t>(priorSameStage);
+							if (!SameRect(ref.rect, rect))
+								resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
+							else if (ref.seq + 1 != req.seq)
+								resetWhy = "frame gap (last frame " + std::to_string(ref.seq) + ", now " + std::to_string(req.seq)
+									+ "); the surround restarts unsmoothed";
+						}
+						else if (!hasSameSeq && firstActive >= 0)
+						{
+							const PoleStream& ref = st.streams[size_t(firstActive)];
+							clearAllSlots = true;
+							targetSlot = 0;
+							if (!SameRect(ref.rect, rect))
+								resetWhy = "the active rect changed; the surround restarts unsmoothed for the new rect";
+							else if (ref.stage != v.stage)
+								resetWhy = "the plane stage changed; the surround restarts unsmoothed";
+							else if (ref.seq + 1 != req.seq)
+								resetWhy = "frame gap (last frame " + std::to_string(ref.seq) + ", now " + std::to_string(req.seq)
+									+ "); the surround restarts unsmoothed";
+						}
+						else
+						{
+							// Concurrent multi-variant in the same frame `req.seq`: allocate a free or oldest non-current slot.
+							int freeIdx = -1;
+							int oldestNonCur = -1;
+							for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+							{
+								if (!st.streams[i].active)
+								{
+									freeIdx = static_cast<int>(i);
+									break;
+								}
+								if (st.streams[i].seq != req.seq
+									&& (oldestNonCur < 0 || st.streams[i].seq < st.streams[size_t(oldestNonCur)].seq))
+									oldestNonCur = static_cast<int>(i);
+							}
+							targetSlot = freeIdx >= 0 ? static_cast<size_t>(freeIdx)
+								: (oldestNonCur >= 0 ? static_cast<size_t>(oldestNonCur) : size_t(0));
+						}
+					}
 				}
 				VpLaneProducts::LightLevelKernel::CropRun run;
 				run.dispatch = static_cast<pl_dispatch>(req.gpu->Dispatch());
@@ -193,6 +314,25 @@ namespace Vpv
 				{
 					std::lock_guard<std::mutex> g(StateMutex());
 					HostState& st = States()[req.host];
+					if (clearAllSlots)
+					{
+						for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+							st.streams[i] = PoleStream{};
+					}
+					else
+					{
+						for (size_t i = 0; i < HostState::kMaxStreams; ++i)
+							if (st.streams[i].active && i != targetSlot && req.seq > 1 && st.streams[i].seq + 1 < req.seq)
+								st.streams[i] = PoleStream{};
+					}
+					PoleStream& dst = st.streams[targetSlot];
+					dst.active = true;
+					dst.rect = rect;
+					dst.seq = req.seq;
+					dst.epoch = memoEpoch;
+					dst.stage = v.stage;
+					dst.prev = held;
+					dst.gpu = gpuKey;
 					st.have = true;
 					st.rect = rect;
 					st.seq = req.seq;
@@ -204,8 +344,10 @@ namespace Vpv
 					{
 						st.resetWhy = resetWhy;
 						++st.resets;
+						st.lastResetSeq = req.seq;
+						st.haveLastResetSeq = true;
 					}
-					else if (prev)
+					else if (prev && (!st.haveLastResetSeq || st.lastResetSeq != req.seq))
 						st.resetWhy.clear();
 				}
 				out.gpu.resource = &held->product;

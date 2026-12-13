@@ -6,6 +6,8 @@
   "status": "built",
   "code_location": "migrated",
   "live_files": [
+    "src/VP-V/modules/repair/texture_restore/CrossfadeMix.cpp",
+    "src/VP-V/modules/repair/texture_restore/CrossfadeMix.h",
     "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
     "src/VP-V/modules/repair/texture_restore/DetailPulse.h",
     "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",

@@ -214,7 +214,7 @@ if (acc.z > 0.0) {
     vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
-    if (!(f.z > trust_min))
+    if (!(((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u) && (f.z > trust_min)))
         acc.w = acc.z;
 }
 #endif
@@ -465,6 +465,7 @@ for (int q = 0; q < 4; q++) {
             delta = clamp(y0 + delta, y_lo, y_hi) - y0;
         }
 #endif
+        if ((floatBitsToUint(delta) & 0x7f800000u) == 0x7f800000u) delta = 0.0;
         // Added to the source sample itself: a gain of 1 gives it back exactly.
 #ifdef DP_RGB
         // The same delta on R, G and B: the luma moves by it, Cb and Cr stay.
@@ -606,11 +607,17 @@ shared float sm[O_SLOW + HL * HL];
 // The low band around the half block qb (and a one-texel border), from the low pass.
 void low_fetch(ivec2 qb, ivec2 hhi, int n)
 {
+#if defined(LOW_NORMALISED) && defined(PICT)
+    ivec2 hlo = clamp((ivec2(pic_rect.xy) + ivec2(1)) / 2, ivec2(0), hhi);
+    ivec2 hhi_pic = clamp((ivec2(pic_rect.zw) + ivec2(1)) / 2 - ivec2(1), hlo, hhi);
+#endif
     for (int i = int(gl_LocalInvocationIndex); i < n; i += 256)
-#ifdef LOW_NORMALISED
-        sm[O_SLOW + i] = code_scale * texelFetch(low_in, clamp(qb - ivec2(1) + ivec2(i % HL, i / HL), ivec2(0), hhi), 0).r;
+#if defined(LOW_NORMALISED) && defined(PICT)
+        sm[O_SLOW + i] = dp_finite(code_scale * texelFetch(low_in, clamp(qb - ivec2(1) + ivec2(i % HL, i / HL), hlo, hhi_pic), 0).r);
+#elif defined(LOW_NORMALISED)
+        sm[O_SLOW + i] = dp_finite(code_scale * texelFetch(low_in, clamp(qb - ivec2(1) + ivec2(i % HL, i / HL), ivec2(0), hhi), 0).r);
 #else
-        sm[O_SLOW + i] = texelFetch(low_in, clamp(qb - ivec2(1) + ivec2(i % HL, i / HL), ivec2(0), hhi), 0).r;
+        sm[O_SLOW + i] = dp_finite(texelFetch(low_in, clamp(qb - ivec2(1) + ivec2(i % HL, i / HL), ivec2(0), hhi), 0).r);
 #endif
 }
 // The block's codes by quads.
@@ -691,7 +698,8 @@ for (int q = 0; q < 4; q++) {
 #ifdef FIELD
         // The de-judder's block under the centre of the pixel's 2 x 2 cell (as before).
         vec2 lp = vec2(origin + (o / 2) * 2 + ivec2(1)) * to_field;
-        if (!(texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z > trust_min))
+        float fz = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z;
+        if (!(((floatBitsToUint(fz) & 0x7f800000u) != 0x7f800000u) && (fz > trust_min)))
             untrusted = 1.0;
 #endif
         acc += vec4(d1 * d1, d2 * d2, 1.0, untrusted);
@@ -815,7 +823,8 @@ for (int q = 0; q < 4; q++) {
     ivec2 p = origin + o;
     if (p.x < sz.x && p.y < sz.y && PIC_IN(p)) {
         vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
-        if (!(texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z > trust_min))
+        float fz = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0).z;
+        if (!(((floatBitsToUint(fz) & 0x7f800000u) != 0x7f800000u) && (fz > trust_min)))
             acc_u += 1.0;
     }
 }
@@ -879,7 +888,7 @@ if (acc.z > 0.0) {
     vec2 lp = vec2(origin + lid * 2 + ivec2(1)) * to_field;
     ivec2 fs = textureSize(field, 0);
     vec4 f = texelFetch(field, clamp(ivec2(floor(lp / 16.0)), ivec2(0), fs - ivec2(1)), 0);
-    if (!(f.z > trust_min))
+    if (!(((floatBitsToUint(f.z) & 0x7f800000u) != 0x7f800000u) && (f.z > trust_min)))
         acc.w = acc.z;
 }
 #endif
@@ -916,14 +925,18 @@ if (li == 0u) {
             if (!(area > 0.0)) continue;
             ivec2 q = clamp(ivec2(bx, by), ivec2(0), p11_grid - ivec2(1));
             vec4 s2 = texelFetch(p11_s2, q, 0);
+            bool s2Ok = all(notEqual(floatBitsToUint(s2.xy) & uvec2(0x7f800000u), uvec2(0x7f800000u)));
 #ifdef HAVE_P11_S4
-            if (texelFetch(p11_s4, q, 0).w >= 0.0) {
+            float nb = texelFetch(p11_s4, q, 0).w;
+            if (s2Ok && ((floatBitsToUint(nb) & 0x7f800000u) != 0x7f800000u) && nb >= 0.0) {
                 e_acc += area * max(s2.xy, vec2(0.0));
                 a_acc += area;
             }
 #else
-            e_acc += area * max(s2.xy, vec2(0.0));
-            a_acc += area;
+            if (s2Ok) {
+                e_acc += area * max(s2.xy, vec2(0.0));
+                a_acc += area;
+            }
 #endif
         }
     }
@@ -1150,7 +1163,7 @@ for (int q = 0; q < 4; q++) {
 			if (pass >= 0 && pass < 4)
 			{
 				std::lock_guard<std::mutex> lock(g_timersMutex);
-				if (g_timers.gpu && (!activeGpu || g_timers.gpu == activeGpu))
+				if (g_timers.gpu && activeGpu && g_timers.gpu == activeGpu)
 				{
 					g_timers.Drain();
 					timer = g_timers.timer[pass];
@@ -1345,6 +1358,7 @@ for (int q = 0; q < 4; q++) {
 
 		struct Constants
 		{
+			pl_gpu activeGpu = nullptr;
 			Geometry geometry;
 			int r1 = 0, gpR = 0;
 			int tilesX = 0, tilesY = 0;
@@ -1423,12 +1437,19 @@ for (int q = 0; q < 4; q++) {
 			return -1;
 		}
 
-		void Prepare(pl_tex luma, const Params& params, Constants& c, const pl_frame* frame)
+		void Prepare(pl_tex luma, const Params& params, Constants& c, const pl_frame* frame, pl_gpu gpu = nullptr)
 		{
+			c.activeGpu = gpu;
 			c.localClamp = params.localExtremaClamp;
 			c.geometry.w = luma->params.w;
 			c.geometry.h = luma->params.h;
-			c.geometry.scale = Scale(params.planeLines > 0.0 ? params.planeLines : luma->params.h);
+			c.geometry.scale = Scale((std::isfinite(params.planeLines) && params.planeLines > 0.0) ? params.planeLines : luma->params.h);
+			while (!params.fast && gpu && gpu->glsl.max_shmem_size && c.geometry.scale > 1.0)
+			{
+				const int a = kTilePx + 2 * FineRadius(c.geometry.scale), b = 18 + 2 * GrainPreserve::LowRadius(WideSigma(c.geometry.scale));
+				if (sizeof(float) * (a * a + a * kTilePx + 18 * 18 + 1024 + b * b + b * 18 + 9) <= gpu->glsl.max_shmem_size) break;
+				c.geometry.scale = (std::max)(1.0, c.geometry.scale - 0.25);
+			}
 			c.headers = CachedHeadersFor(c.geometry.scale, luma->params.format->gatherable);
 			c.r1 = c.headers->r1;
 			c.gpR = c.headers->gpR;
@@ -1444,8 +1465,9 @@ for (int q = 0; q < 4; q++) {
 			c.lowTilesX = (c.halfW + kLowTile - 1) / kLowTile;
 			c.lowTilesY = (c.halfH + kLowTile - 1) / kLowTile;
 			// One code of the signal in the plane texture's normalised units (shared VpvGpu::CodeUnit).
+			const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));
 			const bool isFloat = luma->params.format->type == PL_FMT_FLOAT;
-			const double codeUnit = VpvGpu::CodeUnit(luma, frame ? frame->repr.bits : pl_bit_encoding{}, params.colorDepth);
+			const double codeUnit = VpvGpu::CodeUnit(luma, frame ? frame->repr.bits : pl_bit_encoding{}, safeDepth);
 			c.codeScale = static_cast<float>(1.0 / codeUnit);
 			int bounds[4];
 			c.pict = PictureBounds(params.picture, c.geometry.w, c.geometry.h, bounds);
@@ -1463,7 +1485,7 @@ for (int q = 0; q < 4; q++) {
 					enum pl_color_levels levels = params.codeLevels;
 					if (levels == PL_COLOR_LEVELS_UNKNOWN)
 						levels = pl_color_levels_guess(&frame->repr);
-					const double step = std::pow(2.0, params.colorDepth - 8);
+					const double step = std::pow(2.0, safeDepth - 8);
 					if (levels == PL_COLOR_LEVELS_LIMITED)
 					{
 						c.lumaMul = static_cast<float>(219.0 * step);
@@ -1471,7 +1493,7 @@ for (int q = 0; q < 4; q++) {
 					}
 					else
 					{
-						c.lumaMul = static_cast<float>(std::pow(2.0, params.colorDepth) - 1.0);
+						c.lumaMul = static_cast<float>(std::pow(2.0, safeDepth) - 1.0);
 						c.lumaAdd = 0.0f;
 					}
 				}
@@ -1526,7 +1548,7 @@ for (int q = 0; q < 4; q++) {
 			const int nv = CodeVars(c, v);
 			const int defIdx = (c.rgb ? 1 : 0) | (c.pict ? 2 : 0);
 			if (!Compute(dispatch, "VideoProcessor detail pulse: low band", c.headers->lowPassHeader[defIdx], LOW_BODY_FAST, d, 2, v, nv,
-				c.lowShmem, c.lowTilesX, c.lowTilesY, timed ? 3 : -1))
+				c.lowShmem, c.lowTilesX, c.lowTilesY, timed ? 3 : -1, c.activeGpu))
 			{
 				error = "the low band pass failed";
 				return false;
@@ -1766,16 +1788,17 @@ for (int q = 0; q < 4; q++) {
 			const bool haveP11S4 = useP11 && p11Tex->s4 != nullptr;
 			const bool useField = !ahead && params.field != nullptr;
 			const bool usePrev = !ahead && prevStats != nullptr;
-			const float toField[2] = {
-				static_cast<float>(params.fieldScaleX > 0.0 ? params.fieldScaleX : params.fieldScale),
-				static_cast<float>(params.fieldScale) };
+			const double fsY = (std::isfinite(params.fieldScale) && params.fieldScale > 0.0) ? params.fieldScale : 1.0;
+			const double fsX = (std::isfinite(params.fieldScaleX) && params.fieldScaleX > 0.0) ? params.fieldScaleX : fsY;
+			const float toField[2] = { static_cast<float>(fsX), static_cast<float>(fsY) };
 			const float trustMin = static_cast<float>(kTrustMin);
 			const float untrustedShare = static_cast<float>(kVetoUntrustedShare);
-			const float vetoCodes = static_cast<float>(VetoCodes(params.bitrateQuality, params.colorDepth));
+			const int safeDepth = (std::max)(8, (std::min)(16, params.colorDepth));
+			const float vetoCodes = static_cast<float>(VetoCodes(params.bitrateQuality, safeDepth));
 			const float energyJump = static_cast<float>(kTileEnergyJump);
 			const bool p11Cropped = useP11 && p11Crop != nullptr && p11Crop->crop;
 			const int p11Grid[2] = { useP11 ? p11Tex->s2->params.w : 0, useP11 ? p11Tex->s2->params.h : 0 };
-			const float p11CodeScale2 = static_cast<float>(std::pow(2.0, 2 * (params.colorDepth - 10)));
+			const float p11CodeScale2 = static_cast<float>(std::pow(2.0, 2 * (safeDepth - 10)));
 			{
 				pl_shader_desc d[8];
 				int nd = 0;
@@ -1812,14 +1835,14 @@ for (int q = 0; q < 4; q++) {
 					c.rgb, c.pict, fast, lowNormalised, ahead, usePrev, useField, useP11, haveP11S4);
 				const char* body = p11Cropped ? P11CropMeasureBody() : (useP11 ? P11_MEASURE_BODY : (fast ? FAST_MEASURE_BODY : MEASURE_BODY));
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: measure (look-ahead)" : "VideoProcessor detail pulse: measure",
-					*header, body, d, nd, v, nv, fast ? c.fastShmem : MeasureShmem(c), c.tilesX, c.tilesY, ahead ? -1 : 0))
+					*header, body, d, nd, v, nv, fast ? c.fastShmem : MeasureShmem(c), c.tilesX, c.tilesY, ahead ? -1 : 0, c.activeGpu))
 				{
 					error = "the measure pass failed";
 					return false;
 				}
 			}
 			{
-				const float floorEnergy = static_cast<float>(FloorEnergy(params.colorDepth));
+				const float floorEnergy = static_cast<float>(FloorEnergy(safeDepth));
 				const float winsorise = static_cast<float>(kWinsorise);
 				const float decay = static_cast<float>(DecayPerFrame(params.sourceHz));
 				const float deadZone = static_cast<float>(kDeadZone);
@@ -1855,7 +1878,7 @@ for (int q = 0; q < 4; q++) {
 					{ pl_var_int("ahead_valid"), &aheadOn, true },
 					{ pl_var_float("fade_keep2"), &fadeKeep2, true } };
 				if (!Compute(dispatch, ahead ? "VideoProcessor detail pulse: reduce (look-ahead)" : "VideoProcessor detail pulse: reduce",
-					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 16, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1))
+					ReduceHeaderFor(ahead, useField), REDUCE_BODY, d, 3, v, 16, sizeof(float) * 1024, 1, 1, ahead ? -1 : 1, c.activeGpu))
 				{
 					error = "the reduce pass failed";
 					return false;
@@ -1885,7 +1908,7 @@ for (int q = 0; q < 4; q++) {
 				c.rgb, c.pict, fast, lowNormalised, tileRatio != nullptr, c.localClamp);
 			const size_t shmem = fast ? c.fastShmem : c.bandShmem + sizeof(float) * 9;
 			if (!Compute(dispatch, tileRatio ? "VideoProcessor detail pulse: apply (other geometry)" : "VideoProcessor detail pulse: apply",
-				*header, fast ? FAST_APPLY_BODY : APPLY_BODY, d, nd, v, nv, shmem, c.tilesX, c.tilesY, tileRatio ? -1 : 2))
+				*header, fast ? FAST_APPLY_BODY : APPLY_BODY, d, nd, v, nv, shmem, c.tilesX, c.tilesY, tileRatio ? -1 : 2, c.activeGpu))
 			{
 				error = "the apply pass failed";
 				return false;
@@ -1897,7 +1920,7 @@ for (int q = 0; q < 4; q++) {
 	void SetPassTimers(pl_gpu gpu, bool on)
 	{
 		std::lock_guard<std::mutex> lock(g_timersMutex);
-		if (g_timers.gpu && (!gpu || g_timers.gpu == gpu))
+		if (g_timers.gpu)
 			for (pl_timer& t : g_timers.timer)
 				if (t) pl_timer_destroy(g_timers.gpu, &t);
 		g_timers = PassTimers();
@@ -2029,7 +2052,7 @@ for (int q = 0; q < 4; q++) {
 		Impl& m = *impl;
 		m.ownerGpu = gpu;
 		Constants c;
-		Prepare(luma, params, c, &source);
+		Prepare(luma, params, c, &source, gpu);
 		if (!c.rgb)
 			m.codeScale = c.codeScale;
 		const bool sameGeometry = m.decided && c.geometry == m.geometry;
@@ -2037,9 +2060,10 @@ for (int q = 0; q < 4; q++) {
 		const bool consecutive = sameGeometry && m.lastSequence != 0 && params.sequence == m.lastSequence + 1;
 		VpSkeleton::AcquireResult memoBand;
 		pl_tex memoLowTex = nullptr;
+		if (!repeat)
 		{
 			std::string why;
-			if (TryAcquireBandMemo(params, params.sequence, c, luma, repeat, upstreamModified, memoBand, memoLowTex, why))
+			if (TryAcquireBandMemo(params, params.sequence, c, luma, false, upstreamModified, memoBand, memoLowTex, why))
 			{
 				++bandMemoHits;
 				lastBandMemoFallback.clear();
@@ -2216,7 +2240,7 @@ for (int q = 0; q < 4; q++) {
 		}
 		Impl& m = *impl;
 		Constants c;
-		Prepare(luma, params, c, &source);
+		Prepare(luma, params, c, &source, gpu);
 		if (!Ensure(gpu, m.outForeign, c.geometry.w, c.geometry.h, StorableLike(gpu, luma->params.format), true) ||
 			(params.fast && !Ensure(gpu, m.lowForeign, c.halfW, c.halfH, Float32(gpu, 1))))
 		{
@@ -2266,6 +2290,8 @@ for (int q = 0; q < 4; q++) {
 		}
 		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
 		{
+			std::lock_guard<std::mutex> lock(g_timersMutex);
+			g_timers.ForgetIfOwner(impl->ownerGpu);
 			delete impl;
 			impl = nullptr;
 		}
@@ -2274,7 +2300,7 @@ for (int q = 0; q < 4; q++) {
 		m.ownerGpu = gpu;
 		const pl_tex luma = measured.planes[0].texture;
 		Constants c;
-		Prepare(luma, params, c, &measured);
+		Prepare(luma, params, c, &measured, gpu);
 		VpSkeleton::AcquireResult memoBand;
 		pl_tex memoLowTex = nullptr;
 		{
@@ -2282,12 +2308,6 @@ for (int q = 0; q < 4; q++) {
 			if (TryAcquireBandMemo(params, sequence, c, luma, false, didDeband, memoBand, memoLowTex, why))
 			{
 				++bandMemoHits;
-				lastBandMemoFallback.clear();
-			}
-			else
-			{
-				++bandMemoFallbacks;
-				lastBandMemoFallback = why;
 			}
 		}
 		const bool lowFromMemo = memoLowTex != nullptr;
@@ -2308,16 +2328,6 @@ for (int q = 0; q < 4; q++) {
 			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, didDeband, memoP11, p11Tex, p11Block, p11Crop, p11Why))
 			{
 				++p11EnergyHits;
-				lastP11EnergyFallback.clear();
-				lastP11CropNote = p11Crop.note;
-					lastP11CropBandsMissing = p11Crop.bandsMissing;
-			}
-			else
-			{
-				++p11EnergyFallbacks;
-				lastP11EnergyFallback = p11Why;
-				lastP11CropNote = p11Crop.bandsMissing ? p11Crop.note : std::string();
-				lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 		}
 		m.aheadSequence = 0;
@@ -2343,6 +2353,8 @@ for (int q = 0; q < 4; q++) {
 		}
 		if (impl && impl->ownerGpu && impl->ownerGpu != gpu)
 		{
+			std::lock_guard<std::mutex> lock(g_timersMutex);
+			g_timers.ForgetIfOwner(impl->ownerGpu);
 			delete impl;
 			impl = nullptr;
 		}
@@ -2357,7 +2369,7 @@ for (int q = 0; q < 4; q++) {
 			return false;
 		}
 		Constants c;
-		Prepare(luma, params, c, nullptr);
+		Prepare(luma, params, c, nullptr, gpu);
 		c.codeScale = m.codeScale;
 		VpSkeleton::AcquireResult memoBand;
 		pl_tex memoLowTex = nullptr;
@@ -2366,12 +2378,6 @@ for (int q = 0; q < 4; q++) {
 			if (TryAcquireBandMemo(params, sequence, c, luma, false, false, memoBand, memoLowTex, why))
 			{
 				++bandMemoHits;
-				lastBandMemoFallback.clear();
-			}
-			else
-			{
-				++bandMemoFallbacks;
-				lastBandMemoFallback = why;
 			}
 		}
 		const bool lowFromMemo = memoLowTex != nullptr;
@@ -2392,16 +2398,6 @@ for (int q = 0; q < 4; q++) {
 			if (TryAcquireP11BandEnergies(params, sequence, c, luma, false, false, memoP11, p11Tex, p11Block, p11Crop, p11Why))
 			{
 				++p11EnergyHits;
-				lastP11EnergyFallback.clear();
-				lastP11CropNote = p11Crop.note;
-					lastP11CropBandsMissing = p11Crop.bandsMissing;
-			}
-			else
-			{
-				++p11EnergyFallbacks;
-				lastP11EnergyFallback = p11Why;
-				lastP11CropNote = p11Crop.bandsMissing ? p11Crop.note : std::string();
-				lastP11CropBandsMissing = p11Crop.bandsMissing;
 			}
 		}
 		m.aheadSequence = 0;

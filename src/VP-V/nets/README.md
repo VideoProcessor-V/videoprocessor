@@ -267,8 +267,7 @@ tested on a headless D3D11 device against the CPU reference.
      - convert first (`FullToLimited`, or `kLumaFromRgbPass` with `vp_range_scale` 876/1023 and
        `vp_range_offset` 64/1023);
      - run A;
-     - add the delta with `kRgbLumaDeltaPass`, `vp_delta_scale` = 1023/876;
-     - no clamp anywhere (BTB/WTW kept);
+     - add the delta with `kRgbLumaDeltaPass`, `vp_delta_scale` = 1023/876 (`vp_clamp_unit` = 0 on float targets so BTB/WTW is kept; `vp_clamp_unit` = 1 when writing a `[0, 1]` UNORM RGB target so scalar gamut-headroom clamping preserves `C_i - Y'` without per-channel hue twist);
    - choose A_motion or A_single with `ChooseRepairVariant`.
    - C is dropped from the design; leave it bypassed.
 4. **POST_KERNEL call site (D).** In AdaptiveDownscale's blend hook:

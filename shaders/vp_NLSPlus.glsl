@@ -33,6 +33,20 @@
 //!MAXIMUM 1.0
 1.0
 
+//!PARAM active_lo
+//!DESC Normalized active-picture lower bound on the primary correction axis (0..1)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+0.0
+
+//!PARAM active_hi
+//!DESC Normalized active-picture upper bound on the primary correction axis (0..1)
+//!TYPE DYNAMIC float
+//!MINIMUM 0.0
+//!MAXIMUM 1.0
+1.0
+
 //!HOOK MAIN
 //!BIND HOOKED
 //!DESC VideoProcessor NLS+ Balanced Stretch
@@ -104,9 +118,44 @@ float nls_catmull(float x)
 
 // pos: normalised sample position; slope: the map's local slope per axis
 // (output texel to source texels); warped: the axes the map moves.
-vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped)
+vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, bvec2 active_axis, vec2 active_range)
 {
     ivec2 hi = ivec2(HOOKED_size) - ivec2(1);
+    ivec2 lim = ivec2(0);
+    if (active_range.y > active_range.x) {
+        if (active_axis.x) {
+            int lim_x = clamp(int(floor(active_range.x * HOOKED_size.x + 0.5)), 0, hi.x);
+            int hi_x = min(int(floor(active_range.y * HOOKED_size.x + 0.5)) - 1, hi.x);
+            if (hi_x >= lim_x) {
+                float snap_lo_x = float(lim_x) / HOOKED_size.x;
+                float snap_hi_x = float(hi_x + 1) / HOOKED_size.x;
+                if (pos.x >= snap_lo_x && pos.x <= snap_hi_x) {
+                    lim.x = lim_x;
+                    hi.x = hi_x;
+                } else if (pos.x < snap_lo_x && lim_x > 0) {
+                    hi.x = min(hi.x, lim_x - 1);
+                } else if (pos.x > snap_hi_x && hi_x + 1 <= hi.x) {
+                    lim.x = max(lim.x, hi_x + 1);
+                }
+            }
+        }
+        if (active_axis.y) {
+            int lim_y = clamp(int(floor(active_range.x * HOOKED_size.y + 0.5)), 0, hi.y);
+            int hi_y = min(int(floor(active_range.y * HOOKED_size.y + 0.5)) - 1, hi.y);
+            if (hi_y >= lim_y) {
+                float snap_lo_y = float(lim_y) / HOOKED_size.y;
+                float snap_hi_y = float(hi_y + 1) / HOOKED_size.y;
+                if (pos.y >= snap_lo_y && pos.y <= snap_hi_y) {
+                    lim.y = lim_y;
+                    hi.y = hi_y;
+                } else if (pos.y < snap_lo_y && lim_y > 0) {
+                    hi.y = min(hi.y, lim_y - 1);
+                } else if (pos.y > snap_hi_y && hi_y + 1 <= hi.y) {
+                    lim.y = max(lim.y, hi_y + 1);
+                }
+            }
+        }
+    }
     vec2 c = pos * HOOKED_size - vec2(0.5);   // texel centres at whole numbers
     vec2 sc = clamp(slope, vec2(1.0), vec2(2.0));
     // An axis the map does not move: its own texel, no filtering.
@@ -135,7 +184,7 @@ vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped)
                 break;
             int x = lo.x + i;
             float wx = warped.x ? nls_catmull((float(x) - c.x) / sc.x) : 1.0;
-            row += wx * texelFetch(HOOKED_raw, clamp(ivec2(x, y), ivec2(0), hi), 0);
+            row += wx * texelFetch(HOOKED_raw, clamp(ivec2(x, y), lim, hi), 0);
             rsum += wx;
         }
         acc += wy * row;
@@ -205,5 +254,8 @@ vec4 hook()
                 vertical_center_protection) -
             nls_plus_map_coordinate(HOOKED_pos.y - h.y, y_scale, curve, geometry,
                 vertical_center_protection)) / HOOKED_pt.y);
-    return nls_sample(sample_pos, slope, bvec2(true, true));
+    bvec2 warped = bvec2(abs(x_scale - 1.0) > 1e-6, abs(y_scale - 1.0) > 1e-6);
+    bvec2 active_axis = bvec2(warped.x && !source_wider, warped.y && source_wider);
+    return nls_sample(sample_pos, slope, warped, active_axis,
+        vec2(clamp(active_lo, 0.0, 1.0), clamp(active_hi, 0.0, 1.0)));
 }

@@ -85,6 +85,10 @@ namespace HybridBlend
 	{
 		return "float hb_weight(float w_base, float e, float g, float m)\n"
 			"{\n"
+			"    if ((floatBitsToUint(w_base) & 0x7fffffffu) >= 0x7f800000u) w_base = 0.0;\n"
+			"    if ((floatBitsToUint(e) & 0x7fffffffu) >= 0x7f800000u) e = 0.0;\n"
+			"    if ((floatBitsToUint(g) & 0x7fffffffu) >= 0x7f800000u) g = 0.0;\n"
+			"    if ((floatBitsToUint(m) & 0x7fffffffu) >= 0x7f800000u) m = 0.0;\n"
 			"    float ec = clamp(e, 0.0, 1.0);\n"
 			"    float gc = clamp(g, 0.0, 1.0);\n"
 			"    float eg = 1.0 - (1.0 - ec) * (1.0 - gc);\n"
@@ -106,11 +110,16 @@ namespace HybridBlend
 		return R"GLSL(
 float hb_edge_ramp(float grad, float edge_lo, float edge_hi)
 {
-    if ((floatBitsToUint(grad) & 0x7fffffffu) >= 0x7f800000u)
+    if ((floatBitsToUint(grad) & 0x7fffffffu) >= 0x7f800000u ||
+        (floatBitsToUint(edge_lo) & 0x7fffffffu) >= 0x7f800000u ||
+        (floatBitsToUint(edge_hi) & 0x7fffffffu) >= 0x7f800000u)
         return 1.0;
     if (!(edge_hi > edge_lo))
         return grad < edge_lo ? 0.0 : 1.0;
-    float t = clamp((grad - edge_lo) / (edge_hi - edge_lo), 0.0, 1.0);
+    float span = edge_hi - edge_lo;
+    if ((floatBitsToUint(span) & 0x7fffffffu) >= 0x7f800000u)
+        return 1.0;
+    float t = clamp((grad - edge_lo) / span, 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
 )GLSL";
@@ -133,11 +142,13 @@ float hb_edge_ramp(float grad, float edge_lo, float edge_hi)
 		return R"GLSL(
 float hb_grain_block(float nb, float grain_lo, float grain_hi, float grain_floor, float energy_scale)
 {
-    if ((floatBitsToUint(nb) & 0x7fffffffu) >= 0x7f800000u || nb < 0.0)
-        return grain_floor;
+    float fl = ((floatBitsToUint(grain_floor) & 0x7fffffffu) >= 0x7f800000u) ? 0.0 : clamp(grain_floor, 0.0, 1.0);
+    if ((floatBitsToUint(nb) & 0x7fffffffu) >= 0x7f800000u || nb < 0.0 ||
+        (floatBitsToUint(energy_scale) & 0x7fffffffu) >= 0x7f800000u || energy_scale < 0.0)
+        return fl;
     float energy = sqrt(max(nb, 0.0)) * energy_scale;
     float r = hb_edge_ramp(energy, grain_lo, grain_hi);
-    return mix(grain_floor, 1.0, 1.0 - r);
+    return mix(fl, 1.0, 1.0 - r);
 }
 )GLSL";
 	}
@@ -498,7 +509,8 @@ float hb_physics_motion_factor(bool frame_ok, float v_eff, float disc, float con
     float sp = hb_phase_shimmer_survival(v_eff);
     float ss = hb_shutter_mtf_envelope(v_eff, shutter_duty, critical_freq);
     float d = max(disc, 0.0);
-    float so = 1.0 / (1.0 + d * d);
+    float d2 = d * d;
+    float so = !hb_phys_is_finite(d2) ? 0.0 : (1.0 / (1.0 + d2));
     return clamp(fl + (1.0 - fl) * c * sp * ss * so, 0.0, 1.0);
 }
 float hb_source_nyquist_gate(vec2 coded_ratio, float sharp_radius)

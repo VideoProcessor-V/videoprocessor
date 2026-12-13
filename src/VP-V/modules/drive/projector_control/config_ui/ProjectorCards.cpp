@@ -23,6 +23,7 @@
 
 #include <VP-V/modules/drive/led_compensation/LedDriveConfig.h>
 #include <VP-V/modules/drive/projector_control/ConnectionTest.h>
+#include <VP-V/modules/drive/projector_control/LedDriveArbiter.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
 
 #include <QCheckBox>
@@ -212,7 +213,9 @@ ProjectorCards::Connection ProjectorCards::BuildConnection()
             QStringLiteral("Testing… about 8 s"));
         struct Outcome { bool pass = false; bool refused = false; QString summary, details; };
         const auto outcome = std::make_shared<Outcome>();
-        QThread* worker = QThread::create([outcome, remote, rpcHost, rpcPort, configPath]
+        const auto cancelToken = std::make_shared<std::atomic<bool>>(false);
+        projectorTestCancel_ = cancelToken;
+        QThread* worker = QThread::create([outcome, remote, rpcHost, rpcPort, configPath, cancelToken]
         {
             // Ask a running VideoProcessor over RPC so VP can safely release the port
             // (or refuse while video plays); open locally only when VP is not running.
@@ -281,8 +284,10 @@ ProjectorCards::Connection ProjectorCards::BuildConnection()
                 outcome->summary = QStringLiteral("FAIL: could not read the configuration");
                 return;
             }
+            LedDrive::ConnectionTestPlan plan;
+            plan.cancel = cancelToken;
             const LedDrive::ConnectionTestResult result = LedDrive::RunConnectionTestOnNewConnection(
-                LedDrive::ReadProjectorConfig(config), [] { return LedDrive::CreateWin32SerialPort(); });
+                LedDrive::ReadProjectorConfig(config), LedDrive::ArbitratedSerialPortFactory(), plan);
             outcome->pass = result.pass;
             outcome->summary = QString::fromStdString(result.summary) +
                 QStringLiteral(" (tested by Config; VideoProcessor is not running)");
@@ -293,7 +298,7 @@ ProjectorCards::Connection ProjectorCards::BuildConnection()
         projectorTestThread_ = worker;
         connect(worker, &QThread::finished, this, [this, projector, worker, outcome, button, label]
         {
-            if (projectorTestThread_ == worker) projectorTestThread_.clear();
+            if (projectorTestThread_ == worker) { projectorTestThread_.clear(); projectorTestCancel_.reset(); }
             worker->deleteLater();
             // audit 2026-10-16: find the current page's controls by name when
             // the originals were rebuilt meanwhile.
@@ -435,10 +440,13 @@ QWidget* ProjectorCards::WrapAdvanced(QWidget* advancedProjector)
 void ProjectorCards::JoinTest()
 {
     // audit 2026-10-16: the RS-232 test may still run.
+    if (projectorTestCancel_)
+        projectorTestCancel_->store(true);
     if (projectorTestThread_)
     {
         projectorTestThread_->wait();
         projectorTestThread_.clear();
     }
+    projectorTestCancel_.reset();
 }
 }

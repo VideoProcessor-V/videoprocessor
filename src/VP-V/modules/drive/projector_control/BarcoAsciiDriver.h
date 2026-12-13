@@ -112,6 +112,8 @@ namespace LedDrive
 		bool stopping = false;
 		bool opened = false;
 		bool framingDowngraded = false;   // GEM-192: terminator: auto downgraded to unacknowledged script bytes
+		bool portLinkLost = false;        // T2-01: guarded by stateMutex, true while port is closed after link failure
+		int portWriteFailures = 0;        // T2-01: guarded by stateMutex
 		int pendingLight = -1;
 		int deviceLightMin = -1, deviceLightMax = -1; // queried device range; -1 = not queried
 		bool lightReplyRangeLogged = false; // bug hunt 39 #14: log once

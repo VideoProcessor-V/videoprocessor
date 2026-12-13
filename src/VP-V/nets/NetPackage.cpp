@@ -8,7 +8,6 @@
 #include <cctype>
 #include <cstdio>
 #include <fstream>
-#include <regex>
 #include <set>
 #include <sstream>
 
@@ -261,7 +260,9 @@ namespace VpNets
 				{
 					if (!paramValueSeen && !Trim(line).empty())
 					{
-						param->defaultValue = std::strtod(Trim(line).c_str(), nullptr);
+						double dv = 0.0;
+						Detail::ParseDoubleClassic(Trim(line), dv);
+						param->defaultValue = dv;
 						paramValueSeen = true;
 					}
 					continue;
@@ -299,8 +300,8 @@ namespace VpNets
 			if (block == Block::Param)
 			{
 				if (key == "TYPE") param->isInt = Contains(arg, "int");
-				else if (key == "MINIMUM") param->minimum = std::strtod(arg.c_str(), nullptr);
-				else if (key == "MAXIMUM") param->maximum = std::strtod(arg.c_str(), nullptr);
+				else if (key == "MINIMUM") { double mv = 0.0; Detail::ParseDoubleClassic(arg, mv); param->minimum = mv; }
+				else if (key == "MAXIMUM") { double mv = 0.0; Detail::ParseDoubleClassic(arg, mv); param->maximum = mv; }
 				else if (key == "DESC") {}
 				else return fail(ln, "unknown PARAM directive //!" + key);
 				continue;
@@ -332,7 +333,6 @@ namespace VpNets
 		std::set<std::string> saved;
 		std::vector<std::string> inputs;
 		auto addInput = [&](const std::string& n) { if (std::find(inputs.begin(), inputs.end(), n) == inputs.end()) inputs.push_back(n); };
-		static const std::regex texSample("[A-Za-z_][A-Za-z0-9_]*_tex\\(");
 		for (size_t i = 0; i < pkg.passes.size(); ++i)
 		{
 			const NetPass& p = pkg.passes[i];
@@ -347,7 +347,16 @@ namespace VpNets
 				if (saved.insert(p.save).second)
 					pkg.savedTextures.push_back(p.save);
 			}
-			if (std::regex_search(p.body, texSample)) pkg.contract.usesLinearSampling = true;
+			const std::string strippedBody = Detail::StripGlslComments(p.body);
+			const bool sameSizePass = p.width.empty() && p.height.empty();
+			for (size_t bi = 0; bi < p.binds.size(); ++bi)
+			{
+				if (Detail::BindingUsesLinearTex(strippedBody, p.binds[bi], sameSizePass && p.binds[bi] == "HOOKED"))
+				{
+					pkg.contract.usesLinearSampling = true;
+					break;
+				}
+			}
 			if (p.IsCompute()) pkg.contract.tileGated = true;
 			pkg.weightLiterals += CountFloatLiterals(p.body);
 		}

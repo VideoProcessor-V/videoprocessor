@@ -303,7 +303,14 @@ namespace LedDrive
 				out.histogram[std::min(static_cast<int>(code), HISTOGRAM_BINS - 1)] += 1;
 				out.sum += scaled;
 				out.blocks += 1;
-				out.maximum = std::max(out.maximum, scaled);
+				uint32_t peakScaled = scaled;
+				if (p11.blockMaxY != nullptr && std::isfinite(p11.blockMaxY[idx]))
+				{
+					const double maxSig = lookupTable(static_cast<double>(p11.blockMaxY[idx]));
+					const double maxCode = 16.0 + 219.0 * std::max(0.0, std::min(maxSig, 1.0));
+					peakScaled = std::max(peakScaled, static_cast<uint32_t>(maxCode * SUM_SCALE + 0.5));
+				}
+				out.maximum = std::max(out.maximum, peakScaled);
 			}
 		}
 		if (out.blocks == 0)
@@ -404,13 +411,28 @@ namespace LedDrive
 			return;
 		const std::shared_ptr<const RawTransfer> current = module.CurrentRawTransfer();
 		const double boost = BoostExponentUnderAppearance(cachedConfig.gammaBoost, module.DisplayGamma(), module.BoostReplaced());
-		if (current != transfer || boost != boostedExponent)
+		const double knee = (std::max)(0.0, cachedConfig.gammaBoostKnee);
+		const double kneeWidth = (std::max)(1e-4, cachedConfig.gammaBoostKneeWidth);
+		if (current != transfer || boost != boostedExponent || knee != boostedKnee || kneeWidth != boostedKneeWidth)
 		{
 			transfer = current;
 			boostedExponent = boost;
+			boostedKnee = knee;
+			boostedKneeWidth = kneeWidth;
 			boosted.resize(transfer->size());
 			for (size_t i = 0; i < transfer->size(); ++i)
-				boosted[i] = static_cast<float>(std::pow(std::max(0.0f, (*transfer)[i]), boost));
+			{
+				const double s = std::max(0.0, static_cast<double>((*transfer)[i]));
+				double v = boost != 1.0 ? std::pow(s, boost) : s;
+				if (boost != 1.0 && knee > 0.0)
+				{
+					const double toe = (boost > 1.0) ? (s * std::pow(knee, boost - 1.0)) : s;
+					const double t = std::max(0.0, std::min(1.0, (s - knee) / kneeWidth));
+					const double w = t * t * (3.0 - 2.0 * t);
+					v = toe + (v - toe) * w;
+				}
+				boosted[i] = static_cast<float>(v);
+			}
 		}
 		RawMeasureOptions options;
 		{

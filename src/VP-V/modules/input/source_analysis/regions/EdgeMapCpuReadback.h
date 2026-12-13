@@ -170,9 +170,12 @@ for (int y = y0 + ly; y < y1; y += 16) {
     for (int x = x0 + lx; x < x1; x += 16) {
         if (x < rx0 || x >= rx1) continue;
         float v = texelFetch(em_src, ivec2(x, y), 0).r;
+        if ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) v = 0.0;
         float v2 = v * v;
+        float v4 = v2 * v2;
+        if ((floatBitsToUint(v4) & 0x7f800000u) == 0x7f800000u) { v2 = 0.0; v4 = 0.0; }
         a2 += v2;
-        a4 += v2 * v2;
+        a4 += v4;
     }
 }
 eb_s2[li] = a2;
@@ -547,7 +550,7 @@ if (li == 0u)
 					outReason = "edge_map CPU: readback in flight";
 					return false;
 				}
-				if (ring_->WasFailed(seq))
+				if (ring_->WasFailed(seq, epoch_))
 				{
 					outReason = "edge_map CPU: readback device failed";
 					return false;

@@ -13,6 +13,9 @@
 #include <QPointer>
 #include <QThread>
 
+#include <atomic>
+#include <memory>
+
 class QComboBox;
 class QDoubleSpinBox;
 class QFormLayout;
@@ -45,5 +48,6 @@ namespace Vpv
 
 	private:
 		QPointer<QThread> projectorTestThread_;
+		std::shared_ptr<std::atomic<bool>> projectorTestCancel_;
 	};
 }

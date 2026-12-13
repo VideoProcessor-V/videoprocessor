@@ -305,7 +305,11 @@ namespace LedDrive
 		// audit 2026-10-16: a failed write is retried; never in a tight loop,
 		// even with min_command_gap_ms 0.
 		if (!written) gap = std::max(gap, 200);
+		const bool linkDownNow = !port->IsOpen();
+		const int failuresNow = writeFailures;
 		std::lock_guard<std::mutex> guard(stateMutex);
+		portLinkLost = linkDownNow;
+		portWriteFailures = failuresNow;
 		// audit 2026-10-16: kept apart, so the script and sequence sends (no
 		// command gap) still keep it.
 		if (noReply) replyBackoffUntil = clock->Now() + milliseconds(2000);
@@ -454,6 +458,8 @@ namespace LedDrive
 		{
 			std::lock_guard<std::mutex> stateGuard(stateMutex);
 			framingDowngraded = false;   // GEM-192
+			portLinkLost = false;
+			portWriteFailures = 0;
 		}
 		if (!port || !port->Open(config.port, config.baud, error))
 		{
@@ -472,6 +478,8 @@ namespace LedDrive
 				shuttingDown = false;
 				shutdownOpenTried = false;   // audit 2026-10-16 / GEM-205
 				framingDowngraded = false;   // GEM-192
+				portLinkLost = false;
+				portWriteFailures = 0;
 			}
 			SelectFraming();
 			int minimum = 0, maximum = 0;
@@ -590,7 +598,7 @@ namespace LedDrive
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		if (!opened || shuttingDown) return;
-		pendingContrast = value;
+		pendingContrast = value < 0 ? -1 : std::max(0, std::min(100, value));
 		// audit 2026-10-16: a hold's -1 also stops a value the worker has
 		// already taken but not yet written (a newer value simply follows it).
 		if (value < 0)
@@ -630,7 +638,14 @@ namespace LedDrive
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		if (!opened || shuttingDown) return false;
-		sequence.assign(commands.begin(), commands.end());
+		sequence.clear();
+		for (const auto& cmd : commands)
+		{
+			int v = cmd.second;
+			if (cmd.first == "LPW1") v = Clamp(v);
+			else if (cmd.first == "CNTR") v = std::max(0, std::min(100, v));
+			sequence.emplace_back(cmd.first, v);
+		}
 		sequenceStepMs = std::max(1, stepMs);
 		sequenceNextAllowed = clock->Now();
 		wake.notify_one();
@@ -641,7 +656,14 @@ namespace LedDrive
 	{
 		std::lock_guard<std::mutex> guard(stateMutex);
 		if (!opened || shuttingDown) return false;
-		sequence.assign(commands.begin(), commands.end());
+		sequence.clear();
+		for (const auto& cmd : commands)
+		{
+			int v = cmd.second;
+			if (cmd.first == "LPW1") v = Clamp(v);
+			else if (cmd.first == "CNTR") v = std::max(0, std::min(100, v));
+			sequence.emplace_back(cmd.first, v);
+		}
 		sequenceStepMs = std::max(1, stepMs);
 		wake.notify_one();
 		return true;
@@ -670,6 +692,8 @@ namespace LedDrive
 			static_cast<int>(duration_cast<milliseconds>(steady_clock::now() - start).count())) : 0;
 		const bool light = mnemonic == "LPW1";
 		const bool contrast = mnemonic == "CNTR";
+		if (light) value = Clamp(value);
+		else if (contrast) value = std::max(0, std::min(100, value));
 		const bool ok = timeoutMs > 0 ?
 			BoundedTransactLocked(Format(mnemonic.c_str(), std::to_string(value)), mnemonic.c_str(), nullptr,
 				left, light ? value : -1, contrast ? value : -1) :
@@ -722,6 +746,7 @@ namespace LedDrive
 			std::lock_guard<std::mutex> guard(stateMutex);
 			if (!opened || shuttingDown) return false;
 			if (light) sent = Clamp(value);
+			else if (contrast) sent = std::max(0, std::min(100, value));
 		}
 		std::lock_guard<std::timed_mutex> lock(portMutex);
 		{
@@ -829,6 +854,7 @@ namespace LedDrive
 
 	bool BarcoAsciiDriver::SetContrast(int value)
 	{
+		value = std::max(0, std::min(100, value));
 		{
 			std::lock_guard<std::mutex> stateGuard(stateMutex);
 			if (!opened) return false;
@@ -884,8 +910,13 @@ namespace LedDrive
 							skip = shuttingDown;
 						}
 						if (!skip)
-							Transact(Format(command.first.c_str(), std::to_string(command.second)),
+						{
+							int val = command.second;
+							if (command.first == "LPW1") val = Clamp(val);
+							else if (command.first == "CNTR") val = std::max(0, std::min(100, val));
+							Transact(Format(command.first.c_str(), std::to_string(val)),
 								command.first.c_str(), nullptr, config.ackTimeoutMs, -1, -1, true);
+						}
 					}
 					lock.lock();
 					sequenceInFlight = false;
@@ -1052,6 +1083,8 @@ namespace LedDrive
 			opened = false;
 			pendingLight = -1;
 			pendingContrast = -1;
+			portLinkLost = false;
+			portWriteFailures = 0;
 		}
 		wake.notify_all();
 		gapWake.notify_all();   // audit 2026-10-16
@@ -1083,6 +1116,8 @@ namespace LedDrive
 		status.sequencesDone = sequencesDone;
 		status.framingDowngraded = framingDowngraded;   // GEM-192
 		status.lightGeneration = lightGeneration;
+		status.linkLost = portLinkLost;
+		status.consecutiveWriteFailures = portWriteFailures;
 		return status;
 	}
 }

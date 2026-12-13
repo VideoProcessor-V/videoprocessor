@@ -28,5 +28,5 @@
     ]
   },
   "fallback_when_missing": "Bypass = pass-through; shown under 'Fallbacks engaged'.",
-  "fallback_entry": "Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input)"
+  "fallback_entry": "Repair: bypassed (net fingerprint mismatch / missing weights / DV IPT input / GPU over budget)"
 }

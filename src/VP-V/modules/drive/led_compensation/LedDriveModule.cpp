@@ -433,6 +433,27 @@ namespace LedDrive
 		return std::string();
 	}
 
+	namespace
+	{
+		template <typename StatusT>
+		auto ReadDriverLinkLost(const StatusT& s, int) -> decltype(static_cast<bool>(s.linkLost))
+		{
+			return s.linkLost;
+		}
+		template <typename StatusT>
+		bool ReadDriverLinkLost(const StatusT&, long)
+		{
+			return false;
+		}
+		double SafeLedFractionValue(double fraction, const LedDriveConfig& cfg)
+		{
+			if (std::isfinite(fraction) && fraction > 0.0)
+				return (std::max)(fraction, 1e-4);
+			const double maxLevel = static_cast<double>((std::max)(1, cfg.ledCeiling));
+			return (std::min)(1.0, 1.0 / maxLevel);
+		}
+	}
+
 	void LedDriveModule::SyncDriverFallbacks(bool framingDowngraded) const
 	{
 		if (framingDowngraded)
@@ -453,16 +474,26 @@ namespace LedDrive
 	{
 		bool hasDriver = false;
 		bool framingDowngraded = false;
+		bool linkLost = false;
 		{
 			std::lock_guard<std::mutex> guard(mutex);
 			if (driver)
 			{
 				hasDriver = true;
-				framingDowngraded = driver->Status().framingDowngraded;
+				const DriverStatus st = driver->Status();
+				framingDowngraded = st.framingDowngraded;
+				linkLost = live && ReadDriverLinkLost(st, 0);
 			}
 		}
 		if (hasDriver)
+		{
 			SyncDriverFallbacks(framingDowngraded);
+			if (linkLost)
+				fallbacks.Engage(kLinkFallbackId,
+					"projector serial connection lost; picture gain neutralised while reconnecting");
+			else
+				fallbacks.Release(kLinkFallbackId);
+		}
 		fallbacks.EntriesInto(out);
 	}
 
@@ -1221,6 +1252,36 @@ namespace LedDrive
 			frameStatus = driver->Status();
 			haveFrameStatus = true;
 			const DriverStatus& status = frameStatus;
+			const bool nowLinkLost = live && ReadDriverLinkLost(status, 0);
+			if (nowLinkLost)
+			{
+				driverWasLinkLost = true;
+			}
+			else if (driverWasLinkLost)
+			{
+				driverWasLinkLost = false;
+				const int liveLight = status.lastSentLight >= 0 ? status.lastSentLight : modelledLevel;
+				const int liveCntr = status.lastSentContrast >= 0 ? status.lastSentContrast : 50;
+				compensator.Reset(liveLight);
+				seenSends = status.lightSends;
+				modelledLevel = liveLight;
+				commands.clear();
+				queuedLight = -1;
+				ledModel.Reset(LedFractionLocked(modelledLevel));
+				contrastCommands.clear();
+				seenContrastSends = status.contrastSends;
+				pairing.Reset(liveCntr);
+				pairing.SetCeiling(-1);
+				contrastModel.Reset(pairing.Light(liveCntr));
+				recovery.Stop();
+				pendingRecovery = false;
+				pendingRecoverySequence = 0;
+				pendingBrightCutSequence = 0;
+				pendingBrightCutCeiling = 1e9;
+				recoveryLimit = 1e9;
+				policy = ControllerOutput();
+				holding = false;
+			}
 			// led_landing_ms (review 2026-10-17): each lands its latency after
 			// the driver wrote it, in ms; off = by frames from this frame.
 			if (status.lightSends != seenSends && status.lastSentLight >= 0)
@@ -1297,7 +1358,7 @@ namespace LedDrive
 		if (holding && !policy.holdGain) holding = false;
 		if (policy.holdGain && !holding)
 		{
-			heldGain = CompensationGainForLed(1.0 / std::max(1e-6, ledModel.Value()), policy, contrastModel.Value());
+			heldGain = CompensationGainForLed(1.0 / SafeLedFractionValue(ledModel.Value(), led), policy, contrastModel.Value());
 			holding = true;
 		}
 		while (!predictions.empty() && predictions.begin()->first + PREDICTION_HISTORY < sequence)
@@ -1463,7 +1524,7 @@ namespace LedDrive
 					landingsScratch.clear();
 				const double cutLed = CntrPairLedFraction(led.cntrPairPredict, ledModel, landingsScratch,
 					CommandLeadMs(projector.cntrLatencyMs, frameAheadMs));
-				const int needCntr = pairing.NeedCntr(1.0 / std::max(1e-6, cutLed), std::max(1.0, cutCeiling));
+				const int needCntr = pairing.NeedCntr(1.0 / SafeLedFractionValue(cutLed, led), std::max(1.0, cutCeiling));
 				const int dump = std::min(pairing.DumpTarget(ledModel.Value(), cutCeiling, led.maxCutDip, cutLevel),
 					needCntr);
 				if (dump < pairing.Contrast())
@@ -1574,7 +1635,7 @@ namespace LedDrive
 					std::max(1.0, pendingRecoveryCeiling));
 				pairing.SetCeiling(std::min(pairing.Ceiling(), pairing.Contrast()));
 			}
-			contrastCommand = pairing.Update(1.0 / std::max(1e-6, pairedLed), headroom, limit);
+			contrastCommand = pairing.Update(1.0 / SafeLedFractionValue(pairedLed, led), headroom, limit);
 			if (contrastCommand >= 0) driver->SetContrastAsync(contrastCommand);
 		}
 		if (newBrightCut)
@@ -1741,6 +1802,13 @@ namespace LedDrive
 	CompensationGain LedDriveModule::GainLocked() const
 	{
 		CompensationGain current = gain;
+		const bool linkLost = live && driver && ReadDriverLinkLost(driver->Status(), 0);
+		if (linkLost)
+		{
+			current.active = false;
+			current.gain = 1.0;
+			return current;
+		}
 		// adaptive_gamma off (owner 2026-10-14): compensate still drives the
 		// LED and CNTR; only the picture's gain stays at 1 (audit 2026-10-14b).
 		if (compensating && applyGain && led.adaptiveGamma && !awaitingContrastReset)
@@ -1750,7 +1818,7 @@ namespace LedDrive
 			current.active = true;
 			current.domain = GainDomain::Linear;
 			current.gain = holding ? heldGain : std::min(recoveryLimit,
-				CompensationGainForLed(1.0 / std::max(1e-6, ledModel.Value()), policy, contrastModel.Value()));
+				CompensationGainForLed(1.0 / SafeLedFractionValue(ledModel.Value(), led), policy, contrastModel.Value()));
 		}
 		return current;
 	}
@@ -1764,7 +1832,7 @@ namespace LedDrive
 	bool LedDriveModule::DrivingProjector() const
 	{
 		std::lock_guard<std::mutex> guard(mutex);
-		return live;
+		return live && !(driver && ReadDriverLinkLost(driver->Status(), 0));
 	}
 
 	std::string LedDriveModule::RestoreStatus() const

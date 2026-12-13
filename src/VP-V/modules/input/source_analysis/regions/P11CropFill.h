@@ -172,7 +172,12 @@ namespace Vpv
 				       "ivec2 sz = imageSize(tap_out);\n"
 				       "if (p.x >= sz.x || p.y >= sz.y) return;\n"
 				       "vec4 t = texelFetch(rgb_src, p, 0);\n"
-				       "float y = rgb_w.x * t[rgb_c.x] + rgb_w.y * t[rgb_c.y] + rgb_w.z * t[rgb_c.z];\n"
+				       "float t0 = t[rgb_c.x], t1 = t[rgb_c.y], t2 = t[rgb_c.z];\n"
+				       "if ((floatBitsToUint(t0) & 0x7f800000u) == 0x7f800000u) t0 = 0.0;\n"
+				       "if ((floatBitsToUint(t1) & 0x7f800000u) == 0x7f800000u) t1 = 0.0;\n"
+				       "if ((floatBitsToUint(t2) & 0x7f800000u) == 0x7f800000u) t2 = 0.0;\n"
+				       "float y = rgb_w.x * t0 + rgb_w.y * t1 + rgb_w.z * t2;\n"
+				       "if ((floatBitsToUint(y) & 0x7f800000u) == 0x7f800000u) y = 0.0;\n"
 				       "float code = y * rgb_inv_cu;\n"
 				       "float tap = (rgb_full != 0) ? (64.0 + 876.0 * (code / rgb_max_code)) * (64.0 / 65535.0)\n"
 				       "                           : code * rgb_msb_mul / 65535.0;\n"
@@ -246,6 +251,13 @@ namespace Vpv
 				int sampleDepth = facts->repr.bits.sample_depth;
 				int colorDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
 				int bitShift = facts->repr.bits.bit_shift;
+				// The lane's own fast P13 tap eligibility: a plain 16-bit limited-range 8..12-bit YCbCr luma plane.
+				const bool fastP13Tap = !rgb && !facts->fullRange && luma->params.format != nullptr
+					&& luma->params.format->type == PL_FMT_UNORM && luma->params.format->num_components == 1
+					&& luma->params.format->component_depth[0] == 16 && (sampleDepth == 0 || sampleDepth == 16)
+					&& colorDepth >= 8 && colorDepth <= 12 && bitShift >= 0 && bitShift + colorDepth <= 16;
+				int yDepth = colorDepth;
+				double yCodeUnit = 0.0;
 				if (rgb)
 				{
 					if (luma->params.format == nullptr || luma->params.format->num_components < 3 || !luma->params.sampleable)
@@ -263,12 +275,25 @@ namespace Vpv
 						return Decline(out, "the RGB plane's code unit is unknown");
 					rgbHow = RgbLumaWeights(*facts, rgbWeights);
 				}
-				// The lane's own P13 tap eligibility (SkeletonModule's P13 lookup): a plain 16-bit limited-range YCbCr luma plane.
-				else if (facts->fullRange || luma->params.format == nullptr || luma->params.format->type != PL_FMT_UNORM
-					|| luma->params.format->num_components != 1 || luma->params.format->component_depth[0] != 16)
-					return Decline(out, "the source luma is not a 16-bit limited-range YCbCr plane (no tap can be built for it)");
-				if (!rgb && ((sampleDepth != 0 && sampleDepth != 16) || colorDepth < 8 || colorDepth > 12 || bitShift < 0 || bitShift + colorDepth > 16))
-					return Decline(out, "the source luma has a bit layout the tap pass does not unpack");
+				else if (!fastP13Tap)
+				{
+					if (luma->params.format == nullptr || luma->params.format->num_components < 1 || !luma->params.sampleable
+						|| (luma->params.format->type != PL_FMT_UNORM && luma->params.format->type != PL_FMT_FLOAT))
+						return Decline(out, "the source luma is not a sampleable UNORM or float YCbCr plane (no tap can be built for it)");
+					const int compDepth = luma->params.format->component_depth[0];
+					if (luma->params.format->type == PL_FMT_FLOAT)
+						yDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth : 10;
+					else
+						yDepth = facts->repr.bits.color_depth > 0 ? facts->repr.bits.color_depth
+							: (sampleDepth > 0 ? sampleDepth : (compDepth > 0 ? compDepth : 10));
+					if (yDepth < 8 || yDepth > 16)
+						return Decline(out, "the source luma colour depth is outside 8..16 bits (the tap's code axis)");
+					if (luma->params.format->type == PL_FMT_UNORM && (compDepth <= 0 || bitShift < 0 || bitShift + yDepth > compDepth))
+						return Decline(out, "the source luma has a bit layout the tap pass does not unpack");
+					yCodeUnit = VpvGpu::CodeUnit(luma, facts->repr.bits, yDepth);
+					if (!(yCodeUnit > 0.0))
+						return Decline(out, "the source luma plane's code unit is unknown");
+				}
 				const GrainSplit::Gpu::ActiveRect rect = RectOfSizedKey(v, w, h);
 				const int B = RegionEvidence::BlockSizeFor(h);
 				const int gw = CellsOf(rect.x1 - rect.x0, B), gh = CellsOf(rect.y1 - rect.y0, B);
@@ -278,7 +303,7 @@ namespace Vpv
 				pl_tex p10Blocks = nullptr;
 				int p10B = 0, p10Gw = 0, p10Gh = 0, p10Depth = 10;
 				{
-					const int depth = GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
+					const int depth = (!rgb && !fastP13Tap) ? yDepth : GrainSplit::LevelGpu::ColorDepthOf(facts->repr.bits);
 					const double p10Scale = GrainSplit::LevelGpu::ScaleForHeight(h);
 					const int p10Block = GrainSplit::Gpu::BlockFor(p10Scale);
 					// An RGB frame has no luma split: its P10 serves the components (plane 1..3), not the Y' grid, so no bands are bound (said below).
@@ -325,19 +350,32 @@ namespace Vpv
 				standShape.fmt = VpSkeleton::TexFormat::RGBA32F;
 				if (!req.gpu->Allocate(tapShape, tap, why) || !req.gpu->Allocate(standShape, stand, why))
 					return Decline(out, why);
-				if (rgb)
+				if (rgb || !fastP13Tap)
 				{
-					const float wv[3] = { float(rgbWeights[0]), float(rgbWeights[1]), float(rgbWeights[2]) };
-					const float invCu = static_cast<float>(1.0 / rgbCodeUnit);
-					const float maxCode = static_cast<float>(std::ldexp(1.0, colorDepth) - 1.0);
-					const float msbMul = static_cast<float>(std::ldexp(1.0, 16 - colorDepth));
+					const float wv[3] = {
+						rgb ? float(rgbWeights[0]) : 1.0f,
+						rgb ? float(rgbWeights[1]) : 0.0f,
+						rgb ? float(rgbWeights[2]) : 0.0f
+					};
+					const int yc[3] = {
+						rgb ? rgbComp[0] : 0,
+						rgb ? rgbComp[1] : 0,
+						rgb ? rgbComp[2] : 0
+					};
+					const int tapDepth = rgb ? colorDepth : yDepth;
+					const double tapCu = rgb ? rgbCodeUnit : yCodeUnit;
+					const float invCu = static_cast<float>(1.0 / tapCu);
+					const float maxCode = static_cast<float>(std::ldexp(1.0, tapDepth) - 1.0);
+					const float msbMul = static_cast<float>(std::ldexp(1.0, 16 - tapDepth));
 					const int fullRange = facts->fullRange ? 1 : 0;
 					const pl_shader_desc rd[2] = { VpvGpu::Sampled("rgb_src", luma), VpvGpu::Storage("tap_out", static_cast<pl_tex>(tap.resource)) };
-					const pl_shader_var rv[6] = { { pl_var_vec3("rgb_w"), wv, true }, { pl_var_ivec3("rgb_c"), rgbComp, true },
+					const pl_shader_var rv[6] = { { pl_var_vec3("rgb_w"), wv, true }, { pl_var_ivec3("rgb_c"), yc, true },
 						{ pl_var_float("rgb_inv_cu"), &invCu, true }, { pl_var_int("rgb_full"), &fullRange, true },
 						{ pl_var_float("rgb_max_code"), &maxCode, true }, { pl_var_float("rgb_msb_mul"), &msbMul, true } };
-					if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()), "VideoProcessor P11 RGB luma-equivalent tap", "", RgbTapBodyGlsl(), rd, 2, rv, 6, (w + 15) / 16, (h + 15) / 16))
-						return Decline(out, "the RGB luma-equivalent tap pass failed");
+					if (!VpvGpu::Pass(static_cast<pl_dispatch>(req.gpu->Dispatch()),
+							rgb ? "VideoProcessor P11 RGB luma-equivalent tap" : "VideoProcessor P11 YCbCr luma tap",
+							"", RgbTapBodyGlsl(), rd, 2, rv, 6, (w + 15) / 16, (h + 15) / 16))
+						return Decline(out, rgb ? "the RGB luma-equivalent tap pass failed" : "the tap pass failed");
 				}
 				else
 				{
@@ -362,12 +400,17 @@ namespace Vpv
 					bytes += term.bytes;
 				}
 				const int frame[2] = { w, h }, lo[2] = { rect.x0, rect.y0 }, hi[2] = { rect.x1, rect.y1 };
-				const int block = B, transfer = 0, haveSplit = p10Blocks != nullptr ? 1 : 0;
+				const int transfer = (facts->color.transfer == PL_COLOR_TRC_PQ) ? 1
+					: ((facts->color.transfer == PL_COLOR_TRC_HLG) ? 2 : 0);
+				const int block = B, haveSplit = p10Blocks != nullptr ? 1 : 0;
 				const int bandBlock = p10B > 0 ? p10B : 1, bandGrid[2] = { p10Gw > 0 ? p10Gw : 1, p10Gh > 0 ? p10Gh : 1 };
 				// Convert native p10Depth-bit P10 band energies / grain variance into the Q6 10-bit code^2 contract of P11
-				// (2^(2*(10 - p10Depth)): 16.0 on 8-bit, 1.0 on 10-bit [0 ULP], 1/16 on 12-bit — exact float32 powers of two).
-				const float bandEScale = (p10Blocks != nullptr && p10Depth != 10)
-					? static_cast<float>(std::ldexp(1.0, 2 * (10 - p10Depth)))
+				// (2^(2*(10 - p10Depth)) on limited range: 16.0 on 8-bit, 1.0 on 10-bit [0 ULP], 1/16 on 12-bit; (876/(2^D-1))^2 on full range).
+				const double codeToQ6 = facts->fullRange
+					? (876.0 / (std::ldexp(1.0, p10Depth) - 1.0))
+					: std::ldexp(1.0, 10 - p10Depth);
+				const float bandEScale = (p10Blocks != nullptr && (facts->fullRange || p10Depth != 10))
+					? static_cast<float>(codeToQ6 * codeToQ6)
 					: 1.0f;
 				const RegionEvidence::VisibilityParams vp;
 				const float vis[4] = { 100.0f, float(vp.displayPeakNits), float(vp.kneeShare), float(vp.weber) };

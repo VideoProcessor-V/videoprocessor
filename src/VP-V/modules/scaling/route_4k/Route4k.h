@@ -238,6 +238,8 @@ namespace Route4k
 		pl_tex motionMap[kMotionSlots] = {};
 		uint64_t motionSeq[kMotionSlots] = {};
 		bool motionValid[kMotionSlots] = {};
+		bool motionWasCut[kMotionSlots] = {};
+		pl_tex motionField[kMotionSlots] = {};
 		int activeMotionSlot = -1;
 		pl_tex motionState = nullptr;
 		pl_tex focusUploadTex = nullptr;

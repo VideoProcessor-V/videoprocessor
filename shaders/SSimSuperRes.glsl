@@ -30,7 +30,7 @@
 //!BIND HOOKED
 //!SAVE LOWRES
 //!HEIGHT NATIVE_CROPPED.h
-//!WHEN NATIVE_CROPPED.h OUTPUT.h <
+//!WHEN NATIVE_CROPPED.h OUTPUT.h < NATIVE_CROPPED.w OUTPUT.w < +
 //!COMPONENTS 4
 //!DESC SSSR Downscaling I
 
@@ -38,15 +38,16 @@
 
 #define offset      vec2(0,0)
 
-#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C))
+#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (x < 2.0 ? (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C) : 0.0))
 #define Kernel(x)   MN(0.334, 0.333, abs(x))
 #define taps        2.0
 
 #define Luma(rgb)   dot(rgb*rgb, vec3(0.2126, 0.7152, 0.0722))
 
 vec4 hook() {
-    float low  = ceil((HOOKED_pos - taps/input_size) * HOOKED_size - offset - 0.5)[axis];
-    float high = floor((HOOKED_pos + taps/input_size) * HOOKED_size - offset - 0.5)[axis];
+    float eff_sz = min(input_size[axis], HOOKED_size[axis]);
+    float low  = ceil((HOOKED_pos[axis] - taps/eff_sz) * HOOKED_size[axis] - offset[axis] - 0.5);
+    float high = floor((HOOKED_pos[axis] + taps/eff_sz) * HOOKED_size[axis] - offset[axis] - 0.5);
 
     float W = 0.0;
     vec4 avg = vec4(0);
@@ -55,7 +56,7 @@ vec4 hook() {
 
     for (float k = low; k <= high; k++) {
         pos[axis] = HOOKED_pt[axis] * (k - offset[axis] + 0.5);
-        float rel = (pos[axis] - HOOKED_pos[axis])*input_size[axis];
+        float rel = (pos[axis] - HOOKED_pos[axis])*eff_sz;
         float w = Kernel(rel);
 
         tex.rgb = textureLod(HOOKED_raw, pos, 0.0).rgb * HOOKED_mul;
@@ -73,7 +74,7 @@ vec4 hook() {
 //!SAVE LOWRES
 //!WIDTH NATIVE_CROPPED.w
 //!HEIGHT NATIVE_CROPPED.h
-//!WHEN NATIVE_CROPPED.w OUTPUT.w <
+//!WHEN NATIVE_CROPPED.h OUTPUT.h < NATIVE_CROPPED.w OUTPUT.w < +
 //!COMPONENTS 4
 //!DESC SSSR Downscaling II
 
@@ -81,15 +82,16 @@ vec4 hook() {
 
 #define offset      vec2(0,0)
 
-#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C))
+#define MN(B,C,x)   (x < 1.0 ? ((2.-1.5*B-(C))*x + (-3.+2.*B+C))*x*x + (1.-(B)/3.) : (x < 2.0 ? (((-(B)/6.-(C))*x + (B+5.*C))*x + (-2.*B-8.*C))*x+((4./3.)*B+4.*C) : 0.0))
 #define Kernel(x)   MN(0.334, 0.333, abs(x))
 #define taps        2.0
 
 #define Luma(rgb)   dot(rgb*rgb, vec3(0.2126, 0.7152, 0.0722))
 
 vec4 hook() {
-    float low  = ceil((LOWRES_pos - taps/input_size) * LOWRES_size - offset - 0.5)[axis];
-    float high = floor((LOWRES_pos + taps/input_size) * LOWRES_size - offset - 0.5)[axis];
+    float eff_sz = min(input_size[axis], LOWRES_size[axis]);
+    float low  = ceil((LOWRES_pos[axis] - taps/eff_sz) * LOWRES_size[axis] - offset[axis] - 0.5);
+    float high = floor((LOWRES_pos[axis] + taps/eff_sz) * LOWRES_size[axis] - offset[axis] - 0.5);
 
     float W = 0.0;
     vec4 avg = vec4(0);
@@ -98,7 +100,7 @@ vec4 hook() {
 
     for (float k = low; k <= high; k++) {
         pos[axis] = LOWRES_pt[axis] * (k - offset[axis] + 0.5);
-        float rel = (pos[axis] - LOWRES_pos[axis])*input_size[axis];
+        float rel = (pos[axis] - LOWRES_pos[axis])*eff_sz;
         float w = Kernel(rel);
 
         tex.rgb = textureLod(LOWRES_raw, pos, 0.0).rgb * LOWRES_mul;
@@ -117,7 +119,7 @@ vec4 hook() {
 //!SAVE var
 //!WIDTH NATIVE_CROPPED.w
 //!HEIGHT NATIVE_CROPPED.h
-//!WHEN NATIVE_CROPPED.h OUTPUT.h <
+//!WHEN NATIVE_CROPPED.h OUTPUT.h < NATIVE_CROPPED.w OUTPUT.w < +
 //!COMPONENTS 2
 //!DESC SSSR var
 
@@ -158,7 +160,7 @@ vec4 hook() {
 //!BIND PREKERNEL
 //!BIND LOWRES
 //!BIND var
-//!WHEN NATIVE_CROPPED.h OUTPUT.h <
+//!WHEN NATIVE_CROPPED.h OUTPUT.h < NATIVE_CROPPED.w OUTPUT.w < +
 //!DESC SSSR final pass
 
 #define oversharp   0.5
@@ -180,6 +182,10 @@ vec4 hook() {
 
 vec4 hook() {
     vec4 c0 = HOOKED_texOff(0);
+    if (vp_grain_strength > 0.5 && c0.a <= 0.0) {
+        c0.a = 1.0;
+        return c0;
+    }
 
     vec2 pos = HOOKED_pos * LOWRES_size - vec2(0.5);
     vec2 offset = pos - (even ? floor(pos) : round(pos));

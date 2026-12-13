@@ -28,7 +28,6 @@
     "src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp",
     "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h",
     "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.cpp",
-    "src/VP-V/modules/drive/led_compensation/tests/LedSdrLiftMethodsTests.cpp",
     "src/VP-V/modules/drive/led_compensation/config_ui"
   ],
   "forwarding_headers": [],

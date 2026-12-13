@@ -353,8 +353,10 @@ namespace LedDrive
 
 	std::string RateOrderError(const LedDriveConfig& config)
 	{
-		if (config.rateMinUp > config.rateMaxUp) return "needs rate_min_up <= rate_max_up";
-		if (config.rateMinDown > config.rateMaxDown) return "needs rate_min_down <= rate_max_down";
+		const double effMaxUp = config.rateMaxUp > 0.0 ? config.rateMaxUp : config.rateUp;
+		const double effMaxDown = config.rateMaxDown > 0.0 ? config.rateMaxDown : config.rateDown;
+		if (config.rateMinUp > effMaxUp) return "needs rate_min_up <= rate_max_up";
+		if (config.rateMinDown > effMaxDown) return "needs rate_min_down <= rate_max_down";
 		return {};
 	}
 
@@ -383,7 +385,7 @@ namespace LedDrive
 				return false;
 			if (led)
 			{
-				int ceiling = 255, floor = 100, floorBlack = 60;
+				int ceiling = 255, floor = 100, floorBlack = 60, floorReactive = 100;
 				std::string value;
 				if (config.TryGetString(section, "led_ceiling", value)) Detail::ParseInt(value, 1, 255, ceiling);
 				if (config.TryGetString(section, "led_floor", value)) Detail::ParseInt(value, 0, 255, floor);
@@ -391,6 +393,31 @@ namespace LedDrive
 				if (floor > ceiling || floorBlack > floor)
 				{
 					error = "[" + section + "] needs led_floor_black <= led_floor <= led_ceiling";
+					return false;
+				}
+				if (config.TryGetString(section, "led_floor_reactive", value))
+				{
+					Detail::ParseInt(value, 0, 255, floorReactive);
+					if (floorReactive > ceiling)
+					{
+						error = "[" + section + "] needs led_floor_reactive <= led_ceiling";
+						return false;
+					}
+				}
+				double recMin = 20.0, recMax = 400.0;
+				const bool hasRecMin = config.TryGetString(section, "recovery_rate_min", value) && Detail::ParseNumber(value, recMin);
+				const bool hasRecMax = config.TryGetString(section, "recovery_rate_max", value) && Detail::ParseNumber(value, recMax);
+				if ((hasRecMin || hasRecMax) && recMin > recMax)
+				{
+					error = "[" + section + "] needs recovery_rate_min <= recovery_rate_max";
+					return false;
+				}
+				double ansiLo = 0.01, ansiHi = 0.10;
+				const bool hasAnsiLo = config.TryGetString(section, "shadow_lift_ansi_ramp_lo", value) && Detail::ParseNumber(value, ansiLo);
+				const bool hasAnsiHi = config.TryGetString(section, "shadow_lift_ansi_ramp_hi", value) && Detail::ParseNumber(value, ansiHi);
+				if ((hasAnsiLo || hasAnsiHi) && ansiLo >= ansiHi)
+				{
+					error = "[" + section + "] needs shadow_lift_ansi_ramp_lo < shadow_lift_ansi_ramp_hi";
 					return false;
 				}
 				double areaSmall = 0.005, areaLarge = 0.05;
@@ -476,6 +503,31 @@ namespace LedDrive
 			{
 				error = "LED profile " + profilePath +
 					" with [led_drive.Default]: needs led_floor_black <= led_floor <= led_ceiling";
+				return false;
+			}
+			{
+				ConfigFile profileCfg;
+				std::string reactiveRaw;
+				const std::string mainSec = LedProfileSection(config);
+				const bool hasReactive = (!mainSec.empty() && config.TryGetString(mainSec, "led_floor_reactive", reactiveRaw)) ||
+					(profileCfg.Load(profilePath, ConfigFile::ReadPolicy::Fresh) &&
+					 !LedProfileSection(profileCfg).empty() &&
+					 profileCfg.TryGetString(LedProfileSection(profileCfg), "led_floor_reactive", reactiveRaw));
+				if (hasReactive && merged.ledFloorReactive > merged.ledCeiling)
+				{
+					error = "LED profile " + profilePath +
+						" with [led_drive.Default]: needs led_floor_reactive <= led_ceiling";
+					return false;
+				}
+			}
+			if (merged.recoveryRateMin > merged.recoveryRateMax)
+			{
+				error = "LED profile " + profilePath + ": needs recovery_rate_min <= recovery_rate_max";
+				return false;
+			}
+			if (merged.shadowLiftAnsiRampLo >= merged.shadowLiftAnsiRampHi)
+			{
+				error = "LED profile " + profilePath + ": needs shadow_lift_ansi_ramp_lo < shadow_lift_ansi_ramp_hi";
 				return false;
 			}
 			if (merged.ftbCustomFloor >= merged.ftbCustomStart)

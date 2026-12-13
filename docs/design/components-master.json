@@ -316,6 +316,19 @@
         "src/VP-V/modules/input/source_analysis/regions/tests/EdgeMapStageGpuParityTests.cpp",
         "src/VP-V/modules/input/source_analysis/regions/tests/EdgeMapReadbackWarpTests.cpp",
         "src/VP-V/modules/input/source_analysis/regions/README.md",
+        "src/VP-V/modules/input/source_analysis/regions/BusyEdge.h",
+        "src/VP-V/modules/input/source_analysis/regions/BusyEdgeGlsl.h",
+        "src/VP-V/modules/input/source_analysis/regions/EdgeMapFill.h",
+        "src/VP-V/modules/input/source_analysis/regions/P11CropFill.h",
+        "src/VP-V/modules/input/source_analysis/regions/P12CropFill.h",
+        "src/VP-V/modules/input/source_analysis/regions/tests/BusyEdgeTests.cpp",
+        "src/VP-V/modules/input/source_analysis/regions/tests/CodingEvidenceSummaryRegistryTests.cpp",
+        "src/VP-V/modules/input/source_analysis/regions/tests/CodingEvidenceTests.cpp",
+        "src/VP-V/modules/input/source_analysis/regions/tests/EdgeMapFillTests.cpp",
+        "src/VP-V/modules/input/source_analysis/regions/tests/README.md",
+        "src/VP-V/modules/input/source_analysis/regions/tests/RegionEvidenceSynthetic.h",
+        "src/VP-V/modules/input/source_analysis/regions/tests/RegionEvidenceTests.cpp",
+        "src/VP-V/modules/input/source_analysis/regions/tests/RegionEvidenceWarpTests.cpp",
         "src/VP-V/modules/input/source_analysis/focus_map/FocusMap.h",
         "src/VP-V/modules/input/source_analysis/focus_map/FocusMapFill.h",
         "src/VP-V/modules/input/source_analysis/focus_map/README.md",
@@ -927,6 +940,8 @@
       "status": "built",
       "code_location": "migrated",
       "live_files": [
+        "src/VP-V/modules/repair/texture_restore/CrossfadeMix.cpp",
+        "src/VP-V/modules/repair/texture_restore/CrossfadeMix.h",
         "src/VP-V/modules/repair/texture_restore/DetailPulse.cpp",
         "src/VP-V/modules/repair/texture_restore/DetailPulse.h",
         "src/VP-V/modules/repair/texture_restore/TextureRestore.cpp",
@@ -1255,7 +1270,6 @@
         "src/VP-V/modules/scaling/geometry/SourceGeometrySet.h",
         "src/VP-V/modules/scaling/geometry/NlsRetryHooks.h",
         "src/VP-V/modules/scaling/geometry/NlsRetryHooks.cpp",
-        "src/VP-V/modules/scaling/geometry/tests/SourceGeometrySetTests.cpp",
         "src/VideoProcessor-Lib/vprenderer/NlsHookRecovery.h",
         "src/VideoProcessor-Lib/vprenderer/AnamorphicPresentation.h",
         "src/VideoProcessor-Lib/vprenderer/AlphaSourceCropPolicy.cpp",
@@ -1308,8 +1322,7 @@
         "src/VP-V/modules/scaling/output/AdaptiveDownscaleStage.cpp",
         "src/VP-V/modules/scaling/output/NlsMaskMapping.h",
         "src/VP-V/modules/scaling/output/EdgeMapStageOrdinal.h",
-        "src/VP-V/modules/scaling/output/MeasureEdgeMap.h",
-        "src/VP-V/modules/scaling/output/tests/ResidualHoldHookTests.cpp"
+        "src/VP-V/modules/scaling/output/MeasureEdgeMap.h"
       ],
       "components": {
         "files": {
@@ -1602,6 +1615,7 @@
         "src/VP-V/modules/drive/led_measure/LedLookahead.h",
         "src/VP-V/modules/drive/led_measure/ReadbackRing.h",
         "src/VP-V/modules/drive/led_measure/NativeReadback.h",
+        "src/VP-V/modules/drive/led_measure/NativeReadback.cpp",
         "src/VP-V/modules/drive/led_measure/NativeCopyReadback.h",
         "src/VP-V/modules/drive/led_measure/NativeCopyReadback.cpp",
         "src/VP-V/modules/drive/led_measure/LedMeasurementHook.cpp",
@@ -1670,7 +1684,6 @@
         "src/VP-V/modules/drive/led_compensation/LedIntentMethods.cpp",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.h",
         "src/VP-V/modules/drive/led_compensation/LedSdrLiftMethods.cpp",
-        "src/VP-V/modules/drive/led_compensation/tests/LedSdrLiftMethodsTests.cpp",
         "src/VP-V/modules/drive/led_compensation/config_ui"
       ],
       "components": {

@@ -83,7 +83,7 @@
 //!DESC Picture gain (1 = untouched)
 //!TYPE DYNAMIC float
 //!MINIMUM 0.0
-//!MAXIMUM 16.0
+//!MAXIMUM 256.0
 1.0
 
 //!PARAM knee
@@ -215,10 +215,14 @@ vec3 compensate_gain(vec3 v, float lift, float g)
     // the projector's contrast or LED acted on that boosted signal.
     if (boost != 1.0) {
         vec3 boosted = spow(v, boost);
-        // Delta 11: the toe. Below the knee the identity, above knee + width
-        // the boost; the blend is monotonic (the boost only lifts).
-        if (boost_knee > 0.0)
-            boosted = mix(v, boosted, smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), v));
+        // Delta 11 + LED-SH-04: C1-matched linear shadow toe for boost > 1 keeps slope strictly
+        // positive on [0, 1] (max(..., 0.0) guards HLSL eager movc when boost <= 1), and abs(v)
+        // preserves odd negative symmetry under btb_passthrough = 0.
+        if (boost_knee > 0.0) {
+            vec3 toe = boost > 1.0 ? v * pow(boost_knee, max(boost - 1.0, 0.0)) : v;
+            boosted = mix(toe, boosted,
+                smoothstep(vec3(boost_knee), vec3(boost_knee + max(boost_knee_width, 1e-4)), abs(v)));
+        }
         v = boosted;
     }
     // Delta 11, ANSI: lift the darks in proportion to the predicted veil.

@@ -308,6 +308,7 @@ namespace LedDrive
 		static constexpr const char* kCutJudgeAheadFallbackId = "LED look-ahead cut judge";
 		// GEM-192: engaged when terminator: auto received no reply and downgraded to unacknowledged script bytes.
 		static constexpr const char* kFramingFallbackId = "projector framing";
+		static constexpr const char* kLinkFallbackId = "projector connection";
 		// SCO-D-6 / RA2-L4: engaged when a restore went to led_ceiling (pre-VP unknown, or idle restore clamped).
 		static constexpr const char* kRestoreFallbackId = "LED restore";
 
@@ -522,6 +523,7 @@ namespace LedDrive
 		bool measurementAvailable = true;
 		std::string measurementUnavailableReason;
 		bool holdingFull = false;
+		bool driverWasLinkLost = false;
 		mutable FallbackStatus::Registry fallbacks;
 		void UpdateHoldFallbackLocked();
 		void SyncDriverFallbacks(bool framingDowngraded) const;

@@ -314,7 +314,7 @@ if (q.x < size.x && q.y < size.y) {
 #endif
 #ifdef AD_USE_MAP
     {
-        vec2 u = (s - src_origin) / src_size;   // 0..1 over the source crop
+        vec2 u = (s - src_origin) / max(src_size, vec2(1e-6));   // 0..1 over the source crop
 #ifdef AD_HAS_NLS
         if (nls_active > 0.5)
             u = clamp(vec2(nls_coordinate(u.x, nls_scale.x, nls_protect.x),
@@ -447,12 +447,12 @@ if (q.x < size.x && q.y < size.y) {
     if (ad_nonfinite(r)) r = 0.0; \
     r = clamp(r, -65504.0, 65504.0); \
     float rs = r; \
-    vec2 sps = rs_crop.xy + (s - src_origin) / src_size * rs_crop.zw; \
+    vec2 sps = rs_crop.xy + (s - src_origin) / max(src_size, vec2(1e-6)) * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
     vec4 f = texelFetch(rs_field, clamp(ivec2(floor(sps / max(rs_block_px, 1.0))), ivec2(0), fsz - ivec2(1)), 0); \
     bool frame_ok = texelFetch(rs_trust, ivec2(0), 0).r >= rs_min_share; \
     if (rs_prev_valid > 0.5 && frame_ok && f.z > 0.5 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
-        vec2 sprev = s - (f.xy * rs_vec_scale) * src_size / rs_crop.zw; \
+        vec2 sprev = s - (f.xy * rs_vec_scale) * src_size / max(rs_crop.zw, vec2(1e-6)); \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         float rp = texture(rs_prev, qprev / vec2(size)).r; \
         rs = mix(rp, r, rs_alpha); \
@@ -549,7 +549,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
     if (ad_nonfinite(r)) r = 0.0; \
     r = clamp(r, -65504.0, 65504.0); \
     float rs = r; \
-    vec2 sps = rs_crop.xy + (s - src_origin) / src_size * rs_crop.zw; \
+    vec2 sps = rs_crop.xy + (s - src_origin) / max(src_size, vec2(1e-6)) * rs_crop.zw; \
     ivec2 fsz = textureSize(rs_field, 0); \
     ivec2 blk = clamp(ivec2(floor(sps / max(rs_block_px, 1.0))), ivec2(0), fsz - ivec2(1)); \
     vec4 f = texelFetch(rs_field, blk, 0); \
@@ -570,12 +570,12 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
     float boundary_flag = rs_p8_boundary(blk, fsz); \
     float hold_gate = smoothstep(0.25, 0.75, conf) * (1.0 - smoothstep(0.5, 2.0, shear)) * (1.0 - boundary_flag); \
     if (rs_prev_valid > 0.5 && frame_ok && hold_gate > 0.0 && texelFetch(state, ivec2(0), 0).a < 1.5) { \
-        vec2 sprev = s - (f.xy * vscale) * src_size / rs_crop.zw; \
+        vec2 sprev = s - (f.xy * vscale) * src_size / max(rs_crop.zw, vec2(1e-6)); \
         vec2 qprev = (sprev - src_origin) / src_per_dst; \
         ivec2 psz = textureSize(rs_prev, 0); \
         float rp_near = texelFetch(rs_prev, clamp(ivec2(floor(qprev)), ivec2(0), psz - ivec2(1)), 0).r; \
         float rp_lin = texture(rs_prev, clamp(qprev, vec2(0.5), max(vec2(psz) - vec2(0.5), vec2(0.5))) / vec2(max(psz, ivec2(1)))).r; \
-        float grainy = clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0); \
+        float grainy = (AD_RS_HAS_GRAIN != 0) ? clamp((1.0 - g) / max(1.0 - rs_grain_floor, 1e-3), 0.0, 1.0) : 0.0; \
         float rp = mix(rp_lin, rp_near, smoothstep(0.05, 0.35, grainy)); \
         if (ad_nonfinite(rp)) rp = r; \
         rp = clamp(rp, -65504.0, 65504.0); \
@@ -610,7 +610,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			// "equal": a GPU format deeper than asked would recreate - and wipe - the texture
 			// every frame (the per-frame state, the residual hold).
 			if (tex && tex->params.w == w && tex->params.h == h && tex->params.format &&
-				tex->params.format->component_depth[0] >= depth)
+				tex->params.format->component_depth[0] >= depth &&
+				(!hostReadable || tex->params.host_readable))
 				return true;
 			enum pl_fmt_caps caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
 			if (renderable) caps = static_cast<enum pl_fmt_caps>(caps | PL_FMT_CAP_RENDERABLE);
@@ -704,7 +705,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		cutResolved = false;   // gate B-S2: the next frame asks the cut again
 	}
 
-	void Module::ForgetGpuHandles()
+	void Module::ForgetGpuHandles(bool keepFreshExternal)
 	{
 		// SCO-S-3: handles belong to another pl_gpu that may already be destroyed; forget without dereferencing it.
 		faithfulScaler.Release(nullptr);
@@ -733,11 +734,23 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		mapSourceCrop = pl_rect2df{};
 		mapNls = NlsMaskMapping::Mapping{};
 		mapState = MapState::Off;
-		grainField = GrainField();
-		grainLevel = GrainLevelSource();
+		if (!keepFreshExternal || !grainFieldFreshForFrame)
+		{
+			grainField = GrainField();
+			grainFieldFreshForFrame = false;
+		}
+		if (!keepFreshExternal || !grainLevelFreshForFrame)
+		{
+			grainLevel = GrainLevelSource();
+			grainLevelFreshForFrame = false;
+		}
 		publishedGrainUsed = false;
 		publishedGrainDomainRefused = false;
-		motion = Motion();
+		if (!keepFreshExternal || !motionFreshForFrame)
+		{
+			motion = Motion();
+			motionFreshForFrame = false;
+		}
 		gpu = nullptr;
 		active = false;
 		blendHalfFloatPicture = false;
@@ -844,7 +857,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		float sx0 = std::fmin(p->src_rect.x0, p->src_rect.x1), sx1 = std::fmax(p->src_rect.x0, p->src_rect.x1);
 		float sy0 = std::fmin(p->src_rect.y0, p->src_rect.y1), sy1 = std::fmax(p->src_rect.y0, p->src_rect.y1);
 		const int dw = std::abs(p->dst_rect.x1 - p->dst_rect.x0), dh = std::abs(p->dst_rect.y1 - p->dst_rect.y0);
-		if (dw <= 0 || dh <= 0)
+		if (dw <= 0 || dh <= 0 || !(sx1 - sx0 > 1e-4f) || !(sy1 - sy0 > 1e-4f))
 			return unchanged;
 		int ratio = 1;
 		if (upscale.on)
@@ -863,7 +876,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 		else if (!sourceDownscales || !(sy1 - sy0 > static_cast<float>(dh) + 0.5f || sx1 - sx0 > static_cast<float>(dw) + 0.5f))   // either axis (audit 2026-10-16)
 			return unchanged;
 		if (gpu && gpu != p->gpu)
-			ForgetGpuHandles();
+			ForgetGpuHandles(/*keepFreshExternal=*/true);
 		gpu = p->gpu;
 		pl_tex base = p->tex;
 		if (ratio == 2)
@@ -1534,6 +1547,7 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
+				(guard ? std::string((grainPublished || useMap) ? "#define AD_RS_HAS_GRAIN 1\n" : "#define AD_RS_HAS_GRAIN 0\n") : std::string()) +
 				(stabilise ? (guard ? STABILISE_GUARD_DEFINE : STABILISE_DEFINE) : PLAIN_DEFINE);
 			const float nyquistGate = (upscale.on && std::isfinite(motion.sourceNyquistGate))
 				? RampMath::Clamp01(motion.sourceNyquistGate) : 1.0f;
@@ -1685,6 +1699,9 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			residualCropValid = false;
 			lastResidualCrop = pl_rect2df{};
 		}
+		grainFieldFreshForFrame = false;
+		grainLevelFreshForFrame = false;
+		motionFreshForFrame = false;
 		pl_hook_res res{};
 		res.output = PL_HOOK_SIG_TEX;
 		res.tex = out;

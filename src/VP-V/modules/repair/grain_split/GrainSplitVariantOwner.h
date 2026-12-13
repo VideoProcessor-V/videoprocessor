@@ -193,14 +193,18 @@ namespace GrainSplit
 
 			// The owner fill as registered: Register() on a memo directly, or RegisterThrough() a module's skeleton external demand
 			// (GrainSplitOwnerModule / GrainLevelModule). This owner must outlive the registration.
-			// GF-P1 MUST-5 (GV AMEND): `maxWidth` x `maxHeight` = the largest observed source luma. reserveBytes is the ahead
-			// planner's figure before a fill is measured (AheadNeedLocked); reserveFor stays the exact per-variant reserve.
+			// GF-P1 MUST-5 (GV AMEND) + GSP-03: `maxWidth` x `maxHeight` = the largest observed source plane; `reserveBytes` is
+			// the worst-case served ahead-planner figure across scales (scale 0.5 vs 1.0, and packed CbCr pair for P10c);
+			// `reserveFor` stays the exact per-variant reserve.
 			VpSkeleton::OwnerFill MakeOwnerFill(int maxWidth = 0, int maxHeight = 0)
 			{
 				VpSkeleton::OwnerFill f;
 				f.frameScoped = true;
 				f.variantAxes = ServedAxes();
-				f.reserveBytes = maxWidth > 0 && maxHeight > 0 ? ReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)) : uint64_t(0);
+				f.reserveBytes = maxWidth > 0 && maxHeight > 0
+					? (std::max)(ReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)),
+						ReserveFor(VariantFor(maxWidth, maxHeight, 0.5, 10)))
+					: uint64_t(0);
 				f.reserveFor = &VariantOwner::ReserveFor;
 				f.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) {
 					return Fill(req, m, out);
@@ -214,7 +218,9 @@ namespace GrainSplit
 				f.frameScoped = true;
 				f.variantAxes = ChromaServedAxes();
 				f.reserveBytes = maxChromaWidth > 0 && maxChromaHeight > 0
-					? ChromaReserveFor(ChromaVariantFor(1, maxChromaWidth, maxChromaHeight, 1.0, 10)) : uint64_t(0);
+					? (std::max)(ChromaReserveFor(ChromaPairVariantFor(maxChromaWidth, maxChromaHeight, 1.0, 10)),
+						ChromaReserveFor(ChromaPairVariantFor(maxChromaWidth, maxChromaHeight, 0.5, 10)))
+					: uint64_t(0);
 				f.reserveFor = &VariantOwner::ChromaReserveFor;
 				f.fill = [this](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& m, VpSkeleton::OwnerFillOutput& out) {
 					return FillChroma(req, m, out);
@@ -355,26 +361,34 @@ namespace GrainSplit
 				// first chroma plane, the size the key names); never a private source.
 				VpRebase::RebasedPlanes::SourceSetRef src =
 					VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 2, v.width, v.height);
-				VpRebase::RebasedPlanes::SourceSetRef srcPlane3;
-				if (!isPair && v.plane == 2 && v.stage != 0 && src.facts != nullptr && src.facts->planes >= 3)
-					srcPlane3 = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 3, v.width, v.height);
 				const Vpv::Capture::SourcePlaneSet* facts = src.facts;
-				if (facts == nullptr || (v.stage != 0 && !src.Ok()))
-					return DeclineChroma(out, "grain split chroma variant: " + src.why);
-				if (facts->rgb)
+				if (facts != nullptr && facts->rgb)
 					return DeclineChroma(out, "grain split chroma variant: RGB source has no chroma plane");
+				if (facts == nullptr || !src.Ok())
+					return DeclineChroma(out, "grain split chroma variant: " + (src.why.empty() ? std::string("missing source chroma plane") : src.why));
 				if (facts->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
 					return DeclineChroma(out, "p10c: dv_chroma_unsupported");
+				const pl_tex firstChromaTex = src.first != nullptr ? src.first : facts->tex[1];
 
 				if (isPair)
 				{
-					if (facts->planes != 2 || facts->tex[1] == nullptr || facts->components[1] < 2)
+					if (facts->planes != 2 || firstChromaTex == nullptr || facts->components[1] < 2)
 						return DeclineChroma(out, "grain split chroma pair variant: P13 source is not semi-planar 2-component chroma");
-					const pl_tex chromaTex = facts->tex[1];
+					const pl_tex chromaTex = firstChromaTex;
 					if (chromaTex->params.format == nullptr || chromaTex->params.format->num_components < 2)
 						return DeclineChroma(out, "grain split chroma pair variant: chroma texture format has fewer than 2 components");
 					if (static_cast<uint32_t>(chromaTex->params.w) != v.width || static_cast<uint32_t>(chromaTex->params.h) != v.height)
 						return DeclineChroma(out, "grain split chroma pair variant: the source chroma plane is not the requested size");
+					int cbComp = VpRebase::RebasedPlanes::ComponentOfChannel(*facts, 1, PL_CHANNEL_CB);
+					int crComp = VpRebase::RebasedPlanes::ComponentOfChannel(*facts, 1, PL_CHANNEL_CR);
+					if (cbComp < 0 && crComp < 0 && facts->componentMapping[1][0] <= 0 && facts->componentMapping[1][1] <= 0)
+					{
+						cbComp = 0;
+						crComp = 1;
+					}
+					if (!(cbComp == 0 && crComp == 1) && !(cbComp == 1 && crComp == 0))
+						return DeclineChroma(out, "grain split chroma pair variant: unsupported semi-planar Cb/Cr component mapping");
+					const bool swappedVu = (cbComp == 1 && crComp == 0);
 					const double scale = ScaleOfAxis(v.scale);
 					const int B = BlockFor(scale);
 					const int bits = v.codeUnit ? int(v.codeUnit) : DefaultParams().sourceBits;
@@ -385,8 +399,10 @@ namespace GrainSplit
 					const int ax0 = rect.x0, ay0 = rect.y0, ax1 = rect.x1, ay1 = rect.y1;
 					const std::shared_ptr<HeldPair> held = std::make_shared<HeldPair>();
 					Splitter splitter;
+					Frame& dstComp0 = swappedVu ? held->pair.cr : held->pair.cb;
+					Frame& dstComp1 = swappedVu ? held->pair.cb : held->pair.cr;
 					if (!splitter.ComputePair(*req.gpu, chromaTex, cu, scale, B, law, req.seq, held->textures,
-						held->pair.cb, held->pair.cr, ax0, ay0, ax1, ay1))
+						dstComp0, dstComp1, ax0, ay0, ax1, ay1))
 						return DeclineChroma(out, "grain split chroma pair variant: " + splitter.LastError());
 					out.gpu.resource = &held->pair;
 					out.gpu.width = static_cast<uint32_t>(held->pair.cb.w);
@@ -400,29 +416,86 @@ namespace GrainSplit
 					return true;
 				}
 
-				// Resolve both planar (planes >= 3: tex[1]=Cb, tex[2]=Cr, comp 0) and semi-planar (planes == 2: tex[1]=UV, comp 0/1).
-				pl_tex chromaTex = nullptr;
+				// GSP-02: Resolve logical PL_CHANNEL_CB (v.plane == 1) / PL_CHANNEL_CR (v.plane == 2) across planar (I420 / YV12)
+				// and semi-planar (NV12 / NV21) sources via componentMapping, falling back to legacy plane ordering when unpopulated.
+				const int wantChannel = (v.plane == 1) ? PL_CHANNEL_CB : PL_CHANNEL_CR;
+				int selPlane = -1;
 				int component = 0;
-				if (v.plane == 1)
+				for (int p = 1; p < facts->planes && p < 4; ++p)
 				{
-					if (facts->planes >= 2 && facts->tex[1] != nullptr)
+					const int c = VpRebase::RebasedPlanes::ComponentOfChannel(*facts, p, wantChannel);
+					if (c >= 0)
 					{
-						chromaTex = facts->tex[1];
-						component = 0;
+						selPlane = p;
+						component = c;
+						break;
 					}
 				}
-				else
+				if (selPlane < 0)
 				{
-					if (facts->planes >= 3)
+					if (v.plane == 1)
 					{
-						chromaTex = (v.stage != 0 && srcPlane3.Ok()) ? srcPlane3.first : facts->tex[2];
-						component = 0;
+						if (facts->planes >= 2 && facts->componentMapping[1][0] <= 0)
+						{
+							selPlane = 1;
+							component = 0;
+						}
 					}
-					else if (facts->planes == 2 && facts->tex[1] != nullptr && facts->components[1] >= 2)
+					else
 					{
-						chromaTex = facts->tex[1];
-						component = 1;
+						if (facts->planes >= 3 && facts->componentMapping[2][0] <= 0)
+						{
+							selPlane = 2;
+							component = 0;
+						}
+						else if (facts->planes == 2 && facts->components[1] >= 2
+							&& facts->componentMapping[1][0] <= 0 && facts->componentMapping[1][1] <= 0)
+						{
+							selPlane = 1;
+							component = 1;
+						}
 					}
+				}
+				VpRebase::RebasedPlanes::SourceSetRef srcPlane3;
+				VpSkeleton::AcquireResult crPlane3;
+				pl_tex chromaTex = nullptr;
+				if (selPlane == 1)
+				{
+					chromaTex = firstChromaTex;
+				}
+				else if (selPlane == 2)
+				{
+					if (v.stage != 0)
+					{
+						srcPlane3 = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 3, v.width, v.height);
+						if (!srcPlane3.Ok())
+							return DeclineChroma(out, "grain split chroma variant: " + srcPlane3.why);
+						chromaTex = srcPlane3.first;
+					}
+					else if (facts->tex[2] != nullptr)
+					{
+						chromaTex = facts->tex[2];
+					}
+					else
+					{
+						srcPlane3 = VpRebase::RebasedPlanes::AcquireSourceSet(memo, req.host, req.seq, v.stage, 3, v.width, v.height);
+						if (srcPlane3.Ok())
+						{
+							chromaTex = srcPlane3.first;
+						}
+						else
+						{
+							VpSkeleton::VariantKey ck;
+							ck.plane = 3;
+							crPlane3 = memo.Acquire(VpSkeleton::kP13SourceRing, req.seq, VpSkeleton::AcquireForm::Gpu, ck);
+							if (crPlane3.Ok() && crPlane3.gpu.resource != nullptr)
+								chromaTex = static_cast<pl_tex>(crPlane3.gpu.resource);
+						}
+					}
+				}
+				else if (selPlane == 3 && facts->planes >= 4)
+				{
+					chromaTex = facts->tex[3];
 				}
 				if (chromaTex == nullptr)
 					return DeclineChroma(out, "grain split chroma variant: requested chroma plane absent in P13 source");
@@ -477,13 +550,17 @@ namespace GrainSplit
 			return r.Ok() && r.gpu.resource ? static_cast<const ChromaPairFrame*>(r.gpu.resource) : nullptr;
 		}
 
-		// Ahead-planner reserve helpers for GrainSplitOwnerModule (derived from VariantOwner::ReserveFor / ChromaReserveFor at scale 1.0).
+		// Ahead-planner reserve helpers for GrainSplitOwnerModule (GSP-03: worst-case served variant across scale 0.5 and 1.0,
+		// and packed semi-planar CbCr pair for chroma so single-budget ahead planning never understates ChromaPairVariantFor).
 		inline uint64_t LumaReserveBytes(VpSkeleton::Dims luma)
 		{
 			constexpr uint32_t kMaxDim = static_cast<uint32_t>(INT_MAX);
 			if (luma.width == 0 || luma.height == 0 || luma.width > kMaxDim || luma.height > kMaxDim)
 				return 0;
-			return VariantOwner::ReserveFor(VariantFor(static_cast<int>(luma.width), static_cast<int>(luma.height), 1.0, 10));
+			const int w = static_cast<int>(luma.width);
+			const int h = static_cast<int>(luma.height);
+			return (std::max)(VariantOwner::ReserveFor(VariantFor(w, h, 1.0, 10)),
+				VariantOwner::ReserveFor(VariantFor(w, h, 0.5, 10)));
 		}
 
 		inline uint64_t ChromaReserveBytes(VpSkeleton::Dims chroma)
@@ -491,7 +568,10 @@ namespace GrainSplit
 			constexpr uint32_t kMaxDim = static_cast<uint32_t>(INT_MAX);
 			if (chroma.width == 0 || chroma.height == 0 || chroma.width > kMaxDim || chroma.height > kMaxDim)
 				return 0;
-			return VariantOwner::ChromaReserveFor(ChromaVariantFor(1, static_cast<int>(chroma.width), static_cast<int>(chroma.height), 1.0, 10));
+			const int cw = static_cast<int>(chroma.width);
+			const int ch = static_cast<int>(chroma.height);
+			return (std::max)(VariantOwner::ChromaReserveFor(ChromaPairVariantFor(cw, ch, 1.0, 10)),
+				VariantOwner::ChromaReserveFor(ChromaPairVariantFor(cw, ch, 0.5, 10)));
 		}
 
 		constexpr const char* kP10UnregisteredId = "grain_split_owner_unregistered";

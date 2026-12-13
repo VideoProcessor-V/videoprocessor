@@ -135,20 +135,36 @@ vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
     // boundaries b0 / size and b1 / size without FP32 1-texel floor/ceil drift
     // on non-power-of-two dimensions.
     if (active_range.y > active_range.x) {
-        if (warped.x && pos.x >= active_range.x && pos.x <= active_range.y) {
+        if (warped.x) {
             int lim_x = clamp(int(floor(active_range.x * HOOKED_size.x + 0.5)), 0, hi.x);
-            int hi_x = int(floor(active_range.y * HOOKED_size.x + 0.5)) - 1;
+            int hi_x = min(int(floor(active_range.y * HOOKED_size.x + 0.5)) - 1, hi.x);
             if (hi_x >= lim_x) {
-                lim.x = lim_x;
-                hi.x = min(hi_x, hi.x);
+                float snap_lo_x = float(lim_x) / HOOKED_size.x;
+                float snap_hi_x = float(hi_x + 1) / HOOKED_size.x;
+                if (pos.x >= snap_lo_x && pos.x <= snap_hi_x) {
+                    lim.x = lim_x;
+                    hi.x = hi_x;
+                } else if (pos.x < snap_lo_x && lim_x > 0) {
+                    hi.x = min(hi.x, lim_x - 1);
+                } else if (pos.x > snap_hi_x && hi_x + 1 <= hi.x) {
+                    lim.x = max(lim.x, hi_x + 1);
+                }
             }
         }
-        if (warped.y && pos.y >= active_range.x && pos.y <= active_range.y) {
+        if (warped.y) {
             int lim_y = clamp(int(floor(active_range.x * HOOKED_size.y + 0.5)), 0, hi.y);
-            int hi_y = int(floor(active_range.y * HOOKED_size.y + 0.5)) - 1;
+            int hi_y = min(int(floor(active_range.y * HOOKED_size.y + 0.5)) - 1, hi.y);
             if (hi_y >= lim_y) {
-                lim.y = lim_y;
-                hi.y = min(hi_y, hi.y);
+                float snap_lo_y = float(lim_y) / HOOKED_size.y;
+                float snap_hi_y = float(hi_y + 1) / HOOKED_size.y;
+                if (pos.y >= snap_lo_y && pos.y <= snap_hi_y) {
+                    lim.y = lim_y;
+                    hi.y = hi_y;
+                } else if (pos.y < snap_lo_y && lim_y > 0) {
+                    hi.y = min(hi.y, lim_y - 1);
+                } else if (pos.y > snap_hi_y && hi_y + 1 <= hi.y) {
+                    lim.y = max(lim.y, hi_y + 1);
+                }
             }
         }
     }
@@ -221,7 +237,8 @@ vec4 hook()
     float slope = abs(
         nls_map(coordinate + 0.5 * pt, effective_ratio, curve, geometry, center_protection) -
         nls_map(coordinate - 0.5 * pt, effective_ratio, curve, geometry, center_protection)) / pt;
+    bool axis_moves = abs(effective_ratio - 1.0) > 1e-6;
     return nls_sample(sample_pos, vec2(slope),
-        bvec2(!vertical_warp, vertical_warp),
+        bvec2(axis_moves && !vertical_warp, axis_moves && vertical_warp),
         vec2(clamp(active_lo, 0.0, 1.0), clamp(active_hi, 0.0, 1.0)));
 }

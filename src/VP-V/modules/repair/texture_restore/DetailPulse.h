@@ -80,15 +80,15 @@ namespace DetailPulse
 		VpSkeleton::SkeletonMemo* memo = nullptr, uint64_t seq = 0);
 	CpuBandResult AcquireWideCpuBand(const std::vector<float>& halfPlane, int hw, int hh, double scale,
 		VpSkeleton::SkeletonMemo* memo = nullptr, uint64_t seq = 0);
-	inline double ClampCap(double cap) { return (std::max)(kCapMin, (std::min)(kCapMax, cap)); }
-	inline double RateHz(double sourceHz) { return sourceHz > 0.0 ? sourceHz : kReferenceHz; }
+	inline double ClampCap(double cap) { return !(cap >= kCapMin) ? kCapMin : (cap > kCapMax ? kCapMax : cap); }
+	inline double RateHz(double sourceHz) { return (std::isfinite(sourceHz) && sourceHz > 0.0) ? sourceHz : kReferenceHz; }
 	inline int WindowFrames(double sourceHz)
 	{
-		const long n = std::lround(kWindowSeconds * RateHz(sourceHz));
-		return static_cast<int>((std::max)(1L, (std::min)(static_cast<long>(kRingSlots - 2), n)));
+		const double n = kWindowSeconds * RateHz(sourceHz), hi = kRingSlots - 2;
+		return static_cast<int>(std::lround(!(n > 1.0) ? 1.0 : (n > hi ? hi : n)));
 	}
 	inline double DecayPerFrame(double sourceHz) { return std::pow(kDecayPerSecond, 1.0 / RateHz(sourceHz)); }
-	inline double EightBitStep(int colorDepth) { return std::pow(2.0, colorDepth - 8); }
+	inline double EightBitStep(int colorDepth) { return std::pow(2.0, (std::max)(8, (std::min)(16, colorDepth)) - 8); }
 	inline double FloorEnergy(int colorDepth)
 	{
 		const double f = kFloorCodes8 * EightBitStep(colorDepth);
@@ -102,7 +102,7 @@ namespace DetailPulse
 	// The gain law (gain_law in the shader).
 	inline double Gain(double reference, double energy, double cap)
 	{
-		if (!(energy > 0.0)) return 1.0;
+		if (!std::isfinite(reference) || !std::isfinite(energy) || !(energy > 0.0)) return 1.0;
 		const double r = reference / energy;
 		if (r <= 1.0 + kDeadZone) return 1.0;
 		return (std::max)(1.0, (std::min)(ClampCap(cap), std::sqrt(r / (1.0 + kDeadZone))));
@@ -171,7 +171,7 @@ namespace DetailPulse
 		c1 = (std::max)(c1, 1e-6);
 		c2 = (std::max)(c2, 1e-6);
 		const double gx = Gain(r1, e1, fineCap);
-		const double r2Sig = e2 + (std::max)((r2 - e2) - GrainBandEnergyRatio() * (std::max)(r1 - e1, 0.0), 0.0);
+		const double r2Sig = e2 + (std::max)((r2 - e2) - GrainBandEnergyRatio() * (r1 > e1 ? r1 - e1 : 0.0), 0.0);
 		const double remY = (std::max)(0.0, kGrainGainBound * (c1 + c2) - (std::max)(gx - 1.0, 0.0) * c1);
 		const double midCap = (std::min)(clampedCap, 1.0 + remY / c2);
 		const double gy = Gain(r2Sig, e2, midCap);

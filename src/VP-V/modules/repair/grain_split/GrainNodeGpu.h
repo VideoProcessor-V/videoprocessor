@@ -144,8 +144,8 @@ namespace GrainSplit
 				m_layoutStorage = layoutStorage;
 			}
 
-			// GrainNode's compute interface. False (and no GPU work) when refused: another thread, another thread's arena, or
-			// a plane whose granted storage no longer matches the targets' layout (the host lays the node out again).
+			// GrainNode's compute interface. False (and no GPU work) when refused: another thread, another thread's arena,
+			// a plane whose granted storage no longer matches the targets' layout, or a failed Splitter::Compute (GLV-09).
 			bool Fill(uint64_t seq, const GrainTarget& target)
 			{
 				if (!m_binding.BindIfUnbound())
@@ -161,15 +161,17 @@ namespace GrainSplit
 				const StorageChoice granted = ChooseStorage(m_source.storage, m_source.plane ? m_source.plane->params.format : nullptr, m_source.codeUnit);
 				if (m_targets && granted.storage != m_layoutStorage)
 					return Refuse("the plane's storage changed: the node must be laid out again");
-				m_fills.fetch_add(1);
 				Options o;
 				o.storage = m_targets ? m_layoutStorage : m_source.storage;
 				o.arena = m_source.arena;
 				o.seq = seq;
 				if (m_targets)
 					o.targets = m_targets(target);
-				return m_splitter->Compute(m_gpu, m_dispatch, m_source.plane, m_source.component, m_source.codeUnit, m_source.scale, m_source.B,
-					m_source.params, o);
+				if (!m_splitter->Compute(m_gpu, m_dispatch, m_source.plane, m_source.component, m_source.codeUnit, m_source.scale, m_source.B,
+						m_source.params, o))
+					return Refuse("splitter compute failed");
+				m_fills.fetch_add(1);
+				return true;
 			}
 
 			// A new frame (owner thread, like the arena's BeginFrame): forgets a cross-thread refusal of the previous frame, so

@@ -86,10 +86,10 @@ namespace VpNets
 			const auto st = stages.find(hook);
 			return st == stages.end() ? nullptr : st->second;
 		}
-		const auto s = saved.find(name);
-		if (s != saved.end()) return &s->second;
 		const auto st = stages.find(name);
 		if (st != stages.end()) return st->second;
+		const auto s = saved.find(name);
+		if (s != saved.end()) return &s->second;
 		const auto in = inputs.find(name);
 		if (in != inputs.end()) return in->second;
 		return nullptr;
@@ -103,7 +103,7 @@ namespace VpNets
 			return false;
 		}
 		const auto t0 = std::chrono::steady_clock::now();
-		const ResolvedInputs res = ResolveInputs(pkg, in);
+		const ResolvedInputs res = ResolveInputs(pkg, in, params.skipSizeBypass);
 		if (!res.ok || res.bypass)
 		{
 			if (error) *error = res.bypass ? "bypass: " + res.reason : res.reason;
@@ -113,9 +113,46 @@ namespace VpNets
 		stageWrites.clear();
 		stages.clear();
 		inputs.clear();
+		std::map<std::string, CpuTexture> croppedInputs;
+		struct ScopedInputClear
+		{
+			std::map<std::string, const CpuTexture*>& inMap;
+			std::map<std::string, const CpuTexture*>& stMap;
+			~ScopedInputClear()
+			{
+				inMap.clear();
+				stMap.clear();
+			}
+		} scopedClear{ inputs, stages };
 		for (const auto& kv : in.textures)
 			if (kv.second.Valid())
-				inputs[kv.first] = static_cast<const CpuTexture*>(kv.second.handle);
+			{
+				const CpuTexture* srcTex = static_cast<const CpuTexture*>(kv.second.handle);
+				if (kv.second.HasRect())
+				{
+					int aw = 0, ah = 0, ax0 = 0, ay0 = 0;
+					if (!kv.second.ActiveSize(aw, ah, &ax0, &ay0) ||
+						ax0 < 0 || ay0 < 0 || ax0 + aw > srcTex->width || ay0 + ah > srcTex->height)
+					{
+						if (error) *error = kv.first + ": a fractional or out-of-range picture rect is not supported (exact copy impossible)";
+						return false;
+					}
+					if (ax0 != 0 || ay0 != 0 || aw != srcTex->width || ah != srcTex->height)
+					{
+						CpuTexture cropped(aw, ah, srcTex->components);
+						for (int y = 0; y < ah; ++y)
+						{
+							const float* srcRow = &srcTex->rgba[(static_cast<size_t>(ay0 + y) * srcTex->width + ax0) * 4];
+							float* dstRow = &cropped.rgba[static_cast<size_t>(y) * aw * 4];
+							std::memcpy(dstRow, srcRow, static_cast<size_t>(aw) * 4 * sizeof(float));
+						}
+						CpuTexture& slot = croppedInputs[kv.first];
+						slot = std::move(cropped);
+						srcTex = &slot;
+					}
+				}
+				inputs[kv.first] = srcTex;
+			}
 		const bool postKernel = pkg.contract.site == RunSite::PostKernelHook;
 		const CpuTexture* hooked = inputs[postKernel ? "SCALER_OUT" : "HOOKED"];
 		// The hooked stage(s): LUMA nets hook the plane; D hooks SCALER_OUT and SCALER_SRC.
@@ -221,12 +258,50 @@ namespace VpNets
 			}
 			case Glsl::ExternKind::Mul:
 			{
-				// The input's declared factor (NetTexture::mul); intermediates are 1.
+				// The input's declared factor (NetTexture::mul); intermediates (SAVE or stage-replace) are 1.
 				float mul = 1.0f;
-				const std::string b = x.binding == "HOOKED" ? (pkg.contract.site == RunSite::PostKernelHook && pass.hook == "SCALER_SRC" ? "SCALER_SRC" :
-					pkg.contract.site == RunSite::PostKernelHook ? "SCALER_OUT" : "HOOKED") : x.binding;
-				const auto it = in.textures.find(b);
-				if (!saved.count(x.binding) && it != in.textures.end()) mul = it->second.mul;
+				const bool postKernel = pkg.contract.site == RunSite::PostKernelHook;
+				const std::string primaryName = postKernel ? "SCALER_OUT" : "HOOKED";
+				const std::string stageKey = (x.binding == "HOOKED") ? pass.hook : x.binding;
+				if (stageWrites.count(stageKey) != 0 || (x.binding != "HOOKED" && stages.count(x.binding) == 0 && saved.count(x.binding) != 0))
+				{
+					mul = 1.0f;
+				}
+				else if (x.binding == "HOOKED" || stages.count(x.binding) != 0)
+				{
+					const std::string srcName = (stageKey == "SCALER_SRC") ? "SCALER_SRC" : primaryName;
+					const auto it = in.textures.find(srcName);
+					if (it != in.textures.end() && it->second.Valid())
+						mul = it->second.mul;
+				}
+				else if (x.binding == "VPNN_PREV" || x.binding == "VPNN_NEXT" || x.binding == "VPNN_MASK")
+				{
+					const auto mit = inputs.find("VPNN_MASK");
+					const bool neighbourFallback = (mit != inputs.end() && mit->second == &zeroMask);
+					const auto it = in.textures.find(x.binding);
+					const bool have = it != in.textures.end() && it->second.Valid();
+					if (neighbourFallback || !have || !in.state.neighboursValid)
+					{
+						if (x.binding == "VPNN_MASK")
+							mul = 1.0f;
+						else
+						{
+							const auto hit = in.textures.find(primaryName);
+							if (hit != in.textures.end() && hit->second.Valid())
+								mul = hit->second.mul;
+						}
+					}
+					else
+					{
+						mul = it->second.mul;
+					}
+				}
+				else
+				{
+					const auto it = in.textures.find(x.binding);
+					if (it != in.textures.end() && it->second.Valid())
+						mul = it->second.mul;
+				}
 				v = Glsl::Value::Float(mul);
 				break;
 			}
@@ -300,11 +375,15 @@ namespace VpNets
 		if (!isLast && params.intermediate == TexFormat::Rgba16f)
 			for (float& v : result.rgba) v = RoundToHalf(v);
 		if (isLast && params.outputScale != 1.0f)
-			for (float& v : result.rgba) v *= params.outputScale;
+		{
+			for (size_t px = 0; px < result.rgba.size(); px += 4)
+				for (int c = 0; c < pass.components && c < 4; ++c)
+					result.rgba[px + static_cast<size_t>(c)] *= params.outputScale;
+		}
 		if (isLast && params.output == TexFormat::R16Unorm)
 			for (size_t i = 0; i < result.rgba.size(); i += 4)
 			{
-				const float c = std::min(std::max(result.rgba[i], 0.0f), 1.0f);
+				const float c = std::fmin(std::fmax(result.rgba[i], 0.0f), 1.0f);
 				result.rgba[i] = std::nearbyint(c * 65535.0f) / 65535.0f;
 			}
 		if (pass.save.empty())

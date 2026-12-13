@@ -112,6 +112,8 @@ namespace LedDrive
 			MeasurementRect rect{};
 			double weights[3] = { 0.299, 0.587, 0.114 };
 			double boost = 1.0;
+			double boostKnee = 0.0;
+			double boostKneeWidth = 0.05;
 			bool peakFullCoverage = true;
 			double screenWidth = 0.0;
 			double screenHeight = 0.0;
@@ -185,9 +187,20 @@ namespace LedDrive
 							b = (std::max)(0.0, (std::min)(b, 1.0));
 							if (params.boost != 1.0)
 							{
-								r = std::pow(r, params.boost);
-								g = std::pow(g, params.boost);
-								b = std::pow(b, params.boost);
+								auto applyBoost = [&](double c) -> double {
+									double bc = std::pow(c, params.boost);
+									if (params.boostKnee > 0.0)
+									{
+										const double toe = (params.boost > 1.0) ? (c * std::pow(params.boostKnee, params.boost - 1.0)) : c;
+										const double kw = (std::max)(1e-4, params.boostKneeWidth);
+										const double t = (std::max)(0.0, (std::min)(1.0, (c - params.boostKnee) / kw));
+										bc = toe + (bc - toe) * (t * t * (3.0 - 2.0 * t));
+									}
+									return bc;
+								};
+								r = applyBoost(r);
+								g = applyBoost(g);
+								b = applyBoost(b);
 							}
 							acc += r * params.weights[0] + g * params.weights[1] + b * params.weights[2];
 							++sampled;
@@ -222,9 +235,20 @@ namespace LedDrive
 						b = (std::max)(0.0, (std::min)(b, 1.0));
 						if (params.boost != 1.0)
 						{
-							r = std::pow(r, params.boost);
-							g = std::pow(g, params.boost);
-							b = std::pow(b, params.boost);
+							auto applyBoost = [&](double c) -> double {
+								double bc = std::pow(c, params.boost);
+								if (params.boostKnee > 0.0)
+								{
+									const double toe = (params.boost > 1.0) ? (c * std::pow(params.boostKnee, params.boost - 1.0)) : c;
+									const double kw = (std::max)(1e-4, params.boostKneeWidth);
+									const double t = (std::max)(0.0, (std::min)(1.0, (c - params.boostKnee) / kw));
+									bc = toe + (bc - toe) * (t * t * (3.0 - 2.0 * t));
+								}
+								return bc;
+							};
+							r = applyBoost(r);
+							g = applyBoost(g);
+							b = applyBoost(b);
 						}
 						v = r * params.weights[0] + g * params.weights[1] + b * params.weights[2];
 						return true;

@@ -31,6 +31,19 @@ namespace RegionEvidence
 	{
 		return R"GLSL(
 shared vec2 bz_sum[256];
+ivec2 bz_rect_lo(ivec2 sz) { return ivec2(0); }
+ivec2 bz_rect_hi(ivec2 sz) { return max(sz - ivec2(1), ivec2(0)); }
+)GLSL";
+	}
+
+	// The CROP variant's bounds (E3b; rule 20 one body): taps clamp-replicate at bz_rect = (x0, y0, x1, y1) in plane pixels, and each
+	// cell averages strictly over its active-rect pixels (0 outside the rect). Extra uniform: ivec4 bz_rect. Same body (BusyShareBodyGlsl).
+	inline std::string BusyShareCropHeaderGlsl()
+	{
+		return R"GLSL(
+shared vec2 bz_sum[256];
+ivec2 bz_rect_lo(ivec2 sz) { return clamp(bz_rect.xy, ivec2(0), max(sz - ivec2(1), ivec2(0))); }
+ivec2 bz_rect_hi(ivec2 sz) { return clamp(bz_rect.zw - ivec2(1), bz_rect_lo(sz), max(sz - ivec2(1), ivec2(0))); }
 )GLSL";
 	}
 
@@ -38,27 +51,29 @@ shared vec2 bz_sum[256];
 	{
 		return R"GLSL(
 ivec2 bz_sz = textureSize(bz_src, 0);
-ivec2 bz_hi = bz_sz - ivec2(1);
+ivec2 bz_lo = bz_rect_lo(bz_sz);
+ivec2 bz_hi = bz_rect_hi(bz_sz);
 ivec2 bz_cell = ivec2(gl_WorkGroupID.xy);
 uint bz_li = gl_LocalInvocationIndex;
 ivec2 bz_org = bz_cell * bz_block;
-ivec2 bz_end = min(bz_org + ivec2(bz_block), bz_sz);
+ivec2 bz_end = min(bz_org + ivec2(bz_block), min(bz_sz, bz_hi + ivec2(1)));
 float bz_busy = 0.0;
 float bz_count = 0.0;
 for (int y = bz_org.y + int(gl_LocalInvocationID.y); y < bz_end.y; y += 16)
 {
     for (int x = bz_org.x + int(gl_LocalInvocationID.x); x < bz_end.x; x += 16)
     {
+        if (x < bz_lo.x || y < bz_lo.y) continue;
         ivec2 q = ivec2(x, y);
         vec4 c = texelFetch(bz_src, q, 0) * bz_scale;
-        vec4 dw = c - texelFetch(bz_src, clamp(q + ivec2(-1, 0), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 de = c - texelFetch(bz_src, clamp(q + ivec2(1, 0), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 dn = c - texelFetch(bz_src, clamp(q + ivec2(0, -1), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 ds = c - texelFetch(bz_src, clamp(q + ivec2(0, 1), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 d1 = c - texelFetch(bz_src, clamp(q + ivec2(-1, -1), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 d2 = c - texelFetch(bz_src, clamp(q + ivec2(1, 1), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 d3 = c - texelFetch(bz_src, clamp(q + ivec2(1, -1), ivec2(0), bz_hi), 0) * bz_scale;
-        vec4 d4 = c - texelFetch(bz_src, clamp(q + ivec2(-1, 1), ivec2(0), bz_hi), 0) * bz_scale;
+        vec4 dw = c - texelFetch(bz_src, clamp(q + ivec2(-1, 0), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 de = c - texelFetch(bz_src, clamp(q + ivec2(1, 0), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 dn = c - texelFetch(bz_src, clamp(q + ivec2(0, -1), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 ds = c - texelFetch(bz_src, clamp(q + ivec2(0, 1), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 d1 = c - texelFetch(bz_src, clamp(q + ivec2(-1, -1), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 d2 = c - texelFetch(bz_src, clamp(q + ivec2(1, 1), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 d3 = c - texelFetch(bz_src, clamp(q + ivec2(1, -1), bz_lo, bz_hi), 0) * bz_scale;
+        vec4 d4 = c - texelFetch(bz_src, clamp(q + ivec2(-1, 1), bz_lo, bz_hi), 0) * bz_scale;
         vec4 l = abs(dw + de + dn + ds);
         vec4 x4 = max(max(max(min(dw, de), -max(dw, de)), max(min(dn, ds), -max(dn, ds))),
                       max(max(min(d1, d2), -max(d1, d2)), max(min(d3, d4), -max(d3, d4))));
@@ -89,7 +104,12 @@ if (bz_li == 0u)
 		return R"GLSL(
 shared float em_tile[324];
 ivec2 em_size() { return textureSize(em_src, 0); }
-float em_tap(ivec2 p) { return texelFetch(em_src, clamp(p, ivec2(0), em_size() - ivec2(1)), 0).x * em_scale; }
+float em_tap(ivec2 p)
+{
+    ivec2 hi = max(em_size() - ivec2(1), ivec2(0));
+    float v = texelFetch(em_src, clamp(p, ivec2(0), hi), 0).x * em_scale;
+    return ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) ? 0.0 : v;
+}
 void em_store(ivec2 p, float r, float e) { imageStore(em_out, p, vec4(r, 0.0, 0.0, 1.0)); }
 )GLSL";
 	}
@@ -102,7 +122,14 @@ void em_store(ivec2 p, float r, float e) { imageStore(em_out, p, vec4(r, 0.0, 0.
 		return R"GLSL(
 shared float em_tile[324];
 ivec2 em_size() { return textureSize(em_src, 0); }
-float em_tap(ivec2 p) { return texelFetch(em_src, clamp(p, em_rect.xy, em_rect.zw - ivec2(1)), 0).x * em_scale; }
+float em_tap(ivec2 p)
+{
+    ivec2 hi = max(em_size() - ivec2(1), ivec2(0));
+    ivec2 lo = clamp(em_rect.xy, ivec2(0), hi);
+    ivec2 rhi = clamp(em_rect.zw - ivec2(1), lo, hi);
+    float v = texelFetch(em_src, clamp(p, lo, rhi), 0).x * em_scale;
+    return ((floatBitsToUint(v) & 0x7f800000u) == 0x7f800000u) ? 0.0 : v;
+}
 void em_store(ivec2 p, float r, float e)
 {
     bool inside = p.x >= em_rect.x && p.y >= em_rect.y && p.x < em_rect.z && p.y < em_rect.w;

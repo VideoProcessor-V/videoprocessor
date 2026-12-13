@@ -78,6 +78,9 @@ namespace LedDrive
 		bool framingDowngraded = false;
 		// Monotonic generation bumped when SetLightNow / CancelLight / BeginShutdown supersedes a queued light target.
 		uint64_t lightGeneration = 0;
+		// T2-01: true while the serial port is closed after write/read link failures.
+		bool linkLost = false;
+		int consecutiveWriteFailures = 0;
 	};
 
 	class IProjectorDriver
