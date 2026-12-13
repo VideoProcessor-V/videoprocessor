@@ -893,60 +893,25 @@ namespace Vpv
 				// to avoid overwriting moving foreground objects when P8 is absent.
 				const float* const renderedWarpHomography = (hasShiftCamera && extraCameraLabels) ? shiftCameraHomography : nullptr;
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
+				DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
+				const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
+				{
+					int pL = 0, pT = 0, pR = 0, pB = 0;
+					if (!warpGeo.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+						dejudder->EstimateWidth() == a.luma->params.w && dejudder->EstimateHeight() == a.luma->params.h)
+					{
+						warpGeo.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };
+						warpGeo.hasActiveSourceRect = true;
+						useGeo = &warpGeo;
+					}
+				}
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
 					// Wave-2 Step 5B: advect measured-valid fast-object shutter capsules to phase `shift` in RenderedWarp
 					// instead of freezing them in static warpGeo.holds (eliminating frozen hold judder & double-ball ghosts).
-					DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
-					const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
-					if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
-						f.fastObjects->frameIndex == f.sourceSequence)
-					{
-						const uint32_t tn = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
-						warpGeo.numFastObjects = 0;
-						for (uint32_t ti = 0; ti < tn && warpGeo.numFastObjects < DejudderRendered::Geometry::kMaxFastObjects; ++ti)
-						{
-							const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
-							if (!FastObjects::IsMeasuredValid(trk))
-								continue;
-							if (!std::isfinite(trk.radiusPx) || !(trk.radiusPx >= 0.0f))
-								continue;
-							float px = 0.0f, py = 0.0f;
-							FastObjects::EvaluateTrackPosition(trk, shift, px, py);
-							if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(trk.cx) || !std::isfinite(trk.cy))
-								continue;
-							DejudderRendered::Geometry::FastObjectWarpCapsule cap{};
-							cap.p0X = trk.cx;
-							cap.p0Y = trk.cy;
-							cap.pShiftX = px;
-							cap.pShiftY = py;
-							cap.radiusPx = (std::max)(trk.radiusPx, 1.0f);
-							if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > cap.radiusPx && std::isfinite(trk.streakAngleRad))
-							{
-								const float halfChord = 0.5f * trk.streakLenPx;
-								cap.h0X = halfChord * std::cos(trk.streakAngleRad);
-								cap.h0Y = halfChord * std::sin(trk.streakAngleRad);
-								const float eps = 1e-2f;
-								float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
-								FastObjects::EvaluateTrackPosition(trk, (std::max)(0.0f, shift - eps), xm, ym);
-								FastObjects::EvaluateTrackPosition(trk, (std::min)(1.0f, shift + eps), xp, yp);
-								const float tLen = std::hypot(xp - xm, yp - ym);
-								if (tLen > 1e-4f)
-								{
-									cap.hShiftX = halfChord * ((xp - xm) / tLen);
-									cap.hShiftY = halfChord * ((yp - ym) / tLen);
-								}
-								else
-								{
-									cap.hShiftX = cap.h0X;
-									cap.hShiftY = cap.h0Y;
-								}
-							}
-							warpGeo.fastObjects[static_cast<size_t>(warpGeo.numFastObjects++)] = cap;
-						}
-						if (warpGeo.numFastObjects > 0)
-							useGeo = &warpGeo;
-					}
+					DejudderRendered::PopulateFastObjects(f.fastObjects, f.sourceSequence, shift, warpGeo);
+					if (warpGeo.numFastObjects > 0)
+						useGeo = &warpGeo;
 					if (!dejudderExtras.dejudderRenderedWarp->Run(cached, warpField, warpTrust,
 						dejudder->GetSettings().minTrustedShare, shift, *useGeo, warpedPicture, warpSub,
 						&renderedWarpSettings, warpCamera, warpMask, warpVectorOk,
@@ -957,6 +922,13 @@ namespace Vpv
 						break;
 					}
 					image = DejudderRendered::Frame(warpedPicture, dejudderExtras.dejudderCache.Repr(), dejudderExtras.dejudderCache.Color());
+					if (warpedPicture)
+					{
+						const auto& tc = dejudderExtras.dejudderGeometry.targetCrop;
+						if (std::fabs(std::fabs(tc.x1 - tc.x0) - static_cast<float>(warpedPicture->params.w)) >= 1.0f ||
+							std::fabs(std::fabs(tc.y1 - tc.y0) - static_cast<float>(warpedPicture->params.h)) >= 1.0f)
+							image.crop = tc;
+					}
 					extraParams = &renderedParams;
 					renderedCrop = true;
 				}
@@ -1003,6 +975,12 @@ namespace Vpv
 						if (hasShiftCamera)
 							std::memcpy(motion.homography, shiftCameraHomography, sizeof(motion.homography));
 						motion.cameraLabels = extraCameraLabels;
+						{
+							int pL = 0, pT = 0, pR = 0, pB = 0;
+							if (a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB))
+								Interpolator::ApplyActivePictureRect(motion, true, dejudder->EstimateWidth(), dejudder->EstimateHeight(),
+									pL, pT, pR, pB, a.luma->params.w, a.luma->params.h);
+						}
 						float foCropX = 0.0f, foCropY = 0.0f;
 						if (processedFrame != nullptr)
 						{
@@ -1117,7 +1095,7 @@ namespace Vpv
 						if (!dejudderExtras.dejudderVectorField)
 							dejudderExtras.dejudderVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 						if (!dejudderExtras.dejudderVectorField->Run(warpField, warpTrust,
-							dejudder->GetSettings().minTrustedShare, shift - previousShift, dejudderExtras.dejudderGeometry, w, h, vectors,
+							dejudder->GetSettings().minTrustedShare, shift - previousShift, *useGeo, w, h, vectors,
 							warpSub, &renderedWarpSettings, warpCamera, false, renderedWarpHomography, renderedWarpLabels, extraCameraWeight))
 							vectors = nullptr;
 					}

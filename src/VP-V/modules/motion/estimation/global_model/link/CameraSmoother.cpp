@@ -58,26 +58,33 @@ namespace CameraLink
 				return false;
 			CameraModel::ModelType highest = CameraModel::ModelType::None;
 			for (size_t i = 0; i < count; ++i)
-				if (static_cast<int>(members[i].rec->params.type) > static_cast<int>(highest))
-					highest = members[i].rec->params.type;
+			{
+				const CameraModel::Params& mp = members[i].rec->params;
+				const CameraModel::ModelType mt = (mp.type != CameraModel::ModelType::None && mp.type != CameraModel::ModelType::Rotation3D && (mp.h[6] != 0.0 || mp.h[7] != 0.0))
+					? CameraModel::ModelType::Homography : mp.type;
+				highest = CameraModel::PromoteComposedModelType(highest, mt);
+			}
 			if (highest == CameraModel::ModelType::None)
 				return false;
-
 			const double sec = centre.pairSeconds;
 			if (highest != CameraModel::ModelType::Rotation3D && highest != CameraModel::ModelType::Affine && highest != CameraModel::ModelType::Homography)
 			{
-				double sum[4] = { 0.0, 0.0, 0.0, 0.0 };
-				double wsum = 0.0;
+				const CameraModel::CameraMotion* refR = &centre;
+				for (size_t i = 0; i < count; ++i) if (members[i].w > 0.0 && members[i].rec) { refR = members[i].rec; break; }
+				CameraModel::SimilarityRates rr; if (!CameraModel::ToSimilarity(refR->params, refR->picture, refR->pairSeconds, rr)) rr = refR->rates;
+				const double refTh = rr.angle * refR->pairSeconds;
+				double sum[4] = { 0.0, 0.0, 0.0, 0.0 }, wsum = 0.0;
 				bool allTranslation = true;
 				for (size_t i = 0; i < count; ++i)
 				{
 					const CameraModel::CameraMotion& r = *members[i].rec;
+					if (!(r.pairSeconds > 0.0)) continue;
 					CameraModel::SimilarityRates rates;
 					if (!CameraModel::ToSimilarity(r.params, r.picture, r.pairSeconds, rates))
 						rates = r.rates;
 					const double w = members[i].w;
 					sum[0] += w * rates.logScale;
-					sum[1] += w * rates.angle;
+					sum[1] += w * ((refTh + CameraModel::WrapArc(rates.angle * r.pairSeconds - refTh)) / r.pairSeconds);
 					sum[2] += w * rates.tx;
 					sum[3] += w * rates.ty;
 					wsum += w;
@@ -88,7 +95,7 @@ namespace CameraLink
 					return false;
 				CameraModel::SimilarityRates avg;
 				avg.logScale = sum[0] / wsum;
-				avg.angle = sum[1] / wsum;
+				avg.angle = CameraModel::WrapArc((sum[1] / wsum) * sec) / sec;
 				avg.tx = sum[2] / wsum;
 				avg.ty = sum[3] / wsum;
 				if (allTranslation)
@@ -142,7 +149,8 @@ namespace CameraLink
 				s[c].w = 1.0;
 			}
 			CameraModel::Params p;
-			if (!CameraModel::SolveMinimal(highest, s, CameraModel::MinimalCount(highest), p))
+			const double hd = 0.5 * std::hypot(static_cast<double>(centre.picture.Width()), static_cast<double>(centre.picture.Height()));
+			if (!CameraModel::FitWeighted(highest, s, 4, hd, p) && !(highest == CameraModel::ModelType::Homography && CameraModel::SolveMinimal(highest, s, 4, p)))
 				return false;
 			p.type = highest;
 			out = p;
@@ -189,8 +197,11 @@ namespace CameraLink
 						: (causal.absThresholdPx > 0.0
 							? causal.absThresholdPx
 							: DerivedLooBaseThresholdPx(causal.picture));
-					const double looThrPx = baseThrPx * (haveCubic4 ? std::sqrt(35.0 / 18.0) : std::sqrt(1.5));
-					if (eval.innovationPx > looThrPx)
+					const double looThrPx = baseThrPx * (haveCubic4 ? std::sqrt(35.0 / 18.0) : std::sqrt(1.5)), sideThr = baseThrPx * std::sqrt(2.0);
+					auto sc = [&](const CameraModel::CameraMotion& r) { return (std::fabs(r.pairSeconds - causal.pairSeconds) <= 1e-12 * causal.pairSeconds) ? r.params : CameraModel::TimeScale(r.params, causal.pairSeconds / r.pairSeconds, r.picture); };
+					const double dPrevPx = CameraModel::MaxCornerDifference(causal.params, sc(*prev1), causal.picture) * diag;
+					const double dNextPx = CameraModel::MaxCornerDifference(causal.params, sc(*next1), causal.picture) * diag;
+					if (eval.innovationPx > looThrPx && dPrevPx > sideThr && dNextPx > sideThr)
 						eval.spikeFlagged = true;
 				}
 			}
@@ -487,6 +498,7 @@ namespace CameraLink
 			auto rec = std::make_shared<CameraModel::CameraMotion>(*causal);
 			rec->smoothed = true;
 			rec->smoothedParams = sp;
+			CameraModel::SimilarityRates smR; if (CameraModel::ToSimilarity(sp, rec->picture, rec->pairSeconds, smR)) rec->rates = smR;
 			out.record = std::move(rec);
 			out.smoothed = true;
 			m_counters.smoothed.fetch_add(1, std::memory_order_relaxed);
@@ -664,6 +676,7 @@ namespace CameraLink
 						smoothedParams = SubstituteLooSpike(req.seq, centre, activeLead, loo.looHat, findWindowRec);
 					result.smoothed = true;
 					result.smoothedParams = smoothedParams;
+					CameraModel::SimilarityRates smR; if (CameraModel::ToSimilarity(smoothedParams, result.picture, result.pairSeconds, smR)) result.rates = smR;
 					usedLead = static_cast<uint8_t>(activeLead);
 				}
 			}

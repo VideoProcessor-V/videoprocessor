@@ -612,14 +612,14 @@ namespace FastObjects
 			// streaks still meets the strong-ball storm ceiling and stays asleep.
 			if (!IsBallLike(b))
 			{
-				if (b.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) &&
-					b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+				if ((b.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) || StreakIsMotionBlur(b)) &&
+					EffectiveMotionBlurSnr(b) >= static_cast<float>(kIsolatedWakeSigma))
 					++outStrongBallCount;
 				continue;
 			}
 
 			++outBallCandCount;
-			if (b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+			if (EffectiveMotionBlurSnr(b) >= static_cast<float>(kIsolatedWakeSigma))
 				++outStrongBallCount;
 			if (b.peakSnr > outMaxPeakSnr)
 				outMaxPeakSnr = b.peakSnr;
@@ -1890,9 +1890,9 @@ namespace FastObjects
 				continue;
 			if (b.nearLargeObject && !b.recoveredFromP8Split)
 				continue;
-			if (b.circularity < static_cast<float>(0.5 * kLargeBallMinCircularity))
+			if (b.circularity < static_cast<float>(0.5 * kLargeBallMinCircularity) && !StreakIsMotionBlur(b))
 				continue;
-			if (b.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+			if (EffectiveMotionBlurSnr(b) >= static_cast<float>(kIsolatedWakeSigma))
 				++activeStrongBallBlobs;
 		}
 		if (justWokeFromScout || trajectory_.HasConfirmedOrCoastingTracks())

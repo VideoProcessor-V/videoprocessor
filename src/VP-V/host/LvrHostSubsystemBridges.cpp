@@ -39,6 +39,25 @@ namespace
 	using VpvHostInternal::ResolveVerticalPictureAlignment;
 	using VpvHostInternal::SaveTestShaderCacheOverride;
 	using VpvHostInternal::SteadyClock;
+
+	bool HasPipelineSlotOffToken(const std::string& list, const char* slotName)
+	{
+		if (list.empty() || slotName == nullptr || *slotName == '\0')
+			return false;
+		const size_t wantLen = std::strlen(slotName);
+		size_t i = 0;
+		while (i < list.size())
+		{
+			while (i < list.size() && (list[i] == ',' || list[i] == ' ' || list[i] == ';' || list[i] == '\t'))
+				++i;
+			const size_t start = i;
+			while (i < list.size() && list[i] != ',' && list[i] != ' ' && list[i] != ';' && list[i] != '\t')
+				++i;
+			if (i - start == wantLen && list.compare(start, wantLen, slotName) == 0)
+				return true;
+		}
+		return false;
+	}
 }
 
 // ImplState member bodies owned by this subsystem-bridges TU
@@ -174,7 +193,11 @@ void VpvHostAccess::ImplState::NoteRepairTextureIdle(pl_gpu gpu)
 		textureRestore.Release(gpu);
 		DebugLog::Log("Texture restore: idle, textures released (%llu so far)", static_cast<unsigned long long>(textureRestoreIdle.Releases()));
 	}
-	if (vpvSettings.temporalDetail == "off" && tdHost.HoldsGpuResources())
+	const bool tdSlotSwitchedOff =
+		HasPipelineSlotOffToken(vpvSettings.pipelineSlotsOff, "repair.temporal_detail") ||
+		((vpvSettings.temporalDetail == "on" || pipelineSlots.HasComponent(PipelineSlots::Id::RepairTemporalDetail)) &&
+		 !pipelineSlots.Enabled(PipelineSlots::Id::RepairTemporalDetail));
+	if ((vpvSettings.temporalDetail == "off" || tdSlotSwitchedOff) && tdHost.HoldsGpuResources())
 	{
 		tdHost.ReleaseGpu(gpu);
 	}
@@ -272,35 +295,64 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.originalPathway = pipelineSlots.OriginalPathway();
 	f.host = this;
 	f.seq = sourceSequence;
-	f.width = static_cast<int>(renderImage.crop.x1 - renderImage.crop.x0);
-	f.height = static_cast<int>(renderImage.crop.y1 - renderImage.crop.y0);
-	f.cropOriginX = std::isfinite(renderImage.crop.x0) ? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;
-	f.cropOriginY = std::isfinite(renderImage.crop.y0) ? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;
 	if (renderImage.num_planes > 0 && renderImage.planes[0].texture)
 	{
 		f.sourceWidth = renderImage.planes[0].texture->params.w;
 		f.sourceHeight = renderImage.planes[0].texture->params.h;
 	}
+	const float rawCropW = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
+		? std::fabs(renderImage.crop.x1 - renderImage.crop.x0) : 0.0f;
+	const float rawCropH = (std::isfinite(renderImage.crop.y0) && std::isfinite(renderImage.crop.y1))
+		? std::fabs(renderImage.crop.y1 - renderImage.crop.y0) : 0.0f;
+	const int cropW = static_cast<int>(std::lround(rawCropW));
+	const int cropH = static_cast<int>(std::lround(rawCropH));
+	f.width = (cropW > 0 && cropH > 0) ? cropW : f.sourceWidth;
+	f.height = (cropW > 0 && cropH > 0) ? cropH : f.sourceHeight;
+	f.cropOriginX = (std::isfinite(renderImage.crop.x0) && std::isfinite(renderImage.crop.x1))
+		? (std::min)(renderImage.crop.x0, renderImage.crop.x1) : 0.0f;   // VPV-FALLBACK none: inverted crop normalization
+	f.cropOriginY = (std::isfinite(renderImage.crop.y0) && std::isfinite(renderImage.crop.y1))
+		? (std::min)(renderImage.crop.y0, renderImage.crop.y1) : 0.0f;   // VPV-FALLBACK none: inverted crop normalization
+	const bool rebaseSlotRuns = pipelineSlots.Runs(PipelineSlots::Id::ScalingRebase);
+	f.rebaseScaled = rebaseSlotRuns &&
+		((rebaseFactor > 0.0 && rebaseFactor < 1.0 - 1e-4) ||
+		 (rebaseFactorX > 0.0 && rebaseFactorX < 1.0 - 1e-4));
 	f.syncFallback = [this](const FallbackCatalog::Decision& d) { SyncFallback(d); };
-	if (f.originalPathway || vpvSettings.temporalDetail == "off")
+	const bool tdSlotSwitchedOff =
+		HasPipelineSlotOffToken(vpvSettings.pipelineSlotsOff, "repair.temporal_detail") ||
+		((vpvSettings.temporalDetail == "on" || pipelineSlots.HasComponent(PipelineSlots::Id::RepairTemporalDetail)) &&
+		 !pipelineSlots.Enabled(PipelineSlots::Id::RepairTemporalDetail));
+	if (f.originalPathway || vpvSettings.temporalDetail == "off" || tdSlotSwitchedOff)
 	{
-		tdHost.OnFrame(f);
+		if (tdSlotSwitchedOff)
+			tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
+		else
+			tdHost.OnFrame(f);
 		ReleaseFallback("product.temporal_detail");
 		ReleaseFallback("scratch_arena");
 		return;
 	}
-	// Wave B (T-A3 + T-A7) + Stage 4: enforce LatencyMode priority + UnifiedHorizonLadder + SpareHost P3 precompute.
-	const VpSkeleton::Admission::LatencyMode effLat = EffectiveLatencyMode();
+	// Wave B (T-A3 + T-A7) + Stage 4 + AUD-15: enforce LatencyMode & queue-profile low-latency priority + fallback cleanup.
+	const int queuedAhead = queueAheadCapacity.load(std::memory_order_acquire);
+	VpSkeleton::Admission::LatencyMode effLat = EffectiveLatencyMode();
+	if (effLat == VpSkeleton::Admission::LatencyMode::Standard &&
+		pipelineSlots.Runs(PipelineSlots::Id::InputQueueTiming) &&
+		EffectiveLowLatency())
+	{
+		effLat = (queuedAhead <= 0)
+			? VpSkeleton::Admission::LatencyMode::Competitive
+			: VpSkeleton::Admission::LatencyMode::Games;
+	}
 	TdV2::QueuePriorityInput qpi;
 	qpi.tdEnabled = true;
 	qpi.latencyMode = effLat;
 	qpi.tdGamesMode = vpvSettings.tdGamesMode;
-	qpi.queuedAheadFrames = queueAheadCapacity.load(std::memory_order_acquire);
+	qpi.queuedAheadFrames = queuedAhead;
 	const TdV2::QueuePriorityDecision qp = TdV2::EvaluateQueuePriority(qpi);
 	SyncFallback(qp.tdLatencyFallback);
 	if (!qp.tdProductsAllowed)
 	{
 		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
+		ReleaseFallback("scratch_arena");
 		return;
 	}
 	f.picturePassConnected = EntranceSegment::Wired(EntranceSegment::Stage::TemporalDetail);
@@ -323,11 +375,38 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 			f.renderHeadroomAllowsAssist = (budgetMs > 0.0 && !f.renderBudgetExceeded);
 		}
 	}
+	const bool rebaseRuns = rebaseSlotRuns &&
+		!temporalRenderer.Active() &&
+		!(SteadyClock::now() < rebasePausedUntil) &&
+		!rebaseWarmup.Pending();
+	f.rebaseFactorX = rebaseRuns ? rebaseFactorX : 1.0;
+	f.rebaseFactorY = rebaseRuns ? rebaseFactor : 1.0;
+	double planFx = 1.0, planFy = 1.0;
+	if (rebaseRuns && f.sourceHeight > 0)
+	{
+		if (vpvSettings.sourceResolution == "auto")
+		{
+			const double ar = vpv.sourceAnalysis.sourceMonitor.AutoRatio();
+			planFx = (rebaseFactorX > 0.0 && rebaseFactorX < 1.0) ? rebaseFactorX : ((ar > 0.0 && ar < 1.0) ? ar : 1.0);
+			planFy = (rebaseFactor > 0.0 && rebaseFactor < 1.0) ? rebaseFactor : ((ar > 0.0 && ar < 1.0) ? ar : 1.0);
+		}
+		else
+		{
+			planFy = SourceRebase::Factor(vpvSettings.sourceResolution, f.sourceHeight);
+			planFx = SourceRebase::FactorX(vpvSettings.sourceResolution, f.sourceWidth, f.sourceHeight);
+		}
+	}
+	const bool rebaseActive = rebaseRuns &&
+		((planFx > 0.0 && planFx < 1.0 - 1.0e-4) || (planFy > 0.0 && planFy < 1.0 - 1.0e-4) || rebaseFade < 1.0);
+	f.rebaseActive = rebaseActive;
+
 	FastObjects::FastObjectTrackSet foTracks;
 	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
 	{
 		f.fastObjects = &foTracks;
-		if (d3d11 && d3d11->device && f.width > 0 && f.height > 0)
+		const int maskW = f.sourceWidth > 0 ? f.sourceWidth : f.width;
+		const int maskH = f.sourceHeight > 0 ? f.sourceHeight : f.height;
+		if (d3d11 && d3d11->device && maskW > 0 && maskH > 0)
 		{
 			ID3D11DeviceContext* foCtx = nullptr;
 			d3d11->device->GetImmediateContext(&foCtx);
@@ -335,7 +414,7 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 			{
 				ID3D11ShaderResourceView* foMaskSrv = nullptr;
 				(void)fastObjectsHost.BuildTdSweptMaskForFrame(
-					foCtx, sourceSequence, f.width, f.height, f.cropOriginX, f.cropOriginY,
+					foCtx, sourceSequence, maskW, maskH, 0.0f, 0.0f,
 					foMaskSrv, &f.fastObjectMaskD3dTex);
 				foCtx->Release();
 			}
@@ -356,7 +435,8 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 				&vectorEngine,
 				dejudderSourceHz,
 				tdResyncDiscontinuity,
-				f.syncFallback);
+				f.syncFallback,
+				rebaseActive);
 		}
 	}
 }

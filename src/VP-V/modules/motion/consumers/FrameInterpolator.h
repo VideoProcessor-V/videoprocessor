@@ -54,13 +54,31 @@ namespace Interpolator
 			float p1X = 0.0f, p1Y = 0.0f;                 // p(1) center in source-luma px
 			float capRadiusPx = 0.0f;                     // Swept disocclusion capsule radius in source-luma px
 			float halfAxisAlphaX = 0.0f, halfAxisAlphaY = 0.0f; // Phase-t oriented shutter half-chord (0 = disc)
-			float halfAxisEndX = 0.0f, halfAxisEndY = 0.0f;     // Endpoint frame-A/B shutter half-chord (0 = disc)
-			float impulseX = 0.0f, impulseY = 0.0f;       // Two-leg bounce vertex in source-luma px
+			float halfAxisEndX = 0.0f, halfAxisEndY = 0.0f;     // Endpoint frame-A shutter half-chord (0 = disc)
+			float halfAxisEnd1X = 0.0f, halfAxisEnd1Y = 0.0f;   // Optional endpoint frame-B post-bounce shutter half-chord
+			float impulseX = 0.0f, impulseY = 0.0f;             // Two-leg bounce vertex in source-luma px
 			bool hasImpulse = false;
+			bool hasEnd1Axis = false;
 		};
 		FastObjectRegion fastObjects[kMaxFastObjects];
 		int fastObjectCount = 0;
+		bool hasActivePicture = false;
+		float picX0 = 0.0f, picY0 = 0.0f, picX1 = 0.0f, picY1 = 0.0f;
 	};
+
+	constexpr bool WantEstimateOcclusionMask(bool occ, InterpolationPolicy::Mode m, bool gaps, bool gapOnly)
+	{
+		return occ || m != InterpolationPolicy::Mode::Off || gaps || gapOnly;
+	}
+
+	inline bool ApplyActivePictureRect(Motion& m, bool ok, int rW, int rH, int l, int t, int r, int b, int pW, int pH)
+	{
+		if (!ok || pW <= 0 || pH <= 0 || rW != pW || rH != pH) return false;
+		const int x0 = l > 0 ? l : 0, y0 = t > 0 ? t : 0, x1 = r < pW ? r : pW, y1 = b < pH ? b : pH;
+		if (x1 <= x0 || y1 <= y0) return false;
+		m.hasActivePicture = true; m.picX0 = float(x0); m.picY0 = float(y0); m.picX1 = float(x1); m.picY1 = float(y1);
+		return true;
+	}
 
 	class FrameInterpolator
 	{

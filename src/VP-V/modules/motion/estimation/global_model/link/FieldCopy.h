@@ -109,12 +109,23 @@ namespace CameraLink
 				const int sx = (std::min)(tx / l.per, l.gridW - 1);
 				const size_t o = static_cast<size_t>(ty) * static_cast<size_t>(l.sourceGridW) + static_cast<size_t>(tx);
 				const float* b0 = bwd + (static_cast<size_t>(sy) * static_cast<size_t>(l.gridW) + static_cast<size_t>(sx)) * 4;
-				if (std::isfinite(b0[0]) && std::isfinite(b0[1]) && std::isfinite(b0[2]) && std::isfinite(b0[3]) &&
-					(b0[2] + (1.0f - b0[3]) * penalty <= l.sadTrustMax))
+				if (std::isfinite(b0[0]) && std::isfinite(b0[1]) && std::isfinite(b0[2]) && std::isfinite(b0[3]))
 				{
 					out.bwdX[o] = b0[0] * l.scaleToSourcePx;
 					out.bwdY[o] = b0[1] * l.scaleToSourcePx;
-					out.bwdTrust[o] = 1.0f;
+					const float blx = static_cast<float>(sx * 8 + 4) + b0[0], bly = static_cast<float>(sy * 8 + 4) + b0[1];
+					int fbx = static_cast<int>(std::floor(blx / 8.0f)), fby = static_cast<int>(std::floor(bly / 8.0f));
+					fbx = fbx < 0 ? 0 : fbx >= l.gridW ? l.gridW - 1 : fbx;
+					fby = fby < 0 ? 0 : fby >= l.gridH ? l.gridH - 1 : fby;
+					const float* fLand = fwd + (static_cast<size_t>(fby) * static_cast<size_t>(l.gridW) + static_cast<size_t>(fbx)) * 4;
+					if (std::isfinite(fLand[0]) && std::isfinite(fLand[1]))
+					{
+						const float bex = b0[0] + fLand[0], bey = b0[1] + fLand[1];
+						const bool bwdConsistent = std::sqrt(bex * bex + bey * bey) <= l.consistencyPx;
+						const float bw = b0[3] < 0.0f ? 0.0f : b0[3] > 1.0f ? 1.0f : b0[3];
+						const bool bwdGood = b0[2] + (1.0f - bw) * penalty <= l.sadTrustMax;
+						out.bwdTrust[o] = (bwdGood && bwdConsistent) ? 1.0f : 0.0f;
+					}
 				}
 				const float* f = fwd + (static_cast<size_t>(sy) * static_cast<size_t>(l.gridW) + static_cast<size_t>(sx)) * 4;
 				if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2]) || !std::isfinite(f[3]))

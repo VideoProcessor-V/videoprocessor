@@ -21,7 +21,7 @@ namespace CameraModel
 
 	// Minimal sample count: Translation 1, Similarity 2, Affine 3, Homography 4 (0 for None).
 	int MinimalCount(ModelType type);
-	Params ComposeRotation3D(double wx, double wy, double wz, double focalPx);
+	Params ComposeRotation3D(double wx, double wy, double wz, double focalPx, bool* okOut = nullptr);
 	bool FitRotation3DMinimal(const Sample* s, double focal0Px, Params& out);
 	bool FitRotation3DWeighted(const Sample* s, int count, double focal0Px, double sigmaVPx,
 		double picW, double picH, Params& out, double* fisherCondOut = nullptr);
@@ -43,6 +43,8 @@ namespace CameraModel
 	// a o b : apply b first, then a. Result type = the higher of the two types. `ok` (optional) false when the product cannot be
 	// normalised (GEM-136; same pattern as Invert): the returned value is then the unnormalised product, NOT a model, and a caller
 	// that passes `ok` must refuse it (count it, never score it as a result).
+	ModelType PromoteComposedModelType(ModelType a, ModelType b);
+	double WrapArc(double radians);
 	Params Compose(const Params& a, const Params& b, bool* ok = nullptr);
 
 	// Decompose into similarity rates per SECOND for a pair lasting pairSeconds (> 0):

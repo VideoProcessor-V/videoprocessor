@@ -41,16 +41,22 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	SyncEffectiveLowLatency();
 	if (settings.pipelineOriginalPathway || !VpQueueTiming::IsLowLatencyMode(nextLatencyMode))
 		ResetLowLatencyState(true);
+	const VpSkeleton::Admission::LatencyMode tdCheckLatencyMode =
+		(!settings.pipelineOriginalPathway && nextLatencyMode == VpSkeleton::Admission::LatencyMode::Standard && EffectiveLowLatency())
+		? ((queueAheadCapacity.load(std::memory_order_acquire) <= 0)
+			? VpSkeleton::Admission::LatencyMode::Competitive
+			: VpSkeleton::Admission::LatencyMode::Games)
+		: nextLatencyMode;
 	if (settings.pipelineOriginalPathway ||
 		settings.temporalDetail == "off" ||
-		nextLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
-		(nextLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !settings.tdGamesMode))
+		tdCheckLatencyMode == VpSkeleton::Admission::LatencyMode::Competitive ||
+		(tdCheckLatencyMode == VpSkeleton::Admission::LatencyMode::Games && !settings.tdGamesMode))
 	{
 		tdHost.Release(d3d11 ? d3d11->gpu : nullptr);
+		ReleaseFallback("scratch_arena");
 		if (settings.pipelineOriginalPathway || settings.temporalDetail == "off")
 		{
 			ReleaseFallback("product.temporal_detail");
-			ReleaseFallback("scratch_arena");
 		}
 	}
 	SyncGrainSeparationConfig(settings);
@@ -717,7 +723,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         });
     colourFrame.dv.swap(h.dvStage.TrimsParameterBuffer());
 #if defined(PL_COLOR_MAP_PARAMS_VPV_IDENTITY_PQ_PASSTHROUGH)
-    // A-H1: the patched libplacebo-388's identity-PQ pass-through (fl35 patch 0005) is default-off; only the VP-V
+    // A-H1: the patched libplacebo-388's identity-PQ pass-through (patch 0005) is default-off; only the VP-V
     // pathway opts in, so the Original pathway keeps upstream's linearize/delinearize round-trip bit for bit
     // (docs/design/upstream-divergence-register.md). Re-asserted every frame on the live colour-map parameters.
     h.bill.colorMapParams.vpv_identity_pq_passthrough = !h.pipelineSlots.OriginalPathway();
@@ -1204,33 +1210,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     h.RegisterDejudderCacheFrame(
         target, renderImage, relocatedSubtitle, subtitleCompositionSucceeded,
         submittedNls != nullptr, cadenceRepeat, sourceSequence);
-    // WP-24 repeat reuse, call 1 of 3.
-    h.repeatReuse.SetOptions({
-        h.vpvSettings.repeatRenderReuse,
-        h.pipelineSlots.OriginalPathway(),
-        h.pipelineSlots.Runs(PipelineSlots::Id::OutputPresentation)
-    });
-    if (h.repeatReuse.Active())
-    {
-        h.repeatReuse.SetContext(h.RepeatReuseContext(renderImage, target));
-        h.repeatReuse.PrepareFirstPresent(
-            RepeatRenderReuse::KeyFrom(
-                sourceSequence, cadenceRepeat, h.repeatNextQueued, frameGeneration,
-                h.activeSettingsGeneration, renderImage, target, h.renderParams,
-                h.DisplayLutSignature()),
-            h.frameHooks);
-    }
-    // libplacebo 7.360.1 drops the output encoding (limited range) after
-    // a texture-input PRE_OUTPUT hook; the repair runs first at OUTPUT,
-    // before any OUTPUT-stage shader such as the sigma-delta.
-    h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);
-    // S3 step 4.
-    if (h.outputFinish.Repair(
-            h.frameHooks, &h.s3Frame.renderErrors,
-            target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
-    {
-        h.NoteEncodingRepairActive(target.repr);
-    }
+    h.NoteLaneAheadHost();
     if (&frameParams != &h.renderParams)
         frameParams = h.renderParams;
     h.shaderCompile.Mark(h.cache, "frame hook collection");   // L2 stage A mark: what the host compiled before the render call
@@ -1407,6 +1387,34 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 h.activeSettings.quality)
         });
     h.OrderFrameSlotHooks();
+    // SEAM-24 (WP-24 repeat reuse, call 1 of 3): run strictly after peak_detect_params, color_adjustment,
+    // deband_params, ColourDmPre, adaptiveStage.ApplyLight, and OrderFrameSlotHooks() are finalized.
+    h.repeatReuse.SetOptions({
+        h.vpvSettings.repeatRenderReuse,
+        h.pipelineSlots.OriginalPathway(),
+        h.pipelineSlots.Runs(PipelineSlots::Id::OutputPresentation)
+    });
+    if (h.repeatReuse.Active())
+    {
+        h.repeatReuse.SetContext(h.RepeatReuseContext(renderImage, target));
+        h.repeatReuse.PrepareFirstPresent(
+            RepeatRenderReuse::KeyFrom(
+                sourceSequence, cadenceRepeat, h.repeatNextQueued, frameGeneration,
+                h.activeSettingsGeneration, renderImage, target, frameParams,
+                h.DisplayLutSignature()),
+            h.frameHooks);
+    }
+    // libplacebo 7.360.1 drops the output encoding (limited range) after
+    // a texture-input PRE_OUTPUT hook (including rendered-picture cache hook);
+    // the repair runs first at OUTPUT, before any OUTPUT-stage shader such as the sigma-delta.
+    h.s3Frame.renderErrors = pl_renderer_get_errors(h.renderer);
+    // S3 step 4.
+    if (h.outputFinish.Repair(
+            h.frameHooks, &h.s3Frame.renderErrors,
+            target.lut ? target.lut_type : PL_LUT_UNKNOWN, target.repr))
+    {
+        h.NoteEncodingRepairActive(target.repr);
+    }
     h.NoteLiveHooks(h.frameHooks, effectiveNls);   // D6 #3 / fix soak-shader: record final ordered chain including ColourDmPre
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());

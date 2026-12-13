@@ -83,6 +83,7 @@ namespace FastObjects
 		constexpr uint32_t kLargeObjBorder = 1u << 5;   // M9: outer 1-block boundary of large P8 Object w/ interior (1.5x sigma recovery)
 		constexpr uint32_t kP8Split = 1u << 6;          // M9: Object block split off from large Object by P7 NVOF velocity discontinuity
 		constexpr uint32_t kLargeObjInterior = 1u << 7; // M9: hard-masked interior of large P8 Object component (rejects interior-abutting player fragments)
+		constexpr uint32_t kNearObjContact = 1u << 8;   // M3-02: 1-block dilated contact around ANY P8 Label::Object (includes thin racquets/sticks/bats)
 	}
 
 	// M9: 16-byte active tile descriptor for tile-only ACTIVE GPU dispatch (64x64 working-plane samples snapped to 64).
@@ -414,6 +415,7 @@ namespace FastObjects
 	{
 	public:
 		static constexpr int kLumaRingSlots = 3;
+		static constexpr int kChromaRingSlots = 6;
 
 		FastObjectGpuUploader();
 		~FastObjectGpuUploader();
@@ -455,6 +457,45 @@ namespace FastObjects
 			std::string* why = nullptr);
 
 		void ResetLumaRing();
+
+		bool LookupChromaRingSrv(
+			uint64_t seq,
+			ID3D11ShaderResourceView*& outSrv,
+			int& outCw,
+			int& outCh,
+			float& outNeutral);
+		bool AcquireChromaRingTarget(
+			uint64_t seq,
+			int cw,
+			int ch,
+			float neutral,
+			ID3D11Texture2D*& outTex,
+			ID3D11ShaderResourceView*& outSrv,
+			std::string* why = nullptr);
+		bool UploadPackedChromaSlot(
+			ID3D11DeviceContext* context,
+			uint64_t seq,
+			int cw,
+			int ch,
+			const uint16_t* packedRg16,
+			float neutral,
+			ID3D11ShaderResourceView*& outSrv,
+			std::string* why = nullptr);
+		bool InspectAndStagePackedChromaSrv(
+			ID3D11DeviceContext* context,
+			uint64_t seq,
+			ID3D11ShaderResourceView* srv,
+			int& outCw,
+			int& outCh,
+			float& outNeutral,
+			std::string* why = nullptr);
+		bool TryReadStagedChroma(
+			ID3D11DeviceContext* context,
+			uint64_t seq,
+			std::vector<float>& outCb,
+			std::vector<float>& outCr,
+			int& outCw,
+			int& outCh);
 
 		size_t AllocatedVramBytes() const { return allocatedVramBytes_; }
 		uint64_t LumaRingPlaneUploads() const;

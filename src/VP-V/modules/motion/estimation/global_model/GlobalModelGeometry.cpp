@@ -16,6 +16,7 @@ namespace CameraModel
 		const double kCollinearTiny = 1e-9;   // |cross| relative to the squared extent
 		const double kSpreadTiny = 1e-6;      // point spread relative to the picture half diagonal
 		const double kHomogeneousTiny = 1e-12;
+		const double kSqrt2 = 1.4142135623730951;
 
 		// Solve a (n x n, row-major, destroyed) * x = b (b overwritten with x). Partial pivoting;
 		// false when a pivot is tiny relative to the largest matrix entry or the result is not finite.
@@ -336,23 +337,27 @@ namespace CameraModel
 			if (!AllFinite9(p.h) || !std::isfinite(f))
 				return IdentityParams(p.type);
 
-			if (p.type == ModelType::Translation)
+			const bool hasPersp = (p.type == ModelType::Homography || p.type == ModelType::Rotation3D || p.h[6] != 0.0 || p.h[7] != 0.0);
+			if (!hasPersp && (p.type == ModelType::Translation || p.type == ModelType::Similarity))
 			{
-				Params o = IdentityParams(ModelType::Translation);
-				o.h[2] = p.h[2] * f;
-				o.h[5] = p.h[5] * f;
-				return o;
-			}
-			if (p.type == ModelType::Similarity)
-			{
-				const double a = p.h[0], b = p.h[3];
+				if (!(std::fabs(p.h[8]) > 1e-12))
+					return IdentityParams(p.type);
+				const double invW = 1.0 / p.h[8];
+				if (p.type == ModelType::Translation)
+				{
+					Params o = IdentityParams(ModelType::Translation);
+					o.h[2] = (p.h[2] * invW) * f;
+					o.h[5] = (p.h[5] * invW) * f;
+					return o;
+				}
+				const double a = p.h[0] * invW, b = p.h[3] * invW;
 				const double s = std::sqrt(a * a + b * b);
 				if (!(s > 0) || !std::isfinite(s))
 					return IdentityParams(p.type);
 				const double ls = std::log(s) * f;
 				const double th = std::atan2(b, a) * f;
 				const double sf = std::exp(ls);
-				return MakeSimilarity(sf * std::cos(th), sf * std::sin(th), p.h[2] * f, p.h[5] * f);
+				return MakeSimilarity(sf * std::cos(th), sf * std::sin(th), (p.h[2] * invW) * f, (p.h[5] * invW) * f);
 			}
 
 			if (picture.Empty())
@@ -375,12 +380,12 @@ namespace CameraModel
 			}
 			Params o;
 			bool ok;
-			if (p.type == ModelType::Affine)
-				ok = FitWeighted(ModelType::Affine, smp, 4, 0.5 * Diagonal(picture), o);
-			else if (p.type == ModelType::Rotation3D)
+			if (p.type == ModelType::Rotation3D)
 				ok = FitRotation3DWeighted(smp, 4, Diagonal(picture), 0.25, picture.Width(), picture.Height(), o, nullptr);
-			else
+			else if (p.type == ModelType::Homography || p.h[6] != 0.0 || p.h[7] != 0.0)
 				ok = SolveMinimal(ModelType::Homography, smp, 4, o);
+			else
+				ok = FitWeighted(p.type, smp, 4, 0.5 * Diagonal(picture), o);
 			if (!ok)
 				return IdentityParams(p.type);
 			return o;
@@ -394,8 +399,10 @@ namespace CameraModel
 		return p;
 	}
 
-	Params ComposeRotation3D(double wx, double wy, double wz, double f)
+	Params ComposeRotation3D(double wx, double wy, double wz, double f, bool* okOut)
 	{
+		if (okOut) *okOut = false;
+		if (!std::isfinite(wx) || !std::isfinite(wy) || !std::isfinite(wz) || !std::isfinite(f) || !(f > 0.0)) return IdentityParams(ModelType::Rotation3D);
 		const double th = std::sqrt(wx * wx + wy * wy + wz * wz);
 		double R[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 		if (th > 1e-12)
@@ -406,12 +413,15 @@ namespace CameraModel
 			R[3] = ky * kx * v + kz * s; R[4] = c + ky * ky * v;      R[5] = ky * kz * v - kx * s;
 			R[6] = kz * kx * v - ky * s; R[7] = kz * ky * v + kx * s; R[8] = c + kz * kz * v;
 		}
+		if (!AllFinite9(R) || !(R[8] > 0.2)) return IdentityParams(ModelType::Rotation3D);
 		Params out;
 		out.type = ModelType::Rotation3D;
-		const double invR22 = (std::fabs(R[8]) > 1e-12) ? (1.0 / R[8]) : 1.0;
+		const double invR22 = 1.0 / R[8];
 		out.h[0] = R[0] * invR22;       out.h[1] = R[1] * invR22;       out.h[2] = (f * R[2]) * invR22;
 		out.h[3] = R[3] * invR22;       out.h[4] = R[4] * invR22;       out.h[5] = (f * R[5]) * invR22;
 		out.h[6] = (R[6] / f) * invR22; out.h[7] = (R[7] / f) * invR22; out.h[8] = 1.0;
+		if (!AllFinite9(out.h)) return IdentityParams(ModelType::Rotation3D);
+		if (okOut) *okOut = true;
 		return out;
 	}
 
@@ -438,7 +448,7 @@ namespace CameraModel
 		const double G[3][3] = { { g1x, g2x, g3x }, { g1y, g2y, g3y }, { g1z, g2z, g3z } };
 		double R[9];
 		for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) R[r * 3 + c] = G[r][0] * E[c][0] + G[r][1] * E[c][1] + G[r][2] * E[c][2];
-		if (!(std::fabs(R[8]) > 0.2)) return false;
+		if (!AllFinite9(R) || !(R[8] > 0.2)) return false;
 		const double inv = 1.0 / R[8];
 		out.type = ModelType::Rotation3D;
 		out.h[0] = R[0] * inv; out.h[1] = R[1] * inv; out.h[2] = (f0 * R[2]) * inv;
@@ -455,10 +465,12 @@ namespace CameraModel
 		const double effSigV = (sigmaV > 1e-3) ? sigmaV : 0.25;
 		const double priorPrec = (effSigV * effSigV) / (sigmaU * sigmaU);
 		double M4[4][4] = {};
-		for (int iter = 0; iter < 4; ++iter)
+		bool cOk = false;
+		for (int iter = 0; iter < 10; ++iter)
 		{
 			const double f = f0 * std::exp(u);
-			const Params cur = ComposeRotation3D(wx, wy, wz, f);
+			const Params cur = ComposeRotation3D(wx, wy, wz, f, &cOk);
+			if (!cOk) return false;
 			double A[4][4] = {}, b[4] = {};
 			A[3][3] = priorPrec; b[3] = -priorPrec * u;
 			for (int i = 0; i < count; ++i)
@@ -486,34 +498,45 @@ namespace CameraModel
 				for (int r = col + 1; r < 4; ++r) { const double fMul = aug[r][col] / aug[col][col]; for (int c = col; c < 5; ++c) aug[r][c] -= fMul * aug[col][c]; }
 			}
 			double d[4];
-			for (int r = 3; r >= 0; --r) { double sVal = aug[r][4]; for (int c = r + 1; c < 4; ++c) sVal -= aug[r][c] * d[c]; d[r] = sVal / aug[r][r]; }
+			for (int r = 3; r >= 0; --r) { double sVal = aug[r][4]; for (int c = r + 1; c < 4; ++c) sVal -= aug[r][c] * d[c]; d[r] = sVal / aug[r][r]; if (!std::isfinite(d[r])) return false; }
 			wx += d[0]; wy += d[1]; wz += d[2];
 			u = (std::max)(-1.38629436, (std::min)(1.38629436, u + d[3]));
+			if (std::fabs(d[0]) < 1e-11 && std::fabs(d[1]) < 1e-11 && std::fabs(d[2]) < 1e-11 && std::fabs(d[3]) < 1e-11)
+				break;
 		}
 		const double fFinal = f0 * std::exp(u);
-		out = ComposeRotation3D(wx, wy, wz, fFinal);
+		out = ComposeRotation3D(wx, wy, wz, fFinal, &cOk);
+		if (!cOk) return false;
 		if (fisherCondOut != nullptr && picW > 0.0 && picH > 0.0)
 		{
-			const double det = M4[0][0] * (M4[1][1] * M4[2][2] - M4[1][2] * M4[2][1])
-			                 - M4[0][1] * (M4[1][0] * M4[2][2] - M4[1][2] * M4[2][0])
-			                 + M4[0][2] * (M4[1][0] * M4[2][1] - M4[1][1] * M4[2][0]);
-			if (std::fabs(det) < 1e-12) { *fisherCondOut = 0.0; return true; }
-			double invM3[3][3] = {
-				{ (M4[1][1]*M4[2][2] - M4[1][2]*M4[2][1])/det, -(M4[0][1]*M4[2][2] - M4[0][2]*M4[2][1])/det, (M4[0][1]*M4[1][2] - M4[0][2]*M4[1][1])/det },
-				{ -(M4[1][0]*M4[2][2] - M4[1][2]*M4[2][0])/det, (M4[0][0]*M4[2][2] - M4[0][2]*M4[2][0])/det, -(M4[0][0]*M4[1][2] - M4[0][2]*M4[1][0])/det },
-				{ (M4[1][0]*M4[2][1] - M4[1][1]*M4[2][0])/det, -(M4[0][0]*M4[2][1] - M4[0][1]*M4[2][0])/det, (M4[0][0]*M4[1][1] - M4[0][1]*M4[1][0])/det }
-			};
+			M4[3][3] = (std::max)(0.0, M4[3][3] - priorPrec);
+			double a4[4][8] = {}, md = 0.0;
+			for (int r = 0; r < 4; ++r) { md = (std::max)(md, std::fabs(M4[r][r])); for (int c = 0; c < 4; ++c) a4[r][c] = M4[r][c]; a4[r][4 + r] = 1.0; }
+			bool ok4 = (md > 1e-12) && std::isfinite(md);
+			for (int col = 0; col < 4 && ok4; ++col)
+			{
+				int piv = col;
+				for (int r = col + 1; r < 4; ++r) if (std::fabs(a4[r][col]) > std::fabs(a4[piv][col])) piv = r;
+				if (!(std::fabs(a4[piv][col]) > 1e-12 * md) || !std::isfinite(a4[piv][col])) { ok4 = false; break; }
+				if (piv != col) for (int c = 0; c < 8; ++c) std::swap(a4[col][c], a4[piv][c]);
+				const double ip = 1.0 / a4[col][col];
+				for (int c = 0; c < 8; ++c) a4[col][c] *= ip;
+				for (int r = 0; r < 4; ++r) if (r != col) { const double fm = a4[r][col]; for (int c = 0; c < 8; ++c) a4[r][c] -= fm * a4[col][c]; }
+			}
+			if (!ok4) { *fisherCondOut = 0.0; return true; }
 			double nEff = 0.0; for (int i = 0; i < count; ++i) if (s[i].w > 0.0) nEff += s[i].w;
 			const double cx[4] = { -0.5 * picW, 0.5 * picW, -0.5 * picW, 0.5 * picW };
 			const double cy[4] = { -0.5 * picH, -0.5 * picH, 0.5 * picH, 0.5 * picH };
-			double traceAvg = 0.0;
+			const double invF = 1.0 / fFinal;
+			double tr = 0.0;
 			for (int k = 0; k < 4; ++k)
 			{
-				const double Jx[3] = { -(cx[k]*cy[k])/fFinal, fFinal + (cx[k]*cx[k])/fFinal, -cy[k] };
-				const double Jy[3] = { -fFinal - (cy[k]*cy[k])/fFinal, (cx[k]*cy[k])/fFinal, cx[k] };
-				for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) traceAvg += 0.25 * (Jx[r]*invM3[r][c]*Jx[c] + Jy[r]*invM3[r][c]*Jy[c]);
+				const double Jx[4] = { -(cx[k]*cy[k])*invF, fFinal + (cx[k]*cx[k])*invF, -cy[k], fFinal*wy + (wx*cx[k]*cy[k] - wy*cx[k]*cx[k])*invF };
+				const double Jy[4] = { -fFinal - (cy[k]*cy[k])*invF, (cx[k]*cy[k])*invF, cx[k], -fFinal*wx + (wx*cy[k]*cy[k] - wy*cx[k]*cy[k])*invF };
+				for (int r = 0; r < 4; ++r) for (int c = 0; c < 4; ++c) tr += Jx[r]*a4[r][4 + c]*Jx[c] + Jy[r]*a4[r][4 + c]*Jy[c];
 			}
-			*fisherCondOut = (traceAvg > 1e-12 && nEff > 0.0) ? (std::min)(1.0, std::sqrt(5.0 / (traceAvg * nEff))) : 0.0;
+			const double traceAvg = tr / 4.0;
+			*fisherCondOut = (std::isfinite(traceAvg) && traceAvg > 1e-12 && nEff > 0.0) ? (std::min)(1.0, std::sqrt(5.0 / (traceAvg * nEff))) : 0.0;
 		}
 		return true;
 	}
@@ -620,7 +643,8 @@ namespace CameraModel
 		}
 		if (type == ModelType::Rotation3D)
 		{
-			return FitRotation3DWeighted(s, count, std::max(256.0, 2.0 * scale), 0.25, 0.0, 0.0, out, nullptr);
+			const double estDim = (std::max)(128.0, kSqrt2 * scale);
+			return FitRotation3DWeighted(s, count, (std::max)(256.0, 2.0 * scale), 0.25, estDim, estDim, out, nullptr);
 		}
 
 		double sumW = 0;
@@ -724,7 +748,8 @@ namespace CameraModel
 		o.h[8] = (h[0] * h[4] - h[1] * h[3]) * id;
 		if (!AllFinite9(o.h))
 			return IdentityParams(p.type);
-		if (p.type == ModelType::Homography || p.type == ModelType::Rotation3D)
+		const bool hasPerspective = (p.type == ModelType::Homography || p.type == ModelType::Rotation3D || p.h[6] != 0.0 || p.h[7] != 0.0 || p.h[8] != 1.0);
+		if (hasPerspective)
 		{
 			if (!NormaliseH8(o.h))
 				return IdentityParams(p.type);
@@ -737,6 +762,19 @@ namespace CameraModel
 		return o;
 	}
 
+	ModelType PromoteComposedModelType(ModelType a, ModelType b)
+	{
+		if (a == ModelType::None) return b;
+		if (b == ModelType::None || a == b) return a;
+		if (a == ModelType::Homography || b == ModelType::Homography || a == ModelType::Rotation3D || b == ModelType::Rotation3D) return ModelType::Homography;
+		return (static_cast<int>(a) >= static_cast<int>(b)) ? a : b;
+	}
+
+	double WrapArc(double radians)
+	{
+		return std::isfinite(radians) ? std::atan2(std::sin(radians), std::cos(radians)) : 0.0;
+	}
+
 	Params Compose(const Params& a, const Params& b, bool* ok)
 	{
 		if (ok) *ok = true;
@@ -744,7 +782,11 @@ namespace CameraModel
 		const double* ha = (a.type == ModelType::None) ? kIdentity : a.h;
 		const double* hb = (b.type == ModelType::None) ? kIdentity : b.h;
 		Params o;
-		o.type = (static_cast<int>(a.type) >= static_cast<int>(b.type)) ? a.type : b.type;
+		const ModelType effA = (a.type != ModelType::None && a.type != ModelType::Rotation3D && (a.h[6] != 0.0 || a.h[7] != 0.0))
+			? ModelType::Homography : a.type;
+		const ModelType effB = (b.type != ModelType::None && b.type != ModelType::Rotation3D && (b.h[6] != 0.0 || b.h[7] != 0.0))
+			? ModelType::Homography : b.type;
+		o.type = PromoteComposedModelType(effA, effB);
 		Mul3(ha, hb, o.h);
 		if (!NormaliseH8(o.h))   // GEM-136 AMEND-2: reported through `ok` (callers refuse it); never an identity returned as a result
 		{
@@ -797,32 +839,28 @@ namespace CameraModel
 	{
 		if (!(pairSeconds > 0) || !std::isfinite(pairSeconds) || IsDegenerate(p, picture))
 			return false;
+		const bool hasPersp = (p.type == ModelType::Homography || p.type == ModelType::Rotation3D || p.h[6] != 0.0 || p.h[7] != 0.0);
+		const double invW = (!hasPersp && std::fabs(p.h[8]) > 1e-12) ? (1.0 / p.h[8]) : 1.0;
 		double a = 1, b = 0, tx = 0, ty = 0;
-		if (p.type == ModelType::None)
-		{
-		}
-		else if (p.type == ModelType::Translation)
-		{
-			tx = p.h[2];
-			ty = p.h[5];
-		}
-		else if (p.type == ModelType::Similarity)
-		{
-			a = p.h[0]; b = p.h[3]; tx = p.h[2]; ty = p.h[5];
-		}
+		if (p.type == ModelType::None) {}
+		else if (!hasPersp && std::fabs(p.h[8]) > 1e-12 && p.type == ModelType::Translation) { tx = p.h[2] * invW; ty = p.h[5] * invW; }
+		else if (!hasPersp && std::fabs(p.h[8]) > 1e-12 && p.type == ModelType::Similarity) { a = p.h[0] * invW; b = p.h[3] * invW; tx = p.h[2] * invW; ty = p.h[5] * invW; }
 		else
 		{
 			double cx[4], cy[4];
 			CorrectedCorners(picture, cx, cy);
-			Sample smp[4];
+			Sample smp[5];
 			for (int i = 0; i < 4; ++i)
 			{
 				double dx = 0, dy = 0;
 				Displacement(p, cx[i], cy[i], &dx, &dy);
 				smp[i].x = cx[i]; smp[i].y = cy[i]; smp[i].dx = dx; smp[i].dy = dy; smp[i].w = 1.0;
 			}
+			double cdx = 0, cdy = 0;
+			Displacement(p, 0.0, 0.0, &cdx, &cdy);
+			smp[4] = { 0.0, 0.0, cdx, cdy, 1.0 };
 			Params sim;
-			if (!FitWeighted(ModelType::Similarity, smp, 4, 0.5 * Diagonal(picture), sim))
+			if (!FitWeighted(ModelType::Similarity, smp, 5, 0.5 * Diagonal(picture), sim))
 				return false;
 			a = sim.h[0]; b = sim.h[3]; tx = sim.h[2]; ty = sim.h[5];
 		}

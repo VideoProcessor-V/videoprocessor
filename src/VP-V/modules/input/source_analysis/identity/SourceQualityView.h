@@ -107,9 +107,11 @@ namespace SourceIdentity
 		v.tier = record->tier;
 		v.abrDropSeen = (record->flags & kFlagDropEventSeen) != 0;
 		// M4-01: only override classical snap.effectiveBits when P14 carries an explicitly measured
-		// forensic bit-depth verdict (bitDepthOrigin != 0) or non-default step; default Record{1.0f, 10.0f, 0}
+		// forensic bit-depth verdict (bitDepthOrigin != 0) with finite positive step/bits; default Record{1.0f, 10.0f, 0}
 		// is unmeasured and must never clobber 8-bit-in-10-bit detection (snap.effectiveBits = 8.0).
-		if (record->bitDepthOrigin != 0 && record->quantStepCodes > 0.0f && record->effectiveBits > 0.0f)
+		if (record->bitDepthOrigin != 0u &&
+			std::isfinite(record->quantStepCodes) && record->quantStepCodes > 0.0f &&
+			std::isfinite(record->effectiveBits) && record->effectiveBits > 0.0f)
 		{
 			v.quantStepCodes = static_cast<double>(record->quantStepCodes);
 			v.effectiveBits = static_cast<double>(record->effectiveBits);

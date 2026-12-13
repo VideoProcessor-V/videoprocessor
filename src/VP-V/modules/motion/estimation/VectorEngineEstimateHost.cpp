@@ -308,7 +308,8 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	// frame A (now showing, or B itself ahead), so A's survives until it
 	// is rendered.
 	int maskSlot = -1;
-	if (vpvSettings.occlusionMask)
+	if (Interpolator::WantEstimateOcclusionMask(vpvSettings.occlusionMask, vpvSettings.interpolation,
+		vpvSettings.interpolationFillGaps, vpGapFillStandalone))
 		maskSlot = dejudderExtras.dejudderMaskSequence[0] == aSequence ? 1 : 0;
 	// Black bars: the latest trusted active picture when it is this
 	// raster's (else the matcher finds the bars itself).
@@ -673,6 +674,7 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 	gateIn.keyText = vpvSettings.motionEstimateAheadSpare.c_str();
 	gateIn.autoAccepted = VpMotion::LaneAhead::kAutoAccepted;
 	gateIn.dejudderWarpRendered = vpvSettings.dejudderWarpRendered;
+	gateIn.interpolating = dejudderPolicy.interpolating;
 	gateIn.dejudderExtrasAllowed = dejudderExtrasAllowed;
 	gateIn.dejudderGeometryValid = dejudderExtras.dejudderGeometryValid;
 	gateIn.dejudderActiveWithMatcher = dejudder != nullptr && dejudderReason == DejudderPolicy::Reason::Active;
@@ -695,6 +697,7 @@ void VpvHostAccess::ImplState::NoteLaneAheadHost()
 				return -1.0;
 			Dejudder::LaneAheadHostGateInput cbGate;
 			cbGate.dejudderWarpRendered = vpvSettings.dejudderWarpRendered;
+			cbGate.interpolating = dejudderPolicy.interpolating;
 			cbGate.dejudderExtrasAllowed = dejudderExtrasAllowed;
 			cbGate.dejudderGeometryValid = dejudderExtras.dejudderGeometryValid;
 			cbGate.dejudderActiveWithMatcher = dejudderReason == DejudderPolicy::Reason::Active;

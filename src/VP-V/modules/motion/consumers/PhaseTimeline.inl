@@ -17,6 +17,8 @@
 
 bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(VpvHostAccess::ImplState& self)
 {
+	if (self.fastObjectsHost.Active())
+		self.fastObjectsHost.DrainReadyForFrame(&self.vpvSettings, self.d3d11 ? self.d3d11->device : nullptr);
 	FastObjects::FastObjectTrackSet foTracks;
 	const FastObjects::FastObjectTrackSet* foPtr =
 		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(self.dejudderExtras.vpPhaseSeqA, foTracks))
@@ -78,6 +80,9 @@ void VpvHostAccess::ImplState::PrepareVpPhasePicture(
 	b.chroma = dejudderNextTextures[1];
 	Interpolator::Motion motion;
 	motion.softOcclusion = true;
+	if (a.luma)
+		Interpolator::ApplyActivePictureRect(motion, dejudderPicture.available, dejudderPicture.rasterWidth, dejudderPicture.rasterHeight,
+			dejudderPicture.left, dejudderPicture.top, dejudderPicture.right, dejudderPicture.bottom, a.luma->params.w, a.luma->params.h);
 	// B3 (i): after B's field was estimated ahead, A's (A, B) inputs are the snapshot.
 	const bool snapshot = !DejudderLiveFieldFor(sourceSequence) && EntranceOnce() && EntranceOnceSnapshotFor(sourceSequence);
 	// WIP DEBUG (near-black residual, 2026-10-24): VP_DEBUG_PHASE_NOVECTORS=1 forces the no-vector path.
@@ -483,6 +488,12 @@ void VpvHostAccess::ImplState::RegisterDejudderCacheFrame(
         return KnownNlsMapping();
     };
     dejudderCacheStage.Register(cacheFrame, nlsMapping, frameHooks);
+    if (dejudderExtras.dejudderGeometryValid && dejudderPicture.available && dejudderPicture.right > dejudderPicture.left &&
+        dejudderPicture.bottom > dejudderPicture.top && textures[0] && dejudderPicture.rasterWidth == textures[0]->params.w &&
+        dejudderPicture.rasterHeight == textures[0]->params.h) {
+        dejudderExtras.dejudderGeometry.activeSourceRect = { float(dejudderPicture.left), float(dejudderPicture.top), float(dejudderPicture.right), float(dejudderPicture.bottom) };
+        dejudderExtras.dejudderGeometry.hasActiveSourceRect = true;
+    }
 }
 
 // M2 P5b-5 (audit F1): after the R10 call.

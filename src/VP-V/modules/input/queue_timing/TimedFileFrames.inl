@@ -248,6 +248,52 @@ void VpvHostAccess::RendererState::OnTimedVideoFrame(
 			queuedFrame.callbackQpc = callbackQpc;
 			queuedFrame.enqueueQpc = PerformanceCounterNow();
 
+			if (!queuedFrame.converted && impl && !impl->pipelineSlots.OriginalPathway() &&
+				queuedFrame.state && !queuedFrame.state->dolbyVisionTunnel &&
+				queuedFrame.frame.GetData() &&
+				IsNativeRgbUpload(queuedFrame.state->videoFrameEncoding, bill.m_videoConversionOverride, queuedFrame.state->dolbyVisionTunnel) &&
+				GpuRgbUnpack::Supports(queuedFrame.state->videoFrameEncoding) &&
+				impl->rgbGpuWanted.load(std::memory_order_acquire) &&
+				!impl->rgbGpuFailed.load(std::memory_order_acquire))
+			{
+				auto raw = std::make_shared<LibplaceboVideoRenderer::QueuedFrame::ConvertedPayload>();
+				auto capture = std::make_shared<Vpv::Capture::PayloadExtension>();
+				std::shared_ptr<std::atomic<int>> heldCounter = impl->rawBuffersHeld;
+				std::unique_ptr<VideoFrame> frameCopy(new VideoFrame(queuedFrame.frame));
+				queuedFrame.frame.SourceBufferAddRef();
+				const int held = ++*heldCounter;
+				int peak = impl->rawBuffersPeak.load(std::memory_order_relaxed);
+				while (held > peak && !impl->rawBuffersPeak.compare_exchange_weak(peak, held))
+				{
+				}
+				capture->rawFrame = std::shared_ptr<VideoFrame>(
+					frameCopy.release(),
+					[heldCounter](VideoFrame* f)
+					{
+						f->SourceBufferRelease();
+						delete f;
+						--*heldCounter;
+					});
+				capture->rawRowBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerRow(*queuedFrame.state));
+				capture->rawBytes = static_cast<size_t>(Vpv::FileEncoding::BytesPerFrame(*queuedFrame.state));
+				capture->rawEncoding = queuedFrame.state->videoFrameEncoding;
+				capture->captureEncoding = queuedFrame.state->videoFrameEncoding;
+				raw->contract = GpuRgbUnpack::Contract(queuedFrame.state->videoFrameEncoding);
+				const int rangeOverride =
+					impl->vpv.capture.sourceRangeOverride.load(std::memory_order_acquire);
+				const bool defaultFullRange =
+					(timing.fileNominalRange == FileFrameTiming::kNominalRangeFull) ? true :
+					(timing.fileNominalRange == FileFrameTiming::kNominalRangeLimited) ? false :
+					(raw->contract.sampleRange == VideoFrameSampleRange::FULL);
+				capture->rawFullRange = Vpv::Capture::ResolveRawFullRange(defaultFullRange, rangeOverride);
+				capture->rawBt2020 = queuedFrame.state->colorspace == ColorSpace::BT_2020;
+				capture->rawBt601 = (queuedFrame.state->colorspace == ColorSpace::REC_601_525 ||
+					queuedFrame.state->colorspace == ColorSpace::REC_601_576 ||
+					queuedFrame.state->colorspace == ColorSpace::REC_601_625);
+				raw->extension = std::move(capture);
+				queuedFrame.converted = std::move(raw);
+			}
+
 			VpvQueuedFrameMeta meta;
 			meta.callbackQpc = callbackQpc;
 			meta.arrivalQpc = arrivalQpc;

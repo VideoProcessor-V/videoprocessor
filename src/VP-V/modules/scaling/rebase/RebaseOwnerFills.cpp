@@ -166,7 +166,8 @@ namespace VpRebase
 
 				void OnLifecycle(RE::LifecycleFacts& f) override
 				{
-					if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+					if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown ||
+						(f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
 						ClearHost(f.host);
 				}
 

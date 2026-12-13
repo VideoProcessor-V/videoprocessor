@@ -278,14 +278,14 @@ namespace VpLaneProducts
 				* uint64_t(VpUnit::CodingEvidence::kForensicPartialGroups) * texelBytes;
 			total += static_cast<uint64_t>(kP16RingSlots) * forensicSlotBytes + forensicPartialBytes;
 		}
-		return total;
+		return total + (m_summary ? m_summary->AllocatedBytes() : 0u);
 	}
 
 	uint64_t RegionStatsKernel::ActualPrivateBytes(VpSkeleton::Dims dims) const
 	{
 		if (m_p16AllocBytes == 0 || m_p16AllocDims.width != dims.width || m_p16AllocDims.height != dims.height)
 			return 0u;
-		return m_p16AllocBytes;
+		return m_p16AllocBytes + (m_summary ? m_summary->AllocatedBytes() : 0u);
 	}
 
 	bool RegionStatsKernel::AcquireP16Slot(pl_gpu gpu, uint64_t seq, int gw, int gh, bool hostReadable, bool withForensic,

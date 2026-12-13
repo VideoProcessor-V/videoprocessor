@@ -762,8 +762,40 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
     }
 
     // The governor input: every other user, then the VRAM products.
+    auto mergeVramUsers = [](const VramUser& prev, const VramUser& u) -> VramUser {
+        VramUser merged = u;
+        if (uint8_t(prev.tier) < uint8_t(merged.tier))
+            merged.tier = prev.tier;
+        const uint8_t kAllLossless = 255u;
+        const uint8_t effPrev = prev.lossless ? kAllLossless : prev.losslessSteps;
+        const uint8_t effCur = merged.lossless ? kAllLossless : merged.losslessSteps;
+        const uint8_t effMin = (std::min)(effPrev, effCur);
+        merged.lossless = (effMin == kAllLossless);
+        merged.losslessSteps = (effMin == kAllLossless) ? 0u : effMin;
+        if (prev.shedOrder > merged.shedOrder)
+            merged.shedOrder = prev.shedOrder;
+        merged.heldBytes = prev.heldBytes + u.heldBytes;
+        if (prev.holdLevel != VramUser::kNoHold)
+            merged.holdLevel = merged.holdLevel == VramUser::kNoHold ? prev.holdLevel : (std::min)(prev.holdLevel, merged.holdLevel);
+        const size_t maxLevels = (std::max)(prev.levels.size(), u.levels.size());
+        merged.levels.resize(maxLevels);
+        for (size_t k = 0; k < maxLevels; ++k)
+            merged.levels[k] = LevelBytes(prev, k) + LevelBytes(u, k);
+        if (prev.levelText.size() > merged.levelText.size())
+            merged.levelText = prev.levelText;
+        return merged;
+    };
     GovernorInput gi; gi.card = card; gi.ownUsageBytes = in.ownUsageBytes; gi.transientBytes = in.transientBytes;
-    gi.headroom = in.headroom; gi.users = in.otherUsers;
+    gi.headroom = in.headroom;
+    for (const VramUser& ou : in.otherUsers) {
+        int existingOther = -1;
+        for (size_t k = 0; k < gi.users.size(); ++k)
+            if (gi.users[k].id == ou.id) { existingOther = int(k); break; }
+        if (existingOther >= 0)
+            gi.users[size_t(existingOther)] = mergeVramUsers(gi.users[size_t(existingOther)], ou);
+        else
+            gi.users.push_back(ou);
+    }
     std::vector<int> userOf(all.size(), -1);
     std::vector<size_t> inRenderLevel(all.size(), 0);   // the level that is the identical in-render form (full history)
     std::vector<std::vector<uint8_t>> levelHistory(all.size());   // governed products: granted depth per level
@@ -819,10 +851,12 @@ TierPlan PlanTiers(const Registry& reg, const Graph& g, const CardProfile& card,
             VramUser merged = u;
             if (uint8_t(prev.tier) < uint8_t(merged.tier))
                 merged.tier = prev.tier;
-            if (prev.losslessSteps == 0 && merged.losslessSteps == 0)
-                merged.lossless = prev.lossless && merged.lossless;
-            else if (!prev.lossless && prev.losslessSteps == 0)
-                merged.losslessSteps = 0;
+            const uint8_t kAllLossless = 255u;
+            const uint8_t effPrev = prev.lossless ? kAllLossless : prev.losslessSteps;
+            const uint8_t effCur = merged.lossless ? kAllLossless : merged.losslessSteps;
+            const uint8_t effMin = (std::min)(effPrev, effCur);
+            merged.lossless = (effMin == kAllLossless);
+            merged.losslessSteps = (effMin == kAllLossless) ? 0u : effMin;
             if (prev.shedOrder > merged.shedOrder)
                 merged.shedOrder = prev.shedOrder;
             merged.heldBytes = prev.heldBytes + u.heldBytes;

@@ -230,6 +230,11 @@ namespace Vpv
 					out.declineReason = "p13: RGB source has no luma plane";
 					return false;
 				}
+				if (plane >= 1 && set->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
+				{
+					out.declineReason = "p13: dv_chroma_unsupported";
+					return false;
+				}
 				if (plane < 0 || plane >= set->planes)
 				{
 					out.declineReason = "p13: plane absent";
@@ -300,7 +305,9 @@ namespace Vpv
 			unpackReq.height = entry.height;
 			unpackReq.rowBytes = entry.rawRowBytes;
 			unpackReq.fullRange = entry.fullRange;
-			unpackReq.matrix = entry.bt2020 ? SourceUnpack::ColorMatrix::Bt2020 : SourceUnpack::ColorMatrix::Bt709;
+			unpackReq.matrix = entry.bt2020
+				? SourceUnpack::ColorMatrix::Bt2020
+				: (entry.bt601 ? SourceUnpack::ColorMatrix::Bt601 : SourceUnpack::ColorMatrix::Bt709);
 			const VideoFrameEncoding enc = static_cast<VideoFrameEncoding>(entry.rawEncoding);
 			if (entry.dvTunnel)
 			{
@@ -495,6 +502,8 @@ namespace Vpv
 			if (wantChroma)
 			{
 				hold->facts.planes = 2;
+				hold->facts.tex[0] = nullptr;
+				hold->facts.components[0] = 0;
 				hold->facts.tex[1] = static_cast<pl_tex>(ownedTex.resource);
 				hold->facts.components[1] = 2;
 				const int subX = SourceUnpack::ChromaSubsampleX(unpackReq.packing);
@@ -520,7 +529,9 @@ namespace Vpv
 				hold->facts.components[0] = 1;
 			}
 			hold->facts.sourceBits = sourceBits;
-			hold->facts.repr.sys = entry.bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
+			hold->facts.repr.sys = entry.bt2020
+				? PL_COLOR_SYSTEM_BT_2020_NC
+				: (entry.bt601 ? PL_COLOR_SYSTEM_BT_601 : PL_COLOR_SYSTEM_BT_709);
 			hold->facts.repr.levels = outputFullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
 			hold->facts.repr.bits.color_depth = planeDepth;
 			hold->facts.repr.bits.sample_depth = 16;

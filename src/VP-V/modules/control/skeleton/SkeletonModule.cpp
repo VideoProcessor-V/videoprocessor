@@ -473,7 +473,10 @@ namespace Vpv
 										{
 											const int sampleDepth = facts->repr.bits.sample_depth > 0 ? facts->repr.bits.sample_depth : compDepth;
 											const int bitShift = facts->repr.bits.bit_shift;
-											if (depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 &&
+											if (depth == 16 && compDepth == 16 && sampleDepth == 16 && bitShift == 0 &&
+												planeCu * GrainSplit::DepthScale(16) == q6Cu)
+												depthScaledQ6 = true;
+											else if (depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 &&
 												planeCu * GrainSplit::DepthScale(12) == q6Cu)
 												depthScaledQ6 = true;
 											else if (depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 &&
@@ -567,10 +570,39 @@ namespace Vpv
 					FocusMap::FillConfig focus;
 					focus.stats = focusStats;
 					const Dims frame = dims;
+					const void* const focusHost = host;
 					focus.geometry = [frame](uint64_t, int& w, int& h) {
 						w = int(frame.width);
 						h = int(frame.height);
 						return w > 0 && h > 0;
+					};
+					focus.activeRect = [focusHost, frame](uint64_t sampleSeq, int& x0, int& y0, int& x1, int& y1) -> bool {
+						if (focusHost == nullptr || sampleSeq == 0)
+							return false;
+						const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
+							Vpv::Capture::SourcePlanes::Find(focusHost, sampleSeq);
+						if (!sp || !std::isfinite(sp->crop.x0) || !std::isfinite(sp->crop.y0) ||
+							!std::isfinite(sp->crop.x1) || !std::isfinite(sp->crop.y1))
+						{
+							return false;
+						}
+						if (!(sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0))
+							return false;
+						const int pw = (sp->planes > 0 && sp->tex[0] != nullptr) ? sp->tex[0]->params.w : int(frame.width);
+						const int ph = (sp->planes > 0 && sp->tex[0] != nullptr) ? sp->tex[0]->params.h : int(frame.height);
+						if (pw <= 0 || ph <= 0)
+							return false;
+						const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6))));
+						const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6))));
+						const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(sp->crop.x1) - 1e-6))));
+						const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(sp->crop.y1) - 1e-6))));
+						if (!(ax1 > ax0 && ay1 > ay0))
+							return false;
+						x0 = ax0;
+						y0 = ay0;
+						x1 = ax1;
+						y1 = ay1;
+						return true;
 					};
 					const VpSkeleton::SkeletonMemo::Registration r =
 						memo->ReplaceOwnerFill(VpSkeleton::kFocusMap, VpSkeleton::AcquireForm::Cpu, FocusMap::kUnitPath, FocusMap::MakeOwnerFill(focus));
@@ -903,6 +935,7 @@ namespace Vpv
 			uint64_t vramShortfall = 0;          // declared users' bytes still held although planned lower (transient in the next plan)
 			uint64_t vramShortfallUsed = 0;      // the transient the last Configure planned with
 			bool vramReplan = false;             // the shortfall changed: re-plan once
+			std::atomic<bool> chromaAheadActive{ false };   // SEAM-18: active P13 chroma look-ahead demand
 
 			// The render-thread status cache, read by any thread.
 			std::mutex statusMutex;
@@ -2147,7 +2180,7 @@ namespace Vpv
 		// =========================================================================
 		void SkeletonModule::OnLifecycle(RE::LifecycleFacts& f)
 		{
-			if (!f.host)
+			if (!f.host && f.kind != RE::Lifecycle::Shutdown)
 				return;
 			switch (f.kind)
 			{
@@ -2395,6 +2428,7 @@ namespace Vpv
 			NoteRaiseApplied(host, raiseVer, raise, raisedWantsGpu);
 			if (!s.LaneWanted())
 			{
+				SyncChromaAheadDemand(host, nullptr, true);
 				if (st)
 					Teardown(st, false);
 				// An unreadable key is shown, never ignored: the only thing an otherwise-off module ever says.
@@ -2602,15 +2636,14 @@ namespace Vpv
 				st->activeRenderSeq = 0;
 			}
 			st->lastAfterRenderSeq = 0;
+			st->chromaAheadActive.store(false, std::memory_order_release);
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 			{
 				capture->sourceRing.SetChromaAheadWanted(false);
 				capture->sourceRing.SetWanted(false);   // no reader: the ring clears (its references drop at the next Begin)
 			}
-			else
-			{
-				SyncChromaAheadDemand(host, nullptr, true);
-			}
+			if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host))
+				feed->SetChromaAheadWanted(false);
 			if (st->tapOn)
 			{
 				VpFrameAnalysis::SourceFrameTap::Unregister(host);
@@ -2721,11 +2754,17 @@ namespace Vpv
 
 		bool SkeletonModule::HasExternalAheadChromaConsumer(const void* host) const
 		{
-			auto namesChromaAhead = [](const char* s) -> bool {
+			auto namesAlwaysChromaAhead = [](const char* s) -> bool {
 				if (s == nullptr || s[0] == '\0')
 					return false;
 				const std::string v(s);
-				return v == "temporal detail" || v.find("fast objects") == 0u || v == "entrance B-ahead";
+				return v == "temporal detail" || v == "entrance B-ahead";
+			};
+			auto namesFastObjects = [](const char* s) -> bool {
+				if (s == nullptr || s[0] == '\0')
+					return false;
+				const std::string v(s);
+				return v.find("fast objects") == 0u;
 			};
 			std::lock_guard<std::mutex> lock(externalMutex_);
 			for (const ExternalEntry& e : external_)
@@ -2733,20 +2772,35 @@ namespace Vpv
 				if (e.host != host)
 					continue;
 				const bool entryAhead = e.aheadNeed > 0u;
-				if (entryAhead && (namesChromaAhead(e.aheadBy) || namesChromaAhead(e.raise.c_str())))
+				bool hasConsumerProducts = false;
+				for (const VpSkeleton::ConsumerDecl& c : e.consumers)
+				{
+					if (c.count > 0u)
+					{
+						hasConsumerProducts = true;
+						break;
+					}
+				}
+				if (entryAhead && (namesAlwaysChromaAhead(e.aheadBy) || namesAlwaysChromaAhead(e.raise.c_str())))
+					return true;
+				if (entryAhead && !hasConsumerProducts && (namesFastObjects(e.aheadBy) || namesFastObjects(e.raise.c_str())))
 					return true;
 				for (const VpSkeleton::ConsumerDecl& c : e.consumers)
 				{
 					const bool consumerAhead = entryAhead || c.aheadDepth > 0u;
 					if (!consumerAhead)
 						continue;
-					if (namesChromaAhead(c.name))
+					if (namesAlwaysChromaAhead(c.name) || (c.count == 0u && namesFastObjects(c.name)))
 						return true;
+					const bool isFo = namesFastObjects(c.name) || namesFastObjects(e.aheadBy) || namesFastObjects(e.raise.c_str());
 					for (uint8_t k = 0; k < c.count && k < VpSkeleton::kMaxConsumes; ++k)
 					{
 						const VpSkeleton::ProductId pid = c.consumes[k].product;
-						if (pid == VpSkeleton::kP6EntranceAhead || pid == VpSkeleton::kP10cGrainSplitChroma)
+						if (pid == VpSkeleton::kP6EntranceAhead || pid == VpSkeleton::kP10cGrainSplitChroma ||
+							(isFo && pid == VpSkeleton::kP13SourceRing))
+						{
 							return true;
+						}
 					}
 				}
 			}
@@ -2757,21 +2811,23 @@ namespace Vpv
 		{
 			if (host == nullptr)
 				return;
-			Vpv::Capture::SourceRing* ring = nullptr;
 			const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host);
-			if (capture)
-				ring = &capture->sourceRing;
-			std::shared_ptr<VpSkeleton::ISourceRingFeed> feedHold;
-			if (ring == nullptr)
+			const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host);
+			const std::shared_ptr<HostState> st = LaneStateOf(host);
+			const bool pathwayDisallows = originalOrOff ||
+				Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host) ||
+				RecordedPathway(host) == 1 ||
+				(st && st->active.load(std::memory_order_acquire) && !st->settings.TapRingWanted());
+			const bool captureDisallows = (capture != nullptr) && !capture->sourceRing.Wanted();
+			const bool ringWanted = capture ? capture->sourceRing.Wanted() : (feed != nullptr);
+			if (pathwayDisallows || captureDisallows || !ringWanted)
 			{
-				feedHold = VpSkeleton::SourceRingFeeds::Find(host);
-				ring = dynamic_cast<Vpv::Capture::SourceRing*>(feedHold.get());
-			}
-			if (ring == nullptr)
-				return;
-			if (originalOrOff || !ring->Wanted())
-			{
-				ring->SetChromaAheadWanted(false);
+				if (st)
+					st->chromaAheadActive.store(false, std::memory_order_release);
+				if (capture)
+					capture->sourceRing.SetChromaAheadWanted(false);
+				if (feed)
+					feed->SetChromaAheadWanted(false);
 				return;
 			}
 			bool memoHasChromaAhead = false;
@@ -2787,8 +2843,26 @@ namespace Vpv
 					}
 				}
 			}
-			const bool hasAheadChromaConsumer = memoHasChromaAhead || HasExternalAheadChromaConsumer(host);
-			ring->SetChromaAheadWanted(hasAheadChromaConsumer);
+			bool graphHasChromaAhead = false;
+			if (!memoHasChromaAhead && st)
+			{
+				if (const std::shared_ptr<Bundle> bCur = std::atomic_load(&st->bundle))
+					if (const std::shared_ptr<VpSkeleton::LaneState> ls = bCur->lane.State())
+						if (ls->graph.valid)
+							for (const VpSkeleton::Node& n : ls->graph.nodes)
+								if (n.id == VpSkeleton::kP10cGrainSplitChroma && n.lead > 0)
+								{
+									graphHasChromaAhead = true;
+									break;
+								}
+			}
+			const bool hasAheadChromaConsumer = memoHasChromaAhead || graphHasChromaAhead || HasExternalAheadChromaConsumer(host);
+			if (st)
+				st->chromaAheadActive.store(hasAheadChromaConsumer, std::memory_order_release);
+			if (capture)
+				capture->sourceRing.SetChromaAheadWanted(hasAheadChromaConsumer);
+			if (feed)
+				feed->SetChromaAheadWanted(hasAheadChromaConsumer);
 		}
 
 		// 15c-c8 + OD:1125: the one entry writer. A raising entry (non-empty reason with a consumer) also moves raiseVersion_, so the host's next Begin
@@ -5497,7 +5571,9 @@ addDecision(FallbackCatalog::SkeletonVramKnown(hasBundle ? std::string(VpSkeleto
 					addDecision(FallbackCatalog::SkeletonGpuGapAhead(gap));
 					addDecision(FallbackCatalog::SkeletonGpuGapOff(!gap));
 					addDecision(FallbackCatalog::SkeletonTapSource(Vpv::TapSource::Status(st.tapCounters, TapRingStats(st.host))));
-					addDecision(FallbackCatalog::SkeletonGpuChroma(true));   // P10c is not made before the source ring exists
+					const bool chromaRingActive = st.settings.TapRingWanted() &&
+						st.chromaAheadActive.load(std::memory_order_acquire);
+					addDecision(FallbackCatalog::SkeletonGpuChroma(!chromaRingActive));   // SEAM-18: released when P13 chroma ahead is active
 					addDecision(FallbackCatalog::SkeletonGpuLightPending(b->lightPendingAsNone.load(std::memory_order_relaxed)));   // A2: visible until G6
 					addDecision(FallbackCatalog::SkeletonGpuFailed(gd->Stats().failures, gd->LastError()));
 					// The governor's tier decision: a GPU product whose lane ring did not fit is made in the render only.

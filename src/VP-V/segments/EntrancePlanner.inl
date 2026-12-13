@@ -28,12 +28,12 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	const VideoState& state)
 {
 	NoteFastObjectsHost(renderImage, sourceSequence, captureRateHz, nominalSourceRateHz, state);   // Wave B: fast objects (returns at once while off / Original)
-	NoteTemporalDetailHost(renderImage, sourceSequence);   // FP4: temporal-detail read path (returns at once while off / Original)
 	// fx/dv-frame-quiet (refs/121): VP issues no native D3D11 work inside libplacebo's frame. Arm here (VP pathways only); the R12 AfterPresent
 	// seam ends the frame (the monitor's tile pass + copy, the hooks' deferred copies, one flush only if that work ran).
 	FrameQuiet::Deferred& frameQuiet = FrameQuiet::Deferred::ForThisThread();
 	if (pipelineSlots.OriginalPathway())
 	{
+		NoteTemporalDetailHost(renderImage, sourceSequence);   // FP4: release tdHost & temporal-detail fallbacks on Original switch
 		// Owner Ruling G2 (2026-11-24, supersedes 2026-11-12 revert): Original pathway MUST NOT
 		// create rebaseDispatch, dispatch SRM GPU tiles, perform 4.2 MB readbacks, or queue CPU FFTs.
 		frameQuiet.OriginalFrame(d3d11 ? d3d11->gpu : nullptr);
@@ -266,6 +266,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		DiagnosticHistory::Global().RecordDecision("srcres-factor", vpvSettings.sourceResolution.c_str(),
 			nativeHeight, static_cast<int64_t>(sourceSequence), rebaseFactorX, rebaseFactor);
 	}
+	NoteTemporalDetailHost(renderImage, sourceSequence);   // SEAM-12: after SourceRebase planning & history reset finalize rebaseFactorX/Y
 	// CB-B-8: visible, not only logged (motion-engine exclusivity is unchanged).
 	SyncFallback(FallbackCatalog::RebaseForcedToOne(wanted < 1.0 || wantedX < 1.0, temporal,
 		temporalRenderer.Mixing() ? "smooth motion" : "deinterlace"));
@@ -502,7 +503,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		vpvSettings.upscaleSharpAntiring, vpvSettings.fboFloat32,
 		luma ? luma->params.w : 0, nativeHeight,
 		target.crop, targetLuma ? targetLuma->params.w : 0, targetLuma ? targetLuma->params.h : 0,
-		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase, route4kCflDownstream);
+		temporal, renderImage.crop, &vpvSettings.adaptive, route4kFrameSeconds, route4kWBase, &renderImage, route4kCflDownstream);
 	NoteRepairTextureIdle(d3d11 ? d3d11->gpu : nullptr);
 }
 }

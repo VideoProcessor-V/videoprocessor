@@ -98,35 +98,45 @@ namespace VpRebase
 					r.first = offered->tex[size_t(index)];
 				return r;
 			}
-			r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+			VpSkeleton::VariantKey p13Key;
+			if (plane1 > 1)
+				p13Key.plane = static_cast<uint8_t>(plane1);
+			r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, p13Key);
 			r.facts = Vpv::Capture::SourcePlanes::FactsOf(r.res);
-			if (!r.res.Ok() || r.facts == nullptr || r.res.gpu.resource == nullptr)
+			if (plane1 > 1 && (!r.res.Ok() || r.res.gpu.resource == nullptr))
+			{
+				// Fallback to default plane-1 acquire when P13 packs secondary planes into SourcePlaneSet::tex[index].
+				VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
+				const Vpv::Capture::SourcePlaneSet* defFacts = Vpv::Capture::SourcePlanes::FactsOf(defRes);
+				if (defRes.Ok() && defFacts != nullptr && index >= 0 && index < defFacts->planes && index < 4 &&
+					defFacts->tex[size_t(index)] != nullptr)
+				{
+					r.res = std::move(defRes);
+					r.facts = defFacts;
+					r.first = defFacts->tex[size_t(index)];
+					return r;
+				}
+			}
+			if (!r.res.Ok() || r.res.gpu.resource == nullptr)
 			{
 				r.facts = nullptr;
 				r.why = "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
 				return r;
 			}
-			r.first = (index >= 0 && index < r.facts->planes && index < 4)
-				? (index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)])
-				: nullptr;
-			if (r.first == nullptr && index == 1 && index < r.facts->planes)
+			if (plane1 > 1)
 			{
-				VpSkeleton::VariantKey ck;
-				ck.plane = 2;
-				VpSkeleton::AcquireResult cr = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, ck);
-				if (cr.Ok() && cr.gpu.resource != nullptr)
+				r.first = static_cast<pl_tex>(r.res.gpu.resource);
+			}
+			else
+			{
+				if (r.facts == nullptr)
 				{
-					r.res = std::move(cr);
-					const Vpv::Capture::SourcePlaneSet* cf = Vpv::Capture::SourcePlanes::FactsOf(r.res);
-					if (cf != nullptr)
-						r.facts = cf;
-					r.first = static_cast<pl_tex>(r.res.gpu.resource);
-				}
-				else
-				{
-					r.why = "the source frame has no plane 2 (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
+					r.why = "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
 					return r;
 				}
+				r.first = (index >= 0 && index < r.facts->planes && index < 4)
+					? (index == 0 ? static_cast<pl_tex>(r.res.gpu.resource) : r.facts->tex[size_t(index)])
+					: nullptr;
 			}
 			if (r.first == nullptr)
 				r.why = "the source frame has no plane " + std::to_string(plane1);

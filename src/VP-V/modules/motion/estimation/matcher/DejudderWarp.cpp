@@ -2099,13 +2099,13 @@ bool fill_position(vec2 lp, float s, out vec2 pos)
 		// samples. bilinear = the hardware's linear filter (today's: 0.5x of white grain at a
 		// half-pixel shift); catmull = Catmull-Rom from texelFetch (GrainPreserve; 0.8x or
 		// more at any shift, exact at whole pixels). Positions normalised as for texture().
-		const char* const WARP_SAMPLE_BILINEAR = "#define WARP_SRC(uv) texture(src, uv)\n#define WARP_SRC_B(uv) texture(src_b, uv)\n";
+		const char* const WARP_SAMPLE_BILINEAR = "#define WARP_SRC(uv) texture(src,clamp((uv),pic_uv_min,pic_uv_max))\n#define WARP_SRC_B(uv) texture(src_b,clamp((uv),pic_uv_min,pic_uv_max))\n";
 		const char* const WARP_SAMPLE_CATMULL = R"GLSL(
 DEFINE_CATMULL(warp_cat_src, src)
-#define WARP_SRC(uv) warp_cat_src((uv) * vec2(textureSize(src, 0)))
+#define WARP_SRC(uv) warp_cat_src(clamp((uv), pic_uv_min, pic_uv_max) * vec2(textureSize(src, 0)))
 #ifdef FILL
 DEFINE_CATMULL(warp_cat_src_b, src_b)
-#define WARP_SRC_B(uv) warp_cat_src_b((uv) * vec2(textureSize(src_b, 0)))
+#define WARP_SRC_B(uv) warp_cat_src_b(clamp((uv), pic_uv_min, pic_uv_max) * vec2(textureSize(src_b, 0)))
 #endif
 )GLSL";
 
@@ -2119,6 +2119,7 @@ ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
     vec2 c = vec2(q) + vec2(0.5);
     vec2 lc = c * luma_scale;   // the field's (estimate) pixels
+    if (any(lessThan(lc, pic_min)) || any(greaterThanEqual(lc, pic_max))) { imageStore(dst, q, texelFetch(src, q, 0)); return; }
     vec2 v;
     vec4 outv;
 #ifdef PIXEL_TRUST
@@ -2183,6 +2184,7 @@ ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
     vec2 c = vec2(q) + vec2(0.5);
+    if (any(lessThan(c * chroma_scale, pic_min)) || any(greaterThanEqual(c * chroma_scale, pic_max))) { imageStore(dst, q, texelFetch(src, q, 0)); return; }
     vec2 v;
     vec4 outv;
 #ifdef PIXEL_TRUST
@@ -3901,7 +3903,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			inner->SetPassTiming(passTiming, passDrain);
 		// The inner never runs its frame trust: its E4 gate reads this one's
 		// (the previous frame's, as on the full-resolution path).
-		if (!all && inner->previousValid && inner->frameTrust && frameTrust)
+		if (!all && inner->HasSearchHistory() && inner->frameTrust && frameTrust)
 		{
 			const float half = 0.5f;
 			const pl_shader_var v[1] = { { pl_var_float("trust_scale"), &half, true } };
@@ -5435,9 +5437,23 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			lumaDesc[numLumaDesc++] = Sampled("vector_ok", vectorOk, false);
 		if (withCamera)
 			lumaDesc[numLumaDesc++] = Sampled("camera", camera, false);
-		pl_shader_var lumaVars[10];
+		const bool hp = pictureGiven[2] > pictureGiven[0] && pictureGiven[3] > pictureGiven[1];
+		float pLo[2] = { hp ? std::fmax(0.f, std::fmin(float(width), float(pictureGiven[0]))) : 0.f, hp ? std::fmax(0.f, std::fmin(float(height), float(pictureGiven[1]))) : 0.f };
+		float pHi[2] = { hp ? std::fmax(0.f, std::fmin(float(width), float(pictureGiven[2]))) : float(width), hp ? std::fmax(0.f, std::fmin(float(height), float(pictureGiven[3]))) : float(height) };
+		if (!(pHi[0] > pLo[0] && pHi[1] > pLo[1])) { pLo[0] = pLo[1] = 0.f; pHi[0] = float(width); pHi[1] = float(height); }
+		float lUvLo[2], lUvHi[2], cUvLo[2], cUvHi[2];
+		auto uvB = [&](const float sc[2], int pw, int ph, float lo[2], float hi[2]) {
+			lo[0] = (pLo[0] / sc[0] + .5f) / float(pw); lo[1] = (pLo[1] / sc[1] + .5f) / float(ph);
+			hi[0] = std::fmax(lo[0], (pHi[0] / sc[0] - .5f) / float(pw)); hi[1] = std::fmax(lo[1], (pHi[1] / sc[1] - .5f) / float(ph));
+		};
+		uvB(lumaScale, a.luma->params.w, a.luma->params.h, lUvLo, lUvHi);
+		pl_shader_var lumaVars[16];
 		int numLumaVars = 0;
 		lumaVars[numLumaVars++] = { pl_var_float("shift"), &shift, true };
+		lumaVars[numLumaVars++] = { pl_var_vec2("pic_min"), pLo, true };
+		lumaVars[numLumaVars++] = { pl_var_vec2("pic_max"), pHi, true };
+		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_min"), lUvLo, true };
+		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_max"), lUvHi, true };
 		lumaVars[numLumaVars++] = { pl_var_vec2("luma_scale"), lumaScale, true };
 		lumaVars[numLumaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) lumaVars[numLumaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };
@@ -5478,9 +5494,14 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			chromaDesc[numChromaDesc++] = Sampled("vector_ok", vectorOk, false);
 		if (withCamera)
 			chromaDesc[numChromaDesc++] = Sampled("camera", camera, false);
-		pl_shader_var chromaVars[10];
+		uvB(chromaScale, a.chroma->params.w, a.chroma->params.h, cUvLo, cUvHi);
+		pl_shader_var chromaVars[16];
 		int numChromaVars = 0;
 		chromaVars[numChromaVars++] = { pl_var_float("shift"), &shift, true };
+		chromaVars[numChromaVars++] = { pl_var_vec2("pic_min"), pLo, true };
+		chromaVars[numChromaVars++] = { pl_var_vec2("pic_max"), pHi, true };
+		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_min"), cUvLo, true };
+		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_max"), cUvHi, true };
 		chromaVars[numChromaVars++] = { pl_var_vec2("chroma_scale"), chromaScale, true };
 		chromaVars[numChromaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) chromaVars[numChromaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };

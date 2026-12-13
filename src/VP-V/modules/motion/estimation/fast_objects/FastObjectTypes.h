@@ -782,8 +782,11 @@ namespace FastObjects
 
 		float radiusPx = 0.0f;         // Current apparent radius r_est (source px)
 		float radiusRate = 0.0f;       // dr/dt (source px/s) from 2.5D perspective fit
-		float streakLenPx = 0.0f;      // Deconvolved motion-blur length L_est (source px)
-		float streakAngleRad = 0.0f;   // Principal blur axis orientation (rad)
+		float streakLenPx = 0.0f;      // Deconvolved motion-blur length L_est at frame t (source px)
+		float streakAngleRad = 0.0f;   // Principal blur axis orientation at frame t (rad)
+		float nextStreakLenPx = 0.0f;  // Endpoint t+1 (or post-impulse leg) shutter-blur length (source px)
+		float nextStreakAngleRad = 0.0f; // Endpoint t+1 (or post-impulse leg) shutter-blur orientation (rad)
+		bool hasNextStreak = false;    // True when endpoint t+1 / post-impulse streak differs or was observed
 		float shutterEst = 0.0f;       // Online shutter fraction estimate tau_s in [0, 1]
 		float blurAlignFactor = 1.0f;  // Motion-blur tangent alignment factor g_blur in (0, 1]
 		float confidence = 0.0f;       // Derived confidence in [0, 1]
@@ -987,7 +990,7 @@ namespace FastObjects
 		bool enableMaskedRefine = true;                            // Stage B.5 masked pyramid ZNCC
 		bool enableAreaScaledClutterCap = true;                    // Scale overflow cap to 2% active cells in [256, 2048]
 		bool enableSteadyMadReuse = false;                         // Reuse GPU MAD on steady non-cut frames (refreshed every kWindowAheadMax frames)
-		bool enableDirectionalStreakFilter = false;                // Wave-2 Stage A 4-sample directional chord filter (CPU opt-in until GPU parity lands)
+		bool enableDirectionalStreakFilter = true;                 // Wave-2 Stage A 4-sample directional chord filter (CPU + GPU parity)
 		// TEST / EVALUATION REFERENCE ONLY (owner ruling 2026-11-28, audit H2). A private 2-DOF global-translation camera search that
 		// fills pairs the shared camera (P7) called unusable. It breaks the one-motion-source rule, so it is OFF by default and stays
 		// off in production; it exists so the truth-set evaluation has a camera while the shared camera is not yet accepted. Every
@@ -1077,6 +1080,61 @@ namespace FastObjects
 			return baseCap;
 		const uint32_t areaCap = static_cast<uint32_t>(std::ceil(static_cast<double>(activePicCells) * kClutterOverflowAreaFrac));
 		return std::min<uint32_t>(kMaxActiveCellsCeiling, std::max<uint32_t>(baseCap, areaCap));
+	}
+
+	// Exact variance reduction of kP1HalfLuma's 2x2 box average ((a+b+c+d)/4 of 4 independent full-res samples -> 0.25x variance).
+	constexpr double kP1HalfLumaVarScale = 0.25;
+
+	// Converts shared kP10gGrainLevel full-res variance N_b (codes^2) into Stage A normalized [0, 1]^2 working-plane variance.
+	// At Stage A half-luma (sourceScale == 2.0), applies the exact 2x2 box-average variance factor 1 / sourceScale^2 = 0.25.
+	inline double NormalizeP10gVarianceForStageA(double nbCodesSq, int sourceBits, double sourceScale = 2.0)
+	{
+		if (!std::isfinite(nbCodesSq) || !(nbCodesSq >= 0.0))
+			return 0.0;
+		const int clampedBits = (sourceBits >= 8 && sourceBits <= 16) ? sourceBits : 10;
+		const double fullCode = static_cast<double>((1u << clampedBits) - 1u);
+		const double boxVarScale = (std::isfinite(sourceScale) && sourceScale > 0.0)
+			? (1.0 / (sourceScale * sourceScale))
+			: kP1HalfLumaVarScale;
+		const double v = nbCodesSq * (boxVarScale / (fullCode * fullCode));
+		return (std::isfinite(v) && v >= 0.0) ? v : 0.0;
+	}
+
+	// Derives the active-picture P10g CPU block grid (gw, gh), block size B (16 at <= 2160p, 32 above 3840x2160),
+	// and top-left crop lattice origin in full-res source pixels matching GrainLevelCpu.
+	inline void DeriveP10gCpuGridForPicture(
+		int srcW,
+		int srcH,
+		const CameraModel::Rect& picture,
+		int& outGridW,
+		int& outGridH,
+		int& outBlockSrcPx,
+		int& outOriginSrcX,
+		int& outOriginSrcY)
+	{
+		outGridW = 0;
+		outGridH = 0;
+		outBlockSrcPx = 16;
+		outOriginSrcX = 0;
+		outOriginSrcY = 0;
+		if (srcW <= 0 || srcH <= 0)
+			return;
+		int ax0 = 0, ay0 = 0, ax1 = srcW, ay1 = srcH;
+		if (!picture.Empty())
+		{
+			ax0 = (std::max)(0, (std::min)(srcW - 1, picture.left));
+			ay0 = (std::max)(0, (std::min)(srcH - 1, picture.top));
+			ax1 = (std::max)(ax0 + 1, (std::min)(srcW, picture.right));
+			ay1 = (std::max)(ay0 + 1, (std::min)(srcH, picture.bottom));
+		}
+		const int activeW = ax1 - ax0;
+		const int activeH = ay1 - ay0;
+		const int blockPx = (activeH > 2160 || activeW > 3840) ? 32 : 16;
+		outBlockSrcPx = blockPx;
+		outOriginSrcX = ax0;
+		outOriginSrcY = ay0;
+		outGridW = (activeW + blockPx - 1) / blockPx;
+		outGridH = (activeH + blockPx - 1) / blockPx;
 	}
 
 	// Pyramid-scale-invariant minimum connected sample area (Rule 1: derived from 2x2 half-res Nyquist area = 16 src px^2).

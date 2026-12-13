@@ -20,7 +20,7 @@ cbuffer RefineCB : register(b0)
 	uint gBicubic, gNGeo, gNPar, gFade;
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
 	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
-	uint gCellsX, gCellsY, gPad1, gPad2;
+	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -244,6 +244,7 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 	bool live = (gOnlyIfFilt == 0) || useFilt;
 	double curK = useFilt ? gK * 0.0625L : gK;
 	double curMinGrad = useFilt ? gMinGradFilt : gMinGrad;
+	uint curSat = useFilt ? gSatFilt : gSatRaw;
 	if (live)
 		for (uint b0 = gi; b0 < 4096; b0 += 256) gsCandHist[b0] = 0;
 	GroupMemoryBarrierWithGroupSync();
@@ -278,11 +279,9 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 							int bx = sColBx[i], by = sRowBy[j];
 							if (bx >= 0 && by >= 0 && (gUseMask == 0 || sCell[(uint)by * gGridW + (uint)bx] != 0))
 							{
-								uint l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u];
-								uint t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
-								// integer sum, one multiply (= CandidateGradientCodes)
+								uint c0 = gsTile[tid.y + 1u][tid.x + 1u], l = gsTile[tid.y + 1u][tid.x], r = gsTile[tid.y + 1u][tid.x + 2u], t = gsTile[tid.y][tid.x + 1u], d = gsTile[tid.y + 2u][tid.x + 1u];
 								precise double mag = ToD((r > l ? r - l : l - r) + (d > t ? d - t : t - d)) * curK;
-								if (mag >= curMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
+								if (c0 < curSat && l < curSat && r < curSat && t < curSat && d < curSat && mag >= curMinGrad) bin = (uint)FloorD(min(4095.0L, mag * 4.0L));
 								if (bin != 0xFFFFu) InterlockedAdd(gsCandHist[bin], 1u);
 							}
 						}
@@ -307,10 +306,10 @@ void CSCand(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_G
 						int bx2 = sColBx[i2], by2 = sRowBy[j2];
 						if (bx2 >= 0 && by2 >= 0 && (gUseMask == 0 || sCell[(uint)by2 * gGridW + (uint)bx2] != 0))
 						{
-							uint l2 = SampleCodeAInt((int)i2 - 1, (int)j2, useFilt), r2 = SampleCodeAInt((int)i2 + 1, (int)j2, useFilt);
+							uint c2 = SampleCodeAInt((int)i2, (int)j2, useFilt), l2 = SampleCodeAInt((int)i2 - 1, (int)j2, useFilt), r2 = SampleCodeAInt((int)i2 + 1, (int)j2, useFilt);
 							uint t2 = SampleCodeAInt((int)i2, (int)j2 - 1, useFilt), d2 = SampleCodeAInt((int)i2, (int)j2 + 1, useFilt);
 							precise double mag2 = ToD((r2 > l2 ? r2 - l2 : l2 - r2) + (d2 > t2 ? d2 - t2 : t2 - d2)) * curK;
-							if (mag2 >= curMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
+							if (c2 < curSat && l2 < curSat && r2 < curSat && t2 < curSat && d2 < curSat && mag2 >= curMinGrad) bin2 = (uint)FloorD(min(4095.0L, mag2 * 4.0L));
 							if (bin2 != 0xFFFFu) InterlockedAdd(gsCandHist[bin2], 1u);
 						}
 					}
@@ -1074,7 +1073,7 @@ cbuffer RefineCB : register(b0)
 	uint gBicubic, gNGeo, gNPar, gFade;
 	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
 	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
-	uint gCellsX, gCellsY, gPad1, gPad2;
+	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
 };
 
 Buffer<uint> tBin : register(t5);

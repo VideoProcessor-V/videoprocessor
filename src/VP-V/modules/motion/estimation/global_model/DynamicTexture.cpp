@@ -81,6 +81,70 @@ namespace CameraModel
 			return EvalSymmetricCurvatureStride(bx, by, 1, gw, gh, valid, vxArr, vyArr, prec, curvMagOut, sigmaOut);
 		}
 
+		inline bool EvalSmoothMultiStrideCurvature(int bx, int by, int gw, int gh, double blockSize, double diagPic, double vMag,
+			const uint8_t* valid, const uint8_t* s1Flag, const float* vxArr, const float* vyArr, double sigmas, double prec)
+		{
+			const size_t gws = static_cast<size_t>(gw);
+			const size_t b = static_cast<size_t>(by) * gws + static_cast<size_t>(bx);
+			const double vx0 = static_cast<double>(vxArr[b]), vy0 = static_cast<double>(vyArr[b]);
+			static const int kStrides[3] = { 2, 4, 8 };
+			for (int si = 0; si < 3; ++si)
+			{
+				const int s = kStrides[si];
+				const size_t st = static_cast<size_t>(s);
+				const double sb = static_cast<double>(s) * blockSize;
+				if (diagPic > 1.0 && sb * 16.0 > diagPic)
+					break;
+				const double betaS = (diagPic > 1.0) ? ((sb * sb) / (diagPic * diagPic)) * vMag : 0.0;
+				const double thr1D = sigmas * (kCurvatureSigma2 * prec) + betaS;
+
+				bool okLR = (bx >= s && bx + s < gw && valid[b - st] != 0 && valid[b + st] != 0
+					&& s1Flag[b - st] == 0 && s1Flag[b + st] == 0);
+				if (okLR)
+				{
+					for (int k = 1; k < s; ++k)
+					{
+						const size_t sk = static_cast<size_t>(k);
+						if (!valid[b - sk] || !valid[b + sk] || s1Flag[b - sk] != 0 || s1Flag[b + sk] != 0)
+						{
+							okLR = false;
+							break;
+						}
+					}
+					if (okLR)
+					{
+						const double ax = 0.5 * (static_cast<double>(vxArr[b - st]) + static_cast<double>(vxArr[b + st]));
+						const double ay = 0.5 * (static_cast<double>(vyArr[b - st]) + static_cast<double>(vyArr[b + st]));
+						if (Len(vx0 - ax, vy0 - ay) > thr1D)
+							return true;
+					}
+				}
+
+				bool okUD = (by >= s && by + s < gh && valid[b - st * gws] != 0 && valid[b + st * gws] != 0
+					&& s1Flag[b - st * gws] == 0 && s1Flag[b + st * gws] == 0);
+				if (okUD)
+				{
+					for (int k = 1; k < s; ++k)
+					{
+						const size_t sk = static_cast<size_t>(k) * gws;
+						if (!valid[b - sk] || !valid[b + sk] || s1Flag[b - sk] != 0 || s1Flag[b + sk] != 0)
+						{
+							okUD = false;
+							break;
+						}
+					}
+					if (okUD)
+					{
+						const double ax = 0.5 * (static_cast<double>(vxArr[b - st * gws]) + static_cast<double>(vxArr[b + st * gws]));
+						const double ay = 0.5 * (static_cast<double>(vyArr[b - st * gws]) + static_cast<double>(vyArr[b + st * gws]));
+						if (Len(vx0 - ax, vy0 - ay) > thr1D)
+							return true;
+					}
+				}
+			}
+			return false;
+		}
+
 		inline bool EvalFbCycleIncoherent(int bx, int by, int gw, int gh, double blockSize, const float* fwdX, const float* fwdY,
 			const float* bwdX, const float* bwdY, const float* bwdTrust, double sigmas, double prec)
 		{
@@ -429,6 +493,28 @@ namespace CameraModel
 			}
 		}
 
+		const double diagPic = std::hypot(static_cast<double>(in.picture.Width()), static_cast<double>(in.picture.Height()));
+		std::vector<uint8_t>& s1Flag = state.scratchRawMask;
+		s1Flag.assign(nb, 0);
+		for (int by = 0; by < gh; ++by)
+		{
+			for (int bx = 0; bx < gw; ++bx)
+			{
+				const size_t b = static_cast<size_t>(by) * static_cast<size_t>(gw) + static_cast<size_t>(bx);
+				if (!valid[b])
+					continue;
+				double cMag = 0.0, cSig = 0.0;
+				if (EvalSymmetricCurvature(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &cMag, &cSig))
+				{
+					const double vMag = Len(static_cast<double>(in.fwdX[b]), static_cast<double>(in.fwdY[b]));
+					const double sb = static_cast<double>(in.blockSize);
+					const double betaS = (diagPic > 1.0) ? ((sb * sb) / (diagPic * diagPic)) * vMag : 0.0;
+					if (cMag > cfg.curvatureSigmas * cSig + betaS)
+						s1Flag[b] = 1;
+				}
+			}
+		}
+
 		for (int by = 0; by < gh; ++by)
 		{
 			for (int bx = 0; bx < gw; ++bx)
@@ -438,19 +524,11 @@ namespace CameraModel
 					continue;
 				++stats.evaluated;
 
-				const double diagPic = std::hypot(static_cast<double>(in.picture.Width()), static_cast<double>(in.picture.Height()));
 				const double vMag = Len(static_cast<double>(in.fwdX[b]), static_cast<double>(in.fwdY[b]));
-				bool spatialIncoh = false;
-				{
-					double cMag = 0.0, cSig = 0.0;
-					if (EvalSymmetricCurvature(bx, by, gw, gh, valid.data(), in.fwdX, in.fwdY, prec, &cMag, &cSig))
-					{
-						const double sb = static_cast<double>(in.blockSize);
-						const double betaS = (diagPic > 1.0) ? ((sb * sb) / (diagPic * diagPic)) * vMag : 0.0;
-						if (cMag > cfg.curvatureSigmas * cSig + betaS)
-							spatialIncoh = true;
-					}
-				}
+				const bool s1Incoh = (s1Flag[b] != 0);
+				const bool smoothMultiIncoh = !s1Incoh && EvalSmoothMultiStrideCurvature(bx, by, gw, gh, in.blockSize, diagPic, vMag,
+					valid.data(), s1Flag.data(), in.fwdX, in.fwdY, cfg.curvatureSigmas, prec);
+				const bool spatialIncoh = s1Incoh || smoothMultiIncoh;
 				const bool cycleIncoh = EvalFbCycleIncoherent(bx, by, gw, gh, in.blockSize,
 					in.fwdX, in.fwdY, in.bwdX, in.bwdY, in.bwdTrust, cfg.curvatureSigmas, prec);
 				const bool candIncoh = spatialIncoh || cycleIncoh;
@@ -521,7 +599,7 @@ namespace CameraModel
 					}
 				}
 
-				const bool rawDrop = candIncoh && (haveTemporal ? temporalIncoh : true);
+				const bool rawDrop = smoothMultiIncoh || (candIncoh && (haveTemporal ? temporalIncoh : true));
 				const double prob = std::max(rawDrop ? 1.0 : 0.0, carriedProb);
 				state.scratchProb[b] = static_cast<float>(prob);
 				if (rawDrop || prob >= 0.5)

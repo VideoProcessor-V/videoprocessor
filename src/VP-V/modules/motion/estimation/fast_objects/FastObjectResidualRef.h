@@ -86,6 +86,8 @@ namespace FastObjects
 		int grainGridW = 0;
 		int grainGridH = 0;
 		double grainBlockSrcPx = 16.0;
+		double grainOriginSrcX = 0.0; // B2 cropped P10g block-lattice X origin in source px (grainOriginStageAX = grainOriginSrcX / sourceScale)
+		double grainOriginSrcY = 0.0; // B2 cropped P10g block-lattice Y origin in source px (grainOriginStageAY = grainOriginSrcY / sourceScale)
 		// Optional scalar grain std (in input luma units); < 0 falls back to robust MAD when grainVarMap == nullptr.
 		double uniformGrainSigma = -1.0;
 		// Optional scalar chroma grain std; < 0 reuses luma grain or computes chroma MAD.
@@ -129,7 +131,7 @@ namespace FastObjects
 		float cellChi2 = 0.0f;     // Matched-filter 3-DOF chi^2 in cell (when chroma active)
 		uint16_t growCount = 0;    // Samples with |z| >= kGrowSigma (or chroma grow)
 		uint16_t activeCount = 0;  // Valid unmasked samples in cell
-		uint8_t flags = 0;         // Bit 0: active cell, Bit 1: matched-filter streak/quad trigger, Bit 2: guard ok, Bit 3: 2x2 sub-quad trigger, Bit 4: full 4x4 streak trigger
+		uint8_t flags = 0;         // Bit 0: active, Bit 1: streak/quad/dir trigger, Bit 2: guard ok, Bit 3: 2x2 quad, Bit 4: 4x4 full streak, Bit 5: 4-sample dir chord
 		uint8_t quadTrigMask = 0;  // Bits 0..3: which disjoint 2x2 sub-quads triggered the Bonferroni matched filter
 		uint16_t dirLineTrigMask = 0; // Bits 0..3: rows 0..3, Bits 4..7: cols 0..3, Bit 8: main diag, Bit 9: anti-diag
 		float quadZ[kSubQuadCount] = { 0.0f, 0.0f, 0.0f, 0.0f }; // Signed 2x2 sub-quad matched-filter z-scores
@@ -429,6 +431,42 @@ namespace FastObjects
 			? static_cast<double>(in.p7AbsThresholdPx)
 			: 0.0;
 		return std::fmax(p7Abs, std::fmax(3.0 * std::fmax(0.0, in.camSigmaPx), 1.0));
+	}
+
+	inline uint16_t DirChordsForLocalXY(int lx, int ly)
+	{
+		uint16_t m = static_cast<uint16_t>((1u << ly) | (1u << (4 + lx)));
+		if (lx == ly)
+			m |= static_cast<uint16_t>(1u << 8);
+		if (lx + ly == 3)
+			m |= static_cast<uint16_t>(1u << 9);
+		return m;
+	}
+
+	inline void ApplyCapsuleTruncationDebias(
+		double rEstIn,
+		double lEst,
+		double peakSnr,
+		double minCompSnr,
+		double growSigma,
+		double& outREst,
+		double& outFluxRestore)
+	{
+		outREst = rEstIn;
+		outFluxRestore = 1.0;
+		if (lEst > rEstIn * kElongationRatioMin && peakSnr > 1e-6 && minCompSnr > 0.0 && minCompSnr < peakSnr)
+		{
+			const double effThr = (std::min)(minCompSnr, growSigma);
+			const double tauRel = effThr / peakSnr;
+			if (tauRel > 0.35)
+			{
+				double varRatio = 1.0;
+				double fluxRatio = 1.0;
+				CapsuleTruncationMoments(tauRel, varRatio, fluxRatio);
+				outREst = rEstIn / std::sqrt(varRatio);
+				outFluxRestore = 1.0 / fluxRatio;
+			}
+		}
 	}
 
 	// Runs Stage A on a 3-frame triplet. Deterministic, fixed scan order, zero static state.

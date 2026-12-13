@@ -30,6 +30,7 @@
 #include <VP-V/core/Indicator.h>
 #include <VP-V/modules/motion/estimation/VectorEngineInterface.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -86,6 +87,7 @@ namespace CameraLink
 		// the tolerance it was asked for (the matcher's consistency limit, engine px). The only trust the fit reads.
 		float trustToleranceEnginePx = 0.0f;
 		std::vector<float> trust;
+		std::vector<float> bwdTrust;
 		// R3 (photometric refinement): the pair's engine-size 8-bit luma (engineW x engineH) for frames pairFrom / pairTo, shared with the producer's
 		// flow (copying the shared_ptrs is the whole cost; the planes are immutable). Null = the producer kept none: the refine is skipped and counted.
 		std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
@@ -133,6 +135,8 @@ namespace CameraLink
 		}
 		out.trustToleranceEnginePx = trustToleranceEnginePx;
 		out.trust.assign(engineTrust, engineTrust + cells);
+		if (const float* engineBwdTrust = v.CellTrustBackward(trustToleranceEnginePx))
+			out.bwdTrust.assign(engineBwdTrust, engineBwdTrust + cells);
 		const size_t lumaCells = static_cast<size_t>(v.engineW) * static_cast<size_t>(v.engineH);
 		if (v.lumaFrom && v.lumaTo && v.lumaFrom->size() == lumaCells && v.lumaTo->size() == lumaCells)
 		{
@@ -190,7 +194,6 @@ namespace CameraLink
 		out.fwdTrust = trust;
 		out.bwdX.resize(cells);
 		out.bwdY.resize(cells);
-		out.bwdTrust = trust;
 		double trustSum = 0;
 		for (size_t i = 0; i < cells; ++i)
 		{
@@ -199,6 +202,51 @@ namespace CameraLink
 			out.bwdX[i] = static_cast<float>(a.backward[i * 2] * toSource);
 			out.bwdY[i] = static_cast<float>(a.backward[i * 2 + 1] * toSource);
 			trustSum += trust[i];
+		}
+		if (a.bwdTrust.size() == cells)
+		{
+			out.bwdTrust = a.bwdTrust;
+		}
+		else
+		{
+			out.bwdTrust.assign(cells, 0.0f);
+			const double tol = (a.trustToleranceEnginePx > 0.0f && CameraModel::IsFiniteBits(a.trustToleranceEnginePx))
+				? static_cast<double>(a.trustToleranceEnginePx) * a.enginePxToSource : 0.5 * (std::max)(cs, 4.0 * out.quantumPx);
+			for (int by = 0; by < a.gridH; ++by)
+			{
+				for (int bx = 0; bx < a.gridW; ++bx)
+				{
+					const size_t i = static_cast<size_t>(by) * static_cast<size_t>(a.gridW) + static_cast<size_t>(bx);
+					const float bvxF = out.bwdX[i], bvyF = out.bwdY[i];
+					if (!CameraModel::IsFiniteBits(bvxF) || !CameraModel::IsFiniteBits(bvyF)) continue;
+					const double vx = static_cast<double>(bvxF), vy = static_cast<double>(bvyF);
+					const double px = (bx + 0.5) * cs + vx, py = (by + 0.5) * cs + vy;
+					if (!(px >= 0.0 && py >= 0.0 && px < spanW && py < spanH)) continue;
+					const double qx = (std::min)(static_cast<double>(a.gridW - 1), (std::max)(0.0, px / cs - 0.5));
+					const double qy = (std::min)(static_cast<double>(a.gridH - 1), (std::max)(0.0, py / cs - 0.5));
+					const int x0 = static_cast<int>(std::floor(qx)), y0 = static_cast<int>(std::floor(qy));
+					const int x1 = (std::min)(a.gridW - 1, x0 + 1), y1 = (std::min)(a.gridH - 1, y0 + 1);
+					const double tx = qx - x0, ty = qy - y0;
+					const size_t i00 = static_cast<size_t>(y0) * static_cast<size_t>(a.gridW) + static_cast<size_t>(x0);
+					const size_t i10 = static_cast<size_t>(y0) * static_cast<size_t>(a.gridW) + static_cast<size_t>(x1);
+					const size_t i01 = static_cast<size_t>(y1) * static_cast<size_t>(a.gridW) + static_cast<size_t>(x0);
+					const size_t i11 = static_cast<size_t>(y1) * static_cast<size_t>(a.gridW) + static_cast<size_t>(x1);
+					if (!CameraModel::IsFiniteBits(out.fwdX[i00]) || !CameraModel::IsFiniteBits(out.fwdY[i00]) || !CameraModel::IsFiniteBits(trust[i00]) ||
+						!CameraModel::IsFiniteBits(out.fwdX[i10]) || !CameraModel::IsFiniteBits(out.fwdY[i10]) || !CameraModel::IsFiniteBits(trust[i10]) ||
+						!CameraModel::IsFiniteBits(out.fwdX[i01]) || !CameraModel::IsFiniteBits(out.fwdY[i01]) || !CameraModel::IsFiniteBits(trust[i01]) ||
+						!CameraModel::IsFiniteBits(out.fwdX[i11]) || !CameraModel::IsFiniteBits(out.fwdY[i11]) || !CameraModel::IsFiniteBits(trust[i11]))
+						continue;
+					auto bl = [&](const std::vector<float>& v) {
+						return (1.0 - ty) * ((1.0 - tx) * static_cast<double>(v[i00]) + tx * static_cast<double>(v[i10]))
+							+ ty * ((1.0 - tx) * static_cast<double>(v[i01]) + tx * static_cast<double>(v[i11]));
+					};
+					const double fx = bl(out.fwdX), fy = bl(out.fwdY), ft = bl(trust);
+					if (!CameraModel::IsFiniteBits(fx) || !CameraModel::IsFiniteBits(fy) || !CameraModel::IsFiniteBits(ft) || !(ft > 0.0)) continue;
+					const double e = std::hypot(fx + vx, fy + vy);
+					const double t = tol > 0.0 ? (e <= tol ? 0.0 : (e >= 2.0 * tol ? 1.0 : (e - tol) / tol)) : (e == 0.0 ? 0.0 : 1.0);
+					out.bwdTrust[i] = static_cast<float>(ft * (1.0 - t * t * (3.0 - 2.0 * t)));
+				}
+			}
 		}
 		if (info)
 		{

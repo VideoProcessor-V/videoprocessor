@@ -58,6 +58,7 @@
 #include <libplacebo/dispatch.h>
 
 #include <algorithm>
+#include <thread>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -300,6 +301,35 @@ namespace GrainSplit
 				lastTemporalError.clear();
 			}
 
+			void ReleaseWorkingOnLiveGpu(const void* liveGpu)
+			{
+				std::lock_guard<std::mutex> g(mutex);
+				if (lastDeviceHandle != nullptr && liveGpu != nullptr && liveGpu == lastDeviceHandle)
+				{
+					estimator.ReleaseWorkingOpaque(lastDeviceHandle);
+					releaseWorkingPending = false;
+				}
+				else
+				{
+					estimator.Forget();
+					releaseWorkingPending = (lastDeviceHandle != nullptr);
+				}
+				ladder.Reset();
+				hasOffer = false;
+				hasLastComputedSeq = false;
+				lastComputedSeq = 0;
+				lastCleanD = nullptr;
+				lastGrainD = nullptr;
+				lastKeff = nullptr;
+				activeTier = GrainLevel::ActiveGrainTier::Off;
+				stepdownDecision = FallbackCatalog::Released(GrainLevel::kStepdownFallbackId);
+				queueClampDecision = FallbackCatalog::Released(GrainLevel::kQueueClampFallbackId);
+				repeatGateOffDecision = FallbackCatalog::Released(GrainLevel::kRepeatGateOffFallbackId);
+				repeatStatusLine.clear();
+				repeatDiagLine.clear();
+				lastTemporalError.clear();
+			}
+
 			bool TakeFillOffNotice(std::string* text)
 			{
 				std::lock_guard<std::mutex> g(mutex);
@@ -395,7 +425,10 @@ namespace GrainSplit
 						{
 							rt = std::make_shared<TemporalRuntime>();
 							rt->SetConfig(cfg);
-							hosts_.push_back({ host, rt });
+							Entry e;
+							e.host = host;
+							e.runtime = rt;
+							hosts_.push_back(std::move(e));
 							return;
 						}
 						// Host table full: return cleanly rather than clobbering defaultRuntime_.
@@ -466,6 +499,90 @@ namespace GrainSplit
 					doomed->ReleaseDevice();
 			}
 
+			void NoteOwnerGpu(const void* host, void* gpu)
+			{
+				if (gpu == nullptr)
+					return;
+				std::lock_guard<std::mutex> g(mutex_);
+				if (host == nullptr)
+					return;
+				for (Entry& e : hosts_)
+				{
+					if (e.host == host)
+					{
+						e.ownerGpu = gpu;
+						e.ownerThreadId = std::this_thread::get_id();
+						e.hasOwnerThread = true;
+						return;
+					}
+				}
+			}
+
+			void OnOriginalPathwaySwitch(const void* host, const void* lifecycleGpu = nullptr)
+			{
+				if (host == nullptr)
+					return;
+				std::shared_ptr<TemporalRuntime> rt;
+				const void* liveGpu = lifecycleGpu;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					for (Entry& e : hosts_)
+					{
+						if (e.host == host)
+						{
+							rt = e.runtime;
+							if (liveGpu == nullptr && e.hasOwnerThread && e.ownerGpu != nullptr &&
+							    std::this_thread::get_id() == e.ownerThreadId)
+							{
+								liveGpu = e.ownerGpu;
+							}
+							break;
+						}
+					}
+				}
+				if (rt)
+				{
+					if (liveGpu != nullptr)
+						rt->ReleaseWorkingOnLiveGpu(liveGpu);
+					else
+						rt->DeferReleaseWorking();
+				}
+			}
+
+			void DrainPendingReleaseOnRenderThread(const void* host)
+			{
+				if (host == nullptr)
+					return;
+				std::shared_ptr<TemporalRuntime> rt;
+				const void* liveGpu = nullptr;
+				{
+					std::lock_guard<std::mutex> g(mutex_);
+					for (const Entry& e : hosts_)
+					{
+						if (e.host == host)
+						{
+							if (e.hasOwnerThread && e.ownerGpu != nullptr &&
+							    std::this_thread::get_id() == e.ownerThreadId)
+							{
+								rt = e.runtime;
+								liveGpu = e.ownerGpu;
+							}
+							break;
+						}
+					}
+				}
+				if (rt && liveGpu != nullptr)
+				{
+					bool pending = false;
+					{
+						std::lock_guard<std::mutex> rg(rt->mutex);
+						pending = rt->releaseWorkingPending;
+					}
+					if (pending)
+						rt->ReleaseWorkingOnLiveGpu(liveGpu);
+				}
+			}
+
 			void ForgetAllDevices()
 			{
 				std::vector<std::shared_ptr<TemporalRuntime>> all;
@@ -488,6 +605,9 @@ namespace GrainSplit
 			{
 				const void* host = nullptr;
 				std::shared_ptr<TemporalRuntime> runtime;
+				void* ownerGpu = nullptr;
+				std::thread::id ownerThreadId{};
+				bool hasOwnerThread = false;
 			};
 			mutable std::mutex mutex_;
 			TemporalRuntimeConfig defaultConfig_;
@@ -715,9 +835,9 @@ if (gv_li == 0u)
 				const Gpu::Frame* gs = Gpu::FrameOf(split);
 				float gvNScale = 1.0f;
 				bool fits = (Gpu::CheckFit(gs, w, h, B, p10Scale, cu, 0, req.seq, rect) == Gpu::FitResult::Fits);
-				// P3-OPPORTUNITY-1b: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8-bit/12-bit limited-range UNORM planes.
+				// P3-OPPORTUNITY-1b: Q6 depth-scaled LaneSlot P10 reuse on uncropped 8-bit/12-bit/16-bit(P016) limited-range UNORM planes.
 				if (!fits && split.source == VpSkeleton::AcquireSource::LaneSlot &&
-					(depth == 8 || depth == 12) && !facts->fullRange && !hasActiveCrop &&
+					(depth == 8 || depth == 12 || depth == 16) && !facts->fullRange && !hasActiveCrop &&
 					plane->params.format->type == PL_FMT_UNORM && plane->params.format->num_components == 1)
 				{
 					const int compDepth = plane->params.format->component_depth[0];
@@ -725,6 +845,7 @@ if (gv_li == 0u)
 					const int bitShift = facts->repr.bits.bit_shift;
 					const double q6Cu = 64.0 / 65535.0;
 					const bool matchesTapLaw =
+						(depth == 16 && compDepth == 16 && sampleDepth == 16 && bitShift == 0 && cu * DepthScale(16) == q6Cu) ||
 						(depth == 12 && compDepth == 16 && sampleDepth == 16 && bitShift == 4 && cu * DepthScale(12) == q6Cu) ||
 						(depth == 8 && compDepth == 16 && sampleDepth == 16 && bitShift == 8 && cu * DepthScale(8) == q6Cu) ||
 						(depth == 8 && compDepth == 8 && sampleDepth == 8 && bitShift == 0);
@@ -753,6 +874,8 @@ if (gv_li == 0u)
 				bool temporalHandledDst = false;
 				bool isAheadQuery = false;
 				std::shared_ptr<TemporalRuntime> rt = temporalRegistry ? temporalRegistry->GetOrCreate(req.host) : temporal;
+				if (temporalRegistry && req.gpu != nullptr && req.gpu->Gpu() != nullptr)
+					temporalRegistry->NoteOwnerGpu(req.host, req.gpu->Gpu());
 				if (rt != nullptr)
 				{
 					std::lock_guard<std::mutex> tg(rt->mutex);
@@ -1014,6 +1137,11 @@ if (gv_li == 0u)
 					temporalRegistry_->ReleaseHost(f.host);
 					Forget(f.host);
 				}
+				else if (f.host && f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)
+				{
+					temporalRegistry_->OnOriginalPathwaySwitch(f.host, f.gpu);
+					Forget(f.host);
+				}
 				else if (!f.host && f.kind == RE::Lifecycle::Shutdown)
 				{
 					temporalRegistry_->ForgetAllDevices();
@@ -1023,6 +1151,12 @@ if (gv_li == 0u)
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
+				if (c.phase == RE::FramePhase::Entrance && c.host != nullptr &&
+					Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				{
+					temporalRegistry_->DrainPendingReleaseOnRenderThread(c.host);
+					return false;
+				}
 				if (c.phase != RE::FramePhase::Entrance || c.image == nullptr || c.image->num_planes < 1
 					|| c.image->planes[0].texture == nullptr || Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 					return false;
@@ -1102,6 +1236,7 @@ if (gv_li == 0u)
 			void OfferTemporalFrame(uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrameDefault(seq, f); }
 			void OfferTemporalFrame(const void* host, uint64_t seq, const TemporalFrameOffer& f) { temporalRegistry_->OfferFrame(host, seq, f); }
 			void ForgetTemporalHistory(const void* host = nullptr) { temporalRegistry_->ForgetHistory(host); }
+			void ReleaseTemporalOnOriginalSwitch(const void* host, const void* gpu = nullptr) { temporalRegistry_->OnOriginalPathwaySwitch(host, gpu); }
 			bool TakeFillOffNotice(std::string* text, const void* host = nullptr)
 			{
 				const std::shared_ptr<TemporalRuntime> rt = temporalRegistry_->Find(host);

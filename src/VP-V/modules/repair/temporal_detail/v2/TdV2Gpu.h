@@ -259,6 +259,7 @@ namespace Gpu
 		bool isFlash = false;
 		bool isResync = false;
 		bool isPulldownRepeat = false;
+		bool cacheCurBandsInRing = true;
 		Homography3x3 stepCameraHomography;
 	};
 
@@ -723,6 +724,7 @@ namespace Gpu
 
 		// Pass 3A: Explicitly flush the 3-frame decoded-frame band ring cache (also called automatically on cut/resync/size/preset change).
 		void FlushBandRingCache(pl_gpu gpu = nullptr);
+		void InvalidateBandRingSeq(uint64_t seq);
 
 		// Live allocated byte introspection over ALL 6 persistent chroma pl_tex members (exact 1:1 match with Release(gpu)).
 		uint64_t AllocatedPersistentChromaVramBytes() const;
@@ -766,6 +768,7 @@ namespace Gpu
 			int refRole = 0;                     // Independent A1 role: 0=PrevPeak, 1=NextPeak, 2=PrevPeak2, 3=Carry
 			int frameSpan = 1;                   // Pass 4: positive frame span |t_cur - t_ref| for per-frame speed normalization (>= 1)
 			const CellMotionField* motion = nullptr;
+			bool cpuMotionOverriddenByPrepacked = false;
 			bool isExactCopy = false;
 			Homography3x3 cameraHomography;
 			const std::vector<double>* focusConfidence = nullptr;
@@ -813,6 +816,7 @@ namespace Gpu
 			QualityPattern::FrameRole frameRole = QualityPattern::FrameRole::Unknown;
 			bool isConfirmedPeak = false;
 			bool isPulldownRepeat = false;
+			bool cacheCurBandsInRing = true;
 			Homography3x3 stepCameraHomography;
 			int anchoredCarryRefIdx = -1;
 			bool hasAnchorComposedMotion = false;
@@ -928,7 +932,7 @@ namespace Gpu
 		                          pl_fmt fmtR16, pl_fmt fmtR32, pl_fmt fmtBandRG, pl_fmt fmtRG32, pl_fmt fmtRGBA32, ScratchSet& out);
 
 	public:
-		static constexpr int kBandRingSlots = DelayBudget::kDesignDepth;
+		static constexpr int kBandRingSlots = DelayBudget::kDesignDepth + 2;
 
 		// Owner 2026-12-09 TD Pre-Compute Contract (Step 2 / Stage 4): read-only check whether a decoded frame's
 		// (seq, srcTex, sourceBits, w, h, active, compact, norm16) band split is already warm in bandRing_.
@@ -937,7 +941,7 @@ namespace Gpu
 			if (!cfg_.IsEnabled() || !cfg_.enableBandRingCache || srcTex == nullptr || seq == kInvalidBandRingSeq)
 				return false;
 			const int effBits = (sourceBits == 0) ? cfg_.sourceBits : sourceBits;
-			if (!(PeakCodeForBits(effBits) > 0.0))
+			if (effBits < 8 || effBits > 16 || !(PeakCodeForBits(effBits) > 0.0))
 				return false;
 			const int w = srcTex->params.w;
 			const int h = srcTex->params.h;
@@ -982,10 +986,55 @@ namespace Gpu
 
 		void SetProtectedBandRingSeqs(const uint64_t* seqs, size_t count)
 		{
-			protectedBandRingCount_ = (std::min)(count, protectedBandRingSeqs_.size());
+			protectedBandRingCount_ = (std::min)(count, protectedBandRingSeqs_.size());   // VPV-FALLBACK none: fixed ring cap
 			for (size_t i = 0; i < protectedBandRingCount_; ++i)
 				protectedBandRingSeqs_[i] = seqs[i];
 		}
+
+		void InvalidateBandRingTex(pl_tex srcTex)
+		{
+			if (srcTex == nullptr)
+				return;
+			for (int i = 0; i < kBandRingSlots; ++i)
+			{
+				if (bandRing_[i].valid && !bandRing_[i].boundInRender && bandRing_[i].srcTex == srcTex)
+				{
+					bandRing_[i].valid = false;
+					bandRing_[i].srcTex = nullptr;
+					bandRing_[i].seq = 0;
+					bandRing_[i].sourceBits = 0;
+				}
+			}
+		}
+
+		bool HasOneHopCarrySlot(uint64_t seq, int w, int h) const
+		{
+			if (!cfg_.IsEnabled() || seq == kInvalidBandRingSeq || seq < 1u)
+				return false;
+			const int maxAncAge = cfg_.enableDpbDetailBankV2
+				? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
+				: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
+			if (cfg_.enableAnchoredCarry && hasAnchor_ && anchorCleanTex_ != nullptr &&
+			    anchorW_ == w && anchorH_ == h && anchorAgeFrames_ >= 1 && anchorAgeFrames_ <= maxAncAge)
+			{
+				return anchorSeq_ != kInvalidBandRingSeq && (anchorSeq_ + 1u == seq);
+			}
+			if (cfg_.enableCarryForward && hasCarry_ && carryCleanTex_ != nullptr && carryW_ == w && carryH_ == h)
+			{
+				return carrySeq_ != kInvalidBandRingSeq && (carrySeq_ + 1u == seq);
+			}
+			return false;
+		}
+
+		// Advances internal ParamSsboPool generation at most once per unique host rendered frame.
+		void BeginRenderFrame(uint64_t renderKey) noexcept
+		{
+			renderKeyArmed_ = true;
+			armedRenderKey_ = renderKey;
+			paramSsboPool_.BeginRenderFrame(renderKey);
+		}
+
+		uint64_t ParamSsboFrameGen() const noexcept { return paramSsboPool_.frameGen; }
 
 		bool ComputeQualityEvidenceGpu(
 			pl_gpu gpu,
@@ -1019,10 +1068,12 @@ namespace Gpu
 		bool hasCarry_ = false;
 		int carryW_ = 0;
 		int carryH_ = 0;
+		uint64_t carrySeq_ = kInvalidBandRingSeq;
 		bool hasAnchor_ = false;
 		int anchorW_ = 0;
 		int anchorH_ = 0;
 		int anchorAgeFrames_ = 0;
+		uint64_t anchorSeq_ = kInvalidBandRingSeq;
 		int ancBarSlot_ = 0;
 		pl_tex anchorSourceTex_ = nullptr;
 		std::vector<double> anchorSampleSig_;
@@ -1115,7 +1166,7 @@ namespace Gpu
 		pl_tex outLumaCellDiagCTex_ = nullptr;
 		pl_tex outLumaMotionGateTex_ = nullptr;
 		pl_tex outLumaFocusMapTex_ = nullptr;
-		int lastLumaRefRoles_[3] = { 0, 1, 2 };
+		int lastLumaRefRoles_[3] = { -1, -1, -1 };
 		int lastLumaActiveRefCount_ = 0;
 
 		// TD-U4 + M-9 + Speedup #2: Compact 3x2 EB prior, 3*cw x ch EB prep scratch, GPU rolling-median ring (2 x 32x6),
@@ -1307,6 +1358,8 @@ namespace Gpu
 		bool ebPriorIsZeroed_ = false;
 		// Tracks whether outLumaFocusMapTex_ was written by td_v2_p2a_cell_stats on the latest frame.
 		bool lastLumaFocusMapValid_ = false;
+		bool renderKeyArmed_ = false;
+		uint64_t armedRenderKey_ = UINT64_MAX;
 
 		// Reusable cell-grid host staging/readback scratch buffers (freed in Release()).
 		std::vector<float> scratchZeroBuf_;

@@ -58,6 +58,8 @@ namespace EntranceSegment
 			setB.components[size_t(i)] = rawB.planes[i].components;
 			for (int c = 0; c < 4; ++c)
 				setB.componentMapping[size_t(i)][size_t(c)] = rawB.planes[i].component_mapping[c];
+			setB.shiftX[size_t(i)] = rawB.planes[i].shift_x;
+			setB.shiftY[size_t(i)] = rawB.planes[i].shift_y;
 		}
 		setB.repr = rawB.repr;
 		setB.color = rawB.color;
@@ -214,7 +216,7 @@ namespace EntranceSegment
 	void Segment::PlanRoute4k(const std::string& mode, const std::string& sharp, const std::string& safe,
 		double sharpAntiring, int fboFloat32, int deliveredW, int deliveredH, const pl_rect2df& targetCrop,
 		int targetTexW, int targetTexH, bool temporal, const pl_rect2df& sourceCrop,
-		const AdaptiveDownscale::Settings* adaptive, float frameSeconds, double wBase, bool cflDownstream)
+		const AdaptiveDownscale::Settings* adaptive, float frameSeconds, double wBase, const pl_frame* sourceFrame, bool cflDownstream)
 	{
 		if (!route4k)
 			route4k.reset(new Route4kState());
@@ -305,6 +307,54 @@ namespace EntranceSegment
 			fx < 1.0 || fy < 1.0, slots().Runs(Id::ScalingRoute4k), slots().OriginalPathway(), cfg);
 		if (route4k->planned.shouldRun)
 		{
+			// SEAM-26 pre-flight: verify GPU/dispatch, storable float compute format, and (when provided)
+			// live source plane readiness before advertising routed PostScalingFactorX/Y to CoreSegments.
+			const pl_gpu gpu = host.Gpu();
+			const pl_dispatch disp = gpu ? host.Dispatch() : nullptr;
+			const auto storableCaps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
+			std::string preflightFail;
+			if (!gpu || !disp)
+			{
+				preflightFail = "no GPU or dispatch";
+			}
+			else if (!pl_find_fmt(gpu, PL_FMT_FLOAT, 1, cfg.preferFloat32 ? 32 : 16, 0, storableCaps) &&
+				!(cfg.preferFloat32 && pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 16, 0, storableCaps)))
+			{
+				preflightFail = "no storable float format";
+			}
+			else if (sourceFrame != nullptr)
+			{
+				if (sourceFrame->num_planes <= 0 || sourceFrame->num_planes > PL_MAX_PLANES)
+				{
+					preflightFail = "invalid plane count";
+				}
+				else
+				{
+					for (int p = 0; p < sourceFrame->num_planes; ++p)
+					{
+						const pl_tex pt = sourceFrame->planes[p].texture;
+						if (!pt || !pt->params.sampleable || !pt->params.format ||
+							pt->params.w <= 0 || pt->params.h <= 0)
+						{
+							preflightFail = "plane " + std::to_string(p) + " is not sampleable";
+							break;
+						}
+					}
+				}
+			}
+			if (!preflightFail.empty())
+			{
+				route4k->planned.shouldRun = false;
+				route4k->postFactorX = fx;
+				route4k->postFactorY = fy;
+				if (!CrossfadeRebaseActive())
+					ReleaseRoute4kGpu();
+				const FallbackCatalog::Decision fb =
+					FallbackCatalog::Engaged("4K route", "4K route: off (" + preflightFail + ")");
+				host.EngageFallback(fb.id, fb.reason);
+				route4k->fallbackEngaged = true;
+				return;
+			}
 			// S3-B2: effective post-entrance crop scale relative to delivered renderImage.crop.
 			// SourceRebase scales delivered -> inW/inH; Route4k scales inW/inH -> dstW/dstH.
 			route4k->postFactorX = static_cast<double>(route4k->planned.geometry.dstW) / static_cast<double>(deliveredW);
@@ -349,12 +399,14 @@ namespace EntranceSegment
 
 	double Segment::PostScalingFactorX() const
 	{
-		return (route4k && route4k->hasPlan && route4k->planned.shouldRun) ? route4k->postFactorX : rebaseFactorX();
+		return (route4k && route4k->hasPlan && !route4k->mainFailed && route4k->planned.shouldRun)
+			? route4k->postFactorX : rebaseFactorX();
 	}
 
 	double Segment::PostScalingFactorY() const
 	{
-		return (route4k && route4k->hasPlan && route4k->planned.shouldRun) ? route4k->postFactorY : rebaseFactor();
+		return (route4k && route4k->hasPlan && !route4k->mainFailed && route4k->planned.shouldRun)
+			? route4k->postFactorY : rebaseFactor();
 	}
 
 	std::vector<Stage> Plan(const PipelineSlots::Registry& registry)
@@ -458,7 +510,9 @@ namespace EntranceSegment
 		};
 		run.aNeeded = request.phasePicture && !request.cadenceRepeat &&
 			((debandThreshold() > 0.0 && slots().Runs(Id::RepairDeband)) ||
-			 slots().Runs(Id::RepairTemporalDetail) ||
+			 (slots().Runs(Id::RepairTemporalDetail) && b.tdHost != nullptr &&
+			  b.tdHost->CurrentMode() == TdV2::Mode::On &&
+			  !b.tdHost->HasProcessedMainHistory(request.sequence)) ||
 			 (slots().Runs(Id::RepairTextureRestore) && historyNeeded()));
 		RunMain(run, frame);
 		return run.ready;
@@ -750,6 +804,7 @@ namespace EntranceSegment
 		key.Add(fy).Add(fx).Add(effectiveKernel);
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
+		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -1301,8 +1356,10 @@ namespace EntranceSegment
 			detailPulseParams.fieldScaleX = 1.0 / safeFx;
 			textureRestoreParams.fieldScale = 1.0 / safeFy;
 			textureRestoreParams.fieldScaleX = 1.0 / safeFx;
+			if (b.debander) b.debander->ForgetHold();
 			if (b.detailPulse) b.detailPulse->Forget();
 			if (b.textureRestore) b.textureRestore->Forget();
+			if (b.tdHost) b.tdHost->ForgetHistory();
 		}
 		vpDebandParams.field = bField.field;
 		vpDebandParams.grainError = bField.grainError;
@@ -1604,11 +1661,20 @@ namespace EntranceSegment
 		{
 			if (run.phasePicture && !run.cadenceRepeat && run.aNeeded && run.aReady)
 			{
-				pl_frame tdA{};
-				if (b.tdHost->ApplyEntrancePicturePass(
-					gpu, dispatch, run.aFrame, tdA, run.sequence, run.factorX, run.factorY, 0, false, false, syncFb))
+				if (!b.tdHost->HasProcessedMainHistory(run.sequence))
 				{
-					run.aFrame = tdA;
+					pl_frame tdA{};
+					if (b.tdHost->ApplyEntrancePicturePass(
+						gpu, dispatch, run.aFrame, tdA, run.sequence, run.factorX, run.factorY, 0, false, false, syncFb))
+					{
+						run.aFrame = tdA;
+					}
+				}
+				else
+				{
+					pl_frame cachedA = run.aFrame;
+					if (b.tdHost->TryBindCachedMainOutput(run.sequence, cachedA))
+						run.aFrame = cachedA;
 				}
 			}
 			pl_frame tdMain{};

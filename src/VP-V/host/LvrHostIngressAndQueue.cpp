@@ -48,6 +48,168 @@ namespace
 		if (ptr)
 			static_cast<VpvHostAccess::RendererState*>(ptr)->m_ingressClassifiedBeforeRate = false;
 	}
+
+	struct NativeRgbEarlyUploadJob
+	{
+		std::shared_ptr<VpvHostAccess::ImplState> impl;
+		std::shared_ptr<EarlyUploadHandoff> handoff;
+		std::shared_ptr<VideoFrame> frame;
+		size_t rowBytes = 0;
+		int height = 0;
+	};
+
+	struct NativeRgbEarlyUploadWorker
+	{
+		std::mutex mu;
+		std::deque<NativeRgbEarlyUploadJob> queue;
+		std::thread thread;
+		bool running = false;
+
+		~NativeRgbEarlyUploadWorker()
+		{
+			if (thread.joinable())
+			{
+				VpWarmupReaper::PinEnclosingModuleForDetach();
+				thread.detach();
+			}
+		}
+	};
+
+	const std::shared_ptr<NativeRgbEarlyUploadWorker>& NativeRgbUploadWorker()
+	{
+		static const std::shared_ptr<NativeRgbEarlyUploadWorker> worker =
+			std::make_shared<NativeRgbEarlyUploadWorker>();
+		return worker;
+	}
+
+	void RunNativeRgbUploadJob(const NativeRgbEarlyUploadJob& job) noexcept
+	{
+		if (!job.handoff)
+			return;
+		job.handoff->RunUpload([&job]() -> std::shared_ptr<void>
+		{
+			if (!job.impl || !job.frame || !job.impl->EarlyActive() ||
+				!job.impl->earlyUpload || !job.impl->earlyUpload->IsOpen())
+			{
+				return std::shared_ptr<void>();
+			}
+			std::shared_ptr<void> uploaded(
+				job.impl->earlyUpload->Upload(job.frame->GetData(), job.rowBytes, job.height));
+			const uint64_t allocBytes = static_cast<uint64_t>(job.impl->earlyUpload->AllocatedBytes());
+			if (allocBytes > 0)
+				VpSkeleton::VramUsers::Instance().DeclareFixed(job.impl.get(), VpSkeleton::kUserEarlyUpload, allocBytes);
+			return uploaded;
+		});
+	}
+
+	void NativeRgbUploadLoop(std::shared_ptr<NativeRgbEarlyUploadWorker> w) noexcept
+	{
+		std::unique_lock<std::mutex> lk(w->mu);
+		for (;;)
+		{
+			if (w->queue.empty())
+			{
+				w->running = false;
+				return;
+			}
+			NativeRgbEarlyUploadJob job = std::move(w->queue.front());
+			w->queue.pop_front();
+			lk.unlock();
+			RunNativeRgbUploadJob(job);
+			lk.lock();
+		}
+	}
+
+	void EnqueueNativeRgbEarlyUpload(NativeRgbEarlyUploadJob job) noexcept
+	{
+		if (!job.handoff)
+			return;
+		const std::shared_ptr<NativeRgbEarlyUploadWorker>& w = NativeRgbUploadWorker();
+		std::unique_lock<std::mutex> lk(w->mu);
+		w->queue.push_back(std::move(job));
+		if (w->running)
+			return;
+		if (w->thread.joinable())
+			w->thread.join();
+		w->running = true;
+		try
+		{
+			w->thread = std::thread([w]() { NativeRgbUploadLoop(w); });
+		}
+		catch (...)
+		{
+			w->running = false;
+			std::deque<NativeRgbEarlyUploadJob> drained;
+			drained.swap(w->queue);
+			lk.unlock();
+			for (const NativeRgbEarlyUploadJob& pending : drained)
+				pending.handoff->RunUpload([]() { return std::shared_ptr<void>(); });
+		}
+	}
+
+	template <typename QueuedFrameT>
+	FrameAnalysis::Rect ResolveArrivalPictureRect(
+		const VpvHostAccess::ImplState* s,
+		const QueuedFrameT& analysed,
+		int sourceW,
+		int sourceH) noexcept
+	{
+		if (sourceW <= 0 || sourceH <= 0)
+			return FrameAnalysis::Rect{};
+		auto acceptBounds = [sourceW, sourceH](const ActivePictureBounds& b, FrameAnalysis::Rect& out) -> bool
+		{
+			if (b.rasterWidth != sourceW || b.rasterHeight != sourceH)
+				return false;
+			if (b.left < 0 || b.top < 0 || b.right > sourceW || b.bottom > sourceH)
+				return false;
+			if (b.right <= b.left || b.bottom <= b.top)
+				return false;
+			out.left = b.left;
+			out.top = b.top;
+			out.right = b.right;
+			out.bottom = b.bottom;
+			return true;
+		};
+		FrameAnalysis::Rect rect{};
+		if (analysed.activePicturePreviewDecisionAvailable)
+		{
+			const ActivePictureTransitionDecision& td = analysed.activePicturePreviewDecision.transition;
+			if (td.publish && acceptBounds(td.bounds, rect))
+				return rect;
+			if (td.stable && acceptBounds(td.stableBounds, rect))
+				return rect;
+		}
+		if (analysed.activePicturePreviewAnalyzed && analysed.activePicturePreviewEvidence.available &&
+			(analysed.activePicturePreviewEvidence.classification == ActivePictureClassification::BAR_CROP_TRUSTED ||
+			 analysed.activePicturePreviewEvidence.classification == ActivePictureClassification::FULL_RASTER_TRUSTED))
+		{
+			if (acceptBounds(analysed.activePicturePreviewEvidence.trustedBounds, rect))
+				return rect;
+		}
+		if (s != nullptr && analysed.sourceSequence != 0)
+		{
+			const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
+				Vpv::Capture::SourcePlanes::Find(s, analysed.sourceSequence);
+			if (sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
+				std::isfinite(sp->crop.x1) && std::isfinite(sp->crop.y1) &&
+				sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0)
+			{
+				const int ax0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6));
+				const int ay0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6));
+				const int ax1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.x1) - 1e-6));
+				const int ay1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.y1) - 1e-6));
+				if (ax0 >= 0 && ay0 >= 0 && ax1 <= sourceW && ay1 <= sourceH && ax1 > ax0 && ay1 > ay0)
+				{
+					rect.left = ax0;
+					rect.top = ay0;
+					rect.right = ax1;
+					rect.bottom = ay1;
+					return rect;
+				}
+			}
+		}
+		return FrameAnalysis::Rect{};
+	}
 }
 
 
@@ -430,8 +592,24 @@ void VpvHostAccess::OnFrameEnqueued(LibplaceboVideoRenderer& r, void* queuedFram
 			raw->contract.sampleRange == VideoFrameSampleRange::FULL,
 			rangeOverride);
 		capture->rawBt2020 = queued.state->colorspace == ColorSpace::BT_2020;
+		capture->rawBt601 = (queued.state->colorspace == ColorSpace::REC_601_525 ||
+			queued.state->colorspace == ColorSpace::REC_601_576 ||
+			queued.state->colorspace == ColorSpace::REC_601_625);
+		NativeRgbEarlyUploadJob uploadJob;
+		if (s->EarlyActive() && s->earlyUpload && s->earlyUpload->IsOpen() && queued.state->displayMode)
+		{
+			capture->earlyHandoff = std::make_shared<EarlyUploadHandoff>();
+			capture->earlyHeight = static_cast<int>(queued.state->displayMode->FrameHeight());
+			uploadJob.impl = sHold;
+			uploadJob.handoff = capture->earlyHandoff;
+			uploadJob.frame = capture->rawFrame;
+			uploadJob.rowBytes = capture->rawRowBytes;
+			uploadJob.height = capture->earlyHeight;
+		}
 		raw->extension = std::move(capture);
 		queued.converted = std::move(raw);
+		if (uploadJob.handoff)
+			EnqueueNativeRgbEarlyUpload(std::move(uploadJob));
 	}
 
 	RendererExtension::IngressContext ic;
@@ -562,10 +740,12 @@ void VpvHostAccess::OnConvertedPublished(
 			{
 				const FrameAnalysis::Cadence cadenceRecord =
 					Vpv::Ingress::ToRecord(analysedMeta.cadenceFacts);
+				const FrameAnalysis::Rect arrivalPicture = ResolveArrivalPictureRect(
+					s, analysed, prepared.source.width, prepared.source.height);
 				s->frameAnalysis.OnArrival(
 					analysed.sourceSequence,
 					prepared.source,
-					FrameAnalysis::Rect{},
+					arrivalPicture,
 					analysedMeta.arrivalQpc,
 					analysed.cadenceRepeat,
 					analysedMeta.cadenceFacts.valid ? &cadenceRecord : nullptr);

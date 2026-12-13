@@ -57,11 +57,19 @@ namespace TdV2
 		uint64_t seq = 0;
 		int width = 0;
 		int height = 0;
-		TdCellGrid grid;                 // TD cells of this frame (16-px cells derived from width / height)
+		int sourceWidth = 0;
+		int sourceHeight = 0;
+		int activeWidth = 0;
+		int activeHeight = 0;
+		float cropOriginX = 0.0f;
+		float cropOriginY = 0.0f;
+		TdCellGrid grid;                 // TD cells of this frame (16-px cells derived from full source raster)
 		FrameRoleInput role;             // P15: role, confirmed peak, provisional, produced
 		CodingGridSummary codingGrid;    // P16 (valid = the shared summary was present)
 		bool hasStepPrior = false;       // true when P16 carries a positive quantisation step estimate
 		double estimatedStepDelta = 0.0;
+		double forensicStep10 = 1.0;     // M4-08: 10-bit normalized P15 QuantStepCodes() for sourceBits rescaling
+		int p16SourceBits = 0;           // M4-08: P16 sourceBits (0 when P16 absent; rescaled by live frame sourceBits)
 		bool hasFaceMask = false;
 		CellMask faceMask;               // GpuFrameInput::faceMask (non-zero = masked)
 		bool hasFocus = false;
@@ -74,6 +82,33 @@ namespace TdV2
 		const std::vector<double>* InFocusConfCells() const { return (hasFocus && inFocusConf.size() == grid.Cells()) ? &inFocusConf : nullptr; }
 		const std::vector<uint8_t>* FastObjectMaskCells() const { return hasFastObjectMask ? &fastObjectMask.cells : nullptr; }
 	};
+
+	// Standalone active-crop -> target cell-grid remap helpers (direct unit-test API; live host path uses single-authority full-plane grid).
+	std::vector<uint8_t> RemapCellMaskToTargetGrid(
+		const std::vector<uint8_t>& activeMask,
+		const TdCellGrid& activeGrid,
+		int activeWidth,
+		int activeHeight,
+		float cropOriginX,
+		float cropOriginY,
+		int targetCellsW,
+		int targetCellsH,
+		int targetCellPx,
+		double factorX,
+		double factorY);
+
+	std::vector<double> RemapFocusConfToTargetGrid(
+		const std::vector<double>& activeConf,
+		const TdCellGrid& activeGrid,
+		int activeWidth,
+		int activeHeight,
+		float cropOriginX,
+		float cropOriginY,
+		int targetCellsW,
+		int targetCellsH,
+		int targetCellPx,
+		double factorX,
+		double factorY);
 
 	// The shared products of one frame as bytes / records (what the renderer's memo and registries hold). Injectable: tests feed synthetic ones.
 	class ITdSharedProducts
@@ -140,10 +175,15 @@ namespace TdV2
 			// OD:1125: optional TD look-ahead depth override (0 = inherit from settings via ToTdV2RuntimeSettings,
 			// which defaults to DelayBudget::kDesignDepth; non-zero clamps to DelayBudget::kDesignDepth or VpSkeleton::kAheadCeiling).
 			int lookaheadFrames = 0;
+			double rebaseFactorX = 1.0;        // planned horizontal SourceRebase factor (1.0 = un-rebased)
+			double rebaseFactorY = 1.0;        // planned vertical SourceRebase factor (1.0 = un-rebased)
 			// Optional queue window board override (null = query demand->WindowBoardOf(host)).
 			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr;
 			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
 			ID3D11Texture2D* fastObjectMaskD3dTex = nullptr;                // Wave-2 Step 5B: shared 240x135 R8_UNORM GPU swept corridor mask
+			const CellMotionField* motion = nullptr;                        // Optional CPU t -> t-1 CellMotionField fallback (M4-01)
+			const CellMotionField* prevMotion = nullptr;                    // Optional CPU t -> t-1 CellMotionField fallback
+			const CellMotionField* nextMotion = nullptr;                    // Optional CPU t -> t+1 CellMotionField fallback
 			// Wave B (T-A3): true in Games mode with td_games_mode=true (backward-only; declares 0 ahead demand).
 			bool backwardOnly = false;
 			// Stage 4: live picture-pass & UnifiedHorizonLadder inputs.
@@ -155,6 +195,8 @@ namespace TdV2
 			bool renderHeadroomAllowsAssist = true;
 			bool renderBudgetExceeded = false;
 			bool sceneCut = false;
+			bool rebaseActive = false;
+			bool rebaseScaled = false;
 			std::function<void(const FallbackCatalog::Decision&)> syncFallback;
 		};
 
@@ -190,7 +232,20 @@ namespace TdV2
 			VpMotion::IVectorEngine* vectorEngine,
 			double sourceRateHz,
 			bool discontinuity,
-			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback)
+		{
+			ArmRenderContext(gpu, dispatch, renderImage, vectorEngine, sourceRateHz, discontinuity,
+				syncFallback, rebaseActive_ || lastRebaseScaled_);
+		}
+		void ArmRenderContext(
+			pl_gpu gpu,
+			pl_dispatch dispatch,
+			const pl_frame& renderImage,
+			VpMotion::IVectorEngine* vectorEngine,
+			double sourceRateHz,
+			bool discontinuity,
+			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback,
+			bool rebaseActive);
 
 		// Stage 4: live picture pass in EntranceSegment (Stage::TemporalDetail, order 75, pre-deband).
 		// Strictly passes through untouched (returns false, result = source) when off, Original, or shadow.
@@ -207,6 +262,9 @@ namespace TdV2
 			bool perPictureOnly,
 			const std::function<void(const FallbackCatalog::Decision&)>& syncFallback);
 
+		bool HasProcessedMainHistory(uint64_t seq) const { return hasMainHistorySeq_ && lastMainHistorySeq_ == seq; }
+		bool HasProcessedSequence(uint64_t seq) const { return HasProcessedMainHistory(seq); }
+		bool TryBindCachedMainOutput(uint64_t seq, pl_frame& ioFrame) const;
 		bool Active() const { return active_.load(std::memory_order_relaxed); }
 		Mode CurrentMode() const { return mode_; }
 		bool PicturePassConnected() const { return picturePassConnected_; }
@@ -238,9 +296,11 @@ namespace TdV2
 	private:
 		struct LiveGpuRuntime;
 
+		static bool HasTemporalDetailSlotOff(const VpvRenderer::Fields* settings);
 		static bool IsOffOrOriginal(const Frame& f)
 		{
-			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off";
+			return f.originalPathway || f.settings == nullptr || f.settings->temporalDetail == "off" ||
+				HasTemporalDetailSlotOff(f.settings);
 		}
 		void OnFrameLive(const Frame& f);
 		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead);
@@ -254,6 +314,7 @@ namespace TdV2
 		bool picturePassConnected_ = true;
 		const void* declaredHost_ = nullptr;
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
+		ITdSharedProducts* declaredProducts_ = nullptr;
 		bool demandInjected_ = false;   // declaredDemand_ was handed in (tests): Withdraw uses it, not the global slot
 		bool faceDeclared_ = false;
 		uint16_t aheadDeclared_ = 0;
@@ -268,6 +329,21 @@ namespace TdV2
 		bool liveFarthestMissing_ = false;
 		TdV2RuntimeSettings lastRuntimeSettings_;
 		Config lastConfig_;
+		double lastRebaseFactorX_ = 1.0;
+		double lastRebaseFactorY_ = 1.0;
+		bool rebaseActive_ = false;
+		bool lastRebaseScaled_ = false;
+		uint64_t renderFrameGen_ = 0;
+		int lastDeliveredW_ = 0;
+		int lastDeliveredH_ = 0;
+		int lastSourceW_ = 0;
+		int lastSourceH_ = 0;
+		float lastCropOriginX_ = 0.0f;
+		float lastCropOriginY_ = 0.0f;
+		bool lastFaceWanted_ = false;
+		const CellMotionField* lastPrevCpuMotion_ = nullptr;
+		const CellMotionField* lastNextCpuMotion_ = nullptr;
+		LiveTdProductInputs lastProductInputs_;
 		std::string productStatusTail_;
 		std::string livePictureSummary_;
 		std::string aheadBoundBy_;
@@ -278,7 +354,11 @@ namespace TdV2
 		std::string status_;
 		mutable std::mutex statusMutex_;
 		std::string statusShown_;   // status_ as last published for other threads (under statusMutex_)
+		uint64_t lastMainHistorySeq_ = 0;
+		bool hasMainHistorySeq_ = false;
+		int lastMainOutPlanes_ = 0;
 		std::unique_ptr<LiveGpuRuntime> gpu_;
+		std::unique_ptr<LiveGpuRuntime> retiredGpu_;
 		void PublishStatus();
 	};
 }

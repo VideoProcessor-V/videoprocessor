@@ -125,8 +125,20 @@ namespace RepeatRenderReuse
 		k.settingsGeneration = settingsGeneration;
 		const pl_tex fb = target.num_planes > 0 ? target.planes[0].texture : nullptr;
 		k.geometry = Signature().Add(image.crop).Add(target.crop).Add(fb ? fb->params.w : 0).Add(fb ? fb->params.h : 0).Value();
-		k.colour = Signature().Add(image.repr).Add(image.color).Add(target.repr).Add(target.color)
-			.Add(target.lut != nullptr).Add(target.lut_type).Add(lutGeneration).Value();
+		const pl_color_adjustment adj = params.color_adjustment ? *params.color_adjustment : pl_color_adjustment_neutral;
+		Signature cSig;
+		cSig.Add(image.repr).Add(image.color).Add(target.repr).Add(target.color)
+			.Add(target.lut != nullptr).Add(target.lut_type).Add(lutGeneration)
+			.Add(adj.brightness).Add(adj.contrast).Add(adj.saturation)
+			.Add(adj.hue).Add(adj.gamma).Add(adj.temperature)
+			.Add(params.disable_linear_scaling).Add(params.sigmoid_params != nullptr);
+		if (params.sigmoid_params != nullptr)
+			cSig.Add(params.sigmoid_params->center).Add(params.sigmoid_params->slope);
+		cSig.Add(params.deband_params != nullptr);
+		if (params.deband_params != nullptr)
+			cSig.Add(params.deband_params->iterations).Add(params.deband_params->threshold)
+				.Add(params.deband_params->radius).Add(params.deband_params->grain);
+		k.colour = cSig.Value();
 		Signature o;
 		o.Add(image.num_overlays);
 		for (int i = 0; i < image.num_overlays; ++i)

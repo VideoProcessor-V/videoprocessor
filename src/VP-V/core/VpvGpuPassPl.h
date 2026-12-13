@@ -360,10 +360,20 @@ namespace VpvGpu
 
 		std::vector<Slot> slots;
 		uint64_t frameGen = 0;
+		uint64_t lastRenderKey_ = UINT64_MAX;
 
-		void BeginFrame()
+		void BeginFrame() noexcept
 		{
 			++frameGen;
+		}
+
+		void BeginRenderFrame(uint64_t renderKey) noexcept
+		{
+			if (renderKey != lastRenderKey_)
+			{
+				lastRenderKey_ = renderKey;
+				BeginFrame();
+			}
 		}
 
 		bool AnyAllocated() const
@@ -386,12 +396,14 @@ namespace VpvGpu
 			}
 			slots.clear();
 			frameGen = 0;
+			lastRenderKey_ = UINT64_MAX;
 		}
 
 		void Forget()
 		{
 			slots.clear();
 			frameGen = 0;
+			lastRenderKey_ = UINT64_MAX;
 		}
 
 		pl_buf Acquire(pl_gpu gpu, size_t totalBytes)
@@ -726,7 +738,7 @@ namespace VpvGpu
 		{
 			if (colorDepth <= 0)
 				return 0.0;
-			if (bits.sample_depth > 0 && bits.bit_shift != 0)
+			if (bits.sample_depth > 0 && (bits.bit_shift != 0 || bits.sample_depth > colorDepth))
 			{
 				const int clampedShift = (std::max)(-64, (std::min)(bits.bit_shift, 64));
 				const double num = std::ldexp(1.0, clampedShift);

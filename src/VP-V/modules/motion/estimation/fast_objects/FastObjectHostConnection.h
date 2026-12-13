@@ -100,6 +100,8 @@ namespace FastObjects
 			OnFrameLive(f);
 		}
 
+		void DrainReadyForFrame(const VpvRenderer::Fields* settings, ID3D11Device* device);
+
 		// Live settings seam (paused / idle switches): tears down immediately when switched to off
 		// or Original pathway, releasing VRAM, worker thread, demand, and fallbacks. Idempotent.
 		void OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway,
@@ -156,6 +158,7 @@ namespace FastObjects
 	private:
 		struct P10gGpuReader;
 		struct ZeroCopySrvBridge;
+		struct P13ChromaBridge;
 
 		struct CachedFrame
 		{
@@ -164,16 +167,30 @@ namespace FastObjects
 			int p1H = 0;
 			int srcW = 0;
 			int srcH = 0;
+			int chromaW = 0;
+			int chromaH = 0;
+			float chromaNeutral = 0.5f;
 			bool valid = false;
+			std::shared_ptr<ID3D11ShaderResourceView> extChromaSrv;
+			std::shared_ptr<void> extChromaKeepAlive;
 			std::shared_ptr<const std::vector<uint16_t>> p1LumaU16;
+			std::shared_ptr<const std::vector<float>> p1Cb;
+			std::shared_ptr<const std::vector<float>> p1Cr;
 			VpSkeleton::AcquireResult p1GpuPin;
 			ID3D11ShaderResourceView* p1LumaSrv = nullptr;
+
+			void ResetExtChroma()
+			{
+				extChromaSrv.reset();
+				extChromaKeepAlive.reset();
+			}
 		};
 
 		struct InFlightSubmission
 		{
 			uint64_t frameIndex = 0;
 			uint64_t prevSeq = 0;
+			uint64_t thirdSeq = 0;
 			uint64_t submissionToken = 0;
 			uint64_t submissionEpoch = 0;
 			bool valid = false;
@@ -204,6 +221,18 @@ namespace FastObjects
 			int guardGridW = 0;
 			int guardGridH = 0;
 			double guardBlockSrcPx = 16.0;
+			bool allZeroCopyLuma = false;
+			bool hasChroma = false;
+			int chromaW = 0;
+			int chromaH = 0;
+			std::shared_ptr<void> chromaKeepAlive[3];
+			VpSkeleton::AcquireResult zeroCopyChromaPins[6];
+			std::shared_ptr<const std::vector<float>> cbPrev;
+			std::shared_ptr<const std::vector<float>> cbCur;
+			std::shared_ptr<const std::vector<float>> cbNext;
+			std::shared_ptr<const std::vector<float>> crPrev;
+			std::shared_ptr<const std::vector<float>> crCur;
+			std::shared_ptr<const std::vector<float>> crNext;
 			std::shared_ptr<const std::vector<uint16_t>> lumaPrevU16;
 			std::shared_ptr<const std::vector<uint16_t>> lumaCurU16;
 			std::shared_ptr<const std::vector<uint16_t>> lumaNextU16;
@@ -230,11 +259,31 @@ namespace FastObjects
 			uint64_t seq,
 			bool isAhead,
 			bool allowBidirectionalNext);
-		void EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand);
+		void EnsureDemand(const Frame& f, const Config& cfg, Vpv::Skeleton::IExternalDemand* demand);
 		void WithdrawDemand();
 		bool EnsureGpu(ID3D11Device* device);
 		void UpdateVramDeclaration();
 		void DrainGpuReadbacks(const Config& cfg, ID3D11DeviceContext* context);
+		void HarvestCompletedWorkerResult(uint64_t targetSeq, uint32_t waitUs);
+		bool EnsureFrameChroma(
+			const Frame& f,
+			Vpv::Skeleton::IExternalDemand* demand,
+			VpSkeleton::SkeletonMemo* fallbackMemo,
+			uint64_t seq,
+			CachedFrame* p1Slot,
+			bool needCpuStage,
+			ID3D11ShaderResourceView*& outSrv,
+			int& outCw,
+			int& outCh,
+			float& outNeutral,
+			std::shared_ptr<void>& outKeepAlive);
+		bool ResolveCpuChromaForSeq(
+			ID3D11DeviceContext* context,
+			uint64_t seq,
+			std::shared_ptr<const std::vector<float>>& ioCb,
+			std::shared_ptr<const std::vector<float>>& ioCr,
+			int& outCw,
+			int& outCh);
 		void ResetPipelineState(bool resetSession, ID3D11DeviceContext* contextForOldDevice);
 		void InvalidatePendingInFlightBefore(uint64_t seq);
 		void ResetPublishedSnapshot();
@@ -267,6 +316,7 @@ namespace FastObjects
 		std::unique_ptr<GpuDispatchPlan> dispatchPlan_;
 		std::unique_ptr<P10gGpuReader> p10gReader_;
 		std::unique_ptr<ZeroCopySrvBridge> zeroCopyBridge_;
+		std::unique_ptr<P13ChromaBridge> p13ChromaBridge_;
 		uint64_t lastSweptMaskFrameIndex_ = 0u;
 		int lastSweptMaskW_ = 0;
 		int lastSweptMaskH_ = 0;
@@ -294,10 +344,16 @@ namespace FastObjects
 		bool hasResyncGen_ = false;
 		int lastSrcW_ = 0;
 		int lastSrcH_ = 0;
+		int lastSourceBits_ = 10;
+		bool declaredChromaDemand_ = false;
+		bool lastSubmitForcedLumaOnly_ = false;
 		uint64_t gpuSubmissions_ = 0;
 		uint64_t dormantP7ScoutSkips_ = 0;
 		uint64_t staleGpuReadbacksDiscarded_ = 0;
 		uint64_t chromaHostLumaOnlyForced_ = 0;
+		std::vector<uint16_t> chromaUploadScratch_;
+		std::vector<float> chromaReadbackCbScratch_;
+		std::vector<float> chromaReadbackCrScratch_;
 		uint64_t submissionEpoch_ = 1u;
 		uint64_t nextSubmissionToken_ = 1u;
 

@@ -23,6 +23,7 @@
 #include <VP-V/modules/input/signal/ResyncExtension.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/MotionAheadProducer.h>
+#include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 
 #include <atomic>
@@ -192,24 +193,36 @@ namespace Vpv
 			// store's scene group. Render thread: SceneGroupOf (get-or-compute-and-publish through IExternalDemand -> SkeletonModule::SceneOf).
 			// Any other thread (the camera worker): SceneRecordReader::AcquireScene, which peeks the published product and, off the render
 			// thread, never fills it (MUST-9). False = not answered (cut / fade false): the caller counts it as sceneUnknown, visibly.
-			bool SceneFactsOf(const CameraHostState& st, uint64_t seq, bool& cut, bool& fade)
+			bool SceneFactsOf(const CameraHostState& st, uint64_t seq, bool& cut, bool& fade, double* gOut = nullptr, double* oOut = nullptr)
 			{
 				cut = fade = false;
+				if (gOut) *gOut = 1.0;
+				if (oOut) *oOut = 0.0;
 				const char* why = nullptr;
 				if (st.renderThread.load(std::memory_order_relaxed) == std::this_thread::get_id())
 				{
 					FrameAnalysis::Scene scene;
-					if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why))
-						return false;
-					cut = scene.cut;
-					fade = scene.fade;
-					return true;
+					if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;
+					cut = scene.cut; fade = scene.fade;
 				}
-				VpSkeleton::SceneRecordReader::SceneVerdict verdict;
-				if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why))
-					return false;
-				cut = verdict.cut;
-				fade = verdict.fade;
+				else
+				{
+					VpSkeleton::SceneRecordReader::SceneVerdict verdict;
+					if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;
+					cut = verdict.cut; fade = verdict.fade;
+				}
+				Skeleton::IExternalDemand* dem = (fade && (gOut || oOut) && st.host) ? Vpv::Skeleton::Demand() : nullptr;
+				Skeleton::SceneFacts sf;
+				if (dem && dem->SceneFactsOf(st.host, seq, sf) && sf.valid && sf.prevSpread > 0u && sf.curSpread > 0u)
+				{
+					const double k = 1.0 / VpUnit::CutFadeJudge::kP4CodesPerEightBit;
+					VpUnit::CutFadeJudge::FadeIn fi{}; fi.meanA = float(sf.prevMean * k); fi.meanB = float(sf.curMean * k);
+					fi.spreadA = float(sf.prevSpread * k); fi.spreadB = float(sf.curSpread * k); fi.previousStep = fi.meanB - fi.meanA;
+					VpUnit::CutFadeJudge::FadeParams fp{}; fp.u7FadeConfirmed = true;
+					const auto fo = VpUnit::CutFadeJudge::FadeFit(fi, fp);
+					if (std::isfinite(fo.gain) && fo.gain > 0.0f && std::isfinite(fo.offset))
+					{ const double ig = 1.0 / fo.gain, io = -double(fo.offset) * ig; if (gOut) *gOut = ig; if (oOut) *oOut = io; }
+				}
 				return true;
 			}
 
@@ -230,9 +243,9 @@ namespace Vpv
 				}
 				bool cut = false, fade = false;
 				ReadIdentityPicture(store, f.pairTo, &facts.picture);
-				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
-				facts.cut = cut;
-				facts.fade = fade;
+				double ig = 1.0, io = 0.0;
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade, &ig, &io);
+				facts.cut = cut; facts.fade = fade; facts.SetFadePrior(ig, io);
 				if (!have)
 					st.sceneUnknown.fetch_add(1, std::memory_order_relaxed);
 				d.uniqueFramesBetween = 1;   // an engine pair is two adjacent UNIQUE source frames
@@ -248,9 +261,9 @@ namespace Vpv
 				d = CameraLink::PairDescription();
 				bool cut = false, fade = false;
 				ReadIdentityPicture(store, f.pairTo, &d.facts.picture);
-				const bool have = SceneFactsOf(st, f.pairTo, cut, fade);
-				d.facts.cut = cut;
-				d.facts.fade = fade;
+				double ig = 1.0, io = 0.0;
+				const bool have = SceneFactsOf(st, f.pairTo, cut, fade, &ig, &io);
+				d.facts.cut = cut; d.facts.fade = fade; d.facts.SetFadePrior(ig, io);
 				if (!have)
 					st.sceneUnknown.fetch_add(1, std::memory_order_relaxed);
 				d.uniqueFramesBetween = 1;

@@ -7,6 +7,7 @@
 // by ImplState's captureBinding.
 #pragma once
 
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/capture/CaptureRouteFacts.h>
@@ -83,6 +84,7 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	rebaseWarmup.Stop();
 	motionWarmup.Stop();   // fix soak-shader: cancel + non-blocking retire to bounded reaper (job uses private device + private cache)
 	contrastRecoveryWarmup.Stop();   // L2 Stage B: cancel + non-blocking retire to bounded reaper
+	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserEarlyUpload);
 	if (!d3d11)
 		return;
 	captureUnpack.reset();
@@ -100,6 +102,7 @@ void VpvHostAccess::ImplState::CaptureReleaseGpu()
 	ReleaseFallback("Dolby Vision GPU unpack");
 	pl_tex_destroy(d3d11->gpu, &rgbIngestLuma);
 	earlyUpload->LogClosedAndClose(earlyUsed, earlyFallback, earlyLate, earlyWaited);
+	VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserEarlyUpload);
 	earlyUpload->ResetEmergencyLatch();
 	earlyOpenFailed = false;
 	earlyGuardChecked = false;
@@ -259,6 +262,9 @@ bool VpvHostAccess::ImplState::CaptureConvert(RendererExtension::ConvertContext&
 				raw->contract.sampleRange == VideoFrameSampleRange::FULL,
 				rangeOverride);
 			capture->rawBt2020 = state->colorspace == ColorSpace::BT_2020;
+			capture->rawBt601 = (state->colorspace == ColorSpace::REC_601_525 ||
+				state->colorspace == ColorSpace::REC_601_576 ||
+				state->colorspace == ColorSpace::REC_601_625);
 			raw->extension = std::move(capture);
 			converted = raw;
 		}
@@ -400,8 +406,12 @@ void VpvHostAccess::ImplState::CaptureAfterPublish(RendererExtension::PublishVie
 	{
 		if (!EarlyActive() || !earlyUpload->IsOpen())
 			return std::shared_ptr<void>();
-		return std::shared_ptr<void>(
+		std::shared_ptr<void> uploaded(
 			earlyUpload->Upload(earlyFrame->GetData(), earlyRowBytes, earlyRows));
+		const uint64_t allocBytes = static_cast<uint64_t>(earlyUpload->AllocatedBytes());
+		if (allocBytes > 0)
+			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserEarlyUpload, allocBytes);
+		return uploaded;
 	});
 }
 
@@ -446,6 +456,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				static_cast<unsigned long long>(self.earlyLate),
 				static_cast<unsigned long long>(self.earlyWaited));
 		}
+		VpSkeleton::VramUsers::Instance().Release(&self, VpSkeleton::kUserEarlyUpload);
 		self.earlyUpload->ResetEmergencyLatch();
 		self.earlyOpenFailed = false;
 		self.earlyGuardChecked = false;
@@ -463,6 +474,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	self.SyncFallback(self.earlyRenderUploads.Current(GetTickCount64()));
 	if (self.earlyUpload->IsEmergencyLatched())
 	{
+		VpSkeleton::VramUsers::Instance().Release(&self, VpSkeleton::kUserEarlyUpload);
 		self.earlyGuardBlocked.store(true, std::memory_order_release);
 		self.earlyPoolFullShown = 0;
 		self.earlyPoolFullAtMs = 0;
@@ -502,6 +514,7 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				const std::string why = "emergency VRAM valve latched off for session (" +
 					std::to_string(liveUsage >> 20) + " MB used of " + std::to_string(liveBudget >> 20) + " MB budget)";
 				self.earlyUpload->TripEmergencyShutdown(why);
+				VpSkeleton::VramUsers::Instance().Release(&self, VpSkeleton::kUserEarlyUpload);
 				self.earlyGuardBlocked.store(true, std::memory_order_release);
 				self.earlyPoolFullShown = 0;
 				self.earlyPoolFullAtMs = 0;
@@ -512,6 +525,11 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 				return;
 			}
 		}
+		const uint64_t earlyBytes = static_cast<uint64_t>(self.earlyUpload->AllocatedBytes());
+		if (earlyBytes > 0)
+			VpSkeleton::VramUsers::Instance().DeclareFixed(&self, VpSkeleton::kUserEarlyUpload, earlyBytes);
+		else
+			VpSkeleton::VramUsers::Instance().Release(&self, VpSkeleton::kUserEarlyUpload);
 		return;
 	}
 	if (self.earlyGuardChecked && now - self.earlyGuardCheckedAt < std::chrono::seconds(5))
@@ -559,6 +577,9 @@ void VpvHostAccess::ImplFn::SyncEarlyUpload(
 	}
 	if (self.earlyUpload->Open(self.d3d11->device, self.d3d11->gpu, slots))
 	{
+		const uint64_t earlyBytes = static_cast<uint64_t>(self.earlyUpload->AllocatedBytes());
+		if (earlyBytes > 0)
+			VpSkeleton::VramUsers::Instance().DeclareFixed(&self, VpSkeleton::kUserEarlyUpload, earlyBytes);
 		DebugLog::Log(
 			"Early upload: on (%d slots, up to %zu MB; frames uploaded as they arrive on a second device)",
 			slots,

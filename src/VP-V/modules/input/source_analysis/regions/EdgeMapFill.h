@@ -19,6 +19,7 @@
 // (EdgeMapModule::Observe).
 // Declines (visible, with the cause): no GPU context, no luma view / no stage picture (P13's cause), a stage key without its size
 // or not in code unit 8, a size / code unit / ordinal without a stage, texture refused / over the reserve, shader or dispatch failed.
+#include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/core/hub/ExtensionHub.h>
@@ -353,6 +354,20 @@ namespace Vpv
 				{
 					Forget(f.host);
 				}
+				else if (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					for (HostSize& h : state_->hosts)
+					{
+						if (h.host == f.host)
+						{
+							h.autoCpuDemand = false;
+							if (h.readback)
+								h.readback->SetDemand(h.explicitCpuDemand);
+							break;
+						}
+					}
+				}
 			}
 			bool OnFrame(RE::FrameContext& c) override
 			{
@@ -363,39 +378,69 @@ namespace Vpv
 				luma.width = uint32_t(c.image->planes[0].texture->params.w);
 				luma.height = uint32_t(c.image->planes[0].texture->params.h);
 				Observe(c.host, luma);
-				if (c.seq >= 0 && !c.cadenceRepeat && HasCpuDemand(c.host))
+				Skeleton::IExternalDemand* demand =
+					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				bool graphAdmitted = false;
+				if (demand != nullptr)
 				{
-					Skeleton::IExternalDemand* demand =
-						static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
-					if (demand != nullptr)
+					const std::shared_ptr<const VpSkeleton::Graph> graph = demand->LaneGraphOf(c.host);
+					graphAdmitted = graph != nullptr
+						&& (graph->Has(VpSkeleton::kFocusMap) || graph->Has(VpSkeleton::kEdgeMap));
+				}
+				bool cpuWanted = false;
+				std::shared_ptr<EdgeMapCpuReadback> rb;
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					if (HostSize* h = FindOrAddHostLocked(c.host))
 					{
+						h->autoCpuDemand = graphAdmitted;
+						cpuWanted = h->explicitCpuDemand || h->autoCpuDemand;
+						if (h->readback)
+							h->readback->SetDemand(cpuWanted);
+						rb = h->readback;
+					}
+					if (cpuWanted && demand != nullptr)
+						RegisterCpuFillLocked(demand, true);
+				}
+				if (c.seq >= 0 && !c.cadenceRepeat && cpuWanted && demand != nullptr)
+				{
+					const uint64_t seq = uint64_t(c.seq);
+					const Skeleton::FrameMemo fm = demand->MemoFor(c.host, seq);
+					if (fm.memo != nullptr)
+					{
+						int ax0 = 0, ay0 = 0, ax1 = int(luma.width), ay1 = int(luma.height);
+						if (c.image->crop.x1 > c.image->crop.x0 && c.image->crop.y1 > c.image->crop.y0)
 						{
-							std::lock_guard<std::mutex> g(state_->mutex);
-							RegisterCpuFillLocked(demand, true);
+							ax0 = (std::max)(0, (std::min)(int(luma.width), static_cast<int>(std::floor(c.image->crop.x0))));
+							ay0 = (std::max)(0, (std::min)(int(luma.height), static_cast<int>(std::floor(c.image->crop.y0))));
+							ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(c.image->crop.x1))));
+							ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(c.image->crop.y1))));
 						}
-						const uint64_t seq = uint64_t(c.seq);
-						const Skeleton::FrameMemo fm = demand->MemoFor(c.host, seq);
-						if (fm.memo != nullptr)
+						GrainSplit::Gpu::ActiveRect activeRect;
+						activeRect.x0 = ax0;
+						activeRect.y0 = ay0;
+						activeRect.x1 = ax1;
+						activeRect.y1 = ay1;
+						const VpSkeleton::VariantKey edgeVariant =
+							EdgeMapVariantFor(int(luma.width), int(luma.height), activeRect);
+						const VpSkeleton::AcquireResult res =
+							fm.memo->Acquire(VpSkeleton::kEdgeMap, seq, VpSkeleton::AcquireForm::Gpu, edgeVariant);
+						if (res.Ok() && res.gpu.Valid() && res.gpu.resource != nullptr && rb)
 						{
-							const VpSkeleton::AcquireResult res =
-								fm.memo->Acquire(VpSkeleton::kEdgeMap, seq, VpSkeleton::AcquireForm::Gpu);
-							if (res.Ok() && res.gpu.Valid() && res.gpu.resource != nullptr)
-							{
-								std::shared_ptr<EdgeMapCpuReadback> rb = ReadbackSharedFor(c.host);
-								if (rb)
-								{
-									int ax0 = 0, ay0 = 0, ax1 = int(luma.width), ay1 = int(luma.height);
-									if (c.image->crop.x1 > c.image->crop.x0 && c.image->crop.y1 > c.image->crop.y0)
-									{
-										ax0 = (std::max)(0, (std::min)(int(luma.width), static_cast<int>(std::floor(c.image->crop.x0))));
-										ay0 = (std::max)(0, (std::min)(int(luma.height), static_cast<int>(std::floor(c.image->crop.y0))));
-										ax1 = (std::max)(ax0, (std::min)(int(luma.width), static_cast<int>(std::ceil(c.image->crop.x1))));
-										ay1 = (std::max)(ay0, (std::min)(int(luma.height), static_cast<int>(std::ceil(c.image->crop.y1))));
-									}
-									rb->SetEpoch(fm.memo->Epoch());   // LN-4
-									rb->ScheduleBlockSumsWithHostGpu(seq, static_cast<pl_tex>(res.gpu.resource), ax0, ay0, ax1, ay1);
-								}
-							}
+							const pl_tex edgeTex = static_cast<pl_tex>(res.gpu.resource);
+							const int cropW = ax1 - ax0;
+							const int cropH = ay1 - ay0;
+							const bool croppedTex = cropW > 0 && cropH > 0
+								&& (cropW != int(luma.width) || cropH != int(luma.height))
+								&& edgeTex->params.w == cropW && edgeTex->params.h == cropH;
+							rb->SetEpoch(fm.memo->Epoch());   // LN-4
+							rb->ScheduleBlockSumsWithHostGpu(
+								seq,
+								edgeTex,
+								croppedTex ? 0 : ax0,
+								croppedTex ? 0 : ay0,
+								croppedTex ? edgeTex->params.w : ax1,
+								croppedTex ? edgeTex->params.h : ay1);
 						}
 					}
 				}
@@ -408,8 +453,12 @@ namespace Vpv
 				if (host == nullptr)
 					return;
 				HostSize* h = FindOrAddHostLocked(host);
-				if (h && h->readback)
-					h->readback->SetDemand(active);
+				if (h)
+				{
+					h->explicitCpuDemand = active;
+					if (h->readback)
+						h->readback->SetDemand(h->explicitCpuDemand || h->autoCpuDemand);
+				}
 				if (active)
 					RegisterCpuFillLocked(demand, demand == nullptr);
 			}
@@ -486,6 +535,8 @@ namespace Vpv
 				const void* host = nullptr;
 				VpSkeleton::Dims luma;
 				uint64_t bytes = 0;   // EdgeMapFillReserveBytes(luma)
+				bool explicitCpuDemand = false;
+				bool autoCpuDemand = false;
 				std::shared_ptr<EdgeMapCpuReadback> readback = std::make_shared<EdgeMapCpuReadback>();
 			};
 			struct SharedState

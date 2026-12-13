@@ -395,7 +395,7 @@ namespace VpMotionWarmup
 			o.matcher->SetPictureArea(0, 0, 0, 0);
 			o.matcher->SetWarmUp(true);
 			const Dejudder::Planes a = Planes(o, 0), b = Planes(o, 1);
-			const int maskSlot = contract.occlusionMask ? 0 : -1;   // the live estimate writes B's mask only with the mask on
+			const int maskSlot = (contract.occlusionMask || contract.interpolator) ? 0 : -1;
 			const bool first = !Cancelled() && o.matcher->Estimate(a, a, maskSlot, false);
 			if (Cancelled())
 			{
@@ -429,6 +429,8 @@ namespace VpMotionWarmup
 			motion.field = o.matcher->Field();
 			motion.frameTrust = o.matcher->FrameTrust();
 			motion.subField = o.matcher->SubField();
+			motion.occlusionB = o.matcher->Occlusion(0);
+			motion.softOcclusion = true;
 			motion.minTrustedShare = o.matcher->GetSettings().minTrustedShare;
 			Dejudder::Planes out;
 			return o.interpolator->Run(a, b, motion, 0.5f, InterpolationPolicy::Fallback::Hold, out);
@@ -800,6 +802,22 @@ namespace VpMotionWarmup
 			if (activeWorker)
 				VpWarmupReaper::Retire(std::move(activeWorker), cancelToRetire);
 			worker.Invalidate(true);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
+			gate.Reset();
+			info = KeyInfo();
+			adopted.clear();
+			prepared.store(false, std::memory_order_release);
+			pending.store(false, std::memory_order_release);
+			engaged = false;
+			engageSeen = false;
+			retry = false;
+			lastStatus.clear();
+			loggedKey.clear();
+			submitHoldoff = 0.0;
 		}
 		// Re-arms submission on a live renderer returning to VP-V after an Original-pathway Stop().
 		void Resume() noexcept { stopped.store(false, std::memory_order_release); }
@@ -838,7 +856,21 @@ namespace VpMotionWarmup
 			if (activeWorker)
 				activeWorker->Invalidate(false);
 			worker.Invalidate(false);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
 			Release(out);
+			gate.Reset();
+			info = KeyInfo();
+			adopted.clear();
+			prepared.store(false, std::memory_order_release);
+			engaged = false;
+			engageSeen = false;
+			lastStatus.clear();
+			loggedKey.clear();
+			submitHoldoff = 0.0;
 			return out;
 		}
 

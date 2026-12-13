@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -73,10 +74,54 @@ namespace TdProducts
 	}
 	inline bool EngineRequested() { return EngineRequestingHosts().load(std::memory_order_relaxed) > 0; }
 	inline void AddRequestingHost() { EngineRequestingHosts().fetch_add(1, std::memory_order_relaxed); }
+	namespace Detail
+	{
+		struct LiveSnapshotSlot
+		{
+			std::mutex mutex;
+			bool published = false;
+			Snapshot snapshot{};
+		};
+
+		inline LiveSnapshotSlot& GlobalLiveSnapshotSlot()
+		{
+			static LiveSnapshotSlot slot;
+			return slot;
+		}
+	}
+
+	inline void PublishLiveSnapshot(const Snapshot& snapshot)
+	{
+		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
+		std::lock_guard<std::mutex> lock(slot.mutex);
+		slot.snapshot = snapshot;
+		slot.published = true;
+	}
+
+	inline void ClearLiveSnapshot()
+	{
+		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
+		std::lock_guard<std::mutex> lock(slot.mutex);
+		slot.snapshot = Snapshot{};
+		slot.published = false;
+	}
+
+	inline bool TryGetLiveSnapshot(Snapshot& out)
+	{
+		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
+		std::lock_guard<std::mutex> lock(slot.mutex);
+		if (!slot.published)
+			return false;
+		out = slot.snapshot;
+		return true;
+	}
+
 	inline void RemoveRequestingHost()
 	{
 		int n = EngineRequestingHosts().load(std::memory_order_relaxed);
 		while (n > 0 && !EngineRequestingHosts().compare_exchange_weak(n, n - 1, std::memory_order_relaxed)) {}
+		if (n == 1)
+			ClearLiveSnapshot();
 	}
 
 	// Why a product is not usable: one bit per cause. A read's causeMask is the OR over its missing products (a mixed read has a
@@ -263,10 +308,28 @@ namespace TdProducts
 		                          : std::string();
 	}
 
-	// The read of a consumer against the placeholder producer (the engine publishes no product yet). While temporal detail is off
-	// (EngineRequested() false) it is byte-identical to not reading at all; requested, it shows the visible fallback as designed.
-	inline ReadResult ReadToday(Consumer consumer)   // by value: not requested = every string empty (no allocation)
+	// The read of a consumer against the active host's published live snapshot when available (falling back to
+	// PlaceholderSnapshot() only before any active host has published). While temporal detail is off
+	// (EngineRequested() false) it is byte-identical to not reading at all.
+	inline ReadResult ReadToday(Consumer consumer, int64_t nowUs = 0)   // by value: not requested = every string empty (no allocation)
 	{
-		return Read(consumer, PlaceholderSnapshot(), EngineRequested(), 0);
+		const bool req = EngineRequested();
+		if (!req)
+			return Read(consumer, PlaceholderSnapshot(), false, 0);
+		Snapshot live;
+		if (TryGetLiveSnapshot(live))
+		{
+			int64_t evalTimeUs = nowUs;
+			if (evalTimeUs == 0)
+			{
+				for (int i = 0; i < kCount; ++i)
+				{
+					if (live.entry[i].published && live.entry[i].timeUs > evalTimeUs)
+						evalTimeUs = live.entry[i].timeUs;
+				}
+			}
+			return Read(consumer, &live, true, evalTimeUs);
+		}
+		return Read(consumer, PlaceholderSnapshot(), true, nowUs);
 	}
 }

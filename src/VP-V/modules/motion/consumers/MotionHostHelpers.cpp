@@ -81,13 +81,14 @@ namespace Vpv
 					std::fabs(x.x1 - y.x1) < 0.01f && std::fabs(x.y1 - y.y1) < 0.01f;
 			};
 			if (!same(a.sourceCrop, b.sourceCrop) || !same(a.targetCrop, b.targetCrop) || a.nls.valid != b.nls.valid ||
-				a.numHolds != b.numHolds)
+				a.numHolds != b.numHolds || a.hasActiveSourceRect != b.hasActiveSourceRect ||
+				(a.hasActiveSourceRect && !same(a.activeSourceRect, b.activeSourceRect)))
 				return false;
 			if (a.nls.valid && (!same(a.nlsDomain, b.nlsDomain) || a.nls.curve != b.nls.curve || a.nls.geometry != b.nls.geometry ||
 				a.nls.xScale != b.nls.xScale || a.nls.yScale != b.nls.yScale || a.nls.xProtect != b.nls.xProtect ||
 				a.nls.yProtect != b.nls.yProtect))
 				return false;
-			for (int i = 0; i < a.numHolds && i < 4; ++i)
+			for (int i = 0; i < a.numHolds && i < DejudderRendered::Geometry::kMaxHolds; ++i)
 				if (!same(a.holds[i], b.holds[i]))
 					return false;
 			if (a.numFastObjects != b.numFastObjects)
@@ -665,6 +666,10 @@ namespace Vpv
 						picked[worst] = static_cast<int>(i);
 				}
 			}
+			std::sort(picked, picked + pickedCount, [&](int a, int b) {
+				return tracks->tracks[a].confidence != tracks->tracks[b].confidence
+					? tracks->tracks[a].confidence > tracks->tracks[b].confidence : a < b;
+			});
 			for (int k = 0; k < pickedCount; ++k)
 			{
 				const FastObjects::FastObjectTrack& trk = tracks->tracks[picked[k]];
@@ -699,32 +704,78 @@ namespace Vpv
 					dst.impulseY = trk.impulseY - offY;
 				}
 
+				const bool hasValidNextStreak = trk.hasNextStreak &&
+					std::isfinite(trk.nextStreakLenPx) && trk.nextStreakLenPx > dst.radiusPx &&
+					std::isfinite(trk.nextStreakAngleRad);
+				if (hasValidNextStreak)
+				{
+					const float halfChord1 = 0.5f * trk.nextStreakLenPx;
+					dst.halfAxisEnd1X = halfChord1 * std::cos(trk.nextStreakAngleRad);
+					dst.halfAxisEnd1Y = halfChord1 * std::sin(trk.nextStreakAngleRad);
+					dst.hasEnd1Axis = true;
+				}
+
 				if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > dst.radiusPx && std::isfinite(trk.streakAngleRad))
 				{
 					const float halfChord = 0.5f * trk.streakLenPx;
 					dst.halfAxisEndX = halfChord * std::cos(trk.streakAngleRad);
 					dst.halfAxisEndY = halfChord * std::sin(trk.streakAngleRad);
 
-					// Evaluate instantaneous trajectory tangent at phaseT so post-bounce shutter capsules rotate smoothly.
-					const float eps = 1e-2f;
-					const float tMinus = (std::max)(0.0f, (std::min)(1.0f, phaseT) - eps);
-					const float tPlus = (std::min)(1.0f, (std::max)(0.0f, phaseT) + eps);
-					float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
-					FastObjects::EvaluateTrackPosition(trk, tMinus, xm, ym);
-					FastObjects::EvaluateTrackPosition(trk, tPlus, xp, yp);
-					const float tx = xp - xm;
-					const float ty = yp - ym;
-					const float tLen = std::hypot(tx, ty);
-					if (tLen > 1e-4f)
+					if (!dst.hasEnd1Axis && twoLeg)
 					{
-						dst.halfAxisAlphaX = halfChord * (tx / tLen);
-						dst.halfAxisAlphaY = halfChord * (ty / tLen);
+						const float postDx = dst.p1X - dst.impulseX;
+						const float postDy = dst.p1Y - dst.impulseY;
+						const float postLen = std::hypot(postDx, postDy);
+						if (std::isfinite(postLen) && postLen > 1e-4f)
+						{
+							dst.halfAxisEnd1X = halfChord * (postDx / postLen);
+							dst.halfAxisEnd1Y = halfChord * (postDy / postLen);
+							dst.hasEnd1Axis = true;
+						}
+					}
+
+					const bool curvedOrBounce = twoLeg ||
+						trk.type == FastObjects::TrajectoryType::Ballistic ||
+						(std::isfinite(trk.ax) && std::fabs(trk.ax) > 1e-6f) ||
+						(std::isfinite(trk.ay) && std::fabs(trk.ay) > 1e-6f);
+					if (twoLeg && phaseT > trk.impulseTau && hasValidNextStreak)
+					{
+						dst.halfAxisAlphaX = dst.halfAxisEnd1X;
+						dst.halfAxisAlphaY = dst.halfAxisEnd1Y;
+					}
+					else if (curvedOrBounce)
+					{
+						// Evaluate instantaneous trajectory tangent at phaseT so curved/post-bounce shutter capsules rotate smoothly.
+						const float eps = 1e-2f;
+						const float tMinus = (std::max)(0.0f, (std::min)(1.0f, phaseT) - eps);
+						const float tPlus = (std::min)(1.0f, (std::max)(0.0f, phaseT) + eps);
+						float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
+						FastObjects::EvaluateTrackPosition(trk, tMinus, xm, ym);
+						FastObjects::EvaluateTrackPosition(trk, tPlus, xp, yp);
+						const float tx = xp - xm;
+						const float ty = yp - ym;
+						const float tLen = std::hypot(tx, ty);
+						if (tLen > 1e-4f)
+						{
+							dst.halfAxisAlphaX = halfChord * (tx / tLen);
+							dst.halfAxisAlphaY = halfChord * (ty / tLen);
+						}
+						else
+						{
+							dst.halfAxisAlphaX = dst.halfAxisEndX;
+							dst.halfAxisAlphaY = dst.halfAxisEndY;
+						}
 					}
 					else
 					{
 						dst.halfAxisAlphaX = dst.halfAxisEndX;
 						dst.halfAxisAlphaY = dst.halfAxisEndY;
 					}
+				}
+				else if (twoLeg && phaseT > trk.impulseTau && hasValidNextStreak)
+				{
+					dst.halfAxisAlphaX = dst.halfAxisEnd1X;
+					dst.halfAxisAlphaY = dst.halfAxisEnd1Y;
 				}
 				motion.fastObjects[motion.fastObjectCount++] = dst;
 			}

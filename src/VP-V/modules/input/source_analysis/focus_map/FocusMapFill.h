@@ -49,6 +49,9 @@ namespace FocusMap
 			std::atomic<uint64_t> edgeLaw{ 0 }, edgePending{ 0 }, edgeUnavailable{ 0 };
 			std::atomic<bool> lastEdgeUnavailable{ false };
 			std::atomic<uint8_t> lastEdgeCause{ 0 };
+			std::atomic<uint64_t> p11Unavailable{ 0 };
+			std::atomic<bool> lastP11Unavailable{ false };
+			std::atomic<uint8_t> lastP11Cause{ 0 };
 			std::atomic<uint8_t> lastPendingCause{ 0 };
 		};
 		std::shared_ptr<Stats> stats = std::make_shared<Stats>();
@@ -190,9 +193,26 @@ namespace FocusMap
 
 			std::vector<float> cur, prev;
 			const AcquireResult p11 = memo.Acquire(kP11RegionBlockStats, sampleSeq, AcquireForm::Cpu);
+			if (!p11.Ok() && p11.cause == AcquireCause::ReadbackPending)
+			{
+				out.pending = true;
+				out.declineReason = "focus_map: P11 lag-1 CPU readback pending";
+				if (cfg.stats)
+					cfg.stats->lastPendingCause.store(static_cast<uint8_t>(AcquireCause::ReadbackPending));
+				return false;
+			}
 			if (!CopyP11(p11, g.Blocks(), cur))
 			{
+				out.pending = false;
+				const AcquireCause c = p11.Ok() ? AcquireCause::None : p11.cause;
 				out.declineReason = "focus_map: P11 lag-1 unavailable";
+				if (cfg.stats)
+				{
+					++cfg.stats->p11Unavailable;
+					cfg.stats->lastP11Unavailable.store(true);
+					cfg.stats->lastP11Cause.store(static_cast<uint8_t>(c));
+					cfg.stats->lastPendingCause.store(static_cast<uint8_t>(AcquireCause::None));
+				}
 				return false;
 			}
 
@@ -209,6 +229,14 @@ namespace FocusMap
 				int pw = 0, ph = 0;
 				const bool prevGeomSame = cfg.geometry(prevSeq, pw, ph) && pw == w && ph == h;
 				const AcquireResult pp = prevGeomSame ? memo.Acquire(kP11RegionBlockStats, prevSeq, AcquireForm::Cpu) : AcquireResult();
+				if (prevGeomSame && !pp.Ok() && pp.cause == AcquireCause::ReadbackPending)
+				{
+					out.pending = true;
+					out.declineReason = "focus_map: P11 lag-2 CPU readback pending";
+					if (cfg.stats)
+						cfg.stats->lastPendingCause.store(static_cast<uint8_t>(AcquireCause::ReadbackPending));
+					return false;
+				}
 				Geometry gPrev = g;
 				if (prevGeomSame)
 				{
@@ -286,6 +314,8 @@ namespace FocusMap
 				++cfg.stats->edgeLaw;
 				cfg.stats->lastEdgeUnavailable.store(false);
 				cfg.stats->lastEdgeCause.store(static_cast<uint8_t>(AcquireCause::None));
+				cfg.stats->lastP11Unavailable.store(false);
+				cfg.stats->lastP11Cause.store(static_cast<uint8_t>(AcquireCause::None));
 				cfg.stats->lastPendingCause.store(static_cast<uint8_t>(AcquireCause::None));
 			}
 			return true;
@@ -317,6 +347,13 @@ namespace FocusMap
 			why += std::string(why.empty() ? "" : "; ") + "edge_map lag-1 CPU unavailable ("
 				+ (c == VpSkeleton::AcquireCause::None ? std::string("served at wrong size") : std::string(VpSkeleton::Token(c))) + "; "
 				+ std::to_string(s->edgeUnavailable.load()) + " unavailable fill(s))";
+		}
+		if (s && s->lastP11Unavailable.load())
+		{
+			const VpSkeleton::AcquireCause c = static_cast<VpSkeleton::AcquireCause>(s->lastP11Cause.load());
+			why += std::string(why.empty() ? "" : "; ") + "P11 lag-1 CPU unavailable ("
+				+ (c == VpSkeleton::AcquireCause::None ? std::string("served at wrong size") : std::string(VpSkeleton::Token(c))) + "; "
+				+ std::to_string(s->p11Unavailable.load()) + " unavailable fill(s))";
 		}
 		return why.empty() ? FallbackCatalog::Released("product.focus_map") : FallbackCatalog::ProductFallback("product.focus_map", why);
 	}

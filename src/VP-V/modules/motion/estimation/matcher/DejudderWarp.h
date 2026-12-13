@@ -88,6 +88,7 @@ namespace Dejudder
 		const char* keyText = "auto";
 		bool autoAccepted = VpMotion::LaneAhead::kAutoAccepted;
 		bool dejudderWarpRendered = true;
+		bool interpolating = false;
 		bool dejudderExtrasAllowed = false;
 		bool dejudderGeometryValid = false;
 		bool dejudderActiveWithMatcher = false;
@@ -118,7 +119,7 @@ namespace Dejudder
 		if (!v.keyValid)
 			parsedKey = VpMotion::LaneAhead::SpareKey::Off;
 		v.keyOn = v.keyValid && VpMotion::LaneAhead::KeyOn(parsedKey, in.autoAccepted);
-		v.stageAllowsRegistration = !in.dejudderExtrasAllowed || in.dejudderWarpRendered;
+		v.stageAllowsRegistration = !in.dejudderExtrasAllowed || (in.dejudderWarpRendered && !in.interpolating);
 		v.wanted = v.keyOn && v.stageAllowsRegistration && !in.originalPathway && !in.motionEstimateHeld;
 		v.effectiveKey = (v.keyValid && v.stageAllowsRegistration) ? std::string(in.keyText) : std::string("off");
 		const bool timelineOrRepeatHeld = in.repeatNextQueued ||
@@ -127,7 +128,7 @@ namespace Dejudder
 			in.dejudderActiveWithMatcher && !in.dejudderGeometryValid;
 		v.liveOutputsHeld = timelineOrRepeatHeld || stage6dSourceFallback || in.motionEstimateHeld;
 		const bool stageSafeAtCallback = !in.dejudderExtrasAllowed ||
-			(in.dejudderWarpRendered && in.dejudderGeometryValid);
+			(in.dejudderWarpRendered && !in.interpolating && in.dejudderGeometryValid);
 		v.callbackMayEstimate = !in.originalPathway && !in.motionEstimateHeld &&
 			stageSafeAtCallback && !timelineOrRepeatHeld;
 		return v;
@@ -973,6 +974,10 @@ namespace Dejudder
 			return opticalFlowError.empty() && inner ? inner->OpticalFlowError() : opticalFlowError;
 		}
 		bool OpticalFlowUsed() const { return opticalFlowUsed || (inner && HalvesForSearch() && inner->OpticalFlowUsed()); }
+		bool HasSearchHistory() const { return previousValid || (HalvesForSearch() && inner && inner->HasSearchHistory()); }
+		bool GivenPictureArea(int& l, int& t, int& r, int& b) const { l = pictureGiven[0]; t = pictureGiven[1]; r = pictureGiven[2]; b = pictureGiven[3]; return r > l && b > t; }
+		int EstimateWidth() const { return width; }
+		int EstimateHeight() const { return height; }
 		// SK-MV: optical flow was wanted for the last Estimate but no pair computed ahead (P2) fitted, so the block searches ran (P2m).
 		bool NoPairAhead() const { return noPairAhead || (inner && HalvesForSearch() && inner->NoPairAhead()); }
 		// ... and a pair was computed but at another size than the matcher searches at (a stale target size), not simply missing.

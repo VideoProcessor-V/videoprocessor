@@ -77,8 +77,9 @@ if (ax1 <= ax0 || ay1 <= ay0 || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= a
 
 int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
 int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
-vec2 mv = texelFetch(motion_vec, ivec2(cx, cy), 0).xy;
-vec2 mm = texelFetch(motion_meta, ivec2(cx, cy), 0).xy;
+int motXOff = max(0, int(round(u_mot_x_off)));
+vec2 mv = texelFetch(motion_vec, ivec2(cx + motXOff, cy), 0).xy;
+vec2 mm = texelFetch(motion_meta, ivec2(cx + motXOff, cy), 0).xy;
 int mCls = int(round(mm.x));
 float curC = texelFetch(cur_clean, p, 0).x;
 
@@ -197,8 +198,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		uint64_t seq = 0;
 		pl_tex curCleanTex = nullptr;       // w x h R32F (sampleable)
 		ActiveRect active;
-		pl_tex motionVecTex = nullptr;      // Optional cw x ch RGBA32F (vx, vy, ...)
-		pl_tex motionMetaTex = nullptr;     // Optional cw x ch RG32F/RGBA32F (cls, valid, ...)
+		pl_tex motionVecTex = nullptr;      // Optional cw x ch or 3*cw x ch RGBA32F (slot 2 carry: vx, vy, ...)
+		pl_tex motionMetaTex = nullptr;     // Optional cw x ch or 3*cw x ch RG32F/RGBA32F (slot 2 carry: cls, valid, ...)
 		const CellMotionField* cpuMotion = nullptr; // Fallback if motionVecTex/motionMetaTex are null
 		pl_tex fastObjectMaskTex = nullptr;         // Optional cw x ch R8_UNORM / R32F fast-object swept corridor mask
 		const std::vector<uint8_t>* fastObjectMask = nullptr; // Optional CPU cw x ch mask fallback
@@ -241,8 +242,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const uint64_t ch = static_cast<uint64_t>((h + effCellPx - 1) / effCellPx);
 			const uint64_t bR32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::R32F);
 			const uint64_t bRGBA32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F);
-			// 2 ping-pong slots x (deltaTex_ + cleanTex_ + validTex_) R32F + motVecTex_ + motMetaTex_ RGBA32F.
-			return 6u * px * bR32 + 2u * (cw * ch) * bRGBA32;
+			// 2 ping-pong slots x (deltaTex_ + cleanTex_ + validTex_) R32F + motVecTex_ + motMetaTex_ RGBA32F + foMaskUploadTex_ R32F.
+			return 6u * px * bR32 + 2u * (cw * ch) * bRGBA32 + static_cast<uint64_t>(cw * ch) * bR32;
 		}
 
 		uint64_t AllocatedPersistentVramBytes() const
@@ -427,6 +428,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			StandInRegistry* standIns = nullptr)
 		{
 			GpuLateCarryDecision dec;
+			const bool hadPrevSeq = hasPresentedSeq_;
+			const uint64_t prevSeq = lastPresentedSeq_;
 			if (in.seq > lastPresentedSeq_ || !hasPresentedSeq_)
 			{
 				hasPresentedSeq_ = true;
@@ -505,6 +508,20 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				++lateStreak_;
 				return makeExpired(!hasPrev_ ? "no stored delta (cut/reset)" : "geometry mismatch vs stored delta");
 			}
+			if (!hadPrevSeq || in.seq != prevSeq + 1u)
+			{
+				++lateStreak_;
+				return makeExpired("sequence gap during late carry");
+			}
+			const bool hasGpuMotion = (in.motionVecTex != nullptr && in.motionMetaTex != nullptr);
+			const bool hasCpuMotion = (in.cpuMotion != nullptr);
+			if (!hasGpuMotion && !hasCpuMotion)
+			{
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::MotionFieldStandIn, "TdV2GpuLateCarryController null/invalid carry motion");
+				++lateStreak_;
+				return makeExpired("carry motion unavailable");
+			}
 			if (lateStreak_ >= kMaxLateCarryFrames)
 			{
 				++lateStreak_;
@@ -526,29 +543,42 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				return makeExpired("FP32 formats unsupported");
 			}
 
-			pl_tex motVec = (in.motionVecTex && in.motionVecTex->params.w == cw && in.motionVecTex->params.h == ch)
-				? in.motionVecTex : nullptr;
-			pl_tex motMeta = (in.motionMetaTex && in.motionMetaTex->params.w == cw && in.motionMetaTex->params.h == ch)
-				? in.motionMetaTex : nullptr;
-			if (!motVec || !motMeta)
+			if (!Detail::EnsureTex(gpu, motVecTex_, cw, ch, fmtRGBA32, true, false, true, false) ||
+			    !Detail::EnsureTex(gpu, motMetaTex_, cw, ch, fmtRGBA32, true, false, true, false) ||
+			    !Detail::EnsureTex(gpu, foMaskUploadTex_, cw, ch, fmtR32, true, false, true, false))
 			{
-				motVec = nullptr;
-				motMeta = nullptr;
+				++lateStreak_;
+				return makeExpired("motion/mask upload alloc failed");
+			}
+
+			int motXOff = 0;
+			pl_tex motVec = nullptr;
+			pl_tex motMeta = nullptr;
+			if (hasGpuMotion &&
+			    in.motionVecTex->params.h == ch && in.motionMetaTex->params.h == ch &&
+			    in.motionVecTex->params.w == in.motionMetaTex->params.w)
+			{
+				if (in.motionVecTex->params.w == cw)
+				{
+					motVec = in.motionVecTex;
+					motMeta = in.motionMetaTex;
+					motXOff = 0;
+				}
+				else if (in.motionVecTex->params.w == 3 * cw)
+				{
+					motVec = in.motionVecTex;
+					motMeta = in.motionMetaTex;
+					motXOff = 2 * cw;
+				}
 			}
 			if (!motVec || !motMeta)
 			{
-				if (in.cpuMotion == nullptr || !in.cpuMotion->IsWellFormed(cw, ch))
+				if (!hasCpuMotion || !in.cpuMotion->IsWellFormed(cw, ch))
 				{
 					if (standIns != nullptr)
 						standIns->Engage(StandInKind::MotionFieldStandIn, "TdV2GpuLateCarryController null/invalid carry motion");
 					++lateStreak_;
 					return makeExpired("carry motion unavailable");
-				}
-				if (!Detail::EnsureTex(gpu, motVecTex_, cw, ch, fmtRGBA32, true, false, true, false) ||
-				    !Detail::EnsureTex(gpu, motMetaTex_, cw, ch, fmtRGBA32, true, false, true, false))
-				{
-					++lateStreak_;
-					return makeExpired("motion upload alloc failed");
 				}
 				const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
 				std::vector<float> mvBuf(n * 4u, 0.0f);
@@ -568,6 +598,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				}
 				motVec = motVecTex_;
 				motMeta = motMetaTex_;
+				motXOff = 0;
 			}
 
 			const int nextSlot = 1 - curSlot_;
@@ -589,16 +620,22 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const float uStepVar = static_cast<float>(in.stepTotalVar);
 			const float uKappa = static_cast<float>(ClampPixelBoundKappa(in.pixelBoundKappa));
 
+			const float uMotXOff = static_cast<float>(motXOff);
 			pl_tex foTex = in.fastObjectMaskTex;
 			if (foTex != nullptr && (foTex->params.w != cw || foTex->params.h != ch))
 				return makeExpired("fastObjectMaskTex dimension mismatch");
-			if (foTex == nullptr && in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
+			if (foTex == nullptr && in.fastObjectMask != nullptr)
 			{
 				const size_t numCells = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+				if (in.fastObjectMask->size() != numCells)
+				{
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::NonFiniteClosure, "TdV2GpuLateCarryController malformed fastObjectMask size");
+					return makeExpired("malformed fastObjectMask size");
+				}
 				std::vector<float> foBuf(numCells, 0.0f);
 				size_t foActive = 0u;
-				const size_t nMask = (std::min)(numCells, in.fastObjectMask->size());
-				for (size_t i = 0; i < nMask; ++i)
+				for (size_t i = 0; i < numCells; ++i)
 				{
 					if ((*in.fastObjectMask)[i] != 0u)
 					{
@@ -608,11 +645,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				}
 				if (foActive > 0u)
 				{
-					if (!Detail::EnsureTex(gpu, foMaskUploadTex_, cw, ch, fmtR32, true, false, true, false) ||
-					    !Detail::UploadFloats(gpu, foMaskUploadTex_, foBuf.data()))
-					{
+					if (!Detail::UploadFloats(gpu, foMaskUploadTex_, foBuf.data()))
 						return makeExpired("fastObjectMask upload failed");
-					}
 					foTex = foMaskUploadTex_;
 				}
 			}
@@ -639,7 +673,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Storage("next_valid", validTex_[nextSlot]),
 				VpvGpu::Sampled("fo_mask", foTex)
 			};
-			pl_shader_var v[8] = {
+			pl_shader_var v[9] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
@@ -647,10 +681,11 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Var("u_decay_scale", &uDecay),
 				VpvGpu::Var("u_step_total_var", &uStepVar),
 				VpvGpu::Var("u_pixel_bound_kappa", &uKappa),
+				VpvGpu::Var("u_mot_x_off", &uMotXOff),
 				VpvGpu::Var("u_has_fo_mask", &uHasFoMask)
 			};
 			const int nDesc = (foTex != nullptr) ? 11 : 10;
-			const int nVars = (foTex != nullptr) ? 8 : 7;
+			const int nVars = (foTex != nullptr) ? 9 : 8;
 			if (!VpvGpu::Pass(dispatch, "td_v2_lc_warp_decay", hdr, LateCarryShaders::kPassLateCarryWarpDecay,
 			                  d, nDesc, v, nVars, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 			{

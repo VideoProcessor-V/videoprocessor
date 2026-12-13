@@ -86,9 +86,10 @@ namespace SourceIdentity
 			int stepCodes,
 			int outputBits = 0,
 			double empFloorCodes = 0.0,
-			bool hasEightBitCodeLadder = false)
+			bool hasEightBitCodeLadder = false,
+			bool combDetectedEightBitOrigin = false)
 		{
-			if (stepCodes >= 4)
+			if (stepCodes >= 4 || combDetectedEightBitOrigin)
 				return BitDepthClass::N8;
 			if (outputBits == 8)
 				return BitDepthClass::N8;

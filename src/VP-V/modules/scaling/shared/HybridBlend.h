@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace HybridBlend
 {
@@ -288,22 +289,24 @@ float hb_grain_slope(float hooked_luma)
 	inline float NormalProjectedVelocity(float vx, float vy, float gx, float gy, float sigmaGradFloor = 0.0f)
 	{
 		if (!std::isfinite(vx) || !std::isfinite(vy))
-			return 0.5f;   // worst-case half-pel phase rate if velocity is corrupted
-		const double v2 = static_cast<double>(vx) * static_cast<double>(vx) +
-			static_cast<double>(vy) * static_cast<double>(vy);
-		const double vIso = std::sqrt(v2);
+			return std::numeric_limits<float>::infinity();
+		const double vMax = (std::max)(std::fabs(static_cast<double>(vx)), std::fabs(static_cast<double>(vy)));
+		const double vIso = (vMax > 0.0)
+			? (vMax * std::hypot(static_cast<double>(vx) / vMax, static_cast<double>(vy) / vMax))
+			: 0.0;
 		if (!std::isfinite(gx) || !std::isfinite(gy) || !std::isfinite(sigmaGradFloor))
 			return static_cast<float>(vIso);
-		const double g2 = static_cast<double>(gx) * static_cast<double>(gx) +
-			static_cast<double>(gy) * static_cast<double>(gy);
-		const double s2 = static_cast<double>((std::max)(0.0f, sigmaGradFloor)) *
-			static_cast<double>((std::max)(0.0f, sigmaGradFloor));
-		if (!(g2 > 0.0))
+		const double gMax = (std::max)(std::fabs(static_cast<double>(gx)), std::fabs(static_cast<double>(gy)));
+		if (!(gMax > 0.0))
 			return static_cast<float>(vIso);
-		const double gNorm = std::sqrt(g2);
-		const double vPerp = std::fabs(static_cast<double>(gx) * static_cast<double>(vx) +
-			static_cast<double>(gy) * static_cast<double>(vy)) / gNorm;
-		const double eta = g2 / (g2 + s2);
+		const double gnx = static_cast<double>(gx) / gMax;
+		const double gny = static_cast<double>(gy) / gMax;
+		const double gn2 = gnx * gnx + gny * gny;
+		const double gnNorm = std::sqrt(gn2);
+		const double vPerp = std::fabs(gnx * static_cast<double>(vx) + gny * static_cast<double>(vy)) / gnNorm;
+		const double sClean = static_cast<double>((std::max)(0.0f, sigmaGradFloor));
+		const double sRatio = sClean / gMax;
+		const double eta = (std::isfinite(sRatio) && sRatio < 1e150) ? (gn2 / (gn2 + sRatio * sRatio)) : 0.0;
 		return static_cast<float>(eta * vPerp + (1.0 - eta) * vIso);
 	}
 
@@ -319,7 +322,7 @@ float hb_grain_slope(float hooked_luma)
 		float vxD, float vyD, float confD)
 	{
 		if (!std::isfinite(vxC) || !std::isfinite(vyC))
-			return 0.0f;
+			return std::numeric_limits<float>::infinity();
 		auto axisResidual = [&](float ax, float ay, float ca, float bx, float by, float cb) -> float {
 			if (!std::isfinite(ax) || !std::isfinite(ay) || !std::isfinite(bx) || !std::isfinite(by))
 				return 0.0f;
@@ -344,11 +347,11 @@ float hb_grain_slope(float hooked_luma)
 	{
 		const float fl = SanitizeUnit(motionFloor);
 		const float c = frameTrusted ? SanitizeUnit(confidence) : 0.0f;
-		if (!(c > 0.0f))
+		if (!(c > 0.0f) || !std::isfinite(vEffPx) || !std::isfinite(discontinuityPx))
 			return fl;
 		const float sPhase = PhaseShimmerSurvival(vEffPx);
 		const float sShutter = ShutterMtfEnvelope(vEffPx, shutterDuty, criticalFreq);
-		const float d = (std::isfinite(discontinuityPx) && discontinuityPx > 0.0f) ? discontinuityPx : 0.0f;
+		const float d = discontinuityPx > 0.0f ? discontinuityPx : 0.0f;
 		const float sOcc = 1.0f / (1.0f + d * d);
 		return RampMath::Clamp01(fl + (1.0f - fl) * c * sPhase * sShutter * sOcc);
 	}
@@ -417,11 +420,19 @@ float hb_phase_shimmer_survival(float v_perp)
     float c = cos(3.14159265358979323846 * delta);
     return clamp(c * c, 0.0, 1.0);
 }
+bool hb_phys_is_finite(float x)
+{
+    return (floatBitsToUint(x) & 0x7fffffffu) < 0x7f800000u;
+}
 float hb_shutter_mtf_envelope(float v_perp, float shutter_duty, float critical_freq)
 {
-    if ((floatBitsToUint(v_perp) & 0x7fffffffu) >= 0x7f800000u)
+    if (!hb_phys_is_finite(v_perp) || !hb_phys_is_finite(shutter_duty) || !hb_phys_is_finite(critical_freq))
         return 0.0;
-    float u = min(1.0, clamp(shutter_duty, 0.0, 1.0) * max(critical_freq, 0.0) * abs(v_perp));
+    float duty = clamp(shutter_duty, 0.0, 1.0);
+    float fcrit = max(critical_freq, 0.0);
+    if (!(duty > 0.0) || !(fcrit > 0.0))
+        return 1.0;
+    float u = min(1.0, duty * fcrit * abs(v_perp));
     if (u <= 1e-6)
         return 1.0;
     if (u >= 1.0)
@@ -432,22 +443,57 @@ float hb_shutter_mtf_envelope(float v_perp, float shutter_duty, float critical_f
 }
 float hb_normal_projected_velocity(vec2 v, vec2 g, float sigma_g)
 {
-    float v2 = dot(v, v);
-    float v_iso = sqrt(max(v2, 0.0));
-    float g2 = dot(g, g);
-    if (!(g2 > 0.0))
+    if (!hb_phys_is_finite(v.x) || !hb_phys_is_finite(v.y))
+        return uintBitsToFloat(0x7f800000u);
+    float v_max = max(abs(v.x), abs(v.y));
+    float v_iso = (v_max > 0.0) ? (v_max * length(v / v_max)) : 0.0;
+    if (!hb_phys_is_finite(v_iso))
+        return uintBitsToFloat(0x7f800000u);
+    if (!hb_phys_is_finite(g.x) || !hb_phys_is_finite(g.y) || !hb_phys_is_finite(sigma_g))
         return v_iso;
-    float v_perp = abs(dot(g, v)) * inversesqrt(g2);
+    float g_max = max(abs(g.x), abs(g.y));
+    if (!(g_max > 0.0))
+        return v_iso;
+    vec2 gn = g / g_max;
+    float gn2 = dot(gn, gn);
+    float v_perp = abs(dot(gn, v)) * inversesqrt(gn2);
     float s = max(sigma_g, 0.0);
-    float eta = g2 / (g2 + s * s);
-    return mix(v_iso, v_perp, eta);
+    float s_ratio = s / g_max;
+    float eta = (hb_phys_is_finite(s_ratio) && s_ratio < 1e18) ? (gn2 / (gn2 + s_ratio * s_ratio)) : 0.0;
+    if (!hb_phys_is_finite(eta))
+        eta = 1.0;
+    return mix(v_iso, v_perp, clamp(eta, 0.0, 1.0));
+}
+float hb_affine_invariant_discontinuity(vec2 vc, vec2 vl, float cl, vec2 vr, float cr,
+    vec2 vu, float cu, vec2 vd, float cd)
+{
+    if (!hb_phys_is_finite(vc.x) || !hb_phys_is_finite(vc.y))
+        return 1e6;
+    float disc = 0.0;
+    if (hb_phys_is_finite(cl) && hb_phys_is_finite(cr) && cl > 0.0 && cr > 0.0 &&
+        hb_phys_is_finite(vl.x) && hb_phys_is_finite(vl.y) && hb_phys_is_finite(vr.x) && hb_phys_is_finite(vr.y))
+    {
+        float wx = min(clamp(cl, 0.0, 1.0), clamp(cr, 0.0, 1.0));
+        disc = max(disc, wx * length(vl + vr - 2.0 * vc));
+    }
+    if (hb_phys_is_finite(cu) && hb_phys_is_finite(cd) && cu > 0.0 && cd > 0.0 &&
+        hb_phys_is_finite(vu.x) && hb_phys_is_finite(vu.y) && hb_phys_is_finite(vd.x) && hb_phys_is_finite(vd.y))
+    {
+        float wy = min(clamp(cu, 0.0, 1.0), clamp(cd, 0.0, 1.0));
+        disc = max(disc, wy * length(vu + vd - 2.0 * vc));
+    }
+    return hb_phys_is_finite(disc) ? disc : 1e6;
 }
 float hb_physics_motion_factor(bool frame_ok, float v_eff, float disc, float conf,
     float motion_floor, float shutter_duty, float critical_freq)
 {
-    float fl = clamp(motion_floor, 0.0, 1.0);
-    float c = frame_ok ? clamp(conf, 0.0, 1.0) : 0.0;
+    float fl = hb_phys_is_finite(motion_floor) ? clamp(motion_floor, 0.0, 1.0) : 0.0;
+    if (!frame_ok || !hb_phys_is_finite(conf))
+        return fl;
+    float c = clamp(conf, 0.0, 1.0);
     if (!(c > 0.0))
+        return fl;
+    if (!hb_phys_is_finite(v_eff) || !hb_phys_is_finite(disc))
         return fl;
     float sp = hb_phase_shimmer_survival(v_eff);
     float ss = hb_shutter_mtf_envelope(v_eff, shutter_duty, critical_freq);
@@ -457,21 +503,38 @@ float hb_physics_motion_factor(bool frame_ok, float v_eff, float disc, float con
 }
 float hb_source_nyquist_gate(vec2 coded_ratio, float sharp_radius)
 {
+    if (!hb_phys_is_finite(coded_ratio.x) || !hb_phys_is_finite(coded_ratio.y))
+        return 0.0;
     float rho = clamp(min(coded_ratio.x, coded_ratio.y), 0.0, 1.0);
-    float r_lo = 1.0 / max(sharp_radius, 2.0);
-    return hb_edge_ramp(rho, r_lo, 1.0);
+    float r_eff = hb_phys_is_finite(sharp_radius) ? max(sharp_radius, 2.0) : 2.0;
+    float r_lo = 1.0 / r_eff;
+    if (1.0 <= r_lo)
+        return (rho >= r_lo) ? 1.0 : 0.0;
+    float t = clamp((rho - r_lo) / (1.0 - r_lo), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
 }
 float hb_optical_defocus_gate(float defocus, float conf)
 {
+    if (!hb_phys_is_finite(defocus) || !hb_phys_is_finite(conf))
+        return 1.0;
     return 1.0 - clamp(conf, 0.0, 1.0) * clamp(defocus, 0.0, 1.0);
 }
 float hb_physics_antiring_clamp(float acc, float near0, float near1, float nb, float q_eff, float strength)
 {
+    if (!hb_phys_is_finite(acc) || !hb_phys_is_finite(near0) || !hb_phys_is_finite(near1))
+        return acc;
+    float s = hb_phys_is_finite(strength) ? clamp(strength, 0.0, 1.0) : 0.0;
+    if (!(s > 0.0))
+        return acc;
+    float nb_clean = (hb_phys_is_finite(nb) && nb > 0.0) ? nb : 0.0;
+    float q_clean = (hb_phys_is_finite(q_eff) && q_eff > 0.0) ? q_eff : 0.0;
     float lo = min(near0, near1);
     float hi = max(near0, near1);
-    float slack = sqrt(1.3862943611198906 * max(nb, 0.0) + 0.25 * max(q_eff, 0.0) * max(q_eff, 0.0));
+    float slack = sqrt(1.3862943611198906 * nb_clean + 0.25 * q_clean * q_clean);
+    if (!hb_phys_is_finite(slack))
+        slack = 0.0;
     float cl = clamp(acc, lo - slack, hi + slack);
-    return mix(acc, cl, clamp(strength, 0.0, 1.0));
+    return mix(acc, cl, s);
 }
 )GLSL";
 	}

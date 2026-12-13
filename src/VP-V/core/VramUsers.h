@@ -348,11 +348,12 @@ public:
                 } else {
                     if (uint8_t(e.user.tier) < uint8_t(merged.tier))
                         merged.tier = e.user.tier;
-                    merged.lossless = merged.lossless && e.user.lossless;
-                    if (!e.user.lossless && e.user.losslessSteps == 0)
-                        merged.losslessSteps = 0;
-                    else if (e.user.losslessSteps > 0 && (merged.losslessSteps == 0 || e.user.losslessSteps < merged.losslessSteps))
-                        merged.losslessSteps = e.user.losslessSteps;
+                    const uint8_t kAllLossless = 255u;
+                    const uint8_t effA = merged.lossless ? kAllLossless : merged.losslessSteps;
+                    const uint8_t effB = e.user.lossless ? kAllLossless : e.user.losslessSteps;
+                    const uint8_t effM = (std::min)(effA, effB);
+                    merged.lossless = (effM == kAllLossless);
+                    merged.losslessSteps = (effM == kAllLossless) ? 0u : effM;
                     if (e.user.shedOrder > merged.shedOrder)
                         merged.shedOrder = e.user.shedOrder;
                     merged.heldBytes += e.user.heldBytes;

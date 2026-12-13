@@ -364,6 +364,56 @@ namespace MotionAhead
 		ReevaluateForcedCameraState();
 	}
 
+	Producer::StagingDrainProbeResult Producer::ProbeStagingDrainOnFailureForTest(
+		ID3D11Device* dev, ID3D11DeviceContext* ctx, bool discard, int targetSlot)
+	{
+		StagingDrainProbeResult res{};
+		device = dev;
+		context = ctx;
+		stagingRing.BindEngineThread();
+		stagingRing.Clear();
+		const auto now = std::chrono::steady_clock::now();
+		for (int k = 0; k < 2; ++k)
+		{
+			StagingSet& s = stagingSets[k];
+			s = StagingSet{};
+			s.halfW = 16;
+			s.halfH = 16;
+			s.fromSeq = static_cast<uint64_t>(10 + k);
+			s.toSeq = static_cast<uint64_t>(11 + k);
+			s.generation = 1;
+			Pipeline::JobKey jk{};
+			jk.generation = 1;
+			jk.fromSeq = s.fromSeq;
+			jk.toSeq = s.toSeq;
+			jk.isRequest = (k == 1);
+			stagingRing.MarkSubmitted(k, jk, 1, now);
+		}
+		auto reqState = std::make_shared<OnDemand::RequestState>();
+		reqState->issued = OnDemand::Clock::now();
+		reqState->deadline = reqState->issued + std::chrono::milliseconds(50);
+		OnDemand::PairFuture fut(reqState);
+		stagingSets[1].isRequest = true;
+		stagingSets[1].pendingRequest.state = reqState;
+		res.drainReturn = DrainStagingSets(discard, targetSlot);
+		res.submittedRemaining = stagingRing.SubmittedCount();
+		res.slot0Free = (stagingRing.At(0).state == Pipeline::SlotState::Free);
+		res.slot1Free = (stagingRing.At(1).state == Pipeline::SlotState::Free);
+		res.slot1FutureReady = fut.Ready();
+		if (res.slot1FutureReady)
+			res.slot1Status = fut.Get().status;
+		for (int k = 0; k < kStagingSets; ++k)
+		{
+			FailStagingSetRequest(k, OnDemand::Status::Unavailable);
+			ReleaseStagingSetMeta(k);
+		}
+		stagingRing.Clear();
+		stagingRing.UnbindEngineThread();
+		context.Release();
+		device.Release();
+		return res;
+	}
+
 	// A seam changed: a wanted session fails now (a session already open is closed by the worker at its next pair), or a failure the
 	// seam caused is forgotten (the retry point (d)).
 	void Producer::ReevaluateForcedCameraState()
@@ -1882,7 +1932,7 @@ namespace MotionAhead
 				vectors.resize(cells * 2);
 				costs.resize(cells);
 				D3D11_MAPPED_SUBRESOURCE map{};
-				if (FAILED(context->Map(flowRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				if (!flowRead[i] || FAILED(context->Map(flowRead[i], 0, D3D11_MAP_READ, 0, &map)))
 				{
 					std::lock_guard<std::mutex> lock(mutex);
 					error = "staging flow map failed";
@@ -1893,7 +1943,7 @@ namespace MotionAhead
 						static_cast<const uint8_t*>(map.pData) + static_cast<size_t>(y) * map.RowPitch,
 						static_cast<size_t>(f.gridW) * 4);
 				context->Unmap(flowRead[i], 0);
-				if (FAILED(context->Map(costRead[i], 0, D3D11_MAP_READ, 0, &map)))
+				if (!costRead[i] || FAILED(context->Map(costRead[i], 0, D3D11_MAP_READ, 0, &map)))
 				{
 					std::lock_guard<std::mutex> lock(mutex);
 					error = "staging cost map failed";
@@ -2076,36 +2126,39 @@ namespace MotionAhead
 		stagingRing.AssertEngineThread();
 		if (discard)
 			stagingRing.MarkAllDiscarded();
+		if (context) context->Flush();
+		const auto t0 = std::chrono::steady_clock::now();
 		for (;;)
 		{
-			if (targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free)
+			if ((targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free) ||
+				(targetSlot == -1 && stagingRing.SubmittedCount() == 0))
 				return true;
-			if (targetSlot == -1 && stagingRing.SubmittedCount() == 0)
-				return true;
+			const bool deviceLost = (device != nullptr) && FAILED(device->GetDeviceRemovedReason());
+			const bool timedOut = !deviceLost && (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10));
 			bool any = false;
-			if (!PollReadyStagingSets(any))
+			if (deviceLost || timedOut || !PollReadyStagingSets(any))
 			{
-				if (discard)
+				if (deviceLost || timedOut)
 				{
-					for (int k = 0; k < kStagingSets; ++k)
-					{
-						if (targetSlot == -1 || targetSlot == k)
-						{
-							FailStagingSetRequest(k, OnDemand::Status::Unavailable);
-							ReleaseStagingSetMeta(k);
-						}
-					}
-					if (targetSlot == -1)
-						stagingRing.Clear();
+					std::lock_guard<std::mutex> lock(mutex);
+					error = deviceLost ? "staging drain: device removed" : "staging drain timed out (10 s)";
 				}
+				for (int k = 0; k < kStagingSets; ++k)
+					if ((targetSlot == -1 || targetSlot == k) && (discard || stagingRing.At(k).state == Pipeline::SlotState::Submitted))
+					{
+						FailStagingSetRequest(k, OnDemand::Status::Unavailable);
+						ReleaseStagingSetMeta(k);
+					}
+				if (targetSlot == -1) stagingRing.Clear();
+				else if (targetSlot >= 0 && targetSlot < kStagingSets && stagingRing.At(targetSlot).state == Pipeline::SlotState::Submitted)
+					stagingRing.Release(targetSlot);
 				return false;
 			}
-			if (targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free)
-				return true;
-			if (targetSlot == -1 && stagingRing.SubmittedCount() == 0)
+			if ((targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free) ||
+				(targetSlot == -1 && stagingRing.SubmittedCount() == 0))
 				return true;
 			if (!any)
-				std::this_thread::yield();
+				std::this_thread::sleep_for(std::chrono::microseconds(250));
 		}
 	}
 

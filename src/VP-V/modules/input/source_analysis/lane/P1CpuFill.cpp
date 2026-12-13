@@ -394,7 +394,8 @@ namespace Vpv
 
 				void OnLifecycle(RE::LifecycleFacts& f) override
 				{
-					if (f.host && state_ && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+					if (f.host && state_ && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown
+						|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
 						state_->Forget(f.host);
 				}
 

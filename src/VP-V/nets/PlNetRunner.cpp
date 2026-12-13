@@ -1079,7 +1079,7 @@ namespace VpNets
 					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					(w + pass.computeX - 1) / pass.computeX, (h + pass.computeY - 1) / pass.computeY,
 					0, pass.computeX, pass.computeY, m.timers[i], w, h)
-				: VpvGpu::PassFragmentDetailed(dispatch, target, pass.desc.c_str(), fullHeader.c_str(),
+				: VpvGpu::PassFragmentDetailedWithParamSsboOverflow(m.gpu, dispatch, m.paramSsboPool, target, pass.desc.c_str(), fullHeader.c_str(),
 					(isLast && m.params.outputScale != 1.0f) ? m.scaledOutputBody.c_str() : "color = hook();",
 					m.scratchDescs.data(), static_cast<int>(m.scratchDescs.size()), m.scratchVars.data(), static_cast<int>(m.scratchVars.size()),
 					m.timers[i]);

@@ -132,7 +132,7 @@ namespace CameraModel
 			{
 				double r = m_rate[c] + kRate * gain * innov / dt;
 				const double fl = floorSigma != nullptr ? floorSigma[c] : 0.0;
-				const double lim = (1.5707963267948966 / std::max(dt, 1.0 / 120.0)) * m_env[c] + 3.0 * fl;
+				const double lim = kRateLimit * m_env[c] + 3.0 * fl;
 				if (r > lim) r = lim;
 				if (r < -lim) r = -lim;
 				m_rate[c] = r;
@@ -148,6 +148,8 @@ namespace CameraModel
 	void FixedLagSmoother::Push(const CameraMotion& record)
 	{
 		CameraMotion copy = record;
+		if (!(copy.absThresholdPx > 0.0) && record.blocks && record.blocks->absThresholdPx > 0.0f)
+			copy.absThresholdPx = static_cast<double>(record.blocks->absThresholdPx);
 		copy.blocks.reset();
 		copy.objects.clear();
 		for (auto it = m_records.begin(); it != m_records.end(); ++it)
@@ -213,36 +215,53 @@ namespace CameraModel
 			}
 		}
 
+		const double sec = centre->pairSeconds;
+		const double pw = static_cast<double>(centre->picture.Width()), ph = static_cast<double>(centre->picture.Height()), diag = std::hypot(pw, ph);
+		const double thrPx = (centre->absThresholdPx > 0.0) ? centre->absThresholdPx : 0.75 * (std::max)(1.0, (std::max)(pw / 1920.0, ph / 1080.0));
+		auto diffOf = [&](const CameraMotion& r) {
+			if (!(diag > 0.0) || !(r.pairSeconds > 0.0)) return 0.0;
+			const Params sc = (std::fabs(r.pairSeconds - sec) <= 1e-12 * sec) ? r.params : TimeScale(r.params, sec / r.pairSeconds, r.picture);
+			return MaxCornerDifference(centre->params, sc, centre->picture) * diag;
+		};
+		const bool anchored = thrPx > 0.0 && diag > 0.0 && ((!past.empty() && past[0].rec->seq + 1 == seq && diffOf(*past[0].rec) <= 2.0 * thrPx)
+			|| (!future.empty() && future[0].rec->seq == seq + 1 && diffOf(*future[0].rec) <= 2.0 * thrPx));
 		std::vector<Member> window;
 		for (size_t i = past.size(); i > 0; --i) window.push_back(past[i - 1]);
 		window.push_back({ centre, static_cast<double>(lag + 1) });
 		for (size_t i = 0; i < future.size(); ++i) window.push_back(future[i]);
-
+		if (anchored)
+			for (size_t i = 0; i < window.size(); ++i)
+				if (window[i].rec != centre) { const double d = diffOf(*window[i].rec); if (d > 2.0 * thrPx) window[i].w /= (1.0 + Sq(d / (3.0 * thrPx))); }
 		ModelType highest = ModelType::None;
 		for (size_t i = 0; i < window.size(); ++i)
-			if (static_cast<int>(window[i].rec->params.type) > static_cast<int>(highest))
-				highest = window[i].rec->params.type;
-
-		const double sec = centre->pairSeconds;
-
+		{
+			const Params& mp = window[i].rec->params;
+			const ModelType mt = (mp.type != ModelType::None && mp.type != ModelType::Rotation3D && (mp.h[6] != 0.0 || mp.h[7] != 0.0))
+				? ModelType::Homography : mp.type;
+			highest = PromoteComposedModelType(highest, mt);
+		}
 		if (highest != ModelType::Rotation3D && highest != ModelType::Affine && highest != ModelType::Homography)
 		{
-			double sum[4] = { 0, 0, 0, 0 };
-			double wsum = 0;
+			SimilarityRates cr; if (!ToSimilarity(centre->params, centre->picture, sec, cr)) cr = centre->rates;
+			const double refTh = cr.angle * sec;
+			double sum[4] = { 0, 0, 0, 0 }, wsum = 0;
 			bool allTranslation = true;
 			for (size_t i = 0; i < window.size(); ++i)
 			{
 				const CameraMotion& r = *window[i].rec;
+				if (!(r.pairSeconds > 0.0)) continue;
+				SimilarityRates rt; if (!ToSimilarity(r.params, r.picture, r.pairSeconds, rt)) rt = r.rates;
 				const double w = window[i].w;
-				sum[0] += w * r.rates.logScale;
-				sum[1] += w * r.rates.angle;
-				sum[2] += w * r.rates.tx;
-				sum[3] += w * r.rates.ty;
+				sum[0] += w * rt.logScale;
+				sum[1] += w * ((refTh + WrapArc(rt.angle * r.pairSeconds - refTh)) / r.pairSeconds);
+				sum[2] += w * rt.tx;
+				sum[3] += w * rt.ty;
 				wsum += w;
 				if (r.params.type != ModelType::Translation) allTranslation = false;
 			}
+			if (!(wsum > 0.0)) return false;
 			SimilarityRates avg;
-			avg.logScale = sum[0] / wsum; avg.angle = sum[1] / wsum;
+			avg.logScale = sum[0] / wsum; avg.angle = WrapArc((sum[1] / wsum) * sec) / sec;
 			avg.tx = sum[2] / wsum; avg.ty = sum[3] / wsum;
 			if (allTranslation)
 			{
@@ -295,7 +314,7 @@ namespace CameraModel
 			s[c].w = 1;
 		}
 		Params p;
-		if (!SolveMinimal(highest, s, MinimalCount(highest), p)) return false;
+		if (!FitWeighted(highest, s, 4, 0.5 * diag, p) && !(highest == ModelType::Homography && SolveMinimal(ModelType::Homography, s, 4, p))) return false;
 		p.type = highest;
 		out = p;
 		return true;

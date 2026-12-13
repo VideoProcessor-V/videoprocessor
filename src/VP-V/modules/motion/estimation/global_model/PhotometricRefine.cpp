@@ -220,7 +220,7 @@ namespace CameraModel
 	{
 		template <typename SrcPix>
 		static bool SelectCandidates(PhotometricRefiner& self, const Plane<SrcPix>& srcA, double s, const Rect& pic,
-			const InlierMask& mask, double minGrad, RefineResult& res)
+			const InlierMask& mask, double minGrad, uint32_t satCeil, RefineResult& res)
 		{
 			const RefineOptions& o = self.m_options;
 			const int w = srcA.w, h = srcA.h;
@@ -288,7 +288,9 @@ namespace CameraModel
 						if (mask.label[cell] != static_cast<uint8_t>(Label::Camera) || (mask.excluded && mask.excluded[cell]))
 							continue;
 					}
-					const double mag = CandidateGradientCodes(srcA.Code(i - 1, j), srcA.Code(i + 1, j), srcA.Code(i, j - 1), srcA.Code(i, j + 1), srcA.k);
+					const uint32_t c0 = srcA.Code(i, j), cl = srcA.Code(i - 1, j), cr = srcA.Code(i + 1, j), ct = srcA.Code(i, j - 1), cd = srcA.Code(i, j + 1);
+					if (c0 >= satCeil || cl >= satCeil || cr >= satCeil || ct >= satCeil || cd >= satCeil) continue;
+					const double mag = CandidateGradientCodes(cl, cr, ct, cd, srcA.k);
 					if (!(mag >= minGrad))
 						continue;
 					const int b = static_cast<int>(std::min(static_cast<double>(kBins - 1), mag * 4.0));
@@ -570,11 +572,13 @@ namespace CameraModel
 			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
 			res.maskUsed = useMask;
 
-			// Phase 0: measure candidates and initial robustSigma on the UNBLURRED frames first.
-			if (!SelectCandidates(self, A, s, pic, mask, o.minGradientCodes, res))
+			const uint32_t satRaw = ClippedCodeCeiling(sizeof(Pix) == 1, A.k);
+			double initGain = 1.0, initOffset = 0.0;
+			InitialFadePrior(o, initGain, initOffset);
+			if (!SelectCandidates(self, A, s, pic, mask, o.minGradientCodes, satRaw, res))
 				return;
 			double sigma = o.minScaleCodes;
-			if (!EvalResiduals(self, B, s, cx, cy, model, 1.0, 0.0, true, o.minScaleCodes, sigma))
+			if (!EvalResiduals(self, B, s, cx, cy, model, initGain, initOffset, true, o.minScaleCodes, sigma))
 			{
 				res.robustSigma = sigma;
 				res.status = RefineStatus::FellBackDegenerate;
@@ -587,7 +591,7 @@ namespace CameraModel
 			// iff robustSigma > (0.5 * sqrt(2)) * minGradientCodes.
 			const bool useFilter = o.minGradientCodes > 0.0 && sigma > (0.5 * std::sqrt(2.0)) * o.minGradientCodes;
 			Params p = model;
-			double gain = 1.0, offset = 0.0;
+			double gain = initGain, offset = initOffset;
 			int iterations = 0;
 			double lastStep = 0.0;
 			bool degenerate = false;
@@ -613,11 +617,11 @@ namespace CameraModel
 				FB.k = B.k / 16.0;
 
 				const double minGradFilt = o.minGradientCodes * BinomialGradientAttenuation();
-				if (!SelectCandidates(self, FA, s, pic, mask, minGradFilt, res))
+				if (!SelectCandidates(self, FA, s, pic, mask, minGradFilt, 16u * satRaw, res))
 					return;
 				const double minScaleFilt = o.minScaleCodes * kBinomialWhiteNoiseSd;
 				double sigmaFilt = minScaleFilt;
-				if (!EvalResiduals(self, FB, s, cx, cy, model, 1.0, 0.0, true, minScaleFilt, sigmaFilt))
+				if (!EvalResiduals(self, FB, s, cx, cy, model, initGain, initOffset, true, minScaleFilt, sigmaFilt))
 				{
 					res.robustSigma = sigmaFilt * kBinomialWhiteNoiseInvSd;
 					res.status = RefineStatus::FellBackDegenerate;
@@ -693,6 +697,7 @@ namespace CameraModel
 	{
 		RefineResult res;
 		res.model = model;
+		res.inFade = m_options.knownInFade;
 		const LumaPlane& a = luma.from;
 		const LumaPlane& b = luma.to;
 		const double s = luma.sourcePxPerPixel;

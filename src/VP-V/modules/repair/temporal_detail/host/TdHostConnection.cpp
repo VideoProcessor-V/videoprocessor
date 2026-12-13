@@ -9,10 +9,12 @@
 #include <libplacebo/d3d11.h>
 #endif
 
+#include <VP-V/core/GpuAllocator.h>
 #include <VP-V/core/ScratchArena.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/core/VramUsers.h>
+#include <VP-V/core/vprenderer/GrainPreserve.h>
 #include <VP-V/modules/control/config/VpvTdV2Settings.h>
 #include <VP-V/modules/control/skeleton/PlTexBackend.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
@@ -20,6 +22,7 @@
 #include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
 #include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraSmoother.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductReads.h>
 #include <VP-V/modules/repair/temporal_detail/v2/TdV2CameraStep.h>
@@ -191,7 +194,7 @@ imageStore(out_clean_y, p, vec4(cleanCode, 0.0, 0.0, 0.0));
 #endif
 )GLSL";
 
-		// Pack 2-plane (rg16/rg16f) or 3-plane (r16/r16f Cb + Cr) normalized chroma -> RG32F signal codes.
+		// Pack 2-plane or 3-plane normalized chroma -> RG32F signal codes (plus optional P10c clean UV codes).
 		const char* const kShaderUnpackChromaCodesBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_CW || p.y >= TD_BR_CH)
@@ -205,6 +208,24 @@ float cb = texelFetch(src_cb, p, 0).r / max(u_code_unit_c, 1e-12);
 float cr = texelFetch(src_cr, p, 0).r / max(u_code_unit_c, 1e-12);
 #endif
 imageStore(out_uv_codes, p, vec4(cb, cr, 0.0, 0.0));
+#if defined(TD_BR_HAS_P10C) && TD_BR_HAS_P10C
+vec4 g0 = gs_fetch(p);
+vec4 g1 = gs_fetch_cr(p);
+float c0 = g0.w + g0.x + g0.y;
+float c1 = g1.w + g1.x + g1.y;
+float cleanCb = (u_swap_uv_p10c > 0.5) ? c1 : c0;
+float cleanCr = (u_swap_uv_p10c > 0.5) ? c0 : c1;
+imageStore(out_clean_uv_codes, p, vec4(cleanCb, cleanCr, 0.0, 0.0));
+#endif
+)GLSL";
+
+		// Copy already-unpacked RG32F UV codes into chroma history slot without re-unpacking raw source planes.
+		const char* const kShaderCopyUvCodesBody = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x >= TD_BR_CW || p.y >= TD_BR_CH)
+    return;
+vec2 uv = texelFetch(in_uv_codes, p, 0).xy;
+imageStore(out_uv_codes, p, vec4(uv.x, uv.y, 0.0, 0.0));
 )GLSL";
 
 		// Repack R32F luma signal codes -> stage output plane 0 (normalized = code * u_code_unit).
@@ -233,45 +254,838 @@ imageStore(out_plane_cr, p, vec4(crN, 0.0, 0.0, 0.0));
 #endif
 )GLSL";
 
-		// Pack VerifiedField GPU block vectors into TD's 3*cw x ch RGBA32F motionVecTex and motionMetaTex.
+		// M4-01 + SEAM-12 + AUD-01 + P0-02: Pack VerifiedField / CPU motion + projective camera homography into TD's 3*cw x ch atlas.
 		const char* const kShaderPackMotionAtlasBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_MCW || p.y >= TD_BR_MCH)
     return;
+vec2 vScale = max(vec2(u_vec_scale_x, u_vec_scale_y), vec2(1e-4));
+vec2 cellCenter = (vec2(p) + vec2(0.5)) * float(TD_BR_CELL_PX) - vec2(0.5);
+ivec2 srcP = ivec2(floor(((vec2(p) + vec2(0.5)) * float(TD_BR_CELL_PX)) / (16.0 * vScale)));
+
+bool prevCamOk = false;
+vec2 prevCamVec = vec2(0.0);
+#if defined(TD_BR_HAS_PREV_CAM) && TD_BR_HAS_PREV_CAM
+{
+    float phw = u_ph1.z * cellCenter.x + u_ph1.w * cellCenter.y + u_ph2.x;
+    if (!td_br_is_bad(phw) && abs(phw) > TD_BR_HOMOG_W_FLOOR)
+    {
+        float psx = (u_ph0.x * cellCenter.x + u_ph0.y * cellCenter.y + u_ph0.z) / phw;
+        float psy = (u_ph0.w * cellCenter.x + u_ph1.x * cellCenter.y + u_ph1.y) / phw;
+        if (!td_br_is_bad(psx) && !td_br_is_bad(psy))
+        {
+            prevCamVec = vec2(psx - cellCenter.x, psy - cellCenter.y);
+            prevCamOk = true;
+        }
+    }
+}
+#endif
+
 vec4 mv0 = vec4(0.0);
 vec4 mm0 = vec4(0.0);
 if (u_has_prev > 0.5)
 {
-    ivec2 sp = clamp(p, ivec2(0), textureSize(prev_field_tex, 0) - ivec2(1));
-    vec4 f = texelFetch(prev_field_tex, sp, 0);
-    bool ok = (f.z > 0.05) && !isnan(f.x) && !isnan(f.y) && !isinf(f.x) && !isinf(f.y);
-    float vx = f.x * u_prev_sign * u_vec_scale_x;
-    float vy = f.y * u_prev_sign * u_vec_scale_y;
-    mv0 = ok ? vec4(vx, vy, vx, vy) : vec4(0.0);
-    mm0 = vec4(u_prev_cls, ok ? 1.0 : 0.0, 0.0, max(0.0, f.w));
+    ivec2 fieldSz0 = max(textureSize(prev_field_tex, 0), ivec2(1));
+    ivec2 sp = clamp(srcP, ivec2(0), fieldSz0 - ivec2(1));
+    vec4 fBest = texelFetch(prev_field_tex, sp, 0);
+    bool ok = (fBest.z > 0.05) && !td_br_is_bad(fBest.x) && !td_br_is_bad(fBest.y) && !td_br_is_bad(fBest.z);
+    vec2 vPx = vec2(0.0);
+    float fbPx0 = 0.0;
+    if (u_prev_is_fwd > 0.5)
+    {
+        float stepScale = abs(u_prev_sign) / 16.0;
+        vec2 camCell = (prevCamOk ? prevCamVec : vec2(0.0)) / max(16.0 * vScale, vec2(1e-4));
+        vec2 qFp = vec2(sp);
+        for (int it = 0; it < 3; ++it)
+        {
+            ivec2 qi = clamp(ivec2(floor(qFp + 0.5)), ivec2(0), fieldSz0 - ivec2(1));
+            vec4 fq = texelFetch(prev_field_tex, qi, 0);
+            if ((fq.z > 0.05) && !td_br_is_bad(fq.x) && !td_br_is_bad(fq.y))
+                qFp = clamp(vec2(sp) - fq.xy * stepScale, vec2(0.0), vec2(fieldSz0 - ivec2(1)));
+        }
+        ivec2 cFp = clamp(ivec2(floor(qFp + 0.5)), ivec2(0), fieldSz0 - ivec2(1));
+        float bestScore = 1e9;
+        float bestDist = 1e9;
+        vec4 candBest = vec4(0.0);
+        bool found = false;
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            ivec2 baseC = (pass == 0) ? sp : cFp;
+            if (pass == 1 && baseC == sp)
+                continue;
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    ivec2 q = clamp(baseC + ivec2(dx, dy), ivec2(0), fieldSz0 - ivec2(1));
+                    vec4 fq = texelFetch(prev_field_tex, q, 0);
+                    if (!((fq.z > 0.05) && !td_br_is_bad(fq.x) && !td_br_is_bad(fq.y)))
+                        continue;
+                    vec2 dispCell = fq.xy * stepScale;
+                    float dist = length((vec2(q) + dispCell) - vec2(sp));
+                    if (dist <= 1.5)
+                    {
+                        float relSpd = length(dispCell + camCell);
+                        float score = (dist < 0.75)
+                            ? (dist - 0.15 * min(1.0, relSpd))
+                            : (dist + 0.05 * min(1.0, relSpd));
+                        if (score < bestScore)
+                        {
+                            bestScore = score;
+                            bestDist = dist;
+                            candBest = fq;
+                            found = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (found && bestDist <= 1.5)
+        {
+            fBest = candBest;
+            ok = !td_br_is_bad(fBest.z) && (fBest.z > 0.05);
+        }
+        vPx = -fBest.xy * abs(u_prev_sign) * vScale;
+    }
+    else
+    {
+        vec2 vBwdSrc = fBest.xy * u_prev_sign;
+        vPx = vBwdSrc * vScale;
+#if defined(TD_BR_PREV_HAS_FB) && TD_BR_PREV_HAS_FB
+        if (ok)
+        {
+            ivec2 oppSz0 = max(textureSize(prev_opp_tex, 0), ivec2(1));
+            ivec2 qOpp = clamp(ivec2(floor(vec2(sp) + vBwdSrc / 16.0 + 0.5)), ivec2(0), oppSz0 - ivec2(1));
+            vec4 fOpp = texelFetch(prev_opp_tex, qOpp, 0);
+            if ((fOpp.z > 0.05) && !td_br_is_bad(fOpp.x) && !td_br_is_bad(fOpp.y))
+                fbPx0 = length((vBwdSrc + fOpp.xy * abs(u_prev_sign)) * vScale);
+        }
+#endif
+    }
+    vec2 camV0 = prevCamOk ? prevCamVec : vPx;
+    float cls0 = (!prevCamOk || (ok && length(vPx - prevCamVec) < (2.0 * TD_BR_STILL_SPEED)))
+        ? float(TD_BR_CLS_CAMERA)
+        : float(TD_BR_CLS_OBJECT);
+    float conf0 = ok ? clamp(fBest.z, 0.0, 1.0) : 0.0;
+    mv0 = ok ? vec4(vPx.x, vPx.y, camV0.x, camV0.y) : vec4(0.0);
+    mm0 = vec4(cls0, ok ? 1.0 : 0.0, conf0, ok ? fbPx0 : 0.0);
+}
+else if (prevCamOk)
+{
+    mv0 = vec4(prevCamVec.x, prevCamVec.y, prevCamVec.x, prevCamVec.y);
+    mm0 = vec4(float(TD_BR_CLS_CAMERA), 1.0, 1.0, 0.0);
 }
 imageStore(out_mv, p, mv0);
 imageStore(out_mm, p, mm0);
+
+bool nextCamOk = false;
+vec2 nextCamVec = vec2(0.0);
+#if defined(TD_BR_HAS_NEXT_CAM) && TD_BR_HAS_NEXT_CAM
+{
+    float nhw = u_nh1.z * cellCenter.x + u_nh1.w * cellCenter.y + u_nh2.x;
+    if (!td_br_is_bad(nhw) && abs(nhw) > TD_BR_HOMOG_W_FLOOR)
+    {
+        float nsx = (u_nh0.x * cellCenter.x + u_nh0.y * cellCenter.y + u_nh0.z) / nhw;
+        float nsy = (u_nh0.w * cellCenter.x + u_nh1.x * cellCenter.y + u_nh1.y) / nhw;
+        if (!td_br_is_bad(nsx) && !td_br_is_bad(nsy))
+        {
+            nextCamVec = vec2(nsx - cellCenter.x, nsy - cellCenter.y);
+            nextCamOk = true;
+        }
+    }
+}
+#endif
 
 vec4 mv1 = vec4(0.0);
 vec4 mm1 = vec4(0.0);
 if (u_has_next > 0.5)
 {
-    ivec2 sp = clamp(p, ivec2(0), textureSize(next_field_tex, 0) - ivec2(1));
+    ivec2 fieldSz1 = max(textureSize(next_field_tex, 0), ivec2(1));
+    ivec2 sp = clamp(srcP, ivec2(0), fieldSz1 - ivec2(1));
     vec4 f = texelFetch(next_field_tex, sp, 0);
-    bool ok = (f.z > 0.05) && !isnan(f.x) && !isnan(f.y) && !isinf(f.x) && !isinf(f.y);
-    float vx = f.x * u_next_sign * u_vec_scale_x;
-    float vy = f.y * u_next_sign * u_vec_scale_y;
-    mv1 = ok ? vec4(vx, vy, vx, vy) : vec4(0.0);
-    mm1 = vec4(u_next_cls, ok ? 1.0 : 0.0, 0.0, max(0.0, f.w));
+    bool ok = (f.z > 0.05) && !td_br_is_bad(f.x) && !td_br_is_bad(f.y) && !td_br_is_bad(f.z);
+    vec2 vFwdSrc = f.xy * u_next_sign;
+    vec2 vPx1 = vFwdSrc * vScale;
+    float fbPx1 = 0.0;
+#if defined(TD_BR_NEXT_HAS_FB) && TD_BR_NEXT_HAS_FB
+    if (ok)
+    {
+        ivec2 oppSz1 = max(textureSize(next_opp_tex, 0), ivec2(1));
+        ivec2 qOpp = clamp(ivec2(floor(vec2(sp) + vFwdSrc / 16.0 + 0.5)), ivec2(0), oppSz1 - ivec2(1));
+        vec4 fOpp = texelFetch(next_opp_tex, qOpp, 0);
+        if ((fOpp.z > 0.05) && !td_br_is_bad(fOpp.x) && !td_br_is_bad(fOpp.y))
+            fbPx1 = length((vFwdSrc + fOpp.xy * abs(u_next_sign)) * vScale);
+    }
+#endif
+    vec2 camV1 = nextCamOk ? nextCamVec : vPx1;
+    float cls1 = (!nextCamOk || (ok && length(vPx1 - nextCamVec) < (2.0 * TD_BR_STILL_SPEED)))
+        ? float(TD_BR_CLS_CAMERA)
+        : float(TD_BR_CLS_OBJECT);
+    float conf1 = ok ? clamp(f.z, 0.0, 1.0) : 0.0;
+    mv1 = ok ? vec4(vPx1.x, vPx1.y, camV1.x, camV1.y) : vec4(0.0);
+    mm1 = vec4(cls1, ok ? 1.0 : 0.0, conf1, ok ? fbPx1 : 0.0);
+}
+else if (nextCamOk)
+{
+    mv1 = vec4(nextCamVec.x, nextCamVec.y, nextCamVec.x, nextCamVec.y);
+    mm1 = vec4(float(TD_BR_CLS_CAMERA), 1.0, 1.0, 0.0);
 }
 imageStore(out_mv, ivec2(p.x + TD_BR_MCW, p.y), mv1);
 imageStore(out_mm, ivec2(p.x + TD_BR_MCW, p.y), mm1);
 
-// Slot 2 (carry) uses the 1-hop backward t -> t-1 motion field when available.
-imageStore(out_mv, ivec2(p.x + 2 * TD_BR_MCW, p.y), mv0);
-imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm0);
+// Slot 2 (carry) uses the 1-hop backward t -> t-1 motion field when 1-hop carry or H4 late carry is active.
+vec4 mv2 = (u_has_carry1 > 0.5) ? mv0 : vec4(0.0);
+vec4 mm2 = (u_has_carry1 > 0.5) ? mm0 : vec4(0.0);
+imageStore(out_mv, ivec2(p.x + 2 * TD_BR_MCW, p.y), mv2);
+imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 )GLSL";
+
+		inline void ResolveTdPlaneCodeDomain(pl_tex tex, const pl_bit_encoding& bits, int& outBits, double& outCodeUnit)
+		{
+			int rawBits = bits.color_depth > 0
+				? bits.color_depth
+				: (bits.sample_depth > 0 ? bits.sample_depth : 10);
+			pl_bit_encoding effBits = bits;
+			// AUD-11: Normalize 16-bit UNORM planes (bit_shift == 0, e.g. P016) to P13 Planar16P016's 12-bit signal ceiling
+			// (0..4095 codes, bit_shift = 4) so SpareHost P3 precompute and Entrance picture pass share 1:1 code domains.
+			if (tex != nullptr && tex->params.format != nullptr &&
+				tex->params.format->type != PL_FMT_FLOAT &&
+				rawBits > 12 && effBits.sample_depth == 16 && effBits.bit_shift == 0)
+			{
+				rawBits = 12;
+				effBits.color_depth = 12;
+				effBits.bit_shift = 4;
+			}
+			outBits = (PeakCodeForBits(rawBits) > 0.0) ? rawBits : 10;
+			outCodeUnit = VpvGpu::CodeUnit(tex, effBits, outBits);
+		}
+
+		inline bool ResolveP13CodeUnitForTargetBits(
+			pl_tex p13Tex, const VpSkeleton::AcquireResult& p13Res, const pl_bit_encoding& fallbackBits,
+			int targetBits, double& outCu)
+		{
+			outCu = 0.0;
+			if (p13Tex == nullptr || targetBits <= 0)
+				return false;
+			const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(p13Res);
+			if (facts != nullptr)
+			{
+				int planeBits = targetBits;
+				double planeCu = 0.0;
+				pl_bit_encoding enc = facts->repr.bits;
+				if (enc.color_depth <= 0 && facts->sourceBits > 0)
+					enc.color_depth = facts->sourceBits;
+				if (enc.sample_depth <= 0 && p13Tex->params.format != nullptr &&
+					p13Tex->params.format->type == PL_FMT_UNORM && p13Tex->params.format->component_depth[0] >= 16)
+				{
+					enc.sample_depth = 16;
+				}
+				ResolveTdPlaneCodeDomain(p13Tex, enc, planeBits, planeCu);
+				if (!(planeCu > 0.0))
+					return false;
+				outCu = (planeBits == targetBits)
+					? planeCu
+					: (planeCu * std::ldexp(1.0, planeBits - targetBits));
+				return outCu > 0.0;
+			}
+			int fbOutBits = targetBits;
+			ResolveTdPlaneCodeDomain(p13Tex, fallbackBits, fbOutBits, outCu);
+			if (outCu > 0.0 && fbOutBits != targetBits)
+				outCu *= std::ldexp(1.0, fbOutBits - targetBits);
+			return outCu > 0.0;
+		}
+
+		int ScaledRebaseDim(int size, double factor)
+		{
+			if (size <= 0)
+				return 0;
+			if (!std::isfinite(factor) || factor <= 0.0 || std::fabs(factor - 1.0) <= 1e-6)
+				return size;
+			return (std::max)(1, static_cast<int>(std::lround(static_cast<double>(size) * factor)));
+		}
+
+		Homography3x3 ScaleHomographyForRebase(const Homography3x3& hNat, double sx, double sy)
+		{
+			if (!hNat.valid)
+				return Homography3x3{};
+			if (!std::isfinite(sx) || !std::isfinite(sy) || sx <= 1e-4 || sy <= 1e-4 ||
+			    (std::fabs(sx - 1.0) <= 1e-6 && std::fabs(sy - 1.0) <= 1e-6))
+			{
+				return hNat;
+			}
+			const double ax = 0.5 * (sx - 1.0);
+			const double ay = 0.5 * (sy - 1.0);
+			const double invSx = 1.0 / sx;
+			const double invSy = 1.0 / sy;
+			const double bx = 0.5 * (invSx - 1.0);
+			const double by = 0.5 * (invSy - 1.0);
+			const double A[9] = { sx, 0.0, ax, 0.0, sy, ay, 0.0, 0.0, 1.0 };
+			const double Ainv[9] = { invSx, 0.0, bx, 0.0, invSy, by, 0.0, 0.0, 1.0 };
+			double tmp[9] = {};
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					tmp[r * 3 + c] = hNat.h[r * 3 + 0] * Ainv[0 * 3 + c] + hNat.h[r * 3 + 1] * Ainv[1 * 3 + c] + hNat.h[r * 3 + 2] * Ainv[2 * 3 + c];
+			double M[9] = {};
+			for (int r = 0; r < 3; ++r)
+				for (int c = 0; c < 3; ++c)
+					M[r * 3 + c] = A[r * 3 + 0] * tmp[0 * 3 + c] + A[r * 3 + 1] * tmp[1 * 3 + c] + A[r * 3 + 2] * tmp[2 * 3 + c];
+			if (!std::isfinite(M[8]) || std::fabs(M[8]) <= kSolveNumericalFloor)
+				return Homography3x3{};
+			Homography3x3 out;
+			for (int i = 0; i < 9; ++i)
+			{
+				out.h[i] = M[i] / M[8];
+				if (!std::isfinite(out.h[i]))
+					return Homography3x3{};
+			}
+			out.h[8] = 1.0;
+			out.valid = true;
+			return out;
+		}
+
+		bool ResolveTdPairCamera(
+			Vpv::Skeleton::IExternalDemand* demand,
+			const void* host,
+			uint64_t pairFrom,
+			uint64_t pairTo,
+			bool forward,
+			const ActiveRect& nativeAr,
+			double scaleX,
+			double scaleY,
+			Homography3x3& outH)
+		{
+			outH = Homography3x3{};
+			if (demand == nullptr || host == nullptr || pairTo == 0u)
+				return false;
+			const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(host, pairTo);
+			if (!fm.Valid())
+				return false;
+			auto pairMatches = [pairFrom, pairTo](const CameraModel::CameraMotion& m) -> bool {
+				return (m.pairFrom == 0u && m.pairTo == 0u && m.seq == pairTo) ||
+				       (m.pairFrom == pairFrom && m.pairTo == pairTo);
+			};
+			CameraModel::CameraMotion cm{};
+			bool decoded = false;
+			const VpSkeleton::AcquireResult p9 = fm.memo->Acquire(VpSkeleton::kP9CameraSmoothed, pairTo, VpSkeleton::AcquireForm::Cpu);
+			if (p9.Ok() && p9.cpu != nullptr && p9.cpuBytes > 0u &&
+			    CameraLink::DecodeSmoothedPod(p9.cpu, p9.cpuBytes, cm) && pairMatches(cm))
+			{
+				decoded = true;
+			}
+			else
+			{
+				const VpSkeleton::AcquireResult p7 = fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				if (p7.Ok() && p7.cpu != nullptr && p7.cpuBytes > 0u &&
+				    CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, cm, /*withBlocks=*/false) && pairMatches(cm))
+				{
+					decoded = true;
+				}
+			}
+			if (!decoded || !cm.valid || !CameraModel::ReasonUsable(cm.reason))
+				return false;
+			if (cm.smoothed && cm.smoothedParams.type != CameraModel::ModelType::None)
+				cm.params = cm.smoothedParams;
+			const Homography3x3 hNat = forward
+				? ForwardStepHomographyFromCamera(cm, nativeAr)
+				: StepHomographyFromCamera(cm, nativeAr);
+			if (!hNat.valid)
+				return false;
+			outH = ScaleHomographyForRebase(hNat, scaleX, scaleY);
+			return outH.valid;
+		}
+
+		FaceMaskCellsResult OffsetCropLocalFaceMaskToFullPlane(
+			const FaceMask::View& cropFaceView,
+			const TdCellGrid& fullGrid,
+			bool faceWanted,
+			StandInRegistry* standIns,
+			float cropOriginX,
+			float cropOriginY,
+			int cropW,
+			int cropH)
+		{
+			const TdCellGrid cropGrid = TdCellGrid::ForFrame(cropW, cropH);
+			FaceMaskCellsResult cropRes = FaceMaskCellsFrom(cropFaceView, cropGrid, faceWanted, nullptr);
+			if (!cropRes.produced || !fullGrid.Valid() || !cropGrid.Valid())
+				return FaceMaskCellsFrom(cropFaceView, fullGrid, faceWanted, standIns);
+			FaceMaskCellsResult out;
+			out.produced = true;
+			out.detectorRan = cropFaceView.DetectorRan();
+			out.faces = cropFaceView.FaceCount();
+			out.mask.cellsW = fullGrid.cellsW;
+			out.mask.cellsH = fullGrid.cellsH;
+			out.mask.cells.assign(fullGrid.Cells(), uint8_t(0));
+			const int ox = std::isfinite(cropOriginX) ? (std::max)(0, static_cast<int>(std::floor(cropOriginX))) : 0;
+			const int oy = std::isfinite(cropOriginY) ? (std::max)(0, static_cast<int>(std::floor(cropOriginY))) : 0;
+			const int cellEdge = QualityPattern::kBlockGridCellEdge;
+			const uint8_t* cropCells = cropFaceView.Valid() ? cropFaceView.Cells() : nullptr;
+			const int sw = cropFaceView.grid.CellsW();
+			const int sh = cropFaceView.grid.CellsH();
+			for (int cy = 0; cy < fullGrid.cellsH; ++cy)
+			{
+				const int py0 = cy * cellEdge;
+				const int py1 = py0 + cellEdge;
+				const int ly0 = (std::max)(0, py0 - oy);
+				const int ly1 = (std::min)(cropH, py1 - oy);
+				if (ly1 <= ly0)
+					continue;
+				for (int cx = 0; cx < fullGrid.cellsW; ++cx)
+				{
+					const int px0 = cx * cellEdge;
+					const int px1 = px0 + cellEdge;
+					const int lx0 = (std::max)(0, px0 - ox);
+					const int lx1 = (std::min)(cropW, px1 - ox);
+					if (lx1 <= lx0)
+						continue;
+					bool hit = false;
+					if (cropCells != nullptr && sw > 0 && sh > 0)
+					{
+						const int sx0 = (std::max)(0, (std::min)(sw - 1, lx0 / FaceMask::kCellPx));
+						const int sx1 = (std::max)(sx0, (std::min)(sw - 1, (lx1 - 1) / FaceMask::kCellPx));
+						const int sy0 = (std::max)(0, (std::min)(sh - 1, ly0 / FaceMask::kCellPx));
+						const int sy1 = (std::max)(sy0, (std::min)(sh - 1, (ly1 - 1) / FaceMask::kCellPx));
+						for (int sy = sy0; sy <= sy1 && !hit; ++sy)
+							for (int sx = sx0; sx <= sx1 && !hit; ++sx)
+								hit = (cropCells[static_cast<size_t>(sy) * static_cast<size_t>(sw) + static_cast<size_t>(sx)] >= kFaceCellMaskedU8);
+					}
+					else
+					{
+						const int lcx0 = lx0 / cellEdge;
+						const int lcx1 = (std::min)(cropGrid.cellsW - 1, (lx1 - 1) / cellEdge);
+						const int lcy0 = ly0 / cellEdge;
+						const int lcy1 = (std::min)(cropGrid.cellsH - 1, (ly1 - 1) / cellEdge);
+						for (int lcy = lcy0; lcy <= lcy1 && !hit; ++lcy)
+							for (int lcx = lcx0; lcx <= lcx1 && !hit; ++lcx)
+								hit = (cropRes.mask.cells[static_cast<size_t>(lcy) * static_cast<size_t>(cropGrid.cellsW) + static_cast<size_t>(lcx)] != 0u);
+					}
+					if (hit)
+						out.mask.cells[static_cast<size_t>(cy) * static_cast<size_t>(fullGrid.cellsW) + static_cast<size_t>(cx)] = 1u;
+				}
+			}
+			out.note = out.faces > 0
+				? "face mask: " + std::to_string(out.faces) + " face(s), " + std::to_string(out.mask.Count()) + " cells masked"
+				: std::string("face mask: no face found");
+			if (out.faces > 0 && standIns != nullptr)
+				standIns->Engage(StandInKind::FaceNonRigidMask, out.note.c_str());
+			return out;
+		}
+
+		FocusCellsResult OffsetCropLocalFocusToFullPlane(
+			const FocusMap::Geometry& cropGeom,
+			const uint8_t* focusData,
+			size_t focusBytes,
+			const TdCellGrid& fullGrid,
+			StandInRegistry* standIns,
+			float cropOriginX,
+			float cropOriginY,
+			int cropW,
+			int cropH)
+		{
+			const TdCellGrid cropGrid = TdCellGrid::ForFrame(cropW, cropH);
+			FocusCellsResult cropRes = FocusCellsFrom(cropGeom, focusData, focusBytes, cropGrid, standIns);
+			if (!cropRes.produced || !fullGrid.Valid() || !cropGrid.Valid())
+				return FocusCellsFrom(cropGeom, focusData, focusBytes, fullGrid, standIns);
+			FocusCellsResult out;
+			out.produced = true;
+			out.focusChange.cellsW = fullGrid.cellsW;
+			out.focusChange.cellsH = fullGrid.cellsH;
+			out.focusChange.cells.assign(fullGrid.Cells(), uint8_t(0));
+			out.inFocusConf.assign(fullGrid.Cells(), 1.0);
+			const int ox = std::isfinite(cropOriginX) ? (std::max)(0, static_cast<int>(std::floor(cropOriginX))) : 0;
+			const int oy = std::isfinite(cropOriginY) ? (std::max)(0, static_cast<int>(std::floor(cropOriginY))) : 0;
+			const int cellEdge = QualityPattern::kBlockGridCellEdge;
+			size_t changedCount = 0;
+			for (int cy = 0; cy < fullGrid.cellsH; ++cy)
+			{
+				const int py0 = cy * cellEdge;
+				const int py1 = py0 + cellEdge;
+				const int ly0 = (std::max)(0, py0 - oy);
+				const int ly1 = (std::min)(cropH, py1 - oy);
+				if (ly1 <= ly0)
+					continue;
+				const int lcy0 = ly0 / cellEdge;
+				const int lcy1 = (std::min)(cropGrid.cellsH - 1, (ly1 - 1) / cellEdge);
+				for (int cx = 0; cx < fullGrid.cellsW; ++cx)
+				{
+					const int px0 = cx * cellEdge;
+					const int px1 = px0 + cellEdge;
+					const int lx0 = (std::max)(0, px0 - ox);
+					const int lx1 = (std::min)(cropW, px1 - ox);
+					if (lx1 <= lx0)
+						continue;
+					const int lcx0 = lx0 / cellEdge;
+					const int lcx1 = (std::min)(cropGrid.cellsW - 1, (lx1 - 1) / cellEdge);
+					uint8_t chg = 0u;
+					double minConf = 1.0;
+					for (int lcy = lcy0; lcy <= lcy1; ++lcy)
+					{
+						for (int lcx = lcx0; lcx <= lcx1; ++lcx)
+						{
+							const size_t li = static_cast<size_t>(lcy) * static_cast<size_t>(cropGrid.cellsW) + static_cast<size_t>(lcx);
+							if (li < cropRes.focusChange.cells.size() && cropRes.focusChange.cells[li] != 0u)
+								chg = 1u;
+							if (li < cropRes.inFocusConf.size())
+								minConf = (std::min)(minConf, cropRes.inFocusConf[li]);
+						}
+					}
+					const size_t fi = static_cast<size_t>(cy) * static_cast<size_t>(fullGrid.cellsW) + static_cast<size_t>(cx);
+					out.focusChange.cells[fi] = chg;
+					out.inFocusConf[fi] = minConf;
+					if (chg != 0u)
+						++changedCount;
+				}
+			}
+			out.note = "focus map: " + std::to_string(changedCount) + " focus-change cells";
+			return out;
+		}
+
+		struct ResampledCellMasks
+		{
+			std::vector<uint8_t> faceMask;
+			std::vector<uint8_t> focusChange;
+			std::vector<double> inFocusConf;
+			std::vector<uint8_t> fastObjectMask;
+			const std::vector<uint8_t>* facePtr = nullptr;
+			const std::vector<uint8_t>* focusChangePtr = nullptr;
+			const std::vector<double>* inFocusConfPtr = nullptr;
+			const std::vector<uint8_t>* fastObjPtr = nullptr;
+		};
+
+		void BuildTargetCellMasks(
+			const TdHostFrameInput& in,
+			int targetW,
+			int targetH,
+			int cellPx,
+			ResampledCellMasks& out)
+		{
+			out = ResampledCellMasks{};
+			if (targetW <= 0 || targetH <= 0 || cellPx <= 0)
+				return;
+			const int dstCW = (targetW + cellPx - 1) / cellPx;
+			const int dstCH = (targetH + cellPx - 1) / cellPx;
+			const size_t dstCells = static_cast<size_t>(dstCW) * static_cast<size_t>(dstCH);
+			if (in.grid.cellsW == dstCW && in.grid.cellsH == dstCH)
+			{
+				out.facePtr = (in.hasFaceMask && in.faceMask.cells.size() == dstCells) ? &in.faceMask.cells : nullptr;
+				out.focusChangePtr = (in.hasFocus && in.focusChange.cells.size() == dstCells) ? &in.focusChange.cells : nullptr;
+				out.inFocusConfPtr = (in.hasFocus && in.inFocusConf.size() == dstCells) ? &in.inFocusConf : nullptr;
+				out.fastObjPtr = (in.hasFastObjectMask && in.fastObjectMask.cells.size() == dstCells) ? &in.fastObjectMask.cells : nullptr;
+				return;
+			}
+			if (!in.grid.Valid() || in.width <= 0 || in.height <= 0)
+				return;
+			const int srcCW = in.grid.cellsW;
+			const int srcCH = in.grid.cellsH;
+			const size_t srcCells = in.grid.Cells();
+			const int srcCellPx = QualityPattern::kBlockGridCellEdge;
+			const bool sliceActiveCrop = (in.activeWidth > 0 && in.activeHeight > 0) &&
+				(targetW == in.activeWidth && targetH == in.activeHeight) &&
+				(in.activeWidth != in.width || in.activeHeight != in.height);
+			const double offX = sliceActiveCrop && std::isfinite(in.cropOriginX) ? static_cast<double>(in.cropOriginX) : 0.0;
+			const double offY = sliceActiveCrop && std::isfinite(in.cropOriginY) ? static_cast<double>(in.cropOriginY) : 0.0;
+			const double sx = sliceActiveCrop ? 1.0 : (static_cast<double>(in.width) / static_cast<double>(targetW));
+			const double sy = sliceActiveCrop ? 1.0 : (static_cast<double>(in.height) / static_cast<double>(targetH));
+			const bool doFace = in.hasFaceMask && in.faceMask.cells.size() == srcCells;
+			const bool doFocus = in.hasFocus && in.focusChange.cells.size() == srcCells;
+			const bool doConf = in.hasFocus && in.inFocusConf.size() == srcCells;
+			const bool doFast = in.hasFastObjectMask && in.fastObjectMask.cells.size() == srcCells;
+			if (!doFace && !doFocus && !doConf && !doFast)
+				return;
+			if (doFace) out.faceMask.assign(dstCells, uint8_t(0));
+			if (doFocus) out.focusChange.assign(dstCells, uint8_t(0));
+			if (doConf) out.inFocusConf.assign(dstCells, 1.0);
+			if (doFast) out.fastObjectMask.assign(dstCells, uint8_t(0));
+			for (int tcy = 0; tcy < dstCH; ++tcy)
+			{
+				const double py0 = offY + static_cast<double>(tcy * cellPx) * sy;
+				const double py1 = offY + static_cast<double>((std::min)(targetH, (tcy + 1) * cellPx)) * sy;
+				const int scy0 = (std::max)(0, (std::min)(srcCH - 1, static_cast<int>(std::floor(py0 / srcCellPx))));
+				const int scy1 = (std::max)(scy0, (std::min)(srcCH - 1, static_cast<int>(std::floor((std::max)(py0, py1 - 1e-4) / srcCellPx))));
+				for (int tcx = 0; tcx < dstCW; ++tcx)
+				{
+					const double px0 = offX + static_cast<double>(tcx * cellPx) * sx;
+					const double px1 = offX + static_cast<double>((std::min)(targetW, (tcx + 1) * cellPx)) * sx;
+					const int scx0 = (std::max)(0, (std::min)(srcCW - 1, static_cast<int>(std::floor(px0 / srcCellPx))));
+					const int scx1 = (std::max)(scx0, (std::min)(srcCW - 1, static_cast<int>(std::floor((std::max)(px0, px1 - 1e-4) / srcCellPx))));
+					const size_t di = static_cast<size_t>(tcy) * static_cast<size_t>(dstCW) + static_cast<size_t>(tcx);
+					for (int scy = scy0; scy <= scy1; ++scy)
+					{
+						for (int scx = scx0; scx <= scx1; ++scx)
+						{
+							const size_t si = static_cast<size_t>(scy) * static_cast<size_t>(srcCW) + static_cast<size_t>(scx);
+							if (doFace && in.faceMask.cells[si] > out.faceMask[di])
+								out.faceMask[di] = in.faceMask.cells[si];
+							if (doFocus && in.focusChange.cells[si] > out.focusChange[di])
+								out.focusChange[di] = in.focusChange.cells[si];
+							if (doConf && in.inFocusConf[si] < out.inFocusConf[di])
+								out.inFocusConf[di] = in.inFocusConf[si];
+							if (doFast && in.fastObjectMask.cells[si] > out.fastObjectMask[di])
+								out.fastObjectMask[di] = in.fastObjectMask.cells[si];
+						}
+					}
+				}
+			}
+			if (doFace) out.facePtr = &out.faceMask;
+			if (doFocus) out.focusChangePtr = &out.focusChange;
+			if (doConf) out.inFocusConfPtr = &out.inFocusConf;
+			if (doFast) out.fastObjPtr = &out.fastObjectMask;
+		}
+
+		void PopulateFrameInputForSeq(
+			const TdHostConnection::Frame& f,
+			uint64_t targetSeq,
+			ITdSharedProducts* products,
+			bool faceWanted,
+			StandInRegistry* standIns,
+			TdHostFrameInput& outInput,
+			size_t* outFastObjCells,
+			std::string* outFocusNote,
+			std::string* outFaceNote,
+			bool* outCodingValid,
+			QualityPattern::View* outQpView,
+			bool* outQpCausal)
+		{
+			using VpUnit::CodingEvidence::SummaryEntry;
+			outInput = TdHostFrameInput();
+			const int planeW = (f.sourceWidth > 0) ? f.sourceWidth : f.width;
+			const int planeH = (f.sourceHeight > 0) ? f.sourceHeight : f.height;
+			outInput.seq = targetSeq;
+			outInput.width = planeW;
+			outInput.height = planeH;
+			outInput.sourceWidth = planeW;
+			outInput.sourceHeight = planeH;
+			outInput.activeWidth = f.width;
+			outInput.activeHeight = f.height;
+			outInput.cropOriginX = std::isfinite(f.cropOriginX) ? f.cropOriginX : 0.0f;
+			outInput.cropOriginY = std::isfinite(f.cropOriginY) ? f.cropOriginY : 0.0f;
+			outInput.grid = TdCellGrid::ForFrame(planeW, planeH);
+
+			QualityPattern::Record rec;
+			std::memset(&rec, 0, sizeof(rec));
+			bool causal = false;
+			const bool haveRec = products != nullptr && products->ReadP15(targetSeq, rec, causal);
+			const QualityPattern::View view = QualityPattern::Read(haveRec ? &rec : nullptr, causal);
+			outInput.role = FrameRoleInputFromView(view, standIns, haveRec ? &rec : nullptr);
+			if (outQpView != nullptr) *outQpView = view;
+			if (outQpCausal != nullptr) *outQpCausal = causal;
+
+			SummaryEntry cur, prev1, prev2;
+			const bool haveCur = products != nullptr && products->ReadP16(targetSeq, cur);
+			const bool havePrev1 = haveCur && targetSeq >= 1u && products->ReadP16(targetSeq - 1u, prev1);
+			const bool havePrev2 = haveCur && targetSeq >= 2u && products->ReadP16(targetSeq - 2u, prev2);
+			const SharedCodingGridSource grid(haveCur ? &cur : nullptr, havePrev1 ? &prev1 : nullptr, havePrev2 ? &prev2 : nullptr);
+			outInput.codingGrid = grid.Measure(nullptr, nullptr, nullptr, planeW, planeH, haveCur ? cur.sourceBits : 0, standIns);
+			if (outCodingValid != nullptr) *outCodingValid = (haveCur && !cur.missing);
+			const int effP16Bits = (haveCur && cur.sourceBits > 0) ? static_cast<int>(cur.sourceBits) : 10;
+			const double forensicStep10 = haveRec ? static_cast<double>(rec.QuantStepCodes()) : 1.0;
+			outInput.forensicStep10 = forensicStep10;
+			outInput.p16SourceBits = (haveCur && cur.sourceBits > 0) ? static_cast<int>(cur.sourceBits) : 0;
+			const double baseLsbStep = DepthScale(effP16Bits) * (std::max)(1.0, forensicStep10);
+			if ((outInput.codingGrid.valid && outInput.codingGrid.stepMean > DepthScale(effP16Bits)) || forensicStep10 > 1.05)
+			{
+				outInput.hasStepPrior = true;
+				outInput.estimatedStepDelta = (outInput.codingGrid.valid && outInput.codingGrid.stepMean > baseLsbStep)
+					? outInput.codingGrid.stepMean : baseLsbStep;
+				if (standIns != nullptr)
+					standIns->Clear(StandInKind::StepPriorDefault);
+			}
+			else
+			{
+				outInput.hasStepPrior = false;
+				outInput.estimatedStepDelta = 0.0;
+			}
+
+			std::vector<uint8_t> faceBytes;
+			FaceMask::View faceView;
+			bool faceGridResolved = false;
+			if (faceWanted && products != nullptr && products->ReadFace(targetSeq, faceBytes))
+			{
+				faceView.data = faceBytes.data();
+				faceView.bytes = faceBytes.size();
+				int faceRasterW = 0;
+				int faceRasterH = 0;
+				(void)products->ReadFaceRaster(targetSeq, faceRasterW, faceRasterH);
+				if (faceRasterW > 0 && faceRasterH > 0)
+				{
+					faceGridResolved = ResolveFaceGrid(faceBytes, faceRasterW, faceRasterH, f.width, f.height, faceView.grid);
+				}
+				else
+				{
+					if (f.sourceWidth > 0 && f.sourceHeight > 0)
+						faceGridResolved = ResolveFaceGrid(faceBytes, 0, 0, f.sourceWidth, f.sourceHeight, faceView.grid);
+					if (!faceGridResolved)
+						faceGridResolved = ResolveFaceGrid(faceBytes, 0, 0, f.width, f.height, faceView.grid);
+				}
+			}
+			const bool fullPlaneGrid = (f.sourceWidth > 0 && f.sourceHeight > 0);
+			const bool activeCropOffset = (f.width > 0 && f.height > 0) &&
+				(f.width != planeW || f.height != planeH ||
+				 (std::isfinite(f.cropOriginX) && f.cropOriginX > 0.0f) ||
+				 (std::isfinite(f.cropOriginY) && f.cropOriginY > 0.0f));
+			FaceMaskCellsResult face;
+			if (fullPlaneGrid && faceGridResolved && faceView.grid.width == planeW && faceView.grid.height == planeH)
+			{
+				face = FaceMaskCellsFrom(faceView, outInput.grid, faceWanted, standIns);
+			}
+			else if (fullPlaneGrid && faceGridResolved && activeCropOffset &&
+			         faceView.grid.width == f.width && faceView.grid.height == f.height)
+			{
+				face = OffsetCropLocalFaceMaskToFullPlane(
+					faceView, outInput.grid, faceWanted, standIns, f.cropOriginX, f.cropOriginY, f.width, f.height);
+			}
+			else
+			{
+				face = FaceMaskCellsFrom(faceView, outInput.grid, faceWanted, standIns,
+					f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
+			}
+			outInput.hasFaceMask = face.produced;
+			outInput.faceMask = face.mask;
+			if (outFaceNote != nullptr) *outFaceNote = face.note;
+
+			std::vector<uint8_t> focusBytes;
+			const bool haveFocus = products != nullptr && planeW > 0 && planeH > 0 && products->ReadFocus(targetSeq, focusBytes);
+			int focusRasterW = 0;
+			int focusRasterH = 0;
+			if (haveFocus)
+				(void)products->ReadFocusRaster(targetSeq, focusRasterW, focusRasterH);
+			const FocusMap::Geometry geometry = haveFocus
+				? ResolveFocusGeometry(focusBytes.size(), focusRasterW, focusRasterH, f.sourceWidth, f.sourceHeight,
+					faceGridResolved ? &faceView.grid : nullptr, f.width, f.height)
+				: FocusMap::Geometry::Make((std::max)(planeW, 0), (std::max)(planeH, 0));
+			FocusCellsResult focus;
+			if (fullPlaneGrid && haveFocus && geometry.width == planeW && geometry.height == planeH)
+			{
+				focus = FocusCellsFrom(geometry, focusBytes.data(), focusBytes.size(), outInput.grid, standIns);
+			}
+			else if (fullPlaneGrid && haveFocus && activeCropOffset &&
+			         geometry.width == f.width && geometry.height == f.height)
+			{
+				focus = OffsetCropLocalFocusToFullPlane(
+					geometry, focusBytes.data(), focusBytes.size(), outInput.grid, standIns,
+					f.cropOriginX, f.cropOriginY, f.width, f.height);
+			}
+			else
+			{
+				focus = FocusCellsFrom(geometry, haveFocus ? focusBytes.data() : nullptr, haveFocus ? focusBytes.size() : 0,
+					outInput.grid, standIns, f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
+			}
+			outInput.hasFocus = focus.produced;
+			outInput.focusChange = focus.focusChange;
+			outInput.inFocusConf = focus.inFocusConf;
+			if (outFocusNote != nullptr) *outFocusNote = focus.note;
+
+			size_t fastObjProtectedCells = 0;
+			if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
+				f.fastObjects->frameIndex == targetSeq && outInput.grid.Valid())
+			{
+				const float cropX = (!fullPlaneGrid && std::isfinite(f.cropOriginX)) ? f.cropOriginX : 0.0f;
+				const float cropY = (!fullPlaneGrid && std::isfinite(f.cropOriginY)) ? f.cropOriginY : 0.0f;
+				const float cellPxX = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+				const float cellPxY = static_cast<float>(QualityPattern::kBlockGridCellEdge);
+				const float cellHalfDiag = 0.5f * std::hypot(cellPxX, cellPxY);
+				const uint32_t trackCount = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound
+				CellMask foMask;
+				for (uint32_t ti = 0; ti < trackCount; ++ti)
+				{
+					const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
+					if (!FastObjects::IsProtectableTrack(trk))
+						continue;
+					if (!std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
+						!std::isfinite(trk.radiusPx) || !std::isfinite(trk.posSigmaPx))
+						continue;
+					const bool hasCap = std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f &&
+						std::isfinite(trk.disocclusionCapsule.x0) && std::isfinite(trk.disocclusionCapsule.y0) &&
+						std::isfinite(trk.disocclusionCapsule.x1) && std::isfinite(trk.disocclusionCapsule.y1);
+					if (trk.hasImpulse && (!std::isfinite(trk.impulseX) || !std::isfinite(trk.impulseY)))
+						continue;
+					if (foMask.cells.empty())
+					{
+						foMask.cellsW = outInput.grid.cellsW;
+						foMask.cellsH = outInput.grid.cellsH;
+						foMask.cells.assign(outInput.grid.Cells(), uint8_t(0));
+					}
+					const float d = 2.0f + 3.0f * (std::max)(trk.posSigmaPx, 0.0f) + cellHalfDiag;
+					const float r = (std::max)(trk.radiusPx, 1.0f);
+					const float capR = hasCap ? (std::max)(trk.disocclusionCapsule.radiusPx, r) : r;
+					float minX = trk.cx - r - d;
+					float maxX = trk.cx + r + d;
+					float minY = trk.cy - r - d;
+					float maxY = trk.cy + r + d;
+					if (hasCap)
+					{
+						minX = (std::min)(minX, (std::min)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) - capR - d);
+						maxX = (std::max)(maxX, (std::max)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) + capR + d);
+						minY = (std::min)(minY, (std::min)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) - capR - d);
+						maxY = (std::max)(maxY, (std::max)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) + capR + d);
+					}
+					if (trk.hasImpulse)
+					{
+						minX = (std::min)(minX, trk.impulseX - capR - d);
+						maxX = (std::max)(maxX, trk.impulseX + capR + d);
+						minY = (std::min)(minY, trk.impulseY - capR - d);
+						maxY = (std::max)(maxY, trk.impulseY + capR + d);
+						if (std::isfinite(trk.vx) && std::isfinite(trk.vy))
+						{
+							minX = (std::min)(minX, trk.cx + trk.vx - capR - d);
+							maxX = (std::max)(maxX, trk.cx + trk.vx + capR + d);
+							minY = (std::min)(minY, trk.cy + trk.vy - capR - d);
+							maxY = (std::max)(maxY, trk.cy + trk.vy + capR + d);
+						}
+					}
+					if (trk.hasBackVector && std::isfinite(trk.backVx) && std::isfinite(trk.backVy))
+					{
+						minX = (std::min)(minX, trk.cx - trk.backVx - r - d);
+						maxX = (std::max)(maxX, trk.cx - trk.backVx + r + d);
+						minY = (std::min)(minY, trk.cy - trk.backVy - r - d);
+						maxY = (std::max)(maxY, trk.cy - trk.backVy + r + d);
+					}
+					if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > r)
+					{
+						const float halfStrk = 0.5f * trk.streakLenPx;
+						minX = (std::min)(minX, trk.cx - halfStrk - r - d);
+						maxX = (std::max)(maxX, trk.cx + halfStrk + r + d);
+						minY = (std::min)(minY, trk.cy - halfStrk - r - d);
+						maxY = (std::max)(maxY, trk.cy + halfStrk + r + d);
+					}
+					if (!trk.maskBox.Empty())
+					{
+						minX = (std::min)(minX, static_cast<float>(trk.maskBox.left) - d);
+						maxX = (std::max)(maxX, static_cast<float>(trk.maskBox.right) + d);
+						minY = (std::min)(minY, static_cast<float>(trk.maskBox.top) - d);
+						maxY = (std::max)(maxY, static_cast<float>(trk.maskBox.bottom) + d);
+					}
+					const int cx0 = (std::max)(0, static_cast<int>(std::floor((minX - cropX) / cellPxX)));
+					const int cy0 = (std::max)(0, static_cast<int>(std::floor((minY - cropY) / cellPxY)));
+					const int cx1 = (std::min)(outInput.grid.cellsW - 1, static_cast<int>(std::floor((maxX - cropX) / cellPxX)));
+					const int cy1 = (std::min)(outInput.grid.cellsH - 1, static_cast<int>(std::floor((maxY - cropY) / cellPxY)));
+					for (int cy = cy0; cy <= cy1; ++cy)
+					{
+						const float py = cropY + (static_cast<float>(cy) + 0.5f) * cellPxY;
+						for (int cx = cx0; cx <= cx1; ++cx)
+						{
+							const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(outInput.grid.cellsW) + static_cast<size_t>(cx);
+							if (foMask.cells[idx] != 0u)
+								continue;
+							const float px = cropX + (static_cast<float>(cx) + 0.5f) * cellPxX;
+							if (FastObjects::IsProtectedForTemporalDetail(*f.fastObjects, px, py, 2.0f + cellHalfDiag))
+							{
+								foMask.cells[idx] = 1u;
+								++fastObjProtectedCells;
+							}
+						}
+					}
+				}
+				if (fastObjProtectedCells > 0u)
+				{
+					outInput.hasFastObjectMask = true;
+					outInput.fastObjectMask = std::move(foMask);
+					if (standIns != nullptr)
+						standIns->Engage(StandInKind::FastObjectMaskActive, "fast objects: protecting moving ball cells");
+				}
+			}
+			if (outFastObjCells != nullptr)
+				*outFastObjCells = fastObjProtectedCells;
+		}
 
 		// Late-carry output apply: out_plane_y = unclipped (recY + u_fade_keep * lcDelta) * u_code_unit.
 		const char* const kShaderApplyLateCarryBody = R"GLSL(
@@ -286,6 +1100,159 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 )GLSL";
 	}
 
+	std::vector<uint8_t> RemapCellMaskToTargetGrid(
+		const std::vector<uint8_t>& activeMask,
+		const TdCellGrid& activeGrid,
+		int activeWidth,
+		int activeHeight,
+		float cropOriginX,
+		float cropOriginY,
+		int targetCellsW,
+		int targetCellsH,
+		int targetCellPx,
+		double factorX,
+		double factorY)
+	{
+		if (targetCellsW <= 0 || targetCellsH <= 0)
+			return {};
+		const size_t nTarget = static_cast<size_t>(targetCellsW) * static_cast<size_t>(targetCellsH);
+		std::vector<uint8_t> out(nTarget, uint8_t(0));
+		if (!activeGrid.Valid() || activeMask.size() != activeGrid.Cells() ||
+			activeWidth <= 0 || activeHeight <= 0 || targetCellPx <= 0)
+		{
+			return out;
+		}
+		const double fx = (std::isfinite(factorX) && factorX > 1e-4) ? factorX : 1.0;
+		const double fy = (std::isfinite(factorY) && factorY > 1e-4) ? factorY : 1.0;
+		const double cxOff = std::isfinite(cropOriginX) ? static_cast<double>(cropOriginX) : 0.0;
+		const double cyOff = std::isfinite(cropOriginY) ? static_cast<double>(cropOriginY) : 0.0;
+		const double srcCellPx = static_cast<double>(QualityPattern::kBlockGridCellEdge);
+		const bool downscaleBox = (fx < 1.0 - 1e-4) || (fy < 1.0 - 1e-4);
+		for (int ty = 0; ty < targetCellsH; ++ty)
+		{
+			for (int tx = 0; tx < targetCellsW; ++tx)
+			{
+				const size_t tIdx = static_cast<size_t>(ty) * static_cast<size_t>(targetCellsW) + static_cast<size_t>(tx);
+				if (!downscaleBox)
+				{
+					const double actX = ((static_cast<double>(tx) + 0.5) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double actY = ((static_cast<double>(ty) + 0.5) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					if (actX < 0.0 || actX >= static_cast<double>(activeWidth) ||
+						actY < 0.0 || actY >= static_cast<double>(activeHeight))
+					{
+						continue;
+					}
+					const int ax = (std::max)(0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor(actX / srcCellPx))));
+					const int ay = (std::max)(0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor(actY / srcCellPx))));
+					out[tIdx] = activeMask[static_cast<size_t>(ay) * static_cast<size_t>(activeGrid.cellsW) + static_cast<size_t>(ax)];
+				}
+				else
+				{
+					const double bx0 = (static_cast<double>(tx) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double bx1 = (static_cast<double>(tx + 1) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double by0 = (static_cast<double>(ty) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					const double by1 = (static_cast<double>(ty + 1) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					const double ix0 = (std::max)(0.0, bx0);
+					const double ix1 = (std::min)(static_cast<double>(activeWidth), bx1);
+					const double iy0 = (std::max)(0.0, by0);
+					const double iy1 = (std::min)(static_cast<double>(activeHeight), by1);
+					if (!(ix1 > ix0 && iy1 > iy0))
+						continue;
+					const int ax0 = (std::max)(0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor(ix0 / srcCellPx))));
+					const int ax1 = (std::max)(ax0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor((ix1 - 1e-6) / srcCellPx))));
+					const int ay0 = (std::max)(0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor(iy0 / srcCellPx))));
+					const int ay1 = (std::max)(ay0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor((iy1 - 1e-6) / srcCellPx))));
+					uint8_t mv = 0u;
+					for (int ay = ay0; ay <= ay1; ++ay)
+						for (int ax = ax0; ax <= ax1; ++ax)
+							mv = (std::max)(mv, activeMask[static_cast<size_t>(ay) * static_cast<size_t>(activeGrid.cellsW) + static_cast<size_t>(ax)]);
+					out[tIdx] = mv;
+				}
+			}
+		}
+		return out;
+	}
+
+	std::vector<double> RemapFocusConfToTargetGrid(
+		const std::vector<double>& activeConf,
+		const TdCellGrid& activeGrid,
+		int activeWidth,
+		int activeHeight,
+		float cropOriginX,
+		float cropOriginY,
+		int targetCellsW,
+		int targetCellsH,
+		int targetCellPx,
+		double factorX,
+		double factorY)
+	{
+		if (targetCellsW <= 0 || targetCellsH <= 0)
+			return {};
+		const size_t nTarget = static_cast<size_t>(targetCellsW) * static_cast<size_t>(targetCellsH);
+		std::vector<double> out(nTarget, 1.0);
+		if (!activeGrid.Valid() || activeConf.size() != activeGrid.Cells() ||
+			activeWidth <= 0 || activeHeight <= 0 || targetCellPx <= 0)
+		{
+			return out;
+		}
+		const double fx = (std::isfinite(factorX) && factorX > 1e-4) ? factorX : 1.0;
+		const double fy = (std::isfinite(factorY) && factorY > 1e-4) ? factorY : 1.0;
+		const double cxOff = std::isfinite(cropOriginX) ? static_cast<double>(cropOriginX) : 0.0;
+		const double cyOff = std::isfinite(cropOriginY) ? static_cast<double>(cropOriginY) : 0.0;
+		const double srcCellPx = static_cast<double>(QualityPattern::kBlockGridCellEdge);
+		const bool downscaleBox = (fx < 1.0 - 1e-4) || (fy < 1.0 - 1e-4);
+		for (int ty = 0; ty < targetCellsH; ++ty)
+		{
+			for (int tx = 0; tx < targetCellsW; ++tx)
+			{
+				const size_t tIdx = static_cast<size_t>(ty) * static_cast<size_t>(targetCellsW) + static_cast<size_t>(tx);
+				if (!downscaleBox)
+				{
+					const double actX = ((static_cast<double>(tx) + 0.5) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double actY = ((static_cast<double>(ty) + 0.5) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					if (actX < 0.0 || actX >= static_cast<double>(activeWidth) ||
+						actY < 0.0 || actY >= static_cast<double>(activeHeight))
+					{
+						continue;
+					}
+					const int ax = (std::max)(0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor(actX / srcCellPx))));
+					const int ay = (std::max)(0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor(actY / srcCellPx))));
+					const double cv = activeConf[static_cast<size_t>(ay) * static_cast<size_t>(activeGrid.cellsW) + static_cast<size_t>(ax)];
+					out[tIdx] = std::isfinite(cv) ? cv : 1.0;
+				}
+				else
+				{
+					const double bx0 = (static_cast<double>(tx) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double bx1 = (static_cast<double>(tx + 1) * static_cast<double>(targetCellPx)) / fx - cxOff;
+					const double by0 = (static_cast<double>(ty) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					const double by1 = (static_cast<double>(ty + 1) * static_cast<double>(targetCellPx)) / fy - cyOff;
+					const double ix0 = (std::max)(0.0, bx0);
+					const double ix1 = (std::min)(static_cast<double>(activeWidth), bx1);
+					const double iy0 = (std::max)(0.0, by0);
+					const double iy1 = (std::min)(static_cast<double>(activeHeight), by1);
+					if (!(ix1 > ix0 && iy1 > iy0))
+						continue;
+					const int ax0 = (std::max)(0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor(ix0 / srcCellPx))));
+					const int ax1 = (std::max)(ax0, (std::min)(activeGrid.cellsW - 1, static_cast<int>(std::floor((ix1 - 1e-6) / srcCellPx))));
+					const int ay0 = (std::max)(0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor(iy0 / srcCellPx))));
+					const int ay1 = (std::max)(ay0, (std::min)(activeGrid.cellsH - 1, static_cast<int>(std::floor((iy1 - 1e-6) / srcCellPx))));
+					double minConf = 1.0;
+					for (int ay = ay0; ay <= ay1; ++ay)
+					{
+						for (int ax = ax0; ax <= ax1; ++ax)
+						{
+							const double cv = activeConf[static_cast<size_t>(ay) * static_cast<size_t>(activeGrid.cellsW) + static_cast<size_t>(ax)];
+							if (std::isfinite(cv))
+								minConf = (std::min)(minConf, cv);
+						}
+					}
+					out[tIdx] = minConf;
+				}
+			}
+		}
+		return out;
+	}
+
 	struct TdHostConnection::LiveGpuRuntime
 	{
 		struct CodeRingSlot
@@ -297,6 +1264,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			int sourceBits = 0;
 			bool hasClean = false;
 			uint64_t tick = 0;
+			pl_tex srcTex = nullptr;  // source luma texture identity guard (prevents phase/main aliasing)
 			pl_tex codeTex = nullptr; // w x h R32F signal codes (clean when hasClean, else received codes)
 		};
 
@@ -324,18 +1292,31 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		const void* spareHostKey = nullptr;
 		uint64_t sparePrecomputeRuns = 0;
 
-		std::array<CodeRingSlot, Gpu::TdV2GpuEngine::kBandRingSlots> codeRing{};
+		static constexpr size_t kCodeRingSlots = static_cast<size_t>(Gpu::TdV2GpuEngine::kBandRingSlots);
+		std::array<CodeRingSlot, kCodeRingSlots> codeRing{};
 		uint64_t codeRingTick = 0;
+		std::array<uint64_t, 3> protectedCodeSeqs = {
+			Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq
+		};
+		void SetProtectedCodeSeqs(uint64_t s0, uint64_t s1, uint64_t s2 = Gpu::kInvalidBandRingSeq)
+		{
+			protectedCodeSeqs[0] = s0;
+			protectedCodeSeqs[1] = s1;
+			protectedCodeSeqs[2] = s2;
+		}
 		std::array<ChromaHistSlot, 2> chromaHist{};
 		int chromaHistWrite = 0;
 
 		pl_tex motionVecAtlasTex = nullptr;   // 3*cw x ch RGBA32F
 		pl_tex motionMetaAtlasTex = nullptr;  // 3*cw x ch RGBA32F
+		pl_tex prevCpuVecTex = nullptr;       // cw x ch RGBA32F (CPU CellMotionField upload fallback)
+		pl_tex nextCpuVecTex = nullptr;       // cw x ch RGBA32F (CPU CellMotionField upload fallback)
 		pl_tex dummyFieldTex = nullptr;       // 1x1 RGBA32F
 		pl_tex recYScratchTex = nullptr;      // w x h R32F (used when P10 clean split separates recY from cleanY)
 		pl_tex outYCodeTex = nullptr;         // w x h R32F (luma engine / late-carry code output)
 		pl_tex tdDeltaTex = nullptr;          // w x h RG32F (luma engine signed delta output for H4 snapshot)
 		pl_tex curUvCodeTex = nullptr;        // cw x ch RG32F (unpacked received chroma codes)
+		pl_tex cleanUvCodeTex = nullptr;      // cw x ch RG32F (unpacked P10c clean chroma codes)
 		pl_tex codedDeltaTex = nullptr;       // cw x ch RG32F (chroma coded-grid delta output)
 		pl_tex outDelivUvTex = nullptr;       // cw x ch RGBA32F (chroma delivered UV code output)
 		pl_tex wrappedFoMaskTex = nullptr;    // wrapped D3D11 shared FastObjects swept corridor mask (R8_UNORM)
@@ -353,6 +1334,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		Preset reservedPreset = Preset::RealTime;
 		bool reservedNorm16 = false;
 		bool vramDeclared = false;
+		bool arenaExtraDeclared = false;
 		uint64_t lastDispatches = 0;
 		uint64_t lastBandRingHits = 0;
 		uint64_t lastBandRingMisses = 0;
@@ -395,11 +1377,13 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				lateCarry.Reset(gpu);
 			else
 				lateCarry.ForgetGpuHandles();
+			protectedCodeSeqs = { Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq };
 			for (CodeRingSlot& s : codeRing)
 			{
 				s.valid = false;
 				s.seq = Gpu::kInvalidBandRingSeq;
 				s.hasClean = false;
+				s.srcTex = nullptr;
 			}
 			for (ChromaHistSlot& cs : chromaHist)
 			{
@@ -409,22 +1393,68 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			sliceWork.ClearPendingWork();
 		}
 
-		static uint64_t EstimatedBridgePersistentBytes(int w, int h, int cw, int ch)
+		static uint64_t EstimatedLumaBridgePersistentBytes(int w, int h, int cellPx)
 		{
 			if (w <= 0 || h <= 0)
 				return 0;
+			const int effCell = (cellPx > 0) ? cellPx : kCanonicalBlockPx;
 			const uint64_t px = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
-			const uint64_t cpx = (cw > 0 && ch > 0) ? (static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch)) : 0u;
-			const uint64_t mCells = static_cast<uint64_t>((w + kCanonicalBlockPx - 1) / kCanonicalBlockPx) *
-				static_cast<uint64_t>((h + kCanonicalBlockPx - 1) / kCanonicalBlockPx);
-			// 4-slot codeRing (R32F) + recYScratch/outYCode (2x R32F) + tdDelta (RG32F) + 2-slot chromaHist/curUv/codedDelta (4x RG32F)
-			// + outDelivUv (RGBA32F) + motionVec/Meta atlases (2x 3*mCells RGBA32F) + 1 main stage output set (R16 + RG16).
-			return (static_cast<uint64_t>(Gpu::TdV2GpuEngine::kBandRingSlots) + 2u) * px * 4u +
+			const uint64_t mCells = static_cast<uint64_t>((w + effCell - 1) / effCell) *
+				static_cast<uint64_t>((h + effCell - 1) / effCell);
+			return (static_cast<uint64_t>(kCodeRingSlots) + 2u) * px * 4u +
 				px * 8u +
-				4u * cpx * 8u +
-				cpx * 16u +
-				(6u * mCells + 1u) * 16u +
-				px * 2u + cpx * 4u;
+				(12u * mCells + 1u) * 16u +
+				3u * px * 4u;
+		}
+
+		static uint64_t EstimatedChromaBridgePersistentBytes(int cw, int ch)
+		{
+			if (cw <= 0 || ch <= 0)
+				return 0;
+			const uint64_t cpx = static_cast<uint64_t>(cw) * static_cast<uint64_t>(ch);
+			return 5u * cpx * 8u + cpx * 16u + 3u * cpx * 8u;
+		}
+
+		static void ComputeHostVramStepEstimates(
+			int w, int h, int cw, int ch,
+			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub,
+			const Config& cfg,
+			uint64_t& outLumaBytes, uint64_t& outChromaBytes, uint64_t& outLateCarryBytes)
+		{
+			const uint64_t lumaEng = Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
+				w, h, cfg.cellPx, Gpu::Detail::BandStoragePreset(cfg), false, true, false,
+				cfg.enableTwoFrameSameRoleStatsPool, cfg.enableAnchoredCarry, cfg.chromaReuseLumaWeights,
+				cfg.enableRegionTailoring || cfg.enableRegionDeband, cfg.enableBandRingCache, ShouldUseNorm16Bands(cfg),
+				false, cfg.enableAsymmetricBlindC, cfg.enableFocusMapBokehGate);
+			outLumaBytes = lumaEng + EstimatedLumaBridgePersistentBytes(w, h, cfg.cellPx);
+			outChromaBytes = (cw > 0 && ch > 0)
+				? (Gpu::TdV2GpuEngine::EstimatedChromaVramBytesFor(w, h, delivFmt, codedSub) +
+				   EstimatedChromaBridgePersistentBytes(cw, ch))
+				: 0u;
+			outLateCarryBytes = Gpu::TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cfg.cellPx);
+		}
+
+		static VpSkeleton::VramUser MakeHostVramUser(
+			int w, int h, int cw, int ch,
+			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub,
+			const Config& cfg,
+			uint64_t* outLumaBytes = nullptr,
+			uint64_t* outChromaBytes = nullptr,
+			uint64_t* outLateCarryBytes = nullptr)
+		{
+			uint64_t lumaBytes = 0, chromaBytes = 0, lcBytes = 0;
+			ComputeHostVramStepEstimates(w, h, cw, ch, delivFmt, codedSub, cfg, lumaBytes, chromaBytes, lcBytes);
+			if (outLumaBytes != nullptr) *outLumaBytes = lumaBytes;
+			if (outChromaBytes != nullptr) *outChromaBytes = chromaBytes;
+			if (outLateCarryBytes != nullptr) *outLateCarryBytes = lcBytes;
+			VpSkeleton::VramUser u;
+			u.id = VpSkeleton::kUserTemporalDetail;
+			u.name = VpSkeleton::VramUserName(VpSkeleton::kUserTemporalDetail);
+			u.tier = VpSkeleton::Tier::T1;
+			u.shedOrder = 0;
+			u.lossless = false;
+			Gpu::Detail::AppendTdVramShedLevels(u, lumaBytes, chromaBytes, lcBytes);
+			return u;
 		}
 
 		uint64_t BridgeAllocatedBytes() const
@@ -436,16 +1466,24 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				total += VpSkeleton::TexBytesOf(cs.uvTex);
 			total += VpSkeleton::TexBytesOf(motionVecAtlasTex);
 			total += VpSkeleton::TexBytesOf(motionMetaAtlasTex);
+			total += VpSkeleton::TexBytesOf(prevCpuVecTex);
+			total += VpSkeleton::TexBytesOf(nextCpuVecTex);
 			total += VpSkeleton::TexBytesOf(dummyFieldTex);
 			total += VpSkeleton::TexBytesOf(recYScratchTex);
 			total += VpSkeleton::TexBytesOf(outYCodeTex);
 			total += VpSkeleton::TexBytesOf(tdDeltaTex);
 			total += VpSkeleton::TexBytesOf(curUvCodeTex);
+			total += VpSkeleton::TexBytesOf(cleanUvCodeTex);
 			total += VpSkeleton::TexBytesOf(codedDeltaTex);
 			total += VpSkeleton::TexBytesOf(outDelivUvTex);
 			for (int s = 0; s < 3; ++s)
 				for (int p = 0; p < 3; ++p)
 					total += VpSkeleton::TexBytesOf(outPlanes[s][p]);
+			for (const VpvGpu::ParamSsboPool::Slot& s : bridgeSsboPool.slots)
+			{
+				if (s.buf != nullptr)
+					total += s.buf->params.size;
+			}
 			return total;
 		}
 
@@ -466,7 +1504,82 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				bridgeSsboPool.AnyAllocated();
 		}
 
-		void ReleaseAll(pl_gpu gpu, const void* vramOwner)
+		void WithdrawScratchArenaExtra(const void* vramOwner)
+		{
+			if (arenaExtraDeclared && vramOwner != nullptr)
+			{
+				VpSkeleton::VramUsers::Instance().Release(vramOwner, VpSkeleton::kUserScratchArenaExtra);
+				arenaExtraDeclared = false;
+			}
+		}
+
+		void DeclareScratchArenaExtra(const void* vramOwner)
+		{
+			if (vramOwner == nullptr)
+				return;
+			const uint64_t arenaBytes = arena.ReservedBytes();
+			if (arenaBytes == 0u)
+			{
+				WithdrawScratchArenaExtra(vramOwner);
+				return;
+			}
+			VpSkeleton::VramUser extra;
+			extra.id = VpSkeleton::kUserScratchArenaExtra;
+			extra.name = "scratch arena (optional temporaries)";
+			extra.tier = VpSkeleton::Tier::T1;
+			extra.shedOrder = 0;
+			extra.lossless = false;
+			extra.levels.push_back(arenaBytes);
+			extra.levelText.push_back(nullptr);
+			extra.levels.push_back(0u);
+			extra.levelText.push_back("TD scratch arena shed");
+			VpSkeleton::VramUsers::Instance().MarkActive(vramOwner, VpSkeleton::kUserScratchArenaExtra, true);
+			VpSkeleton::VramUsers::Instance().Declare(vramOwner, extra, arenaBytes);
+			arenaExtraDeclared = true;
+		}
+
+		void ReleaseChromaGpu(pl_gpu gpu)
+		{
+			const bool canDestroy = (gpu != nullptr) && (ownerGpu == nullptr || ownerGpu == gpu);
+			if (canDestroy)
+			{
+				chromaEngine.Release(gpu);
+				for (ChromaHistSlot& cs : chromaHist)
+				{
+					if (cs.uvTex != nullptr) pl_tex_destroy(gpu, &cs.uvTex);
+					cs = ChromaHistSlot{};
+				}
+				if (curUvCodeTex != nullptr) pl_tex_destroy(gpu, &curUvCodeTex);
+				if (cleanUvCodeTex != nullptr) pl_tex_destroy(gpu, &cleanUvCodeTex);
+				if (codedDeltaTex != nullptr) pl_tex_destroy(gpu, &codedDeltaTex);
+				if (outDelivUvTex != nullptr) pl_tex_destroy(gpu, &outDelivUvTex);
+				for (int s = 0; s < 3; ++s)
+				{
+					for (int p = 1; p < 3; ++p)
+					{
+						if (outPlanes[s][p] != nullptr)
+							pl_tex_destroy(gpu, &outPlanes[s][p]);
+					}
+				}
+			}
+			else
+			{
+				chromaEngine.Release(nullptr);
+				for (ChromaHistSlot& cs : chromaHist)
+					cs = ChromaHistSlot{};
+				curUvCodeTex = nullptr;
+				cleanUvCodeTex = nullptr;
+				codedDeltaTex = nullptr;
+				outDelivUvTex = nullptr;
+				for (int s = 0; s < 3; ++s)
+					for (int p = 1; p < 3; ++p)
+						outPlanes[s][p] = nullptr;
+			}
+			reservedCW = 0;
+			reservedCH = 0;
+		}
+
+		void ReleaseGpuTextures(pl_gpu gpu, const void* vramOwner)
 		{
 			UnbindSpare();
 			const bool canDestroy = (gpu != nullptr) && (ownerGpu == nullptr || ownerGpu == gpu);
@@ -477,7 +1590,6 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				lateCarry.Reset(gpu);
 				arenaBackend.gpu = gpu;
 				arena.Release();
-				arenaBackend.gpu = nullptr;
 				for (CodeRingSlot& s : codeRing)
 				{
 					if (s.codeTex != nullptr) pl_tex_destroy(gpu, &s.codeTex);
@@ -490,11 +1602,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				}
 				if (motionVecAtlasTex != nullptr) pl_tex_destroy(gpu, &motionVecAtlasTex);
 				if (motionMetaAtlasTex != nullptr) pl_tex_destroy(gpu, &motionMetaAtlasTex);
+				if (prevCpuVecTex != nullptr) pl_tex_destroy(gpu, &prevCpuVecTex);
+				if (nextCpuVecTex != nullptr) pl_tex_destroy(gpu, &nextCpuVecTex);
 				if (dummyFieldTex != nullptr) pl_tex_destroy(gpu, &dummyFieldTex);
 				if (recYScratchTex != nullptr) pl_tex_destroy(gpu, &recYScratchTex);
 				if (outYCodeTex != nullptr) pl_tex_destroy(gpu, &outYCodeTex);
 				if (tdDeltaTex != nullptr) pl_tex_destroy(gpu, &tdDeltaTex);
 				if (curUvCodeTex != nullptr) pl_tex_destroy(gpu, &curUvCodeTex);
+				if (cleanUvCodeTex != nullptr) pl_tex_destroy(gpu, &cleanUvCodeTex);
 				if (codedDeltaTex != nullptr) pl_tex_destroy(gpu, &codedDeltaTex);
 				if (outDelivUvTex != nullptr) pl_tex_destroy(gpu, &outDelivUvTex);
 				if (wrappedFoMaskTex != nullptr) pl_tex_destroy(gpu, &wrappedFoMaskTex);
@@ -511,7 +1626,6 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 			else
 			{
-				// Dead or mismatched pl_gpu: forget handles safely without dereferencing a destroyed device!
 				lumaEngine.Release(nullptr);
 				chromaEngine.Release(nullptr);
 				lateCarry.ForgetGpuHandles();
@@ -523,11 +1637,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					cs = ChromaHistSlot{};
 				motionVecAtlasTex = nullptr;
 				motionMetaAtlasTex = nullptr;
+				prevCpuVecTex = nullptr;
+				nextCpuVecTex = nullptr;
 				dummyFieldTex = nullptr;
 				recYScratchTex = nullptr;
 				outYCodeTex = nullptr;
 				tdDeltaTex = nullptr;
 				curUvCodeTex = nullptr;
+				cleanUvCodeTex = nullptr;
 				codedDeltaTex = nullptr;
 				outDelivUvTex = nullptr;
 				wrappedFoMaskTex = nullptr;
@@ -537,7 +1654,6 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 						outPlanes[s][p] = nullptr;
 				bridgeSsboPool.Forget();
 			}
-			ownerGpu = nullptr;
 			reservedW = 0;
 			reservedH = 0;
 			reservedCW = 0;
@@ -547,11 +1663,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			lastBandRingMisses = 0;
 			lastActiveRefs = 0;
 			lastLateCarryApplied = false;
-			if (vramDeclared && vramOwner != nullptr)
-			{
-				VpSkeleton::VramUsers::Instance().Release(vramOwner, VpSkeleton::kUserTemporalDetail);
-				vramDeclared = false;
-			}
+			protectedCodeSeqs = { Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq };
+			WithdrawScratchArenaExtra(vramOwner);
 		}
 
 		pl_tex ResolveSharedFastObjectMaskTex(pl_gpu gpu, ID3D11Texture2D* d3dTex, int expectedCw, int expectedCh)
@@ -593,6 +1706,46 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 #endif
 		}
 
+		pl_tex UploadCpuMotionField(pl_gpu gpu, pl_fmt fmtRGBA32, pl_tex& ioTex, const CellMotionField* mf)
+		{
+			if (gpu == nullptr || fmtRGBA32 == nullptr || mf == nullptr || mf->cellsW <= 0 || mf->cellsH <= 0 ||
+				!mf->IsWellFormed(mf->cellsW, mf->cellsH))
+			{
+				return nullptr;
+			}
+			if (!Gpu::Detail::EnsureTex(gpu, ioTex, mf->cellsW, mf->cellsH, fmtRGBA32, true, false, true, false))
+				return nullptr;
+			const size_t n = static_cast<size_t>(mf->cellsW) * static_cast<size_t>(mf->cellsH);
+			std::vector<float> buf(n * 4u, 0.0f);
+			for (size_t i = 0; i < n; ++i)
+			{
+				if (mf->valid[i] == 0u || !std::isfinite(mf->vx[i]) || !std::isfinite(mf->vy[i]))
+					continue;
+				const double conf = (mf->confidence.size() == n && std::isfinite(mf->confidence[i]))
+					? (std::max)(0.06, (std::min)(1.0, mf->confidence[i]))
+					: 1.0;
+				buf[i * 4u + 0u] = static_cast<float>(mf->vx[i]);
+				buf[i * 4u + 1u] = static_cast<float>(mf->vy[i]);
+				buf[i * 4u + 2u] = static_cast<float>(conf);
+				buf[i * 4u + 3u] = 0.0f;
+			}
+			if (!Gpu::Detail::UploadFloats(gpu, ioTex, buf.data()))
+				return nullptr;
+			return ioTex;
+		}
+
+		void ReleaseAll(pl_gpu gpu, const void* vramOwner)
+		{
+			ReleaseGpuTextures(gpu, vramOwner);
+			arenaBackend.gpu = nullptr;
+			ownerGpu = nullptr;
+			if (vramDeclared && vramOwner != nullptr)
+			{
+				VpSkeleton::VramUsers::Instance().Release(vramOwner, VpSkeleton::kUserTemporalDetail);
+				vramDeclared = false;
+			}
+		}
+
 		void EnsureDeviceMatch(pl_gpu gpu, const void* vramOwner)
 		{
 			if (ownerGpu != nullptr && ownerGpu != gpu)
@@ -602,12 +1755,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		}
 
 		bool EnsureArenaReserved(pl_gpu gpu, int w, int h, int cw, int ch,
-			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg)
+			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg,
+			const void* vramOwner = nullptr)
 		{
 			const bool norm16 = ShouldUseNorm16Bands(cfg);
 			if (reservedW == w && reservedH == h && reservedCW == cw && reservedCH == ch &&
 				reservedPreset == cfg.preset && reservedNorm16 == norm16 && arena.ReservedBytes() > 0u)
 			{
+				DeclareScratchArenaExtra(vramOwner);
 				return true;
 			}
 			std::vector<VpSkeleton::ArenaRequest> allReqs =
@@ -620,13 +1775,17 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				allReqs.insert(allReqs.end(), chromaReqs.begin(), chromaReqs.end());
 			}
 			if (!arena.Reserve(VpSkeleton::PlanArena(allReqs, VpSkeleton::Tier::T2)))
+			{
+				DeclareScratchArenaExtra(vramOwner);
 				return false;
+			}
 			reservedW = w;
 			reservedH = h;
 			reservedCW = cw;
 			reservedCH = ch;
 			reservedPreset = cfg.preset;
 			reservedNorm16 = norm16;
+			DeclareScratchArenaExtra(vramOwner);
 			return true;
 		}
 
@@ -641,49 +1800,123 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			const GrainSplit::Gpu::Frame* p10Frame,
 			pl_tex recYOutScratch,
 			bool& outHasClean,
-			int& ioDispatches)
+			int& ioDispatches,
+			bool allowRingCache = true)
 		{
 			outHasClean = false;
 			if (!gpu || !dispatch || !srcYTex || srcYTex->params.w <= 0 || srcYTex->params.h <= 0 || !(codeUnit > 0.0))
 				return nullptr;
 			const int w = srcYTex->params.w;
 			const int h = srcYTex->params.h;
-			const bool wantClean = (p10Frame != nullptr);
 
-			for (CodeRingSlot& s : codeRing)
+			// SEAM-01: Per-picture phase passes unpack directly into recYOutScratch without reading or overwriting codeRing.
+			if (!allowRingCache)
 			{
-				if (s.valid && s.seq == seq && s.w == w && s.h == h && s.sourceBits == sourceBits && s.codeTex != nullptr)
+				if (recYOutScratch == nullptr)
 				{
-					if (!wantClean || s.hasClean)
+					const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
+					if (!fmtR32 || !Gpu::Detail::EnsureTex(gpu, recYScratchTex, w, h, fmtR32, true, true, false, false))
+						return nullptr;
+					recYOutScratch = recYScratchTex;
+				}
+				const std::string hdr = VpvGpu::DefineInt("TD_BR_W", w) + VpvGpu::DefineInt("TD_BR_H", h);
+				pl_shader_desc descs[2] = {
+					VpvGpu::Sampled("src_plane", srcYTex),
+					VpvGpu::Storage("out_rec_y", recYOutScratch)
+				};
+				float uCu = static_cast<float>(codeUnit);
+				pl_shader_var vars[1] = { VpvGpu::Var("u_code_unit", &uCu) };
+				if (!VpvGpu::PassWithParamSsboOverflow(
+					gpu, dispatch, bridgeSsboPool, "td_stage4_unpack_luma_codes", hdr, kShaderUnpackLumaCodesBody,
+					descs, 2, vars, 1,
+					Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
+				{
+					return nullptr;
+				}
+				++ioDispatches;
+				outHasClean = false;
+				return recYOutScratch;
+			}
+
+			const bool wantClean = (p10Frame != nullptr && recYOutScratch != nullptr);
+			int sameSeqPick = -1;
+			for (size_t i = 0; i < codeRing.size(); ++i)
+			{
+				CodeRingSlot& s = codeRing[i];
+				if (s.valid && s.seq == seq)
+				{
+					if (s.srcTex == srcYTex && s.w == w && s.h == h &&
+					    s.sourceBits == sourceBits && s.codeTex != nullptr)
 					{
-						s.tick = ++codeRingTick;
-						outHasClean = s.hasClean;
-						if (recYOutScratch == nullptr)
-							return s.codeTex;
+						sameSeqPick = static_cast<int>(i);
+						if (!wantClean || s.hasClean)
+						{
+							s.tick = ++codeRingTick;
+							outHasClean = s.hasClean;
+							if (recYOutScratch == nullptr)
+								return s.codeTex;
+						}
+						break;
 					}
+					if (sameSeqPick < 0)
+						sameSeqPick = static_cast<int>(i);
 				}
 			}
 
-			int pick = 0;
-			uint64_t oldest = UINT64_MAX;
-			for (size_t i = 0; i < codeRing.size(); ++i)
+			auto isProtectedSeq = [&](uint64_t candSeq) -> bool
 			{
-				if (!codeRing[i].valid)
+				if (candSeq == Gpu::kInvalidBandRingSeq || candSeq == seq)
+					return false;
+				for (uint64_t ps : protectedCodeSeqs)
 				{
-					pick = static_cast<int>(i);
-					break;
+					if (ps != Gpu::kInvalidBandRingSeq && ps == candSeq)
+						return true;
 				}
-				if (codeRing[i].tick < oldest)
+				return false;
+			};
+
+			int pick = sameSeqPick;
+			if (pick < 0)
+			{
+				uint64_t oldestUnprot = UINT64_MAX;
+				int pickUnprot = -1;
+				uint64_t oldestAny = UINT64_MAX;
+				int pickAny = 0;
+				for (size_t i = 0; i < codeRing.size(); ++i)
 				{
-					oldest = codeRing[i].tick;
-					pick = static_cast<int>(i);
+					if (!codeRing[i].valid)
+					{
+						pickUnprot = static_cast<int>(i);
+						break;
+					}
+					if (codeRing[i].tick < oldestAny)
+					{
+						oldestAny = codeRing[i].tick;
+						pickAny = static_cast<int>(i);
+					}
+					if (!isProtectedSeq(codeRing[i].seq) && codeRing[i].tick < oldestUnprot)
+					{
+						oldestUnprot = codeRing[i].tick;
+						pickUnprot = static_cast<int>(i);
+					}
 				}
+				pick = (pickUnprot >= 0) ? pickUnprot : pickAny;
 			}
 
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			if (!fmtR32)
 				return nullptr;
 			CodeRingSlot& slot = codeRing[static_cast<size_t>(pick)];
+			const bool sameContent = slot.valid && slot.seq == seq && slot.srcTex == srcYTex &&
+				slot.w == w && slot.h == h && slot.sourceBits == sourceBits && slot.hasClean == wantClean;
+			if (!sameContent)
+			{
+				if (slot.valid && slot.seq != Gpu::kInvalidBandRingSeq)
+					lumaEngine.InvalidateBandRingSeq(slot.seq);
+				lumaEngine.InvalidateBandRingSeq(seq);
+				if (slot.codeTex != nullptr)
+					lumaEngine.InvalidateBandRingTex(slot.codeTex);
+			}
 			if (!Gpu::Detail::EnsureTex(gpu, slot.codeTex, w, h, fmtR32, true, true, false, false))
 				return nullptr;
 
@@ -707,6 +1940,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				slot.valid = false;
+				slot.srcTex = nullptr;
 				return nullptr;
 			}
 			++ioDispatches;
@@ -716,6 +1950,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			slot.h = h;
 			slot.sourceBits = sourceBits;
 			slot.hasClean = (p10Frame != nullptr && recYOutScratch != nullptr);
+			slot.srcTex = srcYTex;
 			slot.tick = ++codeRingTick;
 			outHasClean = slot.hasClean;
 			return slot.codeTex;
@@ -726,6 +1961,17 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 	TdHostConnection::~TdHostConnection()
 	{
+		if (retiredGpu_)
+		{
+			retiredGpu_->ReleaseAll(nullptr, nullptr);
+			retiredGpu_.reset();
+		}
+		if (gpu_)
+		{
+			// Never dereference ownerGpu in destructor (SCO-S-3: device may already be destroyed).
+			gpu_->ReleaseAll(nullptr, this);
+			gpu_.reset();
+		}
 		Release(nullptr);
 	}
 
@@ -809,6 +2055,47 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		return true;
 	}
 
+	bool TdHostConnection::HasTemporalDetailSlotOff(const VpvRenderer::Fields* settings)
+	{
+		if (settings == nullptr || settings->pipelineSlotsOff.empty())
+			return false;
+		const std::string& list = settings->pipelineSlotsOff;
+		const char* const slotName = "repair.temporal_detail";
+		const size_t wantLen = std::strlen(slotName);
+		size_t i = 0;
+		while (i < list.size())
+		{
+			while (i < list.size() && (list[i] == ',' || list[i] == ' ' || list[i] == ';' || list[i] == '\t'))
+				++i;
+			const size_t start = i;
+			while (i < list.size() && list[i] != ',' && list[i] != ' ' && list[i] != ';' && list[i] != '\t')
+				++i;
+			if (i - start == wantLen && list.compare(start, wantLen, slotName) == 0)
+				return true;
+		}
+		return false;
+	}
+
+	bool TdHostConnection::TryBindCachedMainOutput(uint64_t seq, pl_frame& ioFrame) const
+	{
+		if (!hasMainHistorySeq_ || lastMainHistorySeq_ != seq || !gpu_ || ioFrame.num_planes <= 0)
+			return false;
+		pl_tex yOut = gpu_->outPlanes[0][0];
+		pl_tex yIn = ioFrame.planes[0].texture;
+		if (yOut == nullptr || yIn == nullptr || yOut->params.w != yIn->params.w || yOut->params.h != yIn->params.h)
+			return false;
+		ioFrame.planes[0].texture = yOut;
+		if (lastMainOutPlanes_ >= ioFrame.num_planes)
+		{
+			for (int p = 1; p < ioFrame.num_planes && p < 3; ++p)
+			{
+				if (gpu_->outPlanes[0][p] != nullptr)
+					ioFrame.planes[p].texture = gpu_->outPlanes[0][p];
+			}
+		}
+		return true;
+	}
+
 	void TdHostConnection::PublishStatus()
 	{
 		std::lock_guard<std::mutex> lock(statusMutex_);
@@ -855,6 +2142,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			demand->ClearExternalDemand(declaredHost_, this);
 		declaredHost_ = nullptr;
 		declaredDemand_ = nullptr;
+		declaredProducts_ = nullptr;
 		faceDeclared_ = false;
 		aheadDeclared_ = 0;
 		declaredErasures_ = 0;
@@ -862,15 +2150,40 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 	void TdHostConnection::ReleaseGpu(pl_gpu gpu)
 	{
+		if (gpu != nullptr && retiredGpu_)
+		{
+			retiredGpu_->ReleaseAll(gpu, nullptr);
+			retiredGpu_.reset();
+		}
 		if (gpu_)
 		{
-			gpu_->ReleaseAll(gpu, this);
-			gpu_.reset();
+			if (gpu == nullptr && gpu_->ownerGpu != nullptr && gpu_->HoldsAnyGpu())
+			{
+				gpu_->UnbindSpare();
+				gpu_->WithdrawScratchArenaExtra(this);
+				if (gpu_->vramDeclared)
+				{
+					VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserTemporalDetail);
+					gpu_->vramDeclared = false;
+				}
+				if (retiredGpu_)
+					retiredGpu_->ReleaseAll(nullptr, nullptr);
+				retiredGpu_ = std::move(gpu_);
+			}
+			else
+			{
+				gpu_->ReleaseAll(gpu, this);
+				gpu_.reset();
+			}
 		}
 		else
 		{
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserTemporalDetail);
+			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserScratchArenaExtra);
 		}
+		hasMainHistorySeq_ = false;
+		lastMainHistorySeq_ = 0;
+		lastMainOutPlanes_ = 0;
 	}
 
 	void TdHostConnection::ForgetHistory()
@@ -879,15 +2192,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			gpu_->ForgetHistory(gpu_->ownerGpu);
 		liveSpareShortfall_ = false;
 		liveFarthestMissing_ = false;
+		hasMainHistorySeq_ = false;
+		lastMainHistorySeq_ = 0;
+		lastMainOutPlanes_ = 0;
 	}
 
 	void TdHostConnection::Release(pl_gpu gpu)
 	{
-		if (gpu_)
-		{
-			gpu_->ReleaseAll(gpu, this);
-			gpu_.reset();
-		}
+		ReleaseGpu(gpu);
 		if (!active_.load() && declaredHost_ == nullptr)
 			return;
 		Withdraw();
@@ -902,8 +2214,26 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		productStatusTail_.clear();
 		livePictureSummary_.clear();
 		aheadBoundBy_.clear();
+		lastRebaseFactorX_ = 1.0;
+		lastRebaseFactorY_ = 1.0;
+		rebaseActive_ = false;
+		lastRebaseScaled_ = false;
+		lastDeliveredW_ = 0;
+		lastDeliveredH_ = 0;
+		lastSourceW_ = 0;
+		lastSourceH_ = 0;
+		lastCropOriginX_ = 0.0f;
+		lastCropOriginY_ = 0.0f;
+		lastFaceWanted_ = false;
+		lastPrevCpuMotion_ = nullptr;
+		lastNextCpuMotion_ = nullptr;
+		declaredProducts_ = nullptr;
+		lastProductInputs_ = LiveTdProductInputs{};
 		input_ = TdHostFrameInput();
 		lastFoMaskD3dTex_ = nullptr;
+		hasMainHistorySeq_ = false;
+		lastMainHistorySeq_ = 0;
+		lastMainOutPlanes_ = 0;
 		snapshot_ = LiveTdProductSnapshot();
 		standIns_.Reset();
 		status_.clear();
@@ -914,12 +2244,12 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 	void TdHostConnection::OnSettingsApplied(const VpvRenderer::Fields* settings, bool originalPathway, pl_gpu gpu)
 	{
-		if (!active_.load(std::memory_order_acquire) && declaredHost_ == nullptr && !gpu_)
+		if (!active_.load(std::memory_order_acquire) && declaredHost_ == nullptr && !gpu_ && !retiredGpu_)
 			return;
 		const TdV2RuntimeSettings rs = settings != nullptr ? VpvTdV2Settings::ToTdV2RuntimeSettings(*settings) : TdV2RuntimeSettings();
 		const Config config = BuildTdV2Config(rs, originalPathway);
 		const TdDependencyActivation dep = ResolveTdDependencies(rs, originalPathway, true);
-		if (settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane ||
+		if (settings == nullptr || HasTemporalDetailSlotOff(settings) || config.mode == Mode::Off || !dep.enableAnalysisLane ||
 			!ShouldProduceTdProducts(true, settings->latencyMode, rs.gamesMode))
 			Release(gpu);
 	}
@@ -952,12 +2282,51 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			h ^= v;
 			h *= 1099511628211ull;
 		};
+		auto mixDouble = [&](double d)
+		{
+			uint64_t bits = 0;
+			std::memcpy(&bits, &d, sizeof(bits));
+			mix(bits);
+		};
 		mix(static_cast<uint64_t>(mode_));
+		mix(static_cast<uint64_t>(picturePassConnected_ ? 1u : 0u));
 		mix(static_cast<uint64_t>(horizonDecision_.level));
 		mix(static_cast<uint64_t>(horizonDecision_.activeLeadE));
+		mix(static_cast<uint64_t>(horizonDecision_.backwardOnly ? 1u : 0u));
 		mix(input_.seq);
 		mix(static_cast<uint64_t>(lastConfig_.preset));
 		mix(static_cast<uint64_t>(lastConfig_.residualMode));
+		mix(static_cast<uint64_t>(lastConfig_.estimator));
+		mix(static_cast<uint64_t>(lastConfig_.solverMode));
+		mix(static_cast<uint64_t>(lastConfig_.qualitySignalMode));
+		mix(static_cast<uint64_t>(lastConfig_.bokehMode));
+		mix(static_cast<uint64_t>(lastConfig_.cellPx));
+		mix(static_cast<uint64_t>(lastConfig_.sourceBits));
+		mixDouble(lastConfig_.pixelBoundKappa);
+		mixDouble(lastConfig_.bokehMatchDelta);
+		mixDouble(lastRebaseFactorX_);
+		mixDouble(lastRebaseFactorY_);
+		uint64_t flags = 0;
+		flags |= (lastConfig_.enableA2eEmpiricalPrior ? 1ull : 0ull) << 0;
+		flags |= (lastConfig_.enableTwoFrameSameRoleStatsPool ? 1ull : 0ull) << 1;
+		flags |= (lastConfig_.enableAnchoredCarry ? 1ull : 0ull) << 2;
+		flags |= (lastConfig_.enableSmoothWarpVectors ? 1ull : 0ull) << 3;
+		flags |= (lastConfig_.enableHardFbOcclusionGate ? 1ull : 0ull) << 4;
+		flags |= (lastConfig_.chromaReuseLumaWeights ? 1ull : 0ull) << 5;
+		flags |= (lastConfig_.enableSmoothLayer4Guard ? 1ull : 0ull) << 6;
+		flags |= (lastConfig_.enableSubpixelHAttenuationDebias ? 1ull : 0ull) << 7;
+		flags |= (lastConfig_.enableEdgeAwareWeightUpsample ? 1ull : 0ull) << 8;
+		flags |= (lastConfig_.enableNeighborhoodSoftClamp ? 1ull : 0ull) << 9;
+		flags |= (lastConfig_.enableRegionTailoring ? 1ull : 0ull) << 10;
+		flags |= (lastConfig_.enableJointCrossBandBound ? 1ull : 0ull) << 11;
+		flags |= (lastConfig_.enableRegionDeband ? 1ull : 0ull) << 12;
+		flags |= (lastConfig_.enableCarryForward ? 1ull : 0ull) << 13;
+		flags |= (lastConfig_.enableBandRingCache ? 1ull : 0ull) << 14;
+		flags |= (lastConfig_.enableNorm16RealTimeBands ? 1ull : 0ull) << 15;
+		flags |= (lastConfig_.enableHalfResChromaL ? 1ull : 0ull) << 16;
+		flags |= (lastConfig_.enableLeanChromaLumaReuse ? 1ull : 0ull) << 17;
+		flags |= (faceDeclared_ ? 1ull : 0ull) << 18;
+		mix(flags);
 		return h;
 	}
 
@@ -1001,206 +2370,38 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 
 	void TdHostConnection::ReadProducts(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, const TdV2RuntimeSettings& rs)
 	{
-		using VpUnit::CodingEvidence::SummaryEntry;
-		input_ = TdHostFrameInput();
-		input_.seq = f.seq;
-		input_.width = f.width;
-		input_.height = f.height;
-		input_.grid = TdCellGrid::ForFrame(f.width, f.height);
-		SkeletonTdProducts own(demand, f.host);
-		ITdSharedProducts* products = f.products != nullptr ? f.products : (demand != nullptr ? &own : nullptr);
-
-		// P15: the one frame-role product (TD owns no detector).
-		QualityPattern::Record rec;
-		std::memset(&rec, 0, sizeof(rec));
-		bool causal = false;
-		const bool haveRec = products != nullptr && products->ReadP15(f.seq, rec, causal);
-		const QualityPattern::View view = QualityPattern::Read(haveRec ? &rec : nullptr, causal);
-		input_.role = FrameRoleInputFromView(view, &standIns_, haveRec ? &rec : nullptr);
-
-		// P16: the per-frame CPU summary of N, N-1, N-2 (absent -> the named stand-in is engaged inside the source).
-		SummaryEntry cur, prev1, prev2;
-		const bool haveCur = products != nullptr && products->ReadP16(f.seq, cur);
-		const bool havePrev1 = haveCur && f.seq >= 1u && products->ReadP16(f.seq - 1u, prev1);
-		const bool havePrev2 = haveCur && f.seq >= 2u && products->ReadP16(f.seq - 2u, prev2);
-		const SharedCodingGridSource grid(haveCur ? &cur : nullptr, havePrev1 ? &prev1 : nullptr, havePrev2 ? &prev2 : nullptr);
-		input_.codingGrid = grid.Measure(nullptr, nullptr, nullptr, f.width, f.height, haveCur ? cur.sourceBits : 0, &standIns_);
-		const double forensicStep10 = haveRec ? static_cast<double>(rec.QuantStepCodes()) : 1.0;
-		const double baseLsbStep = DepthScale(haveCur ? cur.sourceBits : 10) * (std::max)(1.0, forensicStep10);
-		if ((input_.codingGrid.valid && input_.codingGrid.stepMean > DepthScale(haveCur ? cur.sourceBits : 10)) || forensicStep10 > 1.05)
-		{
-			input_.hasStepPrior = true;
-			input_.estimatedStepDelta = (input_.codingGrid.valid && input_.codingGrid.stepMean > baseLsbStep)
-				? input_.codingGrid.stepMean : baseLsbStep;
-			standIns_.Clear(StandInKind::StepPriorDefault);
-		}
-		else
-		{
-			input_.hasStepPrior = false;
-			input_.estimatedStepDelta = 0.0;
-		}
-
-		// Face mask: read only while face_detect is on.
-		std::vector<uint8_t> faceBytes;
-		FaceMask::View faceView;
-		bool faceGridResolved = false;
-		if (faceWanted && products != nullptr && products->ReadFace(f.seq, faceBytes))
-		{
-			faceView.data = faceBytes.data();
-			faceView.bytes = faceBytes.size();
-			int faceRasterW = 0;
-			int faceRasterH = 0;
-			(void)products->ReadFaceRaster(f.seq, faceRasterW, faceRasterH);
-			const int exactW = faceRasterW > 0 ? faceRasterW : f.sourceWidth;
-			const int exactH = faceRasterH > 0 ? faceRasterH : f.sourceHeight;
-			faceGridResolved = ResolveFaceGrid(faceBytes, exactW, exactH, f.width, f.height, faceView.grid);
-		}
-		const FaceMaskCellsResult face = FaceMaskCellsFrom(faceView, input_.grid, faceWanted, &standIns_,
-			f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
-		input_.hasFaceMask = face.produced;
-		input_.faceMask = face.mask;
-
-		// Focus map: focus-change cells = TD's existing hard veto (explicitFocusChangeCells); explicitDefocusedCells stays null (Owner 12-05).
-		std::vector<uint8_t> focusBytes;
-		const bool haveFocus = products != nullptr && f.width > 0 && f.height > 0 && products->ReadFocus(f.seq, focusBytes);
-		int focusRasterW = 0;
-		int focusRasterH = 0;
-		if (haveFocus)
-			(void)products->ReadFocusRaster(f.seq, focusRasterW, focusRasterH);
-		const FocusMap::Geometry geometry = haveFocus
-			? ResolveFocusGeometry(focusBytes.size(), focusRasterW, focusRasterH, f.sourceWidth, f.sourceHeight,
-				faceGridResolved ? &faceView.grid : nullptr, f.width, f.height)
-			: FocusMap::Geometry::Make((std::max)(f.width, 0), (std::max)(f.height, 0));
-		const FocusCellsResult focus = FocusCellsFrom(geometry, haveFocus ? focusBytes.data() : nullptr, haveFocus ? focusBytes.size() : 0,
-			input_.grid, &standIns_, f.cropOriginX, f.cropOriginY, f.width, f.height, f.sourceWidth, f.sourceHeight);
-		input_.hasFocus = focus.produced;
-		input_.focusChange = focus.focusChange;
-		input_.inFocusConf = focus.inFocusConf;
-
+		declaredProducts_ = f.products;
 		lastFoMaskD3dTex_ = (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->frameIndex == f.seq)
 			? f.fastObjectMaskD3dTex : nullptr;
-		// Wave B: Fast Objects / Sports Ball protection mask.
+		lastPrevCpuMotion_ = (f.prevMotion != nullptr) ? f.prevMotion : f.motion;
+		lastNextCpuMotion_ = f.nextMotion;
+		SkeletonTdProducts own(demand, f.host);
+		ITdSharedProducts* products = f.products != nullptr ? f.products : (demand != nullptr ? &own : nullptr);
 		size_t fastObjProtectedCells = 0;
-		if (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->count > 0u &&
-			f.fastObjects->frameIndex == f.seq && input_.grid.Valid())
-		{
-			const float cropX = std::isfinite(f.cropOriginX) ? f.cropOriginX : 0.0f;
-			const float cropY = std::isfinite(f.cropOriginY) ? f.cropOriginY : 0.0f;
-			const float cellPxX = static_cast<float>(QualityPattern::kBlockGridCellEdge);
-			const float cellPxY = static_cast<float>(QualityPattern::kBlockGridCellEdge);
-			const float cellHalfDiag = 0.5f * std::hypot(cellPxX, cellPxY);
-			const uint32_t trackCount = (std::min)(f.fastObjects->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound
-			CellMask foMask;
-			for (uint32_t ti = 0; ti < trackCount; ++ti)
-			{
-				const FastObjects::FastObjectTrack& trk = f.fastObjects->tracks[ti];
-				if (!FastObjects::IsProtectableTrack(trk))
-					continue;
-				if (!std::isfinite(trk.cx) || !std::isfinite(trk.cy) ||
-					!std::isfinite(trk.radiusPx) || !std::isfinite(trk.posSigmaPx))
-					continue;
-				const bool hasCap = std::isfinite(trk.disocclusionCapsule.radiusPx) && trk.disocclusionCapsule.radiusPx > 0.0f &&
-					std::isfinite(trk.disocclusionCapsule.x0) && std::isfinite(trk.disocclusionCapsule.y0) &&
-					std::isfinite(trk.disocclusionCapsule.x1) && std::isfinite(trk.disocclusionCapsule.y1);
-				if (trk.hasImpulse && (!std::isfinite(trk.impulseX) || !std::isfinite(trk.impulseY)))
-					continue;
-				if (foMask.cells.empty())
-				{
-					foMask.cellsW = input_.grid.cellsW;
-					foMask.cellsH = input_.grid.cellsH;
-					foMask.cells.assign(input_.grid.Cells(), uint8_t(0));
-				}
-				const float d = 2.0f + 3.0f * (std::max)(trk.posSigmaPx, 0.0f) + cellHalfDiag;
-				const float r = (std::max)(trk.radiusPx, 1.0f);
-				const float capR = hasCap ? (std::max)(trk.disocclusionCapsule.radiusPx, r) : r;
-				float minX = trk.cx - r - d;
-				float maxX = trk.cx + r + d;
-				float minY = trk.cy - r - d;
-				float maxY = trk.cy + r + d;
-				if (hasCap)
-				{
-					minX = (std::min)(minX, (std::min)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) - capR - d);
-					maxX = (std::max)(maxX, (std::max)(trk.disocclusionCapsule.x0, trk.disocclusionCapsule.x1) + capR + d);
-					minY = (std::min)(minY, (std::min)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) - capR - d);
-					maxY = (std::max)(maxY, (std::max)(trk.disocclusionCapsule.y0, trk.disocclusionCapsule.y1) + capR + d);
-				}
-				if (trk.hasImpulse)
-				{
-					minX = (std::min)(minX, trk.impulseX - capR - d);
-					maxX = (std::max)(maxX, trk.impulseX + capR + d);
-					minY = (std::min)(minY, trk.impulseY - capR - d);
-					maxY = (std::max)(maxY, trk.impulseY + capR + d);
-					if (std::isfinite(trk.vx) && std::isfinite(trk.vy))
-					{
-						minX = (std::min)(minX, trk.cx + trk.vx - capR - d);
-						maxX = (std::max)(maxX, trk.cx + trk.vx + capR + d);
-						minY = (std::min)(minY, trk.cy + trk.vy - capR - d);
-						maxY = (std::max)(maxY, trk.cy + trk.vy + capR + d);
-					}
-				}
-				if (trk.hasBackVector && std::isfinite(trk.backVx) && std::isfinite(trk.backVy))
-				{
-					minX = (std::min)(minX, trk.cx - trk.backVx - r - d);
-					maxX = (std::max)(maxX, trk.cx - trk.backVx + r + d);
-					minY = (std::min)(minY, trk.cy - trk.backVy - r - d);
-					maxY = (std::max)(maxY, trk.cy - trk.backVy + r + d);
-				}
-				if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > r)
-				{
-					const float halfStrk = 0.5f * trk.streakLenPx;
-					minX = (std::min)(minX, trk.cx - halfStrk - r - d);
-					maxX = (std::max)(maxX, trk.cx + halfStrk + r + d);
-					minY = (std::min)(minY, trk.cy - halfStrk - r - d);
-					maxY = (std::max)(maxY, trk.cy + halfStrk + r + d);
-				}
-				if (!trk.maskBox.Empty())
-				{
-					minX = (std::min)(minX, static_cast<float>(trk.maskBox.left) - d);
-					maxX = (std::max)(maxX, static_cast<float>(trk.maskBox.right) + d);
-					minY = (std::min)(minY, static_cast<float>(trk.maskBox.top) - d);
-					maxY = (std::max)(maxY, static_cast<float>(trk.maskBox.bottom) + d);
-				}
-				const int cx0 = (std::max)(0, static_cast<int>(std::floor((minX - cropX) / cellPxX)));
-				const int cy0 = (std::max)(0, static_cast<int>(std::floor((minY - cropY) / cellPxY)));
-				const int cx1 = (std::min)(input_.grid.cellsW - 1, static_cast<int>(std::floor((maxX - cropX) / cellPxX)));
-				const int cy1 = (std::min)(input_.grid.cellsH - 1, static_cast<int>(std::floor((maxY - cropY) / cellPxY)));
-				for (int cy = cy0; cy <= cy1; ++cy)
-				{
-					const float py = cropY + (static_cast<float>(cy) + 0.5f) * cellPxY;
-					for (int cx = cx0; cx <= cx1; ++cx)
-					{
-						const size_t idx = static_cast<size_t>(cy) * static_cast<size_t>(input_.grid.cellsW) + static_cast<size_t>(cx);
-						if (foMask.cells[idx] != 0u)
-							continue;
-						const float px = cropX + (static_cast<float>(cx) + 0.5f) * cellPxX;
-						if (FastObjects::IsProtectedForTemporalDetail(*f.fastObjects, px, py, 2.0f + cellHalfDiag))
-						{
-							foMask.cells[idx] = 1u;
-							++fastObjProtectedCells;
-						}
-					}
-				}
-			}
-			if (fastObjProtectedCells > 0u)
-			{
-				input_.hasFastObjectMask = true;
-				input_.fastObjectMask = std::move(foMask);
-				standIns_.Engage(StandInKind::FastObjectMaskActive, "fast objects: protecting moving ball cells");
-			}
-		}
+		std::string focusNote;
+		std::string faceNote;
+		bool codingValid = false;
+		QualityPattern::View view;
+		bool causal = false;
+		PopulateFrameInputForSeq(
+			f, f.seq, products, faceWanted, &standIns_, input_,
+			&fastObjProtectedCells, &focusNote, &faceNote, &codingValid, &view, &causal);
 
 		LiveTdProductInputs in;
 		in.settings = rs;
 		in.originalPathway = false;
 		in.timeUs = f.timeUs;
-		in.codingEvidenceValid = haveCur && !cur.missing;
+		in.codingEvidenceValid = codingValid;
 		in.qualityPatternValid = view.available && !causal;
 		in.qualityPatternCausalValid = view.available && causal;
 		in.lateCarried = (horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry);
 		in.lateExpired = (horizonDecision_.lateStreak > kMaxLateCarryFrames);
 		in.wiredToLiveRenderer = true;
 		in.picturePassConnected = picturePassConnected_;
+		lastProductInputs_ = in;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
+		if (snapshot_.engineRequested)
+			TdProducts::PublishLiveSnapshot(snapshot_.snapshot);
 
 		const VpSkeleton::Admission::LatencyMode effLatencyMode =
 			(f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
@@ -1247,7 +2448,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		aheadBoundBy_ = boundBy;
 
 		productStatusTail_ = std::string(" | products: ") + QualityPattern::StatusText(view) + ", coding evidence: " +
-			(in.codingEvidenceValid ? "available" : "absent") + ", " + focus.note + ", " + face.note;
+			(in.codingEvidenceValid ? "available" : "absent") + ", " + focusNote + ", " + faceNote;
 		if (fastObjProtectedCells > 0u)
 			productStatusTail_ += ", fast objects: " + std::to_string(fastObjProtectedCells) + " cells protected";
 		if (demand == nullptr)
@@ -1276,7 +2477,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		const bool effTdGamesMode = f.tdGamesMode || rs.gamesMode;
 		const bool effBackwardOnly = f.backwardOnly ||
 			(effLatencyMode == VpSkeleton::Admission::LatencyMode::Games);
-		if (f.settings == nullptr || config.mode == Mode::Off || !dep.enableAnalysisLane ||
+		if (f.settings == nullptr || HasTemporalDetailSlotOff(f.settings) || config.mode == Mode::Off || !dep.enableAnalysisLane ||
 			!ShouldProduceTdProducts(true, effLatencyMode, effTdGamesMode))
 		{
 			Release(gpu_ ? gpu_->ownerGpu : nullptr);
@@ -1300,6 +2501,27 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		const bool faceWanted = demand != nullptr && f.host != nullptr && demand->FaceMaskWantedOf(f.host);
 		if (!active_.exchange(true))
 			TdProducts::AddRequestingHost();
+		++renderFrameGen_;
+		const double rx = (std::isfinite(f.rebaseFactorX) && f.rebaseFactorX > 0.0) ? f.rebaseFactorX : 1.0;
+		const double ry = (std::isfinite(f.rebaseFactorY) && f.rebaseFactorY > 0.0) ? f.rebaseFactorY : 1.0;
+		if (gpu_ && (std::fabs(rx - lastRebaseFactorX_) > 1e-6 || std::fabs(ry - lastRebaseFactorY_) > 1e-6))
+		{
+			gpu_->ForgetHistory(gpu_->ownerGpu);
+			hasMainHistorySeq_ = false;
+			lastMainHistorySeq_ = 0;
+			lastMainOutPlanes_ = 0;
+		}
+		lastRebaseFactorX_ = rx;
+		lastRebaseFactorY_ = ry;
+		rebaseActive_ = f.rebaseActive;
+		lastRebaseScaled_ = f.rebaseScaled;
+		lastDeliveredW_ = f.width;
+		lastDeliveredH_ = f.height;
+		lastSourceW_ = f.sourceWidth;
+		lastSourceH_ = f.sourceHeight;
+		lastCropOriginX_ = f.cropOriginX;
+		lastCropOriginY_ = f.cropOriginY;
+		lastFaceWanted_ = faceWanted;
 		mode_ = rs.mode;
 		picturePassConnected_ = f.picturePassConnected;
 		lastRuntimeSettings_ = rs;
@@ -1371,8 +2593,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		VpMotion::IVectorEngine* vectorEngine,
 		double sourceRateHz,
 		bool discontinuity,
-		const std::function<void(const FallbackCatalog::Decision&)>& syncFallback)
+		const std::function<void(const FallbackCatalog::Decision&)>& syncFallback,
+		bool rebaseActive)
 	{
+		if (gpu != nullptr && retiredGpu_)
+		{
+			retiredGpu_->ReleaseAll(gpu, nullptr);
+			retiredGpu_.reset();
+		}
 		if (!active_.load(std::memory_order_relaxed) || mode_ == Mode::Off || gpu == nullptr || dispatch == nullptr)
 			return;
 		if (renderImage.num_planes <= 0 || renderImage.planes[0].texture == nullptr)
@@ -1386,79 +2614,130 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		{
 			const uint64_t era = vectorEngine->FieldEra();
 			if (gpu_->hasMotionEra && era != gpu_->lastMotionEra)
+			{
 				gpu_->ForgetHistory(gpu);
+				hasMainHistorySeq_ = false;
+				lastMainHistorySeq_ = 0;
+				lastMainOutPlanes_ = 0;
+			}
 			gpu_->lastMotionEra = era;
 			gpu_->hasMotionEra = true;
 		}
 		if (discontinuity)
+		{
 			gpu_->ForgetHistory(gpu);
+			hasMainHistorySeq_ = false;
+			lastMainHistorySeq_ = 0;
+			lastMainOutPlanes_ = 0;
+		}
 
 		const pl_tex lumaTex = renderImage.planes[0].texture;
 		const int w = lumaTex->params.w;
 		const int h = lumaTex->params.h;
 		if (w <= 0 || h <= 0)
 			return;
-		const int sourceBits = renderImage.repr.bits.color_depth > 0
-			? renderImage.repr.bits.color_depth
-			: (renderImage.repr.bits.sample_depth > 0 ? renderImage.repr.bits.sample_depth : 10);
+		int resolvedBits = 10;
+		double stage0CuY = 0.0;
+		ResolveTdPlaneCodeDomain(lumaTex, renderImage.repr.bits, resolvedBits, stage0CuY);
 
 		Config cfg = lastConfig_;
-		cfg.sourceBits = (PeakCodeForBits(sourceBits) > 0.0) ? sourceBits : 10;
+		cfg.sourceBits = resolvedBits;
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
 
-		const bool ycbcr = pl_color_system_is_ycbcr_like(renderImage.repr.sys);
+		if (renderFrameGen_ == 0u)
+			renderFrameGen_ = 1u;
+		const uint64_t renderKey = renderFrameGen_;
+
+		const bool ycbcr = pl_color_system_is_ycbcr_like(renderImage.repr.sys) &&
+			(renderImage.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION);
 		const int cw = (ycbcr && renderImage.num_planes >= 2 && renderImage.planes[1].texture != nullptr)
 			? renderImage.planes[1].texture->params.w : 0;
 		const int ch = (ycbcr && renderImage.num_planes >= 2 && renderImage.planes[1].texture != nullptr)
 			? renderImage.planes[1].texture->params.h : 0;
-		const ChromaSubsampling codedSub = (cw > 0 && cw < w)
-			? ((ch > 0 && ch < h) ? ChromaSubsampling::Yuv420 : ChromaSubsampling::Yuv422)
+		const int effW = ScaledRebaseDim(w, lastRebaseFactorX_);
+		const int effH = ScaledRebaseDim(h, lastRebaseFactorY_);
+		const int effCW = (cw > 0) ? ScaledRebaseDim(cw, lastRebaseFactorX_) : 0;
+		const int effCH = (ch > 0) ? ScaledRebaseDim(ch, lastRebaseFactorY_) : 0;
+		const ChromaSubsampling codedSub = (effCW > 0 && effCW < effW)
+			? ((effCH > 0 && effCH < effH) ? ChromaSubsampling::Yuv420 : ChromaSubsampling::Yuv422)
 			: ChromaSubsampling::Yuv444;
 		const DeliveredChromaFormat delivFmt = (codedSub == ChromaSubsampling::Yuv420)
 			? DeliveredChromaFormat::Yuv420
 			: ((codedSub == ChromaSubsampling::Yuv422) ? DeliveredChromaFormat::Yuv422 : DeliveredChromaFormat::Yuv444);
 
 		// Declare stepped kUserTemporalDetail VRAM budget & honor VramGovernor grants.
-		const uint64_t lcBytes = Gpu::TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cfg.cellPx) +
-			LiveGpuRuntime::EstimatedBridgePersistentBytes(w, h, cw, ch);
-		const VpSkeleton::VramUser vUser = Gpu::TdV2GpuEngine::MakeVramUserForConfig(
-			w, h, delivFmt, codedSub, cfg, false, false, lcBytes);
+		uint64_t lumaEst = 0, chromaEst = 0, lcEst = 0;
+		const VpSkeleton::VramUser vUser = LiveGpuRuntime::MakeHostVramUser(
+			effW, effH, effCW, effCH, delivFmt, codedSub, cfg, &lumaEst, &chromaEst, &lcEst);
 		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserTemporalDetail, true);
 		VpSkeleton::VramUsers::Instance().Declare(this, vUser, gpu_->TotalAllocatedPersistentBytes());
 		gpu_->vramDeclared = true;
 
 		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
 		{
-			gpu_->ForgetHistory(gpu);
-			gpu_->UnbindSpare();
+			gpu_->ReleaseGpuTextures(gpu, this);
+			hasMainHistorySeq_ = false;
+			lastMainHistorySeq_ = 0;
+			lastMainOutPlanes_ = 0;
+			VpSkeleton::VramUsers::Instance().Declare(this, vUser, 0u);
 			if (syncFallback)
 				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
 					"Temporal detail shed by VRAM governor (insufficient video memory)"));
 			return;
 		}
 
-		if (!gpu_->EnsureArenaReserved(gpu, w, h, cw, ch, delivFmt, codedSub, cfg))
+		rebaseActive_ = rebaseActive;
+		const bool boolRebaseOnly = (rebaseActive || lastRebaseScaled_) &&
+			(mode_ == Mode::On) && (effW == w) && (effH == h);
+		const bool rebaseDownscale = boolRebaseOnly ||
+			(lastRebaseFactorX_ < 1.0 - 1e-6) || (lastRebaseFactorY_ < 1.0 - 1e-6) ||
+			(effW != w) || (effH != h);
+
+		VpSkeleton::UserGrant vGrant{};
+		const bool haveGrant = VpSkeleton::VramUsers::Instance().FindGrant(VpSkeleton::kUserTemporalDetail, vGrant);
+		const bool allowChromaArm = (effCW > 0 && effCH > 0) &&
+			(!haveGrant || (!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst)));
+		if (!allowChromaArm)
+			gpu_->ReleaseChromaGpu(gpu);
+		if (haveGrant && (vGrant.shed || (vGrant.reduced && vGrant.bytes < lumaEst + chromaEst + lcEst)))
+			gpu_->lateCarry.Reset(gpu);
+
+		if (!boolRebaseOnly)
 		{
-			standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation refused");
-			if (syncFallback)
-				syncFallback(FallbackCatalog::Engaged("scratch_arena", "Temporal detail ScratchArena reservation failed"));
-			RebuildStatusString();
-			return;
+			if (!gpu_->EnsureArenaReserved(gpu, effW, effH, allowChromaArm ? effCW : 0, allowChromaArm ? effCH : 0, delivFmt, codedSub, cfg, this))
+			{
+				standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation refused");
+				if (syncFallback)
+					syncFallback(FallbackCatalog::Engaged("scratch_arena", "Temporal detail ScratchArena reservation failed"));
+				RebuildStatusString();
+				return;
+			}
+			VpSkeleton::VramUsers::Instance().Declare(this, vUser, gpu_->TotalAllocatedPersistentBytes());
 		}
+		gpu_->bridgeSsboPool.BeginRenderFrame(renderKey);
+		gpu_->lumaEngine.BeginRenderFrame(renderKey);
+		gpu_->chromaEngine.BeginRenderFrame(renderKey);
+
+		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
+		double snapPeriodMs = 0.0, snapRenderMs = 0.0, snapBudgetMs = 0.0;
+		bool snapMeasured = false;
+		if (demand != nullptr && declaredHost_ != nullptr)
+			(void)demand->SlotBudgetSnapshotOf(declaredHost_, snapPeriodMs, snapRenderMs, snapBudgetMs, snapMeasured);
 
 		// Check if incomplete TdV2SliceWork from previous post-present slot indicates spare budget shortfall.
 		if (gpu_->sliceWork.HasWork())
-			liveSpareShortfall_ = true;
+		{
+			if (!snapMeasured || snapBudgetMs > 0.0)
+				liveSpareShortfall_ = true;
+			gpu_->sliceWork.ClearPendingWork();
+		}
 
-		// Register / arm post-present P3 SpareHost job when UnifiedHorizonLadder::ActiveLeadE() > 0 in shadow | on.
-		Vpv::Skeleton::IExternalDemand* demand = demandInjected_ ? declaredDemand_ : Vpv::Skeleton::Demand();
+		// Register / arm post-present P3 SpareHost job when UnifiedHorizonLadder::ActiveLeadE() > 0 in shadow | on
+		// and SourceRebase is not downscaling stage-0 P13 frames.
 		const int activeLead = horizonLadder_.ActiveLeadE();
-		const bool rebaseScaled = (input_.width > 0 && input_.height > 0) &&
-			(std::abs(w - input_.width) > 4 && false); // w,h here is stage-0 renderImage; P3 precomputes stage-0 P13 frames
-		(void)rebaseScaled;
 
-		if (demand != nullptr && declaredHost_ != nullptr && activeLead > 0)
+		if (demand != nullptr && declaredHost_ != nullptr && activeLead > 0 && !rebaseDownscale)
 		{
 			VpSkeleton::SpareHost* spare = demand->SpareHostOf(declaredHost_);
 			if (spare != nullptr)
@@ -1491,61 +2770,75 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 				const void* hostKey = declaredHost_;
 				LiveGpuRuntime* rt = gpu_.get();
 
-				// Protect {baseSeq, baseSeq - 1, baseSeq - 2} so P3 precompute never evicts in-use render slots.
-				const uint64_t prot[3] = {
-					baseSeq,
-					baseSeq >= 1u ? (baseSeq - 1u) : Gpu::kInvalidBandRingSeq,
-					baseSeq >= 2u ? (baseSeq - 2u) : Gpu::kInvalidBandRingSeq
-				};
-				rt->lumaEngine.SetProtectedBandRingSeqs(prot, 3u);
+				// PROD-13: Protect {baseSeq, baseSeq - 1} in both 6-slot codeRing and 6-slot bandRing_,
+				// leaving kBandRingSlots - 2 == 4 free slots for {baseSeq + 1 .. baseSeq + 4} with zero self-eviction!
+				const uint64_t prevProt = baseSeq >= 1u ? (baseSeq - 1u) : Gpu::kInvalidBandRingSeq;
+				rt->SetProtectedCodeSeqs(baseSeq, prevProt);
+				const uint64_t prot[2] = { baseSeq, prevProt };
+				rt->lumaEngine.SetProtectedBandRingSeqs(prot, prevProt != Gpu::kInvalidBandRingSeq ? 2u : 1u);
+				const pl_bit_encoding stage0BitsEnc = renderImage.repr.bits;
 
-				const uint32_t futureCount = static_cast<uint32_t>((std::min)(activeLead, Gpu::TdV2GpuEngine::kBandRingSlots));
-				rt->sliceWork.BeginFrameWork(futureCount,
-					[rt, gpu, dispatch, demand, hostKey, baseSeq, w, h, fullAr, cfg](uint32_t startRow, uint32_t rowCount) -> double
-					{
-						const auto t0 = std::chrono::steady_clock::now();
-						rt->arena.BeginFrame();
-						rt->bridgeSsboPool.BeginFrame();
-						for (uint32_t idx = 0; idx < rowCount; ++idx)
+				const int maxFuture = (std::min)(activeLead, (std::max)(0, Gpu::TdV2GpuEngine::kBandRingSlots - 2));
+				uint32_t futureCount = 0u;
+				for (int fi = 0; fi < maxFuture; ++fi)
+				{
+					const Vpv::Skeleton::FrameMemo fmCheck = demand->MemoFor(hostKey, baseSeq + 1u + static_cast<uint64_t>(fi));
+					if (!fmCheck.Valid())
+						break;
+					++futureCount;
+				}
+				if (futureCount > 0u)
+				{
+					rt->sliceWork.BeginFrameWork(futureCount,
+						[rt, gpu, dispatch, demand, hostKey, baseSeq, w, h, fullAr, cfg, renderKey, stage0BitsEnc](uint32_t startRow, uint32_t rowCount) -> double
 						{
-							const uint64_t fSeq = baseSeq + 1u + static_cast<uint64_t>(startRow + idx);
-							const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(hostKey, fSeq);
-							if (!fm.Valid())
-								break;
-							VpSkeleton::VariantKey vk;
-							vk.plane = 1; // plane 1 = first plane (luma of YUV source)
-							const VpSkeleton::AcquireResult p13 = fm.memo->Acquire(
-								VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
-							pl_tex p13Tex = (p13.Ok() && p13.gpu.Valid())
-								? static_cast<pl_tex>(p13.gpu.resource != nullptr ? p13.gpu.resource : p13.gpu.view)
-								: nullptr;
-							if (p13Tex == nullptr || p13Tex->params.w != w || p13Tex->params.h != h)
-								break;
-							const Vpv::Capture::SourcePlaneSet* facts = Vpv::Capture::SourcePlanes::FactsOf(p13);
-							const int fBits = (facts != nullptr && facts->sourceBits > 0) ? facts->sourceBits : cfg.sourceBits;
-							const pl_bit_encoding bitsEnc = (facts != nullptr) ? facts->repr.bits : pl_bit_encoding{};
-							const double cu = VpvGpu::CodeUnit(p13Tex, bitsEnc, fBits);
-							if (!(cu > 0.0))
-								break;
-
-							bool hasClean = false;
-							int unpackDisp = 0;
-							pl_tex codeTex = rt->EnsureCodeRingLuma(
-								gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp);
-							if (codeTex == nullptr)
-								break;
-							if (!rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr))
+							const auto t0 = std::chrono::steady_clock::now();
+							rt->arena.BeginFrame();
+							rt->bridgeSsboPool.BeginRenderFrame(renderKey);
+							rt->lumaEngine.BeginRenderFrame(renderKey);
+							for (uint32_t idx = 0; idx < rowCount; ++idx)
 							{
-								if (rt->lumaEngine.PrecomputeBandRingFrame(
-									gpu, dispatch, fSeq, codeTex, fullAr, fBits, &rt->arena))
+								const uint64_t fSeq = baseSeq + 1u + static_cast<uint64_t>(startRow + idx);
+								const Vpv::Skeleton::FrameMemo fm = demand->MemoFor(hostKey, fSeq);
+								if (!fm.Valid())
+									break;
+								VpSkeleton::VariantKey vk;
+								vk.plane = 1; // plane 1 = first plane (luma of YUV source)
+								const VpSkeleton::AcquireResult p13 = fm.memo->Acquire(
+									VpSkeleton::kP13SourceRing, fSeq, VpSkeleton::AcquireForm::Gpu, vk);
+								pl_tex p13Tex = (p13.Ok() && p13.gpu.Valid())
+									? static_cast<pl_tex>(p13.gpu.resource != nullptr ? p13.gpu.resource : p13.gpu.view)
+									: nullptr;
+								if (p13Tex == nullptr || p13Tex->params.w != w || p13Tex->params.h != h)
+									break;
+								const int fBits = cfg.sourceBits;
+								double cu = 0.0;
+								if (!ResolveP13CodeUnitForTargetBits(p13Tex, p13, stage0BitsEnc, fBits, cu))
+									break;
+
+								bool hasClean = false;
+								int unpackDisp = 0;
+								pl_tex codeTex = rt->EnsureCodeRingLuma(
+									gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp);
+								if (codeTex == nullptr)
+									break;
+								if (!rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr))
 								{
-									++rt->sparePrecomputeRuns;
+									if (rt->lumaEngine.PrecomputeBandRingFrame(
+										gpu, dispatch, fSeq, codeTex, fullAr, fBits, &rt->arena))
+									{
+										++rt->sparePrecomputeRuns;
+									}
 								}
 							}
-						}
-						const auto t1 = std::chrono::steady_clock::now();
-						return std::chrono::duration<double, std::milli>(t1 - t0).count();
-					});
+							const auto t1 = std::chrono::steady_clock::now();
+							return std::chrono::duration<double, std::milli>(t1 - t0).count();
+						});
+				}
+				else
+				{
+					rt->sliceWork.ClearPendingWork();
+				}
 			}
 		}
 		else
@@ -1553,20 +2846,30 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			gpu_->UnbindSpare();
 		}
 
-		// In Mode::Shadow, run live non-mutating GPU shadow evaluation (telemetry & bandRing exercise, zero output pixel change!).
-		if (mode_ == Mode::Shadow)
+		// In Mode::Shadow, run live non-mutating GPU shadow evaluation when stage-0 dims match reserved arena.
+		if (mode_ == Mode::Shadow && !rebaseDownscale)
 		{
-			const double cu = VpvGpu::CodeUnit(lumaTex, renderImage.repr.bits, cfg.sourceBits);
+			const double cu = stage0CuY;
 			if (cu > 0.0)
 			{
 				gpu_->arena.BeginFrame();
-				gpu_->bridgeSsboPool.BeginFrame();
+				gpu_->bridgeSsboPool.BeginRenderFrame(renderKey);
+				gpu_->lumaEngine.BeginRenderFrame(renderKey);
+				gpu_->chromaEngine.BeginRenderFrame(renderKey);
 				bool hasClean = false;
 				int bridgeDisp = 0;
 				pl_tex curCodeTex = gpu_->EnsureCodeRingLuma(
 					gpu, dispatch, input_.seq, lumaTex, cfg.sourceBits, cu, nullptr, nullptr, hasClean, bridgeDisp);
 				if (curCodeTex != nullptr)
 				{
+					ResampledCellMasks shadowMasks;
+					BuildTargetCellMasks(input_, w, h, cfg.cellPx, shadowMasks);
+					const int shPriorBits = (input_.p16SourceBits > 0) ? input_.p16SourceBits : 10;
+					const double shStepDelta = (input_.hasStepPrior && shPriorBits != cfg.sourceBits)
+						? (input_.estimatedStepDelta * (DepthScale(cfg.sourceBits) / DepthScale(shPriorBits)))
+						: input_.estimatedStepDelta;
+					const int foCw = (w + cfg.cellPx - 1) / cfg.cellPx;
+					const int foCh = (h + cfg.cellPx - 1) / cfg.cellPx;
 					Gpu::GpuFrameInput gi{};
 					gi.seq = input_.seq;
 					gi.w = w;
@@ -1575,15 +2878,15 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					gi.receivedYTex = curCodeTex;
 					gi.cleanYTex = nullptr;
 					gi.hasCleanSplit = false;
+					gi.hasStepPrior = input_.hasStepPrior;
+					gi.estimatedStepDelta = shStepDelta;
 					gi.frameRole = input_.role.role;
 					gi.isConfirmedPeak = input_.role.isConfirmedPeak;
-					gi.explicitFocusChangeCells = input_.FocusChangeCells();
-					gi.p11FocusConfidence = input_.InFocusConfCells();
-					const int foCw = (w + cfg.cellPx - 1) / cfg.cellPx;
-					const int foCh = (h + cfg.cellPx - 1) / cfg.cellPx;
-					gi.faceMask = input_.FaceMaskCells();
+					gi.explicitFocusChangeCells = shadowMasks.focusChangePtr;
+					gi.p11FocusConfidence = shadowMasks.inFocusConfPtr;
+					gi.faceMask = shadowMasks.facePtr;
 					gi.fastObjectMaskTex = gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, foCw, foCh);
-					gi.fastObjectMask = (gi.fastObjectMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
+					gi.fastObjectMask = (gi.fastObjectMaskTex != nullptr) ? nullptr : shadowMasks.fastObjPtr;
 					gi.isResync = discontinuity;
 					Gpu::GpuFrameOutput go{};
 					(void)gpu_->lumaEngine.ProcessFrameGpu(gpu, dispatch, gi, go, &gpu_->arena, &standIns_);
@@ -1629,15 +2932,19 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		}
 		if (source.num_planes <= 0 || source.planes[0].texture == nullptr || !source.planes[0].texture->params.sampleable)
 			return false;
-		const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys);
+		const bool isDolbyVision = (source.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION);
+		const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys) || isDolbyVision;
 		if (!ycbcr || source.num_planes > 3)
 			return false;
 
+		if (gpu != nullptr && retiredGpu_)
+		{
+			retiredGpu_->ReleaseAll(gpu, nullptr);
+			retiredGpu_.reset();
+		}
 		if (!gpu_)
 			gpu_.reset(new LiveGpuRuntime());
 		gpu_->EnsureDeviceMatch(gpu, this);
-		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
-			return false;
 
 		const pl_tex srcY = source.planes[0].texture;
 		const int w = srcY->params.w;
@@ -1645,25 +2952,27 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		if (w <= 0 || h <= 0)
 			return false;
 
-		const int sourceBits = source.repr.bits.color_depth > 0
-			? source.repr.bits.color_depth
-			: (source.repr.bits.sample_depth > 0 ? source.repr.bits.sample_depth : 10);
+		int resolvedBits = 10;
+		double cuY = 0.0;
+		ResolveTdPlaneCodeDomain(srcY, source.repr.bits, resolvedBits, cuY);
 		Config cfg = lastConfig_;
-		cfg.sourceBits = (PeakCodeForBits(sourceBits) > 0.0) ? sourceBits : 10;
+		cfg.sourceBits = resolvedBits;
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
-
-		const double cuY = VpvGpu::CodeUnit(srcY, source.repr.bits, cfg.sourceBits);
 		if (!(cuY > 0.0))
 			return false;
 
-		const bool hasChromaPlanes = (source.num_planes == 2 && source.planes[1].texture != nullptr &&
-			source.planes[1].texture->params.format != nullptr && source.planes[1].texture->params.format->num_components >= 2) ||
-			(source.num_planes == 3 && source.planes[1].texture != nullptr && source.planes[2].texture != nullptr);
+		const bool hasChromaPlanes = !isDolbyVision &&
+			((source.num_planes == 2 && source.planes[1].texture != nullptr &&
+			  source.planes[1].texture->params.format != nullptr && source.planes[1].texture->params.format->num_components >= 2) ||
+			 (source.num_planes == 3 && source.planes[1].texture != nullptr && source.planes[2].texture != nullptr));
 		const bool semiPlanarUv = (source.num_planes == 2 && hasChromaPlanes);
 		const int cw = hasChromaPlanes ? source.planes[1].texture->params.w : 0;
 		const int ch = hasChromaPlanes ? source.planes[1].texture->params.h : 0;
-		const double cuC = hasChromaPlanes ? VpvGpu::CodeUnit(source.planes[1].texture, source.repr.bits, cfg.sourceBits) : 0.0;
+		int dummyChromaBits = cfg.sourceBits;
+		double cuC = 0.0;
+		if (hasChromaPlanes)
+			ResolveTdPlaneCodeDomain(source.planes[1].texture, source.repr.bits, dummyChromaBits, cuC);
 		const bool swapUv = semiPlanarUv && (source.planes[1].component_mapping[0] == 2);
 
 		const ChromaSubsampling codedSub = (cw > 0 && cw < w)
@@ -1673,22 +2982,34 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			? DeliveredChromaFormat::Yuv420
 			: ((codedSub == ChromaSubsampling::Yuv422) ? DeliveredChromaFormat::Yuv422 : DeliveredChromaFormat::Yuv444);
 
+		uint64_t lumaEst = 0, chromaEst = 0, lcEst = 0;
+		const VpSkeleton::VramUser vUserCheck = LiveGpuRuntime::MakeHostVramUser(
+			w, h, cw, ch, delivFmt, codedSub, cfg, &lumaEst, &chromaEst, &lcEst);
+		if (VpSkeleton::VramUsers::Instance().IsShed(VpSkeleton::kUserTemporalDetail))
+		{
+			gpu_->ReleaseGpuTextures(gpu, this);
+			hasMainHistorySeq_ = false;
+			lastMainHistorySeq_ = 0;
+			lastMainOutPlanes_ = 0;
+			if (gpu_->vramDeclared)
+				VpSkeleton::VramUsers::Instance().Declare(this, vUserCheck, 0u);
+			if (syncFallback)
+				syncFallback(FallbackCatalog::Engaged("product.temporal_detail",
+					"Temporal detail shed by VRAM governor (insufficient video memory)"));
+			return false;
+		}
 		VpSkeleton::UserGrant vGrant{};
 		const bool haveGrant = VpSkeleton::VramUsers::Instance().FindGrant(VpSkeleton::kUserTemporalDetail, vGrant);
-		const uint64_t lumaEst = Gpu::TdV2GpuEngine::EstimatedPersistentVramBytes(
-			w, h, cfg.cellPx, Gpu::Detail::BandStoragePreset(cfg), false, false, false,
-			cfg.enableTwoFrameSameRoleStatsPool, cfg.enableAnchoredCarry, cfg.chromaReuseLumaWeights,
-			cfg.enableRegionTailoring || cfg.enableRegionDeband, cfg.enableBandRingCache, ShouldUseNorm16Bands(cfg),
-			false, cfg.enableAsymmetricBlindC, cfg.enableFocusMapBokehGate);
-		const uint64_t chromaEst = hasChromaPlanes ? Gpu::TdV2GpuEngine::EstimatedChromaVramBytesFor(w, h, delivFmt, codedSub) : 0u;
 		const bool allowChromaByVram = hasChromaPlanes && (cuC > 0.0) &&
-			(!haveGrant || !vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst);
-		const bool allowLateCarryByVram = !haveGrant || !vGrant.reduced ||
-			vGrant.bytes >= lumaEst + chromaEst + Gpu::TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cfg.cellPx);
+			(!haveGrant || (!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst)));
+		const bool allowLateCarryByVram = !haveGrant ||
+			(!vGrant.shed && (!vGrant.reduced || vGrant.bytes >= lumaEst + chromaEst + lcEst));
+		if (!allowChromaByVram)
+			gpu_->ReleaseChromaGpu(gpu);
 		if (!allowLateCarryByVram)
 			gpu_->lateCarry.Reset(gpu);
 
-		if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaByVram ? cw : 0, allowChromaByVram ? ch : 0, delivFmt, codedSub, cfg))
+		if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaByVram ? cw : 0, allowChromaByVram ? ch : 0, delivFmt, codedSub, cfg, this))
 		{
 			standIns_.Engage(StandInKind::GpuScratchShortage, "ScratchArena reservation failed in Entrance");
 			if (syncFallback)
@@ -1716,8 +3037,13 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 		}
 
+		if (renderFrameGen_ == 0u)
+			renderFrameGen_ = 1u;
+		const uint64_t renderKey = renderFrameGen_;
 		gpu_->arena.BeginFrame();
-		gpu_->bridgeSsboPool.BeginFrame();
+		gpu_->bridgeSsboPool.BeginRenderFrame(renderKey);
+		gpu_->lumaEngine.BeginRenderFrame(renderKey);
+		gpu_->chromaEngine.BeginRenderFrame(renderKey);
 		int totalDispatches = 0;
 
 		const ActiveRect activeAr = ActiveRectFromFrame(source, w, h);
@@ -1759,9 +3085,30 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			gsRect.x1 = activeAr.x1;
 			gsRect.y1 = activeAr.y1;
 		}
+		// SEAM-11: Resolve per-sequence CPU products locally for Frame B (seq != input_.seq) without mutating Frame A's input_.
+		TdHostFrameInput localSeqInput;
+		if (!perPictureOnly && seq != input_.seq)
+		{
+			SkeletonTdProducts seqProducts(demand, declaredHost_);
+			Frame bFrame;
+			bFrame.host = declaredHost_;
+			bFrame.seq = seq;
+			bFrame.width = (lastDeliveredW_ > 0) ? lastDeliveredW_ : w;
+			bFrame.height = (lastDeliveredH_ > 0) ? lastDeliveredH_ : h;
+			bFrame.sourceWidth = (lastSourceW_ > 0) ? lastSourceW_ : (rebased ? input_.width : w);
+			bFrame.sourceHeight = (lastSourceH_ > 0) ? lastSourceH_ : (rebased ? input_.height : h);
+			bFrame.cropOriginX = lastCropOriginX_;
+			bFrame.cropOriginY = lastCropOriginY_;
+			PopulateFrameInputForSeq(
+				bFrame, seq, (demand != nullptr && declaredHost_ != nullptr) ? &seqProducts : nullptr,
+				lastFaceWanted_, nullptr, localSeqInput,
+				nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+		}
+		const TdHostFrameInput& activeIn = (!perPictureOnly && seq != input_.seq) ? localSeqInput : input_;
+
 		VpSkeleton::AcquireResult p10Res;
 		const GrainSplit::Gpu::Frame* p10Frame = nullptr;
-		if (curMemo.Valid() && seq != 0u)
+		if (!perPictureOnly && curMemo.Valid() && seq != 0u)
 		{
 			const VpSkeleton::VariantKey gKey = GrainSplit::Gpu::VariantFor(
 				w, h, splitScale, cfg.sourceBits, gsRect, planeStage);
@@ -1786,19 +3133,22 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		{
 			return false;
 		}
-		if (p10Frame != nullptr &&
+		const bool needRecYScratch = (p10Frame != nullptr) || perPictureOnly;
+		if (needRecYScratch &&
 			!Gpu::Detail::EnsureTex(gpu, gpu_->recYScratchTex, w, h, fmtR32, true, true, false, false))
 		{
 			return false;
 		}
 
+		if (!perPictureOnly)
+			gpu_->SetProtectedCodeSeqs(seq, seq >= 1u ? (seq - 1u) : Gpu::kInvalidBandRingSeq, seq + 1u);
 		bool hasCleanY = false;
 		pl_tex curCleanOrCodeTex = gpu_->EnsureCodeRingLuma(
 			gpu, dispatch, seq, srcY, cfg.sourceBits, cuY,
-			p10Frame, (p10Frame != nullptr) ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches);
+			p10Frame, needRecYScratch ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches, !perPictureOnly);
 		if (curCleanOrCodeTex == nullptr)
 			return false;
-		pl_tex recYCodeTex = (p10Frame != nullptr) ? gpu_->recYScratchTex : curCleanOrCodeTex;
+		pl_tex recYCodeTex = needRecYScratch ? gpu_->recYScratchTex : curCleanOrCodeTex;
 		pl_tex outYCodeTex = gpu_->outYCodeTex;
 		pl_tex tdDeltaTex = gpu_->tdDeltaTex;
 
@@ -1815,28 +3165,39 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		VpMotion::VerifiedField vfPrev{}, vfNext{};
 		bool hasPrevMotion = false;
 		bool hasNextMotion = false;
+		bool prevIsFwd = false;
+		bool hasPrevFb = false;
+		bool hasNextFb = false;
 		pl_tex prevFieldTex = gpu_->dummyFieldTex;
+		pl_tex prevOppTex = gpu_->dummyFieldTex;
 		pl_tex nextFieldTex = gpu_->dummyFieldTex;
+		pl_tex nextOppTex = gpu_->dummyFieldTex;
 		float prevSign = 1.0f;
 		float nextSign = 1.0f;
-		if (gpu_->vectorEngine != nullptr && seq >= 1u)
+		if (!perPictureOnly && gpu_->vectorEngine != nullptr && seq >= 1u)
 		{
 			if (gpu_->vectorEngine->FieldOf(seq, vfPrev) && vfPrev.pairFrom + 1u == seq && vfPrev.pairTo == seq)
 			{
 				if (vfPrev.bwd != nullptr)
 				{
-					prevFieldTex = vfPrev.bwd; // B -> A = t -> t-1 directly!
+					prevFieldTex = vfPrev.bwd; // B -> A = t -> t-1 directly on t's grid!
 					prevSign = vfPrev.scaleToSourcePx;
 					hasPrevMotion = true;
+					if (vfPrev.fwd != nullptr)
+					{
+						prevOppTex = vfPrev.fwd;
+						hasPrevFb = true;
+					}
 				}
 				else if (vfPrev.fwd != nullptr)
 				{
-					prevFieldTex = vfPrev.fwd; // A -> B = t-1 -> t, negate for t -> t-1
+					prevFieldTex = vfPrev.fwd; // A -> B = t-1 -> t on (t-1)'s grid; invert via forward-landing search!
 					prevSign = -vfPrev.scaleToSourcePx;
+					prevIsFwd = true;
 					hasPrevMotion = true;
 				}
 			}
-			if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && !perPictureOnly)
+			if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0)
 			{
 				if (gpu_->vectorEngine->FieldOf(seq + 1u, vfNext) &&
 					vfNext.pairFrom == seq && vfNext.pairTo == seq + 1u && vfNext.fwd != nullptr)
@@ -1844,64 +3205,163 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					nextFieldTex = vfNext.fwd; // A -> B = t -> t+1 on t's grid!
 					nextSign = vfNext.scaleToSourcePx;
 					hasNextMotion = true;
+					if (vfNext.bwd != nullptr)
+					{
+						nextOppTex = vfNext.bwd;
+						hasNextFb = true;
+					}
+				}
+			}
+		}
+		if (!perPictureOnly && seq == input_.seq)
+		{
+			if (!hasPrevMotion && lastPrevCpuMotion_ != nullptr)
+			{
+				pl_tex cpuPrev = gpu_->UploadCpuMotionField(gpu, fmtRGBA32, gpu_->prevCpuVecTex, lastPrevCpuMotion_);
+				if (cpuPrev != nullptr)
+				{
+					prevFieldTex = cpuPrev;
+					prevSign = 1.0f;
+					prevIsFwd = false;
+					hasPrevMotion = true;
+				}
+			}
+			if (!hasNextMotion && !horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0 && lastNextCpuMotion_ != nullptr)
+			{
+				pl_tex cpuNext = gpu_->UploadCpuMotionField(gpu, fmtRGBA32, gpu_->nextCpuVecTex, lastNextCpuMotion_);
+				if (cpuNext != nullptr)
+				{
+					nextFieldTex = cpuNext;
+					nextSign = 1.0f;
+					hasNextMotion = true;
 				}
 			}
 		}
 
-		const float vecScaleX = static_cast<float>(factorX > 0.0 ? factorX : 1.0);
-		const float vecScaleY = static_cast<float>(factorY > 0.0 ? factorY : 1.0);
+		const double effScaleX = (factorX > 0.0 && std::isfinite(factorX)) ? factorX : 1.0;
+		const double effScaleY = (factorY > 0.0 && std::isfinite(factorY)) ? factorY : 1.0;
+		const ActiveRect nativeAr{
+			static_cast<int>(std::lround(static_cast<double>(activeAr.x0) / effScaleX)),
+			static_cast<int>(std::lround(static_cast<double>(activeAr.y0) / effScaleY)),
+			static_cast<int>(std::lround(static_cast<double>(activeAr.x1) / effScaleX)),
+			static_cast<int>(std::lround(static_cast<double>(activeAr.y1) / effScaleY))
+		};
+		Homography3x3 prevCamH{};
+		Homography3x3 nextCamH{};
+		if (demand != nullptr && declaredHost_ != nullptr && seq >= 1u && !perPictureOnly)
+		{
+			(void)ResolveTdPairCamera(demand, declaredHost_, seq - 1u, seq, /*forward=*/false, nativeAr, effScaleX, effScaleY, prevCamH);
+			if (!horizonDecision_.backwardOnly && horizonDecision_.activeLeadE > 0)
+				(void)ResolveTdPairCamera(demand, declaredHost_, seq, seq + 1u, /*forward=*/true, nativeAr, effScaleX, effScaleY, nextCamH);
+		}
+
+		const bool allowLateCarrySlot2 = !perPictureOnly &&
+			(horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry) &&
+			(hasPrevMotion || prevCamH.valid);
+		const bool hasCarry1 = !perPictureOnly &&
+			(hasPrevMotion || prevCamH.valid) &&
+			gpu_->lumaEngine.HasOneHopCarrySlot(seq, w, h);
+
+		const float vecScaleX = static_cast<float>(effScaleX);
+		const float vecScaleY = static_cast<float>(effScaleY);
 		float uHasPrev = hasPrevMotion ? 1.0f : 0.0f;
 		float uHasNext = hasNextMotion ? 1.0f : 0.0f;
-		float uPrevCls = static_cast<float>(RegionMotionClass::Object);
-		float uNextCls = static_cast<float>(RegionMotionClass::Object);
+		float uPrevIsFwd = prevIsFwd ? 1.0f : 0.0f;
+		float uHasCarry1 = (hasCarry1 || allowLateCarrySlot2) ? 1.0f : 0.0f;
+		float uPH0[4] = { static_cast<float>(prevCamH.h[0]), static_cast<float>(prevCamH.h[1]), static_cast<float>(prevCamH.h[2]), static_cast<float>(prevCamH.h[3]) };
+		float uPH1[4] = { static_cast<float>(prevCamH.h[4]), static_cast<float>(prevCamH.h[5]), static_cast<float>(prevCamH.h[6]), static_cast<float>(prevCamH.h[7]) };
+		float uPH2[4] = { static_cast<float>(prevCamH.h[8]), 0.0f, 0.0f, 0.0f };
+		float uNH0[4] = { static_cast<float>(nextCamH.h[0]), static_cast<float>(nextCamH.h[1]), static_cast<float>(nextCamH.h[2]), static_cast<float>(nextCamH.h[3]) };
+		float uNH1[4] = { static_cast<float>(nextCamH.h[4]), static_cast<float>(nextCamH.h[5]), static_cast<float>(nextCamH.h[6]), static_cast<float>(nextCamH.h[7]) };
+		float uNH2[4] = { static_cast<float>(nextCamH.h[8]), 0.0f, 0.0f, 0.0f };
 		{
-			const std::string mvHdr = VpvGpu::DefineInt("TD_BR_MCW", cellsW) + VpvGpu::DefineInt("TD_BR_MCH", cellsH);
-			pl_shader_desc mDescs[4] = {
-				VpvGpu::Sampled("prev_field_tex", prevFieldTex),
-				VpvGpu::Sampled("next_field_tex", nextFieldTex),
-				VpvGpu::Storage("out_mv", gpu_->motionVecAtlasTex),
-				VpvGpu::Storage("out_mm", gpu_->motionMetaAtlasTex)
-			};
-			pl_shader_var mVars[8] = {
-				VpvGpu::Var("u_has_prev", &uHasPrev),
-				VpvGpu::Var("u_has_next", &uHasNext),
-				VpvGpu::Var("u_prev_sign", &prevSign),
-				VpvGpu::Var("u_next_sign", &nextSign),
-				VpvGpu::Var("u_vec_scale_x", &vecScaleX),
-				VpvGpu::Var("u_vec_scale_y", &vecScaleY),
-				VpvGpu::Var("u_prev_cls", &uPrevCls),
-				VpvGpu::Var("u_next_cls", &uNextCls)
-			};
+			const int effCellPx = cfg.cellPx > 0 ? cfg.cellPx : kCanonicalBlockPx;
+			std::string mvHdr = VpvGpu::DefineInt("TD_BR_MCW", cellsW) +
+				VpvGpu::DefineInt("TD_BR_MCH", cellsH) +
+				VpvGpu::DefineInt("TD_BR_CELL_PX", effCellPx) +
+				VpvGpu::DefineInt("TD_BR_PREV_HAS_FB", hasPrevFb ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_NEXT_HAS_FB", hasNextFb ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_HAS_PREV_CAM", prevCamH.valid ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_HAS_NEXT_CAM", nextCamH.valid ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
+				VpvGpu::DefineInt("TD_BR_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object)) +
+				VpvGpu::Define("TD_BR_STILL_SPEED", kStillObjectSpeedPx) +
+				VpvGpu::Define("TD_BR_HOMOG_W_FLOOR", kHomographyDenominatorFloor);
+			mvHdr += "bool td_br_is_bad(float v) { return (floatBitsToUint(v) & 0x7F800000u) == 0x7F800000u; }\n";
+			std::vector<pl_shader_desc> mDescs;
+			mDescs.reserve(6);
+			mDescs.push_back(VpvGpu::Sampled("prev_field_tex", prevFieldTex));
+			if (hasPrevFb)
+				mDescs.push_back(VpvGpu::Sampled("prev_opp_tex", prevOppTex));
+			mDescs.push_back(VpvGpu::Sampled("next_field_tex", nextFieldTex));
+			if (hasNextFb)
+				mDescs.push_back(VpvGpu::Sampled("next_opp_tex", nextOppTex));
+			mDescs.push_back(VpvGpu::Storage("out_mv", gpu_->motionVecAtlasTex));
+			mDescs.push_back(VpvGpu::Storage("out_mm", gpu_->motionMetaAtlasTex));
+
+			std::vector<pl_shader_var> mVars;
+			mVars.reserve(14);
+			mVars.push_back(VpvGpu::Var("u_has_prev", &uHasPrev));
+			mVars.push_back(VpvGpu::Var("u_has_next", &uHasNext));
+			mVars.push_back(VpvGpu::Var("u_prev_is_fwd", &uPrevIsFwd));
+			mVars.push_back(VpvGpu::Var("u_has_carry1", &uHasCarry1));
+			mVars.push_back(VpvGpu::Var("u_prev_sign", &prevSign));
+			mVars.push_back(VpvGpu::Var("u_next_sign", &nextSign));
+			mVars.push_back(VpvGpu::Var("u_vec_scale_x", &vecScaleX));
+			mVars.push_back(VpvGpu::Var("u_vec_scale_y", &vecScaleY));
+			if (prevCamH.valid)
+			{
+				mVars.push_back({ pl_var_vec4("u_ph0"), uPH0, true });
+				mVars.push_back({ pl_var_vec4("u_ph1"), uPH1, true });
+				mVars.push_back({ pl_var_vec4("u_ph2"), uPH2, true });
+			}
+			if (nextCamH.valid)
+			{
+				mVars.push_back({ pl_var_vec4("u_nh0"), uNH0, true });
+				mVars.push_back({ pl_var_vec4("u_nh1"), uNH1, true });
+				mVars.push_back({ pl_var_vec4("u_nh2"), uNH2, true });
+			}
 			if (!VpvGpu::PassWithParamSsboOverflow(
 				gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_pack_motion_atlas", mvHdr, kShaderPackMotionAtlasBody,
-				mDescs, 4, mVars, 8, Gpu::Detail::GroupsFor(cellsW, 16), Gpu::Detail::GroupsFor(cellsH, 16), 0, 16, 16))
+				mDescs.data(), static_cast<int>(mDescs.size()), mVars.data(), static_cast<int>(mVars.size()),
+				Gpu::Detail::GroupsFor(cellsW, 16), Gpu::Detail::GroupsFor(cellsH, 16), 0, 16, 16))
 			{
 				return false;
 			}
 			++totalDispatches;
 		}
+		const uint32_t fbSlotMask = ((hasPrevFb && hasCarry1) ? 0x5u : (hasPrevFb ? 0x1u : 0u)) | (hasNextFb ? 0x2u : 0u);
+		const bool effectiveCadenceRepeat = cadenceRepeat || (!perPictureOnly && hasMainHistorySeq_ && lastMainHistorySeq_ == seq);
+		const int activePriorBits = (activeIn.p16SourceBits > 0) ? activeIn.p16SourceBits : 10;
+		const double effEstimatedStepDelta = (!perPictureOnly && activeIn.hasStepPrior && activePriorBits != cfg.sourceBits)
+			? (activeIn.estimatedStepDelta * (DepthScale(cfg.sourceBits) / DepthScale(activePriorBits)))
+			: (!perPictureOnly ? activeIn.estimatedStepDelta : 0.0);
+		ResampledCellMasks targetMasks;
+		if (!perPictureOnly)
+			BuildTargetCellMasks(activeIn, w, h, cfg.cellPx, targetMasks);
+		const pl_tex sharedFoMaskTex = (!perPictureOnly && seq == input_.seq && !rebased)
+			? gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, cellsW, cellsH)
+			: nullptr;
 
 		// ---- Branch A: HorizonLevel::LateCarryH4 (up to kMaxLateCarryFrames = 2 decayed late-carry warp) ----
-		if (horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry)
+		if (!perPictureOnly && horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry)
 		{
-			if (isCut || !gpu_->lateCarry.HasStoredDelta() || !hasPrevMotion)
+			if (isCut || !gpu_->lateCarry.HasStoredDelta() || (!hasPrevMotion && !prevCamH.valid))
 			{
 				if (isCut)
 					gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
 				return false;
 			}
 			const Gpu::Detail::ResolvedA2StepPrior a2 = Gpu::Detail::ResolveA2StepPrior(
-				input_.hasStepPrior, input_.estimatedStepDelta, kDeadZonePhiInter, 0.0, &standIns_, cfg.sourceBits);
+				activeIn.hasStepPrior, effEstimatedStepDelta, kDeadZonePhiInter, 0.0, &standIns_, cfg.sourceBits);
 			Gpu::GpuLateCarryInput lci{};
 			lci.seq = seq;
 			lci.curCleanTex = curCleanOrCodeTex;
 			lci.active = activeAr;
 			lci.motionVecTex = gpu_->motionVecAtlasTex;
 			lci.motionMetaTex = gpu_->motionMetaAtlasTex;
-			const int lcCw = (w + cfg.cellPx - 1) / cfg.cellPx;
-			const int lcCh = (h + cfg.cellPx - 1) / cfg.cellPx;
-			lci.fastObjectMaskTex = gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, lcCw, lcCh);
-			lci.fastObjectMask = (lci.fastObjectMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
+			lci.fastObjectMaskTex = sharedFoMaskTex;
+			lci.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : targetMasks.fastObjPtr;
 			lci.stepTotalVar = a2.stats.valid ? a2.stats.totalVar : 0.0;
 			lci.pixelBoundKappa = cfg.pixelBoundKappa;
 			lci.cellPx = cfg.cellPx;
@@ -1942,23 +3402,33 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			char sumBuf[128] = {};
 			std::snprintf(sumBuf, sizeof(sumBuf), "H4-late-carry %d/%d, dispatches=%d",
 				lco.lateStreak, kMaxLateCarryFrames, totalDispatches);
+			LiveTdProductInputs lcPub = lastProductInputs_;
+			lcPub.settings = lastRuntimeSettings_;
+			lcPub.originalPathway = false;
+			lcPub.wiredToLiveRenderer = true;
+			lcPub.picturePassConnected = true;
+			lcPub.lateCarried = true;
+			lcPub.deltaValid = true;
+			lcPub.blocksValid = true;
+			lcPub.refinedFieldValid = true;
+			lastProductInputs_ = lcPub;
+			snapshot_ = BuildLiveTdProductSnapshot(lcPub);
+			if (snapshot_.engineRequested)
+				TdProducts::PublishLiveSnapshot(snapshot_.snapshot);
+			if (!perPictureOnly && !effectiveCadenceRepeat && slotIdx == 0)
+			{
+				lastMainHistorySeq_ = seq;
+				hasMainHistorySeq_ = true;
+				lastMainOutPlanes_ = 1;
+			}
 			livePictureSummary_ = sumBuf;
 			RebuildStatusString();
 			return true;
 		}
 
 		// ---- Branch B: Full / Trimmed / RenderAssist / BackwardOnly TD v2 Luma + Lean Chroma GPU Pass ----
-		pl_tex curCleanTex = nullptr;
-		bool curHasClean = false;
-		for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
-		{
-			if (s.valid && s.seq == seq && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits)
-			{
-				curCleanTex = s.codeTex;
-				curHasClean = s.hasClean;
-				break;
-			}
-		}
+		pl_tex curCleanTex = curCleanOrCodeTex;
+		bool curHasClean = hasCleanY;
 		if (curCleanTex == nullptr)
 			return false;
 
@@ -1988,11 +3458,13 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					pl_tex pTex = (p13Prev.Ok() && p13Prev.gpu.Valid())
 						? static_cast<pl_tex>(p13Prev.gpu.resource != nullptr ? p13Prev.gpu.resource : p13Prev.gpu.view)
 						: nullptr;
-					if (pTex != nullptr && pTex->params.w == w && pTex->params.h == h)
+					double prevCu = 0.0;
+					if (pTex != nullptr && pTex->params.w == w && pTex->params.h == h &&
+						ResolveP13CodeUnitForTargetBits(pTex, p13Prev, source.repr.bits, cfg.sourceBits, prevCu))
 					{
 						bool dummyClean = false;
 						prevCleanTex = gpu_->EnsureCodeRingLuma(
-							gpu, dispatch, seq - 1u, pTex, cfg.sourceBits, cuY, nullptr, nullptr, dummyClean, totalDispatches);
+							gpu, dispatch, seq - 1u, pTex, cfg.sourceBits, prevCu, nullptr, nullptr, dummyClean, totalDispatches);
 						if (prevCleanTex != nullptr)
 							prevCleanSeq = seq - 1u;
 					}
@@ -2026,11 +3498,13 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					pl_tex nTex = (p13Next.Ok() && p13Next.gpu.Valid())
 						? static_cast<pl_tex>(p13Next.gpu.resource != nullptr ? p13Next.gpu.resource : p13Next.gpu.view)
 						: nullptr;
-					if (nTex != nullptr && nTex->params.w == w && nTex->params.h == h)
+					double nextCu = 0.0;
+					if (nTex != nullptr && nTex->params.w == w && nTex->params.h == h &&
+						ResolveP13CodeUnitForTargetBits(nTex, p13Next, source.repr.bits, cfg.sourceBits, nextCu))
 					{
 						bool dummyClean = false;
 						nextCleanTex = gpu_->EnsureCodeRingLuma(
-							gpu, dispatch, fSeq, nTex, cfg.sourceBits, cuY, nullptr, nullptr, dummyClean, totalDispatches);
+							gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches);
 						if (nextCleanTex != nullptr)
 							nextCleanSeq = fSeq;
 					}
@@ -2038,7 +3512,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 			if (nextCleanTex != nullptr && !gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, activeAr))
 			{
-				liveFarthestMissing_ = true;
+				if (gpu_->sparePrecomputeRuns > 0u)
+					liveFarthestMissing_ = true;
 				if (!horizonDecision_.allowRenderAssist && horizonDecision_.level != HorizonLevel::FullH0)
 				{
 					nextCleanTex = nullptr;
@@ -2048,11 +3523,16 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		}
 
 		// Protect bound codeRing sequences during ExecuteGpuCore.
-		const uint64_t renderProt[3] = { seq, prevCleanSeq, nextCleanSeq };
+		const uint64_t renderProt[3] = {
+			perPictureOnly ? Gpu::kInvalidBandRingSeq : seq,
+			prevCleanSeq,
+			nextCleanSeq
+		};
 		gpu_->lumaEngine.SetProtectedBandRingSeqs(renderProt, 3u);
+		gpu_->SetProtectedCodeSeqs(renderProt[0], renderProt[1], renderProt[2]);
 
 		Gpu::GpuFrameInput gi{};
-		gi.seq = seq;
+		gi.seq = perPictureOnly ? Gpu::kInvalidBandRingSeq : seq;
 		gi.w = w;
 		gi.h = h;
 		gi.activeRect = activeAr;
@@ -2061,33 +3541,36 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		gi.hasCleanSplit = curHasClean;
 		gi.prevPeak.cleanTex = prevCleanTex;
 		gi.prevPeak.cleanSeq = prevCleanSeq;
-		gi.prevPeak.isExactCopyOfCurrent = (input_.codingGrid.valid && input_.codingGrid.exactCopyFracPrev1 >= 0.999);
+		gi.prevPeak.isExactCopyOfCurrent = (!perPictureOnly && activeIn.codingGrid.valid && activeIn.codingGrid.exactCopyFracPrev1 >= 0.999);
+		gi.prevPeak.cameraHomography = prevCamH;
 		gi.nextPeak.cleanTex = nextCleanTex;
 		gi.nextPeak.cleanSeq = nextCleanSeq;
+		gi.nextPeak.cameraHomography = nextCamH;
+		gi.stepCameraHomography = prevCamH;
 		gi.motionVecTex = gpu_->motionVecAtlasTex;
 		gi.motionMetaTex = gpu_->motionMetaAtlasTex;
-		gi.motionMetaFbSlotMask = 0x7u;
-		gi.explicitFocusChangeCells = input_.FocusChangeCells(); // Owner 12-05: explicitDefocusedCells stays nullptr!
-		gi.p11FocusConfidence = input_.InFocusConfCells();
-		const pl_tex sharedFoMaskTex = gpu_->ResolveSharedFastObjectMaskTex(
-			gpu, lastFoMaskD3dTex_, (w + cfg.cellPx - 1) / cfg.cellPx, (h + cfg.cellPx - 1) / cfg.cellPx);
-		gi.faceMask = input_.FaceMaskCells();
+		gi.motionMetaFbSlotMask = fbSlotMask;
+		gi.explicitFocusChangeCells = targetMasks.focusChangePtr; // Owner 12-05: explicitDefocusedCells stays nullptr!
+		gi.p11FocusConfidence = targetMasks.inFocusConfPtr;
+		gi.faceMask = targetMasks.facePtr;
 		gi.fastObjectMaskTex = sharedFoMaskTex;
-		gi.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
-		gi.hasStepPrior = input_.hasStepPrior;
-		gi.estimatedStepDelta = input_.estimatedStepDelta;
-		gi.transformIdentified8x8 = (input_.codingGrid.valid &&
-			input_.codingGrid.detectedPeriodX == 8 && input_.codingGrid.detectedPeriodY == 8);
+		gi.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : targetMasks.fastObjPtr;
+		gi.hasStepPrior = !perPictureOnly && activeIn.hasStepPrior;
+		gi.estimatedStepDelta = effEstimatedStepDelta;
+		gi.transformIdentified8x8 = (!perPictureOnly && activeIn.codingGrid.valid &&
+			activeIn.codingGrid.detectedPeriodX == 8 && activeIn.codingGrid.detectedPeriodY == 8);
 		gi.isCutOrSpanInvalid = isCut;
 		gi.isFlash = isFlash;
 		gi.fadeKeep = fadeKeep;
-		gi.isPulldownRepeat = cadenceRepeat || perPictureOnly;
-		gi.frameRole = input_.role.role;
-		gi.isConfirmedPeak = input_.role.isConfirmedPeak;
+		gi.isPulldownRepeat = effectiveCadenceRepeat || perPictureOnly;
+		gi.cacheCurBandsInRing = !perPictureOnly;
+		gi.frameRole = !perPictureOnly ? activeIn.role.role : QualityPattern::FrameRole::Unknown;
+		gi.isConfirmedPeak = !perPictureOnly && activeIn.role.isConfirmedPeak;
 
 		Gpu::GpuFrameOutput go{};
 		go.outputYTex = outYCodeTex;
 		go.tdDeltaTex = tdDeltaTex;
+		go.readbackCellDiagnostics = false;
 
 		const bool lumaOk = gpu_->lumaEngine.ProcessFrameGpu(gpu, dispatch, gi, go, &gpu_->arena, &standIns_);
 		if (syncFallback)
@@ -2102,7 +3585,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		totalDispatches += go.dispatchCount;
 
 		// Arm H4 LateCarry controller snapshot with the freshly solved luma tdDeltaTex + curCleanTex.
-		if (allowLateCarryByVram && !perPictureOnly && !cadenceRepeat)
+		if (allowLateCarryByVram && !perPictureOnly && !effectiveCadenceRepeat)
 		{
 			if (isCut)
 				gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
@@ -2132,69 +3615,180 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		bool chromaApplied = false;
 		if (allowChromaByVram)
 		{
+			// Acquire optional shared kP10cGrainSplitChroma for current chroma plane(s) at chromaStage.
+			VpSkeleton::AcquireResult p10cRes0;
+			VpSkeleton::AcquireResult p10cRes1;
+			const GrainSplit::Gpu::Frame* p10cFrame0 = nullptr;
+			const GrainSplit::Gpu::Frame* p10cFrame1 = nullptr;
+			if (!perPictureOnly && curMemo.Valid() && seq != 0u && cw > 0 && ch > 0)
+			{
+				const uint8_t chromaStage = (rebased && declaredHost_ != nullptr &&
+					VpRebase::OwnerFills::HasPublishedRebasedPlane(seq, 1, source.planes[1].texture, cw, ch, declaredHost_))
+					? VpRebase::OwnerFills::RebasedStage()
+					: uint8_t(0);
+				const double rawChromaScale = GrainPreserve::GrainScale(1080.0 * static_cast<double>(ch) / static_cast<double>((std::max)(1, h)));
+				const double chromaScale = GrainSplit::Gpu::ScaleRepresentable(rawChromaScale)
+					? rawChromaScale
+					: (std::max)(0.5, std::floor(rawChromaScale * 8.0 + 0.5) / 8.0);
+				const int expectedChromaB = GrainSplit::Gpu::BlockFor(chromaScale);
+				GrainSplit::Gpu::ActiveRect chromaGsRect;
+				if (!activeAr.Empty() && (activeAr.x0 > 0 || activeAr.y0 > 0 || activeAr.x1 < w || activeAr.y1 < h))
+				{
+					chromaGsRect.x0 = (activeAr.x0 * cw) / w;
+					chromaGsRect.y0 = (activeAr.y0 * ch) / h;
+					chromaGsRect.x1 = (std::min)(cw, (activeAr.x1 * cw + w - 1) / w);
+					chromaGsRect.y1 = (std::min)(ch, (activeAr.y1 * ch + h - 1) / h);
+				}
+				const bool floatChroma = (source.planes[1].texture->params.format != nullptr &&
+					source.planes[1].texture->params.format->type == PL_FMT_FLOAT);
+				if (semiPlanarUv)
+				{
+					const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(
+						cw, ch, chromaScale, cfg.sourceBits, chromaGsRect, chromaStage);
+					VpSkeleton::AcquireResult pairRes = curMemo.memo->Acquire(
+						VpSkeleton::kP10cGrainSplitChroma, seq, VpSkeleton::AcquireForm::Gpu, pairKey);
+					if (pairRes.Ok() && pairRes.gpu.resource != nullptr)
+					{
+						const GrainSplit::Gpu::ChromaPairFrame* pair = GrainSplit::Gpu::ChromaPairFrameOf(pairRes);
+						const bool floatCompact = (pair != nullptr && floatChroma &&
+							(pair->cb.storage == GrainSplit::Storage::Compact || pair->cr.storage == GrainSplit::Storage::Compact));
+						if (!floatCompact && pair != nullptr &&
+							GrainSplit::Gpu::Fits(&pair->cb, cw, ch, expectedChromaB, chromaScale, cuC, 0, seq, chromaGsRect) &&
+							GrainSplit::Gpu::Fits(&pair->cr, cw, ch, expectedChromaB, chromaScale, cuC, 1, seq, chromaGsRect))
+						{
+							p10cRes0 = std::move(pairRes);
+							p10cFrame0 = &pair->cb;
+							p10cFrame1 = &pair->cr;
+						}
+					}
+					if (p10cFrame0 == nullptr || p10cFrame1 == nullptr)
+					{
+						const VpSkeleton::VariantKey k0 = GrainSplit::Gpu::ChromaVariantFor(
+							1, cw, ch, chromaScale, cfg.sourceBits, chromaGsRect, chromaStage);
+						const VpSkeleton::VariantKey k1 = GrainSplit::Gpu::ChromaVariantFor(
+							2, cw, ch, chromaScale, cfg.sourceBits, chromaGsRect, chromaStage);
+						p10cRes0 = curMemo.memo->Acquire(VpSkeleton::kP10cGrainSplitChroma, seq, VpSkeleton::AcquireForm::Gpu, k0);
+						p10cRes1 = curMemo.memo->Acquire(VpSkeleton::kP10cGrainSplitChroma, seq, VpSkeleton::AcquireForm::Gpu, k1);
+						const GrainSplit::Gpu::Frame* c0 = GrainSplit::Gpu::FrameOf(p10cRes0);
+						const GrainSplit::Gpu::Frame* c1 = GrainSplit::Gpu::FrameOf(p10cRes1);
+						const bool fc = floatChroma && ((c0 && c0->storage == GrainSplit::Storage::Compact) ||
+						                                (c1 && c1->storage == GrainSplit::Storage::Compact));
+						if (!fc &&
+							GrainSplit::Gpu::Fits(c0, cw, ch, expectedChromaB, chromaScale, cuC, 0, seq, chromaGsRect) &&
+							GrainSplit::Gpu::Fits(c1, cw, ch, expectedChromaB, chromaScale, cuC, 1, seq, chromaGsRect))
+						{
+							p10cFrame0 = c0;
+							p10cFrame1 = c1;
+						}
+					}
+				}
+				else if (source.num_planes == 3 && source.planes[2].texture != nullptr)
+				{
+					int dummyCrBits = cfg.sourceBits;
+					double cuCr = 0.0;
+					ResolveTdPlaneCodeDomain(source.planes[2].texture, source.repr.bits, dummyCrBits, cuCr);
+					const bool floatCr = (source.planes[2].texture->params.format != nullptr &&
+						source.planes[2].texture->params.format->type == PL_FMT_FLOAT);
+					const VpSkeleton::VariantKey k0 = GrainSplit::Gpu::ChromaVariantFor(
+						1, cw, ch, chromaScale, cfg.sourceBits, chromaGsRect, chromaStage);
+					const VpSkeleton::VariantKey k1 = GrainSplit::Gpu::ChromaVariantFor(
+						2, cw, ch, chromaScale, cfg.sourceBits, chromaGsRect, chromaStage);
+					p10cRes0 = curMemo.memo->Acquire(VpSkeleton::kP10cGrainSplitChroma, seq, VpSkeleton::AcquireForm::Gpu, k0);
+					p10cRes1 = curMemo.memo->Acquire(VpSkeleton::kP10cGrainSplitChroma, seq, VpSkeleton::AcquireForm::Gpu, k1);
+					const GrainSplit::Gpu::Frame* c0 = GrainSplit::Gpu::FrameOf(p10cRes0);
+					const GrainSplit::Gpu::Frame* c1 = GrainSplit::Gpu::FrameOf(p10cRes1);
+					const bool fc = (floatChroma && c0 && c0->storage == GrainSplit::Storage::Compact) ||
+					                (floatCr && c1 && c1->storage == GrainSplit::Storage::Compact);
+					if (!fc && cuCr > 0.0 &&
+						GrainSplit::Gpu::Fits(c0, cw, ch, expectedChromaB, chromaScale, cuC, 0, seq, chromaGsRect) &&
+						GrainSplit::Gpu::Fits(c1, cw, ch, expectedChromaB, chromaScale, cuCr, 0, seq, chromaGsRect))
+					{
+						p10cFrame0 = c0;
+						p10cFrame1 = c1;
+					}
+				}
+			}
+			const bool haveP10c = (p10cFrame0 != nullptr && p10cFrame1 != nullptr);
+
 			pl_tex curUvCodeTex = nullptr;
+			pl_tex cleanUvCodeTex = nullptr;
 			pl_tex codedDeltaTex = nullptr;
 			pl_tex outDelivUvTex = nullptr;
-		pl_tex wrappedFoMaskTex = nullptr;
-		ID3D11Texture2D* wrappedFoMaskSrc = nullptr;
 			if (Gpu::Detail::EnsureTex(gpu, gpu_->curUvCodeTex, cw, ch, fmtRG32, true, true, false, false) &&
+				(!haveP10c || Gpu::Detail::EnsureTex(gpu, gpu_->cleanUvCodeTex, cw, ch, fmtRG32, true, true, false, false)) &&
 				Gpu::Detail::EnsureTex(gpu, gpu_->codedDeltaTex, cw, ch, fmtRG32, true, true, false, false) &&
 				Gpu::Detail::EnsureTex(gpu, gpu_->outDelivUvTex, cw, ch, fmtRGBA32, true, true, false, false))
 			{
 				curUvCodeTex = gpu_->curUvCodeTex;
+				cleanUvCodeTex = haveP10c ? gpu_->cleanUvCodeTex : nullptr;
 				codedDeltaTex = gpu_->codedDeltaTex;
 				outDelivUvTex = gpu_->outDelivUvTex;
 			}
 
 			if (curUvCodeTex != nullptr && codedDeltaTex != nullptr && outDelivUvTex != nullptr)
 			{
-				std::string upChHdr = VpvGpu::DefineInt("TD_BR_CW", cw) + VpvGpu::DefineInt("TD_BR_CH", ch) +
+				const std::string baseChHdr = VpvGpu::DefineInt("TD_BR_CW", cw) + VpvGpu::DefineInt("TD_BR_CH", ch) +
 					VpvGpu::DefineInt("TD_BR_SEMIPLANAR", semiPlanarUv ? 1 : 0);
+				std::string upChHdr = baseChHdr;
 				float uCuCF = static_cast<float>(cuC);
 				float uSwapF = swapUv ? 1.0f : 0.0f;
-				pl_shader_var upVars[2] = {
+				float uSwapP10cF = (semiPlanarUv && swapUv) ? 1.0f : 0.0f;
+				pl_shader_var repVars[2] = {
 					VpvGpu::Var("u_code_unit_c", &uCuCF),
 					VpvGpu::Var("u_swap_uv", &uSwapF)
 				};
-				bool unpackedUv = false;
+				pl_shader_var upVars[3] = {
+					VpvGpu::Var("u_code_unit_c", &uCuCF),
+					VpvGpu::Var("u_swap_uv", &uSwapF),
+					VpvGpu::Var("u_swap_uv_p10c", &uSwapP10cF)
+				};
+				std::vector<pl_shader_desc> upDescs;
 				if (semiPlanarUv)
 				{
-					pl_shader_desc upDescs[2] = {
-						VpvGpu::Sampled("src_uv", source.planes[1].texture),
-						VpvGpu::Storage("out_uv_codes", curUvCodeTex)
-					};
-					unpackedUv = VpvGpu::PassWithParamSsboOverflow(
-						gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_unpack_uv_semi", upChHdr, kShaderUnpackChromaCodesBody,
-						upDescs, 2, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+					upDescs.push_back(VpvGpu::Sampled("src_uv", source.planes[1].texture));
 				}
 				else
 				{
-					pl_shader_desc upDescs[3] = {
-						VpvGpu::Sampled("src_cb", source.planes[1].texture),
-						VpvGpu::Sampled("src_cr", source.planes[2].texture),
-						VpvGpu::Storage("out_uv_codes", curUvCodeTex)
-					};
-					unpackedUv = VpvGpu::PassWithParamSsboOverflow(
-						gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_unpack_uv_planar", upChHdr, kShaderUnpackChromaCodesBody,
-						upDescs, 3, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+					upDescs.push_back(VpvGpu::Sampled("src_cb", source.planes[1].texture));
+					upDescs.push_back(VpvGpu::Sampled("src_cr", source.planes[2].texture));
 				}
+				upDescs.push_back(VpvGpu::Storage("out_uv_codes", curUvCodeTex));
+				if (cleanUvCodeTex != nullptr)
+				{
+					upChHdr += VpvGpu::DefineInt("TD_BR_HAS_P10C", 1);
+					upChHdr += GrainSplit::Gpu::ViewGlsl(p10cFrame0->storage, p10cFrame0->codeUnit);
+					upChHdr += GrainSplit::Gpu::ViewGlslCr(p10cFrame1->storage, p10cFrame1->codeUnit);
+					GrainSplit::Gpu::BindView(*p10cFrame0, upDescs);
+					GrainSplit::Gpu::BindViewCr(*p10cFrame1, upDescs);
+					upDescs.push_back(VpvGpu::Storage("out_clean_uv_codes", cleanUvCodeTex));
+				}
+				const bool unpackedUv = VpvGpu::PassWithParamSsboOverflow(
+					gpu, dispatch, gpu_->bridgeSsboPool,
+					semiPlanarUv ? "td_stage4_unpack_uv_semi" : "td_stage4_unpack_uv_planar",
+					upChHdr, kShaderUnpackChromaCodesBody,
+					upDescs.data(), static_cast<int>(upDescs.size()), upVars, cleanUvCodeTex != nullptr ? 3 : 2,
+					Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 
 				if (unpackedUv)
 				{
 					++totalDispatches;
 					pl_tex prevUvTex = nullptr;
 					uint64_t prevUvSeq = 0;
-					for (const LiveGpuRuntime::ChromaHistSlot& chs : gpu_->chromaHist)
+					if (!perPictureOnly)
 					{
-						if (chs.valid && chs.seq + 1u == seq && chs.cw == cw && chs.ch == ch &&
-							chs.sourceBits == cfg.sourceBits && chs.uvTex != nullptr)
+						for (const LiveGpuRuntime::ChromaHistSlot& chs : gpu_->chromaHist)
 						{
-							prevUvTex = chs.uvTex;
-							prevUvSeq = chs.seq;
-							break;
+							if (chs.valid && chs.seq + 1u == seq && chs.cw == cw && chs.ch == ch &&
+								chs.sourceBits == cfg.sourceBits && chs.uvTex != nullptr)
+							{
+								prevUvTex = chs.uvTex;
+								prevUvSeq = chs.seq;
+								break;
+							}
 						}
 					}
 
+					const int lumaRefK = (go.activeRefCount > 0u) ? gpu_->lumaEngine.LastLumaActiveRefCount() : 0;
 					RefRole lumaRoles[3] = { RefRole::PrevPeak, RefRole::NextPeak, RefRole::Carry };
 					for (int ri = 0; ri < 3; ++ri)
 					{
@@ -2204,7 +3798,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					}
 
 					Gpu::ChromaGpuInput ci{};
-					ci.seq = seq;
+					ci.seq = gi.seq;
 					ci.lumaW = w;
 					ci.lumaH = h;
 					ci.deliveredFormat = delivFmt;
@@ -2216,20 +3810,30 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					ci.matrix = MatrixSpecForColorSpace(source.repr, source.color);
 					ci.activeRect = activeAr;
 					ci.receivedTex = curUvCodeTex;
-					ci.cleanUvTex = nullptr;
-					ci.hasCleanSplit = false;
+					ci.cleanUvTex = cleanUvCodeTex;
+					ci.hasCleanSplit = (cleanUvCodeTex != nullptr);
 					ci.prevPeak.cleanUvTex = prevUvTex;
 					if (prevUvTex != nullptr)
 						ci.prevPeak.SetCleanSeq(prevUvSeq);
 					ci.prevPeak.isExactCopyOfCurrent = gi.prevPeak.isExactCopyOfCurrent;
+					if (prevCamH.valid)
+					{
+						ci.prevPeak.cameraHomography = prevCamH;
+						ci.prevPeak.hasCameraHomography = true;
+					}
+					if (nextCamH.valid)
+					{
+						ci.nextPeak.cameraHomography = nextCamH;
+						ci.nextPeak.hasCameraHomography = true;
+					}
 					ci.motionVecTex = gpu_->motionVecAtlasTex;
 					ci.motionMetaTex = gpu_->motionMetaAtlasTex;
-					ci.motionMetaFbSlotMask = 0x7u;
-					ci.explicitFocusChangeCells = input_.FocusChangeCells();
-					ci.p11FocusConfidence = input_.InFocusConfCells();
-					ci.faceMask = input_.FaceMaskCells();
+					ci.motionMetaFbSlotMask = fbSlotMask;
+					ci.explicitFocusChangeCells = targetMasks.focusChangePtr;
+					ci.p11FocusConfidence = targetMasks.inFocusConfPtr;
+					ci.faceMask = targetMasks.facePtr;
 					ci.fastObjectMaskTex = sharedFoMaskTex;
-					ci.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : input_.FastObjectMaskCells();
+					ci.fastObjectMask = (sharedFoMaskTex != nullptr) ? nullptr : targetMasks.fastObjPtr;
 					ci.hasStepPrior = gi.hasStepPrior;
 					ci.estimatedStepDelta = gi.estimatedStepDelta;
 					ci.transformIdentified8x8 = gi.transformIdentified8x8;
@@ -2237,14 +3841,14 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 					ci.isFlash = isFlash;
 					ci.fadeKeep = fadeKeep;
 					ci.isPulldownRepeat = gi.isPulldownRepeat;
-					ci.isAnchorFrame = input_.role.isConfirmedPeak;
-					ci.lumaCellWeightsTex = gpu_->lumaEngine.LastLumaCellWeightsTex();
-					ci.lumaCellDiagCTex = gpu_->lumaEngine.LastLumaCellDiagCTex();
-					ci.lumaMotionGateTex = gpu_->lumaEngine.LastLumaMotionGateTex();
-					ci.lumaFocusMapTex = gpu_->lumaEngine.LastLumaFocusMapTex();
-					ci.lumaRefRoles = lumaRoles;
-					ci.lumaActiveRefCount = gpu_->lumaEngine.LastLumaActiveRefCount();
-					ci.frameRole = input_.role.role;
+					ci.isAnchorFrame = gi.isConfirmedPeak;
+					ci.lumaCellWeightsTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaCellWeightsTex() : nullptr;
+					ci.lumaCellDiagCTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaCellDiagCTex() : nullptr;
+					ci.lumaMotionGateTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaMotionGateTex() : nullptr;
+					ci.lumaFocusMapTex = (lumaRefK > 0) ? gpu_->lumaEngine.LastLumaFocusMapTex() : nullptr;
+					ci.lumaRefRoles = (lumaRefK > 0) ? lumaRoles : nullptr;
+					ci.lumaActiveRefCount = lumaRefK;
+					ci.frameRole = gi.frameRole;
 
 					Gpu::ChromaGpuOutput co{};
 					co.outCodedDeltaTex = codedDeltaTex;
@@ -2261,8 +3865,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 								VpvGpu::Storage("out_plane_uv", gpu_->outPlanes[slotIdx][1])
 							};
 							repackedUv = VpvGpu::PassWithParamSsboOverflow(
-								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_semi", upChHdr, kShaderRepackChromaPlanesBody,
-								rpDescs, 2, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_semi", baseChHdr, kShaderRepackChromaPlanesBody,
+								rpDescs, 2, repVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 						}
 						else
 						{
@@ -2272,8 +3876,8 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 								VpvGpu::Storage("out_plane_cr", gpu_->outPlanes[slotIdx][2])
 							};
 							repackedUv = VpvGpu::PassWithParamSsboOverflow(
-								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_planar", upChHdr, kShaderRepackChromaPlanesBody,
-								rpDescs, 3, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_planar", baseChHdr, kShaderRepackChromaPlanesBody,
+								rpDescs, 3, repVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 						}
 						if (repackedUv)
 						{
@@ -2284,51 +3888,29 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 						}
 					}
 
-					// Save current decoded UV codes into 2-slot history ring for next frame's prevPeak chroma reference.
-					if (!perPictureOnly && !cadenceRepeat)
+					// Save already-unpacked clean/received UV codes into 2-slot history ring without re-unpacking raw source.planes.
+					if (!perPictureOnly && !effectiveCadenceRepeat)
 					{
-						const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 						LiveGpuRuntime::ChromaHistSlot& dstHist = gpu_->chromaHist[static_cast<size_t>(gpu_->chromaHistWrite)];
-						if (fmtRG32 && Gpu::Detail::EnsureTex(gpu, dstHist.uvTex, cw, ch, fmtRG32, true, true, false, false, true, false))
+						if (Gpu::Detail::EnsureTex(gpu, dstHist.uvTex, cw, ch, fmtRG32, true, true, false, false))
 						{
-							if (semiPlanarUv)
+							pl_tex histSrcUv = (cleanUvCodeTex != nullptr) ? cleanUvCodeTex : curUvCodeTex;
+							pl_shader_desc hDescs[2] = {
+								VpvGpu::Sampled("in_uv_codes", histSrcUv),
+								VpvGpu::Storage("out_uv_codes", dstHist.uvTex)
+							};
+							const std::string copyHdr = VpvGpu::DefineInt("TD_BR_CW", cw) + VpvGpu::DefineInt("TD_BR_CH", ch);
+							if (VpvGpu::PassWithParamSsboOverflow(
+								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_copy_hist_uv", copyHdr, kShaderCopyUvCodesBody,
+								hDescs, 2, nullptr, 0, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16))
 							{
-								pl_shader_desc hDescs[2] = {
-									VpvGpu::Sampled("src_uv", source.planes[1].texture),
-									VpvGpu::Storage("out_uv_codes", dstHist.uvTex)
-								};
-								if (VpvGpu::PassWithParamSsboOverflow(
-									gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_hist_uv_semi", upChHdr, kShaderUnpackChromaCodesBody,
-									hDescs, 2, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16))
-								{
-									++totalDispatches;
-									dstHist.valid = true;
-									dstHist.seq = seq;
-									dstHist.cw = cw;
-									dstHist.ch = ch;
-									dstHist.sourceBits = cfg.sourceBits;
-									gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
-								}
-							}
-							else
-							{
-								pl_shader_desc hDescs[3] = {
-									VpvGpu::Sampled("src_cb", source.planes[1].texture),
-									VpvGpu::Sampled("src_cr", source.planes[2].texture),
-									VpvGpu::Storage("out_uv_codes", dstHist.uvTex)
-								};
-								if (VpvGpu::PassWithParamSsboOverflow(
-									gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_hist_uv_planar", upChHdr, kShaderUnpackChromaCodesBody,
-									hDescs, 3, upVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16))
-								{
-									++totalDispatches;
-									dstHist.valid = true;
-									dstHist.seq = seq;
-									dstHist.cw = cw;
-									dstHist.ch = ch;
-									dstHist.sourceBits = cfg.sourceBits;
-									gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
-								}
+								++totalDispatches;
+								dstHist.valid = true;
+								dstHist.seq = seq;
+								dstHist.cw = cw;
+								dstHist.ch = ch;
+								dstHist.sourceBits = cfg.sourceBits;
+								gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
 							}
 						}
 					}
@@ -2336,12 +3918,35 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 			}
 		}
 
-		// Update VramUsers heldBytes after first-frame persistent allocations settle.
-		const uint64_t lcBytes = Gpu::TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cfg.cellPx) +
-			LiveGpuRuntime::EstimatedBridgePersistentBytes(w, h, cw, ch);
-		const VpSkeleton::VramUser vUser = Gpu::TdV2GpuEngine::MakeVramUserForConfig(
-			w, h, delivFmt, codedSub, cfg, false, false, lcBytes);
+		// Update VramUsers heldBytes after persistent allocations settle.
+		const VpSkeleton::VramUser vUser = LiveGpuRuntime::MakeHostVramUser(
+			w, h, cw, ch, delivFmt, codedSub, cfg);
+		VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserTemporalDetail, true);
 		VpSkeleton::VramUsers::Instance().Declare(this, vUser, gpu_->TotalAllocatedPersistentBytes());
+		gpu_->vramDeclared = true;
+
+		if (!perPictureOnly && !effectiveCadenceRepeat && slotIdx == 0)
+		{
+			lastMainHistorySeq_ = seq;
+			hasMainHistorySeq_ = true;
+			lastMainOutPlanes_ = chromaApplied ? source.num_planes : 1;
+		}
+
+		// SEAM-25: Publish updated live engine product snapshot for downstream consumers (ReadToday).
+		LiveTdProductInputs pubIn = lastProductInputs_;
+		pubIn.settings = lastRuntimeSettings_;
+		pubIn.originalPathway = false;
+		pubIn.wiredToLiveRenderer = true;
+		pubIn.picturePassConnected = true;
+		pubIn.mapsValid = true;
+		pubIn.deltaValid = true;
+		pubIn.blocksValid = true;
+		pubIn.memoryValid = gpu_->lumaEngine.HasCarry();
+		pubIn.refinedFieldValid = hasPrevMotion || hasNextMotion || prevCamH.valid || nextCamH.valid;
+		lastProductInputs_ = pubIn;
+		snapshot_ = BuildLiveTdProductSnapshot(pubIn);
+		if (snapshot_.engineRequested)
+			TdProducts::PublishLiveSnapshot(snapshot_.snapshot);
 
 		gpu_->lastDispatches = static_cast<uint64_t>(totalDispatches);
 		gpu_->lastBandRingHits = go.bandRingHits;
@@ -2349,7 +3954,7 @@ imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 		gpu_->lastActiveRefs = go.activeRefCount;
 		gpu_->lastLateCarryApplied = false;
 
-		char sumBuf[160] = {};
+		char sumBuf[192] = {};
 		std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu",
 			HorizonShortTag(horizonDecision_.level),
 			go.activeRefCount,

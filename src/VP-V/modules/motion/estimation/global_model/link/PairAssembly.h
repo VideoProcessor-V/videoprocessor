@@ -38,6 +38,10 @@ namespace CameraLink
 		CameraModel::Rect picture;                  // P4 active picture (frame px); empty = full frame (status shows it)
 		bool cut = false, fade = false, flash = false;
 		double fadeGain = 1, fadeOffset = 0;
+		static double PairInitScale(double fadeGain, double fadeOffset) { (void)fadeOffset; return fadeGain; }
+		double InitGain() const { return PairInitScale(fadeGain, fadeOffset); }
+		double InitOffset() const { return fadeOffset; }
+		void SetFadePrior(double initGain, double initOffset) { (*this).fadeGain = initGain; (*this).fadeOffset = initOffset; }
 		bool haveEngineGlobal = false;              // only when IVectorEngine::GlobalFromEngine()
 		double engineGx = 0, engineGy = 0;
 		double pairSeconds = 0;                     // PairTiming::Seconds; 0 -> NoInput

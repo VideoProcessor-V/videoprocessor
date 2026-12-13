@@ -66,7 +66,7 @@ namespace CameraModel
 			uint32_t bicubic, nGeo, nPar, fade;
 			uint32_t target, minPixels, maxIter, onlyIfFilt;
 			uint32_t numGroups, candUntiled, tukeyBiweight, nCells;
-			uint32_t cellsX, cellsY, pad1, pad2;
+			uint32_t cellsX, cellsY, satRaw, satFilt;
 			double s, invS;
 			double inv2S, k;
 			double cx, cy;
@@ -708,6 +708,7 @@ namespace CameraModel
 		RefineResult& res = im.result;
 		res = RefineResult();
 		res.model = model;
+		res.inFade = o.knownInFade;
 		im.model = model;
 		im.picture = picture;
 
@@ -872,6 +873,8 @@ namespace CameraModel
 		cb.nCells = nCells;
 		cb.cellsX = static_cast<uint32_t>(cellsX);
 		cb.cellsY = static_cast<uint32_t>(cellsY);
+		cb.satRaw = ClippedCodeCeiling(!luma.r16, luma.codeScale);
+		cb.satFilt = 16u * cb.satRaw;
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);
@@ -899,8 +902,9 @@ namespace CameraModel
 			StoreD(&im.stateInit[(kP + q) * 2], model.h[q]);
 			StoreD(&im.stateInit[(kP0 + q) * 2], model.h[q]);
 		}
-		StoreD(&im.stateInit[kGain * 2], 1.0);
-		StoreD(&im.stateInit[kOffset * 2], 0.0);
+		double initG = 1.0, initO = 0.0; InitialFadePrior(o, initG, initO);
+		StoreD(&im.stateInit[kGain * 2], initG);
+		StoreD(&im.stateInit[kOffset * 2], initO);
 		StoreD(&im.stateInit[kSigma * 2], o.minScaleCodes);
 
 		ID3D11DeviceContext* ctx = context;

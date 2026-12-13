@@ -246,7 +246,10 @@ namespace Vpv
 						h->lastLumaH = s.tex[0]->params.h;
 						h->lastLumaSourceBits = s.sourceBits;
 						h->lastLumaBits = s.repr.bits;
-						h->lastLumaSys = s.repr.sys;
+						if (s.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION)
+							h->lastLumaSys = s.repr.sys;
+						else if (h->lastLumaSys == PL_COLOR_SYSTEM_UNKNOWN || h->lastLumaSys == PL_COLOR_SYSTEM_DOLBYVISION)
+							h->lastLumaSys = PL_COLOR_SYSTEM_BT_2020_NC;
 						h->lastLumaColor = s.color;
 						h->lastLumaCrop = s.crop;
 					}
@@ -261,8 +264,11 @@ namespace Vpv
 				const std::shared_ptr<HostOffers> h = HostOf(host);
 				if (!h)
 					return;
+				const int effShift = bitShift >= 0 ? bitShift : 0;
+				const pl_color_system effSys = bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
 				std::lock_guard<std::mutex> lock(h->m);
-				if (h->lastLumaLayoutValid && h->lastLumaW == width && h->lastLumaH == height && h->lastLumaSourceBits == colorDepth)
+				if (h->lastLumaLayoutValid && h->lastLumaW == width && h->lastLumaH == height &&
+					h->lastLumaSourceBits == colorDepth && h->lastLumaBits.bit_shift == effShift && h->lastLumaSys == effSys)
 					return;
 				h->lastLumaLayoutValid = true;
 				h->lastLumaW = width;
@@ -270,9 +276,9 @@ namespace Vpv
 				h->lastLumaSourceBits = colorDepth;
 				h->lastLumaBits = {};
 				h->lastLumaBits.color_depth = colorDepth;
-				h->lastLumaBits.bit_shift = bitShift >= 0 ? bitShift : 0;
-				h->lastLumaBits.sample_depth = colorDepth + h->lastLumaBits.bit_shift;
-				h->lastLumaSys = bt2020 ? PL_COLOR_SYSTEM_BT_2020_NC : PL_COLOR_SYSTEM_BT_709;
+				h->lastLumaBits.bit_shift = effShift;
+				h->lastLumaBits.sample_depth = (std::max)(colorDepth > 8 ? 16 : 8, colorDepth + effShift);
+				h->lastLumaSys = effSys;
 				h->lastLumaColor = {};
 				h->lastLumaCrop = { 0.0f, 0.0f, 0.0f, 0.0f };
 			}
@@ -300,7 +306,10 @@ namespace Vpv
 						{
 							s.sourceBits = h->lastLumaSourceBits;
 							s.repr.bits = h->lastLumaBits;
-							s.repr.sys = h->lastLumaSys != PL_COLOR_SYSTEM_UNKNOWN ? h->lastLumaSys : PL_COLOR_SYSTEM_BT_709;
+							const pl_color_system hostSys = (h->lastLumaSys == PL_COLOR_SYSTEM_DOLBYVISION)
+								? PL_COLOR_SYSTEM_BT_2020_NC
+								: h->lastLumaSys;
+							s.repr.sys = hostSys != PL_COLOR_SYSTEM_UNKNOWN ? hostSys : PL_COLOR_SYSTEM_BT_709;
 							s.color = h->lastLumaColor;
 							s.crop = h->lastLumaCrop;
 							matchedHost = true;
@@ -321,12 +330,16 @@ namespace Vpv
 				}
 				else
 				{
+					const pl_bit_encoding matchedBits = s.repr.bits;
 					const int sampleDepth = texSampleDepth >= 16 ? 16 : (texSampleDepth > 0 ? texSampleDepth : 16);
 					const int colorDepth = (s.sourceBits > 0 && s.sourceBits <= sampleDepth) ? s.sourceBits : (sampleDepth <= 8 ? 8 : 10);
 					s.sourceBits = colorDepth;
 					s.repr.bits.sample_depth = sampleDepth;
 					s.repr.bits.color_depth = colorDepth;
-					s.repr.bits.bit_shift = sampleDepth - colorDepth;
+					s.repr.bits.bit_shift = (matchedHost && matchedBits.color_depth == colorDepth &&
+						matchedBits.bit_shift >= 0 && colorDepth + matchedBits.bit_shift <= sampleDepth)
+						? matchedBits.bit_shift
+						: (sampleDepth - colorDepth);
 				}
 				s.componentMapping[0] = { { 0, -1, -1, -1 } };
 				s.componentMapping[1] = s.tex[1] != nullptr
@@ -553,7 +566,8 @@ namespace Vpv
 			const char* Name() const override { return "input.capture.source_planes"; }
 			void OnLifecycle(RE::LifecycleFacts& f) override
 			{
-				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown))
+				if (f.host && (f.kind == RE::Lifecycle::GpuReleased || f.kind == RE::Lifecycle::Shutdown
+					|| (f.kind == RE::Lifecycle::SettingsApplied && f.code != 0)))
 					SourcePlanes::Forget(f.host);
 			}
 			bool OnFrame(RE::FrameContext& c) override

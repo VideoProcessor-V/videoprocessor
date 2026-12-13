@@ -424,9 +424,9 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		nlsDecision.mode == NlsMappingMode::SAFE_FIT;
 	const bool renderedWarpEligible = !dejudderPolicy.dejudderExtrasAllowed ||
 		(vpvSettings.dejudderWarpRendered && !dejudderPolicy.interpolating && (!nlsInChain || KnownNlsMapping().valid));
-	const bool consumedLaneAhead = vectorEngine.ConsumeLaneAheadAtRender(
+	const bool consumedLaneAhead = renderedWarpEligible && vectorEngine.ConsumeLaneAheadAtRender(
 		sourceSequence, nextSourceSequence, estimateEpoch, &laneAheadSlot);
-	if (consumedLaneAhead && renderedWarpEligible)
+	if (consumedLaneAhead)
 	{
 		if (analysisEstimate)
 			++vectorEngine.WorkCounters().analysisEstimates;

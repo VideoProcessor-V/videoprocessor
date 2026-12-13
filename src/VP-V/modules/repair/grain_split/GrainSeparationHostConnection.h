@@ -47,7 +47,8 @@ namespace Vpv
 				bool originalPathway,
 				int queueAhead,
 				bool lowLatency,
-				const SyncFallbackFn& syncFallback)
+				const SyncFallbackFn& syncFallback,
+				pl_gpu gpu = nullptr)
 			{
 				GrainSplit::LevelGpu::TemporalRuntimeConfig cfg;
 				cfg.mode = originalPathway
@@ -62,8 +63,11 @@ namespace Vpv
 				if (GrainSplit::LevelGpu::GrainLevelModule* gm = GrainSplit::LevelGpu::FindGrainLevelModule())
 				{
 					gm->SetTemporalConfigForHost(host, cfg);
-					if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
+					if (originalPathway || cfg.mode == GrainLevel::GrainSeparationMode::Off)
+					{
+						gm->ReleaseTemporalOnOriginalSwitch(host, gpu);
 						gm->ForgetTemporalHistory(host);
+					}
 				}
 				if (cfg.mode == GrainLevel::GrainSeparationMode::Off)
 					ReleaseFallbacks(syncFallback);

@@ -592,8 +592,19 @@ namespace VpRebaseWarmup
 			Cancel();
 			if (activeWorker)
 				activeWorker->Invalidate(false);
+			{
+				std::lock_guard<std::mutex> lock(published->mutex);
+				published->blobs.clear();
+				published->any.store(false, std::memory_order_release);
+			}
 			// Idle() skips the gate when !engaged (ph2 audit 3), safely: every gate wait (pending, announced, epoch, retry) comes with a non-empty status (RebaseWarmup.h:131-194) and any non-empty status engages the entry (Publish, RebaseWarmupJob.h:393-396); empty = the Ready path, which clears announced and the epoch (RebaseWarmup.h:104-118).
 			Idle(out);
+			adopted.clear();
+			gate = Gate();
+			info = KeyInfo();
+			engaged = false;
+			lastStatus.clear();
+			submitHoldoff = 0.0;
 			inForce.Clear();
 			return out;
 		}

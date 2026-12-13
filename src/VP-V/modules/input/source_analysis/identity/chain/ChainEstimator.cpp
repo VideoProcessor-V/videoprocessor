@@ -2763,19 +2763,21 @@ namespace SourceIdentity
 				const EmpiricalFloorMode effFloorMode = (cfg.eightBitPromotion || cfg.useEmpiricalFloor)
 					? EmpiricalFloorMode::Live
 					: cfg.empiricalFloorMode;
-				const bool s3DepthForensics = (effFloorMode != EmpiricalFloorMode::Off || cfg.useDepthNullTables || cfg.eightBitPromotion);
-				const Forensics::CombBankResult snapComb = s3DepthForensics
+				const bool calibratedDepthForensics = (cfg.useDepthNullTables || cfg.eightBitPromotion);
+				const Forensics::CombBankResult snapComb = calibratedDepthForensics
 					? EvaluateSnapshotComb(s)
 					: Forensics::CombBankResult{};
 				double quantStepCodes = cfg.outputStepOverride > 0
 					? static_cast<double>(cfg.outputStepOverride)
-					: (snapComb.detected ? snapComb.quantStepCodes : static_cast<double>(DetectStepCodes(s)));
-				Forensics::BitDepthOrigin evalBitDepthOrigin = snapComb.detected
+					: ((calibratedDepthForensics && snapComb.detected) ? snapComb.quantStepCodes : static_cast<double>(DetectStepCodes(s)));
+				const bool combEightBitOrigin = (cfg.outputStepOverride <= 0) && calibratedDepthForensics &&
+					snapComb.detected && (static_cast<uint8_t>(snapComb.origin) >= static_cast<uint8_t>(Forensics::BitDepthOrigin::EightBitZeroPad));
+				Forensics::BitDepthOrigin evalBitDepthOrigin = (calibratedDepthForensics && snapComb.detected)
 					? snapComb.origin
 					: (quantStepCodes >= 4.0 ? Forensics::BitDepthOrigin::EightBitZeroPad
-						: (snapComb.informative ? Forensics::BitDepthOrigin::NativeContainer : Forensics::BitDepthOrigin::Unknown));
-				int step = static_cast<int>(std::lround(quantStepCodes));
-				double theoreticalFloorCodes = (!s3DepthForensics && cfg.outputStepOverride <= 0)
+						: (calibratedDepthForensics && snapComb.informative ? Forensics::BitDepthOrigin::NativeContainer : Forensics::BitDepthOrigin::Unknown));
+				int step = combEightBitOrigin ? 4 : static_cast<int>(std::lround(quantStepCodes));
+				double theoreticalFloorCodes = (!calibratedDepthForensics && cfg.outputStepOverride <= 0)
 					? (step >= 4 ? 1.155 : 0.289)
 					: (quantStepCodes / 3.4641016151377544); // exact q_eff / sqrt(12)
 				double floorCodes = theoreticalFloorCodes;
@@ -2897,7 +2899,7 @@ namespace SourceIdentity
 					? DetectEightBitCodeLadder(s)
 					: false;
 				const BitDepthClass reqDepth = ClassifyBitDepthFromStep(
-					step, diagOutputBits.load(std::memory_order_acquire), haveDepthEmpFloor ? empFloorForDepth : 0.0, hasEightBitLadder);
+					step, diagOutputBits.load(std::memory_order_acquire), haveDepthEmpFloor ? empFloorForDepth : 0.0, hasEightBitLadder, combEightBitOrigin);
 				bool nullCalibrated = !evidence.Nulls().placeholder;
 				const BitDepthClass nullDepth = reqDepth;
 				if (cfg.useDepthNullTables || cfg.eightBitPromotion)
@@ -3917,8 +3919,46 @@ namespace SourceIdentity
 				nextDueMs.store(t0 + plan.intervalSec * 1000.0, std::memory_order_release);
 				intervalMs.store(plan.intervalSec * 1000.0, std::memory_order_release);
 
+				bool havePostGovComb = calibratedDepthForensics;
+				Forensics::CombBankResult postGovComb = snapComb;
+				double recStepCodes = quantStepCodes;
+				Forensics::BitDepthOrigin recOrigin = evalBitDepthOrigin;
+				const int outBitsRec = diagOutputBits.load(std::memory_order_acquire);
+				if (cfg.outputStepOverride <= 0 &&
+					(calibratedDepthForensics || effFloorMode == EmpiricalFloorMode::Live || outBitsRec > 0))
+				{
+					if (recOrigin == Forensics::BitDepthOrigin::Unknown)
+					{
+						if (!havePostGovComb)
+						{
+							postGovComb = EvaluateSnapshotComb(s);
+							havePostGovComb = true;
+						}
+						if (postGovComb.detected && postGovComb.quantStepCodes > 0.0)
+						{
+							recStepCodes = postGovComb.quantStepCodes;
+							recOrigin = (postGovComb.origin != Forensics::BitDepthOrigin::Unknown &&
+								postGovComb.origin != Forensics::BitDepthOrigin::NativeContainer)
+								? postGovComb.origin
+								: Forensics::BitDepthOrigin::EightBitZeroPad;
+						}
+						else if (outBitsRec >= 12 && recStepCodes <= 1.0)
+						{
+							recStepCodes = std::exp2(10.0 - static_cast<double>(outBitsRec));
+							recOrigin = Forensics::BitDepthOrigin::NativeContainer;
+						}
+						else if (outBitsRec >= 8 || postGovComb.informative)
+						{
+							recOrigin = Forensics::BitDepthOrigin::NativeContainer;
+						}
+					}
+					else if (recOrigin == Forensics::BitDepthOrigin::EightBitZeroPad && outBitsRec == 8)
+					{
+						recOrigin = Forensics::BitDepthOrigin::NativeContainer;
+					}
+				}
 				const Geometry::Record rec = MakeRecord(out, s.seq, s.timeUs, s.streamKey, s.active, cost, plan.intervalSec,
-					quantStepCodes, evalBitDepthOrigin);
+					recStepCodes, recOrigin);
 				held.Publish(rec);
 				haveEvaluated = true;
 				lastTimeUs = s.timeUs;
@@ -3993,9 +4033,13 @@ namespace SourceIdentity
 							}
 						}
 						const bool lazyLadder = DetectEightBitCodeLadder(s);
-						const Forensics::CombBankResult lazyComb = EvaluateSnapshotComb(s);
-						const int lazyStep = lazyComb.detected ? static_cast<int>(std::lround(lazyComb.quantStepCodes)) : step;
-						v4Extra.nullDepth = ClassifyBitDepthFromStep(lazyStep, outBitsV4, haveLazyFloor ? lazyFloor : 0.0, lazyLadder);
+						const Forensics::CombBankResult lazyComb = havePostGovComb ? postGovComb : EvaluateSnapshotComb(s);
+						const bool lazyCombEightBit = lazyComb.detected &&
+							(static_cast<uint8_t>(lazyComb.origin) >= static_cast<uint8_t>(Forensics::BitDepthOrigin::EightBitZeroPad));
+						const int lazyStep = lazyComb.detected
+							? (lazyCombEightBit ? 4 : static_cast<int>(std::lround(lazyComb.quantStepCodes)))
+							: step;
+						v4Extra.nullDepth = ClassifyBitDepthFromStep(lazyStep, outBitsV4, haveLazyFloor ? lazyFloor : 0.0, lazyLadder, lazyCombEightBit);
 					}
 					if (!floorMeasuredComputed)
 					{

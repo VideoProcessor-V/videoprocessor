@@ -311,6 +311,16 @@ namespace MotionAhead
 		// Test seam: the camera session's VRAM pre-open check refuses (error "video memory (VRAM) refused it: forced short by test"), the
 		// same Failed state and words as a real refusal; a producer without a device decides at once, like FailCameraSessionOpenForTest.
 		void ForceCameraVramShortForTest(bool on);
+		struct StagingDrainProbeResult
+		{
+			bool drainReturn = false;
+			size_t submittedRemaining = 0;
+			bool slot0Free = false;
+			bool slot1Free = false;
+			bool slot1FutureReady = false;
+			OnDemand::Status slot1Status = OnDemand::Status::Ready;
+		};
+		StagingDrainProbeResult ProbeStagingDrainOnFailureForTest(ID3D11Device* dev, ID3D11DeviceContext* ctx, bool discard, int targetSlot = -1);
 
 		// R6 (0a, default OFF): overlap CPU FlowGlobals + FlowExtras + P2Slot publish of pair N with LumaAtTarget(N+1) + NVOF Run(N+1)
 		// on a dedicated bounded FIFO extras thread. Off (default) = zero extra thread, exact synchronous path.

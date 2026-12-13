@@ -174,8 +174,11 @@ namespace VpFrameAnalysis
 			// The lanes are on the 16-bit lane scale = Q6. P010 / P210 are ten-bit containers: their low six bits are padding
 			// (zero by the format; gate cb-chk r1 SHOULD 1), so they are masked off and never read as a fraction. Only the
 			// decoded DV plane (12-bit codes, code12 << 4) carries real fraction bits.
-			const bool tenBitLanes = m_source.format != AnalysisLumaFormat::DecodedDolbyVision422;
-			const uint16_t laneMask = tenBitLanes ? static_cast<uint16_t>(0xFFC0u) : static_cast<uint16_t>(0xFFFFu);
+			const bool twelveBitP016 = (m_source.encoding == Vpv::FileEncoding::kP016);
+			const bool tenBitLanes = (m_source.format != AnalysisLumaFormat::DecodedDolbyVision422) && !twelveBitP016;
+			const uint16_t laneMask = tenBitLanes
+				? static_cast<uint16_t>(0xFFC0u)
+				: (twelveBitP016 ? static_cast<uint16_t>(0xFFF0u) : static_cast<uint16_t>(0xFFFFu));
 			// A limited plane that needs no decode (NeedsLumaPlane false) with real fraction bits is read in place.
 			const bool needsDecode = Vpv::AnalysisDomain::NeedsLumaPlane(m_source);
 			if (!needsDecode && !tenBitLanes)

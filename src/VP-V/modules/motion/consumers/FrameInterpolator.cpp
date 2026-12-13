@@ -43,6 +43,8 @@ if (q.x < size.x && q.y < size.y) {
     } else if (texelFetch(frame_trust, ivec2(0), 0).r < min_trusted_share) {
         // A cut between A and B: the nearest frame whole (never a blend of two scenes).
         outv = phase < 0.5 ? a0 : b0;
+    } else if (!in_pic((vec2(q) + vec2(0.5)) * plane_scale)) {
+        outv = a0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;   // source-luma pixels
         bool foHandled = false;
@@ -161,8 +163,8 @@ if (q.x < size.x && q.y < size.y) {
             if (stillHere) {
                 outv = a0;
             } else {
-                vec2 la = lp - phase * v;
-                vec2 lb = lp + (1.0 - phase) * v;
+                vec2 la = lp - phase * v, lb = lp + (1.0 - phase) * v;
+                bool aIn, bIn; clip_pic_ab(la, lb, aIn, bIn);
                 vec4 sa = bilerp_a(la / plane_scale);
                 vec4 sb = bilerp_b(lb / plane_scale);
                 float wb = phase;
@@ -187,6 +189,7 @@ if (q.x < size.x && q.y < size.y) {
                 if (texelFetch(occ_b, clamp(ivec2(floor(lb / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5)
                     wb = 0.0;
 #endif
+                if (!aIn && bIn) wb = 1.0; else if (aIn && !bIn) wb = 0.0;
                 outv = mix(sa, sb, wb);
 #ifdef EXACT_EQUAL
                 // B3 (ADR-0024 criterion 1): equal samples of A and B are that sample exactly - a still
@@ -241,10 +244,16 @@ if (q.x < size.x && q.y < size.y) {
 		// back) and full precision for 16-bit planes, which the hardware's filtering of
 		// UNORM16 does not guarantee. Positions in this plane's pixels.
 		const char* const BILERP_HEADER = R"GLSL(
+bool in_pic(vec2 lp) { return all(greaterThanEqual(lp, pic_min)) && all(lessThan(lp, pic_max)); }
+void clip_pic_ab(inout vec2 la, inout vec2 lb, out bool aIn, out bool bIn) {
+    aIn = in_pic(la); bIn = in_pic(lb);
+    if (!aIn && !bIn) { vec2 lo = pic_min + 0.5 * plane_scale, hi = max(lo, pic_max - 0.5 * plane_scale); la = clamp(la, lo, hi); lb = clamp(lb, lo, hi); }
+}
 #define DEFINE_BILERP(NAME, TEX) \
 vec4 NAME(vec2 p) \
 { \
     ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
+    p = clamp(p, pic_min / plane_scale + vec2(0.5), max(pic_min / plane_scale + vec2(0.5), pic_max / plane_scale - vec2(0.5))); \
     vec2 g = p - vec2(0.5); \
     ivec2 i0 = ivec2(floor(g)); \
     vec2 f = g - vec2(i0); \
@@ -313,34 +322,39 @@ int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
 {
     outToPrev = vec2(0.0);
     outToNext = vec2(0.0);
-    vec4 posRad[8] = vec4[8](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3, fo_pos_rad4, fo_pos_rad5, fo_pos_rad6, fo_pos_rad7);
-    vec4 warp[8]   = vec4[8](fo_warp0, fo_warp1, fo_warp2, fo_warp3, fo_warp4, fo_warp5, fo_warp6, fo_warp7);
-    vec4 trail[8]  = vec4[8](fo_trail0, fo_trail1, fo_trail2, fo_trail3, fo_trail4, fo_trail5, fo_trail6, fo_trail7);
-    vec4 axis[8]   = vec4[8](fo_axis0, fo_axis1, fo_axis2, fo_axis3, fo_axis4, fo_axis5, fo_axis6, fo_axis7);
-    vec4 imp[8]    = vec4[8](fo_imp0, fo_imp1, fo_imp2, fo_imp3, fo_imp4, fo_imp5, fo_imp6, fo_imp7);
+    vec4 posRad[4] = vec4[4](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3);
+    vec4 warp[4]   = vec4[4](fo_warp0, fo_warp1, fo_warp2, fo_warp3);
+    vec4 trail[4]  = vec4[4](fo_trail0, fo_trail1, fo_trail2, fo_trail3);
+    vec4 axis[4]   = vec4[4](fo_axis0, fo_axis1, fo_axis2, fo_axis3);
+    vec4 imp[4]    = vec4[4](fo_imp0, fo_imp1, fo_imp2, fo_imp3);
+    vec4 end1[4]   = vec4[4](fo_end1_0, fo_end1_1, fo_end1_2, fo_end1_3);
     int n = int(fo_count + 0.5);
     bool anyPrev = false;
     bool anyNext = false;
     bool anyNeither = false;
-    for (int i = 0; i < 8; i++) {
+    bool anyEither = false;
+    for (int i = 0; i < 4; i++) {
         if (i >= n) break;
         float r = posRad[i].z;
         vec2 cAlpha = posRad[i].xy;
         vec2 hAlpha = axis[i].xy;
-        vec2 hEnd = axis[i].zw;
+        vec2 hEnd0 = axis[i].zw;
+        vec2 hEnd1 = end1[i].xy;
         if (r > 0.0 && fo_dist2_pill(lp, cAlpha, hAlpha) <= r * r) {
             vec2 dp = lp - cAlpha;
-            vec2 dpEnd = (imp[i].w > 0.5) ? fo_rotate_offset(dp, hAlpha, hEnd) : dp;
-            outToPrev = (cAlpha + warp[i].xy + dpEnd) - lp;
-            outToNext = (cAlpha + warp[i].zw + dpEnd) - lp;
+            bool doRot = (imp[i].w > 0.5 || end1[i].z > 0.5 || dot(hAlpha - hEnd0, hAlpha - hEnd0) > 1e-6);
+            vec2 dpPrev = doRot ? fo_rotate_offset(dp, hAlpha, hEnd0) : dp;
+            vec2 dpNext = doRot ? fo_rotate_offset(dp, hAlpha, hEnd1) : dp;
+            outToPrev = (cAlpha + warp[i].xy + dpPrev) - lp;
+            outToNext = (cAlpha + warp[i].zw + dpNext) - lp;
             return 1;
         }
         float cr = imp[i].z;
         if (cr > 0.0) {
             float rEnd = max(cr, max(r, 0.0));
             float rEnd2 = rEnd * rEnd;
-            bool u0 = fo_dist2_pill(lp, trail[i].xy, hEnd) <= rEnd2;
-            bool u1 = fo_dist2_pill(lp, trail[i].zw, hEnd) <= rEnd2;
+            bool u0 = fo_dist2_pill(lp, trail[i].xy, hEnd0) <= rEnd2;
+            bool u1 = fo_dist2_pill(lp, trail[i].zw, hEnd1) <= rEnd2;
             bool inHull = u0 || u1;
             if (!inHull) {
                 float dHull2 = (imp[i].w > 0.5)
@@ -352,16 +366,14 @@ int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
                 if (u0 && !u1) anyNext = true;
                 else if (u1 && !u0) anyPrev = true;
                 else if (u0 && u1) anyNeither = true;
-                else {
-                    if (phase < 0.5) anyNext = true;
-                    else anyPrev = true;
-                }
+                else anyEither = true;
             }
         }
     }
     if (!anyNeither) {
         if (anyNext && !anyPrev) return 2;
         if (anyPrev && !anyNext) return 3;
+        if (anyEither && !anyNext && !anyPrev) return (phase < 0.5) ? 3 : 2;
     }
     return 0;
 }
@@ -476,6 +488,8 @@ if (inside) {
         outv = b0;
     } else if (texelFetch(frame_trust, ivec2(0), 0).r < min_trusted_share) {
         outv = phase < 0.5 ? a0 : b0;
+    } else if (!in_pic((vec2(q) + vec2(0.5)) * plane_scale)) {
+        outv = a0;
     } else {
         vec2 lp = (vec2(q) + vec2(0.5)) * plane_scale;
         bool foHandled = false;
@@ -635,9 +649,9 @@ if (inside) {
                 outv = a0;
                 synth = false;
             } else {
-                vec2 lb = lp + (1.0 - phase) * v;
-                vec2 pa = (lp - phase * v) / plane_scale;
-                vec2 pb = lb / plane_scale;
+                vec2 la_lp = lp - phase * v, lb = lp + (1.0 - phase) * v;
+                bool aIn, bIn; clip_pic_ab(la_lp, lb, aIn, bIn);
+                vec2 pa = la_lp / plane_scale, pb = lb / plane_scale;
                 vec4 la = LOW_A(pa);
                 vec4 lbv = LOW_B(pb);
                 float wb = phase;
@@ -659,6 +673,7 @@ if (inside) {
                 if (texelFetch(occ_b, clamp(ivec2(floor(lb / occ_pitch)), ivec2(0), osize - ivec2(1)), 0).r < 0.5)
                     wb = 0.0;
 #endif
+                if (!aIn && bIn) wb = 1.0; else if (aIn && !bIn) wb = 0.0;
                 lo = mix(la, lbv, wb);
 #ifdef EXACT_EQUAL
                 vec4 ca = cat_a(pa);
@@ -1207,11 +1222,22 @@ if (q.x < size.x && q.y < size.y)
 		const int foCount = (motion.fastObjectCount > 0)
 			? (std::min)(motion.fastObjectCount, Motion::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound (at most kMaxFastObjects regions)
 		const float foCountF = static_cast<float>(foCount);
-		float foPosRad[8][4] = {};
-		float foWarp[8][4] = {};
-		float foTrail[8][4] = {};
-		float foAxis[8][4] = {};
-		float foImp[8][4] = {};
+		float foPosRad[4][4] = {};
+		float foWarp[4][4] = {};
+		float foTrail[4][4] = {};
+		float foAxis[4][4] = {};
+		float foImp[4][4] = {};
+		float foEnd1[4][4] = {};
+		float picMin[2] = { 0.0f, 0.0f }, picMax[2] = { static_cast<float>(estW), static_cast<float>(estH) };
+		if (motion.hasActivePicture && std::isfinite(motion.picX0) && std::isfinite(motion.picY0) &&
+			std::isfinite(motion.picX1) && std::isfinite(motion.picY1))
+		{
+			const float x0 = std::fmax(0.0f, std::fmin(picMax[0], motion.picX0));
+			const float y0 = std::fmax(0.0f, std::fmin(picMax[1], motion.picY0));
+			const float x1 = std::fmax(0.0f, std::fmin(picMax[0], motion.picX1));
+			const float y1 = std::fmax(0.0f, std::fmin(picMax[1], motion.picY1));
+			if (x1 > x0 && y1 > y0) { picMin[0] = x0; picMin[1] = y0; picMax[0] = x1; picMax[1] = y1; }
+		}
 		for (int i = 0; i < foCount; ++i)
 		{
 			const Motion::FastObjectRegion& r = motion.fastObjects[i];
@@ -1235,6 +1261,11 @@ if (q.x < size.x && q.y < size.y)
 			foImp[i][1] = r.impulseY;
 			foImp[i][2] = r.capRadiusPx;
 			foImp[i][3] = r.hasImpulse ? 1.0f : 0.0f;
+			const bool useEnd1 = r.hasEnd1Axis && std::isfinite(r.halfAxisEnd1X) && std::isfinite(r.halfAxisEnd1Y);
+			foEnd1[i][0] = useEnd1 ? r.halfAxisEnd1X : r.halfAxisEndX;
+			foEnd1[i][1] = useEnd1 ? r.halfAxisEnd1Y : r.halfAxisEndY;
+			foEnd1[i][2] = useEnd1 ? 1.0f : 0.0f;
+			foEnd1[i][3] = 0.0f;
 		}
 		pl_shader_var vars[64];
 		int numVars = 0;
@@ -1243,6 +1274,8 @@ if (q.x < size.x && q.y < size.y)
 		vars[numVars++] = { pl_var_vec2("plane_scale"), planeScale, true };
 		vars[numVars++] = { pl_var_vec2("field_pitch"), fieldPitch, true };
 		vars[numVars++] = { pl_var_vec2("occ_pitch"), occPitch, true };
+		vars[numVars++] = { pl_var_vec2("pic_min"), picMin, true };
+		vars[numVars++] = { pl_var_vec2("pic_max"), picMax, true };
 		if (hasBands)
 		{
 			vars[numVars++] = { pl_var_float("gain_lo"), &gainLo, true };
@@ -1262,17 +1295,19 @@ if (q.x < size.x && q.y < size.y)
 		}
 		if (foCount > 0)
 		{
-			static const char* const kPosNames[8] = { "fo_pos_rad0", "fo_pos_rad1", "fo_pos_rad2", "fo_pos_rad3", "fo_pos_rad4", "fo_pos_rad5", "fo_pos_rad6", "fo_pos_rad7" };
-			static const char* const kWarpNames[8] = { "fo_warp0", "fo_warp1", "fo_warp2", "fo_warp3", "fo_warp4", "fo_warp5", "fo_warp6", "fo_warp7" };
-			static const char* const kTrailNames[8] = { "fo_trail0", "fo_trail1", "fo_trail2", "fo_trail3", "fo_trail4", "fo_trail5", "fo_trail6", "fo_trail7" };
-			static const char* const kAxisNames[8] = { "fo_axis0", "fo_axis1", "fo_axis2", "fo_axis3", "fo_axis4", "fo_axis5", "fo_axis6", "fo_axis7" };
-			static const char* const kImpNames[8] = { "fo_imp0", "fo_imp1", "fo_imp2", "fo_imp3", "fo_imp4", "fo_imp5", "fo_imp6", "fo_imp7" };
+			static const char* const kPosNames[4] = { "fo_pos_rad0", "fo_pos_rad1", "fo_pos_rad2", "fo_pos_rad3" };
+			static const char* const kWarpNames[4] = { "fo_warp0", "fo_warp1", "fo_warp2", "fo_warp3" };
+			static const char* const kTrailNames[4] = { "fo_trail0", "fo_trail1", "fo_trail2", "fo_trail3" };
+			static const char* const kAxisNames[4] = { "fo_axis0", "fo_axis1", "fo_axis2", "fo_axis3" };
+			static const char* const kImpNames[4] = { "fo_imp0", "fo_imp1", "fo_imp2", "fo_imp3" };
+			static const char* const kEnd1Names[4] = { "fo_end1_0", "fo_end1_1", "fo_end1_2", "fo_end1_3" };
 			vars[numVars++] = { pl_var_float("fo_count"), &foCountF, true };
-			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kPosNames[i]), foPosRad[i], true };
-			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kWarpNames[i]), foWarp[i], true };
-			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kTrailNames[i]), foTrail[i], true };
-			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kAxisNames[i]), foAxis[i], true };
-			for (int i = 0; i < 8; ++i) vars[numVars++] = { pl_var_vec4(kImpNames[i]), foImp[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kPosNames[i]), foPosRad[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kWarpNames[i]), foWarp[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kTrailNames[i]), foTrail[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kAxisNames[i]), foAxis[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kImpNames[i]), foImp[i], true };
+			for (int i = 0; i < 4; ++i) vars[numVars++] = { pl_var_vec4(kEnd1Names[i]), foEnd1[i], true };
 		}
 		pl_custom_shader custom{};
 		custom.description = description;
@@ -1365,6 +1400,11 @@ if (q.x < size.x && q.y < size.y)
 					r.halfAxisAlphaX = r.halfAxisAlphaY = 0.0f;
 				if (!std::isfinite(r.halfAxisEndX) || !std::isfinite(r.halfAxisEndY))
 					r.halfAxisEndX = r.halfAxisEndY = 0.0f;
+				if (r.hasEnd1Axis && (!std::isfinite(r.halfAxisEnd1X) || !std::isfinite(r.halfAxisEnd1Y)))
+				{
+					r.hasEnd1Axis = false;
+					r.halfAxisEnd1X = r.halfAxisEnd1Y = 0.0f;
+				}
 				if (r.hasImpulse && (!std::isfinite(r.impulseX) || !std::isfinite(r.impulseY)))
 				{
 					r.hasImpulse = false;
@@ -1396,6 +1436,9 @@ if (q.x < size.x && q.y < size.y)
 			fallbackMotion.fastObjectCount = use.fastObjectCount;
 			for (int i = 0; i < Motion::kMaxFastObjects; ++i)
 				fallbackMotion.fastObjects[i] = use.fastObjects[i];
+			fallbackMotion.hasActivePicture = use.hasActivePicture;
+			fallbackMotion.picX0 = use.picX0; fallbackMotion.picY0 = use.picY0;
+			fallbackMotion.picX1 = use.picX1; fallbackMotion.picY1 = use.picY1;
 			use = fallbackMotion;
 		}
 		if (use.hasHomography)

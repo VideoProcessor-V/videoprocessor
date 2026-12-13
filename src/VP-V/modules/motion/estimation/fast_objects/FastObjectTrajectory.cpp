@@ -1086,7 +1086,9 @@ namespace FastObjects
 			// centroid x_{n-1} + shutter tangent e_{n-1} (2*n + 1 >= 9 scalar observations for d = 7 parameters -> remDof >= 2).
 			const WindowSample& sPost = samples[n - 1];
 			const WindowSample& sPreLast = samples[n - 2];
-			if (!(bicImp < 1e29) && sPost.streakLenPx >= 2.0 * (std::max)(1.0, sPost.radiusPx))
+			const bool prevSplitClampedAtPreLast = bestImp.ok && bestImp.splitIndex == n - 3 &&
+				bestImp.tauS >= sPreLast.tauSec - 0.05 * (std::max)(1e-6, sPreLast.tauSec - samples[n - 3].tauSec);
+			if ((!(bicImp < 1e29) || prevSplitClampedAtPreLast) && sPost.streakLenPx >= 2.0 * (std::max)(1.0, sPost.radiusPx))
 			{
 				SampleWeights swPre;
 				BuildSampleWeights(samples, n - 1, swPre);
@@ -1094,45 +1096,113 @@ namespace FastObjects
 				if (FitLinearCV(samples, n - 1, swPre, preP0x, preP0y, preVx, preVy, chi2Pre) &&
 					chi2Pre <= Chi2Critical99(2 * (n - 1) - 4))
 				{
-					// Solve ray intersection: (preP0 + preV * tau_s) - x_{n-1} parallel to post-bounce world streak axis.
-					double ex = sPost.streakDirX;
-					double ey = sPost.streakDirY;
-					const double cross = preVx * ey - preVy * ex;
-					if (std::fabs(cross) > 1e-3 * std::hypot(preVx, preVy))
+					auto acceptRayTauS = [&](double tauS) -> bool
 					{
-						const double rx = sPost.x - preP0x;
-						const double ry = sPost.y - preP0y;
-						const double tauS = (rx * ey - ry * ex) / cross;
-						if (tauS > sPreLast.tauSec + 1e-5 && tauS < sPost.tauSec - 1e-5)
+						if (!(tauS > sPreLast.tauSec + 1e-5 && tauS < sPost.tauSec - 1e-5))
+							return false;
+						const double impX = preP0x + preVx * tauS;
+						const double impY = preP0y + preVy * tauS;
+						const double dtPost = sPost.tauSec - tauS;
+						const double vPx = (sPost.x - impX) / dtPost;
+						const double vPy = (sPost.y - impY) / dtPost;
+						const double vMinMag = std::hypot(preVx, preVy);
+						const double vPlsMag = std::hypot(vPx, vPy);
+						const double dvMag = std::hypot(vPx - preVx, vPy - preVy);
+						const double sigPost = std::sqrt(0.5 * (sPost.covXX + sPost.covYY));
+						const double sigV = (kSqrt2 * sigPost) / (std::max)(sPost.tauSec - sPreLast.tauSec, 1e-4);
+						const bool nearObj = sPreLast.nearLargeObject || sPost.nearLargeObject ||
+							sPreLast.nearObjectContact || sPost.nearObjectContact;
+						const bool energyOk = (vPlsMag <= vMinMag + 3.0 * sigV) || nearObj;
+						const double candRayBic = chi2Pre + 7.0 * log2N;
+						const bool beatsPrevSplit = !(bicImp < 1e29) || (candRayBic < bicImp) ||
+							(prevSplitClampedAtPreLast && chi2Pre <= bestImp.chi2 + 1.0);
+						if (beatsPrevSplit && energyOk && vMinMag <= maxSpeedPxSec && vPlsMag <= maxSpeedPxSec && dvMag > 3.0 * sigV)
 						{
+							bestImp.ok = true;
+							bestImp.tauS = tauS;
+							bestImp.psX = impX;
+							bestImp.psY = impY;
+							bestImp.vMinusX = preVx;
+							bestImp.vMinusY = preVy;
+							bestImp.vPlusX = vPx;
+							bestImp.vPlusY = vPy;
+							bestImp.sharedAy = 0.0; bestImp.splitIndex = n - 2;
+							bestImp.chi2 = chi2Pre;
+							bestImp.dofParams = 7;
+							bicImp = candRayBic;
+							return true;
+						}
+						return false;
+					};
+
+					// Solve ray intersection in consistent sensor space (shutter-duty & polarity invariant):
+					// physical exposure streak (ex, ey) aligns with total sensor velocity (v_stab,+ + v_cam).
+					const double ex = sPost.streakDirX;
+					const double ey = sPost.streakDirY;
+					const double camVx = (sPost.hasCamFlow && std::isfinite(sPost.camVxSec)) ? sPost.camVxSec : 0.0;
+					const double camVy = (sPost.hasCamFlow && std::isfinite(sPost.camVySec)) ? sPost.camVySec : 0.0;
+					const double preVxImg = preVx + camVx;
+					const double preVyImg = preVy + camVy;
+					const double cross = preVxImg * ey - preVyImg * ex;
+					if (std::fabs(cross) > 1e-3 * (std::max)(std::hypot(preVxImg, preVyImg), 1.0))
+					{
+						const double rx = (sPost.x - preP0x) + camVx * sPost.tauSec;
+						const double ry = (sPost.y - preP0y) + camVy * sPost.tauSec;
+						const double tauS = (rx * ey - ry * ex) / cross;
+						(void)acceptRayTauS(tauS);
+					}
+					else if (std::fabs(camVx) > 1e-3 || std::fabs(camVy) > 1e-3)
+					{
+						// Degenerate follow-pan antiparallel sensor bounce (preV_sensor || e_sensor):
+						// deblur camera exposure shift using median pre-bounce shutter duty and intersect in world space.
+						double preShutters[kWindowRingCapacity] = {};
+						int preShutterCnt = 0;
+						for (int si = 0; si < n - 1; ++si)
+						{
+							const WindowSample& sp = samples[si];
+							if (!(sp.streakLenPx > 0.0) || !(sp.dtStepSec > 1e-6))
+								continue;
+							const double svx = preVx + ((sp.hasCamFlow && std::isfinite(sp.camVxSec)) ? sp.camVxSec : 0.0);
+							const double svy = preVy + ((sp.hasCamFlow && std::isfinite(sp.camVySec)) ? sp.camVySec : 0.0);
+							const double sStep = std::hypot(svx, svy) * sp.dtStepSec;
+							if (sStep > 1e-3)
+								preShutters[preShutterCnt++] = std::fmin(1.0, std::fmax(0.05, sp.streakLenPx / sStep));
+						}
+						double shutterPre = 0.5;
+						if (preShutterCnt > 0)
+						{
+							std::sort(preShutters, preShutters + preShutterCnt);
+							shutterPre = (preShutterCnt & 1)
+								? preShutters[preShutterCnt / 2]
+								: (0.5 * (preShutters[preShutterCnt / 2 - 1] + preShutters[preShutterCnt / 2]));
+						}
+						const double dtPostFrame = (sPost.dtStepSec > 1e-6)
+							? sPost.dtStepSec : (std::max)(1e-4, sPost.tauSec - sPreLast.tauSec);
+						const double camBlurX = camVx * shutterPre * dtPostFrame;
+						const double camBlurY = camVy * shutterPre * dtPostFrame;
+						double bestCrossAbs = -1.0;
+						for (int sgn = 0; sgn < 2; ++sgn)
+						{
+							const double dirSign = (sgn == 0) ? 1.0 : -1.0;
+							const double wx = dirSign * sPost.streakLenPx * ex - camBlurX;
+							const double wy = dirSign * sPost.streakLenPx * ey - camBlurY;
+							const double wNorm = std::hypot(wx, wy);
+							if (!(wNorm > 1e-6))
+								continue;
+							const double wEx = wx / wNorm;
+							const double wEy = wy / wNorm;
+							const double wCross = preVx * wEy - preVy * wEx;
+							if (std::fabs(wCross) <= 1e-3 * (std::max)(std::hypot(preVx, preVy), 1.0))
+								continue;
+							const double rx = sPost.x - preP0x;
+							const double ry = sPost.y - preP0y;
+							const double tauS = (rx * wEy - ry * wEx) / wCross;
 							const double impX = preP0x + preVx * tauS;
 							const double impY = preP0y + preVy * tauS;
-							const double dtPost = sPost.tauSec - tauS;
-							const double vPx = (sPost.x - impX) / dtPost;
-							const double vPy = (sPost.y - impY) / dtPost;
-							const double vMinMag = std::hypot(preVx, preVy);
-							const double vPlsMag = std::hypot(vPx, vPy);
-							const double dvMag = std::hypot(vPx - preVx, vPy - preVy);
-							const double sigPost = std::sqrt(0.5 * (sPost.covXX + sPost.covYY));
-							const double sigV = (kSqrt2 * sigPost) / (std::max)(sPost.tauSec - sPreLast.tauSec, 1e-4);
-							const bool nearObj = sPreLast.nearLargeObject || sPost.nearLargeObject ||
-								sPreLast.nearObjectContact || sPost.nearObjectContact;
-							const bool energyOk = (vPlsMag <= vMinMag + 3.0 * sigV) || nearObj;
-							if (energyOk && vMinMag <= maxSpeedPxSec && vPlsMag <= maxSpeedPxSec && dvMag > 3.0 * sigV)
-							{
-								bestImp.ok = true;
-								bestImp.tauS = tauS;
-								bestImp.psX = impX;
-								bestImp.psY = impY;
-								bestImp.vMinusX = preVx;
-								bestImp.vMinusY = preVy;
-								bestImp.vPlusX = vPx;
-								bestImp.vPlusY = vPy;
-								bestImp.sharedAy = 0.0; bestImp.splitIndex = n - 2;
-								bestImp.chi2 = chi2Pre;
-								bestImp.dofParams = 7;
-								bicImp = chi2Pre + 7.0 * log2N;
-							}
+							if (((sPost.x - impX) * wx + (sPost.y - impY) * wy) <= 0.0)
+								continue;
+							if (std::fabs(wCross) > bestCrossAbs && acceptRayTauS(tauS))
+								bestCrossAbs = std::fabs(wCross);
 						}
 					}
 				}
@@ -2359,7 +2429,9 @@ namespace FastObjects
 			double priorLensPropVar = 0.0;
 			// M7-2 / M7-AUD-L2: For confirmed coasting tracks (or 0-frame P8 jersey-edge grazes), predict using
 			// the clean open-air full-window WLS fitted kinematic state with exact orthogonal Gauss-Markov variance (M7-AUD-M1).
-			if (trk.confirmed && trk.hasFittedState && (trk.coastFrames > 0 || lastPt.blob.nearLargeObject))
+			if (trk.confirmed && trk.hasFittedState &&
+				(trk.coastFrames > 0 || lastPt.blob.nearLargeObject ||
+				 (trk.lastType == TrajectoryType::Impulse && trk.fittedFrameIndex == lastPt.frameIndex)))
 			{
 				const double dtFit = curObs.timestampSec - trk.fittedTimestampSec;
 				CameraModel::Params hFitToCur;
@@ -2372,33 +2444,34 @@ namespace FastObjects
 					const double relFx = trk.fittedX - fitCx;
 					const double relFy = trk.fittedY - fitCy;
 					double fMx = 0.0, fMy = 0.0, vxMapped = 0.0, vyMapped = 0.0, axMapped = 0.0, ayMapped = 0.0;
-					HomographyPushforwardKinematics(
+					if (HomographyPushforwardKinematics(
 						hFitToCur, relFx, relFy,
 						trk.fittedVxSec, trk.fittedVySec,
 						trk.fittedAxSec2, trk.fittedAySec2,
-						fMx, fMy, vxMapped, vyMapped, axMapped, ayMapped);
-
-					px = (fMx + curCx) + vxMapped * dtFit + 0.5 * axMapped * dtFit * dtFit;
-					py = (fMy + curCy) + vyMapped * dtFit + 0.5 * ayMapped * dtFit * dtFit;
-					const double dt2 = dtFit * dtFit;
-					// Exact Legendre-polynomial unmodeled-acceleration remainder:
-					// for a linear fit over [-T, 0] extrapolated to +dt, error = 0.5*a*(dt^2 + T*dt + T^2/6);
-					// for a quadratic fit, acceleration is modeled explicitly so remainder is 0.5*sigma_a*dt^2.
-					const bool hasAcc = (trk.fittedAccVarPx2PerSec4 > 0.0);
-					const double tSpan = trk.fittedSpanSec;
-					const double procStd = hasAcc
-						? (0.5 * maneuverSigmaA * dt2)
-						: (0.5 * maneuverSigmaA * (dt2 + tSpan * dtFit + (tSpan * tSpan) / 6.0));
-					// M7-AUD-M1: Exact orthogonal Gram-Schmidt extrapolation variance evaluated at dtFit:
-					// u1 = dtFit - tauMean, u2 = 0.5*dtFit^2 - qMean - betaQ*u1 (exact Gauss-Markov for endpoint tau=0!).
-					const double u1 = dtFit - trk.fittedTauMeanSec;
-					const double u2 = 0.5 * dt2 - trk.fittedQMeanSec2 - trk.fittedBetaQSec * u1;
-					sVar = trk.fittedPosVarPx2 + camVarFit
-						+ trk.fittedVelVarPx2PerSec2 * (u1 * u1)
-						+ (hasAcc ? (trk.fittedAccVarPx2PerSec4 * (u2 * u2)) : 0.0)
-						+ procStd * procStd;
-					isSeedSinglePoint = false;
-					usedWlsCoastPred = true;
+						fMx, fMy, vxMapped, vyMapped, axMapped, ayMapped))
+					{
+						px = (fMx + curCx) + vxMapped * dtFit + 0.5 * axMapped * dtFit * dtFit;
+						py = (fMy + curCy) + vyMapped * dtFit + 0.5 * ayMapped * dtFit * dtFit;
+						const double dt2 = dtFit * dtFit;
+						// Exact Legendre-polynomial unmodeled-acceleration remainder:
+						// for a linear fit over [-T, 0] extrapolated to +dt, error = 0.5*a*(dt^2 + T*dt + T^2/6);
+						// for a quadratic fit, acceleration is modeled explicitly so remainder is 0.5*sigma_a*dt^2.
+						const bool hasAcc = (trk.fittedAccVarPx2PerSec4 > 0.0);
+						const double tSpan = trk.fittedSpanSec;
+						const double procStd = hasAcc
+							? (0.5 * maneuverSigmaA * dt2)
+							: (0.5 * maneuverSigmaA * (dt2 + tSpan * dtFit + (tSpan * tSpan) / 6.0));
+						// M7-AUD-M1: Exact orthogonal Gram-Schmidt extrapolation variance evaluated at dtFit:
+						// u1 = dtFit - tauMean, u2 = 0.5*dtFit^2 - qMean - betaQ*u1 (exact Gauss-Markov for endpoint tau=0!).
+						const double u1 = dtFit - trk.fittedTauMeanSec;
+						const double u2 = 0.5 * dt2 - trk.fittedQMeanSec2 - trk.fittedBetaQSec * u1;
+						sVar = trk.fittedPosVarPx2 + camVarFit
+							+ trk.fittedVelVarPx2PerSec2 * (u1 * u1)
+							+ (hasAcc ? (trk.fittedAccVarPx2PerSec4 * (u2 * u2)) : 0.0)
+							+ procStd * procStd;
+						isSeedSinglePoint = false;
+						usedWlsCoastPred = true;
+					}
 				}
 			}
 
@@ -2717,25 +2790,90 @@ namespace FastObjects
 							double rayErr2 = 0.0;
 							if (b.streakLenPx >= 2.0f * (std::max)(1.0f, b.radiusPx))
 							{
+								double camStepX = 0.0;
+								double camStepY = 0.0;
+								bool hasCamStep = false;
+								if (curObs.camPrevUsable)
+								{
+									bool invCamOk = false;
+									const CameraModel::Params invCam = InvertHomography(curObs.camPrevToCur, &invCamOk);
+									if (invCamOk)
+									{
+										double cdx = 0.0, cdy = 0.0;
+										CameraModel::Displacement(invCam,
+											static_cast<double>(b.cx) - curCx,
+											static_cast<double>(b.cy) - curCy,
+											&cdx, &cdy);
+										if (std::isfinite(cdx) && std::isfinite(cdy))
+										{
+											camStepX = -cdx;
+											camStepY = -cdy;
+											hasCamStep = (std::fabs(camStepX) > 1e-4 || std::fabs(camStepY) > 1e-4);
+										}
+									}
+								}
 								const double ex = std::cos(static_cast<double>(b.streakAngleRad));
 								const double ey = std::sin(static_cast<double>(b.streakAngleRad));
-								const double cross = stepX * ey - stepY * ex;
-								if (std::fabs(cross) > 1e-3 * stepMag)
+								const double stepImgX = stepX + camStepX;
+								const double stepImgY = stepY + camStepY;
+								const double stepImgMag = std::hypot(stepImgX, stepImgY);
+								const double cross = stepImgX * ey - stepImgY * ex;
+								auto evalBounceXi = [&](double xi)
 								{
-									const double xi = (bxStep * ey - byStep * ex) / cross;
-									if (xi > 0.02 && xi < 0.98)
+									if (!(xi > 0.02 && xi < 0.98))
+										return;
+									const double impX = lMappedX + xi * stepX;
+									const double impY = lMappedY + xi * stepY;
+									const double postDx = static_cast<double>(b.cx) - impX;
+									const double postDy = static_cast<double>(b.cy) - impY;
+									const double postLeg = std::hypot(postDx, postDy);
+									const double impliedPostStep = postLeg / (1.0 - xi);
+									const double impliedPostImgStep = std::hypot(
+										postDx / (1.0 - xi) + camStepX,
+										postDy / (1.0 - xi) + camStepY);
+									if (impliedPostStep <= (nearContact ? 1.75 : 1.05) * stepMag + 3.0 * posSig &&
+										static_cast<double>(b.streakLenPx) <= 1.25 * (std::max)(impliedPostImgStep, impliedPostStep) + 2.0 * rLens)
 									{
-										const double impX = lMappedX + xi * stepX;
-										const double impY = lMappedY + xi * stepY;
-										const double postLeg = std::hypot(static_cast<double>(b.cx) - impX, static_cast<double>(b.cy) - impY);
-										const double impliedPostStep = postLeg / (1.0 - xi);
-										if (impliedPostStep <= (nearContact ? 1.75 : 1.05) * stepMag + 3.0 * posSig &&
-											static_cast<double>(b.streakLenPx) <= 1.25 * impliedPostStep + 2.0 * rLens)
+										const double candErr2 = 4.5 + 2.0 * (postLeg / (std::max)(stepMag, 1.0));
+										if (!rayHit || candErr2 < rayErr2)
 										{
 											rayHit = true;
-											// Moderate bounded cost (< kChi2Dof2_99 = 9.21) so smooth continuation always wins if present.
-											rayErr2 = 4.5 + 2.0 * (postLeg / (std::max)(stepMag, 1.0));
+											rayErr2 = candErr2;
 										}
+									}
+								};
+								if (std::fabs(cross) > 1e-3 * (std::max)(stepImgMag, 1.0))
+								{
+									const double bxImgStep = bxStep + camStepX;
+									const double byImgStep = byStep + camStepY;
+									evalBounceXi((bxImgStep * ey - byImgStep * ex) / cross);
+								}
+								else if (hasCamStep)
+								{
+									const double shutterEst = (lastPt.blob.streakLenPx > 0.5f && stepImgMag > 1e-3)
+										? std::fmin(1.0, std::fmax(0.05, static_cast<double>(lastPt.blob.streakLenPx) / stepImgMag))
+										: 0.5;
+									const double camBlurX = shutterEst * camStepX;
+									const double camBlurY = shutterEst * camStepY;
+									for (int sgn = 0; sgn < 2; ++sgn)
+									{
+										const double dirSign = (sgn == 0) ? 1.0 : -1.0;
+										const double wx = dirSign * static_cast<double>(b.streakLenPx) * ex - camBlurX;
+										const double wy = dirSign * static_cast<double>(b.streakLenPx) * ey - camBlurY;
+										const double wNorm = std::hypot(wx, wy);
+										if (!(wNorm > 1e-6))
+											continue;
+										const double wEx = wx / wNorm;
+										const double wEy = wy / wNorm;
+										const double wCross = stepX * wEy - stepY * wEx;
+										if (std::fabs(wCross) <= 1e-3 * (std::max)(stepMag, 1.0))
+											continue;
+										const double xi = (bxStep * wEy - byStep * wEx) / wCross;
+										const double postDx = static_cast<double>(b.cx) - (lMappedX + xi * stepX);
+										const double postDy = static_cast<double>(b.cy) - (lMappedY + xi * stepY);
+										if ((postDx * wx + postDy * wy) <= 0.0)
+											continue;
+										evalBounceXi(xi);
 									}
 								}
 							}
@@ -2942,6 +3080,7 @@ namespace FastObjects
 				pairUsedLensTolerance[m][k] = usedLensTolerance;
 				pairUsedBounceGate[m][k] = usedBounceGate;
 				// Wave-2 Poisson spatial point-process clutter intensity penalty on unconfirmed births in busy multi-blob frames:
+				double dClutter2 = 0.0;
 				if (!trk.confirmed && blobCount > StormCeilingFor(cfg))
 				{
 					const double gateRad = 3.0 * (std::max)(predStd[m], 4.0 * (std::max)(1.0, static_cast<double>(b.radiusPx)));
@@ -2956,13 +3095,13 @@ namespace FastObjects
 							++localNeighbors;
 					}
 					if (localNeighbors >= 2u)
-						cost[m][k] += 2.0 * std::log(1.0 + static_cast<double>(localNeighbors));
+						dClutter2 = 2.0 * std::log(1.0 + static_cast<double>(localNeighbors));
 				}
 				pairLensVar[m][k] = lensCorroborated ? lensVar : 0.0;
 				pairLensAxisX[m][k] = lensAxisX;
 				pairLensAxisY[m][k] = lensAxisY;
 				kinCost[m][k] = isSeedSinglePoint ? 0.0 : dKin2;
-				cost[m][k] = std::fmax(0.0, dKin2 + dFlux2 + dRad2 + dChroma2 + dPolarity2 + dTemplate2 + dNvof2 - SessionPriorBonus(cfg, b));
+				cost[m][k] = std::fmax(0.0, dKin2 + dFlux2 + dRad2 + dChroma2 + dPolarity2 + dTemplate2 + dNvof2 + dClutter2 - SessionPriorBonus(cfg, b));
 			}
 		}
 
@@ -3114,7 +3253,11 @@ namespace FastObjects
 				// Incrementally confirm/classify tracks during PushFrame once historyCount >= 3
 				// so valid tracks survive bounces and occlusions across look-ahead windows!
 				if (trk.historyCount >= 3)
+				{
 					ConfirmTrackIncrementally(cfg, latestSlot, trk);
+					if (trk.confirmed && trk.sprtLlr >= WaldSprtConfirmBound())
+						trk.sprtConfirmedOnce = true;
+				}
 			}
 			else
 			{
@@ -3175,8 +3318,8 @@ namespace FastObjects
 		{
 			const BlobCandidate& bk = curObs.blobs[k];
 			if (!bk.overlapsOverlay && !bk.overlapsWater && (!bk.nearLargeObject || bk.recoveredFromP8Split) &&
-				bk.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) &&
-				bk.peakSnr >= static_cast<float>(kIsolatedWakeSigma))
+				(bk.circularity >= static_cast<float>(0.5 * kLargeBallMinCircularity) || StreakIsMotionBlur(bk)) &&
+				EffectiveMotionBlurSnr(bk) >= static_cast<float>(kIsolatedWakeSigma))
 				++openAirNonThinStormCount;
 			if (!blobUsed[k] && isBallLikeBirth(bk))
 				++unassocBallLikeCount;
@@ -3372,6 +3515,17 @@ namespace FastObjects
 						ws.overlapsMask = pt.blob.overlapsOverlay || pt.blob.overlapsWater;
 						ws.nearLargeObject = pt.blob.nearLargeObject;
 						ws.nearObjectContact = pt.blob.nearObjectContact;
+						if (rSlot >= 0 && rSlot < ringCount_ && ring_[rSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
+						{
+							const CameraModel::Params camInv = InvertHomography(ring_[rSlot].camPrevToCur);
+							double cdx = 0.0, cdy = 0.0;
+							CameraModel::Displacement(camInv, pt.blob.cx - pCx, pt.blob.cy - pCy, &cdx, &cdy);
+							const double rawCamVx = -cdx / pt.dtFromPrevSec;
+							const double rawCamVy = -cdy / pt.dtFromPrevSec;
+							ws.camVxSec = jac[0] * rawCamVx + jac[1] * rawCamVy;
+							ws.camVySec = jac[2] * rawCamVx + jac[3] * rawCamVy;
+							ws.hasCamFlow = std::isfinite(ws.camVxSec) && std::isfinite(ws.camVySec);
+						}
 					}
 					return true;
 				};
@@ -3405,6 +3559,10 @@ namespace FastObjects
 					inTrk.occludedCoastFrames = 0;
 					inTrk.lastType = TrajectoryType::Impulse;
 					inTrk.confirmed = true;
+					const double sprtA = WaldSprtConfirmBound();
+					inTrk.sprtLlr = (std::min)(sprtA, (std::max)(inTrk.sprtLlr, 0.0) + (std::max)(outTrk.sprtLlr, 0.0));
+					if (inTrk.sprtLlr >= sprtA || outTrk.sprtConfirmedOnce)
+						inTrk.sprtConfirmedOnce = true;
 					if (stitchPolarityFlip)
 					{
 						inTrk.polarityFlipSurvived = true;
@@ -3703,6 +3861,8 @@ namespace FastObjects
 
 				trk.confirmed = true;
 				trk.lastType = cls.type;
+				if (trk.sprtLlr >= WaldSprtConfirmBound())
+					trk.sprtConfirmedOnce = true;
 			}
 
 			// Transform stabilized next position p(pairSeconds) from frame t back into frame t+1 image coords!
@@ -3773,7 +3933,7 @@ namespace FastObjects
 			const double snrMargin = std::fmin(1.0, std::fmax(0.0, 1.0 - effGrowSigma / std::fmax(effGrowSigma, obsIntSnr)));
 			const float baseConfidence = static_cast<float>(std::fmin(1.0, std::fmax(0.0, snrMargin * gNis * gBlur * gAge)));
 
-			if (outSet.count >= maxOutTracks)
+			if (outSet.count >= kMaxTracksHardCap)
 			{
 				++outSet.diag.tracksDroppedCap;   // visible: never a silent drop
 				continue;
@@ -3886,6 +4046,56 @@ namespace FastObjects
 				outTrk.flags |= TrackFlags::kImpulsePair;
 			}
 
+			// Endpoint t+1 (or post-impulse leg) shutter-capsule parameters for SampleObjectWarp & TD protection.
+			outTrk.nextStreakLenPx = outTrk.streakLenPx;
+			outTrk.nextStreakAngleRad = outTrk.streakAngleRad;
+			outTrk.hasNextStreak = false;
+			{
+				int nextPtIdx = -1;
+				for (int h = 0; h < trk.historyCount; ++h)
+				{
+					if (trk.history[h].valid && trk.history[h].frameIndex == targetFrameIndex + 1u)
+					{
+						nextPtIdx = h;
+						break;
+					}
+				}
+				if (nextPtIdx >= 0)
+				{
+					const BlobCandidate& nb = trk.history[nextPtIdx].blob;
+					outTrk.nextStreakLenPx = nb.streakLenPx;
+					outTrk.nextStreakAngleRad = nb.streakAngleRad;
+					outTrk.hasNextStreak = true;
+				}
+				else if (outTrk.type == TrajectoryType::Impulse && cls.hasImpulse && pairSeconds > 1e-6)
+				{
+					double postSensorVx = cls.vPlusX;
+					double postSensorVy = cls.vPlusY;
+					if (targetSlot + 1 < ringCount_ && ring_[targetSlot + 1].camPrevUsable)
+					{
+						const FrameObservation& nextObs = ring_[targetSlot + 1];
+						const double nextCx = nextObs.picture.Empty() ? targetCx : nextObs.picture.CentreX();
+						const double nextCy = nextObs.picture.Empty() ? targetCy : nextObs.picture.CentreY();
+						bool invNextOk = false;
+						const CameraModel::Params invNext = InvertHomography(nextObs.camPrevToCur, &invNextOk);
+						if (invNextOk)
+						{
+							const double endRelX = static_cast<double>(outTrk.cx + outTrk.vx) - nextCx;
+							const double endRelY = static_cast<double>(outTrk.cy + outTrk.vy) - nextCy;
+							double prevRelX = 0.0, prevRelY = 0.0;
+							CameraModel::Apply(invNext, endRelX, endRelY, &prevRelX, &prevRelY);
+							const double dtNext = (nextObs.dtFromPrevSec > 1e-6) ? nextObs.dtFromPrevSec : pairSeconds;
+							postSensorVx += (endRelX - prevRelX) / dtNext;
+							postSensorVy += (endRelY - prevRelY) / dtNext;
+						}
+					}
+					const double effShutter = (cls.shutterEst > 1e-3) ? cls.shutterEst : 0.5;
+					outTrk.nextStreakLenPx = static_cast<float>(effShutter * std::hypot(postSensorVx, postSensorVy) * pairSeconds);
+					outTrk.nextStreakAngleRad = static_cast<float>(std::atan2(postSensorVy, postSensorVx));
+					outTrk.hasNextStreak = true;
+				}
+			}
+
 			// Swept disocclusion capsule from frame t to frame t+1.
 			outTrk.disocclusionCapsule.x0 = outTrk.cx;
 			outTrk.disocclusionCapsule.y0 = outTrk.cy;
@@ -3989,19 +4199,30 @@ namespace FastObjects
 		// AND their centroids lie in single-file collinear formation along that velocity axis (|(p_j - p_i) x v_hat| <= 2*r_max + 3*sigma_p),
 		// veto the entire LED ticker train as Clutter, count visibly in diag.periodicLatticeRejected, and heat the hotspot auto-mask.
 		{
+			auto isLatticeCandidate = [](const FastObjectTrack& t) -> bool {
+				return t.type == TrajectoryType::LinearGlide &&
+					t.positionMeasured &&
+					(t.state == ValidityState::Valid || t.state == ValidityState::Predicted) &&
+					t.ageFrames >= 3u &&
+					std::isfinite(t.pairSeconds) && t.pairSeconds > 0.0f;
+			};
+			auto spanVelSigma = [](const FastObjectTrack& t) -> double {
+				const double spanFrames = static_cast<double>(t.ageFrames > 1u ? (t.ageFrames - 1u) : 1u);
+				const double spanSec = (std::max)(spanFrames * static_cast<double>(t.pairSeconds), 1e-4);
+				return (kSqrt2 * (std::max)(1.0, static_cast<double>(t.posSigmaPx))) / spanSec;
+			};
 			bool latticeVeto[kMaxTracksHardCap] = {};
 			for (uint32_t i = 0; i < outSet.count; ++i)
 			{
 				const FastObjectTrack& ti = outSet.tracks[i];
-				if (ti.type != TrajectoryType::LinearGlide)
+				if (!isLatticeCandidate(ti))
 					continue;
 				const double spdI = std::hypot(static_cast<double>(ti.velXPerSec), static_cast<double>(ti.velYPerSec));
 				if (!(spdI > 1.0))
 					continue;
 				const double vHatX = static_cast<double>(ti.velXPerSec) / spdI;
 				const double vHatY = static_cast<double>(ti.velYPerSec) / spdI;
-				const double dtRef = (std::max)(static_cast<double>(ti.pairSeconds), 1.0 / 120.0);
-				const double sigVi = (std::max)(15.0, (kSqrt2 * (std::max)(1.0, static_cast<double>(ti.posSigmaPx))) / dtRef);
+				const double sigVi = spanVelSigma(ti);
 
 				uint32_t members[kMaxTracksHardCap];
 				uint32_t mCnt = 0u;
@@ -4010,11 +4231,11 @@ namespace FastObjects
 				{
 					if (j == i) continue;
 					const FastObjectTrack& tj = outSet.tracks[j];
-					if (tj.type != TrajectoryType::LinearGlide)
+					if (!isLatticeCandidate(tj))
 						continue;
 					const double dvx = static_cast<double>(tj.velXPerSec) - static_cast<double>(ti.velXPerSec);
 					const double dvy = static_cast<double>(tj.velYPerSec) - static_cast<double>(ti.velYPerSec);
-					const double sigVj = (std::max)(15.0, (kSqrt2 * (std::max)(1.0, static_cast<double>(tj.posSigmaPx))) / dtRef);
+					const double sigVj = spanVelSigma(tj);
 					if (dvx * dvx + dvy * dvy > kChi2Dof2_99 * (sigVi * sigVi + sigVj * sigVj))
 						continue;
 					const double dpx = static_cast<double>(tj.cx) - static_cast<double>(ti.cx);
@@ -4042,7 +4263,11 @@ namespace FastObjects
 					++lastPeriodicLatticeRejected_;
 					if (cfg.enableHotspotAutoMask && !targetObs.picture.Empty())
 						AddHotspotHeat(outSet.tracks[i].cx, outSet.tracks[i].cy, targetObs.picture, 1.0f);
-					tracks_[outSrcTrackIdx[i]].confirmed = false;
+					continue;
+				}
+				if (writeIdx >= maxOutTracks)
+				{
+					++outSet.diag.tracksDroppedCap;
 					continue;
 				}
 				if (writeIdx != i)

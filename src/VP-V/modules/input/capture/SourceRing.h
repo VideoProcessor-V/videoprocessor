@@ -70,14 +70,16 @@ namespace Vpv
 				std::shared_ptr<void> earlyHandoff;     // EarlyUploadHandoff; null = no early upload
 				int32_t rawEncoding = 0;                // VideoFrameEncoding of the raw frame (0 = UNKNOWN: not raw)
 				uint32_t rawRowBytes = 0;               // the raw frame's row pitch in bytes
-				int32_t height = 0;                     // the rows the early slot holds
+				int32_t height = 0;                     // the picture luma height in pixels
+				int32_t uploadedRows = 0;               // the raw rows the early upload slot holds (>= height; 1.5H/2H when UV rows uploaded)
+				int32_t uploadRows = 0;                 // alias for two-plane upload row count
+				int32_t chromaLocation = 0;             // pl_chroma_location ordinal (0 = PL_CHROMA_UNKNOWN)
 				int32_t width = 0;                      // the frame width in pixels (0 = not delivered)
 				bool dvTunnel = false;                  // the raw frame is a Dolby Vision tunnel picture
 				bool dvHighAligned = false;             // ... with RGB8 in the high eight bits of the channels
 				bool fullRange = false;                 // H-02: raw / DV tunnel sample range (true = FULL)
 				bool bt2020 = false;                    // Slice 6 HIGH-03: source colour system (true = BT.2020_NC)
-				int32_t uploadRows = 0;                 // M4-02: total uploaded raw rows (includes UV plane for 2-plane YCbCr)
-				int32_t chromaLocation = 0;             // M4-02: explicit pl_chroma_location (0 = PL_CHROMA_UNKNOWN)
+				bool bt601 = false;                     // SD ITU-R BT.601 colour system (REC_601_525 / 576 / 625)
 			};
 
 			// Decodes one walk frame (the capture payload lives in the opaque extension slot).
@@ -93,13 +95,19 @@ namespace Vpv
 				e.earlyHandoff = std::static_pointer_cast<void>(p->earlyHandoff);
 				e.rawEncoding = static_cast<int32_t>(p->rawEncoding);
 				e.rawRowBytes = static_cast<uint32_t>(p->rawRowBytes);
-				e.height = p->earlyHeight > 0 ? p->earlyHeight : f.height;
-				e.uploadRows = p->earlyUploadRows > 0 ? p->earlyUploadRows : e.height;
+				const int32_t rows = Vpv::Capture::EarlyUploadRowsOf(*p);
+				if (f.height > 0)
+					e.height = (p->earlyHeight > 0 && p->earlyHeight < f.height) ? p->earlyHeight : f.height;
+				else
+					e.height = p->earlyHeight;
+				e.uploadedRows = rows > 0 ? rows : e.height;
+				e.uploadRows = e.uploadedRows;
 				e.chromaLocation = p->rawChromaLocation;
 				e.dvTunnel = p->dvTunnelRaw;
 				e.dvHighAligned = p->dvTunnelHighAligned;
 				e.fullRange = p->rawFullRange;
 				e.bt2020 = p->rawBt2020;
+				e.bt601 = p->rawBt601;
 			}
 
 			struct Stats
@@ -161,11 +169,11 @@ namespace Vpv
 
 			// Strictly demand-gated P13 queued chroma ahead (`VariantKey{plane=2}`, `RG16`): off by default so luma-only
 			// ahead consumers incur 0 RG16 bytes and 0 chroma unpack dispatches, and pinned decline tests stay intact.
-			void SetChromaAheadWanted(bool wanted) noexcept
+			void SetChromaAheadWanted(bool wanted) noexcept override
 			{
 				chromaAheadWanted_.store(wanted, std::memory_order_release);
 			}
-			bool ChromaAheadWanted() const noexcept
+			bool ChromaAheadWanted() const noexcept override
 			{
 				return wanted_.load(std::memory_order_acquire) && chromaAheadWanted_.load(std::memory_order_acquire);
 			}

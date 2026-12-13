@@ -29,17 +29,6 @@ namespace FastObjects
 		constexpr uint8_t kCellFullStreakTrigger = 1u << 4;
 		constexpr uint8_t kCellDirLineTrigger = 1u << 5;
 
-		// Maps intra-cell coordinate (lx, ly) in [0..3]^2 to the 10-bit mask of 4-sample directional chords containing it.
-		inline uint16_t DirChordsForLocalXY(int lx, int ly)
-		{
-			uint16_t m = static_cast<uint16_t>((1u << ly) | (1u << (4 + lx)));
-			if (lx == ly)
-				m |= static_cast<uint16_t>(1u << 8);
-			if (lx + ly == 3)
-				m |= static_cast<uint16_t>(1u << 9);
-			return m;
-		}
-
 		inline double BilinearSafe(const float* img, int w, int h, double sx, double sy)
 		{
 			if (sx < 0.0) sx = 0.0;
@@ -452,6 +441,7 @@ namespace FastObjects
 			largeObjectBorderBlocks.reserve(gn);
 			p8SplitBlocks.reserve(gn);
 			nearLargeObjectBlocks.reserve(gn);
+			anyObjectContactBlocks.reserve(gn);
 			cachedGuardGrid.reserve(gn);
 			cachedGuardLabels.reserve(gn);
 			cachedGuardExcluded.reserve(gn);
@@ -1468,6 +1458,7 @@ namespace FastObjects
 		const double quadSeedSigma = BonferroniSigmaForTrials(seedSigma, kSubQuadCount);
 		const double quadSampleSigma = quadSeedSigma / static_cast<double>(kSubQuadSizeHalfPx);
 		const double dirLineSeedSigma = BonferroniSigmaForTrials(seedSigma, kCombinedSubCellFilterTrials);
+		const double dirSampleSigma = dirLineSeedSigma / static_cast<double>(kSubQuadSizeHalfPx);
 		const double seedChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(seedSigma) : 0.0;
 		const double growChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(growSigma) : 0.0;
 		const double streakChi2Dof3 = hasChroma ? Chi2Dof3ThresholdForSigma(streakSampleSigma) : 0.0;
@@ -1477,9 +1468,12 @@ namespace FastObjects
 		const double dirLineSeedChi2Dof3 = hasChroma
 			? Chi2Dof3ThresholdForTail(BivariateSameSignTailRhoHalf(seedSigma) / static_cast<double>(kCombinedSubCellFilterTrials))
 			: 0.0;
-		// Uniform 2x2 sub-quad chi2 scales by N_q = 4 (chi2_quad = 4 * chi2_sample), so per-sample floor is quadSeedChi2Dof3 / 4.
+		// Uniform 2x2 sub-quad & 1x4 directional chord chi2 scale by N = 4, so per-sample floor is seedChi2 / 4.
 		const double quadSampleChi2Dof3 = hasChroma
 			? (quadSeedChi2Dof3 / static_cast<double>(kSubQuadSizeHalfPx * kSubQuadSizeHalfPx))
+			: 0.0;
+		const double dirSampleChi2Dof3 = hasChroma
+			? (dirLineSeedChi2Dof3 / static_cast<double>(kSubQuadSizeHalfPx * kSubQuadSizeHalfPx))
 			: 0.0;
 
 		const bool hasGrainGrid = (in.grainVarMap != nullptr && in.grainGridW > 0 && in.grainGridH > 0 && in.grainBlockSrcPx > 0.0);
@@ -1519,13 +1513,14 @@ namespace FastObjects
 				uint8_t dirNegSup[kDirLineChordCount] = {};
 				uint8_t dirChrSup[kDirLineChordCount] = {};
 				uint8_t dirHasBorder[kDirLineChordCount] = {};
+				uint8_t dirHasSysEdge[kDirLineChordCount] = {};
 				uint16_t activeCnt = 0;
 				uint16_t growCnt = 0;
 
 				for (int hy = y0; hy < y1; ++hy)
 				{
 					const double sy = (static_cast<double>(hy) + 0.5) * scale;
-					const int gby = hasGrainGrid ? std::min(std::max(static_cast<int>(std::floor(sy * invGrainBlock)), 0), in.grainGridH - 1) : 0;
+					const int gby = hasGrainGrid ? (std::min)((std::max)(static_cast<int>(std::floor((sy - in.grainOriginSrcY) * invGrainBlock)), 0), in.grainGridH - 1) : 0;
 					const int qy = (hy - y0) >> 1;
 
 					for (int hx = x0; hx < x1; ++hx)
@@ -1539,7 +1534,7 @@ namespace FastObjects
 						if (hasGrainGrid)
 						{
 							const double sx = (static_cast<double>(hx) + 0.5) * scale;
-							const int gbx = std::min(std::max(static_cast<int>(std::floor(sx * invGrainBlock)), 0), in.grainGridW - 1);
+							const int gbx = (std::min)((std::max)(static_cast<int>(std::floor((sx - in.grainOriginSrcX) * invGrainBlock)), 0), in.grainGridW - 1);
 							const double gv = std::fmax(0.0, static_cast<double>(in.grainVarMap[static_cast<size_t>(gby) * static_cast<size_t>(in.grainGridW) + static_cast<size_t>(gbx)]));
 							diffVar = 2.0 * gv + twoSigmaQ2;
 						}
@@ -1570,7 +1565,7 @@ namespace FastObjects
 						bool isGrow = (absZY >= growSigma);
 						bool isStreakPx = (absZY >= streakSampleSigma);
 						bool isQuadPx = (absZY >= quadSampleSigma);
-
+						double zCb = 0.0, zCr = 0.0;
 						if (hasChroma)
 						{
 							const double gradCb = needRefGradChroma ? static_cast<double>(ws.refGradCb[idx]) : 0.0;
@@ -1583,8 +1578,8 @@ namespace FastObjects
 							const double bilinCr = static_cast<double>(ws.bilinErrCr[idx]);
 							const double sigmaCb = std::sqrt(std::fmax((cVarCb + regCb * regCb + bilinCb * bilinCb) * borderVarMul, 1e-24));
 							const double sigmaCr = std::sqrt(std::fmax((cVarCr + regCr * regCr + bilinCr * bilinCr) * borderVarMul, 1e-24));
-							const double zCb = static_cast<double>(ws.signedResCb[idx]) / sigmaCb;
-							const double zCr = static_cast<double>(ws.signedResCr[idx]) / sigmaCr;
+							zCb = static_cast<double>(ws.signedResCb[idx]) / sigmaCb;
+							zCr = static_cast<double>(ws.signedResCr[idx]) / sigmaCr;
 							const double chi2 = zY * zY + zCb * zCb + zCr * zCr;
 							ws.chi2Map[idx] = static_cast<float>(chi2);
 							sumSignedZCb += zCb;
@@ -1603,6 +1598,9 @@ namespace FastObjects
 						const int ly = hy - y0;
 						const uint16_t dMask = DirChordsForLocalXY(lx, ly);
 						const uint8_t isBdr = ((ws.sampleMask[idx] & kSampleLargeObjBorder) != 0) ? 1u : 0u;
+						// Coherent 1D background edge guard: where systematic warp/bilinear variance >= independent grain variance,
+						// 4 collinear edge errors add coherently (16*V_sys, not 4*V_sys), so exclude from i.i.d. 1x4 chord boosting.
+						const uint8_t isSysEdge = (ws.signedResY[idx] != 0.0f && (regTermY * regTermY + bilinY * bilinY >= diffVar)) ? 1u : 0u;
 						for (int dc = 0; dc < kDirLineChordCount; ++dc)
 						{
 							if ((dMask & (1u << dc)) == 0u)
@@ -1610,13 +1608,14 @@ namespace FastObjects
 							++dirAct[dc];
 							dirSumZ[dc] += zY;
 							if (isBdr) dirHasBorder[dc] = 1u;
-							if (zY >= streakSampleSigma) ++dirPosSup[dc];
-							else if (zY <= -streakSampleSigma) ++dirNegSup[dc];
+							if (isSysEdge) dirHasSysEdge[dc] = 1u;
+							if (zY >= dirSampleSigma) ++dirPosSup[dc];
+							else if (zY <= -dirSampleSigma) ++dirNegSup[dc];
 							if (hasChroma)
 							{
-								dirSumZCb[dc] += static_cast<double>(ws.signedResCb[idx]) / std::sqrt(std::fmax(hasGrainGrid ? diffVar : baseDiffVarCb, 1e-24));
-								dirSumZCr[dc] += static_cast<double>(ws.signedResCr[idx]) / std::sqrt(std::fmax(hasGrainGrid ? diffVar : baseDiffVarCr, 1e-24));
-								if (static_cast<double>(ws.chi2Map[idx]) >= streakChi2Dof3) ++dirChrSup[dc];
+								dirSumZCb[dc] += zCb;
+								dirSumZCr[dc] += zCr;
+								if (static_cast<double>(ws.chi2Map[idx]) >= dirSampleChi2Dof3) ++dirChrSup[dc];
 							}
 						}
 
@@ -1684,9 +1683,9 @@ namespace FastObjects
 					if (cfg.enableDirectionalStreakFilter)
 					for (int dc = 0; dc < kDirLineChordCount; ++dc)
 					{
-						// Require all 4 chord samples valid, non-border, >= 3 continuous streak-eligible samples along the chord,
+						// Require all 4 chord samples valid, non-border, non-systematic-edge, >= 3 continuous chord-eligible samples,
 						// and strict monopole agreement with the 4x4 cell sum (vetoing 1D court-line pan-aliasing dipoles).
-						if (dirAct[dc] == 4u && dirHasBorder[dc] == 0u)
+						if (dirAct[dc] == 4u && dirHasBorder[dc] == 0u && dirHasSysEdge[dc] == 0u)
 						{
 							const double zD = 0.5 * dirSumZ[dc]; // 1 / sqrt(4) = 0.5
 							desc.dirLineZ[dc] = static_cast<float>(zD);
@@ -1792,14 +1791,21 @@ namespace FastObjects
 								canSeed = true;
 						}
 					}
-					if (!canSeed && cell.dirLineTrigMask != 0u && ((sm & kSampleStreakEligible) != 0))
+					if (!canSeed && cell.dirLineTrigMask != 0u && ((sm & kSampleQuadEligible) != 0) &&
+						(std::fabs(ws.zMapY[seedIdx]) >= static_cast<float>(dirSampleSigma) ||
+						 (hasChroma && static_cast<double>(ws.chi2Map[seedIdx]) >= dirSampleChi2Dof3)))
 					{
 						const uint16_t activeChords = static_cast<uint16_t>(cell.dirLineTrigMask & DirChordsForLocalXY(sx - x0, sy - y0));
 						if (activeChords != 0u)
 						{
 							for (int dc = 0; dc < kDirLineChordCount; ++dc)
 							{
-								if ((activeChords & (1u << dc)) != 0u && (hasChroma || ws.zMapY[seedIdx] * cell.dirLineZ[dc] > 0.0f))
+								if ((activeChords & (1u << dc)) == 0u)
+									continue;
+								const bool pureLumaDir =
+									(cell.maxAbsZ < static_cast<float>(seedSigma)) &&
+									(std::fabs(cell.dirLineZ[dc]) >= static_cast<float>(dirLineSeedSigma));
+								if (!pureLumaDir || (ws.zMapY[seedIdx] * cell.dirLineZ[dc] > 0.0f))
 								{
 									canSeed = true;
 									break;
@@ -1867,14 +1873,21 @@ namespace FastObjects
 										accept = true;
 								}
 							}
-							if (!accept && nc.dirLineTrigMask != 0u && ((nm & kSampleStreakEligible) != 0))
+							if (!accept && nc.dirLineTrigMask != 0u && ((nm & kSampleQuadEligible) != 0) &&
+								(std::fabs(ws.zMapY[nidx]) >= static_cast<float>(dirSampleSigma) ||
+								 (hasChroma && static_cast<double>(ws.chi2Map[nidx]) >= dirSampleChi2Dof3)))
 							{
 								const uint16_t activeChords = static_cast<uint16_t>(nc.dirLineTrigMask & DirChordsForLocalXY(nx & 3, ny & 3));
 								if (activeChords != 0u)
 								{
 									for (int dc = 0; dc < kDirLineChordCount; ++dc)
 									{
-										if ((activeChords & (1u << dc)) != 0u && (hasChroma || ws.zMapY[nidx] * nc.dirLineZ[dc] > 0.0f))
+										if ((activeChords & (1u << dc)) == 0u)
+											continue;
+										const bool pureLumaDir =
+											(nc.maxAbsZ < static_cast<float>(seedSigma)) &&
+											(std::fabs(nc.dirLineZ[dc]) >= static_cast<float>(dirLineSeedSigma));
+										if (!pureLumaDir || (ws.zMapY[nidx] * nc.dirLineZ[dc] > 0.0f))
 										{
 											accept = true;
 											break;
@@ -1943,8 +1956,8 @@ namespace FastObjects
 						{
 							const double gsX = (static_cast<double>(hx) + 0.5) * scale;
 							const double gsY = (static_cast<double>(hy) + 0.5) * scale;
-							const int gbx = std::min(std::max(static_cast<int>(std::floor(gsX * invGrainBlock)), 0), in.grainGridW - 1);
-							const int gby = std::min(std::max(static_cast<int>(std::floor(gsY * invGrainBlock)), 0), in.grainGridH - 1);
+							const int gbx = (std::min)((std::max)(static_cast<int>(std::floor((gsX - in.grainOriginSrcX) * invGrainBlock)), 0), in.grainGridW - 1);
+							const int gby = (std::min)((std::max)(static_cast<int>(std::floor((gsY - in.grainOriginSrcY) * invGrainBlock)), 0), in.grainGridH - 1);
 							const double gv = std::fmax(0.0, static_cast<double>(in.grainVarMap[static_cast<size_t>(gby) * static_cast<size_t>(in.grainGridW) + static_cast<size_t>(gbx)]));
 							dVar = 2.0 * gv + twoSigmaQ2;
 						}
@@ -2046,23 +2059,8 @@ namespace FastObjects
 					const double lambda2 = std::fmax(0.0, 0.5 * (tr - disc));
 					double rEst = 2.0 * std::sqrt(lambda2);
 					const double lEst = std::sqrt(12.0 * std::fmax(0.0, lambda1 - lambda2));
-					// Exact analytical Abel / semi-circular capsule dwell-profile truncation recovery on attenuated streaks:
-					// When a fast shutter-blurred ball (lEst > sqrt(4/3)*rEst) has peakSnr moderately close to the hysteresis floor
-					// minCompSnr, the tapered chord wings |y| > R*sqrt(1 - tauRel^2) fall below threshold. Correct transverse radius
-					// and conserved luma/chroma flux by exact closed-form ratios 4*J_2/J_0 and 4*J_0/pi (identity -> 1 at high SNR).
 					double capsuleFluxRestore = 1.0;
-					if (lEst > rEst * kElongationRatioMin && peakSnr > 1e-6 && minCompSnr > 0.0 && minCompSnr < peakSnr)
-					{
-						const double effThr = (std::min)(minCompSnr, growSigma);
-						const double tauRel = effThr / peakSnr;
-						if (tauRel > 0.35)
-						{
-							double varRatio = 1.0, fluxRatio = 1.0;
-							CapsuleTruncationMoments(tauRel, varRatio, fluxRatio);
-							rEst /= std::sqrt(varRatio);
-							capsuleFluxRestore = 1.0 / fluxRatio;
-						}
-					}
+					ApplyCapsuleTruncationDebias(rEst, lEst, peakSnr, minCompSnr, growSigma, rEst, capsuleFluxRestore);
 					const double angle = 0.5 * std::atan2(2.0 * mxy, diff);
 					const double areaSrcPx2 = static_cast<double>(area) * scale * scale;
 					const double circularity = ComputeBlobCircularity(areaSrcPx2, lambda1, lambda2, rEst, lEst);

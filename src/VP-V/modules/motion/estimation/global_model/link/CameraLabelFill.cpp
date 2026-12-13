@@ -61,10 +61,20 @@ namespace CameraLink
 			(gate == FieldGate::Missing ? m_counters.fieldMissing : m_counters.fieldStampMismatch).fetch_add(1, std::memory_order_relaxed);
 			return false;
 		}
-		if (!m_fieldSource)
-			return unreadable();
-		const VpSkeleton::LaneLease fl = m_fieldSource();
-		if (!fl.table || !fl.bytes || fl.generation != lease.generation)
+		VpSkeleton::LaneLease fl;
+		if (m_fieldOnTime)
+		{
+			VpSkeleton::LaneLease cand = m_fieldOnTime();
+			if (cand.table == lease.table && cand.bytes && cand.generation == lease.generation)
+				fl = std::move(cand);
+		}
+		if (!fl.bytes && m_fieldSource)
+		{
+			VpSkeleton::LaneLease cand = m_fieldSource();
+			if (cand.table == lease.table && cand.bytes && cand.generation == lease.generation)
+				fl = std::move(cand);
+		}
+		if (!fl.table || !fl.bytes)
 			return unreadable();
 		VpSkeleton::SlotSet* pf = fl.table->Find(VpSkeleton::kCameraFitField);
 		if (!pf)
@@ -86,16 +96,33 @@ namespace CameraLink
 
 	bool CameraLabelFill::ReadP7Record(uint64_t seq, CameraModel::CameraMotion& out, bool withBlocks) const
 	{
-		if (!m_p7Source)
-			return false;
-		const VpSkeleton::LaneLease pl = m_p7Source();
-		if (!pl.table || !pl.bytes || pl.generation != m_lease.generation)
-			return false;
-		P7SlotRead r;
-		if (!ReadP7Slot(pl, seq, r, withBlocks, /*withHash=*/false))   // the slot's ring bytes, the slot re-read after the copy (a recycled ring is never used)
-			return false;
-		out = std::move(r.rec);
-		return true;
+		if (m_p7Source)
+		{
+			const VpSkeleton::LaneLease pl = m_p7Source();
+			if (pl.table && pl.bytes && pl.generation == m_lease.generation)
+			{
+				P7SlotRead r;
+				if (ReadP7Slot(pl, seq, r, withBlocks, /*withHash=*/false))   // the slot's ring bytes, the slot re-read after the copy (a recycled ring is never used)
+				{
+					out = std::move(r.rec);
+					return true;
+				}
+			}
+		}
+		if (m_p7OnTime)
+		{
+			const VpSkeleton::LaneLease pl = m_p7OnTime();
+			if (pl.table && pl.bytes)
+			{
+				P7SlotRead r;
+				if (ReadP7Slot(pl, seq, r, withBlocks, /*withHash=*/false))
+				{
+					out = std::move(r.rec);
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 
 	// The next frame the lane can produce: P7 and its fit field product published (the record is in the P7 slot), P8 slot not yet used, not below the floor.
@@ -111,17 +138,27 @@ namespace CameraLink
 			return false;
 		if (!pf)
 			return false;   // no field node in this graph (the camera-off / TD graph): P8 is not produced here
+		const VpSkeleton::LaneLease onTimeP7 = m_p7OnTime ? m_p7OnTime() : VpSkeleton::LaneLease();
+		const VpSkeleton::LaneLease onTimePf = m_fieldOnTime ? m_fieldOnTime() : VpSkeleton::LaneLease();
+		const bool haveOnTime = onTimeP7.table && onTimeP7.bytes && onTimeP7.table != m_lease.table &&
+			onTimePf.table == onTimeP7.table && onTimePf.bytes && onTimePf.generation == onTimeP7.generation;
+		VpSkeleton::SlotSet* p7On = haveOnTime ? onTimeP7.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
+		VpSkeleton::SlotSet* pfOn = haveOnTime ? onTimePf.table->Find(VpSkeleton::kCameraFitField) : nullptr;
 		const uint64_t start = m_cursor > m_floor ? m_cursor : m_floor;
 		for (uint64_t s = start; s < start + p8->Ring(); ++s)
 		{
-			if (p7->StateOf(s) != VpSkeleton::SlotState::Published && p7->StateOf(s) != VpSkeleton::SlotState::Sealed)
-				continue;
 			if (p8->StateOf(s) != VpSkeleton::SlotState::Empty && p8->StateOf(s) != VpSkeleton::SlotState::Released)
+				continue;
+			const bool bridgeP7Ready = (p7->StateOf(s) == VpSkeleton::SlotState::Published || p7->StateOf(s) == VpSkeleton::SlotState::Sealed);
+			const bool onTimeP7Ready = p7On && (p7On->StateOf(s) == VpSkeleton::SlotState::Published || p7On->StateOf(s) == VpSkeleton::SlotState::Sealed);
+			if (!bridgeP7Ready && !onTimeP7Ready)
 				continue;
 			CameraModel::CameraMotion p7Rec;
 			if (!ReadP7Record(s, p7Rec, /*withBlocks=*/false) || p7Rec.blockGridW <= 0 || p7Rec.blockGridH <= 0)
 				continue;   // no record in the slot, or one that carries no block grid (the live fill / LabelsFor count that frame)
-			if (pf->StateOf(s) != VpSkeleton::SlotState::Published && pf->StateOf(s) != VpSkeleton::SlotState::Sealed)
+			const bool bridgePfReady = bridgeP7Ready && (pf->StateOf(s) == VpSkeleton::SlotState::Published || pf->StateOf(s) == VpSkeleton::SlotState::Sealed);
+			const bool onTimePfReady = onTimeP7Ready && pfOn && (pfOn->StateOf(s) == VpSkeleton::SlotState::Published || pfOn->StateOf(s) == VpSkeleton::SlotState::Sealed);
+			if (!bridgePfReady && !onTimePfReady)
 			{
 				// P7 is ready for this frame but its fit field product is not: P8 gets no labels for it. Counted once per frame, by cause.
 				if (s >= m_fieldMissNext)
@@ -152,9 +189,55 @@ namespace CameraLink
 			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
+		if (!p8->Writable(ticket))
+		{
+			p8->Abandon(ticket);
+			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		VpAncestry::Header& hdr = p8->LaneHeader(ticket);
 		VpSkeleton::LaneInputs pins;
-		if (!p8->Writable(ticket) || !lease.table->LaneAncestors(VpSkeleton::kP8CameraLabels, seq, hdr, pins))
+		VpSkeleton::LaneLease plOnPin;
+		VpSkeleton::LaneLease flOnPin;
+		bool laneAncOk = lease.table->LaneAncestors(VpSkeleton::kP8CameraLabels, seq, hdr, pins);
+		if (!laneAncOk && m_p7OnTime && m_fieldOnTime)
+		{
+			// AUD-08: When P7 lives in the on-time lane table (different rig/table from lease.table),
+			// pin P7 + FitField from the on-time lease without writing cross-rig refs into hdr.ancestors
+			// and keep hdr.honoured stamped from lease.indicator (P8's own lane).
+			plOnPin = m_p7OnTime();
+			flOnPin = m_fieldOnTime();
+			VpSkeleton::SlotSet* p7On = plOnPin.table ? plOnPin.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
+			VpSkeleton::SlotSet* pfOn = flOnPin.table ? flOnPin.table->Find(VpSkeleton::kCameraFitField) : nullptr;
+			if (p7On && pfOn && plOnPin.generation == flOnPin.generation)
+			{
+				VpAncestry::AncestorRef ref7;
+				VpAncestry::AncestorRef refF;
+				int live7 = -1;
+				int liveF = -1;
+				if (p7On->PinRef(seq, &ref7, &live7, false))
+				{
+					pins.sets[pins.count] = p7On;
+					pins.seqs[pins.count] = seq;
+					pins.liveIndex[pins.count] = live7;
+					++pins.count;
+					if (pfOn->PinRef(seq, &refF, &liveF, false))
+					{
+						pins.sets[pins.count] = pfOn;
+						pins.seqs[pins.count] = seq;
+						pins.liveIndex[pins.count] = liveF;
+						++pins.count;
+						hdr.ancestorCount = 0;
+						laneAncOk = true;
+					}
+					else
+					{
+						pins.Unpin();
+					}
+				}
+			}
+		}
+		if (!laneAncOk)
 		{
 			p8->Abandon(ticket);
 			m_counters.laneBlocked.fetch_add(1, std::memory_order_relaxed);
@@ -163,8 +246,54 @@ namespace CameraLink
 		hdr.honoured = lease.indicator ? lease.indicator->StampOf(seq) : VpIndicator::Stamp();
 		CameraModel::CameraMotion rec;                         // P7(seq) decoded from its slot: pose, thresholds and the block arrays
 		FieldCopy& field = m_field;                            // reused decode target (render thread)
-		const bool haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // the record only; the field comes from the product slot
-		const bool haveField = haveRec && ReadFitField(lease, seq, field);               // stamp-gated; a miss is counted by cause (status line)
+		bool haveRec = false;
+		bool haveField = false;
+		if (m_p7OnTime && m_fieldOnTime)
+		{
+			const VpSkeleton::LaneLease plOn = plOnPin.table ? plOnPin : m_p7OnTime();
+			const VpSkeleton::LaneLease flOn = flOnPin.table ? flOnPin : m_fieldOnTime();
+			VpSkeleton::SlotSet* p7On = plOn.table ? plOn.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
+			if (p7On && p7On->Read(seq, true).kind == VpSkeleton::ReadInfo::Ring && plOn.bytes &&
+				flOn.table && flOn.bytes && flOn.generation == plOn.generation)
+			{
+				P7SlotRead rOn;
+				if (ReadP7Slot(plOn, seq, rOn, /*withBlocks=*/true, /*withHash=*/false) && rOn.rec.blocks)
+				{
+					rec = std::move(rOn.rec);
+					haveRec = true;
+					const FieldGate gate = FitFieldGate(plOn, seq);
+					if (gate != FieldGate::Ok)
+					{
+						(gate == FieldGate::Missing ? m_counters.fieldMissing : m_counters.fieldStampMismatch).fetch_add(1, std::memory_order_relaxed);
+					}
+					else
+					{
+						VpSkeleton::SlotSet* pfOn = flOn.table->Find(VpSkeleton::kCameraFitField);
+						const VpSkeleton::ReadInfo a = pfOn ? pfOn->Read(seq, true) : VpSkeleton::ReadInfo();
+						const uint8_t* bytes = (a.kind == VpSkeleton::ReadInfo::Ring && a.index >= 0)
+							? flOn.bytes->Ring(static_cast<size_t>(a.index)) : nullptr;
+						if (bytes && DecodeFitFieldPod(bytes, flOn.bytes->Bytes(), field))
+						{
+							CameraModel::CameraTestSeams::OnReadFitFieldBeforeReread(seq);
+							const VpSkeleton::ReadInfo b = pfOn->Read(seq, true);
+							if (b.kind == VpSkeleton::ReadInfo::Ring && b.index == a.index && FitFieldMatchesP7(plOn, seq))
+								haveField = true;
+							else
+								m_counters.fieldUnreadable.fetch_add(1, std::memory_order_relaxed);
+						}
+						else
+						{
+							m_counters.fieldUnreadable.fetch_add(1, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
+		}
+		if (!haveRec)
+		{
+			haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;
+			haveField = haveRec && ReadFitField(lease, seq, field);   // stamp-gated; a miss is counted by cause (status line)
+		}
 		LabelTarget target;
 		target.live = false;
 		target.index = ticket.slot;
@@ -205,7 +334,7 @@ namespace CameraLink
 			const VpSkeleton::LaneLease pl = m_p7OnTime();
 			const VpSkeleton::LaneLease fl = m_fieldOnTime();
 			VpSkeleton::SlotSet* p7On = pl.table ? pl.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
-			if (p7On && p7On->Read(seq).kind == VpSkeleton::ReadInfo::Ring && pl.bytes && fl.table && fl.bytes && fl.generation == pl.generation)
+			if (p7On && p7On->Read(seq, true).kind == VpSkeleton::ReadInfo::Ring && pl.bytes && fl.table && fl.bytes && fl.generation == pl.generation)
 			{
 				P7SlotRead r;
 				if (ReadP7Slot(pl, seq, r, /*withBlocks=*/true, /*withHash=*/false) && r.rec.blocks)
@@ -240,14 +369,25 @@ namespace CameraLink
 				}
 			}
 		}
-		if (!haveRec)
+		if (!haveRec || !haveField)
 		{
 			VpSkeleton::SlotSet* p7 = m_lease.table ? m_lease.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
 			const bool p7Sealed = p7 && p7->Read(seq).kind == VpSkeleton::ReadInfo::Ring;
 			// The fit field product must be sealed too and carry P7's stamp (it is resolved before P8, like P7): else P8 stays absent (declined, counted).
 			if (p7Sealed)
 			{
-				haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;   // a record without blocks (older slot, oversize section) declines, counted
+				const VpSkeleton::LaneLease bridgeP7 = m_p7Source ? m_p7Source() : VpSkeleton::LaneLease();
+				P7SlotRead br;
+				if (bridgeP7.table && bridgeP7.bytes && bridgeP7.generation == m_lease.generation &&
+					ReadP7Slot(bridgeP7, seq, br, /*withBlocks=*/true, /*withHash=*/false) && br.rec.blocks)
+				{
+					rec = std::move(br.rec);
+					haveRec = true;
+				}
+				else
+				{
+					haveRec = ReadP7Record(seq, rec, /*withBlocks=*/true) && rec.blocks;
+				}
 				haveField = haveRec && ReadFitField(m_lease, seq, field);               // content from the product slot, stamp-gated; a miss is counted by cause
 			}
 		}

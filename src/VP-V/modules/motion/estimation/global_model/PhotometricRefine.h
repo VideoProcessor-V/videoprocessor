@@ -12,6 +12,8 @@
 // "Photometric refinement (R3)".
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -95,8 +97,23 @@ namespace CameraModel
 		double minImprovement = 1e-6;               // accept only when after < before * (1 - minImprovement) (rounding-level gains are not improvements)
 		double quadrantMinShare = 0.0625;           // Mechanism 3C 4x4 spatial stratification share (prevents localized sun glitter from evicting horizon cells)
 		bool tukeyBiweight = true;                 // Mechanism 3.1-C redescending Tukey biweight on iter >= 1 (default off, opt-in pending real-clip acceptance; full CPU/GPU parity supported)
+		bool knownInFade = false;
+		double initGain = 1.0, initOffset = 0.0;
 		RefineInterp interp = RefineInterp::Bicubic;// sampling of frame N (Keys a = -0.5); Bilinear is phase-biased (tests)
 	};
+
+	inline uint32_t ClippedCodeCeiling(bool is8Bit, double codeScale)
+	{
+		double peak = (!is8Bit && std::isfinite(codeScale) && codeScale > 0.0) ? (std::min)(65535.0, (std::max)(255.0, std::floor(255.0 / codeScale + 0.5))) : 255.0;
+		return static_cast<uint32_t>(std::ceil(0.99 * peak));
+	}
+
+	inline void InitialFadePrior(const RefineOptions& o, double& g0, double& off0)
+	{
+		g0 = 1.0; off0 = 0.0;
+		if (o.fadeTerms && std::isfinite(o.initGain) && std::isfinite(o.initOffset) && o.initGain > 0.0 && (o.knownInFade || o.initGain != 1.0 || o.initOffset != 0.0))
+		{ g0 = (std::max)(0.05, (std::min)(20.0, o.initGain)); off0 = (std::max)(-512.0, (std::min)(512.0, o.initOffset)); }
+	}
 
 	struct RefineResult
 	{
@@ -111,6 +128,7 @@ namespace CameraModel
 		uint32_t candidates = 0;                    // gradient pixels in the inlier blocks
 		uint32_t pixels = 0;                        // pixels used (<= targetPixels)
 		bool maskUsed = false;
+		bool inFade = false;
 	};
 
 	// Visible counters (doc 103 R3): refined / fell back / skipped (no luma) / skipped (other).
@@ -146,6 +164,7 @@ namespace CameraModel
 		RefineResult Refine(const Params& model, const LumaPairView& luma, const Rect& picture, const InlierMask& mask);
 		const RefineCounters& Counters() const { return m_counters; }
 		const RefineOptions& Options() const { return m_options; }
+		void SetFadePrior(bool inFade, double g = 1.0, double off = 0.0) { m_options.knownInFade = inFade; m_options.initGain = g; m_options.initOffset = off; }
 		void ResetCounters() { m_counters = RefineCounters(); }
 		// Read-only test/diagnostic inspection of the last call's selected picture-centred pixel coordinates (source px).
 		const std::vector<double>& LastSelectedXForTest() const { return m_x; }

@@ -106,6 +106,8 @@ namespace CameraLink
 		int lastLumaH = 0;
 		double lastLumaStep = 0.0;
 		bool lastHadLuma = false;
+		bool curInFade = false;
+		double curInitGain = 1.0, curInitOffset = 0.0;
 		CameraModel::RefineGpuFailureCounters failures;
 		uint64_t gpuRuns = 0;
 	};
@@ -391,6 +393,7 @@ namespace CameraLink
 		// (SkippedLate); the vector model stands, no CPU refine is added, and the job stays pending until it is retired (above).
 		// The poll yields (no sleep: Windows timer granularity would turn a short sleep into 1-15 ms, R-L5). blocking = wait (an injected
 		// test device without a budget override: deterministic results).
+		m_gpuPhoto->refiner->SetFadePrior(m_gpuPhoto->curInFade, m_gpuPhoto->curInitGain, m_gpuPhoto->curInitOffset);
 		m_gpuPhoto->refiner->Submit(ctx, model, gpuLuma, picture, mask);
 		UpdatePhotoGpuVram();
 		auto poll = [&]() { return !CameraModel::CameraTestSeams::TakeGpuCollectNotReady() && m_gpuPhoto->refiner->Collect(ctx, false, &out); };
@@ -745,8 +748,11 @@ namespace CameraLink
 			const bool overridden = m_env.gpuCollectBudgetOverrideSeconds >= 0;
 			const bool blocking = m_env.gpuDeviceFactory && !overridden;
 			const double overrideBudget = m_env.gpuCollectBudgetOverrideSeconds;
+			const bool jobInFade = job.facts.fade;
+			const double jobInitGain = job.facts.InitGain(), jobInitOffset = job.facts.InitOffset();
 			CameraModel::PhotometricInput::RefineHook gpuHook = [this, fromSeq, toSeq, jobStart,
-				jobPairSeconds, uniqueFramesBetween, haveTimestamps, tsFrom, tsTo, overridden, blocking, overrideBudget](
+				jobPairSeconds, uniqueFramesBetween, haveTimestamps, tsFrom, tsTo, overridden, blocking, overrideBudget,
+				jobInFade, jobInitGain, jobInitOffset](
 				const CameraModel::Params& model, const CameraModel::LumaPairView& luma,
 				const CameraModel::Rect& picture, const CameraModel::InlierMask& mask,
 				CameraModel::RefineResult& out) -> bool {
@@ -759,6 +765,8 @@ namespace CameraLink
 				const double period = measured > 0 ? measured : m_lastPairSeconds;
 				const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - jobStart).count();
 				const double budget = overridden ? overrideBudget : period - 2.0 * elapsed;
+				EnsureGpuPhotometric();
+				if (m_gpuPhoto) { m_gpuPhoto->curInFade = jobInFade; m_gpuPhoto->curInitGain = jobInitGain; m_gpuPhoto->curInitOffset = jobInitOffset; }
 				return RunGpuPhotometric(fromSeq, toSeq, budget, blocking, model, luma, picture, mask, out);
 			};
 			fit = m_producer.Fit(job, &gpuHook);

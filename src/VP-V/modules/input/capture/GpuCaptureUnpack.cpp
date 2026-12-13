@@ -149,6 +149,12 @@ bool GpuCaptureUnpack::Supports(VideoFrameEncoding encoding)
 		encoding == Vpv::FileEncoding::kP016;
 }
 
+bool GpuCaptureUnpack::SupportsTwoPlane(VideoFrameEncoding encoding)
+{
+	return encoding == VideoFrameEncoding::P010 || encoding == VideoFrameEncoding::P210 ||
+		encoding == Vpv::FileEncoding::kNv12 || encoding == Vpv::FileEncoding::kP016;
+}
+
 VideoFrameFormatterOutputContract GpuCaptureUnpack::Contract(VideoFrameEncoding encoding)
 {
 	// Matches CV210toP210 / P010 / P210 ({limited, 10, 6}), CUYVYtoP210 / NV12 ({limited, 8, 8}),

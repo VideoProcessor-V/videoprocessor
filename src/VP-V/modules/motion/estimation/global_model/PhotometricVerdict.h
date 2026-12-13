@@ -40,10 +40,10 @@ namespace CameraModel
 
 	// Pure predicate: true when an attempted R3 refine indicates genuine pixel-domain disagreement
 	// with the vector model (brightness-constancy failure or > 3-sigma geometric disagreement).
-	inline bool PhotometricDisagreed(const RefineResult& refined, double precisionPx)
+	inline bool PhotometricDisagreed(const RefineResult& refined, double precisionPx, bool inFade = false)
 	{
 		const bool attempted = refined.status == RefineStatus::Refined || RefineFellBack(refined.status);
-		if (!attempted)
+		if (!attempted || (refined.status == RefineStatus::FellBackPhotometric && (inFade || refined.inFade)))
 			return false;
 		// (a) Brightness-constancy failure on FellBackNoImprovement: residual strictly worsened above the
 		// 3-sigma quantization floor, OR failed to improve while remaining above both the gradient-derived
@@ -77,10 +77,10 @@ namespace CameraModel
 	// precision (source px); disagreedOut: optional flag set true when pixel-domain verification disagrees with the vector fit.
 	// Returns the result the fit must apply (status Refined = use result.model).
 	inline RefineResult PhotometricVerdict(const Params& vectorModel, const RefineResult& refined, double precisionPx,
-		bool* disagreedOut = nullptr)
+		bool* disagreedOut = nullptr, bool inFade = false)
 	{
 		CameraTestSeams::NotePhotometricVerdictCall();   // test-only seam: unarmed = one relaxed load, zero behaviour change
-		const bool disagreed = PhotometricDisagreed(refined, precisionPx);
+		const bool disagreed = PhotometricDisagreed(refined, precisionPx, inFade);
 		if (disagreedOut != nullptr)
 			*disagreedOut = disagreed;
 		if (!disagreed)

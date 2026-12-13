@@ -308,6 +308,7 @@ namespace Gpu
 			s += VpvGpu::DefineInt("TD_CW", cw);
 			s += VpvGpu::DefineInt("TD_CH", ch);
 			s += VpvGpu::DefineInt("TD_CELL_PX", cellPx);
+			s += VpvGpu::DefineInt("TD_RING_SLOT_MAX", TdV2GpuEngine::kBandRingSlots - 1);
 			s += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
 			s += VpvGpu::Define("TD_HOMOGRAPHY_W_FLOOR", kHomographyDenominatorFloor);
 			return s;
@@ -435,10 +436,12 @@ namespace Gpu
 		hasCarry_ = false;
 		carryW_ = 0;
 		carryH_ = 0;
+		carrySeq_ = kInvalidBandRingSeq;
 		hasAnchor_ = false;
 		anchorW_ = 0;
 		anchorH_ = 0;
 		anchorAgeFrames_ = 0;
+		anchorSeq_ = kInvalidBandRingSeq;
 		ancBarSlot_ = 0;
 		anchorSourceTex_ = nullptr;
 		anchorHomography_ = Homography3x3{};
@@ -462,6 +465,9 @@ namespace Gpu
 		csumPrevReady_ = false;
 		lastActiveCellFraction_ = -1.0;
 		lastLumaActiveRefCount_ = 0;
+		lastLumaRefRoles_[0] = -1;
+		lastLumaRefRoles_[1] = -1;
+		lastLumaRefRoles_[2] = -1;
 		lastLumaFocusMapValid_ = false;
 		coverageAdaptiveState_.Reset();
 		const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || ownerGpu_ == gpu);
@@ -547,7 +553,13 @@ namespace Gpu
 			paramSsboPool_.Forget();
 		}
 		ownerGpu_ = nullptr;
+		lastLumaActiveRefCount_ = 0;
+		lastLumaRefRoles_[0] = -1;
+		lastLumaRefRoles_[1] = -1;
+		lastLumaRefRoles_[2] = -1;
 		lastLumaFocusMapValid_ = false;
+		renderKeyArmed_ = false;
+		armedRenderKey_ = UINT64_MAX;
 		seedHeaderCache_.Clear();
 		chromaApplyHeaderCache_.Clear();
 		qualityEvHeaderCache_.Clear();
@@ -852,6 +864,22 @@ namespace Gpu
 		return total;
 	}
 
+	void TdV2GpuEngine::InvalidateBandRingSeq(uint64_t seq)
+	{
+		if (seq == kInvalidBandRingSeq)
+			return;
+		for (BandRingSlot& s : bandRing_)
+		{
+			if (s.valid && s.seq == seq && !s.boundInRender)
+			{
+				s.valid = false;
+				s.seq = 0;
+				s.srcTex = nullptr;
+				s.sourceBits = 0;
+			}
+		}
+	}
+
 	void TdV2GpuEngine::FlushBandRingCache(pl_gpu gpu)
 	{
 		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
@@ -954,6 +982,10 @@ namespace Gpu
 		lastDispatchCount_ = 0;
 		scratchShort_ = false;
 		lastError_.clear();
+		lastLumaActiveRefCount_ = 0;
+		lastLumaRefRoles_[0] = -1;
+		lastLumaRefRoles_[1] = -1;
+		lastLumaRefRoles_[2] = -1;
 		lastLumaFocusMapValid_ = false;
 
 		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
@@ -1302,10 +1334,15 @@ namespace Gpu
 			ResetCarry(gpu);
 			out.carryReset = true;
 			out.resyncReset = true;
-			hasLastSeq_ = true;
-			lastSeq_ = in.seq;
+			if (in.seq != kInvalidBandRingSeq)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 			return runZeroCarryPassthrough("td_v2_p0_resync_pass");
 		}
+
+		const bool isAuxLumaPass = (in.seq == kInvalidBandRingSeq);
 
 		// s3.5 Flash / Strobe (P4): preserve pre-flash bank, carry, & bandRing untouched; abstain cleanly (K = 0)!
 		if (in.isFlash && !effectiveCut)
@@ -1313,20 +1350,26 @@ namespace Gpu
 			out.flashAbstained = true;
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2GpuEngine::ProcessFrameGpu P4 flash abstained (K=0, bank preserved)");
-			if (hasAnchor_ && !in.isPulldownRepeat)
+			if (hasAnchor_ && !in.isPulldownRepeat && !isAuxLumaPass)
 			{
 				++anchorAgeFrames_;
 				// PROD-9.5: Flash abstains without advancing stepCameraHomography; break the composed anchor homography
 				// chain so post-flash frames never reuse stale pre-flash H_{cur->anchor}!
 				BreakAnchorHomographyOnFlash(anchorHomography_);
 			}
-			hasLastSeq_ = true;
-			lastSeq_ = in.seq;
+			if (!isAuxLumaPass)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 			return runZeroCarryPassthrough("td_v2_p0_flash_pass");
 		}
 
 		// H6: Gate seq/dim discontinuity on (hasCarry_ || hasAnchor_) so anchor-only frames reset cleanly too!
-		const bool seqDiscontinuous = (hasCarry_ || hasAnchor_) && hasLastSeq_ &&
+		// AUD-05: Never reset carry/anchor on an auxiliary perPictureOnly pass or same-seq cadence/pulldown repeat.
+		const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
+		const bool seqDiscontinuous = !isAuxLumaPass && !allowRepeatSameSeq &&
+			(hasCarry_ || hasAnchor_) && hasLastSeq_ &&
 			!(in.seq == 0 && lastSeq_ == 0) &&
 			(in.seq != lastSeq_ + 1);
 		const bool dimChanged = (hasCarry_ && (carryW_ != w || carryH_ != h)) ||
@@ -1346,11 +1389,15 @@ namespace Gpu
 
 		// P-TD C8/C8b (owner 12-05 O2): no upstream split -> receivedY (grain included) is NOT written to carry/anchor/bank,
 		// the existing carry is invalidated and the fine band stays untouched (per-frame L+M-only).
-		const bool carryWritesAllowed = hasClean;
+		const bool carryWritesAllowed = hasClean && !isAuxLumaPass;
 		if (!hasClean)
 		{
 			out.noSplitFineBandUntouched = true;
-			hasCarry_ = false;
+			if (!isAuxLumaPass && !in.isPulldownRepeat)
+			{
+				hasCarry_ = false;
+				carrySeq_ = kInvalidBandRingSeq;
+			}
 			if (standIns != nullptr)
 			{
 				standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2GpuEngine::ProcessFrameGpu no split: fine band untouched");
@@ -1406,7 +1453,11 @@ namespace Gpu
 			spec.cameraHomography = camH;
 			spec.focusConfidence = focusConf;
 
-			if (!hasPrepackedMotion)
+			if (hasPrepackedMotion)
+			{
+				spec.cpuMotionOverriddenByPrepacked = (mf != nullptr);
+			}
+			else
 			{
 				if (mf == nullptr)
 				{
@@ -1574,7 +1625,7 @@ namespace Gpu
 			const bool anchorDuplicatesPrevPeak2 =
 				(in.prevPeak2.cleanTex != nullptr) &&
 				(in.prevPeak2.cleanTex == anchorCleanTex_ || in.prevPeak2.cleanTex == anchorSourceTex_);
-			if (cfg_.enableAnchoredCarry && hasAnchor_ && !anchorDuplicatesPrevPeak && !anchorDuplicatesPrevPeak2 &&
+			if (!isAuxLumaPass && cfg_.enableAnchoredCarry && hasAnchor_ && !anchorDuplicatesPrevPeak && !anchorDuplicatesPrevPeak2 &&
 			    anchorCleanTex_ != nullptr && anchorW_ == w && anchorH_ == h &&
 			    anchorAgeFrames_ >= 1 && anchorAgeFrames_ <= maxAnchorAge)
 			{
@@ -1595,7 +1646,7 @@ namespace Gpu
 						standIns->Engage(StandInKind::AnchorHomographyChainAbsent, "TdV2GpuEngine anchored carry active without valid composed anchorHomography");
 				}
 			}
-			else if (cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
+			else if (!isAuxLumaPass && cfg_.enableCarryForward && hasCarry_ && carryW_ == w && carryH_ == h)
 			{
 				const int cSlot = hasPrepackedMotion ? 2 : pickUnusedSlot(2, 1, 0);
 				if (tryAddGpuRef(nullptr, true, cSlot, static_cast<int>(RefRole::Carry), in.hasCarryMotion ? &in.carryMotion : nullptr, false, Homography3x3{}, in.carryFocusConfidence, kInvalidBandRingSeq, in.carryFrameSpan))
@@ -1724,6 +1775,7 @@ namespace Gpu
 				hasCarry_ = true;
 				carryW_ = w;
 				carryH_ = h;
+				carrySeq_ = in.seq;
 			}
 						if (!carryWritesAllowed && in.isConfirmedPeak && cfg_.enableAnchoredCarry && !isFadeActive)
 				++out.noSplitCarrySkips; // P-TD C8: anchor/bank not re-seeded without a split
@@ -1747,6 +1799,7 @@ namespace Gpu
 						anchorW_ = w;
 						anchorH_ = h;
 						anchorAgeFrames_ = 1;
+						anchorSeq_ = in.seq;
 						anchorHomography_ = AnchorHomographyAtReanchor(in.stepCameraHomography);
 						ancBarSlot_ = 0;
 						anchorPrecSlot_ = 0;
@@ -1771,12 +1824,15 @@ namespace Gpu
 			{
 				out.fadeFrozenBank = true;
 			}
-			else if (hasAnchor_ && !in.isPulldownRepeat)
+			else if (hasAnchor_ && !in.isPulldownRepeat && !isAuxLumaPass)
 			{
 				++anchorAgeFrames_;
 			}
-			hasLastSeq_ = true;
-			lastSeq_ = in.seq;
+			if (!isAuxLumaPass && !in.isPulldownRepeat)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 			out.succeeded = true;
 			return true;
 		};
@@ -1860,6 +1916,7 @@ namespace Gpu
 		p.frameRole = in.frameRole;
 		p.isConfirmedPeak = in.isConfirmedPeak;
 		p.isPulldownRepeat = in.isPulldownRepeat;
+		p.cacheCurBandsInRing = in.cacheCurBandsInRing;
 		p.stepCameraHomography = in.stepCameraHomography;
 		p.anchoredCarryRefIdx = anchoredCarryRefIdx;
 		p.hasAnchorComposedMotion = in.hasAnchorComposedMotion;
@@ -1943,6 +2000,10 @@ namespace Gpu
 		lastDispatchCount_ = 0;
 		scratchShort_ = false;
 		lastError_.clear();
+		lastLumaActiveRefCount_ = 0;
+		lastLumaRefRoles_[0] = -1;
+		lastLumaRefRoles_[1] = -1;
+		lastLumaRefRoles_[2] = -1;
 		lastLumaFocusMapValid_ = false;
 
 		const int w = in.receivedY.w;
@@ -3728,7 +3789,7 @@ namespace Gpu
 		const float uPsdMid = static_cast<float>(p.psdShape.bandShareMid);
 		const float uPsdFine = static_cast<float>(p.psdShape.bandShareFine);
 		const float uFadeKeep = static_cast<float>(p.fadeKeep);
-		const float uStepNoiseVar = static_cast<float>(stepNoiseVar);
+		const float uStepNoiseVar = static_cast<float>(stepNoiseVar > 0.0 ? effNoiseVar : 0.0);
 		const float uStructureFloor = static_cast<float>(structureFloor);
 		const float uA2Valid = a2Stats.valid ? 1.0f : 0.0f;
 		const float uA2SigmaSent = a2Stats.valid ? static_cast<float>(a2Stats.sigmaSentSq) : 0.0f;
@@ -3780,7 +3841,10 @@ namespace Gpu
 		const int rLow = phys.rLow;
 		const int rHLow = phys.rHLow;
 
-		paramSsboPool_.BeginFrame();
+		if (renderKeyArmed_)
+			paramSsboPool_.BeginRenderFrame(armedRenderKey_);
+		else
+			paramSsboPool_.BeginFrame();
 		int dispatches = 0;
 		auto runPass = [&](const char* desc, const std::string& hdr, const char* body,
 		                   const pl_shader_desc* descs, int nDescs,
@@ -3846,6 +3910,10 @@ namespace Gpu
 			{
 				std::string& hdr = coreHeaderCache_.motionGateHdr;
 				hdr = staticGeom;
+				if (bilinearWarp)
+					hdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
+				hdr += VpvGpu::DefineInt("TD_HAS_BAND_RING_MASK", 1);
+				hdr += VpvGpu::DefineInt("TD_HAS_MG_WARP_GAIN", 1);
 				hdr += VpvGpu::DefineInt("TD_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object));
 				hdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
 				hdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
@@ -3854,6 +3922,7 @@ namespace Gpu
 				hdr += VpvGpu::Define("TD_FAST_CUTOFF", kFastObjectCutoffPx);
 				hdr += VpvGpu::Define("TD_FAST_FINE_CUTOFF", kFastFineCutoffPx);
 				hdr += VpvGpu::Define("TD_HARD_FB_OCCLUSION_PX", kHardFbOcclusionPx);
+				hdr += Shaders::CachedBandTapsHeader();
 				hdr += Shaders::kCoreHelpers;
 				hdr += Shaders::kPass1MotionGateHeader;
 			}
@@ -3863,8 +3932,46 @@ namespace Gpu
 				VpvGpu::Sampled("fast_object_mask", fastObjBind),
 				VpvGpu::Storage("motion_gate", activeMotionGate)
 			};
+			const bool ringActiveMg = cfg_.enableBandRingCache && (cfg_.sourceBits >= 8 && cfg_.sourceBits <= 16) &&
+				(PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
+				(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
+			int ringMaskBits = 0;
+			if (ringActiveMg)
+			{
+				for (int rk = 0; rk < K; ++rk)
+				{
+					const ActiveRefSpec& r = refSpecs[static_cast<size_t>(rk)];
+					if (r.useGpuCarry || r.cpuMotionOverriddenByPrepacked || r.cleanSeq == kInvalidBandRingSeq || r.gpuCleanTex == nullptr || r.gpuCleanTex == inRefCleanTex_)
+						continue;
+					bool commOk = false;
+					if (r.cameraHomography.valid)
+					{
+						const double h8 = r.cameraHomography.h[8];
+						if (std::isfinite(h8) && std::fabs(h8) > kHomographyDenominatorFloor)
+						{
+							const double invH8 = 1.0 / h8;
+							const double st = (std::max)({
+								std::fabs(r.cameraHomography.h[0] * invH8 - 1.0),
+								std::fabs(r.cameraHomography.h[4] * invH8 - 1.0),
+								std::fabs(r.cameraHomography.h[1] * invH8),
+								std::fabs(r.cameraHomography.h[3] * invH8),
+								std::fabs(r.cameraHomography.h[6] * invH8) * static_cast<double>(w),
+								std::fabs(r.cameraHomography.h[7] * invH8) * static_cast<double>(h) });
+							commOk = std::isfinite(st) && (st <= (1.0 / 16.0));
+						}
+					}
+					else if (r.motion == nullptr && !r.cpuMotionOverriddenByPrepacked &&
+					         (p.motionVecTex != nullptr || p.motionMetaTex != nullptr))
+					{
+						commOk = true;
+					}
+					if (commOk)
+						ringMaskBits |= (1 << rk);
+				}
+			}
+			const float uBandRingRefMask = static_cast<float>(ringMaskBits);
 			const float uEnableEvidenceMotionGate = cfg_.enableEvidenceMotionGate ? 1.0f : 0.0f;
-			pl_shader_var v[13] = {
+			pl_shader_var v[14] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_ref_motion_slot_0", &uRefMotionSlot0),
 				VpvGpu::Var("u_ref_motion_slot_1", &uRefMotionSlot1),
@@ -3877,9 +3984,10 @@ namespace Gpu
 				VpvGpu::Var("u_enable_hard_fb_gate", &uEnableHardFbGate),
 				VpvGpu::Var("u_enable_traj_dilation", &uEnableTrajDilation),
 				VpvGpu::Var("u_has_fast_obj_mask", &uHasFastObjMask),
-				VpvGpu::Var("u_enable_evidence_motion_gate", &uEnableEvidenceMotionGate)
+				VpvGpu::Var("u_enable_evidence_motion_gate", &uEnableEvidenceMotionGate),
+				VpvGpu::Var("u_band_ring_ref_mask", &uBandRingRefMask)
 			};
-			if (!runPass("td_v2_p1_motion_gate", coreHeaderCache_.motionGateHdr, Shaders::kPass1MotionGate, d, 4, v, 13,
+			if (!runPass("td_v2_p1_motion_gate", coreHeaderCache_.motionGateHdr, Shaders::kPass1MotionGate, d, 4, v, 14,
 			             Detail::GroupsFor(K * cw, 16), Detail::GroupsFor(ch, 16), 16, 16))
 			{
 				resetCarryIfActive();
@@ -4150,17 +4258,32 @@ namespace Gpu
 				}
 			}
 		}
+		auto isSeqProtectedInRender = [&](const BandRingSlot& s) -> bool
+		{
+			if (!s.valid)
+				return false;
+			for (size_t pi = 0; pi < protectedBandRingCount_; ++pi)
+			{
+				if (protectedBandRingSeqs_[pi] != kInvalidBandRingSeq && s.seq == protectedBandRingSeqs_[pi])
+					return true;
+			}
+			return false;
+		};
 		auto allocBandRingSlot = [&](pl_tex srcTex, uint64_t seqKey) -> int
 		{
 			if (!bandRingActive || srcTex == nullptr || seqKey == kInvalidBandRingSeq)
 				return -1;
 			int pick = -1;
 			uint64_t bestTick = UINT64_MAX;
-			for (int i = 0; i < kBandRingSlots; ++i)
+			for (int pass = 0; pass < 2 && pick < 0; ++pass)
 			{
-				if (ringSlotAlreadyBound(i)) continue;
-				if (!bandRing_[i].valid) { pick = i; break; }
-				if (bandRing_[i].lruTick < bestTick) { bestTick = bandRing_[i].lruTick; pick = i; }
+				for (int i = 0; i < kBandRingSlots; ++i)
+				{
+					if (ringSlotAlreadyBound(i)) continue;
+					if (pass == 0 && isSeqProtectedInRender(bandRing_[i])) continue;
+					if (!bandRing_[i].valid) { pick = i; break; }
+					if (bandRing_[i].lruTick < bestTick) { bestTick = bandRing_[i].lruTick; pick = i; }
+				}
 			}
 			if (pick < 0)
 				return -1;
@@ -4280,7 +4403,7 @@ namespace Gpu
 		}
 		else
 		{
-			const int curRingHit = findBandRingSlot(p.curCleanTex, p.seq);
+			const int curRingHit = p.cacheCurBandsInRing ? findBandRingSlot(p.curCleanTex, p.seq) : -1;
 			if (curRingHit >= 0)
 			{
 				boundRingSlotForCur = curRingHit;
@@ -4290,10 +4413,9 @@ namespace Gpu
 			}
 			else
 			{
-				const int curRingNew = allocBandRingSlot(p.curCleanTex, p.seq);
+				const int curRingNew = p.cacheCurBandsInRing ? allocBandRingSlot(p.curCleanTex, p.seq) : -1;
 				if (curRingNew >= 0)
 				{
-					++oc.bandRingMisses;
 					pl_tex dstFull = compactBands ? sc.curBands : bandRing_[curRingNew].fullTex;
 					pl_tex dstMH = compactBands ? bandRing_[curRingNew].mhTex : sc.curBandsMH;
 					pl_tex dstLD3 = compactBands ? bandRing_[curRingNew].ld3Tex : sc.curBandsLD3;
@@ -4344,38 +4466,71 @@ namespace Gpu
 		const size_t shmemWarp = (24u * 25u + 33u) * sizeof(float);
 		int curFlagsSlot = 0;
 
-		// C22: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
-		// ONLY when the motion field is exact zero-shift identity across all valid cells (no subpixel/nonzero warp,
-		// no homography, no invalid cells, and no opaque prepacked GPU motion). Otherwise route through exact warp->decompose!
+		// C22 / AUD-06 / SEAM-10: Pre-warp bandRing_ reuse (warp(decompose(ref))) is mathematically identical to decompose(warp(ref))
+		// Pre-warp bandRing_ commutator guard:
+		//  - When CPU CellMotionField is provided (r.motion != nullptr): require exact zero-shift identity across all valid cells (AUD-06).
+		//  - When prepacked GPU motion atlas is provided without CPU motion (r.motion == nullptr): allow bandRing_ when homography strain
+		//    <= 1/16 and rely on kPass1MotionGate's per-cell shear commutator veto via u_band_ring_ref_mask (M4-06).
 		auto ringWarpCommutatorSafe = [&](const ActiveRefSpec& r) -> bool
 		{
+			if (r.cpuMotionOverriddenByPrepacked)
+				return false;
+			const bool hasPrepackedTex = (p.motionVecTex != nullptr || p.motionMetaTex != nullptr);
+			if (hasPrepackedTex && r.motion != nullptr)
+				return false;
+			const bool prepackedGpuOnly = (r.motion == nullptr) && hasPrepackedTex;
 			if (r.cameraHomography.valid)
 			{
-				const double strain = (std::max)({
-					std::fabs(r.cameraHomography.h[0] - 1.0),
-					std::fabs(r.cameraHomography.h[4] - 1.0),
-					std::fabs(r.cameraHomography.h[1]),
-					std::fabs(r.cameraHomography.h[3])
-				});
-				return strain <= (1.0 / 16.0);
+				const double h8 = r.cameraHomography.h[8];
+				if (!std::isfinite(h8) || std::fabs(h8) <= kHomographyDenominatorFloor)
+					return false;
+				const double invH8 = 1.0 / h8;
+				const double h0 = r.cameraHomography.h[0] * invH8;
+				const double h1 = r.cameraHomography.h[1] * invH8;
+				const double h2 = r.cameraHomography.h[2] * invH8;
+				const double h3 = r.cameraHomography.h[3] * invH8;
+				const double h4 = r.cameraHomography.h[4] * invH8;
+				const double h5 = r.cameraHomography.h[5] * invH8;
+				const double h6 = r.cameraHomography.h[6] * invH8;
+				const double h7 = r.cameraHomography.h[7] * invH8;
+				if (!std::isfinite(h0) || !std::isfinite(h1) || !std::isfinite(h2) ||
+				    !std::isfinite(h3) || !std::isfinite(h4) || !std::isfinite(h5) ||
+				    !std::isfinite(h6) || !std::isfinite(h7))
+				{
+					return false;
+				}
+				if (prepackedGpuOnly)
+				{
+					const double strain = (std::max)({
+						std::fabs(h0 - 1.0), std::fabs(h4 - 1.0),
+						std::fabs(h1), std::fabs(h3),
+						std::fabs(h6) * static_cast<double>(w),
+						std::fabs(h7) * static_cast<double>(h) });
+					return std::isfinite(strain) && (strain <= (1.0 / 16.0));
+				}
+				const double projTilt = std::fabs(h6) * static_cast<double>(w) + std::fabs(h7) * static_cast<double>(h);
+				if (projTilt > 0.0)
+					return false;
+				if (std::fabs(h0 - 1.0) > 1e-6 || std::fabs(h1) > 1e-6 || std::fabs(h2) > 1e-6 ||
+				    std::fabs(h3) > 1e-6 || std::fabs(h4 - 1.0) > 1e-6 || std::fabs(h5) > 1e-6)
+				{
+					return false;
+				}
 			}
-			if (p.motionVecTex != nullptr || p.motionMetaTex != nullptr)
+			if (prepackedGpuOnly)
 				return true;
 			if (r.motion == nullptr || !r.motion->IsWellFormed(cw, ch))
 				return false;
-			size_t highShearCells = 0;
-			for (int cy = 0; cy < ch; ++cy)
+			for (size_t i = 0; i < numCells; ++i)
 			{
-				for (int cx = 0; cx < cw; ++cx)
-				{
-					const size_t i = static_cast<size_t>(cy) * static_cast<size_t>(cw) + static_cast<size_t>(cx);
-					if (r.motion->valid[i] == 0u) continue;
-					if (cx + 1 < cw && r.motion->valid[i + 1] != 0u &&
-						(std::fabs(r.motion->vx[i + 1] - r.motion->vx[i]) > 1.0 || std::fabs(r.motion->vy[i + 1] - r.motion->vy[i]) > 1.0))
-						++highShearCells;
-				}
+				if (r.motion->valid[i] == 0u)
+					return false;
+				if (!std::isfinite(r.motion->vx[i]) || !std::isfinite(r.motion->vy[i]))
+					return false;
+				if (std::fabs(r.motion->vx[i]) > 1e-6 || std::fabs(r.motion->vy[i]) > 1e-6)
+					return false;
 			}
-			return (highShearCells * 4u) <= numCells;
+			return true;
 		};
 
 		for (int k = K - 1; k >= 0; --k)
@@ -4488,7 +4643,9 @@ namespace Gpu
 					}
 					if (compactBands)
 					{
-						pl_shader_var whv[16] = {
+						pl_shader_var whv[20] = {
+							VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
+							VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
 							VpvGpu::Var("u_hax0", &uHAx0), VpvGpu::Var("u_hay0", &uHAy0),
 							VpvGpu::Var("u_hax1", &uHAx1), VpvGpu::Var("u_hay1", &uHAy1),
 							VpvGpu::Var("u_motion_slot", &uMotionSlot),
@@ -4506,7 +4663,7 @@ namespace Gpu
 							VpvGpu::Storage("dst_bands_ld3", sc.refBandsLD3[k])
 						};
 						if (!runPass("td_v2_p1_warp_half_ld3", getWarpBandHdr(), Shaders::kPass1WarpHalfLD3,
-						             dwh, 5, whv, 16, halfGx, halfGy, 16, 16))
+						             dwh, 5, whv, 20, halfGx, halfGy, 16, 16))
 						{
 							resetCarryIfActive();
 							return failCore("td_v2_p1_warp_half_ld3 dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4548,7 +4705,37 @@ namespace Gpu
 			}
 			curFlagsSlot = dstFlagsSlot;
 
-			if (!runBandDecomp(sc.warpedVal, sc.refBands[k], sc.refBandsMH[k], sc.refBandsLD3[k]))
+			auto refWarpIsExactIdentity = [&](const ActiveRefSpec& r) -> bool
+			{
+				if (r.useGpuCarry || refSrcTex == nullptr || r.cpuMotionOverriddenByPrepacked)
+					return false;
+				if (p.motionVecTex != nullptr || p.motionMetaTex != nullptr)
+					return false;
+				if (r.cameraHomography.valid)
+				{
+					const double h8 = r.cameraHomography.h[8];
+					if (!std::isfinite(h8) || std::fabs(h8) <= kHomographyDenominatorFloor)
+						return false;
+					const double invH8 = 1.0 / h8;
+					if (r.cameraHomography.h[0] * invH8 != 1.0 || r.cameraHomography.h[4] * invH8 != 1.0 ||
+					    r.cameraHomography.h[1] * invH8 != 0.0 || r.cameraHomography.h[2] * invH8 != 0.0 ||
+					    r.cameraHomography.h[3] * invH8 != 0.0 || r.cameraHomography.h[5] * invH8 != 0.0 ||
+					    r.cameraHomography.h[6] * invH8 != 0.0 || r.cameraHomography.h[7] * invH8 != 0.0)
+						return false;
+				}
+				if (r.motion == nullptr || !r.motion->IsWellFormed(cw, ch))
+					return false;
+				for (size_t i = 0; i < numCells; ++i)
+				{
+					if (r.motion->valid[i] == 0u ||
+					    !std::isfinite(r.motion->vx[i]) || !std::isfinite(r.motion->vy[i]) ||
+					    r.motion->vx[i] != 0.0 || r.motion->vy[i] != 0.0)
+						return false;
+				}
+				return true;
+			};
+			pl_tex decompSrc = refWarpIsExactIdentity(rSpec) ? refSrcTex : sc.warpedVal;
+			if (!runBandDecomp(decompSrc, sc.refBands[k], sc.refBandsMH[k], sc.refBandsLD3[k]))
 			{
 				resetCarryIfActive();
 				return failCore("td_v2_p1_band ref dispatch failed", StandInKind::GpuDispatchFailed);
@@ -4970,8 +5157,10 @@ namespace Gpu
 				p2bSharedHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 				p2bSharedHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
 				p2bSharedHdr += VpvGpu::Define("TD_DEPTH_SCALE", depthScale);
+				if (bilinearWarp)
+					p2bSharedHdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
 				p2bSharedHdr += VpvGpu::Define("TD_BASE_QUANT_VAR", baseQuantVar);
-				p2bSharedHdr += Shaders::CachedFineTapHeader();
+				p2bSharedHdr += Shaders::CachedBandTapsHeader();
 				p2bSharedHdr += Shaders::kCoreHelpers;
 				p2bSharedHdr += Shaders::kPass2MergeSolveHeader;
 			}
@@ -5743,11 +5932,13 @@ namespace Gpu
 		}
 
 		// Update persistent carry tracking (strictly grain-free carryCleanTex_; M1: untouched on pulldown repeat!).
-		if (p4WriteCarryClean)
+		const bool isAuxCorePass = (p.seq == kInvalidBandRingSeq);
+		if (p4WriteCarryClean && !isAuxCorePass)
 		{
 			hasCarry_ = true;
 			carryW_ = w;
 			carryH_ = h;
+			carrySeq_ = p.seq;
 		}
 		// UPG-BLKR-3 + Pass 3C: Progressive multi-keyframe grain-free Kalman bank update or clean peak re-anchor!
 		// Frozen during active U7 fade; untouched on 3:2 pulldown repeats!
@@ -5761,12 +5952,12 @@ namespace Gpu
 			else if (!carryWritesAllowed)
 			{
 				// P-TD C8: no upstream split -> bank and anchor frozen (counted); anchor age continues so it expires normally.
-				if (!p.isPulldownRepeat)
+				if (!p.isPulldownRepeat && !isAuxCorePass)
 					++oc.noSplitCarrySkips;
-				if (hasAnchor_ && !p.isPulldownRepeat)
+				if (hasAnchor_ && !p.isPulldownRepeat && !isAuxCorePass)
 					++anchorAgeFrames_;
 			}
-			else if (!p.isPulldownRepeat && Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, false, false))
+			else if (!p.isPulldownRepeat && !isAuxCorePass && Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, false, false))
 			{
 				const bool canKalmanGpu = cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
 					hasAnchor_ && anchorW_ == w && anchorH_ == h &&
@@ -5871,6 +6062,7 @@ namespace Gpu
 					anchorW_ = w;
 					anchorH_ = h;
 					anchorAgeFrames_ = 1;
+					anchorSeq_ = p.seq;
 					anchorHomography_ = AnchorHomographyAtReanchor(p.stepCameraHomography);
 					anchorSourceTex_ = p.curCleanTex;
 					// PROD-GPU-BUG-2: When re-anchoring at a confirmed peak without composed drift audit
@@ -5880,12 +6072,15 @@ namespace Gpu
 				}
 			}
 		}
-		else if (hasAnchor_ && !p.isPulldownRepeat)
+		else if (hasAnchor_ && !p.isPulldownRepeat && !isAuxCorePass)
 		{
 			++anchorAgeFrames_;
 		}
-		hasLastSeq_ = true;
-		lastSeq_ = p.seq;
+		if (!isAuxCorePass && !p.isPulldownRepeat)
+		{
+			hasLastSeq_ = true;
+			lastSeq_ = p.seq;
+		}
 		oc.dispatches = dispatches;
 		lastDispatchCount_ = dispatches;
 
@@ -6234,7 +6429,7 @@ namespace Gpu
 
 		const int effBits = (sourceBits == 0) ? cfg_.sourceBits : sourceBits;
 		if (!cfg_.IsEnabled() || !cfg_.enableBandRingCache || gpu == nullptr || dispatch == nullptr ||
-		    srcTex == nullptr || seq == kInvalidBandRingSeq || !(PeakCodeForBits(effBits) > 0.0))
+		    srcTex == nullptr || seq == kInvalidBandRingSeq || effBits < 8 || effBits > 16 || !(PeakCodeForBits(effBits) > 0.0))
 			return false;
 
 		const int w = srcTex->params.w;
@@ -6279,24 +6474,6 @@ namespace Gpu
 			}
 		}
 
-		// Surgically invalidate only unbound stale entries (different geometry/sourceBits/mode or recycled srcTex pointer).
-		for (BandRingSlot& s : bandRing_)
-		{
-			if (!s.valid || s.boundInRender)
-				continue;
-			const bool shapeMismatch = (s.w != w || s.h != h || s.sourceBits != effBits ||
-			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
-			    s.compact != compactBands || s.norm16 != useNorm16Bands);
-			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
-			if (shapeMismatch || recycledTex)
-			{
-				s.valid = false;
-				s.srcTex = nullptr;
-				s.seq = 0;
-				s.sourceBits = 0;
-			}
-		}
-
 		auto isProtectedSlot = [&](const BandRingSlot& s) -> bool
 		{
 			if (s.boundInRender)
@@ -6311,6 +6488,24 @@ namespace Gpu
 			}
 			return false;
 		};
+
+		// Surgically invalidate only unprotected stale entries (different geometry/sourceBits/mode or recycled srcTex pointer).
+		for (BandRingSlot& s : bandRing_)
+		{
+			if (!s.valid || isProtectedSlot(s))
+				continue;
+			const bool shapeMismatch = (s.w != w || s.h != h || s.sourceBits != effBits ||
+			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
+			    s.compact != compactBands || s.norm16 != useNorm16Bands);
+			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
+			if (shapeMismatch || recycledTex)
+			{
+				s.valid = false;
+				s.srcTex = nullptr;
+				s.seq = 0;
+				s.sourceBits = 0;
+			}
+		}
 
 		// Pick first empty unprotected slot, else oldest LRU unprotected slot. Decline cleanly if all 4 slots are protected.
 		int pick = -1;
@@ -6446,7 +6641,10 @@ namespace Gpu
 		float uSameSrcCur = 1.0f;
 		float uRingSlotF = static_cast<float>(pick);
 
-		paramSsboPool_.BeginFrame();
+		if (renderKeyArmed_)
+			paramSsboPool_.BeginRenderFrame(armedRenderKey_);
+		else
+			paramSsboPool_.BeginFrame();
 		auto runPass = [&](const char* name, const std::string& hdr, const char* body,
 		                   const pl_shader_desc* descs, int nDescs,
 		                   const pl_shader_var* vars, int nVars,
@@ -6592,30 +6790,28 @@ namespace Gpu
 			hdr += VpvGpu::Define("TD_ACT_TEX_FLOOR", 2.0 * (gains.mid + gains.fine) * baseQuantVar);
 			hdr += VpvGpu::Define("TD_NATURAL_HM_RATIO", phys.naturalHM);
 			hdr += VpvGpu::Define("TD_DEADZONE_STEP_SCALE", phys.deadZoneStepScale);
+			if (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp)
+				hdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
 			hdr += Shaders::CachedFineTapHeader();
 			hdr += Shaders::kCoreHelpers;
 			hdr += R"GLSL(
 void td_hp_warp_axis(float v, out float outWW, out float outUU, out float outWU, out float outGG, out float outG0)
 {
     float f = v - floor(v);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    vec4 w = vec4(0.0, 1.0 - f, f, 0.0);
+#else
     vec4 w = td_cubic_weights(f);
-    outWW = dot(w, w);
-    int gLen = 2 * TD_RAD_FINE + 1;
-    outGG = 0.0;
-    for (int j = 0; j < gLen; ++j) { float gj = TD_TAP_FINE[j]; outGG += gj * gj; }
-    outG0 = TD_TAP_FINE[TD_RAD_FINE];
-    outUU = 0.0; outWU = 0.0;
-    for (int m = -TD_RAD_FINE - 1; m <= TD_RAD_FINE + 2; ++m)
-    {
-        float u = 0.0;
-        for (int i = 0; i < 4; ++i)
-        {
-            int idx = (m - (i - 1)) + TD_RAD_FINE;
-            if (idx >= 0 && idx < gLen) u += w[i] * TD_TAP_FINE[idx];
-        }
-        outUU += u * u;
-        if (m >= -1 && m <= 2) outWU += w[m + 1] * u;
-    }
+#endif
+    float c0 = dot(w, w);
+    float c1 = 2.0 * (w.x * w.y + w.y * w.z + w.z * w.w);
+    float c2 = 2.0 * (w.x * w.z + w.y * w.w);
+    float c3 = 2.0 * (w.x * w.w);
+    outWW = c0;
+    outGG = TD_AC_FF0;
+    outG0 = TD_TAP_F0;
+    outUU = c0 * TD_AC_FF0 + c1 * TD_AC_FF1 + c2 * TD_AC_FF2 + c3 * TD_AC_FF3;
+    outWU = c0 * TD_TAP_F0 + c1 * TD_TAP_F1 + c2 * TD_TAP_F2 + c3 * TD_TAP_F3;
 }
 float td_fine_hp_warp_gain(vec2 mv)
 {

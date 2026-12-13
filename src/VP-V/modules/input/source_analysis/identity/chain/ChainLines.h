@@ -148,15 +148,38 @@ namespace SourceIdentity
 		{
 			if (s.fracBits >= 2)
 			{
-				uint32_t hist12[4096] = {};
-				const int shift = static_cast<int>(s.fracBits) - 2;
-				for (uint16_t v : s.rows) { const uint32_t c12 = (shift > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift - 1))) >> shift) : v; if (c12 < 4096u) ++hist12[c12]; }
-				for (uint16_t v : s.cols) { const uint32_t c12 = (shift > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift - 1))) >> shift) : v; if (c12 < 4096u) ++hist12[c12]; }
-				return Forensics::EvaluateCombBank(hist12, 4096, 4);
+				const int shift12 = static_cast<int>(s.fracBits) - 2;
+				bool hasSub10BitFraction = false;
+				for (uint16_t v : s.rows)
+				{
+					const uint32_t c12 = (shift12 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift12 - 1))) >> shift12) : v;
+					if ((c12 & 3u) != 0u) { hasSub10BitFraction = true; break; }
+				}
+				if (!hasSub10BitFraction)
+				{
+					for (uint16_t v : s.cols)
+					{
+						const uint32_t c12 = (shift12 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift12 - 1))) >> shift12) : v;
+						if ((c12 & 3u) != 0u) { hasSub10BitFraction = true; break; }
+					}
+				}
+				if (hasSub10BitFraction)
+				{
+					uint32_t hist12[4096] = {};
+					for (uint16_t v : s.rows) { const uint32_t c12 = (shift12 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift12 - 1))) >> shift12) : v; if (c12 < 4096u) ++hist12[c12]; }
+					for (uint16_t v : s.cols) { const uint32_t c12 = (shift12 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift12 - 1))) >> shift12) : v; if (c12 < 4096u) ++hist12[c12]; }
+					return Forensics::EvaluateCombBank(hist12, 4096, 4);
+				}
+				uint32_t hist10[1024] = {};
+				const int shift10 = static_cast<int>(s.fracBits);
+				for (uint16_t v : s.rows) { const uint32_t c10 = (static_cast<uint32_t>(v) + (1u << (shift10 - 1))) >> shift10; if (c10 < 1024u) ++hist10[c10]; }
+				for (uint16_t v : s.cols) { const uint32_t c10 = (static_cast<uint32_t>(v) + (1u << (shift10 - 1))) >> shift10; if (c10 < 1024u) ++hist10[c10]; }
+				return Forensics::EvaluateCombBank(hist10, 1024, 1);
 			}
 			uint32_t hist10[1024] = {};
-			for (uint16_t v : s.rows) if (v < 1024u) ++hist10[v];
-			for (uint16_t v : s.cols) if (v < 1024u) ++hist10[v];
+			const int shift10 = static_cast<int>(s.fracBits);
+			for (uint16_t v : s.rows) { const uint32_t c10 = (shift10 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift10 - 1))) >> shift10) : v; if (c10 < 1024u) ++hist10[c10]; }
+			for (uint16_t v : s.cols) { const uint32_t c10 = (shift10 > 0) ? ((static_cast<uint32_t>(v) + (1u << (shift10 - 1))) >> shift10) : v; if (c10 < 1024u) ++hist10[c10]; }
 			return Forensics::EvaluateCombBank(hist10, 1024, 1);
 		}
 

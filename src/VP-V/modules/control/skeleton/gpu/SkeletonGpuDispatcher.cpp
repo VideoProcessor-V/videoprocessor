@@ -8,9 +8,12 @@
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/core/VpvGpuPassPl.h>
+#include <VP-V/core/hub/CurrentFrame.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/regions/CodingEvidence.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace Vpv
 {
@@ -61,6 +64,42 @@ namespace Vpv
 				tp.storable = storable;
 				tp.initial_data = initData;
 				return pl_tex_create(gpu, &tp);
+			}
+
+			RegionEvidence::Rect ResolveActivePictureRect(
+				const void* boundHost,
+				uint64_t seq,
+				const VpLaneProducts::GpuInput* p4,
+				int w,
+				int h)
+			{
+				const void* const threadHost = Vpv::Hub::ThisThreadFrame().host;
+				const void* const host = (threadHost != nullptr) ? threadHost : boundHost;
+				if (host != nullptr && seq != 0 && w > 0 && h > 0)
+				{
+					const std::shared_ptr<const Vpv::Capture::SourcePlaneSet> sp =
+						Vpv::Capture::SourcePlanes::Find(host, seq);
+					if (sp && std::isfinite(sp->crop.x0) && std::isfinite(sp->crop.y0) &&
+						std::isfinite(sp->crop.x1) && std::isfinite(sp->crop.y1) &&
+						sp->crop.x1 > sp->crop.x0 && sp->crop.y1 > sp->crop.y0)
+					{
+						const int ax0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.x0) + 1e-6));
+						const int ay0 = static_cast<int>(std::floor(static_cast<double>(sp->crop.y0) + 1e-6));
+						const int ax1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.x1) - 1e-6));
+						const int ay1 = static_cast<int>(std::ceil(static_cast<double>(sp->crop.y1) - 1e-6));
+						if (ax0 >= 0 && ay0 >= 0 && ax1 <= w && ay1 <= h && ax1 > ax0 && ay1 > ay0)
+						{
+							RegionEvidence::Rect r;
+							r.left = ax0;
+							r.top = ay0;
+							r.right = ax1;
+							r.bottom = ay1;
+							return r;
+						}
+					}
+				}
+				return VpLaneProducts::PictureFromStats(p4 && !p4->missing ? p4->cpu : nullptr,
+					p4 ? p4->cpuBytes : 0u, w, h);
 			}
 		}
 
@@ -1187,7 +1226,8 @@ namespace Vpv
 				VpLaneProducts::GpuInput& in = c.in[k];
 				in = VpLaneProducts::GpuInput();
 				in.id = node.inputs[k].product;
-				const uint64_t s = seq >= node.inputs[k].lag ? seq - node.inputs[k].lag : 0u;
+				uint64_t s = 0u;
+				const bool haveInputSeq = VpSkeleton::InputSeq(node.inputs[k], seq, &s);
 				const auto pt = m_products.find(in.id);
 				in.tex = pt == m_products.end() ? nullptr : pt->second.tex.get();
 				if (job != nullptr)
@@ -1201,6 +1241,10 @@ namespace Vpv
 						in.cpuBytes = in.cpu != nullptr && in.id == VpSkeleton::kP4SourceStats ? size_t(VpLaneProducts::kStatsBytes) : 0u;
 						in.missing = (missing >> k) & 1u;
 					}
+				}
+				else if (!haveInputSeq)
+				{
+					in.missing = 1u;
 				}
 				else if (m_lane != nullptr && ((missing >> k) & 1u) == 0)
 				{
@@ -1259,8 +1303,8 @@ namespace Vpv
 			if (chunkCount != prefix + k->Steps(m_dims))
 				return Fail("the lane plan does not match the product's passes");
 			const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);
-			const RegionEvidence::Rect picture = VpLaneProducts::PictureFromStats(p4 && !p4->missing ? p4->cpu : nullptr,
-				p4 ? p4->cpuBytes : 0u, int(m_dims.width), int(m_dims.height));
+			const RegionEvidence::Rect picture = ResolveActivePictureRect(
+				m_host, job.seq, p4, int(m_dims.width), int(m_dims.height));
 			if (ownsTap && chunk < prefix)
 			{
 				Tap* t = TapFor(job.seq, chunk == 0);
@@ -1383,8 +1427,7 @@ namespace Vpv
 			ProductState& ps = m_products[node.id];
 			PollTimer(ps);
 			const VpLaneProducts::GpuInput* p4 = c.Input(VpSkeleton::kP4SourceStats);
-			c.picture = VpLaneProducts::PictureFromStats(p4 && !p4->missing ? p4->cpu : nullptr, p4 ? p4->cpuBytes : 0u,
-				int(m_dims.width), int(m_dims.height));
+			c.picture = ResolveActivePictureRect(m_host, seq, p4, int(m_dims.width), int(m_dims.height));
 			Tap* usedTap = nullptr;
 			if (k->NeedsTap())
 			{

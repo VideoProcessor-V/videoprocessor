@@ -30,6 +30,7 @@ public:
 	GpuCaptureUnpack& operator=(const GpuCaptureUnpack&) = delete;
 
 	static bool Supports(VideoFrameEncoding encoding);
+	static bool SupportsTwoPlane(VideoFrameEncoding encoding);
 	// IN-A-06: process-wide count of VP_TEST_CAPTURE_UNPACK_FAIL reads (one per constructed object, none per Unpack).
 	static uint64_t ForceFailEnvReads();
 	// The contract of the planes: as the CPU formatter's.

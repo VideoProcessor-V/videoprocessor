@@ -238,9 +238,123 @@ bool VpvHostAccess::ImplFn::RenderCrossfadeMix(
 		self.crossfadeMixer.TickIdle(self.d3d11->gpu, true, nowSeconds);
 	}
 	const pl_hook* late = self.extendedRangeHooks.LateRestore();
-	ChromaUpscale::ApplyCflHookOffsets(from, self.frameHooks, self.shaderSelection.requested,
-		self.pipelineSlots.OriginalPathway());
-	bool ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
+	const float fromW = std::fabs(from.crop.x1 - from.crop.x0);
+	const float fromH = std::fabs(from.crop.y1 - from.crop.y0);
+	const float toW = std::fabs(to.crop.x1 - to.crop.x0);
+	const float toH = std::fabs(to.crop.y1 - to.crop.y0);
+	const bool branchScalingDiffers =
+		self.rebaseFromFactor != self.rebaseFactor ||
+		self.rebaseFromFactorX != self.rebaseFactorX ||
+		std::fabs(fromW - toW) > 0.5f ||
+		std::fabs(fromH - toH) > 0.5f;
+	bool ok = false;
+	if (branchScalingDiffers)
+	{
+		std::vector<const pl_hook*> fromHooks(
+			parameters.hooks,
+			parameters.hooks + (parameters.hooks ? parameters.num_hooks : 0));
+		const float dstW = std::fabs(destination.crop.x1 - destination.crop.x0);
+		const float dstH = std::fabs(destination.crop.y1 - destination.crop.y0);
+		const AdaptiveDownscale::UpscaleAxes fromAxes =
+			AdaptiveDownscale::UpscaleAxesOf(fromW, fromH, dstW, dstH);
+		// Stateful single-instance AdaptiveDownscale hooks belong to `to`'s registered geometry.
+		const pl_hook* const adMeasure = self.adaptiveDownscale.Measure();
+		const pl_hook* const adBlend = self.adaptiveDownscale.Blend();
+		bool strippedBlend = false;
+		fromHooks.erase(
+			std::remove_if(fromHooks.begin(), fromHooks.end(),
+				[&](const pl_hook* hk) {
+					if (hk == adMeasure)
+						return true;
+					if (hk == adBlend)
+					{
+						strippedBlend = true;
+						return true;
+					}
+					if ((!fromAxes.any || fromAxes.oneAxis) && self.customHooks.IsPrescalerHook(hk))
+						return true;
+					return false;
+				}),
+			fromHooks.end());
+		if (fromAxes.any && !fromAxes.oneAxis && self.adaptiveStage.DroppedPrescalers() > 0)
+		{
+			std::vector<const pl_hook*> rebuilt;
+			rebuilt.reserve(fromHooks.size() + self.userFrameHooks.size());
+			bool insertedPrescalers = false;
+			for (const pl_hook* hk : fromHooks)
+			{
+				if (!insertedPrescalers && hk &&
+					(static_cast<unsigned>(hk->stages) &
+						static_cast<unsigned>(PL_HOOK_POST_KERNEL | PL_HOOK_PRE_OUTPUT | PL_HOOK_OUTPUT)) != 0)
+				{
+					for (const pl_hook* uh : self.userFrameHooks)
+						if (self.customHooks.IsPrescalerHook(uh) &&
+							std::find(fromHooks.begin(), fromHooks.end(), uh) == fromHooks.end())
+							rebuilt.push_back(uh);
+					insertedPrescalers = true;
+				}
+				rebuilt.push_back(hk);
+			}
+			if (!insertedPrescalers)
+			{
+				for (const pl_hook* uh : self.userFrameHooks)
+					if (self.customHooks.IsPrescalerHook(uh) &&
+						std::find(fromHooks.begin(), fromHooks.end(), uh) == fromHooks.end())
+						rebuilt.push_back(uh);
+			}
+			fromHooks.swap(rebuilt);
+		}
+		if (strippedBlend)
+		{
+			for (const pl_hook* hk : fromHooks)
+				CustomHookChain::SetHookParameter(hk, "vp_grain_strength", 0.0);
+		}
+		ChromaUpscale::ApplyCflHookOffsets(from, fromHooks, self.shaderSelection.requested,
+			self.pipelineSlots.OriginalPathway());
+		pl_render_params fromParameters = parameters;
+		fromParameters.disable_linear_scaling = self.renderParams.disable_linear_scaling;
+		fromParameters.sigmoid_params = self.renderParams.sigmoid_params;
+		fromParameters.upscaler = self.renderParams.upscaler;
+		fromParameters.downscaler = self.renderParams.downscaler;
+		const bool scalingSlotRuns = self.pipelineSlots.Runs(PipelineSlots::Id::ScalingOutput);
+		if (scalingSlotRuns && self.vpvSettings.downscaleLight == "gamma" &&
+			DownscaleLight::Downscales(from.crop, destination.crop))
+		{
+			fromParameters.disable_linear_scaling = true;
+		}
+		if (scalingSlotRuns && AdaptiveDownscaleStage::UseVpvDefaultDownscaler(
+				self.pipelineSlots.OriginalPathway(),
+				self.activeSettings.downscaler,
+				self.activeSettings.quality))
+		{
+			fromParameters.downscaler = &pl_filter_lanczos;
+		}
+		if (scalingSlotRuns && self.vpvSettings.adaptiveUpscale && fromAxes.any)
+		{
+			if (parameters.upscaler != self.renderParams.upscaler)
+				fromParameters.upscaler = parameters.upscaler;
+			if (self.vpvSettings.upscaleLight == "gamma")
+				fromParameters.disable_linear_scaling = true;
+			else
+				fromParameters.sigmoid_params = nullptr;
+		}
+		fromParameters.hooks = fromHooks.empty() ? nullptr : fromHooks.data();
+		fromParameters.num_hooks = static_cast<int>(fromHooks.size());
+		ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, fromParameters, late);
+		if (strippedBlend)
+		{
+			const double toGrainStrength = (self.adaptiveStage.UpscaleThisFrame() &&
+				(self.vpvSettings.adaptiveUpscaleSuperresScale || self.adaptiveStage.OneAxisThisFrame())) ? 1.0 : 0.0;
+			for (const pl_hook* hk : self.frameHooks)
+				CustomHookChain::SetHookParameter(hk, "vp_grain_strength", toGrainStrength);
+		}
+	}
+	else
+	{
+		ChromaUpscale::ApplyCflHookOffsets(from, self.frameHooks, self.shaderSelection.requested,
+			self.pipelineSlots.OriginalPathway());
+		ok = self.crossfadeMixer.RenderFrom(self.renderer, self.d3d11->gpu, from, destination, parameters, late);
+	}
 	ChromaUpscale::ApplyCflHookOffsets(to, self.frameHooks, self.shaderSelection.requested,
 		self.pipelineSlots.OriginalPathway());
 	if (ok)

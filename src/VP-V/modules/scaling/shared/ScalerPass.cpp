@@ -227,22 +227,207 @@ color = acc;
 			return true;
 		}
 
+		const char* const kPhysicsOrtho1DHeader = R"GLSL(
+float sp_sinc(float x)
+{
+    float ax = abs(x);
+    if (ax < 1e-6)
+        return 1.0;
+    float px = 3.14159265358979323846 * ax;
+    return sin(px) / px;
+}
+float sp_cubic_bc(float x, float b_val, float c_val)
+{
+    float ax = abs(x);
+    if (ax < 1.0) {
+        return ((12.0 - 9.0 * b_val - 6.0 * c_val) * ax * ax * ax +
+                (-18.0 + 12.0 * b_val + 6.0 * c_val) * ax * ax +
+                (6.0 - 2.0 * b_val)) / 6.0;
+    }
+    if (ax < 2.0) {
+        return ((-b_val - 6.0 * c_val) * ax * ax * ax +
+                (6.0 * b_val + 30.0 * c_val) * ax * ax +
+                (-12.0 * b_val - 48.0 * c_val) * ax +
+                (8.0 * b_val + 24.0 * c_val)) / 6.0;
+    }
+    return 0.0;
+}
+float sp_kernel_weight(int kind, float radius, float b_val, float c_val, float x)
+{
+    float ax = abs(x);
+    if (ax >= radius)
+        return 0.0;
+    if (kind == 0)
+        return sp_sinc(ax) * sp_sinc(ax / radius);
+    if (kind == 1)
+        return sp_cubic_bc(ax, b_val, c_val);
+    if (kind == 2)
+        return ax < 1.0 ? (2.0 * ax * ax * ax - 3.0 * ax * ax + 1.0) : 0.0;
+    if (kind == 3)
+        return ax < 1.0 ? (1.0 - ax) : 0.0;
+    return 0.0;
+}
+)GLSL";
+
+		const char* const kPhysicsOrtho1DBody = R"GLSL(
+ivec2 p = ivec2(gl_FragCoord.xy);
+ivec2 sz = textureSize(src, 0);
+int out_coord = u_along_x != 0 ? p.x : p.y;
+int other_coord = u_along_x != 0 ? clamp(p.y + u_other0, 0, sz.y - 1) : clamp(p.x + u_other0, 0, sz.x - 1);
+int axis_limit = (u_along_x != 0 ? sz.x : sz.y) - 1;
+float c = u_a0 + (float(out_coord) + 0.5) * u_scale - 0.5;
+int first = int(ceil(c - u_eff_radius));
+int last = int(floor(c + u_eff_radius));
+int k0 = int(floor(c));
+vec4 acc = vec4(0.0);
+float wsum = 0.0;
+vec4 lo = vec4(1e30);
+vec4 hi = vec4(-1e30);
+bool have_near = false;
+for (int t = 0; t < 64; ++t) {
+    int k = first + t;
+    if (k > last)
+        break;
+    float w = sp_kernel_weight(u_kind, u_radius, u_b, u_c, (float(k) - c) * u_inv_fscale);
+    int kc = clamp(k, 0, axis_limit);
+    ivec2 q = u_along_x != 0 ? ivec2(kc, other_coord) : ivec2(other_coord, kc);
+    vec4 v = texelFetch(src, q, 0);
+    acc += w * v;
+    wsum += w;
+    if (k == k0 || k == k0 + 1) {
+        lo = min(lo, v);
+        hi = max(hi, v);
+        have_near = true;
+    }
+}
+if (abs(wsum) > 1e-12)
+    acc /= wsum;
+if (u_antiring > 0.0 && have_near) {
+    vec4 sl = vec4(max(u_slack, 0.0));
+    acc = mix(acc, clamp(acc, lo - sl, hi + sl), u_antiring);
+}
+color = acc;
+)GLSL";
+
+		bool MapPhysicsOrthoKernel(const ScalerKernels::Spec& spec, int& kindOut, float& radiusOut, float& bOut, float& cOut)
+		{
+			radiusOut = static_cast<float>(ScalerKernels::Radius(spec));
+			bOut = 0.0f;
+			cOut = 0.0f;
+			switch (spec.kind)
+			{
+			case ScalerKernels::Kind::Lanczos:
+				kindOut = 0;
+				return radiusOut >= 1.0f;
+			case ScalerKernels::Kind::Bicubic:
+				kindOut = 1;
+				bOut = static_cast<float>(spec.B);
+				cOut = static_cast<float>(spec.C);
+				return true;
+			case ScalerKernels::Kind::CatmullRom:
+				kindOut = 1;
+				bOut = 0.0f;
+				cOut = 0.5f;
+				return true;
+			case ScalerKernels::Kind::Hermite:
+				kindOut = 2;
+				return true;
+			case ScalerKernels::Kind::Bilinear:
+				kindOut = 3;
+				return true;
+			default:
+				return false;
+			}
+		}
+
+		bool OrthoPhysics1D(pl_dispatch dispatch, pl_tex from, pl_tex to, bool alongX, float a0, float a1, int outDim,
+			int other0, const ScalerKernels::Spec& spec, float antiring, float slack)
+		{
+			int kind = 0;
+			float radius = 0.0f, bVal = 0.0f, cVal = 0.0f;
+			if (outDim <= 0 || !MapPhysicsOrthoKernel(spec, kind, radius, bVal, cVal))
+				return false;
+			const double scaleD = (static_cast<double>(a1) - static_cast<double>(a0)) / static_cast<double>(outDim);
+			if (!std::isfinite(scaleD) || std::fabs(scaleD) <= 1e-12)
+				return false;
+			const double fscaleD = (std::max)(1.0, std::fabs(scaleD));
+			const double effRadiusD = static_cast<double>(radius) * fscaleD;
+			if (static_cast<int>(std::ceil(2.0 * effRadiusD)) + 2 > 64)
+				return false;
+
+			const float scaleF = static_cast<float>(scaleD);
+			const float invFscaleF = static_cast<float>(1.0 / fscaleD);
+			const float effRadiusF = static_cast<float>(effRadiusD);
+			const int alongFlag = alongX ? 1 : 0;
+
+			pl_shader_desc desc{};
+			desc.desc.name = "src";
+			desc.desc.type = PL_DESC_SAMPLED_TEX;
+			desc.binding.object = from;
+			desc.binding.sample_mode = PL_TEX_SAMPLE_NEAREST;
+			desc.binding.address_mode = PL_TEX_ADDRESS_CLAMP;
+
+			const pl_shader_var vars[12] = {
+				{ pl_var_int("u_along_x"), &alongFlag, true },
+				{ pl_var_int("u_other0"), &other0, true },
+				{ pl_var_int("u_kind"), &kind, true },
+				{ pl_var_float("u_a0"), &a0, true },
+				{ pl_var_float("u_scale"), &scaleF, true },
+				{ pl_var_float("u_inv_fscale"), &invFscaleF, true },
+				{ pl_var_float("u_eff_radius"), &effRadiusF, true },
+				{ pl_var_float("u_radius"), &radius, true },
+				{ pl_var_float("u_b"), &bVal, true },
+				{ pl_var_float("u_c"), &cVal, true },
+				{ pl_var_float("u_antiring"), &antiring, true },
+				{ pl_var_float("u_slack"), &slack, true },
+			};
+
+			pl_custom_shader cs{};
+			cs.description = alongX ? "ScalerPass: physics-slack 1D ortho X" : "ScalerPass: physics-slack 1D ortho Y";
+			cs.header = kPhysicsOrtho1DHeader;
+			cs.body = kPhysicsOrtho1DBody;
+			cs.input = PL_SHADER_SIG_NONE;
+			cs.output = PL_SHADER_SIG_COLOR;
+			cs.descriptors = &desc;
+			cs.num_descriptors = 1;
+			cs.variables = vars;
+			cs.num_variables = 12;
+
+			pl_shader sh = pl_dispatch_begin(dispatch);
+			pl_dispatch_params d{};
+			d.shader = &sh;
+			d.target = to;
+			if (!pl_shader_custom(sh, &cs) || !pl_dispatch_finish(dispatch, &d))
+			{
+				if (sh) pl_dispatch_abort(dispatch, &sh);
+				return false;
+			}
+			return true;
+		}
+
 		bool Ortho(pl_dispatch dispatch, pl_tex from, pl_tex to, float x0, float y0, float x1, float y1, int newW, int newH,
 			const ScalerKernels::Spec& spec, const pl_filter_config& cfg, float antiring, float slack, float rawAntiring, pl_shader_obj* lut)
 		{
 			const bool sameW = std::fabs((static_cast<double>(x1) - static_cast<double>(x0)) - static_cast<double>(newW)) <= 1e-4;
 			const bool sameH = std::fabs((static_cast<double>(y1) - static_cast<double>(y0)) - static_cast<double>(newH)) <= 1e-4;
-			if (sameW && sameH)
+			const bool intX = sameW && IsIntegerUnitAxis(x0, x1, newW);
+			const bool intY = sameH && IsIntegerUnitAxis(y0, y1, newH);
+			if (sameW && sameH && intX != intY)
 			{
-				const bool intX = IsIntegerUnitAxis(x0, x1, newW);
-				const bool intY = IsIntegerUnitAxis(y0, y1, newH);
-				if (intX != intY)
-				{
-					const bool alongX = !intX;
-					const float a0 = alongX ? x0 : y0;
-					const int other0 = static_cast<int>(std::lround(alongX ? y0 : x0));
-					return OrthoUnitShift1D(dispatch, from, to, alongX, a0, other0, spec, rawAntiring, slack);
-				}
+				const bool alongX = !intX;
+				const float a0 = alongX ? x0 : y0;
+				const int other0 = static_cast<int>(std::lround(alongX ? y0 : x0));
+				return OrthoUnitShift1D(dispatch, from, to, alongX, a0, other0, spec, rawAntiring, slack);
+			}
+			if (rawAntiring > 0.0f && slack > 0.0f && (intX != intY))
+			{
+				const bool alongX = !intX;
+				const float a0 = alongX ? x0 : y0;
+				const float a1 = alongX ? x1 : y1;
+				const int outDim = alongX ? newW : newH;
+				const int other0 = static_cast<int>(std::lround(alongX ? y0 : x0));
+				if (OrthoPhysics1D(dispatch, from, to, alongX, a0, a1, outDim, other0, spec, rawAntiring, slack))
+					return true;
 			}
 			pl_shader sh = pl_dispatch_begin(dispatch);
 			pl_sample_src s{};

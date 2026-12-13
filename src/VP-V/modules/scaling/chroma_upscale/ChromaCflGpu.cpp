@@ -8,7 +8,9 @@
 #include <pch.h>
 
 #include <VP-V/core/Products.h>
+#include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/modules/scaling/chroma_upscale/ChromaCflGpu.h>
+#include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitGpu.h>
 #include <VP-V/modules/repair/grain_split/GrainSplitVariantOwner.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
@@ -483,6 +485,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				return false;
 			};
 			if (!gpu || !dispatch || source.num_planes < 2 || source.num_planes > PL_MAX_PLANES) return fail("a luma plane and chroma plane(s) are needed");
+			if (source.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION) return fail("Dolby Vision IPT planes cannot use YCbCr CfL");
 			if (!pl_color_system_is_ycbcr_like(source.repr.sys)) return fail("the frame is not YCbCr");
 			const pl_plane& lp = source.planes[0];
 			const pl_tex luma = lp.texture;
@@ -603,7 +606,14 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 						(fit == GrainSplit::Gpu::FitResult::WrongSize ? GrainSplit::GrainStatus::WrongSize : GrainSplit::GrainStatus::Missing));
 					mergeGrainStatus(planeStatus);
 				};
-				const bool wave2MemoVariants = params.enableMemoCropAndPackedChroma || params.stage != 0;
+				const void* const frameHost = Vpv::Hub::ThisThreadFrame().host;
+				const uint8_t effStage = (params.stage != 0)
+					? params.stage
+					: ((!params.enableMemoCropAndPackedChroma &&
+						VpRebase::OwnerFills::HasPublishedRebasedPlane(params.seq, 0, luma, W, H, frameHost))
+						? VpRebase::OwnerFills::RebasedStage()
+						: uint8_t(0));
+				const bool wave2MemoVariants = params.enableMemoCropAndPackedChroma || effStage != 0;
 				auto acquireSingle = [&](int planeW, int planeH, const GrainSplit::Gpu::ActiveRect& planeRect,
 					int comp, double cu, double ln, VpSkeleton::ProductId productId, int chromaPlane,
 					VpSkeleton::AcquireResult& pin, const GrainSplit::Gpu::Frame*& outF) -> bool {
@@ -628,8 +638,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 						return fail("grain split unavailable: variant not served by the owner (Scale not a whole number of eighths)");
 					}
 					const VpSkeleton::VariantKey vk = (chromaPlane == 0)
-						? GrainSplit::Gpu::VariantFor(planeW, planeH, sc, params.colorDepth, planeRect, params.stage)
-						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, planeW, planeH, sc, params.colorDepth, planeRect, params.stage);
+						? GrainSplit::Gpu::VariantFor(planeW, planeH, sc, params.colorDepth, planeRect, effStage)
+						: GrainSplit::Gpu::ChromaVariantFor(chromaPlane, planeW, planeH, sc, params.colorDepth, planeRect, effStage);
 					pin = params.memo->Acquire(productId, params.seq, VpSkeleton::AcquireForm::Gpu, vk);
 					m_acquireCause = pin.cause;
 					m_acquireStatus = pin.status;
@@ -685,7 +695,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					if (canPair)
 					{
 						const VpSkeleton::VariantKey pairKey = GrainSplit::Gpu::ChromaPairVariantFor(
-							cw, ch, scC, params.colorDepth, gsChromaRect, params.stage);
+							cw, ch, scC, params.colorDepth, gsChromaRect, effStage);
 						VpSkeleton::AcquireResult pairPin = params.memo->Acquire(
 							VpSkeleton::kP10cGrainSplitChroma, params.seq, VpSkeleton::AcquireForm::Gpu, pairKey);
 						if (pairPin.Ok() && pairPin.gpu.resource != nullptr)

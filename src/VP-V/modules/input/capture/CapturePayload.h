@@ -21,6 +21,7 @@
 // C++14.
 
 #include <VideoFrameEncoding.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/input/signal/DvFidelityMetadata.h>
 #include <VP-V/modules/input/signal/VpvDolbyVisionMetadata.h>
 
@@ -66,6 +67,7 @@ namespace Vpv
 			// propagated into SourceRing::Entry so queued P13 GPU unpack honors Cause::FullRangeYuv and DV_FULL_BODY.
 			bool rawFullRange = false;
 			bool rawBt2020 = false;
+			bool rawBt601 = false;
 			// Tier 1 DV fidelity metadata extension (scene_refresh_flag, L9 custom primaries, separate L8 trims, L3 offsets).
 			bool hasDvFidelity = false;
 			DvFidelity::FrameExtension dvFidelity;
@@ -81,6 +83,20 @@ namespace Vpv
 		inline bool ResolveRawFullRange(bool contractFull, int rangeOverride) noexcept
 		{
 			return rangeOverride == 2 ? true : rangeOverride == 1 ? false : contractFull;
+		}
+		inline int EarlyUploadRowsFor(VideoFrameEncoding encoding, int height) noexcept
+		{
+			if (height <= 0)
+				return 0;
+			if (encoding == VideoFrameEncoding::P010 ||
+				encoding == Vpv::FileEncoding::kNv12 ||
+				encoding == Vpv::FileEncoding::kP016)
+			{
+				return height + ((height + 1) / 2);
+			}
+			if (encoding == VideoFrameEncoding::P210)
+				return height * 2;
+			return height;
 		}
 
 		// The slot's content (null: none).

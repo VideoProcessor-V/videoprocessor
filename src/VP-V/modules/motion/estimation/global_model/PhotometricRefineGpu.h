@@ -142,6 +142,7 @@ namespace CameraModel
 		const std::string& LastError() const { return m_lastError; }
 		const RefineCounters& Counters() const { return m_counters; }
 		const RefineOptions& Options() const { return m_options; }
+		void SetFadePrior(bool inFade, double g = 1.0, double off = 0.0) { m_options.knownInFade = inFade; m_options.initGain = g; m_options.initOffset = off; }
 		void ResetCounters() { m_counters = RefineCounters(); m_failures = RefineGpuFailureCounters(); }
 		// The last call's GPU-side failure (None when the status came from the algorithm) and the per-kind counts.
 		RefineGpuFailure LastFailure() const { return m_lastFailure; }

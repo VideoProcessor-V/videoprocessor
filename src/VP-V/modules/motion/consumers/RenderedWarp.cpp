@@ -4,6 +4,8 @@
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 
 #include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectOverlay.h>
+#include <VP-V/modules/motion/estimation/fast_objects/FastObjectTypes.h>
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/core/GpuAttributionPl.h>
@@ -74,7 +76,7 @@ vec2 rw_moved(vec2 p, vec2 sp, vec2 slope, vec2 d)
 		const char* const HOLDS_GLSL = R"GLSL(
 #define HOLDS 1
 bool rw_in(vec2 s, vec4 r) { return r.x < r.z && s.x >= r.x && s.y >= r.y && s.x < r.z && s.y < r.w; }
-bool rw_held(vec2 s) { return rw_in(s, hold0) || rw_in(s, hold1) || rw_in(s, hold2) || rw_in(s, hold3); }
+bool rw_held(vec2 s) { return rw_in(s, hold0) || rw_in(s, hold1) || rw_in(s, hold2) || rw_in(s, hold3) || rw_in(s, hold4) || rw_in(s, hold5) || rw_in(s, hold6) || rw_in(s, hold7); }
 )GLSL";
 		// Wave-2 Step 5B: phase-advected fast-object shutter capsules (Geometry::fastObjects).
 		// Translates flying ball capsules smoothly from p0 to pShift (eliminating frozen hold judder)
@@ -199,6 +201,8 @@ vec2 rw_object_scale(vec2 sp, vec2 va)
 #endif
 )GLSL";
 		// W4-3b-D2 (near-dup D2): rw_cubic GLSL body is shared from VpComposed::CubicGlslClamped() (WarpSampler.h).
+		const char* const WARP_CUBIC_CLAMP_GLSL =
+			"vec4 rw_c(vec2 p){vec2 a=active_min+vec2(0.5);return rw_cubic(clamp(p,a,max(a,active_max-vec2(0.5))));}\n#define rw_cubic(p) rw_c(p)\n";
 
 		const char* const WARP_BODY = R"GLSL(
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -215,6 +219,10 @@ if (q.x < size.x && q.y < size.y) {
 #else
 #define STORE_DISP()
 #endif
+    if (any(lessThan(p, crop_min)) || any(greaterThanEqual(p, crop_max)) ||
+        any(lessThan(p, active_min)) || any(greaterThanEqual(p, active_max))) {
+        imageStore(dst, q, texelFetch(cached, q, 0)); STORE_DISP(); return;
+    }
 #ifdef PIXEL_TRUST
     // M6: the vector where the pixel comes from (two fixed-point steps),
     // blended with the hold by A's pixel weight there; a cut holds.
@@ -381,7 +389,7 @@ if (q.x < size.x && q.y < size.y) {
         }
 #endif
 #ifdef RW_FAST_OBJECTS
-        {
+        if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
             vec2 foD = has_vec ? d : vec2(0.0);
             int foMode = rw_fo_eval(sp, foD, foD);
             if (foMode != 0) {
@@ -880,7 +888,12 @@ if (b.x < size.x && b.y < size.y) {
 		const float targetH = std::fabs(g.targetCrop.y1 - g.targetCrop.y0);
 		const bool cropSized = std::fabs(targetW - static_cast<float>(w)) < 1.0f &&
 			std::fabs(targetH - static_cast<float>(h)) < 1.0f;
-		const float dstOrigin[2] = { cropSized ? 0.0f : g.targetCrop.x0, cropSized ? 0.0f : g.targetCrop.y0 };
+		const float dstOrigin[2] = { cropSized ? 0.0f : std::fmin(g.targetCrop.x0, g.targetCrop.x1),
+			cropSized ? 0.0f : std::fmin(g.targetCrop.y0, g.targetCrop.y1) };
+		const float cropMin[2] = { std::fmax(0.0f, std::fmin(static_cast<float>(w), dstOrigin[0])),
+			std::fmax(0.0f, std::fmin(static_cast<float>(h), dstOrigin[1])) };
+		const float cropMax[2] = { std::fmax(cropMin[0], std::fmin(static_cast<float>(w), dstOrigin[0] + (targetW > 0.0f ? targetW : static_cast<float>(w)))),
+			std::fmax(cropMin[1], std::fmin(static_cast<float>(h), dstOrigin[1] + (targetH > 0.0f ? targetH : static_cast<float>(h)))) };
 		const float srcOrigin[2] = { g.sourceCrop.x0, g.sourceCrop.y0 };
 		const float srcPerDst[2] = {
 			targetW > 0.0f ? (g.sourceCrop.x1 - g.sourceCrop.x0) / targetW : 1.0f,
@@ -898,14 +911,17 @@ if (b.x < size.x && b.y < size.y) {
 		const float featherPx = ms.holdFeatherPx;
 		const float taperTol = ms.matchTolerance;
 		const float taperSad = ms.taperSad > 0.0f ? ms.taperSad : 2.0f * ms.matchTolerance;
-		float holds[4][4] = {};
-		for (int i = 0; i < 4 && i < g.numHolds; ++i)
+		static const char* const kHoldNames[Geometry::kMaxHolds] = {
+			"hold0", "hold1", "hold2", "hold3", "hold4", "hold5", "hold6", "hold7"
+		};
+		float holds[Geometry::kMaxHolds][4] = {};
+		for (int i = 0; i < Geometry::kMaxHolds && i < g.numHolds; ++i)
 		{
 			const pl_rect2df& r = g.holds[i];
-			holds[i][0] = std::min(r.x0, r.x1);
-			holds[i][1] = std::min(r.y0, r.y1);
-			holds[i][2] = std::max(r.x0, r.x1);
-			holds[i][3] = std::max(r.y0, r.y1);
+			holds[i][0] = (std::min)(r.x0, r.x1);
+			holds[i][1] = (std::min)(r.y0, r.y1);
+			holds[i][2] = (std::max)(r.x0, r.x1);
+			holds[i][3] = (std::max)(r.y0, r.y1);
 		}
 		const pl_shader_var variables[14] = {
 			{ pl_var_vec2("dst_origin"), dstOrigin, true },
@@ -922,18 +938,46 @@ if (b.x < size.x && b.y < size.y) {
 			{ pl_var_float("feather_px"), &featherPx, true },
 			{ pl_var_float("taper_tol"), &taperTol, true },
 			{ pl_var_float("taper_sad"), &taperSad, true } };
+		float activeMin[2] = { cropMin[0], cropMin[1] }, activeMax[2] = { cropMax[0], cropMax[1] };
+		if (g.hasActiveSourceRect && std::isfinite(g.activeSourceRect.x0) && std::isfinite(g.activeSourceRect.y0) &&
+			std::isfinite(g.activeSourceRect.x1) && std::isfinite(g.activeSourceRect.y1) &&
+			std::fabs(srcPerDst[0]) > 1e-8f && std::fabs(srcPerDst[1]) > 1e-8f)
+		{
+			auto invA = [&](int a, float sT) -> float {
+				if (!g.nls.valid) return dstOrigin[a] + (sT - srcOrigin[a]) / srcPerDst[a];
+				double lo = cropMin[a], hi = cropMax[a];
+				auto ev = [&](double pV) {
+					double u = ((srcOrigin[a] + (pV - dstOrigin[a]) * srcPerDst[a]) - domain[a]) / domain[a + 2];
+					return domain[a] + std::fmax(0.0, std::fmin(1.0, NlsMaskMapping::MapCoordinate(
+						u, a ? g.nls.yScale : g.nls.xScale, g.nls.curve, g.nls.geometry,
+						a ? g.nls.yProtect : g.nls.xProtect))) * domain[a + 2];
+				};
+				const bool inc = ev(hi) >= ev(lo);
+				for (int it = 0; it < 22; ++it) { const double m = 0.5 * (lo + hi); if ((ev(m) < sT) == inc) lo = m; else hi = m; }
+				return static_cast<float>(0.5 * (lo + hi));
+			};
+			const float px0 = invA(0, g.activeSourceRect.x0), px1 = invA(0, g.activeSourceRect.x1);
+			const float py0 = invA(1, g.activeSourceRect.y0), py1 = invA(1, g.activeSourceRect.y1);
+			const float mx0 = std::fmax(cropMin[0], std::fmin(cropMax[0], std::fmin(px0, px1)));
+			const float mx1 = std::fmax(cropMin[0], std::fmin(cropMax[0], std::fmax(px0, px1)));
+			const float my0 = std::fmax(cropMin[1], std::fmin(cropMax[1], std::fmin(py0, py1)));
+			const float my1 = std::fmax(cropMin[1], std::fmin(cropMax[1], std::fmax(py0, py1)));
+			if (mx1 > mx0 && my1 > my0) { activeMin[0] = mx0; activeMin[1] = my0; activeMax[0] = mx1; activeMax[1] = my1; }
+		}
 		// The variables in use, in order (feather, then taper).
-		pl_shader_var used[64];   // 11 + feather 1 + taper 2 + holds 4 + object 1 + land 1 + step 1 + homography 5 + fastObjects 19
+		pl_shader_var used[64];   // 11 + bounds 4 + feather 1 + taper 2 + holds 8 + object 1 + land 1 + step 1 + homography 5 + fastObjects 19 = 53
 		int n = 0;
 		for (int i = 0; i < 11; ++i) used[n++] = variables[i];
+		used[n++] = { pl_var_vec2("crop_min"), cropMin, true };
+		used[n++] = { pl_var_vec2("crop_max"), cropMax, true };
+		used[n++] = { pl_var_vec2("active_min"), activeMin, true };
+		used[n++] = { pl_var_vec2("active_max"), activeMax, true };
 		if (ms.holdFeatherPx > 0.0f) used[n++] = variables[11];
 		if (ms.blockTaper) { used[n++] = variables[12]; used[n++] = variables[13]; }
 		if (g.numHolds > 0)
 		{
-			used[n++] = { pl_var_vec4("hold0"), holds[0], true };
-			used[n++] = { pl_var_vec4("hold1"), holds[1], true };
-			used[n++] = { pl_var_vec4("hold2"), holds[2], true };
-			used[n++] = { pl_var_vec4("hold3"), holds[3], true };
+			for (int i = 0; i < Geometry::kMaxHolds; ++i)
+				used[n++] = { pl_var_vec4(kHoldNames[i]), holds[i], true };
 		}
 		// Delta 14 R-B: object_strength, and the camera when given.
 		const float objectStrength = ms.objectStrength;
@@ -1004,21 +1048,31 @@ if (b.x < size.x && b.y < size.y) {
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
 		}
-		const int foCount = (g.numFastObjects > 0)
+		const int rawFoCount = (g.numFastObjects > 0)
 			? (std::min)(g.numFastObjects, Geometry::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound
-		const float foCountF = static_cast<float>(foCount);
 		float foPos[8][4] = {};
 		float foAxis[8][4] = {};
 		float foRad[2][4] = {};
+		int foCount = 0;
+		for (int i = 0; i < rawFoCount; ++i)
+		{
+			const Geometry::FastObjectWarpCapsule& c = g.fastObjects[static_cast<size_t>(i)];
+			if (!std::isfinite(c.p0X) || !std::isfinite(c.p0Y) ||
+				!std::isfinite(c.pShiftX) || !std::isfinite(c.pShiftY) ||
+				!std::isfinite(c.radiusPx) || !(c.radiusPx > 0.0f))
+				continue;
+			foPos[foCount][0] = c.p0X; foPos[foCount][1] = c.p0Y;
+			foPos[foCount][2] = c.pShiftX; foPos[foCount][3] = c.pShiftY;
+			foAxis[foCount][0] = std::isfinite(c.h0X) ? c.h0X : 0.0f;
+			foAxis[foCount][1] = std::isfinite(c.h0Y) ? c.h0Y : 0.0f;
+			foAxis[foCount][2] = std::isfinite(c.hShiftX) ? c.hShiftX : foAxis[foCount][0];
+			foAxis[foCount][3] = std::isfinite(c.hShiftY) ? c.hShiftY : foAxis[foCount][1];
+			foRad[foCount / 4][foCount % 4] = c.radiusPx;
+			++foCount;
+		}
+		const float foCountF = static_cast<float>(foCount);
 		if (foCount > 0)
 		{
-			for (int i = 0; i < foCount; ++i)
-			{
-				const Geometry::FastObjectWarpCapsule& c = g.fastObjects[static_cast<size_t>(i)];
-				foPos[i][0] = c.p0X; foPos[i][1] = c.p0Y; foPos[i][2] = c.pShiftX; foPos[i][3] = c.pShiftY;
-				foAxis[i][0] = c.h0X; foAxis[i][1] = c.h0Y; foAxis[i][2] = c.hShiftX; foAxis[i][3] = c.hShiftY;
-				foRad[i / 4][i % 4] = (std::max)(0.0f, c.radiusPx);
-			}
 			static const char* const kRwFoPosNames[8] = { "rw_fo_pos0", "rw_fo_pos1", "rw_fo_pos2", "rw_fo_pos3", "rw_fo_pos4", "rw_fo_pos5", "rw_fo_pos6", "rw_fo_pos7" };
 			static const char* const kRwFoAxisNames[8] = { "rw_fo_axis0", "rw_fo_axis1", "rw_fo_axis2", "rw_fo_axis3", "rw_fo_axis4", "rw_fo_axis5", "rw_fo_axis6", "rw_fo_axis7" };
 			used[n++] = { pl_var_float("rw_fo_count"), &foCountF, true };
@@ -1060,7 +1114,8 @@ if (b.x < size.x && b.y < size.y) {
 				(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
 				(foCount > 0 ? FAST_OBJECTS_RW_GLSL : "") +
 				WARP_FUNCTIONS_SOURCE_ONLY +
-				VpComposed::CubicGlslClamped();
+				VpComposed::CubicGlslClamped() +
+				WARP_CUBIC_CLAMP_GLSL;
 		});
 		if (!Compute(dispatch, "VideoProcessor de-judder: warp the rendered picture (6d)", header, WARP_BODY,
 			descriptors, numDesc, used, n, w, h))
@@ -1135,16 +1190,19 @@ if (b.x < size.x && b.y < size.y) {
 		// is left out (no FEATHER define).
 		Dejudder::Settings fieldSettings = ms;
 		fieldSettings.holdFeatherPx = 0.0f;
-		float holds[4][4] = {};
-		for (int i = 0; i < 4 && i < g.numHolds; ++i)
+		static const char* const kHoldNames[Geometry::kMaxHolds] = {
+			"hold0", "hold1", "hold2", "hold3", "hold4", "hold5", "hold6", "hold7"
+		};
+		float holds[Geometry::kMaxHolds][4] = {};
+		for (int i = 0; i < Geometry::kMaxHolds && i < g.numHolds; ++i)
 		{
 			const pl_rect2df& r = g.holds[i];
-			holds[i][0] = std::min(r.x0, r.x1);
-			holds[i][1] = std::min(r.y0, r.y1);
-			holds[i][2] = std::max(r.x0, r.x1);
-			holds[i][3] = std::max(r.y0, r.y1);
+			holds[i][0] = (std::min)(r.x0, r.x1);
+			holds[i][1] = (std::min)(r.y0, r.y1);
+			holds[i][2] = (std::max)(r.x0, r.x1);
+			holds[i][3] = (std::max)(r.y0, r.y1);
 		}
-		pl_shader_var used[28];
+		pl_shader_var used[32];
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -1166,10 +1224,8 @@ if (b.x < size.x && b.y < size.y) {
 		}
 		if (g.numHolds > 0)
 		{
-			used[n++] = { pl_var_vec4("hold0"), holds[0], true };
-			used[n++] = { pl_var_vec4("hold1"), holds[1], true };
-			used[n++] = { pl_var_vec4("hold2"), holds[2], true };
-			used[n++] = { pl_var_vec4("hold3"), holds[3], true };
+			for (int i = 0; i < Geometry::kMaxHolds; ++i)
+				used[n++] = { pl_var_vec4(kHoldNames[i]), holds[i], true };
 		}
 		// Delta 14 R-B: the extra's picture moved by the split vector, so its
 		// motion for the sigma-delta is the split vector too.
@@ -1239,6 +1295,112 @@ if (b.x < size.x && b.y < size.y) {
 		}
 		out = vectors;
 		return true;
+	}
+
+	void PopulateFastObjects(const FastObjects::FastObjectTrackSet* tracks, uint64_t expectedFrameIndex, float shift, Geometry& geo)
+	{
+		geo.numFastObjects = 0;
+		if (tracks == nullptr || !tracks->hasFrame || tracks->count == 0u)
+			return;
+		if (expectedFrameIndex != 0u && tracks->frameIndex != expectedFrameIndex)
+			return;
+		const uint32_t tn = (std::min)(tracks->count, FastObjects::kMaxTracksHardCap);   // VPV-FALLBACK none: array bound (count never exceeds fixed capacity)
+		int picked[Geometry::kMaxFastObjects];
+		int pickedCount = 0;
+		for (uint32_t ti = 0; ti < tn; ++ti)
+		{
+			const FastObjects::FastObjectTrack& trk = tracks->tracks[ti];
+			if (!FastObjects::IsMeasuredValid(trk))
+				continue;
+			if (!std::isfinite(trk.confidence) || !std::isfinite(trk.radiusPx) || !(trk.radiusPx >= 0.0f) ||
+				!std::isfinite(trk.cx) || !std::isfinite(trk.cy) || !std::isfinite(trk.vx) || !std::isfinite(trk.vy))
+				continue;
+			if (pickedCount < Geometry::kMaxFastObjects)
+			{
+				picked[pickedCount++] = static_cast<int>(ti);
+			}
+			else
+			{
+				int worst = 0;
+				for (int k = 1; k < Geometry::kMaxFastObjects; ++k)
+				{
+					if (tracks->tracks[picked[k]].confidence < tracks->tracks[picked[worst]].confidence)
+						worst = k;
+				}
+				if (trk.confidence > tracks->tracks[picked[worst]].confidence)
+					picked[worst] = static_cast<int>(ti);
+			}
+		}
+		std::sort(picked, picked + pickedCount, [&](int a, int b) {
+			return tracks->tracks[a].confidence != tracks->tracks[b].confidence
+				? tracks->tracks[a].confidence > tracks->tracks[b].confidence : a < b;
+		});
+		for (int k = 0; k < pickedCount; ++k)
+		{
+			const FastObjects::FastObjectTrack& trk = tracks->tracks[picked[k]];
+			float px = 0.0f, py = 0.0f;
+			FastObjects::EvaluateTrackPosition(trk, shift, px, py);
+			if (!std::isfinite(px) || !std::isfinite(py))
+				continue;
+			Geometry::FastObjectWarpCapsule cap{};
+			cap.p0X = trk.cx;
+			cap.p0Y = trk.cy;
+			cap.pShiftX = px;
+			cap.pShiftY = py;
+			cap.radiusPx = (std::max)(trk.radiusPx, 1.0f);
+			const bool twoLeg = (trk.type == FastObjects::TrajectoryType::Impulse && trk.hasImpulse &&
+				trk.impulseTau > 1e-4f && trk.impulseTau < 1.0f - 1e-4f &&
+				std::isfinite(trk.impulseX) && std::isfinite(trk.impulseY));
+			const bool hasValidNextStreak = trk.hasNextStreak &&
+				std::isfinite(trk.nextStreakLenPx) && trk.nextStreakLenPx > cap.radiusPx &&
+				std::isfinite(trk.nextStreakAngleRad);
+			if (std::isfinite(trk.streakLenPx) && trk.streakLenPx > cap.radiusPx && std::isfinite(trk.streakAngleRad))
+			{
+				const float halfChord = 0.5f * trk.streakLenPx;
+				cap.h0X = halfChord * std::cos(trk.streakAngleRad);
+				cap.h0Y = halfChord * std::sin(trk.streakAngleRad);
+				const bool curvedOrBounce = twoLeg ||
+					trk.type == FastObjects::TrajectoryType::Ballistic ||
+					(std::isfinite(trk.ax) && std::fabs(trk.ax) > 1e-6f) ||
+					(std::isfinite(trk.ay) && std::fabs(trk.ay) > 1e-6f);
+				if (twoLeg && shift > trk.impulseTau && hasValidNextStreak)
+				{
+					const float halfChord1 = 0.5f * trk.nextStreakLenPx;
+					cap.hShiftX = halfChord1 * std::cos(trk.nextStreakAngleRad);
+					cap.hShiftY = halfChord1 * std::sin(trk.nextStreakAngleRad);
+				}
+				else if (curvedOrBounce)
+				{
+					const float eps = 1e-2f;
+					float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
+					FastObjects::EvaluateTrackPosition(trk, (std::max)(0.0f, shift - eps), xm, ym);
+					FastObjects::EvaluateTrackPosition(trk, (std::min)(1.0f, shift + eps), xp, yp);
+					const float tLen = std::hypot(xp - xm, yp - ym);
+					if (tLen > 1e-4f)
+					{
+						cap.hShiftX = halfChord * ((xp - xm) / tLen);
+						cap.hShiftY = halfChord * ((yp - ym) / tLen);
+					}
+					else
+					{
+						cap.hShiftX = cap.h0X;
+						cap.hShiftY = cap.h0Y;
+					}
+				}
+				else
+				{
+					cap.hShiftX = cap.h0X;
+					cap.hShiftY = cap.h0Y;
+				}
+			}
+			else if (twoLeg && shift > trk.impulseTau && hasValidNextStreak)
+			{
+				const float halfChord1 = 0.5f * trk.nextStreakLenPx;
+				cap.hShiftX = halfChord1 * std::cos(trk.nextStreakAngleRad);
+				cap.hShiftY = halfChord1 * std::sin(trk.nextStreakAngleRad);
+			}
+			geo.fastObjects[static_cast<size_t>(geo.numFastObjects++)] = cap;
+		}
 	}
 
 	pl_frame Frame(pl_tex tex, const pl_color_repr& repr, const pl_color_space& color)

@@ -271,6 +271,21 @@ namespace CameraModel
 			return count;
 		}
 
+		bool FitFieldWeighted(const Field& f, double prec, ModelType type, const Sample* s, int count, Params& out)
+		{
+			if (type == ModelType::Rotation3D)
+			{
+				if (s == nullptr || count < MinimalCount(ModelType::Rotation3D))
+					return false;
+				double fisherCond = 0.0;
+				if (!FitRotation3DWeighted(s, count, (std::max)(256.0, f.diag), prec,
+					static_cast<double>(f.pic.Width()), static_cast<double>(f.pic.Height()), out, &fisherCond))
+					return false;
+				return fisherCond >= 0.01;
+			}
+			return FitWeighted(type, s, count, f.halfDiag, out);
+		}
+
 		// IRLS refinement of p (its own type) under an explicit absolute threshold and vector precision (Refine passes f's own; the
 		// object layer passes the floor, so the camera layer's samples inside a raised band do not keep pulling it).
 		// True when at least one iteration was accepted.
@@ -289,7 +304,7 @@ namespace CameraModel
 				if (static_cast<int>(buf.size()) < MinimalCount(p.type))
 					break;
 				Params q;
-				if (!FitWeighted(p.type, buf.data(), static_cast<int>(buf.size()), f.halfDiag, q))
+				if (!FitFieldWeighted(f, prec, p.type, buf.data(), static_cast<int>(buf.size()), q))
 					break;
 				q.type = p.type;
 				if (IsDegenerate(q, f.pic))
@@ -327,7 +342,7 @@ namespace CameraModel
 				if (static_cast<int>(buf.size()) < MinimalCount(p.type))
 					break;
 				Params q;
-				if (!FitWeighted(p.type, buf.data(), static_cast<int>(buf.size()), f.halfDiag, q))
+				if (!FitFieldWeighted(f, prec, p.type, buf.data(), static_cast<int>(buf.size()), q))
 					break;
 				q.type = p.type;
 				if (IsDegenerate(q, f.pic))
@@ -357,7 +372,7 @@ namespace CameraModel
 			switch (t)
 			{
 			case ModelType::Translation: return 2;
-			case ModelType::Rotation3D: return 3;
+			case ModelType::Rotation3D: return 4;
 			case ModelType::Similarity: return 4;
 			case ModelType::Affine: return 6;
 			case ModelType::Homography: return 8;
@@ -455,7 +470,7 @@ namespace CameraModel
 		BendRejectKind IsStepBendUpgradeAt(const Field& f, double absThr, double prec, const Config& c,
 			const std::vector<Sample>& samples, const Params& pHigh, const Params& pLow, int irls)
 		{
-			if (pHigh.type != ModelType::Similarity && pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
+			if (pHigh.type != ModelType::Rotation3D && pHigh.type != ModelType::Similarity && pHigh.type != ModelType::Affine && pHigh.type != ModelType::Homography)
 				return BendRejectKind::None;
 			if (samples.size() < 4u || !(prec > 0.0) || !(absThr > 0.0))
 				return BendRejectKind::None;
@@ -887,11 +902,15 @@ namespace CameraModel
 			std::vector<float> bestTrust(static_cast<size_t>(cells), 0.0f);
 			std::vector<float> preRingTrust;
 			std::vector<float> preTrusted;
+			std::vector<int> cellWaterCount;
+			std::vector<int> cellRigidCount;
 			int ringX = 0, ringY = 0;
 			if (haveWaterMask)
 			{
 				preRingTrust.assign(static_cast<size_t>(cells), 0.0f);
 				preTrusted.assign(static_cast<size_t>(cells), 0.0f);
+				cellWaterCount.assign(static_cast<size_t>(cells), 0);
+				cellRigidCount.assign(static_cast<size_t>(cells), 0);
 				ringX = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (bx1 - bx0))));
 				ringY = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (by1 - by0))));
 			}
@@ -943,8 +962,17 @@ namespace CameraModel
 							}
 						}
 					}
-					if (waterRow != nullptr && waterRow[bx] != 0)
-						continue;                              // CE-WATER-C1: skip incoherent water block during sampling
+					if (waterRow != nullptr)
+					{
+						if (waterRow[bx] != 0)
+						{
+							++cellWaterCount[static_cast<size_t>(ci)];
+							continue;                          // CE-WATER-C1: skip incoherent water block during sampling
+						}
+						const int bChk = rowBase + bx;
+						if (FiniteF(tr) && FiniteF(in.fwdX[bChk]) && FiniteF(in.fwdY[bChk]))
+							++cellRigidCount[static_cast<size_t>(ci)];
+					}
 					// Validity (finite trust and vector) is tested only for a block that would win its cell;
 					// an invalid block never wins, so the chosen samples are the same as testing every block.
 					if ((bestP[ci] < 0 || tr > bestT[ci]) && FiniteF(tr))
@@ -970,6 +998,8 @@ namespace CameraModel
 			{
 				const int b = best[static_cast<size_t>(ci)];
 				if (b < 0)
+					continue;
+				if (haveWaterMask && cellWaterCount[static_cast<size_t>(ci)] > 3 * cellRigidCount[static_cast<size_t>(ci)])
 					continue;
 				const int bx = b % in.gridW, by = b / in.gridW;
 				Sample s;
@@ -1066,7 +1096,7 @@ namespace CameraModel
 		// approximation over the four picture corners + picture centre (0 for Translation / Similarity).
 		double ComputeShearEnergy(const Params& model, const Rect& pic)
 		{
-			if ((model.type != ModelType::Affine && model.type != ModelType::Homography) || pic.Empty())
+			if ((model.type != ModelType::Rotation3D && model.type != ModelType::Affine && model.type != ModelType::Homography) || pic.Empty())
 				return 0.0;
 			SimilarityRates rates;
 			if (!ToSimilarity(model, pic, 1.0, rates))
@@ -1256,18 +1286,25 @@ namespace CameraModel
 			// leverage cannot swing corners under 6-DOF Affine or 8-DOF Homography; when even the major axis spans < 1/absThresholdSigmas
 			// of the picture (lambdaMax < (1/3) / absThresholdSigmas^2 = 1/27), cap at 2-DOF Translation.
 			ModelType ladderMax = maxModel;
-			if (c.waterBlockExclude)
+			bool blockProjectiveNarrowBand = false;
 			{
-				const double sig = std::max(1.0, c.absThresholdSigmas);
+				const double sig = (std::max)(1.0, c.absThresholdSigmas);
 				const double minRatio = 1.0 / (sig * sig);
 				const double minMajorVar = minRatio / 3.0;
 				const SpatialSpread sp = ComputeSpatialSpread(wbuf, f.pic);
-				if (sp.lambdaMax < minMajorVar)
-					ladderMax = std::min(ladderMax, ModelType::Translation);
-				else if (sp.ratio < minRatio)
-					ladderMax = std::min(ladderMax, ModelType::Similarity);
+				if (sp.lambdaMax < minMajorVar || sp.ratio < minMajorVar)
+				{
+					ladderMax = (std::min)(ladderMax, ModelType::Translation);
+					blockProjectiveNarrowBand = true;
+				}
+				else if (c.waterBlockExclude && sp.ratio < minRatio)
+				{
+					ladderMax = (std::min)(ladderMax, ModelType::Similarity);
+					blockProjectiveNarrowBand = true;
+				}
 			}
-			const bool runEarly = earlyExit && w.type <= ladderMax;
+			const bool runEarly = earlyExit && w.type <= ladderMax
+				&& !(blockProjectiveNarrowBand && w.type == ModelType::Rotation3D);
 
 			static const ModelType kAll[5] = { ModelType::Translation, ModelType::Rotation3D, ModelType::Similarity, ModelType::Affine, ModelType::Homography };
 			Params chosen;
@@ -1287,7 +1324,7 @@ namespace CameraModel
 				chosen = w;
 				chosenCost = supportCost(w);
 				haveChosen = true;
-				if (w.type <= ModelType::Similarity)
+				if (w.type == ModelType::Translation || w.type == ModelType::Similarity)
 				{
 					chosenRigid = w;
 					haveRigid = true;
@@ -1298,6 +1335,8 @@ namespace CameraModel
 				const ModelType ty = kAll[ti];
 				if (ty > ladderMax)
 					break;
+				if (ty == ModelType::Rotation3D && (blockProjectiveNarrowBand || (quadrants < 2 && haveChosen)))
+					continue;
 				if (ty == ModelType::Affine && quadrants < 2 && haveChosen)
 					continue;
 				if (ty == ModelType::Homography && quadrants < 3 && haveChosen)
@@ -1305,14 +1344,17 @@ namespace CameraModel
 				Params p;
 				bool haveP = false;
 				if (static_cast<int>(wbuf.size()) >= MinimalCount(ty) &&
-					FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, p))
+					FitFieldWeighted(f, f.prec, ty, wbuf.data(), static_cast<int>(wbuf.size()), p))
 				{
 					p.type = ty;
 					if (!IsDegenerate(p, f.pic))
 					{
+						const Params pPre = p;
+						const double cPre = supportCost(pPre);
+						haveP = true;
 						RefineInBand(f, f.s, p, irls, refineScratch);
-						if (!IsDegenerate(p, f.pic))
-							haveP = true;
+						if (IsDegenerate(p, f.pic) || (ty >= ModelType::Affine && supportCost(p) > cPre))
+							p = pPre;
 					}
 				}
 				// When `w` was a higher-DOF bent compromise spanning two disjoint motion layers, FitWeighted(Translation, wbuf)
@@ -1354,7 +1396,7 @@ namespace CameraModel
 					chosen = p;
 					chosenCost = cost;
 					haveChosen = true;
-					if (ti <= 1)
+					if (ty == ModelType::Translation || ty == ModelType::Similarity)
 					{
 						chosenRigid = p;
 						haveRigid = true;
@@ -1365,8 +1407,8 @@ namespace CameraModel
 				const double drop = (chosenCost - cost) / std::max(chosenCost, tiny);
 				if (drop > c.complexityPenaltyPerParam * extra)
 				{
-					// Mechanism 3A + 3.2-B3: verify Similarity/Affine/Homography upgrades anchored to the rigid baseline.
-					if (ty >= ModelType::Similarity)
+					// Mechanism 3A + 3.2-B3: verify Rotation3D/Similarity/Affine/Homography upgrades anchored to the rigid baseline.
+					if (ty >= ModelType::Rotation3D)
 					{
 						const BendRejectKind rej = IsStepBendUpgrade(f, c, f.s, p, haveRigid ? chosenRigid : chosen, irls);
 						if (rej != BendRejectKind::None)
@@ -1378,11 +1420,14 @@ namespace CameraModel
 					}
 					// If a higher-DOF model (e.g. true planar Homography) genuinely passes the bend check, any earlier
 					// intermediate Affine rejection was merely under-parameterisation, not a blocked bend.
-					localBendStepRej = 0;
-					localBendHingeRej = 0;
+					if (ty >= ModelType::Affine)
+					{
+						localBendStepRej = 0;
+						localBendHingeRej = 0;
+					}
 					chosen = p;
 					chosenCost = cost;
-					if (ti <= 1)
+					if (ty == ModelType::Translation || ty == ModelType::Similarity)
 					{
 						chosenRigid = p;
 						haveRigid = true;
@@ -1399,10 +1444,12 @@ namespace CameraModel
 			// higher one does not earn its extra parameters under the same complexity-penalty test.
 			if (c.stepDownOnEarlyExit && runEarly && haveChosen && chosen.type == w.type && chosen.type > ModelType::Translation)
 			{
-				const ModelType lowerTy = kAll[static_cast<int>(chosen.type) - static_cast<int>(ModelType::Translation) - 1];
+				ModelType lowerTy = kAll[static_cast<int>(chosen.type) - static_cast<int>(ModelType::Translation) - 1];
+				if (lowerTy == ModelType::Rotation3D && (blockProjectiveNarrowBand || quadrants < 2))
+					lowerTy = ModelType::Translation;
 				Params lp;
 				if (static_cast<int>(wbuf.size()) >= MinimalCount(lowerTy) &&
-					FitWeighted(lowerTy, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, lp))
+					FitFieldWeighted(f, f.prec, lowerTy, wbuf.data(), static_cast<int>(wbuf.size()), lp))
 				{
 					lp.type = lowerTy;
 					if (!IsDegenerate(lp, f.pic))
@@ -1422,21 +1469,22 @@ namespace CameraModel
 				}
 			}
 			// Mechanism 2C + 3A: guard inherited early-exit Similarity/Affine/Homography models against step/hinge bends (union inliers).
-			if (runEarly && haveChosen && chosen.type >= ModelType::Similarity)
+			if (runEarly && haveChosen && chosen.type >= ModelType::Rotation3D)
 			{
 				Params rigid;
 				bool haveRigid = false;
 				double rigidCost = 0.0;
-				const int maxRigidIdx = (chosen.type == ModelType::Similarity) ? 1 : 2;
-				for (int ti = 0; ti <= maxRigidIdx; ++ti)
+				static const ModelType kRigid[2] = { ModelType::Translation, ModelType::Similarity };
+				const int maxRigidIdx = (chosen.type == ModelType::Similarity || chosen.type == ModelType::Rotation3D) ? 0 : 1;
+				for (int ri = 0; ri <= maxRigidIdx; ++ri)
 				{
-					const ModelType ty = kAll[ti];
+					const ModelType ty = kRigid[ri];
 					if (ty > ladderMax)
 						break;
 					Params rp;
 					bool haveRp = false;
 					if (static_cast<int>(wbuf.size()) >= MinimalCount(ty)
-						&& FitWeighted(ty, wbuf.data(), static_cast<int>(wbuf.size()), f.halfDiag, rp))
+						&& FitFieldWeighted(f, f.prec, ty, wbuf.data(), static_cast<int>(wbuf.size()), rp))
 					{
 						rp.type = ty;
 						if (!IsDegenerate(rp, f.pic))
@@ -1878,11 +1926,12 @@ namespace CameraModel
 			mask.gridW = in.gridW;
 			mask.gridH = in.gridH;
 			mask.blockSize = in.blockSize;
+			F.m_photometric.SetFadePrior(in.fade, in.fadeGain, in.fadeOffset);
 			RefineResult raw;
 			if (!pi->refineHook || !pi->refineHook(model, lv, in.picture, mask, raw))
 				raw = F.m_photometric.Refine(model, lv, in.picture, mask);
 			// The one call site of the verdict unit (plan lead20 W3, CE-WATER-C3).
-			const RefineResult r = PhotometricVerdict(model, raw, f.prec, disagreedOut);
+			const RefineResult r = PhotometricVerdict(model, raw, f.prec, disagreedOut, in.fade);
 			pi->result = r;
 			if (r.status == RefineStatus::Refined)
 			{
@@ -2832,6 +2881,7 @@ namespace CameraModel
 									std::vector<Sample> seedSet, inlSet;
 									seedSet.reserve(pool.size());
 									inlSet.reserve(pool.size());
+									uint64_t lStep = 0, lHinge = 0;
 									for (int ui = 0; ui < 2; ++ui)
 									{
 										const ModelType ty = kUpgrades[ui];
@@ -2890,7 +2940,7 @@ namespace CameraModel
 										else if (static_cast<int>(pool.size()) >= kk)
 										{
 											// Mechanism 2B: deterministic 24-draw minimal-sample RANSAC seed pass on `pool`.
-											SplitMix64 rUp(layerSeed ^ (static_cast<uint64_t>(ty) * 0x9E3779B97F4A7C15ull));
+											SplitMix64 rUp(layerSeed ^ (static_cast<uint64_t>(ui + 3) * 0x9E3779B97F4A7C15ull));
 											const uint32_t poolN = static_cast<uint32_t>(pool.size());
 											Params bestMp;
 											bool haveMp = false;
@@ -2980,13 +3030,14 @@ namespace CameraModel
 										const BendRejectKind rej = IsStepBendUpgradeAt(f, tL, sigmaL, c, pool, cand, baseLayer, irls);
 										if (rej != BendRejectKind::None)
 										{
-											if (rej == BendRejectKind::Hinge) ++F.m_bendHingeRejected;
-											else ++F.m_bendStepRejected;
+											if (rej == BendRejectKind::Hinge) ++lHinge; else ++lStep;
 											continue;
 										}
+										lStep = lHinge = 0;
 										best = cand;
 										bestCost = candCost;
 									}
+									F.m_bendStepRejected += lStep; F.m_bendHingeRejected += lHinge;
 									return best;
 								};
 								const Params upA = upgradeLayer(la, lb, &cdA.model, notB, sa, sigmaA, tA, seed ^ 0x1111222233334444ull);
@@ -3261,6 +3312,8 @@ namespace CameraModel
 											ty = ModelType::Affine;
 										if (ty == ModelType::Affine && quads < 2)
 											ty = ModelType::Similarity;
+										if (ty == ModelType::Rotation3D && quads < 2)
+											ty = ModelType::Translation;
 										// Safe fallback down the ladder if a higher-DOF fit fails or is degenerate (HIGH #3).
 										bool fitted = false;
 										Params cur;
@@ -3268,8 +3321,10 @@ namespace CameraModel
 										for (; curIdx >= 0; --curIdx)
 										{
 											const ModelType tryTy = kStepLadder[curIdx];
+											if (tryTy == ModelType::Rotation3D && quads < 2)
+												continue;
 											if (static_cast<int>(set.size()) >= MinimalCount(tryTy)
-												&& FitWeighted(tryTy, set.data(), static_cast<int>(set.size()), f.halfDiag, cur)
+												&& FitFieldWeighted(f, layerSig, tryTy, set.data(), static_cast<int>(set.size()), cur)
 												&& !IsDegenerate(cur, f.pic))
 											{
 												cur.type = tryTy;
@@ -3301,11 +3356,13 @@ namespace CameraModel
 											while (cur.type > ModelType::Translation)
 											{
 												const int idx = static_cast<int>(cur.type) - static_cast<int>(ModelType::Translation);
-												const ModelType lowerTy = kStepLadder[idx - 1];
+												ModelType lowerTy = kStepLadder[idx - 1];
+												if (lowerTy == ModelType::Rotation3D && quads < 2)
+													lowerTy = ModelType::Translation;
 												if (static_cast<int>(set.size()) < MinimalCount(lowerTy))
 													break;
 												Params lowerModel;
-												if (!FitWeighted(lowerTy, set.data(), static_cast<int>(set.size()), f.halfDiag, lowerModel)
+												if (!FitFieldWeighted(f, layerSig, lowerTy, set.data(), static_cast<int>(set.size()), lowerModel)
 													|| IsDegenerate(lowerModel, f.pic))
 													break;
 												lowerModel.type = lowerTy;
@@ -3368,6 +3425,8 @@ namespace CameraModel
 											objTy = ModelType::Affine;
 										if (objTy == ModelType::Affine && objSetQuads < 2)
 											objTy = ModelType::Similarity;
+										if (objTy == ModelType::Rotation3D && objSetQuads < 2)
+											objTy = ModelType::Translation;
 										bool objFloorOk = false;
 										if (static_cast<int>(objSet.size()) >= MinimalCount(objTy))
 										{
@@ -3776,10 +3835,12 @@ namespace CameraModel
 				const double sig = std::max(1.0, c.absThresholdSigmas);
 				const double minMajorVar = 1.0 / (3.0 * sig * sig);
 				const double postWaterInlierShare = f.trustSum > 0.0 ? (inlMass / f.trustSum) : 0.0;
+				const double preWaterInlierShare = f.preWaterTrustedMass > 0.0 ? (inlMass / f.preWaterTrustedMass) : postWaterInlierShare;
 				const int minStatInliers = std::max(1, MinimalCount(rec.params.type)) * static_cast<int>(std::lround(sig * sig));
 				const bool oppositeBorderSpan = (touchL && touchR) || (touchT && touchB);
 				const SpatialSpread inlSpread = ComputeSpatialSpread(f.s, f.pic, &cam->inl);
 				if (rigidQuadrants < 2 || !oppositeBorderSpan || postWaterInlierShare < (2.0 * c.inlierShareLo)
+					|| (f.preWaterTrustedMass > 0.0 && preWaterInlierShare < (0.5 * c.inlierShareLo))
 					|| inlCount < minStatInliers || inlSpread.lambdaMax < minMajorVar)
 				{
 					rec.reason = Reason::Ambiguous;
@@ -4194,9 +4255,10 @@ namespace CameraModel
 							s[i].dy = 0.5 * (ay + by);
 							s[i].w = 1;
 						}
-						const ModelType ty = (pre.type > nextP.type) ? pre.type : nextP.type;
+						const ModelType ty = PromoteComposedModelType(pre.type, nextP.type);
 						Params br;
 						bool ok = ty != ModelType::None && FitWeighted(ty, s, 4, 0.5 * std::sqrt(4 * hw * hw + 4 * hh * hh), br);
+						if (!ok && ty == ModelType::Homography) ok = SolveMinimal(ModelType::Homography, s, 4, br);
 						br.type = ty;
 						if (ok && !IsDegenerate(br, in.picture))
 						{

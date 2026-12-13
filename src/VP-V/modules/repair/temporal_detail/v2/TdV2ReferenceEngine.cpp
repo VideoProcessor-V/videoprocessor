@@ -761,20 +761,25 @@ namespace TdV2
 		return out;
 	}
 
-	std::vector<FocusCellInfo> EvaluateFocusGuardStandIn(
-		const ThreeBandPlanes& curBands,
-		const std::vector<ThreeBandPlanes>& refBands,
-		const ActiveRect& active,
-		int cellsW,
-		int cellsH,
-		int cellPx,
-		int sourceBits,
-		double stepTotalVar,
-		const std::vector<uint8_t>* explicitFocusChangeCells,
-		StandInRegistry* standIns,
-		const std::vector<uint8_t>* explicitDefocusedCells,
-		const std::vector<double>* cellStepScales)
+	namespace
 	{
+		std::vector<FocusCellInfo> EvaluateFocusGuardStandInImpl(
+			const ThreeBandPlanes& curBands,
+			const std::vector<ThreeBandPlanes>& refBands,
+			const ActiveRect& active,
+			int cellsW,
+			int cellsH,
+			int cellPx,
+			int sourceBits,
+			double stepTotalVar,
+			const std::vector<uint8_t>* explicitFocusChangeCells,
+			StandInRegistry* standIns,
+			const std::vector<uint8_t>* explicitDefocusedCells,
+			const std::vector<double>* cellStepScales,
+			const std::vector<const std::vector<double>*>* refMotionVx,
+			const std::vector<const std::vector<double>*>* refMotionVy,
+			bool bilinearWarp)
+		{
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::FocusMapK32);
 
@@ -852,7 +857,7 @@ namespace TdV2
 						cellScale = sv < kCellStepScaleMin ? kCellStepScaleMin : (sv > kCellStepScaleMax ? kCellStepScaleMax : sv);
 				}
 				const double cellStepScaleSq = cellScale * cellScale;
-				const double cellStepNoiseVar = stepNoiseVar * cellStepScaleSq;
+				const double cellStepNoiseVar = (stepNoiseVar > 0.0 ? effNoiseVar : 0.0) * cellStepScaleSq;
 				const double cellStructureFloor = structureFloor * cellStepScaleSq;
 				// Exact 3-sigma M-band Parseval passband bound (decoupled from TD-U3 pixelBoundKappa):
 				// any M-band RMS drop <= 3 * sqrt(cellStepNoiseVar) * ||H_M||_inf can arise from lawful B-frame quantization!
@@ -892,17 +897,30 @@ namespace TdV2
 					double refEnergy = 0.0, refM2 = 0.0;
 					const double refF = cellFocusRatio(refBands[rk], cx, cy, refEnergy, refM2);
 					const double refM3 = (std::max)(0.0, refEnergy - refM2);
-					const double cleanRefM2 = (std::max)(0.0, refM2 - baseQuantVar * focusGains.mid);
+					double betaM = 1.0;
+					if (refMotionVx != nullptr && refMotionVy != nullptr &&
+					    rk < refMotionVx->size() && rk < refMotionVy->size() &&
+					    (*refMotionVx)[rk] != nullptr && (*refMotionVy)[rk] != nullptr &&
+					    idx < (*refMotionVx)[rk]->size() && idx < (*refMotionVy)[rk]->size())
+					{
+						betaM = BandWarpVarianceGain(1, bilinearWarp, (*(*refMotionVx)[rk])[idx], (*(*refMotionVy)[rk])[idx]);
+					}
+					const double cleanRefM2Raw = (std::max)(0.0, refM2 - baseQuantVar * focusGains.mid * betaM);
+					const double cleanRefM2Deb = cleanRefM2Raw / (std::max)(0.05, betaM);
 					const double cleanRefM3 = (std::max)(0.0, refM3 - baseQuantVar * focusGains.d3);
-					const double refFDebiased = (cleanRefM2 + cleanRefM3 > kEngineNumFloor)
-						? (cleanRefM2 / (cleanRefM2 + cleanRefM3 + kEngineNumFloor))
+					const double refFDebiasedRaw = (cleanRefM2Raw + cleanRefM3 > kEngineNumFloor)
+						? (cleanRefM2Raw / (cleanRefM2Raw + cleanRefM3 + kEngineNumFloor))
 						: refF;
+					const double refFDebiased = (cleanRefM2Deb + cleanRefM3 > kEngineNumFloor)
+						? (cleanRefM2Deb / (cleanRefM2Deb + cleanRefM3 + kEngineNumFloor))
+						: refF;
+					const double refM2Deb = baseQuantVar * focusGains.mid + cleanRefM2Deb;
 					info[idx].refFDebiased[rk] = refFDebiased;
-					info[idx].refEnergy[rk] = refEnergy;
-					info[idx].refM2[rk] = refM2;
+					info[idx].refEnergy[rk] = refM2Deb + refM3;
+					info[idx].refM2[rk] = refM2Deb;
 					if (!info[idx].focusChange &&
 					    refEnergy > cellStructureFloor && curM2 < refM2 && curFDebiased < fSharp &&
-					    (refFDebiased - curFDebiased) > fShiftDelta &&
+					    (refFDebiasedRaw - curFDebiased) > fShiftDelta &&
 					    (std::sqrt(refM2) - std::sqrt(curM2)) > quantMidRmsBound)
 					{
 						info[idx].focusChange = true;
@@ -911,6 +929,27 @@ namespace TdV2
 			}
 		}
 		return info;
+		}
+	}
+
+	std::vector<FocusCellInfo> EvaluateFocusGuardStandIn(
+		const ThreeBandPlanes& curBands,
+		const std::vector<ThreeBandPlanes>& refBands,
+		const ActiveRect& active,
+		int cellsW,
+		int cellsH,
+		int cellPx,
+		int sourceBits,
+		double stepTotalVar,
+		const std::vector<uint8_t>* explicitFocusChangeCells,
+		StandInRegistry* standIns,
+		const std::vector<uint8_t>* explicitDefocusedCells,
+		const std::vector<double>* cellStepScales)
+	{
+		return EvaluateFocusGuardStandInImpl(
+			curBands, refBands, active, cellsW, cellsH, cellPx, sourceBits, stepTotalVar,
+			explicitFocusChangeCells, standIns, explicitDefocusedCells, cellStepScales,
+			nullptr, nullptr, false);
 	}
 
 	double SpatialBilinearHuberWeight(
@@ -1086,7 +1125,7 @@ namespace TdV2
 		const double s11 = tx * ty;
 
 		const double baseQuantSigma = std::sqrt((kDefaultStepPriorLsb * kDefaultStepPriorLsb) / 12.0);
-		const double effQuantFloor = (std::isfinite(quantSigmaFloor) && quantSigmaFloor > baseQuantSigma)
+		const double effQuantFloor = (std::isfinite(quantSigmaFloor) && quantSigmaFloor > 0.0)
 			? quantSigmaFloor
 			: baseQuantSigma;
 
@@ -2144,14 +2183,23 @@ namespace TdV2
 		}
 
 		// Evaluate physics-derived frequency-split focus guard across all aligned references.
+		const bool useBilinWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
 		std::vector<ThreeBandPlanes> refBandList;
+		std::vector<const std::vector<double>*> refMvXPtrs, refMvYPtrs;
 		refBandList.reserve(refs.size());
+		refMvXPtrs.reserve(refs.size());
+		refMvYPtrs.reserve(refs.size());
 		for (const auto& wr : refs)
+		{
 			refBandList.push_back(wr.bands);
-		const auto focusCells = EvaluateFocusGuardStandIn(
+			refMvXPtrs.push_back(&wr.motionVx);
+			refMvYPtrs.push_back(&wr.motionVy);
+		}
+		const auto focusCells = EvaluateFocusGuardStandInImpl(
 			curBands, refBandList, active, res.cellsW, res.cellsH, cellPx, cfg_.sourceBits,
 			a2Stats.valid ? a2Stats.totalVar : 0.0,
-			in.explicitFocusChangeCells, standIns, in.explicitDefocusedCells, &cellStepScales);
+			in.explicitFocusChangeCells, standIns, in.explicitDefocusedCells, &cellStepScales,
+			&refMvXPtrs, &refMvYPtrs, useBilinWarp);
 
 		const int K = static_cast<int>(refs.size());
 		std::array<std::array<std::vector<double>, kMaxBlendRefs>, 3> cellW;
@@ -2936,13 +2984,15 @@ namespace TdV2
 						{
 							cm.hasIndependentPartner[k] = true;
 							double subpixelBias = 0.0;
-							if (cfg_.enableSubpixelHAttenuationDebias && b == 2 &&
+							if (cfg_.enableSubpixelHAttenuationDebias && b >= 1 &&
 							    cIdx < refs[k].motionVx.size() && cIdx < refs[partner].motionVx.size())
 							{
-								subpixelBias = ComputeSubpixelHAttenuationBias(
+								const double curBandVar2a = (b == 1) ? curMVar : curHVar;
+								subpixelBias = ComputeSubpixelBandAttenuationBias(
+									b, useBilinWarp,
 									refs[k].motionVx[cIdx], refs[k].motionVy[cIdx],
 									refs[partner].motionVx[cIdx], refs[partner].motionVy[cIdx],
-									curHVar, effRetainedGrainVar2a * bandTransfer[2] * psdScale);
+									curBandVar2a, effRetainedGrainVar2a * bandTransfer[b] * psdScale);
 							}
 							const double grainTerm = (std::max)(0.0, effRetainedGrainVar2a) * bandTransfer[b] * (std::max)(0.0, psdScale);
 							const double rawIv = cm.C[k][partner] - grainTerm - (std::max)(0.0, subpixelBias);
@@ -2968,26 +3018,31 @@ namespace TdV2
 							double cleanCurE2a = 0.0;
 							double cleanRefE2a = 0.0;
 							bool blurrierRef2a = refBlurrierM2a[k];
+							const double mvXk2a = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
+							const double mvYk2a = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
 							if (b == 1)
 							{
+								const double warpGainM2a = BandWarpVarianceGain(1, useBilinWarp, mvXk2a, mvYk2a);
+								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a);
 								cleanCurE2a = (std::max)(0.0, curMVar - grainTerm);
 								cleanRefE2a = (std::max)(0.0, cellRefMidE[k][cIdx] - grainTerm);
 								const double gTermH2a = (std::max)(0.0, effRetainedGrainVar2a) * bandTransfer[2] * (std::max)(0.0, in.psdShape.ForBand(2));
-								bool hAlsoAtten2a = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH2a) < (std::max)(0.0, curHVar - gTermH2a));
+								bool hAlsoAtten2a = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH2a) < warpGainH2a * (std::max)(0.0, curHVar - gTermH2a));
 								if (cfg_.enableAsymmetricBlindC && !hAlsoAtten2a)
 								{
 									const double qMarginH2a = effBlurNoise2a * bandTransfer[2] * csVal2a * csVal2a;
-									hAlsoAtten2a = (((cellRefFineE[k][cIdx] - curHVar) - cellOwnDiagH[cIdx][k]) <= qMarginH2a);
+									hAlsoAtten2a = (((cellRefFineE[k][cIdx] - warpGainH2a * curHVar) - cellOwnDiagH[cIdx][k]) <= qMarginH2a);
 								}
 								const double nEffOwn2a = EffectiveSamplesForBand(
 									1, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 								blurrierRef2a = hAlsoAtten2a && IsRefSpatiallyBlurrier(
-									curMVar, cellRefMidE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a);
+									curMVar, cellRefMidE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainM2a);
 								if (blurrierRef2a)
 									refBlurrierM2a[k] = true;
 							}
 							else if (b == 2)
 							{
+								const double warpGainH2a = BandWarpVarianceGain(2, useBilinWarp, mvXk2a, mvYk2a);
 								cleanCurE2a = (std::max)(0.0, curHVar - grainTerm);
 								cleanRefE2a = (std::max)(0.0, cellRefFineE[k][cIdx] - grainTerm);
 								if (!blurrierRef2a && betaBiPred > 0.0)
@@ -2995,7 +3050,7 @@ namespace TdV2
 									const double nEffOwn2a = EffectiveSamplesForBand(
 										2, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 									blurrierRef2a = IsRefSpatiallyBlurrier(
-										curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a);
+										curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], grainTerm, quantMargin2a, nEffOwn2a, warpGainH2a);
 								}
 							}
 							if (betaBiPred > 0.0)
@@ -3567,14 +3622,18 @@ namespace TdV2
 						{
 							if (!refs[k].isExactCopy && refs[k].motionGate.gateMH[cIdx] > 0.0)
 							{
-								bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < curCleanH2b);
+								const double mvXk = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
+								const double mvYk = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
+								const double warpGainM = BandWarpVarianceGain(1, useBilinWarp, mvXk, mvYk);
+								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk);
+								bool hAlsoAtten = ((std::max)(0.0, cellRefFineE[k][cIdx] - gTermH) < warpGainH * curCleanH2b);
 								if (cfg_.enableAsymmetricBlindC && !hAlsoAtten)
 								{
 									const double qMarginH2b = effBlurNoise2b * bandTransfer[2] * cellStepScaleSq;
-									hAlsoAtten = (((cellRefFineE[k][cIdx] - curHVar) - cellOwnDiagH[cIdx][k]) <= qMarginH2b);
+									hAlsoAtten = (((cellRefFineE[k][cIdx] - warpGainH * curHVar) - cellOwnDiagH[cIdx][k]) <= qMarginH2b);
 								}
 								refBlurrierM[k] = hAlsoAtten && IsRefSpatiallyBlurrier(
-									cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[k], gTermM, qMarginM, nEffOwnM);
+									cellCurMidE[cIdx], cellRefMidE[k][cIdx], cmM.ownCkk[k], gTermM, qMarginM, nEffOwnM, warpGainM);
 							}
 						}
 					}
@@ -3675,8 +3734,11 @@ namespace TdV2
 						{
 							if (!refs[k].isExactCopy && !refBlurrierBand[k] && refs[k].motionGate.gateH[cIdx] > 0.0)
 							{
+								const double mvXk = (cIdx < refs[k].motionVx.size()) ? refs[k].motionVx[cIdx] : 0.0;
+								const double mvYk = (cIdx < refs[k].motionVy.size()) ? refs[k].motionVy[cIdx] : 0.0;
+								const double warpGainH = BandWarpVarianceGain(2, useBilinWarp, mvXk, mvYk);
 								refBlurrierBand[k] = IsRefSpatiallyBlurrier(
-									curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], gTermH2b, qMarginH2b, nEffOwnH2b);
+									curHVar, cellRefFineE[k][cIdx], cm.ownCkk[k], gTermH2b, qMarginH2b, nEffOwnH2b, warpGainH);
 							}
 						}
 					}
@@ -3831,13 +3893,15 @@ namespace TdV2
 								if (mxKJ > kEngineNumFloor && (C[k][k] + C[j][j] - 2.0 * C[k][j]) <= (collinearFloorB + 1e-6 * mxKJ))
 									continue;
 								double capBias = 0.0;
-								if (cfg_.enableSubpixelHAttenuationDebias && b == 2 &&
+								if (cfg_.enableSubpixelHAttenuationDebias && b >= 1 &&
 								    cIdx < refs[k].motionVx.size() && cIdx < refs[j].motionVx.size())
 								{
-									capBias = ComputeSubpixelHAttenuationBias(
+									const double curBandVarCap = (b == 1) ? cellCurMidE[cIdx] : curHVar;
+									capBias = ComputeSubpixelBandAttenuationBias(
+										b, useBilinWarp,
 										refs[k].motionVx[cIdx], refs[k].motionVy[cIdx],
 										refs[j].motionVx[cIdx], refs[j].motionVy[cIdx],
-										curHVar, effRetainedGrainVar2b * bandTransfer[2] * psdScale);
+										curBandVarCap, effRetainedGrainVar2b * bandTransfer[b] * psdScale);
 								}
 								const double cap = EstimateC_A1(C[k][j], C[k][k], C[j][j],
 								                                effRetainedGrainVar2b, bandTransfer[b], 1.0, psdScale, capBias);
@@ -4373,7 +4437,7 @@ namespace TdV2
 						else if (cfg_.enableEdgeAwareWeightUpsample)
 						{
 							const double pxStepScale = cellStepScales[cIdx];
-							const double pxQuantSigma = std::sqrt((std::max)(0.0, a2Stats.totalVar * pxStepScale * pxStepScale));
+							const double pxQuantSigma = std::sqrt((std::max)(baseQuantVar, (std::max)(0.0, a2Stats.totalVar * pxStepScale * pxStepScale)));
 							wEff = SpatialGuidedBilinearWeight(
 								cellW[b][k].data(), cellDiagC[b][k].data(),
 								cellMeanCleanY.data(), cellStdCleanY.data(),

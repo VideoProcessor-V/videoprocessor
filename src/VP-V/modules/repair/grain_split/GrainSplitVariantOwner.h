@@ -198,6 +198,7 @@ namespace GrainSplit
 			VpSkeleton::OwnerFill MakeOwnerFill(int maxWidth = 0, int maxHeight = 0)
 			{
 				VpSkeleton::OwnerFill f;
+				f.frameScoped = true;
 				f.variantAxes = ServedAxes();
 				f.reserveBytes = maxWidth > 0 && maxHeight > 0 ? ReserveFor(VariantFor(maxWidth, maxHeight, 1.0, 10)) : uint64_t(0);
 				f.reserveFor = &VariantOwner::ReserveFor;
@@ -210,6 +211,7 @@ namespace GrainSplit
 			VpSkeleton::OwnerFill MakeChromaOwnerFill(int maxChromaWidth = 0, int maxChromaHeight = 0)
 			{
 				VpSkeleton::OwnerFill f;
+				f.frameScoped = true;
 				f.variantAxes = ChromaServedAxes();
 				f.reserveBytes = maxChromaWidth > 0 && maxChromaHeight > 0
 					? ChromaReserveFor(ChromaVariantFor(1, maxChromaWidth, maxChromaHeight, 1.0, 10)) : uint64_t(0);
@@ -361,6 +363,8 @@ namespace GrainSplit
 					return DeclineChroma(out, "grain split chroma variant: " + src.why);
 				if (facts->rgb)
 					return DeclineChroma(out, "grain split chroma variant: RGB source has no chroma plane");
+				if (facts->repr.sys == PL_COLOR_SYSTEM_DOLBYVISION)
+					return DeclineChroma(out, "p10c: dv_chroma_unsupported");
 
 				if (isPair)
 				{

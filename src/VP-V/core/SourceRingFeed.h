@@ -45,6 +45,8 @@ namespace VpSkeleton
 		virtual bool Wanted() const = 0;
 		// `frames[0..count)`: the queue's frames from the front, at most kMaxFeedFrames. An empty list is an update too.
 		virtual void Feed(const AheadFrame* frames, size_t count) = 0;
+		virtual void SetChromaAheadWanted(bool /*wanted*/) noexcept {}
+		virtual bool ChromaAheadWanted() const noexcept { return false; }
 	};
 
 	// The per-host port (HostSlots needs a `host` member).

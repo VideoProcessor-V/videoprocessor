@@ -9,8 +9,11 @@
 #include <VP-V/modules/motion/estimation/matcher/DejudderWarp.h>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <vector>
+
+namespace FastObjects { struct FastObjectTrackSet; }
 
 // Stage 6d (docs/VP-stage6d-cached-warp.md): de-judder extras warp A's
 // rendered picture instead of re-rendering a warped source.
@@ -65,6 +68,8 @@ namespace DejudderRendered
 
 	struct Geometry
 	{
+		enum : int { kMaxHolds = 8 };
+
 		pl_rect2df sourceCrop{};   // source pixels libplacebo maps onto...
 		pl_rect2df targetCrop{};   // ...this destination rectangle (target pixels)
 		NlsMaskMapping::Mapping nls{};   // valid = NLS active this frame
@@ -73,8 +78,10 @@ namespace DejudderRendered
 		// subtitle: where it was, its fill, where it is shown). A pixel in one,
 		// or sampling from one, keeps A's picture; the dither's vectors are
 		// zero there. None = the shaders as before.
-		std::array<pl_rect2df, 4> holds{};
+		std::array<pl_rect2df, kMaxHolds> holds{};
 		int numHolds = 0;
+		pl_rect2df activeSourceRect{};
+		bool hasActiveSourceRect = false;
 		// Wave-2 Step 5B: phase-advected fast-object shutter capsules (replaces static holds freeze!).
 		// numFastObjects == 0 (default): shader, uniforms, and output are byte-identical.
 		static constexpr int kMaxFastObjects = 8;
@@ -89,6 +96,8 @@ namespace DejudderRendered
 		std::array<FastObjectWarpCapsule, kMaxFastObjects> fastObjects{};
 		int numFastObjects = 0;
 	};
+
+	void PopulateFastObjects(const FastObjects::FastObjectTrackSet* tracks, uint64_t expectedFrameIndex, float shift, Geometry& geo);
 
 	class Cache
 	{

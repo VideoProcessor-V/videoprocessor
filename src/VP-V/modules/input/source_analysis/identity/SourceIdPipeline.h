@@ -326,7 +326,14 @@ namespace SourceIdentity
 			r.quantStepCodes = (in.quantStepCodes > 0.0f) ? in.quantStepCodes : 1.0f;
 			r.effectiveBits = (in.effectiveBits > 0.0f) ? in.effectiveBits : 10.0f;
 			r.bitDepthOrigin = in.bitDepthOrigin;
-			if (chainBitDepthOrigin != 0u && (r.bitDepthOrigin == 0u || chainQuantStep > r.quantStepCodes))
+			if (in.bitDepthOrigin == 0u && in.classical.reading && in.effectiveBits > 0.0f)
+			{
+				r.effectiveBits = in.effectiveBits;
+				r.quantStepCodes = static_cast<float>(std::exp2(10.0 - static_cast<double>(in.effectiveBits)));
+				r.bitDepthOrigin = 1u;
+			}
+			if (chainBitDepthOrigin != 0u &&
+				(r.bitDepthOrigin == 0u || chainBitDepthOrigin >= 2u || chainQuantStep > r.quantStepCodes))
 			{
 				r.quantStepCodes = chainQuantStep;
 				r.effectiveBits = chainEffectiveBits > 0.0f ? chainEffectiveBits : static_cast<float>(10.0 - std::log2(chainQuantStep));

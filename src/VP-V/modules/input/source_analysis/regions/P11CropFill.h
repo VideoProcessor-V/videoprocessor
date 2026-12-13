@@ -25,13 +25,17 @@
 // kP12LightLevel's crop owner is regions/P12CropFill.h (computed from this product).
 
 #include <VP-V/core/LumaWeights.h>
+#include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/Products.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/core/hub/ExtensionHub.h>
 #include <VP-V/modules/control/skeleton/SkeletonFacts.h>
+#include <VP-V/modules/drive/led_measure/NativeCopyReadback.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuProducts.h>
 #include <VP-V/modules/input/source_analysis/lane/LaneGpuRegionKernel.h>
+#include <VP-V/modules/input/source_analysis/lane/LaneReadback.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/input/source_analysis/regions/RegionEvidenceGlsl.h>
 #include <VP-V/modules/repair/grain_split/GpuPassUtil.h>
@@ -46,9 +50,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Vpv
@@ -400,6 +408,485 @@ namespace Vpv
 			}
 		}
 
+		static constexpr uint8_t kP11CpuKeepFrames = 2;
+		static constexpr uint8_t kP11ReadbackSlots = kP11CpuKeepFrames + 1;
+
+		namespace P11ReadbackDetail
+		{
+			using HostRenderDevice = decltype(RendererExtension::LifecycleFacts().gpu);
+
+			inline bool ExtractP11Terms(const VpSkeleton::AcquireResult& res, pl_tex (&outTerms)[kP11CropTerms])
+			{
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+					outTerms[t] = nullptr;
+				if (!res.Ok() || !res.gpu.Valid())
+					return false;
+				if (res.gpu.textureSet != nullptr && res.gpu.index >= 0)
+				{
+					const VpLaneProducts::GpuProductTextures* set11 =
+						static_cast<const VpLaneProducts::GpuProductTextures*>(res.gpu.textureSet);
+					if (set11->TermCount() < kP11CropTerms)
+						return false;
+					const size_t idx = static_cast<size_t>(res.gpu.index);
+					for (size_t t = 0; t < kP11CropTerms; ++t)
+						outTerms[t] = res.gpu.ringSlot ? set11->Ring(idx, t) : set11->Live(idx, t);
+				}
+				else if (const P11CropProduct* cp = P11CropOf(res))
+				{
+					for (size_t t = 0; t < kP11CropTerms; ++t)
+						outTerms[t] = cp->terms[t];
+				}
+				else
+				{
+					return false;
+				}
+				const pl_tex t0 = outTerms[0];
+				if (t0 == nullptr || t0->params.w <= 0 || t0->params.h <= 0)
+					return false;
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+				{
+					if (outTerms[t] == nullptr || !outTerms[t]->params.sampleable
+						|| outTerms[t]->params.w != t0->params.w || outTerms[t]->params.h != t0->params.h)
+						return false;
+				}
+				return true;
+			}
+
+			// Non-blocking D3D11 staging readback device for the 6 RGBA32F terms of kP11RegionBlockStats (96 B/block).
+			class P11BlockStatsReadbackDevice : public VpSkeleton::IReadbackDevice
+			{
+			public:
+				using TermResolver = std::function<bool(VpSkeleton::ProductId, uint64_t, pl_tex (&)[kP11CropTerms])>;
+
+				P11BlockStatsReadbackDevice() = default;
+				P11BlockStatsReadbackDevice(const P11BlockStatsReadbackDevice&) = delete;
+				P11BlockStatsReadbackDevice& operator=(const P11BlockStatsReadbackDevice&) = delete;
+				~P11BlockStatsReadbackDevice() override { Release(); }
+
+				bool Create(pl_log log, HostRenderDevice dev, int slots, int gw, int gh, TermResolver resolver)
+				{
+					Release();
+					if (dev == nullptr || slots <= 0 || gw <= 0 || gh <= 0)
+						return false;
+					for (size_t p = 0; p < 3u; ++p)
+					{
+						if (!pairs_[p].Create(log, dev, slots, gw, gh, 2, LedDrive::CopyFormat::Rgba32F))
+						{
+							Release();
+							return false;
+						}
+					}
+					gw_ = gw;
+					gh_ = gh;
+					slots_ = slots;
+					resolver_ = std::move(resolver);
+					const size_t blocks = static_cast<size_t>(gw_) * static_cast<size_t>(gh_);
+					slotBufs_.assign(static_cast<size_t>(slots_), std::vector<float>(blocks * RegionEvidence::kPrecursorChannels, 0.0f));
+					pairScratch_.assign(blocks * 8u, 0.0f);
+					slotFailed_.assign(static_cast<size_t>(slots_), 0u);
+					lastError_ = S_OK;
+					failedCount_ = 0;
+					return true;
+				}
+
+				void Release()
+				{
+					for (size_t p = 0; p < 3u; ++p)
+						pairs_[p].Release();
+					gw_ = gh_ = slots_ = 0;
+					resolver_ = nullptr;
+					slotBufs_.clear();
+					pairScratch_.clear();
+					slotFailed_.clear();
+				}
+
+				bool Active() const { return slots_ > 0 && pairs_[0].Active() && pairs_[1].Active() && pairs_[2].Active(); }
+				int GridWidth() const { return gw_; }
+				int GridHeight() const { return gh_; }
+				uint64_t AllocatedBytes() const
+				{
+					if (!Active())
+						return 0u;
+					return pairs_[0].AllocatedBytes() + pairs_[1].AllocatedBytes() + pairs_[2].AllocatedBytes();
+				}
+				HRESULT LastError() const { return lastError_; }
+				uint64_t FailedCount() const { return failedCount_; }
+
+				bool CopyToStaging(VpSkeleton::ProductId id, uint64_t seq, int stagingIndex) override
+				{
+					if (!Active() || !resolver_ || stagingIndex < 0 || stagingIndex >= slots_)
+						return false;
+					slotFailed_[static_cast<size_t>(stagingIndex)] = 0u;
+					pl_tex terms[kP11CropTerms]{};
+					if (!resolver_(id, seq, terms))
+						return false;
+					for (size_t t = 0; t < kP11CropTerms; ++t)
+					{
+						if (terms[t] == nullptr || terms[t]->params.w != gw_ || terms[t]->params.h != gh_)
+							return false;
+					}
+					for (size_t p = 0; p < 3u; ++p)
+					{
+						if (!pairs_[p].Start(stagingIndex, terms[2u * p], terms[2u * p + 1u]))
+						{
+							for (size_t q = 0; q < p; ++q)
+								pairs_[q].Discard(stagingIndex);
+							return false;
+						}
+					}
+					pairs_[2].FlushPending();
+					return true;
+				}
+
+				bool QueryDone(int stagingIndex) override
+				{
+					if (!Active() || stagingIndex < 0 || stagingIndex >= slots_)
+						return false;
+					bool allReady = true;
+					for (size_t p = 0; p < 3u; ++p)
+					{
+						const LedDrive::ReadState st = pairs_[p].Poll(stagingIndex);
+						if (st == LedDrive::ReadState::Failed)
+						{
+							const size_t idx = static_cast<size_t>(stagingIndex);
+							if (slotFailed_[idx] == 0u)
+							{
+								slotFailed_[idx] = 1u;
+								lastError_ = pairs_[p].LastError();
+								++failedCount_;
+							}
+							return false;
+						}
+						if (st != LedDrive::ReadState::Ready)
+							allReady = false;
+					}
+					return allReady;
+				}
+
+				bool QueryFailed(int stagingIndex) const override
+				{
+					return Active() && stagingIndex >= 0 && stagingIndex < slots_
+						&& slotFailed_[static_cast<size_t>(stagingIndex)] != 0u;
+				}
+
+				void Discard(int stagingIndex) override
+				{
+					if (Active() && stagingIndex >= 0 && stagingIndex < slots_)
+					{
+						slotFailed_[static_cast<size_t>(stagingIndex)] = 0u;
+						for (size_t p = 0; p < 3u; ++p)
+							pairs_[p].Discard(stagingIndex);
+					}
+				}
+
+				const void* MapNoWait(int stagingIndex, size_t* bytes) override
+				{
+					if (bytes)
+						*bytes = 0u;
+					if (!Active() || stagingIndex < 0 || stagingIndex >= slots_)
+						return nullptr;
+					std::vector<float>& buf = slotBufs_[static_cast<size_t>(stagingIndex)];
+					float* const dst = buf.data();
+					const size_t blocks = static_cast<size_t>(gw_) * static_cast<size_t>(gh_);
+					for (size_t p = 0; p < 3u; ++p)
+					{
+						if (!pairs_[p].Read(stagingIndex, pairScratch_.data()))
+						{
+							const size_t idx = static_cast<size_t>(stagingIndex);
+							if (slotFailed_[idx] == 0u)
+							{
+								slotFailed_[idx] = 1u;
+								lastError_ = pairs_[p].LastError();
+								++failedCount_;
+							}
+							return nullptr;
+						}
+						const float* const t0 = pairScratch_.data();
+						const float* const t1 = t0 + blocks * 4u;
+						for (size_t b = 0; b < blocks; ++b)
+						{
+							std::memcpy(dst + b * 24u + (2u * p) * 4u, t0 + b * 4u, 4u * sizeof(float));
+							std::memcpy(dst + b * 24u + (2u * p + 1u) * 4u, t1 + b * 4u, 4u * sizeof(float));
+						}
+					}
+					if (bytes)
+						*bytes = buf.size() * sizeof(float);
+					return dst;
+				}
+
+				void Unmap(int) override {}
+
+			private:
+				LedDrive::NativeCopyReadback pairs_[3];
+				int gw_ = 0, gh_ = 0, slots_ = 0;
+				TermResolver resolver_;
+				std::vector<std::vector<float>> slotBufs_;
+				std::vector<float> pairScratch_;
+				std::vector<unsigned char> slotFailed_;
+				HRESULT lastError_ = S_OK;
+				uint64_t failedCount_ = 0;
+			};
+		}
+
+		// Demand-gated async GPU -> CPU staging readback ring for kP11RegionBlockStats (96 B/block float stats).
+		class P11CpuReadback
+		{
+		public:
+			using HostRenderDevice = P11ReadbackDetail::HostRenderDevice;
+
+			P11CpuReadback() = default;
+			P11CpuReadback(const P11CpuReadback&) = delete;
+			P11CpuReadback& operator=(const P11CpuReadback&) = delete;
+			~P11CpuReadback() { Release(); }
+
+			void SetDemand(bool active)
+			{
+				const bool was = demanded_;
+				demanded_ = active;
+				if (was && !active)
+					Release();
+			}
+			bool Demanded() const { return demanded_; }
+
+			void SetHostGpu(HostRenderDevice dev) { hostDevice_ = dev; }
+			void SetEpoch(uint64_t epoch) { epoch_ = epoch; }
+
+			void AttachExternalDevice(VpSkeleton::IReadbackDevice* device, uint8_t slots = kP11ReadbackSlots,
+				uint64_t declaredVramBytes = 0)
+			{
+				if (ring_)
+				{
+					ring_->Reset();
+					ring_.reset();
+				}
+				ReleaseOwnedGpu();
+				WithdrawVram();
+				externalDevice_ = device;
+				externalSlots_ = slots > 0 ? slots : kP11ReadbackSlots;
+				externalVramBytes_ = declaredVramBytes;
+				if (externalDevice_ != nullptr)
+				{
+					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
+					if (demanded_ && externalVramBytes_ > 0)
+						DeclareVram(externalVramBytes_);
+				}
+			}
+
+			bool ScheduleGpu(pl_log log, HostRenderDevice dev, uint64_t seq, const pl_tex (&terms)[kP11CropTerms])
+			{
+				if (!demanded_ || dev == nullptr || terms[0] == nullptr || terms[0]->params.w <= 0 || terms[0]->params.h <= 0)
+					return false;
+				const int gw = terms[0]->params.w;
+				const int gh = terms[0]->params.h;
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+				{
+					if (terms[t] == nullptr || terms[t]->params.w != gw || terms[t]->params.h != gh)
+						return false;
+				}
+				if (!device_.Active() || boundDevice_ != dev || device_.GridWidth() != gw || device_.GridHeight() != gh)
+				{
+					if (ring_)
+					{
+						ring_->Reset();
+						ring_.reset();
+					}
+					ReleaseOwnedGpu();
+					WithdrawVram();
+					externalDevice_ = nullptr;
+					externalVramBytes_ = 0;
+					auto resolver = [this](VpSkeleton::ProductId id, uint64_t s, pl_tex (&outTerms)[kP11CropTerms]) -> bool {
+						if (id != VpSkeleton::kP11RegionBlockStats || s != pendingSeq_)
+							return false;
+						for (size_t t = 0; t < kP11CropTerms; ++t)
+							outTerms[t] = pendingTerms_[t];
+						return outTerms[0] != nullptr;
+					};
+					if (!device_.Create(log, dev, kP11ReadbackSlots, gw, gh, std::move(resolver)))
+						return false;
+					boundDevice_ = dev;
+					ring_.reset(new VpLaneProducts::ReadbackRing(&device_, kP11ReadbackSlots));
+					DeclareVram(device_.AllocatedBytes());
+				}
+				ring_->Poll();
+				if (ring_->HasPending(seq, epoch_))
+					return true;
+				const uint64_t minKeep = seq > kP11CpuKeepFrames ? seq - kP11CpuKeepFrames : uint64_t(0);
+				ring_->EvictReadyOlderThan(minKeep, epoch_);
+				if (!ring_->HasFreeSlot())
+					ring_->EvictOldestReady();
+				pendingSeq_ = seq;
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+					pendingTerms_[t] = terms[t];
+				const bool submitted = ring_->Submit(VpSkeleton::kP11RegionBlockStats, seq, epoch_);
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+					pendingTerms_[t] = nullptr;
+				return submitted;
+			}
+
+			bool ScheduleWithHostGpu(uint64_t seq, const pl_tex (&terms)[kP11CropTerms])
+			{
+				return ScheduleGpu(nullptr, hostDevice_, seq, terms);
+			}
+
+			bool ScheduleExternal(uint64_t seq)
+			{
+				if (!demanded_ || externalDevice_ == nullptr)
+					return false;
+				if (!ring_)
+					ring_.reset(new VpLaneProducts::ReadbackRing(externalDevice_, externalSlots_));
+				if (externalVramBytes_ > 0 && declaredVramBytes_ != externalVramBytes_)
+					DeclareVram(externalVramBytes_);
+				ring_->Poll();
+				if (ring_->HasPending(seq, epoch_))
+					return true;
+				const uint64_t minKeep = seq > kP11CpuKeepFrames ? seq - kP11CpuKeepFrames : uint64_t(0);
+				ring_->EvictReadyOlderThan(minKeep, epoch_);
+				if (!ring_->HasFreeSlot())
+					ring_->EvictOldestReady();
+				return ring_->Submit(VpSkeleton::kP11RegionBlockStats, seq, epoch_);
+			}
+
+			bool PollAndTake(uint64_t seq, std::vector<unsigned char>& outPayload, bool& outPending, std::string& outReason)
+			{
+				outPending = false;
+				outPayload.clear();
+				if (!ring_)
+				{
+					outReason = demanded_ ? "P11 CPU: readback device not ready" : "P11 CPU: no active CPU demand";
+					return false;
+				}
+				ring_->Poll();
+				const bool taken = ring_->Take(seq, [&outPayload](const void* p, size_t n) {
+					if (p != nullptr && n > 0)
+					{
+						const unsigned char* b = static_cast<const unsigned char*>(p);
+						outPayload.assign(b, b + n);
+					}
+				}, kP11CpuKeepFrames, epoch_);
+				if (taken && !outPayload.empty())
+					return true;
+				if (ring_->HasInFlight(seq, epoch_) || ring_->HasReady(seq, epoch_))
+				{
+					outPending = true;
+					outReason = "P11 CPU: readback in flight";
+					return false;
+				}
+				if (ring_->WasFailed(seq))
+				{
+					outReason = "P11 CPU: readback device failed";
+					return false;
+				}
+				outReason = demanded_ ? "P11 CPU: readback not scheduled for frame" : "P11 CPU: no active CPU demand";
+				return false;
+			}
+
+			void Poll()
+			{
+				if (ring_)
+					ring_->Poll();
+			}
+
+			void Release()
+			{
+				if (ring_)
+				{
+					ring_->Reset();
+					ring_.reset();
+				}
+				ReleaseOwnedGpu();
+				WithdrawVram();
+			}
+
+			uint64_t DeclaredVramBytes() const { return declaredVramBytes_; }
+			VpLaneProducts::ReadbackCounters Counters() const
+			{
+				return ring_ ? ring_->Counters() : VpLaneProducts::ReadbackCounters();
+			}
+			bool HasInFlight(uint64_t seq) const { return ring_ && ring_->HasInFlight(seq, epoch_); }
+			bool HasReady(uint64_t seq) const { return ring_ && ring_->HasReady(seq, epoch_); }
+			bool Active() const { return (externalDevice_ != nullptr && ring_ != nullptr) || device_.Active(); }
+			int Width() const { return device_.GridWidth(); }
+			int Height() const { return device_.GridHeight(); }
+			HRESULT LastError() const { return device_.LastError(); }
+			uint64_t FailedCount() const { return device_.FailedCount(); }
+
+		private:
+			void ReleaseOwnedGpu()
+			{
+				device_.Release();
+				boundDevice_ = nullptr;
+				for (size_t t = 0; t < kP11CropTerms; ++t)
+					pendingTerms_[t] = nullptr;
+				pendingSeq_ = 0;
+			}
+
+			void DeclareVram(uint64_t bytes)
+			{
+				if (bytes == 0)
+					return;
+				VpSkeleton::VramUser u;
+				u.id = VpSkeleton::ProductVramUserId(VpSkeleton::kP11RegionBlockStats);
+				u.name = "P11 CPU readback";
+				u.tier = VpSkeleton::Tier::T1;
+				u.lossless = false;
+				u.levels = { bytes };
+				u.levelText = { nullptr };
+				VpSkeleton::VramUsers::Instance().Declare(this, u, bytes);
+				declaredVramBytes_ = bytes;
+			}
+
+			void WithdrawVram()
+			{
+				if (declaredVramBytes_ != 0)
+				{
+					VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::ProductVramUserId(VpSkeleton::kP11RegionBlockStats));
+					declaredVramBytes_ = 0;
+				}
+			}
+
+			bool demanded_ = false;
+			uint64_t epoch_ = 0;
+			HostRenderDevice hostDevice_ = nullptr;
+			HostRenderDevice boundDevice_ = nullptr;
+			P11ReadbackDetail::P11BlockStatsReadbackDevice device_;
+			VpSkeleton::IReadbackDevice* externalDevice_ = nullptr;
+			uint8_t externalSlots_ = kP11ReadbackSlots;
+			uint64_t externalVramBytes_ = 0;
+			std::unique_ptr<VpLaneProducts::ReadbackRing> ring_;
+			uint64_t pendingSeq_ = 0;
+			pl_tex pendingTerms_[kP11CropTerms] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+			uint64_t declaredVramBytes_ = 0;
+		};
+
+		inline VpSkeleton::OwnerFill MakeP11CpuOwnerFill(
+			std::function<std::shared_ptr<P11CpuReadback>(const void* host)> lookup)
+		{
+			VpSkeleton::OwnerFill f;
+			f.variantAxes = 0;
+			f.keepFrames = kP11CpuKeepFrames;
+			f.frameScoped = false;
+			f.renderThreadOnly = true;
+			f.fill = [lookup](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) -> bool {
+				const std::shared_ptr<P11CpuReadback> rb = lookup ? lookup(req.host) : std::shared_ptr<P11CpuReadback>();
+				if (!rb)
+				{
+					out.declineReason = "P11 CPU: no readback state for host";
+					return false;
+				}
+				rb->SetEpoch(memo.Epoch());
+				return rb->PollAndTake(req.seq, out.bytes, out.pending, out.declineReason);
+			};
+			return f;
+		}
+
+		inline VpSkeleton::OwnerFill MakeP11CpuOwnerFill(P11CpuReadback* direct)
+		{
+			const std::shared_ptr<P11CpuReadback> nonOwning = direct != nullptr
+				? std::shared_ptr<P11CpuReadback>(direct, [](P11CpuReadback*) {})
+				: std::shared_ptr<P11CpuReadback>();
+			return MakeP11CpuOwnerFill([nonOwning](const void*) { return nonOwning; });
+		}
+
 		inline VpSkeleton::OwnerFill MakeP11CropOwnerFill()
 		{
 			VpSkeleton::OwnerFill f;
@@ -413,30 +900,213 @@ namespace Vpv
 		}
 
 		// Registers the crop owner once, at the first Entrance after the skeleton exists (the skeleton re-applies stored owner fills to
-		// each new memo). A refused registration is shown on the Fallbacks status lines (readers then see VariantUndeclared and keep
-		// their private path with the reason).
+		// each new memo), and schedules demand-gated async GPU -> CPU staging readback for kP11RegionBlockStats whenever kFocusMap is
+		// admitted in the host's product graph (or explicit test demand is active). A refused GPU registration is shown on Fallbacks.
 		class P11CropModule : public Hub::ISkeletonModule
 		{
 		public:
+			~P11CropModule() override
+			{
+				Skeleton::IExternalDemand* cpuDem = nullptr;
+				Skeleton::IExternalDemand* gpuDem = nullptr;
+				bool unregCpu = false;
+				bool unregGpu = false;
+				bool cpuHub = false;
+				bool gpuHub = false;
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					for (HostEntry& h : state_->hosts)
+					{
+						if (h.readback)
+						{
+							h.readback->Release();
+							h.readback->SetHostGpu(nullptr);
+						}
+					}
+					state_->hosts.clear();
+					unregCpu = cpuOwnedRegistration_;
+					cpuDem = cpuDemand_;
+					cpuHub = cpuFromHub_;
+					unregGpu = gpuOwnedRegistration_;
+					gpuDem = gpuDemand_;
+					gpuHub = gpuFromHub_;
+				}
+				state_.reset();
+				if (unregCpu)
+				{
+					Skeleton::IExternalDemand* d = cpuHub
+						? static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId))
+						: cpuDem;
+					if (d != nullptr)
+						d->UnregisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, kP11CropUnit);
+				}
+				if (unregGpu)
+				{
+					Skeleton::IExternalDemand* d = gpuHub
+						? static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId))
+						: gpuDem;
+					if (d != nullptr)
+						d->UnregisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit);
+				}
+			}
 			const char* Name() const override { return "input.source_analysis.p11_crop_owner"; }
+			void OnLifecycle(RendererExtension::LifecycleFacts& f) override
+			{
+				if (!f.host)
+					return;
+				if (f.kind == RendererExtension::Lifecycle::GpuCreated)
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					if (HostEntry* h = FindOrAddHostLocked(f.host))
+						h->readback->SetHostGpu(f.gpu);
+				}
+				else if (f.kind == RendererExtension::Lifecycle::GpuReleased || f.kind == RendererExtension::Lifecycle::Shutdown)
+				{
+					Forget(f.host);
+				}
+				else if (f.kind == RendererExtension::Lifecycle::SettingsApplied && f.code != 0)
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					for (HostEntry& h : state_->hosts)
+					{
+						if (h.host == f.host)
+						{
+							h.autoCpuDemand = false;
+							if (h.readback)
+								h.readback->SetDemand(h.explicitCpuDemand);
+							break;
+						}
+					}
+				}
+			}
 			bool OnFrame(RendererExtension::FrameContext& c) override
 			{
-				if (c.phase != RendererExtension::FramePhase::Entrance || registered_.load(std::memory_order_acquire)
-					|| Hub::ExtensionHub::Instance().OriginalPathway(c.host))
+				if (c.phase != RendererExtension::FramePhase::Entrance || Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 					return false;
 				Skeleton::IExternalDemand* demand =
 					static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand == nullptr)
 					return false;   // no skeleton yet: retried at the next Entrance
-				const VpSkeleton::SkeletonMemo::Registration r =
-					demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit, MakeP11CropOwnerFill());
-				const bool ok = r == VpSkeleton::SkeletonMemo::Registration::Registered;
-				registered_.store(ok, std::memory_order_release);
-				std::lock_guard<std::mutex> g(mutex_);
-				problem_ = ok ? std::string()
-					: std::string("the P11 crop owner fill was not registered (not owner, not in catalog, duplicate or bad defaults)");
+				if (!registered_.load(std::memory_order_acquire))
+				{
+					const VpSkeleton::SkeletonMemo::Registration r =
+						demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Gpu, kP11CropUnit, MakeP11CropOwnerFill());
+					const bool ok = r == VpSkeleton::SkeletonMemo::Registration::Registered;
+					registered_.store(ok, std::memory_order_release);
+					{
+						std::lock_guard<std::mutex> g(state_->mutex);
+						if (ok)
+						{
+							gpuOwnedRegistration_ = true;
+							gpuDemand_ = nullptr;
+							gpuFromHub_ = true;
+						}
+					}
+					std::lock_guard<std::mutex> g(mutex_);
+					problem_ = ok ? std::string()
+						: std::string("the P11 crop owner fill was not registered (not owner, not in catalog, duplicate or bad defaults)");
+				}
+				const std::shared_ptr<const VpSkeleton::Graph> graph = demand->LaneGraphOf(c.host);
+				const bool graphAdmitted = graph != nullptr && graph->Has(VpSkeleton::kFocusMap);
+				bool cpuWanted = false;
+				std::shared_ptr<P11CpuReadback> rb;
+				{
+					std::lock_guard<std::mutex> g(state_->mutex);
+					if (HostEntry* h = FindOrAddHostLocked(c.host))
+					{
+						h->autoCpuDemand = graphAdmitted;
+						cpuWanted = h->explicitCpuDemand || h->autoCpuDemand;
+						if (h->readback)
+							h->readback->SetDemand(cpuWanted);
+						rb = h->readback;
+					}
+					if (cpuWanted)
+						RegisterCpuFillLocked(demand, true);
+				}
+				if (c.seq >= 0 && !c.cadenceRepeat && cpuWanted && rb && c.image != nullptr
+					&& c.image->num_planes >= 1 && c.image->planes[0].texture != nullptr)
+				{
+					const uint64_t seq = uint64_t(c.seq);
+					const Skeleton::FrameMemo fm = demand->MemoFor(c.host, seq);
+					if (fm.memo != nullptr)
+					{
+						pl_tex terms[kP11CropTerms]{};
+						VpSkeleton::AcquireResult res =
+							fm.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu);
+						if (!P11ReadbackDetail::ExtractP11Terms(res, terms))
+						{
+							const int w = c.image->planes[0].texture->params.w;
+							const int h = c.image->planes[0].texture->params.h;
+							res = fm.memo->Acquire(VpSkeleton::kP11RegionBlockStats, seq, VpSkeleton::AcquireForm::Gpu, P11VariantFor(w, h));
+							P11ReadbackDetail::ExtractP11Terms(res, terms);
+						}
+						if (terms[0] != nullptr)
+						{
+							rb->SetEpoch(fm.memo->Epoch());
+							rb->ScheduleWithHostGpu(seq, terms);
+						}
+					}
+				}
 				return false;
 			}
+			void SetCpuDemand(const void* host, bool active, Skeleton::IExternalDemand* demand = nullptr)
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				if (host == nullptr)
+					return;
+				HostEntry* h = FindOrAddHostLocked(host);
+				if (h)
+				{
+					h->explicitCpuDemand = active;
+					if (h->readback)
+						h->readback->SetDemand(h->explicitCpuDemand || h->autoCpuDemand);
+				}
+				if (active)
+					RegisterCpuFillLocked(demand, demand == nullptr);
+			}
+			bool HasCpuDemand(const void* host) const
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (const HostEntry& h : state_->hosts)
+					if (h.host == host)
+						return h.readback && h.readback->Demanded();
+				return false;
+			}
+			std::shared_ptr<P11CpuReadback> ReadbackSharedFor(const void* host) const
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (const HostEntry& h : state_->hosts)
+					if (h.host == host)
+						return h.readback;
+				return nullptr;
+			}
+			P11CpuReadback* ReadbackFor(const void* host)
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (HostEntry& h : state_->hosts)
+					if (h.host == host)
+						return h.readback.get();
+				return nullptr;
+			}
+			void Forget(const void* host)
+			{
+				std::lock_guard<std::mutex> g(state_->mutex);
+				for (size_t i = 0; i < state_->hosts.size(); ++i)
+				{
+					if (state_->hosts[i].host == host)
+					{
+						if (state_->hosts[i].readback)
+						{
+							state_->hosts[i].readback->Release();
+							state_->hosts[i].readback->SetHostGpu(nullptr);
+						}
+						state_->hosts.erase(state_->hosts.begin() + std::ptrdiff_t(i));
+						break;
+					}
+				}
+			}
+			bool Registered() const { return registered_.load(std::memory_order_acquire); }
+			bool CpuRegistered() const { return cpuRegistered_.load(std::memory_order_acquire); }
 			void OnStatus(const RendererExtension::Context& ctx, RendererExtension::StatusKind kind, std::vector<std::string>& lines,
 				const char*, const char*) override
 			{
@@ -448,7 +1118,74 @@ namespace Vpv
 			}
 
 		private:
+			static constexpr size_t kMaxHosts = 16;
+			struct HostEntry
+			{
+				const void* host = nullptr;
+				bool explicitCpuDemand = false;
+				bool autoCpuDemand = false;
+				std::shared_ptr<P11CpuReadback> readback = std::make_shared<P11CpuReadback>();
+			};
+			struct SharedState
+			{
+				mutable std::mutex mutex;
+				std::vector<HostEntry> hosts;
+			};
+			HostEntry* FindOrAddHostLocked(const void* host)
+			{
+				if (host == nullptr)
+					return nullptr;
+				for (HostEntry& h : state_->hosts)
+					if (h.host == host)
+						return &h;
+				if (state_->hosts.size() >= kMaxHosts)
+					return nullptr;
+				HostEntry h;
+				h.host = host;
+				state_->hosts.push_back(std::move(h));
+				return &state_->hosts.back();
+			}
+			void RegisterCpuFillLocked(Skeleton::IExternalDemand* demand, bool fromHub)
+			{
+				if (cpuRegistered_.load(std::memory_order_acquire))
+					return;
+				if (demand == nullptr)
+					demand = static_cast<Skeleton::IExternalDemand*>(Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
+				if (demand == nullptr)
+					return;
+				std::weak_ptr<SharedState> weakState = state_;
+				const VpSkeleton::SkeletonMemo::Registration cr =
+					demand->RegisterOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, kP11CropUnit,
+						MakeP11CpuOwnerFill([weakState](const void* host) -> std::shared_ptr<P11CpuReadback> {
+							const std::shared_ptr<SharedState> st = weakState.lock();
+							if (!st)
+								return nullptr;
+							std::lock_guard<std::mutex> g(st->mutex);
+							for (const HostEntry& h : st->hosts)
+								if (h.host == host)
+									return h.readback;
+							return nullptr;
+						}));
+				if (cr == VpSkeleton::SkeletonMemo::Registration::Registered || cr == VpSkeleton::SkeletonMemo::Registration::AlreadyRegistered)
+				{
+					cpuRegistered_.store(true, std::memory_order_release);
+					if (cr == VpSkeleton::SkeletonMemo::Registration::Registered)
+					{
+						cpuOwnedRegistration_ = true;
+						cpuDemand_ = fromHub ? nullptr : demand;
+						cpuFromHub_ = fromHub;
+					}
+				}
+			}
+			std::shared_ptr<SharedState> state_ = std::make_shared<SharedState>();
+			Skeleton::IExternalDemand* gpuDemand_ = nullptr;
+			bool gpuFromHub_ = false;
+			bool gpuOwnedRegistration_ = false;
+			Skeleton::IExternalDemand* cpuDemand_ = nullptr;
+			bool cpuFromHub_ = false;
+			bool cpuOwnedRegistration_ = false;
 			std::atomic<bool> registered_{ false };
+			std::atomic<bool> cpuRegistered_{ false };
 			mutable std::mutex mutex_;
 			std::string problem_;
 		};

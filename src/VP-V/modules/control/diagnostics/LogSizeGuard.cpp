@@ -86,6 +86,16 @@ namespace Vpv
 							displaced(level, message);
 							--s_guardDepth;
 						}
+						else
+						{
+							const CrashLogObserver::Fn prev = g_previousObserver.load(std::memory_order_acquire);
+							if (prev && prev != &GuardObserver)
+							{
+								++s_guardDepth;
+								prev(level, message);
+								--s_guardDepth;
+							}
+						}
 					}
 					return;
 				}
@@ -269,15 +279,17 @@ namespace Vpv
 		{
 			std::lock_guard<std::mutex> lock(g_installMutex);
 			const CrashLogObserver::Fn current = CrashLogObserver::Load();
+			const CrashLogObserver::Fn prev = g_previousObserver.load(std::memory_order_acquire);
+			const CrashLogObserver::Fn displaced = g_displacedObserver.load(std::memory_order_acquire);
 			if (current == &GuardObserver &&
-				g_previousObserver.load(std::memory_order_acquire) == baseObserver)
+				(prev == baseObserver || (displaced == baseObserver && prev != nullptr)))
 			{
 				return;
 			}
 			if (current != nullptr &&
 				current != &GuardObserver &&
 				current != baseObserver &&
-				g_previousObserver.load(std::memory_order_acquire) == baseObserver)
+				(prev == baseObserver || displaced == baseObserver))
 			{
 				// An outer wrapper already sits above GuardObserver -> baseObserver: leave the chain intact.
 				return;

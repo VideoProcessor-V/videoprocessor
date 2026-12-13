@@ -409,6 +409,16 @@ namespace Gpu
 
 		void Release(pl_gpu gpu);
 
+		// Advances internal ParamSsboPool generation at most once per unique host rendered frame.
+		void BeginRenderFrame(uint64_t renderKey) noexcept
+		{
+			renderKeyArmed_ = true;
+			armedRenderKey_ = renderKey;
+			paramSsboPool_.BeginRenderFrame(renderKey);
+		}
+
+		uint64_t ParamSsboFrameGen() const noexcept { return paramSsboPool_.frameGen; }
+
 		// Idle VRAM reclaim via shared FeatureTextureIdle::Releaser (releases persistent chroma anchor/EB/staging,
 		// private scratch textures, and paramSsbo_ after idle hysteresis when TD is paused/disabled; Rule 4 visible counters).
 		bool HasReleasableGpuResources() const;
@@ -744,6 +754,8 @@ namespace Gpu
 		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCbPerRef_;
 		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCrPerRef_;
 
+		bool renderKeyArmed_ = false;
+		uint64_t armedRenderKey_ = UINT64_MAX;
 		std::string lastError_;
 		uint64_t failures_ = 0;
 		int lastDispatchCount_ = 0;

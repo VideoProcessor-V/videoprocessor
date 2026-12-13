@@ -26,7 +26,8 @@ namespace FastObjects
 	// Uncertain / Coasting / Clutter tracks never drive a warp, a vector, a search ROI or a deblur hint.
 	inline bool IsMeasuredValid(const FastObjectTrack& trk)
 	{
-		return trk.state == ValidityState::Valid && (trk.flags & TrackFlags::kCausalMode) == 0u;
+		return trk.type != TrajectoryType::Clutter &&
+			trk.state == ValidityState::Valid && (trk.flags & TrackFlags::kCausalMode) == 0u;
 	}
 
 	// Audit M2: the tracks the TD protection mask covers: every real object hypothesis (Valid, Predicted, Uncertain, Coasting).
@@ -197,21 +198,35 @@ namespace FastObjects
 			// Map query pixel back into frame-A mask coordinates by subtracting shift (p(phaseT) - p(0)).
 			const float ax = x - (px - trk.cx);
 			const float ay = y - (py - trk.cy);
+			const float p1X = trk.cx + trk.vx;
+			const float p1Y = trk.cy + trk.vy;
+			const float endStreakLen = trk.hasNextStreak ? trk.nextStreakLenPx : trk.streakLenPx;
+			float endStreakAng = trk.hasNextStreak ? trk.nextStreakAngleRad : trk.streakAngleRad;
+			if (!trk.hasNextStreak && trk.hasImpulse && std::isfinite(trk.impulseX) && std::isfinite(trk.impulseY))
+			{
+				const float postDx = p1X - trk.impulseX;
+				const float postDy = p1Y - trk.impulseY;
+				if (postDx * postDx + postDy * postDy > 1e-6f)
+					endStreakAng = std::atan2(postDy, postDx);
+			}
+			const bool postImpulsePhase = (trk.type == TrajectoryType::Impulse && trk.hasImpulse && phaseT > trk.impulseTau);
 			bool hitMask = false;
-			if (trk.hasMaskBits && !trk.maskBox.Empty())
+			if (!postImpulsePhase && trk.hasMaskBits && !trk.maskBox.Empty())
 			{
 				hitMask = MaskContainsPoint(trk.maskBox, trk.maskBits, true, ax, ay);
 			}
 			else
 			{
-				hitMask = ShutterCapsuleContains(trk.cx, trk.cy, trk.radiusPx, trk.streakLenPx, trk.streakAngleRad, ax, ay, 0.0f);
+				const float hitLen = postImpulsePhase ? endStreakLen : trk.streakLenPx;
+				const float hitAng = postImpulsePhase ? endStreakAng : trk.streakAngleRad;
+				hitMask = ShutterCapsuleContains(px, py, trk.radiusPx, hitLen, hitAng, x, y, 0.0f);
 			}
 
 			// Endpoint shutter-capsule footprints at t (p0) and t+1 (p1): includes elongated shutter-blur wings so
 			// frame t / t+1 streak tails are cleanly classified as disoccluded rather than blended as ghost wings.
 			const float rFoot = (std::max)(trk.disocclusionCapsule.radiusPx, (std::max)(trk.radiusPx, 1.0f));
 			const bool under0 = ShutterCapsuleContains(trk.cx, trk.cy, rFoot, trk.streakLenPx, trk.streakAngleRad, x, y, 0.0f);
-			const bool under1 = ShutterCapsuleContains(trk.cx + trk.vx, trk.cy + trk.vy, rFoot, trk.streakLenPx, trk.streakAngleRad, x, y, 0.0f);
+			const bool under1 = ShutterCapsuleContains(p1X, p1Y, rFoot, endStreakLen, endStreakAng, x, y, 0.0f);
 
 			if (hitMask)
 			{
@@ -313,6 +328,9 @@ namespace FastObjects
 					return true;
 			}
 			if (ShutterCapsuleContains(trk.cx, trk.cy, rBase, trk.streakLenPx, trk.streakAngleRad, x, y, d))
+				return true;
+			if (trk.hasNextStreak && IsMeasuredValid(trk) &&
+				ShutterCapsuleContains(trk.cx + trk.vx, trk.cy + trk.vy, rBase, trk.nextStreakLenPx, trk.nextStreakAngleRad, x, y, d))
 				return true;
 			if (!trk.maskBox.Empty())
 			{
