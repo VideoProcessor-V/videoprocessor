@@ -7,8 +7,17 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifndef VC_EXTRALEAN
+#define VC_EXTRALEAN
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <afxwin.h>
 #include "CppUnitTest.h"
 
+#include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 #include <VP-V/modules/scaling/geometry/NlsRetryHooks.h>
 #include <libplacebo/renderer.h>
 
@@ -16,6 +25,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -222,6 +232,132 @@ namespace NlsRetryHooksTestsNs
 				"s.nlsRetryHooks.WithdrawOnly(parameters);\n"
 				"s.outputFinish.OnDraw(parameters, s.dejudderMaskParamSet);\n";
 			Assert::IsTrue(WithdrawsBeforeOnDraw(early));
+		}
+
+		// F-03: when VP-V substitutes vp_NLS*.glsl in CollectFrameHooks, threading submittedNls by
+		// reference ensures Bill's NlsHookRecovery::Render compares disabled_hooks against the
+		// substituted vpNls signature and WithdrawOnly removes vpNls while keeping sibling hooks.
+		TEST_METHOD(SubstitutedVpNlsUpdatesSubmittedHookPointerForRetry)
+		{
+			pl_hook a{};
+			pl_hook billNls{};
+			pl_hook vpNls{};
+			pl_hook b{};
+			a.signature = 0x0A;
+			billNls.signature = 0x42494C4C00000001ULL;
+			vpNls.signature = 0x56504E4C53000001ULL;
+			b.signature = 0x0B;
+
+			const pl_hook* submittedNls = &billNls;
+			auto simulateCollectFrameHooks = [&](const pl_hook*& activeNls, std::vector<const pl_hook*>& out)
+			{
+				const pl_hook* effectiveNls = &vpNls;
+				out = { &a, effectiveNls, &b };
+				activeNls = effectiveNls;
+			};
+
+			std::vector<const pl_hook*> frameHooks;
+			simulateCollectFrameHooks(submittedNls, frameHooks);
+			Assert::IsTrue(submittedNls == &vpNls, L"submittedNls must update to the substituted vpNls hook");
+			Assert::AreEqual(vpNls.signature, submittedNls->signature, L"signature matches disabled vpNls hook");
+			Assert::AreNotEqual(billNls.signature, submittedNls->signature, L"negative control: Bill signature differs");
+
+			pl_render_params params = WithHooks(frameHooks);
+			Vpv::NlsRetry::Hooks retry;
+			retry.Snapshot(params, submittedNls);
+			BillRetry(params);
+			Assert::IsTrue(retry.WithdrawOnly(params), L"WithdrawOnly removes substituted vpNls on retry");
+			Assert::AreEqual(2, params.num_hooks);
+			Assert::IsTrue(params.hooks[0] == &a && params.hooks[1] == &b,
+				L"sibling hooks survive vpNls retry withdrawal in original order");
+		}
+
+		// F-03: per-host safe-fit latch, failed-signature tracking, and PrepareNlsPipeline warm-up
+		// shader-source staging + restoration.
+		TEST_METHOD(VpNlsSafeFitLatchAndWarmupStagingLifecycle)
+		{
+			int hostSentinel = 0;
+			pl_hook vpNls{};
+			vpNls.signature = 0xABCDEF0123456789ULL;
+
+			Vpv::RendererHost::ClearVpNlsSafeFit(&hostSentinel, nullptr, nullptr);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostSentinel));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostSentinel));
+
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&hostSentinel, &vpNls);
+			Assert::IsTrue(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostSentinel));
+			Assert::IsTrue(Vpv::RendererHost::HasFailedVpNlsSignature(&hostSentinel));
+
+			Vpv::RendererHost::ClearVpNlsSafeFit(&hostSentinel, nullptr, nullptr);
+			Assert::IsFalse(Vpv::RendererHost::IsVpNlsSafeFitLatched(&hostSentinel));
+			Assert::IsFalse(Vpv::RendererHost::HasFailedVpNlsSignature(&hostSentinel));
+
+			auto mockReadShader = [](const std::string& file, std::string& out, std::string&, std::string&) -> bool
+			{
+				if (file != "vp_NLS.glsl")
+					return false;
+				out = "//!HOOK OUTPUT\nconst float s = {{strength}}; const float c = {{curve}}; const int g = {{geometry}}; const float cp = {{center_protection}};\n";
+				return true;
+			};
+
+			const std::string originalBillSource = "//!HOOK OUTPUT\n// bill NLS source\n";
+			std::string billSource = originalBillSource;
+			const std::map<std::string, std::string> fixedParams = {
+				{ "strength", "0.8" },
+				{ "curve", "2.0" },
+				{ "geometry", "0" },
+				{ "center_protection", "0.1" },
+			};
+			const CustomHookChain::TemplateValues templates{};
+
+			// Negative control: non-NLS rule leaves Bill's shader source untouched.
+			ConfiguredShaderRule nonNlsRule{};
+			nonNlsRule.filename = "CfL_Prediction.glsl";
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&hostSentinel, billSource, nonNlsRule, fixedParams, templates, mockReadShader);
+			Assert::AreEqual(originalBillSource, billSource);
+
+			// Positive case: NLS rule stages expanded vp_NLS.glsl and RestoreBillNlsShaderSource restores it.
+			ConfiguredShaderRule nlsRule{};
+			nlsRule.filename = "NLS.glsl";
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&hostSentinel, billSource, nlsRule, fixedParams, templates, mockReadShader);
+			Assert::AreNotEqual(originalBillSource, billSource);
+			Assert::IsTrue(billSource.find("{{") == std::string::npos, L"staged vp_NLS source must expand templates");
+			Assert::IsTrue(billSource.find("0.8") != std::string::npos);
+
+			Vpv::RendererHost::RestoreBillNlsShaderSource(&hostSentinel, billSource);
+			Assert::AreEqual(originalBillSource, billSource);
+		}
+
+		// F-03 tripwire: seam headers/thunks thread submittedNls by reference, CoreSegments assigns
+		// effectiveNls back, and host entrance/settings wire safe-fit reporting and warm-up staging.
+		TEST_METHOD(F03SeamContractThreadsSubmittedNlsByRefAndReportsSafeFit)
+		{
+			const std::string seam = ReadSource("src/VP-V/host/VpvLvrSeam.h");
+			const std::string thunk = ReadSource("src/VP-V/host/LvrHostThunk.inl");
+			const std::string core = ReadSource("src/VP-V/segments/CoreSegments.inl");
+			const std::string entrance = ReadSource("src/VP-V/host/LvrHostRenderEntrance.cpp");
+			const std::string settings = ReadSource("src/VP-V/host/LvrHostSettingsAndPathway.cpp");
+
+			Assert::IsTrue(seam.find("const pl_hook*& submittedNls") != std::string::npos,
+				L"VpvLvrSeam.h must pass submittedNls by non-const pointer reference");
+			Assert::IsTrue(seam.find("const pl_hook* submittedNls") == std::string::npos,
+				L"VpvLvrSeam.h must not retain by-value submittedNls overloads");
+			Assert::IsTrue(thunk.find("const pl_hook*& submittedNls") != std::string::npos,
+				L"LvrHostThunk.inl must forward submittedNls by reference");
+			Assert::IsTrue(core.find("const pl_hook*& submittedNls") != std::string::npos &&
+				core.find("submittedNls = effectiveNls;") != std::string::npos,
+				L"CoreSegments.inl must write effectiveNls back into submittedNls");
+			Assert::IsTrue(core.find("FallbackCatalog::GeometrySafeFit(") != std::string::npos,
+				L"CoreSegments.inl must surface GeometrySafeFit fallback state");
+			Assert::IsTrue(entrance.find("StageVpNlsShaderSourceForWarmup(") != std::string::npos &&
+				entrance.find("RecordVpNlsSafeFitRetry(") != std::string::npos &&
+				entrance.find("FallbackCatalog::GeometrySafeFit(true)") != std::string::npos,
+				L"LvrHostRenderEntrance.cpp must stage vp_NLS warm-up and latch GeometrySafeFit on retry");
+			Assert::IsTrue(settings.find("ClearVpNlsSafeFit(") != std::string::npos &&
+				settings.find("RestoreBillNlsShaderSource(") != std::string::npos,
+				L"LvrHostSettingsAndPathway.cpp must clear safe-fit latch and restore Bill NLS source on reset");
 		}
 	};
 }

@@ -914,7 +914,15 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create WARP GPU fixture");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			struct LogGuard { TargetLutGpuFixture& f; LogGuard(TargetLutGpuFixture& fx, std::string* s) : f(fx) { f.CaptureLog(s); } ~LogGuard() { f.CaptureLog(nullptr); } } logGuard(fixture, &log);
+			struct ScopedTex {
+				pl_gpu g = nullptr; pl_tex tex = nullptr;
+				ScopedTex(pl_gpu gpu_, pl_tex t) : g(gpu_), tex(t) {}
+				~ScopedTex() { if (g && tex) pl_tex_destroy(g, &tex); }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+				operator pl_tex() const { return tex; }
+			};
 
 			pl_fmt f4Sample = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -938,22 +946,23 @@ namespace VideoProcessorTest
 				}
 			pl_tex_params sp{};
 			sp.w = sw; sp.h = sh; sp.format = f4Sample; sp.sampleable = true; sp.initial_data = srcPx.data();
-			pl_tex srcTex = pl_tex_create(gpu, &sp);
+			ScopedTex srcTex(gpu, pl_tex_create(gpu, &sp));
 
 			// Uniform clean kP10gGrainLevel (N_b = 0 -> g = 1.0) so blend weights stay well-behaved.
 			std::vector<float> p10gData(4u * 4u * 4u, 0.0f);
 			for (size_t i = 0; i < 16; ++i) p10gData[i * 4u + 3u] = 1.0f;
 			pl_tex_params gp{};
 			gp.w = 4; gp.h = 4; gp.format = f4Sample; gp.sampleable = true; gp.initial_data = p10gData.data();
-			pl_tex p10gTex = pl_tex_create(gpu, &gp);
+			ScopedTex p10gTex(gpu, pl_tex_create(gpu, &gp));
 
 			pl_tex_params dp{};
 			dp.w = ow; dp.h = oh; dp.format = f4Target; dp.renderable = true; dp.host_readable = true;
-			pl_tex dstTex = pl_tex_create(gpu, &dp);
-			Assert::IsTrue(srcTex && p10gTex && dstTex);
+			ScopedTex dstTex(gpu, pl_tex_create(gpu, &dp));
+			Assert::IsTrue(srcTex.tex && p10gTex.tex && dstTex.tex);
 
 			auto renderConfig = [&](const char* sharpTok, const char* safeTok, float sharpAntiring, float wBase) -> std::vector<float> {
 				AdaptiveDownscale::Module mod;
+				struct ModGuard { AdaptiveDownscale::Module& m; ~ModGuard() { m.Release(); } } modGuard{ mod };
 				AdaptiveDownscaleStage::Stage stage{ mod };
 				AdaptiveDownscale::Settings st;
 				st.float32Picture = true;
@@ -987,7 +996,7 @@ namespace VideoProcessorTest
 					if (id == VpSkeleton::kP10gGrainLevel)
 					{
 						ar.status = VpSkeleton::AcquireStatus::Reused;
-						ar.gpu.resource = const_cast<void*>(static_cast<const void*>(p10gTex));
+						ar.gpu.resource = const_cast<void*>(static_cast<const void*>(p10gTex.tex));
 						ar.gpu.width = 4;
 						ar.gpu.height = 4;
 					}
@@ -1078,9 +1087,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(over8 < over0 * 0.5f && maxDiff(ar0, ar8) > 2.0f / 1023.0f,
 				L"SC-06: upscale_sharp_antiring=0.8 must suppress step ringing relative to 0.0");
 
-			pl_tex_destroy(gpu, &dstTex);
-			pl_tex_destroy(gpu, &p10gTex);
-			pl_tex_destroy(gpu, &srcTex);
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(log);
 		}

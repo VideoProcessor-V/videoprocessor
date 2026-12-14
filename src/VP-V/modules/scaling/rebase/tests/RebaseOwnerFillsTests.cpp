@@ -1411,6 +1411,8 @@ namespace VideoProcessorTest
 
 			Assert::IsFalse(VpRebase::OwnerFills::RebasedStampCurrent(&segHostTag, segFacts),
 				L"L2: Segment::ReleaseDevice(gpu) must invalidate p6RunnerHost stamps");
+			Assert::IsNull(VpRebase::OwnerFills::RebasedFactsOf(rSegBefore),
+				L"F-05 / T-04: RebasedFactsOf must fail closed (nullptr) after Segment::ReleaseDevice");
 			SkeletonMemo segMemoAfter;
 			initP38Memo(segMemoAfter, &segHostTag);
 			const AcquireResult rSegAfter = segMemoAfter.Acquire(kRebasedPlanes, 701, AcquireForm::Gpu, keyP1);
@@ -1716,6 +1718,81 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0u, seenP10Keys[0].cropW);
 				Assert::AreEqual(0u, seenP10Keys[0].cropH);
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(CrossfadeSlotCoexistenceSizeFilteringAndBeginPrune)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(CrossfadeSlotCoexistenceSizeFilteringAndBeginPrune)
+		{
+			using namespace VpSkeleton;
+			int hostTag = 0;
+			const RebaseOwnerCleanupGuard guard(&hostTag);
+
+			pl_tex_t mainTex{};
+			mainTex.params.w = 1920;
+			mainTex.params.h = 1080;
+			pl_frame mainFrame{};
+			mainFrame.num_planes = 1;
+			mainFrame.planes[0].texture = &mainTex;
+
+			pl_tex_t fadeTex{};
+			fadeTex.params.w = 2560;
+			fadeTex.params.h = 1440;
+			pl_frame fadeFrame{};
+			fadeFrame.num_planes = 1;
+			fadeFrame.planes[0].texture = &fadeTex;
+
+			// F-10: Publish Path::Main (slot 0) and Path::CrossfadeFrom (slot 2) for the same seq.
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostTag, 801u, mainFrame, 0, 1u);
+			VpRebase::OwnerFills::PublishRebasedPlanes(&hostTag, 801u, fadeFrame, 2, 1u);
+
+			auto initMemo = [&](SkeletonMemo& m) {
+				m.SetHost(&hostTag);
+				m.RegisterOwnerFill(kRebasedPlanes, AcquireForm::Gpu, "scaling.rebase",
+					VpRebase::OwnerFills::MakeP38OwnerFill());
+			};
+
+			// Unsized query prefers non-crossfade slot (slot 0: 1920x1080).
+			{
+				SkeletonMemo m;
+				initMemo(m);
+				VariantKey k{};
+				k.stage = VpRebase::OwnerFills::RebasedStage();
+				k.plane = 1;
+				const AcquireResult r = m.Acquire(kRebasedPlanes, 801u, AcquireForm::Gpu, k);
+				Assert::IsTrue(r.Ok(), L"F-10: unsized acquire must succeed");
+				Assert::AreEqual(1920u, r.gpu.width, L"F-10: unsized acquire must prefer Path::Main over kSlotCrossfade");
+				Assert::AreEqual(1080u, r.gpu.height);
+			}
+
+			// Sized query for 2560x1440 selects slot 2 (CrossfadeFrom).
+			{
+				SkeletonMemo m;
+				initMemo(m);
+				VariantKey k{};
+				k.stage = VpRebase::OwnerFills::RebasedStage();
+				k.plane = 1;
+				k.width = 2560u;
+				k.height = 1440u;
+				const AcquireResult r = m.Acquire(kRebasedPlanes, 801u, AcquireForm::Gpu, k);
+				Assert::IsTrue(r.Ok(), L"F-10: sized acquire for crossfade dimensions must match slot 2");
+				Assert::AreEqual(2560u, r.gpu.width);
+				Assert::AreEqual(1440u, r.gpu.height);
+			}
+
+			// FramePhase::Begin retains live current entries across repeat VSyncs and prunes stale ones.
+			VpRebase::OwnerFills::NoteRebaseApply(&hostTag, 2);
+			VpRebase::OwnerFills::RegisterRebaseOwnerModule();
+			RendererExtension::FrameContext beginCtx{};
+			beginCtx.host = &hostTag;
+			beginCtx.phase = RendererExtension::FramePhase::Begin;
+			Vpv::Hub::ExtensionHub::Instance().OnFrame(beginCtx);
+
+			Assert::IsTrue(VpRebase::OwnerFills::HasPublishedRebasedPlane(801u, 0, &mainTex, 1920, 1080, &hostTag),
+				L"F-10: FramePhase::Begin must preserve unmodified slot 0 across repeat VSync");
+			Assert::IsFalse(VpRebase::OwnerFills::HasPublishedRebasedPlane(801u, 0, &fadeTex, 2560, 1440, &hostTag),
+				L"F-10: FramePhase::Begin must prune overwritten slot 2");
 		}
 	};
 }

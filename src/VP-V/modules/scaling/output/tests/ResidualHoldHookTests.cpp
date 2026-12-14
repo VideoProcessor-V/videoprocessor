@@ -7,6 +7,37 @@
 
 namespace VideoProcessorTest
 {
+	namespace
+	{
+		struct ScopedTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			ScopedTex(const ScopedTex&) = delete;
+			ScopedTex& operator=(const ScopedTex&) = delete;
+			ScopedTex(ScopedTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.tex = nullptr; }
+			operator pl_tex() const { return tex; }
+		};
+
+		struct HookGuard
+		{
+			const pl_hook* hook = nullptr;
+			explicit HookGuard(const pl_hook* h = nullptr) : hook(h) {}
+			~HookGuard() { if (hook) pl_mpv_user_shader_destroy(&hook); }
+			HookGuard(const HookGuard&) = delete;
+			HookGuard& operator=(const HookGuard&) = delete;
+			operator const pl_hook*() const { return hook; }
+		};
+
+		struct ModuleReleaseGuard
+		{
+			AdaptiveDownscale::Module& mod;
+			~ModuleReleaseGuard() { mod.Release(); }
+		};
+	}
+
 	TEST_CLASS(ResidualHoldHookTests)
 	{
 	public:
@@ -31,8 +62,8 @@ namespace VideoProcessorTest
 				"//!WHEN OUTPUT.h HOOKED.h / 1.300 >\n"
 				"//!DESC test nearest luma doubler\n"
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
-			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
-			Assert::IsNotNull(cnn);
+			HookGuard cnn(pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1));
+			Assert::IsNotNull(cnn.hook);
 			pl_fmt rgba16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(rgba16);
@@ -46,9 +77,10 @@ namespace VideoProcessorTest
 			const float trustValue[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
 			pl_tex_params tp1{};
 			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
-			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
-			pl_tex trusted = makeField(1.0f), untrusted = makeField(0.0f);
-			Assert::IsTrue(frameTrust && trusted && untrusted);
+			ScopedTex frameTrust(gpu, pl_tex_create(gpu, &tp1));
+			ScopedTex trusted(gpu, makeField(1.0f));
+			ScopedTex untrusted(gpu, makeField(0.0f));
+			Assert::IsTrue(frameTrust.tex && trusted.tex && untrusted.tex);
 			// Frame f: the texture plus fine detail that changes every frame.
 			auto frameOf = [&](int f) {
 				return MakeDejudderFrame(width, height,
@@ -60,7 +92,8 @@ namespace VideoProcessorTest
 				UploadDejudderFrame(gpu, frame, planes);
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = rgba16; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image{};
 				image.num_planes = 2;
 				image.planes[0].texture = planes.planes.luma; image.planes[0].components = 1; image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
@@ -81,7 +114,6 @@ namespace VideoProcessorTest
 				std::vector<uint16_t> px(static_cast<size_t>(ow) * oh * 4);
 				pl_tex_transfer_params d{}; d.tex = target; d.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 			const int frames = 10;
@@ -89,6 +121,7 @@ namespace VideoProcessorTest
 			for (int f = 0; f < frames; ++f) faithful.push_back(render(frameOf(f), {}));
 			auto run = [&](bool stabilise, pl_tex field) {
 				AdaptiveDownscale::Module module;
+				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
 				st.grainMap = false;
 				st.grainLo = 1000.0f; st.grainHi = 2000.0f;   // no grain: w = w_base
@@ -144,8 +177,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(flickerOf(held.first) < 0.7 * flickerOf(today.first), L"the CNN residual flickers less when held");
 			Assert::AreEqual(0, maxDiff(untrustedRun.first.back(), today.first.back()), L"untrusted: today's output exactly");
 			Assert::AreEqual(0, maxDiff(offWithField.first.back(), today.first.back()), L"off: today's output exactly");
-			pl_tex_destroy(gpu, &frameTrust); pl_tex_destroy(gpu, &trusted); pl_tex_destroy(gpu, &untrusted);
-			pl_mpv_user_shader_destroy(&cnn);
+
 		}
 
 		TEST_METHOD(SsimResidualHeldAlongTrustedVectors)
@@ -158,11 +190,11 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create());
 			pl_gpu gpu = fixture.Gpu();
-			const pl_hook* ssim = nullptr;
+			HookGuard ssim;
 			{
 				const std::string source = LoadBundledShader("SSimDownscaler.glsl");
-				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
-				Assert::IsNotNull(ssim);
+				ssim.hook = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
+				Assert::IsNotNull(ssim.hook);
 			}
 			static constexpr int width = 256, height = 128;
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
@@ -199,12 +231,14 @@ namespace VideoProcessorTest
 			const float trustValue[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
 			pl_tex_params tp1{};
 			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
-			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
-			pl_tex trusted = makeField(1.0f), untrusted = makeField(0.0f);
-			Assert::IsTrue(frameTrust && trusted && untrusted);
+			ScopedTex frameTrust(gpu, pl_tex_create(gpu, &tp1));
+			ScopedTex trusted(gpu, makeField(1.0f));
+			ScopedTex untrusted(gpu, makeField(0.0f));
+			Assert::IsTrue(frameTrust.tex && trusted.tex && untrusted.tex);
 
 			auto run = [&](bool stabilise, pl_tex field, bool flicker, int frames, float wBase = -1.0f) {
 				AdaptiveDownscale::Module module;
+				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = false;
@@ -214,7 +248,8 @@ namespace VideoProcessorTest
 				std::vector<std::vector<uint16_t>> outputs;
 				for (int f = 0; f < frames; ++f)
 				{
-					pl_tex src = picture(static_cast<unsigned>(1000 + f), flicker ? 0.03 : 0.0);
+					ScopedTex src(gpu, picture(static_cast<unsigned>(1000 + f), flicker ? 0.03 : 0.0));
+					Assert::IsNotNull(src.tex);
 					module.SetFrame(st, static_cast<uint64_t>(10 + f), 1.0f / 24.0f);
 					module.ClearMotion();
 					if (field)
@@ -228,7 +263,8 @@ namespace VideoProcessorTest
 					}
 					pl_tex_params tp{};
 					tp.w = width / 2; tp.h = height / 2; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
-					pl_tex target = pl_tex_create(gpu, &tp);
+					ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+					Assert::IsNotNull(target.tex);
 					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
 					pl_render_params params = pl_render_default_params;
@@ -244,8 +280,6 @@ namespace VideoProcessorTest
 					pl_tex_transfer_params dl{}; dl.tex = target; dl.ptr = px.data();
 					Assert::IsTrue(pl_tex_download(gpu, &dl));
 					outputs.push_back(px);
-					pl_tex_destroy(gpu, &target);
-					pl_tex_destroy(gpu, &src);
 				}
 				const unsigned long long held = module.StabilisedFrames();
 				module.Release();
@@ -301,8 +335,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, maxDiff(untrustedFlicker.first.back(), todayFlicker.first.back()), L"untrusted: today's output exactly");
 			Assert::AreEqual(0.0, maxDiff(offWithField.first.back(), todayFlicker.first.back()), L"off: today's output exactly");
 			Assert::IsTrue(maxDiff(heldStill.first.back(), todayStill.first.back()) <= 1.0, L"a still picture keeps today's output (within a code)");
-			pl_tex_destroy(gpu, &frameTrust); pl_tex_destroy(gpu, &trusted); pl_tex_destroy(gpu, &untrusted);
-			pl_mpv_user_shader_destroy(&ssim);
+
 		}
 
 		TEST_METHOD(SsimResidualStabiliseLeavesGrainBlocks)
@@ -315,11 +348,11 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create());
 			pl_gpu gpu = fixture.Gpu();
-			const pl_hook* ssim = nullptr;
+			HookGuard ssim;
 			{
 				const std::string source = LoadBundledShader("SSimDownscaler.glsl");
-				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
-				Assert::IsNotNull(ssim);
+				ssim.hook = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
+				Assert::IsNotNull(ssim.hook);
 			}
 			static constexpr int width = 256, height = 128;
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR));
@@ -349,12 +382,12 @@ namespace VideoProcessorTest
 			for (size_t i = 0; i < f.size(); i += 4) { f[i] = 0.0f; f[i + 1] = 0.0f; f[i + 2] = 1.0f; f[i + 3] = 0.0f; }
 			pl_tex_params fp{};
 			fp.w = width / 16; fp.h = height / 16; fp.format = pl_find_named_fmt(gpu, "rgba32f"); fp.sampleable = true; fp.initial_data = f.data();
-			pl_tex trusted = pl_tex_create(gpu, &fp);
+			ScopedTex trusted(gpu, pl_tex_create(gpu, &fp));
 			const float trustValue[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
 			pl_tex_params tp1{};
 			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
-			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
-			Assert::IsTrue(trusted && frameTrust);
+			ScopedTex frameTrust(gpu, pl_tex_create(gpu, &tp1));
+			Assert::IsTrue(trusted.tex && frameTrust.tex);
 
 			// Live P10g grain-level map: left half grainy (N_b > 0, matching sigma = 0.03 * 1023 codes),
 			// right half clean (N_b = 0.0 -> g = 1.0 -> grainy = 0.0, must STILL be stabilised by the hold).
@@ -371,11 +404,12 @@ namespace VideoProcessorTest
 				}
 			pl_tex_params gp{};
 			gp.w = gw; gp.h = gh; gp.format = pl_find_named_fmt(gpu, "rgba32f"); gp.sampleable = true; gp.initial_data = p10g.data();
-			pl_tex grainLevelTex = pl_tex_create(gpu, &gp);
-			Assert::IsNotNull(grainLevelTex);
+			ScopedTex grainLevelTex(gpu, pl_tex_create(gpu, &gp));
+			Assert::IsNotNull(grainLevelTex.tex);
 
 			auto run = [&](bool stabilise, bool guard, int frames) {
 				AdaptiveDownscale::Module module;
+				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
 				st.grainSmoothMs = 0.0f;
 				st.grainMap = true;
@@ -384,7 +418,8 @@ namespace VideoProcessorTest
 				std::vector<std::vector<uint16_t>> outputs;
 				for (int k = 0; k < frames; ++k)
 				{
-					pl_tex src = picture(static_cast<unsigned>(2000 + k));
+					ScopedTex src(gpu, picture(static_cast<unsigned>(2000 + k)));
+					Assert::IsNotNull(src.tex);
 					module.SetFrame(st, static_cast<uint64_t>(10 + k), 1.0f / 24.0f);
 					module.ClearMotion();
 					AdaptiveDownscale::GrainLevelSource gl{};
@@ -401,7 +436,8 @@ namespace VideoProcessorTest
 					module.SetMotion(m);
 					pl_tex_params tp{};
 					tp.w = width / 2; tp.h = height / 2; tp.format = dstFmt; tp.renderable = true; tp.host_readable = true;
-					pl_tex target = pl_tex_create(gpu, &tp);
+					ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+					Assert::IsNotNull(target.tex);
 					pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 					pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
 					pl_render_params params = pl_render_default_params;
@@ -419,8 +455,6 @@ namespace VideoProcessorTest
 					pl_tex_transfer_params dl{}; dl.tex = target; dl.ptr = px.data();
 					Assert::IsTrue(pl_tex_download(gpu, &dl));
 					outputs.push_back(px);
-					pl_tex_destroy(gpu, &target);
-					pl_tex_destroy(gpu, &src);
 				}
 				module.Release();
 				return outputs;
@@ -485,10 +519,7 @@ namespace VideoProcessorTest
 				(L"negative control: clean right half (N_b=0) must diverge from unheld output: " + wtext).c_str());
 			for (int k = 0; k < frames; ++k)
 				Assert::IsTrue(legacy[k] == legacyAgain[k], L"off: deterministic, the established pass");
-			pl_tex_destroy(gpu, &grainLevelTex);
-			pl_tex_destroy(gpu, &frameTrust);
-			pl_tex_destroy(gpu, &trusted);
-			pl_mpv_user_shader_destroy(&ssim);
+
 		}
 
 		// SC-15 (WARP GPU): exercise the shipping default (cnnResidualStabilise = true + residualGrainGuard = true
@@ -513,8 +544,8 @@ namespace VideoProcessorTest
 				"//!WHEN OUTPUT.h HOOKED.h / 1.300 >\n"
 				"//!DESC test nearest luma doubler\n"
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
-			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
-			Assert::IsNotNull(cnn);
+			HookGuard cnn(pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1));
+			Assert::IsNotNull(cnn.hook);
 			pl_fmt rgba16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(rgba16);
@@ -536,7 +567,7 @@ namespace VideoProcessorTest
 				}
 			pl_tex_params fp{};
 			fp.w = bw; fp.h = bh; fp.format = pl_find_named_fmt(gpu, "rgba32f"); fp.sampleable = true; fp.initial_data = fieldData.data();
-			pl_tex fieldTex = pl_tex_create(gpu, &fp);
+			ScopedTex fieldTex(gpu, pl_tex_create(gpu, &fp));
 
 			// P10g grain level: left half N_b = 144 (sigma = 12 10-bit codes -> 8-bit energy ~10.7 > grainHi=8 -> guard=0),
 			// right half N_b = 0 (clean -> guard=1).
@@ -550,13 +581,13 @@ namespace VideoProcessorTest
 				}
 			pl_tex_params gp{};
 			gp.w = bw; gp.h = bh; gp.format = pl_find_named_fmt(gpu, "rgba32f"); gp.sampleable = true; gp.initial_data = p10gData.data();
-			pl_tex p10gTex = pl_tex_create(gpu, &gp);
+			ScopedTex p10gTex(gpu, pl_tex_create(gpu, &gp));
 
 			const float trustValue[4] = { 1.0f, 1.0f, 0.0f, 1.0f };
 			pl_tex_params tp1{};
 			tp1.w = 1; tp1.h = 1; tp1.format = pl_find_named_fmt(gpu, "rgba32f"); tp1.sampleable = true; tp1.initial_data = trustValue;
-			pl_tex frameTrust = pl_tex_create(gpu, &tp1);
-			Assert::IsTrue(fieldTex && p10gTex && frameTrust);
+			ScopedTex frameTrust(gpu, pl_tex_create(gpu, &tp1));
+			Assert::IsTrue(fieldTex.tex && p10gTex.tex && frameTrust.tex);
 
 			// Frame f: strong flickering fine detail across the whole frame so left (grainy), right-top (clean still),
 			// and right-bottom (clean high-shear) all carry identical temporal flicker amplitude!
@@ -572,7 +603,8 @@ namespace VideoProcessorTest
 				UploadDejudderFrame(gpu, frame, planes);
 				pl_tex_params tp{};
 				tp.w = ow; tp.h = oh; tp.format = rgba16; tp.renderable = true; tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image{};
 				image.num_planes = 2;
 				image.planes[0].texture = planes.planes.luma; image.planes[0].components = 1; image.planes[0].component_mapping[0] = PL_CHANNEL_Y;
@@ -593,7 +625,6 @@ namespace VideoProcessorTest
 				std::vector<uint16_t> px(static_cast<size_t>(ow) * oh * 4u);
 				pl_tex_transfer_params d{}; d.tex = target; d.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 
@@ -603,6 +634,7 @@ namespace VideoProcessorTest
 				faithful.push_back(render(frameOf(f), {}));
 			auto run = [&](bool stabilise, bool guard) {
 				AdaptiveDownscale::Module module;
+				ModuleReleaseGuard modGuard{ module };
 				AdaptiveDownscale::Settings st;
 				st.grainMap = true;
 				st.grainLo = 2.0f; st.grainHi = 8.0f;
@@ -690,10 +722,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(std::fabs(rbGuard - rbToday) <= 0.05 * rbToday,
 				L"SC-15: high-shear clean quadrant must suppress residual hold");
 
-			pl_tex_destroy(gpu, &frameTrust);
-			pl_tex_destroy(gpu, &p10gTex);
-			pl_tex_destroy(gpu, &fieldTex);
-			pl_mpv_user_shader_destroy(&cnn);
+
 		}
 	};
 }

@@ -457,6 +457,8 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 				renderOnDevice(devB, 2u, true);
 				Assert::IsTrue(mod.PublishedGrainUsed(),
 					L"T3-AUD-08: Freshly bound Device B P10g must NOT be wiped by ForgetGpuHandles() on Frame 1 after GPU recreate");
+				// T-01: release mod while devB's pl_gpu is still alive (outer ModGuard::Release() becomes a no-op).
+				mod.Release();
 			}
 		}
 
@@ -568,9 +570,24 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 				Assert::IsTrue(in.is_open(), L"Open repo shader file");
 				return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 			};
+			const std::map<std::string, std::string> nlsTemplates = {
+				{ "strength", "1.0" },
+				{ "curve", "2.0" },
+				{ "geometry", "0.0" },
+				{ "center_protection", "0.5" },
+				{ "axis_balance", "0.0" },
+				{ "max_center_zoom", "1.1" },
+				{ "horizontal_center_protection", "0.5" },
+				{ "vertical_center_protection", "0.5" }
+			};
 			for (const char* shaderFile : { "vp_NLS.glsl", "vp_NLSPlus.glsl" })
 			{
-				const std::string src = readRepoShader(shaderFile);
+				std::string src = readRepoShader(shaderFile);
+				std::string tmplReason;
+				Assert::IsTrue(CustomHookChain::ApplyTemplates(src, CustomHookChain::TemplateValues{}, nlsTemplates, tmplReason),
+					L"T-02: vp_NLS / vp_NLSPlus template expansion must succeed");
+				Assert::IsTrue(src.find("{{") == std::string::npos,
+					L"T-02: vp_NLS / vp_NLSPlus must have zero unexpanded template tokens");
 				const pl_hook* h = pl_mpv_user_shader_parse(gpu, src.c_str(), src.size());
 				Assert::IsNotNull(h, L"vp_NLS / vp_NLSPlus shader must parse cleanly");
 				struct NlsHookGuard { const pl_hook* p; ~NlsHookGuard() { if (p) pl_mpv_user_shader_destroy(&p); } } nhg{ h };
@@ -588,14 +605,55 @@ imageStore(out_img, p, vec4(out0, out1, out2, out3));
 						const size_t o = (size_t(y) * W + x) * 4;
 						lb[o] = lb[o + 1] = lb[o + 2] = act ? 1.0f : 0.0f; lb[o + 3] = 1.0f;
 					}
+				cleanLog.clear();
 				const auto outNls = renderRgba32f(W, H, W, H, lb, { h }, false);
+				const pl_render_errors errs = pl_renderer_get_errors(fx.Renderer());
+				Assert::AreEqual(uint64_t{ 0 }, static_cast<uint64_t>(errs.errors),
+					L"T-02: vp_NLS / vp_NLSPlus must compile and execute without render errors");
+				Assert::AreEqual(0, errs.num_disabled_hooks,
+					L"T-02: vp_NLS / vp_NLSPlus hook must not be disabled");
+				Assert::IsTrue(cleanLog.empty(),
+					L"T-02: vp_NLS / vp_NLSPlus render must emit zero error/warning logs");
+				auto nlsMapClassic = [](double u, double ratio) {
+					const double c = u * 2.0 - 1.0;
+					const double r = std::fabs(c);
+					const double mr = ratio * r - (ratio - 1.0) * r * r;
+					return (c < 0.0 ? -mr : mr) * 0.5 + 0.5;
+				};
+				int topActiveRow = -1, botActiveRow = -1;
+				for (int y = 0; y < H; ++y)
+				{
+					const double m = nlsMapClassic((static_cast<double>(y) + 0.5) / static_cast<double>(H), 1.25);
+					if (m >= 0.25 && m <= 0.75)
+					{
+						if (topActiveRow < 0) topActiveRow = y;
+						botActiveRow = y;
+					}
+				}
+				Assert::IsTrue(topActiveRow > 36 && botActiveRow < 107 && topActiveRow < botActiveRow,
+					L"SCAL-SH-03: warped active band must shift inward under stretch_ratio=1.25");
 				for (int x = 16; x < W - 16; ++x)
 				{
-					Assert::AreEqual(0.0f, outNls[(size_t(35) * W + x) * 4], 1e-3f, L"SCAL-SH-05: top bar must stay 0.0 (no ringing glow)");
-					Assert::AreEqual(0.0f, outNls[(size_t(108) * W + x) * 4], 1e-3f, L"SCAL-SH-05: bottom bar must stay 0.0 (no ringing glow)");
-					Assert::IsTrue(outNls[(size_t(36) * W + x) * 4] >= 0.98f, L"SCAL-SH-03: top active border must not bleed black bar");
-					Assert::IsTrue(outNls[(size_t(107) * W + x) * 4] >= 0.98f, L"SCAL-SH-03: bottom active border must not bleed black bar");
+					Assert::AreEqual(0.0f, outNls[(size_t(topActiveRow - 1) * W + x) * 4], 1e-3f, L"SCAL-SH-05: top bar must stay 0.0 (no ringing glow)");
+					Assert::AreEqual(0.0f, outNls[(size_t(botActiveRow + 1) * W + x) * 4], 1e-3f, L"SCAL-SH-05: bottom bar must stay 0.0 (no ringing glow)");
+					Assert::IsTrue(outNls[(size_t(topActiveRow) * W + x) * 4] >= 0.98f, L"SCAL-SH-03: top active border must not bleed black bar");
+					Assert::IsTrue(outNls[(size_t(botActiveRow) * W + x) * 4] >= 0.98f, L"SCAL-SH-03: bottom active border must not bleed black bar");
 				}
+				// T-02 positive control: verify non-zero nonlinear warp displacement on a vertical ramp inside active bounds.
+				std::vector<float> ramp(size_t(W) * H * 4, 0.0f);
+				for (int y = 0; y < H; ++y)
+					for (int x = 0; x < W; ++x)
+					{
+						const float v = (y >= 36 && y < 108) ? (static_cast<float>(y - 36) / 71.0f) : 0.0f;
+						const size_t o = (size_t(y) * W + x) * 4;
+						ramp[o] = ramp[o + 1] = ramp[o + 2] = v; ramp[o + 3] = 1.0f;
+					}
+				const auto outRamp = renderRgba32f(W, H, W, H, ramp, { h }, false);
+				float maxWarpDiff = 0.0f;
+				for (int y = 40; y < 104; ++y)
+					maxWarpDiff = (std::max)(maxWarpDiff, std::fabs(outRamp[(size_t(y) * W + W / 2) * 4] - ramp[(size_t(y) * W + W / 2) * 4]));
+				Assert::IsTrue(maxWarpDiff > 1e-2f,
+					L"T-02: vp_NLS / vp_NLSPlus must produce non-zero nonlinear warp displacement");
 			}
 		}
 

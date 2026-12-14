@@ -745,5 +745,57 @@ namespace VideoProcessorTest
 			const Controller::Outcome o = ctrl.Frame(true, ctx, 0.5, 0.5, 1.0, 1.0);
 			Assert::IsFalse(o.hold, L"Adopt(nullptr) must not wedge controller in pending hold");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourceSignatureDecoupledFromTargetResizeAndCropSteps)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourceSignatureDecoupledFromTargetResizeAndCropSteps)
+		{
+			using namespace VpRebaseWarmup;
+			RebaseWarmupJobTestDetail::FakePlaneTextures a;
+			RebaseWarmupJobTestDetail::FakePlaneTextures resized;
+			resized.tgtTex.params.w = 3839;   // 1 px window resize
+			resized.tgtTex.params.h = 2159;
+			RebaseWarmupJobTestDetail::FakePlaneTextures cropStep1;
+			cropStep1.src.crop = { 0.0f, 140.0f, 3840.0f, 2020.0f };
+			RebaseWarmupJobTestDetail::FakePlaneTextures cropStep2;
+			cropStep2.src.crop = { 0.0f, 142.0f, 3840.0f, 2018.0f };
+			RebaseWarmupJobTestDetail::FakePlaneTextures diffSource;
+			diffSource.yTex.params.w = 1920;
+
+			// F-07: sourceSignature is invariant to target dims/crop and float source.crop,
+			// but sensitive to source plane dimensions, kernel, and revision.
+			const unsigned long long sigBase = MakeSourceSignature(1ull, a.src, -1);
+			Assert::AreNotEqual(0ull, sigBase);
+			Assert::AreEqual(sigBase, MakeSourceSignature(1ull, resized.src, -1),
+				L"F-07: target resize must not change sourceSignature");
+			Assert::AreEqual(sigBase, MakeSourceSignature(1ull, cropStep1.src, -1),
+				L"F-07: source.crop must not change sourceSignature");
+			Assert::AreEqual(sigBase, MakeSourceSignature(1ull, cropStep2.src, -1),
+				L"F-07: crop step must not change sourceSignature");
+			Assert::AreNotEqual(sigBase, MakeSourceSignature(1ull, diffSource.src, -1),
+				L"F-07: source plane dimension change must change sourceSignature");
+			Assert::AreNotEqual(sigBase, MakeSourceSignature(1ull, a.src, 2),
+				L"F-07: kernel change must change sourceSignature");
+			Assert::AreNotEqual(sigBase, MakeSourceSignature(2ull, a.src, -1),
+				L"F-07: revision change must change sourceSignature");
+
+			// F-07: Bucketed warmKey is stable across crop steps (both cropped) and small target resizes
+			// inside the same downscale/shmem bucket when dynamic_constants == true.
+			Assert::AreEqual(
+				MakeContractKey(1ull, cropStep1.src, cropStep1.dst, -1, true),
+				MakeContractKey(1ull, cropStep2.src, cropStep2.dst, -1, true),
+				L"F-07: crop step within cropped bucket must reuse warmKey");
+			RebaseWarmupJobTestDetail::FakePlaneTextures winA;
+			winA.tgtTex.params.w = 2560;
+			winA.tgtTex.params.h = 1440;
+			RebaseWarmupJobTestDetail::FakePlaneTextures winB;
+			winB.tgtTex.params.w = 2559;
+			winB.tgtTex.params.h = 1439;
+			Assert::AreEqual(
+				MakeContractKey(1ull, winA.src, winA.dst, -1, true),
+				MakeContractKey(1ull, winB.src, winB.dst, -1, true),
+				L"F-07: 1 px window resize in same scale bucket must reuse warmKey");
+		}
 	};
 }

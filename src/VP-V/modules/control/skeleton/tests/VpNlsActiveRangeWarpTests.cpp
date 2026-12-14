@@ -173,8 +173,9 @@ namespace VpNlsActiveRangeWarpTestsNs
 		//   2. Test DLL directory (<dll_dir>\shaders\vp_NLS.glsl, <dll_dir>\vp_NLS.glsl)
 		//   3. Repo root derived from __FILE__ (<repo>\shaders\vp_NLS.glsl)
 		//   4. Current working directory (shaders\vp_NLS.glsl)
-		std::string ResolveVpNlsShaderSource()
+		std::string ResolveVpNlsShaderFile(const char* fileName)
 		{
+			const std::string fname(fileName);
 			std::vector<std::string> candidates;
 
 			// 1. VP_TEST_SHADER_DIR environment variable.
@@ -188,8 +189,8 @@ namespace VpNlsActiveRangeWarpTestsNs
 					dir.pop_back();
 				if (!dir.empty())
 				{
-					candidates.push_back(dir + "\\vp_NLS.glsl");
-					candidates.push_back(dir + "\\shaders\\vp_NLS.glsl");
+					candidates.push_back(dir + "\\" + fname);
+					candidates.push_back(dir + "\\shaders\\" + fname);
 				}
 			}
 
@@ -197,7 +198,7 @@ namespace VpNlsActiveRangeWarpTestsNs
 			HMODULE hMod = nullptr;
 			if (GetModuleHandleExA(
 					GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-					reinterpret_cast<LPCSTR>(&ResolveVpNlsShaderSource), &hMod) && hMod)
+					reinterpret_cast<LPCSTR>(&ResolveVpNlsShaderFile), &hMod) && hMod)
 			{
 				char modPath[MAX_PATH] = {};
 				const DWORD len = GetModuleFileNameA(hMod, modPath, MAX_PATH);
@@ -208,8 +209,8 @@ namespace VpNlsActiveRangeWarpTestsNs
 					if (sep != std::string::npos)
 					{
 						dir.resize(sep);
-						candidates.push_back(dir + "\\shaders\\vp_NLS.glsl");
-						candidates.push_back(dir + "\\vp_NLS.glsl");
+						candidates.push_back(dir + "\\shaders\\" + fname);
+						candidates.push_back(dir + "\\" + fname);
 					}
 				}
 			}
@@ -222,12 +223,12 @@ namespace VpNlsActiveRangeWarpTestsNs
 				if (pos != std::string::npos)
 				{
 					path.resize(pos + 1);
-					candidates.push_back(path + "shaders\\vp_NLS.glsl");
+					candidates.push_back(path + "shaders\\" + fname);
 				}
 			}
 
 			// 4. Current working directory.
-			candidates.push_back("shaders\\vp_NLS.glsl");
+			candidates.push_back("shaders\\" + fname);
 
 			std::string source;
 			for (const std::string& candidate : candidates)
@@ -240,8 +241,19 @@ namespace VpNlsActiveRangeWarpTestsNs
 			for (const std::string& candidate : candidates)
 				tried += "  " + candidate + "\n";
 			const std::wstring wtried(tried.begin(), tried.end());
-			Assert::Fail((L"Failed to locate shaders/vp_NLS.glsl; probed:\n" + wtried).c_str());
+			const std::wstring wfname(fname.begin(), fname.end());
+			Assert::Fail((L"Failed to locate shaders/" + wfname + L"; probed:\n" + wtried).c_str());
 			return {};
+		}
+
+		std::string ResolveVpNlsShaderSource()
+		{
+			return ResolveVpNlsShaderFile("vp_NLS.glsl");
+		}
+
+		std::string ResolveVpNlsPlusShaderSource()
+		{
+			return ResolveVpNlsShaderFile("vp_NLSPlus.glsl");
 		}
 
 		void ReplaceAll(std::string& text, const std::string& from, const std::string& to)
@@ -270,6 +282,27 @@ namespace VpNlsActiveRangeWarpTestsNs
 			ScopedPlHook hook(pl_mpv_user_shader_parse(dev.PlGpu(), source.data(), source.size()));
 			Assert::IsNotNull(hook.hook, L"libplacebo failed to parse shaders/vp_NLS.glsl");
 			dev.AssertCleanLog(L"ParseVpNlsHook");
+			return hook;
+		}
+
+		// Parses bundled shaders/vp_NLSPlus.glsl with 2-axis balance and asserts zero libplacebo warnings/errors.
+		ScopedPlHook ParseVpNlsPlusHook(ScopedLibplaceboD3d11& dev, const char* axisBalance = "0.25")
+		{
+			std::string source = ResolveVpNlsPlusShaderSource();
+
+			ReplaceAll(source, "{{strength}}", "1.0");
+			ReplaceAll(source, "{{curve}}", "2.0");
+			ReplaceAll(source, "{{axis_balance}}", axisBalance);
+			ReplaceAll(source, "{{max_center_zoom}}", "1.25");
+			ReplaceAll(source, "{{geometry}}", "0");
+			ReplaceAll(source, "{{horizontal_center_protection}}", "0.0");
+			ReplaceAll(source, "{{vertical_center_protection}}", "0.0");
+			Assert::IsTrue(source.find("{{") == std::string::npos,
+				L"shaders/vp_NLSPlus.glsl still contains an unsubstituted template token");
+
+			ScopedPlHook hook(pl_mpv_user_shader_parse(dev.PlGpu(), source.data(), source.size()));
+			Assert::IsNotNull(hook.hook, L"libplacebo failed to parse shaders/vp_NLSPlus.glsl");
+			dev.AssertCleanLog(L"ParseVpNlsPlusHook");
 			return hook;
 		}
 
@@ -1071,6 +1104,176 @@ namespace VpNlsActiveRangeWarpTestsNs
 				L"remaining dark bottom bar must stay ~0.0, not smeared to 0.75");
 			Assert::IsTrue(minBotSubVal > 0.93f && maxBotSubErr <= 1e-4f,
 				L"remaining bottom-bar subtitle must remain crisp at 0.9375");
+		}
+
+		// F-15 (T-05): Bilinear sampling mode (sampling = 0.0) in shaders/vp_NLS.glsl must also
+		// clamp HOOKED_tex fetches to active_lo/active_hi so bars never bleed into active borders.
+		TEST_METHOD(BilinearSamplingEliminatesBarBleedOnVpNls)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Assert::IsTrue(dev.Create(), L"Failed to create D3D11/libplacebo WARP test device");
+			ScopedPlHook hook = ParseVpNlsHook(dev);
+
+			for (const bool verticalWarp : { false, true })
+			{
+				const int w = verticalWarp ? kCrossSize : kWarpedSize;
+				const int h = verticalWarp ? kWarpedSize : kCrossSize;
+				const std::vector<float> src = BuildBarredPicture(w, h, verticalWarp);
+
+				SetRawFloatParam(hook.hook, "stretch_ratio", kStretchRatio);
+				SetRawFloatParam(hook.hook, "warp_axis", verticalWarp ? 1.0f : 0.0f);
+				Vpv::RendererHost::SetNlsSampling(hook.hook, false); // bilinear (sampling = 0.0)
+
+				Vpv::RendererHost::SetNlsActiveRange(hook.hook, 0.0f, 1.0f);
+				const std::vector<float> unclamped = RenderRgba32f(dev, hook.hook, w, h, src);
+
+				float activeLo = 0.0f;
+				float activeHi = 1.0f;
+				Vpv::RendererHost::ComputeNlsActiveRange(
+					true,
+					verticalWarp ? 0 : kActiveStart,
+					verticalWarp ? kActiveStart : 0,
+					verticalWarp ? w : kActiveEnd,
+					verticalWarp ? kActiveEnd : h,
+					w, h, verticalWarp, activeLo, activeHi);
+				Vpv::RendererHost::SetNlsActiveRange(hook.hook, activeLo, activeHi);
+				const std::vector<float> clamped = RenderRgba32f(dev, hook.hook, w, h, src);
+
+				const double edgeWindow = 2.0 / static_cast<double>(kWarpedSize);
+				float maxUnclampedBleed = 0.0f;
+				float maxClampedEdgeErr = 0.0f;
+				float maxDarkBarAbs = 0.0f;
+				size_t edgePixels = 0;
+				size_t barPixels = 0;
+
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const int warpedCoord = verticalWarp ? y : x;
+						const double mapped = AnalyticClassicNlsMap(
+							(static_cast<double>(warpedCoord) + 0.5) / static_cast<double>(kWarpedSize),
+							kStretchRatio);
+						const bool inEdge =
+							(mapped >= static_cast<double>(activeLo) && mapped < static_cast<double>(activeLo) + edgeWindow) ||
+							(mapped <= static_cast<double>(activeHi) && mapped > static_cast<double>(activeHi) - edgeWindow);
+						const bool inBar =
+							mapped < static_cast<double>(activeLo) - edgeWindow ||
+							mapped > static_cast<double>(activeHi) + edgeWindow;
+
+						const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+						if (inEdge)
+						{
+							++edgePixels;
+							maxUnclampedBleed = (std::max)(maxUnclampedBleed, std::fabs(unclamped[idx + 0] - kActiveEdgeVal));
+							maxClampedEdgeErr = (std::max)(maxClampedEdgeErr, std::fabs(clamped[idx + 0] - kActiveEdgeVal));
+						}
+						else if (inBar)
+						{
+							++barPixels;
+							maxDarkBarAbs = (std::max)(maxDarkBarAbs, std::fabs(clamped[idx + 0]));
+						}
+					}
+				}
+
+				Assert::IsTrue(edgePixels > 50u, L"must sample active edge pixels in bilinear mode");
+				Assert::IsTrue(barPixels > 500u, L"must sample bar pixels in bilinear mode");
+				Assert::IsTrue(maxUnclampedBleed > 0.05f,
+					L"negative control: unclamped bilinear vp_NLS must visibly bleed bar into active edge");
+				Assert::IsTrue(maxClampedEdgeErr <= 1e-4f,
+					L"clamped bilinear vp_NLS must eliminate bar bleed (err <= 1e-4)");
+				Assert::IsTrue(maxDarkBarAbs <= 1e-4f,
+					L"clamped bilinear vp_NLS must keep dark bars at 0.0");
+			}
+		}
+
+		// F-15 (T-05): 2-axis shaders/vp_NLSPlus.glsl (axis_balance = 0.25) must clamp cross-axis
+		// bars via active_lo_cross/active_hi_cross in both Catmull-Rom and bilinear modes.
+		TEST_METHOD(VpNlsPlusTwoAxisClampsCrossAxisBarsInCatmullRomAndBilinear)
+		{
+			ScopedLibplaceboD3d11 dev;
+			Assert::IsTrue(dev.Create(), L"Failed to create D3D11/libplacebo WARP test device");
+			ScopedPlHook hook = ParseVpNlsPlusHook(dev, "0.25");
+
+			const int w = kWarpedSize;
+			const int h = kWarpedSize;
+			std::vector<float> src(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0.0f);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					const bool inside = (x >= kActiveStart && x < kActiveEnd && y >= kActiveStart && y < kActiveEnd);
+					const float v = inside ? kActiveEdgeVal : kBarVal;
+					const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+					src[idx + 0] = v;
+					src[idx + 1] = v;
+					src[idx + 2] = v;
+					src[idx + 3] = 1.0f;
+				}
+			}
+
+			SetRawFloatParam(hook.hook, "stretch_ratio", kStretchRatio);
+			SetRawFloatParam(hook.hook, "warp_axis", 1.0f); // primary Y, cross X
+
+			float activeLo = 0.0f, activeHi = 1.0f;
+			float activeLoCross = 0.0f, activeHiCross = 1.0f;
+			Vpv::RendererHost::ComputeNlsActiveRange(
+				true, kActiveStart, kActiveStart, kActiveEnd, kActiveEnd, w, h, true, activeLo, activeHi);
+			Vpv::RendererHost::ComputeNlsActiveRange(
+				true, kActiveStart, kActiveStart, kActiveEnd, kActiveEnd, w, h, false, activeLoCross, activeHiCross);
+
+			for (const bool catmull : { true, false })
+			{
+				Vpv::RendererHost::SetNlsSampling(hook.hook, catmull);
+
+				// Negative control: primary Y clamped, cross X unclamped (0.0, 1.0).
+				Vpv::RendererHost::SetNlsActiveRange(hook.hook, activeLo, activeHi, 0.0f, 1.0f);
+				Assert::AreEqual(0.0f, GetRawFloatParam(hook.hook, "active_lo_cross"), 1e-6f);
+				Assert::AreEqual(1.0f, GetRawFloatParam(hook.hook, "active_hi_cross"), 1e-6f);
+				const std::vector<float> crossUnclamped = RenderRgba32f(dev, hook.hook, w, h, src);
+
+				// Full 2-axis clamp via 4-arg SetNlsActiveRange.
+				Vpv::RendererHost::SetNlsActiveRange(hook.hook, activeLo, activeHi, activeLoCross, activeHiCross);
+				Assert::AreEqual(activeLoCross, GetRawFloatParam(hook.hook, "active_lo_cross"), 1e-6f);
+				Assert::AreEqual(activeHiCross, GetRawFloatParam(hook.hook, "active_hi_cross"), 1e-6f);
+				const std::vector<float> clamped = RenderRgba32f(dev, hook.hook, w, h, src);
+
+				float maxCrossUnclampedBleed = 0.0f;
+				float maxClampedBinaryErr = 0.0f;
+				size_t activePixels = 0;
+				size_t barPixels = 0;
+
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * 4u;
+						const float cR = clamped[idx + 0];
+						const float errActive = std::fabs(cR - kActiveEdgeVal);
+						const float errBar = std::fabs(cR - kBarVal);
+						maxClampedBinaryErr = (std::max)(maxClampedBinaryErr, (std::min)(errActive, errBar));
+						if (errActive < errBar)
+							++activePixels;
+						else
+							++barPixels;
+
+						// Middle vertical band (far from top/bottom bars) isolates cross-axis X bleed.
+						if (y >= 100 && y <= 170)
+						{
+							const float uR = crossUnclamped[idx + 0];
+							const float uErr = (std::min)(std::fabs(uR - kActiveEdgeVal), std::fabs(uR - kBarVal));
+							maxCrossUnclampedBleed = (std::max)(maxCrossUnclampedBleed, uErr);
+						}
+					}
+				}
+
+				Assert::IsTrue(activePixels > 20000u && barPixels > 20000u,
+					L"both active picture and dark bars must be non-vacuously populated");
+				Assert::IsTrue(maxCrossUnclampedBleed > 0.05f,
+					L"negative control: unclamped cross-axis vp_NLSPlus must visibly bleed side bars");
+				Assert::IsTrue(maxClampedBinaryErr <= 1e-4f,
+					L"4-arg SetNlsActiveRange on vp_NLSPlus must eliminate primary and cross-axis bar bleed (err <= 1e-4)");
+			}
 		}
 	};
 }

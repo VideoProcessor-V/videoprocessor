@@ -1936,7 +1936,7 @@ namespace Route4kTestsNs
 				srcLim.repr.sys = PL_COLOR_SYSTEM_BT_2020_NC;
 				srcLim.repr.levels = PL_COLOR_LEVELS_LIMITED;
 				srcLim.repr.bits.color_depth = 10;
-				srcLim.repr.bits.sample_depth = 16;
+				srcLim.repr.bits.sample_depth = 10;
 				srcLim.color.primaries = PL_COLOR_PRIM_BT_2020;
 				srcLim.color.transfer = PL_COLOR_TRC_PQ;
 				srcLim.crop = { 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
@@ -3736,32 +3736,99 @@ namespace Route4kTestsNs
 				return px;
 			};
 
-			// Reference pure dilated alias-safe branch:
-			ScalerPass::Module safeMod;
-			ScalerGuard safeGuard(gpu, safeMod);
-			ScalerPass::Settings safeSet;
-			safeSet.filter = cfg.safeFilter;
-			safeSet.antiring = cfg.safeAntiring;
-			safeSet.quantStep = 4.0f / 1023.0f;
-			safeSet.grainVarianceNb = 2.0f / (1023.0f * 1023.0f);
-			ScalerPass::Source safeSrc{ lumaTex.tex, 0.0f, 0.0f, static_cast<float>(sw), static_cast<float>(sh) };
-			pl_tex safeTex = nullptr;
-			Assert::IsTrue(safeMod.Apply(gpu, rig.dispatch, safeSrc, sw * 2, sh * 2, safeSet, safeTex), Wide(safeMod.LastError()).c_str());
-			Assert::IsNotNull(safeTex);
-			std::vector<float> safeRef;
-			Assert::IsTrue(DownloadFloats(gpu, safeTex, safeRef));
+			// T-03: Independent CPU 2-pass closed-form oracle (AcrossFirst) using ScalerKernels::Weight + physics-slack
+			// antiringing clamp (replaces tautological ScalerPass self-oracle so F-04 Spec::blur dilation is genuinely verified).
+			const float oracleSlack = HybridBlend::PhysicsAntiringSlack(2.0f / (1023.0f * 1023.0f), 4.0f / 1023.0f);
+			auto cpuOrtho2Pass = [](const std::vector<float>& in, int inW, int inH, int outW, int outH,
+				const ScalerKernels::Spec& spec, float antiring, float slack) -> std::vector<float>
+			{
+				const double ar = static_cast<double>(HybridBlend::SanitizeUnit(antiring));
+				const double sl = static_cast<double>((std::max)(slack, 0.0f));
+				std::vector<float> tmp(static_cast<size_t>(outW * inH), 0.0f);
+				{
+					const double scale = static_cast<double>(inW) / static_cast<double>(outW);
+					const double fscale = (std::max)(1.0, scale);
+					const double effR = ScalerKernels::Radius(spec) * fscale;
+					for (int y = 0; y < inH; ++y)
+						for (int x = 0; x < outW; ++x)
+						{
+							const double c = (static_cast<double>(x) + 0.5) * scale - 0.5;
+							const int first = static_cast<int>(std::ceil(c - effR));
+							const int last = static_cast<int>(std::floor(c + effR));
+							const int k0 = static_cast<int>(std::floor(c));
+							double acc = 0.0, wsum = 0.0, lo = 1e30, hi = -1e30;
+							bool haveNear = false;
+							for (int k = first; k <= last; ++k)
+							{
+								const double w = ScalerKernels::Weight(spec, (static_cast<double>(k) - c) / fscale);
+								const int kc = (std::max)(0, (std::min)(inW - 1, k));
+								const double v = static_cast<double>(in[static_cast<size_t>(y * inW + kc)]);
+								acc += w * v;
+								wsum += w;
+								if (k == k0 || k == k0 + 1) { lo = (std::min)(lo, v); hi = (std::max)(hi, v); haveNear = true; }
+							}
+							if (std::fabs(wsum) > 1e-12) acc /= wsum;
+							if (ar > 0.0 && haveNear)
+							{
+								const double clamped = (std::max)(lo - sl, (std::min)(hi + sl, acc));
+								acc = acc + ar * (clamped - acc);
+							}
+							tmp[static_cast<size_t>(y * outW + x)] = static_cast<float>(acc);
+						}
+				}
+				std::vector<float> out(static_cast<size_t>(outW * outH), 0.0f);
+				{
+					const double scale = static_cast<double>(inH) / static_cast<double>(outH);
+					const double fscale = (std::max)(1.0, scale);
+					const double effR = ScalerKernels::Radius(spec) * fscale;
+					for (int y = 0; y < outH; ++y)
+					{
+						const double c = (static_cast<double>(y) + 0.5) * scale - 0.5;
+						const int first = static_cast<int>(std::ceil(c - effR));
+						const int last = static_cast<int>(std::floor(c + effR));
+						const int k0 = static_cast<int>(std::floor(c));
+						for (int x = 0; x < outW; ++x)
+						{
+							double acc = 0.0, wsum = 0.0, lo = 1e30, hi = -1e30;
+							bool haveNear = false;
+							for (int k = first; k <= last; ++k)
+							{
+								const double w = ScalerKernels::Weight(spec, (static_cast<double>(k) - c) / fscale);
+								const int kc = (std::max)(0, (std::min)(inH - 1, k));
+								const double v = static_cast<double>(tmp[static_cast<size_t>(kc * outW + x)]);
+								acc += w * v;
+								wsum += w;
+								if (k == k0 || k == k0 + 1) { lo = (std::min)(lo, v); hi = (std::max)(hi, v); haveNear = true; }
+							}
+							if (std::fabs(wsum) > 1e-12) acc /= wsum;
+							if (ar > 0.0 && haveNear)
+							{
+								const double clamped = (std::max)(lo - sl, (std::min)(hi + sl, acc));
+								acc = acc + ar * (clamped - acc);
+							}
+							out[static_cast<size_t>(y * outW + x)] = static_cast<float>(acc);
+						}
+					}
+				}
+				return out;
+			};
+			const std::vector<float> safeRef = cpuOrtho2Pass(srcY, sw, sh, sw * 2, sh * 2, cfg.safeFilter, cfg.safeAntiring, oracleSlack);
+			const std::vector<float> undilatedRef = cpuOrtho2Pass(srcY, sw, sh, sw * 2, sh * 2, cfg.sharpFilter, cfg.safeAntiring, oracleSlack);
 
 			const std::vector<float> pxNative = runRoute(1.0f, 501u);
 			const std::vector<float> pxAlreadyUpscaled = runRoute(0.30f, 502u); // rho=0.30 <= 1/R (1/3 for Lanczos3) -> SourceNyquistGate = 0 -> forces w = 0 (safe branch)!
 
-			float errGatedVsSafe = 0.0f, diffNativeVsSafe = 0.0f;
+			float errGatedVsSafe = 0.0f, diffNativeVsSafe = 0.0f, diffGatedVsUndilated = 0.0f;
 			for (size_t i = 0; i < safeRef.size(); ++i)
 			{
 				errGatedVsSafe = (std::max)(errGatedVsSafe, std::fabs(pxAlreadyUpscaled[i] - safeRef[i]));
 				diffNativeVsSafe = (std::max)(diffNativeVsSafe, std::fabs(pxNative[i] - safeRef[i]));
+				diffGatedVsUndilated = (std::max)(diffGatedVsUndilated, std::fabs(pxAlreadyUpscaled[i] - undilatedRef[i]));
 			}
 			Assert::IsTrue(errGatedVsSafe <= 5e-4f,
-				L"P14g SourceNyquistGate (codedRatio=0.30 <= 1/3 for Lanczos3) must clamp sharp weight w to 0.0 (dilated alias-safe kernel)");
+				L"P14g SourceNyquistGate (codedRatio=0.30 <= 1/3 for Lanczos3) must match independent CPU DilatedLanczos3AliasSafe oracle");
+			Assert::IsTrue(diffGatedVsUndilated > 5e-3f,
+				L"T-03 negative control: DilatedLanczos3AliasSafe must diverge from undilated Lanczos3 (>5e-3)");
 			Assert::IsTrue(diffNativeVsSafe > 5e-3f,
 				L"Positive control: native Nyquist source (codedRatio=1.0) must engage sharp Lanczos branch (>5e-3 divergence from safe)");
 		}

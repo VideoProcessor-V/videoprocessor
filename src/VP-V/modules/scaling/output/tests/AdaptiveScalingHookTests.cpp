@@ -413,13 +413,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create());
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
-			const pl_hook* ssim = nullptr;
+			ScopedLogCapture logCapture(fixture, log);
+			ScopedHook ssim;
 			{
 				const std::string source = LoadBundledShader("SSimDownscaler.glsl");
 				Assert::IsFalse(source.empty());
-				ssim = pl_mpv_user_shader_parse(gpu, source.data(), source.size());
-				Assert::IsNotNull(ssim);
+				ssim.Reset(pl_mpv_user_shader_parse(gpu, source.data(), source.size()));
+				Assert::IsNotNull(ssim.hook);
 			}
 			static constexpr int sw = 384, sh = 240;
 			pl_fmt srcFmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
@@ -452,13 +452,15 @@ namespace VideoProcessorTest
 			// ewa_lanczossharp's first Jinc zero at 1.22*pi while 1D 1.90*1.5 = 0.91*pi stays inside separable Mitchell +
 			// SSimDownscaler's passband, giving >= 4 codes separation), with 3x3 Sobel grad =
 			// 0.25 * (2 + 2*cos(1.90)) * 2*sin(1.90) * 11.5 = 7.36 < edgeLo (8.0) everywhere (ed == 0, w == 1).
-			pl_tex scene = makeSource([](int x, int y)
+			ScopedTex scene(gpu, makeSource([](int x, int y)
 			{
 				if (x < sw / 2)
 					return ((x / 12) % 2) ? 220.0 : 30.0;
 				return 128.0 + 11.5 * std::sin(x * 1.90) * std::cos(y * 1.90);
-			});
+			}));
+			Assert::IsNotNull(scene.tex);
 			AdaptiveDownscale::Module module;
+			struct ModGuard { AdaptiveDownscale::Module& m; ~ModGuard() { m.Release(); } } modGuard{ module };
 			uint64_t sequence = 0;
 			// FIX-X5-CUT-P4: the cut event is the shared one (P4 through U7), not a private mean luma step. This harness has no
 			// skeleton memo, so it states the cuts of its own scenes (dark -> grain, grain -> brighter) as the P4 verdict.
@@ -479,7 +481,8 @@ namespace VideoProcessorTest
 				tp.format = dstFmt;
 				tp.renderable = true;
 				tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image = TargetLutGpuFixture::MakeRgbFrame(src);
 				image.color.transfer = PL_COLOR_TRC_GAMMA22;
 				pl_frame out = TargetLutGpuFixture::MakeRgbFrame(target);
@@ -511,7 +514,6 @@ namespace VideoProcessorTest
 				d.tex = target;
 				d.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 			std::string report;
@@ -579,10 +581,10 @@ namespace VideoProcessorTest
 				pl_tex_params gtp{};
 				gtp.w = gbw; gtp.h = gbh; gtp.format = gfmt; gtp.sampleable = true;
 				gtp.initial_data = cleanGrid.data();
-				pl_tex cleanLvl = pl_tex_create(gpu, &gtp);
+				ScopedTex cleanLvl(gpu, pl_tex_create(gpu, &gtp));
 				gtp.initial_data = noisyGrid.data();
-				pl_tex noisyLvl = pl_tex_create(gpu, &gtp);
-				Assert::IsTrue(cleanLvl && noisyLvl, L"G9 grain level test textures created");
+				ScopedTex noisyLvl(gpu, pl_tex_create(gpu, &gtp));
+				Assert::IsTrue(cleanLvl.tex && noisyLvl.tex, L"G9 grain level test textures created");
 
 				float injectedApl = 128.0f;
 				module.SetCutSource([&cutSequences, &injectedApl](uint64_t, uint64_t seq)
@@ -635,8 +637,6 @@ namespace VideoProcessorTest
 					L"G9: clean kP10gGrainLevel keeps SSIM on texture while high-grain kP10gGrainLevel leans to faithful");
 
 				module.ClearGrainLevel();
-				pl_tex_destroy(gpu, &noisyLvl);
-				pl_tex_destroy(gpu, &cleanLvl);
 			}
 
 			// 3. No effect on an upscale (the SSIM shader's own condition).
@@ -704,9 +704,7 @@ namespace VideoProcessorTest
 			}
 			fixture.CaptureLog(nullptr);
 			Logger::WriteMessage(report.c_str());
-			pl_tex_destroy(gpu, &scene);
 			module.Release();
-			pl_mpv_user_shader_destroy(&ssim);
 			// Only shader-compiler timing notes may appear (a loaded machine).
 			AssertCleanLibplaceboLog(log);
 			Assert::AreEqual(0, pl_renderer_get_errors(fixture.Renderer()).num_disabled_hooks, L"A hook was disabled");
@@ -726,7 +724,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
 			std::string log;
-			fixture.CaptureLog(&log);
+			ScopedLogCapture logCapture(fixture, log);
 			const int width = 128, height = 64;
 			// Neutral grey: the blend is luma-only, so the branches are compared
 			// exactly where R = G = B.
@@ -743,8 +741,8 @@ namespace VideoProcessorTest
 				"//!WHEN OUTPUT.h HOOKED.h / 1.300 >\n"
 				"//!DESC test nearest luma doubler\n"
 				"vec4 hook() { return HOOKED_tex((floor(HOOKED_pos * HOOKED_size) + 0.5) / HOOKED_size); }\n";
-			const pl_hook* cnn = pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1);
-			Assert::IsNotNull(cnn);
+			ScopedHook cnn(pl_mpv_user_shader_parse(gpu, doubler, sizeof(doubler) - 1));
+			Assert::IsNotNull(cnn.hook);
 			pl_fmt rgba16 = pl_find_fmt(gpu, PL_FMT_UNORM, 4, 16, 16,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 			Assert::IsNotNull(rgba16);
@@ -764,8 +762,8 @@ namespace VideoProcessorTest
 			lp.format = rgba32f;
 			lp.sampleable = true;
 			lp.initial_data = levelTexels.data();
-			pl_tex grainLevelTex = pl_tex_create(gpu, &lp);
-			Assert::IsNotNull(grainLevelTex);
+			ScopedTex grainLevelTex(gpu, pl_tex_create(gpu, &lp));
+			Assert::IsNotNull(grainLevelTex.tex);
 			bool publishGrainLevel = true;
 			auto render = [&](int ow, int oh, std::vector<const pl_hook*> hooks, const pl_filter_config* upscaler)
 			{
@@ -775,8 +773,8 @@ namespace VideoProcessorTest
 				tp.format = rgba16;
 				tp.renderable = true;
 				tp.host_readable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target);
+				ScopedTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.tex);
 				pl_frame image{};
 				image.num_planes = 2;
 				image.planes[0].texture = planes.planes.luma;
@@ -815,7 +813,6 @@ namespace VideoProcessorTest
 				d.tex = target;
 				d.ptr = px.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d));
-				pl_tex_destroy(gpu, &target);
 				return px;
 			};
 			AdaptiveDownscale::Settings settings;
@@ -1023,8 +1020,8 @@ namespace VideoProcessorTest
 			// alpha from the blend): with g = 0.4 its correction is scaled by 0.4.
 			std::string superSource = LoadBundledShader("SSimSuperRes.glsl");
 			Assert::IsFalse(superSource.empty());
-			const pl_hook* superres = pl_mpv_user_shader_parse(gpu, superSource.data(), superSource.size());
-			Assert::IsNotNull(superres);
+			ScopedHook superres(pl_mpv_user_shader_parse(gpu, superSource.data(), superSource.size()));
+			Assert::IsNotNull(superres.hook);
 			// On the plain upscale (no doubler), where SuperRes has work to do;
 			// the blend sits before it (both POST_KERNEL).
 			const std::vector<uint16_t> blendOnly = withModule(module, 0.0f, 0.001f, 1.0f, static_cast<float>(height), ow, oh, {});
@@ -1059,9 +1056,7 @@ namespace VideoProcessorTest
 			// cannot be measured; the order and the alpha handoff are checked
 			// above on the plain upscale, and the matrix's refinements axis runs
 			// real FSRCNNX + SSimSuperRes with the blend at the upscale scales.
-			pl_mpv_user_shader_destroy(&superres);
-			pl_mpv_user_shader_destroy(&cnn);
-			pl_tex_destroy(gpu, &grainLevelTex);
+
 			const std::wstring superMessage = L"SuperRes correction with g = 0.4: " + std::to_wstring(ratio) +
 				L" of the full one (correction energy " + std::to_wstring(den) + L"; SuperRes alone changes the plain upscale by " +
 				std::to_wstring(superAlone) + L"); clean scaled vs full " +

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -110,6 +111,42 @@ namespace KernelInverseTest
 			const std::vector<float> native = Texture(n, 99);
 			const KernelInverse::TileFit fit = KernelInverse::FitTile(native.data(), n, n);
 			Assert::IsFalse(KernelInverse::Accept(fit, floor10), L"native: no kernel fits");
+
+			// F-22 / T-04 negative controls: flat tile (0 == 0 tie), linear ramp (0 == 0 tie),
+			// NaN-corrupted tile, nullptr, and small n <= 64 must never be accepted.
+			{
+				const std::vector<float> flat(static_cast<size_t>(n) * n, 0.5f);
+				const KernelInverse::TileFit flatFit = KernelInverse::FitTile(flat.data(), n, n);
+				Assert::IsFalse(KernelInverse::Accept(flatFit, floor10),
+					L"F-22: flat tile (0 == 0 residual tie) must never be accepted");
+			}
+			{
+				std::vector<float> ramp(static_cast<size_t>(n) * n);
+				for (int y = 0; y < n; ++y)
+					for (int x = 0; x < n; ++x)
+						ramp[static_cast<size_t>(y) * n + x] = 0.1f + 0.8f * static_cast<float>(x + y) / static_cast<float>(2 * n);
+				const KernelInverse::TileFit rampFit = KernelInverse::FitTile(ramp.data(), n, n);
+				Assert::IsFalse(KernelInverse::Accept(rampFit, floor10),
+					L"F-22: linear ramp (0 == 0 residual tie) must never be accepted");
+			}
+			{
+				std::vector<float> withNan = native;
+				withNan[static_cast<size_t>(n / 2) * n + (n / 2)] = std::numeric_limits<float>::quiet_NaN();
+				const KernelInverse::TileFit nanFit = KernelInverse::FitTile(withNan.data(), n, n);
+				Assert::IsFalse(KernelInverse::Accept(nanFit, floor10),
+					L"F-22: NaN tile must not crash std::sort and must never be accepted");
+			}
+			{
+				const std::vector<float> smallTile(64u * 64u, 0.5f);
+				const KernelInverse::TileFit smallFit = KernelInverse::FitTile(smallTile.data(), 64, 64);
+				Assert::AreEqual(-1, smallFit.best, L"F-22: n <= 64 must return best == -1");
+				Assert::IsFalse(KernelInverse::Accept(smallFit, floor10),
+					L"F-22: n <= 64 must never be accepted");
+				const KernelInverse::TileFit nullFit = KernelInverse::FitTile(nullptr, n, n);
+				Assert::AreEqual(-1, nullFit.best, L"F-22: nullptr tile must return best == -1");
+				Assert::IsFalse(KernelInverse::Accept(nullFit, floor10),
+					L"F-22: nullptr tile must never be accepted");
+			}
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(RealUpscalesAreIdentifiedAndRecovered)

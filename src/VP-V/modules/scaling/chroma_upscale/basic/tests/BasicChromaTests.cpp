@@ -453,6 +453,52 @@ namespace BasicChromaTestsNs
 			Assert::IsTrue(body.find("accH") != std::string::npos && body.find(">> 14") != std::string::npos);
 			Assert::IsTrue(body.find("floor(t * 65535.0 + 0.5)") != std::string::npos);
 		}
+
+		TEST_METHOD(F13_SitingAwareInwardChromaRectAndOddCropBarIsolation)
+		{
+			// Even crop [0, 140, 1920, 940) -> [0, 70, 960, 470) for LEFT (s4y=0) and TOP_LEFT (s4y=-2).
+			const Rect evenCrop{ 0, 140, 1920, 940 };
+			const Rect evenLeft = ChromaRect(evenCrop, 2, 2, 960, 540, -2, 0, 1920, 1080);
+			const Rect evenTopLeft = ChromaRect(evenCrop, 2, 2, 960, 540, -2, -2, 1920, 1080);
+			Assert::IsTrue(evenLeft.x0 == 0 && evenLeft.y0 == 70 && evenLeft.x1 == 960 && evenLeft.y1 == 470);
+			Assert::IsTrue(evenTopLeft.x0 == 0 && evenTopLeft.y0 == 70 && evenTopLeft.x1 == 960 && evenTopLeft.y1 == 470);
+
+			// Odd crop [0, 141, 1920, 939): exclude bar-sited cy=70.
+			const Rect oddCrop{ 0, 141, 1920, 939 };
+			const Rect oddTopLeft = ChromaRect(oddCrop, 2, 2, 960, 540, -2, -2, 1920, 1080);
+			Assert::AreEqual(71, oddTopLeft.y0);
+			Assert::AreEqual(470, oddTopLeft.y1);
+			const Rect oddCenter = ChromaRect(oddCrop, 2, 2, 960, 540, -2, 0, 1920, 1080);
+			Assert::AreEqual(71, oddCenter.y0);
+			Assert::AreEqual(469, oddCenter.y1);
+
+			// 4:1:1 odd left=15 with s4x=-6 (shift=-1.5): cx=3 sits at p=12.0 < 15 -> x0=4.
+			const Rect odd411{ 15, 0, 1920, 1080 };
+			const Rect c411 = ChromaRect(odd411, 4, 1, 480, 1080, -6, 0, 1920, 1080);
+			Assert::AreEqual(4, c411.x0);
+			Assert::AreEqual(480, c411.x1);
+
+			// Uncropped full-raster guard: [0, 0, W, H) stays [0, 0, cw, ch) for all sitings.
+			const Rect full{ 0, 0, 1920, 1080 };
+			const int s4s[][2] = { { -2, 0 }, { -2, -2 }, { 0, 0 }, { 2, 2 } };
+			for (const auto& s : s4s)
+			{
+				const Rect cf = ChromaRect(full, 2, 2, 960, 540, s[0], s[1], 1920, 1080);
+				Assert::IsTrue(cf.x0 == 0 && cf.y0 == 0 && cf.x1 == 960 && cf.y1 == 540);
+			}
+
+			// End-to-end odd letterbox crop (top=15, bottom=49 on 48x64 TOP_LEFT): bar chroma at cy=7 (p=14.0) must not bleed into y=15.
+			const int W = 48, H = 64, cw = 24, ch = 32;
+			const Rect oddAct{ 0, 15, W, 49 };
+			const Geometry geo = Geo(W, H, 2, 2, Siting::TopLeft, oddAct);
+			Plane16 c(cw, ch, 32768);
+			for (int cy = 8; cy < 25; ++cy)
+				for (int cx = 0; cx < cw; ++cx)
+					c.at(cx, cy) = 52000;
+			const Plane16 out = UpsamplePlane(c, geo);
+			for (int x = 0; x < W; ++x)
+				Assert::AreEqual(52000, int(out.at(x, 15)), L"odd active row y=15 must not bleed bar chroma from cy=7");
+		}
 	};
 
 	TEST_CLASS(BasicChromaGpuTests)

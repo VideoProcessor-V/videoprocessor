@@ -1882,5 +1882,133 @@ namespace VideoProcessorTest
 			Assert::IsTrue(on.Frame(key, 30.0, true, false, false, StartupCropHold::Rect()) == StartupCropHold::Action::Present,
 				L"a crop Bill released is not brought back by the next hold");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ActivePictureClampingPreservesVisibleBarsAndActualFactorCropMath)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ActivePictureClampingPreservesVisibleBarsAndActualFactorCropMath)
+		{
+			// F-09: Verify (1) SetActivePicture with automatic_crop == off (full-frame source.crop)
+			// prevents black-bar bleed/ringing into active picture on BOTH polar EWA luma (kernel == -1)
+			// and separable 1D chroma, while preserving pure black visible letterbox bars (never smeared
+			// by CROP_CLAMP_BODY); and (2) result.crop uses actualFx/actualFy clamped to [0, dstW]x[0, dstH].
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			pl_gpu gpu = fixture.Gpu();
+			struct ScopedDispatch
+			{
+				pl_dispatch d = nullptr;
+				~ScopedDispatch() { if (d) pl_dispatch_destroy(&d); }
+			} dispatch{ pl_dispatch_create(fixture.Log(), gpu) };
+			Assert::IsNotNull(dispatch.d, L"pl_dispatch_create");
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (t) pl_tex_destroy(g, &t); }
+			};
+
+			const int W = 192, H = 108;
+			const int barTop = 20, barBot = 88; // active rows [20..87], black bars [0..19] and [88..107]
+			std::vector<uint16_t> yData(static_cast<size_t>(W) * H, 0u);
+			for (int y = barTop; y < barBot; ++y)
+				for (int x = 0; x < W; ++x)
+					yData[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(std::lround(0.8 * 65535.0));
+
+			const int cw = W / 2, ch = H / 2;
+			std::vector<uint16_t> uvData(static_cast<size_t>(cw) * ch * 2, static_cast<uint16_t>(32768u));
+			for (int y = barTop / 2; y < barBot / 2; ++y)
+				for (int x = 0; x < cw; ++x)
+				{
+					uvData[(static_cast<size_t>(y) * cw + x) * 2 + 0] = static_cast<uint16_t>(std::lround(0.85 * 65535.0));
+					uvData[(static_cast<size_t>(y) * cw + x) * 2 + 1] = static_cast<uint16_t>(std::lround(0.15 * 65535.0));
+				}
+
+			pl_tex_params yp{};
+			yp.w = W; yp.h = H; yp.format = pl_find_named_fmt(gpu, "r16"); yp.sampleable = true; yp.initial_data = yData.data();
+			ScopedTex yTex{ gpu, pl_tex_create(gpu, &yp) };
+			pl_tex_params uvp{};
+			uvp.w = cw; uvp.h = ch; uvp.format = pl_find_named_fmt(gpu, "rg16"); uvp.sampleable = true; uvp.initial_data = uvData.data();
+			ScopedTex uvTex{ gpu, pl_tex_create(gpu, &uvp) };
+			Assert::IsTrue(yTex.t && uvTex.t);
+
+			pl_frame src{};
+			src.num_planes = 2;
+			src.planes[0].texture = yTex.t; src.planes[0].components = 1; src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.planes[1].texture = uvTex.t; src.planes[1].components = 2;
+			src.planes[1].component_mapping[0] = PL_CHANNEL_CB; src.planes[1].component_mapping[1] = PL_CHANNEL_CR;
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.color = pl_color_space_bt709;
+			// automatic_crop == off: source.crop is the full raster!
+			src.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
+
+			SourceRebase::Module rebase;
+			struct ScopedRebase
+			{
+				pl_gpu g = nullptr;
+				SourceRebase::Module* m = nullptr;
+				~ScopedRebase() { if (m && g) m->Release(g); }
+			} rebaseGuard{ gpu, &rebase };
+			rebase.SetActivePicture({ 0.0f, static_cast<float>(barTop), static_cast<float>(W), static_cast<float>(barBot) });
+			pl_frame out{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, src, 0.5, 0.5, out),
+				ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
+
+			auto downloadR16 = [&](pl_tex t) {
+				pl_tex_params rp{};
+				rp.w = t->params.w; rp.h = t->params.h; rp.format = t->params.format; rp.host_readable = true; rp.blit_dst = true;
+				ScopedTex rd{ gpu, pl_tex_create(gpu, &rp) };
+				Assert::IsNotNull(rd.t, L"download staging texture");
+				pl_tex_blit_params bp{}; bp.src = t; bp.dst = rd.t;
+				pl_tex_blit(gpu, &bp);
+				std::vector<uint16_t> buf(static_cast<size_t>(rp.w) * rp.h * t->params.format->num_components);
+				pl_tex_transfer_params tp{}; tp.tex = rd.t; tp.ptr = buf.data();
+				Assert::IsTrue(pl_tex_download(gpu, &tp));
+				return buf;
+			};
+
+			const std::vector<uint16_t> outY = downloadR16(out.planes[0].texture);
+			const int outW = out.planes[0].texture->params.w;
+			const int outH = out.planes[0].texture->params.h;
+			const double borderActiveY = outY[static_cast<size_t>(barTop / 2) * outW + outW / 2] / 65535.0;
+			const double visibleBarY = outY[static_cast<size_t>(2) * outW + outW / 2] / 65535.0;
+			Assert::AreEqual(0.8, borderActiveY, 0.01,
+				L"F-09: active border luma must not ring/darken from black bars");
+			Assert::AreEqual(0.0, visibleBarY, 0.01,
+				L"F-09: visible letterbox bar must remain black (never smeared by CROP_CLAMP_BODY)");
+
+			const std::vector<uint16_t> outUV = downloadR16(out.planes[1].texture);
+			const int outCW = out.planes[1].texture->params.w;
+			const double borderActiveCb = outUV[(static_cast<size_t>(barTop / 4) * outCW + outCW / 2) * 2 + 0] / 65535.0;
+			const double visibleBarCb = outUV[(static_cast<size_t>(1) * outCW + outCW / 2) * 2 + 0] / 65535.0;
+			Assert::AreEqual(0.85, borderActiveCb, 0.01,
+				L"F-09: active border chroma must not desaturate from neutral bars");
+			Assert::AreEqual(0.5, visibleBarCb, 0.01,
+				L"F-09: visible bar chroma must remain neutral");
+
+			// Unrounded factor (70 / 108 -> dstW = 124, whereas 192 * 70 / 108 = 124.444 > 124):
+			// result.crop must use actualFx/actualFy and never exceed dst texture bounds.
+			rebase.ClearActivePicture();
+			pl_frame unroundedOut{};
+			const double factor = 70.0 / 108.0;
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, src, factor, factor, unroundedOut),
+				ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
+			Assert::IsTrue(unroundedOut.crop.x1 <= static_cast<float>(unroundedOut.planes[0].texture->params.w),
+				L"F-09: result.crop.x1 must not exceed dstW on unrounded factor");
+			Assert::IsTrue(unroundedOut.crop.y1 <= static_cast<float>(unroundedOut.planes[0].texture->params.h),
+				L"F-09: result.crop.y1 must not exceed dstH on unrounded factor");
+			Assert::AreEqual(static_cast<float>(unroundedOut.planes[0].texture->params.w), unroundedOut.crop.x1, 1e-4f);
+
+			// Flipped crop orientation must be preserved and clamped.
+			pl_frame flippedSrc = src;
+			flippedSrc.crop = { static_cast<float>(W), static_cast<float>(H), 0.0f, 0.0f };
+			pl_frame flippedOut{};
+			Assert::IsTrue(rebase.Apply(gpu, dispatch.d, flippedSrc, factor, factor, flippedOut));
+			Assert::IsTrue(flippedOut.crop.x0 > flippedOut.crop.x1 && flippedOut.crop.y0 > flippedOut.crop.y1,
+				L"F-09: flipped-crop sign orientation must be preserved");
+			Assert::IsTrue(flippedOut.crop.x0 <= static_cast<float>(flippedOut.planes[0].texture->params.w));
+		}
 	};
 }
