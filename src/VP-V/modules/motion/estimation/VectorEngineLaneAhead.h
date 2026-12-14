@@ -111,6 +111,19 @@ public:
             if (k.from == from && k.to == to) return true;
         return false;
     }
+    // Epoch-checked match against a held ring EntryKey (prevents cross-epoch collision on sequence reuse).
+    bool MadeHere(const EntryKey& key) const
+    {
+        if (!key.Valid()) return false;
+        for (const EntryKey& k : m_made)
+            if (k == key) return true;
+        return false;
+    }
+    void ClearMade()
+    {
+        for (EntryKey& k : m_made) k = EntryKey();
+        m_next = 0;
+    }
 
 private:
     static constexpr unsigned kMade = 8;   // the ring holds at most kAheadCeiling pairs; 8 covers every pair that can still be held

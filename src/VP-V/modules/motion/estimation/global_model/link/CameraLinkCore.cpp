@@ -83,6 +83,9 @@ namespace CameraLink
 		m_sealedMark.clear();
 		m_requestedAt.clear();
 		m_lastRequestedField = 0;
+		m_lastSubmittedSeq = 0;
+		m_smootherResetPending.store(false, std::memory_order_relaxed);
+		m_activeResyncGen.store(0, std::memory_order_relaxed);
 		m_aheadNext = 0;
 		m_aheadRefusedSeq = 0;
 		m_seedPending.clear();
@@ -200,7 +203,10 @@ namespace CameraLink
 	{
 		CameraReaderHooks h;
 		// F2: the hooks run inside Observe on the render thread; they only bump atomics. The worker resets the Fitter.
-		h.reset = [this]() { if (m_producer) m_producer->NoteReset(); };
+		h.reset = [this]() {
+			if (m_producer) m_producer->NoteReset();
+			m_smootherResetPending.store(true, std::memory_order_release);
+		};
 		h.relatchTiming = [this]() { if (m_producer) m_producer->NoteTiming(); };
 		return RegisterCameraReader(indicator, "camera-fit", h);
 	}
@@ -269,14 +275,21 @@ namespace CameraLink
 			{
 				// AHEAD FIT: a seed fallback copy is back; the ahead submissions that waited for it (fit order) continue.
 				const auto pending = std::find(m_seedPending.begin(), m_seedPending.end(), fc->seq);
-				if (pending != m_seedPending.end())
-				{
-					m_seedPending.erase(pending);
-					if (SubmitField(fc, f))
-						m_counters.aheadSeedFallback.fetch_add(1, std::memory_order_relaxed);
+				if (pending == m_seedPending.end())
+					continue;   // orphaned post-timeout seed readback: drop instead of submitting out-of-order
+				m_seedPending.erase(pending);
+				if (m_lastSubmittedSeq != 0 && fc->seq <= m_lastSubmittedSeq)
 					continue;
-				}
+				if (m_lastSubmittedSeq != 0 && fc->seq > m_lastSubmittedSeq + 1 && m_producer)
+					m_producer->NoteReset();
+				if (SubmitField(fc, f))
+					m_counters.aheadSeedFallback.fetch_add(1, std::memory_order_relaxed);
+				continue;
 			}
+			if (m_lastSubmittedSeq != 0 && fc->seq <= m_lastSubmittedSeq)
+				continue;
+			if (m_lastSubmittedSeq != 0 && fc->seq > m_lastSubmittedSeq + 1 && m_producer)
+				m_producer->NoteReset();
 			SubmitField(fc, f);
 		}
 	}
@@ -309,6 +322,9 @@ namespace CameraLink
 		}
 		if (!m_worker->Submit(job))
 			return false;
+		if (job.seq > m_lastSubmittedSeq)
+			m_lastSubmittedSeq = job.seq;
+		m_activeResyncGen.store(GenerationsOf(job.stamp), std::memory_order_release);
 		m_counters.aheadSubmitted.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
@@ -343,6 +359,9 @@ namespace CameraLink
 		job.facts.deadlineMicros = 0;
 		if (!m_worker->Submit(job))
 			return false;
+		if (job.seq > m_lastSubmittedSeq)
+			m_lastSubmittedSeq = job.seq;
+		m_activeResyncGen.store(GenerationsOf(job.stamp), std::memory_order_release);
 		m_counters.aheadSubmitted.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	}
@@ -485,7 +504,12 @@ namespace CameraLink
 		// Decision (overrides doc 56 1.4 deadline row): the Fitter gets NO deadline. Every pair is fully fitted, so the history is
 		// deterministic; lateness is judged only at the publish / seal.
 		job.facts.deadlineMicros = 0;
-		return m_worker->Submit(job);
+		if (!m_worker->Submit(job))
+			return false;
+		if (job.seq > m_lastSubmittedSeq)
+			m_lastSubmittedSeq = job.seq;
+		m_activeResyncGen.store(GenerationsOf(job.stamp), std::memory_order_release);
+		return true;
 	}
 
 	void CameraLinkCore::OnFrameStart(const FramePhaseFacts& f)
@@ -504,6 +528,8 @@ namespace CameraLink
 				const bool renumber = m_lastEra != 0;   // the first era seen is the start, not a reset
 				m_lastEra = era;
 				m_lastRequestedField = 0;
+				m_lastSubmittedSeq = 0;
+				m_activeResyncGen.store(0, std::memory_order_release);
 				m_requestedAt.clear();
 				m_aheadNext = 0;          // AHEAD FIT: restarts after the new numbering's newest field
 				m_seedPending.clear();
@@ -523,9 +549,16 @@ namespace CameraLink
 						m_sealedMark.assign(m_sealedMark.size(), ~uint64_t(0));
 					if (m_producer)
 						m_producer->NoteReset();
+					if (m_smoother)
+						m_smoother->Reset();
 					m_counters.epochResets.fetch_add(1, std::memory_order_relaxed);
 				}
 			}
+		}
+		if (m_smootherResetPending.exchange(false, std::memory_order_acq_rel))
+		{
+			if (m_smoother)
+				m_smoother->Reset();
 		}
 		const bool ahead = AheadActive();
 		m_renderSeq = f.renderSeq != 0 ? f.renderSeq : f.seq;
@@ -575,7 +608,11 @@ namespace CameraLink
 			const uint64_t latest = m_engine->LatestVerifiedFieldSeq();
 			uint64_t from = m_lastRequestedField + 1;
 			if (latest > m_lastRequestedField && latest - m_lastRequestedField > kMaxFieldsPerPump)
+			{
 				from = latest - kMaxFieldsPerPump + 1;
+				if (m_lastRequestedField > 0 && from > m_lastRequestedField + 1 && m_producer)
+					m_producer->NoteReset();
+			}
 			for (uint64_t s = from; s <= latest && latest != 0; ++s)
 			{
 				// AHEAD FIT: a frame the ahead fit already took needs no seed readback.
@@ -640,7 +677,18 @@ namespace CameraLink
 		{
 			// AHEAD FIT: a seed fallback copy that never came back (a dropped readback) does not hold the ahead fit for ever.
 			for (auto it = m_seedPending.begin(); it != m_seedPending.end();)
-				it = *it + kSeedPendingFrames < m_renderSeq ? m_seedPending.erase(it) : it + 1;
+			{
+				if (*it + kSeedPendingFrames < m_renderSeq)
+				{
+					if (m_producer)
+						m_producer->NoteReset();
+					it = m_seedPending.erase(it);
+				}
+				else
+				{
+					++it;
+				}
+			}
 			PollAhead();
 			if (m_worker)
 				m_worker->Tick(m_renderSeq);   // the parked results see the new render position (the bridge's markers of it exist now)
@@ -743,8 +791,12 @@ namespace CameraLink
 			if (r.status == AssembleStatus::NotFittedSlip || r.status == AssembleStatus::NotFittedAncient)
 				m_events.fetch_or(1u << kEvSlip, std::memory_order_relaxed);
 		}
-		if (r.record && m_smoother)
-			m_smoother->Push(r.record);
+		if (r.record && m_smoother && IsPublished(o) && !m_smootherResetPending.load(std::memory_order_acquire))
+		{
+			const uint64_t activeGen = m_activeResyncGen.load(std::memory_order_acquire);
+			if (activeGen == 0 || GenerationsOf(job.stamp) == activeGen)
+				m_smoother->Push(r.record);
+		}
 		if (job.ahead)
 		{
 			// AHEAD FIT: where the result went. On time: the render thread's on-time seal reads the mark at the frame's Begin.

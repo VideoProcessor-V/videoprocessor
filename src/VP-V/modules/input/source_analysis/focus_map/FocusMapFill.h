@@ -20,6 +20,10 @@
 
 #include <VP-V/core/FallbackCatalog.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/modules/motion/estimation/OpticalFlowTrust.h>
+#include <VP-V/modules/motion/estimation/P2PairRecord.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraUsable.h>
 
 #include <atomic>
 #include <functional>
@@ -182,7 +186,12 @@ namespace FocusMap
 
 			// Frame-aligned P2 and P11 at sampleSeq (lag 1).
 			const AcquireResult r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);
-			const int p2CellX = (r2.Ok() && cfg.p2CellPy == 0) ? P2CellOf(r2.cpuBytes, w, h, cfg.p2CellPx) : cfg.p2CellPx;
+			uint32_t r2Magic = 0;
+			if (r2.Ok() && r2.cpu && r2.cpuBytes >= sizeof(uint32_t))
+				std::memcpy(&r2Magic, r2.cpu, sizeof(r2Magic));
+			const bool r2IsP2Record = r2.Ok() && r2.cpu && r2.cpuBytes == VpMotion::kP2PairRecordBytes
+				&& r2Magic == VpMotion::kP2PairRecordMagic;
+			const int p2CellX = (r2.Ok() && !r2IsP2Record && cfg.p2CellPy == 0) ? P2CellOf(r2.cpuBytes, w, h, cfg.p2CellPx) : cfg.p2CellPx;
 			Geometry g = Geometry::Make(w, h, p2CellX, cfg.p2CellPy, cfg.p2ScaleX, cfg.p2ScaleY);
 			if (cfg.activeRect)
 			{
@@ -267,7 +276,56 @@ namespace FocusMap
 			std::vector<uint8_t> p2;
 			const size_t p2Need = static_cast<size_t>(g.p2gw) * g.p2gh * kP2BytesPerCell;
 			bool haveP2 = false;
-			if (r2.Ok() && r2.cpu && r2.cpuBytes >= p2Need)
+			if (r2IsP2Record)
+			{
+				VpMotion::P2PairRecord p2Rec;
+				if (VpMotion::DecodeP2PairRecord(r2.cpu, r2.cpuBytes, p2Rec)
+					&& p2Rec.to == sampleSeq
+					&& (p2Rec.from == 0 || p2Rec.from + 1 == sampleSeq)
+					&& p2Rec.GlobalSet())
+				{
+					float bwdDx = 0.0f, bwdDy = 0.0f;
+					bool usableGlobal = false;
+					if (OpticalFlowTrust::GlobalUsable(p2Rec.global[1]))
+					{
+						bwdDx = p2Rec.global[1][0];
+						bwdDy = p2Rec.global[1][1];
+						usableGlobal = std::isfinite(bwdDx) && std::isfinite(bwdDy);
+					}
+					else if (OpticalFlowTrust::GlobalUsable(p2Rec.global[0]))
+					{
+						bwdDx = -p2Rec.global[0][0];
+						bwdDy = -p2Rec.global[0][1];
+						usableGlobal = std::isfinite(bwdDx) && std::isfinite(bwdDy);
+					}
+					if (usableGlobal && p2Need > 0)
+					{
+						const int cellX = g.p2Cell > 0 ? g.p2Cell : 8;
+						const int cellY = g.p2CellY > 0 ? g.p2CellY : cellX;
+						const double unitX = (g.p2ScaleX > 0.0 ? g.p2ScaleX : (static_cast<double>(cellX) / kP2EngineGridPx)) / kP2S105Subpel;
+						const double unitY = (g.p2ScaleY > 0.0 ? g.p2ScaleY : (static_cast<double>(cellY) / kP2EngineGridPx)) / kP2S105Subpel;
+						if (unitX > 0.0 && unitY > 0.0)
+						{
+							const auto toS105 = [](double v) -> int16_t {
+								const double r = std::round(v);
+								if (r >= 32767.0) return static_cast<int16_t>(32767);
+								if (r <= -32767.0) return static_cast<int16_t>(-32767);
+								return static_cast<int16_t>(r);
+							};
+							const int16_t bxv = toS105(static_cast<double>(bwdDx) / unitX);
+							const int16_t byv = toS105(static_cast<double>(bwdDy) / unitY);
+							uint8_t cell[kP2BytesPerCell] = {};
+							std::memcpy(cell + 4, &bxv, 2);
+							std::memcpy(cell + 6, &byv, 2);
+							p2.resize(p2Need);
+							for (size_t off = 0; off < p2Need; off += kP2BytesPerCell)
+								std::memcpy(p2.data() + off, cell, kP2BytesPerCell);
+							haveP2 = true;
+						}
+					}
+				}
+			}
+			else if (r2.Ok() && r2.cpu && r2.cpuBytes >= p2Need)
 			{
 				p2.assign(r2.cpu, r2.cpu + p2Need);
 				haveP2 = true;
@@ -276,11 +334,75 @@ namespace FocusMap
 			bool haveP7 = false;
 			if (!haveP2)
 			{
-				const AcquireResult r7 = memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu);
-				if (r7.Ok() && r7.cpu && r7.cpuBytes >= kP7Bytes)
+				const AcquireResult r7 = memo.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu)
+					? memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu)
+					: memo.TryReadPublishedCpu(kP7CameraFit, sampleSeq);
+				if (r7.Ok() && r7.cpu && r7.cpuBytes >= sizeof(uint32_t))
 				{
-					std::memcpy(p7, r7.cpu, sizeof(p7));
-					haveP7 = std::isfinite(p7[0]) && std::isfinite(p7[1]) && std::isfinite(p7[3]) && p7[3] >= 0.5f;
+					CameraLink::detail::Reader r(r7.cpu, r7.cpuBytes);
+					const uint32_t magic = r.Get<uint32_t>();
+					const bool isCameraPod = r.ok && (magic == CameraLink::kRecordPodMagic
+						|| magic == CameraLink::kRecordPodMagicV3
+						|| magic == CameraLink::kRecordPodMagicV2
+						|| magic == CameraLink::kRecordPodMagicV1);
+					if (isCameraPod)
+					{
+						const size_t minTotal = (magic == CameraLink::kRecordPodMagic) ? 645u
+							: (magic == CameraLink::kRecordPodMagicV3) ? 611u
+							: (magic == CameraLink::kRecordPodMagicV2) ? 603u
+							: 366u;
+						if (r7.cpuBytes >= minTotal)
+						{
+							const uint64_t recSeq = r.Get<uint64_t>();
+							(void)r.Get<uint64_t>();
+							const uint64_t recPairTo = r.Get<uint64_t>();
+							(void)r.Get<double>();
+							(void)r.Get<uint64_t>(); (void)r.Get<uint64_t>();
+							const bool valid = r.Get<uint8_t>() != 0;
+							const uint8_t mtype = r.Get<uint8_t>();
+							const uint8_t reasonByte = r.Get<uint8_t>();
+							const uint8_t flags = r.Get<uint8_t>();
+							double rawH[9] = {};
+							for (int i = 0; i < 9; ++i) rawH[i] = r.Get<double>();
+							const uint8_t smoothedType = r.Get<uint8_t>();
+							double smoothedH[9] = {};
+							for (int i = 0; i < 9; ++i) smoothedH[i] = r.Get<double>();
+							for (int i = 0; i < 4; ++i) (void)r.Get<double>();
+							const double confidence = r.Get<double>();
+							const bool enumsOk = r.ok
+								&& mtype <= CameraLink::kRecordPodLastModelType
+								&& smoothedType <= CameraLink::kRecordPodLastModelType
+								&& reasonByte <= CameraLink::kRecordPodLastReason;
+							const bool seqMatch = (recPairTo == sampleSeq) || (recPairTo == 0u && recSeq == sampleSeq);
+							if (enumsOk && seqMatch && valid
+								&& CameraModel::ReasonUsable(static_cast<CameraModel::Reason>(reasonByte))
+								&& std::isfinite(confidence) && confidence >= CameraLink::kUsableMinConfidence)
+							{
+								const bool useSmoothed = (flags & 8u) != 0 && smoothedType != static_cast<uint8_t>(CameraModel::ModelType::None);
+								const uint8_t activeType = useSmoothed ? smoothedType : mtype;
+								const double* h = useSmoothed ? smoothedH : rawH;
+								if (activeType != static_cast<uint8_t>(CameraModel::ModelType::None)
+									&& std::isfinite(h[2]) && std::isfinite(h[5]) && std::isfinite(h[8]) && std::fabs(h[8]) > 1e-6)
+								{
+									const double tx = h[2] / h[8];
+									const double ty = h[5] / h[8];
+									if (std::isfinite(tx) && std::isfinite(ty))
+									{
+										p7[0] = static_cast<float>(tx);
+										p7[1] = static_cast<float>(ty);
+										p7[2] = static_cast<float>(confidence);
+										p7[3] = 1.0f;
+										haveP7 = true;
+									}
+								}
+							}
+						}
+					}
+					else if (r7.cpuBytes == kP7Bytes)
+					{
+						std::memcpy(p7, r7.cpu, sizeof(p7));
+						haveP7 = std::isfinite(p7[0]) && std::isfinite(p7[1]) && std::isfinite(p7[3]) && p7[3] >= 0.5f;
+					}
 				}
 			}
 

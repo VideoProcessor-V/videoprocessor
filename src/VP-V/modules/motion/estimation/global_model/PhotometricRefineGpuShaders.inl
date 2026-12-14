@@ -22,6 +22,7 @@ cbuffer RefineCB : register(b0)
 	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
 	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
 	uint gWriteIndirect, gPad0, gPad1, gPad2;
+	uint gPicXLo, gPicYLo, gPicXHi, gPicYHi;
 	double gS, gInvS;
 	double gInv2S, gK;
 	double gCx, gCy;
@@ -154,7 +155,7 @@ bool SampleB(double u, double v, out double val, bool useFilt)
 	double curK = useFilt ? gK * 0.0625L : gK;
 	if (gBicubic != 0)
 	{
-		if (!(u >= 1.0L && v >= 1.0L && u < ToD(gW) - 2.0L && v < ToD(gH) - 2.0L))
+		if (!(u >= ToD(gPicXLo + 1u) && v >= ToD(gPicYLo + 1u) && u < ToD(gPicXHi - 1u) && v < ToD(gPicYHi - 1u)))
 			return false;
 		int x0 = FloorD(u), y0 = FloorD(v);
 		double wx0, wx1, wx2, wx3, wy[4];
@@ -172,7 +173,7 @@ bool SampleB(double u, double v, out double val, bool useFilt)
 		val = vb;
 		return true;
 	}
-	if (!(u >= 0.0L && v >= 0.0L && u < ToD(gW) - 1.0L && v < ToD(gH) - 1.0L))
+	if (!(u >= ToD(gPicXLo) && v >= ToD(gPicYLo) && u < ToD(gPicXHi) && v < ToD(gPicYHi)))
 		return false;
 	int bx0 = FloorD(u), by0 = FloorD(v);
 	precise double fx = u - ToDi(bx0), fy = v - ToDi(by0);
@@ -1078,7 +1079,13 @@ static const char* const kPreHlsl =
 R"HLSL(
 cbuffer RefineCB : register(b0)
 {
-	uint gW, gH;
+	uint gW, gH, gUseMask, gGridW;
+	uint gBicubic, gNGeo, gNPar, gFade;
+	uint gTarget, gMinPixels, gMaxIter, gOnlyIfFilt;
+	uint gNumGroups, gCandUntiled, gTukeyBiweight, gNCells;
+	uint gCellsX, gCellsY, gSatRaw, gSatFilt;
+	uint gWriteIndirect, gPad0, gPad1, gPad2;
+	uint gPicXLo, gPicYLo, gPicXHi, gPicYHi;
 };
 Texture2D<uint> tA : register(t0);
 Texture2D<uint> tB : register(t1);
@@ -1092,9 +1099,11 @@ uint RowSum(Texture2D<uint> t, int xa, int x, int xb, int y)
 }
 uint Binomial16(Texture2D<uint> t, int x, int y)
 {
-	int xa = max(x - 1, 0), xb = min(x + 1, (int)gW - 1);
-	int ya = max(y - 1, 0), yb = min(y + 1, (int)gH - 1);
-	return RowSum(t, xa, x, xb, ya) + 2u * RowSum(t, xa, x, xb, y) + RowSum(t, xa, x, xb, yb);
+	int xLo = (int)gPicXLo, xHi = (int)gPicXHi;
+	int yLo = (int)gPicYLo, yHi = (int)gPicYHi;
+	int x0 = clamp(x, xLo, xHi), xa = clamp(x - 1, xLo, xHi), xb = clamp(x + 1, xLo, xHi);
+	int y0 = clamp(y, yLo, yHi), ya = clamp(y - 1, yLo, yHi), yb = clamp(y + 1, yLo, yHi);
+	return RowSum(t, xa, x0, xb, ya) + 2u * RowSum(t, xa, x0, xb, y0) + RowSum(t, xa, x0, xb, yb);
 }
 
 [numthreads(16, 16, 1)]

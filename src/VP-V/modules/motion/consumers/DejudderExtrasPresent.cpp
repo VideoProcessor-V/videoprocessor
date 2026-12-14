@@ -893,18 +893,17 @@ namespace Vpv
 				// to avoid overwriting moving foreground objects when P8 is absent.
 				const float* const renderedWarpHomography = (hasShiftCamera && extraCameraLabels) ? shiftCameraHomography : nullptr;
 				const pl_tex renderedWarpLabels = renderedWarpHomography ? extraCameraLabels : nullptr;
-				DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
-				const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
 				{
 					int pL = 0, pT = 0, pR = 0, pB = 0;
-					if (!warpGeo.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+					if (!dejudderExtras.dejudderGeometry.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
 						dejudder->EstimateWidth() == a.luma->params.w && dejudder->EstimateHeight() == a.luma->params.h)
 					{
-						warpGeo.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };
-						warpGeo.hasActiveSourceRect = true;
-						useGeo = &warpGeo;
+						dejudderExtras.dejudderGeometry.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };
+						dejudderExtras.dejudderGeometry.hasActiveSourceRect = true;
 					}
 				}
+				DejudderRendered::Geometry warpGeo = dejudderExtras.dejudderGeometry;
+				const DejudderRendered::Geometry* useGeo = &dejudderExtras.dejudderGeometry;
 				if (cached && dejudderExtras.dejudderRenderedWarp)
 				{
 					// Wave-2 Step 5B: advect measured-valid fast-object shutter capsules to phase `shift` in RenderedWarp
@@ -984,8 +983,10 @@ namespace Vpv
 						float foCropX = 0.0f, foCropY = 0.0f;
 						if (processedFrame != nullptr)
 						{
-							foCropX = (std::max)(0.0f, (std::min)(image.crop.x0, image.crop.x1) - (std::min)(processedFrame->crop.x0, processedFrame->crop.x1));
-							foCropY = (std::max)(0.0f, (std::min)(image.crop.y0, image.crop.y1) - (std::min)(processedFrame->crop.y0, processedFrame->crop.y1));
+							Vpv::MotionHost::ProcessedPlaneCropOriginInSourcePx(
+								image.crop, a.luma ? a.luma->params.w : 0, a.luma ? a.luma->params.h : 0,
+								processedFrame->crop, processedA.luma ? processedA.luma->params.w : 0, processedA.luma ? processedA.luma->params.h : 0,
+								foCropX, foCropY);
 						}
 						Vpv::MotionHost::PopulateInterpolatorFastObjects(f.fastObjects, shift, motion, f.sourceSequence, foCropX, foCropY);
 						if (!frameInterpolator)
@@ -1365,6 +1366,15 @@ namespace Vpv
 				if (!dejudderExtras.dejudderNextVectorField)
 					dejudderExtras.dejudderNextVectorField = std::make_unique<DejudderRendered::VectorField>(log, d3d11->gpu);
 				pl_tex next = nullptr;
+				{
+					int pL = 0, pT = 0, pR = 0, pB = 0;
+					if (!dejudderExtras.dejudderGeometry.hasActiveSourceRect && a.luma && dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+						dejudder->EstimateWidth() == a.luma->params.w && dejudder->EstimateHeight() == a.luma->params.h)
+					{
+						dejudderExtras.dejudderGeometry.activeSourceRect = { static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB) };
+						dejudderExtras.dejudderGeometry.hasActiveSourceRect = true;
+					}
+				}
 				const float* const nextWarpHomography = (hasExtraCameraHomography && extraCameraWeight > 0.0f && extraCameraLabels)
 					? extraCameraHomography : nullptr;
 				const pl_tex nextWarpLabels = nextWarpHomography ? extraCameraLabels : nullptr;

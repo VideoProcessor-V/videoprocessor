@@ -163,7 +163,7 @@ namespace AdaptiveDownscaleStage
 				if (!motion.cameraLabels && !host.acquire)
 				{
 					const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::CurrentFrameMemo();
-					if (fm.Valid())
+					if (fm.Valid() && fm.memo->HasOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu))
 					{
 						const VpSkeleton::AcquireResult p8 = fm.memo->Acquire(VpSkeleton::kP8CameraLabels, fm.seq, VpSkeleton::AcquireForm::Gpu);
 						if (p8.Ok() && p8.gpu.Valid() && p8.gpu.resource != nullptr)

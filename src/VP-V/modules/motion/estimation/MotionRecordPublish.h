@@ -32,6 +32,7 @@
 #include <VP-V/modules/motion/consumers/DejudderPolicy.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 
 namespace VpMotion
@@ -54,6 +55,7 @@ namespace VpMotion
 			uint64_t from = 0, to = 0;
 			float gx = 0.0f, gy = 0.0f;    // the engine's D1 global x / y (1/8-size texels), for the record
 			int halvings = 0;
+			double cellPxX = 0.0, cellPxY = 0.0;   // per-axis source px per D1 cell (0 = fall back to EngineCellSourcePixels(halvings))
 			VectorDemand::GlobalSample global;
 		};
 
@@ -65,21 +67,32 @@ namespace VpMotion
 			return taken;
 		}
 
-		inline PairSample SampleOf(uint64_t from, uint64_t to, const float* global, int halvings, int pictureHeight)
+		inline PairSample SampleOf(uint64_t from, uint64_t to, const float* global, int halvings, int pictureHeight,
+			double cellPxX, double cellPxY)
 		{
 			PairSample s;
 			s.from = from;
 			s.to = to;
 			s.halvings = halvings;
+			s.cellPxX = cellPxX > 0.0 ? cellPxX : 0.0;
+			s.cellPxY = cellPxY > 0.0 ? cellPxY : 0.0;
 			if (!global)
 				return s;
 			SamplesTaken().fetch_add(1, std::memory_order_relaxed);
 			s.present = true;
 			s.gx = global[0];
 			s.gy = global[1];
-			s.global = VectorDemand::SampleGlobal(DejudderPolicy::EngineGlobalSourcePixels(
-				static_cast<double>(global[0]), static_cast<double>(global[1]), halvings), global[2], global[3], pictureHeight);
+			const double defaultCell = DejudderPolicy::EngineCellSourcePixels(halvings);
+			const double cx = s.cellPxX > 0.0 ? s.cellPxX : defaultCell;
+			const double cy = s.cellPxY > 0.0 ? s.cellPxY : cx;
+			const double srcMag = std::hypot(cx * static_cast<double>(global[0]), cy * static_cast<double>(global[1]));
+			s.global = VectorDemand::SampleGlobal(srcMag, global[2], global[3], pictureHeight);
 			return s;
+		}
+
+		inline PairSample SampleOf(uint64_t from, uint64_t to, const float* global, int halvings, int pictureHeight)
+		{
+			return SampleOf(from, to, global, halvings, pictureHeight, 0.0, 0.0);
 		}
 
 		// The record's motion group from the pair's one sample.
@@ -87,13 +100,15 @@ namespace VpMotion
 		{
 			if (!pairValid || !s.present || s.from == 0 || s.to <= s.from || !s.global.usable)
 				return Absent();
-			const double cell = DejudderPolicy::EngineCellSourcePixels(s.halvings);
+			const double defaultCell = DejudderPolicy::EngineCellSourcePixels(s.halvings);
+			const double cellX = s.cellPxX > 0.0 ? s.cellPxX : defaultCell;
+			const double cellY = s.cellPxY > 0.0 ? s.cellPxY : cellX;
 			const double periods = static_cast<double>(s.to - s.from);
 			FrameAnalysis::MotionSummary m;
 			m.vectorsValid = true;
 			m.pairFrom = s.from;
-			m.globalX = cell * static_cast<double>(s.gx) / periods;
-			m.globalY = cell * static_cast<double>(s.gy) / periods;
+			m.globalX = cellX * static_cast<double>(s.gx) / periods;
+			m.globalY = cellY * static_cast<double>(s.gy) / periods;
 			m.source = FrameAnalysis::VectorSource::EngineAhead;
 			return m;
 		}

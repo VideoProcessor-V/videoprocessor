@@ -362,6 +362,22 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 			m_error = "no storable rgba32f format";
 			return false;
 		}
+		auto syncDeclaredVram = [this]() {
+			const uint64_t held = VpSkeleton::TexBytesOf(m_tex[0]) + VpSkeleton::TexBytesOf(m_tex[1]);
+			if (held == m_declared)   // Ensure runs for every frame: the registry is touched only when the size moved
+				return;
+			m_declared = held;
+			if (held > 0)
+			{
+				VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserCameraModel, true);
+				VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserCameraModel, held);
+			}
+			else
+			{
+				VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserCameraModel);
+				VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserCameraModel, false);
+			}
+		};
 		for (pl_tex& t : m_tex)
 		{
 			pl_tex_params params{};
@@ -374,18 +390,16 @@ if (blk.x < cm_grid.x && blk.y < cm_grid.y) {
 			params.host_readable = m_readable && (fmt->caps & PL_FMT_CAP_HOST_READABLE);
 			if (!pl_tex_recreate(m_gpu, &t, &params))
 			{
+				for (pl_tex& tx : m_tex)
+					if (tx)
+						pl_tex_destroy(m_gpu, &tx);
+				syncDeclaredVram();
 				m_error = "cannot create the label textures";
 				return false;
 			}
 		}
 		// MV7: the label textures are the camera model's VRAM; the governor counts them (VramUsers.h).
-		const uint64_t held = VpSkeleton::TexBytesOf(m_tex[0]) + VpSkeleton::TexBytesOf(m_tex[1]);
-		if (held != m_declared)   // Ensure runs for every frame: the registry is touched only when the size moved
-		{
-			VpSkeleton::VramUsers::Instance().MarkActive(this, VpSkeleton::kUserCameraModel, true);
-			VpSkeleton::VramUsers::Instance().DeclareFixed(this, VpSkeleton::kUserCameraModel, held);
-			m_declared = held;
-		}
+		syncDeclaredVram();
 		return true;
 	}
 

@@ -58,6 +58,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -70,8 +71,11 @@ struct PairField
 {
     bool valid = false;
     int gridW = 0, gridH = 0;
-    double cellPx = 16.0;                       // source px per cell
+    double cellPx = 16.0;                       // source px per cell (X axis)
+    double cellPxY = 0.0;                       // source px per cell (Y axis; 0 = fall back to cellPx)
     std::vector<float> vx, vy, trust;           // gridW x gridH, raster
+
+    double EffectiveCellPxY() const { return cellPxY > 0.0 ? cellPxY : cellPx; }
 
     static PairField Uniform(int imageW, int imageH, double cellPx, double dx, double dy, double trust = 1.0)
     {
@@ -89,7 +93,8 @@ struct PairField
     bool Usable() const
     {
         const size_t n = static_cast<size_t>(gridW > 0 ? gridW : 0) * static_cast<size_t>(gridH > 0 ? gridH : 0);
-        return valid && n > 0 && std::isfinite(cellPx) && cellPx > 0.0 && vx.size() >= n && vy.size() >= n && trust.size() >= n;
+        const bool cellYOk = (cellPxY == 0.0) || (std::isfinite(cellPxY) && cellPxY > 0.0);
+        return valid && n > 0 && std::isfinite(cellPx) && cellPx > 0.0 && cellYOk && vx.size() >= n && vy.size() >= n && trust.size() >= n;
     }
 };
 
@@ -126,14 +131,15 @@ struct BilinearTap
     size_t i00 = 0, i10 = 0, i01 = 0, i11 = 0;
     float fx = 0.0f, fy = 0.0f;
 
-    BilinearTap(double x, double y, double cellPx, int gridW, int gridH)
+    BilinearTap(double x, double y, double cellPxX, double cellPxY, int gridW, int gridH)
     {
-        if (gridW <= 0 || gridH <= 0 || !(cellPx > 0.0) || !std::isfinite(cellPx))
+        const double cy = cellPxY > 0.0 ? cellPxY : cellPxX;
+        if (gridW <= 0 || gridH <= 0 || !(cellPxX > 0.0) || !std::isfinite(cellPxX) || !(cy > 0.0) || !std::isfinite(cy))
             return;
         const double maxX = static_cast<double>(gridW - 1);
         const double maxY = static_cast<double>(gridH - 1);
-        const double rawGx = std::isfinite(x) ? ((x + 0.5) / cellPx - 0.5) : 0.0;
-        const double rawGy = std::isfinite(y) ? ((y + 0.5) / cellPx - 0.5) : 0.0;
+        const double rawGx = std::isfinite(x) ? ((x + 0.5) / cellPxX - 0.5) : 0.0;
+        const double rawGy = std::isfinite(y) ? ((y + 0.5) / cy - 0.5) : 0.0;
         const double gx = (std::min)((std::max)(rawGx, 0.0), maxX);
         const double gy = (std::min)((std::max)(rawGy, 0.0), maxY);
         const int x0 = (std::min)((std::max)(static_cast<int>(std::floor(gx)), 0), gridW - 1);
@@ -146,6 +152,10 @@ struct BilinearTap
         i10 = static_cast<size_t>(y0) * static_cast<size_t>(gridW) + static_cast<size_t>(x1);
         i01 = static_cast<size_t>(y1) * static_cast<size_t>(gridW) + static_cast<size_t>(x0);
         i11 = static_cast<size_t>(y1) * static_cast<size_t>(gridW) + static_cast<size_t>(x1);
+    }
+    BilinearTap(double x, double y, double cellPx, int gridW, int gridH)
+        : BilinearTap(x, y, cellPx, cellPx, gridW, gridH)
+    {
     }
     float Mix(const std::vector<float>& v) const
     {
@@ -194,7 +204,7 @@ struct Plane
         const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
         if (dx.size() < n || dy.size() < n || trust.size() < n || unc.size() < n)
             return s;
-        if (!(x >= 0.0 && y >= 0.0 && x <= srcW && y <= srcH))
+        if (!(x >= 0.0 && y >= 0.0 && x <= static_cast<double>(srcW - 1) && y <= static_cast<double>(srcH - 1)))
             return s;
         const BilinearTap tap(x, y, static_cast<double>(step), w, h);
         const size_t idx[4] = { tap.i00, tap.i10, tap.i01, tap.i11 };
@@ -264,7 +274,7 @@ struct Plane
         r.unc = s.unc;
         r.x = x + s.dx;
         r.y = y + s.dy;
-        r.valid = s.trust > 0.0f && r.x >= 0.0 && r.y >= 0.0 && r.x <= srcW && r.y <= srcH;
+        r.valid = s.trust > 0.0f && srcW > 0 && srcH > 0 && r.x >= 0.0 && r.y >= 0.0 && r.x <= static_cast<double>(srcW - 1) && r.y <= static_cast<double>(srcH - 1);
         return r;
     }
     // Image-plane sample at the landing of source position (x, y): Warp, then the shared bicubic. False for an invalid landing or a clipped footprint.
@@ -632,11 +642,54 @@ private:
 
     static Sampled SampleField(const PairField& f, double x, double y)
     {
+        const BilinearTap tap(x, y, f.cellPx, f.EffectiveCellPxY(), f.gridW, f.gridH);
+        const size_t idx[4] = { tap.i00, tap.i10, tap.i01, tap.i11 };
+        const double fx = static_cast<double>(tap.fx);
+        const double fy = static_cast<double>(tap.fy);
+        const double wgt[4] = {
+            (1.0 - fx) * (1.0 - fy),
+            fx * (1.0 - fy),
+            (1.0 - fx) * fy,
+            fx * fy
+        };
+        double sumTrust = 0.0, sumWT = 0.0, sumDx = 0.0, sumDy = 0.0;
+        for (int c = 0; c < 4; ++c)
+        {
+            if (!(wgt[c] > 0.0))
+                continue;
+            const size_t k = idx[c];
+            const float tk = f.trust[k];
+            if (!std::isfinite(tk))
+            {
+                Sampled bad;
+                bad.trust = std::numeric_limits<float>::quiet_NaN();
+                return bad;
+            }
+            if (tk > 0.0f)
+            {
+                const float vxk = f.vx[k];
+                const float vyk = f.vy[k];
+                if (!std::isfinite(vxk) || !std::isfinite(vyk))
+                {
+                    Sampled bad;
+                    bad.trust = std::numeric_limits<float>::quiet_NaN();
+                    return bad;
+                }
+                const double wt = wgt[c] * static_cast<double>(tk);
+                sumTrust += wt;
+                sumWT += wt;
+                sumDx += wt * static_cast<double>(vxk);
+                sumDy += wt * static_cast<double>(vyk);
+            }
+        }
         Sampled s;
-        const BilinearTap tap(x, y, f.cellPx, f.gridW, f.gridH);
-        s.dx = tap.Mix(f.vx);
-        s.dy = tap.Mix(f.vy);
-        s.trust = tap.Mix(f.trust);
+        s.trust = static_cast<float>(sumTrust);
+        if (sumWT > 0.0)
+        {
+            const double invWT = 1.0 / sumWT;
+            s.dx = static_cast<float>(sumDx * invWT);
+            s.dy = static_cast<float>(sumDy * invWT);
+        }
         return s;
     }
 
@@ -672,13 +725,13 @@ private:
                 if (!(ptr > 0.0f))
                     continue;   // a dead chain stays dead (trust 0), the displacement is carried unchanged
                 const double qx = px + pdx, qy = py + pdy;   // where the chain stands in frame a
-                if (!(qx >= 0.0 && qy >= 0.0 && qx <= out.srcW && qy <= out.srcH))
+                if (!(qx >= 0.0 && qy >= 0.0 && qx <= maxPx && qy <= maxPy))
                     continue;
                 const Sampled v = SampleField(ab, qx, qy);
                 if (!std::isfinite(v.dx) || !std::isfinite(v.dy) || !std::isfinite(v.trust))
                     continue;   // GEM-125: never leak NaN/Inf displacement or trust into composed planes
                 const double rx = qx + v.dx, ry = qy + v.dy;
-                if (!(rx >= 0.0 && ry >= 0.0 && rx <= out.srcW && ry <= out.srcH))
+                if (!(rx >= 0.0 && ry >= 0.0 && rx <= maxPx && ry <= maxPy))
                     continue;
                 const float cellTrust = (std::min)((std::max)(v.trust, 0.0f), 1.0f);
                 float e, consistency;
@@ -700,7 +753,7 @@ private:
                 out.dx[idx] = pdx + v.dx;
                 out.dy[idx] = pdy + v.dy;
                 out.trust[idx] = ptr * cellTrust * consistency;
-                out.unc[idx] = pun + (1.0f - cellTrust) * static_cast<float>(ab.cellPx) + e;
+                out.unc[idx] = pun + (1.0f - cellTrust) * static_cast<float>((std::max)(ab.cellPx, ab.EffectiveCellPxY())) + e;
             }
         }
     }

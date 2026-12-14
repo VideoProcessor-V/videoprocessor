@@ -106,9 +106,9 @@ namespace VpSkeleton
 
 			// W4-T3C-FIX (B-1) + W4-SEAL-FIX (M-1): Lib-safe CRD1/CRD2 (P7) & CSM1 (P9) POD pan-speed decoder
 			// enforcing confidence >= CameraModel::Policy().floor (0.5) and sequence/pairTo parity.
-			bool DecodeCameraPanPod(const uint8_t* bytes, size_t n, uint64_t expectedSeq, float& panSpeedOut, int& frameWidthOut)
+			bool DecodeCameraPanPod(const uint8_t* bytes, size_t n, size_t totalBytes, uint64_t expectedSeq, float& panSpeedOut, int& frameWidthOut)
 			{
-				if (!bytes || n < sizeof(uint32_t) || expectedSeq == 0u)
+				if (!bytes || n < sizeof(uint32_t) || totalBytes < n || expectedSeq == 0u)
 					return false;
 				constexpr uint32_t kSmoothedPodMagic = 0x43534D31u;   // "CSM1" (CameraSmoother.h)
 				CameraLink::detail::Reader r(bytes, n);
@@ -126,6 +126,8 @@ namespace VpSkeleton
 
 				if (magic == kSmoothedPodMagic)
 				{
+					if (totalBytes < 211u)
+						return false;
 					const uint64_t recSeq = r.Get<uint64_t>();   // seq
 					(void)r.Get<double>();     // pairSeconds
 					valid = r.Get<uint8_t>() != 0;
@@ -145,8 +147,15 @@ namespace VpSkeleton
 						return false;
 					seqMatch = (recSeq == expectedSeq);
 				}
-				else if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3 || magic == CameraLink::kRecordPodMagicV1)
+				else if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3
+					|| magic == CameraLink::kRecordPodMagicV2 || magic == CameraLink::kRecordPodMagicV1)
 				{
+					const size_t minTotal = (magic == CameraLink::kRecordPodMagic) ? 645u
+						: (magic == CameraLink::kRecordPodMagicV3) ? 611u
+						: (magic == CameraLink::kRecordPodMagicV2) ? 603u
+						: 366u;
+					if (totalBytes < minTotal)
+						return false;
 					const uint64_t recSeq = r.Get<uint64_t>();
 					(void)r.Get<uint64_t>();   // pairFrom
 					const uint64_t recPairTo = r.Get<uint64_t>();
@@ -503,7 +512,7 @@ namespace VpSkeleton
 				return false;
 			const void* owner = owners[0];
 
-			auto tryProduct = [&](VpSkeleton::ProductId pid, const size_t* knownSizes, size_t knownCount) -> bool
+			auto tryProduct = [&](VpSkeleton::ProductId pid) -> bool
 			{
 				// 1. Non-mutating lane lease read (safe on any thread: look-ahead walk or render thread).
 				const VpSkeleton::LaneLease lease = demand->LeaseFor(owner, pid);
@@ -512,17 +521,19 @@ namespace VpSkeleton
 					std::array<uint8_t, CameraLink::kRecordPodMaxBytes> stackBuf{};
 					const uint8_t* ptr = nullptr;
 					size_t bytesN = 0;
+					size_t totalBytes = 0;
 					// The pan decoder reads the record's fixed prefix only. A P7 slot is now fixed part + block section (hundreds of KB at 4K), so
 					// copy at most the fixed size: never the whole slot (the prefix of a CRD1 / CRD2 / CRD3 / CRD4 record is at identical offsets).
 					const VpSkeleton::PublishedRead pr = VpSkeleton::ReadPublishedBytes(
 						lease, pid, seq, lease.bytes->Bytes(),
-						[&stackBuf, &ptr, &bytesN](const uint8_t* src, size_t n) {
+						[&stackBuf, &ptr, &bytesN, &totalBytes](const uint8_t* src, size_t n) {
+							totalBytes = n;
 							bytesN = n <= stackBuf.size() ? n : stackBuf.size();
 							std::memcpy(stackBuf.data(), src, bytesN);
 							ptr = stackBuf.data();
 						});
 					if (pr == VpSkeleton::PublishedRead::Copied
-						&& DecodeCameraPanPod(ptr, bytesN, seq, panSpeedPxPerFrame, frameWidth))
+						&& DecodeCameraPanPod(ptr, bytesN, totalBytes, seq, panSpeedPxPerFrame, frameWidth))
 						return true;
 				}
 
@@ -530,34 +541,31 @@ namespace VpSkeleton
 				if (!fm.Valid())
 					return false;
 
-				// 2. Non-mutating memo CopyPublished for canonical POD sizes (safe on any thread).
+				// 2. Non-mutating memo prefix read (handles variable-length CRD4 records with appended block sections).
 				std::array<uint8_t, CameraLink::kRecordPodMaxBytes> recBuf{};
-				for (size_t i = 0; i < knownCount; ++i)
-				{
-					const size_t sz = knownSizes[i];
-					if (sz <= recBuf.size() && fm.memo->CopyPublished(pid, seq, recBuf.data(), sz))
-					{
-						if (DecodeCameraPanPod(recBuf.data(), sz, seq, panSpeedPxPerFrame, frameWidth))
-							return true;
-					}
-				}
+				size_t totalBytes = 0;
+				const size_t copied = fm.memo->CopyPublishedPrefix(
+					pid, seq, recBuf.data(), recBuf.size(), VpSkeleton::VariantKey(), &totalBytes);
+				if (copied >= sizeof(uint32_t)
+					&& DecodeCameraPanPod(recBuf.data(), copied, totalBytes, seq, panSpeedPxPerFrame, frameWidth))
+					return true;
 
 				// 3. Render-thread get-or-compute Acquire (guarded so SkeletonMemo::Fail() is never polluted).
 				if (!fm.memo->OnRenderThread())
 					return false;
+				const bool hasFill = fm.memo->HasOwnerFill(pid, VpSkeleton::AcquireForm::Cpu);
 				const bool ready = fm.memo->HasReadyCpu(pid, seq);
-				if (!ready && (!fm.memo->HasOwnerFill(pid, VpSkeleton::AcquireForm::Cpu)
-					|| fm.memo->Released(seq) || !AheadAdmittedProduct(*fm.memo, pid, seq)))
+				if (!ready && (!hasFill || fm.memo->Released(seq) || !AheadAdmittedProduct(*fm.memo, pid, seq)))
 					return false;
-				const VpSkeleton::AcquireResult ar = fm.memo->Acquire(pid, seq, VpSkeleton::AcquireForm::Cpu);
+				const VpSkeleton::AcquireResult ar = hasFill
+					? fm.memo->Acquire(pid, seq, VpSkeleton::AcquireForm::Cpu)
+					: fm.memo->TryReadPublishedCpu(pid, seq);
 				return ar.Ok() && ar.cpu != nullptr && ar.cpuBytes > 0
-					&& DecodeCameraPanPod(ar.cpu, ar.cpuBytes, seq, panSpeedPxPerFrame, frameWidth);
+					&& DecodeCameraPanPod(ar.cpu, ar.cpuBytes, ar.cpuBytes, seq, panSpeedPxPerFrame, frameWidth);
 			};
 
-			static const size_t kP9Sizes[] = { 211u, 256u };
-			static const size_t kP7Sizes[] = { 603u, 366u, CameraLink::kRecordPodMaxBytes };
-			return tryProduct(VpSkeleton::kP9CameraSmoothed, kP9Sizes, 2u)
-				|| tryProduct(VpSkeleton::kP7CameraFit, kP7Sizes, 3u);
+			return tryProduct(VpSkeleton::kP9CameraSmoothed)
+				|| tryProduct(VpSkeleton::kP7CameraFit);
 		}
 
 		bool AcquireP11BlockMeans(uint64_t seq, int frameW, int frameH,

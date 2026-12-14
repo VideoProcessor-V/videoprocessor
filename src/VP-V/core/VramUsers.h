@@ -90,10 +90,27 @@ public:
         return instance;
     }
 
+    static int& ThreadSuppressDepth()
+    {
+        static thread_local int depth = 0;
+        return depth;
+    }
+    static bool IsThreadSuppressed() { return ThreadSuppressDepth() > 0; }
+
+    struct SuppressThreadScope
+    {
+        SuppressThreadScope() { ++VramUsers::ThreadSuppressDepth(); }
+        ~SuppressThreadScope() { --VramUsers::ThreadSuppressDepth(); }
+        SuppressThreadScope(const SuppressThreadScope&) = delete;
+        SuppressThreadScope& operator=(const SuppressThreadScope&) = delete;
+    };
+
     // `owner` identifies the declaring object (its address); one declaration per (owner, id), replaced by the next Declare.
     // `heldBytes` = what the module holds now (inside the adapter's CurrentUsage; the governor treats it as VP's own).
     void Declare(const void* owner, const VramUser& user, uint64_t heldBytes)
     {
+        if (IsThreadSuppressed())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         for (Entry& e : entries_) {
             if (e.owner == owner && e.user.id == user.id) {
@@ -118,6 +135,8 @@ public:
     // A fixed user (one level: counted, never shed) named by VramUserName(id).
     void DeclareFixed(const void* owner, uint16_t id, uint64_t bytes)
     {
+        if (IsThreadSuppressed())
+            return;
         VramUser u;
         u.id = id;
         u.name = VramUserName(id);
@@ -144,11 +163,15 @@ public:
     // W2-C1: the same two levels with the module's own zero-level wording (`zeroText`: static storage).
     void DeclareStepped(const void* owner, uint16_t id, uint64_t bytes, Tier tier, const char* zeroText)
     {
+        if (IsThreadSuppressed())
+            return;
         DeclareSteppedHeld(owner, id, bytes, tier, zeroText, bytes);
     }
 
     void DeclareSteppedHeld(const void* owner, uint16_t id, uint64_t bytes, Tier tier, const char* zeroText, uint64_t heldBytes)
     {
+        if (IsThreadSuppressed())
+            return;
         VramUser u;
         u.id = id;
         u.name = VramUserName(id);
@@ -164,12 +187,16 @@ public:
     // W2-C1: the module released its memory and is no longer active (Withdraw + MarkActive false).
     void Release(const void* owner, uint16_t id)
     {
+        if (IsThreadSuppressed())
+            return;
         Withdraw(owner, id);
         MarkActive(owner, id, false);
     }
 
     void Withdraw(const void* owner, uint16_t id)
     {
+        if (IsThreadSuppressed())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t i = 0; i < entries_.size(); ++i)
             if (entries_[i].owner == owner && entries_[i].user.id == id) {
@@ -182,6 +209,8 @@ public:
     // The owner is gone (or its device): every declaration and active mark of it.
     void WithdrawAll(const void* owner)
     {
+        if (IsThreadSuppressed())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         bool changed = false;
         for (size_t i = entries_.size(); i-- > 0;)
@@ -206,6 +235,8 @@ public:
     // The module is active (it will hold video memory) / not. An active module without a declaration is `unpopulated`.
     void MarkActive(const void* owner, uint16_t id, bool active)
     {
+        if (IsThreadSuppressed())
+            return;
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t i = 0; i < active_.size(); ++i)
             if (active_[i].owner == owner && active_[i].id == id) {

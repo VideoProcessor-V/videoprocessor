@@ -12,6 +12,7 @@
 
 #include <VP-V/host/LvrHostInternal.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
+#include <VP-V/modules/motion/consumers/DejudderHistory.h>
 #include <VP-V/modules/motion/estimation/global_model/link/GuidanceTimers.h>
 
 //
@@ -217,9 +218,11 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 	const Dejudder::Planes& b,
 	uint64_t aSequence,
 	uint64_t bSequence,
-	bool ahead)
+	bool ahead,
+	uint64_t* outUsedEpoch)
 {
-	const uint64_t motionShadowEpoch = motionValidity.Epoch();
+	uint64_t motionShadowEpoch = motionValidity.Epoch();
+	bool selfInvalidated = false;
 	// The matcher's settings from the profile, refinements included.
 	auto wanted = [&](Dejudder::Settings settings)
 	{
@@ -292,7 +295,7 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 		if (meaningChanged && vpvSettings.motionHistoryFixes)
 		{
 			RequestMotionInvalidate(MotionValidity::Cause::SettingsChange);
-			dejudder->ForgetHistory();
+			selfInvalidated = true;
 		}
 	}
 	// Hunt 2 04 L3 (motion_history_fixes): the motion source (the optical-flow engine on or
@@ -303,10 +306,29 @@ bool VpvHostAccess::ImplState::RunDejudderEstimate(
 			sourceKey != vectorEstimate.dejudderMotionSourceKey)
 		{
 			RequestMotionInvalidate(MotionValidity::Cause::MotionSourceChange);
-			dejudder->ForgetHistory();
+			selfInvalidated = true;
 		}
 		vectorEstimate.dejudderMotionSourceKey = sourceKey;
 	}
+	if (selfInvalidated)
+	{
+		const auto savedAheadPayload = dejudderAheadPayload;
+		const uint64_t savedAheadSeq = dejudderAheadPayloadSequence;
+		ApplyMotionInvalidate();
+		const bool released = vectorEngine.motionResyncReaders.LastHistoryActionReleased();
+		if (!dejudderAheadPayload && VpMotion::ShouldPreserveLiveAheadAfterInvalidate(
+				released, savedAheadPayload != nullptr, savedAheadSeq, !ahead && b.luma != nullptr, bSequence))
+		{
+			dejudderAheadPayload = savedAheadPayload;
+			dejudderAheadPayloadSequence = savedAheadSeq;
+		}
+		if (!dejudder)
+			return false;
+		dejudder->ForgetHistory();
+		motionShadowEpoch = motionValidity.Epoch();
+	}
+	if (outUsedEpoch)
+		*outUsedEpoch = motionShadowEpoch;
 	// 6c: B's occlusion mask into the slot not holding the mask for the
 	// frame A (now showing, or B itself ahead), so A's survives until it
 	// is rendered.

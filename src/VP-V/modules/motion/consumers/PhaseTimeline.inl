@@ -18,7 +18,15 @@
 bool VpvHostAccess::ImplFn::RunVpPhaseInterpolation(VpvHostAccess::ImplState& self)
 {
 	if (self.fastObjectsHost.Active())
-		self.fastObjectsHost.DrainReadyForFrame(&self.vpvSettings, self.d3d11 ? self.d3d11->device : nullptr);
+	{
+		const double dtSec = (std::isfinite(self.dejudderSourceHz) && self.dejudderSourceHz > 0.0)
+			? (1.0 / self.dejudderSourceHz) : 0.0;
+		self.fastObjectsHost.DrainReadyForFrame(
+			&self.vpvSettings,
+			self.d3d11 ? self.d3d11->device : nullptr,
+			self.dejudderExtras.vpPhaseSeqA,
+			dtSec);
+	}
 	FastObjects::FastObjectTrackSet foTracks;
 	const FastObjects::FastObjectTrackSet* foPtr =
 		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(self.dejudderExtras.vpPhaseSeqA, foTracks))

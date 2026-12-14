@@ -1293,7 +1293,8 @@ struct VpvHostAccess::ImplState
 		const Dejudder::Planes& b,
 		uint64_t aSequence,
 		uint64_t bSequence,
-		bool ahead = false);
+		bool ahead = false,
+		uint64_t* outUsedEpoch = nullptr);
 	void NoteLaneAheadHost();   // CFA-3B: binds the slot job's matcher + ring once, then the per-frame decision (VectorEngineEstimate.inl)
 	void UpdateDejudderEstimate(
 		const std::shared_ptr<const ConvertedPayload>& next,

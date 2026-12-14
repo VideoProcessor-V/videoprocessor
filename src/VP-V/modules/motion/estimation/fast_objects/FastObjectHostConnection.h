@@ -100,7 +100,8 @@ namespace FastObjects
 			OnFrameLive(f);
 		}
 
-		void DrainReadyForFrame(const VpvRenderer::Fields* settings, ID3D11Device* device);
+		void DrainReadyForFrame(const VpvRenderer::Fields* settings, ID3D11Device* device,
+			uint64_t targetSeq = 0u, double dtSec = 0.0);
 
 		// Live settings seam (paused / idle switches): tears down immediately when switched to off
 		// or Original pathway, releasing VRAM, worker thread, demand, and fallbacks. Idempotent.
@@ -333,6 +334,7 @@ namespace FastObjects
 		uint64_t lastSubmittedSeq_ = 0;
 		bool hasLastSubmittedSeq_ = false;
 		double lastSubmittedTimestampSec_ = 0.0;
+		double lastDtFromPrevSec_ = 0.0;
 		uint64_t lastRenderedSeq_ = 0;
 		bool hasLastRenderedSeq_ = false;
 		uint64_t prevPushedToWorker_ = 0;
@@ -350,6 +352,7 @@ namespace FastObjects
 		uint64_t gpuSubmissions_ = 0;
 		uint64_t dormantP7ScoutSkips_ = 0;
 		uint64_t staleGpuReadbacksDiscarded_ = 0;
+		uint64_t baselineStagingDrops_ = 0;
 		uint64_t chromaHostLumaOnlyForced_ = 0;
 		std::vector<uint16_t> chromaUploadScratch_;
 		std::vector<float> chromaReadbackCbScratch_;

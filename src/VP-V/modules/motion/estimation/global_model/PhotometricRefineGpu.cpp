@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -79,6 +80,17 @@ namespace CameraModel
 			kIndGnCount = 2
 		};
 
+		// Active-picture integer luma tap bounds [xLo, xHi] x [yLo, yHi] (inclusive), matching PhotometricRefine.cpp.
+		inline bool ActivePictureTapBounds(const Rect& pic, double s, int w, int h,
+			int& xLo, int& yLo, int& xHi, int& yHi)
+		{
+			xLo = (std::max)(0, static_cast<int>(std::ceil(pic.left / s - 0.5)));
+			yLo = (std::max)(0, static_cast<int>(std::ceil(pic.top / s - 0.5)));
+			xHi = (std::min)(w - 1, static_cast<int>(std::floor(std::nextafter(pic.right / s - 0.5, -HUGE_VAL))));
+			yHi = (std::min)(h - 1, static_cast<int>(std::floor(std::nextafter(pic.bottom / s - 0.5, -HUGE_VAL))));
+			return (xHi - xLo + 1) >= 4 && (yHi - yLo + 1) >= 4;
+		}
+
 		struct CB
 		{
 			uint32_t w, h, useMask, gridW;
@@ -87,6 +99,7 @@ namespace CameraModel
 			uint32_t numGroups, candUntiled, tukeyBiweight, nCells;
 			uint32_t cellsX, cellsY, satRaw, satFilt;
 			uint32_t writeIndirect, pad0, pad1, pad2;
+			uint32_t picXLo, picYLo, picXHi, picYHi;
 			double s, invS;
 			double inv2S, k;
 			double cx, cy;
@@ -97,7 +110,8 @@ namespace CameraModel
 			double hw, hh;
 			double minGradFilt, minScaleFilt;
 		};
-		static_assert(sizeof(CB) % 16 == 0, "constant buffer size");
+		static_assert(sizeof(CB) == 256 && sizeof(CB) % 16 == 0, "constant buffer size");
+		static_assert(offsetof(CB, s) == 112, "CB 16-byte HLSL alignment");
 
 		// The compiled kernels, once per process (D3DCompile of the double kernels takes seconds).
 		struct Blobs
@@ -266,6 +280,9 @@ namespace CameraModel
 				m_tex->tex[i].Reset();
 				m_tex->id[i] = 0;
 			}
+			m_tex->w = 0;
+			m_tex->h = 0;
+			m_tex->r16 = false;
 			D3D11_TEXTURE2D_DESC td = {};
 			td.Width = static_cast<UINT>(a.width);
 			td.Height = static_cast<UINT>(a.height);
@@ -280,7 +297,12 @@ namespace CameraModel
 				if (FAILED(m_tex->device->CreateTexture2D(&td, nullptr, &m_tex->tex[i]))
 					|| FAILED(m_tex->device->CreateShaderResourceView(m_tex->tex[i].Get(), nullptr, &m_tex->srv[i])))
 				{
-					m_tex->tex[0].Reset();
+					for (int k = 0; k < 2; ++k)
+					{
+						m_tex->srv[k].Reset();
+						m_tex->tex[k].Reset();
+						m_tex->id[k] = 0;
+					}
 					if (why) *why = "luma texture creation failed";
 					return false;
 				}
@@ -807,6 +829,12 @@ namespace CameraModel
 		}
 
 		const int w = luma.width, h = luma.height;
+		int xPicLo = 0, yPicLo = 0, xPicHi = 0, yPicHi = 0;
+		if (!ActivePictureTapBounds(picture, s, w, h, xPicLo, yPicLo, xPicHi, yPicHi))
+		{
+			res.status = RefineStatus::SkippedFewPixels;
+			return false;
+		}
 		const double cx = picture.CentreX(), cy = picture.CentreY();
 		const double margin = (std::max)(0.0, o.borderLumaPx) * s;
 		const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
@@ -887,9 +915,11 @@ namespace CameraModel
 		const bool uploadTabs = !(im.tabKey == wantKey);
 		if (uploadTabs)
 		{
+			const int iStart = (std::max)(1, xPicLo + 1), iEnd = (std::min)(w - 2, xPicHi - 1);
+			const int jStart = (std::max)(1, yPicLo + 1), jEnd = (std::min)(h - 2, yPicHi - 1);
 			im.colTab.assign(static_cast<size_t>(w), -1);
 			im.rowTab.assign(static_cast<size_t>(h), -1);
-			for (int i = 1; i < w - 1; ++i)
+			for (int i = iStart; i <= iEnd; ++i)
 			{
 				const double fx = s * (i + 0.5);
 				if (fx < picture.left + margin || fx > picture.right - margin)
@@ -903,7 +933,7 @@ namespace CameraModel
 				}
 				im.colTab[static_cast<size_t>(i)] = bx;
 			}
-			for (int j = 1; j < h - 1; ++j)
+			for (int j = jStart; j <= jEnd; ++j)
 			{
 				const double fy = s * (j + 0.5);
 				if (fy < picture.top + margin || fy > picture.bottom - margin)
@@ -944,6 +974,10 @@ namespace CameraModel
 		cb.pad0 = 0u;
 		cb.pad1 = 0u;
 		cb.pad2 = 0u;
+		cb.picXLo = static_cast<uint32_t>(xPicLo);
+		cb.picYLo = static_cast<uint32_t>(yPicLo);
+		cb.picXHi = static_cast<uint32_t>(xPicHi);
+		cb.picYHi = static_cast<uint32_t>(yPicHi);
 		cb.s = s;
 		cb.invS = 1.0 / s;
 		cb.inv2S = 1.0 / (2.0 * s);

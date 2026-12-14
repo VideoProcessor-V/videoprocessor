@@ -7,6 +7,7 @@
 #include <libplacebo/dispatch.h>
 #include <libplacebo/shaders/custom.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 
@@ -140,16 +141,20 @@ if (p.x < size.x && p.y < size.y) {
 		}
 		// The OUTPUT texture is either the destination rectangle itself or
 		// the whole target with the picture at the destination rectangle.
+		const bool flipTx = target.x1 < target.x0, flipTy = target.y1 < target.y0;
+		const float dstOriginX = (std::min)(target.x0, target.x1), dstOriginY = (std::min)(target.y0, target.y1);
 		const float targetW = std::fabs(target.x1 - target.x0), targetH = std::fabs(target.y1 - target.y0);
 		const bool cropSized = std::fabs(targetW - static_cast<float>(w)) < 1.0f &&
 			std::fabs(targetH - static_cast<float>(h)) < 1.0f;
+		const float rx0 = cropSized ? 0.0f : dstOriginX, ry0 = cropSized ? 0.0f : dstOriginY;
 		const float dstRect[4] = {
-			cropSized ? 0.0f : target.x0, cropSized ? 0.0f : target.y0,
-			cropSized ? static_cast<float>(w) : target.x1, cropSized ? static_cast<float>(h) : target.y1 };
-		const float srcOrigin[2] = { source.x0, source.y0 };
+			rx0, ry0,
+			cropSized ? static_cast<float>(w) : (rx0 + targetW),
+			cropSized ? static_cast<float>(h) : (ry0 + targetH) };
+		const float srcOrigin[2] = { flipTx ? source.x1 : source.x0, flipTy ? source.y1 : source.y0 };
 		const float srcPerDst[2] = {
-			targetW > 0.0f ? (source.x1 - source.x0) / targetW : 1.0f,
-			targetH > 0.0f ? (source.y1 - source.y0) / targetH : 1.0f };
+			targetW > 0.0f ? ((flipTx ? (source.x0 - source.x1) : (source.x1 - source.x0)) / targetW) : 1.0f,
+			targetH > 0.0f ? ((flipTy ? (source.y0 - source.y1) : (source.y1 - source.y0)) / targetH) : 1.0f };
 
 		pl_shader_desc descriptors[4]{};
 		int numDescriptors = 0;
@@ -176,9 +181,12 @@ if (p.x < size.x && p.y < size.y) {
 		const float nlsGeometry = static_cast<float>(nls.geometry);
 		const float nlsScale[2] = { static_cast<float>(nls.xScale), static_cast<float>(nls.yScale) };
 		const float nlsProtect[2] = { static_cast<float>(nls.xProtect), static_cast<float>(nls.yProtect) };
-		const float domain[4] = { nlsDomain.x0, nlsDomain.y0,
-			std::fabs(nlsDomain.x1 - nlsDomain.x0) > 0.0f ? nlsDomain.x1 - nlsDomain.x0 : 1.0f,
-			std::fabs(nlsDomain.y1 - nlsDomain.y0) > 0.0f ? nlsDomain.y1 - nlsDomain.y0 : 1.0f };
+		const float nlsSpanX = std::fabs(nlsDomain.x1 - nlsDomain.x0);
+		const float nlsSpanY = std::fabs(nlsDomain.y1 - nlsDomain.y0);
+		const float domain[4] = {
+			(std::min)(nlsDomain.x0, nlsDomain.x1), (std::min)(nlsDomain.y0, nlsDomain.y1),
+			nlsSpanX > 0.0f ? nlsSpanX : 1.0f,
+			nlsSpanY > 0.0f ? nlsSpanY : 1.0f };
 		const float grainFloor = grainFloorValue;
 		const pl_shader_var variables[10] = {
 			{ pl_var_vec4("dst_rect"), dstRect, true },

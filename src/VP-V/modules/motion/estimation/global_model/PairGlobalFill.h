@@ -403,8 +403,10 @@ namespace VpMotion
 	{
 		VpSkeleton::OwnerFill f;
 		f.variantAxes = VpSkeleton::VariantKey::kAxisParam0;
+		f.hasRequiredParam0 = true;
+		f.requiredParam0 = kPairGlobalParam0;
 		f.renderThreadOnly = false;
-		f.keepFrames = 1;
+		f.keepFrames = VpSkeleton::kMaxCameraLead;
 		f.fill = [fn](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo& memo, VpSkeleton::OwnerFillOutput& out) {
 			if (req.variant.param0 != kPairGlobalParam0)
 			{
@@ -456,6 +458,8 @@ namespace VpMotion
 	{
 		VpSkeleton::OwnerFill f;
 		f.variantAxes = VpSkeleton::VariantKey::kAxisParam0;
+		f.hasRequiredParam0 = true;
+		f.requiredParam0 = kPairGlobalParam0;
 		f.view = true;               // zero-copy view of 1x1 RGBA16F globalVector / globalSecond (0 extra VRAM bytes)
 		f.frameScoped = true;        // valid only for the current render frame (released at the next OnSeal)
 		f.renderThreadOnly = true;   // GPU handles are render-thread only

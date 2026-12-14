@@ -28,6 +28,8 @@
 #include <libplacebo/d3d11.h>
 #include <libplacebo/renderer.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -161,6 +163,30 @@ namespace Vpv
 			const std::string& motionSourceLogged;
 		};
 		std::string FormatDejudderStatus(const DejudderStatusHost& h);
+
+		// Computes the native source-luma crop origin offset (in native source pixels) when comparing a source frame's
+		// crop against a processed/rebased plane's crop. Full-plane rescaling (SourceRebase / Route4k) scales both the
+		// plane and its crop proportionally, so inverse-scaling drawnCrop0 by (drawnW/srcW, drawnH/srcH) yields 0.0f
+		// (with a 0.5 px deadband absorbing odd-dimension Scaled() rounding), while true plane trimming preserves the
+		// native source crop origin.
+		inline void ProcessedPlaneCropOriginInSourcePx(
+			const pl_rect2df& srcCrop, int srcLumaW, int srcLumaH,
+			const pl_rect2df& drawnCrop, int drawnLumaW, int drawnLumaH,
+			float& outCropOriginX, float& outCropOriginY)
+		{
+			const float srcX0 = (std::min)(srcCrop.x0, srcCrop.x1);
+			const float srcY0 = (std::min)(srcCrop.y0, srcCrop.y1);
+			const float drwX0 = (std::min)(drawnCrop.x0, drawnCrop.x1);
+			const float drwY0 = (std::min)(drawnCrop.y0, drawnCrop.y1);
+			const double sx = (srcLumaW > 0 && drawnLumaW > 0) ? (static_cast<double>(drawnLumaW) / static_cast<double>(srcLumaW)) : 1.0;
+			const double sy = (srcLumaH > 0 && drawnLumaH > 0) ? (static_cast<double>(drawnLumaH) / static_cast<double>(srcLumaH)) : 1.0;
+			const float drwX0InSrc = (sx > 1e-6) ? static_cast<float>(static_cast<double>(drwX0) / sx) : drwX0;
+			const float drwY0InSrc = (sy > 1e-6) ? static_cast<float>(static_cast<double>(drwY0) / sy) : drwY0;
+			const float dx = srcX0 - drwX0InSrc;
+			const float dy = srcY0 - drwY0InSrc;
+			outCropOriginX = (std::isfinite(dx) && dx > 0.5f) ? dx : 0.0f;
+			outCropOriginY = (std::isfinite(dy) && dy > 0.5f) ? dy : 0.0f;
+		}
 
 		// Wave B: populate measured-valid fast-object warp/disocclusion regions onto Interpolator::Motion.
 		// Strictly honours FastObjects::IsMeasuredValid and exact frameIndex match (when expectedFrameIndex != 0).

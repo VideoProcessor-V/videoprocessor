@@ -113,21 +113,35 @@ vec2 rw_fo_rotate(vec2 dp, vec2 hFrom, vec2 hTo)
     vec2 nTo = vec2(-eTo.y, eTo.x);
     return eTo * (dot(dp, eFrom) * (lTo / lFrom)) + nTo * dot(dp, nFrom);
 }
+vec4 rw_fo_get_pos(int i)
+{
+    if (i < 4) return (i == 0) ? rw_fo_pos0 : ((i == 1) ? rw_fo_pos1 : ((i == 2) ? rw_fo_pos2 : rw_fo_pos3));
+    return (i == 4) ? rw_fo_pos4 : ((i == 5) ? rw_fo_pos5 : ((i == 6) ? rw_fo_pos6 : rw_fo_pos7));
+}
+vec4 rw_fo_get_axis(int i)
+{
+    if (i < 4) return (i == 0) ? rw_fo_axis0 : ((i == 1) ? rw_fo_axis1 : ((i == 2) ? rw_fo_axis2 : rw_fo_axis3));
+    return (i == 4) ? rw_fo_axis4 : ((i == 5) ? rw_fo_axis5 : ((i == 6) ? rw_fo_axis6 : rw_fo_axis7));
+}
+float rw_fo_get_rad(int i)
+{
+    if (i < 4) return (i == 0) ? rw_fo_rad0.x : ((i == 1) ? rw_fo_rad0.y : ((i == 2) ? rw_fo_rad0.z : rw_fo_rad0.w));
+    return (i == 4) ? rw_fo_rad1.x : ((i == 5) ? rw_fo_rad1.y : ((i == 6) ? rw_fo_rad1.z : rw_fo_rad1.w));
+}
 int rw_fo_eval(vec2 sp, vec2 bgD, out vec2 outD)
 {
     outD = bgD;
-    vec4 pos[8]  = vec4[8](rw_fo_pos0, rw_fo_pos1, rw_fo_pos2, rw_fo_pos3, rw_fo_pos4, rw_fo_pos5, rw_fo_pos6, rw_fo_pos7);
-    vec4 axis[8] = vec4[8](rw_fo_axis0, rw_fo_axis1, rw_fo_axis2, rw_fo_axis3, rw_fo_axis4, rw_fo_axis5, rw_fo_axis6, rw_fo_axis7);
-    float rad[8] = float[8](rw_fo_rad0.x, rw_fo_rad0.y, rw_fo_rad0.z, rw_fo_rad0.w, rw_fo_rad1.x, rw_fo_rad1.y, rw_fo_rad1.z, rw_fo_rad1.w);
     int n = int(rw_fo_count + 0.5);
     for (int i = 0; i < 8; i++) {
         if (i >= n) break;
-        float r = rad[i];
+        float r = rw_fo_get_rad(i);
         if (!(r > 0.0)) continue;
-        vec2 p0 = pos[i].xy;
-        vec2 pS = pos[i].zw;
-        vec2 h0 = axis[i].xy;
-        vec2 hS = axis[i].zw;
+        vec4 pi = rw_fo_get_pos(i);
+        vec4 ai = rw_fo_get_axis(i);
+        vec2 p0 = pi.xy;
+        vec2 pS = pi.zw;
+        vec2 h0 = ai.xy;
+        vec2 hS = ai.zw;
         if (rw_fo_dist2_pill(sp, pS, hS) <= r * r) {
             vec2 dp0 = rw_fo_rotate(sp - pS, hS, h0);
             // Sample cached frame A at (p0 + dp0), i.e., sp - d = p0 + dp0 => d = sp - (p0 + dp0).
@@ -138,19 +152,45 @@ int rw_fo_eval(vec2 sp, vec2 bgD, out vec2 outD)
     vec2 srcSample = sp - bgD;
     for (int i = 0; i < 8; i++) {
         if (i >= n) break;
-        float r = rad[i];
+        float r = rw_fo_get_rad(i);
         if (!(r > 0.0)) continue;
-        vec2 p0 = pos[i].xy;
-        vec2 pS = pos[i].zw;
-        vec2 h0 = axis[i].xy;
+        vec4 pi = rw_fo_get_pos(i);
+        vec4 ai = rw_fo_get_axis(i);
+        vec2 p0 = pi.xy;
+        vec2 pS = pi.zw;
+        vec2 h0 = ai.xy;
         if (rw_fo_dist2_pill(srcSample, p0, h0) <= r * r) {
             vec2 moveDir = pS - p0;
             float moveLen = length(moveDir);
-            vec2 nrm = (moveLen > 1e-3) ? (-moveDir / moveLen) : vec2(0.0, -1.0);
-            float stepOut = r + length(h0) + 2.0;
-            vec2 cand1 = p0 + nrm * stepOut;
-            vec2 cand2 = p0 - nrm * stepOut;
-            vec2 pick = (dot(srcSample - cand1, srcSample - cand1) <= dot(srcSample - cand2, srcSample - cand2)) ? cand1 : cand2;
+            vec2 e0 = (length(h0) > 1e-4)
+                ? normalize(h0)
+                : ((moveLen > 1e-3) ? (moveDir / moveLen) : vec2(1.0, 0.0));
+            vec2 perp = vec2(-e0.y, e0.x);
+            float shiftDist = 2.0 * r + 2.0;
+            vec2 probePos = p0 + perp * shiftDist;
+            vec2 probeNeg = p0 - perp * shiftDist;
+            float penPos = 0.0;
+            float penNeg = 0.0;
+            if (probePos.x < active_src_rect.x || probePos.y < active_src_rect.y ||
+                probePos.x > active_src_rect.z || probePos.y > active_src_rect.w)
+                penPos += 4.0;
+            if (probeNeg.x < active_src_rect.x || probeNeg.y < active_src_rect.y ||
+                probeNeg.x > active_src_rect.z || probeNeg.y > active_src_rect.w)
+                penNeg += 4.0;
+            for (int j = 0; j < 8; j++) {
+                if (j >= n) break;
+                float rj = rw_fo_get_rad(j);
+                if (!(rj > 0.0)) continue;
+                vec4 pj = rw_fo_get_pos(j);
+                vec4 aj = rw_fo_get_axis(j);
+                float rj2 = (rj + 1.0) * (rj + 1.0);
+                if (rw_fo_dist2_pill(probePos, pj.xy, aj.xy) <= rj2)
+                    penPos += 2.0;
+                if (rw_fo_dist2_pill(probeNeg, pj.xy, aj.xy) <= rj2)
+                    penNeg += 2.0;
+            }
+            float sgn = (penPos <= penNeg) ? 1.0 : -1.0;
+            vec2 pick = clamp(srcSample + sgn * perp * shiftDist, active_src_rect.xy, active_src_rect.zw);
             outD = sp - pick;
             return 2;
         }
@@ -589,6 +629,20 @@ if (b.x < size.x && b.y < size.y) {
                 d = shift * strength_scale() * block_strength(sp) * v;
             }
 #endif
+#ifdef RW_FAST_OBJECTS
+            if (texelFetch(frame_trust, ivec2(0), 0).r >= min_trusted_share) {
+                vec2 foD = has_field ? d : vec2(0.0);
+                int foMode = rw_fo_eval(sp, foD, foD);
+                if (foMode == 1) {
+                    vec2 slope = rw_local_slope(p);
+                    o.xy = rw_moved(p, sp, slope, foD);
+                    has_field = false;
+                } else if (foMode == 2) {
+                    o.xy = vec2(0.0);
+                    has_field = false;
+                }
+            }
+#endif
             if (has_field) {
                 vec2 slope = rw_local_slope(p);
                 o.xy = rw_moved(p, sp, slope, d);
@@ -711,6 +765,21 @@ if (b.x < size.x && b.y < size.y) {
 				if (!std::isfinite(h[i]))
 					return false;
 			return true;
+		}
+
+		void ActiveSourceRectInset(const Geometry& g, float outRect[4])
+		{
+			const bool hasAct = g.hasActiveSourceRect &&
+				std::isfinite(g.activeSourceRect.x0) && std::isfinite(g.activeSourceRect.y0) &&
+				std::isfinite(g.activeSourceRect.x1) && std::isfinite(g.activeSourceRect.y1);
+			const pl_rect2df& r = hasAct ? g.activeSourceRect : g.sourceCrop;
+			const float x0 = (std::min)(r.x0, r.x1), x1 = (std::max)(r.x0, r.x1);
+			const float y0 = (std::min)(r.y0, r.y1), y1 = (std::max)(r.y0, r.y1);
+			const float ix0 = x0 + 0.5f, iy0 = y0 + 0.5f;
+			outRect[0] = ix0;
+			outRect[1] = iy0;
+			outRect[2] = (std::max)(ix0, x1 - 0.5f);
+			outRect[3] = (std::max)(iy0, y1 - 0.5f);
 		}
 	}
 
@@ -1095,11 +1164,14 @@ if (b.x < size.x && b.y < size.y) {
 			foRad[foCount / 4][foCount % 4] = c.radiusPx;
 			++foCount;
 		}
+		float activeSrcRect[4] = {};
 		const float foCountF = static_cast<float>(foCount);
 		if (foCount > 0)
 		{
+			ActiveSourceRectInset(g, activeSrcRect);
 			static const char* const kRwFoPosNames[8] = { "rw_fo_pos0", "rw_fo_pos1", "rw_fo_pos2", "rw_fo_pos3", "rw_fo_pos4", "rw_fo_pos5", "rw_fo_pos6", "rw_fo_pos7" };
 			static const char* const kRwFoAxisNames[8] = { "rw_fo_axis0", "rw_fo_axis1", "rw_fo_axis2", "rw_fo_axis3", "rw_fo_axis4", "rw_fo_axis5", "rw_fo_axis6", "rw_fo_axis7" };
+			used[n++] = { pl_var_vec4("active_src_rect"), activeSrcRect, true };
 			used[n++] = { pl_var_float("rw_fo_count"), &foCountF, true };
 			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoPosNames[i]), foPos[i], true };
 			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoAxisNames[i]), foAxis[i], true };
@@ -1256,7 +1328,7 @@ if (b.x < size.x && b.y < size.y) {
 			const float my1 = std::fmax(cropMin[1], std::fmin(cropMax[1], std::fmax(py0, py1)));
 			if (mx1 > mx0 && my1 > my0) { activeMin[0] = mx0; activeMin[1] = my0; activeMax[0] = mx1; activeMax[1] = my1; }
 		}
-		pl_shader_var used[36];
+		pl_shader_var used[64];   // 15 + taper 2 + holds 8 + object 1 + homography 5 + fastObjects 20 = 51
 		int n = 0;
 		used[n++] = { pl_var_vec2("dst_origin"), dstOrigin, true };
 		used[n++] = { pl_var_vec2("src_origin"), srcOrigin, true };
@@ -1321,6 +1393,42 @@ if (b.x < size.x && b.y < size.y) {
 				descriptors[numDesc++] = Sampled("cam_labels", cameraLabels);
 			}
 		}
+		const int rawFoCount = (!toNext && g.numFastObjects > 0)
+			? (std::min)(g.numFastObjects, Geometry::kMaxFastObjects) : 0;   // VPV-FALLBACK none: fixed uniform array bound
+		float foPos[8][4] = {};
+		float foAxis[8][4] = {};
+		float foRad[2][4] = {};
+		float activeSrcRect[4] = {};
+		int foCount = 0;
+		for (int i = 0; i < rawFoCount; ++i)
+		{
+			const Geometry::FastObjectWarpCapsule& c = g.fastObjects[static_cast<size_t>(i)];
+			if (!std::isfinite(c.p0X) || !std::isfinite(c.p0Y) ||
+				!std::isfinite(c.pShiftX) || !std::isfinite(c.pShiftY) ||
+				!std::isfinite(c.radiusPx) || !(c.radiusPx > 0.0f))
+				continue;
+			foPos[foCount][0] = c.p0X; foPos[foCount][1] = c.p0Y;
+			foPos[foCount][2] = c.pShiftX; foPos[foCount][3] = c.pShiftY;
+			foAxis[foCount][0] = std::isfinite(c.h0X) ? c.h0X : 0.0f;
+			foAxis[foCount][1] = std::isfinite(c.h0Y) ? c.h0Y : 0.0f;
+			foAxis[foCount][2] = std::isfinite(c.hShiftX) ? c.hShiftX : foAxis[foCount][0];
+			foAxis[foCount][3] = std::isfinite(c.hShiftY) ? c.hShiftY : foAxis[foCount][1];
+			foRad[foCount / 4][foCount % 4] = c.radiusPx;
+			++foCount;
+		}
+		const float foCountF = static_cast<float>(foCount);
+		if (foCount > 0)
+		{
+			ActiveSourceRectInset(g, activeSrcRect);
+			static const char* const kRwFoPosNames[8] = { "rw_fo_pos0", "rw_fo_pos1", "rw_fo_pos2", "rw_fo_pos3", "rw_fo_pos4", "rw_fo_pos5", "rw_fo_pos6", "rw_fo_pos7" };
+			static const char* const kRwFoAxisNames[8] = { "rw_fo_axis0", "rw_fo_axis1", "rw_fo_axis2", "rw_fo_axis3", "rw_fo_axis4", "rw_fo_axis5", "rw_fo_axis6", "rw_fo_axis7" };
+			used[n++] = { pl_var_vec4("active_src_rect"), activeSrcRect, true };
+			used[n++] = { pl_var_float("rw_fo_count"), &foCountF, true };
+			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoPosNames[i]), foPos[i], true };
+			for (int i = 0; i < 8; ++i) used[n++] = { pl_var_vec4(kRwFoAxisNames[i]), foAxis[i], true };
+			used[n++] = { pl_var_vec4("rw_fo_rad0"), foRad[0], true };
+			used[n++] = { pl_var_vec4("rw_fo_rad1"), foRad[1], true };
+		}
 		const uint32_t headerKey =
 			(toNext ? 1u : 0u) |
 			(object ? 2u : 0u) |
@@ -1330,7 +1438,8 @@ if (b.x < size.x && b.y < size.y) {
 			(g.numHolds > 0 ? 32u : 0u) |
 			(useHomography ? 64u : 0u) |
 			(hasLabels ? 128u : 0u) |
-			(labelsRgba ? 256u : 0u);
+			(labelsRgba ? 256u : 0u) |
+			(foCount > 0 ? 512u : 0u);
 		static Vpv::ShaderHeaderCache fieldHeaderCache;
 		const char* header = fieldHeaderCache.Get(headerKey, [&]() {
 			return std::string(toNext ? "#define TO_NEXT 1\n" : "") +
@@ -1339,6 +1448,7 @@ if (b.x < size.x && b.y < size.y) {
 				(labelsRgba ? "#define CAMERA_LABELS_RGBA 1\n" : "") +
 				OcclusionMask::NlsMapGlsl() +
 				Dejudder::WarpHeader(fieldSettings, subField != nullptr, object && camera) + (g.numHolds > 0 ? HOLDS_GLSL : "") +
+				(foCount > 0 ? FAST_OBJECTS_RW_GLSL : "") +
 				(useHomography ? CAMERA_HOMOGRAPHY_GLSL : "") +
 				WARP_FUNCTIONS_SOURCE_ONLY;
 		});
@@ -1428,9 +1538,25 @@ if (b.x < size.x && b.y < size.y) {
 				else if (curvedOrBounce)
 				{
 					const float eps = 1e-2f;
+					const float clampedT = (std::max)(0.0f, (std::min)(1.0f, shift));
+					float tMinus = (std::max)(0.0f, clampedT - eps);
+					float tPlus = (std::min)(1.0f, clampedT + eps);
+					if (twoLeg)
+					{
+						if (clampedT <= trk.impulseTau)
+						{
+							tPlus = (std::min)(trk.impulseTau, clampedT + eps);
+							tMinus = (std::max)(0.0f, tPlus - eps);
+						}
+						else
+						{
+							tMinus = (std::max)(trk.impulseTau, clampedT - eps);
+							tPlus = (std::min)(1.0f, tMinus + eps);
+						}
+					}
 					float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
-					FastObjects::EvaluateTrackPosition(trk, (std::max)(0.0f, shift - eps), xm, ym);
-					FastObjects::EvaluateTrackPosition(trk, (std::min)(1.0f, shift + eps), xp, yp);
+					FastObjects::EvaluateTrackPosition(trk, tMinus, xm, ym);
+					FastObjects::EvaluateTrackPosition(trk, tPlus, xp, yp);
 					const float tLen = std::hypot(xp - xm, yp - ym);
 					if (tLen > 1e-4f)
 					{

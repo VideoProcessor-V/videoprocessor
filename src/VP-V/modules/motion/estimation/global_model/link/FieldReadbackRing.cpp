@@ -347,6 +347,7 @@ namespace CameraLink
 		e.layout.gridH = f.gridH;
 		e.layout.per = per;
 		e.layout.scaleToSourcePx = f.scaleToSourcePx;
+		e.layout.scaleToSourcePxY = (f.scaleToSourcePxY > 0.0f) ? f.scaleToSourcePxY : f.scaleToSourcePx;
 		e.layout.quantumSourcePx = f.quantumSourcePx;
 		e.layout.sourceGridW = f.sourceGridW;
 		e.layout.sourceGridH = f.sourceGridH;

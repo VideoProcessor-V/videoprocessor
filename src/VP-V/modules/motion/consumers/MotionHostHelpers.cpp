@@ -542,7 +542,9 @@ namespace Vpv
 			}
 			else
 			{
-				VpSkeleton::AcquireResult p7 = memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				VpSkeleton::AcquireResult p7 = memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
+					? memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu)
+					: memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
 				if (p7.Ok() && p7.cpu && p7.cpuBytes > 0 &&
 					CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, rec, /*withBlocks=*/false) &&
 					pairMatches(rec))
@@ -738,6 +740,22 @@ namespace Vpv
 						trk.type == FastObjects::TrajectoryType::Ballistic ||
 						(std::isfinite(trk.ax) && std::fabs(trk.ax) > 1e-6f) ||
 						(std::isfinite(trk.ay) && std::fabs(trk.ay) > 1e-6f);
+					if (!dst.hasEnd1Axis && curvedOrBounce)
+					{
+						const float epsEnd = 1e-2f;
+						float xm1 = 0.0f, ym1 = 0.0f, xp1 = 0.0f, yp1 = 0.0f;
+						FastObjects::EvaluateTrackPosition(trk, 1.0f - epsEnd, xm1, ym1);
+						FastObjects::EvaluateTrackPosition(trk, 1.0f, xp1, yp1);
+						const float tx1 = xp1 - xm1;
+						const float ty1 = yp1 - ym1;
+						const float tLen1 = std::hypot(tx1, ty1);
+						if (std::isfinite(tLen1) && tLen1 > 1e-4f)
+						{
+							dst.halfAxisEnd1X = halfChord * (tx1 / tLen1);
+							dst.halfAxisEnd1Y = halfChord * (ty1 / tLen1);
+							dst.hasEnd1Axis = true;
+						}
+					}
 					if (twoLeg && phaseT > trk.impulseTau && hasValidNextStreak)
 					{
 						dst.halfAxisAlphaX = dst.halfAxisEnd1X;
@@ -747,8 +765,22 @@ namespace Vpv
 					{
 						// Evaluate instantaneous trajectory tangent at phaseT so curved/post-bounce shutter capsules rotate smoothly.
 						const float eps = 1e-2f;
-						const float tMinus = (std::max)(0.0f, (std::min)(1.0f, phaseT) - eps);
-						const float tPlus = (std::min)(1.0f, (std::max)(0.0f, phaseT) + eps);
+						const float clampedT = (std::max)(0.0f, (std::min)(1.0f, phaseT));
+						float tMinus = (std::max)(0.0f, clampedT - eps);
+						float tPlus = (std::min)(1.0f, clampedT + eps);
+						if (twoLeg)
+						{
+							if (clampedT <= trk.impulseTau)
+							{
+								tPlus = (std::min)(trk.impulseTau, clampedT + eps);
+								tMinus = (std::max)(0.0f, tPlus - eps);
+							}
+							else
+							{
+								tMinus = (std::max)(trk.impulseTau, clampedT - eps);
+								tPlus = (std::min)(1.0f, tMinus + eps);
+							}
+						}
 						float xm = 0.0f, ym = 0.0f, xp = 0.0f, yp = 0.0f;
 						FastObjects::EvaluateTrackPosition(trk, tMinus, xm, ym);
 						FastObjects::EvaluateTrackPosition(trk, tPlus, xp, yp);

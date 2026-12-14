@@ -494,19 +494,19 @@ namespace FastObjects
 
 	inline bool MaskContainsPoint(const CameraModel::Rect& box, const uint64_t bits[4], bool hasMaskBits, float x, float y)
 	{
-		if (box.Empty())
+		if (box.Empty() || !CameraModel::IsFiniteBits(x) || !CameraModel::IsFiniteBits(y))
 			return false;
-		if (x < static_cast<float>(box.left) || x >= static_cast<float>(box.right) ||
-			y < static_cast<float>(box.top) || y >= static_cast<float>(box.bottom))
+		if (!(x >= static_cast<float>(box.left) && x < static_cast<float>(box.right) &&
+			y >= static_cast<float>(box.top) && y < static_cast<float>(box.bottom)))
 			return false;
 		if (!hasMaskBits)
 			return true;
 		const float fx = (x - static_cast<float>(box.left)) / static_cast<float>(box.Width());
 		const float fy = (y - static_cast<float>(box.top)) / static_cast<float>(box.Height());
-		int mx = static_cast<int>(std::floor(fx * static_cast<float>(kMaskDim)));
-		int my = static_cast<int>(std::floor(fy * static_cast<float>(kMaskDim)));
-		mx = std::min(std::max(mx, 0), kMaskDim - 1);
-		my = std::min(std::max(my, 0), kMaskDim - 1);
+		const float fmx = std::fmin(std::fmax(std::floor(fx * static_cast<float>(kMaskDim)), 0.0f), static_cast<float>(kMaskDim - 1));
+		const float fmy = std::fmin(std::fmax(std::floor(fy * static_cast<float>(kMaskDim)), 0.0f), static_cast<float>(kMaskDim - 1));
+		const int mx = static_cast<int>(fmx);
+		const int my = static_cast<int>(fmy);
 		return MaskGetBit(bits, mx, my);
 	}
 
@@ -618,7 +618,7 @@ namespace FastObjects
 		if (!CameraModel::IsFiniteBits(r.h[8]) || !(std::fabs(r.h[8]) > 1e-12))
 		{
 			if (ok) *ok = false;
-			return r;
+			return IdentityHomography();
 		}
 		const double s = 1.0 / r.h[8];
 		for (int i = 0; i < 9; ++i)
@@ -627,11 +627,40 @@ namespace FastObjects
 			if (!CameraModel::IsFiniteBits(r.h[i]))
 			{
 				if (ok) *ok = false;
-				return r;
+				return IdentityHomography();
 			}
 		}
 		if (ok) *ok = true;
 		return r;
+	}
+
+	// Scale-invariant guarded 3x3 homography application rejecting behind-horizon (w <= 0) and near-horizon projections.
+	inline bool ApplyHomographyGuarded(
+		const CameraModel::Params& p,
+		double x, double y,
+		double& outX, double& outY)
+	{
+		const double h8 = p.h[8];
+		const double w = p.h[6] * x + p.h[7] * y + h8;
+		if (!CameraModel::IsFiniteBits(w) || !CameraModel::IsFiniteBits(h8) ||
+			!(std::fabs(h8) > 1e-12) || !((w * h8) > 1e-4 * (h8 * h8)))
+		{
+			outX = x;
+			outY = y;
+			return false;
+		}
+		const double iw = 1.0 / w;
+		const double ux = (p.h[0] * x + p.h[1] * y + p.h[2]) * iw;
+		const double uy = (p.h[3] * x + p.h[4] * y + p.h[5]) * iw;
+		if (!CameraModel::IsFiniteBits(ux) || !CameraModel::IsFiniteBits(uy))
+		{
+			outX = x;
+			outY = y;
+			return false;
+		}
+		outX = ux;
+		outY = uy;
+		return true;
 	}
 
 	// Exact second-order projective kinematic pushforward under 3x3 homography p (picture-centred coordinates):
@@ -648,10 +677,12 @@ namespace FastObjects
 		double& outVx, double& outVy,
 		double& outAx, double& outAy)
 	{
+		const double h8 = p.h[8];
 		const double nx = p.h[0] * x + p.h[1] * y + p.h[2];
 		const double ny = p.h[3] * x + p.h[4] * y + p.h[5];
-		const double w = p.h[6] * x + p.h[7] * y + p.h[8];
-		if (!CameraModel::IsFiniteBits(w) || !(std::fabs(w) > 1e-12))
+		const double w = p.h[6] * x + p.h[7] * y + h8;
+		if (!CameraModel::IsFiniteBits(w) || !CameraModel::IsFiniteBits(h8) ||
+			!(std::fabs(h8) > 1e-12) || !((w * h8) > 1e-4 * (h8 * h8)))
 		{
 			outX = x; outY = y;
 			outVx = vx; outVy = vy;
@@ -665,13 +696,26 @@ namespace FastObjects
 		const double j1 = (p.h[1] - p.h[7] * u) * iw;
 		const double j2 = (p.h[3] - p.h[6] * v) * iw;
 		const double j3 = (p.h[4] - p.h[7] * v) * iw;
+		const double rvX = j0 * vx + j1 * vy;
+		const double rvY = j2 * vx + j3 * vy;
+		const double wDotOverW = (p.h[6] * vx + p.h[7] * vy) * iw;
+		const double raX = (j0 * ax + j1 * ay) - 2.0 * wDotOverW * rvX;
+		const double raY = (j2 * ax + j3 * ay) - 2.0 * wDotOverW * rvY;
+		if (!CameraModel::IsFiniteBits(u) || !CameraModel::IsFiniteBits(v) ||
+			!CameraModel::IsFiniteBits(rvX) || !CameraModel::IsFiniteBits(rvY) ||
+			!CameraModel::IsFiniteBits(raX) || !CameraModel::IsFiniteBits(raY))
+		{
+			outX = x; outY = y;
+			outVx = vx; outVy = vy;
+			outAx = ax; outAy = ay;
+			return false;
+		}
 		outX = u;
 		outY = v;
-		outVx = j0 * vx + j1 * vy;
-		outVy = j2 * vx + j3 * vy;
-		const double wDotOverW = (p.h[6] * vx + p.h[7] * vy) * iw;
-		outAx = (j0 * ax + j1 * ay) - 2.0 * wDotOverW * outVx;
-		outAy = (j2 * ax + j3 * ay) - 2.0 * wDotOverW * outVy;
+		outVx = rvX;
+		outVy = rvY;
+		outAx = raX;
+		outAy = raY;
 		return true;
 	}
 

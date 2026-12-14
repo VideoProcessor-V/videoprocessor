@@ -1643,14 +1643,25 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
 
     // 1. Prefer P7 camera fit (kP7CameraFit, CPU POD): validate complete CRD1/CRD2 wire payload
     // (derived from CameraRecordPool.h EncodeRecordPod field layout; CameraLinkCore.cpp is not in VideoProcessor-Lib).
-    const VpSkeleton::AcquireResult p7 = memo->Acquire(VpSkeleton::kP7CameraFit, seq, VpSkeleton::AcquireForm::Cpu);
+    const VpSkeleton::AcquireResult p7 = memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
+        ? memo->Acquire(VpSkeleton::kP7CameraFit, seq, VpSkeleton::AcquireForm::Cpu)
+        : memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, seq);
     if (p7.Ok() && p7.cpu != nullptr && p7.cpuBytes >= sizeof(uint32_t))
     {
         CameraLink::detail::Reader r(p7.cpu, p7.cpuBytes);
         const uint32_t magic = r.Get<uint32_t>();
-        if (r.ok && (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3 || magic == CameraLink::kRecordPodMagicV1))
+        const bool knownMagic = (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3
+            || magic == CameraLink::kRecordPodMagicV2 || magic == CameraLink::kRecordPodMagicV1);
+        const size_t minTotal = (magic == CameraLink::kRecordPodMagic) ? 645u
+            : (magic == CameraLink::kRecordPodMagicV3) ? 611u
+            : (magic == CameraLink::kRecordPodMagicV2) ? 603u
+            : 366u;
+        if (r.ok && knownMagic && p7.cpuBytes >= minTotal)
         {
-            (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>(); (void)r.Get<double>();
+            const uint64_t recSeq = r.Get<uint64_t>();
+            (void)r.Get<uint64_t>();
+            const uint64_t recPairTo = r.Get<uint64_t>();
+            (void)r.Get<double>();
             (void)r.Get<uint64_t>(); (void)r.Get<uint64_t>();
             const bool valid = r.Get<uint8_t>() != 0;
             const uint8_t mtype = r.Get<uint8_t>();
@@ -1672,7 +1683,7 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
                 && reasonByte <= CameraLink::kRecordPodLastReason
                 && smoothedType <= CameraLink::kRecordPodLastModelType;
             // Full CRD2 tail (CameraRecordPool.h:84-103 -> full 603 B CRD2 layout).
-            if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3)
+            if (magic == CameraLink::kRecordPodMagic || magic == CameraLink::kRecordPodMagicV3 || magic == CameraLink::kRecordPodMagicV2)
             {
                 (void)r.Get<uint8_t>(); (void)r.Get<uint8_t>(); (void)r.Get<uint32_t>();
                 for (int i = 0; i < 10; ++i) (void)r.Get<double>();
@@ -1685,10 +1696,12 @@ bool ReadMemoVectorTrust(VpSkeleton::SkeletonMemo* memo, uint64_t seq, double* t
                 for (int i = 0; i < 6; ++i) (void)r.Get<double>();
                 (void)r.Get<double>();   // absThresholdPx
             }
-            if (r.ok && enumsOk)
+            const bool seqMatch = (recPairTo == seq) || (recPairTo == 0u && recSeq == seq);
+            if (r.ok && enumsOk && seqMatch)
             {
                 const CameraModel::Reason reason = static_cast<CameraModel::Reason>(reasonByte);
-                const bool ok = valid && CameraModel::ReasonUsable(reason) && confidence >= kVectorVetoMinTrust;
+                const bool ok = valid && CameraModel::ReasonUsable(reason)
+                    && std::isfinite(confidence) && confidence >= kVectorVetoMinTrust;
                 if (trustOut)
                     *trustOut = ok ? confidence : 0.0;
                 return ok;

@@ -79,7 +79,7 @@ namespace FastObjects
 		{
 			const size_t n = static_cast<size_t>(roiW) * static_cast<size_t>(roiH);
 			dst.resize(n);
-			const int halfTaps = (std::max)(1, static_cast<int>(std::ceil(0.5f * lenSamples)));
+			const int halfTaps = (std::min)((std::max)(1, static_cast<int>(std::ceil(0.5f * lenSamples))), 32);
 			const int numTaps = 2 * halfTaps + 1;
 			const float step = lenSamples / static_cast<float>(numTaps - 1);
 			const float invTaps = 1.0f / static_cast<float>(numTaps);
@@ -271,9 +271,13 @@ namespace FastObjects
 
 		const LumaPlaneView planeA{ in.lumaA, in.lumaAU16 };
 		const LumaPlaneView planeB{ in.lumaB, in.lumaBU16 };
-		// Transparent kCentroidVector fallback for missing planes or tiny discs (r_est < 3 px).
-		if (!planeA.Valid() || !planeB.Valid() || in.width <= 0 || in.height <= 0 || !(in.planeScale > 0.0f) ||
-			in.radiusPx < kMinRadiusForZnccPx)
+		// Transparent kCentroidVector fallback for missing planes, non-finite inputs, or tiny/oversized discs.
+		if (!planeA.Valid() || !planeB.Valid() ||
+			in.width < 1 || in.width > 32768 || in.height < 1 || in.height > 32768 ||
+			!CameraModel::IsFiniteBits(in.planeScale) || in.planeScale < 0.25f || in.planeScale > 64.0f ||
+			!CameraModel::IsFiniteBits(in.cx) || !CameraModel::IsFiniteBits(in.cy) ||
+			!CameraModel::IsFiniteBits(in.predVx) || !CameraModel::IsFiniteBits(in.predVy) ||
+			!CameraModel::IsFiniteBits(in.radiusPx) || in.radiusPx < kMinRadiusForZnccPx || in.radiusPx > 4096.0f)
 		{
 			out.usedCentroidFallback = true;
 			return;
@@ -282,13 +286,20 @@ namespace FastObjects
 		const float scale = in.planeScale;
 		const float invScale = 1.0f / scale;
 		// VPV-FALLBACK none: a ball beyond the capped search is not matched, and the track keeps its centroid vector visibly (kCentroidVector)
-		const float clampedSearchSrc = std::min(std::max(in.searchRadiusPx, 2.0f), kMaxSearchRadiusPx);
+		const float clampedSearchSrc = CameraModel::IsFiniteBits(in.searchRadiusPx)
+			? std::min(std::max(in.searchRadiusPx, 2.0f), kMaxSearchRadiusPx)
+			: 2.0f;
 		const int searchSamples = std::max(2, static_cast<int>(std::ceil(clampedSearchSrc * invScale)));
 
 		// Build template bounding box in plane samples (1-sample collar around maskBox for crisp silhouette contrast).
 		CameraModel::Rect box = in.maskBox;
 		if (box.Empty())
 		{
+			if (std::fabs(in.cx) > 1.0e7f || std::fabs(in.cy) > 1.0e7f)
+			{
+				out.usedCentroidFallback = true;
+				return;
+			}
 			const int r = std::max(3, static_cast<int>(std::ceil(in.radiusPx)));
 			box.left = static_cast<int>(std::floor(in.cx)) - r;
 			box.top = static_cast<int>(std::floor(in.cy)) - r;
@@ -296,21 +307,32 @@ namespace FastObjects
 			box.bottom = static_cast<int>(std::ceil(in.cy)) + r + 1;
 		}
 
-		const int ax0 = static_cast<int>(std::floor(static_cast<float>(box.left) * invScale)) - 1;
-		const int ay0 = static_cast<int>(std::floor(static_cast<float>(box.top) * invScale)) - 1;
-		const int ax1 = static_cast<int>(std::ceil(static_cast<float>(box.right) * invScale)) + 1;
-		const int ay1 = static_cast<int>(std::ceil(static_cast<float>(box.bottom) * invScale)) + 1;
-		const int wA = ax1 - ax0;
-		const int hA = ay1 - ay0;
-		if (wA < 4 || hA < 4 || wA > 160 || hA > 160)
+		const int64_t ax0_64 = static_cast<int64_t>(std::floor(static_cast<double>(box.left) * static_cast<double>(invScale))) - 1;
+		const int64_t ay0_64 = static_cast<int64_t>(std::floor(static_cast<double>(box.top) * static_cast<double>(invScale))) - 1;
+		const int64_t ax1_64 = static_cast<int64_t>(std::ceil(static_cast<double>(box.right) * static_cast<double>(invScale))) + 1;
+		const int64_t ay1_64 = static_cast<int64_t>(std::ceil(static_cast<double>(box.bottom) * static_cast<double>(invScale))) + 1;
+		const int64_t wA_64 = ax1_64 - ax0_64;
+		const int64_t hA_64 = ay1_64 - ay0_64;
+		if (wA_64 < 4 || hA_64 < 4 || wA_64 > 160 || hA_64 > 160 ||
+			ax0_64 < -1048576 || ax1_64 > 1048576 || ay0_64 < -1048576 || ay1_64 > 1048576)
 		{
 			out.usedCentroidFallback = true;
 			return;
 		}
+		const int ax0 = static_cast<int>(ax0_64);
+		const int ay0 = static_cast<int>(ay0_64);
+		const int wA = static_cast<int>(wA_64);
+		const int hA = static_cast<int>(hA_64);
 
 		// Target ROI patch B centered at predicted displacement (predVx, predVy) with +/- searchSamples margin.
 		const float predDxS = in.predVx * invScale;
 		const float predDyS = in.predVy * invScale;
+		if (std::fabs(predDxS) > static_cast<float>(in.width) + 256.0f ||
+			std::fabs(predDyS) > static_cast<float>(in.height) + 256.0f)
+		{
+			out.usedCentroidFallback = true;
+			return;
+		}
 		const int baseOffX = static_cast<int>(std::lround(predDxS));
 		const int baseOffY = static_cast<int>(std::lround(predDyS));
 		const int bx0 = ax0 + baseOffX - searchSamples;
@@ -443,8 +465,16 @@ namespace FastObjects
 		// Always blur the sharper patch by |deltaBlurLen| so both templates share identical physical blur.
 		const float* fullA = ws.patchA.data();
 		const float* fullB = ws.patchB.data();
-		const float deltaBlurSamples = in.deltaBlurLenPx * invScale;
-		if (in.streakLenPx > in.radiusPx && std::fabs(deltaBlurSamples) >= 0.5f)
+		const bool finiteBlurInputs =
+			CameraModel::IsFiniteBits(in.deltaBlurLenPx) &&
+			CameraModel::IsFiniteBits(in.streakLenPx) &&
+			CameraModel::IsFiniteBits(in.blurAxisX) &&
+			CameraModel::IsFiniteBits(in.blurAxisY) &&
+			CameraModel::IsFiniteBits(in.streakAngleRad);
+		const float deltaBlurSamples = finiteBlurInputs
+			? std::min(std::max(in.deltaBlurLenPx * invScale, -64.0f), 64.0f)
+			: 0.0f;
+		if (finiteBlurInputs && in.streakLenPx > in.radiusPx && std::fabs(deltaBlurSamples) >= 0.5f)
 		{
 			const float axisNorm = std::sqrt(in.blurAxisX * in.blurAxisX + in.blurAxisY * in.blurAxisY);
 			const float ux = (axisNorm > 1e-6f) ? (in.blurAxisX / axisNorm) : std::cos(in.streakAngleRad);
@@ -709,9 +739,16 @@ namespace FastObjects
 			float& outCorr)
 		{
 			outCorr = 0.0f;
-			if (!lumaPrev.Valid() || !lumaCur.Valid() || width <= 0 || height <= 0 || !(planeScale > 0.0f))
+			if (!lumaPrev.Valid() || !lumaCur.Valid() ||
+				width < 1 || width > 32768 || height < 1 || height > 32768 ||
+				!CameraModel::IsFiniteBits(planeScale) || planeScale < 0.25f || planeScale > 64.0f)
 				return false;
-			if (prevBlob.radiusPx < kMinRadiusForZnccPx || curBlob.radiusPx < kMinRadiusForZnccPx)
+			if (!CameraModel::IsFiniteBits(prevBlob.cx) || !CameraModel::IsFiniteBits(prevBlob.cy) ||
+				!CameraModel::IsFiniteBits(prevBlob.radiusPx) ||
+				!CameraModel::IsFiniteBits(curBlob.cx) || !CameraModel::IsFiniteBits(curBlob.cy) ||
+				!CameraModel::IsFiniteBits(curBlob.radiusPx) ||
+				prevBlob.radiusPx < kMinRadiusForZnccPx || prevBlob.radiusPx > kMaxSearchRadiusPx ||
+				curBlob.radiusPx < kMinRadiusForZnccPx || curBlob.radiusPx > kMaxSearchRadiusPx)
 				return false;
 			if (prevBlob.polarity == 0 || curBlob.polarity == 0)
 				return false;
@@ -738,10 +775,10 @@ namespace FastObjects
 			const float curCxS = curBlob.cx * invScale - 0.5f;
 			const float curCyS = curBlob.cy * invScale - 0.5f;
 
-			if (prevCxS < static_cast<float>(halfR) || prevCxS > static_cast<float>(width - 1 - halfR) ||
-				prevCyS < static_cast<float>(halfR) || prevCyS > static_cast<float>(height - 1 - halfR) ||
-				curCxS < static_cast<float>(halfR + kPadB) || curCxS > static_cast<float>(width - 1 - halfR - kPadB) ||
-				curCyS < static_cast<float>(halfR + kPadB) || curCyS > static_cast<float>(height - 1 - halfR - kPadB))
+			if (!(prevCxS >= static_cast<float>(halfR) && prevCxS <= static_cast<float>(width - 1 - halfR) &&
+				prevCyS >= static_cast<float>(halfR) && prevCyS <= static_cast<float>(height - 1 - halfR) &&
+				curCxS >= static_cast<float>(halfR + kPadB) && curCxS <= static_cast<float>(width - 1 - halfR - kPadB) &&
+				curCyS >= static_cast<float>(halfR + kPadB) && curCyS <= static_cast<float>(height - 1 - halfR - kPadB)))
 			{
 				return false;
 			}

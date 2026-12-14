@@ -268,7 +268,10 @@ namespace CameraLink
 		};
 		std::shared_ptr<RenderAdapterState> m_adapterState = std::make_shared<RenderAdapterState>();
 		uint64_t m_lastRequestedField = 0;
+		uint64_t m_lastSubmittedSeq = 0;      // render thread: highest seq submitted to worker in current era
 		uint64_t m_lastEra = 0;               // IVectorEngine::FieldEra of the last request
+		std::atomic<bool> m_smootherResetPending{ false };   // set atomically in Observe reset hook; consumed on render thread
+		std::atomic<uint64_t> m_activeResyncGen{ 0 };        // latest resyncGeneration hash (GenerationsOf(stamp)) submitted in current era
 		std::chrono::steady_clock::time_point m_lastFrameAt;
 		bool m_haveFrameAt = false;
 		// Fallback holds: an event engages the id for kHoldSeconds of MEASURED time, so the status never flickers per call.

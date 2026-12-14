@@ -70,7 +70,8 @@ namespace CameraLink
 		int cellEnginePx = 0;                // engine px per cell and axis
 		int engineW = 0, engineH = 0;        // the engine-size luma
 		double unitsPerEnginePx = 0;         // fixed-point units per engine px
-		double enginePxToSource = 0;         // source px per engine px
+		double enginePxToSource = 0;         // horizontal source px per engine px
+		double enginePxToSourceY = 0;        // vertical source px per engine px (0 = fall back to enginePxToSource)
 		std::vector<int16_t> forward, backward;   // interleaved (x, y), gridW * gridH * 2
 		std::vector<uint8_t> forwardCost;         // gridW * gridH
 		VpIndicator::Stamp stamp;            // the Indicator's stamp of seq when the pair was taken (render thread)
@@ -93,6 +94,7 @@ namespace CameraLink
 		std::shared_ptr<const std::vector<uint8_t>> lumaFrom, lumaTo; // PRECISION-OK NVOF-8BIT: NVOF optical-flow 8-bit luma input contract
 		size_t Cells() const { return static_cast<size_t>(gridW > 0 ? gridW : 0) * static_cast<size_t>(gridH > 0 ? gridH : 0); }
 		double CellSourcePx() const { return cellEnginePx * enginePxToSource; }
+		double CellSourcePxY() const { return cellEnginePx * (enginePxToSourceY > 0.0 ? enginePxToSourceY : enginePxToSource); }
 	};
 
 	// Copies the view at once (the pointers die at the next FlowOf), the engine's cell trust at `trustToleranceEnginePx` included.
@@ -122,6 +124,7 @@ namespace CameraLink
 		out.engineH = v.engineH;
 		out.unitsPerEnginePx = v.rawUnitsPerEnginePx;
 		out.enginePxToSource = v.enginePxToSource;
+		out.enginePxToSourceY = (v.enginePxToSourceY > 0.0) ? v.enginePxToSourceY : v.enginePxToSource;
 		out.forward.assign(v.rawForward, v.rawForward + cells * 2);
 		out.backward.assign(v.rawBackward, v.rawBackward + cells * 2);
 		out.forwardCost.assign(v.forwardCost, v.forwardCost + cells);
@@ -165,19 +168,22 @@ namespace CameraLink
 		AheadConvertInfo* info = nullptr)
 	{
 		const size_t cells = a.Cells();
+		const double ey = (a.enginePxToSourceY > 0.0) ? a.enginePxToSourceY : a.enginePxToSource;
 		const double cs = a.CellSourcePx();
-		if (cells == 0 || sourceGridW <= 0 || sourceGridH <= 0 || !(cs > 0) || !(a.unitsPerEnginePx > 0) ||
+		const double csY = static_cast<double>(a.cellEnginePx) * ey;
+		if (cells == 0 || sourceGridW <= 0 || sourceGridH <= 0 || !(cs > 0) || !(csY > 0) || !(a.unitsPerEnginePx > 0) ||
 			a.forward.size() < cells * 2 || a.backward.size() < cells * 2 || a.forwardCost.size() < cells)
 			return false;
 		// The pair must cover the consumer grid (to within one cell of rounding).
-		const double spanW = a.gridW * cs, spanH = a.gridH * cs;
+		const double spanW = a.gridW * cs, spanH = a.gridH * csY;
 		const double needW = (sourceGridW - 1) * static_cast<double>(FieldCopy::kSourceBlockPx), needH = (sourceGridH - 1) * static_cast<double>(FieldCopy::kSourceBlockPx);
-		if (spanW + cs < needW || spanH + cs < needH)
+		if (spanW + cs < needW || spanH + csY < needH)
 			return false;
 		if (a.trust.size() != cells)
 			return false;   // no engine trust copied: never guessed
 		const std::vector<float>& trust = a.trust;
 		const double toSource = a.enginePxToSource / a.unitsPerEnginePx;
+		const double toSourceY = ey / a.unitsPerEnginePx;
 		out.seq = a.seq;
 		out.pairFrom = a.pairFrom;
 		out.pairTo = a.pairTo;
@@ -198,9 +204,9 @@ namespace CameraLink
 		for (size_t i = 0; i < cells; ++i)
 		{
 			out.fwdX[i] = static_cast<float>(a.forward[i * 2] * toSource);
-			out.fwdY[i] = static_cast<float>(a.forward[i * 2 + 1] * toSource);
+			out.fwdY[i] = static_cast<float>(a.forward[i * 2 + 1] * toSourceY);
 			out.bwdX[i] = static_cast<float>(a.backward[i * 2] * toSource);
-			out.bwdY[i] = static_cast<float>(a.backward[i * 2 + 1] * toSource);
+			out.bwdY[i] = static_cast<float>(a.backward[i * 2 + 1] * toSourceY);
 			trustSum += trust[i];
 		}
 		if (a.bwdTrust.size() == cells)
@@ -220,10 +226,10 @@ namespace CameraLink
 					const float bvxF = out.bwdX[i], bvyF = out.bwdY[i];
 					if (!CameraModel::IsFiniteBits(bvxF) || !CameraModel::IsFiniteBits(bvyF)) continue;
 					const double vx = static_cast<double>(bvxF), vy = static_cast<double>(bvyF);
-					const double px = (bx + 0.5) * cs + vx, py = (by + 0.5) * cs + vy;
+					const double px = (bx + 0.5) * cs + vx, py = (by + 0.5) * csY + vy;
 					if (!(px >= 0.0 && py >= 0.0 && px < spanW && py < spanH)) continue;
 					const double qx = (std::min)(static_cast<double>(a.gridW - 1), (std::max)(0.0, px / cs - 0.5));
-					const double qy = (std::min)(static_cast<double>(a.gridH - 1), (std::max)(0.0, py / cs - 0.5));
+					const double qy = (std::min)(static_cast<double>(a.gridH - 1), (std::max)(0.0, py / csY - 0.5));
 					const int x0 = static_cast<int>(std::floor(qx)), y0 = static_cast<int>(std::floor(qy));
 					const int x1 = (std::min)(a.gridW - 1, x0 + 1), y1 = (std::min)(a.gridH - 1, y0 + 1);
 					const double tx = qx - x0, ty = qy - y0;
@@ -329,6 +335,17 @@ namespace CameraLink
 		}
 		auto copy = std::make_shared<CameraModel::CameraMotion>(*rec);
 		copy->blocks = out;
+		copy->blockGridW = gridW;
+		copy->blockGridH = gridH;
+		const uint32_t areaDiv = static_cast<uint32_t>((std::max)(1, (b.gridW / gridW) * (b.gridH / gridH)));
+		if (b.gridW >= gridW && b.gridH >= gridH && areaDiv > 1u)
+		{
+			if (copy->objectLayer.blocks > 0u)
+				copy->objectLayer.blocks = (std::max)(1u, (copy->objectLayer.blocks + areaDiv / 2u) / areaDiv);
+			for (CameraModel::ObjectModel& o : copy->objects)
+				if (o.blocks > 0u)
+					o.blocks = (std::max)(1u, (o.blocks + areaDiv / 2u) / areaDiv);
+		}
 		return copy;
 	}
 }

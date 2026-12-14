@@ -234,6 +234,8 @@ namespace CameraLink
 		VpSkeleton::SlotTable& table = *m_state->table;
 		const VpIndicator::Stamp stamp = indicator.StampOf(seq);
 		CameraLabelFill* fill = m_fill;
+		if (fill != nullptr)
+			fill->MirrorOnTimeInputsToLane(seq);
 		// A product the seal rejects is filled live only for P8 (the labels, from a SEALED P7); P7 has no live fill (D-K1: the fit
 		// never runs on the render thread) and the markers are published every frame, so every other fill is declined.
 		const std::vector<VpSkeleton::ProductFrameResult>& res = table.Resolve(seq, stamp,

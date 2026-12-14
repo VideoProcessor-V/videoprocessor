@@ -1686,18 +1686,24 @@ if (i == 0u) {
 #endif
         if (trust_full > 0.0)
             m *= clamp((share - ramp_lo) / max(trust_full - ramp_lo, 1e-3), 0.0, 1.0);
-        vec4 prev = imageLoad(state_io, ivec2(0));
+        vec4 prev = texelFetch(state_in, ivec2(0), 0);
         float p = prev.w > 0.5 ? prev.x : m;   // no history yet: start where the frame is
         scale = cut ? 0.0 : clamp(m, p - rate, p + rate);
-        imageStore(state_io, ivec2(0), vec4(scale, mean_v, share, 1.0));
+        imageStore(state_out, ivec2(0), vec4(scale, mean_v, share, 1.0));
     }
 #ifdef U7_SCENE
     else if (u7_cut > 0) {
         scale = 0.0;
-        imageStore(state_io, ivec2(0), vec4(0.0, mean_v, 0.0, 1.0));
+        imageStore(state_out, ivec2(0), vec4(0.0, mean_v, 0.0, 1.0));
+    }
+    else {
+        imageStore(state_out, ivec2(0), texelFetch(state_in, ivec2(0), 0));
     }
     float trust_out = cut ? ((u7_cut > 0) ? 0.0 : share) : max(share, min_share);
 #else
+    else {
+        imageStore(state_out, ivec2(0), texelFetch(state_in, ivec2(0), 0));
+    }
     float trust_out = cut ? share : max(share, min_share);
 #endif
     // M3: a hard-motion frame that is not a cut reports at least min_share,
@@ -1728,6 +1734,26 @@ if (i == 0u) {
 		// nearest block centres, trusted blocks only; the position's own
 		// block decides whether it is warped at all (untrusted: hold).
 		const char* const WARP_HEADER = R"GLSL(
+#ifdef PIC_TEX
+vec2 pic_min;
+vec2 pic_max;
+vec2 pic_uv_min;
+vec2 pic_uv_max;
+vec4 pic_rect;
+void init_pic_bounds_(vec2 sc, ivec2 sz)
+{
+    vec4 p = texelFetch(picture, ivec2(0), 0);
+    vec2 p0 = clamp(p.xy, vec2(0.0), frame_size);
+    vec2 p1 = clamp(p.zw, vec2(0.0), frame_size);
+    bool valid = (p1.x > p0.x && p1.y > p0.y);
+    pic_min = valid ? p0 : vec2(0.0);
+    pic_max = valid ? p1 : frame_size;
+    vec2 fsz = vec2(sz);
+    pic_uv_min = (pic_min / sc + vec2(0.5)) / fsz;
+    pic_uv_max = max(pic_uv_min, (pic_max / sc - vec2(0.5)) / fsz);
+    pic_rect = vec4(pic_min / sc, pic_max / sc);
+}
+#endif
 #ifndef FIELD_PITCH
 #define FIELD_PITCH vec2(16.0)
 #endif
@@ -2117,6 +2143,9 @@ DEFINE_CATMULL(warp_cat_src_b, src_b)
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
+#ifdef PIC_TEX
+    init_pic_bounds_(luma_scale, size);
+#endif
     vec2 c = vec2(q) + vec2(0.5);
     vec2 lc = c * luma_scale;   // the field's (estimate) pixels
     if (any(lessThan(lc, pic_min)) || any(greaterThanEqual(lc, pic_max))) { imageStore(dst, q, texelFetch(src, q, 0)); return; }
@@ -2183,6 +2212,9 @@ if (q.x < size.x && q.y < size.y) {
 ivec2 q = ivec2(gl_GlobalInvocationID.xy);
 ivec2 size = imageSize(dst);
 if (q.x < size.x && q.y < size.y) {
+#ifdef PIC_TEX
+    init_pic_bounds_(chroma_scale, size);
+#endif
     vec2 c = vec2(q) + vec2(0.5);
     if (any(lessThan(c * chroma_scale, pic_min)) || any(greaterThanEqual(c * chroma_scale, pic_max))) { imageStore(dst, q, texelFetch(src, q, 0)); return; }
     vec2 v;
@@ -2337,12 +2369,12 @@ if (q.x < size.x && q.y < size.y) {
 		ReleaseBorrowed();   // L-B4: the product's textures are borrowed, never destroyed here; the scratch ones go back to their slots
 		for (pl_tex* tex : { &halfA, &halfB, &l1A, &l1B, &l2A, &l2B, &halfK, &l1K, &l2K, &forward, &backward,
 			&field, &frameTrust, &occlusion[0], &occlusion[1], &grainError, &warpedLuma, &warpedChroma, &processedLuma, &processedChroma,
-			&rawField, &globalVector[0], &globalVector[1], &strengthState, &fillOcclusion,
+			&rawField, &globalVector[0], &globalVector[1], &strengthState[0], &strengthState[1], &fillOcclusion,
 			&sweep[0], &sweep[1], &ofSearch[0], &ofSearch[1], &ofNone, &previousSearch[0], &previousSearch[1], &qpelField, &subField,
 			&subSearch[0], &subSearch[1], &holdState[0], &holdState[1], &subHoldState[0], &subHoldState[1],
-			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState, &aheadTrust, &verifyField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
+			&hystField, &hystSub, &globalSad2, &globalSad1, &globalPick, &globalBothSad2, &globalBothSad1, &globalBothPick, &snapField, &snapTrust, &snapSub, &snapCamera, &camera, &globalSecond[0], &globalSecond[1], &fadeState[0], &fadeState[1], &aheadTrust, &verifyField, &stillField, &stillSub, &pixelMask, &snapMask, &vectorOk, &snapVectorOk, &picture,
 			&camSearch[0], &camSearch[1], &camFlowTex[0], &camFlowTex[1], &camWeight,
-			&ofFlowTex[0], &ofFlowTex[1], &ofWeight, &cgGuide, &cgCode, &cgKeep[0], &cgKeep[1], &cgCounts, &seedCheck })
+			&ofFlowTex[0], &ofFlowTex[1], &ofWeight, &cgGuide, &cgCode, &cgKeep[0], &cgKeep[1], &cgCounts[0], &cgCounts[1], &seedCheck })
 			pl_tex_destroy(gpu, tex);
 		for (int i = 0; i < 2; ++i) { ofFlow[i].Release(); camFlow[i].Release(); }
 		VpSkeleton::VramUsers::Instance().Withdraw(this, VpSkeleton::kUserNvofCamera);
@@ -2507,9 +2539,9 @@ if (q.x < size.x && q.y < size.y) {
 			error = "cannot create the sub-field";
 			return false;
 		}
-		// D2/D4's last scale: read-write, so rgba32f (as Stage 8's state);
+		// D2/D4's last scale: ping-pong rgba32f (SRV state_in + write-only UAV state_out, FL 11.0 safe);
 		// zero at creation = no history.
-		if (!strengthState)
+		if (!strengthState[0] || !strengthState[1])
 		{
 			pl_fmt state = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
@@ -2520,12 +2552,18 @@ if (q.x < size.x && q.y < size.y) {
 			params.sampleable = true;
 			params.storable = true;
 			params.initial_data = zero;
-			strengthState = state ? pl_tex_create(gpu, &params) : nullptr;
-			if (!strengthState)
+			for (int s = 0; s < 2; ++s)
+				if (!strengthState[s])
+					strengthState[s] = state ? pl_tex_create(gpu, &params) : nullptr;
+			if (!strengthState[0] || !strengthState[1])
 			{
+				pl_tex_destroy(gpu, &strengthState[0]);
+				pl_tex_destroy(gpu, &strengthState[1]);
+				strengthIndex = 0;
 				error = "cannot create the strength state";
 				return false;
 			}
+			strengthIndex = 0;
 		}
 		return true;
 	}
@@ -2812,6 +2850,8 @@ if (q.x < size.x && q.y < size.y) {
 			pins[i].reset();
 		}
 		pyramidBound = false;
+		if (inner)
+			inner->ReleaseBorrowed();
 	}
 
 	void MotionWarp::ReleaseBorrowedB()
@@ -2842,7 +2882,7 @@ if (q.x < size.x && q.y < size.y) {
 		if (!Downsample(b.luma, halfB, l1B, l2B, b.fullRange, fadeTex, levels, halfK, true))
 			return false;
 		keptInPlaceFade = true;
-		keptInPlaceFadeFromInner = (fadeTex != fadeState);
+		keptInPlaceFadeFromInner = (fadeTex != fadeState[fadeIndex]);
 		return true;
 	}
 
@@ -3157,7 +3197,7 @@ if (q.x < size.x && q.y < size.y) {
 		np.host_readable = keepFmt->caps & PL_FMT_CAP_HOST_READABLE;
 		if (!pl_tex_recreate(gpu, &cgGuide, &gp) || !pl_tex_recreate(gpu, &cgCode, &cp) ||
 			!pl_tex_recreate(gpu, &cgKeep[0], &kp) || !pl_tex_recreate(gpu, &cgKeep[1], &kp) ||
-			!pl_tex_recreate(gpu, &cgCounts, &np))
+			!pl_tex_recreate(gpu, &cgCounts[0], &np) || !pl_tex_recreate(gpu, &cgCounts[1], &np))
 		{
 			error = "camera guidance: cannot create the textures";
 			return false;
@@ -3234,21 +3274,32 @@ barrier();
 if (li == 0) {
     float tf = 0.0, tb = 0.0;
     for (int k = 0; k < 256; k++) { tf += cg_sf[k]; tb += cg_sb[k]; }
-    vec4 prev = imageLoad(dst, ivec2(0));
-    imageStore(dst, ivec2(0), cg_mode == 0 ? vec4(tf, tb, -1.0, -1.0) : cg_mode == 1 ? vec4(prev.xy, tf, tb) : vec4(-1.0, -1.0, tf, tb));
+    vec4 out_v = (cg_mode == 0) ? vec4(tf, tb, -1.0, -1.0) : vec4(-1.0, -1.0, tf, tb);
+#ifdef CG_HAS_PREV
+    if (cg_mode == 1) out_v.xy = texelFetch(prev_counts, ivec2(0), 0).xy;
+#endif
+    imageStore(dst, ivec2(0), out_v);
 }
 )GLSL";
 		// mode 0: the narrow pass; 1: the E1 pass after a narrow pass this pair; 2: the E1 pass alone.
 		const int mode = !e1 ? 0 : narrow ? 1 : 2;
 		const pl_shader_var var[1] = { { pl_var_int("cg_mode"), &mode, false } };
-		pl_shader_desc out{};
-		out.desc.name = "dst";
-		out.desc.type = PL_DESC_STORAGE_IMG;
-		out.desc.access = PL_DESC_ACCESS_READWRITE;
-		out.binding.object = cgCounts;
-		const pl_shader_desc d[3] = { Sampled("keep_f", cgKeep[0], false), Sampled("keep_b", cgKeep[1], false), out };
-		return DispatchPerBlock("VideoProcessor de-judder: camera guidance counts (plan 19)",
-			"shared float cg_sf[256];\nshared float cg_sb[256];\n", body, d, 3, var, 1, 1, 1, 16, 16);
+		const int outIdx = (mode == 1) ? 1 : 0;
+		pl_shader_desc d[4];
+		int numD = 0;
+		d[numD++] = Sampled("keep_f", cgKeep[0], false);
+		d[numD++] = Sampled("keep_b", cgKeep[1], false);
+		if (mode == 1)
+			d[numD++] = Sampled("prev_counts", cgCounts[0], false);
+		d[numD++] = Storage("dst", cgCounts[outIdx]);
+		const char* header = (mode == 1)
+			? "#define CG_HAS_PREV 1\nshared float cg_sf[256];\nshared float cg_sb[256];\n"
+			: "shared float cg_sf[256];\nshared float cg_sb[256];\n";
+		if (!DispatchPerBlock("VideoProcessor de-judder: camera guidance counts (plan 19)",
+			header, body, d, numD, var, 1, 1, 1, 16, 16))
+			return false;
+		cgCountsIndex = outIdx;
+		return true;
 	}
 
 	// SK-MV gap seed validation (SAD vs the zero vector): over a sampled grid of interior 8x8 blocks of the half-size pair, the summed absolute
@@ -3267,7 +3318,17 @@ float gs_t(ivec2 p) { return texelFetch(gs_tb, clamp(p, ivec2(0), textureSize(gs
 )GLSL";
 		static const char* const body = R"GLSL(
 int li = int(gl_LocalInvocationIndex);
-ivec2 nb = textureSize(gs_ta, 0) / 8;
+ivec2 hs = textureSize(gs_ta, 0);
+ivec2 p0 = ivec2(0), p1 = hs;
+#ifdef GS_PICTURE
+vec4 pic = texelFetch(picture, ivec2(0), 0) * 0.5;
+ivec2 q0 = clamp(ivec2(ceil(pic.xy)), ivec2(0), hs);
+ivec2 q1 = clamp(ivec2(floor(pic.zw)), ivec2(0), hs);
+if (q1.x - q0.x >= 40 && q1.y - q0.y >= 40) { p0 = q0; p1 = q1; }
+#endif
+ivec2 b0 = (p0 + ivec2(7)) / 8;
+ivec2 b1 = p1 / 8;
+ivec2 nb = b1 - b0;
 int gx = min(32, nb.x - 4);
 int gy = min(18, nb.y - 4);
 ivec2 vf = ivec2(round(gs_seed.xy * 4.0));
@@ -3277,12 +3338,11 @@ if (gx > 0 && gy > 0) {
     int sx = max(1, (nb.x - 4) / gx);
     int sy = max(1, (nb.y - 4) / gy);
     for (int i = li; i < gx * gy; i += 256) {
-        ivec2 o = (ivec2(2) + ivec2(i % gx, i / gx) * ivec2(sx, sy)) * 8;
-        // Only blocks whose seeded windows lie inside the picture (a clamped read is a false mismatch for the seed).
-        ivec2 hs = textureSize(gs_ta, 0);
+        ivec2 o = (b0 + ivec2(2) + ivec2(i % gx, i / gx) * ivec2(sx, sy)) * 8;
+        // Only blocks whose seeded windows lie inside the active picture (a clamped read is a false mismatch for the seed).
         ivec2 lo = min(o + vf, o + vb);
         ivec2 hi = max(o + vf, o + vb) + ivec2(7);
-        if (lo.x < 0 || lo.y < 0 || hi.x >= hs.x || hi.y >= hs.y)
+        if (lo.x < p0.x || lo.y < p0.y || hi.x >= p1.x || hi.y >= p1.y)
             continue;
         for (int y = 0; y < 8; y++)
             for (int x = 0; x < 8; x++) {
@@ -3308,20 +3368,29 @@ if (li == 0) {
 }
 )GLSL";
 		if (!halfA || !halfB)
+		{
+			error = "gap seed check: missing half-luma planes";
 			return false;
+		}
 		if (!seedCheck)
 		{
 			pl_fmt fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
 			if (!fmt)
+			{
+				error = "cannot create the gap seed check texture";
 				return false;
+			}
 			pl_tex_params params{};
 			params.w = params.h = 1;
 			params.format = fmt;
 			params.sampleable = true;
 			params.storable = true;
 			if (!pl_tex_recreate(gpu, &seedCheck, &params))
+			{
+				error = "cannot create the gap seed check texture";
 				return false;
+			}
 		}
 		const float seedVar[4] = { searchSeed[0][0], searchSeed[0][1], searchSeed[1][0], searchSeed[1][1] };
 		const float maxRatio = VpMotion::GapSeed::kMaxSadVsZero;
@@ -3329,12 +3398,17 @@ if (li == 0) {
 			{ pl_var_vec4("gs_seed"), seedVar, true },
 			{ pl_var_float("gs_max_ratio"), &maxRatio, true }
 		};
-		const pl_shader_desc d[3] = { Sampled("gs_ta", halfA, false), Sampled("gs_tb", halfB, false), Storage("dst", seedCheck) };
-		if (!DispatchPerBlock("VideoProcessor de-judder: gap seed check (SAD vs zero)", header, body, d, 3, vars, 2, 1, 1, 16, 16))
-		{
-			error.clear();
+		const bool usePic = settings.pictureArea && picture != nullptr;
+		const pl_shader_desc d[4] = {
+			Sampled("gs_ta", halfA, false),
+			Sampled("gs_tb", halfB, false),
+			Storage("dst", seedCheck),
+			Sampled("picture", picture, false)
+		};
+		static const std::string headerWithPic = std::string("#define GS_PICTURE 1\n") + header;
+		if (!DispatchPerBlock("VideoProcessor de-judder: gap seed check (SAD vs zero)",
+			usePic ? headerWithPic.c_str() : header, body, d, usePic ? 4 : 3, vars, 2, 1, 1, 16, 16))
 			return false;
-		}
 		// HIGH-1 / G6: zero blocking pl_tex_download on the render thread; seedCheck.w carries the GPU-evaluated
 		// GapSeed::Beats verdict consumed directly by ExecutePairGlobalGpu's GPU-side conditional mux.
 		return true;
@@ -3392,6 +3466,7 @@ if (li == 0) {
 	{
 		snapGeneration = 0;   // the copies are being replaced: any lease on the previous snapshot is lost from here
 		snapSubValid = false;
+		snapCameraValid = false;
 		if (!estimated || !field || !frameTrust)
 		{
 			error = "snapshot without an estimate";
@@ -3436,13 +3511,18 @@ if (li == 0) {
 		{
 			if (!copyPair(frameTrust, &snapTrust, camera, &snapCamera))
 				return false;
+			snapCameraValid = true;
 		}
 		else
 		{
 			if (!copy(frameTrust, &snapTrust))
 				return false;
-			if (Camera() && !copy(camera, &snapCamera))
-				return false;
+			if (Camera())
+			{
+				if (!copy(camera, &snapCamera))
+					return false;
+				snapCameraValid = true;
+			}
 		}
 		if (pl_tex sub = SubField())
 		{
@@ -3898,7 +3978,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		inner->SetPyramidSource(pyramidBound && !innerOfLowRes ? pyramidSource : VpMotion::MatcherPyramid::Source());
 		inner->productLuma[0] = a.luma;
 		inner->productLuma[1] = b.luma;
-		inner->timingParent = this;
+		inner->timingParent = timingParent ? timingParent : this;
 		if (inner->passTiming != passTiming || inner->passDrain != passDrain)
 			inner->SetPassTiming(passTiming, passDrain);
 		// The inner never runs its frame trust: its E4 gate reads this one's
@@ -3995,6 +4075,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				params.host_readable = settings.hostReadable && (params.format->caps & PL_FMT_CAP_HOST_READABLE);
 				if (!pl_tex_recreate(gpu, &camera, &params) || !up(inner->Camera(), camera))
 					return false;
+				cameraValid = true;
 			}
 		}
 		return true;
@@ -4318,12 +4399,15 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			{ pl_var_float("black"), &black, true }, { pl_var_float("bar_codes"), &barCodes, true } };
 		const pl_shader_desc d[2] = { Sampled("l1", l1A, false), Storage("dst", picture) };
 		VPV_COMPUTE_ONCE("U8", ::ComputeOnce::Variant(width, height, pictureFullRange ? 1 : 0));   // compute-once detector 2: the one PICTURE pass
-		return Dispatch("VideoProcessor de-judder: picture area (black bars)", VpUnit::PictureRect::KernelHeader(), VpUnit::PictureRect::KernelBody(), d, 2, v, 4, 16, 16, 16);
+		if (!Dispatch("VideoProcessor de-judder: picture area (black bars)", VpUnit::PictureRect::KernelHeader(), VpUnit::PictureRect::KernelBody(), d, 2, v, 4, 16, 16, 16))
+			return false;
+		pictureDirty = false;
+		return true;
 	}
 
 	bool MotionWarp::FadeMatch(const Planes& b, bool u7FadeConfirmed)
 	{
-		if (!fadeState)
+		if (!fadeState[0] || !fadeState[1])
 		{
 			pl_fmt state = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32,
 				static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
@@ -4335,27 +4419,35 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			params.storable = true;
 			params.host_readable = settings.hostReadable && state && (state->caps & PL_FMT_CAP_HOST_READABLE);
 			params.initial_data = zero;
-			fadeState = state ? pl_tex_create(gpu, &params) : nullptr;
-			if (!fadeState)
+			for (int s = 0; s < 2; ++s)
+				if (!fadeState[s])
+					fadeState[s] = state ? pl_tex_create(gpu, &params) : nullptr;
+			if (!fadeState[0] || !fadeState[1])
 			{
+				pl_tex_destroy(gpu, &fadeState[0]);
+				pl_tex_destroy(gpu, &fadeState[1]);
+				fadeIndex = 0;
 				error = "cannot create the fade state";
 				return false;
 			}
+			fadeIndex = 0;
 		}
-		pl_shader_desc stateDesc{};
-		stateDesc.desc.name = "state_io";
-		stateDesc.desc.type = PL_DESC_STORAGE_IMG;
-		stateDesc.desc.access = PL_DESC_ACCESS_READWRITE;
-		stateDesc.binding.object = fadeState;
+		const int nextFade = 1 - fadeIndex;
 		const bool withPicture = settings.pictureArea && picture;
-		const pl_shader_desc d[4] = { Sampled("l2_a", l2A, false), Sampled("l2_b", l2B, false), stateDesc,
-			Sampled("picture", picture, false) };
+		const pl_shader_desc d[5] = {
+			Sampled("l2_a", l2A, false),
+			Sampled("l2_b", l2B, false),
+			Sampled("state_in", fadeState[fadeIndex], false),
+			Storage("state_out", fadeState[nextFade]),
+			Sampled("picture", picture, false)
+		};
 		static ShaderHeaderCache fadeMatchHeaders;
 		const uint32_t headerKey = (withPicture ? 1u : 0u) | (u7FadeConfirmed ? 2u : 0u);
 		const char* header = fadeMatchHeaders.Get(headerKey, [&]() {
 			std::string h;
 			if (withPicture) h += "#define PICTURE 1\n";
 			if (u7FadeConfirmed) h += "#define U7_FADE_CONFIRMED 1\n";
+			h += "#define imageLoad(img, p) texelFetch(state_in, (p), 0)\n#define state_io state_out\n";
 			h += VpUnit::CutFadeJudge::FadeKernelHeader();
 			return h;
 		});
@@ -4368,11 +4460,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const VpUnit::CutFadeJudge::FadeParams fadeLaw;   // the unit's window (0.75 to 24 codes per reference frame)
 		const float fadeLo = fadeLaw.minStepCodes * perFrame, fadeHi = fadeLaw.maxStepCodes * perFrame;
 		const pl_shader_var fadeVars[2] = { { pl_var_float("fade_lo"), &fadeLo, true }, { pl_var_float("fade_hi"), &fadeHi, true } };
-		if (!Dispatch("VideoProcessor de-judder: fade test (M4)", header, VpUnit::CutFadeJudge::FadeKernelBody(), d, withPicture ? 4 : 3, fadeVars, 2, 16, 16, 16))
+		if (!Dispatch("VideoProcessor de-judder: fade test (M4)", header, VpUnit::CutFadeJudge::FadeKernelBody(), d, withPicture ? 5 : 4, fadeVars, 2, 16, 16, 16))
 			return false;
+		fadeIndex = nextFade;
 		// The uncorrected B stays in the K set for the next pair's A.
 		const int levels = keptLevels;
-		return RebuildBWithFade(b, fadeState, levels);   // KeepPlainBInK() without the product (B3)
+		return RebuildBWithFade(b, fadeState[fadeIndex], levels);   // KeepPlainBInK() without the product (B3)
 	}
 
 	bool MotionWarp::Estimate(const Planes& a, const Planes& b, int occlusionSlot, bool wantGrainError)
@@ -4383,6 +4476,11 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			std::shared_ptr<const CameraModel::GuidanceFrame>& g;
 			~GuidanceClear() { g.reset(); }
 		} guidanceClear{ cameraGuidance };
+		struct SearchSeedClear
+		{
+			MotionWarp& self;
+			~SearchSeedClear() { self.ClearSearchSeed(); }
+		} seedClear{ *this };
 		VpSkeleton::AcquireResult pairGlobalPin;   // U10: keeps any acquired kP7CameraFit memo GPU pin alive across Search/Refine/FrameTrust
 		ReleaseBorrowed();   // B3: last pair's product levels go back; this pair's are bound after EnsureTextures
 		estimated = false;
@@ -4395,6 +4493,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			w->seedFed = false;
 			w->seedSkipped = false;
 			w->fadeMatchApplied = false;
+			w->cameraValid = false;
 		}
 		grainErrorValid = false;
 		fillReady = false;
@@ -4489,7 +4588,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					if (keptInPlaceFade)
 					{
 						const pl_tex prevFade = keptInPlaceFadeFromInner
-							? (inner ? inner->FadeStateTexture() : nullptr) : fadeState;
+							? (inner ? inner->FadeStateTexture() : nullptr) : fadeState[fadeIndex];
 						if (prevFade != nullptr)
 						{
 							const pl_shader_desc rd[3] = {
@@ -4560,10 +4659,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				return false;
 			fadeMatchApplied = true;
 		}
-		else if (u7Known && !u7Fade && fadeState)
+		else if (u7Known && !u7Fade && (fadeState[0] || fadeState[1]))
 		{
 			// W23-NEON-M4: clear stale fadeState.w when transitioning out of a U7 fade episode.
-			pl_tex_destroy(gpu, &fadeState);
+			pl_tex_destroy(gpu, &fadeState[0]);
+			pl_tex_destroy(gpu, &fadeState[1]);
+			fadeIndex = 0;
 		}
 		if (!camSeedWanted && HasCameraSeedState())
 			ReleaseCameraSeed();   // the camera fit stopped consuming pairs (outer + any lowRes inner)
@@ -4589,8 +4690,18 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		}
 		else
 		{
-			if (inner && inner->HasCameraSeedState())
-				inner->ReleaseCameraSeed();   // lowRes switched off: release inner's camera seed, VRAM, and stale error
+			if (inner)
+			{
+				if (passTiming)
+				{
+					if (passDrain)
+						inner->FlushPassTimers();
+					else
+						inner->PollPassTimers();
+				}
+				inner->ReleaseCameraSeed();
+				inner.reset();
+			}
 			// M2 (parallel search only; the serial reference has one candidate).
 			const bool two = settings.globalTwo && settings.globalPrior && !serialSearchForTest;
 			// The optical flow engine (docs/VP-nvof-ahead.md): by default its vectors join
@@ -4611,6 +4722,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					return false;
 				previousValid = false;
 				previousPendingSwap = false;
+				searchSeedValid = false;
 				opticalFlowUsed = false;
 				noPairAhead = false;
 				pairSizeMismatch = false;
@@ -4689,12 +4801,20 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			searchSeedValid = false;   // SK-MV hiccup gap seed: used (or dropped) by THIS estimate only
 			searchSeedUsed = false;
 			searchSeedRejected = false;
+			bool gapSeedGpuFailed = false;
 			if (pgIn.gapSeedCandidate)
 			{
 				for (int d = 0; d < 2; ++d)
 					for (int k = 0; k < 4; ++k)
 						pgIn.gapSeedVec[d][k] = searchSeed[d][k];
-				pgIn.gapSeedHolds = [this]() { return GapSeedHolds(); };
+				pgIn.gapSeedHolds = [this, &gapSeedGpuFailed]() {
+					if (!GapSeedHolds())
+					{
+						gapSeedGpuFailed = true;
+						return false;
+					}
+					return true;
+				};
 			}
 
 			VpMotion::PairGlobalGpuContext pgCtx;
@@ -4735,6 +4855,13 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				pgOk = VpMotion::AcquireOrFillPairGlobalGpu(skeletonMemo, pairSeq,
 					opticalFlowUsed ? &directPairRecord : nullptr, pgIn, pgCtx,
 					pgRecord, pgOutcome, lastPairGlobalFallback, error, nullptr, &pairGlobalPin);
+			}
+			if (gapSeedGpuFailed)
+			{
+				searchSeedRejected = false;
+				searchSeedUsed = false;
+				lastPairGlobalFallback = FallbackCatalog::PairGlobalUnavailable(true, error);
+				return false;
 			}
 			if (pgOutcome.engineGlobalFallback)
 				++globalFallbacks;
@@ -4978,11 +5105,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 				{ pl_var_float("trust_full"), &trustFull, true },
 				{ pl_var_float("min_share"), &minShare, true },
 				{ pl_var_float("rate"), &rate, true } };
-			pl_shader_desc stateDesc{};
-			stateDesc.desc.name = "state_io";
-			stateDesc.desc.type = PL_DESC_STORAGE_IMG;
-			stateDesc.desc.access = PL_DESC_ACCESS_READWRITE;
-			stateDesc.binding.object = strengthState;
+			const int nextStrength = 1 - strengthIndex;
 			// Delta 14 R-A: the roll-off (on D1's global vector when it runs).
 			const bool rolloffGlobal = settings.motionRolloff && settings.globalPrior && globalVector[0];
 			// Delta 14 R-B: the camera, refined here.
@@ -5003,11 +5126,12 @@ if (b.x < blocks.x && b.y < blocks.y) {
 					return false;
 				}
 			}
-			pl_shader_desc trustDescs[10];
+			pl_shader_desc trustDescs[11];
 			int numTrustDescs = 0;
 			trustDescs[numTrustDescs++] = Sampled("field", field, false);
 			trustDescs[numTrustDescs++] = Storage("dst", frameTrust);
-			trustDescs[numTrustDescs++] = stateDesc;
+			trustDescs[numTrustDescs++] = Sampled("state_in", strengthState[strengthIndex], false);
+			trustDescs[numTrustDescs++] = Storage("state_out", strengthState[nextStrength]);
 			if (settings.regionalHold)
 			{
 				trustDescs[numTrustDescs++] = Sampled("hist_a", l2A, false);
@@ -5068,6 +5192,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			if (!Dispatch("VideoProcessor de-judder: frame trust", trustHeader, FrameTrustBody().c_str(),
 				trustDescs, numTrustDescs, trustVarList, numTrustVars, 16, 16, 16))
 				return false;
+			strengthIndex = nextStrength;
+			cameraValid = cameraOut;
 			if (settings.holdHysteresis > 1)
 			{
 				// Delta 9 H2, after the frame trust (the cut flag); the result
@@ -5390,6 +5516,7 @@ if (b.x < blocks.x && b.y < blocks.y) {
 		const bool landCheck = pixel && settings.landingCheck > 0.0f;
 		const float landA = settings.landingCheck;
 		static ShaderHeaderCache warpHeaders;
+		const bool usePicTex = settings.pictureArea && picture != nullptr && !pictureDirty;
 		const uint32_t wKey =
 			(fill ? 1u : 0u) |
 			(pixel ? 2u : 0u) |
@@ -5402,7 +5529,8 @@ if (b.x < blocks.x && b.y < blocks.y) {
 			(split ? 256u : 0u) |
 			(settings.holdFeatherPx > 0.0f ? 512u : 0u) |
 			(settings.blockTaper ? 1024u : 0u) |
-			(settings.sourceWarpCatmull ? 2048u : 0u);
+			(settings.sourceWarpCatmull ? 2048u : 0u) |
+			(usePicTex ? 4096u : 0u);
 		static const char* const kWarpCatmullPicClampGlsl = R"GLSL(
 #undef DEFINE_CATMULL
 #define DEFINE_CATMULL(NAME, TEX) \
@@ -5431,6 +5559,7 @@ vec4 NAME(vec2 p) \
 				(ownVectors ? "#define PIXEL_OWN_VECTORS 1\n" : "") +
 				(pixel && settings.pixelTrustMotion ? "#define PIXEL_MOTION 1\n" : "") +
 				(landCheck ? "#define LAND_A 1\n" : "") +
+				(usePicTex ? "#define PIC_TEX 1\n" : "") +
 				WarpHeader(settings, split, withCamera) + (fill ? FILL_HEADER : "") + (pixel ? FIELD_ALL_GLSL : "") +
 				(settings.sourceWarpCatmull ? std::string(GrainPreserve::CatmullGlsl()) + kWarpCatmullPicClampGlsl + WARP_SAMPLE_CATMULL : std::string(WARP_SAMPLE_BILINEAR));
 		});
@@ -5439,7 +5568,7 @@ vec4 NAME(vec2 p) \
 		const float featherPx = settings.holdFeatherPx;
 		const float taperTol = settings.matchTolerance;
 		const float taperSadW = settings.taperSad > 0.0f ? settings.taperSad : 2.0f * settings.matchTolerance;
-		pl_shader_desc lumaDesc[11];
+		pl_shader_desc lumaDesc[12];
 		int numLumaDesc = 0;
 		lumaDesc[numLumaDesc++] = Sampled("src", a.luma, true);
 		lumaDesc[numLumaDesc++] = Sampled("field", field, false);
@@ -5459,7 +5588,10 @@ vec4 NAME(vec2 p) \
 			lumaDesc[numLumaDesc++] = Sampled("vector_ok", vectorOk, false);
 		if (withCamera)
 			lumaDesc[numLumaDesc++] = Sampled("camera", camera, false);
-		const bool hp = pictureGiven[2] > pictureGiven[0] && pictureGiven[3] > pictureGiven[1];
+		if (usePicTex)
+			lumaDesc[numLumaDesc++] = Sampled("picture", picture, false);
+		const float frameSize[2] = { static_cast<float>(width), static_cast<float>(height) };
+		const bool hp = settings.pictureArea && !usePicTex && pictureGiven[2] > pictureGiven[0] && pictureGiven[3] > pictureGiven[1];
 		float pLo[2] = { hp ? std::fmax(0.f, std::fmin(float(width), float(pictureGiven[0]))) : 0.f, hp ? std::fmax(0.f, std::fmin(float(height), float(pictureGiven[1]))) : 0.f };
 		float pHi[2] = { hp ? std::fmax(0.f, std::fmin(float(width), float(pictureGiven[2]))) : float(width), hp ? std::fmax(0.f, std::fmin(float(height), float(pictureGiven[3]))) : float(height) };
 		if (!(pHi[0] > pLo[0] && pHi[1] > pLo[1])) { pLo[0] = pLo[1] = 0.f; pHi[0] = float(width); pHi[1] = float(height); }
@@ -5473,11 +5605,18 @@ vec4 NAME(vec2 p) \
 		pl_shader_var lumaVars[16];
 		int numLumaVars = 0;
 		lumaVars[numLumaVars++] = { pl_var_float("shift"), &shift, true };
-		lumaVars[numLumaVars++] = { pl_var_vec2("pic_min"), pLo, true };
-		lumaVars[numLumaVars++] = { pl_var_vec2("pic_max"), pHi, true };
-		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_min"), lUvLo, true };
-		lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_max"), lUvHi, true };
-		if (settings.sourceWarpCatmull) lumaVars[numLumaVars++] = { pl_var_vec4("pic_rect"), lPicRect, true };
+		if (usePicTex)
+		{
+			lumaVars[numLumaVars++] = { pl_var_vec2("frame_size"), frameSize, true };
+		}
+		else
+		{
+			lumaVars[numLumaVars++] = { pl_var_vec2("pic_min"), pLo, true };
+			lumaVars[numLumaVars++] = { pl_var_vec2("pic_max"), pHi, true };
+			lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_min"), lUvLo, true };
+			lumaVars[numLumaVars++] = { pl_var_vec2("pic_uv_max"), lUvHi, true };
+			if (settings.sourceWarpCatmull) lumaVars[numLumaVars++] = { pl_var_vec4("pic_rect"), lPicRect, true };
+		}
 		lumaVars[numLumaVars++] = { pl_var_vec2("luma_scale"), lumaScale, true };
 		lumaVars[numLumaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) lumaVars[numLumaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };
@@ -5498,7 +5637,7 @@ vec4 NAME(vec2 p) \
 		const float chromaScale[2] = {
 			processedTarget ? static_cast<float>(width) / static_cast<float>(a.chroma->params.w) : static_cast<float>(1 << a.chromaShiftX),
 			processedTarget ? static_cast<float>(height) / static_cast<float>(a.chroma->params.h) : static_cast<float>(1 << a.chromaShiftY) };
-		pl_shader_desc chromaDesc[11];
+		pl_shader_desc chromaDesc[12];
 		int numChromaDesc = 0;
 		chromaDesc[numChromaDesc++] = Sampled("src", a.chroma, true);
 		chromaDesc[numChromaDesc++] = Sampled("field", field, false);
@@ -5518,16 +5657,25 @@ vec4 NAME(vec2 p) \
 			chromaDesc[numChromaDesc++] = Sampled("vector_ok", vectorOk, false);
 		if (withCamera)
 			chromaDesc[numChromaDesc++] = Sampled("camera", camera, false);
+		if (usePicTex)
+			chromaDesc[numChromaDesc++] = Sampled("picture", picture, false);
 		uvB(chromaScale, a.chroma->params.w, a.chroma->params.h, cUvLo, cUvHi);
 		const float cPicRect[4] = { pLo[0] / chromaScale[0], pLo[1] / chromaScale[1], pHi[0] / chromaScale[0], pHi[1] / chromaScale[1] };
 		pl_shader_var chromaVars[16];
 		int numChromaVars = 0;
 		chromaVars[numChromaVars++] = { pl_var_float("shift"), &shift, true };
-		chromaVars[numChromaVars++] = { pl_var_vec2("pic_min"), pLo, true };
-		chromaVars[numChromaVars++] = { pl_var_vec2("pic_max"), pHi, true };
-		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_min"), cUvLo, true };
-		chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_max"), cUvHi, true };
-		if (settings.sourceWarpCatmull) chromaVars[numChromaVars++] = { pl_var_vec4("pic_rect"), cPicRect, true };
+		if (usePicTex)
+		{
+			chromaVars[numChromaVars++] = { pl_var_vec2("frame_size"), frameSize, true };
+		}
+		else
+		{
+			chromaVars[numChromaVars++] = { pl_var_vec2("pic_min"), pLo, true };
+			chromaVars[numChromaVars++] = { pl_var_vec2("pic_max"), pHi, true };
+			chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_min"), cUvLo, true };
+			chromaVars[numChromaVars++] = { pl_var_vec2("pic_uv_max"), cUvHi, true };
+			if (settings.sourceWarpCatmull) chromaVars[numChromaVars++] = { pl_var_vec4("pic_rect"), cPicRect, true };
+		}
 		chromaVars[numChromaVars++] = { pl_var_vec2("chroma_scale"), chromaScale, true };
 		chromaVars[numChromaVars++] = { pl_var_float("min_trusted_share"), &minShare, true };
 		if (fill) chromaVars[numChromaVars++] = { pl_var_float("fill_tolerance"), &tolerance, true };

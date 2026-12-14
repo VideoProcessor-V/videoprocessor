@@ -118,8 +118,11 @@ bool VpvHostAccess::ImplFn::EntranceOncePhasePicture(
 	const FastObjects::FastObjectTrackSet* foPtr =
 		(self.fastObjectsHost.Active() && self.fastObjectsHost.TrackSetForFrame(sequence, foTracks))
 		? &foTracks : nullptr;
-	const float foCropX = (std::max)(0.0f, (std::min)(source.crop.x0, source.crop.x1) - (std::min)(drawnA.crop.x0, drawnA.crop.x1));
-	const float foCropY = (std::max)(0.0f, (std::min)(source.crop.y0, source.crop.y1) - (std::min)(drawnA.crop.y0, drawnA.crop.y1));
+	float foCropX = 0.0f, foCropY = 0.0f;
+	Vpv::MotionHost::ProcessedPlaneCropOriginInSourcePx(
+		source.crop, self.vpPhaseA.luma ? self.vpPhaseA.luma->params.w : 0, self.vpPhaseA.luma ? self.vpPhaseA.luma->params.h : 0,
+		drawnA.crop, a.luma ? a.luma->params.w : 0, a.luma ? a.luma->params.h : 0,
+		foCropX, foCropY);
 	const bool ran = Vpv::MotionHost::RunEntranceOncePhaseInterpolationHost(
 		&self, self.frameInterpolator, self.log, self.d3d11->gpu,
 		self.vpvSettings, a, b, self.vpPhaseMotion, self.vpPhaseT, out,

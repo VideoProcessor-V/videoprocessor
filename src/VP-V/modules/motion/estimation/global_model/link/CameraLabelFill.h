@@ -98,6 +98,8 @@ namespace CameraLink
 		}
 		uint64_t LaneGeneration() const { return m_lease.generation; }
 
+		// Render thread: mirrors on-time P7 + kCameraFitField into lease.table when P8 is hosted in a separate bridge table.
+		bool MirrorOnTimeInputsToLane(uint64_t seq);
 		// Render thread, at the seal: the SlotTable::Resolve fill callback target for P8.
 		bool FillLive(uint64_t seq, int liveIndex, VpAncestry::Header& hdr);
 		// Consumers (render thread, after the seal).

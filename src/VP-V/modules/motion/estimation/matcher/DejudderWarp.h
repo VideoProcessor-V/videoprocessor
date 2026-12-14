@@ -478,6 +478,8 @@ namespace Dejudder
 		// (the bars are then found from the picture itself).
 		void SetPictureArea(int left, int top, int right, int bottom)
 		{
+			if (pictureGiven[0] != left || pictureGiven[1] != top || pictureGiven[2] != right || pictureGiven[3] != bottom)
+				pictureDirty = true;
 			pictureGiven[0] = left;
 			pictureGiven[1] = top;
 			pictureGiven[2] = right;
@@ -540,14 +542,14 @@ namespace Dejudder
 			searchSeedValid = true;
 		}
 		void ClearSearchSeed() { // the host clears it after the estimate (an early return must not leak it into the next one)
-			searchSeedValid = false;
-			if (inner) inner->searchSeedValid = false;
+			for (MotionWarp* w = this; w; w = w->inner.get())
+				w->searchSeedValid = false;
 		}
 		// Idle warm-up (A -> A, EngineKeeper.inl:4, doc 52 s3.1e): runs real GlobalBoth/Global to pre-compile D1 shaders
 		// and allocate textures while GpuAttribution::SuppressPrivateCopyScope("U10") suppresses only the U10 private-copy tally.
 		void SetWarmUp(bool on) {
-			warmUpEstimate = on;
-			if (inner) inner->warmUpEstimate = on;
+			for (MotionWarp* w = this; w; w = w->inner.get())
+				w->warmUpEstimate = on;
 		}
 		bool SearchSeedUsed() const { return searchSeedUsed; }
 		bool SearchSeedRejected() const { return searchSeedRejected; }   // the last Estimate dropped the gap seed (SAD vs zero: it did not beat "nothing moved")
@@ -619,7 +621,7 @@ namespace Dejudder
 		pl_tex SnapField() const { return SnapSetRead().field; }
 		pl_tex SnapFrameTrust() const { return SnapSetRead().frameTrust; }
 		pl_tex SnapSubField() const { return SnapSetRead().subField; }
-		pl_tex SnapCamera() const { return snapCamera; }
+		pl_tex SnapCamera() const { return snapCameraValid && settings.objectStrength < 1.0f && settings.globalPrior ? snapCamera : nullptr; }
 		// M6: A's pixel weights (half resolution), nullptr unless pixelTrust.
 		pl_tex PixelMask() const { return settings.pixelTrust && pixelMaskReady ? pixelMask : nullptr; }
 		pl_tex SnapPixelMask() const { return settings.pixelTrust && snapMaskValid ? snapMask : nullptr; }
@@ -638,7 +640,7 @@ namespace Dejudder
 		// Delta 14 R-B: the camera's motion (1x1: x, y source px, reliable 1/0,
 		// 1): the mean of the trusted blocks within 6 px of D1's global vector
 		// (D1 alone is in 4-px steps). nullptr unless objectStrength < 1 with D1.
-		pl_tex Camera() const { return settings.objectStrength < 1.0f && settings.globalPrior ? camera : nullptr; }
+		pl_tex Camera() const { return estimated && cameraValid && settings.objectStrength < 1.0f && settings.globalPrior ? camera : nullptr; }
 		// The same passes by the GPU's timestamp queries (no drain overhead).
 		const std::map<std::string, double>& PassGpuMs() const { return passGpuMs; }
 		// TEMPORARY until P5c: as Field() (the published sub-field was read through this same gate when it was published).
@@ -692,12 +694,19 @@ namespace Dejudder
 			previousPendingSwap = false;
 			holdResetPending = true;
 			keptSequence = 0;
-			if (fadeState)
-				pl_tex_destroy(gpu, &fadeState);
+			for (int i = 0; i < 2; ++i)
+				if (fadeState[i])
+					pl_tex_destroy(gpu, &fadeState[i]);
+			fadeIndex = 0;
 			// Hunt 2 04 L2: the D2/D4 strength scale is temporal state from the vectors
 			// before the break; EnsureTextures recreates it zeroed (no history).
-			if (base.historyFixes && strengthState)
-				pl_tex_destroy(gpu, &strengthState);
+			if (base.historyFixes)
+			{
+				for (int i = 0; i < 2; ++i)
+					if (strengthState[i])
+						pl_tex_destroy(gpu, &strengthState[i]);
+				strengthIndex = 0;
+			}
 			if (inner)
 				inner->ForgetHistory();
 		}
@@ -746,7 +755,7 @@ namespace Dejudder
 		{
 			return static_cast<float>(settings.consistencyPixels * GeneralScale::AboveReference(height, settings.generalRates));
 		}
-		pl_tex FadeStateTexture() const { return (HalvesForSearch() && inner) ? inner->FadeStateTexture() : fadeState; }
+		pl_tex FadeStateTexture() const { return (HalvesForSearch() && inner) ? inner->FadeStateTexture() : fadeState[fadeIndex]; }
 		bool EnsureTextures(const Planes& a);
 		bool passTiming = false;
 		bool serialSearchForTest = false;
@@ -834,7 +843,8 @@ namespace Dejudder
 		pl_tex forward = nullptr, backward = nullptr, field = nullptr, frameTrust = nullptr;
 		pl_tex rawField = nullptr;                          // D3: before smoothing
 		pl_tex globalVector[2] = { nullptr, nullptr };      // D1: forward, backward
-		pl_tex strengthState = nullptr;                     // D2/D4: last scale (rgba32f)
+		pl_tex strengthState[2] = { nullptr, nullptr };     // D2/D4: last scale (rgba32f ping-pong, FL 11.0 safe)
+		int strengthIndex = 0;
 		pl_tex fillOcclusion = nullptr;                     // D5: B's occlusion
 		pl_tex activeFillOcclusion = nullptr;               // GEM-121: non-owning alias (occlusion[slot] when shared, else fillOcclusion)
 		pl_tex sweep[2] = { nullptr, nullptr };             // 11a E1: the first sweep (fwd, bwd)
@@ -877,7 +887,9 @@ namespace Dejudder
 		pl_tex vectorOk = nullptr;      // M6: blocks whose vector M6 may use (r = 1)
 		bool pixelMaskReady = false;
 		pl_tex camera = nullptr;
+		bool cameraValid = false;
 		bool snapSubValid = false;
+		bool snapCameraValid = false;
 		bool innerOfLowRes = false;   // no warp planes
 		// Tests only: re-score the scaled-back searches per 16-pixel block (on
 		// the owner's clip the grain made good matches look worse: 83% of the
@@ -887,12 +899,14 @@ namespace Dejudder
 		pl_tex globalSad2 = nullptr, globalSad1 = nullptr, globalPick = nullptr;
 		pl_tex globalBothSad2 = nullptr, globalBothSad1 = nullptr, globalBothPick = nullptr;
 		pl_tex globalSecond[2] = { nullptr, nullptr };   // M2: D1's second candidate (l1 texels, -, -, valid)
-		pl_tex fadeState = nullptr;   // M4: gain, offset, active, the last mean change (rgba32f, persists)
+		pl_tex fadeState[2] = { nullptr, nullptr };   // M4: gain, offset, active, the last mean change (rgba32f ping-pong, persists)
+		int fadeIndex = 0;
 		bool FadeMatch(const Planes& b, bool u7FadeConfirmed = false);
 		// Black bars: the picture rectangle (x0, y0, x1, y1 in input pixels,
 		// rgba32f), written each Estimate.
 		pl_tex picture = nullptr;
 		int pictureGiven[4] = { 0, 0, 0, 0 };
+		bool pictureDirty = false;
 		bool pictureFullRange = false;
 		bool PictureArea();
 		bool lumaInCodes = false;
@@ -1014,13 +1028,13 @@ namespace Dejudder
 		void SetPyramidSource(VpMotion::MatcherPyramid::Source source) { pyramidSource = std::move(source); }
 		std::string PyramidFallbackWhy() const
 		{
-			if (!pyramidFallbackWhy.empty() || !inner)
+			if (!pyramidFallbackWhy.empty() || !HalvesForSearch() || !inner)
 				return pyramidFallbackWhy;
 			const std::string innerWhy = inner->PyramidFallbackWhy();
 			return innerWhy.empty() ? innerWhy : "lowRes inner: " + innerWhy;
 		}
 		bool PyramidFromProduct() const { return pyramidBound; }
-		bool InnerPyramidFromProduct() const { return inner && inner->pyramidBound; }
+		bool InnerPyramidFromProduct() const { return HalvesForSearch() && inner && inner->pyramidBound; }
 		// Plan 19 phase 2 (global camera model, global_model/CameraGuidanceGpu.h): the measurement plan's
 		// guidance for the NEXT Estimate (null or inactive = today's matcher exactly; nothing bound or
 		// dispatched). Cleared by each Estimate. A low-resolution inner receives it scaled.
@@ -1039,10 +1053,10 @@ namespace Dejudder
 		// The guided passes' accepted block counts of the last guided Estimate (1x1 rgba32f, host-readable
 		// where the format allows): r/g = narrow accepted fwd/bwd, b/a = E1 skipped fwd/bwd (-1 = not run).
 		// Read it late (a frame after), as FrameTrust; escalated = planned (plan counters) - accepted.
-		pl_tex CameraGuidanceCounts() const { return HalvesForSearch() && inner ? inner->cgCounts : cgCounts; }
+		pl_tex CameraGuidanceCounts() const { return HalvesForSearch() && inner ? inner->CameraGuidanceCounts() : cgCounts[cgCountsIndex]; }
 		CameraGuidanceUse CameraGuidanceUsed() const
 		{
-			return HalvesForSearch() && inner ? inner->cameraGuidanceUse : cameraGuidanceUse;
+			return HalvesForSearch() && inner ? inner->CameraGuidanceUsed() : cameraGuidanceUse;
 		}
 		bool ExternalFlowUsed() const { return externalFlowUsed || (inner && HalvesForSearch() && inner->ExternalFlowUsed()); }
 		// The last Estimate's D1 came from the engine's field (planner Q1).
@@ -1142,7 +1156,8 @@ namespace Dejudder
 		std::shared_ptr<const CameraModel::GuidanceFrame> cameraGuidance;
 		CameraGuidanceUse cameraGuidanceUse;
 		float cgInputScale = 1.0f;   // this instance's input px per original source px (a lowRes inner: 0.5)
-		pl_tex cgGuide = nullptr, cgCode = nullptr, cgKeep[2] = { nullptr, nullptr }, cgCounts = nullptr;
+		pl_tex cgGuide = nullptr, cgCode = nullptr, cgKeep[2] = { nullptr, nullptr }, cgCounts[2] = { nullptr, nullptr };
+		int cgCountsIndex = 0;
 		bool CameraGuidanceCount(bool narrow, bool e1);
 		bool CameraGuidanceUpload(const CameraModel::GuidanceFrame& g);
 		bool CameraGuidedPass(const CameraModel::GuidanceFrame& g, int dir, bool e1, pl_tex fromHalf, pl_tex toHalf, pl_tex sweepIn);

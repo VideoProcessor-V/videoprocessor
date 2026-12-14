@@ -83,12 +83,12 @@
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1592,
+       1605,
        "if (!LumaAtTarget(job.sequence, job.luma, lumaBuffer, halfW, halfH, \"motion_ahead\"))"
       ],
       [
        "motion/estimation/MotionAheadProducer.cpp",
-       1739,
+       1752,
        "bool Producer::LumaAtTarget(uint64_t sequence, const VpvAnalysisLumaSource& luma, std::vector<uint8_t>& buffer"
       ]
      ],
@@ -128,17 +128,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2763,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2756,
+       2794,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2759,
+       2797,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -179,17 +179,17 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2725,
+       2763,
        "bool MotionWarp::Downsample(pl_tex luma, pl_tex half, pl_tex l1, pl_tex l2, bool fullRange, pl_tex fade, int l"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2756,
+       2794,
        "Pyramid(half, l1, l2, 0, levels, skipIfInactive ? fade : nullptr);"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       2759,
+       2797,
        "bool MotionWarp::Pyramid(pl_tex half, pl_tex l1, pl_tex l2, int from, int levels, pl_tex fadeGuard)"
       ]
      ],
@@ -208,12 +208,12 @@
      "evidence": [
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3919,
+       3999,
        "inner->SetExternalFlow(std::move(externalFlow));"
       ],
       [
        "motion/estimation/matcher/DejudderWarp.cpp",
-       3920,
+       4000,
        "externalFlow.reset();"
       ]
      ],
@@ -376,12 +376,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       205,
+       211,
        "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       211,
+       217,
        "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],
@@ -400,18 +400,18 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       284,
+       290,
        "if (!engine.CameraFlowOf(seq, v))"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       565,
-       "if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
+       590,
+       "if (!(curLatest != 0 && engine->CameraSeedFieldOf(curLatest, curSf) &&"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       749,
-       "if (engine->CameraSeedFieldOf(s, sf))"
+       606,
+       "if (!engine->CameraSeedFieldOf(latest, sf) || sf.sourceGridW <= 0 || sf.sourceGridH <= 0)"
       ]
      ],
      "kind": "outside-acquire",
@@ -449,12 +449,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       42,
+       44,
        "VpSkeleton::SlotSet* p7 = lease.table->Find(VpSkeleton::kP7CameraFit);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       105,
+       107,
        "if (ReadP7Slot(pl, seq, r, withBlocks, false))"
       ]
      ],
@@ -473,12 +473,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       43,
+       45,
        "VpSkeleton::SlotSet* pf = lease.table->Find(VpSkeleton::kCameraFitField);"
       ],
       [
        "motion/estimation/global_model/link/CameraLabelFill.cpp",
-       79,
+       81,
        "VpSkeleton::SlotSet* pf = fl.table->Find(VpSkeleton::kCameraFitField);"
       ]
      ],
@@ -519,8 +519,13 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraSmoother.cpp",
-       415,
+       431,
        "const VpSkeleton::SlotSet* set = p7Lease.table->Find(VpSkeleton::kP7CameraFit);"
+      ],
+      [
+       "motion/estimation/global_model/link/CameraSmoother.cpp",
+       659,
+       "nr = memo.Acquire(VpSkeleton::kP7CameraFit, s, VpSkeleton::AcquireForm::Cpu);"
       ]
      ],
      "kind": "",
@@ -1290,12 +1295,12 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       138,
+       142,
        "const AcquireResult rp = havePrevSeq ? memo.Acquire(kEdgeMap, prevSeq, AcquireForm::Cpu) : AcquireResult();"
       ],
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       139,
+       143,
        "const AcquireResult re = memo.Acquire(kEdgeMap, sampleSeq, AcquireForm::Cpu);"
       ]
      ],
@@ -1315,12 +1320,12 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       195,
+       204,
        "const AcquireResult p11 = memo.Acquire(kP11RegionBlockStats, sampleSeq, AcquireForm::Cpu);"
       ],
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       231,
+       240,
        "const AcquireResult pp = prevGeomSame ? memo.Acquire(kP11RegionBlockStats, prevSeq, AcquireForm::Cpu) : Acquir"
       ]
      ],
@@ -1339,7 +1344,7 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       184,
+       188,
        "const AcquireResult r2 = memo.Acquire(kP2VectorPair, sampleSeq, AcquireForm::Cpu);"
       ]
      ],
@@ -1358,8 +1363,8 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       279,
-       "const AcquireResult r7 = memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu);"
+       338,
+       "? memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu)"
       ]
      ],
      "kind": "",
@@ -1564,12 +1569,12 @@
      "evidence": [
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       205,
+       211,
        "if (!Vpv::Skeleton::SceneGroupOf(st.host, seq, scene, &why)) return false;"
       ],
       [
        "motion/estimation/global_model/link/CameraExtension.cpp",
-       211,
+       217,
        "if (!VpSkeleton::SceneRecordReader::AcquireScene(seq, verdict, &why)) return false;"
       ]
      ],

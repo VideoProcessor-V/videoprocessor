@@ -76,7 +76,8 @@ namespace VpMotion
 		pl_tex bwd = nullptr;            // B -> A seed (the consistency check only; the fit reads no backward field)
 		int gridW = 0, gridH = 0;        // seed texels
 		int blockSize = 0;               // source px per seed texel
-		float scaleToSourcePx = 0.0f;    // seed px -> source px
+		float scaleToSourcePx = 0.0f;    // seed px -> source px (X axis)
+		float scaleToSourcePxY = 0.0f;   // seed px -> source px (Y axis; 0 = fall back to scaleToSourcePx)
 		float quantumSourcePx = 0.0f;    // camfix R2: one NVOF vector quantum (0.25 engine px) in source px, set by the engine that owns the seed; 0 = unknown (no floor)
 		int sourceGridW = 0, sourceGridH = 0;
 		enum { kSourceBlockSize = 16 };   // source px per block of the fit's grid (the live field's)

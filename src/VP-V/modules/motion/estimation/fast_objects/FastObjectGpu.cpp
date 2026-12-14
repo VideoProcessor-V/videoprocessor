@@ -2010,10 +2010,11 @@ groupshared float s16PrevCb[156]; // 13 x 12 (6x6 GatherRed covers 12x12 half-re
 groupshared float s16NextCb[156];
 groupshared float s16PrevCr[156];
 groupshared float s16NextCr[156];
-groupshared float s16UCb[64];     // Computed ONCE per 2x2 chroma sample (64 threads -> 4x less ALU & TGSM!)
-groupshared float s16UCr[64];
-groupshared float s16ZCb[64];     // Stage 2 exact zCb/zCr per 2x2 chroma sample (only populated for active cells)
-groupshared float s16ZCr[64];
+groupshared float s16UCb[64];     // Raw Stage-1 4:2:0 chroma residual cRCb per 2x2 sample (normalized per luma pixel)
+groupshared float s16UCr[64];     // Raw Stage-1 4:2:0 chroma residual cRCr per 2x2 sample
+groupshared float s16ZCb[64];     // Stage-2 systematic chroma variance (regCb^2 + bilinCb^2) per 2x2 sample
+groupshared float s16ZCr[64];     // Stage-2 systematic chroma variance (regCr^2 + bilinCr^2) per 2x2 sample
+groupshared float s16DiffVar[256];// Per-luma-pixel grain/noise variance diffVar for exact 4:2:0 chroma normalization
 #else
 groupshared float s16PrevCb[420];
 groupshared float s16NextCb[420];
@@ -2316,8 +2317,9 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
         }
 
 #if FAST_OBJ_HAS_CHROMA && FAST_OBJ_CHROMA_420
-        // 64-thread 4:2:0 Chroma Stage 1: evaluates Cb & Cr ONCE per 2x2 chroma sample (4x less ALU & TGSM!).
-        float cRCb = 0.0, cRCr = 0.0, cDiffVar = baseNoise.x, cBorderVarMul = 1.0;
+        // 64-thread 4:2:0 Chroma Stage 1: evaluates raw Cb & Cr residual ONCE per 2x2 chroma sample,
+        // then normalizes per luma pixel with each pixel's exact grain diffVar & borderVarMul (FO-23).
+        float cRCb = 0.0, cRCr = 0.0;
         float2 chPrev420 = float2(-1.0, -1.0), chNext420 = float2(-1.0, -1.0);
         int chx420 = 0, chy420 = 0;
         bool cOk420 = false;
@@ -2327,18 +2329,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
             uint clx = tid & 7u;
             chx420 = (int)(effGidX * 8u + clx);
             chy420 = (int)(effGidY * 8u + cly);
-            float uCb4 = 0.0, uCr4 = 0.0;
             if (tileChromaOn && chx420 < cw && chy420 < ch)
             {
                 float csx = ((float)chx420 + 0.5) * cScale;
                 float csy = ((float)chy420 + 0.5) * cScale;
-                if (hasGuard)
-                {
-                    int cgbx = clamp((int)floor(csx * regCfg.z), 0, (int)grids.z - 1);
-                    int cgby = clamp((int)floor(csy * regCfg.z), 0, (int)grids.w - 1);
-                    if ((gGuardMap.Load(int3(cgbx, cgby, 0)) & 32u) != 0u)
-                        cBorderVarMul = FAST_OBJ_BORDER_VAR_MUL;
-                }
                 float2 cpc = float2(csx - picScale.x, csy - picScale.y);
                 chPrev420 = (ApplyHomog(mapPrev0, mapPrev1, mapPrev2, cpc) + picScale.xy) * invCScale - 0.5;
                 chNext420 = (ApplyHomog(mapNext0, mapNext1, mapNext2, cpc) + picScale.xy) * invCScale - 0.5;
@@ -2346,10 +2340,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     chNext420.x >= 0.0 && chNext420.x <= (float)(cw - 1) && chNext420.y >= 0.0 && chNext420.y <= (float)(ch - 1))
                 {
                     cOk420 = true;
-                    if (hasGrain)
-                    {
-                        cDiffVar = 2.0 * SampleGrainVar(csx, csy) + noiseCfg.w;
-                    }
                     int cpx0 = (int)floor(chPrev420.x), cpy0 = (int)floor(chPrev420.y);
                     float cpfx = chPrev420.x - (float)cpx0, cpfy = chPrev420.y - (float)cpy0;
                     uint cpr0 = (uint)clamp(cpy0 - cpOy, 0, 10) * 13u + (uint)clamp(cpx0 - cpOx, 0, 10);
@@ -2368,18 +2358,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     float prevCb = SampleTile16(s16PrevCb[cpr0], s16PrevCb[cpr0 + 1u], s16PrevCb[cpr0 + 13u], s16PrevCb[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
                     float nextCb = SampleTile16(s16NextCb[cnr0], s16NextCb[cnr0 + 1u], s16NextCb[cnr0 + 13u], s16NextCb[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                     cRCb = SamePolarityResidual(curCb - prevCb, curCb - nextCb);
-                    float varCb = hasGrain ? cDiffVar : baseNoise.y;
-                    uCb4 = (cRCb != 0.0) ? (cRCb * rsqrt(max(varCb * cBorderVarMul, 1e-24))) : 0.0;
 
                     float prevCr = SampleTile16(s16PrevCr[cpr0], s16PrevCr[cpr0 + 1u], s16PrevCr[cpr0 + 13u], s16PrevCr[cpr0 + 14u], cpfx, cpfy, fadePrev, fadeCfg.x, CHROMA_OFF_PREV);
                     float nextCr = SampleTile16(s16NextCr[cnr0], s16NextCr[cnr0 + 1u], s16NextCr[cnr0 + 13u], s16NextCr[cnr0 + 14u], cnfx, cnfy, fadeNext, fadeCfg.z, CHROMA_OFF_NEXT);
                     cRCr = SamePolarityResidual(curCr - prevCr, curCr - nextCr);
-                    float varCr = hasGrain ? cDiffVar : baseNoise.z;
-                    uCr4 = (cRCr != 0.0) ? (cRCr * rsqrt(max(varCr * cBorderVarMul, 1e-24))) : 0.0;
                 }
             }
-            s16UCb[tid] = uCb4;
-            s16UCr[tid] = uCr4;
+            s16UCb[tid] = cRCb;
+            s16UCr[tid] = cRCr;
         }
 #endif
 
@@ -2391,7 +2377,9 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
         uint idx = subBase + lane;
 
         s16ValY[idx] = uY;
-#if FAST_OBJ_HAS_CHROMA && !FAST_OBJ_CHROMA_420
+#if FAST_OBJ_HAS_CHROMA && FAST_OBJ_CHROMA_420
+        s16DiffVar[idx] = diffVar;
+#elif FAST_OBJ_HAS_CHROMA
         s16ValCb[idx] = uCb;
         s16ValCr[idx] = uCr;
 #endif
@@ -2411,7 +2399,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
             uint act = 0u;
             bool passCell = false;
 #if FAST_OBJ_HAS_CHROMA && FAST_OBJ_CHROMA_420
-            // Exact 4x4 & 2x2 sub-quad reduction over 4 2x2 chroma quads (100% lossless upper bound!).
+            // Exact 4x4 & 2x2 sub-quad reduction over 4 2x2 chroma quads using per-luma diffVar & borderVarMul.
             [unroll]
             for (uint qy = 0u; qy < 2u; ++qy)
             {
@@ -2419,11 +2407,10 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 for (uint qx = 0u; qx < 2u; ++qx)
                 {
                     uint cid = (subY * 2u + qy) * 8u + (subX * 2u + qx);
-                    float qb = s16UCb[cid];
-                    float qr = s16UCr[cid];
-                    float cSq = qb * qb + qr * qr;
-                    float qMaxUY = 0.0;
+                    float rawCb = s16UCb[cid];
+                    float rawCr = s16UCr[cid];
                     float qPosY = 0.0, qNegY = 0.0;
+                    float qPosCb = 0.0, qNegCb = 0.0, qPosCr = 0.0, qNegCr = 0.0;
                     uint qAg = 0u;
                     [unroll]
                     for (uint py = 0u; py < 2u; ++py)
@@ -2433,12 +2420,21 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                         {
                             uint o = subBase + (qy * 2u + py) * 4u + (qx * 2u + px);
                             float vy = s16ValY[o];
-                            float ay = abs(vy);
-                            cMaxU = max(cMaxU, ay);
-                            qMaxUY = max(qMaxUY, ay);
+                            cMaxU = max(cMaxU, abs(vy));
                             qPosY += max(vy, 0.0);
                             qNegY += max(-vy, 0.0);
-                            qAg += s16ActGrow[o];
+                            uint ag = s16ActGrow[o];
+                            qAg += ag;
+                            if ((ag & 1u) != 0u && tileChromaOn)
+                            {
+                                float bMul = ((ag & 256u) != 0u) ? FAST_OBJ_BORDER_VAR_MUL : 1.0;
+                                float dv = s16DiffVar[o];
+                                float vb = (rawCb != 0.0) ? (rawCb * rsqrt(max((hasGrain ? dv : baseNoise.y) * bMul, 1e-24))) : 0.0;
+                                float vr = (rawCr != 0.0) ? (rawCr * rsqrt(max((hasGrain ? dv : baseNoise.z) * bMul, 1e-24))) : 0.0;
+                                cMaxChi2 = max(cMaxChi2, vy * vy + vb * vb + vr * vr);
+                                qPosCb += max(vb, 0.0); qNegCb += max(-vb, 0.0);
+                                qPosCr += max(vr, 0.0); qNegCr += max(-vr, 0.0);
+                            }
                         }
                     }
                     uint qAct = qAg & 0xFFu;
@@ -2447,11 +2443,6 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                     negY += qNegY;
                     if (qAct > 0u)
                     {
-                        cMaxChi2 = max(cMaxChi2, qMaxUY * qMaxUY + cSq);
-                        float qPosCb = (float)qAct * max(qb, 0.0);
-                        float qNegCb = (float)qAct * max(-qb, 0.0);
-                        float qPosCr = (float)qAct * max(qr, 0.0);
-                        float qNegCr = (float)qAct * max(-qr, 0.0);
                         posCb += qPosCb; negCb += qNegCb;
                         posCr += qPosCr; negCr += qNegCr;
                         act += qAct;
@@ -2556,8 +2547,15 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                             uint c1 = (subY * 2u + ((lo.y >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.y & 3u) >> 1u));
                             uint c2 = (subY * 2u + ((lo.z >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.z & 3u) >> 1u));
                             uint c3 = (subY * 2u + ((lo.w >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.w & 3u) >> 1u));
-                            float b0 = s16UCb[c0], b1 = s16UCb[c1], b2 = s16UCb[c2], b3 = s16UCb[c3];
-                            float r0 = s16UCr[c0], r1 = s16UCr[c1], r2 = s16UCr[c2], r3 = s16UCr[c3];
+                            float dv0 = s16DiffVar[co.x], dv1 = s16DiffVar[co.y], dv2 = s16DiffVar[co.z], dv3 = s16DiffVar[co.w];
+                            float b0 = (s16UCb[c0] != 0.0) ? (s16UCb[c0] * rsqrt(max(hasGrain ? dv0 : baseNoise.y, 1e-24))) : 0.0;
+                            float b1 = (s16UCb[c1] != 0.0) ? (s16UCb[c1] * rsqrt(max(hasGrain ? dv1 : baseNoise.y, 1e-24))) : 0.0;
+                            float b2 = (s16UCb[c2] != 0.0) ? (s16UCb[c2] * rsqrt(max(hasGrain ? dv2 : baseNoise.y, 1e-24))) : 0.0;
+                            float b3 = (s16UCb[c3] != 0.0) ? (s16UCb[c3] * rsqrt(max(hasGrain ? dv3 : baseNoise.y, 1e-24))) : 0.0;
+                            float r0 = (s16UCr[c0] != 0.0) ? (s16UCr[c0] * rsqrt(max(hasGrain ? dv0 : baseNoise.z, 1e-24))) : 0.0;
+                            float r1 = (s16UCr[c1] != 0.0) ? (s16UCr[c1] * rsqrt(max(hasGrain ? dv1 : baseNoise.z, 1e-24))) : 0.0;
+                            float r2 = (s16UCr[c2] != 0.0) ? (s16UCr[c2] * rsqrt(max(hasGrain ? dv2 : baseNoise.z, 1e-24))) : 0.0;
+                            float r3 = (s16UCr[c3] != 0.0) ? (s16UCr[c3] * rsqrt(max(hasGrain ? dv3 : baseNoise.z, 1e-24))) : 0.0;
 #else
                             float b0 = s16ValCb[co.x], b1 = s16ValCb[co.y], b2 = s16ValCb[co.z], b3 = s16ValCb[co.w];
                             float r0 = s16ValCr[co.x], r1 = s16ValCr[co.y], r2 = s16ValCr[co.z], r3 = s16ValCr[co.w];
@@ -2598,7 +2596,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
             groupActive = false;
 )HLSL";
 
-		const char* const kFastObjectGpuHlslPart5c = R"HLSL(
+		const char* const kFastObjectGpuHlslPart5c1 = R"HLSL(
         if (groupActive)
         {
             // Stage 2: Exact curvature + Sobel normalization ONLY for <0.1% active cells (reads L1-hot textures!).
@@ -2747,11 +2745,14 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                 chi2Val = zY * zY + zCb * zCb + zCr * zCr;
                 if (chi2Val >= threshCfg.w) isGrow = 1u;
             }
+)HLSL";
+
+		const char* const kFastObjectGpuHlslPart5c2 = R"HLSL(
 #elif FAST_OBJ_HAS_CHROMA && FAST_OBJ_CHROMA_420
             if (tid < 64u)
             {
                 uint cSubId = ((tid >> 3u) >> 1u) * 4u + ((tid & 7u) >> 1u);
-                float ezCb = 0.0, ezCr = 0.0;
+                float sysVarCb = 0.0, sysVarCr = 0.0;
                 if (cOk420 && tileChromaOn && s16CellPass[cSubId] != 0u)
                 {
                     float regScaleC = regCfg.x * 0.5;
@@ -2801,8 +2802,7 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                             }
                         }
 #endif
-                        float varCb = hasGrain ? cDiffVar : baseNoise.y;
-                        ezCb = cRCb / sqrt(max((varCb + regCb * regCb + bilinCb * bilinCb) * cBorderVarMul, 1e-24));
+                        sysVarCb = regCb * regCb + bilinCb * bilinCb;
                     }
                     if (cRCr != 0.0)
                     {
@@ -2850,12 +2850,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                             }
                         }
 #endif
-                        float varCr = hasGrain ? cDiffVar : baseNoise.z;
-                        ezCr = cRCr / sqrt(max((varCr + regCr * regCr + bilinCr * bilinCr) * cBorderVarMul, 1e-24));
+                        sysVarCr = regCr * regCr + bilinCr * bilinCr;
                     }
                 }
-                s16ZCb[tid] = ezCb;
-                s16ZCr[tid] = ezCr;
+                s16ZCb[tid] = sysVarCb;
+                s16ZCr[tid] = sysVarCr;
             }
 #endif
 )HLSL";
@@ -2895,10 +2894,11 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                         {
                             uint qi = qy * 2u + qx;
                             uint cid = (subY * 2u + qy) * 8u + (subX * 2u + qx);
-                            float qb = s16ZCb[cid];
-                            float qr = s16ZCr[cid];
-                            float cSq = qb * qb + qr * qr;
-                            float qSumZ = 0.0;
+                            float rawCb = s16UCb[cid];
+                            float rawCr = s16UCr[cid];
+                            float sysCb = s16ZCb[cid];
+                            float sysCr = s16ZCr[cid];
+                            float qSumZ = 0.0, qSumZCb = 0.0, qSumZCr = 0.0;
                             uint qAct = 0u;
                             uint qBorder = 0u;
                             [unroll]
@@ -2913,9 +2913,21 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                                     {
                                         float zy = s16ValY[o];
                                         float az = abs(zy);
-                                        float c2 = zy * zy + cSq;
+                                        float zb = 0.0, zr = 0.0;
+                                        if (tileChromaOn)
+                                        {
+                                            float bMul = ((ag >> 24) != 0u) ? FAST_OBJ_BORDER_VAR_MUL : 1.0;
+                                            float dv = s16DiffVar[o];
+                                            if (rawCb != 0.0)
+                                                zb = rawCb / sqrt(max(((hasGrain ? dv : baseNoise.y) + sysCb) * bMul, 1e-24));
+                                            if (rawCr != 0.0)
+                                                zr = rawCr / sqrt(max(((hasGrain ? dv : baseNoise.z) + sysCr) * bMul, 1e-24));
+                                        }
+                                        float c2 = zy * zy + zb * zb + zr * zr;
                                         cellMaxZ = max(cellMaxZ, az);
                                         qSumZ += zy;
+                                        qSumZCb += zb;
+                                        qSumZCr += zr;
                                         cellMaxChi2 = max(cellMaxChi2, c2);
                                         qAct += 1u;
                                         qBorder += (ag >> 24);
@@ -2925,8 +2937,8 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                                 }
                             }
                             qSumZA[qi] = qSumZ;
-                            qSumZCbA[qi] = (float)qAct * qb;
-                            qSumZCrA[qi] = (float)qAct * qr;
+                            qSumZCbA[qi] = qSumZCb;
+                            qSumZCrA[qi] = qSumZCr;
                             qActA[qi] = qAct;
                             qBorderA[qi] = qBorder;
                             sumZ += qSumZ;
@@ -3061,8 +3073,15 @@ void CSResidualTile16(uint3 dtid : SV_DispatchThreadID, uint3 gid : SV_GroupID, 
                                         uint c1 = (subY * 2u + ((lo.y >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.y & 3u) >> 1u));
                                         uint c2 = (subY * 2u + ((lo.z >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.z & 3u) >> 1u));
                                         uint c3 = (subY * 2u + ((lo.w >> 2u) >> 1u)) * 8u + (subX * 2u + ((lo.w & 3u) >> 1u));
-                                        float b0 = s16ZCb[c0], b1 = s16ZCb[c1], b2 = s16ZCb[c2], b3 = s16ZCb[c3];
-                                        float r0 = s16ZCr[c0], r1 = s16ZCr[c1], r2 = s16ZCr[c2], r3 = s16ZCr[c3];
+                                        float dv0 = s16DiffVar[co.x], dv1 = s16DiffVar[co.y], dv2 = s16DiffVar[co.z], dv3 = s16DiffVar[co.w];
+                                        float b0 = (s16UCb[c0] != 0.0) ? (s16UCb[c0] / sqrt(max((hasGrain ? dv0 : baseNoise.y) + s16ZCb[c0], 1e-24))) : 0.0;
+                                        float b1 = (s16UCb[c1] != 0.0) ? (s16UCb[c1] / sqrt(max((hasGrain ? dv1 : baseNoise.y) + s16ZCb[c1], 1e-24))) : 0.0;
+                                        float b2 = (s16UCb[c2] != 0.0) ? (s16UCb[c2] / sqrt(max((hasGrain ? dv2 : baseNoise.y) + s16ZCb[c2], 1e-24))) : 0.0;
+                                        float b3 = (s16UCb[c3] != 0.0) ? (s16UCb[c3] / sqrt(max((hasGrain ? dv3 : baseNoise.y) + s16ZCb[c3], 1e-24))) : 0.0;
+                                        float r0 = (s16UCr[c0] != 0.0) ? (s16UCr[c0] / sqrt(max((hasGrain ? dv0 : baseNoise.z) + s16ZCr[c0], 1e-24))) : 0.0;
+                                        float r1 = (s16UCr[c1] != 0.0) ? (s16UCr[c1] / sqrt(max((hasGrain ? dv1 : baseNoise.z) + s16ZCr[c1], 1e-24))) : 0.0;
+                                        float r2 = (s16UCr[c2] != 0.0) ? (s16UCr[c2] / sqrt(max((hasGrain ? dv2 : baseNoise.z) + s16ZCr[c2], 1e-24))) : 0.0;
+                                        float r3 = (s16UCr[c3] != 0.0) ? (s16UCr[c3] / sqrt(max((hasGrain ? dv3 : baseNoise.z) + s16ZCr[c3], 1e-24))) : 0.0;
 #else
                                         float b0 = s16ValCb[co.x], b1 = s16ValCb[co.y], b2 = s16ValCb[co.z], b3 = s16ValCb[co.w];
                                         float r0 = s16ValCr[co.x], r1 = s16ValCr[co.y], r2 = s16ValCr[co.z], r3 = s16ValCr[co.w];
@@ -3273,11 +3292,12 @@ cbuffer SweptMaskCB : register(b0)
 {
     uint4 smDims;            // x: cellsW, y: cellsH, z: trackCount, w: reserved
     float4 smGeom;           // x: cropOriginX, y: cropOriginY, z: cellPx, w: baseDilationPx + cellHalfDiag
-    float4 smPosRad[8];      // x: cx, y: cy, z: rBase, w: 3 * max(posSigmaPx, 0)
-    float4 smFwdEnd[8];      // x: capX0, y: capY0, z: capX1, w: capY1
-    float4 smImpBack[8];     // x: impulseX, y: impulseY, z: backVx, w: backVy
-    float4 smShutter[8];     // x: halfChord * cos(angle), y: halfChord * sin(angle), z: capRadiusPx, w: flagsBits
-    float4 smMaskBox[8];     // x: left, y: top, z: right, w: bottom
+    float4 smPosRad[32];     // x: cx, y: cy, z: rBase, w: 3 * max(posSigmaPx, 0)
+    float4 smFwdEnd[32];     // x: capX0, y: capY0, z: capX1, w: capY1
+    float4 smImpBack[32];    // x: impulseX, y: impulseY, z: backVx, w: backVy
+    float4 smShutter[32];    // x: halfChord * cos(angle), y: halfChord * sin(angle), z: capRadiusPx, w: flagsBits
+    float4 smMaskBox[32];    // x: left, y: top, z: right, w: bottom
+    float4 smNextShutter[32];// x: cx + vx, y: cy + vy, z: halfNext * cos(nextAngle), w: halfNext * sin(nextAngle)
 };
 
 RWTexture2D<unorm float> u_fo_mask : register(u0);
@@ -3298,7 +3318,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
         return;
     float2 p = smGeom.xy + (float2((float)dtid.x, (float)dtid.y) + 0.5) * smGeom.z;
     float hit = 0.0;
-    uint n = min(smDims.z, 8u);
+    uint n = min(smDims.z, 32u);
     for (uint i = 0u; i < n; ++i)
     {
         float4 pr = smPosRad[i];
@@ -3362,6 +3382,17 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
             }
         }
 
+        // 3b. Endpoint t+1 oriented shutter-blur capsule (or circular disc when nextStreakLen <= rBase).
+        if ((fbits & 32u) != 0u)
+        {
+            float4 ns = smNextShutter[i];
+            if (SmDist2Seg(p, ns.xy - ns.zw, ns.xy + ns.zw) <= rTot2)
+            {
+                hit = 1.0;
+                break;
+            }
+        }
+
         // 4. Optional dilated maskBox enclosure parity with IsProtectedForTemporalDetail.
         if ((fbits & 16u) != 0u)
         {
@@ -3380,13 +3411,15 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		{
 			uint32_t smDims[4];
 			float smGeom[4];
-			float smPosRad[8][4];
-			float smFwdEnd[8][4];
-			float smImpBack[8][4];
-			float smShutter[8][4];
-			float smMaskBox[8][4];
+			float smPosRad[kMaxTracksHardCap][4];
+			float smFwdEnd[kMaxTracksHardCap][4];
+			float smImpBack[kMaxTracksHardCap][4];
+			float smShutter[kMaxTracksHardCap][4];
+			float smMaskBox[kMaxTracksHardCap][4];
+			float smNextShutter[kMaxTracksHardCap][4];
 		};
-		static_assert(sizeof(SweptMaskCB) == 672, "SweptMaskCB 16-byte aligned single-slot b0 CBV");
+		static_assert(sizeof(SweptMaskCB) == 3104, "SweptMaskCB 16-byte aligned single-slot b0 CBV");
+		static_assert(sizeof(SweptMaskCB) % 16 == 0, "SweptMaskCB 16-byte aligned");
 
 		bool CompareGpuActiveCell(const GpuActiveCell& a, const GpuActiveCell& b)
 		{
@@ -3916,7 +3949,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		s += kFastObjectGpuHlslPart5a;
 		s += kFastObjectGpuHlslPart5b;
 		s += kFastObjectGpuHlslPart5b2;
-		s += kFastObjectGpuHlslPart5c;
+		s += kFastObjectGpuHlslPart5c1;
+		s += kFastObjectGpuHlslPart5c2;
 		s += kFastObjectGpuHlslPart5d;
 		return s;
 	}
@@ -3950,6 +3984,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		out.noiseSigmaEst = gpuRes.noiseSigmaEst;
 		out.madNonZeroSamples = gpuRes.madNonZeroSamples;
 		out.madFellBackToQuant = gpuRes.madFellBackToQuant;
+		out.usedNoiseStandIn = gpuRes.usedNoiseStandIn || gpuRes.madNonZeroSamples > 0u || gpuRes.madFellBackToQuant || gpuRes.madReusedFromPrev;
 		out.abstainReason = gpuRes.abstainReason;
 
 		CameraModel::Rect effPic = in.picture;
@@ -3987,8 +4022,16 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		{
 			// Zero-copy GPU-only SRV mode: cluster compacted active 4x4 GPU cells in O(cellCount) with zero CPU frame planes.
 			const double scale = static_cast<double>(in.sourceScale);
-			const double cellSrcPx = static_cast<double>(kCellSizeHalfPx) * scale;
+			const double cellScale = gpuRes.dormantCoarse ? 2.0 : 1.0;
+			const double effSampleSrcPx = scale * cellScale;
+			const double cellSrcPx = static_cast<double>(kCellSizeHalfPx) * effSampleSrcPx;
+			const double areaToHalfScale = (0.5 * effSampleSrcPx) * (0.5 * effSampleSrcPx);
 			const double maxMinorDiamSrcPx = cfg.maxMinorAxisFrac * static_cast<double>(effPic.Height());
+			const uint32_t* guardGridPtr = (in.guardGridW > 0 && in.guardGridH > 0 && in.guardBlockSrcPx > 0.0)
+				? AcquireCachedGuardGrid(in, static_cast<double>(effPic.Height()), cfg.maxMinorAxisFrac, cfg.enableP8NvofSplit, ws)
+				: nullptr;
+			const bool hasGuardGrid = (guardGridPtr != nullptr);
+			const double invGuardBlock = hasGuardGrid ? (1.0 / in.guardBlockSrcPx) : 0.0;
 			const uint32_t nCells = (std::min)(gpuRes.cellCount, static_cast<uint32_t>(std::size(gpuRes.cells)));	// VPV-FALLBACK none: fixed array bound of GpuReadbackResult::cells
 			std::vector<uint8_t> cellVis(nCells, 0u);
 			ws.candidateScratch.clear();
@@ -4000,6 +4043,12 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				q.push_back(i);
 				cellVis[i] = 1u;
 				double sumW = 0.0, sumWX = 0.0, sumWY = 0.0, peakSnr = 0.0, sumZ = 0.0;
+				uint32_t rawGrowSamples = 0u;
+				bool anyStreakTrig = false;
+				bool nearLarge = false;
+				bool nearAnyObj = false;
+				bool touchedLargeBorder = false;
+				bool touchedP8Split = false;
 				uint32_t minCx = gpuRes.cells[i].CellX(), maxCx = minCx;
 				uint32_t minCy = gpuRes.cells[i].CellY(), maxCy = minCy;
 				size_t head = 0;
@@ -4007,8 +4056,10 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				{
 					const GpuActiveCell& c = gpuRes.cells[q[head++]];
 					const uint32_t cx = c.CellX(), cy = c.CellY();
+					if ((c.Flags() & 2u) != 0u) anyStreakTrig = true;
 					if ((c.Flags() & 8u) != 0u) ++out.subQuadTriggeredCells;
 					if ((c.Flags() & 32u) != 0u) ++out.dirStreakTriggeredCells;
+					rawGrowSamples += (std::max)(1u, (std::min)(c.GrowCount(), 16u));
 					minCx = (std::min)(minCx, cx); maxCx = (std::max)(maxCx, cx);
 					minCy = (std::min)(minCy, cy); maxCy = (std::max)(maxCy, cy);
 					const double wgt = (std::max)(static_cast<double>(c.maxAbsZ), 1e-3);
@@ -4019,6 +4070,16 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 					sumWY += wgt * py;
 					peakSnr = (std::max)(peakSnr, static_cast<double>(c.maxAbsZ));
 					sumZ += static_cast<double>(c.zCell);
+					if (hasGuardGrid)
+					{
+						const int gbx = (std::min)((std::max)(static_cast<int>(std::floor(px * invGuardBlock)), 0), in.guardGridW - 1);
+						const int gby = (std::min)((std::max)(static_cast<int>(std::floor(py * invGuardBlock)), 0), in.guardGridH - 1);
+						const uint32_t gbits = guardGridPtr[static_cast<size_t>(gby) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(gbx)];
+						if ((gbits & GpuGuardBits::kNearLargeObj) != 0u) nearLarge = true;
+						if ((gbits & GpuGuardBits::kNearObjContact) != 0u) nearAnyObj = true;
+						if ((gbits & GpuGuardBits::kLargeObjBorder) != 0u) touchedLargeBorder = true;
+						if ((gbits & GpuGuardBits::kP8Split) != 0u) touchedP8Split = true;
+					}
 					for (uint32_t j = 0; j < nCells; ++j)
 					{
 						if (cellVis[j] != 0u) continue;
@@ -4031,11 +4092,17 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 						}
 					}
 				}
-				if (!(sumW > 0.0) || peakSnr < cfg.seedSigma)
+				const double lumaIntSnr = std::fabs(sumZ) / std::sqrt(static_cast<double>(q.size()));
+				const double effIntSnr = anyStreakTrig
+					? (std::max)(lumaIntSnr, (std::max)(peakSnr, cfg.seedSigma))
+					: (std::max)(peakSnr, lumaIntSnr);
+				if (!(sumW > 0.0) || (peakSnr < cfg.seedSigma && effIntSnr < cfg.seedSigma && !anyStreakTrig))
 					continue;
 				const double centX = sumWX / sumW;
 				const double centY = sumWY / sumW;
-				double mxx = (cellSrcPx * cellSrcPx) / 12.0, myy = mxx, mxy = 0.0;
+				const double meanSamples = (std::min)((std::max)(static_cast<double>(rawGrowSamples) / static_cast<double>(q.size()), 1.0), 16.0);
+				const double baseVar = meanSamples * (effSampleSrcPx * effSampleSrcPx) / 12.0;
+				double mxx = baseVar, myy = baseVar, mxy = 0.0;
 				for (uint32_t idxC : q)
 				{
 					const GpuActiveCell& c = gpuRes.cells[idxC];
@@ -4052,27 +4119,67 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				const double lambda1 = 0.5 * (tr + disc);
 				const double lambda2 = std::fmax(0.0, 0.5 * (tr - disc));
 				const double rEst = 2.0 * std::sqrt(lambda2);
-				if (2.0 * rEst > 2.0 * maxMinorDiamSrcPx)
-					continue;
 				const double lEst = std::sqrt(12.0 * std::fmax(0.0, lambda1 - lambda2));
+				const double areaSrcPx2 = static_cast<double>(rawGrowSamples) * effSampleSrcPx * effSampleSrcPx;
+				const double circularity = ComputeBlobCircularity(areaSrcPx2, lambda1, lambda2, rEst, lEst);
+				CameraModel::Rect bbox;
+				bbox.left = static_cast<int>(std::floor(static_cast<double>(minCx) * cellSrcPx));
+				bbox.top = static_cast<int>(std::floor(static_cast<double>(minCy) * cellSrcPx));
+				bbox.right = static_cast<int>(std::ceil(static_cast<double>(maxCx + 1u) * cellSrcPx));
+				bbox.bottom = static_cast<int>(std::ceil(static_cast<double>(maxCy + 1u) * cellSrcPx));
+				float nvofDx = 0.0f, nvofDy = 0.0f, nvofResSpd = 0.0f;
+				const bool hasNvof = SampleSharedP7FlowAt(in, centX, centY, bbox, nvofDx, nvofDy, nvofResSpd);
+				bool largeNearGated = false;
+				const double minorDiamGateSrcPx = maxMinorDiamSrcPx + 0.5 * effSampleSrcPx;
+				if (2.0 * rEst > minorDiamGateSrcPx)
+				{
+					const double largeMaxDiam = 2.0 * maxMinorDiamSrcPx;
+					const double nvofFloor = LargeBallNvofSpeedFloorPx(in);
+					if (!cfg.enableLargeBallNvofGate ||
+						2.0 * rEst > largeMaxDiam ||
+						circularity < kLargeBallMinCircularity ||
+						!hasNvof ||
+						static_cast<double>(nvofResSpd) < nvofFloor)
+					{
+						continue;
+					}
+					largeNearGated = true;
+				}
 				BlobCandidate blob{};
 				blob.cx = static_cast<float>(centX);
 				blob.cy = static_cast<float>(centY);
-				blob.areaHalfPx = static_cast<float>(q.size() * 4u);
+				blob.areaHalfPx = static_cast<float>(static_cast<double>(rawGrowSamples) * areaToHalfScale);
 				blob.radiusPx = static_cast<float>((std::max)(rEst, 1.0));
 				blob.streakLenPx = static_cast<float>(lEst);
 				blob.streakAngleRad = static_cast<float>(0.5 * std::atan2(2.0 * mxy, diff));
 				blob.peakSnr = static_cast<float>(peakSnr);
-				blob.intSnr = static_cast<float>((std::max)(peakSnr, std::fabs(sumZ)));
-				blob.lumaIntSnr = blob.intSnr;
-				blob.polarity = (sumZ >= 0.0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1);
-				blob.samplePitchPx = in.sourceScale;
-				blob.circularity = static_cast<float>(ComputeBlobCircularity(
-					static_cast<double>(blob.areaHalfPx) * scale * scale, lambda1, lambda2, rEst, lEst));
-				blob.maskBox.left = static_cast<int>(minCx * static_cast<uint32_t>(kCellSizeHalfPx) * scale);
-				blob.maskBox.top = static_cast<int>(minCy * static_cast<uint32_t>(kCellSizeHalfPx) * scale);
-				blob.maskBox.right = static_cast<int>((maxCx + 1u) * static_cast<uint32_t>(kCellSizeHalfPx) * scale);
-				blob.maskBox.bottom = static_cast<int>((maxCy + 1u) * static_cast<uint32_t>(kCellSizeHalfPx) * scale);
+				blob.intSnr = static_cast<float>(effIntSnr);
+				blob.lumaIntSnr = static_cast<float>(lumaIntSnr);
+				blob.polarity = (lumaIntSnr >= cfg.growSigma) ? ((sumZ >= 0.0) ? static_cast<int8_t>(1) : static_cast<int8_t>(-1)) : static_cast<int8_t>(0);
+				blob.hasChroma = gpuRes.chromaUsed;
+				blob.nearLargeObject = nearLarge;
+				blob.nearObjectContact = nearLarge || nearAnyObj;
+				blob.samplePitchPx = static_cast<float>(effSampleSrcPx);
+				blob.circularity = static_cast<float>(circularity);
+				blob.nvofDispX = nvofDx;
+				blob.nvofDispY = nvofDy;
+				blob.nvofResSpeedPx = nvofResSpd;
+				blob.hasNvofVector = hasNvof;
+				blob.largeNearBallGated = largeNearGated;
+				blob.recoveredFromP8Split = touchedP8Split || touchedLargeBorder;
+				if (blob.recoveredFromP8Split)
+					++out.p8SplitRecoveries;
+				if (largeNearGated)
+					++out.largeBallNvofAccepted;
+				if (hasGuardGrid)
+				{
+					const int cgbx = (std::min)((std::max)(static_cast<int>(std::floor(centX * invGuardBlock)), 0), in.guardGridW - 1);
+					const int cgby = (std::min)((std::max)(static_cast<int>(std::floor(centY * invGuardBlock)), 0), in.guardGridH - 1);
+					const uint32_t cgbits = guardGridPtr[static_cast<size_t>(cgby) * static_cast<size_t>(in.guardGridW) + static_cast<size_t>(cgbx)];
+					blob.overlapsOverlay = (cgbits & GpuGuardBits::kOverlay) != 0u;
+					blob.overlapsWater = (cgbits & GpuGuardBits::kWater) != 0u;
+				}
+				blob.maskBox = bbox;
 				ws.candidateScratch.push_back(blob);
 			}
 			std::sort(ws.candidateScratch.begin(), ws.candidateScratch.end(), CompareBlobBySnr);
@@ -5395,7 +5502,10 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		bool enabled,
 		bool writeCellGrid,
 		uint32_t compactCapacity,
-		uint32_t activeTileBufCap)
+		uint32_t activeTileBufCap,
+		int sweptMaskActiveWidth,
+		int sweptMaskActiveHeight,
+		int sweptMaskCellPx)
 	{
 		if (!enabled || width <= 0 || height <= 0)
 			return 0;
@@ -5413,7 +5523,15 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		const size_t tileBufBytes = (activeTileBufCap > 0u)
 			? (static_cast<size_t>(std::min<uint32_t>(activeTileBufCap, kMaxActiveTilesHardCap)) * sizeof(GpuActiveTile))
 			: 0u;
-		return zMapBytes + cellGridBytes + compactBytes + stagingBytes + noiseBufBytes + cbBytes + tileBufBytes;
+		size_t sweptMaskBytes = 0u;
+		if (sweptMaskActiveWidth > 0 && sweptMaskActiveHeight > 0)
+		{
+			const int effCellPx = (sweptMaskCellPx > 0) ? sweptMaskCellPx : 16;
+			const size_t smW = static_cast<size_t>((sweptMaskActiveWidth + effCellPx - 1) / effCellPx);
+			const size_t smH = static_cast<size_t>((sweptMaskActiveHeight + effCellPx - 1) / effCellPx);
+			sweptMaskBytes = smW * smH + sizeof(SweptMaskCB);
+		}
+		return zMapBytes + cellGridBytes + compactBytes + stagingBytes + noiseBufBytes + cbBytes + tileBufBytes + sweptMaskBytes;
 	}
 
 #ifdef _WIN32
@@ -5451,6 +5569,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			bool activeTilesCapped = false;
 			bool madReused = false;
 			bool madWasComputed = false;
+			bool usedNoiseStandIn = false;
+			uint32_t evaluatedCells = 0u;
 			uint64_t madEpoch = 0;
 			uint32_t madNonZeroUsed = 0u;
 			bool madHadChroma = false;
@@ -5560,6 +5680,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		uint64_t madLastSubmittedFrameIndex = 0;
 		bool madHasSubmittedFrame = false;
 		uint32_t madLastActiveCells = 0u;
+		uint32_t madLastEvalCells = 0u;
 		uint64_t madEpoch = 0;
 		uint32_t framesSinceMad = 0u;
 		uint32_t madReuseCount = 0u;
@@ -5579,6 +5700,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			madPic = CameraModel::Rect{};
 			madHasSubmittedFrame = false;
 			madLastActiveCells = 0u;
+			madLastEvalCells = 0u;
 			framesSinceMad = 0u;
 		}
 
@@ -6703,12 +6825,6 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			baseDiffVarLuma = std::fmax(static_cast<double>(impl_->madDiffVarY), twoSigmaQ2);
 			baseDiffVarCb = wantMadChroma ? std::fmax(static_cast<double>(impl_->madDiffVarCb), twoSigmaQ2) : baseDiffVarCb;
 			baseDiffVarCr = wantMadChroma ? std::fmax(static_cast<double>(impl_->madDiffVarCr), twoSigmaQ2) : baseDiffVarCr;
-			++impl_->framesSinceMad;
-			++impl_->madReuseCount;
-		}
-		else if (needMadLuma)
-		{
-			impl_->framesSinceMad = 0u;
 		}
 
 		const bool enableDirStreak = cfg.enableDirectionalStreakFilter && !in.dormantCoarseMode;
@@ -6874,6 +6990,15 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 
 		// Pass 0: Clear counter header + publish baseline noise (or run 3-SM parallel stratified Camera-block MAD).
 		const bool runPass0Mad = needMadLuma && !(wantTileOnlyActive && dispatchedTileCount == 0u);
+		if (reuseSteadyMad)
+		{
+			++impl_->framesSinceMad;
+			++impl_->madReuseCount;
+		}
+		else if (runPass0Mad)
+		{
+			impl_->framesSinceMad = 0u;
+		}
 		ID3D11UnorderedAccessView* uavs0[4] = { nullptr, nullptr, impl_->compactUav.Get(), impl_->noiseUav.Get() };
 		if (runPass0Mad)
 		{
@@ -7083,6 +7208,24 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		slot.activeTilesCapped = activeTilesCapped;
 		slot.madReused = reuseSteadyMad;
 		slot.madWasComputed = runPass0Mad;
+		slot.usedNoiseStandIn = wantMadLuma;
+		uint32_t evaluatedCells = outCellW * outCellH;
+		if (wantTileOnlyActive)
+		{
+			evaluatedCells = 0u;
+			for (uint32_t ti = 0u; ti < dispatchedTileCount; ++ti)
+			{
+				const uint32_t tx = impl_->tileDedupScratch[ti].originX;
+				const uint32_t ty = impl_->tileDedupScratch[ti].originY;
+				const uint32_t cx0 = tx / static_cast<uint32_t>(kCellSizeHalfPx);
+				const uint32_t cy0 = ty / static_cast<uint32_t>(kCellSizeHalfPx);
+				const uint32_t cx1 = (std::min)(outCellW, (tx + static_cast<uint32_t>(kActiveTileSamples) + static_cast<uint32_t>(kCellSizeHalfPx) - 1u) / static_cast<uint32_t>(kCellSizeHalfPx));
+				const uint32_t cy1 = (std::min)(outCellH, (ty + static_cast<uint32_t>(kActiveTileSamples) + static_cast<uint32_t>(kCellSizeHalfPx) - 1u) / static_cast<uint32_t>(kCellSizeHalfPx));
+				if (cx1 > cx0 && cy1 > cy0)
+					evaluatedCells += (cx1 - cx0) * (cy1 - cy0);
+			}
+		}
+		slot.evaluatedCells = evaluatedCells;
 		slot.madEpoch = impl_->madEpoch;
 		slot.madNonZeroUsed = reuseSteadyMad ? impl_->madNonZero : 0u;
 		slot.madHadChroma = needMadChroma;
@@ -7170,6 +7313,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		out.madNonZeroSamples = slot.madReused ? slot.madNonZeroUsed : (nrec.flagsGrow & 0x7FFFFFFFu);
 		out.madFellBackToQuant = slot.madReused ? false : ((nrec.flagsGrow & 0x80000000u) != 0u);
 		out.madReusedFromPrev = slot.madReused;
+		out.usedNoiseStandIn = slot.usedNoiseStandIn;
 		out.stagingDropsSinceLast = impl_->stagingDropsSinceLast;
 		out.stagingDropped = (impl_->stagingDropsSinceLast > 0u);
 		impl_->stagingDropsSinceLast = 0u;
@@ -7244,7 +7388,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				impl_->madBitDepth = slot.madBitDepth;
 				impl_->madScale = slot.madScale;
 				impl_->madLastFrameIndex = slot.frameIndex;
-				impl_->madLastActiveCells = totalActive;
+				if (slot.evaluatedCells > 0u)
+				{
+					impl_->madLastActiveCells = totalActive;
+					impl_->madLastEvalCells = slot.evaluatedCells;
+				}
 				impl_->madWarm = true;
 			}
 			else
@@ -7254,19 +7402,37 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		}
 		else if (slot.madReused && slot.madEpoch == impl_->madEpoch)
 		{
-			// M6-1: Auto-invalidate cached MAD immediately on overflow OR >2x active-cell spike above
-			// the derived 2 * kCellSizeHalfPx (8-cell) quiet-noise floor so exposure/AGC shifts recover
-			// on the very next frame (and rising ramps refresh before overflowing!).
+			// M6-1: Auto-invalidate cached MAD immediately on overflow OR >2x evaluated-density active-cell
+			// spike above the derived 2 * kCellSizeHalfPx (8-cell) quiet-noise floor so exposure/AGC shifts
+			// recover on the very next frame without false spikes across tile-only <-> full-frame switches.
 			constexpr uint32_t kMinSpikeCells = 2u * static_cast<uint32_t>(kCellSizeHalfPx);
-			const bool activeSpike = willOverflow ||
-				(totalActive > kMinSpikeCells && totalActive > 2u * impl_->madLastActiveCells);
+			bool activeSpike = willOverflow;
+			if (!activeSpike && slot.evaluatedCells > 0u && totalActive > kMinSpikeCells)
+			{
+				if (impl_->madLastEvalCells > 0u)
+				{
+					const uint32_t effPrevActive = (slot.evaluatedCells > impl_->madLastEvalCells)
+						? (std::max)(impl_->madLastActiveCells, 1u)
+						: impl_->madLastActiveCells;
+					activeSpike = (static_cast<uint64_t>(totalActive) * static_cast<uint64_t>(impl_->madLastEvalCells) >
+						2ull * static_cast<uint64_t>(effPrevActive) * static_cast<uint64_t>(slot.evaluatedCells));
+				}
+				else
+				{
+					activeSpike = (totalActive > 2u * impl_->madLastActiveCells);
+				}
+			}
 			if (activeSpike)
 			{
 				impl_->ResetMadState();
 			}
 			else
 			{
-				impl_->madLastActiveCells = totalActive;
+				if (slot.evaluatedCells > 0u)
+				{
+					impl_->madLastActiveCells = totalActive;
+					impl_->madLastEvalCells = slot.evaluatedCells;
+				}
 				impl_->madLastFrameIndex = slot.frameIndex;
 			}
 		}
@@ -7348,6 +7514,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 	{
 		out.Clear();
 		out.frameIndex = frameIndex;
+		if (impl_ && impl_->pending > 0)
+		{
+			SetFailure(GpuFailure::InvalidInput, "FastObjectGpu::RunSync requires PendingCount() == 0; collect in-flight Submit slots first");
+			return false;
+		}
 		if (cfg.originalPathway)
 		{
 			lastFailure_ = GpuFailure::None;
@@ -7475,8 +7646,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			return false;
 		}
 
-		// Collect up to 8 highest-confidence protectable tracks (Valid, Predicted, Uncertain, Coasting; never Clutter).
-		int picked[8] = {};
+		// Collect up to kMaxTracksHardCap (32) protectable tracks (Valid, Predicted, Uncertain, Coasting; never Clutter).
+		int picked[kMaxTracksHardCap] = {};
 		uint32_t pickedCount = 0u;
 		if (in.tracks != nullptr && in.tracks->hasFrame && in.tracks->count > 0u)
 		{
@@ -7490,18 +7661,9 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 					continue;
 				if (trk.hasImpulse && (!std::isfinite(trk.impulseX) || !std::isfinite(trk.impulseY)))
 					continue;
-				if (pickedCount < 8u)
+				if (pickedCount < kMaxTracksHardCap)
 				{
 					picked[pickedCount++] = static_cast<int>(i);
-				}
-				else
-				{
-					uint32_t worst = 0u;
-					for (uint32_t k = 1u; k < pickedCount; ++k)
-						if (in.tracks->tracks[picked[k]].confidence < in.tracks->tracks[picked[worst]].confidence)
-							worst = k;
-					if (trk.confidence > in.tracks->tracks[picked[worst]].confidence)
-						picked[worst] = static_cast<int>(i);
 				}
 			}
 		}
@@ -7588,6 +7750,11 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			const bool hasBack = trk.hasBackVector && std::isfinite(trk.backVx) && std::isfinite(trk.backVy);
 			const bool hasStreak = std::isfinite(trk.streakLenPx) && trk.streakLenPx > rBase && std::isfinite(trk.streakAngleRad);
 			const bool hasBox = !trk.maskBox.Empty();
+			const bool hasNextStreak = trk.hasNextStreak && IsMeasuredValid(trk) &&
+				std::isfinite(trk.vx) && std::isfinite(trk.vy);
+			const bool hasNextChord = hasNextStreak &&
+				std::isfinite(trk.nextStreakLenPx) && trk.nextStreakLenPx > rBase &&
+				std::isfinite(trk.nextStreakAngleRad);
 
 			uint32_t fbits = 0u;
 			if (hasCap) fbits |= 1u;
@@ -7595,6 +7762,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 			if (hasBack) fbits |= 4u;
 			if (hasStreak) fbits |= 8u;
 			if (hasBox) fbits |= 16u;
+			if (hasNextStreak) fbits |= 32u;
 
 			cb.smPosRad[k][0] = trk.cx;
 			cb.smPosRad[k][1] = trk.cy;
@@ -7633,6 +7801,15 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				cb.smMaskBox[k][1] = static_cast<float>(trk.maskBox.top);
 				cb.smMaskBox[k][2] = static_cast<float>(trk.maskBox.right);
 				cb.smMaskBox[k][3] = static_cast<float>(trk.maskBox.bottom);
+			}
+
+			if (hasNextStreak)
+			{
+				const float halfNext = hasNextChord ? (0.5f * trk.nextStreakLenPx) : 0.0f;
+				cb.smNextShutter[k][0] = trk.cx + trk.vx;
+				cb.smNextShutter[k][1] = trk.cy + trk.vy;
+				cb.smNextShutter[k][2] = hasNextChord ? (halfNext * std::cos(trk.nextStreakAngleRad)) : 0.0f;
+				cb.smNextShutter[k][3] = hasNextChord ? (halfNext * std::sin(trk.nextStreakAngleRad)) : 0.0f;
 			}
 		}
 
@@ -7810,7 +7987,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		int guardW = 0, guardH = 0;
 		std::vector<uint32_t> guardScratch;
 
-		void ResetRingOccupancy()
+		void ResetLumaRingOccupancy()
 		{
 			for (int i = 0; i < kLumaRingSlots; ++i)
 			{
@@ -7818,6 +7995,10 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				ringLastUse[i] = 0u;
 				ringValid[i] = false;
 			}
+		}
+
+		void ResetChromaRingOccupancy()
+		{
 			for (int i = 0; i < kChromaRingSlots; ++i)
 			{
 				chromaRingSeq[i] = 0u;
@@ -7826,8 +8007,15 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				chromaRingValid[i] = false;
 				chromaStageSeq[i] = 0u;
 				chromaStageLastUse[i] = 0u;
+				chromaStageNeutral[i] = 32768.0f / 65535.0f;
 				chromaStageValid[i] = false;
 			}
+		}
+
+		void ResetRingOccupancy()
+		{
+			ResetLumaRingOccupancy();
+			ResetChromaRingOccupancy();
 			ringUseCounter = 0u;
 		}
 
@@ -7868,7 +8056,7 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 				ringTexLuma[i].Reset();
 			}
 			ringW = ringH = 0;
-			ResetRingOccupancy();
+			ResetLumaRingOccupancy();
 		}
 
 		void ReleaseLegacyTriplet()
@@ -8637,7 +8825,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		int existingCw = 0, existingCh = 0;
 		float existingNeutral = neutral;
 		if (LookupChromaRingSrv(seq, outSrv, existingCw, existingCh, existingNeutral) &&
-			existingCw == cw && existingCh == ch)
+			existingCw == cw && existingCh == ch &&
+			std::fabs(existingNeutral - neutral) <= 1e-6f)
 		{
 			return true;
 		}
@@ -8703,6 +8892,8 @@ void CSBuildFastObjectSweptMask(uint3 dtid : SV_DispatchThreadID)
 		{
 			if (impl_->chromaStageValid[i] && impl_->chromaStageSeq[i] == seq &&
 				impl_->chromaStageW[i] == mipW && impl_->chromaStageH[i] == mipH &&
+				impl_->chromaStageFmt[i] == fmt && impl_->chromaStageEnc[i] == enc &&
+				std::fabs(impl_->chromaStageNeutral[i] - outNeutral) <= 1e-6f &&
 				impl_->chromaStageTex[i])
 			{
 				impl_->chromaStageLastUse[i] = ++impl_->ringUseCounter;

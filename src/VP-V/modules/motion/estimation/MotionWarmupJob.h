@@ -8,7 +8,9 @@
 #include <VP-V/modules/motion/consumers/FrameInterpolator.h>
 #include <VP-V/modules/motion/consumers/RenderedWarp.h>
 #include <VP-V/modules/motion/estimation/MotionWarmup.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/ShaderCompileCounter.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/modules/motion/consumers/OcclusionMaskHook.h>
 #include <VP-V/modules/output/dither/OutputEncodingRepair.h>
 
@@ -260,6 +262,8 @@ namespace VpMotionWarmup
 		// shaders are serialized (pl_cache_save of the job's private cache) into `blob` for the render thread to adopt.
 		bool Compile(std::vector<uint8_t>& blob)
 		{
+			VpSkeleton::VramUsers::SuppressThreadScope vramSuppress;
+			GpuAttribution::SuppressThreadScope attrSuppress;
 			if (Cancelled())
 				return false;
 			struct PrivateCache
@@ -907,7 +911,8 @@ namespace VpMotionWarmup
 		}
 
 		// Ready only AFTER the render thread adopted the worker's blob (Adopt), so an engagement never runs before the shaders are
-		// in the shared cache. A completed key whose blob is not adopted yet (also across a worker Invalidate(false)) is Pending.
+		// in the shared cache. A completed key whose blob is not adopted yet is Pending (EnterOriginalPathway clears completed
+		// via Invalidate(true) alongside published->blobs and adopted so keys are not stranded in Pending).
 		Status Lookup(const std::string& key) const
 		{
 			if (adopted.count(key) > 0)

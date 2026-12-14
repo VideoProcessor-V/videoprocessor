@@ -502,7 +502,8 @@ namespace FastObjects
 			if (camValid)
 			{
 				double ox = 0.0, oy = 0.0;
-				CameraModel::Apply(cumCam, mappedX - picCx, mappedY - picCy, &ox, &oy);
+				if (!ApplyHomographyGuarded(cumCam, mappedX - picCx, mappedY - picCy, ox, oy))
+					continue;
 				mappedX = ox + picCx;
 				mappedY = oy + picCy;
 			}
@@ -530,12 +531,13 @@ namespace FastObjects
 					{
 						// Busy-scene P7 wake: require observed displacement to agree with the cluster's own P7 optical-flow
 						// residual velocity in BOTH direction (within 60 deg, cos >= kP8AngleSplitCos = 0.5) AND speed magnitude
-						// (within [0.5, 2.0]x of |resV|, rejecting cross-cluster hops between unrelated slow outliers).
+						// (within [0.5, 2.0]x of stepRatio * |resV|, rejecting cross-cluster hops between unrelated slow outliers).
+						const double stepRatio = (dtSec > 1e-6) ? std::fmax(1.0, effDt / dtSec) : 1.0;
 						const double curVx = static_cast<double>(cur.resVx);
 						const double curVy = static_cast<double>(cur.resVy);
 						const double curSpd = std::hypot(curVx, curVy);
 						if (!(curSpd > 0.0) || (dx * curVx + dy * curVy) < kP8AngleSplitCos * dist * curSpd ||
-							dist < 0.5 * curSpd || dist > 2.0 * curSpd)
+							dist < 0.5 * stepRatio * curSpd || dist > 2.0 * stepRatio * curSpd)
 							continue;
 						if (prev.fromP7)
 						{
@@ -543,7 +545,7 @@ namespace FastObjects
 							const double prevVy = static_cast<double>(prev.resVy);
 							const double prevSpd = std::hypot(prevVx, prevVy);
 							if (!(prevSpd > 0.0) || (dx * prevVx + dy * prevVy) < kP8AngleSplitCos * dist * prevSpd ||
-								dist < 0.5 * prevSpd || dist > 2.0 * prevSpd)
+								dist < 0.5 * stepRatio * prevSpd || dist > 2.0 * stepRatio * prevSpd)
 								continue;
 						}
 					}
@@ -835,12 +837,32 @@ namespace FastObjects
 					for (int hx = x0; hx < x1; ++hx)
 					{
 						const size_t idx = static_cast<size_t>(hy) * static_cast<size_t>(q4In.width) + static_cast<size_t>(hx);
+						if (idx < q4Ws_.sampleMask.size())
+						{
+							const uint8_t sm = q4Ws_.sampleMask[idx];
+							if ((sm & 1u) == 0u || (sm & 0x38u) != 0u)
+								continue;
+						}
 						const float zVal = q4Ws_.zMapY[idx];
 						const float absZ = std::fabs(zVal);
 						if (absZ < static_cast<float>(kIsolatedWakeSigma))
 							continue;
 						const float sx = (static_cast<float>(hx) + 0.5f) * q4Scale;
 						const float sy = (static_cast<float>(hy) + 0.5f) * q4Scale;
+						bool insideEmittedBlob = false;
+						for (uint32_t b = 0u; b < outStageA.blobCount; ++b)
+						{
+							const CameraModel::Rect& mb = outStageA.blobs[b].maskBox;
+							if (!mb.Empty() &&
+								sx >= static_cast<float>(mb.left) && sx < static_cast<float>(mb.right) &&
+								sy >= static_cast<float>(mb.top) && sy < static_cast<float>(mb.bottom))
+							{
+								insideEmittedBlob = true;
+								break;
+							}
+						}
+						if (insideEmittedBlob)
+							continue;
 						if (cfg.enableHotspotAutoMask && trajectory_.IsPointHotspotSuppressed(sx, sy, pic))
 							continue;
 						++peakCount;
@@ -891,6 +913,16 @@ namespace FastObjects
 		if (CheckFastOffGate(cfg, nullptr))
 		{
 			outPlan.action = GpuDispatchAction::SkipOff;
+			return outPlan.action;
+		}
+
+		if (in.residual.sceneDiscontinuity || !in.pairVectorsValid ||
+			(hasResyncGeneration_ && in.resyncGeneration != lastResyncGeneration_) ||
+			(hasLastPushedFrame_ && in.frameIndex <= lastPushedFrame_))
+		{
+			gpuIn.dormantCoarseMode = false;
+			gpuIn.forceLumaOnly = false;
+			outPlan.action = GpuDispatchAction::ActiveFullFrame;
 			return outPlan.action;
 		}
 
@@ -976,19 +1008,32 @@ namespace FastObjects
 
 		auto addRegionTiles = [&](float cxSrc, float cySrc, float padSrc, uint32_t priority, bool wantChroma)
 		{
+			if (!CameraModel::IsFiniteBits(cxSrc) || !CameraModel::IsFiniteBits(cySrc) ||
+				!CameraModel::IsFiniteBits(padSrc) || !(padSrc >= 0.0f))
+			{
+				return;
+			}
 			const float xMinW = (cxSrc - padSrc) * invScale;
 			const float xMaxW = (cxSrc + padSrc) * invScale;
 			const float yMinW = (cySrc - padSrc) * invScale;
 			const float yMaxW = (cySrc + padSrc) * invScale;
-			if (xMaxW < 0.0f || yMaxW < 0.0f ||
-				xMinW >= static_cast<float>(gpuIn.width) || yMinW >= static_cast<float>(gpuIn.height))
+			const float maxW = static_cast<float>(gpuIn.width - 1);
+			const float maxH = static_cast<float>(gpuIn.height - 1);
+			if (!CameraModel::IsFiniteBits(xMinW) || !CameraModel::IsFiniteBits(xMaxW) ||
+				!CameraModel::IsFiniteBits(yMinW) || !CameraModel::IsFiniteBits(yMaxW) ||
+				!(xMaxW >= 0.0f && yMaxW >= 0.0f &&
+				  xMinW < static_cast<float>(gpuIn.width) && yMinW < static_cast<float>(gpuIn.height)))
 			{
 				return;
 			}
-			const int tx0 = std::max(0, static_cast<int>(std::floor(xMinW)) / kActiveTileSamples);
-			const int tx1 = std::min((gpuIn.width - 1) / kActiveTileSamples, std::max(0, static_cast<int>(std::floor(xMaxW)) / kActiveTileSamples));
-			const int ty0 = std::max(0, static_cast<int>(std::floor(yMinW)) / kActiveTileSamples);
-			const int ty1 = std::min((gpuIn.height - 1) / kActiveTileSamples, std::max(0, static_cast<int>(std::floor(yMaxW)) / kActiveTileSamples));
+			const int cx0 = static_cast<int>(std::floor(std::fmin(std::fmax(xMinW, 0.0f), maxW)));
+			const int cx1 = static_cast<int>(std::floor(std::fmin(std::fmax(xMaxW, 0.0f), maxW)));
+			const int cy0 = static_cast<int>(std::floor(std::fmin(std::fmax(yMinW, 0.0f), maxH)));
+			const int cy1 = static_cast<int>(std::floor(std::fmin(std::fmax(yMaxW, 0.0f), maxH)));
+			const int tx0 = cx0 / kActiveTileSamples;
+			const int tx1 = cx1 / kActiveTileSamples;
+			const int ty0 = cy0 / kActiveTileSamples;
+			const int ty1 = cy1 / kActiveTileSamples;
 			for (int ty = ty0; ty <= ty1; ++ty)
 			{
 				for (int tx = tx0; tx <= tx1; ++tx)
@@ -1534,9 +1579,12 @@ namespace FastObjects
 		stageA.usedCameraFallback = stageA.usedCameraFallback || usedCamFallback;
 		if (outStageA)
 			*outStageA = stageA;
+		const bool dormantWakeAlreadyEvaluated =
+			wasDormant && !wokeFromDormantByScout && dormantP7ScoutUsed && dormantQ4Heartbeat;
 		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier,
 			wasDormant && !wokeFromDormantByScout,
-			sharedUnusable, 0u, dormantP7ScoutUsed, dormantQ4Heartbeat, wokeFromDormantByScout, nullptr);
+			sharedUnusable, 0u, dormantP7ScoutUsed, dormantQ4Heartbeat, wokeFromDormantByScout, nullptr,
+			dormantWakeAlreadyEvaluated, nullptr, 0u);
 	}
 
 	bool FastObjectTracker::PushFrameFromGpu(const Config& cfg, const TrackerFrameInput& in, const GpuReadbackResult& gpuCells,
@@ -1588,20 +1636,20 @@ namespace FastObjects
 
 		bool dormantP7ScoutUsed = false;
 		bool p7Wake = false;
+		DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+		uint32_t p7Count = 0u;
 		if (wasDormant)
 		{
 			AdvanceDormantScoutCam(in.frameIndex, effResidual);
 			const bool hasP7 = cfg.enableDormantP7Scout &&
 				effResidual.p7BlockResX != nullptr && effResidual.p7BlockResY != nullptr &&
 				effResidual.p7GridW > 0 && effResidual.p7GridH > 0;
-			// H4-B: Mirror PushFrame's 2-frame P7 wake decision when ConfigureGpuInput dispatched Active GPU cells
-			// (!gpuCells.dormantCoarse) so valid 4-5.9 sigma small balls are never discarded by PostStageA.
-			if (hasP7 && !gpuCells.dormantCoarse)
+			// H4-B: Mirror PushFrame's 2-frame P7 wake decision on both Active and coarse Q4 heartbeat frames.
+			if (hasP7)
 			{
 				dormantP7ScoutUsed = true;
-				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
 				uint32_t p7TotalFound = 0u;
-				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
+				p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
 				p7Wake = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
 					p7Clusters, p7Count, p7TotalFound);
 				if (p7Wake)
@@ -1620,7 +1668,8 @@ namespace FastObjects
 		const bool dormantQ4 = wasDormant && !p7Wake && gpuCells.dormantCoarse;
 		return PostStageA(cfg, in, effResidual, stageA, stageAOk, activeTier,
 			wasDormant && !p7Wake,
-			sharedUnusable, lag, dormantP7ScoutUsed, dormantQ4, p7Wake, &tileMeta);
+			sharedUnusable, lag, dormantP7ScoutUsed, dormantQ4, p7Wake, &tileMeta,
+			false, (!p7Wake && p7Count > 0u) ? p7Clusters : nullptr, (!p7Wake) ? p7Count : 0u);
 	}
 
 	bool FastObjectTracker::PushPreExtractedBlobs(const Config& cfg, const TrackerFrameInput& in, const ResidualOutput& stageA,
@@ -1650,6 +1699,8 @@ namespace FastObjects
 		effStageA.usedNoiseStandIn = effResidual.grainVarMap == nullptr && effResidual.uniformGrainSigma < 0.0 && cfg.evaluationNoiseStandIn;
 		bool p7Wake = justWokeFromP7Scout;
 		bool dormantP7ScoutUsed = justWokeFromP7Scout;
+		DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
+		uint32_t p7Count = 0u;
 		if (wasDormant)
 		{
 			AdvanceDormantScoutCam(in.frameIndex, effResidual);
@@ -1658,9 +1709,8 @@ namespace FastObjects
 				effResidual.p7GridW > 0 && effResidual.p7GridH > 0)
 			{
 				dormantP7ScoutUsed = true;
-				DormantScoutCandidate p7Clusters[kMaxDormantScoutClusters];
 				uint32_t p7TotalFound = 0u;
-				const uint32_t p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
+				p7Count = ScoutP7OutlierClusters(cfg, effResidual, p7Clusters, kMaxDormantScoutClusters, &p7TotalFound);
 				p7Wake = ShouldWakeFromP7Scout(cfg, in.frameIndex, in.timestampSec, effResidual, in.dtFromPrevSec,
 					p7Clusters, p7Count, p7TotalFound);
 				if (p7Wake)
@@ -1671,7 +1721,8 @@ namespace FastObjects
 		}
 		return PostStageA(cfg, in, effResidual, effStageA, ok, activeTier,
 			wasDormant && !p7Wake,
-			sharedUnusable, lagFrames, dormantP7ScoutUsed, wasDormant && !p7Wake && dormantQ4Heartbeat, p7Wake, gpuTileMeta);
+			sharedUnusable, lagFrames, dormantP7ScoutUsed, wasDormant && !p7Wake && dormantQ4Heartbeat, p7Wake, gpuTileMeta,
+			false, (!p7Wake && p7Count > 0u) ? p7Clusters : nullptr, (!p7Wake) ? p7Count : 0u);
 	}
 
 	bool FastObjectTracker::PostStageA(const Config& cfg, const TrackerFrameInput& in, const ResidualInput& effResidual,
@@ -1679,7 +1730,10 @@ namespace FastObjects
 		bool sharedCameraUnusable, uint32_t lagFrames,
 		bool dormantP7ScoutUsed, bool dormantQ4Heartbeat,
 		bool justWokeFromScout,
-		const TileDispatchSummary* gpuTileMeta)
+		const TileDispatchSummary* gpuTileMeta,
+		bool dormantWakeAlreadyEvaluated,
+		const DormantScoutCandidate* fallbackP7Clusters,
+		uint32_t fallbackP7Count)
 	{
 		NotePushed(in.frameIndex);
 
@@ -1810,7 +1864,7 @@ namespace FastObjects
 		{
 			// When PushFrame already ran Hybrid P7 + Q4 heartbeat and kept Dormant asleep (including updating
 			// dormantScoutPrev_), avoid re-running the wake check or overwriting dormantScoutPrev_ a second time.
-			if (dormantP7ScoutUsed && dormantQ4Heartbeat)
+			if (dormantWakeAlreadyEvaluated)
 			{
 				++quietFrames_;
 				currentMode_ = SchedulerMode::Dormant;
@@ -1844,6 +1898,8 @@ namespace FastObjects
 
 			if (curCount > 0u)
 				StoreDormantScoutPrev(in.frameIndex, in.timestampSec, curCands, curCount);
+			else if (fallbackP7Clusters != nullptr && fallbackP7Count > 0u)
+				StoreDormantScoutPrev(in.frameIndex, in.timestampSec, fallbackP7Clusters, fallbackP7Count);
 			else if (hasDormantScoutPrev_ && in.frameIndex > dormantScoutPrevFrame_ + kDormantHeartbeatMaxFrames)
 				ClearDormantScoutPrev();
 
@@ -2287,8 +2343,6 @@ namespace FastObjects
 
 	bool FastObjectAsyncWorker::TryWaitForResolvedTrackSet(uint64_t frameIndex, uint32_t maxWaitUs, FastObjectTrackSet& outTrackSet) const
 	{
-		if (frameIndex == 0u)
-			return false;
 		std::unique_lock<std::mutex> lk(mtx_);
 		auto findResolved = [&]() -> bool
 		{
@@ -2310,7 +2364,7 @@ namespace FastObjects
 
 		auto isPending = [&]() -> bool
 		{
-			if (processing_ && processingResolveTarget_ == frameIndex)
+			if (processing_ && processingHasResolveTarget_ && processingResolveTarget_ == frameIndex)
 				return true;
 			for (size_t k = 0; k < qCount_; ++k)
 			{
@@ -2343,10 +2397,26 @@ namespace FastObjects
 		GpuResidualInput& gpuIn,
 		GpuDispatchPlan& outPlan) const
 	{
-		// HIGH-3: Never plan ActiveTileOnly / ScoutP7OnlyNoGpu from pre-reset tracker state while a reset is queued or executing.
+		// HIGH-3 / FO-15: Never plan ActiveTileOnly / ScoutP7OnlyNoGpu from pre-reset tracker state while a reset,
+		// scene discontinuity, invalid pair, or resync-generation change is queued or executing.
 		{
 			std::lock_guard<std::mutex> lk(mtx_);
-			if (resetSceneRequested_ || resetSessionRequested_ || resetInProgress_)
+			bool forceFullFrame = resetSceneRequested_ || resetSessionRequested_ || resetInProgress_ ||
+				(processing_ && (processingSceneReset_ || processingResyncGen_ != in.resyncGeneration));
+			if (!forceFullFrame)
+			{
+				for (size_t k = 0; k < qCount_; ++k)
+				{
+					const AsyncStageBJob& j = queue_[(qHead_ + k) % kQueueCapacity];
+					if (j.sceneDiscontinuity || !j.pairVectorsValid || !(j.dtFromPrevSec > 0.0) ||
+						j.resyncGeneration != in.resyncGeneration)
+					{
+						forceFullFrame = true;
+						break;
+					}
+				}
+			}
+			if (forceFullFrame)
 			{
 				outPlan = GpuDispatchPlan{};
 				gpuIn.dormantCoarseMode = false;
@@ -2469,7 +2539,10 @@ namespace FastObjects
 					--qCount_;
 					hasJob = true;
 					processing_ = true;
-					processingResolveTarget_ = job.doResolve ? job.resolveTargetFrameIndex : 0u;
+					processingHasResolveTarget_ = job.doResolve;
+					processingResolveTarget_ = job.resolveTargetFrameIndex;
+					processingSceneReset_ = job.sceneDiscontinuity || !job.pairVectorsValid || !(job.dtFromPrevSec > 0.0);
+					processingResyncGen_ = job.resyncGeneration;
 				}
 			}
 
@@ -2581,7 +2654,7 @@ namespace FastObjects
 						TrackerRefinePlanes refinePlanes;
 						const TrackerRefinePlanes* refinePtr = nullptr;
 						if (!job.causalTwoBack && job.stageAOk && !job.dormantP7ScoutNoGpu &&
-							hasU16Pair && job.resolveTargetFrameIndex > 0u &&
+							hasU16Pair && job.frameIndex >= 1u &&
 							job.lumaPrevSeq == job.resolveTargetFrameIndex &&
 							job.resolveTargetFrameIndex + 1u == job.frameIndex)
 						{
@@ -2641,7 +2714,10 @@ namespace FastObjects
 				std::lock_guard<std::mutex> lk(mtx_);
 				resetInProgress_ = false;
 				processing_ = false;
+				processingHasResolveTarget_ = false;
 				processingResolveTarget_ = 0u;
+				processingSceneReset_ = false;
+				processingResyncGen_ = 0u;
 				cvIdle_.notify_all();
 			}
 		}

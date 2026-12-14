@@ -3,7 +3,9 @@
 #pragma once
 
 #include <vprenderer/NlsPipelinePreparation.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/ShaderCompileCounter.h>
+#include <VP-V/core/VramUsers.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h>
@@ -426,6 +428,8 @@ namespace VpContrastRecoveryWarmup
 		// serialized bytes into `blob` for render-thread adoption between windows.
 		bool Compile(std::vector<uint8_t>& blob)
 		{
+			VpSkeleton::VramUsers::SuppressThreadScope vramSuppress;
+			GpuAttribution::SuppressThreadScope attrSuppress;
 			if (Cancelled())
 				return false;
 			struct PrivateCache

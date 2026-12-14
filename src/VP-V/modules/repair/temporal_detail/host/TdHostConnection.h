@@ -180,6 +180,7 @@ namespace TdV2
 			// Optional queue window board override (null = query demand->WindowBoardOf(host)).
 			const VpSkeleton::QueueWindowBoard* windowBoard = nullptr;
 			const FastObjects::FastObjectTrackSet* fastObjects = nullptr;   // Wave B: optional live fast-object tracks (null when off)
+			std::function<bool(uint64_t, FastObjects::FastObjectTrackSet&)> fastObjectsForSeq;   // FO-03: per-sequence fast-object lookup (Frame B EntranceOnce)
 			ID3D11Texture2D* fastObjectMaskD3dTex = nullptr;                // Wave-2 Step 5B: shared 240x135 R8_UNORM GPU swept corridor mask
 			const CellMotionField* motion = nullptr;                        // Optional CPU t -> t-1 CellMotionField fallback (M4-01)
 			const CellMotionField* prevMotion = nullptr;                    // Optional CPU t -> t-1 CellMotionField fallback
@@ -355,6 +356,7 @@ namespace TdV2
 		std::string aheadBoundBy_;
 		TdHostFrameInput input_;
 		ID3D11Texture2D* lastFoMaskD3dTex_ = nullptr;
+		std::function<bool(uint64_t, FastObjects::FastObjectTrackSet&)> lastFastObjectsForSeq_;
 		LiveTdProductSnapshot snapshot_;
 		StandInRegistry standIns_;
 		std::string status_;

@@ -68,7 +68,8 @@ namespace CameraLink
 	{
 		int gridW = 0, gridH = 0;               // seed texels
 		int per = 0;                            // 16-px source blocks per seed texel and axis (2^halvings)
-		float scaleToSourcePx = 0.0f;           // seed px -> source px
+		float scaleToSourcePx = 0.0f;           // horizontal seed px -> source px
+		float scaleToSourcePxY = 0.0f;          // vertical seed px -> source px (0 = fall back to scaleToSourcePx)
 		float quantumSourcePx = 0.0f;           // camfix R2: the NVOF vector quantum in source px, given by the seed's owner (0 = unknown: no floor)
 		int sourceGridW = 0, sourceGridH = 0;   // the 16-px source-block grid of the result
 		float sadTrustMax = 0.0f;               // the live SAD limit (taper_sad with block_taper, else match_tolerance)
@@ -100,6 +101,7 @@ namespace CameraLink
 		out.bwdX.assign(blocks, 0.0f);
 		out.bwdY.assign(blocks, 0.0f);
 		out.bwdTrust.assign(blocks, 0.0f);
+		const float scaleY = (l.scaleToSourcePxY > 0.0f) ? l.scaleToSourcePxY : l.scaleToSourcePx;
 		const float penalty = l.weightPenalty;
 		for (int ty = 0; ty < l.sourceGridH; ++ty)
 		{
@@ -112,7 +114,7 @@ namespace CameraLink
 				if (std::isfinite(b0[0]) && std::isfinite(b0[1]) && std::isfinite(b0[2]) && std::isfinite(b0[3]))
 				{
 					out.bwdX[o] = b0[0] * l.scaleToSourcePx;
-					out.bwdY[o] = b0[1] * l.scaleToSourcePx;
+					out.bwdY[o] = b0[1] * scaleY;
 					const float blx = static_cast<float>(sx * 8 + 4) + b0[0], bly = static_cast<float>(sy * 8 + 4) + b0[1];
 					int fbx = static_cast<int>(std::floor(blx / 8.0f)), fby = static_cast<int>(std::floor(bly / 8.0f));
 					fbx = fbx < 0 ? 0 : fbx >= l.gridW ? l.gridW - 1 : fbx;
@@ -131,7 +133,7 @@ namespace CameraLink
 				if (!std::isfinite(f[0]) || !std::isfinite(f[1]) || !std::isfinite(f[2]) || !std::isfinite(f[3]))
 					continue;   // zero motion, untrusted
 				out.fwdX[o] = f[0] * l.scaleToSourcePx;
-				out.fwdY[o] = f[1] * l.scaleToSourcePx;
+				out.fwdY[o] = f[1] * scaleY;
 				const float lx = static_cast<float>(sx * 8 + 4) + f[0], ly = static_cast<float>(sy * 8 + 4) + f[1];
 				int bx = static_cast<int>(std::floor(lx / 8.0f)), by = static_cast<int>(std::floor(ly / 8.0f));
 				bx = bx < 0 ? 0 : bx >= l.gridW ? l.gridW - 1 : bx;

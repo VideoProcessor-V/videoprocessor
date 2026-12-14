@@ -62,23 +62,31 @@ if (q.x < size.x && q.y < size.y) {
 #endif
                 foHandled = true;
             } else if (foHit == 2) {
-                vec4 bgB = b0;
+                vec2 fv;
+                bool hasFv = field_vector(lp, fv) && dot(fv, fv) >= 0.00390625;
+                vec2 fbB_lp = fo_avoid_endpoint(hasFv ? (lp + (1.0 - phase) * fv) : lp, true);
+                vec4 bgB = (hasFv || any(notEqual(fbB_lp, lp))) ? bilerp_b(fbB_lp / plane_scale) : b0;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
-                    vec4 camB = bilerp_b((lp + (1.0 - phase) * vh) / plane_scale);
-                    bgB = (cam_weight < 1.0) ? mix(b0, camB, cam_weight) : camB;
+                    vec2 camB_lp = fo_avoid_endpoint(lp + (1.0 - phase) * vh, true);
+                    vec4 camB = bilerp_b(camB_lp / plane_scale);
+                    bgB = (cam_weight < 1.0) ? mix(bgB, camB, cam_weight) : camB;
                 }
 #endif
                 outv = bgB;
                 foHandled = true;
             } else if (foHit == 3) {
-                vec4 bgA = a0;
+                vec2 fv;
+                bool hasFv = field_vector(lp, fv) && dot(fv, fv) >= 0.00390625;
+                vec2 fbA_lp = fo_avoid_endpoint(hasFv ? (lp - phase * fv) : lp, false);
+                vec4 bgA = (hasFv || any(notEqual(fbA_lp, lp))) ? bilerp_a(fbA_lp / plane_scale) : a0;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
-                    vec4 camA = bilerp_a((lp - phase * vh) / plane_scale);
-                    bgA = (cam_weight < 1.0) ? mix(a0, camA, cam_weight) : camA;
+                    vec2 camA_lp = fo_avoid_endpoint(lp - phase * vh, false);
+                    vec4 camA = bilerp_a(camA_lp / plane_scale);
+                    bgA = (cam_weight < 1.0) ? mix(bgA, camA, cam_weight) : camA;
                 }
 #endif
                 outv = bgA;
@@ -191,6 +199,10 @@ if (q.x < size.x && q.y < size.y) {
                     wb = 0.0;
 #endif
                 if (!aIn && bIn) wb = 1.0; else if (aIn && !bIn) wb = 0.0;
+#ifdef HAS_FAST_OBJECTS
+                int eMask = fo_endpoint_mask(la, lb);
+                if (eMask == 1) wb = 1.0; else if (eMask == 2) wb = 0.0;
+#endif
                 outv = mix(sa, sb, wb);
 #ifdef EXACT_EQUAL
                 // B3 (ADR-0024 criterion 1): equal samples of A and B are that sample exactly - a still
@@ -250,18 +262,24 @@ void clip_pic_ab(inout vec2 la, inout vec2 lb, out bool aIn, out bool bIn) {
     aIn = in_pic(la); bIn = in_pic(lb);
     if (!aIn && !bIn) { vec2 lo = pic_min + 0.5 * plane_scale, hi = max(lo, pic_max - 0.5 * plane_scale); la = clamp(la, lo, hi); lb = clamp(lb, lo, hi); }
 }
+void gp_bounds(ivec2 hi, vec2 sc, out ivec2 lo, out ivec2 phi)
+{
+    lo = clamp(ivec2(floor(pic_min / sc + vec2(1e-4))), ivec2(0), hi);
+    phi = clamp(ivec2(ceil(pic_max / sc - vec2(1e-4))) - ivec2(1), lo, hi);
+}
 #define DEFINE_BILERP(NAME, TEX) \
 vec4 NAME(vec2 p) \
 { \
-    ivec2 hi = textureSize(TEX, 0) - ivec2(1); \
-    p = clamp(p, pic_min / plane_scale + vec2(0.5), max(pic_min / plane_scale + vec2(0.5), pic_max / plane_scale - vec2(0.5))); \
+    ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
+    gp_bounds(hi, plane_scale, lo, phi); \
+    p = clamp(p, vec2(lo) + vec2(0.5), vec2(phi) + vec2(0.5)); \
     vec2 g = p - vec2(0.5); \
     ivec2 i0 = ivec2(floor(g)); \
     vec2 f = g - vec2(i0); \
-    vec4 c00 = texelFetch(TEX, clamp(i0, ivec2(0), hi), 0); \
-    vec4 c10 = texelFetch(TEX, clamp(i0 + ivec2(1, 0), ivec2(0), hi), 0); \
-    vec4 c01 = texelFetch(TEX, clamp(i0 + ivec2(0, 1), ivec2(0), hi), 0); \
-    vec4 c11 = texelFetch(TEX, clamp(i0 + ivec2(1, 1), ivec2(0), hi), 0); \
+    vec4 c00 = texelFetch(TEX, clamp(i0, lo, phi), 0); \
+    vec4 c10 = texelFetch(TEX, clamp(i0 + ivec2(1, 0), lo, phi), 0); \
+    vec4 c01 = texelFetch(TEX, clamp(i0 + ivec2(0, 1), lo, phi), 0); \
+    vec4 c11 = texelFetch(TEX, clamp(i0 + ivec2(1, 1), lo, phi), 0); \
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y); \
 }
 DEFINE_BILERP(bilerp_a, src_a)
@@ -319,16 +337,16 @@ vec2 fo_rotate_offset(vec2 dp, vec2 hFrom, vec2 hTo)
     vec2 nTo = vec2(-eTo.y, eTo.x);
     return eTo * (dot(dp, eFrom) * (lTo / lFrom)) + nTo * dot(dp, nFrom);
 }
+vec4 fo_get_pos_rad(int i) { return (i == 0) ? fo_pos_rad0 : ((i == 1) ? fo_pos_rad1 : ((i == 2) ? fo_pos_rad2 : fo_pos_rad3)); }
+vec4 fo_get_warp(int i)    { return (i == 0) ? fo_warp0    : ((i == 1) ? fo_warp1    : ((i == 2) ? fo_warp2    : fo_warp3)); }
+vec4 fo_get_trail(int i)   { return (i == 0) ? fo_trail0   : ((i == 1) ? fo_trail1   : ((i == 2) ? fo_trail2   : fo_trail3)); }
+vec4 fo_get_axis(int i)    { return (i == 0) ? fo_axis0    : ((i == 1) ? fo_axis1    : ((i == 2) ? fo_axis2    : fo_axis3)); }
+vec4 fo_get_imp(int i)     { return (i == 0) ? fo_imp0     : ((i == 1) ? fo_imp1     : ((i == 2) ? fo_imp2     : fo_imp3)); }
+vec4 fo_get_end1(int i)    { return (i == 0) ? fo_end1_0   : ((i == 1) ? fo_end1_1   : ((i == 2) ? fo_end1_2   : fo_end1_3)); }
 int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
 {
     outToPrev = vec2(0.0);
     outToNext = vec2(0.0);
-    vec4 posRad[4] = vec4[4](fo_pos_rad0, fo_pos_rad1, fo_pos_rad2, fo_pos_rad3);
-    vec4 warp[4]   = vec4[4](fo_warp0, fo_warp1, fo_warp2, fo_warp3);
-    vec4 trail[4]  = vec4[4](fo_trail0, fo_trail1, fo_trail2, fo_trail3);
-    vec4 axis[4]   = vec4[4](fo_axis0, fo_axis1, fo_axis2, fo_axis3);
-    vec4 imp[4]    = vec4[4](fo_imp0, fo_imp1, fo_imp2, fo_imp3);
-    vec4 end1[4]   = vec4[4](fo_end1_0, fo_end1_1, fo_end1_2, fo_end1_3);
     int n = int(fo_count + 0.5);
     bool anyPrev = false;
     bool anyNext = false;
@@ -336,31 +354,37 @@ int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
     bool anyEither = false;
     for (int i = 0; i < 4; i++) {
         if (i >= n) break;
-        float r = posRad[i].z;
-        vec2 cAlpha = posRad[i].xy;
-        vec2 hAlpha = axis[i].xy;
-        vec2 hEnd0 = axis[i].zw;
-        vec2 hEnd1 = end1[i].xy;
+        vec4 pr = fo_get_pos_rad(i);
+        vec4 ax = fo_get_axis(i);
+        vec4 im = fo_get_imp(i);
+        vec4 e1 = fo_get_end1(i);
+        float r = pr.z;
+        vec2 cAlpha = pr.xy;
+        vec2 hAlpha = ax.xy;
+        vec2 hEnd0 = ax.zw;
+        vec2 hEnd1 = e1.xy;
         if (r > 0.0 && fo_dist2_pill(lp, cAlpha, hAlpha) <= r * r) {
             vec2 dp = lp - cAlpha;
-            bool doRot = (imp[i].w > 0.5 || end1[i].z > 0.5 || dot(hAlpha - hEnd0, hAlpha - hEnd0) > 1e-6);
+            bool doRot = (im.w > 0.5 || e1.z > 0.5 || dot(hAlpha - hEnd0, hAlpha - hEnd0) > 1e-6);
             vec2 dpPrev = doRot ? fo_rotate_offset(dp, hAlpha, hEnd0) : dp;
             vec2 dpNext = doRot ? fo_rotate_offset(dp, hAlpha, hEnd1) : dp;
-            outToPrev = (cAlpha + warp[i].xy + dpPrev) - lp;
-            outToNext = (cAlpha + warp[i].zw + dpNext) - lp;
+            vec4 wp = fo_get_warp(i);
+            outToPrev = (cAlpha + wp.xy + dpPrev) - lp;
+            outToNext = (cAlpha + wp.zw + dpNext) - lp;
             return 1;
         }
-        float cr = imp[i].z;
+        float cr = im.z;
         if (cr > 0.0) {
+            vec4 tr = fo_get_trail(i);
             float rEnd = max(cr, max(r, 0.0));
             float rEnd2 = rEnd * rEnd;
-            bool u0 = fo_dist2_pill(lp, trail[i].xy, hEnd0) <= rEnd2;
-            bool u1 = fo_dist2_pill(lp, trail[i].zw, hEnd1) <= rEnd2;
+            bool u0 = fo_dist2_pill(lp, tr.xy, hEnd0) <= rEnd2;
+            bool u1 = fo_dist2_pill(lp, tr.zw, hEnd1) <= rEnd2;
             bool inHull = u0 || u1;
             if (!inHull) {
-                float dHull2 = (imp[i].w > 0.5)
-                    ? min(fo_dist2_seg(lp, trail[i].xy, imp[i].xy), fo_dist2_seg(lp, imp[i].xy, trail[i].zw))
-                    : fo_dist2_seg(lp, trail[i].xy, trail[i].zw);
+                float dHull2 = (im.w > 0.5)
+                    ? min(fo_dist2_seg(lp, tr.xy, im.xy), fo_dist2_seg(lp, im.xy, tr.zw))
+                    : fo_dist2_seg(lp, tr.xy, tr.zw);
                 inHull = (dHull2 <= cr * cr);
             }
             if (inHull) {
@@ -377,6 +401,57 @@ int fo_sample(vec2 lp, out vec2 outToPrev, out vec2 outToNext)
         if (anyEither && !anyNext && !anyPrev) return (phase < 0.5) ? 3 : 2;
     }
     return 0;
+}
+int fo_endpoint_mask(vec2 pa_lp, vec2 pb_lp)
+{
+    int n = int(fo_count + 0.5);
+    int mask = 0;
+    for (int i = 0; i < 4; i++) {
+        if (i >= n) break;
+        vec4 pr = fo_get_pos_rad(i);
+        vec4 im = fo_get_imp(i);
+        float rEnd = max(im.z, max(pr.z, 0.0));
+        if (!(rEnd > 0.0)) continue;
+        vec4 tr = fo_get_trail(i);
+        vec4 ax = fo_get_axis(i);
+        vec4 e1 = fo_get_end1(i);
+        float rEnd2 = rEnd * rEnd;
+        if (fo_dist2_pill(pa_lp, tr.xy, ax.zw) <= rEnd2) mask |= 1;
+        if (fo_dist2_pill(pb_lp, tr.zw, e1.xy) <= rEnd2) mask |= 2;
+    }
+    return mask;
+}
+vec2 fo_avoid_endpoint(vec2 pos_lp, bool checkB)
+{
+    int n = int(fo_count + 0.5);
+    vec2 pLo = pic_min + 0.5 * plane_scale;
+    vec2 pHi = max(pLo, pic_max - 0.5 * plane_scale);
+    for (int i = 0; i < 4; i++) {
+        if (i >= n) break;
+        vec4 pr = fo_get_pos_rad(i);
+        vec4 im = fo_get_imp(i);
+        float rEnd = max(im.z, max(pr.z, 0.0));
+        if (!(rEnd > 0.0)) continue;
+        vec4 tr = fo_get_trail(i);
+        vec4 ax = fo_get_axis(i);
+        vec4 e1 = fo_get_end1(i);
+        vec2 c = checkB ? tr.zw : tr.xy;
+        vec2 h = checkB ? e1.xy : ax.zw;
+        if (fo_dist2_pill(pos_lp, c, h) <= rEnd * rEnd) {
+            vec2 moveDir = tr.zw - tr.xy;
+            float moveLen = length(moveDir);
+            vec2 e = (length(h) > 1e-4) ? normalize(h) : ((moveLen > 1e-3) ? (moveDir / moveLen) : vec2(1.0, 0.0));
+            vec2 perp = vec2(-e.y, e.x);
+            float shiftDist = 2.0 * rEnd + 2.0;
+            vec2 p1 = c + perp * shiftDist;
+            vec2 p2 = c - perp * shiftDist;
+            bool in1 = all(greaterThanEqual(p1, pLo)) && all(lessThanEqual(p1, pHi));
+            bool in2 = all(greaterThanEqual(p2, pLo)) && all(lessThanEqual(p2, pHi));
+            float sgn = (in1 || !in2) ? 1.0 : -1.0;
+            return clamp(pos_lp + sgn * perp * shiftDist, pLo, pHi);
+        }
+    }
+    return pos_lp;
 }
 #endif
 #ifdef SOFT_OCCLUSION
@@ -436,20 +511,14 @@ float bilerp_occ(vec2 lp)
 shared vec4 gp_hf[256];
 shared vec4 gp_tg[256];
 shared float gp_n[256];
-vec2 gp_clamp_p(vec2 p) { vec2 lo = pic_min / plane_scale + vec2(0.5); return clamp(p, lo, max(lo, pic_max / plane_scale - vec2(0.5))); }
-void gp_bounds(ivec2 hi, vec2 sc, out ivec2 lo, out ivec2 phi)
-{
-    lo = clamp(ivec2(floor(pic_min / sc + vec2(1e-4))), ivec2(0), hi);
-    phi = clamp(ivec2(ceil(pic_max / sc - vec2(1e-4))) - ivec2(1), lo, hi);
-}
-ivec2 gp_clamp_tc(vec2 p, ivec2 hi) { ivec2 lo, phi; gp_bounds(hi, plane_scale, lo, phi); return clamp(ivec2(floor(gp_clamp_p(p))), lo, phi); }
+vec2 gp_clamp_p(vec2 p, ivec2 hi) { ivec2 lo, phi; gp_bounds(hi, plane_scale, lo, phi); return clamp(p, vec2(lo) + vec2(0.5), vec2(phi) + vec2(0.5)); }
+ivec2 gp_clamp_tc(vec2 p, ivec2 hi) { ivec2 lo, phi; gp_bounds(hi, plane_scale, lo, phi); return clamp(ivec2(floor(gp_clamp_p(p, hi))), lo, phi); }
 #define DEFINE_LOWBI(NAME, TEX) \
 vec4 NAME(vec2 p) \
 { \
     ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
-    vec2 s2 = plane_scale * 2.0, plo = pic_min / s2 + vec2(0.25); \
-    gp_bounds(hi, s2, lo, phi); \
-    vec2 g = clamp(p, plo, max(plo, pic_max / s2 - vec2(0.25))) - vec2(0.5); \
+    gp_bounds(hi, plane_scale * 2.0, lo, phi); \
+    vec2 g = clamp(p, vec2(lo) + vec2(0.5), vec2(phi) + vec2(0.5)) - vec2(0.5); \
     ivec2 i0 = ivec2(floor(g)); \
     vec2 f = g - vec2(i0); \
     vec4 c00 = texelFetch(TEX, clamp(i0, lo, phi), 0); \
@@ -467,7 +536,7 @@ vec4 NAME(vec2 p) \
 { \
     ivec2 hi = textureSize(TEX, 0) - ivec2(1), lo, phi; \
     gp_bounds(hi, plane_scale, lo, phi); \
-    vec2 g = gp_clamp_p(p) - vec2(0.5); \
+    vec2 g = gp_clamp_p(p, hi) - vec2(0.5); \
     ivec2 i0 = ivec2(floor(g)); \
     vec2 f = g - vec2(i0); \
     vec4 wx = gp_catmull_w(f.x), wy = gp_catmull_w(f.y), acc = vec4(0.0); \
@@ -501,6 +570,7 @@ bool stillHere = false;   // unchanged content, no motion: the pixel itself (nea
 bool fromCam = false;
 bool uncoveredCamBlend = false;
 vec4 bgFallback = vec4(0.0);
+vec4 bgFallbackLo = vec4(0.0);
 #ifdef EXACT_EQUAL
 bool exactSame = false;   // B3: A's and B's samples equal - the sample itself (criterion 1)
 vec4 exactValue = vec4(0.0);
@@ -554,15 +624,22 @@ if (inside) {
                 synth = true;
                 foHandled = true;
             } else if (foHit == 2) {
-                vec2 pb = vec2(q) + vec2(0.5);
-                bool movedB = false;
+                vec2 fv;
+                bool hasFv = field_vector(lp, fv) && dot(fv, fv) >= 0.00390625;
+                vec2 fbB_lp = fo_avoid_endpoint(hasFv ? (lp + (1.0 - phase) * fv) : lp, true);
+                bool hasFbB = hasFv || any(notEqual(fbB_lp, lp));
+                vec2 pb = hasFbB ? (fbB_lp / plane_scale) : (vec2(q) + vec2(0.5));
+                bool movedB = hasFbB;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
-                    pb = (lp + (1.0 - phase) * vh) / plane_scale;
+                    vec2 camB_lp = fo_avoid_endpoint(lp + (1.0 - phase) * vh, true);
+                    pb = camB_lp / plane_scale;
                     movedB = true;
                     if (cam_weight < 1.0) {
-                        bgFallback = b0;
+                        vec2 fbP = hasFbB ? (fbB_lp / plane_scale) : (vec2(q) + vec2(0.5));
+                        bgFallback = hasFbB ? cat_b(fbP) : b0;
+                        bgFallbackLo = LOW_B(fbP);
                         uncoveredCamBlend = true;
                     }
                 }
@@ -578,15 +655,22 @@ if (inside) {
                 }
                 foHandled = true;
             } else if (foHit == 3) {
-                vec2 pa = vec2(q) + vec2(0.5);
-                bool movedA = false;
+                vec2 fv;
+                bool hasFv = field_vector(lp, fv) && dot(fv, fv) >= 0.00390625;
+                vec2 fbA_lp = fo_avoid_endpoint(hasFv ? (lp - phase * fv) : lp, false);
+                bool hasFbA = hasFv || any(notEqual(fbA_lp, lp));
+                vec2 pa = hasFbA ? (fbA_lp / plane_scale) : (vec2(q) + vec2(0.5));
+                bool movedA = hasFbA;
 #ifdef HAS_HOMOGRAPHY
                 vec2 vh;
                 if (cam_flow(lp, vh) && dot(vh, vh) >= 0.00390625) {
-                    pa = (lp - phase * vh) / plane_scale;
+                    vec2 camA_lp = fo_avoid_endpoint(lp - phase * vh, false);
+                    pa = camA_lp / plane_scale;
                     movedA = true;
                     if (cam_weight < 1.0) {
-                        bgFallback = a0;
+                        vec2 fbP = hasFbA ? (fbA_lp / plane_scale) : (vec2(q) + vec2(0.5));
+                        bgFallback = hasFbA ? cat_a(fbP) : a0;
+                        bgFallbackLo = LOW_A(fbP);
                         uncoveredCamBlend = true;
                     }
                 }
@@ -662,6 +746,7 @@ if (inside) {
             }
 #endif
         }
+)GLSL" R"GLSL(
         if (haveV) {
             // Near-black investigation 2026-10-24: a still picture's estimate leaves sub-pixel noise
             // vectors; resampled at every refresh's phase they moved dark flat areas by a code. Below
@@ -700,6 +785,10 @@ if (inside) {
                     wb = 0.0;
 #endif
                 if (!aIn && bIn) wb = 1.0; else if (aIn && !bIn) wb = 0.0;
+#ifdef HAS_FAST_OBJECTS
+                int eMask = fo_endpoint_mask(la_lp, lb);
+                if (eMask == 1) wb = 1.0; else if (eMask == 2) wb = 0.0;
+#endif
                 lo = mix(la, lbv, wb);
 #ifdef EXACT_EQUAL
                 vec4 ca = cat_a(pa);
@@ -737,8 +826,10 @@ if (inside) {
                     if (haveBg && dot(v_bg, v_bg) >= 0.00390625) {
                         vec2 pbb = (lp + (1.0 - phase) * v_bg) / plane_scale;
                         bgFallback = cat_b(pbb);
+                        bgFallbackLo = LOW_B(pbb);
                     } else {
                         bgFallback = b0;
+                        bgFallbackLo = LOW_B(vec2(q) + vec2(0.5));
                     }
                     uncoveredCamBlend = true;
                 }
@@ -779,9 +870,12 @@ if (inside) {
         }
     }
 }
-gp_hf[li] = synth ? hf * hf : vec4(0.0);
-gp_tg[li] = synth ? tg : vec4(0.0);
-gp_n[li] = synth ? 1.0 : 0.0;
+bool finiteSynth = synth &&
+    !(any(isnan(hf)) || any(isinf(hf)) || any(isnan(tg)) || any(isinf(tg))) &&
+    all(lessThan(abs(hf), vec4(1e18))) && all(lessThan(tg, vec4(1e36)));
+gp_hf[li] = finiteSynth ? hf * hf : vec4(0.0);
+gp_tg[li] = finiteSynth ? tg : vec4(0.0);
+gp_n[li] = finiteSynth ? 1.0 : 0.0;
 barrier();
 for (uint s = 128u; s > 0u; s >>= 1u) {
     if (li < s) {
@@ -797,9 +891,13 @@ if (inside) {
         if (gp_n[0] >= gain_min_pixels) {
             vec4 sh = gp_hf[0];
             vec4 st = gp_tg[0];
-            for (int c = 0; c < 4; c++)
-                if (sh[c] > 1e-12)
-                    g[c] = clamp(sqrt(st[c] / sh[c]), gain_lo, gain_hi);
+            for (int c = 0; c < 4; c++) {
+                if (sh[c] > 1e-12) {
+                    float ratio = st[c] / sh[c];
+                    if (ratio >= 0.0 && !isnan(ratio) && !isinf(ratio))
+                        g[c] = clamp(sqrt(ratio), gain_lo, gain_hi);
+                }
+            }
         }
         outv = lo + g * hf;
 #ifdef EXACT_EQUAL
@@ -808,20 +906,26 @@ if (inside) {
         if (stillHere) outv = texelFetch(src_a, q, 0);
 #ifdef HAS_HOMOGRAPHY
         if (fromCam && cam_weight < 1.0 && !stillHere) {
+            vec2 qCenter = vec2(q) + vec2(0.5);
 #ifdef FALLBACK_BLEND
             vec4 a0f = texelFetch(src_a, q, 0);
             vec4 b0f = texelFetch(src_b, q, 0);
-            vec4 laf = LOW_A(vec2(q) + vec2(0.5));
-            vec4 lbf = LOW_B(vec2(q) + vec2(0.5));
+            vec4 laf = LOW_A(qCenter);
+            vec4 lbf = LOW_B(qCenter);
             vec4 fbLo = mix(laf, lbf, phase);
             vec4 fbHf = phase < 0.5 ? (a0f - laf) : (b0f - lbf);
-            vec4 fbOut = fbLo + fbHf;
 #else
-            vec4 fbOut = phase < 0.5 ? texelFetch(src_a, q, 0) : texelFetch(src_b, q, 0);
+            vec4 fbLo = phase < 0.5 ? LOW_A(qCenter) : LOW_B(qCenter);
+            vec4 fbHf = (phase < 0.5 ? texelFetch(src_a, q, 0) : texelFetch(src_b, q, 0)) - fbLo;
 #endif
-            outv = mix(fbOut, outv, cam_weight);
+            vec4 camHf = outv - lo;
+            float hfGain = inversesqrt(max(cam_weight * cam_weight + (1.0 - cam_weight) * (1.0 - cam_weight), 0.5));
+            outv = mix(fbLo, lo, cam_weight) + mix(fbHf, camHf, cam_weight) * hfGain;
         } else if (uncoveredCamBlend && cam_weight < 1.0) {
-            outv = mix(bgFallback, outv, cam_weight);
+            vec4 fbHf = bgFallback - bgFallbackLo;
+            vec4 camHf = outv - lo;
+            float hfGain = inversesqrt(max(cam_weight * cam_weight + (1.0 - cam_weight) * (1.0 - cam_weight), 0.5));
+            outv = mix(bgFallbackLo, lo, cam_weight) + mix(fbHf, camHf, cam_weight) * hfGain;
         }
 #endif
     }

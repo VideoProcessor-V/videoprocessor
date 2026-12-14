@@ -41,12 +41,28 @@ namespace CameraModel
 			double at(int x, int y) const { return static_cast<double>(p.d[static_cast<size_t>(y) * p.stride + x]); }
 		};
 
+		// Active-picture integer luma tap bounds [xLo, xHi] x [yLo, yHi] (inclusive): luma pixel (i, j) has
+		// centre s * (i + 0.5) in [pic.left, pic.right) x [pic.top, pic.bottom). Full-frame pic = {0, 0, w*s, h*s}
+		// yields [0, w - 1] x [0, h - 1] (bit-identical to full-plane bounds).
+		inline bool ActivePictureTapBounds(const Rect& pic, double s, int w, int h,
+			int& xLo, int& yLo, int& xHi, int& yHi)
+		{
+			xLo = (std::max)(0, static_cast<int>(std::ceil(pic.left / s - 0.5)));
+			yLo = (std::max)(0, static_cast<int>(std::ceil(pic.top / s - 0.5)));
+			xHi = (std::min)(w - 1, static_cast<int>(std::floor(std::nextafter(pic.right / s - 0.5, -HUGE_VAL))));
+			yHi = (std::min)(h - 1, static_cast<int>(std::floor(std::nextafter(pic.bottom / s - 0.5, -HUGE_VAL))));
+			return (xHi - xLo + 1) >= 4 && (yHi - yLo + 1) >= 4;
+		}
+
 		// Sample at continuous pixel coordinates (u, v) (pixel centres at integers): Keys cubic a = -0.5 = Catmull-Rom, through the
 		// ONE shared sampler VpComposed::SampleBicubic (composed/WarpSampler.h; rule 20). Its footprint rule is this one: false when a
-		// tap would leave the plane (no clamping: a clamped sample biases the solution) or the position is not finite.
+		// tap would leave the active picture [xPicLo, xPicHi] x [yPicLo, yPicHi] (no clamping / matte bleed) or the position is not finite.
 		template <typename Pix>
-		inline bool SampleBicubic(const Plane<Pix>& p, double u, double v, double* out)
+		inline bool SampleBicubic(const Plane<Pix>& p, double u, double v, int xPicLo, int yPicLo, int xPicHi, int yPicHi, double* out)
 		{
+			if (!(u >= static_cast<double>(xPicLo + 1) && v >= static_cast<double>(yPicLo + 1)
+				&& u < static_cast<double>(xPicHi - 1) && v < static_cast<double>(yPicHi - 1)))
+				return false;
 			double acc = 0;
 			if (!VpComposed::SampleBicubic(RawCodes<Pix>{ p, p.w, p.h }, u, v, acc))
 				return false;
@@ -55,9 +71,10 @@ namespace CameraModel
 		}
 
 		template <typename Pix>
-		inline bool SampleBilinear(const Plane<Pix>& p, double u, double v, double* out)
+		inline bool SampleBilinear(const Plane<Pix>& p, double u, double v, int xPicLo, int yPicLo, int xPicHi, int yPicHi, double* out)
 		{
-			if (!(u >= 0.0 && v >= 0.0 && u < p.w - 1.0 && v < p.h - 1.0))
+			if (!(u >= static_cast<double>(xPicLo) && v >= static_cast<double>(yPicLo)
+				&& u < static_cast<double>(xPicHi) && v < static_cast<double>(yPicHi)))
 				return false;
 			const int x0 = static_cast<int>(u), y0 = static_cast<int>(v);
 			const double fx = u - x0, fy = v - y0;
@@ -99,18 +116,22 @@ namespace CameraModel
 		constexpr double kBinomialWhiteNoiseInvVar = kBinomialWhiteNoiseInvSd * kBinomialWhiteNoiseInvSd;
 
 		template <typename Pix>
-		void BinomialFilter16(const Plane<Pix>& in, std::vector<float>& out)
+		void BinomialFilter16(const Plane<Pix>& in, std::vector<float>& out, int xPicLo, int yPicLo, int xPicHi, int yPicHi)
 		{
 			out.resize(static_cast<size_t>(in.w) * in.h);
 			for (int y = 0; y < in.h; ++y)
 			{
-				const int ya = std::max(y - 1, 0), yb = std::min(y + 1, in.h - 1);
+				const int y0 = (std::min)((std::max)(y, yPicLo), yPicHi);
+				const int ya = (std::min)((std::max)(y - 1, yPicLo), yPicHi);
+				const int yb = (std::min)((std::max)(y + 1, yPicLo), yPicHi);
 				for (int x = 0; x < in.w; ++x)
 				{
-					const int xa = std::max(x - 1, 0), xb = std::min(x + 1, in.w - 1);
-					const uint32_t top = in.Code(xa, ya) + 2u * in.Code(x, ya) + in.Code(xb, ya);
-					const uint32_t mid = in.Code(xa, y) + 2u * in.Code(x, y) + in.Code(xb, y);
-					const uint32_t bot = in.Code(xa, yb) + 2u * in.Code(x, yb) + in.Code(xb, yb);
+					const int x0 = (std::min)((std::max)(x, xPicLo), xPicHi);
+					const int xa = (std::min)((std::max)(x - 1, xPicLo), xPicHi);
+					const int xb = (std::min)((std::max)(x + 1, xPicLo), xPicHi);
+					const uint32_t top = in.Code(xa, ya) + 2u * in.Code(x0, ya) + in.Code(xb, ya);
+					const uint32_t mid = in.Code(xa, y0) + 2u * in.Code(x0, y0) + in.Code(xb, y0);
+					const uint32_t bot = in.Code(xa, yb) + 2u * in.Code(x0, yb) + in.Code(xb, yb);
 					out[static_cast<size_t>(y) * in.w + x] = static_cast<float>(top + 2u * mid + bot);
 				}
 			}
@@ -220,6 +241,7 @@ namespace CameraModel
 	{
 		template <typename SrcPix>
 		static bool SelectCandidates(PhotometricRefiner& self, const Plane<SrcPix>& srcA, double s, const Rect& pic,
+			int xPicLo, int yPicLo, int xPicHi, int yPicHi,
 			const InlierMask& mask, double minGrad, uint32_t satCeil, RefineResult& res)
 		{
 			const RefineOptions& o = self.m_options;
@@ -259,8 +281,10 @@ namespace CameraModel
 			candIJ.clear();
 			candCell.clear();
 			candBin.clear();
+			const int iStart = (std::max)(1, xPicLo + 1), iEnd = (std::min)(w - 2, xPicHi - 1);
+			const int jStart = (std::max)(1, yPicLo + 1), jEnd = (std::min)(h - 2, yPicHi - 1);
 			uint32_t candidates = 0;
-			for (int j = 1; j < h - 1; ++j)
+			for (int j = jStart; j <= jEnd; ++j)
 			{
 				const double fy = s * (j + 0.5);
 				if (fy < vTop || fy > vBottom)
@@ -274,7 +298,7 @@ namespace CameraModel
 				}
 				const int cyIdx = (cellsY > 1) ? std::min(cellsY - 1, std::max(0, static_cast<int>(std::floor((fy - vTop) * invVH)))) : 0;
 				const uint32_t cellRow = static_cast<uint32_t>(cyIdx) * static_cast<uint32_t>(cellsX);
-				for (int i = 1; i < w - 1; ++i)
+				for (int i = iStart; i <= iEnd; ++i)
 				{
 					const double fx = s * (i + 0.5);
 					if (fx < vLeft || fx > vRight)
@@ -410,6 +434,7 @@ namespace CameraModel
 
 		template <typename SrcPix>
 		static bool EvalResiduals(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, double cx, double cy,
+			int xPicLo, int yPicLo, int xPicHi, int yPicHi,
 			const Params& p, double gain, double offset, bool saveR0, double minScale, double& sigma)
 		{
 			const RefineOptions& o = self.m_options;
@@ -429,7 +454,9 @@ namespace CameraModel
 				double qx = 0, qy = 0, iv = 0;
 				Apply(p, X[k], Y[k], &qx, &qy);
 				const double u = (qx + cx) / s - 0.5, v = (qy + cy) / s - 0.5;
-				const bool ok = bicubic ? SampleBicubic(srcB, u, v, &iv) : SampleBilinear(srcB, u, v, &iv);
+				const bool ok = bicubic
+					? SampleBicubic(srcB, u, v, xPicLo, yPicLo, xPicHi, yPicHi, &iv)
+					: SampleBilinear(srcB, u, v, xPicLo, yPicLo, xPicHi, yPicHi, &iv);
 				OK[k] = ok ? 1 : 0;
 				R[k] = ok ? gain * T[k] + offset - iv : 0.0;
 				if (ok)
@@ -448,6 +475,7 @@ namespace CameraModel
 
 		template <typename SrcPix>
 		static bool RunGaussNewton(PhotometricRefiner& self, const Plane<SrcPix>& srcB, double s, const Rect& pic,
+			int xPicLo, int yPicLo, int xPicHi, int yPicHi,
 			const Params& model, Params& p, double& gain, double& offset, double minScale, double& sigma, int& iterations, double& lastStep)
 		{
 			const RefineOptions& o = self.m_options;
@@ -553,7 +581,7 @@ namespace CameraModel
 					offset += d[nGeo + 1];
 				}
 				++iterations;
-				if (!EvalResiduals(self, srcB, s, cx, cy, p, gain, offset, false, minScale, sigma))
+				if (!EvalResiduals(self, srcB, s, cx, cy, xPicLo, yPicLo, xPicHi, yPicHi, p, gain, offset, false, minScale, sigma))
 					return false;
 				if (!(step > o.convergeLumaPx * s))
 					break;
@@ -572,13 +600,19 @@ namespace CameraModel
 			const bool useMask = mask.label != nullptr && mask.gridW > 0 && mask.gridH > 0 && mask.blockSize > 0;
 			res.maskUsed = useMask;
 
+			int xPicLo = 0, yPicLo = 0, xPicHi = 0, yPicHi = 0;
+			if (!ActivePictureTapBounds(pic, s, w, h, xPicLo, yPicLo, xPicHi, yPicHi))
+			{
+				res.status = RefineStatus::SkippedFewPixels;
+				return;
+			}
 			const uint32_t satRaw = ClippedCodeCeiling(sizeof(Pix) == 1, A.k);
 			double initGain = 1.0, initOffset = 0.0;
 			InitialFadePrior(o, initGain, initOffset);
-			if (!SelectCandidates(self, A, s, pic, mask, o.minGradientCodes, satRaw, res))
+			if (!SelectCandidates(self, A, s, pic, xPicLo, yPicLo, xPicHi, yPicHi, mask, o.minGradientCodes, satRaw, res))
 				return;
 			double sigma = o.minScaleCodes;
-			if (!EvalResiduals(self, B, s, cx, cy, model, initGain, initOffset, true, o.minScaleCodes, sigma))
+			if (!EvalResiduals(self, B, s, cx, cy, xPicLo, yPicLo, xPicHi, yPicHi, model, initGain, initOffset, true, o.minScaleCodes, sigma))
 			{
 				res.robustSigma = sigma;
 				res.status = RefineStatus::FellBackDegenerate;
@@ -598,12 +632,12 @@ namespace CameraModel
 
 			if (!useFilter)
 			{
-				degenerate = !RunGaussNewton(self, B, s, pic, model, p, gain, offset, o.minScaleCodes, sigma, iterations, lastStep);
+				degenerate = !RunGaussNewton(self, B, s, pic, xPicLo, yPicLo, xPicHi, yPicHi, model, p, gain, offset, o.minScaleCodes, sigma, iterations, lastStep);
 			}
 			else
 			{
-				BinomialFilter16(A, self.m_fa);
-				BinomialFilter16(B, self.m_fb);
+				BinomialFilter16(A, self.m_fa, xPicLo, yPicLo, xPicHi, yPicHi);
+				BinomialFilter16(B, self.m_fb, xPicLo, yPicLo, xPicHi, yPicHi);
 				Plane<float> FA, FB;
 				FA.d = self.m_fa.data();
 				FA.w = w;
@@ -617,17 +651,17 @@ namespace CameraModel
 				FB.k = B.k / 16.0;
 
 				const double minGradFilt = o.minGradientCodes * BinomialGradientAttenuation();
-				if (!SelectCandidates(self, FA, s, pic, mask, minGradFilt, 16u * satRaw, res))
+				if (!SelectCandidates(self, FA, s, pic, xPicLo, yPicLo, xPicHi, yPicHi, mask, minGradFilt, 16u * satRaw, res))
 					return;
 				const double minScaleFilt = o.minScaleCodes * kBinomialWhiteNoiseSd;
 				double sigmaFilt = minScaleFilt;
-				if (!EvalResiduals(self, FB, s, cx, cy, model, initGain, initOffset, true, minScaleFilt, sigmaFilt))
+				if (!EvalResiduals(self, FB, s, cx, cy, xPicLo, yPicLo, xPicHi, yPicHi, model, initGain, initOffset, true, minScaleFilt, sigmaFilt))
 				{
 					res.robustSigma = sigmaFilt * kBinomialWhiteNoiseInvSd;
 					res.status = RefineStatus::FellBackDegenerate;
 					return;
 				}
-				degenerate = !RunGaussNewton(self, FB, s, pic, model, p, gain, offset, minScaleFilt, sigmaFilt, iterations, lastStep);
+				degenerate = !RunGaussNewton(self, FB, s, pic, xPicLo, yPicLo, xPicHi, yPicHi, model, p, gain, offset, minScaleFilt, sigmaFilt, iterations, lastStep);
 				sigma = sigmaFilt;
 			}
 

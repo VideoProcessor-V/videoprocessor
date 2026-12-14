@@ -5,6 +5,8 @@
 #include "CameraRecordPool.h"
 #include <VP-V/modules/motion/estimation/global_model/CameraTestSeams.h>
 
+#include <cstring>
+
 namespace CameraLink
 {
 	CameraLabelFill::CameraLabelFill(VpSkeleton::SlotTable& table, ICameraLink& link, ILabelDevice& device,
@@ -175,6 +177,87 @@ namespace CameraLink
 		return false;
 	}
 
+	bool CameraLabelFill::MirrorOnTimeInputsToLane(uint64_t seq)
+	{
+		Rebind();
+		const VpSkeleton::LaneLease lease = m_lease;
+		const VpSkeleton::LaneLease plBridge = m_p7Source ? m_p7Source() : VpSkeleton::LaneLease();
+		const VpSkeleton::LaneLease flBridge = m_fieldSource ? m_fieldSource() : VpSkeleton::LaneLease();
+		const VpSkeleton::LaneLease plOn = m_p7OnTime ? m_p7OnTime() : VpSkeleton::LaneLease();
+		const VpSkeleton::LaneLease flOn = m_fieldOnTime ? m_fieldOnTime() : VpSkeleton::LaneLease();
+		// Require P8 and bridge P7/FitField to live in lease.table while on-time sources live in a distinct table (preserves M205).
+		if (!lease.table ||
+			plBridge.table != lease.table || flBridge.table != lease.table ||
+			!plBridge.bytes || !flBridge.bytes ||
+			!plOn.table || !flOn.table || plOn.table == lease.table ||
+			!plOn.bytes || !flOn.bytes || plOn.generation != flOn.generation)
+			return false;
+		VpSkeleton::SlotSet* p7On = plOn.table->Find(VpSkeleton::kP7CameraFit);
+		VpSkeleton::SlotSet* pfOn = flOn.table->Find(VpSkeleton::kCameraFitField);
+		VpSkeleton::SlotSet* p7Dst = lease.table->Find(VpSkeleton::kP7CameraFit);
+		VpSkeleton::SlotSet* pfDst = lease.table->Find(VpSkeleton::kCameraFitField);
+		if (!p7On || !pfOn || !p7Dst || !pfDst)
+			return false;
+		if (FitFieldGate(plOn, seq) != FieldGate::Ok)
+			return false;
+		const VpSkeleton::ReadInfo r7 = p7On->Read(seq, true);
+		const VpSkeleton::ReadInfo rF = pfOn->Read(seq, true);
+		if (r7.kind != VpSkeleton::ReadInfo::Ring || r7.index < 0 || !r7.header ||
+			rF.kind != VpSkeleton::ReadInfo::Ring || rF.index < 0 || !rF.header)
+			return false;
+		if (plBridge.bytes->Bytes() < plOn.bytes->Bytes() || flBridge.bytes->Bytes() < flOn.bytes->Bytes())
+			return false;
+		const VpIndicator::Stamp stamp = lease.indicator ? lease.indicator->StampOf(seq) : r7.header->honoured;
+		auto mirrorOne = [&](VpSkeleton::SlotSet* dstSet, VpSkeleton::ProductId pid,
+			VpSkeleton::CpuBuffers* srcBuf, VpSkeleton::CpuBuffers* dstBuf,
+			const VpSkeleton::ReadInfo& rSrc, VpSkeleton::SlotSet* srcSet) -> bool
+		{
+			const VpSkeleton::SlotState st = dstSet->StateOf(seq);
+			if (st == VpSkeleton::SlotState::Published || st == VpSkeleton::SlotState::Sealed)
+				return true;
+			VpSkeleton::LaneTicket ticket;
+			if (dstSet->Claim(seq, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &ticket) != VpSkeleton::ClaimResult::Claimed)
+				return false;
+			if (!dstSet->Writable(ticket))
+			{
+				dstSet->Abandon(ticket);
+				return false;
+			}
+			VpAncestry::Header& hdrLocal = dstSet->LaneHeader(ticket);
+			VpSkeleton::LaneInputs pinsLocal;
+			if (!lease.table->LaneAncestors(pid, seq, hdrLocal, pinsLocal))
+			{
+				pinsLocal.Unpin();
+				dstSet->Abandon(ticket);
+				return false;
+			}
+			const uint8_t* srcPtr = srcBuf->Ring(static_cast<size_t>(rSrc.index));
+			uint8_t* dstPtr = dstBuf->Ring(static_cast<size_t>(ticket.slot));
+			const size_t copyBytes = srcBuf->Bytes();
+			if (!srcPtr || !dstPtr || dstBuf->Bytes() < copyBytes)
+			{
+				pinsLocal.Unpin();
+				dstSet->Abandon(ticket);
+				return false;
+			}
+			std::memcpy(dstPtr, srcPtr, copyBytes);
+			const VpSkeleton::ReadInfo rCheck = srcSet->Read(seq, true);
+			if (rCheck.kind != VpSkeleton::ReadInfo::Ring || rCheck.index != rSrc.index || !FitFieldMatchesP7(plOn, seq))
+			{
+				pinsLocal.Unpin();
+				dstSet->Abandon(ticket);
+				return false;
+			}
+			hdrLocal.honoured = stamp;
+			dstSet->Publish(ticket);
+			pinsLocal.Unpin();
+			return true;
+		};
+		const bool ok7 = mirrorOne(p7Dst, VpSkeleton::kP7CameraFit, plOn.bytes, plBridge.bytes, r7, p7On);
+		const bool okF = ok7 && mirrorOne(pfDst, VpSkeleton::kCameraFitField, flOn.bytes, flBridge.bytes, rF, pfOn);
+		return ok7 && okF;
+	}
+
 	void CameraLabelFill::RunLane()
 	{
 		uint64_t seq = 0;
@@ -202,40 +285,9 @@ namespace CameraLink
 		bool laneAncOk = lease.table->LaneAncestors(VpSkeleton::kP8CameraLabels, seq, hdr, pins);
 		if (!laneAncOk && m_p7OnTime && m_fieldOnTime)
 		{
-			// AUD-08: When P7 lives in the on-time lane table (different rig/table from lease.table),
-			// pin P7 + FitField from the on-time lease without writing cross-rig refs into hdr.ancestors
-			// and keep hdr.honoured stamped from lease.indicator (P8's own lane).
-			plOnPin = m_p7OnTime();
-			flOnPin = m_fieldOnTime();
-			VpSkeleton::SlotSet* p7On = plOnPin.table ? plOnPin.table->Find(VpSkeleton::kP7CameraFit) : nullptr;
-			VpSkeleton::SlotSet* pfOn = flOnPin.table ? flOnPin.table->Find(VpSkeleton::kCameraFitField) : nullptr;
-			if (p7On && pfOn && plOnPin.generation == flOnPin.generation)
-			{
-				VpAncestry::AncestorRef ref7;
-				VpAncestry::AncestorRef refF;
-				int live7 = -1;
-				int liveF = -1;
-				if (p7On->PinRef(seq, &ref7, &live7, false))
-				{
-					pins.sets[pins.count] = p7On;
-					pins.seqs[pins.count] = seq;
-					pins.liveIndex[pins.count] = live7;
-					++pins.count;
-					if (pfOn->PinRef(seq, &refF, &liveF, false))
-					{
-						pins.sets[pins.count] = pfOn;
-						pins.seqs[pins.count] = seq;
-						pins.liveIndex[pins.count] = liveF;
-						++pins.count;
-						hdr.ancestorCount = 0;
-						laneAncOk = true;
-					}
-					else
-					{
-						pins.Unpin();
-					}
-				}
-			}
+			// AUD03-P0-02: Mirror verified on-time P7 + FitField into lease.table so P8 carries valid 2-input ancestry.
+			if (MirrorOnTimeInputsToLane(seq))
+				laneAncOk = lease.table->LaneAncestors(VpSkeleton::kP8CameraLabels, seq, hdr, pins);
 		}
 		if (!laneAncOk)
 		{

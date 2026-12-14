@@ -224,6 +224,8 @@ namespace CameraLink
 
 	bool CameraLabelProducer::ProduceCompute(const CameraModel::CameraMotion& rec, const FieldCopy* field, pl_tex* slot)
 	{
+		if ((rec.bridged || rec.seededFromNext) && rec.blocks && !rec.blocks->label.empty())
+			return ProduceUpload(rec, slot);
 		if (!field || !field->Valid() || field->fwdY.size() != field->Blocks() || !rec.blocks)
 		{
 			m_error = "compute mode needs the field copy";

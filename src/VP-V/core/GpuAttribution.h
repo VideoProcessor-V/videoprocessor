@@ -136,7 +136,24 @@ namespace GpuAttribution
 			static thread_local const char* owner = nullptr;
 			return owner;
 		}
+		inline int& ThreadSuppressDepth()
+		{
+			static thread_local int depth = 0;
+			return depth;
+		}
 	}
+
+	inline bool IsThreadSuppressed() { return detail::ThreadSuppressDepth() > 0; }
+
+	// Scoped thread-local suppression of all Registry charging (e.g. private-device background warm-up threads).
+	class SuppressThreadScope
+	{
+	public:
+		SuppressThreadScope() { ++detail::ThreadSuppressDepth(); }
+		~SuppressThreadScope() { --detail::ThreadSuppressDepth(); }
+		SuppressThreadScope(const SuppressThreadScope&) = delete;
+		SuppressThreadScope& operator=(const SuppressThreadScope&) = delete;
+	};
 
 	// The owner of the VP C++ render hook running on this thread (a string literal). libplacebo runs the pass callbacks of
 	// pl_render_image synchronously inside pl_dispatch_finish/compute, so the passes a hook dispatches while the scope is open
@@ -209,6 +226,8 @@ namespace GpuAttribution
 		// One completed pass: its steps, its full description (for the report), its GPU time, the dispatch's owner (or null).
 		void Note(const char* const* steps, int numSteps, const char* description, uint64_t ns, const char* defaultOwner)
 		{
+			if (IsThreadSuppressed())
+				return;
 			std::lock_guard<std::mutex> lock(mutex_);
 			++passes_;
 			std::string owner;
@@ -267,6 +286,8 @@ namespace GpuAttribution
 		// Does NOT increment passes_ or o.passes so asynchronous query resolution never double-counts passes.
 		void NoteExternalTime(const char* /*step*/, const char* owner, uint64_t ns)
 		{
+			if (IsThreadSuppressed())
+				return;
 			if (!owner || !owner[0] || ns == 0)
 				return;
 			std::lock_guard<std::mutex> lock(mutex_);

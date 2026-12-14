@@ -272,6 +272,10 @@ struct OwnerFill {
     // Optional activation predicate (B-04 / W6-3d): when set, aheadDepth is active only while aheadActive(host) returns true.
     // Null = unconditional (default for all other fills).
     std::function<bool(const void*)> aheadActive;
+    // AUD03-P1-17: when true, this owner fill serves ONLY requests with variant.param0 == requiredParam0,
+    // allowing param0-scoped fills (e.g. PairGlobalFill param0 == 1) to coexist with default param0 == 0 readers/fills.
+    bool hasRequiredParam0 = false;
+    uint16_t requiredParam0 = 0;
 };
 
 // The lane's slots as the first G2 source (SkeletonAcquireLane.h binds it). Default variant only.
@@ -381,10 +385,10 @@ public:
     }
     // Removes a module registration (the unit must be the owner). False = none was registered.
     bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit);
-    bool HasOwnerFill(ProductId id, AcquireForm form) const
+    bool HasOwnerFill(ProductId id, AcquireForm form, VariantKey v = VariantKey()) const
     {
         std::lock_guard<std::mutex> g(mutex_);
-        return OwnerLocked(OwnerKey(id, form)) != nullptr;
+        return OwnerLocked(OwnerKey(id, form), v) != nullptr;
     }
     // L-CORE: the lane BINDS the memo: its slots become the first G2 source and its fills (the lane's CPU live computes) take
     // precedence over module registrations of the same (product, form) while bound. A second bind replaces the first (graph
@@ -687,6 +691,12 @@ public:
     }
     // The seal's question (SkeletonAcquireLane.h): did a reader publish the default CPU form of (id, seq)? Copies it.
     bool CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n) const;
+    // AUD03-P2-14: copies up to maxBytes of a Ready CPU memo entry (current epoch) and reports total byte length.
+    size_t CopyPublishedPrefix(ProductId id, uint64_t seq, uint8_t* dst, size_t maxBytes,
+                               VariantKey v = VariantKey(), size_t* outTotalBytes = nullptr) const;
+    // AUD03-P1-15 / AUD03-P1-17: non-blocking, non-mutating read of already-published CPU payload (memo or lane slot)
+    // without invoking OwnerFill, waiting on in-flight fills, or mutating lastCause_ / Decisions().
+    AcquireResult TryReadPublishedCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const;
     // Non-mutating Ready CPU checks (current epoch, zero Fail() mutation / allocation).
     bool HasReadyCpu(ProductId id, uint64_t seq, VariantKey v = VariantKey(), size_t* outBytes = nullptr) const;
     size_t PublishedCpuBytes(ProductId id, uint64_t seq, VariantKey v = VariantKey()) const {
@@ -799,7 +809,16 @@ private:
     // below the owner's edge is refused (FrameReleased), never recomputed. An owner declaring no history uses the memo's line
     // unchanged; the owner's edge is never above it, so this only ever serves frames the owner's own spots would still hold.
     bool ReleasedForOwnerLocked(uint64_t seq, const OwnerFill* ow) const;
-    const OwnerFill* OwnerLocked(uint32_t k) const;
+    struct VariantOwnerKey {
+        uint32_t baseKey = 0;
+        uint16_t param0 = 0;
+        bool operator<(const VariantOwnerKey& o) const
+        {
+            if (baseKey != o.baseKey) return baseKey < o.baseKey;
+            return param0 < o.param0;
+        }
+    };
+    const OwnerFill* OwnerLocked(uint32_t k, const VariantKey& v = VariantKey()) const;
     // COR-11: zero-alloc two-pointer merge over sorted owners_ and laneOwners_ in ascending key order; laneOwners_ shadows owners_. Caller holds mutex_.
     template <class Fn>
     void ForEachMergedOwnerLocked(Fn&& fn) const
@@ -825,6 +844,8 @@ private:
             fn(o->first, o->second);
         for (; l != lEnd; ++l)
             fn(l->first, l->second);
+        for (const auto& vo : variantOwners_)
+            fn(vo.first.baseKey, vo.second);
     }
     bool OnRenderThreadLocked() const
     {
@@ -903,6 +924,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::map<uint32_t, OwnerFill> owners_;        // module registrations
+    std::map<VariantOwnerKey, OwnerFill> variantOwners_;   // param0-scoped module registrations (hasRequiredParam0 == true)
     std::map<uint32_t, OwnerFill> laneOwners_;    // the bound lane's fills (precedence while bound)
     std::atomic<bool> hasAheadDemands_{ false };  // K#10: mirrors unconditional ActiveAheadDemands() non-empty
     std::atomic<bool> hasConditionalAhead_{ false };  // B-04: at least one fill declares aheadDepth > 0 with aheadActive predicate

@@ -292,6 +292,8 @@ namespace VpMotion
 				if (motionProducerStartRetry.Recovering())
 					motionProducerStartRetry.OnRestarted(nowMs);
 				++motionEngineWork.producerStarts;
+				if (motionProducer)
+					DetachLongPairExecutor();
 				PublishProducer(std::shared_ptr<MotionAhead::Producer>(std::move(producer)));   // hardening: atomic publish (HOOKS.md section 2)
 			}
 			else
@@ -323,6 +325,7 @@ namespace VpMotion
 			motionProducer->SetComputeEpochSource(nullptr);
 			motionProducer->SetComputeStampSource(nullptr);   // B6 M-2: detach raw `this` before Stop / release
 			motionProducer->Stop();
+			DetachLongPairExecutor();
 			PublishProducer(nullptr);   // hardening: a loop copy keeps the stopped producer alive until its use ends
 			NoteFlowSourceSize(0, 0, 0, 0);   // GEM-110 (VE-SCALE): never carry a stopped session's raster / target size into a new stream
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host_, false);
@@ -1086,7 +1089,30 @@ namespace VpMotion
 			DebugLog::Log("Vector engine: destroyed with the pre-estimate hook still registered (the consumer must clear it first)");
 		if (host_)
 			Engines().Remove(host_, this);
+		{
+			std::shared_ptr<VpLongPair::Service> lpSvc;
+			{
+				std::lock_guard<std::mutex> lock(longPairMutex_);
+				lpSvc = std::move(longPairService_);
+			}
+			if (lpSvc)
+			{
+				lpSvc->SetNvofExecutor(nullptr);
+				lpSvc->SetEpochSource(nullptr);
+			}
+		}
 		ReleaseSustainRateFallback();
+	}
+
+	void VectorEngine::DetachLongPairExecutor()
+	{
+		std::shared_ptr<VpLongPair::Service> svc;
+		{
+			std::lock_guard<std::mutex> lock(longPairMutex_);
+			svc = longPairService_;
+		}
+		if (svc)
+			svc->SetNvofExecutor(nullptr);
 	}
 
 	unsigned VectorEngine::QuerySustainFrames(unsigned referenceFrames, double periodMs)
@@ -1237,9 +1263,14 @@ namespace VpMotion
 	bool VectorEngine::ReleaseProducerFor(const void* host)
 	{
 		std::shared_ptr<MotionAhead::Producer> producer;
+		std::shared_ptr<VpLongPair::Service> lpSvc;
 		if (host)
 			Engines().WithEngine(host, [&](VectorEngine& engine) {
 				producer = std::atomic_exchange(&engine.motionProducer, std::shared_ptr<MotionAhead::Producer>());
+				{
+					std::lock_guard<std::mutex> lpLock(engine.longPairMutex_);
+					lpSvc = engine.longPairService_;
+				}
 				// W2-C1: a GPU release is a recovery event: both latches and the start back-off are cleared, so the producer starts
 				// again on the new device once wanted (the old single latch could block it until a settings change).
 				engine.motionProducerStartFailed = false;
@@ -1256,16 +1287,24 @@ namespace VpMotion
 		if (host)
 			Vpv::FrameAnalysis::NoteP1CpuDemand(host, false);
 		if (!producer)
+		{
+			if (lpSvc)
+				lpSvc->SetNvofExecutor(nullptr);
 			return false;
+		}
 		producer->SetComputeEpochSource(nullptr);   // RA1-M3: barrier and detach raw `this` before Stop / external drop
 		producer->SetComputeStampSource(nullptr);   // B6 M-2: barrier and detach raw `this` before Stop / external drop
 		producer->Stop();   // joins its worker; a render-loop copy still held only sees a stopped producer
+		if (lpSvc)
+			lpSvc->SetNvofExecutor(nullptr);
 		return true;
 	}
 
 	// ---- P5a-5: records for IVectorEngine (render thread; CPU only, nothing logged) ----------------------------------
 	void VectorEngine::NoteEstimated(bool done, uint64_t aSequence, uint64_t bSequence, uint64_t epochAtChoice)
 	{
+		const uint64_t priorSnapshotFrom = snapshotOfFrom_;
+		snapshotOfFrom_ = 0;
 		if (!done || aSequence == 0 || bSequence <= aSequence)
 			return;
 		// An invalidation that landed between the pair's choice and here: the field is of an older epoch, never
@@ -1287,7 +1326,7 @@ namespace VpMotion
 		// Y1b: the old live record moves to the snapshot ring ONLY when the matcher's snapshot of exactly that pair succeeded
 		// (the ahead estimate's SnapshotForWarp, told through NoteSnapshotTaken) and it is still of the current epoch;
 		// otherwise it is gone, as before.
-		if (snapshotOfFrom_ != 0 && live.from == snapshotOfFrom_ && motionValidity.Current(live.epoch))
+		if (priorSnapshotFrom != 0 && live.from == priorSnapshotFrom && motionValidity.Current(live.epoch))
 		{
 			// Evict any existing snapshot record occupying physical matcherSlot == 0 (matching NoteAheadField)
 			// so overwritten slot-0 records never pile up and evict live matcherSlot >= 1 ahead records.
@@ -1305,7 +1344,6 @@ namespace VpMotion
 				fields_[i] = fields_[i - 1];
 			fields_[1].matcherSlot = 0;   // single-snapshot SnapshotForWarp occupies matcher slot 0
 		}
-		snapshotOfFrom_ = 0;
 		// Clear and compact any snapshot slot that previously held bSequence so FindByTo never sees a duplicate.
 		for (size_t i = 1; i < kFieldSlots; ++i)
 		{
@@ -1366,6 +1404,8 @@ namespace VpMotion
 		eraFirstFrom_ = 0;
 		activeEstimatePixels_ = 0;
 		lastMatcherGpuPassMs_ = 0.0;
+		if (laneAhead_)
+			laneAhead_->engine.ClearMade();
 		ReleaseSustainRateFallback();
 	}
 
@@ -1489,12 +1529,36 @@ namespace VpMotion
 		r.to = to;   // no producer pair: the slot says so (valid false), an older pair's record is not served for it
 		if (!global)
 			return;
-		const double cell = DejudderPolicy::EngineCellSourcePixels(searchHalvings);
+		double cellX = DejudderPolicy::EngineCellSourcePixels(searchHalvings);
+		double cellY = cellX;
+		{
+			int srcW = 0, srcH = 0;
+			{
+				std::lock_guard<std::mutex> lock(flowMutex_);
+				srcW = flowSize_.sourceW;
+				srcH = flowSize_.sourceH;
+			}
+			if (srcW > 0 && srcH > 0 && searchHalvings >= 0 && searchHalvings <= 4)
+			{
+				int ew = (srcW + 1) / 2;
+				int eh = (srcH + 1) / 2;
+				for (int h = 0; h < searchHalvings; ++h)
+				{
+					ew = (ew + 1) / 2;
+					eh = (eh + 1) / 2;
+				}
+				if (ew > 0 && eh > 0)
+				{
+					cellX = 4.0 * static_cast<double>(srcW) / static_cast<double>(ew);
+					cellY = 4.0 * static_cast<double>(srcH) / static_cast<double>(eh);
+				}
+			}
+		}
 		r.epoch = motionValidity.Epoch();
 		// Usable as the statistics consumers use it (W1-C4: the pair's one sample, MotionRecord::SampleOf: ambiguity z < 0.9).
 		r.valid = usable;
-		r.x = cell * static_cast<double>(global[0]);
-		r.y = cell * static_cast<double>(global[1]);
+		r.x = cellX * static_cast<double>(global[0]);
+		r.y = cellY * static_cast<double>(global[1]);
 	}
 
 	// ---- P5a-5: IVectorEngine from today's state ---------------------------------------------------------------------
@@ -1669,7 +1733,31 @@ namespace VpMotion
 		out.gridW = s.gridW;
 		out.gridH = s.gridH;
 		out.blockSize = SeedField::kSourceBlockSize * per;
-		out.scaleToSourcePx = 2.0f * static_cast<float>(per);   // half-size px of the searching instance -> source px
+		out.scaleToSourcePx = 2.0f * static_cast<float>(per);   // half-size px of the searching instance -> source px (X axis)
+		out.scaleToSourcePxY = out.scaleToSourcePx;              // Y axis (populated per-axis below when source raster is known)
+		{
+			int srcW = 0, srcH = 0;
+			{
+				std::lock_guard<std::mutex> lock(flowMutex_);
+				srcW = flowSize_.sourceW;
+				srcH = flowSize_.sourceH;
+			}
+			if (srcW > 0 && srcH > 0)
+			{
+				int ew = (srcW + 1) / 2;
+				int eh = (srcH + 1) / 2;
+				for (int h = 0; h < s.halvings; ++h)
+				{
+					ew = (ew + 1) / 2;
+					eh = (eh + 1) / 2;
+				}
+				if (ew > 0 && eh > 0 && (ew + 7) / 8 == s.gridW && (eh + 7) / 8 == s.gridH)
+				{
+					out.scaleToSourcePx = static_cast<float>(static_cast<double>(srcW) / static_cast<double>(ew));
+					out.scaleToSourcePxY = static_cast<float>(static_cast<double>(srcH) / static_cast<double>(eh));
+				}
+			}
+		}
 		out.quantumSourcePx = 0.25f * out.scaleToSourcePx;      // camfix R2: the seed is the NVOF engine's own field in those px (its quantum is 0.25 of one)
 		out.sourceGridW = s.liveGridW;
 		out.sourceGridH = s.liveGridH;
@@ -2854,10 +2942,32 @@ namespace VpMotion
 	void VectorEngine::UpdateLaneAhead(const LaneAhead::Input& facts, uint64_t sourceFrame, bool originalPathway)
 	{
 		LaneAhead::LaneAheadState& s = LaneAheadStateOf();
+		LaneAhead::Input in = facts;
+		const int ringCap = s.ring->Capacity();
+		if (ringCap > 0)
+		{
+			in.requestedDepth = (std::min)(in.requestedDepth, ringCap);
+			in.queuedAfterNext = (std::min)(in.queuedAfterNext, ringCap);
+		}
+		in.held = s.ring->Held();
+		s.engine.SetFacts(in, sourceFrame);
 		// D6 #8: honour live VRAM governor reduction/shed grants for kUserMotionMatcher by suspending the
 		// ahead field ring and dropping its held VRAM to 0 while keeping its demand level visible to the governor.
 		if (VpSkeleton::VramUsers::Instance().IsReduced(VpSkeleton::kUserMotionMatcher))
 		{
+			s.lastRefusal = "ahead field ring reduced by VRAM governor";
+			if (s.ring)
+			{
+				for (int i = 0; i < s.ring->Held(); ++i)
+				{
+					if (s.engine.MadeHere(s.ring->At(i)))
+					{
+						s.ring->Discard(LaneAhead::DiscardCause::Resync);
+						break;
+					}
+				}
+			}
+			s.engine.ClearMade();
 			WithdrawLaneAhead(s);
 			SyncLaneAheadRaise(s, false);
 			if (aheadRingVramBytes_ > 0)
@@ -2872,29 +2982,39 @@ namespace VpMotion
 			}
 			return;
 		}
-		if (aheadRingVramBytes_ > 0)
-		{
-			VpSkeleton::VramUsers::Instance().DeclareStepped(
-				&aheadRingVramBytes_,
-				VpSkeleton::kUserMotionMatcher,
-				aheadRingVramBytes_,
-				VpSkeleton::Tier::T1,
-				"ahead field ring off (render-time estimate runs)");
-		}
-		LaneAhead::Input in = facts;
-		const int ringCap = s.ring->Capacity();
-		if (ringCap > 0)
-		{
-			in.requestedDepth = (std::min)(in.requestedDepth, ringCap);
-			in.queuedAfterNext = (std::min)(in.queuedAfterNext, ringCap);
-		}
-		in.held = s.ring->Held();
-		s.engine.SetFacts(in, sourceFrame);
 		const bool keyOn = LaneAhead::KeyOn(facts.key, facts.autoAccepted);
 		// The analysis-lane raise (owner's demand-driven rule): only while the key resolves on, the matcher runs and the pathway is VP-V.
 		SyncLaneAheadRaise(s, !originalPathway && keyOn && facts.matcherActive);
 		VpSkeleton::SpareHost* const spare = originalPathway ? nullptr : LaneAheadSpare(s);
 		const bool want = spare != nullptr && s.engine.EstimateBound() && LaneAhead::Decide(in).reason == LaneAhead::Reason::Ahead;
+		if (want)
+		{
+			// Declare only extra ring slots beyond slot 0 (slot 0 is already declared by MatcherLifecycle::DeclareAndActivate).
+			const int extraDepth = ringCap > 1 ? (ringCap - 1) : 0;
+			int srcW = 0, srcH = 0;
+			{
+				std::lock_guard<std::mutex> lock(flowMutex_);
+				srcW = flowSize_.sourceW;
+				srcH = flowSize_.sourceH;
+			}
+			if (extraDepth > 0 && srcW > 0 && srcH > 0)
+				DeclareAheadRingVram(static_cast<uint32_t>(srcW), static_cast<uint32_t>(srcH), extraDepth);
+			else if (extraDepth <= 0)
+				ReleaseAheadRingVram();
+			else if (aheadRingVramBytes_ > 0)
+			{
+				VpSkeleton::VramUsers::Instance().DeclareStepped(
+					&aheadRingVramBytes_,
+					VpSkeleton::kUserMotionMatcher,
+					aheadRingVramBytes_,
+					VpSkeleton::Tier::T1,
+					"ahead field ring off (render-time estimate runs)");
+			}
+		}
+		else
+		{
+			ReleaseAheadRingVram();
+		}
 		if (s.registered && (spare != s.registeredOn || !want || !s.work || !spare->Slot().Has(s.work.get())))
 			WithdrawLaneAhead(s);
 		if (!want || s.registered)
@@ -2952,7 +3072,14 @@ namespace VpMotion
 	{
 		if (!laneAhead_ || !laneAhead_->work || !laneAhead_->ring)
 			return false;
-		return laneAhead_->ring->Holds(from, to) && laneAhead_->engine.MadeHere(from, to);
+		const LaneAhead::AheadRing& ring = *laneAhead_->ring;
+		for (int i = 0; i < ring.Held(); ++i)
+		{
+			const LaneAhead::EntryKey& e = ring.At(i);
+			if (e.from == from && e.to == to)
+				return laneAhead_->engine.MadeHere(e);
+		}
+		return false;
 	}
 
 	bool VectorEngine::ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot)
@@ -2962,9 +3089,27 @@ namespace VpMotion
 		if (!laneAhead_ || !laneAhead_->work)
 			return false;
 		LaneAhead::LaneAheadState& s = *laneAhead_;
-		if (s.ring->Holds(from, to) && !s.engine.MadeHere(from, to))
-			return false;   // a pair the render-side ahead made: its own consume takes it
+		if (s.ring)
+		{
+			for (int i = 0; i < s.ring->Held(); ++i)
+			{
+				const LaneAhead::EntryKey& e = s.ring->At(i);
+				if (e.from == from && e.to == to)
+				{
+					if (!s.engine.MadeHere(e))
+						return false;   // a pair the render-side ahead made: its own consume takes it
+					break;
+				}
+			}
+		}
 		return s.work->ConsumeAtRender(from, to, epoch, slot);
+	}
+
+	void VectorEngine::DiscardLaneAheadAtRender(LaneAhead::DiscardCause cause)
+	{
+		if (!laneAhead_ || !laneAhead_->work)
+			return;
+		laneAhead_->work->DiscardUnusableAtRender(cause);
 	}
 
 	bool VectorEngine::LaneAheadRegistered() const

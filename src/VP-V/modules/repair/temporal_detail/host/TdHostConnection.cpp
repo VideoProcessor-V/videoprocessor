@@ -627,6 +627,12 @@ namespace TdV2
 			bFrame.sourceHeight = (lastSourceH_ > 0) ? lastSourceH_ : (rebased ? input_.height : h);
 			bFrame.cropOriginX = lastCropOriginX_;
 			bFrame.cropOriginY = lastCropOriginY_;
+			FastObjects::FastObjectTrackSet bFoTracks;
+			if (lastFastObjectsForSeq_ && lastFastObjectsForSeq_(seq, bFoTracks) &&
+				bFoTracks.hasFrame && bFoTracks.frameIndex == seq)
+			{
+				bFrame.fastObjects = &bFoTracks;
+			}
 			PopulateFrameInputForSeq(
 				bFrame, seq, (demand != nullptr && declaredHost_ != nullptr) ? &seqProducts : nullptr,
 				lastFaceWanted_, nullptr, localSeqInput,
@@ -867,7 +873,9 @@ namespace TdV2
 		ResampledCellMasks targetMasks;
 		if (!perPictureOnly)
 			BuildTargetCellMasks(activeIn, w, h, cfg.cellPx, targetMasks);
-		const pl_tex sharedFoMaskTex = (!perPictureOnly && seq == input_.seq && !rebased)
+		if (rebased || lastFoMaskD3dTex_ == nullptr)
+			(void)gpu_->ResolveSharedFastObjectMaskTex(gpu, nullptr, 0, 0);
+		const pl_tex sharedFoMaskTex = (!perPictureOnly && seq == input_.seq && !rebased && lastFoMaskD3dTex_ != nullptr)
 			? gpu_->ResolveSharedFastObjectMaskTex(gpu, lastFoMaskD3dTex_, cellsW, cellsH)
 			: nullptr;
 

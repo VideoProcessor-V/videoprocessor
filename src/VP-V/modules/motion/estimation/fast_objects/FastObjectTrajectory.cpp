@@ -19,16 +19,25 @@ namespace FastObjects
 		constexpr double kForbiddenCost = 1e12;
 		// Clutter hotspot suppression threshold: 3 clutter rejections within decay window (matches 3-frame confirmation).
 		constexpr float kHotspotSuppressThreshold = 3.0f;
+		// Saturation ceiling: caps post-clutter recovery to 2*ln(2) ~ 1.39 s.
+		constexpr float kHotspotMaxHeat = 2.0f * kHotspotSuppressThreshold;
 		// Uniform 1-source-px quantization std floor for Cramer-Rao centroid localization.
 		constexpr double kCentroidFloorPx = kInvSqrt12;
 
 		// Analytical 2x2 Jacobian of 3x3 homography p at picture-centred (x, y).
 		inline void HomographyJacobian(const CameraModel::Params& p, double x, double y, double j[4])
 		{
+			const double h8 = p.h[8];
 			const double nx = p.h[0] * x + p.h[1] * y + p.h[2];
 			const double ny = p.h[3] * x + p.h[4] * y + p.h[5];
-			const double w = p.h[6] * x + p.h[7] * y + p.h[8];
-			const double iw = (std::fabs(w) > 1e-12) ? (1.0 / w) : 0.0;
+			const double w = p.h[6] * x + p.h[7] * y + h8;
+			if (!CameraModel::IsFiniteBits(w) || !CameraModel::IsFiniteBits(h8) ||
+				!(std::fabs(h8) > 1e-12) || !((w * h8) > 1e-4 * (h8 * h8)))
+			{
+				j[0] = j[1] = j[2] = j[3] = 0.0;
+				return;
+			}
+			const double iw = 1.0 / w;
 			const double u = nx * iw;
 			const double v = ny * iw;
 			j[0] = (p.h[0] - p.h[6] * u) * iw;
@@ -519,7 +528,8 @@ namespace FastObjects
 
 		PerspectiveFitResult FitPerspectiveDepth(
 			const WindowSample* s, int n, const SampleWeights& sw,
-			double pairSeconds, const CameraModel::Rect& picture)
+			double pairSeconds, const CameraModel::Rect& picture,
+			double maxSpeedPxSec, double maxPhysAccelPxSec2)
 		{
 			PerspectiveFitResult out;
 			if (n < 4)
@@ -573,9 +583,11 @@ namespace FastObjects
 			{
 				for (int i = 0; i < n; ++i)
 				{
-					if (!(1.0 + kVal * sw.tNorm[i] > 0.1))
+					if (!(1.0 + kVal * sw.tNorm[i] > 0.25))
 						return false;
 				}
+				if (pairSeconds > 0.0 && !(1.0 + kVal * (pairSeconds / sw.tScale) > 0.25))
+					return false;
 				const int dim = 2 * order;
 				double A[6][6];
 				double b[6];
@@ -675,10 +687,18 @@ namespace FastObjects
 			double bicBal = 1e30;
 			if (okBal)
 			{
-				const double ay3D = solBal[5];
+				const double Vx0Bal = solBal[1] / sw.tScale;
+				const double Ax0Bal = solBal[2] / (sw.tScale * sw.tScale);
+				const double Ay0Bal = solBal[5] / (sw.tScale * sw.tScale);
 				const double sigmaAy3D = std::sqrt(invBal[5]);
-				if (ay3D >= -3.0 * sigmaAy3D)
+				const double picW = picture.Empty() ? 1920.0 : static_cast<double>(picture.Width());
+				const double picH = picture.Empty() ? 1080.0 : static_cast<double>(picture.Height());
+				const double magnusFloor3D = (std::min)(0.0, picH - ((Vx0Bal / c0) * (Vx0Bal / c0)) / (std::max)(2.0 * picW, 1.0));
+				if (Ay0Bal / c0 >= magnusFloor3D - 3.0 * (sigmaAy3D / (c0 * sw.tScale * sw.tScale)) &&
+					std::hypot(Ax0Bal, Ay0Bal) / c0 <= maxPhysAccelPxSec2)
+				{
 					bicBal = chi2Bal + 7.0 * log2N;
+				}
 			}
 
 			if (!okLin && !(bicBal < 1e29))
@@ -718,6 +738,16 @@ namespace FastObjects
 			const double ax0 = (Ax0 - 2.0 * c1Sec * vx0) / c0;
 			const double ay0 = (Ay0 - 2.0 * c1Sec * vy0) / c0;
 
+			const double nextDispX = p1x - p0x;
+			const double nextDispY = p1y - p0y;
+			if (!CameraModel::IsFiniteBits(vx0) || !CameraModel::IsFiniteBits(vy0) ||
+				!CameraModel::IsFiniteBits(nextDispX) || !CameraModel::IsFiniteBits(nextDispY) ||
+				std::hypot(vx0, vy0) > maxSpeedPxSec ||
+				(pairSeconds > 0.0 && std::hypot(nextDispX, nextDispY) > maxSpeedPxSec * pairSeconds))
+			{
+				return out;
+			}
+
 			out.ok = true;
 			out.type = pickBal ? TrajectoryType::Ballistic : TrajectoryType::LinearGlide;
 			out.p0x = p0x;
@@ -726,8 +756,8 @@ namespace FastObjects
 			out.vySec = vy0;
 			out.axSec2 = ax0;
 			out.aySec2 = ay0;
-			out.nextDispX = p1x - p0x;
-			out.nextDispY = p1y - p0y;
+			out.nextDispX = nextDispX;
+			out.nextDispY = nextDispY;
 			out.radiusAtZero = r0;
 			out.radiusRatePerSec = -c1Sec * r0 * r0;
 			out.chi2 = pickBal ? chi2Bal : chi2Lin;
@@ -848,8 +878,10 @@ namespace FastObjects
 		{
 			if (!cfg.enableEpipolarParallaxFilter || !obs.camPrevUsable || !(pairSeconds > 0.0) || winCount < 3)
 				return false;
-			// Never reject Ballistic gravity arcs, Impulse bounces, motion-blur stretched balls, or fast NVOF-verified balls.
-			if (cls.type != TrajectoryType::LinearGlide || cls.blurStretched || hasStrongNvofBallSupport)
+			// Never reject Ballistic gravity arcs, Impulse bounces, motion-blur stretched balls,
+			// non-zero tangential acceleration fits, or physically corroborated balls.
+			if (cls.type != TrajectoryType::LinearGlide || cls.blurStretched || hasStrongNvofBallSupport ||
+				std::hypot(cls.axSec2, cls.aySec2) > 1e-3)
 				return false;
 
 			const double picCx = obs.picture.Empty() ? 0.0 : obs.picture.CentreX();
@@ -1214,7 +1246,7 @@ namespace FastObjects
 		double bicPersp = 1e30;
 		if (cfg.enablePerspectiveDepth && n >= 4)
 		{
-			persp = FitPerspectiveDepth(samples, n, sw, pairSeconds, picture);
+			persp = FitPerspectiveDepth(samples, n, sw, pairSeconds, picture, maxSpeedPxSec, maxPhysAccelPxSec2);
 			if (persp.ok)
 			{
 				const int pDof = 2 * n - persp.dofParams;
@@ -1458,9 +1490,14 @@ namespace FastObjects
 		for (uint32_t i = 0; i < kMaxTracksHardCap; ++i)
 			tracks_[i] = TrackRecord{};
 		std::memset(hotspotHeat_, 0, sizeof(hotspotHeat_));
+		lastHotspotPicture_ = CameraModel::Rect{};
 		lastHotspotSuppressed_ = 0;
 		lastBirthsRefused_ = 0;
 		lastTemplateRejected_ = 0;
+		lastPeriodicLatticeRejected_ = 0;
+		lastBounceAssociations_ = 0;
+		lastSprtOccludedCoasts_ = 0;
+		debugRejectCount_ = 0;
 	}
 
 	void TrajectoryTracker::ResetSession()
@@ -1549,7 +1586,7 @@ namespace FastObjects
 		const float fgy = std::fmin(std::fmax(std::floor(fy * static_cast<float>(kHotspotGridH)), 0.0f), static_cast<float>(kHotspotGridH - 1));
 		const int gx = static_cast<int>(fgx);
 		const int gy = static_cast<int>(fgy);
-		hotspotHeat_[gy * kHotspotGridW + gx] += amount;
+		hotspotHeat_[gy * kHotspotGridW + gx] = std::fmin(hotspotHeat_[gy * kHotspotGridW + gx] + amount, kHotspotMaxHeat);
 	}
 
 	float TrajectoryTracker::HotspotHeatAt(float x, float y, const CameraModel::Rect& picture) const
@@ -1688,10 +1725,12 @@ namespace FastObjects
 				const double cCx = (cSlot >= 0 && !ring_[cSlot].picture.Empty()) ? ring_[cSlot].picture.CentreX() : 0.0;
 				const double cCy = (cSlot >= 0 && !ring_[cSlot].picture.Empty()) ? ring_[cSlot].picture.CentreY() : 0.0;
 				double mx = 0.0, my = 0.0;
-				CameraModel::Apply(hPrevToCur, pb.cx - pCx, pb.cy - pCy, &mx, &my);
-				stepX = (cb.cx - cCx) - mx;
-				stepY = (cb.cy - cCy) - my;
-				haveStep = true;
+				if (ApplyHomographyGuarded(hPrevToCur, pb.cx - pCx, pb.cy - pCy, mx, my))
+				{
+					stepX = (cb.cx - cCx) - mx;
+					stepY = (cb.cy - cCy) - my;
+					haveStep = true;
+				}
 			}
 			if (needStep && !haveStep)
 				continue;
@@ -1731,6 +1770,7 @@ namespace FastObjects
 		const double picCy = picture.Empty() ? 0.0 : picture.CentreY();
 		const double stepDt = (dtSec > 0.0) ? dtSec : 0.0;
 		const uint32_t effLag = (lagSteps > 0u) ? lagSteps : 1u;
+		const int latestSlot = hasLatestFrame_ ? FindRingSlot(latestFrameIndex_) : -1;
 
 		uint32_t count = 0u;
 		// Pass 0: confirmed / coasting tracks FIRST (priority 0: never evicted by clutter).
@@ -1756,24 +1796,59 @@ namespace FastObjects
 				const double tileSpanSrc = static_cast<double>(kActiveTileSamples) * pitch;
 				double pad = 2.0 * trk.emaRadiusPx + 2.0 * cellHaloSrc;
 
-				if (trk.confirmed && trk.hasFittedState && stepDt > 0.0)
+				auto projectAnchorToGpu = [&](uint64_t anchorFrame, double anchorX, double anchorY, double& outX, double& outY, double& outCamVar)
 				{
-					const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
-					double sx = trk.fittedX + trk.fittedVxSec * totalDt + 0.5 * trk.fittedAxSec2 * totalDt * totalDt;
-					double sy = trk.fittedY + trk.fittedVySec * totalDt + 0.5 * trk.fittedAySec2 * totalDt * totalDt;
+					outCamVar = 0.0;
+					const int aSlot = FindRingSlot(anchorFrame);
+					const double aCx = (aSlot >= 0 && !ring_[aSlot].picture.Empty()) ? ring_[aSlot].picture.CentreX() : picCx;
+					const double aCy = (aSlot >= 0 && !ring_[aSlot].picture.Empty()) ? ring_[aSlot].picture.CentreY() : picCy;
+					CameraModel::Params hAnchorToLatest = IdentityHomography();
+					bool hasChain = true;
+					if (hasLatestFrame_ && anchorFrame < latestFrameIndex_)
+						hasChain = ComposeHomographyBetween(anchorFrame, latestFrameIndex_, hAnchorToLatest, outCamVar);
+					CameraModel::Params hTotal = hasChain ? hAnchorToLatest : IdentityHomography();
+					bool useTotal = hasChain && (hasLatestFrame_ && anchorFrame < latestFrameIndex_);
 					if (camPrevUsable)
 					{
-						double mx = 0.0, my = 0.0;
-						CameraModel::Apply(camPrevToCur, sx - picCx, sy - picCy, &mx, &my);
-						px = mx + picCx;
-						py = my + picCy;
+						if (useTotal)
+						{
+							bool compOk = false;
+							const CameraModel::Params composed = ComposeHomography(camPrevToCur, hAnchorToLatest, &compOk);
+							hTotal = compOk ? composed : camPrevToCur;
+						}
+						else
+						{
+							hTotal = camPrevToCur;
+						}
+						useTotal = true;
 					}
-					else
+					if (useTotal)
 					{
-						px = sx;
-						py = sy;
+						double mx = 0.0, my = 0.0;
+						if (ApplyHomographyGuarded(hTotal, anchorX - aCx, anchorY - aCy, mx, my))
+						{
+							outX = mx + picCx;
+							outY = my + picCy;
+							return;
+						}
 					}
-					const double posSig = std::sqrt(std::fmax(trk.fittedPosVarPx2 + trk.fittedVelVarPx2PerSec2 * totalDt * totalDt, 1.0));
+					outX = anchorX;
+					outY = anchorY;
+				};
+
+				if (trk.confirmed && trk.hasFittedState && stepDt > 0.0)
+				{
+					const double dtToLatest = (latestSlot >= 0 && ring_[latestSlot].timestampSec >= trk.fittedTimestampSec)
+						? (ring_[latestSlot].timestampSec - trk.fittedTimestampSec)
+						: (static_cast<double>((hasLatestFrame_ && latestFrameIndex_ > trk.fittedFrameIndex) ? (latestFrameIndex_ - trk.fittedFrameIndex) : trk.coastFrames) * stepDt);
+					const double totalDt = dtToLatest + static_cast<double>(effLag) * stepDt;
+					const double sx = trk.fittedX + trk.fittedVxSec * totalDt + 0.5 * trk.fittedAxSec2 * totalDt * totalDt;
+					const double sy = trk.fittedY + trk.fittedVySec * totalDt + 0.5 * trk.fittedAySec2 * totalDt * totalDt;
+					double camVarFit = 0.0;
+					projectAnchorToGpu(trk.fittedFrameIndex, sx, sy, px, py, camVarFit);
+					const double dt2 = totalDt * totalDt;
+					const double posSig = std::sqrt(std::fmax(
+						trk.fittedPosVarPx2 + camVarFit + trk.fittedVelVarPx2PerSec2 * dt2 + 0.25 * trk.fittedAccVarPx2PerSec4 * dt2 * dt2, 1.0));
 					pad = std::fmax(pad, 3.0 * posSig + trk.emaRadiusPx + cellHaloSrc);
 				}
 				else if (trk.historyCount >= 2 && stepDt > 0.0)
@@ -1782,7 +1857,10 @@ namespace FastObjects
 					const double dtPrev = lastPt.timestampSec - prevPt.timestampSec;
 					if (dtPrev > 0.0)
 					{
-						const double totalDt = static_cast<double>(trk.coastFrames + effLag) * stepDt;
+						const double dtToLatest = (latestSlot >= 0 && ring_[latestSlot].timestampSec >= lastPt.timestampSec)
+							? (ring_[latestSlot].timestampSec - lastPt.timestampSec)
+							: (static_cast<double>((hasLatestFrame_ && latestFrameIndex_ > lastPt.frameIndex) ? (latestFrameIndex_ - lastPt.frameIndex) : trk.coastFrames) * stepDt);
+						const double totalDt = dtToLatest + static_cast<double>(effLag) * stepDt;
 						double basePrevX = static_cast<double>(prevPt.blob.cx);
 						double basePrevY = static_cast<double>(prevPt.blob.cy);
 						CameraModel::Params hPrevToLast;
@@ -1796,34 +1874,24 @@ namespace FastObjects
 							const double lCx = (lSlot >= 0 && !ring_[lSlot].picture.Empty()) ? ring_[lSlot].picture.CentreX() : picCx;
 							const double lCy = (lSlot >= 0 && !ring_[lSlot].picture.Empty()) ? ring_[lSlot].picture.CentreY() : picCy;
 							double pmx = 0.0, pmy = 0.0;
-							CameraModel::Apply(hPrevToLast, basePrevX - pCx, basePrevY - pCy, &pmx, &pmy);
-							basePrevX = pmx + lCx;
-							basePrevY = pmy + lCy;
+							if (ApplyHomographyGuarded(hPrevToLast, basePrevX - pCx, basePrevY - pCy, pmx, pmy))
+							{
+								basePrevX = pmx + lCx;
+								basePrevY = pmy + lCy;
+							}
 						}
 						const double vxStab = (static_cast<double>(lastPt.blob.cx) - basePrevX) / dtPrev;
 						const double vyStab = (static_cast<double>(lastPt.blob.cy) - basePrevY) / dtPrev;
 						const double sx = static_cast<double>(lastPt.blob.cx) + vxStab * totalDt;
 						const double sy = static_cast<double>(lastPt.blob.cy) + vyStab * totalDt;
-						if (camPrevUsable)
-						{
-							double mx = 0.0, my = 0.0;
-							CameraModel::Apply(camPrevToCur, sx - picCx, sy - picCy, &mx, &my);
-							px = mx + picCx;
-							py = my + picCy;
-						}
-						else
-						{
-							px = sx;
-							py = sy;
-						}
+						double camVarLast = 0.0;
+						projectAnchorToGpu(lastPt.frameIndex, sx, sy, px, py, camVarLast);
 					}
 				}
-				else if (camPrevUsable)
+				else
 				{
-					double mx = 0.0, my = 0.0;
-					CameraModel::Apply(camPrevToCur, px - picCx, py - picCy, &mx, &my);
-					px = mx + picCx;
-					py = my + picCy;
+					double camVarLast = 0.0;
+					projectAnchorToGpu(lastPt.frameIndex, px, py, px, py, camVarLast);
 				}
 
 				PredictedTileHint& h = outHints[count++];
@@ -1844,16 +1912,19 @@ namespace FastObjects
 		bool IsPointOccludedByP8(const FrameObservation& obs, double sx, double sy)
 		{
 			if ((!obs.blockLabels && !obs.blockExcluded) ||
-				obs.guardGridW <= 0 || obs.guardGridH <= 0 || !(obs.guardBlockSrcPx > 0.0))
+				obs.guardGridW <= 0 || obs.guardGridH <= 0 || !(obs.guardBlockSrcPx > 0.0) ||
+				!CameraModel::IsFiniteBits(sx) || !CameraModel::IsFiniteBits(sy))
 				return false;
 			if (!obs.picture.Empty())
 			{
-				if (sx < static_cast<double>(obs.picture.left) || sx >= static_cast<double>(obs.picture.right) ||
-					sy < static_cast<double>(obs.picture.top) || sy >= static_cast<double>(obs.picture.bottom))
+				if (!(sx >= static_cast<double>(obs.picture.left) && sx < static_cast<double>(obs.picture.right) &&
+					sy >= static_cast<double>(obs.picture.top) && sy < static_cast<double>(obs.picture.bottom)))
 					return false;
 			}
-			const int gbx = std::min(std::max(static_cast<int>(std::floor(sx / obs.guardBlockSrcPx)), 0), obs.guardGridW - 1);
-			const int gby = std::min(std::max(static_cast<int>(std::floor(sy / obs.guardBlockSrcPx)), 0), obs.guardGridH - 1);
+			const double fgx = std::fmin(std::fmax(std::floor(sx / obs.guardBlockSrcPx), 0.0), static_cast<double>(obs.guardGridW - 1));
+			const double fgy = std::fmin(std::fmax(std::floor(sy / obs.guardBlockSrcPx), 0.0), static_cast<double>(obs.guardGridH - 1));
+			const int gbx = static_cast<int>(fgx);
+			const int gby = static_cast<int>(fgy);
 			const size_t gidx = static_cast<size_t>(gby) * static_cast<size_t>(obs.guardGridW) + static_cast<size_t>(gbx);
 			if (obs.blockExcluded && obs.blockExcluded[gidx] != 0)
 				return true;
@@ -1867,16 +1938,20 @@ namespace FastObjects
 		// yet exhibit sharp local contrast edges |grad Y| >= 0.08 full-scale that attenuate or slice a passing ball's 3-frame residual.
 		bool IsPointOnHighContrastStaticStructure(const FrameObservation& obs, const Config& cfg, double sx, double sy)
 		{
-			if (obs.assocLumaW < 3 || obs.assocLumaH < 3 || !(obs.assocLumaScale > 0.0f))
+			if (obs.assocLumaW < 3 || obs.assocLumaH < 3 || !(obs.assocLumaScale > 0.0f) ||
+				!CameraModel::IsFiniteBits(sx) || !CameraModel::IsFiniteBits(sy))
 				return false;
 			const bool hasF = (obs.assocLumaCur != nullptr);
 			const bool hasU = (!hasF && obs.assocLumaCurU16 != nullptr);
 			if (!hasF && !hasU)
 				return false;
-			const int hx = static_cast<int>(std::floor(sx / static_cast<double>(obs.assocLumaScale)));
-			const int hy = static_cast<int>(std::floor(sy / static_cast<double>(obs.assocLumaScale)));
-			if (hx < 1 || hx >= obs.assocLumaW - 1 || hy < 1 || hy >= obs.assocLumaH - 1)
+			const double fhx = std::floor(sx / static_cast<double>(obs.assocLumaScale));
+			const double fhy = std::floor(sy / static_cast<double>(obs.assocLumaScale));
+			if (!(fhx >= 1.0 && fhx < static_cast<double>(obs.assocLumaW - 1) &&
+				fhy >= 1.0 && fhy < static_cast<double>(obs.assocLumaH - 1)))
 				return false;
+			const int hx = static_cast<int>(fhx);
+			const int hy = static_cast<int>(fhy);
 			const double fullScale = (cfg.lumaFullScale > 0.0) ? cfg.lumaFullScale : 1.0;
 			auto rd = [&](int x, int y) -> double {
 				const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(obs.assocLumaW) + static_cast<size_t>(x);
@@ -2079,6 +2154,13 @@ namespace FastObjects
 			ResetScene();
 		}
 
+		if (!obs.picture.Empty())
+		{
+			if (!lastHotspotPicture_.Empty() && !(obs.picture == lastHotspotPicture_))
+				std::memset(hotspotHeat_, 0, sizeof(hotspotHeat_));
+			lastHotspotPicture_ = obs.picture;
+		}
+
 		if (cfg.enableHotspotAutoMask && obs.dtFromPrevSec > 0.0)
 			DecayHotspots(obs.dtFromPrevSec, cfg.hotspotDecaySec);
 
@@ -2102,6 +2184,13 @@ namespace FastObjects
 		// preserve homography chaining across the gap and coast active tracks cleanly without spawning blobs.
 		if (obs.cameraBridgeOnly)
 		{
+			lastHotspotSuppressed_ = 0;
+			lastBirthsRefused_ = 0;
+			lastTemplateRejected_ = 0;
+			lastPeriodicLatticeRejected_ = 0;
+			lastBounceAssociations_ = 0;
+			lastSprtOccludedCoasts_ = 0;
+			debugRejectCount_ = 0;
 			ring_[slot].blobCount = 0;
 			ring_[slot].blockLabels = nullptr;
 			ring_[slot].blockExcluded = nullptr;
@@ -2129,6 +2218,13 @@ namespace FastObjects
 		// Repeat frame (dt == 0): do not advance kinematic prediction or add duplicate zero-dt samples.
 		if (ringCount_ > 1 && !(obs.dtFromPrevSec > 0.0))
 		{
+			lastHotspotSuppressed_ = 0;
+			lastBirthsRefused_ = 0;
+			lastTemplateRejected_ = 0;
+			lastPeriodicLatticeRejected_ = 0;
+			lastBounceAssociations_ = 0;
+			lastSprtOccludedCoasts_ = 0;
+			debugRejectCount_ = 0;
 			ring_[slot].blockLabels = nullptr;
 			ring_[slot].blockExcluded = nullptr;
 			ring_[slot].assocLumaPrev = nullptr;
@@ -2148,6 +2244,106 @@ namespace FastObjects
 		ring_[slot].assocLumaCur = nullptr;
 		ring_[slot].assocLumaPrevU16 = nullptr;
 		ring_[slot].assocLumaCurU16 = nullptr;
+	}
+
+	void TrajectoryTracker::UpdateTrackFittedStateFromClassification(
+		const WindowSample* win, int winCount, const TrajectoryClassification& cls,
+		uint64_t frameIdx, double timestampSec, double dtStep, TrackRecord& trk)
+	{
+		if (!win || winCount <= 0)
+			return;
+
+		int selIdx[kWindowRingCapacity];
+		int selCount = 0;
+		const bool postImpulseOnly = (cls.type == TrajectoryType::Impulse && cls.hasImpulse && cls.impulseTauSec < 0.0);
+		if (postImpulseOnly)
+		{
+			for (int w = 0; w < winCount && selCount < kWindowRingCapacity; ++w)
+			{
+				if (win[w].tauSec > cls.impulseTauSec)
+					selIdx[selCount++] = w;
+			}
+		}
+		if (selCount == 0)
+		{
+			for (int w = 0; w < winCount && selCount < kWindowRingCapacity; ++w)
+				selIdx[selCount++] = w;
+		}
+
+		const bool hasAccelFit = (std::fabs(cls.axSec2) > 1e-6 || std::fabs(cls.aySec2) > 1e-6);
+		trk.hasFittedState = true;
+		trk.fittedFrameIndex = frameIdx;
+		trk.fittedTimestampSec = timestampSec;
+		trk.fittedX = cls.p0x;
+		trk.fittedY = cls.p0y;
+		trk.fittedVxSec = cls.vxSec;
+		trk.fittedVySec = cls.vySec;
+		trk.fittedAxSec2 = cls.axSec2;
+		trk.fittedAySec2 = cls.aySec2;
+
+		if (postImpulseOnly && selCount == 1)
+		{
+			const WindowSample& s0 = win[selIdx[0]];
+			const double meanVar = 0.5 * (s0.covXX + s0.covYY);
+			const double dtPost = std::fmax(-cls.impulseTauSec, 0.5 * std::fmax(dtStep, 1e-4));
+			const double tauMean = -0.5 * dtPost;
+			const double sumTau2 = 0.5 * dtPost * dtPost;
+			trk.fittedPosVarPx2 = meanVar;
+			trk.fittedVelVarPx2PerSec2 = meanVar / std::fmax(sumTau2, 1e-12);
+			trk.fittedAccVarPx2PerSec4 = 0.0;
+			trk.fittedSpanSec = dtPost;
+			trk.fittedTauMeanSec = tauMean;
+			trk.fittedQMeanSec2 = 0.0;
+			trk.fittedBetaQSec = 0.0;
+			return;
+		}
+
+		double meanVar = 0.0;
+		double tauMean = 0.0;
+		for (int si = 0; si < selCount; ++si)
+		{
+			const WindowSample& s = win[selIdx[si]];
+			meanVar += 0.5 * (s.covXX + s.covYY);
+			tauMean += s.tauSec;
+		}
+		meanVar /= static_cast<double>(selCount);
+		tauMean /= static_cast<double>(selCount);
+		double sumTau2 = 0.0;
+		double qMean = 0.0;
+		for (int si = 0; si < selCount; ++si)
+		{
+			const WindowSample& s = win[selIdx[si]];
+			const double d = s.tauSec - tauMean;
+			sumTau2 += d * d;
+			qMean += 0.5 * s.tauSec * s.tauSec;
+		}
+		qMean /= static_cast<double>(selCount);
+		double covTauQ = 0.0;
+		for (int si = 0; si < selCount; ++si)
+		{
+			const WindowSample& s = win[selIdx[si]];
+			const double d = s.tauSec - tauMean;
+			const double q = 0.5 * s.tauSec * s.tauSec - qMean;
+			covTauQ += d * q;
+		}
+		const double betaQ = (sumTau2 > 1e-12) ? (covTauQ / sumTau2) : 0.0;
+		double sumQPerp2 = 0.0;
+		for (int si = 0; si < selCount; ++si)
+		{
+			const WindowSample& s = win[selIdx[si]];
+			const double d = s.tauSec - tauMean;
+			const double qPerp = (0.5 * s.tauSec * s.tauSec - qMean) - betaQ * d;
+			sumQPerp2 += qPerp * qPerp;
+		}
+		trk.fittedPosVarPx2 = meanVar / static_cast<double>(selCount);
+		trk.fittedVelVarPx2PerSec2 = meanVar / std::fmax(sumTau2, dtStep * dtStep);
+		trk.fittedAccVarPx2PerSec4 = (hasAccelFit && sumQPerp2 > 1e-12)
+			? (meanVar / sumQPerp2)
+			: 0.0;
+		trk.fittedSpanSec = std::fmax(0.0, win[selIdx[selCount - 1]].tauSec - win[selIdx[0]].tauSec);
+		trk.fittedTauMeanSec = tauMean;
+		trk.fittedQMeanSec2 = qMean;
+		trk.fittedBetaQSec = betaQ;
 	}
 
 	void TrajectoryTracker::ConfirmTrackIncrementally(const Config& cfg, int latestSlot, TrackRecord& trk)
@@ -2173,7 +2369,8 @@ namespace FastObjects
 			const double relX = static_cast<double>(pt.blob.cx) - pCx;
 			const double relY = static_cast<double>(pt.blob.cy) - pCy;
 			double mx = 0.0, my = 0.0;
-			CameraModel::Apply(hToCur, relX, relY, &mx, &my);
+			if (!ApplyHomographyGuarded(hToCur, relX, relY, mx, my))
+				continue;
 			double jac[4];
 			HomographyJacobian(hToCur, relX, relY, jac);
 			const double sig = CramerRaoCentroidSigmaPx(pt.blob);
@@ -2211,13 +2408,20 @@ namespace FastObjects
 			ws.nearObjectContact = pt.blob.nearObjectContact;
 			if (rSlot >= 0 && ring_[rSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
 			{
-				double cdx = 0.0, cdy = 0.0;
-				CameraModel::Displacement(InvertHomography(ring_[rSlot].camPrevToCur), relX, relY, &cdx, &cdy);
-				const double cVx = -cdx / pt.dtFromPrevSec;
-				const double cVy = -cdy / pt.dtFromPrevSec;
-				ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
-				ws.camVySec = jac[2] * cVx + jac[3] * cVy;
-				ws.hasCamFlow = true;
+				bool invOk = false;
+				const CameraModel::Params camInv = InvertHomography(ring_[rSlot].camPrevToCur, &invOk);
+				if (invOk)
+				{
+					double prevRelX = 0.0, prevRelY = 0.0;
+					if (ApplyHomographyGuarded(camInv, relX, relY, prevRelX, prevRelY))
+					{
+						const double cVx = -(prevRelX - relX) / pt.dtFromPrevSec;
+						const double cVy = -(prevRelY - relY) / pt.dtFromPrevSec;
+						ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
+						ws.camVySec = jac[2] * cVx + jac[3] * cVy;
+						ws.hasCamFlow = CameraModel::IsFiniteBits(ws.camVxSec) && CameraModel::IsFiniteBits(ws.camVySec);
+					}
+				}
 			}
 		}
 		if (winCount < 3)
@@ -2228,16 +2432,22 @@ namespace FastObjects
 		const double dtStep = curObs.dtFromPrevSec;
 		const TrajectoryClassification cls = ClassifyTrajectoryWindow(cfg, win, winCount, dtStep, curObs.picture);
 		int nvofBallHits = 0;
+		bool hasBallCorroboration = trk.polarityFlipSurvived;
 		for (int h = 0; h < trk.historyCount; ++h)
 		{
 			if (trk.history[h].nvofSupported)
 				++nvofBallHits;
+			if (trk.history[h].blob.recoveredFromP8Split || trk.history[h].blob.largeNearBallGated)
+				hasBallCorroboration = true;
 		}
+		if (nvofBallHits >= 1)
+			hasBallCorroboration = true;
 		const bool strongNvofBall = (nvofBallHits * 2 >= winCount && nvofBallHits >= 2);
 		const double sprtA = WaldSprtConfirmBound();
 		const double sprtB = WaldSprtRejectBound();
-		if (cls.type != TrajectoryType::Clutter && cls.type != TrajectoryType::Unknown &&
-			!IsCameraEpipolarParallax(cfg, curObs, cls, win, winCount, dtStep, strongNvofBall))
+		const bool isParallax = (cls.type != TrajectoryType::Clutter && cls.type != TrajectoryType::Unknown) &&
+			IsCameraEpipolarParallax(cfg, curObs, cls, win, winCount, dtStep, strongNvofBall || hasBallCorroboration);
+		if (cls.type != TrajectoryType::Clutter && cls.type != TrajectoryType::Unknown && !isParallax)
 		{
 			const int remDof = (std::max)(1, 2 * winCount - cls.modelDof);
 			const double chi2Crit = Chi2Critical99(remDof);
@@ -2249,69 +2459,20 @@ namespace FastObjects
 			if (trk.sprtLlr >= sprtA)
 				trk.sprtConfirmedOnce = true;
 			trk.lastType = cls.type;
-			// M7-2: Cache WLS fitted kinematic state for accurate multi-frame occlusion coasting.
+			// M7-2 / FO-09: Cache WLS fitted kinematic state for accurate multi-frame occlusion coasting.
 			// Preserve an existing clean open-air fitted state if the latest detection is grazing a P8 player
-			// border (nearLargeObject), preventing 1-frame pre-occlusion jersey clipping from biasing ax/ay.
+			// border (nearLargeObject), EXCEPT on a fresh post-impulse strike/bounce where pre-strike v_- is stale.
 			const bool latestNearLargeObj = (trk.historyCount > 0 && trk.history[trk.historyCount - 1].blob.nearLargeObject);
-			if (!trk.hasFittedState || !latestNearLargeObj)
+			const bool freshPostImpulse = (cls.type == TrajectoryType::Impulse && cls.hasImpulse && cls.impulseTauSec < 0.0);
+			if (!trk.hasFittedState || !latestNearLargeObj || freshPostImpulse)
 			{
-				double meanVar = 0.0;
-				double tauMean = 0.0;
-				for (int w = 0; w < winCount; ++w)
-				{
-					meanVar += 0.5 * (win[w].covXX + win[w].covYY);
-					tauMean += win[w].tauSec;
-				}
-				meanVar /= static_cast<double>(winCount);
-				tauMean /= static_cast<double>(winCount);
-				double sumTau2 = 0.0;
-				double qMean = 0.0;
-				for (int w = 0; w < winCount; ++w)
-				{
-					const double d = win[w].tauSec - tauMean;
-					sumTau2 += d * d;
-					qMean += 0.5 * win[w].tauSec * win[w].tauSec;
-				}
-				qMean /= static_cast<double>(winCount);
-				double covTauQ = 0.0;
-				for (int w = 0; w < winCount; ++w)
-				{
-					const double d = win[w].tauSec - tauMean;
-					const double q = 0.5 * win[w].tauSec * win[w].tauSec - qMean;
-					covTauQ += d * q;
-				}
-				const double betaQ = (sumTau2 > 1e-12) ? (covTauQ / sumTau2) : 0.0;
-				double sumQPerp2 = 0.0;
-				for (int w = 0; w < winCount; ++w)
-				{
-					const double d = win[w].tauSec - tauMean;
-					const double qPerp = (0.5 * win[w].tauSec * win[w].tauSec - qMean) - betaQ * d;
-					sumQPerp2 += qPerp * qPerp;
-				}
-				const bool hasAccelFit = (std::fabs(cls.axSec2) > 1e-6 || std::fabs(cls.aySec2) > 1e-6);
-				trk.hasFittedState = true;
-				trk.fittedFrameIndex = curObs.frameIndex;
-				trk.fittedTimestampSec = curObs.timestampSec;
-				trk.fittedX = cls.p0x;
-				trk.fittedY = cls.p0y;
-				trk.fittedVxSec = cls.vxSec;
-				trk.fittedVySec = cls.vySec;
-				trk.fittedAxSec2 = cls.axSec2;
-				trk.fittedAySec2 = cls.aySec2;
-				trk.fittedPosVarPx2 = meanVar / static_cast<double>(winCount);
-				trk.fittedVelVarPx2PerSec2 = meanVar / std::fmax(sumTau2, dtStep * dtStep);
-				trk.fittedAccVarPx2PerSec4 = (hasAccelFit && sumQPerp2 > 1e-12)
-					? (meanVar / sumQPerp2)
-					: 0.0;
-				trk.fittedSpanSec = std::fmax(0.0, win[winCount - 1].tauSec - win[0].tauSec);
-				trk.fittedTauMeanSec = tauMean;
-				trk.fittedQMeanSec2 = qMean;
-				trk.fittedBetaQSec = betaQ;
+				UpdateTrackFittedStateFromClassification(
+					win, winCount, cls, curObs.frameIndex, curObs.timestampSec, dtStep, trk);
 			}
 		}
 		else if (!trk.confirmed)
 		{
-			if (winCount >= 4)
+			if (!isParallax && winCount >= 4)
 				trk.sprtLlr = (std::max)(sprtB, trk.sprtLlr + std::log(kSprtOpenAirMissProb));
 			if (winCount > kWindowBackMax)
 				trk = TrackRecord{};
@@ -2408,21 +2569,6 @@ namespace FastObjects
 			}
 		}
 
-		auto applyHomographyGuarded = [](const CameraModel::Params& p, double x, double y, double* ox, double* oy) -> bool
-		{
-			const double w = p.h[6] * x + p.h[7] * y + p.h[8];
-			if (!CameraModel::IsFiniteBits(w) || !(std::fabs(w) > 1e-12))
-			{
-				*ox = x;
-				*oy = y;
-				return false;
-			}
-			const double iw = 1.0 / w;
-			*ox = (p.h[0] * x + p.h[1] * y + p.h[2]) * iw;
-			*oy = (p.h[3] * x + p.h[4] * y + p.h[5]) * iw;
-			return true;
-		};
-
 		// Build predicted position & innovation covariance S for every active track in current frame coords.
 		for (int m = 0; m < activeCount; ++m)
 		{
@@ -2445,8 +2591,8 @@ namespace FastObjects
 			const double lastPicCy = (lastRingSlot >= 0 && !ring_[lastRingSlot].picture.Empty()) ? ring_[lastRingSlot].picture.CentreY() : curCy;
 
 			double lMappedX = 0.0, lMappedY = 0.0;
-			const bool lastMapFinite = applyHomographyGuarded(
-				hLastToCur, lastPt.blob.cx - lastPicCx, lastPt.blob.cy - lastPicCy, &lMappedX, &lMappedY);
+			const bool lastMapFinite = ApplyHomographyGuarded(
+				hLastToCur, lastPt.blob.cx - lastPicCx, lastPt.blob.cy - lastPicCy, lMappedX, lMappedY);
 			lMappedX += curCx;
 			lMappedY += curCy;
 
@@ -2514,6 +2660,8 @@ namespace FastObjects
 				}
 			}
 
+			if (!usedWlsCoastPred && !lastMapFinite)
+				continue;
 			if (!usedWlsCoastPred && lastMapFinite && trk.historyCount >= 2)
 			{
 				const TrackPoint& prevPt = trk.history[trk.historyCount - 2];
@@ -2526,7 +2674,7 @@ namespace FastObjects
 					const double prevPicCx = (prevRingSlot >= 0 && !ring_[prevRingSlot].picture.Empty()) ? ring_[prevRingSlot].picture.CentreX() : curCx;
 					const double prevPicCy = (prevRingSlot >= 0 && !ring_[prevRingSlot].picture.Empty()) ? ring_[prevRingSlot].picture.CentreY() : curCy;
 					double pMappedX = 0.0, pMappedY = 0.0;
-					if (applyHomographyGuarded(hPrevToCur, prevPt.blob.cx - prevPicCx, prevPt.blob.cy - prevPicCy, &pMappedX, &pMappedY))
+					if (ApplyHomographyGuarded(hPrevToCur, prevPt.blob.cx - prevPicCx, prevPt.blob.cy - prevPicCy, pMappedX, pMappedY))
 					{
 					pMappedX += curCx;
 					pMappedY += curCy;
@@ -2548,7 +2696,7 @@ namespace FastObjects
 							const double p2Cx = (p2Slot >= 0 && !ring_[p2Slot].picture.Empty()) ? ring_[p2Slot].picture.CentreX() : curCx;
 							const double p2Cy = (p2Slot >= 0 && !ring_[p2Slot].picture.Empty()) ? ring_[p2Slot].picture.CentreY() : curCy;
 							double p2Mx = 0.0, p2My = 0.0;
-							if (applyHomographyGuarded(hPrev2ToCur, prev2Pt.blob.cx - p2Cx, prev2Pt.blob.cy - p2Cy, &p2Mx, &p2My))
+							if (ApplyHomographyGuarded(hPrev2ToCur, prev2Pt.blob.cx - p2Cx, prev2Pt.blob.cy - p2Cy, p2Mx, p2My))
 							{
 								p2Mx += curCx;
 								p2My += curCy;
@@ -3160,6 +3308,7 @@ namespace FastObjects
 		bool crossingFlag[kMaxTracksHardCap] = {};
 		for (int m1 = 0; m1 < activeCount; ++m1)
 		{
+			const TrackRecord& t1 = tracks_[activeTrackSlots[m1]];
 			const int k1 = assignment[m1];
 			if (k1 >= 0 && !predIsSinglePoint[m1])
 			{
@@ -3167,10 +3316,13 @@ namespace FastObjects
 				{
 					if (m1 == m2 || predIsSinglePoint[m2])
 						continue;
+					const TrackRecord& t2 = tracks_[activeTrackSlots[m2]];
 					if (kinCost[m2][k1] <= kChi2Dof2_99 && std::fabs(cost[m2][k1] - cost[m1][k1]) < 4.0)
 					{
-						crossingFlag[m1] = true;
-						crossingFlag[m2] = true;
+						if (!t1.confirmed || (t2.confirmed && t2.coastFrames <= 1u))
+							crossingFlag[m1] = true;
+						if (!t2.confirmed || (t1.confirmed && t1.coastFrames <= 1u))
+							crossingFlag[m2] = true;
 					}
 				}
 			}
@@ -3178,7 +3330,6 @@ namespace FastObjects
 			{
 				if (!predValid[m1] || !predValid[m2] || predIsSinglePoint[m1] || predIsSinglePoint[m2])
 					continue;
-				const TrackRecord& t1 = tracks_[activeTrackSlots[m1]];
 				const TrackRecord& t2 = tracks_[activeTrackSlots[m2]];
 				if (t1.historyCount < 2 || t2.historyCount < 2)
 					continue;
@@ -3188,8 +3339,10 @@ namespace FastObjects
 				const double mergeDist = t1.emaRadiusPx + t2.emaRadiusPx + 2.0 * std::fmax(predStd[m1], predStd[m2]);
 				if (sep <= mergeDist)
 				{
-					crossingFlag[m1] = true;
-					crossingFlag[m2] = true;
+					if (!t1.confirmed || (t2.confirmed && t2.coastFrames <= 1u))
+						crossingFlag[m1] = true;
+					if (!t2.confirmed || (t1.confirmed && t1.coastFrames <= 1u))
+						crossingFlag[m2] = true;
 				}
 			}
 		}
@@ -3345,7 +3498,7 @@ namespace FastObjects
 					const double openAirMissLlr = (openAirHorizonSec > 1e-6 && dtMiss > 0.0)
 						? std::fmin(std::log(kSprtOpenAirMissProb), -(sprtSpan * dtMiss) / openAirHorizonSec)
 						: std::log(kSprtOpenAirMissProb);
-					if (trk.confirmed && sprtOccluded)
+					if (trk.confirmed && (sprtOccluded || crossingFlag[m]))
 					{
 						trk.sprtLlr += std::log(kSprtOccludedMissProb);
 						++lastSprtOccludedCoasts_;
@@ -3568,7 +3721,8 @@ namespace FastObjects
 						const double pCx = (rSlot >= 0 && !ring_[rSlot].picture.Empty()) ? ring_[rSlot].picture.CentreX() : curCx;
 						const double pCy = (rSlot >= 0 && !ring_[rSlot].picture.Empty()) ? ring_[rSlot].picture.CentreY() : curCy;
 						double mx = 0.0, my = 0.0;
-						CameraModel::Apply(hToCur, pt.blob.cx - pCx, pt.blob.cy - pCy, &mx, &my);
+						if (!ApplyHomographyGuarded(hToCur, pt.blob.cx - pCx, pt.blob.cy - pCy, mx, my))
+							return false;
 						WindowSample& ws = combined[combCount++];
 						ws.tauSec = pt.timestampSec - curObs.timestampSec;
 						ws.dtStepSec = pt.dtFromPrevSec;
@@ -3596,14 +3750,22 @@ namespace FastObjects
 						ws.nearObjectContact = pt.blob.nearObjectContact;
 						if (rSlot >= 0 && rSlot < ringCount_ && ring_[rSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
 						{
-							const CameraModel::Params camInv = InvertHomography(ring_[rSlot].camPrevToCur);
-							double cdx = 0.0, cdy = 0.0;
-							CameraModel::Displacement(camInv, pt.blob.cx - pCx, pt.blob.cy - pCy, &cdx, &cdy);
-							const double rawCamVx = -cdx / pt.dtFromPrevSec;
-							const double rawCamVy = -cdy / pt.dtFromPrevSec;
-							ws.camVxSec = jac[0] * rawCamVx + jac[1] * rawCamVy;
-							ws.camVySec = jac[2] * rawCamVx + jac[3] * rawCamVy;
-							ws.hasCamFlow = std::isfinite(ws.camVxSec) && std::isfinite(ws.camVySec);
+							bool invOk = false;
+							const CameraModel::Params camInv = InvertHomography(ring_[rSlot].camPrevToCur, &invOk);
+							if (invOk)
+							{
+								const double relX = pt.blob.cx - pCx;
+								const double relY = pt.blob.cy - pCy;
+								double prevRelX = 0.0, prevRelY = 0.0;
+								if (ApplyHomographyGuarded(camInv, relX, relY, prevRelX, prevRelY))
+								{
+									const double rawCamVx = -(prevRelX - relX) / pt.dtFromPrevSec;
+									const double rawCamVy = -(prevRelY - relY) / pt.dtFromPrevSec;
+									ws.camVxSec = jac[0] * rawCamVx + jac[1] * rawCamVy;
+									ws.camVySec = jac[2] * rawCamVx + jac[3] * rawCamVy;
+									ws.hasCamFlow = CameraModel::IsFiniteBits(ws.camVxSec) && CameraModel::IsFiniteBits(ws.camVySec);
+								}
+							}
 						}
 					}
 					return true;
@@ -3642,15 +3804,27 @@ namespace FastObjects
 					inTrk.sprtLlr = (std::min)(sprtA, (std::max)(inTrk.sprtLlr, 0.0) + (std::max)(outTrk.sprtLlr, 0.0));
 					if (inTrk.sprtLlr >= sprtA || outTrk.sprtConfirmedOnce)
 						inTrk.sprtConfirmedOnce = true;
+					if (outTrk.polarity != 0)
+						inTrk.polarity = outTrk.polarity;
+					inTrk.emaRadiusPx = outTrk.emaRadiusPx;
+					inTrk.emaFlux = outTrk.emaFlux;
+					inTrk.lastBgLuma = outTrk.lastBgLuma;
+					if (outTrk.hasChroma)
+					{
+						inTrk.emaCb = outTrk.emaCb;
+						inTrk.emaCr = outTrk.emaCr;
+						inTrk.emaChromaFlux = outTrk.emaChromaFlux;
+						inTrk.hasChroma = true;
+					}
+					if (outTrk.templateVerified)
+						inTrk.templateVerified = true;
 					if (stitchPolarityFlip)
 					{
 						inTrk.polarityFlipSurvived = true;
 						inTrk.polarityFlipStitched = true;
-						if (outTrk.polarity != 0)
-							inTrk.polarity = outTrk.polarity;
-						inTrk.emaFlux = outTrk.emaFlux;
-						inTrk.lastBgLuma = outTrk.lastBgLuma;
 					}
+					UpdateTrackFittedStateFromClassification(
+						combined, combCount, cls, curObs.frameIndex, curObs.timestampSec, curObs.dtFromPrevSec, inTrk);
 					outTrk = TrackRecord{};
 					break;
 				}
@@ -3759,7 +3933,8 @@ namespace FastObjects
 				const double relX = static_cast<double>(pt.blob.cx) - pCx;
 				const double relY = static_cast<double>(pt.blob.cy) - pCy;
 				double mx = 0.0, my = 0.0;
-				CameraModel::Apply(hToTarget, relX, relY, &mx, &my);
+				if (!ApplyHomographyGuarded(hToTarget, relX, relY, mx, my))
+					continue;
 
 				double jac[4];
 				HomographyJacobian(hToTarget, relX, relY, jac);
@@ -3813,13 +3988,20 @@ namespace FastObjects
 				ws.nearObjectContact = pt.blob.nearObjectContact;
 				if (pSlot >= 0 && ring_[pSlot].camPrevUsable && pt.dtFromPrevSec > 1e-6)
 				{
-					double cdx = 0.0, cdy = 0.0;
-					CameraModel::Displacement(InvertHomography(ring_[pSlot].camPrevToCur), relX, relY, &cdx, &cdy);
-					const double cVx = -cdx / pt.dtFromPrevSec;
-					const double cVy = -cdy / pt.dtFromPrevSec;
-					ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
-					ws.camVySec = jac[2] * cVx + jac[3] * cVy;
-					ws.hasCamFlow = true;
+					bool invOk = false;
+					const CameraModel::Params camInv = InvertHomography(ring_[pSlot].camPrevToCur, &invOk);
+					if (invOk)
+					{
+						double prevRelX = 0.0, prevRelY = 0.0;
+						if (ApplyHomographyGuarded(camInv, relX, relY, prevRelX, prevRelY))
+						{
+							const double cVx = -(prevRelX - relX) / pt.dtFromPrevSec;
+							const double cVy = -(prevRelY - relY) / pt.dtFromPrevSec;
+							ws.camVxSec = jac[0] * cVx + jac[1] * cVy;
+							ws.camVySec = jac[2] * cVx + jac[3] * cVy;
+							ws.hasCamFlow = CameraModel::IsFiniteBits(ws.camVxSec) && CameraModel::IsFiniteBits(ws.camVySec);
+						}
+					}
 				}
 				winHistIdx[winCount] = h;
 
@@ -3877,18 +4059,23 @@ namespace FastObjects
 				cls = ClassifyTrajectoryWindow(cfg, win, winCount, pairSeconds, targetObs.picture);
 
 				int nvofBallHits = 0;
+				bool hasBallCorroboration = trk.polarityFlipSurvived;
 				for (int w = 0; w < winCount; ++w)
 				{
-					if (trk.history[winHistIdx[w]].nvofSupported)
+					const TrackPoint& hpt = trk.history[winHistIdx[w]];
+					if (hpt.nvofSupported)
 						++nvofBallHits;
+					if (hpt.blob.recoveredFromP8Split || hpt.blob.largeNearBallGated)
+						hasBallCorroboration = true;
 				}
+				if (nvofBallHits >= 1)
+					hasBallCorroboration = true;
 				const bool strongNvofBall = (nvofBallHits * 2 >= winCount && nvofBallHits >= 2);
 				const bool epipolarParallax = (cls.type != TrajectoryType::Clutter) &&
-					IsCameraEpipolarParallax(cfg, targetObs, cls, win, winCount, pairSeconds, strongNvofBall);
+					IsCameraEpipolarParallax(cfg, targetObs, cls, win, winCount, pairSeconds, strongNvofBall || hasBallCorroboration);
 				if (epipolarParallax)
 				{
 					cls.type = TrajectoryType::Clutter;
-					cls.rejectedStationary = true;
 					++outSet.diag.epipolarParallaxRejected;
 				}
 
@@ -3901,42 +4088,57 @@ namespace FastObjects
 						clutterEffectAppliedThisCall = true;
 						const float picW = static_cast<float>(targetObs.picture.Width());
 						const float picH = static_cast<float>(targetObs.picture.Height());
+						// FO-12: Stamp at most +1.0 per overlapped cell per rejected track on resolved frame t
+						// (using the target-frame sample, or nearest tauSec == 0 when coasting at target).
+						int heatW = 0;
+						double bestAbsTau = std::fabs(win[0].tauSec);
 						for (int w = 0; w < winCount; ++w)
 						{
-							// Stamp every 64x36 hotspot cell physically overlapped by the clutter blob's own radius
-							// [x - r, x + r] x [y - r, y + r] so seam-straddling stationary/oscillatory clutter never
-							// escapes suppression across a hard cell boundary.
-							if (!targetObs.picture.Empty() && picW > 0.0f && picH > 0.0f)
+							if (targetPtIdx >= 0 && winHistIdx[w] == targetPtIdx)
 							{
-								const float r = static_cast<float>(std::fmax(0.0, win[w].radiusPx));
-								const float cx = static_cast<float>(win[w].x);
-								const float cy = static_cast<float>(win[w].y);
-								if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(r))
-									continue;
+								heatW = w;
+								break;
+							}
+							const double absTau = std::fabs(win[w].tauSec);
+							if (absTau < bestAbsTau)
+							{
+								bestAbsTau = absTau;
+								heatW = w;
+							}
+						}
+						if (!targetObs.picture.Empty() && picW > 0.0f && picH > 0.0f)
+						{
+							const float r = static_cast<float>(std::fmax(0.0, win[heatW].radiusPx));
+							const float cx = static_cast<float>(win[heatW].x);
+							const float cy = static_cast<float>(win[heatW].y);
+							if (std::isfinite(cx) && std::isfinite(cy) && std::isfinite(r))
+							{
 								const float picLeft = static_cast<float>(targetObs.picture.left);
 								const float picRight = static_cast<float>(targetObs.picture.right);
 								const float picTop = static_cast<float>(targetObs.picture.top);
 								const float picBottom = static_cast<float>(targetObs.picture.bottom);
-								if (cx + r < picLeft || cx - r >= picRight || cy + r < picTop || cy - r >= picBottom)
-									continue;
-								const float maxGx = static_cast<float>(kHotspotGridW - 1);
-								const float maxGy = static_cast<float>(kHotspotGridH - 1);
-								const float fgx0 = std::fmin(std::fmax(std::floor(((cx - r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
-								const float fgx1 = std::fmin(std::fmax(std::floor(((cx + r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
-								const float fgy0 = std::fmin(std::fmax(std::floor(((cy - r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
-								const float fgy1 = std::fmin(std::fmax(std::floor(((cy + r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
-								const int gx0 = static_cast<int>(fgx0);
-								const int gx1 = static_cast<int>(fgx1);
-								const int gy0 = static_cast<int>(fgy0);
-								const int gy1 = static_cast<int>(fgy1);
-								for (int gy = gy0; gy <= gy1; ++gy)
-									for (int gx = gx0; gx <= gx1; ++gx)
-										hotspotHeat_[gy * kHotspotGridW + gx] += 1.0f;
+								if (!(cx + r < picLeft || cx - r >= picRight || cy + r < picTop || cy - r >= picBottom))
+								{
+									const float maxGx = static_cast<float>(kHotspotGridW - 1);
+									const float maxGy = static_cast<float>(kHotspotGridH - 1);
+									const float fgx0 = std::fmin(std::fmax(std::floor(((cx - r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
+									const float fgx1 = std::fmin(std::fmax(std::floor(((cx + r) - picLeft) / picW * static_cast<float>(kHotspotGridW)), 0.0f), maxGx);
+									const float fgy0 = std::fmin(std::fmax(std::floor(((cy - r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
+									const float fgy1 = std::fmin(std::fmax(std::floor(((cy + r) - picTop) / picH * static_cast<float>(kHotspotGridH)), 0.0f), maxGy);
+									const int gx0 = static_cast<int>(fgx0);
+									const int gx1 = static_cast<int>(fgx1);
+									const int gy0 = static_cast<int>(fgy0);
+									const int gy1 = static_cast<int>(fgy1);
+									for (int gy = gy0; gy <= gy1; ++gy)
+										for (int gx = gx0; gx <= gx1; ++gx)
+											hotspotHeat_[gy * kHotspotGridW + gx] = std::fmin(
+												hotspotHeat_[gy * kHotspotGridW + gx] + 1.0f, kHotspotMaxHeat);
+								}
 							}
-							else
-							{
-								AddHotspotHeat(static_cast<float>(win[w].x), static_cast<float>(win[w].y), targetObs.picture, 1.0f);
-							}
+						}
+						else
+						{
+							AddHotspotHeat(static_cast<float>(win[heatW].x), static_cast<float>(win[heatW].y), targetObs.picture, 1.0f);
 						}
 					}
 					continue;
@@ -3960,9 +4162,11 @@ namespace FastObjects
 				const double p1xStab = cls.p0x + cls.nextDispX;
 				const double p1yStab = cls.p0y + cls.nextDispY;
 				double p1ImgX = 0.0, p1ImgY = 0.0;
-				CameraModel::Apply(nextObs.camPrevToCur, p1xStab - targetCx, p1yStab - targetCy, &p1ImgX, &p1ImgY);
-				rawVx = (p1ImgX + nextCx) - cls.p0x;
-				rawVy = (p1ImgY + nextCy) - cls.p0y;
+				if (ApplyHomographyGuarded(nextObs.camPrevToCur, p1xStab - targetCx, p1yStab - targetCy, p1ImgX, p1ImgY))
+				{
+					rawVx = (p1ImgX + nextCx) - cls.p0x;
+					rawVy = (p1ImgY + nextCy) - cls.p0y;
+				}
 			}
 			else if (targetObs.camPrevUsable)
 			{
@@ -3970,9 +4174,11 @@ namespace FastObjects
 				const double p1xStab = cls.p0x + cls.nextDispX;
 				const double p1yStab = cls.p0y + cls.nextDispY;
 				double p1ImgX = 0.0, p1ImgY = 0.0;
-				CameraModel::Apply(targetObs.camPrevToCur, p1xStab - targetCx, p1yStab - targetCy, &p1ImgX, &p1ImgY);
-				rawVx = (p1ImgX + targetCx) - cls.p0x;
-				rawVy = (p1ImgY + targetCy) - cls.p0y;
+				if (ApplyHomographyGuarded(targetObs.camPrevToCur, p1xStab - targetCx, p1yStab - targetCy, p1ImgX, p1ImgY))
+				{
+					rawVx = (p1ImgX + targetCx) - cls.p0x;
+					rawVy = (p1ImgY + targetCy) - cls.p0y;
+				}
 			}
 
 			// Derived confidence (spec C.3):
@@ -4117,11 +4323,13 @@ namespace FastObjects
 					const double nextCx = nextObs.picture.Empty() ? targetCx : nextObs.picture.CentreX();
 					const double nextCy = nextObs.picture.Empty() ? targetCy : nextObs.picture.CentreY();
 					double mappedX = 0.0, mappedY = 0.0;
-					CameraModel::Apply(nextObs.camPrevToCur, cls.impulseX - targetCx, cls.impulseY - targetCy, &mappedX, &mappedY);
-					const double endX = mappedX + nextCx;
-					const double endY = mappedY + nextCy;
-					impImgX = (1.0 - tauFrac) * cls.impulseX + tauFrac * endX;
-					impImgY = (1.0 - tauFrac) * cls.impulseY + tauFrac * endY;
+					if (ApplyHomographyGuarded(nextObs.camPrevToCur, cls.impulseX - targetCx, cls.impulseY - targetCy, mappedX, mappedY))
+					{
+						const double endX = mappedX + nextCx;
+						const double endY = mappedY + nextCy;
+						impImgX = (1.0 - tauFrac) * cls.impulseX + tauFrac * endX;
+						impImgY = (1.0 - tauFrac) * cls.impulseY + tauFrac * endY;
+					}
 				}
 				outTrk.hasImpulse = true;
 				outTrk.impulseTau = static_cast<float>(tauFrac);
@@ -4167,10 +4375,12 @@ namespace FastObjects
 							const double endRelX = static_cast<double>(outTrk.cx + outTrk.vx) - nextCx;
 							const double endRelY = static_cast<double>(outTrk.cy + outTrk.vy) - nextCy;
 							double prevRelX = 0.0, prevRelY = 0.0;
-							CameraModel::Apply(invNext, endRelX, endRelY, &prevRelX, &prevRelY);
-							const double dtNext = (nextObs.dtFromPrevSec > 1e-6) ? nextObs.dtFromPrevSec : pairSeconds;
-							postSensorVx += (endRelX - prevRelX) / dtNext;
-							postSensorVy += (endRelY - prevRelY) / dtNext;
+							if (ApplyHomographyGuarded(invNext, endRelX, endRelY, prevRelX, prevRelY))
+							{
+								const double dtNext = (nextObs.dtFromPrevSec > 1e-6) ? nextObs.dtFromPrevSec : pairSeconds;
+								postSensorVx += (endRelX - prevRelX) / dtNext;
+								postSensorVy += (endRelY - prevRelY) / dtNext;
+							}
 						}
 					}
 					const double effShutter = (cls.shutterEst > 1e-3) ? cls.shutterEst : 0.5;
@@ -4244,44 +4454,8 @@ namespace FastObjects
 			}
 		}
 
-		// Frame-aligned pairwise crossing-ball ambiguity check at targetFrameIndex (eliminates look-ahead skew!):
-		// If two resolved tracks approach within (r_1 + r_2 + 2 px) at frame t (or cross within pair [t, t+1]),
-		// flag both kCrossingAmbiguity and demote to Uncertain.
-		for (uint32_t i = 0; i < outSet.count; ++i)
-		{
-			for (uint32_t j = i + 1; j < outSet.count; ++j)
-			{
-				FastObjectTrack& a = outSet.tracks[i];
-				FastObjectTrack& b = outSet.tracks[j];
-				const float dx0 = a.cx - b.cx;
-				const float dy0 = a.cy - b.cy;
-				const float dvx = a.vx - b.vx;
-				const float dvy = a.vy - b.vy;
-				// Minimum separation over phase phi in [0, 1] along relative segment p_a(phi) - p_b(phi).
-				const float dv2 = dvx * dvx + dvy * dvy;
-				float phiStar = 0.0f;
-				if (dv2 > 1e-6f)
-					phiStar = std::min(std::max(-(dx0 * dvx + dy0 * dvy) / dv2, 0.0f), 1.0f);
-				const float mdx = dx0 + phiStar * dvx;
-				const float mdy = dy0 + phiStar * dvy;
-				const float minSep = std::sqrt(mdx * mdx + mdy * mdy);
-				const float thresh = a.radiusPx + b.radiusPx + 2.0f;
-				if (minSep <= thresh)
-				{
-					a.flags |= TrackFlags::kCrossingAmbiguity;
-					b.flags |= TrackFlags::kCrossingAmbiguity;
-					if (a.state == ValidityState::Valid || a.state == ValidityState::Coasting || a.state == ValidityState::Predicted)
-						a.state = ValidityState::Uncertain;
-					if (b.state == ValidityState::Valid || b.state == ValidityState::Coasting || b.state == ValidityState::Predicted)
-						b.state = ValidityState::Uncertain;
-				}
-			}
-		}
-
-		// Wave-2 Collinear Co-Moving Periodic Lattice Rejection (scrolling LED stadium boards / scoreboard tickers):
-		// If K >= 3 resolved LinearGlide tracks share a common non-zero velocity vector (||v_i - v_j||^2 <= chi^2(2, 0.99)*sigma_v^2)
-		// AND their centroids lie in single-file collinear formation along that velocity axis (|(p_j - p_i) x v_hat| <= 2*r_max + 3*sigma_p),
-		// veto the entire LED ticker train as Clutter, count visibly in diag.periodicLatticeRejected, and heat the hotspot auto-mask.
+		// Wave-2 / FO-13: Collinear Co-Moving Periodic Lattice Rejection runs BEFORE pairwise crossing
+		// so scrolling LED ticker trains are deleted before they can falsely demote nearby Valid balls to Uncertain.
 		{
 			auto isLatticeCandidate = [](const FastObjectTrack& t) -> bool {
 				return t.type == TrajectoryType::LinearGlide &&
@@ -4353,11 +4527,6 @@ namespace FastObjects
 					}
 					continue;
 				}
-				if (writeIdx >= maxOutTracks)
-				{
-					++outSet.diag.tracksDroppedCap;
-					continue;
-				}
 				if (writeIdx != i)
 				{
 					outSet.tracks[writeIdx] = outSet.tracks[i];
@@ -4366,6 +4535,135 @@ namespace FastObjects
 				++writeIdx;
 			}
 			outSet.count = writeIdx;
+		}
+
+		// Frame-aligned pairwise crossing-ball ambiguity check at targetFrameIndex (eliminates look-ahead skew!):
+		// Skip stale multi-frame coasting ghosts (coastFrames > 1) while preserving 1-frame Coasting -> Uncertain promotion;
+		// evaluate piecewise two-leg segments through (impulseX, impulseY) whenever hasImpulse is true.
+		{
+			auto evalTrackAtPhi = [](const FastObjectTrack& t, float phi, float& ox, float& oy) {
+				if (t.hasImpulse && t.impulseTau > 1e-5f && t.impulseTau < 1.0f - 1e-5f)
+				{
+					if (phi <= t.impulseTau)
+					{
+						const float u = phi / t.impulseTau;
+						ox = t.cx + u * (t.impulseX - t.cx);
+						oy = t.cy + u * (t.impulseY - t.cy);
+					}
+					else
+					{
+						const float u = (phi - t.impulseTau) / (1.0f - t.impulseTau);
+						ox = t.impulseX + u * ((t.cx + t.vx) - t.impulseX);
+						oy = t.impulseY + u * ((t.cy + t.vy) - t.impulseY);
+					}
+				}
+				else
+				{
+					ox = t.cx + phi * t.vx;
+					oy = t.cy + phi * t.vy;
+				}
+			};
+			for (uint32_t i = 0; i < outSet.count; ++i)
+			{
+				for (uint32_t j = i + 1; j < outSet.count; ++j)
+				{
+					FastObjectTrack& a = outSet.tracks[i];
+					FastObjectTrack& b = outSet.tracks[j];
+					if (a.coastFrames > 1u || b.coastFrames > 1u)
+						continue;
+					float knots[4];
+					int kCnt = 0;
+					knots[kCnt++] = 0.0f;
+					if (a.hasImpulse && a.impulseTau > 1e-5f && a.impulseTau < 1.0f - 1e-5f)
+						knots[kCnt++] = a.impulseTau;
+					if (b.hasImpulse && b.impulseTau > 1e-5f && b.impulseTau < 1.0f - 1e-5f)
+						knots[kCnt++] = b.impulseTau;
+					knots[kCnt++] = 1.0f;
+					std::sort(knots, knots + kCnt);
+					float minSep = 1e30f;
+					for (int ki = 0; ki + 1 < kCnt; ++ki)
+					{
+						const float k0 = knots[ki];
+						const float k1 = knots[ki + 1];
+						if (k1 - k0 <= 1e-6f)
+							continue;
+						float ax0 = 0.0f, ay0 = 0.0f, ax1 = 0.0f, ay1 = 0.0f;
+						float bx0 = 0.0f, by0 = 0.0f, bx1 = 0.0f, by1 = 0.0f;
+						evalTrackAtPhi(a, k0, ax0, ay0);
+						evalTrackAtPhi(a, k1, ax1, ay1);
+						evalTrackAtPhi(b, k0, bx0, by0);
+						evalTrackAtPhi(b, k1, bx1, by1);
+						const float dx0 = ax0 - bx0;
+						const float dy0 = ay0 - by0;
+						const float dvx = (ax1 - ax0) - (bx1 - bx0);
+						const float dvy = (ay1 - ay0) - (by1 - by0);
+						const float dv2 = dvx * dvx + dvy * dvy;
+						float uStar = 0.0f;
+						if (dv2 > 1e-6f)
+							uStar = std::min(std::max(-(dx0 * dvx + dy0 * dvy) / dv2, 0.0f), 1.0f);
+						const float mdx = dx0 + uStar * dvx;
+						const float mdy = dy0 + uStar * dvy;
+						const float segSep = std::sqrt(mdx * mdx + mdy * mdy);
+						if (segSep < minSep)
+							minSep = segSep;
+					}
+					const float thresh = a.radiusPx + b.radiusPx + 2.0f;
+					if (minSep <= thresh)
+					{
+						a.flags |= TrackFlags::kCrossingAmbiguity;
+						b.flags |= TrackFlags::kCrossingAmbiguity;
+						if (a.state == ValidityState::Valid || a.state == ValidityState::Coasting || a.state == ValidityState::Predicted)
+							a.state = ValidityState::Uncertain;
+						if (b.state == ValidityState::Valid || b.state == ValidityState::Coasting || b.state == ValidityState::Predicted)
+							b.state = ValidityState::Uncertain;
+					}
+				}
+			}
+		}
+
+		// FO-13: Sort surviving resolved tracks by (validityRank, -confidence, -ageFrames, id) before truncating to maxOutTracks.
+		if (outSet.count > 1u)
+		{
+			auto validityRank = [](ValidityState s) -> int {
+				switch (s)
+				{
+				case ValidityState::Valid:     return 0;
+				case ValidityState::Predicted: return 1;
+				case ValidityState::Uncertain: return 2;
+				case ValidityState::Coasting:  return 3;
+				default:                       return 4;
+				}
+			};
+			uint32_t order[kMaxTracksHardCap];
+			for (uint32_t i = 0; i < outSet.count; ++i)
+				order[i] = i;
+			std::sort(order, order + outSet.count, [&](uint32_t lhs, uint32_t rhs) {
+				const FastObjectTrack& a = outSet.tracks[lhs];
+				const FastObjectTrack& b = outSet.tracks[rhs];
+				const int ra = validityRank(a.state);
+				const int rb = validityRank(b.state);
+				if (ra != rb) return ra < rb;
+				if (a.confidence != b.confidence) return a.confidence > b.confidence;
+				if (a.ageFrames != b.ageFrames) return a.ageFrames > b.ageFrames;
+				return a.id < b.id;
+			});
+			FastObjectTrack sortedTracks[kMaxTracksHardCap];
+			uint32_t sortedSrcIdx[kMaxTracksHardCap];
+			for (uint32_t i = 0; i < outSet.count; ++i)
+			{
+				sortedTracks[i] = outSet.tracks[order[i]];
+				sortedSrcIdx[i] = outSrcTrackIdx[order[i]];
+			}
+			for (uint32_t i = 0; i < outSet.count; ++i)
+			{
+				outSet.tracks[i] = sortedTracks[i];
+				outSrcTrackIdx[i] = sortedSrcIdx[i];
+			}
+		}
+		if (outSet.count > maxOutTracks)
+		{
+			outSet.diag.tracksDroppedCap += (outSet.count - maxOutTracks);
+			outSet.count = maxOutTracks;
 		}
 
 		if (!causalMode || clutterEffectAppliedThisCall)

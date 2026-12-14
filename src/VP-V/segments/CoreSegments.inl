@@ -1525,6 +1525,20 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     frameParams.hooks = h.frameHooks.empty() ? nullptr : h.frameHooks.data();
     frameParams.num_hooks = static_cast<int>(h.frameHooks.size());
     h.nlsRetryHooks.Snapshot(frameParams, effectiveNls);
+    if (h.dejudderExtras.dejudderGeometryValid && !h.dejudderExtras.dejudderGeometry.hasActiveSourceRect &&
+        h.dejudder && renderImage.num_planes > 0 && renderImage.planes[0].texture != nullptr)
+    {
+        int pL = 0, pT = 0, pR = 0, pB = 0;
+        if (h.dejudder->GivenPictureArea(pL, pT, pR, pB) &&
+            h.dejudder->EstimateWidth() == renderImage.planes[0].texture->params.w &&
+            h.dejudder->EstimateHeight() == renderImage.planes[0].texture->params.h)
+        {
+            h.dejudderExtras.dejudderGeometry.activeSourceRect = {
+                static_cast<float>(pL), static_cast<float>(pT), static_cast<float>(pR), static_cast<float>(pB)
+            };
+            h.dejudderExtras.dejudderGeometry.hasActiveSourceRect = true;
+        }
+    }
     if (h.dejudderExtras.dejudderNextVectorsSequence != 0 &&
         h.dejudderExtras.dejudderNextVectorsSequence == sourceSequence && !cadenceRepeat &&
         h.dejudderExtras.dejudderNextVectors && h.dejudderExtras.dejudderGeometryValid &&

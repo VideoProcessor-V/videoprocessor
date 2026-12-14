@@ -416,6 +416,25 @@ void VpvHostAccess::ImplState::NoteFastObjectsHost(
 
 	fastObjectsHost.OnFrame(f);
 
+	// FO-04: Pre-build TD's shared GPU swept-corridor mask strictly BEFORE frameQuiet.Arm
+	// so NoteTemporalDetailHost never dispatches raw D3D11 compute inside the FrameQuiet window.
+	const bool tdSlotSwitchedOff =
+		HasPipelineSlotOffToken(vpvSettings.pipelineSlotsOff, "repair.temporal_detail") ||
+		((vpvSettings.temporalDetail == "on" || pipelineSlots.HasComponent(PipelineSlots::Id::RepairTemporalDetail)) &&
+		 !pipelineSlots.Enabled(PipelineSlots::Id::RepairTemporalDetail));
+	const bool tdActiveForMask = !originalPath && vpvSettings.temporalDetail != "off" && !tdSlotSwitchedOff;
+	if (tdActiveForMask && ctx != nullptr && fastObjectsHost.Active())
+	{
+		const int maskW = (f.sourceWidth > 0) ? f.sourceWidth : f.cropWidth;
+		const int maskH = (f.sourceHeight > 0) ? f.sourceHeight : f.cropHeight;
+		if (maskW > 0 && maskH > 0)
+		{
+			ID3D11ShaderResourceView* foMaskSrv = nullptr;
+			(void)fastObjectsHost.BuildTdSweptMaskForFrame(
+				ctx, sourceSequence, maskW, maskH, 0.0f, 0.0f, foMaskSrv, nullptr);
+		}
+	}
+
 	if (ctx)
 		ctx->Release();
 }
@@ -541,23 +560,17 @@ void VpvHostAccess::ImplState::NoteTemporalDetailHost(const pl_frame& renderImag
 	f.rebaseActive = rebaseActive;
 
 	FastObjects::FastObjectTrackSet foTracks;
-	if (fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
+	if (fastObjectsHost.Active())
 	{
-		f.fastObjects = &foTracks;
-		const int maskW = f.sourceWidth > 0 ? f.sourceWidth : f.width;
-		const int maskH = f.sourceHeight > 0 ? f.sourceHeight : f.height;
-		if (d3d11 && d3d11->device && maskW > 0 && maskH > 0)
+		f.fastObjectsForSeq = [this](uint64_t seq, FastObjects::FastObjectTrackSet& out) {
+			return fastObjectsHost.Active() && fastObjectsHost.TrackSetForFrame(seq, out);
+		};
+		if (fastObjectsHost.TrackSetForFrame(sourceSequence, foTracks))
 		{
-			ID3D11DeviceContext* foCtx = nullptr;
-			d3d11->device->GetImmediateContext(&foCtx);
-			if (foCtx != nullptr)
-			{
-				ID3D11ShaderResourceView* foMaskSrv = nullptr;
-				(void)fastObjectsHost.BuildTdSweptMaskForFrame(
-					foCtx, sourceSequence, maskW, maskH, 0.0f, 0.0f,
-					foMaskSrv, &f.fastObjectMaskD3dTex);
-				foCtx->Release();
-			}
+			f.fastObjects = &foTracks;
+			f.fastObjectMaskD3dTex = (!rebaseActive)
+				? fastObjectsHost.TdSweptMaskTextureForFrame(sourceSequence)
+				: nullptr;
 		}
 	}
 	tdHost.OnFrame(f);

@@ -314,8 +314,24 @@ namespace CameraModel
 			s[c].w = 1;
 		}
 		Params p;
-		if (!FitWeighted(highest, s, 4, 0.5 * diag, p) && !(highest == ModelType::Homography && SolveMinimal(ModelType::Homography, s, 4, p))) return false;
-		p.type = highest;
+		const bool ok = FitWeighted(highest, s, 4, 0.5 * diag, p) ||
+			(highest == ModelType::Homography && SolveMinimal(ModelType::Homography, s, 4, p));
+		if (ok)
+			p.type = highest;
+		if (!ok || IsDegenerate(p, centre->picture))
+		{
+			if (highest == ModelType::Homography || highest == ModelType::Rotation3D)
+			{
+				Params aff;
+				if (FitWeighted(ModelType::Affine, s, 4, 0.5 * diag, aff) && !IsDegenerate(aff, centre->picture))
+				{
+					aff.type = ModelType::Affine;
+					out = aff;
+					return true;
+				}
+			}
+			return false;
+		}
 		out = p;
 		return true;
 	}

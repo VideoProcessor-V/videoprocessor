@@ -485,6 +485,12 @@ namespace MotionAhead
 		{
 			VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserNvofCamera);
 			camHintSequence = UINT64_MAX;
+			if (CameraSession() == CameraSessionState::Open)
+			{
+				SetCameraSessionState(
+					CameraConsumes() ? CameraSessionState::Opening : CameraSessionState::NotWanted,
+					std::string());
+			}
 			return;
 		}
 		if (drain && context)
@@ -506,6 +512,12 @@ namespace MotionAhead
 		}
 		VpSkeleton::VramUsers::Instance().Release(this, VpSkeleton::kUserNvofCamera);
 		camHintSequence = UINT64_MAX;
+		if (CameraSession() == CameraSessionState::Open)
+		{
+			SetCameraSessionState(
+				CameraConsumes() ? CameraSessionState::Opening : CameraSessionState::NotWanted,
+				std::string());
+		}
 	}
 
 	// Worker thread, once per job / request before its pair is submitted. True = the camera session is open for this size.
@@ -1285,6 +1297,7 @@ namespace MotionAhead
 			lock.unlock();
 			// The old engine, textures and device go (a removed device cannot recover in place).
 			ReleaseEngine();
+			RestartCameraSessionState();
 			stagingRing.BindEngineThread();
 			{
 				std::lock_guard<std::mutex> deviceLock(mutex);
@@ -1778,17 +1791,32 @@ namespace MotionAhead
 		}
 		else
 			p1ReadCount.fetch_add(1, std::memory_order_relaxed);
-		// The de-judder's engine size: the half size, or half again (its inner matcher).
+		// The de-judder's engine size: the half size, or up to kMaxExtraHalvings (4) further halvings (4K/6K/8K/16K lowRes inner).
 		const int tw = targetW.load(std::memory_order_acquire), th = targetH.load(std::memory_order_acquire);
 		if (tw > 0 && th > 0 && !(tw == halfW && th == halfH))
 		{
-			if (tw != (halfW + 1) / 2 || th != (halfH + 1) / 2)
+			static constexpr int kMaxExtraHalvings = 4;   // matches DejudderPolicy::SearchHalvingsFor / VectorEngine::SeedFieldFrom
+			int checkW = halfW, checkH = halfH, steps = 0;
+			while (steps < kMaxExtraHalvings && (checkW > tw || checkH > th))
+			{
+				checkW = (checkW + 1) / 2;
+				checkH = (checkH + 1) / 2;
+				++steps;
+				if (checkW == tw && checkH == th)
+					break;
+			}
+			if (checkW != tw || checkH != th)
 				return false;   // a size this producer does not make: nothing published (the consumer takes the matcher path, shown as a fallback)
-			quarterBuffer.resize(static_cast<size_t>(tw) * th);
-			VpLaneProducts::Engine8Quarter(buffer.data(), static_cast<uint32_t>(halfW), static_cast<uint32_t>(halfH), quarterBuffer.data());   // the shared quarter law
-			buffer.swap(quarterBuffer);
-			halfW = tw;
-			halfH = th;
+			for (int s = 0; s < steps; ++s)
+			{
+				const int nextW = (halfW + 1) / 2;
+				const int nextH = (halfH + 1) / 2;
+				quarterBuffer.resize(static_cast<size_t>(nextW) * static_cast<size_t>(nextH));
+				VpLaneProducts::Engine8Quarter(buffer.data(), static_cast<uint32_t>(halfW), static_cast<uint32_t>(halfH), quarterBuffer.data());   // the shared quarter law
+				buffer.swap(quarterBuffer);
+				halfW = nextW;
+				halfH = nextH;
+			}
 		}
 		return true;
 	}
@@ -2128,17 +2156,31 @@ namespace MotionAhead
 			stagingRing.MarkAllDiscarded();
 		if (context) context->Flush();
 		const auto t0 = std::chrono::steady_clock::now();
+		bool hadPollFailure = false;
 		for (;;)
 		{
 			if ((targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free) ||
 				(targetSlot == -1 && stagingRing.SubmittedCount() == 0))
-				return true;
-			const bool deviceLost = (device != nullptr) && FAILED(device->GetDeviceRemovedReason());
+				return !hadPollFailure;
+			bool deviceLost = (device != nullptr) && FAILED(device->GetDeviceRemovedReason());
 			const bool timedOut = !deviceLost && (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10));
 			bool any = false;
-			if (deviceLost || timedOut || !PollReadyStagingSets(any))
+			if (!deviceLost && !timedOut)
 			{
-				if (deviceLost || timedOut)
+				if (!PollReadyStagingSets(any))
+				{
+					deviceLost = (device != nullptr) && FAILED(device->GetDeviceRemovedReason());
+					if (!deviceLost)
+					{
+						// PollReadyStagingSets already waited on and released the failed oldest slot;
+						// keep draining younger Submitted slots until their GPU fences genuinely signal.
+						hadPollFailure = true;
+						continue;
+					}
+				}
+			}
+			if (deviceLost || timedOut)
+			{
 				{
 					std::lock_guard<std::mutex> lock(mutex);
 					error = deviceLost ? "staging drain: device removed" : "staging drain timed out (10 s)";
@@ -2152,11 +2194,17 @@ namespace MotionAhead
 				if (targetSlot == -1) stagingRing.Clear();
 				else if (targetSlot >= 0 && targetSlot < kStagingSets && stagingRing.At(targetSlot).state == Pipeline::SlotState::Submitted)
 					stagingRing.Release(targetSlot);
+				if (timedOut && !deviceLost)
+				{
+					// Retire uncompleted D3D11 staging/luma resources via COM refcounting rather than reusing them in flight.
+					ReleaseEngine();
+					stagingRing.BindEngineThread();
+				}
 				return false;
 			}
 			if ((targetSlot != -1 && stagingRing.At(targetSlot).state == Pipeline::SlotState::Free) ||
 				(targetSlot == -1 && stagingRing.SubmittedCount() == 0))
-				return true;
+				return !hadPollFailure;
 			if (!any)
 				std::this_thread::sleep_for(std::chrono::microseconds(250));
 		}
@@ -2804,6 +2852,15 @@ namespace MotionAhead
 			}
 			if (why)
 				*why = err;
+			if (wantHints && !engine->IsOpen() && device && context && sizeW > 0 && sizeH > 0)
+			{
+				engine->Open(device, context, sizeW, sizeH, preset, true, NvOpticalFlow::SessionKind::Engine, false);
+			}
+			if (!engine || !engine->IsOpen())
+			{
+				ReleaseEngine();
+				stagingRing.BindEngineThread();
+			}
 			return false;
 		}
 		return true;

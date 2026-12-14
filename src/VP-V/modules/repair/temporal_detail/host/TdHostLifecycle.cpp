@@ -253,6 +253,7 @@ namespace TdV2
 		lastProductInputs_ = LiveTdProductInputs{};
 		input_ = TdHostFrameInput();
 		lastFoMaskD3dTex_ = nullptr;
+		lastFastObjectsForSeq_ = nullptr;
 		hasMainHistorySeq_ = false;
 		lastMainHistorySeq_ = 0;
 		lastMainOutPlanes_ = 0;
@@ -397,6 +398,7 @@ namespace TdV2
 		declaredProducts_ = f.products;
 		lastFoMaskD3dTex_ = (f.fastObjects != nullptr && f.fastObjects->hasFrame && f.fastObjects->frameIndex == f.seq)
 			? f.fastObjectMaskD3dTex : nullptr;
+		lastFastObjectsForSeq_ = f.fastObjectsForSeq;
 		lastPrevCpuMotion_ = (f.prevMotion != nullptr) ? f.prevMotion : f.motion;
 		lastNextCpuMotion_ = f.nextMotion;
 		SkeletonTdProducts own(demand, f.host);

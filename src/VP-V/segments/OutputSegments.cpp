@@ -994,8 +994,10 @@ namespace OutputSegments
 					args.fieldPitch[0] = pitch;
 					args.fieldPitch[1] = pitch;
 				}
-				const VpSkeleton::AcquireResult p7Res = fm.memo->Acquire(
-					VpSkeleton::kP7CameraFit, req.sourceSequence, VpSkeleton::AcquireForm::Cpu);
+				const VpSkeleton::AcquireResult p7Res = fm.memo->HasOwnerFill(
+					VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
+					? fm.memo->Acquire(VpSkeleton::kP7CameraFit, req.sourceSequence, VpSkeleton::AcquireForm::Cpu)
+					: fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, req.sourceSequence);
 				if (p7Res.Ok() && p7Res.cpu != nullptr && p7Res.cpuBytes > 0)
 				{
 					CameraModel::CameraMotion cam;

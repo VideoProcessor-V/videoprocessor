@@ -482,6 +482,7 @@ namespace VpMotion
 		// The render frame's estimate of (from, to): true = the slot made it (taken from the ring; `*slot` is its host slot; the render skips
 		// ONLY the estimate), false = estimate now (counted with the slot's last reason). False and uncounted for a pair the slot did not make.
 		bool ConsumeLaneAheadAtRender(uint64_t from, uint64_t to, uint64_t epoch, int* slot = nullptr);
+		void DiscardLaneAheadAtRender(LaneAhead::DiscardCause cause);
 		bool LaneAheadRegistered() const;
 		LaneAhead::P3AheadTally P3AheadCounts() const;
 		// "P3 ahead: N made in the slot, M at render (<top cause>)" (+ held-back / refusal words); empty until the job was first wanted.
@@ -746,6 +747,7 @@ namespace VpMotion
 		InvalidateSink invalidateSink_ = nullptr;
 		const IMatcherView* matcher_ = nullptr;
 		std::atomic<IPreEstimateHook*> preEstimateHook_{ nullptr };
+		void DetachLongPairExecutor();
 		mutable std::mutex longPairMutex_;                         // CFA-4: guards the pointer only (never held across a service call)
 		std::shared_ptr<VpLongPair::Service> longPairService_;      // CFA-4: made by the first SubmitLongPairPlanes; after the base state's members
 		std::atomic<bool> cameraFitWanted_{ false };   // SK-W stage D: the external CameraFit want, merged into the next decision

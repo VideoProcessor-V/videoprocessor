@@ -211,6 +211,7 @@ namespace FastObjects
 		uint32_t madNonZeroSamples = 0;      // Non-P_SKIP Camera-block samples used by GPU MAD fallback
 		bool madFellBackToQuant = false;     // True when < kMinMadNonZeroSamples forced quantization floor (Rule 4)
 		bool madReusedFromPrev = false;      // True when steady-frame MAD elision reused prior-frame GPU MAD (Rule 4)
+		bool usedNoiseStandIn = false;       // True when EVALUATION-ONLY GPU MAD noise floor set luma noise (no P10g grain)
 		bool capacityUpgraded = false;       // True on transition frame that triggered 256 -> 2048 compact tier upgrade (Rule 4)
 		bool clutterOverflow = false;        // True when totalActiveCells > effectiveMaxActiveCells (Rule 4)
 		bool stagingDropped = false;         // True when 3-slot staging saturation rejected a Submit prior to this readback (Rule 4)
@@ -243,6 +244,7 @@ namespace FastObjects
 			madNonZeroSamples = 0;
 			madFellBackToQuant = false;
 			madReusedFromPrev = false;
+			usedNoiseStandIn = false;
 			capacityUpgraded = false;
 			clutterOverflow = false;
 			stagingDropped = false;
@@ -330,7 +332,10 @@ namespace FastObjects
 			bool enabled = true,
 			bool writeCellGrid = false,
 			uint32_t compactCapacity = kMaxActiveCells,
-			uint32_t activeTileBufCap = 0u);
+			uint32_t activeTileBufCap = 0u,
+			int sweptMaskActiveWidth = 0,
+			int sweptMaskActiveHeight = 0,
+			int sweptMaskCellPx = 16);
 
 		void EnableTiming(bool on) { timingEnabled_ = on; }
 		bool TimingEnabled() const { return timingEnabled_; }

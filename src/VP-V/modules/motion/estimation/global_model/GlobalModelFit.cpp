@@ -2649,7 +2649,7 @@ namespace CameraModel
 						if (b > xB) { xB = b; xA = a; xP = bestP; }
 						if (raw > xBr) { xBr = raw; xAr = a; xPr = bestP; }
 					}
-					const ModelType splitTy = std::min(maxModel, ModelType::Similarity);
+					const ModelType splitTy = (maxModel >= ModelType::Similarity) ? ModelType::Similarity : ModelType::Translation;
 					const int minRivalSupport = MinimalCount(splitTy) + 1; // >= 3 for Similarity, >= 2 for Translation
 					// Mechanism 3.1-A: inject explicit zero-DOF Identity (0,0) rival ONLY when Camfix R2 actually widened
 					// f.prec > floorPrec (matching exclusive()'s floor-departure rationale), requiring non-trivial support.
@@ -3810,7 +3810,7 @@ namespace CameraModel
 			{
 				const int ringX = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.bx1 - f.bx0))));
 				const int ringY = std::max(1, static_cast<int>(std::lround(c.borderRingFraction * (f.by1 - f.by0))));
-				double qMass[4] = { 0.0, 0.0, 0.0, 0.0 }, inlMass = 0.0;
+				double qMass[4] = { 0.0, 0.0, 0.0, 0.0 }, inlMass = 0.0, inlRingMass = 0.0;
 				int inlCount = 0;
 				bool touchL = false, touchR = false, touchT = false, touchB = false;
 				for (size_t i = 0; i < f.s.size(); ++i)
@@ -3823,10 +3823,16 @@ namespace CameraModel
 					++inlCount;
 					const int b = f.blk[i];
 					const int bx = b % f.gridW, by = b / f.gridW;
-					if (bx < f.bx0 + ringX) touchL = true;
-					if (bx >= f.bx1 - ringX) touchR = true;
-					if (by < f.by0 + ringY) touchT = true;
-					if (by >= f.by1 - ringY) touchB = true;
+					const bool onL = bx < f.bx0 + ringX;
+					const bool onR = bx >= f.bx1 - ringX;
+					const bool onT = by < f.by0 + ringY;
+					const bool onB = by >= f.by1 - ringY;
+					if (onL) touchL = true;
+					if (onR) touchR = true;
+					if (onT) touchT = true;
+					if (onB) touchB = true;
+					if (bx >= f.bx0 && bx < f.bx1 && by >= f.by0 && by < f.by1 && (onL || onR || onT || onB))
+						inlRingMass += w;
 				}
 				int rigidQuadrants = 0;
 				for (int q = 0; q < 4; ++q)
@@ -3838,8 +3844,9 @@ namespace CameraModel
 				const double preWaterInlierShare = f.preWaterTrustedMass > 0.0 ? (inlMass / f.preWaterTrustedMass) : postWaterInlierShare;
 				const int minStatInliers = std::max(1, MinimalCount(rec.params.type)) * static_cast<int>(std::lround(sig * sig));
 				const bool oppositeBorderSpan = (touchL && touchR) || (touchT && touchB);
+				const bool borderSupportOk = !(f.preWaterRingMass > 0.0) || (inlRingMass >= c.borderVetoRatio * f.preWaterRingMass);
 				const SpatialSpread inlSpread = ComputeSpatialSpread(f.s, f.pic, &cam->inl);
-				if (rigidQuadrants < 2 || !oppositeBorderSpan || postWaterInlierShare < (2.0 * c.inlierShareLo)
+				if (rigidQuadrants < 2 || !oppositeBorderSpan || !borderSupportOk || postWaterInlierShare < (2.0 * c.inlierShareLo)
 					|| (f.preWaterTrustedMass > 0.0 && preWaterInlierShare < (0.5 * c.inlierShareLo))
 					|| inlCount < minStatInliers || inlSpread.lambdaMax < minMajorVar)
 				{
@@ -3941,6 +3948,8 @@ namespace CameraModel
 				rec.absThresholdPx = f.absThr;
 				rec.labelsOnGpu = true;
 				rec.blocks = bd;
+				rec.blockGridW = bd->gridW;
+				rec.blockGridH = bd->gridH;
 				return;
 			}
 			bd->label.resize(nb);                   // all written by labelRow
@@ -4107,6 +4116,127 @@ namespace CameraModel
 					bd->objectId.assign(nb, 0);
 			}
 			rec.blocks = bd;
+			rec.blockGridW = bd->gridW;
+			rec.blockGridH = bd->gridH;
+		}
+
+		// AUD03-P1-14: Synthesize complete CPU BlockData for FlashBridged and PostCutSeeded records so consumers and
+		// GPU label upload always have valid picture-centred model vectors and labels without comparing against cross-cut/flash flow.
+		static void BuildSyntheticModelBlocks(Fitter& F, const PairInput& in, CameraMotion& rec,
+			const CameraMotion* seed, const PairInput* nextIn, double dtRatio)
+		{
+			if (in.gridW <= 0 || in.gridH <= 0 || !(in.blockSize > 0.0))
+				return;
+			const size_t n = static_cast<size_t>(in.gridW) * static_cast<size_t>(in.gridH);
+			std::shared_ptr<BlockData> bd;
+			for (size_t i = 0; i < F.m_blockPool.size(); ++i)
+				if (F.m_blockPool[i].use_count() == 1)
+				{
+					std::atomic_thread_fence(std::memory_order_acquire);
+					bd = F.m_blockPool[i];
+					break;
+				}
+			if (!bd)
+			{
+				bd = std::make_shared<BlockData>();
+				const size_t kPool = 4;
+				if (F.m_blockPool.size() < kPool)
+					F.m_blockPool.push_back(bd);
+			}
+			const double absThr = rec.absThresholdPx > 0.0 ? rec.absThresholdPx : 0.75;
+			const double relThr = F.m_config.relThreshold;
+			const double absThr2 = absThr * absThr;
+			const double rel2 = relThr * relThr;
+			bd->gridW = in.gridW;
+			bd->gridH = in.gridH;
+			bd->blockSize = in.blockSize;
+			bd->absThresholdPx = static_cast<float>(absThr);
+			bd->relThreshold = static_cast<float>(relThr);
+			bd->label.assign(n, static_cast<uint8_t>(Label::Camera));
+			bd->excluded.assign(n, 0);
+			bd->modelX.assign(n, 0.0f);
+			bd->modelY.assign(n, 0.0f);
+			bd->resX.assign(n, 0.0f);
+			bd->resY.assign(n, 0.0f);
+			bd->objectId.assign(n, 0);
+			bd->tinyMover.assign(n, 0);
+
+			const bool seedSameGrid = seed != nullptr && seed->blocks != nullptr &&
+				seed->blocks->gridW == in.gridW && seed->blocks->gridH == in.gridH && seed->picture == in.picture;
+			const bool seedHasLabels = seedSameGrid && seed->blocks->label.size() == n;
+			const bool nextSameGrid = nextIn != nullptr && nextIn->gridW == in.gridW && nextIn->gridH == in.gridH &&
+				nextIn->picture == in.picture && nextIn->fwdX != nullptr && nextIn->fwdY != nullptr && nextIn->fwdTrust != nullptr;
+			if (seed != nullptr && !seedSameGrid)
+				rec.objects.clear();
+
+			for (int by = 0; by < in.gridH; ++by)
+			{
+				for (int bx = 0; bx < in.gridW; ++bx)
+				{
+					const size_t idx = static_cast<size_t>(by) * static_cast<size_t>(in.gridW) + static_cast<size_t>(bx);
+					const double px = (bx + 0.5) * in.blockSize;
+					const double py = (by + 0.5) * in.blockSize;
+					const bool bar = !in.picture.Empty() &&
+						(px < in.picture.left || px >= in.picture.right || py < in.picture.top || py >= in.picture.bottom);
+					const bool tg = (in.textGuard != nullptr && in.textGuard[idx] != 0);
+					if (bar || tg)
+					{
+						bd->excluded[idx] = 1;
+						bd->label[idx] = static_cast<uint8_t>(Label::Overlay);
+						continue;
+					}
+					double x = 0.0, y = 0.0, dx = 0.0, dy = 0.0;
+					BlockCentre(bx, by, in.blockSize, in.picture, &x, &y);
+					Displacement(rec.params, x, y, &dx, &dy);
+					if (!IsFiniteBits(dx) || !IsFiniteBits(dy))
+						dx = dy = 0.0;
+					bd->modelX[idx] = static_cast<float>(dx);
+					bd->modelY[idx] = static_cast<float>(dy);
+					if (seed == nullptr)
+					{
+						bd->label[idx] = static_cast<uint8_t>(Label::Camera);
+					}
+					else if (seedHasLabels)
+					{
+						bd->label[idx] = seed->blocks->label[idx];
+						if (seed->blocks->resX.size() == n && seed->blocks->resY.size() == n)
+						{
+							bd->resX[idx] = static_cast<float>(seed->blocks->resX[idx] * dtRatio);
+							bd->resY[idx] = static_cast<float>(seed->blocks->resY[idx] * dtRatio);
+						}
+						if (seed->blocks->objectId.size() == n)
+							bd->objectId[idx] = seed->blocks->objectId[idx];
+						if (seed->blocks->tinyMover.size() == n)
+							bd->tinyMover[idx] = seed->blocks->tinyMover[idx];
+					}
+					else if (nextSameGrid)
+					{
+						const float vx = nextIn->fwdX[idx], vy = nextIn->fwdY[idx], vt = nextIn->fwdTrust[idx];
+						if (vt > 0.0f && FiniteF(vt) && FiniteF(vx) && FiniteF(vy))
+						{
+							const double svx = static_cast<double>(vx) * dtRatio;
+							const double svy = static_cast<double>(vy) * dtRatio;
+							const double rx = svx - dx, ry = svy - dy;
+							bd->resX[idx] = static_cast<float>(rx);
+							bd->resY[idx] = static_cast<float>(ry);
+							const double thr2 = std::max(absThr2, rel2 * (dx * dx + dy * dy));
+							bd->label[idx] = static_cast<uint8_t>((rx * rx + ry * ry <= thr2) ? Label::Camera : Label::Object);
+						}
+						else
+						{
+							bd->label[idx] = static_cast<uint8_t>(Label::Camera);
+						}
+					}
+					else
+					{
+						bd->label[idx] = static_cast<uint8_t>(Label::Camera);
+					}
+				}
+			}
+			rec.blocks = bd;
+			rec.blockGridW = in.gridW;
+			rec.blockGridH = in.gridH;
+			rec.labelsOnGpu = false;
 		}
 	};
 
@@ -4195,18 +4325,19 @@ namespace CameraModel
 						rec.valid = true;
 						rec.seededFromNext = true;
 						rec.reason = Reason::PostCutSeeded;
+						const double dtRatio = (in.next->pairSeconds > 0.0 && in.pairSeconds > 0.0)
+							? (in.pairSeconds / in.next->pairSeconds) : 1.0;
 						rec.params = seed.params;
 						if (in.next->pairSeconds != in.pairSeconds && in.next->pairSeconds > 0)
-							rec.params = TimeScale(seed.params, in.pairSeconds / in.next->pairSeconds, in.picture);
+							rec.params = TimeScale(seed.params, dtRatio, in.picture);
 						rec.rates = seed.rates;
 						rec.confidence = seed.confidence;
 						rec.signals = seed.signals;
 						rec.samples = seed.samples;
 						rec.hypotheses = seed.hypotheses;
 						rec.objects = seed.objects;
-						rec.blocks = seed.blocks;
 						rec.absThresholdPx = seed.absThresholdPx;   // W23-NEON-M2: preserve R2F threshold across CRD2 POD serialization
-						rec.labelsOnGpu = seed.labelsOnGpu;   // GEM-131: the labels' home follows the blocks that are carried over
+						Impl::BuildSyntheticModelBlocks(*this, in, rec, &seed, in.next, dtRatio);
 						m_previous = rec;
 						m_havePrevious = true;
 						m_temporal.Update(in.next->pairSeconds, HistoryRates(seed), updateFloor(*in.next, seedPrec));
@@ -4274,6 +4405,7 @@ namespace CameraModel
 							rec.samples = nx.samples;
 							rec.hypotheses = nx.hypotheses;
 							rec.absThresholdPx = (std::max)(m_previous.absThresholdPx, nx.absThresholdPx);   // W23-NEON-M2
+							Impl::BuildSyntheticModelBlocks(*this, in, rec, nullptr, nullptr, 1.0);
 						}
 					}
 					else if (nx.verdictFlags != 0)

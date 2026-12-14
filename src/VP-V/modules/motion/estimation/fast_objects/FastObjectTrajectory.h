@@ -347,6 +347,9 @@ namespace FastObjects
 		bool IsHotspotSuppressed(float x, float y, const CameraModel::Rect& picture) const;
 		void UpdateSessionPrior(const TrackRecord& trk);
 		double SessionPriorBonus(const Config& cfg, const BlobCandidate& b) const;
+		static void UpdateTrackFittedStateFromClassification(
+			const WindowSample* win, int winCount, const TrajectoryClassification& cls,
+			uint64_t frameIdx, double timestampSec, double dtStep, TrackRecord& trk);
 		void ConfirmTrackIncrementally(const Config& cfg, int latestSlot, TrackRecord& trk);
 		void AssociateLatestFrame(const Config& cfg, int latestSlot);
 		void AttemptImpulseStitching(const Config& cfg, int latestSlot);
@@ -361,6 +364,7 @@ namespace FastObjects
 		uint32_t nextTrackId_ = 1;
 
 		float hotspotHeat_[kHotspotGridCells];
+		CameraModel::Rect lastHotspotPicture_{};
 		SessionBallPrior sessionPrior_;
 		uint32_t lastHotspotSuppressed_ = 0;
 		uint32_t lastBirthsRefused_ = 0;

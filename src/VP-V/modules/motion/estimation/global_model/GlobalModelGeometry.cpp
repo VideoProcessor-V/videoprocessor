@@ -378,17 +378,25 @@ namespace CameraModel
 				smp[i].dy = dy * f;
 				smp[i].w = 1.0;
 			}
+			const double diag = Diagonal(picture);
+			const double sigmaV = 0.25 * (std::max)(1.0, (0.5 * diag) / 1101.4547);
 			Params o;
 			bool ok;
 			if (p.type == ModelType::Rotation3D)
-				ok = FitRotation3DWeighted(smp, 4, Diagonal(picture), 0.25, picture.Width(), picture.Height(), o, nullptr);
+				ok = FitRotation3DWeighted(smp, 4, diag, sigmaV, picture.Width(), picture.Height(), o, nullptr);
 			else if (p.type == ModelType::Homography || p.h[6] != 0.0 || p.h[7] != 0.0)
 				ok = SolveMinimal(ModelType::Homography, smp, 4, o);
 			else
-				ok = FitWeighted(p.type, smp, 4, 0.5 * Diagonal(picture), o);
-			if (!ok)
-				return IdentityParams(p.type);
-			return o;
+				ok = FitWeighted(p.type, smp, 4, 0.5 * diag, o);
+			if (ok && !IsDegenerate(o, picture))
+				return o;
+			if (p.type == ModelType::Rotation3D || p.type == ModelType::Homography || p.h[6] != 0.0 || p.h[7] != 0.0)
+			{
+				Params aff;
+				if (SolveMinimal(ModelType::Affine, smp, 3, aff) && !IsDegenerate(aff, picture))
+					return aff;
+			}
+			return IdentityParams(ModelType::Translation);
 		}
 	}
 
@@ -644,7 +652,8 @@ namespace CameraModel
 		if (type == ModelType::Rotation3D)
 		{
 			const double estDim = (std::max)(128.0, kSqrt2 * scale);
-			return FitRotation3DWeighted(s, count, (std::max)(256.0, 2.0 * scale), 0.25, estDim, estDim, out, nullptr);
+			const double sigmaV = 0.25 * (std::max)(1.0, scale / 1101.4547);
+			return FitRotation3DWeighted(s, count, (std::max)(256.0, 2.0 * scale), sigmaV, estDim, estDim, out, nullptr);
 		}
 
 		double sumW = 0;

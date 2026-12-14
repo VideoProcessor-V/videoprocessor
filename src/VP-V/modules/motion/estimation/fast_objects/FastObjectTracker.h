@@ -277,7 +277,10 @@ namespace FastObjects
 			bool sharedCameraUnusable, uint32_t lagFrames,
 			bool dormantP7ScoutUsed = false, bool dormantQ4Heartbeat = false,
 			bool justWokeFromScout = false,
-			const TileDispatchSummary* gpuTileMeta = nullptr);
+			const TileDispatchSummary* gpuTileMeta = nullptr,
+			bool dormantWakeAlreadyEvaluated = false,
+			const DormantScoutCandidate* fallbackP7Clusters = nullptr,
+			uint32_t fallbackP7Count = 0u);
 
 		ResidualWorkspace residualWs_;
 		RefineWorkspace refineWs_;
@@ -435,7 +438,10 @@ namespace FastObjects
 		bool resetSessionRequested_ = false;
 		bool resetInProgress_ = false;
 		bool processing_ = false;
+		bool processingHasResolveTarget_ = false;
 		uint64_t processingResolveTarget_ = 0u;
+		bool processingSceneReset_ = false;
+		uint64_t processingResyncGen_ = 0u;
 
 		AsyncStageBJob queue_[kQueueCapacity];
 		size_t qHead_ = 0;

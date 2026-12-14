@@ -165,6 +165,15 @@ public:
         return false;
     }
 
+    // Discard an unusable held ring entry at render time (e.g. picture/eligibility changed before consume)
+    // so the ring does not wedge on a stale entry and the fallback is counted visibly.
+    void DiscardUnusableAtRender(DiscardCause cause)
+    {
+        m_ring.Discard(cause);
+        ++m_renderFallback;
+        ++m_fallbackBy[static_cast<size_t>(m_reasons.Last())];
+    }
+
     // A resync / seek / queue reset (host): the ring is discarded (counted), the decision starts over.
     void Reset() { m_ring.Reset(); m_pairsWanted = 0; m_offeredFrame = 0; m_ranFrame = 0; }
 

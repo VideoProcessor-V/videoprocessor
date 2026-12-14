@@ -401,6 +401,7 @@ namespace FastObjects
 		pl_dispatch dispatch = nullptr;
 		ID3D11Texture2D* rawTargets[FastObjectGpuUploader::kChromaRingSlots] = {};
 		pl_tex wrappedTargets[FastObjectGpuUploader::kChromaRingSlots] = {};
+		int nextEvictSlot = 0;
 
 		void AbandonDevice()
 		{
@@ -409,29 +410,27 @@ namespace FastObjects
 				rawTargets[i] = nullptr;
 				wrappedTargets[i] = nullptr;
 			}
+			nextEvictSlot = 0;
 			dispatch = nullptr;
 			boundGpu = nullptr;
 		}
 
+		void ClearWrappedTargets()
+		{
+			for (int i = 0; i < FastObjectGpuUploader::kChromaRingSlots; ++i)
+			{
+				if (wrappedTargets[i] != nullptr && boundGpu != nullptr)
+					pl_tex_destroy(boundGpu, &wrappedTargets[i]);
+				else
+					wrappedTargets[i] = nullptr;
+				rawTargets[i] = nullptr;
+			}
+			nextEvictSlot = 0;
+		}
+
 		void Release()
 		{
-			if (boundGpu != nullptr)
-			{
-				for (int i = 0; i < FastObjectGpuUploader::kChromaRingSlots; ++i)
-				{
-					if (wrappedTargets[i] != nullptr)
-						pl_tex_destroy(boundGpu, &wrappedTargets[i]);
-					rawTargets[i] = nullptr;
-				}
-			}
-			else
-			{
-				for (int i = 0; i < FastObjectGpuUploader::kChromaRingSlots; ++i)
-				{
-					wrappedTargets[i] = nullptr;
-					rawTargets[i] = nullptr;
-				}
-			}
+			ClearWrappedTargets();
 			if (dispatch != nullptr)
 				pl_dispatch_destroy(&dispatch);
 			boundGpu = nullptr;
@@ -441,10 +440,21 @@ namespace FastObjects
 		{
 			if (gpu == nullptr || dstD3dTex == nullptr)
 				return nullptr;
+			D3D11_TEXTURE2D_DESC dstDesc{};
+			dstD3dTex->GetDesc(&dstDesc);
 			for (int i = 0; i < FastObjectGpuUploader::kChromaRingSlots; ++i)
 			{
 				if (rawTargets[i] == dstD3dTex && wrappedTargets[i] != nullptr)
-					return wrappedTargets[i];
+				{
+					if (wrappedTargets[i]->params.w == static_cast<int>(dstDesc.Width) &&
+						wrappedTargets[i]->params.h == static_cast<int>(dstDesc.Height))
+					{
+						return wrappedTargets[i];
+					}
+					pl_tex_destroy(gpu, &wrappedTargets[i]);
+					rawTargets[i] = nullptr;
+					break;
+				}
 			}
 			int slot = -1;
 			for (int i = 0; i < FastObjectGpuUploader::kChromaRingSlots; ++i)
@@ -457,9 +467,10 @@ namespace FastObjects
 			}
 			if (slot < 0)
 			{
-				slot = 0;
-				pl_tex_destroy(gpu, &wrappedTargets[0]);
-				rawTargets[0] = nullptr;
+				slot = nextEvictSlot;
+				nextEvictSlot = (nextEvictSlot + 1) % FastObjectGpuUploader::kChromaRingSlots;
+				pl_tex_destroy(gpu, &wrappedTargets[slot]);
+				rawTargets[slot] = nullptr;
 			}
 			pl_d3d11_wrap_params wp{};
 			wp.tex = dstD3dTex;
@@ -591,8 +602,10 @@ namespace FastObjects
 			bool haveP7 = false;
 			CameraModel::CameraMotion p7Rec;
 			{
-				const VpSkeleton::AcquireResult r7 = memo->Acquire(
-					VpSkeleton::kP7CameraFit, seqTo, VpSkeleton::AcquireForm::Cpu);
+				const VpSkeleton::AcquireResult r7 = memo->HasOwnerFill(
+					VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
+					? memo->Acquire(VpSkeleton::kP7CameraFit, seqTo, VpSkeleton::AcquireForm::Cpu)
+					: memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, seqTo);
 				if (r7.Ok() && r7.cpu != nullptr && r7.cpuBytes > 0u)
 					haveP7 = CameraLink::DecodeRecordPod(r7.cpu, r7.cpuBytes, p7Rec, /*withBlocks=*/true);
 			}
@@ -1182,6 +1195,7 @@ namespace FastObjects
 		lastSubmittedSeq_ = 0;
 		hasLastSubmittedSeq_ = false;
 		lastSubmittedTimestampSec_ = 0.0;
+		lastDtFromPrevSec_ = 0.0;
 		lastRenderedSeq_ = 0;
 		hasLastRenderedSeq_ = false;
 		prevPushedToWorker_ = 0;
@@ -1198,6 +1212,7 @@ namespace FastObjects
 		gpuSubmissions_ = 0;
 		dormantP7ScoutSkips_ = 0;
 		staleGpuReadbacksDiscarded_ = 0;
+		baselineStagingDrops_ = 0;
 		chromaHostLumaOnlyForced_ = 0;
 		chromaUploadScratch_.clear();
 		chromaUploadScratch_.shrink_to_fit();
@@ -1238,6 +1253,10 @@ namespace FastObjects
 		inFlightNext_ = 0;
 		if (p10gReader_)
 			p10gReader_->ClearCache();
+		if (p13ChromaBridge_)
+			p13ChromaBridge_->ClearWrappedTargets();
+		baselineStagingDrops_ = gpu_.StagingDrops();
+		lastDtFromPrevSec_ = 0.0;
 		lastSubmitForcedLumaOnly_ = false;
 		hasSweptMaskForFrame_ = false;
 		lastSweptMaskFrameIndex_ = 0u;
@@ -1327,7 +1346,9 @@ namespace FastObjects
 
 	void FastObjectHostConnection::DrainReadyForFrame(
 		const VpvRenderer::Fields* settings,
-		ID3D11Device* device)
+		ID3D11Device* device,
+		uint64_t targetSeq,
+		double dtSec)
 	{
 		if (!active_.load(std::memory_order_acquire) ||
 			settings == nullptr ||
@@ -1356,7 +1377,22 @@ namespace FastObjects
 			ctx->Release();
 		}
 
-		HarvestCompletedWorkerResult(/*targetSeq=*/0u, /*waitUs=*/0u);
+		uint32_t waitUs = 0u;
+		if (targetSeq != 0u)
+		{
+			const double effDt = (dtSec > 0.0 && std::isfinite(dtSec)) ? dtSec : lastDtFromPrevSec_;
+			if (effDt > 0.0 && std::isfinite(effDt))
+			{
+				const double quarterFrameUs = 0.25 * effDt * 1.0e6;
+				const double maxWaitUs = DelayBudget::kProcessingAllowanceMs * 1000.0;
+				waitUs = static_cast<uint32_t>((std::min)(quarterFrameUs, maxWaitUs));
+			}
+			else
+			{
+				waitUs = 2000u;
+			}
+		}
+		HarvestCompletedWorkerResult(targetSeq, waitUs);
 	}
 
 	void FastObjectHostConnection::OnSettingsApplied(
@@ -2257,11 +2293,44 @@ namespace FastObjects
 		uint32_t waitUs = 0u;
 		if (dtFromPrevSec > 0.0 && std::isfinite(dtFromPrevSec))
 		{
+			lastDtFromPrevSec_ = dtFromPrevSec;
 			const double quarterFrameUs = 0.25 * dtFromPrevSec * 1e6;
 			const double maxWaitUs = DelayBudget::kProcessingAllowanceMs * 1000.0;
 			waitUs = static_cast<uint32_t>((std::min)(quarterFrameUs, maxWaitUs));
 		}
 		HarvestCompletedWorkerResult(targetSeq, waitUs);
+		if (targetSeq != 0u && worker)
+		{
+			FastObjectTrackSet nextResolved;
+			if (worker->TryGetResolvedTrackSet(targetSeq + 1u, nextResolved) &&
+				nextResolved.hasFrame && nextResolved.frameIndex == targetSeq + 1u)
+			{
+				std::lock_guard<std::mutex> lock(snapshotMutex_);
+				bool replaced = false;
+				for (size_t i = 0; i < resolvedHistory_.size(); ++i)
+				{
+					if (resolvedHistory_[i].hasFrame && resolvedHistory_[i].frameIndex == nextResolved.frameIndex)
+					{
+						resolvedHistory_[i] = nextResolved;
+						replaced = true;
+						break;
+					}
+				}
+				if (!replaced)
+				{
+					if (resolvedHistory_.size() < kResolvedHistorySlots)
+					{
+						resolvedHistory_.push_back(nextResolved);
+					}
+					else
+					{
+						for (size_t i = 0; i + 1u < resolvedHistory_.size(); ++i)
+							resolvedHistory_[i] = resolvedHistory_[i + 1u];
+						resolvedHistory_.back() = nextResolved;
+					}
+				}
+			}
+		}
 
 		std::string line;
 		if (localTrackSet_.hasFrame)
@@ -2299,12 +2368,20 @@ namespace FastObjects
 				syncFallback(d);
 			syncFallback(FallbackGpu(true, !gpuFailureReason_.empty(), gpuFailureReason_));
 			const uint32_t drops = worker ? worker->QueueDrops() : 0u;
-			const bool asyncDegraded = skeletonMissing || drops > 0u;
+			const uint64_t curStagingDrops = gpu_.StagingDrops();
+			const uint64_t stagingDrops = (curStagingDrops > baselineStagingDrops_)
+				? (curStagingDrops - baselineStagingDrops_) : 0u;
+			const bool asyncDegraded = skeletonMissing || drops > 0u || stagingDrops > 0u;
 			std::string asyncWhy;
 			if (skeletonMissing)
 				asyncWhy = "skeleton external demand unavailable";
+			else if (drops > 0u && stagingDrops > 0u)
+				asyncWhy = "async Stage B worker dropped " + std::to_string(drops) +
+					" job(s) and GPU staging dropped " + std::to_string(stagingDrops) + " frame(s)";
 			else if (drops > 0u)
 				asyncWhy = "async Stage B worker dropped " + std::to_string(drops) + " job(s)";
+			else if (stagingDrops > 0u)
+				asyncWhy = "GPU Stage A staging ring dropped " + std::to_string(stagingDrops) + " frame(s)";
 			syncFallback(FallbackAsync(true, asyncDegraded, asyncWhy));
 		}
 	}
@@ -2894,7 +2971,7 @@ namespace FastObjects
 		const uint64_t submissionToken = nextSubmissionToken_++;
 		if (!gpu_.Submit(f.context, cfg, gpuIn, seq, submissionToken))
 		{
-			if (gpu_.LastFailure() != GpuFailure::None)
+			if (gpu_.LastFailure() != GpuFailure::None && gpu_.LastFailure() != GpuFailure::StagingFull)
 			{
 				gpuFailureReason_ = gpu_.LastError().empty()
 					? std::string(GpuFailureText(gpu_.LastFailure()))

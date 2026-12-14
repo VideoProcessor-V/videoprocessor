@@ -104,15 +104,16 @@ namespace CameraPhase
 			}
 		};
 
-		// Exact displacement of a model (false = at/behind the horizon).
+		// Exact displacement of a model (false = at/behind or too close to the horizon).
 		inline bool ModelDisp(const CameraModel::Params& p, double x, double y, double& dx, double& dy)
 		{
+			constexpr double kMinProjectiveW = 0.05;
 			const double w = p.h[6] * x + p.h[7] * y + p.h[8];
-			if (!(w > 1e-9))
+			if (!Finite(w) || !(w >= kMinProjectiveW))
 				return false;
 			dx = (p.h[0] * x + p.h[1] * y + p.h[2]) / w - x;
 			dy = (p.h[3] * x + p.h[4] * y + p.h[5]) / w - y;
-			return Finite(dx) && Finite(dy);
+			return Finite(dx) && Finite(dy) && std::fabs(dx) <= 1e6 && std::fabs(dy) <= 1e6;
 		}
 
 		// Least-squares similarity through the five picture probes (corners and centre). False when the model is degenerate.
@@ -128,15 +129,33 @@ namespace CameraPhase
 				return true;
 			const double hw = 0.5 * pic.Width(), hh = 0.5 * pic.Height();
 			const double px[5] = { -hw, hw, hw, -hw, 0.0 }, py[5] = { -hh, -hh, hh, hh, 0.0 };
+			const double maxCornerDisp = 8.0 * std::hypot(static_cast<double>(pic.Width()), static_cast<double>(pic.Height()));
 			double qx[5], qy[5];
 			for (int i = 0; i < 5; ++i)
 			{
 				double dx = 0, dy = 0;
 				if (!ModelDisp(p, px[i], py[i], dx, dy))
 					return false;
+				if (i < 4 && !(std::hypot(dx, dy) <= maxCornerDisp))
+					return false;
 				qx[i] = px[i] + dx;
 				qy[i] = py[i] + dy;
 			}
+			// Require the 4 mapped corners in cyclic order to form a strictly convex, orientation-preserving quad.
+			double area2 = 0.0;
+			for (int k = 0; k < 4; ++k)
+			{
+				const int k1 = (k + 1) & 3;
+				const int k2 = (k + 2) & 3;
+				const double cross = (qx[k1] - qx[k]) * (qy[k2] - qy[k1]) - (qy[k1] - qy[k]) * (qx[k2] - qx[k1]);
+				if (!(cross > 0.0) || !Finite(cross))
+					return false;
+				area2 += qx[k] * qy[k1] - qx[k1] * qy[k];
+			}
+			const double picArea = static_cast<double>(pic.Width()) * static_cast<double>(pic.Height());
+			const double areaRatio = (picArea > 0.0) ? ((0.5 * area2) / picArea) : 0.0;
+			if (!Finite(areaRatio) || areaRatio < (1.0 / 64.0) || areaRatio > 64.0)
+				return false;
 			double pbx = 0, pby = 0, qbx = 0, qby = 0;
 			for (int i = 0; i < 5; ++i)
 			{

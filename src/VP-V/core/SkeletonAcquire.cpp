@@ -114,7 +114,18 @@ bool SkeletonMemo::UnregisterOwnerFill(ProductId id, AcquireForm form, const std
     std::lock_guard<std::mutex> g(mutex_);
     if (unit != OwnerUnitOf(id))
         return false;
-    const bool removed = owners_.erase(OwnerKey(id, form)) != 0;
+    const uint32_t k = OwnerKey(id, form);
+    bool removed = owners_.erase(k) != 0;
+    if (!removed) {
+        for (auto it = variantOwners_.begin(); it != variantOwners_.end();) {
+            if (it->first.baseKey == k) {
+                it = variantOwners_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+    }
     if (removed)
         RefreshHasAheadDemandsLocked();
     return removed;
@@ -437,7 +448,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
 {
     std::unique_lock<std::mutex> lk(mutex_);
     const uint32_t ownerKey = OwnerKey(id, form);
-    const OwnerFill* ow = OwnerLocked(ownerKey);
+    const OwnerFill* ow = OwnerLocked(ownerKey, vIn);
     const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const Key key{ id, seq, uint8_t(form), v };
     const bool renderThread = OnRenderThreadLocked();
@@ -472,7 +483,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
         }
         if (s == LaneSlotSource::State::Released && memo_.find(key) == memo_.end())
             return Fail(counters_[id], id, seq, AcquireCause::FrameReleased);
-        ow = OwnerLocked(ownerKey);   // re-read after the unlock (a bind may have changed it)
+        ow = OwnerLocked(ownerKey, v);   // re-read after the unlock (a bind may have changed it)
     }
     AcquireCounters& c = counters_[id];
 
@@ -526,7 +537,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                     const auto cur = memo_.find(key);
                     if (cur != memo_.end() && cur->second == e)
                         EvictStaleLocked(cur);
-                    ow = OwnerLocked(ownerKey);   // re-read after unlock during cv_.wait
+                    ow = OwnerLocked(ownerKey, v);   // re-read after unlock during cv_.wait
                     continue;
                 }
             }
@@ -565,7 +576,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
             // C5-SKREDS (get-or-compute, OD 11-12 17:26 / 11-13 13:34): the lane cannot make it in its slots now, the owner fill may
             // (its inputs got-or-computed through this Acquire chain). As NotNode below: the lock was released, so start over with
             // the lane not asked again; with no owner fill of the key the lane's decline stands (visible, named).
-            const OwnerFill* owNow = OwnerLocked(OwnerKey(id, form));
+            const OwnerFill* owNow = OwnerLocked(OwnerKey(id, form), v);
             if (owNow != nullptr && owNow->fill) {
                 lk.unlock();
                 return Acquire(id, seq, form, vIn, true);
@@ -812,6 +823,67 @@ bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_
         return false;
     std::memcpy(dst, it->second->bytes.data(), n);
     return true;
+}
+
+size_t SkeletonMemo::CopyPublishedPrefix(
+    ProductId id, uint64_t seq, uint8_t* dst, size_t maxBytes,
+    VariantKey v, size_t* outTotalBytes) const
+{
+    std::lock_guard<std::mutex> g(mutex_);
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
+    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
+    if (it == memo_.end() || it->second->state != Entry::Ready || it->second->epoch != epoch_
+        || it->second->bytes.empty() || dst == nullptr || maxBytes == 0)
+        return 0;
+    const size_t total = it->second->bytes.size();
+    if (outTotalBytes)
+        *outTotalBytes = total;
+    const size_t toCopy = total < maxBytes ? total : maxBytes;
+    std::memcpy(dst, it->second->bytes.data(), toCopy);
+    return toCopy;
+}
+
+AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, VariantKey vIn) const
+{
+    std::unique_lock<std::mutex> lk(mutex_);
+    const uint32_t ownerKey = OwnerKey(id, AcquireForm::Cpu);
+    const OwnerFill* ow = OwnerLocked(ownerKey, vIn);
+    const VariantKey v = vIn.Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const Key key{ id, seq, uint8_t(AcquireForm::Cpu), v };
+
+    const auto it = memo_.find(key);
+    if (it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_)
+        return ResultOf(it->second, AcquireStatus::Reused);
+
+    const bool renderThread = OnRenderThreadLocked();
+    if (renderThread && (v.IsDefault() || (lane_.matchesVariant && lane_.matchesVariant(id, v))) && lane_.read) {
+        LaneSlotSource::Read rd;
+        if (lane_.read(id, seq, AcquireForm::Cpu, &rd) == LaneSlotSource::State::Present && rd.cpu != nullptr && rd.cpuBytes > 0) {
+            AcquireResult r;
+            r.status = AcquireStatus::Reused;
+            r.source = AcquireSource::LaneSlot;
+            r.cpu = rd.cpu;
+            r.cpuBytes = rd.cpuBytes;
+            r.pin = rd.pin;
+            return r;
+        }
+    } else if (!renderThread && v.IsDefault() && lane_.copyPublished) {
+        std::shared_ptr<std::vector<uint8_t>> copy = std::make_shared<std::vector<uint8_t>>();
+        const auto fn = lane_.copyPublished;
+        lk.unlock();
+        const LaneSlotSource::State s = fn(id, seq, copy.get());
+        if (s == LaneSlotSource::State::Present && !copy->empty()) {
+            AcquireResult r;
+            r.status = AcquireStatus::Reused;
+            r.source = AcquireSource::LaneSlot;
+            r.cpu = copy->data();
+            r.cpuBytes = copy->size();
+            r.pin = copy;
+            return r;
+        }
+    }
+    return AcquireResult();
 }
 
 bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t* outBytes) const
@@ -1069,8 +1141,11 @@ bool SkeletonMemo::ReleasedForOwnerLocked(uint64_t seq, const OwnerFill* ow) con
     return seq < EdgeLocked(lastSeal_, keep);
 }
 
-const OwnerFill* SkeletonMemo::OwnerLocked(uint32_t k) const
+const OwnerFill* SkeletonMemo::OwnerLocked(uint32_t k, const VariantKey& v) const
 {
+    const auto vo = variantOwners_.find(VariantOwnerKey{ k, v.param0 });
+    if (vo != variantOwners_.end())
+        return &vo->second;
     const auto l = laneOwners_.find(k);
     if (l != laneOwners_.end())
         return &l->second;
@@ -1115,13 +1190,25 @@ SkeletonMemo::Registration SkeletonMemo::Register(ProductId id, AcquireForm form
         return Registration::BadDefaults;
     }
     const uint32_t k = OwnerKey(id, form);
-    const bool had = owners_.count(k) != 0;
-    if (had && !replace) {
-        ++refusals_;
-        refusalText_ = what + ": already registered (replace explicitly)";
-        return Registration::AlreadyRegistered;
+    bool had = false;
+    if (fill.hasRequiredParam0) {
+        const VariantOwnerKey vk{ k, fill.requiredParam0 };
+        had = variantOwners_.count(vk) != 0;
+        if (had && !replace) {
+            ++refusals_;
+            refusalText_ = what + ": already registered (replace explicitly)";
+            return Registration::AlreadyRegistered;
+        }
+        variantOwners_[vk] = std::move(fill);
+    } else {
+        had = owners_.count(k) != 0;
+        if (had && !replace) {
+            ++refusals_;
+            refusalText_ = what + ": already registered (replace explicitly)";
+            return Registration::AlreadyRegistered;
+        }
+        owners_[k] = std::move(fill);
     }
-    owners_[k] = std::move(fill);
     RefreshHasAheadDemandsLocked();
     return had ? Registration::Replaced : Registration::Registered;
 }

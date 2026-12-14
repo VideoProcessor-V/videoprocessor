@@ -8,7 +8,9 @@
 #include <VP-V/core/WarmCacheMarker.h>
 #include <VP-V/modules/scaling/rebase/RebaseWarmup.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
+#include <VP-V/core/GpuAttribution.h>
 #include <VP-V/core/GpuAttributionPl.h>
+#include <VP-V/core/VramUsers.h>
 
 #include <DebugLog.h>
 
@@ -288,6 +290,8 @@ namespace VpRebaseWarmup
 
 		bool Compile(pl_cache cache)
 		{
+			VpSkeleton::VramUsers::SuppressThreadScope vramSuppress;
+			GpuAttribution::SuppressThreadScope attrSuppress;
 			if (Cancelled())
 				return false;
 			struct Owned

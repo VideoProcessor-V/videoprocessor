@@ -277,9 +277,17 @@ namespace TdV2
 			lumaEngine.FlushBandRingCache(nullptr);
 			chromaEngine.Reset();
 			if (canDestroy)
+			{
 				lateCarry.Reset(gpu);
+				if (wrappedFoMaskTex != nullptr)
+					pl_tex_destroy(gpu, &wrappedFoMaskTex);
+			}
 			else
+			{
 				lateCarry.ForgetGpuHandles();
+				wrappedFoMaskTex = nullptr;
+			}
+			wrappedFoMaskSrc = nullptr;
 			protectedCodeSeqs = { Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq, Gpu::kInvalidBandRingSeq };
 			for (CodeRingSlot& s : codeRing)
 			{

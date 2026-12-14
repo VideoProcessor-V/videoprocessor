@@ -116,7 +116,13 @@ namespace Vpv
 			std::unique_ptr<CameraLink::CameraLinkCore> core;   // render thread only
 			std::unique_ptr<CameraLink::CameraLabelProducer> labelProducer;
 			std::unique_ptr<CameraLink::CameraLabelFill> labelFill;
+			std::unique_ptr<CameraLink::CameraLabelProducer> onTimeLabelProducer;
+			std::unique_ptr<CameraLink::CameraLabelFill> onTimeLabelFill;
+			std::shared_ptr<std::atomic<bool>> onTimeLiveAlive;
 			std::unique_ptr<CameraLink::CameraGuidanceAdapter> adapter;
+			int builtGridW = 0;
+			int builtGridH = 0;
+			bool p8OwnerFillRegistered = false;
 			uint64_t adapterEra = 0;   // W1-C2a A3: the engine's validity epoch (FieldEra) the adapter last saw (0 = none yet)
 
 			uint64_t frames = 0;
@@ -306,7 +312,7 @@ namespace Vpv
 					MotionAhead::FlowGlobal(out.forward, out.forwardCost, out.gridW, out.gridH, g, second);
 				out.globalValid = g[3] > 0.5f && g[2] < 0.9f;
 				out.globalX = out.CellSourcePx() * static_cast<double>(g[0]);
-				out.globalY = out.CellSourcePx() * static_cast<double>(g[1]);
+				out.globalY = out.CellSourcePxY() * static_cast<double>(g[1]);
 			}
 
 			// The timing the fit latches (film lock when the cadence is locked, else the measured source rate). Relatched only when it moved
@@ -510,7 +516,28 @@ namespace Vpv
 				st.adapter->Detach(engineValid);
 				st.adapter.reset();
 			}
+			if (st.onTimeLiveAlive)
+			{
+				st.onTimeLiveAlive->store(false, std::memory_order_release);
+				st.onTimeLiveAlive.reset();
+			}
 			st.lane.DetachSkeletonHooks();   // X2: clear seal observer & external live-fill BEFORE clearing demand or destroying labelFill
+			if (st.p8OwnerFillRegistered)
+			{
+				st.p8OwnerFillRegistered = false;
+				bool anyOther = false;
+				hosts_.ForEach([&](const void*, const std::shared_ptr<CameraHostState>& other) {
+					if (other && other.get() != &st && other->p8OwnerFillRegistered)
+						anyOther = true;
+				});
+				if (!anyOther)
+				{
+					Skeleton::IExternalDemand* ownerDemand = st.demand ? st.demand : Skeleton::Demand();
+					if (ownerDemand)
+						ownerDemand->UnregisterOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
+							VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP8CameraLabels));
+				}
+			}
 			if (st.demand)
 			{
 				st.demand->ClearExternalDemand(st.host, &st);   // AHEAD FIT: the on-time P7 demand goes with the live parts
@@ -525,11 +552,15 @@ namespace Vpv
 				st.core->SetEngine(nullptr);
 				st.core->DetachGraph();
 			}
+			st.onTimeLabelFill.reset();
+			st.onTimeLabelProducer.reset();
 			st.labelFill.reset();
 			st.labelProducer.reset();
 			st.lane.Clear();
 			st.engine = nullptr;
 			st.indicator.reset();
+			st.builtGridW = 0;
+			st.builtGridH = 0;
 			st.liveBuilt = false;
 			st.lastFieldNoted = 0;
 			// D3 #9: preserve st.haveTiming / st.timing across ReleaseLive so persisted film-cadence lock survives
@@ -553,7 +584,17 @@ namespace Vpv
 			}
 			st.engineProblem.clear();
 			if (st.liveBuilt && st.engine == engine && st.indicator == indicator)
-				return true;
+			{
+				VpMotion::SeedField curSf;
+				const uint64_t curLatest = engine->LatestVerifiedFieldSeq();
+				if (!(curLatest != 0 && engine->CameraSeedFieldOf(curLatest, curSf) &&
+					curSf.sourceGridW > 0 && curSf.sourceGridH > 0 &&
+					(curSf.sourceGridW != st.builtGridW || curSf.sourceGridH != st.builtGridH)))
+				{
+					return true;
+				}
+				ReleaseLive(st);
+			}
 			if (st.liveBuilt)
 				ReleaseLive(st);   // another engine, or another Indicator era: rebuild over the new ones
 
@@ -605,11 +646,20 @@ namespace Vpv
 					Hub::ExtensionHub::Instance().Query(Skeleton::kExternalDemandQueryId));
 				if (demand)
 				{
+					const bool wantOnTimeP8 = st.labelsWanted && st.gpu != nullptr;
 					std::vector<VpSkeleton::ConsumerDecl> consumers;
-					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(SkeletonDeclaresP8()), consumers);
+					CameraLink::DeclareCameraConsumers(CameraLink::LiveCameraDemand(wantOnTimeP8 || SkeletonDeclaresP8()), consumers);
+					// AUD03-P0-02 / AUD03-P2-06: retain on-time P7 (kSealLag=6 >= P9 kMaxCameraLead=2) and kCameraFitField storage.
+					VpSkeleton::ConsumerDecl retention;
+					retention.id = static_cast<uint16_t>(CameraLink::kCameraConsumerIdBase + CameraLink::kCameraConsumerCount);
+					retention.name = "camera ahead retention";
+					VpSkeleton::AddConsume(retention, VpSkeleton::kP7CameraFit, CameraLink::CameraLane::kSealLag);
+					if (st.labelsWanted)
+						VpSkeleton::AddConsume(retention, VpSkeleton::kCameraFitField, CameraLink::CameraLane::kSealLag);
+					consumers.push_back(retention);
 					std::vector<VpSkeleton::ProductId> outside = { VpSkeleton::kP7CameraFit, VpSkeleton::kCameraFitField };
-					if (BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
-						outside.push_back(VpSkeleton::kP8CameraLabels);   // M6: the label fill publishes P8 into the skeleton slot (bound below)
+					if (wantOnTimeP8 || BindP8Storage(SkeletonDeclaresP8(), demand, host, VpSkeleton::LaneLeaseSource()).publishedOutside)
+						outside.push_back(VpSkeleton::kP8CameraLabels);   // G-A4: on-time P8 fill publishes/live-fills into the skeleton slot
 					demand->SetExternalDemand(host, &st, consumers, outside);
 					st.demand = demand;
 					st.core->AttachOnTime([demand, host]() { return demand->LeaseFor(host, VpSkeleton::kP7CameraFit); }, "skeleton lane");
@@ -639,8 +689,25 @@ namespace Vpv
 						fieldOnTime);
 				}
 				st.lane.SetLabelFill(st.labelFill.get());
+				if (st.demand && st.aheadWanted)
+				{
+					Skeleton::IExternalDemand* onTimeDemand = st.demand;
+					const VpSkeleton::LaneLease onTimeP8 = onTimeDemand->LeaseFor(host, VpSkeleton::kP8CameraLabels);
+					const VpSkeleton::Node* onTimeNode = onTimeP8.table ? onTimeP8.table->NodeOf(VpSkeleton::kP8CameraLabels) : nullptr;
+					const int onTimeRing = (onTimeNode && onTimeNode->ring > 0) ? static_cast<int>(onTimeNode->ring) : st.lane.LabelRing();
+					const int onTimeLive = (onTimeNode && onTimeNode->livePool > 0) ? static_cast<int>(onTimeNode->livePool) : st.lane.LabelLive();
+					st.onTimeLabelProducer.reset(new CameraLink::CameraLabelProducer(nullptr, st.gpu, mode, onTimeRing, onTimeLive));
+					st.onTimeLabelFill.reset(new CameraLink::CameraLabelFill(
+						[onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP8CameraLabels); },
+						*st.core->Link(), *st.onTimeLabelProducer));
+					st.onTimeLabelFill->SetFieldSource(fieldOnTime);
+					st.onTimeLabelFill->SetP7Source([onTimeDemand, host]() { return onTimeDemand->LeaseFor(host, VpSkeleton::kP7CameraFit); });
+				}
 				CameraLink::CameraLabelFill* fill = st.labelFill.get();
-				st.core->labelsProvider = [fill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {
+				CameraLink::CameraLabelFill* onTimeFill = st.onTimeLabelFill.get();
+				st.core->labelsProvider = [fill, onTimeFill](uint64_t seq, CameraLink::CameraConsumer c, CameraLink::CameraLabelsView& out) {
+					if (onTimeFill && onTimeFill->LabelsFor(seq, c, out))
+						return true;
 					return fill->LabelsFor(seq, c, out);
 				};
 			}
@@ -695,15 +762,70 @@ namespace Vpv
 				return false;
 			}
 			if (st.demand)
+			{
 				st.lane.AttachSkeletonHooks(st.demand, host);   // X2: active camera only; inert (null / 0 callbacks) when camera_link == Off
+				if (st.onTimeLabelFill)
+				{
+					std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+					st.onTimeLiveAlive = alive;
+					CameraLink::CameraLabelFill* onTimeFill = st.onTimeLabelFill.get();
+					st.demand->SetExternalLiveFill(host, [onTimeFill, alive](const VpSkeleton::Node& n, uint64_t seq, int liveIndex, VpAncestry::Header& hdr, uint32_t) -> bool {
+						if (!alive->load(std::memory_order_acquire) || n.id != VpSkeleton::kP8CameraLabels)
+							return false;
+						return onTimeFill->FillLive(seq, liveIndex, hdr);
+					});
+				}
+			}
 			st.engine = engine;
 			st.indicator = indicator;
 			st.lastFieldNoted = latest;
 			st.liveLabelsGpu = st.cam.LabelsGpu();
 			st.liveFit = st.cam.ActiveProfileFit();
+			st.builtGridW = sf.sourceGridW;
+			st.builtGridH = sf.sourceGridH;
 			if (st.haveTiming && st.core)
 				st.core->SetTimingFacts(st.timing);
 			st.liveBuilt = true;
+			if (st.labelsWanted && st.gpu != nullptr)
+			{
+				Skeleton::IExternalDemand* ownerDemand = st.demand ? st.demand : Skeleton::Demand();
+				if (ownerDemand)
+				{
+					VpSkeleton::OwnerFill fill;
+					fill.view = true;
+					fill.frameScoped = true;
+					fill.renderThreadOnly = true;
+					CameraExtension* ext = this;
+					fill.fill = [ext](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) -> bool {
+						if (!req.host)
+						{
+							out.declineReason = "camera labels unavailable";
+							return false;
+						}
+						CameraLink::CameraLinkCore* core = ext->CoreOf(req.host);
+						if (!core)
+						{
+							out.declineReason = "camera labels unavailable";
+							return false;
+						}
+						CameraLink::CameraLabelsView view;
+						if (!core->LabelsFor(req.seq, CameraLink::CameraConsumer::OcclusionFiller, view) ||
+							!view.available || view.tex == nullptr)
+						{
+							out.declineReason = "camera labels unavailable";
+							return false;
+						}
+						out.gpu.resource = const_cast<void*>(static_cast<const void*>(view.tex));
+						out.gpu.width = static_cast<uint32_t>(view.gridW);
+						out.gpu.height = static_cast<uint32_t>(view.gridH);
+						out.gpu.bytes = 0;
+						return true;
+					};
+					ownerDemand->ReplaceOwnerFill(VpSkeleton::kP8CameraLabels, VpSkeleton::AcquireForm::Gpu,
+						VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP8CameraLabels), std::move(fill));
+					st.p8OwnerFillRegistered = true;
+				}
+			}
 			return true;
 		}
 
@@ -784,6 +906,8 @@ namespace Vpv
 				}
 				if (st.labelFill)
 					st.labelFill->OnFrameStart(st.lane.NextFloor(), engine->FieldEra());
+				if (st.onTimeLabelFill)
+					st.onTimeLabelFill->OnFrameStart(seq, engine->FieldEra());
 				return;
 			}
 			if (st.fitWanted && st.engineProblem.empty() && st.graphProblem.empty() && st.seedProblem.empty())

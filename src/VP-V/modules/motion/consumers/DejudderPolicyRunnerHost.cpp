@@ -443,6 +443,10 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		vectorEstimate.dejudderEstimatedPeriods = 1;   // adjacent pairs only
 		return;
 	}
+	else if (laneAheadPending && !renderedWarpEligible)
+	{
+		vectorEngine.DiscardLaneAheadAtRender(VpMotion::LaneAhead::DiscardCause::PictureChanged);
+	}
 	// P1 Seam 2,3: preserve live pair (N-1, N) in MotionWarp's snapshot slot before RunDejudderEstimate(N, N+1)
 	// overwrites fields_[0] with to = N+1, so Frame-N Acquire(kP3AnalysisField, N) still resolves (N-1, N).
 	if (dejudder && dejudderLiveFieldFrom != 0 && dejudderLiveFieldFrom < sourceSequence &&
@@ -451,16 +455,20 @@ void VpvHostAccess::ImplState::RunDejudderPolicy(const DejudderEstimateCall& cal
 		if (dejudder->SnapshotForWarp())
 			vectorEngine.NoteSnapshotTaken(dejudderLiveFieldFrom);
 	}
-	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence))
+	uint64_t usedEstimateEpoch = estimateEpoch;
+	if (RunDejudderEstimate(a, b, sourceSequence, nextSourceSequence, false, &usedEstimateEpoch))
 	{
 		if (analysisEstimate)
 			++vectorEngine.WorkCounters().analysisEstimates;
-		dejudderEstimatedSequence = sourceSequence;
-		dejudderEstimatedEpoch = estimateEpoch;
-		dejudderAhead.NoteEpoch(estimateEpoch);   // E12: an entry made ahead of this field keeps its epoch
-		vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1 (a gap pair: B != A + 1)
-		// Bug hunt 3 F10: a gap pair's field spans the missed periods too.
-		vectorEstimate.dejudderEstimatedPeriods = InterpolationTimeline::FieldPeriods(fillPair && vpFillGapFrames > 0, vpFillGapFrames);
+		if (motionValidity.Current(usedEstimateEpoch))
+		{
+			dejudderEstimatedSequence = sourceSequence;
+			dejudderEstimatedEpoch = usedEstimateEpoch;
+			dejudderAhead.NoteEpoch(usedEstimateEpoch);   // E12: an entry made ahead of this field keeps its epoch
+			vectorEstimate.dejudderEstimatedNextSequence = nextSourceSequence;   // T-AR3-N1 (a gap pair: B != A + 1)
+			// Bug hunt 3 F10: a gap pair's field spans the missed periods too.
+			vectorEstimate.dejudderEstimatedPeriods = InterpolationTimeline::FieldPeriods(fillPair && vpFillGapFrames > 0, vpFillGapFrames);
+		}
 	}
 }
 

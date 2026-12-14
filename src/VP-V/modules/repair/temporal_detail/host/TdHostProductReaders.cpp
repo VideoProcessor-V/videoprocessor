@@ -3,6 +3,7 @@
 //
 // Temporal Detail Host Product Readers, Cell-Grid Remappers, Camera Resolver, and Bridge Unpack/Repack Shaders.
 #include <VP-V/modules/repair/temporal_detail/host/TdHostInternal.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraUsable.h>
 
 namespace TdV2
 {
@@ -638,14 +639,16 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			}
 			else
 			{
-				const VpSkeleton::AcquireResult p7 = fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu);
+				const VpSkeleton::AcquireResult p7 = fm.memo->HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu)
+					? fm.memo->Acquire(VpSkeleton::kP7CameraFit, pairTo, VpSkeleton::AcquireForm::Cpu)
+					: fm.memo->TryReadPublishedCpu(VpSkeleton::kP7CameraFit, pairTo);
 				if (p7.Ok() && p7.cpu != nullptr && p7.cpuBytes > 0u &&
 				    CameraLink::DecodeRecordPod(p7.cpu, p7.cpuBytes, cm, /*withBlocks=*/false) && pairMatches(cm))
 				{
 					decoded = true;
 				}
 			}
-			if (!decoded || !cm.valid || !CameraModel::ReasonUsable(cm.reason))
+			if (!decoded || !std::isfinite(cm.confidence) || !CameraLink::Usable(cm))
 				return false;
 			if (cm.smoothed && cm.smoothedParams.type != CameraModel::ModelType::None)
 				cm.params = cm.smoothedParams;
@@ -954,6 +957,18 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 						maxX = (std::max)(maxX, trk.cx + halfStrk + r + d);
 						minY = (std::min)(minY, trk.cy - halfStrk - r - d);
 						maxY = (std::max)(maxY, trk.cy + halfStrk + r + d);
+					}
+					if (trk.hasNextStreak && FastObjects::IsMeasuredValid(trk) &&
+						std::isfinite(trk.vx) && std::isfinite(trk.vy))
+					{
+						const float halfNext = (std::isfinite(trk.nextStreakLenPx) && trk.nextStreakLenPx > r)
+							? (0.5f * trk.nextStreakLenPx) : 0.0f;
+						const float end1X = trk.cx + trk.vx;
+						const float end1Y = trk.cy + trk.vy;
+						minX = (std::min)(minX, end1X - halfNext - r - d);
+						maxX = (std::max)(maxX, end1X + halfNext + r + d);
+						minY = (std::min)(minY, end1Y - halfNext - r - d);
+						maxY = (std::max)(maxY, end1Y + halfNext + r + d);
 					}
 					if (!trk.maskBox.Empty())
 					{

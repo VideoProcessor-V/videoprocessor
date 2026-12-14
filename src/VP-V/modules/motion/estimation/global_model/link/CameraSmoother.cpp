@@ -150,9 +150,25 @@ namespace CameraLink
 			}
 			CameraModel::Params p;
 			const double hd = 0.5 * std::hypot(static_cast<double>(centre.picture.Width()), static_cast<double>(centre.picture.Height()));
-			if (!CameraModel::FitWeighted(highest, s, 4, hd, p) && !(highest == CameraModel::ModelType::Homography && CameraModel::SolveMinimal(highest, s, 4, p)))
+			const bool ok = CameraModel::FitWeighted(highest, s, 4, hd, p) ||
+				(highest == CameraModel::ModelType::Homography && CameraModel::SolveMinimal(highest, s, 4, p));
+			if (ok)
+				p.type = highest;
+			if (!ok || CameraModel::IsDegenerate(p, centre.picture))
+			{
+				if (highest == CameraModel::ModelType::Homography || highest == CameraModel::ModelType::Rotation3D)
+				{
+					CameraModel::Params aff;
+					if (CameraModel::FitWeighted(CameraModel::ModelType::Affine, s, 4, hd, aff) &&
+						!CameraModel::IsDegenerate(aff, centre.picture))
+					{
+						aff.type = CameraModel::ModelType::Affine;
+						out = aff;
+						return true;
+					}
+				}
 				return false;
-			p.type = highest;
+			}
 			out = p;
 			return true;
 		}
@@ -610,6 +626,7 @@ namespace CameraLink
 				static constexpr size_t kMaxWindow = static_cast<size_t>(VpSkeleton::kMaxCameraLead) * 2u + 1u;
 				std::array<CameraModel::CameraMotion, kMaxWindow> windowRecs{};
 				std::array<bool, kMaxWindow> windowValid{};
+				const bool hasP7OwnerFill = memo.HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu);
 				for (uint64_t s = lo; s <= hi; ++s)
 				{
 					const size_t idx = static_cast<size_t>(s - lo);
@@ -620,9 +637,10 @@ namespace CameraLink
 						if (s == hi) break;
 						continue;
 					}
-					// Non-mutating guard before Acquire: never trigger Fail() for released or unadmitted ahead frames.
-					const bool ready = memo.HasReadyCpu(VpSkeleton::kP7CameraFit, s);
-					if (!ready)
+					// D-K1: read published CPU (memo or lane slot) first without invoking fills or polluting LastCause.
+					// Only invoke Acquire when a default kP7CameraFit CPU OwnerFill is registered and the frame is neither released nor unadmitted ahead.
+					VpSkeleton::AcquireResult nr = memo.TryReadPublishedCpu(VpSkeleton::kP7CameraFit, s);
+					if (!nr.Ok() && hasP7OwnerFill)
 					{
 						if (memo.Released(s))
 						{
@@ -638,9 +656,8 @@ namespace CameraLink
 								continue;
 							}
 						}
+						nr = memo.Acquire(VpSkeleton::kP7CameraFit, s, VpSkeleton::AcquireForm::Cpu);
 					}
-					const VpSkeleton::AcquireResult nr = memo.Acquire(
-						VpSkeleton::kP7CameraFit, s, VpSkeleton::AcquireForm::Cpu);
 					if (nr.Ok() && nr.cpu != nullptr && nr.cpuBytes > 0)
 					{
 						CameraModel::CameraMotion nrec;
