@@ -356,6 +356,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					{ "gsB_split", "gsB_gblocks", "gsB_a", "gsB_b" },
 					{ "gsR_split", "gsR_gblocks", "gsR_a", "gsR_b" } };
 				static const char* const kPfx[3] = { "gsL_", "gsB_", "gsR_" };
+				static const char* const kMacroPfx[3] = { "GSL_", "GSB_", "GSR_" };
 				static const char* const kCuNames[3] = { "gsL_cu", "gsB_cu", "gsR_cu" };
 				auto replaceAll = [](std::string& t, const std::string& from, const std::string& to) {
 					for (size_t at = t.find(from); at != std::string::npos; at = t.find(from, at + to.size()))
@@ -363,6 +364,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				};
 				std::string v = GrainSplit::Gpu::ViewGlsl(f.storage, f.codeUnit);
 				replaceAll(v, "gs_", kPfx[plane]);                                        // gs_fetch, gs_blocks, gs_a, gs_b, gs_cu
+				replaceAll(v, "GS_", kMacroPfx[plane]);                                   // GS_UNIT_VERSION, GS_HAS_ENERGIES
 				replaceAll(v, "texelFetch(split,", std::string("texelFetch(") + kNames[plane][0] + ",");   // Full: the sampler names
 				replaceAll(v, "texelFetch(gblocks,", std::string("texelFetch(") + kNames[plane][1] + ",");
 				if (f.storage == GrainSplit::Storage::Compact)
@@ -424,7 +426,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			return b;
 		}
 
-		std::vector<VpSkeleton::ArenaRequest> CflModule::GridRequests(VpSkeleton::TexFormat t4, VpSkeleton::TexFormat t2, int pcw, int pch)
+		std::vector<VpSkeleton::ArenaRequest> CflModule::GridRequests(VpSkeleton::TexFormat t4, VpSkeleton::TexFormat t2, int cw, int ch)
 		{
 			std::vector<VpSkeleton::ArenaRequest> r;
 			auto add = [&](VpSkeleton::TexFormat f, int count) {
@@ -432,8 +434,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				q.scope = kArenaScope;
 				q.owner = kArenaOwner;
 				q.tier = VpSkeleton::Tier::T1;
-				q.shape.w = static_cast<uint32_t>(pcw);
-				q.shape.h = static_cast<uint32_t>(pch);
+				q.shape.w = static_cast<uint32_t>(cw);
+				q.shape.h = static_cast<uint32_t>(ch);
 				q.shape.fmt = f;
 				q.count = static_cast<uint8_t>(count);
 				for (VpSkeleton::ArenaRequest& have : r)
@@ -449,7 +451,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			return r;
 		}
 
-		std::vector<VpSkeleton::ArenaRequest> CflModule::ArenaRequests(pl_gpu gpu, int rw, int rh, int pcw, int pch, double lumaLines,
+		std::vector<VpSkeleton::ArenaRequest> CflModule::ArenaRequests(pl_gpu gpu, int W, int H, int cw, int ch, double lumaLines,
 			double chromaLines, bool ownSplit)
 		{
 			(void)lumaLines;
@@ -457,10 +459,10 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			(void)ownSplit;
 			std::vector<VpSkeleton::ArenaRequest> r;
 			VpSkeleton::TexFormat t4{}, t2{};
-			if (!gpu || rw < 1 || rh < 1 || pcw < 1 || pch < 1 ||
+			if (!gpu || W < 1 || H < 1 || cw < 1 || ch < 1 ||
 				!VpSkeleton::PlTexBackend::FormatOf(VpvGpu::FloatFormat(gpu, 4), &t4) || !VpSkeleton::PlTexBackend::FormatOf(VpvGpu::FloatFormat(gpu, 2), &t2))
 				return r;
-			r = GridRequests(t4, t2, pcw, pch);
+			r = GridRequests(t4, t2, cw, ch);
 			return r;
 		}
 
@@ -527,7 +529,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			const double sx = cbPlane->shift_x, sy = cbPlane->shift_y;
 			const ActiveRect r = params.active.Resolve(W, H);
 			const bool whole = r.left == 0 && r.top == 0 && r.right == W && r.bottom == H;
-			const Rect cRect = ChromaRect(r, fx, fy, cw, ch);
+			const Rect cRect = ChromaRect(r, fx, fy, cw, ch, sx, sy, W, H);
 			const bool chromaWhole = cRect.x0 == 0 && cRect.y0 == 0 && cRect.x1 == cw && cRect.y1 == ch;
 			const int rw = r.Width(), rh = r.Height(), pcw = cRect.W(), pch = cRect.H();
 			const bool guard = params.cfl.grainGuard;
@@ -548,8 +550,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 			if (!f4 || !f2) return fail("no float storage texture");
 			if (!outFmt) return fail("no 16-bit two-component output format");
 			const bool useArena = params.arena != nullptr;   // SA7 + GEM-074: lo, ab, rho, lohi, avg
-			if (!(useArena || (Ensure(gpu, m.lo, pcw, pch, f4) && Ensure(gpu, m.ab, pcw, pch, f4) &&
-				Ensure(gpu, m.rho, pcw, pch, f2) && Ensure(gpu, m.lohi, pcw, pch, f4) && Ensure(gpu, m.avg, pcw, pch, f4))) ||
+			if (!(useArena || (Ensure(gpu, m.lo, cw, ch, f4) && Ensure(gpu, m.ab, cw, ch, f4) &&
+				Ensure(gpu, m.rho, cw, ch, f2) && Ensure(gpu, m.lohi, cw, ch, f4) && Ensure(gpu, m.avg, cw, ch, f4))) ||
 				!Ensure(gpu, m.out, W, H, outFmt, true))
 				return fail("no storage texture for the module");
 			if (useArena)
@@ -557,15 +559,22 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 					if (*t) pl_tex_destroy(gpu, t);
 
 			// --- A: the grain guard (shared P10 / P10c product or memo variant; strictly BEFORE ArenaScopeGuard) ---
-			const double cuL = CodeUnit(luma, source.repr.bits, params.colorDepth);
+			// Anchor frame.repr.bits strictly to Plane 0 (luma) so widening 8-bit UNORM chroma to 16-bit rg16/float
+			// stays on the exact [0, 1] code unit expected by libplacebo's frame-wide repr.bits.
+			pl_bit_encoding outBits = source.repr.bits;
+			if (outBits.sample_depth == 0 && luma->params.format->type == PL_FMT_UNORM)
+			{
+				outBits.sample_depth = luma->params.format->component_depth[0];
+				outBits.color_depth = outBits.color_depth > 0
+					? (std::min)(outBits.color_depth, outBits.sample_depth)
+					: outBits.sample_depth;
+				outBits.bit_shift += outBits.sample_depth - outBits.color_depth;
+			}
+			const double cuL = CodeUnit(luma, outBits, params.colorDepth);
 			const double cuC = CodeUnit(cbTex, source.repr.bits, params.colorDepth);
 			if (!(cuL > 0.0) || !(cuC > 0.0))
 				return fail("invalid plane code unit");
-			// Wave-2 B-13: CodeUnit(m.out, source.repr.bits, params.colorDepth) now preserves bit_shift / sample_depth
-			// uniformly across UNORM and float storage textures, so writing res * CodeUnit(m.out, ...) keeps frame.repr exact.
-			const double cuOut = CodeUnit(m.out, source.repr.bits, params.colorDepth);
-			if (!(cuOut > 0.0))
-				return fail("invalid output plane code unit");
+			const double cuOut = cuL;
 			const double lines = params.lumaLines > 0.0 ? params.lumaLines : static_cast<double>(H);
 			const double linesC = lines / fy;
 			// Shared grain.split products when they fit (one producer, many readers), else the skeleton memo's variant
@@ -738,8 +747,8 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 				VpSkeleton::TexFormat t4{}, t2{};
 				if (VpSkeleton::PlTexBackend::FormatOf(f4, &t4) && VpSkeleton::PlTexBackend::FormatOf(f2, &t2))
 				{
-					const VpSkeleton::TexShape s4{ static_cast<uint32_t>(pcw), static_cast<uint32_t>(pch), t4 };
-					const VpSkeleton::TexShape s2{ static_cast<uint32_t>(pcw), static_cast<uint32_t>(pch), t2 };
+					const VpSkeleton::TexShape s4{ static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), t4 };
+					const VpSkeleton::TexShape s2{ static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), t2 };
 					loTex = params.arena->Acquire(kArenaOwner, s4);   // fixed order per shape: lo, ab, lohi, avg / rho
 					abTex = params.arena->Acquire(kArenaOwner, s4);
 					lohiTex = params.arena->Acquire(kArenaOwner, s4);
@@ -911,6 +920,7 @@ if (p.x < cfl_size.x && p.y < cfl_size.y) {
 
 			// --- The frame for libplacebo: luma unchanged, full-size CbCr (shifts 0), extra non-Cb/Cr planes preserved ---
 			pl_frame frame = source;
+			frame.repr.bits = outBits;
 			for (int i = 1; i < PL_MAX_PLANES; ++i) frame.planes[i] = pl_plane{};
 			pl_plane up{};
 			up.texture = m.out;

@@ -1166,6 +1166,22 @@ void VpvHostAccess::OnEntrance(
 	const int width = std::isfinite(cropSpanX) ? static_cast<int>(std::fabs(cropSpanX)) : 0;
 	const int height = std::isfinite(cropSpanY) ? static_cast<int>(std::fabs(cropSpanY)) : 0;
 	const double nominalSourceRateHz = s.SourceRateHz(state);
+	// F-03: stage template-expanded vp_NLS*.glsl into bridged nlsShaderSource before PrepareNlsPipeline runs
+	// so background warm-up compiles the exact VP-V shader (restored on Original / OnShaderSelection).
+	{
+		CustomHookChain::TemplateValues nlsTemplates;
+		nlsTemplates.outputWidth = static_cast<int>(std::lround(target.crop.x1 - target.crop.x0));
+		nlsTemplates.outputHeight = static_cast<int>(std::lround(target.crop.y1 - target.crop.y0));
+		nlsTemplates.sigmaDeltaGrids = s.vpvSettings.efficiencyFixes;
+		nlsTemplates.sourceWidth = width;
+		nlsTemplates.sourceHeight = height;
+		nlsTemplates.refreshHz = s.customHookRefreshHz;
+		nlsTemplates.sourceFps = nominalSourceRateHz;
+		const std::map<std::string, std::string> nlsFixed = s.bill.FixedNlsParameters(s.nlsRule);
+		Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+			&s, s.nlsShaderSource, s.nlsRule, nlsFixed, nlsTemplates,
+			VpvHostBridgeStore::LvrHooks().readUserShader);
+	}
 	if (s.grainSeparationHost.Active())
 	{
 		s.OfferGrainSeparationFrame(
@@ -1226,6 +1242,11 @@ void VpvHostAccess::AfterRender(
 	s.lastRenderLockedGeneration = frameGeneration;
 	if (retried)
 	{
+		if (s.vpNlsHook != nullptr)
+		{
+			Vpv::RendererHost::RecordVpNlsSafeFitRetry(&s, s.vpNlsHook);
+			s.SyncFallback(FallbackCatalog::GeometrySafeFit(true));
+		}
 		s.dejudderExtras.dejudderCache.Invalidate();
 		s.dejudderExtras.dejudderGeometryValid = false;
 		s.dejudderExtras.dejudderGeometry.numHolds = 0;

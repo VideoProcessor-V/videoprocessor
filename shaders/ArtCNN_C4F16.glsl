@@ -37,7 +37,7 @@
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -59,8 +59,8 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(1, 1);
-            inp[0][y][x] = F(LUMA_mul * texelFetch(LUMA_raw, input_base + ivec2(0, 0), 0).x);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), ivec2(LUMA_size) - ivec2(1));
+            inp[0][y][x] = F(LUMA_mul * texelFetch(LUMA_raw, input_base, 0).x);
         }
     }
 
@@ -114,11 +114,12 @@ void hook() {
     result3 += V4(-0.0622524, 0.11329407, -0.052762877, -0.081980705) * inp_0_0_2;
     result3 += V4(0.08946176, -0.05226282, -0.15308078, -0.0015630769) * inp_0_1_2;
     result3 += V4(-0.018317576, -0.06487258, -0.012865839, 0.13352033) * inp_0_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), result0);
-    imageStore(out_image, output_base + ivec2(1, 0), result1);
-    imageStore(out_image, output_base + ivec2(0, 1), result2);
-    imageStore(out_image, output_base + ivec2(1, 1), result3);
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), result0);
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), result1);
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), result2);
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), result3);
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-1-ReLU)
@@ -129,7 +130,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -151,7 +152,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(0, 1), 0));
@@ -344,11 +345,12 @@ void hook() {
     result3 += M4(0.048251737, -0.3381504, -0.06695844, -0.157471, 0.00037351192, -0.23412548, -0.046711236, -0.07236172, 0.006832392, 0.35861197, -0.20628686, -0.060990233, 0.082007684, -0.17143841, -0.121094696, -0.1463941) * inp_3_0_2;
     result3 += M4(0.09094426, -0.522618, 0.32228535, -0.094180234, -0.119871415, 0.044149384, -0.47617498, 0.009163124, 0.12564674, 0.5748051, -0.43634674, 0.10976416, 0.099546134, 0.0657549, 0.03073671, -0.026292121) * inp_3_1_2;
     result3 += M4(-0.19512002, -0.29417554, 0.16560094, 0.06612767, 0.061374467, -0.08437194, 0.2300457, 0.13011362, -0.19942062, 0.13436554, -0.27281252, -0.03332893, -0.028906567, 0.13050336, -0.08008115, 0.07068302) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-2-ReLU)
@@ -359,7 +361,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -381,7 +383,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_1_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_1_mul * texelFetch(conv2d_1_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_1_mul * texelFetch(conv2d_1_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_1_mul * texelFetch(conv2d_1_raw, input_base + ivec2(0, 1), 0));
@@ -574,11 +576,12 @@ void hook() {
     result3 += M4(0.053038094, 0.3456283, -0.028815135, -0.021221591, -0.030001303, 0.26908705, -0.03715217, -0.093417, -0.0061158077, 0.46648175, 0.06069643, 0.042290237, -0.022208512, -0.022681322, 0.011513289, 0.07366402) * inp_3_0_2;
     result3 += M4(-0.023000399, 1.1273052, -0.004522217, 0.22401826, 0.00028205267, -0.82191133, -0.08815093, -0.10096036, 0.052339103, -0.494361, 0.014254294, 0.05702493, -0.053227764, -1.9380327, 0.044443835, 0.10758067) * inp_3_1_2;
     result3 += M4(0.052999526, 0.40421763, -0.012616779, 0.002641059, 0.12748745, 0.37926105, 0.022284118, -0.1623692, -0.021195088, -0.23581114, 0.013012999, 0.055029694, -0.064298704, -2.3030765, 0.092065066, 0.03497193) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-3-ReLU)
@@ -589,7 +592,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -611,7 +614,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_2_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_2_mul * texelFetch(conv2d_2_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_2_mul * texelFetch(conv2d_2_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_2_mul * texelFetch(conv2d_2_raw, input_base + ivec2(0, 1), 0));
@@ -804,11 +807,12 @@ void hook() {
     result3 += M4(-0.012261669, -0.32118237, -0.022893699, -0.45062086, 0.046327095, 0.058009263, -0.065376736, 0.0055734706, -0.008084718, -0.17385426, -0.010035008, -0.006593194, -0.004550724, 0.09920785, -0.049575035, -0.013862305) * inp_3_0_2;
     result3 += M4(0.17086881, 0.014676094, -0.014210215, -0.076593995, -0.017158492, 0.046289034, 0.07802933, 0.012850987, 0.036605753, -0.02279402, 0.10354422, -0.033762064, -0.029116895, 0.07669946, -0.054344196, -0.096501894) * inp_3_1_2;
     result3 += M4(-0.023615815, 0.07025445, -0.08641296, 0.023666015, -0.018913722, 0.12914129, -0.025764482, 0.023226101, -0.030333309, 0.09175346, -0.037754275, 0.013420556, -0.051498346, -0.06312313, 0.008825869, -0.030032167) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-4-ReLU)
@@ -819,7 +823,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -841,7 +845,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_3_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_3_mul * texelFetch(conv2d_3_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_3_mul * texelFetch(conv2d_3_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_3_mul * texelFetch(conv2d_3_raw, input_base + ivec2(0, 1), 0));
@@ -1034,11 +1038,12 @@ void hook() {
     result3 += M4(-0.028443659, -0.04586124, -0.079354525, -0.22521858, -0.0010945717, 0.18372962, -0.16510531, -0.11550843, 0.060972877, -0.0015049014, 0.011682705, -0.014153036, -0.18183236, -0.27702382, -0.13596578, -0.065135516) * inp_3_0_2;
     result3 += M4(0.017811868, 0.15783854, -0.028239341, 0.059509262, 0.038688328, -0.36765572, 0.10929163, -0.010511875, -0.10294899, -0.1696231, 0.008989734, 0.07924746, -0.37400815, -0.12820886, -0.0072698053, -0.12196404) * inp_3_1_2;
     result3 += M4(-0.0034627488, -0.07924724, 0.05619683, -0.012788033, 0.018114138, -0.024447763, -0.07260673, 0.005397169, 0.029772269, -0.095115826, -0.011049113, -0.026298985, -0.016546406, 0.17970195, -0.023208177, -0.0030759405) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
-    imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), max(result0, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), max(result1, V4(0.0)));
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), max(result2, V4(0.0)));
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-5)
@@ -1049,7 +1054,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -1071,7 +1076,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_4_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_4_mul * texelFetch(conv2d_4_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_4_mul * texelFetch(conv2d_4_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_4_mul * texelFetch(conv2d_4_raw, input_base + ivec2(0, 1), 0));
@@ -1264,11 +1269,12 @@ void hook() {
     result3 += M4(0.04344281, 0.1361205, 0.043024268, 0.022378847, 0.14772795, 0.25472307, -0.06886387, 0.036575425, -0.10773756, -0.46079612, 0.0655881, 0.045242745, -0.011777071, -0.31816006, 0.03709428, 0.083959974) * inp_3_0_2;
     result3 += M4(-0.105607435, 0.0121534355, -0.076223634, 0.15062469, 0.010016192, -0.03524558, 0.045847397, 0.061889775, 0.016607437, -0.05810039, 0.09952769, -0.03271708, 0.10818878, -0.1336954, 0.0047579217, -0.118375205) * inp_3_1_2;
     result3 += M4(-0.14107881, -0.1570039, -0.0175814, -0.0017515017, 0.029902417, 0.11668936, 0.00097337883, 0.14668427, -0.11713396, -0.12998298, -0.0028004094, -0.07370321, 0.014416133, -0.06064584, -0.014360191, -0.18469594) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(2, 2);
-    imageStore(out_image, output_base + ivec2(0, 0), result0);
-    imageStore(out_image, output_base + ivec2(1, 0), result1);
-    imageStore(out_image, output_base + ivec2(0, 1), result2);
-    imageStore(out_image, output_base + ivec2(1, 1), result3);
+    if (output_base.x + 0 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 0), result0);
+    if (output_base.x + 1 < out_sz.x && output_base.y + 0 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 0), result1);
+    if (output_base.x + 0 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(0, 1), result2);
+    if (output_base.x + 1 < out_sz.x && output_base.y + 1 < out_sz.y) imageStore(out_image, output_base + ivec2(1, 1), result3);
 }
 
 //!DESC ArtCNN C4F16 (Conv2D-6)
@@ -1280,7 +1286,7 @@ void hook() {
 //!WIDTH LUMA.w 1.0 *
 //!HEIGHT LUMA.h 1.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -1302,7 +1308,7 @@ void hook() {
     ivec2 base = ivec2(gl_WorkGroupID) * wg_size;
     for (uint y = local_xy.y; y < isize.y; y += wg_size.y) {
         for (uint x = local_xy.x; x < isize.x; x += wg_size.x) {
-            const ivec2 input_base = (base + ivec2(x,y) - offset) * ivec2(2, 2);
+            const ivec2 input_base = clamp(base + ivec2(x,y) - offset, ivec2(0), (ivec2(conv2d_5_size) / 2) - ivec2(1)) * ivec2(2, 2);
             inp[0][y][x] = V4(conv2d_5_mul * texelFetch(conv2d_5_raw, input_base + ivec2(0, 0), 0) + conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(0, 0), 0));
             inp[1][y][x] = V4(conv2d_5_mul * texelFetch(conv2d_5_raw, input_base + ivec2(1, 0), 0) + conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(1, 0), 0));
             inp[2][y][x] = V4(conv2d_5_mul * texelFetch(conv2d_5_raw, input_base + ivec2(0, 1), 0) + conv2d_mul * texelFetch(conv2d_raw, input_base + ivec2(0, 1), 0));
@@ -1384,8 +1390,9 @@ void hook() {
     result0 += M4(-0.015407814, -0.016495913, -0.036472354, -0.009568684, -0.0074188295, 0.021021923, 0.011698857, 0.019404247, 0.09597954, 0.059281915, 0.2022051, 0.05709749, -0.034792032, 0.014734844, -0.041519232, 0.02060852) * inp_3_0_2;
     result0 += M4(-0.026737554, -0.05625069, 0.069094196, 0.013394634, 0.06341689, -0.005378102, 0.101725005, -0.05227663, 0.18010192, 0.17765583, 0.042139824, 0.15793523, 0.14893357, 0.057833694, 0.09549699, -0.004848631) * inp_3_1_2;
     result0 += M4(-0.015824724, -0.022639401, -0.011159335, -0.0022217152, 0.0025551994, 0.0073573054, 0.011508081, 0.09528377, 0.09761966, 0.17366165, 0.11282759, 0.1593583, -0.014511227, -0.007068555, -0.021812135, -0.03897337) * inp_3_2_2;
+    const ivec2 out_sz = imageSize(out_image);
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(1, 1);
-    imageStore(out_image, output_base + ivec2(0, 0), result0);
+    if (output_base.x < out_sz.x && output_base.y < out_sz.y) imageStore(out_image, output_base, result0);
 }
 
 //!DESC ArtCNN C4F16 (Depth-To-Space)
@@ -1395,7 +1402,7 @@ void hook() {
 //!WIDTH LUMA.w 2.0 *
 //!HEIGHT LUMA.h 2.0 *
 //!COMPONENTS 4
-//!WHEN OUTPUT.h LUMA.h / 1.3 >
+//!WHEN OUTPUT.h LUMA.h / 1.3 > OUTPUT.w LUMA.w / 1.3 > + OUTPUT.h LUMA.h > * OUTPUT.w LUMA.w > *
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #ifdef GL_EXT_shader_explicit_arithmetic_types_float16
 #	define V4 f16vec4
@@ -1412,5 +1419,8 @@ void hook() {
     vec2 f0 = fract(conv2d_6_pos * conv2d_6_size);
     ivec2 i0 = ivec2(f0 * vec2(2.0));
     result.x = conv2d_6_tex((vec2(0.5) - f0) * conv2d_6_pt + conv2d_6_pos)[i0.y * 2 + i0.x];
-    imageStore(out_image, ivec2(gl_GlobalInvocationID), clamp(result, 0.0, 1.0));
+    const ivec2 out_coord = ivec2(gl_GlobalInvocationID);
+    const ivec2 out_sz = imageSize(out_image);
+    if (out_coord.x < out_sz.x && out_coord.y < out_sz.y)
+        imageStore(out_image, out_coord, vec4(result.x, 0.0, 0.0, 1.0));
 }

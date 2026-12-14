@@ -497,7 +497,7 @@ struct VpvHostAccess
 		void* hdrTrustedPicturePtr,
 		void* relocatedSubtitlePtr,
 		bool subtitleCompositionSucceeded,
-		const pl_hook* submittedNls,
+		const pl_hook*& submittedNls,
 		pl_render_params& frameParams);
 
 	template<class HostImpl, class ConvertedPayloadPtr, class TrustedPicture, class RelocatedSub>
@@ -518,7 +518,7 @@ struct VpvHostAccess
 		TrustedPicture& hdrTrustedPicture,
 		RelocatedSub& relocatedSubtitle,
 		bool subtitleCompositionSucceeded,
-		const pl_hook* submittedNls,
+		const pl_hook*& submittedNls,
 		pl_render_params& frameParams);
 
 	static bool IsOriginalPathway(const void* h) noexcept;

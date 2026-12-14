@@ -684,7 +684,7 @@ namespace VpMotionWarmup
 				const std::string pkey = PersistentKey(contract, context.device, context.noCompute);
 				if (!pkey.empty() && VpWarmCacheMarker::IsSatisfied(context.cache, "motion", pkey))
 				{
-					adopted.insert(k.key);
+					RememberAdopted(k.key);
 					gate.NoteReady(k.key);
 					retry = false;
 					if (loggedKey != k.key)
@@ -774,7 +774,7 @@ namespace VpMotionWarmup
 			for (auto& entry : taken)
 			{
 				total += counter.AdoptWorkerCache(shared, entry.second.data(), entry.second.size());
-				adopted.insert(entry.first);
+				RememberAdopted(entry.first);
 				DebugLog::Log("Motion warm-up: adopted the compiled shaders (%zu bytes) into the shared cache", entry.second.size());
 			}
 			return total;
@@ -809,7 +809,7 @@ namespace VpMotionWarmup
 			}
 			gate.Reset();
 			info = KeyInfo();
-			adopted.clear();
+			ClearAdopted();
 			prepared.store(false, std::memory_order_release);
 			pending.store(false, std::memory_order_release);
 			engaged = false;
@@ -835,7 +835,7 @@ namespace VpMotionWarmup
 			}
 			gate.Reset();
 			info = KeyInfo();
-			adopted.clear();
+			ClearAdopted();
 			prepared.store(false, std::memory_order_release);
 			pending.store(false, std::memory_order_release);
 			engaged = false;
@@ -854,8 +854,8 @@ namespace VpMotionWarmup
 			// Signal cooperative cancel and clear queued work without joining (render thread).
 			Cancel();
 			if (activeWorker)
-				activeWorker->Invalidate(false);
-			worker.Invalidate(false);
+				activeWorker->Invalidate(true);
+			worker.Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
 				published->blobs.clear();
@@ -864,7 +864,7 @@ namespace VpMotionWarmup
 			Release(out);
 			gate.Reset();
 			info = KeyInfo();
-			adopted.clear();
+			ClearAdopted();
 			prepared.store(false, std::memory_order_release);
 			engaged = false;
 			engageSeen = false;
@@ -948,7 +948,27 @@ namespace VpMotionWarmup
 		mutable std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();
+		static constexpr size_t kMaxAdoptedKeys = 64;
+		void RememberAdopted(const std::string& key)
+		{
+			if (key.empty() || adopted.count(key) > 0)
+				return;
+			while (adopted.size() >= kMaxAdoptedKeys && !adoptedOrder.empty())
+			{
+				adopted.erase(adoptedOrder.front());
+				adoptedOrder.erase(adoptedOrder.begin());
+			}
+			adopted.insert(key);
+			adoptedOrder.push_back(key);
+		}
+		void ClearAdopted()
+		{
+			adopted.clear();
+			adoptedOrder.clear();
+		}
+
 		std::set<std::string> adopted;   // render thread only
+		std::vector<std::string> adoptedOrder;
 		Gate gate;
 		std::atomic<bool> pending{ false };
 		std::atomic<bool> prepared{ false };

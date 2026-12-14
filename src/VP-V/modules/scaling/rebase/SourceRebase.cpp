@@ -241,6 +241,102 @@ if (p.x < size.x && p.y < size.y) {
 }
 )GLSL";
 
+		// F-09: 1D Lanczos-3 downscale with 3-domain partition tap clamping (top/left bar, active picture,
+		// bottom/right bar) and antiringing. Keeps active picture free of bar bleed while leaving visible
+		// bars and bar subtitles uncorrupted.
+		const char* const LANCZOS3_1D_CLAMP_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 dstSize = imageSize(dst);
+if (p.x < dstSize.x && p.y < dstSize.y) {
+    ivec2 srcSize = textureSize(src, 0);
+    int coord = horizontal != 0 ? p.x : p.y;
+    int inDim = horizontal != 0 ? srcSize.x : srcSize.y;
+    int outDim = horizontal != 0 ? dstSize.x : dstSize.y;
+    int axisLast = inDim - 1;
+    int domLo = coord < out_crop_lo ? 0 : (coord > out_crop_hi ? min(axisLast, in_crop_hi + 1) : in_crop_lo);
+    int domHi = coord < out_crop_lo ? max(0, in_crop_lo - 1) : (coord > out_crop_hi ? axisLast : in_crop_hi);
+    float scale = float(outDim) / float(inDim);
+    float invScale = float(inDim) / float(outDim);
+    float center = (float(coord) + 0.5) * invScale - 0.5;
+    float effRadius = 3.0 * invScale;
+    int t0 = int(floor(center - effRadius));
+    int t1 = int(ceil(center + effRadius));
+    vec4 acc = vec4(0.0);
+    float wsum = 0.0;
+    vec4 lo = vec4(1e20);
+    vec4 hi = vec4(-1e20);
+    for (int t = t0; t <= t1; t++) {
+        float d = abs((float(t) - center) * scale);
+        if (d >= 3.0) continue;
+        float w;
+        if (d < 1e-6) {
+            w = 1.0;
+        } else {
+            float pi_d = 3.14159265359 * d;
+            w = (sin(pi_d) / pi_d) * (sin(pi_d / 3.0) / (pi_d / 3.0));
+        }
+        int j = clamp(t, domLo, domHi);
+        ivec2 q = horizontal != 0 ? ivec2(j, p.y) : ivec2(p.x, j);
+        vec4 s = texelFetch(src, q, 0);
+        acc += w * s;
+        wsum += w;
+        if (w > 0.0) {
+            lo = min(lo, s);
+            hi = max(hi, s);
+        }
+    }
+    vec4 res = wsum > 0.0 ? (acc / wsum) : texelFetch(src,
+        horizontal != 0 ? ivec2(clamp(int(floor(center + 0.5)), domLo, domHi), p.y)
+                        : ivec2(p.x, clamp(int(floor(center + 0.5)), domLo, domHi)), 0);
+    if (ar > 0.0 && lo.x <= hi.x) {
+        res = mix(res, clamp(res, lo, hi), ar);
+    }
+    imageStore(dst, p, res);
+}
+)GLSL";
+
+		// F-09: Active-picture border clamp copy for 2D polar EWA input (always paired with
+		// CompositeActiveBarsPass so active borders get zero bar ringing while bar rows stay exact).
+		const char* const CROP_CLAMP_SOURCE_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 sz = imageSize(dst);
+if (p.x < sz.x && p.y < sz.y) {
+    ivec2 q = clamp(p, ivec2(in_crop_lo_x, in_crop_lo_y), ivec2(in_crop_hi_x, in_crop_hi_y));
+    imageStore(dst, p, texelFetch(src, q, 0));
+}
+)GLSL";
+
+		// F-09: Bar-preserving composite for 2D polar EWA: active [out_crop_lo..out_crop_hi] comes from
+		// active-clamped polar output; bar strips outside [out_crop_lo..out_crop_hi] sample strictly inside
+		// their own bar domain so bars and bar subtitles stay exact whether bars are inside or outside source.crop.
+		const char* const COMPOSITE_ACTIVE_BARS_BODY = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+ivec2 dstSize = imageSize(dst);
+if (p.x < dstSize.x && p.y < dstSize.y) {
+    if (p.x >= out_crop_lo_x && p.x <= out_crop_hi_x && p.y >= out_crop_lo_y && p.y <= out_crop_hi_y) {
+        imageStore(dst, p, texelFetch(active_tex, p, 0));
+    } else {
+        ivec2 srcSize = textureSize(src, 0);
+        ivec2 last = srcSize - ivec2(1);
+        int domLoX = p.x < out_crop_lo_x ? 0 : (p.x > out_crop_hi_x ? min(last.x, in_crop_hi_x + 1) : in_crop_lo_x);
+        int domHiX = p.x < out_crop_lo_x ? max(0, in_crop_lo_x - 1) : (p.x > out_crop_hi_x ? last.x : in_crop_hi_x);
+        int domLoY = p.y < out_crop_lo_y ? 0 : (p.y > out_crop_hi_y ? min(last.y, in_crop_hi_y + 1) : in_crop_lo_y);
+        int domHiY = p.y < out_crop_lo_y ? max(0, in_crop_lo_y - 1) : (p.y > out_crop_hi_y ? last.y : in_crop_hi_y);
+        vec2 c = (vec2(p) + vec2(0.5)) * (vec2(srcSize) / vec2(dstSize)) - vec2(0.5);
+        vec2 f = floor(c);
+        vec2 w = clamp(c - f, vec2(0.0), vec2(1.0));
+        ivec2 i0 = clamp(ivec2(f), ivec2(domLoX, domLoY), ivec2(domHiX, domHiY));
+        ivec2 i1 = clamp(ivec2(f) + ivec2(1), ivec2(domLoX, domLoY), ivec2(domHiX, domHiY));
+        vec4 s00 = texelFetch(src, ivec2(i0.x, i0.y), 0);
+        vec4 s10 = texelFetch(src, ivec2(i1.x, i0.y), 0);
+        vec4 s01 = texelFetch(src, ivec2(i0.x, i1.y), 0);
+        vec4 s11 = texelFetch(src, ivec2(i1.x, i1.y), 0);
+        vec4 res = mix(mix(s00, s10, w.x), mix(s01, s11, w.x), w.y);
+        imageStore(dst, p, res);
+    }
+}
+)GLSL";
+
 		void AppendNote(std::string& note, const std::string& entry)
 		{
 			if (!note.empty())
@@ -387,6 +483,63 @@ if (p.x < size.x && p.y < size.y) {
 		return true;
 	}
 
+	bool Module::Lanczos1DClampedPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, int horizontal, int ow, int oh,
+		int inLo, int inHi, int outLo, int outHi) const
+	{
+		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
+		const float ar = (std::max)(0.0f, (std::min)(1.0f, antiring));
+		const pl_shader_var v[6] = {
+			{ pl_var_int("horizontal"), &horizontal, false },
+			{ pl_var_int("in_crop_lo"), &inLo, true },
+			{ pl_var_int("in_crop_hi"), &inHi, true },
+			{ pl_var_int("out_crop_lo"), &outLo, true },
+			{ pl_var_int("out_crop_hi"), &outHi, true },
+			{ pl_var_float("ar"), &ar, true }
+		};
+		const char* desc = horizontal ? "VideoProcessor re-base: 1D Lanczos3 clamped across"
+		                              : "VideoProcessor re-base: 1D Lanczos3 clamped down";
+		return VpvGpu::Pass(dispatch, desc, static_cast<const char*>(nullptr), LANCZOS3_1D_CLAMP_BODY,
+			d, 2, v, 6, (ow + 15) / 16, (oh + 15) / 16);
+	}
+
+	bool Module::CropClampSourcePass(pl_dispatch dispatch, pl_tex src, pl_tex dst,
+		int inLoX, int inLoY, int inHiX, int inHiY) const
+	{
+		const pl_shader_desc d[2] = { VpvGpu::Sampled("src", src), VpvGpu::Storage("dst", dst) };
+		const pl_shader_var v[4] = {
+			{ pl_var_int("in_crop_lo_x"), &inLoX, true },
+			{ pl_var_int("in_crop_lo_y"), &inLoY, true },
+			{ pl_var_int("in_crop_hi_x"), &inHiX, true },
+			{ pl_var_int("in_crop_hi_y"), &inHiY, true }
+		};
+		return VpvGpu::Pass(dispatch, "VideoProcessor re-base: active-picture border clamp",
+			static_cast<const char*>(nullptr), CROP_CLAMP_SOURCE_BODY,
+			d, 2, v, 4, (dst->params.w + 15) / 16, (dst->params.h + 15) / 16);
+	}
+
+	bool Module::CompositeActiveBarsPass(pl_dispatch dispatch, pl_tex src, pl_tex activeTex, pl_tex dst, int ow, int oh,
+		int inLoX, int inLoY, int inHiX, int inHiY, int outLoX, int outLoY, int outHiX, int outHiY) const
+	{
+		const pl_shader_desc d[3] = {
+			VpvGpu::Sampled("src", src),
+			VpvGpu::Sampled("active_tex", activeTex),
+			VpvGpu::Storage("dst", dst)
+		};
+		const pl_shader_var v[8] = {
+			{ pl_var_int("in_crop_lo_x"), &inLoX, true },
+			{ pl_var_int("in_crop_lo_y"), &inLoY, true },
+			{ pl_var_int("in_crop_hi_x"), &inHiX, true },
+			{ pl_var_int("in_crop_hi_y"), &inHiY, true },
+			{ pl_var_int("out_crop_lo_x"), &outLoX, true },
+			{ pl_var_int("out_crop_lo_y"), &outLoY, true },
+			{ pl_var_int("out_crop_hi_x"), &outHiX, true },
+			{ pl_var_int("out_crop_hi_y"), &outHiY, true }
+		};
+		return VpvGpu::Pass(dispatch, "VideoProcessor re-base: composite active picture with visible bars",
+			static_cast<const char*>(nullptr), COMPOSITE_ACTIVE_BARS_BODY,
+			d, 3, v, 8, (ow + 15) / 16, (oh + 15) / 16);
+	}
+
 	Module::~Module()
 	{
 		// R9-F5-D2-L2: clear any published slot stamps even if destroyed without Release().
@@ -449,6 +602,15 @@ if (p.x < size.x && p.y < size.y) {
 			inverseTemp[slot] = nullptr;
 			if (textures[slot][0] && gpu && !stale) pl_tex_destroy(gpu, &textures[slot][0]);
 			textures[slot][0] = nullptr;
+			if (clampedTemp[slot] && gpu && !stale) pl_tex_destroy(gpu, &clampedTemp[slot]);
+			clampedTemp[slot] = nullptr;
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+			{
+				if (polarClampSrc[slot][p] && gpu && !stale) pl_tex_destroy(gpu, &polarClampSrc[slot][p]);
+				polarClampSrc[slot][p] = nullptr;
+				if (clampedPlanes[slot][p] && gpu && !stale) pl_tex_destroy(gpu, &clampedPlanes[slot][p]);
+				clampedPlanes[slot][p] = nullptr;
+			}
 		}
 		for (int plane = 0; plane < PL_MAX_PLANES; ++plane)
 		{
@@ -471,12 +633,24 @@ if (p.x < size.x && p.y < size.y) {
 		}
 		if (ownerGpu && ownerGpu != gpu)
 		{
-			// SCO-S-3 / R9-F5-D2-L2: a skipped host Release left handles of another device; invalidate stamps and forget them.
+			// SCO-S-3 / R9-F5-D2-L2 / F-21: a skipped host Release left handles of another device;
+			// invalidate stamps and forget all handles including child ScalerPass modules.
 			InvalidateSlotStamps();
 			for (int s = 0; s < kSlots; ++s)
 			{
 				inverseTemp[s] = nullptr;
 				textures[s][0] = nullptr;
+				clampedTemp[s] = nullptr;
+				for (int p = 0; p < PL_MAX_PLANES; ++p)
+				{
+					polarClampSrc[s][p] = nullptr;
+					clampedPlanes[s][p] = nullptr;
+				}
+			}
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+			{
+				scalerPasses[p].Release(nullptr);
+				chromaTempPasses[p].Release(nullptr);
 			}
 		}
 		ownerGpu = gpu;
@@ -491,6 +665,54 @@ if (p.x < size.x && p.y < size.y) {
 		std::string note;
 		const auto renderCaps = static_cast<enum pl_fmt_caps>(
 			PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_LINEAR);
+		const auto storableCaps = static_cast<enum pl_fmt_caps>(
+			PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE);
+
+		// F-09: Intersect optional trusted active-picture bounds (SetActivePicture) with source.crop
+		// in source luma coordinates.
+		const pl_tex srcLumaTex = source.planes[0].texture;
+		const int srcLumaW = srcLumaTex ? srcLumaTex->params.w : 0;
+		const int srcLumaH = srcLumaTex ? srcLumaTex->params.h : 0;
+		float scx0 = (std::min)(source.crop.x0, source.crop.x1);
+		float scx1 = (std::max)(source.crop.x0, source.crop.x1);
+		float scy0 = (std::min)(source.crop.y0, source.crop.y1);
+		float scy1 = (std::max)(source.crop.y0, source.crop.y1);
+		if (!(scx1 > scx0 && scy1 > scy0))
+		{
+			scx0 = 0.0f;
+			scy0 = 0.0f;
+			scx1 = static_cast<float>(srcLumaW);
+			scy1 = static_cast<float>(srcLumaH);
+		}
+		scx0 = (std::max)(0.0f, (std::min)(static_cast<float>(srcLumaW), scx0));
+		scx1 = (std::max)(scx0, (std::min)(static_cast<float>(srcLumaW), scx1));
+		scy0 = (std::max)(0.0f, (std::min)(static_cast<float>(srcLumaH), scy0));
+		scy1 = (std::max)(scy0, (std::min)(static_cast<float>(srcLumaH), scy1));
+
+		float actX0 = scx0, actX1 = scx1, actY0 = scy0, actY1 = scy1;
+		if (hasActivePicture)
+		{
+			const float apx0 = (std::max)(0.0f, (std::min)(static_cast<float>(srcLumaW), (std::min)(activePicture.x0, activePicture.x1)));
+			const float apx1 = (std::max)(apx0, (std::min)(static_cast<float>(srcLumaW), (std::max)(activePicture.x0, activePicture.x1)));
+			const float apy0 = (std::max)(0.0f, (std::min)(static_cast<float>(srcLumaH), (std::min)(activePicture.y0, activePicture.y1)));
+			const float apy1 = (std::max)(apy0, (std::min)(static_cast<float>(srcLumaH), (std::max)(activePicture.y0, activePicture.y1)));
+			const float ix0 = (std::max)(scx0, apx0);
+			const float ix1 = (std::min)(scx1, apx1);
+			const float iy0 = (std::max)(scy0, apy0);
+			const float iy1 = (std::min)(scy1, apy1);
+			if (ix1 > ix0 && iy1 > iy0)
+			{
+				actX0 = ix0;
+				actX1 = ix1;
+				actY0 = iy0;
+				actY1 = iy1;
+			}
+		}
+		const bool hasActiveClamp = srcLumaW > 0 && srcLumaH > 0 && actX1 > actX0 && actY1 > actY0
+			&& (actX0 > 0.5f || actY0 > 0.5f
+				|| actX1 < static_cast<float>(srcLumaW) - 0.5f
+				|| actY1 < static_cast<float>(srcLumaH) - 0.5f);
+
 		for (int plane = 0; plane < source.num_planes; ++plane)
 		{
 			const pl_tex in = source.planes[plane].texture;
@@ -549,6 +771,43 @@ if (p.x < size.x && p.y < size.y) {
 					" not renderable, " + (params.format->name ? params.format->name : "float") +
 					(half ? " (half float: 32-bit float not renderable)" : ""));
 			}
+			// F-09: Per-plane active-picture bounds scaled by actual integer output/input ratio
+			// (inward chroma bounds on subsampled planes so bar texels never contaminate active chroma).
+			int inCropLo[2] = { 0, 0 };
+			int inCropHi[2] = { in->params.w - 1, in->params.h - 1 };
+			int outCropLo[2] = { 0, 0 };
+			int outCropHi[2] = { w - 1, h - 1 };
+			if (hasActiveClamp)
+			{
+				const double planeScaleX = srcLumaW > 0 ? (static_cast<double>(in->params.w) / static_cast<double>(srcLumaW)) : 1.0;
+				const double planeScaleY = srcLumaH > 0 ? (static_cast<double>(in->params.h) / static_cast<double>(srcLumaH)) : 1.0;
+				const double pActX0 = static_cast<double>(actX0) * planeScaleX;
+				const double pActX1 = static_cast<double>(actX1) * planeScaleX;
+				const double pActY0 = static_cast<double>(actY0) * planeScaleY;
+				const double pActY1 = static_cast<double>(actY1) * planeScaleY;
+				const double planeFx = static_cast<double>(w) / static_cast<double>(in->params.w);
+				const double planeFy = static_cast<double>(h) / static_cast<double>(in->params.h);
+				if (plane > 0 && (in->params.w != srcLumaW || in->params.h != srcLumaH))
+				{
+					// Inward chroma bounds: exclude any chroma texel straddling a bar boundary.
+					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::ceil(pActX0 - 1e-4))));
+					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::ceil(pActY0 - 1e-4))));
+					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::floor(pActX1 + 1e-4)) - 1));
+					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY1 + 1e-4)) - 1));
+				}
+				else
+				{
+					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::floor(pActX0 + 1e-4))));
+					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(pActY0 + 1e-4))));
+					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::ceil(pActX1 - 1e-4)) - 1));
+					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::ceil(pActY1 - 1e-4)) - 1));
+				}
+				outCropLo[0] = (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(pActX0 * planeFx + 1e-4))));
+				outCropLo[1] = (std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(pActY0 * planeFy + 1e-4))));
+				outCropHi[0] = (std::max)(outCropLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(pActX1 * planeFx - 1e-4)) - 1));
+				outCropHi[1] = (std::max)(outCropLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(pActY1 * planeFy - 1e-4)) - 1));
+			}
+
 			// Kernel-matched (luma, exactly 2:1 on each re-based axis, a kernel identified).
 			const bool acrossHalf = factorX < 1.0 && w * 2 == in->params.w;
 			const bool downHalf = factorY < 1.0 && h * 2 == in->params.h;
@@ -560,26 +819,6 @@ if (p.x < size.x && p.y < size.y) {
 					error = "texture allocation failed";
 					++failures;
 					return false;
-				}
-				int inCropLo[2] = { 0, 0 };
-				int inCropHi[2] = { in->params.w - 1, in->params.h - 1 };
-				int outCropLo[2] = { 0, 0 };
-				int outCropHi[2] = { w - 1, h - 1 };
-				const float cx0 = (std::min)(source.crop.x0, source.crop.x1);
-				const float cx1 = (std::max)(source.crop.x0, source.crop.x1);
-				const float cy0 = (std::min)(source.crop.y0, source.crop.y1);
-				const float cy1 = (std::max)(source.crop.y0, source.crop.y1);
-				if (cx1 > cx0 && cy1 > cy0 &&
-					(cx0 > 0.5f || cy0 > 0.5f || cx1 < static_cast<float>(in->params.w) - 0.5f || cy1 < static_cast<float>(in->params.h) - 0.5f))
-				{
-					inCropLo[0] = (std::max)(0, (std::min)(in->params.w - 1, static_cast<int>(std::floor(cx0 + 1e-4f))));
-					inCropLo[1] = (std::max)(0, (std::min)(in->params.h - 1, static_cast<int>(std::floor(cy0 + 1e-4f))));
-					inCropHi[0] = (std::max)(inCropLo[0], (std::min)(in->params.w - 1, static_cast<int>(std::ceil(cx1 - 1e-4f)) - 1));
-					inCropHi[1] = (std::max)(inCropLo[1], (std::min)(in->params.h - 1, static_cast<int>(std::ceil(cy1 - 1e-4f)) - 1));
-					outCropLo[0] = (std::max)(0, (std::min)(w - 1, static_cast<int>(std::floor(cx0 * factorX + 1e-4f))));
-					outCropLo[1] = (std::max)(0, (std::min)(h - 1, static_cast<int>(std::floor(cy0 * factorY + 1e-4f))));
-					outCropHi[0] = (std::max)(outCropLo[0], (std::min)(w - 1, static_cast<int>(std::ceil(cx1 * factorX - 1e-4f)) - 1));
-					outCropHi[1] = (std::max)(outCropLo[1], (std::min)(h - 1, static_cast<int>(std::ceil(cy1 * factorY - 1e-4f)) - 1));
 				}
 				if (!InversePlane(gpu, dispatch, in, w, h, acrossHalf, downHalf, textures[slot][0], slot, note,
 					inCropLo, inCropHi, outCropLo, outCropHi))
@@ -594,8 +833,39 @@ if (p.x < size.x && p.y < size.y) {
 			const ScalerPass::Source src = {
 				in, 0.0f, 0.0f, static_cast<float>(in->params.w), static_cast<float>(in->params.h)
 			};
-			if (!oneAxis && separable && plane > 0)   // chroma only: a 1D Lanczos rings into black bars (luma stays polar)
+			if (!oneAxis && separable && plane > 0)   // chroma only: 2-pass separable 1D Lanczos3
 			{
+				// F-09: When bars/active-picture clamping is active and the output format is storable,
+				// run 3-domain partition 1D Lanczos3 compute passes so bar chroma never bleeds into active picture.
+				if (hasActiveClamp && (params.format->caps & PL_FMT_CAP_STORABLE))
+				{
+					pl_fmt tempFmt = SelectIntermediateFormat(gpu, params.format, storableCaps, storableCaps,
+						plane, "separable temp", note);
+					if (tempFmt)
+					{
+						pl_tex_params tp{};
+						tp.w = w;
+						tp.h = in->params.h;
+						tp.format = tempFmt;
+						tp.sampleable = true;
+						tp.storable = true;
+						pl_tex_params outParams = params;
+						outParams.storable = true;
+						if (!pl_tex_recreate(gpu, &clampedTemp[slot], &tp)
+							|| !pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
+							|| !Lanczos1DClampedPass(dispatch, in, clampedTemp[slot], 1, w, in->params.h,
+								inCropLo[0], inCropHi[0], outCropLo[0], outCropHi[0])
+							|| !Lanczos1DClampedPass(dispatch, clampedTemp[slot], clampedPlanes[slot][plane], 0, w, h,
+								inCropLo[1], inCropHi[1], outCropLo[1], outCropHi[1]))
+						{
+							error = "clamped separable chroma pass failed";
+							++failures;
+							return false;
+						}
+						result.planes[plane].texture = clampedPlanes[slot][plane];
+						continue;
+					}
+				}
 				// Two 1D Lanczos passes via ScalerPass (B5b): across into a temporary, then down.
 				// GEM-065 / GEM-072: SelectIntermediateFormat prefers 32-bit float -> 16-bit float -> UNORM
 				// with every degraded step recorded visibly in `note` so negative Lanczos lobes and >1
@@ -641,6 +911,24 @@ if (p.x < size.x && p.y < size.y) {
 				result.planes[plane].texture = outTex;
 				continue;
 			}
+			if (oneAxis && hasActiveClamp && (params.format->caps & PL_FMT_CAP_STORABLE))
+			{
+				// F-09: 1-axis luma/chroma 1D Lanczos3 with 3-domain partition tap clamping.
+				const int horizontal = factorX < 1.0 ? 1 : 0;
+				const int axis = horizontal ? 0 : 1;
+				pl_tex_params outParams = params;
+				outParams.storable = true;
+				if (!pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
+					|| !Lanczos1DClampedPass(dispatch, in, clampedPlanes[slot][plane], horizontal, w, h,
+						inCropLo[axis], inCropHi[axis], outCropLo[axis], outCropHi[axis]))
+				{
+					error = "clamped 1-axis pass failed";
+					++failures;
+					return false;
+				}
+				result.planes[plane].texture = clampedPlanes[slot][plane];
+				continue;
+			}
 			// B5b: one-axis uses 1D Lanczos(3) along the re-based axis; both-axes luma (and
 			// non-separable chroma) stays polar EWA Lanczos sharp, all through ScalerPass.
 			ScalerPass::Settings st;
@@ -659,19 +947,62 @@ if (p.x < size.x && p.y < size.y) {
 			st.precision = ScalerPass::Precision::Target;
 			st.targetFormat = params.format;
 			st.antiring = antiring;
+
+			// F-09: For 2D polar EWA with active bars, clamp the polar input to [inCropLo..inCropHi] so bars
+			// cannot ring into the active picture, and always composite [outCropLo..outCropHi] from the
+			// active-clamped polar output with 3-domain bar strips so black/neutral bars and bar subtitles
+			// remain exact across the full output plane whether bars lie inside or outside source.crop.
+			ScalerPass::Source polarSrc = src;
+			bool usedPolarClamp = false;
+			if (!oneAxis && hasActiveClamp && (params.format->caps & PL_FMT_CAP_STORABLE))
+			{
+				pl_fmt clampFmt = (in->params.format->caps & PL_FMT_CAP_STORABLE)
+					? in->params.format
+					: SelectIntermediateFormat(gpu, params.format, storableCaps, storableCaps, plane, "polar clamp", note);
+				if (clampFmt)
+				{
+					pl_tex_params cp{};
+					cp.w = in->params.w;
+					cp.h = in->params.h;
+					cp.format = clampFmt;
+					cp.sampleable = true;
+					cp.storable = true;
+					if (pl_tex_recreate(gpu, &polarClampSrc[slot][plane], &cp)
+						&& CropClampSourcePass(dispatch, in, polarClampSrc[slot][plane],
+							inCropLo[0], inCropLo[1], inCropHi[0], inCropHi[1]))
+					{
+						polarSrc.tex = polarClampSrc[slot][plane];
+						usedPolarClamp = true;
+					}
+				}
+			}
 			pl_tex outTex = nullptr;
-			if (!scalerPasses[plane].Apply(gpu, dispatch, src, w, h, st, outTex, slot))
+			if (!scalerPasses[plane].Apply(gpu, dispatch, polarSrc, w, h, st, outTex, slot))
 			{
 				error = "downscale pass failed: " + scalerPasses[plane].LastError();
 				++failures;
 				return false;
+			}
+			if (usedPolarClamp)
+			{
+				pl_tex_params outParams = params;
+				outParams.storable = true;
+				if (!pl_tex_recreate(gpu, &clampedPlanes[slot][plane], &outParams)
+					|| !CompositeActiveBarsPass(dispatch, in, outTex, clampedPlanes[slot][plane], w, h,
+						inCropLo[0], inCropLo[1], inCropHi[0], inCropHi[1],
+						outCropLo[0], outCropLo[1], outCropHi[0], outCropHi[1]))
+				{
+					error = "bar-preserving polar composite pass failed";
+					++failures;
+					return false;
+				}
+				outTex = clampedPlanes[slot][plane];
 			}
 			result.planes[plane].texture = outTex;
 		}
 		// Chroma siting (research/chroma 2026-10-24 + Wave-2 B-13/2.3.3 rounded-dimension fix):
 		// scale siting shifts and active crop by the actual integer-rounded luma output/input ratio
 		// (exact factorX/factorY when unrounded; prevents progressive sub-pel siting drift on odd dimensions).
-		const pl_tex srcLumaTex = (source.num_planes > 0) ? source.planes[0].texture : nullptr;
 		const pl_tex dstLumaTex = (result.num_planes > 0) ? result.planes[0].texture : nullptr;
 		const double actualFx = (srcLumaTex && dstLumaTex && srcLumaTex->params.w > 0 && dstLumaTex->params.w > 0)
 			? (static_cast<double>(dstLumaTex->params.w) / static_cast<double>(srcLumaTex->params.w)) : factorX;
@@ -682,11 +1013,18 @@ if (p.x < size.x && p.y < size.y) {
 			result.planes[plane].shift_x = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_x, actualFx);
 			result.planes[plane].shift_y = ChromaSiting::ShiftAfterResample(source.planes[plane].shift_y, actualFy);
 		}
-		// The crop in the luma plane's (now re-based) pixels.
-		result.crop.x0 = static_cast<float>(source.crop.x0 * factorX);
-		result.crop.y0 = static_cast<float>(source.crop.y0 * factorY);
-		result.crop.x1 = static_cast<float>(source.crop.x1 * factorX);
-		result.crop.y1 = static_cast<float>(source.crop.y1 * factorY);
+		// F-09: Scale crop by exact integer-rounded actualFx/actualFy and clamp to [0, dstW] x [0, dstH],
+		// preserving flipped-crop sign orientation when source.crop.x0 > x1 or y0 > y1.
+		const float dstWf = dstLumaTex ? static_cast<float>(dstLumaTex->params.w) : 0.0f;
+		const float dstHf = dstLumaTex ? static_cast<float>(dstLumaTex->params.h) : 0.0f;
+		auto scaleCropCoord = [](float v, double scale, float limit) -> float {
+			const float scaled = static_cast<float>(static_cast<double>(v) * scale);
+			return limit > 0.0f ? (std::max)(0.0f, (std::min)(limit, scaled)) : scaled;
+		};
+		result.crop.x0 = scaleCropCoord(source.crop.x0, actualFx, dstWf);
+		result.crop.y0 = scaleCropCoord(source.crop.y0, actualFy, dstHf);
+		result.crop.x1 = scaleCropCoord(source.crop.x1, actualFx, dstWf);
+		result.crop.y1 = scaleCropCoord(source.crop.y1, actualFy, dstHf);
 		if (!kernelUsed)
 		{
 			if (textures[slot][0]) pl_tex_destroy(gpu, &textures[slot][0]);

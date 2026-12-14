@@ -173,6 +173,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	const double previousRebase = rebaseFactor, previousRebaseX = rebaseFactorX;
 	rebaseFactor = wanted < 1.0 && !temporal && !rebasePaused ? wanted : 1.0;
 	rebaseFactorX = wantedX < 1.0 && !temporal && !rebasePaused ? wantedX : 1.0;
+	bool rebaseHeldByWarmup = false;
 	if (!pipelineSlots.OriginalPathway()) // VPV-HOOK
 	{ // VPV-HOOK
 		// FX-RB: hold a re-base on the current path until a worker has its shaders // VPV-HOOK
@@ -184,6 +185,7 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		if (warm.hold) { // VPV-HOOK
 			rebaseFactorX = warm.x;
 			rebaseFactor = warm.y;
+			rebaseHeldByWarmup = true;
 		}
 		if (warm.fallbackChanged) SyncFallback(warm.fallback); // VPV-HOOK
 		PlanMotionWarmup(renderImage, target); // VPV-HOOK
@@ -196,6 +198,10 @@ void VpvHostAccess::ImplState::PlanEntrance(
 		rebaseFactorX = effective.x;
 		rebaseFactor = effective.y;
 	}
+	// F-08: while warm-up holds the active factors, defer SourceResolutionMonitor's crossfade start clock
+	// so the 1.5 s mid-shot fade does not expire behind the hold and hard-cut on release.
+	if (rebaseHeldByWarmup && vpvSettings.sourceResolution == "auto" && vpvSettings.sourceResolutionLatchFixes)
+		vpv.sourceAnalysis.sourceMonitor.DeferTransitionWhileHeld(rebaseFactorX, rebaseFactor, frameQuiet.Seconds());
 	SyncFallback(FallbackCatalog::RebasePaused((wanted < 1.0 || wantedX < 1.0) && rebasePaused,
 		rebasePauseSeconds, sourceRebase.LastError()));
 	// Latch review 2026-10-17: a crossfade between the path being left and this one (auto
@@ -495,9 +501,26 @@ void VpvHostAccess::ImplState::PlanEntrance(
 	}
 	const double route4kWBase = vpvSettings.adaptiveUpscaleWBase * route4kBitrateScale;
 	bool route4kCflDownstream = false;
-	for (const ConfiguredShaderRule& rule : shaderSelection.requested)
-		if (rule.filename.find("CfL_Prediction") != std::string::npos || rule.name.find("CfL") != std::string::npos)
-			route4kCflDownstream = true;
+	const bool cflLowLatency = EffectiveLowLatency();
+	if (shaderSelection.generation == appliedShaderGeneration)
+	{
+		route4kCflDownstream = customHooks.SubmitsFile("CfL_Prediction.glsl", cflLowLatency);
+	}
+	else
+	{
+		for (const ConfiguredShaderRule& rule : shaderSelection.requested)
+		{
+			if (rule.none || rule.nls)
+				continue;
+			const size_t slash = rule.filename.find_last_of("/\\");
+			const std::string baseName = (slash == std::string::npos) ? rule.filename : rule.filename.substr(slash + 1);
+			if (_stricmp(baseName.c_str(), "CfL_Prediction.glsl") == 0)
+			{
+				route4kCflDownstream = true;
+				break;
+			}
+		}
+	}
 	entrance.PlanRoute4k(
 		vpvSettings.upscaleRoute, vpvSettings.upscaleSharp, vpvSettings.upscaleSafe,
 		vpvSettings.upscaleSharpAntiring, vpvSettings.fboFloat32,
@@ -519,6 +542,7 @@ void VpvHostAccess::ImplState::ResetEntrancePlan()
 	HdrInference::SyncSceneDemand(this, false);   // and the HDR SDR veto's
 	if (sourceRebase.Kernel() != -1)
 		sourceRebase.SetKernel(-1);
+	entrance.SetActivePicture(pl_rect2df{});
 	if (vpv.sourceAnalysis.sourceMonitorSequence != 0)
 	{
 		vpv.sourceAnalysis.sourceMonitor.Discontinuity("original pathway");

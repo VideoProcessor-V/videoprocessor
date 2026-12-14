@@ -86,6 +86,22 @@ namespace SourceRebase
 		void SetKernel(int candidate) { kernel = candidate; }
 		int Kernel() const { return kernel; }
 		bool KernelUsed() const { return kernelUsed; }
+		// F-09: Optional trusted active-picture bounds in source luma pixels (e.g. from dejudderPicture
+		// when automatic_crop == off). Intersected with source.crop for 3-domain active-picture tap
+		// clamping without smearing visible letterbox/pillarbox bars or bar subtitles.
+		void SetActivePicture(const pl_rect2df& lumaPx)
+		{
+			activePicture = lumaPx;
+			hasActivePicture = (lumaPx.x1 > lumaPx.x0 && lumaPx.y1 > lumaPx.y0)
+				|| (lumaPx.x0 > lumaPx.x1 && lumaPx.y0 > lumaPx.y1);
+		}
+		void ClearActivePicture()
+		{
+			activePicture = {};
+			hasActivePicture = false;
+		}
+		bool HasActivePicture() const { return hasActivePicture; }
+		pl_rect2df ActivePicture() const { return activePicture; }
 		// The gpu that created the current GPU objects (SCO-S-3); nullptr when none. An Apply on a different non-null gpu
 		// forgets the stale handles first (never destroying through the old device).
 		pl_gpu OwnerGpu() const { return ownerGpu; }
@@ -108,9 +124,14 @@ namespace SourceRebase
 		pl_gpu ownerGpu = nullptr;
 		pl_tex textures[kSlots][1] = {};   // plane-0 output for the 2:1 kernel-matched inverse path
 		pl_tex inverseTemp[kSlots] = {};   // the first (horizontal) inverse pass
+		pl_tex clampedPlanes[kSlots][PL_MAX_PLANES] = {};   // F-09: 3-domain clamped compute outputs
+		pl_tex clampedTemp[kSlots] = {};   // F-09: 2-pass separable chroma intermediate
+		pl_tex polarClampSrc[kSlots][PL_MAX_PLANES] = {}; // F-09: active-clamped source copy per plane for polar EWA
 		pl_tex slotPlanes[kSlots][PL_MAX_PLANES] = {};   // live output planes per slot for release stamp invalidation
 		ScalerPass::Module scalerPasses[PL_MAX_PLANES];
 		ScalerPass::Module chromaTempPasses[PL_MAX_PLANES];
+		pl_rect2df activePicture{};
+		bool hasActivePicture = false;
 		int kernel = -1;
 		bool kernelUsed = false;
 		void InvalidateSlotStamp(int slot);
@@ -119,6 +140,12 @@ namespace SourceRebase
 			pl_tex out, int slot, std::string& note,
 			const int* inCropLo = nullptr, const int* inCropHi = nullptr,
 			const int* outCropLo = nullptr, const int* outCropHi = nullptr);
+		bool Lanczos1DClampedPass(pl_dispatch dispatch, pl_tex src, pl_tex dst, int horizontal, int ow, int oh,
+			int inLo, int inHi, int outLo, int outHi) const;
+		bool CropClampSourcePass(pl_dispatch dispatch, pl_tex src, pl_tex dst,
+			int inLoX, int inLoY, int inHiX, int inHiY) const;
+		bool CompositeActiveBarsPass(pl_dispatch dispatch, pl_tex src, pl_tex activeTex, pl_tex dst, int ow, int oh,
+			int inLoX, int inLoY, int inHiX, int inHiY, int outLoX, int outLoY, int outHiX, int outHiY) const;
 		std::string error;
 		std::string formatNote;
 		unsigned long long failures = 0;

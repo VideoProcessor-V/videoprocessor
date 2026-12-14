@@ -762,7 +762,7 @@ namespace VpContrastRecoveryWarmup
 					published->any.store(false, std::memory_order_release);
 				}
 				gate.Reset();
-				adopted.clear();
+				ClearAdopted();
 				hasLastPolarity = false;
 				lastBakedRecovery = 0.0f;
 				hasLastFilmStrength = false;
@@ -822,7 +822,7 @@ namespace VpContrastRecoveryWarmup
 				{
 					if (VpWarmCacheMarker::IsSatisfied(context.cache, "contrast_recovery", key))
 					{
-						adopted.insert(key);
+						RememberAdopted(key);
 						gate.NoteReady(key);
 						retry = false;
 						if (loggedKey != key)
@@ -912,7 +912,7 @@ namespace VpContrastRecoveryWarmup
 			for (auto& entry : taken)
 			{
 				total += counter.AdoptWorkerCache(shared, entry.second.data(), entry.second.size());
-				adopted.insert(entry.first);
+				RememberAdopted(entry.first);
 				DebugLog::Log("Contrast-recovery warm-up: adopted compiled shaders (%zu bytes) into the shared cache",
 					entry.second.size());
 			}
@@ -945,7 +945,7 @@ namespace VpContrastRecoveryWarmup
 				published->any.store(false, std::memory_order_release);
 			}
 			gate.Reset();
-			adopted.clear();
+			ClearAdopted();
 			hasLastPolarity = false;
 			lastPolarity = false;
 			lastPositiveRecovery = 0.0f;
@@ -973,7 +973,7 @@ namespace VpContrastRecoveryWarmup
 				published->any.store(false, std::memory_order_release);
 			}
 			gate.Reset();
-			adopted.clear();
+			ClearAdopted();
 			hasLastPolarity = false;
 			lastPolarity = false;
 			lastPositiveRecovery = 0.0f;
@@ -993,14 +993,14 @@ namespace VpContrastRecoveryWarmup
 			retry = false;
 			Cancel();
 			if (activeWorker)
-				activeWorker->Invalidate(false);
+				activeWorker->Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
 				published->blobs.clear();
 				published->any.store(false, std::memory_order_release);
 			}
 			gate.Reset();
-			adopted.clear();
+			ClearAdopted();
 			hasLastPolarity = false;
 			lastBakedRecovery = 0.0f;
 			hasLastFilmStrength = false;
@@ -1087,7 +1087,27 @@ namespace VpContrastRecoveryWarmup
 		mutable std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();
+		static constexpr size_t kMaxAdoptedKeys = 64;
+		void RememberAdopted(const std::string& key)
+		{
+			if (key.empty() || adopted.count(key) > 0)
+				return;
+			while (adopted.size() >= kMaxAdoptedKeys && !adoptedOrder.empty())
+			{
+				adopted.erase(adoptedOrder.front());
+				adoptedOrder.erase(adoptedOrder.begin());
+			}
+			adopted.insert(key);
+			adoptedOrder.push_back(key);
+		}
+		void ClearAdopted()
+		{
+			adopted.clear();
+			adoptedOrder.clear();
+		}
+
 		std::set<std::string> adopted;   // render thread only
+		std::vector<std::string> adoptedOrder;
 		Gate gate;
 		std::atomic<bool> pending{ false };
 		bool hasLastPolarity = false;

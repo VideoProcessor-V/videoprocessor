@@ -7,6 +7,8 @@
 #include <VP-V/core/GpuAttributionPl.h>
 #include <VP-V/modules/output/dither/TemporalDitherDefault.h>
 #include <VP-V/modules/output/presentation/RepeatReuseGlue.h>
+#include <vprenderer/NlsHookRecovery.h>
+#include <unordered_map>
 
 #include <algorithm>
 #include <cctype>
@@ -307,6 +309,32 @@ namespace Vpv
 			}
 		}
 
+		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi,
+			float activeLoCross, float activeHiCross)
+		{
+			SetNlsActiveRange(hook, activeLo, activeHi);
+			if (!hook || !hook->parameters)
+				return;
+			const bool validCross = std::isfinite(activeLoCross) && std::isfinite(activeHiCross);
+			float loCross = validCross ? (std::max)(0.0f, (std::min)(1.0f, activeLoCross)) : 0.0f;
+			float hiCross = validCross ? (std::max)(0.0f, (std::min)(1.0f, activeHiCross)) : 1.0f;
+			if (!(hiCross > loCross))
+			{
+				loCross = 0.0f;
+				hiCross = 1.0f;
+			}
+			for (int index = 0; index < hook->num_parameters; ++index)
+			{
+				const struct pl_hook_par& parameter = hook->parameters[index];
+				if (!parameter.name || !parameter.data || parameter.type != PL_VAR_FLOAT)
+					continue;
+				if (std::strcmp(parameter.name, "active_lo_cross") == 0)
+					parameter.data->f = loCross;
+				else if (std::strcmp(parameter.name, "active_hi_cross") == 0)
+					parameter.data->f = hiCross;
+			}
+		}
+
 		bool IsNlsHook(const std::string& filename)
 		{
 			const size_t slash = filename.find_last_of("\\/");
@@ -345,6 +373,8 @@ namespace Vpv
 					continue;
 				if (std::strcmp(sp.name, "active_lo") == 0 ||
 					std::strcmp(sp.name, "active_hi") == 0 ||
+					std::strcmp(sp.name, "active_lo_cross") == 0 ||
+					std::strcmp(sp.name, "active_hi_cross") == 0 ||
 					std::strcmp(sp.name, "sampling") == 0)
 					continue;
 				for (int j = 0; j < dest->num_parameters; ++j)
@@ -448,6 +478,175 @@ namespace Vpv
 			}
 			cachedKey.clear();
 			missingReason.clear();
+		}
+
+		namespace
+		{
+			struct VpNlsHostState
+			{
+				uint64_t failedSignature = 0;
+				bool safeFitLatched = false;
+				bool sourceStaged = false;
+				std::string stagedKey;
+				std::string stagedSource;
+				std::string lastAppliedSource;
+				std::string savedBillSource;
+			};
+
+			std::mutex& VpNlsHostMutex()
+			{
+				static std::mutex m;
+				return m;
+			}
+
+			std::unordered_map<const void*, VpNlsHostState>& VpNlsHostTable()
+			{
+				static std::unordered_map<const void*, VpNlsHostState> table;
+				return table;
+			}
+
+			std::string BuildVpNlsWarmupKey(
+				const std::string& subFile,
+				const CustomHookChain::TemplateValues& templates,
+				const std::map<std::string, std::string>& fixedParams)
+			{
+				char tplBuf[128] = {};
+				std::snprintf(tplBuf, sizeof(tplBuf), "%dx%d|%dx%d|%.6f|%.6f|%d|",
+					templates.outputWidth, templates.outputHeight,
+					templates.sourceWidth, templates.sourceHeight,
+					templates.refreshHz, templates.sourceFps,
+					templates.sigmaDeltaGrids ? 1 : 0);
+				std::string key = subFile;
+				key.push_back('|');
+				key.append(tplBuf);
+				for (const auto& kv : fixedParams)
+				{
+					key.append(kv.first);
+					key.push_back('=');
+					key.append(kv.second);
+					key.push_back(';');
+				}
+				return key;
+			}
+		}
+
+		void RecordVpNlsSafeFitRetry(const void* hostKey, const struct pl_hook* vpNlsHook)
+		{
+			if (!hostKey || !vpNlsHook)
+				return;
+			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+			VpNlsHostState& st = VpNlsHostTable()[hostKey];
+			st.failedSignature = vpNlsHook->signature;
+			st.safeFitLatched = true;
+		}
+
+		bool IsVpNlsSafeFitLatched(const void* hostKey)
+		{
+			if (!hostKey)
+				return false;
+			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+			const auto it = VpNlsHostTable().find(hostKey);
+			return it != VpNlsHostTable().end() && it->second.safeFitLatched;
+		}
+
+		bool HasFailedVpNlsSignature(const void* hostKey)
+		{
+			if (!hostKey)
+				return false;
+			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+			const auto it = VpNlsHostTable().find(hostKey);
+			return it != VpNlsHostTable().end() && it->second.failedSignature != 0;
+		}
+
+		void ClearVpNlsSafeFit(const void* hostKey, pl_renderer renderer, pl_renderer processingRenderer)
+		{
+			if (!hostKey)
+				return;
+			uint64_t sig = 0;
+			{
+				std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+				auto it = VpNlsHostTable().find(hostKey);
+				if (it != VpNlsHostTable().end())
+				{
+					sig = it->second.failedSignature;
+					it->second.failedSignature = 0;
+					it->second.safeFitLatched = false;
+				}
+			}
+			if (sig != 0)
+			{
+				NlsHookRecovery::ResetFailedHook(renderer, sig);
+				if (processingRenderer && processingRenderer != renderer)
+					NlsHookRecovery::ResetFailedHook(processingRenderer, sig);
+			}
+		}
+
+		void StageVpNlsShaderSourceForWarmup(
+			const void* hostKey,
+			std::string& billNlsShaderSource,
+			const ConfiguredShaderRule& nlsRule,
+			const std::map<std::string, std::string>& fixedParams,
+			const CustomHookChain::TemplateValues& templates,
+			bool (*readUserShader)(const std::string&, std::string&, std::string&, std::string&))
+		{
+			if (!hostKey || !readUserShader)
+				return;
+			const std::string subFile = VpNlsSubstituteFilename(nlsRule.filename);
+			if (subFile.empty())
+			{
+				RestoreBillNlsShaderSource(hostKey, billNlsShaderSource);
+				return;
+			}
+			const std::string key = BuildVpNlsWarmupKey(subFile, templates, fixedParams);
+			std::string expanded;
+			{
+				std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+				const auto it = VpNlsHostTable().find(hostKey);
+				if (it != VpNlsHostTable().end() && it->second.stagedKey == key && !it->second.stagedSource.empty())
+					expanded = it->second.stagedSource;
+			}
+			if (expanded.empty())
+			{
+				std::string source;
+				std::string resolvedPath;
+				std::string reason;
+				if (!readUserShader(subFile, source, resolvedPath, reason))
+					return;
+				if (!CustomHookChain::ApplyTemplates(source, templates, fixedParams, reason))
+					return;
+				expanded = std::move(source);
+			}
+			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+			VpNlsHostState& st = VpNlsHostTable()[hostKey];
+			st.stagedKey = key;
+			st.stagedSource = expanded;
+			if (!st.sourceStaged || billNlsShaderSource != st.lastAppliedSource)
+				st.savedBillSource = billNlsShaderSource;
+			if (billNlsShaderSource != st.stagedSource)
+				billNlsShaderSource = st.stagedSource;
+			st.lastAppliedSource = st.stagedSource;
+			st.sourceStaged = true;
+		}
+
+		void RestoreBillNlsShaderSource(const void* hostKey, std::string& billNlsShaderSource)
+		{
+			if (!hostKey)
+				return;
+			std::lock_guard<std::mutex> lock(VpNlsHostMutex());
+			auto it = VpNlsHostTable().find(hostKey);
+			if (it == VpNlsHostTable().end())
+				return;
+			VpNlsHostState& st = it->second;
+			if (st.sourceStaged)
+			{
+				if (billNlsShaderSource == st.lastAppliedSource)
+					billNlsShaderSource = st.savedBillSource;
+				st.sourceStaged = false;
+				st.stagedKey.clear();
+				st.stagedSource.clear();
+				st.lastAppliedSource.clear();
+				st.savedBillSource.clear();
+			}
 		}
 	}
 }

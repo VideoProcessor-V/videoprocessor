@@ -16,8 +16,8 @@ Counts: R 34, X 3, N 1, NP 35.
 |  |  |  | P2 | R | DejudderWarp.cpp:3919; DejudderWarp.cpp:3920 / hand-off, not an Acquire: the engine P2 pair arrives as externalFlow (MotionWarp::SetExternalFlow) and is uploaded in OpticalFlowSearch; type-token match, recorded as a ProductFlags ViewIsActual (C3); flag ViewIsActual: C3 |
 | **P4** p4_source_stats | L-B4 | LaneCpuProducts.h | P1 | R | LaneCpuProducts.h:296; LaneCpuProducts.h:309 |
 | **P5** p5_monitor_tiles | - | SourceResolutionMonitor.h | (no inputs) | - | |
-| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:722 |
-|  |  |  | P3 | R | RebaseOwnerFills.cpp:740 |
+| **P6** p6_entrance_ahead | - | RebaseOwnerFills.cpp | P0 | R | RebaseOwnerFills.cpp:738 |
+|  |  |  | P3 | R | RebaseOwnerFills.cpp:756 |
 | **P7** p7_camera_fit | L-B6 | CameraExtension.cpp<br>CameraFitWorker.cpp<br>CameraLinkCore.cpp<br>PairGlobalFill.h | P4 | R | CameraExtension.cpp:205; CameraExtension.cpp:211 / scene product = U7 on two P4 records acquired through the memo (SkeletonModule::SceneOf) |
 |  |  |  | P2 (undeclared) | X | outside-acquire: CameraExtension.cpp:284; CameraExtension.cpp:565; CameraExtension.cpp:749 / undeclared external view: P2 via FlowOf (decision G-A3, ProductFlags ExternalView) |
 | **P8** p8_camera_labels | L-B6 | CameraLabelFill.cpp | P7 | R | CameraLabelFill.cpp:42; CameraLabelFill.cpp:105 / the record (with its blocks) is decoded from the P7 slot (CameraLabelFill::ReadP7Record -> CameraLink::ReadP7Slot); no ICameraLink record call, no pool |

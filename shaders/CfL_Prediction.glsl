@@ -48,6 +48,7 @@ float comp_wd(vec2 v) {
 vec4 hook() {
     vec2 luma_pos = LUMA_pos;
     luma_pos.x += chroma_offset_x / LUMA_size.x;
+    if (CHROMA_size.y >= LUMA_size.y) luma_pos.y += chroma_offset_y / LUMA_size.y;
     float start  = ceil((luma_pos.x - (1.0 / CHROMA_size.x)) * LUMA_size.x - 0.5);
     float end = floor((luma_pos.x + (1.0 / CHROMA_size.x)) * LUMA_size.x - 0.5);
 
@@ -120,8 +121,8 @@ vec4 hook() {
 #define USE_8_TAP_REGRESSIONS 1
 #define DEBUG 0
 
-float comp_wd(vec2 v) {
-    float d = min(length(v), 2.0);
+float comp_wd_1d(float x) {
+    float d = min(abs(x), 2.0);
     float d2 = d * d;
     float d3 = d2 * d;
 
@@ -221,7 +222,7 @@ vec4 hook() {
     const int dy[16] = {-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2};
 
     for (int i = 0; i < 16; i++) {
-        wd[i] = comp_wd(vec2(dx[i], dy[i]) - pp);
+        wd[i] = comp_wd_1d(abs(float(dx[i]) - pp.x)) * comp_wd_1d(abs(float(dy[i]) - pp.y));
         wt += wd[i];
         ct += wd[i] * chroma_pixels[i];
     }
@@ -341,7 +342,7 @@ vec4 hook() {
 //!HOOK CHROMA
 //!BIND CHROMA
 //!BIND LUMA
-//!BIND LUMA_LR
+//!WHEN CHROMA.w LUMA.w <
 //!DESC Chroma From Luma Prediction (Smoothing Chroma)
 
 float comp_w(vec2 spatial_distance, float intensity_distance) {

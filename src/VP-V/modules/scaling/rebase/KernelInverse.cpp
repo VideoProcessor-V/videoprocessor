@@ -135,11 +135,16 @@ namespace KernelInverse
 	TileFit FitTile(const float* tile, int n, int stride, int codeMaximum)
 	{
 		TileFit fit;
+		fit.best = -1;
+		fit.bestResidual = 1e9;
+		fit.secondResidual = 1e9;
+		const int margin = 32;   // the filters' reach at the tile's edges
+		if (!tile || n <= 2 * margin || stride < n || codeMaximum <= 0)
+			return fit;
 		const auto& list = Candidates();
 		const int m = n / 2;
 		std::vector<float> rows(static_cast<size_t>(n) * m), lowRes(static_cast<size_t>(m) * m), upRows(static_cast<size_t>(m) * n), up(static_cast<size_t>(n) * n);
 		std::vector<float> lineIn(static_cast<size_t>(n)), lineOut(static_cast<size_t>(n));
-		const int margin = 32;   // the filters' reach at the tile's edges
 		for (const Candidate& c : list)
 		{
 			// Inverse across (each 4K row -> m samples), then down (each column).
@@ -167,19 +172,30 @@ namespace KernelInverse
 					sum += d * d;
 					++count;
 				}
-			fit.residuals.push_back(count > 0 ? std::sqrt(sum / count) : 1e9);
+			const double r = count > 0 ? std::sqrt(sum / count) : 1e9;
+			fit.residuals.push_back(std::isfinite(r) ? r : 1e9);
 		}
 		std::vector<double> sorted = fit.residuals;
 		std::sort(sorted.begin(), sorted.end());
-		fit.best = static_cast<int>(std::min_element(fit.residuals.begin(), fit.residuals.end()) - fit.residuals.begin());
-		fit.bestResidual = sorted.empty() ? 0.0 : sorted[0];
+		fit.best = sorted.empty() ? -1 : static_cast<int>(std::min_element(fit.residuals.begin(), fit.residuals.end()) - fit.residuals.begin());
+		fit.bestResidual = sorted.empty() ? 1e9 : sorted[0];
 		fit.secondResidual = sorted.size() > 1 ? sorted[1] : 1e9;
 		return fit;
 	}
 
 	bool Accept(const TileFit& fit, double floorCodes, double margin)
 	{
-		return fit.best >= 0 && fit.bestResidual <= floorCodes && fit.secondResidual >= fit.bestResidual * margin;
+		return fit.best >= 0
+			&& std::isfinite(floorCodes)
+			&& floorCodes > 0.0
+			&& std::isfinite(margin)
+			&& margin > 1.0
+			&& std::isfinite(fit.bestResidual)
+			&& std::isfinite(fit.secondResidual)
+			&& fit.bestResidual >= 0.0
+			&& fit.bestResidual <= floorCodes
+			&& fit.secondResidual > floorCodes
+			&& fit.secondResidual >= fit.bestResidual * margin;
 	}
 
 	double FloorCodes(double effectiveBits, int signalBits)

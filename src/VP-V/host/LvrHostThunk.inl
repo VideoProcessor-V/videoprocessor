@@ -671,7 +671,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 	TrustedPicture& hdrTrustedPicture,
 	RelocatedSub& relocatedSubtitle,
 	bool subtitleCompositionSucceeded,
-	const pl_hook* submittedNls,
+	const pl_hook*& submittedNls,
 	pl_render_params& frameParams)
 {
 	return CollectFrameHooks(

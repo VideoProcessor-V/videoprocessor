@@ -617,8 +617,12 @@ if (p.x < sz.x && p.y < sz.y) {
 			return fail("no GPU or dispatch");
 		if (ownerGpu && ownerGpu != gpu)
 		{
-			// SCO-S-3: a skipped host Release left handles of another device; forget them (the ScalerPass modules do the
-			// same on their own Apply) instead of recreating through the new gpu.
+			// SCO-S-3 + F-21: a skipped host Release left handles of another device; forget them (including child
+			// ScalerPass modules so stale ownerGpu/pl_tex handles cannot survive across unused planes or ABA GPU reuse).
+			sharpPass.Release(nullptr);
+			safePass.Release(nullptr);
+			for (int p = 0; p < PL_MAX_PLANES; ++p)
+				chromaPasses[p].Release(nullptr);
 			for (int s = 0; s < kSlots; ++s)
 			{
 				blendTex[s] = nullptr;
@@ -689,10 +693,37 @@ if (p.x < sz.x && p.y < sz.y) {
 			const int ph = inTex->params.h;
 			const double sx = static_cast<double>(pw) / static_cast<double>(srcW);
 			const double sy = static_cast<double>(ph) / static_cast<double>(srcH);
-			const int ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(rawCx0) * sx + 1e-6))));
-			const int ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(rawCy0) * sy + 1e-6))));
-			const int ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(rawCx1) * sx - 1e-6))));
-			const int ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(rawCy1) * sy - 1e-6))));
+			int ax0 = 0, ay0 = 0, ax1 = pw, ay1 = ph;
+			// F-13: siting-aware inward chroma active bounds with per-edge uncropped guards so odd crops
+			// and LEFT/TOP_LEFT siting never include black-bar chroma texels.
+			if (planeIdx > 0 && pw < srcW)
+			{
+				const double fxSub = static_cast<double>(srcW) / static_cast<double>(pw);
+				const double shiftX = static_cast<double>(source.planes[planeIdx].shift_x);
+				ax0 = (rawCx0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(pw - 1,
+					static_cast<int>(std::ceil((static_cast<double>(rawCx0) + 0.5 - shiftX) / fxSub - 0.5 - 1e-9))));
+				ax1 = (rawCx1 >= static_cast<float>(srcW) - 0.5f) ? pw : (std::max)(ax0 + 1, (std::min)(pw,
+					static_cast<int>(std::floor((static_cast<double>(rawCx1) - 0.5 - shiftX) / fxSub - 0.5 + 1e-9)) + 1));
+			}
+			else
+			{
+				ax0 = (std::max)(0, (std::min)(pw - 1, static_cast<int>(std::floor(static_cast<double>(rawCx0) * sx + 1e-6))));
+				ax1 = (std::max)(ax0 + 1, (std::min)(pw, static_cast<int>(std::ceil(static_cast<double>(rawCx1) * sx - 1e-6))));
+			}
+			if (planeIdx > 0 && ph < srcH)
+			{
+				const double fySub = static_cast<double>(srcH) / static_cast<double>(ph);
+				const double shiftY = static_cast<double>(source.planes[planeIdx].shift_y);
+				ay0 = (rawCy0 <= 0.5f) ? 0 : (std::max)(0, (std::min)(ph - 1,
+					static_cast<int>(std::ceil((static_cast<double>(rawCy0) + 0.5 - shiftY) / fySub - 0.5 - 1e-9))));
+				ay1 = (rawCy1 >= static_cast<float>(srcH) - 0.5f) ? ph : (std::max)(ay0 + 1, (std::min)(ph,
+					static_cast<int>(std::floor((static_cast<double>(rawCy1) - 0.5 - shiftY) / fySub - 0.5 + 1e-9)) + 1));
+			}
+			else
+			{
+				ay0 = (std::max)(0, (std::min)(ph - 1, static_cast<int>(std::floor(static_cast<double>(rawCy0) * sy + 1e-6))));
+				ay1 = (std::max)(ay0 + 1, (std::min)(ph, static_cast<int>(std::ceil(static_cast<double>(rawCy1) * sy - 1e-6))));
+			}
 			if (ax0 == 0 && ay0 == 0 && ax1 == pw && ay1 == ph)
 				return true;
 			pl_fmt cFmt = ((inTex->params.format->caps & PL_FMT_CAP_STORABLE) != 0 &&
@@ -939,9 +970,6 @@ if (p.x < sz.x && p.y < sz.y) {
 			// 8-bit codes [0..255] before hb_edge_ramp(grad, edge_lo=8, edge_hi=40); derive limited-Y un-ranging
 			// via VpvGpu::CodeUnit before hb_grain_slope(y_ref), and pass normalized active source.crop UV bounds.
 			const bool limitedY = (source.repr.levels == PL_COLOR_LEVELS_LIMITED);
-			const float edgeCodeScale = terms.edgeIsStageEightBit
-				? 0.25f
-				: (limitedY ? (0.25f * (255.0f / 876.0f)) : (0.25f * (255.0f / 1023.0f)));
 			const int srcBits = (source.repr.bits.color_depth >= 8 && source.repr.bits.color_depth <= 16)
 				? source.repr.bits.color_depth
 				: ((lumaIn->params.format->type == PL_FMT_UNORM &&
@@ -951,6 +979,19 @@ if (p.x < sz.x && p.y < sz.y) {
 			const double fallbackCu = 1.0 / static_cast<double>((1 << srcBits) - 1);
 			const double codeUnit = VpvGpu::CodeUnit(lumaIn, source.repr.bits, srcBits);
 			const double cu = (std::isfinite(codeUnit) && codeUnit > 0.0) ? codeUnit : fallbackCu;
+			// F-14: normalize SDR gamma stage edge maps for studio-limited range and LSB-aligned UNORM spans.
+			const bool stageSdrGamma = (source.color.transfer != PL_COLOR_TRC_LINEAR &&
+				source.color.transfer != PL_COLOR_TRC_PQ &&
+				source.color.transfer != PL_COLOR_TRC_HLG);
+			const double stageSpan = limitedY
+				? (219.0 * bitScale * cu)
+				: (static_cast<double>((1 << srcBits) - 1) * cu);
+			const float stageEdgeScale = (stageSdrGamma && std::isfinite(stageSpan) && stageSpan > 1e-6)
+				? static_cast<float>(0.25 / stageSpan)
+				: 0.25f;
+			const float edgeCodeScale = terms.edgeIsStageEightBit
+				? stageEdgeScale
+				: (limitedY ? (0.25f * (255.0f / 876.0f)) : (0.25f * (255.0f / 1023.0f)));
 			const float yRangeOffset = limitedY ? static_cast<float>(16.0 * bitScale * cu) : 0.0f;
 			const float yRangeInvSpan = limitedY ? static_cast<float>(1.0 / (219.0 * bitScale * cu)) : 1.0f;
 			const float cropUv[4] = {

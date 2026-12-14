@@ -129,6 +129,7 @@ namespace AdaptiveDownscale
 			a.grainMap == b.grainMap && a.grainMapSmoothMs == b.grainMapSmoothMs && a.faithfulOrtho == b.faithfulOrtho && a.faithfulAuto == b.faithfulAuto &&
 			a.cnnResidualStabilise == b.cnnResidualStabilise && a.ssimResidualStabilise == b.ssimResidualStabilise &&
 			a.residualGrainGuard == b.residualGrainGuard &&
+			a.residualCodingNoiseCodes == b.residualCodingNoiseCodes &&
 			a.float32Picture == b.float32Picture &&
 			a.motionStrength == b.motionStrength && a.motionSpeedLo == b.motionSpeedLo && a.motionSpeedHi == b.motionSpeedHi &&
 			a.motionFloor == b.motionFloor && a.motionSmoothMs == b.motionSmoothMs &&
@@ -473,6 +474,7 @@ namespace AdaptiveDownscale
 			mix(upscale.vectorsInvalid ? 1u : 0u);
 			mix(static_cast<uint64_t>(upscaleRatio));
 			mix(publishedGrainUsed ? 1u : 0u);
+			mix(publishedGrainDomainRefused ? 1u : 0u);
 			mix(motionFloorUsed ? 1u : 0u);
 			mix(sourceDownscales ? 1u : 0u);
 			auto mixFloat = [&mix](float f) noexcept {
@@ -498,11 +500,16 @@ namespace AdaptiveDownscale
 			mixFloat(settings.grainLo);
 			mixFloat(settings.grainHi);
 			mixFloat(settings.grainFloor);
+			mixFloat(settings.grainSmoothMs);
+			mixFloat(settings.shadowBias);
 			mixFloat(settings.antiring);
+			mixFloat(settings.grainMapSmoothMs);
+			mixFloat(settings.residualCodingNoiseCodes);
 			mixFloat(settings.motionStrength);
 			mixFloat(settings.motionSpeedLo);
 			mixFloat(settings.motionSpeedHi);
 			mixFloat(settings.motionFloor);
+			mixFloat(settings.motionSmoothMs);
 			mix(settings.chromaSsim ? 1u : 0u);
 			mix(settings.grainMap ? 1u : 0u);
 			mix(settings.faithfulOrtho ? 1u : 0u);
@@ -521,6 +528,20 @@ namespace AdaptiveDownscale
 			mix(static_cast<uint64_t>(upscale.safeFilter.radius));
 			mixDouble(upscale.safeFilter.B);
 			mixDouble(upscale.safeFilter.C);
+			mixDouble(ScalerKernels::EffectiveBlur(upscale.safeFilter));
+			mixFloat(grainLevel.codeToEightBit);
+			mix(static_cast<uint64_t>(grainLevel.blockPx));
+			mix(static_cast<uint64_t>(static_cast<uint32_t>(grainLevel.originPx[0])));
+			mix(static_cast<uint64_t>(static_cast<uint32_t>(grainLevel.originPx[1])));
+			mix(motion.physicsPhase ? 1u : 0u);
+			mixFloat(motion.shutterDuty);
+			mixFloat(motion.sigmaGradFloor);
+			mixFloat(motion.sourceNyquistGate);
+			mixFloat(motion.quantStepNorm);
+			mix(static_cast<uint64_t>(motion.fieldBlockPx));
+			mixFloat(motion.scaleToSourcePx);
+			mix(static_cast<uint64_t>(motion.focusW));
+			mix(static_cast<uint64_t>(motion.focusH));
 			return h ? h : 1ull;
 		}
 		// True when the last measured frame downscaled (the blend ran on it).

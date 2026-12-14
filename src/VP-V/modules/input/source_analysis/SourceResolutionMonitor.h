@@ -597,6 +597,9 @@ namespace SourceResolutionMonitor
 		};
 		// Render thread, after AutoFactors (the same clock; < 0 = the steady clock).
 		Transition AutoTransition(double seconds = -1.0) const;
+		// F-08: while warm-up holds the active factors at fadeFrom, refresh fadeStart so the
+		// mid-shot crossfade does not expire behind the hold and hard-cut on release.
+		void DeferTransitionWhileHeld(double activeX, double activeY, double now = -1.0);
 		void SetEngageTiming(double maxWaitSeconds, double crossfadeSeconds, double releaseFadeSeconds)
 		{
 			engageMaxWait = (std::max)(0.0, maxWaitSeconds);

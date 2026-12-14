@@ -3641,6 +3641,20 @@ if (tile < int(tiles) && g.y < ts) {
 		return t;
 	}
 
+	void Monitor::DeferTransitionWhileHeld(double activeX, double activeY, double now)
+	{
+		if (!(fadeDuration > 0.0))
+			return;
+		if (std::fabs(activeX - fadeFromX) > 1e-9 || std::fabs(activeY - fadeFromY) > 1e-9)
+			return;
+		if (std::fabs(lastFactorX - activeX) <= 1e-9 && std::fabs(lastFactorY - activeY) <= 1e-9)
+			return;
+		const double resolvedNow = frameBound.load(std::memory_order_acquire)
+			? DecisionPeek(now)
+			: (now >= 0.0 ? now : std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		fadeStart = resolvedNow;
+	}
+
 	double Monitor::FadeWeight(double elapsed, double duration)
 	{
 		if (!(duration > 0.0) || elapsed >= duration) return 1.0;

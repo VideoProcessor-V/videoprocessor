@@ -105,7 +105,7 @@ namespace Route4k
 		// unavailable live map is surfaced visibly in Fallback() and Status().
 		bool liveTermsRequested = false;
 		bool edgeIsStageEightBit = false;   // true when edgeTex comes from 8-bit EdgeMapStageKey (RGB / post-rebase stage view)
-		pl_tex rgbIngestLuma = nullptr;     // optional GPU-unpacked native RGB luma tap (r210 / r12b)
+		pl_tex rgbIngestLuma = nullptr;     // deprecated/unused (F-14: native RGB stage edge maps sample 3/4-comp lumaIn directly)
 		pl_tex focusTex = nullptr;          // optional P17 kFocusMap texture (2-comp unorm: defocus, confidence)
 		std::vector<uint16_t> focusRG16;    // optional P17 kFocusMap packed 2x u16 table uploaded inside UpdateMotion
 		int focusW = 0;

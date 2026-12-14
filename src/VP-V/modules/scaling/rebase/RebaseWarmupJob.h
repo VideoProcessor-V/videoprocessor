@@ -81,17 +81,69 @@ namespace VpRebaseWarmup
 			}
 		};
 
-		// The CONTRACT part of a candidate: the revision (device / settings generation), the identified
-		// kernel and the source / target frames' colour and plane contract. False when a frame cannot be
-		// keyed (no plane texture, no luma plane).
+		// F-07: Source-only contract signature for FactorsInForce::Covers/Allowed/Hold.
+		// Excludes presentation target dims/crop and float source.crop so window resizes and
+		// automatic_crop steps never drop an active re-base to 1.0 or double-flush histories.
 		template <class Sink>
-		inline bool VisitContract(unsigned long long revision, const pl_frame& source, const pl_frame& target, int kernel, Sink& sink)
+		inline bool VisitSourceSignature(unsigned long long revision, const pl_frame& source, int kernel, Sink& sink)
+		{
+			if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES || !source.planes[0].texture)
+				return false;
+			sink.Text("rebase_src");
+			sink.Int(static_cast<long long>(revision));
+			sink.Int(kernel);
+			sink.Int(source.num_planes);
+			sink.Int(static_cast<long long>(source.repr.sys));
+			sink.Int(static_cast<long long>(source.repr.levels));
+			sink.Int(static_cast<long long>(source.repr.alpha));
+			sink.Int(source.repr.bits.sample_depth);
+			sink.Int(source.repr.bits.color_depth);
+			sink.Int(source.repr.bits.bit_shift);
+			sink.Int(static_cast<long long>(source.color.primaries));
+			sink.Int(static_cast<long long>(source.color.transfer));
+			sink.Int(static_cast<long long>(source.rotation));
+			sink.Int(static_cast<long long>(source.field));
+			sink.Int(source.lut ? static_cast<long long>(source.lut->signature) : 0LL);
+			sink.Int(static_cast<long long>(source.lut_type));
+			sink.Int(source.icc ? 1 : 0);
+			sink.Int(static_cast<long long>(source.film_grain.type));
+			for (int i = 0; i < source.num_planes; ++i)
+			{
+				const pl_plane& plane = source.planes[i];
+				if (!plane.texture) return false;
+				const pl_tex_params& p = plane.texture->params;
+				sink.Int(p.w);
+				sink.Int(p.h);
+				sink.Text(p.format ? p.format->name : "?");
+				sink.Int(plane.components);
+				sink.Int(plane.flipped ? 1 : 0);
+				sink.Real(plane.shift_x);
+				sink.Real(plane.shift_y);
+				for (int mapping : plane.component_mapping) sink.Int(mapping);
+			}
+			return true;
+		}
+
+		// F-07: Bucketed warmKey contract for pl_cache / background compilation.
+		// Replaces raw float frame->crop with boolean hasCropOrSubpixel + axis-flip flags, and
+		// (when dynamicConstants == true) replaces raw target w/h with per-axis DOWN/NOOP/UP +
+		// downscale inv_scale tap-count bucket and polar 8-aligned shmem tile bucket.
+		template <class Sink>
+		inline bool VisitContract(unsigned long long revision, const pl_frame& source, const pl_frame& target, int kernel,
+			Sink& sink, bool dynamicConstants = true)
 		{
 			sink.Text("rebase");
 			sink.Int(static_cast<long long>(revision));
 			sink.Int(kernel);
-			for (const pl_frame* frame : { &source, &target })
+			if (source.num_planes <= 0 || source.num_planes > PL_MAX_PLANES || !source.planes[0].texture)
+				return false;
+			const int srcLumaW = source.planes[0].texture->params.w;
+			const int srcLumaH = source.planes[0].texture->params.h;
+			const pl_frame* frames[2] = { &source, &target };
+			for (int fIdx = 0; fIdx < 2; ++fIdx)
 			{
+				const pl_frame* frame = frames[fIdx];
+				const bool isTarget = (fIdx == 1);
 				if (frame->num_planes < 0 || frame->num_planes > PL_MAX_PLANES) return false;
 				sink.Int(frame->num_planes);
 				sink.Int(static_cast<long long>(frame->repr.sys));
@@ -108,17 +160,50 @@ namespace VpRebaseWarmup
 				sink.Int(static_cast<long long>(frame->lut_type));
 				sink.Int(frame->icc ? 1 : 0);
 				sink.Int(static_cast<long long>(frame->film_grain.type));
-				sink.Real(frame->crop.x0);
-				sink.Real(frame->crop.y0);
-				sink.Real(frame->crop.x1);
-				sink.Real(frame->crop.y1);
+				const pl_tex refTex = (frame->num_planes > 0) ? frame->planes[0].texture : nullptr;
+				if (!refTex) return false;
+				const float cx0 = (std::min)(frame->crop.x0, frame->crop.x1);
+				const float cx1 = (std::max)(frame->crop.x0, frame->crop.x1);
+				const float cy0 = (std::min)(frame->crop.y0, frame->crop.y1);
+				const float cy1 = (std::max)(frame->crop.y0, frame->crop.y1);
+				const bool hasNonEmptyCrop = (cx1 > cx0 && cy1 > cy0);
+				const bool isFullIntegerFrame = hasNonEmptyCrop
+					&& std::fabs(cx0) <= 1e-4f && std::fabs(cy0) <= 1e-4f
+					&& std::fabs(cx1 - static_cast<float>(refTex->params.w)) <= 1e-4f
+					&& std::fabs(cy1 - static_cast<float>(refTex->params.h)) <= 1e-4f;
+				const bool hasCropOrSubpixel = hasNonEmptyCrop && !isFullIntegerFrame;
+				const bool flipX = frame->crop.x0 > frame->crop.x1;
+				const bool flipY = frame->crop.y0 > frame->crop.y1;
+				sink.Int(hasCropOrSubpixel ? 1 : 0);
+				sink.Int(flipX ? 1 : 0);
+				sink.Int(flipY ? 1 : 0);
 				for (int i = 0; i < frame->num_planes; ++i)
 				{
 					const pl_plane& plane = frame->planes[i];
 					if (!plane.texture) return false;
 					const pl_tex_params& p = plane.texture->params;
-					sink.Int(p.w);
-					sink.Int(p.h);
+					if (isTarget && dynamicConstants)
+					{
+						auto hashTargetAxis = [&](int dstDim, int srcDim) {
+							const int dir = (dstDim < srcDim) ? -1 : (dstDim == srcDim ? 0 : 1);
+							sink.Int(dir);
+							const int downTapBucket = (dstDim > 0 && dstDim < srcDim)
+								? static_cast<int>(std::ceil(static_cast<double>(srcDim) / static_cast<double>(dstDim)))
+								: 0;
+							sink.Int(downTapBucket);
+							const int tileBucket = (dstDim > 0 && srcDim > 0)
+								? (((static_cast<int>(std::ceil(16.0 / (std::max)(static_cast<double>(dstDim) / static_cast<double>(srcDim), 1e-3))) + 7) + 7) & ~7)
+								: 0;
+							sink.Int(tileBucket);
+						};
+						hashTargetAxis(p.w, srcLumaW);
+						hashTargetAxis(p.h, srcLumaH);
+					}
+					else
+					{
+						sink.Int(p.w);
+						sink.Int(p.h);
+					}
 					sink.Text(p.format ? p.format->name : "?");
 					sink.Int(plane.components);
 					sink.Int(plane.flipped ? 1 : 0);
@@ -131,12 +216,23 @@ namespace VpRebaseWarmup
 		}
 	}
 
-	// A stable identity for the contract of one candidate (everything except the factors); empty when a
-	// frame cannot be keyed.
-	inline std::string MakeContractKey(unsigned long long revision, const pl_frame& source, const pl_frame& target, int kernel)
+	// F-07: Source-only signature (excludes presentation target dims/crop and float source.crop).
+	inline unsigned long long MakeSourceSignature(unsigned long long revision, const pl_frame& source, int kernel,
+		const std::string& envSuffix = std::string())
+	{
+		detail::HashSink hash;
+		if (!detail::VisitSourceSignature(revision, source, kernel, hash)) return 0ULL;
+		if (!envSuffix.empty()) hash.Text(envSuffix.c_str());
+		return hash.hash;
+	}
+
+	// A stable identity for the bucketed warmKey contract of one candidate (everything except the factors);
+	// empty when a frame cannot be keyed.
+	inline std::string MakeContractKey(unsigned long long revision, const pl_frame& source, const pl_frame& target, int kernel,
+		bool dynamicConstants = true)
 	{
 		detail::StringSink sink;
-		if (!detail::VisitContract(revision, source, target, kernel, sink)) return std::string();
+		if (!detail::VisitContract(revision, source, target, kernel, sink, dynamicConstants)) return std::string();
 		return sink.out.str();
 	}
 
@@ -151,9 +247,9 @@ namespace VpRebaseWarmup
 
 	// A stable identity for one candidate: the contract key plus the candidate's plane size.
 	inline std::string MakeKey(unsigned long long revision, const pl_frame& source, const pl_frame& target,
-		double factorX, double factorY, int kernel)
+		double factorX, double factorY, int kernel, bool dynamicConstants = true)
 	{
-		const std::string contract = MakeContractKey(revision, source, target, kernel);
+		const std::string contract = MakeContractKey(revision, source, target, kernel, dynamicConstants);
 		return contract.empty() ? contract : contract + TargetSuffix(source, factorX, factorY);
 	}
 
@@ -454,10 +550,35 @@ namespace VpRebaseWarmup
 				return out;
 			}
 			const KeyInfo& k = Refresh(context, candidateX, candidateY);
-			// The candidate equals the factors already in force on an unchanged contract: the re-base is
-			// running and its shaders are compiled; nothing to ask the gate.
-			if (inForce.Covers(candidateX, candidateY, k.signature))
+			// F-07: The candidate equals the factors already in force on an unchanged sourceSignature:
+			// keep (candidateX, candidateY) engaged across window resizes and crop steps without dropping
+			// to 1.0 or double-flushing temporal histories, optionally warming a missed bucketed warmKey
+			// in the background.
+			if (k.sourceSignature != 0ULL && inForce.Covers(candidateX, candidateY, k.sourceSignature))
 			{
+				if (context.cacheEnabled && !k.key.empty() && adopted.count(k.key) == 0)
+				{
+					if (context.cache && VpWarmCacheMarker::IsSatisfied(context.cache, "rebase", k.key))
+					{
+						RememberAdopted(k.key);
+						gate.NoteReady(k.key);
+					}
+					else if (Lookup(k.key, context.cache) == Status::Missing && !stopped.load(std::memory_order_acquire))
+					{
+						const double now = Now();
+						if (now >= submitHoldoff)
+						{
+							++submitAttempts;
+							if (!activeWorker)
+								activeWorker = std::make_shared<NlsPipelinePreparation>();
+							std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
+							if (Submit(*activeWorker, k.key, k.label, context, candidateX, candidateY, published, cancelFlag))
+								AdoptCancelToken(std::move(cancelFlag));
+							else
+								submitHoldoff = now + 0.25;
+						}
+					}
+				}
 				Idle(out);
 				return out;
 			}
@@ -470,7 +591,7 @@ namespace VpRebaseWarmup
 				if (!k.key.empty() && adopted.count(k.key) == 0 && context.cache &&
 					VpWarmCacheMarker::IsSatisfied(context.cache, "rebase", k.key))
 				{
-					adopted.insert(k.key);
+					RememberAdopted(k.key);
 					gate.NoteReady(k.key);
 					DebugLog::Log("Re-base warm-up: %s already satisfied by shader cache; skipping background compile", k.label.c_str());
 				}
@@ -500,13 +621,12 @@ namespace VpRebaseWarmup
 			Publish(out, step.status);
 			if (step.allow)
 			{
-				inForce.Allowed(candidateX, candidateY, k.signature, step.status.empty());   // a bypass is not "warm"
+				inForce.Allowed(candidateX, candidateY, k.sourceSignature, step.status.empty());   // a bypass is not "warm"
 				return out;
 			}
-			// Held: the factors in force while they were made for this same contract, else native (a source /
-			// target / kernel change makes them stale for the new frames).
+			// Held: keep the factors in force while sourceSignature is unchanged, else drop to native 1.0.
 			out.hold = true;
-			const FactorsInForce::Factors keep = inForce.Hold(previousX, previousY, k.signature);
+			const FactorsInForce::Factors keep = inForce.Hold(previousX, previousY, k.sourceSignature);
 			out.x = keep.x;
 			out.y = keep.y;
 			return out;
@@ -530,7 +650,7 @@ namespace VpRebaseWarmup
 			for (auto& entry : taken)
 			{
 				total += counter.AdoptWorkerCache(shared, entry.second.data(), entry.second.size());
-				adopted.insert(entry.first);
+				RememberAdopted(entry.first);
 				DebugLog::Log("Re-base warm-up: adopted compiled shaders (%zu bytes) into the shared cache",
 					entry.second.size());
 			}
@@ -568,7 +688,7 @@ namespace VpRebaseWarmup
 				published->blobs.clear();
 				published->any.store(false, std::memory_order_release);
 			}
-			adopted.clear();
+			ClearAdopted();
 			pending.store(false, std::memory_order_release);
 			gate = Gate();
 			inForce.Clear();
@@ -591,7 +711,7 @@ namespace VpRebaseWarmup
 			pending.store(false, std::memory_order_release);
 			Cancel();
 			if (activeWorker)
-				activeWorker->Invalidate(false);
+				activeWorker->Invalidate(true);
 			{
 				std::lock_guard<std::mutex> lock(published->mutex);
 				published->blobs.clear();
@@ -599,7 +719,7 @@ namespace VpRebaseWarmup
 			}
 			// Idle() skips the gate when !engaged (ph2 audit 3), safely: every gate wait (pending, announced, epoch, retry) comes with a non-empty status (RebaseWarmup.h:131-194) and any non-empty status engages the entry (Publish, RebaseWarmupJob.h:393-396); empty = the Ready path, which clears announced and the epoch (RebaseWarmup.h:104-118).
 			Idle(out);
-			adopted.clear();
+			ClearAdopted();
 			gate = Gate();
 			info = KeyInfo();
 			engaged = false;
@@ -614,6 +734,7 @@ namespace VpRebaseWarmup
 		{
 			bool valid = false;
 			bool keyed = false;
+			unsigned long long sourceSignature = 0;
 			unsigned long long signature = 0;
 			double factorX = 0.0, factorY = 0.0;
 			std::string contract, key, label;
@@ -628,16 +749,18 @@ namespace VpRebaseWarmup
 		const KeyInfo& Refresh(const Context& c, double factorX, double factorY)
 		{
 			const std::string envSuffix = ContextEnvSuffix(c);
+			const unsigned long long srcSig = MakeSourceSignature(c.revision, c.source, c.kernel, envSuffix);
 			detail::HashSink hash;
-			const bool keyed = detail::VisitContract(c.revision, c.source, c.target, c.kernel, hash);
+			const bool keyed = detail::VisitContract(c.revision, c.source, c.target, c.kernel, hash, c.params.dynamic_constants);
 			if (keyed) hash.Text(envSuffix.c_str());
 			const unsigned long long signature = keyed ? hash.hash : 0ULL;
 			const bool contractChanged = !info.valid || keyed != info.keyed || signature != info.signature;
+			info.sourceSignature = srcSig;
 			if (contractChanged)
 			{
 				info.keyed = keyed;
 				info.signature = signature;
-				const std::string baseContract = keyed ? MakeContractKey(c.revision, c.source, c.target, c.kernel) : std::string();
+				const std::string baseContract = keyed ? MakeContractKey(c.revision, c.source, c.target, c.kernel, c.params.dynamic_constants) : std::string();
 				info.contract = baseContract.empty() ? std::string() : (baseContract + envSuffix);
 			}
 			if (contractChanged || factorX != info.factorX || factorY != info.factorY)
@@ -689,7 +812,7 @@ namespace VpRebaseWarmup
 				}
 				if (found && fallbackAdoptCache && !blob.empty())
 					pl_cache_load(fallbackAdoptCache, blob.data(), blob.size());
-				adopted.insert(key);
+				RememberAdopted(key);
 				return Status::Ready;
 			}
 			case NlsPipelinePreparation::Status::Failed: return Status::Failed;
@@ -722,7 +845,27 @@ namespace VpRebaseWarmup
 		std::mutex cancelMutex;
 		std::shared_ptr<std::atomic<bool>> activeCancel;
 		std::shared_ptr<Published> published = std::make_shared<Published>();
+		static constexpr size_t kMaxAdoptedKeys = 64;
+		void RememberAdopted(const std::string& key)
+		{
+			if (key.empty() || adopted.count(key) > 0)
+				return;
+			while (adopted.size() >= kMaxAdoptedKeys && !adoptedOrder.empty())
+			{
+				adopted.erase(adoptedOrder.front());
+				adoptedOrder.erase(adoptedOrder.begin());
+			}
+			adopted.insert(key);
+			adoptedOrder.push_back(key);
+		}
+		void ClearAdopted()
+		{
+			adopted.clear();
+			adoptedOrder.clear();
+		}
+
 		std::set<std::string> adopted;
+		std::vector<std::string> adoptedOrder;
 		bool externalAdoptWired = false;
 		Gate gate;
 		std::atomic<bool> pending{ false };

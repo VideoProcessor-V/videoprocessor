@@ -6,6 +6,7 @@
 #include <DebugLog.h>
 #include <VP-V/core/Products.h>
 #include <VP-V/modules/control/skeleton/SkeletonAccess.h>
+#include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/source_analysis/focus_map/FocusMap.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryView.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -82,8 +83,16 @@ namespace AdaptiveDownscaleStage
 					}
 					if (sf.haveQuantStep)
 					{
-						motion.quantStepNorm = sf.quantStepCodes10 / 1023.0f;
-						motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(sf.quantStepCodes10) / (1023.0 * std::sqrt(12.0))));
+						bool limitedSource = false;
+						if (fm.Valid() && fm.memo->HasOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu))
+						{
+							const VpSkeleton::AcquireResult rsp = fm.memo->Acquire(VpSkeleton::kP13SourceRing, fm.seq, VpSkeleton::AcquireForm::Gpu);
+							if (const auto* sp = Vpv::Capture::SourcePlanes::FactsOf(rsp))
+								limitedSource = (sp->repr.levels == PL_COLOR_LEVELS_LIMITED);
+						}
+						const double codeSpan = limitedSource ? 876.0 : 1023.0;
+						motion.quantStepNorm = static_cast<float>(static_cast<double>(sf.quantStepCodes10) / codeSpan);
+						motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(sf.quantStepCodes10) / (codeSpan * std::sqrt(12.0))));
 						hasAnyState = true;
 					}
 				}
@@ -128,8 +137,16 @@ namespace AdaptiveDownscaleStage
 								idRec.maxAgeUs > 0 && idRec.bitDepthOrigin != 0u &&
 								idRec.quantStepCodes > 0.0f && std::isfinite(idRec.quantStepCodes))
 							{
-								motion.quantStepNorm = idRec.quantStepCodes / 1023.0f;
-								motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (1023.0 * std::sqrt(12.0))));
+								bool limitedSource = false;
+								if (fm.memo->HasOwnerFill(VpSkeleton::kP13SourceRing, VpSkeleton::AcquireForm::Gpu))
+								{
+									const VpSkeleton::AcquireResult rsp = fm.memo->Acquire(VpSkeleton::kP13SourceRing, fm.seq, VpSkeleton::AcquireForm::Gpu);
+									if (const auto* sp = Vpv::Capture::SourcePlanes::FactsOf(rsp))
+										limitedSource = (sp->repr.levels == PL_COLOR_LEVELS_LIMITED);
+								}
+								const double codeSpan = limitedSource ? 876.0 : 1023.0;
+								motion.quantStepNorm = static_cast<float>(static_cast<double>(idRec.quantStepCodes) / codeSpan);
+								motion.sigmaGradFloor = static_cast<float>(std::sqrt(1.5) * (static_cast<double>(idRec.quantStepCodes) / (codeSpan * std::sqrt(12.0))));
 								hasAnyState = true;
 							}
 						}

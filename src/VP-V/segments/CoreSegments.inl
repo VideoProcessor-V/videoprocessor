@@ -14,6 +14,7 @@
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/modules/scaling/chroma_upscale/CflHookOffsets.h>
+#include <VP-V/modules/motion/estimation/P3FieldFill.h>
 #include <VP-V/segments/CoreSegmentCaches.h>
 static bool ReadHookListTraceEnv()
 {
@@ -64,8 +65,18 @@ void VpvHostAccess::ImplState::UpdatePipelineSlots(const RendererSettingsExtensi
 	SyncGrainSeparationConfig(settings);
 	if (settings.pipelineOriginalPathway)
 	{
+		if (Vpv::RendererHost::HasFailedVpNlsSignature(this))
+		{
+			Vpv::RendererHost::ClearVpNlsSafeFit(this, renderer, temporalRenderer.ProcessingRenderer(renderer));
+		}
+		else
+		{
+			Vpv::RendererHost::ClearVpNlsSafeFit(this, nullptr, nullptr);
+		}
+		Vpv::RendererHost::RestoreBillNlsShaderSource(this, nlsShaderSource);
 		Vpv::RendererHost::ReleaseVpNlsHook(vpNlsHook, vpNlsHookKey, vpNlsMissingReason);
 		ReleaseFallback("vp_nls_shader");
+		SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 		ReleaseOutputDepthState();
 		linkDepthBackend.Shutdown();
 		dvStage.ResetHdr10PlusState();
@@ -331,7 +342,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
 	void* hdrTrustedPicturePtr,
 	void* relocatedSubtitlePtr,
 	bool subtitleCompositionSucceeded,
-	const pl_hook* submittedNls,
+	const pl_hook*& submittedNls,
 	pl_render_params& frameParams)
 {
     VpvHostAccess::ImplState& h = VpvHostStore::ImplOf(hostImpl);
@@ -495,6 +506,24 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     VpvS3FrameGuard guard(&h, &ReleaseS3FrameState);
     h.s3Frame.nextVectorGuard.Release();
     h.dejudderPicture = hdrTrustedPicture;
+    {
+        pl_rect2df rebaseActivePx{};
+        const pl_tex lumaTex = (renderImage.num_planes > 0) ? renderImage.planes[0].texture : nullptr;
+        const int lumaW = lumaTex ? lumaTex->params.w : 0;
+        const int lumaH = lumaTex ? lumaTex->params.h : 0;
+        if (hdrTrustedPicture.available &&
+            hdrTrustedPicture.sourceGeneration == frameGeneration &&
+            hdrTrustedPicture.rasterWidth == lumaW && hdrTrustedPicture.rasterHeight == lumaH &&
+            hdrTrustedPicture.right > hdrTrustedPicture.left &&
+            hdrTrustedPicture.bottom > hdrTrustedPicture.top)
+        {
+            rebaseActivePx.x0 = static_cast<float>(hdrTrustedPicture.left);
+            rebaseActivePx.y0 = static_cast<float>(hdrTrustedPicture.top);
+            rebaseActivePx.x1 = static_cast<float>(hdrTrustedPicture.right);
+            rebaseActivePx.y1 = static_cast<float>(hdrTrustedPicture.bottom);
+        }
+        h.entrance.SetActivePicture(rebaseActivePx);
+    }
     const double nominalSourceRateHz = h.SourceRateHz(state);
     const bool lowLatencyQueue = h.lowLatencyQueueActive.load(std::memory_order_acquire);
     const SubtitleBoxPadding safeSubtitlePadding =
@@ -565,6 +594,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         h.customHooksPublishedLowLatency = lowLatencyQueue;
         h.PublishCustomShaderStatus();
     }
+    h.entrance.SetRoute4kCflDownstream(h.customHooks.SubmitsFile("CfL_Prediction.glsl", lowLatencyQueue));
     h.outputFinish.BeginFrameDraws(
         std::function<void()>([&h]() {
             h.s3Frame.nextVectorGuard.Release();
@@ -1004,6 +1034,32 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
                 m.frameTrust = live.frameTrust;
                 m.grainError = live.grainError;
                 m.minTrustedShare = h.vectorEstimate.MinTrustedShare();
+                // F-23: forward P3 grid blockSize and scaleToSourcePx from VectorEngine::FieldOf / kP3AnalysisField.
+                VpMotion::VerifiedField vf{};
+                const uint64_t liveTo = h.vectorEngine.LatestVerifiedFieldSeq();
+                bool haveVf = (liveTo != 0 && h.vectorEngine.FieldOf(liveTo, vf) && vf.pairFrom == sourceSequence) ||
+                    (sourceSequence != 0 && h.vectorEngine.FieldOf(sourceSequence + 1u, vf) && vf.pairFrom == sourceSequence);
+                if (!haveVf && sourceSequence != 0)
+                {
+                    const Vpv::Skeleton::FrameMemo fm = Vpv::Skeleton::MemoForHost(&h, sourceSequence);
+                    if (fm.Valid())
+                    {
+                        const VpSkeleton::AcquireResult rField =
+                            fm.memo->Acquire(VpSkeleton::kP3AnalysisField, sourceSequence, VpSkeleton::AcquireForm::Gpu);
+                        if (const VpMotion::VerifiedField* p3 = VpMotion::P3FieldFactsOf(rField))
+                        {
+                            vf = *p3;
+                            haveVf = true;
+                        }
+                    }
+                }
+                if (haveVf)
+                {
+                    if (vf.blockSize > 0)
+                        m.fieldBlockPx = vf.blockSize;
+                    if (vf.scaleToSourcePx > 0.0f && std::isfinite(vf.scaleToSourcePx))
+                        m.fieldScaleToSourcePx = vf.scaleToSourcePx;
+                }
             }
             return m;
         };
@@ -1076,19 +1132,34 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     const pl_hook* effectiveNls = submittedNls;
     if (submittedNls)
     {
-        // Wave B (T-A1): substitute bundled vp_NLS.glsl / vp_NLSPlus.glsl strictly on the VP-V pathway
-        // (Original pathway returns at L402 and runs Bill's untouched NLS.glsl bit-identically).
+        // Wave B (T-A1) / F-03: substitute bundled vp_NLS.glsl / vp_NLSPlus.glsl strictly on the VP-V pathway
+        // (Original pathway returns early above and runs Bill's untouched NLS.glsl bit-identically).
+        const pl_hook* prevVpNlsHook = h.vpNlsHook;
         const std::map<std::string, std::string> nlsFixed = h.bill.FixedNlsParameters(h.nlsRule);
         effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(
             submittedNls, h.nlsRule, nlsFixed, hookTemplates, h.d3d11,
             VpvHostBridgeStore::LvrHooks().readUserShader,
             h.vpNlsHook, h.vpNlsHookKey, h.vpNlsMissingReason);
+        if (h.vpNlsHook != prevVpNlsHook)
+        {
+            if (Vpv::RendererHost::HasFailedVpNlsSignature(&h))
+            {
+                Vpv::RendererHost::ClearVpNlsSafeFit(
+                    &h, h.renderer, h.temporalRenderer.ProcessingRenderer(h.renderer));
+            }
+            else
+            {
+                Vpv::RendererHost::ClearVpNlsSafeFit(&h, nullptr, nullptr);
+            }
+        }
         if (!h.vpNlsMissingReason.empty())
             h.EngageFallback("vp_nls_shader", h.vpNlsMissingReason);
         else
             h.ReleaseFallback("vp_nls_shader");
         float nlsActiveLo = 0.0f;
         float nlsActiveHi = 1.0f;
+        float nlsActiveLoCross = 0.0f;
+        float nlsActiveHiCross = 1.0f;
         const bool trustedNlsPicture = hdrTrustedPicture.available &&
             hdrTrustedPicture.sourceGeneration == frameGeneration;
         Vpv::RendererHost::ComputeNlsActiveRange(
@@ -1100,14 +1171,25 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
             renderImage.crop.x0, renderImage.crop.y0,
             renderImage.crop.x1, renderImage.crop.y1,
             nlsActiveLo, nlsActiveHi);
-        Vpv::RendererHost::SetNlsActiveRange(effectiveNls, nlsActiveLo, nlsActiveHi);
+        Vpv::RendererHost::ComputeNlsActiveRange(
+            trustedNlsPicture,
+            hdrTrustedPicture.left, hdrTrustedPicture.top,
+            hdrTrustedPicture.right, hdrTrustedPicture.bottom,
+            hdrTrustedPicture.rasterWidth, hdrTrustedPicture.rasterHeight,
+            !h.nlsDecision.verticalWarp,
+            renderImage.crop.x0, renderImage.crop.y0,
+            renderImage.crop.x1, renderImage.crop.y1,
+            nlsActiveLoCross, nlsActiveHiCross);
+        Vpv::RendererHost::SetNlsActiveRange(effectiveNls, nlsActiveLo, nlsActiveHi, nlsActiveLoCross, nlsActiveHiCross);
         Vpv::RendererHost::SetNlsSampling(effectiveNls, h.vpvSettings.nlsSamplingCatmull);
         h.frameHooks.push_back(effectiveNls);
+        submittedNls = effectiveNls;
     }
     else
     {
         h.ReleaseFallback("vp_nls_shader");
     }
+    h.SyncFallback(FallbackCatalog::GeometrySafeFit(Vpv::RendererHost::IsVpNlsSafeFitLatched(&h)));
     // Stage 6c: the occlusion mask for this source frame's first refresh,
     // into alpha just before the sigma-delta (which must take it: its
     // `occlusion_mask` parameter). Not on cadence repeats (the same

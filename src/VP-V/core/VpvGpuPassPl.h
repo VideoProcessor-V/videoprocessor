@@ -769,11 +769,11 @@ namespace VpvGpu
 	}
 
 	// One code of the signal in the plane texture's normalised units (as texture_restore / VpDebander).
-	// Wave-2 B-13 fix: when a bit-shifted integer/UNORM plane (bits.sample_depth > 0 && bits.bit_shift != 0,
-	// e.g. P010 MSB-aligned bit_shift=6 or P012 bit_shift=4) is resampled into a float texture by
-	// ScalerPass / SourceRebase / Route4k without clearing repr.bits, texel magnitudes preserve the raw UNORM
-	// domain 2^bit_shift / (2^sample_depth - 1) per signal LSB. Unshifted float planes (bit_shift == 0) remain
-	// normalized [0, 1] -> 1/(2^colorDepth - 1).
+	// When a bit-encoded UNORM plane (bits.sample_depth in [1, 16], e.g. P010 {16,10,6}, LSB-aligned {16,10,0},
+	// or 8-bit {8,8,0}) is resampled or widened into a float texture without clearing repr.bits, texel
+	// magnitudes preserve the raw UNORM domain 2^bit_shift / (2^sample_depth - 1) per signal LSB.
+	// Native float planes without a UNORM sample_depth (bits.sample_depth == 0 or > 16, e.g. FP32 container
+	// sample_depth == 32, matching GLV-06) remain normalized [0, 1] -> 1/(2^colorDepth - 1).
 	inline double CodeUnit(pl_tex tex, const pl_bit_encoding& bits, int colorDepth)
 	{
 		if (!tex || !tex->params.format) return 0.0;
@@ -781,11 +781,11 @@ namespace VpvGpu
 		{
 			if (colorDepth <= 0)
 				return 0.0;
-			if (bits.sample_depth > 0 && bits.bit_shift != 0)
+			if (bits.sample_depth > 0 && bits.sample_depth <= 16)
 			{
 				const int clampedShift = (std::max)(-64, (std::min)(bits.bit_shift, 64));
 				const double num = std::ldexp(1.0, clampedShift);
-				const double den = std::ldexp(1.0, (std::min)(bits.sample_depth, 64));
+				const double den = std::ldexp(1.0, bits.sample_depth);
 				return den > 1.0 ? num / (den - 1.0) : 0.0;
 			}
 			const double m = std::ldexp(1.0, (std::min)(colorDepth, 64));

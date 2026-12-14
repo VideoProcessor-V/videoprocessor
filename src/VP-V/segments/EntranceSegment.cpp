@@ -193,8 +193,10 @@ namespace EntranceSegment
 			key.Add(static_cast<int>(cfg.mode))
 				.Add(static_cast<int>(cfg.sharpFilter.kind)).Add(cfg.sharpFilter.radius)
 				.Add(cfg.sharpFilter.B).Add(cfg.sharpFilter.C)
+				.Add(ScalerKernels::EffectiveBlur(cfg.sharpFilter))
 				.Add(static_cast<int>(cfg.safeFilter.kind)).Add(cfg.safeFilter.radius)
 				.Add(cfg.safeFilter.B).Add(cfg.safeFilter.C)
+				.Add(ScalerKernels::EffectiveBlur(cfg.safeFilter))
 				.Add(static_cast<double>(cfg.sharpAntiring))
 				.Add(static_cast<double>(cfg.safeAntiring))
 				.Add(static_cast<double>(cfg.wBase))
@@ -372,6 +374,19 @@ namespace EntranceSegment
 		}
 	}
 
+	void Segment::SetRoute4kCflDownstream(bool cflDownstream)
+	{
+		if (route4k)
+			route4k->cfg.cflDownstream = cflDownstream;
+	}
+
+	void Segment::SetActivePicture(const pl_rect2df& lumaPx)
+	{
+		rebaseActivePicturePx = lumaPx;
+		if (b.sourceRebase)
+			b.sourceRebase->SetActivePicture(lumaPx);
+	}
+
 	void Segment::ResetRoute4k()
 	{
 		if (!route4k)
@@ -539,7 +554,15 @@ namespace EntranceSegment
 		// The ring (withGeneration false) keys by the unique source sequence and content, not by the
 		// texture the frame was uploaded into (its pictures are owned copies).
 		EntranceEpoch::AddFrame(key, source, withGeneration);
-		key.Add(rebaseFactor()).Add(rebaseFactorX());
+		key.Add(rebaseFactor()).Add(rebaseFactorX())
+			.Add(b.sourceRebase ? b.sourceRebase->Kernel() : -1);
+		if (rebaseFactor() < 1.0 || rebaseFactorX() < 1.0)
+		{
+			key.Add(static_cast<double>(rebaseActivePicturePx.x0))
+				.Add(static_cast<double>(rebaseActivePicturePx.y0))
+				.Add(static_cast<double>(rebaseActivePicturePx.x1))
+				.Add(static_cast<double>(rebaseActivePicturePx.y1));
+		}
 		key.Add(debandThreshold()).Add(vpDebandParams.thresholdCodes).Add(vpDebandParams.radiusScale);
 		key.Add(static_cast<const void*>(vpDebandParams.field)).Add(static_cast<const void*>(vpDebandParams.grainError));
 		key.Add(vpDebandParams.fieldScale).Add(vpDebandParams.fieldScaleX).Add(vpDebandParams.sequence);
@@ -1404,6 +1427,8 @@ namespace EntranceSegment
 	// scaling.rebase
 	void Segment::Rebase(StageRun& run, pl_frame& frame)
 	{
+		if (b.sourceRebase)
+			b.sourceRebase->SetActivePicture(rebaseActivePicturePx);
 		SourceRebase::Module& sourceRebase = *b.sourceRebase;
 		auto applyRebase = [&](pl_gpu gpu, pl_dispatch dispatch, const pl_frame& src, pl_frame& dst, int slot) {
 			VpRebase::OwnerFills::NoteRebaseApply(p6RunnerHost, slot);   // the slot's textures are overwritten (D1 stamp)
@@ -1979,7 +2004,6 @@ namespace EntranceSegment
 		// When motion is enabled on a 2-axis frame, Path::Extra degrades conservatively to motionFloor and reports why visibly.
 		const bool motionEnabled = !plan.oneAxis && AdaptiveDownscale::MotionSanitizeUnit(terms.motionStrength) > 0.0f;
 		const bool wantMotion = (run.path != Path::Extra) && motionEnabled;
-		terms.rgbIngestLuma = (frame.repr.sys == PL_COLOR_SYSTEM_RGB) ? host.RgbIngestLuma() : nullptr;
 		VpSkeleton::AcquireResult rEdge, rP10g, rRgbSplit, rField;
 		if (cf.Valid() && termSeq != 0)
 		{
@@ -1993,9 +2017,10 @@ namespace EntranceSegment
 				}
 				else if (frame.repr.sys == PL_COLOR_SYSTEM_RGB)
 				{
-					// Wave-2 B-13: native RGB (r210 / r12b) has no P13 plane-0 Y view; offer rgbIngestLuma (when un-rebased)
-					// or the RGB stage plane via P13 OfferStage and acquire kEdgeMap's 8-bit stage variant.
-					pl_tex stageTex = (terms.rgbIngestLuma != nullptr && !wasRebased) ? terms.rgbIngestLuma : lumaIn;
+					// Wave-2 B-13 / F-14: native RGB (r210 / r12b / ARGB / BGRA) has no P13 plane-0 Y view;
+					// always offer the 3/4-component stage RGB texture (lumaIn) with frame.repr.sys and
+					// frame.color.primaries so 3-component DispatchEdgeMapStage computes full-weight luma.
+					pl_tex stageTex = lumaIn;
 					const uint8_t edgeStage = VpSkeleton::VariantKey::StageAfter(static_cast<uint8_t>(Id::ScalingRoute4k));
 					const uint16_t ordinal = route4k->edgeOrdinal.Next(termSeq);
 					Vpv::Capture::StagePicture pic{};
@@ -2004,27 +2029,7 @@ namespace EntranceSegment
 					pic.ordinal = ordinal;
 					pic.tex = stageTex;
 					pic.color = frame.color;
-					if (stageTex == terms.rgbIngestLuma)
-					{
-						switch (frame.color.primaries)
-						{
-						case PL_COLOR_PRIM_BT_2020:
-							pic.system = PL_COLOR_SYSTEM_BT_2020_NC;
-							break;
-						case PL_COLOR_PRIM_BT_601_525:
-						case PL_COLOR_PRIM_BT_601_625:
-						case PL_COLOR_PRIM_FILM_C:
-							pic.system = PL_COLOR_SYSTEM_BT_601;
-							break;
-						default:
-							pic.system = PL_COLOR_SYSTEM_BT_709;
-							break;
-						}
-					}
-					else
-					{
-						pic.system = frame.repr.sys;
-					}
+					pic.system = frame.repr.sys;
 					pic.primaries = frame.color.primaries;
 					pic.origin = "scaling.route_4k (RGB)";
 					if (stageTex && Vpv::Capture::SourcePlanes::OfferStage(cf.host, pic))

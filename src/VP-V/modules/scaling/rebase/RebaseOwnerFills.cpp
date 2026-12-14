@@ -59,8 +59,8 @@ namespace VpRebase
 				uint64_t stamp = 0;
 			};
 
-			// D1: the re-based planes this render frame, per host (frames one render frame may re-base: A, B and two spare).
-			constexpr size_t kMaxRebasedOffers = 4;
+			// D1 / F-10: the re-based planes per host (A, B, crossfade-from, and spares without evicting active slots).
+			constexpr size_t kMaxRebasedOffers = 6;
 			// One published set with the stamp that says whether its slot textures still hold it: the slot the planes came from, that slot's
 			// run number at publication (every re-base Apply into the slot, which overwrites or recreates its textures, bumps it), and each
 			// plane's texture identity and size.
@@ -75,6 +75,7 @@ namespace VpRebase
 				int h[4] = { 0, 0, 0, 0 };
 			};
 			constexpr int kRebaseSlots = 3;   // SourceRebase::Module::kSlots
+			constexpr int kRebaseSlotCrossfade = 2;   // SourceRebase::Module::kSlotCrossfade
 			struct RebasedEntry
 			{
 				std::vector<StampedSet> sets;
@@ -159,6 +160,21 @@ namespace VpRebase
 				return nextW >= 1.0 ? 1.0 : (nextW < 0.0 ? 0.0 : nextW);
 			}
 
+			void PruneStaleRebasedPlanes(const void* host)
+			{
+				if (host == nullptr)
+					return;
+				State& st = HubState();
+				std::lock_guard<std::mutex> lk(st.mutex);
+				const auto it = st.rebased.find(host);
+				if (it == st.rebased.end())
+					return;
+				auto& sets = it->second.sets;
+				sets.erase(std::remove_if(sets.begin(), sets.end(),
+					[&](const StampedSet& s) { return !StampedSetCurrentLocked(it->second, s); }),
+					sets.end());
+			}
+
 			class RebaseOwnerModule final : public Vpv::Hub::ISkeletonModule
 			{
 			public:
@@ -176,7 +192,7 @@ namespace VpRebase
 					if (c.phase != RE::FramePhase::Begin && c.phase != RE::FramePhase::Entrance)
 						return false;
 					if (c.phase == RE::FramePhase::Begin && c.host)
-						ClearRebasedPlanes(c.host);   // D1 offers live for one render frame
+						PruneStaleRebasedPlanes(c.host);   // F-10: preserve current slot sets across cadence repeats; prune stale ones
 					if (c.host && Vpv::Hub::ExtensionHub::Instance().OriginalPathway(c.host))
 						return false;
 					if (!registered_.load(std::memory_order_acquire))
@@ -502,9 +518,9 @@ namespace VpRebase
 				stamped.h[i] = set->tex[size_t(i)] != nullptr ? set->tex[size_t(i)]->params.h : 0;
 			}
 			for (StampedSet& s : e.sets)
-				if (s.set && s.set->seq == seq)
+				if (s.set && s.set->seq == seq && s.slot == stamped.slot)
 				{
-					s = stamped;   // a re-offer of the same frame replaces the first (a retry)
+					s = stamped;   // F-10: replace only same frame AND same slot (keep Path::Main and Path::CrossfadeFrom distinct)
 					return;
 				}
 			if (e.sets.size() >= kMaxRebasedOffers)
@@ -579,7 +595,7 @@ namespace VpRebase
 				for (const StampedSet& s : kv.second.sets)
 					if (s.set.get() == set)
 						return StampedSetCurrentLocked(kv.second, s) ? set : nullptr;
-			return set;
+			return nullptr;   // F-05: fail closed when entry/host was erased or released
 		}
 
 		const void* OwnedEntranceOf(const VpSkeleton::AcquireResult& r)
@@ -787,20 +803,43 @@ namespace VpRebase
 				}
 				const int index = v.plane == 0 ? 0 : int(v.plane) - 1;
 				std::shared_ptr<const Vpv::Capture::SourcePlaneSet> set;
+				bool foundSeq = false;
+				bool anyCurrentForSeq = false;
 				bool slotReused = false;
 				{
 					State& st = HubState();
 					std::lock_guard<std::mutex> lk(st.mutex);
 					const auto it = st.rebased.find(req.host);
 					if (it != st.rebased.end())
+					{
+						int matchedSlot = -1;
 						for (const StampedSet& s : it->second.sets)
-							if (s.set && s.set->seq == req.seq)
+						{
+							if (!s.set || s.set->seq != req.seq)
+								continue;
+							foundSeq = true;
+							if (!StampedSetCurrentLocked(it->second, s))
 							{
-								slotReused = !StampedSetCurrentLocked(it->second, s);
-								set = s.set;
+								slotReused = true;
+								continue;
 							}
+							anyCurrentForSeq = true;
+							const pl_tex planeTex = (index >= 0 && index < s.set->planes) ? s.set->tex[size_t(index)] : nullptr;
+							const bool sizeMatches =
+								(v.width == 0u || (planeTex != nullptr && static_cast<uint32_t>(planeTex->params.w) == v.width))
+								&& (v.height == 0u || (planeTex != nullptr && static_cast<uint32_t>(planeTex->params.h) == v.height));
+							if (!sizeMatches)
+								continue;
+							// F-10: when no size filter is requested, prefer a non-crossfade slot over kSlotCrossfade.
+							if (!set || (v.width == 0u && v.height == 0u && matchedSlot == kRebaseSlotCrossfade && s.slot != kRebaseSlotCrossfade))
+							{
+								set = s.set;
+								matchedSlot = s.slot;
+							}
+						}
+					}
 				}
-				if (set && slotReused)   // the textures were overwritten or recreated after publication: never read them
+				if (!set && foundSeq && !anyCurrentForSeq && slotReused)   // the textures were overwritten or recreated after publication: never read them
 				{
 					out.declineReason = "rebased planes: the slot was re-used by a later entrance run";
 					return false;

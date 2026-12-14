@@ -115,17 +115,18 @@ namespace ChromaUpscale
 			// True when the LAST Apply failed because the scratch arena had no texture (Params::arena set).
 			bool ScratchShort() const { return m_scratchShort; }
 
-			// The scratch-arena requests of one Apply for an active picture of rw x rh luma pixels whose chroma crop is pcw x pch:
+			// The scratch-arena requests of one Apply for a W x H luma plane and cw x ch chroma plane:
 			// scope kArenaScope, owner kArenaOwner, tier T1 (an optional upsampler: shed before the T0 temporaries): four rgba32f
-			// and one rg32f pcw x pch textures. (Grain split variants are owned by repair/grain_split on the memo's VRAM ledger;
+			// and one rg32f cw x ch textures (active crop dispatches use the top-left pcw x pch corner without reallocating).
+			// (Grain split variants are owned by repair/grain_split on the memo's VRAM ledger;
 			// the trailing bool parameter is retained for caller compatibility and ignored.)
-			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int rw, int rh, int pcw, int pch, double lumaLines,
+			static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(pl_gpu gpu, int W, int H, int cw, int ch, double lumaLines,
 				double chromaLines, bool ownSplit = false);
 
 			// The chroma-grid temporaries' requests alone for the given formats of the 4- and 2-component textures: equal
 			// (scope, owner, shape) requests are merged by SUMMING their counts (they are held at the same time), so a backend where the
 			// 2-component float format falls back to the 4-component one still reserves all five textures.
-			static std::vector<VpSkeleton::ArenaRequest> GridRequests(VpSkeleton::TexFormat t4, VpSkeleton::TexFormat t2, int pcw, int pch);
+			static std::vector<VpSkeleton::ArenaRequest> GridRequests(VpSkeleton::TexFormat t4, VpSkeleton::TexFormat t2, int cw, int ch);
 
 			// VRAM of the module's own textures for a W x H luma plane and a cw x ch chroma plane (bytes): output (rg16) plus
 			// the five chroma-grid temporaries (lo, ab, rho, lohi, avg = 72 B/chroma px) when !tempsInArena. Grain splits belong

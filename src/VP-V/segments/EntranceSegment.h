@@ -302,6 +302,10 @@ namespace EntranceSegment
 			const AdaptiveDownscale::Settings* adaptive = nullptr, float frameSeconds = 0.0f,
 			double wBase = 1.0, const pl_frame* sourceFrame = nullptr, bool cflDownstream = false);
 		void ResetRoute4k();
+		// F-20: sync Route4k::Config::cflDownstream with live CustomHookChain submission state after Ensure().
+		void SetRoute4kCflDownstream(bool cflDownstream);
+		// F-09: forward trusted active-picture bounds (source luma pixels) into SourceRebase for bar clamping.
+		void SetActivePicture(const pl_rect2df& lumaPx);
 		double PostScalingFactorX() const;
 		double PostScalingFactorY() const;
 
@@ -394,6 +398,7 @@ namespace EntranceSegment
 		StatefulChain entranceStateful;   // breaks, deliberate restarts (StatefulHistoriesRestarted) and the floor
 		unsigned entranceOnceForcedEvery = 0, entranceOnceForcedCount = 0;
 		bool entranceOnceForcedRead = false;
+		pl_rect2df rebaseActivePicturePx{};
 		std::string rebaseFormatNoteLogged;
 		std::string debandFailLogged, detailPulseFailLogged, textureRestoreFailLogged;   // each reason logged once
 		const void* p6RunnerHost = nullptr;

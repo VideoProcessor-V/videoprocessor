@@ -31,6 +31,7 @@
 #pragma once
 
 #include <VP-V/core/Ramp.h>
+#include <VP-V/modules/input/source_analysis/regions/RegionEvidence.h>
 #include <VP-V/modules/motion/estimation/composed/WarpSampler.h>
 #include <VP-V/modules/repair/grain_split/GrainSplit.h>
 #include <VP-V/modules/repair/temporal_detail/TemporalDetail.h>
@@ -95,20 +96,30 @@ namespace ChromaUpscale
 		TdProducts::ReadResult td;
 	};
 
-	inline double Scale(double lines) { return TemporalDetail::Scale(lines); }
-	// The grain split's block edge (px) at a picture height.
-	inline int BlockPx(double lines) { return (std::max)(1, static_cast<int>(std::floor(16.0 * Scale(lines) + 0.5))); }
+	// The grain split's block edge (px) at a picture height (matches AnalysisLane / RegionEvidence::BlockSizeFor).
+	inline int BlockPx(double lines)
+	{
+		const int h = (std::isfinite(lines) && lines > 0.0) ? static_cast<int>(std::floor(lines + 0.5)) : 0;
+		return RegionEvidence::BlockSizeFor(h);
+	}
+	inline double Scale(double lines) { return static_cast<double>(BlockPx(lines)) / 16.0; }
 
 	struct Rect { int x0 = 0, y0 = 0, x1 = 0, y1 = 0; int W() const { return x1 - x0; } int H() const { return y1 - y0; } };
 
-	// The active picture's rectangle on the chroma plane: outward rounded, clamped to the plane.
-	inline Rect ChromaRect(const ActiveRect& r, double fx, double fy, int cw, int ch)
+	// The active picture's rectangle on the chroma plane: siting-aware inward rounded on cropped edges so
+	// bar-sited chroma samples stay outside the active crop, while uncropped edges stay at 0 / cw, ch.
+	inline Rect ChromaRect(const ActiveRect& r, double fx, double fy, int cw, int ch,
+		double shiftX = 0.0, double shiftY = 0.0, int W = 0, int H = 0)
 	{
 		Rect c;
-		c.x0 = (std::max)(0, (std::min)(cw, static_cast<int>(std::floor(r.left / fx))));
-		c.x1 = (std::max)(0, (std::min)(cw, static_cast<int>(std::ceil(r.right / fx))));
-		c.y0 = (std::max)(0, (std::min)(ch, static_cast<int>(std::floor(r.top / fy))));
-		c.y1 = (std::max)(0, (std::min)(ch, static_cast<int>(std::ceil(r.bottom / fy))));
+		c.x0 = (r.left <= 0) ? 0 : (std::max)(0, (std::min)(cw - 1,
+			static_cast<int>(std::ceil((static_cast<double>(r.left) + 0.5 - shiftX) / fx - 0.5 - 1e-9))));
+		c.x1 = (W > 0 && r.right >= W) ? cw : (std::max)(c.x0 + 1, (std::min)(cw,
+			static_cast<int>(std::floor((static_cast<double>(r.right) - 0.5 - shiftX) / fx - 0.5 + 1e-9)) + 1));
+		c.y0 = (r.top <= 0) ? 0 : (std::max)(0, (std::min)(ch - 1,
+			static_cast<int>(std::ceil((static_cast<double>(r.top) + 0.5 - shiftY) / fy - 0.5 - 1e-9))));
+		c.y1 = (H > 0 && r.bottom >= H) ? ch : (std::max)(c.y0 + 1, (std::min)(ch,
+			static_cast<int>(std::floor((static_cast<double>(r.bottom) - 0.5 - shiftY) / fy - 0.5 + 1e-9)) + 1));
 		if (c.x1 <= c.x0 || c.y1 <= c.y0) { c.x0 = 0; c.y0 = 0; c.x1 = cw; c.y1 = ch; }
 		return c;
 	}
@@ -293,7 +304,7 @@ namespace ChromaUpscale
 		const double fx = static_cast<double>(W) / cw, fy = static_cast<double>(H) / ch;
 		const ActiveRect rc = activeRect.Resolve(W, H);
 		const Rect lr = { rc.left, rc.top, rc.right, rc.bottom };
-		const Rect cr = ChromaRect(rc, fx, fy, cw, ch);
+		const Rect cr = ChromaRect(rc, fx, fy, cw, ch, shiftX, shiftY, W, H);
 		const double lines = lumaLines > 0.0 ? lumaLines : static_cast<double>(H);
 
 		// A: crops and the grain split.

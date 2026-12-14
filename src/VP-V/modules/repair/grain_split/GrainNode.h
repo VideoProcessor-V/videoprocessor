@@ -442,7 +442,7 @@ namespace GrainSplit
 	}
 
 	// The visible fallback of one reader (FallbackCatalog entry "grain split (<consumer>)"): engaged while the
-	// shared product is not Ok for it (the reader runs its own reduced computation or goes off), released by
+	// shared product is not Ok for it (the reader acquires its own memo-variant grain split or goes off), released by
 	// itself on the first frame it is Ok again.
 	inline FallbackCatalog::Decision ReaderFallback(const char* consumer, GrainStatus status)
 	{
@@ -453,10 +453,10 @@ namespace GrainSplit
 		case GrainStatus::Ring:
 		case GrainStatus::Live:
 			return FallbackCatalog::Released(id.c_str());
-		case GrainStatus::Missing: why = "shared grain split not available: estimating its own grain (reduced)"; break;
-		case GrainStatus::Stale: why = "shared grain split is from another frame: estimating its own grain (reduced)"; break;
-		case GrainStatus::WrongSize: why = "shared grain split does not fit this plane: estimating its own grain (reduced)"; break;
-		case GrainStatus::Shed: why = "shared grain split dropped (not enough free video memory): estimating its own grain (reduced)"; break;
+		case GrainStatus::Missing: why = "shared grain split not available: estimating its own grain via memo variant"; break;
+		case GrainStatus::Stale: why = "shared grain split is from another frame: estimating its own grain via memo variant"; break;
+		case GrainStatus::WrongSize: why = "shared grain split does not fit this plane: estimating its own grain via memo variant"; break;
+		case GrainStatus::Shed: why = "shared grain split dropped (not enough free video memory): estimating its own grain via memo variant"; break;
 		}
 		FallbackCatalog::Decision d;
 		d.id = id;

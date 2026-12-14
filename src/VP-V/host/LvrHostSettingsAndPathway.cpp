@@ -760,6 +760,17 @@ void VpvHostAccess::StageShaderSelectionOnOriginal(void* h, const std::string& s
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s || s->unattachedOriginalLock.load(std::memory_order_acquire))
 		return;
+	if (Vpv::RendererHost::HasFailedVpNlsSignature(s.get()))
+	{
+		Vpv::RendererHost::ClearVpNlsSafeFit(
+			s.get(), s->renderer, s->temporalRenderer.ProcessingRenderer(s->renderer));
+	}
+	else
+	{
+		Vpv::RendererHost::ClearVpNlsSafeFit(s.get(), nullptr, nullptr);
+	}
+	Vpv::RendererHost::RestoreBillNlsShaderSource(s.get(), s->nlsShaderSource);
+	s->SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 	Vpv::RendererHost::RecordShaderSelection(
 		s->shaderSelection, selector, selection, false);
 }
@@ -774,6 +785,17 @@ void VpvHostAccess::OnShaderSelection(void* h, const std::string& selector,
 	const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(h);
 	if (!s)
 		return;
+	if (Vpv::RendererHost::HasFailedVpNlsSignature(s.get()))
+	{
+		Vpv::RendererHost::ClearVpNlsSafeFit(
+			s.get(), s->renderer, s->temporalRenderer.ProcessingRenderer(s->renderer));
+	}
+	else
+	{
+		Vpv::RendererHost::ClearVpNlsSafeFit(s.get(), nullptr, nullptr);
+	}
+	Vpv::RendererHost::RestoreBillNlsShaderSource(s.get(), s->nlsShaderSource);
+	s->SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 	Vpv::RendererHost::RecordShaderSelection(
 		s->shaderSelection, selector, selection, s->pipelineSlots.OriginalPathway());
 }

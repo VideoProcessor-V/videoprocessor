@@ -273,10 +273,11 @@ namespace VpRebaseWarmup
 		int failures = 0;
 	};
 
-	// The re-base factors the renderer has in force, and the CONTRACT (an opaque signature of the source /
-	// target frames, the kernel and the device generation) they were made for. Factors are only meaningful
-	// for that contract: a hold keeps them while the contract is unchanged and otherwise drops to native
-	// (1.0), so a source change never renders new frames at the previous source's factors.
+	// The re-base factors the renderer has in force, and the SOURCE CONTRACT (an opaque sourceSignature of
+	// the source frame planes/colour, the kernel, env, and device generation — excluding presentation target
+	// dims/crop and float source.crop; F-07) they were made for. Factors are only meaningful for that source
+	// contract: a hold keeps them while sourceSignature is unchanged and drops to native (1.0) only on a
+	// genuine source/kernel/device change.
 	class FactorsInForce
 	{
 	public:
@@ -299,6 +300,10 @@ namespace VpRebaseWarmup
 			factorX = x;
 			factorY = y;
 			signature = contract;
+		}
+		void NoteEngaged(double x, double y, unsigned long long sourceContract, bool warm = true)
+		{
+			Allowed(x, y, sourceContract, warm);
 		}
 		// The re-base is not running (not wanted, paused, temporal, slot off).
 		void Clear() { valid = false; }

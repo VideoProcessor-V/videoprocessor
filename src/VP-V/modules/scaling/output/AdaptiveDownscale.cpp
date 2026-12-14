@@ -378,6 +378,12 @@ if (q.x < size.x && q.y < size.y) {
             float yR = dot(texelFetch(faithful, clamp(q + ivec2( 1, 0), ivec2(0), size - ivec2(1)), 0).rgb, kg);
             float yU = dot(texelFetch(faithful, clamp(q + ivec2( 0,-1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
             float yD = dot(texelFetch(faithful, clamp(q + ivec2( 0, 1), ivec2(0), size - ivec2(1)), 0).rgb, kg);
+#ifdef AD_PHYSICS_LINEAR
+            yL = rs_code(yL);
+            yR = rs_code(yR);
+            yU = rs_code(yU);
+            yD = rs_code(yD);
+#endif
             vec2 grad = vec2((yR - yL) / max(2.0 * src_per_dst.x, 1e-3), (yD - yU) / max(2.0 * src_per_dst.y, 1e-3));
             vec2 mv_base = mv * (mw_src_size / max(mw_crop.zw, vec2(1e-6)));
             float veff = hb_normal_projected_velocity(mv_base, grad, mw_sigma_grad);
@@ -477,6 +483,21 @@ if (q.x < size.x && q.y < size.y) {
 		// the source's own transfer (the hook's orig_color, as pl_shader_linearize decodes
 		// it: power / BT.1886 a (c + b)^g, PQ, HLG with its OOTF on luma) at the pixel's
 		// code, not an assumed 2.2. GuardTransfer() sets rs_trc / rs_a / rs_b / rs_g.
+		const char* const RS_CODE_GLSL = R"GLSL(
+float rs_code(float y)
+{
+    y = max(y, 0.0);
+    if (rs_trc < 0.5)
+        return max(pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) - rs_b, 0.0);
+    if (rs_trc < 1.5) {
+        float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
+        return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
+    }
+    float v = pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) * 12.0;
+    float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
+    return (x - rs_b) / max(1.0 - rs_b, 1e-6);
+}
+)GLSL";
 		const char* const STABILISE_GUARD_DEFINE = R"GLSL(
 float rs_lin(float c)
 {
@@ -493,19 +514,6 @@ float rs_lin(float c)
     float x = (1.0 - rs_b) * c + rs_b;
     float s = (x <= 0.5 ? 4.0 * x * x : exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
     return rs_a * pow(max(s, 0.0), rs_g);
-}
-float rs_code(float y)
-{
-    y = max(y, 0.0);
-    if (rs_trc < 0.5)
-        return max(pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) - rs_b, 0.0);
-    if (rs_trc < 1.5) {
-        float v = pow(y * (203.0 / 10000.0), 0.1593017578125);
-        return pow((0.8359375 + 18.8515625 * v) / (1.0 + 18.6875 * v), 78.84375);
-    }
-    float v = pow(y / max(rs_a, 1e-6), 1.0 / max(rs_g, 1e-6)) * 12.0;
-    float x = v <= 1.0 ? 0.5 * sqrt(v) : 0.17883277 * log(max(v - 0.28466892, 1e-6)) + 0.55991073;
-    return (x - rs_b) / max(1.0 - rs_b, 1e-6);
 }
 float rs_slope(float y)
 {
@@ -942,7 +950,8 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 			fs.axis = ScalerPass::Axis::Both;
 			fs.order = ScalerPass::Order::DownFirst;
 			fs.antiring = settings.antiring;
-			fs.quantStep = motion.quantStepNorm;
+			// F-23: disable scalar gamma quantStep on linear-light PRE_KERNEL hooks (linear HDR spans [0, 49.26]).
+			fs.quantStep = (p->color.transfer == PL_COLOR_TRC_LINEAR) ? 0.0f : motion.quantStepNorm;
 			fs.precision = settings.float32Picture ? ScalerPass::Precision::F32 : ScalerPass::Precision::F16;
 			if (upscale.on && upscale.hasSafeFilter)
 			{
@@ -1546,13 +1555,18 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 				? (std::string("#define AD_RS_P8 1\n#define AD_RS_P8_CH ") + (p8UsesAlpha ? "a\n" : "r\n"))
 				: std::string();
 			const bool usePhysicsPhase = useMotion && motionPhysicsPhase;
+			const bool usePhysicsLinear = usePhysicsPhase && (p->color.transfer == PL_COLOR_TRC_LINEAR);
+			const bool needRsCode = guard || usePhysicsLinear;
 			const bool needEdgeRampGlsl = grainPublished || usePhysicsPhase;
 			const std::string header = "#define AD_KW " + LumaWeightsGlsl(domain) + "\n" +
 				std::string(NONFINITE_GLSL) + upHeader + p8Header +
 				(needEdgeRampGlsl ? std::string(HybridBlend::EdgeRampGlsl()) : std::string()) +
 				(grainPublished ? (std::string("#define AD_GRAIN_PUBLISHED 1\n") + (grainHasOrigin ? "#define AD_GRAIN_ORG grain_origin\n" : "") +
 					HybridBlend::GrainDomainGlsl() + HybridBlend::GrainBlockGlsl()) : std::string()) +
-				(usePhysicsPhase ? (std::string("#define AD_PHYSICS_PHASE 1\n") + HybridBlend::PhysicsMotionAndGatesGlsl()) : std::string()) +
+				(needRsCode ? std::string(RS_CODE_GLSL) : std::string()) +
+				(usePhysicsPhase ? (std::string("#define AD_PHYSICS_PHASE 1\n") +
+					(usePhysicsLinear ? "#define AD_PHYSICS_LINEAR 1\n" : "") +
+					HybridBlend::PhysicsMotionAndGatesGlsl()) : std::string()) +
 				(useMotion ? std::string("#define AD_MOTION 1\n") : std::string()) +
 				(useMap ? std::string("#define AD_USE_MAP 1\n") : std::string()) +
 				(anyNlsHelper ? nlsHeader : std::string()) +
@@ -1620,15 +1634,18 @@ float rs_p8_boundary(ivec2 blk, ivec2 fsz)
 					rsBlkHi[0] = hx; rsBlkHi[1] = hy;
 				}
 			}
+			if (needRsCode)
+			{
+				v.push_back({ pl_var_float("rs_trc"), &rsTransfer.mode, true });
+				v.push_back({ pl_var_float("rs_a"), &rsTransfer.a, true });
+				v.push_back({ pl_var_float("rs_b"), &rsTransfer.b, true });
+				v.push_back({ pl_var_float("rs_g"), &rsTransfer.g, true });
+			}
 			if (guard)
 			{
 				v.push_back({ pl_var_float("rs_noise"), &rsNoise, true });
 				v.push_back({ pl_var_float("rs_linear"), &rsLinear, true });
 				v.push_back({ pl_var_float("rs_grain_floor"), &rsGrainFloor, true });
-				v.push_back({ pl_var_float("rs_trc"), &rsTransfer.mode, true });
-				v.push_back({ pl_var_float("rs_a"), &rsTransfer.a, true });
-				v.push_back({ pl_var_float("rs_b"), &rsTransfer.b, true });
-				v.push_back({ pl_var_float("rs_g"), &rsTransfer.g, true });
 				v.push_back({ pl_var_ivec2("rs_blk_lo"), rsBlkLo, true });
 				v.push_back({ pl_var_ivec2("rs_blk_hi"), rsBlkHi, true });
 			}

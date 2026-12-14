@@ -144,6 +144,9 @@ namespace FallbackPlainText
 			{ "grain split fill", "The film-grain split could not be computed for this frame" },
 			{ "grain split storage", "The film-grain split ran out of graphics memory for its working storage and is off" },
 			{ "grain split unit6", "The film-grain split could not use the shared grain measurement and runs its own" },
+			{ "grain split (chroma-from-luma)", "Chroma upscaling could not use the shared film-grain split and acquired its own memo variant" },
+			{ "grain split (temporal detail)", "Temporal detail could not use the shared film-grain split and acquired its own memo variant" },
+			{ "Chroma upscale", "VP's chroma upscaler could not run for this frame, so the standard upscaler is used" },
 			{ "light_level_display", "The light measurement uses default display facts until the display information arrives" },
 			{ "light_level_frame", "The whole-frame light measurement is unavailable for this frame" },
 			{ "light_level_smoothing", "The light measurement smoothing was reset unexpectedly" },
@@ -300,6 +303,8 @@ namespace FallbackPlainText
 			return pe->text;
 		if (id.compare(0, 17, "skeleton acquire ") == 0 && id.size() > 17)
 			return "A shared picture-analysis product was unavailable and fell back";
+		if (id.compare(0, 13, "grain split (") == 0 && id.size() > 13)
+			return "A processing step could not use the shared film-grain split and acquired its own memo variant";
 		if (id.compare(0, 16, "camera.no_model.") == 0)
 			return "Camera-motion fitting was unavailable for this frame, so steps ran without a camera model";
 		if (id.compare(0, 19, "camera.photometric.") == 0)

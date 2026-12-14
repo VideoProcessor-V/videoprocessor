@@ -118,6 +118,8 @@ namespace Vpv
 			float& activeLo, float& activeHi);
 
 		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi);
+		void SetNlsActiveRange(const struct pl_hook* hook, float activeLo, float activeHi,
+			float activeLoCross, float activeHiCross);
 
 		bool IsNlsHook(const std::string& filename);
 		bool IsNlsHook(const ConfiguredShaderRule& rule);
@@ -138,5 +140,19 @@ namespace Vpv
 			std::string& missingReason);
 
 		void ReleaseVpNlsHook(const struct pl_hook*& cachedHook, std::string& cachedKey, std::string& missingReason);
+
+		// F-03: per-host VP-V NLS safe-fit latch, failed-signature reset, and PrepareNlsPipeline warm-up staging.
+		void RecordVpNlsSafeFitRetry(const void* hostKey, const struct pl_hook* vpNlsHook);
+		bool IsVpNlsSafeFitLatched(const void* hostKey);
+		bool HasFailedVpNlsSignature(const void* hostKey);
+		void ClearVpNlsSafeFit(const void* hostKey, pl_renderer renderer, pl_renderer processingRenderer);
+		void StageVpNlsShaderSourceForWarmup(
+			const void* hostKey,
+			std::string& billNlsShaderSource,
+			const ConfiguredShaderRule& nlsRule,
+			const std::map<std::string, std::string>& fixedParams,
+			const CustomHookChain::TemplateValues& templates,
+			bool (*readUserShader)(const std::string&, std::string&, std::string&, std::string&));
+		void RestoreBillNlsShaderSource(const void* hostKey, std::string& billNlsShaderSource);
 	}
 }

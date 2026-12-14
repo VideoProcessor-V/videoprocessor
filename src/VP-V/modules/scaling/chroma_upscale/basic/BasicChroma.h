@@ -120,6 +120,7 @@ namespace BasicChroma
 	inline bool SupportedFactor(int f) { return f == 1 || f == 2 || f == 4; }
 
 	inline int FloorDiv(int a, int b) { return ScalerPass::FixedQ14::FloorDiv(a, b); }   // b > 0
+	inline int CeilDiv(int a, int b) { return -FloorDiv(-a, b); }   // b > 0
 
 	// i0 and phase of luma pixel x for factor f and the quadrupled shift s4.
 	inline void Locate(int x, int f, int s4, int& i0, int& phase) { ScalerPass::FixedQ14::Locate(x, f, s4, i0, phase); }
@@ -179,14 +180,16 @@ namespace BasicChroma
 		return g;
 	}
 
-	// The active picture's rectangle on the chroma plane, outward rounded and clamped (as ChromaCfl.h).
-	inline Rect ChromaRect(const Rect& r, int fx, int fy, int cw, int ch)
+	// The active picture's rectangle on the chroma plane: siting-aware inward rounded on cropped edges in exact
+	// Q2 integer arithmetic (as ChromaCfl.h), while uncropped edges stay at 0 / cw, ch.
+	inline Rect ChromaRect(const Rect& r, int fx, int fy, int cw, int ch,
+		int s4x = 0, int s4y = 0, int lumaW = 0, int lumaH = 0)
 	{
 		Rect c;
-		c.x0 = (std::max)(0, (std::min)(cw, r.x0 / fx));
-		c.x1 = (std::max)(0, (std::min)(cw, (r.x1 + fx - 1) / fx));
-		c.y0 = (std::max)(0, (std::min)(ch, r.y0 / fy));
-		c.y1 = (std::max)(0, (std::min)(ch, (r.y1 + fy - 1) / fy));
+		c.x0 = (r.x0 <= 0) ? 0 : (std::max)(0, (std::min)(cw - 1, CeilDiv(4 * r.x0 + 2 - s4x - 2 * fx, 4 * fx)));
+		c.x1 = (lumaW > 0 && r.x1 >= lumaW) ? cw : (std::max)(c.x0 + 1, (std::min)(cw, FloorDiv(4 * r.x1 - 2 - s4x - 2 * fx, 4 * fx) + 1));
+		c.y0 = (r.y0 <= 0) ? 0 : (std::max)(0, (std::min)(ch - 1, CeilDiv(4 * r.y0 + 2 - s4y - 2 * fy, 4 * fy)));
+		c.y1 = (lumaH > 0 && r.y1 >= lumaH) ? ch : (std::max)(c.y0 + 1, (std::min)(ch, FloorDiv(4 * r.y1 - 2 - s4y - 2 * fy, 4 * fy) + 1));
 		if (c.Empty()) { c.x0 = 0; c.y0 = 0; c.x1 = cw; c.y1 = ch; }
 		return c;
 	}
@@ -204,7 +207,7 @@ namespace BasicChroma
 	{
 		const int cw = g.chromaW(), ch = g.chromaH();
 		const Rect lr = g.active.Empty() ? Rect{ 0, 0, g.lumaW, g.lumaH } : g.active;
-		const Rect cr = ChromaRect(lr, g.fx, g.fy, cw, ch);
+		const Rect cr = ChromaRect(lr, g.fx, g.fy, cw, ch, g.s4x, g.s4y, g.lumaW, g.lumaH);
 		ax.out = g.lumaW; ax.in = cw; ax.factor = g.fx; ax.s4 = g.s4x; ax.L = lr.x0; ax.R = lr.x1; ax.cL = cr.x0; ax.cR = cr.x1;
 		ay.out = g.lumaH; ay.in = ch; ay.factor = g.fy; ay.s4 = g.s4y; ay.L = lr.y0; ay.R = lr.y1; ay.cL = cr.y0; ay.cR = cr.y1;
 	}

@@ -124,10 +124,10 @@ float nls_catmull(float x)
 // active_range: the trusted active picture (lo, hi) along the warped axis,
 // normalised. Taps clamp to it, so a letterbox or pillarbox bar is never
 // blended into the picture edge; (0, 1) is the whole texture (no trim).
-vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
+void nls_active_bounds(vec2 pos, bvec2 warped, vec2 active_range, out ivec2 lim, out ivec2 hi)
 {
-    ivec2 hi = ivec2(HOOKED_size) - ivec2(1);
-    ivec2 lim = ivec2(0);
+    hi = ivec2(HOOKED_size) - ivec2(1);
+    lim = ivec2(0);
     // Whole-texel bounds of the active picture on the warped axis only,
     // applied when the mapped sample position lies inside the active picture
     // (so bars and bar subtitles stay untouched, while active-edge taps never
@@ -168,6 +168,13 @@ vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
             }
         }
     }
+}
+
+vec4 nls_sample(vec2 pos, vec2 slope, bvec2 warped, vec2 active_range)
+{
+    ivec2 lim;
+    ivec2 hi;
+    nls_active_bounds(pos, warped, active_range, lim, hi);
     vec2 c = pos * HOOKED_size - vec2(0.5);   // texel centres at whole numbers
     vec2 sc = clamp(slope, vec2(1.0), vec2(2.0));
     // An axis the map does not move: its own texel, no filtering.
@@ -229,16 +236,26 @@ vec4 hook()
     else
         sample_pos.x = mapped;
     sample_pos = clamp(sample_pos, vec2(0.0), vec2(1.0));
-    if (sampling < 0.5)
+    bool axis_moves = abs(effective_ratio - 1.0) > 1e-6;
+    bvec2 warped = bvec2(axis_moves && !vertical_warp, axis_moves && vertical_warp);
+    vec2 active_range = vec2(clamp(active_lo, 0.0, 1.0), clamp(active_hi, 0.0, 1.0));
+    if (sampling < 0.5) {
+        ivec2 lim;
+        ivec2 hi;
+        nls_active_bounds(sample_pos, warped, active_range, lim, hi);
+        vec2 min_pos = (vec2(lim) + vec2(0.5)) * HOOKED_pt;
+        vec2 max_pos = (vec2(hi) + vec2(0.5)) * HOOKED_pt;
+        if (warped.x)
+            sample_pos.x = clamp(sample_pos.x, min_pos.x, max_pos.x);
+        if (warped.y)
+            sample_pos.y = clamp(sample_pos.y, min_pos.y, max_pos.y);
         return HOOKED_tex(sample_pos);
+    }
 
     // The map's local slope over one output texel: above 1 it minifies.
     float pt = vertical_warp ? HOOKED_pt.y : HOOKED_pt.x;
     float slope = abs(
         nls_map(coordinate + 0.5 * pt, effective_ratio, curve, geometry, center_protection) -
         nls_map(coordinate - 0.5 * pt, effective_ratio, curve, geometry, center_protection)) / pt;
-    bool axis_moves = abs(effective_ratio - 1.0) > 1e-6;
-    return nls_sample(sample_pos, vec2(slope),
-        bvec2(axis_moves && !vertical_warp, axis_moves && vertical_warp),
-        vec2(clamp(active_lo, 0.0, 1.0), clamp(active_hi, 0.0, 1.0)));
+    return nls_sample(sample_pos, vec2(slope), warped, active_range);
 }

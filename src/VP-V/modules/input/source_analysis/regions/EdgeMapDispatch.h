@@ -91,7 +91,10 @@ namespace Vpv
 				{ pl_var_float("ad_a"), &domain.transfer.a, true },
 				{ pl_var_float("ad_b"), &domain.transfer.b, true },
 				{ pl_var_float("ad_g"), &domain.transfer.g, true } };
-			const std::string header = "#define AD_KW " + VpMeasure::LumaWeightsGlsl(domain) + "\n" + (hdrDecode ? "#define AD_HDR 1\n" : "")
+			const std::string lumaWeights = (picture->params.format && picture->params.format->num_components == 1)
+				? "vec3(1.0, 0.0, 0.0)"
+				: VpMeasure::LumaWeightsGlsl(domain);
+			const std::string header = "#define AD_KW " + lumaWeights + "\n" + (hdrDecode ? "#define AD_HDR 1\n" : "")
 				+ VpMeasure::MeasureLumaGlsl() + RegionEvidence::EdgeMapStageHeaderGlsl();
 			return DispatchEdgeMap(dispatch, header, desc, 2, vars, hdrDecode ? 5 : 1, picture->params.w, picture->params.h, why);
 		}
