@@ -1216,12 +1216,13 @@ public:
 					const ThreeBandPlanes prevB = DecomposeActiveBands(warpedPrev, ActiveRect::Full(cropW, cropH), nullptr);
 
 					std::vector<double> curM(nCells, 0.0), curH(nCells, 0.0), prvM(nCells, 0.0), prvH(nCells, 0.0);
+					std::vector<double> ownDiffM(nCells, 0.0), ownDiffH(nCells, 0.0);
 					for (int cy = 0; cy < ch; ++cy)
 					{
 						for (int cx = 0; cx < cw; ++cx)
 						{
 							const size_t cIdx = static_cast<size_t>(cy) * cw + cx;
-							double cm = 0.0, chE = 0.0, pm = 0.0, ph = 0.0;
+							double cm = 0.0, chE = 0.0, pm = 0.0, ph = 0.0, dmSum = 0.0, dhSum = 0.0;
 							size_t cnt = 0;
 							for (int y = cy * cellPx; y < (std::min)(cropH, (cy + 1) * cellPx); ++y)
 							{
@@ -1229,10 +1230,18 @@ public:
 								{
 									const size_t pix = static_cast<size_t>(y) * cropW + x;
 									if (!validPx[pix]) continue;
-									cm += recCleanBands[t].M.v[pix] * recCleanBands[t].M.v[pix];
-									chE += recCleanBands[t].H.v[pix] * recCleanBands[t].H.v[pix];
-									pm += prevB.M.v[pix] * prevB.M.v[pix];
-									ph += prevB.H.v[pix] * prevB.H.v[pix];
+									const double cMv = recCleanBands[t].M.v[pix];
+									const double cHv = recCleanBands[t].H.v[pix];
+									const double pMv = prevB.M.v[pix];
+									const double pHv = prevB.H.v[pix];
+									cm += cMv * cMv;
+									chE += cHv * cHv;
+									pm += pMv * pMv;
+									ph += pHv * pHv;
+									const double dM = cMv - pMv;
+									const double dH = cHv - pHv;
+									dmSum += dM * dM;
+									dhSum += dH * dH;
 									++cnt;
 								}
 							}
@@ -1241,6 +1250,7 @@ public:
 								const double inv = 1.0 / static_cast<double>(cnt);
 								curM[cIdx] = cm * inv; curH[cIdx] = chE * inv;
 								prvM[cIdx] = pm * inv; prvH[cIdx] = ph * inv;
+								ownDiffM[cIdx] = dmSum * inv; ownDiffH[cIdx] = dhSum * inv;
 							}
 						}
 					}
@@ -1250,7 +1260,9 @@ public:
 					asSum = MeasureAlignedSharpnessFromCellEnergies(
 						curM, curH, prvM, prvH, adjMv[t].vx, adjMv[t].vy, motTrust,
 						nullptr, &recRetainedGrainVar[t], clipBits,
-						nonBlockSummaries[t].exactCopyFracPrev1, nonBlockSummaries[t].exactCopyFracPrev2);
+						nonBlockSummaries[t].exactCopyFracPrev1, nonBlockSummaries[t].exactCopyFracPrev2,
+						nullptr, nullptr, nullptr, nullptr, nullptr, 0.0, false,
+						&ownDiffM, &ownDiffH, &recRetainedGrainVar[t - 1]);
 				}
 				const FrameRoleEvidence evAligned = sharpTracker.PushPairAndBuildEvidence(
 					static_cast<uint64_t>(t), asSum, nullptr, false, false, clipBits);
@@ -1345,7 +1357,7 @@ public:
 						cropW, cropH, recRetainedGrainVar[t].data(), 0.0, cellPx, clipBits);
 					FrameRoleEvidence evP4 = sharpTrackerP4.PushPairAndBuildEvidence(
 						static_cast<uint64_t>(t), asP4, nullptr, false, false, clipBits);
-					evP4.qualityScore = static_cast<double>(rolesAligned[t].score) / 65535.0;
+					evP4.qualityScore = static_cast<double>(rolesAligned[t].score);
 					evP4.alignedSharpnessScore = evP4.qualityScore;
 					evP4.hasAlignedSharpness = (t >= 1);
 					evP4.ApplyForensicSignals(fSig);

@@ -2444,6 +2444,310 @@ public:
 		Assert::IsTrue(psnrOut - psnrIn >= 1.2, L"RealTime L+M-only PSNR restoration must remain >= +1.2 dB");
 	}
 
+	BEGIN_TEST_METHOD_ATTRIBUTE(Phase2C_K2NoisyAnchorTieBreak_And_K1PooledHilbertCap_WithNegativeControls)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+	END_TEST_METHOD_ATTRIBUTE()
+	TEST_METHOD(Phase2C_K2NoisyAnchorTieBreak_And_K1PooledHilbertCap_WithNegativeControls)
+	{
+		using namespace TdV2;
+		using namespace TdV2::Gpu;
+		using namespace TdV2Pass4RedNs;
+
+		const int w = 64, h = 64;
+		const int cw = w / kCanonicalBlockPx;
+		const int ch = h / kCanonicalBlockPx;
+		const CellMotionField stillMv = CellMotionField::Uniform(cw, ch, 0.0, 0.0, 0.0, 0.0, RegionMotionClass::Still);
+
+		auto makeMidTexture = [&](double amp) -> TdV2Plane
+		{
+			TdV2Plane p(w, h, 0.0);
+			for (int y = 0; y < h; ++y)
+				for (int x = 0; x < w; ++x)
+					p.at(x, y) = 512.0 + amp * std::sin(0.45 * x) * std::cos(0.40 * y);
+			return p;
+		};
+		auto maxAbsDiff = [](const TdV2Plane& a, const TdV2Plane& b) -> double
+		{
+			double m = 0.0;
+			for (size_t i = 0; i < a.v.size(); ++i)
+				m = (std::max)(m, std::fabs(a.v[i] - b.v[i]));
+			return m;
+		};
+
+		WarpContext wctx;
+
+		// -----------------------------------------------------------------
+		// Part (a): K=2 symmetric cIvSeSq tie-break (min C_kk) + blurry-ref negative control
+		// -----------------------------------------------------------------
+		{
+			Config cfg = MakePreset(Preset::RealTime, Mode::On);
+			cfg.sourceBits = 10;
+			cfg.realTimeLmOnly = false;
+			cfg.enableA2eEmpiricalPrior = true;
+			cfg.enableEmpiricalBayesShrinkage = true;
+			cfg.enableAsymmetricBlindC = false;
+
+			ArenaGuard ag(wctx.gpu);
+			Assert::IsTrue(ag.arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(wctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+
+			const TdV2Plane cleanSig = makeMidTexture(40.0);
+			TdV2Plane noisyPrev(w, h, 0.0);
+			TdV2Plane cleanNext(w, h, 0.0);
+			std::mt19937 rngA(20261214u);
+			std::normal_distribution<double> nPrev(0.0, 22.0);
+			std::normal_distribution<double> nNext(0.0, 1.0);
+			for (size_t i = 0; i < cleanSig.v.size(); ++i)
+			{
+				const double e0 = nPrev(rngA);
+				noisyPrev.v[i] = cleanSig.v[i] + e0;
+				// Slight opposite-sign correlation so C_01 < 0 triggers betaBiPred > 0 while C_11 << C_00!
+				cleanNext.v[i] = cleanSig.v[i] - 0.15 * e0 + nNext(rngA);
+			}
+
+			FrameProcessInput inA{};
+			inA.seq = 1;
+			inA.receivedY = cleanSig;
+			inA.hasCleanSplit = true;
+			inA.cleanY = cleanSig;
+			inA.prevPeak.cleanPlane = &noisyPrev;
+			inA.prevPeak.motion = &stillMv;
+			inA.nextPeak.cleanPlane = &cleanNext;
+			inA.nextPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine cpuA(cfg);
+			const FrameProcessResult resCpuA = cpuA.ProcessFrame(inA);
+			LumaGpuGuard gpuA(wctx.gpu, cfg);
+			ag.arena.BeginFrame();
+			const GpuProcessResult resGpuA = gpuA.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inA, &ag.arena);
+			Assert::IsTrue(!resGpuA.outputY.Empty() && !resGpuA.scratchShort, L"Part (a): GPU ProcessFrame must succeed");
+
+			Assert::IsTrue(resCpuA.empiricalOwnError.valid, L"Part (a): CPU A2e prior must be valid");
+
+			// Measure true M-band C_00 (noisyPrev), C_11 (cleanNext), C_01 on the exact same inA frame:
+			// Rule 3 same-input negative control: naive k=0 selection (before min-C_kk tie-break) violates <= 1.25 * c11MeanM!
+			const ThreeBandPlanes curB = DecomposeActiveBands(cleanSig, ActiveRect::Full(w, h), nullptr);
+			const ThreeBandPlanes prvB = DecomposeActiveBands(noisyPrev, ActiveRect::Full(w, h), nullptr);
+			const ThreeBandPlanes nxtB = DecomposeActiveBands(cleanNext, ActiveRect::Full(w, h), nullptr);
+			double c00MeanM = 0.0, c11MeanM = 0.0, c01MeanM = 0.0, eCurMeanM = 0.0, ePrvMeanM = 0.0;
+			for (size_t i = 0; i < curB.M.v.size(); ++i)
+			{
+				const double d0 = curB.M.v[i] - prvB.M.v[i];
+				const double d1 = curB.M.v[i] - nxtB.M.v[i];
+				c00MeanM += d0 * d0;
+				c11MeanM += d1 * d1;
+				c01MeanM += d0 * d1;
+				eCurMeanM += curB.M.v[i] * curB.M.v[i];
+				ePrvMeanM += prvB.M.v[i] * prvB.M.v[i];
+			}
+			const double invN = 1.0 / static_cast<double>(curB.M.v.size());
+			c00MeanM *= invN; c11MeanM *= invN; c01MeanM *= invN; eCurMeanM *= invN; ePrvMeanM *= invN;
+			const double bandTransferM = ComputeBandWhiteNoiseGains().mid;
+			const double nEffMUnpooled = EffectiveSamplesForBand(1, 256.0);
+			const double naiveSe0 = SamplingVarianceOfCrossMoment(c00MeanM, c11MeanM, c01MeanM, nEffMUnpooled);
+			const double naiveSe1 = SamplingVarianceOfCrossMoment(c11MeanM, c00MeanM, c01MeanM, nEffMUnpooled);
+			Assert::AreEqual(naiveSe0, naiveSe1, 1e-12, L"Part (a) negative control: K=2 SamplingVarianceOfCrossMoment is symmetric");
+			const double naiveK0DeltaE = (std::max)(0.0,
+				EstimateEnergyDeficitC(ePrvMeanM, eCurMeanM, 0.0, bandTransferM, 1.0) -
+				ComputeNonSharperExcessRefNoise(eCurMeanM, ePrvMeanM, c00MeanM, 0.0, 1.0, nEffMUnpooled, 0.0));
+			const double naiveK0Est = (std::min)(c00MeanM, naiveK0DeltaE);
+			Assert::IsTrue(naiveK0Est > 1.25 * c11MeanM,
+				WMsg("Part (a) negative control: naive k=0 unpooled estimate must violate <= 1.25*c11 (naive=%.4f vs c11=%.4f)",
+					naiveK0Est, c11MeanM).c_str());
+
+			const double uM = resCpuA.empiricalOwnError.ForBandClass(1, 1);
+			Assert::IsTrue(uM <= 1.25 * c11MeanM,
+				WMsg("Part (a): K=2 min-C_kk tie-break must pick clean nextPeak (uM=%.4f vs c11=%.4f)", uM, c11MeanM).c_str());
+			const double diffA = maxAbsDiff(resCpuA.outputY, resGpuA.outputY);
+			Assert::IsTrue(diffA <= 1e-3,
+				WMsg("Part (a): CPU/GPU output parity must stay <= 1e-3 (got %.6f)", diffA).c_str());
+
+			// Negative control (blurry nextPeak has smaller C_11 than sharp prevPeak):
+			// !blurrierRef tier MUST win over min-C_kk so sharp prevPeak is NOT suppressed by blurry nextPeak!
+			const TdV2Plane sharpPrev = makeMidTexture(50.0);
+			const TdV2Plane midCur = makeMidTexture(30.0);    // |cur - prev| = 20
+			const TdV2Plane blurryNext = makeMidTexture(15.0); // |cur - next| = 15 < 20, but spatially blurrier!
+			FrameProcessInput inBlur{};
+			inBlur.seq = 1;
+			inBlur.receivedY = midCur;
+			inBlur.hasCleanSplit = true;
+			inBlur.cleanY = midCur;
+			inBlur.prevPeak.cleanPlane = &sharpPrev;
+			inBlur.prevPeak.motion = &stillMv;
+			inBlur.nextPeak.cleanPlane = &blurryNext;
+			inBlur.nextPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine cpuBlur(cfg);
+			const FrameProcessResult resCpuBlur = cpuBlur.ProcessFrame(inBlur);
+			LumaGpuGuard gpuBlur(wctx.gpu, cfg);
+			ag.arena.BeginFrame();
+			const GpuProcessResult resGpuBlur = gpuBlur.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inBlur, &ag.arena);
+			Assert::IsTrue(!resGpuBlur.outputY.Empty() && !resGpuBlur.scratchShort, L"Blurry-ref control: GPU ProcessFrame must succeed");
+			Assert::IsTrue(resCpuBlur.empiricalOwnError.valid, L"Blurry-ref control: A2e must be valid");
+			Assert::IsTrue(resCpuBlur.empiricalOwnError.ForBandClass(1, 1) > 1.0,
+				WMsg("Blurry-ref control: sharp prevPeak must win over blurry nextPeak (uM=%.4f)",
+					resCpuBlur.empiricalOwnError.ForBandClass(1, 1)).c_str());
+			const double diffBlur = maxAbsDiff(resCpuBlur.outputY, resGpuBlur.outputY);
+			Assert::IsTrue(diffBlur <= 1e-3,
+				WMsg("Blurry-ref control: CPU/GPU parity must stay <= 1e-3 (got %.6f)", diffBlur).c_str());
+		}
+
+		// -----------------------------------------------------------------
+		// Part (b): K=1 SNR=15 dB textured cell pooled cHilbert + blurred-valley positive control
+		// -----------------------------------------------------------------
+		{
+			Config cfg = MakePreset(Preset::RealTime, Mode::On);
+			cfg.sourceBits = 10;
+			cfg.realTimeLmOnly = false;
+			cfg.enableA2eEmpiricalPrior = true;
+			cfg.enableEmpiricalBayesShrinkage = true;
+			cfg.enableAsymmetricBlindC = false;
+
+			ArenaGuard ag(wctx.gpu);
+			Assert::IsTrue(ag.arena.Reserve(VpSkeleton::PlanArena(
+				TdV2GpuEngine::ArenaRequestsForConfig(wctx.gpu, w, h, cfg), VpSkeleton::Tier::T2)));
+
+			const TdV2Plane cleanSig = makeMidTexture(40.0);
+			const TdV2Plane heavyBlurCur = makeMidTexture(12.0);
+			TdV2Plane warmPrev = cleanSig;
+			TdV2Plane warmNext = cleanSig;
+			std::mt19937 rngB(20261215u);
+			std::normal_distribution<double> warmNoise(0.0, 0.5);
+			for (size_t i = 0; i < cleanSig.v.size(); ++i)
+			{
+				warmPrev.v[i] += warmNoise(rngB);
+				warmNext.v[i] += warmNoise(rngB);
+			}
+
+			// Measure M-band signal energy E_S and build exact SNR=15 dB noisy prevPeak (V_1 = E_S / 10^1.5).
+			const ThreeBandPlanes sigB = DecomposeActiveBands(cleanSig, ActiveRect::Full(w, h), nullptr);
+			double eSigM = 0.0;
+			for (double v : sigB.M.v) eSigM += v * v;
+			eSigM /= static_cast<double>(sigB.M.v.size());
+			const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+			const double targetVarM = eSigM / std::pow(10.0, 1.5); // 15 dB SNR in Band M
+			const double noiseSigmaFull = std::sqrt(targetVarM / gains.mid);
+			std::normal_distribution<double> snr15Noise(0.0, noiseSigmaFull);
+			TdV2Plane noisyPrev15(w, h, 0.0);
+			for (size_t i = 0; i < cleanSig.v.size(); ++i)
+				noisyPrev15.v[i] = cleanSig.v[i] + snr15Noise(rngB);
+
+			// Warm up A2e history with 1 damaged K=2 valley frame (high held U_prior_M >> targetVarM).
+			FrameProcessInput inWarm{};
+			inWarm.seq = 1;
+			inWarm.frameRole = QualityPattern::FrameRole::NonReference;
+			inWarm.receivedY = heavyBlurCur;
+			inWarm.hasCleanSplit = true;
+			inWarm.cleanY = heavyBlurCur;
+			inWarm.prevPeak.cleanPlane = &warmPrev;
+			inWarm.prevPeak.motion = &stillMv;
+			inWarm.nextPeak.cleanPlane = &warmNext;
+			inWarm.nextPeak.motion = &stillMv;
+
+			// Frame 2 (K=1): clean current frame + SNR=15 dB noisy prevPeak.
+			FrameProcessInput inK1{};
+			inK1.seq = 2;
+			inK1.frameRole = QualityPattern::FrameRole::NonReference;
+			inK1.receivedY = cleanSig;
+			inK1.hasCleanSplit = true;
+			inK1.cleanY = cleanSig;
+			inK1.prevPeak.cleanPlane = &noisyPrev15;
+			inK1.prevPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine cpuB(cfg);
+			(void)cpuB.ProcessFrame(inWarm);
+			const FrameProcessResult resCpuB = cpuB.ProcessFrame(inK1);
+
+			LumaGpuGuard gpuB(wctx.gpu, cfg);
+			ag.arena.BeginFrame();
+			(void)gpuB.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inWarm, &ag.arena);
+			ag.arena.BeginFrame();
+			const GpuProcessResult resGpuB = gpuB.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inK1, &ag.arena);
+			Assert::IsTrue(!resGpuB.outputY.Empty() && !resGpuB.scratchShort, L"Part (b): GPU ProcessFrame must succeed");
+
+			// Measure interior-cell M-band error transferred from noisyPrev15 into cleanSig.
+			const ThreeBandPlanes outB = DecomposeActiveBands(resCpuB.outputY, ActiveRect::Full(w, h), nullptr);
+			const ThreeBandPlanes refB = DecomposeActiveBands(noisyPrev15, ActiveRect::Full(w, h), nullptr);
+			double outErrM = 0.0, refErrM = 0.0, intCurEM = 0.0, intRefEM = 0.0;
+			size_t intCnt = 0;
+			for (int y = kCanonicalBlockPx; y < h - kCanonicalBlockPx; ++y)
+			{
+				for (int x = kCanonicalBlockPx; x < w - kCanonicalBlockPx; ++x)
+				{
+					const double cs = sigB.M.at(x, y);
+					const double rs = refB.M.at(x, y);
+					const double eo = outB.M.at(x, y) - cs;
+					const double er = rs - cs;
+					outErrM += eo * eo;
+					refErrM += er * er;
+					intCurEM += cs * cs;
+					intRefEM += rs * rs;
+					++intCnt;
+				}
+			}
+			// Rule 3 same-input negative control: pre-fix unpooled 1x1 nEffOwn (~40.74) on inK1's exact interior cells
+			// leaves cHilbOwn / c00 high enough that naive transfer ratio (cHilbOwn / c00)^2 violates <= 0.55 (> 0.75)!
+			const double invInt = 1.0 / static_cast<double>(intCnt);
+			const double intC00M = refErrM * invInt;
+			const double qFloorM10 = (DepthScale(10) * DepthScale(10) / 12.0) * gains.mid;
+			const double nEffOwnM = EffectiveSamplesForBand(1, 256.0);
+			const double naiveCHilbOwn = ComputeHilbertInnerProductCap(
+				intCurEM * invInt, intRefEM * invInt, intC00M, intC00M, 0.0, 1.0, nEffOwnM, qFloorM10);
+			const double naiveTransferRatio = (naiveCHilbOwn / (std::max)(1e-12, intC00M)) *
+				(naiveCHilbOwn / (std::max)(1e-12, intC00M));
+			Assert::IsTrue(naiveTransferRatio > 0.75,
+				WMsg("Part (b) negative control: unpooled 1x1 nEffOwn must violate <= 0.55 cap on inK1 (naive=%.4f)",
+					naiveTransferRatio).c_str());
+
+			const double noiseTransferRatio = outErrM / (std::max)(1e-12, refErrM);
+			// Post-fix 3x3 pooled nEffPool (~366.7) tightens 2*sePol by 3x -> noiseTransferRatio <= 0.55!
+			Assert::IsTrue(noiseTransferRatio <= 0.55,
+				WMsg("Part (b): pooled K=1 cHilbert must throttle SNR=15 dB noise transfer <= 0.55 (got %.4f)", noiseTransferRatio).c_str());
+			const double diffB = maxAbsDiff(resCpuB.outputY, resGpuB.outputY);
+			Assert::IsTrue(diffB <= 1e-3,
+				WMsg("Part (b): CPU/GPU parity on K=1 SNR=15 dB must stay <= 1e-3 (got %.6f)", diffB).c_str());
+
+			// Positive control: blurred valley (cur = 0.5*S, clean prevPeak = S) on K=1 must STILL recover >= +2.0 dB!
+			const TdV2Plane valleyCur = makeMidTexture(20.0);
+			FrameProcessInput inVal{};
+			inVal.seq = 2;
+			inVal.frameRole = QualityPattern::FrameRole::NonReference;
+			inVal.receivedY = valleyCur;
+			inVal.hasCleanSplit = true;
+			inVal.cleanY = valleyCur;
+			inVal.prevPeak.cleanPlane = &warmPrev;
+			inVal.prevPeak.motion = &stillMv;
+
+			TdV2ReferenceEngine cpuVal(cfg);
+			(void)cpuVal.ProcessFrame(inWarm);
+			const FrameProcessResult resCpuVal = cpuVal.ProcessFrame(inVal);
+
+			LumaGpuGuard gpuVal(wctx.gpu, cfg);
+			ag.arena.BeginFrame();
+			(void)gpuVal.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inWarm, &ag.arena);
+			ag.arena.BeginFrame();
+			const GpuProcessResult resGpuVal = gpuVal.eng.ProcessFrame(wctx.gpu, wctx.dispatch, inVal, &ag.arena);
+			Assert::IsTrue(!resGpuVal.outputY.Empty() && !resGpuVal.scratchShort, L"Part (b) positive control: GPU ProcessFrame must succeed");
+
+			double mseValIn = 0.0, mseValOut = 0.0;
+			for (size_t i = 0; i < cleanSig.v.size(); ++i)
+			{
+				const double di = valleyCur.v[i] - cleanSig.v[i];
+				const double do_ = resCpuVal.outputY.v[i] - cleanSig.v[i];
+				mseValIn += di * di;
+				mseValOut += do_ * do_;
+			}
+			double psnrValIn = 0.0, psnrValOut = 0.0;
+			ComputePsnrDb(mseValIn / cleanSig.v.size(), 1023.0, psnrValIn);
+			ComputePsnrDb(mseValOut / cleanSig.v.size(), 1023.0, psnrValOut);
+			Assert::IsTrue(psnrValOut - psnrValIn >= 2.0,
+				WMsg("Part (b) positive control: K=1 blurred valley must still recover >= +2.0 dB (got %+.3f dB)", psnrValOut - psnrValIn).c_str());
+			const double diffVal = maxAbsDiff(resCpuVal.outputY, resGpuVal.outputY);
+			Assert::IsTrue(diffVal <= 1e-3,
+				WMsg("Part (b) positive control: CPU/GPU parity must stay <= 1e-3 (got %.6f)", diffVal).c_str());
+		}
+	}
+
 };
 
 } // namespace Tests
