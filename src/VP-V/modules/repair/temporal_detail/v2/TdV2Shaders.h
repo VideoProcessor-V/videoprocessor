@@ -69,6 +69,12 @@ namespace Shaders
 	extern const char* const kPass1WarpAndGatePart2;
 	const std::string& CachedPass1WarpAndGateBody();
 
+	// ---- PASS 1B+1C FUSED (Phase 2B F5): Warp + G_fine + 2x2 Area Downsample in ONE 16x16 WG Pass ----
+	extern const char* const kPass1WarpFineDownHeader;
+	extern const char* const kPass1WarpFineDownPart1;
+	extern const char* const kPass1WarpFineDownPart2;
+	const std::string& CachedPass1WarpFineDownBody();
+
 	// ---- PASS 1C (Reference): LDS-Tiled Single-Loop Separable Blurs (Speedup 1 — Bit-Exact FP32) ----
 	extern const char* const kPass1BandHHeader;
 	extern const char* const kPass1BandH;
@@ -189,6 +195,7 @@ namespace Shaders
 	// ---- PASS 1-WARP-BANDS (Pillar-2 Speedup #3 / BLOCKER-1): TRUE Pre-Warp 3-Frame Band Ring Warp ----
 	extern const char* const kPass1WarpBands;
 	extern const char* const kPass1WarpHalfLD3;
+	const std::string& CachedPass1WarpBandsBody();
 
 	// ---- PASS 1-ANC-FUSED (Pillar-2 Speedup #5): Fused Held-Out Structure Check + Real kDrift Audit in ONE Dispatch ----
 	extern const char* const kPassAnchorAuditFusedTail;

@@ -100,8 +100,11 @@ namespace TdV2
 		const uint8_t fullTier = DeclaredFullTierForMode();
 		const TdTier effectiveTier = ResolveEffectiveOverloadTier(demand, fullTier);
 
+		if (std::isfinite(sourceRateHz) && sourceRateHz > 0.0)
+			lastSourceHz_ = sourceRateHz;
 		Config cfg = lastConfig_;
 		cfg.sourceBits = resolvedBits;
+		cfg.sourceHz = lastSourceHz_;
 		(void)ApplyTierToConfig(cfg, effectiveTier, &standIns_);
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);
@@ -510,6 +513,7 @@ namespace TdV2
 		ResolveTdPlaneCodeDomain(srcY, source.repr.bits, resolvedBits, cuY);
 		Config cfg = lastConfig_;
 		cfg.sourceBits = resolvedBits;
+		cfg.sourceHz = lastSourceHz_;
 		const TierSpec tierSpec = ApplyTierToConfig(cfg, effectiveTier, &standIns_);
 		gpu_->lumaEngine.SetConfig(cfg);
 		gpu_->chromaEngine.SetConfig(cfg);

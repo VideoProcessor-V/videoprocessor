@@ -965,6 +965,736 @@ imageStore(ref_flags_out, p, vec4(float(newPacked) / 65535.0, 0.0, 0.0, 0.0));
 		return kBody;
 	}
 
+	// ---- PASS 1B+1C FUSED (Phase 2B F5): 30x31 Raw + 22x23 Warped LDS Warp + G_fine + 2x2 Downsample ----
+	// Dispatch: ceil(TD_W / 16) x ceil(TD_H / 16), group 16x16. LDS: 7,408 B <= 8,192 B (max occupancy on GA107).
+	// Eliminates warpedVal DRAM write+read and -K full-4K p1_cur_fine_down dispatches; L1 fallback when MV > +-2.5 px.
+	extern const char* const kPass1WarpFineDownHeader = R"GLSL(
+shared float td_wfd_raw[30][31];
+shared float td_wfd_w[16 + 2 * TD_RAD_FINE][16 + 2 * TD_RAD_FINE + 1];
+shared float td_wfd_h[16 + 2 * TD_RAD_FINE][17];
+shared uint td_wfd_any_bad;
+shared float td_wfd_mvx[9];
+shared float td_wfd_mvy[9];
+shared uint td_wfd_mvok[9];
+shared int td_wfd_mvcls[9];
+shared int td_wfd_tbase[4];
+shared uint td_wfd_lds_flags;
+
+float td_wfd_fetch_cur_fallback(ivec2 gq)
+{
+    float v = (u_same_ref_cur > 0.5) ? texelFetch(ref_clean, gq, 0).x : texelFetch(cur_clean, gq, 0).x;
+    return td_is_bad(v) ? 0.0 : td_in_code(v);
+}
+
+float td_wfd_fetch_active_safe(ivec2 qLocal, ivec4 activeRect, out bool isBad)
+{
+    ivec2 sz = activeRect.zw - activeRect.xy;
+    ivec2 gq = activeRect.xy + clamp(qLocal, ivec2(0), sz - ivec2(1));
+    float rawV = texelFetch(ref_clean, gq, 0).x;
+    if (td_is_bad(rawV))
+    {
+        isBad = true;
+        float fb = td_wfd_fetch_cur_fallback(gq);
+        return td_is_bad(fb) ? 0.0 : fb;
+    }
+    isBad = false;
+#if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
+    return rawV * u_ref_code_scale;
+#else
+    return rawV;
+#endif
+}
+
+float td_wfd_bilinear_active(vec2 sLocal, ivec4 activeRect, out bool anyBad)
+{
+    ivec2 sz = activeRect.zw - activeRect.xy;
+    vec2 cl = clamp(sLocal, vec2(0.0), vec2(float(sz.x - 1), float(sz.y - 1)));
+    ivec2 i0 = ivec2(floor(cl));
+    ivec2 i1 = min(sz - ivec2(1), i0 + ivec2(1));
+    vec2 f = cl - vec2(i0);
+    bool b00 = false, b10 = false, b01 = false, b11 = false;
+    float v00 = td_wfd_fetch_active_safe(ivec2(i0.x, i0.y), activeRect, b00);
+    float v10 = td_wfd_fetch_active_safe(ivec2(i1.x, i0.y), activeRect, b10);
+    float v01 = td_wfd_fetch_active_safe(ivec2(i0.x, i1.y), activeRect, b01);
+    float v11 = td_wfd_fetch_active_safe(ivec2(i1.x, i1.y), activeRect, b11);
+    anyBad = b00 || b10 || b01 || b11;
+    float top = v00 + (v10 - v00) * f.x;
+    float bot = v01 + (v11 - v01) * f.x;
+    return top * (1.0 - f.y) + bot * f.y;
+}
+
+void td_wfd_sample_direct(vec2 sLocal, ivec4 activeRect, ivec2 p, out float outVal, out int outFlags)
+{
+    ivec2 sz = activeRect.zw - activeRect.xy;
+    outFlags = 0;
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    if (sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
+        sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
+    {
+        bool anyBad = false;
+        float bVal = td_wfd_bilinear_active(sLocal, activeRect, anyBad);
+        bool isBorder = !(sLocal.x >= 1.0 && sLocal.y >= 1.0 && sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0);
+        int bBit = isBorder ? 2 : 0;
+        if (td_is_bad(bVal))
+        {
+            outVal = td_wfd_fetch_cur_fallback(p);
+            outFlags = bBit | 4;
+        }
+        else
+        {
+            outVal = bVal;
+            outFlags = bBit | (anyBad ? 4 : 1);
+        }
+    }
+    else
+    {
+        bool anyBad = false;
+        float bVal = td_wfd_bilinear_active(sLocal, activeRect, anyBad);
+        outVal = td_is_bad(bVal) ? td_wfd_fetch_cur_fallback(p) : bVal;
+        outFlags = (anyBad || td_is_bad(bVal)) ? 4 : 0;
+    }
+#else
+    if (sLocal.x >= 1.0 && sLocal.y >= 1.0 &&
+        sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0)
+    {
+        ivec2 i0 = ivec2(floor(sLocal));
+        vec4 wx = td_cubic_weights(sLocal.x - float(i0.x));
+        vec4 wy = td_cubic_weights(sLocal.y - float(i0.y));
+        bool anyBad = false;
+        float acc = 0.0;
+        for (int j = 0; j < 4; ++j)
+        {
+            float row = 0.0;
+            for (int i = 0; i < 4; ++i)
+            {
+                bool badTap = false;
+                float tap = td_wfd_fetch_active_safe(ivec2(i0.x - 1 + i, i0.y - 1 + j), activeRect, badTap);
+                anyBad = anyBad || badTap;
+                row += wx[i] * tap;
+            }
+            acc += wy[j] * row;
+        }
+        if (td_is_bad(acc))
+        {
+            outVal = td_wfd_fetch_cur_fallback(p);
+            outFlags = 4;
+        }
+        else
+        {
+            outVal = acc;
+            outFlags = anyBad ? 4 : 1;
+        }
+    }
+    else if (sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
+             sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
+    {
+        bool anyBad = false;
+        float bVal = td_wfd_bilinear_active(sLocal, activeRect, anyBad);
+        if (td_is_bad(bVal))
+        {
+            outVal = td_wfd_fetch_cur_fallback(p);
+            outFlags = 2 | 4;
+        }
+        else
+        {
+            outVal = bVal;
+            outFlags = 2 | (anyBad ? 4 : 1);
+        }
+    }
+    else
+    {
+        bool anyBad = false;
+        float bVal = td_wfd_bilinear_active(sLocal, activeRect, anyBad);
+        outVal = td_is_bad(bVal) ? td_wfd_fetch_cur_fallback(p) : bVal;
+        outFlags = (anyBad || td_is_bad(bVal)) ? 4 : 0;
+    }
+#endif
+}
+)GLSL";
+
+	extern const char* const kPass1WarpFineDownPart1 = R"GLSL(
+int wgX = int(gl_WorkGroupID.x);
+int wgY = int(gl_WorkGroupID.y);
+int baseX = wgX * 16;
+int baseY = wgY * 16;
+int lx = int(gl_LocalInvocationID.x);
+int ly = int(gl_LocalInvocationID.y);
+int tid = ly * 16 + lx;
+ivec2 p = ivec2(baseX + lx, baseY + ly);
+
+int ax0 = int(round(u_ax0));
+int ay0 = int(round(u_ay0));
+int ax1 = int(round(u_ax1));
+int ay1 = int(round(u_ay1));
+int hax0 = int(round(u_hax0));
+int hay0 = int(round(u_hay0));
+int hax1 = int(round(u_hax1));
+int hay1 = int(round(u_hay1));
+ivec4 activeRect = ivec4(ax0, ay0, ax1, ay1);
+bool validRect = (ax1 > ax0) && (ay1 > ay0);
+bool validHalf = (hax1 > hax0) && (hay1 > hay0);
+int xMin = ax0;
+int xMax = max(ax0, ax1 - 1);
+int yMin = ay0;
+int yMax = max(ay0, ay1 - 1);
+int refIdx = int(round(u_ref_idx));
+int motionSlot = clamp(int(round(u_motion_slot)), 0, 2);
+bool flagsClear = (u_flags_clear > 0.5);
+bool useH = (u_use_homography > 0.5);
+bool smoothWarp = (u_enable_smooth_warp > 0.5);
+
+#if defined(TD_PHASE_A_EARLY_OUT) && TD_PHASE_A_EARLY_OUT
+if (!validRect || (baseX + 15 < ax0) || (baseX >= ax1) || (baseY + 15 < ay0) || (baseY >= ay1))
+{
+    if (lx < 8 && ly < 8)
+    {
+        ivec2 hp = ivec2(wgX * 8 + lx, wgY * 8 + ly);
+        if (hp.x < TD_HALF_W && hp.y < TD_HALF_H)
+            imageStore(half_area_out, hp, vec4(td_pack_band_l(0.0), 0.0, 0.0, 0.0));
+    }
+    if (p.x < TD_W && p.y < TD_H)
+    {
+        uint prevP = flagsClear ? 0u : uint(round(texelFetch(ref_flags_in, p, 0).x * 65535.0));
+        uint np = td_pack_ref_flags(prevP, refIdx, 0);
+        imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(0.0)), 0.0, 0.0));
+        imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
+    }
+    return;
+}
+#endif
+
+int wgCx = min(TD_CW - 1, wgX);
+int wgCy = min(TD_CH - 1, wgY);
+bool canCache3x3 = (TD_CELL_PX == 16) && validRect;
+if (canCache3x3 && tid < 9)
+{
+    int ddy = (tid / 3) - 1;
+    int ddx = (tid % 3) - 1;
+    int ncx = clamp(wgCx + ddx, 0, TD_CW - 1);
+    int ncy = clamp(wgCy + ddy, 0, TD_CH - 1);
+    vec2 nmv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + ncx, ncy), 0).xy;
+    vec2 nmm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + ncx, ncy), 0).xy;
+    bool nVal = (nmm.y >= 0.5);
+    bool nFin = (!td_is_bad(nmv.x)) && (!td_is_bad(nmv.y));
+    td_wfd_mvx[tid] = (nVal && nFin) ? nmv.x : 0.0;
+    td_wfd_mvy[tid] = (nVal && nFin) ? nmv.y : 0.0;
+    td_wfd_mvok[tid] = (nVal ? 1u : 0u) | (nFin ? 2u : 0u);
+    td_wfd_mvcls[tid] = int(round(nmm.x));
+}
+memoryBarrierShared();
+barrier();
+
+if (tid == 0)
+{
+    uint ldsFl = 0u;
+    int tbX = 0, tbY = 0, tW = 30, tH = 30;
+    if (canCache3x3)
+    {
+        float minVx = 1e30, minVy = 1e30, maxVx = -1e30, maxVy = -1e30;
+        int okCnt = 0;
+        bool anyCamH = false;
+        for (int q = 0; q < 9; ++q)
+        {
+            if (useH && td_wfd_mvcls[q] == TD_CLS_CAMERA)
+                anyCamH = true;
+            if ((td_wfd_mvok[q] & 3u) == 3u)
+            {
+                float vx = td_wfd_mvx[q];
+                float vy = td_wfd_mvy[q];
+                minVx = min(minVx, vx);
+                minVy = min(minVy, vy);
+                maxVx = max(maxVx, vx);
+                maxVy = max(maxVy, vy);
+                okCnt += 1;
+            }
+        }
+        int hMinX = clamp(baseX - TD_RAD_FINE, xMin, xMax) - ax0;
+        int hMaxX = clamp(baseX + 15 + TD_RAD_FINE, xMin, xMax) - ax0;
+        int hMinY = clamp(baseY - TD_RAD_FINE, yMin, yMax) - ay0;
+        int hMaxY = clamp(baseY + 15 + TD_RAD_FINE, yMin, yMax) - ay0;
+        if (!anyCamH && okCnt > 0 && abs(minVx) <= float(TD_W) && abs(maxVx) <= float(TD_W) &&
+            abs(minVy) <= float(TD_H) && abs(maxVy) <= float(TD_H))
+        {
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+            tbX = int(floor(float(hMinX) + minVx));
+            tbY = int(floor(float(hMinY) + minVy));
+            int mxX = int(floor(float(hMaxX) + maxVx)) + 1;
+            int mxY = int(floor(float(hMaxY) + maxVy)) + 1;
+#else
+            tbX = int(floor(float(hMinX) + minVx)) - 1;
+            tbY = int(floor(float(hMinY) + minVy)) - 1;
+            int mxX = int(floor(float(hMaxX) + maxVx)) + 2;
+            int mxY = int(floor(float(hMaxY) + maxVy)) + 2;
+#endif
+            int reqW = mxX - tbX + 1;
+            int reqH = mxY - tbY + 1;
+            if (reqW > 0 && reqW <= 30 && reqH > 0 && reqH <= 30)
+            {
+                tW = reqW; tH = reqH; ldsFl |= 1u;
+            }
+            else if ((td_wfd_mvok[4] & 3u) == 3u && abs(td_wfd_mvx[4]) <= float(TD_W) && abs(td_wfd_mvy[4]) <= float(TD_H))
+            {
+                // Motion deviates > +-2.5 px across 3x3: center 30x30 raw LDS on center cell MV; outliers use L1 fallback!
+                tbX = int(floor(float(hMinX) + td_wfd_mvx[4])) - 3;
+                tbY = int(floor(float(hMinY) + td_wfd_mvy[4])) - 3;
+                tW = 30; tH = 30; ldsFl |= 1u;
+            }
+            if (okCnt == 9 && minVx == maxVx && minVy == maxVy)
+            {
+                ldsFl |= 2u;
+                // Workgroup-uniform interior fast path (bit 2): entire 22x22 halo strictly inside activeRect,
+                // warped halo strictly inside interior [1, sz-2), and tap footprint strictly inside td_wfd_raw!
+                int rF0 = TD_RAD_FINE;
+                if (baseX - rF0 >= ax0 && baseX + 15 + rF0 < ax1 &&
+                    baseY - rF0 >= ay0 && baseY + 15 + rF0 < ay1 &&
+                    (ldsFl & 1u) != 0u)
+                {
+                    float sMinX = float(hMinX) + minVx;
+                    float sMaxX = float(hMaxX) + minVx;
+                    float sMinY = float(hMinY) + minVy;
+                    float sMaxY = float(hMaxY) + minVy;
+                    int szX = ax1 - ax0;
+                    int szY = ay1 - ay0;
+                    if (sMinX >= 1.0 && sMinY >= 1.0 &&
+                        sMaxX < float(szX) - 2.0 && sMaxY < float(szY) - 2.0)
+                    {
+                        int iMinX = int(floor(sMinX));
+                        int iMinY = int(floor(sMinY));
+                        int iMaxX = int(floor(sMaxX));
+                        int iMaxY = int(floor(sMaxY));
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+                        int rMinX = iMinX - tbX;
+                        int rMinY = iMinY - tbY;
+                        int rMaxX = iMaxX + 1 - tbX;
+                        int rMaxY = iMaxY + 1 - tbY;
+#else
+                        int rMinX = (iMinX - 1) - tbX;
+                        int rMinY = (iMinY - 1) - tbY;
+                        int rMaxX = (iMaxX + 2) - tbX;
+                        int rMaxY = (iMaxY + 2) - tbY;
+#endif
+                        if (rMinX >= 0 && rMinY >= 0 && rMaxX < tW && rMaxY < tH)
+                            ldsFl |= 4u;
+                    }
+                }
+            }
+        }
+    }
+    td_wfd_tbase[0] = tbX;
+    td_wfd_tbase[1] = tbY;
+    td_wfd_tbase[2] = tW;
+    td_wfd_tbase[3] = tH;
+    td_wfd_lds_flags = ldsFl;
+    td_wfd_any_bad = 0u;
+}
+memoryBarrierShared();
+barrier();
+
+uint ldsFlags = td_wfd_lds_flags;
+bool useLds = ((ldsFlags & 1u) != 0u);
+bool allSameMv = ((ldsFlags & 2u) != 0u);
+int tileBaseX = td_wfd_tbase[0];
+int tileBaseY = td_wfd_tbase[1];
+int tileW = td_wfd_tbase[2];
+int tileH = td_wfd_tbase[3];
+ivec2 sz = activeRect.zw - activeRect.xy;
+if (useLds)
+{
+    int rawN = tileW * tileH;
+    for (int idx = tid; idx < rawN; idx += 256)
+    {
+        int ry = idx / tileW;
+        int rx = idx - ry * tileW;
+        ivec2 gq = activeRect.xy + clamp(ivec2(tileBaseX + rx, tileBaseY + ry), ivec2(0), sz - ivec2(1));
+        float rawV = texelFetch(ref_clean, gq, 0).x;
+        if (td_is_bad(rawV))
+        {
+            atomicOr(td_wfd_any_bad, 1u);
+            td_wfd_raw[ry][rx] = 0.0;
+        }
+        else
+        {
+#if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
+            td_wfd_raw[ry][rx] = rawV * u_ref_code_scale;
+#else
+            td_wfd_raw[ry][rx] = rawV;
+#endif
+        }
+    }
+}
+memoryBarrierShared();
+barrier();
+
+bool ldsClean = useLds && (td_wfd_any_bad == 0u);
+bool fastUniformLds = ldsClean && ((ldsFlags & 4u) != 0u);
+int tileDim = 16 + 2 * TD_RAD_FINE;
+int tileN = tileDim * tileDim;
+)GLSL";
+
+	static const char* const kPass1WarpFineDownPart1b = R"GLSL(
+if (fastUniformLds)
+{
+    // Workgroup-uniform interior LDS fast path: uniform fractional weights + unrolled 2-step fill (zero branches/loop!).
+    vec2 mv0 = vec2(td_wfd_mvx[4], td_wfd_mvy[4]);
+    float s0x = float(baseX - TD_RAD_FINE - ax0) + mv0.x;
+    float s0y = float(baseY - TD_RAD_FINE - ay0) + mv0.y;
+    int i0x = int(floor(s0x));
+    int i0y = int(floor(s0y));
+    float fxU = s0x - float(i0x);
+    float fyU = s0y - float(i0y);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+    int offX = i0x - tileBaseX;
+    int offY = i0y - tileBaseY;
+    float w00 = (1.0 - fxU) * (1.0 - fyU);
+    float w10 = fxU * (1.0 - fyU);
+    float w01 = (1.0 - fxU) * fyU;
+    float w11 = fxU * fyU;
+    {
+        int ty0 = tid / tileDim;
+        int tx0 = tid - ty0 * tileDim;
+        int rx0 = tx0 + offX;
+        int ry0 = ty0 + offY;
+        td_wfd_w[ty0][tx0] = w00 * td_wfd_raw[ry0][rx0] + w10 * td_wfd_raw[ry0][rx0 + 1] +
+                             w01 * td_wfd_raw[ry0 + 1][rx0] + w11 * td_wfd_raw[ry0 + 1][rx0 + 1];
+    }
+    int idx1 = tid + 256;
+    if (idx1 < tileN)
+    {
+        int ty1 = idx1 / tileDim;
+        int tx1 = idx1 - ty1 * tileDim;
+        int rx1 = tx1 + offX;
+        int ry1 = ty1 + offY;
+        td_wfd_w[ty1][tx1] = w00 * td_wfd_raw[ry1][rx1] + w10 * td_wfd_raw[ry1][rx1 + 1] +
+                             w01 * td_wfd_raw[ry1 + 1][rx1] + w11 * td_wfd_raw[ry1 + 1][rx1 + 1];
+    }
+#else
+    int offX = (i0x - 1) - tileBaseX;
+    int offY = (i0y - 1) - tileBaseY;
+    vec4 wxU = td_cubic_weights(fxU);
+    vec4 wyU = td_cubic_weights(fyU);
+    for (int idx = tid; idx < tileN; idx += 256)
+    {
+        int ty0 = idx / tileDim;
+        int tx0 = idx - ty0 * tileDim;
+        int rx0 = tx0 + offX;
+        int ry0 = ty0 + offY;
+        float r0 = wxU.x * td_wfd_raw[ry0    ][rx0] + wxU.y * td_wfd_raw[ry0    ][rx0 + 1] + wxU.z * td_wfd_raw[ry0    ][rx0 + 2] + wxU.w * td_wfd_raw[ry0    ][rx0 + 3];
+        float r1 = wxU.x * td_wfd_raw[ry0 + 1][rx0] + wxU.y * td_wfd_raw[ry0 + 1][rx0 + 1] + wxU.z * td_wfd_raw[ry0 + 1][rx0 + 2] + wxU.w * td_wfd_raw[ry0 + 1][rx0 + 3];
+        float r2 = wxU.x * td_wfd_raw[ry0 + 2][rx0] + wxU.y * td_wfd_raw[ry0 + 2][rx0 + 1] + wxU.z * td_wfd_raw[ry0 + 2][rx0 + 2] + wxU.w * td_wfd_raw[ry0 + 2][rx0 + 3];
+        float r3 = wxU.x * td_wfd_raw[ry0 + 3][rx0] + wxU.y * td_wfd_raw[ry0 + 3][rx0 + 1] + wxU.z * td_wfd_raw[ry0 + 3][rx0 + 2] + wxU.w * td_wfd_raw[ry0 + 3][rx0 + 3];
+        td_wfd_w[ty0][tx0] = wyU.x * r0 + wyU.y * r1 + wyU.z * r2 + wyU.w * r3;
+    }
+#endif
+    uint prevP = flagsClear ? 0u : uint(round(texelFetch(ref_flags_in, p, 0).x * 65535.0));
+    uint np = td_pack_ref_flags(prevP, refIdx, 1);
+    imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
+}
+else
+for (int idx = tid; idx < tileN; idx += 256)
+{
+    int ty = idx / tileDim;
+    int tx = idx - ty * tileDim;
+    int gx = baseX - TD_RAD_FINE + tx;
+    int gy = baseY - TD_RAD_FINE + ty;
+    int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
+    int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
+    ivec2 sp = ivec2(sx, sy);
+
+    bool isInner = (tx >= TD_RAD_FINE && tx < TD_RAD_FINE + 16 && ty >= TD_RAD_FINE && ty < TD_RAD_FINE + 16);
+    ivec2 qp = ivec2(gx, gy);
+    bool innerInBounds = isInner && (qp.x < TD_W && qp.y < TD_H);
+    bool innerInActive = innerInBounds && validRect && (qp.x >= ax0 && qp.x < ax1 && qp.y >= ay0 && qp.y < ay1);
+
+    float outVal = 0.0;
+    int outFlags = 0;
+    int extraBad = 0;
+    bool mvValid = false;
+    bool mvBad = false;
+    bool hBad = false;
+
+    if (validRect)
+    {
+        int spCx = min(TD_CW - 1, sp.x / TD_CELL_PX);
+        int spCy = min(TD_CH - 1, sp.y / TD_CELL_PX);
+        vec2 mv = vec2(0.0);
+        int mvCls = 0;
+        if (canCache3x3 && spCx >= wgCx - 1 && spCx <= wgCx + 1 && spCy >= wgCy - 1 && spCy <= wgCy + 1)
+        {
+            int ci = (spCy - wgCy + 1) * 3 + (spCx - wgCx + 1);
+            uint okb = td_wfd_mvok[ci];
+            mvValid = ((okb & 1u) != 0u);
+            mvBad = mvValid && ((okb & 2u) == 0u);
+            mv = vec2(td_wfd_mvx[ci], td_wfd_mvy[ci]);
+            mvCls = td_wfd_mvcls[ci];
+        }
+        else
+        {
+            mv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + spCx, spCy), 0).xy;
+            vec2 pm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + spCx, spCy), 0).xy;
+            mvCls = int(round(pm.x));
+            mvValid = (pm.y >= 0.5);
+            mvBad = mvValid && (td_is_bad(mv.x) || td_is_bad(mv.y));
+        }
+
+        int plx = sp.x - ax0;
+        int ply = sp.y - ay0;
+        if (innerInActive && !(ldsClean && plx >= tileBaseX && plx < tileBaseX + tileW && ply >= tileBaseY && ply < tileBaseY + tileH))
+        {
+            float selfRef = texelFetch(ref_clean, qp, 0).x;
+            extraBad = td_is_bad(selfRef) ? 4 : 0;
+        }
+
+        if (!mvValid)
+        {
+            outVal = td_wfd_fetch_cur_fallback(sp);
+            outFlags = 0;
+        }
+        else if (useH && mvCls == TD_CLS_CAMERA)
+        {
+            float pxF = float(sp.x);
+            float pyF = float(sp.y);
+            float hw = u_h6 * pxF + u_h7 * pyF + u_h8;
+            float hsx = (abs(hw) > TD_HOMOGRAPHY_W_FLOOR) ? ((u_h0 * pxF + u_h1 * pyF + u_h2) / hw) : 0.0;
+            float hsy = (abs(hw) > TD_HOMOGRAPHY_W_FLOOR) ? ((u_h3 * pxF + u_h4 * pyF + u_h5) / hw) : 0.0;
+            hBad = td_is_bad(u_h0) || td_is_bad(u_h1) || td_is_bad(u_h2) ||
+                   td_is_bad(u_h3) || td_is_bad(u_h4) || td_is_bad(u_h5) ||
+                   td_is_bad(u_h6) || td_is_bad(u_h7) || td_is_bad(u_h8) ||
+                   td_is_bad(hw) || !(abs(hw) > TD_HOMOGRAPHY_W_FLOOR) || td_is_bad(hsx) || td_is_bad(hsy);
+            if (hBad)
+            {
+                outVal = td_wfd_fetch_cur_fallback(sp);
+                outFlags = 4;
+            }
+            else
+            {
+                vec2 camRes = td_cam_subblock_res(mv, spCx, spCy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+                vec2 sLocal = vec2((hsx + camRes.x) - float(ax0), (hsy + camRes.y) - float(ay0));
+                td_wfd_sample_direct(sLocal, activeRect, sp, outVal, outFlags);
+            }
+        }
+        else if (mvBad)
+        {
+            outVal = td_wfd_fetch_cur_fallback(sp);
+            outFlags = 4;
+        }
+        else
+        {
+            vec2 effMv = mv;
+            if (smoothWarp && !allSameMv)
+            {
+                float gxM = (float(sp.x) + 0.5) / float(TD_CELL_PX) - 0.5;
+                float gyM = (float(sp.y) + 0.5) / float(TD_CELL_PX) - 0.5;
+                int x0 = clamp(int(floor(gxM)), 0, TD_CW - 1);
+                int y0 = clamp(int(floor(gyM)), 0, TD_CH - 1);
+                int x1 = min(TD_CW - 1, x0 + 1);
+                int y1 = min(TD_CH - 1, y0 + 1);
+                float fx = clamp(gxM - float(x0), 0.0, 1.0);
+                float fy = clamp(gyM - float(y0), 0.0, 1.0);
+                float w00 = (1.0 - fx) * (1.0 - fy);
+                float w10 = fx * (1.0 - fy);
+                float w01 = (1.0 - fx) * fy;
+                float w11 = fx * fy;
+                float wSum = 0.0;
+                vec2 accMv = vec2(0.0);
+                if (canCache3x3 && x0 >= wgCx - 1 && x1 <= wgCx + 1 && y0 >= wgCy - 1 && y1 <= wgCy + 1)
+                {
+                    int l00 = (y0 - wgCy + 1) * 3 + (x0 - wgCx + 1);
+                    int l10 = (y0 - wgCy + 1) * 3 + (x1 - wgCx + 1);
+                    int l01 = (y1 - wgCy + 1) * 3 + (x0 - wgCx + 1);
+                    int l11 = (y1 - wgCy + 1) * 3 + (x1 - wgCx + 1);
+                    if ((td_wfd_mvok[l00] & 3u) == 3u) { wSum += w00; accMv += w00 * vec2(td_wfd_mvx[l00], td_wfd_mvy[l00]); }
+                    if ((td_wfd_mvok[l10] & 3u) == 3u) { wSum += w10; accMv += w10 * vec2(td_wfd_mvx[l10], td_wfd_mvy[l10]); }
+                    if ((td_wfd_mvok[l01] & 3u) == 3u) { wSum += w01; accMv += w01 * vec2(td_wfd_mvx[l01], td_wfd_mvy[l01]); }
+                    if ((td_wfd_mvok[l11] & 3u) == 3u) { wSum += w11; accMv += w11 * vec2(td_wfd_mvx[l11], td_wfd_mvy[l11]); }
+                }
+                else
+                {
+                    ivec2 tc00 = ivec2(motionSlot * TD_CW + x0, y0);
+                    if (texelFetch(motion_meta, tc00, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc00, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w00; accMv += w00 * qv; } }
+                    ivec2 tc10 = ivec2(motionSlot * TD_CW + x1, y0);
+                    if (texelFetch(motion_meta, tc10, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc10, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w10; accMv += w10 * qv; } }
+                    ivec2 tc01 = ivec2(motionSlot * TD_CW + x0, y1);
+                    if (texelFetch(motion_meta, tc01, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc01, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w01; accMv += w01 * qv; } }
+                    ivec2 tc11 = ivec2(motionSlot * TD_CW + x1, y1);
+                    if (texelFetch(motion_meta, tc11, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc11, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w11; accMv += w11 * qv; } }
+                }
+                if (wSum > TD_NUM_FLOOR)
+                    effMv = accMv / wSum;
+            }
+            vec2 sLocal = vec2(float(plx), float(ply)) + effMv;
+            bool ldsHit = false;
+#if !(defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP)
+            if (ldsClean && sLocal.x >= 1.0 && sLocal.y >= 1.0 &&
+                sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0)
+            {
+                ivec2 ldsI0 = ivec2(floor(sLocal));
+                int ldsRx = (ldsI0.x - 1) - tileBaseX;
+                int ldsRy = (ldsI0.y - 1) - tileBaseY;
+                if (ldsRx >= 0 && ldsRx + 3 < tileW && ldsRy >= 0 && ldsRy + 3 < tileH)
+                {
+                    vec4 wx = td_cubic_weights(sLocal.x - float(ldsI0.x));
+                    vec4 wy = td_cubic_weights(sLocal.y - float(ldsI0.y));
+                    float r0 = wx.x * td_wfd_raw[ldsRy    ][ldsRx] + wx.y * td_wfd_raw[ldsRy    ][ldsRx + 1] + wx.z * td_wfd_raw[ldsRy    ][ldsRx + 2] + wx.w * td_wfd_raw[ldsRy    ][ldsRx + 3];
+                    float r1 = wx.x * td_wfd_raw[ldsRy + 1][ldsRx] + wx.y * td_wfd_raw[ldsRy + 1][ldsRx + 1] + wx.z * td_wfd_raw[ldsRy + 1][ldsRx + 2] + wx.w * td_wfd_raw[ldsRy + 1][ldsRx + 3];
+                    float r2 = wx.x * td_wfd_raw[ldsRy + 2][ldsRx] + wx.y * td_wfd_raw[ldsRy + 2][ldsRx + 1] + wx.z * td_wfd_raw[ldsRy + 2][ldsRx + 2] + wx.w * td_wfd_raw[ldsRy + 2][ldsRx + 3];
+                    float r3 = wx.x * td_wfd_raw[ldsRy + 3][ldsRx] + wx.y * td_wfd_raw[ldsRy + 3][ldsRx + 1] + wx.z * td_wfd_raw[ldsRy + 3][ldsRx + 2] + wx.w * td_wfd_raw[ldsRy + 3][ldsRx + 3];
+                    float acc = wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3;
+                    if (td_is_bad(acc)) { outVal = td_wfd_fetch_cur_fallback(sp); outFlags = 4; }
+                    else                { outVal = acc; outFlags = 1; }
+                    ldsHit = true;
+                }
+            }
+#endif
+            if (!ldsHit && ldsClean && sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
+                sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
+            {
+                vec2 cl = clamp(sLocal, vec2(0.0), vec2(float(sz.x - 1), float(sz.y - 1)));
+                ivec2 i0 = ivec2(floor(cl));
+                ivec2 i1 = min(sz - ivec2(1), i0 + ivec2(1));
+                int r0x = i0.x - tileBaseX;
+                int r0y = i0.y - tileBaseY;
+                int r1x = i1.x - tileBaseX;
+                int r1y = i1.y - tileBaseY;
+                if (r0x >= 0 && r1x < tileW && r0y >= 0 && r1y < tileH)
+                {
+                    vec2 f = cl - vec2(i0);
+                    float v00 = td_wfd_raw[r0y][r0x];
+                    float v10 = td_wfd_raw[r0y][r1x];
+                    float v01 = td_wfd_raw[r1y][r0x];
+                    float v11 = td_wfd_raw[r1y][r1x];
+                    float top = v00 + (v10 - v00) * f.x;
+                    float bot = v01 + (v11 - v01) * f.x;
+                    float bVal = top * (1.0 - f.y) + bot * f.y;
+                    bool isBorder = !(sLocal.x >= 1.0 && sLocal.y >= 1.0 && sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0);
+                    int bBit = isBorder ? 2 : 0;
+                    if (td_is_bad(bVal)) { outVal = td_wfd_fetch_cur_fallback(sp); outFlags = bBit | 4; }
+                    else                 { outVal = bVal; outFlags = bBit | 1; }
+                    ldsHit = true;
+                }
+            }
+            if (!ldsHit)
+                td_wfd_sample_direct(sLocal, activeRect, sp, outVal, outFlags);
+        }
+    }
+
+    td_wfd_w[ty][tx] = td_is_bad(outVal) ? 0.0 : outVal;
+
+    if (innerInBounds)
+    {
+        uint prevP = flagsClear ? 0u : uint(round(texelFetch(ref_flags_in, qp, 0).x * 65535.0));
+        uint np = 0u;
+        if (!innerInActive)
+        {
+            np = td_pack_ref_flags(prevP, refIdx, 0);
+        }
+        else if (!mvValid)
+        {
+            np = td_pack_ref_flags(prevP, refIdx, 0);
+            if (extraBad != 0) np |= 512u;
+        }
+        else if (hBad)
+        {
+            np = td_pack_ref_flags(prevP, refIdx, 4) | 512u;
+        }
+        else if (mvBad)
+        {
+            np = td_pack_ref_flags(prevP, refIdx, 4);
+            if (extraBad != 0) np |= 512u;
+        }
+        else
+        {
+            np = td_pack_ref_flags(prevP, refIdx, outFlags | extraBad);
+            if (extraBad != 0) np |= 512u;
+        }
+        imageStore(ref_flags_out, qp, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
+    }
+}
+memoryBarrierShared();
+barrier();
+)GLSL";
+
+	extern const char* const kPass1WarpFineDownPart2 = R"GLSL(
+if (lx < 8 && ly < 8)
+{
+    ivec2 hp = ivec2(wgX * 8 + lx, wgY * 8 + ly);
+    if (hp.x < TD_HALF_W && hp.y < TD_HALF_H)
+    {
+        if (!validRect || !validHalf || hp.x < hax0 || hp.x >= hax1 || hp.y < hay0 || hp.y >= hay1)
+        {
+            imageStore(half_area_out, hp, vec4(td_pack_band_l(0.0), 0.0, 0.0, 0.0));
+        }
+        else
+        {
+            int bx = TD_RAD_FINE + 2 * lx;
+            int by = TD_RAD_FINE + 2 * ly;
+            float s00 = td_wfd_w[by][bx];
+            float s10 = td_wfd_w[by][bx + 1];
+            float s01 = td_wfd_w[by + 1][bx];
+            float s11 = td_wfd_w[by + 1][bx + 1];
+            imageStore(half_area_out, hp, vec4(td_pack_band_l((s00 + s10 + s01 + s11) / 4.0), 0.0, 0.0, 0.0));
+        }
+    }
+}
+
+int hN = tileDim * 16;
+for (int idx = tid; idx < hN; idx += 256)
+{
+    int ty = idx / 16;
+    int tx = idx - ty * 16;
+    int c = tx + TD_RAD_FINE;
+    float acc = TD_TAP_FINE[TD_RAD_FINE] * td_wfd_w[ty][c];
+    for (int k = 1; k <= TD_RAD_FINE; ++k)
+        acc += TD_TAP_FINE[TD_RAD_FINE + k] * (td_wfd_w[ty][c - k] + td_wfd_w[ty][c + k]);
+    td_wfd_h[ty][tx] = acc;
+}
+memoryBarrierShared();
+barrier();
+
+int cyCenter = ly + TD_RAD_FINE;
+float gFine = TD_TAP_FINE[TD_RAD_FINE] * td_wfd_h[cyCenter][lx];
+for (int k = 1; k <= TD_RAD_FINE; ++k)
+    gFine += TD_TAP_FINE[TD_RAD_FINE + k] * (td_wfd_h[cyCenter - k][lx] + td_wfd_h[cyCenter + k][lx]);
+
+#if defined(TD_HAS_TOP_SIGMA) && TD_HAS_TOP_SIGMA
+barrier();
+for (int idx = tid; idx < hN; idx += 256)
+{
+    int ty = idx / 16;
+    int tx = idx - ty * 16;
+    int c = tx + TD_RAD_FINE;
+    float accTop = TD_TAP_TOP[TD_RAD_TOP] * td_wfd_w[ty][c];
+    for (int k = 1; k <= TD_RAD_TOP; ++k)
+        accTop += TD_TAP_TOP[TD_RAD_TOP + k] * (td_wfd_w[ty][c - k] + td_wfd_w[ty][c + k]);
+    td_wfd_h[ty][tx] = accTop;
+}
+memoryBarrierShared();
+barrier();
+float topSrc = TD_TAP_TOP[TD_RAD_TOP] * td_wfd_h[cyCenter][lx];
+for (int k = 1; k <= TD_RAD_TOP; ++k)
+    topSrc += TD_TAP_TOP[TD_RAD_TOP + k] * (td_wfd_h[cyCenter - k][lx] + td_wfd_h[cyCenter + k][lx]);
+#else
+float topSrc = td_wfd_w[cyCenter][lx + TD_RAD_FINE];
+#endif
+
+if (p.x >= TD_W || p.y >= TD_H)
+    return;
+
+if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
+{
+    imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(0.0)), 0.0, 0.0));
+    return;
+}
+
+imageStore(bands_mh_out, p, vec4(td_pack_band_mh(vec2(gFine, topSrc - gFine)), 0.0, 0.0));
+)GLSL";
+
+	const std::string& CachedPass1WarpFineDownBody()
+	{
+		static const std::string kBody =
+			std::string(kPass1WarpFineDownPart1) + kPass1WarpFineDownPart1b + kPass1WarpFineDownPart2;
+		return kBody;
+	}
+
 	extern const char* const kPass1BandHHeader = R"GLSL(
 shared float td_sh_h[16][16 + 2 * TD_RAD_LOW];
 )GLSL";
@@ -1877,6 +2607,12 @@ if (!validRect || (baseX + 15 < ax0) || (baseX >= ax1) || (baseY + 15 < ay0) || 
         uint np = td_pack_ref_flags(prevP, refIdx, 0);
 #if TD_COMPACT_BANDS
         imageStore(dst_bands_mh, p, vec4(td_pack_band_mh(vec2(0.0)), 0.0, 0.0));
+        if ((p.x & 1) == 0 && (p.y & 1) == 0)
+        {
+            ivec2 hpE = p >> 1;
+            if (hpE.x < TD_HALF_W && hpE.y < TD_HALF_H)
+                imageStore(dst_bands_ld3, hpE, vec4(td_pack_band_ld3(vec2(0.0)), 0.0, 0.0));
+        }
 #else
         imageStore(dst_bands_full, p, vec4(0.0));
 #endif
@@ -1899,8 +2635,9 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     imageStore(dst_bands_full, p, vec4(0.0));
 #endif
     imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
-    return;
 }
+else
+{
 
 int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
 int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
@@ -2143,7 +2880,128 @@ uint np = td_pack_ref_flags(prevPacked, refIdx, pxFl);
 if (nonFiniteFlag)
     np |= 512u;
 imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
+}
 )GLSL";
+
+	static const char* const kPass1WarpBandsCompactHalfTail = R"GLSL(
+#if TD_COMPACT_BANDS
+if ((p.x & 1) == 0 && (p.y & 1) == 0)
+{
+    ivec2 hp = p >> 1;
+    if (hp.x < TD_HALF_W && hp.y < TD_HALF_H)
+    {
+        int hax0 = int(round(u_hax0)), hay0 = int(round(u_hay0));
+        int hax1 = int(round(u_hax1)), hay1 = int(round(u_hay1));
+        if (hax1 <= hax0 || hay1 <= hay0 || hp.x < hax0 || hp.x >= hax1 || hp.y < hay0 || hp.y >= hay1)
+        {
+            imageStore(dst_bands_ld3, hp, vec4(td_pack_band_ld3(vec2(0.0)), 0.0, 0.0));
+        }
+        else
+        {
+            float hpx = float(hp.x) * 2.0 + 0.5;
+            float hpy = float(hp.y) * 2.0 + 0.5;
+            int hcx = min(TD_CW - 1, int(hpx) / TD_CELL_PX);
+            int hcy = min(TD_CH - 1, int(hpy) / TD_CELL_PX);
+            vec2 hmv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + hcx, hcy), 0).xy;
+            vec2 hmm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + hcx, hcy), 0).xy;
+            int hcls = int(round(hmm.x));
+            bool hmValid = (hmm.y >= 0.5) && !td_is_bad(hmv.x) && !td_is_bad(hmv.y);
+            float hsx = hpx + hmv.x;
+            float hsy = hpy + hmv.y;
+            bool useHHalf = (u_use_homography > 0.5) && (hcls == TD_CLS_CAMERA);
+            if (hmValid && !useHHalf)
+            {
+                int localX = int(hp.x * 2) - hcx * TD_CELL_PX;
+                int localY = int(hp.y * 2) - hcy * TD_CELL_PX;
+                int sxDir = (localX * 2 < TD_CELL_PX) ? -1 : 1;
+                int syDir = (localY * 2 < TD_CELL_PX) ? -1 : 1;
+                float ringJump = 0.0;
+                for (int nIdx = 0; nIdx < 3; ++nIdx)
+                {
+                    int nx = hcx + ((nIdx == 1) ? 0 : sxDir);
+                    int ny = hcy + ((nIdx == 0) ? 0 : syDir);
+                    if (nx < 0 || nx >= TD_CW || ny < 0 || ny >= TD_CH) continue;
+                    vec2 qm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + nx, ny), 0).xy;
+                    vec2 qv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + nx, ny), 0).xy;
+                    bool qOk = (qm.y >= 0.5) && !td_is_bad(qv.x) && !td_is_bad(qv.y);
+                    ringJump = max(ringJump, qOk ? length(qv - hmv) : length(hmv));
+                }
+                if (ringJump > 2.5)
+                    hmValid = false;
+            }
+            if (hmValid && useHHalf)
+            {
+                float hw = u_h6 * hpx + u_h7 * hpy + u_h8;
+                if (!td_is_bad(hw) && abs(hw) > TD_HOMOGRAPHY_W_FLOOR)
+                {
+                    vec2 camResWH = td_cam_subblock_res(hmv, hcx, hcy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+                    hsx = (u_h0 * hpx + u_h1 * hpy + u_h2) / hw + camResWH.x;
+                    hsy = (u_h3 * hpx + u_h4 * hpy + u_h5) / hw + camResWH.y;
+                }
+                else hmValid = false;
+            }
+            else if (hmValid && u_enable_smooth_warp > 0.5)
+            {
+                float hgx = (hpx + 0.5) / float(TD_CELL_PX) - 0.5;
+                float hgy = (hpy + 0.5) / float(TD_CELL_PX) - 0.5;
+                int x0 = clamp(int(floor(hgx)), 0, TD_CW - 1);
+                int y0 = clamp(int(floor(hgy)), 0, TD_CH - 1);
+                int x1 = min(TD_CW - 1, x0 + 1);
+                int y1 = min(TD_CH - 1, y0 + 1);
+                float tx = clamp(hgx - float(x0), 0.0, 1.0);
+                float ty = clamp(hgy - float(y0), 0.0, 1.0);
+                float a00 = (1.0 - tx) * (1.0 - ty), a10 = tx * (1.0 - ty), a01 = (1.0 - tx) * ty, a11 = tx * ty;
+                vec2 sSum = vec2(0.0);
+                float wSum = 0.0;
+                ivec2 cs[4] = ivec2[4](ivec2(x0, y0), ivec2(x1, y0), ivec2(x0, y1), ivec2(x1, y1));
+                float ws[4] = float[4](a00, a10, a01, a11);
+                for (int qi = 0; qi < 4; ++qi)
+                {
+                    vec2 qm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + cs[qi].x, cs[qi].y), 0).xy;
+                    vec2 qv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + cs[qi].x, cs[qi].y), 0).xy;
+                    if (qm.y >= 0.5 && !td_is_bad(qv.x) && !td_is_bad(qv.y))
+                    {
+                        sSum += ws[qi] * qv;
+                        wSum += ws[qi];
+                    }
+                }
+                if (wSum > TD_NUM_FLOOR)
+                {
+                    vec2 smv = sSum / wSum;
+                    hsx = hpx + smv.x;
+                    hsy = hpy + smv.y;
+                }
+            }
+            vec2 outLD3 = td_unpack_band_ld3(texelFetch(cur_bands_ld3, hp, 0).xy);
+            bool hInBounds = hmValid && !td_is_bad(hsx) && !td_is_bad(hsy) &&
+                             validRect && (hsx >= float(ax0)) && (hsx <= float(ax1 - 1)) &&
+                             (hsy >= float(ay0)) && (hsy <= float(ay1 - 1));
+            if (hInBounds)
+            {
+                vec2 hc = clamp((vec2(hsx, hsy) - vec2(0.5)) / 2.0, vec2(float(hax0), float(hay0)), vec2(float(hax1 - 1), float(hay1 - 1)));
+                ivec2 i0 = ivec2(floor(hc));
+                ivec2 i1 = min(ivec2(hax1 - 1, hay1 - 1), i0 + ivec2(1));
+                vec2 f = hc - vec2(i0);
+                vec2 v00 = td_unpack_band_ld3(texelFetch(src_bands_ld3, ivec2(i0.x, i0.y), 0).xy);
+                vec2 v10 = td_unpack_band_ld3(texelFetch(src_bands_ld3, ivec2(i1.x, i0.y), 0).xy);
+                vec2 v01 = td_unpack_band_ld3(texelFetch(src_bands_ld3, ivec2(i0.x, i1.y), 0).xy);
+                vec2 v11 = td_unpack_band_ld3(texelFetch(src_bands_ld3, ivec2(i1.x, i1.y), 0).xy);
+                vec2 interp = mix(mix(v00, v10, f.x), mix(v01, v11, f.x), f.y);
+                if (!td_is_bad(interp.x) && !td_is_bad(interp.y))
+                    outLD3 = interp;
+            }
+            imageStore(dst_bands_ld3, hp, vec4(td_pack_band_ld3(outLD3), 0.0, 0.0));
+        }
+    }
+}
+#endif
+)GLSL";
+
+	const std::string& CachedPass1WarpBandsBody()
+	{
+		static const std::string kBody = std::string(kPass1WarpBands) + kPass1WarpBandsCompactHalfTail;
+		return kBody;
+	}
 
 	// Half-res (L, D3) companion warp for compact RealTime pre-warp band ring (quarter pixel count!).
 	// BLOCKER-1(a) / BLOCKER-A: Mirrors u_enable_smooth_warp bilinear cell MV interpolation identically to kPass1WarpBands so M = gFine - L has zero boundary ghosts!

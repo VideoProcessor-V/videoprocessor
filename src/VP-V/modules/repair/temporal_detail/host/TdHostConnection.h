@@ -340,6 +340,7 @@ namespace TdV2
 		bool liveFarthestMissing_ = false;
 		TdV2RuntimeSettings lastRuntimeSettings_;
 		Config lastConfig_;
+		double lastSourceHz_ = kDefaultSourceHz;
 		double lastRebaseFactorX_ = 1.0;
 		double lastRebaseFactorY_ = 1.0;
 		bool rebaseActive_ = false;

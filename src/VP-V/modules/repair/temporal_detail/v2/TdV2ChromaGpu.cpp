@@ -1401,7 +1401,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const size_t shBandV = (static_cast<size_t>((16 + 2 * rBase) * 17) + static_cast<size_t>((16 + 2 * rFine) * 17)) * 2u * sizeof(float);
 		const size_t chFineTile = static_cast<size_t>(16 + 2 * rFine);
 		const size_t shChFineDown = (chFineTile * (chFineTile + 1u) + chFineTile * 17u) * 2u * sizeof(float);
-		const size_t shChWarpFineDown = (36u * 4u + 1u) * sizeof(float) + shChFineDown;
+		const size_t shChWarpFineDown = (30u * 31u * 2u + 36u * 4u + 6u) * sizeof(float) + shChFineDown;
 		const size_t chHalfTile = static_cast<size_t>(16 + 2 * rChHBase);
 		const size_t shChHalfL = (chHalfTile * (chHalfTile + 1u) + chHalfTile * 17u) * 2u * sizeof(float);
 
@@ -2462,7 +2462,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			{
 				const size_t fineTile4 = static_cast<size_t>(16 + 2 * rFine);
 				const size_t shC4Quad = ((sameCleanRec ? 2u : 3u) * fineTile4 * fineTile4 +
-				                         (sameCleanRec ? 2u : 3u) * fineTile4 * 17u + 8u) * 2u * sizeof(float);
+				                         fineTile4 * 17u + 8u) * 2u * sizeof(float) + sizeof(uint32_t);
 				std::string& c4qHdr = chromaCoreHeaderCache_.c4QuadHdr[c4HdrIdx];
 				if (c4qHdr.empty())
 				{

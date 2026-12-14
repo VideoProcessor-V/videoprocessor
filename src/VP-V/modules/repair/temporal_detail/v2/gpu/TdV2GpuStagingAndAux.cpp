@@ -683,6 +683,7 @@ namespace Gpu
 		p.recYTex = inRecYTex_;
 		p.curCleanTex = curCleanTex;
 		p.hasCleanSplit = hasCleanSplit;
+		p.auto4k60LmOnlyActive = adaptiveKCpu.auto4k60LmOnlyActive;
 		p.retainedGrainVar = &in.retainedGrainVar;
 		p.cellStepScale = &in.cellStepScale;
 		p.explicitFocusChangeCells = in.explicitFocusChangeCells;

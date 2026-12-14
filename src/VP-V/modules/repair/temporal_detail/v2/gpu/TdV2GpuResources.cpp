@@ -353,9 +353,11 @@ namespace Gpu
 				pushReq(uw, uh, VpSkeleton::TexFormat::RGBA32F, 5);      // curBands, refBands[0..2], bandTmpH
 				pushReq(uw, uh, VpSkeleton::TexFormat::RG32F, 1);        // deltaScratch
 			}
-			if (norm16)
+			if (compact)
 			{
-				pushReq(uw, uh, VpSkeleton::TexFormat::R16, 3);          // warpedVal (R16 UNORM) + refFlags[0..1]
+				// Phase 2B (F5): Compact RealTime fuses p1_warp + p1_cur_fine_down into p1_warp_fine_down,
+				// eliminating the warpedVal arena scratch plane (-15.82 MiB norm16 / -31.64 MiB FP32 at 4K!).
+				pushReq(uw, uh, VpSkeleton::TexFormat::R16, 2);          // refFlags[0..1] (ping-pong packed 3-ref x 3-bit)
 			}
 			else
 			{
@@ -922,7 +924,7 @@ namespace Gpu
 	bool TdV2GpuEngine::EnsurePrivateScratch(pl_gpu gpu, int w, int h, int wHalf, int hHalf, int cw, int ch, bool compactBands, bool useNorm16Bands,
 	                          pl_fmt fmtR16, pl_fmt fmtR32, pl_fmt fmtBandRG, pl_fmt fmtRG32, pl_fmt fmtRGBA32, ScratchSet& out)
 	{
-		bool ok = Detail::EnsureTex(gpu, privWarpedVal_, w, h, useNorm16Bands ? fmtR16 : fmtR32, true, true, false, false) &&
+		bool ok = (compactBands || Detail::EnsureTex(gpu, privWarpedVal_, w, h, useNorm16Bands ? fmtR16 : fmtR32, true, true, false, false)) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[0], w, h, fmtR16, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[1], w, h, fmtR16, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privDeltaScratch_, w, h, useNorm16Bands ? fmtR32 : fmtRG32, true, true, false, false) &&
@@ -954,7 +956,7 @@ namespace Gpu
 		if (!ok)
 			return false;
 
-		out.warpedVal = privWarpedVal_;
+		out.warpedVal = compactBands ? nullptr : privWarpedVal_;
 		out.refFlags[0] = privRefFlags_[0];
 		out.refFlags[1] = privRefFlags_[1];
 		out.deltaScratch = privDeltaScratch_;

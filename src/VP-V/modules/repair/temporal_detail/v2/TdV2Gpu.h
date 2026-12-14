@@ -901,7 +901,7 @@ namespace Gpu
 
 			bool AllNonNull(bool compactBands) const
 			{
-				if (!warpedVal || !refFlags[0] || !refFlags[1] || !deltaScratch ||
+				if ((!compactBands && !warpedVal) || !refFlags[0] || !refFlags[1] || !deltaScratch ||
 				    !motionGate || !cellWeights || !cellDiagC || !cellStats || !cellFocus)
 				{
 					return false;
@@ -1393,6 +1393,7 @@ namespace Gpu
 			std::string rtHalf2DHdr;
 			std::array<std::string, 2> memoHdr;
 			std::string warpHdr;
+			std::string warpFineDownHdr;
 			std::string warpBandHdr;
 			std::array<std::string, 2> ancHdr;
 			std::string drHdr;

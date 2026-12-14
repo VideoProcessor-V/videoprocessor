@@ -1245,6 +1245,7 @@ for (int subY = 0; subY < subTiles; ++subY)
         float myRawRv = 0.0;
         float myRawCv = 0.0;
         vec2 myRawDTex = vec2(0.0);
+        bool locNz = false;
         if (!cellFastSkip)
         {
             // Core 16x16 pixel owned by thread (lx, ly): keep raw values in VGPRs, write effDv (& og) to LDS.
@@ -1261,8 +1262,7 @@ for (int subY = 0; subY < subTiles; ++subY)
                 float effDv = badAny ? 0.0 : myRawDTex.x;
                 int cIdx = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
                 td_sh_d[cIdx] = effDv;
-                if (abs(effDv) > 0.0)
-                    atomicOr(td_p4_any_nonzero_d, 1u);
+                locNz = (abs(effDv) > 0.0);
 #if !TD_SAME_CLEAN_REC
                 td_sh_g[cIdx] = rv - cv;
 #endif
@@ -1318,11 +1318,13 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int sIdx = ty * tileDim + tx;
                 td_sh_d[sIdx] = effDv;
                 if (abs(effDv) > 0.0)
-                    atomicOr(td_p4_any_nonzero_d, 1u);
+                    locNz = true;
 #if !TD_SAME_CLEAN_REC
                 td_sh_g[sIdx] = rv - cv;
 #endif
             }
+            if (locNz && td_p4_any_nonzero_d == 0u)
+                atomicOr(td_p4_any_nonzero_d, 1u);
         }
         memoryBarrierShared();
         barrier();
