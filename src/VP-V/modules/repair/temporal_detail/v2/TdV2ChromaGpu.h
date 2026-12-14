@@ -401,7 +401,7 @@ namespace Gpu
 		TdV2ChromaGpuEngine(const TdV2ChromaGpuEngine&) = delete;
 		TdV2ChromaGpuEngine& operator=(const TdV2ChromaGpuEngine&) = delete;
 
-		void SetConfig(const Config& cfg) { cfg_ = cfg; }
+		void SetConfig(const Config& cfg) { cfg_ = cfg; if (!cfg_.IsEnabled()) Reset(); }
 		const Config& GetConfig() const { return cfg_; }
 		void Reset();
 		bool HasChromaAnchor() const { return hasChromaAnchor_; }
@@ -604,11 +604,15 @@ namespace Gpu
 		pl_tex outGuardCellTex_ = nullptr;
 		pl_tex outWarpDiagTex_ = nullptr;
 		pl_tex chCounterSummaryTex_ = nullptr;
+		pl_tex chCounterSummaryAsyncTex_ = nullptr;
+		int chCounterSummarySlot_ = 0;
+		bool chCounterSummaryPrimed_ = false;
 		pl_tex ebPriorTex_ = nullptr;
 		pl_tex ebPriorRawTex_ = nullptr;
 		pl_tex chEbHistTex_[2] = {};
 		int chEbHistSlot_ = 0;
 		int chEbHistWriteIdx_ = 0;
+		uint32_t chEbGopEpoch_ = 0;
 		bool chEbHistResetPending_ = true;
 		double chElapsedSec_ = 0.0;
 		pl_tex ebScratchTex_ = nullptr;

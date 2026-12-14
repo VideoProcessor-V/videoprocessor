@@ -213,7 +213,10 @@ namespace Gpu
 		chElapsedSec_ = 0.0;
 		chEbHistSlot_ = 0;
 		chEbHistWriteIdx_ = 0;
+		chEbGopEpoch_ = 0;
 		chEbHistResetPending_ = true;
+		chCounterSummarySlot_ = 0;
+		chCounterSummaryPrimed_ = false;
 	}
 
 	void TdV2ChromaGpuEngine::Release(pl_gpu gpu)
@@ -235,7 +238,7 @@ namespace Gpu
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &chCounterSummaryAsyncTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
 				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
@@ -256,7 +259,7 @@ namespace Gpu
 				&inRecUvTex_, &inRecRgbTex_, &inCleanUvTex_, &inRefUvTex_, &chromaAnchorUvTex_,
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
-				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &ebPriorTex_, &ebPriorRawTex_,
+				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &chCounterSummaryAsyncTex_, &ebPriorTex_, &ebPriorRawTex_,
 				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
 				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
@@ -276,7 +279,7 @@ namespace Gpu
 			inRecUvTex_, inRecRgbTex_, inCleanUvTex_, inRefUvTex_, chromaAnchorUvTex_,
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
-			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, ebPriorTex_, ebPriorRawTex_,
+			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, chCounterSummaryAsyncTex_, ebPriorTex_, ebPriorRawTex_,
 			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_,
 			chFocusMapTex_, inLumaFocusMapTex_, inP11FocusTex_ })
 		{
@@ -353,7 +356,7 @@ namespace Gpu
 		if (includeDiagnosticReadback)
 			total += cells * (bRG32 + 2u * bRGBA32);     // outWarpDiagTex_, outDiagFlagsTex_, outGuardCellTex_
 		if (includeDiagnosticReadback || cfg.enableGpuCounterSummary)
-			total += static_cast<uint64_t>(kChCounterTexW) * bRGBA32; // chCounterSummaryTex_ (texel 2 = P-TD2 D1 veto count)
+			total += ((cfg.enableGpuCounterSummary && cfg.preset == Preset::RealTime) ? 2ull : 1ull) * static_cast<uint64_t>(kChCounterTexW) * bRGBA32; // chCounterSummaryTex_ (texel 2 = P-TD2 D1 veto count)
 		if (includeCpuStaging)
 		{
 			const bool isRgb = (deliveredFormat == DeliveredChromaFormat::Rgb444);

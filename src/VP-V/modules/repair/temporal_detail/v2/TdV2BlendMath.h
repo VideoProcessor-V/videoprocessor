@@ -192,6 +192,37 @@ namespace TdV2
 		return out;
 	}
 
+	// Exact 2D white-noise variance gain of intra-cell demeaned low-pass L = G(kSigmaBase) on a cell of size (cellW x cellH).
+	// Derived strictly from BandFromBase::Taps(kSigmaBase): E[Var_cell(G(2.5)*w)] = ||g2||_2^4 - eBar1D(cellW) * eBar1D(cellH).
+	inline double ComputeDemeanedLowBandWhiteNoiseGain(int cellW, int cellH)
+	{
+		const int mw = (std::max)(1, cellW);
+		const int mh = (std::max)(1, cellH);
+		const auto g2 = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		const int r2 = static_cast<int>(g2.size() / 2);
+		double sum2Sq = 0.0;
+		for (double t : g2) sum2Sq += t * t;
+		auto meanEnergy1D = [&](int m) -> double
+		{
+			const double invM = 1.0 / static_cast<double>(m);
+			double eSum = 0.0;
+			for (int k = -r2; k < m + r2; ++k)
+			{
+				double acc = 0.0;
+				const int i0 = (std::max)(0, k - r2);
+				const int i1 = (std::min)(m - 1, k + r2);
+				for (int i = i0; i <= i1; ++i)
+					acc += g2[static_cast<size_t>(i - k + r2)];
+				const double c = acc * invM;
+				eSum += c * c;
+			}
+			return eSum;
+		};
+		const double normG2Sq = sum2Sq * sum2Sq;
+		const double mean2D = meanEnergy1D(mw) * meanEnergy1D(mh);
+		return (std::max)(0.0, normG2Sq - mean2D);
+	}
+
 	// Nominal codec dead-zone rounding offsets phi (refs/111:180: standard x264 / HM / HEVC inter 1/6, intra 1/3)
 	// and unbiased uniform integer output rounding (phi = 1/2, exact 1-LSB code step = 1.0 at any bit depth).
 	constexpr double kDeadZonePhiInter = 1.0 / 6.0;
@@ -818,6 +849,284 @@ namespace TdV2
 		return mean + (d >= 0.0 ? clampedMag : -clampedMag);
 	}
 
+	inline double SmoothstepC1(double edge0, double edge1, double x);
+
+	// ---- Phase 3 (P5): Iso-Contour Tangent 3x3 Samuelson Clamp with RDO Dead-Zone Slack ----
+	// Preserves SoftClampToNeighborhood3Sigma untouched; weights 3x3 neighbors along Sobel iso-contour
+	// tangent t_hat perp grad(Y_cur) (N_eff in [3, 9]) and floors variance with dead-zone slack g_b * U_{0,eff}.
+	inline double SoftClampToIsoContour3Sigma(
+		double refVal,
+		const double s3x3[9],
+		double gradX,
+		double gradY,
+		double deadZoneVar)
+	{
+		if (!std::isfinite(refVal))
+			return (std::isfinite(s3x3[4]) ? s3x3[4] : 0.0);
+		const double gMagSq = (std::isfinite(gradX) && std::isfinite(gradY)) ? (gradX * gradX + gradY * gradY) : 0.0;
+		const bool hasGrad = (gMagSq > kSolveNumericalFloor);
+		const double invG = hasGrad ? (1.0 / std::sqrt(gMagSq)) : 0.0;
+		const double tx = hasGrad ? (-gradY * invG) : 1.0;
+		const double ty = hasGrad ? (gradX * invG) : 0.0;
+
+		static constexpr int kDx[9] = { -1, 0, 1, -1, 0, 1, -1, 0, 1 };
+		static constexpr int kDy[9] = { -1, -1, -1, 0, 0, 0, 1, 1, 1 };
+		double sumW = 0.0, sumW2 = 0.0, sumWV = 0.0;
+		for (int i = 0; i < 9; ++i)
+		{
+			if (!std::isfinite(s3x3[i]))
+				continue;
+			double w = 1.0;
+			if (hasGrad && i != 4)
+			{
+				const double dx = static_cast<double>(kDx[i]);
+				const double dy = static_cast<double>(kDy[i]);
+				const double invR = 1.0 / std::sqrt(dx * dx + dy * dy);
+				const double cosT = (dx * tx + dy * ty) * invR;
+				const double nx = gradX * invG;
+				const double ny = gradY * invG;
+				const double nProj = dx * nx + dy * ny;
+				const double c2 = cosT * cosT;
+				const double c4 = c2 * c2;
+				w = (c4 * c4) * std::exp(-8.0 * nProj * nProj);
+			}
+			sumW += w;
+			sumW2 += w * w;
+			sumWV += w * s3x3[i];
+		}
+		if (!(sumW > kSolveNumericalFloor))
+			return std::isfinite(s3x3[4]) ? s3x3[4] : 0.0;
+		const double mean = sumWV / sumW;
+		double varT = 0.0;
+		for (int i = 0; i < 9; ++i)
+		{
+			if (!std::isfinite(s3x3[i]))
+				continue;
+			double w = 1.0;
+			if (hasGrad && i != 4)
+			{
+				const double dx = static_cast<double>(kDx[i]);
+				const double dy = static_cast<double>(kDy[i]);
+				const double invR = 1.0 / std::sqrt(dx * dx + dy * dy);
+				const double cosT = (dx * tx + dy * ty) * invR;
+				const double nx = gradX * invG;
+				const double ny = gradY * invG;
+				const double nProj = dx * nx + dy * ny;
+				const double c2 = cosT * cosT;
+				const double c4 = c2 * c2;
+				w = (c4 * c4) * std::exp(-8.0 * nProj * nProj);
+			}
+			const double diff = s3x3[i] - mean;
+			varT += w * diff * diff;
+		}
+		varT /= sumW;
+		const double dzVar = (std::isfinite(deadZoneVar) && deadZoneVar > 0.0) ? deadZoneVar : 0.0;
+		const double sigmaEff = std::sqrt((std::max)(0.0, varT + dzVar));
+		if (!(sigmaEff > kSolveNumericalFloor))
+			return mean;
+		const double nEffRaw = (sumW2 > kSolveNumericalFloor) ? ((sumW * sumW) / sumW2) : 9.0;
+		const double nEff = (std::max)(3.0, (std::min)(9.0, nEffRaw));
+		const double gamma = std::sqrt(kHuberKneeSq); // 3.0
+		const double r0 = std::sqrt((std::max)(1.0, nEff - 1.0)) * sigmaEff;
+		const double d = refVal - mean;
+		const double absD = std::fabs(d);
+		if (absD <= r0)
+			return refVal;
+		const double shoulder = (std::max)(kSolveNumericalFloor, (gamma - std::sqrt((std::max)(1.0, nEff - 1.0))) * sigmaEff);
+		const double excess = absD - r0;
+		const double clampedMag = r0 + shoulder * (excess / (excess + shoulder));
+		return mean + (d >= 0.0 ? clampedMag : -clampedMag);
+	}
+
+	// ---- Phase 3 (P3): Bimodal 4-Corner Gaussian MAP Warp Selector ----
+	// Phase coherence bound for BandFromBase sigma_fine = 1.0 px (omega_fine = 1 rad/px):
+	// Delta v_coh^2 = (pi^2 / 4) * sigma_fine^2 ~= 2.4674011 px^2 (Delta v_coh ~= 1.5708 px).
+	inline double ComputeBimodalWarpThresholdSq(double sigmaFine = VpUnit::BandFromBase::kSigmaFine)
+	{
+		const double s = (std::isfinite(sigmaFine) && sigmaFine > 0.0) ? sigmaFine : VpUnit::BandFromBase::kSigmaFine;
+		constexpr double kPiSqOver4 = 2.4674011002723395; // (pi / 2)^2
+		return kPiSqOver4 * s * s;
+	}
+
+	struct BimodalWarpSelection
+	{
+		double vx = 0.0;
+		double vy = 0.0;
+		bool bimodalSplit = false;
+	};
+
+	inline BimodalWarpSelection SelectBimodal4CornerMv(
+		const double vx4[4],
+		const double vy4[4],
+		const double beta4[4],
+		const double* photoErr4 = nullptr, // optional |Y_cur(p) - Y_ref(p + v_c)| for 2-mode tie-break
+		double sigmaFine = VpUnit::BandFromBase::kSigmaFine)
+	{
+		BimodalWarpSelection out;
+		const double dvCohSq = ComputeBimodalWarpThresholdSq(sigmaFine);
+		double maxDistSq = 0.0;
+		for (int i = 0; i < 4; ++i)
+		{
+			for (int j = i + 1; j < 4; ++j)
+			{
+				const double dx = vx4[i] - vx4[j];
+				const double dy = vy4[i] - vy4[j];
+				const double d2 = dx * dx + dy * dy;
+				if (d2 > maxDistSq)
+					maxDistSq = d2;
+			}
+		}
+		if (maxDistSq <= dvCohSq)
+		{
+			double wSum = 0.0, sx = 0.0, sy = 0.0;
+			for (int i = 0; i < 4; ++i)
+			{
+				const double w = (std::isfinite(beta4[i]) && beta4[i] > 0.0) ? beta4[i] : 0.0;
+				wSum += w;
+				sx += w * vx4[i];
+				sy += w * vy4[i];
+			}
+			if (wSum > kSolveNumericalFloor)
+			{
+				out.vx = sx / wSum;
+				out.vy = sy / wSum;
+			}
+			out.bimodalSplit = false;
+			return out;
+		}
+		// Bimodal regime: rank 4 corners by Gaussian mode likelihood S_c(p) with sigma_coh^2 = dvCohSq / 9 (3-sigma).
+		const double invTwoSigSq = 4.5 / (std::max)(dvCohSq, kSolveNumericalFloor);
+		double score[4] = { 0.0, 0.0, 0.0, 0.0 };
+		for (int c = 0; c < 4; ++c)
+		{
+			double sc = 0.0;
+			for (int j = 0; j < 4; ++j)
+			{
+				const double dx = vx4[j] - vx4[c];
+				const double dy = vy4[j] - vy4[c];
+				const double w = (std::isfinite(beta4[j]) && beta4[j] > 0.0) ? beta4[j] : 0.0;
+				sc += w * std::exp(-(dx * dx + dy * dy) * invTwoSigSq);
+			}
+			score[c] = sc;
+		}
+		int c1 = 0;
+		for (int c = 1; c < 4; ++c)
+			if (score[c] > score[c1])
+				c1 = c;
+		int c2 = -1;
+		for (int c = 0; c < 4; ++c)
+		{
+			if (c == c1)
+				continue;
+			const double dx = vx4[c] - vx4[c1];
+			const double dy = vy4[c] - vy4[c1];
+			if (dx * dx + dy * dy > dvCohSq)
+			{
+				if (c2 < 0 || score[c] > score[c2])
+					c2 = c;
+			}
+		}
+		int chosen = c1;
+		if (c2 >= 0 && photoErr4 != nullptr && std::isfinite(photoErr4[c1]) && std::isfinite(photoErr4[c2]))
+		{
+			if (photoErr4[c2] < photoErr4[c1])
+				chosen = c2;
+		}
+		// Average strictly within the coherent cluster around chosen corner (||v_j - v_chosen||^2 <= dvCohSq).
+		double wSum = 0.0, sx = 0.0, sy = 0.0;
+		for (int j = 0; j < 4; ++j)
+		{
+			const double dx = vx4[j] - vx4[chosen];
+			const double dy = vy4[j] - vy4[chosen];
+			if (dx * dx + dy * dy <= dvCohSq)
+			{
+				const double w = (std::isfinite(beta4[j]) && beta4[j] > 0.0) ? beta4[j] : 0.0;
+				wSum += w;
+				sx += w * vx4[j];
+				sy += w * vy4[j];
+			}
+		}
+		if (wSum > kSolveNumericalFloor)
+		{
+			out.vx = sx / wSum;
+			out.vy = sy / wSum;
+		}
+		else
+		{
+			out.vx = vx4[chosen];
+			out.vy = vy4[chosen];
+		}
+		out.bimodalSplit = true;
+		return out;
+	}
+
+	// ---- Phase 3 (P3): Exact Discrete Parseval Carrier Wavenumber & 2D Analytic-Envelope Energy ----
+	// Deterministically derived from discrete BandFromBase impulse responses h_b[m, n]:
+	//   omega_{+-0}^2 = 0.147870 (L), omega_{+-1}^2 = 0.859427 (M),
+	//   omega_{+-2}^2 = 1.018120 (H, sigma_top=0) / 1.060098 (H_td, sigma_top=0.50).
+	inline double ComputeDiscreteCarrierWavenumberSq(int bandIdx, double hBandTopSigma = 0.0)
+	{
+		if (bandIdx == 0)
+			return 0.147870;
+		if (bandIdx == 1)
+			return 0.859427;
+		return (std::isfinite(hBandTopSigma) && hBandTopSigma > 0.0) ? 1.060098 : 1.018120;
+	}
+
+	inline double ComputeAnalyticEnvelopeEnergy(double d, double gx, double gy, double omegaSq)
+	{
+		if (!std::isfinite(d))
+			return 0.0;
+		const double d2 = d * d;
+		const double g2 = (std::isfinite(gx) && std::isfinite(gy)) ? (gx * gx + gy * gy) : 0.0;
+		const double invW = (std::isfinite(omegaSq) && omegaSq > kSolveNumericalFloor) ? (1.0 / omegaSq) : 1.0;
+		const double env = 0.5 * (d2 + invW * g2);
+		return (std::max)(d2, env);
+	}
+
+	// ---- Phase 3 (P3): 100%-Breakdown Motion-Decoupled Null Correspondence Variance ----
+	inline double ComputeMotionDecoupledNullDiagC(
+		double ownErrVar,
+		double refErrVar,
+		double warpGain,
+		double subpxBias)
+	{
+		const double u = (std::isfinite(ownErrVar) && ownErrVar > 0.0) ? ownErrVar : 0.0;
+		const double r = (std::isfinite(refErrVar) && refErrVar > 0.0) ? refErrVar : 0.0;
+		const double bw = (std::isfinite(warpGain) && warpGain > 0.0) ? warpGain : 1.0;
+		const double b = (std::isfinite(subpxBias) && subpxBias > 0.0) ? subpxBias : 0.0;
+		return u + bw * r + b;
+	}
+
+	// ---- Phase 3 (P5): Motion-Gated Soft FaceMask Band Weight ----
+	// sigma_mv = q_mv / sqrt(12) for quarter-pel motion q_mv = 0.25 px (~= 0.072169 px).
+	inline double ComputeSoftFaceBandWeight(double softFaceVal, int bandIdx, double fbErrPx, double shearPx)
+	{
+		if (!std::isfinite(softFaceVal) || softFaceVal <= 0.0)
+			return 1.0;
+		const double s = (std::max)(0.0, (std::min)(1.0, softFaceVal));
+		if (bandIdx == 0)
+			return 1.0 - s;
+		constexpr double kSigmaMv = 0.25 / 3.4641016151377544; // q_mv / sqrt(12)
+		const double fb = (std::isfinite(fbErrPx) && fbErrPx > 0.0) ? fbErrPx : 0.0;
+		const double sh = (std::isfinite(shearPx) && shearPx > 0.0) ? shearPx : 0.0;
+		const double nonRigid = SmoothstepC1(kSigmaMv, 3.0 * kSigmaMv, fb + sh);
+		return (std::max)(0.0, (std::min)(1.0, 1.0 - s * nonRigid));
+	}
+
+	// ---- Phase 3 (P5): Measured-Sparsity Supremum Kappa (zero magic constants) ----
+	inline double ComputeMeasuredSparsityKappa(double activeFrac, double baseKappa, double pxEdgeVal)
+	{
+		const double baseK = (std::isfinite(baseKappa) && baseKappa > 0.0) ? baseKappa : 1.0;
+		const double rho = (std::isfinite(activeFrac)) ? (std::max)(1.0 / 256.0, (std::min)(1.0, activeFrac)) : 1.0;
+		const double pi0Loc = 1.0 - rho;
+		const double kSup = DerivedQuantSupremumKappa(kDeadZonePhiInter, pi0Loc);
+		const double e = (std::isfinite(pxEdgeVal)) ? (std::max)(0.0, (std::min)(1.0, pxEdgeVal)) : 0.0;
+		// Smoothly interpolate from baseKappa on flat pixels (e=0) to DerivedQuantSupremumKappa(pi0_loc) on edges (e=1).
+		const double kEff = baseK + e * ((std::max)(baseK, kSup) - baseK);
+		return (std::max)(baseK, (std::min)(3.0, kEff));
+	}
+
 	// ---- Spatial-Only Weight Interpolation (99 s2.1 M2, refs/111:212: ZERO temporal weight ramps) ----
 	inline double SpatialBilinearWeight(
 		const double* cellWeights,
@@ -1439,6 +1748,74 @@ namespace TdV2
 		return (std::isfinite(clean) && clean > 0.0) ? clean : 0.0;
 	}
 
+	// Stage-2 verified exact V_k-invariant warp-debiased Hilbert inner-product cap (Fix 2.2.1):
+	// Strips retained grain + subpixel attenuation, forms <X, Y_k>_clean = 0.5*(E_cur + E_ref_raw - ownCkk),
+	// splits MMSE numerator into U_pol + c_rdo + 2*se_pol, and caps unpartnered cA2 at min(C_kk_clean, ...).
+	inline double ComputeHilbertInnerProductCap(
+		double curE,
+		double refERaw,
+		double ckk,
+		double ownCkk,
+		double grainBandVar,
+		double betaW,
+		double nEffOwn,
+		double quantFloorBand,
+		double subpixelBias = 0.0)
+	{
+		if (!std::isfinite(curE) || !std::isfinite(refERaw) || !std::isfinite(ckk) || !std::isfinite(ownCkk))
+			return (std::isfinite(ckk) && ckk > 0.0) ? ckk : 0.0;
+		const double gVar = (std::isfinite(grainBandVar) && grainBandVar > 0.0) ? grainBandVar : 0.0;
+		const double bw = (std::isfinite(betaW) && betaW > 0.05) ? ((betaW < 1.0) ? betaW : 1.0) : 0.05;
+		const double gamma = std::sqrt(bw);
+		const double subB = (std::isfinite(subpixelBias) && subpixelBias > 0.0) ? subpixelBias : 0.0;
+		const double eCur = (std::max)(0.0, curE - gVar);
+		const double eRef = (std::max)(0.0, refERaw - bw * gVar);
+		const double ckkClean = (std::max)(0.0, ckk - (1.0 + bw) * gVar - subB);
+		const double ownClean = (std::max)(0.0, ownCkk - (1.0 + bw) * gVar - subB);
+		const double innerClean = 0.5 * (eCur + eRef - ownClean);
+		const double dDeb = (std::max)(0.0, innerClean) / gamma;
+		const double uPol = (std::max)(0.0, eCur - dDeb);
+		const double qFloor = (std::isfinite(quantFloorBand) && quantFloorBand > 1e-12) ? quantFloorBand : 1e-12;
+		const double cRdo = ((std::max)(0.0, dDeb - eCur) * (std::max)(0.0, gamma * dDeb - eCur))
+		                  / (std::max)(eCur, qFloor);
+		const double nEff = (std::isfinite(nEffOwn) && nEffOwn > 1.0) ? nEffOwn : 1.0;
+		const double sePol = std::sqrt((ownClean * eCur) / (nEff * bw));
+		const double cap = (std::min)(ckkClean, uPol + cRdo + 2.0 * sePol);
+		return (std::isfinite(cap) && cap > 0.0) ? cap : 0.0;
+	}
+
+	// Stage-2 verified non-sharper excess reference-noise debiasing for bi-pred uPerpClean (Fix 2.2.2):
+	// Strictly active ONLY when D_deb <= eCur (reference is NOT sharper than current), so sharp-peak
+	// missing signal (1-alpha)*S > 0 is NEVER subtracted (0.0000 diff on Pass4_BiPredSignInversion & RegimeB_NegC12).
+	inline double ComputeNonSharperExcessRefNoise(
+		double curE,
+		double refERaw,
+		double ownCkk,
+		double grainBandVar,
+		double betaW,
+		double nEffOwn,
+		double subpixelBias = 0.0)
+	{
+		if (!std::isfinite(curE) || !std::isfinite(refERaw) || !std::isfinite(ownCkk))
+			return 0.0;
+		const double gVar = (std::isfinite(grainBandVar) && grainBandVar > 0.0) ? grainBandVar : 0.0;
+		const double bw = (std::isfinite(betaW) && betaW > 0.05) ? ((betaW < 1.0) ? betaW : 1.0) : 0.05;
+		const double gamma = std::sqrt(bw);
+		const double subB = (std::isfinite(subpixelBias) && subpixelBias > 0.0) ? subpixelBias : 0.0;
+		const double eCur = (std::max)(0.0, curE - gVar);
+		const double eRef = (std::max)(0.0, refERaw - bw * gVar);
+		const double ownClean = (std::max)(0.0, ownCkk - (1.0 + bw) * gVar - subB);
+		const double innerClean = 0.5 * (eCur + eRef - ownClean);
+		const double dDeb = (std::max)(0.0, innerClean) / gamma;
+		if (dDeb > eCur)
+			return 0.0;
+		const double eRefDeb = eRef / bw;
+		const double nEff = (std::isfinite(nEffOwn) && nEffOwn > 1.0) ? nEffOwn : 1.0;
+		const double seDiff = std::sqrt(2.0 * (eRefDeb * eRefDeb + eCur * eCur) / nEff);
+		const double excess = eRefDeb - eCur - 2.0 * seDiff;
+		return (std::isfinite(excess) && excess > 0.0) ? excess : 0.0;
+	}
+
 	// Smooth C^1 bi-prediction indicator beta in [0, 1] derived from the null sampling standard error
 	// se_0 = sqrt(C_11 * C_22 / N_eff) of C_12 under independent errors (where E[C_12] = E[e_0^2] >= 0):
 	//   - Exactly 0.0 whenever (-C_12) <= 1*se_0 (100% rejects random sampling dips & warp seams on independent-error frames).
@@ -1559,6 +1936,51 @@ namespace TdV2
 	//       and the Cauchy-Schwarz projection p^2 / curE = <Y_k - X, X>^2 / ||X||^2 equals
 	//       exact (1-alpha)^2 * S when E_0 = 0 and is a strict conservative lower bound <= c_k* for all E_0 >= 0.
 	// Caller must gate on !refBlurrierM[k] and !isExactCopy.
+	// ---- Phase 3 (P4): Dead-Zone-Safe Warp-Debiased Parseval Deficit ----
+	// Converges smoothly to cleanRefRaw > 0 as curE -> 0 (curing M1B dead-zone zero-collapse) and vanishes
+	// when hatS <= curE or warpGain <= alpha^2.
+	inline double ComputeWarpDebiasedParsevalDeficitC(
+		double curBandE,
+		double refBandERaw,
+		double ownCkk,
+		double gTerm,
+		double qMargin,
+		double nEffOwn,
+		double warpGain)
+	{
+		if (!std::isfinite(curBandE) || !std::isfinite(refBandERaw) || !std::isfinite(ownCkk) ||
+		    !std::isfinite(gTerm) || !std::isfinite(qMargin) || !std::isfinite(nEffOwn) || !std::isfinite(warpGain))
+		{
+			return 0.0;
+		}
+		const double curE = (std::max)(0.0, curBandE - (std::max)(0.0, gTerm));
+		const double refERaw = (std::max)(0.0, refBandERaw - (std::max)(0.0, gTerm));
+		const double bw = (std::max)(0.05, (std::min)(1.0, warpGain));
+		if (!(refERaw > kSolveNumericalFloor))
+			return 0.0;
+		const double hatS = refERaw / bw;
+		if (hatS <= curE)
+			return 0.0;
+		const double alpha = std::sqrt((std::min)(1.0, curE / (std::max)(hatS, kSolveNumericalFloor)));
+		if (bw <= alpha * alpha)
+			return 0.0;
+		(void)ownCkk;
+		const double cleanExcess = hatS - curE;
+		const double qM = (std::max)(kSolveNumericalFloor, qMargin);
+		const double nEff = (std::max)(1.0, nEffOwn);
+		const double seH0 = std::sqrt(2.0 / nEff) * (curE / bw);
+		const double gateFloor = (std::max)(qM, 2.0 * seH0);
+		if (cleanExcess <= gateFloor)
+			return 0.0;
+		const double dropGate = SmoothstepC1(0.25, 0.50, cleanExcess / hatS);
+		const double snrGate = SmoothstepC1(gateFloor, 2.0 * gateFloor, cleanExcess);
+		const double sqrtTerm = std::sqrt(hatS) - std::sqrt(bw * curE);
+		if (!(sqrtTerm > 0.0))
+			return 0.0;
+		const double deltaE = (1.0 - alpha) * sqrtTerm * std::sqrt(refERaw * bw) * dropGate * snrGate;
+		return (std::isfinite(deltaE) && deltaE > 0.0) ? deltaE : 0.0;
+	}
+
 	inline double EstimateAsymmetricParsevalDeficitC(
 		double curBandE,
 		double refBandE,

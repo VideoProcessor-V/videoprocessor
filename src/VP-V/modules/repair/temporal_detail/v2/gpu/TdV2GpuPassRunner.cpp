@@ -130,13 +130,14 @@ namespace Gpu
 				sc.refFlags[0] = arena->Acquire(kArenaOwner, shFullR16);
 				sc.refFlags[1] = arena->Acquire(kArenaOwner, shFullR16);
 				sc.deltaScratch = arena->Acquire(kArenaOwner, shFullRG);
-				sc.deltaOutScratch = useNorm16Bands ? arena->Acquire(kArenaOwner, shFullRG) : nullptr;
+				const bool needDeltaOutScratch = useNorm16Bands && !(cfg_.realTimeLmOnly || p.auto4k60LmOnlyActive || !p.hasCleanSplit);
+				sc.deltaOutScratch = needDeltaOutScratch ? arena->Acquire(kArenaOwner, shFullRG) : nullptr;
 				sc.motionGate = arena->Acquire(kArenaOwner, shCell3RGBA);
 				sc.cellWeights = arena->Acquire(kArenaOwner, shCell3RGBA);
 				sc.cellDiagC = arena->Acquire(kArenaOwner, shCell3RGBA);
 				sc.cellStats = arena->Acquire(kArenaOwner, shCellStats);
 				sc.cellFocus = arena->Acquire(kArenaOwner, shCellRGBA);
-				ok = sc.AllNonNull(compactBands) && (!useNorm16Bands || sc.deltaOutScratch != nullptr);
+				ok = sc.AllNonNull(compactBands) && (!needDeltaOutScratch || sc.deltaOutScratch != nullptr);
 			}
 			if (!ok)
 			{
@@ -161,7 +162,7 @@ namespace Gpu
 
 		// P-TD C8/C8b (owner 12-05 O2): without an upstream split no carry/anchor/bank write happens and the fine band is untouched.
 		const bool carryWritesAllowed = p.hasCleanSplit;
-		const bool lmOnlyThisFrame = cfg_.realTimeLmOnly || !p.hasCleanSplit;
+		const bool lmOnlyThisFrame = cfg_.realTimeLmOnly || p.auto4k60LmOnlyActive || !p.hasCleanSplit;
 		const bool phaseAEarlyOut = cfg_.enablePhaseATileEarlyOut;
 		const bool needCarryClean = !phaseAEarlyOut || cfg_.enableCarryForward || cfg_.enableAnchoredCarry;
 		const bool needOutClean = (p.outCleanTex != nullptr) || !phaseAEarlyOut || (p.isConfirmedPeak && cfg_.enableAnchoredCarry);
@@ -189,11 +190,7 @@ namespace Gpu
 		{
 			// Zero-copy RealTime (tdDeltaTex == nullptr): reuse arena scratch instead of leaking persistent
 			// outDeltaTex_ (saves 66.4 MiB persistent VRAM at 4K and honors includeRealTimeInternalOutputs == false!).
-			if (compactBands && useNorm16Bands && sc.deltaOutScratch != nullptr)
-			{
-				dstOutDelta = sc.deltaOutScratch;
-			}
-			else if (compactBands && !useNorm16Bands && !p.transformIdentified8x8 && sc.deltaScratch != nullptr)
+			if (compactBands && !p.transformIdentified8x8 && sc.deltaScratch != nullptr)
 			{
 				dstOutDelta = sc.deltaScratch;
 			}
@@ -475,8 +472,11 @@ namespace Gpu
 		const float uRealTimeLmOnly = lmOnlyThisFrame ? 1.0f : 0.0f;
 		oc.realTimeLmOnlyActive = lmOnlyThisFrame;
 		oc.noSplitFineBandUntouched = !p.hasCleanSplit;
-		if (cfg_.realTimeLmOnly && standIns != nullptr)
-			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
+		if ((cfg_.realTimeLmOnly || p.auto4k60LmOnlyActive) && standIns != nullptr)
+			standIns->Engage(StandInKind::RealTimeLmOnlyActive,
+				p.auto4k60LmOnlyActive
+					? "TdV2GpuEngine F6 4K60 overload tier realTimeLmOnly active (L+M only, H bit-exact, Layer-4 skipped)"
+					: "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
 
 		if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, false) ||
 		    !Detail::EnsureTex(gpu, bandRingFiniteTex_, kBandRingSlots, 1, fmtR32, true, true, true, false) ||
@@ -703,7 +703,8 @@ namespace Gpu
 		const float uPeakCode = static_cast<float>(PeakCodeForBits(cfg_.sourceBits));
 
 		const bool checkerboardStats = cfg_.enableCheckerboardCellStats;
-		const bool bilinearWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
+		// Phase 3 (P4): Opt-in 4-tap Catmull-Rom bicubic warp in Preset::RealTime (2.01x half-pel H-band retention).
+		const bool bilinearWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp;
 		const bool needLumaStats = (cfg_.enableEdgeAwareWeightUpsample || cfg_.enableRegionTailoring || cfg_.enableRegionDeband);
 		const bool hasExtFocus = (!anyRegionFeature && hasRegionFocus);
 		const bool wantExportFocusMap = cfg_.enableFocusMapBokehGate || (p.outLumaFocusMapTex != nullptr);
@@ -1365,7 +1366,7 @@ namespace Gpu
 			if (coreHeaderCache_.warpHdr.empty())
 			{
 				coreHeaderCache_.warpHdr = staticGeom + norm16Defines + phaseADefine +
-					(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) +
+					(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) + (cfg_.enableBimodalWarpSelector ? VpvGpu::DefineInt("TD_BIMODAL_WARP_SEL", 1) : std::string()) +
 					VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 					Shaders::kCoreHelpers + Shaders::kPass1WarpHeader;
 			}
@@ -1376,7 +1377,7 @@ namespace Gpu
 			if (coreHeaderCache_.warpBandHdr.empty())
 			{
 				coreHeaderCache_.warpBandHdr = staticGeom + norm16Defines + phaseADefine +
-					(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) +
+					(bilinearWarp ? VpvGpu::DefineInt("TD_BILINEAR_WARP", 1) : std::string()) + (cfg_.enableBimodalWarpSelector ? VpvGpu::DefineInt("TD_BIMODAL_WARP_SEL", 1) : std::string()) +
 					VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0) +
 					VpvGpu::DefineInt("TD_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 					Shaders::kCoreHelpers;
@@ -1566,7 +1567,7 @@ namespace Gpu
 				VpvGpu::Var("u_h3", &uH[3]), VpvGpu::Var("u_h4", &uH[4]), VpvGpu::Var("u_h5", &uH[5]),
 				VpvGpu::Var("u_h6", &uH[6]), VpvGpu::Var("u_h7", &uH[7]), VpvGpu::Var("u_h8", &uH[8])
 			};
-			if (!runPass("td_v2_p1_warp", getWarpHdr(), Shaders::kPass1WarpAndGate, dw, 7, wv, 19, fullGx, fullGy, 16, 16, shmemWarp))
+			if (!runPass("td_v2_p1_warp", getWarpHdr(), Shaders::CachedPass1WarpAndGateBody().c_str(), dw, 7, wv, 19, fullGx, fullGy, 16, 16, shmemWarp))
 			{
 				resetCarryIfActive();
 				return failCore("td_v2_p1_warp dispatch failed", StandInKind::GpuDispatchFailed);
@@ -2152,17 +2153,22 @@ namespace Gpu
 					const float uFreezeHist = freezeHist ? 1.0f : 0.0f;
 					const float uElapsedSec = static_cast<float>(elapsedSec_);
 					const float uHorizonSec = static_cast<float>(kA2eHistoryHorizonSec);
+					if (ebHistResetPending_)
+						ebGopEpoch_ = 0;
+					else if (!freezeHist && (p.frameRole == QualityPattern::FrameRole::Peak || p.isConfirmedPeak))
+						ebGopEpoch_ = (ebGopEpoch_ + 1u) & 0xFFFFu;
 					const float uFrameRoleF = static_cast<float>(static_cast<int>(p.frameRole));
 					const float uWriteSlot = static_cast<float>(ebHistWriteIdx_);
 					const float uCapFactor = static_cast<float>(kA2eOverEstimateCapFactor);
 					const float uEbHistSlots = static_cast<float>(ebHistH);
+					const float uGopEpoch = static_cast<float>(ebGopEpoch_ & 0xFFFFu);
 					pl_shader_desc dh[4] = {
 						VpvGpu::Sampled("eb_prior_in", ebPriorRawTex_),
 						VpvGpu::Sampled("eb_hist_in", ebHistTex_[srcHist]),
 						VpvGpu::Storage("eb_hist_out", ebHistTex_[dstHist]),
 						VpvGpu::Storage("eb_prior_out", ebPriorTex_)
 					};
-					pl_shader_var vh[8] = {
+					pl_shader_var vh[9] = {
 						VpvGpu::Var("u_reset_cut", &uResetCut),
 						VpvGpu::Var("u_freeze_hist", &uFreezeHist),
 						VpvGpu::Var("u_elapsed_sec", &uElapsedSec),
@@ -2170,12 +2176,13 @@ namespace Gpu
 						VpvGpu::Var("u_frame_role", &uFrameRoleF),
 						VpvGpu::Var("u_write_slot", &uWriteSlot),
 						VpvGpu::Var("u_cap_factor", &uCapFactor),
-						VpvGpu::Var("u_eb_hist_slots", &uEbHistSlots)
+						VpvGpu::Var("u_eb_hist_slots", &uEbHistSlots),
+						VpvGpu::Var("u_gop_epoch", &uGopEpoch)
 					};
 					if (coreHeaderCache_.ebHistHdr.empty())
 						coreHeaderCache_.ebHistHdr = staticGeom + Shaders::kCoreHelpers;
 					if (!runPass("td_v2_p2_eb_hist", coreHeaderCache_.ebHistHdr, Shaders::kPass2EbHistoryUpdate,
-					             dh, 4, vh, 8, 1, 1, ebHistH, 1))
+					             dh, 4, vh, 9, 1, 1, ebHistH, 1))
 					{
 						resetCarryIfActive();
 						return failCore("td_v2_p2_eb_hist dispatch failed", StandInKind::GpuDispatchFailed);
@@ -2233,7 +2240,7 @@ namespace Gpu
 							rawA2e.valid = anyV;
 							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
 							const EmpiricalOwnErrorPrior effA2e = histRef.ApplyCapAndRecord(
-								rawA2e, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
+								rawA2e, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat, p.isConfirmedPeak);
 							for (int ac = 0; ac < 2; ++ac)
 							{
 								for (int b = 0; b < 3; ++b)
@@ -2256,7 +2263,7 @@ namespace Gpu
 						{
 							A2ePriorHistory& histRef = asymBlindC ? a2eHistoryPerRef_[static_cast<size_t>(rs)] : a2eHistory_;
 							const EmpiricalOwnErrorPrior effA2e = histRef.ApplyCapAndRecord(
-								EmpiricalOwnErrorPrior{}, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat);
+								EmpiricalOwnErrorPrior{}, p.frameRole, cfg_.sourceHz, (p.fadeKeep < 1.0) || p.isPulldownRepeat, false, p.isPulldownRepeat, p.isConfirmedPeak);
 							for (int ac = 0; ac < 2; ++ac)
 							{
 								for (int b = 0; b < 3; ++b)
@@ -2638,9 +2645,11 @@ namespace Gpu
 		// read curBandsMH with zero aliasing. Invariant: after P4 the only reader of refBandsMH is the Kalman update at
 		// p.anchoredCarryRefIdx, so the scratch slot must differ from it (at K=1 the anchor index is 0).
 		const int p4ScratchSlot = Detail::SelectP4ScratchRefSlot(p.anchoredCarryRefIdx);
-		pl_tex p4SmoothTex = (dstOutDelta == sc.deltaScratch && compactBands && !useNorm16Bands && sc.refBandsMH[p4ScratchSlot] != nullptr)
-			? sc.refBandsMH[p4ScratchSlot]
-			: sc.deltaScratch;
+		pl_tex p4SmoothTex = (dstOutDelta == sc.deltaScratch && compactBands && useNorm16Bands && sc.deltaOutScratch != nullptr)
+			? sc.deltaOutScratch
+			: ((dstOutDelta == sc.deltaScratch && compactBands && !useNorm16Bands && sc.refBandsMH[p4ScratchSlot] != nullptr)
+				? sc.refBandsMH[p4ScratchSlot]
+				: sc.deltaScratch);
 		if (lmOnlyThisFrame)
 		{
 			// Pass 4 (Workstream 4 / Owner Option 4): H-band is untouched -> skip Layer-4 G_fine blur & smooth guard!
@@ -2745,7 +2754,7 @@ namespace Gpu
 			const size_t nP4Blurs = sameCleanRec ? 1u : 2u;
 			const size_t shmemP4 = (nP4Blurs * p4TileSlots +
 			                        nP4Blurs * fineTileDim * 17u +
-			                        256u + 3u) * sizeof(float);
+			                        256u + 4u) * sizeof(float);
 			if (!runPass("td_v2_p4_fused_apply_guard", p4Hdr, Shaders::CachedPass4FusedApplyGuardBody().c_str(),
 			             d4, nD4, v4, 10, cw, ch, 16, 16, shmemP4))
 			{

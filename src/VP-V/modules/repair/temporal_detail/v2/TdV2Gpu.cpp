@@ -909,6 +909,14 @@ namespace Gpu
 			{
 				++anchorAgeFrames_;
 			}
+			if (!effectiveCut && !isFadeActive && !in.isPulldownRepeat && !isAuxLumaPass &&
+			    (in.isConfirmedPeak || in.frameRole == QualityPattern::FrameRole::Peak))
+			{
+				ebGopEpoch_ = (ebGopEpoch_ + 1u) & 0xFFFFu;
+				a2eHistory_.AdvanceGopEpoch();
+				for (auto& h : a2eHistoryPerRef_)
+					h.AdvanceGopEpoch();
+			}
 			if (!isAuxLumaPass && !in.isPulldownRepeat)
 			{
 				hasLastSeq_ = true;
@@ -968,6 +976,7 @@ namespace Gpu
 		p.recYTex = in.receivedYTex;
 		p.curCleanTex = curCleanTex;
 		p.hasCleanSplit = hasClean;
+		p.auto4k60LmOnlyActive = adaptiveKGpu.auto4k60LmOnlyActive;
 		p.motionVecTex = hasPrepackedMotion ? in.motionVecTex : nullptr;
 		p.motionMetaTex = hasPrepackedMotion ? in.motionMetaTex : nullptr;
 		p.motionMetaFbSlotMask = in.motionMetaFbSlotMask;

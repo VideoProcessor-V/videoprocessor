@@ -548,7 +548,8 @@ for (int b = 0; b < 3; ++b)
                         if (texelFetch(motion_gate, ivec2(lk * TD_CW + cell.x, cell.y), 0).x > 0.0)
                         {
                             float dLoc = sqrt(max(0.0, C[lk][lk]));
-                            if (localPeakCnt == 0 || dLoc > rmsLocalL)
+                            // Phase 3 (P2-Core): min across local peaks so one matching disoccluded local peak witnesses disocclusion.
+                            if (localPeakCnt == 0 || dLoc < rmsLocalL)
                                 rmsLocalL = dLoc;
                             localPeakCnt += 1;
                         }
@@ -675,7 +676,7 @@ for (int b = 0; b < 3; ++b)
                 }
             }
             else if (!exactCopy && u_use_empirical_u > 0.5 && estMode != 1 &&
-                     ((rtLmOnly && b == 1) || (b == 2 && partner >= 0)))
+                     ((rtLmOnly && b == 1) || ((b == 1 || b == 2) && partner >= 0)))
             {
                 if (rtLmOnly && b == 1)
                 {
@@ -685,19 +686,40 @@ for (int b = 0; b < 3; ++b)
                 }
                 else
                 {
-                    float diffCleanA2 = cleanRefEK - cleanCurEK;
-                    if (diffCleanA2 > qMarginK && cleanRefEK > TD_NUM_FLOOR)
-                    {
-                        float dropGate = td_smoothstep_c1(0.25, 0.50, diffCleanA2 / cleanRefEK);
-                        float snrGate = td_smoothstep_c1(qMarginK, 2.0 * qMarginK, diffCleanA2);
-                        float refBandEA2 = (k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z);
-                        float deltaEA2 = td_est_energy_deficit(refBandEA2, curHVar, effRetGVar, bGain, psdScale) * dropGate * snrGate;
-                        rawA2 = max(rawA2, deltaEA2);
-                    }
+                    float curBandEA2 = (b == 1) ? curMVar : curHVar;
+                    float refBandEA2 = (b == 1)
+                        ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                        : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                    float ownCkkA2 = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                    float nEffOwnA2 = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
+                    float bwA2 = td_band_warp_gain(b, refMv[k]);
+                    float deltaEA2 = td_warp_debiased_parseval_deficit(
+                        curBandEA2, refBandEA2, ownCkkA2, gTermK, qMarginK, nEffOwnA2, bwA2);
+                    rawA2 = max(rawA2, deltaEA2);
                 }
             }
             // Plan L81 physical upper bound: c_k in [0, C_{k,k}].
             float cA2 = min(rawA2, C[k][k]);
+            if (partner < 0 && !exactCopy && useA2ePriorK)
+            {
+                if (b == 0)
+                {
+                    cA2 = min(cA2, max(0.0, C[k][k] - 2.0 * gTermK));
+                }
+                else
+                {
+                    float curBandEH = (b == 1) ? curMVar : curHVar;
+                    float refBandEH = (b == 1)
+                        ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                        : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                    float ownCkkH = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                    float bwH = td_band_warp_gain(b, refMv[k]);
+                    float nEffOwnH = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
+                    float qFloorH = TD_BASE_QUANT_VAR * bGain;
+                    float cHilb = td_hilbert_inner_cap(curBandEH, refBandEH, C[k][k], ownCkkH, gTermK, bwH, nEffOwnH, qFloorH, 0.0);
+                    cA2 = min(cA2, cHilb);
+                }
+            }
             float cA1 = cA2;
             float betaBiPred = 0.0;
             if (b == 2 && !blurrierK && asymBlindC && !exactCopy && estMode != 1)
@@ -738,6 +760,29 @@ for (int b = 0; b < 3; ++b)
                 if (betaBiPred > 0.0)
                 {
                     float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], effRetGVar, bGain, psdScale, subBias);
+                    float vExKBi = 0.0;
+                    if (b >= 1)
+                    {
+                        float curBandEBi = (b == 1) ? curMVar : curHVar;
+                        float refBandEK = (b == 1)
+                            ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                            : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                        float refBandEP = (b == 1)
+                            ? ((partner == 0) ? refE_M.x : ((partner == 1) ? refE_M.y : refE_M.z))
+                            : ((partner == 0) ? refE_H.x : ((partner == 1) ? refE_H.y : refE_H.z));
+                        float ownCkkKBi = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                        float ownCkkPBi = hasOwnStats ? ((partner == 0) ? ownDiag.x : ((partner == 1) ? ownDiag.y : ownDiag.z)) : C[partner][partner];
+                        float bwK = td_band_warp_gain(b, refMv[k]);
+                        float bwP = td_band_warp_gain(b, refMv[partner]);
+                        float nEffOwnBi = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
+                        float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTermK, bwK, nEffOwnBi, subBias);
+                        float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTermK, bwP, nEffOwnBi, subBias);
+                        vExKBi = vExK;
+                        float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
+                        float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
+                        float exTerm = aStar * aStar * vExK + (1.0 - aStar) * (1.0 - aStar) * vExP;
+                        uPerpClean = max(0.0, uPerpClean - exTerm);
+                    }
                     float cBiPred = uPerpClean;
                     float cSelfCap = max(0.0, C[k][k]);
                     if (b >= 1)
@@ -748,7 +793,7 @@ for (int b = 0; b < 3; ++b)
                             : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
                         if (cleanRefEK >= cleanCurEK)
                         {
-                            float deltaE = td_est_energy_deficit(refBandE, curBandE, effRetGVar, bGain, psdScale);
+                            float deltaE = max(0.0, td_est_energy_deficit(refBandE, curBandE, effRetGVar, bGain, psdScale) - vExKBi);
                             cBiPred = max(uPerpClean, deltaE);
                             cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                         }
@@ -1119,12 +1164,16 @@ vec4 slice0 = vec4(
     clamp(cellWeightSumAll / 3.0, 0.0, 1.0),
     clamp(midWeightSum, 0.0, 1.0),
     resEnergyClamped);
+float fp16DetailRms = td_is_bad(spatialDetailRms) ? 0.0 : clamp(spatialDetailRms, 0.0, 65504.0);
+float fp16RetG = td_is_bad(cellRetGVar) ? 0.0 : clamp(sqrt(max(0.0, cellRetGVar)), 0.0, 65504.0);
+float fp16A2Rms = (td_is_bad(u_a2_total_var) || td_is_bad(cellStepScaleSq)) ? 0.0 : clamp(sqrt(max(0.0, u_a2_total_var * cellStepScaleSq)), 0.0, 65504.0);
+float fp16Drift = td_is_bad(measuredDriftPx) ? 0.0 : clamp(measuredDriftPx, 0.0, 65504.0);
 vec4 slice1 = vec4(
-    spatialDetailRms,
+    fp16DetailRms,
     stabilityOut,
-    sqrt(max(0.0, cellRetGVar)),
-    sqrt(max(0.0, u_a2_total_var * cellStepScaleSq)));
-vec4 slice2 = vec4(1.0, 0.0, measuredDriftPx, float(activeBandBits));
+    fp16RetG,
+    fp16A2Rms);
+vec4 slice2 = vec4(1.0, 0.0, fp16Drift, float(activeBandBits));
 
 imageStore(td_maps, ivec2(cell.x, cell.y), slice0);
 imageStore(td_maps, ivec2(cell.x, TD_CH + cell.y), slice1);

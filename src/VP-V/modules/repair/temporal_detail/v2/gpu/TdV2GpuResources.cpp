@@ -339,7 +339,7 @@ namespace Gpu
 					// SC-06: 16-bit normalized integer (RG16) band storage for sourceBits <= 12 (50% less band VRAM & bandwidth; NEVER FP16!).
 					pushReq(uw, uh, VpSkeleton::TexFormat::RG16, 4);         // curBandsMH, refBandsMH[0..2]
 					pushReq(wHalf, hHalf, VpSkeleton::TexFormat::RG16, 5);   // curBandsLD3, refBandsLD3[0..2], bandHalfTmp
-					pushReq(uw, uh, VpSkeleton::TexFormat::RG32F, 2);        // deltaScratch + deltaOutScratch (strictly FP32; eliminates persistent outDeltaTex_!)
+					pushReq(uw, uh, VpSkeleton::TexFormat::RG32F, 2); // deltaScratch (+ RG32F deltaOutScratch when !realTimeLmOnly)
 				}
 				else
 				{
@@ -427,6 +427,7 @@ namespace Gpu
 		gpuEbHistoryWarm_ = false;
 		ebHistSlot_ = 0;
 		ebHistWriteIdx_ = 0;
+		ebGopEpoch_ = 0;
 		ebHistResetPending_ = true;
 		ebPriorIsZeroed_ = false;
 		csumSlot_ = 0;

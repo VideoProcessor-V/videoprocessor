@@ -65,7 +65,9 @@ namespace Shaders
 
 	// ---- PASS 1B: 20x20 LDS-Tiled Active-Rect Safe Bicubic Warp + Packed 3-Ref Flags (Speedups 5 & 6) ----
 	extern const char* const kPass1WarpHeader;
-	extern const char* const kPass1WarpAndGate;
+	extern const char* const kPass1WarpAndGatePart1;
+	extern const char* const kPass1WarpAndGatePart2;
+	const std::string& CachedPass1WarpAndGateBody();
 
 	// ---- PASS 1C (Reference): LDS-Tiled Single-Loop Separable Blurs (Speedup 1 — Bit-Exact FP32) ----
 	extern const char* const kPass1BandHHeader;

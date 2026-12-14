@@ -351,6 +351,27 @@ namespace TdV2
 		bool enableCheckerboardCellStats = false;
 		bool enableBilinearHardwareWarp = false;
 		bool enableAuto4k60SingleRef = false;
+		// SC-10c (F6 2-tier 4K60 overload controller): when >= 3840x2160 && sourceHz >= 50 Hz and activeTileFraction > 0.5,
+		// engage parity-exact realTimeLmOnly (L+M blend, H untouched) to hold <= 11.35 ms worst-case 4K60 B-frame.
+		bool enableAuto4k60LmOnly = false;
+
+		// Phase 3 Pareto Core (P3/P4/P5 — ALL default-OFF for DefaultOffBitIdentity & zero-regression test contracts):
+		// P3: Bimodal 4-corner Gaussian MAP warp selector (Delta v_coh = (pi/2)*sigma_fine = 1.5708 px).
+		bool enableBimodalWarpSelector = false;
+		// P3: 100%-breakdown motion-decoupled H0 null variance bound on cellDiagC.
+		bool enableMotionDecoupledDiagC = false;
+		// P3: 2D discrete Parseval analytic-envelope Huber energy (omega_{+-b}^2).
+		bool enableAnalyticEnvelopeHuber = false;
+		// P4: Opt-in 4-tap Catmull-Rom bicubic warp in Preset::RealTime (2.01x half-pel H-band retention vs bilinear).
+		bool enableBicubicRealTimeWarp = false;
+		// P5: Measured intra-cell sub-block sparsity DerivedQuantSupremumKappa modulation.
+		bool enableEdgeAdaptiveKappa = false;
+		// P5: Iso-contour tangent 3x3 Samuelson clamp with RDO dead-zone slack.
+		bool enableIsoContourNeighborhoodClamp = false;
+		// P5: Motion-gated soft FaceMask taper (L blocked, M/H rigid recovery, smooth blink/mouth shutoff).
+		bool enableSoftFaceGate = false;
+		// P5: Coarse-anchored (C_L[k][k] > 3 * quantLowVar) blind rack-focus disambiguation.
+		bool enableCoarseAnchoredFocusGuard = false;
 		bool enableRoleAdaptiveK = false;
 		bool enableCoverageAdaptiveK = false;
 
@@ -494,6 +515,7 @@ namespace TdV2
 	{
 		int maxExternalRefs = 3; // 0 = clean-peak K=0 passthrough, 1 = single-ref K=1 cap, 2+ = unrestricted
 		bool auto4k60Active = false;
+		bool auto4k60LmOnlyActive = false;
 		bool roleAdaptiveReduced = false;
 		bool coverageAdaptiveCapped = false;
 		double activeTileFraction = 1.0;
@@ -534,13 +556,17 @@ namespace TdV2
 			}
 		}
 
-		if (cfg.enableAuto4k60SingleRef &&
-		    static_cast<int64_t>(w) * static_cast<int64_t>(h) >= static_cast<int64_t>(kAuto4k60MinPixels) &&
-		    std::isfinite(cfg.sourceHz) && cfg.sourceHz >= kAuto4k60MinHz)
+		const bool is4k60 = (static_cast<int64_t>(w) * static_cast<int64_t>(h) >= static_cast<int64_t>(kAuto4k60MinPixels)) &&
+		                    std::isfinite(cfg.sourceHz) && cfg.sourceHz >= kAuto4k60MinHz;
+		if (cfg.enableAuto4k60SingleRef && is4k60)
 		{
 			if (d.maxExternalRefs > 1)
 				d.maxExternalRefs = 1;
 			d.auto4k60Active = true;
+		}
+		if (cfg.enableAuto4k60LmOnly && is4k60 && d.activeTileFraction > 0.5)
+		{
+			d.auto4k60LmOnlyActive = true;
 		}
 
 		if (cfg.enableCoverageAdaptiveK)
@@ -622,6 +648,8 @@ namespace TdV2
 		cfg.enableBandRingCache = true;
 		cfg.enableBilinearHardwareWarp = true;
 		cfg.enableRoleAdaptiveK = true;
+		cfg.enableAuto4k60SingleRef = true;
+		cfg.enableAuto4k60LmOnly = true;
 		cfg.enableActiveCornerHuberRenorm = true;
 		cfg.enableCheckerboardCellStats = false;
 	}

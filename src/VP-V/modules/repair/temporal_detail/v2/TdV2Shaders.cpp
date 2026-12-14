@@ -86,25 +86,27 @@ int td_unpack_ref_flags(uint packed, int refIdx)
 // - Signed H / D3 maps [-0.75*peak, +0.75*peak] with exact integer zero-point 32767/65535 so 0.0 round-trips bit-exact!
 // - When TD_BAND_NORM16 == 0 (default / Reference / >12-bit), all helpers compile to pure FP32 identity.
 #if defined(TD_BAND_NORM16) && TD_BAND_NORM16
+const float TD_UNORM16_Z_L = 10923.0 / 65535.0;
+const float TD_UNORM16_Z_S = 32767.0 / 65535.0;
 float td_pack_band_l(float v)
 {
-    float span = 1.5 * TD_NORM16_PEAK;
-    return clamp(v / span + (10923.0 / 65535.0), 0.0, 1.0);
+    float invSpan = 1.0 / (1.5 * TD_NORM16_PEAK);
+    return clamp(v * invSpan + TD_UNORM16_Z_L, 0.0, 1.0);
 }
 float td_unpack_band_l(float u)
 {
-    float span = 1.5 * TD_NORM16_PEAK;
-    return (u * 65535.0 - 10923.0) * (span / 65535.0);
+    // Stage-2 Amendment V-10: bit-exact +0.0f at u == TD_UNORM16_Z_L (2 FP32 ops, zero naive-FMA drift).
+    return (u - TD_UNORM16_Z_L) * (1.5 * TD_NORM16_PEAK);
 }
 float td_pack_band_s(float v)
 {
-    float halfSpan = 0.75 * TD_NORM16_PEAK;
-    return clamp((v / halfSpan) * (32767.0 / 65535.0) + (32767.0 / 65535.0), 0.0, 1.0);
+    float invHalf = (32767.0 / 65535.0) / (0.75 * TD_NORM16_PEAK);
+    return clamp(v * invHalf + TD_UNORM16_Z_S, 0.0, 1.0);
 }
 float td_unpack_band_s(float u)
 {
-    float halfSpan = 0.75 * TD_NORM16_PEAK;
-    return (u * 65535.0 - 32767.0) * (halfSpan / 32767.0);
+    // Stage-2 Amendment V-10: bit-exact +0.0f at u == TD_UNORM16_Z_S (2 FP32 ops, zero naive-FMA drift).
+    return (u - TD_UNORM16_Z_S) * (0.75 * TD_NORM16_PEAK * (65535.0 / 32767.0));
 }
 vec2 td_pack_band_mh(vec2 mh) { return vec2(td_pack_band_l(mh.x), td_pack_band_s(mh.y)); }
 vec2 td_unpack_band_mh(vec2 u) { return vec2(td_unpack_band_l(u.x), td_unpack_band_s(u.y)); }
@@ -120,6 +122,46 @@ vec2 td_unpack_band_mh(vec2 u) { return u; }
 vec2 td_pack_band_ld3(vec2 ld3) { return ld3; }
 vec2 td_unpack_band_ld3(vec2 u) { return u; }
 #endif
+
+// Stage-2 Amendment V-10: FTZ-safe R32_UINT 2-LSB flag packing for deltaScratch (!runDctPocs):
+// Immune to D3D11 subnormal flush-to-zero when outX == 0.0f && flags != 0; pre-rounds +2u for e >= 12.
+uint td_pack_delta_u32(float x, uint flags)
+{
+    uint bits = floatBitsToUint(td_is_bad(x) ? 0.0 : x);
+    uint expField = (bits >> 23u) & 0xFFu;
+    if (expField >= 12u && expField < 254u)
+        bits = (bits + 2u) & 0xFFFFFFFCu;
+    else
+        bits = bits & 0xFFFFFFFCu;
+    return bits | (flags & 3u);
+}
+vec2 td_unpack_delta_u32(uint packed)
+{
+    float val = uintBitsToFloat(packed & 0xFFFFFFFCu);
+    float fl = float(packed & 3u);
+    return vec2(td_is_bad(val) ? 0.0 : val, fl);
+}
+
+vec2 td_cam_subblock_res(vec2 mvPx, int cx, int cy, float h0, float h1, float h2, float h3, float h4, float h5, float h6, float h7, float h8)
+{
+#if defined(TD_BIMODAL_WARP_SEL) && TD_BIMODAL_WARP_SEL
+    if (!td_is_bad(mvPx.x) && !td_is_bad(mvPx.y))
+    {
+        float ccx = float(cx * TD_CELL_PX) + 0.5 * float(TD_CELL_PX) - 0.5;
+        float ccy = float(cy * TD_CELL_PX) + 0.5 * float(TD_CELL_PX) - 0.5;
+        float chw = h6 * ccx + h7 * ccy + h8;
+        if (abs(chw) > TD_HOMOGRAPHY_W_FLOOR)
+        {
+            vec2 vCam = vec2((h0 * ccx + h1 * ccy + h2) / chw - ccx,
+                             (h3 * ccx + h4 * ccy + h5) / chw - ccy);
+            vec2 dv = mvPx - vCam;
+            if (!td_is_bad(dv.x) && !td_is_bad(dv.y) && dot(dv, dv) <= 0.09375)
+                return dv;
+        }
+    }
+#endif
+    return vec2(0.0);
+}
 )GLSL";
 
 	// P-TD C6 (spec C6 / API CONTRACT 2): add-back fraction in quadrature, FP32 twin of AddBackLaw::EvaluateQuadrature.

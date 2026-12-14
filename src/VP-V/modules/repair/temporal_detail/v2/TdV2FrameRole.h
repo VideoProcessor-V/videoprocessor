@@ -205,10 +205,15 @@ namespace TdV2
 		{
 			double timeSec = 0.0;
 			QualityPattern::FrameRole role = QualityPattern::FrameRole::Unknown;
+			uint32_t gopEpoch = 0;
 			EmpiricalOwnErrorPrior prior;
 		};
 
 		void Reset();
+
+		// Fix 2.2.1: Advance GOP epoch on K == 0 confirmed Peak frames so epoch isolation stays active
+		// even when Peak frames return early without blending references.
+		void AdvanceGopEpoch() { currentGopEpoch_ = (currentGopEpoch_ + 1u) & 0xFFFFu; }
 
 		bool HasValidHistory() const { return !history_.empty() || (hasFrozenPrior_ && frozenPrior_.valid); }
 
@@ -221,13 +226,15 @@ namespace TdV2
 			double sourceHz,
 			bool freezeDiscontinuity,
 			bool resetOnCut,
-			bool freezeClock = false);
+			bool freezeClock = false,
+			bool isConfirmedPeak = false);
 
 		size_t Size() const { return history_.size(); }
 
 	private:
 		std::deque<Entry> history_;
 		double elapsedSec_ = 0.0;
+		uint32_t currentGopEpoch_ = 0;
 		bool hasFrozenPrior_ = false;
 		EmpiricalOwnErrorPrior frozenPrior_;
 	};
@@ -268,7 +275,11 @@ namespace TdV2
 		const std::vector<double>* revCurWarpedMidEnergy = nullptr,
 		const std::vector<double>* revCurWarpedFineEnergy = nullptr,
 		StandInRegistry* standIns = nullptr,
-		double hBandTopSigma = 0.0);
+		double hBandTopSigma = 0.0,
+		bool bilinearWarp = false,
+		const std::vector<double>* prevOwnDiffVarM = nullptr,
+		const std::vector<double>* prevOwnDiffVarH = nullptr,
+		const std::vector<double>* prevRetainedGrainVar = nullptr);
 
 	// =========================================================================
 	// Pass 3B — Forensic Blind Keyframe / Peak Detector (TD-GOP-PEAK-V2)

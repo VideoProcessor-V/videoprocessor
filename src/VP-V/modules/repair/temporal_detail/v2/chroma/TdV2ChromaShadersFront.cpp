@@ -1427,7 +1427,7 @@ if (tid == 0)
                 float cEn = cM2 + cE3;
                 float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
                 float clCM2 = max(0.0, cM2 - stepNoiseVar * TD_GAIN_MID);
-                float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_D3);
+                float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_LOW_DEMEAN);
                 float cFDeb = (clCM2 + clCE3 > TD_NUM_FLOOR) ? (clCM2 / (clCM2 + clCE3 + TD_NUM_FLOOR)) : cF;
                 float eC = td_smoothstep_c1(0.5 * structFloor, 2.0 * structFloor, cEn);
                 float rC = td_smoothstep_c1(TD_F_DEFOCUS, TD_F_SHARP, cFDeb);
@@ -1453,10 +1453,10 @@ if (tid == 0)
                     float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
                     float rF = (rEn > TD_NUM_FLOOR) ? (rM2 / (rEn + TD_NUM_FLOOR)) : 1.0;
                     float clCM2 = max(0.0, cM2 - stepNoiseVar * TD_GAIN_MID);
-                    float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_D3);
+                    float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_LOW_DEMEAN);
                     float cFDeb = (clCM2 + clCE3 > TD_NUM_FLOOR) ? (clCM2 / (clCM2 + clCE3 + TD_NUM_FLOOR)) : cF;
                     float clRM2 = max(0.0, rM2 - TD_BASE_QUANT_VAR * TD_GAIN_MID);
-                    float clRE3 = max(0.0, rE3 - TD_BASE_QUANT_VAR * TD_GAIN_D3);
+                    float clRE3 = max(0.0, rE3 - TD_BASE_QUANT_VAR * TD_GAIN_LOW_DEMEAN);
                     float rFDeb = (clRM2 + clRE3 > TD_NUM_FLOOR) ? (clRM2 / (clRM2 + clRE3 + TD_NUM_FLOOR)) : rF;
                     if (rEn > structFloor && cM2 < rM2 && cFDeb < TD_F_SHARP &&
                         (rFDeb - cFDeb) > TD_F_SHIFT_DELTA && (sqrt(rM2) - sqrt(cM2)) > quantMidBound)
@@ -1973,10 +1973,10 @@ if (tid == 0)
                 float cF = (cEn > TD_NUM_FLOOR) ? (cM2 / (cEn + TD_NUM_FLOOR)) : 1.0;
                 float rF = (rEn > TD_NUM_FLOOR) ? (rM2 / (rEn + TD_NUM_FLOOR)) : 1.0;
                 float clCM2 = max(0.0, cM2 - stepNoiseVar * TD_GAIN_MID);
-                float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_D3);
+                float clCE3 = max(0.0, cE3 - stepNoiseVar * TD_GAIN_LOW_DEMEAN);
                 float cFDeb = (clCM2 + clCE3 > TD_NUM_FLOOR) ? (clCM2 / (clCM2 + clCE3 + TD_NUM_FLOOR)) : cF;
                 float clRM2 = max(0.0, rM2 - TD_BASE_QUANT_VAR * TD_GAIN_MID);
-                float clRE3 = max(0.0, rE3 - TD_BASE_QUANT_VAR * TD_GAIN_D3);
+                float clRE3 = max(0.0, rE3 - TD_BASE_QUANT_VAR * TD_GAIN_LOW_DEMEAN);
                 float rFDeb = (clRM2 + clRE3 > TD_NUM_FLOOR) ? (clRM2 / (clRM2 + clRE3 + TD_NUM_FLOOR)) : rF;
                 if (rEn > structFloor && cM2 < rM2 && cFDeb < TD_F_SHARP &&
                     (rFDeb - cFDeb) > TD_F_SHIFT_DELTA && (sqrt(rM2) - sqrt(cM2)) > quantMidBound)
@@ -2563,6 +2563,31 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         if (betaBiPred > 0.0)
                         {
                             float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], retG, bGain, psdScale, 0.0);
+                            float vExKBi = 0.0;
+                            if (b >= 1)
+                            {
+                                float curBandEBi = (b == 1) ? chRefEM.w : chRefEH.w;
+                                float refBandEK = (b == 1)
+                                    ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
+                                    : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
+                                float refBandEP = (b == 1)
+                                    ? ((partner == 0) ? chRefEM.x : ((partner == 1) ? chRefEM.y : chRefEM.z))
+                                    : ((partner == 0) ? chRefEH.x : ((partner == 1) ? chRefEH.y : chRefEH.z));
+                                float ownCkkKBi = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
+                                float ownCkkPBi = hasOwnEb ? ((partner == 0) ? ownDiagEb.x : ((partner == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[partner][partner];
+                                vec2 mvKBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
+                                vec2 mvPBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(partner), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
+                                float bwK = td_band_warp_gain(b, mvKBi);
+                                float bwP = td_band_warp_gain(b, mvPBi);
+                                float nEffOwnBi = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
+                                float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTerm, bwK, nEffOwnBi, 0.0);
+                                float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTerm, bwP, nEffOwnBi, 0.0);
+                                vExKBi = vExK;
+                                float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
+                                float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
+                                float exTerm = aStar * aStar * vExK + (1.0 - aStar) * (1.0 - aStar) * vExP;
+                                uPerpClean = max(0.0, uPerpClean - exTerm);
+                            }
                             float cBiPred = uPerpClean;
                             float cSelfCap = max(0.0, C[k][k]);
                             if (b >= 1)
@@ -2573,7 +2598,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                                     : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
                                 if (cleanRefE >= cleanCurE)
                                 {
-                                    float deltaE = td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale);
+                                    float deltaE = max(0.0, td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale) - vExKBi);
                                     cBiPred = max(uPerpClean, deltaE);
                                     cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                                 }
@@ -2623,13 +2648,9 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             }
                             else
                             {
-                                outRec = recK;
-                                break;
+                                if (!(outRec.w > 0.5) || vSample < outRec.z)
+                                    outRec = recK;
                             }
-                        }
-                        else if (!asymEbLoop)
-                        {
-                            break;
                         }
                     }
                 }

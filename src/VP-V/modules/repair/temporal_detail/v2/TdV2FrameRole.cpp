@@ -575,6 +575,7 @@ namespace TdV2
 	{
 		history_.clear();
 		elapsedSec_ = 0.0;
+		currentGopEpoch_ = 0;
 		hasFrozenPrior_ = false;
 		frozenPrior_ = EmpiricalOwnErrorPrior{};
 	}
@@ -585,7 +586,8 @@ namespace TdV2
 		double sourceHz,
 		bool freezeDiscontinuity,
 		bool resetOnCut,
-		bool freezeClock)
+		bool freezeClock,
+		bool isConfirmedPeak)
 	{
 		EmpiricalOwnErrorPrior out = candidate;
 		const double hz = (std::isfinite(sourceHz) && sourceHz > 0.0) ? sourceHz : kDefaultSourceHz;
@@ -600,6 +602,10 @@ namespace TdV2
 
 		if (!freezeClock)
 			elapsedSec_ += dtSec;
+
+		// Fix 2.2.1: Increment GOP epoch strictly on confirmed Peak frames when not frozen on discontinuity/pulldown.
+		if (!freezeDiscontinuity && !freezeClock && (role == QualityPattern::FrameRole::Peak || isConfirmedPeak))
+			currentGopEpoch_ = (currentGopEpoch_ + 1u) & 0xFFFFu;
 
 		// Prune entries older than kA2eHistoryHorizonSec (strictly in source seconds).
 		while (!history_.empty() && (elapsedSec_ - history_.front().timeSec) > kA2eHistoryHorizonSec)
@@ -644,22 +650,46 @@ namespace TdV2
 			{
 				for (int c = 0; c < kA2eActivityClasses; ++c)
 				{
+					std::vector<double> sameEpochSameRoleVals;
+					std::vector<double> sameEpochAnyRoleVals;
 					std::vector<double> sameRoleVals;
 					std::vector<double> anyRoleVals;
+					uint32_t targetHoldEpoch = currentGopEpoch_;
+					bool hasCurrentEpoch = false;
+					uint32_t latestPopEpoch = currentGopEpoch_;
+					bool hasLatestPop = false;
+					for (const Entry& e : history_)
+					{
+						if (!e.prior.valid || e.prior.cellCount[b][c] == 0)
+							continue;
+						if (e.gopEpoch == currentGopEpoch_)
+							hasCurrentEpoch = true;
+						latestPopEpoch = e.gopEpoch;
+						hasLatestPop = true;
+					}
+					if (!hasCurrentEpoch && hasLatestPop)
+						targetHoldEpoch = latestPopEpoch;
 					for (const Entry& e : history_)
 					{
 						if (!e.prior.valid || e.prior.cellCount[b][c] == 0)
 							continue;
 						const double v = e.prior.ForBandClass(b, c);
 						anyRoleVals.push_back(v);
-						if (role != QualityPattern::FrameRole::Unknown &&
-						    e.role != QualityPattern::FrameRole::Unknown &&
-						    e.role == role)
-						{
+						const bool roleMatch = (role != QualityPattern::FrameRole::Unknown &&
+						                        e.role != QualityPattern::FrameRole::Unknown &&
+						                        e.role == role);
+						if (roleMatch)
 							sameRoleVals.push_back(v);
+						if (e.gopEpoch == targetHoldEpoch)
+						{
+							sameEpochAnyRoleVals.push_back(v);
+							if (roleMatch)
+								sameEpochSameRoleVals.push_back(v);
 						}
 					}
-					const std::vector<double>& src = !sameRoleVals.empty() ? sameRoleVals : anyRoleVals;
+					const std::vector<double>& src = !sameEpochSameRoleVals.empty() ? sameEpochSameRoleVals
+					                               : (!sameEpochAnyRoleVals.empty() ? sameEpochAnyRoleVals
+					                               : (!sameRoleVals.empty() ? sameRoleVals : anyRoleVals));
 					if (!src.empty())
 					{
 						held.U[b][c] = (std::max)(0.0, RobustStats::Median(src, RobustStats::MedianRule::MeanOfMiddle));
@@ -688,8 +718,10 @@ namespace TdV2
 		{
 			for (int c = 0; c < kA2eActivityClasses; ++c)
 			{
-				std::vector<double> vals;
-				vals.reserve(history_.size());
+				std::vector<double> sameEpochVals;
+				std::vector<double> allVals;
+				sameEpochVals.reserve(history_.size());
+				allVals.reserve(history_.size());
 				for (const Entry& e : history_)
 				{
 					if (role != QualityPattern::FrameRole::Unknown &&
@@ -699,8 +731,14 @@ namespace TdV2
 						continue;
 					}
 					if (e.prior.valid && e.prior.cellCount[b][c] > 0)
-						vals.push_back(e.prior.ForBandClass(b, c));
+					{
+						const double v = e.prior.ForBandClass(b, c);
+						allVals.push_back(v);
+						if (e.gopEpoch == currentGopEpoch_)
+							sameEpochVals.push_back(v);
+					}
 				}
+				const std::vector<double>& vals = !sameEpochVals.empty() ? sameEpochVals : allVals;
 				if (vals.size() >= 2u)
 				{
 					const double med = RobustStats::Median(vals, RobustStats::MedianRule::MeanOfMiddle);
@@ -714,7 +752,7 @@ namespace TdV2
 			}
 		}
 
-		history_.push_back(Entry{ elapsedSec_, role, out });
+		history_.push_back(Entry{ elapsedSec_, role, currentGopEpoch_, out });
 		frozenPrior_ = out;
 		hasFrozenPrior_ = true;
 		return out;
@@ -738,7 +776,11 @@ namespace TdV2
 		const std::vector<double>* revCurWarpedMidEnergy,
 		const std::vector<double>* revCurWarpedFineEnergy,
 		StandInRegistry* standIns,
-		double hBandTopSigma)
+		double hBandTopSigma,
+		bool bilinearWarp,
+		const std::vector<double>* prevOwnDiffVarM,
+		const std::vector<double>* prevOwnDiffVarH,
+		const std::vector<double>* prevRetainedGrainVar)
 	{
 		AlignedSharpnessSummary out;
 		out.exactCopyFracPrev1 = exactCopyFracPrev1;
@@ -801,18 +843,49 @@ namespace TdV2
 				}
 			}
 
+			double prevGrainLeakM = grainLeakM;
+			double prevGrainLeakH = grainLeakH;
+			if (prevRetainedGrainVar != nullptr && i < prevRetainedGrainVar->size())
+			{
+				const double pgv = (*prevRetainedGrainVar)[i];
+				if (std::isfinite(pgv) && pgv > 0.0)
+				{
+					prevGrainLeakM = pgv * gains.mid;
+					prevGrainLeakH = pgv * gains.fine;
+				}
+			}
 			const double eCurM = (std::max)(0.0, cm - grainLeakM);
 			const double eCurH = (std::max)(0.0, ch - grainLeakH);
 			const double eCur = eCurM + eCurH;
 
-			const double betaHp = (std::max)(FineBandBicubicWarpVarianceGain(vx, vy, effTopSigma), kRoleNumFloor);
-			const double ePrevM = (std::max)(0.0, pm - grainLeakM);
-			// Debias bicubic sub-pixel H-band warp attenuation so fractional pans do not bias r_t.
-			const double ePrevH = (std::max)(0.0, (ph / betaHp) - grainLeakH);
+			const double betaMp = (std::max)(BandWarpVarianceGain(1, bilinearWarp, vx, vy, effTopSigma), kRoleNumFloor);
+			const double betaHp = (std::max)(BandWarpVarianceGain(2, bilinearWarp, vx, vy, effTopSigma), kRoleNumFloor);
+			const double ePrevM = (std::max)(0.0, (pm / betaMp) - prevGrainLeakM);
+			// Debias sub-pixel M/H-band warp attenuation (bicubic or bilinear) so fractional pans do not bias r_t.
+			const double ePrevH = (std::max)(0.0, (ph / betaHp) - prevGrainLeakH);
 			const double ePrev = ePrevM + ePrevH;
 
 			if (eCur <= textureFloor || ePrev <= textureFloor)
 				continue;
+
+			if (prevOwnDiffVarM != nullptr && prevOwnDiffVarH != nullptr &&
+			    i < prevOwnDiffVarM->size() && i < prevOwnDiffVarH->size())
+			{
+				const double ownCkkM = (*prevOwnDiffVarM)[i];
+				const double ownCkkH = (*prevOwnDiffVarH)[i];
+				if (std::isfinite(ownCkkM) && std::isfinite(ownCkkH))
+				{
+					// Stage-2 Amendment 2C: 2-sigma cross-spectral coherence strictly in raw post-warp domain
+					const double dotRaw = 0.5 * ((cm + pm - ownCkkM) + (ch + ph - ownCkkH));
+					const double nEffM = EffectiveSamplesForBand(1, 256.0, effTopSigma);
+					const double nEffH = EffectiveSamplesForBand(2, 256.0, effTopSigma);
+					const double seDot = std::sqrt(
+						((std::max)(0.0, cm) * (std::max)(0.0, pm)) / nEffM +
+						((std::max)(0.0, ch) * (std::max)(0.0, ph)) / nEffH);
+					if (!(dotRaw > (std::max)(textureFloor, 2.0 * seDot)))
+						continue;
+				}
+			}
 
 			double lr = std::log(eCur / ePrev);
 			if (hasSymmetric)

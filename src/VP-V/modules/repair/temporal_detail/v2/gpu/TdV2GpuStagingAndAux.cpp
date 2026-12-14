@@ -1497,7 +1497,11 @@ namespace Gpu
 		const int cw = (w + cellPx - 1) / cellPx;
 		const int ch = (h + cellPx - 1) / cellPx;
 		const ActiveRect ar = active.Empty() ? ActiveRect::Full(w, h) : active.ClampedTo(w, h);
-		if (ar.Empty() || outQualityCellsTex->params.w != cw || outQualityCellsTex->params.h != ch)
+		const bool curBands4 = (curBandsTex->params.format != nullptr && curBandsTex->params.format->num_components >= 4);
+		const bool prevBands4 = (prevWarpedBandsTex == nullptr) ||
+		                        (prevWarpedBandsTex->params.format != nullptr && prevWarpedBandsTex->params.format->num_components >= 4);
+		if (ar.Empty() || !curBands4 || !prevBands4 ||
+		    outQualityCellsTex->params.w != cw || outQualityCellsTex->params.h != ch)
 		{
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::GpuDispatchFailed, "ComputeQualityEvidenceGpu dimension mismatch");
@@ -1526,6 +1530,8 @@ namespace Gpu
 			hdr += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
 			hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 			hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
+			hdr += VpvGpu::Define("TD_QE_NEFF_M", EffectiveSamplesForBand(1, 256.0, effTopSigma));
+			hdr += VpvGpu::Define("TD_QE_NEFF_H", EffectiveSamplesForBand(2, 256.0, effTopSigma));
 			hdr += VpvGpu::Define("TD_MID_TEX_FLOOR", 2.0 * gains.mid * baseQuantVar);
 			hdr += VpvGpu::Define("TD_ACT_TEX_FLOOR", 2.0 * (gains.mid + gains.fine) * baseQuantVar);
 			hdr += VpvGpu::Define("TD_NATURAL_HM_RATIO", phys.naturalHM);
@@ -1574,7 +1580,7 @@ namespace Gpu
 		};
 
 		if (!VpvGpu::Pass(dp, "td_v2_quality_evidence", hdr, Shaders::kPassQualityEvidenceReduce,
-		                  descs, 7, vars, 8, cw, ch, 8u * 256u * sizeof(float), 16, 16))
+		                  descs, 7, vars, 8, cw, ch, 9u * 256u * sizeof(float), 16, 16))
 			return false;
 
 		if (outSharpness != nullptr || outMeanGridFreeStep != nullptr)

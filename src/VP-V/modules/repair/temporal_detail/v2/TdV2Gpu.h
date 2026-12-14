@@ -787,6 +787,7 @@ namespace Gpu
 			pl_tex recYTex = nullptr;
 			pl_tex curCleanTex = nullptr;
 			bool hasCleanSplit = false;
+			bool auto4k60LmOnlyActive = false;
 			pl_tex motionVecTex = nullptr;       // Optional pre-packed GPU motion (3*cw x ch, fixed slots 0/1/2)
 			pl_tex motionMetaTex = nullptr;      // Optional pre-packed GPU motion meta (3*cw x ch, fixed slots 0/1/2)
 			uint8_t motionMetaFbSlotMask = 0x7u; // Bitmask of slots 0..2 carrying real FB error in prepacked motionMetaTex.w
@@ -1028,6 +1029,43 @@ namespace Gpu
 			return false;
 		}
 
+		// Preview multi-hop (anchorAgeFrames_ >= 2) composed camera homography H_{cur->anchor} for prepacked motion Slot 2.
+		bool PreviewCarrySlotHomography(
+			uint64_t seq, int w, int h, const ActiveRect& activeRect,
+			const Homography3x3& stepCameraHomography,
+			Homography3x3& outComposedH, int& outAgeFrames, bool& outMissingChain) const
+		{
+			outComposedH = Homography3x3{};
+			outAgeFrames = 0;
+			outMissingChain = false;
+			if (!cfg_.IsEnabled() || seq == kInvalidBandRingSeq || seq < 1u)
+				return false;
+			const int maxAncAge = cfg_.enableDpbDetailBankV2
+				? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
+				: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
+			if (!cfg_.enableAnchoredCarry || !hasAnchor_ || anchorCleanTex_ == nullptr ||
+			    anchorW_ != w || anchorH_ != h || anchorAgeFrames_ < 2 || anchorAgeFrames_ > maxAncAge)
+			{
+				return false;
+			}
+			outAgeFrames = anchorAgeFrames_;
+			if (!cfg_.enableDpbDetailBankV2 || !cfg_.enableDpbHomographyTracking)
+			{
+				outMissingChain = true;
+				return false;
+			}
+			Homography3x3 previewH = anchorHomography_;
+			const ActiveRect effAr = activeRect.Empty() ? ActiveRect::Full(w, h) : activeRect.ClampedTo(w, h);
+			if (!AdvanceAnchorHomography(previewH, stepCameraHomography, anchorAgeFrames_,
+			                             effAr.x0, effAr.y0, effAr.x1, effAr.y1) || !previewH.valid)
+			{
+				outMissingChain = true;
+				return false;
+			}
+			outComposedH = previewH;
+			return true;
+		}
+
 		// Advances internal ParamSsboPool generation at most once per unique host rendered frame.
 		void BeginRenderFrame(uint64_t renderKey) noexcept
 		{
@@ -1180,6 +1218,7 @@ namespace Gpu
 		pl_tex ebHistTex_[2] = {};
 		int ebHistSlot_ = 0;
 		int ebHistWriteIdx_ = 0;
+		uint32_t ebGopEpoch_ = 0;
 		bool ebHistResetPending_ = true;
 		bool gpuEbHistoryWarm_ = false;
 		pl_tex counterSummaryTex_[2] = {};

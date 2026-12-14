@@ -162,6 +162,9 @@ int cellAnyMask = cellGateMaskL | cellGateMaskMH | cellGateMaskH;
 // ONLY pure-uniform `earlyBar` (gl_WorkGroupID + cbuffer only) returns early before barrier().
 // PROD-9.3 (C22): `earlyFace` skips ONLY reference fetches (keeping current-frame stats for td.maps F4/F6),
 // and gate-rejected cells still compute focus-change & F4/F6 diagnostics matching CPU 1:1.
+// Rank 0 GA107 <=64 VGPR fix: fetch face_mask ONCE and eliminate duplicate 8-UAV early-store block
+// so empty/bar and face cells skip Welford loops cleanly and exit through the single epilogue store.
+bool cellIsFaceOnce = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
 bool phaseASkipCell = false;
 #if defined(TD_PHASE_A_EARLY_OUT) && TD_PHASE_A_EARLY_OUT
 {
@@ -191,8 +194,7 @@ bool phaseASkipCell = false;
         }
         return;
     }
-    bool earlyFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
-    phaseASkipCell = earlyFace;
+    phaseASkipCell = cellIsFaceOnce;
 }
 #endif
 
@@ -364,6 +366,17 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
         if (cellGateMaskL != 0 && (refValidMask & cellGateMaskL) == cellGateMaskL)
         {
             vec3 d = vec3(0.0); bool ok = true;
+#if defined(TD_BAND_NORM16) && TD_BAND_NORM16
+            // RG16 UNORM reads are hardware-clamped finite in [0, 1]; NaNs are already trapped in p1_warp packedFl.
+            if ((cellGateMaskL & 1) != 0) d.x = cb.x - rb0.x;
+#if !defined(TD_REF_K) || (TD_REF_K > 1)
+            if ((cellGateMaskL & 2) != 0) d.y = cb.x - rb1.x;
+#endif
+#if !defined(TD_REF_K) || (TD_REF_K > 2)
+            if ((cellGateMaskL & 4) != 0) d.z = cb.x - rb2.x;
+#endif
+            td_welford_add(n0, mu0, sA0, sB0, d);
+#else
             if ((cellGateMaskL & 1) != 0) { float v = cb.x - rb0.x; if (td_is_bad(v)) ok = false; else d.x = v; }
 #if !defined(TD_REF_K) || (TD_REF_K > 1)
             if (ok && (cellGateMaskL & 2) != 0) { float v = cb.x - rb1.x; if (td_is_bad(v)) ok = false; else d.y = v; }
@@ -372,10 +385,21 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if (ok && (cellGateMaskL & 4) != 0) { float v = cb.x - rb2.x; if (td_is_bad(v)) ok = false; else d.z = v; }
 #endif
             if (ok) td_welford_add(n0, mu0, sA0, sB0, d);
+#endif
         }
         if (cellGateMaskMH != 0 && (refValidMask & cellGateMaskMH) == cellGateMaskMH)
         {
             vec3 dM = vec3(0.0); bool okM = true;
+#if defined(TD_BAND_NORM16) && TD_BAND_NORM16
+            if ((cellGateMaskMH & 1) != 0) dM.x = cb.y - rb0.y;
+#if !defined(TD_REF_K) || (TD_REF_K > 1)
+            if ((cellGateMaskMH & 2) != 0) dM.y = cb.y - rb1.y;
+#endif
+#if !defined(TD_REF_K) || (TD_REF_K > 2)
+            if ((cellGateMaskMH & 4) != 0) dM.z = cb.y - rb2.y;
+#endif
+            td_welford_add(n1, mu1, sA1, sB1, dM);
+#else
             if ((cellGateMaskMH & 1) != 0) { float v = cb.y - rb0.y; if (td_is_bad(v)) okM = false; else dM.x = v; }
 #if !defined(TD_REF_K) || (TD_REF_K > 1)
             if (okM && (cellGateMaskMH & 2) != 0) { float v = cb.y - rb1.y; if (td_is_bad(v)) okM = false; else dM.y = v; }
@@ -384,10 +408,21 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if (okM && (cellGateMaskMH & 4) != 0) { float v = cb.y - rb2.y; if (td_is_bad(v)) okM = false; else dM.z = v; }
 #endif
             if (okM) td_welford_add(n1, mu1, sA1, sB1, dM);
+#endif
         }
         if (!rtLmOnly && cellGateMaskH != 0 && (refValidMask & cellGateMaskH) == cellGateMaskH)
         {
             vec3 dH = vec3(0.0); bool okH = true;
+#if defined(TD_BAND_NORM16) && TD_BAND_NORM16
+            if ((cellGateMaskH & 1) != 0) dH.x = cb.z - rb0.z;
+#if !defined(TD_REF_K) || (TD_REF_K > 1)
+            if ((cellGateMaskH & 2) != 0) dH.y = cb.z - rb1.z;
+#endif
+#if !defined(TD_REF_K) || (TD_REF_K > 2)
+            if ((cellGateMaskH & 4) != 0) dH.z = cb.z - rb2.z;
+#endif
+            td_welford_add(n2, mu2, sA2, sB2, dH);
+#else
             if ((cellGateMaskH & 1) != 0) { float v = cb.z - rb0.z; if (td_is_bad(v)) okH = false; else dH.x = v; }
 #if !defined(TD_REF_K) || (TD_REF_K > 1)
             if (okH && (cellGateMaskH & 2) != 0) { float v = cb.z - rb1.z; if (td_is_bad(v)) okH = false; else dH.y = v; }
@@ -396,6 +431,7 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
             if (okH && (cellGateMaskH & 4) != 0) { float v = cb.z - rb2.z; if (td_is_bad(v)) okH = false; else dH.z = v; }
 #endif
             if (okH) td_welford_add(n2, mu2, sA2, sB2, dH);
+#endif
         }
     }
 }
@@ -589,7 +625,7 @@ if (tid == 0)
     }
 
     bool isDefocused = ((expFocusBits & 2) != 0);
-    bool isFace = (u_has_face_mask > 0.5) && (texelFetch(face_mask, cell, 0).x > 0.5);
+    bool isFace = cellIsFaceOnce;
     float focusFlags = (focusChange ? 1.0 : 0.0) + (isDefocused ? 2.0 : 0.0) +
                        (explicitFocusChange ? 4.0 : 0.0) + (opticalDefoc ? 8.0 : 0.0);
     float effNoiseV = max(TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
@@ -1160,8 +1196,8 @@ float td_subpixel_band_atten_bias(int b, vec2 mvP, vec2 mvQ, float curBandVar, f
     if (b <= 0 || td_is_bad(mvP.x) || td_is_bad(mvP.y) || td_is_bad(mvQ.x) || td_is_bad(mvQ.y) ||
         td_is_bad(curBandVar) || td_is_bad(grainBandVar))
         return 0.0;
-    float gainP = (b == 2) ? td_fine_hp_warp_gain(mvP) : td_band_warp_gain(b, mvP);
-    float gainQ = (b == 2) ? td_fine_hp_warp_gain(mvQ) : td_band_warp_gain(b, mvQ);
+    float gainP = (b == 2) ? max(0.05, td_fine_hp_warp_gain(mvP)) : td_band_warp_gain(b, mvP);
+    float gainQ = (b == 2) ? max(0.05, td_fine_hp_warp_gain(mvQ)) : td_band_warp_gain(b, mvQ);
     float alphaP = sqrt(max(0.0, gainP));
     float alphaQ = sqrt(max(0.0, gainQ));
     float texVar = max(0.0, curBandVar - max(0.0, grainBandVar));
@@ -1242,6 +1278,85 @@ float td_est_ortho_bipred(float ckk, float cjj, float ckj, float retG, float bGa
     float gTerm = max(0.0, retG) * max(0.0, bGain) * max(0.0, psdScale);
     float grainProj = (1.0 + alpha * alpha + oneMA * oneMA) * gTerm;
     return max(0.0, uPerp - grainProj - max(0.0, subBias));
+}
+
+float td_hilbert_inner_cap(float curE, float refERaw, float ckk, float ownCkk, float grainBandVar, float betaW, float nEffOwn, float quantFloorBand, float subBias)
+{
+    if (td_is_bad(curE) || td_is_bad(refERaw) || td_is_bad(ckk) || td_is_bad(ownCkk))
+        return (!td_is_bad(ckk) && ckk > 0.0) ? ckk : 0.0;
+    float gVar = (!td_is_bad(grainBandVar) && grainBandVar > 0.0) ? grainBandVar : 0.0;
+    float bw = (!td_is_bad(betaW) && betaW > 0.05) ? min(betaW, 1.0) : 0.05;
+    float gamma = sqrt(bw);
+    float subB = (!td_is_bad(subBias) && subBias > 0.0) ? subBias : 0.0;
+    float eCur = max(0.0, curE - gVar);
+    float eRef = max(0.0, refERaw - bw * gVar);
+    float ckkClean = max(0.0, ckk - (1.0 + bw) * gVar - subB);
+    float ownClean = max(0.0, ownCkk - (1.0 + bw) * gVar - subB);
+    float innerClean = 0.5 * (eCur + eRef - ownClean);
+    float dDeb = max(0.0, innerClean) / gamma;
+    float uPol = max(0.0, eCur - dDeb);
+    float qFloor = (!td_is_bad(quantFloorBand) && quantFloorBand > 1e-12) ? quantFloorBand : 1e-12;
+    float cRdo = (max(0.0, dDeb - eCur) * max(0.0, gamma * dDeb - eCur)) / max(eCur, qFloor);
+    float nEff = (!td_is_bad(nEffOwn) && nEffOwn > 1.0) ? nEffOwn : 1.0;
+    float sePol = sqrt((ownClean * eCur) / (nEff * bw));
+    float cap = min(ckkClean, uPol + cRdo + 2.0 * sePol);
+    return (!td_is_bad(cap) && cap > 0.0) ? cap : 0.0;
+}
+
+// Phase 3 (P4): Dead-zone-safe warp-debiased Parseval deficit (matches CPU ComputeWarpDebiasedParsevalDeficitC 1:1).
+float td_warp_debiased_parseval_deficit(
+    float curBandE, float refBandERaw, float ownCkk, float gTerm, float qMargin, float nEffOwn, float warpGain)
+{
+    if (td_is_bad(curBandE) || td_is_bad(refBandERaw) || td_is_bad(ownCkk) ||
+        td_is_bad(gTerm) || td_is_bad(qMargin) || td_is_bad(nEffOwn) || td_is_bad(warpGain))
+        return 0.0;
+    float curE = max(0.0, curBandE - max(0.0, gTerm));
+    float refERaw = max(0.0, refBandERaw - max(0.0, gTerm));
+    float bw = clamp(warpGain, 0.05, 1.0);
+    if (!(refERaw > TD_NUM_FLOOR))
+        return 0.0;
+    float hatS = refERaw / bw;
+    if (hatS <= curE)
+        return 0.0;
+    float alpha = sqrt(min(1.0, curE / max(hatS, TD_NUM_FLOOR)));
+    if (bw <= alpha * alpha)
+        return 0.0;
+    float cleanExcess = hatS - curE;
+    float qM = max(TD_NUM_FLOOR, qMargin);
+    float nEff = max(1.0, nEffOwn);
+    float seH0 = sqrt(2.0 / nEff) * (curE / bw);
+    float gateFloor = max(qM, 2.0 * seH0);
+    if (cleanExcess <= gateFloor)
+        return 0.0;
+    float dropGate = td_smoothstep_c1(0.25, 0.50, cleanExcess / hatS);
+    float snrGate = td_smoothstep_c1(gateFloor, 2.0 * gateFloor, cleanExcess);
+    float sqrtTerm = sqrt(hatS) - sqrt(bw * curE);
+    if (!(sqrtTerm > 0.0))
+        return 0.0;
+    float dE = (1.0 - alpha) * sqrtTerm * sqrt(refERaw * bw) * dropGate * snrGate;
+    return (!td_is_bad(dE) && dE > 0.0) ? dE : 0.0;
+}
+
+float td_nonsharper_excess_ref_noise(float curE, float refERaw, float ownCkk, float grainBandVar, float betaW, float nEffOwn, float subBias)
+{
+    if (td_is_bad(curE) || td_is_bad(refERaw) || td_is_bad(ownCkk))
+        return 0.0;
+    float gVar = (!td_is_bad(grainBandVar) && grainBandVar > 0.0) ? grainBandVar : 0.0;
+    float bw = (!td_is_bad(betaW) && betaW > 0.05) ? min(betaW, 1.0) : 0.05;
+    float gamma = sqrt(bw);
+    float subB = (!td_is_bad(subBias) && subBias > 0.0) ? subBias : 0.0;
+    float eCur = max(0.0, curE - gVar);
+    float eRef = max(0.0, refERaw - bw * gVar);
+    float ownClean = max(0.0, ownCkk - (1.0 + bw) * gVar - subB);
+    float innerClean = 0.5 * (eCur + eRef - ownClean);
+    float dDeb = max(0.0, innerClean) / gamma;
+    if (dDeb > eCur)
+        return 0.0;
+    float eRefDeb = eRef / bw;
+    float nEff = (!td_is_bad(nEffOwn) && nEffOwn > 1.0) ? nEffOwn : 1.0;
+    float seDiff = sqrt(2.0 * (eRefDeb * eRefDeb + eCur * eCur) / nEff);
+    float excess = eRefDeb - eCur - 2.0 * seDiff;
+    return (!td_is_bad(excess) && excess > 0.0) ? excess : 0.0;
 }
 
 float td_bipred_indicator(float ckk, float cjj, float ckj, float nEff, float seFloor)
@@ -2200,6 +2315,31 @@ for (int b = 0; b < 3; ++b)
                     if (betaBiPred > 0.0)
                     {
                         float uPerpClean = td_est_ortho_bipred(C[k][k], C[partner][partner], C[k][partner], retG, bGain, psdScale, subBias);
+                        float vExKBi = 0.0;
+                        if (b >= 1)
+                        {
+                            float curBandEBi = (b == 1) ? mVar : hVar;
+                            float refBandEK = (b == 1)
+                                ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
+                                : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
+                            float refBandEP = (b == 1)
+                                ? ((partner == 0) ? refE_M.x : ((partner == 1) ? refE_M.y : refE_M.z))
+                                : ((partner == 0) ? refE_H.x : ((partner == 1) ? refE_H.y : refE_H.z));
+                            float ownCkkKBi = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
+                            float ownCkkPBi = hasOwnEb ? ((partner == 0) ? ownDiagEb.x : ((partner == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[partner][partner];
+                            int spBi = clamp(td_p2b_motion_slot(partner), 0, 2);
+                            vec2 mvPBi = texelFetch(motion_vec, ivec2(spBi * TD_CW + cell.x, cell.y), 0).xy;
+                            float bwK = td_band_warp_gain(b, mvKEb);
+                            float bwP = td_band_warp_gain(b, mvPBi);
+                            float nEffOwnBi = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
+                            float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTerm, bwK, nEffOwnBi, subBias);
+                            float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTerm, bwP, nEffOwnBi, subBias);
+                            vExKBi = vExK;
+                            float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
+                            float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
+                            float exTerm = aStar * aStar * vExK + (1.0 - aStar) * (1.0 - aStar) * vExP;
+                            uPerpClean = max(0.0, uPerpClean - exTerm);
+                        }
                         float cBiPred = uPerpClean;
                         float cSelfCap = max(0.0, C[k][k]);
                         if (b >= 1)
@@ -2210,7 +2350,7 @@ for (int b = 0; b < 3; ++b)
                                 : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
                             if (cleanRefEEb >= cleanCurEEb)
                             {
-                                float deltaE = td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale);
+                                float deltaE = max(0.0, td_est_energy_deficit(refBandE, curBandE, retG, bGain, psdScale) - vExKBi);
                                 cBiPred = max(uPerpClean, deltaE);
                                 cSelfCap = min(cSelfCap, uPerpClean + deltaE);
                             }
@@ -2260,13 +2400,9 @@ for (int b = 0; b < 3; ++b)
                         }
                         else
                         {
-                            outRec = recK;
-                            break;
+                            if (!(outRec.w > 0.5) || seSq < outRec.z)
+                                outRec = recK;
                         }
-                    }
-                    else if (!asymEbPrep)
-                    {
-                        break;
                     }
                 }
             }
@@ -2742,16 +2878,25 @@ float candTau = (rawSelf.w >= 1.5 && !td_is_bad(rawSelf.y) && rawSelf.y > 0.0)
     ? rawSelf.y : ((rawOther.w >= 1.5 && !td_is_bad(rawOther.y) && rawOther.y > 0.0) ? rawOther.y : 0.0);
 bool candValid = rawSelfValid || rawOtherValid;
 
+uint curEpoch = uint(round(max(0.0, u_gop_epoch))) & 0xFFFFu;
 vec4 ringEntries[32];
 float capVals[32];
 int nCap = 0;
+float capEpochVals[32];
+int nCapEpoch = 0;
 float sameVals[32];
 int nSame = 0;
+float sameEpochVals[32];
+int nSameEpoch = 0;
 float anyVals[32];
 int nAny = 0;
+float anyEpochVals[32];
+int nAnyEpoch = 0;
 bool hasFrozen = false;
 float bestFrozenT = -1e30;
 float lastFrozenU = 0.0;
+bool hasCurEpoch = false;
+uint latestPopEpoch = curEpoch;
 
 for (int i = 0; i < 32; ++i)
 {
@@ -2761,24 +2906,57 @@ for (int i = 0; i < 32; ++i)
     ringEntries[i] = ok ? e : vec4(0.0);
     if (ok)
     {
-        int eRole = int(round(e.z));
-        anyVals[nAny] = e.x;
-        nAny += 1;
-        if (curRole > 0 && eRole == curRole)
-        {
-            sameVals[nSame] = e.x;
-            nSame += 1;
-        }
-        if (curRole == 0 || eRole == 0 || eRole == curRole)
-        {
-            capVals[nCap] = e.x;
-            nCap += 1;
-        }
+        uint packedZ = uint(round(max(0.0, e.z)));
+        uint eEpoch = (packedZ >> 3u) & 0xFFFFu;
+        if (eEpoch == curEpoch)
+            hasCurEpoch = true;
         if (!hasFrozen || e.y >= bestFrozenT)
         {
             hasFrozen = true;
             bestFrozenT = e.y;
             lastFrozenU = e.x;
+            latestPopEpoch = eEpoch;
+        }
+    }
+}
+
+uint targetHoldEpoch = (hasCurEpoch || !hasFrozen) ? curEpoch : latestPopEpoch;
+for (int i = 0; i < 32; ++i)
+{
+    vec4 e = ringEntries[i];
+    if (e.w > 0.5)
+    {
+        uint packedZ = uint(round(max(0.0, e.z)));
+        int eRole = int(packedZ & 7u);
+        uint eEpoch = (packedZ >> 3u) & 0xFFFFu;
+        bool epochMatch = (eEpoch == curEpoch);
+        bool holdEpochMatch = (eEpoch == targetHoldEpoch);
+        anyVals[nAny] = e.x;
+        nAny += 1;
+        if (holdEpochMatch)
+        {
+            anyEpochVals[nAnyEpoch] = e.x;
+            nAnyEpoch += 1;
+        }
+        if (curRole > 0 && eRole == curRole)
+        {
+            sameVals[nSame] = e.x;
+            nSame += 1;
+            if (holdEpochMatch)
+            {
+                sameEpochVals[nSameEpoch] = e.x;
+                nSameEpoch += 1;
+            }
+        }
+        if (curRole == 0 || eRole == 0 || eRole == curRole)
+        {
+            capVals[nCap] = e.x;
+            nCap += 1;
+            if (epochMatch)
+            {
+                capEpochVals[nCapEpoch] = e.x;
+                nCapEpoch += 1;
+            }
         }
     }
 }
@@ -2804,12 +2982,13 @@ if (freezeHist)
 }
 else if (!candValid)
 {
-    int nHold = (nSame > 0) ? nSame : nAny;
+    int holdSrc = (nSameEpoch > 0) ? 0 : ((nAnyEpoch > 0) ? 1 : ((nSame > 0) ? 2 : 3));
+    int nHold = (holdSrc == 0) ? nSameEpoch : ((holdSrc == 1) ? nAnyEpoch : ((holdSrc == 2) ? nSame : nAny));
     if (nHold > 0)
     {
         float work[32];
         for (int i = 0; i < nHold; ++i)
-            work[i] = (nSame > 0) ? sameVals[i] : anyVals[i];
+            work[i] = (holdSrc == 0) ? sameEpochVals[i] : ((holdSrc == 1) ? anyEpochVals[i] : ((holdSrc == 2) ? sameVals[i] : anyVals[i]));
         for (int i = 1; i < nHold; ++i)
         {
             float key = work[i];
@@ -2829,11 +3008,14 @@ else if (!candValid)
 }
 else
 {
-    if (nCap >= 2)
+    bool useEpochCap = (nCapEpoch > 0);
+    int nCapEff = useEpochCap ? nCapEpoch : nCap;
+    if (nCapEff >= 2)
     {
         float work[32];
-        for (int i = 0; i < nCap; ++i)
-            work[i] = capVals[i];
+        for (int i = 0; i < nCapEff; ++i)
+            work[i] = useEpochCap ? capEpochVals[i] : capVals[i];
+        int nCap = nCapEff;
         for (int i = 1; i < nCap; ++i)
         {
             float key = work[i];
@@ -2851,7 +3033,7 @@ else
             outU = u_cap_factor * medCap;
     }
     // Record POST-CAP outU (matches CPU A2ePriorHistory::ApplyCapAndRecord line 838!).
-    ringEntries[writeSlot] = vec4(max(0.0, outU), nowSec, float(curRole), 1.0);
+    ringEntries[writeSlot] = vec4(max(0.0, outU), nowSec, float((curEpoch << 3u) | (uint(curRole) & 7u)), 1.0);
 }
 
 for (int i = 0; i < 32; ++i)

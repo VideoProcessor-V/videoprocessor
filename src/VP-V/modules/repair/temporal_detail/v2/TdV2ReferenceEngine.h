@@ -77,6 +77,35 @@ namespace TdV2
 		return tot > kEngineNumFloor ? (e2 / tot) : 0.0;
 	}
 
+	// Exact closed-form sqrt(pi)-normalized 1D step-edge energy of intra-cell demeaned L = G(sigmaB) over [-W/2, W/2]:
+	//   sqrt(pi) * integral_{-W/2}^{W/2} (0.5 * erf(x / (sqrt(2) * sigmaB)))^2 dx.
+	// Matches StepEdgeBandEnergy's exact sqrt(pi) prefactor with zero free constants.
+	inline double StepEdgeDemeanedLowEnergy(double sigmaB, int cellW)
+	{
+		const double b = (std::isfinite(sigmaB) && sigmaB > kEngineNumFloor) ? sigmaB : VpUnit::BandFromBase::kSigmaBase;
+		const double w = static_cast<double>((std::max)(1, cellW));
+		constexpr double kPi = 3.14159265358979323846;
+		const double sqrtPi = std::sqrt(kPi);
+		const double sqrt2 = std::sqrt(2.0);
+		const double u0 = (0.5 * w) / (sqrt2 * b);
+		const double erfU0 = std::erf(u0);
+		const double intErf2 = 2.0 * u0 * erfU0 * erfU0
+			+ (4.0 / sqrtPi) * std::exp(-u0 * u0) * erfU0
+			- (2.0 * sqrt2 / sqrtPi) * std::erf(sqrt2 * u0);
+		const double e = 0.25 * sqrt2 * sqrtPi * b * intErf2;
+		return e > 0.0 ? e : 0.0;
+	}
+
+	inline double AnalyticalDemeanedLowFocusRatio(double sigmaPsf, int cellW)
+	{
+		const double a2 = std::hypot(VpUnit::BandFromBase::kSigmaFine, sigmaPsf);
+		const double b2 = std::hypot(VpUnit::BandFromBase::kSigmaBase, sigmaPsf);
+		const double e2 = StepEdgeBandEnergy(a2, b2);
+		const double e3 = StepEdgeDemeanedLowEnergy(b2, cellW);
+		const double tot = e2 + e3;
+		return tot > kEngineNumFloor ? (e2 / tot) : 0.0;
+	}
+
 	// ---- Lightweight Deterministic Plane (compatible with VpComposed::SampleBicubic) ----
 	struct TdV2Plane
 	{
@@ -144,7 +173,8 @@ namespace TdV2
 		const Homography3x3* cameraH = nullptr,
 		std::vector<uint8_t>* outNonFiniteCells = nullptr,
 		bool enableSmoothWarpVectors = true,
-		bool useBilinearWarp = false);
+		bool useBilinearWarp = false,
+		bool preserveSubBlockCamResidual = false);
 
 	// ---- U2 VpUnit::BandFromBase Decomposition (L, M, H, D3 strictly inside ActiveRect) ----
 	struct ThreeBandPlanes
@@ -254,7 +284,9 @@ namespace TdV2
 		const std::vector<uint8_t>* explicitFocusChangeCells,
 		StandInRegistry* standIns,
 		const std::vector<uint8_t>* explicitDefocusedCells = nullptr,
-		const std::vector<double>* cellStepScales = nullptr);
+		const std::vector<double>* cellStepScales = nullptr,
+		int cellPxY = 0,
+		bool useDemeanedLowVar = false);
 
 	// ---- Reference Frame Descriptor for Dual-Source Fusion ----
 	struct ReferenceInput

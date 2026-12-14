@@ -145,7 +145,7 @@ float td_p3_accum_ref(bool activeRef, float ownWk, float curV, float refV,
                       bool applyNbrClamp, bool applyDpbEnv, float nbrMean, float nbrSigma, float nbrMin, float nbrMax, float qFloor,
                       float c00, float c10, float c01, float c11, float q00v, float q10v, float q01v, float q11v,
                       float a00, float a10, float a01, float a11, bool enableHuber,
-                      bool renormActive, float act00, float act10, float act01, float act11)
+                      bool renormActive, float invActSum)
 {
     if (!activeRef || ownWk <= 0.0)
         return 0.0;
@@ -196,10 +196,7 @@ float td_p3_accum_ref(bool activeRef, float ownWk, float curV, float refV,
         }
 #if TD_ACTIVE_CORNER_HUBER_RENORM
         if (renormActive)
-        {
-            float actSum = a00 * act00 + a10 * act10 + a01 * act01 + a11 * act11;
-            wEff = (actSum > TD_NUM_FLOOR) ? (wEff / actSum) : 0.0;
-        }
+            wEff *= invActSum;
 #endif
     }
     else
@@ -736,27 +733,38 @@ for (int b = 0; b < 3; ++b)
     vec4 d11 = texelFetch(cell_diag_c, ivec2(b * TD_CW + x1, y1), 0);
 #endif
 
-    // Pass 5 (Lever 2): Active-cell surviving-corner renormalization (matches CPU SpatialBilinearHuberWeightRenorm 1:1).
+    // Pass 5 (Lever 2) + Rank 0 hoist: Compute invActSum ONCE per band outside the k loop (0 SFU divs on >98% interior px!).
     bool renormActive = (TD_ACTIVE_CORNER_HUBER_RENORM != 0) && enableHuber && !enableRegionTailoring && !(u_enable_edge_aware_upsample > 0.5);
-    float act00 = ((w00.x + w00.y + w00.z) > 0.0) ? 1.0 : 0.0;
-    float act10 = ((w10.x + w10.y + w10.z) > 0.0) ? 1.0 : 0.0;
-    float act01 = ((w01.x + w01.y + w01.z) > 0.0) ? 1.0 : 0.0;
-    float act11 = ((w11.x + w11.y + w11.z) > 0.0) ? 1.0 : 0.0;
+    float invActSum = 1.0;
+#if TD_ACTIVE_CORNER_HUBER_RENORM
+    if (renormActive)
+    {
+        float act00 = ((w00.x + w00.y + w00.z) > 0.0) ? 1.0 : 0.0;
+        float act10 = ((w10.x + w10.y + w10.z) > 0.0) ? 1.0 : 0.0;
+        float act01 = ((w01.x + w01.y + w01.z) > 0.0) ? 1.0 : 0.0;
+        float act11 = ((w11.x + w11.y + w11.z) > 0.0) ? 1.0 : 0.0;
+        if (act00 + act10 + act01 + act11 <= 3.5)
+        {
+            float actSum = a00 * act00 + a10 * act10 + a01 * act01 + a11 * act11;
+            invActSum = (actSum > TD_NUM_FLOOR) ? (1.0 / actSum) : 0.0;
+        }
+    }
+#endif
 
     // H5: Apply Layer-3 Salvi 3x3 envelope clamp STRICTLY to carried ref slot (k == p3AncIdx), NEVER local prevPeak/nextPeak!
     float bandDelta = 0.0;
     bandDelta += td_p3_accum_ref(refOk0, ownW.x, curV, r0v, applyLegacyNbr, applyDpbEnv && (p3AncIdx == 0), nbrMean, nbrSigma, nbrMin, nbrMax, qFloorB,
                                  w00.x, w10.x, w01.x, w11.x, d00.x, d10.x, d01.x, d11.x, a00, a10, a01, a11, enableHuber,
-                                 renormActive, act00, act10, act01, act11);
+                                 renormActive, invActSum);
 #if TD_REF_K > 1
     bandDelta += td_p3_accum_ref(refOk1, ownW.y, curV, r1v, applyLegacyNbr, applyDpbEnv && (p3AncIdx == 1), nbrMean, nbrSigma, nbrMin, nbrMax, qFloorB,
                                  w00.y, w10.y, w01.y, w11.y, d00.y, d10.y, d01.y, d11.y, a00, a10, a01, a11, enableHuber,
-                                 renormActive, act00, act10, act01, act11);
+                                 renormActive, invActSum);
 #endif
 #if TD_REF_K > 2
     bandDelta += td_p3_accum_ref(refOk2, ownW.z, curV, r2v, applyLegacyNbr, applyDpbEnv && (p3AncIdx == 2), nbrMean, nbrSigma, nbrMin, nbrMax, qFloorB,
                                  w00.z, w10.z, w01.z, w11.z, d00.z, d10.z, d01.z, d11.z, a00, a10, a01, a11, enableHuber,
-                                 renormActive, act00, act10, act01, act11);
+                                 renormActive, invActSum);
 #endif
 
     float clampedBand = bandDelta;
@@ -1078,6 +1086,7 @@ shared float td_sh_d[((16 + 2 * TD_RAD_FINE) * (16 + 2 * TD_RAD_FINE) > 512) ? (
 shared float td_sh_dh[(16 + 2 * TD_RAD_FINE) * 17];
 shared uint td_sh_gbits[256];
 shared float td_sh_gout[3];
+shared uint td_p4_any_nonzero_d;
 #if !TD_SAME_CLEAN_REC
 shared float td_sh_g[((16 + 2 * TD_RAD_FINE) * (16 + 2 * TD_RAD_FINE) > 512) ? ((16 + 2 * TD_RAD_FINE) * (16 + 2 * TD_RAD_FINE)) : 512];
 shared float td_sh_gh[(16 + 2 * TD_RAD_FINE) * 17];
@@ -1207,6 +1216,10 @@ for (int subY = 0; subY < subTiles; ++subY)
         // Step 1: Coalesced core load into registers + 228-pixel border halo load into LDS.
         // Algebraic linearity: inFullH = curH (from Pass 1 cur_bands) + (og - G_fine(og)), outFullH = inFullH + (effDv - G_fine(effDv)).
         // Eliminates td_sh_r / td_sh_rh (-3.5 KB LDS -> 100% Ampere occupancy) and cuts G_fine blurs 3->2 (!sameCleanRec) / 2->1 (sameCleanRec)!
+        if (tid == 0)
+            td_p4_any_nonzero_d = 0u;
+        memoryBarrierShared();
+        barrier();
         float myRawRv = 0.0;
         float myRawCv = 0.0;
         vec2 myRawDTex = vec2(0.0);
@@ -1226,6 +1239,8 @@ for (int subY = 0; subY < subTiles; ++subY)
                 float effDv = badAny ? 0.0 : myRawDTex.x;
                 int cIdx = (ly + TD_RAD_FINE) * tileDim + (lx + TD_RAD_FINE);
                 td_sh_d[cIdx] = effDv;
+                if (abs(effDv) > 0.0)
+                    atomicOr(td_p4_any_nonzero_d, 1u);
 #if !TD_SAME_CLEAN_REC
                 td_sh_g[cIdx] = rv - cv;
 #endif
@@ -1280,6 +1295,8 @@ for (int subY = 0; subY < subTiles; ++subY)
                 float effDv = badAny ? 0.0 : rawDv;
                 int sIdx = ty * tileDim + tx;
                 td_sh_d[sIdx] = effDv;
+                if (abs(effDv) > 0.0)
+                    atomicOr(td_p4_any_nonzero_d, 1u);
 #if !TD_SAME_CLEAN_REC
                 td_sh_g[sIdx] = rv - cv;
 #endif
@@ -1289,6 +1306,8 @@ for (int subY = 0; subY < subTiles; ++subY)
         barrier();
 
         // Step 2: Symmetric separable horizontal G_fine across 22x16 strip in LDS (stride 17 -> zero bank conflicts!).
+        // F4-Safe: When td_p4_any_nonzero_d == 0u (all core & halo effDv == 0), G_fine(effDv) == 0 algebraically -> skip delta blur!
+        bool skipDeltaBlur = (td_p4_any_nonzero_d == 0u);
         if (!cellFastSkip)
         {
             for (int idx = tid; idx < hN; idx += 256)
@@ -1297,14 +1316,15 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int tx = idx - ty * 16;
                 int rowBase = ty * tileDim + (tx + TD_RAD_FINE);
                 float w0 = TD_TAP_FINE[TD_RAD_FINE];
-                float ad = w0 * td_sh_d[rowBase];
+                float ad = skipDeltaBlur ? 0.0 : (w0 * td_sh_d[rowBase]);
 #if !TD_SAME_CLEAN_REC
                 float ag = w0 * td_sh_g[rowBase];
 #endif
                 for (int k = 1; k <= TD_RAD_FINE; ++k)
                 {
                     float w = TD_TAP_FINE[TD_RAD_FINE + k];
-                    ad += w * (td_sh_d[rowBase - k] + td_sh_d[rowBase + k]);
+                    if (!skipDeltaBlur)
+                        ad += w * (td_sh_d[rowBase - k] + td_sh_d[rowBase + k]);
 #if !TD_SAME_CLEAN_REC
                     ag += w * (td_sh_g[rowBase - k] + td_sh_g[rowBase + k]);
 #endif
@@ -1328,7 +1348,8 @@ for (int subY = 0; subY < subTiles; ++subY)
             int cyBase = ly + TD_RAD_FINE;
             int hCenter = cyBase * 17 + lx;
             float w0 = TD_TAP_FINE[TD_RAD_FINE];
-            regGdFine = w0 * td_sh_dh[hCenter];
+            if (!skipDeltaBlur)
+                regGdFine = w0 * td_sh_dh[hCenter];
 #if !TD_SAME_CLEAN_REC
             regGgFine = w0 * td_sh_gh[hCenter];
 #endif
@@ -1337,7 +1358,8 @@ for (int subY = 0; subY < subTiles; ++subY)
                 float w = TD_TAP_FINE[TD_RAD_FINE + k];
                 int hM = (cyBase - k) * 17 + lx;
                 int hP = (cyBase + k) * 17 + lx;
-                regGdFine += w * (td_sh_dh[hM] + td_sh_dh[hP]);
+                if (!skipDeltaBlur)
+                    regGdFine += w * (td_sh_dh[hM] + td_sh_dh[hP]);
 #if !TD_SAME_CLEAN_REC
                 regGgFine += w * (td_sh_gh[hM] + td_sh_gh[hP]);
 #endif
@@ -2687,6 +2709,7 @@ shared float td_qe_cur_m[256];
 shared float td_qe_cur_h[256];
 shared float td_qe_prv_m[256];
 shared float td_qe_prv_h[256];
+shared float td_qe_dot_mh[256];
 shared float td_qe_stair_sum[256];
 shared float td_qe_stair_cnt[256];
 shared float td_qe_px_cnt[256];
@@ -2712,7 +2735,7 @@ float maxBandJump = u_max_band_jump;
 
 bool isOverlayCell = hasPrev && (int(round(texelFetch(motion_meta, cell, 0).x)) == 3);
 
-float sCurM = 0.0, sCurH = 0.0, sPrvM = 0.0, sPrvH = 0.0;
+float sCurM = 0.0, sCurH = 0.0, sPrvM = 0.0, sPrvH = 0.0, sDotMH = 0.0;
 float sStair = 0.0, sStairCnt = 0.0, sCnt = 0.0;
 uint badFlag = 0u;
 
@@ -2747,6 +2770,7 @@ for (int dy = ly; dy < TD_CELL_PX; dy += 16)
             {
                 sPrvM += pb.y * pb.y;
                 sPrvH += pb.z * pb.z;
+                sDotMH += cb.y * pb.y + cb.z * pb.z;
             }
             else
             {
@@ -2853,6 +2877,7 @@ td_qe_cur_m[tid] = sCurM;
 td_qe_cur_h[tid] = sCurH;
 td_qe_prv_m[tid] = sPrvM;
 td_qe_prv_h[tid] = sPrvH;
+td_qe_dot_mh[tid] = sDotMH;
 td_qe_stair_sum[tid] = sStair;
 td_qe_stair_cnt[tid] = sStairCnt;
 td_qe_px_cnt[tid] = sCnt;
@@ -2868,6 +2893,7 @@ for (int stride = 128; stride > 0; stride >>= 1)
         td_qe_cur_h[tid] += td_qe_cur_h[tid + stride];
         td_qe_prv_m[tid] += td_qe_prv_m[tid + stride];
         td_qe_prv_h[tid] += td_qe_prv_h[tid + stride];
+        td_qe_dot_mh[tid] += td_qe_dot_mh[tid + stride];
         td_qe_stair_sum[tid] += td_qe_stair_sum[tid + stride];
         td_qe_stair_cnt[tid] += td_qe_stair_cnt[tid + stride];
         td_qe_px_cnt[tid] += td_qe_px_cnt[tid + stride];
@@ -2900,6 +2926,7 @@ if (tid == 0)
     float gH = retGVar * TD_GAIN_FINE;
     float cleanCur = max(0.0, eCurM - gM) + max(0.0, eCurH - gH);
 
+    float betaMp = 1.0;
     float betaHp = 1.0;
     bool mvTrusted = false;
     if (hasPrev)
@@ -2908,9 +2935,25 @@ if (tid == 0)
         vec2 mv = texelFetch(motion_vec, cell, 0).xy;
         mvTrusted = (mm.y >= 0.5) && !td_is_bad(mv.x) && !td_is_bad(mv.y);
         if (mvTrusted)
-            betaHp = max(td_fine_hp_warp_gain(mv), TD_NUM_FLOOR);
+        {
+            vec2 f = abs(mv - round(mv));
+            float mx = 1.0 - 2.0 * f.x * (1.0 - f.x);
+            float my = 1.0 - 2.0 * f.y * (1.0 - f.y);
+#if defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP
+            float bLin = clamp(mx * my, 0.05, 1.0);
+            betaMp = max(0.05, 0.25 + 0.75 * bLin);
+#else
+            betaMp = max(0.05, 1.0 - 0.12 * (1.0 - mx * my));
+#endif
+            betaHp = max(0.05, td_fine_hp_warp_gain(mv));
+        }
     }
-    float cleanPrv = hasPrev ? (max(0.0, ePrvM - gM) + max(0.0, (ePrvH / betaHp) - gH)) : 0.0;
+    float cleanPrv = hasPrev ? (max(0.0, (ePrvM / betaMp) - gM) + max(0.0, (ePrvH / betaHp) - gH)) : 0.0;
+    float dotRaw = hasPrev ? (td_qe_dot_mh[0] * invC) : 0.0;
+    float seDot = hasPrev
+        ? sqrt(max(0.0, eCurM * ePrvM) / TD_QE_NEFF_M + max(0.0, eCurH * ePrvH) / TD_QE_NEFF_H)
+        : 0.0;
+    bool isCoherent = hasPrev && (dotRaw > max(TD_ACT_TEX_FLOOR, 2.0 * seDot));
 
     // Strictly monotonic staircase step estimate (zero bogus E_H/E_M band-ratio dzStep).
     float stepEst = (td_qe_stair_cnt[0] > 0.5) ? (td_qe_stair_sum[0] / td_qe_stair_cnt[0]) : 0.0;
@@ -2918,7 +2961,7 @@ if (tid == 0)
     int flags = 0;
     if (cleanCur > TD_ACT_TEX_FLOOR)
         flags |= 2;
-    if (hasPrev && mvTrusted && !focusFlagged && cleanCur > TD_ACT_TEX_FLOOR && cleanPrv > TD_ACT_TEX_FLOOR)
+    if (hasPrev && mvTrusted && !focusFlagged && isCoherent && cleanCur > TD_ACT_TEX_FLOOR && cleanPrv > TD_ACT_TEX_FLOOR)
         flags |= 1;
     imageStore(quality_cells, cell, vec4(cleanCur, cleanPrv, stepEst, float(flags)));
 }

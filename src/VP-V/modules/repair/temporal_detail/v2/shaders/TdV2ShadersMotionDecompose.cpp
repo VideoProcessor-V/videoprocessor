@@ -557,7 +557,7 @@ void td_sample_bicubic_active_direct(vec2 sLocal, ivec4 activeRect, ivec2 p, out
 }
 )GLSL";
 
-	extern const char* const kPass1WarpAndGate = R"GLSL(
+	extern const char* const kPass1WarpAndGatePart1 = R"GLSL(
 ivec2 wg = ivec2(gl_WorkGroupID.xy);
 ivec2 loc = ivec2(gl_LocalInvocationID.xy);
 int baseX = wg.x * 16;
@@ -744,6 +744,9 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     return;
 }
 
+)GLSL";
+
+	extern const char* const kPass1WarpAndGatePart2 = R"GLSL(
 vec2 mv = wgMv;
 int mvCls = wgCls;
 bool mvValid = wgValid;
@@ -799,7 +802,8 @@ if (useH && mvCls == TD_CLS_CAMERA)
         imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
         return;
     }
-    sLocal = vec2(hsx - float(ax0), hsy - float(ay0));
+    vec2 camRes = td_cam_subblock_res(mv, wgCx, wgCy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+    sLocal = vec2((hsx + camRes.x) - float(ax0), (hsy + camRes.y) - float(ay0));
 }
 else
 {
@@ -951,6 +955,12 @@ imageStore(ref_flags_out, p, vec4(float(newPacked) / 65535.0, 0.0, 0.0, 0.0));
 	// Dispatch: ceil(TD_W / 16) x ceil(TD_H / 16), group 16x16.
 	// kPass1BandH: src_tex (.x) -> band_tmp_h (gFine_H, gBase_H, gLow_H, srcVal), 16x52 float LDS (3,328 B).
 	// kPass1BandV: band_tmp_h   -> bands_out  (L, M, H, D3),                     52x16 vec4  LDS (13,312 B).
+	const std::string& CachedPass1WarpAndGateBody()
+	{
+		static const std::string kBody = std::string(kPass1WarpAndGatePart1) + kPass1WarpAndGatePart2;
+		return kBody;
+	}
+
 	extern const char* const kPass1BandHHeader = R"GLSL(
 shared float td_sh_h[16][16 + 2 * TD_RAD_LOW];
 )GLSL";
@@ -1937,8 +1947,9 @@ if (mValid && useH)
                 td_is_bad(hw) || abs(hw) <= TD_HOMOGRAPHY_W_FLOOR;
     if (!hBad)
     {
-        sx = (u_h0 * px + u_h1 * py + u_h2) / hw;
-        sy = (u_h3 * px + u_h4 * py + u_h5) / hw;
+        vec2 camResWB = td_cam_subblock_res(mv, min(TD_CW - 1, p.x / TD_CELL_PX), min(TD_CH - 1, p.y / TD_CELL_PX), u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+        sx = (u_h0 * px + u_h1 * py + u_h2) / hw + camResWB.x;
+        sy = (u_h3 * px + u_h4 * py + u_h5) / hw + camResWB.y;
         if (td_is_bad(sx) || td_is_bad(sy)) { mValid = false; nonFiniteFlag = true; }
     }
     else
@@ -2183,8 +2194,9 @@ if (mValid && useHHalf)
     float hw = u_h6 * px + u_h7 * py + u_h8;
     if (!td_is_bad(hw) && abs(hw) > TD_HOMOGRAPHY_W_FLOOR)
     {
-        sx = (u_h0 * px + u_h1 * py + u_h2) / hw;
-        sy = (u_h3 * px + u_h4 * py + u_h5) / hw;
+        vec2 camResWH = td_cam_subblock_res(mv, min(TD_CW - 1, int(px) / TD_CELL_PX), min(TD_CH - 1, int(py) / TD_CELL_PX), u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+        sx = (u_h0 * px + u_h1 * py + u_h2) / hw + camResWH.x;
+        sy = (u_h3 * px + u_h4 * py + u_h5) / hw + camResWH.y;
     }
     else mValid = false;
 }

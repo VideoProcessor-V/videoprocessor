@@ -699,7 +699,19 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		};
 
 		if (refCount == 0)
+		{
+			const bool isAuxChK0 = (in.seq == kInvalidBandRingSeq);
+			if (!effectiveCut && (effFadeKeep >= 1.0) && !in.isPulldownRepeat && !isAuxChK0 &&
+			    (in.frameRole == QualityPattern::FrameRole::Peak || in.isAnchorFrame))
+			{
+				chEbGopEpoch_ = (chEbGopEpoch_ + 1u) & 0xFFFFu;
+				a2eHistoryCb_.AdvanceGopEpoch();
+				a2eHistoryCr_.AdvanceGopEpoch();
+				for (auto& h : a2eHistoryCbPerRef_) h.AdvanceGopEpoch();
+				for (auto& h : a2eHistoryCrPerRef_) h.AdvanceGopEpoch();
+			}
 			return zeroCodedDeltaAndApply();
+		}
 
 		// Validate coding step prior upfront (1:1 parity with TdV2ChromaEngine / TdV2GpuEngine).
 		const Detail::ResolvedA2StepPrior a2 = Detail::ResolveA2StepPrior(
@@ -998,7 +1010,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			standIns->Engage(StandInKind::FastObjectMaskActive, "TdV2ChromaGpuEngine fastObjectMask hard-0 veto active");
 		// P-TD C8/C8b (owner 12-05 O2): without an upstream chroma split the fine band stays untouched (per-frame L+M-only).
 		const bool chromaSplitAvailable = (in.hasCleanSplit && in.cleanUvTex != nullptr);
-		const bool realTimeLmOnly = cfg_.realTimeLmOnly || !chromaSplitAvailable;
+		const bool is4k60ChGpu = (static_cast<int64_t>(in.lumaW) * static_cast<int64_t>(in.lumaH) >= static_cast<int64_t>(kAuto4k60MinPixels)) &&
+		                         std::isfinite(cfg_.sourceHz) && cfg_.sourceHz >= kAuto4k60MinHz;
+		const ActiveRect effLumaArCh = in.activeRect.Empty() ? ActiveRect::Full(in.lumaW, in.lumaH) : in.activeRect.ClampedTo(in.lumaW, in.lumaH);
+		const double actFracChGpu = (in.lumaW > 0 && in.lumaH > 0)
+			? (static_cast<double>(effLumaArCh.Width()) * static_cast<double>(effLumaArCh.Height())) / (static_cast<double>(in.lumaW) * static_cast<double>(in.lumaH))
+			: 1.0;
+		const bool auto4k60LmOnlyChGpu = cfg_.enableAuto4k60LmOnly && is4k60ChGpu && (actFracChGpu > 0.5);
+		const bool realTimeLmOnly = cfg_.realTimeLmOnly || auto4k60LmOnlyChGpu || !chromaSplitAvailable;
 		const float uRealTimeLmOnly = realTimeLmOnly ? 1.0f : 0.0f;
 		out.realTimeLmOnlyActive = realTimeLmOnly;
 		out.noSplitFineBandUntouched = !chromaSplitAvailable;
@@ -1046,7 +1065,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 		const bool phaseAEarlyOut = cfg_.enablePhaseATileEarlyOut;
 		const bool checkerboardStats = cfg_.enableCheckerboardCellStats;
-		const bool bilinearWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp;
+		const bool bilinearWarp = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp;
 		const bool norm16ChromaMH = (sc.curMH != nullptr && sc.curMH->params.format != nullptr &&
 		                             sc.curMH->params.format->type == PL_FMT_UNORM &&
 		                             sc.curMH->params.format->component_depth[0] == 16);
@@ -1553,10 +1572,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const double baseQuantVarCh = (dScaleCh * dScaleCh) / 12.0;
 		const double stepNoiseVarCh = a2.stats.valid ? (std::max)(0.0, a2.stats.totalVar) : 0.0;
 		const double effNoiseVarCh = (std::max)(baseQuantVarCh, stepNoiseVarCh);
-		const double gainMD3Ch = phys.gainMD3;
+		const int cCellPxXFocus = (std::max)(1, cellPx / (std::max)(1, cSubX));
+		const int cCellPxYFocus = (std::max)(1, cellPx / (std::max)(1, cSubY));
+		const double gainLowDemCh = ComputeDemeanedLowBandWhiteNoiseGain(cCellPxXFocus, cCellPxYFocus);
+		const double gainMD3Ch = gains.mid + gainLowDemCh;
 		const double structureFloorCh = 2.0 * gainMD3Ch * effNoiseVarCh;
-		const double fSharpCh = phys.fSharp;
-		const double fShiftDeltaCh = phys.fShiftDelta;
+		const double fSharpCh = AnalyticalDemeanedLowFocusRatio(0.0, cCellPxXFocus);
+		const double fDefocusCh = AnalyticalDemeanedLowFocusRatio(VpUnit::BandFromBase::kSigmaBase, cCellPxXFocus);
+		const double fShiftDeltaCh = fSharpCh - fDefocusCh;
 		const float uStepNoiseVarCh = static_cast<float>(stepNoiseVarCh > 0.0 ? effNoiseVarCh : 0.0);
 		const float uStructureFloorCh = static_cast<float>(structureFloorCh);
 		const float uRawExplicitFocus = (in.explicitFocusChangeCells != nullptr) ? 1.0f : 0.0f;
@@ -1722,8 +1745,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				std::string cfHdr = chromaGeom + chOpt3Defines;
 				cfHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				cfHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
+				cfHdr += VpvGpu::Define("TD_GAIN_LOW_DEMEAN",
+					ComputeDemeanedLowBandWhiteNoiseGain((std::max)(1, cellPx / cSubX), (std::max)(1, cellPx / cSubY)));
 				cfHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
-				cfHdr += VpvGpu::Define("TD_F_DEFOCUS", phys.fDefocus);
+				cfHdr += VpvGpu::Define("TD_F_DEFOCUS", fDefocusCh);
 				cfHdr += VpvGpu::Define("TD_F_SHIFT_DELTA", fShiftDeltaCh);
 				cfHdr += VpvGpu::Define("TD_HM_PEAK", midPeak);
 				cfHdr += VpvGpu::Define("TD_PIXEL_BOUND_SIGMA", phys.pixelBoundSigma);
@@ -1795,6 +1820,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					c2aHdr += VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1);
 				c2aHdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 				c2aHdr += VpvGpu::Define("TD_GAIN_D3", gains.d3);
+				c2aHdr += VpvGpu::Define("TD_GAIN_LOW_DEMEAN", gainLowDemCh);
 				c2aHdr += VpvGpu::Define("TD_F_SHARP", fSharpCh);
 				c2aHdr += VpvGpu::Define("TD_F_SHIFT_DELTA", fShiftDeltaCh);
 				c2aHdr += VpvGpu::Define("TD_HM_PEAK", midPeak);
@@ -1966,17 +1992,22 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				const float uFreezeHist = freezeHist ? 1.0f : 0.0f;
 				const float uElapsedSec = static_cast<float>(chElapsedSec_);
 				const float uHorizonSec = static_cast<float>(kA2eHistoryHorizonSec);
+				if (chEbHistResetPending_)
+					chEbGopEpoch_ = 0;
+				else if (!freezeHist && (in.frameRole == QualityPattern::FrameRole::Peak || in.isAnchorFrame))
+					chEbGopEpoch_ = (chEbGopEpoch_ + 1u) & 0xFFFFu;
 				const float uFrameRoleF = static_cast<float>(static_cast<int>(in.frameRole));
 				const float uWriteSlot = static_cast<float>(chEbHistWriteIdx_);
 				const float uCapFactor = static_cast<float>(kA2eOverEstimateCapFactor);
 				const float uEbHistSlots = static_cast<float>(chEbHistH);
+				const float uGopEpoch = static_cast<float>(chEbGopEpoch_ & 0xFFFFu);
 				pl_shader_desc dchh[4] = {
 					VpvGpu::Sampled("eb_prior_in", ebPriorRawTex_),
 					VpvGpu::Sampled("eb_hist_in", chEbHistTex_[srcH]),
 					VpvGpu::Storage("eb_hist_out", chEbHistTex_[dstH]),
 					VpvGpu::Storage("eb_prior_out", ebPriorTex_)
 				};
-				pl_shader_var vchh[8] = {
+				pl_shader_var vchh[9] = {
 					VpvGpu::Var("u_reset_cut", &uResetCut),
 					VpvGpu::Var("u_freeze_hist", &uFreezeHist),
 					VpvGpu::Var("u_elapsed_sec", &uElapsedSec),
@@ -1984,10 +2015,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					VpvGpu::Var("u_frame_role", &uFrameRoleF),
 					VpvGpu::Var("u_write_slot", &uWriteSlot),
 					VpvGpu::Var("u_cap_factor", &uCapFactor),
-					VpvGpu::Var("u_eb_hist_slots", &uEbHistSlots)
+					VpvGpu::Var("u_eb_hist_slots", &uEbHistSlots),
+					VpvGpu::Var("u_gop_epoch", &uGopEpoch)
 				};
 				if (!runPass("td_v2_c2eb_hist", getChromaGeomCoreHdr(), ChromaShaders::kPassChromaEbHistoryUpdate,
-				             dchh, 4, vchh, 8, 1, 1, chEbHistH, 1))
+				             dchh, 4, vchh, 9, 1, 1, chEbHistH, 1))
 					return failVisible("td_v2_c2eb_hist dispatch failed", StandInKind::GpuDispatchFailed);
 				chEbHistSlot_ = dstH;
 				chEbHistResetPending_ = false;
@@ -2039,7 +2071,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 						}
 						rawA2e.valid = anyV;
 						const EmpiricalOwnErrorPrior effA2e = hist.ApplyCapAndRecord(
-							rawA2e, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat || isAuxChEb, false, in.isPulldownRepeat || isAuxChEb);
+							rawA2e, in.frameRole, cfg_.sourceHz, (effFadeKeep < 1.0) || in.isPulldownRepeat || isAuxChEb, false, in.isPulldownRepeat || isAuxChEb, in.isAnchorFrame);
 						for (int b = 0; b < 3; ++b)
 						{
 							for (int ac = 0; ac < 2; ++ac)
@@ -2223,7 +2255,10 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			const float uEnableAsymBlindC3 = cfg_.enableAsymmetricBlindC ? 1.0f : 0.0f;
 			const int effLumaActiveK = (in.lumaActiveRefCount > 0) ? (std::min)(in.lumaActiveRefCount, 3) : K;
 			const float uLumaActiveK = static_cast<float>(effLumaActiveK);
-			pl_shader_var v3[28] = {
+			const float uExactCopyMask = (uExact0 > 0.5f ? 1.0f : 0.0f) +
+			                             (uExact1 > 0.5f ? 2.0f : 0.0f) +
+			                             (uExact2 > 0.5f ? 4.0f : 0.0f);
+			pl_shader_var v3[29] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -2245,14 +2280,15 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
 				VpvGpu::Var("u_luma_active_k", &uLumaActiveK),
 				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
-				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC3)
+				VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymBlindC3),
+				VpvGpu::Var("u_exact_copy_mask", &uExactCopyMask)
 			};
 			const size_t c3Vec4Slots =
 				48u + (reuseLumaWeightsGpu ? (leanLumaReuseGpu ? 16u : 0u) : 48u) +
 				48u + (leanLumaReuseGpu ? 16u : 48u) +
 				(reuseLumaWeightsGpu ? static_cast<size_t>(effChK) * 16u : 0u) + 16u;
 			const size_t shC3 = (c3Vec4Slots * 4u + 16u) * sizeof(float);
-			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 28, cGx, cGy, 16, 16, shC3))
+			if (!runPass("td_v2_c3_blend_bound", c3Hdr, ChromaShaders::CachedPassChromaBlendBoundBody().c_str(), d3, 17, v3, 29, cGx, cGy, 16, 16, shC3))
 				return failVisible("td_v2_c3_blend_bound dispatch failed", StandInKind::GpuDispatchFailed);
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::TransformUnknownBound);
@@ -2433,25 +2469,46 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		{
 			// HIGH-NEW-01: Compact 2-texel (8-float / 32-byte) live zero-copy chroma GPU counter summary readback!
 			bool summaryRead = false;
+			const bool useAsyncChSummary = (cfg_.preset == Preset::RealTime) && !vetoCountWritten;
+			pl_tex writeSumTex = nullptr;
+			pl_tex readSumTex = nullptr;
 			if (cfg_.enableGpuCounterSummary &&
 			    Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
 			{
+				if (useAsyncChSummary &&
+				    Detail::EnsureTex(gpu, chCounterSummaryAsyncTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
+				{
+					writeSumTex = (chCounterSummarySlot_ == 0) ? chCounterSummaryTex_ : chCounterSummaryAsyncTex_;
+					readSumTex = chCounterSummaryPrimed_
+						? ((chCounterSummarySlot_ == 0) ? chCounterSummaryAsyncTex_ : chCounterSummaryTex_)
+						: writeSumTex;
+				}
+				else
+				{
+					writeSumTex = chCounterSummaryTex_;
+					readSumTex = chCounterSummaryTex_;
+				}
 				if (chromaCoreHeaderCache_.csumHdr.empty())
 					chromaCoreHeaderCache_.csumHdr = chromaGeom + ChromaShaders::kPassChromaCounterSummaryHeader;
 				pl_shader_desc dcs[4] = {
 					VpvGpu::Sampled("cell_diag_flags", dstDiagFlags),
 					VpvGpu::Sampled("guard_cell", dstGuardCell),
 					VpvGpu::Sampled("warp_diag", dstWarpDiag),
-					VpvGpu::Storage("counter_summary", chCounterSummaryTex_)
+					VpvGpu::Storage("counter_summary", writeSumTex)
 				};
 				const size_t shmemCs = (256u * 8u) * sizeof(float);
 				if (runPass("td_v2_c5_counter_summary", chromaCoreHeaderCache_.csumHdr, ChromaShaders::kPassChromaCounterSummary,
 				            dcs, 4, nullptr, 0, 1, 1, 16, 16, shmemCs))
 				{
+					if (useAsyncChSummary)
+					{
+						chCounterSummarySlot_ = 1 - chCounterSummarySlot_;
+						chCounterSummaryPrimed_ = true;
+					}
 					out.dispatchCount = dispatches;
 					lastDispatchCount_ = dispatches;
 					float sBuf[4 * kChCounterTexW] = {};
-					if (Detail::DownloadFloats(gpu, chCounterSummaryTex_, sBuf))
+					if (Detail::DownloadFloats(gpu, readSumTex, sBuf))
 					{
 						out.focusVetoCells = Detail::NonNegRoundToSize(sBuf[0]);
 						out.nonFiniteCells = Detail::NonNegRoundToSize(sBuf[1]);

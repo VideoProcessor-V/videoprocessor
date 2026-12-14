@@ -28,7 +28,8 @@ namespace TdV2
 		const Homography3x3* cameraH,
 		std::vector<uint8_t>* outNonFiniteCells,
 		bool enableSmoothWarpVectors,
-		bool useBilinearWarp)
+		bool useBilinearWarp,
+		bool preserveSubBlockCamResidual)
 	{
 		WarpDiagnostics diag;
 		const int w = refClean.w;
@@ -132,8 +133,28 @@ namespace TdV2
 							(*outNonFiniteCells)[cIdx] = 1u;
 						continue;
 					}
-					sxLocal = hsx - static_cast<double>(ar.x0);
-					syLocal = hsy - static_cast<double>(ar.y0);
+					// Phase 3 (P3): Preserve sub-block camera parallax/rolling-shutter residual delta_v = v_px - v_cam(cellCenter)
+					// whenever ||delta_v||_2 <= tau_mv = sqrt(3/2)*0.25 = 0.306186 px (3-sigma quarter-pel quantization floor).
+					double rvx = 0.0, rvy = 0.0;
+					if (preserveSubBlockCamResidual && std::isfinite(vx) && std::isfinite(vy))
+					{
+						const double cxCenter = static_cast<double>(cx * cellPx) + 0.5 * static_cast<double>(cellPx) - 0.5;
+						const double cyCenter = static_cast<double>(cy * cellPx) + 0.5 * static_cast<double>(cellPx) - 0.5;
+						double chx = 0.0, chy = 0.0;
+						if (cameraH->Project(cxCenter, cyCenter, chx, chy))
+						{
+							const double dvx = vx - (chx - cxCenter);
+							const double dvy = vy - (chy - cyCenter);
+							constexpr double kTauMvSq = 0.09375; // 1.5 * (0.25)^2
+							if (dvx * dvx + dvy * dvy <= kTauMvSq)
+							{
+								rvx = dvx;
+								rvy = dvy;
+							}
+						}
+					}
+					sxLocal = (hsx + rvx) - static_cast<double>(ar.x0);
+					syLocal = (hsy + rvy) - static_cast<double>(ar.y0);
 				}
 				else
 				{
