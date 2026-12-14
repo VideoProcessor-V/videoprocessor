@@ -121,6 +121,11 @@ namespace CodingEvidence
 		void Unstage(uint64_t seq) { Unstage(nullptr, seq); }
 		// Stage + Acquire + Deserialise + Unstage. False (with `why` = the Acquire token or "no skeleton memo") = unavailable.
 		bool AcquireTiles(const void* host, uint64_t seq, std::shared_ptr<const TilePack> pack, std::vector<TileMeasure>& tiles, std::string& why);
+		size_t StagedOrderSizeForTesting() const
+		{
+			std::lock_guard<std::mutex> g(mutex_);
+			return stagedOrder_.size();
+		}
 	private:
 		using StagedKey = std::pair<const VpSkeleton::SkeletonMemo*, uint64_t>;
 		mutable std::mutex mutex_;   // staged_

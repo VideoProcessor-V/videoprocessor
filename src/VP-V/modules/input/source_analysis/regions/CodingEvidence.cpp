@@ -648,7 +648,9 @@ namespace CodingEvidence
 			auto it = staged_.lower_bound(StagedKey{ memoKey, 0u });
 			if (it == staged_.end() || it->first.first != memoKey)
 				break;
+			const StagedKey evicted = it->first;
 			staged_.erase(it);
+			stagedOrder_.erase(std::remove(stagedOrder_.begin(), stagedOrder_.end(), evicted), stagedOrder_.end());
 			--perMemo;
 		}
 		while (staged_.size() > 64u && !stagedOrder_.empty())
@@ -669,7 +671,9 @@ namespace CodingEvidence
 	void Hub::Unstage(const VpSkeleton::SkeletonMemo* memoKey, uint64_t seq)
 	{
 		std::lock_guard<std::mutex> g(mutex_);
-		staged_.erase(StagedKey{ memoKey, seq });
+		const StagedKey key{ memoKey, seq };
+		staged_.erase(key);
+		stagedOrder_.erase(std::remove(stagedOrder_.begin(), stagedOrder_.end(), key), stagedOrder_.end());
 	}
 
 	bool Hub::AcquireTiles(const void* host, uint64_t seq, std::shared_ptr<const TilePack> pack, std::vector<TileMeasure>& tiles, std::string& why)

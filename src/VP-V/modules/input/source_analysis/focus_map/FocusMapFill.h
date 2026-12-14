@@ -300,28 +300,24 @@ namespace FocusMap
 					}
 					if (usableGlobal && p2Need > 0)
 					{
-						const int cellX = g.p2Cell > 0 ? g.p2Cell : 8;
-						const int cellY = g.p2CellY > 0 ? g.p2CellY : cellX;
-						const double unitX = (g.p2ScaleX > 0.0 ? g.p2ScaleX : (static_cast<double>(cellX) / kP2EngineGridPx)) / kP2S105Subpel;
-						const double unitY = (g.p2ScaleY > 0.0 ? g.p2ScaleY : (static_cast<double>(cellY) / kP2EngineGridPx)) / kP2S105Subpel;
-						if (unitX > 0.0 && unitY > 0.0)
-						{
-							const auto toS105 = [](double v) -> int16_t {
-								const double r = std::round(v);
-								if (r >= 32767.0) return static_cast<int16_t>(32767);
-								if (r <= -32767.0) return static_cast<int16_t>(-32767);
-								return static_cast<int16_t>(r);
-							};
-							const int16_t bxv = toS105(static_cast<double>(bwdDx) / unitX);
-							const int16_t byv = toS105(static_cast<double>(bwdDy) / unitY);
-							uint8_t cell[kP2BytesPerCell] = {};
-							std::memcpy(cell + 4, &bxv, 2);
-							std::memcpy(cell + 6, &byv, 2);
-							p2.resize(p2Need);
-							for (size_t off = 0; off < p2Need; off += kP2BytesPerCell)
-								std::memcpy(p2.data() + off, cell, kP2BytesPerCell);
-							haveP2 = true;
-						}
+						// P2PairRecord::global[d][0..1] is in engine cells (1/8-size texels); FieldMotion multiplies S10.5
+						// by (cellPx / kP2EngineGridPx) / kP2S105Subpel, so 1 engine cell = kP2EngineGridPx * kP2S105Subpel (128) S10.5 units.
+						const double subpelPerCell = kP2EngineGridPx * kP2S105Subpel;
+						const auto toS105 = [](double v) -> int16_t {
+							const double r = std::round(v);
+							if (r >= 32767.0) return static_cast<int16_t>(32767);
+							if (r <= -32767.0) return static_cast<int16_t>(-32767);
+							return static_cast<int16_t>(r);
+						};
+						const int16_t bxv = toS105(static_cast<double>(bwdDx) * subpelPerCell);
+						const int16_t byv = toS105(static_cast<double>(bwdDy) * subpelPerCell);
+						uint8_t cell[kP2BytesPerCell] = {};
+						std::memcpy(cell + 4, &bxv, 2);
+						std::memcpy(cell + 6, &byv, 2);
+						p2.resize(p2Need);
+						for (size_t off = 0; off < p2Need; off += kP2BytesPerCell)
+							std::memcpy(p2.data() + off, cell, kP2BytesPerCell);
+						haveP2 = true;
 					}
 				}
 			}

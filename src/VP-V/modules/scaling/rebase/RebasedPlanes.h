@@ -103,8 +103,11 @@ namespace VpRebase
 				p13Key.plane = static_cast<uint8_t>(plane1);
 			r.res = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu, p13Key);
 			r.facts = Vpv::Capture::SourcePlanes::FactsOf(r.res);
+			std::string planeCause;
+			bool defFallbackOk = false;
 			if (plane1 > 1 && (!r.res.Ok() || r.res.gpu.resource == nullptr))
 			{
+				planeCause = memo.LastCause(VpSkeleton::kP13SourceRing);
 				// Fallback to default plane-1 acquire when P13 packs secondary planes into SourcePlaneSet::tex[index].
 				VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu);
 				const Vpv::Capture::SourcePlaneSet* defFacts = Vpv::Capture::SourcePlanes::FactsOf(defRes);
@@ -116,11 +119,16 @@ namespace VpRebase
 					r.first = defFacts->tex[size_t(index)];
 					return r;
 				}
+				defFallbackOk = defRes.Ok();
 			}
 			if (!r.res.Ok() || r.res.gpu.resource == nullptr)
 			{
 				r.facts = nullptr;
-				r.why = "no source plane for the frame (P13: " + memo.LastCause(VpSkeleton::kP13SourceRing) + ")";
+				const std::string cause = !planeCause.empty() ? planeCause : memo.LastCause(VpSkeleton::kP13SourceRing);
+				if (plane1 > 1 && defFallbackOk)
+					r.why = "the source frame has no plane " + std::to_string(plane1) + " (P13: " + cause + ")";
+				else
+					r.why = "no source plane for the frame (P13: " + cause + ")";
 				return r;
 			}
 			if (plane1 > 1)

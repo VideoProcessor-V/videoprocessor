@@ -595,7 +595,7 @@
       ],
       [
        "scaling/rebase/RebasedPlanes.h",
-       109,
+       112,
        "VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu)"
       ]
      ],
@@ -769,7 +769,7 @@
       ],
       [
        "scaling/rebase/RebasedPlanes.h",
-       109,
+       112,
        "VpSkeleton::AcquireResult defRes = memo.Acquire(VpSkeleton::kP13SourceRing, seq, VpSkeleton::AcquireForm::Gpu)"
       ]
      ],
@@ -1363,7 +1363,7 @@
      "evidence": [
       [
        "input/source_analysis/focus_map/FocusMapFill.h",
-       338,
+       334,
        "? memo.Acquire(kP7CameraFit, sampleSeq, AcquireForm::Cpu)"
       ]
      ],
@@ -1633,7 +1633,7 @@
      "evidence": [
       [
        "input/source_analysis/regions/CodingEvidence.cpp",
-       1390,
+       1394,
        "const VpSkeleton::AcquireResult p11 = memo.Acquire(VpSkeleton::kP11RegionBlockStats, req.seq, VpSkeleton::Acqu"
       ],
       [

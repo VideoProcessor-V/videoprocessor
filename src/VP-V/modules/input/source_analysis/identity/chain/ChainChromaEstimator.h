@@ -1107,7 +1107,9 @@ namespace SourceIdentity
 				if (!ops.halfOk)
 					return 0;
 
-				constexpr double kCatmullStepOvershootMid = 3.0 / 76.0;
+				constexpr double kCatmullStepOvershoot = 3.0 / 38.0; // exact Catmull-Rom centered step overshoot
+				constexpr double kCatmullStepOvershootMid = 0.5 * kCatmullStepOvershoot;
+				constexpr double kPhiInv75 = 0.6744897501960817; // exact normal 75th percentile Phi^{-1}(3/4)
 				const double edgeGate = 4.0 * std::sqrt(2.0) * floorCodes;
 
 				std::vector<const double*>& allLines = ws.allLines;
@@ -1122,6 +1124,7 @@ namespace SourceIdentity
 				}
 
 				std::vector<double>& zBuf = ws.zBuf;
+				std::vector<double>& absDiffs = ws.scratch;
 				std::vector<double>& rings = ws.rings;
 				rings.clear();
 				for (size_t li = 0; li < allLines.size(); ++li)
@@ -1131,12 +1134,27 @@ namespace SourceIdentity
 					if (zn < 12)
 						continue;
 					const int dzN = zn - 1;
+					// Physics-derived 1-sigma line-noise resolvability gate: Catmull-Rom overshoot (3/38) * a >= 1 * sigmaZ.
+					absDiffs.resize(static_cast<size_t>(dzN));
+					for (int k = 0; k < dzN; ++k)
+						absDiffs[static_cast<size_t>(k)] = std::fabs(zBuf[static_cast<size_t>(k + 1)] - zBuf[static_cast<size_t>(k)]);
+					const size_t dzMid = absDiffs.size() / 2u;
+					std::nth_element(absDiffs.begin(), absDiffs.begin() + static_cast<std::ptrdiff_t>(dzMid), absDiffs.end());
+					double medAbsDiff = absDiffs[dzMid];
+					if (absDiffs.size() % 2u == 0u)
+					{
+						const double lo = *std::max_element(absDiffs.begin(), absDiffs.begin() + static_cast<std::ptrdiff_t>(dzMid));
+						medAbsDiff = 0.5 * (lo + medAbsDiff);
+					}
+					const double sigmaZ = medAbsDiff / (kPhiInv75 * std::sqrt(2.0));
+					const double lineEdgeGate = (std::max)(edgeGate, sigmaZ / kCatmullStepOvershoot);
+
 					int m = 4;
 					while (m < dzN - 4)
 					{
 						const double dzm = zBuf[static_cast<size_t>(m + 1)] - zBuf[static_cast<size_t>(m)];
 						const double a = std::fabs(dzm);
-						if (a < edgeGate)
+						if (a < lineEdgeGate)
 						{
 							++m;
 							continue;
