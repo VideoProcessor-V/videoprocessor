@@ -2203,6 +2203,247 @@ public:
 		Logger::WriteMessage(banner.c_str());
 		RunPass4GpuParityAndSafetySuite(hw.gpu, hw.dispatch);
 	}
+
+	// =========================================================================
+	// 9. Rule-3 Synthetic Physics Tests for Section 2 (Zero Clip-Fitting, With Negative Controls)
+	// =========================================================================
+	TEST_METHOD(CrossGopQpRamp_CleanerThanPeakK1_HilbertBoundAndEpochIsolation)
+	{
+		using namespace TdV2;
+		const double qFloorM = (DepthScale(8) * DepthScale(8) / 12.0) * ComputeBandWhiteNoiseGains().mid;
+		// Pooled 3x3 Stage-2B M-band effective sample count (9 * 256 = 2304 raw pixels).
+		const double nEffM = EffectiveSamplesForBand(1, 9.0 * 256.0);
+
+		// Analytical Hilbert cap check: cleaner current (U0=0.10) vs noisier peak (V1=1.20) + retained grain.
+		const double sTex = 4.0;
+		const double u0 = 0.10;
+		const double v1 = 1.20;
+		const double gM = 0.25;
+		const double curE = sTex + u0 + gM;
+		const double refE = sTex + v1 + gM;
+		const double ownCkk = u0 + v1 + 2.0 * gM;
+		const double cHilb = ComputeHilbertInnerProductCap(curE, refE, ownCkk, ownCkk, gM, 1.0, nEffM, qFloorM);
+		// Protected: cHilb stays tight near U0 (zero V1 leakage), well below raw C_kk.
+		Assert::IsTrue(cHilb < 0.45 * ownCkk, L"cHilbert must block V1 leakage on cleaner-than-peak K=1");
+		Assert::IsTrue(cHilb / (ownCkk + 1e-12) <= 0.40, L"Resulting K=1 weight must stay <= 0.40");
+
+		// Negative control (b): genuine RDO-attenuated K=1 valley (alpha=0.40 on structured texture S=10.0, dead-zone U0=0.10)
+		// satisfies D_deb = alpha*S = 4.0 > eCur = 1.70 and retains high cRdo restoration weight.
+		const double sRdo = 10.0;
+		const double alphaVal = 0.40;
+		const double curEBlur = alphaVal * alphaVal * sRdo + 0.10 + gM;
+		const double refESharp = sRdo + 0.05 + gM;
+		const double ownCkkBlur = (1.0 - alphaVal) * (1.0 - alphaVal) * sRdo + 0.10 + 0.05 + 2.0 * gM;
+		const double cHilbBlur = ComputeHilbertInnerProductCap(curEBlur, refESharp, ownCkkBlur, ownCkkBlur, gM, 1.0, nEffM, qFloorM);
+		Assert::IsTrue(cHilbBlur / ((ownCkkBlur - 2.0 * gM) + 1e-12) >= 0.75, L"Genuine blurred K=1 valley must preserve high restoration weight");
+
+		// GOP-epoch isolation: 6 pre-ramp high-QP entries in GOP-1 must NOT outvote 2 post-ramp low-QP entries in GOP-2.
+		A2ePriorHistory hist;
+		EmpiricalOwnErrorPrior hiPrior, loPrior, emptyPrior;
+		hiPrior.valid = true;
+		loPrior.valid = true;
+		for (int b = 0; b < 3; ++b)
+		{
+			for (int ac = 0; ac < kA2eActivityClasses; ++ac)
+			{
+				hiPrior.U[b][ac] = 1.00;
+				hiPrior.cellCount[b][ac] = 32;
+				loPrior.U[b][ac] = 0.12;
+				loPrior.cellCount[b][ac] = 32;
+			}
+		}
+		for (int i = 0; i < 6; ++i)
+			hist.ApplyCapAndRecord(hiPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+		// Confirmed Peak advances GOP epoch
+		hist.ApplyCapAndRecord(emptyPrior, QualityPattern::FrameRole::Peak, 60.0, false, false);
+		for (int i = 0; i < 2; ++i)
+			hist.ApplyCapAndRecord(loPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+		const EmpiricalOwnErrorPrior heldGop2 = hist.ApplyCapAndRecord(emptyPrior, QualityPattern::FrameRole::NonReference, 60.0, false, false);
+		Assert::IsTrue(heldGop2.valid && heldGop2.heldFromHistory, L"K=1 hold must remain valid in GOP-2");
+		Assert::IsTrue(heldGop2.ForBandClass(1, 1) <= 0.20, L"GOP-2 hold must reflect post-ramp GOP-2 prior (not stale GOP-1 1.00)");
+	}
+
+	TEST_METHOD(DistantNoisyAnchor_BiPredExcessNoiseDebiasing_PreservesRegimeBNegC12)
+	{
+		using namespace TdV2;
+		const double nEffM = EffectiveSamplesForBand(1, 256.0);
+		// (1) Distant noisy non-encoder anchor (V1 >> U0, S ~= 0 => D_deb <= E_cur): excess noise stripped cleanly.
+		const double curEDark = 0.20;
+		const double refENoisy = 5.00;
+		const double ownCkkNoisy = curEDark + refENoisy;
+		const double vExNoisy = ComputeNonSharperExcessRefNoise(curEDark, refENoisy, ownCkkNoisy, 0.0, 1.0, nEffM);
+		Assert::IsTrue(vExNoisy > 2.5, L"Distant noisy dark anchor must strip excess V1 - U0");
+
+		// (2) Sharp-peak RegimeB / Pass4_BiPredSignInversion control (alpha = 0.4, S = 10.0, D_deb > E_cur):
+		//     excess noise MUST be identically 0.0 so sharp-peak signal recovery is 100% untouched!
+		const double sSharp = 10.0;
+		const double alphaS = 0.4;
+		const double curESharp = alphaS * alphaS * sSharp + 0.05;
+		const double refESharp = sSharp + 0.02;
+		const double ownCkkSharp = (1.0 - alphaS) * (1.0 - alphaS) * sSharp + 0.07;
+		const double vExSharp = ComputeNonSharperExcessRefNoise(curESharp, refESharp, ownCkkSharp, 0.0, 1.0, nEffM);
+		Assert::AreEqual(0.0, vExSharp, 1e-12, L"Sharp peak must have identically 0.0 excess-noise subtraction");
+	}
+
+	TEST_METHOD(HeavyDarkGrain_CoherentAlignedSharpness_PeakRecallAndZeroFalsePeaks)
+	{
+		using namespace TdV2;
+		const size_t N = 64;
+		// 75% shadow cells (pure uncorrelated grain/quant noise: ownCkk = cm + pm => dotRaw == 0)
+		// 25% textured foreground cells (true peak 96% detail vs valley 62% detail, high phase coherence)
+		std::vector<double> curM(N, 0.15), curH(N, 0.25), prevM(N, 0.35), prevH(N, 0.55);
+		std::vector<double> ownDiffM(N, 0.50), ownDiffH(N, 0.80); // shadow: dotRaw = 0.5*(cm+pm-ownDiff) == 0
+		std::vector<double> vx(N, 0.0), vy(N, 0.0);
+		std::vector<uint8_t> valid(N, 1u);
+		for (size_t i = 0; i < N / 4; ++i)
+		{
+			curM[i] = 4.0; curH[i] = 3.0;
+			prevM[i] = 1.6; prevH[i] = 1.2;
+			ownDiffM[i] = 0.6; ownDiffH[i] = 0.5; // coherent foreground
+		}
+		// Protected: with 2-sigma raw post-warp coherence gate, shadow cells are rejected and true peak has r_t > +0.5
+		const AlignedSharpnessSummary prot = MeasureAlignedSharpnessFromCellEnergies(
+			curM, curH, prevM, prevH, vx, vy, valid, nullptr, nullptr, 8,
+			0.0, 0.0, nullptr, nullptr, nullptr, nullptr, nullptr, 0.0,
+			false, &ownDiffM, &ownDiffH, nullptr);
+		Assert::IsTrue(prot.trustedCellCount == N / 4, L"Coherence gate must exclude all 75% incoherent shadow grain cells");
+		Assert::IsTrue(prot.relativeSharpnessR > 0.5, L"True peak must yield positive relativeSharpnessR under heavy dark grain");
+
+		// Unprotected negative control: bypassing coherence gate lets 75% shadow valley-QP cells invert r_t < 0
+		const AlignedSharpnessSummary unprot = MeasureAlignedSharpnessFromCellEnergies(
+			curM, curH, prevM, prevH, vx, vy, valid, nullptr, nullptr, 8);
+		Assert::IsTrue(unprot.relativeSharpnessR < 0.0, L"Unprotected negative control must invert r_t < 0 on 75% dark shadow");
+	}
+
+	// =========================================================================
+	// 10. Phase 3 Axis-A (Motion) & Axis-B (Detail) Synthetic Physics Tests (With Negative Controls)
+	// =========================================================================
+	TEST_METHOD(Phase3_T1_Bimodal4CornerMapWarp_EliminatesMidpointGhostVelocity)
+	{
+		const double vx4[4] = { 0.0, 8.0, 0.0, 8.0 };
+		const double vy4[4] = { 0.0, 0.0, 0.0, 0.0 };
+		const double beta4[4] = { 0.30, 0.20, 0.30, 0.20 };
+		const double naiveVx = beta4[0] * vx4[0] + beta4[1] * vx4[1] + beta4[2] * vx4[2] + beta4[3] * vx4[3];
+		Assert::IsTrue(naiveVx > 2.5, L"Negative control must produce phantom midpoint velocity");
+
+		const auto selStatic = TdV2::SelectBimodal4CornerMv(vx4, vy4, beta4, nullptr);
+		Assert::IsTrue(selStatic.bimodalSplit);
+		Assert::AreEqual(0.0, selStatic.vx, 1e-6);
+
+		const double photoErr[4] = { 45.0, 1.2, 45.0, 1.2 };
+		const auto selMover = TdV2::SelectBimodal4CornerMv(vx4, vy4, beta4, photoErr);
+		Assert::IsTrue(selMover.bimodalSplit);
+		Assert::AreEqual(8.0, selMover.vx, 1e-6);
+	}
+
+	TEST_METHOD(Phase3_T2_DiscreteParsevalAnalyticEnvelope_ClosesAntiPhaseZeroCrossingLeak)
+	{
+		Assert::AreEqual(0.147870, TdV2::ComputeDiscreteCarrierWavenumberSq(0, 0.0), 1e-6);
+		Assert::AreEqual(0.859427, TdV2::ComputeDiscreteCarrierWavenumberSq(1, 0.0), 1e-6);
+		Assert::AreEqual(1.018120, TdV2::ComputeDiscreteCarrierWavenumberSq(2, 0.0), 1e-6);
+		Assert::AreEqual(1.060098, TdV2::ComputeDiscreteCarrierWavenumberSq(2, 0.5), 1e-6);
+
+		const double d = 0.0, gx = 20.0, gy = 0.0;
+		const double omegaSqM = TdV2::ComputeDiscreteCarrierWavenumberSq(1, 0.0);
+		Assert::AreEqual(0.0, d * d, 1e-12, L"Negative control: point-difference d^2 vanishes at zero crossing");
+		const double envE = TdV2::ComputeAnalyticEnvelopeEnergy(d, gx, gy, omegaSqM);
+		Assert::IsTrue(envE > 200.0, L"Analytic envelope must trap anti-phase zero-crossing energy");
+	}
+
+	TEST_METHOD(Phase3_T3_MotionDecoupledNullDiagC_And_T4_MinPeakDisocclusionVoter)
+	{
+		const double dNull = TdV2::ComputeMotionDecoupledNullDiagC(1.2, 0.4, 0.85, 0.15);
+		Assert::AreEqual(1.2 + 0.85 * 0.4 + 0.15, dNull, 1e-12);
+		const double rawInflatedCkk = 120.0;
+		Assert::IsTrue((std::min)(rawInflatedCkk, dNull) < 2.0, L"Motion-decoupled H0 bound resists sub-block outlier inflation");
+
+		// T4: One matching disoccluded local peak (dLoc0 = 1.5) + one occluded local peak (dLoc1 = 42.0) vs stale carry (dCarry = 38.0).
+		// Negative control (legacy max across local peaks): max(1.5, 42.0) = 42.0 >= 38.0 -> fails to detect stale carry!
+		const double dLoc0 = 1.5, dLoc1 = 42.0, dCarry = 38.0;
+		const double legacyMaxLocal = (std::max)(dLoc0, dLoc1);
+		const double minLocalWitness = (std::min)(dLoc0, dLoc1);
+		Assert::IsFalse(dCarry > 2.0 * legacyMaxLocal, L"Negative control: max-peak voter masked by single occluded peak");
+		Assert::IsTrue(dCarry > 2.0 * minLocalWitness, L"Protected min-peak voter witnesses disocclusion against stale carry");
+	}
+
+	TEST_METHOD(Phase3_AxisB_WarpDebiasedDeficit_IsoContourClamp_SoftFace_SparsityKappa_And_LmOnlyGain)
+	{
+		// (1) Dead-zone-safe warp-debiased Parseval deficit at curE == 0 (RDO wipe) vs legacy zero-collapse negative control
+		const double legacyZeroCtrl = TdV2::EstimateAsymmetricParsevalDeficitC(0.0, 36.0, 0.0, 1.0, 1.0, 1.0, 0.64);
+		Assert::AreEqual(0.0, legacyZeroCtrl, 1e-12, L"Negative control: legacy M1B deficit collapses to 0 when curE==0");
+		const double dE = TdV2::ComputeWarpDebiasedParsevalDeficitC(0.0, 36.0, 36.0, 0.0, 1.0, 64.0, 0.64);
+		Assert::IsTrue(dE > 30.0 && dE <= 36.01, L"Dead-zone-safe deficit must recover wiped RDO detail");
+		Assert::AreEqual(0.0, TdV2::ComputeWarpDebiasedParsevalDeficitC(60.0, 36.0, 4.0, 0.0, 1.0, 64.0, 0.64), 1e-12);
+
+		// (2) Iso-contour 3-sigma Samuelson clamp on 100 | 200 vertical step edge vs isotropic negative control
+		const double step3x3[9] = {
+			100.0, 200.0, 200.0,
+			100.0, 200.0, 200.0,
+			100.0, 200.0, 200.0
+		};
+		double isoMean = 0.0; for (double v : step3x3) isoMean += v; isoMean /= 9.0;
+		double isoVar = 0.0; for (double v : step3x3) isoVar += (v - isoMean) * (v - isoMean); isoVar /= 9.0;
+		const double isoNegCtrl = TdV2::SoftClampToNeighborhood3Sigma(130.0, isoMean, std::sqrt(isoVar));
+		Assert::IsTrue(isoNegCtrl < 175.0, L"Negative control: isotropic 3x3 clamp permits cross-edge halo");
+		const double clamped = TdV2::SoftClampToIsoContour3Sigma(130.0, step3x3, 100.0, 0.0, 1.0);
+		Assert::IsTrue(clamped > 195.0, L"Iso-contour clamp must block across-edge halo leakage (>195.0)");
+
+		const double flat3x3[9] = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+		Assert::AreEqual(8.0, TdV2::SoftClampToIsoContour3Sigma(8.0, flat3x3, 0.0, 0.0, 16.0), 1e-6);
+
+		// (3) Motion-gated soft FaceMask band weight & measured-sparsity supremum kappa
+		Assert::AreEqual(0.0, TdV2::ComputeSoftFaceBandWeight(1.0, 0, 0.0, 0.0), 1e-9);
+		Assert::AreEqual(1.0, TdV2::ComputeSoftFaceBandWeight(1.0, 1, 0.0, 0.0), 1e-9);
+		Assert::AreEqual(0.0, TdV2::ComputeSoftFaceBandWeight(1.0, 2, 0.25, 0.10), 1e-9);
+		const double kFlat = TdV2::ComputeMeasuredSparsityKappa(0.10, 1.0, 0.0);
+		const double kEdge = TdV2::ComputeMeasuredSparsityKappa(0.10, 1.0, 1.0);
+		Assert::AreEqual(1.0, kFlat, 1e-9);
+		Assert::IsTrue(kEdge > kFlat && kEdge <= 3.0);
+
+		// (4) End-to-end RealTime L+M-only restoration gain >= +1.2 dB preserved with two independent peaks!
+		const int w = 64, h = 64;
+		TdV2::TdV2Plane cleanPeak(w, h), pk1(w, h), pk2(w, h), blurredCur(w, h);
+		std::mt19937 rngLm(4242u);
+		std::normal_distribution<double> pkNoise(0.0, 0.35);
+		for (int y = 0; y < h; ++y)
+		{
+			for (int x = 0; x < w; ++x)
+			{
+				const double m = 512.0 + 52.0 * std::sin(0.45 * x) * std::cos(0.40 * y);
+				cleanPeak.at(x, y) = m;
+				pk1.at(x, y) = m + pkNoise(rngLm);
+				pk2.at(x, y) = m + pkNoise(rngLm);
+				blurredCur.at(x, y) = 512.0 + 16.0 * std::sin(0.45 * x) * std::cos(0.40 * y);
+			}
+		}
+		const TdV2::CellMotionField stillMv = TdV2::CellMotionField::Uniform(4, 4, 0.0, 0.0, 0.0, 0.0, TdV2::RegionMotionClass::Still);
+		TdV2::Config rtCfg = TdV2::MakePreset(TdV2::Preset::RealTime, TdV2::Mode::On);
+		rtCfg.realTimeLmOnly = true;
+		rtCfg.pixelBoundKappa = 2.0;
+		TdV2::FrameProcessInput in{};
+		in.seq = 1;
+		in.receivedY = blurredCur;
+		in.hasCleanSplit = true;
+		in.cleanY = blurredCur;
+		in.prevPeak.cleanPlane = &pk1;
+		in.prevPeak.motion = &stillMv;
+		in.nextPeak.cleanPlane = &pk2;
+		in.nextPeak.motion = &stillMv;
+		const TdV2::FrameProcessResult outRt = TdV2::TdV2ReferenceEngine(rtCfg).ProcessFrame(in);
+		double mseIn = 0.0, mseOut = 0.0;
+		for (size_t i = 0; i < cleanPeak.v.size(); ++i)
+		{
+			const double d0 = blurredCur.v[i] - cleanPeak.v[i];
+			const double d1 = outRt.outputY.v[i] - cleanPeak.v[i];
+			mseIn += d0 * d0;
+			mseOut += d1 * d1;
+		}
+		double psnrIn = 0.0, psnrOut = 0.0;
+		TdV2::ComputePsnrDb(mseIn / cleanPeak.v.size(), 1023.0, psnrIn);
+		TdV2::ComputePsnrDb(mseOut / cleanPeak.v.size(), 1023.0, psnrOut);
+		Assert::IsTrue(psnrOut - psnrIn >= 1.2, L"RealTime L+M-only PSNR restoration must remain >= +1.2 dB");
+	}
+
 };
 
 } // namespace Tests

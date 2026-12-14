@@ -6203,6 +6203,48 @@ namespace Tests
 					checkIsolation(inC, L"PROD-9.1 Chroma: lumaMotion NaN isolation");
 				}
 			}
+
+			TEST_METHOD(Bug3_StandaloneChromaFocusGuard_422VerticalCoverage_AndDemeanedLowVar)
+			{
+				// Verify 4:2:2 asymmetric (cellPxX=8, cellPxY=16) covers the bottom half of the chroma frame
+				// and demeaned-L white-noise gain is strictly finite and bounded by gains.low.
+				const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains();
+				const double gDem422 = ComputeDemeanedLowBandWhiteNoiseGain(8, 16);
+				Assert::IsTrue(std::isfinite(gDem422) && gDem422 > 0.0 && gDem422 <= gains.low + 1e-12,
+					L"ComputeDemeanedLowBandWhiteNoiseGain(8,16) must be in (0, gains.low]");
+
+				const int cW = 32, cH = 64; // 4:2:2 chroma for 64x64 luma (4x4 cells of 8x16 chroma px)
+				TdV2Plane cur(cW, cH), ref(cW, cH);
+				for (int y = 0; y < cH; ++y)
+				{
+					for (int x = 0; x < cW; ++x)
+					{
+						// Bottom row of cells (y >= 48, >2*BandRadius below y=32) has sharp edge in ref, blurred in cur
+						const double sharpVal = (x >= 16) ? 160.0 : 96.0;
+						ref.at(x, y) = (y >= 48) ? sharpVal : 128.0;
+						cur.at(x, y) = (y >= 48) ? (128.0 + 32.0 * std::tanh((x - 16.0) / 5.0)) : 128.0;
+					}
+				}
+				const ThreeBandPlanes curB = DecomposeActiveBands(cur, ActiveRect::Full(cW, cH), nullptr, 0.0);
+				const std::vector<ThreeBandPlanes> refB = { DecomposeActiveBands(ref, ActiveRect::Full(cW, cH), nullptr, 0.0) };
+				// Unprotected negative control (Rule 3): scalar cCellPx=8 (cellPxY=8) scans only top half [0, 32), leaving bottom half 0!
+				const auto fcBuggy = EvaluateFocusGuardStandIn(
+					curB, refB, ActiveRect::Full(cW, cH), 4, 4, 8, 8, 0.0, nullptr, nullptr, nullptr, nullptr, 8, true);
+				double botEnergyBuggy = 0.0;
+				for (int cy = 2; cy < 4; ++cy)
+					for (int cx = 0; cx < 4; ++cx)
+						botEnergyBuggy += fcBuggy[static_cast<size_t>(cy * 4 + cx)].curEnergy;
+				Assert::AreEqual(0.0, botEnergyBuggy, 1e-6, L"Negative control: scalar cellPxY=8 misses 4:2:2 bottom half");
+
+				const auto fc = EvaluateFocusGuardStandIn(
+					curB, refB, ActiveRect::Full(cW, cH), 4, 4, 8, 8, 0.0, nullptr, nullptr, nullptr, nullptr, 16, true);
+				Assert::AreEqual(size_t(16), fc.size());
+				double botEnergy = 0.0;
+				for (int cy = 2; cy < 4; ++cy)
+					for (int cx = 0; cx < 4; ++cx)
+						botEnergy += fc[static_cast<size_t>(cy * 4 + cx)].curEnergy;
+				Assert::IsTrue(botEnergy > 1.0, L"4:2:2 bottom-half cells must be scanned with cellPxY=16");
+			}
 		};
 	}
 }
