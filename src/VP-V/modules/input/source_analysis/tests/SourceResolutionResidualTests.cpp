@@ -16,6 +16,7 @@
 #include <VP-V/modules/input/source_analysis/FrameQuietLead.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionDetector.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
+#include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
 #include <VP-V/modules/scaling/rebase/KernelInverse.h>
 
 #include <algorithm>
@@ -275,6 +276,16 @@ namespace SourceResolutionResidualTestsNs
 		out.k = seq;
 		std::atomic<bool> decided{ false };
 		std::thread capture;
+		struct ScopedCaptureJoin
+		{
+			std::atomic<bool>& decidedFlag;
+			std::thread& th;
+			~ScopedCaptureJoin()
+			{
+				decidedFlag.store(true, std::memory_order_release);
+				if (th.joinable()) th.join();
+			}
+		} captureGuard{ decided, capture };
 		if (landing == Landing::PostBeforeDecision)
 		{
 			capture = std::thread([&m, delayMs] {
@@ -595,6 +606,10 @@ namespace VideoProcessorTest
 		// measuring again after an unmeasured call releases it.
 		TEST_METHOD(SR7LeadFramesCoverTheLeadTimeAcrossRates)
 		{
+			struct ScopedReleaseQuietLead
+			{
+				~ScopedReleaseQuietLead() { FrameQuiet::Deferred::ForThisThread().ReleaseLeadNotice(); }
+			} leadGuard;
 			const double design = FrameQuiet::kDesignRateHz;
 			const unsigned designFrames = static_cast<unsigned>(FrameQuiet::kDesignLeadFrames);
 			const double leadMs = 1000.0 * FrameQuiet::kLeadSeconds;
@@ -772,6 +787,240 @@ namespace VideoProcessorTest
 					Assert::IsTrue(AssumedSite(leadSite), L"re-engaged defA survives defB valid rate");
 				}
 				Assert::IsFalse(AssumedSite(leadSite), L"destroying defA releases its notice");
+			}
+		}
+
+		// AUD02-G07: FrameQuiet::Deferred::PreArm single-arm handoff & Begin() -> UpdateFrameLead era preservation.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FrameQuietPreArmSingleArmHandoffAndBeginRateLeadPreservesEraAndAutoRatio)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FrameQuietPreArmSingleArmHandoffAndBeginRateLeadPreservesEraAndAutoRatio)
+		{
+			struct ScopedThreadQuietCleanup
+			{
+				~ScopedThreadQuietCleanup()
+				{
+					FrameQuiet::Deferred::ForThisThread().OriginalFrame(nullptr);
+					LedDrive::DeferredCopies::ForThisThread().HoldPollFlush();
+				}
+			} cleanup;
+
+			// Part A: PreArm -> Arm -> EndFrame vs missed-EndFrame negative control and OriginalFrame handoff.
+			{
+				FrameQuiet::Deferred def;
+				def.PreArm(nullptr);
+				def.Arm(nullptr);
+				def.EndFrame();
+				Assert::AreEqual<unsigned long long>(0ull, def.MissedEnds(),
+					L"PreArm -> Arm -> EndFrame must record zero MissedEnds");
+
+				// Negative control: PreArm -> Arm without EndFrame, followed by PreArm, increments MissedEnds.
+				def.PreArm(nullptr);
+				def.Arm(nullptr);
+				def.PreArm(nullptr);
+				Assert::AreEqual<unsigned long long>(1ull, def.MissedEnds(),
+					L"negative control: omitted EndFrame before next PreArm increments MissedEnds to 1");
+
+				// PreArm -> OriginalFrame -> Arm -> EndFrame keeps MissedEnds == 1.
+				def.OriginalFrame(nullptr);
+				def.Arm(nullptr);
+				def.EndFrame();
+				Assert::AreEqual<unsigned long long>(1ull, def.MissedEnds(),
+					L"OriginalFrame cleanly ends pre-armed frame without incrementing MissedEnds");
+			}
+
+			// Part B: Begin() rate-lead change updates FrameLead (8 -> 20) while preserving LookAheadEra and AutoRatio.
+			{
+				Monitor m;
+				Monitor ctrl;
+				FrameQuiet::Deferred def;
+				pl_frame emptyFrame{};
+
+				def.Begin(m, nullptr, emptyFrame, 1u, 24.0, true, 1.0);
+				Assert::IsTrue(m.FrameBound(), L"Begin(frameBound=true) enables frame-bound mode");
+				Assert::AreEqual<uint32_t>(8u, m.FrameLead(), L"24 Hz frame lead is 8 frames");
+
+				ctrl.SetFrameBound(true, 8u);
+				ctrl.FrameBegin(emptyFrame, 1u, 0.0);
+				Assert::AreEqual<uint32_t>(8u, ctrl.FrameLead());
+
+				// Step 1 (SR-1 arm): inject moments=1 at seq=1 and release at renderSequence=9 (9 - 8 == 1).
+				Snapshot sArm{};
+				sArm.reading = true;
+				sArm.nativeWidth = kW;
+				sArm.nativeHeight = kH;
+				sArm.declaredRatio = 0.5;
+				sArm.confidence = kConfident;
+				sArm.frames = 10;
+				sArm.moments = 1;
+				sArm.cuts = 1;
+				sArm.momentSpan = 0.10;
+				m.InjectResultForTest(sArm, 1u);
+				ctrl.InjectResultForTest(sArm, 1u);
+
+				std::string whyArmM, whyArmCtrl;
+				Assert::AreEqual(1.0, m.AutoFactor(kH, kMinConfidence, whyArmM, 8.0 / 24.0, 9u), 1e-9,
+					L"renderSequence=9 releases seq=1 and arms autoPending=0.5 on m");
+				Assert::AreEqual(1.0, ctrl.AutoFactor(kH, kMinConfidence, whyArmCtrl, 8.0 / 24.0, 9u), 1e-9,
+					L"renderSequence=9 releases seq=1 and arms autoPending=0.5 on ctrl");
+				Assert::IsTrue(Has(whyArmM, "waiting"), W("m armed waiting for cut: " + whyArmM).c_str());
+				Assert::IsTrue(Has(whyArmCtrl, "waiting"), W("ctrl armed waiting for cut: " + whyArmCtrl).c_str());
+
+				// Step 2 (SR-1 cut engage): inject moments=2 at seq=2 and release at renderSequence=10 (10 - 8 == 2).
+				Snapshot sCut = sArm;
+				sCut.frames = 11;
+				sCut.moments = 2;
+				sCut.cuts = 2;
+				sCut.momentSpan = 0.10;
+				m.InjectResultForTest(sCut, 2u);
+				ctrl.InjectResultForTest(sCut, 2u);
+
+				std::string whyM, whyCtrl;
+				const double fxM = m.AutoFactor(kH, kMinConfidence, whyM, 9.0 / 24.0, 10u);
+				const double fxCtrl = ctrl.AutoFactor(kH, kMinConfidence, whyCtrl, 9.0 / 24.0, 10u);
+				Assert::AreEqual(0.5, fxM, 1e-9, W("setup: m engages confident 0.5 at cut: " + whyM).c_str());
+				Assert::AreEqual(0.5, fxCtrl, 1e-9, W("setup: ctrl engages confident 0.5 at cut: " + whyCtrl).c_str());
+				Assert::AreEqual(0.5, m.AutoRatio(), 1e-9, L"setup: m.AutoRatio() is 0.5");
+				Assert::AreEqual(0.5, ctrl.AutoRatio(), 1e-9, L"setup: ctrl.AutoRatio() is 0.5");
+
+				const uint64_t eraBefore = m.LookAheadEra();
+				const uint64_t ctrlEraBefore = ctrl.LookAheadEra();
+
+				// Rate-lead change via Begin() calls UpdateFrameLead (8 -> 20) without bumping era or resetting AutoRatio.
+				def.Begin(m, nullptr, emptyFrame, 11u, 60.0, true, 1.5);
+				Assert::AreEqual<uint32_t>(20u, m.FrameLead(), L"60 Hz rate-lead change updates FrameLead 8 -> 20");
+				Assert::AreEqual(eraBefore, m.LookAheadEra(), L"UpdateFrameLead preserves LookAheadEra");
+				Assert::AreEqual(0.5, m.AutoRatio(), 1e-9, L"UpdateFrameLead preserves AutoRatio == 0.5");
+
+				// Negative control: SetFrameBound(true, 20) bumps era and resets AutoRatio to 1.0 on next AutoFactor.
+				ctrl.SetFrameBound(true, 20u);
+				ctrl.FrameBegin(emptyFrame, 11u, 10.0 / 60.0);
+				std::string whyCtrlAfter;
+				const double ctrlAfter = ctrl.AutoFactor(kH, kMinConfidence, whyCtrlAfter, 10.0 / 60.0, 11u);
+				Assert::AreEqual<uint32_t>(20u, ctrl.FrameLead());
+				Assert::IsTrue(ctrl.LookAheadEra() > ctrlEraBefore,
+					L"negative control: SetFrameBound bumps LookAheadEra");
+				Assert::AreEqual(1.0, ctrlAfter, 1e-9, L"negative control: SetFrameBound resets AutoFactor to 1.0");
+				Assert::AreEqual(1.0, ctrl.AutoRatio(), 1e-9, L"negative control: SetFrameBound resets AutoRatio to 1.0");
+			}
+		}
+
+		// AUD02-G15: Monitor::ReadScalingForensics(..., -1.0) frame-bound source-clock freshness & nested ScopedRenderMonitor.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReadScalingForensicsFrameBoundSourceClockFreshnessAndNestedScopedRenderMonitor)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReadScalingForensicsFrameBoundSourceClockFreshnessAndNestedScopedRenderMonitor)
+		{
+			// Part A: Nested ScopedRenderMonitor restores CurrentRenderMonitor().
+			{
+				Monitor m1;
+				Monitor m2;
+				Assert::IsTrue(SourceResolutionMonitor::CurrentRenderMonitor() == nullptr, L"initial render monitor is null");
+				{
+					SourceResolutionMonitor::ScopedRenderMonitor outer(&m1);
+					Assert::IsTrue(SourceResolutionMonitor::CurrentRenderMonitor() == &m1, L"outer scope binds m1");
+					{
+						SourceResolutionMonitor::ScopedRenderMonitor inner(&m2);
+						Assert::IsTrue(SourceResolutionMonitor::CurrentRenderMonitor() == &m2, L"inner scope binds m2");
+					}
+					Assert::IsTrue(SourceResolutionMonitor::CurrentRenderMonitor() == &m1, L"exiting inner restores m1");
+				}
+				Assert::IsTrue(SourceResolutionMonitor::CurrentRenderMonitor() == nullptr, L"exiting outer restores null");
+			}
+
+			// Part B: Frame-bound source-clock freshness in ReadScalingForensics(..., -1.0) vs expired & Shadow negative controls.
+			{
+				SourceGeometry::HeldState geoHeld;
+				Monitor m;
+				struct DetachGeoGuard
+				{
+					Monitor& mon;
+					~DetachGeoGuard() { mon.SetGeometrySource(nullptr); }
+				} detachGuard{ m };
+
+				m.SetSourceIdMode(Monitor::SourceIdMode::On);
+				m.SetGeometrySource(&geoHeld);
+				m.SetFrameBound(true, 8u);
+				pl_frame emptyFrame{};
+				m.FrameBegin(emptyFrame, 12u, 2.50);
+
+				SourceGeometry::Record g{};
+				g.evalSeq = 10u;
+				g.evalTimeUs = 2500000;
+				g.maxAgeUs = 2000000;
+				g.applied[0].state = SourceGeometry::LatchState::Latched;
+				g.applied[0].N = 1920;
+				g.applied[0].n = 960;
+				g.applied[0].ratio = 0.5f;
+				g.applied[0].conf = 0.95f;
+				g.applied[0].sharpen.present = true;
+				g.applied[0].sharpen.amount = 0.5f;
+				g.applied[0].sharpen.conf = 1.35f;
+				g.applied[1].state = SourceGeometry::LatchState::Latched;
+				g.applied[1].N = 800;
+				g.applied[1].n = 400;
+				g.applied[1].ratio = 0.5f;
+				g.applied[1].conf = 0.95f;
+				g.bitDepthOrigin = 2u;
+				g.quantStepCodes = 4.0f;
+				g.effectiveBits = 8.0f;
+				geoHeld.Publish(g);
+
+				// Feed informative 8-bit zero-padded broadband tiles ((c8 << 2) / 1023.0f across c8 in [16..235])
+				// at seq=10..12 (t=0.50, 1.50, 2.50 s) so Monitor::Analyse's bitDepthSprt crosses BoundUpperA() (13.815411)
+				// and publishes EightBitZeroPad (origin=2, quantStepCodes=4.0f) into sourceId.Held() at seq=12, t=2.50 s.
+				const int tileCount = 4;
+				const int T = Monitor::kTile;
+				const std::vector<float> tx = { 0.25f, 0.75f, 0.25f, 0.75f };
+				const std::vector<float> ty = { 0.25f, 0.25f, 0.75f, 0.75f };
+				for (int fIdx = 0; fIdx < 3; ++fIdx)
+				{
+					const uint64_t seq = 10u + static_cast<uint64_t>(fIdx);
+					const double sec = 0.50 + 1.00 * static_cast<double>(fIdx);
+					std::vector<float> tiles(static_cast<size_t>(tileCount) * T * T, 0.0f);
+					for (int t = 0; t < tileCount; ++t)
+					{
+						float* dst = tiles.data() + static_cast<size_t>(t) * T * T;
+						for (int y = 0; y < T; ++y)
+						{
+							for (int x = 0; x < T; ++x)
+							{
+								uint32_t h = (static_cast<uint32_t>(x) * 73856093u)
+									^ (static_cast<uint32_t>(y) * 19349663u)
+									^ (static_cast<uint32_t>(t + 1) * 83492791u)
+									^ (static_cast<uint32_t>(fIdx + 1) * 2654435761u);
+								h ^= h >> 16;
+								h *= 0x85ebca6bu;
+								h ^= h >> 13;
+								const int ramp8 = 20 + ((x * 210) / T);
+								const int jitter8 = static_cast<int>(h % 21u) - 10;
+								const int c8 = (std::max)(16, (std::min)(235, ramp8 + jitter8));
+								dst[static_cast<size_t>(y) * T + x] = static_cast<float>(c8 << 2) / 1023.0f;
+							}
+						}
+					}
+					m.AnalyseTilesForTest(tiles, tileCount, sec, 1920, 800, tx, ty, tileCount, T, kLimitedBlack, seq);
+				}
+
+				// Default seconds = -1.0 uses frame-bound source clock (2.50 s) via ViewNow(-1.0).
+				const Monitor::ScalingForensics f = m.ReadScalingForensics(12u, 1920, 1080, 1920, 800);
+				Assert::IsTrue(f.haveCodedRatio, L"frame-bound ReadScalingForensics(-1.0) reads fresh 1920x800 geometry");
+				Assert::AreEqual(0.5f, f.codedRatioX, 1e-6f);
+				Assert::AreEqual(0.5f, f.codedRatioY, 1e-6f);
+				Assert::AreEqual(1.0f, f.upstreamSharpenConf, 1e-6f, L"sharpen.conf 1.35 clamps to 1.0");
+				Assert::IsTrue(f.haveQuantStep, L"frame-bound ReadScalingForensics(-1.0) reads latched 8-bit SPRT quantStep");
+				Assert::AreEqual(4.0f, f.quantStepCodes10, 1e-6f);
+
+				// Negative control 1: expired explicit clock (seconds = 20.0 > 2.50 + 12.00 s PipelineSettings::MaxAgeUs()).
+				const Monitor::ScalingForensics expired = m.ReadScalingForensics(12u, 1920, 1080, 1920, 800, 20.0);
+				Assert::IsFalse(expired.haveCodedRatio, L"negative control: expired clock rejects geometry");
+				Assert::IsFalse(expired.haveQuantStep, L"negative control: expired clock rejects quantStep");
+
+				// Negative control 2: SourceIdMode::Shadow disables consensus reads.
+				m.SetSourceIdMode(Monitor::SourceIdMode::Shadow);
+				const Monitor::ScalingForensics shadow = m.ReadScalingForensics(12u, 1920, 1080, 1920, 800);
+				Assert::IsFalse(shadow.haveCodedRatio, L"negative control: Shadow mode withholds coded ratio");
+				Assert::IsFalse(shadow.haveQuantStep, L"negative control: Shadow mode withholds quantStep");
 			}
 		}
 	};

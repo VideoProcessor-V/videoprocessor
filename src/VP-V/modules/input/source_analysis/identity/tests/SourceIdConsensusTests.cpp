@@ -470,5 +470,84 @@ namespace Tests
 			Assert::AreEqual(0.25, chainV, 1e-9);
 			Assert::AreEqual(uint64_t(0), chainBlocked);
 		}
+
+		// AUD02-G09: Backwards timestamp jump invalidates future-timestamped votes, clears abrSeen_,
+		// and resets minHoldAfterChangeUs / candSinceUs so fresh votes promote without deadlock.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BackwardsTimestampJumpClearsStaleAbrAndMinHoldDeadlock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BackwardsTimestampJumpClearsStaleAbrAndMinHoldDeadlock)
+		{
+			using namespace SourceIdCons;
+
+			Consensus c;
+			MockPort port;
+			uint64_t seq = 0;
+
+			// Latch 0.5 at t = 103.5 s (dwell = 3.0 s from t = 100.5 s).
+			for (int64_t t = 100500000; t <= 103500000; t += 500000)
+			{
+				c.Submit(AxisVote(VoterId::ClassicalResolution, 0.5, 0.5, 0.9, t));
+				c.Evaluate(++seq, t, &port);
+			}
+			Assert::AreEqual(0.5, c.Current().ratioH, 1e-9, L"fixture: latched 0.5 at t = 103.5 s");
+
+			// Record an ABR boundary at t = 104 s and seed candidate 0.75 at t = 114 s.
+			SourceIdentity::AbrEvent abr;
+			abr.direction = SourceIdentity::AbrDirection::Drop;
+			abr.timeUs = 104000000;
+			c.NoteAbrBoundary(abr);
+			c.Submit(AxisVote(VoterId::ClassicalResolution, 0.75, 0.75, 0.9, 114000000));
+			const Result rSeed = c.Evaluate(++seq, 114000000, &port);
+			Assert::IsTrue(rSeed.field[0].held, L"fixture: candidate 0.75 is pending dwell at 114 s");
+
+			// Jump backwards to t = 5.0 s: the 114 s vote must be treated as non-fresh (stale) and abrSeen_ cleared.
+			const Result rBack = c.Evaluate(++seq, 5000000, &port);
+			Assert::AreEqual(1, rBack.field[0].stale, L"114 s vote is non-fresh after backwards jump to 5.0 s");
+			Assert::IsTrue(Has(rBack.field[0].reason, "stale"), L"stale hold reported on backwards jump");
+
+			// Submit fresh 0.667 votes from t = 5.0 s..8.1 s:
+			// At t = 6.0 s (1.0 s > abrDwellUs 0.5 s), abrSeen_ was cleared so it must NOT fast-promote.
+			for (int64_t t = 5000000; t <= 7500000; t += 500000)
+			{
+				c.Submit(AxisVote(VoterId::ClassicalResolution, 0.667, 0.667, 0.9, t));
+				const Result rMid = c.Evaluate(++seq, t, &port);
+				if (t == 6000000)
+				{
+					Assert::AreEqual(0.5, c.Current().ratioH, 1e-9,
+						L"abrSeen_ cleared on backwards jump: t = 6.0 s does not fast-promote");
+					Assert::IsTrue(Has(rMid.field[0].reason, "dwell"), L"normal dwell applies at t = 6.0 s");
+				}
+			}
+			// At t = 8.1 s (3.1 s >= dwellUs 3.0 s), 0.667 promotes cleanly without 115 s minHold/candSinceUs deadlock.
+			c.Submit(AxisVote(VoterId::ClassicalResolution, 0.667, 0.667, 0.9, 8100000));
+			const Result rProm = c.Evaluate(++seq, 8100000, &port);
+			Assert::IsTrue(rProm.Changed(Field::AxisH), L"fresh 0.667 votes promote at t = 8.1 s without deadlock");
+			Assert::AreEqual(0.667, c.Current().ratioH, 1e-9);
+			Assert::AreEqual(0.667, c.Current().ratioV, 1e-9);
+
+			// Negative control (monotonic time): identical latch at t = 103.5 s, submitting 0.667 monotonically
+			// at t = 104.5..107.6 s (< 103.5 s + 10 s minHoldAfterChangeUs) is blocked by minHold.
+			Consensus cMono;
+			MockPort portMono;
+			uint64_t seqMono = 0;
+			for (int64_t t = 100500000; t <= 103500000; t += 500000)
+			{
+				cMono.Submit(AxisVote(VoterId::ClassicalResolution, 0.5, 0.5, 0.9, t));
+				cMono.Evaluate(++seqMono, t, &portMono);
+			}
+			Assert::AreEqual(0.5, cMono.Current().ratioH, 1e-9);
+			Result rMono;
+			for (int64_t t = 104500000; t <= 107600000; t += 500000)
+			{
+				cMono.Submit(AxisVote(VoterId::ClassicalResolution, 0.667, 0.667, 0.9, t));
+				rMono = cMono.Evaluate(++seqMono, t, &portMono);
+			}
+			cMono.Submit(AxisVote(VoterId::ClassicalResolution, 0.667, 0.667, 0.9, 107600000));
+			rMono = cMono.Evaluate(++seqMono, 107600000, &portMono);
+			Assert::AreEqual(0.5, cMono.Current().ratioH, 1e-9,
+				L"negative control: monotonic t = 104.5..107.6 s is blocked by minHoldAfterChangeUs");
+			Assert::IsTrue(Has(rMono.field[0].reason, "min hold"), L"monotonic control reports held: min hold");
+		}
 	};
 }

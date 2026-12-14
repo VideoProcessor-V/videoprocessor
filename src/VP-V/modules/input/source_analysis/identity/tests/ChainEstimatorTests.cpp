@@ -339,6 +339,7 @@ namespace Tests
 		TEST_METHOD(TheSinkRegistersWithTheTapAndTheSkeletonSinkIsUnchanged)
 		{
 			int key = 0;
+			int skeletonFrames = 0;
 			ManualClock clk;
 			C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
 			struct ScopedTapGuard
@@ -352,7 +353,6 @@ namespace Tests
 				}
 			} tapGuard{ &key, &est };
 			est.SetSynchronous(true);
-			int skeletonFrames = 0;
 			Tap::Register(&key, [&skeletonFrames](const VpSkeleton::SourceFrameView&) { ++skeletonFrames; });   // the old API: the name ""
 			Assert::IsTrue(est.AttachTap(&key));
 			Assert::IsFalse(Tap::Registered(&key, "chain"), L"Off: no chain sink");
@@ -375,7 +375,9 @@ namespace Tests
 			Assert::IsTrue(Tap::Registered(&key, ""), L"and leaves the skeleton's alone");
 			Tap::Unregister(&key);
 			est.DetachTap();
-			Assert::IsFalse(Tap::AnyWants());
+			Assert::IsFalse(Tap::Wants(&key), L"key-scoped: tap no longer wants frames for &key");
+			Assert::IsFalse(Tap::Registered(&key, ""), L"key-scoped: skeleton sink unregistered");
+			Assert::IsFalse(Tap::Registered(&key, "chain"), L"key-scoped: chain sink unregistered");
 		}
 
 		TEST_METHOD(ADumpedRingReplaysToTheSameRecordBytes)
@@ -992,45 +994,57 @@ namespace Tests
 	public:
 		TEST_METHOD(StartStopAndResetRacesTenThousandRoundsLeaveItCoherent)
 		{
+			struct ScopedThreadJoin
+			{
+				std::thread t;
+				explicit ScopedThreadJoin(std::thread&& th) : t(std::move(th)) {}
+				~ScopedThreadJoin() { if (t.joinable()) t.join(); }
+				void Join() { if (t.joinable()) t.join(); }
+			};
 			TickClock tick;   // every read moves 1.1 s: every offered frame is due
 			C::ChainEstimator est(C::EstimatorSettings(), tick.Fn());
 			const Plane plane = MakePlane(kW, kH, 21, 4);
-			std::thread toggler([&est]() {
-				for (int i = 0; i < 10000; ++i)
-				{
-					est.SetMode((i & 1) != 0 ? C::EstimatorMode::On : C::EstimatorMode::Off);
-					if (i % 7 == 0) est.NoteDiscontinuity("race");
-					if (i % 11 == 0) est.SetStreamKey(static_cast<uint64_t>(i));
-					if (i % 13 == 0) est.SetEvidence(std::string(), C::EvidenceLevel::Off);
-					if (i % 17 == 0) est.SetOriginalPathway((i & 2) != 0);
-				}
-			});
-			std::thread feeder([&est, &plane]() {
-				for (int i = 0; i < 600; ++i)
-				{
-					est.NoteFrame(static_cast<uint64_t>(i), i / 60.0, 0, 0, 0, 0);
-					if (est.Wants())
-						est.Deliver(View(plane, static_cast<uint64_t>(i)));
-					if (i % 50 == 0) est.NoteEvent(C::EstimatorEvent::Cut, static_cast<uint64_t>(i));
-					if (i % 97 == 0) est.NoteRepeat(static_cast<uint64_t>(i + 1));
-				}
-			});
-			std::thread reader([&est]() {
-				for (int i = 0; i < 3000; ++i)
-				{
-					G::Record r;
-					est.Held().ReadLatest(0, r);
-					if (i % 20 == 0)
+			std::atomic<uint32_t> emptyCount{ 0u };
+			{
+				ScopedThreadJoin toggler(std::thread([&est]() {
+					for (int i = 0; i < 10000; ++i)
 					{
-						const std::string a = est.StatusLine();
-						const std::string b = est.DetailText();
-						Assert::IsFalse(a.empty() || b.empty());
+						est.SetMode((i & 1) != 0 ? C::EstimatorMode::On : C::EstimatorMode::Off);
+						if (i % 7 == 0) est.NoteDiscontinuity("race");
+						if (i % 11 == 0) est.SetStreamKey(static_cast<uint64_t>(i));
+						if (i % 13 == 0) est.SetEvidence(std::string(), C::EvidenceLevel::Off);
+						if (i % 17 == 0) est.SetOriginalPathway((i & 2) != 0);
 					}
-				}
-			});
-			toggler.join();
-			feeder.join();
-			reader.join();
+				}));
+				ScopedThreadJoin feeder(std::thread([&est, &plane]() {
+					for (int i = 0; i < 600; ++i)
+					{
+						est.NoteFrame(static_cast<uint64_t>(i), i / 60.0, 0, 0, 0, 0);
+						if (est.Wants())
+							est.Deliver(View(plane, static_cast<uint64_t>(i)));
+						if (i % 50 == 0) est.NoteEvent(C::EstimatorEvent::Cut, static_cast<uint64_t>(i));
+						if (i % 97 == 0) est.NoteRepeat(static_cast<uint64_t>(i + 1));
+					}
+				}));
+				ScopedThreadJoin reader(std::thread([&est, &emptyCount]() {
+					for (int i = 0; i < 3000; ++i)
+					{
+						G::Record r;
+						est.Held().ReadLatest(0, r);
+						if (i % 20 == 0)
+						{
+							const std::string a = est.StatusLine();
+							const std::string b = est.DetailText();
+							if (a.empty() || b.empty())
+								emptyCount.fetch_add(1u, std::memory_order_relaxed);
+						}
+					}
+				}));
+				toggler.Join();
+				feeder.Join();
+				reader.Join();
+			}
+			Assert::AreEqual<uint32_t>(0u, emptyCount.load(), L"StatusLine and DetailText must never be empty during concurrent races");
 			est.SetOriginalPathway(false);
 			est.SetMode(C::EstimatorMode::Off);
 			Assert::IsTrue(est.WaitIdle(60000), L"no deadlock: the worker drains and idles");
@@ -1047,36 +1061,45 @@ namespace Tests
 
 		TEST_METHOD(TheMonitorsMutexAndTheEstimatorsNeverWaitOnEachOther)
 		{
+			struct ScopedThreadJoin
+			{
+				std::thread t;
+				explicit ScopedThreadJoin(std::thread&& th) : t(std::move(th)) {}
+				~ScopedThreadJoin() { if (t.joinable()) t.join(); }
+				void Join() { if (t.joinable()) t.join(); }
+			};
 			SourceResolutionMonitor::Monitor m;
 			m.SetChainEnabled(true);
 			m.SetSourceIdMode(SourceResolutionMonitor::Monitor::SourceIdMode::Shadow);
-			std::thread a([&m]() {
-				for (int i = 0; i < 2000; ++i)
-				{
-					if (i % 5 == 0) m.Discontinuity("race");
-					m.SetStreamKey(static_cast<uint64_t>(i / 3));
-					m.SetSourceIdMode((i % 9) == 0 ? SourceResolutionMonitor::Monitor::SourceIdMode::Off :
-						((i % 2) != 0 ? SourceResolutionMonitor::Monitor::SourceIdMode::Shadow : SourceResolutionMonitor::Monitor::SourceIdMode::On));
-				}
-			});
-			std::thread b([&m]() {
-				for (int i = 0; i < 2000; ++i)
-				{
-					m.Read();
-					m.GeometryView(static_cast<double>(i));
-					if (i % 10 == 0) m.ChainStatusLine();
-				}
-			});
-			std::thread c([&m]() {
-				for (int i = 0; i < 500; ++i)
-				{
-					m.SetChainEvidence(std::string(), (i & 1) != 0 ? "log" : "off");
-					m.SetHistoryFolder(std::string());
-				}
-			});
-			a.join();
-			b.join();
-			c.join();
+			{
+				ScopedThreadJoin a(std::thread([&m]() {
+					for (int i = 0; i < 2000; ++i)
+					{
+						if (i % 5 == 0) m.Discontinuity("race");
+						m.SetStreamKey(static_cast<uint64_t>(i / 3));
+						m.SetSourceIdMode((i % 9) == 0 ? SourceResolutionMonitor::Monitor::SourceIdMode::Off :
+							((i % 2) != 0 ? SourceResolutionMonitor::Monitor::SourceIdMode::Shadow : SourceResolutionMonitor::Monitor::SourceIdMode::On));
+					}
+				}));
+				ScopedThreadJoin b(std::thread([&m]() {
+					for (int i = 0; i < 2000; ++i)
+					{
+						m.Read();
+						m.GeometryView(static_cast<double>(i));
+						if (i % 10 == 0) m.ChainStatusLine();
+					}
+				}));
+				ScopedThreadJoin c(std::thread([&m]() {
+					for (int i = 0; i < 500; ++i)
+					{
+						m.SetChainEvidence(std::string(), (i & 1) != 0 ? "log" : "off");
+						m.SetHistoryFolder(std::string());
+					}
+				}));
+				a.Join();
+				b.Join();
+				c.Join();
+			}
 			Assert::IsTrue(m.ChainEstimatorRef().WaitIdle(30000), L"no deadlock");
 		}
 
@@ -1128,6 +1151,22 @@ namespace Tests
 			m.AnalyseTilesForTest(data, tiles, seconds, 3840, 2160, none, none, tiles, tile, 64.0 / 1023.0, seq);
 		}
 
+		static void AnalyseTextured(Mon& m, double seconds, uint64_t seq)
+		{
+			const int tile = 128, tiles = 8;
+			std::vector<float> data(static_cast<size_t>(tile) * tile * tiles, 0.5f);
+			for (int t = 0; t < tiles; ++t)
+				for (int y = 0; y < tile; ++y)
+					for (int x = 0; x < tile; ++x)
+					{
+						const float s1 = std::sin(0.27f * static_cast<float>(x) + 0.19f * static_cast<float>(y) + 0.7f * static_cast<float>(t));
+						const float s2 = std::cos(0.61f * static_cast<float>(x) - 0.43f * static_cast<float>(y));
+						data[static_cast<size_t>(t) * tile * tile + static_cast<size_t>(y) * tile + x] = 0.5f + 0.25f * s1 + 0.15f * s2;
+					}
+			const std::vector<float> none;
+			m.AnalyseTilesForTest(data, tiles, seconds, 3840, 2160, none, none, tiles, tile, 64.0 / 1023.0, seq);
+		}
+
 		TEST_METHOD(BlankIsFedOnTheRisingEdgeOnlyNotOnEveryDarkFrame)
 		{
 			Mon m;
@@ -1145,12 +1184,22 @@ namespace Tests
 			AnalyseFlat(m, 10.5, 4);   // still flat: no new edge
 			est.NoteFrame(4, 10.5, 0, 0, 0, 0);
 			est.NoteFrame(5, 10.6, 0, 0, 0, 0);
-			for (int i = 0; i < 200 && !est.Wants(); ++i)   // the estimator's own (real) clock: due again after its interval
-				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			est.ForceNextDueForTest(0.0);
 			Assert::IsTrue(est.Wants(), L"fixture: the next evaluation became due");
 			est.Deliver(View(plane, 5));
 			Assert::IsTrue(est.GetCounters().evaluations >= 2, L"fixture: a second evaluation ran");
 			Assert::AreEqual<uint32_t>(0u, est.StatusInput().last.flags & C::kEvBlank, L"a dark scene flags blank once, not on every evaluation");
+
+			// Re-armed rising-edge negative control: returning to an informative textured frame re-arms kEvBlank on the next flat frame.
+			AnalyseTextured(m, 11.0, 6);
+			est.NoteFrame(6, 11.0, 0, 0, 0, 0);
+			AnalyseFlat(m, 11.5, 7);
+			est.NoteFrame(7, 11.5, 0, 0, 0, 0);
+			est.ForceNextDueForTest(0.0);
+			Assert::IsTrue(est.Wants(), L"fixture: third evaluation became due");
+			est.Deliver(View(plane, 7));
+			Assert::IsTrue(est.GetCounters().evaluations >= 3, L"fixture: a third evaluation ran");
+			Assert::IsTrue((est.StatusInput().last.flags & C::kEvBlank) != 0u, L"re-armed rising edge after textured frame must fire kEvBlank again");
 		}
 
 		TEST_METHOD(TheChainGateAgeIsMeasuredOnTheRawSourceClockAfterABackwardsSeek)

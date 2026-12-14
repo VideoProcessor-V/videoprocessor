@@ -48,6 +48,7 @@ namespace Tests
 		constexpr int kUhdH = 2160;
 		constexpr int kBicubic = 1;
 		constexpr int kLanczos3 = 5;
+		constexpr int kLanczos4 = 6;
 
 		struct SplitMix64
 		{
@@ -1184,6 +1185,57 @@ namespace Tests
 			// Negative control: the same values summed in descending order give another value, which the pin rejects.
 			const double descending = ((big + 1.0) + 1.0) + -big;
 			Assert::AreNotEqual(P::kTrimmedMeanAscendingBits, P::Bits(descending / 4.0), L"negative control: the summation order is pinned");
+		}
+
+		// AUD02-G25: VerifyLinearizedHeteroscedasticInPlace(..., expandWinningFamily = true) on PQ lanczos4 2x
+		// upgrades bestKernel from representative lanczos3 to lanczos4, populates all 3 Lanczos bits
+		// ((1u<<4)|(1u<<5)|(1u<<6)) in kernelMask, lowers stat, and separates within-family kernelMargin from familyMargin.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sota1ExpandWinningFamilyPopulatesAllLanczosBitsAndSeparatesMargins)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sota1ExpandWinningFamilyPopulatesAllLanczosBitsAndSeparatesMargins)
+		{
+			using namespace Sota1HdrFx;
+
+			const C::LineSet ls = BuildHdrLineSet(0, 1024, 512, 16, 16, kLanczos4, C::HdrTransfer::Pq, 10, true, 0xA11CE501ull);
+			C::HdrNoiseSettings cfg;
+			cfg.enabled = true;
+			cfg.transfer = C::HdrTransfer::Pq;
+			cfg.bitDepth = 10;
+			cfg.limitedRange = true;
+
+			C::HdrNoiseWorkspace wsExp;
+			C::HdrVerifyResult resExp;
+			C::VerifyLinearizedHeteroscedasticInPlace(ls, 512, cfg, wsExp, resExp, nullptr, 0, false, -1, false, 0, true);
+
+			C::HdrNoiseWorkspace wsCtrl;
+			C::HdrVerifyResult resCtrl;
+			C::VerifyLinearizedHeteroscedasticInPlace(ls, 512, cfg, wsCtrl, resCtrl, nullptr, 0, false, -1, false, 0, false);
+
+			Assert::IsTrue(resExp.valid, L"expandWinningFamily=true verification succeeded");
+			Assert::IsTrue(resCtrl.valid, L"expandWinningFamily=false control verification succeeded");
+			Assert::IsTrue(C::Kernel(resExp.bestKernel).family == C::Family::Lanczos,
+				L"PQ lanczos4 2x selects a Lanczos family kernel");
+			Assert::AreEqual(kLanczos4, resExp.bestKernel,
+				L"expandWinningFamily=true upgrades bestKernel to lanczos4");
+			Assert::AreEqual(kLanczos3, resCtrl.bestKernel,
+				L"negative control: expandWinningFamily=false stops at representative lanczos3");
+			Assert::IsTrue(resExp.stat < resCtrl.stat,
+				L"expandWinningFamily=true lowers descale residual stat on lanczos4 input");
+
+			const uint32_t kLanczosBits = (1u << 4) | (1u << 5) | (1u << 6);
+			Assert::AreEqual(kLanczosBits, resExp.kernelMask & kLanczosBits,
+				L"expandWinningFamily=true populates all 3 Lanczos bits (lanczos2/3/4)");
+			Assert::AreEqual(uint32_t(1u << kLanczos3), resCtrl.kernelMask & kLanczosBits,
+				L"negative control: expandWinningFamily=false evaluates only the representative lanczos3 bit");
+			Assert::IsTrue(resExp.kernelMargin > 0.0 && resExp.familyMargin > 0.0,
+				L"both within-family kernelMargin and cross-family familyMargin are strictly positive");
+			Assert::IsTrue(resExp.kernelMargin < resExp.familyMargin,
+				L"within-family kernelMargin is strictly below cross-family familyMargin on lanczos4");
+			Assert::IsTrue(std::fabs(resExp.familyMargin - resExp.kernelMargin) > 1e-12,
+				L"expandWinningFamily=true separates within-family kernelMargin from cross-family familyMargin");
+			Assert::AreEqual(resCtrl.familyMargin, resCtrl.kernelMargin, 1e-12,
+				L"negative control: without family expansion, kernelMargin equals familyMargin");
 		}
 	};
 }

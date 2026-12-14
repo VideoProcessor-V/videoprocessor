@@ -416,6 +416,40 @@ namespace VideoProcessorTest
 				&& note.size() > head.size() + std::strlen(kNoteTail);
 		}
 
+		struct ScopedP12StatesCleanup
+		{
+			std::vector<const void*> hosts;
+			void Add(const void* h) { if (h) hosts.push_back(h); }
+			~ScopedP12StatesCleanup()
+			{
+				std::vector<R::P12CropDetail::HostState> extracted;
+				{
+					std::lock_guard<std::mutex> g(R::P12CropDetail::StateMutex());
+					auto& states = R::P12CropDetail::States();
+					for (const void* h : hosts)
+					{
+						auto it = states.find(h);
+						if (it != states.end())
+						{
+							extracted.push_back(std::move(it->second));
+							states.erase(it);
+						}
+					}
+				}
+			}
+		};
+
+		template <class T>
+		struct ScopedKernelPtrRestore
+		{
+			T** slot = nullptr;
+			T* saved = nullptr;
+			ScopedKernelPtrRestore(T*& s, T* next) : slot(&s), saved(s) { s = next; }
+			~ScopedKernelPtrRestore() { if (slot) *slot = saved; }
+			ScopedKernelPtrRestore(const ScopedKernelPtrRestore&) = delete;
+			ScopedKernelPtrRestore& operator=(const ScopedKernelPtrRestore&) = delete;
+		};
+
 		// E3b-L12 (AMENDMENT 3): one lifecycle `kind` for host H between frame A and the next frame B (consecutive seqs, one rect, B
 		// lifted: without the event the one-pole continues). Host K sees the same frames and no event (control); F is fresh.
 		void CheckLifecycleDropsTheP12Pole(RendererExtension::Lifecycle kind, const std::wstring& what)
@@ -424,8 +458,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w, true);
 			RegionSide h, k, f;
+			ScopedP12StatesCleanup p12Cleanup;
 			for (RegionSide* s : { &h, &k, &f })
+			{
 				s->Init(w, false);
+				p12Cleanup.Add(&s->side->hostTag);
+			}
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			const FrameTex& b = w.Frame(kSeqB, Bars::Flat, kLift);
 			const G::ActiveRect r = LetterboxRect();
@@ -495,9 +533,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
 			RegionSide x, y, n;
+			ScopedP12StatesCleanup p12Cleanup;
 			x.Init(w);
 			y.Init(w);
 			n.Init(w, false);
+			for (RegionSide* s : { &x, &y, &n })
+				p12Cleanup.Add(&s->side->hostTag);
 			x.side->Offer(w.Frame(kSeqA, Bars::Flat));
 			y.side->Offer(w.Frame(kSeqA, Bars::Noisy));
 			n.side->Offer(w.Frame(kSeqA, Bars::Flat));
@@ -578,7 +619,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
 			RegionSide x;
+			ScopedP12StatesCleanup p12Cleanup;
 			x.Init(w);
+			p12Cleanup.Add(&x.side->hostTag);
 			x.side->ServeEdgeMap();
 			x.side->ServeBandMemo();
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
@@ -625,6 +668,7 @@ namespace VideoProcessorTest
 			// Negative control: the same P11 crop owner without bands (no P10 owner) -> the pulse declines it visibly.
 			RegionSide nb;
 			nb.Init(w, false);
+			p12Cleanup.Add(&nb.side->hostTag);
 			nb.side->Offer(a);
 			PulseRun q(w.gpu);
 			q.Apply(w, *nb.side, a.luma, kSeqA, true);
@@ -650,8 +694,12 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
 			RegionSide x, y, fa, fb;
+			ScopedP12StatesCleanup p12Cleanup;
 			for (RegionSide* s : { &x, &y, &fa, &fb })
+			{
 				s->Init(w);
+				p12Cleanup.Add(&s->side->hostTag);
+			}
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			const FrameTex& b = w.Frame(kSeqB, Bars::Flat, kLift);
 			const FrameTex& g = w.Frame(kSeqGap, Bars::Flat);
@@ -719,9 +767,13 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.gpu != w2.gpu, L"precondition: two devices");
 			LightRig light(w, true);
 			RegionSide h, c, h2;
+			ScopedP12StatesCleanup p12Cleanup;
 			h.Init(w, false);
 			c.Init(w, false);
 			h2.Init(w2, false);
+			p12Cleanup.Add(&h.side->hostTag);
+			p12Cleanup.Add(&c.side->hostTag);
+			p12Cleanup.Add(&h2.side->hostTag);
 			h2.side->memo->SetHost(&h.side->hostTag);
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
 			const FrameTex& b1 = w.Frame(kSeqB, Bars::Flat, kLift);
@@ -737,9 +789,11 @@ namespace VideoProcessorTest
 			Assert::IsFalse(ShowsP12Reset(*c.side), L"control: no reset line on the host that continued");
 
 			h.side->Offer(b2);   // H's P13 for frame B: device 2's luma (the host's source planes are keyed by the host)
-			light.demand->kernel = &kernel2.kernel;
-			const P12Bytes hb = ReadP12(w2, *h2.side, kSeqB, r);
-			light.demand->kernel = &light.prepared.kernel;
+			P12Bytes hb;
+			{
+				ScopedKernelPtrRestore<std::remove_pointer<decltype(light.demand->kernel)>::type> kernelGuard(light.demand->kernel, &kernel2.kernel);
+				hb = ReadP12(w2, *h2.side, kSeqB, r);
+			}
 			Assert::IsFalse(hb.smoothed, L"another device on the same host: the pole does not continue");
 			Assert::IsTrue(ShowsP12Reset(*h.side), L"the device-change reset is on the Fallbacks status lines (p12_crop_smoothing_reset)");
 			// Tidy: no host's state outlives its device.
@@ -761,7 +815,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
 			RegionSide x;
+			ScopedP12StatesCleanup p12Cleanup;
 			x.Init(w);
+			p12Cleanup.Add(&x.side->hostTag);
 			x.side->ServeEdgeMap();
 			x.side->ServeBandMemo();
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
@@ -827,8 +883,11 @@ namespace VideoProcessorTest
 					+ std::to_wstring(c.y0b) + L"]";
 				Assert::IsTrue((c.y0a - c.y0b) % 2 == 0, (L"precondition: an even shift" + tag).c_str());
 				B2Placement a, b;
+				ScopedP12StatesCleanup p12Cleanup;
 				Place(w, a, c.pw, c.ph, c.y0a, c.picH, kSeqA);
 				Place(w, b, c.pw, c.ph, c.y0b, c.picH, kSeqA);
+				p12Cleanup.Add(&a.side.side->hostTag);
+				p12Cleanup.Add(&b.side.side->hostTag);
 				const int B = a.p10.B, Bp = RegionEvidence::BlockSizeFor(c.ph);
 				Assert::IsTrue(c.y0a % B != 0, (L"precondition: origin a is off the P10 plane lattice" + tag).c_str());
 				Assert::IsTrue(B % Bp == 0 && b.p10.B == B, (L"precondition: P10 B is a multiple of the P11 block edge" + tag).c_str());
@@ -894,7 +953,9 @@ namespace VideoProcessorTest
 			{
 				const std::wstring tag = L" [" + std::to_wstring(c.ph) + L" lines, origin " + std::to_wstring(c.y0) + L"]";
 				B2Placement a;
+				ScopedP12StatesCleanup p12Cleanup;
 				Place(w, a, c.pw, c.ph, c.y0, c.picH, kSeqA);
+				p12Cleanup.Add(&a.side.side->hostTag);
 				const int B = a.p10.B, Bp = a.p11.block;
 				Assert::AreEqual(RegionEvidence::BlockSizeFor(c.ph), Bp, (L"the P11 block edge" + tag).c_str());
 				Assert::IsTrue(B % Bp == 0, (L"precondition: nested lattices" + tag).c_str());
@@ -939,7 +1000,9 @@ namespace VideoProcessorTest
 			Assert::IsTrue(w.Create(), L"WARP device");
 			LightRig light(w);
 			RegionSide x;
+			ScopedP12StatesCleanup p12Cleanup;
 			x.Init(w);
+			p12Cleanup.Add(&x.side->hostTag);
 			x.side->ServeEdgeMap();
 			x.side->ServeBandMemo();
 			const FrameTex& a = w.Frame(kSeqA, Bars::Flat);
@@ -959,6 +1022,8 @@ namespace VideoProcessorTest
 			{
 				RegionSide nb;
 				nb.Init(w, false);   // P11 / P12 crop owners without the P10 owner: the P11 crop product has bands == false
+				ScopedP12StatesCleanup nbCleanup;
+				nbCleanup.Add(&nb.side->hostTag);
 				nb.side->ServeEdgeMap();
 				nb.side->ServeBandMemo();
 				nb.side->Offer(a);
@@ -1130,9 +1195,12 @@ namespace VideoProcessorTest
 			};
 
 			RegionSide pqSide, hlgSide, sdrSide;
+			ScopedP12StatesCleanup p12Cleanup;
 			offerWithTransfer(pqSide, PL_COLOR_TRC_PQ);
 			offerWithTransfer(hlgSide, PL_COLOR_TRC_HLG);
 			offerWithTransfer(sdrSide, PL_COLOR_TRC_BT_1886);
+			for (RegionSide* s : { &pqSide, &hlgSide, &sdrSide })
+				p12Cleanup.Add(&s->side->hostTag);
 
 			const VpSkeleton::AcquireResult r11Pq = pqSide.side->Get(VpSkeleton::kP11RegionBlockStats, kSeqA, R::P11VariantFor(kW, kH, r));
 			const R::P11CropProduct* p11Pq = R::P11CropOf(r11Pq);
@@ -1332,6 +1400,8 @@ namespace VideoProcessorTest
 			auto runMeanQ6 = [&](pl_tex tex, const pl_bit_encoding& bits, bool fullRange, uint64_t seq) -> float {
 				RegionSide rs;
 				rs.Init(w, false);
+				ScopedP12StatesCleanup rsCleanup;
+				rsCleanup.Add(&rs.side->hostTag);
 				Vpv::Capture::SourcePlaneSet set;
 				set.seq = seq;
 				set.planes = 1;
@@ -1388,6 +1458,8 @@ namespace VideoProcessorTest
 			// Mandatory negative control: invalid bit layout on UNORM (bit_shift 6 + color_depth 12 = 18 > 16) declines visibly.
 			RegionSide badSide;
 			badSide.Init(w, false);
+			ScopedP12StatesCleanup badCleanup;
+			badCleanup.Add(&badSide.side->hostTag);
 			Vpv::Capture::SourcePlaneSet badSet;
 			badSet.seq = 9106u;
 			badSet.planes = 1;

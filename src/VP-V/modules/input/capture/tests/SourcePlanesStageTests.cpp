@@ -15,12 +15,13 @@
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/SourceRingFeed.h>
+#include <VP-V/core/hub/HubBootstrap.h>
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
-#include <VP-V/tests/SettingsTestSupport.h>
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <thread>
@@ -328,22 +329,15 @@ namespace SourcePlanesStageTestsNs
 		// render frame before SkeletonModule::RunDeferredLive queries P13, preventing premature Entry::Declined latching.
 		TEST_METHOD(HubBootstrapOrdersSourcePlanesBeforeSkeletonEntranceWithoutDeclinedLatch)
 		{
-			// 1. Pin real HubBootstrap registration order: HubBootstrap.cpp expands VPV_HUB_MODULE_TABLE from
-			//    HubBootstrap.h, where SourcePlanesModule strictly precedes SkeletonModule.
-			const std::string bootCpp = SettingsTestSupport::ReadFile(
-				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.cpp");
-			Assert::IsFalse(bootCpp.empty(), L"HubBootstrap.cpp readable");
-			Assert::IsTrue(bootCpp.find("VPV_HUB_MODULE_TABLE(") != std::string::npos,
-				L"H-01: HubBootstrap.cpp must expand VPV_HUB_MODULE_TABLE");
-			const std::string bootHdr = SettingsTestSupport::ReadFile(
-				SettingsTestSupport::RepoRoot() + "src\\VP-V\\core\\hub\\HubBootstrap.h");
-			Assert::IsFalse(bootHdr.empty(), L"HubBootstrap.h readable");
-			const size_t tableStart = bootHdr.find("#define VPV_HUB_MODULE_TABLE(");
-			Assert::IsTrue(tableStart != std::string::npos, L"H-01: VPV_HUB_MODULE_TABLE defined in HubBootstrap.h");
-			const size_t posPlanes = bootHdr.find("Vpv::Capture::RegisterSourcePlanesModule", tableStart);
-			const size_t posSkel = bootHdr.find("Vpv::Skeleton::RegisterSkeletonModule", tableStart);
-			Assert::IsTrue(posPlanes != std::string::npos && posSkel != std::string::npos && posPlanes < posSkel,
-				L"H-01: HubBootstrap VPV_HUB_MODULE_TABLE must register SourcePlanesModule before SkeletonModule");
+			// 1. Query compiled HubBootstrap registration order via RegisteredModuleOrderForTest() (no disk source grep):
+			//    SourcePlanesModule strictly precedes SkeletonModule.
+			const std::vector<std::string> order = ::HubBootstrap::RegisteredModuleOrderForTest();
+			const std::string planesName = Vpv::Capture::SourcePlanesModule().Name();
+			const std::string skeletonName = "skeleton";
+			const auto itPlanes = std::find(order.begin(), order.end(), planesName);
+			const auto itSkeleton = std::find(order.begin(), order.end(), skeletonName);
+			Assert::IsTrue(itPlanes != order.end() && itSkeleton != order.end() && itPlanes < itSkeleton,
+				L"H-01: HubBootstrap::RegisteredModuleOrderForTest() must register SourcePlanesModule before SkeletonModule");
 
 			// 2. Runtime proof: offering frame N at Entrance BEFORE Acquire(kP13SourceRing, N) serves Case (i) with
 			//    canonical 12-bit sourceBits; negative control proves inverted order permanently latches Entry::Declined!

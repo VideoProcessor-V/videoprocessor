@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -347,43 +348,48 @@ namespace Tests
 				return nullptr;
 			};
 		}
-		static std::string TempFile(const char* name, const std::string& text)
+		struct ScopedTempFile
 		{
-			char dir[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, dir);
-			const std::string path = std::string(dir) + name;
-			FILE* f = nullptr;
-			fopen_s(&f, path.c_str(), "wb");
-			if (f) {
-				fwrite(text.data(), 1, text.size(), f);
-				fclose(f);
+			std::string path;
+			ScopedTempFile(const char* stem, const std::string& text)
+			{
+				static std::atomic<uint64_t> counter{ 0 };
+				char dir[MAX_PATH] = {};
+				GetTempPathA(MAX_PATH, dir);
+				path = std::string(dir) + stem + "-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++counter) + ".txt";
+				FILE* f = nullptr;
+				fopen_s(&f, path.c_str(), "wb");
+				if (f) {
+					fwrite(text.data(), 1, text.size(), f);
+					fclose(f);
+				}
 			}
-			return path;
-		}
+			~ScopedTempFile() { if (!path.empty()) DeleteFileA(path.c_str()); }
+			ScopedTempFile(const ScopedTempFile&) = delete;
+			ScopedTempFile& operator=(const ScopedTempFile&) = delete;
+		};
 
 		TEST_METHOD(ArmedLoadsTheScheduleFromTheEnvironmentPath)
 		{
-			const std::string path = TempFile("vp_resync_schedule_env_test.txt", std::string("seed 5") + char(10) + "at 1s seek" + char(10) + "at 2s reset" + char(10));
-			ResyncInject inj(Env("1", path));
+			ScopedTempFile temp("vp_resync_schedule_env_test", std::string("seed 5") + char(10) + "at 1s seek" + char(10) + "at 2s reset" + char(10));
+			ResyncInject inj(Env("1", temp.path));
 			Assert::IsTrue(inj.ScheduleError().empty());
 			Assert::AreEqual<size_t>(2, inj.ScheduleRemaining());
 			Assert::AreEqual<uint64_t>(5, inj.ScheduleSeed());
 			Assert::IsTrue(inj.StatusText().find("schedule 2 of 2 pending") != std::string::npos);
-			DeleteFileA(path.c_str());
 		}
 
 		TEST_METHOD(UnarmedNeverReadsTheSchedule)
 		{
-			const std::string path = TempFile("vp_resync_schedule_env_test2.txt", "at 1s seek\r" + std::string(1, char(10)));
-			ResyncInject inj(Env("", path));
+			ScopedTempFile temp("vp_resync_schedule_env_test2", "at 1s seek\r" + std::string(1, char(10)));
+			ResyncInject inj(Env("", temp.path));
 			Assert::IsFalse(inj.Armed());
 			Assert::AreEqual<size_t>(0, inj.ScheduleRemaining());
 			Assert::IsTrue(inj.SchedulePath().empty(), L"the path is not even looked at");
 			Assert::AreEqual<std::string>("", inj.StatusText());
-			ResyncInject other(Env("0", path));
+			ResyncInject other(Env("0", temp.path));
 			Assert::IsFalse(other.Armed());
 			Assert::AreEqual<size_t>(0, other.ScheduleRemaining());
-			DeleteFileA(path.c_str());
 		}
 
 		TEST_METHOD(AMissingOrInvalidFileIsShownNotSilent)
@@ -391,12 +397,11 @@ namespace Tests
 			ResyncInject missing(Env("1", "Z:/no/such/schedule.txt"));
 			Assert::IsTrue(missing.Armed() && !missing.ScheduleError().empty());
 			Assert::IsTrue(missing.StatusText().find("NOT loaded") != std::string::npos);
-			const std::string path = TempFile("vp_resync_schedule_env_test3.txt", "at 1s nonsense\r" + std::string(1, char(10)));
-			ResyncInject bad(Env("1", path));
+			ScopedTempFile temp("vp_resync_schedule_env_test3", "at 1s nonsense\r" + std::string(1, char(10)));
+			ResyncInject bad(Env("1", temp.path));
 			Assert::IsFalse(bad.ScheduleError().empty());
 			Assert::IsTrue(bad.StatusText().find("NOT loaded") != std::string::npos);
 			Assert::AreEqual<size_t>(0, bad.ScheduleRemaining());
-			DeleteFileA(path.c_str());
 		}
 	};
 }

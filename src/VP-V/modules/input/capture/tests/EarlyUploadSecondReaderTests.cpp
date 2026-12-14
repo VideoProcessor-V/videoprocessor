@@ -448,5 +448,98 @@ namespace VideoProcessorTest
 			c.reset();
 			early.Close();
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AttachReaderRefusesDeviceWithoutMultithreadProtection)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AttachReaderRefusesDeviceWithoutMultithreadProtection)
+		{
+			class NoMultithreadStubDevice final : public ID3D11Device
+			{
+			public:
+				std::atomic<ULONG> refs{ 1 };
+				HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override
+				{
+					if (!ppv) return E_POINTER;
+					if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D11Device))
+					{
+						*ppv = static_cast<ID3D11Device*>(this);
+						AddRef();
+						return S_OK;
+					}
+					*ppv = nullptr;
+					return E_NOINTERFACE;
+				}
+				ULONG STDMETHODCALLTYPE AddRef() override { return refs.fetch_add(1, std::memory_order_acq_rel) + 1; }
+				ULONG STDMETHODCALLTYPE Release() override { return refs.fetch_sub(1, std::memory_order_acq_rel) - 1; }
+				HRESULT STDMETHODCALLTYPE CreateBuffer(const D3D11_BUFFER_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Buffer**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateTexture1D(const D3D11_TEXTURE1D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture1D**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateTexture2D(const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateTexture3D(const D3D11_TEXTURE3D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture3D**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateShaderResourceView(ID3D11Resource*, const D3D11_SHADER_RESOURCE_VIEW_DESC*, ID3D11ShaderResourceView**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateUnorderedAccessView(ID3D11Resource*, const D3D11_UNORDERED_ACCESS_VIEW_DESC*, ID3D11UnorderedAccessView**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateRenderTargetView(ID3D11Resource*, const D3D11_RENDER_TARGET_VIEW_DESC*, ID3D11RenderTargetView**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateDepthStencilView(ID3D11Resource*, const D3D11_DEPTH_STENCIL_VIEW_DESC*, ID3D11DepthStencilView**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateInputLayout(const D3D11_INPUT_ELEMENT_DESC*, UINT, const void*, SIZE_T, ID3D11InputLayout**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateVertexShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11VertexShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateGeometryShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11GeometryShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateGeometryShaderWithStreamOutput(const void*, SIZE_T, const D3D11_SO_DECLARATION_ENTRY*, UINT, const UINT*, UINT, UINT, ID3D11ClassLinkage*, ID3D11GeometryShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreatePixelShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11PixelShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateHullShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11HullShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateDomainShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11DomainShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateComputeShader(const void*, SIZE_T, ID3D11ClassLinkage*, ID3D11ComputeShader**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateClassLinkage(ID3D11ClassLinkage**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateBlendState(const D3D11_BLEND_DESC*, ID3D11BlendState**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateDepthStencilState(const D3D11_DEPTH_STENCIL_DESC*, ID3D11DepthStencilState**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateRasterizerState(const D3D11_RASTERIZER_DESC*, ID3D11RasterizerState**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateSamplerState(const D3D11_SAMPLER_DESC*, ID3D11SamplerState**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateQuery(const D3D11_QUERY_DESC*, ID3D11Query**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreatePredicate(const D3D11_QUERY_DESC*, ID3D11Predicate**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateCounter(const D3D11_COUNTER_DESC*, ID3D11Counter**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CreateDeferredContext(UINT, ID3D11DeviceContext**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE OpenSharedResource(HANDLE, REFIID, void**) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CheckFormatSupport(DXGI_FORMAT, UINT*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CheckMultisampleQualityLevels(DXGI_FORMAT, UINT, UINT*) override { return E_NOTIMPL; }
+				void STDMETHODCALLTYPE CheckCounterInfo(D3D11_COUNTER_INFO*) override {}
+				HRESULT STDMETHODCALLTYPE CheckCounter(const D3D11_COUNTER_DESC*, D3D11_COUNTER_TYPE*, UINT*, LPSTR, UINT*, LPSTR, UINT*, LPSTR, UINT*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE CheckFeatureSupport(D3D11_FEATURE, void*, UINT) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT*, void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void*) override { return E_NOTIMPL; }
+				HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown*) override { return E_NOTIMPL; }
+				D3D_FEATURE_LEVEL STDMETHODCALLTYPE GetFeatureLevel() override { return D3D_FEATURE_LEVEL_11_1; }
+				UINT STDMETHODCALLTYPE GetCreationFlags() override { return 0; }
+				HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
+				void STDMETHODCALLTYPE GetImmediateContext(ID3D11DeviceContext** pp) override { if (pp) *pp = nullptr; }
+				HRESULT STDMETHODCALLTYPE SetExceptionMode(UINT) override { return S_OK; }
+				UINT STDMETHODCALLTYPE GetExceptionMode() override { return 0; }
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+
+			EarlyUpload early;
+			struct EarlyCloseGuard
+			{
+				EarlyUpload& eu;
+				~EarlyCloseGuard() { eu.Close(); }
+			} earlyGuard{ early };
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1), L"EarlyUpload::Open");
+
+			NoMultithreadStubDevice stubDevice;
+			Assert::IsFalse(early.AttachReader(&stubDevice),
+				L"AttachReader must refuse a device lacking ID3D11Multithread");
+			Assert::IsFalse(early.HasReader());
+			const std::string err = early.LastError();
+			Assert::IsTrue(err.find("no multithread protection") != std::string::npos,
+				std::wstring(err.begin(), err.end()).c_str());
+
+			// Positive control: real D3D11 reader device on same adapter attaches and detaches cleanly.
+			CComPtr<ID3D11Device> realReader = ReaderDeviceOn(fixture.Device());
+			Assert::IsNotNull(realReader.p, L"real D3D11 reader device");
+			Assert::IsTrue(early.AttachReader(realReader), L"real D3D11 reader must attach cleanly");
+			Assert::IsTrue(early.HasReader());
+			early.DetachReader();
+			Assert::IsFalse(early.HasReader());
+		}
 	};
 }

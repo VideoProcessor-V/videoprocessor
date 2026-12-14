@@ -11,6 +11,7 @@
 
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainChromaEstimator.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/KernelBank.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/LineSampler.h>
 
 #include <algorithm>
 #include <cmath>
@@ -859,6 +860,246 @@ namespace Tests
 			Assert::IsTrue(wrongOriginRms > 5.0 * rightKeyRms && wrongOriginRms > 5.0 * kFloor10Bit);
 			Assert::IsTrue(wrongAxisRms > 5.0 * rightKeyRms && wrongAxisRms > 5.0 * kFloor10Bit);
 			Assert::IsTrue(oddWrongAxisRms > 5.0 * oddRightKeyRms && oddWrongAxisRms > 5.0 * kFloor10Bit);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DefaultModeCenteredCatmullRomTieBreakAndQ6LetterboxLineSampler)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DefaultModeCenteredCatmullRomTieBreakAndQ6LetterboxLineSampler)
+		{
+			using namespace ChromaEstimatorFx;
+
+			ChromaEstimatorSettings defOn = Enabled();
+			defOn.detectBoxAndMpegChroma = false;
+
+			auto makeStepLatent = [](int n, DetRng& rng) {
+				std::vector<double> z(static_cast<size_t>(n), 512.0);
+				double val = 260.0;
+				int nextStep = 14 + static_cast<int>(rng.NextU64() % 11);
+				for (int i = 0; i < n; ++i)
+				{
+					if (i >= nextStep)
+					{
+						val = (val < 512.0) ? (760.0 + 40.0 * rng.UniformCentered()) : (260.0 + 40.0 * rng.UniformCentered());
+						nextStep = i + 12 + static_cast<int>(rng.NextU64() % 13);
+					}
+					z[static_cast<size_t>(i)] = ClampD(val, 100.0, 920.0);
+				}
+				return z;
+			};
+
+			auto upscaleMpeg31 = [](const std::vector<double>& src) {
+				const int n = static_cast<int>(src.size());
+				const int N = 2 * n;
+				std::vector<double> out(static_cast<size_t>(N), 0.0);
+				for (int j = 0; j < n; ++j)
+				{
+					const int jPrev = j > 0 ? j - 1 : 0;
+					const int jNext = j + 1 < n ? j + 1 : n - 1;
+					out[static_cast<size_t>(2 * j)] = 0.75 * src[static_cast<size_t>(j)] + 0.25 * src[static_cast<size_t>(jPrev)];
+					out[static_cast<size_t>(2 * j + 1)] = 0.75 * src[static_cast<size_t>(j)] + 0.25 * src[static_cast<size_t>(jNext)];
+				}
+				return out;
+			};
+
+			// 1. Default-mode (!detectBoxAndMpegChroma) centered (phi = 0.0) Catmull-Rom vs [3,1]/4 Bilinear on Yuv444 (4:2:0 and 4:2:2).
+			{
+				constexpr int kN = 512;
+				constexpr int kLines = 16;
+				constexpr int kCatmullRom = 1;
+				DetRng rng(70701ull);
+
+				ChromaSampleInput in420Cat, in420Lin, in422Cat, in422Lin;
+				in420Cat.floorCodes = in420Lin.floorCodes = in422Cat.floorCodes = in422Lin.floorCodes = kFloor10Bit;
+				in420Cat.deliveredSampling = in420Lin.deliveredSampling = DeliveredChromaSampling::Yuv444;
+				in422Cat.deliveredSampling = in422Lin.deliveredSampling = DeliveredChromaSampling::Yuv444;
+
+				auto allocSet = [&](ChromaSampleInput& inp) {
+					inp.lumaH.axis = 0; inp.lumaH.axisLen = kN; inp.lumaH.origin = 0; inp.lumaH.Resize(kLines, kN);
+					inp.lumaV.axis = 1; inp.lumaV.axisLen = kN; inp.lumaV.origin = 0; inp.lumaV.Resize(kLines, kN);
+					inp.cbH.axis = 0; inp.cbH.axisLen = kN; inp.cbH.origin = 0; inp.cbH.Resize(kLines, kN);
+					inp.cbV.axis = 1; inp.cbV.axisLen = kN; inp.cbV.origin = 0; inp.cbV.Resize(kLines, kN);
+					inp.crH.axis = 0; inp.crH.axisLen = kN; inp.crH.origin = 0; inp.crH.Resize(kLines, kN);
+					inp.crV.axis = 1; inp.crV.axisLen = kN; inp.crV.origin = 0; inp.crV.Resize(kLines, kN);
+				};
+				allocSet(in420Cat);
+				allocSet(in420Lin);
+				allocSet(in422Cat);
+				allocSet(in422Lin);
+
+				for (int li = 0; li < kLines; ++li)
+				{
+					const std::vector<double> yh = Quantize10Bit(MakeBroadbandSignal(kN, rng, 110.0));
+					const std::vector<double> yv = Quantize10Bit(MakeBroadbandSignal(kN, rng, 110.0));
+					const std::vector<double> latCbH = makeStepLatent(kN / 2, rng);
+					const std::vector<double> latCrH = makeStepLatent(kN / 2, rng);
+					const std::vector<double> latCbV = makeStepLatent(kN / 2, rng);
+					const std::vector<double> latCrV = makeStepLatent(kN / 2, rng);
+					const std::vector<double> natCbV = Quantize10Bit(MakeBroadbandSignal(kN, rng, 95.0));
+					const std::vector<double> natCrV = Quantize10Bit(MakeBroadbandSignal(kN, rng, 95.0));
+
+					const std::vector<double> catCbH = Quantize10Bit(Upscale1D(latCbH, kN, kCatmullRom, 0.0));
+					const std::vector<double> catCrH = Quantize10Bit(Upscale1D(latCrH, kN, kCatmullRom, 0.0));
+					const std::vector<double> catCbV = Quantize10Bit(Upscale1D(latCbV, kN, kCatmullRom, 0.0));
+					const std::vector<double> catCrV = Quantize10Bit(Upscale1D(latCrV, kN, kCatmullRom, 0.0));
+
+					const std::vector<double> linCbH = Quantize10Bit(upscaleMpeg31(latCbH));
+					const std::vector<double> linCrH = Quantize10Bit(upscaleMpeg31(latCrH));
+					const std::vector<double> linCbV = Quantize10Bit(upscaleMpeg31(latCbV));
+					const std::vector<double> linCrV = Quantize10Bit(upscaleMpeg31(latCrV));
+
+					for (int i = 0; i < kN; ++i)
+					{
+						in420Cat.lumaH.Line(li)[i] = in420Lin.lumaH.Line(li)[i] = in422Cat.lumaH.Line(li)[i] = in422Lin.lumaH.Line(li)[i] = yh[static_cast<size_t>(i)];
+						in420Cat.lumaV.Line(li)[i] = in420Lin.lumaV.Line(li)[i] = in422Cat.lumaV.Line(li)[i] = in422Lin.lumaV.Line(li)[i] = yv[static_cast<size_t>(i)];
+
+						in420Cat.cbH.Line(li)[i] = in422Cat.cbH.Line(li)[i] = catCbH[static_cast<size_t>(i)];
+						in420Cat.crH.Line(li)[i] = in422Cat.crH.Line(li)[i] = catCrH[static_cast<size_t>(i)];
+						in420Cat.cbV.Line(li)[i] = catCbV[static_cast<size_t>(i)];
+						in420Cat.crV.Line(li)[i] = catCrV[static_cast<size_t>(i)];
+
+						in420Lin.cbH.Line(li)[i] = in422Lin.cbH.Line(li)[i] = linCbH[static_cast<size_t>(i)];
+						in420Lin.crH.Line(li)[i] = in422Lin.crH.Line(li)[i] = linCrH[static_cast<size_t>(i)];
+						in420Lin.cbV.Line(li)[i] = linCbV[static_cast<size_t>(i)];
+						in420Lin.crV.Line(li)[i] = linCrV[static_cast<size_t>(i)];
+
+						in422Cat.cbV.Line(li)[i] = in422Lin.cbV.Line(li)[i] = natCbV[static_cast<size_t>(i)];
+						in422Cat.crV.Line(li)[i] = in422Lin.crV.Line(li)[i] = natCrV[static_cast<size_t>(i)];
+					}
+				}
+
+				const ChromaChainEstimate e420Cat = EstimateChromaChain(in420Cat, defOn);
+				Assert::IsTrue(e420Cat.valid && e420Cat.origin == ChromaOrigin::Subsampled420);
+				Assert::IsTrue(e420Cat.upsamplerFamily == ChromaUpsamplerFamily::Bicubic, L"Centered 4:2:0 Catmull-Rom resolves Bicubic in default mode");
+				Assert::AreEqual(1, e420Cat.kernelIndex);
+
+				const ChromaChainEstimate e420Lin = EstimateChromaChain(in420Lin, defOn);
+				Assert::IsTrue(e420Lin.valid && e420Lin.origin == ChromaOrigin::Subsampled420);
+				Assert::IsTrue(e420Lin.reason == ChromaEstimatorReason::KernelUnsure, L"Same-scene [3,1]/4 Bilinear abstains (KernelUnsure) in default mode");
+
+				const ChromaChainEstimate e422Cat = EstimateChromaChain(in422Cat, defOn);
+				Assert::IsTrue(e422Cat.valid && e422Cat.origin == ChromaOrigin::Subsampled422);
+				Assert::IsTrue(e422Cat.upsamplerFamily == ChromaUpsamplerFamily::Bicubic, L"Centered 4:2:2 Catmull-Rom resolves Bicubic in default mode");
+				Assert::AreEqual(1, e422Cat.kernelIndex);
+
+				const ChromaChainEstimate e422Lin = EstimateChromaChain(in422Lin, defOn);
+				Assert::IsTrue(e422Lin.valid && e422Lin.origin == ChromaOrigin::Subsampled422);
+				Assert::IsTrue(e422Lin.reason == ChromaEstimatorReason::KernelUnsure, L"Same-scene 4:2:2 [3,1]/4 Bilinear abstains (KernelUnsure) in default mode");
+			}
+
+			// 2. 1920x1080 uint16_t Q6 chroma planes with 32768 letterbox bars (scale = 1.0 / 64.0) via LineSampler::Plan + Fill(&active).
+			{
+				constexpr int W = 1920, H = 1080;
+				constexpr int barH = 140;
+				const LineRect active{ 0, barH, W, H - 2 * barH };
+				const LineRect topBar{ 0, 0, W, barH };
+				constexpr double kQ6Scale = 1.0 / 64.0;
+				constexpr int kLanczos3 = 5;
+
+				DetRng rng(80802ull);
+				const int actH = active.h;
+				const int latW = W / 2;
+				const int latH = actH / 2;
+
+				// Build a 2D separable 4:2:0 TopLeft (phi = 0.25) 6-tap Lanczos3 chroma plane inside `active` and 32768 neutral bars outside.
+				std::vector<double> latCb(static_cast<size_t>(latW) * static_cast<size_t>(latH));
+				std::vector<double> latCr(static_cast<size_t>(latW) * static_cast<size_t>(latH));
+				for (int y = 0; y < latH; ++y)
+				{
+					const auto rowCb = MakeBroadbandSignal(latW, rng, 90.0);
+					const auto rowCr = MakeBroadbandSignal(latW, rng, 90.0);
+					for (int x = 0; x < latW; ++x)
+					{
+						latCb[static_cast<size_t>(y) * latW + x] = rowCb[static_cast<size_t>(x)];
+						latCr[static_cast<size_t>(y) * latW + x] = rowCr[static_cast<size_t>(x)];
+					}
+				}
+
+				auto build2DQ6Plane = [&](const std::vector<double>& lat) {
+					std::vector<double> mid(static_cast<size_t>(latH) * static_cast<size_t>(W), 512.0);
+					for (int y = 0; y < latH; ++y)
+					{
+						std::vector<double> row(lat.begin() + static_cast<ptrdiff_t>(y) * latW,
+							lat.begin() + static_cast<ptrdiff_t>(y + 1) * latW);
+						const auto upH = Upscale1D(row, W, kLanczos3, 0.25);
+						for (int x = 0; x < W; ++x)
+							mid[static_cast<size_t>(y) * W + x] = upH[static_cast<size_t>(x)];
+					}
+					std::vector<uint16_t> plane(static_cast<size_t>(W) * static_cast<size_t>(H), static_cast<uint16_t>(32768u));
+					std::vector<double> col(static_cast<size_t>(latH));
+					for (int x = 0; x < W; ++x)
+					{
+						for (int y = 0; y < latH; ++y)
+							col[static_cast<size_t>(y)] = mid[static_cast<size_t>(y) * W + x];
+						const auto upV = Upscale1D(col, actH, kLanczos3, 0.25);
+						for (int y = 0; y < actH; ++y)
+						{
+							const double c10 = ClampD(std::lround(upV[static_cast<size_t>(y)]), 64.0, 960.0);
+							plane[static_cast<size_t>(barH + y) * W + x] = static_cast<uint16_t>(static_cast<int>(c10) << 6);
+						}
+					}
+					return plane;
+				};
+
+				const std::vector<uint16_t> q6Cb420 = build2DQ6Plane(latCb);
+				const std::vector<uint16_t> q6Cr420 = build2DQ6Plane(latCr);
+
+				// Native 4:4:4 Q6 control with identical 32768 letterbox bars.
+				std::vector<uint16_t> q6Cb444(static_cast<size_t>(W) * static_cast<size_t>(H), static_cast<uint16_t>(32768u));
+				std::vector<uint16_t> q6Cr444(static_cast<size_t>(W) * static_cast<size_t>(H), static_cast<uint16_t>(32768u));
+				for (int y = 0; y < actH; ++y)
+				{
+					const auto rCb = MakeBroadbandSignal(W, rng, 90.0);
+					const auto rCr = MakeBroadbandSignal(W, rng, 90.0);
+					for (int x = 0; x < W; ++x)
+					{
+						const int cCb = static_cast<int>(ClampD(std::lround(rCb[static_cast<size_t>(x)]), 64.0, 960.0));
+						const int cCr = static_cast<int>(ClampD(std::lround(rCr[static_cast<size_t>(x)]), 64.0, 960.0));
+						q6Cb444[static_cast<size_t>(barH + y) * W + x] = static_cast<uint16_t>(cCb << 6);
+						q6Cr444[static_cast<size_t>(barH + y) * W + x] = static_cast<uint16_t>(cCr << 6);
+					}
+				}
+
+				SamplerSettings ss;
+				ss.rows = 16;
+				ss.cols = 16;
+				ss.margin = 16;
+				const LinePlan activePlan = LineSampler::Plan(active, 7u, ss);
+				Assert::IsTrue(activePlan.valid);
+
+				auto evalPlanes = [&](const LinePlan& plan, const LineRect& scalerRect,
+					const std::vector<uint16_t>& cb, const std::vector<uint16_t>& cr) {
+					ChromaSampleInput inp;
+					inp.floorCodes = kFloor10Bit;
+					inp.deliveredSampling = DeliveredChromaSampling::Yuv444;
+					Assert::IsTrue(LineSampler::Fill(plan, 0, cb.data(), W, kQ6Scale, inp.cbH, &scalerRect));
+					Assert::IsTrue(LineSampler::Fill(plan, 1, cb.data(), W, kQ6Scale, inp.cbV, &scalerRect));
+					Assert::IsTrue(LineSampler::Fill(plan, 0, cr.data(), W, kQ6Scale, inp.crH, &scalerRect));
+					Assert::IsTrue(LineSampler::Fill(plan, 1, cr.data(), W, kQ6Scale, inp.crV, &scalerRect));
+					return EstimateChromaChain(inp, defOn);
+				};
+
+				const ChromaChainEstimate est420 = evalPlanes(activePlan, active, q6Cb420, q6Cr420);
+				Assert::IsTrue(est420.valid);
+				Assert::IsTrue(est420.origin == ChromaOrigin::Subsampled420);
+				Assert::IsTrue(est420.siting == ChromaGridSiting::TopLeft);
+				Assert::IsTrue(est420.upsamplerFamily == ChromaUpsamplerFamily::Lanczos);
+
+				const ChromaChainEstimate est444 = evalPlanes(activePlan, active, q6Cb444, q6Cr444);
+				Assert::IsTrue(est444.valid);
+				Assert::IsTrue(est444.origin == ChromaOrigin::Native444, L"Native 4:4:4 Q6 control must classify as Native444");
+
+				SamplerSettings barSs;
+				barSs.rows = 16;
+				barSs.cols = 16;
+				barSs.margin = 8;
+				barSs.minRun = 64;
+				const LinePlan barPlan = LineSampler::Plan(topBar, 7u, barSs);
+				Assert::IsTrue(barPlan.valid);
+				const ChromaChainEstimate estBar = evalPlanes(barPlan, topBar, q6Cb420, q6Cr420);
+				Assert::IsFalse(estBar.valid);
+				Assert::IsTrue(estBar.reason == ChromaEstimatorReason::LowChromaDetail, L"32768-bar-only rect must abstain as LowChromaDetail");
+			}
 		}
 	};
 }

@@ -660,9 +660,6 @@ namespace VideoProcessorTest
 
 		// Control: the off path (face_detect on -> off) on the same blocked detector. It already retires (FaceMask::Retire), so it
 		// returns within the same bound at the tip; a failure here would mean the bound, not the LUID path, is wrong.
-		BEGIN_TEST_METHOD_ATTRIBUTE(FaceDetectOffWhileTheDetectorIsInOpenReturnsWithinTheRetireBoundControl)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(FaceDetectOffWhileTheDetectorIsInOpenReturnsWithinTheRetireBoundControl)
 		{
 			const FaceMask::RetireState before = FaceMask::RetireStatus();

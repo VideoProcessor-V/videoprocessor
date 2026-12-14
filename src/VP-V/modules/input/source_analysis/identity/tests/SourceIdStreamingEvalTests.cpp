@@ -158,20 +158,60 @@ namespace Tests
 			return flags;
 		}
 
-		// Decodes a segment's frames (10-bit luma) through ffmpeg and calls back with each frame's samples.
-		template <class Fn>
-		inline bool DecodeSegment(const std::string& ffmpeg, const Segment& seg, int width, int height, Fn&& fn)
+		struct ScopedPopen
 		{
+			FILE* pipe = nullptr;
+			explicit ScopedPopen(FILE* p) : pipe(p) {}
+			~ScopedPopen() { Close(); }
+			ScopedPopen(const ScopedPopen&) = delete;
+			ScopedPopen& operator=(const ScopedPopen&) = delete;
+			bool Valid() const { return pipe != nullptr; }
+			FILE* Get() const { return pipe; }
+			int Close()
+			{
+				if (!pipe)
+					return 0;
+				FILE* p = pipe;
+				pipe = nullptr;
+				return _pclose(p);
+			}
+		};
+
+		// Decodes a segment's frames (10-bit luma) through ffmpeg and calls back with each frame's samples.
+		// Returns false if _popen fails, _pclose exits non-zero, or the decoded frame count differs from seg.end - seg.start.
+		template <class Fn>
+		inline bool DecodeSegment(const std::string& ffmpeg, const Segment& seg, int width, int height, Fn&& fn,
+			int* outFrames = nullptr, int* outExitCode = nullptr)
+		{
+			if (outFrames)
+				*outFrames = 0;
+			if (outExitCode)
+				*outExitCode = -1;
+			if (width <= 0 || height <= 0)
+				return false;
 			std::ostringstream cmd;
 			cmd << "\"\"" << ffmpeg << "\" -v error -i \"" << seg.path << "\" -an -vf trim=start_frame=" << seg.start
 				<< ":end_frame=" << seg.end << " -pix_fmt gray10le -f rawvideo -\"";
-			FILE* pipe = _popen(cmd.str().c_str(), "rb");
-			if (!pipe)
+			ScopedPopen pipe(_popen(cmd.str().c_str(), "rb"));
+			if (!pipe.Valid())
 				return false;
 			std::vector<uint16_t> frame(static_cast<size_t>(width) * height);
-			while (fread(frame.data(), sizeof(uint16_t), frame.size(), pipe) == frame.size())
+			int decoded = 0;
+			while (fread(frame.data(), sizeof(uint16_t), frame.size(), pipe.Get()) == frame.size())
+			{
 				fn(frame);
-			_pclose(pipe);
+				++decoded;
+			}
+			const int exitCode = pipe.Close();
+			if (outFrames)
+				*outFrames = decoded;
+			if (outExitCode)
+				*outExitCode = exitCode;
+			const int expected = (seg.end > seg.start) ? (seg.end - seg.start) : 0;
+			if (exitCode != 0)
+				return false;
+			if (expected > 0 && decoded != expected)
+				return false;
 			return true;
 		}
 
@@ -218,6 +258,49 @@ namespace Tests
 			Assert::IsFalse(f[5], L"the 1080 rung of a 2160 ladder is an upscale");
 			Assert::IsTrue(f[6], L"the top rung of the UHD clip is native (listed after a lower rung: order does not decide)");
 			Assert::IsFalse(f[7], L"a congestion reel is not a control");
+		}
+
+		// AUD02-T28 negative control (pure CPU): DecodeSegment rejects a failing command (_pclose != 0)
+		// and rejects a truncated stream (exitCode == 0) whose frame count is below seg.end - seg.start.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DecodeSegmentRejectsFailingCommandAndTruncatedStream)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DecodeSegmentRejectsFailingCommandAndTruncatedStream)
+		{
+			using namespace SidEval;
+			Segment seg;
+			seg.path = "vpv_missing_input_02.mkv";
+			seg.start = 0;
+			seg.end = 4;
+			int decoded = -1;
+			int exitCode = 0;
+			const bool okBadCmd = DecodeSegment("vpv_nonexistent_ffmpeg_02.exe", seg, 16, 16,
+				[](const std::vector<uint16_t>&) {}, &decoded, &exitCode);
+			Assert::IsFalse(okBadCmd, L"DecodeSegment must fail when child command exits non-zero");
+			Assert::AreEqual(0, decoded);
+			Assert::AreNotEqual(0, exitCode, L"failing command must report non-zero _pclose exit code");
+
+			// Truncated stream with exit code 0: break out of DecodeSegment's inner quote so cmd.exe /c runs
+			// "cmd.exe" /c "exit 0" & rem "" -v error ..., outputting 0 bytes (< expected 4 frames) with exitCode == 0
+			// and exercising `if (expected > 0 && decoded != expected) return false;` directly.
+			decoded = -1;
+			exitCode = -1;
+			const bool okTrunc = DecodeSegment("cmd.exe\" /c \"exit 0\" & rem \"", seg, 16, 16,
+				[](const std::vector<uint16_t>&) {}, &decoded, &exitCode);
+			Assert::IsFalse(okTrunc, L"DecodeSegment must reject truncated stream with fewer than seg.end - seg.start frames");
+			Assert::AreEqual(0, exitCode, L"truncated stream fixture must exit with code 0 so decoded != expected is exercised");
+			Assert::AreEqual(0, decoded, L"truncated stream fixture outputs 0 complete frames");
+
+			// Positive control on zero-length segment (expected == 0, exitCode == 0, decoded == 0): succeeds cleanly.
+			Segment emptySeg = seg;
+			emptySeg.end = 0;
+			decoded = -1;
+			exitCode = -1;
+			const bool okEmpty = DecodeSegment("cmd.exe\" /c \"exit 0\" & rem \"", emptySeg, 16, 16,
+				[](const std::vector<uint16_t>&) {}, &decoded, &exitCode);
+			Assert::IsTrue(okEmpty, L"positive control: 0-frame expected segment with exitCode == 0 succeeds");
+			Assert::AreEqual(0, exitCode);
+			Assert::AreEqual(0, decoded);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(ReplayTheAbrReelsThroughTheRealMonitor)
@@ -268,7 +351,8 @@ namespace Tests
 				int g = 0;
 				for (const Segment& seg : reel.segments)
 				{
-					DecodeSegment(ffmpeg, seg, reel.width, reel.height, [&](const std::vector<uint16_t>& luma) {
+					int segFrames = 0;
+					const bool segOk = DecodeSegment(ffmpeg, seg, reel.width, reel.height, [&](const std::vector<uint16_t>& luma) {
 						const double t = g / reel.fps;
 						const uint64_t seq = static_cast<uint64_t>(g) + 1;
 						if (t - lastSubmit >= 0.5 - 1e-9)
@@ -346,7 +430,10 @@ namespace Tests
 							}
 						}
 						++g;
-					});
+					}, &segFrames);
+					Assert::IsTrue(segOk, L"DecodeSegment must succeed with _pclose == 0 and exact segment frame count");
+					if (seg.end > seg.start)
+						Assert::AreEqual(seg.end - seg.start, segFrames, L"per-segment decoded frame count must equal seg.end - seg.start");
 				}
 				Assert::IsTrue(g > 0, L"each evaluated ABR reel must decode at least one frame");
 				++done;

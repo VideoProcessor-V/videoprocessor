@@ -26,6 +26,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VpvGpuPassPl.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceGeometryProduct.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
@@ -47,6 +48,7 @@
 #include <VP-V/modules/scaling/rebase/RebaseOwnerFills.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -180,8 +182,26 @@ namespace Tests
 			explicit ScopedSummaryHostCleanup(const void* h) : host(h) {}
 			~ScopedSummaryHostCleanup()
 			{
+				VpUnit::CodingEvidence::SummaryRegistry::Instance().SetForensicWanted(host, false);
+				VpUnit::CodingEvidence::SummaryRegistry::Instance().SetActive(host, false);
 				VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(host);
 				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+			}
+		};
+
+		struct ScopedMonitorUnbind
+		{
+			SourceResolutionMonitor::Monitor* mon;
+			const void* host;
+			ScopedMonitorUnbind(SourceResolutionMonitor::Monitor* m, const void* h) : mon(m), host(h) {}
+			~ScopedMonitorUnbind()
+			{
+				if (mon)
+				{
+					mon->SyncSceneDemand(host, false);
+					mon->SetSharedSceneReader(nullptr);
+					mon->SetSharedP4Reader(nullptr);
+				}
 			}
 		};
 
@@ -331,10 +351,12 @@ namespace Tests
 			const std::vector<float> none;
 
 			// 1. U7 fade freezes SPRT (eta = 0), then clearing fade latches EightBitMsbRep across P14, QualityView & Ctrl+I status.
+			// LIFO: atomic inFade outlives Monitor mon, and ScopedMonitorUnbind clears demand & readers before ~Monitor().
+			std::atomic<bool> inFade{ true };
 			SourceResolutionMonitor::Monitor mon;
-			bool inFade = true;
+			ScopedMonitorUnbind unbindMon(&mon, host);
 			mon.SetSharedSceneReader([&](uint64_t, SourceResolutionMonitor::Monitor::SharedSceneInput& out, const char** why) {
-				out.fade = inFade;
+				out.fade = inFade.load(std::memory_order_relaxed);
 				out.cut = false;
 				if (why) *why = "";
 				return true;
@@ -366,7 +388,7 @@ namespace Tests
 			Assert::AreEqual(1.0f, recFade.quantStepCodes, 1e-4f);
 
 			// End U7 fade: steady frames accumulate LLR and latch EightBitMsbRep (q_eff = 1023/255 ~ 4.0118).
-			inFade = false;
+			inFade.store(false, std::memory_order_relaxed);
 			for (uint64_t seq = 4; seq <= 7; ++seq)
 			{
 				VpUnit::CodingEvidence::SummaryEntry e{};
@@ -433,6 +455,7 @@ namespace Tests
 			ScopedSummaryHostCleanup cleanupNeg(hostNeg);
 
 			SourceResolutionMonitor::Monitor monNeg;
+			ScopedMonitorUnbind unbindNeg(&monNeg, hostNeg);
 			monNeg.SetSharedSceneReader([](uint64_t, SourceResolutionMonitor::Monitor::SharedSceneInput& out, const char** why) {
 				out.fade = false;
 				out.cut = false;
@@ -470,6 +493,7 @@ namespace Tests
 			const void* hostLow = &hostLowTag;
 			ScopedSummaryHostCleanup cleanupLow(hostLow);
 			SourceResolutionMonitor::Monitor monLow;
+			ScopedMonitorUnbind unbindLow(&monLow, hostLow);
 			monLow.SetSharedSceneReader([](uint64_t, SourceResolutionMonitor::Monitor::SharedSceneInput& out, const char** why) {
 				out.fade = false;
 				out.cut = false;
@@ -642,8 +666,15 @@ namespace Tests
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(RegionStatsKernelFusedForensicHistogramAndSmoothLatticeMatchCpuAndExcludeBarsAndOverlays)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
+			struct ScopedLogDetach
+			{
+				TargetLutGpuFixture* f;
+				~ScopedLogDetach() { if (f) f->CaptureLog(nullptr); }
+			} logDetachGuard{ &fixture };
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
 			struct ScopedDispatch
@@ -888,21 +919,112 @@ namespace Tests
 			// Letterbox bars (code 502) contributed ZERO counts!
 			Assert::AreEqual(uint32_t(0), sumEntry.summary.hist10[502], L"letterbox bars outside re_rect_lo..re_rect_hi must contribute 0");
 
-			// Also verify overlay-mask exclusion contract in ComputeGpuForensicReference when re_s5.x > 0.5!
+			// AUD02-T19: verify overlay-mask exclusion on the REAL GPU forensic shaders
+			// (ForensicAccumHeaderGlsl + ForensicAccumBodyGlsl + ForensicReduceBodyGlsl) via VpvGpu::Pass,
+			// testing both masked re_s5.x = 1.0f (including a block-edge pixel at x = 64 for x + 1 neighbor masking)
+			// and a same-input GPU negative control with re_s5.x = 0.0f.
 			{
 				std::vector<uint16_t> lumaWithOsd = lumaMsb;
+				// Block (bx=4, by=12) covers x in [64, 79], y in [192, 207].
+				lumaWithOsd[static_cast<size_t>(200) * W + 64] = static_cast<uint16_t>(503u << 6);
 				lumaWithOsd[static_cast<size_t>(200) * W + 70] = static_cast<uint16_t>(503u << 6);
 				lumaWithOsd[static_cast<size_t>(200) * W + 72] = static_cast<uint16_t>(504u << 6);
+
+				pl_tex osdTapTex = makeTex(W, H, r16, true, lumaWithOsd.data());
+				ScopedTex osdTapGuard{ gpu, &osdTapTex };
+				pl_tex osdExtTex = makeTex(W, H, r16, true, nullptr);
+				ScopedTex osdExtGuard{ gpu, &osdExtTex };
+				pl_tex partialTex = makeTex(VpUnit::CodingEvidence::kForensicTexWidth,
+					VpUnit::CodingEvidence::kForensicPartialGroups, rgba32f, true, nullptr);
+				ScopedTex partialGuard{ gpu, &partialTex };
+				pl_tex outForensicTex = makeTex(VpUnit::CodingEvidence::kForensicTexWidth, 1, rgba32f, true, nullptr);
+				ScopedTex outForensicGuard{ gpu, &outForensicTex };
+				Assert::IsNotNull(osdTapTex);
+				Assert::IsNotNull(osdExtTex);
+				Assert::IsNotNull(partialTex);
+				Assert::IsNotNull(outForensicTex);
+				Assert::IsTrue(VpLaneProducts::ExtendTap(dispatch, osdTapTex, osdExtTex, pic));
+
+				const std::string fHdr = VpLaneProducts::RegionStatsKernel::ForensicAccumHeaderGlsl();
+				const std::string fBody = VpLaneProducts::RegionStatsKernel::ForensicAccumBodyGlsl();
+				const std::string rBody = VpLaneProducts::RegionStatsKernel::ForensicReduceBodyGlsl();
+				const int lo[2] = { pic.left, pic.top };
+				const int hi[2] = { pic.right, pic.bottom };
+				const int block = B;
+				const int gridSize[2] = { grid.gw, grid.gh };
+				const int outSize[2] = { VpUnit::CodingEvidence::kForensicTexWidth,
+					VpUnit::CodingEvidence::kForensicPartialGroups };
+				constexpr size_t kForensicShmem = sizeof(uint32_t) * VpUnit::CodingEvidence::kForensicTotalWords;
+
+				auto runGpuForensic = [&](const std::vector<float>& s5Grid, VpUnit::CodingEvidence::GpuFrameSummary& outSum) {
+					pl_tex s5MaskTex = makeTex(grid.gw, grid.gh, rgba32f, false, s5Grid.data());
+					ScopedTex s5MaskGuard{ gpu, &s5MaskTex };
+					Assert::IsNotNull(s5MaskTex);
+
+					const pl_shader_var fVars[5] = { { pl_var_ivec2("re_rect_lo"), lo, true },
+						{ pl_var_ivec2("re_rect_hi"), hi, true }, { pl_var_int("re_block"), &block, true },
+						{ pl_var_ivec2("re_grid"), gridSize, true }, { pl_var_ivec2("re_out_size"), outSize, true } };
+					const pl_shader_desc fDesc[3] = { VpvGpu::Sampled("re_src", osdExtTex),
+						VpvGpu::Sampled("re_s5_srv", s5MaskTex),
+						VpvGpu::Storage("re_forensic_part", partialTex) };
+					Assert::IsTrue(VpvGpu::Pass(dispatch,
+						"VideoProcessor P16 forensic workgroup-LDS histogram and smooth-step lattice (overlay test)",
+						fHdr, fBody.c_str(), fDesc, 3, fVars, 5, 8, 8, kForensicShmem, 16, 16, nullptr));
+
+					const pl_shader_var rVars[1] = { { pl_var_ivec2("re_reduce_cfg"), outSize, true } };
+					const pl_shader_desc rDesc[2] = { VpvGpu::Sampled("re_forensic_part_srv", partialTex),
+						VpvGpu::Storage("re_forensic_out", outForensicTex) };
+					Assert::IsTrue(VpvGpu::Pass(dispatch,
+						"VideoProcessor P16 forensic workgroup reduction (overlay test)",
+						std::string(), rBody.c_str(), rDesc, 2, rVars, 1, 2, 1, 0, 256, 1, nullptr));
+
+					pl_gpu_finish(gpu);
+					std::vector<float> gpuPacked(static_cast<size_t>(VpUnit::CodingEvidence::kForensicTexWidth) * 4u, 0.0f);
+					pl_tex_transfer_params dlForensic{};
+					dlForensic.tex = outForensicTex;
+					dlForensic.ptr = gpuPacked.data();
+					Assert::IsTrue(pl_tex_download(gpu, &dlForensic));
+					Assert::IsTrue(VpUnit::CodingEvidence::UnpackGpuForensics(
+						gpuPacked.data(), gpuPacked.size(), static_cast<uint64_t>(W) * H, outSum));
+				};
+
+				auto assertMatchesCpuRef = [&](const std::vector<float>& s5Grid, const VpUnit::CodingEvidence::GpuFrameSummary& gpuSum) {
+					std::vector<float> refPacked;
+					VpUnit::CodingEvidence::ComputeGpuForensicReference(lumaWithOsd.data(), W, W, H, B,
+						pic.left, pic.top, pic.right, pic.bottom, s5Grid.data(), grid.gw, grid.gh, refPacked);
+					VpUnit::CodingEvidence::GpuFrameSummary refSum{};
+					Assert::IsTrue(VpUnit::CodingEvidence::UnpackGpuForensics(
+						refPacked.data(), refPacked.size(), static_cast<uint64_t>(W) * H, refSum));
+					for (size_t b = 0; b < 1024u; ++b)
+						Assert::AreEqual(refSum.hist10[b], gpuSum.hist10[b]);
+					for (size_t d = 0; d < 8u; ++d)
+						Assert::AreEqual(refSum.smoothD1Counts[d], gpuSum.smoothD1Counts[d]);
+					for (size_t q = 0; q < 4u; ++q)
+						for (size_t r = 0; r < 4u; ++r)
+							Assert::AreEqual(refSum.msbLsbTable[q][r], gpuSum.msbLsbTable[q][r]);
+				};
+
+				// Positive GPU overlay-mask check: re_s5.x = 1.0f at block (4, 12) excludes all OSD codes.
 				std::vector<float> s5Overlay = s5Data;
 				s5Overlay[(static_cast<size_t>(12) * grid.gw + 4u) * 4u + 0u] = 1.0f;
-				std::vector<float> packedOverlay;
-				VpUnit::CodingEvidence::ComputeGpuForensicReference(lumaWithOsd.data(), W, W, H, B,
-					pic.left, pic.top, pic.right, pic.bottom, s5Overlay.data(), grid.gw, grid.gh, packedOverlay);
-				VpUnit::CodingEvidence::GpuFrameSummary overlaySum{};
-				Assert::IsTrue(VpUnit::CodingEvidence::UnpackGpuForensics(
-					packedOverlay.data(), packedOverlay.size(), static_cast<uint64_t>(W) * H, overlaySum));
-				Assert::AreEqual(uint32_t(0), overlaySum.hist10[503], L"overlay-masked OSD block (re_s5.x > 0.5) must contribute 0");
-				Assert::AreEqual(uint32_t(0), overlaySum.hist10[504], L"overlay-masked OSD block (re_s5.x > 0.5) must contribute 0");
+				VpUnit::CodingEvidence::GpuFrameSummary gpuOverlaySum{};
+				runGpuForensic(s5Overlay, gpuOverlaySum);
+				assertMatchesCpuRef(s5Overlay, gpuOverlaySum);
+				Assert::AreEqual(uint32_t(0), gpuOverlaySum.hist10[503],
+					L"GPU forensic shader must exclude overlay-masked OSD code 503 when re_s5.x > 0.5");
+				Assert::AreEqual(uint32_t(0), gpuOverlaySum.hist10[504],
+					L"GPU forensic shader must exclude overlay-masked OSD code 504 when re_s5.x > 0.5");
+
+				// Same-input GPU negative control: re_s5.x = 0.0f at block (4, 12) counts the exact OSD pixels.
+				std::vector<float> s5Unmasked = s5Data;
+				s5Unmasked[(static_cast<size_t>(12) * grid.gw + 4u) * 4u + 0u] = 0.0f;
+				VpUnit::CodingEvidence::GpuFrameSummary gpuUnmaskedSum{};
+				runGpuForensic(s5Unmasked, gpuUnmaskedSum);
+				assertMatchesCpuRef(s5Unmasked, gpuUnmaskedSum);
+				Assert::IsTrue(gpuUnmaskedSum.hist10[503] >= 2u,
+					L"GPU negative control (re_s5.x = 0.0f) must count unmasked OSD code 503 pixels");
+				Assert::IsTrue(gpuUnmaskedSum.hist10[504] >= 1u,
+					L"GPU negative control (re_s5.x = 0.0f) must count unmasked OSD code 504 pixel");
 			}
 
 			// And BitDepthForensics cleanly detects EightBitMsbRep from the GPU readback summary despite the bars and OSD!
@@ -920,6 +1042,9 @@ namespace Tests
 				SourceIdentity::Forensics::EvaluateSmoothStepLattice(lat, cv.effectiveRungs);
 			Assert::IsTrue(sv.msbRepDetected);
 
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(plLog,
+				"RegionStatsKernelFusedForensicHistogramAndSmoothLatticeMatchCpuAndExcludeBarsAndOverlays");
 		}
 	};
 }

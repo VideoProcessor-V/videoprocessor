@@ -83,6 +83,15 @@ namespace VideoProcessorTest
 			d.height = h;
 			return d;
 		}
+
+		struct ScopedSourcePlanesForget
+		{
+			const void* host = nullptr;
+			explicit ScopedSourcePlanesForget(const void* h) : host(h) {}
+			~ScopedSourcePlanesForget() { if (host) Vpv::Capture::SourcePlanes::Forget(host); }
+			ScopedSourcePlanesForget(const ScopedSourcePlanesForget&) = delete;
+			ScopedSourcePlanesForget& operator=(const ScopedSourcePlanesForget&) = delete;
+		};
 	}
 
 	TEST_CLASS(EdgeMapFillTests)
@@ -253,6 +262,7 @@ namespace VideoProcessorTest
 			m.SetRenderThread(std::this_thread::get_id());
 			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
 				== SkeletonMemo::Registration::Registered, L"P13 owner");
+			ScopedSourcePlanesForget hostForget(&host);
 			Assert::IsTrue(SourcePlanes::OfferFrame(&host, 7, 1, image), L"the Entrance image offered");
 
 			// The default variant's texture: one R32F plane of the luma size (half the declared reserve since CB-18 SHOULD-2).
@@ -287,8 +297,6 @@ namespace VideoProcessorTest
 			Assert::AreEqual(uint32_t(64), dev.lastShape.w, L"luma width");
 			Assert::AreEqual(uint32_t(48), dev.lastShape.h, L"luma height");
 			Assert::IsTrue(dev.lastShape.fmt == TexFormat::R32F, L"R32F (12-bit exact)");
-
-			SourcePlanes::Forget(&host);
 		}
 
 		// S#4 (R4 / S#3 R3): kEdgeMap CPU owner fill + EdgeMapCpuReadback contract on the CPU tier:
@@ -955,6 +963,7 @@ namespace VideoProcessorTest
 				m.SetRenderThread(std::this_thread::get_id());
 				Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
 					== SkeletonMemo::Registration::Registered);
+				ScopedSourcePlanesForget hostForget(&host);
 				Assert::IsTrue(SourcePlanes::OfferFrame(&host, 11, 1, image));
 
 				DummyAllocDevice allocDev;
@@ -970,7 +979,6 @@ namespace VideoProcessorTest
 				Assert::AreEqual(1, allocDev.allocated, L"allocation ran before CodeUnit guard");
 				Assert::AreEqual(std::string("edge_map: invalid source plane code unit"), out.declineReason,
 					L"exact visible decline reason on null format");
-				SourcePlanes::Forget(&host);
 			}
 
 			// Case B: P13 view returned without SourcePlanes::FactsOf (missing P13 facts) declines cleanly after Allocate.

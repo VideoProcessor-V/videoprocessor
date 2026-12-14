@@ -169,6 +169,25 @@ namespace VideoProcessorTest
 			d.height = h;
 			return Vpv::Regions::EdgeMapFillReserveBytes(d);
 		}
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		};
+
+		struct ScopedSourcePlanesForget
+		{
+			const void* host = nullptr;
+			explicit ScopedSourcePlanesForget(const void* h) : host(h) {}
+			~ScopedSourcePlanesForget() { if (host) SourcePlanes::Forget(host); }
+			ScopedSourcePlanesForget(const ScopedSourcePlanesForget&) = delete;
+			ScopedSourcePlanesForget& operator=(const ScopedSourcePlanesForget&) = delete;
+		};
 	}
 
 	TEST_CLASS(EdgeMapStageGpuParityTests)
@@ -184,7 +203,8 @@ namespace VideoProcessorTest
 			const pl_gpu gpu = fixture.Gpu();
 			const int w = 61, h = 37;   // odd: partial work-group tiles on both axes
 			const std::vector<float> rgba = TestRgba(w, h);
-			pl_tex picture = Upload(gpu, PL_FMT_FLOAT, 4, 32, w, h, rgba.data());
+			ScopedPlTex pictureGuard(gpu, Upload(gpu, PL_FMT_FLOAT, 4, 32, w, h, rgba.data()));
+			pl_tex picture = pictureGuard.tex;
 
 			struct Domain { pl_color_primaries prim; pl_color_transfer trc; pl_color_system sys; const char* name; };
 			const Domain domains[4] = {
@@ -208,6 +228,7 @@ namespace VideoProcessorTest
 				pic.system = dm.sys;
 				pic.primaries = dm.prim;
 				pic.origin = "parity test stage";
+				ScopedSourcePlanesForget hostForget(&host);
 				Assert::IsTrue(SourcePlanes::OfferStage(&host, pic), L"offered");
 
 				const uint64_t need = ReserveOf(uint32_t(w), uint32_t(h));
@@ -252,9 +273,7 @@ namespace VideoProcessorTest
 				Check(badR == 0, std::string(dm.name) + ": R is the Sobel of the measure luma (" + std::to_string(badR) + " pixels off)");
 				Check(badOwn == 0, std::string(dm.name) + ": R is the Sobel of the fill's own G, clamped to the whole picture (" +
 					std::to_string(badOwn) + " pixels off)");
-				SourcePlanes::Forget(&host);
 			}
-			pl_tex_destroy(gpu, &picture);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(DefaultVariantMatchesSobelOfTheSourceLuma)
@@ -275,9 +294,11 @@ namespace VideoProcessorTest
 					const uint32_t base = (x > w / 3 ? 40000u : 12000u) + uint32_t(y) * 200u;
 					luma[static_cast<size_t>(y) * w + x] = uint16_t(base + (s >> 22));
 				}
-			pl_tex plane = Upload(gpu, PL_FMT_UNORM, 1, 16, w, h, luma.data());
+			ScopedPlTex planeGuard(gpu, Upload(gpu, PL_FMT_UNORM, 1, 16, w, h, luma.data()));
+			pl_tex plane = planeGuard.tex;
 
 			int host = 0;
+			ScopedSourcePlanesForget hostForget(&host);
 			SkeletonMemo m;
 			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			RegisterP13(m, &host);
@@ -317,8 +338,6 @@ namespace VideoProcessorTest
 			}
 			Logger::WriteMessage(("EDGEMAP_DEFAULT_PARITY worst |dR| " + std::to_string(worst) + "\n").c_str());
 			Check(bad == 0, "R is the Sobel of the 10-bit source luma (" + std::to_string(bad) + " pixels off)");
-			SourcePlanes::Forget(&host);
-			pl_tex_destroy(gpu, &plane);
 		}
 
 		// W23-C2-S3-H3 (bff541a87) + S2-L2: FillEdgeMapDefault derives em_scale = ldexp(1.0, 10 - bits) / CodeUnit(in, repr.bits, bits)
@@ -393,8 +412,10 @@ namespace VideoProcessorTest
 				const void* uploadPtr = (ec.sampleDepth == 8)
 					? static_cast<const void*>(luma8.data())
 					: static_cast<const void*>(luma16.data());
-				pl_tex plane = Upload(gpu, PL_FMT_UNORM, 1, ec.sampleDepth, w, h, uploadPtr);
+				ScopedPlTex planeGuard(gpu, Upload(gpu, PL_FMT_UNORM, 1, ec.sampleDepth, w, h, uploadPtr));
+				pl_tex plane = planeGuard.tex;
 				int host = 0;
+				ScopedSourcePlanesForget hostForget(&host);
 				SkeletonMemo m;
 				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				RegisterP13(m, &host);
@@ -454,9 +475,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(maxGpuErr <= 2e-3f,
 					(std::wstring(L"W23-C2-S3-H3/S2-L2: ") + ec.label + L" GPU Sobel worst error " +
 						std::to_wstring(maxGpuErr) + L" > 2e-3").c_str());
-
-				SourcePlanes::Forget(&host);
-				pl_tex_destroy(gpu, &plane);
 			}
 		}
 	};

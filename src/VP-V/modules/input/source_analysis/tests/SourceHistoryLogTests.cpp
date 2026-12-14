@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <atomic>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -27,9 +28,10 @@ namespace Tests
 			std::string path;
 			TempFolder()
 			{
+				static std::atomic<uint64_t> counter{ 0 };
 				char temp[MAX_PATH] = {};
 				GetTempPathA(MAX_PATH, temp);
-				path = std::string(temp) + "vp-sidb-history-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount());
+				path = std::string(temp) + "vp-sidb-history-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount()) + "-" + std::to_string(++counter);
 				Clear();
 				SourceHistory::Os::CreateDirectories(path);
 			}
@@ -196,8 +198,14 @@ namespace Tests
 			const std::string path = dir.Join(SourceHistory::Log::FileName(stamp, 1));
 			log.Append("before-lock");
 			Assert::AreEqual(size_t(1), log.Flush(), L"the first flush starts the session and writes");
-			HANDLE lockHandle = CreateFileA(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);   // exclusive: no share
-			Assert::IsTrue(lockHandle != INVALID_HANDLE_VALUE);
+			struct ScopedWinHandle
+			{
+				HANDLE h = INVALID_HANDLE_VALUE;
+				void Close() { if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); h = INVALID_HANDLE_VALUE; } }
+				~ScopedWinHandle() { Close(); }
+			};
+			ScopedWinHandle lockHandle{ CreateFileA(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr) };   // exclusive: no share
+			Assert::IsTrue(lockHandle.h != INVALID_HANDLE_VALUE);
 			for (int i = 0; i < 5; ++i) log.Append("held-" + std::to_string(i));
 			Assert::AreEqual(size_t(0), log.Flush());
 			Assert::IsTrue(log.FailedWrites() >= 1);
@@ -209,7 +217,7 @@ namespace Tests
 			log.Flush();
 			Assert::IsFalse(log.TakeNotice(notice), L"a second failed Flush in the same episode is not reported again");
 			Assert::IsTrue(log.Status().find("write failed") != std::string::npos, L"but the standing status stays");
-			CloseHandle(lockHandle);
+			lockHandle.Close();
 			Assert::AreEqual(size_t(5), log.Flush(), L"recovered: the kept rows are written");
 			Assert::IsTrue(log.Status().empty());
 			Assert::IsTrue(ReadAll(path).find("held-4") != std::string::npos);

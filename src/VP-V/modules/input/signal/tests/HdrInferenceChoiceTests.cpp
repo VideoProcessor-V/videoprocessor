@@ -14,6 +14,7 @@
 
 #include <Windows.h>
 
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -41,18 +42,21 @@ namespace Tests
 
 		inline HdrInferenceChoice::Resolved FromText(const std::string& text)
 		{
+			static std::atomic<uint64_t> counter{ 0 };
 			char dir[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, dir);
-			const std::string path = std::string(dir) + "vp-hdr-choice-test-" + std::to_string(GetCurrentProcessId()) + ".cfg";
+			struct ScopedTempFile
 			{
-				std::ofstream out(path, std::ios::binary);
+				std::string path;
+				~ScopedTempFile() { if (!path.empty()) std::remove(path.c_str()); }
+			} temp{ std::string(dir) + "vp-hdr-choice-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++counter) + ".cfg" };
+			{
+				std::ofstream out(temp.path, std::ios::binary);
 				out << text;
 			}
 			ConfigFile config;
-			Assert::IsTrue(config.Load(path), L"temporary configuration loads");
-			const HdrInferenceChoice::Resolved r = HdrInferenceChoice::FromConfig(config);
-			std::remove(path.c_str());
-			return r;
+			Assert::IsTrue(config.Load(temp.path), L"temporary configuration loads");
+			return HdrInferenceChoice::FromConfig(config);
 		}
 	}
 

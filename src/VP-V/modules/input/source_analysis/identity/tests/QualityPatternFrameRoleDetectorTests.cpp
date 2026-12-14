@@ -923,6 +923,61 @@ namespace Tests
 					L"negative control: valid 8-bit evidence does not trigger NonFiniteEvidence");
 				Assert::AreEqual(static_cast<uint64_t>(0), detCtrl.AbstainCount(AbstainReason::NonFiniteEvidence));
 			}
+
+			// AUD02-G23: OnMissingUniqueFrame advances uniqueFrameIndex_ to preserve locked Mini-GOP phase
+			// across a missing interior frame, whereas a hard cut on that missing frame resets the lock.
+			BEGIN_TEST_METHOD_ATTRIBUTE(OnMissingUniqueFramePreservesLockedMiniGopPhaseWhileHardCutResets)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(OnMissingUniqueFramePreservesLockedMiniGopPhaseWhileHardCutResets)
+			{
+				ForensicPeakV2Config cfg;
+				cfg.enableForensicGopPeakV2 = true;
+				cfg.enableCadenceLock = true;
+
+				auto pushLockedPrefix = [&](FrameRoleDetector& d) {
+					for (uint64_t s = 10; s <= 34; ++s)
+					{
+						const bool isPeak = ((s - 10) % 4 == 0);
+						d.PushAndClassify(MakeEv(s, isPeak ? 0.96 : 0.50, isPeak ? 0.2 : 4.0));
+					}
+					Assert::IsTrue(d.CadenceLock().IsLocked(), L"fixture: period-4 Mini-GOP locked by seq=34");
+					Assert::AreEqual(4, d.CadenceLock().LockedPeriod(), L"fixture: LockedPeriod() == 4");
+				};
+
+				// 1. Steady shot with missing interior seq = 35: locked period-4 phase stays aligned so seq = 38 is Peak.
+				FrameRoleDetector det(2, cfg);
+				pushLockedPrefix(det);
+				const auto miss = det.PushMissingEvidence(35, 10, false, false, false, false);
+				Assert::AreEqual(static_cast<uint8_t>(FrameRole::Unknown), miss.record.role);
+				Assert::IsTrue(det.CadenceLock().IsLocked(), L"steady missing frame preserves cadence lock");
+				Assert::AreEqual(4, det.CadenceLock().LockedPeriod(), L"steady missing frame preserves LockedPeriod() == 4");
+
+				std::map<uint64_t, FrameRoleDecision> postGap;
+				for (uint64_t s = 36; s <= 41; ++s)
+				{
+					const bool isPeak = ((s - 10) % 4 == 0);
+					const auto dec = det.PushAndClassify(MakeEv(s, isPeak ? 0.96 : 0.50, isPeak ? 0.2 : 4.0));
+					for (const auto& fl : dec.flushedBeforeCut)
+						if (fl.produced) postGap[fl.record.seq] = fl;
+					if (dec.produced)
+						postGap[dec.record.seq] = dec;
+				}
+				Assert::IsTrue(postGap.count(38) == 1, L"post-gap seq=38 was emitted");
+				Assert::AreEqual(static_cast<uint8_t>(FrameRole::Peak), postGap[38].record.role,
+					L"post-gap seq=38 remains FrameRole::Peak after missing seq=35");
+				Assert::AreEqual(4, det.CadenceLock().LockedPeriod(), L"LockedPeriod() stays 4 post-gap");
+
+				// 2. Negative control: hard cut on missing seq = 35 resets the cadence lock via OnHardCut().
+				FrameRoleDetector detCut(2, cfg);
+				pushLockedPrefix(detCut);
+				const uint64_t cutsBefore = detCut.CadenceLock().CutResetCount();
+				detCut.PushMissingEvidence(35, 10, true, false, false, false);
+				Assert::IsTrue(detCut.CadenceLock().CutResetCount() > cutsBefore,
+					L"negative control: isCut=true on missing frame calls OnHardCut()");
+				Assert::IsFalse(detCut.CadenceLock().IsLocked(),
+					L"negative control: hard cut on missing frame clears prior cadence lock");
+			}
 		};
 	}
 }

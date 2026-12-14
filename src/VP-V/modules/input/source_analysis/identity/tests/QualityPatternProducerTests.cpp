@@ -709,5 +709,114 @@ namespace Tests
 			const std::vector<FallbackCatalog::Decision> fb = rig.producer.Fallbacks();
 			Assert::AreEqual(size_t(1), fb.size(), L"P15 Fallbacks() emits the lead-reduced row");
 		}
+
+		// AUD02-G23: Missing P16 summary preserves locked period-4 phase on steady P4, resets on paired P4 hard cut
+		// to re-lock post-cut peaks (39, 43), and increments scenePairMissing when the P4 pair is absent.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MissingP16SummaryPreservesPhaseOnSteadyP4ResetsOnCutAndCountsMissingPair)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MissingP16SummaryPreservesPhaseOnSteadyP4ResetsOnCutAndCountsMissingPair)
+		{
+			auto publishMissing = [](const void* host, uint64_t seq) {
+				SummaryEntry e;
+				e.seq = seq;
+				e.epoch = 0;
+				e.missing = true;
+				e.sourceBits = 10;
+				SummaryRegistry::Instance().Publish(host, e);
+			};
+
+			// 1. Steady P4 across missing seq = 35: seq = 38 remains Peak and CadenceLock advances via OnMissingUniqueFrame() without OnHardCut().
+			{
+				const int hostSteady = 0;
+				Rig rig(&hostSteady, VpSkeleton::kQualityPattern);
+				rig.SceneP4(9, 44, true);
+				auto publishSteady = [&](uint64_t seq) {
+					if (seq == 35)
+						publishMissing(&hostSteady, 35);
+					else
+						rig.PublishSaw(seq, 10, 4);
+				};
+				// Stream into SummaryRegistry (bounded by CapacityPerHost) as the producer advances with lead = 2.
+				uint64_t publishedThrough = 9;
+				std::map<uint64_t, Record> recs;
+				for (uint64_t s = 10; s <= 41; ++s)
+				{
+					while (publishedThrough < s + 2)
+						publishSteady(++publishedThrough);
+					Record r;
+					Assert::IsTrue(rig.Run(s, s == 10, r) == VpSkeleton::ChunkResult::Done);
+					recs[s] = r;
+				}
+				Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load(),
+					L"only seq=35 is missing once streamed within SummaryRegistry::CapacityPerHost()");
+				Assert::AreEqual(uint64_t(0), rig.producer.Counters().scenePairMissing.load(),
+					L"steady P4 pair present at missing seq=35");
+				Assert::AreEqual(uint8_t(FrameRole::Unknown), recs[35].role);
+				Assert::AreEqual(uint8_t(FrameRole::Peak), recs[38].role,
+					L"steady P4 across missing seq=35 preserves post-gap Peak at seq=38");
+				Assert::AreEqual(uint64_t(0), rig.producer.Detector().CadenceLock().CutResetCount(),
+					L"steady P4 across missing seq=35 does not trigger OnHardCut()");
+				Assert::AreEqual(uint64_t(1), rig.producer.Detector().CadenceLock().UniqueFrameIndex(),
+					L"steady P4 across missing seq=35 advances cadence unique index via OnMissingUniqueFrame()");
+			}
+
+			// 2. Paired P4 hard cut across 34 -> 35 while seq = 35 P16 is missing: OnHardCut resets phase to post-cut peaks 39, 43.
+			{
+				const int hostCut = 0;
+				Rig rig(&hostCut, VpSkeleton::kQualityPattern);
+				rig.SceneP4(9, 34, true);
+				rig.SceneP4(35, 48, false);
+				auto publishCut = [&](uint64_t seq) {
+					if (seq == 35)
+						publishMissing(&hostCut, 35);
+					else if (seq < 35)
+						rig.PublishSaw(seq, 10, 4);
+					else
+						rig.PublishSaw(seq, 35, 4);
+				};
+				uint64_t publishedThrough = 9;
+				std::map<uint64_t, Record> recs;
+				for (uint64_t s = 10; s <= 45; ++s)
+				{
+					while (publishedThrough < s + 2)
+						publishCut(++publishedThrough);
+					Record r;
+					Assert::IsTrue(rig.Run(s, s == 10, r) == VpSkeleton::ChunkResult::Done);
+					recs[s] = r;
+				}
+				Assert::AreEqual(uint64_t(1), rig.producer.Counters().codingEvidenceLate.load(),
+					L"only seq=35 is missing in cut scenario");
+				Assert::IsTrue(rig.producer.Detector().CadenceLock().CutResetCount() >= 1u,
+					L"paired P4 hard cut during missing seq=35 triggers OnHardCut()");
+				Assert::AreEqual(uint8_t(FrameRole::Unknown), recs[35].role);
+				Assert::AreEqual(uint8_t(FrameRole::Peak), recs[39].role, L"post-cut phase peak at seq=39");
+				Assert::AreEqual(uint8_t(FrameRole::Peak), recs[43].role, L"post-cut phase peak at seq=43");
+			}
+
+			// 3. Missing P4 pair during missing seq = 35 increments scenePairMissing.
+			{
+				const int hostNoP4 = 0;
+				Rig rig(&hostNoP4, VpSkeleton::kQualityPattern);
+				rig.SceneP4(9, 40, true);
+				rig.p4.erase(35);
+				auto publishNoP4 = [&](uint64_t seq) {
+					if (seq == 35)
+						publishMissing(&hostNoP4, 35);
+					else
+						rig.PublishSaw(seq, 10, 4);
+				};
+				uint64_t publishedThrough = 9;
+				for (uint64_t s = 10; s <= 36; ++s)
+				{
+					while (publishedThrough < s + 2)
+						publishNoP4(++publishedThrough);
+					Record r;
+					Assert::IsTrue(rig.Run(s, s == 10, r) == VpSkeleton::ChunkResult::Done);
+				}
+				Assert::AreEqual(uint64_t(2), rig.producer.Counters().scenePairMissing.load(),
+					L"absent P4 at seq=35 causes both pairs (34,35) and (35,36) to increment scenePairMissing");
+			}
+		}
 	};
 }

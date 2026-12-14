@@ -27,11 +27,13 @@
 #include <libplacebo/shaders/custom.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -43,6 +45,38 @@ namespace VideoProcessorTest
 		using VpLaneProducts::RegionStatsKernel;
 
 		constexpr int kW = 320, kH = 768;   // B = BlockSizeFor(768) = 16: inside the declaration's 16 px upper bound
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex() = default;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { Reset(); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			void Reset()
+			{
+				if (gpu && tex)
+					pl_tex_destroy(gpu, &tex);
+				tex = nullptr;
+			}
+		};
+
+		struct ScopedRegionHost
+		{
+			const void* host = nullptr;
+			explicit ScopedRegionHost(const void* h) : host(h) {}
+			~ScopedRegionHost()
+			{
+				if (!host) return;
+				Vpv::Capture::SourcePlanes::Forget(host);
+				VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(host);
+				VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(host);
+			}
+			ScopedRegionHost(const ScopedRegionHost&) = delete;
+			ScopedRegionHost& operator=(const ScopedRegionHost&) = delete;
+		};
 
 		template <class T>
 		std::vector<T> Download(pl_gpu gpu, pl_tex tex, int comps)
@@ -475,26 +509,6 @@ namespace VideoProcessorTest
 			}
 		}
 
-		// (d) The pass GLSL is pinned (FNV-1a 64 over header, newline, body). pinned from the first WARP run; re-pin deliberately
-		// (the value is logged).
-		BEGIN_TEST_METHOD_ATTRIBUTE(PassFingerprintIsPinned)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
-		TEST_METHOD(PassFingerprintIsPinned)
-		{
-			constexpr uint64_t kPinned = 0x75043EEA311B17A7ull;
-			static_assert(kPinned != 0ull, "kPinned must be pinned");
-			const uint64_t fp = RegionStatsKernel::PassFingerprint();
-			char msg[120];
-			snprintf(msg, sizeof(msg), "P11_KERNEL_FINGERPRINT 0x%016llXull\n", static_cast<unsigned long long>(fp));
-			Logger::WriteMessage(msg);
-			Assert::IsTrue(RegionStatsKernel::HeaderGlsl().find("floor(texelFetch(re_src, q, 0).x * 65535.0 + 0.5) / 64.0") != std::string::npos,
-				L"the tap header decodes exact codes");
-			Assert::IsTrue(RegionStatsKernel::BodyGlsl().find("re_bands, blk, 0).zwyx") != std::string::npos &&
-				RegionStatsKernel::BodyGlsl().find("re_s5") != std::string::npos, L"the tap body swizzles the bands and writes aux");
-			Assert::AreEqual(kPinned, fp, L"the P11 pass GLSL changed: re-pin deliberately");
-		}
-
 		// W23-B3 M2#9 (15c C3): RegionStatsKernel populates re_s2.xyz = (e1, e2, e3) and re_s4.w = N matching independent
 		// CPU GrainSplit::Compute in BOTH P10 Compact (3-term, term 2) and P10 Full (2-term, term 1) storage modes;
 		// ExtractP11BandTextures extracts valid s2/s4 from GpuProductTextures and standalone handles; missing P10 negative
@@ -783,6 +797,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(size_t(6), r.kernel->Layout(r.dims).terms.size(), L"P11 ProductTexLayout keeps 6 terms");
 
 			int host = 0;
+			ScopedRegionHost hostGuard(&host);
 			r.kernel->BindHost(&host);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 
@@ -796,7 +811,8 @@ namespace VideoProcessorTest
 			extParams.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::R16);
 			extParams.sampleable = true;
 			extParams.initial_data = msbCodes.data();
-			pl_tex extTex = pl_tex_create(r.fixture.Gpu(), &extParams);
+			ScopedPlTex extTexGuard(r.fixture.Gpu(), pl_tex_create(r.fixture.Gpu(), &extParams));
+			pl_tex extTex = extTexGuard.tex;
 			Assert::IsNotNull(extTex, L"extended R16 source texture");
 
 			uint32_t gpuPassCount = 0;
@@ -897,8 +913,8 @@ namespace VideoProcessorTest
 				L"negative control: P16 declines visibly when P11 unavailable");
 			Assert::IsNull(VpUnit::CodingEvidence::GpuOutputOf(p16Fail));
 
+			extTexGuard.Reset();
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
-			pl_tex_destroy(r.fixture.Gpu(), &extTex);
 		}
 
 		// W5-4b (G4 / G8): Fused GPU P16 u6/u7 outputs match ComputeGpuBlockReference bit-for-bit, detect planted block periods
@@ -948,10 +964,11 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(t11);
 
 			int host = 0;
-			kernel->BindHost(&host);
 			pl_tex_t fakeOfferTex{};
 			fakeOfferTex.params.w = w;
 			fakeOfferTex.params.h = h;
+			ScopedRegionHost hostGuard(&host);
+			kernel->BindHost(&host);
 
 			auto runFusedGpu = [&](uint64_t seq, const std::vector<uint16_t>& msbLuma, const RegionEvidence::Rect& pic,
 				int sourceBits, std::vector<float>& outBlk, std::vector<float>& outPer) -> VpUnit::CodingEvidence::GpuFrameSummary
@@ -972,7 +989,8 @@ namespace VideoProcessorTest
 				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
 				tp.sampleable = true;
 				tp.initial_data = msbLuma.data();
-				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				ScopedPlTex extGuard(fixture.Gpu(), pl_tex_create(fixture.Gpu(), &tp));
+				pl_tex ext = extGuard.tex;
 				Assert::IsNotNull(ext);
 
 				VpLaneProducts::KernelContext kc;
@@ -995,7 +1013,7 @@ namespace VideoProcessorTest
 				Assert::AreEqual(sourceBits, p16.sourceBits, L"G8 sourceBits propagated from SourcePlanes::Offer into P16");
 				outBlk = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
 				outPer = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.periodTex), 4);
-				pl_tex_destroy(fixture.Gpu(), &ext);
+				extGuard.Reset();
 
 				std::vector<float> refBlk, refPer;
 				VpUnit::CodingEvidence::ComputeGpuBlockReference(msbLuma.data(), w, w, h, B,
@@ -1052,6 +1070,21 @@ namespace VideoProcessorTest
 				Assert::AreEqual(double(period), sumOdd.dominantPeriod, 0.0, L"cropped fused P16 preserves exact planted block period");
 				Assert::IsTrue(sumOdd.blockiness8 > 3.0 || sumOdd.blockiness12 > 3.0 || sumOdd.blockiness16 > 3.0
 					|| sumOdd.blockiness24 > 3.0 || sumOdd.blockiness48 > 3.0, L"cropped planted block grid produces strong period contrast");
+
+				// Single-boundary straddle crop (exactly 1 vertical + 1 horizontal boundary at x=period, y=period): sensitive to phase offset.
+				const RegionEvidence::Rect straddlePic{ 2, 2, 2 + period, 2 + period };
+				const VpUnit::CodingEvidence::GpuFrameSummary sumStraddle = runFusedGpu(++seq, gridMsb, straddlePic, 10, blk, per);
+				Assert::AreEqual(double(period), sumStraddle.dominantPeriod, 0.0, L"straddle crop preserves exact planted block period");
+				const double straddleB = (period == 8) ? sumStraddle.blockiness8
+					: (period == 12) ? sumStraddle.blockiness12
+					: (period == 16) ? sumStraddle.blockiness16
+					: (period == 24) ? sumStraddle.blockiness24 : sumStraddle.blockiness48;
+				Assert::IsTrue(straddleB > 3.0, L"straddle crop produces strong contrast at the planted period");
+
+				// Negative control: zero-boundary interior crop {1, 1, 5, 5} contains no period boundary -> dominantPeriod == 0.
+				const RegionEvidence::Rect missPic{ 1, 1, 5, 5 };
+				const VpUnit::CodingEvidence::GpuFrameSummary sumMiss = runFusedGpu(++seq, gridMsb, missPic, 10, blk, per);
+				Assert::AreEqual(0.0, sumMiss.dominantPeriod, 0.0, L"negative control: zero-boundary interior crop reports dominantPeriod == 0");
 			}
 
 			// 3. Exact Copy-Flag check: identical frame pair hashes match; single-pixel 1-LSB perturbation breaks ExactCopyOf.
@@ -1132,6 +1165,7 @@ namespace VideoProcessorTest
 			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
+			ScopedRegionHost hostGuard(&host);
 			r.kernel->BindHost(&host);
 			Vpv::Capture::SourcePlanes::Forget(&host);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
@@ -1147,7 +1181,8 @@ namespace VideoProcessorTest
 			p13Params.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::R16);
 			p13Params.sampleable = true;
 			p13Params.initial_data = p13Pixels.data();
-			pl_tex p13Tex = pl_tex_create(r.fixture.Gpu(), &p13Params);
+			ScopedPlTex p13TexGuard(r.fixture.Gpu(), pl_tex_create(r.fixture.Gpu(), &p13Params));
+			pl_tex p13Tex = p13TexGuard.tex;
 			Assert::IsNotNull(p13Tex, L"P13 R16 test texture");
 
 			// Ahead-style P13 lookup with NO SourcePlanes::OfferFrame and default m_sourceBits == 10.
@@ -1220,8 +1255,8 @@ namespace VideoProcessorTest
 
 			out8 = VpUnit::CodingEvidence::GpuBlockOutput();
 			out12 = VpUnit::CodingEvidence::GpuBlockOutput();
+			p13TexGuard.Reset();
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
-			pl_tex_destroy(r.fixture.Gpu(), &p13Tex);
 		}
 
 		// W5-SEAL-FIX (H-02): seq % 9 jump evicts stale GpuRegistry seq; unpinned wrap reuses TexPair (0 churn) while
@@ -1236,6 +1271,7 @@ namespace VideoProcessorTest
 			r.Init(true);   // CE-1: P16 is made only for a declared GPU consumer
 
 			int host = 0;
+			ScopedRegionHost hostGuard(&host);
 			r.kernel->BindHost(&host);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 
@@ -1252,8 +1288,10 @@ namespace VideoProcessorTest
 				Assert::IsNotNull(tex);
 				return tex;
 			};
-			pl_tex texA = makeTex(lumaA);
-			pl_tex texB = makeTex(lumaB);
+			ScopedPlTex texAGuard(r.fixture.Gpu(), makeTex(lumaA));
+			ScopedPlTex texBGuard(r.fixture.Gpu(), makeTex(lumaB));
+			pl_tex texA = texAGuard.tex;
+			pl_tex texB = texBGuard.tex;
 
 			auto runStep = [&](uint64_t seq, uint64_t epoch, pl_tex srcTex) {
 				VpLaneProducts::KernelContext kc;
@@ -1326,8 +1364,8 @@ namespace VideoProcessorTest
 			out19 = VpUnit::CodingEvidence::GpuBlockOutput();
 			out28 = VpUnit::CodingEvidence::GpuBlockOutput();
 			r.kernel->Release(r.fixture.Gpu());
-			pl_tex_destroy(r.fixture.Gpu(), &texB);
-			pl_tex_destroy(r.fixture.Gpu(), &texA);
+			texBGuard.Reset();
+			texAGuard.Reset();
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 		}
 	};
@@ -1395,7 +1433,8 @@ namespace VideoProcessorTest
 				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
 				tp.sampleable = true;
 				tp.initial_data = msb.data();
-				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				ScopedPlTex extGuard(fixture.Gpu(), pl_tex_create(fixture.Gpu(), &tp));
+				pl_tex ext = extGuard.tex;
 				Assert::IsNotNull(ext, L"the R16 tap plane");
 				const VpLaneProducts::GpuProductTextures* t11 = disp->TexturesOf(kP11RegionBlockStats);
 				Assert::IsNotNull(t11, L"P11 textures");
@@ -1416,7 +1455,7 @@ namespace VideoProcessorTest
 				kc.inCount = 0;   // no P10 bands: the reduced P11 (mirror without bands)
 				const bool ok = kernel->Step(kc, 0);
 				pl_gpu_finish(fixture.Gpu());
-				pl_tex_destroy(fixture.Gpu(), &ext);
+				extGuard.Reset();
 				return ok;
 			}
 
@@ -1702,8 +1741,10 @@ namespace VideoProcessorTest
 			tp.h = r.frame.grid.gh;
 			tp.format = PlTexBackend::FindFormat(r.fixture.Gpu(), TexFormat::RGBA32F);
 			tp.sampleable = true;
-			pl_tex freshS2 = pl_tex_create(r.fixture.Gpu(), &tp);
-			pl_tex freshS4 = pl_tex_create(r.fixture.Gpu(), &tp);
+			ScopedPlTex freshS2Guard(r.fixture.Gpu(), pl_tex_create(r.fixture.Gpu(), &tp));
+			ScopedPlTex freshS4Guard(r.fixture.Gpu(), pl_tex_create(r.fixture.Gpu(), &tp));
+			pl_tex freshS2 = freshS2Guard.tex;
+			pl_tex freshS4 = freshS4Guard.tex;
 			const bool created = freshS2 != nullptr && freshS4 != nullptr;
 			AcquireResult fresh;
 			fresh.status = AcquireStatus::FilledAtRead;
@@ -1712,8 +1753,8 @@ namespace VideoProcessorTest
 			const VpLaneProducts::P11BandTextures unrecorded = VpLaneProducts::ExtractP11BandTextures(fresh);
 			const bool extracted = unrecorded.s2 == freshS2 && unrecorded.s4 == freshS4;
 			const bool unrecordedHasBands = unrecorded.hasBands;
-			pl_tex_destroy(r.fixture.Gpu(), &freshS2);
-			pl_tex_destroy(r.fixture.Gpu(), &freshS4);
+			freshS2Guard.Reset();
+			freshS4Guard.Reset();
 			Assert::IsTrue(created, L"two never-written rgba32f textures");
 			Assert::IsTrue(extracted, L"the extraction accepts the handles (only the registry may refuse the bands)");
 			Assert::IsFalse(unrecordedHasBands, L"a texture the kernel never recorded has no bands");
@@ -1786,10 +1827,11 @@ namespace VideoProcessorTest
 			const VpLaneProducts::GpuProductTextures* t11 = disp.TexturesOf(kP11RegionBlockStats);
 			Assert::IsNotNull(t11);
 			int host = 0;
-			kernel->BindHost(&host);
 			pl_tex_t fakeOfferTex{};
 			fakeOfferTex.params.w = w;
 			fakeOfferTex.params.h = h;
+			ScopedRegionHost hostGuard(&host);
+			kernel->BindHost(&host);
 			const RegionEvidence::Rect fullPic{ 0, 0, w, h };
 
 			uint64_t seq = 300u;
@@ -1833,7 +1875,8 @@ namespace VideoProcessorTest
 				tp.format = PlTexBackend::FindFormat(fixture.Gpu(), TexFormat::R16);
 				tp.sampleable = true;
 				tp.initial_data = msb.data();
-				pl_tex ext = pl_tex_create(fixture.Gpu(), &tp);
+				ScopedPlTex extGuard(fixture.Gpu(), pl_tex_create(fixture.Gpu(), &tp));
+				pl_tex ext = extGuard.tex;
 				Assert::IsNotNull(ext);
 				VpLaneProducts::KernelContext kc;
 				kc.gpu = fixture.Gpu();
@@ -1854,7 +1897,7 @@ namespace VideoProcessorTest
 				std::vector<float> blk;
 				if (haveP16)
 					blk = Download<float>(fixture.Gpu(), static_cast<pl_tex>(p16.blockTex), 4);
-				pl_tex_destroy(fixture.Gpu(), &ext);
+				extGuard.Reset();
 				Assert::IsTrue(stepped, L"fused P11+P16 Step");
 				Assert::IsTrue(haveP16, L"the fused P16 output");
 				Assert::AreEqual(bits, p16.sourceBits, L"the offered source bits reach P16");
@@ -1887,12 +1930,207 @@ namespace VideoProcessorTest
 			Vpv::Capture::SourcePlanes::Forget(&host);
 			VpUnit::CodingEvidence::GpuRegistry::Instance().ClearHost(&host);
 		}
+
+		// AUD02-G26: CodingEvidence::SummaryReadback SyncGeneration, missingInvalid (grid mismatch + NaN),
+		// droppedCleared, missingNoStaging, and missingLate + orphaned-slot ring recovery.
+		BEGIN_TEST_METHOD_ATTRIBUTE(SummaryReadbackHandlesInvalidNaNClearedNoStagingAndLateRecovery)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SummaryReadbackHandlesInvalidNaNClearedNoStagingAndLateRecovery)
+		{
+			namespace CE = VpUnit::CodingEvidence;
+			std::string plLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP libplacebo GPU fixture");
+			fixture.CaptureLog(&plLog);
+			pl_gpu gpu = fixture.Gpu();
+
+			int host = 0;
+			struct ScopedSummaryHost
+			{
+				const void* h = nullptr;
+				~ScopedSummaryHost()
+				{
+					if (h)
+						CE::SummaryRegistry::Instance().ClearHost(h);
+				}
+			} hostGuard{ &host };
+			CE::SummaryRegistry::Instance().ClearHost(&host);
+
+			struct ScopedDeferredFlush
+			{
+				~ScopedDeferredFlush()
+				{
+					if (LedDrive::DeferredCopies::ForThisThread().Armed() || LedDrive::DeferredCopies::ForThisThread().Pending() > 0u)
+						LedDrive::DeferredCopies::ForThisThread().Flush();
+				}
+			};
+
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); }
+			};
+
+			constexpr int kDim = 64, kBlk = 16, kGw = 4, kGh = 4;
+			std::vector<uint16_t> msb10(size_t(kDim) * size_t(kDim), 0u);
+			for (int y = 0; y < kDim; ++y)
+				for (int x = 0; x < kDim; ++x)
+				{
+					const int c10 = (((x / 8) + (y / 8)) & 1) ? 700 : 260;
+					msb10[size_t(y) * size_t(kDim) + size_t(x)] = static_cast<uint16_t>(c10 << 6);
+				}
+			std::vector<float> blkRef, perRef;
+			CE::ComputeGpuBlockReference(msb10.data(), kDim, kDim, kDim, kBlk, 0, 0, kDim, kDim, 10, blkRef, perRef);
+			std::vector<float> nanBlk = blkRef;
+			nanBlk[0] = std::nanf("");
+
+			pl_fmt rgba32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(rgba32f, L"rgba32f format");
+			auto makeRgba = [&](const std::vector<float>& data) -> pl_tex {
+				pl_tex_params tp{};
+				tp.w = kGw;
+				tp.h = kGh;
+				tp.format = rgba32f;
+				tp.sampleable = true;
+				tp.blit_src = true;
+				tp.initial_data = data.data();
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t, L"rgba32f test texture created");
+				return t;
+			};
+
+			ScopedTex validBlock{ gpu, makeRgba(blkRef) };
+			ScopedTex validPeriod{ gpu, makeRgba(perRef) };
+			ScopedTex nanBlock{ gpu, makeRgba(nanBlk) };
+
+			CE::SummaryReadback rb;
+			struct ScopedRb
+			{
+				CE::SummaryReadback* r = nullptr;
+				const void* h = nullptr;
+				~ScopedRb() { if (r) r->Release(h); }
+			} rbGuard{ &rb, &host };
+			ScopedDeferredFlush deferredGuard;
+
+			Assert::IsTrue(rb.Prepare(gpu, kGw, kGh), L"SummaryReadback prepared");
+
+			auto makeOut = [&](uint64_t seq, pl_tex blkTex, uint32_t gw) {
+				CE::GpuBlockOutput o{};
+				o.blockTex = const_cast<pl_tex_t*>(blkTex);
+				o.periodTex = const_cast<pl_tex_t*>(validPeriod.t);
+				o.seq = seq;
+				o.epoch = 1u;
+				o.width = kDim;
+				o.height = kDim;
+				o.gridW = gw;
+				o.gridH = kGh;
+				o.blockSize = kBlk;
+				o.sourceBits = 10;
+				o.rectRight = kDim;
+				o.rectBottom = kDim;
+				return o;
+			};
+
+			// (1) Mismatched gridW -> missingInvalid == 1 and registry marks missing.
+			rb.Submit(&host, makeOut(1u, validBlock.t, kGw + 1));
+			Assert::AreEqual(uint64_t(1), rb.Counters().missingInvalid, L"mismatched gridW increments missingInvalid");
+			CE::SummaryEntry e{};
+			Assert::IsTrue(CE::SummaryRegistry::Instance().Find(&host, 1u, 1u, &e) && e.missing,
+				L"mismatched gridW publishes missing mark");
+
+			auto pollUntil = [&](auto&& pred) {
+				for (int ms = 0; ms < 2000; ++ms)
+				{
+					rb.Poll(&host);
+					if (pred())
+						return true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				return pred();
+			};
+
+			// (2) NaN blockTex -> ReduceGpuBlocks fails closed (hash 0) -> missingInvalid == 2.
+			rb.Submit(&host, makeOut(2u, nanBlock.t, kGw));
+			pl_gpu_finish(gpu);
+			Assert::IsTrue(pollUntil([&] { return CE::SummaryRegistry::Instance().Find(&host, 2u, 1u, &e); }),
+				L"NaN blockTex readback completes within 2000 ms");
+			Assert::AreEqual(uint64_t(2), rb.Counters().missingInvalid, L"NaN blockTex increments missingInvalid");
+			Assert::IsTrue(CE::SummaryRegistry::Instance().Find(&host, 2u, 1u, &e) && e.missing,
+				L"NaN blockTex publishes missing mark");
+
+			// (3) Positive control (no clear) publishes summary; ClearHost while in flight drops it (SyncGeneration).
+			rb.Submit(&host, makeOut(3u, validBlock.t, kGw));
+			pl_gpu_finish(gpu);
+			Assert::IsTrue(pollUntil([&] { return CE::SummaryRegistry::Instance().Find(&host, 3u, 1u, &e); }),
+				L"control: valid frame readback completes within 2000 ms");
+			Assert::AreEqual(uint64_t(1), rb.Counters().published, L"control: valid frame publishes summary");
+			Assert::IsTrue(CE::SummaryRegistry::Instance().Find(&host, 3u, 1u, &e) && !e.missing && e.summary.frameHash32 != 0u,
+				L"control: published summary is non-missing with non-zero hash");
+
+			rb.Submit(&host, makeOut(4u, validBlock.t, kGw));
+			CE::SummaryRegistry::Instance().ClearHost(&host);
+			pl_gpu_finish(gpu);
+			Assert::IsTrue(pollUntil([&] { return rb.Counters().droppedCleared >= 1u; }),
+				L"ClearHost while in flight completes and increments droppedCleared within 2000 ms");
+			Assert::IsTrue(rb.Counters().droppedCleared >= 1u, L"ClearHost while in flight increments droppedCleared");
+			Assert::IsFalse(CE::SummaryRegistry::Instance().Find(&host, 4u, 1u, &e),
+				L"cleared-era frame is never published into the new era");
+
+			// (4) Exhaust staging with Slots() + 2 deferred unpolled submits -> missingNoStaging; jump seq -> missingLate;
+			// then Flush + finish + Poll reclaims orphaned slots for new published frames.
+			const size_t slots = CE::SummaryReadback::Slots();
+			LedDrive::DeferredCopies::ForThisThread().Arm();
+			for (size_t i = 0; i < slots + 2u; ++i)
+				rb.Submit(&host, makeOut(10u + i, validBlock.t, kGw));
+			Assert::IsTrue(rb.Counters().missingNoStaging >= 1u, L"overflowing staging ring increments missingNoStaging");
+
+			const uint64_t jumpSeq = 10u + uint64_t(slots) * 2u + 2u;
+			rb.Submit(&host, makeOut(jumpSeq, validBlock.t, kGw));
+			rb.Poll(&host);
+			Assert::IsTrue(rb.Counters().missingLate >= 1u, L"jumping seq past Slots() marks pending frames missingLate");
+
+			LedDrive::DeferredCopies::ForThisThread().Flush();
+			pl_gpu_finish(gpu);
+			for (int i = 0; i < 100; ++i)
+			{
+				rb.Poll(&host);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			const uint64_t pubBefore = rb.Counters().published;
+			rb.Submit(&host, makeOut(jumpSeq + 1u, validBlock.t, kGw));
+			pl_gpu_finish(gpu);
+			Assert::IsTrue(pollUntil([&] { return CE::SummaryRegistry::Instance().Find(&host, jumpSeq + 1u, 1u, &e); }),
+				L"recovered readback completes within 2000 ms");
+			Assert::AreEqual(pubBefore + 1u, rb.Counters().published,
+				L"orphaned slots reclaimed via EvictReadyOlderThan so subsequent frame publishes");
+			Assert::IsTrue(CE::SummaryRegistry::Instance().Find(&host, jumpSeq + 1u, 1u, &e) && !e.missing && e.summary.frameHash32 != 0u,
+				L"recovered readback publishes valid summary");
+			AssertCleanLibplaceboLog(plLog);
+		}
 	};
 
 	// LN-2 on the CPU (no device): ExtractP11BandTextures on handles no kernel ever recorded.
 	TEST_CLASS(LaneRegionBandsRegistryTests)
 	{
 	public:
+		// (d) The pass GLSL is pinned (FNV-1a 64 over header, newline, body). Pure CPU; moved out of the GpuWarp class.
+		TEST_METHOD(PassFingerprintIsPinned)
+		{
+			constexpr uint64_t kPinned = 0x75043EEA311B17A7ull;
+			static_assert(kPinned != 0ull, "kPinned must be pinned");
+			const uint64_t fp = RegionStatsKernel::PassFingerprint();
+			char msg[120];
+			snprintf(msg, sizeof(msg), "P11_KERNEL_FINGERPRINT 0x%016llXull\n", static_cast<unsigned long long>(fp));
+			Logger::WriteMessage(msg);
+			Assert::IsTrue(RegionStatsKernel::HeaderGlsl().find("floor(texelFetch(re_src, q, 0).x * 65535.0 + 0.5) / 64.0") != std::string::npos,
+				L"the tap header decodes exact codes");
+			Assert::IsTrue(RegionStatsKernel::BodyGlsl().find("re_bands, blk, 0).zwyx") != std::string::npos &&
+				RegionStatsKernel::BodyGlsl().find("re_s5") != std::string::npos, L"the tap body swizzles the bands and writes aux");
+			Assert::AreEqual(kPinned, fp, L"the P11 pass GLSL changed: re-pin deliberately");
+		}
+
 		// Old behaviour that fails it: LookupSlotHasBands defaults to true for an unrecorded handle.
 		// Negative control: an s2 with fewer than 3 components is refused by the extraction itself (null, no bands) on every
 		// version, so a false from the registry is told apart from a refused extraction (the first assertion shows extraction ran).

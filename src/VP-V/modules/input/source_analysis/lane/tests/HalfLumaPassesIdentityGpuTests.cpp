@@ -177,6 +177,25 @@ if (q.x < size.x && q.y < size.y)
 			u.ptr = const_cast<float*>(texels.data());
 			Assert::IsTrue(pl_tex_upload(gpu, &u), L"upload failed");
 		}
+
+		struct ScopedPlDispatch
+		{
+			pl_dispatch dispatch = nullptr;
+			explicit ScopedPlDispatch(pl_dispatch d) : dispatch(d) {}
+			~ScopedPlDispatch() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+			ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+			ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+		};
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		};
 	}
 
 	TEST_CLASS(HalfLumaPassesIdentityGpuTests)
@@ -185,14 +204,15 @@ if (q.x < size.x && q.y < size.y)
 		// The matcher's half-resolution luma (old 2x2 loop vs vpu_half_luma), odd and even source sizes (the odd ones clamp the
 		// last tap), two code scales.
 		BEGIN_TEST_METHOD_ATTRIBUTE(MatcherHalfLumaOldEqualsUnit)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(MatcherHalfLumaOldEqualsUnit)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			pl_fmt r32 = FloatFormat(gpu, 1), rgba32 = FloatFormat(gpu, 4);
 			Assert::IsTrue(r32 && rgba32, L"no 32-bit float storage format");
 			const int sizes[][2] = { { 64, 48 }, { 65, 49 }, { 33, 32 }, { 32, 33 }, { 7, 5 }, { 2, 2 }, { 1, 1 } };
@@ -203,8 +223,12 @@ if (q.x < size.x && q.y < size.y)
 				for (float codes : scales)
 				{
 					const int w = s[0], h = s[1], hw = (w + 1) / 2, hh = (h + 1) / 2;
-					pl_tex src = MakeTex(gpu, r32, w, h);
-					pl_tex oldOut = MakeTex(gpu, rgba32, hw, hh), newOut = MakeTex(gpu, rgba32, hw, hh);
+					ScopedPlTex srcGuard(gpu, MakeTex(gpu, r32, w, h));
+					pl_tex src = srcGuard.tex;
+					ScopedPlTex oldOutGuard(gpu, MakeTex(gpu, rgba32, hw, hh));
+					pl_tex oldOut = oldOutGuard.tex;
+					ScopedPlTex newOutGuard(gpu, MakeTex(gpu, rgba32, hw, hh));
+					pl_tex newOut = newOutGuard.tex;
 					const std::vector<float> in = Texels(w, h, 1, ++seed);
 					Upload(gpu, src, in);
 					Assert::IsTrue(Run(dispatch, "", kOldMatcherBody, src, oldOut, "codes", false, &codes), L"old pass");
@@ -228,24 +252,21 @@ if (q.x < size.x && q.y < size.y)
 									(L"matcher half luma off the unit's mean at " + at + L" sample " + std::to_wstring(x) + L"," +
 										std::to_wstring(y)).c_str());
 						}
-					pl_tex_destroy(gpu, &src);
-					pl_tex_destroy(gpu, &oldOut);
-					pl_tex_destroy(gpu, &newOut);
 				}
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// The adaptive upscaler's doubler-to-source halving (old 4-channel loop vs vpu_half_luma_rgba_at): even and odd
 		// doubler sizes, crop origin 0 (low clamp side), mid-texture, and ones that force the high clamp, four channels.
 		BEGIN_TEST_METHOD_ATTRIBUTE(DoublerHalveOldEqualsUnit)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DoublerHalveOldEqualsUnit)
 		{
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			pl_fmt rgba32 = FloatFormat(gpu, 4);
 			Assert::IsTrue(rgba32 != nullptr, L"no 32-bit float storage format");
 			const int sizes[][2] = { { 64, 48 }, { 65, 49 }, { 33, 17 }, { 9, 7 } };
@@ -257,8 +278,12 @@ if (q.x < size.x && q.y < size.y)
 				{
 					const int w = s[0], h = s[1];
 					const int lw = (w + 1) / 2 + 1, lh = (h + 1) / 2 + 1;   // a little past the texture: the high clamp
-					pl_tex src = MakeTex(gpu, rgba32, w, h);
-					pl_tex oldOut = MakeTex(gpu, rgba32, lw, lh), newOut = MakeTex(gpu, rgba32, lw, lh);
+					ScopedPlTex srcGuard(gpu, MakeTex(gpu, rgba32, w, h));
+					pl_tex src = srcGuard.tex;
+					ScopedPlTex oldOutGuard(gpu, MakeTex(gpu, rgba32, lw, lh));
+					pl_tex oldOut = oldOutGuard.tex;
+					ScopedPlTex newOutGuard(gpu, MakeTex(gpu, rgba32, lw, lh));
+					pl_tex newOut = newOutGuard.tex;
 					const std::vector<float> in = Texels(w, h, 4, ++seed);
 					Upload(gpu, src, in);
 					Assert::IsTrue(Run(dispatch, "", kOldHalveBody, src, oldOut, "origin", true, o), L"old pass");
@@ -288,11 +313,7 @@ if (q.x < size.x && q.y < size.y)
 										std::to_wstring(y) + L" channel " + std::to_wstring(c)).c_str());
 							}
 						}
-					pl_tex_destroy(gpu, &src);
-					pl_tex_destroy(gpu, &oldOut);
-					pl_tex_destroy(gpu, &newOut);
 				}
-			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

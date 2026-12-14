@@ -30,8 +30,28 @@ namespace VideoProcessorTest
 	public:
 		// LS-IN-CAP item 1 (IN-A-05): the harness drives the PRODUCTION entry, SourceUnpack::UnpackToTarget (the one the
 		// P13 owner fill calls), into a caller-owned host-readable R16 plane; the SourceUnpackGpu class is not used here.
+		struct PlTexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			PlTexGuard(const PlTexGuard&) = delete;
+			PlTexGuard& operator=(const PlTexGuard&) = delete;
+			PlTexGuard(pl_gpu g = nullptr, pl_tex t = nullptr) : gpu(g), tex(t) {}
+		};
+
+		struct PlDispatchGuard
+		{
+			pl_dispatch dispatch = nullptr;
+			~PlDispatchGuard() { pl_dispatch_destroy(&dispatch); }
+			PlDispatchGuard(const PlDispatchGuard&) = delete;
+			PlDispatchGuard& operator=(const PlDispatchGuard&) = delete;
+			explicit PlDispatchGuard(pl_dispatch d = nullptr) : dispatch(d) {}
+		};
+
 		struct Harness
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			pl_dispatch dispatch = nullptr;
 			pl_tex plane = nullptr;
@@ -44,10 +64,12 @@ namespace VideoProcessorTest
 			{
 				if (!fixture.Create())
 					return false;
+				fixture.CaptureLog(&log);
 				gpu = fixture.Gpu();
 				dispatch = pl_dispatch_create(fixture.Log(), gpu);
 				return dispatch != nullptr;
 			}
+			void AssertCleanLog() const { AssertCleanLibplaceboLog(log); }
 			~Harness()
 			{
 				if (gpu)
@@ -114,17 +136,16 @@ namespace VideoProcessorTest
 				rp.format = rgba8;
 				rp.sampleable = true;
 				rp.host_writable = true;
-				pl_tex early = pl_tex_create(gpu, &rp);
-				Assert::IsNotNull(early);
+				PlTexGuard early(gpu, pl_tex_create(gpu, &rp));
+				Assert::IsNotNull(early.tex);
 				pl_tex_transfer_params up{};
-				up.tex = early;
+				up.tex = early.tex;
 				up.ptr = const_cast<uint8_t*>(raw.data());
 				up.row_pitch = request.rowBytes;
 				Assert::IsTrue(pl_tex_upload(gpu, &up));
-				Assert::IsTrue(Unpack(request, nullptr, early),
+				Assert::IsTrue(Unpack(request, nullptr, early.tex),
 					(L"early route: " + ExtendedRangeGpuProbe::ToWide(LastError())).c_str());
 				check(Download(), L"early route");
-				pl_tex_destroy(gpu, &early);
 			}
 		};
 
@@ -188,6 +209,7 @@ namespace VideoProcessorTest
 					}
 				}
 			Assert::IsTrue(ran > 40);
+			h.AssertCleanLog();
 		}
 
 		// Independent ITU-R BT.2100 12-bit narrow-range integer law (studio black 256, excursion 3504, full-range white 4095).
@@ -293,6 +315,7 @@ namespace VideoProcessorTest
 						++ran;
 					}
 			Assert::AreEqual(12, ran);
+			h.AssertCleanLog();
 		}
 
 		// One yuv case against the CPU decode (the same compare as YuvPackingsMatchTheCpuLumaDecode, used by the 4K / 8K cases).
@@ -346,6 +369,7 @@ namespace VideoProcessorTest
 			RunYuvCase(h, VideoFrameEncoding::V210, AnalysisLumaFormat::NativeYuv422, SourceUnpack::Packing::V210, 3840, 2160, 8);
 			RunYuvCase(h, VideoFrameEncoding::UYVY, AnalysisLumaFormat::NativeYuv422, SourceUnpack::Packing::Uyvy8, 3840, 2160, 8);
 			RunYuvCase(h, VideoFrameEncoding::HDYC, AnalysisLumaFormat::NativeYuv422, SourceUnpack::Packing::Uyvy8, 3840, 2160, 8);
+			h.AssertCleanLog();
 		}
 
 		// One 8K case (v210: the most involved field mapping; 7680 is a whole number of six-pixel groups).
@@ -354,6 +378,7 @@ namespace VideoProcessorTest
 			Harness h;
 			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
 			RunYuvCase(h, VideoFrameEncoding::V210, AnalysisLumaFormat::NativeYuv422, SourceUnpack::Packing::V210, 7680, 4320, 0);
+			h.AssertCleanLog();
 		}
 
 		// One 4K DV tunnel case per range: arbitrary frame bytes, every pixel against the tap law.
@@ -390,6 +415,7 @@ namespace VideoProcessorTest
 						}
 				});
 			}
+			h.AssertCleanLog();
 		}
 
 		TEST_METHOD(RefusalsNameTheirCauseAndKeepSourceBits)
@@ -510,15 +536,15 @@ namespace VideoProcessorTest
 					tp.h = dim[1];
 					tp.format = rgba8;
 					tp.sampleable = true;
-					pl_tex badUploaded = pl_tex_create(h.gpu, &tp);
-					Assert::IsNotNull(badUploaded);
-					const bool ok = h.Unpack(validReq, nullptr, badUploaded);
-					pl_tex_destroy(h.gpu, &badUploaded);
+					PlTexGuard badUploaded(h.gpu, pl_tex_create(h.gpu, &tp));
+					Assert::IsNotNull(badUploaded.tex);
+					const bool ok = h.Unpack(validReq, nullptr, badUploaded.tex);
 					Assert::IsFalse(ok, L"mismatched uploaded texture dimensions must fail UnpackToTarget");
 					Assert::IsTrue(h.LastCause() == Cause::UploadedSizeDiffers);
 					Assert::IsFalse(h.LastError().empty());
 				}
 			}
+			h.AssertCleanLog();
 		}
 
 		// One luma sample decoded from the format definitions (never from the kernel's GLSL), MSB-aligned in 16 bits:
@@ -565,7 +591,8 @@ namespace VideoProcessorTest
 		{
 			Harness h;
 			Assert::IsTrue(h.Init(), L"Could not create the libplacebo test device");
-			pl_dispatch dispatch = pl_dispatch_create(h.fixture.Log(), h.gpu);
+			PlDispatchGuard dispatchGuard(pl_dispatch_create(h.fixture.Log(), h.gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch, L"caller pl_dispatch");
 			pl_fmt r16 = pl_find_fmt(h.gpu, PL_FMT_UNORM, 1, 16, 16,
 				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
@@ -581,7 +608,8 @@ namespace VideoProcessorTest
 			dstParams.sampleable = true;
 			dstParams.storable = true;
 			dstParams.host_readable = true;
-			pl_tex callerDst = pl_tex_create(h.gpu, &dstParams);
+			PlTexGuard callerDstGuard(h.gpu, pl_tex_create(h.gpu, &dstParams));
+			pl_tex callerDst = callerDstGuard.tex;
 			Assert::IsNotNull(callerDst);
 			const pl_tex originalDstPtr = callerDst;
 
@@ -624,10 +652,10 @@ namespace VideoProcessorTest
 				rp.format = rgba8;
 				rp.sampleable = true;
 				rp.host_writable = true;
-				pl_tex early = pl_tex_create(h.gpu, &rp);
-				Assert::IsNotNull(early);
+				PlTexGuard early(h.gpu, pl_tex_create(h.gpu, &rp));
+				Assert::IsNotNull(early.tex);
 				pl_tex_transfer_params up{};
-				up.tex = early;
+				up.tex = early.tex;
 				up.ptr = raw.data();
 				up.row_pitch = req.rowBytes;
 				Assert::IsTrue(pl_tex_upload(h.gpu, &up));
@@ -641,7 +669,7 @@ namespace VideoProcessorTest
 
 				SourceUnpack::Cause cause = SourceUnpack::Cause::Count;
 				std::string err = "stale";
-				Assert::IsTrue(SourceUnpack::UnpackToTarget(h.gpu, dispatch, req, nullptr, early, callerDst, &cause, &err));
+				Assert::IsTrue(SourceUnpack::UnpackToTarget(h.gpu, dispatch, req, nullptr, early.tex, callerDst, &cause, &err));
 				Assert::IsTrue(cause == SourceUnpack::Cause::None);
 				Assert::IsTrue(err.empty());
 				Assert::IsTrue(callerDst == originalDstPtr, L"caller-owned target texture handle untouched");
@@ -654,8 +682,6 @@ namespace VideoProcessorTest
 				Assert::AreEqual(refSamples.size(), gotSamples.size());
 				Assert::AreEqual(0, std::memcmp(refSamples.data(), gotSamples.data(), gotSamples.size() * sizeof(uint16_t)),
 					L"UnpackToTarget matches the independent format decode bit-for-bit");
-
-				pl_tex_destroy(h.gpu, &early);
 			}
 
 			// Negative controls on the exact same UnpackToTarget entry point:
@@ -669,24 +695,22 @@ namespace VideoProcessorTest
 			// (1) Non-storable target texture -> Cause::OutputCreateFailed.
 			pl_tex_params nonStorableParams = dstParams;
 			nonStorableParams.storable = false;
-			pl_tex nonStorableDst = pl_tex_create(h.gpu, &nonStorableParams);
-			Assert::IsNotNull(nonStorableDst);
+			PlTexGuard nonStorableDst(h.gpu, pl_tex_create(h.gpu, &nonStorableParams));
+			Assert::IsNotNull(nonStorableDst.tex);
 			SourceUnpack::Cause badCause = SourceUnpack::Cause::None;
 			std::string badErr;
-			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, nonStorableDst, &badCause, &badErr));
+			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, nonStorableDst.tex, &badCause, &badErr));
 			Assert::IsTrue(badCause == SourceUnpack::Cause::OutputCreateFailed, L"negative control: non-storable target refused");
 			Assert::IsFalse(badErr.empty());
-			pl_tex_destroy(h.gpu, &nonStorableDst);
 
 			// (2) Wrong-size target texture -> Cause::OutputCreateFailed.
 			pl_tex_params wrongSizeParams = dstParams;
 			wrongSizeParams.w = w - 2;
-			pl_tex wrongSizeDst = pl_tex_create(h.gpu, &wrongSizeParams);
-			Assert::IsNotNull(wrongSizeDst);
+			PlTexGuard wrongSizeDst(h.gpu, pl_tex_create(h.gpu, &wrongSizeParams));
+			Assert::IsNotNull(wrongSizeDst.tex);
 			badCause = SourceUnpack::Cause::None;
-			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, wrongSizeDst, &badCause, &badErr));
+			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, validReq, rawBytes.data(), nullptr, wrongSizeDst.tex, &badCause, &badErr));
 			Assert::IsTrue(badCause == SourceUnpack::Cause::OutputCreateFailed, L"negative control: mismatched target dimensions refused");
-			pl_tex_destroy(h.gpu, &wrongSizeDst);
 
 			// (3) Full-range YUV -> Cause::FullRangeYuv.
 			SourceUnpack::Request fullYuvReq = validReq;
@@ -694,9 +718,7 @@ namespace VideoProcessorTest
 			badCause = SourceUnpack::Cause::None;
 			Assert::IsFalse(SourceUnpack::UnpackToTarget(h.gpu, dispatch, fullYuvReq, rawBytes.data(), nullptr, callerDst, &badCause, &badErr));
 			Assert::IsTrue(badCause == SourceUnpack::Cause::FullRangeYuv, L"negative control: full-range YUV refused");
-
-			pl_tex_destroy(h.gpu, &callerDst);
-			pl_dispatch_destroy(&dispatch);
+			h.AssertCleanLog();
 		}
 
 		// LS-IN-CAP item 1 (IN-A-05). Contract (ls-in-cap-spec.md 1): the production UnpackToTarget keeps ONE 4096-entry DV
@@ -789,6 +811,7 @@ namespace VideoProcessorTest
 			Assert::IsTrue(h.Download() == cold, L"the re-created table gives the cold output");
 			Assert::IsTrue(h.Unpack(req, raw.data(), nullptr), ExtendedRangeGpuProbe::ToWide(h.LastError()).c_str());
 			Assert::AreEqual<uint64_t>(1, SourceUnpack::RangeTableCreations() - beforeCold, L"and the call after it reuses it");
+			h.AssertCleanLog();
 		}
 
 		// W5-SEAL-FIX (M-01): full-range DV tunnel unpacked by Case (ii) Capture::FillSourcePlane produces studio-limited
@@ -799,8 +822,10 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DvTunnelFullRangeFillSourcePlaneReportsLimitedLevelsAndFalseFullRange)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"WARP D3D11 + libplacebo test device");
+			fixture.CaptureLog(&plLog);
 
 			const int w = 64, hgt = 32;
 			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::DvTunnel, w);
@@ -904,6 +929,7 @@ namespace VideoProcessorTest
 				L"M-01: DV_FULL_BODY outputs studio-limited R16 codes so repr.levels must be PL_COLOR_LEVELS_LIMITED");
 			Assert::IsFalse(facts->fullRange,
 				L"M-01: DV_FULL_BODY outputs limited-range codes so fullRange must be false (accepted by SetP13Lookup)");
+			AssertCleanLibplaceboLog(plLog);
 		}
 		// P13 Packed & Native RGB (r210, R10b, R10l, R12B, R12L, ARGB, BGRA) bit-exact WARP luma (R16) & chroma (RG16)
 		// verification against independent 64-bit integer ITU-R BT.709 / BT.2020 / BT.601 studio & full-range laws,
@@ -1234,6 +1260,7 @@ namespace VideoProcessorTest
 			badR12.height = 16;
 			badR12.rowBytes = 512;
 			Assert::IsTrue(SourceUnpack::Validate(badR12) == SourceUnpack::Cause::BadGeometry);
+			h.AssertCleanLog();
 		}
 
 		// Demand-gated RG16 YUV chroma unpack (P010, P210, NV12, P016, V210, UYVY) bit-exact WARP verification +
@@ -1409,6 +1436,7 @@ namespace VideoProcessorTest
 			std::string shortErr;
 			Assert::IsFalse(SourceUnpack::UnpackChromaToTarget(h.gpu, dispatch, p010Req, nullptr, shortPair.a, shortPair.b, &shortCause, &shortErr));
 			Assert::IsTrue(shortCause == SourceUnpack::Cause::UploadedSizeDiffers);
+			h.AssertCleanLog();
 		}
 	};
 }

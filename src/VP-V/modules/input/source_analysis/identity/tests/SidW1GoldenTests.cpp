@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -56,6 +57,22 @@ namespace Tests
 				s += k[p.bytes[i] & 15];
 			}
 			return s;
+		}
+
+		// AUD02-T01 Option (a): project a current v2 SourceGeometry::Packed record (388 bytes, header version 2,
+		// trailing bit-depth forensic fields at bytes 379..387) onto the W1 (bfd055d1f) v1 379-byte wire layout
+		// (header version 1, total length 379 = 0x017b, zero-padded bytes 379..511) so W1 geometry behavioral
+		// equivalence is verified byte-for-byte against the authentic bfd055d1f-recorded golden traces.
+		inline G::Packed ProjectPackedToW1V1(const G::Packed& v2)
+		{
+			constexpr size_t kW1V1Bytes = 379u; // 8-byte header + 371-byte W1 v1 geometry payload
+			G::Packed out = v2;
+			out.bytes[0] = 1u;                                             // W1 unitVersion = 1
+			out.bytes[1] = static_cast<uint8_t>(G::kMagic);                // kMagic = 0x47
+			out.bytes[2] = static_cast<uint8_t>(kW1V1Bytes & 0xFFu);       // lengthBytes low byte (0x7b)
+			out.bytes[3] = static_cast<uint8_t>((kW1V1Bytes >> 8) & 0xFFu);// lengthBytes high byte (0x01)
+			std::memset(out.bytes + kW1V1Bytes, 0, sizeof(out.bytes) - kW1V1Bytes);
+			return out;
 		}
 
 		// n x m bilinear upscale of a fixture plane to w x h, quantised to `step` codes.
@@ -163,7 +180,7 @@ namespace Tests
 				ChainFx::Feed(est, planes[shots[static_cast<size_t>(shot)].plane], seq, t);
 				G::Record rec;
 				if (est.Held().ReadLatest(0, rec))
-					o << "R" << seq << ',' << Hex(G::Pack(rec)) << '\n';
+					o << "R" << seq << ',' << Hex(ProjectPackedToW1V1(G::Pack(rec))) << '\n';
 				o << "S" << est.StatusLine() << '\n';
 			}
 			const C::EstimatorCounters c = est.GetCounters();
@@ -317,13 +334,21 @@ namespace Tests
 			Assert::Fail(std::wstring(msg.begin(), msg.end()).c_str());
 		}
 
-		// Byte comparison with the first difference logged.
-		inline void AssertSameTrace(const std::string& golden, const std::string& trace, const wchar_t* what)
+		inline bool TracesEqual(const std::string& golden, const std::string& trace, size_t* firstDiffOut = nullptr)
 		{
 			size_t firstDiff = 0;
 			while (firstDiff < golden.size() && firstDiff < trace.size() && golden[firstDiff] == trace[firstDiff])
 				++firstDiff;
-			if (firstDiff != golden.size() || golden.size() != trace.size())
+			if (firstDiffOut != nullptr)
+				*firstDiffOut = firstDiff;
+			return firstDiff == golden.size() && golden.size() == trace.size();
+		}
+
+		// Byte comparison with the first difference logged.
+		inline void AssertSameTrace(const std::string& golden, const std::string& trace, const wchar_t* what)
+		{
+			size_t firstDiff = 0;
+			if (!TracesEqual(golden, trace, &firstDiff))
 			{
 				const size_t from = firstDiff > 80 ? firstDiff - 80 : 0;
 				Logger::WriteMessage(("first difference at byte " + std::to_string(firstDiff) + "\nW1 : " + golden.substr(from, 240) +
@@ -427,6 +452,35 @@ namespace Tests
 			Assert::AreEqual(rows, s.statusRows, L"the default golden holds one status row per estimator frame (4 planes x 6 s at 0.25 s)");
 			Assert::AreEqual(0, s.confidentRows, L"the default (acquisition-only) recording has no confident row");
 			Assert::IsTrue(s.confident2xRows < SidW1Golden::MinConfident2xRows(), L"so it would fail the latch golden's bar");
+		}
+
+		// AUD02-T01 negative control: a 1-row perturbation (or truncation) of the W1 golden trace must be
+		// deterministically detected and rejected by the byte-level comparator backing AssertSameTrace.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MutatedTraceNegativeControlIsRejectedByTraceComparison)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MutatedTraceNegativeControlIsRejectedByTraceComparison)
+		{
+			std::string golden;
+			Assert::IsTrue(SidW1Golden::ReadGolden(SidW1Golden::GoldenPath(), golden), L"default golden present");
+			Assert::IsTrue(SidW1Golden::TracesEqual(golden, golden), L"identical golden trace matches itself");
+
+			const size_t r1Pos = golden.find("R1,");
+			Assert::IsTrue(r1Pos != std::string::npos && r1Pos + 20 < golden.size(), L"golden contains R1 packed record row");
+			const size_t mutatePos = r1Pos + 19; // inside the projected W1 v1 geometry payload
+			std::string mutated = golden;
+			mutated[mutatePos] = (mutated[mutatePos] == '0') ? '1' : '0';
+
+			size_t firstDiff = 0;
+			Assert::IsFalse(SidW1Golden::TracesEqual(golden, mutated, &firstDiff),
+				L"1-row mutated trace must be rejected by TracesEqual / AssertSameTrace");
+			Assert::AreEqual(mutatePos, firstDiff, L"firstDiff must pinpoint the exact mutated byte offset");
+
+			std::string truncated = golden.substr(0, golden.size() - 1);
+			size_t truncDiff = 0;
+			Assert::IsFalse(SidW1Golden::TracesEqual(golden, truncated, &truncDiff),
+				L"truncated trace must be rejected by TracesEqual / AssertSameTrace");
+			Assert::AreEqual(truncated.size(), truncDiff);
 		}
 	};
 }

@@ -14,6 +14,7 @@
 #include <VP-V/modules/motion/estimation/MotionValidity.h>
 
 #include <atomic>
+#include <chrono>
 #include <string>
 #include <thread>
 #include <vector>
@@ -97,30 +98,45 @@ namespace Tests
 			Shadow s;
 			const uint64_t kFinal = 1000000;
 			std::atomic<bool> go(false);
+			std::atomic<bool> writerDone(false);
 			std::atomic<int> violations(0);
 			std::atomic<uint64_t> seen(0);
 			std::thread writer([&]() {
-				while (!go.load())
+				while (!go.load(std::memory_order_acquire))
 					std::this_thread::yield();
 				for (uint64_t i = 1; i <= kFinal; ++i)
 					s.NoteEnqueued(i);
+				writerDone.store(true, std::memory_order_release);
 			});
+			struct ScopedThreadJoin
+			{
+				std::atomic<bool>& goFlag;
+				std::thread& th;
+				~ScopedThreadJoin()
+				{
+					goFlag.store(true, std::memory_order_release);
+					if (th.joinable()) th.join();
+				}
+			} writerGuard{ go, writer };
 			std::thread reader([&]() {
-				while (!go.load())
+				while (!go.load(std::memory_order_acquire))
 					std::this_thread::yield();
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 				uint64_t last = 0;
 				for (;;) {
 					const uint64_t v = s.PulldownCursorSeq();
 					if (v < last)
 						violations.fetch_add(1);
 					last = v;
-					if (v == kFinal)
+					if (v == kFinal || (writerDone.load(std::memory_order_acquire) && s.PulldownCursorSeq() == last) ||
+						std::chrono::steady_clock::now() >= deadline)
 						break;
 					std::this_thread::yield();
 				}
 				seen.store(last);
 			});
-			go.store(true);
+			ScopedThreadJoin readerGuard{ go, reader };
+			go.store(true, std::memory_order_release);
 			writer.join();
 			reader.join();
 			Assert::AreEqual(0, violations.load());
@@ -456,6 +472,12 @@ namespace Tests
 				motion.Bind(first);   // bound to the first era and never rebound here
 				const int kSlips = 20, kSettings = 20;
 				std::atomic<int> go(0);
+				struct ScopedGoJoin
+				{
+					std::atomic<int>& flag;
+					std::thread& th;
+					~ScopedGoJoin() { flag.store(1); if (th.joinable()) th.join(); }
+				};
 				std::thread stale([&] {
 					while (go.load() == 0) std::this_thread::yield();
 					for (int i = 0; i < kSlips; i += 2) {
@@ -463,6 +485,7 @@ namespace Tests
 						std::this_thread::yield();
 					}
 				});
+				ScopedGoJoin staleGuard{ go, stale };
 				std::thread fresh([&] {
 					while (go.load() == 0) std::this_thread::yield();
 					for (int i = 1; i < kSlips; i += 2) {
@@ -470,6 +493,7 @@ namespace Tests
 						std::this_thread::yield();
 					}
 				});
+				ScopedGoJoin freshGuard{ go, fresh };
 				std::thread settings([&] {
 					while (go.load() == 0) std::this_thread::yield();
 					for (int i = 0; i < kSettings; ++i) {
@@ -477,6 +501,7 @@ namespace Tests
 						std::this_thread::yield();
 					}
 				});
+				ScopedGoJoin settingsGuard{ go, settings };
 				go.store(1);
 				const size_t sizes[] = { 32, 64, 128, 256 };
 				for (size_t n : sizes) {
@@ -514,6 +539,12 @@ namespace Tests
 					shadow.OnEnqueue(Facts(f, 1, ++counter), 1.0, 0.04 * double(f));
 				first->SealAndObserve(2);   // 3..10 queued
 				std::atomic<int> go(0);
+				struct ScopedGoJoin
+				{
+					std::atomic<int>& flag;
+					std::thread& th;
+					~ScopedGoJoin() { flag.store(1); if (th.joinable()) th.join(); }
+				};
 				std::thread enqueue([&] {
 					while (go.load() == 0) std::this_thread::yield();
 					uint64_t c = counter;
@@ -523,6 +554,7 @@ namespace Tests
 						shadow.OnEnqueue(Facts(f, 1, c, gap), 1.0, 0.04 * double(f));
 					}
 				});
+				ScopedGoJoin enqueueGuard{ go, enqueue };
 				go.store(1);
 				const size_t sizes[] = { 32, 64, 128, 256, 512 };
 				for (size_t n : sizes) {

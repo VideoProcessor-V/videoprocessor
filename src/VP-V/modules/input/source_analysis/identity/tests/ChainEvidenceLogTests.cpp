@@ -538,5 +538,93 @@ namespace Tests
 			env.log->Close(1000000, "end");
 			Assert::IsTrue(env.Jsonl().find("\"disagree\":true") != std::string::npos, L"the segment row flags it");
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnDiscontinuityPurgesPreSeekRingAndFramesAndResetsBackwardSeekAggClock)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnDiscontinuityPurgesPreSeekRingAndFramesAndResetsBackwardSeekAggClock)
+		{
+			C::EvidenceLogSettings s;
+			s.triggerGapMs = 0.0;
+			s.maxPerDay = 100;
+			s.coverageTarget = 0;
+
+			auto makeFrame = [](uint64_t seq, const std::shared_ptr<std::vector<uint16_t>>& plane) {
+				C::FrameRef f;
+				f.keepAlive = plane;
+				f.luma = plane->data();
+				f.width = 8;
+				f.height = 4;
+				f.strideSamples = 8;
+				f.msbShift = 6;
+				f.seq = seq;
+				return f;
+			};
+
+			std::shared_ptr<std::vector<uint16_t>> plane = std::make_shared<std::vector<uint16_t>>(8u * 4u, static_cast<uint16_t>(123));
+
+			auto runScenario = [&](bool callDiscontinuity, Env& env) {
+				env.clk.Set(1000.0);
+				C::FrameRef f100 = makeFrame(100u, plane);
+				env.log->OnEvaluation(MakeEval(100u, 100.0), &f100);
+
+				env.clk.Set(2000.0);
+				C::FrameRef f111 = makeFrame(111u, plane);
+				env.log->OnEvaluation(MakeEval(111u, 111.0), &f111);
+
+				if (callDiscontinuity)
+					env.log->OnDiscontinuity(111500000, "backward seek");
+
+				env.clk.Set(3000.0);
+				C::LogEval e200 = MakeEval(200u, 5.0);
+				SetDisagree(e200);
+				C::FrameRef f200 = makeFrame(200u, plane);
+				env.log->OnEvaluation(e200, &f200);
+
+				env.clk.Set(4000.0);
+				C::FrameRef f201 = makeFrame(201u, plane);
+				env.log->OnEvaluation(MakeEval(201u, 16.0), &f201);
+			};
+
+			Env envDisc(s, C::EvidenceLevel::Frames);
+			runScenario(true, envDisc);
+
+			const std::string rowsDisc = envDisc.Jsonl();
+			Assert::IsTrue(rowsDisc.find("\"end\":\"discontinuity: backward seek\"") != std::string::npos,
+				L"OnDiscontinuity closes active segment with discontinuity cause");
+			Assert::AreEqual(2, Count(rowsDisc, "\"t\":\"agg\""),
+				L"Backward-seek agg clock reset emits a second agg row at t = 16 s");
+
+			const std::string dumpNameDisc = envDisc.fs->FirstWithSuffix(kFolder, ".sidl");
+			Assert::IsFalse(dumpNameDisc.empty());
+			std::string hdrDisc;
+			std::vector<C::LineSnapshot> snapsDisc;
+			Assert::IsTrue(C::ParseDump(envDisc.fs->Get(kFolder, dumpNameDisc), hdrDisc, snapsDisc));
+			Assert::AreEqual<size_t>(1u, snapsDisc.size(), L"Ring purged on discontinuity: only post-seek seq 200 is dumped");
+			Assert::AreEqual<uint64_t>(200u, snapsDisc[0].seq);
+			Assert::AreEqual<size_t>(1u, envDisc.fs->CountWithSuffix(kFolder, ".u16"),
+				L"Pre-seek frames_ purged on discontinuity: only post-seek frame 200 is written");
+
+			// Rule 3 negative control: twin Env without OnDiscontinuity bundles 100, 111, 200 and suppresses post-seek agg.
+			Env envNoDisc(s, C::EvidenceLevel::Frames);
+			runScenario(false, envNoDisc);
+
+			const std::string rowsNoDisc = envNoDisc.Jsonl();
+			Assert::IsTrue(rowsNoDisc.find("discontinuity: backward seek") == std::string::npos);
+			Assert::AreEqual(1, Count(rowsNoDisc, "\"t\":\"agg\""),
+				L"Without OnDiscontinuity, backward seek (16 s < 111 s) suppresses post-seek agg");
+
+			const std::string dumpNameNoDisc = envNoDisc.fs->FirstWithSuffix(kFolder, ".sidl");
+			Assert::IsFalse(dumpNameNoDisc.empty());
+			std::string hdrNoDisc;
+			std::vector<C::LineSnapshot> snapsNoDisc;
+			Assert::IsTrue(C::ParseDump(envNoDisc.fs->Get(kFolder, dumpNameNoDisc), hdrNoDisc, snapsNoDisc));
+			Assert::AreEqual<size_t>(3u, snapsNoDisc.size(), L"Without OnDiscontinuity, ring retains pre-seek 100, 111 + 200");
+			Assert::AreEqual<uint64_t>(100u, snapsNoDisc[0].seq);
+			Assert::AreEqual<uint64_t>(111u, snapsNoDisc[1].seq);
+			Assert::AreEqual<uint64_t>(200u, snapsNoDisc[2].seq);
+			Assert::AreEqual<size_t>(3u, envNoDisc.fs->CountWithSuffix(kFolder, ".u16"),
+				L"Without OnDiscontinuity, frames_ retains pre-seek frames alongside seq 200");
+		}
 	};
 }

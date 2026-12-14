@@ -187,6 +187,35 @@ namespace Tests
 			}
 			AbrStepDetector d;
 			Assert::IsTrue(Run(d, v).empty());
+
+			// AUD02-T15: Sustained (12 samples = 3.0 s >= postWindowUs), low-MAD step plateau isolating fade and blank gates
+			// individually, paired with the exact same sample vector with gates cleared (positive control firing Drop + Rise).
+			Lcg gp(3301u);
+			std::vector<QualitySample> base;
+			for (int i = 0; i < 120; ++i)
+			{
+				const double q = (i >= 40 && i < 52) ? (0.35 + gp.Noise(0.01)) : (0.85 + gp.Noise(0.01));
+				QualitySample s = Sample(i, q);
+				s.apl = 0.50;
+				s.fade = false;
+				s.blank = false;
+				base.push_back(s);
+			}
+
+			std::vector<QualitySample> fadeOnly = base;
+			std::vector<QualitySample> blankOnly = base;
+			for (int i = 40; i < 52; ++i)
+			{
+				fadeOnly[static_cast<size_t>(i)].fade = true;
+				blankOnly[static_cast<size_t>(i)].blank = true;
+			}
+
+			AbrStepDetector dFade, dBlank, dCtrl;
+			Assert::IsTrue(Run(dFade, fadeOnly).empty(), L"Isolated fade gate must suppress sustained low-MAD plateau");
+			Assert::IsTrue(Run(dBlank, blankOnly).empty(), L"Isolated blank gate must suppress sustained low-MAD plateau");
+			const std::vector<AbrEvent> ctrl = Run(dCtrl, base);
+			Assert::AreEqual<size_t>(2u, ctrl.size(), L"Same-input positive control must fire Drop + Rise");
+			Assert::IsTrue(ctrl[0].direction == AbrDirection::Drop && ctrl[1].direction == AbrDirection::Rise);
 		}
 
 		TEST_METHOD(ALongDarkSceneWithNoisyQualityIsNotAStep)
@@ -206,6 +235,29 @@ namespace Tests
 			}
 			AbrStepDetector d;
 			Assert::IsTrue(Run(d, v).empty(), L"quality is unreliable in the dark: abstain");
+
+			// AUD02-T15: Sustained (12 samples = 3.0 s >= postWindowUs), low-MAD step plateau isolating darkApl gate,
+			// paired with the exact same sample vector at apl = 0.50 (positive control firing Drop + Rise).
+			Lcg gd(4501u);
+			std::vector<QualitySample> brightBase;
+			for (int i = 0; i < 120; ++i)
+			{
+				const double q = (i >= 40 && i < 52) ? (0.35 + gd.Noise(0.01)) : (0.85 + gd.Noise(0.01));
+				QualitySample s = Sample(i, q);
+				s.apl = 0.50;
+				s.fade = false;
+				s.blank = false;
+				brightBase.push_back(s);
+			}
+			std::vector<QualitySample> darkOnly = brightBase;
+			for (int i = 40; i < 52; ++i)
+				darkOnly[static_cast<size_t>(i)].apl = 0.01;
+
+			AbrStepDetector dDark, dBrightCtrl;
+			Assert::IsTrue(Run(dDark, darkOnly).empty(), L"Isolated darkApl gate must suppress sustained low-MAD plateau");
+			const std::vector<AbrEvent> ctrl = Run(dBrightCtrl, brightBase);
+			Assert::AreEqual<size_t>(2u, ctrl.size(), L"Same-input bright positive control must fire Drop + Rise");
+			Assert::IsTrue(ctrl[0].direction == AbrDirection::Drop && ctrl[1].direction == AbrDirection::Rise);
 		}
 
 		TEST_METHOD(TheSegmentPeriodIsMeasuredFromStepsEveryFourSeconds)
@@ -264,10 +316,45 @@ namespace Tests
 		TEST_METHOD(TheSameSamplesGiveTheSameEvents)
 		{
 			using namespace AbrSynth;
-			AbrStepDetector a, b;
-			const std::string ta = Trace(Run(a, Staircase(12000000, 4000000, 35000000, 5u)));
-			const std::string tb = Trace(Run(b, Staircase(12000000, 4000000, 35000000, 5u)));
+			// Build dirtying workload: 2.5 s grid period (last step at 24.5 s) followed by 500,000 us cadence with an
+			// off-grid cut-confounded drop at i == 22 (tb = 41.0 s, dt = 16.5 s vs 17.5 s grid -> |dt - 7*2.5| = 1.0 s > 0.4 s
+			// periodJitterUs -> onGrid == false, incrementing Confounded() to 1).
+			std::vector<QualitySample> dirtySeq = Staircase(12000000, 2500000, 26500000, 9u);
+			Lcg gd(77u);
+			for (int i = 0; i < 60; ++i)
+			{
+				QualitySample s = Sample(i, (i < 22 ? 0.85 : 0.55) + gd.Noise(0.01));
+				s.timeUs = 30000000 + static_cast<int64_t>(i) * 500000;
+				if (i == 22)
+					s.cut = true;
+				dirtySeq.push_back(s);
+			}
+
+			// Offset target timestamps monotonically above dirtySeq.back().timeUs (59,500,000 us) so Push() does not
+			// auto-reset on backwards timestamps (AbrStepDetector.h:114-115).
+			std::vector<QualitySample> target = Staircase(12000000, 4000000, 35000000, 5u);
+			for (QualitySample& s : target)
+				s.timeUs += 70000000;
+
+			AbrStepDetector a, aDirty, b;
+			(void)Run(a, dirtySeq);
+			(void)Run(aDirty, dirtySeq);
+			Assert::IsTrue(aDirty.MeasuredPeriodUs() > 0 && aDirty.Confounded() > 0, L"fixture: detector is genuinely dirty");
+
+			const std::string tb = Trace(Run(b, target));
+			// Same-input negative control: un-reset dirty detector diverges from fresh detector.
+			const std::string tDirty = Trace(Run(aDirty, target));
+			Assert::IsTrue(tDirty != tb && aDirty.Confounded() != b.Confounded(),
+				L"un-reset dirty detector must diverge from fresh detector");
+
+			// After Reset(), dirty detector matches fresh detector identically.
+			a.Reset();
+			Assert::AreEqual<int64_t>(0, a.MeasuredPeriodUs());
+			Assert::AreEqual<uint64_t>(0u, a.Confounded());
+			const std::string ta = Trace(Run(a, target));
 			Assert::IsTrue(!ta.empty() && ta == tb);
+			Assert::AreEqual(b.MeasuredPeriodUs(), a.MeasuredPeriodUs());
+			Assert::AreEqual<uint64_t>(0u, a.Confounded());
 		}
 	};
 

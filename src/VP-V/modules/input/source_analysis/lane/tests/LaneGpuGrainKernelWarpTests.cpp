@@ -120,6 +120,46 @@ namespace VideoProcessorTest
 			}
 			return v;
 		}
+
+		struct ScopedPlDispatch
+		{
+			pl_dispatch dispatch = nullptr;
+			explicit ScopedPlDispatch(pl_dispatch d) : dispatch(d) {}
+			~ScopedPlDispatch() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+			ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+			ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+		};
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		};
+
+		struct ScopedPlTexVec
+		{
+			pl_gpu gpu = nullptr;
+			std::vector<pl_tex> texs;
+			ScopedPlTexVec(pl_gpu g, std::vector<pl_tex> v) : gpu(g), texs(std::move(v)) {}
+			~ScopedPlTexVec() { if (gpu) for (pl_tex& t : texs) if (t) pl_tex_destroy(gpu, &t); }
+			ScopedPlTexVec(const ScopedPlTexVec&) = delete;
+			ScopedPlTexVec& operator=(const ScopedPlTexVec&) = delete;
+		};
+
+		template <typename T>
+		struct ScopedGpuRelease
+		{
+			T& obj;
+			pl_gpu gpu = nullptr;
+			ScopedGpuRelease(T& o, pl_gpu g) : obj(o), gpu(g) {}
+			~ScopedGpuRelease() { if (gpu) obj.Release(gpu); }
+			ScopedGpuRelease(const ScopedGpuRelease&) = delete;
+			ScopedGpuRelease& operator=(const ScopedGpuRelease&) = delete;
+		};
 	}
 
 	TEST_CLASS(LaneGpuGrainKernelWarpTests)
@@ -135,22 +175,27 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			const int w = 96, h = 64;
 			const Dims dims{ uint32_t(w), uint32_t(h) };
 			const std::vector<uint16_t> codes = Codes(w, h, 31u);
-			pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+			ScopedPlTex planeGuard(gpu, MakeTex(gpu, TexFormat::R16, w, h, true));
+			pl_tex plane = planeGuard.tex;
 			std::vector<uint16_t> scratch;
 			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
 
 			for (Storage storage : { Storage::Full, Storage::Compact })
 			{
 				VpLaneProducts::GrainSplitKernel kernel(storage);
+				ScopedGpuRelease<VpLaneProducts::GrainSplitKernel> kernelRelease(kernel, gpu);
 				Assert::IsTrue(kernel.Steps(dims) == 7 && kernel.NeedsTap() && kernel.Product() == kP10GrainSplit, L"kernel shape");
 				Assert::IsTrue(kernel.Granted() == storage, L"R16 unorm at codeUnit 64/65535 grants either storage");
 				const ProductTexLayout layout = kernel.Layout(dims);
-				std::vector<pl_tex> viaKernel = MakeOutputs(gpu, layout, dims);
-				std::vector<pl_tex> viaCompute = MakeOutputs(gpu, layout, dims);
+				ScopedPlTexVec viaKernelGuard(gpu, MakeOutputs(gpu, layout, dims));
+				std::vector<pl_tex>& viaKernel = viaKernelGuard.texs;
+				ScopedPlTexVec viaComputeGuard(gpu, MakeOutputs(gpu, layout, dims));
+				std::vector<pl_tex>& viaCompute = viaComputeGuard.texs;
 
 				VpLaneProducts::KernelContext c;
 				c.gpu = gpu;
@@ -179,6 +224,7 @@ namespace VideoProcessorTest
 				else
 					opt.targets.blocks = viaCompute[1];
 				GrainSplit::Gpu::Splitter splitter;
+				ScopedGpuRelease<GrainSplit::Gpu::Splitter> splitterRelease(splitter, gpu);
 				Assert::IsTrue(splitter.Compute(gpu, dispatch, plane, 0, VpLaneProducts::GrainSplitKernel::CodeUnit(), double(B) / 16.0, B,
 					GrainSplit::Params(), opt), L"Splitter::Compute");
 
@@ -193,13 +239,7 @@ namespace VideoProcessorTest
 				const GrainSplit::Gpu::Frame& cf = splitter.Out();
 				Assert::IsTrue(kf.w == cf.w && kf.h == cf.h && kf.B == cf.B && kf.bw == cf.bw && kf.bh == cf.bh && kf.scale == cf.scale &&
 					kf.codeUnit == cf.codeUnit && kf.storage == cf.storage && kf.seq == cf.seq && kf.version == cf.version, L"same Frame stamps");
-				for (pl_tex& t : viaKernel) pl_tex_destroy(gpu, &t);
-				for (pl_tex& t : viaCompute) pl_tex_destroy(gpu, &t);
-				kernel.Release(gpu);
-				splitter.Release(gpu);
 			}
-			pl_tex_destroy(gpu, &plane);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// The lane form (tap bands, extend, seven kernel steps, one Dispatch each) equals the live form (DispatchLive), every
@@ -286,18 +326,22 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch, L"dispatch");
 
 			auto run = [&](int w, int h, Storage storage, StatsPath* lanePath, StatsPath* livePath) {
 				const Dims dims{ uint32_t(w), uint32_t(h) };
 				const std::vector<uint16_t> codes = Codes(w, h, 41u);
-				pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+				ScopedPlTex planeGuard(gpu, MakeTex(gpu, TexFormat::R16, w, h, true));
+				pl_tex plane = planeGuard.tex;
 				std::vector<uint16_t> scratch;
 				Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
 				VpLaneProducts::GrainSplitKernel kernel(storage);
+				ScopedGpuRelease<VpLaneProducts::GrainSplitKernel> kernelRelease(kernel, gpu);
 				const ProductTexLayout layout = kernel.Layout(dims);
-				std::vector<pl_tex> outs = MakeOutputs(gpu, layout, dims);
+				ScopedPlTexVec outsGuard(gpu, MakeOutputs(gpu, layout, dims));
+				std::vector<pl_tex>& outs = outsGuard.texs;
 				VpLaneProducts::KernelContext c;
 				c.gpu = gpu;
 				c.dispatch = dispatch;
@@ -317,9 +361,6 @@ namespace VideoProcessorTest
 				}
 				*lanePath = kernel.LastStatsPath(false);
 				*livePath = kernel.LastStatsPath(true);
-				for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
-				kernel.Release(gpu);
-				pl_tex_destroy(gpu, &plane);
 			};
 
 			Assert::IsTrue(RegionEvidence::BlockSizeFor(2160) == 32 && GrainSplit::Params().subBlocks == 4,
@@ -334,7 +375,6 @@ namespace VideoProcessorTest
 				run(1920, 1080, storage, &lane, &live);
 				Assert::IsTrue(lane == StatsPath::Chunked && live == StatsPath::Chunked, L"negative control: 1080p (B 16) runs the chunked STATS");
 			}
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// P-GRAIN-FASTPATH (no silent fallback): GrainSplitKernel::Fallbacks() carries the "grain split unit6" decision (the lane
@@ -363,18 +403,22 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(gpu->log, gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch, L"dispatch");
 			const int w = 96, h = 64;
 			const Dims dims{ uint32_t(w), uint32_t(h) };
 			const std::vector<uint16_t> codes = Codes(w, h, 43u);
-			pl_tex plane = MakeTex(gpu, TexFormat::R16, w, h, true);
+			ScopedPlTex planeGuard(gpu, MakeTex(gpu, TexFormat::R16, w, h, true));
+			pl_tex plane = planeGuard.tex;
 			std::vector<uint16_t> scratch;
 			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, plane, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
 			for (Storage storage : { Storage::Full, Storage::Compact })
 			{
 				VpLaneProducts::GrainSplitKernel kernel(storage);
-				std::vector<pl_tex> outs = MakeOutputs(gpu, kernel.Layout(dims), dims);
+				ScopedGpuRelease<VpLaneProducts::GrainSplitKernel> kernelRelease(kernel, gpu);
+				ScopedPlTexVec outsGuard(gpu, MakeOutputs(gpu, kernel.Layout(dims), dims));
+				std::vector<pl_tex>& outs = outsGuard.texs;
 				VpLaneProducts::KernelContext c;
 				c.gpu = gpu;
 				c.dispatch = dispatch;
@@ -389,11 +433,7 @@ namespace VideoProcessorTest
 				for (uint32_t s = 0; s < kernel.Steps(dims); ++s)
 					Assert::IsTrue(kernel.Step(c, s), L"kernel step");
 				check(kernel, L"after a WARP run");
-				for (pl_tex& t : outs) pl_tex_destroy(gpu, &t);
-				kernel.Release(gpu);
 			}
-			pl_tex_destroy(gpu, &plane);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// P6-GRAIN-TESTS item 3 (FP M-12): PassTextFingerprintIsPinned (a duplicate FullShaderFingerprint() pin with no in-test

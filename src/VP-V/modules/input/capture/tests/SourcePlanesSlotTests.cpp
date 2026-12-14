@@ -14,7 +14,6 @@
 // CPU classes: textures are plain structs (no device). GPU class: WARP unless VP_TEST_GPU=hardware (TargetLutGpuFixture);
 // it skips (says SKIP) only when no D3D11 device can be made.
 #include "pch.h"
-#include <VP-V/tests/support/HardwarePrerequisites.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/core/QueueWindow.h>
 #include <VP-V/core/SkeletonAcquire.h>
@@ -27,6 +26,7 @@
 #include <VP-V/modules/input/capture/SourcePlanes.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
 #include <VP-V/modules/input/capture/SourceUnpackGpu.h>
+#include <VP-V/modules/drive/led_measure/NativeReadback.h>
 #include <AnalysisLumaSource.h>
 
 #include <memory>
@@ -433,15 +433,10 @@ namespace SourcePlanesSlotTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(QueuedP010LumaServedInTheSlotExactlyAndShortGrantDeclinedByName)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
-			if (!HardwarePrerequisites::RequireOrSkip(
-				HardwarePrerequisites::Kind::Gpu,
-				"QueuedP010LumaServedInTheSlotExactlyAndShortGrantDeclinedByName",
-				fixture.Create(),
-				"no D3D11 device for the CFA-3A slot GPU test"))
-			{
-				return;
-			}
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
 			const int w = 66, hgt = 36;   // a width not a multiple of 4 texels' worth of P010, as SourceUnpackGpuTests
 			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8;   // padded stride
 			const size_t chromaRows = size_t(hgt + 1) / 2;
@@ -595,6 +590,7 @@ namespace SourcePlanesSlotTestsNs
 						++differ;
 				}
 			Assert::AreEqual(size_t(0), differ, L"queued luma served in the slot equals the CPU unpack (integer law: 0 code difference)");
+			AssertCleanLibplaceboLog(plLog);
 		}
 
 		// P13 strictly demand-gated queued chroma ahead (VariantKey{plane=2}, RG16) + packed 12-bit RGB (R12B) luma/chroma
@@ -605,15 +601,10 @@ namespace SourcePlanesSlotTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(DemandGatedChromaAheadAndPackedRgbZeroSlotRetention)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
-			if (!HardwarePrerequisites::RequireOrSkip(
-				HardwarePrerequisites::Kind::Gpu,
-				"DemandGatedChromaAheadAndPackedRgbZeroSlotRetention",
-				fixture.Create(),
-				"no D3D11 device for P13 chroma ahead test"))
-			{
-				return;
-			}
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
 
 			const int w = 64, hgt = 16;
 			const size_t p010RowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8u;
@@ -888,6 +879,162 @@ namespace SourcePlanesSlotTestsNs
 
 			ring->SetWanted(false);
 			Assert::IsFalse(ring->ChromaAheadWanted());
+			AssertCleanLibplaceboLog(plLog);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(QueuedUploadingHandoffIsRetryableUntilFinishAndNullFinishLatchesDecline)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QueuedUploadingHandoffIsRetryableUntilFinishAndNullFinishLatchesDecline)
+		{
+			struct DeferredCopiesGuard
+			{
+				DeferredCopiesGuard() { LedDrive::DeferredCopies::ForThisThread().Flush(); }
+				~DeferredCopiesGuard() { LedDrive::DeferredCopies::ForThisThread().Flush(); }
+			} deferredGuard;
+
+			std::string plLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
+
+			const int w = 64, hgt = 36;
+			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w);
+			const size_t chromaRows = size_t(hgt + 1) / 2;
+			std::vector<uint8_t> raw(rowBytes * (size_t(hgt) + chromaRows), 0x40u);
+
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 2), L"EarlyUpload::Open");
+			EarlyUpload::SlotHandle uploaded = early.Upload(raw.data(), rowBytes, int(size_t(hgt) + chromaRows));
+			Assert::IsTrue(uploaded != nullptr, L"EarlyUpload::Upload");
+			EarlyUpload::Slot* rawUploaded = uploaded.get();
+			const uint64_t realUploadValue = rawUploaded->uploadValue;
+
+			int hostKey = 0;
+			const uint64_t rendered = 50, seqUploading = 51, seqNullFinish = 52;
+			std::shared_ptr<Vpv::Capture::SourceRing> ring = std::make_shared<Vpv::Capture::SourceRing>();
+			ring->SetWanted(true);
+
+			std::shared_ptr<EarlyUploadHandoff> handoffA = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoffA->BeginUpload());
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payloadA = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payloadA->earlyHandoff = handoffA;
+			payloadA->rawEncoding = VideoFrameEncoding::P010;
+			payloadA->rawRowBytes = rowBytes;
+			payloadA->earlyHeight = hgt;
+			payloadA->earlyUploadRows = int(size_t(hgt) + chromaRows);
+
+			std::shared_ptr<EarlyUploadHandoff> handoffB = std::make_shared<EarlyUploadHandoff>();
+			Assert::IsTrue(handoffB->BeginUpload());
+			handoffB->Finish(nullptr);
+			std::shared_ptr<Vpv::Capture::PayloadExtension> payloadB = std::make_shared<Vpv::Capture::PayloadExtension>();
+			payloadB->earlyHandoff = handoffB;
+			payloadB->rawEncoding = VideoFrameEncoding::P010;
+			payloadB->rawRowBytes = rowBytes;
+			payloadB->earlyHeight = hgt;
+			payloadB->earlyUploadRows = int(size_t(hgt) + chromaRows);
+
+			AheadFrame frames[2]{};
+			frames[0].seq = seqUploading;
+			frames[0].width = w;
+			frames[0].height = hgt;
+			frames[0].extension = std::static_pointer_cast<void>(payloadA);
+			frames[1].seq = seqNullFinish;
+			frames[1].width = w;
+			frames[1].height = hgt;
+			frames[1].extension = std::static_pointer_cast<void>(payloadB);
+			payloadA.reset();
+			payloadB.reset();
+
+			const uint64_t planeBytes = uint64_t(w) * uint64_t(hgt) * 2u;
+			Vpv::Skeleton::OwnerGpuDevice ownerGpu(fixture.Gpu());
+			SkeletonMemo memo;
+			struct RetryableScopeGuard
+			{
+				const void* host;
+				std::shared_ptr<Vpv::Capture::SourceRing>& ring;
+				std::shared_ptr<EarlyUploadHandoff>& hA;
+				SkeletonMemo& m;
+				Vpv::Skeleton::OwnerGpuDevice& owner;
+				EarlyUpload& earlyUp;
+				~RetryableScopeGuard()
+				{
+					LedDrive::DeferredCopies::ForThisThread().Flush();
+					if (hA)
+						hA->Finish(nullptr);
+					SourceRingFeeds::Unregister(host);
+					if (ring)
+					{
+						ring->SetWanted(false);
+						ring->ReleaseGraveyard();
+					}
+					m.ReleaseGpuSpots();
+					owner.Release();
+					earlyUp.Close();
+					SourcePlanes::Forget(host);
+				}
+			} scopeGuard{ &hostKey, ring, handoffA, memo, ownerGpu, early };
+
+			memo.SetHost(&hostKey);
+			memo.SetRenderThread(std::this_thread::get_id());
+			memo.SetGpuDispatcherPresent(true);
+			memo.SetGpuBudget(true, planeBytes * 4u);
+			memo.SetGpuDevice(&ownerGpu);
+			Assert::IsTrue(memo.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered);
+			memo.OnSeal(rendered);
+			const QueueWindow win = SlotWindow(rendered, memo.Epoch(), "aud02-g03 retryable");
+			memo.SetWindow(win);
+			ring->Board().Publish(win);
+			memo.NotePresented(rendered);
+
+			SourceRingFeeds::Register(&hostKey, ring);
+			ring->Update(frames, 2);
+			frames[0] = AheadFrame{};
+			frames[1] = AheadFrame{};
+
+			// 1. State::Uploading: retryable decline does NOT latch Entry::Declined in SkeletonMemo.
+			const AcquireResult rUploading = memo.Acquire(kP13SourceRing, seqUploading, AcquireForm::Gpu);
+			Assert::IsFalse(rUploading.Ok(), L"State::Uploading must decline until upload finishes");
+			Assert::IsTrue(Has(memo.LastCause(kP13SourceRing), "p13: early upload not attached yet"),
+				L"Uploading decline must report retryable cause");
+
+			handoffA->Finish(std::static_pointer_cast<void>(uploaded));
+			uploaded.reset();
+
+			// 2. Armed DeferredCopies + unretired uploadValue exercises FillSourcePlane out.pending = true
+			// (CaptureExtension.cpp:416-426 -> AcquireCause::ReadbackPending) without latching Entry::Declined.
+			{
+				struct UploadValueRestoreGuard
+				{
+					EarlyUpload::Slot* slot;
+					uint64_t saved;
+					~UploadValueRestoreGuard() { if (slot) slot->uploadValue = saved; }
+				} restoreUploadValue{ rawUploaded, realUploadValue };
+				rawUploaded->uploadValue = realUploadValue + 1000ull;
+				LedDrive::DeferredCopies::ForThisThread().Arm();
+
+				const AcquireResult rPending = memo.Acquire(kP13SourceRing, seqUploading, AcquireForm::Gpu);
+				Assert::IsFalse(rPending.Ok(), L"Unretired upload fence under armed DeferredCopies must report pending");
+				Assert::IsTrue(rPending.cause == AcquireCause::ReadbackPending,
+					L"out.pending = true in FillSourcePlane must surface AcquireCause::ReadbackPending");
+			}
+			LedDrive::DeferredCopies::ForThisThread().Flush();
+
+			const AcquireResult rReady = memo.Acquire(kP13SourceRing, seqUploading, AcquireForm::Gpu);
+			Assert::IsTrue(rReady.Ok(),
+				L"After DeferredCopies::Flush() and retired uploadValue, same seq must succeed without latched decline");
+
+			// 3. Negative control: Finish(nullptr) latches OwnerDeclined.
+			const AcquireResult rNull1 = memo.Acquire(kP13SourceRing, seqNullFinish, AcquireForm::Gpu);
+			Assert::IsFalse(rNull1.Ok(), L"Finish(nullptr) must decline");
+			Assert::IsTrue(rNull1.cause == AcquireCause::OwnerDeclined, L"Finish(nullptr) must report OwnerDeclined");
+			Assert::IsTrue(Has(memo.LastCause(kP13SourceRing), "p13: early upload slot unavailable"));
+			const AcquireResult rNull2 = memo.Acquire(kP13SourceRing, seqNullFinish, AcquireForm::Gpu);
+			Assert::IsFalse(rNull2.Ok());
+			Assert::IsTrue(rNull2.cause == AcquireCause::OwnerDeclined, L"Latched decline must stay OwnerDeclined");
+
+			AssertCleanLibplaceboLog(plLog);
 		}
 	};
 
@@ -1074,6 +1221,108 @@ namespace SourcePlanesSlotTestsNs
 			Assert::IsTrue(feed->ChromaAheadWanted());
 			ring->SetWanted(false);
 			Assert::IsFalse(feed->ChromaAheadWanted(), L"SetWanted(false) resets ChromaAheadWanted() to false");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourcePlanesModuleSyncReserveTracksDynamicVramReservationAcrossHostsAndLifecycle)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourcePlanesModuleSyncReserveTracksDynamicVramReservationAcrossHostsAndLifecycle)
+		{
+			struct MockReserveDemand final : Vpv::Skeleton::IExternalDemand
+			{
+				uint64_t currentReserve = 0;
+				int registerCalls = 0;
+				int replaceCalls = 0;
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				VpSkeleton::SkeletonMemo::Registration RegisterOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form,
+					const std::string& unit, VpSkeleton::OwnerFill fill) override
+				{
+					Assert::IsTrue(id == kP13SourceRing && form == AcquireForm::Gpu && unit == SourcePlanes::kUnit);
+					currentReserve = fill.reserveBytes;
+					++registerCalls;
+					return VpSkeleton::SkeletonMemo::Registration::Registered;
+				}
+				VpSkeleton::SkeletonMemo::Registration ReplaceOwnerFill(VpSkeleton::ProductId id, VpSkeleton::AcquireForm form,
+					const std::string& unit, VpSkeleton::OwnerFill fill) override
+				{
+					Assert::IsTrue(id == kP13SourceRing && form == AcquireForm::Gpu && unit == SourcePlanes::kUnit);
+					currentReserve = fill.reserveBytes;
+					++replaceCalls;
+					return VpSkeleton::SkeletonMemo::Registration::Registered;
+				}
+			};
+
+			int host1080 = 0;
+			int host4k = 0;
+			CleanupGuard clean1080(&host1080), clean4k(&host4k);
+			auto ring1080 = std::make_shared<Vpv::Capture::SourceRing>();
+			auto ring4k = std::make_shared<Vpv::Capture::SourceRing>();
+			Assert::IsTrue(SourceRingFeeds::Register(&host1080, ring1080));
+			FeedUnregisterGuard feed1080(&host1080);
+			Assert::IsTrue(SourceRingFeeds::Register(&host4k, ring4k));
+			FeedUnregisterGuard feed4k(&host4k);
+
+			MockReserveDemand demand;
+			Vpv::Capture::SourcePlanesModule mod;
+			Assert::IsTrue(mod.EnsureRegistered(&demand));
+			Assert::AreEqual(1, demand.registerCalls);
+			Assert::AreEqual<uint64_t>(0ull, demand.currentReserve);
+
+			auto sendBegin = [&](const void* host, int w, int h, int64_t seq) {
+				RE::FrameContext c;
+				c.host = host;
+				c.phase = RE::FramePhase::Begin;
+				c.width = w;
+				c.height = h;
+				c.seq = seq;
+				mod.OnFrame(c);
+			};
+
+			// Wanted() == false -> 0 B reservation.
+			ring1080->SetWanted(false);
+			sendBegin(&host1080, 1920, 1080, 1);
+			Assert::AreEqual<uint64_t>(0ull, demand.currentReserve);
+			Assert::AreEqual(0, demand.replaceCalls);
+
+			// 1080p luma only -> 1920 * 1080 * 2 = 4,147,200 B.
+			ring1080->SetWanted(true);
+			sendBegin(&host1080, 1920, 1080, 2);
+			Assert::AreEqual<uint64_t>(4147200ull, demand.currentReserve);
+
+			// Chroma ahead enabled -> 1920 * 1080 * 4 = 8,294,400 B.
+			ring1080->SetChromaAheadWanted(true);
+			sendBegin(&host1080, 1920, 1080, 3);
+			Assert::AreEqual<uint64_t>(8294400ull, demand.currentReserve);
+
+			// Second 4K luma host -> max(8,294,400, 3840 * 2160 * 2) = 16,588,800 B.
+			ring4k->SetWanted(true);
+			sendBegin(&host4k, 3840, 2160, 1);
+			Assert::AreEqual<uint64_t>(16588800ull, demand.currentReserve);
+
+			// GpuReleased on 4K host -> drops back to 1080p host's 8,294,400 B.
+			RE::LifecycleFacts rel4k;
+			rel4k.host = &host4k;
+			rel4k.kind = RE::Lifecycle::GpuReleased;
+			mod.OnLifecycle(rel4k);
+			Assert::AreEqual<uint64_t>(8294400ull, demand.currentReserve);
+
+			// OriginalPathway(true) on remaining host -> 0 B.
+			{
+				OriginalPathwayScope orig(&host1080);
+				sendBegin(&host1080, 1920, 1080, 4);
+				Assert::AreEqual<uint64_t>(0ull, demand.currentReserve);
+			}
+
+			// Restored to VP-V -> 8,294,400 B again, then Shutdown -> 0 B.
+			sendBegin(&host1080, 1920, 1080, 5);
+			Assert::AreEqual<uint64_t>(8294400ull, demand.currentReserve);
+			RE::LifecycleFacts shut1080;
+			shut1080.host = &host1080;
+			shut1080.kind = RE::Lifecycle::Shutdown;
+			mod.OnLifecycle(shut1080);
+			Assert::AreEqual<uint64_t>(0ull, demand.currentReserve);
 		}
 
 	private:

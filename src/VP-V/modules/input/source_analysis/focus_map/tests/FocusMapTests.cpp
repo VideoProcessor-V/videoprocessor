@@ -1350,6 +1350,198 @@ namespace VideoProcessorTest
 						L"negative control: inheriting sampleSeq's crop onto prevSeq masks y=8..11 on prevSeq and misses kChanged");
 				}
 			}
+
+		// AUD02-G01: FocusMapFill decodes P2PairRecord global[1] in engine cells across p2CellPx=8 (-2 cells) and p2CellPx=16 (-1 cell)
+		// to compensate a +16 px pan (0 kChanged, 0 kNoMotion, 0 kCameraMotion); negative control with mismatched to=3 rejects the record.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FocusMapFillDecodesP2PairRecordInEngineCellsAcrossCellSizes)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FocusMapFillDecodesP2PairRecordInEngineCellsAcrossCellSizes)
+		{
+			using namespace VpSkeleton;
+			const Geometry g = Geometry::Make(kW, kH);
+			const std::vector<float> p11 = ConfidentP11Scene(g);
+			const std::vector<uint8_t> p11Bytes = FloatBytes(p11);
+			const std::vector<uint8_t> edgePrev = EdgeScene(g, [](int bx, int) { return bx >= 4 && bx < 6; });
+			const std::vector<uint8_t> edgeCur = EdgeScene(g, [](int bx, int) { return bx >= 6 && bx < 8; });
+
+			auto runCase = [&](int cellPx, float bwdCellsX, uint64_t recordTo, int& outChanged, int& outNoMotion, int& outCamMotion) {
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+
+				OwnerFill f11;
+				f11.keepFrames = 2;
+				f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = p11Bytes;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, "input/source_analysis/regions", f11)
+					== SkeletonMemo::Registration::Registered);
+
+				OwnerFill fe;
+				fe.keepFrames = 2;
+				fe.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = (r.seq == 4u) ? edgeCur : edgePrev;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, "input/source_analysis/regions", fe)
+					== SkeletonMemo::Registration::Registered);
+
+				VpMotion::P2PairRecord rec{};
+				rec.flags = VpMotion::kP2PairFlagGlobalSet;
+				rec.from = 3u;
+				rec.to = recordTo;
+				rec.global[1][0] = bwdCellsX;
+				rec.global[1][1] = 0.0f;
+				rec.global[1][2] = 0.1f;
+				rec.global[1][3] = 1.0f;
+				std::vector<uint8_t> recBytes(VpMotion::kP2PairRecordBytes, 0u);
+				Assert::AreEqual(VpMotion::kP2PairRecordBytes,
+					VpMotion::EncodeP2PairRecord(rec, recBytes.data(), recBytes.size()), L"encoded P2PairRecord");
+
+				OwnerFill f2;
+				f2.keepFrames = 2;
+				f2.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = recBytes;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP2VectorPair, AcquireForm::Cpu, "motion/estimation", f2)
+					== SkeletonMemo::Registration::Registered);
+
+				OwnerFill f7;
+				f7.keepFrames = 2;
+				f7.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					o.declineReason = "test: P7 unavailable";
+					return false;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, "motion/estimation/global_model", f7)
+					== SkeletonMemo::Registration::Registered);
+
+				FillConfig cfg;
+				cfg.geometry = [](uint64_t, int& w, int& h) { w = kW; h = kH; return true; };
+				cfg.p2CellPx = cellPx;
+				Assert::IsTrue(m.RegisterOwnerFill(kFocusMap, AcquireForm::Cpu, kUnitPath, MakeOwnerFill(cfg))
+					== SkeletonMemo::Registration::Registered);
+
+				const AcquireResult r = m.Acquire(kFocusMap, 5u, AcquireForm::Cpu);
+				Assert::IsTrue(r.Ok() && r.cpu != nullptr && r.cpuBytes == g.Blocks() * kBytesPerBlock, L"kFocusMap succeeded");
+				outChanged = 0;
+				outNoMotion = 0;
+				outCamMotion = 0;
+				for (size_t i = 0; i < g.Blocks(); ++i)
+				{
+					const Block b = Unpack(r.cpu + i * kBytesPerBlock);
+					if (b.flags & kChanged) ++outChanged;
+					if (b.flags & kNoMotion) ++outNoMotion;
+					if (b.flags & kCameraMotion) ++outCamMotion;
+				}
+			};
+
+			int changed = -1, noMotion = -1, camMotion = -1;
+			runCase(8, -2.0f, 4u, changed, noMotion, camMotion);
+			Assert::AreEqual(0, changed, L"p2CellPx=8, -2 cells (-16 px) compensates +16 px pan with 0 kChanged");
+			Assert::AreEqual(0, noMotion, L"p2CellPx=8 decoded P2 field with 0 kNoMotion");
+			Assert::AreEqual(0, camMotion, L"p2CellPx=8 used P2 field, not camera motion");
+
+			runCase(16, -1.0f, 4u, changed, noMotion, camMotion);
+			Assert::AreEqual(0, changed, L"p2CellPx=16, -1 cell (-16 px) compensates +16 px pan with 0 kChanged");
+			Assert::AreEqual(0, noMotion, L"p2CellPx=16 decoded P2 field with 0 kNoMotion");
+			Assert::AreEqual(0, camMotion, L"p2CellPx=16 used P2 field, not camera motion");
+
+			// Negative control: mismatched record.to == 3 (while acquiring seq 5 -> sampleSeq 4) is rejected -> every block has kNoMotion.
+			runCase(8, -2.0f, 3u, changed, noMotion, camMotion);
+			Assert::AreEqual(static_cast<int>(g.Blocks()), noMotion, L"negative control: mismatched P2PairRecord.to rejects record");
+			Assert::AreEqual(4 * 12, changed, L"negative control: rejected P2PairRecord leaves uncompensated pan flagging 4 * 12 blocks");
+		}
+
+		// AUD02-G01: FocusMapFill decodes CRD4 CameraLink::RecordPod on kP7CameraFit when kP2VectorPair declines,
+		// compensating a +16 px pan with kCameraMotion; negative control with confidence < kUsableMinConfidence rejects it.
+		BEGIN_TEST_METHOD_ATTRIBUTE(FocusMapFillDecodesCrd4CameraRecordPodAndRejectsLowConfidence)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FocusMapFillDecodesCrd4CameraRecordPodAndRejectsLowConfidence)
+		{
+			using namespace VpSkeleton;
+			const Geometry g = Geometry::Make(kW, kH);
+			const std::vector<float> p11 = ConfidentP11Scene(g);
+			const std::vector<uint8_t> p11Bytes = FloatBytes(p11);
+			const std::vector<uint8_t> edgePrev = EdgeScene(g, [](int bx, int) { return bx >= 4 && bx < 6; });
+			const std::vector<uint8_t> edgeCur = EdgeScene(g, [](int bx, int) { return bx >= 6 && bx < 8; });
+
+			auto runWithConfidence = [&](double confidence, AcquireResult& outRes) {
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+
+				OwnerFill f11;
+				f11.keepFrames = 2;
+				f11.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = p11Bytes;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, "input/source_analysis/regions", f11)
+					== SkeletonMemo::Registration::Registered);
+
+				OwnerFill fe;
+				fe.keepFrames = 2;
+				fe.fill = [&](const OwnerFillRequest& r, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = (r.seq == 4u) ? edgeCur : edgePrev;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Cpu, "input/source_analysis/regions", fe)
+					== SkeletonMemo::Registration::Registered);
+
+				OwnerFill f2;
+				f2.fill = [](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput&) { return false; };
+				Assert::IsTrue(m.RegisterOwnerFill(kP2VectorPair, AcquireForm::Cpu, "motion/estimation", f2)
+					== SkeletonMemo::Registration::Registered);
+
+				CameraModel::CameraMotion cam;
+				cam.seq = 4u;
+				cam.pairFrom = 3u;
+				cam.pairTo = 4u;
+				cam.valid = true;
+				cam.reason = CameraModel::Reason::Ok;
+				cam.confidence = confidence;
+				cam.params.type = CameraModel::ModelType::Translation;
+				cam.params.h[2] = 16.0;
+				cam.params.h[5] = 0.0;
+				std::vector<uint8_t> pod(CameraLink::RecordPodBytesOf(cam), 0u);
+				const size_t written = CameraLink::EncodeRecordPod(cam, pod.data(), pod.size());
+				Assert::AreEqual(pod.size(), written, L"CRD4 CameraRecordPod encoded completely");
+
+				OwnerFill f7;
+				f7.fill = [pod](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& o) {
+					o.bytes = pod;
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, "motion/estimation/global_model", f7)
+					== SkeletonMemo::Registration::Registered);
+
+				FillConfig cfg;
+				cfg.geometry = [](uint64_t, int& w, int& h) { w = kW; h = kH; return true; };
+				Assert::IsTrue(m.RegisterOwnerFill(kFocusMap, AcquireForm::Cpu, kUnitPath, MakeOwnerFill(cfg))
+					== SkeletonMemo::Registration::Registered);
+
+				outRes = m.Acquire(kFocusMap, 5u, AcquireForm::Cpu);
+				Assert::IsTrue(outRes.Ok(), L"FocusMap Acquire(5) succeeded");
+			};
+
+			AcquireResult rGood;
+			runWithConfidence(0.9, rGood);
+			Assert::AreEqual(0, CountPacked(rGood, g.Blocks(), kChanged),
+				L"CRD4 +16 px translation compensates the rightward pan with zero false kChanged");
+			Assert::AreEqual(static_cast<int>(g.Blocks()), CountPacked(rGood, g.Blocks(), kCameraMotion),
+				L"CRD4 fallback flags kCameraMotion on every block");
+			Assert::AreEqual(0, CountPacked(rGood, g.Blocks(), kNoMotion));
+
+			AcquireResult rLow;
+			runWithConfidence(0.05, rLow);
+			Assert::AreEqual(static_cast<int>(g.Blocks()), CountPacked(rLow, g.Blocks(), kNoMotion),
+				L"negative control: confidence 0.05 < kUsableMinConfidence rejects CRD4 record");
+			Assert::AreEqual(0, CountPacked(rLow, g.Blocks(), kCameraMotion));
+			Assert::AreEqual(4 * 12, CountPacked(rLow, g.Blocks(), kChanged),
+				L"negative control: rejected CRD4 leaves uncompensated pan flagging 4 * 12 blocks");
+		}
 	};
 
 	TEST_CLASS(FocusMapSeam05AndSeam19RegressionTests)
@@ -1364,7 +1556,6 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			using namespace Vpv::Regions;
 
-			VramHubScope scope;
 			const Geometry g = Geometry::Make(kW, kH);
 			const std::vector<float> p11Floats = ConfidentP11Scene(g);
 			const std::vector<uint8_t> p11Bytes = FloatBytes(p11Floats);
@@ -1377,6 +1568,11 @@ namespace VideoProcessorTest
 			int hostKey = 0;
 			memo.SetHost(&hostKey);
 
+			const uint16_t p11VramId = ProductVramUserId(kP11RegionBlockStats);
+			const uint64_t kDeclaredBytes = 184320u;
+			FakeP11ReadbackDevice p11Dev(kP11ReadbackSlots, &p11Bytes);
+
+			VramHubScope scope;
 			auto* demandMod = new FakeDemandModule(&memo);
 			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(demandMod));
 
@@ -1399,9 +1595,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(p11Mod->CpuRegistered(), L"P11CropModule registers (kP11RegionBlockStats, Cpu)");
 			Assert::IsTrue(memo.HasOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu));
 
-			const uint16_t p11VramId = ProductVramUserId(kP11RegionBlockStats);
-			const uint64_t kDeclaredBytes = 184320u;
-			FakeP11ReadbackDevice p11Dev(kP11ReadbackSlots, &p11Bytes);
 			P11CpuReadback* rb11 = p11Mod->ReadbackFor(&hostKey);
 			Assert::IsNotNull(rb11);
 			rb11->AttachExternalDevice(&p11Dev, kP11ReadbackSlots, kDeclaredBytes);
@@ -1489,16 +1682,17 @@ namespace VideoProcessorTest
 			using namespace VpSkeleton;
 			using namespace Vpv::Regions;
 
-			VramHubScope scope;
 			SkeletonMemo memo;
 			memo.SetRenderThread(std::this_thread::get_id());
 			int hostKey = 0;
 			memo.SetHost(&hostKey);
-
-			auto* demandMod = new FakeDemandModule(&memo);
 			pl_tex_t fakeEdgeTex{};
 			fakeEdgeTex.params.w = kW;
 			fakeEdgeTex.params.h = kH;
+			FakeP11ReadbackDevice dummyEdgeDev(kEdgeMapReadbackSlots, nullptr);
+
+			VramHubScope scope;
+			auto* demandMod = new FakeDemandModule(&memo);
 			demandMod->interceptGpuEdgeTex = &fakeEdgeTex;
 			Vpv::Hub::ExtensionHub::Instance().AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(demandMod));
 
@@ -1542,7 +1736,6 @@ namespace VideoProcessorTest
 			// Attach external device to verify VRAM withdrawal on SettingsApplied(OriginalPathway) and un-admission.
 			const uint16_t edgeVramId = ProductVramUserId(kEdgeMap);
 			const uint64_t kEdgeVram = 65536u;
-			FakeP11ReadbackDevice dummyEdgeDev(kEdgeMapReadbackSlots, nullptr);
 			EdgeMapCpuReadback* rbEdge = edgeMod->ReadbackFor(&hostKey);
 			Assert::IsNotNull(rbEdge);
 			rbEdge->AttachExternalDevice(&dummyEdgeDev, kEdgeMapReadbackSlots, kEdgeVram);

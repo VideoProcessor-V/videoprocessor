@@ -45,6 +45,12 @@
 #include <VP-V/modules/input/capture/CapturePayload.h>
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>
 #include <VP-V/modules/input/capture/SourceRing.h>
+#include <VP-V/modules/input/capture/CTwoPlane420VideoFrameFormatter.h>
+#include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
+#include <VideoFrame.h>
+#include <VideoState.h>
+#include <limits>
+#include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -437,17 +443,62 @@ namespace Tests
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(M402_TwoPlane420And422UploadRowSpanAndChromaLocationPropagation)
 		{
-			::Vpv::Capture::PayloadExtension payload = {};
-			payload.earlyHeight = 1080;
-			payload.earlyUploadRows = 1080 + (1080 / 2); // P010 / NV12 2-plane 4:2:0 = 1.5H = 1620 rows
-			payload.rawChromaLocation = PL_CHROMA_LEFT;
+			// Production 2-plane 4:2:0 row spans (P010 / NV12 / P016): height + ceil(height / 2).
+			for (const VideoFrameEncoding enc420 : { VideoFrameEncoding::P010, Vpv::FileEncoding::kNv12, Vpv::FileEncoding::kP016 })
+			{
+				Assert::AreEqual(1620, ::Vpv::Capture::EarlyUploadRowsFor(enc420, 1080));
+				Assert::AreEqual(1622, ::Vpv::Capture::EarlyUploadRowsFor(enc420, 1081));
+				Assert::AreEqual(0, ::Vpv::Capture::EarlyUploadRowsFor(enc420, 0));
+				Assert::AreEqual(0, ::Vpv::Capture::EarlyUploadRowsFor(enc420, -1));
+			}
 
-			Assert::AreEqual<int>(1620, static_cast<int>(payload.earlyUploadRows));
-			Assert::AreEqual<int>(static_cast<int>(PL_CHROMA_LEFT), static_cast<int>(payload.rawChromaLocation));
+			// Production 2-plane 4:2:2 row spans (P210): 2 * height.
+			Assert::AreEqual(2160, ::Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P210, 1080));
+			Assert::AreEqual(2162, ::Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P210, 1081));
 
-			// Negative control: luma-only height (1080) truncates the 540-row UV plane on 2-plane 4:2:0 buffers,
-			// and center chroma siting (0.0 offset) differs by 0.5 chroma pel from MPEG-2/H.264 left siting (-0.5 pel).
-			Assert::IsTrue(static_cast<int>(payload.earlyHeight) < static_cast<int>(payload.earlyUploadRows));
+			// Single-plane encodings remain luma-height only.
+			for (const VideoFrameEncoding encSingle : { VideoFrameEncoding::V210, VideoFrameEncoding::UYVY, VideoFrameEncoding::R210, VideoFrameEncoding::R12B })
+				Assert::AreEqual(1080, ::Vpv::Capture::EarlyUploadRowsFor(encSingle, 1080));
+
+			// Production PayloadExtension -> EarlyUploadRowsOf -> SourceRing::Decode propagation for P210 + PL_CHROMA_LEFT.
+			auto payloadP210 = std::make_shared<::Vpv::Capture::PayloadExtension>();
+			payloadP210->rawEncoding = VideoFrameEncoding::P210;
+			payloadP210->earlyHeight = 1080;
+			payloadP210->earlyUploadRows = ::Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P210, 1080);
+			payloadP210->rawChromaLocation = static_cast<int>(PL_CHROMA_LEFT);
+			Assert::AreEqual(2160, ::Vpv::Capture::EarlyUploadRowsOf(*payloadP210));
+
+			VpSkeleton::AheadFrame afP210 = {};
+			afP210.seq = 402u;
+			afP210.width = 1920;
+			afP210.height = 1080;
+			afP210.extension = std::static_pointer_cast<void>(payloadP210);
+			::Vpv::Capture::SourceRing::Entry decodedP210 = {};
+			::Vpv::Capture::SourceRing::Decode(afP210, decodedP210);
+			Assert::AreEqual<int32_t>(1080, decodedP210.height);
+			Assert::AreEqual<int32_t>(2160, decodedP210.uploadedRows);
+			Assert::AreEqual<int32_t>(2160, decodedP210.uploadRows);
+			Assert::AreEqual<int32_t>(static_cast<int32_t>(PL_CHROMA_LEFT), decodedP210.chromaLocation);
+
+			// Negative control: unset earlyUploadRows falls back to earlyHeight (1080 < 2160), and center chroma siting
+			// (0.0 offset) differs by 0.5 chroma pel from MPEG-2/H.264 left siting (-0.5 pel).
+			auto payloadFallback = std::make_shared<::Vpv::Capture::PayloadExtension>();
+			payloadFallback->rawEncoding = VideoFrameEncoding::V210;
+			payloadFallback->earlyHeight = 1080;
+			payloadFallback->earlyUploadRows = 0;
+			payloadFallback->rawChromaLocation = static_cast<int>(PL_CHROMA_UNKNOWN);
+			Assert::AreEqual(1080, ::Vpv::Capture::EarlyUploadRowsOf(*payloadFallback));
+
+			VpSkeleton::AheadFrame afFallback = {};
+			afFallback.seq = 403u;
+			afFallback.width = 1920;
+			afFallback.height = 1080;
+			afFallback.extension = std::static_pointer_cast<void>(payloadFallback);
+			::Vpv::Capture::SourceRing::Entry decodedFallback = {};
+			::Vpv::Capture::SourceRing::Decode(afFallback, decodedFallback);
+			Assert::AreEqual<int32_t>(1080, decodedFallback.uploadedRows);
+			Assert::AreEqual<int32_t>(static_cast<int32_t>(PL_CHROMA_UNKNOWN), decodedFallback.chromaLocation);
+			Assert::IsTrue(decodedFallback.uploadedRows < decodedP210.uploadedRows);
 			float leftOffX = 0.0f, leftOffY = 0.0f;
 			float centerOffX = 0.0f, centerOffY = 0.0f;
 			pl_chroma_location_offset(PL_CHROMA_LEFT, &leftOffX, &leftOffY);
@@ -468,13 +519,61 @@ namespace Tests
 			unpack.SetRangeAwareLuma(true);
 			Assert::IsTrue(unpack.RangeAwareLuma());
 
-			// Analytical 10-bit studio-limited RGB ground truth: code 64 -> 0.0 black, code 940 -> 1.0 white.
-			const double limitedBlack = (64.0 - 64.0) / (940.0 - 64.0);
-			const double limitedWhite = (940.0 - 64.0) / (940.0 - 64.0);
-			const double fullMisinterpretedBlack = 64.0 / 1023.0;
-			Assert::AreEqual(0.0, limitedBlack, 1e-12);
-			Assert::AreEqual(1.0, limitedWhite, 1e-12);
-			Assert::IsTrue(fullMisinterpretedBlack > 0.062);
+			// Production RGB range representation & capture range override resolution (replaces tautological constant math).
+			const ::GpuRgbUnpack::TextureRepr argbLimited =
+				::GpuRgbUnpack::Repr(VideoFrameEncoding::ARGB_8BIT, ::GpuRgbUnpack::RangeOverride::Limited);
+			const ::GpuRgbUnpack::TextureRepr argbFull =
+				::GpuRgbUnpack::Repr(VideoFrameEncoding::ARGB_8BIT, ::GpuRgbUnpack::RangeOverride::Full);
+			Assert::IsTrue(!argbLimited.full && argbLimited.colorDepth == 8 && argbLimited.bitShift == 8);
+			Assert::IsTrue(argbFull.full && argbFull.colorDepth == 8 && argbFull.bitShift == 8);
+
+			const int encLimited = ::Vpv::Capture::EncodeSourceRangeOverride("limited");
+			const int encFull = ::Vpv::Capture::EncodeSourceRangeOverride("full");
+			const int encAuto = ::Vpv::Capture::EncodeSourceRangeOverride("auto");
+			Assert::AreEqual(1, encLimited);
+			Assert::AreEqual(2, encFull);
+			Assert::AreEqual(0, encAuto);
+			Assert::AreEqual(0, ::Vpv::Capture::EncodeSourceRangeOverride(""));
+			Assert::IsFalse(::Vpv::Capture::ResolveRawFullRange(true, encLimited));
+			Assert::IsTrue(::Vpv::Capture::ResolveRawFullRange(false, encFull));
+			Assert::IsTrue(::Vpv::Capture::ResolveRawFullRange(true, encAuto));
+			Assert::IsFalse(::Vpv::Capture::ResolveRawFullRange(false, encAuto));
+
+			// Production VpvAnalysisLumaSource decode on studio-limited 8-bit ARGB (pixel 0 = 16 black, pixel 1 = 235 white):
+			// under Limited range, black maps to studio floor 64 and white to 940; misinterpreting as Full lifts black above 64.
+			constexpr int w = 4, h = 4;
+			constexpr size_t rowBytes = static_cast<size_t>(w) * 4u;
+			std::vector<uint8_t> argb(rowBytes * static_cast<size_t>(h), 0u);
+			for (int y = 0; y < h; ++y)
+			{
+				for (int x = 0; x < w; ++x)
+				{
+					uint8_t* px = argb.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4u;
+					const uint8_t v = (x == 0) ? 16u : 235u;
+					px[0] = 255u;
+					px[1] = v;
+					px[2] = v;
+					px[3] = v;
+				}
+			}
+			const VpvAnalysisLumaSource srcLimited(
+				argb.data(), argb.size(), w, h, rowBytes, 0u,
+				AnalysisLumaFormat::NativeRgb, VideoFrameEncoding::ARGB_8BIT, ColorSpace::REC_709,
+				1u, 0u, nullptr, AnalysisLumaRange::Limited, false, true);
+			const VpvAnalysisLumaSource srcFullMisinterpreted(
+				argb.data(), argb.size(), w, h, rowBytes, 0u,
+				AnalysisLumaFormat::NativeRgb, VideoFrameEncoding::ARGB_8BIT, ColorSpace::REC_709,
+				1u, 0u, nullptr, AnalysisLumaRange::Full, false, true);
+			Assert::IsTrue(srcLimited.IsValid() && srcFullMisinterpreted.IsValid());
+
+			AnalysisLumaSample limBlack = {}, limWhite = {}, fullBlack = {}, fullWhite = {};
+			Assert::IsTrue(srcLimited.Sample(0, 0, limBlack) && srcLimited.Sample(1, 0, limWhite));
+			Assert::IsTrue(srcFullMisinterpreted.Sample(0, 0, fullBlack) && srcFullMisinterpreted.Sample(1, 0, fullWhite));
+			Assert::AreEqual<uint16_t>(64u, limBlack.luma);
+			Assert::AreEqual<uint16_t>(940u, limWhite.luma);
+			Assert::AreNotEqual(limBlack.luma, fullBlack.luma);
+			Assert::IsTrue(fullBlack.luma > 64u, L"Misinterpreting limited RGB black (16) as full-range lifts analysis luma above studio floor 64");
+			Assert::AreNotEqual(limWhite.luma, fullWhite.luma);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(M403b_GpuRgbUnpackProductionReprAndContractDistinguishLimitedAndFullRgb)
@@ -503,6 +602,91 @@ namespace Tests
 			Assert::IsTrue(r12Auto.full && r12Auto.colorDepth == 12 && r12Auto.bitShift == 4);
 			const auto r210Contract = ::GpuRgbUnpack::Contract(VideoFrameEncoding::R210);
 			Assert::IsTrue(r210Contract.sampleRange == VideoFrameSampleRange::LIMITED);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TwoPlane420FormatterPreInitAndBoundsAndMissedFramesCrossZero)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TwoPlane420FormatterPreInitAndBoundsAndMissedFramesCrossZero)
+		{
+			// 1. CTwoPlane420VideoFrameFormatter pre-init throw, null/invalid/odd-width state guards, and max-dimension contract.
+			CTwoPlane420VideoFrameFormatter formatter;
+			Assert::AreEqual(0L, formatter.GetOutFrameSize(), L"uninitialized formatter reports 0 output bytes");
+			uint8_t dummyIn[16] = {};
+			uint8_t dummyOut[16] = {};
+			VideoFrame dummyFrame(dummyIn, 1, 0, nullptr);
+			bool threwPreInit = false;
+			try { (void)formatter.FormatVideoFrame(dummyFrame, dummyOut); }
+			catch (const std::runtime_error&) { threwPreInit = true; }
+			Assert::IsTrue(threwPreInit, L"FormatVideoFrame before OnVideoState must throw std::runtime_error");
+
+			VideoStateComPtr nullState;
+			bool threwNullState = false;
+			try { formatter.OnVideoState(nullState); }
+			catch (const std::runtime_error&) { threwNullState = true; }
+			Assert::IsTrue(threwNullState, L"OnVideoState(nullptr) must throw std::runtime_error");
+
+			VideoStateComPtr invalidState = new VideoState();
+			invalidState->valid = false;
+			bool threwInvalidState = false;
+			try { formatter.OnVideoState(invalidState); }
+			catch (const std::runtime_error&) { threwInvalidState = true; }
+			Assert::IsTrue(threwInvalidState, L"OnVideoState on default invalid VideoState (missing displayMode) must throw std::runtime_error");
+
+			VideoStateComPtr unsupportedEncState = new VideoState();
+			unsupportedEncState->valid = true;
+			unsupportedEncState->videoFrameEncoding = VideoFrameEncoding::V210;
+			unsupportedEncState->displayMode = std::make_shared<DisplayMode>(1920u, 1080u, false, 60000u, 1000u);
+			bool threwUnsupportedEnc = false;
+			try { formatter.OnVideoState(unsupportedEncState); }
+			catch (const std::runtime_error&) { threwUnsupportedEnc = true; }
+			Assert::IsTrue(threwUnsupportedEnc, L"OnVideoState with non-two-plane-420 encoding must throw std::runtime_error");
+
+			VideoStateComPtr oddWidthState = new VideoState();
+			oddWidthState->valid = true;
+			oddWidthState->videoFrameEncoding = VideoFrameEncoding::P010;
+			oddWidthState->displayMode = std::make_shared<DisplayMode>(1921u, 1080u, false, 60000u, 1000u);
+			std::string oddErr;
+			try { formatter.OnVideoState(oddWidthState); }
+			catch (const std::runtime_error& e) { oddErr = e.what(); }
+			Assert::IsTrue(oddErr.find("odd frame width is not supported") != std::string::npos,
+				L"OnVideoState with odd frame width 1921x1080 must throw std::runtime_error");
+
+			// Note: Bill's DisplayMode constructor caps dimensions at 10000x10000 (DisplayMode.cpp:27-31),
+			// so 10000x10000 exercises the live OnVideoState ceiling while OutRowBytes/ChromaRows verify > LONG_MAX arithmetic.
+			VideoStateComPtr validMax = new VideoState();
+			validMax->valid = true;
+			validMax->videoFrameEncoding = VideoFrameEncoding::P010;
+			validMax->displayMode = std::make_shared<DisplayMode>(10000u, 10000u, false, 60000u, 1000u);
+			formatter.OnVideoState(validMax);
+			Assert::AreEqual(300000000L, formatter.GetOutFrameSize(), L"10000x10000 P010 output frame size");
+			Assert::IsFalse(formatter.FormatVideoFrame(dummyFrame, nullptr), L"null outBuffer returns false");
+
+			const size_t hugeBytes = CTwoPlane420VideoFrameFormatter::OutRowBytes(40000u) *
+				static_cast<size_t>(40000u + CTwoPlane420VideoFrameFormatter::ChromaRows(40000u));
+			Assert::IsTrue(hugeBytes > static_cast<size_t>((std::numeric_limits<LONG>::max)()),
+				L"40000x40000 two-plane 4:2:0 exceeds LONG_MAX");
+
+			// 2. MagewellBackend::MissedFramesBetween cross-zero int64_t spans without signed overflow.
+			constexpr uint32_t kPeriod60 = 166667u;
+			Assert::AreEqual<uint64_t>(3ull,
+				MagewellBackend::MissedFramesBetween(-333333LL, 333333LL, kPeriod60, 60ull),
+				L"cross-zero 4-period span (-333333 to +333333) yields 3 missed frames");
+			Assert::AreEqual<uint64_t>(0ull,
+				MagewellBackend::MissedFramesBetween((std::numeric_limits<int64_t>::min)() + 100LL, 100LL, kPeriod60, 60ull),
+				L"extreme cross-zero span exceeding maxGapFrames returns 0 cleanly without signed overflow");
+			Assert::AreEqual<uint64_t>(0ull,
+				MagewellBackend::MissedFramesBetween(500000LL, 500000LL, kPeriod60, 60ull),
+				L"equal timestamps report 0 missed frames");
+			Assert::AreEqual<uint64_t>(0ull,
+				MagewellBackend::MissedFramesBetween(500000LL, 100000LL, kPeriod60, 60ull),
+				L"backwards timestamps report 0 missed frames");
+			Assert::AreEqual<uint64_t>(0ull,
+				MagewellBackend::MissedFramesBetween(-100000LL, 300000LL, 0u, 60ull),
+				L"zero framePeriod100ns reports 0 missed frames");
+			Assert::AreEqual<uint64_t>(0ull,
+				MagewellBackend::MissedFramesBetween(-80000LL, 100000LL, kPeriod60, 60ull),
+				L"single-period cross-zero step with sub-half-period jitter reports 0 missed frames");
 		}
 	};
 }

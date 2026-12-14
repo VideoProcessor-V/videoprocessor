@@ -133,19 +133,22 @@ namespace Tests
 
 			TEST_METHOD(IngressMapsEveryEnqueueFact)
 			{
-				// The extension path and a direct Shadow fed the same facts record the same events.
+				// The extension path and a direct Shadow fed the same facts (including sourceSeconds) record the same events.
 				ResyncExtension ext;
 				FakeRenderer r;
 				Apply(ext, &r, "shadow", false, 3);
+				r.resync.SetStormSourceTime(true);
 				VpResync::Shadow direct;
 				direct.Configure(VpResync::Shadow::Mode::Shadow,
 					FramesInFlight(AlphaQueuePolicy::HardCapacity(AlphaQueuePolicy::DEFAULT_DESIRED_DEPTH), 3, 0, 2, 0));
+				direct.SetStormSourceTime(true);
 				for (int64_t s = 1; s <= 12; ++s)
 				{
 					RE::IngressContext c = Frame(&r, s, s == 6);
 					if (s == 9) { c.discontinuity = true; c.overflowSuccessor = 8; }
+					const double srcSec = static_cast<double>(c.timestamp) / static_cast<double>(c.ticksPerSecond);
 					ext.OnIngress(c);
-					direct.OnEnqueue(FactsOf(c), 1.0);
+					direct.OnEnqueue(FactsOf(c), 1.0, srcSec);
 				}
 				std::string viaExtension, viaDirect;
 				Assert::IsTrue(r.resync.EventLines(viaExtension));
@@ -153,6 +156,15 @@ namespace Tests
 				// The era number is process-global (each Indicator gets the next one); everything after it must match.
 				Assert::AreEqual(viaDirect.substr(viaDirect.find(' ')), viaExtension.substr(viaExtension.find(' ')));
 				Assert::AreEqual<uint64_t>(12, r.resync.PulldownCursorSeq(), L"B2: the pulldown cursor follows the ingress");
+				Assert::AreEqual<uint64_t>(0, r.resync.StormClockMissing(), L"valid source timestamps must not trigger StormClockMissing");
+				Assert::AreEqual<uint64_t>(0, direct.StormClockMissing(), L"direct Shadow fed matching sourceSeconds must not trigger StormClockMissing");
+
+				// Negative control: timestamp == 0 maps to sourceSeconds = -1.0 and increments StormClockMissing on event emission.
+				RE::IngressContext missingTs = Frame(&r, 13);
+				missingTs.timestamp = 0;
+				missingTs.discontinuity = true;
+				ext.OnIngress(missingTs);
+				Assert::AreEqual<uint64_t>(1, r.resync.StormClockMissing(), L"timestamp == 0 must increment StormClockMissing");
 			}
 
 			TEST_METHOD(OneSealPerFrameInOnOnly)
@@ -317,6 +329,13 @@ namespace Tests
 				{
 					std::atomic<bool> returned{ false };
 					std::thread worker([&]() { teardown(); returned.store(true, std::memory_order_release); });
+					struct ScopedWorkerJoin
+					{
+						std::thread& th;
+						const std::function<void()>& unstuck;
+						std::atomic<bool>& done;
+						~ScopedWorkerJoin() { if (th.joinable()) { if (!done.load(std::memory_order_acquire)) unstuck(); th.join(); } }
+					} workerGuard{ worker, unstick, returned };
 					const auto deadline = std::chrono::steady_clock::now() + kTeardownLimit;
 					while (!returned.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
 						std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -402,7 +421,7 @@ namespace Tests
 
 				// The stand-in reader section on a helper thread: raise, hold until told, lower.
 				std::atomic<bool> raised{ false }, endSection{ false }, lowered{ false };
-				std::thread reader([&]()
+				std::thread reader([copy, &raised, &endSection, &lowered]()
 				{
 					copy->inSection.fetch_add(1, std::memory_order_acq_rel);
 					raised.store(true, std::memory_order_release);
@@ -411,12 +430,25 @@ namespace Tests
 					copy->inSection.fetch_sub(1, std::memory_order_acq_rel);
 					lowered.store(true, std::memory_order_release);
 				});
+				struct ScopedReaderJoin
+				{
+					std::atomic<bool>& stopFlag;
+					std::thread& th;
+					~ScopedReaderJoin() { stopFlag.store(true, std::memory_order_release); if (th.joinable()) th.join(); }
+				} readerGuard{ endSection, reader };
 				while (!raised.load(std::memory_order_acquire))
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
 				const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
 				std::atomic<bool> returned{ false };
 				std::thread teardown([&]() { binding.reset(); returned.store(true, std::memory_order_release); });
+				struct ScopedTeardownJoin
+				{
+					std::atomic<bool>& stopFlag;
+					std::shared_ptr<Vpv::Resync::HostResync>& held;
+					std::thread& th;
+					~ScopedTeardownJoin() { stopFlag.store(true, std::memory_order_release); if (th.joinable()) { held.reset(); th.join(); } }
+				} teardownGuard{ endSection, copy, teardown };
 				std::this_thread::sleep_for(kHeld);
 				const bool returnedWhileHeld = returned.load(std::memory_order_acquire);
 				endSection.store(true, std::memory_order_release);
@@ -573,6 +605,12 @@ namespace Tests
 							started.store(true, std::memory_order_release);
 						}
 					});
+					struct ScopedStopJoin
+					{
+						std::atomic<bool>& flag;
+						std::thread& th;
+						~ScopedStopJoin() { flag.store(true, std::memory_order_release); if (th.joinable()) th.join(); }
+					} readerGuard{ stop, reader };
 					while (!started.load(std::memory_order_acquire))
 						std::this_thread::yield();
 					const uint64_t before = ResyncExtension::LeakedSnapshotsAtTeardown();
@@ -919,6 +957,12 @@ namespace Tests
 					std::atomic<bool> stop{ false };
 					std::atomic<uint64_t> sink{ 0 };
 					std::vector<std::thread> loadThreads;
+					struct ScopedPoolJoin
+					{
+						std::atomic<bool>& stopFlag;
+						std::vector<std::thread>& threads;
+						~ScopedPoolJoin() { stopFlag.store(true, std::memory_order_release); for (std::thread& t : threads) if (t.joinable()) t.join(); }
+					} loadGuard{ stop, loadThreads };
 					if (underLoad)
 					{
 						for (int t = 0; t < 2; ++t)
@@ -929,10 +973,12 @@ namespace Tests
 								sink.fetch_add(x, std::memory_order_relaxed);
 							});
 					}
+					struct ScopedThreadJoin { std::thread& th; ~ScopedThreadJoin() { if (th.joinable()) th.join(); } };
 					std::thread demandThread([&]() {
 						for (int i = 0; i < 200; ++i)
 							ResyncExtension::SetSealDemand(&r, (i & 1) == 0);
 					});
+					ScopedThreadJoin demandGuard{ demandThread };
 					std::thread ingressThread([&]() {
 						for (int64_t s = 1; s <= 200; ++s)
 						{
@@ -940,6 +986,7 @@ namespace Tests
 							ext.OnIngress(ic);
 						}
 					});
+					ScopedThreadJoin ingressGuard{ ingressThread };
 					uint64_t driveTakes = 0;
 					for (int64_t s = 1; s <= 200; ++s)
 					{
@@ -1574,6 +1621,18 @@ namespace Tests
 								postTeardownTrue.fetch_add(1u, std::memory_order_relaxed);
 						}
 					});
+					struct ScopedReaderJoin
+					{
+						std::atomic<bool>& goFlag;
+						std::atomic<bool>& stopFlag;
+						std::thread& th;
+						~ScopedReaderJoin()
+						{
+							goFlag.store(true, std::memory_order_release);
+							stopFlag.store(true, std::memory_order_release);
+							if (th.joinable()) th.join();
+						}
+					} readerGuard{ go, stop, reader };
 
 					go.store(true, std::memory_order_release);
 					for (int step = 0; step < 32; ++step)
@@ -1603,6 +1662,71 @@ namespace Tests
 					Assert::IsTrue(ResyncExtension::LookupFor(hostKey) == nullptr,
 						L"LookupFor returns null after teardown");
 					snap.reset();
+				}
+			}
+
+			// AUD02-G06: 4-arg PulldownResyncStep liveResetRequest pre-absorbs once, suppresses duplicate FULL,
+			// still resets on intervening non-seek renderer reset, and resets under shadow/off negative controls.
+			BEGIN_TEST_METHOD_ATTRIBUTE(PulldownResyncStepFourArgLiveResetPreAbsorbsOnceAndSuppressesDuplicate)
+				TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+			END_TEST_METHOD_ATTRIBUTE()
+			TEST_METHOD(PulldownResyncStepFourArgLiveResetPreAbsorbsOnceAndSuppressesDuplicate)
+			{
+				// Positive path under resync_event = on.
+				{
+					ResyncExtension ext;
+					FakeRenderer r;
+					Apply(ext, &r, "on");
+					Ingress(ext, &r, 1, 1);
+					const Vpv::Resync::PulldownStep latch = Vpv::Resync::PulldownResyncStep(&r, false, false, 1);
+					Assert::IsTrue(latch.driving, L"resync_event = on drives PulldownResyncStep");
+					AssertNoAction(latch, L"first step latches cursor on gen = 1");
+
+					const Vpv::Resync::PulldownStep preAbsorb = Vpv::Resync::PulldownResyncStep(&r, false, true, 2);
+					Assert::IsTrue(preAbsorb.driving, L"pre-absorb stays driving");
+					Assert::IsTrue(preAbsorb.absorb, L"liveResetRequest = true pre-absorbs before Indicator catches up");
+					Assert::IsFalse(preAbsorb.reset, L"pre-absorb must not reset pulldown");
+					Assert::AreEqual(1ULL, ResyncExtension::For(&r)->pulldownAbsorbs.load(),
+						L"pre-absorb increments pulldownAbsorbs once");
+
+					// Enqueue gen = 2 live queue reset frame; duplicate absorb must be suppressed.
+					ArmQueue(ext, &r, 2, "live queue reset");
+					Ingress(ext, &r, 2, 2);
+					const Vpv::Resync::PulldownStep dup = Vpv::Resync::PulldownResyncStep(&r, false, false, 2);
+					Assert::IsTrue(dup.driving);
+					Assert::IsFalse(dup.absorb, L"duplicate absorb for gen = 2 live queue reset must be suppressed");
+					Assert::IsFalse(dup.reset, L"suppressed duplicate must not reset");
+					Assert::AreEqual(1ULL, ResyncExtension::For(&r)->pulldownAbsorbs.load(),
+						L"pulldownAbsorbs remains 1 after suppressed duplicate");
+
+					// Intervening non-seek renderer reset on gen = 4 still triggers reset == true.
+					ArmQueue(ext, &r, 4, "renderer reset");
+					Ingress(ext, &r, 3, 4);
+					const Vpv::Resync::PulldownStep nonSeek = Vpv::Resync::PulldownResyncStep(&r, false, false, 4);
+					Assert::IsTrue(nonSeek.driving);
+					Assert::IsTrue(nonSeek.reset, L"non-seek renderer reset on gen = 4 must trigger reset");
+					Assert::IsFalse(nonSeek.absorb, L"non-seek renderer reset must not absorb");
+					Assert::AreEqual(1ULL, ResyncExtension::For(&r)->pulldownAbsorbs.load(),
+						L"pulldownAbsorbs unchanged on non-seek reset");
+				}
+
+				// Same-input negative controls: shadow and off modes yield !driving && reset && !absorb.
+				const char* modes[2] = { "shadow", "off" };
+				for (int i = 0; i < 2; ++i)
+				{
+					ResyncExtension ext;
+					FakeRenderer r;
+					Apply(ext, &r, modes[i]);
+					Ingress(ext, &r, 1, 1);
+					const Vpv::Resync::PulldownStep init = Vpv::Resync::PulldownResyncStep(&r, false, false, 1);
+					Assert::IsFalse(init.driving, L"shadow/off never drives");
+
+					const Vpv::Resync::PulldownStep neg = Vpv::Resync::PulldownResyncStep(&r, false, true, 2);
+					Assert::IsFalse(neg.driving, L"negative control: shadow/off must not drive");
+					Assert::IsTrue(neg.reset, L"negative control: liveResetRequest folds into reset when !driving");
+					Assert::IsFalse(neg.absorb, L"negative control: shadow/off must not absorb");
+					Assert::AreEqual(0ULL, ResyncExtension::For(&r)->pulldownAbsorbs.load(),
+						L"negative control: shadow/off records zero pulldownAbsorbs");
 				}
 			}
 		};

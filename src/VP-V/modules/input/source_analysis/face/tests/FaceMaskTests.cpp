@@ -52,6 +52,8 @@ using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -411,6 +413,55 @@ namespace VideoProcessorTest
 			Assert::AreEqual(64, m.width);
 			Assert::AreEqual(255.0f, m.planes[0]);
 			Assert::IsFalse(FaceMask::BuildModelInput(VpSkeleton::SourceFrameView(), 640, m), L"an invalid view is refused");
+		}
+
+		// AUD02-G27: BuildModelInput honours padded strideSamples (excluding 0xFFFFu padding sentinel) across msbShift {8,6,4,0}.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BuildModelInputHonorsPaddedStrideAndNonTenBitMsbShifts)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BuildModelInputHonorsPaddedStrideAndNonTenBitMsbShifts)
+		{
+			constexpr uint32_t kW = 128, kH = 72, kStride = 160;
+			auto buildForShift = [&](uint8_t msbShift, uint32_t viewStride, FaceMask::ModelInput& out) {
+				std::vector<uint16_t> buf(size_t(kH) * size_t(kStride), 0xFFFFu);
+				for (uint32_t y = 0; y < kH; ++y)
+					for (uint32_t x = 0; x < kW; ++x)
+					{
+						const uint32_t c8 = 24u + ((x + y) % 192u);
+						const uint32_t c16 = c8 << 8;
+						buf[size_t(y) * size_t(kStride) + size_t(x)] = static_cast<uint16_t>(c16 >> msbShift);
+					}
+				VpSkeleton::SourceFrameView v;
+				v.seq = 1u;
+				v.luma = buf.data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = viewStride;
+				v.msbShift = msbShift;
+				Assert::IsTrue(FaceMask::BuildModelInput(v, 128, out), L"BuildModelInput succeeded");
+			};
+
+			FaceMask::ModelInput ref;
+			buildForShift(6u, kStride, ref);
+			Assert::AreEqual(128, ref.width);
+			Assert::AreEqual(72, ref.usedHeight);
+			for (uint8_t shift : { uint8_t(8u), uint8_t(4u), uint8_t(0u) })
+			{
+				FaceMask::ModelInput got;
+				buildForShift(shift, kStride, got);
+				Assert::AreEqual(ref.planes.size(), got.planes.size());
+				for (size_t i = 0; i < ref.planes.size(); ++i)
+					Assert::AreEqual(ref.planes[i], got.planes[i], 1e-4f,
+						L"padded stride produces identical gray plane across msbShift 8/6/4/0 with zero 0xFFFFu bleed");
+			}
+
+			// Negative control: wrong strideSamples == width reads the 0xFFFFu padding sentinel into active rows.
+			FaceMask::ModelInput badStride;
+			buildForShift(6u, kW, badStride);
+			float maxDiff = 0.0f;
+			for (size_t i = 0; i < ref.planes.size(); ++i)
+				maxDiff = (std::max)(maxDiff, std::fabs(badStride.planes[i] - ref.planes[i]));
+			Assert::IsTrue(maxDiff > 100.0f, L"negative control: wrong strideSamples bleeds 0xFFFFu padding sentinel");
 		}
 
 		TEST_METHOD(DecodeFollowsTheYuNetLawAndNmsKeepsOneBoxPerFace)
@@ -1057,6 +1108,100 @@ namespace VideoProcessorTest
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 			Assert::IsTrue(selfDone->load(std::memory_order_acquire), L"self-release path completed without deadlock or terminate");
+		}
+
+		// AUD02-G27: FaceMask::ShutdownReaper(1ms) timeout returns false, increments overdue, and engages RetireNote();
+		// RAII guard unblocks the fake detector, drains the detached reaper thread, and restores overdue.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ShutdownReaperTimeoutIncrementsOverdueAndEngagesRetireNote)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ShutdownReaperTimeoutIncrementsOverdueAndEngagesRetireNote)
+		{
+			Assert::IsTrue(FaceMask::ShutdownReaper(std::chrono::seconds(5)), L"precondition: reaper drained");
+			const uint64_t overdueBefore = FaceMask::Reaper()->overdue.load();
+
+			struct Gate
+			{
+				std::mutex mu;
+				std::condition_variable cv;
+				bool released = false;
+				std::atomic<bool> openEntered{ false };
+				void Unblock()
+				{
+					{
+						std::lock_guard<std::mutex> lk(mu);
+						released = true;
+					}
+					cv.notify_all();
+				}
+			};
+			struct BlockingOpenDetector final : FaceMask::DetectorInterface
+			{
+				std::shared_ptr<Gate> g;
+				explicit BlockingOpenDetector(std::shared_ptr<Gate> gate) : g(std::move(gate)) {}
+				bool Open(const FaceMask::DetectorConfig&) override
+				{
+					g->openEntered.store(true);
+					std::unique_lock<std::mutex> lk(g->mu);
+					g->cv.wait(lk, [this]() { return g->released; });
+					return true;
+				}
+				bool IsOpen() const override { return true; }
+				FaceMask::Absence State() const override { return FaceMask::Absence::None; }
+				std::string LastError() const override { return std::string(); }
+				std::string DeviceName() const override { return "blocking-open"; }
+				bool Detect(const FaceMask::ModelInput&, int, int, std::vector<FaceMask::Box>&, bool* trunc) override
+				{
+					if (trunc) *trunc = false;
+					return true;
+				}
+				void RequestTerminate() override {}
+			};
+
+			auto gate = std::make_shared<Gate>();
+			struct ReaperRestoreGuard
+			{
+				std::shared_ptr<Gate> g;
+				uint64_t savedOverdue = 0;
+				~ReaperRestoreGuard()
+				{
+					if (g)
+						g->Unblock();
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+					while ((FaceMask::RetireStatus().threads != 0 || FaceMask::RetireStatus().pending != 0u)
+						&& std::chrono::steady_clock::now() < deadline)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					FaceMask::Reaper()->overdue.store(savedOverdue);
+				}
+			} guard{ gate, overdueBefore };
+
+			FaceMask::DetectorConfig cfg;
+			cfg.backend = FaceMask::Backend::Cpu;
+			auto prod = std::make_shared<FaceMask::Producer>(cfg, true,
+				[gate]() { return std::unique_ptr<FaceMask::DetectorInterface>(new BlockingOpenDetector(gate)); });
+			const FaceFixture::Plane p64 = FaceFixture::UniformPlane(64, 64, 502u);
+			prod->Offer(p64.View(1));
+			const auto enterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!gate->openEntered.load() && std::chrono::steady_clock::now() < enterDeadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::IsTrue(gate->openEntered.load(), L"worker entered blocking Open");
+
+			FaceMask::Retire(std::move(prod));
+			Assert::IsFalse(FaceMask::ShutdownReaper(std::chrono::milliseconds(1)),
+				L"ShutdownReaper(1ms) times out while detector is blocked in Open");
+			Assert::AreEqual(overdueBefore + 1u, FaceMask::RetireStatus().overdue,
+				L"timeout increments RetireStatus().overdue");
+			const std::string note = FaceMask::RetireNote();
+			Assert::IsTrue(note.find("exceeded the bound") != std::string::npos,
+				L"RetireNote() surfaces the shutdown timeout");
+
+			gate->Unblock();
+			const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while ((FaceMask::RetireStatus().threads != 0 || FaceMask::RetireStatus().pending != 0u)
+				&& std::chrono::steady_clock::now() < drainDeadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			Assert::AreEqual(0, FaceMask::RetireStatus().threads, L"detached reaper drained to 0 live threads");
+			Assert::AreEqual(size_t(0), FaceMask::RetireStatus().pending, L"detached reaper drained to 0 pending");
 		}
 	};
 

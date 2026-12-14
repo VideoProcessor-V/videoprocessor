@@ -15,11 +15,17 @@ namespace VideoProcessorTest
 	public:
 		TEST_METHOD(WideLumaMatchesTheAxisLawAndOffStaysLegacy)
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
+			struct PlTexGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				~PlTexGuard() { if (g && tex) pl_tex_destroy(g, &tex); }
+			};
 			GpuRgbUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
 			auto download = [&](pl_tex tex)
@@ -47,13 +53,13 @@ namespace VideoProcessorTest
 					const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
 					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
 					for (BYTE& b : source) b = static_cast<BYTE>(next());
-					pl_tex rgb = nullptr, legacyLuma = nullptr, wideLuma = nullptr, wideRgb = nullptr;
+					PlTexGuard rgbGuard{ gpu }, legacyLumaGuard{ gpu }, wideLumaGuard{ gpu }, wideRgbGuard{ gpu };
 					unpack.SetWideLuma(false);
-					Assert::IsTrue(unpack.Unpack(encoding, bt2020, source.data(), rowBytes, width, height, rgb, legacyLuma));
-					const std::vector<uint16_t> off = download(legacyLuma), picture = download(rgb);
+					Assert::IsTrue(unpack.Unpack(encoding, bt2020, source.data(), rowBytes, width, height, rgbGuard.tex, legacyLumaGuard.tex));
+					const std::vector<uint16_t> off = download(legacyLumaGuard.tex), picture = download(rgbGuard.tex);
 					unpack.SetWideLuma(true);
-					Assert::IsTrue(unpack.Unpack(encoding, bt2020, source.data(), rowBytes, width, height, wideRgb, wideLuma));
-					const std::vector<uint16_t> on = download(wideLuma);
+					Assert::IsTrue(unpack.Unpack(encoding, bt2020, source.data(), rowBytes, width, height, wideRgbGuard.tex, wideLumaGuard.tex));
+					const std::vector<uint16_t> on = download(wideLumaGuard.tex);
 					unpack.SetWideLuma(false);   // the default again
 					const int64_t* cy = bt2020 ? rec2020 : bt709;
 					// Exact algebraic worst-case Q6 gap between wide AxisQ6(y12, 4095, Scale) and legacy (y10 << 6):
@@ -90,11 +96,11 @@ namespace VideoProcessorTest
 						std::vector<BYTE> perturbed = source;
 						const BYTE fill = off[0] < 32768u ? BYTE(0xFF) : BYTE(0x00);
 						std::fill(perturbed.begin(), perturbed.begin() + 36, fill);
-						pl_tex perturbedRgb = nullptr, perturbedLuma = nullptr;
+						PlTexGuard perturbedRgbGuard{ gpu }, perturbedLumaGuard{ gpu };
 						unpack.SetWideLuma(true);
-						Assert::IsTrue(unpack.Unpack(encoding, bt2020, perturbed.data(), rowBytes, width, height, perturbedRgb, perturbedLuma));
+						Assert::IsTrue(unpack.Unpack(encoding, bt2020, perturbed.data(), rowBytes, width, height, perturbedRgbGuard.tex, perturbedLumaGuard.tex));
 						unpack.SetWideLuma(false);
-						const std::vector<uint16_t> mutated = download(perturbedLuma);
+						const std::vector<uint16_t> mutated = download(perturbedLumaGuard.tex);
 						const int64_t q0 = picture[0] >> 4, q1 = picture[1] >> 4, q2 = picture[2] >> 4;
 						const uint32_t unperturbedWant = Vpv::AnalysisDomain::AxisQ6(
 							Vpv::AnalysisDomain::Luma12FromRgb12(cy[0], cy[1], cy[2], q0, q1, q2), 4095, Vpv::AnalysisDomain::AxisLaw::Scale);
@@ -102,15 +108,10 @@ namespace VideoProcessorTest
 							L"negative control: a perturbed production output fails the axis-law check");
 						Assert::IsFalse(withinGap(mutated[0], off[0]),
 							L"negative control: a perturbed production output fails the 73-unit gap check");
-						pl_tex_destroy(gpu, &perturbedRgb);
-						pl_tex_destroy(gpu, &perturbedLuma);
 					}
-					pl_tex_destroy(gpu, &rgb);
-					pl_tex_destroy(gpu, &legacyLuma);
-					pl_tex_destroy(gpu, &wideLuma);
-					pl_tex_destroy(gpu, &wideRgb);
 				}
 			Assert::IsTrue(sawFraction);
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 }

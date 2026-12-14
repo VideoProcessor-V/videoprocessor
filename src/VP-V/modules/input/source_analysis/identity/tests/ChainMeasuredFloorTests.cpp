@@ -23,6 +23,7 @@
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainLines.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -255,9 +256,11 @@ namespace Tests
 
 		inline std::string MakeTempSubdir(const char* name)
 		{
+			static std::atomic<uint64_t> seq{ 0u };
 			char temp[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, temp);
-			const std::string dir = std::string(temp) + name;
+			const std::string dir = std::string(temp) + name + "_" + std::to_string(GetCurrentProcessId()) + "_" +
+				std::to_string(seq.fetch_add(1u, std::memory_order_relaxed) + 1u);
 			CreateDirectoryA(dir.c_str(), nullptr);
 			return dir;
 		}
@@ -274,6 +277,63 @@ namespace Tests
 			} while (FindNextFileA(h, &fd));
 			FindClose(h);
 		}
+
+		struct ScopedTempDir
+		{
+			std::string path;
+			explicit ScopedTempDir(const char* name) : path(MakeTempSubdir(name))
+			{
+				ClearCsvInDir(path + "\\cost");
+				ClearCsvInDir(path);
+			}
+			~ScopedTempDir()
+			{
+				const std::string costDir = path + "\\cost";
+				ClearCsvInDir(costDir);
+				RemoveDirectoryA(costDir.c_str());
+				ClearCsvInDir(path);
+				RemoveDirectoryA(path.c_str());
+			}
+		};
+
+		struct ScopedEnvVar
+		{
+			const char* name_;
+			std::string prev_;
+			bool hadPrev_ = false;
+			ScopedEnvVar(const char* n, const char* val) : name_(n)
+			{
+				char* cur = nullptr;
+				size_t len = 0;
+				if (_dupenv_s(&cur, &len, name_) == 0 && cur != nullptr)
+				{
+					prev_ = cur;
+					hadPrev_ = true;
+					std::free(cur);
+				}
+				_putenv_s(name_, val);
+			}
+			~ScopedEnvVar() { _putenv_s(name_, hadPrev_ ? prev_.c_str() : ""); }
+			ScopedEnvVar(const ScopedEnvVar&) = delete;
+			ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+		};
+
+		struct ScopedSeamReel
+		{
+			SidChain::EvalSeam* seam;
+			std::string reel;
+			bool active = false;
+			ScopedSeamReel(SidChain::EvalSeam& s, const char* r) : seam(&s), reel(r), active(true) { seam->reelBegin(reel); }
+			void End()
+			{
+				if (active)
+				{
+					active = false;
+					seam->reelEnd(reel);
+				}
+			}
+			~ScopedSeamReel() { End(); }
+		};
 
 		// RAII scope clearing diagnostic dump env vars even if an assertion throws.
 		struct DiagEnvGuard
@@ -647,11 +707,10 @@ namespace Tests
 
 			// 3. diagEvals open WITHOUT observer => shadow computation also runs for Dump v4.
 			{
-				const std::string dir = MakeTempSubdir("sid_floor_shadow_gate_v4");
-				ClearCsvInDir(dir);
-				_putenv_s("VP_SID_DUMP_V4_DIR", dir.c_str());
+				ScopedTempDir dirGuard("sid_floor_shadow_gate_v4");
 				uint64_t measuredCount = 0;
 				{
+					ScopedEnvVar v4EnvGuard("VP_SID_DUMP_V4_DIR", dirGuard.path.c_str());
 					ManualClock clk;
 					C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
 					est.SetSynchronous(true);
@@ -661,11 +720,8 @@ namespace Tests
 					measuredCount = est.GetCounters().floorMeasured;
 					est.Stop();
 				}
-				_putenv_s("VP_SID_DUMP_V4_DIR", "");
 				Assert::AreEqual<uint64_t>(1u, measuredCount,
 					L"diagEvals open without observer must still compute shadow floorMeasured");
-				ClearCsvInDir(dir);
-				RemoveDirectoryA(dir.c_str());
 			}
 		}
 
@@ -803,12 +859,12 @@ namespace Tests
 			const double expectedConst = C::MeasuredFloorCodes(snapConst, 4.0);
 			Assert::AreEqual(4.0 / std::sqrt(12.0), expectedConst, 1e-12);
 
-			const std::string v4Dir = MakeTempSubdir("sid_floor_v4_csv_test");
-			ClearCsvInDir(v4Dir);
-			_putenv_s("VP_SID_DUMP_V4_DIR", v4Dir.c_str());
+			ScopedTempDir v4DirGuard("sid_floor_v4_csv_test");
+			const std::string& v4Dir = v4DirGuard.path;
 
 			uint64_t diagMeasuredCount = 0;
 			{
+				ScopedEnvVar envVarGuard("VP_SID_DUMP_V4_DIR", v4Dir.c_str());
 				// Destroy ChainEstimator before reading CSV so Diag::File::~File() flushes and closes the file.
 				ManualClock clk;
 				C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
@@ -821,7 +877,6 @@ namespace Tests
 				diagMeasuredCount = est.GetCounters().floorMeasured;
 				est.Stop();
 			}
-			_putenv_s("VP_SID_DUMP_V4_DIR", "");
 			Assert::AreEqual<uint64_t>(2u, diagMeasuredCount, L"diagEvals computed floorMeasured for both dumped rows");
 
 			{
@@ -860,27 +915,22 @@ namespace Tests
 					L"row 2 floor_measured column must parse to quantization floor 4/sqrt(12)");
 				Assert::AreEqual(D::Num(expectedConst), cols2.back());
 			}
-			ClearCsvInDir(v4Dir);
-			RemoveDirectoryA(v4Dir.c_str());
-
 			// 3. Verify CAL_DUMP v3 27-column contract is completely untouched (schema AND active floor_codes value).
 			SidChain::ApplyRegistrations();
 			SidChain::EvalSeam& seam = SidChain::Seam();
 			Assert::IsTrue(static_cast<bool>(seam.reelBegin) && static_cast<bool>(seam.frame) && static_cast<bool>(seam.reelEnd),
 				L"ChainEvalSeam must be registered");
 
-			const std::string calDir = MakeTempSubdir("sid_floor_cal_v3_check");
-			const std::string calCostDir = calDir + "\\cost";
-			ClearCsvInDir(calCostDir);
-			ClearCsvInDir(calDir);
-			_putenv_s("VP_SOURCE_ID_CAL_DUMP", calDir.c_str());
-
-			seam.reelBegin("floor_cal_v3");
-			for (int i = 0; i < 4; ++i)
-				seam.frame(noisyPlane.luma.data(), noisyPlane.w, noisyPlane.h, noisyPlane.w,
-					static_cast<uint64_t>(i) + 1u, 1.1 * static_cast<double>(i));
-			seam.reelEnd("floor_cal_v3");
-			_putenv_s("VP_SOURCE_ID_CAL_DUMP", "");
+			ScopedTempDir calDirGuard("sid_floor_cal_v3_check");
+			const std::string& calDir = calDirGuard.path;
+			{
+				ScopedEnvVar calEnvGuard("VP_SOURCE_ID_CAL_DUMP", calDir.c_str());
+				ScopedSeamReel reelGuard(seam, "floor_cal_v3");
+				for (int i = 0; i < 4; ++i)
+					seam.frame(noisyPlane.luma.data(), noisyPlane.w, noisyPlane.h, noisyPlane.w,
+						static_cast<uint64_t>(i) + 1u, 1.1 * static_cast<double>(i));
+				reelGuard.End();
+			}
 
 			{
 				const std::string calPath = calDir + "\\floor_cal_v3.csv";
@@ -910,11 +960,6 @@ namespace Tests
 				}
 				Assert::IsTrue(calRows > 0, L"CAL_DUMP v3 produced candidate rows");
 			}
-
-			ClearCsvInDir(calCostDir);
-			RemoveDirectoryA(calCostDir.c_str());
-			ClearCsvInDir(calDir);
-			RemoveDirectoryA(calDir.c_str());
 		}
 	};
 }

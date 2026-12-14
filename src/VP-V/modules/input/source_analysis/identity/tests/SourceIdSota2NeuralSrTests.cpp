@@ -955,5 +955,76 @@ namespace Tests
 				estSafe.Stop();
 			}
 		}
+
+		// AUD02-G25: Direct unit contract for NeuralSrWitness::PrepareLineSet (alreadyPrepared = true across
+		// {512, 683, 768} bit-identical to alreadyPrepared = false) and stale-shape guard on a 512-px LineSet.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Sota2PrepareLineSetMatchesUnpreparedBitIdenticallyAndGuardsStaleShape)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Sota2PrepareLineSetMatchesUnpreparedBitIdenticallyAndGuardsStaleShape)
+		{
+			using namespace Sota2NeuralFx;
+
+			auto buildLineSet = [](int axisLen, int srcLen, int lineCount, uint64_t seed) {
+				C::LineSet ls;
+				ls.axis = 0;
+				ls.axisLen = axisLen;
+				ls.origin = 0;
+				ls.Resize(lineCount, axisLen);
+				SplitMix64 rng(seed);
+				std::vector<double> row;
+				for (int j = 0; j < lineCount; ++j)
+				{
+					SynthSteppedTextured2xLine(srcLen, axisLen, kLanczos3, true, rng, row);
+					double* dst = ls.Line(j);
+					for (int i = 0; i < axisLen; ++i)
+						dst[i] = row[static_cast<size_t>(i)];
+					ls.cross[static_cast<size_t>(j)] = j * 16;
+				}
+				return ls;
+			};
+
+			C::NeuralSrSettings cfg;
+			cfg.enabled = true;
+
+			const C::LineSet ls1024 = buildLineSet(1024, 512, 8, 0x507A2001ull);
+			C::NeuralSrWorkspace wsPrep;
+			C::NeuralSrWorkspace wsFresh;
+			Assert::IsTrue(C::NeuralSrWitness::PrepareLineSet(ls1024, cfg, wsPrep),
+				L"PrepareLineSet succeeds on valid 1024-px LineSet");
+			Assert::AreEqual(ls1024.count, wsPrep.preparedLineCount);
+			Assert::AreEqual(ls1024.length, wsPrep.preparedLineLen);
+			Assert::AreEqual(cfg.fftSize, wsPrep.preparedFftN);
+
+			const int candidates[3] = { 512, 683, 768 };
+			for (int candN : candidates)
+			{
+				const C::NeuralSrResult rPrep = C::NeuralSrWitness::Evaluate(ls1024, candN, 0.95, 1.0, cfg, wsPrep, true);
+				const C::NeuralSrResult rFresh = C::NeuralSrWitness::Evaluate(ls1024, candN, 0.95, 1.0, cfg, wsFresh, false);
+				Assert::AreEqual(static_cast<int>(rFresh.verdict), static_cast<int>(rPrep.verdict));
+				Assert::AreEqual(static_cast<int>(rFresh.reason), static_cast<int>(rPrep.reason));
+				Assert::AreEqual(rFresh.neuralUpscaled, rPrep.neuralUpscaled);
+				Assert::AreEqual(rFresh.edgePhaseBicoherence, rPrep.edgePhaseBicoherence, 0.0);
+				Assert::AreEqual(rFresh.edgeToInteriorHfRatio, rPrep.edgeToInteriorHfRatio, 0.0);
+				Assert::AreEqual(rFresh.hfKurtosis, rPrep.hfKurtosis, 0.0);
+				Assert::AreEqual(rFresh.interiorSpectralDropExcessDecades, rPrep.interiorSpectralDropExcessDecades, 0.0);
+				Assert::AreEqual(rFresh.validLines, rPrep.validLines);
+				Assert::AreEqual(rFresh.edgeSamples, rPrep.edgeSamples);
+				Assert::AreEqual(rFresh.interiorSamples, rPrep.interiorSamples);
+			}
+
+			// Stale-shape negative control: passing a 512-px LineSet with alreadyPrepared = true into a workspace
+			// prepared for 1024-px must safely invalidate the prepared cache and match unprepared evaluation bit-for-bit.
+			const C::LineSet ls512 = buildLineSet(512, 256, 8, 0x507A2002ull);
+			const C::NeuralSrResult rStale = C::NeuralSrWitness::Evaluate(ls512, 256, 0.95, 1.0, cfg, wsPrep, true);
+			const C::NeuralSrResult rRef512 = C::NeuralSrWitness::Evaluate(ls512, 256, 0.95, 1.0, cfg, wsFresh, false);
+			Assert::AreEqual(static_cast<int>(rRef512.verdict), static_cast<int>(rStale.verdict));
+			Assert::AreEqual(static_cast<int>(rRef512.reason), static_cast<int>(rStale.reason));
+			Assert::AreEqual(rRef512.edgePhaseBicoherence, rStale.edgePhaseBicoherence, 0.0);
+			Assert::AreEqual(rRef512.edgeToInteriorHfRatio, rStale.edgeToInteriorHfRatio, 0.0);
+			Assert::AreEqual(rRef512.hfKurtosis, rStale.hfKurtosis, 0.0);
+			Assert::AreEqual(rRef512.interiorSpectralDropExcessDecades, rStale.interiorSpectralDropExcessDecades, 0.0);
+			Assert::AreEqual(rRef512.validLines, rStale.validLines);
+		}
 	};
 }

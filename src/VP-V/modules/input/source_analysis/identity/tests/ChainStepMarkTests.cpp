@@ -779,5 +779,125 @@ namespace Tests
 				Assert::AreEqual(uint64_t(0), sm.Counters().confirmedByClassical);
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ChainEvidenceVoidBeforeMidOpenShotSplitAndMaxOpenSamplesCoalescing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ChainEvidenceVoidBeforeMidOpenShotSplitAndMaxOpenSamplesCoalescing)
+		{
+			using namespace SourceIdentity::Chain;
+
+			auto makeVr = [](int n, double stat, double baseCodes) {
+				VerifyResult vr;
+				CandidateResult cr;
+				cr.nProposed = n;
+				cr.n = n;
+				cr.valid = true;
+				cr.exactDone = true;
+				cr.kernel = 5;
+				cr.family = 2;
+				cr.stat = stat;
+				cr.coarseStat = stat;
+				cr.floorCodes = 0.3;
+				cr.baselineMedian = baseCodes;
+				cr.lineCount = 16;
+				cr.lineStat.assign(16u, stat);
+				cr.lineBase.assign(16u, baseCodes);
+				cr.lineRms.assign(16u, 0.3);
+				vr.candidates.push_back(cr);
+				return vr;
+			};
+
+			auto submitSample = [&](ChainEvidence& ev, int n, int64_t timeUs, uint32_t shotId) {
+				const VerifyResult vr = makeVr(n, -1.2, 8.0);
+				AxisObservation obs;
+				obs.verify = &vr;
+				obs.axisLen = 1920;
+				obs.floorCodes = 0.3;
+				obs.probeRan = true;
+				obs.probeSeen = true;
+				obs.shotId = shotId;
+				obs.timeUs = timeUs;
+				obs.rasterW = 1920;
+				obs.rasterH = 1080;
+				EvidenceUpdate u;
+				Assert::IsTrue(ev.Submit(0, obs, u));
+				return u;
+			};
+
+			// Part 1: Mid-open-shot VoidBefore split -> requeueToPending when post-cutoff dwell < minShotDwellSec.
+			{
+				EvidenceSettings s;
+				s.minShotDwellSec = 1.0;
+				s.incrementMax = 3.0;
+				s.shotCapFraction = 2.0; // cap > 25 nats so shot cap does not mask exact sums
+				s.windowMinSec = 60.0;
+				ChainEvidence ev(s);
+
+				// Open shot 1 at 0.0 s, accumulate n=720 through 1.2 s (dwell met).
+				submitSample(ev, 720, 0, 1u);
+				submitSample(ev, 720, 600000, 1u);
+				submitSample(ev, 720, 1200000, 1u);
+				Assert::IsTrue(ev.ShotDiagAtN(0, 720).shotMet);
+				Assert::AreEqual(9.0, ev.LlrAtN(0, 720), 1e-6);
+
+				// Same open shot 1: add n=960 at 2.0 s and 2.4 s (post-cutoff span 0.4 s < 1.0 s).
+				submitSample(ev, 960, 2000000, 1u);
+				submitSample(ev, 960, 2400000, 1u);
+				Assert::AreEqual(6.0, ev.LlrAtN(0, 960), 1e-6);
+
+				// Void everything strictly before 2.0 s: n=720 purged, n=960 requeued to pending until dwell is re-met.
+				ev.VoidBefore(2000000);
+				const auto d720 = ev.ShotDiagAtN(0, 720);
+				const auto d960 = ev.ShotDiagAtN(0, 960);
+				Assert::IsFalse(d720.haveSlot, L"Pre-cutoff n=720 must be purged completely");
+				Assert::AreEqual(0.0, d720.open, 1e-9);
+				Assert::IsFalse(d960.haveSlot, L"Post-cutoff n=960 (< 1.0 s dwell) must be requeued to pending");
+				Assert::AreEqual(0.0, d960.open, 1e-9);
+				Assert::AreEqual(6.0, d960.pending, 1e-6);
+				Assert::IsFalse(d960.shotMet);
+				Assert::IsTrue(ev.LlrAtN(0, 720) < -1e8);
+				Assert::IsTrue(ev.LlrAtN(0, 960) < -1e8);
+
+				// At t = 3.1 s (1.1 s >= 1.0 s since 2.0 s cutoff), dwell is met and pending promotes to 9.0.
+				submitSample(ev, 960, 3100000, 1u);
+				const auto d960After = ev.ShotDiagAtN(0, 960);
+				Assert::IsTrue(d960After.shotMet);
+				Assert::AreEqual(0.0, d960After.pending, 1e-9);
+				Assert::AreEqual(9.0, d960After.open, 1e-6);
+				Assert::AreEqual(9.0, ev.LlrAtN(0, 960), 1e-6);
+			}
+
+			// Part 2: Continuous shot > kMaxOpenSamples (64) coalescing + postCutoffMetDwell == true vs un-voided control.
+			{
+				EvidenceSettings s;
+				s.minShotDwellSec = 1.0;
+				s.incrementMax = 1.0;
+				s.shotCapFraction = 10.0; // cap > 100 nats so exact open-shot sums are directly observable
+				s.windowMinSec = 60.0;
+
+				ChainEvidence evVoided(s);
+				ChainEvidence evControl(s);
+
+				// Push 70 pre-cutoff n=720 samples (0.1..7.0 s, exercising > 64 coalescing) + 15 post-cutoff (8.0..9.4 s).
+				for (int i = 1; i <= 70; ++i)
+				{
+					const int64_t tUs = static_cast<int64_t>(i) * 100000;
+					submitSample(evVoided, 720, tUs, 1u);
+					submitSample(evControl, 720, tUs, 1u);
+				}
+				for (int i = 0; i < 15; ++i)
+				{
+					const int64_t tUs = 8000000 + static_cast<int64_t>(i) * 100000;
+					submitSample(evVoided, 720, tUs, 1u);
+					submitSample(evControl, 720, tUs, 1u);
+				}
+
+				evVoided.VoidBefore(8000000);
+				Assert::IsTrue(evVoided.ShotDiagAtN(0, 720).shotMet, L"Post-cutoff 1.4 s >= 1.0 s keeps shotMet true");
+				Assert::AreEqual(15.0, evVoided.LlrAtN(0, 720), 1e-6, L"VoidBefore retains exact 15 post-cutoff samples after >64 coalescing");
+				Assert::AreEqual(85.0, evControl.LlrAtN(0, 720), 1e-6, L"Un-voided control retains all 85 samples");
+			}
+		}
 	};
 }

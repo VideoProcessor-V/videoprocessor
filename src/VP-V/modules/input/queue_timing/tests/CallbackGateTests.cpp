@@ -45,22 +45,47 @@ namespace VideoProcessorTest
 		{
 			Vpv::Ingress::CallbackGate gate;
 			std::atomic<bool> inside{ false }, release{ false }, drained{ false };
-			std::thread callback([&]
+			struct ScopedGateThreads
+			{
+				std::atomic<bool>& rel;
+				std::thread callback;
+				std::thread owner;
+				~ScopedGateThreads()
+				{
+					rel.store(true, std::memory_order_release);
+					if (callback.joinable()) callback.join();
+					if (owner.joinable()) owner.join();
+				}
+			} threads{ release };
+			threads.callback = std::thread([&]
 			{
 				Vpv::Ingress::CallbackGate::Use use(gate);
-				inside.store(true);
-				while (!release.load())
+				inside.store(true, std::memory_order_release);
+				while (!release.load(std::memory_order_acquire))
 					std::this_thread::yield();
 			});
-			while (!inside.load())
+			const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!inside.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < startDeadline)
 				std::this_thread::yield();
-			std::thread owner([&] { gate.CloseAndDrain(); drained.store(true); });
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
-			Assert::IsFalse(drained.load(), L"the owner waits while a callback is inside");
-			release.store(true);
-			callback.join();
-			owner.join();
-			Assert::IsTrue(drained.load());
+			Assert::IsTrue(inside.load(std::memory_order_acquire), L"callback must enter gate within 5 s");
+			threads.owner = std::thread([&] { gate.CloseAndDrain(); drained.store(true, std::memory_order_release); });
+			const auto closeDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!gate.Closed() && std::chrono::steady_clock::now() < closeDeadline)
+				std::this_thread::yield();
+			Assert::IsTrue(gate.Closed(), L"owner must enter CloseAndDrain and mark gate closed within 5 s");
+			for (int i = 0; i < 256; ++i)
+				std::this_thread::yield();
+			Assert::AreEqual(1, gate.Active(), L"callback must still be active inside gate");
+			Assert::IsFalse(drained.load(std::memory_order_acquire), L"the owner waits while a callback is inside");
+			release.store(true, std::memory_order_release);
+			threads.callback.join();
+			threads.owner.join();
+			Assert::IsTrue(drained.load(std::memory_order_acquire));
+			Assert::AreEqual(0, gate.Active(), L"drained gate has zero active callbacks");
+			{
+				Vpv::Ingress::CallbackGate::Use postDrain(gate);
+				Assert::IsFalse(static_cast<bool>(postDrain), L"post-drain Use must be refused while gate remains closed");
+			}
 		}
 
 		TEST_METHOD(OwnerFreeingTheStateNeverRacesACallback)
@@ -74,10 +99,22 @@ namespace VideoProcessorTest
 			std::atomic<bool> stop{ false };
 			std::atomic<int> entries{ 0 };
 			std::atomic<int> bad{ 0 };
-			std::thread capture([&]
+			struct ScopedCaptureThread
 			{
-				ready.store(true);
-				while (!stop.load())
+				Vpv::Ingress::CallbackGate& g;
+				std::atomic<bool>& stopFlag;
+				std::thread th;
+				~ScopedCaptureThread()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					g.Open();
+					if (th.joinable()) th.join();
+				}
+			} captureGuard{ gate, stop };
+			captureGuard.th = std::thread([&]
+			{
+				ready.store(true, std::memory_order_release);
+				while (!stop.load(std::memory_order_acquire))
 				{
 					Vpv::Ingress::CallbackGate::Use use(gate);
 					if (!use)
@@ -88,7 +125,7 @@ namespace VideoProcessorTest
 						bad.fetch_add(1);
 				}
 			});
-			while (!ready.load())
+			while (!ready.load(std::memory_order_acquire))
 				std::this_thread::yield();
 			for (int i = 0; i < 100000; ++i)
 			{
@@ -99,8 +136,8 @@ namespace VideoProcessorTest
 				current.store(holder.get());
 				gate.Open();
 			}
-			stop.store(true);
-			capture.join();
+			stop.store(true, std::memory_order_release);
+			captureGuard.th.join();
 			Assert::IsTrue(entries.load() > 0, L"capture callback must enter the gate at least once");
 			Assert::AreEqual(0, bad.load(), L"no callback ever saw a freed or missing state");
 		}

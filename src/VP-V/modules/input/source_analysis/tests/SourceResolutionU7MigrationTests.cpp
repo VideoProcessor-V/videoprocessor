@@ -20,6 +20,8 @@
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
 #include <VP-V/modules/input/source_analysis/events/shared/CutFadeJudge.h>
+#include <VP-V/modules/motion/estimation/global_model/link/CameraRecordPool.h>
+#include <limits>
 #include <VP-V/modules/input/source_analysis/lane/shared/SourceStats.h>
 
 #include <algorithm>
@@ -1061,6 +1063,171 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0.77f, v.fadeKeep, 1e-6f);
 				Assert::AreEqual<uint64_t>(1ull, demand.SceneOfCalls());
 				Assert::IsTrue(memo->Decisions().empty());
+			}
+		}
+
+		// AUD02-G19: CutFadeJudge::ReadMemoVectorTrust reads published-only P7 (CRD1..CRD4) without OwnerFill
+		// and fails closed on every mutated wire field, valid==0, and unusable CameraModel::Reason.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ReadMemoVectorTrustReadsPublishedP7WithoutOwnerFillAndRejectsMutatedWire)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ReadMemoVectorTrustReadsPublishedP7WithoutOwnerFillAndRejectsMutatedWire)
+		{
+			auto encodeP7 = [](uint32_t magic, uint64_t recSeq, uint64_t recPairTo,
+				uint8_t valid, uint8_t mtype, uint8_t reasonByte, uint8_t smoothedType,
+				double confidence, uint8_t objType) -> std::vector<uint8_t>
+			{
+				std::vector<uint8_t> buf;
+				auto put = [&buf](const auto& v) {
+					const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
+					buf.insert(buf.end(), p, p + sizeof(v));
+				};
+				put(magic);
+				put(recSeq);
+				put(uint64_t(0));
+				put(recPairTo);
+				put(double(0.0));
+				put(uint64_t(0));
+				put(uint64_t(0));
+				put(valid);
+				put(mtype);
+				put(reasonByte);
+				put(uint8_t(0));
+				for (int i = 0; i < 9; ++i) put(double(0.0));
+				put(smoothedType);
+				for (int i = 0; i < 9; ++i) put(double(0.0));
+				for (int i = 0; i < 4; ++i) put(double(0.0));
+				put(confidence);
+				for (int i = 0; i < 9; ++i) put(double(0.0));
+				put(uint8_t(0));
+				put(double(0.0));
+				put(double(0.0));
+				put(uint32_t(0));
+				put(uint32_t(0));
+				put(int64_t(0));
+				for (int i = 0; i < 4; ++i) put(int32_t(0));
+				put(uint32_t(0));
+				if (magic != CameraLink::kRecordPodMagicV1)
+				{
+					put(uint8_t(0));
+					put(uint8_t(0));
+					put(uint32_t(0));
+					for (int i = 0; i < 10; ++i) put(double(0.0));
+					put(uint8_t(0));
+					put(uint8_t(0));
+					put(objType);
+					for (int i = 0; i < 9; ++i) put(double(0.0));
+					put(uint32_t(0));
+					put(double(0.0));
+					put(double(0.0));
+					for (int i = 0; i < 6; ++i) put(double(0.0));
+					put(double(0.0));
+				}
+				const size_t minTotal = (magic == CameraLink::kRecordPodMagic) ? 645u
+					: (magic == CameraLink::kRecordPodMagicV3) ? 611u
+					: (magic == CameraLink::kRecordPodMagicV2) ? 603u
+					: 366u;
+				if (buf.size() < minTotal)
+					buf.resize(minTotal, 0u);
+				return buf;
+			};
+
+			auto runWithPayload = [](const std::vector<uint8_t>& payload, uint64_t seq, double* trustOut) {
+				VpSkeleton::SkeletonMemo memo;
+				memo.SetRenderThread(std::this_thread::get_id());
+				// No OwnerFill registered for kP7CameraFit: exercises TryReadPublishedCpu path.
+				VpSkeleton::LaneSlotSource src;
+				src.read = [&payload, seq](VpSkeleton::ProductId id, uint64_t s, VpSkeleton::AcquireForm form,
+					VpSkeleton::LaneSlotSource::Read* rd) {
+					if (id == VpSkeleton::kP7CameraFit && s == seq && form == VpSkeleton::AcquireForm::Cpu && rd != nullptr)
+					{
+						rd->cpu = payload.data();
+						rd->cpuBytes = payload.size();
+						return VpSkeleton::LaneSlotSource::State::Present;
+					}
+					return VpSkeleton::LaneSlotSource::State::Absent;
+				};
+				memo.SetLaneSource(std::move(src));
+				Assert::IsFalse(memo.HasOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu));
+				return VpUnit::CutFadeJudge::ReadMemoVectorTrust(&memo, seq, trustOut);
+			};
+
+			const uint8_t unusableReason = static_cast<uint8_t>(CameraModel::Reason::TooFewSamples);
+			Assert::IsFalse(CameraModel::ReasonUsable(CameraModel::Reason::TooFewSamples),
+				L"fixture: TooFewSamples is a wire-valid but unusable CameraModel::Reason");
+
+			const uint32_t magics[4] = {
+				CameraLink::kRecordPodMagicV1,
+				CameraLink::kRecordPodMagicV2,
+				CameraLink::kRecordPodMagicV3,
+				CameraLink::kRecordPodMagic
+			};
+			for (int m = 0; m < 4; ++m)
+			{
+				const uint32_t magic = magics[m];
+				const std::vector<uint8_t> good = encodeP7(magic, 50u, 50u, 1u, 0u, 0u, 0u, 0.82, 0u);
+				double trust = -1.0;
+				Assert::IsTrue(runWithPayload(good, 50u, &trust), L"valid published CRD1..CRD4 returns true without OwnerFill");
+				Assert::AreEqual(0.82, trust, 1e-12, L"valid published CRD1..CRD4 returns confidence 0.82");
+
+				// Negative control 1: truncated < minTotal.
+				std::vector<uint8_t> trunc(good.begin(), good.end() - 1);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(trunc, 50u, &trust), L"negative control: truncated P7 rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				// Negative control 2: invalid enum bytes.
+				const std::vector<uint8_t> badMtype = encodeP7(magic, 50u, 50u, 1u,
+					static_cast<uint8_t>(CameraLink::kRecordPodLastModelType + 1u), 0u, 0u, 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(badMtype, 50u, &trust), L"negative control: invalid mtype rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				const std::vector<uint8_t> badReason = encodeP7(magic, 50u, 50u, 1u, 0u,
+					static_cast<uint8_t>(CameraLink::kRecordPodLastReason + 1u), 0u, 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(badReason, 50u, &trust), L"negative control: invalid reasonByte rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				const std::vector<uint8_t> badSmoothed = encodeP7(magic, 50u, 50u, 1u, 0u, 0u,
+					static_cast<uint8_t>(CameraLink::kRecordPodLastModelType + 1u), 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(badSmoothed, 50u, &trust), L"negative control: invalid smoothedType rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				if (magic != CameraLink::kRecordPodMagicV1)
+				{
+					const std::vector<uint8_t> badObj = encodeP7(magic, 50u, 50u, 1u, 0u, 0u, 0u, 0.82,
+						static_cast<uint8_t>(CameraLink::kRecordPodLastModelType + 1u));
+					trust = 1.0;
+					Assert::IsFalse(runWithPayload(badObj, 50u, &trust), L"negative control: invalid objType rejected");
+					Assert::AreEqual(0.0, trust, 1e-12);
+				}
+
+				// Negative control 3: mismatched recPairTo = 49.
+				const std::vector<uint8_t> badPair = encodeP7(magic, 49u, 49u, 1u, 0u, 0u, 0u, 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(badPair, 50u, &trust), L"negative control: mismatched recPairTo=49 rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				// Negative control 4: NaN confidence.
+				const std::vector<uint8_t> nanConf = encodeP7(magic, 50u, 50u, 1u, 0u, 0u, 0u,
+					std::numeric_limits<double>::quiet_NaN(), 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(nanConf, 50u, &trust), L"negative control: NaN confidence rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				// Negative control 5: valid == 0 (cam.valid == false, CutFadeJudge.cpp:1703).
+				const std::vector<uint8_t> invalidFlag = encodeP7(magic, 50u, 50u, 0u, 0u, 0u, 0u, 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(invalidFlag, 50u, &trust), L"negative control: valid==0 rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
+
+				// Negative control 6: unusable CameraModel::Reason (TooFewSamples, CutFadeJudge.cpp:1703).
+				const std::vector<uint8_t> unusableReasonPod = encodeP7(magic, 50u, 50u, 1u, 0u, unusableReason, 0u, 0.82, 0u);
+				trust = 1.0;
+				Assert::IsFalse(runWithPayload(unusableReasonPod, 50u, &trust), L"negative control: unusable Reason rejected");
+				Assert::AreEqual(0.0, trust, 1e-12);
 			}
 		}
 	};

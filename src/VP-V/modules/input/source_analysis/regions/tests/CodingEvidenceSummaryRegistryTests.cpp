@@ -44,6 +44,16 @@ namespace VideoProcessorTest
 			e.sourceBits = 10;
 			return e;
 		}
+
+		struct ScopedSummaryClear
+		{
+			SummaryRegistry& reg;
+			const void* host = nullptr;
+			ScopedSummaryClear(SummaryRegistry& r, const void* h) : reg(r), host(h) { if (host) reg.ClearHost(host); }
+			~ScopedSummaryClear() { if (host) reg.ClearHost(host); }
+			ScopedSummaryClear(const ScopedSummaryClear&) = delete;
+			ScopedSummaryClear& operator=(const ScopedSummaryClear&) = delete;
+		};
 	}
 
 	TEST_CLASS(CodingEvidenceSummaryRegistryTests)
@@ -54,7 +64,7 @@ namespace VideoProcessorTest
 			static const int hostTag = 0, otherTag = 0;
 			const void* host = &hostTag;
 			SummaryRegistry& reg = SummaryRegistry::Instance();
-			reg.ClearHost(host);
+			ScopedSummaryClear clearHost(reg, host);
 			reg.Publish(host, Entry(41, 7, 1.75, 0xABCDu));
 			SummaryEntry out;
 			Assert::IsTrue(reg.Find(host, 41, 7, &out));
@@ -72,7 +82,6 @@ namespace VideoProcessorTest
 			uint64_t newest = 0;
 			Assert::IsTrue(reg.NewestSeq(host, &newest));
 			Assert::AreEqual(uint64_t(41), newest);
-			reg.ClearHost(host);
 		}
 
 		TEST_METHOD(RegistryIsBoundedToTheP16RingWindowAndEvictsTheOldestSeq)
@@ -80,7 +89,7 @@ namespace VideoProcessorTest
 			static const int hostTag = 0;
 			const void* host = &hostTag;
 			SummaryRegistry& reg = SummaryRegistry::Instance();
-			reg.ClearHost(host);
+			ScopedSummaryClear clearHost(reg, host);
 			// Derived bound: the P16 grids live in a ring of RingWindowFrames(2, kAheadCeiling) frames (GpuRegistry kMaxPerHost).
 			const size_t cap = size_t(VpSkeleton::RingWindowFrames(2u, VpSkeleton::kAheadCeiling));
 			Assert::AreEqual(cap, SummaryRegistry::CapacityPerHost());
@@ -101,7 +110,6 @@ namespace VideoProcessorTest
 			Assert::IsFalse(reg.Find(host, base, 1, nullptr), L"the oldest seq is evicted");
 			Assert::IsTrue(reg.Find(host, base + cap - 1, 1, nullptr), L"the first arrival (a newer seq) is kept");
 			Assert::IsTrue(reg.Find(host, base + cap, 1, nullptr));
-			reg.ClearHost(host);
 		}
 
 		// CPU only: "Gpu" is CodingEvidence::GpuRegistry::ClearHost in the name; no GPU device is created.
@@ -113,8 +121,8 @@ namespace VideoProcessorTest
 			static const int hostTag = 0, keptTag = 0;
 			const void* host = &hostTag;
 			SummaryRegistry& reg = SummaryRegistry::Instance();
-			reg.ClearHost(host);
-			reg.ClearHost(&keptTag);
+			ScopedSummaryClear clearHost(reg, host);
+			ScopedSummaryClear clearKept(reg, &keptTag);
 			reg.Publish(host, Entry(5, 3, 1.2, 1u));
 			reg.Publish(host, Entry(6, 3, 1.3, 2u));
 			reg.Publish(&keptTag, Entry(5, 3, 1.2, 1u));
@@ -133,8 +141,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(reg.Find(host, 7, 4, nullptr));
 			// Negative control: another host's summaries are untouched.
 			Assert::IsTrue(reg.Find(&keptTag, 5, 3, nullptr));
-			reg.ClearHost(host);
-			reg.ClearHost(&keptTag);
 		}
 
 		TEST_METHOD(AMissingSummaryIsAVisibleMarkNotASummary)
@@ -142,7 +148,7 @@ namespace VideoProcessorTest
 			static const int hostTag = 0;
 			const void* host = &hostTag;
 			SummaryRegistry& reg = SummaryRegistry::Instance();
-			reg.ClearHost(host);
+			ScopedSummaryClear clearHost(reg, host);
 			const unsigned long long missing0 = reg.MissingMarked(), published0 = reg.Published();
 			reg.MarkMissing(host, 9, 2, 12);
 			SummaryEntry out;
@@ -155,7 +161,6 @@ namespace VideoProcessorTest
 			reg.Publish(host, Entry(10, 2, 1.0, 4u));
 			Assert::IsTrue(reg.Find(host, 10, 2, &out) && !out.missing);
 			Assert::AreEqual(published0 + 1, reg.Published());
-			reg.ClearHost(host);
 		}
 	};
 }

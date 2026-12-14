@@ -59,14 +59,27 @@ namespace VideoProcessorTest
 			auto slot = std::make_shared<int>(3);
 			H::Outcome o{};
 			std::shared_ptr<void> got;
-			std::thread render([&]
+			struct HandoffRenderJoinGuard
+			{
+				H& handoff;
+				std::thread th;
+				~HandoffRenderJoinGuard()
+				{
+					if (th.joinable())
+					{
+						handoff.Finish(nullptr);
+						th.join();
+					}
+				}
+			} renderGuard{ h };
+			renderGuard.th = std::thread([&]
 			{
 				got = h.Take(&o);
 			});
 			Assert::IsTrue(parked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
 				L"render thread must deterministically enter Take() wait before Finish(slot)");
 			h.Finish(slot);
-			render.join();
+			renderGuard.th.join();
 			Assert::IsTrue(o == H::Outcome::WaitedThenEarly, L"parked waiter must report exact WaitedThenEarly");
 			Assert::IsTrue(got == slot);
 			H::Outcome o2{};
@@ -84,14 +97,27 @@ namespace VideoProcessorTest
 			Assert::IsTrue(h.BeginUpload());
 			H::Outcome o{};
 			std::shared_ptr<void> got = std::make_shared<int>(1);
-			std::thread render([&]
+			struct HandoffRenderJoinGuard
+			{
+				H& handoff;
+				std::thread th;
+				~HandoffRenderJoinGuard()
+				{
+					if (th.joinable())
+					{
+						handoff.Finish(nullptr);
+						th.join();
+					}
+				}
+			} renderGuard{ h };
+			renderGuard.th = std::thread([&]
 			{
 				got = h.Take(&o);
 			});
 			Assert::IsTrue(parked.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
 				L"render thread must deterministically park in Take() before Finish(nullptr)");
 			h.Finish(nullptr);
-			render.join();
+			renderGuard.th.join();
 			Assert::IsTrue(o == H::Outcome::WaitedThenNone, L"parked Take() must return exact WaitedThenNone");
 			Assert::IsTrue(got == nullptr);
 			Assert::IsTrue(h.Peek() == H::State::None);
@@ -123,7 +149,20 @@ namespace VideoProcessorTest
 			Assert::IsTrue(h.BeginUpload());
 			H::Outcome o{};
 			std::shared_ptr<void> got = std::make_shared<int>(1);
-			std::thread render([&]
+			struct HandoffRenderJoinGuard
+			{
+				H& handoff;
+				std::thread th;
+				~HandoffRenderJoinGuard()
+				{
+					if (th.joinable())
+					{
+						handoff.Finish(nullptr);
+						th.join();
+					}
+				}
+			} renderGuard{ h };
+			renderGuard.th = std::thread([&]
 			{
 				got = h.Take(&o);
 			});
@@ -137,7 +176,7 @@ namespace VideoProcessorTest
 			catch (const std::exception&)
 			{
 			}
-			render.join();
+			renderGuard.th.join();
 			Assert::IsTrue(o == H::Outcome::WaitedThenNone, L"exception-unwound UploadScope must release waiter with exact WaitedThenNone");
 			Assert::IsTrue(got == nullptr);
 			Assert::IsTrue(h.Peek() == H::State::None);

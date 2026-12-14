@@ -286,10 +286,14 @@ namespace VideoProcessorTest
 					for (size_t i = 0; i < grid.Count(); ++i)
 						for (size_t c = 0; c < 4; ++c)
 							rgba[i * 4 + c] = stats[f][i * RE::kStatsChannels + t * 4 + c];
-					pl_tex src = Upload(rgba);
-					Assert::IsTrue(CopyPass(disp->Dispatcher(), src, t11->Ring(0, t)), L"fill the ring stats");
-					Assert::IsTrue(CopyPass(disp->Dispatcher(), src, t11->Live(0, t)), L"fill the live stats");
-					pl_tex_destroy(fixture.Gpu(), &src);
+					struct ScopedSrcTex
+					{
+						pl_gpu g;
+						pl_tex t;
+						~ScopedSrcTex() { if (g && t) pl_tex_destroy(g, &t); }
+					} srcGuard{ fixture.Gpu(), Upload(rgba) };
+					Assert::IsTrue(CopyPass(disp->Dispatcher(), srcGuard.t, t11->Ring(0, t)), L"fill the ring stats");
+					Assert::IsTrue(CopyPass(disp->Dispatcher(), srcGuard.t, t11->Live(0, t)), L"fill the live stats");
 				}
 			}
 
@@ -724,11 +728,13 @@ namespace VideoProcessorTest
 			const double plainJ = double(r.Out(false, 1)[0]);
 			Assert::IsTrue(std::fabs(plainJ - refJ) <= lsb, L"control: the full-frame picture is unchanged");
 		}
+	};
 
-		// (e) The pass GLSL is pinned (FNV-1a 64 over header, newline, body).
-		BEGIN_TEST_METHOD_ATTRIBUTE(PassFingerprintIsPinned)
-			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
-		END_TEST_METHOD_ATTRIBUTE()
+	// Pure-CPU begin-gate and fallback counter tests split out of LaneGpuLightKernelWarpTests (0 Cpu exemptions).
+	TEST_CLASS(LaneLightBeginGateTests)
+	{
+	public:
+		// (e) The pass GLSL is pinned (FNV-1a 64 over header, newline, body). Pure CPU; moved out of the GpuWarp class.
 		TEST_METHOD(PassFingerprintIsPinned)
 		{
 			constexpr uint64_t kPinned = 0x4A15A7D450CAEE18ull;
@@ -742,12 +748,7 @@ namespace VideoProcessorTest
 			Assert::AreNotEqual(0ull, fp, L"P12 pass fingerprint must be non-zero");
 			Assert::AreEqual(kPinned, fp, L"the P12 pass GLSL changed: re-pin deliberately");
 		}
-	};
 
-	// Pure-CPU begin-gate and fallback counter tests split out of LaneGpuLightKernelWarpTests (0 Cpu exemptions).
-	TEST_CLASS(LaneLightBeginGateTests)
-	{
-	public:
 		// (d) The begin gate truth table (CPU only).
 		TEST_METHOD(BeginGateTruthTable)
 		{

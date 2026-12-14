@@ -409,17 +409,29 @@ namespace VideoProcessorTest
 			Assert::IsTrue(bind.Registered(), L"the live renderer's binding is registered");
 			std::atomic<bool> stop{ false };
 			std::atomic<int> misses{ 0 };
-			std::thread conversion([&]
+			struct WorkerJoinGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread th;
+				~WorkerJoinGuard()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (th.joinable()) th.join();
+				}
+			} workerGuard{ stop };
+			workerGuard.th = std::thread([&]
 			{
 				RE::FrameContext ctx = ContextFor(&key);
 				RE::ConvertContext cc;
-				while (!stop.load())
+				while (!stop.load(std::memory_order_acquire))
 					if (!module.OnConvertedFrame(ctx, cc))
 						misses.fetch_add(1);
 			});
 			// Start handshake: the churn below begins only once the conversion thread is delivering.
-			for (int waited = 0; host->converts.load() == 0 && waited < 10000; ++waited)
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			const auto startDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (host->converts.load() == 0 && std::chrono::steady_clock::now() < startDeadline)
+				std::this_thread::yield();
+			Assert::IsTrue(host->converts.load() > 0, L"conversion thread must deliver before churn starts");
 			std::vector<int> others(8);
 			for (int i = 0; i < 20000; ++i)
 			{
@@ -427,11 +439,15 @@ namespace VideoProcessorTest
 				Vpv::Capture::HostBinding transient(&others[i % others.size()],
 					std::unique_ptr<Vpv::Capture::ICaptureHost>(new FakeHost(unused, false)));
 			}
-			stop.store(true);
-			conversion.join();
+			stop.store(true, std::memory_order_release);
+			workerGuard.th.join();
 			Assert::AreEqual(0, misses.load(), L"the live renderer is found on every frame");
 			Assert::IsTrue(host->converts.load() > 0, L"the conversion thread delivered frames");
 			Assert::IsTrue(bind.Registered(), L"the live binding survives the churn");
+			int unregisteredKey = 0;
+			RE::ConvertContext unregCc;
+			Assert::IsFalse(module.OnConvertedFrame(ContextFor(&unregisteredKey), unregCc),
+				L"negative control: unregistered host must not be handled");
 		}
 
 		// Audit F2: Convert is first-wins. An observer registered AFTER capture never sees a frame capture takes; one

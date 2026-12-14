@@ -7,6 +7,7 @@
 #include "CppUnitTest.h"
 
 #include <VP-V/modules/input/queue_timing/PulldownResync.h>
+#include <VP-V/modules/input/queue_timing/WindowedRate.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 using namespace VpResync;
@@ -175,6 +176,49 @@ namespace Tests
 			Assert::AreEqual(50.0, PulldownSignalHz(shadow, 50.0), 1e-12, L"shadow still returns fallback even when window is full");
 			shadow.Configure(Shadow::Mode::On, 32);
 			Assert::AreEqual(kExactNtscHz, PulldownSignalHz(shadow, 50.0), 1e-9, L"driving uses the populated exact 60000/1001 Hz windowed rate");
+		}
+
+		// AUD02-G12: WindowedRate::Observe m_count==2 startup outlier trimming, multi-sample stale head eviction,
+		// and dtNow > 1.5 * dtPrev negative control reset.
+		BEGIN_TEST_METHOD_ATTRIBUTE(WindowedRateTrimsStartupOutlierEvictsStaleHeadAndResetsOnGap)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(WindowedRateTrimsStartupOutlierEvictsStaleHeadAndResetsOnGap)
+		{
+			// 1. Startup outlier trimming: 0.0, 0.5, 0.52 (dtPrev = 0.5 > 1.5 * 0.02) trims 0.0 and converges to 50 Hz.
+			{
+				VpTiming::WindowedRate wr(2.0);
+				wr.Observe(0.0);
+				wr.Observe(0.5);
+				wr.Observe(0.52);
+				Assert::AreEqual<size_t>(2u, wr.Samples(), L"startup outlier 0.0 trimmed leaving 0.5 and 0.52");
+				for (int i = 2; i <= 110; ++i)
+					wr.Observe(0.5 + 0.02 * static_cast<double>(i));
+				Assert::IsTrue(wr.Valid(), L"window fills after startup outlier trim");
+				Assert::AreEqual(50.0, wr.RateHz(), 1e-6, L"trimmed window converges to 50.0 Hz");
+			}
+
+			// 2. Multi-sample stale head eviction: 0.0, 0.02, 0.04, 5.0 evicts all 3 stale samples in one pass.
+			{
+				VpTiming::WindowedRate wr(2.0);
+				wr.Observe(0.0);
+				wr.Observe(0.02);
+				wr.Observe(0.04);
+				Assert::AreEqual<size_t>(3u, wr.Samples());
+				wr.Observe(5.0);
+				Assert::AreEqual<size_t>(1u, wr.Samples(), L"all 3 stale samples evicted, keeping only 5.0");
+				Assert::IsFalse(wr.Valid(), L"single sample after eviction is not Valid");
+			}
+
+			// 3. Negative control: 0.0, 0.02, 0.10 (dtNow = 0.08 > 1.5 * 0.02) resets to Samples()==1, !Valid().
+			{
+				VpTiming::WindowedRate wr(2.0);
+				wr.Observe(0.0);
+				wr.Observe(0.02);
+				wr.Observe(0.10);
+				Assert::AreEqual<size_t>(1u, wr.Samples(), L"negative control: dtNow > 1.5 * dtPrev resets window to 1 sample");
+				Assert::IsFalse(wr.Valid(), L"negative control: reset window is not Valid");
+			}
 		}
 	};
 }

@@ -46,6 +46,21 @@ namespace SourceFrameTapTestsNs
 			}
 	}
 
+	struct ScopedTapOwner
+	{
+		const void* owner = nullptr;
+		~ScopedTapOwner() { if (owner) Tap::UnregisterAll(owner); }
+		ScopedTapOwner(const ScopedTapOwner&) = delete;
+		ScopedTapOwner& operator=(const ScopedTapOwner&) = delete;
+	};
+	struct ScopedStoreDemand
+	{
+		const void* owner = nullptr;
+		~ScopedStoreDemand() { if (owner) Tap::SetStoreDemand(owner, false, std::string()); }
+		ScopedStoreDemand(const ScopedStoreDemand&) = delete;
+		ScopedStoreDemand& operator=(const ScopedStoreDemand&) = delete;
+	};
+
 	TEST_CLASS(SourceFrameTapTests)
 	{
 	public:
@@ -68,8 +83,9 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(AHostWithoutAnOwnerIsNeverTapped)
 		{
-			VpFrameAnalysis::Host host;   // Owner() never called
 			std::vector<SourceFrameView> got;
+			VpFrameAnalysis::Host host;   // Owner() never called
+			ScopedTapOwner tapGuard{ &host };
 			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			host.Configure(true, false, false);
 			host.Worker().Stop();
@@ -84,8 +100,9 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(ASinkGetsTheDecodedPlaneAndHoldsItAlive)
 		{
-			VpFrameAnalysis::Host host;
 			std::vector<SourceFrameView> got;
+			VpFrameAnalysis::Host host;
+			ScopedTapOwner tapGuard{ &host };
 			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			Assert::IsTrue(Tap::AnyWants() && Tap::Wants(&host));
 			host.Owner(&host).Configure(true, false, false);   // no other reader wants the plane
@@ -121,8 +138,9 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(PlaneFormatsAreDecodedPrivatelyForASink)
 		{
-			VpFrameAnalysis::Host host;
 			std::vector<SourceFrameView> got;
+			VpFrameAnalysis::Host host;
+			ScopedTapOwner tapGuard{ &host };
 			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			host.Owner(&host).Configure(true, false, false);
 			host.Worker().Stop();
@@ -139,9 +157,10 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(OnlyTheOwnersSinkIsDelivered)
 		{
+			std::vector<SourceFrameView> gotOther;
 			VpFrameAnalysis::Host host;
 			int other = 0;
-			std::vector<SourceFrameView> gotOther;
+			ScopedTapOwner otherGuard{ &other };
 			Tap::Register(&other, [&gotOther](const SourceFrameView& v) { gotOther.push_back(v); });
 			host.Owner(&host).Configure(true, false, false);
 			host.Worker().Stop();
@@ -176,6 +195,7 @@ namespace SourceFrameTapTestsNs
 			// A sink that unregisters itself from inside the call must not deadlock.
 			int key = 0;
 			bool ran = false;
+			ScopedTapOwner tapGuard{ &key };
 			Tap::Register(&key, [&](const SourceFrameView&) { ran = true; Tap::Unregister(&key); });
 			SourceFrameView v;
 			Assert::IsTrue(Tap::Deliver(&key, v));
@@ -189,6 +209,7 @@ namespace SourceFrameTapTestsNs
 		{
 			int key = 0;
 			std::vector<std::string> order;
+			ScopedTapOwner tapGuard{ &key };
 			Tap::Register(&key, "b", [&order](const SourceFrameView&) { order.push_back("b"); });
 			Tap::Register(&key, [&order](const SourceFrameView&) { order.push_back(""); });   // the old API is the name ""
 			Tap::Register(&key, "a", [&order](const SourceFrameView&) { order.push_back("a"); });
@@ -211,6 +232,7 @@ namespace SourceFrameTapTestsNs
 		TEST_METHOD(TheOldApiIsTheNameEmptyAndUnregisterKeepsTheOtherSinks)
 		{
 			int key = 0;
+			ScopedTapOwner tapGuard{ &key };
 			Tap::Register(&key, [](const SourceFrameView&) {});
 			Tap::Register(&key, "chain", [](const SourceFrameView&) {});
 			Assert::IsTrue(Tap::Registered(&key, ""));
@@ -229,6 +251,7 @@ namespace SourceFrameTapTestsNs
 			int key = 0;
 			bool want = false;
 			int got = 0, always = 0;
+			ScopedTapOwner tapGuard{ &key };
 			Tap::Register(&key, "chain", [&got](const SourceFrameView&) { ++got; }, [&want]() { return want; });
 			Assert::IsTrue(Tap::AnyWants(), L"registered: the one-atomic fast path says yes");
 			Assert::IsFalse(Tap::Wants(&key), L"but this owner's only sink does not want a frame now");
@@ -251,8 +274,9 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(ASkeletonSinkAndANamedSinkBothGetEveryPlaneAndTheOldOneIsUnchanged)
 		{
-			VpFrameAnalysis::Host host;
 			std::vector<SourceFrameView> old, chain;
+			VpFrameAnalysis::Host host;
+			ScopedTapOwner tapGuard{ &host };
 			Tap::Register(&host, [&old](const SourceFrameView& v) { old.push_back(v); });
 			Tap::Register(&host, "chain", [&chain](const SourceFrameView& v) { chain.push_back(v); }, []() { return true; });
 			host.Owner(&host).Configure(true, false, false);
@@ -277,9 +301,10 @@ namespace SourceFrameTapTestsNs
 
 		TEST_METHOD(ASinkThatDoesNotWantAPlaneNowMeansNoDecodeAndNoJob)
 		{
-			VpFrameAnalysis::Host host;
 			bool want = false;
 			std::vector<SourceFrameView> got;
+			VpFrameAnalysis::Host host;
+			ScopedTapOwner tapGuard{ &host };
 			Tap::Register(&host, "chain", [&got](const SourceFrameView& v) { got.push_back(v); }, [&want]() { return want; });
 			host.Owner(&host).Configure(true, false, false);
 			host.Worker().Stop();
@@ -364,6 +389,7 @@ namespace SourceFrameTapTestsNs
 		TEST_METHOD(ADemandTurnsAnOffStoreOnAndItsWithdrawalTurnsItOff)
 		{
 			VpFrameAnalysis::Host host;
+			ScopedStoreDemand demandGuard{ &host };
 			host.Owner(&host).Configure(false);
 			Assert::IsFalse(host.Enabled(), L"configured off, no consumer: off");
 			Assert::IsFalse(Tap::StoreDemanded(&host));
@@ -386,6 +412,7 @@ namespace SourceFrameTapTestsNs
 		TEST_METHOD(AConfiguredStoreIsNotReportedAsRaisedAndStaysOnWhenTheDemandGoes)
 		{
 			VpFrameAnalysis::Host host;
+			ScopedStoreDemand demandGuard{ &host };
 			host.Owner(&host).Configure(true);
 			Tap::SetStoreDemand(&host, true, "LED drive");
 			Assert::IsTrue(host.Enabled());
@@ -405,8 +432,10 @@ namespace SourceFrameTapTestsNs
 		// the case without a sink.
 		TEST_METHOD(ARaisedStoreWithTheConfigurationOffProducesRecordsForTheFramesAfterTheRaise)
 		{
-			VpFrameAnalysis::Host host;
 			std::vector<SourceFrameView> got;
+			VpFrameAnalysis::Host host;
+			ScopedTapOwner tapGuard{ &host };
+			ScopedStoreDemand demandGuard{ &host };
 			Tap::Register(&host, [&got](const SourceFrameView& v) { got.push_back(v); });
 			host.Owner(&host).Configure(false);
 			Tap::SetStoreDemand(&host, true, "LED drive");
@@ -430,6 +459,7 @@ namespace SourceFrameTapTestsNs
 		TEST_METHOD(ARaisedStoreWithTheConfigurationOffAttachesThePlaneForAConfiguredFullLumaReader)
 		{
 			VpFrameAnalysis::Host host;
+			ScopedStoreDemand demandGuard{ &host };
 			host.Owner(&host).Configure(false, true, true);
 			Tap::SetStoreDemand(&host, true, "LED drive");
 			Assert::IsTrue(host.Enabled(), L"the demand turns the store on");
@@ -485,6 +515,7 @@ namespace SourceFrameTapTestsNs
 		TEST_METHOD(ADemandMadeBeforeTheHostRegisteredIsAppliedAtRegistrationAndAGoneHostIsNeverCalled)
 		{
 			int key = 0;
+			ScopedStoreDemand demandGuard{ &key };
 			Tap::SetStoreDemand(&key, true, "LED drive");
 			{
 				VpFrameAnalysis::Host host;

@@ -38,6 +38,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -910,33 +911,99 @@ namespace Tests
 			Assert::IsTrue(static_cast<bool>(seam.frame) && static_cast<bool>(seam.reelBegin) && static_cast<bool>(seam.reelEnd) &&
 				static_cast<bool>(seam.chainRow) && static_cast<bool>(seam.chainEvents), L"every seam callback is registered");
 
-			char temp[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, temp);
-			const std::string dir = std::string(temp) + "sid_cal_dump_test";
-			CreateDirectoryA(dir.c_str(), nullptr);
-			const std::string file = dir + "\\test.reel.csv";
-			DeleteFileA(file.c_str());
-			_putenv_s("VP_SOURCE_ID_CAL_DUMP", dir.c_str());
-
-			seam.reelBegin("test.reel");
-			const ChainFx::Plane plane = ChainFx::MakePlane(320, 240, 5, 4);
-			bool anyRow = false;
-			for (int i = 0; i < 6; ++i)
+			struct ScopedTempDir
 			{
-				const double t = 1.1 * i;
-				seam.frame(plane.luma.data(), plane.w, plane.h, plane.w, static_cast<uint64_t>(i) + 1, t);
-				SidChain::ChainRow row;
-				if (seam.chainRow(t, row))
+				std::string path;
+				explicit ScopedTempDir(const char* prefix)
 				{
-					anyRow = true;
-					Assert::IsFalse(row.state.empty());
-					Assert::IsFalse(row.x.state.empty());
+					static std::atomic<uint64_t> seq{ 0u };
+					char temp[MAX_PATH] = {};
+					GetTempPathA(MAX_PATH, temp);
+					path = std::string(temp) + prefix + "_" + std::to_string(GetCurrentProcessId()) + "_" +
+						std::to_string(seq.fetch_add(1u, std::memory_order_relaxed) + 1u);
+					CreateDirectoryA(path.c_str(), nullptr);
 				}
-				std::vector<SidChain::ChainEvent> events;
-				seam.chainEvents(t, events);
+				static void DeleteCsvIn(const std::string& d)
+				{
+					WIN32_FIND_DATAA fd;
+					HANDLE h = FindFirstFileA((d + "\\*.csv").c_str(), &fd);
+					if (h == INVALID_HANDLE_VALUE)
+						return;
+					do { DeleteFileA((d + "\\" + fd.cFileName).c_str()); } while (FindNextFileA(h, &fd));
+					FindClose(h);
+				}
+				~ScopedTempDir()
+				{
+					const std::string costDir = path + "\\cost";
+					DeleteCsvIn(costDir);
+					RemoveDirectoryA(costDir.c_str());
+					DeleteCsvIn(path);
+					RemoveDirectoryA(path.c_str());
+				}
+			};
+			struct ScopedEnvVar
+			{
+				const char* name_;
+				std::string prev_;
+				bool hadPrev_ = false;
+				ScopedEnvVar(const char* n, const char* val) : name_(n)
+				{
+					char* cur = nullptr;
+					size_t len = 0;
+					if (_dupenv_s(&cur, &len, name_) == 0 && cur != nullptr)
+					{
+						prev_ = cur;
+						hadPrev_ = true;
+						std::free(cur);
+					}
+					_putenv_s(name_, val);
+				}
+				~ScopedEnvVar() { _putenv_s(name_, hadPrev_ ? prev_.c_str() : ""); }
+				ScopedEnvVar(const ScopedEnvVar&) = delete;
+				ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+			};
+			struct ScopedSeamReel
+			{
+				SidChain::EvalSeam* seam;
+				std::string reel;
+				bool active = false;
+				ScopedSeamReel(SidChain::EvalSeam& s, const char* r) : seam(&s), reel(r), active(true) { seam->reelBegin(reel); }
+				void End()
+				{
+					if (active)
+					{
+						active = false;
+						seam->reelEnd(reel);
+					}
+				}
+				~ScopedSeamReel() { End(); }
+			};
+
+			ScopedTempDir dirGuard("sid_cal_dump_test");
+			const std::string& dir = dirGuard.path;
+			const std::string file = dir + "\\test.reel.csv";
+			const std::string costFile = dir + "\\cost\\test.reel.csv";
+			bool anyRow = false;
+			{
+				ScopedEnvVar envGuard("VP_SOURCE_ID_CAL_DUMP", dir.c_str());
+				ScopedSeamReel reelGuard(seam, "test.reel");
+				const ChainFx::Plane plane = ChainFx::MakePlane(320, 240, 5, 4);
+				for (int i = 0; i < 6; ++i)
+				{
+					const double t = 1.1 * i;
+					seam.frame(plane.luma.data(), plane.w, plane.h, plane.w, static_cast<uint64_t>(i) + 1, t);
+					SidChain::ChainRow row;
+					if (seam.chainRow(t, row))
+					{
+						anyRow = true;
+						Assert::IsFalse(row.state.empty());
+						Assert::IsFalse(row.x.state.empty());
+					}
+					std::vector<SidChain::ChainEvent> events;
+					seam.chainEvents(t, events);
+				}
+				reelGuard.End();
 			}
-			seam.reelEnd("test.reel");
-			_putenv_s("VP_SOURCE_ID_CAL_DUMP", "");
 			Assert::IsTrue(anyRow, L"the estimator published and the seam got a row");
 
 			std::ifstream in(file);
@@ -1004,9 +1071,13 @@ namespace Tests
 				}
 			in.close();
 			Assert::IsTrue(rows > 0, L"one row per evaluation x axis x tested candidate");
+			{
+				std::ifstream costIn(costFile);
+				std::string costHdr;
+				Assert::IsTrue(costIn.good() && static_cast<bool>(std::getline(costIn, costHdr)) && !costHdr.empty(),
+					L"cost/test.reel.csv must be non-empty before RAII cleanup");
+			}
 			(void)judged;
-			DeleteFileA(file.c_str());
-			RemoveDirectoryA(dir.c_str());
 		}
 
 		// LS-IN-SIDT3 C14: an unknown replay variant name (VP_SOURCE_ID_VARIANTS) is an error that is recorded, not silently dropped.
@@ -1019,7 +1090,14 @@ namespace Tests
 		{
 			namespace C = SourceIdentity::Chain;
 			namespace Reg = SidChainReg;
-			const size_t before = Reg::UnknownVariantNames().size();
+			struct ScopedVectorSizeRestore
+			{
+				std::vector<std::string>& vec;
+				size_t origSize;
+				ScopedVectorSizeRestore(std::vector<std::string>& v) : vec(v), origSize(v.size()) {}
+				~ScopedVectorSizeRestore() { if (vec.size() > origSize) vec.resize(origSize); }
+			} unknownGuard(Reg::UnknownVariantNames());
+			const size_t before = unknownGuard.origSize;
 
 			C::EstimatorSettings typo;
 			Assert::IsFalse(Reg::VariantSettings("s2x", "reel", typo), L"an unknown name is an error");
@@ -1113,9 +1191,11 @@ namespace Tests
 
 		inline std::string TempDir(const char* name)
 		{
+			static std::atomic<uint64_t> seq{ 0u };
 			char temp[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, temp);
-			const std::string dir = std::string(temp) + name;
+			const std::string dir = std::string(temp) + name + "_" + std::to_string(GetCurrentProcessId()) + "_" +
+				std::to_string(seq.fetch_add(1u, std::memory_order_relaxed) + 1u);
 			CreateDirectoryA(dir.c_str(), nullptr);
 			return dir;
 		}
@@ -1166,6 +1246,17 @@ namespace Tests
 		struct EnvGuard
 		{
 			~EnvGuard() { _putenv_s("VP_SID_DUMP_V4_DIR", ""); }
+		};
+
+		struct ScopedTempDir
+		{
+			std::string path;
+			explicit ScopedTempDir(const char* name) : path(TempDir(name)) { ClearCsv(path); }
+			~ScopedTempDir()
+			{
+				ClearCsv(path);
+				RemoveDirectoryA(path.c_str());
+			}
 		};
 
 		// A 2x (960x540 -> 1920x1080, a CONVENTIONAL pair) linear upscale of a fixture plane.
@@ -1297,8 +1388,8 @@ namespace Tests
 			SidDumpV4::EnvGuard guard;
 			_putenv_s("VP_SID_DUMP_V4_DIR", "");
 			Assert::IsTrue(SourceIdentity::Diag::DumpDirV4().empty(), L"unset / empty = off");
-			const std::string dir = SidDumpV4::TempDir("sid_dump_v4_off");
-			SidDumpV4::ClearCsv(dir);
+			SidDumpV4::ScopedTempDir dirGuard("sid_dump_v4_off");
+			const std::string& dir = dirGuard.path;
 			SourceIdentity::Diag::Tag tag;
 			tag.Set("x");
 			SourceIdentity::Diag::File f;
@@ -1306,7 +1397,6 @@ namespace Tests
 			(void)SidDumpV4::RunEstimator(true, "off_est");
 			(void)SidDumpV4::RunMonitor("off_mon");
 			Assert::AreEqual(0, SidDumpV4::CountCsv(dir), L"nothing was written");
-			RemoveDirectoryA(dir.c_str());
 		}
 
 		TEST_METHOD(DumpV4ChainEstimatorOutputIsIdenticalAndRowsFollowTheContract)
@@ -1315,8 +1405,8 @@ namespace Tests
 			_putenv_s("VP_SID_DUMP_V4_DIR", "");
 			const std::string off0 = SidDumpV4::RunEstimator(false, "est_rules_off");
 			const std::string off1 = SidDumpV4::RunEstimator(true, "est_rules_on");
-			const std::string dir = SidDumpV4::TempDir("sid_dump_v4_est");
-			SidDumpV4::ClearCsv(dir);
+			SidDumpV4::ScopedTempDir dirGuard("sid_dump_v4_est");
+			const std::string& dir = dirGuard.path;
 			_putenv_s("VP_SID_DUMP_V4_DIR", dir.c_str());
 			const std::string on0 = SidDumpV4::RunEstimator(false, "est_rules_off");
 			const std::string on1 = SidDumpV4::RunEstimator(true, "est_rules_on");
@@ -1369,8 +1459,6 @@ namespace Tests
 				if (hc[i] == "safety") Assert::AreEqual(std::string("1"), rc[i]);
 			}
 			in.close();
-			SidDumpV4::ClearCsv(dir);
-			RemoveDirectoryA(dir.c_str());
 		}
 
 		TEST_METHOD(DumpV4MonitorOutputIsIdenticalAndWritesOneRowPerAnalysedFrame)
@@ -1378,16 +1466,14 @@ namespace Tests
 			SidDumpV4::EnvGuard guard;
 			_putenv_s("VP_SID_DUMP_V4_DIR", "");
 			const std::string off = SidDumpV4::RunMonitor("mon");
-			const std::string dir = SidDumpV4::TempDir("sid_dump_v4_mon");
-			SidDumpV4::ClearCsv(dir);
+			SidDumpV4::ScopedTempDir dirGuard("sid_dump_v4_mon");
+			const std::string& dir = dirGuard.path;
 			_putenv_s("VP_SID_DUMP_V4_DIR", dir.c_str());
 			const std::string on = SidDumpV4::RunMonitor("mon");
 			_putenv_s("VP_SID_DUMP_V4_DIR", "");
 			Assert::IsTrue(off == on, L"every snapshot field and factor decision identical with the dump on");
 			Assert::AreEqual(48, SidDumpV4::CheckFile(dir + "\\mon.a_frames.csv", SourceIdentity::Diag::FramesHeaderV4()), L"one row per analysed frame");
 			Assert::IsTrue(SidDumpV4::CheckFile(dir + "\\mon.a_abr.csv", SourceIdentity::Diag::AbrHeaderV4()) >= 0, L"the ABR file exists (consensus on)");
-			SidDumpV4::ClearCsv(dir);
-			RemoveDirectoryA(dir.c_str());
 		}
 	};
 }

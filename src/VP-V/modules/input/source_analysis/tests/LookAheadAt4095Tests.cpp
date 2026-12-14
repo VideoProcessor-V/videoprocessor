@@ -17,6 +17,7 @@
 #include <VP-V/modules/input/signal/DvTunnelTapLaw.h>
 #include <VP-V/modules/input/source_analysis/AnalysisAxis10.h>
 #include <VP-V/modules/input/source_analysis/CodedLumaSampler.h>
+#include <VP-V/modules/input/source_analysis/AnalysisLumaDomain.h>
 #include <VP-V/modules/input/source_analysis/SourceAheadWalk.h>
 #include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/SourceResolutionMonitor.h>
@@ -1334,6 +1335,154 @@ namespace LookAheadAt4095TestsNs
 				Assert::AreEqual(0.5, fFixed, 1e-9,
 					L"Red-Team [BLOCKER B1]: Discontinuity cleared aheadLastSequence so Era 2 engages reactively at the cut!");
 				Assert::AreEqual(std::string("engaged at a cut"), why);
+			}
+		}
+
+		// AUD02-G17: AnalysisDomain::NormalizedBlackLevel & full-range CodedLumaSampler::blackLevel = 0.0 in MakeLookAheadSampler.
+		BEGIN_TEST_METHOD_ATTRIBUTE(NormalizedBlackLevelAndFullRangeLookAheadSamplerPreserveDarkShadowCut)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NormalizedBlackLevelAndFullRangeLookAheadSamplerPreserveDarkShadowCut)
+		{
+			// Part A: NormalizedBlackLevel on full-range vs 10-bit and 12-bit studio sources.
+			{
+				VpvAnalysisLumaSource fullSrc{};
+				fullSrc.format = AnalysisLumaFormat::NativeRgb;
+				fullSrc.encoding = VideoFrameEncoding::R210;
+				fullSrc.colorspace = ColorSpace::REC_709;
+				fullSrc.range = AnalysisLumaRange::Full;
+				fullSrc.limitedDomain = false;
+
+				VpvAnalysisLumaSource studioSrc = fullSrc;
+				studioSrc.range = AnalysisLumaRange::Limited;
+
+				VpvAnalysisLumaSource remappedSrc = fullSrc;
+				remappedSrc.limitedDomain = true;
+
+				Assert::IsTrue(fullSrc.CodesFullRange(), L"full-range R210 source reports CodesFullRange() == true");
+				Assert::IsFalse(studioSrc.CodesFullRange(), L"studio R210 source reports CodesFullRange() == false");
+				Assert::AreEqual(0.0, Vpv::AnalysisDomain::NormalizedBlackLevel(fullSrc, 1023u), 1e-12,
+					L"full-range 10-bit source black level is 0.0");
+				Assert::AreEqual(0.0, Vpv::AnalysisDomain::NormalizedBlackLevel(fullSrc, 4095u), 1e-12,
+					L"full-range 12-bit source black level is 0.0");
+				Assert::AreEqual(64.0 / 1023.0, Vpv::AnalysisDomain::NormalizedBlackLevel(studioSrc, 1023u), 1e-12,
+					L"10-bit studio source black level is 64/1023");
+				Assert::AreEqual(256.0 / 4095.0, Vpv::AnalysisDomain::NormalizedBlackLevel(studioSrc, 4095u), 1e-12,
+					L"12-bit studio source black level is 256/4095");
+				Assert::AreEqual(64.0 / 1023.0, Vpv::AnalysisDomain::NormalizedBlackLevel(remappedSrc, 1023u), 1e-12,
+					L"limitedDomain remap forces studio black level 64/1023");
+			}
+
+			// Part B: Full-range dark-shadow scene cut (codes 18..52 < 64) via MakeLookAheadSampler vs blackLevel = -1.0 control.
+			{
+				auto makeDarkR210 = [](int width, int height, bool secondShot, uint32_t seedBias, std::vector<uint8_t>& storage) {
+					const size_t rowBytes = static_cast<size_t>(width) * 4u;
+					storage.assign(rowBytes * static_cast<size_t>(height), 0u);
+					const int lw = width / 2;
+					const int lh = height / 2;
+					std::vector<double> low(static_cast<size_t>(lw) * static_cast<size_t>(lh), 0.0);
+					for (int ly = 0; ly < lh; ++ly)
+					{
+						for (int lx = 0; lx < lw; ++lx)
+						{
+							uint32_t h = (static_cast<uint32_t>(lx) * 73856093u)
+								^ (static_cast<uint32_t>(ly) * 19349663u)
+								^ (seedBias * 83492791u);
+							h ^= h >> 16;
+							h *= 0x85ebca6bu;
+							h ^= h >> 13;
+							const double u = static_cast<double>(h & 0xFFFFu) / 65535.0;
+							const double tex = (h & 0x10000u) ? (0.85 + 0.15 * u) : (0.15 * u);
+							const double base = secondShot ? ((ly >= lh / 2) ? 34.0 : 18.0) : ((lx < lw / 2) ? 34.0 : 18.0);
+							low[static_cast<size_t>(ly) * static_cast<size_t>(lw) + static_cast<size_t>(lx)] = base + 18.0 * tex;
+						}
+					}
+					for (int y = 0; y < height; ++y)
+					{
+						for (int x = 0; x < width; ++x)
+						{
+							const double u = (static_cast<double>(x) + 0.5) * 0.5 - 0.5;
+							const double v = (static_cast<double>(y) + 0.5) * 0.5 - 0.5;
+							const int x0 = (std::max)(0, (std::min)(lw - 2, static_cast<int>(std::floor(u))));
+							const int y0 = (std::max)(0, (std::min)(lh - 2, static_cast<int>(std::floor(v))));
+							const double fx = (std::min)(1.0, (std::max)(0.0, u - static_cast<double>(x0)));
+							const double fy = (std::min)(1.0, (std::max)(0.0, v - static_cast<double>(y0)));
+							auto at = [&](int xx, int yy) {
+								return low[static_cast<size_t>(yy) * static_cast<size_t>(lw) + static_cast<size_t>(xx)];
+							};
+							const double interp = (1.0 - fy) * ((1.0 - fx) * at(x0, y0) + fx * at(x0 + 1, y0))
+								+ fy * ((1.0 - fx) * at(x0, y0 + 1) + fx * at(x0 + 1, y0 + 1));
+							const int clamped = (std::max)(18, (std::min)(52, static_cast<int>(std::lround(interp))));
+							const uint32_t c = static_cast<uint32_t>(clamped) & 0x3FFu;
+							const uint32_t w = (c << 20) | (c << 10) | c;
+							uint8_t* p = storage.data() + static_cast<size_t>(y) * rowBytes + static_cast<size_t>(x) * 4u;
+							p[0] = static_cast<uint8_t>((w >> 24) & 0xFFu);
+							p[1] = static_cast<uint8_t>((w >> 16) & 0xFFu);
+							p[2] = static_cast<uint8_t>((w >> 8) & 0xFFu);
+							p[3] = static_cast<uint8_t>(w & 0xFFu);
+						}
+					}
+					VpvAnalysisLumaSource src{};
+					src.data = storage.data();
+					src.dataBytes = storage.size();
+					src.width = width;
+					src.height = height;
+					src.rowBytes = rowBytes;
+					src.format = AnalysisLumaFormat::NativeRgb;
+					src.encoding = VideoFrameEncoding::R210;
+					src.colorspace = ColorSpace::REC_709;
+					src.range = AnalysisLumaRange::Full;
+					src.limitedDomain = false;
+					return src;
+				};
+
+				std::vector<uint8_t> shotABytes, shotBBytes;
+				const VpvAnalysisLumaSource shotA = makeDarkR210(FW, FH, false, 1u, shotABytes);
+				const VpvAnalysisLumaSource shotB = makeDarkR210(FW, FH, true, 2u, shotBBytes);
+				Assert::IsTrue(shotA.IsValid() && shotB.IsValid(), L"full-range dark-shadow R210 fixtures must be valid");
+
+				Monitor mFull;
+				Monitor mNeg;
+				const std::string whyFull = ArmWaitForCut(mFull, 0u, 0u, 0.5, 10ull);
+				const std::string whyNeg = ArmWaitForCut(mNeg, 0u, 0u, 0.5, 10ull);
+				Assert::IsTrue(whyFull.find("waiting") != std::string::npos, Wide("mFull armed waiting for cut: " + whyFull).c_str());
+				Assert::IsTrue(whyNeg.find("waiting") != std::string::npos, Wide("mNeg armed waiting for cut: " + whyNeg).c_str());
+
+				for (uint64_t seq = 1u; seq <= 5u; ++seq)
+				{
+					const VpvAnalysisLumaSource& src = (seq < 5u) ? shotA : shotB;
+					VpFrameAnalysis::LookAheadTap12State stFull;
+					const SourceResolutionMonitor::CodedLumaSampler tapFull =
+						VpFrameAnalysis::MakeLookAheadSampler(seq, src, nullptr, stFull);
+					Assert::AreEqual(0.0, tapFull.blackLevel, 1e-12,
+						L"MakeLookAheadSampler sets blackLevel = 0.0 for full-range source");
+					mFull.LookAheadFrame(seq, FW, FH, tapFull, 0, 0, FW, FH);
+
+					VpFrameAnalysis::LookAheadTap12State stNeg;
+					SourceResolutionMonitor::CodedLumaSampler tapNeg =
+						VpFrameAnalysis::MakeLookAheadSampler(seq, src, nullptr, stNeg);
+					tapNeg.blackLevel = -1.0; // negative control: falls back to 64/1023 limited black
+					mNeg.LookAheadFrame(seq, FW, FH, tapNeg, 0, 0, FW, FH);
+				}
+
+				Assert::IsTrue(WaitReady(mFull), L"AheadWorker finished evaluating full-range dark-shadow cut at seq=5");
+				if (mNeg.Ahead().eventSequence != 0ull)
+					Assert::IsTrue(WaitReady(mNeg), L"drain negative-control AheadWorker if any event was queued");
+
+				const Monitor::AheadState fullAhead = mFull.Ahead();
+				Assert::IsTrue(fullAhead.ready, L"full-range dark-shadow look-ahead verdict ready");
+				Assert::AreEqual<unsigned long long>(5ull, fullAhead.eventSequence,
+					L"full-range dark-shadow cut at seq=5 detected with blackLevel=0.0");
+				Assert::IsTrue(fullAhead.informative,
+					L"full-range dark-shadow cut at seq=5 is informative (not blank)");
+				Assert::AreEqual(0.5, fullAhead.ratio, 0.02,
+					L"AheadWorker recovers 2:1 upscale ratio on full-range dark-shadow shotB");
+
+				const Monitor::AheadState negAhead = mNeg.Ahead();
+				Assert::AreEqual<unsigned long long>(0ull, negAhead.eventSequence,
+					L"negative control: blackLevel=-1.0 (64/1023) treats codes 18..52 as sub-black and suppresses cut");
+				Assert::IsFalse(negAhead.eventSequence == 5ull && negAhead.informative,
+					L"negative control: blackLevel=-1.0 (64/1023) never fires an informative cut at seq=5");
 			}
 		}
 	};

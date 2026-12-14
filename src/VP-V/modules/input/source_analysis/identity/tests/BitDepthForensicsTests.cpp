@@ -7,12 +7,15 @@
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainEstimator.h>
 #include <VP-V/modules/input/source_analysis/identity/chain/ChainLines.h>
+#include <VP-V/modules/input/source_analysis/identity/chain/DescaleVerifier.h>
 #include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -438,6 +441,318 @@ namespace BitDepthForensicsTestNs
 			Assert::AreEqual(1.0f, rLive10.quantStepCodes, 1e-5f);
 			Assert::AreEqual(10.0f, rLive10.effectiveBits, 1e-5f);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TenBitInTwelveBitPeriodFourCombBankAndQuadrantDerotation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TenBitInTwelveBitPeriodFourCombBankAndQuadrantDerotation)
+		{
+			const int W = 640, H = 360;
+			const auto base = MakeField(W, H, 5050u);
+			DetRng rng(6060u);
+
+			uint32_t histZero[4096] = {};
+			uint32_t histMsb[4096] = {};
+			uint32_t histUnorm[4096] = {};
+			uint32_t histTrue12[4096] = {};
+
+			std::vector<uint16_t> q6Zero(base.size());
+			std::vector<uint16_t> q6Msb(base.size());
+			std::vector<uint16_t> q6Unorm(base.size());
+			std::vector<uint16_t> q6True12(base.size());
+
+			for (size_t i = 0; i < base.size(); ++i)
+			{
+				const uint32_t c10 = static_cast<uint32_t>((std::max)(64, (std::min)(940,
+					static_cast<int>(std::lround(64.0 + base[i] * 876.0)))));
+
+				// (1) Zero-pad + occasional 12-bit dither (exercises m10 == 0 and Q6 sub-10-bit detection).
+				const uint32_t c12Zero = (std::min)(4095u, (c10 << 2) + ((i % 64u == 0u) ? 1u : 0u));
+				// (2) 10-to-12 hardware MSB-replication: (c10 << 2) | (c10 >> 8) (exercises m10 == 1 quadrant de-rotation).
+				const uint32_t c12Msb = (c10 << 2) | (c10 >> 8);
+				// (3) 10-to-12 UNORM scaling: round(4095 * c10 / 1023) (exercises m10 == 2).
+				const uint32_t c12Unorm = static_cast<uint32_t>(std::lround((4095.0 * static_cast<double>(c10)) / 1023.0));
+				// (4) Negative control: genuine 12-bit content with smooth grain on exact same field.
+				const uint32_t c12True = static_cast<uint32_t>((std::max)(256, (std::min)(3760,
+					static_cast<int>(std::lround(256.0 + base[i] * 3504.0 + 14.0 * rng.Normal())))));
+
+				++histZero[c12Zero];
+				++histMsb[c12Msb];
+				++histUnorm[c12Unorm];
+				++histTrue12[c12True];
+
+				q6Zero[i] = static_cast<uint16_t>(c12Zero << 4);
+				q6Msb[i] = static_cast<uint16_t>(c12Msb << 4);
+				q6Unorm[i] = static_cast<uint16_t>(c12Unorm << 4);
+				q6True12[i] = static_cast<uint16_t>(c12True << 4);
+			}
+
+			auto checkTenInTwelve = [](const CombBankResult& cb, const wchar_t* label) {
+				Assert::IsFalse(cb.detected, label);
+				Assert::IsTrue(cb.origin == BitDepthOrigin::NativeContainer, label);
+				Assert::AreEqual(1.0, cb.quantStepCodes, 1e-6, label);
+				Assert::AreEqual(std::string("10-bit comb in 12-bit container"), std::string(cb.reason), label);
+			};
+
+			checkTenInTwelve(EvaluateCombBank(histZero, 4096, 4), L"10-in-12 zero-pad+dither hist12");
+			checkTenInTwelve(EvaluateCombBank(histMsb, 4096, 4), L"10-in-12 MSB-rep quadrant de-rotation hist12");
+			checkTenInTwelve(EvaluateCombBank(histUnorm, 4096, 4), L"10-in-12 UNORM hist12");
+
+			checkTenInTwelve(SourceIdentity::Chain::EvaluateSnapshotComb(MakeQ6SnapshotFromPlane(q6Zero, W, H)), L"10-in-12 zero-pad+dither Q6");
+			checkTenInTwelve(SourceIdentity::Chain::EvaluateSnapshotComb(MakeQ6SnapshotFromPlane(q6Msb, W, H)), L"10-in-12 MSB-rep Q6");
+			checkTenInTwelve(SourceIdentity::Chain::EvaluateSnapshotComb(MakeQ6SnapshotFromPlane(q6Unorm, W, H)), L"10-in-12 UNORM Q6");
+
+			// Same-input genuine 12-bit negative control.
+			const CombBankResult cbTrue12Hist = EvaluateCombBank(histTrue12, 4096, 4);
+			Assert::IsFalse(cbTrue12Hist.detected);
+			Assert::IsTrue(cbTrue12Hist.origin == BitDepthOrigin::NativeContainer);
+			Assert::AreEqual(0.25, cbTrue12Hist.quantStepCodes, 1e-6);
+			Assert::AreEqual(std::string("no 8-bit comb peak"), std::string(cbTrue12Hist.reason));
+
+			const CombBankResult cbTrue12Q6 = SourceIdentity::Chain::EvaluateSnapshotComb(MakeQ6SnapshotFromPlane(q6True12, W, H));
+			Assert::IsFalse(cbTrue12Q6.detected);
+			Assert::IsTrue(cbTrue12Q6.origin == BitDepthOrigin::NativeContainer);
+			Assert::AreEqual(0.25, cbTrue12Q6.quantStepCodes, 1e-6);
+			Assert::AreEqual(std::string("no 8-bit comb peak"), std::string(cbTrue12Q6.reason));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(QualityViewRejectsNonFiniteAndNonPositiveForensicPayload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(QualityViewRejectsNonFiniteAndNonPositiveForensicPayload)
+		{
+			SourceIdentity::Record baseRec;
+			baseRec.unitVersion = SourceIdentity::kUnitVersion;
+			baseRec.timeUs = 100000;
+			baseRec.maxAgeUs = 500000;
+			baseRec.tier = 2;
+			baseRec.level = 0.85f;
+			baseRec.latched = static_cast<uint8_t>(1u << static_cast<unsigned>(SourceIdentity::Field::Quality));
+			baseRec.bitDepthOrigin = static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep);
+
+			SourceIdentity::ClassicalQuality snap10;
+			snap10.reading = true;
+			snap10.bitrateQuality = 0.85;
+			snap10.effectiveBits = 10.0;
+
+			const float qNaN = std::numeric_limits<float>::quiet_NaN();
+			const float qInf = std::numeric_limits<float>::infinity();
+			struct PoisonCase { float step; float bits; };
+			const PoisonCase poisons[] = {
+				{ qNaN, 8.0f },
+				{ qInf, 8.0f },
+				{ -qInf, 8.0f },
+				{ 0.0f, 8.0f },
+				{ -1.0f, 8.0f },
+				{ 4.0f, qNaN },
+				{ 4.0f, qInf },
+				{ 4.0f, -qInf },
+				{ 4.0f, 0.0f },
+				{ 4.0f, -8.0f }
+			};
+
+			for (const PoisonCase& tc : poisons)
+			{
+				SourceIdentity::Record bad = baseRec;
+				bad.quantStepCodes = tc.step;
+				bad.effectiveBits = tc.bits;
+				const SourceIdentity::QualityView v = SourceIdentity::View(&bad, snap10, true, 100000);
+				Assert::IsTrue(v.origin == SourceIdentity::QualityOrigin::Consensus);
+				Assert::AreEqual<uint8_t>(0u, v.bitDepthOrigin, L"Non-finite or non-positive forensic payload must fail closed");
+				Assert::AreEqual(10.0, v.effectiveBits, 1e-6, L"Classical effectiveBits preserved on poisoned record");
+				Assert::AreEqual(1.0, v.quantStepCodes, 1e-6, L"Classical quantStepCodes preserved on poisoned record");
+			}
+
+			// Same-input positive control: valid finite positive (4.0f, 8.0f) adopts EightBitMsbRep.
+			SourceIdentity::Record good = baseRec;
+			good.quantStepCodes = 4.0f;
+			good.effectiveBits = 8.0f;
+			const SourceIdentity::QualityView vGood = SourceIdentity::View(&good, snap10, true, 100000);
+			Assert::IsTrue(vGood.origin == SourceIdentity::QualityOrigin::Consensus);
+			Assert::AreEqual<uint8_t>(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), vGood.bitDepthOrigin);
+			Assert::AreEqual(8.0, vGood.effectiveBits, 1e-6);
+			Assert::AreEqual(4.0, vGood.quantStepCodes, 1e-6);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DescaleVerifierTakahashiIllConditioningAndD3RationalPeriodsAndSprtFullDiscontinuity)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DescaleVerifierTakahashiIllConditioningAndD3RationalPeriodsAndSprtFullDiscontinuity)
+		{
+			namespace C = SourceIdentity::Chain;
+
+			auto upscale1D = [](const std::vector<double>& src, int N, int kernel) {
+				const int n = static_cast<int>(src.size());
+				const int r = C::Kernel(kernel).radius;
+				const int taps = 2 * r;
+				std::vector<double> out(static_cast<size_t>(N), 0.0);
+				double w[16] = {};
+				for (int i = 0; i < N; ++i)
+				{
+					const double p = (static_cast<double>(i) + 0.5) * static_cast<double>(n) / static_cast<double>(N) - 0.5;
+					const int baseIdx = static_cast<int>(std::floor(p));
+					C::TapWeights(kernel, p - static_cast<double>(baseIdx), w);
+					double s = 0.0;
+					for (int k = 0; k < taps; ++k)
+					{
+						int idx = baseIdx - (r - 1) + k;
+						if (idx < 0) idx = 0;
+						if (idx >= n) idx = n - 1;
+						s += w[k] * src[static_cast<size_t>(idx)];
+					}
+					out[static_cast<size_t>(i)] = s;
+				}
+				return out;
+			};
+
+			auto buildUpscaledLineSet = [&](int nLatent, int N, int origin, int L, int lineCount, uint32_t seed) {
+				DetRng rng(seed);
+				C::LineSet ls;
+				ls.axis = 0;
+				ls.axisLen = N;
+				ls.origin = origin;
+				ls.Resize(lineCount, L);
+				for (int li = 0; li < lineCount; ++li)
+				{
+					std::vector<double> lat(static_cast<size_t>(nLatent));
+					const double phase = 0.37 * static_cast<double>(li);
+					for (int j = 0; j < nLatent; ++j)
+					{
+						const double u = static_cast<double>(j) / static_cast<double>(nLatent);
+						const double raw = 0.5 + 0.30 * std::sin(2.0 * SourceIdentity::Forensics::kPi * (5.0 * u + phase)) +
+							0.14 * std::cos(2.0 * SourceIdentity::Forensics::kPi * (23.0 * u - phase)) + 0.06 * rng.Normal();
+						const int c8 = (std::max)(16, (std::min)(235, static_cast<int>(std::lround(16.0 + (std::max)(0.0, (std::min)(1.0, raw)) * 219.0))));
+						lat[static_cast<size_t>(j)] = static_cast<double>(c8 << 2);
+					}
+					const std::vector<double> up = upscale1D(lat, N, 5); // kLanczos3 == 5
+					double* dst = ls.Line(li);
+					for (int i = 0; i < L; ++i)
+					{
+						const double q = std::lround((std::max)(64.0, (std::min)(940.0, up[static_cast<size_t>(origin + i)])));
+						dst[i] = q;
+					}
+					ls.cross[static_cast<size_t>(li)] = li * 20;
+				}
+				return ls;
+			};
+
+			// 1. Takahashi ill-conditioning guard: near-unity 1918 -> 1920 cropped active segment (origin = 400, L = 128, mNodes = 133 > L)
+			// builds cleanly (opLat->Ok()) with alpha_j > kAlphaMax (4.8634) at every interior node, setting latentIllConditioned == true.
+			C::VerifierSettings vs;
+			vs.maxLatentRatio = 0.999;
+			{
+				const C::LineSet lsIll = buildUpscaledLineSet(1918, 1920, 400, 128, 16, 1111u);
+				C::DescaleVerifier verifier(vs);
+				C::VerifyOptions opt;
+				opt.exactOnly = true;
+				opt.onlyKernel = 5;
+				opt.exactHalfWidth = 0;
+				const int cand = 1918;
+				C::VerifyResult vr;
+				Assert::IsTrue(verifier.Evaluate(lsIll, &cand, 1, opt, vr));
+				Assert::AreEqual<size_t>(1u, vr.candidates.size());
+				const C::CandidateResult& cr = vr.candidates[0];
+				Assert::IsTrue(cr.valid && cr.exactDone && cr.stat < -0.03);
+				Assert::IsTrue(cr.latentIllConditioned, L"1918 -> 1920 cropped Lanczos3 segment must trigger Takahashi ill-conditioning guard");
+				Assert::AreEqual(0, cr.latentNodesAccepted);
+			}
+
+			// Positive control: well-conditioned 960 -> 1920 (2:1) kLanczos3 recovers latent 8-bit comb.
+			{
+				const C::LineSet lsWell = buildUpscaledLineSet(960, 1920, 0, 1920, 16, 1111u);
+				C::DescaleVerifier verifier(vs);
+				C::VerifyOptions opt;
+				opt.exactOnly = true;
+				opt.onlyKernel = 5;
+				opt.exactHalfWidth = 0;
+				const int cand = 960;
+				C::VerifyResult vr;
+				Assert::IsTrue(verifier.Evaluate(lsWell, &cand, 1, opt, vr));
+				Assert::AreEqual<size_t>(1u, vr.candidates.size());
+				const C::CandidateResult& cr2x = vr.candidates[0];
+				Assert::IsTrue(cr2x.valid && cr2x.exactDone && cr2x.stat < -0.03);
+				Assert::IsFalse(cr2x.latentIllConditioned, L"960 -> 1920 2:1 Lanczos3 must be well-conditioned");
+				Assert::IsTrue(cr2x.latentNodesAccepted > 0);
+				Assert::IsTrue(cr2x.latentComb.detected && cr2x.latentComb.origin == BitDepthOrigin::EightBitUpscaled);
+			}
+
+			// 2. Direct EvaluateCombBank(hist10, 1024, 1) on D3a-D3d rational periods vs native 10-bit ramp.
+			{
+				const int W = 640, H = 360;
+				const auto base = MakeField(W, H, 9090u);
+				uint32_t hD3a[1024] = {};
+				uint32_t hD3b[1024] = {};
+				uint32_t hD3c[1024] = {};
+				uint32_t hD3d[1024] = {};
+				uint32_t hNat10[1024] = {};
+				DetRng rng(4242u);
+
+				for (size_t i = 0; i < base.size(); ++i)
+				{
+					const double u = base[i];
+					const int x8Full = (std::max)(0, (std::min)(255, static_cast<int>(std::lround(u * 255.0))));
+					const int x8Lim = (std::max)(16, (std::min)(235, static_cast<int>(std::lround(16.0 + u * 219.0))));
+
+					const int cD3a = static_cast<int>(std::lround(64.0 + static_cast<double>(x8Full) * (876.0 / 255.0)));
+					const int cD3b = static_cast<int>(std::lround(64.0 + static_cast<double>(x8Full * 4) * (876.0 / 1023.0)));
+					const int cD3c = static_cast<int>(std::lround(static_cast<double>(x8Lim - 16) * (1023.0 / 219.0)));
+					const int cD3d = static_cast<int>(std::lround(static_cast<double>(x8Lim - 16) * (1020.0 / 219.0)));
+					const int cNat = (std::max)(64, (std::min)(940, static_cast<int>(std::lround(64.0 + u * 876.0 + 4.0 * rng.Normal()))));
+
+					if (cD3a >= 0 && cD3a < 1024) ++hD3a[cD3a];
+					if (cD3b >= 0 && cD3b < 1024) ++hD3b[cD3b];
+					if (cD3c >= 0 && cD3c < 1024) ++hD3c[cD3c];
+					if (cD3d >= 0 && cD3d < 1024) ++hD3d[cD3d];
+					++hNat10[cNat];
+				}
+
+				const CombBankResult rA = EvaluateCombBank(hD3a, 1024, 1);
+				const CombBankResult rB = EvaluateCombBank(hD3b, 1024, 1);
+				const CombBankResult rC = EvaluateCombBank(hD3c, 1024, 1);
+				const CombBankResult rD = EvaluateCombBank(hD3d, 1024, 1);
+				const CombBankResult rN = EvaluateCombBank(hNat10, 1024, 1);
+
+				Assert::IsTrue(rA.detected && rA.origin == BitDepthOrigin::EightBitRangeScaled && std::fabs(rA.quantStepCodes - (876.0 / 255.0)) < 0.02, L"D3a 876/255");
+				Assert::IsTrue(rB.detected && rB.origin == BitDepthOrigin::EightBitRangeScaled && std::fabs(rB.quantStepCodes - (3504.0 / 1023.0)) < 0.02, L"D3b 3504/1023");
+				Assert::IsTrue(rC.detected && rC.origin == BitDepthOrigin::EightBitRangeScaled && std::fabs(rC.quantStepCodes - (1023.0 / 219.0)) < 0.02, L"D3c 1023/219");
+				Assert::IsTrue(rD.detected && rD.origin == BitDepthOrigin::EightBitRangeScaled && std::fabs(rD.quantStepCodes - (1020.0 / 219.0)) < 0.02, L"D3d 1020/219");
+				Assert::IsFalse(rN.detected, L"Native 10-bit ramp negative control must not trigger D3a-D3d");
+			}
+
+			// 3. BitDepthSprtAccumulator::Step fullDiscontinuity == true clears latched 8-bit state.
+			{
+				uint32_t h8[1024] = {};
+				const auto base = MakeField(320, 180, 1357u);
+				for (double v : base)
+				{
+					const int c8 = 16 + static_cast<int>(std::lround(v * 219.0));
+					++h8[c8 << 2];
+				}
+				const CombBankResult cb8 = EvaluateCombBank(h8, 1024, 1);
+				Assert::IsTrue(cb8.detected);
+
+				BitDepthSprtAccumulator sprt;
+				BitDepthSprtAccumulator::FrameUpdateInput in8;
+				in8.containerBits = 10;
+				in8.dtSeconds = 0.5;
+				in8.histL1DiffFromAnchor = 0.60;
+				in8.primaryComb = cb8;
+				BitDepthSprtAccumulator::StateView sv;
+				for (int k = 0; k < 4; ++k)
+					sv = sprt.Step(in8);
+				Assert::IsTrue(sv.latchedEightBit && sv.origin == BitDepthOrigin::EightBitZeroPad);
+
+				BitDepthSprtAccumulator::FrameUpdateInput discIn;
+				discIn.containerBits = 10;
+				discIn.dtSeconds = 0.5;
+				discIn.fullDiscontinuity = true;
+				const BitDepthSprtAccumulator::StateView afterDisc = sprt.Step(discIn);
+				Assert::IsFalse(afterDisc.latchedEightBit, L"fullDiscontinuity must clear latched 8-bit state");
+				Assert::IsFalse(afterDisc.latchedNative);
+				Assert::AreEqual(0.0, afterDisc.logOdds, 1e-12);
+				Assert::IsTrue(afterDisc.origin == BitDepthOrigin::Unknown);
+			}
+		}
 	};
 
 	TEST_CLASS(BitDepthSeam15ViewAndPipelinePropagationTests)
@@ -489,6 +804,34 @@ namespace BitDepthForensicsTestNs
 			Assert::AreEqual(8.0, vForensic.effectiveBits, 1e-6);
 			Assert::AreEqual(4.0, vForensic.quantStepCodes, 1e-6);
 			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), vForensic.bitDepthOrigin);
+
+			// AUD02-T37 / AUD02-G16: non-finite (+-Inf, NaN) or non-positive (0, negative) forensic payload fails closed (SourceQualityView.h:112-115).
+			const float qNaN = std::numeric_limits<float>::quiet_NaN();
+			const float qInf = std::numeric_limits<float>::infinity();
+			struct PoisonPair { float step; float bits; };
+			const PoisonPair poisons[] = {
+				{ qNaN, 8.0f },
+				{ qInf, 8.0f },
+				{ -qInf, 8.0f },
+				{ 0.0f, 8.0f },
+				{ -1.0f, 8.0f },
+				{ 4.0f, qNaN },
+				{ 4.0f, qInf },
+				{ 4.0f, -qInf },
+				{ 4.0f, 0.0f },
+				{ 4.0f, -8.0f }
+			};
+			for (const PoisonPair& pp : poisons)
+			{
+				SourceIdentity::Record poisoned = forensic;
+				poisoned.quantStepCodes = pp.step;
+				poisoned.effectiveBits = pp.bits;
+				const SourceIdentity::QualityView vPoison = SourceIdentity::View(&poisoned, snapContainer10, true, 1000000);
+				Assert::IsTrue(vPoison.origin == SourceIdentity::QualityOrigin::Consensus);
+				Assert::AreEqual(uint8_t(0), vPoison.bitDepthOrigin, L"poisoned forensic payload must fail closed to bitDepthOrigin == 0");
+				Assert::AreEqual(10.0, vPoison.effectiveBits, 1e-6, L"classical effectiveBits preserved on poisoned payload");
+				Assert::AreEqual(1.0, vPoison.quantStepCodes, 1e-6, L"classical quantStepCodes preserved on poisoned payload");
+			}
 		}
 
 		// SEAM-15 end-to-end: ChainEstimator -> Geometry::Record -> SourceIdentity::Pipeline -> SourceIdentity::View

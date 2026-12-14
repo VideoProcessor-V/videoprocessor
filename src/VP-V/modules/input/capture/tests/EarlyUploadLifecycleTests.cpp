@@ -10,6 +10,7 @@
 #include "pch.h"
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/drive/led_measure/NativeReadback.h>
 
 #include <atomic>
 #include <chrono>
@@ -335,7 +336,17 @@ namespace VideoProcessorTest
 			std::atomic<uint64_t> workerIters{ 0 };
 			std::atomic<int> unexpectedAcquire{ 0 };
 
-			std::thread renderWorker([&]()
+			struct WorkerJoinGuard
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread th;
+				~WorkerJoinGuard()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (th.joinable()) th.join();
+				}
+			} workerGuard{ stop };
+			workerGuard.th = std::thread([&]()
 			{
 				workerReady.store(true, std::memory_order_release);
 				while (!stop.load(std::memory_order_acquire))
@@ -365,7 +376,7 @@ namespace VideoProcessorTest
 			}
 
 			stop.store(true, std::memory_order_release);
-			renderWorker.join();
+			workerGuard.th.join();
 
 			Assert::IsTrue(workerIters.load() > 0u);
 			Assert::AreEqual(0, unexpectedAcquire.load());
@@ -436,6 +447,119 @@ namespace VideoProcessorTest
 			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1),
 				L"ResetEmergencyLatch() must allow re-opening the pool");
 			early.Close();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AcquireQuietAwareDefersFenceWaitAndUsedUntilDeferredCopiesFlush)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AcquireQuietAwareDefersFenceWaitAndUsedUntilDeferredCopiesFlush)
+		{
+			struct DeferredCopiesGuard
+			{
+				DeferredCopiesGuard() { LedDrive::DeferredCopies::ForThisThread().Flush(); }
+				~DeferredCopiesGuard() { LedDrive::DeferredCopies::ForThisThread().Flush(); }
+			} deferredGuard;
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+
+			EarlyUpload early;
+			struct EarlyCloseGuard
+			{
+				EarlyUpload& eu;
+				~EarlyCloseGuard() { eu.Close(); }
+			} earlyGuard{ early };
+			Assert::IsTrue(early.Open(fixture.Device(), fixture.Gpu(), 1),
+				ExtendedRangeGpuProbe::ToWide("EarlyUpload::Open failed: " + early.LastError()).c_str());
+
+			constexpr size_t kRowBytes = 256;
+			constexpr int kHeight = 16;
+			constexpr size_t kFrameBytes = kRowBytes * static_cast<size_t>(kHeight);
+			std::vector<uint8_t> frame0(kFrameBytes, 0x2Au);
+			std::vector<uint8_t> frame1(kFrameBytes, 0x7Bu);
+
+			EarlyUpload::SlotHandle slot0 = early.Upload(frame0.data(), kRowBytes, kHeight);
+			Assert::IsTrue(slot0 != nullptr, L"initial upload into 1-slot pool must succeed");
+			EarlyUpload::Slot* raw0 = slot0.get();
+
+			auto& deferred = LedDrive::DeferredCopies::ForThisThread();
+			deferred.Arm();
+			Assert::IsTrue(deferred.Armed());
+
+			// Unretired upload fence while armed: AcquireQuietAware returns nullptr and sets pending = true.
+			EarlyUpload::Slot unretiredSlot = *raw0;
+			unretiredSlot.uploadValue = raw0->uploadValue + 1000ull;
+			bool pending = false;
+			pl_tex unretiredTex = early.AcquireQuietAware(unretiredSlot, &pending);
+			Assert::IsNull(unretiredTex, L"unretired fence under armed DeferredCopies must return nullptr");
+			Assert::IsTrue(pending, L"unretired fence under armed DeferredCopies must set pending = true");
+
+			// Negative control: disarmed AcquireQuietAware falls back to Acquire() and returns non-null pl_tex.
+			deferred.Flush();
+			Assert::IsFalse(deferred.Armed());
+			bool disarmedPending = true;
+			pl_tex disarmedTex = early.AcquireQuietAware(*raw0, &disarmedPending);
+			Assert::IsNotNull(disarmedTex, L"disarmed AcquireQuietAware must return non-null pl_tex");
+			Assert::IsFalse(disarmedPending, L"disarmed AcquireQuietAware must clear pending");
+
+			// Arm DeferredCopies again, wait for real upload fence retirement, then verify deferred Used() holds slot until Flush().
+			deferred.Arm();
+			pl_tex quietTex = nullptr;
+			const auto retireDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+			while (!quietTex && std::chrono::steady_clock::now() < retireDeadline)
+			{
+				pending = false;
+				quietTex = early.AcquireQuietAware(*raw0, &pending);
+				if (!quietTex)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsNotNull(quietTex, L"retired upload fence under armed DeferredCopies must return wrapped pl_tex");
+			Assert::IsFalse(pending);
+
+			early.Used(*raw0);
+			slot0.reset();
+			Assert::AreEqual<size_t>(1u, deferred.Pending(), L"Used() while armed must defer release signal into DeferredCopies");
+
+			// Same-input negative control: before Flush(), the 1-slot pool refuses a new upload (noFreeGpu >= 1).
+			Assert::IsTrue(early.Upload(frame1.data(), kRowBytes, kHeight) == nullptr,
+				L"1-slot pool must remain busy before DeferredCopies::Flush()");
+			Assert::IsTrue(early.GetStats().noFreeGpu >= 1ull, L"deferred release must account under noFreeGpu");
+
+			const size_t flushed = deferred.Flush();
+			Assert::AreEqual<size_t>(1u, flushed, L"Flush() must issue the deferred release signal");
+			Assert::AreEqual<size_t>(0u, deferred.Pending());
+
+			EarlyUpload::SlotHandle slot1;
+			const auto reuseDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+			while (!slot1 && std::chrono::steady_clock::now() < reuseDeadline)
+			{
+				slot1 = early.Upload(frame1.data(), kRowBytes, kHeight);
+				if (!slot1)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsTrue(slot1 != nullptr, L"Flush() must signal releasedFenceR so the 1-slot pool can be reused");
+
+			// Close() before Flush() expires quietAlive safely with zero UAF when Flush() runs afterwards.
+			deferred.Arm();
+			EarlyUpload::Slot* raw1 = slot1.get();
+			pl_tex quietTex1 = nullptr;
+			const auto retireDeadline1 = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+			while (!quietTex1 && std::chrono::steady_clock::now() < retireDeadline1)
+			{
+				quietTex1 = early.AcquireQuietAware(*raw1, &pending);
+				if (!quietTex1)
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			Assert::IsNotNull(quietTex1);
+			early.Used(*raw1);
+			slot1.reset();
+			Assert::AreEqual<size_t>(1u, deferred.Pending());
+
+			early.Close();
+			Assert::IsFalse(early.IsOpen());
+			const size_t postCloseFlushed = deferred.Flush();
+			Assert::AreEqual<size_t>(0u, postCloseFlushed, L"Close() before Flush() must expire quietAlive so thunk is not invoked");
+			Assert::AreEqual<size_t>(0u, deferred.Pending());
 		}
 	};
 }

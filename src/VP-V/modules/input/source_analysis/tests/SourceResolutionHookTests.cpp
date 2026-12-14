@@ -4,6 +4,7 @@
 // VP-V GPU hook tests (moved out of Bill's LibplaceboLutParserTests.cpp; test names unchanged).
 #include "pch.h"
 #include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <atomic>
 
 namespace VideoProcessorTest
 {
@@ -208,6 +209,80 @@ namespace VideoProcessorTest
 		}
 	};
 
+	struct PlLogCaptureGuard
+	{
+		TargetLutGpuFixture& fixture;
+		~PlLogCaptureGuard() { fixture.CaptureLog(nullptr); }
+	};
+	struct PlDispatchGuard
+	{
+		pl_dispatch* d;
+		~PlDispatchGuard() { if (d && *d) pl_dispatch_destroy(d); }
+	};
+	struct PlTexGuard
+	{
+		pl_gpu gpu;
+		pl_tex* tex;
+		~PlTexGuard() { if (gpu && tex && *tex) pl_tex_destroy(gpu, tex); }
+	};
+	struct MonitorGpuReleaseGuard
+	{
+		SourceResolutionMonitor::Monitor& m;
+		pl_gpu gpu;
+		bool released = false;
+		void ReleaseNow()
+		{
+			if (!released)
+			{
+				released = true;
+				m.SetWorkerPausedForTest(true);
+				m.SetHistoryFolder("");
+				m.Release(gpu);
+			}
+		}
+		~MonitorGpuReleaseGuard() { ReleaseNow(); }
+	};
+	struct RebaseGpuReleaseGuard
+	{
+		SourceRebase::Module& r;
+		pl_gpu gpu;
+		bool released = false;
+		void ReleaseNow()
+		{
+			if (!released)
+			{
+				released = true;
+				r.Release(gpu);
+			}
+		}
+		~RebaseGpuReleaseGuard() { ReleaseNow(); }
+	};
+	struct ScopedTempHistoryDir
+	{
+		std::string path;
+		ScopedTempHistoryDir()
+		{
+			static std::atomic<uint64_t> counter{ 0 };
+			char tempPath[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tempPath);
+			path = std::string(tempPath) + "vp-source-resolution-history-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++counter);
+			CreateDirectoryA(path.c_str(), nullptr);
+		}
+		~ScopedTempHistoryDir()
+		{
+			if (path.empty()) return;
+			WIN32_FIND_DATAA found{};
+			HANDLE search = FindFirstFileA((path + "\\*").c_str(), &found);
+			if (search != INVALID_HANDLE_VALUE)
+			{
+				do if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileA((path + "\\" + found.cFileName).c_str());
+				while (FindNextFileA(search, &found));
+				FindClose(search);
+			}
+			RemoveDirectoryA(path.c_str());
+		}
+	};
+
 	TEST_CLASS(SourceResolutionHookTests)
 	{
 	public:
@@ -217,16 +292,15 @@ namespace VideoProcessorTest
 			// monitor takes its clock from the caller): a 1080-line frame
 			// upscaled from 540 lines over eight shots, then native detail.
 			TargetLutGpuFixture fixture;
+			std::string plLog;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			fixture.CaptureLog(&plLog);
+			PlLogCaptureGuard logGuard{ fixture };
 			pl_gpu gpu = fixture.Gpu();
-			// libplacebo's own errors for this test (the fixture's log is silent).
-			static std::string plErrors;
-			pl_log_params lp{};
-			lp.log_level = PL_LOG_DEBUG;
-			lp.log_cb = [](void*, pl_log_level, const char* msg) { if (plErrors.size() < 4000) { plErrors += msg; plErrors += '\n'; } };
-			pl_log errorLog = pl_log_create(PL_API_VER, &lp);
-			pl_log_update(fixture.Log(), &lp);   // the device's own messages too
-			pl_dispatch dispatch = pl_dispatch_create(errorLog, gpu);
+			ScopedTempHistoryDir historyDir;
+			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"Could not create pl_dispatch");
+			PlDispatchGuard dispatchGuard{ &dispatch };
 			const int W = 1920, H = 1080, w = 960, h = 540;
 			// Smooth random content at size (sw, sh): a sum of a few hundred waves.
 			auto content = [](int sw, int sh, unsigned seed, double level) {
@@ -292,6 +366,7 @@ namespace VideoProcessorTest
 			frame.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
 
 			SourceResolutionMonitor::Monitor monitor;
+			MonitorGpuReleaseGuard monitorGuard{ monitor, gpu };
 			// Gate fix 2026-10-17: the latch fixes on (the default) again. The integration had pinned
 			// them off for the ~542 reading of a 540-line source at 128-px tiles; fix/latch-540-exact
 			// (0ccfc561) declares the exact rendition, and both wait texts are accepted below.
@@ -299,10 +374,7 @@ namespace VideoProcessorTest
 				return text == "waiting for the next cut or black" || text.rfind("confirmed: waiting for a cut", 0) == 0;
 			};
 			// Owner 2026-10-16: the auto history, one file per session, the newest 5 kept.
-			char tempPath[MAX_PATH] = {};
-			GetTempPathA(MAX_PATH, tempPath);
-			const std::string historyFolder = std::string(tempPath) + "vp-source-resolution-history";
-			CreateDirectoryA(historyFolder.c_str(), nullptr);
+			const std::string& historyFolder = historyDir.path;
 			for (int old = 0; old < 7; ++old)   // seven earlier sessions (old names sort first)
 				std::ofstream(historyFolder + "\\source-resolution 2020010" + std::to_string(old) + "-000000.csv") << "old";
 			monitor.SetHistoryFolder(historyFolder);
@@ -331,7 +403,7 @@ namespace VideoProcessorTest
 				}
 				if (monitor.Read().frames == before)
 					Assert::Fail(ExtendedRangeGpuProbe::ToWide("no frame analysed: " + SourceResolutionMonitor::Describe(monitor.Read(), 1.0, false) +
-						" / " + monitor.Read().error + " / ssbo " + std::to_string(gpu->limits.max_ssbo_size) + " buf " + std::to_string(gpu->limits.max_buf_size) + " / libplacebo: " + plErrors).c_str());
+						" / " + monitor.Read().error + " / ssbo " + std::to_string(gpu->limits.max_ssbo_size) + " buf " + std::to_string(gpu->limits.max_buf_size) + " / libplacebo: " + plLog).c_str());
 				seconds += 0.5;
 			};
 			std::vector<std::string> log;
@@ -345,8 +417,8 @@ namespace VideoProcessorTest
 				{
 					// Small changes within a shot (not a repeated frame): a slow brightness drift.
 					pl_tex tex = upload(picture, 0.0008 * i);
+					PlTexGuard texGuard{ gpu, &tex };
 					step(tex);
-					pl_tex_destroy(gpu, &tex);
 					factor = monitor.AutoFactor(H, 0.8, why);
 					if (!why.empty())
 					{
@@ -359,6 +431,7 @@ namespace VideoProcessorTest
 			const SourceResolutionMonitor::Snapshot s = monitor.Read();
 			for (const std::string& l : log) Logger::WriteMessage((l + "\n").c_str());
 			Logger::WriteMessage((SourceResolutionMonitor::Describe(s, monitor.AutoRatio(), true) + "\n").c_str());
+			Assert::IsTrue(s.error.empty(), L"monitor snapshot error must be empty");
 			Assert::IsTrue(s.reading, L"the source is read");
 			Assert::AreEqual(0.5, s.declaredRatio, 0.01, L"declared: the 540-line source");
 			Assert::IsTrue(s.confidence >= 0.8, L"with confidence");
@@ -370,6 +443,7 @@ namespace VideoProcessorTest
 			// the change cannot be seen - a second monitor waiting to engage, then one black frame.
 			{
 				SourceResolutionMonitor::Monitor faded;
+				MonitorGpuReleaseGuard fadedGuard{ faded, gpu };
 				// The fade is under test, not the latch fixes' crossfade after the wait (20 s by default,
 				// shorter than this 40-s fade): no crossfade here.
 				faded.SetEngageTiming(600.0, 1.5, 0.25);
@@ -385,16 +459,19 @@ namespace VideoProcessorTest
 					for (int i = 0; i < 20 && !waiting; ++i)
 					{
 						pl_tex tex = upload(picture, 0.0008 * i);
+						PlTexGuard texGuard{ gpu, &tex };
 						frame.planes[0].texture = tex;
 						const unsigned long long before = faded.Read().frames;
 						faded.Frame(gpu, dispatch, frame, ++sequence, t);
 						pl_gpu_finish(gpu);
-						faded.Frame(gpu, dispatch, frame, sequence, t);
-						for (int k = 0; k < 400 && faded.Read().frames == before; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						for (int k = 0; k < 400 && faded.Read().frames == before; ++k)
+						{
+							faded.Frame(gpu, dispatch, frame, sequence, t);
+							if (faded.Read().frames == before) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+						}
 						t += 0.5;
 						fadedFactor = faded.AutoFactor(H, 0.8, fadedWhy, t);
 						waiting = isWaiting(fadedWhy);
-						pl_tex_destroy(gpu, &tex);
 					}
 				}
 				Assert::IsTrue(waiting, L"auto reached 'waiting' on the upscaled shots");
@@ -412,14 +489,18 @@ namespace VideoProcessorTest
 					const double keep = std::pow(0.9, step);
 					for (double& v : dim) v = 0.0625 + (v - 0.0625) * keep;
 					pl_tex tex = upload(dim);
+					PlTexGuard texGuard{ gpu, &tex };
 					frame.planes[0].texture = tex;
 					const auto stateBefore = faded.Read();
 					const unsigned long long cutsBefore = stateBefore.cuts, momentsBefore = stateBefore.moments;
 					const unsigned long long before = stateBefore.frames;
 					faded.Frame(gpu, dispatch, frame, ++sequence, t);
 					pl_gpu_finish(gpu);
-					faded.Frame(gpu, dispatch, frame, sequence, t);
-					for (int k = 0; k < 400 && faded.Read().frames == before; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					for (int k = 0; k < 400 && faded.Read().frames == before; ++k)
+					{
+						faded.Frame(gpu, dispatch, frame, sequence, t);
+						if (faded.Read().frames == before) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
 					const auto stateAfter = faded.Read();
 					if (stateAfter.cuts != cutsBefore || stateAfter.moments != momentsBefore)
 						Logger::WriteMessage(("fade step " + std::to_string(step) + ": cuts " + std::to_string(stateAfter.cuts) +
@@ -429,15 +510,14 @@ namespace VideoProcessorTest
 						(stateAfter.cuts != cutsBefore && stateAfter.lastCutSeconds >= fadeStart - 1e-9);
 					t += 0.5;
 					fadedFactor = faded.AutoFactor(H, 0.8, fadedWhy, t);
-					pl_tex_destroy(gpu, &tex);
 				}
 				Logger::WriteMessage(("fade: " + fadedWhy + "\n").c_str());
 				Assert::IsFalse(sawCut, L"the fade made no cut");
 				Assert::AreEqual(0.5, fadedFactor, 1e-9, L"engaged in the fade");
 				// Latch fixes on: a real black or a low-detail moment; off: the earlier text.
+				Assert::IsTrue(faded.Read().error.empty(), L"faded monitor snapshot error must be empty");
 				Assert::IsTrue(fadedWhy == "engaged during a black or flat frame" || fadedWhy == "engaged during a real black" ||
 					fadedWhy == "engaged during a low-detail moment", ExtendedRangeGpuProbe::ToWide("at the fade's dark end: " + fadedWhy).c_str());
-				faded.Release(gpu);
 			}
 
 			// Planner Q2: only the confidence falls (here: the minimum raised above it) - native at the
@@ -456,12 +536,12 @@ namespace VideoProcessorTest
 			// Native detail: back to native at once (same shot level, no cut needed).
 			{
 				pl_tex tex = upload(content(W, H, 999, 0.55));
+				PlTexGuard texGuard{ gpu, &tex };
 				step(tex);
 				factor = monitor.AutoFactor(H, 0.8, why);
 				Logger::WriteMessage(("native detail: " + why + "\n").c_str());
 				Assert::AreEqual(1.0, factor, L"native at once on real detail");
 				Assert::AreEqual(1.0, monitor.Read().declaredRatio, L"declared native");
-				pl_tex_destroy(gpu, &tex);
 			}
 
 			// A discontinuity: native at once and the evidence starts again.
@@ -470,8 +550,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(1.0, factor);
 			{
 				pl_tex tex = upload(upscale(content(w, h, 5, 0.4)));
+				PlTexGuard texGuard{ gpu, &tex };
 				step(tex);
-				pl_tex_destroy(gpu, &tex);
 			}
 			Assert::AreEqual(1.0, monitor.Read().declaredRatio, L"evidence starts again after a seek");
 			Assert::AreEqual(std::string("test seek"), monitor.Read().lastDiscontinuity);
@@ -489,20 +569,11 @@ namespace VideoProcessorTest
 				Assert::IsTrue(text.find("discontinuity") != std::string::npos && text.find("test seek") != std::string::npos,
 					L"the seek");
 			}
-			{
-				WIN32_FIND_DATAA found{};
-				HANDLE search = FindFirstFileA((historyFolder + "\\*").c_str(), &found);
-				if (search != INVALID_HANDLE_VALUE)
-				{
-					do if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) DeleteFileA((historyFolder + "\\" + found.cFileName).c_str());
-					while (FindNextFileA(search, &found));
-					FindClose(search);
-				}
-				RemoveDirectoryA(historyFolder.c_str());
-			}
+			monitor.SetHistoryFolder("");
 
 			// Genuine full-resolution content over many shots never engages.
 			SourceResolutionMonitor::Monitor native;
+			MonitorGpuReleaseGuard nativeGuard{ native, gpu };
 			seconds = 0.0;
 			int engaged = 0;
 			for (int shot = 0; shot < 8; ++shot)
@@ -511,27 +582,32 @@ namespace VideoProcessorTest
 				for (int i = 0; i < 20; ++i)
 				{
 					pl_tex tex = upload(picture, 0.0008 * i);
+					PlTexGuard texGuard{ gpu, &tex };
 					frame.planes[0].texture = tex;
 					const unsigned long long before = native.Read().frames;
 					native.Frame(gpu, dispatch, frame, ++sequence, seconds);
 					pl_gpu_finish(gpu);
-					native.Frame(gpu, dispatch, frame, sequence, seconds);
-					for (int k = 0; k < 400 && native.Read().frames == before; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					for (int k = 0; k < 400 && native.Read().frames == before; ++k)
+					{
+						native.Frame(gpu, dispatch, frame, sequence, seconds);
+						if (native.Read().frames == before) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
 					seconds += 0.5;
 					engaged += native.AutoFactor(H, 0.8, why) < 1.0;
-					pl_tex_destroy(gpu, &tex);
 				}
 			}
 			Logger::WriteMessage((SourceResolutionMonitor::Describe(native.Read(), native.AutoRatio(), true) + "\n").c_str());
 			const SourceResolutionMonitor::Snapshot nativeSnap = native.Read();
+			Assert::IsTrue(nativeSnap.error.empty(), L"native monitor snapshot error must be empty");
 			Assert::IsTrue(nativeSnap.frames >= 8 && nativeSnap.reading,
 				L"native monitor must actually process frames and produce a reading");
 			Assert::AreEqual(0, engaged, L"native content never engages");
 			Assert::AreEqual(1.0, nativeSnap.declaredRatio);
-			monitor.Release(gpu);
-			native.Release(gpu);
+			nativeGuard.ReleaseNow();
+			monitorGuard.ReleaseNow();
 			pl_dispatch_destroy(&dispatch);
-			pl_log_destroy(&errorLog);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(plLog);
 		}
 
 		TEST_METHOD(SourceResolutionReadsAndRebasesTheDolbyVisionTunnel)
@@ -542,9 +618,14 @@ namespace VideoProcessorTest
 			// declared 0.5. The re-base resamples the IPT planes and keeps the
 			// Dolby Vision representation (its DM matrices) for libplacebo's decode.
 			TargetLutGpuFixture fixture;
+			std::string plLog;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			fixture.CaptureLog(&plLog);
+			PlLogCaptureGuard logGuard{ fixture };
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch, L"Could not create pl_dispatch");
+			PlDispatchGuard dispatchGuard{ &dispatch };
 			const int W = 1920, H = 1080, w = 960, h = 540;
 			auto content = [](int sw, int sh, unsigned seed, double level) {
 				std::mt19937 rng(seed);
@@ -602,6 +683,7 @@ namespace VideoProcessorTest
 			cp.w = W / 2; cp.h = H; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.sampleable = true; cp.initial_data = neutral.data();
 			pl_tex chroma = pl_tex_create(gpu, &cp);
 			Assert::IsNotNull(chroma);
+			PlTexGuard chromaGuard{ gpu, &chroma };
 			pl_dovi_metadata dovi{};
 			dovi.nonlinear.m[0][0] = dovi.nonlinear.m[1][1] = dovi.nonlinear.m[2][2] = 1.0f;
 			dovi.linear.m[0][0] = dovi.linear.m[1][1] = dovi.linear.m[2][2] = 1.0f;
@@ -622,29 +704,35 @@ namespace VideoProcessorTest
 			frame.crop = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H) };
 
 			SourceResolutionMonitor::Monitor monitor;
+			MonitorGpuReleaseGuard monitorGuard{ monitor, gpu };
 			double seconds = 0.0;
 			uint64_t sequence = 0;
 			pl_tex first = nullptr;
+			PlTexGuard firstGuard{ gpu, &first };
 			for (int shot = 0; shot < 9; ++shot)
 			{
 				const std::vector<double> picture = upscale(content(w, h, 300 + shot, shot % 2 ? 0.55 : 0.30));
 				for (int i = 0; i < 20; ++i)
 				{
 					pl_tex tex = upload(picture, 0.0008 * i);
+					PlTexGuard texGuard{ gpu, &tex };
 					frame.planes[0].texture = tex;
 					Assert::IsTrue(SourceResolutionMonitor::Monitor::NotReadReason(frame).empty(), L"DV is readable");
 					const unsigned long long before = monitor.Read().frames;
 					monitor.Frame(gpu, dispatch, frame, ++sequence, seconds);
 					pl_gpu_finish(gpu);
-					monitor.Frame(gpu, dispatch, frame, sequence, seconds);
-					for (int t = 0; t < 400 && monitor.Read().frames == before; ++t) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					for (int t = 0; t < 400 && monitor.Read().frames == before; ++t)
+					{
+						monitor.Frame(gpu, dispatch, frame, sequence, seconds);
+						if (monitor.Read().frames == before) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+					}
 					seconds += 0.5;
-					if (!first && shot == 0 && i == 0) first = tex;
-					else pl_tex_destroy(gpu, &tex);
+					if (!first && shot == 0 && i == 0) { first = tex; tex = nullptr; }
 				}
 			}
 			const SourceResolutionMonitor::Snapshot s = monitor.Read();
 			Logger::WriteMessage(("DV: " + SourceResolutionMonitor::Describe(s, monitor.AutoRatio(), true) + "\n").c_str());
+			Assert::IsTrue(s.error.empty(), L"DV monitor snapshot error must be empty");
 			Assert::IsTrue(s.notRead.empty(), ExtendedRangeGpuProbe::ToWide("not read: " + s.notRead).c_str());
 			Assert::IsTrue(s.reading, L"the DV intensity plane is read");
 			Assert::AreEqual(0.5, s.declaredRatio, 0.01, L"declared: the 540-line source");
@@ -652,6 +740,7 @@ namespace VideoProcessorTest
 			// Re-base to 540 lines: both IPT planes halved, the DV representation kept.
 			frame.planes[0].texture = first;
 			SourceRebase::Module rebase;
+			RebaseGpuReleaseGuard rebaseGuard{ rebase, gpu };
 			pl_frame rebased{};
 			Assert::IsTrue(rebase.Apply(gpu, dispatch, frame, 0.5, rebased), ExtendedRangeGpuProbe::ToWide(rebase.LastError()).c_str());
 			Assert::IsTrue(rebased.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION && rebased.repr.dovi == &dovi, L"DV decode kept");
@@ -659,11 +748,13 @@ namespace VideoProcessorTest
 			Assert::AreEqual(H / 2, rebased.planes[0].texture->params.h);
 			Assert::AreEqual(W / 4, rebased.planes[1].texture->params.w);
 			Assert::AreEqual(H / 2, rebased.planes[1].texture->params.h);
-			rebase.Release(gpu);
-			monitor.Release(gpu);
+			rebaseGuard.ReleaseNow();
+			monitorGuard.ReleaseNow();
 			pl_tex_destroy(gpu, &first);
 			pl_tex_destroy(gpu, &chroma);
 			pl_dispatch_destroy(&dispatch);
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(plLog);
 		}
 	};
 }

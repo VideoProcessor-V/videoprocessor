@@ -37,6 +37,12 @@ namespace VideoProcessorTest
 			GpuDolbyVisionTunnelUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
 			pl_tex planes[2] = { nullptr, nullptr };
+			struct PlTexPairGuard
+			{
+				pl_gpu g;
+				pl_tex* p;
+				~PlTexPairGuard() { if (g && p) { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } }
+			} planesGuard{ gpu, planes };
 			uint32_t seed = 0x6a09e667u;
 			auto next = [&seed]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
 			auto download = [&](pl_tex tex)
@@ -115,6 +121,7 @@ namespace VideoProcessorTest
 					rawParams.sampleable = true;
 					rawParams.host_writable = true;
 					pl_tex early = pl_tex_create(gpu, &rawParams);
+					struct PlTexGuard { pl_gpu g; pl_tex* t; ~PlTexGuard() { if (g && t && *t) pl_tex_destroy(g, t); } } earlyGuard{ gpu, &early };
 					Assert::IsNotNull(early);
 					pl_tex_transfer_params up{};
 					up.tex = early;
@@ -148,6 +155,13 @@ namespace VideoProcessorTest
 				std::vector<BYTE> out(static_cast<size_t>(cpu.GetOutFrameSize()));
 				pl_timer timer = pl_timer_create(gpu);
 				unpack.SetTimerForTest(timer);
+				struct PlTimerBindGuard
+				{
+					GpuDolbyVisionTunnelUnpack& u;
+					pl_gpu g;
+					pl_timer* t;
+					~PlTimerBindGuard() { u.SetTimerForTest(nullptr); if (g && t && *t) pl_timer_destroy(g, t); }
+				} timerGuard{ unpack, gpu, &timer };
 				double cpuMs = 1e30, analyzeMs = 1e30, gpuWallMs = 1e30, passMs = 1e30;
 				for (int run = 0; run < 8; ++run)
 				{
@@ -206,6 +220,12 @@ namespace VideoProcessorTest
 			GpuDolbyVisionTunnelUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
 			pl_tex planes[2] = { nullptr, nullptr };
+			struct PlTexPairGuard
+			{
+				pl_gpu g;
+				pl_tex* p;
+				~PlTexPairGuard() { if (g && p) { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } }
+			} planesGuard{ gpu, planes };
 			auto download = [&](pl_tex tex)
 			{
 				std::vector<uint16_t> samples(static_cast<size_t>(tex->params.w) * tex->params.h *
@@ -250,6 +270,13 @@ namespace VideoProcessorTest
 				double passMs = 1e30, wallMs = 1e30;
 				pl_timer timer = hardware ? pl_timer_create(gpu) : nullptr;
 				unpack.SetTimerForTest(timer);
+				struct PlTimerBindGuard
+				{
+					GpuDolbyVisionTunnelUnpack& u;
+					pl_gpu g;
+					pl_timer* t;
+					~PlTimerBindGuard() { u.SetTimerForTest(nullptr); if (g && t && *t) pl_timer_destroy(g, t); }
+				} timerGuard{ unpack, gpu, &timer };
 				for (const auto& fp : framePicture)
 				{
 					const std::string planesFile = planesOf[fp.second];
@@ -312,6 +339,12 @@ namespace VideoProcessorTest
 			GpuDolbyVisionTunnelUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
 			pl_tex planes[2] = { nullptr, nullptr };
+			struct PlTexPairGuard
+			{
+				pl_gpu g;
+				pl_tex* p;
+				~PlTexPairGuard() { if (g && p) { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } }
+			} planesGuard{ gpu, planes };
 			auto download = [&](pl_tex tex)
 			{
 				std::vector<uint16_t> samples(static_cast<size_t>(tex->params.w) * tex->params.h *

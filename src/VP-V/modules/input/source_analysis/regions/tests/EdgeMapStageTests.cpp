@@ -170,6 +170,15 @@ namespace EdgeMapStageTestsNs
 		return req;
 	}
 
+	struct ScopedSourcePlanesForget
+	{
+		const void* host = nullptr;
+		explicit ScopedSourcePlanesForget(const void* h) : host(h) {}
+		~ScopedSourcePlanesForget() { if (host) SourcePlanes::Forget(host); }
+		ScopedSourcePlanesForget(const ScopedSourcePlanesForget&) = delete;
+		ScopedSourcePlanesForget& operator=(const ScopedSourcePlanesForget&) = delete;
+	};
+
 	TEST_CLASS(EdgeMapStageTests)
 	{
 	public:
@@ -297,6 +306,7 @@ namespace EdgeMapStageTestsNs
 			m.SetRenderThread(std::this_thread::get_id());
 			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
 				== SkeletonMemo::Registration::Registered, L"P13 owner");
+			ScopedSourcePlanesForget hostForget(&host);
 			Assert::IsTrue(SourcePlanes::OfferStage(&host, Picture(7, 0, &full)), L"the full picture");
 			Assert::IsTrue(SourcePlanes::OfferStage(&host, Picture(7, 0, &half)), L"the ratio-2 half picture");
 			Assert::IsTrue(SourcePlanes::OfferStage(&host, Picture(7, 1, &rerender)), L"a re-render");
@@ -317,7 +327,6 @@ namespace EdgeMapStageTestsNs
 				Assert::IsTrue(dev.lastShape.w == want.w && dev.lastShape.h == want.h && dev.lastShape.fmt == TexFormat::RG32F,
 					L"RG32F at the stage picture's own size");
 			}
-			SourcePlanes::Forget(&host);
 		}
 
 		TEST_METHOD(StageFillDeclinesVisibly)
@@ -331,6 +340,7 @@ namespace EdgeMapStageTestsNs
 			m.SetRenderThread(std::this_thread::get_id());
 			Assert::IsTrue(m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill())
 				== SkeletonMemo::Registration::Registered, L"P13 owner");
+			ScopedSourcePlanesForget hostForget(&host);
 			Assert::IsTrue(SourcePlanes::OfferStage(&host, Picture(7, 0, &full)), L"the full picture");
 			const uint64_t need = Vpv::Regions::EdgeMapFillReserveBytes(DimsOf(64, 48));
 			const OwnerFill f = Vpv::Regions::MakeEdgeMapOwnerFill(need);
@@ -396,7 +406,6 @@ namespace EdgeMapStageTestsNs
 			}
 			Assert::IsTrue(m.RegisterOwnerFill(kEdgeMap, AcquireForm::Gpu, Vpv::Regions::kEdgeMapUnit, f) == SkeletonMemo::Registration::Registered,
 				L"registered by its unit");
-			SourcePlanes::Forget(&host);
 		}
 
 		TEST_METHOD(OneBodyOneLawBothVariants)

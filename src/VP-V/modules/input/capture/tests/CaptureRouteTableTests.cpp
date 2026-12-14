@@ -349,6 +349,12 @@ namespace VideoProcessorTest
 			tex10.params.w = 3840;
 			tex10.params.h = 2160;
 			tex10.params.format = &fmt16;
+			struct ForgetHostGuard
+			{
+				const void* h;
+				~ForgetHostGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
+			};
+			ForgetHostGuard forget10{ &hostTag };
 
 			pl_frame offered{};
 			offered.num_planes = 1;
@@ -376,11 +382,7 @@ namespace VideoProcessorTest
 			Vpv::Capture::SourcePlanes::Forget(&hostTag);
 
 			int hostTag12 = 0;
-			struct ForgetHostGuard
-			{
-				const void* h;
-				~ForgetHostGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
-			} forget12{ &hostTag12 };
+			ForgetHostGuard forget12{ &hostTag12 };
 			pl_tex_t tex12{};
 			tex12.params.w = 1920;
 			tex12.params.h = 1080;
@@ -438,6 +440,43 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2160, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::P210, 1080));
 			Assert::AreEqual(1080, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::V210, 1080));
 			Assert::AreEqual(1080, Vpv::Capture::EarlyUploadRowsFor(VideoFrameEncoding::R10b, 1080));
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SourcePlanesNoteHostLayoutPropagatesBt601Bt709AndBt2020Precedence)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SourcePlanesNoteHostLayoutPropagatesBt601Bt709AndBt2020Precedence)
+		{
+			int host = 0;
+			pl_tex_t tex{};
+			tex.params.w = 720;
+			tex.params.h = 480;
+			struct LocalForgetGuard
+			{
+				const void* h;
+				~LocalForgetGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forgetGuard{ &host };
+
+			// 7-arg NoteHostLayout with bt2020=false, bt601=true -> PL_COLOR_SYSTEM_BT_601.
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&host, 720, 480, 10, 6, false, true);
+			Vpv::Capture::SourcePlaneSet set601;
+			set601.tex[0] = &tex;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&host, set601);
+			Assert::IsTrue(set601.repr.sys == PL_COLOR_SYSTEM_BT_601, L"bt2020=false, bt601=true must select BT_601");
+
+			// Negative control: bt2020=false, bt601=false -> PL_COLOR_SYSTEM_BT_709.
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&host, 720, 480, 10, 6, false, false);
+			Vpv::Capture::SourcePlaneSet set709;
+			set709.tex[0] = &tex;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&host, set709);
+			Assert::IsTrue(set709.repr.sys == PL_COLOR_SYSTEM_BT_709, L"bt2020=false, bt601=false must select BT_709");
+
+			// Precedence control: bt2020=true, bt601=true -> PL_COLOR_SYSTEM_BT_2020_NC.
+			Vpv::Capture::SourcePlanes::NoteHostLayout(&host, 720, 480, 10, 6, true, true);
+			Vpv::Capture::SourcePlaneSet set2020;
+			set2020.tex[0] = &tex;
+			Vpv::Capture::SourcePlanes::PopulateMatcherDefaults(&host, set2020);
+			Assert::IsTrue(set2020.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC, L"bt2020=true must take precedence over bt601=true");
 		}
 	};
 }

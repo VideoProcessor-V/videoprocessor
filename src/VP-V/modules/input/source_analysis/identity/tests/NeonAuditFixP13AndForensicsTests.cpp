@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -293,8 +294,15 @@ namespace NeonAuditFixP13AndForensicsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Aud18_LiveWarpQueuedChromaOnlyP13UnpackNullTex0ViaRebasedPlanes)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
+			struct ScopedLogDetach
+			{
+				TargetLutGpuFixture* f;
+				~ScopedLogDetach() { if (f) f->CaptureLog(nullptr); }
+			} logDetachGuard{ &fixture };
 			Assert::IsTrue(fixture.Create(), L"D3D11 WARP device must initialize for P13 chroma-only unpack test");
+			fixture.CaptureLog(&plLog);
 
 			const int w = 64, hgt = 16;
 			const size_t rowBytes = SourceUnpack::MinRowBytes(SourceUnpack::Packing::Planar16, w) + 8u;
@@ -465,6 +473,10 @@ namespace NeonAuditFixP13AndForensicsNs
 			Assert::IsTrue(pl_tex_download(fixture.Gpu(), &dl));
 			for (size_t i = 0; i < expectedUv.size(); ++i)
 				Assert::AreEqual(expectedUv[i], gotUv[i]);
+
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(plLog,
+				"Aud18_LiveWarpQueuedChromaOnlyP13UnpackNullTex0ViaRebasedPlanes");
 		}
 	};
 }

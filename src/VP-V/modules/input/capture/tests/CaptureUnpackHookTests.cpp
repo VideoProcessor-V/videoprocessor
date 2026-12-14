@@ -6,6 +6,7 @@
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <algorithm>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -168,6 +169,68 @@ namespace VideoProcessorTest
 			bool had = false;
 			std::string saved;
 		};
+
+		struct PlTexGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			~PlTexGuard() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			PlTexGuard(const PlTexGuard&) = delete;
+			PlTexGuard& operator=(const PlTexGuard&) = delete;
+			PlTexGuard(pl_gpu g = nullptr, pl_tex t = nullptr) : gpu(g), tex(t) {}
+		};
+
+		struct PlTexPairGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex[2] = { nullptr, nullptr };
+			~PlTexPairGuard()
+			{
+				if (gpu)
+				{
+					pl_tex_destroy(gpu, &tex[0]);
+					pl_tex_destroy(gpu, &tex[1]);
+				}
+			}
+			PlTexPairGuard(const PlTexPairGuard&) = delete;
+			PlTexPairGuard& operator=(const PlTexPairGuard&) = delete;
+			explicit PlTexPairGuard(pl_gpu g = nullptr) : gpu(g) {}
+		};
+
+		struct PlBufGuard
+		{
+			pl_gpu gpu = nullptr;
+			pl_buf buf = nullptr;
+			~PlBufGuard() { if (gpu && buf) pl_buf_destroy(gpu, &buf); }
+			PlBufGuard(const PlBufGuard&) = delete;
+			PlBufGuard& operator=(const PlBufGuard&) = delete;
+			PlBufGuard(pl_gpu g = nullptr, pl_buf b = nullptr) : gpu(g), buf(b) {}
+		};
+
+		struct EarlyUploadGuard
+		{
+			EarlyUpload* early = nullptr;
+			~EarlyUploadGuard() { if (early) early->Close(); }
+			EarlyUploadGuard(const EarlyUploadGuard&) = delete;
+			EarlyUploadGuard& operator=(const EarlyUploadGuard&) = delete;
+			explicit EarlyUploadGuard(EarlyUpload* e) : early(e) {}
+		};
+
+		template <typename UnpackT>
+		struct PlTimerBindGuard
+		{
+			pl_gpu gpu = nullptr;
+			UnpackT* unpack = nullptr;
+			pl_timer timer = nullptr;
+			~PlTimerBindGuard()
+			{
+				if (unpack) unpack->SetTimerForTest(nullptr);
+				if (gpu && timer) pl_timer_destroy(gpu, &timer);
+			}
+			PlTimerBindGuard(const PlTimerBindGuard&) = delete;
+			PlTimerBindGuard& operator=(const PlTimerBindGuard&) = delete;
+			PlTimerBindGuard(pl_gpu g, UnpackT* u, pl_timer t) : gpu(g), unpack(u), timer(t) {}
+		};
 	}
 
 	TEST_CLASS(CaptureUnpackHookTests)
@@ -182,12 +245,13 @@ namespace VideoProcessorTest
 			// the planes of today's upload (V210 and R12B); a held slot is never
 			// handed out again; a slot comes back once its handle is gone and its
 			// GPU uses are released; the byte cap is honoured.
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
 			EarlyUpload early;
+			EarlyUploadGuard earlyGuard(&early);
 			Assert::IsTrue(early.Open(fixture.Device(), gpu, 2),
 				ExtendedRangeGpuProbe::ToWide("EarlyUpload::Open failed: " + early.LastError()).c_str());
 			uint32_t seed = 0xabcdef1u;
@@ -209,18 +273,20 @@ namespace VideoProcessorTest
 				const size_t rowBytes = static_cast<size_t>((width + 47) / 48) * 128;
 				std::vector<uint8_t> frame(rowBytes * height);
 				for (uint8_t& b : frame) b = static_cast<uint8_t>(next());
-				pl_tex normal[2] = { nullptr, nullptr }, viaEarly[2] = { nullptr, nullptr };
-				Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::V210, frame.data(), rowBytes, width, height, normal));
-				const std::vector<uint16_t> wantY = download(normal[0]), wantUV = download(normal[1]);
+				PlTexPairGuard normal(gpu), viaEarly(gpu);
+				Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::V210, frame.data(), rowBytes, width, height, normal.tex));
+				const std::vector<uint16_t> wantY = download(normal.tex[0]), wantUV = download(normal.tex[1]);
 				EarlyUpload::SlotHandle slot = early.Upload(frame.data(), rowBytes, height);
 				Assert::IsTrue(slot != nullptr, L"V210: a free slot");
 				pl_tex uploaded = early.Acquire(*slot);
 				Assert::IsNotNull(uploaded, ExtendedRangeGpuProbe::ToWide(early.LastError()).c_str());
-				Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::V210, nullptr, rowBytes, width, height, viaEarly, uploaded),
+				Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::V210, nullptr, rowBytes, width, height, viaEarly.tex, uploaded),
 					ExtendedRangeGpuProbe::ToWide(unpack.Error()).c_str());
 				early.Used(*slot);
-				Assert::IsTrue(download(viaEarly[0]) == wantY && download(viaEarly[1]) == wantUV, L"V210: early upload differs");
-				for (pl_tex* t : { &normal[0], &normal[1], &viaEarly[0], &viaEarly[1] }) pl_tex_destroy(gpu, t);
+				const bool v210NonZero = std::any_of(wantY.begin(), wantY.end(), [](uint16_t s) { return s != 0; })
+					&& std::any_of(wantUV.begin(), wantUV.end(), [](uint16_t s) { return s != 0; });
+				Assert::IsTrue(v210NonZero, L"V210: reference planes must contain non-zero decoded samples");
+				Assert::IsTrue(download(viaEarly.tex[0]) == wantY && download(viaEarly.tex[1]) == wantUV, L"V210: early upload differs");
 			}
 			// R12B through GpuRgbUnpack, and the slot rules.
 			{
@@ -232,43 +298,50 @@ namespace VideoProcessorTest
 				for (auto& f : frames) { f.resize(rowBytes * height); for (uint8_t& b : f) b = static_cast<uint8_t>(next()); }
 				auto expected = [&](const std::vector<uint8_t>& f)
 				{
-					pl_tex rgb = nullptr, luma = nullptr;
-					Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R12B, false, f.data(), rowBytes, width, height, rgb, luma));
-					std::pair<std::vector<uint16_t>, std::vector<uint16_t>> out(download(rgb), download(luma));
-					pl_tex_destroy(gpu, &rgb);
-					pl_tex_destroy(gpu, &luma);
-					return out;
+					PlTexGuard rgb(gpu), luma(gpu);
+					Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R12B, false, f.data(), rowBytes, width, height, rgb.tex, luma.tex));
+					return std::pair<std::vector<uint16_t>, std::vector<uint16_t>>(download(rgb.tex), download(luma.tex));
 				};
 				auto viaEarly = [&](EarlyUpload::SlotHandle& s)
 				{
-					pl_tex rgb = nullptr, luma = nullptr;
+					PlTexGuard rgb(gpu), luma(gpu);
 					pl_tex uploaded = early.Acquire(*s);
 					Assert::IsNotNull(uploaded);
-					Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R12B, false, nullptr, rowBytes, width, height, rgb, luma, false, uploaded));
+					Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R12B, false, nullptr, rowBytes, width, height, rgb.tex, luma.tex, false, uploaded));
 					early.Used(*s);
-					std::pair<std::vector<uint16_t>, std::vector<uint16_t>> out(download(rgb), download(luma));
-					pl_tex_destroy(gpu, &rgb);
-					pl_tex_destroy(gpu, &luma);
-					return out;
+					return std::pair<std::vector<uint16_t>, std::vector<uint16_t>>(download(rgb.tex), download(luma.tex));
 				};
+				const auto exp0 = expected(frames[0]);
+				const auto exp1 = expected(frames[1]);
+				const auto exp2 = expected(frames[2]);
+				auto hasNonZero = [](const std::pair<std::vector<uint16_t>, std::vector<uint16_t>>& p)
+				{
+					return std::any_of(p.first.begin(), p.first.end(), [](uint16_t s) { return s != 0; })
+						&& std::any_of(p.second.begin(), p.second.end(), [](uint16_t s) { return s != 0; });
+				};
+				Assert::IsTrue(hasNonZero(exp0) && hasNonZero(exp1) && hasNonZero(exp2),
+					L"R12B: reference RGB and luma planes must contain non-zero samples");
+				Assert::IsTrue(exp0 != exp1 && exp1 != exp2 && exp0 != exp2,
+					L"R12B: negative control requires three distinct frame payloads so slot-aliasing bugs cannot pass vacuously");
 				EarlyUpload::SlotHandle a = early.Upload(frames[0].data(), rowBytes, height);
 				EarlyUpload::SlotHandle b = early.Upload(frames[1].data(), rowBytes, height);
 				Assert::IsTrue(a && b, L"two slots");
 				Assert::IsTrue(early.Upload(frames[2].data(), rowBytes, height) == nullptr, L"both slots held: none handed out");
-				Assert::IsTrue(viaEarly(a) == expected(frames[0]), L"R12B slot A differs");
-				Assert::IsTrue(viaEarly(b) == expected(frames[1]), L"R12B slot B differs");
+				Assert::IsTrue(viaEarly(a) == exp0, L"R12B slot A differs");
+				Assert::IsTrue(viaEarly(b) == exp1, L"R12B slot B differs");
 				a.reset();   // its payload gone; its GPU use released once the GPU passes it
 				pl_gpu_finish(gpu);
 				EarlyUpload::SlotHandle c = early.Upload(frames[2].data(), rowBytes, height);
 				Assert::IsTrue(c != nullptr, L"a released slot comes back");
-				Assert::IsTrue(viaEarly(c) == expected(frames[2]), L"R12B reused slot differs");
-				Assert::IsTrue(viaEarly(b) == expected(frames[1]), L"R12B slot B still intact after the reuse");
+				Assert::IsTrue(viaEarly(c) == exp2, L"R12B reused slot differs");
+				Assert::IsTrue(viaEarly(b) == exp1, L"R12B slot B still intact after the reuse");
 			}
 			const EarlyUpload::Stats stats = early.GetStats();
 			Assert::IsTrue(stats.noFreeSlot >= 1 && stats.failures == 0, L"stats");
 			early.Close();
 			// The cap: a pool too small for one frame hands nothing out.
 			EarlyUpload tiny;
+			EarlyUploadGuard tinyGuard(&tiny);
 			Assert::IsTrue(tiny.Open(fixture.Device(), gpu, 2, 1024));
 			std::vector<uint8_t> f(1920 * 4 * 100);
 			Assert::IsTrue(tiny.Upload(f.data(), 1920 * 4, 100) == nullptr, L"over the cap: nothing");
@@ -284,9 +357,11 @@ namespace VideoProcessorTest
 		// LS-IN-CAP L11a: renamed from the stale PinnedUploadCapabilitiesAndTiming (it measures no timing).
 		TEST_METHOD(PinnedUploadRoundTripsBitExactAndMappedBuffersIdle)
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
 			const pl_gpu_limits& lim = gpu->limits;
 			const int width = 256, height = 64;
 			const size_t rowBytes = static_cast<size_t>(width) * 4u;
@@ -303,13 +378,13 @@ namespace VideoProcessorTest
 			tp.sampleable = true;
 			tp.host_writable = true;
 			tp.host_readable = true;
-			pl_tex tex = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(tex);
+			PlTexGuard texGuard(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(texGuard.tex);
 			auto download = [&]()
 			{
 				std::vector<uint8_t> back(bytes, 0);
 				pl_tex_transfer_params d{};
-				d.tex = tex;
+				d.tex = texGuard.tex;
 				d.ptr = back.data();
 				d.row_pitch = rowBytes;
 				Assert::IsTrue(pl_tex_download(gpu, &d), L"download failed");
@@ -319,7 +394,7 @@ namespace VideoProcessorTest
 			// Pointer upload round-trip bit-exact.
 			{
 				pl_tex_transfer_params u{};
-				u.tex = tex;
+				u.tex = texGuard.tex;
 				u.ptr = frame.data();
 				u.row_pitch = rowBytes;
 				Assert::IsTrue(pl_tex_upload(gpu, &u), L"pointer upload");
@@ -334,34 +409,30 @@ namespace VideoProcessorTest
 				bp.size = bytes;
 				bp.host_mapped = true;
 				bp.memory_type = mem;
-				pl_buf buf = (lim.max_mapped_size >= bytes && (mem == PL_BUF_MEM_HOST || lim.max_mapped_vram >= bytes)) ?
-					pl_buf_create(gpu, &bp) : nullptr;
-				if (!buf || !buf->data)
-				{
-					pl_buf_destroy(gpu, &buf);
+				PlBufGuard bufGuard(gpu, (lim.max_mapped_size >= bytes && (mem == PL_BUF_MEM_HOST || lim.max_mapped_vram >= bytes)) ?
+					pl_buf_create(gpu, &bp) : nullptr);
+				if (!bufGuard.buf || !bufGuard.buf->data)
 					continue;
-				}
 				++mappedTested;
-				std::memcpy(buf->data, frame.data(), bytes);
+				std::memcpy(bufGuard.buf->data, frame.data(), bytes);
 				pl_tex_transfer_params u{};
-				u.tex = tex;
-				u.buf = buf;
+				u.tex = texGuard.tex;
+				u.buf = bufGuard.buf;
 				u.row_pitch = rowBytes;
 				Assert::IsTrue(pl_tex_upload(gpu, &u), L"mapped upload");
 				pl_gpu_finish(gpu);
 				Assert::IsTrue(download() == frame, L"mapped upload bit-exact match");
-				Assert::IsFalse(pl_buf_poll(gpu, buf, 0), L"mapped upload buffer must be idle after pl_gpu_finish");
+				Assert::IsFalse(pl_buf_poll(gpu, bufGuard.buf, 0), L"mapped upload buffer must be idle after pl_gpu_finish");
 
 				// Same-input negative control (Rule 3): mutating 1 byte in the upload buffer must diverge on readback.
-				static_cast<uint8_t*>(buf->data)[bytes / 2] ^= 0xFFu;
+				static_cast<uint8_t*>(bufGuard.buf->data)[bytes / 2] ^= 0xFFu;
 				Assert::IsTrue(pl_tex_upload(gpu, &u), L"mutated upload");
 				pl_gpu_finish(gpu);
 				Assert::IsTrue(download() != frame, L"negative control: 1-byte mutation must diverge from original frame");
-				pl_buf_destroy(gpu, &buf);
 			}
 			if (lim.max_mapped_size >= bytes)
 				Assert::IsTrue(mappedTested > 0, L"device reports host-mapped support >= raster size; at least one mapped upload must run");
-			pl_tex_destroy(gpu, &tex);
+			AssertCleanLibplaceboLog(log);
 		}
 
 		TEST_METHOD(GpuRgbUnpackMatchesTheCpuDecode)
@@ -375,14 +446,14 @@ namespace VideoProcessorTest
 			// below-black and above-white kept). Widths at several packings;
 			// geometry the pass cannot take (an R12 width not a multiple of 8)
 			// is refused, so the renderer keeps the CPU conversion.
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
 			GpuRgbUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
-			pl_tex rgb = nullptr, luma = nullptr;
+			PlTexGuard rgb(gpu), luma(gpu);
 			uint32_t seed = 0x9e3779b9u;
 			auto next = [&seed]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
 			auto download = [&](pl_tex tex)
@@ -471,18 +542,17 @@ namespace VideoProcessorTest
 							encoding == VideoFrameEncoding::R10b ? L"R10b " : encoding == VideoFrameEncoding::R10l ? L"R10l " :
 							encoding == VideoFrameEncoding::ARGB_8BIT ? L"ARGB " : L"BGRA ") +
 							(space == ColorSpace::BT_2020 ? L"2020 " : L"709 ") + std::to_wstring(width);
-						Assert::IsTrue(unpack.Unpack(encoding, space == ColorSpace::BT_2020, source.data(), rowBytes, width, height, rgb, luma),
+						Assert::IsTrue(unpack.Unpack(encoding, space == ColorSpace::BT_2020, source.data(), rowBytes, width, height, rgb.tex, luma.tex),
 							(name + L": " + ExtendedRangeGpuProbe::ToWide(unpack.Error())).c_str());
-						const std::vector<uint16_t> gotLuma = download(luma), gotRgb = download(rgb);
+						const std::vector<uint16_t> gotLuma = download(luma.tex), gotRgb = download(rgb.tex);
 						// The luma-only mode (the de-judder's next / ahead frames): the
 						// same luma, the picture untouched.
 						{
-							pl_tex lumaOnly = nullptr, untouched = nullptr;
+							PlTexGuard lumaOnly(gpu), untouched(gpu);
 							Assert::IsTrue(unpack.Unpack(encoding, space == ColorSpace::BT_2020, source.data(), rowBytes, width, height,
-								untouched, lumaOnly, true), (name + L": luma-only unpack").c_str());
-							Assert::IsTrue(untouched == nullptr, (name + L": luma-only made no picture").c_str());
-							Assert::IsTrue(download(lumaOnly) == gotLuma, (name + L": luma-only luma differs").c_str());
-							pl_tex_destroy(gpu, &lumaOnly);
+								untouched.tex, lumaOnly.tex, true), (name + L": luma-only unpack").c_str());
+							Assert::IsTrue(untouched.tex == nullptr, (name + L": luma-only made no picture").c_str());
+							Assert::IsTrue(download(lumaOnly.tex) == gotLuma, (name + L": luma-only luma differs").c_str());
 						}
 						const uint16_t* wantLuma = reinterpret_cast<const uint16_t*>(expected.data());
 						for (int y = 0; y < height; ++y)
@@ -510,36 +580,30 @@ namespace VideoProcessorTest
 					}
 			// Refused geometry: the renderer keeps the CPU conversion.
 			std::vector<BYTE> narrow(1366 * 36 / 8 * 4 + 64);
-			Assert::IsFalse(unpack.Unpack(VideoFrameEncoding::R12L, false, narrow.data(), 6148, 1366, 4, rgb, luma),
+			Assert::IsFalse(unpack.Unpack(VideoFrameEncoding::R12L, false, narrow.data(), 6148, 1366, 4, rgb.tex, luma.tex),
 				L"an R12 width not a multiple of 8 must be refused");
 			Assert::IsFalse(GpuRgbUnpack::Supports(VideoFrameEncoding::V210) || GpuRgbUnpack::Supports(VideoFrameEncoding::UYVY),
 				L"only the RGB formats take this pass");
-			pl_tex_destroy(gpu, &rgb);
-			pl_tex_destroy(gpu, &luma);
 			AssertCleanLibplaceboLog(log);
 			Logger::WriteMessage(("GpuRgbUnpack: " + std::to_string(cases) + " cases matched the CPU decode\n").c_str());
 		}
 
 		TEST_METHOD(GpuCaptureUnpackMatchesTheCpuFormatters)
 		{
-			std::string where = "setup";
-			try {
 			// capture_path: gpu (owner 2026-10-13): the GPU unpack of raw
 			// DeckLink V210 / UYVY / HDYC equals the CPU formatters' P210 sample
 			// for sample, at every V210 packing phase (widths 96, 98, 100 end a
 			// line on pack phase 0, 2, 4: widths 120, 122, 124) and at 1920, with random bytes
 			// (padding included). Then the GPU pass and the CPU conversion it
 			// replaces are timed at 3840x2160 (report).
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
-			where = "unpack object";
 			GpuCaptureUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
-			where = "loop";
-			pl_tex planes[2] = { nullptr, nullptr };
+			PlTexPairGuard planes(gpu);
 			uint32_t seed = 0x2545f491u;
 			auto next = [&seed]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
 			auto makeState = [](VideoFrameEncoding encoding, int width, int height)
@@ -565,8 +629,6 @@ namespace VideoProcessorTest
 				for (const int width : { 120, 122, 124, 1920 })
 				{
 					const int height = 100;
-					std::wstring stage = L"state";
-					try {
 					VideoStateComPtr state = makeState(encoding, width, height);
 					const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
 					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
@@ -580,13 +642,13 @@ namespace VideoProcessorTest
 					Assert::IsTrue(cpu->FormatVideoFrame(frame, expected.data()));
 					const std::wstring name = (encoding == VideoFrameEncoding::V210 ? L"V210 " :
 						encoding == VideoFrameEncoding::UYVY ? L"UYVY " : L"HDYC ") + std::to_wstring(width);
-					Assert::IsTrue(unpack.Unpack(encoding, source.data(), rowBytes, width, height, planes),
+					Assert::IsTrue(unpack.Unpack(encoding, source.data(), rowBytes, width, height, planes.tex),
 						(name + L": " + std::wstring(unpack.Error().begin(), unpack.Error().end()) + L"; log: " +
 							std::wstring(log.begin(), log.end())).c_str());
 					const auto contract = cpu->GetOutputContract(), gpuContract = GpuCaptureUnpack::Contract(encoding);
 					Assert::IsTrue(contract.sampleRange == gpuContract.sampleRange && contract.colorDepth == gpuContract.colorDepth &&
 						contract.bitShift == gpuContract.bitShift, (name + L": the contract").c_str());
-					const std::vector<uint16_t> y = download(planes[0]), uv = download(planes[1]);
+					const std::vector<uint16_t> y = download(planes.tex[0]), uv = download(planes.tex[1]);
 					const uint16_t* cpuY = reinterpret_cast<const uint16_t*>(expected.data());
 					const uint16_t* cpuUv = cpuY + static_cast<size_t>(width) * height;
 					size_t yDiff = 0, uvDiff = 0, first = SIZE_MAX;
@@ -596,16 +658,8 @@ namespace VideoProcessorTest
 						if (uv[i] != cpuUv[i]) { ++uvDiff; first = std::min(first, i); }
 					Assert::IsTrue(yDiff == 0 && uvDiff == 0, (name + L": " + std::to_wstring(yDiff) + L" luma and " +
 						std::to_wstring(uvDiff) + L" chroma samples differ (first at " + std::to_wstring(first) + L")").c_str());
-					} catch (const std::exception& e) {
-						const std::string what = e.what();
-						Assert::Fail((L"width " + std::to_wstring(width) + L" encoding " + std::to_wstring(static_cast<int>(encoding)) +
-							L": " + std::wstring(what.begin(), what.end())).c_str());
-					}
 				}
-			pl_tex_destroy(gpu, &planes[0]);
-			pl_tex_destroy(gpu, &planes[1]);
-			} catch (const std::exception& e) { const std::string w = where + ": " + e.what(); Assert::Fail(std::wstring(w.begin(), w.end()).c_str()); }
-			catch (...) { Assert::Fail(L"non-std exception"); }
+			AssertCleanLibplaceboLog(log);
 		}
 
 		// LS-IN-CAP item 2 (IN-A-06). Contract (ls-in-cap-spec.md 2): GpuCaptureUnpack reads VP_TEST_CAPTURE_UNPACK_FAIL ONCE,
@@ -619,18 +673,20 @@ namespace VideoProcessorTest
 		// the `clean` unpacks fail once the variable is set.
 		TEST_METHOD(GpuCaptureUnpackFailHookIsReadOnceAtConstruction)
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
 			const Ina2EnvGuard guard("VP_TEST_CAPTURE_UNPACK_FAIL");
 			const int width = 64, height = 8;
 			const size_t rowBytes = static_cast<size_t>(width) * 2;   // UYVY: two bytes per pixel
 			std::vector<uint8_t> frame(rowBytes * height);
 			uint32_t seed = 0x6a09e667u;
 			for (uint8_t& b : frame) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; b = static_cast<uint8_t>(seed); }
-			pl_tex planes[2] = { nullptr, nullptr };
+			PlTexPairGuard planes(gpu);
 			auto unpackWith = [&](GpuCaptureUnpack& u) {
-				return u.Unpack(VideoFrameEncoding::UYVY, frame.data(), rowBytes, width, height, planes); };
+				return u.Unpack(VideoFrameEncoding::UYVY, frame.data(), rowBytes, width, height, planes.tex); };
 			const std::string forcedText = "forced by VP_TEST_CAPTURE_UNPACK_FAIL";
 
 			guard.Set(nullptr);
@@ -659,8 +715,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual<uint64_t>(1, GpuCaptureUnpack::ForceFailEnvReads() - beforeConstruction,
 				L"negative control: constructing an object reads the variable exactly once");
 			Assert::IsTrue(unpackWith(zero), Ina2Wide("only the value 1 forces the failure: " + zero.Error()).c_str());
-			pl_tex_destroy(gpu, &planes[0]);
-			pl_tex_destroy(gpu, &planes[1]);
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 
@@ -706,8 +761,8 @@ namespace VideoProcessorTest
 			tp.sampleable = true;
 			tp.host_writable = true;
 			tp.host_readable = true;
-			pl_tex tex = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(tex);
+			PlTexGuard texGuard(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(texGuard.tex);
 			auto ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b)
 			{ return std::chrono::duration<double, std::milli>(b - a).count(); };
 			double pointerMs = 1e30;
@@ -716,7 +771,7 @@ namespace VideoProcessorTest
 				pl_gpu_finish(gpu);
 				const auto t0 = std::chrono::steady_clock::now();
 				pl_tex_transfer_params u{};
-				u.tex = tex;
+				u.tex = texGuard.tex;
 				u.ptr = frame.data();
 				u.row_pitch = rowBytes;
 				Assert::IsTrue(pl_tex_upload(gpu, &u));
@@ -730,25 +785,22 @@ namespace VideoProcessorTest
 				bp.size = bytes;
 				bp.host_mapped = true;
 				bp.memory_type = mem;
-				pl_buf buf = (lim.max_mapped_size >= bytes && (mem == PL_BUF_MEM_HOST || lim.max_mapped_vram >= bytes)) ?
-					pl_buf_create(gpu, &bp) : nullptr;
-				if (!buf || !buf->data)
-				{
-					pl_buf_destroy(gpu, &buf);
+				PlBufGuard bufGuard(gpu, (lim.max_mapped_size >= bytes && (mem == PL_BUF_MEM_HOST || lim.max_mapped_vram >= bytes)) ?
+					pl_buf_create(gpu, &bp) : nullptr);
+				if (!bufGuard.buf || !bufGuard.buf->data)
 					continue;
-				}
 				++mappedTested;
 				double copyMs = 1e30, uploadMs = 1e30;
 				for (int run = 0; run < 6; ++run)
 				{
 					pl_gpu_finish(gpu);
 					const auto t0 = std::chrono::steady_clock::now();
-					std::memcpy(buf->data, frame.data(), bytes);
+					std::memcpy(bufGuard.buf->data, frame.data(), bytes);
 					const auto t1 = std::chrono::steady_clock::now();
 					pl_tex_transfer_params u{};
-					u.tex = tex;
-					u.buf = buf;
-					u.row_pitch = rowBytes;
+					u.tex = texGuard.tex;
+					u.buf = bufGuard.buf;
+				u.row_pitch = rowBytes;
 					Assert::IsTrue(pl_tex_upload(gpu, &u));
 					pl_gpu_finish(gpu);
 					const auto t2 = std::chrono::steady_clock::now();
@@ -759,10 +811,8 @@ namespace VideoProcessorTest
 				std::snprintf(line, sizeof(line), "Pinned upload 4K R12B (%zu MB): %s copy %.2f ms + upload %.2f ms (pointer %.2f ms)\n",
 					bytes >> 20, mem == PL_BUF_MEM_HOST ? "host" : "vram", copyMs, uploadMs, pointerMs);
 				Logger::WriteMessage(line);
-				pl_buf_destroy(gpu, &buf);
 			}
 			Assert::IsTrue(mappedTested > 0, L"hardware GPU benchmark must exercise at least one 4K host-mapped upload buffer");
-			pl_tex_destroy(gpu, &tex);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRgbAndCaptureUnpack4KTimingBench)
@@ -793,7 +843,7 @@ namespace VideoProcessorTest
 			// 4K RGB unpack timing (R12B, R210, ARGB_8BIT).
 			{
 				GpuRgbUnpack unpack(fixture.Log(), gpu);
-				pl_tex rgb = nullptr, luma = nullptr;
+				PlTexGuard rgb(gpu), luma(gpu);
 				for (const VideoFrameEncoding encoding : { VideoFrameEncoding::R12B, VideoFrameEncoding::R210, VideoFrameEncoding::ARGB_8BIT })
 				{
 					const int width = 3840, height = 2160;
@@ -804,31 +854,27 @@ namespace VideoProcessorTest
 					state->colorspace = ColorSpace::REC_709;
 					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
 					for (BYTE& b : source) b = static_cast<BYTE>(next());
-					pl_timer timer = pl_timer_create(gpu);
-					unpack.SetTimerForTest(timer);
+					PlTimerBindGuard<GpuRgbUnpack> timerGuard(gpu, &unpack, pl_timer_create(gpu));
+					unpack.SetTimerForTest(timerGuard.timer);
 					double gpuWallMs = 1e30, passMs = 1e30;
 					for (int run = 0; run < 8; ++run)
 					{
 						pl_gpu_finish(gpu);
 						const auto t0 = std::chrono::steady_clock::now();
-						Assert::IsTrue(unpack.Unpack(encoding, false, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, rgb, luma));
+						Assert::IsTrue(unpack.Unpack(encoding, false, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, rgb.tex, luma.tex));
 						pl_gpu_finish(gpu);
 						gpuWallMs = std::min(gpuWallMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-						const uint64_t ns = pl_timer_query(gpu, timer);
+						const uint64_t ns = pl_timer_query(gpu, timerGuard.timer);
 						if (ns > 0) passMs = std::min(passMs, ns / 1e6);
 					}
-					unpack.SetTimerForTest(nullptr);
-					pl_timer_destroy(gpu, &timer);
 					Logger::WriteMessage(("GpuRgbUnpack 4K bench: wall " + std::to_string(gpuWallMs) + " ms (pass " + std::to_string(passMs) + " ms)\n").c_str());
 				}
-				pl_tex_destroy(gpu, &rgb);
-				pl_tex_destroy(gpu, &luma);
 			}
 
 			// 4K YUV capture unpack timing (V210, UYVY).
 			{
 				GpuCaptureUnpack unpack(fixture.Log(), gpu);
-				pl_tex planes[2] = { nullptr, nullptr };
+				PlTexPairGuard planes(gpu);
 				for (const VideoFrameEncoding encoding : { VideoFrameEncoding::V210, VideoFrameEncoding::UYVY })
 				{
 					const int width = 3840, height = 2160;
@@ -839,25 +885,21 @@ namespace VideoProcessorTest
 					state->colorspace = ColorSpace::REC_709;
 					std::vector<BYTE> source(static_cast<size_t>(state->BytesPerFrame()));
 					for (BYTE& b : source) b = static_cast<BYTE>(next());
-					pl_timer timer = pl_timer_create(gpu);
-					unpack.SetTimerForTest(timer);
+					PlTimerBindGuard<GpuCaptureUnpack> timerGuard(gpu, &unpack, pl_timer_create(gpu));
+					unpack.SetTimerForTest(timerGuard.timer);
 					double uploadAndPassMs = 1e30, passMs = 1e30;
 					for (int run = 0; run < 8; ++run)
 					{
 						pl_gpu_finish(gpu);
 						const auto t0 = std::chrono::steady_clock::now();
-						Assert::IsTrue(unpack.Unpack(encoding, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, planes));
+						Assert::IsTrue(unpack.Unpack(encoding, source.data(), static_cast<size_t>(state->BytesPerRow()), width, height, planes.tex));
 						pl_gpu_finish(gpu);
 						uploadAndPassMs = std::min(uploadAndPassMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-						for (uint64_t ns = pl_timer_query(gpu, timer); ns; ns = pl_timer_query(gpu, timer))
+						for (uint64_t ns = pl_timer_query(gpu, timerGuard.timer); ns; ns = pl_timer_query(gpu, timerGuard.timer))
 							passMs = std::min(passMs, ns / 1e6);
 					}
-					unpack.SetTimerForTest(nullptr);
-					pl_timer_destroy(gpu, &timer);
 					Logger::WriteMessage(("GpuCaptureUnpack 4K bench: wall " + std::to_string(uploadAndPassMs) + " ms (pass " + std::to_string(passMs) + " ms)\n").c_str());
 				}
-				pl_tex_destroy(gpu, &planes[0]);
-				pl_tex_destroy(gpu, &planes[1]);
 			}
 		}
 
@@ -880,18 +922,18 @@ namespace VideoProcessorTest
 			// spec's table: 0 -> 0, 1 -> 64, ..., 1023 -> 65472), and Repr(R210, Full) is { full, 10, 6 }, so the level
 			// libplacebo reads (texel / ((2^10 - 1) << 6)) is code / 1023: 0 is true black and 1023 full white.
 			// RED on c9a7edae8 by compile (the new API); the behavioural RED is Ina2R210FullRangeMatchesR10bThroughTheRenderer.
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
 			GpuRgbUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
 			const Ina2Frame frame = Ina2Frame::AllCodes(VideoFrameEncoding::R210);
-			pl_tex rgb = nullptr, luma = nullptr;
+			PlTexGuard rgb(gpu), luma(gpu);
 			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R210, false, frame.bytes.data(), frame.rowBytes, frame.width, frame.height,
-				rgb, luma, false, nullptr, Ina2Range::Full), Ina2Wide("r210 full: " + unpack.Error()).c_str());
-			const std::vector<uint16_t> got = Ina2Download(gpu, rgb);
+				rgb.tex, luma.tex, false, nullptr, Ina2Range::Full), Ina2Wide("r210 full: " + unpack.Error()).c_str());
+			const std::vector<uint16_t> got = Ina2Download(gpu, rgb.tex);
 			Assert::IsTrue(static_cast<size_t>(frame.width) * frame.height * 4 == got.size(), L"r210 full: an rgba16 picture");
 			const GpuRgbUnpack::TextureRepr repr = GpuRgbUnpack::Repr(VideoFrameEncoding::R210, Ina2Range::Full);
 			Assert::IsTrue(repr.full, L"Repr(R210, Full): full range");
@@ -926,8 +968,6 @@ namespace VideoProcessorTest
 			Assert::AreEqual(0.0, got[Ina2Frame::TableColumn(0, 0) * 4 + static_cast<size_t>(frame.width) * 4] / top, L"code 0 is level 0");
 			Assert::AreEqual(1.0, got[Ina2Frame::TableColumn(8, 0) * 4 + static_cast<size_t>(frame.width) * 4] / top, L"code 1023 is level 1");
 			Assert::AreEqual(frame.width * frame.height * 3, checked, L"every sample checked");
-			pl_tex_destroy(gpu, &rgb);
-			pl_tex_destroy(gpu, &luma);
 			AssertCleanLibplaceboLog(log);
 		}
 
@@ -946,24 +986,24 @@ namespace VideoProcessorTest
 			//  - R12B / R12L / ARGB / BGRA: texels and luma identical in every mode, Repr depth/shift by the format
 			//    (12 / 4, 8 / 8), full under auto (their nominal range), full / limited as forced;
 			//  - ParseRangeOverride: "full", "limited", anything else Auto.
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
-			std::string log;
 			fixture.CaptureLog(&log);
 			GpuRgbUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
-			pl_tex rgb = nullptr, luma = nullptr;
+			PlTexGuard rgb(gpu), luma(gpu);
 			struct Pictures { std::vector<uint16_t> rgb, luma; };
 			auto unpackIn = [&](VideoFrameEncoding e, const Ina2Frame& f, int mode) -> Pictures
 			{
 				// mode: 0 Auto, 1 Full, 2 Limited, 3 the default argument (no range given).
 				const bool ok = mode == 3
-					? unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma)
-					: unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma, false, nullptr,
+					? unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb.tex, luma.tex)
+					: unpack.Unpack(e, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb.tex, luma.tex, false, nullptr,
 						mode == 0 ? Ina2Range::Auto : mode == 1 ? Ina2Range::Full : Ina2Range::Limited);
 				Assert::IsTrue(ok, Ina2Wide(Ina2Name(e) + " mode " + std::to_string(mode) + ": " + unpack.Error()).c_str());
-				return Pictures{ Ina2Download(gpu, rgb), Ina2Download(gpu, luma) };
+				return Pictures{ Ina2Download(gpu, rgb.tex), Ina2Download(gpu, luma.tex) };
 			};
 			auto assertRepr = [](VideoFrameEncoding e, Ina2Range range, bool full, int depth, int shift)
 			{
@@ -1055,8 +1095,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("auto") == Ina2Range::Auto, L"parse auto");
 			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("") == Ina2Range::Auto, L"parse empty");
 			Assert::IsTrue(GpuRgbUnpack::ParseRangeOverride("bogus") == Ina2Range::Auto, L"parse anything else");
-			pl_tex_destroy(gpu, &rgb);
-			pl_tex_destroy(gpu, &luma);
 			AssertCleanLibplaceboLog(log);
 		}
 
@@ -1069,18 +1107,20 @@ namespace VideoProcessorTest
 			// VP_TEST_RGB_UNPACK_FAIL"), read once per GpuRgbUnpack object in its constructor, never per frame.
 			// Controls: an object made without it unpacks (also after the variable is set later), and the failing
 			// object keeps failing after the variable is cleared. RED on c9a7edae8 (no hook); GREEN from commit C0.
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			pl_gpu gpu = fixture.Gpu();
+			fixture.CaptureLog(&log);
 			const Ina2EnvGuard guard("VP_TEST_RGB_UNPACK_FAIL");
 			const Ina2Frame f = Ina2Frame::AllCodes(VideoFrameEncoding::R210);
-			pl_tex rgb = nullptr, luma = nullptr;
+			PlTexGuard rgb(gpu), luma(gpu);
 			guard.Set("1");
 			GpuRgbUnpack forced(fixture.Log(), gpu);
 			guard.Set(nullptr);
 			GpuRgbUnpack clean(fixture.Log(), gpu);
 			auto unpackWith = [&](GpuRgbUnpack& u) {
-				return u.Unpack(VideoFrameEncoding::R210, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb, luma); };
+				return u.Unpack(VideoFrameEncoding::R210, false, f.bytes.data(), f.rowBytes, f.width, f.height, rgb.tex, luma.tex); };
 			Assert::IsTrue(unpackWith(clean), Ina2Wide("control: no variable, the unpack runs: " + clean.Error()).c_str());
 			Assert::IsFalse(unpackWith(forced), L"VP_TEST_RGB_UNPACK_FAIL=1 at construction: the unpack fails");
 			Assert::IsTrue(forced.Error().find("VP_TEST_RGB_UNPACK_FAIL") != std::string::npos,
@@ -1092,8 +1132,142 @@ namespace VideoProcessorTest
 			guard.Set("0");
 			GpuRgbUnpack zero(fixture.Log(), gpu);
 			Assert::IsTrue(unpackWith(zero), L"only the value 1 forces the failure");
-			pl_tex_destroy(gpu, &rgb);
-			pl_tex_destroy(gpu, &luma);
+			AssertCleanLibplaceboLog(log);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RgbUnpackRangeAwareLumaBt601AndOddWidthControls)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RgbUnpackRangeAwareLumaBt601AndOddWidthControls)
+		{
+			std::string log;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&log);
+			pl_gpu gpu = fixture.Gpu();
+
+			struct TexGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				~TexGuard() { if (g && tex) pl_tex_destroy(g, &tex); }
+			};
+
+			GpuRgbUnpack unpack(fixture.Log(), gpu);
+			unpack.SetHostReadableForTest(true);
+			TexGuard rgb{ gpu, nullptr }, luma{ gpu, nullptr };
+
+			auto downloadY10 = [&](pl_tex tex, int w, int h) -> std::vector<int>
+			{
+				std::vector<uint16_t> words(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = tex;
+				dl.ptr = words.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl), L"download luma");
+				std::vector<int> y10(words.size(), 0);
+				for (size_t i = 0; i < words.size(); ++i)
+					y10[i] = static_cast<int>(words[i] >> 6);
+				return y10;
+			};
+
+			// 1. Odd-width 65x8 BGRA_8BIT with RangeOverride::Limited: SetRangeAwareLuma(true) vs (false) control.
+			constexpr int kW = 65;
+			constexpr int kH = 8;
+			constexpr size_t kRowBytes = static_cast<size_t>(kW) * 4u;
+			std::vector<uint8_t> bgra(kRowBytes * static_cast<size_t>(kH), 0u);
+			auto setBgra = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b)
+			{
+				uint8_t* p = bgra.data() + static_cast<size_t>(y) * kRowBytes + static_cast<size_t>(x) * 4u;
+				p[0] = b;
+				p[1] = g;
+				p[2] = r;
+				p[3] = 255u;
+			};
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+					setBgra(x, y, 16u, 16u, 16u);
+				setBgra(0, y, 16u, 16u, 16u); // studio black
+				setBgra(1, y, 4u, 4u, 4u); // sub-black
+				setBgra(2, y, 235u, 235u, 235u); // studio white
+				setBgra(3, y, 235u, 16u, 16u); // saturated red
+				setBgra(4, y, 16u, 16u, 235u); // saturated blue
+				setBgra(64, y, 235u, 235u, 235u); // odd rightmost column
+			}
+
+			unpack.SetRangeAwareLuma(true);
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::BGRA_8BIT, false, bgra.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Limited, false),
+				Ina2Wide("BGRA limited BT.709 failed: " + unpack.Error()).c_str());
+			const std::vector<int> bgraLim709 = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(64, bgraLim709[0], L"BGRA studio black -> 64");
+			Assert::AreEqual(16, bgraLim709[1], L"BGRA sub-black -> 16");
+			Assert::AreEqual(940, bgraLim709[2], L"BGRA studio white (rangeAwareLuma=true) -> 940");
+			Assert::AreEqual(940, bgraLim709[64], L"odd-width rightmost column x=64 must unpack identically");
+			Assert::AreEqual(250, bgraLim709[3], L"BT.709 saturated red luma");
+			Assert::AreEqual(127, bgraLim709[4], L"BT.709 saturated blue luma");
+
+			// Same-input negative control: SetRangeAwareLuma(false) keeps nominal full-range Q16 law on BGRA_8BIT.
+			unpack.SetRangeAwareLuma(false);
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::BGRA_8BIT, false, bgra.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Limited, false));
+			const std::vector<int> bgraLegacy = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(943, bgraLegacy[2], L"rangeAwareLuma=false uses full-range Q16 law on BGRA (235 -> 943 != 940)");
+			Assert::AreNotEqual(bgraLim709[2], bgraLegacy[2]);
+
+			// 2. bt601 = true vs bt601 = false (BT.709) vs bt2020 = true, bt601 = true (BT.2020 precedence).
+			unpack.SetRangeAwareLuma(true);
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::BGRA_8BIT, false, bgra.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Limited, true));
+			const std::vector<int> bgraLim601 = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(326, bgraLim601[3], L"BT.601 saturated red luma (326 > BT.709 250)");
+			Assert::AreEqual(164, bgraLim601[4], L"BT.601 saturated blue luma (164 > BT.709 127)");
+
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::BGRA_8BIT, true, bgra.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Limited, true));
+			const std::vector<int> bgraLim2020 = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(294, bgraLim2020[3], L"BT.2020 takes precedence over bt601=true on saturated red");
+			Assert::AreEqual(116, bgraLim2020[4], L"BT.2020 takes precedence over bt601=true on saturated blue");
+
+			// 3. Odd-width 65x8 R210 with RangeOverride::Full: SetRangeAwareLuma(true) vs (false) control.
+			std::vector<uint8_t> r210(kRowBytes * static_cast<size_t>(kH), 0u);
+			auto setR210 = [&](int x, int y, uint32_t r, uint32_t g, uint32_t b)
+			{
+				const uint32_t word = ((r & 1023u) << 20) | ((g & 1023u) << 10) | (b & 1023u);
+				uint8_t* p = r210.data() + static_cast<size_t>(y) * kRowBytes + static_cast<size_t>(x) * 4u;
+				p[0] = static_cast<uint8_t>((word >> 24) & 0xFFu);
+				p[1] = static_cast<uint8_t>((word >> 16) & 0xFFu);
+				p[2] = static_cast<uint8_t>((word >> 8) & 0xFFu);
+				p[3] = static_cast<uint8_t>(word & 0xFFu);
+			};
+			for (int y = 0; y < kH; ++y)
+			{
+				for (int x = 0; x < kW; ++x)
+					setR210(x, y, 64u, 64u, 64u);
+				setR210(0, y, 64u, 64u, 64u);
+				setR210(1, y, 32u, 32u, 32u);
+				setR210(2, y, 960u, 960u, 960u);
+				setR210(64, y, 960u, 960u, 960u);
+			}
+
+			unpack.SetRangeAwareLuma(true);
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R210, false, r210.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Full, false));
+			const std::vector<int> r210FullAware = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(64, r210FullAware[0]);
+			Assert::AreEqual(32, r210FullAware[1], L"R210 Full with rangeAwareLuma=true preserves code 32");
+			Assert::AreEqual(960, r210FullAware[2], L"R210 Full with rangeAwareLuma=true preserves code 960");
+			Assert::AreEqual(960, r210FullAware[64], L"R210 odd rightmost column x=64 preserves code 960");
+
+			unpack.SetRangeAwareLuma(false);
+			Assert::IsTrue(unpack.Unpack(VideoFrameEncoding::R210, false, r210.data(), kRowBytes, kW, kH,
+				rgb.tex, luma.tex, false, nullptr, GpuRgbUnpack::RangeOverride::Full, false));
+			const std::vector<int> r210Legacy = downloadY10(luma.tex, kW, kH);
+			Assert::AreEqual(33, r210Legacy[1], L"R210 rangeAwareLuma=false uses limited Q20 law on code 32 -> 33");
+			Assert::AreEqual(940, r210Legacy[2], L"R210 rangeAwareLuma=false maps code 960 -> 940 != 960");
+			Assert::AreNotEqual(r210FullAware[2], r210Legacy[2]);
+
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 }

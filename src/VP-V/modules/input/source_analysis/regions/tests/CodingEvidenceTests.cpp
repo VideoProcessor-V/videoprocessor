@@ -407,36 +407,56 @@ namespace VideoProcessorTest
 		TEST_METHOD(ClearWaitsForAnInFlightProviderCall)
 		{
 			CE::Hub hub;
-			std::atomic<bool> inCall{ false }, release{ false }, cleared{ false };
+			std::atomic<bool> inCall{ false }, enteredClear{ false }, release{ false }, cleared{ false };
 			const uint64_t token = hub.SetMemoProvider([&](const void*) {
-				inCall.store(true);
+				inCall.store(true, std::memory_order_release);
 				const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-				while (!release.load() && std::chrono::steady_clock::now() < until)
+				while (!release.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until)
 					std::this_thread::sleep_for(std::chrono::milliseconds(1));
 				return std::shared_ptr<VpSkeleton::SkeletonMemo>();
 			});
 			const std::shared_ptr<CE::TilePack> pack = PackOf({ Clean(16) });
-			std::thread reader([&hub, &pack, this]() {
+			std::thread reader;
+			std::thread clearer;
+			struct ScopedClearThreadsGuard
+			{
+				std::atomic<bool>& rel;
+				std::thread& r;
+				std::thread& c;
+				~ScopedClearThreadsGuard()
+				{
+					rel.store(true, std::memory_order_release);
+					if (r.joinable()) r.join();
+					if (c.joinable()) c.join();
+				}
+			} threadGuard{ release, reader, clearer };
+			reader = std::thread([&hub, &pack, this]() {
 				std::vector<CE::TileMeasure> got;
 				std::string why;
 				hub.AcquireTiles(this, 5, pack, got, why);
 			});
-			const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-			while (!inCall.load() && std::chrono::steady_clock::now() < until)
+			const auto untilStart = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!inCall.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < untilStart)
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			const bool started = inCall.load();
-			std::thread clearer([&hub, &cleared, token]() {
+			const bool started = inCall.load(std::memory_order_acquire);
+			clearer = std::thread([&hub, &enteredClear, &cleared, token]() {
+				enteredClear.store(true, std::memory_order_release);
 				hub.ClearMemoProvider(token);
-				cleared.store(true);
+				cleared.store(true, std::memory_order_release);
 			});
+			const auto untilClear = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			while (!enteredClear.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < untilClear)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			const bool clearerEntered = enteredClear.load(std::memory_order_acquire);
 			std::this_thread::sleep_for(std::chrono::milliseconds(100));   // the clear has had time to return if it did not wait
-			const bool clearedDuringCall = cleared.load();
-			release.store(true);
+			const bool clearedDuringCall = cleared.load(std::memory_order_acquire);
+			release.store(true, std::memory_order_release);
 			reader.join();
 			clearer.join();
 			Assert::IsTrue(started, L"the provider call was running");
+			Assert::IsTrue(clearerEntered, L"the clearer thread entered ClearMemoProvider before the wait check");
 			Assert::IsFalse(clearedDuringCall, L"the clear waited for the running call");
-			Assert::IsTrue(cleared.load(), L"and returned once it finished");
+			Assert::IsTrue(cleared.load(std::memory_order_acquire), L"and returned once it finished");
 			std::vector<CE::TileMeasure> got;
 			std::string why;
 			Assert::IsFalse(hub.AcquireTiles(this, 6, pack, got, why), L"no call after the clear");
@@ -764,6 +784,108 @@ namespace VideoProcessorTest
 				Assert::AreEqual(0, bad.flatBlocks, cases[ci].label);
 				Assert::AreEqual(0, bad.totalSubBlocks, cases[ci].label);
 			}
+		}
+
+		// AUD02-G02: Hub::Stage(memoKey, seq, ...) isolates concurrent memos sharing the same seq,
+		// falls back to unscoped nullptr only when the scoped key is absent, and Unstage removes only its own memo.
+		BEGIN_TEST_METHOD_ATTRIBUTE(MultiMemoStagingIsolatesConcurrentHostsAndFallsBackToUnscopedNullKey)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MultiMemoStagingIsolatesConcurrentHostsAndFallsBackToUnscopedNullKey)
+		{
+			CE::Hub hub;
+			VpSkeleton::SkeletonMemo memoA;
+			VpSkeleton::SkeletonMemo memoB;
+			memoA.SetRenderThread(std::this_thread::get_id());
+			memoB.SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(memoA.RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
+				CE::MakeOwnerFill(hub, 0)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			Assert::IsTrue(memoB.RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu, CE::kUnitPath,
+				CE::MakeOwnerFill(hub, 0)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			const auto blocky = PackOf({ Blocked(16) });
+			const auto clean = PackOf({ Clean(16) });
+			hub.Stage(&memoA, 7u, blocky);
+			hub.Stage(&memoB, 7u, clean);
+
+			const VpSkeleton::AcquireResult rA = memoA.Acquire(VpSkeleton::kCodingEvidence, 7u, VpSkeleton::AcquireForm::Cpu);
+			const VpSkeleton::AcquireResult rB = memoB.Acquire(VpSkeleton::kCodingEvidence, 7u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(rA.Ok() && rA.cpu != nullptr, L"memoA acquires its own staged seq 7");
+			Assert::IsTrue(rB.Ok() && rB.cpu != nullptr, L"memoB acquires its own staged seq 7");
+			std::vector<CE::TileMeasure> tilesA, tilesB;
+			Assert::IsTrue(CE::Deserialise(rA.cpu, rA.cpuBytes, tilesA) && tilesA.size() == 1u);
+			Assert::IsTrue(CE::Deserialise(rB.cpu, rB.cpuBytes, tilesB) && tilesB.size() == 1u);
+			Assert::IsTrue(tilesA[0].blockiness > 3.0, L"memoA reads blocky pack (> 3.0)");
+			Assert::IsTrue(tilesB[0].blockiness < 1.5, L"memoB reads clean pack (< 1.5) without cross-memo clobber");
+
+			hub.Unstage(&memoA, 7u);
+			Assert::IsTrue(hub.Staged(&memoA, 7u) == nullptr, L"Unstage removes memoA's seq 7");
+			Assert::IsTrue(hub.Staged(&memoB, 7u) != nullptr, L"Unstage on memoA leaves memoB's seq 7 intact");
+			hub.Unstage(&memoB, 7u);
+
+			// Unscoped nullptr fallback serves memoA when (&memoA, 8) is absent, while (&memoB, 8) overrides it.
+			hub.Stage(nullptr, 8u, blocky);
+			hub.Stage(&memoB, 8u, clean);
+			const VpSkeleton::AcquireResult rA8 = memoA.Acquire(VpSkeleton::kCodingEvidence, 8u, VpSkeleton::AcquireForm::Cpu);
+			const VpSkeleton::AcquireResult rB8 = memoB.Acquire(VpSkeleton::kCodingEvidence, 8u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(rA8.Ok() && rB8.Ok());
+			std::vector<CE::TileMeasure> tilesA8, tilesB8;
+			Assert::IsTrue(CE::Deserialise(rA8.cpu, rA8.cpuBytes, tilesA8) && tilesA8.size() == 1u);
+			Assert::IsTrue(CE::Deserialise(rB8.cpu, rB8.cpuBytes, tilesB8) && tilesB8.size() == 1u);
+			Assert::IsTrue(tilesA8[0].blockiness > 3.0, L"memoA falls back to unscoped (nullptr, 8)");
+			Assert::IsTrue(tilesB8[0].blockiness < 1.5, L"scoped (&memoB, 8) takes precedence over unscoped (nullptr, 8)");
+			hub.Unstage(nullptr, 8u);
+			hub.Unstage(&memoB, 8u);
+
+			// Negative control: staging both on unscoped nullptr overwrites seq 9.
+			hub.Stage(nullptr, 9u, blocky);
+			hub.Stage(nullptr, 9u, clean);
+			const VpSkeleton::AcquireResult rCtrl = memoA.Acquire(VpSkeleton::kCodingEvidence, 9u, VpSkeleton::AcquireForm::Cpu);
+			Assert::IsTrue(rCtrl.Ok());
+			std::vector<CE::TileMeasure> tilesCtrl;
+			Assert::IsTrue(CE::Deserialise(rCtrl.cpu, rCtrl.cpuBytes, tilesCtrl) && tilesCtrl.size() == 1u);
+			Assert::IsTrue(tilesCtrl[0].blockiness < 1.5, L"negative control: unscoped nullptr overwrites seq 9 with clean");
+			hub.Unstage(nullptr, 9u);
+		}
+
+		// AUD02-G02: Hub::Unstage and per-memo eviction compact stagedOrder_ so repeated AcquireTiles never leak deque entries.
+		BEGIN_TEST_METHOD_ATTRIBUTE(StagedOrderQueueRemainsBoundedAcrossFiveHundredAcquireTilesFrames)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(StagedOrderQueueRemainsBoundedAcrossFiveHundredAcquireTilesFrames)
+		{
+			CE::Hub hub;
+			const std::shared_ptr<VpSkeleton::SkeletonMemo> memo = std::make_shared<VpSkeleton::SkeletonMemo>();
+			memo->SetRenderThread(std::this_thread::get_id());
+			Assert::IsTrue(memo->RegisterOwnerFill(VpSkeleton::kCodingEvidence, VpSkeleton::AcquireForm::Cpu,
+				CE::kUnitPath, CE::MakeOwnerFill(hub, 4)) == VpSkeleton::SkeletonMemo::Registration::Registered);
+			const uint64_t token = hub.SetMemoProvider([memo](const void*) { return memo; });
+			struct ScopedClear
+			{
+				CE::Hub& h;
+				uint64_t tok;
+				~ScopedClear() { h.ClearMemoProvider(tok); }
+			} clearGuard{ hub, token };
+
+			const std::shared_ptr<CE::TilePack> pack = PackOf({ Clean(16) });
+			for (uint64_t seq = 1u; seq <= 500u; ++seq)
+			{
+				std::vector<CE::TileMeasure> got;
+				std::string why;
+				Assert::IsTrue(hub.AcquireTiles(this, seq, pack, got, why), L"AcquireTiles succeeded");
+				Assert::AreEqual(size_t(1), got.size());
+			}
+			Assert::AreEqual(size_t(0), hub.StagedOrderSizeForTesting(),
+				L"AUD02-G02: Unstage compacted stagedOrder_ to 0 after 500 AcquireTiles frames");
+
+			// Per-memo eviction (> 8 staged entries without Unstage) also compacts stagedOrder_ to <= 8.
+			for (uint64_t seq = 1000u; seq < 1020u; ++seq)
+				hub.Stage(memo.get(), seq, pack);
+			Assert::AreEqual(size_t(8), hub.StagedOrderSizeForTesting(),
+				L"AUD02-G02: per-memo eviction keeps stagedOrder_ bounded at 8");
+			for (uint64_t seq = 1012u; seq < 1020u; ++seq)
+				hub.Unstage(memo.get(), seq);
+			Assert::AreEqual(size_t(0), hub.StagedOrderSizeForTesting(), L"final Unstage drains stagedOrder_ to 0");
 		}
 	};
 }

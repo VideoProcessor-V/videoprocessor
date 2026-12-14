@@ -39,14 +39,6 @@ namespace DecodeOwnerIdentityTestsNs
 	// Sample(x, y) decoding; does not call SampleLumaRow fast paths or copy VpFrameAnalysis::RoundDivide). ----
 	namespace AnalyticalReference
 	{
-		bool HasNativeLimitedPlane(const VpvAnalysisLumaSource& source)
-		{
-			const bool planar = (source.format == AnalysisLumaFormat::P010 && source.encoding != Vpv::FileEncoding::kNv12) ||
-				source.format == AnalysisLumaFormat::P210 ||
-				source.format == AnalysisLumaFormat::DecodedDolbyVision422;
-			return planar && !source.fullRangeYuv;
-		}
-
 		// ITU-R BT.709 / BT.2020 10-bit narrow-range mapping: black = 16 * 4 = 64, excursion = 219 * 4 = 876, full max = 1023.
 		uint16_t AnalyticalFullToLimited10(int code)
 		{
@@ -61,11 +53,6 @@ namespace DecodeOwnerIdentityTestsNs
 			for (int code = 0; code < 1024; ++code)
 				map[code] = full ? AnalyticalFullToLimited10(code) : static_cast<uint16_t>(code);
 			return map;
-		}
-
-		bool NeedsDecode(const VpvAnalysisLumaSource& source)
-		{
-			return source.IsValid() && !HasNativeLimitedPlane(source);
 		}
 
 		// Independent per-pixel reference decoder: queries Sample(x, y) pixel-by-pixel without touching SampleLumaRow.
@@ -191,9 +178,10 @@ namespace DecodeOwnerIdentityTestsNs
 							const VpvAnalysisLumaSource base = fixture.source;
 							Assert::IsTrue(base.IsValid(), Name(kind, limited, bt2020, frame, L"valid").c_str());
 
-							// (1) the same formats need a plane.
-							const bool needs = AnalyticalReference::NeedsDecode(base);
-							Assert::AreEqual(needs, Vpv::AnalysisDomain::NeedsLumaPlane(base),
+							// (1) expected decode requirement derived independently from the fixture Kind enum (only limited 16-bit
+							// planar P010 and P210 have native readable 10-bit luma planes; NV12, full-range YUV, and packed/RGB decode).
+							const bool expectedNeedsPlane = kind != Kind::P010 && kind != Kind::P210;
+							Assert::AreEqual(expectedNeedsPlane, Vpv::AnalysisDomain::NeedsLumaPlane(base),
 								Name(kind, limited, bt2020, frame, L"needs a plane").c_str());
 
 							// (3) the studio map, every code.
@@ -206,7 +194,7 @@ namespace DecodeOwnerIdentityTestsNs
 
 							VpvAnalysisLumaSource ref = base;
 							VpvAnalysisLumaSource owner = base;
-							if (needs)
+							if (expectedNeedsPlane)
 							{
 								// (2) byte-equal planes against independent per-pixel Sample(x, y).
 								ref.sharedLuma = std::make_shared<AnalysisLumaPlane>();
@@ -226,6 +214,11 @@ namespace DecodeOwnerIdentityTestsNs
 								Assert::IsFalse(Vpv::AnalysisDomain::DecodeSharedLuma(owner),
 									Name(kind, limited, bt2020, frame, L"decoded once").c_str());
 								++decoded;
+							}
+							else
+							{
+								Assert::IsNull(owner.sharedLuma.get(),
+									Name(kind, limited, bt2020, frame, L"native limited plane keeps sharedLuma null").c_str());
 							}
 
 							// (4) Measured through the production path equals the analytical reference, letterboxed and full raster.
@@ -247,6 +240,20 @@ namespace DecodeOwnerIdentityTestsNs
 			// The fixtures exercise both laws: decoded planes and the full -> studio map (Original pathway RGB).
 			Assert::IsTrue(decoded > 0);
 			Assert::IsTrue(fullMaps > 0);
+
+			// Explicit contrast: 8-bit NV12 (carried under AnalysisLumaFormat::P010 with kNv12 encoding) requires a
+			// decoded shared luma plane, whereas native limited 16-bit P010 does not.
+			Frame nv12Fixture = Make(Kind::Nv12, 0);
+			nv12Fixture.source.limitedDomain = true;
+			Assert::IsTrue(Vpv::AnalysisDomain::NeedsLumaPlane(nv12Fixture.source), L"NV12 must require a decoded luma plane");
+			nv12Fixture.source.sharedLuma = std::make_shared<AnalysisLumaPlane>();
+			Assert::IsTrue(Vpv::AnalysisDomain::DecodeSharedLuma(nv12Fixture.source), L"NV12 must publish sharedLuma");
+			Assert::IsNotNull(nv12Fixture.source.SharedLumaRow(0), L"NV12 sharedLuma row must be non-null after decode");
+
+			Frame p010Fixture = Make(Kind::P010, 0);
+			p010Fixture.source.limitedDomain = true;
+			Assert::IsFalse(Vpv::AnalysisDomain::NeedsLumaPlane(p010Fixture.source), L"limited P010 must not require a decoded luma plane");
+			Assert::IsNull(p010Fixture.source.sharedLuma.get(), L"limited P010 keeps sharedLuma null");
 		}
 
 		TEST_METHOD(StudioMapIsTheOneFullToLimitedLawForEveryCode)
@@ -284,7 +291,8 @@ namespace DecodeOwnerIdentityTestsNs
 			Frame fixture = Make(Kind::R210, 0);
 			VpvAnalysisLumaSource broken = fixture.source;
 			broken.dataBytes = 16;   // far too small for the raster
-			Assert::AreEqual(AnalyticalReference::NeedsDecode(broken), Vpv::AnalysisDomain::NeedsLumaPlane(broken));
+			Assert::IsFalse(broken.IsValid());
+			Assert::IsFalse(Vpv::AnalysisDomain::NeedsLumaPlane(broken));
 			broken.sharedLuma = std::make_shared<AnalysisLumaPlane>();
 			VpvAnalysisLumaSource broken2 = broken;
 			broken2.sharedLuma = std::make_shared<AnalysisLumaPlane>();

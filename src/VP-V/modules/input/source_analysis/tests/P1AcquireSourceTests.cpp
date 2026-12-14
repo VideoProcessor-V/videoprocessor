@@ -104,6 +104,7 @@ namespace P1AcquireSourceTestsNs
 			VpFrameAnalysis::P1AcquireSource reader([&memo](uint64_t seq) { return memo.Acquire(kP1HalfLuma, seq, AcquireForm::Cpu); });
 			std::vector<std::vector<uint8_t>> out(4);
 			std::vector<std::thread> pool;
+			struct ScopedPoolJoin { std::vector<std::thread>& threads; ~ScopedPoolJoin() { for (std::thread& th : threads) if (th.joinable()) th.join(); } } poolGuard{ pool };
 			for (size_t t = 0; t < out.size(); ++t)
 				pool.emplace_back([&, t]() {
 					int w = 0, h = 0;
@@ -735,8 +736,16 @@ namespace P1AcquireSourceTestsNs
 				}
 			};
 
+			struct ScopedStopJoin
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread& th;
+				~ScopedStopJoin() { stopFlag.store(true, std::memory_order_release); if (th.joinable()) th.join(); }
+			};
 			std::thread readerA(readerLoop, 1000u);
+			ScopedStopJoin guardA{ stop, readerA };
 			std::thread readerB(readerLoop, 1000000u);
+			ScopedStopJoin guardB{ stop, readerB };
 			while (ready.load(std::memory_order_acquire) < 2)
 				std::this_thread::yield();
 

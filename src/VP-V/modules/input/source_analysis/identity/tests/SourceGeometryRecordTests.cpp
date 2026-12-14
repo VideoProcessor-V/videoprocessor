@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-only
  */
 // P14g source_geometry, the RECORD content (SID-C2a; the skeleton's framework tests are SourceGeometryProductTests): the payload codec
-// behind the 8 B header (fixed little-endian layout, 371 payload bytes of the 504 the header leaves), the header and enumeration
+// behind the 8 B header (fixed little-endian layout, 380 payload bytes of the 504 the header leaves), the header and enumeration
 // refusals, the causes of an unusable record (Record::Cause over the skeleton's CauseOf) and the held-state holder (single writer,
 // lag-1 reads, ring, an undecodable newest record named instead of silently skipped). CPU only, no files, no clock.
 #include "pch.h"
@@ -56,6 +56,9 @@ namespace Tests
 			r.effectiveBandwidth[1] = 0.45f;
 			r.chroma[0].originSampling = 1; r.chroma[0].playerUpsampled = 2; r.chroma[0].kernel = 3; r.chroma[0].siting = -2; r.chroma[0].conf = 0.5f;
 			r.chroma[1].conf = 0.25f;
+			r.quantStepCodes = 4.0f;
+			r.effectiveBits = 8.0f;
+			r.bitDepthOrigin = 2u;
 			return r;
 		}
 
@@ -85,10 +88,11 @@ namespace Tests
 			Assert::IsTrue(u.codedRaster == G::CodedRaster::PlayerUpscaled);
 			Assert::IsTrue(u.effectiveBandwidth[1] == 0.45f);
 			Assert::IsTrue(u.chroma[0].siting == -2 && u.chroma[0].playerUpsampled == 2 && u.chroma[1].conf == 0.25f);
+			Assert::IsTrue(u.quantStepCodes == 4.0f && u.effectiveBits == 8.0f && u.bitDepthOrigin == 2u);
 			Assert::IsTrue((u.flags & G::kFlagShadow) != 0);
-			// The layout: header 8 B + payload 371 B, within the skeleton's 512 B bound and 504 B payload bound.
+			// The layout: header 8 B + payload 380 B, within the skeleton's 512 B bound and 504 B payload bound.
 			Assert::IsTrue(G::kRecordBytesMax == 512 && G::kHeaderBytes == 8);
-			Assert::IsTrue(G::kPayloadBytes == 371 && G::kPayloadBytes <= G::kPayloadBytesMax);
+			Assert::IsTrue(G::kPayloadBytes == 380 && G::kPayloadBytes <= G::kPayloadBytesMax);
 			Assert::IsTrue(G::PayloadBytesUsed() == G::kPayloadBytes, L"Pack writes exactly the declared payload bytes");
 			G::Header h;
 			Assert::IsTrue(G::ReadHeader(p.bytes, sizeof(p.bytes), &h) == G::HeaderStatus::Ok);
@@ -103,11 +107,11 @@ namespace Tests
 			GeoFx::G::Record r;
 			r.evalSeq = 0x0102030405060708ull;
 			const GeoFx::G::Packed p = GeoFx::G::Pack(r);
-			Assert::IsTrue(p.bytes[0] == 1 && p.bytes[1] == GeoFx::G::kMagic, L"unit version 1 in the low byte, the magic above it");
-			Assert::IsTrue(p.bytes[2] == 0x7B && p.bytes[3] == 0x01, L"the length (379) little endian");
+			Assert::IsTrue(p.bytes[0] == GeoFx::G::kUnitVersion && p.bytes[1] == GeoFx::G::kMagic, L"unit version in the low byte, the magic above it");
+			Assert::IsTrue(p.bytes[2] == 0x84 && p.bytes[3] == 0x01, L"the length (388) little endian");
 			// header 8 + flags (2) + streamKey (8) = offset 18: evalSeq little endian.
 			Assert::IsTrue(p.bytes[18] == 0x08 && p.bytes[19] == 0x07 && p.bytes[25] == 0x01);
-			Assert::IsTrue(GeoFx::G::kUnitVersion == 1);
+			Assert::IsTrue(GeoFx::G::kUnitVersion == 2);
 		}
 
 		TEST_METHOD(AnotherHeaderOrACorruptEnumerationIsRefusedWithItsCause)
@@ -118,10 +122,15 @@ namespace Tests
 			u.evalSeq = 77;
 			unsigned cause = 0;
 			G::Packed v = p;
-			v.bytes[0] = 2;   // unit version 2
+			v.bytes[0] = static_cast<unsigned char>(G::kUnitVersion + 1);   // future unit version
 			Assert::IsFalse(G::Unpack(v, u, &cause), L"another version is refused");
 			Assert::IsTrue(cause == G::kCauseUnitVersion);
 			Assert::IsTrue(u.evalSeq == 77, L"and the output is untouched");
+			G::Packed vOld = p;
+			vOld.bytes[0] = static_cast<unsigned char>(G::kUnitVersion - 1);   // prior v1 unit version
+			Assert::IsFalse(G::Unpack(vOld, u, &cause), L"prior v1 version is refused");
+			Assert::IsTrue(cause == G::kCauseUnitVersion);
+			Assert::IsTrue(u.evalSeq == 77, L"and the output stays untouched");
 			G::Packed m = p;
 			m.bytes[1] = 0x00;   // not our magic
 			Assert::IsFalse(G::Unpack(m, u, &cause));
@@ -195,7 +204,7 @@ namespace Tests
 			unsigned cause = 0;
 			h.Publish(MakeRecord(10, 1000000, AppliedAxis(1080, 2160, 5), AppliedAxis(1080, 2160, 5)));
 			G::Packed other = G::Pack(MakeRecord(20, 2000000, AppliedAxis(540, 2160, 5), AppliedAxis(540, 2160, 5)));
-			other.bytes[0] = 2;   // another unit version, sealed at 20
+			other.bytes[0] = static_cast<unsigned char>(G::kUnitVersion + 1);   // another unit version, sealed at 20
 			h.PublishPacked(other, 20);
 			Assert::IsTrue(h.ReadLatest(15, out, &cause) && out.evalSeq == 10, L"a reader of frame 15 never needed the newer record");
 			Assert::IsFalse(h.ReadLatest(25, out, &cause), L"a reader that needs it is told, not given an older valid one");
@@ -231,34 +240,68 @@ namespace Tests
 		TEST_METHOD(AReaderNeverSeesATornRecordWhileTheWriterPublishes)
 		{
 			using namespace GeoFx;
+			auto isTorn = [](const G::Record& out) {
+				return out.appliedGen != out.geometryGen || out.applied[0].n != static_cast<int32_t>(out.appliedGen);
+			};
+			// Deterministic torn-field negative control: predicate flags mismatched appliedGen/geometryGen/applied[0].n.
+			{
+				G::Record ok = MakeRecord(7, 7, AppliedAxis(7, 5000, 5), AppliedAxis(1080, 2160, 5));
+				ok.appliedGen = 7;
+				ok.geometryGen = 7;
+				Assert::IsFalse(isTorn(ok), L"negative control: consistent geometry record is not torn");
+				G::Record badGen = ok;
+				badGen.geometryGen = 8;
+				Assert::IsTrue(isTorn(badGen), L"negative control: mismatched geometryGen is flagged as torn");
+				G::Record badAxis = ok;
+				badAxis.applied[0].n = 8;
+				Assert::IsTrue(isTorn(badAxis), L"negative control: mismatched applied[0].n is flagged as torn");
+			}
+
 			G::HeldState h;
+			// Seed seq = 1 before launching reader so ready barrier fires only after a verified ReadLatest.
+			{
+				G::Record seed = MakeRecord(1, 1, AppliedAxis(1, 5000, 5), AppliedAxis(1080, 2160, 5));
+				seed.appliedGen = 1;
+				seed.geometryGen = 1;
+				h.Publish(seed);
+			}
 			std::atomic<bool> ready{ false };
 			std::atomic<bool> stop{ false };
 			std::atomic<int> reads{ 0 };
 			std::atomic<int> torn{ 0 };
-			std::thread reader([&] {
+			struct ScopedThreadJoin
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread t;
+				~ScopedThreadJoin()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (t.joinable())
+						t.join();
+				}
+			} reader{ stop, std::thread([&] {
 				G::Record out;
-				ready.store(true);
-				while (!stop.load())
+				while (!stop.load(std::memory_order_acquire))
 					if (h.ReadLatest(0, out))
 					{
-						reads.fetch_add(1);
-						if (out.appliedGen != out.geometryGen || out.applied[0].n != static_cast<int32_t>(out.appliedGen))
-							++torn;
+						if (isTorn(out))
+							torn.fetch_add(1, std::memory_order_relaxed);
+						reads.fetch_add(1, std::memory_order_relaxed);
+						ready.store(true, std::memory_order_release);
 					}
-			});
-			while (!ready.load())
+			}) };
+			while (!ready.load(std::memory_order_acquire))
 				std::this_thread::yield();
-			for (uint64_t i = 1; i <= 3000; ++i)
+			for (uint64_t i = 2; i <= 3000 || (reads.load(std::memory_order_relaxed) < 64 && i <= 100000); ++i)
 			{
 				G::Record r = MakeRecord(i, static_cast<int64_t>(i), AppliedAxis(static_cast<int>(i), 5000, 5), AppliedAxis(1080, 2160, 5));
 				r.appliedGen = i;
 				r.geometryGen = i;
 				h.Publish(r);
 			}
-			stop.store(true);
-			reader.join();
-			Assert::IsTrue(reads.load() > 0, L"reader must observe published records concurrently");
+			stop.store(true, std::memory_order_release);
+			reader.t.join();
+			Assert::IsTrue(reads.load() >= 64, L"reader must observe at least 64 published records concurrently");
 			Assert::AreEqual(0, torn.load(), L"every record read is one whole record");
 		}
 	};

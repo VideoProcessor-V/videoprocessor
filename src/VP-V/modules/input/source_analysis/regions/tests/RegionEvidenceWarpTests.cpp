@@ -146,6 +146,27 @@ namespace VideoProcessorTest
 			s.cam.blocks = s.blocks;
 			s.ex.camera = &s.cam;
 		}
+
+		struct ScopedPlDispatch
+		{
+			pl_dispatch dispatch = nullptr;
+			explicit ScopedPlDispatch(pl_dispatch d) : dispatch(d) {}
+			~ScopedPlDispatch() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+			ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+			ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+		};
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex() = default;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			~ScopedPlTex() { if (gpu && tex) pl_tex_destroy(gpu, &tex); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			void Reset(pl_gpu g, pl_tex t) { if (gpu && tex) pl_tex_destroy(gpu, &tex); gpu = g; tex = t; }
+		};
 	}
 
 	TEST_CLASS(RegionEvidenceWarpTests)
@@ -159,7 +180,8 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch);
 			const int cases[4][2] = { { 0, 1 }, { 1, 1 }, { 2, 1 }, { 0, 0 } };   // (transfer, split bound)
 			for (const auto& cs : cases)
@@ -177,11 +199,14 @@ namespace VideoProcessorTest
 
 				std::vector<float> luma4(luma.size() * 4, 0.0f);   // the luma plane in .x (as a sampled source plane)
 				for (size_t i = 0; i < luma.size(); ++i) luma4[i * 4] = luma[i];
-				pl_tex src = Rgba32f(gpu, kW, kH, luma4.data(), false);
-				pl_tex bandTex = Rgba32f(gpu, g.gw, g.gh, bands.data(), false);
+				ScopedPlTex srcGuard(gpu, Rgba32f(gpu, kW, kH, luma4.data(), false));
+				pl_tex src = srcGuard.tex;
+				ScopedPlTex bandTexGuard(gpu, Rgba32f(gpu, g.gw, g.gh, bands.data(), false));
+				pl_tex bandTex = bandTexGuard.tex;
 				std::vector<float> zero(g.Count() * 4, 0.0f);
+				ScopedPlTex outGuard[kStatsTextures];
 				pl_tex out[kStatsTextures];
-				for (int t = 0; t < kStatsTextures; ++t) out[t] = Rgba32f(gpu, g.gw, g.gh, zero.data(), true);
+				for (int t = 0; t < kStatsTextures; ++t) { outGuard[t].Reset(gpu, Rgba32f(gpu, g.gw, g.gh, zero.data(), true)); out[t] = outGuard[t].tex; }
 				const int frame[2] = { kW, kH }, lo[2] = { pic.left, pic.top }, hi[2] = { pic.right, pic.bottom };
 				const int block = kB, tr = transfer;
 				const float vis[4] = { static_cast<float>(k.sdrWhite), static_cast<float>(k.vis.displayPeakNits),
@@ -229,11 +254,7 @@ namespace VideoProcessorTest
 				Check(bad == 0, "stats pass differs from the float mirror on " + std::to_string(bad) + " channels (" +
 					std::to_string(offFlips) + " derived threshold-boundary off-edge flips)");
 				Check(repeat, "the stats pass is not bit-identical across runs");
-				pl_tex_destroy(gpu, &src);
-				pl_tex_destroy(gpu, &bandTex);
-				for (int t = 0; t < kStatsTextures; ++t) pl_tex_destroy(gpu, &out[t]);
 			}
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(FusedAccessorMatchesTheCpuDerivation)
@@ -244,7 +265,8 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatchGuard(pl_dispatch_create(fixture.Log(), gpu));
+			pl_dispatch dispatch = dispatchGuard.dispatch;
 			Assert::IsNotNull(dispatch);
 			Scene s;
 			Build(s, static_cast<int>(Transfer::Pq));
@@ -265,13 +287,15 @@ namespace VideoProcessorTest
 					for (int c = 0; c < 4; ++c)
 						tex[t][i * 4 + c] = t < kStatsTextures ? mirror[i * kStatsChannels + t * 4 + c] : aux[i * 4 + c];
 			}
+			ScopedPlTex inGuard[kPrecursorTextures];
 			pl_tex in[kPrecursorTextures];
-			for (int t = 0; t < kPrecursorTextures; ++t) in[t] = Rgba32f(gpu, g.gw, g.gh, tex[t].data(), false);
+			for (int t = 0; t < kPrecursorTextures; ++t) { inGuard[t].Reset(gpu, Rgba32f(gpu, g.gw, g.gh, tex[t].data(), false)); in[t] = inGuard[t].tex; }
 			// One column beyond the grid: the accessor must return an invalid (neutral) sample there.
 			const int ow = g.gw + 1;
 			std::vector<float> zero(static_cast<size_t>(ow) * g.gh * 4, 0.0f);
+			ScopedPlTex outGuard[3];
 			pl_tex out[3];
-			for (int t = 0; t < 3; ++t) out[t] = Rgba32f(gpu, ow, g.gh, zero.data(), true);
+			for (int t = 0; t < 3; ++t) { outGuard[t].Reset(gpu, Rgba32f(gpu, ow, g.gh, zero.data(), true)); out[t] = outGuard[t].tex; }
 
 			static const char* const kBody = R"GLSL(
 ivec2 blk = ivec2(gl_GlobalInvocationID.xy);
@@ -329,9 +353,6 @@ if (blk.x < re_grid.x + 1 && blk.y < re_grid.y) {
 			Check(bad == 0, "accessor values differ from the CPU derivation on " + std::to_string(bad) + " channels");
 			Check(flagBad == 0, "accessor flags / labels / validity differ on " + std::to_string(flagBad) + " blocks");
 			Check(overlay > 0 && bars > 0 && ringing > 0 && banding > 0, "the scene must reach overlay, bars, ringing and banding");
-			for (int t = 0; t < kPrecursorTextures; ++t) pl_tex_destroy(gpu, &in[t]);
-			for (int t = 0; t < 3; ++t) pl_tex_destroy(gpu, &out[t]);
-			pl_dispatch_destroy(&dispatch);
 		}
 	};
 }

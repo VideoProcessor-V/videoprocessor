@@ -457,7 +457,7 @@ namespace HalfLumaEngineViewTestsNs
 			auto fill = [](uint64_t s, size_t i) { return static_cast<uint8_t>((s * 131u + i * 7u) & 0xff); };
 			std::thread writer([&]() {
 				const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
-				for (uint64_t s = 0; std::chrono::steady_clock::now() < until; ++s)
+				for (uint64_t s = 0; !stop.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < until; ++s)
 				{
 					if (s >= 2)
 						set.Discard(s - 2);
@@ -471,6 +471,16 @@ namespace HalfLumaEngineViewTestsNs
 				}
 				stop.store(true, std::memory_order_release);
 			});
+			struct ScopedWriterJoin
+			{
+				std::atomic<bool>& stop;
+				std::thread& th;
+				~ScopedWriterJoin()
+				{
+					stop.store(true, std::memory_order_release);
+					if (th.joinable()) th.join();
+				}
+			} writerGuard{ stop, writer };
 			uint64_t copied = 0, recycled = 0, absent = 0, torn = 0;
 			std::vector<uint8_t> local(bufs.Bytes());
 			while (!stop.load(std::memory_order_acquire))

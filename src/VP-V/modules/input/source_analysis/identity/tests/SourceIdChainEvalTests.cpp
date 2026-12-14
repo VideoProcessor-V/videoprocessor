@@ -37,6 +37,7 @@
 #include "ChainEvalSeam.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -366,9 +367,17 @@ namespace Tests
 				reel("latent_picture", make("stream", 0, true, 3840, 2160, true)) + "," +
 				reel("native_then_upscaled", make("stream", 0, true, 3840, 2160, false) + "," + make("stream", 48, false, 1920, 1080, false)) +
 				"]}";
+			static std::atomic<uint64_t> seq{ 0u };
 			char tmp[MAX_PATH] = {};
 			Assert::IsTrue(GetTempPathA(MAX_PATH, tmp) > 0, L"fixture: temp folder");
-			const std::string path = std::string(tmp) + "vp_sid_m2_reels_" + std::to_string(GetCurrentProcessId()) + ".json";
+			const std::string path = std::string(tmp) + "vp_sid_m2_reels_" +
+				std::to_string(GetCurrentProcessId()) + "_" +
+				std::to_string(seq.fetch_add(1u, std::memory_order_relaxed) + 1u) + ".json";
+			struct ScopedTempFile
+			{
+				std::string p;
+				~ScopedTempFile() { if (!p.empty()) DeleteFileA(p.c_str()); }
+			} cleanupJson{ path };
 			{
 				std::ofstream out(path, std::ios::binary);
 				out << json;
@@ -376,7 +385,6 @@ namespace Tests
 			}
 			std::string error;
 			const std::vector<ReelSpec> reels = ReadReels(path, error);
-			DeleteFileA(path.c_str());
 			Assert::AreEqual(static_cast<size_t>(4), reels.size(), L"fixture: all four reels parse");
 			Assert::IsTrue(IsNativeOnlyReel(reels[0]), L"native stream + black + menu (all at the reel raster) is native-only");
 			Assert::IsFalse(IsNativeOnlyReel(reels[1]), L"a 1080 rung scaled to the 2160 canvas is not native-only");
@@ -447,7 +455,9 @@ namespace Tests
 					++skipped;
 					continue;
 				}
-				// ---- between reels: STOP file, PRIORITY pause, disk floor ----
+				// ---- between reels: STOP file, PRIORITY pause (bounded), disk floor ----
+				constexpr int kMaxPriorityWaitMinutes = 30;
+				int priorityWaitMinutes = 0;
 				for (;;)
 				{
 					if (FileExistsA(outDir + "\\STOP")) { stopped = true; stopWhy = "STOP file"; break; }
@@ -466,6 +476,8 @@ namespace Tests
 					}
 					if (!FileExistsA("D:\\codex\\build-slots\\PRIORITY"))
 						break;
+					if (++priorityWaitMinutes > kMaxPriorityWaitMinutes)
+						Assert::Fail(L"PRIORITY marker wait exceeded 30-minute safety cap");
 					Logger::WriteMessage("PRIORITY marker present: paused (integration builds first)");
 					Sleep(60000);
 				}
@@ -493,7 +505,23 @@ namespace Tests
 					cmd << " -i \"" << in.first << "\"";
 				}
 				cmd << " -/filter_complex \"" << fcPath << "\" -map \"[vout]\" -pix_fmt gray16le -f rawvideo - 2> \"" << errPath << "\"\"";
-				FILE* pipe = _popen(cmd.str().c_str(), "rb");
+				struct ScopedPopen
+				{
+					FILE* p = nullptr;
+					explicit ScopedPopen(FILE* f) : p(f) {}
+					~ScopedPopen() { Close(); }
+					ScopedPopen(const ScopedPopen&) = delete;
+					ScopedPopen& operator=(const ScopedPopen&) = delete;
+					bool Valid() const { return p != nullptr; }
+					FILE* Get() const { return p; }
+					int Close()
+					{
+						if (!p) return 0;
+						FILE* f = p;
+						p = nullptr;
+						return _pclose(f);
+					}
+				} pipe(_popen(cmd.str().c_str(), "rb"));
 				std::ofstream evals(tmpDir + "\\" + kFileEvaluations), events(tmpDir + "\\" + kFileEvents), done(tmpDir + "\\" + kFileDone);
 				evals << kEvalHeader;
 				events << "reel,lane,t,event_t,out_frame,seg,type,a,b,detail\n";
@@ -501,7 +529,7 @@ namespace Tests
 				evals << std::fixed << std::setprecision(6);
 				events << std::fixed << std::setprecision(6);
 				done << std::fixed << std::setprecision(1);
-				if (!pipe)
+				if (!pipe.Valid())
 				{
 					done << reel.id << ',' << reel.frames << ",0,0,0,popen_failed\n";
 					evals.close(); events.close(); done.close();
@@ -529,9 +557,32 @@ namespace Tests
 				double lastSubmit = -1e9;
 				std::vector<uint16_t> raw(static_cast<size_t>(W) * H), codes(static_cast<size_t>(W) * H);
 				int g = 0;
-				if (Seam().reelBegin)
-					Seam().reelBegin(reel.id);
-				while (fread(raw.data(), sizeof(uint16_t), raw.size(), pipe) == raw.size())
+				struct ScopedSeamReel
+				{
+					std::string id;
+					bool active = false;
+					explicit ScopedSeamReel(const std::string& reelId) : id(reelId)
+					{
+						if (Seam().reelBegin)
+						{
+							active = true;
+							Seam().reelBegin(id);
+						}
+					}
+					void End()
+					{
+						if (active)
+						{
+							active = false;
+							if (Seam().reelEnd)
+								Seam().reelEnd(id);
+						}
+					}
+					~ScopedSeamReel() { End(); }
+					ScopedSeamReel(const ScopedSeamReel&) = delete;
+					ScopedSeamReel& operator=(const ScopedSeamReel&) = delete;
+				} seamReelGuard(reel.id);
+				while (fread(raw.data(), sizeof(uint16_t), raw.size(), pipe.Get()) == raw.size())
 				{
 					const int seg = reel.SegAt(g);
 					const int bits = reel.segs.empty() ? 10 : reel.segs[seg].bits;
@@ -683,9 +734,8 @@ namespace Tests
 					}
 					++g;
 				}
-				const int exitCode = _pclose(pipe);
-				if (Seam().reelEnd)
-					Seam().reelEnd(reel.id);
+				const int exitCode = pipe.Close();
+				seamReelGuard.End();
 				const int errLines = CountLines(errPath);
 				bool ok = (g == reel.frames) && exitCode == 0;
 				std::string st = ok ? "ok" : (g == 0 ? "no_frames" : (g != reel.frames ? "frame_count_mismatch" : "ffmpeg_exit"));

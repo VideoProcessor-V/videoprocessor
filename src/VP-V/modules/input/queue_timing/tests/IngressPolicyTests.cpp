@@ -8,6 +8,8 @@
 #include "CppUnitTest.h"
 #include <VP-V/modules/input/queue_timing/IngressPolicy.h>
 #include <VP-V/modules/input/queue_timing/IngressState.h>
+#include <VP-V/modules/input/queue_timing/AlphaArrivalRate.h>
+#include <cmath>
 #include <VP-V/core/FrameAnalysisStore.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 
@@ -1122,6 +1124,58 @@ namespace VideoProcessorTest
 				L"After concurrent race ending on Original, OnQueueTarget must preserve Bill's target == 2");
 			Assert::AreEqual(1, renderer.targetCalls,
 				L"After concurrent race ending on Original, QueueTargetFn must NOT run");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ResetPulldownClearsLiveResetAndUnhintedAlphaArrivalRateResetsAfterLongGap)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ResetPulldownClearsLiveResetAndUnhintedAlphaArrivalRateResetsAfterLongGap)
+		{
+			constexpr int kCadence52 = (5 << 16) | 2;
+			Vpv::Ingress::IngressState state;
+			state.m_pulldownLiveResetRequested.store(true, std::memory_order_release);
+			state.m_pulldownAcquiring.store(true, std::memory_order_release);
+			state.m_pulldownCadence.store(kCadence52, std::memory_order_release);
+
+			state.ResetPulldown();
+			Assert::IsFalse(state.m_pulldownLiveResetRequested.load(std::memory_order_acquire),
+				L"ResetPulldown must clear m_pulldownLiveResetRequested");
+			Assert::IsFalse(state.m_pulldownAcquiring.load(std::memory_order_acquire),
+				L"ResetPulldown must clear m_pulldownAcquiring");
+			Assert::AreEqual(kCadence52, state.m_pulldownCadence.load(std::memory_order_acquire),
+				L"ResetPulldown deliberately preserves m_pulldownCadence");
+
+			Assert::IsTrue(state.ClearPulldownWhenOff(),
+				L"ClearPulldownWhenOff must report wasLocked == true when cadence was non-zero");
+			Assert::AreEqual(0, state.m_pulldownCadence.load(std::memory_order_acquire),
+				L"ClearPulldownWhenOff must clear m_pulldownCadence to 0");
+
+			// Feed 600 unhinted 50 Hz frames (span 11.98 s >= kMinimumSpanSeconds 10.0 s) with rateHintHz == 0.0.
+			AlphaArrivalRateEstimator est;
+			double tLast = 1.0;
+			for (int i = 0; i < 600; ++i)
+			{
+				tLast = 1.0 + static_cast<double>(i) * 0.02;
+				est.Add(tLast, 0.0);
+				if (i == 99)
+				{
+					Assert::AreEqual(0.0, est.RateHz(), 1e-12,
+						L"negative control: 100 frames at 50 Hz (1.98 s < 10.0 s minimum span) must report 0.0 Hz");
+				}
+			}
+			Assert::IsTrue(std::abs(est.RateHz() - 50.0) < 0.5,
+				L"600 unhinted 50 Hz frames (11.98 s >= 10.0 s) must converge near 50.0 Hz");
+
+			// Same-input negative control: normal +0.02 s unhinted step preserves ~50.0 Hz.
+			AlphaArrivalRateEstimator control = est;
+			control.Add(tLast + 0.02, 0.0);
+			Assert::IsTrue(std::abs(control.RateHz() - 50.0) < 0.5,
+				L"control: normal +0.02 s step must preserve ~50.0 Hz");
+
+			// Long unhinted gap (+5.0 s > kMaximumGapSeconds) resets the estimator to 0.0 Hz.
+			est.Add(tLast + 5.0, 0.0);
+			Assert::AreEqual(0.0, est.RateHz(), 1e-12,
+				L"unhinted +5.0 s gap must reset AlphaArrivalRateEstimator to 0.0 Hz");
 		}
 	};
 }

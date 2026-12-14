@@ -22,6 +22,7 @@
 #include <VP-V/modules/input/source_analysis/identity/chain/PowerProbe.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -2788,15 +2789,52 @@ namespace Tests
 				}
 			}
 			Assert::IsFalse(folder.empty(), L"fixture: TEMP is set");
-			std::snprintf(tmp, sizeof(tmp), "%s\\vp-sid-r4-neutral-%u.csv", folder.c_str(), static_cast<unsigned>(std::chrono::steady_clock::now().time_since_epoch().count() & 0xffffffu));
-			const std::string path = tmp;
-			std::remove(path.c_str());
+			static std::atomic<uint64_t> r4Seq{ 0u };
+			std::snprintf(tmp, sizeof(tmp), "%s\\vp-sid-r4-neutral-%lu-%llu.csv", folder.c_str(),
+				static_cast<unsigned long>(GetCurrentProcessId()),
+				static_cast<unsigned long long>(r4Seq.fetch_add(1u, std::memory_order_relaxed) + 1u));
+			struct ScopedTempFile
+			{
+				std::string path;
+				explicit ScopedTempFile(const std::string& p) : path(p) { std::remove(path.c_str()); }
+				~ScopedTempFile() { std::remove(path.c_str()); }
+			};
+			struct ScopedEnvVar
+			{
+				const char* name_;
+				std::string prev_;
+				bool hadPrev_ = false;
+				bool active_ = false;
+				ScopedEnvVar(const char* n, const char* val, bool enable) : name_(n), active_(enable)
+				{
+					if (active_)
+					{
+						char* cur = nullptr;
+						size_t len = 0;
+						if (_dupenv_s(&cur, &len, name_) == 0 && cur != nullptr)
+						{
+							prev_ = cur;
+							hadPrev_ = true;
+							std::free(cur);
+						}
+						_putenv_s(name_, val);
+					}
+				}
+				~ScopedEnvVar()
+				{
+					if (active_)
+						_putenv_s(name_, hadPrev_ ? prev_.c_str() : "");
+				}
+				ScopedEnvVar(const ScopedEnvVar&) = delete;
+				ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+			};
+			ScopedTempFile tempFileGuard(tmp);
+			const std::string& path = tempFileGuard.path;
 			std::vector<G::Packed> recs[2];
 			std::vector<double> costs[2];
 			for (int run = 0; run < 2; ++run)
 			{
-				if (run == 1)
-					_putenv_s("VP_SID_R4_DUMP_PATH", path.c_str());
+				ScopedEnvVar envGuard("VP_SID_R4_DUMP_PATH", path.c_str(), run == 1);
 				Tests::ChainFx::TickClock clk;
 				C::ChainEstimator est(C::EstimatorSettings(), clk.Fn());
 				est.SetSynchronous(true);
@@ -2809,8 +2847,6 @@ namespace Tests
 					recs[run].push_back(G::Pack(r));
 					costs[run].push_back(est.GetGovernorPlan().costMs);
 				}
-				if (run == 1)
-					_putenv_s("VP_SID_R4_DUMP_PATH", "");
 			}
 			std::string dump;
 			{
@@ -2819,7 +2855,6 @@ namespace Tests
 				os << f.rdbuf();
 				dump = os.str();
 			}
-			std::remove(path.c_str());
 			const std::string header = "seq,timeUs,axis,N,n,valid,stat,kernel,lines\n";
 			Assert::IsTrue(dump.compare(0, header.size(), header) == 0, L"the dump was written with its header");
 			Assert::IsTrue(dump.size() > header.size() + 10, L"and rows");
@@ -2913,8 +2948,12 @@ namespace Tests
 			for (int k = 0; k < 64 && est.TakeNotice(notice); ++k)
 				noticed = noticed || notice.find("released to native (reset)") != std::string::npos;
 			Assert::IsTrue(noticed, L"and noticed");
-			Assert::IsTrue(est.StatusLine().find("no upscale latch") != std::string::npos || est.StatusInput().latchNx > 0,
+			Assert::AreEqual(0, est.StatusInput().latchNx, L"NoteDiscontinuity reset must clear latchNx to 0");
+			Assert::AreEqual(0, est.StatusInput().latchNy, L"NoteDiscontinuity reset must clear latchNy to 0");
+			Assert::IsTrue(est.StatusLine().find("no upscale latch") != std::string::npos,
 				W("the status follows: " + est.StatusLine()).c_str());
+			Assert::IsTrue(est.StatusLine().find("upscale latch 960x540") == std::string::npos,
+				W("the released latch must no longer appear in status line: " + est.StatusLine()).c_str());
 		}
 
 		// Latches the 960x540 upscale (cuts every 6th evaluation, as the other fixtures); returns false if it did not latch by 80 s.

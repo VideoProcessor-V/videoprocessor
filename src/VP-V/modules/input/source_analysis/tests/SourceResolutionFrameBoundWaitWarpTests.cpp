@@ -25,7 +25,10 @@ namespace VideoProcessorTest
 		TEST_METHOD(DeterministicStillRunOnWarpHasZeroWaitsMissedWhileLiveNeverWaits)
 		{
 			TargetLutGpuFixture fixture;
+			std::string log;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			fixture.CaptureLog(&log);
+			struct LogGuard { TargetLutGpuFixture& f; ~LogGuard() { f.CaptureLog(nullptr); } } logGuard{ fixture };
 			pl_gpu gpu = fixture.Gpu();
 			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
 			Assert::IsNotNull(dispatch, L"Could not create pl_dispatch on WARP");
@@ -101,6 +104,8 @@ namespace VideoProcessorTest
 				}
 
 				const SourceResolutionMonitor::Snapshot s = det.Read();
+				Assert::IsTrue(s.error.empty(), L"Deterministic still run on WARP must have empty Snapshot::error");
+				Assert::IsTrue(s.notRead.empty(), L"Deterministic still run on WARP must have empty Snapshot::notRead");
 				Assert::AreEqual<unsigned long long>(0, det.WaitsMissed(),
 					L"Deterministic still run on WARP must report 0 waits missed");
 				Assert::AreEqual<unsigned long long>(0, det.SubmitSkipped(),
@@ -132,11 +137,16 @@ namespace VideoProcessorTest
 					pl_gpu_finish(gpu);
 				}
 
+				const SourceResolutionMonitor::Snapshot liveSnap = live.Read();
+				Assert::IsTrue(liveSnap.error.empty(), L"Live mode on WARP must have empty Snapshot::error");
+				Assert::IsTrue(liveSnap.notRead.empty(), L"Live mode on WARP must have empty Snapshot::notRead");
 				Assert::AreEqual<unsigned long long>(0, live.DeterministicWaitCalls(),
 					L"Live mode on WARP must never invoke deterministic wait");
 				Assert::AreEqual<unsigned long long>(0, live.DeterministicWaitYields(),
 					L"Live mode on WARP must report 0 wait yields on present");
 			}
+			fixture.CaptureLog(nullptr);
+			AssertCleanLibplaceboLog(log);
 		}
 	};
 }

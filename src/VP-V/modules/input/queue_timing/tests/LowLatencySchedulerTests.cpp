@@ -1564,5 +1564,73 @@ namespace VideoProcessorTest
 					"explicit Games mode must never collapse to Competitive even if lowLatency=true & queueAheadCapacity=0");
 			}
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(DuplicateSourceTimestampDropsWithoutMovingAnchorOrPhase)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DuplicateSourceTimestampDropsWithoutMovingAnchorOrPhase)
+		{
+			LowLatencyScheduler sched;
+			constexpr double kHz = 60.0;
+			constexpr double kPeriod = 1.0 / kHz;
+
+			FrameInput in;
+			in.sourceRateHz = kHz;
+			in.displayRateHz = kHz;
+			in.mode = LatencyMode::Competitive;
+			in.hasVsyncGridOrigin = true;
+			in.vsyncGridOriginSeconds = 0.0;
+			in.sourceTimeSeconds = 1.0;
+
+			const ScheduleDecision d0 = sched.ScheduleFrame(in);
+			Require(d0.valid && d0.anchored, "initial frame must anchor");
+			const int64_t idx0 = d0.targetVsyncIndex;
+
+			ScheduleDecision d5 = d0;
+			for (int k = 1; k <= 5; ++k)
+			{
+				in.sourceTimeSeconds = 1.0 + static_cast<double>(k) * kPeriod;
+				d5 = sched.ScheduleFrame(in);
+				Require(d5.valid && !d5.dropFrame && d5.presentCount == 1 && d5.vsyncDelta == 1,
+					"advance frames 1..5 must run 1:1");
+			}
+			Require(d5.targetVsyncIndex == idx0 + 5, "frame 5 must land at idx0 + 5");
+			const double phiBefore = d5.phaseResidualRefreshes;
+			Require(sched.ResyncCount() == 0ull, "no resyncs before duplicates");
+
+			// Inject 3 duplicate source timestamps (dtSrc == 0.0).
+			for (int dup = 0; dup < 3; ++dup)
+			{
+				const ScheduleDecision dDup = sched.ScheduleFrame(in);
+				Require(dDup.valid && !dDup.anchored, "duplicate frame must remain valid without re-anchoring");
+				Require(dDup.dropFrame && dDup.presentCount == 0 && dDup.vsyncDelta == 0,
+					"duplicate timestamp must drop immediately with presentCount=0 and vsyncDelta=0");
+				Require(dDup.targetVsyncIndex == idx0 + 5, "duplicate timestamp must not move targetVsyncIndex");
+				Require(dDup.slip.action == SlipAction::Drop, "duplicate timestamp must record SlipAction::Drop");
+				Require(sched.ResyncCount() == 0ull, "duplicate timestamp must not increment ResyncCount()");
+				Require(std::fabs(dDup.phaseResidualRefreshes - phiBefore) < kFpTol,
+					"duplicate timestamp must preserve phaseResidualRefreshes");
+			}
+
+			// First advance +1/60 s while keeping LatencyMode::Competitive: must land at exact idx0 + 6 without resync.
+			in.sourceTimeSeconds = 1.0 + 6.0 * kPeriod;
+			const ScheduleDecision d6 = sched.ScheduleFrame(in);
+			Require(d6.valid && !d6.dropFrame && !d6.anchored && d6.presentCount == 1 &&
+				d6.targetVsyncIndex == idx0 + 6 && sched.ResyncCount() == 0ull,
+				"post-duplicate +1/60 s in Competitive must land at idx0 + 6 with ResyncCount() == 0");
+
+			// Then test a live Competitive -> Games switch on +1/60 s: re-anchors cleanly at targetVsyncIndex == 0, ResyncCount() == 1.
+			in.sourceTimeSeconds = 1.0 + 7.0 * kPeriod;
+			in.mode = LatencyMode::Games;
+			const ScheduleDecision d7 = sched.ScheduleFrame(in);
+			Require(d7.valid && d7.anchored && d7.targetVsyncIndex == 0 && sched.ResyncCount() == 1ull,
+				"live Competitive -> Games switch must re-anchor at targetVsyncIndex == 0 and increment ResyncCount() to 1");
+
+			// Negative control: backward timestamp step (-1/60 s) must trigger resync #2.
+			in.sourceTimeSeconds = 1.0 + 6.0 * kPeriod;
+			const ScheduleDecision dBack = sched.ScheduleFrame(in);
+			Require(dBack.valid && dBack.anchored && sched.ResyncCount() == 2ull,
+				"negative control: backward -1/60 s step must increment ResyncCount() to 2");
+		}
 	};
 }

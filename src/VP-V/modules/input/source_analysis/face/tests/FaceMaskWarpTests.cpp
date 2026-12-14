@@ -22,23 +22,33 @@
 #include "CppUnitTest.h"
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
+#include <ConfigFile.h>
+#include <VP-V/modules/control/skeleton/SkeletonModule.h>
+#include <VP-V/modules/input/source_analysis/SourceFrameTap.h>
 #include <VP-V/modules/input/source_analysis/face/FaceDetector.h>
 #include <VP-V/modules/input/source_analysis/face/FaceMaskFill.h>
 #include <VP-V/modules/input/source_analysis/face/tests/FaceFixture.h>
 #include <VP-V/tests/support/HardwarePrerequisites.h>
 
+#include <d3d11.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace VideoProcessorTest
@@ -540,16 +550,167 @@ namespace VideoProcessorTest
 			r = OfferFrame(*p, plane, ++seq);
 			AssertRenderAdapterAbsence(*p, r, warpDescription, L"(5) a LUID no adapter has");
 
-			// (6) The real Reconcile is wired to the contract: SkeletonModule::ApplyFace asks the producer and re-opens it.
-			const std::wstring src = FaceFixture::RepoRoot() + L"\\src\\VP-V\\modules\\control\\skeleton\\SkeletonModule.cpp";
-			const std::string text = ReadSource(src);
-			const size_t at = text.find("void SkeletonModule::ApplyFace(");
-			Assert::IsTrue(at != std::string::npos, L"premise: ApplyFace is defined in SkeletonModule.cpp");
-			const size_t next = text.find("\n\t\tvoid SkeletonModule::", at + 1);
-			const std::string body = text.substr(at, next == std::string::npos ? std::string::npos : next - at);
-			Assert::IsTrue(body.find("NeedsReopen()") != std::string::npos, L"(6) ApplyFace asks NeedsReopen()");
-			Assert::IsTrue(body.find("->Reopen(") != std::string::npos || body.find(".Reopen(") != std::string::npos,
-				L"(6) ApplyFace calls Reopen(luid)");
+			// (6) Behavioral wiring check on the real SkeletonModule::ApplyFace via SetFaceDetectorFactoryForTesting:
+			// SettingsApplied (LUID 0) + frame 1 -> openCalls == 1; frames 2..5 without reconcile -> openCalls == 1;
+			// SettingsApplied (LUID 0) + frame 6 -> openCalls == 2 (NeedsReopen() -> Reopen(0));
+			// GpuCreated(warpDevice) + frame 7 -> recreated producer with lastOpenedLuid == warpLuid.
+			{
+				struct ProbeState
+				{
+					std::atomic<int> made{ 0 };
+					std::atomic<int> alive{ 0 };
+					std::atomic<int> openCalls{ 0 };
+					std::atomic<int> detectCalls{ 0 };
+					std::atomic<uint64_t> lastOpenedLuid{ 0 };
+				};
+				class ProbeDetector final : public FaceMask::DetectorInterface
+				{
+				public:
+					explicit ProbeDetector(std::shared_ptr<ProbeState> st) : st_(std::move(st))
+					{
+						++st_->made;
+						++st_->alive;
+					}
+					~ProbeDetector() override { --st_->alive; }
+					bool Open(const FaceMask::DetectorConfig& cfg) override
+					{
+						st_->lastOpenedLuid.store(cfg.adapterLuid, std::memory_order_release);
+						++st_->openCalls;
+						if (cfg.adapterLuid == 0)
+						{
+							open_ = false;
+							state_ = FaceMask::Absence::NoDevice;
+							error_ = FaceMask::kAdapterUnknownText;
+							return false;
+						}
+						open_ = true;
+						state_ = FaceMask::Absence::None;
+						error_.clear();
+						return true;
+					}
+					bool IsOpen() const override { return open_; }
+					FaceMask::Absence State() const override { return state_; }
+					std::string LastError() const override { return error_; }
+					std::string DeviceName() const override { return open_ ? "probe-warp" : std::string(); }
+					bool Detect(const FaceMask::ModelInput&, int, int, std::vector<FaceMask::Box>& faces, bool* truncated) override
+					{
+						faces.clear();
+						if (truncated) *truncated = false;
+						++st_->detectCalls;
+						return true;
+					}
+					void RequestTerminate() override {}
+				private:
+					std::shared_ptr<ProbeState> st_;
+					bool open_ = false;
+					FaceMask::Absence state_ = FaceMask::Absence::None;
+					std::string error_;
+				};
+				auto waitUntil = [](const std::function<bool()>& pred, std::chrono::milliseconds cap) {
+					const auto end = std::chrono::steady_clock::now() + cap;
+					while (!pred())
+					{
+						if (std::chrono::steady_clock::now() >= end) return pred();
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					}
+					return true;
+				};
+				const FaceMask::RetireState retireBefore = FaceMask::RetireStatus();
+				const std::shared_ptr<ProbeState> st = std::make_shared<ProbeState>();
+				{
+					struct ScopedApplyFaceHarness
+					{
+						int hostObj = 0;
+						std::string cfgPath;
+						std::atomic<uint64_t> clockUs{ 1000 };
+						Vpv::Skeleton::SkeletonModule sk;
+						ScopedApplyFaceHarness()
+							: cfgPath(MakePath()),
+							  sk([this](ConfigFile& c) { return c.Load(cfgPath, ConfigFile::ReadPolicy::Fresh); },
+								 [this]() { return clockUs.fetch_add(100) + 100u; })
+						{
+							sk.SetWorkerThreadsForTesting(false);
+							std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
+							out << "[vpv.skeleton]\nanalysis_lane = on\nface_detect = on\n";
+						}
+						~ScopedApplyFaceHarness()
+						{
+							RendererExtension::LifecycleFacts f;
+							f.host = &hostObj;
+							f.kind = RendererExtension::Lifecycle::GpuReleased;
+							sk.OnLifecycle(f);
+							VpFrameAnalysis::SourceFrameTap::UnregisterAll(&hostObj);
+							std::remove(cfgPath.c_str());
+						}
+						static std::string MakePath()
+						{
+							static std::atomic<uint32_t> n{ 0 };
+							char dir[MAX_PATH] = {};
+							GetTempPathA(MAX_PATH, dir);
+							return std::string(dir) + "vp-face-t32-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(++n) + ".cfg";
+						}
+						void ApplySettings()
+						{
+							RendererExtension::LifecycleFacts f;
+							f.host = &hostObj;
+							f.kind = RendererExtension::Lifecycle::SettingsApplied;
+							f.code = 0;
+							sk.OnLifecycle(f);
+						}
+						void GpuCreated(ID3D11Device* dev)
+						{
+							RendererExtension::LifecycleFacts f;
+							f.host = &hostObj;
+							f.kind = RendererExtension::Lifecycle::GpuCreated;
+							f.device = dev;
+							sk.OnLifecycle(f);
+						}
+					} h;
+					h.sk.SetFaceDetectorFactoryForTesting([st]() {
+						return std::unique_ptr<FaceMask::DetectorInterface>(new ProbeDetector(st));
+					});
+					const FaceFixture::Plane tapPlane = FaceFixture::UniformPlane(64, 64, 502u);
+					h.ApplySettings();
+					Assert::AreEqual(1, st->made.load(), L"(6) SettingsApplied created one producer via factory");
+					Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::Deliver(&h.hostObj, tapPlane.View(1)), L"(6) frame 1 delivered");
+					Assert::IsTrue(waitUntil([&]() { return st->openCalls.load() >= 1; }, std::chrono::milliseconds(5000)),
+						L"(6) frame 1 attempted Open(0)");
+					Assert::AreEqual(1, st->openCalls.load(), L"(6) frame 1 openCalls == 1");
+					Assert::AreEqual(uint64_t(0), st->lastOpenedLuid.load(), L"(6) frame 1 opened with LUID 0");
+					for (uint64_t s = 2; s <= 5; ++s)
+					{
+						Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::Deliver(&h.hostObj, tapPlane.View(s)), L"(6) frame delivered");
+						std::this_thread::sleep_for(std::chrono::milliseconds(15));
+					}
+					Assert::AreEqual(1, st->openCalls.load(), L"(6) frames 2..5 without reconcile never retry Open");
+					Assert::AreEqual(1, st->made.load(), L"(6) producer not recreated on frames 2..5");
+					h.ApplySettings();
+					Assert::AreEqual(1, st->made.load(), L"(6) unchanged LUID 0 reuses producer and asks NeedsReopen -> Reopen(0)");
+					Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::Deliver(&h.hostObj, tapPlane.View(6)), L"(6) frame 6 delivered");
+					Assert::IsTrue(waitUntil([&]() { return st->openCalls.load() >= 2; }, std::chrono::milliseconds(5000)),
+						L"(6) frame 6 after SettingsApplied retried Open(0)");
+					Assert::AreEqual(2, st->openCalls.load(), L"(6) frame 6 openCalls == 2");
+					Microsoft::WRL::ComPtr<ID3D11Device> d3dWarp;
+					Assert::IsTrue(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+						D3D11_SDK_VERSION, &d3dWarp, nullptr, nullptr)) && d3dWarp != nullptr, L"(6) WARP D3D11 device");
+					Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDev;
+					Microsoft::WRL::ComPtr<IDXGIAdapter> dxgiAdapter;
+					DXGI_ADAPTER_DESC d3dDesc = {};
+					Assert::IsTrue(SUCCEEDED(d3dWarp.As(&dxgiDev)) && SUCCEEDED(dxgiDev->GetAdapter(&dxgiAdapter)) &&
+						SUCCEEDED(dxgiAdapter->GetDesc(&d3dDesc)), L"(6) WARP D3D11 adapter LUID");
+					const uint64_t d3dWarpLuid = (static_cast<uint64_t>(static_cast<uint32_t>(d3dDesc.AdapterLuid.HighPart)) << 32) |
+						static_cast<uint64_t>(d3dDesc.AdapterLuid.LowPart);
+					Assert::AreEqual(warpLuid, d3dWarpLuid, L"(6) D3D11 WARP LUID matches DXGI WARP LUID");
+					h.GpuCreated(d3dWarp.Get());
+					Assert::AreEqual(2, st->made.load(), L"(6) GpuCreated(warp) recreated the face producer");
+					Assert::IsTrue(VpFrameAnalysis::SourceFrameTap::Deliver(&h.hostObj, tapPlane.View(7)), L"(6) frame 7 delivered");
+					Assert::IsTrue(waitUntil([&]() { return st->openCalls.load() >= 3 && st->detectCalls.load() >= 1; }, std::chrono::milliseconds(5000)),
+						L"(6) recreated producer opened on WARP LUID and ran frame 7");
+					Assert::AreEqual(warpLuid, st->lastOpenedLuid.load(), L"(6) lastOpenedLuid == warpLuid");
+				}
+				Assert::IsTrue(waitUntil([&]() { return FaceMask::RetireStatus().pending == retireBefore.pending && st->alive.load() == 0; },
+					std::chrono::milliseconds(5000)), L"(6) reaper drained all retired probe producers");
+			}
 		}
 	};
 

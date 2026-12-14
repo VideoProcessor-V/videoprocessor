@@ -13,6 +13,7 @@
 #include <VP-V/modules/input/source_analysis/identity/FrameQuality.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdPipeline.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceIdProduct.h>
+#include <VP-V/modules/input/source_analysis/identity/shared/BitDepthForensics.h>
 #include <VP-V/modules/input/source_analysis/identity/SourceQualityView.h>
 #include <VP-V/modules/repair/grain_split/BandMemoFill.h>
 
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -202,29 +204,77 @@ namespace Tests
 		TEST_METHOD(ConcurrentPublishAndReadNeverTearsARecord)
 		{
 			using namespace SourceIdentity;
+			auto isTorn = [](const Record& r) {
+				return static_cast<uint64_t>(r.tier) != (r.seq & 0x7Fu) || r.timeUs != static_cast<int64_t>(r.seq) * 3;
+			};
+			// Deterministic torn-field negative control: predicate catches mismatched tier or timeUs.
+			{
+				Record ok;
+				ok.seq = 42;
+				ok.tier = static_cast<int8_t>(42 & 0x7Fu);
+				ok.timeUs = 42 * 3;
+				Assert::IsFalse(isTorn(ok), L"negative control: consistent record is not torn");
+				Record badTier = ok;
+				badTier.tier = static_cast<int8_t>((42 + 1) & 0x7Fu);
+				Assert::IsTrue(isTorn(badTier), L"negative control: mismatched tier is flagged as torn");
+				Record badTime = ok;
+				badTime.timeUs = ok.timeUs + 3;
+				Assert::IsTrue(isTorn(badTime), L"negative control: mismatched timeUs is flagged as torn");
+			}
+
 			HeldState h;
+			// Seed initial valid record (seq = 1) before launching reader so the startup barrier verifies a real read.
+			{
+				Record seed;
+				seed.seq = 1;
+				seed.tier = 1;
+				seed.timeUs = 3;
+				h.Publish(seed);
+			}
+			std::atomic<bool> ready{ false };
 			std::atomic<bool> stop{ false };
+			std::atomic<int> reads{ 0 };
 			std::atomic<int> torn{ 0 };
-			std::thread reader([&] {
-				while (!stop.load())
+			struct ScopedThreadJoin
+			{
+				std::atomic<bool>& stopFlag;
+				std::thread t;
+				~ScopedThreadJoin()
+				{
+					stopFlag.store(true, std::memory_order_release);
+					if (t.joinable())
+						t.join();
+				}
+			} reader{ stop, std::thread([&] {
+				while (!stop.load(std::memory_order_acquire))
 				{
 					Record r;
-					if (h.ReadLatest(0, r) && (static_cast<uint64_t>(r.tier) != (r.seq & 0x7Fu) || r.timeUs != static_cast<int64_t>(r.seq) * 3))
-						torn++;
+					if (h.ReadLatest(0, r))
+					{
+						if (isTorn(r))
+							torn.fetch_add(1, std::memory_order_relaxed);
+						reads.fetch_add(1, std::memory_order_relaxed);
+						ready.store(true, std::memory_order_release);
+					}
 				}
-			});
-			for (uint64_t s = 1; s <= 20000; ++s)
+			}) };
+			while (!ready.load(std::memory_order_acquire))
+				std::this_thread::yield();
+			uint64_t published = 1;
+			for (uint64_t s = 2; s <= 20000 || (reads.load(std::memory_order_relaxed) < 64 && s <= 200000); ++s)
 			{
 				Record r;
 				r.seq = s;
 				r.tier = static_cast<int8_t>(s & 0x7Fu);
 				r.timeUs = static_cast<int64_t>(s) * 3;
 				h.Publish(r);
+				published = s;
 			}
-			stop = true;
-			reader.join();
+			stop.store(true, std::memory_order_release);
+			reader.t.join();
+			Assert::IsTrue(reads.load() >= 64, L"reader must observe at least 64 concurrent records");
 			Assert::AreEqual(0, torn.load());
-			Assert::AreEqual(20000ull, h.Serial());
+			Assert::AreEqual(published, h.Serial());
 		}
 	};
 
@@ -829,6 +879,228 @@ namespace Tests
 			Assert::IsFalse(declined.usedBandMemo, L"non-zero tile origin without frame dims refuses kBandMemo rather than aliasing (0,0)");
 			Assert::IsFalse(declined.bandMemoFallback.empty(), L"declined tile records visible fallback reason");
 			Assert::AreEqual(refB.sigma, declined.sigma, 1e-3, L"fallback sigma still matches Tile B reference");
+		}
+
+		// AUD02-G09: Post-cut stale pre-cut P14g bitDepthOrigin rejection (lastCutSeq_), kFlagShadow isolation, and fade/blank freeze.
+		BEGIN_TEST_METHOD_ATTRIBUTE(PipelineRejectsPreCutStaleBitDepthOriginIsolatesShadowAndFreezesOnFadeOrBlank)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PipelineRejectsPreCutStaleBitDepthOriginIsolatesShadowAndFreezesOnFadeOrBlank)
+		{
+			using namespace SourceIdentity;
+			using Forensics::BitDepthOrigin;
+
+			SourceGeometry::HeldState geo;
+			Pipeline pipe;
+			struct ScopedUnbind
+			{
+				Pipeline* p;
+				~ScopedUnbind() { if (p) p->SetGeometrySource(nullptr); }
+			} unbind{ &pipe };
+
+			pipe.SetConsensusOn(true);
+			pipe.SetGeometrySource(&geo);
+
+			auto makeGeo = [](uint64_t evalSeq, int64_t evalTimeUs, uint16_t flags) {
+				SourceGeometry::Record g;
+				g.evalSeq = evalSeq;
+				g.evalTimeUs = evalTimeUs;
+				g.maxAgeUs = 20000000;
+				g.streamKey = 1u;
+				g.flags = flags;
+				g.bitDepthOrigin = static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep);
+				g.quantStepCodes = 4.01f;
+				g.effectiveBits = 8.0f;
+				return g;
+			};
+
+			auto makeIn = [](uint64_t seq, int64_t timeUs, bool cut, bool fade, bool blank) {
+				FrameInput in;
+				in.seq = seq;
+				in.timeUs = timeUs;
+				in.streamKey = 1u;
+				in.deliveredRatio = 1.0;
+				in.apl = 0.4;
+				in.cut = cut;
+				in.fade = fade;
+				in.blank = blank;
+				in.classical.reading = true;
+				in.classical.bitrateQuality = 0.95;
+				in.classical.declaredRatio = 1.0;
+				in.classical.confidence = 0.9;
+				in.effectiveBits = 10.0f;
+				in.quantStepCodes = 1.0f;
+				in.bitDepthOrigin = 0u;
+				return in;
+			};
+
+			// 1. Pre-cut evalSeq = 10 adopted on seq = 11 (cut = false).
+			geo.Publish(makeGeo(10u, 5000000, 0u));
+			const Record r11 = pipe.Push(makeIn(11u, 5500000, false, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), r11.bitDepthOrigin,
+				L"pre-cut P14g EightBitMsbRep is adopted before any cut");
+			Assert::AreEqual(4.01f, r11.quantStepCodes, 1e-4f);
+			Assert::AreEqual(8.0f, r11.effectiveBits, 1e-4f);
+
+			// 2. Cut at seq = 12 sets lastCutSeq_ = 12 > evalSeq (10) while still within maxAgeUs -> rejects stale 8-bit forensics.
+			const Record r12 = pipe.Push(makeIn(12u, 6000000, true, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::NativeContainer), r12.bitDepthOrigin,
+				L"post-cut frame rejects pre-cut P14g bitDepthOrigin via lastCutSeq_");
+			Assert::AreEqual(1.0f, r12.quantStepCodes, 1e-4f);
+
+			// 3. Post-cut evalSeq = 13 arrives -> adopted cleanly.
+			geo.Publish(makeGeo(13u, 6500000, 0u));
+			const Record r13 = pipe.Push(makeIn(13u, 6500000, false, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), r13.bitDepthOrigin,
+				L"post-cut P14g evalSeq >= lastCutSeq_ is adopted");
+			Assert::AreEqual(4.01f, r13.quantStepCodes, 1e-4f);
+
+			// 4. kFlagShadow isolation: rejected when !shadow_, accepted when SetShadow(true).
+			geo.Publish(makeGeo(14u, 7000000, SourceGeometry::kFlagShadow));
+			pipe.SetShadow(false);
+			const Record r14 = pipe.Push(makeIn(14u, 7000000, false, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::NativeContainer), r14.bitDepthOrigin,
+				L"non-shadow pipeline rejects kFlagShadow P14g bitDepthOrigin");
+			Assert::AreEqual(1.0f, r14.quantStepCodes, 1e-4f);
+
+			pipe.SetShadow(true);
+			const Record r15 = pipe.Push(makeIn(15u, 7500000, false, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), r15.bitDepthOrigin,
+				L"shadow pipeline accepts kFlagShadow P14g bitDepthOrigin");
+			Assert::AreEqual(4.01f, r15.quantStepCodes, 1e-4f);
+
+			// 5. Fade and blank freeze: block P14g bitDepthOrigin adoption, while normal frame adopts it.
+			pipe.SetShadow(false);
+			geo.Publish(makeGeo(16u, 8000000, 0u));
+			const Record rFade = pipe.Push(makeIn(16u, 8000000, false, true, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::NativeContainer), rFade.bitDepthOrigin,
+				L"fade frame freezes P14g bitDepthOrigin adoption");
+			Assert::AreEqual(1.0f, rFade.quantStepCodes, 1e-4f);
+
+			const Record rBlank = pipe.Push(makeIn(17u, 8500000, false, false, true));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::NativeContainer), rBlank.bitDepthOrigin,
+				L"blank frame freezes P14g bitDepthOrigin adoption");
+			Assert::AreEqual(1.0f, rBlank.quantStepCodes, 1e-4f);
+
+			const Record rNorm = pipe.Push(makeIn(18u, 9000000, false, false, false));
+			Assert::AreEqual(static_cast<uint8_t>(BitDepthOrigin::EightBitMsbRep), rNorm.bitDepthOrigin,
+				L"negative control: non-fade non-blank frame adopts P14g bitDepthOrigin");
+			Assert::AreEqual(4.01f, rNorm.quantStepCodes, 1e-4f);
+		}
+
+		// AUD02-G24: TryAcquireTileBands rejects out-of-bounds TileOrigin (incl. UINT32_MAX overflow) with 0 OwnerFill calls
+		// and falls back bit-exactly to U2 when sigma = 1.0 succeeds but sigma = 2.0 declines.
+		BEGIN_TEST_METHOD_ATTRIBUTE(TryAcquireTileBandsRejectsOutOfBoundsAndOverflowAndFallsBackOnPartialSigmaDecline)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TryAcquireTileBandsRejectsOutOfBoundsAndOverflowAndFallsBackOnPartialSigmaDecline)
+		{
+			namespace BM = VpUnit::BandMemo;
+			using namespace SourceIdentity;
+			using Reg = VpSkeleton::SkeletonMemo::Registration;
+
+			const int T = 64;
+			const std::vector<float> tile = SidSynth::NoisyTile(T, 3.0, 4242u);
+			const FrameQuality::TileNoise ref = FrameQuality::MeasureNoise(tile.data(), T);
+			Assert::IsTrue(ref.valid, L"fixture: U2 reference noise measurement is valid");
+
+			// 1. Out-of-bounds TileOrigin and UINT32_MAX overflow: 0 OwnerFill calls, exact fallback string, bit-exact U2 fallback.
+			VpSkeleton::SkeletonMemo oobMemo;
+			oobMemo.SetRenderThread(std::this_thread::get_id());
+			std::atomic<uint64_t> oobFillCalls{ 0u };
+			using VK = VpSkeleton::VariantKey;
+			const uint32_t kBandMemoAxes = uint32_t(VK::kAxisPlane) | uint32_t(VK::kAxisSize) | uint32_t(VK::kAxisScale)
+				| uint32_t(VK::kAxisSigma) | uint32_t(VK::kAxisStage) | uint32_t(VK::kAxisCrop)
+				| uint32_t(VK::kAxisParam0) | uint32_t(VK::kAxisParam1);
+			VpSkeleton::OwnerFill countingFill;
+			countingFill.variantAxes = kBandMemoAxes;
+			countingFill.frameScoped = true;
+			countingFill.renderThreadOnly = false;
+			countingFill.fill = [&oobFillCalls](const VpSkeleton::OwnerFillRequest&, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput&) {
+				oobFillCalls.fetch_add(1u);
+				return false;
+			};
+			Assert::IsTrue(oobMemo.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Cpu,
+				Vpv::GrainBand::kBandMemoUnit, std::move(countingFill)) == Reg::Registered);
+
+			const FrameQuality::TileOrigin oob{ 1900u, 1040u, 1920u, 1080u };
+			const FrameQuality::TileNoise rOob = FrameQuality::MeasureNoise(tile.data(), T, &oobMemo, 101u, oob);
+			Assert::IsTrue(rOob.valid);
+			Assert::IsFalse(rOob.usedBandMemo);
+			Assert::AreEqual(std::string("tile rect outside full-frame dimensions"), rOob.bandMemoFallback);
+			Assert::AreEqual(uint64_t(0), oobFillCalls.load(), L"out-of-bounds TileOrigin must not invoke OwnerFill");
+			Assert::AreEqual(ref.sigma, rOob.sigma, 0.0, L"out-of-bounds fallback sigma is bit-exact to U2");
+			Assert::AreEqual(ref.coverage, rOob.coverage, 0.0, L"out-of-bounds fallback coverage is bit-exact to U2");
+
+			const FrameQuality::TileOrigin overflow{ (std::numeric_limits<uint32_t>::max)() - 16u, 0u, 1920u, 1080u };
+			const FrameQuality::TileNoise rOv = FrameQuality::MeasureNoise(tile.data(), T, &oobMemo, 102u, overflow);
+			Assert::IsTrue(rOv.valid);
+			Assert::IsFalse(rOv.usedBandMemo);
+			Assert::AreEqual(std::string("tile rect outside full-frame dimensions"), rOv.bandMemoFallback);
+			Assert::AreEqual(uint64_t(0), oobFillCalls.load(), L"UINT32_MAX overflow TileOrigin must not invoke OwnerFill");
+			Assert::AreEqual(ref.sigma, rOv.sigma, 0.0, L"overflow fallback sigma is bit-exact to U2");
+			Assert::AreEqual(ref.coverage, rOv.coverage, 0.0, L"overflow fallback coverage is bit-exact to U2");
+
+			// 2. Partial decline: sigmaPx == 1.0 succeeds while sigmaPx == 2.0 declines -> bit-exact fallback to U2.
+			std::vector<float> blurred1, blurred2;
+			const std::vector<float> t1 = VpUnit::BandFromBase::Taps<float>(1.0, 3.0, false, 0.0);
+			const std::vector<float> t2 = VpUnit::BandFromBase::Taps<float>(2.0, 3.0, false, 0.0);
+			VpUnit::BandFromBase::BlurTaps<float>(tile, blurred1, T, T, t1, VpUnit::BandFromBase::EdgeMode::Reflect);
+			VpUnit::BandFromBase::BlurTaps<float>(tile, blurred2, T, T, t2, VpUnit::BandFromBase::EdgeMode::Reflect);
+
+			auto runPartial = [&](bool allowSigma2, uint64_t& outSig1Calls, uint64_t& outSig2Calls) {
+				VpSkeleton::SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+				std::atomic<uint64_t> c1{ 0u }, c2{ 0u };
+				VpSkeleton::OwnerFill f;
+				f.variantAxes = kBandMemoAxes;
+				f.frameScoped = true;
+				f.renderThreadOnly = false;
+				f.fill = [&, allowSigma2](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+					if (req.variant.sigmaMilli == 1000u)
+					{
+						c1.fetch_add(1u);
+						out.bytes.resize(blurred1.size() * sizeof(float));
+						std::memcpy(out.bytes.data(), blurred1.data(), out.bytes.size());
+						return true;
+					}
+					if (req.variant.sigmaMilli == 2000u)
+					{
+						c2.fetch_add(1u);
+						if (!allowSigma2)
+							return false;
+						out.bytes.resize(blurred2.size() * sizeof(float));
+						std::memcpy(out.bytes.data(), blurred2.data(), out.bytes.size());
+						return true;
+					}
+					return false;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(VpSkeleton::kBandMemo, VpSkeleton::AcquireForm::Cpu,
+					Vpv::GrainBand::kBandMemoUnit, std::move(f)) == Reg::Registered);
+				const FrameQuality::TileNoise res = FrameQuality::MeasureNoise(tile.data(), T, &m, 103u);
+				outSig1Calls = c1.load();
+				outSig2Calls = c2.load();
+				return res;
+			};
+
+			uint64_t s1Decl = 0, s2Decl = 0;
+			const FrameQuality::TileNoise rPartial = runPartial(false, s1Decl, s2Decl);
+			Assert::AreEqual(uint64_t(1), s1Decl, L"sigma=1.0 fill ran once");
+			Assert::AreEqual(uint64_t(1), s2Decl, L"sigma=2.0 fill ran once and declined");
+			Assert::IsTrue(rPartial.valid);
+			Assert::IsFalse(rPartial.usedBandMemo, L"partial sigma=2.0 decline must report usedBandMemo == false");
+			Assert::IsFalse(rPartial.bandMemoFallback.empty(), L"partial decline must record visible fallback reason");
+			Assert::AreEqual(ref.sigma, rPartial.sigma, 0.0, L"partial decline falls back bit-exactly to U2 sigma");
+			Assert::AreEqual(ref.coverage, rPartial.coverage, 0.0, L"partial decline falls back bit-exactly to U2 coverage");
+
+			// Positive control: both sigmas succeed -> usedBandMemo == true.
+			uint64_t s1Ok = 0, s2Ok = 0;
+			const FrameQuality::TileNoise rBoth = runPartial(true, s1Ok, s2Ok);
+			Assert::AreEqual(uint64_t(1), s1Ok);
+			Assert::AreEqual(uint64_t(1), s2Ok);
+			Assert::IsTrue(rBoth.valid && rBoth.usedBandMemo && rBoth.bandMemoFallback.empty(),
+				L"positive control: both sigmas succeeding sets usedBandMemo == true");
+			Assert::AreEqual(ref.sigma, rBoth.sigma, 1e-3);
 		}
 	};
 }

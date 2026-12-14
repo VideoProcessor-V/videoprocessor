@@ -273,6 +273,11 @@ namespace VideoProcessorTest
 			fakeCurrentChroma.params.h = 540;
 			fakeQueuedChroma.params.w = 960;
 			fakeQueuedChroma.params.h = 540;
+			struct ForgetHostGuard
+			{
+				const void* h;
+				~ForgetHostGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forgetGuard{ &hostTag };
 
 			auto currentFacts = std::make_shared<Vpv::Capture::SourcePlaneSet>();
 			currentFacts->seq = 10;
@@ -355,15 +360,16 @@ namespace VideoProcessorTest
 			Assert::IsTrue(reg == VpSkeleton::SkeletonMemo::Registration::Registered);
 			memo.OnSeal(10);
 
-			// Current frame (seq = 10): plane 2 is already in currentFacts->tex[1]; zero extra VariantKey{plane=2} calls.
+			// Current frame (seq = 10): AcquireSourceSet queries VariantKey{plane=2} first (declined since seq != 11),
+			// then falls back to default plane=0 and reads plane 2 from currentFacts->tex[1].
 			const VpRebase::RebasedPlanes::SourceSetRef cur =
 				VpRebase::RebasedPlanes::AcquireSourceSet(memo, &hostTag, 10, 0, 2, 0, 0);
 			Assert::IsTrue(cur.first == &fakeCurrentChroma);
 			Assert::IsTrue(cur.why.empty());
+			Assert::AreEqual(1, plane2Calls);
 			Assert::AreEqual(1, plane0Calls);
-			Assert::AreEqual(0, plane2Calls);
 
-			// Queued ahead frame (seq = 11): plane=0 facts carry luma only; bridge queries VariantKey{plane=2} and gets fakeQueuedChroma.
+			// Queued ahead frame (seq = 11): AcquireSourceSet queries VariantKey{plane=2} directly and gets fakeQueuedChroma without falling back.
 			const VpRebase::RebasedPlanes::SourceSetRef ahead =
 				VpRebase::RebasedPlanes::AcquireSourceSet(memo, &hostTag, 11, 0, 2, 0, 0);
 			Assert::IsTrue(ahead.first == &fakeQueuedChroma);
@@ -371,7 +377,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(-0.5f, ahead.facts->shiftX[1], 1e-6f);
 			Assert::AreEqual(0.0f, ahead.facts->shiftY[1], 1e-6f);
 			Assert::IsTrue(ahead.why.empty());
-			Assert::AreEqual(1, plane2Calls);
+			Assert::AreEqual(2, plane2Calls);
+			Assert::AreEqual(1, plane0Calls);
 
 			// Negative control (seq = 12): P13 declines VariantKey{plane=2} visibly when chroma-ahead was not built.
 			const VpRebase::RebasedPlanes::SourceSetRef declined =
@@ -390,8 +397,10 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuCaptureUnpackTwoPlaneFormatsMatchIndependentIntegerOracleBothRoutes)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
 			pl_gpu gpu = fixture.Gpu();
 			GpuCaptureUnpack unpack(fixture.Log(), gpu);
 			unpack.SetHostReadableForTest(true);
@@ -478,7 +487,26 @@ namespace VideoProcessorTest
 						}
 					}
 
-					pl_tex planes[2] = { nullptr, nullptr };
+					struct PlTexGuard
+					{
+						pl_gpu g = nullptr;
+						pl_tex tex = nullptr;
+						~PlTexGuard() { if (g && tex) pl_tex_destroy(g, &tex); }
+					};
+					struct PlTexPairGuard
+					{
+						pl_gpu g = nullptr;
+						pl_tex tex[2] = { nullptr, nullptr };
+						~PlTexPairGuard()
+						{
+							if (g)
+							{
+								pl_tex_destroy(g, &tex[0]);
+								pl_tex_destroy(g, &tex[1]);
+							}
+						}
+					} planesGuard{ gpu };
+					pl_tex (&planes)[2] = planesGuard.tex;
 					auto verifyPlanes = [&]() {
 						Assert::IsNotNull(planes[0]);
 						Assert::IsNotNull(planes[1]);
@@ -516,24 +544,21 @@ namespace VideoProcessorTest
 					ep.format = rgba8;
 					ep.sampleable = true;
 					ep.host_writable = true;
-					pl_tex early = pl_tex_create(gpu, &ep);
-					Assert::IsNotNull(early);
+					PlTexGuard earlyGuard{ gpu, pl_tex_create(gpu, &ep) };
+					Assert::IsNotNull(earlyGuard.tex);
 
 					pl_tex_transfer_params up{};
-					up.tex = early;
+					up.tex = earlyGuard.tex;
 					up.ptr = raw.data();
 					up.row_pitch = rowBytes;
 					Assert::IsTrue(pl_tex_upload(gpu, &up));
 
-					Assert::IsTrue(unpack.Unpack(c.enc, nullptr, rowBytes, w, h, planes, early),
+					Assert::IsTrue(unpack.Unpack(c.enc, nullptr, rowBytes, w, h, planes, earlyGuard.tex),
 						ExtendedRangeGpuProbe::ToWide(unpack.Error()).c_str());
 					verifyPlanes();
-
-					pl_tex_destroy(gpu, &early);
-					pl_tex_destroy(gpu, &planes[0]);
-					pl_tex_destroy(gpu, &planes[1]);
 				}
 			}
+			AssertCleanLibplaceboLog(plLog);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(GpuCaptureUnpackRejectsMismatchedEarlyUploadRowsAndUnalignedStride)
@@ -541,12 +566,33 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuCaptureUnpackRejectsMismatchedEarlyUploadRowsAndUnalignedStride)
 		{
+			std::string plLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create libplacebo WARP test device");
+			fixture.CaptureLog(&plLog);
 			pl_gpu gpu = fixture.Gpu();
 			GpuCaptureUnpack unpack(fixture.Log(), gpu);
 
-			pl_tex planes[2] = { nullptr, nullptr };
+			struct PlTexGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				~PlTexGuard() { if (g && tex) pl_tex_destroy(g, &tex); }
+			};
+			struct PlTexPairGuard
+			{
+				pl_gpu g = nullptr;
+				pl_tex tex[2] = { nullptr, nullptr };
+				~PlTexPairGuard()
+				{
+					if (g)
+					{
+						pl_tex_destroy(g, &tex[0]);
+						pl_tex_destroy(g, &tex[1]);
+					}
+				}
+			} planesGuard{ gpu };
+			pl_tex (&planes)[2] = planesGuard.tex;
 			std::vector<uint8_t> raw(256u * 96u, 0u);
 
 			// 1. Odd height on 4:2:0 P010 is rejected with a visible error.
@@ -566,15 +612,12 @@ namespace VideoProcessorTest
 			ep.format = rgba8;
 			ep.sampleable = true;
 			ep.host_writable = true;
-			pl_tex shortEarly = pl_tex_create(gpu, &ep);
-			Assert::IsNotNull(shortEarly);
+			PlTexGuard shortEarlyGuard{ gpu, pl_tex_create(gpu, &ep) };
+			Assert::IsNotNull(shortEarlyGuard.tex);
 
-			Assert::IsFalse(unpack.Unpack(VideoFrameEncoding::P010, nullptr, 128u, 64, 36, planes, shortEarly));
+			Assert::IsFalse(unpack.Unpack(VideoFrameEncoding::P010, nullptr, 128u, 64, 36, planes, shortEarlyGuard.tex));
 			Assert::IsTrue(unpack.Error().find("the uploaded frame's size differs") != std::string::npos);
-
-			pl_tex_destroy(gpu, &shortEarly);
-			pl_tex_destroy(gpu, &planes[0]);
-			pl_tex_destroy(gpu, &planes[1]);
+			AssertCleanLibplaceboLog(plLog);
 		}
 	};
 }

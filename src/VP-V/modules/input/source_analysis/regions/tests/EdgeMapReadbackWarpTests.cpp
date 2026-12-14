@@ -523,9 +523,21 @@ namespace VideoProcessorTest
 			};
 
 			int hostTag = 0;
-			HubGuard hubGuard(&hostTag);
 			LocalOwnerDevice ownerDev(gpu, disp.dp);
 			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			HubGuard hubGuard(&hostTag);
+			struct MemoGpuSpotGuard
+			{
+				std::shared_ptr<SkeletonMemo> m;
+				~MemoGpuSpotGuard()
+				{
+					if (m)
+					{
+						m->ReleaseGpuSpots();
+						m->SetGpuDevice(nullptr);
+					}
+				}
+			} spotGuard{ memo };
 			memo->SetHost(&hostTag);
 			memo->SetRenderThread(std::this_thread::get_id());
 			memo->SetGpuDispatcherPresent(true);
@@ -779,6 +791,343 @@ namespace VideoProcessorTest
 				L"REG-05 negative control: epoch=2 failure on seq=7 does not leak into epoch=3");
 			rbEpoch.SetDemand(false);
 			edgeMod.SetCpuDemand(&hostTag, false, demandPtr);
+		}
+
+		// AUD02-G27: Full-range EdgeMapFill scales (sum2, sum4) by (valScale^2, valScale^4) across 8/10/12-bit
+		// vs limited range (1.3638x higher sum4/sum2 at 10-bit), and armed DeferredCopies holds outPending until Flush().
+		BEGIN_TEST_METHOD_ATTRIBUTE(FullRangeEdgeMapFillScalesValScaleAcrossBitDepthsAndHonorsDeferredCopies)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(FullRangeEdgeMapFillScalesValScaleAcrossBitDepthsAndHonorsDeferredCopies)
+		{
+			using namespace VpSkeleton;
+			using namespace Vpv::Regions;
+
+			std::string plLog;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"WARP libplacebo GPU fixture");
+			fixture.CaptureLog(&plLog);
+			pl_gpu gpu = fixture.Gpu();
+			pl_log log = fixture.Log();
+
+			struct ScopedDispatch
+			{
+				pl_dispatch dp = nullptr;
+				explicit ScopedDispatch(pl_dispatch d) : dp(d) {}
+				~ScopedDispatch() { if (dp) pl_dispatch_destroy(&dp); }
+			} disp(pl_dispatch_create(log, gpu));
+			Assert::IsNotNull(disp.dp, L"pl_dispatch created");
+
+			struct LocalOwnerDevice final : IOwnerGpuDevice
+			{
+				pl_gpu g = nullptr;
+				pl_dispatch d = nullptr;
+				LocalOwnerDevice(pl_gpu gpuIn, pl_dispatch dpIn) : g(gpuIn), d(dpIn) {}
+				void* OwnerGpu() const override { return const_cast<void*>(static_cast<const void*>(g)); }
+				void* OwnerDispatch() const override { return d; }
+				uint64_t OwnerMaxSharedMemory() const override { return g ? g->glsl.max_shmem_size : 0u; }
+				bool CreateOwnerTexture(const TexShape& shape, GpuMemoHandle& out, std::string& why) override
+				{
+					const int comps = shape.fmt == TexFormat::RG32F ? 2 : (shape.fmt == TexFormat::RGBA32F ? 4 : 1);
+					pl_fmt fmt = pl_find_fmt(g, PL_FMT_FLOAT, comps, 32, 32,
+						static_cast<enum pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_STORABLE));
+					if (!fmt)
+					{
+						why = "no float format";
+						return false;
+					}
+					pl_tex_params tp{};
+					tp.w = static_cast<int>(shape.w);
+					tp.h = static_cast<int>(shape.h);
+					tp.format = fmt;
+					tp.sampleable = true;
+					tp.storable = true;
+					tp.blit_src = true;
+					pl_tex tex = pl_tex_create(g, &tp);
+					if (!tex)
+					{
+						why = "pl_tex_create failed";
+						return false;
+					}
+					pl_gpu gpuCap = g;
+					out.resource = const_cast<void*>(static_cast<const void*>(tex));
+					out.width = shape.w;
+					out.height = shape.h;
+					out.format = static_cast<uint32_t>(shape.fmt);
+					out.bytes = ShapeBytes(shape);
+					out.keepAlive = std::shared_ptr<void>(out.resource, [gpuCap](void* p) {
+						pl_tex t = static_cast<pl_tex>(p);
+						if (gpuCap && t)
+							pl_tex_destroy(gpuCap, &t);
+					});
+					return true;
+				}
+			};
+
+			struct LocalDemandModule final : Vpv::Hub::ISkeletonModule, Vpv::Skeleton::IExternalDemand
+			{
+				std::shared_ptr<SkeletonMemo> memo;
+				const void* expectedHost = nullptr;
+				pl_gpu hostGpu = nullptr;
+				const char* Name() const override { return "test.aud02_g27.edgemap_demand"; }
+				void* Query(const char* id) override
+				{
+					return (id != nullptr && std::string(id) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<Vpv::Skeleton::IExternalDemand*>(this) : nullptr;
+				}
+				void SetExternalDemand(const void*, const void*, const std::vector<ConsumerDecl>&,
+					const std::vector<ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* host, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (host == expectedHost && memo)
+					{
+						fm.memo = memo;
+						fm.host = host;
+						fm.seq = seq;
+						fm.gpu = hostGpu;
+					}
+					return fm;
+				}
+				SkeletonMemo::Registration RegisterOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->RegisterOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::NotInCatalog;
+				}
+				SkeletonMemo::Registration ReplaceOwnerFill(ProductId id, AcquireForm form,
+					const std::string& unit, OwnerFill fill) override
+				{
+					return memo ? memo->ReplaceOwnerFill(id, form, unit, std::move(fill))
+						: SkeletonMemo::Registration::NotInCatalog;
+				}
+				bool UnregisterOwnerFill(ProductId id, AcquireForm form, const std::string& unit) override
+				{
+					return memo && memo->UnregisterOwnerFill(id, form, unit);
+				}
+			};
+
+			struct HubGuard
+			{
+				const void* host = nullptr;
+				explicit HubGuard(const void* h) : host(h) { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
+				~HubGuard()
+				{
+					if (host)
+						Vpv::Capture::SourcePlanes::Forget(host);
+					Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				}
+			};
+
+			struct MemoGpuSpotGuard
+			{
+				std::shared_ptr<SkeletonMemo> m;
+				~MemoGpuSpotGuard()
+				{
+					if (m)
+					{
+						m->ReleaseGpuSpots();
+						m->SetGpuDevice(nullptr);
+					}
+				}
+			};
+
+			struct DeferredFlushGuard
+			{
+				~DeferredFlushGuard()
+				{
+					if (LedDrive::DeferredCopies::ForThisThread().Armed() || LedDrive::DeferredCopies::ForThisThread().Pending() > 0u)
+						LedDrive::DeferredCopies::ForThisThread().Flush();
+				}
+			};
+
+			struct CpuDemandGuard
+			{
+				EdgeMapModule* mod = nullptr;
+				const void* host = nullptr;
+				Vpv::Skeleton::IExternalDemand* demand = nullptr;
+				~CpuDemandGuard()
+				{
+					if (mod && host)
+						mod->SetCpuDemand(host, false, demand);
+				}
+			};
+
+			int hostTag = 0;
+			LocalOwnerDevice ownerDev(gpu, disp.dp);
+			std::shared_ptr<SkeletonMemo> memo = std::make_shared<SkeletonMemo>();
+			HubGuard hubGuard(&hostTag);
+			MemoGpuSpotGuard spotGuard{ memo };
+
+			memo->SetHost(&hostTag);
+			memo->SetRenderThread(std::this_thread::get_id());
+			memo->SetGpuDispatcherPresent(true);
+			memo->SetGpuBudget(true, uint64_t(1) << 26);
+			memo->SetGpuDevice(&ownerDev);
+			Assert::IsTrue(memo->RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu,
+				Vpv::Capture::SourcePlanes::kUnit, Vpv::Capture::SourcePlanes::MakeOwnerFill())
+				== SkeletonMemo::Registration::Registered);
+
+			std::unique_ptr<LocalDemandModule> demandMod(new LocalDemandModule());
+			demandMod->memo = memo;
+			demandMod->expectedHost = &hostTag;
+			demandMod->hostGpu = gpu;
+			LocalDemandModule* demandPtr = demandMod.get();
+			Vpv::Hub::ExtensionHub::Instance().AddModule(std::move(demandMod));
+
+			EdgeMapModule edgeMod;
+			CpuDemandGuard cpuDemandGuard{ &edgeMod, &hostTag, demandPtr };
+			DeferredFlushGuard deferredGuard;
+			RendererExtension::LifecycleFacts gpuCreated{};
+			gpuCreated.host = &hostTag;
+			gpuCreated.kind = RendererExtension::Lifecycle::GpuCreated;
+			gpuCreated.gpu = gpu;
+			edgeMod.OnLifecycle(gpuCreated);
+			edgeMod.SetCpuDemand(&hostTag, true, demandPtr);
+			EdgeMapCpuReadback* rb = edgeMod.ReadbackFor(&hostTag);
+			Assert::IsNotNull(rb);
+
+			constexpr int kW = 64, kH = 48;
+			pl_fmt r16Fmt = pl_find_named_fmt(gpu, "r16");
+			Assert::IsNotNull(r16Fmt);
+			const FocusMap::Geometry geom = FocusMap::Geometry::Make(kW, kH);
+			uint64_t seq = 1u;
+
+			auto measureEdge = [&](int bits, bool fullRange, float& outSum2, float& outSum4) {
+				const int shift = 16 - bits;
+				const uint16_t lo = static_cast<uint16_t>((bits == 8 ? 40u : bits == 10 ? 160u : 640u) << shift);
+				const uint16_t hi = static_cast<uint16_t>((bits == 8 ? 200u : bits == 10 ? 800u : 3200u) << shift);
+				std::vector<uint16_t> raw(size_t(kW) * size_t(kH), lo);
+				for (int y = 0; y < kH; ++y)
+					for (int x = kW / 2; x < kW; ++x)
+						raw[size_t(y) * size_t(kW) + size_t(x)] = hi;
+				pl_tex_params tp{};
+				tp.w = kW;
+				tp.h = kH;
+				tp.format = r16Fmt;
+				tp.sampleable = true;
+				tp.initial_data = raw.data();
+				ScopedPlTex tex(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(tex.tex);
+
+				pl_frame frame{};
+				frame.num_planes = 1;
+				frame.planes[0].texture = tex.tex;
+				frame.planes[0].components = 1;
+				frame.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				frame.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				frame.repr.levels = fullRange ? PL_COLOR_LEVELS_FULL : PL_COLOR_LEVELS_LIMITED;
+				frame.repr.bits.sample_depth = 16;
+				frame.repr.bits.color_depth = bits;
+				frame.repr.bits.bit_shift = shift;
+				frame.color = pl_color_space_bt709;
+
+				const uint64_t s = seq++;
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&hostTag, s, 1, frame));
+				RendererExtension::FrameContext fc{};
+				fc.host = &hostTag;
+				fc.phase = RendererExtension::FramePhase::Entrance;
+				fc.seq = s;
+				fc.image = &frame;
+				edgeMod.OnFrame(fc);
+
+				bool ready = false;
+				for (int ms = 0; ms < 2000; ++ms)
+				{
+					rb->Poll();
+					if (rb->HasReady(s)) { ready = true; break; }
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsTrue(ready, L"EdgeMap readback ready");
+				std::vector<uint8_t> bytes;
+				bool pending = false;
+				std::string why;
+				Assert::IsTrue(rb->PollAndTake(s, bytes, pending, why));
+				std::vector<float> s2, s4;
+				Assert::IsTrue(FocusMap::UnpackEdgeBlockSums(geom, bytes.data(), bytes.size(), s2, s4));
+				const size_t edgeBlk = static_cast<size_t>(kW / 2 / geom.block);
+				outSum2 = s2[edgeBlk];
+				outSum4 = s4[edgeBlk];
+				memo->OnSeal(s + 1u);
+			};
+
+			for (int bits : { 8, 10, 12 })
+			{
+				float limS2 = 0.0f, limS4 = 0.0f, fullS2 = 0.0f, fullS4 = 0.0f;
+				measureEdge(bits, false, limS2, limS4);
+				measureEdge(bits, true, fullS2, fullS4);
+				Assert::IsTrue(limS2 > 1e4f && limS4 > 1e6f, L"step edge produces strong positive sums");
+				const double rawSpan10 = static_cast<double>((1 << bits) - 1) * std::ldexp(1.0, 10 - bits);
+				const double valScale = 876.0 / rawSpan10;
+				const double r2 = double(fullS2) / double(limS2);
+				const double r4 = double(fullS4) / double(limS4);
+				Assert::AreEqual(valScale * valScale, r2, 1e-2, L"fullRange sum2 scales by valScale^2");
+				Assert::AreEqual(valScale * valScale * valScale * valScale, r4, 1e-2, L"fullRange sum4 scales by valScale^4");
+				if (bits == 10)
+				{
+					const double peakRatio = (double(limS4) / double(limS2)) / (double(fullS4) / double(fullS2));
+					Assert::AreEqual(1.0 / (valScale * valScale), peakRatio, 1e-2, L"10-bit limited peak is ~1.3638x full-range peak");
+				}
+			}
+
+			// Armed DeferredCopies holds outPending == true until Flush().
+			{
+				std::vector<uint16_t> rawDef(size_t(kW) * size_t(kH), static_cast<uint16_t>(400u << 6));
+				pl_tex_params tpDef{};
+				tpDef.w = kW;
+				tpDef.h = kH;
+				tpDef.format = r16Fmt;
+				tpDef.sampleable = true;
+				tpDef.initial_data = rawDef.data();
+				ScopedPlTex texDef(gpu, pl_tex_create(gpu, &tpDef));
+				Assert::IsNotNull(texDef.tex);
+				DeferredFlushGuard innerDeferredGuard;
+				pl_frame frameDef{};
+				frameDef.num_planes = 1;
+				frameDef.planes[0].texture = texDef.tex;
+				frameDef.planes[0].components = 1;
+				frameDef.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+				frameDef.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				frameDef.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				frameDef.repr.bits.sample_depth = 16;
+				frameDef.repr.bits.color_depth = 10;
+				frameDef.repr.bits.bit_shift = 6;
+				frameDef.color = pl_color_space_bt709;
+
+				const uint64_t defSeq = seq++;
+				Vpv::Capture::SourcePlanes::BeginFrame(&hostTag);
+				Assert::IsTrue(Vpv::Capture::SourcePlanes::OfferFrame(&hostTag, defSeq, 1, frameDef));
+				LedDrive::DeferredCopies::ForThisThread().Arm();
+				RendererExtension::FrameContext fcDef{};
+				fcDef.host = &hostTag;
+				fcDef.phase = RendererExtension::FramePhase::Entrance;
+				fcDef.seq = defSeq;
+				fcDef.image = &frameDef;
+				edgeMod.OnFrame(fcDef);
+
+				Assert::IsTrue(LedDrive::DeferredCopies::ForThisThread().Pending() >= 1u,
+					L"armed DeferredCopies queues EdgeMap native copy");
+				std::vector<uint8_t> defBytes;
+				bool defPending = false;
+				std::string defWhy;
+				Assert::IsFalse(rb->PollAndTake(defSeq, defBytes, defPending, defWhy));
+				Assert::IsTrue(defPending, L"armed DeferredCopies holds outPending == true before Flush()");
+
+				LedDrive::DeferredCopies::ForThisThread().Flush();
+				bool defReady = false;
+				for (int ms = 0; ms < 2000; ++ms)
+				{
+					rb->Poll();
+					if (rb->HasReady(defSeq)) { defReady = true; break; }
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				Assert::IsTrue(defReady, L"Flush() releases deferred copy to Ready");
+				Assert::IsTrue(rb->PollAndTake(defSeq, defBytes, defPending, defWhy) && !defPending);
+			}
+			edgeMod.SetCpuDemand(&hostTag, false, demandPtr);
+			AssertCleanLibplaceboLog(plLog);
 		}
 	};
 }

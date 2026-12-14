@@ -302,26 +302,60 @@ namespace Tests
 
 		TEST_METHOD(TheSameEvidenceGivesTheSameOutputOnEveryRun)
 		{
-			auto run = []() {
-				Reader r = Make();
+			auto runOn = [](Reader& r) {
 				std::string trace;
 				const double c1 = r.Levels().c1;
 				for (int t = 1; t <= 40; ++t)
 				{
 					GeoFx::Ev ev(kN);
-					if (t < 12)
+					if (t == 1)
+						ev.Best(1280, c1 + 1.0).Inc(1280, 2.0, 5, 0.9);
+					else if (t < 12)
 						ev.Best(1080, c1 + 1.0).Inc(1080, 2.0, 5, 0.9);
 					else if (t % 7 == 0)
 						ev.Hold();
 					else
 						ev.Best(720, c1 - 2.0 + (t % 5)).Inc(720, 5.0, 5, 0.9);
-					const Out o = Step(r, ev, t);
+					const Out o = Step(r, ev, 100.0 + t);
 					trace += std::to_string(static_cast<int>(o.state)) + "," + std::to_string(o.applied.n) + "," +
-						std::to_string(o.measured.n) + "," + std::to_string(static_cast<int>(o.reason)) + ";";
+						std::to_string(o.measured.n) + "," + std::to_string(static_cast<int>(o.reason)) + "," +
+						std::to_string(o.stateChanged ? 1 : 0) + "," + std::to_string(o.appliedChanged ? 1 : 0) + ";";
 				}
 				return trace;
 			};
-			Assert::IsTrue(run() == run());
+
+			Reader fresh = Make();
+			const std::string freshTrace = runOn(fresh);
+
+			// Drive dirty Reader into latched Confident 1280.
+			Reader dirty = Make();
+			const double c1 = dirty.Levels().c1;
+			for (int k = 1; k <= 4; ++k)
+			{
+				const Out dOut = Step(dirty, GeoFx::Ev(kN).Best(1280, c1 + 2.0).Inc(1280, 4.0, 5, 0.9), static_cast<double>(k));
+				Assert::IsTrue(dOut.state == State::Latched && dOut.applied.n == 1280);
+			}
+			Assert::IsTrue(dirty.HasConfident());
+
+			// Same-input negative control: un-reset dirty Reader diverges from fresh Make().
+			Reader unreset = dirty;
+			Assert::IsTrue(runOn(unreset) != freshTrace, L"un-reset dirty Reader must diverge from fresh Reader");
+
+			// Discontinuity reset restores exact trace parity with fresh Make().
+			Reader resetDisc = dirty;
+			GeoFx::C::EvalContext ctxDisc = GeoFx::Ctx(Sec(50.0));
+			ctxDisc.discontinuity = true;
+			const Out discOut = resetDisc.Step(GeoFx::Ev(kN).e, ctxDisc);
+			Assert::IsTrue(discOut.state == State::Unknown && discOut.reason == Reason::Discontinuity && !resetDisc.HasConfident());
+			Assert::AreEqual(freshTrace, runOn(resetDisc), L"discontinuity reset must match fresh Reader trace identically");
+
+			// Active-area-change reset also restores exact trace parity with fresh Make().
+			Reader resetArea = dirty;
+			GeoFx::C::EvalContext ctxArea = GeoFx::Ctx(Sec(50.0));
+			ctxArea.activeAreaChanged = true;
+			const Out areaOut = resetArea.Step(GeoFx::Ev(kN).e, ctxArea);
+			Assert::IsTrue(areaOut.state == State::Unknown && areaOut.reason == Reason::ActiveArea && !resetArea.HasConfident());
+			Assert::AreEqual(freshTrace, runOn(resetArea), L"activeAreaChanged reset must match fresh Reader trace identically");
 		}
 	};
 }
