@@ -178,9 +178,11 @@ namespace Gpu
 		uint64_t seq = 0;
 		int w = 0;
 		int h = 0;
-		pl_tex receivedYTex = nullptr;           // Required when enabled: w x h R32F (sampleable)
-		pl_tex cleanYTex = nullptr;              // Optional: w x h R32F grain-free clean (null => uses receivedYTex)
+		pl_tex receivedYTex = nullptr;           // Required when enabled: w x h R32F (or R16 UNORM with inputCodeScale)
+		pl_tex cleanYTex = nullptr;              // Optional: w x h R32F/R16 grain-free clean (null => uses receivedYTex)
 		bool hasCleanSplit = false;              // True when cleanYTex is upstream P10g grain-free clean
+		double inputCodeScale = 1.0;             // Phase 2A (F2): 1.0 for FP32 codes; 1.0/codeUnit for native R16 UNORM bridge
+		double outputCodeScale = 1.0;            // Phase 2A (F2): 1.0 for FP32 codes; codeUnit for inline R16 UNORM output repack
 		ActiveRect activeRect;
 
 		// Up to 3 external/recurrent references (kMaxGpuRefs == 3): prevPeak, nextPeak, optional prevPeak2, carryCleanTex_.
@@ -787,6 +789,8 @@ namespace Gpu
 			pl_tex recYTex = nullptr;
 			pl_tex curCleanTex = nullptr;
 			bool hasCleanSplit = false;
+			double inputCodeScale = 1.0;
+			double outputCodeScale = 1.0;
 			bool auto4k60LmOnlyActive = false;
 			pl_tex motionVecTex = nullptr;       // Optional pre-packed GPU motion (3*cw x ch, fixed slots 0/1/2)
 			pl_tex motionMetaTex = nullptr;      // Optional pre-packed GPU motion meta (3*cw x ch, fixed slots 0/1/2)
@@ -887,7 +891,8 @@ namespace Gpu
 			pl_tex warpedVal = nullptr;
 			pl_tex refFlags[2] = {};
 			pl_tex deltaScratch = nullptr;
-			pl_tex deltaOutScratch = nullptr;
+			pl_tex fineDiffScratch = nullptr;
+			bool deltaScratchIsPackedR32F = false;
 			pl_tex motionGate = nullptr;
 			pl_tex cellWeights = nullptr;
 			pl_tex cellDiagC = nullptr;
@@ -939,14 +944,14 @@ namespace Gpu
 		// (seq, srcTex, sourceBits, w, h, active, compact, norm16) band split is already warm in bandRing_.
 		bool HasWarmBandRingFrame(uint64_t seq, pl_tex srcTex, int sourceBits = 0, const ActiveRect& active = ActiveRect{}) const
 		{
-			if (!cfg_.IsEnabled() || !cfg_.enableBandRingCache || srcTex == nullptr || seq == kInvalidBandRingSeq)
+			if (!cfg_.IsEnabled() || srcTex == nullptr || seq == kInvalidBandRingSeq)
 				return false;
 			const int effBits = (sourceBits == 0) ? cfg_.sourceBits : sourceBits;
 			if (effBits < 8 || effBits > 16 || !(PeakCodeForBits(effBits) > 0.0))
 				return false;
 			const int w = srcTex->params.w;
 			const int h = srcTex->params.h;
-			if (w <= 0 || h <= 0)
+			if (w <= 0 || h <= 0 || !BandRingActiveForDims(cfg_, w, h))
 				return false;
 			ActiveRect ar = active.Empty() ? ActiveRect{ 0, 0, w, h } : active;
 			ar.x0 = (std::max)(0, (std::min)(ar.x0, w));
@@ -985,7 +990,8 @@ namespace Gpu
 			pl_tex srcTex,
 			const ActiveRect& active,
 			int sourceBits = 0,
-			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr);
+			VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena = nullptr,
+			double inputCodeScale = 1.0);
 
 		void SetProtectedBandRingSeqs(const uint64_t* seqs, size_t count)
 		{
@@ -1170,7 +1176,8 @@ namespace Gpu
 		pl_tex privWarpedVal_ = nullptr;
 		pl_tex privRefFlags_[2] = {};
 		pl_tex privDeltaScratch_ = nullptr;
-		pl_tex privDeltaOutScratch_ = nullptr;
+		pl_tex privFineDiffScratch_ = nullptr;
+		pl_tex privDeltaPocsScratch_ = nullptr;  // Lazy RG32F scratch allocated ONLY when runDctPocs bypasses packed R32F
 		pl_tex privMotionGate_ = nullptr;
 		pl_tex privCellWeights_ = nullptr;
 		pl_tex privCellDiagC_ = nullptr;
@@ -1252,10 +1259,13 @@ namespace Gpu
 			int cw = 0;
 			int ch = 0;
 			int cellPx = 0;
+			bool useInCodeScale = false;
+			bool useOutCodeScale = false;
 
 			bool operator==(const SeedHeaderKey& o) const
 			{
-				return w == o.w && h == o.h && cw == o.cw && ch == o.ch && cellPx == o.cellPx;
+				return w == o.w && h == o.h && cw == o.cw && ch == o.ch && cellPx == o.cellPx &&
+				       useInCodeScale == o.useInCodeScale && useOutCodeScale == o.useOutCodeScale;
 			}
 		};
 		struct SeedHeaderCache
@@ -1339,6 +1349,10 @@ namespace Gpu
 			bool enableActiveCornerHuberRenorm = false;
 			bool enableFocusMapBokehGate = false;
 			bool exportFocusMap = false;
+			bool useDeltaPackedR32F = false;
+			bool useSmoothR32F = false;
+			bool useInCodeScale = false;
+			bool useOutCodeScale = false;
 			double topSigma = 0.0;
 
 			bool operator==(const CoreHeaderKey& o) const
@@ -1355,6 +1369,10 @@ namespace Gpu
 				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
 				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
 				       exportFocusMap == o.exportFocusMap &&
+				       useDeltaPackedR32F == o.useDeltaPackedR32F &&
+				       useSmoothR32F == o.useSmoothR32F &&
+				       useInCodeScale == o.useInCodeScale &&
+				       useOutCodeScale == o.useOutCodeScale &&
 				       topSigma == o.topSigma;
 			}
 		};

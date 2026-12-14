@@ -178,8 +178,9 @@ namespace Gpu
 				pushOrMergeReq(ucHalfW, ucHalfH, lFmt, 5u);
 			else
 				pushOrMergeReq(ucW, ucH, lFmt, 4u);
-			// Coded-grid MH + bandTmpCb (5): RGBA16 UNORM when SC-06 norm16 is active (50% less VRAM & BW!), else RGBA32F.
-			pushOrMergeReq(ucW, ucH, mhFmt, 5u);
+			// Coded-grid MH (+ bandTmpCb only when !halfChromaL): RGBA16 UNORM when SC-06 norm16 is active, else RGBA32F.
+			// F3 Lean Chroma: drop dead bandTmpCb in halfChromaL mode (-15.82 MiB @ 4K 4:2:0!).
+			pushOrMergeReq(ucW, ucH, mhFmt, halfChromaL ? 4u : 5u);
 			// Coded-grid R16 (2): refFlags[0..1]
 			pushOrMergeReq(ucW, ucH, VpSkeleton::TexFormat::R16, 2u);
 			// Cell-grid 3*cw x ch RGBA32F (5): motionGate, weightsCb, weightsCr, diagCb, diagCr
@@ -837,7 +838,7 @@ namespace Gpu
 	bool TdV2ChromaGpuEngine::EnsurePrivateScratch(pl_gpu gpu, int cW, int cH, int lTexW, int lTexH, int cw, int ch,
 	                          pl_fmt fmtR16, pl_fmt fmtChromaL, pl_fmt fmtRG32, pl_fmt fmtChromaMH, pl_fmt fmtRGBA32,
 	                          bool needReduceRec, bool needReduceClean, bool needReduceRef,
-	                          bool needHalfArea, ChromaScratchSet& out)
+	                          bool needHalfArea, bool needBandTmp, ChromaScratchSet& out)
 	{
 		bool ok = Detail::EnsureTex(gpu, privCurL_, lTexW, lTexH, fmtChromaL, true, true, false, false) &&
 		          (!needHalfArea || Detail::EnsureTex(gpu, privHalfAreaTmp_, lTexW, lTexH, fmtChromaL, true, true, false, false)) &&
@@ -847,7 +848,7 @@ namespace Gpu
 		          (!needReduceClean || Detail::EnsureTex(gpu, privReducedClean_, cW, cH, fmtRG32, true, true, false, false)) &&
 		          (!needReduceRef || Detail::EnsureTex(gpu, privReducedRef_, cW, cH, fmtRG32, true, true, false, false)) &&
 		          Detail::EnsureTex(gpu, privCurMH_, cW, cH, fmtChromaMH, true, true, false, false) &&
-		          Detail::EnsureTex(gpu, privBandTmpCb_, cW, cH, fmtChromaMH, true, true, false, false) &&
+		          (!needBandTmp || Detail::EnsureTex(gpu, privBandTmpCb_, cW, cH, fmtChromaMH, true, true, false, false)) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[0], cW, cH, fmtR16, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[1], cW, cH, fmtR16, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privMotionGate_, 3 * cw, ch, fmtRGBA32, true, true, false, false) &&
@@ -875,7 +876,7 @@ namespace Gpu
 		out.reducedClean = needReduceClean ? privReducedClean_ : nullptr;
 		out.reducedRef = needReduceRef ? privReducedRef_ : nullptr;
 		out.curMH = privCurMH_;
-		out.bandTmpCb = privBandTmpCb_;
+		out.bandTmpCb = needBandTmp ? privBandTmpCb_ : nullptr;
 		out.refFlags[0] = privRefFlags_[0];
 		out.refFlags[1] = privRefFlags_[1];
 		out.motionGate = privMotionGate_;

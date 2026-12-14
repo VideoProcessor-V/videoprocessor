@@ -71,6 +71,11 @@ namespace Gpu
 		extern const char* const kPassChromaFineDown;
 		extern const char* const kPassChromaHalfL2DHeader;
 		extern const char* const kPassChromaHalfL2D;
+		// ---- F3 Lean Chroma: Fused Warp + G_fine + 2x2 Downsample (eliminates c1_warp + warpedUv DRAM traffic in halfChromaL!) ----
+		extern const char* const kPassChromaWarpFineDownHeader;
+		extern const char* const kPassChromaWarpFineDownPart1;
+		extern const char* const kPassChromaWarpFineDownPart2;
+		const std::string& CachedPassChromaWarpFineDownBody();
 
 		// ---- PASS C1B/C1C (Branch A Unidentified): Exact Separable Coarse-Only Blur (sigma = 32 luma px, M = H = 0) ----
 		extern const char* const kPassChromaCoarseH;
@@ -123,6 +128,11 @@ namespace Gpu
 		extern const char* const kPassChromaGuardPart2;
 		const std::string& CachedPassChromaGuardBody();
 		std::string BuildPassChromaGuardBody();
+		// ---- F3 Lean Chroma: 4-Quadrant 16x16 C4 (4 8x8 cells/WG, 22x22 shared halo, LDS <= 20,656 B!) ----
+		extern const char* const kPassChromaGuard4QuadHeader;
+		extern const char* const kPassChromaGuard4QuadPart1;
+		extern const char* const kPassChromaGuard4QuadPart2;
+		const std::string& CachedPassChromaGuard4QuadBody();
 
 		// ---- PASS C4B (L-3 / CHR-MEDIUM-1): Bilinear Smooth Layer-4 Add-Back Apply on Coded Chroma Grid ----
 		extern const char* const kPassChromaSmoothGuard;
@@ -199,11 +209,13 @@ namespace Gpu
 		YCbCrMatrixSpec matrix = YCbCrMatrixSpec::Bt709();
 		ActiveRect activeRect;
 
-		// Received chroma texture: dW x dH RG32F (YUV) or dW x dH RGBA32F (RGB).
+		// Received chroma texture: dW x dH RG32F/RG16 (YUV) or dW x dH RGBA32F (RGB).
 		pl_tex receivedTex = nullptr;
-		// Optional grain-free clean chroma texture (cW x cH or dW x dH RG32F; null => uses receivedTex).
+		// Optional grain-free clean chroma texture (cW x cH or dW x dH RG32F/RG16; null => uses receivedTex).
 		pl_tex cleanUvTex = nullptr;
 		bool hasCleanSplit = false;
+		// F2 Native 16-bit Stage-4 bridge scale (1.0 for code-domain RG32F; 1/nativeCuC for RG16 UNORM UV inputs).
+		double inputCodeScale = 1.0;
 
 		ChromaGpuRefInput prevPeak;
 		ChromaGpuRefInput nextPeak;
@@ -532,11 +544,11 @@ namespace Gpu
 			pl_tex guardCell = nullptr;
 
 			bool AllNonNull(bool needReduceRec = true, bool needReduceClean = true, bool needReduceRef = true,
-			                bool needHalfArea = false) const
+			                bool needHalfArea = false, bool needBandTmp = true) const
 			{
 				if (!curL || (needHalfArea && !halfAreaTmp) || !warpedUv || !codedDeltaRaw ||
 				    (needReduceRec && !reducedRec) || (needReduceClean && !reducedClean) || (needReduceRef && !reducedRef) ||
-				    !curMH || !bandTmpCb || !refFlags[0] || !refFlags[1] ||
+				    !curMH || (needBandTmp && !bandTmpCb) || !refFlags[0] || !refFlags[1] ||
 				    !motionGate || !weightsCb || !weightsCr || !diagCb || !diagCr ||
 				    !statsCb || !statsCr || !ownGrain || !warpDiag || !diagFlags || !guardCell)
 					return false;
@@ -549,7 +561,7 @@ namespace Gpu
 		bool EnsurePrivateScratch(pl_gpu gpu, int cW, int cH, int lTexW, int lTexH, int cw, int ch,
 		                          pl_fmt fmtR16, pl_fmt fmtChromaL, pl_fmt fmtRG32, pl_fmt fmtChromaMH, pl_fmt fmtRGBA32,
 		                          bool needReduceRec, bool needReduceClean, bool needReduceRef,
-		                          bool needHalfArea, ChromaScratchSet& out);
+		                          bool needHalfArea, bool needBandTmp, ChromaScratchSet& out);
 
 		void DestroyPrivateScratch(pl_gpu gpu);
 
@@ -641,12 +653,14 @@ namespace Gpu
 			int cSubY = 0;
 			int dSubX = 0;
 			int dSubY = 0;
+			bool useInCodeScale = false;
 
 			bool operator==(const ChromaEarlyHeaderKey& o) const
 			{
 				return lumaW == o.lumaW && lumaH == o.lumaH && cw == o.cw && ch == o.ch &&
 				       cellPx == o.cellPx && cW == o.cW && cH == o.cH && dW == o.dW && dH == o.dH &&
-				       cSubX == o.cSubX && cSubY == o.cSubY && dSubX == o.dSubX && dSubY == o.dSubY;
+				       cSubX == o.cSubX && cSubY == o.cSubY && dSubX == o.dSubX && dSubY == o.dSubY &&
+				       useInCodeScale == o.useInCodeScale;
 			}
 		};
 		struct ChromaEarlyHeaderCache
@@ -654,6 +668,7 @@ namespace Gpu
 			bool valid = false;
 			ChromaEarlyHeaderKey key{};
 			std::string codedDimHdr;
+			std::string anchorSnapHdr;
 			std::string delivDimHdr;
 			std::string anchorReduceHdr;
 			std::array<std::string, 4> applyHdr;
@@ -688,6 +703,7 @@ namespace Gpu
 			bool enableActiveCornerHuberRenorm = false;
 			bool enableFocusMapBokehGate = false;
 			bool useChromaFocusMap = false;
+			bool useInCodeScale = false;
 
 			bool operator==(const ChromaCoreHeaderKey& o) const
 			{
@@ -702,7 +718,8 @@ namespace Gpu
 				       enableAqStepScaling == o.enableAqStepScaling &&
 				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
 				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
-				       useChromaFocusMap == o.useChromaFocusMap;
+				       useChromaFocusMap == o.useChromaFocusMap &&
+				       useInCodeScale == o.useInCodeScale;
 			}
 		};
 		struct ChromaCoreHeaderCache
@@ -726,6 +743,7 @@ namespace Gpu
 			std::string cFineDownHdr;
 			std::string cHalfL2DHdr;
 			std::string cWarpHdr;
+			std::string cWarpFineDownHdr;
 			std::string cFocusHdr;
 			std::string c2aHdr;
 			std::string c2ebPrepHdr;
@@ -735,6 +753,7 @@ namespace Gpu
 			std::array<std::string, 12> c3Hdr;
 			std::string c4GeomSitedHdr;
 			std::array<std::string, 4> c4Hdr;
+			std::array<std::string, 4> c4QuadHdr;
 			std::string csumHdr;
 			std::string anchorVetoHdr;
 			std::string anchorVetoCountHdr;

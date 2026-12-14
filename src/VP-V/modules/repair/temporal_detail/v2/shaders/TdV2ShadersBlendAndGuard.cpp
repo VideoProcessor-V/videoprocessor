@@ -205,6 +205,16 @@ float td_p3_accum_ref(bool activeRef, float ownWk, float curV, float refV,
     }
     return (wEff > 0.0) ? (-wEff * diff) : 0.0;
 }
+
+void td_store_delta(ivec2 p, float outX, float outY)
+{
+#if defined(TD_DELTA_PACKED_R32F) && TD_DELTA_PACKED_R32F
+    uint fl = (outY > 1.5) ? 2u : ((outY > 0.5) ? 1u : 0u);
+    imageStore(delta_out, p, vec4(td_pack_delta_r32f(outX, fl), 0.0, 0.0, 0.0));
+#else
+    imageStore(delta_out, p, vec4(outX, outY, 0.0, 0.0));
+#endif
+}
 )GLSL";
 
 	// Split into Part1 + Part2 to stay well below MSVC's 16,380-byte raw string literal limit (C2026).
@@ -233,7 +243,7 @@ bool enableRegionTailoring = (u_enable_region_tailoring > 0.5);
 if (!validRect || (baseX + 15 < ax0) || (baseX >= ax1) || (baseY + 15 < ay0) || (baseY >= ay1))
 {
     if (p.x < TD_W && p.y < TD_H)
-        imageStore(delta_out, p, vec4(0.0));
+        td_store_delta(p, 0.0, 0.0);
     return;
 }
 #endif
@@ -351,7 +361,7 @@ if (p.x >= TD_W || p.y >= TD_H)
 
 if (p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 {
-    imageStore(delta_out, p, vec4(0.0));
+    td_store_delta(p, 0.0, 0.0);
     return;
 }
 
@@ -361,7 +371,7 @@ if (p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
     bool hasExtEdge = enableRegionTailoring && ((u_has_edge_map_plane > 0.5) || (u_has_edge_map_cells > 0.5));
     if (!hasExtEdge && !(wMax.x > 0.0) && !(wMax.y > 0.0) && !(wMax.z > 0.0))
     {
-        imageStore(delta_out, p, vec4(0.0));
+        td_store_delta(p, 0.0, 0.0);
         return;
     }
 }
@@ -506,7 +516,7 @@ if (enableRegionTailoring)
         float ev = texelFetch(edge_map, p, 0).x;
         if (td_is_bad(ev))
         {
-            imageStore(delta_out, p, vec4(0.0, 2.0, 0.0, 0.0));
+            td_store_delta(p, 0.0, 2.0);
             return;
         }
         pxEdge = clamp(ev, 0.0, 1.0);
@@ -516,7 +526,7 @@ if (enableRegionTailoring)
         float ev = texelFetch(region_priors, ivec2(cx, cy), 0).y;
         if (td_is_bad(ev))
         {
-            imageStore(delta_out, p, vec4(0.0, 2.0, 0.0, 0.0));
+            td_store_delta(p, 0.0, 2.0);
             return;
         }
         if (ev >= 0.0)
@@ -805,7 +815,7 @@ if (u_enable_joint_bound > 0.5)
 
 float outX = td_is_bad(totalDelta) ? 0.0 : totalDelta;
 float outY = inFull8x8 ? (td_is_bad(boundedDelta) ? 0.0 : boundedDelta) : boundEngaged;
-imageStore(delta_out, p, vec4(outX, outY, 0.0, 0.0));
+td_store_delta(p, outX, outY);
 )GLSL";
 
 	const std::string& CachedPass3BlendAndBoundBody()
@@ -1147,11 +1157,11 @@ bool cellFastSkip = false;
                 ivec2 ep = ivec2(cBaseX + lcx, cBaseY + lcy);
                 if (lcx < TD_CELL_PX && lcy < TD_CELL_PX && ep.x < TD_W && ep.y < TD_H)
                 {
-                    float rRaw = texelFetch(rec_y, ep, 0).x;
+                    float rRaw = td_in_code(texelFetch(rec_y, ep, 0).x);
 #if TD_SAME_CLEAN_REC
                     float cRaw = rRaw;
 #else
-                    float cRaw = texelFetch(cur_clean, ep, 0).x;
+                    float cRaw = td_in_code(texelFetch(cur_clean, ep, 0).x);
 #endif
                     float rV = td_is_bad(rRaw) ? 0.0 : rRaw;
                     float cV = td_is_bad(cRaw) ? 0.0 : cRaw;
@@ -1162,12 +1172,24 @@ bool cellFastSkip = false;
                     imageStore(carry_clean, ep, vec4(cV, 0.0, 0.0, 0.0));
 #endif
                     if (!shadowMode)
-                        imageStore(out_y, ep, vec4(rV, 0.0, 0.0, 0.0));
+                    {
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+                        imageStore(out_y, ep, vec4(deferSmoothGuard ? 0.0 : td_out_code(rV), 0.0, 0.0, 0.0));
+#else
+                        imageStore(out_y, ep, vec4(deferSmoothGuard ? rV : td_out_code(rV), 0.0, 0.0, 0.0));
+#endif
+                    }
                 }
             }
         }
         if (tid == 0)
+        {
             imageStore(guard_cell, cell, vec4(0.0));
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+            if (deferSmoothGuard)
+                imageStore(proj_scale_out, cell, vec4(0.0));
+#endif
+        }
         return;
     }
 #if defined(TD_P4_HAS_TD_MAPS) && TD_P4_HAS_TD_MAPS
@@ -1230,9 +1252,9 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int sx = validRect ? clamp(p.x, xMin, xMax) : clamp(p.x, 0, TD_W - 1);
                 int sy = validRect ? clamp(p.y, yMin, yMax) : clamp(p.y, 0, TD_H - 1);
                 ivec2 sp = ivec2(sx, sy);
-                myRawRv = texelFetch(rec_y, sp, 0).x;
-                myRawCv = sameCleanRec ? myRawRv : texelFetch(cur_clean, sp, 0).x;
-                myRawDTex = texelFetch(delta_tex, sp, 0).xy;
+                myRawRv = td_in_code(texelFetch(rec_y, sp, 0).x);
+                myRawCv = sameCleanRec ? myRawRv : td_in_code(texelFetch(cur_clean, sp, 0).x);
+                myRawDTex = TD_FETCH_DELTA(delta_tex, sp);
                 bool badAny = td_is_bad(myRawRv) || td_is_bad(myRawCv) || td_is_bad(myRawDTex.x);
                 float rv = td_is_bad(myRawRv) ? 0.0 : myRawRv;
                 float cv = td_is_bad(myRawCv) ? 0.0 : myRawCv;
@@ -1286,9 +1308,9 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
                 int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
                 ivec2 sp = ivec2(sx, sy);
-                float rawRv = texelFetch(rec_y, sp, 0).x;
-                float rawCv = sameCleanRec ? rawRv : texelFetch(cur_clean, sp, 0).x;
-                float rawDv = texelFetch(delta_tex, sp, 0).x;
+                float rawRv = td_in_code(texelFetch(rec_y, sp, 0).x);
+                float rawCv = sameCleanRec ? rawRv : td_in_code(texelFetch(cur_clean, sp, 0).x);
+                float rawDv = TD_FETCH_DELTA(delta_tex, sp).x;
                 bool badAny = td_is_bad(rawRv) || td_is_bad(rawCv) || td_is_bad(rawDv);
                 float rv = td_is_bad(rawRv) ? 0.0 : rawRv;
                 float cv = td_is_bad(rawCv) ? 0.0 : rawCv;
@@ -1428,11 +1450,11 @@ for (int subY = 0; subY < subTiles; ++subY)
 	extern const char* const kPass4FusedApplyGuardPart2 = R"GLSL(
         if (inCell && cellFastSkip)
         {
-            float rawRec = texelFetch(rec_y, p, 0).x;
+            float rawRec = td_in_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
             float rawClean = rawRec;
 #else
-            float rawClean = texelFetch(cur_clean, p, 0).x;
+            float rawClean = td_in_code(texelFetch(cur_clean, p, 0).x);
 #endif
             bool badRecOrClean = td_is_bad(rawRec) || td_is_bad(rawClean);
             float recV = td_is_bad(rawRec) ? 0.0 : rawRec;
@@ -1457,7 +1479,11 @@ for (int subY = 0; subY < subTiles; ++subY)
             if (deferSmoothGuard && !shadowMode && subTiles > 1)
 #endif
             {
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+                imageStore(out_y, p, vec4(0.0));
+#else
                 imageStore(out_y, p, vec4(recV, 0.0, 0.0, 0.0));
+#endif
             }
             else if (subTiles == 1)
             {
@@ -1471,16 +1497,16 @@ for (int subY = 0; subY < subTiles; ++subY)
             }
             else if (!shadowMode)
             {
-                imageStore(out_y, p, vec4(recV, 0.0, 0.0, 0.0));
+                imageStore(out_y, p, vec4(td_out_code(recV), 0.0, 0.0, 0.0));
             }
         }
         else if (inCell)
         {
-            float rawRec = inAct ? myRawRv : texelFetch(rec_y, p, 0).x;
+            float rawRec = inAct ? myRawRv : td_in_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
             float rawClean = rawRec;
 #else
-            float rawClean = inAct ? myRawCv : texelFetch(cur_clean, p, 0).x;
+            float rawClean = inAct ? myRawCv : td_in_code(texelFetch(cur_clean, p, 0).x);
 #endif
             bool badRecOrClean = td_is_bad(rawRec) || td_is_bad(rawClean);
             if (badRecOrClean)
@@ -1502,7 +1528,11 @@ for (int subY = 0; subY < subTiles; ++subY)
                 if (deferSmoothGuard && !shadowMode && subTiles > 1)
 #endif
                 {
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+                    imageStore(out_y, p, vec4(0.0));
+#else
                     imageStore(out_y, p, vec4(recV, 0.0, 0.0, 0.0));
+#endif
                 }
                 else if (subTiles == 1)
                 {
@@ -1516,7 +1546,7 @@ for (int subY = 0; subY < subTiles; ++subY)
                 }
                 else if (!shadowMode)
                 {
-                    imageStore(out_y, p, vec4(recV, 0.0, 0.0, 0.0));
+                    imageStore(out_y, p, vec4(td_out_code(recV), 0.0, 0.0, 0.0));
                 }
             }
             else
@@ -1591,8 +1621,12 @@ for (int subY = 0; subY < subTiles; ++subY)
                 if (deferSmoothGuard && !shadowMode && subTiles > 1)
 #endif
                 {
-                    // Store (candOut, fineDiff) directly to RG32F scratch so Pass 4B needs ZERO G_fine re-blur!
+                    // Store (candOut, fineDiff) or single-channel R32F fineDiff so Pass 4B needs ZERO G_fine re-blur!
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+                    imageStore(out_y, p, vec4(fineDiffVal, 0.0, 0.0, 0.0));
+#else
                     imageStore(out_y, p, vec4(candOutVal, fineDiffVal, 0.0, 0.0));
+#endif
                 }
                 else if (subTiles == 1)
                 {
@@ -1862,6 +1896,10 @@ if (tid == 0)
     }
 
     imageStore(guard_cell, cell, vec4(addBack, float(gFlags), 0.0, 0.0));
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+    if (deferSmoothGuard)
+        imageStore(proj_scale_out, cell, vec4(projScale, 0.0, 0.0, 0.0));
+#endif
     td_sh_gout[0] = addBack;
     td_sh_gout[1] = float(gFlags);
     td_sh_gout[2] = projScale;
@@ -1890,9 +1928,13 @@ if (deferSmoothGuard)
     {
         if (regInCellPx)
         {
-            float outC = (regInActive && !cellIsFace) ? (regCandOut - cellProjScale * regDelta) : regRecY;
             float outF = (regInActive && !cellIsFace) ? regFineDiff : 0.0;
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+            imageStore(out_y, regP, vec4(outF, 0.0, 0.0, 0.0));
+#else
+            float outC = (regInActive && !cellIsFace) ? (regCandOut - cellProjScale * regDelta) : regRecY;
             imageStore(out_y, regP, vec4(outC, outF, 0.0, 0.0));
+#endif
         }
     }
     return;
@@ -1910,7 +1952,7 @@ if (subTiles == 1)
             if (applyAddBack)
                 outVal += cellAddBack * regFineDiff;
         }
-        imageStore(out_y, regP, vec4(outVal, 0.0, 0.0, 0.0));
+        imageStore(out_y, regP, vec4(td_out_code(outVal), 0.0, 0.0, 0.0));
     }
 }
 #if TD_CELL_PX > 16
@@ -1937,9 +1979,9 @@ else
                     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
                     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
                     ivec2 sp = ivec2(sx, sy);
-                    float rawR = texelFetch(rec_y, sp, 0).x;
-                    float rawC = sameCleanRec ? rawR : texelFetch(cur_clean, sp, 0).x;
-                    float rawD = texelFetch(delta_tex, sp, 0).x;
+                    float rawR = td_in_code(texelFetch(rec_y, sp, 0).x);
+                    float rawC = sameCleanRec ? rawR : td_in_code(texelFetch(cur_clean, sp, 0).x);
+                    float rawD = TD_FETCH_DELTA(delta_tex, sp).x;
                     bool badAny = td_is_bad(rawR) || td_is_bad(rawC) || td_is_bad(rawD);
                     dVal = badAny ? 0.0 : rawD;
                 }
@@ -2018,9 +2060,9 @@ else
             bool inAct = inCell && validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
             if (inAct && !cellIsFace && !cellNonFinGuard && !cellFastSkip)
             {
-                float rawR = texelFetch(rec_y, p, 0).x;
-                float rawC = sameCleanRec ? rawR : texelFetch(cur_clean, p, 0).x;
-                float rawD = texelFetch(delta_tex, p, 0).x;
+                float rawR = td_in_code(texelFetch(rec_y, p, 0).x);
+                float rawC = sameCleanRec ? rawR : td_in_code(texelFetch(cur_clean, p, 0).x);
+                float rawD = TD_FETCH_DELTA(delta_tex, p).x;
                 bool badPx = td_is_bad(rawR) || td_is_bad(rawC) || td_is_bad(rawD);
                 float rv = td_is_bad(rawR) ? 0.0 : rawR;
                 float cv = td_is_bad(rawC) ? 0.0 : rawC;
@@ -2035,7 +2077,7 @@ else
                     outVal += cellAddBack * (subGdFine - td_sh_d[cIdx2]);
 #endif
                 }
-                imageStore(out_y, p, vec4(outVal, 0.0, 0.0, 0.0));
+                imageStore(out_y, p, vec4(td_out_code(outVal), 0.0, 0.0, 0.0));
             }
             memoryBarrierShared();
             barrier();
@@ -2064,6 +2106,10 @@ else
 #if TD_CELL_PX == 16
 shared float td_sg_gc[9];
 shared float td_sg_face;
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+shared float td_sg_proj;
+shared float td_sg_hard_veto;
+#endif
 #endif
 )GLSL";
 
@@ -2097,6 +2143,11 @@ if (tid == 0)
     bool sgBokehSkip = false;
 #endif
     td_sg_face = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip) ? 1.0 : 0.0;
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+    td_sg_hard_veto = ((sgF.w > 0.5) || ((int(round(sgF.x)) & (32 | 128)) != 0) || (sgDf.y > 0.5)) ? 1.0 : 0.0;
+    float psc = texelFetch(proj_scale_in, ivec2(wgCx, wgCy), 0).x;
+    td_sg_proj = td_is_bad(psc) ? 0.0 : clamp(psc, 0.0, 1.0);
+#endif
 }
 memoryBarrierShared();
 barrier();
@@ -2105,24 +2156,57 @@ barrier();
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 
-vec2 cf = texelFetch(cand_fdiff, p, 0).xy;
-float curOut = cf.x;
-
 int ax0 = int(round(u_ax0));
 int ay0 = int(round(u_ay0));
 int ax1 = int(round(u_ax1));
 int ay1 = int(round(u_ay1));
 bool validRect = (ax1 > ax0) && (ay1 > ay0);
-if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
+bool inActPx = validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
+
+#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+float rawRecSg = td_in_code(texelFetch(rec_y, p, 0).x);
+float recVSg = td_is_bad(rawRecSg) ? 0.0 : rawRecSg;
+float curOut = recVSg;
+float fineDiffSg = texelFetch(cand_fdiff, p, 0).x;
+if (inActPx)
 {
-    imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+#if TD_CELL_PX == 16
+    bool sgHardVeto = (td_sg_hard_veto > 0.5);
+    float sgProj = td_sg_proj;
+#else
+    int cxV = min(TD_CW - 1, p.x / TD_CELL_PX);
+    int cyV = min(TD_CH - 1, p.y / TD_CELL_PX);
+    vec4 sgFV = texelFetch(cell_focus, ivec2(cxV, cyV), 0);
+    vec4 sgDfV = texelFetch(cell_diag_flags, ivec2(cxV, cyV), 0);
+    bool sgHardVeto = (sgFV.w > 0.5) || ((int(round(sgFV.x)) & (32 | 128)) != 0) || (sgDfV.y > 0.5);
+    float pscV = texelFetch(proj_scale_in, ivec2(cxV, cyV), 0).x;
+    float sgProj = td_is_bad(pscV) ? 0.0 : clamp(pscV, 0.0, 1.0);
+#endif
+    if (!sgHardVeto && !td_is_bad(rawRecSg))
+    {
+        vec2 dTexSg = TD_FETCH_DELTA(delta_tex, p);
+        int dFlSg = int(round(dTexSg.y));
+        bool badDSg = td_is_bad(dTexSg.x) || ((dFlSg & 2) != 0);
+        if (!badDSg && dTexSg.x != 0.0)
+            curOut = recVSg + (1.0 - sgProj) * dTexSg.x;
+    }
+}
+#else
+vec2 cf = texelFetch(cand_fdiff, p, 0).xy;
+float curOut = cf.x;
+float fineDiffSg = cf.y;
+#endif
+
+if (!inActPx)
+{
+    imageStore(out_y, p, vec4(td_out_code(curOut), 0.0, 0.0, 0.0));
     return;
 }
 
 #if TD_CELL_PX == 16
 if (td_sg_face > 0.5)
 {
-    imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+    imageStore(out_y, p, vec4(td_out_code(curOut), 0.0, 0.0, 0.0));
     return;
 }
 #else
@@ -2138,7 +2222,7 @@ bool sgBokehSkip = false;
 #endif
 if (sgF.w > 0.5 || ((int(round(sgF.x)) & (32 | 128)) != 0) || sgNf || sgBokehSkip)
 {
-    imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+    imageStore(out_y, p, vec4(td_out_code(curOut), 0.0, 0.0, 0.0));
     return;
 }
 #endif
@@ -2168,8 +2252,8 @@ float bot = f01 + (f11 - f01) * tx;
 float frac = top + (bot - top) * ty;
 
 if (frac > 0.0)
-    curOut += frac * cf.y;
-imageStore(out_y, p, vec4(curOut, 0.0, 0.0, 0.0));
+    curOut += frac * fineDiffSg;
+imageStore(out_y, p, vec4(td_out_code(curOut), 0.0, 0.0, 0.0));
 )GLSL";
 
 	// ---- PASS 4C (P-TD C7; owner 12-05): 3x3 max-dilation of the guard add-back fractions, one thread per cell ----
@@ -2233,11 +2317,11 @@ for (int subY = 0; subY < subTiles; ++subY)
         if (localX >= TD_CELL_PX || localY >= TD_CELL_PX || p.x >= TD_W || p.y >= TD_H)
             continue;
         bool inAct = validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
-        float rawRec = texelFetch(rec_y, p, 0).x;
+        float rawRec = td_in_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
         float rawClean = rawRec;
 #else
-        float rawClean = texelFetch(cur_clean, p, 0).x;
+        float rawClean = td_in_code(texelFetch(cur_clean, p, 0).x);
 #endif
         bool badRecOrClean = td_is_bad(rawRec) || td_is_bad(rawClean);
         float recV = td_is_bad(rawRec) ? 0.0 : rawRec;
@@ -2253,13 +2337,13 @@ for (int subY = 0; subY < subTiles; ++subY)
             imageStore(carry_clean, p, vec4(cleanV, 0.0, 0.0, 0.0));
 #endif
             if (!shadowMode)
-                imageStore(out_y, p, vec4(recV, 0.0, 0.0, 0.0));
+                imageStore(out_y, p, vec4(td_out_code(recV), 0.0, 0.0, 0.0));
         }
         else
         {
             if (badRecOrClean)
                 pxBits |= 4u;
-            vec2 dTex = texelFetch(delta_in, p, 0).xy;
+            vec2 dTex = TD_FETCH_DELTA(delta_in, p);
             int dFlags = int(round(dTex.y));
             bool badD = td_is_bad(dTex.x) || ((dFlags & 2) != 0);
             if (badD)
@@ -2280,7 +2364,7 @@ for (int subY = 0; subY < subTiles; ++subY)
             if (!shadowMode)
             {
                 float outVal = (badRecOrClean || badD || dRaw == 0.0) ? recV : (newClean + (recV - cleanV));
-                imageStore(out_y, p, vec4(outVal, 0.0, 0.0, 0.0));
+                imageStore(out_y, p, vec4(td_out_code(outVal), 0.0, 0.0, 0.0));
             }
         }
     }

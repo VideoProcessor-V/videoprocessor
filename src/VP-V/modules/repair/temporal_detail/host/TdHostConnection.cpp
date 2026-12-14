@@ -293,14 +293,20 @@ namespace TdV2
 
 								bool hasClean = false;
 								int unpackDisp = 0;
+								const bool fNorm16 = ShouldUseNorm16Bands(cfg) &&
+									(p13Tex->params.format != nullptr && p13Tex->params.format->type != PL_FMT_FLOAT);
+								const double fNativeCu = fNorm16 ? ResolveNativeBridgeCodeUnit(cu, fBits) : 1.0;
+								const double fInCodeScale = fNorm16 ? (1.0 / fNativeCu) : 1.0;
 								pl_tex codeTex = rt->EnsureCodeRingLuma(
-									gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp);
+									gpu, dispatch, fSeq, p13Tex, fBits, cu, nullptr, nullptr, hasClean, unpackDisp,
+									true, fNorm16, fNativeCu);
 								if (codeTex == nullptr)
 									break;
-								if (!rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr))
+								if (BandRingActiveForDims(cfg, w, h) &&
+									!rt->lumaEngine.HasWarmBandRingFrame(fSeq, codeTex, fBits, fullAr))
 								{
 									if (rt->lumaEngine.PrecomputeBandRingFrame(
-										gpu, dispatch, fSeq, codeTex, fullAr, fBits, &rt->arena))
+										gpu, dispatch, fSeq, codeTex, fullAr, fBits, &rt->arena, fInCodeScale))
 									{
 										++rt->sparePrecomputeRuns;
 									}
@@ -342,8 +348,12 @@ namespace TdV2
 				gpu_->chromaEngine.BeginRenderFrame(renderKey);
 				bool hasClean = false;
 				int bridgeDisp = 0;
+				const bool shNorm16 = ShouldUseNorm16Bands(cfg) &&
+					(lumaTex->params.format != nullptr && lumaTex->params.format->type != PL_FMT_FLOAT);
+				const double shNativeCu = shNorm16 ? ResolveNativeBridgeCodeUnit(cu, cfg.sourceBits) : 1.0;
 				pl_tex curCodeTex = gpu_->EnsureCodeRingLuma(
-					gpu, dispatch, input_.seq, lumaTex, cfg.sourceBits, cu, nullptr, nullptr, hasClean, bridgeDisp);
+					gpu, dispatch, input_.seq, lumaTex, cfg.sourceBits, cu, nullptr, nullptr, hasClean, bridgeDisp,
+					true, shNorm16, shNativeCu);
 				if (curCodeTex != nullptr)
 				{
 					ResampledCellMasks shadowMasks;
@@ -360,6 +370,7 @@ namespace TdV2
 					gi.h = h;
 					gi.activeRect = ActiveRectFromFrame(renderImage, w, h);
 					gi.receivedYTex = curCodeTex;
+					gi.inputCodeScale = shNorm16 ? (1.0 / shNativeCu) : 1.0;
 					gi.cleanYTex = nullptr;
 					gi.hasCleanSplit = false;
 					gi.hasStepPrior = input_.hasStepPrior;
@@ -433,9 +444,47 @@ namespace TdV2
 		if (!ycbcr || source.num_planes > 3)
 			return false;
 		// Bug 2: Interpolated de-judder phase frames (perPictureOnly) have K=0 temporal refs; preserve source planes
-		// in 0 dispatches without clobbering codeRing, PublishLiveSnapshot(refinedFieldValid), or livePictureSummary_!
+		// without clobbering codeRing, PublishLiveSnapshot(refinedFieldValid), or livePictureSummary_!
+		// When source plane 0 is already blittable (normal renderer frames), return immediately in 0 dispatches;
+		// when source plane 0 lacks blit_src, copy into a blittable outPlanes slot so downstream blits stay valid.
 		if (perPictureOnly)
+		{
+			const pl_tex srcY0 = source.planes[0].texture;
+			if (srcY0->params.blit_src)
+				return true;
+			if (gpu != nullptr && retiredGpu_)
+			{
+				retiredGpu_->ReleaseAll(gpu, nullptr);
+				retiredGpu_.reset();
+			}
+			if (!gpu_)
+				gpu_.reset(new LiveGpuRuntime());
+			gpu_->EnsureDeviceMatch(gpu, this);
+			const int slotIdx = (std::max)(0, (std::min)(2, outSlot));
+			const int pw = srcY0->params.w;
+			const int ph = srcY0->params.h;
+			pl_fmt outFmtY0 = (pw > 0 && ph > 0) ? VpvGpu::StorableLike(gpu, srcY0->params.format) : nullptr;
+			if (!outFmtY0 || !Gpu::Detail::EnsureTex(gpu, gpu_->outPlanes[slotIdx][0], pw, ph, outFmtY0, true, true, false, false, false, true))
+				return false;
+			if (renderFrameGen_ == 0u)
+				renderFrameGen_ = 1u;
+			gpu_->bridgeSsboPool.BeginRenderFrame(renderFrameGen_);
+			const std::string cHdr = VpvGpu::DefineInt("TD_BR_W", pw) + VpvGpu::DefineInt("TD_BR_H", ph);
+			pl_shader_desc cDescs[2] = {
+				VpvGpu::Sampled("in_y_codes", srcY0),
+				VpvGpu::Storage("out_plane_y", gpu_->outPlanes[slotIdx][0])
+			};
+			float uOne = 1.0f;
+			pl_shader_var cVars[1] = { VpvGpu::Var("u_code_unit", &uOne) };
+			if (!VpvGpu::PassWithParamSsboOverflow(
+				gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_luma_plane", cHdr, kShaderRepackLumaPlaneBody,
+				cDescs, 2, cVars, 1, Gpu::Detail::GroupsFor(pw, 16), Gpu::Detail::GroupsFor(ph, 16), 0, 16, 16))
+			{
+				return false;
+			}
+			result.planes[0].texture = gpu_->outPlanes[slotIdx][0];
 			return true;
+		}
 
 		if (gpu != nullptr && retiredGpu_)
 		{
@@ -536,7 +585,10 @@ namespace TdV2
 		if (!allowChromaByVram)
 			gpu_->ReleaseChromaGpu(gpu);
 		if (!allowLateCarryByVram)
+		{
 			gpu_->lateCarry.Reset(gpu);
+			gpu_->ClearLazyLcSeed();
+		}
 
 		if (!gpu_->EnsureArenaReserved(gpu, w, h, allowChromaByVram ? cw : 0, allowChromaByVram ? ch : 0, delivFmt, codedSub, cfg, this, omitChromaArenaForTest_))
 		{
@@ -661,19 +713,57 @@ namespace TdV2
 			}
 		}
 
-		// Ensure persistent stage I/O textures (never aliased against ScratchArena scopes 0x0401 / 0x0403).
+		// Ensure required stage formats; F2 native R16/RG16 bridge eliminates outYCodeTex, tdDeltaTex, and eager LateCarry on normal frames!
+		const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
+		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG32F);
 		const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
-		if (!fmtR32 || !fmtRG32 || !fmtRGBA32 ||
-			!Gpu::Detail::EnsureTex(gpu, gpu_->outYCodeTex, w, h, fmtR32, true, true, false, false) ||
-			!Gpu::Detail::EnsureTex(gpu, gpu_->tdDeltaTex, w, h, fmtRG32, true, true, false, false))
-		{
+		if (!fmtR32 || !fmtRG32 || !fmtRGBA32)
 			return false;
+
+		// F2 Lazy LateCarry seed materialization: runs BEFORE EnsureCodeRingLuma overwrites recYScratchTex, ONLY when H4 LateCarry actually fires!
+		if (!perPictureOnly && horizonDecision_.level == HorizonLevel::LateCarryH4 && horizonDecision_.allowLateCarry &&
+		    !isCut && allowLateCarryByVram && !gpu_->lateCarry.HasStoredDelta() && gpu_->hasLazyLcSeed &&
+		    gpu_->lazyLcSeq + 1u == seq && gpu_->lazyLcW == w && gpu_->lazyLcH == h &&
+		    gpu_->lazyLcOutYTex != nullptr && gpu_->lazyLcRecYTex != nullptr && gpu_->lazyLcCleanYTex != nullptr)
+		{
+			if (Gpu::Detail::EnsureTex(gpu, gpu_->tdDeltaTex, w, h, fmtR32, true, true, false, false))
+			{
+				const std::string matHdr = VpvGpu::DefineInt("TD_BR_W", w) + VpvGpu::DefineInt("TD_BR_H", h);
+				pl_shader_desc matDescs[3] = {
+					VpvGpu::Sampled("in_prev_out_y", gpu_->lazyLcOutYTex),
+					VpvGpu::Sampled("in_prev_rec_y", gpu_->lazyLcRecYTex),
+					VpvGpu::Storage("out_prev_delta", gpu_->tdDeltaTex)
+				};
+				float uPrevOutCu = static_cast<float>(gpu_->lazyLcOutCuY);
+				float uPrevInScale = static_cast<float>(gpu_->lazyLcInCodeScale);
+				pl_shader_var matVars[2] = {
+					VpvGpu::Var("u_out_cu", &uPrevOutCu),
+					VpvGpu::Var("u_in_code_scale", &uPrevInScale)
+				};
+				if (VpvGpu::PassWithParamSsboOverflow(
+					gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_materialize_lazy_lc_delta", matHdr, kShaderMaterializeLazyLcDeltaBody,
+					matDescs, 3, matVars, 2, Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
+				{
+					++totalDispatches;
+					if (gpu_->lateCarry.OnOnTimeFrameGpu(gpu, dispatch, gpu_->lazyLcSeq, gpu_->tdDeltaTex, gpu_->lazyLcCleanYTex, &standIns_, gpu_->lazyLcInCodeScale))
+						++totalDispatches;
+				}
+			}
+			gpu_->ClearLazyLcSeed();
 		}
+
+		const bool useNative16Y = ShouldUseNorm16Bands(cfg) && (fmtR16 != nullptr) &&
+			(srcY->params.format != nullptr && srcY->params.format->type != PL_FMT_FLOAT) &&
+			(outFmtY != nullptr && outFmtY->type != PL_FMT_FLOAT);
+		const double nativeCuY = useNative16Y ? ResolveNativeBridgeCodeUnit(cuY, cfg.sourceBits) : 1.0;
+		const double curInCodeScaleY = useNative16Y ? (1.0 / nativeCuY) : 1.0;
+		const pl_fmt yCodeFmt = useNative16Y ? fmtR16 : fmtR32;
+
 		const bool needRecYScratch = (p10Frame != nullptr) || perPictureOnly;
 		if (needRecYScratch &&
-			!Gpu::Detail::EnsureTex(gpu, gpu_->recYScratchTex, w, h, fmtR32, true, true, false, false))
+			!Gpu::Detail::EnsureTex(gpu, gpu_->recYScratchTex, w, h, yCodeFmt, true, true, false, false))
 		{
 			return false;
 		}
@@ -683,19 +773,19 @@ namespace TdV2
 		bool hasCleanY = false;
 		pl_tex curCleanOrCodeTex = gpu_->EnsureCodeRingLuma(
 			gpu, dispatch, seq, srcY, cfg.sourceBits, cuY,
-			p10Frame, needRecYScratch ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches, !perPictureOnly);
+			p10Frame, needRecYScratch ? gpu_->recYScratchTex : nullptr, hasCleanY, totalDispatches, !perPictureOnly,
+			useNative16Y, nativeCuY);
 		if (curCleanOrCodeTex == nullptr)
 			return false;
 		pl_tex recYCodeTex = needRecYScratch ? gpu_->recYScratchTex : curCleanOrCodeTex;
-		pl_tex outYCodeTex = gpu_->outYCodeTex;
-		pl_tex tdDeltaTex = gpu_->tdDeltaTex;
 
 		// Pack 16-px cell motion atlas (slots 0=prevPeak, 1=nextPeak, 2=carry) from IVectorEngine::FieldOf.
 		const int cellsW = (w + cfg.cellPx - 1) / cfg.cellPx;
 		const int cellsH = (h + cfg.cellPx - 1) / cfg.cellPx;
 		if (!Gpu::Detail::EnsureTex(gpu, gpu_->motionVecAtlasTex, 3 * cellsW, cellsH, fmtRGBA32, true, true, false, false) ||
 			!Gpu::Detail::EnsureTex(gpu, gpu_->motionMetaAtlasTex, 3 * cellsW, cellsH, fmtRGBA32, true, true, false, false) ||
-			!Gpu::Detail::EnsureTex(gpu, gpu_->dummyFieldTex, 1, 1, fmtRGBA32, true, true, false, false))
+			!Gpu::Detail::EnsureTex(gpu, gpu_->dummyFieldTex, 1, 1, fmtRGBA32, true, false, false, false) ||
+			!Gpu::Detail::EnsureTex(gpu, gpu_->dummyFieldTexNext, 1, 1, fmtRGBA32, true, false, false, false))
 		{
 			return false;
 		}
@@ -708,8 +798,8 @@ namespace TdV2
 		bool hasNextFb = false;
 		pl_tex prevFieldTex = gpu_->dummyFieldTex;
 		pl_tex prevOppTex = gpu_->dummyFieldTex;
-		pl_tex nextFieldTex = gpu_->dummyFieldTex;
-		pl_tex nextOppTex = gpu_->dummyFieldTex;
+		pl_tex nextFieldTex = gpu_->dummyFieldTexNext;
+		pl_tex nextOppTex = gpu_->dummyFieldTexNext;
 		float prevSign = 1.0f;
 		float nextSign = 1.0f;
 		if (!perPictureOnly && gpu_->vectorEngine != nullptr && seq >= 1u)
@@ -907,14 +997,20 @@ namespace TdV2
 			if (isCut || !gpu_->lateCarry.HasStoredDelta() || (!hasPrevMotion && !prevCamH.valid))
 			{
 				if (isCut)
+				{
 					gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
+					gpu_->ClearLazyLcSeed();
+				}
 				return false;
 			}
+			if (!Gpu::Detail::EnsureTex(gpu, gpu_->outYCodeTex, w, h, fmtR32, true, true, false, false))
+				return false;
 			const Gpu::Detail::ResolvedA2StepPrior a2 = Gpu::Detail::ResolveA2StepPrior(
 				activeIn.hasStepPrior, effEstimatedStepDelta, kDeadZonePhiInter, 0.0, &standIns_, cfg.sourceBits);
 			Gpu::GpuLateCarryInput lci{};
 			lci.seq = seq;
 			lci.curCleanTex = curCleanOrCodeTex;
+			lci.curCleanCodeScale = curInCodeScaleY;
 			lci.active = activeAr;
 			lci.motionVecTex = gpu_->motionVecAtlasTex;
 			lci.motionMetaTex = gpu_->motionMetaAtlasTex;
@@ -925,7 +1021,7 @@ namespace TdV2
 			lci.cellPx = cfg.cellPx;
 
 			const Gpu::GpuLateCarryDecision lco =
-				gpu_->lateCarry.OnLateFrameGpu(gpu, dispatch, lci, outYCodeTex, &standIns_);
+				gpu_->lateCarry.OnLateFrameGpu(gpu, dispatch, lci, gpu_->outYCodeTex, &standIns_);
 			if (syncFallback && lco.fallback.engaged)
 				syncFallback(lco.fallback);
 			if (!lco.carried)
@@ -938,18 +1034,20 @@ namespace TdV2
 			const std::string lcHdr = VpvGpu::DefineInt("TD_BR_W", w) + VpvGpu::DefineInt("TD_BR_H", h);
 			pl_shader_desc lcDescs[3] = {
 				VpvGpu::Sampled("in_rec_y", recYCodeTex),
-				VpvGpu::Sampled("in_lc_delta", outYCodeTex),
+				VpvGpu::Sampled("in_lc_delta", gpu_->outYCodeTex),
 				VpvGpu::Storage("out_plane_y", gpu_->outPlanes[slotIdx][0])
 			};
 			float uCuF = static_cast<float>(cuY);
 			float uFadeF = static_cast<float>(fadeKeep);
-			pl_shader_var lcVars[2] = {
+			float uInScaleLc = static_cast<float>(curInCodeScaleY);
+			pl_shader_var lcVars[3] = {
 				VpvGpu::Var("u_code_unit", &uCuF),
-				VpvGpu::Var("u_fade_keep", &uFadeF)
+				VpvGpu::Var("u_fade_keep", &uFadeF),
+				VpvGpu::Var("u_in_code_scale", &uInScaleLc)
 			};
 			if (!VpvGpu::PassWithParamSsboOverflow(
 				gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_apply_late_carry", lcHdr, kShaderApplyLateCarryBody,
-				lcDescs, 3, lcVars, 2, Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
+				lcDescs, 3, lcVars, 3, Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				return false;
 			}
@@ -997,7 +1095,8 @@ namespace TdV2
 		{
 			for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
 			{
-				if (s.valid && s.seq == seq - 1u && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits)
+				if (s.valid && s.seq == seq - 1u && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits &&
+				    s.isNorm16 == useNative16Y && std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
 				{
 					prevCleanTex = s.codeTex;
 					prevCleanSeq = s.seq;
@@ -1022,7 +1121,8 @@ namespace TdV2
 					{
 						bool dummyClean = false;
 						prevCleanTex = gpu_->EnsureCodeRingLuma(
-							gpu, dispatch, seq - 1u, pTex, cfg.sourceBits, prevCu, nullptr, nullptr, dummyClean, totalDispatches);
+							gpu, dispatch, seq - 1u, pTex, cfg.sourceBits, prevCu, nullptr, nullptr, dummyClean, totalDispatches,
+							true, useNative16Y, nativeCuY);
 						if (prevCleanTex != nullptr)
 							prevCleanSeq = seq - 1u;
 					}
@@ -1037,7 +1137,8 @@ namespace TdV2
 			const uint64_t fSeq = seq + 1u;
 			for (const LiveGpuRuntime::CodeRingSlot& s : gpu_->codeRing)
 			{
-				if (s.valid && s.seq == fSeq && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits)
+				if (s.valid && s.seq == fSeq && s.w == w && s.h == h && s.sourceBits == cfg.sourceBits &&
+				    s.isNorm16 == useNative16Y && std::fabs(s.codeScale - curInCodeScaleY) <= 1e-4)
 				{
 					nextCleanTex = s.codeTex;
 					nextCleanSeq = fSeq;
@@ -1062,13 +1163,15 @@ namespace TdV2
 					{
 						bool dummyClean = false;
 						nextCleanTex = gpu_->EnsureCodeRingLuma(
-							gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches);
+							gpu, dispatch, fSeq, nTex, cfg.sourceBits, nextCu, nullptr, nullptr, dummyClean, totalDispatches,
+							true, useNative16Y, nativeCuY);
 						if (nextCleanTex != nullptr)
 							nextCleanSeq = fSeq;
 					}
 				}
 			}
-			if (nextCleanTex != nullptr && !gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, activeAr))
+			if (nextCleanTex != nullptr && BandRingActiveForDims(cfg, w, h) &&
+				!gpu_->lumaEngine.HasWarmBandRingFrame(fSeq, nextCleanTex, cfg.sourceBits, activeAr))
 			{
 				if (gpu_->sparePrecomputeRuns > 0u)
 					liveFarthestMissing_ = true;
@@ -1097,6 +1200,8 @@ namespace TdV2
 		gi.receivedYTex = recYCodeTex;
 		gi.cleanYTex = curHasClean ? curCleanTex : nullptr;
 		gi.hasCleanSplit = curHasClean;
+		gi.inputCodeScale = curInCodeScaleY;
+		gi.outputCodeScale = cuY;
 		gi.prevPeak.cleanTex = prevCleanTex;
 		gi.prevPeak.cleanSeq = prevCleanSeq;
 		gi.prevPeak.isExactCopyOfCurrent = (!perPictureOnly && activeIn.codingGrid.valid && activeIn.codingGrid.exactCopyFracPrev1 >= 0.999);
@@ -1126,9 +1231,10 @@ namespace TdV2
 		gi.frameRole = !perPictureOnly ? activeIn.role.role : QualityPattern::FrameRole::Unknown;
 		gi.isConfirmedPeak = !perPictureOnly && activeIn.role.isConfirmedPeak;
 
+		// F2 Inline p4 repack: write directly to gpu_->outPlanes[slotIdx][0] (eliminates outYCodeTex, tdDeltaTex, and td_stage4_repack_luma_plane!).
 		Gpu::GpuFrameOutput go{};
-		go.outputYTex = outYCodeTex;
-		go.tdDeltaTex = tdDeltaTex;
+		go.outputYTex = gpu_->outPlanes[slotIdx][0];
+		go.tdDeltaTex = nullptr;
 		go.readbackCellDiagnostics = false;
 
 		const bool lumaOk = gpu_->lumaEngine.ProcessFrameGpu(gpu, dispatch, gi, go, &gpu_->arena, &standIns_);
@@ -1143,30 +1249,28 @@ namespace TdV2
 		}
 		totalDispatches += go.dispatchCount;
 
-		// Arm H4 LateCarry controller snapshot with the freshly solved luma tdDeltaTex + curCleanTex.
+		// F2 Lazy H4 LateCarry arming: zero persistent LateCarry/tdDeltaTex allocation & zero snapshot dispatches on normal on-time frames!
 		if (allowLateCarryByVram && !perPictureOnly && !effectiveCadenceRepeat)
 		{
 			if (isCut)
-				gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
-			(void)gpu_->lateCarry.OnOnTimeFrameGpu(gpu, dispatch, seq, tdDeltaTex, curCleanTex, &standIns_);
-		}
-
-		// Repack repaired luma codes -> gpu_->outPlanes[slotIdx][0].
-		{
-			const std::string repHdr = VpvGpu::DefineInt("TD_BR_W", w) + VpvGpu::DefineInt("TD_BR_H", h);
-			pl_shader_desc rDescs[2] = {
-				VpvGpu::Sampled("in_y_codes", outYCodeTex),
-				VpvGpu::Storage("out_plane_y", gpu_->outPlanes[slotIdx][0])
-			};
-			float uCuYF = static_cast<float>(cuY);
-			pl_shader_var rVars[1] = { VpvGpu::Var("u_code_unit", &uCuYF) };
-			if (!VpvGpu::PassWithParamSsboOverflow(
-				gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_luma_plane", repHdr, kShaderRepackLumaPlaneBody,
-				rDescs, 2, rVars, 1, Gpu::Detail::GroupsFor(w, 16), Gpu::Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
-				return false;
+				gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
+				gpu_->ClearLazyLcSeed();
 			}
-			++totalDispatches;
+			else
+			{
+				if (gpu_->lateCarry.HasStoredDelta() || gpu_->lateCarry.IsExpiredLatched())
+					gpu_->lateCarry.OnCutOrReset(gpu, &standIns_);
+				gpu_->hasLazyLcSeed = true;
+				gpu_->lazyLcSeq = seq;
+				gpu_->lazyLcW = w;
+				gpu_->lazyLcH = h;
+				gpu_->lazyLcOutCuY = cuY;
+				gpu_->lazyLcInCodeScale = curInCodeScaleY;
+				gpu_->lazyLcOutYTex = gpu_->outPlanes[slotIdx][0];
+				gpu_->lazyLcRecYTex = recYCodeTex;
+				gpu_->lazyLcCleanYTex = curCleanTex;
+			}
 		}
 		result.planes[0].texture = gpu_->outPlanes[slotIdx][0];
 
@@ -1269,36 +1373,45 @@ namespace TdV2
 			}
 			const bool haveP10c = (p10cFrame0 != nullptr && p10cFrame1 != nullptr);
 
+			const bool srcCFloat =
+				(source.planes[1].texture->params.format != nullptr && source.planes[1].texture->params.format->type == PL_FMT_FLOAT) ||
+				(!semiPlanarUv && source.planes[2].texture->params.format != nullptr && source.planes[2].texture->params.format->type == PL_FMT_FLOAT);
+			const bool useNative16C = ShouldUseNorm16Bands(cfg) && (fmtRG16 != nullptr) && !srcCFloat;
+			const pl_fmt uvCodeFmt = useNative16C ? fmtRG16 : fmtRG32;
+			const double nativeCuC = useNative16C ? ResolveNativeBridgeCodeUnit(cuC, cfg.sourceBits) : 1.0;
+			const double chInCodeScale = useNative16C ? (1.0 / nativeCuC) : 1.0;
+
 			pl_tex curUvCodeTex = nullptr;
 			pl_tex cleanUvCodeTex = nullptr;
 			pl_tex codedDeltaTex = nullptr;
-			pl_tex outDelivUvTex = nullptr;
-			if (Gpu::Detail::EnsureTex(gpu, gpu_->curUvCodeTex, cw, ch, fmtRG32, true, true, false, false) &&
-				(!haveP10c || Gpu::Detail::EnsureTex(gpu, gpu_->cleanUvCodeTex, cw, ch, fmtRG32, true, true, false, false)) &&
-				Gpu::Detail::EnsureTex(gpu, gpu_->codedDeltaTex, cw, ch, fmtRG32, true, true, false, false) &&
-				Gpu::Detail::EnsureTex(gpu, gpu_->outDelivUvTex, cw, ch, fmtRGBA32, true, true, false, false))
+			if (Gpu::Detail::EnsureTex(gpu, gpu_->curUvCodeTex, cw, ch, uvCodeFmt, true, true, false, false) &&
+				(!haveP10c || Gpu::Detail::EnsureTex(gpu, gpu_->cleanUvCodeTex, cw, ch, uvCodeFmt, true, true, false, false)) &&
+				Gpu::Detail::EnsureTex(gpu, gpu_->codedDeltaTex, cw, ch, fmtRG32, true, true, false, false))
 			{
 				curUvCodeTex = gpu_->curUvCodeTex;
 				cleanUvCodeTex = haveP10c ? gpu_->cleanUvCodeTex : nullptr;
 				codedDeltaTex = gpu_->codedDeltaTex;
-				outDelivUvTex = gpu_->outDelivUvTex;
 			}
 
-			if (curUvCodeTex != nullptr && codedDeltaTex != nullptr && outDelivUvTex != nullptr)
+			if (curUvCodeTex != nullptr && codedDeltaTex != nullptr)
 			{
 				const std::string baseChHdr = VpvGpu::DefineInt("TD_BR_CW", cw) + VpvGpu::DefineInt("TD_BR_CH", ch) +
 					VpvGpu::DefineInt("TD_BR_SEMIPLANAR", semiPlanarUv ? 1 : 0);
 				std::string upChHdr = baseChHdr;
 				float uCuCF = static_cast<float>(cuC);
+				float uStoreScaleCF = static_cast<float>(nativeCuC);
+				float uInCodeScaleCF = static_cast<float>(chInCodeScale);
 				float uSwapF = swapUv ? 1.0f : 0.0f;
 				float uSwapP10cF = (semiPlanarUv && swapUv) ? 1.0f : 0.0f;
-				pl_shader_var repVars[2] = {
-					VpvGpu::Var("u_code_unit_c", &uCuCF),
-					VpvGpu::Var("u_swap_uv", &uSwapF)
-				};
-				pl_shader_var upVars[3] = {
+				pl_shader_var repVars[3] = {
 					VpvGpu::Var("u_code_unit_c", &uCuCF),
 					VpvGpu::Var("u_swap_uv", &uSwapF),
+					VpvGpu::Var("u_in_code_scale_c", &uInCodeScaleCF)
+				};
+				pl_shader_var upVars[4] = {
+					VpvGpu::Var("u_code_unit_c", &uCuCF),
+					VpvGpu::Var("u_swap_uv", &uSwapF),
+					VpvGpu::Var("u_store_scale_c", &uStoreScaleCF),
 					VpvGpu::Var("u_swap_uv_p10c", &uSwapP10cF)
 				};
 				std::vector<pl_shader_desc> upDescs;
@@ -1325,7 +1438,7 @@ namespace TdV2
 					gpu, dispatch, gpu_->bridgeSsboPool,
 					semiPlanarUv ? "td_stage4_unpack_uv_semi" : "td_stage4_unpack_uv_planar",
 					upChHdr, kShaderUnpackChromaCodesBody,
-					upDescs.data(), static_cast<int>(upDescs.size()), upVars, cleanUvCodeTex != nullptr ? 3 : 2,
+					upDescs.data(), static_cast<int>(upDescs.size()), upVars, cleanUvCodeTex != nullptr ? 4 : 3,
 					Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 
 				if (unpackedUv)
@@ -1338,7 +1451,8 @@ namespace TdV2
 						for (const LiveGpuRuntime::ChromaHistSlot& chs : gpu_->chromaHist)
 						{
 							if (chs.valid && chs.seq + 1u == seq && chs.cw == cw && chs.ch == ch &&
-								chs.sourceBits == cfg.sourceBits && chs.uvTex != nullptr)
+								chs.sourceBits == cfg.sourceBits && chs.isNorm16 == useNative16C &&
+								std::fabs(chs.codeScale - chInCodeScale) <= 1e-4 && chs.uvTex != nullptr)
 							{
 								prevUvTex = chs.uvTex;
 								prevUvSeq = chs.seq;
@@ -1394,6 +1508,7 @@ namespace TdV2
 					ci.receivedTex = curUvCodeTex;
 					ci.cleanUvTex = cleanUvCodeTex;
 					ci.hasCleanSplit = (cleanUvCodeTex != nullptr);
+					ci.inputCodeScale = chInCodeScale;
 					ci.prevPeak.cleanUvTex = prevUvTex;
 					if (prevUvTex != nullptr)
 						ci.prevPeak.SetCleanSeq(prevUvSeq);
@@ -1446,9 +1561,10 @@ namespace TdV2
 					ci.lumaActiveRefCount = freshLumaK;
 					ci.frameRole = gi.frameRole;
 
+					// F2: Skip outDelivUvTex & td_v2_chroma_apply_yuv on identity grid; repack applies codedDeltaTex inline!
 					Gpu::ChromaGpuOutput co{};
 					co.outCodedDeltaTex = codedDeltaTex;
-					co.outDeliveredUvTex = outDelivUvTex;
+					co.outDeliveredUvTex = nullptr;
 
 					const bool chromaOk = gpu_->chromaEngine.ProcessChromaGpu(gpu, dispatch, ci, co, &gpu_->arena, &standIns_);
 					if (syncFallback)
@@ -1459,24 +1575,26 @@ namespace TdV2
 						bool repackedUv = false;
 						if (semiPlanarUv)
 						{
-							pl_shader_desc rpDescs[2] = {
-								VpvGpu::Sampled("in_uv_codes", outDelivUvTex),
+							pl_shader_desc rpDescs[3] = {
+								VpvGpu::Sampled("in_uv_codes", curUvCodeTex),
+								VpvGpu::Sampled("in_coded_delta", codedDeltaTex),
 								VpvGpu::Storage("out_plane_uv", gpu_->outPlanes[slotIdx][1])
 							};
 							repackedUv = VpvGpu::PassWithParamSsboOverflow(
 								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_semi", baseChHdr, kShaderRepackChromaPlanesBody,
-								rpDescs, 2, repVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+								rpDescs, 3, repVars, 3, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 						}
 						else
 						{
-							pl_shader_desc rpDescs[3] = {
-								VpvGpu::Sampled("in_uv_codes", outDelivUvTex),
+							pl_shader_desc rpDescs[4] = {
+								VpvGpu::Sampled("in_uv_codes", curUvCodeTex),
+								VpvGpu::Sampled("in_coded_delta", codedDeltaTex),
 								VpvGpu::Storage("out_plane_cb", gpu_->outPlanes[slotIdx][1]),
 								VpvGpu::Storage("out_plane_cr", gpu_->outPlanes[slotIdx][2])
 							};
 							repackedUv = VpvGpu::PassWithParamSsboOverflow(
 								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_repack_uv_planar", baseChHdr, kShaderRepackChromaPlanesBody,
-								rpDescs, 3, repVars, 2, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
+								rpDescs, 4, repVars, 3, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16);
 						}
 						if (repackedUv)
 						{
@@ -1508,31 +1626,20 @@ namespace TdV2
 							syncFallback(FallbackCatalog::Engaged("product.temporal_detail", "Temporal detail GPU chroma pass failed (" + co.lastError + ")"));
 					}
 
-					// Save already-unpacked clean/received UV codes into 2-slot history ring without re-unpacking raw source.planes.
+					// F2 O(1) UV Ring Pointer Swap (eliminates td_stage4_copy_hist_uv dispatch & DRAM copy!).
 					if (!perPictureOnly && !effectiveCadenceRepeat)
 					{
 						LiveGpuRuntime::ChromaHistSlot& dstHist = gpu_->chromaHist[static_cast<size_t>(gpu_->chromaHistWrite)];
-						if (Gpu::Detail::EnsureTex(gpu, dstHist.uvTex, cw, ch, fmtRG32, true, true, false, false))
-						{
-							pl_tex histSrcUv = (cleanUvCodeTex != nullptr) ? cleanUvCodeTex : curUvCodeTex;
-							pl_shader_desc hDescs[2] = {
-								VpvGpu::Sampled("in_uv_codes", histSrcUv),
-								VpvGpu::Storage("out_uv_codes", dstHist.uvTex)
-							};
-							const std::string copyHdr = VpvGpu::DefineInt("TD_BR_CW", cw) + VpvGpu::DefineInt("TD_BR_CH", ch);
-							if (VpvGpu::PassWithParamSsboOverflow(
-								gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_copy_hist_uv", copyHdr, kShaderCopyUvCodesBody,
-								hDescs, 2, nullptr, 0, Gpu::Detail::GroupsFor(cw, 16), Gpu::Detail::GroupsFor(ch, 16), 0, 16, 16))
-							{
-								++totalDispatches;
-								dstHist.valid = true;
-								dstHist.seq = seq;
-								dstHist.cw = cw;
-								dstHist.ch = ch;
-								dstHist.sourceBits = cfg.sourceBits;
-								gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
-							}
-						}
+						pl_tex& srcHistRef = (cleanUvCodeTex != nullptr) ? gpu_->cleanUvCodeTex : gpu_->curUvCodeTex;
+						std::swap(dstHist.uvTex, srcHistRef);
+						dstHist.valid = (dstHist.uvTex != nullptr);
+						dstHist.seq = seq;
+						dstHist.cw = cw;
+						dstHist.ch = ch;
+						dstHist.sourceBits = cfg.sourceBits;
+						dstHist.isNorm16 = useNative16C;
+						dstHist.codeScale = chInCodeScale;
+						gpu_->chromaHistWrite = 1 - gpu_->chromaHistWrite;
 					}
 				}
 			}

@@ -123,24 +123,54 @@ vec2 td_pack_band_ld3(vec2 ld3) { return ld3; }
 vec2 td_unpack_band_ld3(vec2 u) { return u; }
 #endif
 
-// Stage-2 Amendment V-10: FTZ-safe R32_UINT 2-LSB flag packing for deltaScratch (!runDctPocs):
-// Immune to D3D11 subnormal flush-to-zero when outX == 0.0f && flags != 0; pre-rounds +2u for e >= 12.
-uint td_pack_delta_u32(float x, uint flags)
+// Phase 2A (Stage-2 V-10): FTZ-safe R32F 2-LSB flag packing for deltaScratch (!runDctPocs):
+// Uses normalized IEEE-754 sentinel (exp==1: 0x00800000u | fl, ~1.175e-38) whenever |x| < 2^-120 && fl != 0,
+// so D3D11 subnormal flush-to-zero NEVER drops flags when outX == 0.0f && flags != 0; pre-rounds +2u for exp >= 12.
+// Works natively with libplacebo-388 PL_DESC_STORAGE_IMG (image2D r32f) and lives directly inside ScratchArena!
+float td_pack_delta_r32f(float x, uint flags)
 {
-    uint bits = floatBitsToUint(td_is_bad(x) ? 0.0 : x);
+    uint fl = flags & 3u;
+    if (td_is_bad(x))
+        return (fl != 0u) ? uintBitsToFloat(0x00800000u | fl) : 0.0;
+    uint bits = floatBitsToUint(x);
     uint expField = (bits >> 23u) & 0xFFu;
+    if (expField < 7u)
+        return (fl != 0u) ? uintBitsToFloat(0x00800000u | fl) : 0.0;
     if (expField >= 12u && expField < 254u)
         bits = (bits + 2u) & 0xFFFFFFFCu;
     else
         bits = bits & 0xFFFFFFFCu;
-    return bits | (flags & 3u);
+    return uintBitsToFloat(bits | fl);
 }
-vec2 td_unpack_delta_u32(uint packed)
+vec2 td_unpack_delta_r32f(float raw)
 {
-    float val = uintBitsToFloat(packed & 0xFFFFFFFCu);
-    float fl = float(packed & 3u);
-    return vec2(td_is_bad(val) ? 0.0 : val, fl);
+    uint packed = floatBitsToUint(raw);
+    uint fl = packed & 3u;
+    uint valBits = packed & 0xFFFFFFFCu;
+    uint expField = (valBits >> 23u) & 0xFFu;
+    float val = (expField <= 1u) ? 0.0 : uintBitsToFloat(valBits);
+    return vec2(td_is_bad(val) ? 0.0 : val, float(fl));
 }
+
+#if defined(TD_DELTA_PACKED_R32F) && TD_DELTA_PACKED_R32F
+#define TD_FETCH_DELTA(tex, coord) td_unpack_delta_r32f(texelFetch(tex, coord, 0).x)
+#else
+#define TD_FETCH_DELTA(tex, coord) texelFetch(tex, coord, 0).xy
+#endif
+
+// Phase 2A (F2): Optional exact VpvGpu::CodeUnit scaling for native R16/RG16 Stage-4 bridge (pure identity when OFF).
+#if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
+float td_in_code(float v) { return td_is_bad(v) ? v : (v * u_in_code_scale); }
+vec2 td_in_code2(vec2 v) { return vec2(td_in_code(v.x), td_in_code(v.y)); }
+#else
+float td_in_code(float v) { return v; }
+vec2 td_in_code2(vec2 v) { return v; }
+#endif
+#if defined(TD_OUT_CODE_SCALE) && TD_OUT_CODE_SCALE
+float td_out_code(float v) { return td_is_bad(v) ? v : (v * u_out_code_scale); }
+#else
+float td_out_code(float v) { return v; }
+#endif
 
 vec2 td_cam_subblock_res(vec2 mvPx, int cx, int cy, float h0, float h1, float h2, float h3, float h4, float h5, float h6, float h7, float h8)
 {
@@ -552,7 +582,7 @@ ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 
-float rawClean = texelFetch(src_clean, p, 0).x;
+float rawClean = td_in_code(texelFetch(src_clean, p, 0).x);
 float cVal = td_is_bad(rawClean) ? 0.0 : rawClean;
 #if !defined(TD_SEED_HAS_CARRY) || TD_SEED_HAS_CARRY
 imageStore(dst_carry, p, vec4(cVal, 0.0, 0.0, 0.0));
@@ -562,12 +592,12 @@ imageStore(dst_clean, p, vec4(cVal, 0.0, 0.0, 0.0));
 #endif
 #if TD_SEED_HAS_OUT_Y
 #if TD_SEED_DISTINCT_REC
-float rawRec = texelFetch(src_rec, p, 0).x;
+float rawRec = td_in_code(texelFetch(src_rec, p, 0).x);
 #else
 float rawRec = rawClean;
 #endif
 float rVal = td_is_bad(rawRec) ? 0.0 : rawRec;
-imageStore(dst_out_y, p, vec4(rVal, 0.0, 0.0, 0.0));
+imageStore(dst_out_y, p, vec4(td_out_code(rVal), 0.0, 0.0, 0.0));
 #endif
 #if TD_SEED_HAS_DELTA
 imageStore(dst_delta, p, vec4(0.0));

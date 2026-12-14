@@ -35,16 +35,43 @@ namespace Gpu
 {
 	namespace LateCarryShaders
 	{
-		// Copy on-time delta & clean GPU textures into persistent carry snapshots and initialize valid mask = 1.0.
+		// Signed R16 UNORM packing helpers for LateCarry persistent ping-pong textures (-50% VRAM: 189.84 -> 94.92 MiB @ 4K!).
+		// Exact dyadic quantization: delta = 1/256 code/LSB at zero 32768/65535 ([-128, +127.996]);
+		// clean = 1/8 code/LSB at zero 4096/65535 ([-512, +7679.875]). Zero-error round-trip for every integer code/delta!
+		constexpr const char* kPassLateCarryPackHelpers = R"GLSL(
+const float TD_LC_DELTA_Z = 32768.0 / 65535.0;
+const float TD_LC_DELTA_SCALE = 65535.0 / 256.0;
+const float TD_LC_CLEAN_Z = 4096.0 / 65535.0;
+const float TD_LC_CLEAN_SCALE = 65535.0 / 8.0;
+
+float td_lc_pack_delta(float d)
+{
+    return clamp(TD_LC_DELTA_Z + d / TD_LC_DELTA_SCALE, 0.0, 1.0);
+}
+float td_lc_unpack_delta(float u)
+{
+    return (u - TD_LC_DELTA_Z) * TD_LC_DELTA_SCALE;
+}
+float td_lc_pack_clean(float c)
+{
+    return clamp(TD_LC_CLEAN_Z + c / TD_LC_CLEAN_SCALE, 0.0, 1.0);
+}
+float td_lc_unpack_clean(float u)
+{
+    return (u - TD_LC_CLEAN_Z) * TD_LC_CLEAN_SCALE;
+}
+)GLSL";
+
+		// Copy on-time delta & clean GPU textures into persistent R16 carry snapshots and initialize valid mask = 1.0.
 		constexpr const char* kPassLateCarrySnapshot = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 float d = texelFetch(src_delta, p, 0).x;
-float c = texelFetch(src_clean, p, 0).x;
+float c = texelFetch(src_clean, p, 0).x * u_clean_code_scale;
 bool bad = td_is_bad(d) || td_is_bad(c);
-imageStore(dst_delta, p, vec4(bad ? 0.0 : d, 0.0, 0.0, 0.0));
-imageStore(dst_clean, p, vec4(bad ? 0.0 : c, 0.0, 0.0, 0.0));
+imageStore(dst_delta, p, vec4(td_lc_pack_delta(bad ? 0.0 : d), 0.0, 0.0, 0.0));
+imageStore(dst_clean, p, vec4(td_lc_pack_clean(bad ? 0.0 : c), 0.0, 0.0, 0.0));
 imageStore(dst_valid, p, vec4(bad ? 0.0 : 1.0, 0.0, 0.0, 0.0));
 )GLSL";
 
@@ -68,9 +95,10 @@ int ax1 = int(round(u_ax1));
 int ay1 = int(round(u_ay1));
 if (ax1 <= ax0 || ay1 <= ay0 || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 {
+    float oobC = texelFetch(cur_clean, p, 0).x * u_clean_code_scale;
     imageStore(out_delta, p, vec4(0.0));
-    imageStore(next_delta, p, vec4(0.0));
-    imageStore(next_clean, p, vec4(texelFetch(cur_clean, p, 0).x, 0.0, 0.0, 0.0));
+    imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
+    imageStore(next_clean, p, vec4(td_lc_pack_clean(td_is_bad(oobC) ? 0.0 : oobC), 0.0, 0.0, 0.0));
     imageStore(next_valid, p, vec4(0.0));
     return;
 }
@@ -81,14 +109,14 @@ int motXOff = max(0, int(round(u_mot_x_off)));
 vec2 mv = texelFetch(motion_vec, ivec2(cx + motXOff, cy), 0).xy;
 vec2 mm = texelFetch(motion_meta, ivec2(cx + motXOff, cy), 0).xy;
 int mCls = int(round(mm.x));
-float curC = texelFetch(cur_clean, p, 0).x;
+float curC = texelFetch(cur_clean, p, 0).x * u_clean_code_scale;
 
 // UPG-HIGH-3 / RED-BUG-4: Strictly zero delta on Overlay (3), DynamicTexture (4), invalid motion, or non-finite values!
 if (mm.y < 0.5 || mCls == TD_CLS_OVERLAY || mCls == TD_CLS_DYN_TEX || td_is_bad(mv.x) || td_is_bad(mv.y) || td_is_bad(curC))
 {
     imageStore(out_delta, p, vec4(0.0));
-    imageStore(next_delta, p, vec4(0.0));
-    imageStore(next_clean, p, vec4(td_is_bad(curC) ? 0.0 : curC, 0.0, 0.0, 0.0));
+    imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
+    imageStore(next_clean, p, vec4(td_lc_pack_clean(td_is_bad(curC) ? 0.0 : curC), 0.0, 0.0, 0.0));
     imageStore(next_valid, p, vec4(0.0));
     return;
 }
@@ -99,8 +127,8 @@ bool inBounds = (sLocal.x >= 0.0 && sLocal.y >= 0.0 && sLocal.x <= float(sz.x - 
 if (!inBounds)
 {
     imageStore(out_delta, p, vec4(0.0));
-    imageStore(next_delta, p, vec4(0.0));
-    imageStore(next_clean, p, vec4(curC, 0.0, 0.0, 0.0));
+    imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
+    imageStore(next_clean, p, vec4(td_lc_pack_clean(curC), 0.0, 0.0, 0.0));
     imageStore(next_valid, p, vec4(0.0));
     return;
 }
@@ -125,8 +153,8 @@ if (u_has_fo_mask > 0.5)
     if (max(foCur, foPrev) > 0.5)
     {
         imageStore(out_delta, p, vec4(0.0));
-        imageStore(next_delta, p, vec4(0.0));
-        imageStore(next_clean, p, vec4(curC, 0.0, 0.0, 0.0));
+        imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
+        imageStore(next_clean, p, vec4(td_lc_pack_clean(curC), 0.0, 0.0, 0.0));
         imageStore(next_valid, p, vec4(0.0));
         return;
     }
@@ -138,22 +166,22 @@ float vMin = min(min(texelFetch(prev_valid, p00, 0).x, texelFetch(prev_valid, p1
 if (vMin < 0.5)
 {
     imageStore(out_delta, p, vec4(0.0));
-    imageStore(next_delta, p, vec4(0.0));
-    imageStore(next_clean, p, vec4(curC, 0.0, 0.0, 0.0));
+    imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
+    imageStore(next_clean, p, vec4(td_lc_pack_clean(curC), 0.0, 0.0, 0.0));
     imageStore(next_valid, p, vec4(0.0));
     return;
 }
 
-float d00 = texelFetch(prev_delta, p00, 0).x;
-float d10 = texelFetch(prev_delta, p10, 0).x;
-float d01 = texelFetch(prev_delta, p01, 0).x;
-float d11 = texelFetch(prev_delta, p11, 0).x;
+float d00 = td_lc_unpack_delta(texelFetch(prev_delta, p00, 0).x);
+float d10 = td_lc_unpack_delta(texelFetch(prev_delta, p10, 0).x);
+float d01 = td_lc_unpack_delta(texelFetch(prev_delta, p01, 0).x);
+float d11 = td_lc_unpack_delta(texelFetch(prev_delta, p11, 0).x);
 float wDelta = mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
 
-float c00 = texelFetch(prev_clean, p00, 0).x;
-float c10 = texelFetch(prev_clean, p10, 0).x;
-float c01 = texelFetch(prev_clean, p01, 0).x;
-float c11 = texelFetch(prev_clean, p11, 0).x;
+float c00 = td_lc_unpack_clean(texelFetch(prev_clean, p00, 0).x);
+float c10 = td_lc_unpack_clean(texelFetch(prev_clean, p10, 0).x);
+float c01 = td_lc_unpack_clean(texelFetch(prev_clean, p01, 0).x);
+float c11 = td_lc_unpack_clean(texelFetch(prev_clean, p11, 0).x);
 float wClean = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 
 float bound = u_pixel_bound_kappa * sqrt(max(0.0, u_step_total_var));
@@ -187,8 +215,8 @@ if (!td_is_bad(wDelta) && !td_is_bad(wClean))
 }
 
 imageStore(out_delta, p, vec4(outD, 0.0, 0.0, 0.0));
-imageStore(next_delta, p, vec4(nextBaseD, 0.0, 0.0, 0.0));
-imageStore(next_clean, p, vec4(td_is_bad(wClean) ? curC : wClean, 0.0, 0.0, 0.0));
+imageStore(next_delta, p, vec4(td_lc_pack_delta(nextBaseD), 0.0, 0.0, 0.0));
+imageStore(next_clean, p, vec4(td_lc_pack_clean(td_is_bad(wClean) ? curC : wClean), 0.0, 0.0, 0.0));
 imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 )GLSL";
 	} // namespace LateCarryShaders
@@ -206,6 +234,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		double stepTotalVar = 0.0;
 		double pixelBoundKappa = kPixelBoundKappaDefault;
 		int cellPx = kCanonicalBlockPx;
+		double curCleanCodeScale = 1.0; // F2: 1.0 for R32F codes, 1/nativeCuY for R16 UNORM bridge
 	};
 
 	struct GpuLateCarryDecision
@@ -240,10 +269,11 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			const uint64_t px = static_cast<uint64_t>(w) * static_cast<uint64_t>(h);
 			const uint64_t cw = static_cast<uint64_t>((w + effCellPx - 1) / effCellPx);
 			const uint64_t ch = static_cast<uint64_t>((h + effCellPx - 1) / effCellPx);
+			const uint64_t bR16 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::R16);
 			const uint64_t bR32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::R32F);
 			const uint64_t bRGBA32 = VpSkeleton::BytesPerTexel(VpSkeleton::TexFormat::RGBA32F);
-			// 2 ping-pong slots x (deltaTex_ + cleanTex_ + validTex_) R32F + motVecTex_ + motMetaTex_ RGBA32F + foMaskUploadTex_ R32F.
-			return 6u * px * bR32 + 2u * (cw * ch) * bRGBA32 + static_cast<uint64_t>(cw * ch) * bR32;
+			// F2 signed-R16: 2 ping-pong slots x (deltaTex_ + cleanTex_ + validTex_) R16 + motVecTex_ + motMetaTex_ RGBA32F + foMaskUploadTex_ R32F.
+			return 6u * px * bR16 + 2u * (cw * ch) * bRGBA32 + static_cast<uint64_t>(cw * ch) * bR32;
 		}
 
 		uint64_t AllocatedPersistentVramBytes() const
@@ -366,7 +396,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			uint64_t seq,
 			pl_tex curDeltaTex,
 			pl_tex curCleanTex,
-			StandInRegistry* standIns = nullptr)
+			StandInRegistry* standIns = nullptr,
+			double curCleanCodeScale = 1.0)
 		{
 			if (!gpu || !dispatch || !curDeltaTex || !curCleanTex)
 				return false;
@@ -377,12 +408,12 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			if (w <= 0 || h <= 0 || curDeltaTex->params.w != w || curDeltaTex->params.h != h)
 				return false;
 
-			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
-			if (!fmtR32)
+			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
+			if (!fmtR16)
 				return false;
-			if (!Detail::EnsureTex(gpu, deltaTex_[0], w, h, fmtR32, true, true, false, false) ||
-			    !Detail::EnsureTex(gpu, cleanTex_[0], w, h, fmtR32, true, true, false, false) ||
-			    !Detail::EnsureTex(gpu, validTex_[0], w, h, fmtR32, true, true, false, false))
+			if (!Detail::EnsureTex(gpu, deltaTex_[0], w, h, fmtR16, true, true, false, false) ||
+			    !Detail::EnsureTex(gpu, cleanTex_[0], w, h, fmtR16, true, true, false, false) ||
+			    !Detail::EnsureTex(gpu, validTex_[0], w, h, fmtR16, true, true, false, false))
 			{
 				return false;
 			}
@@ -390,7 +421,11 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 
 			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 			const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
-			const std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx) + Shaders::kCoreHelpers;
+			const std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx) +
+				Shaders::kCoreHelpers + LateCarryShaders::kPassLateCarryPackHelpers;
+			float uCleanScale = (std::isfinite(curCleanCodeScale) && curCleanCodeScale > 0.0)
+				? static_cast<float>(curCleanCodeScale)
+				: 1.0f;
 			pl_shader_desc d[5] = {
 				VpvGpu::Sampled("src_delta", curDeltaTex),
 				VpvGpu::Sampled("src_clean", curCleanTex),
@@ -398,8 +433,9 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Storage("dst_clean", cleanTex_[0]),
 				VpvGpu::Storage("dst_valid", validTex_[0])
 			};
+			pl_shader_var vs[1] = { VpvGpu::Var("u_clean_code_scale", &uCleanScale) };
 			if (!VpvGpu::Pass(dispatch, "td_v2_lc_snapshot", hdr, LateCarryShaders::kPassLateCarrySnapshot,
-			                  d, 5, nullptr, 0, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
+			                  d, 5, vs, 1, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 			{
 				return false;
 			}
@@ -535,12 +571,13 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				return makeExpired("empty active rect");
 			}
 
+			const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
 			const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 			const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
-			if (!fmtR32 || !fmtRGBA32)
+			if (!fmtR16 || !fmtR32 || !fmtRGBA32)
 			{
 				++lateStreak_;
-				return makeExpired("FP32 formats unsupported");
+				return makeExpired("R16/FP32 formats unsupported");
 			}
 
 			if (!Detail::EnsureTex(gpu, motVecTex_, cw, ch, fmtRGBA32, true, false, true, false) ||
@@ -602,9 +639,9 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			}
 
 			const int nextSlot = 1 - curSlot_;
-			if (!Detail::EnsureTex(gpu, deltaTex_[nextSlot], w, h, fmtR32, true, true, false, false) ||
-			    !Detail::EnsureTex(gpu, cleanTex_[nextSlot], w, h, fmtR32, true, true, false, false) ||
-			    !Detail::EnsureTex(gpu, validTex_[nextSlot], w, h, fmtR32, true, true, false, false))
+			if (!Detail::EnsureTex(gpu, deltaTex_[nextSlot], w, h, fmtR16, true, true, false, false) ||
+			    !Detail::EnsureTex(gpu, cleanTex_[nextSlot], w, h, fmtR16, true, true, false, false) ||
+			    !Detail::EnsureTex(gpu, validTex_[nextSlot], w, h, fmtR16, true, true, false, false))
 			{
 				++lateStreak_;
 				return makeExpired("ping-pong carry alloc failed");
@@ -660,6 +697,10 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			if (foTex != nullptr)
 				hdr += "#define TD_LC_HAS_FO_MASK 1\n";
 			hdr += Shaders::kCoreHelpers;
+			hdr += LateCarryShaders::kPassLateCarryPackHelpers;
+			float uCleanScale = (std::isfinite(in.curCleanCodeScale) && in.curCleanCodeScale > 0.0)
+				? static_cast<float>(in.curCleanCodeScale)
+				: 1.0f;
 			pl_shader_desc d[11] = {
 				VpvGpu::Sampled("cur_clean", in.curCleanTex),
 				VpvGpu::Sampled("prev_delta", deltaTex_[curSlot_]),
@@ -673,7 +714,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Storage("next_valid", validTex_[nextSlot]),
 				VpvGpu::Sampled("fo_mask", foTex)
 			};
-			pl_shader_var v[9] = {
+			pl_shader_var v[10] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
@@ -682,10 +723,11 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				VpvGpu::Var("u_step_total_var", &uStepVar),
 				VpvGpu::Var("u_pixel_bound_kappa", &uKappa),
 				VpvGpu::Var("u_mot_x_off", &uMotXOff),
+				VpvGpu::Var("u_clean_code_scale", &uCleanScale),
 				VpvGpu::Var("u_has_fo_mask", &uHasFoMask)
 			};
 			const int nDesc = (foTex != nullptr) ? 11 : 10;
-			const int nVars = (foTex != nullptr) ? 9 : 8;
+			const int nVars = (foTex != nullptr) ? 10 : 9;
 			if (!VpvGpu::Pass(dispatch, "td_v2_lc_warp_decay", hdr, LateCarryShaders::kPassLateCarryWarpDecay,
 			                  d, nDesc, v, nVars, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 			{

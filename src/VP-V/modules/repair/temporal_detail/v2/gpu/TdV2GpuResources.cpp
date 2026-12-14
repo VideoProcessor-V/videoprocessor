@@ -336,10 +336,11 @@ namespace Gpu
 			{
 				if (norm16)
 				{
-					// SC-06: 16-bit normalized integer (RG16) band storage for sourceBits <= 12 (50% less band VRAM & bandwidth; NEVER FP16!).
+					// SC-06 + Phase 2A (Stage-2 V-10): RG16 band storage + 2 x R32F (FTZ-safe packed 2-LSB deltaScratch + fineDiffScratch)
+					// replacing RG32F x 2 (126.56 -> 63.28 MiB = exact -63.28 MiB arena reduction at 4K!).
 					pushReq(uw, uh, VpSkeleton::TexFormat::RG16, 4);         // curBandsMH, refBandsMH[0..2]
 					pushReq(wHalf, hHalf, VpSkeleton::TexFormat::RG16, 5);   // curBandsLD3, refBandsLD3[0..2], bandHalfTmp
-					pushReq(uw, uh, VpSkeleton::TexFormat::RG32F, 2); // deltaScratch (+ RG32F deltaOutScratch when !realTimeLmOnly)
+					pushReq(uw, uh, VpSkeleton::TexFormat::R32F, 2);         // deltaScratch (FTZ-safe 2-LSB R32F) + fineDiffScratch (R32F)
 				}
 				else
 				{
@@ -496,7 +497,7 @@ namespace Gpu
 				&privCurBandsMH_, &privRefBandsMH_[0], &privRefBandsMH_[1], &privRefBandsMH_[2],
 				&privCurBandsLD3_, &privRefBandsLD3_[0], &privRefBandsLD3_[1], &privRefBandsLD3_[2], &privBandHalfTmp_,
 				&privWarpedVal_, &privRefFlags_[0], &privRefFlags_[1],
-				&privDeltaScratch_, &privDeltaOutScratch_,
+				&privDeltaScratch_, &privFineDiffScratch_, &privDeltaPocsScratch_,
 				&privMotionGate_, &privCellWeights_, &privCellDiagC_, &privCellStats_, &privCellFocus_,
 				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
 				&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
@@ -575,6 +576,8 @@ namespace Gpu
 		uint64_t total = 0;
 		for (const VpSkeleton::ArenaRequest& r : Detail::BuildArenaRequests(w, h, cellPx, preset, useNorm16Bands))
 			total += VpSkeleton::ShapeBytes(r.shape) * static_cast<uint64_t>(r.count);
+		// Phase 2A (V-10): Both FTZ-safe 2-LSB R32F deltaScratch and R32F fineDiffScratch are directly inside
+		// BuildArenaRequests (63.28 MiB combined vs 126.56 MiB RG32F x 2 => exact -63.28 MiB scratch reduction!).
 		return total;
 	}
 
@@ -754,7 +757,7 @@ namespace Gpu
 			cfg.enableAnchoredCarry,
 			cfg.chromaReuseLumaWeights,
 			cfg.enableRegionTailoring || cfg.enableRegionDeband,
-			cfg.enableBandRingCache,
+			BandRingActiveForDims(cfg, lumaW, lumaH),
 			ShouldUseNorm16Bands(cfg),
 			lateCarryBytes,
 			cfg.enableAsymmetricBlindC,
@@ -907,7 +910,7 @@ namespace Gpu
 			privCurBandsMH_, privRefBandsMH_[0], privRefBandsMH_[1], privRefBandsMH_[2],
 			privCurBandsLD3_, privRefBandsLD3_[0], privRefBandsLD3_[1], privRefBandsLD3_[2], privBandHalfTmp_,
 			privWarpedVal_, privRefFlags_[0], privRefFlags_[1],
-			privDeltaScratch_, privDeltaOutScratch_,
+			privDeltaScratch_, privFineDiffScratch_, privDeltaPocsScratch_,
 			privMotionGate_, privCellWeights_, privCellDiagC_, privCellStats_, privCellFocus_ })
 		{
 			if (t != nullptr)
@@ -922,8 +925,8 @@ namespace Gpu
 		bool ok = Detail::EnsureTex(gpu, privWarpedVal_, w, h, useNorm16Bands ? fmtR16 : fmtR32, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[0], w, h, fmtR16, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privRefFlags_[1], w, h, fmtR16, true, true, false, false) &&
-		          Detail::EnsureTex(gpu, privDeltaScratch_, w, h, fmtRG32, true, true, false, false) &&
-		          (!useNorm16Bands || Detail::EnsureTex(gpu, privDeltaOutScratch_, w, h, fmtRG32, true, true, false, false)) &&
+		          Detail::EnsureTex(gpu, privDeltaScratch_, w, h, useNorm16Bands ? fmtR32 : fmtRG32, true, true, false, false) &&
+		          (!useNorm16Bands || Detail::EnsureTex(gpu, privFineDiffScratch_, w, h, fmtR32, true, true, false, false)) &&
 		          Detail::EnsureTex(gpu, privMotionGate_, 3 * cw, ch, fmtRGBA32, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privCellWeights_, 3 * cw, ch, fmtRGBA32, true, true, false, false) &&
 		          Detail::EnsureTex(gpu, privCellDiagC_, 3 * cw, ch, fmtRGBA32, true, true, false, false) &&
@@ -955,7 +958,8 @@ namespace Gpu
 		out.refFlags[0] = privRefFlags_[0];
 		out.refFlags[1] = privRefFlags_[1];
 		out.deltaScratch = privDeltaScratch_;
-		out.deltaOutScratch = useNorm16Bands ? privDeltaOutScratch_ : nullptr;
+		out.fineDiffScratch = useNorm16Bands ? privFineDiffScratch_ : nullptr;
+		out.deltaScratchIsPackedR32F = useNorm16Bands;
 		out.motionGate = privMotionGate_;
 		out.cellWeights = privCellWeights_;
 		out.cellDiagC = privCellDiagC_;
@@ -991,7 +995,7 @@ namespace Gpu
 			&privCurBandsMH_, &privRefBandsMH_[0], &privRefBandsMH_[1], &privRefBandsMH_[2],
 			&privCurBandsLD3_, &privRefBandsLD3_[0], &privRefBandsLD3_[1], &privRefBandsLD3_[2], &privBandHalfTmp_,
 			&privWarpedVal_, &privRefFlags_[0], &privRefFlags_[1],
-			&privDeltaScratch_, &privDeltaOutScratch_,
+			&privDeltaScratch_, &privFineDiffScratch_, &privDeltaPocsScratch_,
 			&privMotionGate_, &privCellWeights_, &privCellDiagC_, &privCellStats_, &privCellFocus_ })
 		{
 			if (*t != nullptr)

@@ -432,22 +432,26 @@ shared uint td_sh_lds_flags;
 float td_fetch_cur_fallback(ivec2 gq)
 {
     float v = (u_same_ref_cur > 0.5) ? texelFetch(ref_clean, gq, 0).x : texelFetch(cur_clean, gq, 0).x;
-    return td_is_bad(v) ? 0.0 : v;
+    return td_is_bad(v) ? 0.0 : td_in_code(v);
 }
 
 float td_fetch_active_safe(ivec2 qLocal, ivec4 activeRect, out bool isBad)
 {
     ivec2 sz = activeRect.zw - activeRect.xy;
     ivec2 gq = activeRect.xy + clamp(qLocal, ivec2(0), sz - ivec2(1));
-    float v = texelFetch(ref_clean, gq, 0).x;
-    if (td_is_bad(v))
+    float rawV = texelFetch(ref_clean, gq, 0).x;
+    if (td_is_bad(rawV))
     {
         isBad = true;
         float fb = td_fetch_cur_fallback(gq);
         return td_is_bad(fb) ? 0.0 : fb;
     }
     isBad = false;
-    return v;
+#if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
+    return rawV * u_ref_code_scale;
+#else
+    return rawV;
+#endif
 }
 
 float td_sample_bilinear_active(vec2 sLocal, ivec4 activeRect, out bool anyBad)
@@ -986,14 +990,14 @@ for (int col = lx; col < tileW; col += 16)
 {
     int gx = baseX - TD_RAD_LOW + col;
     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
-    float sv = texelFetch(src_tex, ivec2(sx, safeY), 0).x;
+    float sv = td_in_code(texelFetch(src_tex, ivec2(sx, safeY), 0).x);
     if (td_is_bad(sv))
     {
 #if defined(TD_RING_TRACK_NONFINITE) && TD_RING_TRACK_NONFINITE
         if (validRect && gx >= ax0 && gx < ax1 && safeY >= ay0 && safeY < ay1)
             imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, TD_RING_SLOT_MAX), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
-        float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, safeY), 0).x;
+        float fb = (u_same_src_cur > 0.5) ? 0.0 : td_in_code(texelFetch(cur_fallback, ivec2(sx, safeY), 0).x);
         sv = td_is_bad(fb) ? 0.0 : fb;
     }
     td_sh_h[ly][col] = sv;
@@ -1281,7 +1285,7 @@ for (int idx = tid; idx < tileN; idx += 256)
 #if defined(TD_SRC_NORM16) && TD_SRC_NORM16
     float sv = td_unpack_band_l(svRaw);
 #else
-    float sv = svRaw;
+    float sv = td_in_code(svRaw);
 #endif
     if (td_is_bad(sv))
     {
@@ -1289,7 +1293,7 @@ for (int idx = tid; idx < tileN; idx += 256)
         if (validRect && gx >= ax0 && gx < ax1 && gy >= ay0 && gy < ay1)
             imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, TD_RING_SLOT_MAX), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
-        float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, sy), 0).x;
+        float fb = (u_same_src_cur > 0.5) ? 0.0 : td_in_code(texelFetch(cur_fallback, ivec2(sx, sy), 0).x);
         sv = td_is_bad(fb) ? 0.0 : fb;
     }
     td_sh_f0[ty][tx] = sv;
@@ -1405,7 +1409,7 @@ for (int idx = tid; idx < tileN; idx += 256)
 #if defined(TD_SRC_NORM16) && TD_SRC_NORM16
     float sv = td_unpack_band_l(svRaw);
 #else
-    float sv = svRaw;
+    float sv = td_in_code(svRaw);
 #endif
     if (td_is_bad(sv))
     {
@@ -1413,7 +1417,7 @@ for (int idx = tid; idx < tileN; idx += 256)
         if (validRect && gx >= ax0 && gx < ax1 && gy >= ay0 && gy < ay1)
             imageStore(ring_nonfinite_out, ivec2(clamp(int(round(u_ring_slot)), 0, TD_RING_SLOT_MAX), 0), vec4(1.0, 0.0, 0.0, 0.0));
 #endif
-        float fb = (u_same_src_cur > 0.5) ? 0.0 : texelFetch(cur_fallback, ivec2(sx, sy), 0).x;
+        float fb = (u_same_src_cur > 0.5) ? 0.0 : td_in_code(texelFetch(cur_fallback, ivec2(sx, sy), 0).x);
         sv = td_is_bad(fb) ? 0.0 : fb;
     }
     td_sh_f0[ty][tx] = sv;

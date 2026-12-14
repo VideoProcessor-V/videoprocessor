@@ -1157,7 +1157,8 @@ namespace Gpu
 		pl_tex srcTex,
 		const ActiveRect& active,
 		int sourceBits,
-		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena)
+		VpSkeleton::ScratchArena<VpSkeleton::PlTexBackend>* arena,
+		double inputCodeScale)
 	{
 		if (gpu != nullptr && ownerGpu_ != nullptr && ownerGpu_ != gpu)
 			Release(nullptr);
@@ -1169,7 +1170,7 @@ namespace Gpu
 
 		const int w = srcTex->params.w;
 		const int h = srcTex->params.h;
-		if (w <= 0 || h <= 0)
+		if (w <= 0 || h <= 0 || !BandRingActiveForDims(cfg_, w, h))
 			return false;
 		ActiveRect ar = active.Empty() ? ActiveRect{ 0, 0, w, h } : active;
 		ar.x0 = (std::max)(0, (std::min)(ar.x0, w));
@@ -1390,6 +1391,10 @@ namespace Gpu
 				gpu, dispatch, paramSsboPool_, name, hdr, body, descs, nDescs, vars, nVars, gx, gy, shmem, bx, by);
 		};
 
+		const bool useRingInScale = std::isfinite(inputCodeScale) && inputCodeScale > 0.0 && (std::fabs(inputCodeScale - 1.0) > 1e-9);
+		const float uRingInScale = useRingInScale ? static_cast<float>(inputCodeScale) : 1.0f;
+		const std::string ringInScaleDef = useRingInScale ? VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) : std::string();
+
 		bool ok = false;
 		const double effRingTopSigma = ClampHBandTopSigma(cfg_.hBandTopSigma);
 		if (!compactBands)
@@ -1397,13 +1402,14 @@ namespace Gpu
 			const size_t shmemBandH = static_cast<size_t>(16 * (16 + 2 * rLow)) * sizeof(float);
 			const size_t shmemBandV = static_cast<size_t>((16 + 2 * rLow) * 16) * 4u * sizeof(float);
 			const std::string bandTapsHdr = Shaders::BuildBandTapsHeader(effRingTopSigma);
-			const std::string hdrH = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
+			const std::string hdrH = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) + ringInScaleDef +
 				staticGeom + bandTapsHdr + Shaders::kCoreHelpers + Shaders::kPass1BandHHeader;
 			const std::string hdrV = staticGeom + bandTapsHdr + Shaders::kPass1BandVHeader;
-			pl_shader_var rectV[6] = {
+			pl_shader_var rectV[7] = {
 				VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
-				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF)
+				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF),
+				VpvGpu::Var("u_in_code_scale", &uRingInScale)
 			};
 			pl_shader_desc dh[4] = {
 				VpvGpu::Sampled("src_tex", srcTex),
@@ -1415,7 +1421,7 @@ namespace Gpu
 				VpvGpu::Sampled("band_tmp_h", tmpTex),
 				VpvGpu::Storage("bands_out", slot.fullTex)
 			};
-			ok = runPass("td_v2_p1_band_h_track", hdrH, Shaders::kPass1BandH, dh, 4, rectV, 6, fullGx, fullGy, 16, 16, shmemBandH) &&
+			ok = runPass("td_v2_p1_band_h_track", hdrH, Shaders::kPass1BandH, dh, 4, rectV, useRingInScale ? 7 : 6, fullGx, fullGy, 16, 16, shmemBandH) &&
 			     runPass("td_v2_p1_band_v", hdrV, Shaders::kPass1BandV, dv, 2, rectV, 4, fullGx, fullGy, 16, 16, shmemBandV);
 		}
 		else
@@ -1424,16 +1430,17 @@ namespace Gpu
 			const size_t shmemCurFineDown = (fineTileDim * (fineTileDim + 1u) + fineTileDim * 17u) * sizeof(float);
 			const size_t halfTileDim = static_cast<size_t>(16 + 2 * rHLow);
 			const size_t shmemHalf2D = (halfTileDim * (halfTileDim + 1u) + halfTileDim * 17u * 2u) * sizeof(float);
-			const std::string hdrFine = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) +
+			const std::string hdrFine = VpvGpu::DefineInt("TD_RING_TRACK_NONFINITE", 1) + ringInScaleDef +
 				staticGeom + norm16Defines + phaseADefine + Shaders::BuildFineTapHeader(effRingTopSigma) + Shaders::kCoreHelpers + Shaders::kPass1FullMHHeader;
 			const std::string hdrHalf =
 				staticGeom + norm16Defines + phaseADefine + Shaders::CachedHalfBandTapsHeader() + Shaders::kCoreHelpers + Shaders::kPass1Half2DHeader;
-			pl_shader_var rectAllV[10] = {
+			pl_shader_var rectAllV[11] = {
 				VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
 				VpvGpu::Var("u_hax0", &uHAx0), VpvGpu::Var("u_hay0", &uHAy0),
 				VpvGpu::Var("u_hax1", &uHAx1), VpvGpu::Var("u_hay1", &uHAy1),
-				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF)
+				VpvGpu::Var("u_same_src_cur", &uSameSrcCur), VpvGpu::Var("u_ring_slot", &uRingSlotF),
+				VpvGpu::Var("u_in_code_scale", &uRingInScale)
 			};
 			pl_shader_desc dcf[5] = {
 				VpvGpu::Sampled("src_tex", srcTex),
@@ -1450,7 +1457,7 @@ namespace Gpu
 				VpvGpu::Sampled("half_area_in", tmpTex),
 				VpvGpu::Storage("bands_ld3_out", slot.ld3Tex)
 			};
-			ok = runPass("td_v2_p1_cur_fine_down_track", hdrFine, Shaders::kPass1CurFineDown, dcf, 5, rectAllV, 10, fullGx, fullGy, 16, 16, shmemCurFineDown) &&
+			ok = runPass("td_v2_p1_cur_fine_down_track", hdrFine, Shaders::kPass1CurFineDown, dcf, 5, rectAllV, useRingInScale ? 11 : 10, fullGx, fullGy, 16, 16, shmemCurFineDown) &&
 			     runPass("td_v2_p1_half_2d", hdrHalf, Shaders::kPass1Half2D, dh2d, 2, halfRectV, 4, halfGx, halfGy, 16, 16, shmemHalf2D);
 		}
 

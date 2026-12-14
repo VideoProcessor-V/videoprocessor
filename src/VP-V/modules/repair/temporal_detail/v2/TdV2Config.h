@@ -347,6 +347,9 @@ namespace TdV2
 		bool enableHalfResChromaL = false;
 		bool enablePhaseATileEarlyOut = false;
 		bool enableBandRingCache = false;
+		// Phase 2A (Stage-2 V-10): Disable 6-slot persistent bandRing_ at 4K+ (>= 3840x2160) in RealTime4k60
+		// (-237.30 MiB persistent VRAM) while keeping kBandRingSlots == 6 and sub-4K BandRing tests 100% intact.
+		bool disableBandRingAt4k = false;
 		bool enableLeanChromaLumaReuse = false;
 		bool enableCheckerboardCellStats = false;
 		bool enableBilinearHardwareWarp = false;
@@ -636,6 +639,19 @@ namespace TdV2
 		return cfg;
 	}
 
+	// Phase 2A: Effective bandRing_ enablement for frame dimensions (off at 4K+ when disableBandRingAt4k is set).
+	inline bool BandRingActiveForDims(const Config& cfg, int w, int h)
+	{
+		if (!cfg.enableBandRingCache || w <= 0 || h <= 0)
+			return false;
+		if (cfg.disableBandRingAt4k &&
+		    static_cast<int64_t>(w) * static_cast<int64_t>(h) >= static_cast<int64_t>(kAuto4k60MinPixels))
+		{
+			return false;
+		}
+		return true;
+	}
+
 	// Pass 5 (Lever 5): Apply full RTX 3050 Ti-proven Pass 3A 4K60 speedup stack + RoleAdaptiveK (K=0 on confirmed peaks)
 	// + active-corner Huber renormalization for config-aware callers using `ArenaRequestsForConfig` / `MakeVramUserForConfig`.
 	inline void ApplyRealTime4k60Speedups(Config& cfg)
@@ -646,6 +662,7 @@ namespace TdV2
 		cfg.enableLeanChromaLumaReuse = true;
 		cfg.enablePhaseATileEarlyOut = true;
 		cfg.enableBandRingCache = true;
+		cfg.disableBandRingAt4k = true;
 		cfg.enableBilinearHardwareWarp = true;
 		cfg.enableRoleAdaptiveK = true;
 		cfg.enableAuto4k60SingleRef = true;
