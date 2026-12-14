@@ -1518,6 +1518,9 @@ namespace TdV2
 			double cIvSeSq[kMaxBlendRefs] = {};     // Wishart sampling variance se^2 = (C_pp C_nn + C_pn^2) / N_eff
 			double cIvUpperCap[kMaxBlendRefs] = {}; // Physical upper cap min(C_pp, C_nn)
 			double ownCkk[kMaxBlendRefs] = {};      // Unpooled own-cell E_cell[(X_b - Y_{k,b})^2] for exact Pythagorean blur check
+			double poolCurE = 0.0;                  // Band-pooled E_pool[X_b^2] matched to C[k][k] & nEffPool
+			double poolRefE[kMaxBlendRefs] = {};    // Band-pooled E_pool[Y_{k,b}^2] matched to C[k][k] & nEffPool
+			bool blurrierRef[kMaxBlendRefs] = {};   // True iff ref k triggered spatial-blur guard on this band
 			bool hasIndependentPartner[kMaxBlendRefs] = {};
 			bool ebEligible[kMaxBlendRefs] = {};    // H1: True iff both ref k and its A1 partner pass ebMask (no rack-focus transition!)
 			size_t sampleCount = 0;
@@ -1815,6 +1818,8 @@ namespace TdV2
 					double muWelford[kMaxBlendRefs] = {};
 					double scatterWelford[kMaxBlendRefs][kMaxBlendRefs] = {};
 					size_t sampleCount = 0;
+					double poolCurESum = 0.0;
+					double poolRefESum[kMaxBlendRefs] = {};
 					double ownSumProd[kMaxBlendRefs][kMaxBlendRefs] = {};
 					size_t ownSampleCount = 0;
 
@@ -1867,6 +1872,7 @@ namespace TdV2
 							const size_t pIdx = static_cast<size_t>(y) * w + x;
 							bool allValid = true;
 							double diffs[kMaxBlendRefs] = {};
+							double refVals[kMaxBlendRefs] = {};
 							const double curV = curB.at(x, y);
 							for (int k = 0; k < K; ++k)
 							{
@@ -1880,17 +1886,26 @@ namespace TdV2
 									allValid = false;
 									break;
 								}
-								const double dVal = curV - bandPlaneOf(refs[k].bands, b).at(x, y);
+								const double refV = bandPlaneOf(refs[k].bands, b).at(x, y);
+								const double dVal = curV - refV;
 								if (!std::isfinite(dVal))
 								{
 									allValid = false;
 									break;
 								}
 								diffs[k] = cellRefActive[k] ? dVal : 0.0;
+								refVals[k] = cellRefActive[k] ? refV : 0.0;
 							}
 							if (allValid)
 							{
 								++sampleCount;
+								if (b >= 1)
+								{
+									poolCurESum += curV * curV;
+									for (int k = 0; k < K; ++k)
+										if (cellRefActive[k])
+											poolRefESum[k] += refVals[k] * refVals[k];
+								}
 								const double invN = 1.0 / static_cast<double>(sampleCount);
 								double deltaPrev[kMaxBlendRefs] = {};
 								for (int i = 0; i < K; ++i)
@@ -1921,6 +1936,12 @@ namespace TdV2
 					cm.sampleCount = sampleCount;
 					cm.ownSampleCount = ownSampleCount;
 					const double invSampleN = 1.0 / static_cast<double>(sampleCount);
+					if (b >= 1)
+					{
+						cm.poolCurE = poolCurESum * invSampleN;
+						for (int k = 0; k < K; ++k)
+							cm.poolRefE[k] = poolRefESum[k] * invSampleN;
+					}
 					for (int i = 0; i < K; ++i)
 					{
 						for (int j = i; j < K; ++j)
@@ -2052,21 +2073,14 @@ namespace TdV2
 								double vExKBi = 0.0;
 								if (b >= 1)
 								{
-									const double curBandEBi = (b == 1) ? curMVar : curHVar;
-									const double refBandEK = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
-									const double refBandEP = (b == 1) ? cellRefMidE[partner][cIdx] : cellRefFineE[partner][cIdx];
-									const double bwK = BandWarpVarianceGain(b, useBilinWarp,
-										refSpecs[k].motion ? refSpecs[k].motion->vx[cIdx] : 0.0,
-										refSpecs[k].motion ? refSpecs[k].motion->vy[cIdx] : 0.0, effTopSigma);
-									const double bwP = BandWarpVarianceGain(b, useBilinWarp,
-										refSpecs[partner].motion ? refSpecs[partner].motion->vx[cIdx] : 0.0,
-										refSpecs[partner].motion ? refSpecs[partner].motion->vy[cIdx] : 0.0, effTopSigma);
-									const double nEffOwnBi = EffectiveSamplesForBand(
-										b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
+									const double mvXp2a = (cIdx < refs[partner].motionVx.size()) ? refs[partner].motionVx[cIdx] : 0.0;
+									const double mvYp2a = (cIdx < refs[partner].motionVy.size()) ? refs[partner].motionVy[cIdx] : 0.0;
+									const double bwK = BandWarpVarianceGain(b, useBilinWarp, mvXk2a, mvYk2a, effTopSigma);
+									const double bwP = BandWarpVarianceGain(b, useBilinWarp, mvXp2a, mvYp2a, effTopSigma);
 									const double vExK = ComputeNonSharperExcessRefNoise(
-										curBandEBi, refBandEK, cm.ownCkk[k], grainTerm, bwK, nEffOwnBi, subpixelBias);
+										cm.poolCurE, cm.poolRefE[k], cm.C[k][k], grainTerm, bwK, nEff, subpixelBias);
 									const double vExP = ComputeNonSharperExcessRefNoise(
-										curBandEBi, refBandEP, cm.ownCkk[partner], grainTerm, bwP, nEffOwnBi, subpixelBias);
+										cm.poolCurE, cm.poolRefE[partner], cm.C[partner][partner], grainTerm, bwP, nEff, subpixelBias);
 									vExKBi = vExK;
 									const double denomA = cm.C[k][k] + cm.C[partner][partner] - 2.0 * cm.C[k][partner];
 									const double aStar = (denomA > kEngineNumFloor)
@@ -2127,6 +2141,7 @@ namespace TdV2
 								effRawC = 0.0;
 								effUpperCap = 0.0;
 							}
+							cm.blurrierRef[k] = blurrierRef2a;
 							cm.cIvRaw[k] = std::isfinite(effRawC) ? effRawC : 0.0;
 							cm.cIvUpperCap[k] = effUpperCap;
 							cm.cIvBetaBiPred[k] = blurrierRef2a ? 0.0 : betaBiPred;
@@ -2145,21 +2160,38 @@ namespace TdV2
 							}
 						}
 					}
-					// Fix 2.2.2: Select minimum-SE eligible non-blurrier reference k* (eliminates k == 0 noisy-anchor bias).
+					// Phase 2C Fix A: Lexicographic selector (!blurrierRef > min cIvSeSq > min C[k][k]) breaks symmetric K=2 ties.
 					if (!cellContributedA2e && !isFocusVetoedBand(cIdx, b))
 					{
 						int bestK = -1;
+						bool bestBlurrier = true;
 						double bestSeSq = std::numeric_limits<double>::infinity();
+						double bestCkk = std::numeric_limits<double>::infinity();
 						for (int k = 0; k < K; ++k)
 						{
 							if (!cm.hasIndependentPartner[k] || !cm.ebEligible[k] || refs[k].isExactCopy)
 								continue;
 							if (!std::isfinite(cm.cIvClipped[k]) || !std::isfinite(cm.cIvSeSq[k]))
 								continue;
-							if (cm.cIvSeSq[k] < bestSeSq)
+							const bool isBlur = cm.blurrierRef[k];
+							const double seSq = cm.cIvSeSq[k];
+							const double ckk = cm.C[k][k];
+							bool better = (bestK < 0);
+							if (!better)
 							{
-								bestSeSq = cm.cIvSeSq[k];
+								if (isBlur != bestBlurrier)
+									better = !isBlur;
+								else if (std::fabs(seSq - bestSeSq) <= 1e-6 * bestSeSq)
+									better = (ckk < bestCkk);
+								else
+									better = (seSq < bestSeSq);
+							}
+							if (better)
+							{
 								bestK = k;
+								bestBlurrier = isBlur;
+								bestSeSq = seSq;
+								bestCkk = ckk;
 							}
 						}
 						if (bestK >= 0)
@@ -2280,25 +2312,46 @@ namespace TdV2
 						if (cm.sampleCount == 0 || pm.sampleCount == 0 || !lowMotionCell)
 						{
 							// Still preserve current cell's A2e observation even when not merged.
-							if (cm.sampleCount > 0)
+							if (cm.sampleCount > 0 && !isFocusVetoedBand(ci, b))
 							{
-								bool pushedLegacy = false;
+								int bestK = -1;
+								bool bestBlurrier = true;
+								double bestSeSq = std::numeric_limits<double>::infinity();
+								double bestCkk = std::numeric_limits<double>::infinity();
 								for (int k = 0; k < K; ++k)
 								{
-									if (cm.hasIndependentPartner[k] && cm.ebEligible[k] && !refs[k].isExactCopy && !isFocusVetoedBand(ci, b))
+									if (cm.hasIndependentPartner[k] && cm.ebEligible[k] && !refs[k].isExactCopy &&
+									    std::isfinite(cm.cIvClipped[k]))
 									{
-										if (std::isfinite(cm.cIvClipped[k]))
+										if (cfg_.enableAsymmetricBlindC)
+											a2eSamplesPerRef[b][cellActivityClass[ci]][k].push_back(cm.cIvClipped[k]);
+										if (std::isfinite(cm.cIvSeSq[k]))
 										{
-											if (cfg_.enableAsymmetricBlindC)
-												a2eSamplesPerRef[b][cellActivityClass[ci]][k].push_back(cm.cIvClipped[k]);
-											if (!pushedLegacy)
+											const bool isBlur = cm.blurrierRef[k];
+											const double seSq = cm.cIvSeSq[k];
+											const double ckk = cm.C[k][k];
+											bool better = (bestK < 0);
+											if (!better)
 											{
-												a2eSamples[b][cellActivityClass[ci]].push_back(cm.cIvClipped[k]);
-												pushedLegacy = true;
+												if (isBlur != bestBlurrier)
+													better = !isBlur;
+												else if (std::fabs(seSq - bestSeSq) <= 1e-6 * bestSeSq)
+													better = (ckk < bestCkk);
+												else
+													better = (seSq < bestSeSq);
+											}
+											if (better)
+											{
+												bestK = k;
+												bestBlurrier = isBlur;
+												bestSeSq = seSq;
+												bestCkk = ckk;
 											}
 										}
 									}
 								}
+								if (bestK >= 0)
+									a2eSamples[b][cellActivityClass[ci]].push_back(cm.cIvClipped[bestK]);
 							}
 							continue;
 						}
@@ -2317,7 +2370,10 @@ namespace TdV2
 						cm.sampleCount = cm.sampleCount + pm.sampleCount;
 						const double nEffMerged = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount), effTopSigma);
 						const int ciMask = (b == 0) ? cellEffMaskL[ci] : ((b == 1) ? cellEffMaskMH[ci] : cellEffMaskH[ci]);
-						bool cellContributed = false;
+						int bestMergedK = -1;
+						bool bestMergedBlurrier = true;
+						double bestMergedSeSq = std::numeric_limits<double>::infinity();
+						double bestMergedCkk = std::numeric_limits<double>::infinity();
 						for (int k = 0; k < K; ++k)
 						{
 							const int partner = findIndependentA1PartnerMasked(k, ciMask);
@@ -2328,21 +2384,39 @@ namespace TdV2
 								cm.cIvSeSq[k] = SamplingVarianceOfCrossMoment(cm.C[k][k], cm.C[partner][partner], cm.C[k][partner], nEffMerged);
 								const double clipped = cm.cIvRaw[k] <= 0.0 ? 0.0 : (cm.cIvRaw[k] < cm.cIvUpperCap[k] ? cm.cIvRaw[k] : cm.cIvUpperCap[k]);
 								cm.cIvClipped[k] = clipped;
-								if (cfg_.enableAsymmetricBlindC && cm.ebEligible[k] && !refs[k].isExactCopy && !isFocusVetoedBand(ci, b) &&
+								if (cm.ebEligible[k] && !refs[k].isExactCopy && !isFocusVetoedBand(ci, b) &&
 								    std::isfinite(clipped))
 								{
-									a2eSamplesPerRef[b][cellActivityClass[ci]][k].push_back(clipped);
-								}
-								if (!cellContributed && cm.ebEligible[k] && !refs[k].isExactCopy && !isFocusVetoedBand(ci, b))
-								{
-									if (std::isfinite(clipped))
+									if (cfg_.enableAsymmetricBlindC)
+										a2eSamplesPerRef[b][cellActivityClass[ci]][k].push_back(clipped);
+									if (std::isfinite(cm.cIvSeSq[k]))
 									{
-										a2eSamples[b][cellActivityClass[ci]].push_back(clipped);
-										cellContributed = true;
+										const bool isBlur = cm.blurrierRef[k];
+										const double seSq = cm.cIvSeSq[k];
+										const double ckk = cm.C[k][k];
+										bool better = (bestMergedK < 0);
+										if (!better)
+										{
+											if (isBlur != bestMergedBlurrier)
+												better = !isBlur;
+											else if (std::fabs(seSq - bestMergedSeSq) <= 1e-6 * bestMergedSeSq)
+												better = (ckk < bestMergedCkk);
+											else
+												better = (seSq < bestMergedSeSq);
+										}
+										if (better)
+										{
+											bestMergedK = k;
+											bestMergedBlurrier = isBlur;
+											bestMergedSeSq = seSq;
+											bestMergedCkk = ckk;
+										}
 									}
 								}
 							}
 						}
+						if (bestMergedK >= 0)
+							a2eSamples[b][cellActivityClass[ci]].push_back(cm.cIvClipped[bestMergedK]);
 					}
 				}
 			}
@@ -2509,17 +2583,34 @@ namespace TdV2
 						continue;
 					const int ac = static_cast<int>(cellActivityClass[ci]);
 					int bestK = -1;
+					bool bestBlurrier = true;
 					double bestSeSq = std::numeric_limits<double>::infinity();
+					double bestCkk = std::numeric_limits<double>::infinity();
 					for (int k = 0; k < K; ++k)
 					{
 						if (!cm.hasIndependentPartner[k] || !cm.ebEligible[k] || refs[k].isExactCopy)
 							continue;
 						if (!std::isfinite(cm.cIvRaw[k]) || !std::isfinite(cm.cIvSeSq[k]))
 							continue;
-						if (cm.cIvSeSq[k] < bestSeSq)
+						const bool isBlur = cm.blurrierRef[k];
+						const double seSq = cm.cIvSeSq[k];
+						const double ckk = cm.C[k][k];
+						bool better = (bestK < 0);
+						if (!better)
 						{
-							bestSeSq = cm.cIvSeSq[k];
+							if (isBlur != bestBlurrier)
+								better = !isBlur;
+							else if (std::fabs(seSq - bestSeSq) <= 1e-6 * bestSeSq)
+								better = (ckk < bestCkk);
+							else
+								better = (seSq < bestSeSq);
+						}
+						if (better)
+						{
 							bestK = k;
+							bestBlurrier = isBlur;
+							bestSeSq = seSq;
+							bestCkk = ckk;
 						}
 					}
 					if (bestK >= 0)
@@ -2923,16 +3014,14 @@ namespace TdV2
 							}
 							else
 							{
-								const double curBandE2b = (b == 1) ? cellCurMidE[cIdx] : curHVar;
-								const double refBandE2b = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
 								const double bw2b = BandWarpVarianceGain(b, useBilinWarp,
 									refSpecs[k].motion ? refSpecs[k].motion->vx[cIdx] : 0.0,
 									refSpecs[k].motion ? refSpecs[k].motion->vy[cIdx] : 0.0, effTopSigma);
-								const double nEffOwn2b = EffectiveSamplesForBand(
-									b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount), effTopSigma);
+								const double nEffPool2b = EffectiveSamplesForBand(
+									b, static_cast<double>(cm.sampleCount), effTopSigma);
 								const double qFloor2b = baseQuantVar * bandTransfer[b];
 								const double cHilb = ComputeHilbertInnerProductCap(
-									curBandE2b, refBandE2b, C[k][k], cm.ownCkk[k], gBand2b, bw2b, nEffOwn2b, qFloor2b);
+									cm.poolCurE, cm.poolRefE[k], C[k][k], C[k][k], gBand2b, bw2b, nEffPool2b, qFloor2b);
 								cA2 = (std::min)(cA2, cHilb);
 							}
 						}

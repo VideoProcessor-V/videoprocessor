@@ -2102,6 +2102,9 @@ for (int b = 0; b < 3; ++b)
             float nPool = 0.0;
             vec3 muPool = vec3(0.0);
             float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+            float poolCurESum = 0.0;
+            vec3 poolRefESum = vec3(0.0);
+            float poolECnt = 0.0;
             bool hasOwnEb = false;
             vec3 ownDiagEb = vec3(0.0);
             float ownNEb = 0.0;
@@ -2161,6 +2164,15 @@ for (int b = 0; b < 3; ++b)
                         if ((centerMask & 2) != 0) nTrEb += max(0.0, t1.w * invNcEb + muc.y * muc.y);
                         if ((centerMask & 4) != 0) nTrEb += max(0.0, t2.y * invNcEb + muc.z * muc.z);
                         if (nTrEb > 9.0 * centerTraceEb) continue;
+                    }
+                    if (b >= 1)
+                    {
+                        vec4 nRefEEb = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
+                        float nCurEEb = (b == 1) ? nRefEEb.w : texelFetch(cell_focus, ivec2(ncx, ncy), 0).z;
+                        if (b == 2) nCurEEb = nCurEEb * nCurEEb;
+                        poolCurESum += nc * nCurEEb;
+                        poolRefESum += nc * nRefEEb.xyz;
+                        poolECnt += nc;
                     }
                     if (nPool <= 0.5)
                     {
@@ -2247,6 +2259,10 @@ for (int b = 0; b < 3; ++b)
                 C[2][2] = max(0.0, s22 * invN + muPool.z * muPool.z);
                 float bGain = td_band_gain(b);
                 float psdScale = td_psd_scale(b);
+                float poolCurE = (b >= 1 && poolECnt > 0.5) ? (poolCurESum / poolECnt) : ((b == 1) ? mVar : hVar);
+                vec3 poolRefE = (b >= 1 && poolECnt > 0.5) ? (poolRefESum / poolECnt) : ((b == 1) ? refE_M.xyz : refE_H.xyz);
+                bool bestBlurrier = true;
+                float bestCkk = 1e30;
                 for (int k = 0; k < K; ++k)
                 {
                     if (td_is_exact_copy(k) || (centerMask & (1 << k)) == 0) continue;
@@ -2318,22 +2334,14 @@ for (int b = 0; b < 3; ++b)
                         float vExKBi = 0.0;
                         if (b >= 1)
                         {
-                            float curBandEBi = (b == 1) ? mVar : hVar;
-                            float refBandEK = (b == 1)
-                                ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
-                                : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
-                            float refBandEP = (b == 1)
-                                ? ((partner == 0) ? refE_M.x : ((partner == 1) ? refE_M.y : refE_M.z))
-                                : ((partner == 0) ? refE_H.x : ((partner == 1) ? refE_H.y : refE_H.z));
-                            float ownCkkKBi = hasOwnEb ? ((k == 0) ? ownDiagEb.x : ((k == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[k][k];
-                            float ownCkkPBi = hasOwnEb ? ((partner == 0) ? ownDiagEb.x : ((partner == 1) ? ownDiagEb.y : ownDiagEb.z)) : C[partner][partner];
+                            float poolRefEK = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
+                            float poolRefEP = (partner == 0) ? poolRefE.x : ((partner == 1) ? poolRefE.y : poolRefE.z);
                             int spBi = clamp(td_p2b_motion_slot(partner), 0, 2);
                             vec2 mvPBi = texelFetch(motion_vec, ivec2(spBi * TD_CW + cell.x, cell.y), 0).xy;
                             float bwK = td_band_warp_gain(b, mvKEb);
                             float bwP = td_band_warp_gain(b, mvPBi);
-                            float nEffOwnBi = td_effective_samples_for_band(b, hasOwnEb ? ownNEb : nPool);
-                            float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTerm, bwK, nEffOwnBi, subBias);
-                            float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTerm, bwP, nEffOwnBi, subBias);
+                            float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], gTerm, bwK, nEff, subBias);
+                            float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], gTerm, bwP, nEff, subBias);
                             vExKBi = vExK;
                             float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
                             float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
@@ -2400,8 +2408,22 @@ for (int b = 0; b < 3; ++b)
                         }
                         else
                         {
-                            if (!(outRec.w > 0.5) || seSq < outRec.z)
+                            bool better = !(outRec.w > 0.5);
+                            if (!better)
+                            {
+                                if (blurrierEb != bestBlurrier)
+                                    better = !blurrierEb;
+                                else if (abs(seSq - outRec.z) <= 1e-6 * outRec.z)
+                                    better = (C[k][k] < bestCkk);
+                                else
+                                    better = (seSq < outRec.z);
+                            }
+                            if (better)
+                            {
                                 outRec = recK;
+                                bestBlurrier = blurrierEb;
+                                bestCkk = C[k][k];
+                            }
                         }
                     }
                 }

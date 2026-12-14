@@ -1993,6 +1993,9 @@ namespace TdV2
 				double cIvBetaBiPred[kMaxBlendRefs] = {};
 				double cIvClipped[kMaxBlendRefs] = {};
 				double ownCkk[kMaxBlendRefs] = {};
+				double poolCurE = 0.0;
+				double poolRefE[kMaxBlendRefs] = {};
+				bool blurrierRef[kMaxBlendRefs] = {};
 				int activeIdx[kMaxBlendRefs] = {};
 				int activeK = 0;
 				int partner[kMaxBlendRefs] = { -1, -1, -1, -1 };
@@ -2229,6 +2232,8 @@ namespace TdV2
 								continue;
 
 							MomentAccumulatorFp32 acc(activeK);
+							double poolCurESum = 0.0;
+							double poolRefESum[kMaxBlendRefs] = {};
 							double ownSumProd[kMaxBlendRefs][kMaxBlendRefs] = {};
 							size_t ownSampleCount = 0;
 
@@ -2263,6 +2268,7 @@ namespace TdV2
 
 									bool allValid = true;
 									float diffs[kMaxBlendRefs] = {};
+									double refVals[kMaxBlendRefs] = {};
 									const double curV = curB.at(x, y);
 									for (int ai = 0; ai < activeK; ++ai)
 									{
@@ -2279,17 +2285,26 @@ namespace TdV2
 											break;
 										}
 										const ThreeBandPlanes& rBands = isCb ? wr.bandsCb : wr.bandsCr;
-										const double dVal = curV - bandPlaneOf(rBands, b).at(x, y);
+										const double refV = bandPlaneOf(rBands, b).at(x, y);
+										const double dVal = curV - refV;
 										if (!std::isfinite(dVal))
 										{
 											allValid = false;
 											break;
 										}
 										diffs[ai] = ((centerMask & (1 << ai)) != 0) ? static_cast<float>(dVal) : 0.0f;
+										refVals[ai] = ((centerMask & (1 << ai)) != 0) ? refV : 0.0;
 									}
 									if (allValid)
 									{
 										acc.AddSample(diffs);
+										if (b >= 1)
+										{
+											poolCurESum += curV * curV;
+											for (int ai = 0; ai < activeK; ++ai)
+												if ((centerMask & (1 << ai)) != 0)
+													poolRefESum[ai] += refVals[ai] * refVals[ai];
+										}
 										if (pCell == cIdx)
 										{
 											++ownSampleCount;
@@ -2311,6 +2326,13 @@ namespace TdV2
 							for (int ai = 0; ai < activeK; ++ai)
 								cm.activeIdx[ai] = activeIdx[ai];
 							acc.SecondMoment(cm.C);
+							if (b >= 1)
+							{
+								const double invPoolN = 1.0 / static_cast<double>(cm.sampleCount);
+								cm.poolCurE = poolCurESum * invPoolN;
+								for (int ai = 0; ai < activeK; ++ai)
+									cm.poolRefE[ai] = poolRefESum[ai] * invPoolN;
+							}
 
 							for (int ai = 0; ai < activeK; ++ai)
 							{
@@ -2431,21 +2453,16 @@ namespace TdV2
 										if (b >= 1)
 										{
 											const int kp = cm.activeIdx[partner];
-											const double curBandEBi = (b == 1) ? cellCurMidE[cIdx] : cellCurFineE[cIdx];
-											const double refBandEK = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
-											const double refBandEP = (b == 1) ? cellRefMidE[kp][cIdx] : cellRefFineE[kp][cIdx];
 											const double mvXpC2a = (cIdx < refs[static_cast<size_t>(kp)].motionVx.size())
 												? (refs[static_cast<size_t>(kp)].motionVx[cIdx] / static_cast<double>((std::max)(1, cSubX))) : 0.0;
 											const double mvYpC2a = (cIdx < refs[static_cast<size_t>(kp)].motionVy.size())
 												? (refs[static_cast<size_t>(kp)].motionVy[cIdx] / static_cast<double>((std::max)(1, cSubY))) : 0.0;
 											const double bwK = BandWarpVarianceGain(b, useBilinCh2a, mvXkC2a, mvYkC2a);
 											const double bwP = BandWarpVarianceGain(b, useBilinCh2a, mvXpC2a, mvYpC2a);
-											const double nEffOwnBi = EffectiveSamplesForBand(
-												b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
 											const double vExK = ComputeNonSharperExcessRefNoise(
-												curBandEBi, refBandEK, cm.ownCkk[ai], gTerm, bwK, nEffOwnBi, 0.0);
+												cm.poolCurE, cm.poolRefE[ai], cm.C[ai][ai], gTerm, bwK, nEff, 0.0);
 											const double vExP = ComputeNonSharperExcessRefNoise(
-												curBandEBi, refBandEP, cm.ownCkk[partner], gTerm, bwP, nEffOwnBi, 0.0);
+												cm.poolCurE, cm.poolRefE[partner], cm.C[partner][partner], gTerm, bwP, nEff, 0.0);
 											vExKBi = vExK;
 											const double denomA = cm.C[ai][ai] + cm.C[partner][partner] - 2.0 * cm.C[ai][partner];
 											const double aStar = (denomA > kEngineNumFloor)
@@ -2501,6 +2518,7 @@ namespace TdV2
 										effRawC = 0.0;
 										effUpperCap = 0.0;
 									}
+									cm.blurrierRef[ai] = blurrierC;
 									cm.cIvRaw[ai] = std::isfinite(effRawC) ? effRawC : 0.0;
 									cm.cIvUpperCap[ai] = effUpperCap;
 									cm.cIvBetaBiPred[ai] = blurrierC ? 0.0 : betaBiPred;
@@ -2517,11 +2535,13 @@ namespace TdV2
 									}
 								}
 							}
-							// Fix 2.2.2: Select minimum-SE eligible non-blurrier reference ai*
+							// Phase 2C Fix A: Lexicographic selector (!blurrierRef > min cIvSeSq > min C[ai][ai])
 							if (!contributed && !isFocusVetoedBand(cIdx, b))
 							{
 								int bestAi = -1;
+								bool bestBlurrier = true;
 								double bestSeSq = std::numeric_limits<double>::infinity();
+								double bestCkk = std::numeric_limits<double>::infinity();
 								for (int ai = 0; ai < cm.activeK; ++ai)
 								{
 									const int k = cm.activeIdx[ai];
@@ -2533,10 +2553,25 @@ namespace TdV2
 										            : refs[static_cast<size_t>(k)].motionGate.gateH[cIdx]);
 									if (!(mGate > 0.0) || !std::isfinite(cm.cIvClipped[ai]) || !std::isfinite(cm.cIvSeSq[ai]))
 										continue;
-									if (cm.cIvSeSq[ai] < bestSeSq)
+									const bool isBlur = cm.blurrierRef[ai];
+									const double seSq = cm.cIvSeSq[ai];
+									const double ckk = cm.C[ai][ai];
+									bool better = (bestAi < 0);
+									if (!better)
 									{
-										bestSeSq = cm.cIvSeSq[ai];
+										if (isBlur != bestBlurrier)
+											better = !isBlur;
+										else if (std::fabs(seSq - bestSeSq) <= 1e-6 * bestSeSq)
+											better = (ckk < bestCkk);
+										else
+											better = (seSq < bestSeSq);
+									}
+									if (better)
+									{
 										bestAi = ai;
+										bestBlurrier = isBlur;
+										bestSeSq = seSq;
+										bestCkk = ckk;
 									}
 								}
 								if (bestAi >= 0)
@@ -2681,7 +2716,9 @@ namespace TdV2
 							if (cm.sampleCount == 0) continue;
 							const int ac = static_cast<int>(cellActivityClass[ci]);
 							int bestAiTau = -1;
+							bool bestBlurTau = true;
 							double bestSeTau = std::numeric_limits<double>::infinity();
+							double bestCkkTau = std::numeric_limits<double>::infinity();
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
 								const int k = cm.activeIdx[ai];
@@ -2691,10 +2728,25 @@ namespace TdV2
 									: ((b == 1) ? refs[static_cast<size_t>(k)].motionGate.gateMH[ci]
 									            : refs[static_cast<size_t>(k)].motionGate.gateH[ci]);
 								if (!(mGate > 0.0) || !std::isfinite(cm.cIvRaw[ai]) || !std::isfinite(cm.cIvSeSq[ai])) continue;
-								if (cm.cIvSeSq[ai] < bestSeTau)
+								const bool isBlur = cm.blurrierRef[ai];
+								const double seSq = cm.cIvSeSq[ai];
+								const double ckk = cm.C[ai][ai];
+								bool better = (bestAiTau < 0);
+								if (!better)
 								{
-									bestSeTau = cm.cIvSeSq[ai];
+									if (isBlur != bestBlurTau)
+										better = !isBlur;
+									else if (std::fabs(seSq - bestSeTau) <= 1e-6 * bestSeTau)
+										better = (ckk < bestCkkTau);
+									else
+										better = (seSq < bestSeTau);
+								}
+								if (better)
+								{
 									bestAiTau = ai;
+									bestBlurTau = isBlur;
+									bestSeTau = seSq;
+									bestCkkTau = ckk;
 								}
 							}
 							if (bestAiTau >= 0)
@@ -2874,19 +2926,16 @@ namespace TdV2
 								}
 								else
 								{
-									const double curBandE2b = (b == 1) ? cellCurMidE[cIdx] : cellCurFineE[cIdx];
-									const double refBandE2b = (b == 1) ? cellRefMidE[k][cIdx] : cellRefFineE[k][cIdx];
 									const bool useBilinChH = (cfg_.preset == Preset::RealTime) && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp;
 									const double mvXkCH = (cIdx < refs[static_cast<size_t>(k)].motionVx.size())
 										? (refs[static_cast<size_t>(k)].motionVx[cIdx] / static_cast<double>((std::max)(1, cSubX))) : 0.0;
 									const double mvYkCH = (cIdx < refs[static_cast<size_t>(k)].motionVy.size())
 										? (refs[static_cast<size_t>(k)].motionVy[cIdx] / static_cast<double>((std::max)(1, cSubY))) : 0.0;
 									const double bw2b = BandWarpVarianceGain(b, useBilinChH, mvXkCH, mvYkCH);
-									const double nEffOwn2b = EffectiveSamplesForBand(
-										b, static_cast<double>(cm.ownSampleCount > 0 ? cm.ownSampleCount : cm.sampleCount));
+									const double nEffPool2b = EffectiveSamplesForBand(b, static_cast<double>(cm.sampleCount));
 									const double qFloor2b = baseQuantVarC * bandTransfer[b];
 									const double cHilb = ComputeHilbertInnerProductCap(
-										curBandE2b, refBandE2b, cm.C[ai][ai], cm.ownCkk[ai], gBand2b, bw2b, nEffOwn2b, qFloor2b);
+										cm.poolCurE, cm.poolRefE[ai], cm.C[ai][ai], cm.C[ai][ai], gBand2b, bw2b, nEffPool2b, qFloor2b);
 									cA2 = (std::min)(cA2, cHilb);
 								}
 							}

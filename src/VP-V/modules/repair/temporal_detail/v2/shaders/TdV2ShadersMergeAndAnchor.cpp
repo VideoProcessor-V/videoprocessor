@@ -295,6 +295,9 @@ for (int b = 0; b < 3; ++b)
     float nPool = 0.0;
     vec3 muPool = vec3(0.0);
     float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+    float poolCurESum = 0.0;
+    vec3 poolRefESum = vec3(0.0);
+    float poolECnt = 0.0;
     bool hasOwnStats = false;
     vec3 ownDiag = vec3(0.0);
     float ownN = 0.0;
@@ -357,6 +360,16 @@ for (int b = 0; b < 3; ++b)
                     if ((centerMask & 2) != 0) nTr += max(0.0, t1.w * invNc + muc.y * muc.y);
                     if ((centerMask & 4) != 0) nTr += max(0.0, t2.y * invNc + muc.z * muc.z);
                     if (nTr > 9.0 * centerTrace) continue;
+                }
+
+                if (b >= 1)
+                {
+                    vec4 nRefE2b = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
+                    float nCurE2b = (b == 1) ? nRefE2b.w : texelFetch(cell_focus, ivec2(ncx, ncy), 0).z;
+                    if (b == 2) nCurE2b = nCurE2b * nCurE2b;
+                    poolCurESum += nc * nCurE2b;
+                    poolRefESum += nc * nRefE2b.xyz;
+                    poolECnt += nc;
                 }
 
                 // Exact Chan-Pebay parallel second-moment merge (zero catastrophic cancellation).
@@ -488,6 +501,8 @@ for (int b = 0; b < 3; ++b)
             }
         }
         float curMVar = max(0.0, texelFetch(cell_stats, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), 0).z);
+        float poolCurE = (b >= 1 && poolECnt > 0.5) ? (poolCurESum / poolECnt) : ((b == 1) ? curMVar : curHVar);
+        vec3 poolRefE = (b >= 1 && poolECnt > 0.5) ? (poolRefESum / poolECnt) : ((b == 1) ? refE_M.xyz : refE_H.xyz);
         float effRetGVar = cellRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, cellOwnGrainVar + cellRetGVar);
         float cleanTexMH = max(0.0, curMVar - effRetGVar * TD_GAIN_MID * u_psd_mid) +
                            max(0.0, curHVar - effRetGVar * TD_GAIN_FINE * u_psd_fine);
@@ -708,15 +723,10 @@ for (int b = 0; b < 3; ++b)
                 }
                 else
                 {
-                    float curBandEH = (b == 1) ? curMVar : curHVar;
-                    float refBandEH = (b == 1)
-                        ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
-                        : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
-                    float ownCkkH = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                    float poolRefEH = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
                     float bwH = td_band_warp_gain(b, refMv[k]);
-                    float nEffOwnH = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
                     float qFloorH = TD_BASE_QUANT_VAR * bGain;
-                    float cHilb = td_hilbert_inner_cap(curBandEH, refBandEH, C[k][k], ownCkkH, gTermK, bwH, nEffOwnH, qFloorH, 0.0);
+                    float cHilb = td_hilbert_inner_cap(poolCurE, poolRefEH, C[k][k], C[k][k], gTermK, bwH, nEff, qFloorH, 0.0);
                     cA2 = min(cA2, cHilb);
                 }
             }
@@ -763,20 +773,12 @@ for (int b = 0; b < 3; ++b)
                     float vExKBi = 0.0;
                     if (b >= 1)
                     {
-                        float curBandEBi = (b == 1) ? curMVar : curHVar;
-                        float refBandEK = (b == 1)
-                            ? ((k == 0) ? refE_M.x : ((k == 1) ? refE_M.y : refE_M.z))
-                            : ((k == 0) ? refE_H.x : ((k == 1) ? refE_H.y : refE_H.z));
-                        float refBandEP = (b == 1)
-                            ? ((partner == 0) ? refE_M.x : ((partner == 1) ? refE_M.y : refE_M.z))
-                            : ((partner == 0) ? refE_H.x : ((partner == 1) ? refE_H.y : refE_H.z));
-                        float ownCkkKBi = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
-                        float ownCkkPBi = hasOwnStats ? ((partner == 0) ? ownDiag.x : ((partner == 1) ? ownDiag.y : ownDiag.z)) : C[partner][partner];
+                        float poolRefEK = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
+                        float poolRefEP = (partner == 0) ? poolRefE.x : ((partner == 1) ? poolRefE.y : poolRefE.z);
                         float bwK = td_band_warp_gain(b, refMv[k]);
                         float bwP = td_band_warp_gain(b, refMv[partner]);
-                        float nEffOwnBi = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
-                        float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTermK, bwK, nEffOwnBi, subBias);
-                        float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTermK, bwP, nEffOwnBi, subBias);
+                        float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], gTermK, bwK, nEff, subBias);
+                        float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], gTermK, bwP, nEff, subBias);
                         vExKBi = vExK;
                         float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
                         float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;

@@ -482,6 +482,9 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         float nPool = 0.0;
         vec3 muPool = vec3(0.0);
         float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+        float poolCurESum = 0.0;
+        vec3 poolRefESum = vec3(0.0);
+        float poolECnt = 0.0;
         bool hasOwnStats = false;
         vec3 ownDiag = vec3(0.0);
         float ownN = 0.0;
@@ -522,6 +525,13 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                             max(0.0, t2.y * invOwn + muc.z * muc.z));
                         ownN = nc;
                         hasOwnStats = true;
+                    }
+                    if (b >= 1)
+                    {
+                        vec4 nRefEC = texelFetch(ch_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, chIdx * TD_CH + ncy), 0);
+                        poolCurESum += nc * nRefEC.w;
+                        poolRefESum += nc * nRefEC.xyz;
+                        poolECnt += nc;
                     }
                     if (nPool <= 0.5)
                     {
@@ -596,6 +606,8 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             float nEff = td_effective_samples_for_band(b, nPool);
             vec4 chRefEM = texelFetch(ch_ref_energy, ivec2(cell.x, chIdx * TD_CH + cell.y), 0);
             vec4 chRefEH = texelFetch(ch_ref_energy, ivec2(TD_CW + cell.x, chIdx * TD_CH + cell.y), 0);
+            float poolCurE = (b >= 1 && poolECnt > 0.5) ? (poolCurESum / poolECnt) : ((b == 1) ? chRefEM.w : chRefEH.w);
+            vec3 poolRefE = (b >= 1 && poolECnt > 0.5) ? (poolRefESum / poolECnt) : ((b == 1) ? chRefEM.xyz : chRefEH.xyz);
             float effBlurNoiseCh = max(2.0 * TD_BASE_QUANT_VAR, (u_a2_valid > 0.5) ? max(0.0, u_a2_total_var) : 0.0);
             float qMarginCh = effBlurNoiseCh * bGain * cellStepScaleSq;
             float effChRetGVar = chRetGVar * td_smoothstep_c1(2.0 * TD_BASE_QUANT_VAR, 4.0 * TD_BASE_QUANT_VAR, chOwnGVar + chRetGVar);
@@ -712,16 +724,11 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     }
                     else
                     {
-                        float curBandEH = (b == 1) ? chRefEM.w : chRefEH.w;
-                        float refBandEH = (b == 1)
-                            ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
-                            : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
-                        float ownCkkH = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
+                        float poolRefEH = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
                         vec2 mvKH = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                         float bwH = td_band_warp_gain(b, mvKH);
-                        float nEffOwnH = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
                         float qFloorH = TD_BASE_QUANT_VAR * bGain;
-                        float cHilb = td_hilbert_inner_cap(curBandEH, refBandEH, C[k][k], ownCkkH, gTerm, bwH, nEffOwnH, qFloorH, 0.0);
+                        float cHilb = td_hilbert_inner_cap(poolCurE, poolRefEH, C[k][k], C[k][k], gTerm, bwH, nEff, qFloorH, 0.0);
                         cA2 = min(cA2, cHilb);
                     }
                 }
@@ -757,22 +764,14 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                         float vExKBi = 0.0;
                         if (b >= 1)
                         {
-                            float curBandEBi = (b == 1) ? chRefEM.w : chRefEH.w;
-                            float refBandEK = (b == 1)
-                                ? ((k == 0) ? chRefEM.x : ((k == 1) ? chRefEM.y : chRefEM.z))
-                                : ((k == 0) ? chRefEH.x : ((k == 1) ? chRefEH.y : chRefEH.z));
-                            float refBandEP = (b == 1)
-                                ? ((partner == 0) ? chRefEM.x : ((partner == 1) ? chRefEM.y : chRefEM.z))
-                                : ((partner == 0) ? chRefEH.x : ((partner == 1) ? chRefEH.y : chRefEH.z));
-                            float ownCkkKBi = hasOwnStats ? ((k == 0) ? ownDiag.x : ((k == 1) ? ownDiag.y : ownDiag.z)) : C[k][k];
-                            float ownCkkPBi = hasOwnStats ? ((partner == 0) ? ownDiag.x : ((partner == 1) ? ownDiag.y : ownDiag.z)) : C[partner][partner];
+                            float poolRefEK = (k == 0) ? poolRefE.x : ((k == 1) ? poolRefE.y : poolRefE.z);
+                            float poolRefEP = (partner == 0) ? poolRefE.x : ((partner == 1) ? poolRefE.y : poolRefE.z);
                             vec2 mvKBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(k), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                             vec2 mvPBi = texelFetch(motion_vec, ivec2(clamp(td_p2b_motion_slot(partner), 0, 2) * TD_CW + cell.x, cell.y), 0).xy / vec2(max(1.0, float(TD_CSUB_X)), max(1.0, float(TD_CSUB_Y)));
                             float bwK = td_band_warp_gain(b, mvKBi);
                             float bwP = td_band_warp_gain(b, mvPBi);
-                            float nEffOwnBi = td_effective_samples_for_band(b, hasOwnStats ? ownN : nPool);
-                            float vExK = td_nonsharper_excess_ref_noise(curBandEBi, refBandEK, ownCkkKBi, gTerm, bwK, nEffOwnBi, 0.0);
-                            float vExP = td_nonsharper_excess_ref_noise(curBandEBi, refBandEP, ownCkkPBi, gTerm, bwP, nEffOwnBi, 0.0);
+                            float vExK = td_nonsharper_excess_ref_noise(poolCurE, poolRefEK, C[k][k], gTerm, bwK, nEff, 0.0);
+                            float vExP = td_nonsharper_excess_ref_noise(poolCurE, poolRefEP, C[partner][partner], gTerm, bwP, nEff, 0.0);
                             vExKBi = vExK;
                             float denomA = C[k][k] + C[partner][partner] - 2.0 * C[k][partner];
                             float aStar = (denomA > TD_NUM_FLOOR) ? clamp((C[partner][partner] - C[k][partner]) / denomA, 0.0, 1.0) : 0.5;
