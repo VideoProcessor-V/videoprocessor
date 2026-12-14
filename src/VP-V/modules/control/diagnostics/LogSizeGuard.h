@@ -76,6 +76,9 @@ namespace Vpv
 
 		LogSizeGuard& GlobalLogSizeGuard();
 
+		// Returns true when the given log file is currently held open for writing.
+		bool IsLogFileOpenForWrite(const std::string& path);
+
 		// Chains the guard in front of the observer already installed (the crash ring).
 		void InstallLogSizeGuardObserver();
 		void InstallLogSizeGuardObserverWithBase(void(__cdecl* baseObserver)(int, const char*));

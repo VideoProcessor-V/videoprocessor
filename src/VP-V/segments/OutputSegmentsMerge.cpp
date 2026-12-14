@@ -29,10 +29,11 @@ namespace OutputSegments
 
 	void Merger::Release(pl_gpu activeGpu)
 	{
-		const pl_gpu releaseGpu = (activeGpu && activeGpu != gpu) ? nullptr : gpu;
+		const bool canDestroy = gpu && activeGpu && activeGpu == gpu;
+		const pl_gpu releaseGpu = canDestroy ? gpu : nullptr;
 		s3.ReleaseGpu(releaseGpu);
-		runner.Release(activeGpu);
-		if (activeGpu && activeGpu != gpu)
+		runner.Release(releaseGpu);
+		if (!canDestroy)
 			gpu = nullptr;
 	}
 

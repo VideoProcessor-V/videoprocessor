@@ -435,6 +435,25 @@ namespace VpvGpu
 				return buf != nullptr;
 			};
 
+			auto trimOverflowTail = [&](const Slot* keep) {
+				while (slots.size() > kMaxParamSsboPoolSlots)
+				{
+					Slot& tail = slots.back();
+					if (&tail == keep || tail.lastFrame == frameGen)
+						break;
+					if (tail.buf != nullptr)
+					{
+						if (frameGen > tail.lastFrame && (frameGen - tail.lastFrame) < kParamSsboInFlightFrames)
+							break;
+						if (pl_buf_poll(gpu, tail.buf, 0))
+							break;
+						pl_buf_destroy(gpu, &tail.buf);
+					}
+					slots.pop_back();
+				}
+			};
+			trimOverflowTail(nullptr);
+
 			Slot* deadSlot = nullptr;
 			for (Slot& s : slots)
 			{
@@ -493,21 +512,7 @@ namespace VpvGpu
 			if (!ensureBufSize(oldest->buf))
 				return nullptr;
 			oldest->lastFrame = frameGen;
-			while (slots.size() > kMaxParamSsboPoolSlots)
-			{
-				Slot& tail = slots.back();
-				if (&tail == oldest || tail.lastFrame == frameGen)
-					break;
-				if (tail.buf != nullptr)
-				{
-					if (frameGen > tail.lastFrame && (frameGen - tail.lastFrame) < kParamSsboInFlightFrames)
-						break;
-					if (pl_buf_poll(gpu, tail.buf, 0))
-						break;
-					pl_buf_destroy(gpu, &tail.buf);
-				}
-				slots.pop_back();
-			}
+			trimOverflowTail(oldest);
 			return oldest->buf;
 		}
 	};

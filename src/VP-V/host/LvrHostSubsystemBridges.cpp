@@ -27,6 +27,7 @@
 
 #include <VP-V/core/RunningPathway.h>
 #include <VP-V/host/LvrHostInternal.h>
+#include <VP-V/host/VpvPreparedAnalysisOwner.h>
 
 namespace
 {
@@ -173,15 +174,7 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 		std::shared_ptr<ImplState> cacheOwner;
 		if (!AnalysisCacheRegistry().Lookup(cache, cacheOwner, queuedNominalRange))
 			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		struct ActiveImplCandidate
-		{
-			bool originalPathway = true;
-			bool havePublished = false;
-			std::string sourceRange;
-			uint8_t drawNominalRange = FileFrameTiming::kNominalRangeUnknown;
-			uint64_t currentGen = 0;
-			uint64_t currentFormatKey = 0;
-		};
+		using ActiveImplCandidate = VpvPreparedAnalysisOwnerCandidate;
 		std::vector<ActiveImplCandidate> candidates;
 		size_t matchedIdx = ~size_t(0);
 		{
@@ -211,38 +204,10 @@ VpvPreparedAnalysisFrame VpvHostAccess::ImplState::PrepareFrameAnalysis(
 		}
 		if (matchedIdx == ~size_t(0))
 			queuedNominalRange = FileFrameTiming::kNominalRangeUnknown;
-		const ActiveImplCandidate* matched =
-			matchedIdx < candidates.size() ? &candidates[matchedIdx] : nullptr;
-		if (!matched)
-		{
-			if (candidates.size() == 1)
-				matched = &candidates[0];
-			else
-			{
-				const uint64_t stateFormatKey = AlphaSourceFormatKey(state);
-				auto findUnique = [&](auto&& pred) -> const ActiveImplCandidate*
-				{
-					const ActiveImplCandidate* hit = nullptr;
-					size_t count = 0;
-					for (const ActiveImplCandidate& c : candidates)
-					{
-						if (pred(c))
-						{
-							hit = &c;
-							if (++count > 1)
-								return nullptr;
-						}
-					}
-					return count == 1 ? hit : nullptr;
-				};
-				if (generation != 0 && stateFormatKey != 0)
-					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentGen == generation && c.currentFormatKey == stateFormatKey; });
-				if (!matched && generation != 0)
-					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentGen == generation; });
-				if (!matched && stateFormatKey != 0)
-					matched = findUnique([&](const ActiveImplCandidate& c) { return c.currentFormatKey == stateFormatKey; });
-			}
-		}
+		const uint64_t stateFormatKey =
+			(matchedIdx < candidates.size() || candidates.size() == 1) ? 0u : AlphaSourceFormatKey(state);
+		const ActiveImplCandidate* matched = VpvResolvePreparedAnalysisOwner(
+			candidates, matchedIdx, generation, stateFormatKey);
 		const bool isOriginalPath = (matched && matched->havePublished)
 			? matched->originalPathway
 			: (!input.vpLimitedDomain && Vpv::RunningPathway::Original());
@@ -1141,6 +1106,17 @@ CustomHookChain::Loader VpvHostAccess::ImplState::GlslHookLoader()
 
 void VpvHostAccess::ImplState::MaybeReloadDisplayLut()
 {
+	if (displayLutParsed && displayLut != nullptr && !displayLutPath.empty() &&
+		!calibrationHost.Reload().ObservedAvailable() &&
+		(lastNotedDisplayLutPath != displayLutPath ||
+		 lastNotedDisplayLutSignature != displayLut->signature))
+	{
+		calibrationHost.NoteLutFileVersion(
+			LibplaceboDisplayLut::ProbeFileVersion(displayLutPath),
+			GetTickCount64());
+		lastNotedDisplayLutPath = displayLutPath;
+		lastNotedDisplayLutSignature = displayLut->signature;
+	}
 	Vpv::RendererHost::MaybeReloadDisplayLut(
 		calibrationHost,
 		displayLutPath,
@@ -1148,6 +1124,20 @@ void VpvHostAccess::ImplState::MaybeReloadDisplayLut()
 		[this]() {
 			displayLutCache.Clear();
 			LoadDisplayLut(activeSettings, true);
+			if (!displayLutPath.empty())
+			{
+				calibrationHost.NoteLutFileVersion(
+					LibplaceboDisplayLut::ProbeFileVersion(displayLutPath),
+					GetTickCount64());
+				lastNotedDisplayLutPath = displayLutPath;
+				lastNotedDisplayLutSignature = (displayLutParsed && displayLut != nullptr)
+					? displayLut->signature : 0;
+			}
+			else
+			{
+				lastNotedDisplayLutPath.clear();
+				lastNotedDisplayLutSignature = 0;
+			}
 		});
 }
 

@@ -64,8 +64,8 @@ Counts: R 34, X 3, N 1, NP 35.
 |  |  |  | P13 | R | GrainLevelGpu.h:951 |
 | **P7g** p7g_camera_guide | L-B6 | GuideLaneJob.cpp<br>GuidanceScheduler.cpp<br>GuidanceContext.h<br>CameraExtension.cpp | P7 | R | GuideLaneJob.cpp:16; GuideLaneJob.cpp:17 / camera(N) and its on-time verdict come from the P7 slot (CameraLink::ReadP7Slot / OnTimeVerdictOfSlot): GuidanceScheduler JudgeSlot / ReadP7Reason, GuideLaneJob::OnFitDone, the GuidanceContext.h provider |
 |  |  |  | P4 | R | CameraExtension.cpp:211; CameraExtension.cpp:217 / P4 scene facts through the scene product (SceneGroupOf on the render thread, AcquireScene on the camera worker; MUST-9) |
-| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:3303 |
-|  |  |  | P11 | R | CodingEvidence.cpp:1390; SkeletonModule.cpp:3327 |
+| **P16** coding_evidence | L-B5 | CodingEvidence.cpp<br>SkeletonModule.cpp | P10 | R | SkeletonModule.cpp:3312 |
+|  |  |  | P11 | R | CodingEvidence.cpp:1390; SkeletonModule.cpp:3336 |
 |  |  |  | P13 | R | SkeletonModule.cpp:410 |
 | **P15** quality_pattern (variants, short-queue P15c) | L-B5 | - | P16 lead1,lead2 | NP | no production producer; flag ViewIsActual: C9b |
 |  |  |  | P15 lag1 | NP | no production producer |

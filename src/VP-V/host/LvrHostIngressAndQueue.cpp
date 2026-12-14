@@ -301,6 +301,14 @@ void VpvHostAccess::OnQueueFlush(
 	rs.m_hasPendingIngressMeta = false;
 	rs.ClearPendingHdr10Plus();
 	rs.m_pendingLowLatencyDrop.store(false, std::memory_order_release);
+	const uint32_t clearedTestRepeats = rs.m_testInjectCadenceRepeats.exchange(0u, std::memory_order_acq_rel);
+	if (clearedTestRepeats > 0u)
+	{
+		DebugLog::Log(
+			"VP repeat reuse test: OnQueueFlush cleared pending inject_cadence_repeats=%u reason=%s",
+			static_cast<unsigned int>(clearedTestRepeats),
+			reason ? reason : "unknown");
+	}
 	rs.m_lastObservedCapacityDrops = r.m_queueCapacityDrops.load(std::memory_order_relaxed);
 	rs.m_fileSlotGate.Notify();
 	const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
@@ -765,7 +773,7 @@ void VpvHostAccess::OnConvertedPublished(
 		std::lock_guard<std::mutex> guard(r.m_queueMutex);
 		for (auto& entry : r.m_frameQueue)
 		{
-			if (entry.sourceSequence != sequence)
+			if (entry.sourceSequence != sequence || entry.cadenceRepeat)
 				continue;
 			if (entry.converted && Vpv::Capture::EarlyUploadDue(entry.converted->extension))
 				publishedExtension = entry.converted->extension;
@@ -1790,6 +1798,63 @@ bool VpvHostAccess::WaitForDequeueLocked(
 		r.m_previewWaiting = false;
 		return true;
 	}
+	// Narrow test-only cadence-repeat injection seam (repeat_reuse_test / inject_cadence_repeats).
+	// Runs right before dequeue while r.m_queueMutex is held and CanDequeueLocked() is true,
+	// eliminating any race with ConversionLoop or RenderLoop wakeup.
+	// Fast-path atomic load keeps production default (0) completely lock-free.
+	if (rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire) > 0u && !r.m_frameQueue.empty())
+	{
+		const auto& front = r.m_frameQueue.front();
+		const bool alreadyRepeated = r.m_frameQueue.size() >= 2 &&
+			r.m_frameQueue[1].cadenceRepeat &&
+			r.m_frameQueue[1].sourceSequence == front.sourceSequence;
+		const std::shared_ptr<ImplState> sHold = rs.FindImplShared();
+		const bool formatterActive = sHold && sHold->formatter != nullptr;
+		if (!front.cadenceRepeat && (!formatterActive || front.converted != nullptr) && !alreadyRepeated)
+		{
+			uint32_t remaining = rs.m_testInjectCadenceRepeats.load(std::memory_order_acquire);
+			while (remaining > 0 &&
+				!rs.m_testInjectCadenceRepeats.compare_exchange_weak(
+					remaining, remaining - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+			{
+			}
+			if (remaining > 0)
+			{
+				const uint64_t insertedSourceSeq = front.sourceSequence;
+				LibplaceboVideoRenderer::QueuedFrame repeatFrame;
+				repeatFrame.frame = front.frame;
+				repeatFrame.state = front.state;
+				repeatFrame.converted = front.converted;
+				repeatFrame.analysis = front.analysis;
+				repeatFrame.generation = front.generation;
+				repeatFrame.sourceSequence = insertedSourceSeq;
+				repeatFrame.activePictureIdentity = front.activePictureIdentity;
+				repeatFrame.callbackQpc = front.callbackQpc;
+				repeatFrame.enqueueQpc = PerformanceCounterNow();
+				repeatFrame.cadenceRepeat = true;
+				repeatFrame.frame.SourceBufferAddRef();
+				bool inserted = false;
+				try
+				{
+					r.m_frameQueue.insert(r.m_frameQueue.begin() + 1, std::move(repeatFrame));
+					inserted = true;
+				}
+				catch (...)
+				{
+					if (!inserted)
+						repeatFrame.frame.SourceBufferRelease();
+				}
+				if (inserted)
+				{
+					DebugLog::Log(
+						"VP repeat reuse test: inserted cadence repeat source=%llu queue_size=%zu remaining=%u",
+						static_cast<unsigned long long>(insertedSourceSeq),
+						r.m_frameQueue.size(),
+						static_cast<unsigned int>(remaining - 1u));
+				}
+			}
+		}
+	}
 	return false;
 }
 
@@ -1819,6 +1884,13 @@ bool VpvHostAccess::TryResolveQueueTarget(
 	qc.desired = r.m_frameQueueDesiredDepth;
 	qc.capacity = r.m_frameQueueMaxSize;
 	out = RendererExtension::ResolveQueueTarget(&r, qc, billTarget);
+	// Preserve a single queued head cadence repeat at size == out + 1 so backlog recovery
+	// does not cancel it, while genuine multi-frame backlogs (size > out + 1) still trim normally.
+	if (!r.m_frameQueue.empty() && r.m_frameQueue.front().cadenceRepeat &&
+		r.m_frameQueue.size() == out + 1)
+	{
+		++out;
+	}
 	return true;
 }
 

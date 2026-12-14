@@ -44,7 +44,7 @@ Config now has one **VP-V** page that holds everything VP adds.
 | **Fallbacks engaged** | The running VP's list of automatic downgrades, for example "Fallbacks engaged: capture GPU unpack (CPU 4:2:0 ...)", or "none". It is the same line as Ctrl+I and Ctrl+Alt+D. |
 | **Unit tabs** | Each tab has two sub-pages. **Main**: the unit's tier slider, its taste slider where it has one, and small cards of switches. **Advanced**: the settings a master on Main sets (greyed "Set by ..." until you tick *Custom* on that card; unticking puts the master's values back), tuning used only while its feature is on ("Used only when ... is on"), the measured internals (collapsed), the planned settings and the unit's stages with their fallback text. The layout map is `docs/settings/organisation.md`. |
 | **Pipeline (expert)** | For testing only: where the calibration LUT runs (`calibration_lut_stage`: libplacebo today, or VP's last colour step after Dynamic Drive), the module order (`pipeline_order`, checked with the renderer's own rules; an order it would reject is shown with the reason and not saved), stages switched off entirely (`pipeline_slots_off`), and the output chain as one hook per stage (`output_segments_merged`, draft: off until its GPU check passes; disabled in the Original pathway), and the frame analysis store (`frame_analysis_store`, WP-23: each captured frame's luma decoded once and shared by every analyser, same results with less CPU; off until the full test round; disabled in the Original pathway), and the resync event shadow (`resync_event`: `off`, the default, or `shadow` - detects resync and discontinuity events and shows them on the Resync status line and in the problem report without changing the picture; or `on` - expert until the R5 gate makes it the default: the same events drive the resets of pulldown (a timing event re-latches the signal rate instead of the fixed 0.5% rule), render-ahead and the interpolation timeline (a FULL restarts them, a slip or timing event re-anchors them; the render-ahead gate now also restarts on a seek, an in-place source change and a format change), Dynamic Drive (a FULL restarts the look-ahead, holds the gain until the new source's first measurement and puts CNTR at its baseline 50), the source-resolution evidence, the scene detector and the sigma-delta carry; a FULL also flushes libplacebo's frame-mix cache and detected peak; the re-base crossfade runs in source time, per axis; disabled in the Original pathway), and the motion engine (`vector_demand`: `on`, the default - the motion engine runs whenever any active feature wants vectors (deband hold, grain map, detail pulse, entrance segment, output dither, source monitor, intent, the hybrid scalers), not only when de-judder runs; forward vectors with frames ahead (low latency never adds queue depth for vectors: a games queue uses the frame it already keeps, a competitive queue is motion-free and names each feature as without vectors); libplacebo smooth motion owns output exclusively, so every feature is named as without vectors under Fallbacks engaged; `off` = no motion work: de-judder and hiccup smoothing are off and the other features use their non-motion path, said on a status line; disabled in the Original pathway). Switching off `input.queue_timing`, `motion.estimation`, `motion.vector_delivery`, `motion.consumers` or `output.presentation` runs that stage in its upstream form (the Original pathway's settings for it): `input.queue_timing` off = Bill's frame-count queue policy (also what the Original pathway uses), `output.presentation` off = render-ahead off, the motion consumers go off with their vectors. The pipeline status line names what is off. Also which HDR inference reads an unflagged BT.2020 signal (`hdr_inference`: `vp`, the default - bit-depth, DV-tunnel and settings gates plus the SDR veto - or `original`, Bill's newlldv heuristic: BT.2020 + SDR + no InfoFrame after 1.5 s; both need `newlldv` on; the Original pathway always uses `original`; read at start-up). |
-| **Proposed retirement** | The section-12 candidates below, by group, in plain words, with where each control is and the value in use. Each group has **Approve** / **Keep**: the choice is only RECORDED (`[vpv] retirement_a` .. `retirement_d` = approve or keep; absent = not decided). Nothing is hidden, turned off or removed until a later clean-up run reads it. The same note is added to each control's tooltip. Each unit tab also ends with "More settings of this unit", naming the pages that hold the rest (coverage audit: `docs/settings/coverage-audit.md`). |
+| **Proposed retirement** | The section-12 candidates below, by group, in plain words, with where each control is and the value in use. Each group has **Approve** / **Keep**: the choice is only RECORDED (`[vpv]` `retirement_a`, `retirement_b`, `retirement_c`, `retirement_d` = approve or keep; absent = not decided). Nothing is hidden, turned off or removed until a later clean-up run reads it. The same note is added to each control's tooltip. Each unit tab also ends with "More settings of this unit", naming the pages that hold the rest (coverage audit: `docs/settings/coverage-audit.md`). |
 
 **One control per key.** Every VP setting has exactly one live control. VP's own settings that used
 to be on the VP Renderer > Rendering page moved to the VP-V page (the Rendering page keeps Bill's:
@@ -67,7 +67,10 @@ have their controls on the Proposed retirement tab.
 
 **Where VP-V keys live.**
 - The global VP-V keys are in a `[vpv]` section: `pipeline_original_pathway`, `pipeline_order`,
-  `pipeline_slots_off`, `calibration_lut_stage` and `hdr_inference`. Config renames and reorders renderer profiles;
+  `pipeline_slots_off`, `calibration_lut_stage`, `pipeline_entrance_once`, `output_segments_merged`,
+  `frame_analysis_store`, `resync_event`, `entrance_gpu_drain`, `dither_need`, `hdr_inference`,
+  `activity_toast`, `activity_toast_corner`, `activity_toast_seconds`, `rpc_sidecar_allow_lan`, and
+  `retirement_a` / `retirement_b` / `retirement_c` / `retirement_d`. Config renames and reorders renderer profiles;
   it never touches `[vpv]`.
 - The renderer reads `[vpv]` first. The same keys in `[vprenderer]`, where the skeleton first
   put them, still work.
@@ -179,7 +182,9 @@ GPU unpack failed and VP fell back to the CPU path.
 ### 2.5 Source analysis (detected on the untouched picture)
 - **`source_resolution`** (*Scaling* tab, because it drives the re-base): see 5.1.
 - **Subtitle detection and placement:** Bill's subtitle page, plus VP's guards
-  `source_resolution_text_guard` and `source_resolution_mixed_guard` (5.1).
+  `source_resolution_text_guard` and `source_resolution_mixed_guard` (5.1), and subtitle
+  repositioning timing/margin keys `subtitle_hold_ms` (hold duration in ms) and
+  `subtitle_near_bar_px` (near-bar margin in pixels).
 - **`source_coding_fixes`** (under test, on): reads the real bit depth and coding damage, which
   drive the auto deband and low-bitrate handling.
 - **Planned:** the label-detector net (codec family, film grain) for the repair net's labels. Not
@@ -205,16 +210,21 @@ repeat or resync all of them fall back together.*
 | `optical_flow_fb_check` | The engine's forward and backward vectors must agree. | About 6% less damage for 1-2% less judder removed. | off | low |
 | `optical_flow_on_demand` | When the look-ahead producer misses a pair, run an on-demand optical-flow request (`auto`, `on`, `off`). | Keeps optical-flow vectors available on rare misses without adding latency on steady playback. | auto | low (miss only) |
 | `motion_estimate_ahead_spare` | Computes P3 motion estimation once per queued pair during the post-present spare slot (`auto`, `on`, `off`). | Moves matcher work out of the frame-render critical path when spare GPU budget is available. | auto | none on render path |
+| `motion_engine` | Motion handling selector per profile (`auto`, `vp`, `smooth_motion`). | Chooses between VP's motion engine and libplacebo smooth motion cleanly. | auto | none |
 | `fast_objects` | Enables live fast-object / sports-ball detection and tracking (`off`, `on`). Original pathway forces `off`. | Protects fast-moving small objects (such as sports balls) from motion-vector smoothing or smear. | off | low |
+| `fast_object_storm_ceiling` | Upper cap on fast-object storm activity before throttling (`1`..`32`). | Prevents pathological noise/confetti scenes from over-triggering fast-object tracking. | 4 | none |
+| `dejudder_warp_stage` | Whether de-judder extras warp the rendered picture (`rendered`) or the source picture (`source`). | Lets A/B testing compare rendered-stage vs source-stage warping. | rendered | none |
+| `dejudder_source_warp_filter` | Resampling filter for source-stage de-judder warping (`catmull`, `bilinear`). | Tunes sharpness vs cost when `dejudder_warp_stage` is `source`. | catmull | tiny |
 
 **Measured internals: leave them alone.** `dejudder_match_tolerance`, `dejudder_frame_trust`,
 `dejudder_global_prior`, `dejudder_global_two`, `dejudder_est_gate`, `dejudder_vector_smooth`,
 `dejudder_est_candidates`, `dejudder_est_lambda`, `dejudder_est_qpel`, `dejudder_est_split_sad`,
 `dejudder_search_range`, `dejudder_texture_tolerance`, `dejudder_consistency_px`,
-`dejudder_regional_hold`, `dejudder_cut_histogram`, `dejudder_pixel_trust(_lo/_hi)`,
-`dejudder_landing_check`, `dejudder_verify(_share)`, `dejudder_low_res`,
-`dejudder_hold_feather_px`, `dejudder_hold_hysteresis`, `dejudder_motion_scale_lo/hi`,
-`dejudder_trust_scale`.
+`dejudder_est_still_zero`, `dejudder_regional_hold`, `dejudder_cut_histogram`,
+`dejudder_pixel_trust`, `dejudder_pixel_trust_lo`, `dejudder_pixel_trust_hi`,
+`dejudder_landing_check`, `dejudder_verify`, `dejudder_verify_share`, `dejudder_low_res`,
+`dejudder_hold_feather_px`, `dejudder_hold_hysteresis`, `dejudder_motion_scale_lo`,
+`dejudder_motion_scale_hi`, `dejudder_trust_scale`.
 
 These were tuned on real footage, and Config already marks them "measured - leave alone". Each
 one decides when a block's motion is trusted, how far the search looks, and how held and moved
@@ -228,7 +238,7 @@ areas meet. Change one only to reproduce a bug report.
 | `dejudder_strength_even` | The same for even cadences (30p on 60 Hz, 25p on 50 Hz). | 0 |
 | `dejudder_even_rates` | Whether the even strength also applies to 23.976 / 29.97. | whole rates only |
 | `dejudder_object_strength` | How much things moving within the frame are smoothed (the camera's motion is always smoothed). Lower is less "video". | 1 (slider: 0.5 at Cinema) |
-| `dejudder_motion_rolloff`, `dejudder_roll_lo/hi/floor` | Fast action keeps its strobing: the strength falls above a brisk pan. | on at Cinema |
+| `dejudder_motion_rolloff`, `dejudder_roll_lo`, `dejudder_roll_hi`, `dejudder_roll_floor` | Fast action keeps its strobing: the strength falls above a brisk pan. | on at Cinema |
 | `dejudder_fade_match`, `dejudder_fade_floor` | Motion is followed through smooth fades, at a reduced strength. | on / 0.25 |
 | `dejudder_pulldown` | Finds film sent with repeated frames (24p as 2:3 in 60 Hz) and shows it at its own rate. | off (experimental) |
 | `pulldown_fixes` (under test) | Keeps that lock through a missed frame or an edit. | on |
@@ -256,7 +266,7 @@ areas meet. Change one only to reproduce a bug report.
 | Key | What it does | Default |
 |---|---|---|
 | `intent_content`, `intent_content_hold_seconds` | Labels film, video, sports, animation or a still menu, so profile rules can follow it. | off |
-| `intent_motion`, `_policy`, `_min`, `_min_shot_s` | May scale your de-judder strength DOWN per shot (never up). | off |
+| `intent_motion`, `intent_motion_policy`, `intent_motion_min`, `intent_motion_min_shot_s` | May scale your de-judder strength DOWN per shot (never up). | off |
 | `intent_ease_s` | How the intent features ease in at a cut. | 1.5 s |
 
 ---
@@ -336,8 +346,8 @@ projector with the hybrid SSIM scaler.*
 | `source_resolution` | Many 4K streams are 1080p underneath, upscaled by the player. VP shrinks the picture back to its real size and then upscales it with its own path. *Auto* detects it; *native* = as captured; a size forces it. | Fewer halos and cleaner edges than scaling the player's upscale. | auto |
 | `rebase_kernel_match` | Identifies the player's upscale filter and undoes it exactly, rather than with a generic downscale. | +8 to +15 dB closer to the decoded picture on real Apple TV output. | off |
 | `source_geometry_detect` | Controls which source resolutions `source_resolution` recognises (`all`, `conventional`, or a list of `SourceGeometrySet` ids). | Lets you narrow or hold specific non-standard source geometries without disabling re-base. | all |
-| `source_resolution_auto_min_confidence`, `_evidence_seconds`, `_evidence_shots` | How sure Auto must be (score, seconds, separate shots) before it re-bases. | One soft shot of real 4K must never decide alone. | 0.8 / 10 s / 3 |
-| `source_resolution_engage_max_wait_s`, `_crossfade_s`, `_release_fade_s` | When Auto is sure, it switches at the next cut or dark moment, else crossfades; the return to native is quick. | The change must never be visible. | 20 s / 1.5 s / 0.25 s |
+| `source_resolution_auto_min_confidence`, `source_resolution_evidence_seconds`, `source_resolution_evidence_shots` | How sure Auto must be (score, seconds, separate shots) before it re-bases. | One soft shot of real 4K must never decide alone. | 0.8 / 10 s / 3 |
+| `source_resolution_engage_max_wait_s`, `source_resolution_crossfade_s`, `source_resolution_release_fade_s` | When Auto is sure, it switches at the next cut or dark moment, else crossfades; the return to native is quick. | The change must never be visible. | 20 s / 1.5 s / 0.25 s |
 | `source_resolution_frame_bound` | Decides source resolution at a fixed 8-frame source-time delay (`on` / `off`), with GPU work after frame submit. | Makes re-base decisions deterministic per clip and keeps analysis work off the in-flight frame. | on |
 | `source_resolution_text_guard` | Ignores the player's own sharp 4K subtitles when judging. | Text would block or fake the detection. | on |
 | `source_resolution_mixed_guard` | Never re-bases a mixed screen (a menu with a small video, picture-in-picture). | The re-base is one size for the whole picture. | on |
@@ -358,8 +368,8 @@ projector with the hybrid SSIM scaler.*
 | `adaptive_downscale` | Blends the SSIM downscaler with a faithful Lanczos downscale (luma only): hard edges and grain lean faithful, texture keeps SSIM. Needs the SSimDownscaler shader. | SSIM alone sharpens grain into noise and haloes edges. | off (Low/Mid tiers: on) |
 | `adaptive_w_base` | How much SSIM is used where nothing argues against it. The design value is **0.2** (hybrid). | Measured: 0.2 keeps detail without grain harm. | 1.0 (tiers write 0.2) |
 | `adaptive_faithful` | The faithful filter: *auto* (polar where both axes shrink alike, separable when only one does) or *ortho* (separable always). | Separable keeps grain's character at about a quarter of polar's cost. | auto |
-| `adaptive_grain_map`, `_smooth_ms` | Measures grain per block along the motion vectors. | Grainy areas lean faithful. | on / 500 ms |
-| `adaptive_edge_lo/hi`, `adaptive_grain_lo/hi/floor/smooth_ms/shadow_bias` | Thresholds for where edges and grain lean faithful. | Measured; leave alone. | see Config |
+| `adaptive_grain_map`, `adaptive_grain_map_smooth_ms` | Measures grain per block along the motion vectors. | Grainy areas lean faithful. | on / 500 ms |
+| `adaptive_edge_lo`, `adaptive_edge_hi`, `adaptive_grain_lo`, `adaptive_grain_hi`, `adaptive_grain_floor`, `adaptive_grain_smooth_ms`, `adaptive_grain_shadow_bias` | Thresholds for where edges and grain lean faithful. | Measured; leave alone. | see Config |
 | `ssim_bitrate_aware`, `ssim_bitrate_floor` | Gentler sharpening on poor streams. | SSIM would sharpen blocking. | on / 0.4 |
 | `ssim_residual_stabilise`, `sharp_residual_stabilise` (migrated from `cnn_residual_stabilise`), `residual_stabilise_grain_guard` | Averages the scalers' added detail along trusted motion, but not on grain. | It stops shimmer without freezing grain. | on |
 | `adaptive_chroma_ssim` | Applies SSIM to chroma too. | It can fringe colour. | off |
@@ -376,6 +386,8 @@ projector with the hybrid SSIM scaler.*
 - **`nls_sampling`** (under test): the NLS stretch reads the picture with Catmull-Rom, which keeps
   grain. The alternative, bilinear, is the old sampling.
 - If the NLS hook fails, VP falls back to the linear safe fit ("Fallbacks engaged").
+- **Viewport blanking** (`blank_left`, `blank_top`, `blank_right`, `blank_bottom`, default `0`):
+  integer pixel edge blanking margins (`0`..`4000` pixels) applied to the output viewport.
 
 ---
 
@@ -392,6 +404,7 @@ kept (owner rule). Stage 13 appearance is planned.*
 | `sdr_white_headroom`, `sdr_knee_start`, `sdr_knee_strength`, `sdr_contrast_recovery` | Where reference white sits below peak, and the knee's shape. | Tunes the tone shape. | 0 / 0.80 / 0.5 / auto |
 | `custom_tone_mapping` (beta) | Gamut overflow correction after gamut mapping. | Experimental. | off |
 | `dynamic_target` | Trades some scene brightness for highlight headroom. | Upstream beta option. | on |
+| `saturation` | Profile colour saturation adjustment (`-100` to `100`). | Per-profile saturation trim passed to libplacebo colour adjustment. | 0 |
 | `fbo_float32` | 32-bit float intermediates (exact highlights, more bandwidth). | Half-float rounds values above white. | auto |
 | Room light sensor (`ambient_screen_reflect`, `ambient_max_black_nits`, `ambient_tau_up_s`, `ambient_tau_down_s`; `ambient_adapt` and `ambient_adapt_strength` are retired) | Filters the room light sensor into the room_light product that colour appearance and the LED shadow cap (`intent_black = led_protect`) read. | For rooms that are not dark; `ambient_adapt` itself was retired 2026-12-05 and does nothing. | n/a |
 | CAM16 Appearance (`appearance`, `appearance_room`, `appearance_strength`, `appearance_screen_white_nits`, `appearance_screen_white_measured`, `appearance_honour_l11`) | Adapts the picture to room surround (`cinema`, `living_low`, `living_lit`, `auto`) and measured screen white using CAM16 (`colour.appearance`), optionally honouring Dolby Vision L11 content hints. | Replaces gamma boost and room-light adaptation when enabled; stays off until screen white is measured. | off / cinema / 1.0 / 0 / off / off |
@@ -459,6 +472,11 @@ CNTR change. Not yet implemented.
 | `dither_grain_tolerance_scale` | The sigma-delta's motion match tolerates grain this many times more. | Keeps the 10-bit averaging alive on grain. | 3 | none |
 | `dither_vectors` | The dither takes the de-judder's motion on in-between pictures (auto). Only `auto` remains; a saved `own` migrates to it with a one-time notice (D11). | Saves about 1 ms per in-between. | auto | saves time |
 | Calibration LUT (Color / Output page) | The projector calibration LUT. | By default libplacebo applies it before VP's output hooks; `calibration_lut_stage vp` (Pipeline, expert) moves it to VP's last step. A LUT file edited in place is reloaded automatically; planned `calibration_lut_reload` (`auto` or `apply`: reload only on a Config Apply, as upstream does) makes that a choice. | | low |
+| `dither_need` | `[vpv]` global switch (`off`, `auto`) for per-block extra sigma-delta dither amplitude where smooth gradients need it. | Improves 8-bit gradient smoothness without raising dither noise on textured areas. | off | tiny |
+| `pipeline_entrance_once` | `[vpv]` global switch (`on`, `off`, B3) running the entrance segment once per source frame and caching the processed picture across repeats/extras. | Avoids re-running entrance repair/re-base work on repeated refreshes of the same source frame. | on | saves time |
+| `entrance_gpu_drain` | `[vpv]` expert workaround (`off`, `flush`, `finish`) controlling GPU drain after the entrance segment. | Diagnostic/driver workaround only; leave `off` for normal playback. | off | none (`off`) |
+| `activity_toast`, `activity_toast_corner`, `activity_toast_seconds` | `[vpv]` live corner activity toast mode (`off`, `brief`, `detailed`), corner (`bottom-left`, `bottom-right`), and display duration (`1`–`60` s). | Surfaces live VP-V state changes on-screen without opening Ctrl+I; live-applied without restart. | off / bottom-left / 4 | tiny |
+| `rpc_sidecar_allow_lan` | `[vpv]` boolean (`false`/`true`) allowing non-loopback LAN peers to reach VP-V's RPC sidecar (ProjectorTest / Calibration). | Keeps the sidecar loopback-only by default while permitting LAN remote control when opted in. | false | none |
 | `render_ahead` and its companions | See 3.3. | | off | |
 
 ---

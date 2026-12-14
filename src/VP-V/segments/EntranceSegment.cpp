@@ -574,8 +574,9 @@ namespace EntranceSegment
 		// The registry's entrance (slot switches, order) changes the result as well.
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
-		if (b.tdHost != nullptr && slots().Runs(Id::RepairTemporalDetail))
-			key.Add(b.tdHost->EpochSignature());
+		// Unconditionally mix tdHost->EpochSignature() matching RingKeyFor() so entranceCache
+		// invalidates whenever TD transitions (including Off <-> Shadow where slot is Placeholder).
+		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);
 		if (route4k && route4k->cfg.mode != Route4k::Mode::Off && !route4k->temporal)
 		{
 			key.Add(route4k->deliveredW).Add(route4k->deliveredH)
@@ -686,6 +687,11 @@ namespace EntranceSegment
 			{
 				frame = *hit;
 				++entranceReuses;
+				if (once)
+				{
+					++entranceOnceA;
+					(void)StoreOwned(run.sequence, ringKey, Role::A, rawFrame, frame);
+				}
 				DetailLookAhead(run);
 				return;
 			}
@@ -826,6 +832,13 @@ namespace EntranceSegment
 		// identity with B3 on vs off). Only the per-frame HDR metadata stays out.
 		key.Add(raw.crop.x0).Add(raw.crop.y0).Add(raw.crop.x1).Add(raw.crop.y1);
 		key.Add(fy).Add(fx).Add(effectiveKernel);
+		if (fy < 1.0 || fx < 1.0)
+		{
+			key.Add(static_cast<double>(rebaseActivePicturePx.x0))
+				.Add(static_cast<double>(rebaseActivePicturePx.y0))
+				.Add(static_cast<double>(rebaseActivePicturePx.x1))
+				.Add(static_cast<double>(rebaseActivePicturePx.y1));
+		}
 		for (Id id : slots().ActiveEntrance())
 			key.Add(static_cast<int>(id));
 		key.Add(b.tdHost ? b.tdHost->EpochSignature() : 0ull);

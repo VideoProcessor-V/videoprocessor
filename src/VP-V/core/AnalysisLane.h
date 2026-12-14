@@ -128,8 +128,8 @@ public:
     // its keepAlive, so a later overwrite or drop cannot free them under the caller). False: not held.
     bool Find(uint64_t seq, SourceFrameView* out) const;
 
-    // Render side (lock-free copy; carries NO keepAlive: used at render start of a frame the render
-    // itself holds). False when the frame is not (or no longer) held.
+    // Safe pinned lookup: delegates to Find() so no caller can obtain an unpinned raw luma pointer
+    // that a concurrent Store() overwrite could free mid-read.
     bool TryGet(uint64_t seq, SourceFrameView* out) const;
 
     bool Newest(uint64_t* out) const;
@@ -730,10 +730,10 @@ private:
     // The ONE CPU live law (seal live fill and Acquire's owner fill): the registered compute of node `n` for frame `seq` with its
     // inputs read from the slots (a lead reads the published result); an input bit set in `missing` stays null, an input the
     // slots do not hold is asked of `inputOf` when given (Acquire chain). Render thread.
-    // Slice 1 HIGH-1: allowPublishedInputs and pinSourceKeepAlive are separate so ComputeCpuOwnerForm pins keepAlive on any
-    // non-render frame (!haveRenderSeq_ || seq != renderSeq_) without weakening sealed-only input rules.
+    // Always pins source keepAlive via LaneSourceRing::Find so concurrent Store() overwrites
+    // cannot free source luma buffers under a live CPU compute (e.g. HalfLumaRows).
     bool RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, uint32_t missing, uint8_t* dst, size_t bytes,
-                    const InputResolver& inputOf, bool allowPublishedInputs = false, bool pinSourceKeepAlive = false) const;
+                    const InputResolver& inputOf, bool allowPublishedInputs = false) const;
 
     // The live (in-render) form of a product.
     bool LiveFillOf(LaneState& st, const Node& n, uint64_t seq, int live, Header& hdr, uint32_t missing);

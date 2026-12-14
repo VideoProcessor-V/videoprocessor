@@ -50,6 +50,7 @@ struct VpvSceneTestHost
 	double sdrBlackNits = 0.0;
 	bool shaderCacheEnabled = false;
 	bool nlsPreparationNoCompute = false;
+	std::atomic<bool> nlsPreparationFailed{ false };
 	uint64_t nlsPreparationRevision = 0;
 	std::string nlsShaderSource;
 	uint64_t pictureProcessingEpoch = 0;
@@ -82,6 +83,8 @@ struct VpvSceneTestHost
 	std::string chromaUpscaler;
 	std::string dithering;
 	std::string debandStrength;
+	int subtitleHoldMs = 0;
+	int subtitleNearBarDistance = 0;
 
 	bool subtitleValid = false;
 	uint64_t subtitleGeneration = 0;
@@ -129,6 +132,7 @@ struct VpvSceneTestHost
 		b.sdrBlackNits = &sdrBlackNits;
 		b.shaderCacheEnabled = &shaderCacheEnabled;
 		b.nlsPreparationNoCompute = &nlsPreparationNoCompute;
+		b.nlsPreparationFailed = &nlsPreparationFailed;
 		b.nlsPreparationRevision = &nlsPreparationRevision;
 		b.nlsShaderSource = &nlsShaderSource;
 		b.pictureProcessingEpoch = &pictureProcessingEpoch;
@@ -162,6 +166,8 @@ struct VpvSceneTestHost
 		b.activeSettings.chromaUpscaler = &chromaUpscaler;
 		b.activeSettings.dithering = &dithering;
 		b.activeSettings.debandStrength = &debandStrength;
+		b.activeSettings.subtitleHoldMs = &subtitleHoldMs;
+		b.activeSettings.subtitleNearBarDistance = &subtitleNearBarDistance;
 		b.subtitleSourcePreparation.valid = &subtitleValid;
 		b.subtitleSourcePreparation.generation = &subtitleGeneration;
 		b.subtitleSourcePreparation.sequence = &subtitleSequence;

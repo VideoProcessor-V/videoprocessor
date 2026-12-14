@@ -80,7 +80,8 @@ namespace OutputSegments
 		uint64_t LastNs(const pl_hook* hook) const { return runner.LastNs(hook); }
 		HookSegment::Runner& Runner() { return runner; }   // tests and diagnostics
 		pl_gpu Gpu() const { return gpu; }
-		void Release(pl_gpu activeGpu = nullptr);
+		void Release() { Release(gpu); }
+		void Release(pl_gpu activeGpu);
 
 	private:
 		bool Member(const pl_hook* hook) const;

@@ -294,13 +294,46 @@ bool VpvHostAccess::RendererState::InvokeModuleCommand(
 			if (counted)
 			{
 				std::lock_guard<std::mutex> pubLock(counted->publishedVpvMutex);
-				counted->publishedOriginalPathway = isOriginalPath;
-				if (counted->publishedVpvAvailable)
-					counted->publishedVpvSettings.pipelineOriginalPathway = isOriginalPath;
+				if (counted->pipelineSlots.OriginalPathway() == isOriginalPath)
+				{
+					counted->publishedOriginalPathway = isOriginalPath;
+					if (counted->publishedVpvAvailable)
+						counted->publishedVpvSettings.pipelineOriginalPathway = isOriginalPath;
+				}
 			}
 			reply = TEXT("status=ok");
 			return true;
 		}
+	}
+	if (module && command && std::string(module) == "repeat_reuse_test")
+	{
+		const std::string cmd(command);
+		const std::string prefix = "inject_cadence_repeats ";
+		if (cmd.compare(0, prefix.size(), prefix) == 0)
+		{
+			try
+			{
+				const std::string arg = cmd.substr(prefix.size());
+				size_t consumed = 0;
+				const long parsed = std::stol(arg, &consumed);
+				if (consumed == arg.size() && parsed >= 1)
+				{
+					// Derived bound: 8x VpRepeatReuse::kRepeatObservationWindowFrames (8) = 64 repeats max
+					// (~1 second at 60 Hz), preventing unbounded test injection.
+					constexpr long kMaxTestInjectCadenceRepeats =
+						static_cast<long>(VpRepeatReuse::kRepeatObservationWindowFrames) * 8L;
+					const uint32_t clamped = static_cast<uint32_t>((std::min)(parsed, kMaxTestInjectCadenceRepeats));
+					m_testInjectCadenceRepeats.store(clamped, std::memory_order_release);
+					reply = TEXT("status=ok");
+					return true;
+				}
+			}
+			catch (...)
+			{
+			}
+		}
+		reply = TEXT("status=invalid");
+		return false;
 	}
 	if (counted && module && command && std::string(module) == "shader_compile" && std::string(command) == "stats")
 	{

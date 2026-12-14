@@ -690,7 +690,7 @@ public:
     	++counters_[id].workerAdopted;
     }
     // The seal's question (SkeletonAcquireLane.h): did a reader publish the default CPU form of (id, seq)? Copies it.
-    bool CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n) const;
+    bool CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v = VariantKey()) const;
     // AUD03-P2-14: copies up to maxBytes of a Ready CPU memo entry (current epoch) and reports total byte length.
     size_t CopyPublishedPrefix(ProductId id, uint64_t seq, uint8_t* dst, size_t maxBytes,
                                VariantKey v = VariantKey(), size_t* outTotalBytes = nullptr) const;
@@ -707,9 +707,9 @@ public:
     bool CheckAheadAdmitted(ProductId id, uint64_t seq, AcquireCause& causeOut, VariantKey v = VariantKey()) const
     {
         std::lock_guard<std::mutex> g(mutex_);
-        const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu));
+        const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu), v);
         if (ow == nullptr)
-            ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+            ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
         return CheckAheadAdmittedLocked(id, seq, v.Canonical(ow != nullptr ? ow->defaults : VariantKey()), causeOut);
     }
 
@@ -774,6 +774,7 @@ private:
     struct Entry {
         enum State : uint8_t { Filling, Ready, Declined } state = Filling;
         AcquireCause cause = AcquireCause::None;
+        std::string declineReason;
         ProductId id = kNoProduct;
         uint64_t seq = 0;
         bool gpuForm = false;

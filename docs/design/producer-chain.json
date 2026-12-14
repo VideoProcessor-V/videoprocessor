@@ -1614,7 +1614,7 @@
      "evidence": [
       [
        "control/skeleton/SkeletonModule.cpp",
-       3303,
+       3312,
        "const AnalysisLane::ProductRead r10 = b->lane.ReadOf(VpSkeleton::kP10GrainSplit, seq);"
       ]
      ],
@@ -1638,7 +1638,7 @@
       ],
       [
        "control/skeleton/SkeletonModule.cpp",
-       3327,
+       3336,
        "const AnalysisLane::ProductRead r11 = b->lane.ReadOf(VpSkeleton::kP11RegionBlockStats, seq);"
       ]
      ],

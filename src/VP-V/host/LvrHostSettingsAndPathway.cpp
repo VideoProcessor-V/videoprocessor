@@ -203,13 +203,17 @@ void VpvHostAccess::OnSettingsLoaded(
 	const ConfigFile& config,
 	bool& presentEveryVsync,
 	std::string& chromaUpscaler,
-	std::string& dithering)
+	std::string& dithering,
+	int& subtitleHoldMs,
+	int& subtitleNearBarDistance)
 {
 	auto& staging = VpvHostStore::ThreadSettings();
 
 	staging.preOverridePresentEveryVsync = presentEveryVsync;
 	staging.preOverrideChromaUpscaler = chromaUpscaler;
 	staging.preOverrideDithering = dithering;
+	staging.preOverrideSubtitleHoldMs = subtitleHoldMs;
+	staging.preOverrideSubtitleNearBarDistance = subtitleNearBarDistance;
 	staging.hasPreOverrideBillSettings = true;
 
 	const bool forceUnattachedOriginal =
@@ -436,7 +440,30 @@ void VpvHostAccess::OnSettingsLoaded(
 		}
 	}
 
+	auto acceptBoundedInt = [](const std::string& raw, int minimum, int maximum, int& dst) -> bool {
+		try
+		{
+			const std::string trimmed = ConfigFile::Trim(raw);
+			if (trimmed.empty())
+				return false;
+			size_t consumed = 0;
+			const long parsed = std::stol(trimmed, &consumed);
+			if (consumed != trimmed.size() || parsed < minimum || parsed > maximum)
+				return false;
+			dst = static_cast<int>(parsed);
+			return true;
+		}
+		catch (const std::exception&)
+		{
+			return false;
+		}
+	};
+
 	bool hasVpvDithering = false;
+	int vpvSubtitleHoldMs = 0;
+	bool hasVpvSubtitleHoldMs = false;
+	int vpvSubtitleNearBarPx = 0;
+	bool hasVpvSubtitleNearBarPx = false;
 	if (sidecarOk)
 	{
 		std::string rawChroma;
@@ -450,6 +477,27 @@ void VpvHostAccess::OnSettingsLoaded(
 			else if (!usedLegacyFallback)
 				DebugLog::Log("vpv.cfg: invalid dithering value '%s'; retaining base setting",
 					rawDither.c_str());
+		}
+		if (!usedLegacyFallback)
+		{
+			std::string rawSubHold;
+			if (RendererConfigView(vpvConfig).TryGetDisplayString("subtitle_hold_ms", rawSubHold))
+			{
+				if (acceptBoundedInt(rawSubHold, 0, 1000, vpvSubtitleHoldMs))
+					hasVpvSubtitleHoldMs = true;
+				else
+					DebugLog::Log("vpv.cfg: invalid subtitle_hold_ms value '%s'; retaining base setting",
+						rawSubHold.c_str());
+			}
+			std::string rawSubNear;
+			if (RendererConfigView(vpvConfig).TryGetDisplayString("subtitle_near_bar_px", rawSubNear))
+			{
+				if (acceptBoundedInt(rawSubNear, 0, 200, vpvSubtitleNearBarPx))
+					hasVpvSubtitleNearBarPx = true;
+				else
+					DebugLog::Log("vpv.cfg: invalid subtitle_near_bar_px value '%s'; retaining base setting",
+						rawSubNear.c_str());
+			}
 		}
 	}
 
@@ -472,6 +520,27 @@ void VpvHostAccess::OnSettingsLoaded(
 			else if (!usedLegacyFallback)
 				DebugLog::Log("vpv.cfg [%s]: invalid dithering value '%s'; retaining base setting",
 					section.c_str(), rawDither.c_str());
+		}
+		if (!usedLegacyFallback)
+		{
+			std::string rawSubHold;
+			if (vpvConfig.TryGetString(section, "subtitle_hold_ms", rawSubHold))
+			{
+				if (acceptBoundedInt(rawSubHold, 0, 1000, vpvSubtitleHoldMs))
+					hasVpvSubtitleHoldMs = true;
+				else
+					DebugLog::Log("vpv.cfg [%s]: invalid subtitle_hold_ms value '%s'; retaining base setting",
+						section.c_str(), rawSubHold.c_str());
+			}
+			std::string rawSubNear;
+			if (vpvConfig.TryGetString(section, "subtitle_near_bar_px", rawSubNear))
+			{
+				if (acceptBoundedInt(rawSubNear, 0, 200, vpvSubtitleNearBarPx))
+					hasVpvSubtitleNearBarPx = true;
+				else
+					DebugLog::Log("vpv.cfg [%s]: invalid subtitle_near_bar_px value '%s'; retaining base setting",
+						section.c_str(), rawSubNear.c_str());
+			}
 		}
 		RendererSettingsHooks::ReadProfile(
 			vpvConfig,
@@ -570,6 +639,10 @@ void VpvHostAccess::OnSettingsLoaded(
 			else if (hasVpvDithering)
 				dithering = vpvDithering;
 		}
+		if (hasVpvSubtitleHoldMs)
+			subtitleHoldMs = vpvSubtitleHoldMs;
+		if (hasVpvSubtitleNearBarPx)
+			subtitleNearBarDistance = vpvSubtitleNearBarPx;
 
 		// OD-2: the winner is unchanged; an explicit Bill value that VP-V replaced is made visible.
 		auto replaced = [&](bool explicitInBill, const std::string& billValue, const std::string& finalValue) {
@@ -620,6 +693,8 @@ VpvDeviceParamsGuard VpvHostAccess::PrepareGpuDevice(void* h, pl_d3d11_params& d
 			s.activeSettings.presentEveryVsync = staging.preOverridePresentEveryVsync;
 			s.activeSettings.chromaUpscaler = staging.preOverrideChromaUpscaler;
 			s.activeSettings.dithering = staging.preOverrideDithering;
+			s.activeSettings.subtitleHoldMs = staging.preOverrideSubtitleHoldMs;
+			s.activeSettings.subtitleNearBarDistance = staging.preOverrideSubtitleNearBarDistance;
 			s.lockedBillChromaUpscaler = staging.preOverrideChromaUpscaler;
 			s.hasLockedBillChromaUpscaler = true;
 			s.bill.PublishSettingsState();
@@ -748,6 +823,24 @@ bool VpvHostAccess::TakeDisplayLut(void* h, pl_frame& target)
 	const CalibrationLutHost::StageFacts facts = CalibrationLutHost::FrameStageFacts(
 		s.vpvSettings.calibrationLutStageConfigured, s.vpvSettings.calibrationLutStage,
 		orig, s.pipelineSlots.Runs(PipelineSlots::Id::OutputCalibrationLut));
+	if (s.displayLutParsed && s.displayLut != nullptr && !s.displayLutPath.empty())
+	{
+		const uint64_t sig = s.displayLut->signature;
+		if (s.lastNotedDisplayLutPath != s.displayLutPath ||
+			s.lastNotedDisplayLutSignature != sig)
+		{
+			s.calibrationHost.NoteLutFileVersion(
+				LibplaceboDisplayLut::ProbeFileVersion(s.displayLutPath),
+				GetTickCount64());
+			s.lastNotedDisplayLutPath = s.displayLutPath;
+			s.lastNotedDisplayLutSignature = sig;
+		}
+	}
+	else
+	{
+		s.lastNotedDisplayLutPath.clear();
+		s.lastNotedDisplayLutSignature = 0;
+	}
 	const CalibrationLutHost::TakeResult taken = s.calibrationHost.TakeLut(
 		s.displayLutParsed ? s.displayLut : nullptr, facts, s.displayLutPath, s.displayLutStatus, target.lut_type);
 	s.SyncFallback(s.calibrationHost.DomainFallbackDecision());
@@ -887,6 +980,8 @@ void VpvHostAccess::ClearThreadStagedSettings() noexcept
 	staging.preOverridePresentEveryVsync = false;
 	staging.preOverrideChromaUpscaler.clear();
 	staging.preOverrideDithering.clear();
+	staging.preOverrideSubtitleHoldMs = 0;
+	staging.preOverrideSubtitleNearBarDistance = 0;
 }
 
 void VpvHostAccess::BeforeBuild(LibplaceboVideoRenderer& r)
@@ -949,6 +1044,10 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 	ImplState& s = VpvHostStore::ImplOf(r.m_impl.get());
 	s.ownerRenderer = &r;
 	s.unattachedOriginalLock.store(locked, std::memory_order_release);
+	bool buildOriginal = locked;
+	bool haveBuildOriginal = locked;
+	ConfigFile buildVpvCfg;
+	bool buildSidecarOk = false;
 	if (locked)
 	{
 		s.pipelineSlots.ApplyOriginalPathway();
@@ -958,15 +1057,58 @@ void VpvHostAccess::AfterBuild(LibplaceboVideoRenderer& r)
 		// Pre-seed Original pathway on pipelineSlots before RenderLoop runs PrepareGpuDevice
 		// so immediate post-Build calls (e.g. SetPostStallResetTelemetrySuppressedUntil) honour
 		// [vpv] pipeline_original_pathway: on and fail closed on corrupt vpv.cfg.
-		ConfigFile vpvCfg;
-		const bool sidecarOk = Vpv::SidecarConfig::LoadEffective(*r.m_buildConfiguration, vpvCfg);
-		const bool buildOriginal = !sidecarOk || OriginalPathwayForConfig(
-			[&vpvCfg](const char* section, const char* key, std::string& out) {
-				return vpvCfg.TryGetString(section, key, out);
+		buildSidecarOk = Vpv::SidecarConfig::LoadEffective(*r.m_buildConfiguration, buildVpvCfg);
+		buildOriginal = !buildSidecarOk || OriginalPathwayForConfig(
+			[&buildVpvCfg](const char* section, const char* key, std::string& out) {
+				return buildVpvCfg.TryGetString(section, key, out);
 			});
+		haveBuildOriginal = true;
 		Vpv::RunningPathway::Store(buildOriginal);
 		if (buildOriginal)
 			s.pipelineSlots.ApplyOriginalPathway();
+	}
+	RendererState::DeferredRestartState deferred;
+	{
+		std::lock_guard<std::mutex> lock(rs.m_deferredRestartMutex);
+		if (rs.m_deferredRestart.valid)
+		{
+			deferred = std::move(rs.m_deferredRestart);
+			rs.m_deferredRestart = RendererState::DeferredRestartState{};
+		}
+	}
+	if (!locked)
+	{
+		if (deferred.valid)
+		{
+			const bool effectiveOriginal = haveBuildOriginal ? buildOriginal : deferred.candidateOriginalPathway;
+			rs.m_lowLatencyQueue = !effectiveOriginal && deferred.lowLatencyQueue;
+			rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+				&r,
+				deferred.effectiveDriveCandidate.get(),
+				deferred.hasExplicitPathway,
+				effectiveOriginal,
+				deferred.effectiveDriveSnapshot,
+				deferred.sourceKind,
+				rs.DynamicDriveContext(),
+				/*rebuilding=*/false,
+				/*implInitialized=*/false,
+				!effectiveOriginal && deferred.projectorRuns);
+		}
+		else if (haveBuildOriginal && buildOriginal)
+		{
+			rs.m_lowLatencyQueue = false;
+			rs.m_dynamicDrive.ApplyAcceptedSnapshot(
+				&r,
+				buildSidecarOk ? &buildVpvCfg : nullptr,
+				/*hasExplicitPathway=*/true,
+				/*explicitOriginalPathway=*/true,
+				std::shared_ptr<const ConfigFile>(),
+				std::string(),
+				rs.DynamicDriveContext(),
+				/*rebuilding=*/false,
+				/*implInitialized=*/false,
+				/*candidateProjectorAllowedIn=*/false);
+		}
 	}
 	s.diagRendererGeneration = r.m_callbackGeneration;
 	s.queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
@@ -1272,41 +1414,49 @@ void VpvHostAccess::OnApplyApplicationState(
 		}
 	}
 
-	if (!unattachedLocked && (hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed))
-	{
-		Vpv::RunningPathway::Store(
-			sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway);
-	}
+	// Compute Dynamic Drive & lowLatencyQueue next state once; apply immediately when no restart is
+	// pending, or stage on RendererState for AfterBuild when (rendererRestartRequired && implReady)
+	// so RunningPathway, Dynamic Drive, and lowLatencyQueue never split-brain a live Impl before restart.
+	std::string sourceKind;
+	if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
+		sourceKind.clear();
+	if (sourceKind.empty())
+		sourceKind = activeRuleVars.source;
+	const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
+		OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
+			PipelineSlots::Id::DriveProjectorControl));
+	const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
+		(!unattachedLocked && snapshot.configuration)
+			? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
+			: std::shared_ptr<const ConfigFile>();
+	const std::shared_ptr<const ConfigFile> effectiveDriveCandidate =
+		unattachedLocked
+			? std::shared_ptr<const ConfigFile>()
+			: (candidateConfig
+				? (candidateSidecarFailed ? candidateConfig : effectiveCandidateConfig)
+				: (sourceSidecarFailed ? sourceHostConfig : effectiveSourceConfig));
+	const bool nextLowLatencyQueue = !unattachedLocked &&
+		!sourceSidecarFailed &&
+		!candidateVpv.pipelineOriginalPathway &&
+		Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars).queue.lowLatencyPath;
 
-	// Defer Dynamic Drive and lowLatencyQueue side effects whenever a live renderer requires a
-	// restart (D6 #1): mutating them while the running Impl stays on published settings causes
-	// live restart-key split-brain (the rebuilt renderer applies them cleanly once restarted).
 	if (!(rendererRestartRequired && implReady))
 	{
+		{
+			std::lock_guard<std::mutex> lock(rs.m_deferredRestartMutex);
+			rs.m_deferredRestart = RendererState::DeferredRestartState{};
+		}
+		if (!unattachedLocked && (hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed))
+		{
+			Vpv::RunningPathway::Store(
+				sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway);
+		}
 		// Retires A3-R4 cleanly: Dynamic Drive learns every accepted snapshot (including Original
 		// to close the port, and build-in-progress / no-renderer cases). Pass effective sidecar
 		// vpv.cfg (never stale VideoProcessor.cfg once vpv.cfg exists; fail-closed on sidecar error).
-		std::string sourceKind;
-		if (snapshot.configuration && !snapshot.LookupVariable("source", sourceKind))
-			sourceKind.clear();
-		if (sourceKind.empty())
-			sourceKind = activeRuleVars.source;
-		const bool projectorRuns = !unattachedLocked && !sourceSidecarFailed && (!hasExplicitPathway ||
-			OutputSegments::BuildPipelineSlotsPlan(candidateVpv).next.Runs(
-				PipelineSlots::Id::DriveProjectorControl));
-		const std::shared_ptr<const ConfigFile> effectiveDriveSnapshot =
-			(!unattachedLocked && snapshot.configuration)
-				? (sourceSidecarFailed ? snapshot.configuration : effectiveSourceConfig)
-				: std::shared_ptr<const ConfigFile>();
-		const ConfigFile* effectiveDriveCandidate =
-			unattachedLocked
-				? nullptr
-				: (candidateConfig
-					? (candidateSidecarFailed ? candidateConfig.get() : effectiveCandidateConfig.get())
-					: (sourceSidecarFailed ? sourceHostConfig.get() : effectiveSourceConfig.get()));
 		rs.m_dynamicDrive.ApplyAcceptedSnapshot(
 			&r,
-			effectiveDriveCandidate,
+			effectiveDriveCandidate.get(),
 			hasExplicitPathway,
 			candidateVpv.pipelineOriginalPathway,
 			effectiveDriveSnapshot,
@@ -1316,15 +1466,25 @@ void VpvHostAccess::OnApplyApplicationState(
 			implReady,
 			projectorRuns);
 
-		rs.m_lowLatencyQueue = !unattachedLocked &&
-			!sourceSidecarFailed &&
-			!candidateVpv.pipelineOriginalPathway &&
-			Vpv::ProfileQueueAdvice::ForSnapshot(snapshot, &activeRuleVars).queue.lowLatencyPath;
+		rs.m_lowLatencyQueue = nextLowLatencyQueue;
 		if (s)
 		{
 			s->queueProfileLowLatency.store(rs.m_lowLatencyQueue, std::memory_order_release);
 			s->SyncEffectiveLowLatency();
 		}
+	}
+	else if (!unattachedLocked)
+	{
+		std::lock_guard<std::mutex> lock(rs.m_deferredRestartMutex);
+		rs.m_deferredRestart.valid = true;
+		rs.m_deferredRestart.hasExplicitPathway = hasExplicitPathway || sourceSidecarFailed || candidateSidecarFailed;
+		rs.m_deferredRestart.candidateOriginalPathway =
+			sourceSidecarFailed || candidateSidecarFailed || candidateVpv.pipelineOriginalPathway;
+		rs.m_deferredRestart.projectorRuns = projectorRuns;
+		rs.m_deferredRestart.lowLatencyQueue = nextLowLatencyQueue;
+		rs.m_deferredRestart.effectiveDriveCandidate = effectiveDriveCandidate;
+		rs.m_deferredRestart.effectiveDriveSnapshot = effectiveDriveSnapshot;
+		rs.m_deferredRestart.sourceKind = sourceKind;
 	}
 }
 

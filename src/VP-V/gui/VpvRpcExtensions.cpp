@@ -6,6 +6,7 @@
 #include "pch.h"
 
 #include "VpvGuiController.h"
+#include <VP-V/gui/VpvProjectorTestGate.h>
 
 #include <ActiveProfileStatus.h>
 #include <ConfigFile.h>
@@ -24,12 +25,7 @@ namespace
 	ConfigurationRpcProtocol::Frame ConfigurationRpcError(
 		uint16_t operation, const std::string& message)
 	{
-		ConfigurationRpcProtocol::Frame response;
-		response.operation = static_cast<uint16_t>(operation |
-			ConfigurationRpcProtocol::ResponseFlag |
-			ConfigurationRpcProtocol::ErrorFlag);
-		ConfigurationRpcProtocol::WriteString(response.payload, message);
-		return response;
+		return VpvGui::MakeProjectorTestErrorFrame(operation, message);
 	}
 
 	ConfigurationRpcProtocol::Frame ProjectorTestResponse(bool pass, bool refused,
@@ -72,30 +68,15 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 {
 	if (!pending)
 		return;
-	if (s.projectorTestPending)
+	if (!TryPrepareProjectorTestSlot(
+			s.projectorTestPending,
+			s.projectorTestSharedMutex,
+			s.projectorTestShared,
+			pending,
+			[&]() { HandleProjectorTestDoneMessage(s, renderer, false, rpcServer); }))
 	{
-		bool previousDone = false;
-		std::shared_ptr<VpvGuiInternal::ProjectorTestShared> previousShared;
-		{
-			std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
-			previousShared = s.projectorTestShared;
-		}
-		if (previousShared)
-		{
-			std::lock_guard<std::mutex> guard(previousShared->mutex);
-			previousDone = previousShared->done;
-		}
-		if (previousDone)
-		{
-			HandleProjectorTestDoneMessage(s, renderer, false, rpcServer);
-		}
-		else
-		{
-			pending->response = ConfigurationRpcError(pending->request.operation,
-				"A projector test is already running.");
-			rpcServer.Complete(pending);
-			return;
-		}
+		rpcServer.Complete(pending);
+		return;
 	}
 	CString reason;
 	if (renderer && !VpvCalls::SuspendLedDriveForTest(renderer, reason))
@@ -108,12 +89,8 @@ void StartProjectorTest(VpvGuiInternal::DialogState& s,
 		return;
 	}
 	s.projectorTestSuspendedRenderer = renderer != nullptr;
-	s.projectorTestPending = pending;
-	auto shared = std::make_shared<VpvGuiInternal::ProjectorTestShared>();
-	{
-		std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
-		s.projectorTestShared = shared;
-	}
+	const auto shared = ClaimProjectorTestSlot(
+		s.projectorTestPending, s.projectorTestSharedMutex, s.projectorTestShared, pending);
 	std::thread([shared, pending, notifyHwnd]()
 	{
 		ConfigFile config;
@@ -253,21 +230,19 @@ LRESULT HandleProjectorTestDoneMessage(VpvGuiInternal::DialogState& s,
 	if (renderer && !wantToTerminate)
 		VpvCalls::ResumeLedDriveAfterTest(renderer);
 	s.projectorTestSuspendedRenderer = false;
-	const auto pending = std::move(s.projectorTestPending);
-	s.projectorTestPending.reset();
-	std::shared_ptr<VpvGuiInternal::ProjectorTestShared> shared;
-	{
-		std::lock_guard<std::mutex> lock(s.projectorTestSharedMutex);
-		shared = std::move(s.projectorTestShared);
-	}
-	if (pending && shared &&
-		(!pending->completion ||
-		 ::WaitForSingleObject(static_cast<HANDLE>(pending->completion), 0) != WAIT_OBJECT_0))
-	{
-		std::lock_guard<std::mutex> guard(shared->mutex);
-		pending->response = shared->response;
-		rpcServer.Complete(pending);
-	}
+	CompleteProjectorTestSlot(
+		s.projectorTestPending,
+		s.projectorTestSharedMutex,
+		s.projectorTestShared,
+		[](const std::shared_ptr<VpvRpcSidecarServer::Pending>& pending)
+		{
+			return !pending->completion ||
+				::WaitForSingleObject(static_cast<HANDLE>(pending->completion), 0) != WAIT_OBJECT_0;
+		},
+		[&](const std::shared_ptr<VpvRpcSidecarServer::Pending>& pending)
+		{
+			rpcServer.Complete(pending);
+		});
 	return 0;
 }
 } // namespace VpvGui

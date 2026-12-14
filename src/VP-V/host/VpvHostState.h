@@ -259,6 +259,11 @@ namespace VpvHostBridgeStore
 	Vpv::LvrStaticHooks& LvrHooks() noexcept;
 }
 
+namespace VpvHostStore
+{
+	uint64_t NextHostInstanceId() noexcept;
+}
+
 namespace VpvLvrUtil
 {
 	inline bool SameDejudderVideoState(const VideoStateComPtr& a, const VideoStateComPtr& b)
@@ -373,6 +378,8 @@ struct VpvHostAccess::ImplState
 			, chromaUpscaler(*p.chromaUpscaler)
 			, dithering(*p.dithering)
 			, debandStrength(*p.debandStrength)
+			, subtitleHoldMs(*p.subtitleHoldMs)
+			, subtitleNearBarDistance(*p.subtitleNearBarDistance)
 		{
 		}
 
@@ -396,6 +403,8 @@ struct VpvHostAccess::ImplState
 		std::string& chromaUpscaler;
 		std::string& dithering;
 		std::string& debandStrength;
+		int& subtitleHoldMs;
+		int& subtitleNearBarDistance;
 	};
 
 	struct BillSubtitleSourcePrepView
@@ -540,6 +549,7 @@ struct VpvHostAccess::ImplState
 	double& sdrBlackNits = *bill.bridge.sdrBlackNits;
 	bool& shaderCacheEnabled = *bill.bridge.shaderCacheEnabled;
 	bool& nlsPreparationNoCompute = *bill.bridge.nlsPreparationNoCompute;
+	std::atomic<bool>& nlsPreparationFailed = *bill.bridge.nlsPreparationFailed;
 	uint64_t& nlsPreparationRevision = *bill.bridge.nlsPreparationRevision;
 	std::string& nlsShaderSource = *bill.bridge.nlsShaderSource;
 	uint64_t& pictureProcessingEpoch = *bill.bridge.pictureProcessingEpoch;
@@ -554,12 +564,7 @@ struct VpvHostAccess::ImplState
 	std::string lockedBillChromaUpscaler;
 	std::string preOverrideBillChromaUpscaler;
 	bool vpvChromaOverrideApplied = false;
-	static uint64_t NextHostInstanceId() noexcept
-	{
-		static std::atomic<uint64_t> next{ 1 };
-		return next.fetch_add(1, std::memory_order_relaxed);
-	}
-	uint64_t hostInstanceId = NextHostInstanceId();
+	uint64_t hostInstanceId = VpvHostStore::NextHostInstanceId();
 	mutable std::mutex publishedVpvMutex;
 	RendererSettingsExtension publishedVpvSettings;
 	bool publishedOriginalPathway = true;
@@ -821,6 +826,9 @@ struct VpvHostAccess::ImplState
 	unsigned long long dejudderMaskFrames = 0;
 	OcclusionMask::Hook occlusionMaskHook;
 	bool repeatNextQueued = false;
+	uint32_t repeatReuseWindowRemaining = 0;
+	uint64_t repeatReuseLastSourceSeq = 0;
+	uint64_t repeatReuseWindowGeneration = 0;
 	VpRepeatReuse::Glue repeatReuse{
 		[this](const char* id, const std::string& reason) { EngageFallback(id, reason); },
 		[this](const char* id) { ReleaseFallback(id); }
@@ -929,6 +937,8 @@ struct VpvHostAccess::ImplState
 		bool extendedRangeRelabelled = false;
 	} s3Frame;
 	CalibrationLutHost::Adapter calibrationHost;
+	std::string lastNotedDisplayLutPath;
+	uint64_t lastNotedDisplayLutSignature = 0;
 	std::vector<const pl_hook*> userFrameHooks;
 	std::unique_ptr<OutputSegments::Merger> outputMerger;
 	std::vector<std::string> activeCustomShaders;
@@ -1421,6 +1431,7 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	std::map<std::string, std::string>& m_manualUnifiedProfiles = bill.m_manualUnifiedProfiles;
 
 	// ---- VP-V outer-renderer state ----
+	const uint64_t m_hostInstanceId = VpvHostStore::NextHostInstanceId();
 	FileFrameSlotGate m_fileSlotGate;
 	Vpv::QueueTiming::TimedFileState m_timedFile;
 	std::atomic<int> m_queueDelayBudgetMs{ 0 };
@@ -1495,6 +1506,23 @@ struct VpvHostAccess::RendererState : public Vpv::Ingress::IngressState
 	Hdr10PlusMetadata m_pendingHdr10Plus;
 	// Wave B (T-A3): pending immediate frame drop when Competitive 0-frame queue was momentarily empty at PlanOutputs.
 	std::atomic<bool> m_pendingLowLatencyDrop{ false };
+	// Narrow test-only cadence-repeat injection counter (default 0; reset on flush/teardown).
+	std::atomic<uint32_t> m_testInjectCadenceRepeats{ 0 };
+	// Deferred restart-path state captured by OnApplyApplicationState when (rendererRestartRequired && implReady)
+	// and consumed on the subsequent AfterBuild so in-instance Stop()->Build()->Start() applies the new pathway cleanly.
+	struct DeferredRestartState
+	{
+		bool valid = false;
+		bool hasExplicitPathway = false;
+		bool candidateOriginalPathway = false;
+		bool projectorRuns = false;
+		bool lowLatencyQueue = false;
+		std::shared_ptr<const ConfigFile> effectiveDriveCandidate;
+		std::shared_ptr<const ConfigFile> effectiveDriveSnapshot;
+		std::string sourceKind;
+	};
+	mutable std::mutex m_deferredRestartMutex;
+	DeferredRestartState m_deferredRestart;
 	// Last member: unregisters before any state above is destroyed.
 	Vpv::Ingress::HostBinding m_ingressBinding;
 
@@ -1662,6 +1690,8 @@ namespace VpvHostStore
 		bool preOverridePresentEveryVsync = false;
 		std::string preOverrideChromaUpscaler;
 		std::string preOverrideDithering;
+		int preOverrideSubtitleHoldMs = 0;
+		int preOverrideSubtitleNearBarDistance = 0;
 	};
 
 	// ---- Out-of-line authoritative storage & accessors (defined once in VpvHostStore.cpp) ----
@@ -1672,6 +1702,7 @@ namespace VpvHostStore
 	//     RendererState destruction.
 	ThreadSettingsStaging& ThreadSettings();
 	std::mutex& StoreMutex();
+	uint64_t NextHostInstanceId() noexcept;
 	DisplayRuleExpression::ValueLookup& LatestRuleLookupStorage();
 	void SetLatestRuleLookup(const DisplayRuleExpression::ValueLookup& lookup) noexcept;
 	DisplayRuleExpression::ValueLookup LatestRuleLookup() noexcept;

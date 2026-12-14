@@ -88,6 +88,13 @@ namespace VpvHostStore
 		return m;
 	}
 
+	// Thread affinity: Lock-free cross-thread monotonic ID generator for RendererState / ImplState.
+	uint64_t NextHostInstanceId() noexcept
+	{
+		static std::atomic<uint64_t> next{ 1 };
+		return next.fetch_add(1, std::memory_order_relaxed);
+	}
+
 	// Thread affinity: Cross-thread mutex-guarded (StoreMutex).
 	DisplayRuleExpression::ValueLookup& LatestRuleLookupStorage()
 	{

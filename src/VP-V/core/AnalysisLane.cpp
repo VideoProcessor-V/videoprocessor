@@ -188,23 +188,7 @@ bool LaneSourceRing::Find(uint64_t seq, SourceFrameView* out) const
 
 bool LaneSourceRing::TryGet(uint64_t seq, SourceFrameView* out) const
 {
-    const Mirror& m = mirror_[size_t(seq % cap_)];
-    const uint64_t s1 = m.seq.load(std::memory_order_acquire);
-    if (s1 != seq)
-        return false;
-    SourceFrameView v;
-    v.seq = seq;
-    v.luma = reinterpret_cast<const uint16_t*>(m.luma.load(std::memory_order_relaxed));
-    v.width = m.width.load(std::memory_order_relaxed);
-    v.height = m.height.load(std::memory_order_relaxed);
-    v.strideSamples = m.stride.load(std::memory_order_relaxed);
-    v.msbShift = uint8_t(m.shift.load(std::memory_order_relaxed));
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (m.seq.load(std::memory_order_relaxed) != s1)
-        return false;
-    if (out)
-        *out = v;
-    return true;
+    return Find(seq, out);
 }
 
 bool LaneSourceRing::Newest(uint64_t* out) const
@@ -590,7 +574,7 @@ AnalysisLane::AheadRunResult AnalysisLane::RunAheadNowAt(ProductId id, uint64_t 
     const size_t bytes = st->bufs[size_t(idx)]->Bytes();
     const uint64_t t0 = nowUs_ ? nowUs_() : 0u;
     const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the ahead job's frame
-    const bool ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true, /*pinSourceKeepAlive=*/true);
+    const bool ok = RunCpuLive(*st, n, seq, 0u, dst, bytes, InputResolver(), /*allowPublishedInputs=*/true);
     const uint64_t t1 = nowUs_ ? nowUs_() : t0;
     if (!ok) {
         const bool held = st->ring->Find(seq, nullptr);
@@ -687,9 +671,8 @@ bool AnalysisLane::ComputeCpuOwnerForm(ProductId id, uint64_t seq, uint8_t* dst,
         }
     }
     const ::ComputeOnce::FrameScope frameScope(static_cast<int64_t>(seq), "lane", static_cast<int64_t>(id));   // compute-once: the owner form's frame (req.seq)
-    const bool pinSourceKeepAlive = !haveRenderSeq_ || seq != renderSeq_;
     const bool ok = RunCpuLive(*st, st->graph.nodes[size_t(idx)], seq, 0u, dst, n, inputOf,
-                               /*allowPublishedInputs=*/false, pinSourceKeepAlive);
+                               /*allowPublishedInputs=*/false);
     if (ok)
         VPV_COMPUTE_ONCE_AT(("lane:" + std::to_string(int(id))).c_str(), seq, ::ComputeOnce::Variant(0));   // compute-once: the Acquire CPU owner form (recorded only when computed)
     return ok;
@@ -1251,7 +1234,7 @@ AnalysisLane::PinnedProductRead AnalysisLane::ReadAndPinOf(ProductId id, uint64_
 bool AnalysisLane::SourceOf(uint64_t seq, SourceFrameView* out) const
 {
     const LaneState* st = renderState_.get();
-    return st != nullptr && st->ring->TryGet(seq, out);
+    return st != nullptr && st->ring->Find(seq, out);
 }
 
 void AnalysisLane::OnFrameRetired(uint64_t seq, uint64_t releaseFenceValue)
@@ -2198,7 +2181,7 @@ void AnalysisLane::ApplyRegulator(LaneState& st)
 }
 
 bool AnalysisLane::RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, uint32_t missing, uint8_t* dst, size_t bytes,
-                              const InputResolver& inputOf, bool allowPublishedInputs, bool pinSourceKeepAlive) const
+                              const InputResolver& inputOf, bool allowPublishedInputs) const
 {
     const auto it = cpuLive_.find(n.id);
     if (it == cpuLive_.end())
@@ -2240,10 +2223,9 @@ bool AnalysisLane::RunCpuLive(const LaneState& st, const Node& n, uint64_t seq, 
         }
     }
     SourceFrameView view;
-    // pinSourceKeepAlive (RunAheadNow or any non-render-frame ComputeCpuOwnerForm): the copy under the ring's lock carries the
-    // keepAlive, so a concurrent drop/eviction of the frame mid-compute cannot free the planes (QKP audit MUST-1 / Slice 1 HIGH-1).
-    // Else (sealed current render frame) the lock-free copy of the frame the render holds (no keepAlive).
-    const bool haveView = pinSourceKeepAlive ? st.ring->Find(seq, &view) : st.ring->TryGet(seq, &view);
+    // Always pin keepAlive via Find() so a concurrent Store() overwrite or Drop() cannot free
+    // the source luma plane while a live CPU compute (e.g. HalfLumaRows) reads it.
+    const bool haveView = st.ring->Find(seq, &view);
     return it->second(n, haveView ? &view : nullptr, in, dst, bytes);
 }
 

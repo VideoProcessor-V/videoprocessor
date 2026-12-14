@@ -159,7 +159,9 @@ struct VpvHostAccess
 		const ConfigFile& config,
 		bool& presentEveryVsync,
 		std::string& chromaUpscaler,
-		std::string& dithering);
+		std::string& dithering,
+		int& subtitleHoldMs,
+		int& subtitleNearBarDistance);
 
 	template<class SettingsT>
 	static void OnSettingsLoaded(const ConfigFile& config, SettingsT& settings);

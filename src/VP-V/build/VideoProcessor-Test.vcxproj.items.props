@@ -1045,6 +1045,12 @@
     <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpuCore.cpp">
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\diagnostics\ActivityToastGpu.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="..\VP-V\modules\control\config\editor\VpvRpcClient.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
     <ClCompile Include="..\VP-V\gui\VpvActivityToast.cpp" />
     <ClCompile Include="..\VP-V\tests\ActivityToastTests.cpp" />
     <ClCompile Include="..\VP-V\tests\OriginalPathwayV211KeysTests.cpp" />

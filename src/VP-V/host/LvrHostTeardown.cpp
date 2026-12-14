@@ -137,7 +137,10 @@ namespace VpvHostTeardown
 				if (ctx.renderer)
 				{
 					if (RendererState* rs = VpvHostStore::FindRenderer(ctx.renderer))
+					{
 						rs->m_fileSlotGate.Cancel();
+						rs->m_testInjectCadenceRepeats.store(0u, std::memory_order_release);
+					}
 				}
 				if (const std::shared_ptr<ImplState> s = VpvHostStore::FindImplShared(ctx.billImpl))
 				{

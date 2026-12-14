@@ -20,6 +20,7 @@
 #include <ConfigFile.h>
 #include <ConfigSchema.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/core/ActivityToastModel.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/core/lib/RetiredSettings.h>
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
@@ -479,7 +480,37 @@ namespace ProfileSchemaHooks
 					}
 					continue;
 				}
-				if (value.first.compare(0, 14, "activity_toast") != 0 && Validate("base", value.first, value.second) != Verdict::Valid)
+				if (value.first == "activity_toast")
+				{
+					VpvActivityToast::Mode mode = VpvActivityToast::Mode::Off;
+					if (!VpvActivityToast::ParseMode(value.second, mode))
+					{
+						error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+					continue;
+				}
+				if (value.first == "activity_toast_corner")
+				{
+					VpvActivityToast::Corner corner = VpvActivityToast::Corner::BottomLeft;
+					if (!VpvActivityToast::ParseCorner(value.second, corner))
+					{
+						error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+					continue;
+				}
+				if (value.first == "activity_toast_seconds")
+				{
+					int seconds = 0;
+					if (!VpvActivityToast::ParseSeconds(value.second, seconds))
+					{
+						error = "[vpv] invalid " + value.first + " '" + value.second + "'";
+						return false;
+					}
+					continue;
+				}
+				if (Validate("base", value.first, value.second) != Verdict::Valid)
 				{
 					error = "[vpv] invalid " + value.first + " '" + value.second + "'";
 					return false;

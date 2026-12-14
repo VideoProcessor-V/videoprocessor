@@ -67,6 +67,8 @@ namespace Vpv
 		std::string* chromaUpscaler = nullptr;
 		std::string* dithering = nullptr;
 		std::string* debandStrength = nullptr;
+		int* subtitleHoldMs = nullptr;
+		int* subtitleNearBarDistance = nullptr;
 	};
 
 	struct BillSubtitleSourcePrepPtrs
@@ -119,6 +121,7 @@ namespace Vpv
 		double* sdrBlackNits = nullptr;
 		bool* shaderCacheEnabled = nullptr;
 		bool* nlsPreparationNoCompute = nullptr;
+		std::atomic<bool>* nlsPreparationFailed = nullptr;
 		uint64_t* nlsPreparationRevision = nullptr;
 		std::string* nlsShaderSource = nullptr;   // the NLS user shader text (parameters applied): the motion warm-up's NLS twin
 		uint64_t* pictureProcessingEpoch = nullptr;

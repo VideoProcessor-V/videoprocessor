@@ -327,6 +327,20 @@ namespace HookSegment
 			f.pool->Trim();
 
 		pl_hook_res out{};
+		if (pendingColor && !pl_hook_stage_resizable(params->stage) && current)
+		{
+			pl_custom_shader fixSize{};
+			fixSize.input = PL_SHADER_SIG_COLOR;
+			fixSize.output = PL_SHADER_SIG_COLOR;
+			fixSize.output_w = current->params.w;
+			fixSize.output_h = current->params.h;
+			fixSize.body = nullptr;
+			if (!pl_shader_custom(pendingColor, &fixSize))
+			{
+				pl_dispatch_abort(params->dispatch, &pendingColor);
+				MarkFailed(pendingOwner, "hook resized a non-resizable stage");
+			}
+		}
 		if (pendingColor)
 		{
 			// A terminal shader result goes back to libplacebo, which folds it into its next pass.
@@ -400,7 +414,7 @@ namespace HookSegment
 
 	void Runner::Release(pl_gpu activeGpu)
 	{
-		const bool canDestroy = gpu && (!activeGpu || activeGpu == gpu);
+		const bool canDestroy = gpu && activeGpu && activeGpu == gpu;
 		for (auto& f : fused)
 		{
 			for (auto& t : f->timers)

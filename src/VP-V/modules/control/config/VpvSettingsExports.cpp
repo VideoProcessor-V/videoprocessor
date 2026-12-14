@@ -5,6 +5,8 @@
 
 #include "VpvRendererSettings.h"
 
+#include <VP-V/core/VramUsers.h>
+
 #include <algorithm>
 #include <cstring>
 #include <ostream>
@@ -112,5 +114,28 @@ VideoProcessorLibplaceboDescribeSettingsForTest(const char* configPath, char* ou
 		if (out && outSize > 0)
 			out[0] = '\0';
 		return -1;
+	}
+}
+
+// Tests only: reads the renderer DLL's own VramUsers singleton counts so test-DLL callers
+// observe the real renderer ledger rather than the test-DLL's separate static-lib copy.
+// Returns 1 on success, 0 on null output pointers or error.
+extern "C" __declspec(dllexport) int __cdecl
+VideoProcessorLibplaceboVramUsersCountsForTest(size_t* outUsers, size_t* outUnpopulated)
+{
+	if (!outUsers || !outUnpopulated)
+		return 0;
+	try
+	{
+		const VpSkeleton::VramUsers::Snapshot snap = VpSkeleton::VramUsers::Instance().Take();
+		*outUsers = snap.users.size();
+		*outUnpopulated = snap.unpopulated.size();
+		return 1;
+	}
+	catch (...)
+	{
+		*outUsers = 0;
+		*outUnpopulated = 0;
+		return 0;
 	}
 }

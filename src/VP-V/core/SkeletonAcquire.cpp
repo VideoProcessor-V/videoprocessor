@@ -116,14 +116,12 @@ bool SkeletonMemo::UnregisterOwnerFill(ProductId id, AcquireForm form, const std
         return false;
     const uint32_t k = OwnerKey(id, form);
     bool removed = owners_.erase(k) != 0;
-    if (!removed) {
-        for (auto it = variantOwners_.begin(); it != variantOwners_.end();) {
-            if (it->first.baseKey == k) {
-                it = variantOwners_.erase(it);
-                removed = true;
-            } else {
-                ++it;
-            }
+    for (auto it = variantOwners_.begin(); it != variantOwners_.end();) {
+        if (it->first.baseKey == k) {
+            it = variantOwners_.erase(it);
+            removed = true;
+        } else {
+            ++it;
         }
     }
     if (removed)
@@ -427,9 +425,9 @@ std::vector<SkeletonMemo::AheadDemand> SkeletonMemo::ActiveAheadDemands() const
 bool SkeletonMemo::WouldAdmitAhead(ProductId id, uint64_t seq, const VariantKey& v) const
 {
     std::lock_guard<std::mutex> g(mutex_);
-    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu));
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Gpu), v);
     if (ow == nullptr)
-        ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+        ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
     AcquireCause cause = AcquireCause::None;
     return CheckAheadAdmittedLocked(id, seq, v.Canonical(ow != nullptr ? ow->defaults : VariantKey()), cause);
 }
@@ -551,7 +549,10 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
                 return ResultOf(e, AcquireStatus::Reused);
             }
             // Declined for this frame: the same cause, the owner is not asked twice for one frame.
-            return Fail(c, id, seq, e->cause == AcquireCause::None ? AcquireCause::OwnerDeclined : e->cause);
+            AcquireResult failed = Fail(c, id, seq, e->cause == AcquireCause::None ? AcquireCause::OwnerDeclined : e->cause);
+            if (!e->declineReason.empty())
+                lastCause_[id] += " (" + e->declineReason + ")";
+            return failed;
         }
         break;
     }
@@ -720,6 +721,7 @@ AcquireResult SkeletonMemo::Acquire(ProductId id, uint64_t seq, AcquireForm form
     if (cause != AcquireCause::None) {
         e->state = Entry::Declined;
         e->cause = cause;
+        e->declineReason = out.declineReason;
         if (cause == AcquireCause::ReadbackPending
             || (cause == AcquireCause::OwnerDeclined && out.retryableDecline)) {
             // Non-latched async readback pending (S#1 / R1) or retryable OwnerDeclined (P1-08): erase from memo_ BEFORE
@@ -812,11 +814,11 @@ void SkeletonMemo::NoteGpuRead(const AcquireResult& r, uint64_t fence)
         e->readFence = fence;
 }
 
-bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n) const
+bool SkeletonMemo::CopyPublished(ProductId id, uint64_t seq, uint8_t* dst, size_t n, VariantKey v) const
 {
     std::lock_guard<std::mutex> g(mutex_);
-    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
-    const VariantKey cv = VariantKey().Canonical(ow != nullptr ? ow->defaults : VariantKey());
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
+    const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
     if (it == memo_.end() || it->second->state != Entry::Ready || it->second->epoch != epoch_
         || it->second->bytes.size() != n || dst == nullptr)
@@ -889,7 +891,7 @@ AcquireResult SkeletonMemo::TryReadPublishedCpu(ProductId id, uint64_t seq, Vari
 bool SkeletonMemo::HasReadyCpu(ProductId id, uint64_t seq, VariantKey v, size_t* outBytes) const
 {
     std::lock_guard<std::mutex> g(mutex_);
-    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu));
+    const OwnerFill* ow = OwnerLocked(OwnerKey(id, AcquireForm::Cpu), v);
     const VariantKey cv = v.Canonical(ow != nullptr ? ow->defaults : VariantKey());
     const auto it = memo_.find(Key{ id, seq, uint8_t(AcquireForm::Cpu), cv });
     const bool ok = it != memo_.end() && it->second->state == Entry::Ready && it->second->epoch == epoch_;

@@ -68,6 +68,9 @@
     <ClCompile Include="..\VP-V\modules\drive\projector_control\ConnectionTest.cpp">
       <ObjectFileName>$(IntDir)LedConnectionTestStandalone.obj</ObjectFileName>
     </ClCompile>
+    <ClCompile Include="..\VP-V\modules\drive\projector_control\LedDriveArbiter.cpp">
+      <ObjectFileName>$(IntDir)LedDriveArbiterStandalone.obj</ObjectFileName>
+    </ClCompile>
   </ItemGroup>
   <!-- Wave P2 (COL-02): extracted standalone config implementation units -->
   <ItemGroup>

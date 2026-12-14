@@ -1138,7 +1138,7 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
         const std::map<std::string, std::string> nlsFixed = h.bill.FixedNlsParameters(h.nlsRule);
         effectiveNls = Vpv::RendererHost::ResolveVpNlsHook(
             submittedNls, h.nlsRule, nlsFixed, hookTemplates, h.d3d11,
-            VpvHostBridgeStore::LvrHooks().readUserShader,
+            &VpvHostInternal::ReadUserShader,
             h.vpNlsHook, h.vpNlsHookKey, h.vpNlsMissingReason);
         if (h.vpNlsHook != prevVpNlsHook)
         {
@@ -1498,17 +1498,49 @@ VpvS3FrameGuard VpvHostAccess::CollectFrameHooks(
     });
     if (h.repeatReuse.Active())
     {
+        const bool seenRecentRepeat = VpRepeatReuse::AdvanceRepeatObservationWindow(
+            h.repeatReuseWindowRemaining,
+            h.repeatReuseLastSourceSeq,
+            h.repeatReuseWindowGeneration,
+            frameGeneration,
+            sourceSequence,
+            cadenceRepeat,
+            videoFrame.IsSourceDiscontinuity());
         h.repeatReuse.SetContext(h.RepeatReuseContext(renderImage, target));
         if (subtitleCompositionSucceeded)
             h.repeatReuse.NoteSubtitleComposition(relocatedSubtitle, 0, true);
         const uint64_t reuseSettingsGen =
             h.activeSettingsGeneration ^ (h.pictureProcessingEpoch * 0x9E3779B97F4A7C15ULL);
+        const double reuseSrcHz = h.pulldownFilmHz > 0.0 ? h.pulldownFilmHz : captureRateHz;
+        const double reuseLoadedDispHz = h.renderLoadDisplayRefreshHz.load(std::memory_order_acquire);
+        const double reuseDispHz = reuseLoadedDispHz > 0.0
+            ? reuseLoadedDispHz
+            : (h.customHookRefreshHz > 0.0
+                ? h.customHookRefreshHz
+                : (state.displayMode ? state.displayMode->RefreshRateHz() : 0.0));
+        const bool reuseNextIsRepeat = VpRepeatReuse::CadenceExpectsRepeats(
+            h.repeatNextQueued,
+            seenRecentRepeat,
+            reuseSrcHz,
+            reuseDispHz);
+        // pl_render_default_params / pl_render_high_quality_params always populate frame_mixer
+        // (&pl_filter_oversample), which single-frame pl_render_image ignores when frame mixing is off;
+        // real mixing is already gated by h.smoothMotionEngine || h.temporalRenderer.Mixing() in RepeatReuseContext.
+        pl_render_params reuseKeyParams = frameParams;
+        if (!h.smoothMotionEngine && !h.temporalRenderer.Mixing())
+            reuseKeyParams.frame_mixer = nullptr;
         h.repeatReuse.PrepareFirstPresent(
             RepeatRenderReuse::KeyFrom(
-                sourceSequence, cadenceRepeat, h.repeatNextQueued, frameGeneration,
-                reuseSettingsGen, renderImage, target, frameParams,
+                sourceSequence, cadenceRepeat, reuseNextIsRepeat, frameGeneration,
+                reuseSettingsGen, renderImage, target, reuseKeyParams,
                 h.DisplayLutSignature()),
             h.frameHooks);
+    }
+    else
+    {
+        h.repeatReuseWindowRemaining = 0;
+        h.repeatReuseLastSourceSeq = 0;
+        h.repeatReuseWindowGeneration = 0;
     }
     // libplacebo 7.360.1 drops the output encoding (limited range) after
     // a texture-input PRE_OUTPUT hook (including rendered-picture cache hook);

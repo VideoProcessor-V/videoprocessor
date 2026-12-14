@@ -21,6 +21,7 @@
 #include <VP-V/core/FallbackStatus.h>
 #include <VP-V/gui/VpvActivityToast.h>
 #include <VP-V/gui/VpvLiveReloadStatus.h>
+#include <VP-V/gui/VpvProjectorTestGate.h>
 #include <VP-V/modules/control/diagnostics/DiagnosticsReportRun.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
 #include <VP-V/modules/output/calibration_lut/calibration/CalibrationController.h>
@@ -43,15 +44,7 @@
 
 namespace VpvGuiInternal
 {
-struct ProjectorTestShared
-{
-	std::shared_ptr<std::atomic<bool>> cancel =
-		std::make_shared<std::atomic<bool>>(false);
-	std::mutex mutex;
-	std::condition_variable doneChanged;
-	bool done = false;
-	ConfigurationRpcProtocol::Frame response;
-};
+using ProjectorTestShared = VpvGui::ProjectorTestShared;
 
 struct ShutdownWatchdogState
 {

@@ -262,6 +262,7 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.sdrBlackNits = &h.sdrBlackNits;
 	b.shaderCacheEnabled = &h.shaderCacheEnabled;
 	b.nlsPreparationNoCompute = &h.nlsPreparationNoCompute;
+	b.nlsPreparationFailed = &h.nlsPreparationFailed;
 	b.nlsPreparationRevision = &h.nlsPreparationRevision;
 	b.nlsShaderSource = &h.nlsShaderSource;
 	b.pictureProcessingEpoch = &h.pictureProcessingEpoch;
@@ -296,6 +297,8 @@ Vpv::HostBridge VpvHostAccess::BuildHostBridge(void* rawImpl)
 	b.activeSettings.chromaUpscaler = &h.activeSettings.chromaUpscaler;
 	b.activeSettings.dithering = &h.activeSettings.dithering;
 	b.activeSettings.debandStrength = &h.activeSettings.debandStrength;
+	b.activeSettings.subtitleHoldMs = &h.activeSettings.subtitleHoldMs;
+	b.activeSettings.subtitleNearBarDistance = &h.activeSettings.subtitleNearBarDistance;
 
 	b.subtitleSourcePreparation.valid = &h.subtitleSourcePreparation.valid;
 	b.subtitleSourcePreparation.generation = &h.subtitleSourcePreparation.generation;
@@ -364,7 +367,8 @@ namespace
 template<class SettingsT>
 void VpvHostAccess::OnSettingsLoaded(const ConfigFile& config, SettingsT& settings)
 {
-	OnSettingsLoaded(config, settings.presentEveryVsync, settings.chromaUpscaler, settings.dithering);
+	OnSettingsLoaded(config, settings.presentEveryVsync, settings.chromaUpscaler, settings.dithering,
+		settings.subtitleHoldMs, settings.subtitleNearBarDistance);
 }
 
 template<class HostImpl, class DeviceParamsT>

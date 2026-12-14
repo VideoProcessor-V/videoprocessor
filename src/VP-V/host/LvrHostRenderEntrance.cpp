@@ -1126,7 +1126,6 @@ void VpvHostAccess::OnEntrance(
 	s.currentFrameCounter = videoFrame.GetCounter();
 	s.passTimerHook.BeginFrame();
 	s.passTimerHook.CpuBegin();
-	s.MaybeReloadDisplayLut();
 
 	// Retires A3-R5 cleanly: refresh per-frame VP-V facts under renderMutex.
 	s.contentIntent->Configure(
@@ -1180,7 +1179,7 @@ void VpvHostAccess::OnEntrance(
 		const std::map<std::string, std::string> nlsFixed = s.bill.FixedNlsParameters(s.nlsRule);
 		Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
 			&s, s.nlsShaderSource, s.nlsRule, nlsFixed, nlsTemplates,
-			VpvHostBridgeStore::LvrHooks().readUserShader);
+			&VpvHostInternal::ReadUserShader);
 	}
 	if (s.grainSeparationHost.Active())
 	{
@@ -1251,6 +1250,17 @@ void VpvHostAccess::AfterRender(
 		s.dejudderExtras.dejudderGeometryValid = false;
 		s.dejudderExtras.dejudderGeometry.numHolds = 0;
 		s.dejudderExtras.dejudderNlsRetrySequence = sourceSequence;
+	}
+	else if (s.nlsPreparationFailed.load(std::memory_order_acquire))
+	{
+		// Rule 4: background NLS shader preparation failed and Bill fell back to
+		// "NLS: Safe fit (preparation unavailable)" before NlsHookRecovery::Render;
+		// surface the exact "geometry" fallback instead of leaving Fallbacks engaged: none.
+		s.SyncFallback(FallbackCatalog::GeometrySafeFit(true));
+	}
+	else if (!Vpv::RendererHost::IsVpNlsSafeFitLatched(&s))
+	{
+		s.SyncFallback(FallbackCatalog::GeometrySafeFit(false));
 	}
 	s.repeatReuse.NoteRendered(s.repeatReuse.Key(), rendered && !retried);
 	s.ReportRenderErrors();
@@ -1416,5 +1426,8 @@ void VpvHostAccess::AfterPresent(
 	if (compiled.summaryLine)
 		DebugLog::Log("Shader compile while playing: further events are counted, not logged (%llu so far)",
 			static_cast<unsigned long long>(s.shaderCompile.Snapshot().renderCompiles));
+	// Reload display calibration LUT strictly after RenderLocked and dejudder extras have finished
+	// using baseTarget.lut, target.lut, and calibrationHost.Stage().Lut() (prevents mid-frame UAF).
+	s.MaybeReloadDisplayLut();
 }
 

@@ -93,10 +93,12 @@ namespace HookSegment
 		// Merged hooks handed out by the last Fuse (tests and diagnostics).
 		size_t MergedCount() const { return used; }
 		pl_gpu Gpu() const { return gpu; }
-		// Frees textures and timers (before the GPU goes away). If activeGpu is non-null
-		// and does not match the GPU these handles belong to, abandons them without calling
-		// into a stale/mismatched device.
-		void Release(pl_gpu activeGpu = nullptr);
+		// Frees textures and timers on this runner's live GPU.
+		void Release() { Release(gpu); }
+		// Frees textures and timers if activeGpu matches this runner's GPU;
+		// otherwise (nullptr or mismatched device) abandons them without calling
+		// into a dead/stale device.
+		void Release(pl_gpu activeGpu);
 
 	private:
 		struct Fused;

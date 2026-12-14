@@ -234,6 +234,9 @@ void VpvHostAccess::ImplState::ReleaseDejudder()
 	// of this device (audit stage10-6d blocker 1).
 	dejudderExtras.dejudderCache.Release();
 	repeatReuse.Release();   // WP-24: its probe hook while the GPU exists; its fallback entry
+	repeatReuseWindowRemaining = 0;
+	repeatReuseLastSourceSeq = 0;
+	repeatReuseWindowGeneration = 0;
 	dejudderExtras.dejudderRenderedWarp.reset();
 	dejudderExtras.dejudderVectorField.reset();
 	// The next-frame vector field owns a texture of this device too (the sigma-delta's vectors on B's first

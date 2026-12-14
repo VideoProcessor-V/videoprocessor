@@ -53,27 +53,6 @@ namespace Vpv
 				return metrics.enqueued > 0 || metrics.writeCount > 0;
 			}
 
-			// Checks whether the log file is still held open for writing by DebugLog's writer
-			// thread. Invoked only once the file reaches the rollover threshold so we never
-			// race with DebugLog::Initialize or rotation on the 1 s fast path.
-			bool IsLogFileOpenForWrite(const std::string& path)
-			{
-				const HANDLE h = ::CreateFileA(
-					path.c_str(),
-					0,
-					FILE_SHARE_READ | FILE_SHARE_DELETE,
-					nullptr,
-					OPEN_EXISTING,
-					FILE_ATTRIBUTE_NORMAL,
-					nullptr);
-				if (h != INVALID_HANDLE_VALUE)
-				{
-					::CloseHandle(h);
-					return false;
-				}
-				return ::GetLastError() == ERROR_SHARING_VIOLATION;
-			}
-
 			LogSizeGuardOps DebugLogOps()
 			{
 				LogSizeGuardOps ops;
@@ -279,6 +258,27 @@ namespace Vpv
 			for (const std::string& line : kept)
 				ops.log(kSwitchPrefix + line);
 			return result;
+		}
+
+		// Checks whether the log file is still held open for writing by DebugLog's writer
+		// thread. Invoked only once the file reaches the rollover threshold so we never
+		// race with DebugLog::Initialize or rotation on the 1 s fast path.
+		bool IsLogFileOpenForWrite(const std::string& path)
+		{
+			const HANDLE h = ::CreateFileA(
+				path.c_str(),
+				FILE_READ_DATA,
+				FILE_SHARE_READ | FILE_SHARE_DELETE,
+				nullptr,
+				OPEN_EXISTING,
+				FILE_ATTRIBUTE_NORMAL,
+				nullptr);
+			if (h != INVALID_HANDLE_VALUE)
+			{
+				::CloseHandle(h);
+				return false;
+			}
+			return ::GetLastError() == ERROR_SHARING_VIOLATION;
 		}
 
 		LogSizeGuard& GlobalLogSizeGuard()

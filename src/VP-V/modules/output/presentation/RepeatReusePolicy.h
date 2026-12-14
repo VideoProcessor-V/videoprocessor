@@ -41,6 +41,61 @@ namespace VpRepeatReuse
 	constexpr unsigned kPersistentRefusalsToStop = 3;
 	constexpr double kArmBackoffSeconds = 2.0;
 
+	constexpr uint32_t kRepeatObservationWindowFrames = 8;
+
+	// Updates the bounded per-generation repeat-observation window for one active frame:
+	// resets on queue-generation change or source discontinuity, arms for
+	// kRepeatObservationWindowFrames unique non-repeated source frames when a cadence repeat
+	// arrives, and decrements by 1 on each new unique non-repeated sourceSequence.
+	inline bool AdvanceRepeatObservationWindow(
+		uint32_t& windowRemaining,
+		uint64_t& lastSourceSeq,
+		uint64_t& windowGeneration,
+		uint64_t frameGeneration,
+		uint64_t sourceSequence,
+		bool cadenceRepeat,
+		bool sourceDiscontinuity)
+	{
+		if (frameGeneration == 0)
+		{
+			windowRemaining = 0;
+			lastSourceSeq = 0;
+			windowGeneration = 0;
+			return false;
+		}
+		if (windowGeneration != frameGeneration || (!cadenceRepeat && sourceDiscontinuity))
+		{
+			windowRemaining = 0;
+			lastSourceSeq = 0;
+			windowGeneration = frameGeneration;
+		}
+		if (cadenceRepeat)
+		{
+			windowRemaining = kRepeatObservationWindowFrames;
+			lastSourceSeq = sourceSequence;
+			return true;
+		}
+		if (sourceSequence != lastSourceSeq)
+		{
+			lastSourceSeq = sourceSequence;
+			if (windowRemaining > 0)
+				--windowRemaining;
+		}
+		return windowGeneration == frameGeneration && windowRemaining > 0;
+	}
+
+	// True when a first present is expected to be followed by a cadence repeat:
+	// either the queue already holds one, a cadence repeat was observed within the active
+	// bounded window of this stream generation, or the display refresh rate exceeds the
+	// source rate (> 5% margin, covering 24/25/30/50-in-60 and 24/30/60-in-120 pulldown cadences).
+	inline bool CadenceExpectsRepeats(
+		bool nextQueued, bool seenRecentRepeat, double sourceHz, double displayHz)
+	{
+		if (nextQueued || seenRecentRepeat)
+			return true;
+		return sourceHz > 0.0 && displayHz > 0.0 && displayHz > sourceHz * 1.05;
+	}
+
 	enum class HookKind : int
 	{
 		Parameters,      // mpv-style hook: pointer + every parameter's current value

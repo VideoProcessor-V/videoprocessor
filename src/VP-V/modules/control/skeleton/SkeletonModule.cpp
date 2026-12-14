@@ -2561,6 +2561,11 @@ namespace Vpv
 			// P10 D5: the source ring is fed only while the lane runs with lane_tap_source = auto (Original: cpu, never fed).
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 				capture->sourceRing.SetWanted(s.TapRingWanted());
+			else if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host))
+			{
+				if (auto* ring = dynamic_cast<Vpv::Capture::SourceRing*>(feed.get()))
+					ring->SetWanted(s.TapRingWanted());
+			}
 			const std::shared_ptr<MemoHost> mhSync = MemoEntryOf(host);
 			SyncChromaAheadDemand(host, mhSync ? mhSync->memo.get() : nullptr, !s.TapRingWanted());
 			st->gpu = static_cast<pl_gpu>(rec->plGpu.load(std::memory_order_acquire));   // const pl_gpu_t*
@@ -2727,7 +2732,11 @@ namespace Vpv
 				capture->sourceRing.SetWanted(false);   // no reader: the ring clears (its references drop at the next Begin)
 			}
 			if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host))
+			{
 				feed->SetChromaAheadWanted(false);
+				if (auto* ring = dynamic_cast<Vpv::Capture::SourceRing*>(feed.get()))
+					ring->SetWanted(false);
+			}
 			if (st->tapOn)
 			{
 				VpFrameAnalysis::SourceFrameTap::Unregister(host);
@@ -4600,6 +4609,11 @@ namespace Vpv
 					}
 					if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(f.host))
 						capture->sourceRing.OnQueueFact(mhq->memo->Epoch());
+					else if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(f.host))
+					{
+						if (auto* ring = dynamic_cast<Vpv::Capture::SourceRing*>(feed.get()))
+							ring->OnQueueFact(mhq->memo->Epoch());
+					}
 				}
 			}
 			if (f.kind != RE::QueueEvent::Drop || f.seq <= 0 || f.frames == 0)
@@ -4761,14 +4775,25 @@ namespace Vpv
 			// P10 D5: the P13 ring's capacity and key epoch are DERIVED from this window (SourceRing::Update reads its own board).
 			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
 				capture->sourceRing.Board().Publish(w);
+			else if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host))
+			{
+				if (auto* ring = dynamic_cast<Vpv::Capture::SourceRing*>(feed.get()))
+					ring->Board().Publish(w);
+			}
 			const bool isOrig = Vpv::Hub::ExtensionHub::Instance().OriginalPathway(host);
 			SyncChromaAheadDemand(host, memo.get(), isOrig);
 		}
 
 		static Vpv::Capture::SourceRing::Stats TapRingStats(const void* host)
 		{
-			const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host);
-			return capture ? capture->sourceRing.GetStats() : Vpv::Capture::SourceRing::Stats();
+			if (const std::shared_ptr<Vpv::Capture::HostEntry> capture = Vpv::Capture::Find(host))
+				return capture->sourceRing.GetStats();
+			if (const std::shared_ptr<VpSkeleton::ISourceRingFeed> feed = VpSkeleton::SourceRingFeeds::Find(host))
+			{
+				if (const auto* ring = dynamic_cast<const Vpv::Capture::SourceRing*>(feed.get()))
+					return ring->GetStats();
+			}
+			return Vpv::Capture::SourceRing::Stats();
 		}
 
 		const VpSkeleton::QueueWindowBoard* SkeletonModule::WindowBoardOf(const void* host) const

@@ -32,6 +32,16 @@
 #include <VP-V/core/LaneInterfaces.h>
 #include <VP-V/core/SkeletonAcquire.h>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -418,13 +428,28 @@ namespace FaceMask
 
 	// ---- the reaper: joins and destroys retired producers off the calling thread ------------------------------------------------
 	// One module-level thread, created on the first Retire and exiting when the queue drains (a later Retire starts a new one). It owns a
-	// shared_ptr to every pending producer, so the worker's state outlives the renderer / host that retired it. The state itself is
-	// shared_ptr-owned so a thread detached after a shutdown overrun still has valid state.
+	// shared_ptr to every pending producer, so the worker's state outlives the renderer / host that retired it. On Windows, the reaper
+	// thread holds an HMODULE refcount acquired via GetModuleHandleExW(FROM_ADDRESS) and releases it via FreeLibraryAndExitThread(mod, 0)
+	// after destroying all C++ state, preventing 0xC0000005 AV even under abrupt FreeLibrary(dll).
+	inline void PinEnclosingModuleForDetach() noexcept
+	{
+#if defined(_WIN32)
+		HMODULE pinned = nullptr;
+		(void)GetModuleHandleExW(
+			GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+			reinterpret_cast<LPCWSTR>(&PinEnclosingModuleForDetach),
+			&pinned);
+#endif
+	}
+
 	struct ReaperState {
 		std::mutex mu;
 		std::condition_variable idle;
 		std::deque<std::shared_ptr<Producer>> queue;
-		std::thread thread;
+		std::thread thread;                   // fallback if Win32 module refcount is unavailable (and legacy test compat)
+#if defined(_WIN32)
+		HANDLE winThread = nullptr;           // guarded by mu; Win32 reaper thread holding HMODULE refcount
+#endif
 		bool running = false;                 // under mu
 		std::atomic<size_t> pending{ 0 };     // retired, not yet joined
 		std::atomic<uint64_t> overdue{ 0 };   // shutdown waits that exceeded their bound
@@ -432,10 +457,20 @@ namespace FaceMask
 
 		~ReaperState()
 		{
-			// Never join inside a static destructor (DllMain DLL_PROCESS_DETACH holds the OS loader lock).
+			// Never join/wait inside a static destructor (DllMain DLL_PROCESS_DETACH holds the OS loader lock).
 			// Normal shutdown drains and joins via ShutdownReaper() prior to DLL unload.
+#if defined(_WIN32)
+			if (winThread)
+			{
+				CloseHandle(winThread);
+				winThread = nullptr;
+			}
+#endif
 			if (thread.joinable())
+			{
+				PinEnclosingModuleForDetach();
 				thread.detach();
+			}
 		}
 	};
 
@@ -453,19 +488,58 @@ namespace FaceMask
 			if (rs->queue.empty())
 			{
 				rs->running = false;
-				rs->liveThreads.fetch_sub(1);
+				rs->liveThreads.fetch_sub(1, std::memory_order_acq_rel);
 				rs->idle.notify_all();
 				return;
 			}
 			std::shared_ptr<Producer> p = std::move(rs->queue.front());
 			rs->queue.pop_front();
 			lk.unlock();
-			p->Stop();    // joins the worker (it was already told to stop; a worker inside Open finishes it first)
-			p.reset();    // the last reference goes here unless the memo's fill still holds one
+			if (p)
+			{
+				try
+				{
+					p->Stop();    // joins the worker (it was already told to stop; a worker inside Open finishes it first)
+				}
+				catch (...)
+				{
+				}
+				p.reset();    // the last reference goes here unless the memo's fill still holds one
+			}
 			lk.lock();
-			rs->pending.fetch_sub(1);
+			rs->pending.fetch_sub(1, std::memory_order_acq_rel);
 		}
 	}
+
+#if defined(_WIN32)
+	struct ReaperThreadCtx
+	{
+		std::shared_ptr<ReaperState> rs;
+		HMODULE mod = nullptr;
+	};
+
+	inline DWORD WINAPI ReaperThreadProc(LPVOID param) noexcept
+	{
+		ReaperThreadCtx* ctx = static_cast<ReaperThreadCtx*>(param);
+		HMODULE mod = nullptr;
+		if (ctx)
+		{
+			mod = ctx->mod;
+			try
+			{
+				ReaperLoop(std::move(ctx->rs));
+			}
+			catch (...)
+			{
+			}
+			// Destroy ctx before FreeLibraryAndExitThread so zero stack/heap DLL objects survive unload.
+			delete ctx;
+		}
+		if (mod)
+			FreeLibraryAndExitThread(mod, 0);
+		return 0;
+	}
+#endif
 
 	// Non-blocking retire (pinned). Signals stop, cuts a running Run short and hands the producer to the reaper.
 	inline void Retire(std::shared_ptr<Producer> p)
@@ -474,30 +548,92 @@ namespace FaceMask
 			return;
 		p->RequestStop();
 		const std::shared_ptr<ReaperState> rs = Reaper();
+#if defined(_WIN32)
+		HANDLE prevWinThread = nullptr;
+#endif
+		std::thread prevStdThread;
+		bool launched = false;
 		{
 			std::lock_guard<std::mutex> lk(rs->mu);
 			rs->queue.push_back(p);
-			rs->pending.fetch_add(1);
+			rs->pending.fetch_add(1, std::memory_order_acq_rel);
 			if (rs->running)
 				return;
+#if defined(_WIN32)
+			prevWinThread = rs->winThread;
+			rs->winThread = nullptr;
+#endif
 			if (rs->thread.joinable())
-				rs->thread.join();   // the previous reaper thread already left its loop
+				prevStdThread = std::move(rs->thread);
 			rs->running = true;
-			rs->liveThreads.fetch_add(1);
-			try
+			rs->liveThreads.fetch_add(1, std::memory_order_acq_rel);
+#if defined(_WIN32)
+			HMODULE mod = nullptr;
+			if (GetModuleHandleExW(
+				GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+				reinterpret_cast<LPCWSTR>(&ReaperThreadProc),
+				&mod) && mod)
 			{
-				rs->thread = std::thread([rs]() { ReaperLoop(rs); });
-				return;
+				ReaperThreadCtx* ctx = nullptr;
+				HANDLE hThread = nullptr;
+				try
+				{
+					ctx = new ReaperThreadCtx{ rs, mod };
+					hThread = CreateThread(nullptr, 0, &ReaperThreadProc, ctx, 0, nullptr);
+				}
+				catch (...)
+				{
+					hThread = nullptr;
+				}
+				if (hThread)
+				{
+					rs->winThread = hThread;
+					launched = true;
+				}
+				else
+				{
+					delete ctx;
+					FreeLibrary(mod);
+				}
 			}
-			catch (...)
+			else
+#endif
+			{
+				try
+				{
+					rs->thread = std::thread([rs]() { ReaperLoop(rs); });
+					launched = true;
+				}
+				catch (...)
+				{
+				}
+			}
+			if (!launched)
 			{
 				rs->running = false;
-				rs->liveThreads.fetch_sub(1);
+				rs->liveThreads.fetch_sub(1, std::memory_order_acq_rel);
 				rs->queue.pop_back();
-				rs->pending.fetch_sub(1);
+				rs->pending.fetch_sub(1, std::memory_order_acq_rel);
 			}
 		}
-		p->Stop();   // no thread could be made (resource exhaustion): join here rather than leak a running worker
+#if defined(_WIN32)
+		if (prevWinThread)
+		{
+			WaitForSingleObject(prevWinThread, INFINITE);
+			CloseHandle(prevWinThread);
+		}
+#endif
+		if (prevStdThread.joinable())
+			prevStdThread.join();
+		if (launched)
+			return;
+		try
+		{
+			p->Stop();   // no thread could be made (resource exhaustion): join here rather than leak a running worker
+		}
+		catch (...)
+		{
+		}
 	}
 
 	// Waits (bounded) for the reaper to drain; call from the SkeletonModule Shutdown path, never from DllMain. False = it overran the
@@ -505,16 +641,46 @@ namespace FaceMask
 	inline bool ShutdownReaper(std::chrono::milliseconds bound)
 	{
 		const std::shared_ptr<ReaperState> rs = Reaper();
-		std::unique_lock<std::mutex> lk(rs->mu);
-		if (!rs->idle.wait_for(lk, bound, [&rs]() { return !rs->running; }))
+#if defined(_WIN32)
+		HANDLE joinWinThread = nullptr;
+#endif
+		std::thread joinStdThread;
 		{
-			rs->overdue.fetch_add(1);
+			std::unique_lock<std::mutex> lk(rs->mu);
+			if (!rs->idle.wait_for(lk, bound, [&rs]() { return !rs->running; }))
+			{
+				rs->overdue.fetch_add(1, std::memory_order_acq_rel);
+#if defined(_WIN32)
+				if (rs->winThread)
+				{
+					// Thread holds its own HMODULE refcount released via FreeLibraryAndExitThread.
+					CloseHandle(rs->winThread);
+					rs->winThread = nullptr;
+				}
+#endif
+				if (rs->thread.joinable())
+				{
+					PinEnclosingModuleForDetach();
+					rs->thread.detach();
+				}
+				return false;
+			}
+#if defined(_WIN32)
+			joinWinThread = rs->winThread;
+			rs->winThread = nullptr;
+#endif
 			if (rs->thread.joinable())
-				rs->thread.detach();
-			return false;
+				joinStdThread = std::move(rs->thread);
 		}
-		if (rs->thread.joinable())
-			rs->thread.join();
+#if defined(_WIN32)
+		if (joinWinThread)
+		{
+			WaitForSingleObject(joinWinThread, INFINITE);
+			CloseHandle(joinWinThread);
+		}
+#endif
+		if (joinStdThread.joinable())
+			joinStdThread.join();
 		return true;
 	}
 
