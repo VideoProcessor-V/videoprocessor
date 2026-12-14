@@ -1579,4 +1579,101 @@ namespace TdHostConnectionTestsNs
 			conn.Release(ctx.gpu);
 		}
 	};
+
+	namespace HostHwBenchDetail
+	{
+		enum HostStageBucket : int
+		{
+			kStageSparePrecompute = 0,
+			kStageP10UnpackSplit = 1,
+			kStageMotionAtlasPack = 2,
+			kStageLumaEngine = 3,
+			kStageLateCarry = 4,
+			kStageLumaRepack = 5,
+			kStageChromaEngine = 6,
+			kStageChromaRepackAndHist = 7,
+			kStageBucketCount = 8
+		};
+
+		struct HostStageDispatchCollector
+		{
+			std::array<double, kStageBucketCount> frameMs{};
+			int dispatchesThisFrame = 0;
+
+			void ResetFrame()
+			{
+				frameMs.fill(0.0);
+				dispatchesThisFrame = 0;
+			}
+
+			static int ClassifyShader(const char* desc)
+			{
+				if (desc == nullptr)
+					return kStageLumaEngine;
+				if (std::strstr(desc, "td_stage4_unpack_") != nullptr)
+					return kStageP10UnpackSplit;
+				if (std::strstr(desc, "td_stage4_pack_motion_atlas") != nullptr)
+					return kStageMotionAtlasPack;
+				if (std::strstr(desc, "td_v2_lc_") != nullptr || std::strstr(desc, "td_stage4_apply_late_carry") != nullptr)
+					return kStageLateCarry;
+				if (std::strstr(desc, "td_stage4_repack_luma_plane") != nullptr)
+					return kStageLumaRepack;
+				if (std::strstr(desc, "td_v2_c") != nullptr || std::strstr(desc, "td_v2_chroma_") != nullptr)
+					return kStageChromaEngine;
+				if (std::strstr(desc, "td_stage4_repack_uv_") != nullptr || std::strstr(desc, "td_stage4_copy_hist_uv") != nullptr)
+					return kStageChromaRepackAndHist;
+				return kStageLumaEngine;
+			}
+
+			static void Callback(void* priv, const pl_dispatch_info* info)
+			{
+				auto* self = static_cast<HostStageDispatchCollector*>(priv);
+				if (self == nullptr || info == nullptr)
+					return;
+				const double ms = static_cast<double>(info->last) / 1.0e6;
+				const char* desc = (info->shader != nullptr) ? info->shader->description : nullptr;
+				const int bucket = ClassifyShader(desc);
+				self->frameMs[static_cast<size_t>(bucket)] += ms;
+				++self->dispatchesThisFrame;
+			}
+		};
+
+		inline double PercentileMs(std::vector<double> samples, double p)
+		{
+			if (samples.empty())
+				return 0.0;
+			std::sort(samples.begin(), samples.end());
+			const size_t idx = static_cast<size_t>(p * static_cast<double>(samples.size() - 1));
+			return samples[idx];
+		}
+	}
+
+	TEST_CLASS(TdHostConnectionGpuHwTimingTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(BenchmarkStageClassifierAndReadOnlyGetters)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(BenchmarkStageClassifierAndReadOnlyGetters)
+		{
+			using namespace HostHwBenchDetail;
+			Assert::AreEqual(static_cast<int>(kStageP10UnpackSplit), HostStageDispatchCollector::ClassifyShader("td_stage4_unpack_luma_codes"));
+			Assert::AreEqual(static_cast<int>(kStageMotionAtlasPack), HostStageDispatchCollector::ClassifyShader("td_stage4_pack_motion_atlas"));
+			Assert::AreEqual(static_cast<int>(kStageLumaEngine), HostStageDispatchCollector::ClassifyShader("td_v2_p2a_cell_stats"));
+			Assert::AreEqual(static_cast<int>(kStageLateCarry), HostStageDispatchCollector::ClassifyShader("td_stage4_apply_late_carry"));
+			Assert::AreEqual(static_cast<int>(kStageLumaRepack), HostStageDispatchCollector::ClassifyShader("td_stage4_repack_luma_plane"));
+			Assert::AreEqual(static_cast<int>(kStageChromaEngine), HostStageDispatchCollector::ClassifyShader("td_v2_c3_blend_bound"));
+			Assert::AreEqual(static_cast<int>(kStageChromaRepackAndHist), HostStageDispatchCollector::ClassifyShader("td_stage4_repack_uv_semi"));
+
+			TdHostConnection host;
+			Assert::AreEqual(uint64_t(0), host.LastBandRingHits());
+			Assert::AreEqual(uint64_t(0), host.LastBandRingMisses());
+			Assert::AreEqual(uint64_t(0), host.LastActiveRefs());
+			Assert::IsFalse(host.LastLateCarryApplied());
+
+			std::vector<double> vals = { 9.5, 8.1, 11.2, 8.4, 10.0 };
+			Assert::IsTrue(PercentileMs(vals, 0.50) > 9.0 && PercentileMs(vals, 0.95) >= 10.0);
+		}
+	};
+
 }
