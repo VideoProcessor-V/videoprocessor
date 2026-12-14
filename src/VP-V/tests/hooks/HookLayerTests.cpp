@@ -97,8 +97,24 @@ namespace HookLayerTest
 		struct Scope
 		{
 			std::vector<std::string> log;
-			Scope() { g_log = &log; RE::ResetForTesting(); CaptureDeliveryHook::ResetForTesting(); Vpv::CrashLogObserver::Set(nullptr); }
-			~Scope() { RE::ResetForTesting(); CaptureDeliveryHook::ResetForTesting(); Vpv::CrashLogObserver::Set(nullptr); g_log = nullptr; }
+			Scope()
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				g_log = &log;
+				RE::ResetForTesting();
+				CaptureDeliveryHook::ResetForTesting();
+				Vpv::CrashLogObserver::Set(nullptr);
+			}
+			~Scope()
+			{
+				Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+				RE::ResetForTesting();
+				CaptureDeliveryHook::ResetForTesting();
+				Vpv::CrashLogObserver::Set(nullptr);
+				g_log = nullptr;
+			}
+			Scope(const Scope&) = delete;
+			Scope& operator=(const Scope&) = delete;
 		};
 	}
 
@@ -254,7 +270,7 @@ namespace HookLayerTest
 				std::string n; double add;
 				Mod(const char* name, double a) : n(name), add(a) {}
 				const char* Name() const override { return n.c_str(); }
-				void OnQueue(const RE::QueueFacts& f) override { g_log->push_back(n + ":queue:" + std::to_string(f.seq)); }
+				void OnQueue(const RE::QueueFacts& f) override { if (g_log) g_log->push_back(n + ":queue:" + std::to_string(f.seq)); }
 				double OnResolve(RE::Resolve, const RE::Context&, double v) override { return v + add; }
 			};
 			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
@@ -309,7 +325,7 @@ namespace HookLayerTest
 			struct After : Vpv::Hub::ISkeletonModule
 			{
 				const char* Name() const override { return "after"; }
-				void OnQueue(const RE::QueueFacts& f) override { g_log->push_back("after:queue:" + std::to_string(f.seq)); }
+				void OnQueue(const RE::QueueFacts& f) override { if (g_log) g_log->push_back("after:queue:" + std::to_string(f.seq)); }
 				double OnResolve(RE::Resolve, const RE::Context&, double v) override { return v + 1.0; }
 			};
 			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
@@ -321,6 +337,36 @@ namespace HookLayerTest
 			Assert::IsTrue((std::vector<std::string>{ "after:queue:2" }) == s.log);
 			Assert::AreEqual(6.0, hub.OnResolve(RE::Resolve::DisplayRefreshRate, RE::Context(), 5.0));
 			hub.ResetModulesForTesting();
+		}
+
+		TEST_METHOD(ScopeDestructorResetsExtensionHubModulesAndHostsBeforeClearingLog)
+		{
+			struct LeakedMod : Vpv::Hub::ISkeletonModule
+			{
+				const char* Name() const override { return "leaked_mod"; }
+				void OnQueue(const RE::QueueFacts& f) override
+				{
+					if (g_log) g_log->push_back("leaked:queue:" + std::to_string(f.seq));
+				}
+			};
+			Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
+			{
+				Scope s;
+				hub.AddModule(std::unique_ptr<Vpv::Hub::ISkeletonModule>(new LeakedMod()));
+				int stackHost = 0;
+				RE::LifecycleFacts life;
+				life.host = &stackHost;
+				life.kind = RE::Lifecycle::GpuCreated;
+				hub.OnLifecycle(life);
+				Assert::AreEqual<size_t>(1, hub.ModuleCount());
+				Assert::AreEqual<size_t>(1, hub.LiveHostCount());
+				// Intentionally exit Scope without manual ResetModulesForTesting().
+			}
+			Assert::AreEqual<size_t>(0, hub.ModuleCount(), L"~Scope must clear ExtensionHub modules before nulling g_log");
+			Assert::AreEqual<size_t>(0, hub.LiveHostCount(), L"~Scope must clear ExtensionHub live hosts before stack unwind");
+			RE::QueueFacts q;
+			q.seq = 99;
+			hub.OnQueue(q); // must not crash with null g_log
 		}
 
 		TEST_METHOD(CaptureObserverEmptyIsNoCall)

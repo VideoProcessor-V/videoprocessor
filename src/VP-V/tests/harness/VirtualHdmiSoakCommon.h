@@ -70,6 +70,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <iomanip>
@@ -592,19 +593,36 @@ namespace SoakCommon
 		return std::strtoull(json.c_str() + at + needle.size(), nullptr, 10);
 	}
 
+	struct ScopedComInit
+	{
+		bool shouldUninit = false;
+		explicit ScopedComInit(DWORD coInit = COINIT_MULTITHREADED)
+		{
+			const HRESULT hr = CoInitializeEx(nullptr, coInit);
+			shouldUninit = (hr == S_OK || hr == S_FALSE);
+		}
+		~ScopedComInit()
+		{
+			if (shouldUninit)
+				CoUninitialize();
+		}
+		ScopedComInit(const ScopedComInit&) = delete;
+		ScopedComInit& operator=(const ScopedComInit&) = delete;
+	};
+
 	inline bool LoadWic16BitPngToImage10(const std::string& pngPath, SoakInvariants::CapturedImage10& outImg)
 	{
 		outImg = {};
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		ScopedComInit comInit(COINIT_MULTITHREADED);
 		CComPtr<IWICImagingFactory> factory;
-		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) || !factory)
 			return false;
 		CComPtr<IWICBitmapDecoder> decoder;
 		if (FAILED(factory->CreateDecoderFromFilename(WideOf(pngPath).c_str(), nullptr, GENERIC_READ,
-			WICDecodeMetadataCacheOnDemand, &decoder)))
+			WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder)
 			return false;
 		CComPtr<IWICBitmapFrameDecode> frame;
-		if (FAILED(decoder->GetFrame(0, &frame)))
+		if (FAILED(decoder->GetFrame(0, &frame)) || !frame)
 			return false;
 		WICPixelFormatGUID format{};
 		if (FAILED(frame->GetPixelFormat(&format)))
@@ -1219,6 +1237,24 @@ namespace SoakCommon
 	// the DLL boundary with driving == true && applyGain == true, and timestamps every
 	// wire :LPW1<nnn>\r and :CNTR<nnn>\r command independently of GPU shader gain.
 	// -------------------------------------------------------------------------
+	struct UniqueHandle
+	{
+		HANDLE h = nullptr;
+		UniqueHandle() = default;
+		explicit UniqueHandle(HANDLE handle) : h(handle) {}
+		~UniqueHandle() { Reset(); }
+		UniqueHandle(const UniqueHandle&) = delete;
+		UniqueHandle& operator=(const UniqueHandle&) = delete;
+		bool Valid() const noexcept { return h != nullptr && h != INVALID_HANDLE_VALUE; }
+		HANDLE Get() const noexcept { return h; }
+		void Reset(HANDLE next = nullptr) noexcept
+		{
+			if (Valid())
+				CloseHandle(h);
+			h = next;
+		}
+	};
+
 	class LoopbackBarcoProjector
 	{
 	public:
@@ -1233,15 +1269,15 @@ namespace SoakCommon
 			static std::atomic<uint64_t> s_pipeSeq{ 0 };
 			m_pipeName = "\\\\.\\pipe\\vp-test-barco-" + std::to_string(GetCurrentProcessId()) +
 				"-" + std::to_string(++s_pipeSeq);
-			m_stopEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+			m_stopEvent.Reset(CreateEventA(nullptr, TRUE, FALSE, nullptr));
 			// L2: FILE_FLAG_FIRST_PIPE_INSTANCE prevents squatting an existing name;
 			// PIPE_REJECT_REMOTE_CLIENTS restricts loopback strictly to local machine.
-			m_pipe = CreateNamedPipeA(
+			m_pipe.Reset(CreateNamedPipeA(
 				m_pipeName.c_str(),
 				PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
 				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-				1, 4096, 4096, 50, nullptr);
-			Assert::IsTrue(m_pipe != INVALID_HANDLE_VALUE && m_stopEvent != nullptr,
+				1, 4096, 4096, 50, nullptr));
+			Assert::IsTrue(m_pipe.Valid() && m_stopEvent.Valid(),
 				WideOf("LoopbackBarcoProjector: failed to create named pipe " + m_pipeName).c_str());
 			m_envGuard.reset(new ScopedEnvVar("VP_TEST_LED_LOOPBACK_PIPE", m_pipeName));
 			m_thread = std::thread(&LoopbackBarcoProjector::Run, this);
@@ -1260,22 +1296,14 @@ namespace SoakCommon
 			if (m_stopped.exchange(true))
 				return;
 			m_envGuard.reset();
-			if (m_stopEvent)
-				SetEvent(m_stopEvent);
-			if (m_pipe != INVALID_HANDLE_VALUE)
-				CancelIoEx(m_pipe, nullptr);
+			if (m_stopEvent.Valid())
+				SetEvent(m_stopEvent.Get());
+			if (m_pipe.Valid())
+				CancelIoEx(m_pipe.Get(), nullptr);
 			if (m_thread.joinable())
 				m_thread.join();
-			if (m_pipe != INVALID_HANDLE_VALUE)
-			{
-				CloseHandle(m_pipe);
-				m_pipe = INVALID_HANDLE_VALUE;
-			}
-			if (m_stopEvent)
-			{
-				CloseHandle(m_stopEvent);
-				m_stopEvent = nullptr;
-			}
+			m_pipe.Reset();
+			m_stopEvent.Reset();
 		}
 
 		void ClearRecordedCommands()
@@ -1323,16 +1351,16 @@ namespace SoakCommon
 
 		bool WaitOverlapped(OVERLAPPED& ov, DWORD& bytesTransferred)
 		{
-			HANDLE waits[2] = { ov.hEvent, m_stopEvent };
+			HANDLE waits[2] = { ov.hEvent, m_stopEvent.Get() };
 			const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
 			if (w != WAIT_OBJECT_0)
 			{
 				// M1: Wait for kernel cancellation completion before returning so stack OVERLAPPED/buffer stay alive.
-				CancelIoEx(m_pipe, &ov);
-				GetOverlappedResult(m_pipe, &ov, &bytesTransferred, TRUE);
+				CancelIoEx(m_pipe.Get(), &ov);
+				GetOverlappedResult(m_pipe.Get(), &ov, &bytesTransferred, TRUE);
 				return false;
 			}
-			return GetOverlappedResult(m_pipe, &ov, &bytesTransferred, FALSE) != FALSE;
+			return GetOverlappedResult(m_pipe.Get(), &ov, &bytesTransferred, FALSE) != FALSE;
 		}
 
 		void WriteReply(const std::string& reply, HANDLE ioEvent)
@@ -1343,7 +1371,7 @@ namespace SoakCommon
 			OVERLAPPED ov{};
 			ov.hEvent = ioEvent;
 			DWORD written = 0;
-			if (!WriteFile(m_pipe, reply.data(), static_cast<DWORD>(reply.size()), &written, &ov))
+			if (!WriteFile(m_pipe.Get(), reply.data(), static_cast<DWORD>(reply.size()), &written, &ov))
 			{
 				if (GetLastError() == ERROR_IO_PENDING)
 					WaitOverlapped(ov, written);
@@ -1397,12 +1425,12 @@ namespace SoakCommon
 		{
 			HANDLE ioEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
 			HANDLE writeEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-			while (WaitForSingleObject(m_stopEvent, 0) != WAIT_OBJECT_0)
+			while (WaitForSingleObject(m_stopEvent.Get(), 0) != WAIT_OBJECT_0)
 			{
 				ResetEvent(ioEvent);
 				OVERLAPPED ovConnect{};
 				ovConnect.hEvent = ioEvent;
-				bool connected = ConnectNamedPipe(m_pipe, &ovConnect) != FALSE;
+				bool connected = ConnectNamedPipe(m_pipe.Get(), &ovConnect) != FALSE;
 				if (!connected)
 				{
 					const DWORD err = GetLastError();
@@ -1419,13 +1447,13 @@ namespace SoakCommon
 
 				std::string pending;
 				char buf[256];
-				while (WaitForSingleObject(m_stopEvent, 0) != WAIT_OBJECT_0)
+				while (WaitForSingleObject(m_stopEvent.Get(), 0) != WAIT_OBJECT_0)
 				{
 					ResetEvent(ioEvent);
 					OVERLAPPED ovRead{};
 					ovRead.hEvent = ioEvent;
 					DWORD got = 0;
-					BOOL ok = ReadFile(m_pipe, buf, sizeof(buf), &got, &ovRead);
+					BOOL ok = ReadFile(m_pipe.Get(), buf, sizeof(buf), &got, &ovRead);
 					if (!ok)
 					{
 						if (GetLastError() == ERROR_IO_PENDING)
@@ -1447,15 +1475,15 @@ namespace SoakCommon
 							HandleLine(line, writeEvent);
 					}
 				}
-				DisconnectNamedPipe(m_pipe);
+				DisconnectNamedPipe(m_pipe.Get());
 			}
 			if (ioEvent) CloseHandle(ioEvent);
 			if (writeEvent) CloseHandle(writeEvent);
 		}
 
 		std::string m_pipeName;
-		HANDLE m_pipe = INVALID_HANDLE_VALUE;
-		HANDLE m_stopEvent = nullptr;
+		UniqueHandle m_stopEvent;
+		UniqueHandle m_pipe;
 		std::unique_ptr<ScopedEnvVar> m_envGuard;
 		std::atomic_bool m_stopped{ false };
 		std::thread m_thread;
@@ -1958,6 +1986,28 @@ namespace SoakCommon
 		std::function<void(SoakRendererHandle& handle, VideoStateComPtr& state)> afterLastFrame;
 	};
 
+	// TD-53: RAII guard for RunningPathway::SetForTesting; preserves normal-exit opt-out
+	// (e.g. Phase 10a resetLatchAfterRun = false) while always resetting to kUnknown on throw.
+	struct ScopedRunningPathwayLatch
+	{
+		bool resetOnNormalExit = true;
+		int uncaughtOnEntry = 0;
+
+		explicit ScopedRunningPathwayLatch(bool resetAfterNormal)
+			: resetOnNormalExit(resetAfterNormal), uncaughtOnEntry(std::uncaught_exceptions())
+		{
+		}
+
+		~ScopedRunningPathwayLatch()
+		{
+			if (resetOnNormalExit || std::uncaught_exceptions() > uncaughtOnEntry)
+				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+		}
+
+		ScopedRunningPathwayLatch(const ScopedRunningPathwayLatch&) = delete;
+		ScopedRunningPathwayLatch& operator=(const ScopedRunningPathwayLatch&) = delete;
+	};
+
 	inline SoakLegResult RunSoakLeg(const SoakLegOptions& opt, const std::vector<std::vector<BYTE>>& framePool,
 		const NvidiaAdapterMonitor& nvMon, const std::string& configPath)
 	{
@@ -2013,6 +2063,8 @@ namespace SoakCommon
 		std::vector<BYTE> lastSentBuf(expectedBytes, 0);
 		bool hasLastSentBuf = false;
 
+		const bool doResetAfter = opt.overrideResetLatchAfter ? opt.resetLatchAfterRun : opt.resetLatchAroundRun;
+		ScopedRunningPathwayLatch pathwayLatchGuard(doResetAfter);
 		SoakRendererHandle handle;
 		if (!handle.Open(splitHostPath, opt.windowWidth, opt.windowHeight, opt.queueCapacity, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
 		{
@@ -2413,7 +2465,16 @@ namespace SoakCommon
 		if (opt.afterLastFrame)
 			opt.afterLastFrame(handle, state);
 
-		res.presented = handle.renderer->HasPresentedLiveFrame() || allowOccluded;
+		{
+			RendererRenderLoad finalLoad{};
+			if (handle.renderer->GetRenderLoad(finalLoad) && finalLoad.gpuValid &&
+				finalLoad.latestGpuSourceSequence > res.finalGpuSourceSeq)
+			{
+				res.finalGpuSourceSeq = finalLoad.latestGpuSourceSequence;
+			}
+		}
+		res.presented = ComputeLegPresented(
+			handle.renderer->HasPresentedLiveFrame(), allowOccluded, res.finalGpuSourceSeq, res.framesSent);
 		res.restarts = handle.callback.restarts.load();
 		res.droppedFrames = handle.renderer->DroppedFrameCount();
 
@@ -2466,7 +2527,6 @@ namespace SoakCommon
 		res.stopAndDestroyMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - closeStart).count();
 
-		const bool doResetAfter = opt.overrideResetLatchAfter ? opt.resetLatchAfterRun : opt.resetLatchAroundRun;
 		if (doResetAfter)
 			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
 

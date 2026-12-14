@@ -11,6 +11,7 @@
 #include <MainConfigSchema.h>
 #include <RendererProfileConfig.h>
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/core/lib/RetiredChoiceNotice.h>
 #include <VP-V/host/MainSchemaHooks.h>
 #include <VP-V/host/ProfileSchemaHooks.h>
@@ -32,6 +33,26 @@
 #include <thread>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
+
+namespace
+{
+	// TD-52: RAII guard resetting InvalidChoice and RetiredChoice session singletons on entry and exit.
+	struct ScopedParseNoticeSession
+	{
+		ScopedParseNoticeSession()
+		{
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+		}
+		ScopedParseNoticeSession(const ScopedParseNoticeSession&) = delete;
+		ScopedParseNoticeSession& operator=(const ScopedParseNoticeSession&) = delete;
+		~ScopedParseNoticeSession()
+		{
+			InvalidChoice::ResetSessionForTests();
+			RetiredChoice::ResetSessionForTests();
+		}
+	};
+}
 
 namespace VideoProcessorTest
 {
@@ -807,7 +828,7 @@ namespace VideoProcessorTest
 		// invalid value is still a validation fault.
 		TEST_METHOD(D11RetiredValuesRaiseOneVisibleNoticePerKeyPerSession)
 		{
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"D11: the session starts with no notice");
 			Assert::IsTrue(!!RetiredChoice::Find("interpolation_grain", "blend"), L"D11: blend is a retired interpolation_grain value");
 			Assert::IsTrue(!!RetiredChoice::Find("dither_vectors", "own"), L"D11: own is a retired dither_vectors value");
@@ -850,7 +871,6 @@ namespace VideoProcessorTest
 			const std::vector<std::string> ids = FallbackCatalog::AllIds();
 			Assert::IsTrue(std::find(ids.begin(), ids.end(), std::string("retired setting value")) != ids.end(),
 				L"D11: \"retired setting value\" is not in FallbackCatalog::AllIds");
-			RetiredChoice::ResetSessionForTests();
 		}
 	};
 
@@ -867,7 +887,7 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GenerationChangesOncePerNewRetiredChoiceAndNotOnReadsOrRenotes)
 		{
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			const uint64_t g0 = RetiredChoice::SessionGeneration();
 			Assert::IsTrue(RetiredChoice::SessionText().empty(), L"precondition: no notice after the reset");
 			for (int i = 0; i < 3; ++i)
@@ -901,7 +921,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(g2 != g1 && g2 != g0, L"A-5: the second new retired choice did not give a new generation");
 			Assert::AreEqual(text2, RetiredChoice::SessionText(), L"A-5: repeated reads changed the text");
 			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2, L"A-5: a read after the second notice moved the generation");
-			RetiredChoice::ResetSessionForTests();
 		}
 
 		// "Bumped when the session text changes": the same key reported from another profile section extends the text (the
@@ -911,7 +930,7 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GenerationChangesWhenAnotherSectionExtendsTheText)
 		{
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			Assert::IsTrue(RetiredChoice::Report("vprenderer.cinema", "interpolation_grain", "blend"), L"precondition: a new notice");
 			const uint64_t g1 = RetiredChoice::SessionGeneration();
 			const std::string text1 = RetiredChoice::SessionText();
@@ -926,7 +945,6 @@ namespace VideoProcessorTest
 			Assert::IsTrue(RetiredChoice::SessionGeneration() == g2 && RetiredChoice::SessionText() == text2,
 				L"A-5: re-noting a known section moved the generation or the text");
 			Assert::IsTrue(text1 != text2, L"negative control: the two texts differ, so the check above is not vacuous");
-			RetiredChoice::ResetSessionForTests();
 		}
 	};
 

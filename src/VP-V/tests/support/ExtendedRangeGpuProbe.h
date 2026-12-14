@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace ExtendedRangeGpuProbe
@@ -354,8 +356,9 @@ namespace ExtendedRangeGpuProbe
 		params.allow_software = false;
 		if (name) *name = "default hardware adapter";
 		using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-		HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
-		const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+		std::unique_ptr<std::remove_pointer<HMODULE>::type, decltype(&FreeLibrary)> dxgi(
+			LoadLibraryW(L"dxgi.dll"), &FreeLibrary);
+		const auto create = dxgi ? reinterpret_cast<CreateFactory>(GetProcAddress(dxgi.get(), "CreateDXGIFactory1")) : nullptr;
 		IDXGIFactory1* factory = nullptr;
 		if (create && SUCCEEDED(create(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
 		{

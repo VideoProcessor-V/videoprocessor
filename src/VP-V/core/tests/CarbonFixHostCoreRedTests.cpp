@@ -22,6 +22,7 @@
 #include <VP-V/core/SkeletonAcquire.h>
 #include <VP-V/core/WarmupWorkerReaper.h>
 #include <VP-V/core/hub/ExtensionHub.h>
+#include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/core/lib/InvalidChoiceNotice.h>
 #include <VP-V/host/RendererExtension.h>
 #include <VP-V/modules/colour/display_mapping/ContrastRecoveryWarmup.h>
@@ -2296,6 +2297,21 @@ namespace VideoProcessorTest
 				std::atomic<bool> go{ false };
 				std::atomic<int> putWins{ 0 };
 				std::vector<std::thread> workers;
+				workers.reserve(6);
+				struct WorkersGuard
+				{
+					std::atomic<bool>& flag;
+					std::vector<std::thread>& threads;
+					~WorkersGuard()
+					{
+						flag.store(true, std::memory_order_release);
+						for (std::thread& th : threads)
+						{
+							if (th.joinable())
+								th.join();
+						}
+					}
+				} workersGuard{ go, workers };
 				for (int t = 0; t < 6; ++t)
 				{
 					workers.emplace_back([&, t]() {
@@ -2410,6 +2426,7 @@ namespace VideoProcessorTest
 				std::memset(&partOut, fillByte, sizeof(partOut));
 
 				f.num_planes = 0;
+				f.rotation = PL_ROTATION_0;
 				f.crop.x0 = 0.0f; f.crop.y0 = 0.0f; f.crop.x1 = 1920.0f; f.crop.y1 = 1080.0f;
 				f.repr.sys = PL_COLOR_SYSTEM_BT_709;
 				f.repr.levels = PL_COLOR_LEVELS_LIMITED;
@@ -2475,6 +2492,61 @@ namespace VideoProcessorTest
 			const RepeatRenderReuse::RepeatFrameKey keyChanged =
 				RepeatRenderReuse::KeyFrom(10, true, false, 1, 1, imgB, tgtB, rp, 0);
 			Assert::AreNotEqual(keyA.colour, keyChanged.colour, L"negative control: max_luma change must alter colour hash");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SettingsAppliedWithNonZeroCodeForgetsCurrentFrameWhileZeroPreservesIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SettingsAppliedWithNonZeroCodeForgetsCurrentFrameWhileZeroPreservesIt)
+		{
+			const int fakeHost = 0x5A5A;
+			auto& hub = Vpv::Hub::ExtensionHub::Instance();
+			struct HostCleanupGuard
+			{
+				Vpv::Hub::ExtensionHub& h;
+				const void* host;
+				~HostCleanupGuard()
+				{
+					h.ForgetHost(host);
+					Vpv::Hub::ResetThisThreadFrameForTesting();
+				}
+			} cleanup{ hub, &fakeHost };
+
+			hub.ForgetHost(&fakeHost);
+			Vpv::Hub::ResetThisThreadFrameForTesting();
+
+			RendererExtension::FrameContext fc{};
+			fc.host = &fakeHost;
+			fc.phase = RendererExtension::FramePhase::Begin;
+			fc.seq = 17;
+			Vpv::Hub::RecordCurrentFrame(fc);
+
+			const Vpv::Hub::CurrentFrame before = Vpv::Hub::CurrentFrameOf(&fakeHost);
+			Assert::IsTrue(before.Valid(), L"precondition: CurrentFrameOf must be valid after RecordCurrentFrame");
+			Assert::AreEqual(int64_t(17), before.seq);
+
+			// Negative control: SettingsApplied with code == 0 (VP-V pathway) preserves CurrentFrameOf(host).
+			RendererExtension::LifecycleFacts lfVpv{};
+			lfVpv.host = &fakeHost;
+			lfVpv.kind = RendererExtension::Lifecycle::SettingsApplied;
+			lfVpv.code = 0;
+			hub.OnLifecycle(lfVpv);
+
+			const Vpv::Hub::CurrentFrame afterVpv = Vpv::Hub::CurrentFrameOf(&fakeHost);
+			Assert::IsTrue(afterVpv.Valid(), L"GAP-04: SettingsApplied(code=0) must preserve CurrentFrameOf");
+			Assert::AreEqual(int64_t(17), afterVpv.seq);
+			Assert::IsFalse(hub.OriginalPathway(&fakeHost));
+
+			// Positive case: SettingsApplied with code != 0 (Original pathway) calls ForgetCurrentFrame(host).
+			RendererExtension::LifecycleFacts lfOrig{};
+			lfOrig.host = &fakeHost;
+			lfOrig.kind = RendererExtension::Lifecycle::SettingsApplied;
+			lfOrig.code = 1;
+			hub.OnLifecycle(lfOrig);
+
+			const Vpv::Hub::CurrentFrame afterOrig = Vpv::Hub::CurrentFrameOf(&fakeHost);
+			Assert::IsFalse(afterOrig.Valid(), L"GAP-04: SettingsApplied(code!=0) must forget CurrentFrameOf");
+			Assert::IsTrue(hub.OriginalPathway(&fakeHost));
 		}
 	};
 }

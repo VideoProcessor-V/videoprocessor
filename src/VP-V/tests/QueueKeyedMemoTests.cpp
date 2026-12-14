@@ -312,6 +312,13 @@ namespace QueueKeyedMemoTestsNs
 		TEST_METHOD(ViewsStayFrameScopedOwnedTexturesFollowTheWindow)
 		{
 			int host = 0;
+			pl_tex_t luma{};
+			luma.params.w = 8;
+			luma.params.h = 8;
+			struct ScopedForgetPlanes {
+				const void* h;
+				~ScopedForgetPlanes() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} forgetPlanes{ &host };
 			SkeletonMemo m;
 			m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 			m.SetHost(&host);
@@ -329,9 +336,6 @@ namespace QueueKeyedMemoTestsNs
 				return true;
 			};
 			m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Gpu, kGrainUnit, owned);
-			pl_tex_t luma{};
-			luma.params.w = 8;
-			luma.params.h = 8;
 			pl_frame image{};
 			image.num_planes = 1;
 			image.planes[0].texture = &luma;
@@ -363,8 +367,9 @@ namespace QueueKeyedMemoTestsNs
 			Assert::IsTrue(m.MemoCount() == 1, L"a plan releases nothing");
 			Assert::IsTrue(m.Acquire(kP10GrainSplit, 15, AcquireForm::Cpu).status == AcquireStatus::Reused, L"an attached spot is still served");
 			Assert::IsTrue(m.Acquire(kP10GrainSplit, 13, AcquireForm::Cpu).cause == AcquireCause::NotPlannedAhead, L"beyond the plan: refused");
+			Assert::IsTrue(Has(m.LastCause(kP10GrainSplit), Token(AcquireCause::NotPlannedAhead)), L"beyond the plan: visible LastCause");
 			Assert::IsTrue(m.Acquire(kP10GrainSplit, 12, AcquireForm::Cpu).status == AcquireStatus::FilledAtRead, L"within the plan: one fill");
-			Assert::IsTrue(Has(m.LastCause(kP10GrainSplit), "") && calls.load() == 2, L"fills: 15 once, 12 once");
+			Assert::IsTrue(m.LastCause(kP10GrainSplit).empty() && calls.load() == 2, L"fills: 15 once, 12 once, and LastCause cleared");
 			bool line = false;
 			for (const std::string& l : m.StatusLines())
 				line = line || Has(l, "memo ahead plan");

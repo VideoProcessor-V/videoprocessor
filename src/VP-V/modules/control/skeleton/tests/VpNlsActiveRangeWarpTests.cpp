@@ -1108,6 +1108,9 @@ namespace VpNlsActiveRangeWarpTestsNs
 
 		// F-15 (T-05): Bilinear sampling mode (sampling = 0.0) in shaders/vp_NLS.glsl must also
 		// clamp HOOKED_tex fetches to active_lo/active_hi so bars never bleed into active borders.
+		BEGIN_TEST_METHOD_ATTRIBUTE(BilinearSamplingEliminatesBarBleedOnVpNls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(BilinearSamplingEliminatesBarBleedOnVpNls)
 		{
 			ScopedLibplaceboD3d11 dev;
@@ -1189,6 +1192,9 @@ namespace VpNlsActiveRangeWarpTestsNs
 
 		// F-15 (T-05): 2-axis shaders/vp_NLSPlus.glsl (axis_balance = 0.25) must clamp cross-axis
 		// bars via active_lo_cross/active_hi_cross in both Catmull-Rom and bilinear modes.
+		BEGIN_TEST_METHOD_ATTRIBUTE(VpNlsPlusTwoAxisClampsCrossAxisBarsInCatmullRomAndBilinear)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(VpNlsPlusTwoAxisClampsCrossAxisBarsInCatmullRomAndBilinear)
 		{
 			ScopedLibplaceboD3d11 dev;

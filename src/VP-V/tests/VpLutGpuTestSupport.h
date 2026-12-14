@@ -64,6 +64,7 @@
 #include <VP-V/modules/drive/led_measure/LedMeasurementHook.h>
 #include <VP-V/modules/drive/led_compensation/LedRawTransfer.h>
 #include <NlsGeometryPolicy.h>
+#include <wrl/client.h>
 #include <libplacebo/d3d11.h>
 #include <libplacebo/renderer.h>
 #include <libplacebo/shaders/custom.h>
@@ -85,6 +86,130 @@ using namespace LibplaceboDisplayLut;
 
 namespace
 {
+	struct ScopedWinHandle
+	{
+		HANDLE h = INVALID_HANDLE_VALUE;
+		explicit ScopedWinHandle(HANDLE handle = INVALID_HANDLE_VALUE) noexcept : h(handle) {}
+		~ScopedWinHandle()
+		{
+			if (h != nullptr && h != INVALID_HANDLE_VALUE)
+				CloseHandle(h);
+		}
+		ScopedWinHandle(const ScopedWinHandle&) = delete;
+		ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+		HANDLE get() const noexcept { return h; }
+		operator HANDLE() const noexcept { return h; }
+	};
+
+	struct ScopedHwnd
+	{
+		HWND hwnd = nullptr;
+		explicit ScopedHwnd(HWND w = nullptr) noexcept : hwnd(w) {}
+		~ScopedHwnd()
+		{
+			if (hwnd)
+				DestroyWindow(hwnd);
+		}
+		ScopedHwnd(const ScopedHwnd&) = delete;
+		ScopedHwnd& operator=(const ScopedHwnd&) = delete;
+		HWND get() const noexcept { return hwnd; }
+		operator HWND() const noexcept { return hwnd; }
+	};
+
+	struct ScopedPlSwapchain
+	{
+		pl_swapchain sw = nullptr;
+		explicit ScopedPlSwapchain(pl_swapchain s = nullptr) noexcept : sw(s) {}
+		~ScopedPlSwapchain()
+		{
+			if (sw)
+				pl_swapchain_destroy(&sw);
+		}
+		ScopedPlSwapchain(const ScopedPlSwapchain&) = delete;
+		ScopedPlSwapchain& operator=(const ScopedPlSwapchain&) = delete;
+		pl_swapchain get() const noexcept { return sw; }
+		operator pl_swapchain() const noexcept { return sw; }
+	};
+
+	struct ScopedPlTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedPlTex() noexcept = default;
+		ScopedPlTex(pl_gpu g, pl_tex t) noexcept : gpu(g), tex(t) {}
+		~ScopedPlTex()
+		{
+			if (gpu && tex)
+				pl_tex_destroy(gpu, &tex);
+		}
+		ScopedPlTex(const ScopedPlTex&) = delete;
+		ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		ScopedPlTex(ScopedPlTex&& other) noexcept : gpu(other.gpu), tex(other.tex)
+		{
+			other.gpu = nullptr;
+			other.tex = nullptr;
+		}
+		ScopedPlTex& operator=(ScopedPlTex&& other) noexcept
+		{
+			if (this != &other)
+			{
+				if (gpu && tex)
+					pl_tex_destroy(gpu, &tex);
+				gpu = other.gpu;
+				tex = other.tex;
+				other.gpu = nullptr;
+				other.tex = nullptr;
+			}
+			return *this;
+		}
+		pl_tex get() const noexcept { return tex; }
+		pl_tex* ptr() noexcept { return &tex; }
+		operator pl_tex() const noexcept { return tex; }
+	};
+
+	struct ScopedPlDispatch
+	{
+		pl_dispatch d = nullptr;
+		explicit ScopedPlDispatch(pl_dispatch disp = nullptr) noexcept : d(disp) {}
+		~ScopedPlDispatch()
+		{
+			if (d)
+				pl_dispatch_destroy(&d);
+		}
+		ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+		ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+		pl_dispatch get() const noexcept { return d; }
+		operator pl_dispatch() const noexcept { return d; }
+	};
+
+	struct ScopedUserHook
+	{
+		const pl_hook* hook = nullptr;
+		explicit ScopedUserHook(const pl_hook* h = nullptr) noexcept : hook(h) {}
+		~ScopedUserHook()
+		{
+			if (hook)
+				pl_mpv_user_shader_destroy(&hook);
+		}
+		ScopedUserHook(const ScopedUserHook&) = delete;
+		ScopedUserHook& operator=(const ScopedUserHook&) = delete;
+		ScopedUserHook(ScopedUserHook&& other) noexcept : hook(other.hook) { other.hook = nullptr; }
+		ScopedUserHook& operator=(ScopedUserHook&& other) noexcept
+		{
+			if (this != &other)
+			{
+				if (hook)
+					pl_mpv_user_shader_destroy(&hook);
+				hook = other.hook;
+				other.hook = nullptr;
+			}
+			return *this;
+		}
+		const pl_hook* get() const noexcept { return hook; }
+		const pl_hook* release() noexcept { const pl_hook* h = hook; hook = nullptr; return h; }
+		operator const pl_hook*() const noexcept { return hook; }
+	};
+
 	class TemporaryFile
 	{
 	public:
@@ -113,15 +238,14 @@ namespace
 
 		void ResizeTo(size_t bytes) const
 		{
-			HANDLE file = CreateFileA(
+			ScopedWinHandle file(CreateFileA(
 				m_path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-				FILE_ATTRIBUTE_NORMAL, nullptr);
-			Assert::IsTrue(file != INVALID_HANDLE_VALUE);
+				FILE_ATTRIBUTE_NORMAL, nullptr));
+			Assert::IsTrue(file.get() != INVALID_HANDLE_VALUE);
 			LARGE_INTEGER offset{};
 			offset.QuadPart = static_cast<LONGLONG>(bytes);
 			Assert::IsTrue(SetFilePointerEx(file, offset, nullptr, FILE_BEGIN));
 			Assert::IsTrue(SetEndOfFile(file));
-			CloseHandle(file);
 		}
 
 	private:
@@ -316,10 +440,10 @@ namespace
 			ReplaceShaderToken(source, parameter.first, parameter.second);
 		Assert::IsTrue(source.find("{{") == std::string::npos,
 			L"Bundled NLS shader still contains an unsubstituted token");
-		const pl_hook* hook = pl_mpv_user_shader_parse(
-			gpu, source.data(), source.size());
-		Assert::IsNotNull(hook, L"libplacebo rejected bundled NLS shader");
-		return hook;
+		ScopedUserHook hook(pl_mpv_user_shader_parse(
+			gpu, source.data(), source.size()));
+		Assert::IsNotNull(hook.get(), L"libplacebo rejected bundled NLS shader");
+		return hook.release();
 	}
 
 	void BindNlsShader(const pl_hook* hook, float stretchRatio, float warpAxis)
@@ -456,8 +580,8 @@ namespace
 			sourceParams.format = format;
 			sourceParams.sampleable = true;
 			sourceParams.initial_data = sourcePixels;
-			pl_tex sourceTexture = pl_tex_create(gpu, &sourceParams);
-			Assert::IsNotNull(sourceTexture);
+			ScopedPlTex sourceTexture(gpu, pl_tex_create(gpu, &sourceParams));
+			Assert::IsNotNull(sourceTexture.get());
 
 			pl_tex_params targetParams{};
 			targetParams.w = 2;
@@ -465,8 +589,8 @@ namespace
 			targetParams.format = format;
 			targetParams.renderable = true;
 			targetParams.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
-			Assert::IsNotNull(targetTexture);
+			ScopedPlTex targetTexture(gpu, pl_tex_create(gpu, &targetParams));
+			Assert::IsNotNull(targetTexture.get());
 
 			pl_frame image = MakeRgbFrame(sourceTexture);
 			pl_frame target = MakeRgbFrame(targetTexture);
@@ -498,8 +622,6 @@ namespace
 			download.tex = targetTexture;
 			download.ptr = result;
 			Assert::IsTrue(pl_tex_download(gpu, &download));
-			pl_tex_destroy(gpu, &targetTexture);
-			pl_tex_destroy(gpu, &sourceTexture);
 			return result[0];
 		}
 
@@ -531,11 +653,11 @@ namespace
             Assert::IsNotNull(targetFormat, L"Required RGBA8/RGB10A2 readback format unavailable");
             pl_tex_params sp{}; sp.w=count; sp.h=1; sp.format=sourceFormat;
             sp.sampleable=true; sp.initial_data=input.data();
-            pl_tex source = pl_tex_create(gpu, &sp);
+            ScopedPlTex source(gpu, pl_tex_create(gpu, &sp));
             pl_tex_params tp{}; tp.w=count; tp.h=1; tp.format=targetFormat;
             tp.renderable=true; tp.host_readable=true;
-            pl_tex target = pl_tex_create(gpu, &tp);
-            Assert::IsNotNull(source); Assert::IsNotNull(target);
+            ScopedPlTex target(gpu, pl_tex_create(gpu, &tp));
+            Assert::IsNotNull(source.get()); Assert::IsNotNull(target.get());
             auto image = MakeRgbFrame(source); auto output = MakeRgbFrame(target);
             image.color.transfer=sourceTransfer; output.color.transfer=targetTransfer;
             LibplaceboRenderParameters::ApplySourceLuminance(true, image.color);
@@ -555,7 +677,6 @@ namespace
             // Every RGB component has the same grayscale value, irrespective of
             // RGBA/BGRA ordering. Packed formats on D3D11 put RGB before alpha.
             for (auto pixel : downloaded) codes.push_back(static_cast<int>(pixel & mask));
-            pl_tex_destroy(gpu,&source); pl_tex_destroy(gpu,&target);
             return codes;
         }
 
@@ -626,8 +747,8 @@ namespace
 			targetParams.format = targetFormat;
 			targetParams.renderable = true;
 			targetParams.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
-			Assert::IsNotNull(targetTexture);
+			ScopedPlTex targetTexture(gpu, pl_tex_create(gpu, &targetParams));
+			Assert::IsNotNull(targetTexture.get());
 			pl_render_params params = pl_render_fast_params;
 			params.dither_params = nullptr;
 			params.error_diffusion = nullptr;
@@ -652,8 +773,8 @@ namespace
 				sourceParams.format = sourceFormat;
 				sourceParams.sampleable = true;
 				sourceParams.initial_data = input.data();
-				pl_tex sourceTexture = pl_tex_create(gpu, &sourceParams);
-				Assert::IsNotNull(sourceTexture);
+				ScopedPlTex sourceTexture(gpu, pl_tex_create(gpu, &sourceParams));
+				Assert::IsNotNull(sourceTexture.get());
 				pl_frame image = MakeRgbFrame(sourceTexture);
 				pl_frame target = MakeRgbFrame(targetTexture);
 				Assert::IsTrue(pl_render_image(m_renderer, &image, &target, &params));
@@ -662,12 +783,10 @@ namespace
 				download.tex = targetTexture;
 				download.ptr = output.data();
 				Assert::IsTrue(pl_tex_download(gpu, &download));
-				pl_tex_destroy(gpu, &sourceTexture);
 				std::vector<int> red(output.size());
 				for (size_t i = 0; i < output.size(); ++i) red[i] = output[i].r;
 				result.push_back(std::move(red));
 			}
-			pl_tex_destroy(gpu, &targetTexture);
 			return result;
 		}
 
@@ -708,15 +827,15 @@ namespace
 			sp.format = sourceFormat;
 			sp.sampleable = true;
 			sp.initial_data = texels.data();
-			pl_tex source = pl_tex_create(gpu, &sp);
+			ScopedPlTex source(gpu, pl_tex_create(gpu, &sp));
 			pl_tex_params tp{};
 			tp.w = tp.h = 2;
 			tp.format = targetFormat;
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex target = pl_tex_create(gpu, &tp);
-			Assert::IsNotNull(source);
-			Assert::IsNotNull(target);
+			ScopedPlTex target(gpu, pl_tex_create(gpu, &tp));
+			Assert::IsNotNull(source.get());
+			Assert::IsNotNull(target.get());
 			pl_frame image = MakeRgbFrame(source);
 			pl_frame output = MakeRgbFrame(target);
 			output.repr.levels = levels;
@@ -749,8 +868,6 @@ namespace
 				if (alphas)
 					alphas->push_back(static_cast<int>(pixels[0] >> 30));
 			}
-			pl_tex_destroy(gpu, &source);
-			pl_tex_destroy(gpu, &target);
 			return codes;
 		}
 
@@ -781,8 +898,8 @@ namespace
 			sourceParams.format = format;
 			sourceParams.sampleable = true;
 			sourceParams.initial_data = sourcePixels.data();
-			pl_tex sourceTexture = pl_tex_create(gpu, &sourceParams);
-			Assert::IsNotNull(sourceTexture);
+			ScopedPlTex sourceTexture(gpu, pl_tex_create(gpu, &sourceParams));
+			Assert::IsNotNull(sourceTexture.get());
 
 			pl_tex_params targetParams{};
 			targetParams.blit_dst = geometry != nullptr; // pl_frame_clear requires this capability.
@@ -791,8 +908,8 @@ namespace
 			targetParams.format = format;
 			targetParams.renderable = true;
 			targetParams.host_readable = true;
-			pl_tex targetTexture = pl_tex_create(gpu, &targetParams);
-			Assert::IsNotNull(targetTexture);
+			ScopedPlTex targetTexture(gpu, pl_tex_create(gpu, &targetParams));
+			Assert::IsNotNull(targetTexture.get());
 
 			pl_frame image = MakeRgbFrame(sourceTexture);
 			pl_frame target = MakeRgbFrame(targetTexture);
@@ -831,13 +948,13 @@ namespace
                 const auto fit = AnamorphicPresentation::FitPicture(pl_rect2df_aspect(&image.crop),
                     geometry->lens, screen, VerticalPictureAlignment::CENTER);
                 const auto rect = hook ? screen.rect : fit.picture;
-                Assert::IsTrue(targetTexture->params.blit_dst, L"Recovery target must support clearing");
+                Assert::IsTrue(targetTexture.get()->params.blit_dst, L"Recovery target must support clearing");
                 const pl_frame fullTarget = target;
                 target.crop = {static_cast<float>(rect.left),static_cast<float>(rect.top),
                     static_cast<float>(rect.right),static_cast<float>(rect.bottom)};
                 const float black[] = {0,0,0};
                 pl_frame_clear(gpu, &fullTarget, black);
-                pl_tex overlayTexture = nullptr;
+                ScopedPlTex overlayTexture(gpu, nullptr);
                 pl_overlay overlay{};
                 pl_overlay_part part{};
                 if (geometry->overlay)
@@ -846,8 +963,8 @@ namespace
                     pl_tex_params bitmapParams = sourceParams;
                     bitmapParams.w = 40; bitmapParams.h = 20;
                     bitmapParams.initial_data = bitmap.data();
-                    overlayTexture = pl_tex_create(gpu, &bitmapParams);
-                    Assert::IsNotNull(overlayTexture);
+                    overlayTexture = ScopedPlTex(gpu, pl_tex_create(gpu, &bitmapParams));
+                    Assert::IsNotNull(overlayTexture.get());
                     overlay.tex = overlayTexture;
                     overlay.mode = PL_OVERLAY_NORMAL;
                     overlay.coords = geometry->cropLocalOverlay ? PL_OVERLAY_COORDS_DST_CROP : PL_OVERLAY_COORDS_DST_FRAME;
@@ -875,7 +992,6 @@ namespace
                 Assert::IsTrue(result.rendered);
                 geometry->retried = result.retried;
                 geometry->submittedCrop = target.crop;
-                pl_tex_destroy(gpu, &overlayTexture);
             }
             else
                 Assert::IsTrue(pl_render_image(m_renderer, &image, &target, &params));
@@ -886,8 +1002,6 @@ namespace
 			download.tex = targetTexture;
 			download.ptr = result.data();
 			Assert::IsTrue(pl_tex_download(gpu, &download));
-			pl_tex_destroy(gpu, &targetTexture);
-			pl_tex_destroy(gpu, &sourceTexture);
 			return result;
 		}
 
@@ -1006,19 +1120,19 @@ namespace
                 pixels[corner]={245,245,245,255};luma[corner]=uint16_t(580<<6);
             }
             if(recordedPixels) { Assert::AreEqual(size_t(width*height),recordedPixels->size());pixels=*recordedPixels; }
-			pl_tex textures[2]{};
+			ScopedPlTex texture0(gpu, nullptr), texture1(gpu, nullptr);
 			pl_tex_params input{};input.w=width;input.h=height;input.sampleable=true;
 			input.format=hdrP010?pl_find_fmt(gpu,PL_FMT_UNORM,1,16,16,PL_FMT_CAP_SAMPLEABLE):outputFormat;
 			Assert::IsNotNull(input.format);input.initial_data=hdrP010?static_cast<const void*>(luma.data()):pixels.data();
-			textures[0]=pl_tex_create(gpu,&input);Assert::IsNotNull(textures[0]);
-			auto image=MakeRgbFrame(textures[0]);
+			texture0=ScopedPlTex(gpu, pl_tex_create(gpu,&input));Assert::IsNotNull(texture0.get());
+			auto image=MakeRgbFrame(texture0);
 			if(hdrP010) {
 				input.w=width/2;input.h=height/2;
 				input.format=pl_find_fmt(gpu,PL_FMT_UNORM,2,16,16,PL_FMT_CAP_SAMPLEABLE);
 				Assert::IsNotNull(input.format);input.initial_data=chroma.data();
-				textures[1]=pl_tex_create(gpu,&input);Assert::IsNotNull(textures[1]);
+				texture1=ScopedPlTex(gpu, pl_tex_create(gpu,&input));Assert::IsNotNull(texture1.get());
 				image.num_planes=2;image.planes[0].components=1;image.planes[0].component_mapping[0]=0;
-				image.planes[1].texture=textures[1];image.planes[1].components=2;
+				image.planes[1].texture=texture1;image.planes[1].components=2;
 				image.planes[1].component_mapping[0]=1;image.planes[1].component_mapping[1]=2;
 				image.repr.sys=PL_COLOR_SYSTEM_BT_2020_NC;image.repr.levels=PL_COLOR_LEVELS_LIMITED;
 				image.repr.alpha=PL_ALPHA_NONE;image.repr.bits.sample_depth=16;
@@ -1030,14 +1144,14 @@ namespace
             if(sourceCrop)image.crop=*sourceCrop;
 			pl_tex_params output{};output.w=width;output.h=height;output.format=outputFormat;
 			output.renderable=true;output.host_readable=true;
-			pl_tex targetTexture=pl_tex_create(gpu,&output);Assert::IsNotNull(targetTexture);
+			ScopedPlTex targetTexture(gpu, pl_tex_create(gpu,&output));Assert::IsNotNull(targetTexture.get());
 			auto target=MakeRgbFrame(targetTexture);target.color=image.color;
 			auto params=pl_render_fast_params;params.dither_params=nullptr;params.peak_detect_params=nullptr;
-            pl_tex compositionTexture=nullptr;
+            ScopedPlTex compositionTexture(gpu, nullptr);
             SubtitlePreparationRenderer preparation;
             if(sourceCrop && hook) {
                 pl_frame composed{};
-                Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,gpu,image,hook,&compositionTexture,composed));
+                Assert::IsTrue(ComposeSubtitleBeforeCrop(preparation,gpu,image,hook,compositionTexture.ptr(),composed));
                 image=composed;
             }
             const pl_hook* hooks[2]={sourceCrop ? additionalHook : hook,additionalHook};
@@ -1047,21 +1161,19 @@ namespace
 			std::vector<RgbaPixel> result(width*height);
 			pl_tex_transfer_params download{};download.tex=targetTexture;download.ptr=result.data();
 			Assert::IsTrue(pl_tex_download(gpu,&download));
-			pl_tex_destroy(gpu,&compositionTexture);
-            pl_tex_destroy(gpu,&targetTexture);pl_tex_destroy(gpu,&textures[0]);pl_tex_destroy(gpu,&textures[1]);
 			return result;
 		}
 
 		void CheckSdrSwapchain(float nits, bool force8bit)
 		{
-			HWND window = CreateWindowExW(0, L"STATIC", L"VP-0173 test", WS_POPUP,
-				0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-			Assert::IsNotNull(window);
+			ScopedHwnd window(CreateWindowExW(0, L"STATIC", L"VP-0173 test", WS_POPUP,
+				0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr));
+			Assert::IsNotNull(window.get());
 			pl_d3d11_swapchain_params params{};
 			params.window = window;
 			params.disable_10bit_sdr = force8bit;
-			pl_swapchain sw = pl_d3d11_create_swapchain(m_d3d11, &params);
-			Assert::IsNotNull(sw);
+			ScopedPlSwapchain sw(pl_d3d11_create_swapchain(m_d3d11, &params));
+			Assert::IsNotNull(sw.get());
 			pl_color_space output{};
 			output.primaries = PL_COLOR_PRIM_BT_709;
 			output.transfer = PL_COLOR_TRC_SRGB;
@@ -1075,7 +1187,9 @@ namespace
 			Assert::IsFalse(pl_color_space_is_hdr(&frame.color_space));
 			Assert::AreEqual(static_cast<int>(PL_COLOR_TRC_SRGB),
 				static_cast<int>(frame.color_space.transfer));
-			IDXGISwapChain* dxgi = pl_d3d11_swapchain_unwrap(sw);
+			Microsoft::WRL::ComPtr<IDXGISwapChain> dxgi;
+			dxgi.Attach(pl_d3d11_swapchain_unwrap(sw));
+			Assert::IsNotNull(dxgi.Get());
 			DXGI_SWAP_CHAIN_DESC desc{};
 			Assert::IsTrue(SUCCEEDED(dxgi->GetDesc(&desc)));
 			if (force8bit)
@@ -1084,10 +1198,8 @@ namespace
 			Logger::WriteMessage(("VP-0173 swapchain nits=" + std::to_string(nits) +
 				" force8=" + std::to_string(force8bit) + " DXGI_FORMAT=" +
 				std::to_string(desc.BufferDesc.Format) + " transfer=sRGB\n").c_str());
-			dxgi->Release();
+			dxgi.Reset();
 			Assert::IsTrue(pl_swapchain_submit_frame(sw));
-			pl_swapchain_destroy(&sw);
-			DestroyWindow(window);
 		}
 
 		static pl_frame MakeRgbFrame(pl_tex texture)
@@ -1111,6 +1223,23 @@ namespace
 		pl_log m_log = nullptr;
 		pl_d3d11 m_d3d11 = nullptr;
 		pl_renderer m_renderer = nullptr;
+	};
+
+	struct ScopedPlLogCapture
+	{
+		TargetLutGpuFixture& f;
+		std::string* prev = nullptr;
+		ScopedPlLogCapture(TargetLutGpuFixture& fix, std::string* dst, std::string* restore = nullptr)
+			: f(fix), prev(restore)
+		{
+			f.CaptureLog(dst);
+		}
+		~ScopedPlLogCapture()
+		{
+			f.CaptureLog(prev);
+		}
+		ScopedPlLogCapture(const ScopedPlLogCapture&) = delete;
+		ScopedPlLogCapture& operator=(const ScopedPlLogCapture&) = delete;
 	};
 }
 
@@ -1178,9 +1307,11 @@ namespace
 			params.hooks = hooks.empty() ? nullptr : hooks.data();
 			params.num_hooks = static_cast<int>(hooks.size());
 			std::string captured;
-			fixture.CaptureLog(&captured);
-			const RgbaPixel out = fixture.Render(nullptr, params, levels, PL_LUT_NORMALIZED, source);
-			fixture.CaptureLog(nullptr);
+			RgbaPixel out{};
+			{
+				ScopedPlLogCapture cap(fixture, &captured);
+				out = fixture.Render(nullptr, params, levels, PL_LUT_NORMALIZED, source);
+			}
 			log += captured;
 			return out;
 		}
@@ -1260,6 +1391,7 @@ namespace
 		static SigmaDeltaRun RunSigmaDelta(bool motionCompensation, int speed, int frames,
 			bool cutAtFrame4 = false, int speedY = 0, double noise = 0.0)
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
 			CustomHookChain::Chain chain({
@@ -1290,10 +1422,10 @@ namespace
 			values.sourceHeight = height;
 			values.refreshHz = 60.0;
 			values.sourceFps = 60.0;
-			std::string log;
-			fixture.CaptureLog(&log);
-			chain.Ensure(values);
-			fixture.CaptureLog(nullptr);
+			{
+				ScopedPlLogCapture cap(fixture, &log);
+				chain.Ensure(values);
+			}
 			std::vector<const pl_hook*> hooks;
 			chain.Collect(false, hooks);
 			const std::wstring rejected = L"libplacebo rejected the sigma-delta shader: " +
@@ -1307,10 +1439,11 @@ namespace
 				return SigmaDeltaTexture(x - speed * frame, y - speedY * frame);
 			};
 			AssertCleanLibplaceboLog(log);
-			fixture.CaptureLog(&log);
 			SigmaDeltaRun run;
-			run.frames = fixture.RenderSequence(hooks[0], width, height, frames, code);
-			fixture.CaptureLog(nullptr);
+			{
+				ScopedPlLogCapture cap(fixture, &log);
+				run.frames = fixture.RenderSequence(hooks[0], width, height, frames, code);
+			}
 			AssertCleanLibplaceboLog(log);
 
 			// Follow each piece of content along its motion over frames 1..8
@@ -1933,8 +2066,8 @@ namespace
 			cp.format = pl_find_fmt(gpu, PL_FMT_FLOAT, 4, 32, 32, PL_FMT_CAP_SAMPLEABLE);
 			cp.sampleable = true;
 			cp.initial_data = texels.data();
-			pl_tex cached = cp.format ? pl_tex_create(gpu, &cp) : nullptr;
-			Assert::IsNotNull(cached);
+			ScopedPlTex cached(gpu, cp.format ? pl_tex_create(gpu, &cp) : nullptr);
+			Assert::IsNotNull(cached.get());
 			DejudderRendered::Warp rendered(fixture.Log(), gpu, true);
 			DejudderRendered::Geometry g;
 			g.sourceCrop = { 0.0f, 0.0f, static_cast<float>(a.width), static_cast<float>(a.height) };
@@ -1943,8 +2076,6 @@ namespace
 			const bool ran = rendered.Run(cached, warp.Field(), warp.FrameTrust(), warp.GetSettings().minTrustedShare,
 				shift, g, warped, warp.SubField(), &warp.GetSettings(),
 				warp.Camera(), warp.PixelMask(), warp.VectorOk());   // delta 14 R-B's camera and M6's weights, as the renderer
-			if (!ran)
-				pl_tex_destroy(gpu, &cached);
 			Assert::IsTrue(ran, ExtendedRangeGpuProbe::ToWide(rendered.Error()).c_str());
 			pl_gpu_finish(gpu);
 			// The warped picture is rgba32f since the 12-bit work (rgba16f where
@@ -1957,7 +2088,6 @@ namespace
 			download.tex = warped;
 			download.ptr = float32 ? static_cast<void*>(full.data()) : static_cast<void*>(half.data());
 			const bool downloaded = pl_tex_download(gpu, &download);
-			pl_tex_destroy(gpu, &cached);
 			Assert::IsTrue(downloaded, L"the rendered warp is not host-readable");
 			result.rendered.resize(a.luma.size());
 			for (size_t i = 0; i < a.luma.size(); ++i)

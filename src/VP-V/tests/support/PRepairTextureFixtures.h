@@ -334,34 +334,44 @@ namespace PRepairTexture
 		rp.format = tex->params.format;
 		rp.host_readable = true;
 		rp.blit_dst = true;
-		pl_tex readable = pl_tex_create(gpu, &rp);
+		struct ScopedPlTex
+		{
+			pl_gpu g = nullptr;
+			pl_tex t = nullptr;
+			~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+		};
+		ScopedPlTex readable{ gpu, pl_tex_create(gpu, &rp) };
+		Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsNotNull(readable.t, L"PRepairTextureFixtures::Download readable copy");
 		pl_tex_blit_params bp{};
 		bp.src = tex;
-		bp.dst = readable;
+		bp.dst = readable.t;
 		pl_tex_blit(gpu, &bp);
 		const pl_fmt fmt = tex->params.format;
 		const int nc = fmt->num_components;
 		Image out(rp.w, rp.h);
 		pl_tex_transfer_params d{};
-		d.tex = readable;
+		d.tex = readable.t;
 		if (fmt->type == PL_FMT_FLOAT && fmt->component_depth[0] == 32)
 		{
 			std::vector<float> raw(out.v.size() * nc);
 			d.ptr = raw.data();
-			if (pl_tex_download(gpu, &d))
-				for (size_t i = 0; i < out.v.size(); ++i)
-					out.v[i] = raw[i * nc] * 65535.0 / 64.0;
+			Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsTrue(
+				pl_tex_download(gpu, &d), L"PRepairTextureFixtures::Download float32 pl_tex_download failed");
+			for (size_t i = 0; i < out.v.size(); ++i)
+				out.v[i] = raw[i * nc] * 65535.0 / 64.0;
 		}
 		else
 		{
+			Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsTrue(fmt->type != PL_FMT_FLOAT, L"half-float planes are not expected here");
 			std::vector<uint16_t> raw(out.v.size() * nc);
 			d.ptr = raw.data();
-			if (pl_tex_download(gpu, &d) && fmt->type != PL_FMT_FLOAT)
-				for (size_t i = 0; i < out.v.size(); ++i)
-					out.v[i] = raw[i * nc] / 64.0;
-			Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsTrue(fmt->type != PL_FMT_FLOAT, L"half-float planes are not expected here");
+			Microsoft::VisualStudio::CppUnitTestFramework::Assert::IsTrue(
+				pl_tex_download(gpu, &d), L"PRepairTextureFixtures::Download unorm16 pl_tex_download failed");
+			for (size_t i = 0; i < out.v.size(); ++i)
+				out.v[i] = raw[i * nc] / 64.0;
 		}
-		pl_tex_destroy(gpu, &readable);
 		return out;
 	}
 

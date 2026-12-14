@@ -1209,28 +1209,64 @@ namespace
 	}
 
 	// A minimal configuration RPC server (GetCapabilities / GetConfig) on the loopback, as Bill's suite uses.
+	// TD-31: RAII WinsockGuard + UniqueSocket + closesocket-before-join + SO_RCVTIMEO so throws never leak or hang.
 	struct RemoteFixture
 	{
-		SOCKET listener = INVALID_SOCKET;
+		struct WinsockGuard
+		{
+			bool started = false;
+			WinsockGuard()
+			{
+				WSADATA data{};
+				require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Cannot initialize the RPC fixture");
+				started = true;
+			}
+			WinsockGuard(const WinsockGuard&) = delete;
+			WinsockGuard& operator=(const WinsockGuard&) = delete;
+			~WinsockGuard()
+			{
+				if (started)
+					WSACleanup();
+			}
+		};
+		struct UniqueSocket
+		{
+			SOCKET handle = INVALID_SOCKET;
+			UniqueSocket() = default;
+			explicit UniqueSocket(SOCKET s) : handle(s) {}
+			UniqueSocket(const UniqueSocket&) = delete;
+			UniqueSocket& operator=(const UniqueSocket&) = delete;
+			void Close()
+			{
+				if (handle != INVALID_SOCKET)
+				{
+					closesocket(handle);
+					handle = INVALID_SOCKET;
+				}
+			}
+			~UniqueSocket() { Close(); }
+		};
+
+		// Strict LIFO destruction order: server joins (4th->1st) -> finished -> listener -> wsa.
+		WinsockGuard wsa;
+		UniqueSocket listener;
 		quint16 port = 0;
 		std::shared_ptr<std::atomic<bool>> finished = std::make_shared<std::atomic<bool>>(false);
 		std::thread server;
 
 		RemoteFixture(const std::string& path, const std::string& bytes)
 		{
-			WSADATA data{};
-			require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "Cannot initialize the RPC fixture");
-			listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-			require(listener != INVALID_SOCKET, "Cannot open the RPC listener");
+			listener.handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+			require(listener.handle != INVALID_SOCKET, "Cannot open the RPC listener");
 			sockaddr_in address{};
 			address.sin_family = AF_INET;
 			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-			require(bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(listener, 4) == 0,
+			require(bind(listener.handle, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 && listen(listener.handle, 4) == 0,
 				"Cannot listen for RPC requests");
 			int size = sizeof(address);
-			require(getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Cannot read the RPC port");
+			require(getsockname(listener.handle, reinterpret_cast<sockaddr*>(&address), &size) == 0, "Cannot read the RPC port");
 			port = ntohs(address.sin_port);
-			server = std::thread([socketHandle = listener, path, bytes, done = finished] { Serve(socketHandle, path, bytes, done); });
+			server = std::thread([socketHandle = listener.handle, path, bytes, done = finished] { Serve(socketHandle, path, bytes, done); });
 		}
 
 		~RemoteFixture()
@@ -1238,7 +1274,7 @@ namespace
 			finished->store(true);
 			if (server.joinable())
 				server.join();
-			WSACleanup();
+			listener.Close();
 		}
 
 		static bool ReceiveExact(SOCKET socketHandle, uint8_t* bytes, size_t count)
@@ -1266,12 +1302,14 @@ namespace
 				timeval timeout{ 0, 50000 };
 				if (select(0, &readable, nullptr, nullptr, &timeout) <= 0)
 					continue;
-				const SOCKET client = accept(socketHandle, nullptr, nullptr);
-				if (client == INVALID_SOCKET)
+				UniqueSocket client(accept(socketHandle, nullptr, nullptr));
+				if (client.handle == INVALID_SOCKET)
 					break;
+				const DWORD recvTimeoutMs = 2000;
+				setsockopt(client.handle, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recvTimeoutMs), sizeof(recvTimeoutMs));
 				std::array<uint8_t, HeaderBytes> header{};
 				uint8_t compatibility[2]{};
-				if (ReceiveExact(client, header.data(), header.size()) && ReceiveExact(client, compatibility, sizeof(compatibility)))
+				if (ReceiveExact(client.handle, header.data(), header.size()) && ReceiveExact(client.handle, compatibility, sizeof(compatibility)))
 				{
 					const uint16_t operation = Read16(header.data() + 6);
 					Frame response;
@@ -1293,15 +1331,13 @@ namespace
 					size_t sent = 0;
 					while (sent < wire.size())
 					{
-						const int count = send(client, reinterpret_cast<const char*>(wire.data() + sent), static_cast<int>(wire.size() - sent), 0);
+						const int count = send(client.handle, reinterpret_cast<const char*>(wire.data() + sent), static_cast<int>(wire.size() - sent), 0);
 						if (count <= 0)
 							break;
 						sent += static_cast<size_t>(count);
 					}
 				}
-				closesocket(client);
 			}
-			closesocket(socketHandle);
 		}
 	};
 
@@ -1453,6 +1489,15 @@ namespace
 		requireControl<QLineEdit>(window, QStringLiteral("config.actions.run"))->setText(QStringLiteral("sd"));
 		QCheckBox* enabled = requireControl<QCheckBox>(window, QStringLiteral("config.actions.enabled"));
 		enabled->setChecked(true);
+		struct ScopedWritablePermissions
+		{
+			QString filePath;
+			~ScopedWritablePermissions()
+			{
+				if (!filePath.isEmpty())
+					QFile::setPermissions(filePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadUser | QFileDevice::WriteUser);
+			}
+		} writableGuard{ path };
 		require(QFile::setPermissions(path, QFileDevice::ReadOwner | QFileDevice::ReadUser), "Cannot make the configuration read-only");
 		QPushButton* apply = requireControl<QPushButton>(window, QStringLiteral("applyConfiguration"));
 		require(apply->isEnabled(), "Apply was not enabled after the action edit");
@@ -1893,6 +1938,28 @@ namespace
 			{ "vpv-queue", "inline Verdict Queue(", { "queue" } }, { "vpv-global", "inline Verdict Base(", { "vpv", "vprenderer" } } };
 		for (const Group& group : groups)
 			sources.push_back({ group.name, group.sections, keysInFunction(text, group.signature) });
+		// TD-35: Parse quoted string-literal arrays inside IsKnownGlobalKey(...) (excluding "vpv").
+		{
+			std::set<std::string> globalKeys;
+			const size_t start = text.find("inline bool IsKnownGlobalKey(");
+			require(start != std::string::npos, "TD-35: VpvSchemaKeys.h IsKnownGlobalKey( not found");
+			size_t end = text.find("\n\tinline ", start + 10);
+			const size_t endNested = text.find("\n\t\tinline ", start + 10);
+			if (endNested != std::string::npos && (end == std::string::npos || endNested < end))
+				end = endNested;
+			const std::string body = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+			static const std::regex quoted(R"re("([a-z0-9_]+)")re");
+			for (std::sregex_iterator it(body.begin(), body.end(), quoted), last; it != last; ++it)
+			{
+				const std::string key = (*it)[1].str();
+				if (key != "vpv")
+					globalKeys.insert(key);
+			}
+			require(!globalKeys.empty(), "TD-35 parser floor: IsKnownGlobalKey must yield [vpv] global keys");
+			require(globalKeys.count("rpc_sidecar_allow_lan") == 1 && globalKeys.count("activity_toast") == 1,
+				"TD-35 parser floor: IsKnownGlobalKey must include rpc_sidecar_allow_lan and activity_toast");
+			sources.back().keys.insert(globalKeys.begin(), globalKeys.end());
+		}
 		require(sources.front().keys.size() > 100, "VpvSchemaKeys.h's renderer-profile keys were not found");
 		for (const char* list : { "general", "queue", "shortcuts", "decklink", "logging" })
 		{

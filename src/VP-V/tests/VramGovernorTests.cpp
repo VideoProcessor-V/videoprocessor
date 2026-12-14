@@ -444,8 +444,12 @@ namespace VramGovernorTestsNs
 		// W2-C1: the shared budget reading is used only for the same adapter and while fresh.
 		TEST_METHOD(TheSharedBudgetReadingIsUsedOnlyForTheSameAdapterWhileFresh)
 		{
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			VramUsers& r = VramUsers::Instance();
-			r.ResetForTesting();
 			uint64_t usage = 7, budget = 9;
 			Assert::IsFalse(r.LastBudget(5, usage, budget, 10.0), L"no reading yet");
 			Assert::AreEqual(uint64_t(7), usage, L"untouched when refused");
@@ -465,7 +469,11 @@ namespace VramGovernorTestsNs
 
 		TEST_METHOD(ADeclaredUserReachesThePlanAndItsMemoryIsNotCountedTwice)
 		{
-			VramUsers::Instance().ResetForTesting();
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			int owner = 0;
 			VramUsers::Instance().DeclareFixed(&owner, kUserNvofProducer, 200 * kMB);
 			const VramUsers::Snapshot s = VramUsers::Instance().Take();
@@ -493,7 +501,11 @@ namespace VramGovernorTestsNs
 
 		TEST_METHOD(DeclarationsOfOneIdAreSummedAndTheVersionMovesOnlyOnAChange)
 		{
-			VramUsers::Instance().ResetForTesting();
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			int a = 0, b = 0;
 			VramUsers& r = VramUsers::Instance();
 			r.DeclareFixed(&a, kUserNvofProducer, 100 * kMB);
@@ -516,6 +528,11 @@ namespace VramGovernorTestsNs
 
 		TEST_METHOD(AnActiveModuleWithoutADeclarationIsNamedForEveryDeclarableId)
 		{
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			// MV7 must-land check 3: a declared kUser* id whose module is active but populated no entry is reported (and shown by the
 			// skeleton as skeleton_vram_users); once the module declares, the report clears.
 			size_t n = 0;
@@ -552,10 +569,14 @@ namespace VramGovernorTestsNs
 
 		TEST_METHOD(TheHeldBytesDropOnlyWhenTheModuleFreesTheTexture)
 		{
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			// A shed BasicChroma output is planned at 0 but the texture stays allocated until its module frees it: the registry's held bytes (VP's own usage)
 			// follow Declare / Withdraw, never the plan.
 			VramUsers& r = VramUsers::Instance();
-			r.ResetForTesting();
 			int owner = 0;
 			const uint64_t bytes = BasicChroma::Gpu::TextureBytes(3840, 2160);
 			r.Declare(&owner, BasicChroma::Gpu::DeclaredUser(3840, 2160), bytes);
@@ -841,10 +862,14 @@ namespace VramGovernorTestsNs
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(VramUsersTakeMergesCoOwnersAndNamesEarlyUpload)
 		{
+			struct ScopedVramUsersReset
+			{
+				ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+				~ScopedVramUsersReset() { VramUsers::Instance().ResetForTesting(); }
+			} vramResetGuard;
 			Assert::AreEqual(std::string("early-upload pool"), std::string(VramUserName(kUserEarlyUpload)));
 
 			VramUsers& reg = VramUsers::Instance();
-			reg.ResetForTesting();
 			int ownerA = 0, ownerB = 0;
 
 			VramUser uA;
@@ -1011,6 +1036,91 @@ namespace VramGovernorTestsNs
 			Assert::AreEqual(plan1.governor.Find(edgeId)->bytes, plan2.governor.Find(edgeId)->bytes);
 			Assert::AreEqual(size_t(0), plan1.governor.Find(edgeId)->level);
 			Assert::AreEqual(size_t(1), plan1.governor.Find(0x777)->level);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(PlanVramHoldLevelHigherPeerReducedAndMultiHostGovernorPlanIsolation)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(PlanVramHoldLevelHigherPeerReducedAndMultiHostGovernorPlanIsolation)
+		{
+			struct VramUsersResetGuard
+			{
+				VramUsersResetGuard() { VramUsers::Instance().ResetForTesting(); }
+				~VramUsersResetGuard() { VramUsers::Instance().ResetForTesting(); }
+			} resetGuard;
+
+			// Part 1: PlanVram holdLevel step-by-step recovery with higherPeerReduced blocking T2 leapfrog.
+			VramUser uT1 = User(kUserTemporalDetail, "held_t1", Tier::T1, 0, { 100, 50, 0 }, { nullptr, "half", "off" });
+			uT1.holdLevel = 1;
+			uT1.heldBytes = 50 * kMB;
+
+			VramUser uT2 = User(kUserInterpolator, "held_t2", Tier::T2, 0, { 70, 40, 0 }, { nullptr, "half", "off" });
+			uT2.holdLevel = 1;
+			uT2.heldBytes = 40 * kMB;
+
+			auto runAtBudget = [&](uint64_t budgetMb) -> GovernorPlan {
+				GovernorInput in;
+				in.card.vramUsageBytes = 0;
+				// GovernorBudget clamps headroom to [kHeadroomMin=0.50, kHeadroomMax=0.90];
+				// use exact 0.50 headroom with 2x budgetMb so plan.budgetBytes == budgetMb * kMB exactly.
+				in.card.vramBudgetBytes = 2u * budgetMb * kMB;
+				in.headroom = kHeadroomMin;
+				in.users = { uT1, uT2 };
+				const GovernorPlan p = PlanVram(in);
+				Assert::AreEqual(budgetMb * kMB, p.budgetBytes, L"GAP-08: GovernorBudget must equal exact budgetMb * kMB");
+				return p;
+			};
+
+			// Negative control at 125 MiB (+35 MiB headroom: uT2's +30 MiB fits, uT1's +50 MiB does not):
+			// higherPeerReduced must block uT2 from recovering ahead of reduced higher-tier uT1.
+			const GovernorPlan p125 = runAtBudget(125);
+			Assert::AreEqual(size_t(1), p125.Find(kUserTemporalDetail)->level, L"125 MiB: uT1 stays held at level 1");
+			Assert::AreEqual(size_t(1), p125.Find(kUserInterpolator)->level,
+				L"GAP-08 negative control: higherPeerReduced must block uT2 from leapfrogging reduced uT1");
+
+			// At 140 MiB: uT1 (100 MiB) + uT2 (40 MiB) fits -> uT1 recovers to level 0, uT2 stays at level 1.
+			const GovernorPlan p140 = runAtBudget(140);
+			Assert::AreEqual(size_t(0), p140.Find(kUserTemporalDetail)->level, L"140 MiB: uT1 recovers to level 0");
+			Assert::AreEqual(size_t(1), p140.Find(kUserInterpolator)->level, L"140 MiB: uT2 remains at level 1");
+
+			// At 180 MiB: both recover to level 0 (100 + 70 = 170 MiB).
+			const GovernorPlan p180 = runAtBudget(180);
+			Assert::AreEqual(size_t(0), p180.Find(kUserTemporalDetail)->level, L"180 MiB: uT1 at level 0");
+			Assert::AreEqual(size_t(0), p180.Find(kUserInterpolator)->level, L"180 MiB: uT2 recovers to level 0");
+
+			// Part 2: Multi-host SetGovernorPlan / IsShed / FindGrant isolation and stricter unscoped merge.
+			auto shedPlan = std::make_shared<GovernorPlan>();
+			UserGrant gShed;
+			gShed.id = kUserTemporalDetail;
+			gShed.tier = Tier::T1;
+			gShed.level = 2;
+			gShed.bytes = 0;
+			gShed.reduced = true;
+			gShed.shed = true;
+			shedPlan->grants.push_back(gShed);
+
+			auto fullPlan = std::make_shared<GovernorPlan>();
+			UserGrant gFull;
+			gFull.id = kUserTemporalDetail;
+			gFull.tier = Tier::T1;
+			gFull.level = 0;
+			gFull.bytes = 100 * kMB;
+			gFull.reduced = false;
+			gFull.shed = false;
+			fullPlan->grants.push_back(gFull);
+
+			const int ownerA = 1, ownerB = 2, hostA = 10, hostB = 20;
+			auto& vr = VramUsers::Instance();
+			vr.SetGovernorPlan(&ownerA, shedPlan, &hostA);
+			vr.SetGovernorPlan(&ownerB, fullPlan, &hostB);
+
+			Assert::IsTrue(vr.IsShed(kUserTemporalDetail, &hostA), L"hostA must observe ownerA's shed plan");
+			Assert::IsFalse(vr.IsShed(kUserTemporalDetail, &hostB), L"hostB must observe ownerB's full plan");
+			Assert::IsTrue(vr.IsShed(kUserTemporalDetail, nullptr), L"unscoped query must take the stricter merged grant");
+
+			vr.WithdrawAll(&ownerA);
+			Assert::IsFalse(vr.IsShed(kUserTemporalDetail, nullptr),
+				L"WithdrawAll(&ownerA) must clear ownerA's shed plan so unscoped query sees fullPlan");
 		}
 	};
 }

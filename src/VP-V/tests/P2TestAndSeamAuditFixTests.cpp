@@ -254,6 +254,102 @@ namespace P2TestAndSeamAuditFixTestsNs
 			return src.substr(a, b - a);
 		}
 
+		inline std::string P2AuditStripCppComments(const std::string& src)
+		{
+			std::string out;
+			out.reserve(src.size());
+			size_t i = 0;
+			const size_t n = src.size();
+			while (i < n)
+			{
+				const char c = src[i];
+				if (c == '"' || c == '\'')
+				{
+					const char quote = c;
+					out.push_back(src[i++]);
+					while (i < n)
+					{
+						const char sc = src[i++];
+						out.push_back(sc);
+						if (sc == '\\' && i < n)
+						{
+							out.push_back(src[i++]);
+						}
+						else if (sc == quote)
+						{
+							break;
+						}
+					}
+					continue;
+				}
+				if (c == '/' && i + 1 < n && src[i + 1] == '/')
+				{
+					i += 2;
+					while (i < n && src[i] != '\n')
+						++i;
+					continue;
+				}
+				if (c == '/' && i + 1 < n && src[i + 1] == '*')
+				{
+					i += 2;
+					while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/'))
+					{
+						if (src[i] == '\n')
+							out.push_back('\n');
+						++i;
+					}
+					if (i + 1 < n)
+						i += 2;
+					else
+						i = n;
+					out.push_back(' ');
+					continue;
+				}
+				out.push_back(src[i++]);
+			}
+			return out;
+		}
+
+		inline std::string P2AuditExtractBraceBlock(const std::string& stripped, const char* prefix)
+		{
+			const size_t start = stripped.find(prefix);
+			if (start == std::string::npos)
+				return std::string();
+			const size_t open = stripped.find('{', start + std::strlen(prefix));
+			if (open == std::string::npos)
+				return std::string();
+			int depth = 0;
+			const size_t n = stripped.size();
+			for (size_t i = open; i < n; ++i)
+			{
+				const char c = stripped[i];
+				if (c == '"' || c == '\'')
+				{
+					const char quote = c;
+					++i;
+					while (i < n)
+					{
+						if (stripped[i] == '\\' && i + 1 < n)
+							i += 2;
+						else if (stripped[i] == quote)
+							break;
+						else
+							++i;
+					}
+					continue;
+				}
+				if (c == '{')
+					++depth;
+				else if (c == '}')
+				{
+					--depth;
+					if (depth == 0)
+						return stripped.substr(start, i - start + 1u);
+				}
+			}
+			return std::string();
+		}
+
 		// ---- TEST-22(a) Mock IFieldSource ----
 		struct P2AuditMockFieldSource final : public Dejudder::IFieldSource
 		{
@@ -1322,15 +1418,15 @@ namespace P2TestAndSeamAuditFixTestsNs
 		{
 			namespace RE = RendererExtension;
 			P2AuditScopedVramReset vramGuard;
-			P2AuditScopedHubReset hubGuard;
 
+			// Declare captured stack locals BEFORE hubGuard so ~hubGuard destroys SkeletonModule first (LIFO).
 			const P2AuditScopedCfgFile cfgFile(
 				"[vprenderer]\n"
 				"vp_pipeline_original_pathway: false\n"
 				"[vpv.skeleton]\n"
 				"analysis_lane: on\n");
-
 			uint64_t clockUs = 1000000ull;
+			P2AuditScopedHubReset hubGuard;
 			Vpv::Skeleton::SkeletonModule* skPtr = new Vpv::Skeleton::SkeletonModule(
 				[&cfgFile](ConfigFile& c) { return c.Load(cfgFile.cfgPath, ConfigFile::ReadPolicy::Fresh); },
 				[&clockUs]() { return clockUs; });
@@ -1729,8 +1825,8 @@ namespace P2TestAndSeamAuditFixTestsNs
 		TEST_METHOD(Test24c_HostTeardownPinsStage0TdReleaseAndStage4ScratchArenaClearance)
 		{
 			const std::string root = SettingsTestSupport::RepoRoot();
-			const std::string teardown = P2AuditStripCr(
-				SettingsTestSupport::ReadFile(root + "src/VP-V/host/LvrHostTeardown.cpp"));
+			const std::string teardown = P2AuditStripCppComments(P2AuditStripCr(
+				SettingsTestSupport::ReadFile(root + "src/VP-V/host/LvrHostTeardown.cpp")));
 			Assert::IsFalse(teardown.empty(), L"LvrHostTeardown.cpp must be readable");
 
 			const size_t posStage0 = teardown.find("void Stage0_StopAsyncDemands(TeardownContext& ctx)");
@@ -1746,15 +1842,10 @@ namespace P2TestAndSeamAuditFixTestsNs
 				posStage2 < posStage3 && posStage3 < posStage4 && posStage4 < posStage5,
 				L"Stage 0..5 definitions must stay in strict monotonic stage order");
 
-			const std::string stage0Fn = teardown.substr(posStage0, posStage1 - posStage0);
-			const std::string gpuRelBlock = P2AuditSliceBetween(
-				stage0Fn,
-				"if (ctx.reason == TeardownReason::GpuReleased)",
-				"if (ctx.reason == TeardownReason::PathwaySwitchOriginal)");
-			const std::string pathwayOrigBlock = P2AuditSliceBetween(
-				stage0Fn,
-				"if (ctx.reason == TeardownReason::PathwaySwitchOriginal)",
-				nullptr);
+			const std::string stage0Fn = P2AuditExtractBraceBlock(teardown, "void Stage0_StopAsyncDemands(TeardownContext& ctx)");
+			const std::string gpuRelBlock = P2AuditExtractBraceBlock(stage0Fn, "if (ctx.reason == TeardownReason::GpuReleased)");
+			const std::string pathwayOrigBlock = P2AuditExtractBraceBlock(stage0Fn, "if (ctx.reason == TeardownReason::PathwaySwitchOriginal)");
+			Assert::IsFalse(stage0Fn.empty(), L"Stage 0 balanced-brace body must extract cleanly");
 			Assert::IsFalse(gpuRelBlock.empty(), L"Stage 0 GpuReleased block must exist");
 			Assert::IsFalse(pathwayOrigBlock.empty(), L"Stage 0 PathwaySwitchOriginal block must exist");
 			Assert::IsTrue(gpuRelBlock.find("s->tdHost.Release(") != std::string::npos,
@@ -1762,16 +1853,41 @@ namespace P2TestAndSeamAuditFixTestsNs
 			Assert::IsTrue(pathwayOrigBlock.find("s->tdHost.Release(") != std::string::npos,
 				L"TEST-24(c): Stage 0 PathwaySwitchOriginal must call s->tdHost.Release(...) before pathway step-down");
 
+			// Negative control: commented-out s->tdHost.Release(...) must fail after comment stripping.
+			{
+				const std::string commentedOut = P2AuditStripCppComments(
+					"void Stage0_StopAsyncDemands(TeardownContext& ctx) {\n"
+					"  if (ctx.reason == TeardownReason::GpuReleased) {\n"
+					"    // s->tdHost.Release(activeGpu);\n"
+					"  }\n"
+					"  if (ctx.reason == TeardownReason::PathwaySwitchOriginal) {\n"
+					"    /* s->tdHost.Release(activeGpu); */\n"
+					"  }\n"
+					"}\n");
+				const std::string negStage0 = P2AuditExtractBraceBlock(commentedOut, "void Stage0_StopAsyncDemands(TeardownContext& ctx)");
+				const std::string negGpuRel = P2AuditExtractBraceBlock(negStage0, "if (ctx.reason == TeardownReason::GpuReleased)");
+				const std::string negPathway = P2AuditExtractBraceBlock(negStage0, "if (ctx.reason == TeardownReason::PathwaySwitchOriginal)");
+				Assert::IsFalse(negGpuRel.empty());
+				Assert::IsFalse(negPathway.empty());
+				Assert::IsTrue(negGpuRel.find("s->tdHost.Release(") == std::string::npos,
+					L"negative control: line-commented s->tdHost.Release(...) must not satisfy Stage 0 GpuReleased check");
+				Assert::IsTrue(negPathway.find("s->tdHost.Release(") == std::string::npos,
+					L"negative control: block-commented s->tdHost.Release(...) must not satisfy Stage 0 PathwaySwitchOriginal check");
+			}
+
 			// Negative control: Stage 2 / Stage 3 must NOT hold the sole tdHost.Release (it must happen in Stage 0 before HubFanOut).
-			const std::string stage2Fn = teardown.substr(posStage2, posStage3 - posStage2);
-			const std::string stage3Fn = teardown.substr(posStage3, posStage4 - posStage3);
+			const std::string stage2Fn = P2AuditExtractBraceBlock(teardown, "void Stage2_HubFanOut(TeardownContext& ctx)");
+			const std::string stage3Fn = P2AuditExtractBraceBlock(teardown, "void Stage3_PostWorkerHostGpu(TeardownContext& ctx)");
+			Assert::IsFalse(stage2Fn.empty());
+			Assert::IsFalse(stage3Fn.empty());
 			Assert::IsTrue(stage2Fn.find("RendererExtension::NotifyLifecycle(RendererExtension::Lifecycle::GpuReleased") != std::string::npos);
 			Assert::IsTrue(stage3Fn.find("ReleasePostWorkerHostGpu(*s);") != std::string::npos);
 			Assert::IsTrue(stage2Fn.find("tdHost.Release(") == std::string::npos,
 				L"negative control: tdHost.Release must execute in Stage 0 prior to Stage 2 HubFanOut");
 
 			// Stage 4 explicit "scratch_arena" fallback release pin:
-			const std::string stage4Fn = teardown.substr(posStage4, posStage5 - posStage4);
+			const std::string stage4Fn = P2AuditExtractBraceBlock(teardown, "void Stage4_FallbackAndStatus(TeardownContext& ctx)");
+			Assert::IsFalse(stage4Fn.empty());
 			const size_t posScratchToken = stage4Fn.find("\"scratch_arena\"");
 			const size_t posReleaseCall = stage4Fn.find("s->ReleaseFallback(id);", posScratchToken);
 			Assert::IsTrue(posScratchToken != std::string::npos && posReleaseCall != std::string::npos,
@@ -2444,9 +2560,10 @@ namespace P2TestAndSeamAuditFixTestsNs
 				// Drive the REAL SkeletonModule + FrameAnalysis::Store + SceneRecordReader + SourceResolutionMonitor chain!
 				namespace RE = RendererExtension;
 				namespace Tap = VpFrameAnalysis::SourceFrameTap;
-				P2AuditScopedHubReset hubGuard;
+				// Declare captured stack locals BEFORE hubGuard so ~hubGuard destroys SkeletonModule first (LIFO).
 				const P2AuditScopedCfgFile laneCfg("[vpv.skeleton]\nanalysis_lane=on\n");
 				uint64_t fakeClockUs = 1000000ull;
+				P2AuditScopedHubReset hubGuard;
 				auto* skPtr = new Vpv::Skeleton::SkeletonModule(
 					[&laneCfg](ConfigFile& c) { return c.Load(laneCfg.cfgPath, ConfigFile::ReadPolicy::Fresh); },
 					[&fakeClockUs]() { fakeClockUs += 1000ull; return fakeClockUs; });
@@ -2475,6 +2592,10 @@ namespace P2TestAndSeamAuditFixTestsNs
 							gr.host = h;
 							gr.kind = RE::Lifecycle::GpuReleased;
 							sk->OnLifecycle(gr);
+							RE::LifecycleFacts sd;
+							sd.host = h;
+							sd.kind = RE::Lifecycle::Shutdown;
+							sk->OnLifecycle(sd);
 						}
 					}
 				} tapGuard{ &hostSeam30, skPtr };
@@ -2946,6 +3067,23 @@ namespace P2TestAndSeamAuditFixTestsNs
 			out.planes.chromaShiftX = 1;
 			out.planes.chromaShiftY = 1;
 		}
+
+		struct P2AuditScopedPlLogCapture
+		{
+			TargetLutGpuFixture* fixture = nullptr;
+			std::string log;
+			explicit P2AuditScopedPlLogCapture(TargetLutGpuFixture& f) : fixture(&f)
+			{
+				fixture->CaptureLog(&log);
+			}
+			~P2AuditScopedPlLogCapture()
+			{
+				if (fixture)
+					fixture->CaptureLog(nullptr);
+			}
+			P2AuditScopedPlLogCapture(const P2AuditScopedPlLogCapture&) = delete;
+			P2AuditScopedPlLogCapture& operator=(const P2AuditScopedPlLogCapture&) = delete;
+		};
 	}
 
 	// =========================================================================
@@ -2966,6 +3104,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 			using namespace WarpHelpers;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create WARP D3D11 libplacebo device");
+			P2AuditScopedPlLogCapture logCapture(fixture);
 			pl_gpu gpu = fixture.Gpu();
 
 			P2AuditScopedVramReset vramReset;
@@ -3084,6 +3223,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 			}
 			Assert::AreEqual(uint64_t(0), nvofCameraHeld());
 			Assert::AreEqual(uint64_t(0), nvofCameraDemandLevel0());
+			AssertCleanLibplaceboLog(logCapture.log, "Test22b");
 		}
 
 		// TEST-22(c): >= 14-descriptor VpvGpu::PassFragmentDetailedWithParamSsboOverflow WARP GPU test:
@@ -3098,6 +3238,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 			using namespace WarpHelpers;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create WARP D3D11 libplacebo device");
+			P2AuditScopedPlLogCapture logCapture(fixture);
 			pl_gpu gpu = fixture.Gpu();
 			P2AuditScopedPlDispatch dispatch(fixture.Log(), gpu);
 			Assert::IsNotNull(dispatch.get());
@@ -3220,6 +3361,38 @@ namespace P2TestAndSeamAuditFixTestsNs
 			Assert::IsTrue(!ssboPool.slots.empty() &&
 				ssboPool.slots.size() <= static_cast<size_t>(VpvGpu::kParamSsboInFlightFrames),
 				L"ParamSsboPool must reuse pooled SSBO buffers across frames without unbounded per-pass churn");
+			AssertCleanLibplaceboLog(logCapture.log, "Test22c");
+
+			// Real WARP GPU negative control: calling unspilled VpvGpu::Detail::PassFragmentRaw on the exact same
+			// 14 sampled textures + 4 uniform vars overflows D3D11's 14-slot CBV/descriptor limit under an isolated
+			// error-capturing log, proving SSBO spilling is genuinely required on D3D11 WARP.
+			{
+				float negScale = 1.0f;
+				float negBias = 2.0f;
+				float negSub = 0.5f;
+				float negTail = 0.25f;
+				pl_shader_var negVars[4] = {
+					VpvGpu::Var("u_scale", &negScale),
+					VpvGpu::Var("u_bias", &negBias),
+					VpvGpu::Var("u_sub", &negSub),
+					VpvGpu::Var("u_tail", &negTail)
+				};
+				std::string rawNegLog;
+				fixture.CaptureLog(&rawNegLog);
+				struct RestoreCapture
+				{
+					TargetLutGpuFixture* f = nullptr;
+					std::string* s = nullptr;
+					~RestoreCapture() { if (f) f->CaptureLog(s); }
+				} restoreLog{ &fixture, &logCapture.log };
+				const VpvGpu::PassStatus rawStatus = VpvGpu::Detail::PassFragmentRaw(
+					dispatch.get(), targetTex.get(),
+					"p2_audit_frag_14desc_unspilled_neg", "", kFragBody,
+					descs, kNumTex, negVars, 4);
+				Assert::IsTrue(
+					rawStatus != VpvGpu::PassStatus::Ok || !WithoutLibplaceboTimingNotes(rawNegLog).empty(),
+					L"TEST-22(c) GPU negative control: unspilled PassFragmentRaw on 14 textures + 4 uniforms must fail or log D3D11 CBV overflow");
+			}
 		}
 
 		// TEST-23(b): GPU-resident (nullptr, earlyUploadedTex) luma & chroma unpacks with RAII ScopedPlTex guards
@@ -3233,6 +3406,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 			using namespace WarpHelpers;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create WARP D3D11 libplacebo device");
+			P2AuditScopedPlLogCapture logCapture(fixture);
 			pl_gpu gpu = fixture.Gpu();
 			P2AuditScopedPlDispatch dispatch(fixture.Log(), gpu);
 			Assert::IsNotNull(dispatch.get());
@@ -3647,6 +3821,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 				for (size_t i = 0; i < expUv.size(); ++i)
 					Assert::AreEqual(expUv[i], gotUv[i], L"ARGB_8BIT earlyUploaded chroma bit-exact BT.709 mismatch");
 			}
+			AssertCleanLibplaceboLog(logCapture.log, "Test23b");
 		}
 
 		// SEAM-27: Verify TdHostConnection syncs "scratch_arena" FallbackCatalog::Decision after a chroma ScratchArena
@@ -3659,6 +3834,7 @@ namespace P2TestAndSeamAuditFixTestsNs
 			using namespace WarpHelpers;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create WARP D3D11 libplacebo device");
+			P2AuditScopedPlLogCapture logCapture(fixture);
 			pl_gpu gpu = fixture.Gpu();
 			P2AuditScopedPlDispatch dispatch(fixture.Log(), gpu);
 			Assert::IsNotNull(dispatch.get());
@@ -3835,7 +4011,18 @@ namespace P2TestAndSeamAuditFixTestsNs
 				tfFail.products = &products;
 				tfFail.syncFallback = recordShadowFb;
 				connShadow.OnFrame(tfFail);
-				connShadow.ArmRenderContext(gpu, dispatch.get(), failImg1Plane, nullptr, 24.0, false, recordShadowFb);
+				{
+					// Isolate expected pl_tex_create dim-limit warning from the intentional oversized-stub probe.
+					std::string oversizedLog;
+					fixture.CaptureLog(&oversizedLog);
+					struct RestoreCapture
+					{
+						TargetLutGpuFixture* f = nullptr;
+						std::string* s = nullptr;
+						~RestoreCapture() { if (f) f->CaptureLog(s); }
+					} restoreLog{ &fixture, &logCapture.log };
+					connShadow.ArmRenderContext(gpu, dispatch.get(), failImg1Plane, nullptr, 24.0, false, recordShadowFb);
+				}
 
 				Assert::IsTrue(shadowSynced["scratch_arena"].engaged,
 					L"precondition: failed EnsureArenaReserved in Mode::Shadow must engage \"scratch_arena\"");
@@ -3864,6 +4051,131 @@ namespace P2TestAndSeamAuditFixTestsNs
 				Assert::IsFalse(connShadow.StandIns().IsActive(TdV2::StandInKind::GpuScratchShortage),
 					L"SEAM-27: EnsureArenaReserved recovery in Mode::Shadow must keep StandInKind::GpuScratchShortage clear");
 			}
+			AssertCleanLibplaceboLog(logCapture.log, "Seam27");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ParamSsboPoolSingleFrameOverflowGrowthAndThreeFrameTailTrim)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ParamSsboPoolSingleFrameOverflowGrowthAndThreeFrameTailTrim)
+		{
+			using namespace WarpHelpers;
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create WARP D3D11 libplacebo device");
+			pl_gpu gpu = fixture.Gpu();
+			P2AuditScopedPlDispatch dispatch(fixture.Log(), gpu);
+			Assert::IsNotNull(dispatch.get());
+
+			pl_fmt r32f = pl_find_fmt(gpu, PL_FMT_FLOAT, 1, 32, 32,
+				static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
+			Assert::IsNotNull(r32f, L"WARP device must provide sampleable+renderable+host_readable R32F");
+
+			constexpr int kNumTex = 14;
+			constexpr int kDispatches = 26;
+			static_assert(kDispatches > static_cast<int>(VpvGpu::kMaxParamSsboPoolSlots),
+				"GAP-25 must exceed kMaxParamSsboPoolSlots (24) within one frame");
+
+			std::vector<P2AuditScopedPlTex> srvTex;
+			srvTex.reserve(kNumTex);
+			float zero = 0.0f;
+			for (int i = 0; i < kNumTex; ++i)
+			{
+				pl_tex_params sp{};
+				sp.w = 1; sp.h = 1; sp.format = r32f; sp.sampleable = true; sp.initial_data = &zero;
+				pl_tex t = pl_tex_create(gpu, &sp);
+				Assert::IsNotNull(t);
+				srvTex.emplace_back(gpu, t);
+			}
+
+			std::vector<P2AuditScopedPlTex> targets;
+			targets.reserve(kDispatches);
+			for (int idx = 0; idx < kDispatches; ++idx)
+			{
+				pl_tex_params tp{};
+				tp.w = 1; tp.h = 1; tp.format = r32f;
+				tp.sampleable = true; tp.renderable = true; tp.host_readable = true;
+				pl_tex t = pl_tex_create(gpu, &tp);
+				Assert::IsNotNull(t);
+				targets.emplace_back(gpu, t);
+			}
+
+			VpvGpu::ParamSsboPool ssboPool;
+			struct ScopedPoolDestroy
+			{
+				pl_gpu g = nullptr;
+				VpvGpu::ParamSsboPool* p = nullptr;
+				~ScopedPoolDestroy() { if (g && p) p->Destroy(g); }
+			} poolGuard{ gpu, &ssboPool };
+
+			const char* const kNames[kNumTex] = {
+				"t0", "t1", "t2", "t3", "t4", "t5", "t6",
+				"t7", "t8", "t9", "t10", "t11", "t12", "t13"
+			};
+			pl_shader_desc descs[kNumTex] = {};
+			for (int i = 0; i < kNumTex; ++i)
+				descs[i] = VpvGpu::Sampled(kNames[i], srvTex[static_cast<size_t>(i)].get());
+
+			const char* const kFragBody =
+				"float s = texelFetch(t0, ivec2(0), 0).r + texelFetch(t1, ivec2(0), 0).r +\n"
+				"          texelFetch(t2, ivec2(0), 0).r + texelFetch(t3, ivec2(0), 0).r +\n"
+				"          texelFetch(t4, ivec2(0), 0).r + texelFetch(t5, ivec2(0), 0).r +\n"
+				"          texelFetch(t6, ivec2(0), 0).r + texelFetch(t7, ivec2(0), 0).r +\n"
+				"          texelFetch(t8, ivec2(0), 0).r + texelFetch(t9, ivec2(0), 0).r +\n"
+				"          texelFetch(t10, ivec2(0), 0).r + texelFetch(t11, ivec2(0), 0).r +\n"
+				"          texelFetch(t12, ivec2(0), 0).r + texelFetch(t13, ivec2(0), 0).r;\n"
+				"color = vec4(s + u_bias, 0.0, 0.0, 1.0);\n";
+
+			// Queue 26 (> 24) spilled dispatches in a single BeginRenderFrame before pl_gpu_finish.
+			ssboPool.BeginRenderFrame(1);
+			for (int idx = 0; idx < kDispatches; ++idx)
+			{
+				float uBias = 100.0f * static_cast<float>(idx);
+				pl_shader_var vars[1] = { VpvGpu::Var("u_bias", &uBias) };
+				const VpvGpu::PassStatus st = VpvGpu::PassFragmentDetailedWithParamSsboOverflow(
+					gpu, dispatch.get(), ssboPool, targets[static_cast<size_t>(idx)].get(),
+					"gap25_overflow_26", "", kFragBody, descs, kNumTex, vars, 1);
+				Assert::IsTrue(st == VpvGpu::PassStatus::Ok,
+					L"GAP-25: single-frame > 24 overflow dispatch must return PassStatus::Ok");
+			}
+			Assert::AreEqual<size_t>(static_cast<size_t>(kDispatches), ssboPool.slots.size(),
+				L"GAP-25: pool must dynamically grow to 26 slots for 26 same-frame dispatches");
+
+			pl_gpu_finish(gpu);
+			for (int idx = 0; idx < kDispatches; ++idx)
+			{
+				float px = -1.0f;
+				pl_tex_transfer_params dl{};
+				dl.tex = targets[static_cast<size_t>(idx)].get();
+				dl.ptr = &px;
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				Assert::AreEqual(100.0f * static_cast<float>(idx), px, 1e-4f,
+					L"GAP-25: zero intra-frame SSBO overwrite across all 26 targets");
+			}
+
+			// Advance across 3 post-spike frames, each running 1 >= 14-SRV spilled dispatch, and verify tail trim back to 24.
+			for (uint64_t frame = 2; frame <= 4; ++frame)
+			{
+				ssboPool.BeginRenderFrame(frame);
+				float uBias = 10.0f * static_cast<float>(frame);
+				pl_shader_var vars[1] = { VpvGpu::Var("u_bias", &uBias) };
+				const VpvGpu::PassStatus st = VpvGpu::PassFragmentDetailedWithParamSsboOverflow(
+					gpu, dispatch.get(), ssboPool, targets[0].get(),
+					"gap25_overflow_26", "", kFragBody, descs, kNumTex, vars, 1);
+				Assert::IsTrue(st == VpvGpu::PassStatus::Ok);
+				pl_gpu_finish(gpu);
+				float px = -1.0f;
+				pl_tex_transfer_params dl{};
+				dl.tex = targets[0].get();
+				dl.ptr = &px;
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				Assert::AreEqual(uBias, px, 1e-4f);
+			}
+			Assert::AreEqual<size_t>(24u, ssboPool.slots.size(),
+				L"GAP-25: pool must trim overflow tail slots strictly back to 24 after 3 post-spike frames");
+
+			ssboPool.Destroy(gpu);
+			Assert::IsFalse(ssboPool.AnyAllocated());
+			Assert::IsTrue(ssboPool.slots.empty());
 		}
 	};
 }

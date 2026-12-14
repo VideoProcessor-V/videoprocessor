@@ -21,6 +21,9 @@
 #include <VP-V/modules/control/config/VpvStartupSchema.h>
 #include <VP-V/modules/control/diagnostics/ActivityToastGpu.h>
 #include <VP-V/modules/control/diagnostics/StateReportSettings.h>
+#include <VP-V/core/RunningPathwayLatch.h>
+#include <VP-V/tests/VpLutGpuTestSupport.h>
+#include <new>
 
 #include <algorithm>
 #include <atomic>
@@ -1330,10 +1333,21 @@ namespace ActivityToastTestsNs
 			}
 			{
 				// (d) LifecycleRegistry + ActivityToastLifecycleModule destroys ONLY the released host's GPU state.
+				// TD-28: Declare hosts/counters first, then RAII ScopedLifecycleHost guards so throws never leave dangling lambdas.
 				int hostAReleased = 0;
 				int hostBReleased = 0;
 				int dummyHostA = 0;
 				int dummyHostB = 0;
+				struct ScopedLifecycleHost
+				{
+					const void* host;
+					~ScopedLifecycleHost()
+					{
+						Vpv::Diagnostics::ActivityToastGpu::LifecycleRegistry::Instance().Register(host, nullptr);
+					}
+				};
+				ScopedLifecycleHost guardA{ &dummyHostA };
+				ScopedLifecycleHost guardB{ &dummyHostB };
 				auto& reg = Vpv::Diagnostics::ActivityToastGpu::LifecycleRegistry::Instance();
 				reg.Register(&dummyHostA, [&hostAReleased] { ++hostAReleased; });
 				reg.Register(&dummyHostB, [&hostBReleased] { ++hostBReleased; });
@@ -1355,9 +1369,395 @@ namespace ActivityToastTestsNs
 				facts.host = &dummyHostB;
 				mod.OnLifecycle(facts);
 				Assert::AreEqual(1, hostBReleased);
+
+				// TD-28 negative control: 3-arg Register separates GpuReleased (releaseFn) vs Shutdown(host==nullptr) (forgetOnShutdownFn).
+				{
+					int releaseCalls = 0;
+					int forgetCalls = 0;
+					reg.Register(&dummyHostA,
+						[&releaseCalls] { ++releaseCalls; },
+						[&forgetCalls] { ++forgetCalls; });
+					RendererExtension::LifecycleFacts gpuRel{};
+					gpuRel.kind = RendererExtension::Lifecycle::GpuReleased;
+					gpuRel.host = &dummyHostA;
+					mod.OnLifecycle(gpuRel);
+					Assert::AreEqual(1, releaseCalls, L"TD-28: GpuReleased must invoke releaseFn");
+					Assert::AreEqual(0, forgetCalls, L"TD-28: GpuReleased must not invoke forgetOnShutdownFn");
+
+					releaseCalls = 0;
+					forgetCalls = 0;
+					reg.Register(&dummyHostA,
+						[&releaseCalls] { ++releaseCalls; },
+						[&forgetCalls] { ++forgetCalls; });
+					RendererExtension::LifecycleFacts shutAll{};
+					shutAll.kind = RendererExtension::Lifecycle::Shutdown;
+					shutAll.host = nullptr;
+					mod.OnLifecycle(shutAll);
+					Assert::AreEqual(0, releaseCalls, L"TD-28: Shutdown(host==nullptr) must not invoke releaseFn");
+					Assert::AreEqual(1, forgetCalls, L"TD-28: Shutdown(host==nullptr) must invoke forgetOnShutdownFn");
+				}
 			}
 
 			controller.Shutdown();
+		}
+	};
+
+	TEST_CLASS(ActivityToastAbaAndRelatchCpuTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap06HostInstanceIdAbaRebuildRelatchAndLifecycleShutdown)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap06HostInstanceIdAbaRebuildRelatchAndLifecycleShutdown)
+		{
+			struct PathwayResetGuard
+			{
+				PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				~PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+			} pathwayGuard;
+
+			struct AbaHostRenderer final : IVideoRenderer, Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId
+			{
+				size_t GetConvertedQueueSize() override { return 0; }
+				bool OnVideoState(VideoStateComPtr&) override { return true; }
+				void OnVideoFrame(VideoFrame&) override {}
+				HRESULT OnWindowsEvent(LONG_PTR, LONG_PTR) override { return S_OK; }
+				void Build() override {}
+				void Start() override {}
+				void Stop() override {}
+				void Reset() override {}
+				void OnSize() override {}
+				void OnPaint() override {}
+				void SetFrameQueueMaxSize(size_t) override {}
+				void SetSceneAwareTimingCorrection(bool) override {}
+				size_t GetFrameQueueSize() override { return 0; }
+				double EntryLatencyMs() const override { return 0.0; }
+				double ExitLatencyMs() const override { return 0.0; }
+				uint64_t DroppedFrameCount() const override { return 0; }
+				Vpv::IVpvActivityToast* toast = nullptr;
+				uint64_t instanceId = 1;
+				Vpv::ScopedExtensionProvider hostIdProvider{ this, [this](const char* iid) -> void* {
+					if (toast && iid && std::strcmp(iid, Vpv::IVpvActivityToast::Iid()) == 0)
+						return toast;
+					if (iid && std::strcmp(iid, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid) == 0)
+						return static_cast<Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId*>(this);
+					return nullptr;
+				} };
+				uint64_t GetHostInstanceId() const override { return instanceId; }
+			};
+
+			FakeActivityToastIface fakeToast;
+			fakeToast.hasSnapshot = true;
+			fakeToast.snapshot = MakeBaselineSnapshot();
+
+			VpvGui::ActivityToastController controller;
+			struct ControllerGuard { VpvGui::ActivityToastController& c; ~ControllerGuard() { c.Shutdown(); } } ctrlGuard{ controller };
+
+			alignas(AbaHostRenderer) unsigned char storage[sizeof(AbaHostRenderer)]{};
+			AbaHostRenderer* rawHost = new (storage) AbaHostRenderer();
+			struct PlacementGuard
+			{
+				AbaHostRenderer** ptr;
+				~PlacementGuard()
+				{
+					if (ptr && *ptr)
+					{
+						(*ptr)->~AbaHostRenderer();
+						*ptr = nullptr;
+					}
+				}
+			} placementGuard{ &rawHost };
+			rawHost->toast = &fakeToast;
+			rawHost->instanceId = 1;
+
+			auto makeAlias = [](AbaHostRenderer* p) {
+				return std::shared_ptr<IVideoRenderer>(static_cast<IVideoRenderer*>(p), [](IVideoRenderer*) {});
+			};
+			const void* const addr1 = rawHost;
+			std::shared_ptr<IVideoRenderer> renderer = makeAlias(rawHost);
+
+			TempCfgFile cfgFile("[vpv]\nactivity_toast: brief\nactivity_toast_corner: bottom-right\nactivity_toast_seconds: 5\n");
+			ConfigFile cfg;
+			Assert::IsTrue(cfg.Load(cfgFile.path, ConfigFile::ReadPolicy::Fresh));
+			VpvActivityToast::Config toastCfg;
+			std::string cfgErr;
+			Assert::IsTrue(VpvGui::ReadActivityToastConfig(cfg, toastCfg, cfgErr), ToWide(cfgErr).c_str());
+			Assert::IsTrue(toastCfg.mode == VpvActivityToast::Mode::Brief);
+			Assert::IsTrue(toastCfg.corner == VpvActivityToast::Corner::BottomRight);
+			Assert::AreEqual(5, toastCfg.displaySeconds);
+			controller.ApplyConfigured(toastCfg, false, renderer, false);
+
+			std::string statusLine;
+			bool overrideActive = false;
+			std::string overrideValue;
+			controller.CycleHotkey(renderer, 1000, statusLine, overrideActive, overrideValue);
+			controller.Poll(renderer, false, false, "", 1050);
+			const int pushCountAfterFirst = fakeToast.setCalls;
+			Assert::IsTrue(pushCountAfterFirst >= 1, L"GAP-06: initial host on VP-V pathway must upload toast overlay");
+
+			// Negative control: polling with identical pointer AND unchanged hostInstanceId == 1 does NOT re-upload.
+			controller.Poll(renderer, false, false, "", 1100);
+			Assert::AreEqual(pushCountAfterFirst, fakeToast.setCalls,
+				L"GAP-06 negative control: unchanged hostInstanceId == 1 must not trigger redundant re-upload");
+
+			// Destroy and placement-new a fresh host at the IDENTICAL pointer address with hostInstanceId == 2.
+			rawHost->~AbaHostRenderer();
+			rawHost = nullptr;
+			rawHost = new (storage) AbaHostRenderer();
+			Assert::IsTrue(static_cast<const void*>(rawHost) == addr1,
+				L"GAP-06: placement-new must reuse the identical host pointer address");
+			rawHost->toast = &fakeToast;
+			rawHost->instanceId = 2;
+			renderer = makeAlias(rawHost);
+
+			controller.Poll(renderer, false, false, "", 1150);
+			Assert::AreEqual(pushCountAfterFirst + 1, fakeToast.setCalls,
+				L"GAP-06: hostInstanceId 1 -> 2 at identical pointer address must force toast re-upload");
+
+			// Real ActivityToastGpu::NoteDvRelatch Original-pathway suppression vs VP-V increment & ForgetHostOnDestroy.
+			int relatchHost = 0;
+			struct HostForgetGuard
+			{
+				const void* h;
+				~HostForgetGuard() { Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(h); }
+			} relatchGuard{ &relatchHost };
+
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kOriginal);
+			Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&relatchHost);
+
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv);
+			pl_frame baseFrame{};
+			baseFrame.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			pl_frame srcFrame = baseFrame;
+			pl_frame dstFrame = baseFrame;
+			Vpv::Diagnostics::ActivityToastGpu::FrameInput fin{};
+			fin.host = &relatchHost;
+			fin.baseTarget = &baseFrame;
+			fin.renderImage = &srcFrame;
+			fin.target = &dstFrame;
+			fin.sourceSequence = 1;
+			fin.sourceWidth = 1920;
+			fin.sourceHeight = 1080;
+			(void)Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&relatchHost, false, fin);
+
+			VpvActivityToast::LiveActivitySnapshot snap{};
+			Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&relatchHost, snap));
+			Assert::AreEqual<uint64_t>(0u, snap.dvRelatchCount,
+				L"GAP-06 negative control: NoteDvRelatch on Original pathway must be suppressed");
+
+			Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&relatchHost);
+			fin.sourceSequence = 2;
+			(void)Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&relatchHost, false, fin);
+			Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&relatchHost, snap));
+			Assert::AreEqual<uint64_t>(1u, snap.dvRelatchCount,
+				L"GAP-06: NoteDvRelatch on VP-V pathway must increment dvRelatchCount");
+
+			Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(&relatchHost);
+			Assert::IsFalse(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&relatchHost, snap),
+				L"GAP-06: ForgetHostOnDestroy must erase host state cleanly");
+		}
+	};
+
+	TEST_CLASS(ActivityToastGpuWarpTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap06WarpToastOverlayBlendRetryAndShutdownForget)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap06WarpToastOverlayBlendRetryAndShutdownForget)
+		{
+			struct PathwayResetGuard
+			{
+				PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kVpv); }
+				~PathwayResetGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+			} pathwayGuard;
+
+			struct ScopedPlTex
+			{
+				pl_gpu gpu = nullptr;
+				pl_tex tex = nullptr;
+				~ScopedPlTex()
+				{
+					if (gpu && tex)
+						pl_tex_destroy(gpu, &tex);
+				}
+			};
+
+			int liveHost = 0;
+			int origHost = 0;
+			struct HostCleanup
+			{
+				const void* a;
+				const void* b;
+				~HostCleanup()
+				{
+					Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(a);
+					Vpv::Diagnostics::ActivityToastGpu::ForgetHostOnDestroy(b);
+				}
+			} hostCleanup{ &liveHost, &origHost };
+
+			{
+				TargetLutGpuFixture fixture;
+				Assert::IsTrue(fixture.Create(), L"GAP-06: Could not create WARP libplacebo device");
+				pl_gpu gpu = fixture.Gpu();
+				pl_renderer renderer = fixture.Renderer();
+				Assert::IsNotNull(gpu);
+				Assert::IsNotNull(renderer);
+
+				const pl_fmt rgba8 = pl_find_named_fmt(gpu, "rgba8");
+				Assert::IsNotNull(rgba8, L"GAP-06: rgba8 format must exist on WARP");
+
+				constexpr int kW = 128, kH = 128;
+				constexpr int kToastW = 32, kToastH = 32;
+
+				ScopedPlTex srcTex{ gpu, nullptr };
+				ScopedPlTex dstTex{ gpu, nullptr };
+				{
+					pl_tex_params tp{};
+					tp.w = kW;
+					tp.h = kH;
+					tp.format = rgba8;
+					tp.sampleable = true;
+					tp.host_writable = true;
+					srcTex.tex = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(srcTex.tex);
+				}
+				{
+					pl_tex_params tp{};
+					tp.w = kW;
+					tp.h = kH;
+					tp.format = rgba8;
+					tp.renderable = true;
+					tp.host_readable = true;
+					dstTex.tex = pl_tex_create(gpu, &tp);
+					Assert::IsNotNull(dstTex.tex);
+				}
+
+				const std::vector<uint32_t> darkSrc(size_t(kW) * kH, 0xFF101010u);
+				pl_tex_transfer_params upSrc{};
+				upSrc.tex = srcTex.tex;
+				upSrc.ptr = const_cast<uint32_t*>(darkSrc.data());
+				Assert::IsTrue(pl_tex_upload(gpu, &upSrc));
+
+				const std::vector<uint32_t> bgraToast(size_t(kToastW) * kToastH, 0xE0F0F0F0u);
+				Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::SetOverlay(
+					&liveHost, bgraToast.data(), kToastW, kToastH, kToastW * 4,
+					static_cast<int>(VpvActivityToast::Corner::BottomRight)),
+					L"GAP-06: ActivityToastGpu::SetOverlay must accept BGRA toast bitmap");
+				Vpv::Diagnostics::ActivityToastGpu::NoteDvRelatch(&liveHost);
+
+				pl_frame srcFrame{};
+				srcFrame.num_planes = 1;
+				srcFrame.planes[0].texture = srcTex.tex;
+				srcFrame.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) srcFrame.planes[0].component_mapping[c] = c;
+				srcFrame.crop = { 0.0f, 0.0f, float(kW), float(kH) };
+				srcFrame.repr = pl_color_repr_rgb;
+				srcFrame.color = pl_color_space_srgb;
+
+				pl_frame baseTarget{};
+				baseTarget.num_planes = 1;
+				baseTarget.planes[0].texture = dstTex.tex;
+				baseTarget.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c) baseTarget.planes[0].component_mapping[c] = c;
+				baseTarget.crop = { 0.0f, 0.0f, float(kW), float(kH) };
+				baseTarget.repr = pl_color_repr_rgb;
+				baseTarget.color = pl_color_space_srgb;
+
+				pl_frame target = baseTarget;
+				Vpv::Diagnostics::ActivityToastGpu::FrameInput fin{};
+				fin.host = &liveHost;
+				fin.gpu = gpu;
+				fin.baseTarget = &baseTarget;
+				fin.renderImage = &srcFrame;
+				fin.target = &target;
+				fin.sourceSequence = 10;
+				fin.sourceWidth = kW;
+				fin.sourceHeight = kH;
+				fin.scrR = float(kW);
+				fin.scrB = float(kH);
+				fin.screenHeight = float(kH);
+
+				Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&liveHost, false, fin),
+					L"GAP-06: UpdateFrameAndOverlay must upload WARP pl_tex and attach 5th pl_overlay");
+				Assert::AreEqual(1, target.num_overlays);
+				Assert::IsNotNull(target.overlays);
+				Assert::AreEqual(1, target.overlays[0].num_parts);
+				const pl_rect2df placed = target.overlays[0].parts[0].dst;
+				Assert::IsTrue(placed.x0 >= float(kW / 2) && placed.y0 >= float(kH / 2),
+					L"GAP-06: bottom-right toast placement must sit in the bottom-right quadrant");
+
+				Assert::IsTrue(pl_render_image(renderer, &srcFrame, &target, &pl_render_default_params),
+					L"GAP-06: pl_render_image with attached ActivityToastGpu overlay must succeed on WARP");
+				std::vector<uint32_t> blended(size_t(kW) * kH, 0u);
+				pl_tex_transfer_params dl{};
+				dl.tex = dstTex.tex;
+				dl.ptr = blended.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+
+				const int cx = (std::max)(0, (std::min)(kW - 1, static_cast<int>((placed.x0 + placed.x1) * 0.5f)));
+				const int cy = (std::max)(0, (std::min)(kH - 1, static_cast<int>((placed.y0 + placed.y1) * 0.5f)));
+				const size_t toastCenterIdx = size_t(cy) * kW + size_t(cx);
+				const size_t interiorIdx = size_t(4) * kW + size_t(4);
+				const uint32_t blendedToastR = blended[toastCenterIdx] & 0xFFu;
+				const uint32_t blendedInteriorR = blended[interiorIdx] & 0xFFu;
+				Assert::IsTrue(blendedToastR > blendedInteriorR + 100u,
+					L"GAP-06: WARP toast overlay must alpha-blend bright pixels into placed bottom-right rect");
+
+				VpvActivityToast::LiveActivitySnapshot snap{};
+				Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&liveHost, snap));
+				Assert::AreEqual<uint64_t>(1u, snap.dvRelatchCount);
+
+				// ReattachOnRetry: stripped overlays + updated crop recomputes placement and reattaches on VP-V,
+				// whereas originalPathway == true refuses reattachment.
+				pl_frame stripped = baseTarget;
+				stripped.crop = { 0.0f, 8.0f, float(kW), float(kH - 16) };
+				pl_frame retryOrigOut{};
+				Assert::IsFalse(Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&liveHost, true, stripped, retryOrigOut),
+					L"GAP-06 negative control: ReattachOnRetry must return false on Original pathway");
+				Assert::AreEqual(0, retryOrigOut.num_overlays);
+
+				pl_frame retryVpvOut{};
+				Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::ReattachOnRetry(&liveHost, false, stripped, retryVpvOut),
+					L"GAP-06: ReattachOnRetry must reattach toast overlay and recompute placement on retry");
+				Assert::AreEqual(1, retryVpvOut.num_overlays);
+				Assert::IsNotNull(retryVpvOut.overlays);
+				Assert::IsTrue(retryVpvOut.overlays[0].parts[0].dst.y1 < placed.y1,
+					L"GAP-06: ReattachOnRetry must shift bottom placement upward for letterboxed retry crop");
+
+				// Negative control: originalPathway == true in UpdateFrameAndOverlay suppresses overlay & clears pending state.
+				Assert::IsTrue(Vpv::Diagnostics::ActivityToastGpu::SetOverlay(
+					&origHost, bgraToast.data(), kToastW, kToastH, kToastW * 4,
+					static_cast<int>(VpvActivityToast::Corner::BottomRight)));
+				pl_frame targetOrig = baseTarget;
+				Vpv::Diagnostics::ActivityToastGpu::FrameInput finOrig = fin;
+				finOrig.host = &origHost;
+				finOrig.target = &targetOrig;
+				Assert::IsFalse(Vpv::Diagnostics::ActivityToastGpu::UpdateFrameAndOverlay(&origHost, true, finOrig),
+					L"GAP-06 negative control: originalPathway == true must suppress toast upload/overlay");
+				Assert::AreEqual(0, targetOrig.num_overlays);
+				Assert::IsTrue(pl_render_image(renderer, &srcFrame, &targetOrig, &pl_render_default_params));
+				std::vector<uint32_t> passthrough(size_t(kW) * kH, 0u);
+				dl.ptr = passthrough.data();
+				Assert::IsTrue(pl_tex_download(gpu, &dl));
+				Assert::IsTrue((passthrough[toastCenterIdx] & 0xFFu) < blendedInteriorR + 16u,
+					L"GAP-06 negative control: Original pathway must leave corner unblended");
+				VpvActivityToast::LiveActivitySnapshot origSnap{};
+				Assert::IsFalse(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&origHost, origSnap));
+				Assert::IsTrue(origSnap.originalPathway);
+			}
+
+			// fixture (pl_d3d11 + pl_renderer) is now destroyed while liveHost still had its uploaded toast state registered
+			// in LifecycleRegistry. Shutdown(host=nullptr) must invoke ForgetHostOnDestroy without touching the freed pl_gpu.
+			Vpv::Diagnostics::ActivityToastGpu::ActivityToastLifecycleModule mod;
+			RendererExtension::LifecycleFacts facts{};
+			facts.kind = RendererExtension::Lifecycle::Shutdown;
+			facts.host = nullptr;
+			mod.OnLifecycle(facts);
+
+			VpvActivityToast::LiveActivitySnapshot afterShutdown{};
+			Assert::IsFalse(Vpv::Diagnostics::ActivityToastGpu::GetSnapshot(&liveHost, afterShutdown),
+				L"GAP-06: Lifecycle::Shutdown(nullptr) after pl_d3d11_destroy must forget liveHost cleanly");
 		}
 	};
 }

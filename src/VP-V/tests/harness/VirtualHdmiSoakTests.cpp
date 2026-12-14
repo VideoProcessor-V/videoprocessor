@@ -17,6 +17,7 @@
 #include <ConfigFile.h>
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <DisplayMode.h>
+#include <DisplayWindowGeometry.h>
 #include <VP-V/core/lib/DolbyVisionTunnelSourceState.h>
 #include <HDRData.h>
 #include <IRenderer.h>
@@ -31,6 +32,7 @@
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginApi.h>
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/RunningPathwayLatch.h>
@@ -393,23 +395,60 @@ namespace
 		return k == std::string::npos ? std::string() : text.substr(k + 19, 64);
 	}
 
-	CaptureVerification VerifyCaptureJson(const std::string& jsonPath)
+	// TD-53: Balanced COM initialization guard declared before CComPtr<IWIC*> locals.
+	struct ScopedComInit
+	{
+		bool shouldUninit = false;
+		explicit ScopedComInit(DWORD coInit = COINIT_MULTITHREADED)
+		{
+			const HRESULT hr = CoInitializeEx(nullptr, coInit);
+			shouldUninit = (hr == S_OK || hr == S_FALSE);
+		}
+		~ScopedComInit()
+		{
+			if (shouldUninit)
+				CoUninitialize();
+		}
+		ScopedComInit(const ScopedComInit&) = delete;
+		ScopedComInit& operator=(const ScopedComInit&) = delete;
+	};
+
+	// TD-53: RAII guard ensuring RealClip::Decoder is closed even on mid-leg Assert throw.
+	struct ScopedRealClipDecoder
+	{
+		RealClip::Decoder decoder;
+		~ScopedRealClipDecoder() { decoder.Close(); }
+		ScopedRealClipDecoder() = default;
+		ScopedRealClipDecoder(const ScopedRealClipDecoder&) = delete;
+		ScopedRealClipDecoder& operator=(const ScopedRealClipDecoder&) = delete;
+	};
+
+	// TD-53: RAII guard resetting RunningPathway latch on entry and exit (including throws).
+	struct ScopedRunningPathwayReset
+	{
+		ScopedRunningPathwayReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+		~ScopedRunningPathwayReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+		ScopedRunningPathwayReset(const ScopedRunningPathwayReset&) = delete;
+		ScopedRunningPathwayReset& operator=(const ScopedRunningPathwayReset&) = delete;
+	};
+
+	CaptureVerification VerifyCaptureJson(const std::string& jsonPath, int expectedWidth = 0, int expectedHeight = 0)
 	{
 		CaptureVerification v;
 		if (jsonPath.size() < 6)
 			return v;
 		v.sha256 = ReadSidecarSha256(jsonPath);
 		const std::string pngPath = jsonPath.substr(0, jsonPath.size() - 5) + ".png";
-		CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		ScopedComInit comInit(COINIT_MULTITHREADED);
 		CComPtr<IWICImagingFactory> factory;
-		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) || !factory)
 			return v;
 		CComPtr<IWICBitmapDecoder> decoder;
 		if (FAILED(factory->CreateDecoderFromFilename(WideOf(pngPath).c_str(), nullptr, GENERIC_READ,
-			WICDecodeMetadataCacheOnDemand, &decoder)))
+			WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder)
 			return v;
 		CComPtr<IWICBitmapFrameDecode> frame;
-		if (FAILED(decoder->GetFrame(0, &frame)))
+		if (FAILED(decoder->GetFrame(0, &frame)) || !frame)
 			return v;
 		WICPixelFormatGUID format{};
 		if (FAILED(frame->GetPixelFormat(&format)))
@@ -447,8 +486,10 @@ namespace
 		v.meanCode = sum / sampleCount;
 		const double variance = (std::max)(0.0, (sumSq / sampleCount) - (v.meanCode * v.meanCode));
 		v.stdDevCode = std::sqrt(variance);
-		// Require genuine spatial dynamic range (rejects flat black=64, uniform flat grey, or single-pixel spikes).
-		v.valid = (v.sha256.size() == 64) && (v.maxCode > v.minCode) &&
+		// Require genuine spatial dynamic range AND exact expected output dimensions (TD-40).
+		const bool dimsMatch = (expectedWidth <= 0 || v.width == expectedWidth) &&
+			(expectedHeight <= 0 || v.height == expectedHeight);
+		v.valid = dimsMatch && (v.sha256.size() == 64) && (v.maxCode > v.minCode) &&
 			((v.maxCode - v.minCode) >= 16) && (v.stdDevCode > 1.0);
 		return v;
 	}
@@ -758,6 +799,8 @@ namespace
 		// SW-HARNESS item 4: the shared parser's tokens and its fail-closed verdict on them (empty = healthy).
 		SoakCommon::ExactLogTokenCounts exactTokens;
 		std::string logTokenFailures;
+		int windowWidth = 0;
+		int windowHeight = 0;
 	};
 
 	struct SoakRendererHandle
@@ -798,6 +841,10 @@ namespace
 			ownsHwnd = true;
 			if (dll)
 			{
+				const auto shutdownFn = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+					GetProcAddress(dll, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+				if (shutdownFn)
+					shutdownFn();
 				FreeLibrary(dll);
 				dll = nullptr;
 			}
@@ -821,6 +868,11 @@ namespace
 				return false;
 			std::string attachReason;
 			const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+			if (customDllPath.empty())
+			{
+				Assert::IsTrue(attached,
+					WideOf("TD-39: PluginGuard::Check/Attach failed on current VP-V DLL: " + attachReason).c_str());
+			}
 
 			if (externalHwnd != nullptr)
 			{
@@ -829,10 +881,27 @@ namespace
 			}
 			else
 			{
+				// TD-40: Allow 3840x2160+ client sizes on 1080p / DPI-scaled desktops via WM_GETMINMAXINFO + PhysicalCoordinates(true).
+				auto soakWndProc = [](HWND h, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+					if (msg == WM_GETMINMAXINFO)
+					{
+						MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+						if (mmi)
+						{
+							mmi->ptMaxTrackSize.x = 8192;
+							mmi->ptMaxTrackSize.y = 8192;
+							mmi->ptMaxSize.x = 8192;
+							mmi->ptMaxSize.y = 8192;
+						}
+						return 0;
+					}
+					return DefWindowProcA(h, msg, wp, lp);
+				};
+				DisplayWindowGeometry::PhysicalCoordinates physical(true);
 				WNDCLASSA wc{};
-				wc.lpfnWndProc = DefWindowProcA;
+				wc.lpfnWndProc = soakWndProc;
 				wc.hInstance = GetModuleHandleA(nullptr);
-				wc.lpszClassName = "VpVirtualHdmiSoakWindow";
+				wc.lpszClassName = "VpVirtualHdmiSoakWindowPhysical";
 				RegisterClassA(&wc);
 				const int screenW = GetSystemMetrics(SM_CXSCREEN);
 				const int screenH = GetSystemMetrics(SM_CYSCREEN);
@@ -844,7 +913,17 @@ namespace
 				if (!hwnd)
 					return false;
 				ownsHwnd = true;
+				SetWindowPos(hwnd, nullptr, winX, winY, windowWidth, windowHeight,
+					SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+				RECT rc{};
+				Assert::IsTrue(GetClientRect(hwnd, &rc) != FALSE, L"TD-40: GetClientRect failed on soak window");
+				Assert::AreEqual(windowWidth, static_cast<int>(rc.right - rc.left),
+					WideOf("TD-40: soak window client width clamped (expected " + std::to_string(windowWidth) +
+						", got " + std::to_string(rc.right - rc.left) + ")").c_str());
+				Assert::AreEqual(windowHeight, static_cast<int>(rc.bottom - rc.top),
+					WideOf("TD-40: soak window client height clamped (expected " + std::to_string(windowHeight) +
+						", got " + std::to_string(rc.bottom - rc.top) + ")").c_str());
 			}
 
 			renderer = createFn(&callback, 1, hwnd, &clock, true, queueCapacity,
@@ -852,6 +931,11 @@ namespace
 			if (!renderer)
 				return false;
 			extension = attached ? renderer : nullptr;
+			if (customDllPath.empty())
+			{
+				Assert::IsNotNull(extension,
+					WideOf("TD-39: current VP-V DLL extension must be non-null when attached (" + attachReason + ")").c_str());
+			}
 			return true;
 		}
 	};
@@ -1024,6 +1108,17 @@ namespace
 
 		std::string splitHostPath, splitVpvPath;
 		PrepareSplitSoakConfigFile(configPath, splitHostPath, splitVpvPath);
+		res.windowWidth = opt.windowWidth;
+		res.windowHeight = opt.windowHeight;
+
+		// TD-10: Allocate state, ring, and buffers BEFORE SoakRendererHandle so C++ LIFO unwinding
+		// always calls renderer->Stop() + destroyFn(renderer) BEFORE freeing frame pixel memory and IUnknown buffers.
+		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
+			opt.pqHdr, 1000.0, 250.0, opt.dolbyVisionTunnel);
+		const size_t expectedBytes = static_cast<size_t>(state->BytesPerFrame());
+		const size_t ringCount = 16;
+		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
+		std::vector<SoakSourceBuffer> buffers(ringCount);
 
 		SoakRendererHandle handle;
 		if (!handle.Open(splitHostPath, opt.windowWidth, opt.windowHeight, 8, opt.customDllPath, opt.reuseHwnd, opt.keepHwndOnClose))
@@ -1033,18 +1128,12 @@ namespace
 		}
 		res.created = true;
 
-		VideoStateComPtr state = MakeVideoState(opt.width, opt.height, opt.encoding, opt.rateNum, opt.rateDen,
-			opt.pqHdr, 1000.0, 250.0, opt.dolbyVisionTunnel);
 		Assert::IsTrue(handle.renderer->OnVideoState(state),
 			WideOf(opt.name + ": initial OnVideoState rejected").c_str());
 
 		if (opt.applySnapshotBeforeBuild)
 		{
-			struct LatchReset
-			{
-				LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
-				~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
-			} latchReset;
+			ScopedRunningPathwayReset latchReset;
 			bool restart = false, live = false;
 			ApplyConfigLiveOrAssert(*handle.renderer, configPath, restart, live, opt.name + " pre-Build snapshot");
 		}
@@ -1056,11 +1145,6 @@ namespace
 			handle.renderer->SetSubtitleRepositioningMode(SubtitleRepositionMode::ADVANCED);
 		handle.renderer->Start();
 		handle.started = true;
-
-		const size_t expectedBytes = static_cast<size_t>(state->BytesPerFrame());
-		const size_t ringCount = 16;
-		std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(expectedBytes, 0));
-		std::vector<SoakSourceBuffer> buffers(ringCount);
 
 		const double ticksPerUs = static_cast<double>(handle.clock.TimingClockTicksPerSecond()) / 1e6;
 		const timingclocktime_t startTicks = handle.clock.TimingClockNow();
@@ -1483,7 +1567,13 @@ namespace VideoProcessorTest
 				std::string prevHash;
 				for (size_t i = 0; i < leg.captureJsons.size(); ++i)
 				{
-					const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[i]);
+					const CaptureVerification cv = VerifyCaptureJson(leg.captureJsons[i], leg.windowWidth, leg.windowHeight);
+					if (cv.valid && i == 0 && leg.windowWidth > 0 && leg.windowHeight > 0)
+					{
+						// TD-40 negative control: mismatched expected dimensions must fail VerifyCaptureJson.
+						Assert::IsFalse(VerifyCaptureJson(leg.captureJsons[i], leg.windowWidth + 16, leg.windowHeight).valid,
+							L"TD-40 negative control: VerifyCaptureJson must reject mismatched expected dimensions");
+					}
 					++totalCapturesVerified;
 					if (!cv.valid)
 					{
@@ -2001,7 +2091,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(p4FlipToVpvRestart,
 						L"Phase 4: toggling pipeline_original_pathway on -> off must honour ApplyPolicy::RestartRenderer (restart == true)");
 				};
-				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				ScopedRunningPathwayReset p4aLatchGuard;
 				const SoakLegResult leg4a = RunSoakLeg(opt4a, stillFrame, nvMon, cfgPath);
 				verifyAdapterAndWatchdogs("Phase4a Original Baseline", leg4a, 1u, false, true, false);
 				Assert::IsTrue(leg4a.restarts >= 1, L"Phase 4a: OnRendererRestartRequired must fire on Original -> VP-V toggle");
@@ -2038,7 +2128,7 @@ namespace VideoProcessorTest
 					Assert::IsTrue(p4FlipToOrigRestart,
 						L"Phase 4: toggling pipeline_original_pathway off -> on must honour ApplyPolicy::RestartRenderer (restart == true)");
 				};
-				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				ScopedRunningPathwayReset p4bLatchGuard;
 				const SoakLegResult leg4b = RunSoakLeg(opt4b, stillFrame, nvMon, cfgPath);
 				verifyAdapterAndWatchdogs("Phase4b VP-V Active", leg4b, 1u, false, true, false);
 				Assert::IsTrue(leg4b.restarts >= 1, L"Phase 4b: OnRendererRestartRequired must fire on VP-V -> Original toggle");
@@ -2057,7 +2147,7 @@ namespace VideoProcessorTest
 					return FrameAction{};
 				};
 				opt4c.afterLastFrame = nullptr;
-				Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+				ScopedRunningPathwayReset p4cLatchGuard;
 				const SoakLegResult leg4 = RunSoakLeg(opt4c, stillFrame, nvMon, cfgPath);
 				verifyAdapterAndWatchdogs("Phase4c Original Recovery", leg4, 1u, false, true, false);
 				Assert::AreEqual(0, leg4.restarts, L"Phase 4c: steady-state Original recovery leg triggered unexpected restart");
@@ -2125,7 +2215,8 @@ namespace VideoProcessorTest
 			double ramPrivStartMiB = 0.0, ramPrivEndMiB = 0.0, ramPrivDeltaMiB = 0.0;
 			int vramRisingSteps = 0, ramRisingSteps = 0, totalMemSteps = 0;
 			{
-				RealClip::Decoder streamDecoder;
+				ScopedRealClipDecoder streamDecoderGuard;
+				RealClip::Decoder& streamDecoder = streamDecoderGuard.decoder;
 				const std::string vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black,format=p210le";
 				Assert::IsTrue(streamDecoder.OpenRaw(manifest, *clip, vf, "p210le", decErr),
 					WideOf("Phase 5: stream decoder failed: " + decErr).c_str());
@@ -2392,7 +2483,7 @@ namespace VideoProcessorTest
 				std::string prevHash;
 				for (size_t i = 0; i < leg.captureJsons.size(); ++i)
 				{
-					lastCv = VerifyCaptureJson(leg.captureJsons[i]);
+					lastCv = VerifyCaptureJson(leg.captureJsons[i], leg.windowWidth, leg.windowHeight);
 					++totalCaptures;
 					Assert::IsTrue(lastCv.valid,
 						WideOf(tag + ": invalid/flat/dead-black capture (" + leg.captureJsons[i] + ")").c_str());
@@ -3056,15 +3147,24 @@ namespace VideoProcessorTest
 					WideOf("Phase 6d Kitchen-Sink: TextureRestore did not activate\n" + LogTail(legKitchenSink.log)).c_str());
 				Assert::IsTrue(hasLog(legKitchenSink.log, "Temporal dither: sigma_delta"),
 					WideOf("Phase 6d Kitchen-Sink: SigmaDelta dither did not activate\n" + LogTail(legKitchenSink.log)).c_str());
-				Assert::IsTrue(hasLog(legKitchenSink.log, "Dolby Vision trims"),
-					WideOf("Phase 6d Kitchen-Sink: DV trims did not activate\n" + LogTail(legKitchenSink.log)).c_str());
+				auto hasActiveDvTrimsLog = [](const std::vector<std::string>& log) {
+					for (size_t i = 0; i < log.size(); ++i)
+						if (log[i].find("Dolby Vision trims") != std::string::npos &&
+							log[i].find("NOT applied") == std::string::npos)
+							return true;
+					return false;
+				};
+				Assert::IsTrue(hasActiveDvTrimsLog(legKitchenSink.log),
+					WideOf("Phase 6d Kitchen-Sink (TD-38): active DV trims log missing (without 'NOT applied')\n" + LogTail(legKitchenSink.log)).c_str());
+				Assert::IsFalse(hasLog(legKitchenSink.log, "Dolby Vision trims: NOT applied"),
+					WideOf("Phase 6d Kitchen-Sink (TD-38): DV trims logged NOT applied\n" + LogTail(legKitchenSink.log)).c_str());
 				Assert::IsTrue(hasLog(legKitchenSink.log, "appearance on:"),
 					WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance did not activate\n" + LogTail(legKitchenSink.log)).c_str());
-				// P-CAM16-FALLBACK (tests): the same intent judgement as Phase 3b (appearance entries only, as before).
+				// P-CAM16-FALLBACK / TD-38: judge both CAM16 Appearance and DV trims fallbacks on Phase 6d Kitchen-Sink.
 				const std::string kitchenLutReason(Cam16LutCache::kSetTextureUnavailableReason);
 				const bool stableLane6d = SoakFallbackJudge::RendererReportsStableLane(legKitchenSink.fallbacksStatus);
 				const SoakFallbackJudge::Verdict fb6d =
-					SoakFallbackJudge::JudgeAppearanceAndTrims(legKitchenSink.fallbacksStatus, stableLane6d, kitchenLutReason, false);
+					SoakFallbackJudge::JudgeAppearanceAndTrims(legKitchenSink.fallbacksStatus, stableLane6d, kitchenLutReason, true);
 				Assert::IsTrue(fb6d.pass, WideOf("Phase 6d Kitchen-Sink: CAM16 Appearance unexpectedly fell back: " + fb6d.offending +
 					" (fallbacks=" + legKitchenSink.fallbacksStatus + ")").c_str());
 				if (stableLane6d)

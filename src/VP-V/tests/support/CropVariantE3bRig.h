@@ -173,18 +173,25 @@ namespace VideoProcessorTest
 			rp.format = tex->params.format;
 			rp.host_readable = true;
 			rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
-			Assert::IsNotNull(readable, L"readable copy");
+			struct ScopedPlTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedPlTex() { if (g && t) pl_tex_destroy(g, &t); }
+				ScopedPlTex(const ScopedPlTex&) = delete;
+				ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			};
+			ScopedPlTex readable{ gpu, pl_tex_create(gpu, &rp) };
+			Assert::IsNotNull(readable.t, L"readable copy");
 			pl_tex_blit_params bp{};
 			bp.src = tex;
-			bp.dst = readable;
+			bp.dst = readable.t;
 			pl_tex_blit(gpu, &bp);
 			std::vector<uint8_t> bytes(static_cast<size_t>(rp.w) * rp.h * tex->params.format->texel_size);
 			pl_tex_transfer_params d{};
-			d.tex = readable;
+			d.tex = readable.t;
 			d.ptr = bytes.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d), L"download");
-			pl_tex_destroy(gpu, &readable);
 			return bytes;
 		}
 

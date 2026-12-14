@@ -10,6 +10,11 @@
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/ProductGraph.h>
 #include <VP-V/core/SkeletonAcquire.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/modules/input/capture/CapturePayload.h>
+#include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/modules/input/capture/EarlyUploadHandoff.h>
+#include <VP-V/modules/input/capture/VpvTwoPlaneEncoding.h>
 #include <VP-V/modules/control/skeleton/gpu/GpuProductCost.h>
 #include <VP-V/modules/control/skeleton/gpu/OwnerGpuDevice.h>
 #include <VP-V/modules/control/skeleton/gpu/SkeletonGpuDispatcher.h>
@@ -62,6 +67,42 @@ namespace VideoProcessorTest
 			Assert::IsNotNull(t, L"cannot create the r16 texture");
 			return t;
 		}
+
+		struct ScopedPlTex
+		{
+			pl_gpu gpu = nullptr;
+			pl_tex tex = nullptr;
+			ScopedPlTex() = default;
+			ScopedPlTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+			ScopedPlTex(const ScopedPlTex&) = delete;
+			ScopedPlTex& operator=(const ScopedPlTex&) = delete;
+			ScopedPlTex(ScopedPlTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+			ScopedPlTex& operator=(ScopedPlTex&& o) noexcept
+			{
+				if (this != &o)
+				{
+					Reset();
+					gpu = o.gpu; tex = o.tex;
+					o.gpu = nullptr; o.tex = nullptr;
+				}
+				return *this;
+			}
+			void Reset()
+			{
+				if (gpu && tex) pl_tex_destroy(gpu, &tex);
+				tex = nullptr;
+			}
+			~ScopedPlTex() { Reset(); }
+		};
+
+		struct ScopedPlDispatch
+		{
+			pl_dispatch dispatch = nullptr;
+			explicit ScopedPlDispatch(pl_dispatch d = nullptr) : dispatch(d) {}
+			ScopedPlDispatch(const ScopedPlDispatch&) = delete;
+			ScopedPlDispatch& operator=(const ScopedPlDispatch&) = delete;
+			~ScopedPlDispatch() { if (dispatch) pl_dispatch_destroy(&dispatch); }
+		};
 
 		template <class T>
 		std::vector<T> Download(pl_gpu gpu, pl_tex tex, int comps)
@@ -223,15 +264,15 @@ namespace VideoProcessorTest
 			std::vector<uint16_t> codes(size_t(w) * h);
 			for (size_t i = 0; i < codes.size(); ++i)
 				codes[i] = uint16_t(i);   // 0..1023
-			pl_tex tap = ReadableR16(gpu, w, h);
+			ScopedPlTex tap(gpu, ReadableR16(gpu, w, h));
 			std::vector<uint16_t> scratch;
-			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap, ViewOf(codes, w, h, 1), 0, 2, scratch), L"band 0");
-			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap, ViewOf(codes, w, h, 1), 2, 4, scratch), L"band 1");
-			const std::vector<uint16_t> raw = Download<uint16_t>(gpu, tap, 1);
+			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap.tex, ViewOf(codes, w, h, 1), 0, 2, scratch), L"band 0");
+			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap.tex, ViewOf(codes, w, h, 1), 2, 4, scratch), L"band 1");
+			const std::vector<uint16_t> raw = Download<uint16_t>(gpu, tap.tex, 1);
 			for (size_t i = 0; i < raw.size(); ++i)
 				Assert::IsTrue(raw[i] == uint16_t(codes[i] << 6), L"tap = code << 6");
 
-			pl_tex out = nullptr;
+			ScopedPlTex out;
 			{
 				pl_tex_params tp{};
 				tp.w = w;
@@ -240,20 +281,19 @@ namespace VideoProcessorTest
 				tp.storable = true;
 				tp.sampleable = true;
 				tp.host_readable = true;
-				out = pl_tex_create(gpu, &tp);
+				out = ScopedPlTex(gpu, pl_tex_create(gpu, &tp));
 			}
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
-			Assert::IsTrue(Pass(dispatch,
+			Assert::IsNotNull(out.tex, L"cannot create RGBA32F output texture");
+			ScopedPlDispatch dispatch(pl_dispatch_create(gpu->log, gpu));
+			Assert::IsNotNull(dispatch.dispatch, L"cannot create pl_dispatch");
+			Assert::IsTrue(Pass(dispatch.dispatch,
 				"ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n"
 				"if (p.x >= 256 || p.y >= 4) return;\n"
 				"imageStore(t_dst, p, vec4(floor(texelFetch(t_src, p, 0).x * 65535.0 + 0.5) / 64.0, 0.0, 0.0, 1.0));\n",
-				tap, out, w, h), L"reader pass");
-			const std::vector<float> back = Download<float>(gpu, out, 4);
+				tap.tex, out.tex, w, h), L"reader pass");
+			const std::vector<float> back = Download<float>(gpu, out.tex, 4);
 			for (size_t i = 0; i < codes.size(); ++i)
 				Assert::IsTrue(back[i * 4] == float(codes[i]), L"the code comes back exactly");
-			pl_dispatch_destroy(&dispatch);
-			pl_tex_destroy(gpu, &out);
-			pl_tex_destroy(gpu, &tap);
 		}
 
 		// The extend pass equals RegionEvidence::ExtendPicture (mirror about the picture edge) texel for texel.
@@ -267,16 +307,17 @@ namespace VideoProcessorTest
 			pl_gpu gpu = fixture.Gpu();
 			const int w = 96, h = 64;
 			const std::vector<uint16_t> codes = Codes(w, h, 4242u);
-			pl_tex tap = ReadableR16(gpu, w, h);
-			pl_tex ext = ReadableR16(gpu, w, h);
+			ScopedPlTex tap(gpu, ReadableR16(gpu, w, h));
+			ScopedPlTex ext(gpu, ReadableR16(gpu, w, h));
 			std::vector<uint16_t> scratch;
-			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
-			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			Assert::IsTrue(VpLaneProducts::UploadTapRows(gpu, tap.tex, ViewOf(codes, w, h, 1), 0, uint32_t(h), scratch), L"upload");
+			ScopedPlDispatch dispatch(pl_dispatch_create(gpu->log, gpu));
+			Assert::IsNotNull(dispatch.dispatch, L"cannot create pl_dispatch");
 			const RegionEvidence::Rect rects[3] = { { 8, 6, 80, 50 }, { 0, 0, w, h }, { 0, 20, w, 30 } };
 			for (const RegionEvidence::Rect& r : rects)
 			{
-				Assert::IsTrue(VpLaneProducts::ExtendTap(dispatch, tap, ext, r), L"extend pass");
-				const std::vector<uint16_t> got = Download<uint16_t>(gpu, ext, 1);
+				Assert::IsTrue(VpLaneProducts::ExtendTap(dispatch.dispatch, tap.tex, ext.tex, r), L"extend pass");
+				const std::vector<uint16_t> got = Download<uint16_t>(gpu, ext.tex, 1);
 				GrainSplit::Plane y(w, h);
 				for (int yy = 0; yy < h; ++yy)
 					for (int x = 0; x < w; ++x)
@@ -287,9 +328,6 @@ namespace VideoProcessorTest
 						Assert::IsTrue(double(got[size_t(yy) * w + x] >> 6) == ref.at(x, yy) && (got[size_t(yy) * w + x] & 63) == 0,
 							L"extended = CPU ExtendPicture");
 			}
-			pl_dispatch_destroy(&dispatch);
-			pl_tex_destroy(gpu, &ext);
-			pl_tex_destroy(gpu, &tap);
 		}
 
 		// The product textures are exactly the declaration (ring + live); a size change defers the old set's release to
@@ -672,6 +710,8 @@ namespace VideoProcessorTest
 
 			for (const GrainSplit::Storage storage : { GrainSplit::Storage::Full, GrainSplit::Storage::Compact })
 			{
+				// TD-06: disp must outlive scope so scope.memo releases pinned GpuProductTextures before ~disp.
+				SkeletonGpuDispatcher disp(gpu, true);
 				struct HostScope
 				{
 					Vpv::Skeleton::OwnerGpuDevice ownerDev;
@@ -686,6 +726,20 @@ namespace VideoProcessorTest
 						Vpv::Capture::SourcePlanes::Forget(this);
 					}
 				} scope(gpu);
+				struct ScopedLaneUnbind
+				{
+					HostScope* s;
+					SkeletonGpuDispatcher* d;
+					pl_gpu g;
+					~ScopedLaneUnbind()
+					{
+						s->memo.UnbindLane(d);
+						s->memo.ReleaseGpuSpots();
+						d->FlushReleases();
+						d->Release();
+						pl_gpu_finish(g);
+					}
+				} laneUnbind{ &scope, &disp, gpu };
 
 				scope.memo.SetHost(&scope);
 				scope.memo.SetRenderThread(std::this_thread::get_id());
@@ -698,8 +752,6 @@ namespace VideoProcessorTest
 				Assert::IsTrue(scope.memo.RegisterOwnerFill(kP10gGrainLevel, AcquireForm::Gpu, GrainSplit::LevelGpu::kOwnerUnit,
 					GrainSplit::LevelGpu::MakeOwnerFill(GrainSplit::LevelGpu::ReserveBytes(d), scope.p10gCounters)) ==
 					SkeletonMemo::Registration::Registered);
-
-				SkeletonGpuDispatcher disp(gpu, true);
 				VpLaneProducts::GrainSplitKernel* grainKernel = new VpLaneProducts::GrainSplitKernel(storage);
 				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(grainKernel));
 				Setup s(d, storage == GrainSplit::Storage::Compact);
@@ -1315,6 +1367,18 @@ namespace VideoProcessorTest
 				AttachPlCache attachWarm(gpu, warmCache.cache);
 				Assert::AreEqual(0, pl_cache_objects(warmCache.cache), L"fresh pl_cache starts empty");
 
+				// TD-06: disp must outlive lane so lane.m_gpuDispatcher never dangles on throw.
+				SkeletonGpuDispatcher disp(gpu, true);
+				Assert::IsTrue(disp.Valid(), L"dispatcher created on test GPU");
+				auto* p10Kernel = new VpLaneProducts::GrainSplitKernel(GrainSplit::Storage::Compact);
+				auto* p11Kernel = new VpLaneProducts::RegionStatsKernel();
+				auto* p12Kernel = new VpLaneProducts::LightLevelKernel();
+				p11Kernel->BindHost(&fakeHost);
+				p12Kernel->SetFrameRate(50.0);
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p10Kernel));
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p11Kernel));
+				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p12Kernel));
+
 				VpIndicator::Indicator ind(1u, 16u);
 				uint64_t fakeClockUs = 100000u;
 				AnalysisLane lane(&ind, [&fakeClockUs]() { fakeClockUs += 100u; return fakeClockUs; });
@@ -1329,20 +1393,22 @@ namespace VideoProcessorTest
 						return in[0] != nullptr && VpLaneProducts::ComputeSourceStats(in[0], dims, dst, n);
 					});
 
-				SkeletonGpuDispatcher disp(gpu, true);
-				Assert::IsTrue(disp.Valid(), L"dispatcher created on test GPU");
-				auto* p10Kernel = new VpLaneProducts::GrainSplitKernel(GrainSplit::Storage::Compact);
-				auto* p11Kernel = new VpLaneProducts::RegionStatsKernel();
-				auto* p12Kernel = new VpLaneProducts::LightLevelKernel();
-				p11Kernel->BindHost(&fakeHost);
-				p12Kernel->SetFrameRate(50.0);
-				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p10Kernel));
-				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p11Kernel));
-				disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(p12Kernel));
-
 				lane.SetGpuDispatcher(&disp);
 				lane.SetGpuLiveDeferred(true);
 				disp.SetLane(&lane);
+				struct UnwireGuard
+				{
+					AnalysisLane* l;
+					SkeletonGpuDispatcher* d;
+					pl_gpu g;
+					~UnwireGuard()
+					{
+						l->SetGpuDispatcher(nullptr);
+						d->SetLane(nullptr);
+						d->Release();
+						pl_gpu_finish(g);
+					}
+				} unwireGuard{ &lane, &disp, gpu };
 
 				GraphSettings gs;
 				gs.dims = dims;
@@ -1907,13 +1973,32 @@ namespace VideoProcessorTest
 			pl_gpu gpu = fixture.Gpu();
 			Assert::IsNotNull(gpu, L"WARP pl_gpu must be valid");
 
+			constexpr int kW = 128, kH = 64;
+			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+
+			// TD-27: Real WARP R16 planes (seq 1..4) and real EarlyUpload slots for queued P13.
+			std::vector<ScopedPlTex> renderPlanes;
+			renderPlanes.reserve(4);
+			for (int i = 0; i < 4; ++i)
+			{
+				ScopedPlTex tex(gpu, ReadableR16(gpu, kW, kH));
+				pl_tex_transfer_params up{};
+				up.tex = tex.tex;
+				up.ptr = luma.data();
+				Assert::IsTrue(pl_tex_upload(gpu, &up), L"TD-27: upload R16 plane");
+				renderPlanes.push_back(std::move(tex));
+			}
+			EarlyUpload early;
+			Assert::IsTrue(early.Open(fixture.Device(), gpu, 4), L"TD-27: EarlyUpload::Open must succeed");
+
 			char dir[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, dir);
 			const std::string cfgPath = std::string(dir) + "vp-skeleton-warp-test06-" + std::to_string(GetCurrentProcessId()) + ".cfg";
-			{
+			auto writeCfg = [&](const char* tapSource) {
 				std::ofstream out(cfgPath, std::ios::binary | std::ios::trunc);
-				out << "[vpv.skeleton]\nanalysis_lane=on\nskeleton_gpu_gap=after_render\nlane_tap_source=auto\n";
-			}
+				out << "[vpv.skeleton]\nanalysis_lane=on\nskeleton_gpu_gap=after_render\nlane_tap_source=" << tapSource << "\n";
+			};
+			writeCfg("auto");
 			struct TempFileGuard { std::string path; ~TempFileGuard() { std::remove(path.c_str()); } } cfgGuard{ cfgPath };
 
 			struct WarpHost
@@ -1923,6 +2008,7 @@ namespace VideoProcessorTest
 				Vpv::Resync::HostBinding binding{ this, resync, resyncDrive };
 			} hostObj;
 			const void* host = &hostObj;
+			const int consumerOwner = 0;
 
 			uint64_t tickUs = 100000u;
 			Vpv::Skeleton::SkeletonModule sk(
@@ -1953,21 +2039,42 @@ namespace VideoProcessorTest
 			struct CleanupGuard
 			{
 				Vpv::Skeleton::SkeletonModule* sk;
+				Vpv::Resync::ResyncExtension* resync;
 				Vpv::Capture::SourcePlanesModule* planes;
+				EarlyUpload* early;
 				std::shared_ptr<Vpv::Capture::SourceRing> ring;
 				const void* host;
+				const void* owner;
 				~CleanupGuard()
 				{
+					sk->ClearExternalDemand(host, owner);
 					RE::LifecycleFacts rel;
 					rel.host = host;
 					rel.kind = RE::Lifecycle::GpuReleased;
 					planes->OnLifecycle(rel);
 					sk->OnLifecycle(rel);
-					if (ring) ring->SetWanted(false);
+					resync->OnLifecycle(rel);
+					VpFrameAnalysis::SourceFrameTap::UnregisterAll(host);
 					VpSkeleton::SourceRingFeeds::Unregister(host);
+					if (ring)
+					{
+						ring->SetWanted(false);
+						ring->ReleaseGraveyard();
+					}
 					Vpv::Capture::SourcePlanes::Forget(host);
+					if (early) early->Close();
+					VpSkeleton::VramUsers::Instance().ResetForTesting();
 				}
-			} cleanup{ &sk, &planes, ring, host };
+			} cleanup{ &sk, &resync, &planes, &early, ring, host, &consumerOwner };
+
+			// TD-27: Register kP10GrainSplit external consumer so SkeletonModule configures GPU P10 + P13 lookup.
+			{
+				VpSkeleton::ConsumerDecl decl;
+				decl.id = 9001u;
+				decl.name = "td27_p10_consumer";
+				VpSkeleton::AddConsume(decl, kP10GrainSplit);
+				sk.SetExternalDemand(host, &consumerOwner, { decl }, {});
+			}
 
 			{
 				RE::LifecycleFacts ra;
@@ -1987,8 +2094,42 @@ namespace VideoProcessorTest
 			Assert::IsTrue(planes.EnsureRegistered(&sk), L"TEST-06: SourcePlanesModule must register P13 fill");
 			Assert::IsTrue(sk.Active(host), L"TEST-06: SkeletonModule must be active");
 
-			constexpr int kW = 128, kH = 64;
-			std::vector<uint16_t> luma(size_t(kW) * kH, uint16_t(512u << 6));
+			// Pre-build queued EarlyUpload P010 entries for seq = 1..4.
+			const size_t p010RowBytes = size_t(kW) * sizeof(uint16_t);
+			std::vector<std::shared_ptr<EarlyUploadHandoff>> handoffs(4);
+			for (int i = 0; i < 4; ++i)
+			{
+				EarlyUpload::SlotHandle slot = early.Upload(luma.data(), p010RowBytes, kH);
+				Assert::IsTrue(slot != nullptr, L"TD-27: EarlyUpload::Upload must succeed");
+				auto h = std::make_shared<EarlyUploadHandoff>();
+				Assert::IsTrue(h->BeginUpload());
+				h->Finish(std::static_pointer_cast<void>(slot));
+				handoffs[size_t(i)] = std::move(h);
+			}
+
+			auto feedRing = [&](int64_t fromSeq) {
+				std::vector<VpSkeleton::AheadFrame> ahead;
+				for (int64_t s = fromSeq; s <= 4; ++s)
+				{
+					auto payload = std::make_shared<Vpv::Capture::PayloadExtension>();
+					payload->earlyHandoff = handoffs[size_t(s - 1)];
+					payload->rawEncoding = VideoFrameEncoding::P010;
+					payload->rawRowBytes = uint32_t(p010RowBytes);
+					payload->earlyHeight = kH;
+					payload->earlyUploadRows = kH;
+					payload->dvTunnelRaw = false;
+					payload->rawFullRange = false;
+					VpSkeleton::AheadFrame af;
+					af.seq = uint64_t(s);
+					af.width = kW;
+					af.height = kH;
+					af.extension = std::static_pointer_cast<void>(payload);
+					ahead.push_back(std::move(af));
+				}
+				if (!ahead.empty())
+					ring->Update(ahead.data(), ahead.size());
+			};
+
 			auto driveFrame = [&](int64_t seq) {
 				RE::IngressContext ic;
 				ic.host = host; ic.seq = seq; ic.queueGeneration = 1; ic.stateKey = 0x2000; ic.formatKey = 9;
@@ -2010,10 +2151,25 @@ namespace VideoProcessorTest
 				sk.OnFrame(beg);
 				planes.OnFrame(beg);
 
+				// Feed queued SourceRing entries once Begin has published the derived QueueWindow.
+				feedRing(seq);
+
+				pl_frame img{};
+				img.num_planes = 1;
+				img.planes[0].texture = renderPlanes[size_t((seq - 1) % 4)].tex;
+				img.planes[0].components = 1;
+				img.planes[0].component_mapping[0] = 0;
+				img.repr.sys = PL_COLOR_SYSTEM_BT_709;
+				img.repr.levels = PL_COLOR_LEVELS_LIMITED;
+				img.repr.bits.sample_depth = 16;
+				img.repr.bits.color_depth = 10;
+				img.repr.bits.bit_shift = 6;
+
 				RE::FrameContext ent;
 				ent.host = host; ent.phase = RE::FramePhase::Entrance; ent.seq = seq; ent.width = kW; ent.height = kH;
-				sk.OnFrame(ent);
+				ent.image = &img;
 				planes.OnFrame(ent);
+				sk.OnFrame(ent);
 
 				RE::FrameContext aft;
 				aft.host = host; aft.phase = RE::FramePhase::AfterRender; aft.seq = seq; aft.width = kW; aft.height = kH;
@@ -2035,6 +2191,22 @@ namespace VideoProcessorTest
 			Assert::IsTrue(memo->WouldAdmitAhead(kP13SourceRing, 4u),
 				L"TEST-06 / P1-08: queued ahead P13 seq=4 must be admitted without NotPlannedAhead");
 
+			// TD-27: Real queued-ahead P13 GPU acquire succeeds with non-null GPU resource.
+			{
+				const AcquireResult p13Ahead = memo->Acquire(kP13SourceRing, 3u, AcquireForm::Gpu);
+				const std::string cause = memo->LastCause(kP13SourceRing);
+				Assert::IsTrue(p13Ahead.Ok(),
+					(L"TD-27: queued P13 GPU acquire for seq=3 must succeed: " + std::wstring(cause.begin(), cause.end())).c_str());
+				Assert::IsNotNull(p13Ahead.gpu.resource, L"TD-27: queued P13 GPU acquire must return non-null GPU resource");
+			}
+
+			const SkeletonGpuDispatcher* disp = sk.GpuDispatcherFor(host);
+			Assert::IsNotNull(disp, L"TD-27: SkeletonModule must own a live SkeletonGpuDispatcher");
+			Assert::IsTrue(disp->Stats().p13TapHits > 0u,
+				L"TD-27: GPU P13 tap must actually execute (p13TapHits > 0)");
+			Assert::AreEqual(uint64_t(0), disp->Stats().cpuTapFallbacks,
+				L"TD-27: GPU P13 tap path must have zero CPU tap fallbacks");
+
 			std::vector<std::string> fallbacks;
 			RE::Context sc;
 			sc.host = host;
@@ -2042,6 +2214,210 @@ namespace VideoProcessorTest
 			for (const std::string& line : fallbacks)
 				Assert::IsTrue(line.find("not planned this far ahead") == std::string::npos,
 					L"TEST-06 / P1-08: after_render GPU gap must not emit NotPlannedAhead fallback");
+
+			std::string statusReply;
+			Assert::IsTrue(sk.OnCommand(sc, "skeleton", "status", statusReply), L"TD-27: skeleton status command must succeed");
+			Assert::IsTrue(statusReply.find("Skeleton tap source: gpu ") != std::string::npos
+				&& statusReply.find(", cpu 0") != std::string::npos,
+				L"TD-27: status must report Skeleton tap source: gpu >0, cpu 0");
+
+			// TD-27 negative control 1: seq beyond derived window is refused.
+			Assert::IsFalse(memo->WouldAdmitAhead(kP13SourceRing, 10u),
+				L"TD-27 negative control: seq=10 beyond derived window must not be admitted");
+
+			// TD-27 negative control 2: lane_tap_source=cpu suppresses GPU P13 tap (SkeletonModule.cpp:389).
+			writeCfg("cpu");
+			{
+				RE::LifecycleFacts sa;
+				sa.host = host;
+				sa.kind = RE::Lifecycle::SettingsApplied;
+				sk.OnLifecycle(sa);
+			}
+			driveFrame(3);
+			std::string cpuStatusReply;
+			Assert::IsTrue(sk.OnCommand(sc, "skeleton", "status", cpuStatusReply),
+				L"TD-27 negative control: skeleton status command must succeed after lane_tap_source=cpu");
+			Assert::IsTrue(cpuStatusReply.find("(lane_tap_source cpu)") != std::string::npos,
+				L"TD-27 negative control: lane_tap_source=cpu must suppress GPU P13 tap");
+		}
+
+		// GAP-14 (Part 1): Configure !allAllocated clears m_graphKey = 0 so retrying with identical
+		// Layout(), graph, settingsGen, and dims (identical computed graph key!) succeeds cleanly instead of short-circuiting.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap14ConfigureAllocationFailureRetriesCleanlyOnIdenticalGraph)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap14ConfigureAllocationFailureRetriesCleanlyOnIdenticalGraph)
+		{
+			class FlakyAllocKernel final : public VpLaneProducts::IProductKernel
+			{
+			public:
+				ProductId Product() const override { return kP10GrainSplit; }
+				ProductTexLayout Layout(Dims) const override
+				{
+					// Identical 2-term Full P10 layout across all Configure attempts:
+					// term 0 is 8x4 (shift=4), term 1 is 128x64 (shift=0) at Dims{128, 64}.
+					ProductTexLayout l;
+					TexTerm blocks;
+					blocks.shift = 4;
+					blocks.fmt = TexFormat::RGBA32F;
+					TexTerm split;
+					split.shift = 0;
+					split.fmt = TexFormat::RGBA32F;
+					l.terms.push_back(blocks);
+					l.terms.push_back(split);
+					return l;
+				}
+				uint32_t Steps(Dims) const override { return VpLaneProducts::kP10SplitterSteps; }
+				bool NeedsTap() const override { return true; }
+				bool Step(VpLaneProducts::KernelContext&, uint32_t) override { return true; }
+				void Release(pl_gpu) override {}
+			};
+
+			struct ScopedMaxTex2dDim
+			{
+				pl_gpu gpu = nullptr;
+				uint32_t saved = 0;
+				ScopedMaxTex2dDim(pl_gpu g, uint32_t tempMax)
+					: gpu(g), saved(g->limits.max_tex_2d_dim)
+				{
+					const_cast<pl_gpu_t*>(gpu)->limits.max_tex_2d_dim = tempMax;
+				}
+				~ScopedMaxTex2dDim()
+				{
+					if (gpu)
+						const_cast<pl_gpu_t*>(gpu)->limits.max_tex_2d_dim = saved;
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			SkeletonGpuDispatcher disp(fixture.Gpu(), true);
+			struct DispGuard { SkeletonGpuDispatcher& d; ~DispGuard() { d.Release(); } } dispGuard{ disp };
+			Assert::IsTrue(disp.Valid());
+
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new FlakyAllocKernel()));
+
+			Setup s(Dims{ 128, 64 });
+			const uint32_t settingsGen = 42u;
+
+			// Attempt 1: lower max_tex_2d_dim to 32 so term 0 (8x4) allocates and term 1 (128x64) fails pl_tex_create,
+			// keeping Layout() and Configure()'s computed graph key 100% identical across Attempt 1 and Attempt 2.
+			{
+				ScopedMaxTex2dDim capLimit(fixture.Gpu(), 32u);
+				Assert::IsFalse(disp.Configure(s.graph, s.reg, s.plan, s.dims, settingsGen),
+					L"GAP-14: partial texture allocation failure must fail Configure");
+			}
+			Assert::IsFalse(disp.LastError().empty(), L"GAP-14: failed Configure must populate LastError");
+			Assert::IsNull(disp.TexturesOf(kP10GrainSplit), L"GAP-14: failed Configure must leave TexturesOf null");
+			Assert::AreEqual<uint64_t>(0u, disp.Stats().allocations);
+
+			// Attempt 2: identical Layout(), graph, settingsGen, and dims (identical computed key!) succeeds once limit is restored.
+			Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, s.dims, settingsGen),
+				L"GAP-14: retry with identical graph key must rebuild and succeed cleanly");
+			Assert::IsTrue(disp.LastError().empty(), L"GAP-14: successful retry must clear LastError");
+			Assert::IsNotNull(disp.TexturesOf(kP10GrainSplit), L"GAP-14: successful retry must allocate product textures");
+			Assert::AreEqual<uint64_t>(1u, disp.Stats().allocations);
+
+			// Attempt 3: subsequent Configure with identical key and allAllocated == true short-circuits without reallocating.
+			Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, s.dims, settingsGen));
+			Assert::AreEqual<uint64_t>(1u, disp.Stats().allocations,
+				L"GAP-14: healthy repeat Configure with identical key must short-circuit");
+		}
+
+		// GAP-14 (Part 2): Dynamic-crop packed extendVariant ComputeOnce tracking (distinct rects -> 0 dups;
+		// identical packed extendVariant on same seq -> dupFrames > 0 negative control).
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap14DynamicCropPackedExtendVariantComputeOnceTracking)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap14DynamicCropPackedExtendVariantComputeOnceTracking)
+		{
+			struct ComputeOnceScope
+			{
+				bool prevEnabled = false;
+				ComputeOnceScope()
+				{
+					prevEnabled = ComputeOnce::Enabled();
+					ComputeOnce::Global().Reset();
+					ComputeOnce::SetEnabled(true);
+				}
+				~ComputeOnceScope()
+				{
+					ComputeOnce::Global().Reset();
+					ComputeOnce::SetEnabled(prevEnabled);
+				}
+			};
+
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
+			ComputeOnceScope coScope;
+			SkeletonGpuDispatcher disp(fixture.Gpu(), true);
+			struct DispGuard { SkeletonGpuDispatcher& d; ~DispGuard() { d.Release(); } } dispGuard{ disp };
+			Assert::IsTrue(disp.Valid());
+
+			disp.AddKernel(std::unique_ptr<VpLaneProducts::IProductKernel>(new CopyKernel()));
+			const Dims d{ 128, 64 };
+			Setup s(d);
+			Assert::IsTrue(disp.Configure(s.graph, s.reg, s.plan, d), L"GAP-14: Configure must succeed");
+
+			const std::vector<uint16_t> codes = Codes(int(d.width), int(d.height), 123u);
+			const SourceFrameView view = ViewOf(codes, int(d.width), int(d.height), 7);
+			const uint32_t steps = VpLaneProducts::StepsFor(kP10GrainSplit, d);
+
+			auto countExtendDups = []() -> uint64_t {
+				uint64_t dups = 0;
+				for (const ComputeOnce::UnitRow& row : ComputeOnce::Global().Rows())
+					if (row.unit == "lane_tap_extend")
+						dups += row.dupFrames;
+				return dups;
+			};
+
+			// Dispatch P10 on seq = 7 with crop rect A = {0, 8, 128, 56} via SourcePlanes::Offer (ResolveActivePictureRect).
+			const int cropHost = 0;
+			disp.BindHost(&cropHost);
+			struct CropHostGuard
+			{
+				const void* h;
+				~CropHostGuard() { Vpv::Capture::SourcePlanes::Forget(h); }
+			} cropHostGuard{ &cropHost };
+			ScopedPlTex cropPlaneTex(fixture.Gpu(), ReadableR16(fixture.Gpu(), int(d.width), int(d.height)));
+
+			Vpv::Capture::SourcePlaneSet sp;
+			sp.seq = 7;
+			sp.planes = 1;
+			sp.tex[0] = cropPlaneTex.tex;
+			sp.crop = { 0.0f, 8.0f, 128.0f, 56.0f };
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&cropHost, sp), L"GAP-14: Offer crop rect A");
+
+			const Node& p10Node = s.P10();
+			LaneJobContext jobA;
+			jobA.node = &p10Node;
+			jobA.seq = 7;
+			jobA.ringSlot = 0;
+			jobA.source = &view;
+			for (uint32_t i = 0; i < steps; ++i)
+				Assert::IsTrue(disp.Dispatch(jobA, i, steps), L"GAP-14: crop rect A chunk");
+
+			// Re-dispatch seq = 7 with updated crop rect B = {0, 12, 128, 52}.
+			sp.crop = { 0.0f, 12.0f, 128.0f, 52.0f };
+			Assert::IsTrue(Vpv::Capture::SourcePlanes::Offer(&cropHost, sp), L"GAP-14: Offer crop rect B");
+			LaneJobContext jobB = jobA;
+			for (uint32_t i = 0; i < steps; ++i)
+				Assert::IsTrue(disp.Dispatch(jobB, i, steps), L"GAP-14: crop rect B chunk");
+
+			Assert::AreEqual(uint64_t(2), disp.Stats().extends,
+				L"GAP-14: changing crop rect A -> B on seq=7 must execute 2 extend passes");
+			Assert::AreEqual(uint64_t(0), countExtendDups(),
+				L"GAP-14: distinct crop rects A and B must produce 0 ComputeOnce duplicate frames");
+
+			// Negative control: recording the identical packed extendVariant for rect B twice on seq=7 triggers dupFrames > 0.
+			const uint64_t extendVariantB =
+				(uint64_t(uint16_t(0)) << 48)
+				| (uint64_t(uint16_t(12)) << 32)
+				| (uint64_t(uint16_t(128)) << 16)
+				| uint64_t(uint16_t(52));
+			VPV_COMPUTE_ONCE_AT("lane_tap_extend", 7, extendVariantB);
+			Assert::IsTrue(countExtendDups() > 0,
+				L"GAP-14 negative control: duplicate packed extendVariant on seq=7 must trigger ComputeOnce dupFrames > 0");
 		}
 	};
 

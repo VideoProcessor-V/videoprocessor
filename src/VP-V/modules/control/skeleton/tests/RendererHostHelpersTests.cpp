@@ -9,6 +9,8 @@
 
 #include <VP-V/modules/control/skeleton/RendererHostHelpers.h>
 
+#include <cmath>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -191,6 +193,154 @@ namespace RendererHostHelpersTestsNs
 			Assert::IsFalse(Vpv::RendererHost::PresentCalibrationPattern(
 				adapter, nullptr, nullptr, nullptr, DXGI_FORMAT_R10G10B10A2_UNORM, true, nullptr, fallbacks));
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), fallbacks.Heading());
+		}
+
+		// GAP-13 (Part 1): 4-arg SetNlsActiveRange cross-axis sanitization & CopyNlsDynamicParams.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap13FourArgSetNlsActiveRangeAndCopyNlsDynamicParams)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap13FourArgSetNlsActiveRangeAndCopyNlsDynamicParams)
+		{
+			pl_var_data lo{}, hi{}, loCross{}, hiCross{}, stretch{}, hStretch{}, sampling{};
+			auto initPar = [](pl_hook_par& p, const char* name, pl_var_data* data) {
+				p.name = name;
+				p.type = PL_VAR_FLOAT;
+				p.data = data;
+			};
+			pl_hook_par dstPars[7] = {};
+			initPar(dstPars[0], "active_lo", &lo);
+			initPar(dstPars[1], "active_hi", &hi);
+			initPar(dstPars[2], "active_lo_cross", &loCross);
+			initPar(dstPars[3], "active_hi_cross", &hiCross);
+			initPar(dstPars[4], "stretch_ratio", &stretch);
+			initPar(dstPars[5], "horizontal_stretch", &hStretch);
+			initPar(dstPars[6], "sampling", &sampling);
+			pl_hook dstHook{};
+			dstHook.parameters = dstPars;
+			dstHook.num_parameters = 7;
+
+			// Valid primary and cross-axis bounds.
+			Vpv::RendererHost::SetNlsActiveRange(&dstHook, 0.1f, 0.9f, 0.125f, 0.875f);
+			Assert::AreEqual(0.1f, lo.f, 1e-6f);
+			Assert::AreEqual(0.9f, hi.f, 1e-6f);
+			Assert::AreEqual(0.125f, loCross.f, 1e-6f);
+			Assert::AreEqual(0.875f, hiCross.f, 1e-6f);
+
+			// NaN cross-axis resets cross to (0, 1) without clobbering valid primary bounds.
+			const float qnan = std::numeric_limits<float>::quiet_NaN();
+			Vpv::RendererHost::SetNlsActiveRange(&dstHook, 0.15f, 0.85f, qnan, 0.8f);
+			Assert::AreEqual(0.15f, lo.f, 1e-6f);
+			Assert::AreEqual(0.85f, hi.f, 1e-6f);
+			Assert::AreEqual(0.0f, loCross.f, 1e-6f);
+			Assert::AreEqual(1.0f, hiCross.f, 1e-6f);
+
+			// Inverted cross-axis (0.8, 0.2) resets cross to (0, 1) while preserving primary bounds.
+			Vpv::RendererHost::SetNlsActiveRange(&dstHook, 0.2f, 0.8f, 0.8f, 0.2f);
+			Assert::AreEqual(0.2f, lo.f, 1e-6f);
+			Assert::AreEqual(0.8f, hi.f, 1e-6f);
+			Assert::AreEqual(0.0f, loCross.f, 1e-6f);
+			Assert::AreEqual(1.0f, hiCross.f, 1e-6f);
+
+			// Inverted primary (0.9, 0.1) resets primary to (0, 1) while preserving valid cross bounds.
+			Vpv::RendererHost::SetNlsActiveRange(&dstHook, 0.9f, 0.1f, 0.25f, 0.75f);
+			Assert::AreEqual(0.0f, lo.f, 1e-6f);
+			Assert::AreEqual(1.0f, hi.f, 1e-6f);
+			Assert::AreEqual(0.25f, loCross.f, 1e-6f);
+			Assert::AreEqual(0.75f, hiCross.f, 1e-6f);
+
+			// Out-of-range values clamp to [0, 1].
+			Vpv::RendererHost::SetNlsActiveRange(&dstHook, -0.5f, 1.5f, -0.25f, 1.25f);
+			Assert::AreEqual(0.0f, lo.f, 1e-6f);
+			Assert::AreEqual(1.0f, hi.f, 1e-6f);
+			Assert::AreEqual(0.0f, loCross.f, 1e-6f);
+			Assert::AreEqual(1.0f, hiCross.f, 1e-6f);
+
+			// CopyNlsDynamicParams copies stretch_ratio & horizontal_stretch while preserving dst active_lo*/active_hi*/sampling.
+			lo.f = 0.1f; hi.f = 0.9f; loCross.f = 0.125f; hiCross.f = 0.875f;
+			stretch.f = 1.0f; hStretch.f = 0.0f; sampling.f = 1.0f;
+
+			pl_var_data sLo{}, sHi{}, sLoCross{}, sHiCross{}, sStretch{}, sHStretch{}, sSampling{};
+			sLo.f = 0.4f; sHi.f = 0.6f; sLoCross.f = 0.3f; sHiCross.f = 0.7f;
+			sStretch.f = 1.33f; sHStretch.f = 0.42f; sSampling.f = 0.0f;
+			pl_hook_par srcPars[7] = {};
+			initPar(srcPars[0], "active_lo", &sLo);
+			initPar(srcPars[1], "active_hi", &sHi);
+			initPar(srcPars[2], "active_lo_cross", &sLoCross);
+			initPar(srcPars[3], "active_hi_cross", &sHiCross);
+			initPar(srcPars[4], "stretch_ratio", &sStretch);
+			initPar(srcPars[5], "horizontal_stretch", &sHStretch);
+			initPar(srcPars[6], "sampling", &sSampling);
+			pl_hook srcHook{};
+			srcHook.parameters = srcPars;
+			srcHook.num_parameters = 7;
+
+			Vpv::RendererHost::CopyNlsDynamicParams(&srcHook, &dstHook);
+			Assert::AreEqual(1.33f, stretch.f, 1e-6f);
+			Assert::AreEqual(0.42f, hStretch.f, 1e-6f);
+			Assert::AreEqual(0.1f, lo.f, 1e-6f, L"CopyNlsDynamicParams must preserve dst active_lo");
+			Assert::AreEqual(0.9f, hi.f, 1e-6f, L"CopyNlsDynamicParams must preserve dst active_hi");
+			Assert::AreEqual(0.125f, loCross.f, 1e-6f, L"CopyNlsDynamicParams must preserve dst active_lo_cross");
+			Assert::AreEqual(0.875f, hiCross.f, 1e-6f, L"CopyNlsDynamicParams must preserve dst active_hi_cross");
+			Assert::AreEqual(1.0f, sampling.f, 1e-6f, L"CopyNlsDynamicParams must preserve dst sampling");
+		}
+
+		// GAP-13 (Part 2): StageVpNlsShaderSourceForWarmup & RestoreBillNlsShaderSource external reload preservation.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap13StageVpNlsShaderSourcePreservesExternalReload)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap13StageVpNlsShaderSourcePreservesExternalReload)
+		{
+			int hostToken = 0;
+			std::string billNlsShaderSource = "BILL_V1";
+			struct NlsCleanupGuard
+			{
+				const void* host;
+				std::string& billSrc;
+				~NlsCleanupGuard()
+				{
+					Vpv::RendererHost::RestoreBillNlsShaderSource(host, billSrc);
+					Vpv::RendererHost::ClearVpNlsSafeFit(host, nullptr, nullptr);
+				}
+			} cleanup{ &hostToken, billNlsShaderSource };
+
+			auto readMockShader = [](const std::string& name, std::string& source, std::string& resolvedPath, std::string&) -> bool {
+				if (name.find("vp_NLSPlus.glsl") == std::string::npos)
+					return false;
+				source = "//!HOOK OUTPUT\nvec4 hook() { return vec4(1.0); }\n";
+				resolvedPath = name;
+				return true;
+			};
+
+			ConfiguredShaderRule nlsRule;
+			nlsRule.filename = "shaders\\NLSPlus.glsl";
+			const std::map<std::string, std::string> fixedParams;
+			const CustomHookChain::TemplateValues templates;
+
+			// 1. Stage vp_NLSPlus over "BILL_V1", mutate externally to "EXTERNAL_RELOAD_V2",
+			//    and verify RestoreBillNlsShaderSource preserves "EXTERNAL_RELOAD_V2".
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&hostToken, billNlsShaderSource, nlsRule, fixedParams, templates, readMockShader);
+			Assert::IsTrue(billNlsShaderSource.find("HOOK OUTPUT") != std::string::npos,
+				L"StageVpNlsShaderSourceForWarmup must replace billNlsShaderSource with staged VP NLS source");
+
+			billNlsShaderSource = "EXTERNAL_RELOAD_V2";
+			Vpv::RendererHost::RestoreBillNlsShaderSource(&hostToken, billNlsShaderSource);
+			Assert::AreEqual(std::string("EXTERNAL_RELOAD_V2"), billNlsShaderSource,
+				L"RestoreBillNlsShaderSource must preserve an external Bill shader reload");
+
+			// 2. Stage over "BILL_V1", overwrite billNlsShaderSource externally with "BILL_V2" while staged,
+			//    re-stage, and verify subsequent RestoreBillNlsShaderSource yields "BILL_V2".
+			billNlsShaderSource = "BILL_V1";
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&hostToken, billNlsShaderSource, nlsRule, fixedParams, templates, readMockShader);
+			billNlsShaderSource = "BILL_V2";
+			Vpv::RendererHost::StageVpNlsShaderSourceForWarmup(
+				&hostToken, billNlsShaderSource, nlsRule, fixedParams, templates, readMockShader);
+			Assert::IsTrue(billNlsShaderSource.find("HOOK OUTPUT") != std::string::npos);
+
+			Vpv::RendererHost::RestoreBillNlsShaderSource(&hostToken, billNlsShaderSource);
+			Assert::AreEqual(std::string("BILL_V2"), billNlsShaderSource,
+				L"Re-staging over an externally updated Bill source must restore the updated BILL_V2");
 		}
 	};
 }

@@ -175,7 +175,20 @@ namespace VideoProcessorTest
 		{
 			TdV2::TdHostConnection& td;
 			WarpPlGpuScope& dev;
-			~ScopedTdHostTeardown() { td.Release(dev.Gpu()); }
+			const void* hostTag = nullptr;
+			~ScopedTdHostTeardown()
+			{
+				if (hostTag != nullptr)
+				{
+					VpvRenderer::Fields offCfg{};
+					TdV2::TdHostConnection::Frame offFrame{};
+					offFrame.settings = &offCfg;
+					offFrame.originalPathway = true;
+					offFrame.host = hostTag;
+					td.OnFrame(offFrame);
+				}
+				td.Release(dev.Gpu());
+			}
 		};
 
 		std::atomic<int> g_traceProbeCalls{ 0 };
@@ -548,14 +561,14 @@ namespace VideoProcessorTest
 		TEST_METHOD(EntranceOfferBPlanesPreservesChromaShiftsAndTdEpochInvalidatesRingKey)
 		{
 			int hostTag = 0;
+			// 1. SEAM-14: OfferBPlanes must preserve per-plane chroma siting shifts (shift_x / shift_y).
+			// Declare stack pl_tex_t locals BEFORE forgetGuard so ~ForgetPlanes() purges SourcePlanes while they are live.
+			pl_tex_t fakeY{}, fakeUv{};
 			struct ForgetPlanes
 			{
 				const void* h;
 				~ForgetPlanes() { Vpv::Capture::SourcePlanes::Forget(h); }
 			} forgetGuard{ &hostTag };
-
-			// 1. SEAM-14: OfferBPlanes must preserve per-plane chroma siting shifts (shift_x / shift_y).
-			pl_tex_t fakeY{}, fakeUv{};
 			fakeY.params.w = 1920; fakeY.params.h = 1080;
 			fakeUv.params.w = 960; fakeUv.params.h = 540;
 			pl_frame rawB{};
@@ -607,7 +620,7 @@ namespace VideoProcessorTest
 			DetailPulse::Module pulseMod;
 			TextureRestore::Module restoreMod;
 			TdV2::TdHostConnection tdHost;
-			ScopedTdHostTeardown tdGuard{ tdHost, dev };
+			ScopedTdHostTeardown tdGuard{ tdHost, dev, &hostTag };
 			PipelineSlots::Registry slots;
 			const bool entranceOnceOn = true;
 			const double factorOne = 1.0;
@@ -690,14 +703,8 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2, segHost.stageRuns,
 				L"SEAM-11: changed tdHost->EpochSignature() must invalidate RingKeyFor and recompute ProcessedA");
 
-			// Clean up TD demand & GPU objects.
-			tf.originalPathway = true;
-			tdHost.OnFrame(tf);
-			seg.ReleaseDevice(gpu);
-			segGuard.active = false;
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_dispatch_destroy(&dispatch);
-			dev.Destroy();
+			// Strict LIFO RAII teardown: ~segGuard() -> ~seg() -> ~tdGuard() (withdraws demand & td.Release(dev.Gpu())
+			// while dev.Gpu() is still live) -> ~tdHost() -> ~lumaGuard() -> ~dispatchGuard() -> ~dev().
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(PlanRoute4kPreflightsGpuAndSourcePlanesBeforeAdvertisingPostScalingFactor)
@@ -791,6 +798,133 @@ namespace VideoProcessorTest
 			segGuard.active = false;
 			pl_tex_destroy(gpu, &uvTex);
 			pl_tex_destroy(gpu, &yTex);
+			pl_dispatch_destroy(&dispatch);
+			dev.Destroy();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ProcessedAB3RingMissesOnFlippedKernelAndActivePictureWhenRebasing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ProcessedAB3RingMissesOnFlippedKernelAndActivePictureWhenRebasing)
+		{
+			WarpPlGpuScope dev;
+			if (!dev.Create())
+				Assert::Fail(L"WARP D3D11 device creation failed");
+			pl_gpu const gpu = dev.Gpu();
+			pl_dispatch dispatch = pl_dispatch_create(gpu->log, gpu);
+			ScopedPlDispatch dispatchGuard{ dispatch };
+			Assert::IsNotNull(dispatch);
+
+			const pl_fmt fmtY = pl_find_fmt(gpu, PL_FMT_UNORM, 1, 16, 16, PL_FMT_CAP_SAMPLEABLE);
+			Assert::IsNotNull(fmtY);
+			pl_tex_params tp{};
+			tp.w = 64; tp.h = 36; tp.format = fmtY; tp.sampleable = true;
+			pl_tex lumaTex = pl_tex_create(gpu, &tp);
+			ScopedPlTex lumaGuard{ gpu, lumaTex };
+			Assert::IsNotNull(lumaTex);
+
+			TestRoute4kHost segHost;
+			segHost.gpu = gpu;
+			segHost.dispatch = dispatch;
+
+			SourceRebase::Module rebaseMod;
+			VpDebander::Module debandMod;
+			DetailPulse::Module pulseMod;
+			TextureRestore::Module restoreMod;
+			PipelineSlots::Registry slots;
+			const bool entranceOnceOn = true;
+			double factorY = 0.5;
+			double factorX = 0.5;
+			const double factorOne = 1.0;
+			const double debandOff = 0.0;
+			const bool detailOff = false;
+			VpDebander::Params debandP{};
+			DetailPulse::Params pulseP{};
+			TextureRestore::Params restoreP{};
+			std::string pulseInactive, restoreInactive;
+			uint64_t pulseAhead = 0;
+
+			EntranceSegment::Bindings bind{};
+			bind.sourceRebase = &rebaseMod;
+			bind.debander = &debandMod;
+			bind.detailPulse = &pulseMod;
+			bind.textureRestore = &restoreMod;
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnceOn;
+			bind.rebaseFactor = &factorY;
+			bind.rebaseFactorX = &factorX;
+			bind.rebaseFromFactor = &factorOne;
+			bind.rebaseFromFactorX = &factorOne;
+			bind.debandThreshold = &debandOff;
+			bind.vpDebandParams = &debandP;
+			bind.detailPulseParams = &pulseP;
+			bind.textureRestoreParams = &restoreP;
+			bind.detailPulseRuns = &detailOff;
+			bind.textureRestoreRuns = &detailOff;
+			bind.detailPulseInactive = &pulseInactive;
+			bind.textureRestoreInactive = &restoreInactive;
+			bind.detailPulseAheadSequence = &pulseAhead;
+
+			EntranceSegment::Segment seg(segHost, bind);
+			ScopedEntranceSegDevice segGuard{ seg, gpu };
+
+			pl_frame src{};
+			src.num_planes = 1;
+			src.planes[0].texture = lumaTex;
+			src.planes[0].components = 1;
+			src.planes[0].component_mapping[0] = PL_CHANNEL_Y;
+			src.crop = { 0.0f, 0.0f, 64.0f, 36.0f };
+			src.repr.sys = PL_COLOR_SYSTEM_BT_709;
+			src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+			src.repr.bits.sample_depth = 16;
+			src.repr.bits.color_depth = 10;
+			src.repr.bits.bit_shift = 6;
+
+			// Rebasing active (factor = 0.5): initial call populates B3 ring; identical call hits.
+			seg.SetActivePicture({ 0.0f, 4.0f, 64.0f, 32.0f });
+			const EntranceSegment::OwnedEntrance* first = seg.ProcessedA(src, 60u, 61u, &src);
+			Assert::IsNotNull(first);
+			Assert::AreEqual(1, segHost.stageRuns);
+
+			const EntranceSegment::OwnedEntrance* hit = seg.ProcessedA(src, 60u, 61u, &src);
+			Assert::IsTrue(hit == first);
+			Assert::AreEqual(1, segHost.stageRuns, L"unchanged frame hits B3 ring");
+
+			// Mutating planes[0].flipped misses B3 ring.
+			pl_frame flippedSrc = src;
+			flippedSrc.planes[0].flipped = true;
+			Assert::IsNotNull(seg.ProcessedA(flippedSrc, 60u, 61u, &flippedSrc));
+			Assert::AreEqual(2, segHost.stageRuns, L"GAP-11: planes[0].flipped change must miss B3 ring");
+
+			// Mutating SourceRebase kernel misses B3 ring.
+			rebaseMod.SetKernel(rebaseMod.Kernel() + 1);
+			Assert::IsNotNull(seg.ProcessedA(src, 60u, 61u, &src));
+			Assert::AreEqual(3, segHost.stageRuns, L"GAP-11: SetKernel change must miss B3 ring");
+
+			// Mutating SetActivePicture while rebaseFactor == 0.5 MUST miss B3 ring (RingKeyFor rebaseActivePicturePx mix).
+			seg.SetActivePicture({ 0.0f, 8.0f, 64.0f, 28.0f });
+			Assert::IsNotNull(seg.ProcessedA(src, 60u, 61u, &src));
+			Assert::AreEqual(4, segHost.stageRuns,
+				L"GAP-11: SetActivePicture change while rebasing (factor=0.5) must miss B3 ring");
+
+			// Negative control: when rebaseFactor == 1.0 (not rebasing), SetActivePicture keeps a B3 ring hit.
+			factorY = 1.0;
+			factorX = 1.0;
+			seg.PlanRoute4k("always_4k", "hermite", "hermite", 0.0, 1,
+				64, 36, { 0.0f, 0.0f, 128.0f, 72.0f }, 128, 72, false, { 0.0f, 0.0f, 64.0f, 36.0f });
+			seg.SetActivePicture({ 0.0f, 4.0f, 64.0f, 32.0f });
+			const EntranceSegment::OwnedEntrance* noRebase1 = seg.ProcessedA(src, 70u, 71u, &src);
+			Assert::IsNotNull(noRebase1);
+			const int runsAt70 = segHost.stageRuns;
+			seg.SetActivePicture({ 0.0f, 8.0f, 64.0f, 28.0f });
+			const EntranceSegment::OwnedEntrance* noRebase2 = seg.ProcessedA(src, 70u, 71u, &src);
+			Assert::IsTrue(noRebase2 == noRebase1);
+			Assert::AreEqual(runsAt70, segHost.stageRuns,
+				L"GAP-11 negative control: SetActivePicture change when rebaseFactor==1.0 must keep B3 ring hit");
+
+			seg.ReleaseDevice(gpu);
+			segGuard.active = false;
+			pl_tex_destroy(gpu, &lumaTex);
 			pl_dispatch_destroy(&dispatch);
 			dev.Destroy();
 		}

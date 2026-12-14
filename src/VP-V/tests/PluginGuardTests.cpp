@@ -10,6 +10,9 @@
 
 #include <VP-V/abi/VpvAbi.h>
 #include <VP-V/abi/VpvActivityToastInterface.h>
+#include <VP-V/abi/VpvHdr10PlusInterface.h>
+#include <VP-V/abi/VpvHdrVetoSceneInterface.h>
+#include <VP-V/modules/control/diagnostics/ActivityToastGpuHooks.h>
 #include <VP-V/abi/VpvAttachGate.h>
 #include <VP-V/abi/VpvInterfaces.h>
 #include <VP-V/abi/VpvPluginGuard.h>
@@ -539,6 +542,302 @@ namespace PluginGuardTestsNs
 					L"VP-V pathway applies deband_vp from sibling vpv.cfg");
 				Assert::AreEqual(std::string("conventional"), SettingsTestSupport::DescribeValue(vpvDump, "sourceGeometryDetect"),
 					L"VP-V pathway applies source_geometry_detect from sibling vpv.cfg");
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OuterAbiBridgeExposesExtendedIidsAndMonotonicHostInstanceIdWhenAttached)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OuterAbiBridgeExposesExtendedIidsAndMonotonicHostInstanceIdWhenAttached)
+		{
+			HMODULE testModule = nullptr;
+			Assert::IsTrue(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				reinterpret_cast<LPCWSTR>(&Matching), &testModule) != FALSE);
+			wchar_t modulePath[MAX_PATH] = {};
+			GetModuleFileNameW(testModule, modulePath, MAX_PATH);
+			const std::wstring fullPath(modulePath);
+			const std::wstring root = fullPath.substr(0, fullPath.find_last_of(L"\\/"));
+			wchar_t tempDir[MAX_PATH] = {};
+			Assert::IsTrue(GetTempPathW(MAX_PATH, tempDir) != 0, L"GetTempPathW failed");
+
+			static std::atomic<uint64_t> s_gap09Seq{ 0 };
+			const std::wstring pluginPath = SettingsTestSupport::ResolveBesideOrParentW(root,
+				std::wstring(OptionalRendererLayout::DirectoryName(false)) + L"\\" + OptionalRendererLayout::PluginFileName(false));
+			const std::wstring pluginDir = pluginPath.substr(0, pluginPath.find_last_of(L"\\/"));
+			const std::wstring probePath = std::wstring(tempDir) + L"vp-gap09-probe-" +
+				std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++s_gap09Seq) + L".dll";
+
+			struct ProbeGuard
+			{
+				HMODULE plugin = nullptr;
+				DLL_DIRECTORY_COOKIE dirCookie = nullptr;
+				std::wstring tempFile;
+				~ProbeGuard()
+				{
+					if (plugin) FreeLibrary(plugin);
+					if (dirCookie) RemoveDllDirectory(dirCookie);
+					if (!tempFile.empty()) DeleteFileW(tempFile.c_str());
+				}
+			} guard;
+			guard.tempFile = probePath;
+			Assert::IsTrue(CopyFileW(pluginPath.c_str(), probePath.c_str(), FALSE) != FALSE,
+				L"Build Release renderer DLL before this test");
+			guard.dirCookie = AddDllDirectory(pluginDir.c_str());
+			Assert::IsNotNull(guard.dirCookie);
+			guard.plugin = LoadLibraryExW(probePath.c_str(), nullptr,
+				LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+			Assert::IsNotNull(guard.plugin);
+
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(guard.plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(guard.plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			const auto attachFn = reinterpret_cast<Vpv::VpvAttachFn>(
+				GetProcAddress(guard.plugin, Vpv::kVpvAttachExport));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr && attachFn != nullptr);
+
+			struct RendGuard
+			{
+				IVideoRenderer* r = nullptr;
+				VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+				~RendGuard() { if (r && destroy) destroy(r); }
+			};
+
+			NoopRendererCallback callback;
+
+			// Negative control: unattached renderer blocks all 3 extended outer LibplaceboAbiBridge IIDs.
+			{
+				RendGuard unattached{ createFn(&callback, 1, nullptr, nullptr, true, 4,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, "", nullptr), destroyFn };
+				Assert::IsNotNull(unattached.r);
+				Assert::IsNull(Vpv::QueryExtension(unattached.r, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid),
+					L"unattached renderer must not expose kHostInstanceIdIid");
+				Assert::IsNull(Vpv::QueryExtension(unattached.r, Vpv::IVpvHdrVetoScene::Iid()),
+					L"unattached renderer must not expose IVpvHdrVetoScene");
+				Assert::IsNull(Vpv::QueryExtension(unattached.r, Vpv::IVpvHdr10PlusSideData::Iid()),
+					L"unattached renderer must not expose IVpvHdr10PlusSideData");
+			}
+
+			// Positive case: after attach, two concurrently live attached renderers expose all 3 IIDs
+			// and report strictly monotonic hostInstanceId (0 < id1 < id2).
+			Assert::IsTrue(attachFn(Vpv::kVpvExtensionAbi));
+			RendGuard r1{ createFn(&callback, 2, nullptr, nullptr, true, 4,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, "", nullptr), destroyFn };
+			RendGuard r2{ createFn(&callback, 3, nullptr, nullptr, true, 4,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, "", nullptr), destroyFn };
+			Assert::IsNotNull(r1.r);
+			Assert::IsNotNull(r2.r);
+
+			auto* idExt1 = static_cast<Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId*>(
+				Vpv::QueryExtension(r1.r, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid));
+			auto* idExt2 = static_cast<Vpv::Diagnostics::ActivityToastGpu::IHostInstanceId*>(
+				Vpv::QueryExtension(r2.r, Vpv::Diagnostics::ActivityToastGpu::kHostInstanceIdIid));
+			Assert::IsNotNull(idExt1, L"attached r1 must expose kHostInstanceIdIid");
+			Assert::IsNotNull(idExt2, L"attached r2 must expose kHostInstanceIdIid");
+			Assert::IsNotNull(Vpv::QueryExtension(r1.r, Vpv::IVpvHdrVetoScene::Iid()), L"attached r1 must expose IVpvHdrVetoScene");
+			Assert::IsNotNull(Vpv::QueryExtension(r2.r, Vpv::IVpvHdrVetoScene::Iid()), L"attached r2 must expose IVpvHdrVetoScene");
+			Assert::IsNotNull(Vpv::QueryExtension(r1.r, Vpv::IVpvHdr10PlusSideData::Iid()), L"attached r1 must expose IVpvHdr10PlusSideData");
+			Assert::IsNotNull(Vpv::QueryExtension(r2.r, Vpv::IVpvHdr10PlusSideData::Iid()), L"attached r2 must expose IVpvHdr10PlusSideData");
+
+			const uint64_t id1 = idExt1->GetHostInstanceId();
+			const uint64_t id2 = idExt2->GetHostInstanceId();
+			Assert::IsTrue(id1 > 0 && id2 > id1, L"GAP-09: hostInstanceId must be strictly monotonic (0 < id1 < id2)");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InInstancePathwayRoundTripRestoresBillStateOnOriginalAndReengagesVpv)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InInstancePathwayRoundTripRestoresBillStateOnOriginalAndReengagesVpv)
+		{
+			struct PathwayLatchGuard
+			{
+				PathwayLatchGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				~PathwayLatchGuard() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+			} pathwayGuard;
+
+			const std::string billHost =
+				"[general]\n"
+				"persist_profile_selection: false\n"
+				"[vprenderer.Default]\n"
+				"quality: high\n"
+				"chroma_upscaler: bicubic\n"
+				"dithering: blue_noise\n"
+				"deband: on\n"
+				"deband_strength: light\n"
+				"[queue.Normal]\n"
+				"target_frames: 3\n";
+			const std::string sharedVpvSettings =
+				"[vprenderer.Default]\n"
+				"chroma_upscaler: catmull_rom\n"
+				"dithering: error_diffusion_floyd_steinberg\n"
+				"deband_vp: on\n"
+				"deband_grain: off\n"
+				"source_geometry_detect: conventional\n"
+				"[queue.Normal]\n"
+				"low_latency_path: on\n"
+				"target_latency_ms: 250\n";
+
+			const std::string vpvSidecarOff = "[vpv]\npipeline_original_pathway: off\n" + sharedVpvSettings;
+			const std::string vpvSidecarOn = "[vpv]\npipeline_original_pathway: on\n" + sharedVpvSettings;
+
+			SettingsTestSupport::ScopedSplitConfigDir roundTripCfg("vp-gap04-roundtrip", billHost, vpvSidecarOff);
+
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				SettingsTestSupport::Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			HMODULE plugin = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			struct DllGuard { HMODULE m; ~DllGuard() { if (m) FreeLibrary(m); } } dllGuard{ plugin };
+			Assert::IsNotNull(plugin, L"Build VideoProcessorVPRenderer.dll before this test");
+
+			std::string reason;
+			Assert::IsTrue(Vpv::PluginGuard::CheckAndAttach(plugin, reason),
+				std::wstring(reason.begin(), reason.end()).c_str());
+
+			const auto createFn = reinterpret_cast<VideoProcessorLibplaceboCreateRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_CREATE_EXPORT));
+			const auto destroyFn = reinterpret_cast<VideoProcessorLibplaceboDestroyRendererFn>(
+				GetProcAddress(plugin, VP_LIBPLACEBO_DESTROY_EXPORT));
+			using DumpExport = int(__cdecl*)(const char*, char*, int);
+			const auto dumpFn = reinterpret_cast<DumpExport>(
+				GetProcAddress(plugin, "VideoProcessorLibplaceboSettingsDumpForTest"));
+			Assert::IsTrue(createFn != nullptr && destroyFn != nullptr && dumpFn != nullptr);
+
+			auto loadSnapshot = [](const std::string& hostPath) -> std::shared_ptr<const UnifiedProfileRuntime::Snapshot> {
+				ConfigFile cfg;
+				Assert::IsTrue(cfg.Load(hostPath, ConfigFile::ReadPolicy::Fresh));
+				UnifiedProfileRuntime::Runtime runtime;
+				std::string err;
+				Assert::IsTrue(runtime.Initialize(cfg, {}, err), std::wstring(err.begin(), err.end()).c_str());
+				const auto snap = runtime.GetSnapshot();
+				Assert::IsTrue(static_cast<bool>(snap));
+				return snap;
+			};
+
+			auto dumpSettings = [&](const std::string& hostPath) -> std::string {
+				std::vector<char> buf(1 << 20);
+				const int n = dumpFn(hostPath.c_str(), buf.data(), static_cast<int>(buf.size()));
+				Assert::IsTrue(n > 0, L"SettingsDumpForTest must succeed");
+				std::string out(buf.data());
+				out.erase(std::remove(out.begin(), out.end(), '\r'), out.end());
+				return out;
+			};
+
+			VideoStateComPtr validState = new VideoState();
+			validState->valid = true;
+			validState->displayMode = std::make_shared<DisplayMode>(1920, 1080, false, 24000, 1001);
+			validState->videoFrameEncoding = VideoFrameEncoding::BGRA_8BIT;
+			validState->eotf = EOTF::SDR;
+			validState->colorspace = ColorSpace::REC_709;
+			NoopRendererCallback callback;
+
+			struct RendGuard
+			{
+				IVideoRenderer* r = nullptr;
+				VideoProcessorLibplaceboDestroyRendererFn destroy = nullptr;
+				~RendGuard() { if (r && destroy) destroy(r); }
+			};
+
+			// Single live IVideoRenderer* across VP-V -> Original -> VP-V round-trip without destroying it.
+			Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown);
+			RendGuard singleRend{ createFn(&callback, 20, nullptr, nullptr, true, 4,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, roundTripCfg.hostPath.c_str(), nullptr), destroyFn };
+			Assert::IsNotNull(singleRend.r);
+			Assert::IsTrue(singleRend.r->OnVideoState(validState));
+			singleRend.r->Build();
+
+			auto* ledExt = Vpv::Query<Vpv::IVpvLed>(singleRend.r);
+			auto* statusExt = Vpv::Query<Vpv::IVpvStatus>(singleRend.r);
+			Assert::IsNotNull(ledExt);
+			Assert::IsNotNull(statusExt);
+
+			// Phase 1: VP-V pathway active with VP-V overrides applied.
+			{
+				const auto vpvSnap1 = loadSnapshot(roundTripCfg.hostPath);
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(singleRend.r->ApplyApplicationState(*vpvSnap1, activeState, restart, live));
+				const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*vpvSnap1);
+				Assert::IsFalse(adv.originalPathway);
+				Assert::IsTrue(adv.queue.lowLatencyPath);
+				Assert::AreEqual(250, adv.queue.targetLatencyMs);
+
+				const std::string dump1 = dumpSettings(roundTripCfg.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump1, "pipelineOriginalPathway"));
+				Assert::AreEqual(std::string("catmull_rom"), SettingsTestSupport::DescribeValue(dump1, "chromaUpscaler"),
+					L"GAP-04 Phase 1: VP-V chroma_upscaler override active");
+				Assert::AreEqual(std::string("error_diffusion_floyd_steinberg"), SettingsTestSupport::DescribeValue(dump1, "dithering"),
+					L"GAP-04 Phase 1: VP-V dithering override active");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump1, "debandVp"));
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump1, "debandGrain"));
+				Assert::AreEqual(std::string("conventional"), SettingsTestSupport::DescribeValue(dump1, "sourceGeometryDetect"));
+			}
+
+			// Phase 2: Switch SAME instance in-place to Original pathway -> verifies Bill parameter restoration.
+			{
+				SettingsTestSupport::WriteExplicitSplitConfigFiles(roundTripCfg.hostPath, billHost, vpvSidecarOn);
+				const auto origSnap = loadSnapshot(roundTripCfg.hostPath);
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(singleRend.r->ApplyApplicationState(*origSnap, activeState, restart, live));
+
+				Vpv::StringSink ledStatus;
+				Assert::IsTrue(ledExt->Status(ledStatus));
+				Assert::AreEqual(std::string("off"), ledStatus.text,
+					L"GAP-04 Phase 2: in-instance switch to Original must force IVpvLed::Status to off");
+
+				Vpv::StringSink fallbacksStatus;
+				Assert::IsTrue(statusExt->GetFallbacksStatus(fallbacksStatus));
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), fallbacksStatus.text,
+					L"GAP-04 Phase 2: Original switch must keep GeometrySafeFit and NativeReadback fallbacks cleared");
+
+				const auto adv = Vpv::ProfileQueueAdvice::ForSnapshot(*origSnap);
+				Assert::IsTrue(adv.originalPathway);
+				Assert::IsFalse(adv.queue.lowLatencyPath);
+				Assert::AreEqual(0, adv.queue.targetLatencyMs);
+
+				const std::string dump2 = dumpSettings(roundTripCfg.hostPath);
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump2, "pipelineOriginalPathway"),
+					L"GAP-04 Phase 2: pipelineOriginalPathway latched on");
+				Assert::AreEqual(std::string("bicubic"), SettingsTestSupport::DescribeValue(dump2, "chromaUpscaler"),
+					L"GAP-04 Phase 2: preOverrideBillChromaUpscaler ('bicubic') restored on Original");
+				Assert::AreEqual(std::string("blue_noise"), SettingsTestSupport::DescribeValue(dump2, "dithering"),
+					L"GAP-04 Phase 2: Bill dithering ('blue_noise') restored on Original");
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump2, "deband"), // AutoToggle::ON == 1 in SettingsDumpForTest
+					L"GAP-04 Phase 2: Bill deband setting preserved on Original");
+				Assert::AreEqual(std::string("light"), SettingsTestSupport::DescribeValue(dump2, "debandStrength"),
+					L"GAP-04 Phase 2: Bill deband_strength preserved on Original");
+				Assert::AreEqual(std::string("1"), SettingsTestSupport::DescribeValue(dump2, "debandGrain"),
+					L"GAP-04 Phase 2: Bill deband grain restored on Original");
+				Assert::AreEqual(std::string("off"), SettingsTestSupport::DescribeValue(dump2, "debandVp"),
+					L"GAP-04 Phase 2: VP-V deband forced off on Original");
+				Assert::AreEqual(std::string("all"), SettingsTestSupport::DescribeValue(dump2, "sourceGeometryDetect"),
+					L"GAP-04 Phase 2: source_geometry_detect reset to Bill default on Original");
+			}
+
+			// Phase 3: Switch SAME instance back to VP-V pathway -> verifies VP-V overrides and queue advice re-engage.
+			{
+				SettingsTestSupport::WriteExplicitSplitConfigFiles(roundTripCfg.hostPath, billHost, vpvSidecarOff);
+				const auto vpvSnap3 = loadSnapshot(roundTripCfg.hostPath);
+				CString activeState;
+				bool restart = false, live = false;
+				Assert::IsTrue(singleRend.r->ApplyApplicationState(*vpvSnap3, activeState, restart, live));
+				Assert::IsNotNull(Vpv::QueryExtension(singleRend.r, Vpv::IVpvStatus::Iid()));
+				Assert::IsNotNull(Vpv::Query<Vpv::IVpvModules>(singleRend.r));
+
+				const auto adv3 = Vpv::ProfileQueueAdvice::ForSnapshot(*vpvSnap3);
+				Assert::IsFalse(adv3.originalPathway);
+				Assert::IsTrue(adv3.queue.lowLatencyPath);
+				Assert::AreEqual(250, adv3.queue.targetLatencyMs);
+
+				const std::string dump3 = dumpSettings(roundTripCfg.hostPath);
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump3, "pipelineOriginalPathway"),
+					L"GAP-04 Phase 3: VP-V pathway re-engaged");
+				Assert::AreEqual(std::string("catmull_rom"), SettingsTestSupport::DescribeValue(dump3, "chromaUpscaler"),
+					L"GAP-04 Phase 3: VP-V chroma_upscaler re-engaged");
+				Assert::AreEqual(std::string("error_diffusion_floyd_steinberg"), SettingsTestSupport::DescribeValue(dump3, "dithering"),
+					L"GAP-04 Phase 3: VP-V dithering re-engaged");
+				Assert::AreEqual(std::string("on"), SettingsTestSupport::DescribeValue(dump3, "debandVp"));
+				Assert::AreEqual(std::string("0"), SettingsTestSupport::DescribeValue(dump3, "debandGrain"));
+				Assert::AreEqual(std::string("conventional"), SettingsTestSupport::DescribeValue(dump3, "sourceGeometryDetect"));
 			}
 		}
 	};

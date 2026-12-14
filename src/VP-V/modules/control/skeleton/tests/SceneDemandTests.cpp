@@ -247,6 +247,18 @@ namespace SceneDemandTestsNs
 		~HubScope() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); }
 	};
 
+	struct ClearSceneDemand
+	{
+		const void* host = nullptr;
+		explicit ClearSceneDemand(const void* h) : host(h) {}
+		~ClearSceneDemand()
+		{
+			if (host != nullptr)
+				HdrInference::SyncSceneDemand(host, false);
+			HdrInference::SyncSceneDemand(nullptr, false);
+		}
+	};
+
 	// A recording IExternalDemand: every (host, owner) entry as declared, the calls counted, the erasure count scripted.
 	struct RecordingDemand : Vpv::Skeleton::IExternalDemand
 	{
@@ -708,9 +720,11 @@ namespace VideoProcessorTest
 		// store is off, CutOf misses and GridHistCut decides (identical signatures: no cut). Negative control: running=false -> that.
 		TEST_METHOD(HdrSyncRaisesTheStoreAndTheVetoReadsU7)
 		{
+			HdrInference::SyncSceneDemand(nullptr, false);
 			{
 				Rig rig;
 				HubScope hub(rig.Demand());
+				ClearSceneDemand clearHdr(rig.Host());
 				VpFrameAnalysis::Host frameHost;
 				frameHost.Owner(rig.Host()).Configure(false);
 				rig.Start();
@@ -726,6 +740,7 @@ namespace VideoProcessorTest
 			{
 				Rig rig;
 				HubScope hub(rig.Demand());
+				ClearSceneDemand clearHdr(rig.Host());
 				VpFrameAnalysis::Host frameHost;
 				frameHost.Owner(rig.Host()).Configure(false);
 				rig.Start();
@@ -750,9 +765,11 @@ namespace VideoProcessorTest
 		// Old behaviour: no entries. Negative control: running=false first declares nothing.
 		TEST_METHOD(EachConsumerSyncDeclaresItsOwnIdAndReason)
 		{
+			HdrInference::SyncSceneDemand(nullptr, false);
 			RecordingDemand rec;
 			HubScope hub(&rec);
 			int host = 0;
+			ClearSceneDemand clearHdr(&host);
 			SourceResolutionMonitor::Monitor mon;
 			VpMotion::VectorEngine engine;
 			mon.SyncSceneDemand(&host, false);
@@ -788,8 +805,10 @@ namespace VideoProcessorTest
 		// Sync entries, no line. Negative control: before any Sync, no "(demand:" line.
 		TEST_METHOD(ThreeConsumersShareOneRaiseNamedOnCtrlIWithoutDuplicates)
 		{
+			HdrInference::SyncSceneDemand(nullptr, false);
 			Rig rig;
 			HubScope hub(rig.Demand());
+			ClearSceneDemand clearHdr(rig.Host());
 			VpFrameAnalysis::Host frameHost;
 			frameHost.Owner(rig.Host()).Configure(false);
 			rig.Start();

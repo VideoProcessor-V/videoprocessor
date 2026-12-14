@@ -295,6 +295,53 @@ namespace LogSizeGuardTestsNs
 		return count;
 	}
 
+	// TD-09: RAII guards ensuring FakeLog handles and producer/checker threads are always
+	// cleanly closed and joined before ~TempFolderGuard() runs, even on Assert::* throws.
+	struct ScopedFakeLogClose
+	{
+		std::shared_ptr<FakeLog> log;
+		~ScopedFakeLogClose()
+		{
+			if (log)
+				log->Close();
+		}
+	};
+
+	struct ScopedProducerPool
+	{
+		std::shared_ptr<std::atomic<bool>> stop;
+		std::vector<std::thread> threads;
+		explicit ScopedProducerPool(std::shared_ptr<std::atomic<bool>> s) : stop(std::move(s)) {}
+		ScopedProducerPool(const ScopedProducerPool&) = delete;
+		ScopedProducerPool& operator=(const ScopedProducerPool&) = delete;
+		void StopAndJoin()
+		{
+			if (stop)
+				stop->store(true);
+			for (std::thread& t : threads)
+			{
+				if (t.joinable())
+					t.join();
+			}
+		}
+		~ScopedProducerPool() { StopAndJoin(); }
+	};
+
+	struct ScopedCheckerThread
+	{
+		std::thread thread;
+		ScopedCheckerThread() = default;
+		explicit ScopedCheckerThread(std::thread t) : thread(std::move(t)) {}
+		ScopedCheckerThread(const ScopedCheckerThread&) = delete;
+		ScopedCheckerThread& operator=(const ScopedCheckerThread&) = delete;
+		void Join()
+		{
+			if (thread.joinable())
+				thread.join();
+		}
+		~ScopedCheckerThread() { Join(); }
+	};
+
 	TEST_CLASS(LogSizeGuardTests)
 	{
 	public:
@@ -304,6 +351,7 @@ namespace LogSizeGuardTestsNs
 			TempFolderGuard folderGuard("below");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			log->OpenExisting();
 			FillPast(log, "seed", 512);
 			const std::string before = ReadAll(log->path);
@@ -329,6 +377,7 @@ namespace LogSizeGuardTestsNs
 			TempFolderGuard folderGuard("above");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			const std::string archive = log->path + ".0";
 			{
 				std::ofstream previous(archive, std::ios::binary);
@@ -382,9 +431,11 @@ namespace LogSizeGuardTestsNs
 		// vp.log (directly or re-logged with the switch prefix), or counted as dropped. No deadlock.
 		TEST_METHOD(ProducersDuringTheSwitchAreKeptOrCounted)
 		{
+			// Strict LIFO RAII order: folderGuard (4th) <- logClose (3rd) <- producers (2nd) <- checker (1st).
 			TempFolderGuard folderGuard("producers");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			log->shutdownPauseMs = 30;
 			log->OpenExisting();
 			FillPast(log, "seed", 8192);
@@ -393,39 +444,44 @@ namespace LogSizeGuardTestsNs
 			const size_t lineCap = 400000;
 			std::shared_ptr<std::atomic<bool>> stop = std::make_shared<std::atomic<bool>>(false);
 			std::shared_ptr<std::vector<size_t>> produced = std::make_shared<std::vector<size_t>>(producerCount, 0);
-			std::vector<std::thread> producers;
-			for (int index = 0; index < producerCount; ++index)
+			LogSizeGuardResult result{};
 			{
-				producers.emplace_back([log, stop, produced, index, lineCap]()
+				ScopedProducerPool producers(stop);
+				for (int index = 0; index < producerCount; ++index)
 				{
-					size_t line = 0;
-					while (!stop->load() && line < lineCap)
+					producers.threads.emplace_back([log, stop, produced, index, lineCap]()
 					{
-						log->Produce("p" + std::to_string(index) + "-" + std::to_string(line));
-						++line;
-					}
-					(*produced)[index] = line;
-				});
-			}
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+						size_t line = 0;
+						while (!stop->load() && line < lineCap)
+						{
+							log->Produce("p" + std::to_string(index) + "-" + std::to_string(line));
+							++line;
+						}
+						(*produced)[index] = line;
+					});
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-			std::shared_ptr<std::promise<LogSizeGuardResult>> done = std::make_shared<std::promise<LogSizeGuardResult>>();
-			std::future<LogSizeGuardResult> pending = done->get_future();
-			std::thread checker([log, done]() { done->set_value(log->guard.Check(MakeOps(log), 4096)); });
-			if (pending.wait_for(std::chrono::seconds(20)) != std::future_status::ready)
-			{
+				std::shared_ptr<std::promise<LogSizeGuardResult>> done = std::make_shared<std::promise<LogSizeGuardResult>>();
+				std::future<LogSizeGuardResult> pending = done->get_future();
+				ScopedCheckerThread checker(std::thread([log, done]()
+				{
+					try
+					{
+						done->set_value(log->guard.Check(MakeOps(log), 4096));
+					}
+					catch (...)
+					{
+						done->set_exception(std::current_exception());
+					}
+				}));
+				const bool ready = pending.wait_for(std::chrono::seconds(20)) == std::future_status::ready;
 				stop->store(true);
-				checker.detach();
-				for (std::thread& producer : producers)
-					producer.detach();
-				Assert::Fail(L"LogSizeGuard::Check did not return within 20 s with producers running (deadlock)");
+				checker.Join();
+				producers.StopAndJoin();
+				Assert::IsTrue(ready, L"LogSizeGuard::Check did not return within 20 s with producers running (deadlock)");
+				result = pending.get();
 			}
-			checker.join();
-			const LogSizeGuardResult result = pending.get();
-			std::this_thread::sleep_for(std::chrono::milliseconds(20));
-			stop->store(true);
-			for (std::thread& producer : producers)
-				producer.join();
 			log->Close();
 
 			Assert::IsTrue(result.rolled);
@@ -470,7 +526,19 @@ namespace LogSizeGuardTestsNs
 				}
 			}
 			Assert::AreEqual(std::string(kSessionHeader), fresh.front());
-			RemoveFolder(folder);
+
+			// TD-09 negative control: zero concurrent producers -> keptDuringSwitch + droppedDuringSwitch == 0.
+			{
+				TempFolderGuard quietFolder("producers-quiet");
+				std::shared_ptr<FakeLog> quietLog = MakeLog(quietFolder.path);
+				ScopedFakeLogClose quietClose{ quietLog };
+				quietLog->OpenExisting();
+				FillPast(quietLog, "quiet", 8192);
+				const LogSizeGuardResult quietRes = quietLog->guard.Check(MakeOps(quietLog), 4096);
+				Assert::IsTrue(quietRes.rolled);
+				Assert::AreEqual<size_t>(0, quietRes.keptDuringSwitch + quietRes.droppedDuringSwitch,
+					L"negative control: with zero concurrent writes, switch kept/dropped counts must be 0");
+			}
 		}
 
 		// (d) Negative control: with the guard disabled the log keeps growing past the threshold.
@@ -479,6 +547,7 @@ namespace LogSizeGuardTestsNs
 			TempFolderGuard folderGuard("disabled");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			log->guard.SetEnabled(false);
 			log->OpenExisting();
 			FillPast(log, "seed", 4096);
@@ -506,6 +575,7 @@ namespace LogSizeGuardTestsNs
 			TempFolderGuard folderGuard("original");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			log->guard.SetOriginalPathway(true);
 			log->OpenExisting();
 			FillPast(log, "seed", 4096);
@@ -557,6 +627,7 @@ namespace LogSizeGuardTestsNs
 			TempFolderGuard folderGuard("locked");
 			const std::string& folder = folderGuard.path;
 			std::shared_ptr<FakeLog> log = MakeLog(folder);
+			ScopedFakeLogClose logClose{ log };
 			const std::string firstPart = Vpv::Diagnostics::LogRolloverPartPath(log->path, 1);
 			{
 				std::ofstream older(firstPart, std::ios::binary);
@@ -607,20 +678,57 @@ namespace LogSizeGuardTestsNs
 
 		TEST_METHOD(SkipsRolloverWhenWriterIsAlreadyInactive)
 		{
+			// TD-32: exercise the real Win32 Vpv::Diagnostics::IsLogFileOpenForWrite probe (no mock lambda).
+			// (a) Same-input active-writer negative control: open write handle -> IsLogFileOpenForWrite == true & rolls over.
+			{
+				TempFolderGuard activeFolder("active-writer");
+				std::shared_ptr<FakeLog> activeLog = MakeLog(activeFolder.path);
+				ScopedFakeLogClose activeClose{ activeLog };
+				activeLog->OpenExisting();
+				FillPast(activeLog, "active", 4096);
+				activeLog->Close();
+
+				// Direct Win32 GENERIC_WRITE handle probe.
+				{
+					HandleGuard writerHandle(CreateFileA(activeLog->path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+						nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+					Assert::IsTrue(writerHandle.handle != INVALID_HANDLE_VALUE,
+						L"TD-32: must open GENERIC_WRITE handle on test log file");
+					Assert::IsTrue(Vpv::Diagnostics::IsLogFileOpenForWrite(activeLog->path),
+						L"TD-32: IsLogFileOpenForWrite must return true while GENERIC_WRITE handle is open");
+				}
+				Assert::IsFalse(Vpv::Diagnostics::IsLogFileOpenForWrite(activeLog->path),
+					L"TD-32: IsLogFileOpenForWrite must return false once write handle is closed");
+
+				// Re-open through FakeLog so Check() observes active writer and rolls cleanly after Shutdown().
+				activeLog->OpenExisting();
+				Assert::IsTrue(Vpv::Diagnostics::IsLogFileOpenForWrite(activeLog->path),
+					L"TD-32: active FakeLog stream must report IsLogFileOpenForWrite == true");
+				LogSizeGuardOps activeOps = MakeOps(activeLog);
+				activeOps.writerActive = &Vpv::Diagnostics::IsLogFileOpenForWrite;
+				const LogSizeGuardResult activeRes = activeLog->guard.Check(activeOps, 1024);
+				Assert::IsTrue(activeRes.rolled, L"TD-32 negative control: active writer must roll over");
+				Assert::IsFalse(activeRes.skipped, L"TD-32 negative control: active writer must not skip");
+			}
+
+			// (b) Inactive writer on >1024-byte file: all write handles closed -> IsLogFileOpenForWrite == false & skips.
 			TempFolderGuard folderGuard("inactive");
 			std::shared_ptr<FakeLog> log = MakeLog(folderGuard.path);
+			ScopedFakeLogClose logClose{ log };
 			log->OpenExisting();
 			FillPast(log, "shutdown", 4096);
+			log->Close();
+			Assert::IsFalse(Vpv::Diagnostics::IsLogFileOpenForWrite(log->path),
+				L"TD-32: closed log file must report IsLogFileOpenForWrite == false");
 
 			LogSizeGuardOps ops = MakeOps(log);
-			ops.writerActive = [](const std::string&) { return false; };
+			ops.writerActive = &Vpv::Diagnostics::IsLogFileOpenForWrite;
 
 			const LogSizeGuardResult result = log->guard.Check(ops, 1024);
 			Assert::IsTrue(result.skipped, L"must skip rollover when writer is no longer active");
 			Assert::IsFalse(result.rolled);
 			Assert::AreEqual(0, log->Shutdowns(), L"must not call Shutdown after logger closed");
 			Assert::AreEqual(0, log->Initializations(), L"must not resurrect DebugLog writer thread");
-			log->Close();
 		}
 	};
 

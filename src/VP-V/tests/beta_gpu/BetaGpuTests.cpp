@@ -94,6 +94,74 @@ namespace
 		Check(!BetaRequireFootage(), report + ": " + why + " (VP_TEST_REQUIRE_FOOTAGE=1 or VP_TEST_REQUIRE_ALL=1: a missing clip fails)");
 	}
 
+	struct ScopedTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedTex() = default;
+		ScopedTex(pl_gpu g, pl_tex t) : gpu(g), tex(t) {}
+		~ScopedTex() { Reset(); }
+		ScopedTex(const ScopedTex&) = delete;
+		ScopedTex& operator=(const ScopedTex&) = delete;
+		ScopedTex(ScopedTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+		ScopedTex& operator=(ScopedTex&& o) noexcept
+		{
+			if (this != &o) { Reset(); gpu = o.gpu; tex = o.tex; o.gpu = nullptr; o.tex = nullptr; }
+			return *this;
+		}
+		void Reset(pl_gpu g = nullptr, pl_tex t = nullptr)
+		{
+			if (gpu && tex) pl_tex_destroy(gpu, &tex);
+			gpu = g;
+			tex = t;
+		}
+		pl_tex Get() const { return tex; }
+		explicit operator bool() const { return tex != nullptr; }
+	};
+
+	struct ScopedAdaptiveRelease
+	{
+		AdaptiveDownscale::Module* mod = nullptr;
+		explicit ScopedAdaptiveRelease(AdaptiveDownscale::Module* m) : mod(m) {}
+		~ScopedAdaptiveRelease() { if (mod) mod->Release(); }
+		ScopedAdaptiveRelease(const ScopedAdaptiveRelease&) = delete;
+		ScopedAdaptiveRelease& operator=(const ScopedAdaptiveRelease&) = delete;
+	};
+
+	struct ScopedExtendedRangeRelease
+	{
+		ExtendedRange::Hooks* hooks = nullptr;
+		explicit ScopedExtendedRangeRelease(ExtendedRange::Hooks* h) : hooks(h) {}
+		~ScopedExtendedRangeRelease() { if (hooks) hooks->Release(); }
+		ScopedExtendedRangeRelease(const ScopedExtendedRangeRelease&) = delete;
+		ScopedExtendedRangeRelease& operator=(const ScopedExtendedRangeRelease&) = delete;
+	};
+
+	struct ScopedEnvVar
+	{
+		std::string name;
+		std::string previous;
+		ScopedEnvVar(const char* envName, const char* newValue) : name(envName ? envName : "")
+		{
+			if (!name.empty())
+			{
+				char* v = nullptr;
+				size_t n = 0;
+				if (_dupenv_s(&v, &n, name.c_str()) == 0 && v)
+					previous = v;
+				std::free(v);
+				_putenv_s(name.c_str(), newValue ? newValue : "");
+			}
+		}
+		~ScopedEnvVar()
+		{
+			if (!name.empty())
+				_putenv_s(name.c_str(), previous.c_str());
+		}
+		ScopedEnvVar(const ScopedEnvVar&) = delete;
+		ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+	};
+
 	class Gpu
 	{
 	public:
@@ -172,16 +240,16 @@ namespace
 			sp.format = sourceFormat;
 			sp.sampleable = true;
 			sp.initial_data = texels.data();
-			pl_tex source = pl_tex_create(gpu, &sp);
+			ScopedTex source(gpu, pl_tex_create(gpu, &sp));
 			pl_tex_params tp{};
 			tp.w = tp.h = 2;
 			tp.format = targetFormat;
 			tp.renderable = true;
 			tp.host_readable = true;
-			pl_tex target = pl_tex_create(gpu, &tp);
+			ScopedTex target(gpu, pl_tex_create(gpu, &tp));
 			Check(source && target, "texture creation failed");
-			pl_frame image = Frame(source);
-			pl_frame output = Frame(target);
+			pl_frame image = Frame(source.Get());
+			pl_frame output = Frame(target.Get());
 			output.repr.levels = levels;
 			output.repr.bits.sample_depth = 10;
 			output.repr.bits.color_depth = colorDepth;
@@ -195,11 +263,9 @@ namespace
 			pl_gpu_finish(gpu);
 			uint32_t pixels[4] = {};
 			pl_tex_transfer_params download{};
-			download.tex = target;
+			download.tex = target.Get();
 			download.ptr = pixels;
 			Check(pl_tex_download(gpu, &download), "download failed");
-			pl_tex_destroy(gpu, &source);
-			pl_tex_destroy(gpu, &target);
 			return { static_cast<int>(pixels[0] & 1023u), static_cast<int>((pixels[0] >> 10) & 1023u),
 				static_cast<int>((pixels[0] >> 20) & 1023u) };
 		}
@@ -1889,7 +1955,7 @@ void RunBetaMatcherTiming()
 					st = en + 1;
 				}
 			}
-			_putenv_s("VP_TEST_SEARCH_PROFILE", skips.c_str());
+			ScopedEnvVar searchProfileGuard("VP_TEST_SEARCH_PROFILE", skips.c_str());
 			Dejudder::MotionWarp m(gpu.Log(), g, vs);
 			uint64_t seq = 0;
 			int slot = 0;
@@ -1921,7 +1987,6 @@ void RunBetaMatcherTiming()
 			results[vi].gpu.push_back(sum);
 			m.SetPassTiming(false);
 		}
-	_putenv_s("VP_TEST_SEARCH_PROFILE", "");
 	auto median = [](std::vector<double> v)
 	{
 		std::sort(v.begin(), v.end());
@@ -2387,15 +2452,18 @@ void RunBetaOptionQuality()
 		p.sampleable = true; p.host_writable = true;
 		return pl_tex_create(g, &p);
 	};
-	pl_tex luma = plane(w, h, 1), chroma = plane(w / 2, h / 2, 2);
+	ScopedTex lumaGuard(g, plane(w, h, 1)), chromaGuard(g, plane(w / 2, h / 2, 2));
 	pl_tex_params tp{};
 	tp.w = ow; tp.h = oh;
 	tp.format = pl_find_fmt(g, PL_FMT_UNORM, 4, 16, 16, static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE));
 	tp.renderable = true; tp.host_readable = true;
-	pl_tex target = pl_tex_create(g, &tp);
+	ScopedTex targetGuard(g, pl_tex_create(g, &tp));
+	pl_tex luma = lumaGuard.Get(), chroma = chromaGuard.Get(), target = targetGuard.Get();
 	Check(luma && chroma && target, "quality: textures");
 	auto ssim = Load(g, "SSimDownscaler.glsl", {}, ow, oh);
 	AdaptiveDownscale::Module modules[2];
+	ScopedAdaptiveRelease modulesGuard0(&modules[0]);
+	ScopedAdaptiveRelease modulesGuard1(&modules[1]);
 	AdaptiveDownscale::Settings settings[2];
 	settings[1].faithfulOrtho = true;
 	for (auto& s : settings) s.grainMap = false;   // the scalar grain measure (no matcher here)
@@ -2647,9 +2715,6 @@ void RunBetaOptionQuality()
 		<< "  chroma lanczos vs polar (same blend): mean " << (chromaCount > 0 ? chromaSum / chromaCount : 0.0)
 		<< ", p99 " << (chromaDiffs.empty() ? 0.0 : chromaDiffs[chromaDiffs.size() * 99 / 100])
 		<< ", max " << (chromaDiffs.empty() ? 0.0 : chromaDiffs.back()) << " codes\n";
-	pl_tex_destroy(g, &luma);
-	pl_tex_destroy(g, &chroma);
-	pl_tex_destroy(g, &target);
 }
 
 // The de-judder's benefit on real footage (owner 2026-10-13, for judging a
@@ -3177,6 +3242,24 @@ struct ScenarioTimingRecord
 	std::map<std::string, double> passPerSourceFrame;     // GPU ms per source frame, all its refreshes
 };
 static std::vector<ScenarioTimingRecord>* g_scenarioSink = nullptr;
+
+namespace
+{
+	struct ScopedScenarioSink
+	{
+		std::vector<ScenarioTimingRecord>* previous = nullptr;
+		explicit ScopedScenarioSink(std::vector<ScenarioTimingRecord>* sink) : previous(g_scenarioSink)
+		{
+			g_scenarioSink = sink;
+		}
+		~ScopedScenarioSink()
+		{
+			g_scenarioSink = previous;
+		}
+		ScopedScenarioSink(const ScopedScenarioSink&) = delete;
+		ScopedScenarioSink& operator=(const ScopedScenarioSink&) = delete;
+	};
+}
 
 // The motion corpus and its failure map (owner 2026-10-13; docs/VP-stage11b-
 // learned-candidates.md section 2, synthetic part): scenes rendered from an
@@ -6640,7 +6723,8 @@ void RunBetaScenarioTiming()
 	tp.w = ow; tp.h = oh;
 	tp.format = pl_find_fmt(g, PL_FMT_UNORM, 4, 10, 0, PL_FMT_CAP_RENDERABLE);
 	tp.renderable = true;
-	pl_tex targetTex = pl_tex_create(g, &tp);
+	ScopedTex targetTexGuard(g, pl_tex_create(g, &tp));
+	pl_tex targetTex = targetTexGuard.Get();
 	Check(targetTex != nullptr, "scenario: no target");
 
 	struct Source
@@ -6828,7 +6912,10 @@ void RunBetaScenarioTiming()
 	{
 		const int w = src.w, h = src.h;
 		const bool down = w > ow;
-		pl_tex luma[2] = { plane(w, h, 1), plane(w, h, 1) }, chroma[2] = { plane(w / 2, h / 2, 2), plane(w / 2, h / 2, 2) };
+		ScopedTex lumaGuard[2] = { ScopedTex(g, plane(w, h, 1)), ScopedTex(g, plane(w, h, 1)) };
+		ScopedTex chromaGuard[2] = { ScopedTex(g, plane(w / 2, h / 2, 2)), ScopedTex(g, plane(w / 2, h / 2, 2)) };
+		pl_tex luma[2] = { lumaGuard[0].Get(), lumaGuard[1].Get() };
+		pl_tex chroma[2] = { chromaGuard[0].Get(), chromaGuard[1].Get() };
 		Check(luma[0] && luma[1] && chroma[0] && chroma[1], "scenario: planes");
 		// The matcher as VP's default (dejudder_low_res: all); VP_TEST_LOWRES=
 		// off | search | all.
@@ -6844,6 +6931,9 @@ void RunBetaScenarioTiming()
 		Dejudder::MotionWarp warp(gpu.Log(), g, matcherSettings);
 		warp.SetPassTiming(matcherPasses);
 		AdaptiveDownscale::Module adaptive;
+		ScopedAdaptiveRelease adaptiveGuard(&adaptive);
+		ExtendedRange::Hooks extended;
+		ScopedExtendedRangeRelease extendedGuard(&extended);
 		AdaptiveDownscale::Settings adaptiveSettings;
 		adaptiveSettings.faithfulOrtho = adaptiveOrtho;
 		OcclusionMask::Hook mask;
@@ -6957,7 +7047,6 @@ void RunBetaScenarioTiming()
 				params.info_callback = CollectPass;
 				params.info_priv = &times;
 				std::vector<const pl_hook*> list;
-				ExtendedRange::Hooks extended;
 				const char* kind = "new frame";
 				const bool isExtra = r > 0 && extras && cache.Texture(static_cast<uint64_t>(f)) != nullptr;
 				pl_tex vectors = nullptr;
@@ -7176,10 +7265,7 @@ void RunBetaScenarioTiming()
 					record.passPerSourceFrame[pass.first] += pass.second / std::max(1, sourceFrames);
 			g_scenarioSink->push_back(std::move(record));
 		}
-		for (pl_tex* t : { &luma[0], &luma[1], &chroma[0], &chroma[1] })
-			pl_tex_destroy(g, t);
 	}
-	pl_tex_destroy(g, &targetTex);
 }
 
 // The timing gate (owner 2026-10-13): every component and combination
@@ -7359,22 +7445,22 @@ void RunBetaTimingGate()
 	for (const Combo& c : combos)
 	{
 		std::vector<ScenarioTimingRecord> sink;
-		g_scenarioSink = &sink;
-		_putenv_s("VP_TEST_LOWRES", c.lowRes.c_str());
-		_putenv_s("VP_TEST_AHEAD", c.ahead ? "1" : "0");
-		_putenv_s("VP_TEST_CHROMA", c.chroma.empty() ? "" : c.chroma.c_str());
-		_putenv_s("VP_TEST_SCENARIO_HDR", c.hdr && !c.clip ? "1" : "0");
-		_putenv_s("VP_TEST_SCENARIO_CLIP_ONLY", c.clip ? "1" : "0");
-		_putenv_s("VP_TEST_CLIP_24P", c.clip ? "1" : "0");
-		_putenv_s("VP_TEST_CLIP_HDR", c.clip && c.hdr ? "1" : "0");
-		_putenv_s("VP_TEST_CLIP", c.clip ? (c.hdr ? clipPq : clip).c_str() : "");
-		std::cout << "== timing gate: " << c.name << "\n";
-		RunBetaScenarioTiming();
-		g_scenarioSink = nullptr;
+		{
+			ScopedScenarioSink sinkGuard(&sink);
+			ScopedEnvVar envLowRes("VP_TEST_LOWRES", c.lowRes.c_str());
+			ScopedEnvVar envAhead("VP_TEST_AHEAD", c.ahead ? "1" : "0");
+			ScopedEnvVar envChroma("VP_TEST_CHROMA", c.chroma.empty() ? "" : c.chroma.c_str());
+			ScopedEnvVar envScenarioHdr("VP_TEST_SCENARIO_HDR", c.hdr && !c.clip ? "1" : "0");
+			ScopedEnvVar envClipOnly("VP_TEST_SCENARIO_CLIP_ONLY", c.clip ? "1" : "0");
+			ScopedEnvVar envClip24p("VP_TEST_CLIP_24P", c.clip ? "1" : "0");
+			ScopedEnvVar envClipHdr("VP_TEST_CLIP_HDR", c.clip && c.hdr ? "1" : "0");
+			ScopedEnvVar envClip("VP_TEST_CLIP", c.clip ? (c.hdr ? clipPq : clip).c_str() : "");
+			std::cout << "== timing gate: " << c.name << "\n";
+			RunBetaScenarioTiming();
+		}
 		for (ScenarioTimingRecord& r : sink)
 			results.push_back({ c.name, c.lowRes == "off" ? "full" : "half", std::move(r) });
 	}
-	_putenv_s("VP_TEST_CLIP", clip.c_str());
 
 	// The checks: "[half:|full:]<series>.<p99|max|mean> = ms" and
 	// "[half:|full:]pass:<name part>.mean = ms" (GPU per source frame, all its

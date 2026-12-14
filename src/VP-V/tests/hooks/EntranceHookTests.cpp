@@ -316,14 +316,74 @@ namespace EntranceHookTest
 		// Drive stats), and the moved body in CoreSegments.inl stays a pure move (no pathway check of its own).
 		TEST_METHOD(TheAfterRenderReportsAreGuardedAtTheCallSiteAndTheBodyIsAPureMove)
 		{
+			auto stripCppComments = [](const std::string& src) -> std::string {
+				std::string out;
+				out.reserve(src.size());
+				size_t i = 0;
+				const size_t n = src.size();
+				while (i < n)
+				{
+					if (src[i] == '"' || src[i] == '\'')
+					{
+						const char q = src[i];
+						out.push_back(src[i++]);
+						while (i < n)
+						{
+							out.push_back(src[i]);
+							if (src[i] == '\\' && i + 1 < n) { out.push_back(src[++i]); ++i; continue; }
+							if (src[i++] == q) break;
+						}
+					}
+					else if (src[i] == '/' && i + 1 < n && src[i + 1] == '/')
+					{
+						i += 2;
+						while (i < n && src[i] != '\n') ++i;
+					}
+					else if (src[i] == '/' && i + 1 < n && src[i + 1] == '*')
+					{
+						i += 2;
+						while (i + 1 < n && !(src[i] == '*' && src[i + 1] == '/'))
+						{
+							if (src[i] == '\n') out.push_back('\n');
+							++i;
+						}
+						if (i + 1 < n) i += 2;
+					}
+					else
+					{
+						out.push_back(src[i++]);
+					}
+				}
+				return out;
+			};
+			auto reportBlockLeftRender = [&](const std::string& source) -> bool {
+				const std::string stripped = stripCppComments(source);
+				const std::string call = "VpvHostAccess::AfterRender(*this,";
+				const size_t site = stripped.find(call);
+				if (site == std::string::npos) return false;
+				const size_t windowStart = site > 3000 ? (site - 3000) : 0;
+				const size_t errPos = stripped.find("pl_renderer_get_errors(renderer)", windowStart);
+				return errPos == std::string::npos || errPos > site;
+			};
+			// Negative control (TD-57): a < 3000-byte file with an unmoved report block above AfterRender must fail the check,
+			// while a commented-out occurrence must be ignored.
+			Assert::IsFalse(reportBlockLeftRender(
+				"void Draw() { auto e = pl_renderer_get_errors(renderer); VpvHostAccess::AfterRender(*this, 1); }"),
+				L"TD-57 negative control: unmoved pl_renderer_get_errors above AfterRender in <3000-byte text must be detected");
+			Assert::IsTrue(reportBlockLeftRender(
+				"void Draw() { /* pl_renderer_get_errors(renderer) */ // pl_renderer_get_errors(renderer)\nVpvHostAccess::AfterRender(*this, 1); }"),
+				L"TD-57 control: commented-out pl_renderer_get_errors must be stripped");
+
 			const std::string text = ReadText(RepositoryRoot() + "\\src\\VideoProcessor-Lib\\vprenderer\\LibplaceboVideoRenderer.cpp");
 			Assert::IsFalse(text.empty(), L"the renderer source");
+			const std::string stripped = stripCppComments(text);
 			const std::string call = "VpvHostAccess::AfterRender(*this,";
-			const size_t site = text.find(call);
+			const size_t site = stripped.find(call);
 			Assert::IsTrue(site != std::string::npos, L"the AfterRender seam call site");
-			Assert::IsTrue(text.find(call, site + 1) == std::string::npos, L"exactly one AfterRender call site");
-			Assert::IsTrue(text.find("pl_renderer_get_errors(renderer)", site - 3000) == std::string::npos ||
-				text.find("pl_renderer_get_errors(renderer)", site - 3000) > site, L"the report block left the render function");
+			Assert::IsTrue(stripped.find(call, site + 1) == std::string::npos, L"exactly one AfterRender call site");
+			const size_t windowStart = site > 3000 ? (site - 3000) : 0;
+			const size_t errPos = stripped.find("pl_renderer_get_errors(renderer)", windowStart);
+			Assert::IsTrue(errPos == std::string::npos || errPos > site, L"the report block left the render function");
 
 			const std::string adapter = ReadText(RepositoryRoot() + "\\src\\VP-V\\host\\LvrHostRenderEntrance.cpp");
 			const size_t arDef = adapter.find("void VpvHostAccess::AfterRender(");

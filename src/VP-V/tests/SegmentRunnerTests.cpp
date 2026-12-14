@@ -898,5 +898,41 @@ namespace SegmentRunnerTestsNs
 			Assert::IsFalse(s3.OnDraw(params, maskParamSet));
 			Assert::AreEqual(1, released);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TexturePoolAbandonSkipsDestroyCallbackWhereasClearInvokesIt)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TexturePoolAbandonSkipsDestroyCallbackWhereasClearInvokesIt)
+		{
+			// GAP-03: Abandon() drops handles without invoking destroy (dead/mismatched GPU teardown);
+			// negative control: Clear() invokes destroy on every pooled entry.
+			int nextHandle = 1;
+			int abandonDestroyCount = 0;
+			{
+				HookSegment::TexturePool<int, int> poolA(
+					[&](int, int, int) { return nextHandle++; },
+					[&](int) { ++abandonDestroyCount; });
+				Assert::AreEqual(1, poolA.Get(64, 36, 1));
+				Assert::AreEqual(2, poolA.Get(64, 36, 1));
+				Assert::AreEqual<size_t>(2, poolA.Size());
+				poolA.Abandon();
+				Assert::AreEqual<size_t>(0, poolA.Size());
+				Assert::AreEqual(0, abandonDestroyCount, L"Abandon() must never invoke the destroy callback");
+			}
+			Assert::AreEqual(0, abandonDestroyCount, L"destructor after Abandon() must invoke zero destroys");
+
+			int clearDestroyCount = 0;
+			{
+				HookSegment::TexturePool<int, int> poolB(
+					[&](int, int, int) { return nextHandle++; },
+					[&](int) { ++clearDestroyCount; });
+				Assert::IsTrue(poolB.Get(64, 36, 1) > 0);
+				Assert::IsTrue(poolB.Get(64, 36, 1) > 0);
+				Assert::AreEqual<size_t>(2, poolB.Size());
+				poolB.Clear();
+				Assert::AreEqual<size_t>(0, poolB.Size());
+				Assert::AreEqual(2, clearDestroyCount, L"negative control: Clear() must invoke destroy for both entries");
+			}
+		}
 	};
 }

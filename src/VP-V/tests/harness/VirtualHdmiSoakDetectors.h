@@ -243,7 +243,7 @@ namespace SoakCommon
 		int fillDeclined = 0;                  // "fill_declined"
 		int computeOnceDuplicate = 0;          // "Compute-once DUPLICATE"
 		int computeOnceGpuUnattributed = 0;    // "Compute-once gpu UNATTRIBUTED"
-		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: dither_need"
+		int ditherNeedFallbackTransitions = 0; // "Fallbacks engaged: ... dither need ..." / "Fallbacks cleared" transitions
 		int compatibleLiveUpdates = 0;         // "compatible live update queued" (HIGH-1)
 		int configIgnoredOrWarned = 0;         // DELTA-BLOCKER-1 hard schema/warning watchdog
 	};
@@ -301,6 +301,7 @@ namespace SoakCommon
 		LegLogScan out;
 		out.adapterName = ParseAdapterNameFromLog(log);
 		LibplaceboErrorScan libplaceboErrors;
+		bool ditherNeedPrevEngaged = false;
 		for (size_t i = 0; i < log.size(); ++i)
 		{
 			const std::string& line = log[i];
@@ -339,8 +340,32 @@ namespace SoakCommon
 				++out.exactTokens.computeOnceGpuUnattributed;
 				out.gpuUnattributedDetail += line.substr(at) + "; ";
 			}
-			if (i >= warmupLogMark && line.find("Fallbacks engaged: dither_need") != std::string::npos)
-				++out.exactTokens.ditherNeedFallbackTransitions;
+			if (line.find("Fallbacks cleared") != std::string::npos)
+			{
+				if (ditherNeedPrevEngaged)
+				{
+					if (i >= warmupLogMark)
+						++out.exactTokens.ditherNeedFallbackTransitions;
+					ditherNeedPrevEngaged = false;
+				}
+			}
+			else
+			{
+				const size_t fbAt = line.find("Fallbacks engaged:");
+				if (fbAt != std::string::npos)
+				{
+					const std::string tail = line.substr(fbAt + 18);
+					const bool engagedNow =
+						tail.find("dither need") != std::string::npos ||
+						tail.find("dither_need") != std::string::npos;
+					if (engagedNow != ditherNeedPrevEngaged)
+					{
+						if (i >= warmupLogMark)
+							++out.exactTokens.ditherNeedFallbackTransitions;
+						ditherNeedPrevEngaged = engagedNow;
+					}
+				}
+			}
 			if (line.find("compatible live update queued") != std::string::npos)
 				++out.exactTokens.compatibleLiveUpdates;
 
@@ -416,6 +441,14 @@ namespace SoakCommon
 		}
 		out.allowedKnownPreOutputErrors = libplaceboErrors.allowedKnownBug;
 		return out;
+	}
+
+	// TD-14: Pure helper so occluded/headless runs only count as presented when the GPU
+	// actually processed frames (finalGpuSourceSeq > 0 && framesSubmitted > 0).
+	inline bool ComputeLegPresented(bool hasPresentedLiveFrame, bool allowOccluded,
+		uint64_t finalGpuSourceSeq, int framesSubmitted) noexcept
+	{
+		return hasPresentedLiveFrame || (allowOccluded && finalGpuSourceSeq > 0 && framesSubmitted > 0);
 	}
 
 	// The leg-health verdict on a scan that BOTH suites apply (fail closed): compute-once duplicates, gpu-unattributed

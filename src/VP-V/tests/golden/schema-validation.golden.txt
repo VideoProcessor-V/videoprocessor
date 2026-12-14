@@ -1686,6 +1686,272 @@ td_h_band_top_sigma=0.99 | base=1 | input=1 | scaling=0:a scaling-owned setting 
 td_h_band_top_sigma=-0.01 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 td_h_band_top_sigma=1.0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 td_h_band_top_sigma=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=0.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=5.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=10.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=-0.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=10.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_max_black_nits=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=0.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=0.5 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=-0.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=1.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_screen_reflect=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=60.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=1800.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=0.5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=1801.0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_down_s=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=30.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=600.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=0.5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=601.0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+ambient_tau_up_s=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_honour_l11=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_honour_l11=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_honour_l11=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_room=cinema | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_room=living_low | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_room=living_lit | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_room=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_room=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_measured=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_measured=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_measured=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=100.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=1000.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=0.5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=1001.0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_screen_white_nits=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=0.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=0.5 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=-0.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=1.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+appearance_strength=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+cut_soft_reset=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+cut_soft_reset=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+cut_soft_reset=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dither_need=off | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dither_need=auto | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dither_need=zzz_invalid | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_display_mapping=vp | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_display_mapping=original | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_display_mapping=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l11_whitepoint=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l11_whitepoint=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l11_whitepoint=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_authority=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_authority=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_authority=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_cie_y=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_cie_y=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l1_cie_y=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l254_trim_level=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l254_trim_level=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l254_trim_level=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l3_scene_min=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l3_scene_min=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l3_scene_min=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l5_bounds=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l5_bounds=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l5_bounds=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_gamut_match=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_gamut_match=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_gamut_match=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_targets=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_targets=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l8_targets=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l9_primaries=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l9_primaries=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_l9_primaries=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_ms_weight=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_ms_weight=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_ms_weight=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_post_decode_deband=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_post_decode_deband=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_post_decode_deband=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_resync_relatch=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_resync_relatch=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_resync_relatch=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_scene_refresh_reset=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_scene_refresh_reset=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_scene_refresh_reset=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_ictcp_hue=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_ictcp_hue=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_ictcp_hue=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_tone_chroma=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_tone_chroma=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+dv_trims_tone_chroma=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=1 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=16 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=32 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=33 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_object_storm_ceiling=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_objects=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_objects=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+fast_objects=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_sep_repeat_gate=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_sep_repeat_gate=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_sep_repeat_gate=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=full | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=lean | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=minimal | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=8+4 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=8 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=6 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=1 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=25 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=50 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=0 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=51 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+grain_separation_stepdown_share=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+hdr10_plus=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+hdr10_plus=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+hdr10_plus=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+latency_mode=standard | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+latency_mode=avr_safe | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+latency_mode=games | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+latency_mode=competitive | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+latency_mode=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+motion_engine=auto | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=1 | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+motion_engine=vp | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=1 | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+motion_engine=smooth_motion | base=1 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=1 | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+motion_engine=zzz_invalid | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0: | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+output_depth=auto | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+output_depth=8 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+output_depth=10 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+output_depth=12 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+output_depth=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+sharp_residual_stabilise=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+sharp_residual_stabilise=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+sharp_residual_stabilise=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+source_resolution_frame_bound=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+source_resolution_frame_bound=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+source_resolution_frame_bound=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=250 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=1000 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=-1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=1001 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_hold_ms=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=50 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=200 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=1 | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=-1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=201 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+subtitle_near_bar_px=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0: | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_anchored_carry=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_anchored_carry=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_anchored_carry=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_bokeh_match_delta=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_bokeh_match_delta=0.125 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_bokeh_match_delta=0.25 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_bokeh_match_delta=0.375 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_bokeh_match_delta=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_chroma_weights=independent | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_chroma_weights=reuse_luma | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_chroma_weights=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_edge_upsample=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_edge_upsample=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_edge_upsample=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_games_mode=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_games_mode=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_games_mode=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_hard_fb_gate=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_hard_fb_gate=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_hard_fb_gate=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=2.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=3.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=0.5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=3.5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_limit_kappa=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_lookahead_frames=4 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_lookahead_frames=6 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_lookahead_frames=5 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_lookahead_frames=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_mode=cell | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_mode=strict | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_mode=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_neighborhood_clamp=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_neighborhood_clamp=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_neighborhood_clamp=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=weights | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=maps | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=focus | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=motion | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_overlay=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_quality_signal=aligned_a2e | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_quality_signal=non_block_step | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_quality_signal=legacy_block_8px | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_quality_signal=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_deband=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_deband=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_deband=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_tailoring=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_tailoring=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_region_tailoring=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_grain_guard=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_grain_guard=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_grain_guard=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_warp=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_warp=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_smooth_warp=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_solver=active_set | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_solver=legacy_clip | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_solver=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_stats_pooling=band_shrink | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_stats_pooling=two_frame_same_role | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_stats_pooling=legacy_1x1 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_stats_pooling=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_subpixel_debias=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_subpixel_debias=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+td_subpixel_debias=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+temporal_detail=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+temporal_detail=shadow | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+temporal_detail=on | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+temporal_detail=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_route=off | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_route=rebased_only | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_route=always_4k | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_route=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=hermite | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=lanczos3 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=catmull_rom | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=ewa_lanczossharp | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=bicubic | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=bilinear | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_safe=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=lanczos3 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=ewa_lanczossharp | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=catmull_rom | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=lanczos2 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=lanczos4 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=bicubic | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=0.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=0.5 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=1.0 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=-0.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=1.1 | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+upscale_sharp_antiring=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+sdr_knee_start=0.75 | base=1 | input=1 | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+pipeline_order=bad!value | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+pipeline_slots_off=bad!value | base=0 | input=0:an input-owned setting | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
+source_geometry_detect=bad=value | base=0 | input=0: | scaling=0:a scaling-owned setting | motion=0:a motion-owned setting | display=0:a display-owned setting | output=0:an output-owned setting | viewport=0:a viewport-owned setting
 ### main
 [general] fullscreen=on -> ok
 [general] fullscreen=off -> ok
@@ -3403,3 +3669,69 @@ td_h_band_top_sigma=zzz_invalid | base=0 | input=0: | scaling=0:a scaling-owned 
 [logging] report_thumbnail=auto -> [logging] key 'report_thumbnail' must be true or false; got 'auto'
 [logging] report_thumbnail=zzz_invalid -> [logging] key 'report_thumbnail' must be true or false; got 'zzz_invalid'
 [logging] report_thumbnail= -> [logging] key 'report_thumbnail' must be true or false; got ''
+[vpv] pipeline_original_pathway=on -> ok
+[vpv] pipeline_original_pathway=off -> ok
+[vpv] pipeline_original_pathway=zzz_invalid -> [vpv] invalid pipeline_original_pathway 'zzz_invalid'
+[vpv] pipeline_order=repair.deband, scaling.rebase -> ok
+[vpv] pipeline_order=bad!value -> [vpv] invalid pipeline_order 'bad!value'
+[vpv] pipeline_slots_off=repair.deband -> ok
+[vpv] pipeline_slots_off=bad!value -> [vpv] invalid pipeline_slots_off 'bad!value'
+[vpv] calibration_lut_stage=libplacebo -> ok
+[vpv] calibration_lut_stage=vp -> ok
+[vpv] calibration_lut_stage=auto -> ok
+[vpv] calibration_lut_stage=zzz_invalid -> [vpv] invalid calibration_lut_stage 'zzz_invalid'
+[vpv] pipeline_entrance_once=on -> ok
+[vpv] pipeline_entrance_once=off -> ok
+[vpv] pipeline_entrance_once=zzz_invalid -> [vpv] invalid pipeline_entrance_once 'zzz_invalid'
+[vpv] output_segments_merged=on -> ok
+[vpv] output_segments_merged=off -> ok
+[vpv] output_segments_merged=zzz_invalid -> [vpv] invalid output_segments_merged 'zzz_invalid'
+[vpv] frame_analysis_store=on -> ok
+[vpv] frame_analysis_store=off -> ok
+[vpv] frame_analysis_store=zzz_invalid -> [vpv] invalid frame_analysis_store 'zzz_invalid'
+[vpv] resync_event=off -> ok
+[vpv] resync_event=shadow -> ok
+[vpv] resync_event=on -> ok
+[vpv] resync_event=zzz_invalid -> [vpv] invalid resync_event 'zzz_invalid'
+[vpv] entrance_gpu_drain=off -> ok
+[vpv] entrance_gpu_drain=flush -> ok
+[vpv] entrance_gpu_drain=finish -> ok
+[vpv] entrance_gpu_drain=zzz_invalid -> [vpv] invalid entrance_gpu_drain 'zzz_invalid'
+[vpv] dither_need=off -> ok
+[vpv] dither_need=auto -> ok
+[vpv] dither_need=zzz_invalid -> [vpv] invalid dither_need 'zzz_invalid'
+[vpv] hdr_inference=vp -> ok
+[vpv] hdr_inference=original -> ok
+[vpv] hdr_inference=zzz_invalid -> [vpv] invalid hdr_inference 'zzz_invalid'
+[vpv] retirement_a=approve -> ok
+[vpv] retirement_a=keep -> ok
+[vpv] retirement_a=zzz_invalid -> [vpv] invalid retirement_a 'zzz_invalid'
+[vpv] retirement_b=approve -> ok
+[vpv] retirement_b=keep -> ok
+[vpv] retirement_b=zzz_invalid -> [vpv] invalid retirement_b 'zzz_invalid'
+[vpv] retirement_c=approve -> ok
+[vpv] retirement_c=keep -> ok
+[vpv] retirement_c=zzz_invalid -> [vpv] invalid retirement_c 'zzz_invalid'
+[vpv] retirement_d=approve -> ok
+[vpv] retirement_d=keep -> ok
+[vpv] retirement_d=zzz_invalid -> [vpv] invalid retirement_d 'zzz_invalid'
+[vpv] rpc_sidecar_allow_lan=on -> ok
+[vpv] rpc_sidecar_allow_lan=off -> ok
+[vpv] rpc_sidecar_allow_lan=true -> ok
+[vpv] rpc_sidecar_allow_lan=false -> ok
+[vpv] rpc_sidecar_allow_lan=zzz_invalid -> [vpv] invalid rpc_sidecar_allow_lan 'zzz_invalid'
+[vpv] activity_toast=off -> ok
+[vpv] activity_toast=brief -> ok
+[vpv] activity_toast=detailed -> ok
+[vpv] activity_toast=zzz_invalid -> [vpv] invalid activity_toast 'zzz_invalid'
+[vpv] activity_toast_corner=bottom-left -> ok
+[vpv] activity_toast_corner=bottom-right -> ok
+[vpv] activity_toast_corner=bottom_right -> [vpv] invalid activity_toast_corner 'bottom_right'
+[vpv] activity_toast_corner=zzz_invalid -> [vpv] invalid activity_toast_corner 'zzz_invalid'
+[vpv] activity_toast_seconds=1 -> ok
+[vpv] activity_toast_seconds=5 -> ok
+[vpv] activity_toast_seconds=60 -> ok
+[vpv] activity_toast_seconds=0 -> [vpv] invalid activity_toast_seconds '0'
+[vpv] activity_toast_seconds=61 -> [vpv] invalid activity_toast_seconds '61'
+[vpv] activity_toast_seconds=zzz_invalid -> [vpv] invalid activity_toast_seconds 'zzz_invalid'
+[vpv] unknown_vpv_key=on -> [vpv] unknown key 'unknown_vpv_key'

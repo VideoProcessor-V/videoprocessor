@@ -148,7 +148,7 @@ namespace AnalysisLaneTestsNs
 		bool registered = false;
 
 		explicit Rig(size_t frameCount = 320)
-			: ind(7, 256)
+			: ind(VpIndicator::NextEra(), 256)
 			, lane(&ind, [this]() { return clock.fetch_add(3) + 3; })
 			, p1([this]() { return clock.fetch_add(3) + 3; })
 			, p4(Dims{ kW, kH }, [this]() { return clock.fetch_add(3) + 3; })
@@ -838,6 +838,18 @@ namespace AnalysisLaneTestsNs
 					arrived.store(s + 1);
 				}
 			});
+			struct StopGuard {
+				std::atomic<bool>& stopCapture;
+				std::thread& capture;
+				LaneWorkerThreads& workers;
+				void Shutdown() {
+					stopCapture.store(true);
+					if (capture.joinable())
+						capture.join();
+					workers.Stop();
+				}
+				~StopGuard() { Shutdown(); }
+			} stopGuard{ stopCapture, capture, workers };
 			// Progress, not wall time, decides when the run ends; the generous bound below only turns a hang
 			// into a failure and never makes the test pass.
 			const auto failAt = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -892,9 +904,7 @@ namespace AnalysisLaneTestsNs
 				rendered.store(s);
 			}
 			settleOld(true);
-			stopCapture.store(true);
-			capture.join();
-			workers.Stop();
+			stopGuard.Shutdown();
 			Assert::IsTrue(!workers.Running(), L"workers joined");
 				Assert::IsTrue(!timedOut, L"the run finished (the bound only reports a hang)");
 			if (old && oldQuiet)
@@ -4682,6 +4692,127 @@ namespace AnalysisLaneTestsNs
 			std::vector<uint8_t> out(16, 0);
 			Assert::IsTrue(lane.ComputeCpuOwnerForm(ProductId(1), 1, out.data(), out.size()));
 			Assert::AreEqual(uint8_t(0x47), out[0], L"lead=1 CPU live compute must read pinned ring payload 0x42 + 5 = 0x47");
+		}
+
+		// P0 UAF regression: LiveFillOf / RunCpuLive / SourceOf / LaneSourceRing::TryGet MUST pin keepAlive
+		// via LaneSourceRing::Find so concurrent OnSourceFrame overwrites of the same seq and seq + cap_
+		// cannot free unpooled source luma planes under HalfLumaRows.
+		TEST_METHOD(LiveFillAndRunCpuLivePinSourceKeepAliveAgainstConcurrentRingOverwrite)
+		{
+			Rig r(8);
+			r.Register();
+			Assert::IsTrue(r.Configure(LaneSettings::Mode::On, false, 0) != 0, L"graph built");
+			const std::shared_ptr<LaneState> st = r.lane.State();
+			Assert::IsNotNull(st.get());
+			const size_t cap = st->ring->Capacity();
+			Assert::IsTrue(cap >= 2u, L"ring capacity >= 2");
+
+			const uint16_t kGoodCode = 0x4000u;
+			const uint16_t kPoisonCode = 0xDEADu;
+			auto makeUnpooledView = [&](uint64_t seq, uint16_t fillCode, std::atomic<uint64_t>* deletedCount) -> SourceFrameView {
+				auto* raw = new std::vector<uint16_t>(size_t(kW) * kH, fillCode);
+				std::shared_ptr<void> keep(raw, [kPoisonCode, deletedCount](void* ptr) {
+					auto* vec = static_cast<std::vector<uint16_t>*>(ptr);
+					std::fill(vec->begin(), vec->end(), kPoisonCode);
+					delete vec;
+					if (deletedCount)
+						deletedCount->fetch_add(1, std::memory_order_relaxed);
+				});
+				SourceFrameView v;
+				v.seq = seq;
+				v.luma = raw->data();
+				v.width = kW;
+				v.height = kH;
+				v.strideSamples = kW;
+				v.keepAlive = std::move(keep);
+				return v;
+			};
+
+			// Part 1: Deterministic proof that SourceOf and TryGet both pin keepAlive across same-seq and seq + cap_ overwrites.
+			{
+				std::atomic<uint64_t> deleted{ 0 };
+				r.lane.OnSourceFrame(makeUnpooledView(1, kGoodCode, &deleted));
+				SourceFrameView pinnedSource;
+				SourceFrameView pinnedTryGet;
+				Assert::IsTrue(r.lane.SourceOf(1, &pinnedSource), L"SourceOf must find seq=1");
+				Assert::IsTrue(st->ring->TryGet(1, &pinnedTryGet), L"TryGet must find seq=1");
+				Assert::IsTrue(static_cast<bool>(pinnedSource.keepAlive), L"SourceOf must pin keepAlive");
+				Assert::IsTrue(static_cast<bool>(pinnedTryGet.keepAlive), L"TryGet must pin keepAlive");
+
+				// Overwrite same seq and seq + cap_ so the ring drops every internal reference to the first plane.
+				r.lane.OnSourceFrame(makeUnpooledView(1, kGoodCode, nullptr));
+				r.lane.OnSourceFrame(makeUnpooledView(1 + cap, kGoodCode, nullptr));
+				Assert::AreEqual(uint64_t(0), deleted.load(std::memory_order_acquire),
+					L"plane must stay alive while SourceOf / TryGet callers still hold pinned views");
+				Assert::AreEqual(kGoodCode, pinnedSource.luma[0], L"pinned SourceOf buffer must remain unpoisoned");
+				Assert::AreEqual(kGoodCode, pinnedTryGet.luma[size_t(kW) * kH - 1u], L"pinned TryGet buffer must remain unpoisoned");
+
+				pinnedSource = SourceFrameView();
+				pinnedTryGet = SourceFrameView();
+				Assert::AreEqual(uint64_t(1), deleted.load(std::memory_order_acquire),
+					L"plane must free once all pinned views release");
+			}
+
+			// Part 2: Concurrent stress — writer thread continuously overwrites seq and seq + cap_ with unpooled
+			// planes while render thread runs OnRenderStart (LiveFillOf -> RunCpuLive -> ComputeHalfLuma) and
+			// ComputeCpuOwnerForm on kP1HalfLuma without running CPU workers ahead.
+			const size_t halfBytes = st->bufs[size_t(st->IndexOf(kP1HalfLuma))]->Bytes();
+			Assert::IsTrue(halfBytes > 0u);
+			std::vector<uint8_t> expectedHalf(halfBytes, 0);
+			{
+				const SourceFrameView refView = makeUnpooledView(0, kGoodCode, nullptr);
+				Assert::IsTrue(VpLaneProducts::ComputeHalfLuma(refView, expectedHalf.data(), expectedHalf.size()));
+			}
+
+			std::atomic<uint64_t> activeSeq{ 10 };
+			std::atomic<bool> stopWriter{ false };
+			std::atomic<uint64_t> overwrites{ 0 };
+			std::thread writer([&]() {
+				while (!stopWriter.load(std::memory_order_acquire)) {
+					const uint64_t s = activeSeq.load(std::memory_order_acquire);
+					r.lane.OnSourceFrame(makeUnpooledView(s, kGoodCode, nullptr));
+					r.lane.OnSourceFrame(makeUnpooledView(s + cap, kGoodCode, nullptr));
+					r.lane.OnSourceFrame(makeUnpooledView(s, kGoodCode, nullptr));
+					overwrites.fetch_add(3, std::memory_order_relaxed);
+				}
+			});
+
+			uint64_t liveComputed = 0;
+			uint64_t ownerComputed = 0;
+			std::vector<uint8_t> ownerOut(halfBytes, 0);
+			try
+			{
+				for (uint64_t s = 10; s < 210; ++s) {
+					activeSeq.store(s, std::memory_order_release);
+					r.lane.OnSourceFrame(makeUnpooledView(s, kGoodCode, nullptr));
+					const std::vector<ProductFrameResult> res = r.lane.OnRenderStart(s, 0);
+					const ProductFrameResult p1Res = Rig::Res(res, kP1HalfLuma);
+					const AnalysisLane::ProductRead p1Read = r.lane.ReadOf(kP1HalfLuma, s);
+					if (p1Res.liveFilled && p1Read.cpu != nullptr && p1Read.cpuBytes == halfBytes) {
+						Assert::IsTrue(std::memcmp(p1Read.cpu, expectedHalf.data(), halfBytes) == 0,
+							L"LiveFillOf -> RunCpuLive HalfLuma output must match unpoisoned source plane");
+						++liveComputed;
+					}
+					if (r.lane.ComputeCpuOwnerForm(kP1HalfLuma, s, ownerOut.data(), ownerOut.size())) {
+						Assert::IsTrue(std::memcmp(ownerOut.data(), expectedHalf.data(), halfBytes) == 0,
+							L"ComputeCpuOwnerForm -> RunCpuLive HalfLuma output must match unpoisoned source plane");
+						++ownerComputed;
+					}
+					r.lane.OnFrameRetired(s, 0);
+				}
+			}
+			catch (...)
+			{
+				stopWriter.store(true, std::memory_order_release);
+				if (writer.joinable())
+					writer.join();
+				throw;
+			}
+			stopWriter.store(true, std::memory_order_release);
+			writer.join();
+
+			Assert::IsTrue(overwrites.load(std::memory_order_relaxed) > 0u, L"concurrent writer performed ring overwrites");
+			Assert::IsTrue(liveComputed > 0u || ownerComputed > 0u, L"live CPU HalfLuma paths executed under concurrent overwrites");
 		}
 	};
 }

@@ -760,15 +760,25 @@ namespace GpuAllocatorTestsNs
 				std::atomic<int> winners{ 0 };
 				std::atomic<int> go{ 0 };
 				std::vector<std::thread> ts;
+				ts.reserve(6);
+				struct JoinGuard {
+					std::atomic<int>& go;
+					std::vector<std::thread>& ts;
+					void ReleaseAndJoin() {
+						go.store(1);
+						for (std::thread& t : ts)
+							if (t.joinable())
+								t.join();
+					}
+					~JoinGuard() { ReleaseAndJoin(); }
+				} joinGuard{ go, ts };
 				for (int i = 0; i < 6; ++i)
 					ts.emplace_back([&]() {
 						while (go.load() == 0) {}
 						if (b.BindIfUnbound())
 							winners.fetch_add(1);
 					});
-				go.store(1);
-				for (std::thread& t : ts)
-					t.join();
+				joinGuard.ReleaseAndJoin();
 				Assert::AreEqual(1, winners.load(), L"exactly one thread owns it");
 				Assert::IsTrue(b.Bound() && b.BoundToOther(), L"bound, and not to this (test) thread");
 			}

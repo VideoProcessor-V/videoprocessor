@@ -22,6 +22,7 @@
 #include <ConfigFile.h>
 #include <VP-V/core/DelayBudgetLadder.h>
 #include <RendererProfileConfig.h>
+#include <VP-V/host/ProfileSchemaHooks.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 
 #include <VP-V/modules/control/config/config_pages/VpvTierTable.generated.h>
@@ -78,32 +79,87 @@ namespace CombinationRunnerTest
 			return v;
 		}
 
-		// The [vprenderer] profile keys a combination implies (tier-free: defaults + unit toggles).
-		std::map<std::string, std::string> ProfileKeys(const std::map<std::string, std::string>& dims)
+		bool IsSignalOrDriverDimension(const std::string& key)
 		{
-			const Vpv::Table& table = Vpv::TierTable();
-			std::map<std::string, std::string> keys;
-			for (const Vpv::KeyValue& kv : table.defaults)
-			{
-				const auto v = dims.find(kv.key);
-				if (v != dims.end()) keys[kv.key] = v->second;
-			}
-			for (const Vpv::Unit& u : table.units)
-			{
-				for (const Vpv::Toggle& t : u.toggles)
-				{
-					const auto v = dims.find(t.key);
-					if (v != dims.end()) keys[t.key] = v->second;
-				}
-			}
-			return keys;
+			static const char* const kNonConfigDims[] = {
+				"name", "signal", "rate", "queue_frames", "low_latency",
+				"source_size", "output", "geometry", "pathway", "planned"
+			};
+			for (const char* dim : kNonConfigDims)
+				if (key == dim) return true;
+			return false;
 		}
 
-		// The [vprenderer] profile text of `keys`.
-		std::string ProfileText(const std::map<std::string, std::string>& keys)
+		// Extracts every non-signal, non-pathway config key in `dims` without silently dropping keys outside
+		// TierTable(): [vpv] globals route to `vpvKeys`, profile keys (including non-TierTable VP-V keys
+		// such as repeat_render_reuse and Bill keys such as quality/tone_mapping) route to `profileKeys`,
+		// and unknown `<unit>.tier` names or unknown schema keys fail loudly.
+		bool ExtractConfigKeys(
+			const std::map<std::string, std::string>& dims,
+			std::map<std::string, std::string>& profileKeys,
+			std::map<std::string, std::string>& vpvKeys,
+			std::string& error)
 		{
-			std::string text = "[vprenderer]\n";
-			for (const auto& kv : keys) text += kv.first + ": " + kv.second + "\n";
+			profileKeys.clear();
+			vpvKeys.clear();
+			const Vpv::Table& table = Vpv::TierTable();
+			for (const auto& kv : dims)
+			{
+				const std::string& key = kv.first;
+				const std::string& val = kv.second;
+				if (IsSignalOrDriverDimension(key))
+					continue;
+				if (key.size() > 5u && key.compare(key.size() - 5u, 5u, ".tier") == 0)
+				{
+					const std::string unitId = key.substr(0u, key.size() - 5u);
+					bool foundUnit = false;
+					for (const Vpv::Unit& u : table.units)
+					{
+						if (u.id == unitId)
+						{
+							foundUnit = true;
+							break;
+						}
+					}
+					if (!foundUnit)
+					{
+						error = "unknown tier unit '" + key + "'";
+						return false;
+					}
+					continue;
+				}
+				if (RendererProfileConfig::ProfileSchemaHooks::IsKnownGlobalKey("vpv", key))
+				{
+					vpvKeys[key] = val;
+					continue;
+				}
+				profileKeys[key] = val;
+			}
+			return true;
+		}
+
+		// The [vprenderer] profile keys a combination implies (all non-signal, non-pathway, non-[vpv] keys).
+		std::map<std::string, std::string> ProfileKeys(const std::map<std::string, std::string>& dims)
+		{
+			std::map<std::string, std::string> profileKeys, vpvKeys;
+			std::string ignoredError;
+			(void)ExtractConfigKeys(dims, profileKeys, vpvKeys, ignoredError);
+			return profileKeys;
+		}
+
+		// The mixed config text of `profileKeys` ([vprenderer]) + optional `vpvKeys` ([vpv]).
+		std::string ProfileText(
+			const std::map<std::string, std::string>& profileKeys,
+			const std::map<std::string, std::string>& vpvKeys = {})
+		{
+			std::string text;
+			if (!vpvKeys.empty())
+			{
+				text += "[vpv]\n";
+				for (const auto& kv : vpvKeys) text += kv.first + ": " + kv.second + "\n";
+			}
+			text += "[vprenderer]\n";
+			for (const auto& kv : profileKeys) text += kv.first + ": " + kv.second + "\n";
 			return text;
 		}
 
@@ -114,10 +170,13 @@ namespace CombinationRunnerTest
 		// Bill's base validator rejects never stays in Bill's file. (Old form: ValidateVpvConfig on the
 		// unsplit text only, so a Bill key Bill rejects passed.) `hostKeys` receives the keys found in
 		// the host file.
-		bool ConfigAccepted(const std::map<std::string, std::string>& keys, std::string& error,
-			std::map<std::string, std::string>* hostKeys = nullptr)
+		bool ConfigAccepted(
+			const std::map<std::string, std::string>& keys,
+			std::string& error,
+			std::map<std::string, std::string>* hostKeys = nullptr,
+			const std::map<std::string, std::string>& vpvKeys = {})
 		{
-			SettingsTestSupport::ScopedSplitConfigDir dir("vp-combo", ProfileText(keys));
+			SettingsTestSupport::ScopedSplitConfigDir dir("vp-combo", ProfileText(keys, vpvKeys));
 			ConfigFile host;
 			if (!host.Load(dir.hostPath, ConfigFile::ReadPolicy::Fresh))
 			{
@@ -144,6 +203,15 @@ namespace CombinationRunnerTest
 				if (!Vpv::SidecarConfig::ValidateVpvConfig(vpv, vpvError))
 				{
 					error = "ValidateVpvConfig rejected vpv.cfg: " + vpvError;
+					return false;
+				}
+			}
+			for (const auto& kv : vpvKeys)
+			{
+				std::string inVpv;
+				if (!hasVpv || !vpv.TryGetString("vpv", kv.first, inVpv) || inVpv != kv.second)
+				{
+					error = "[vpv] " + kv.first + " did not read back '" + kv.second + "'";
 					return false;
 				}
 			}
@@ -182,8 +250,10 @@ namespace CombinationRunnerTest
 				const auto it = dims.find(k);
 				return it == dims.end() ? std::string(fallback) : it->second;
 			};
+			std::map<std::string, std::string> profileKeys, vpvKeys;
 			std::string error;
-			if (!ConfigAccepted(ProfileKeys(dims), error)) return "config rejected: " + error;
+			if (!ExtractConfigKeys(dims, profileKeys, vpvKeys, error)) return "config rejected: " + error;
+			if (!ConfigAccepted(profileKeys, error, nullptr, vpvKeys)) return "config rejected: " + error;
 
 			const double rate = RateHz(get("rate", "23.976"));
 			const int frames = std::atoi(get("queue_frames", "4").c_str());
@@ -296,6 +366,46 @@ namespace CombinationRunnerTest
 				Assert::IsTrue(badError.find("RendererProfileConfig::Read") != std::string::npos,
 					std::wstring(badError.begin(), badError.end()).c_str());
 			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RunCombinationRejectsInvalidValuesAndUnknownKeysAndRoutesNonTieredKeys)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RunCombinationRejectsInvalidValuesAndUnknownKeysAndRoutesNonTieredKeys)
+		{
+			// Positive control: valid built-in row 1 + non-TierTable VP-V profile key (repeat_render_reuse)
+			// + [vpv] global key (pipeline_entrance_once) are all validated and accepted.
+			const std::string validRow =
+				"name=builtin-1;rate=23.976;queue_frames=4;low_latency=off;optical_flow=on;motion_ahead_frames=4;"
+				"dejudder_est_qpel=on;dejudder_est_split=on;deband_vp=on;source_resolution=auto;adaptive_downscale=on;"
+				"adaptive_w_base=0.2;temporal_dither=auto;render_ahead=on;repeat_render_reuse=on;pipeline_entrance_once=on";
+			const std::string validReason = RunCombination(ParseLine(validRow));
+			Assert::AreEqual(std::string(), validReason,
+				std::wstring(validReason.begin(), validReason.end()).c_str());
+
+			// Negative control 1: invalid enum value on a known VP-V key must be rejected.
+			const std::string badEnumReason = RunCombination(ParseLine(
+				"name=neg-bad-enum;rate=23.976;queue_frames=4;deband_vp=not_a_mode"));
+			Assert::IsFalse(badEnumReason.empty(),
+				L"TD-54 negative control: deband_vp=not_a_mode must be rejected by RunCombination");
+
+			// Negative control 2: unknown typo key outside TierTable() must never be silently dropped.
+			const std::string typoReason = RunCombination(ParseLine(
+				"name=neg-typo;rate=23.976;queue_frames=4;unknown_typo_key=on"));
+			Assert::IsFalse(typoReason.empty(),
+				L"TD-54 negative control: unknown_typo_key=on must be rejected by RunCombination");
+
+			// Negative control 3: invalid quality tier must be rejected rather than dropped.
+			const std::string badQualityReason = RunCombination(ParseLine(
+				"name=neg-quality;rate=23.976;queue_frames=4;quality=zzz_invalid"));
+			Assert::IsFalse(badQualityReason.empty(),
+				L"TD-54 negative control: quality=zzz_invalid must be rejected by RunCombination");
+
+			// Negative control 4: invalid [vpv] global key value must be rejected.
+			const std::string badGlobalReason = RunCombination(ParseLine(
+				"name=neg-global;rate=23.976;queue_frames=4;pipeline_entrance_once=bogus"));
+			Assert::IsFalse(badGlobalReason.empty(),
+				L"TD-54 negative control: invalid [vpv] global key value must be rejected");
 		}
 	};
 }

@@ -52,6 +52,7 @@
 #include <vprenderer/LibplaceboRendererPluginApi.h>
 
 #include <VP-V/abi/VpvHostCalls.h>
+#include <VP-V/abi/VpvPluginApi.h>
 #include <VP-V/abi/VpvPluginGuard.h>
 #include <VP-V/core/RunningPathwayLatch.h>
 #include <VP-V/tests/SlotOverrideLayout.h>
@@ -757,7 +758,13 @@ namespace
 				DestroyWindow(hwnd_);
 			hwnd_ = nullptr;
 			if (dll_)
+			{
+				const auto shutdownFn = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+					GetProcAddress(dll_, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+				if (shutdownFn)
+					shutdownFn();
 				FreeLibrary(dll_);
+			}
 			dll_ = nullptr;
 			if (dirCookie_)
 				RemoveDllDirectory(dirCookie_);
@@ -809,11 +816,39 @@ namespace
 		return out;
 	}
 
-	std::string ResolveShaderDirForDll(const std::string& dllPath)
+	std::wstring CanonicalPathLowerW(const std::string& path)
+	{
+		const std::wstring wide = WideOf(path);
+		if (wide.empty())
+			return std::wstring();
+		std::wstring resolved;
+		HANDLE h = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			wchar_t buf[1024] = {};
+			const DWORD len = GetFinalPathNameByHandleW(h, buf, 1024, FILE_NAME_NORMALIZED);
+			CloseHandle(h);
+			if (len > 0 && len < 1024)
+				resolved.assign(buf, len);
+		}
+		if (resolved.empty())
+		{
+			wchar_t buf[1024] = {};
+			const DWORD len = GetFullPathNameW(wide.c_str(), 1024, buf, nullptr);
+			resolved = (len > 0 && len < 1024) ? std::wstring(buf, len) : wide;
+		}
+		for (wchar_t& ch : resolved)
+			ch = static_cast<wchar_t>(towlower(ch));
+		return resolved;
+	}
+
+	std::string ResolveShaderDirForDll(const std::string& dllPath, bool allowCurrentTreeFallback = true)
 	{
 		auto hasShaders = [](const std::string& dir) {
 			return !dir.empty() &&
-				GetFileAttributesA((dir + "\\shaders\\SDR tone shape.glsl").c_str()) != INVALID_FILE_ATTRIBUTES;
+				GetFileAttributesA((dir + "\\shaders\\SDR tone shape.glsl").c_str()) != INVALID_FILE_ATTRIBUTES &&
+				GetFileAttributesA((dir + "\\shaders\\DV trims.glsl").c_str()) != INVALID_FILE_ATTRIBUTES;
 		};
 		if (!dllPath.empty())
 		{
@@ -832,6 +867,8 @@ namespace
 				}
 			}
 		}
+		if (!allowCurrentTreeFallback)
+			return std::string();
 		std::string here = MatrixHere();
 		while (!here.empty() && (here.back() == '\\' || here.back() == '/'))
 			here.pop_back();
@@ -1372,10 +1409,16 @@ namespace
 		const auto destroy = reinterpret_cast<DestroyFn>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
 		Assert::IsTrue(create && destroy, L"renderer DLL must export Create/Destroy factory");
 
+		bool vpvAttached = false;
+		std::string attachReason;
 		if (opt.attachVpv)
 		{
-			std::string attachReason;
-			(void)(Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason));
+			vpvAttached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+			if (opt.rendererDll.empty())
+			{
+				Assert::IsTrue(vpvAttached,
+					(L"TD-39: PluginGuard::Check/Attach failed on current VP-V DLL: " + WideOf(attachReason)).c_str());
+			}
 		}
 
 		const std::string onscreenEnv = MatrixEnvText("VP_TEST_HARNESS_ONSCREEN");
@@ -1404,6 +1447,12 @@ namespace
 		result.created = renderer != nullptr;
 		resources.SetRenderer(renderer, destroy);
 		Assert::IsNotNull(renderer, (L"renderer creation failed for " + WideOf(dllPath)).c_str());
+		if (opt.attachVpv && opt.rendererDll.empty())
+		{
+			IVideoRenderer* extension = vpvAttached ? renderer : nullptr;
+			Assert::IsNotNull(extension,
+				(L"TD-39: current VP-V DLL extension must be non-null when attached: " + WideOf(attachReason)).c_str());
+		}
 
 		VideoStateComPtr state = new VideoState();
 		state->valid = true;
@@ -1876,7 +1925,14 @@ namespace
 			std::wstring path;
 			~ProbeGuard()
 			{
-				if (dll) FreeLibrary(dll);
+				if (dll)
+				{
+					const auto shutdownFn = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+						GetProcAddress(dll, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+					if (shutdownFn)
+						shutdownFn();
+					FreeLibrary(dll);
+				}
 				if (cookie) RemoveDllDirectory(cookie);
 				DeleteFileW(path.c_str());
 			}
@@ -2912,6 +2968,43 @@ namespace Tests
 				baselineDll))
 				return;
 
+			// TD-41: Verify baseline DLL is canonically distinct from the current VP-V DLL and carries its own shaders.
+			const std::string currentDll = SettingsTestSupport::ResolveBesideOrParent(MatrixHere(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			Assert::AreNotEqual(CanonicalPathLowerW(baselineDll), CanonicalPathLowerW(currentDll),
+				L"TD-41: VP_TEST_BASELINE_RENDERER_DLL resolves to the same canonical file as the current VP-V DLL");
+			const std::string baseShaderRoot = ResolveShaderDirForDll(baselineDll, false);
+			Assert::IsFalse(baseShaderRoot.empty(),
+				(L"TD-41: baseline DLL lacks sibling shaders\\SDR tone shape.glsl and shaders\\DV trims.glsl: " + WideOf(baselineDll)).c_str());
+
+			std::string failures;
+			auto AssertNoConfigErrorLines = [&](const MatrixRunResult& res, const std::string& who) {
+				for (const std::string& line : res.log)
+				{
+					if (line.find("unified renderer configuration ignored") != std::string::npos ||
+						line.find("unified renderer profile selection failed") != std::string::npos ||
+						line.find("configuration warning") != std::string::npos ||
+						line.find("configuration rejected") != std::string::npos)
+					{
+						failures += who + ": config error line (" + line + "); ";
+						break;
+					}
+				}
+			};
+			auto AssertNoUnexpectedShaderFallbacks = [&](const MatrixRunResult& res, const std::string& who) {
+				for (const std::string& line : res.log)
+				{
+					if (line.find("did not load") != std::string::npos ||
+						line.find("failed to compile") != std::string::npos ||
+						line.find("Fallbacks engaged: Colour appearance") != std::string::npos ||
+						line.find("Fallbacks engaged: Dolby Vision trims") != std::string::npos ||
+						line.find("Fallbacks engaged: DV tone mapping") != std::string::npos)
+					{
+						failures += who + ": unexpected shader fallback (" + line + "); ";
+						break;
+					}
+				}
+			};
+
 			const std::string wantAdapter = MatrixEnvText("VP_TEST_ADAPTER");
 			const bool extractionMode = MatrixEnvText("VP_TEST_BASELINE_CONFIGS") == "extraction";
 
@@ -2939,9 +3032,9 @@ namespace Tests
 				profiles.push_back({ "extraction-original", "[vpv]\npipeline_original_pathway: on\n" });
 			}
 
-			std::string failures;
 			size_t identityCases = 0;
 			size_t identical = 0;
+			std::string firstBaselineHash;
 			for (const MatrixCase& c : Step0MatrixCases())
 			{
 				const std::vector<BYTE>* dvFrame = dvFrameFor(c);
@@ -2961,16 +3054,20 @@ namespace Tests
 					opt.capturePath = "standard";
 					opt.extraConfig = cfg;
 
-					const std::string oursShaderRoot = ResolveShaderDirForDll(std::string());
+					const std::string oursShaderRoot = ResolveShaderDirForDll(std::string(), true);
 					SetBothEnvA("VP_TEST_SHADER_DIR", oursShaderRoot.empty() ? nullptr : &oursShaderRoot);
 					opt.rendererDll.clear();
 					const MatrixRunResult afterRes = ExecuteWithSingleRetry(opt, dvFrame);
 
-					const std::string baseShaderRoot = ResolveShaderDirForDll(baselineDll);
-					SetBothEnvA("VP_TEST_SHADER_DIR", baseShaderRoot.empty() ? nullptr : &baseShaderRoot);
+					SetBothEnvA("VP_TEST_SHADER_DIR", &baseShaderRoot);
 					opt.rendererDll = baselineDll;
 					const MatrixRunResult beforeRes = ExecuteWithSingleRetry(opt, dvFrame);
 					SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
+
+					AssertNoConfigErrorLines(afterRes, label + " [after]");
+					AssertNoConfigErrorLines(beforeRes, label + " [before]");
+					AssertNoUnexpectedShaderFallbacks(afterRes, label + " [after]");
+					AssertNoUnexpectedShaderFallbacks(beforeRes, label + " [before]");
 
 					Logger::WriteMessage(("== baseline " + label + ": after=" + afterRes.captureHash +
 						" (std=" + std::to_string(afterRes.stdDev) + "), before=" + beforeRes.captureHash +
@@ -3001,6 +3098,8 @@ namespace Tests
 					{
 						if (afterRes.stdDev <= kMinTenBitContrastStdDev || beforeRes.stdDev <= kMinTenBitContrastStdDev)
 							failures += label + ": degenerate uniform capture; ";
+						if (firstBaselineHash.empty())
+							firstBaselineHash = beforeRes.captureHash;
 						++identityCases;
 						if (afterRes.captureHash == beforeRes.captureHash)
 							++identical;
@@ -3009,6 +3108,33 @@ namespace Tests
 								afterRes.captureHash + " vs " + beforeRes.captureHash + "); ";
 					}
 				}
+			}
+
+			// TD-41 same-input negative control: re-run case 0 on currentDll with VP-V active (deband_vp + contrast shift)
+			// and assert pixel/SHA-256 divergence against the baseline DLL capture.
+			if (!Step0MatrixCases().empty() && !firstBaselineHash.empty())
+			{
+				const MatrixCase& c0 = Step0MatrixCases().front();
+				MatrixRunOptions negOpt;
+				negOpt.encoding = c0.encoding;
+				negOpt.film = c0.film;
+				negOpt.moving = c0.moving;
+				negOpt.pqSourceNits = c0.pqSourceNits;
+				negOpt.dolbyVision = c0.dolbyVision;
+				negOpt.applySnapshot = c0.applySnapshot;
+				negOpt.plainConfig = false;
+				negOpt.capturePath = "standard";
+				negOpt.attachVpv = true;
+				negOpt.extraConfig = std::string(kDeterministicProfileBase) +
+					"[vprenderer.Default]\ndeband_vp: on\ncontrast: 1.35\n";
+				const std::string oursShaderRoot = ResolveShaderDirForDll(std::string(), true);
+				SetBothEnvA("VP_TEST_SHADER_DIR", oursShaderRoot.empty() ? nullptr : &oursShaderRoot);
+				const MatrixRunResult negRes = ExecuteWithSingleRetry(negOpt, dvFrameFor(c0));
+				SetBothEnvA("VP_TEST_SHADER_DIR", nullptr);
+				if (!negRes.presented || negRes.captureHash.empty())
+					failures += "TD-41 negative control: VP-V active run failed to capture; ";
+				else if (negRes.captureHash == firstBaselineHash)
+					failures += "TD-41 negative control: VP-V active (deband_vp=on, contrast=1.35) unexpectedly matched baseline hash " + firstBaselineHash + "; ";
 			}
 
 			WriteMatrixResult("BaselineMatrixIdentityVsPreRegraft", identityCases, identical);

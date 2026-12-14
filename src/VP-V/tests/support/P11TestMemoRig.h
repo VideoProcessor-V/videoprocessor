@@ -125,16 +125,27 @@ namespace VpvTestSupport
 			pl_tex_params tp{};
 			tp.w = g.gw; tp.h = g.gh; tp.format = pl_find_named_fmt(gpu, "rgba32f"); tp.sampleable = true;
 			tp.initial_data = s2Buf.data();
-			pl_tex s2Tex = pl_tex_create(gpu, &tp);
-			pl_tex s4Tex = nullptr;
+			struct ScopedTex
+			{
+				pl_gpu g = nullptr;
+				pl_tex t = nullptr;
+				~ScopedTex() { if (g && t) pl_tex_destroy(g, &t); }
+				pl_tex Release() { pl_tex out = t; t = nullptr; return out; }
+				ScopedTex(const ScopedTex&) = delete;
+				ScopedTex& operator=(const ScopedTex&) = delete;
+			};
+			ScopedTex s2Guard{ gpu, pl_tex_create(gpu, &tp) };
+			ScopedTex s4Guard{ gpu, nullptr };
 			if (withS4)
 			{
 				tp.initial_data = s4Buf.data();
-				s4Tex = pl_tex_create(gpu, &tp);
+				s4Guard.t = pl_tex_create(gpu, &tp);
 			}
-			Assert::IsTrue(s2Tex != nullptr && (!withS4 || s4Tex != nullptr), L"P11MemoRig texture upload");
-			VpLaneProducts::RecordP11SlotBandsForTest(s2Tex, true);
-			slots.push_back(Slot{ seq, g.gw, g.gh, s2Tex, s4Tex });
+			Assert::IsTrue(s2Guard.t != nullptr && (!withS4 || s4Guard.t != nullptr), L"P11MemoRig texture upload");
+			VpLaneProducts::RecordP11SlotBandsForTest(s2Guard.t, true);
+			slots.push_back(Slot{ seq, g.gw, g.gh, s2Guard.t, s4Guard.t });
+			s2Guard.Release();
+			s4Guard.Release();
 		}
 
 		// Publishes a live GPU P10 (kP10GrainSplit) computed on `tex` with optional active rect [ax0, ay0, ax1, ay1)
@@ -178,6 +189,19 @@ namespace VpvTestSupport
 			Assert::IsNotNull(f4, L"rgba32f available");
 			auto sl = std::make_shared<P10Slot>();
 			sl->seq = seq;
+			struct P10SlotGuard
+			{
+				pl_gpu g = nullptr;
+				P10Slot* slot = nullptr;
+				~P10SlotGuard()
+				{
+					if (g && slot)
+					{
+						pl_tex_destroy(g, &slot->split);
+						pl_tex_destroy(g, &slot->blocks);
+					}
+				}
+			} slotGuard{ gpu, sl.get() };
 			pl_tex_params sp{}; sp.w = w; sp.h = h; sp.format = f4; sp.sampleable = true; sp.storable = true;
 			pl_tex_params bp{}; bp.w = bw; bp.h = bh; bp.format = f4; bp.sampleable = true; bp.storable = true;
 			sl->split = pl_tex_create(gpu, &sp);
@@ -192,11 +216,17 @@ namespace VpvTestSupport
 			opt.activeX1 = activeX1;
 			opt.activeY1 = activeY1;
 			GrainSplit::Gpu::Splitter splitter;
+			struct SplitterGuard
+			{
+				pl_gpu g = nullptr;
+				GrainSplit::Gpu::Splitter& s;
+				~SplitterGuard() { if (g) s.Release(g); }
+			} splitterGuard{ gpu, splitter };
 			Assert::IsTrue(splitter.Compute(gpu, dispatch, tex, 0, codeUnit, scale, B, GrainSplit::Params(), opt),
 				L"P11MemoRig OfferP10 splitter compute");
 			sl->frame = splitter.Out();
-			splitter.Release(gpu);
 			p10Slots.push_back(std::move(sl));
+			slotGuard.slot = nullptr;
 		}
 	};
 }

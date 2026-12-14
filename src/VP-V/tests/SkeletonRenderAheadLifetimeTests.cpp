@@ -195,12 +195,17 @@ namespace SkeletonRenderAheadLifetimeTestsNs
 			using Vpv::Capture::SourcePlanes;
 			for (uint32_t d : kDepths) {
 				int host = 0;
+				std::vector<pl_tex_t> tex(8);
+				struct ScopedForgetPlanes
+				{
+					const void* h;
+					~ScopedForgetPlanes() { SourcePlanes::Forget(h); }
+				} forgetPlanes{ &host };
 				SkeletonMemo m;
 				m.SetRenderThread(std::this_thread::get_id());   // CORE-7: this thread renders (undeclared = none)
 				m.SetHost(&host);
 				m.SetKeepFrames(d);   // even with a keep window of D, a VIEW lives one render frame (frameScoped)
 				m.RegisterOwnerFill(kP13SourceRing, AcquireForm::Gpu, SourcePlanes::kUnit, SourcePlanes::MakeOwnerFill());
-				std::vector<pl_tex_t> tex(8);
 				AcquireResult firstView;
 				for (uint64_t t = 1; t <= 1u + d; ++t) {
 					SourcePlanes::BeginFrame(&host);

@@ -97,11 +97,24 @@ namespace SkeletonCoreContextTestsNs
 	template <class F>
 	bool RunsWithin(F f, int ms)
 	{
-		// A detached runner: a deadlock FAILS the test (a std::async future would block in its destructor and hang the run).
+		// Bounded runner: joins on completion and forwards exceptions; detaches ONLY on timeout so a deadlock fails the test.
 		auto p = std::make_shared<std::promise<void>>();
 		std::future<void> done = p->get_future();
-		std::thread([p, f]() mutable { f(); p->set_value(); }).detach();
-		return done.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready;
+		std::thread t([p, f]() mutable {
+			try {
+				f();
+				p->set_value();
+			} catch (...) {
+				p->set_exception(std::current_exception());
+			}
+		});
+		if (done.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
+			t.join();
+			done.get();
+			return true;
+		}
+		t.detach();
+		return false;
 	}
 
 	RE::FrameContext Phase(const void* host, RE::FramePhase phase, int64_t seq, int64_t next = -1, int64_t gen = 0)
@@ -118,9 +131,21 @@ namespace SkeletonCoreContextTestsNs
 	TEST_CLASS(SkeletonCurrentFrameTests)
 	{
 	public:
+		struct ScopedClearCurrentFrame
+		{
+			const void* host = nullptr;
+			~ScopedClearCurrentFrame()
+			{
+				if (host != nullptr)
+					Vpv::Hub::ForgetCurrentFrame(host);
+				Vpv::Hub::ResetThisThreadFrameForTesting();
+			}
+		};
+
 		TEST_METHOD(RecordedOnRenderPhasesStickyPerThreadAndReadableElsewhere)
 		{
 			int host = 0;
+			ScopedClearCurrentFrame clearCurrentFrame{ &host };
 			Vpv::Hub::ResetThisThreadFrameForTesting();
 			Assert::IsFalse(Vpv::Hub::ThisThreadFrame().Valid(), L"nothing rendered on this thread yet");
 			Vpv::Hub::RecordCurrentFrame(Phase(&host, RE::FramePhase::Begin, 41));
@@ -162,6 +187,7 @@ namespace SkeletonCoreContextTestsNs
 			};
 			// The hub records without any module too (no module list needed for the record).
 			int host = 0;
+			ScopedClearCurrentFrame clearCurrentFrame{ &host };
 			Vpv::Hub::ResetThisThreadFrameForTesting();
 			RE::FrameContext c = Phase(&host, RE::FramePhase::AfterRender, 9, -1, 2);
 			Vpv::Hub::ExtensionHub::Instance().OnFrame(c);
@@ -233,19 +259,33 @@ namespace SkeletonCoreContextTestsNs
 		TEST_METHOD(NoMemoInTheOriginalPathway)
 		{
 			auto verifyOriginalHasNoMemo = [](const Vpv::Skeleton::ConfigLoader& loader) {
-				Vpv::Skeleton::SkeletonModule sk(loader);
 				int host = 0;
+				Vpv::Skeleton::SkeletonModule sk(loader);
 				Vpv::Hub::ExtensionHub& hub = Vpv::Hub::ExtensionHub::Instance();
+				struct ScopedClearPathway
+				{
+					Vpv::Skeleton::SkeletonModule& sk;
+					Vpv::Hub::ExtensionHub& hub;
+					const void* host;
+					void Clear()
+					{
+						if (host == nullptr)
+							return;
+						RE::LifecycleFacts rel;
+						rel.host = host;
+						rel.kind = RE::Lifecycle::Shutdown;
+						hub.OnLifecycle(rel);   // drops the pathway fact (the hub's bookkeeping)
+						sk.OnLifecycle(rel);
+						host = nullptr;
+					}
+					~ScopedClearPathway() { Clear(); }
+				} clearPathway{ sk, hub, &host };
 				Assert::IsTrue(hub.NoteOriginalPathway(&host, true), L"pathway fact recorded");
 				Assert::IsFalse(sk.MemoFor(&host, 1).Valid(), L"Original == Bill: no memo");
 				Assert::IsTrue(sk.MemoOf(&host) == nullptr, L"nothing made");
 				hub.NoteOriginalPathway(&host, false);
 				Assert::IsTrue(sk.MemoFor(&host, 1).Valid(), L"VP-V pathway: the memo");
-				RE::LifecycleFacts rel;
-				rel.host = &host;
-				rel.kind = RE::Lifecycle::Shutdown;
-				hub.OnLifecycle(rel);   // drops the pathway fact (the hub's bookkeeping)
-				sk.OnLifecycle(rel);
+				clearPathway.Clear();
 			};
 			// Both explicit analysis_lane=off AND shipping default analysis_lane=on (Slice 1 LOW-1).
 			LaneOffCfg offCfg;
@@ -659,20 +699,25 @@ namespace SkeletonCoreContextTestsNs
 	public:
 		TEST_METHOD(CpuFormsFromAProducerThreadWithNestedPrerequisite)
 		{
-			auto m = std::make_shared<SkeletonMemo>();
-			m->SetRenderThread(std::this_thread::get_id());
-			std::atomic<int> aCalls{ 0 }, bCalls{ 0 };
-			std::atomic<bool> aOnProducer{ false };
+			struct State {
+				SkeletonMemo m;
+				std::atomic<int> aCalls{ 0 }, bCalls{ 0 };
+				std::atomic<bool> aOnProducer{ false };
+				AcquireResult b;
+			};
+			auto st = std::make_shared<State>();
+			State* sp = st.get();
+			st->m.SetRenderThread(std::this_thread::get_id());
 			const std::thread::id render = std::this_thread::get_id();
-			OwnerFill fa = CpuFill(&aCalls, 0xA5);
+			OwnerFill fa = CpuFill(&st->aCalls, 0xA5);
 			auto innerA = fa.fill;
-			fa.fill = [innerA, render, &aOnProducer](const OwnerFillRequest& r, SkeletonMemo& mm, OwnerFillOutput& out) {
-				aOnProducer = std::this_thread::get_id() != render;
+			fa.fill = [innerA, render, sp](const OwnerFillRequest& r, SkeletonMemo& mm, OwnerFillOutput& out) {
+				sp->aOnProducer = std::this_thread::get_id() != render;
 				return innerA(r, mm, out);
 			};
 			OwnerFill fb;
-			fb.fill = [&bCalls](const OwnerFillRequest& r, SkeletonMemo& mm, OwnerFillOutput& out) {
-				bCalls.fetch_add(1);
+			fb.fill = [sp](const OwnerFillRequest& r, SkeletonMemo& mm, OwnerFillOutput& out) {
+				sp->bCalls.fetch_add(1);
 				const AcquireResult a = mm.Acquire(kP10GrainSplit, r.seq, AcquireForm::Cpu);   // the prerequisite, on the same thread
 				if (!a.Ok())
 					return false;
@@ -680,17 +725,16 @@ namespace SkeletonCoreContextTestsNs
 				out.bytes[0] ^= 0xFF;
 				return true;
 			};
-			m->RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, fa);
-			m->RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, kRegionUnit, fb);
-			AcquireResult b;
-			const bool ran = RunsWithin([m, &b]() { b = m->Acquire(kP11RegionBlockStats, 9, AcquireForm::Cpu); }, 5000);
-			Assert::IsTrue(ran && b.status == AcquireStatus::FilledAtRead && b.cpu[0] == uint8_t(0xA5 ^ 0xFF), L"B filled on the producer thread from A");
-			Assert::IsTrue(aOnProducer.load(), L"A computed on the asking producer thread");
-			const AcquireResult a2 = m->Acquire(kP10GrainSplit, 9, AcquireForm::Cpu);   // the render thread reads A
-			Assert::IsTrue(a2.status == AcquireStatus::Reused && aCalls == 1 && bCalls == 1, L"A published on the way, reused, computed once");
-			m->OnSeal(10);
-			m->OnSeal(11);
-			Assert::IsTrue(b.cpu[0] == uint8_t(0xA5 ^ 0xFF), L"pinned past the release");
+			st->m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, fa);
+			st->m.RegisterOwnerFill(kP11RegionBlockStats, AcquireForm::Cpu, kRegionUnit, fb);
+			const bool ran = RunsWithin([st]() { st->b = st->m.Acquire(kP11RegionBlockStats, 9, AcquireForm::Cpu); }, 5000);
+			Assert::IsTrue(ran && st->b.status == AcquireStatus::FilledAtRead && st->b.cpu[0] == uint8_t(0xA5 ^ 0xFF), L"B filled on the producer thread from A");
+			Assert::IsTrue(st->aOnProducer.load(), L"A computed on the asking producer thread");
+			const AcquireResult a2 = st->m.Acquire(kP10GrainSplit, 9, AcquireForm::Cpu);   // the render thread reads A
+			Assert::IsTrue(a2.status == AcquireStatus::Reused && st->aCalls == 1 && st->bCalls == 1, L"A published on the way, reused, computed once");
+			st->m.OnSeal(10);
+			st->m.OnSeal(11);
+			Assert::IsTrue(st->b.cpu[0] == uint8_t(0xA5 ^ 0xFF), L"pinned past the release");
 		}
 
 		TEST_METHOD(DeviceAndRenderBoundFillsAreRefusedOffTheRenderThread)
@@ -799,6 +843,11 @@ namespace SkeletonCoreContextTestsNs
 			using Vpv::Capture::SourcePlaneSet;
 			int host = 0;
 			pl_tex_t luma{}, chroma{};
+			struct ScopedForgetPlanes
+			{
+				const void* h;
+				~ScopedForgetPlanes() { SourcePlanes::Forget(h); }
+			} forgetPlanes{ &host };
 			luma.params.w = 64;
 			luma.params.h = 48;
 			chroma.params.w = 32;
@@ -1192,6 +1241,11 @@ namespace SkeletonCoreContextTestsNs
 			using Vpv::Capture::SourcePlanes;
 			int host = 0;
 			pl_tex_t luma{};
+			struct ScopedForgetPlanes
+			{
+				const void* h;
+				~ScopedForgetPlanes() { SourcePlanes::Forget(h); }
+			} forgetPlanes{ &host };
 			luma.params.w = 64;
 			luma.params.h = 48;
 			pl_frame image{};
@@ -1272,47 +1326,70 @@ namespace SkeletonCoreContextTestsNs
 	public:
 		TEST_METHOD(ConcurrentMemoCreationAndRegistration)
 		{
-			LaneOffCfg offCfg;
-			Vpv::Skeleton::SkeletonModule sk(offCfg.Loader());
-			int hosts[8] = {};
-			std::atomic<int> calls{ 0 };
 			struct Reg { ProductId id; const char* unit; };
-			const Reg regs[4] = { { kP10GrainSplit, kGrainUnit }, { kP11RegionBlockStats, kRegionUnit }, { kP1HalfLuma, kLaneUnit },
-				{ kP4SourceStats, kLaneUnit } };
-			std::atomic<int> registered{ 0 };
-			std::atomic<bool> mismatch{ false };
-			const bool ran = RunsWithin([&]() {
+			struct State {
+				LaneOffCfg offCfg;
+				Vpv::Skeleton::SkeletonModule sk;
+				int hosts[8] = {};
+				std::atomic<int> calls{ 0 };
+				std::array<Reg, 4> regs{ {
+					{ kP10GrainSplit, kGrainUnit },
+					{ kP11RegionBlockStats, kRegionUnit },
+					{ kP1HalfLuma, kLaneUnit },
+					{ kP4SourceStats, kLaneUnit }
+				} };
+				std::atomic<int> registered{ 0 };
+				std::atomic<bool> mismatch{ false };
+				State() : sk(offCfg.Loader()) {}
+				~State() {
+					for (int i = 0; i < 8; ++i) {
+						RE::LifecycleFacts rel;
+						rel.host = &hosts[i];
+						rel.kind = RE::Lifecycle::GpuReleased;
+						sk.OnLifecycle(rel);
+					}
+				}
+			};
+			auto st = std::make_shared<State>();
+			const bool ran = RunsWithin([st]() {
 				std::vector<std::thread> ts;
+				ts.reserve(8);
+				struct ThreadJoinGuard {
+					std::vector<std::thread>& threads;
+					~ThreadJoinGuard() { for (std::thread& th : threads) if (th.joinable()) th.join(); }
+				} joinGuard{ ts };
 				for (int t = 0; t < 8; ++t)
-					ts.emplace_back([&, t]() {
+					ts.emplace_back([st, t]() {
 						for (int j = 0; j < 200; ++j) {
-							int* h = &hosts[(t + j) % 8];
-							const Vpv::Skeleton::FrameMemo fm = sk.MemoFor(h, uint64_t(j + 1));
-							if (!fm.Valid() || sk.MemoOf(h) != fm.memo.get())
-								mismatch = true;
+							int* h = &st->hosts[(t + j) % 8];
+							const Vpv::Skeleton::FrameMemo fm = st->sk.MemoFor(h, uint64_t(j + 1));
+							if (!fm.Valid() || st->sk.MemoOf(h) != fm.memo.get())
+								st->mismatch = true;
 							if (t < 4 && j == 50 + t * 7)
-								if (sk.RegisterOwnerFill(regs[t].id, AcquireForm::Cpu, regs[t].unit, CpuFill(&calls, uint8_t(t)))
+								if (st->sk.RegisterOwnerFill(st->regs[t].id, AcquireForm::Cpu, st->regs[t].unit, CpuFill(&st->calls, uint8_t(t)))
 									== SkeletonMemo::Registration::Registered)
-									registered.fetch_add(1);
+									st->registered.fetch_add(1);
 						}
 					});
-				for (std::thread& th : ts)
-					th.join();
 			}, 20000);
 			Assert::IsTrue(ran, L"no deadlock");
-			Assert::IsFalse(mismatch.load(), L"one memo per host, the same one every time");
-			Assert::AreEqual(4, registered.load(), L"each registration once");
+			Assert::IsFalse(st->mismatch.load(), L"one memo per host, the same one every time");
+			Assert::AreEqual(4, st->registered.load(), L"each registration once");
 			for (int i = 0; i < 8; ++i) {
-				SkeletonMemo* m = sk.MemoOf(&hosts[i]);
+				SkeletonMemo* m = st->sk.MemoOf(&st->hosts[i]);
 				Assert::IsTrue(m != nullptr, L"memo made");
-				for (const Reg& r : regs)
+				for (const Reg& r : st->regs)
 					Assert::IsTrue(m->HasOwnerFill(r.id, AcquireForm::Cpu), L"every memo got every fill, whatever the interleaving");
 			}
+			// Same-input negative control: non-owner unit refused NotOwner without disturbing HasOwnerFill visibility.
+			Assert::IsTrue(
+				st->sk.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, "control/skeleton", CpuFill(&st->calls, 0xFF))
+					== SkeletonMemo::Registration::NotOwner,
+				L"negative control: non-owner unit refused NotOwner");
 			for (int i = 0; i < 8; ++i) {
-				RE::LifecycleFacts rel;
-				rel.host = &hosts[i];
-				rel.kind = RE::Lifecycle::GpuReleased;
-				sk.OnLifecycle(rel);
+				SkeletonMemo* m = st->sk.MemoOf(&st->hosts[i]);
+				Assert::IsTrue(m != nullptr && m->HasOwnerFill(kP10GrainSplit, AcquireForm::Cpu),
+					L"negative control: failed non-owner registration leaves existing fills visible");
 			}
 		}
 	};

@@ -67,6 +67,22 @@ namespace VideoProcessorTest
 
 		bool Has(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
 		std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+		// TD-52: RAII guard resetting InvalidChoice and RetiredChoice session singletons on entry and exit.
+		struct ScopedParseNoticeSession
+		{
+			ScopedParseNoticeSession()
+			{
+				InvalidChoice::ResetSessionForTests();
+				RetiredChoice::ResetSessionForTests();
+			}
+			ScopedParseNoticeSession(const ScopedParseNoticeSession&) = delete;
+			ScopedParseNoticeSession& operator=(const ScopedParseNoticeSession&) = delete;
+			~ScopedParseNoticeSession()
+			{
+				InvalidChoice::ResetSessionForTests();
+				RetiredChoice::ResetSessionForTests();
+			}
+		};
 	}
 
 	TEST_CLASS(SourceResolutionParseNoticeTests)
@@ -75,8 +91,7 @@ namespace VideoProcessorTest
 		// Tier: CPU.
 		TEST_METHOD(SR13UnrecognisedSourceResolutionIsShownWithTheValueUsed)
 		{
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			// Negative control: valid values (the two keywords and a height in lines) parse to themselves and raise nothing.
 			for (const char* valid : { "auto", "native", "1080" })
 			{
@@ -109,8 +124,6 @@ namespace VideoProcessorTest
 			ParseSourceResolution("source_resolution: " + bad + "\n");
 			Assert::AreEqual(once, NoticeText(), L"one notice per session for the same bad value");
 			Assert::IsTrue(InvalidChoice::SessionCount() == 1, L"re-parsing adds no second report");
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
 		}
 	};
 
@@ -129,8 +142,7 @@ namespace VideoProcessorTest
 		// Tier: CPU.
 		TEST_METHOD(StormCeilingOutOfRangeIsRefusedVisiblyAndKeepsTheDefault)
 		{
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			const int defaultCeiling = VpvRenderer::Fields().fastObjectStormCeiling;
 			Assert::AreEqual(4, defaultCeiling, L"premise: the default ceiling is today's 4");
 			// Negative control: a valid value applies and adds no problem.
@@ -148,15 +160,12 @@ namespace VideoProcessorTest
 				Assert::AreEqual(defaultCeiling, f.fastObjectStormCeiling, W(std::string("the default is kept for ") + bad).c_str());
 			}
 			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"control: a refused value is not a retired value");
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
 		}
 
 		// Tier: CPU.
 		TEST_METHOD(LogOnlyProfileValuesReportThroughInvalidChoice)
 		{
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			const VpvRenderer::Fields defaults;
 			// Negative controls: valid values apply and report nothing.
 			Assert::IsTrue(ParseProfile("interpolation_fallback: blend\n").interpolationFallback == InterpolationPolicy::Fallback::Blend,
@@ -183,20 +192,15 @@ namespace VideoProcessorTest
 			Assert::IsTrue(shown.engaged, L"the reports are a visible entry");
 			Assert::AreEqual(std::string("invalid setting value"), shown.id, L"the entry id");
 			Assert::IsTrue(RetiredChoice::SessionCount() == 0, L"control: invalid values are not retired values");
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
 		}
 
 		// Tier: CPU.
 		TEST_METHOD(RetiredDitherVectorsOwnStillGoesToRetiredChoice)
 		{
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
+			ScopedParseNoticeSession sessionGuard;
 			ParseProfile("dither_vectors: own\n");
 			Assert::IsTrue(RetiredChoice::SessionCount() == 1, W("dither_vectors=own is a retired value: " + RetiredChoice::SessionText()).c_str());
 			Assert::IsTrue(InvalidChoice::SessionCount() == 0, W("a retired value is not an invalid value: " + NoticeText()).c_str());
-			InvalidChoice::ResetSessionForTests();
-			RetiredChoice::ResetSessionForTests();
 		}
 	};
 }

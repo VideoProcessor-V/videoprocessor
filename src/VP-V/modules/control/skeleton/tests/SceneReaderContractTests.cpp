@@ -34,6 +34,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -741,6 +742,224 @@ namespace SceneReaderContractTestsNs
 			Assert::AreEqual(16, bsz);
 			Assert::AreEqual(320.0f, meanY[0], 1e-4f);
 			Assert::AreEqual(480.0f, maxY[0], 1e-4f);
+		}
+
+		// GAP-12: Batch-3 variable-length CRD4 (totalBytes > 1024) camera-pan prefix read
+		// through both SkeletonMemo::CopyPublishedPrefix and LaneLease::ReadPublishedBytes,
+		// on and off the render thread, with < 645-byte truncation and BumpEpoch negative controls.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap12VariableLengthCrd4CameraPanPrefixReadAndTruncationControls)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap12VariableLengthCrd4CameraPanPrefixReadAndTruncationControls)
+		{
+			struct ScopedThreadJoin
+			{
+				std::thread th;
+				~ScopedThreadJoin()
+				{
+					if (th.joinable())
+						th.join();
+				}
+			};
+			struct LeaseAndMemoDemand : IExternalDemand
+			{
+				const void* host = nullptr;
+				std::shared_ptr<VpSkeleton::SkeletonMemo> memo;
+				VpSkeleton::LaneLease p7Lease;
+				void SetExternalDemand(const void*, const void*, const std::vector<VpSkeleton::ConsumerDecl>&,
+					const std::vector<VpSkeleton::ProductId>&) override {}
+				void ClearExternalDemand(const void*, const void*) override {}
+				Vpv::Skeleton::FrameMemo MemoFor(const void* h, uint64_t seq) override
+				{
+					Vpv::Skeleton::FrameMemo fm;
+					if (h == host && memo) { fm.memo = memo; fm.host = h; fm.seq = seq; }
+					return fm;
+				}
+				VpSkeleton::LaneLease LeaseFor(const void* h, VpSkeleton::ProductId id) override
+				{
+					if (h == host && id == VpSkeleton::kP7CameraFit)
+						return p7Lease;
+					return VpSkeleton::LaneLease{};
+				}
+			};
+			struct LocalHubMod : Vpv::Hub::ISkeletonModule
+			{
+				LeaseAndMemoDemand* dem = nullptr;
+				explicit LocalHubMod(LeaseAndMemoDemand* d) : dem(d) {}
+				const char* Name() const override { return "gap12_crd4_prefix_test"; }
+				void* Query(const char* iid) override
+				{
+					return (iid && std::string(iid) == Vpv::Skeleton::kExternalDemandQueryId)
+						? static_cast<IExternalDemand*>(dem) : nullptr;
+				}
+			};
+
+			// Build a valid CRD4 record (pairTo=7, h[2]=6, h[5]=8, h[8]=2 -> speed=hypot(3,4)=5.0f, width=1920)
+			// plus an appended 32 KB block payload so totalBytes >> CameraLink::kRecordPodMaxBytes (1024).
+			CameraModel::CameraMotion cam{};
+			cam.seq = 7;
+			cam.pairFrom = 6;
+			cam.pairTo = 7;
+			cam.valid = true;
+			cam.confidence = 0.90;
+			cam.reason = CameraModel::Reason::Ok;
+			cam.params.type = CameraModel::ModelType::Homography;
+			cam.params.h[0] = 1.0;
+			cam.params.h[2] = 6.0;
+			cam.params.h[4] = 1.0;
+			cam.params.h[5] = 8.0;
+			cam.params.h[8] = 2.0;
+			cam.picture = { 0, 0, 1920, 1080 };
+
+			std::vector<uint8_t> crd4Base(CameraLink::kRecordPodMaxBytes, 0u);
+			const size_t baseLen = CameraLink::EncodeRecordPod(cam, crd4Base.data(), crd4Base.size());
+			Assert::IsTrue(baseLen >= 645u, L"GAP-12: encoded CRD4 record must be >= 645 bytes");
+
+			std::vector<uint8_t> crd4Large(crd4Base.begin(), crd4Base.begin() + baseLen);
+			crd4Large.resize(baseLen + 32768u, 0x5Au);
+			Assert::IsTrue(crd4Large.size() > CameraLink::kRecordPodMaxBytes,
+				L"GAP-12: variable-length CRD4 payload must exceed kRecordPodMaxBytes (1024)");
+
+			std::vector<uint8_t> crd4Truncated(crd4Base.begin(), crd4Base.begin() + 600u);
+
+			int hostToken = 0;
+			FrameAnalysis::Store dummyStore;
+			StoreTapGuard tapGuard(&hostToken, &dummyStore);
+			auto memoPtr = std::make_shared<VpSkeleton::SkeletonMemo>();
+			VpSkeleton::SkeletonMemo& memo = *memoPtr;
+			memo.SetRenderThread(std::this_thread::get_id());
+
+			LeaseAndMemoDemand dem;
+			dem.host = &hostToken;
+			dem.memo = memoPtr;
+
+			Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting();
+			struct HubGuard { ~HubGuard() { Vpv::Hub::ExtensionHub::Instance().ResetModulesForTesting(); } } hubGuard;
+			Vpv::Hub::ExtensionHub::Instance().AddModule(
+				std::unique_ptr<Vpv::Hub::ISkeletonModule>(new LocalHubMod(&dem)));
+
+			// Part A: SkeletonMemo CopyPublishedPrefix path (on render thread & off render thread).
+			VpSkeleton::OwnerFill p7Fill;
+			p7Fill.fill = [&](const VpSkeleton::OwnerFillRequest& req, VpSkeleton::SkeletonMemo&, VpSkeleton::OwnerFillOutput& out) {
+				if (req.seq == 7) { out.bytes = crd4Large; return true; }
+				if (req.seq == 8) { out.bytes = crd4Truncated; return true; }
+				return false;
+			};
+			Assert::IsTrue(memo.RegisterOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP7CameraFit), std::move(p7Fill))
+				== VpSkeleton::SkeletonMemo::Registration::Registered);
+
+			Assert::IsTrue(memo.Acquire(VpSkeleton::kP7CameraFit, 7, VpSkeleton::AcquireForm::Cpu).Ok());
+			Assert::IsTrue(memo.Acquire(VpSkeleton::kP7CameraFit, 8, VpSkeleton::AcquireForm::Cpu).Ok());
+			const uint64_t unavailBefore = memo.CountersOf(VpSkeleton::kP7CameraFit).Unavailable();
+
+			float speed = 0.0f;
+			int width = 0;
+			Assert::IsTrue(VpSkeleton::SceneRecordReader::AcquireCameraPan(7, speed, width),
+				L"GAP-12: >32KB CRD4 in SkeletonMemo must decode via CopyPublishedPrefix on render thread");
+			Assert::AreEqual(5.0f, speed, 1e-4f);
+			Assert::AreEqual(1920, width);
+			Assert::AreEqual(unavailBefore, memo.CountersOf(VpSkeleton::kP7CameraFit).Unavailable(),
+				L"GAP-12: prefix read must not mutate SkeletonMemo unavailable counter");
+			Assert::IsTrue(memo.LastCause(VpSkeleton::kP7CameraFit).empty());
+
+			// Off-render-thread read via RAII-joined worker thread (zero Assert::* on worker).
+			bool workerOk = false;
+			float workerSpeed = 0.0f;
+			int workerWidth = 0;
+			{
+				ScopedThreadJoin worker;
+				worker.th = std::thread([&]() {
+					workerOk = VpSkeleton::SceneRecordReader::AcquireCameraPan(7, workerSpeed, workerWidth);
+				});
+			}
+			Assert::IsTrue(workerOk, L"GAP-12: >32KB CRD4 in SkeletonMemo must decode off render thread");
+			Assert::AreEqual(5.0f, workerSpeed, 1e-4f);
+			Assert::AreEqual(1920, workerWidth);
+			Assert::AreEqual(unavailBefore, memo.CountersOf(VpSkeleton::kP7CameraFit).Unavailable());
+
+			// Negative control: < 645-byte truncated CRD4 must return false without mutating failure counters.
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(8, speed, width),
+				L"GAP-12 negative control: <645-byte truncated CRD4 must return false");
+			Assert::AreEqual(unavailBefore, memo.CountersOf(VpSkeleton::kP7CameraFit).Unavailable());
+
+			// Negative control: BumpEpoch invalidates memo entry (unregister fill so render thread cannot re-fill).
+			memo.UnregisterOwnerFill(VpSkeleton::kP7CameraFit, VpSkeleton::AcquireForm::Cpu,
+				VpSkeleton::SkeletonMemo::OwnerUnitOf(VpSkeleton::kP7CameraFit));
+			memo.BumpEpoch(VpSkeleton::SkeletonMemo::InvalidateCause::Flush);
+			Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(7, speed, width),
+				L"GAP-12 negative control: post-BumpEpoch CRD4 must return false");
+			Assert::AreEqual(unavailBefore, memo.CountersOf(VpSkeleton::kP7CameraFit).Unavailable());
+
+			// Part B: LaneLease ReadPublishedBytes path with >32KB CRD4 slot vs <645-byte truncated slot.
+			{
+				VpSkeleton::Graph g;
+				VpSkeleton::Node np7;
+				np7.id = VpSkeleton::kP7CameraFit;
+				np7.backend = VpSkeleton::Backend::Cpu;
+				np7.ring = 4;
+				np7.bufferBytes = crd4Large.size();
+				g.nodes.push_back(np7);
+
+				VpSkeleton::SlotTable table(g);
+				table.SeedFrom(7);
+				VpSkeleton::CpuBuffers bytes(np7);
+				VpSkeleton::SlotSet* slotSet = table.Find(VpSkeleton::kP7CameraFit);
+				Assert::IsNotNull(slotSet);
+				VpSkeleton::LaneTicket ticket;
+				Assert::IsTrue(slotSet->Claim(7, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &ticket)
+					== VpSkeleton::ClaimResult::Claimed);
+				std::memcpy(bytes.Ring(static_cast<size_t>(ticket.slot)), crd4Large.data(), crd4Large.size());
+				Assert::IsTrue(slotSet->Publish(ticket) == VpSkeleton::PublishResult::Published);
+
+				dem.p7Lease = VpSkeleton::LaneLease::Borrow(&table, &bytes, nullptr);
+				float leaseSpeed = 0.0f;
+				int leaseWidth = 0;
+				Assert::IsTrue(VpSkeleton::SceneRecordReader::AcquireCameraPan(7, leaseSpeed, leaseWidth),
+					L"GAP-12: >32KB CRD4 in LaneLease slot must decode on render thread");
+				Assert::AreEqual(5.0f, leaseSpeed, 1e-4f);
+				Assert::AreEqual(1920, leaseWidth);
+
+				bool leaseWorkerOk = false;
+				float leaseWorkerSpeed = 0.0f;
+				int leaseWorkerWidth = 0;
+				{
+					ScopedThreadJoin worker;
+					worker.th = std::thread([&]() {
+						leaseWorkerOk = VpSkeleton::SceneRecordReader::AcquireCameraPan(7, leaseWorkerSpeed, leaseWorkerWidth);
+					});
+				}
+				Assert::IsTrue(leaseWorkerOk, L"GAP-12: >32KB CRD4 in LaneLease slot must decode off render thread");
+				Assert::AreEqual(5.0f, leaseWorkerSpeed, 1e-4f);
+				Assert::AreEqual(1920, leaseWorkerWidth);
+				dem.p7Lease = VpSkeleton::LaneLease{};
+			}
+			{
+				// Negative control: LaneLease slot smaller than 645 bytes must fail DecodeCameraPanPod.
+				VpSkeleton::Graph gSmall;
+				VpSkeleton::Node np7Small;
+				np7Small.id = VpSkeleton::kP7CameraFit;
+				np7Small.backend = VpSkeleton::Backend::Cpu;
+				np7Small.ring = 4;
+				np7Small.bufferBytes = crd4Truncated.size();
+				gSmall.nodes.push_back(np7Small);
+
+				VpSkeleton::SlotTable tableSmall(gSmall);
+				tableSmall.SeedFrom(7);
+				VpSkeleton::CpuBuffers bytesSmall(np7Small);
+				VpSkeleton::SlotSet* slotSet = tableSmall.Find(VpSkeleton::kP7CameraFit);
+				Assert::IsNotNull(slotSet);
+				VpSkeleton::LaneTicket ticket;
+				Assert::IsTrue(slotSet->Claim(7, VpAncestry::Provenance::AheadLane, ~uint64_t(0), &ticket)
+					== VpSkeleton::ClaimResult::Claimed);
+				std::memcpy(bytesSmall.Ring(static_cast<size_t>(ticket.slot)), crd4Truncated.data(), crd4Truncated.size());
+				Assert::IsTrue(slotSet->Publish(ticket) == VpSkeleton::PublishResult::Published);
+
+				dem.p7Lease = VpSkeleton::LaneLease::Borrow(&tableSmall, &bytesSmall, nullptr);
+				Assert::IsFalse(VpSkeleton::SceneRecordReader::AcquireCameraPan(7, speed, width),
+					L"GAP-12 negative control: <645-byte CRD4 in LaneLease slot must return false");
+				dem.p7Lease = VpSkeleton::LaneLease{};
+			}
 		}
 	};
 }

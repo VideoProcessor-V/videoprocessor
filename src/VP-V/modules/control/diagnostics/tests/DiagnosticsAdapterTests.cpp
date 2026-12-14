@@ -7,6 +7,12 @@
 #include <VP-V/tests/SettingsTestSupport.h>
 #include <VP-V/tests/support/UniqueTempPath.h>
 
+#include <VP-V/modules/control/diagnostics/RawCaptureCorpus.h>
+#include <VP-V/modules/control/diagnostics/RawCaptureRecorder.h>
+#include <VP-V/modules/control/diagnostics/StoreZipWriter.h>
+#include <IRenderer.h>
+#include <cstdio>
+#include <fstream>
 #include <algorithm>
 #include <cstring>
 #include <iomanip>
@@ -17,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#include <wrl/client.h>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -48,6 +55,56 @@ namespace
 			throw std::bad_alloc();
 		return RecorderPtr(new (memory) DH::Recorder());
 	}
+
+	// TD-34: RAII guards for temporary directories and Win32 HANDLEs.
+	void RemoveTreeW(const std::wstring& folder)
+	{
+		if (folder.empty())
+			return;
+		WIN32_FIND_DATAW found{};
+		const HANDLE search = FindFirstFileW((folder + L"\\*").c_str(), &found);
+		if (search != INVALID_HANDLE_VALUE)
+		{
+			do
+			{
+				const std::wstring name = found.cFileName;
+				if (name == L"." || name == L"..")
+					continue;
+				const std::wstring child = folder + L"\\" + name;
+				if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+					RemoveTreeW(child);
+				else
+					DeleteFileW(child.c_str());
+			} while (FindNextFileW(search, &found));
+			FindClose(search);
+		}
+		RemoveDirectoryW(folder.c_str());
+	}
+
+	struct ScopedTempDir
+	{
+		std::wstring path;
+		explicit ScopedTempDir(std::wstring p) : path(std::move(p)) {}
+		ScopedTempDir(const ScopedTempDir&) = delete;
+		ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+		~ScopedTempDir()
+		{
+			RemoveTreeW(path);
+		}
+	};
+
+	struct ScopedWinHandle
+	{
+		HANDLE handle = INVALID_HANDLE_VALUE;
+		explicit ScopedWinHandle(HANDLE h = INVALID_HANDLE_VALUE) : handle(h) {}
+		ScopedWinHandle(const ScopedWinHandle&) = delete;
+		ScopedWinHandle& operator=(const ScopedWinHandle&) = delete;
+		~ScopedWinHandle()
+		{
+			if (handle != INVALID_HANDLE_VALUE && handle != nullptr)
+				CloseHandle(handle);
+		}
+	};
 
 	// ---- log capture (DebugLog's external sink) ----
 	std::mutex g_logMutex;
@@ -508,28 +565,27 @@ namespace VideoProcessorTest
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TestAdapterMatchSelectsAndLogs)
 		{
-			IDXGIFactory1* factory = nullptr;
-			Assert::IsTrue(SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory != nullptr,
+			Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+			Assert::IsTrue(SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(factory.GetAddressOf()))) && factory != nullptr,
 				L"CreateDXGIFactory1 must succeed on Windows");
-			IDXGIAdapter1* first = nullptr;
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> first;
 			DXGI_ADAPTER_DESC1 desc{};
-			const bool any = factory->EnumAdapters1(0, &first) != DXGI_ERROR_NOT_FOUND && first &&
+			const bool any = factory->EnumAdapters1(0, first.GetAddressOf()) != DXGI_ERROR_NOT_FOUND && first != nullptr &&
 				SUCCEEDED(first->GetDesc1(&desc));
-			if (first)
-				first->Release();
-			factory->Release();
+			first.Reset();
+			factory.Reset();
 			Assert::IsTrue(any && desc.Description[0] != 0,
 				L"at least one DXGI adapter with a non-empty description must enumerate on Windows");
 			const EnvRestore restore("VP_TEST_ADAPTER");
 			_putenv_s("VP_TEST_ADAPTER", std::string(CStringA(desc.Description).GetString()).c_str());
 			LogCapture capture;
-			IDXGIAdapter1* adapter = nullptr;
-			VpDiagnostics::TestAdapterFromEnvironment(&adapter);
+			Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
+			VpDiagnostics::TestAdapterFromEnvironment(adapter.GetAddressOf());
 			Assert::IsTrue(adapter != nullptr);
 			DXGI_ADAPTER_DESC1 chosen{};
 			Assert::IsTrue(SUCCEEDED(adapter->GetDesc1(&chosen)));
 			Assert::IsTrue(std::wstring(chosen.Description).find(desc.Description) != std::wstring::npos);
-			adapter->Release();   // the caller's reference
+			adapter.Reset();   // the caller's reference
 			const auto lines = LogCapture::Take("libplacebo: VP_TEST_ADAPTER selects ");
 			Assert::AreEqual(size_t(1), lines.size());
 		}
@@ -767,6 +823,8 @@ namespace VideoProcessorTest
 			}
 			old.configFiles = VpDiagnostics::ReportConfigFiles();
 
+			// TD-34: Declare ScopedTempDir BEFORE ReportRun so ~ReportRun() joins workers before fs::remove_all.
+			ScopedTempDir folderGuard(TempFolder(L"vp-wp17-reports"));
 			VpDiagnostics::ReportRun run;
 			Assert::IsTrue(run.TryBegin(GetTickCount64()));
 			auto inputs = run.NewInputs("test", nullptr);
@@ -794,16 +852,13 @@ namespace VideoProcessorTest
 			probe.RequestThumbnail(probeInputs, true, nullptr);
 			Assert::AreEqual(std::string("no active VP Renderer"), probeInputs.thumbnailNote);
 
-			const std::wstring folder = TempFolder(L"vp-wp17-reports");
+			const std::wstring& folder = folderGuard.path;
 			inputs->reportsDirectory = folder;
 			const size_t before = StateReport::ListReports(folder).size();
 			Assert::IsTrue(run.Start(inputs, nullptr, 0));   // no window: the result is dropped
 			Assert::IsTrue(run.WaitForExit(GetTickCount64() + 60000, 60000), L"the worker finishes");
 			const auto reports = StateReport::ListReports(folder);
 			Assert::AreEqual(before + 1, reports.size(), L"one bundle written");
-			for (const std::wstring& report : reports)
-				DeleteFileW((folder + L"\\" + report).c_str());
-			RemoveDirectoryW(folder.c_str());
 			run.End();
 		}
 
@@ -827,7 +882,8 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(NewestScreenshotSinceFindsTheThumbnailSource)
 		{
-			const std::wstring folder = TempFolder(L"vp-wp17-shots");
+			ScopedTempDir folderGuard(TempFolder(L"vp-wp17-shots"));
+			const std::wstring& folder = folderGuard.path;
 			FILETIME before = {};
 			GetSystemTimeAsFileTime(&before);
 			Assert::IsTrue(VpDiagnostics::NewestScreenshotSince(folder, before).empty());
@@ -835,20 +891,369 @@ namespace VideoProcessorTest
 			const std::wstring txt = folder + L"\\b.txt";
 			for (const std::wstring& path : { png, txt })
 			{
-				HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-				Assert::IsTrue(h != INVALID_HANDLE_VALUE);
+				ScopedWinHandle h(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
+				Assert::IsTrue(h.handle != INVALID_HANDLE_VALUE);
 				FILETIME later = before;
 				reinterpret_cast<ULARGE_INTEGER*>(&later)->QuadPart += 10000000ull;
-				SetFileTime(h, nullptr, nullptr, &later);
-				CloseHandle(h);
+				SetFileTime(h.handle, nullptr, nullptr, &later);
 			}
 			Assert::IsTrue(VpDiagnostics::NewestScreenshotSince(folder, before) == png);
 			FILETIME after = before;
 			reinterpret_cast<ULARGE_INTEGER*>(&after)->QuadPart += 20000000ull;
 			Assert::IsTrue(VpDiagnostics::NewestScreenshotSince(folder, after).empty());
-			DeleteFileW(png.c_str());
-			DeleteFileW(txt.c_str());
-			RemoveDirectoryW(folder.c_str());
+		}
+
+		// GAP-17: DiagnosticsReportRun overlapping multi-worker workers_ tracking & currentWorker_->readyToFinish guard.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap17ReportRunOverlappingWorkersAndReadyToFinishGuard)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap17ReportRunOverlappingWorkersAndReadyToFinishGuard)
+		{
+			struct Gap17ScopedTempDir
+			{
+				std::wstring path;
+				explicit Gap17ScopedTempDir(const wchar_t* prefix) : path(TempFolder(prefix)) {}
+				~Gap17ScopedTempDir()
+				{
+					if (path.empty())
+						return;
+					for (const std::wstring& r : StateReport::ListReports(path))
+						DeleteFileW((path + L"\\" + r).c_str());
+					RemoveDirectoryW(path.c_str());
+				}
+			};
+			class ThumbnailAcceptRenderer final : public IVideoRenderer
+			{
+			public:
+				size_t GetConvertedQueueSize() override { return 0; }
+				bool OnVideoState(VideoStateComPtr&) override { return true; }
+				void OnVideoFrame(VideoFrame&) override {}
+				HRESULT OnWindowsEvent(LONG_PTR, LONG_PTR) override { return S_OK; }
+				void Build() override {}
+				void Start() override {}
+				void Stop() override {}
+				void Reset() override {}
+				void OnSize() override {}
+				void OnPaint() override {}
+				void SetFrameQueueMaxSize(size_t) override {}
+				void SetSceneAwareTimingCorrection(bool) override {}
+				size_t GetFrameQueueSize() override { return 0; }
+				double EntryLatencyMs() const override { return 0.0; }
+				double ExitLatencyMs() const override { return 0.0; }
+				uint64_t DroppedFrameCount() const override { return 0; }
+				bool RequestRenderedOutputCapture(CString&) override { return true; }
+			};
+
+			Gap17ScopedTempDir tempDir(L"vp-gap17-reports");
+			ThumbnailAcceptRenderer fakeRenderer;
+			VpDiagnostics::ReportRun run;
+			struct ExitGuard
+			{
+				VpDiagnostics::ReportRun& r;
+				~ExitGuard()
+				{
+					(void)r.WaitForExit(GetTickCount64() + 15000, 15000);
+					r.End();
+				}
+			} exitGuard{ run };
+
+			// Worker 1 starts at t = 1000 with thumbnail wait active (blocks until cancelled or 4 s).
+			Assert::IsTrue(run.TryBegin(1000), L"GAP-17: Worker 1 TryBegin(1000) must succeed");
+			auto inputs1 = run.NewInputs("gap17-worker1", nullptr);
+			inputs1->reportsDirectory = tempDir.path;
+			inputs1->vpRoot = tempDir.path;
+			run.RequestThumbnail(*inputs1, true, &fakeRenderer);
+			Assert::IsTrue(run.Start(inputs1, nullptr, 0), L"GAP-17: Worker 1 Start must succeed");
+			Assert::IsTrue(run.Busy());
+
+			// Negative control: before 120000 ms timeout, TryBegin must refuse overlap.
+			Assert::IsFalse(run.TryBegin(121000), L"GAP-17 negative control: TryBegin within 120000 ms must refuse");
+
+			// Past synthetic 120000 ms timeout (t = 121001): TryBegin allows Worker 2 while Worker 1 is still active.
+			Assert::IsTrue(run.TryBegin(121001), L"GAP-17: TryBegin(121001) past 120000 ms must succeed");
+			auto inputs2 = run.NewInputs("gap17-worker2", nullptr);
+			inputs2->reportsDirectory = tempDir.path;
+			inputs2->vpRoot = tempDir.path;
+			run.RequestThumbnail(*inputs2, true, &fakeRenderer);
+			Assert::IsTrue(run.Start(inputs2, nullptr, 0), L"GAP-17: Worker 2 Start must succeed");
+			Assert::IsTrue(run.Busy());
+
+			// Stale Worker 1 delivers a Result* to Finish() while Worker 2 is still in its thumbnail wait
+			// (currentWorker_->readyToFinish == false): Busy() MUST remain true!
+			auto* staleResult = new StateReport::Result();
+			staleResult->ok = true;
+			staleResult->fileName = "stale-worker1.zip";
+			const std::string staleMsg = run.Finish(reinterpret_cast<LPARAM>(staleResult));
+			Assert::IsTrue(staleMsg.find("stale-worker1.zip") != std::string::npos);
+			Assert::IsTrue(run.Busy(),
+				L"GAP-17: stale Worker 1 Finish() must NOT clear Busy() while Worker 2 is not readyToFinish");
+
+			// WaitForExit cancels and joins BOTH workers (setting Worker 2 readyToFinish = true).
+			Assert::IsTrue(run.WaitForExit(GetTickCount64() + 15000, 15000),
+				L"GAP-17: WaitForExit must cancel and join both overlapping workers");
+
+			// Once Worker 2 is readyToFinish, Finish() clears Busy().
+			auto* finalResult = new StateReport::Result();
+			finalResult->ok = true;
+			finalResult->fileName = "worker2.zip";
+			(void)run.Finish(reinterpret_cast<LPARAM>(finalResult));
+			Assert::IsFalse(run.Busy(), L"GAP-17: Worker 2 Finish() after readyToFinish must clear Busy()");
+		}
+
+		// GAP-18: Batch-1 RawCorpusSegment::LoadFrame path-traversal / V210 & UYVY row-stride guards & RawCaptureRecorder directories.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap18RawCorpusSegmentLoadFrameGuardsAndRecorderDirectories)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap18RawCorpusSegmentLoadFrameGuardsAndRecorderDirectories)
+		{
+			struct ScopedTree
+			{
+				std::string root;
+				std::vector<std::string> files;
+				std::vector<std::string> dirs;
+				~ScopedTree()
+				{
+					for (auto it = files.rbegin(); it != files.rend(); ++it)
+						DeleteFileA(it->c_str());
+					for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+						RemoveDirectoryA(it->c_str());
+					if (!root.empty())
+						RemoveDirectoryA(root.c_str());
+				}
+			};
+
+			const std::wstring wfolder = TempFolder(L"vp-gap18-raw");
+			ScopedTree tree;
+			tree.root = std::string(CStringA(wfolder.c_str()).GetString());
+
+			auto writeBin = [&](const std::string& name, size_t byteCount, uint8_t fill) {
+				const std::string full = tree.root + "\\" + name;
+				std::ofstream out(full, std::ios::binary | std::ios::trunc);
+				std::vector<uint8_t> buf(byteCount, fill);
+				out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+				tree.files.push_back(full);
+			};
+
+			// Valid V210 (1920x2, rowBytes = 5120 -> 10240 bytes) & UYVY (1920x2, rowBytes = 3840 -> 7680 bytes).
+			writeBin("v210.bin", 5120u * 2u, 0x3Au);
+			writeBin("v210_short.bin", 5120u * 2u - 1u, 0x3Au);
+			writeBin("uyvy.bin", 3840u * 2u, 0x5Cu);
+			writeBin("uyvy_short.bin", 3840u * 2u - 1u, 0x5Cu);
+
+			RawCorpusSegment v210Seg;
+			v210Seg.folder = tree.root;
+			v210Seg.width = 1920;
+			v210Seg.height = 2;
+			v210Seg.encoding = VideoFrameEncoding::V210;
+			v210Seg.rowBytes = 5120;
+			{ RawCorpusFrame f; f.sequence = 1; f.file = "v210.bin"; f.counter = 1; v210Seg.frames.push_back(f); }
+
+			std::vector<uint8_t> loaded;
+			Assert::IsTrue(v210Seg.LoadFrame(0, loaded, false), L"GAP-18: valid V210 frame must load");
+			Assert::AreEqual(size_t(5120u * 2u), loaded.size());
+
+			RawCorpusSegment uyvySeg;
+			uyvySeg.folder = tree.root;
+			uyvySeg.width = 1920;
+			uyvySeg.height = 2;
+			uyvySeg.encoding = VideoFrameEncoding::UYVY;
+			uyvySeg.rowBytes = 3840;
+			{ RawCorpusFrame f; f.sequence = 1; f.file = "uyvy.bin"; f.counter = 1; uyvySeg.frames.push_back(f); }
+			Assert::IsTrue(uyvySeg.LoadFrame(0, loaded, false), L"GAP-18: valid UYVY frame must load");
+			Assert::AreEqual(size_t(3840u * 2u), loaded.size());
+
+			// Negative controls: mutate one field at a time on the identical corpus.
+			for (const char* badName : { "..\\secret.bin", "sub/frame.bin", "C:frame.bin", "" })
+			{
+				RawCorpusSegment bad = v210Seg;
+				bad.frames[0].file = badName;
+				Assert::IsFalse(bad.LoadFrame(0, loaded, false),
+					L"GAP-18 negative control: path-traversal or separator filename must fail closed");
+			}
+			{
+				RawCorpusSegment zeroW = v210Seg;
+				zeroW.width = 0;
+				Assert::IsFalse(zeroW.LoadFrame(0, loaded, false), L"GAP-18 negative control: width == 0 must fail");
+			}
+			{
+				RawCorpusSegment shortV210Stride = v210Seg;
+				shortV210Stride.rowBytes = 5119;
+				Assert::IsFalse(shortV210Stride.LoadFrame(0, loaded, false),
+					L"GAP-18 negative control: V210 rowBytes == 5119 (< 5120) must fail");
+			}
+			{
+				RawCorpusSegment shortUyvyStride = uyvySeg;
+				shortUyvyStride.rowBytes = 3839;
+				Assert::IsFalse(shortUyvyStride.LoadFrame(0, loaded, false),
+					L"GAP-18 negative control: UYVY rowBytes == 3839 (< 3840) must fail");
+			}
+			{
+				RawCorpusSegment truncV210 = v210Seg;
+				truncV210.frames[0].file = "v210_short.bin";
+				Assert::IsFalse(truncV210.LoadFrame(0, loaded, false),
+					L"GAP-18 negative control: truncated V210 payload must fail");
+			}
+			{
+				RawCorpusSegment truncUyvy = uyvySeg;
+				truncUyvy.frames[0].file = "uyvy_short.bin";
+				Assert::IsFalse(truncUyvy.LoadFrame(0, loaded, false),
+					L"GAP-18 negative control: truncated UYVY payload must fail");
+			}
+
+			// RawCaptureRecorder nested absolute & relative local directory creation + UNC prefix parsing without SMB timeouts.
+			{
+				const std::string nested = tree.root + "\\nested\\level2";
+				tree.dirs.push_back(tree.root + "\\nested");
+				tree.dirs.push_back(nested);
+
+				RawCaptureOptions opts;
+				opts.root = nested;
+				opts.watchFiles = false;
+				opts.minFreeGb = 0.0;
+				RawCaptureRecorder rec(opts);
+				Assert::IsTrue(rec.Enabled());
+				const DWORD attr = GetFileAttributesA(nested.c_str());
+				Assert::IsTrue(attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0,
+					L"GAP-18: RawCaptureRecorder must create nested drive-letter directories");
+			}
+			{
+				struct ScopedWorkingDir
+				{
+					std::string saved;
+					bool switched = false;
+					explicit ScopedWorkingDir(const std::string& target)
+					{
+						const DWORD needed = GetCurrentDirectoryA(0, nullptr);
+						if (needed > 1)
+						{
+							std::vector<char> buf(needed, '\0');
+							if (GetCurrentDirectoryA(needed, buf.data()) > 0)
+								saved = buf.data();
+						}
+						switched = !saved.empty() && SetCurrentDirectoryA(target.c_str()) != FALSE;
+					}
+					~ScopedWorkingDir()
+					{
+						if (switched && !saved.empty())
+							SetCurrentDirectoryA(saved.c_str());
+					}
+				} cwdGuard(tree.root);
+				Assert::IsTrue(cwdGuard.switched, L"GAP-18: SetCurrentDirectoryA to temp root must succeed");
+
+				tree.dirs.push_back(tree.root + "\\rel_nested");
+				tree.dirs.push_back(tree.root + "\\rel_nested\\level2");
+
+				RawCaptureOptions relOpts;
+				relOpts.root = "rel_nested\\level2";
+				relOpts.watchFiles = false;
+				relOpts.minFreeGb = 0.0;
+				RawCaptureRecorder relRec(relOpts);
+				Assert::IsTrue(relRec.Enabled());
+				const DWORD relAttr = GetFileAttributesA((tree.root + "\\rel_nested\\level2").c_str());
+				Assert::IsTrue(relAttr != INVALID_FILE_ATTRIBUTES && (relAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
+					L"GAP-18: RawCaptureRecorder must create nested local relative directories");
+			}
+			{
+				// Local Win32 extended-length prefix ("\\?\C:...") enters CreateDirectories' leading-"\\" UNC branch
+				// (server = "?", share = "C:") on local disk with zero SMB network traffic or timeouts:
+				// 1) bare "\\?\C:" (no trailing subpath -> shareEnd == npos early return),
+				// 2) "\\?\<tree.root>\unc_sub1\unc_sub2" (shareEnd != npos -> creates nested subdirectories).
+				Assert::IsTrue(tree.root.size() >= 3 && tree.root[1] == ':', L"temp root must have drive prefix");
+				{
+					RawCaptureOptions bareUncOpts;
+					bareUncOpts.root = "\\\\?\\" + tree.root.substr(0, 2);
+					bareUncOpts.watchFiles = false;
+					bareUncOpts.minFreeGb = 0.0;
+					RawCaptureRecorder bareUncRec(bareUncOpts);
+					Assert::IsTrue(bareUncRec.Enabled());
+				}
+				{
+					const std::string uncSub1 = tree.root + "\\unc_sub1";
+					const std::string uncSub2 = uncSub1 + "\\unc_sub2";
+					tree.dirs.push_back(uncSub1);
+					tree.dirs.push_back(uncSub2);
+
+					RawCaptureOptions subUncOpts;
+					subUncOpts.root = "\\\\?\\" + uncSub2;
+					subUncOpts.watchFiles = false;
+					subUncOpts.minFreeGb = 0.0;
+					RawCaptureRecorder subUncRec(subUncOpts);
+					Assert::IsTrue(subUncRec.Enabled());
+					const DWORD uncAttr = GetFileAttributesA(uncSub2.c_str());
+					Assert::IsTrue(uncAttr != INVALID_FILE_ATTRIBUTES && (uncAttr & FILE_ATTRIBUTE_DIRECTORY) != 0,
+						L"GAP-18: UNC-branch trailing subpath must create nested directories cleanly");
+				}
+			}
+		}
+
+		// GAP-19 (Part 1): Batch-1 StoreZipWriter 65535-entry cap, "name bounds", and "directory bounds" guards.
+		BEGIN_TEST_METHOD_ATTRIBUTE(Gap19StoreZipWriterEntryCapAndCentralDirectoryBounds)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Gap19StoreZipWriterEntryCapAndCentralDirectoryBounds)
+		{
+			// 1. 65535-entry cap: accept 65,535 empty entries and reject entry 65,536.
+			{
+				StoreZipWriter zip;
+				char nameBuf[16] = {};
+				for (uint32_t i = 0; i < 65535u; ++i)
+				{
+					std::snprintf(nameBuf, sizeof(nameBuf), "f%u", i);
+					Assert::IsTrue(zip.Add(nameBuf, "", 0u), L"GAP-19: StoreZipWriter::Add must accept up to 65535 entries");
+				}
+				Assert::AreEqual(size_t(65535u), zip.EntryCount());
+				Assert::IsFalse(zip.Add("overflow_65536", "", 0u),
+					L"GAP-19: StoreZipWriter::Add must reject entry 65536");
+				Assert::AreEqual(size_t(65535u), zip.EntryCount());
+			}
+
+			// 2. Central-directory "name bounds" and trailing-byte "directory bounds" guards on a valid Finish() buffer.
+			StoreZipWriter smallZip;
+			Assert::IsTrue(smallZip.Add("a.txt", "hello"));
+			const std::vector<unsigned char> validArchive = smallZip.Finish();
+
+			std::vector<StoreZipWriter::ReadEntry> entries;
+			std::string err;
+			Assert::IsTrue(StoreZipWriter::Read(validArchive, entries, &err), L"GAP-19 positive control: valid zip reads cleanly");
+			Assert::AreEqual(size_t(1u), entries.size());
+			Assert::AreEqual(std::string("hello"), entries[0].data);
+
+			const size_t eocdOffset = validArchive.size() - 22u;
+			const uint32_t dirSize = static_cast<uint32_t>(validArchive[eocdOffset + 12])
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 13]) << 8u)
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 14]) << 16u)
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 15]) << 24u);
+			const uint32_t dirOffset = static_cast<uint32_t>(validArchive[eocdOffset + 16])
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 17]) << 8u)
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 18]) << 16u)
+				| (static_cast<uint32_t>(validArchive[eocdOffset + 19]) << 24u);
+
+			// (a) Inflate central-directory extraLength by +1 -> fails with "name bounds".
+			{
+				std::vector<unsigned char> inflatedExtra = validArchive;
+				inflatedExtra[dirOffset + 30u] = 1u;
+				inflatedExtra[dirOffset + 31u] = 0u;
+				err.clear();
+				Assert::IsFalse(StoreZipWriter::Read(inflatedExtra, entries, &err),
+					L"GAP-19: inflated extraLength must fail StoreZipWriter::Read");
+				Assert::AreEqual(std::string("name bounds"), err);
+			}
+
+			// (b) Insert 1 trailing byte before EOCD and adjust EOCD directorySize by +1 -> fails with "directory bounds".
+			{
+				std::vector<unsigned char> trailingByte = validArchive;
+				trailingByte.insert(trailingByte.begin() + static_cast<ptrdiff_t>(eocdOffset), static_cast<unsigned char>(0x00u));
+				const size_t newEocd = trailingByte.size() - 22u;
+				const uint32_t newDirSize = dirSize + 1u;
+				trailingByte[newEocd + 12u] = static_cast<unsigned char>(newDirSize & 0xFFu);
+				trailingByte[newEocd + 13u] = static_cast<unsigned char>((newDirSize >> 8u) & 0xFFu);
+				trailingByte[newEocd + 14u] = static_cast<unsigned char>((newDirSize >> 16u) & 0xFFu);
+				trailingByte[newEocd + 15u] = static_cast<unsigned char>((newDirSize >> 24u) & 0xFFu);
+				err.clear();
+				Assert::IsFalse(StoreZipWriter::Read(trailingByte, entries, &err),
+					L"GAP-19: trailing byte before EOCD must fail StoreZipWriter::Read");
+				Assert::AreEqual(std::string("directory bounds"), err);
+			}
 		}
 	};
 }

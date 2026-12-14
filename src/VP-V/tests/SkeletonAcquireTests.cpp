@@ -1635,11 +1635,16 @@ namespace SkeletonAcquireTestsNs
 		auto done = std::make_shared<std::promise<void>>();
 		std::future<void> fut = done->get_future();
 		std::thread t([f, done]() mutable {
-			f();
-			done->set_value();
+			try {
+				f();
+				done->set_value();
+			} catch (...) {
+				done->set_exception(std::current_exception());
+			}
 		});
 		if (fut.wait_for(std::chrono::milliseconds(ms)) == std::future_status::ready) {
 			t.join();
+			fut.get();
 			return true;
 		}
 		t.detach();   // deadlocked: the state is shared_ptr-owned by the thread; the test fails
@@ -1813,6 +1818,7 @@ namespace SkeletonAcquireTestsNs
 				SkeletonMemo m;
 				std::atomic<bool> aStarted{ false }, release{ false };
 				std::atomic<int> aCalls{ 0 };
+				size_t parked = 0;
 				AcquireResult r0, r1, r2;
 			};
 			auto st = std::make_shared<S>();
@@ -1827,23 +1833,34 @@ namespace SkeletonAcquireTestsNs
 			};
 			st->m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, fa);
 			const bool ran = RunsWithin([st]() {
-				std::thread t0([st]() { st->r0 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
+				std::thread t0, t1, t2;
+				struct ReleaseJoinGuard {
+					std::shared_ptr<S> s;
+					std::thread& a;
+					std::thread& b;
+					std::thread& c;
+					~ReleaseJoinGuard() {
+						s->release.store(true);
+						if (a.joinable()) a.join();
+						if (b.joinable()) b.join();
+						if (c.joinable()) c.join();
+					}
+				} guard{ st, t0, t1, t2 };
+				t0 = std::thread([st]() { st->r0 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
 				WaitFlag(st->aStarted);
-				std::thread t1([st]() { st->r1 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
-				std::thread t2([st]() { st->r2 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
+				t1 = std::thread([st]() { st->r1 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
+				t2 = std::thread([st]() { st->r2 = st->m.Acquire(kP10GrainSplit, 4, AcquireForm::Cpu); });
 				{
 					const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
 					while (st->m.ActiveWaiterCount() < 2u && std::chrono::steady_clock::now() < deadline)
 						std::this_thread::yield();
 				}
-				Assert::AreEqual<size_t>(2u, st->m.ActiveWaiterCount(),
-					L"both waiter threads must be parked in cv_.wait before release");
+				st->parked = st->m.ActiveWaiterCount();
 				st->release = true;
-				t0.join();
-				t1.join();
-				t2.join();
 			}, 15000);
 			Assert::IsTrue(ran, L"two waiters on one in-flight key complete");
+			Assert::AreEqual<size_t>(2u, st->parked,
+				L"both waiter threads must be parked in cv_.wait before release");
 			Assert::IsTrue(st->r0.status == AcquireStatus::FilledAtRead, L"the filler filled");
 			Assert::IsTrue(st->r1.status == AcquireStatus::Reused && st->r2.status == AcquireStatus::Reused, L"both waiters reuse the one fill");
 			Assert::IsTrue(st->r1.cause != AcquireCause::Reentrant && st->r2.cause != AcquireCause::Reentrant, L"no false Reentrant");
@@ -2207,15 +2224,17 @@ namespace SkeletonAcquireTestsNs
 				std::atomic<bool> releaseFill{ false };
 				std::atomic<bool> allowSuccess{ false };
 				std::atomic<int> calls{ 0 };
+				size_t parked = 0;
 				AcquireResult t1Res, t2Res;
 			};
 			auto st = std::make_shared<WaitState>();
+			WaitState* wp = st.get();
 			OwnerFill cf;
-			cf.fill = [st](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) -> bool {
-				st->calls.fetch_add(1);
-				if (!st->allowSuccess.load()) {
-					st->inFill.store(true);
-					WaitFlag(st->releaseFill);
+			cf.fill = [wp](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+				wp->calls.fetch_add(1);
+				if (!wp->allowSuccess.load()) {
+					wp->inFill.store(true);
+					WaitFlag(wp->releaseFill);
 					out.pending = true;
 					out.declineReason = "in flight";
 					return false;
@@ -2226,9 +2245,20 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(st->memo.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, cf) == SkeletonMemo::Registration::Registered);
 
 			const bool ran = RunsWithin([st]() {
-				std::thread t1([st]() { st->t1Res = st->memo.Acquire(kP10GrainSplit, 20u, AcquireForm::Cpu); });
+				std::thread t1, t2;
+				struct ReleaseJoinGuard {
+					std::shared_ptr<WaitState> s;
+					std::thread& a;
+					std::thread& b;
+					~ReleaseJoinGuard() {
+						s->releaseFill.store(true);
+						if (a.joinable()) a.join();
+						if (b.joinable()) b.join();
+					}
+				} guard{ st, t1, t2 };
+				t1 = std::thread([st]() { st->t1Res = st->memo.Acquire(kP10GrainSplit, 20u, AcquireForm::Cpu); });
 				WaitFlag(st->inFill);
-				std::thread t2([st]() {
+				t2 = std::thread([st]() {
 					st->t2Started.store(true);
 					st->t2Res = st->memo.Acquire(kP10GrainSplit, 20u, AcquireForm::Cpu);
 				});
@@ -2238,13 +2268,12 @@ namespace SkeletonAcquireTestsNs
 					while (st->memo.ActiveWaiterCount() < 1u && std::chrono::steady_clock::now() < deadline)
 						std::this_thread::yield();
 				}
-				Assert::AreEqual<size_t>(1u, st->memo.ActiveWaiterCount(),
-					L"Thread 2 must be parked in cv_.wait before t1 returns ReadbackPending");
+				st->parked = st->memo.ActiveWaiterCount();
 				st->releaseFill.store(true);
-				t1.join();
-				t2.join();
 			}, 10000);
 			Assert::IsTrue(ran, L"concurrent ReadbackPending waiters wake promptly without deadlock");
+			Assert::AreEqual<size_t>(1u, st->parked,
+				L"Thread 2 must be parked in cv_.wait before t1 returns ReadbackPending");
 			Assert::AreEqual(1, st->calls.load(), L"concurrent waiter woke from t1's fill rather than running a second fill");
 			Assert::IsTrue(st->t1Res.status == AcquireStatus::Unavailable && st->t1Res.cause == AcquireCause::ReadbackPending,
 				L"caller thread finishes with ReadbackPending");
@@ -2402,6 +2431,21 @@ namespace SkeletonAcquireTestsNs
 			// Start fill #1 on a worker thread and wait until it is actively in flight.
 			AcquireResult r1;
 			std::thread t1([&]() { r1 = memo.Acquire(kP10GrainSplit, 42u, AcquireForm::Cpu); });
+			struct JoinGuard {
+				std::mutex& mtx;
+				std::condition_variable& cond;
+				bool& rel;
+				std::thread& th;
+				~JoinGuard() {
+					{
+						std::lock_guard<std::mutex> lk(mtx);
+						rel = true;
+					}
+					cond.notify_all();
+					if (th.joinable())
+						th.join();
+				}
+			} joinGuard{ m, cv, release, t1 };
 			{
 				std::unique_lock<std::mutex> lk(m);
 				Assert::IsTrue(cv.wait_for(lk, std::chrono::seconds(2), [&]() { return entered; }), L"fill entered");
@@ -2420,7 +2464,8 @@ namespace SkeletonAcquireTestsNs
 				release = true;
 			}
 			cv.notify_all();
-			t1.join();
+			if (t1.joinable())
+				t1.join();
 			Assert::AreEqual(1, starts.load(), L"no second producer ran after join");
 
 			// Negative control: an unaffected frame (seq 43) still fills normally.
@@ -2570,4 +2615,420 @@ namespace SkeletonAcquireTestsNs
 			Assert::IsTrue(m.Decisions().empty(), L"Clear() must clear stale lastCause_ fallback decisions");
 		}
 	};
+	TEST_CLASS(SkeletonAcquireBatch3Param0AndReadOnlyApiTests)
+	{
+	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(DualParam0OwnerFillRoutingCanonicalizationAndUnregister)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DualParam0OwnerFillRoutingCanonicalizationAndUnregister)
+		{
+			SkeletonMemo m;
+			const std::string p7Unit = SkeletonMemo::OwnerUnitOf(kP7CameraFit);
+			Assert::IsFalse(p7Unit.empty(), L"kP7CameraFit must have a catalog owner unit");
+
+			std::atomic<int> defaultCalls{ 0 };
+			std::atomic<int> param1Calls{ 0 };
+
+			OwnerFill defaultFill;
+			defaultFill.fill = [&defaultCalls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				++defaultCalls;
+				out.bytes = { 0xA0, 0xA1, 0xA2, 0xA3 };
+				return true;
+			};
+
+			OwnerFill param1Fill;
+			param1Fill.variantAxes = VariantKey::kAxisParam0;
+			param1Fill.defaults.width = 1920;
+			param1Fill.defaults.height = 1080;
+			param1Fill.hasRequiredParam0 = true;
+			param1Fill.requiredParam0 = 1;
+			param1Fill.fill = [&param1Calls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+				++param1Calls;
+				out.bytes = { 0xB1, 0xB2, 0xB3, 0xB4, 0xB5 };
+				return true;
+			};
+
+			Assert::IsTrue(m.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, p7Unit, defaultFill)
+				== SkeletonMemo::Registration::Registered, L"default param0==0 CPU fill registered");
+			Assert::IsTrue(m.RegisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, p7Unit, param1Fill)
+				== SkeletonMemo::Registration::Registered, L"param0==1 variant CPU fill registered alongside default");
+
+			VariantKey v0;
+			VariantKey v1;
+			v1.param0 = 1;
+			VariantKey v2;
+			v2.param0 = 2;
+
+			Assert::IsTrue(m.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, v0), L"default owner present");
+			Assert::IsTrue(m.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, v1), L"param0==1 owner present");
+
+			const uint64_t seq = 12;
+			const AcquireResult r0 = m.Acquire(kP7CameraFit, seq, AcquireForm::Cpu, v0);
+			Assert::IsTrue(r0.status == AcquireStatus::FilledAtRead && r0.cpu != nullptr && r0.cpuBytes == 4,
+				L"param0==0 must route to default fill");
+			Assert::AreEqual(uint8_t(0xA0), r0.cpu[0]);
+
+			const AcquireResult r1 = m.Acquire(kP7CameraFit, seq, AcquireForm::Cpu, v1);
+			Assert::IsTrue(r1.status == AcquireStatus::FilledAtRead && r1.cpu != nullptr && r1.cpuBytes == 5,
+				L"param0==1 must route to variantOwners_ fill");
+			Assert::AreEqual(uint8_t(0xB1), r1.cpu[0]);
+
+			// Negative control: undeclared param0==2 must fail with VariantUndeclared.
+			const AcquireResult r2 = m.Acquire(kP7CameraFit, seq, AcquireForm::Cpu, v2);
+			Assert::IsTrue(r2.status == AcquireStatus::Unavailable && r2.cause == AcquireCause::VariantUndeclared,
+				L"negative control: param0==2 must be refused as VariantUndeclared");
+
+			// Crop canonicalization for param0==1: full-frame crop matching defaults {1920, 1080} must hit HasReadyCpu.
+			VariantKey v1FullCrop;
+			v1FullCrop.param0 = 1;
+			v1FullCrop.cropX = 0;
+			v1FullCrop.cropY = 0;
+			v1FullCrop.cropW = 1920;
+			v1FullCrop.cropH = 1080;
+			size_t readyBytes = 0;
+			Assert::IsTrue(m.HasReadyCpu(kP7CameraFit, seq, v1FullCrop, &readyBytes),
+				L"GAP-01: HasReadyCpu must resolve param0==1 OwnerLocked defaults to canonicalize full-frame crop");
+			Assert::AreEqual<size_t>(5, readyBytes);
+
+			// Patch 1 v2 [MAJ-03]: CopyPublished(id, seq, dst, n, v) forwards VariantKey & canonicalizes against variant owner defaults.
+			std::array<uint8_t, 4> cp0{};
+			Assert::IsTrue(m.CopyPublished(kP7CameraFit, seq, cp0.data(), cp0.size(), v0),
+				L"GAP-01: CopyPublished default param0==0 must succeed");
+			Assert::AreEqual(uint8_t(0xA0), cp0[0]);
+			Assert::AreEqual(uint8_t(0xA3), cp0[3]);
+
+			std::array<uint8_t, 5> cp1{};
+			Assert::IsTrue(m.CopyPublished(kP7CameraFit, seq, cp1.data(), cp1.size(), v1),
+				L"GAP-01: CopyPublished must forward VariantKey param0==1");
+			Assert::AreEqual(uint8_t(0xB1), cp1[0]);
+			Assert::AreEqual(uint8_t(0xB5), cp1[4]);
+
+			std::array<uint8_t, 5> cp1Full{};
+			Assert::IsTrue(m.CopyPublished(kP7CameraFit, seq, cp1Full.data(), cp1Full.size(), v1FullCrop),
+				L"GAP-01: CopyPublished must canonicalize full-frame crop via param0==1 OwnerLocked defaults");
+			Assert::AreEqual(uint8_t(0xB1), cp1Full[0]);
+			Assert::AreEqual(uint8_t(0xB5), cp1Full[4]);
+			Assert::IsFalse(m.CopyPublished(kP7CameraFit, seq, cp1.data(), 4, v1),
+				L"GAP-01 negative control: CopyPublished with mismatched byte length must return false");
+			Assert::IsFalse(m.CopyPublished(kP7CameraFit, seq, cp1.data(), cp1.size(), v2),
+				L"GAP-01 negative control: CopyPublished with undeclared param0==2 must return false");
+
+			// Patch 1 v2 [MAJ-03]: WouldAdmitAhead(id, seq, v) and CheckAheadAdmitted(id, seq, cause, v) forward VariantKey
+			// into OwnerLocked(..., v) so param0==1 full-frame crop canonicalizes against param1Fill.defaults (1920x1080).
+			QueueWindow win;
+			win.current = seq;
+			win.back = 2;
+			win.ahead = 4;
+			win.aheadCompute = 4;
+			win.aheadBinding = AheadBinding::Consumer;
+			m.SetWindow(win);
+			m.OnSeal(seq);
+
+			AheadPlan aheadPlan;
+			aheadPlan.depth.push_back(AheadPlan::Entry{ uint16_t(kP7CameraFit), v1.Canonical().Hash(), 1 });
+			aheadPlan.depth.push_back(AheadPlan::Entry{ uint16_t(kP7CameraFit), 0, 3 });
+			m.SetAheadPlan(aheadPlan);
+
+			Assert::IsTrue(m.WouldAdmitAhead(kP7CameraFit, seq + 2, v0),
+				L"GAP-01: default param0==0 uses depth 3 and admits seq+2");
+			Assert::IsTrue(m.WouldAdmitAhead(kP7CameraFit, seq + 1, v1FullCrop),
+				L"GAP-01: param0==1 full-frame crop admits seq+1 within planned depth 1");
+			Assert::IsFalse(m.WouldAdmitAhead(kP7CameraFit, seq + 2, v1),
+				L"GAP-01: param0==1 planned depth 1 refuses seq+2");
+			Assert::IsFalse(m.WouldAdmitAhead(kP7CameraFit, seq + 2, v1FullCrop),
+				L"GAP-01: WouldAdmitAhead must canonicalize full-frame crop via param0==1 OwnerLocked defaults");
+			AcquireCause aheadCause = AcquireCause::None;
+			Assert::IsFalse(m.CheckAheadAdmitted(kP7CameraFit, seq + 2, aheadCause, v1FullCrop),
+				L"GAP-01: CheckAheadAdmitted must forward VariantKey into OwnerLocked");
+			Assert::IsTrue(aheadCause == AcquireCause::NotPlannedAhead);
+
+			// UnregisterOwnerFill must erase BOTH owners_ and variantOwners_.
+			Assert::IsTrue(m.UnregisterOwnerFill(kP7CameraFit, AcquireForm::Cpu, p7Unit),
+				L"UnregisterOwnerFill must succeed for owning unit");
+			Assert::IsFalse(m.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, v0),
+				L"GAP-01: default owner must be erased after UnregisterOwnerFill");
+			Assert::IsFalse(m.HasOwnerFill(kP7CameraFit, AcquireForm::Cpu, v1),
+				L"GAP-01: param0==1 variantOwner must also be erased after UnregisterOwnerFill");
+			Assert::AreEqual(1, defaultCalls.load());
+			Assert::AreEqual(1, param1Calls.load());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(TryReadPublishedCpuAndCopyPublishedPrefixAreNonMutatingNonBlockingAndEpochSafe)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(TryReadPublishedCpuAndCopyPublishedPrefixAreNonMutatingNonBlockingAndEpochSafe)
+		{
+			struct ScopedThreadJoin
+			{
+				std::thread t;
+				~ScopedThreadJoin() { if (t.joinable()) t.join(); }
+			};
+
+			// (a) Miss: non-mutating vs Acquire mutating counters/LastCause.
+			{
+				SkeletonMemo m;
+				const AcquireResult miss = m.TryReadPublishedCpu(kP10GrainSplit, 1);
+				Assert::IsFalse(miss.Ok(), L"TryReadPublishedCpu miss must return !Ok()");
+				uint8_t buf[16] = {};
+				size_t total = 999;
+				Assert::AreEqual<size_t>(0, m.CopyPublishedPrefix(kP10GrainSplit, 1, buf, sizeof(buf), VariantKey(), &total));
+				Assert::AreEqual<uint64_t>(0, m.CountersOf(kP10GrainSplit).Unavailable(),
+					L"TryReadPublishedCpu/CopyPublishedPrefix miss must not increment Unavailable()");
+				Assert::IsTrue(m.Decisions().empty(), L"miss must not latch fallback decisions");
+				Assert::IsTrue(m.LastCause(kP10GrainSplit).empty(), L"miss must not set LastCause");
+
+				// Negative control: Acquire on same missing product increments NoOwnerFill and sets LastCause.
+				const AcquireResult acqMiss = m.Acquire(kP10GrainSplit, 1, AcquireForm::Cpu);
+				Assert::IsTrue(acqMiss.status == AcquireStatus::Unavailable && acqMiss.cause == AcquireCause::NoOwnerFill);
+				Assert::AreEqual<uint64_t>(1, m.CountersOf(kP10GrainSplit).unavailable[size_t(AcquireCause::NoOwnerFill)]);
+				Assert::IsFalse(m.LastCause(kP10GrainSplit).empty());
+			}
+
+			// (b) Entry::Filling held on worker -> non-blocking immediate return, then (c) 512-byte prefix copy & (d) BumpEpoch.
+			{
+				SkeletonMemo m;
+				std::mutex gateMu;
+				std::condition_variable gateCv;
+				bool entered = false;
+				bool release = false;
+
+				OwnerFill f;
+				f.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+					{
+						std::lock_guard<std::mutex> lk(gateMu);
+						entered = true;
+					}
+					gateCv.notify_all();
+					{
+						std::unique_lock<std::mutex> lk(gateMu);
+						gateCv.wait(lk, [&] { return release; });
+					}
+					out.bytes.resize(512);
+					for (size_t i = 0; i < out.bytes.size(); ++i)
+						out.bytes[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, f)
+					== SkeletonMemo::Registration::Registered);
+
+				AcquireResult workerRes;
+				{
+					ScopedThreadJoin worker;
+					worker.t = std::thread([&] {
+						workerRes = m.Acquire(kP10GrainSplit, 7, AcquireForm::Cpu);
+					});
+					{
+						std::unique_lock<std::mutex> lk(gateMu);
+						Assert::IsTrue(gateCv.wait_for(lk, std::chrono::seconds(5), [&] { return entered; }),
+							L"worker must enter owner fill");
+					}
+
+					// While Entry::Filling is in flight, both read-only APIs must return immediately without blocking.
+					const AcquireResult whileFilling = m.TryReadPublishedCpu(kP10GrainSplit, 7);
+					Assert::IsFalse(whileFilling.Ok(), L"TryReadPublishedCpu must not block on Entry::Filling");
+					uint8_t tmp[16] = {};
+					Assert::AreEqual<size_t>(0, m.CopyPublishedPrefix(kP10GrainSplit, 7, tmp, sizeof(tmp)),
+						L"CopyPublishedPrefix must return 0 on Entry::Filling without blocking");
+
+					{
+						std::lock_guard<std::mutex> lk(gateMu);
+						release = true;
+					}
+					gateCv.notify_all();
+				}
+				Assert::IsTrue(workerRes.status == AcquireStatus::FilledAtRead && workerRes.cpuBytes == 512);
+
+				// (c) Prefix truncation: 64 of 512 bytes copied, sentinel bytes [64..79] untouched.
+				std::array<uint8_t, 80> dst{};
+				dst.fill(0xEE);
+				size_t total = 0;
+				const size_t copied = m.CopyPublishedPrefix(kP10GrainSplit, 7, dst.data(), 64, VariantKey(), &total);
+				Assert::AreEqual<size_t>(64, copied);
+				Assert::AreEqual<size_t>(512, total);
+				for (size_t i = 0; i < 64; ++i)
+					Assert::AreEqual(static_cast<uint8_t>((i * 7 + 3) & 0xFF), dst[i]);
+				for (size_t i = 64; i < 80; ++i)
+					Assert::AreEqual(uint8_t(0xEE), dst[i], L"sentinel bytes beyond maxBytes must remain untouched");
+
+				const AcquireResult readyRead = m.TryReadPublishedCpu(kP10GrainSplit, 7);
+				Assert::IsTrue(readyRead.Ok() && readyRead.status == AcquireStatus::Reused && readyRead.cpuBytes == 512);
+
+				// (d) Post-BumpEpoch(Flush) refusal.
+				m.BumpEpoch(SkeletonMemo::InvalidateCause::Flush);
+				Assert::IsFalse(m.TryReadPublishedCpu(kP10GrainSplit, 7).Ok(), L"post-BumpEpoch TryReadPublishedCpu must miss");
+				Assert::AreEqual<size_t>(0, m.CopyPublishedPrefix(kP10GrainSplit, 7, dst.data(), 64),
+					L"post-BumpEpoch CopyPublishedPrefix must return 0");
+				Assert::IsFalse(m.HasReadyCpu(kP10GrainSplit, 7), L"post-BumpEpoch HasReadyCpu must return false");
+			}
+
+			// (e) Render-thread lane_.read vs off-render-thread lane_.copyPublished.
+			{
+				SkeletonMemo m;
+				m.SetRenderThread(std::this_thread::get_id());
+				static const std::vector<uint8_t> kRenderLaneBytes = { 0x11, 0x22, 0x33 };
+				static const std::vector<uint8_t> kCopyLaneBytes = { 0x44, 0x55, 0x66, 0x77 };
+				std::atomic<int> readCalls{ 0 };
+				std::atomic<int> copyCalls{ 0 };
+
+				LaneSlotSource src;
+				src.token = &m;
+				src.read = [&](ProductId id, uint64_t seq, AcquireForm form, LaneSlotSource::Read* rd) {
+					if (id == kP4SourceStats && seq == 9 && form == AcquireForm::Cpu && rd) {
+						++readCalls;
+						rd->cpu = kRenderLaneBytes.data();
+						rd->cpuBytes = kRenderLaneBytes.size();
+						return LaneSlotSource::State::Present;
+					}
+					return LaneSlotSource::State::Absent;
+				};
+				src.copyPublished = [&](ProductId id, uint64_t seq, std::vector<uint8_t>* copy) {
+					if (id == kP4SourceStats && seq == 9 && copy) {
+						++copyCalls;
+						*copy = kCopyLaneBytes;
+						return LaneSlotSource::State::Present;
+					}
+					return LaneSlotSource::State::Absent;
+				};
+				m.BindLane(src, {});
+
+				const AcquireResult onRender = m.TryReadPublishedCpu(kP4SourceStats, 9);
+				Assert::IsTrue(onRender.Ok() && onRender.source == AcquireSource::LaneSlot && onRender.cpuBytes == 3);
+				Assert::AreEqual(uint8_t(0x11), onRender.cpu[0]);
+				Assert::AreEqual(1, readCalls.load());
+				Assert::AreEqual(0, copyCalls.load());
+
+				AcquireResult offRender;
+				{
+					ScopedThreadJoin worker;
+					worker.t = std::thread([&] {
+						offRender = m.TryReadPublishedCpu(kP4SourceStats, 9);
+					});
+				}
+				Assert::IsTrue(offRender.Ok() && offRender.source == AcquireSource::LaneSlot && offRender.cpuBytes == 4);
+				Assert::AreEqual(uint8_t(0x44), offRender.cpu[0]);
+				Assert::AreEqual(1, readCalls.load());
+				Assert::AreEqual(1, copyCalls.load());
+			}
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RetryableDeclineReportsOwnerDeclinedWakesWaitersAndDoesNotLatch)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RetryableDeclineReportsOwnerDeclinedWakesWaitersAndDoesNotLatch)
+		{
+			struct ScopedThreadJoin
+			{
+				std::thread t;
+				~ScopedThreadJoin() { if (t.joinable()) t.join(); }
+			};
+
+			// Positive case: retryableDecline wakes concurrent waiter with OwnerDeclined and retries on call 2.
+			{
+				SkeletonMemo m;
+				std::mutex mu;
+				std::condition_variable cv;
+				bool inFill1 = false;
+				bool releaseFill1 = false;
+				std::atomic<int> calls{ 0 };
+
+				OwnerFill f;
+				f.fill = [&](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) {
+					const int n = ++calls;
+					if (n == 1) {
+						{
+							std::lock_guard<std::mutex> lk(mu);
+							inFill1 = true;
+						}
+						cv.notify_all();
+						{
+							std::unique_lock<std::mutex> lk(mu);
+							cv.wait(lk, [&] { return releaseFill1; });
+						}
+						out.retryableDecline = true;
+						out.declineReason = "early upload in flight";
+						return false;
+					}
+					out.bytes = { 0x5A, 0xA5 };
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, f)
+					== SkeletonMemo::Registration::Registered);
+
+				AcquireResult caller1;
+				AcquireResult waiter1;
+				{
+					ScopedThreadJoin tCaller;
+					ScopedThreadJoin tWaiter;
+					tCaller.t = std::thread([&] {
+						caller1 = m.Acquire(kP10GrainSplit, 3, AcquireForm::Cpu);
+					});
+					{
+						std::unique_lock<std::mutex> lk(mu);
+						Assert::IsTrue(cv.wait_for(lk, std::chrono::seconds(5), [&] { return inFill1; }));
+					}
+					tWaiter.t = std::thread([&] {
+						waiter1 = m.Acquire(kP10GrainSplit, 3, AcquireForm::Cpu);
+					});
+					const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+					while (m.ActiveWaiterCount() == 0 && std::chrono::steady_clock::now() < deadline)
+						std::this_thread::sleep_for(std::chrono::milliseconds(1));
+					Assert::IsTrue(m.ActiveWaiterCount() >= 1, L"waiter must block on in-flight fill before release");
+					{
+						std::lock_guard<std::mutex> lk(mu);
+						releaseFill1 = true;
+					}
+					cv.notify_all();
+				}
+
+				Assert::IsTrue(caller1.status == AcquireStatus::Unavailable && caller1.cause == AcquireCause::OwnerDeclined,
+					L"caller must receive OwnerDeclined (not ReadbackPending)");
+				Assert::IsTrue(waiter1.status == AcquireStatus::Unavailable && waiter1.cause == AcquireCause::OwnerDeclined,
+					L"concurrent waiter must wake and receive OwnerDeclined");
+				Assert::IsTrue(Has(m.LastCause(kP10GrainSplit), "early upload in flight"),
+					L"LastCause must carry the retryable decline reason");
+				Assert::AreEqual(1, calls.load());
+
+				// Call 2 on the identical key must re-invoke the owner fill, succeed, and clear LastCause.
+				const AcquireResult caller2 = m.Acquire(kP10GrainSplit, 3, AcquireForm::Cpu);
+				Assert::IsTrue(caller2.status == AcquireStatus::FilledAtRead && caller2.cpuBytes == 2);
+				Assert::AreEqual(2, calls.load());
+				Assert::IsTrue(m.LastCause(kP10GrainSplit).empty(), L"successful retry must clear LastCause");
+			}
+
+			// 3 negative controls: non-retryable decline, throwing fill (even with retryableDecline=true),
+			// and return-true with empty bytes (even with retryableDecline=true) MUST latch Entry::Declined.
+			for (int mode = 0; mode < 3; ++mode)
+			{
+				SkeletonMemo m;
+				std::atomic<int> calls{ 0 };
+				OwnerFill f;
+				f.fill = [mode, &calls](const OwnerFillRequest&, SkeletonMemo&, OwnerFillOutput& out) -> bool {
+					++calls;
+					if (mode == 0) {
+						out.retryableDecline = false;
+						out.declineReason = "permanent decline";
+						return false;
+					}
+					if (mode == 1) {
+						out.retryableDecline = true;
+						throw std::runtime_error("boom");
+					}
+					out.retryableDecline = true;
+					out.bytes.clear();
+					return true;
+				};
+				Assert::IsTrue(m.RegisterOwnerFill(kP10GrainSplit, AcquireForm::Cpu, kGrainUnit, f)
+					== SkeletonMemo::Registration::Registered);
+
+				const AcquireResult first = m.Acquire(kP10GrainSplit, 10 + static_cast<uint64_t>(mode), AcquireForm::Cpu);
+				const AcquireResult second = m.Acquire(kP10GrainSplit, 10 + static_cast<uint64_t>(mode), AcquireForm::Cpu);
+				Assert::IsTrue(first.status == AcquireStatus::Unavailable && first.cause == AcquireCause::OwnerDeclined);
+				Assert::IsTrue(second.status == AcquireStatus::Unavailable && second.cause == AcquireCause::OwnerDeclined);
+				Assert::AreEqual(1, calls.load(),
+					L"negative control: permanent decline, throwing fill, and empty-bytes fill must latch Entry::Declined");
+			}
+		}
+	};
+
 }

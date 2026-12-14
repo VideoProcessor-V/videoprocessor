@@ -297,19 +297,33 @@ namespace FrameStampTests_ns
 
 		TEST_METHOD(DebugSwitchIsTheEnvironmentVariableEqualToOne)
 		{
-			char* old = nullptr;
-			size_t len = 0;
-			_dupenv_s(&old, &len, "VP_DEBUG_OUTPUT_STAMP");
-			const std::string saved = old ? old : "";
-			const bool had = old != nullptr;
-			if (old) std::free(old);
+			// TD-29: RAII guard guarantees VP_DEBUG_OUTPUT_STAMP is restored even on Assert::* throw.
+			struct ScopedEnvVar
+			{
+				std::string name;
+				std::string saved;
+				bool had = false;
+				explicit ScopedEnvVar(const char* n) : name(n)
+				{
+					char* old = nullptr;
+					size_t len = 0;
+					_dupenv_s(&old, &len, name.c_str());
+					if (old)
+					{
+						saved = old;
+						had = true;
+						std::free(old);
+					}
+				}
+				~ScopedEnvVar() { _putenv_s(name.c_str(), had ? saved.c_str() : ""); }
+			} envGuard("VP_DEBUG_OUTPUT_STAMP");
+
 			_putenv_s("VP_DEBUG_OUTPUT_STAMP", "");   // removes it
 			Assert::IsFalse(FS::OutputStampEnabled());
 			_putenv_s("VP_DEBUG_OUTPUT_STAMP", "0");
 			Assert::IsFalse(FS::OutputStampEnabled());
 			_putenv_s("VP_DEBUG_OUTPUT_STAMP", "1");
 			Assert::IsTrue(FS::OutputStampEnabled());
-			_putenv_s("VP_DEBUG_OUTPUT_STAMP", had ? saved.c_str() : "");
 		}
 
 		// ---- OutputHookOrder::Kind::DebugStamp -------------------------------------------------------
@@ -388,22 +402,11 @@ namespace FrameStampTests_ns
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuShaderStampRoundTripsAcrossBitDepthsAndRanges)
 		{
-			pl_log_params logParams{};
-			logParams.log_level = PL_LOG_NONE;
-			pl_log log = pl_log_create(PL_API_VER, &logParams);
-			Assert::IsNotNull(log);
-			std::string deviceName;
-			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
-			pl_d3d11 d3d = pl_d3d11_create(log, &d3dParams);
-			Assert::IsNotNull(d3d, L"WARP D3D11 libplacebo device must open");
-			pl_gpu gpu = d3d->gpu;
-			pl_renderer renderer = pl_renderer_create(log, gpu);
-			Assert::IsNotNull(renderer);
-
-			const std::string shaderText = FS::BuildShaderText();
-			const pl_hook* stampHook = pl_mpv_user_shader_parse(gpu, shaderText.c_str(), shaderText.size());
-			Assert::IsNotNull(stampHook, L"FrameStamp BuildShaderText() must compile as a libplacebo user shader");
-
+			// TD-29: Null-initialize handles and declare Cleanup BEFORE any allocation.
+			pl_log log = nullptr;
+			pl_d3d11 d3d = nullptr;
+			pl_renderer renderer = nullptr;
+			const pl_hook* stampHook = nullptr;
 			struct Cleanup {
 				const pl_hook*& hook;
 				pl_renderer& rend;
@@ -416,6 +419,27 @@ namespace FrameStampTests_ns
 					if (lg) pl_log_destroy(&lg);
 				}
 			} cleanup{ stampHook, renderer, d3d, log };
+			struct ScopedPlTex {
+				pl_gpu g = nullptr;
+				pl_tex tex = nullptr;
+				~ScopedPlTex() { if (g && tex) pl_tex_destroy(g, &tex); }
+			};
+
+			pl_log_params logParams{};
+			logParams.log_level = PL_LOG_NONE;
+			log = pl_log_create(PL_API_VER, &logParams);
+			Assert::IsNotNull(log);
+			std::string deviceName;
+			const pl_d3d11_params d3dParams = ExtendedRangeGpuProbe::TestDeviceParams(&deviceName);
+			d3d = pl_d3d11_create(log, &d3dParams);
+			Assert::IsNotNull(d3d, L"WARP D3D11 libplacebo device must open");
+			pl_gpu gpu = d3d->gpu;
+			renderer = pl_renderer_create(log, gpu);
+			Assert::IsNotNull(renderer);
+
+			const std::string shaderText = FS::BuildShaderText();
+			stampHook = pl_mpv_user_shader_parse(gpu, shaderText.c_str(), shaderText.size());
+			Assert::IsNotNull(stampHook, L"FrameStamp BuildShaderText() must compile as a libplacebo user shader");
 
 			const auto caps = static_cast<enum pl_fmt_caps>(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_HOST_READABLE);
 			auto findTargetFmt = [&](int bits, size_t texelSize) -> pl_fmt {
@@ -459,13 +483,15 @@ namespace FrameStampTests_ns
 					std::vector<uint8_t> srcData(static_cast<size_t>(w) * h * 4, 128u);
 					pl_tex_params sp{};
 					sp.w = w; sp.h = h; sp.format = srcFmt; sp.sampleable = true; sp.initial_data = srcData.data();
-					pl_tex srcTex = pl_tex_create(gpu, &sp);
+					ScopedPlTex srcTexGuard{ gpu, pl_tex_create(gpu, &sp) };
+					pl_tex srcTex = srcTexGuard.tex;
 					Assert::IsNotNull(srcTex);
 
 					pl_tex_params tp{};
 					tp.w = w; tp.h = h; tp.format = ts.fmt; tp.renderable = true; tp.host_readable = true;
 					tp.blit_dst = (ts.fmt->caps & PL_FMT_CAP_BLITTABLE) != 0;
-					pl_tex dstTex = pl_tex_create(gpu, &tp);
+					ScopedPlTex dstTexGuard{ gpu, pl_tex_create(gpu, &tp) };
+					pl_tex dstTex = dstTexGuard.tex;
 					Assert::IsNotNull(dstTex);
 
 					for (bool fullRange : { true, false })
@@ -549,11 +575,44 @@ namespace FrameStampTests_ns
 								luma[static_cast<size_t>(cy) * w + cx] = maxCode - luma[static_cast<size_t>(cy) * w + cx];
 						const FS::Result corrupted = FS::Decode(luma.data(), w, h, w, ts.bits, Corner::Output, 0.0);
 						Assert::IsFalse(corrupted.found, L"negative control: flipping 1 rendered data cell must fail CRC-16");
+
+						// TD-29 negative control: same input rendered with num_hooks == 0 must not decode a stamp.
+						{
+							pl_render_params unhookedParams = rparams;
+							unhookedParams.hooks = nullptr;
+							unhookedParams.num_hooks = 0;
+							pl_frame_clear(gpu, &out, clearBlack);
+							Assert::IsTrue(pl_render_image(renderer, &img, &out, &unhookedParams),
+								L"negative control: unhooked pl_render_image must succeed");
+							pl_gpu_finish(gpu);
+							std::vector<uint8_t> unhookedRaw(static_cast<size_t>(w) * h * ts.texelSize, 0);
+							pl_tex_transfer_params udl{};
+							udl.tex = dstTex;
+							udl.ptr = unhookedRaw.data();
+							Assert::IsTrue(pl_tex_download(gpu, &udl), L"negative control: unhooked pl_tex_download must succeed");
+							std::vector<uint32_t> unhookedLuma(static_cast<size_t>(w) * h, 0);
+							for (size_t px = 0; px < unhookedLuma.size(); ++px)
+							{
+								if (ts.bits == 8)
+									unhookedLuma[px] = unhookedRaw[px * 4];
+								else if (ts.bits == 10)
+								{
+									uint32_t packed = 0;
+									std::memcpy(&packed, unhookedRaw.data() + px * 4, sizeof(packed));
+									unhookedLuma[px] = packed & 0x3FFu;
+								}
+								else
+								{
+									uint16_t ch = 0;
+									std::memcpy(&ch, unhookedRaw.data() + px * 8, sizeof(ch));
+									unhookedLuma[px] = ch;
+								}
+							}
+							Assert::IsFalse(FS::Decode(unhookedLuma.data(), w, h, w, ts.bits, Corner::Output, 0.0).found,
+								L"TD-29 negative control: unhooked render (num_hooks == 0) must not decode a stamp");
+						}
 						++testedConfigs;
 					}
-
-					pl_tex_destroy(gpu, &dstTex);
-					pl_tex_destroy(gpu, &srcTex);
 				}
 			}
 			Assert::AreEqual(12, testedConfigs, L"all 3 bit depths x 2 heights x 2 ranges must execute");

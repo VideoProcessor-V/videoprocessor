@@ -7,10 +7,13 @@
 #include <VP-V/core/SlotRegistry.h>
 #include <VP-V/modules/repair/temporal_detail/host/TdHostConnection.h>
 #include <VP-V/segments/EntranceSegment.h>
+#include <VP-V/core/EntranceEpoch.h>
 
 #include <algorithm>
 #include <string>
 #include <vector>
+#include <cmath>
+#include <limits>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
 
@@ -481,6 +484,65 @@ namespace EntranceSegmentTestsNs
 			Assert::IsTrue(seg.Run(phaseReq, out));
 			AssertSameFrame(src, out);
 			Assert::AreEqual(0, host.engaged);
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(EntranceEpochHashesPlanePlacementAndNormalisedActivePictureHandlesInvertedAndNanCrops)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(EntranceEpochHashesPlanePlacementAndNormalisedActivePictureHandlesInvertedAndNanCrops)
+		{
+			auto hashFrame = [](const pl_frame& f) -> uint64_t {
+				EntranceEpoch::Key k;
+				EntranceEpoch::AddFrame(k, f, true);
+				return k.Value();
+			};
+
+			pl_frame base{};
+			base.num_planes = 2;
+			base.planes[0].texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x1000));
+			base.planes[1].texture = reinterpret_cast<pl_tex>(static_cast<uintptr_t>(0x2000));
+			base.planes[0].components = 1;
+			base.planes[1].components = 2;
+			base.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+
+			const uint64_t hBase = hashFrame(base);
+			const pl_frame unchanged = base;
+			Assert::AreEqual(hBase, hashFrame(unchanged), L"negative control: unchanged frame must hash identically");
+
+			pl_frame flipped = base;
+			flipped.planes[0].flipped = true;
+			Assert::AreNotEqual(hBase, hashFrame(flipped), L"GAP-11: planes[0].flipped must change EntranceEpoch::Key");
+
+			pl_frame shiftX = base;
+			shiftX.planes[1].shift_x = 0.5f;
+			Assert::AreNotEqual(hBase, hashFrame(shiftX), L"GAP-11: planes[1].shift_x must change EntranceEpoch::Key");
+
+			pl_frame shiftY = base;
+			shiftY.planes[1].shift_y = -0.25f;
+			Assert::AreNotEqual(hBase, hashFrame(shiftY), L"GAP-11: planes[1].shift_y must change EntranceEpoch::Key");
+
+			// 10-arg NormalisedActivePicture: inverted crop coordinates normalize cleanly.
+			const pl_rect2df inv = EntranceSegment::NormalisedActivePicture(
+				1920, 1080, false, 0, 0, 0, 0, 0, 0, { 1920.0f, 942.0f, 0.0f, 138.0f });
+			Assert::AreEqual(0.0f, inv.x0, 1e-5f);
+			Assert::AreEqual(138.0f / 1080.0f, inv.y0, 1e-5f);
+			Assert::AreEqual(1.0f, inv.x1, 1e-5f);
+			Assert::AreEqual(942.0f / 1080.0f, inv.y1, 1e-5f);
+
+			// Negative control: NaN crop returns safe finite zeroed defaults {0, 0, 0, 0}.
+			const pl_rect2df nanCrop = EntranceSegment::NormalisedActivePicture(
+				1920, 1080, false, 0, 0, 0, 0, 0, 0,
+				{ std::numeric_limits<float>::quiet_NaN(), 0.0f, 1920.0f, 1080.0f });
+			Assert::IsTrue(!std::isnan(nanCrop.x0) && !std::isnan(nanCrop.y0)
+				&& !std::isnan(nanCrop.x1) && !std::isnan(nanCrop.y1),
+				L"GAP-11: NaN crop must never propagate NaN coordinates");
+			Assert::IsTrue(std::isfinite(nanCrop.x0) && std::isfinite(nanCrop.y0)
+				&& std::isfinite(nanCrop.x1) && std::isfinite(nanCrop.y1),
+				L"GAP-11: NaN crop must produce finite normalised active picture bounds");
+			Assert::AreEqual(0.0f, nanCrop.x0, 1e-5f);
+			Assert::AreEqual(0.0f, nanCrop.y0, 1e-5f);
+			Assert::AreEqual(0.0f, nanCrop.x1, 1e-5f);
+			Assert::AreEqual(0.0f, nanCrop.y1, 1e-5f);
 		}
 	};
 }

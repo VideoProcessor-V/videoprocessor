@@ -5,7 +5,9 @@
 #include <VP-V/tests/SlotOverrideLayout.h>   // where the slot-off test writes each override (CPU-checked)
 #include <VP-V/core/lib/FileFrameTiming.h>
 #include <VP-V/abi/VpvHostCalls.h>   // the 22 former IVideoRenderer virtuals, through the extension interfaces (M2 P2)
+#include <VP-V/abi/VpvPluginApi.h>
 #include <VP-V/abi/VpvPluginGuard.h>
+#include "VirtualHdmiSoakPreflight.h"
 #include <wincodec.h>
 #include <atlbase.h>
 #include <d3d11.h>
@@ -20,6 +22,8 @@
 
 #include <VP-V/core/ComputeOnce.h>
 #include <VP-V/core/FallbackStatus.h>
+#include <VP-V/core/VramUsers.h>
+#include <VP-V/abi/VpvActivityToastInterface.h>
 #include <VP-V/modules/motion/estimation/MotionAhead.h>
 #include <VP-V/modules/motion/estimation/NvOpticalFlow.h>
 #include <VP-V/tests/SettingsTestSupport.h>
@@ -29,6 +33,7 @@
 #include <VP-V/modules/input/capture/GpuRgbUnpack.h>   // X1: the kernel texture's repr (the expected value of the repeat test)
 
 #include <DisplayMode.h>
+#include <DisplayWindowGeometry.h>
 #include <IRenderer.h>
 #include <ITimingClock.h>
 #include <VideoFrame.h>
@@ -47,6 +52,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <cstring>
@@ -157,7 +163,18 @@ namespace
 	// takes references while it holds a frame; the ring keeps the bytes.
 	struct SourceBuffer : IUnknown
 	{
+		static constexpr uint32_t kAliveMagic = 0x56505642u;
+		static std::atomic<int>& UafCounter()
+		{
+			static std::atomic<int> counter{ 0 };
+			return counter;
+		}
+		std::atomic<uint32_t> aliveMagic{ kAliveMagic };
 		std::atomic<long> references{ 1 };
+		~SourceBuffer()
+		{
+			aliveMagic.store(0u, std::memory_order_release);
+		}
 		HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override
 		{
 			if (riid == __uuidof(IUnknown)) { *out = this; AddRef(); return S_OK; }
@@ -165,7 +182,12 @@ namespace
 			return E_NOINTERFACE;
 		}
 		ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(++references); }
-		ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(--references); }
+		ULONG STDMETHODCALLTYPE Release() override
+		{
+			if (aliveMagic.load(std::memory_order_acquire) != kAliveMagic)
+				++UafCounter();
+			return static_cast<ULONG>(--references);
+		}
 	};
 
 	struct Clock : ITimingClock
@@ -342,9 +364,31 @@ namespace
 		}
 	}
 
+	struct DllVramUsersCounts
+	{
+		bool ok = false;
+		size_t users = 0;
+		size_t unpopulated = 0;
+	};
+
+	inline DllVramUsersCounts QueryDllVramUsersCounts(HMODULE dll)
+	{
+		DllVramUsersCounts out;
+		if (!dll)
+			return out;
+		using CountsFn = int(__cdecl*)(size_t*, size_t*);
+		const auto fn = reinterpret_cast<CountsFn>(
+			GetProcAddress(dll, "VideoProcessorLibplaceboVramUsersCountsForTest"));
+		if (!fn)
+			return out;
+		out.ok = fn(&out.users, &out.unpopulated) != 0;
+		return out;
+	}
+
 	struct RunResult
 	{
 		bool created = false, presented = false;
+		DllVramUsersCounts vramUsersAfterTeardown;
 		// Run(..., stopWhenLogged): the seconds since the frame loop started when that text was first
 		// logged (-1: it never was, the run lasted its full `seconds`).
 		double stopSeenSeconds = -1.0;
@@ -508,6 +552,9 @@ namespace
 		// Called once per loop iteration with the seconds since the start (automatic
 		// calibration: patterns shown through the running renderer).
 		std::function<void(IVideoRenderer&, double)> tick;
+		// TD-11: Invoked as the first action of RunResources teardown, strictly BEFORE
+		// renderer->Stop(), destroy(renderer), DestroyWindow(hwnd), and FreeLibrary(dll).
+		std::function<void()> beforeTeardown;
 	};
 
 	// Every harness global and the environment variables the tests set, saved and restored
@@ -746,9 +793,20 @@ namespace
 		void SetModule(HMODULE module) { dll = module; }
 		void SetWindow(HWND window) { hwnd = window; }
 		void SetRenderer(IVideoRenderer* created, Destroy destroyFunction) { renderer = created; destroy = destroyFunction; }
+		void SetBeforeTeardown(std::function<void()> hook) { beforeTeardown = std::move(hook); }
 		void Started() { started = true; }
+		void RunBeforeTeardownOnce()
+		{
+			if (beforeTeardown)
+			{
+				std::function<void()> hook = std::move(beforeTeardown);
+				beforeTeardown = nullptr;
+				hook();
+			}
+		}
 		void ReleaseRenderer()
 		{
+			RunBeforeTeardownOnce();
 			if (renderer)
 			{
 				if (started)
@@ -761,12 +819,19 @@ namespace
 		}
 		void Release()
 		{
+			RunBeforeTeardownOnce();
 			ReleaseRenderer();
 			if (hwnd)
 				DestroyWindow(hwnd);
 			hwnd = nullptr;
 			if (dll)
+			{
+				const auto shutdownFn = reinterpret_cast<VideoProcessorLibplaceboShutdownFn>(
+					GetProcAddress(dll, VP_LIBPLACEBO_SHUTDOWN_EXPORT));
+				if (shutdownFn)
+					shutdownFn();
 				FreeLibrary(dll);
+			}
 			dll = nullptr;
 		}
 
@@ -776,7 +841,205 @@ namespace
 		Destroy destroy = nullptr;
 		bool started = false;
 		HWND hwnd = nullptr;
+		std::function<void()> beforeTeardown;
 	};
+
+	// TD-53: Balanced COM initialization guard declared before CComPtr<IWIC*> locals.
+	struct ScopedComInit
+	{
+		bool shouldUninit = false;
+		explicit ScopedComInit(DWORD coInit = COINIT_MULTITHREADED)
+		{
+			const HRESULT hr = CoInitializeEx(nullptr, coInit);
+			shouldUninit = (hr == S_OK || hr == S_FALSE);
+		}
+		~ScopedComInit()
+		{
+			if (shouldUninit)
+				CoUninitialize();
+		}
+		ScopedComInit(const ScopedComInit&) = delete;
+		ScopedComInit& operator=(const ScopedComInit&) = delete;
+	};
+
+	// TD-12 / TD-37: RAII environment variable guard.
+	struct ScopedEnvVar
+	{
+		std::string name;
+		bool hadPrevious = false;
+		std::string previous;
+
+		ScopedEnvVar(const char* envName, const std::string& value) : name(envName)
+		{
+			char* old = nullptr;
+			size_t len = 0;
+			if (_dupenv_s(&old, &len, name.c_str()) == 0 && old != nullptr)
+			{
+				hadPrevious = true;
+				previous = old;
+			}
+			std::free(old);
+			SetEnvironmentVariableA(name.c_str(), value.c_str());
+		}
+		~ScopedEnvVar()
+		{
+			SetEnvironmentVariableA(name.c_str(), hadPrevious ? previous.c_str() : nullptr);
+		}
+		ScopedEnvVar(const ScopedEnvVar&) = delete;
+		ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+	};
+
+	// TD-11 / TD-12 / TD-37: RAII unique temp directory deleted recursively on scope exit.
+	struct ScopedTempDir
+	{
+		std::string path;
+
+		explicit ScopedTempDir(const char* prefix)
+		{
+			static std::atomic<uint64_t> s_seq{ 0 };
+			char base[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, base);
+			path = std::string(base) + prefix + "-" + std::to_string(GetCurrentProcessId()) +
+				"-" + std::to_string(GetTickCount64()) + "-" + std::to_string(++s_seq);
+			CreateDirectoryA(path.c_str(), nullptr);
+		}
+
+		static void DeleteTree(const std::string& dir)
+		{
+			WIN32_FIND_DATAA fd{};
+			HANDLE h = FindFirstFileA((dir + "\\*").c_str(), &fd);
+			if (h != INVALID_HANDLE_VALUE)
+			{
+				do
+				{
+					if (std::strcmp(fd.cFileName, ".") == 0 || std::strcmp(fd.cFileName, "..") == 0)
+						continue;
+					const std::string child = dir + "\\" + fd.cFileName;
+					if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+						DeleteTree(child);
+					else
+						DeleteFileA(child.c_str());
+				} while (FindNextFileA(h, &fd));
+				FindClose(h);
+			}
+			RemoveDirectoryA(dir.c_str());
+		}
+
+		~ScopedTempDir()
+		{
+			if (!path.empty())
+				DeleteTree(path);
+		}
+		ScopedTempDir(const ScopedTempDir&) = delete;
+		ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+	};
+
+	// TD-12 / TD-37: RAII isolated per-test shader cache folder via g_harnessShaderCacheName (since Run()
+	// computes Here() + g_harnessShaderCacheName and writes VP_TEST_SHADER_CACHE_DIR on every call).
+	struct ScopedHarnessShaderCache
+	{
+		std::string savedCacheName;
+		std::string folderPath;
+		bool hadPrevEnv = false;
+		std::string prevEnv;
+
+		explicit ScopedHarnessShaderCache(const char* prefix)
+			: savedCacheName(g_harnessShaderCacheName)
+		{
+			static std::atomic<uint64_t> s_seq{ 0 };
+			const std::string cacheName = std::string(prefix) + "-" + std::to_string(GetCurrentProcessId()) +
+				"-" + std::to_string(GetTickCount64()) + "-" + std::to_string(++s_seq);
+			folderPath = Here() + cacheName;
+			RemoveFolderTree(folderPath);
+			char* old = nullptr;
+			size_t len = 0;
+			if (_dupenv_s(&old, &len, "VP_TEST_SHADER_CACHE_DIR") == 0 && old != nullptr)
+			{
+				hadPrevEnv = true;
+				prevEnv = old;
+			}
+			std::free(old);
+			g_harnessShaderCacheName = cacheName;
+		}
+		~ScopedHarnessShaderCache()
+		{
+			g_harnessShaderCacheName = savedCacheName;
+			SetEnvironmentVariableA("VP_TEST_SHADER_CACHE_DIR", hadPrevEnv ? prevEnv.c_str() : nullptr);
+			if (!folderPath.empty())
+				RemoveFolderTree(folderPath);
+		}
+		ScopedHarnessShaderCache(const ScopedHarnessShaderCache&) = delete;
+		ScopedHarnessShaderCache& operator=(const ScopedHarnessShaderCache&) = delete;
+	};
+
+	// TD-41 sibling: Canonical lowercased path comparison for baseline vs current DLL inequality.
+	std::wstring HarnessCanonicalPathLowerW(const std::string& path)
+	{
+		const std::wstring wide(path.begin(), path.end());
+		if (wide.empty())
+			return std::wstring();
+		std::wstring resolved;
+		HANDLE h = CreateFileW(wide.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		if (h != INVALID_HANDLE_VALUE)
+		{
+			wchar_t buf[1024] = {};
+			const DWORD len = GetFinalPathNameByHandleW(h, buf, 1024, FILE_NAME_NORMALIZED);
+			CloseHandle(h);
+			if (len > 0 && len < 1024)
+				resolved.assign(buf, len);
+		}
+		if (resolved.empty())
+		{
+			wchar_t buf[1024] = {};
+			const DWORD len = GetFullPathNameW(wide.c_str(), 1024, buf, nullptr);
+			resolved = (len > 0 && len < 1024) ? std::wstring(buf, len) : wide;
+		}
+		for (wchar_t& ch : resolved)
+			ch = static_cast<wchar_t>(towlower(ch));
+		return resolved;
+	}
+
+	// TD-53: Safe 16-bit PNG green-channel R10 loader with balanced COM init and full HRESULT/null checks.
+	std::vector<int> LoadCaptureGreenR10(const std::string& jsonOrPng, int& w, int& h)
+	{
+		std::vector<int> codes;
+		w = 0;
+		h = 0;
+		if (jsonOrPng.size() < 5)
+			return codes;
+		const std::string png = (jsonOrPng.size() >= 5 && jsonOrPng.compare(jsonOrPng.size() - 5, 5, ".json") == 0)
+			? jsonOrPng.substr(0, jsonOrPng.size() - 5) + ".png"
+			: jsonOrPng;
+		ScopedComInit comInit(COINIT_MULTITHREADED);
+		CComPtr<IWICImagingFactory> factory;
+		if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))) || !factory)
+			return codes;
+		CComPtr<IWICBitmapDecoder> decoder;
+		const std::wstring wpng(png.begin(), png.end());
+		if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder)) || !decoder)
+			return codes;
+		CComPtr<IWICBitmapFrameDecode> frame;
+		if (FAILED(decoder->GetFrame(0, &frame)) || !frame)
+			return codes;
+		CComPtr<IWICFormatConverter> converter;
+		if (FAILED(factory->CreateFormatConverter(&converter)) || !converter)
+			return codes;
+		if (FAILED(converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)))
+			return codes;
+		UINT uw = 0, uh = 0;
+		if (FAILED(converter->GetSize(&uw, &uh)) || uw == 0 || uh == 0)
+			return codes;
+		std::vector<uint16_t> rgba(static_cast<size_t>(uw) * uh * 4u);
+		if (FAILED(converter->CopyPixels(nullptr, static_cast<UINT>(uw * 8u), static_cast<UINT>(rgba.size() * 2u), reinterpret_cast<BYTE*>(rgba.data()))))
+			return codes;
+		w = static_cast<int>(uw);
+		h = static_cast<int>(uh);
+		codes.resize(static_cast<size_t>(w) * h);
+		for (size_t i = 0; i < codes.size(); ++i)
+			codes[i] = rgba[i * 4u + 1u] >> 6;
+		return codes;
+	}
 
 	// The capture's raw_r10_sha256 (VP-0133 sidecar); empty when missing.
 	std::string CaptureHash(const RunResult& r)
@@ -884,6 +1147,8 @@ namespace
 			std::lock_guard<std::mutex> guard(g_logMutex);
 			g_log.clear();
 		}
+		if (plan && (!plan->captureTimes.empty() || plan->captureAtSeconds >= 0.0))
+			SoakPreflight::RequireWritableTesthostScreenshots("RendererCaptureHarness::Run");
 		const std::string folder = Here();
 		// stopWhenLogged (optional, default off): `seconds` becomes the longest the run may last; it ends
 		// stopGraceSeconds after the first log line containing that text (result.stopSeenSeconds says when).
@@ -1019,10 +1284,30 @@ namespace
 		}
 		SettingsTestSupport::ScopedSplitConfigDir splitCfg("vp-capture-harness", rawConfig.str());
 		const std::string& configPath = splitCfg.hostPath;
+		struct ScopedHostConfigPath
+		{
+			std::string previous;
+			explicit ScopedHostConfigPath(const std::string& next)
+				: previous(ConfigFile::GetRendererConfigurationPath())
+			{
+				ConfigFile::SetRendererConfigurationPath(next);
+			}
+			~ScopedHostConfigPath()
+			{
+				ConfigFile::SetRendererConfigurationPath(previous);
+			}
+		} hostCfgPath(configPath);
+
+		// TD-10: Declare frame pixel ring and SourceBuffer array ABOVE RunResources so C++ LIFO unwinding
+		// ALWAYS stops & destroys the renderer BEFORE freeing frame memory and IUnknown buffers on any throw.
+		std::vector<std::vector<BYTE>> ring;
+		std::deque<SourceBuffer> buffers;
 
 		Callback callback;
 		Clock clock;
 		RunResources resources;
+		if (plan && plan->beforeTeardown)
+			resources.SetBeforeTeardown(plan->beforeTeardown);
 		HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 		resources.SetModule(dll);
 		Assert::IsNotNull(dll, (L"cannot load " + std::wstring(dllPath.begin(), dllPath.end())).c_str());
@@ -1036,11 +1321,33 @@ namespace
 		// needs none, so a failed attach only means the extension interfaces stay off for it.
 		std::string attachReason;
 		const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
-		// A small window off the screen.
+		if (g_harnessRendererDll.empty())
+		{
+			Assert::IsTrue(attached,
+				(L"TD-39: PluginGuard::Check/Attach failed on current VP-V DLL: " +
+					std::wstring(attachReason.begin(), attachReason.end())).c_str());
+		}
+		// TD-40: Allow 3840x2160+ client sizes on 1080p / DPI-scaled desktops via WM_GETMINMAXINFO + PhysicalCoordinates(true).
+		auto harnessWndProc = [](HWND h, UINT msg, WPARAM wp, LPARAM lp) -> LRESULT {
+			if (msg == WM_GETMINMAXINFO)
+			{
+				MINMAXINFO* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+				if (mmi)
+				{
+					mmi->ptMaxTrackSize.x = 8192;
+					mmi->ptMaxTrackSize.y = 8192;
+					mmi->ptMaxSize.x = 8192;
+					mmi->ptMaxSize.y = 8192;
+				}
+				return 0;
+			}
+			return DefWindowProcA(h, msg, wp, lp);
+		};
+		DisplayWindowGeometry::PhysicalCoordinates physicalCoords(true);
 		WNDCLASSA wc{};
-		wc.lpfnWndProc = DefWindowProcA;
+		wc.lpfnWndProc = harnessWndProc;
 		wc.hInstance = GetModuleHandleA(nullptr);
-		wc.lpszClassName = "VpCaptureHarness";
+		wc.lpszClassName = "VpCaptureHarnessPhysical";
 		RegisterClassA(&wc);
 		// Off the screen, or (onScreen) in the primary screen's bottom-right
 		// corner so the swapchain gets real refresh statistics.
@@ -1072,7 +1379,18 @@ namespace
 			winW, winH, nullptr, nullptr, wc.hInstance, nullptr);
 		resources.SetWindow(hwnd);
 		Assert::IsNotNull(hwnd);
+		SetWindowPos(hwnd, nullptr, winX, winY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 		ShowWindow(hwnd, fullscreen ? SW_SHOW : SW_SHOWNOACTIVATE);
+		{
+			RECT rc{};
+			Assert::IsTrue(GetClientRect(hwnd, &rc) != FALSE, L"TD-40: GetClientRect failed on harness window");
+			Assert::AreEqual(winW, static_cast<int>(rc.right - rc.left),
+				(L"TD-40: harness window client width clamped (expected " + std::to_wstring(winW) +
+					L", got " + std::to_wstring(rc.right - rc.left) + L")").c_str());
+			Assert::AreEqual(winH, static_cast<int>(rc.bottom - rc.top),
+				(L"TD-40: harness window client height clamped (expected " + std::to_wstring(winH) +
+					L", got " + std::to_wstring(rc.bottom - rc.top) + L")").c_str());
+		}
 		if (fullscreen)
 			SetForegroundWindow(hwnd);
 		IVideoRenderer* renderer = create(&callback, 1, hwnd, &clock, true, g_harnessQueueCapacity,
@@ -1082,6 +1400,10 @@ namespace
 		// The VP-V interfaces exist only on a DLL of this extension ABI: a Bill baseline DLL (g_harnessRendererDll) has no
 		// QueryExtension slot in its vtable, so it is never asked.
 		IVideoRenderer* const extension = renderer && attached ? renderer : nullptr;
+		if (g_harnessRendererDll.empty() && renderer)
+		{
+			Assert::IsNotNull(extension, L"TD-39: current VP-V DLL extension must be non-null when attached");
+		}
 		if (renderer)
 		{
 			const int width = g_harnessWidth, height = g_harnessHeight;
@@ -1163,19 +1485,21 @@ namespace
 				VpvCalls::SetActivePictureLookaheadAutomatic(extension, g_harnessLookaheadAutomatic);
 				renderer->SetActivePictureLookaheadFrames(static_cast<size_t>(g_harnessActivePictureLookahead));
 			}
-			renderer->Start();
-			resources.Started();
-			// A ring of frames that outlives anything the queue holds.
+			// TD-10: Size hoisted ring & buffers BEFORE renderer->Start() so RunResources always stops
+			// and destroys the renderer before ring/buffers unwind.
 			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
 			const size_t ringCount = (std::max)(size_t(24), g_harnessQueueCapacity + 4);
-			std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
-			std::vector<SourceBuffer> buffers(ring.size());
+			ring.assign(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
+			buffers.resize(ring.size());
+			renderer->Start();
+			resources.Started();
 			const auto start = std::chrono::steady_clock::now();
 			const auto period = std::chrono::microseconds(static_cast<int64_t>(
 				1e6 * rateDenominator / rateNumerator * (plan ? plan->paceScale : 1.0)));
 			const double ticksPerUs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1e6;
 			bool resetDone = false, captureRequested = false;
 			double captureRetryAt = -1.0;   // retryRefusedCapture: the next attempt (seconds); < 0 = none
+			double captureTimesRetryAt = -1.0;   // retry refused captureTimes entries (seconds); < 0 = none
 			size_t capturesRequested = 0, nextCaptureTime = 0;
 			const timingclocktime_t startTicks = clock.TimingClockNow();
 			// test/dv-synthetic 2026-10-24: a capture is taken at the next MAIN render; a still picture
@@ -1238,16 +1562,29 @@ namespace
 					else
 						captureRequested = true;
 				}
-				while (plan && nextCaptureTime < plan->captureTimes.size() &&
-					std::chrono::steady_clock::now() - start >= std::chrono::duration<double>(plan->captureTimes[nextCaptureTime]))
+				while (plan && nextCaptureTime < plan->captureTimes.size())
 				{
+					const double nowSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+					const double dueSec = (captureTimesRetryAt >= 0.0)
+						? (std::max)(plan->captureTimes[nextCaptureTime], captureTimesRetryAt)
+						: plan->captureTimes[nextCaptureTime];
+					if (nowSec < dueSec)
+						break;
 					CString captureStatus;
 					if (renderer->RequestRenderedOutputCapture(captureStatus))
+					{
 						++capturesRequested;
+						++nextCaptureTime;
+						captureTimesRetryAt = -1.0;
+					}
 					else
-						Logger::WriteMessage(("capture request refused at " + std::to_string(plan->captureTimes[nextCaptureTime]) + " s: " +
+					{
+						Logger::WriteMessage(("capture request refused at " + std::to_string(nowSec) + " s (scheduled " +
+							std::to_string(plan->captureTimes[nextCaptureTime]) + " s): " +
 							CStringA(captureStatus).GetString() + "\n").c_str());
-					++nextCaptureTime;
+						captureTimesRetryAt = nowSec + 0.10;
+						break;
+					}
 				}
 				if (plan && plan->tick)
 					plan->tick(*renderer, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
@@ -1369,6 +1706,7 @@ namespace
 			if (renderer->GetPresentationTimingStatus(status)) result.presentationStatus = CStringA(status).GetString();
 			resources.ReleaseRenderer();
 		}
+		result.vramUsersAfterTeardown = QueryDllVramUsersCounts(dll);
 		resources.Release();
 		{
 			std::lock_guard<std::mutex> guard(g_logMutex);
@@ -2022,9 +2360,14 @@ namespace Tests
 			if (!HardwarePrerequisites::BaselineRendererOrSkip("ByteIdenticalToTheR6BaselineWithThePlaceholdersOff",
 				"VP_TEST_BASELINE_RENDERER_DLL", VP_LIBPLACEBO_PLUGIN_API_VERSION, baseline))
 				return;
+			// TD-41 sibling: Verify baseline DLL is canonically distinct from the current VP-V DLL.
+			const std::string currentDll = SettingsTestSupport::ResolveBesideOrParent(Here(), "vprenderer\\VideoProcessorVPRenderer.dll");
+			Assert::AreNotEqual(HarnessCanonicalPathLowerW(baseline), HarnessCanonicalPathLowerW(currentDll),
+				L"TD-41: VP_TEST_BASELINE_RENDERER_DLL resolves to the same canonical file as the current VP-V DLL");
 			const std::string wantAdapter = HarnessEnvText("VP_TEST_ADAPTER");
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
+			plan.retryRefusedCapture = true;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 			// The default (B3 on since 2026-10-24) and the explicit pre-B3 path (the r6 reference).
 			const std::string extra = "[vprenderer.Default]\ndithering: off\ndeband: off\n";
@@ -2995,18 +3338,25 @@ namespace Tests
 			// run stays native) and with every new setting off are identical; a
 			// 1080 re-base differs (the check can see a change).
 			if (!RequireHardwareOrSkip("NativeAndNewSettingsOffArePixelIdentical")) return;
+			// TD-37: Isolated shader cache + pre-warm for 1080 rebase + retryRefusedCapture to eliminate cold-cache flakes.
+			ScopedTempDir cacheDir("vp-native-identical-cache");
+			CreateDirectoryA((cacheDir.path + "\\vprenderer").c_str(), nullptr);
+			ScopedEnvVar cacheEnv("VP_TEST_SHADER_CACHE_DIR", cacheDir.path);
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
+			plan.retryRefusedCapture = true;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };   // one still picture
+			RunResult lastRun;
 			auto hashOf = [&](const char* extra, const wchar_t* name) {
 				// Dithering off in the rendering profile: VP's dither is temporal (its noise changes every
 				// frame, so captures of different frames differ by design). A [vprenderer] / [display]
 				// section would switch the file to the display-level layout and the input profile with the
 				// settings under test would not apply (measured).
 				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
+				lastRun = r;
 				if (r.captureMetadata.empty())
 					for (const std::string& line : r.log)
 						if (line.find("apture") != std::string::npos && line.find("capture_") == std::string::npos)
@@ -3020,6 +3370,13 @@ namespace Tests
 				Logger::WriteMessage((std::string(name, name + wcslen(name)) + ": " + hash + "\n").c_str());
 				return hash;
 			};
+			{
+				FramePlan warmPlan = plan;
+				warmPlan.captureAtSeconds = -1.0;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 30.0, false,
+					"source_resolution: 1080\n[vprenderer.Default]\ndithering: off\ndeband: off\n",
+					false, &warmPlan, "Re-base: factor", 3.0);
+			}
 			const std::string base = hashOf("", L"default");
 			const std::string again = hashOf("", L"default again");
 			Assert::AreEqual(base, hashOf("", L"default third"), L"and a third time");
@@ -3028,7 +3385,9 @@ namespace Tests
 			Assert::AreEqual(base, hashOf("source_resolution: auto\n", L"auto (short run)"), L"auto before it acts: identical");
 			Assert::AreEqual(base, hashOf("deband_vp: off\nlow_bitrate_handling: off\ncnn_residual_stabilise: off\n"
 				"ssim_residual_stabilise: off\nssim_bitrate_aware: off\n", L"new settings off"), L"every new setting off: identical");
-			Assert::AreNotEqual(base, hashOf("source_resolution: 1080\n", L"re-based 1080"), L"a re-base changes the codes (the check sees changes)");
+			const std::string rebased1080 = hashOf("source_resolution: 1080\n", L"re-based 1080");
+			Assert::IsTrue(lastRun.Logged("Re-base: factor"), (L"TD-37: 1080 rebase did not engage before capture\n" + lastRun.Tail()).c_str());
+			Assert::AreNotEqual(base, rebased1080, L"a re-base changes the codes (the check sees changes)");
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 		}
@@ -3229,40 +3588,43 @@ namespace Tests
 			// the picture's geometry where it is - the strong edges across and down land
 			// at the same output positions as without a re-base.
 			if (!RequireHardwareOrSkip("OneAxisRebaseKeepsTheAspectRatio")) return;
+			// TD-37: Isolated per-test shader cache via g_harnessShaderCacheName + pre-warm + retryRefusedCapture.
+			ScopedHarnessShaderCache shaderCache("vp-one-axis-cache");
 			const int savedW = g_harnessWidth, savedH = g_harnessHeight;
 			g_harnessWidth = 3840;
 			g_harnessHeight = 2160;
 			FramePlan plan;
 			plan.captureAtSeconds = 2.5;
+			plan.retryRefusedCapture = true;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 			// The capture's PNG (16-bit, R10 code << 6): the green channel as codes.
 			auto load = [](const std::string& json, int& w, int& h) {
-				std::vector<int> codes;
-				std::string png = json.substr(0, json.size() - 5) + ".png";
-				CComPtr<IWICImagingFactory> factory;
-				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
-				CComPtr<IWICBitmapDecoder> decoder;
-				const std::wstring wpng(png.begin(), png.end());
-				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
-				CComPtr<IWICBitmapFrameDecode> frame;
-				decoder->GetFrame(0, &frame);
-				CComPtr<IWICFormatConverter> converter;
-				factory->CreateFormatConverter(&converter);
-				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-				UINT uw = 0, uh = 0;
-				converter->GetSize(&uw, &uh);
-				w = static_cast<int>(uw); h = static_cast<int>(uh);
-				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
-				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
-				codes.resize(static_cast<size_t>(w) * h);
-				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
-				return codes;
+				return LoadCaptureGreenR10(json, w, h);
 			};
-			auto capture = [&](const char* extra, int& w, int& h) {
+			auto rebasedBeforeCapture = [](const RunResult& r) {
+				size_t rebaseAt = std::string::npos, captureAt = std::string::npos;
+				for (size_t i = 0; i < r.log.size(); ++i)
+				{
+					if (rebaseAt == std::string::npos && r.log[i].find("Re-base: factor") != std::string::npos) rebaseAt = i;
+					if (captureAt == std::string::npos && r.log[i].find("Rendered-output capture complete") != std::string::npos) captureAt = i;
+				}
+				return rebaseAt != std::string::npos && captureAt != std::string::npos && rebaseAt < captureAt;
+			};
+			auto capture = [&](const char* extra, bool expectRebase, int& w, int& h) {
+				if (expectRebase)
+				{
+					FramePlan warmPlan = plan;
+					warmPlan.captureAtSeconds = -1.0;
+					(void)Run(VideoFrameEncoding::V210, "gpu", 30.0, false,
+						std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n",
+						false, &warmPlan, "Re-base: factor", 3.0);
+				}
 				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, std::string(extra) + "[vprenderer.Default]\ndithering: off\ndeband: off\n", false, &plan);
 				Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
 				for (const std::string& line : r.log)
 					if (line.find("Re-base:") != std::string::npos) Logger::WriteMessage(("  " + line + "\n").c_str());
+				if (expectRebase)
+					Assert::IsTrue(rebasedBeforeCapture(r), (L"TD-37: Re-base: factor must be logged before capture (no held native frame)\n" + r.Tail()).c_str());
 				return load(r.captureMetadata, w, h);
 			};
 			// The harness pattern is periodic (bars every 32 source pixels, a 64-row ramp), so its
@@ -3332,15 +3694,15 @@ namespace Tests
 				for (double& v : across) v /= h;
 				for (double& v : down) v /= w;
 			};
-			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 			int w0 = 0, h0 = 0, w1 = 0, h1 = 0, w2 = 0, h2 = 0;
-			const std::vector<int> native = capture("source_resolution: native\n", w0, h0);
-			const std::vector<int> oneAxis = capture("source_resolution: 3840x1080\n", w1, h1);
-			const std::vector<int> uniform = capture("source_resolution: 1080\n", w2, h2);
+			const std::vector<int> native = capture("source_resolution: native\n", false, w0, h0);
+			const std::vector<int> oneAxis = capture("source_resolution: 3840x1080\n", true, w1, h1);
+			const std::vector<int> uniform = capture("source_resolution: 1080\n", true, w2, h2);
 			g_harnessWidth = savedW;
 			g_harnessHeight = savedH;
 			Assert::IsTrue(!native.empty() && !oneAxis.empty() && !uniform.empty(), L"captures read");
 			Assert::IsTrue(w0 == w1 && h0 == h1 && w0 == w2 && h0 == h2, L"the same output size");
+			Assert::IsTrue(oneAxis != native, L"TD-37: one-axis re-based capture must differ from native (no native-vs-native false green)");
 			std::vector<double> a0, d0, a1, d1, a2, d2;
 			profiles(native, w0, h0, a0, d0);
 			profiles(oneAxis, w1, h1, a1, d1);
@@ -3365,6 +3727,18 @@ namespace Tests
 			const bool uniKept = kept("uniform", a2, d2);
 			Assert::IsTrue(oneKept, L"a one-axis re-base keeps the geometry (aspect ratio)");
 			Assert::IsTrue(uniKept, L"a uniform re-base keeps the geometry");
+			// TD-37 same-input negative control: a synthetic 2:1 vertically squashed buffer must fail the aspect-ratio check (> 0.03 scale error).
+			{
+				std::vector<double> squashedD(d0.size(), 0.0);
+				for (size_t i = 0; i < d0.size(); ++i)
+					squashedD[i] = d0[(i * 2u) % d0.size()];
+				const double pdSquashed = period(squashedD);
+				const double scaleSquashed = pd0 > 0 && pdSquashed > 0 ? pdSquashed / pd0 : 0.0;
+				Assert::IsTrue(std::fabs(scaleSquashed - 1.0) > 0.03,
+					L"TD-37 negative control: 2:1 squashed profile must register > 0.03 period scale error");
+				Assert::IsFalse(kept("negative-control-2to1-squash", a0, squashedD),
+					L"TD-37 negative control: 2:1 squashed profile must fail kept()");
+			}
 		}
 
 		// M2 P4 f (refs/110 s1.3, Q3): the frame's hook list - frameParams.hooks, tagged by slot / nls / quantiser / prescaler and in
@@ -3471,26 +3845,7 @@ namespace Tests
 				return -1;
 			};
 			auto load = [](const std::string& json, int& w, int& h) {
-				std::vector<int> codes;
-				std::string png = json.substr(0, json.size() - 5) + ".png";
-				CComPtr<IWICImagingFactory> factory;
-				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
-				CComPtr<IWICBitmapDecoder> decoder;
-				const std::wstring wpng(png.begin(), png.end());
-				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
-				CComPtr<IWICBitmapFrameDecode> frame;
-				decoder->GetFrame(0, &frame);
-				CComPtr<IWICFormatConverter> converter;
-				factory->CreateFormatConverter(&converter);
-				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-				UINT uw = 0, uh = 0;
-				converter->GetSize(&uw, &uh);
-				w = static_cast<int>(uw); h = static_cast<int>(uh);
-				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
-				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
-				codes.resize(static_cast<size_t>(w) * h);
-				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
-				return codes;
+				return LoadCaptureGreenR10(json, w, h);
 			};
 			auto profiles = [](const std::vector<int>& c, int w, int h, std::vector<double>& across, std::vector<double>& down) {
 				across.assign(w, 0.0); down.assign(h, 0.0);
@@ -3524,7 +3879,6 @@ namespace Tests
 				{ "scope screen, 16:9 picture, touch inside", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\ncrop_narrower_content_to_fill_screen: true\n" + blanking, 0, false },
 				{ "scope screen, 16:9 picture, NLS", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\n" + blanking, 0, true },
 				{ "scope screen, letterboxed 2.39 source, auto crop", "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n" + blanking, 276, false } };
-			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 			int failures = 0;
 			for (const Case& c : cases)
 			{
@@ -4225,32 +4579,17 @@ namespace Tests
 			const std::vector<std::string> savedShaders = g_harnessShaderProfiles;
 			g_harnessWindowWidth = 3840;
 			g_harnessWindowHeight = 2160;
+			// TD-12: RAII guards for shader dir and isolated shader cache (via g_harnessShaderCacheName),
+			// pre-warm 1080 rebase + FSRCNNX, retryRefusedCapture = true, directional physics, and negative control.
 			const std::string here = Here();
-			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1).c_str());
+			ScopedEnvVar shaderDirEnv("VP_TEST_SHADER_DIR", here.substr(0, here.size() - 1));
+			ScopedHarnessShaderCache shaderCache("vp-rebase-deband-cnn-cache");
 			FramePlan plan;
 			plan.captureAtSeconds = 3.0;
+			plan.retryRefusedCapture = true;
 			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
 			auto load = [](const std::string& json, int& lw, int& lh) {
-				std::vector<int> codes;
-				std::string png = json.substr(0, json.size() - 5) + ".png";
-				CComPtr<IWICImagingFactory> factory;
-				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
-				CComPtr<IWICBitmapDecoder> decoder;
-				const std::wstring wpng(png.begin(), png.end());
-				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
-				CComPtr<IWICBitmapFrameDecode> frame;
-				decoder->GetFrame(0, &frame);
-				CComPtr<IWICFormatConverter> converter;
-				factory->CreateFormatConverter(&converter);
-				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-				UINT uw = 0, uh = 0;
-				converter->GetSize(&uw, &uh);
-				lw = static_cast<int>(uw); lh = static_cast<int>(uh);
-				std::vector<uint16_t> rgba(static_cast<size_t>(lw) * lh * 4);
-				converter->CopyPixels(nullptr, static_cast<UINT>(lw * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
-				codes.resize(static_cast<size_t>(lw) * lh);
-				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
-				return codes;
+				return LoadCaptureGreenR10(json, lw, lh);
 			};
 			const std::string cnnShader =
 				"[shader.standard]\ntype: multi\nlabel: Off\n"
@@ -4260,30 +4599,51 @@ namespace Tests
 				{ "plain", "deband_vp: off\nadaptive_upscale: off\n", false },
 				{ "VP deband", "deband_vp: on\nadaptive_upscale: off\n", false },
 				{ "VP deband + CNN + blend", "deband_vp: on\nadaptive_upscale: on\n", true } };
-			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-			auto capture = [&](bool source4k, const Variant& v, int& cw, int& ch) {
+			// Pre-warm the 1080 rebase + standard.cnn shader cache before timed variant captures.
+			{
+				g_harnessWidth = 2 * w;
+				g_harnessHeight = 2 * h;
+				g_harnessLumaPicture = upCodes;
+				g_harnessShaderProfiles = { "standard.cnn" };
+				FramePlan warmPlan = plan;
+				warmPlan.captureAtSeconds = -1.0;
+				const std::string warmExtra = "source_resolution: 1080\n[vprenderer.Default]\ndithering: off\ndeband: off\n"
+					"deband_vp: on\nadaptive_upscale: on\n" + cnnShader;
+				(void)Run(VideoFrameEncoding::V210, "gpu", 30.0, false, warmExtra, false, &warmPlan, "Re-base: factor", 3.0);
+			}
+			auto capture = [&](bool source4k, bool forceNative, const Variant& v, int& cw, int& ch, RunResult& outRun) {
 				g_harnessWidth = source4k ? 2 * w : w;
 				g_harnessHeight = source4k ? 2 * h : h;
 				g_harnessLumaPicture = source4k ? upCodes : masterCodes;
 				g_harnessShaderProfiles.clear();
 				if (v.cnn) g_harnessShaderProfiles.push_back("standard.cnn");
-				const std::string extra = std::string(source4k ? "source_resolution: 1080\n" : "source_resolution: native\n") +
+				const std::string srcRes = (source4k && !forceNative) ? "source_resolution: 1080\n" : "source_resolution: native\n";
+				const std::string extra = srcRes +
 					"[vprenderer.Default]\ndithering: off\ndeband: off\n" + v.extra + (v.cnn ? cnnShader : std::string());
-				const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 4.0, false, extra, false, &plan);
-				for (const std::string& line : r.log)
+				outRun = Run(VideoFrameEncoding::V210, "gpu", 4.5, false, extra, false, &plan);
+				for (const std::string& line : outRun.log)
 					if (line.find("Re-base:") != std::string::npos || line.find("Re-base kernel") != std::string::npos ||
 						line.find("VP deband") != std::string::npos || line.find("Adaptive upscale") != std::string::npos ||
 						line.find("rejected") != std::string::npos)
 						Logger::WriteMessage(("    " + line + "\n").c_str());
-				Assert::IsFalse(r.captureMetadata.empty(), (L"capture written\n" + r.Tail()).c_str());
-				return load(r.captureMetadata, cw, ch);
+				Assert::IsTrue(outRun.presented, (L"TD-12: variant must present\n" + outRun.Tail()).c_str());
+				Assert::AreEqual(std::string("Fallbacks engaged: none"), outRun.fallbacksStatus,
+					(L"TD-12: unexpected fallback on variant: " + std::wstring(outRun.fallbacksStatus.begin(), outRun.fallbacksStatus.end())).c_str());
+				if (source4k && !forceNative)
+					Assert::IsTrue(outRun.Logged("Re-base: factor"), (L"TD-12: 4K re-based variant did not log Re-base: factor\n" + outRun.Tail()).c_str());
+				if (v.cnn)
+					Assert::IsTrue(g_harnessShadersSelected, L"TD-12: FSRCNNX standard.cnn shader profile was not selected");
+				Assert::IsFalse(outRun.captureMetadata.empty(), (L"capture written\n" + outRun.Tail()).c_str());
+				const std::vector<int> img = load(outRun.captureMetadata, cw, ch);
+				Assert::IsTrue(cw == 3840 && ch == 2160,
+					(L"TD-12: expected 3840x2160 capture, got " + std::to_wstring(cw) + L"x" + std::to_wstring(ch)).c_str());
+				return img;
 			};
-			for (const Variant& v : variants)
-			{
-				int aw = 0, ah = 0, bw = 0, bh = 0;
-				const std::vector<int> ref = capture(false, v, aw, ah);
-				const std::vector<int> got = capture(true, v, bw, bh);
-				Assert::IsTrue(!ref.empty() && aw == bw && ah == bh, L"two captures of one size");
+			std::vector<int> refPlain, gotPlain, gotDeband, gotCnnBlend;
+			double ePicPlain = 0.0, ePicCnnBlend = 0.0;
+			double bandPlain = 0.0, bandDeband = 0.0;
+			auto computeMetrics = [](const std::vector<int>& ref, const std::vector<int>& got, int aw, int ah,
+				double& outEPic, double& outESky, double& outBandRef, double& outBandGot) {
 				const int skyOut = ah / 4;
 				double ePic = 0.0, eSky = 0.0;
 				long nPic = 0, nSky = 0;
@@ -4304,16 +4664,55 @@ namespace Tests
 						if (y < skyOut - 8) { eSky += e * e; ++nSky; }
 						else if (y > skyOut + 24) { ePic += e * e; ++nPic; }
 					}
+				outEPic = std::sqrt(ePic / (std::max)(1L, nPic));
+				outESky = std::sqrt(eSky / (std::max)(1L, nSky));
+				outBandRef = bandEdges(ref);
+				outBandGot = bandEdges(got);
+			};
+			for (size_t vi = 0; vi < 3; ++vi)
+			{
+				const Variant& v = variants[vi];
+				int aw = 0, ah = 0, bw = 0, bh = 0;
+				RunResult refRun, gotRun;
+				const std::vector<int> ref = capture(false, false, v, aw, ah, refRun);
+				const std::vector<int> got = capture(true, false, v, bw, bh, gotRun);
+				Assert::IsTrue(!ref.empty() && aw == bw && ah == bh, L"two captures of one size");
+				double ePic = 0.0, eSky = 0.0, bRef = 0.0, bGot = 0.0;
+				computeMetrics(ref, got, aw, ah, ePic, eSky, bRef, bGot);
 				char line[300];
 				snprintf(line, sizeof(line), "%-26s re-based vs the 1080 master through the same chain: picture %.2f codes RMS, sky %.2f; sky band edges: reference %.2f%%, re-based %.2f%%\n",
-					v.name, std::sqrt(ePic / (std::max)(1L, nPic)), std::sqrt(eSky / (std::max)(1L, nSky)), bandEdges(ref), bandEdges(got));
+					v.name, ePic, eSky, bRef, bGot);
 				Logger::WriteMessage(line);
+				if (vi == 0) { refPlain = ref; gotPlain = got; ePicPlain = ePic; bandPlain = bGot; }
+				else if (vi == 1) { gotDeband = got; bandDeband = bGot; }
+				else if (vi == 2) { gotCnnBlend = got; ePicCnnBlend = ePic; }
+			}
+			// TD-12 directional physics assertions:
+			Assert::IsTrue(bandDeband < bandPlain,
+				(L"TD-12: VP deband must measurably reduce quantized sky band edges (deband=" +
+					std::to_wstring(bandDeband) + L"% vs plain=" + std::to_wstring(bandPlain) + L"%)").c_str());
+			Assert::IsTrue(gotCnnBlend != gotDeband,
+				L"TD-12: FSRCNNX CNN blend output must differ from VP deband alone");
+			Assert::IsTrue(ePicCnnBlend <= ePicPlain + 4.0,
+				(L"TD-12: CNN blend must preserve fine picture texture (ePicCnnBlend=" +
+					std::to_wstring(ePicCnnBlend) + L" vs ePicPlain=" + std::to_wstring(ePicPlain) + L")").c_str());
+			// TD-12 same-input negative control: identical quantized 4K plate with source_resolution: native + deband_vp: off.
+			{
+				int nw = 0, nh = 0;
+				RunResult negRun;
+				const std::vector<int> noRebaseNoDeband = capture(true, true, variants[0], nw, nh, negRun);
+				double ePicNeg = 0.0, eSkyNeg = 0.0, bRefNeg = 0.0, bGotNeg = 0.0;
+				computeMetrics(refPlain, noRebaseNoDeband, nw, nh, ePicNeg, eSkyNeg, bRefNeg, bGotNeg);
+				Assert::IsTrue(bGotNeg >= bandPlain || bGotNeg > bandDeband,
+					L"TD-12 negative control: native un-debanded 4K plate must retain sky band edges");
+				Assert::IsTrue(ePicNeg > ePicCnnBlend,
+					(L"TD-12 negative control: un-rebased 4K plate picture RMS (" + std::to_wstring(ePicNeg) +
+						L") must exceed re-based CNN-blend RMS (" + std::to_wstring(ePicCnnBlend) + L")").c_str());
 			}
 			g_harnessLumaPicture.clear();
 			g_harnessWidth = savedW; g_harnessHeight = savedH;
 			g_harnessWindowWidth = savedWW; g_harnessWindowHeight = savedWH;
 			g_harnessShaderProfiles = savedShaders;
-			SetEnvironmentVariableA("VP_TEST_SHADER_DIR", nullptr);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(VpDebanderRunsThroughTheRenderer)
@@ -7494,26 +7893,7 @@ namespace Tests
 				return -1;
 			};
 			auto load = [](const std::string& json, int& w, int& h) {
-				std::vector<int> codes;
-				std::string png = json.substr(0, json.size() - 5) + ".png";
-				CComPtr<IWICImagingFactory> factory;
-				if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))) return codes;
-				CComPtr<IWICBitmapDecoder> decoder;
-				const std::wstring wpng(png.begin(), png.end());
-				if (FAILED(factory->CreateDecoderFromFilename(wpng.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))) return codes;
-				CComPtr<IWICBitmapFrameDecode> frame;
-				decoder->GetFrame(0, &frame);
-				CComPtr<IWICFormatConverter> converter;
-				factory->CreateFormatConverter(&converter);
-				converter->Initialize(frame, GUID_WICPixelFormat64bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
-				UINT uw = 0, uh = 0;
-				converter->GetSize(&uw, &uh);
-				w = static_cast<int>(uw); h = static_cast<int>(uh);
-				std::vector<uint16_t> rgba(static_cast<size_t>(w) * h * 4);
-				converter->CopyPixels(nullptr, static_cast<UINT>(w * 8), static_cast<UINT>(rgba.size() * 2), reinterpret_cast<BYTE*>(rgba.data()));
-				codes.resize(static_cast<size_t>(w) * h);
-				for (size_t i = 0; i < codes.size(); ++i) codes[i] = rgba[i * 4 + 1] >> 6;
-				return codes;
+				return LoadCaptureGreenR10(json, w, h);
 			};
 			auto extent = [](const std::vector<int>& c, int w, int h, int& x0, int& x1, int& y0, int& y1) {
 				std::vector<double> across(w, 0.0), down(h, 0.0);
@@ -7530,7 +7910,6 @@ namespace Tests
 				span(across, x0, x1);
 				span(down, y0, y1);
 			};
-			CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 			std::string summary = "GATE-VERIFY crop layout at start-up (letterboxed 2.39 in 16:9, scope screen 2.35, automatic crop, 59.94 Hz source):\n";
 			const char* resolutions[2] = { "source_resolution: native\n", "source_resolution: 1080\n" };
 			struct ExtentRec { double at; long long captured, cropped; int w, h, x0, x1, y0, y1; bool presented; };
@@ -8381,10 +8760,10 @@ namespace Tests
 		{
 			const HarnessScope harnessScope;
 			if (!RequireHardwareOrSkip("CalibrationDryRunThroughTheRenderer")) return;
-			char base[MAX_PATH];
-			GetTempPathA(MAX_PATH, base);
-			const std::string folder = std::string(base) + "vp-calibration-gpu-" + std::to_string(GetTickCount64());
-			CreateDirectoryA(folder.c_str(), nullptr);
+			// TD-11: ScopedTempDir first, then session/worker, then outer ScopedWorkerJoin safety net;
+			// plan.beforeTeardown cancels & joins worker strictly BEFORE RunResources destroys renderer / FreeLibrary(dll).
+			ScopedTempDir outDirGuard("vp-calibration-gpu");
+			const std::string& folder = outDirGuard.path;
 			const std::string config = folder + "\\VideoProcessor.cfg";
 			{
 				std::ofstream file(config, std::ios::binary);
@@ -8394,6 +8773,18 @@ namespace Tests
 			std::shared_ptr<Calibration::CalibrationSession> session;
 			std::unique_ptr<Calibration::ISessionClock> clock = Calibration::CreateSystemClock();
 			std::thread worker;
+			struct ScopedWorkerJoin
+			{
+				std::shared_ptr<Calibration::CalibrationSession>& sess;
+				std::thread& th;
+				~ScopedWorkerJoin()
+				{
+					if (sess)
+						sess->Cancel();
+					if (th.joinable())
+						th.join();
+				}
+			} outerJoin{ session, worker };
 			bool started = false;
 			double startT = 0.0;
 			bool timedOut = false;
@@ -8461,12 +8852,15 @@ namespace Tests
 					final = session->Status();
 				}
 			};
-			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 30.0, false, std::string(), false, &plan);
-			if (worker.joinable())
+			plan.beforeTeardown = [&]()
 			{
-				session->Cancel();
-				worker.join();
-			}
+				if (session)
+					session->Cancel();
+				if (worker.joinable())
+					worker.join();
+			};
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 30.0, false, std::string(), false, &plan);
+			Assert::IsFalse(worker.joinable(), L"TD-11: worker must already be joined before Run() tears down renderer and unloads DLL");
 			if (!started)
 				Assert::Fail((L"renderer never reported a usable calibration output within the run: " +
 					std::wstring(lastReason.begin(), lastReason.end())).c_str());
@@ -8490,6 +8884,80 @@ namespace Tests
 				(L"the dry run reached the review\n" + std::wstring(final.message.begin(), final.message.end())).c_str());
 			Assert::IsTrue(final.measured > 50);
 			Assert::IsTrue(r.Logged("Calibration patterns: ended"), r.Tail().c_str());
+
+			// TD-11 same-input negative control: short-budget Run(3.2 s) where dry-run patches are mid-flight at 3.2 s;
+			// assert beforeTeardown cancels and joins cancelWorker cleanly BEFORE FreeLibrary(dll).
+			{
+				ScopedTempDir cancelDirGuard("vp-calibration-gpu-cancel");
+				const std::string cancelConfig = cancelDirGuard.path + "\\VideoProcessor.cfg";
+				{
+					std::ofstream file(cancelConfig, std::ios::binary);
+					file << "[vprenderer.color.Rec709]\ncalibration_lut_enabled: false\ncalibration_lut_bt709: none\n";
+				}
+				std::shared_ptr<Calibration::RendererPatternSink> cancelSink;
+				std::shared_ptr<Calibration::CalibrationSession> cancelSession;
+				std::thread cancelWorker;
+				ScopedWorkerJoin cancelOuterJoin{ cancelSession, cancelWorker };
+				bool cancelStarted = false;
+				bool cancelBeforeTeardownRan = false;
+				Calibration::SessionStatus cancelFinal;
+				FramePlan cancelPlan;
+				cancelPlan.tick = [&](IVideoRenderer& renderer, double t)
+				{
+					Calibration::PatternOutputInfo ready;
+					if (!cancelStarted && t >= 1.5 && VpvCalls::GetCalibrationOutput(&renderer, ready) && ready.available)
+					{
+						cancelStarted = true;
+						IVideoRenderer* raw = &renderer;
+						cancelSink = std::make_shared<Calibration::RendererPatternSink>(
+							[raw]() { return std::shared_ptr<IVideoRenderer>(raw, [](IVideoRenderer*) {}); });
+						Calibration::CalibrationSettings settings;
+						settings.plan = Calibration::PlanChoice::Quick;
+						settings.warmupMinutes = 0;
+						settings.settleMs = 80;
+						settings.verifyAfter = false;
+						settings.lutSize = 17;
+						Calibration::SessionEnvironment env;
+						env.vpRoot = cancelDirGuard.path;
+						env.configPath = cancelConfig;
+						env.displayName = "gpu-dry-run-cancel";
+						Calibration::RendererPatternSink* sPtr = cancelSink.get();
+						std::unique_ptr<Calibration::IMeter> meter(new Calibration::SimulatedScreenMeter(
+							[sPtr](Calibration::Vec3& device) { return sPtr->Showing(device); },
+							Calibration::SimulatedDisplayParams(), Calibration::SimulatedMeterParams(), nullptr));
+						cancelSession = std::make_shared<Calibration::CalibrationSession>(settings, env, std::move(meter), 0.002,
+							*cancelSink, *clock);
+						cancelSession->Start();
+						cancelWorker = std::thread([cancelSession]()
+						{
+							while (cancelSession->Step())
+								if (cancelSession->Status().step == Calibration::SessionStep::Placement && cancelSession->Status().haveReading)
+									cancelSession->Continue();
+						});
+					}
+				};
+				cancelPlan.beforeTeardown = [&]()
+				{
+					cancelBeforeTeardownRan = true;
+					if (cancelSession)
+						cancelSession->Cancel();
+					if (cancelWorker.joinable())
+						cancelWorker.join();
+					if (cancelSession)
+						cancelFinal = cancelSession->Status();
+				};
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.2, false, std::string(), false, &cancelPlan);
+				Assert::IsTrue(cancelBeforeTeardownRan, L"TD-11 negative control: beforeTeardown hook did not run");
+				Assert::IsFalse(cancelWorker.joinable(), L"TD-11 negative control: worker must be joined before FreeLibrary(dll)");
+				if (cancelStarted)
+				{
+					Assert::IsTrue(cancelFinal.step == Calibration::SessionStep::Cancelled ||
+						cancelFinal.step == Calibration::SessionStep::Review ||
+						cancelFinal.step == Calibration::SessionStep::Discarded,
+						(L"TD-11 negative control: expected Cancelled (or completed) step on short-budget cancel, got " +
+							std::wstring(Calibration::ToString(cancelFinal.step), Calibration::ToString(cancelFinal.step) + std::strlen(Calibration::ToString(cancelFinal.step)))).c_str());
+				}
+			}
 		}
 
 		// Calibration phase 2 (HDR verify), GPU only: the renderer reports VP's own
@@ -9649,6 +10117,1717 @@ namespace Tests
 			}
 		}
 
+		// ---- Patch 2 Shard B coverage-gap GPU harness gates (GAP-04, GAP-07, GAP-20, GAP-21, GAP-22, GAP-23) ----
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(InInstancePathwayRoundTripRestoresBillStateOnOriginalAndReengagesVpv)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(InInstancePathwayRoundTripRestoresBillStateOnOriginalAndReengagesVpv)
+		{
+			// GAP-04: live in-instance VP-V -> Original -> VP-V round-trip on a SINGLE IVideoRenderer*
+			// without destroying or recreating the renderer between pathway switches.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("InInstancePathwayRoundTripRestoresBillStateOnOriginalAndReengagesVpv")) return;
+
+			const std::string folder = Here();
+			const std::string originalBaselineExtra =
+				std::string(kStillPictureSettings) +
+				"temporal_dither: off\n"
+				"[vpv]\npipeline_original_pathway: on\n";
+			FramePlan baselinePlan;
+			baselinePlan.captureAtSeconds = 2.0;
+			baselinePlan.retryRefusedCapture = true;
+			baselinePlan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const RunResult originalRef = Run(VideoFrameEncoding::V210, "gpu", 3.5, false, originalBaselineExtra, false, &baselinePlan);
+			Assert::IsTrue(originalRef.created && originalRef.presented,
+				(L"GAP-04 baseline: standalone Original run must present\n" + originalRef.Tail()).c_str());
+			Assert::IsFalse(originalRef.captureMetadata.empty(),
+				(L"GAP-04 baseline: standalone Original capture missing\n" + originalRef.Tail()).c_str());
+			int refW = 0, refH = 0;
+			const std::vector<int> refCodes = LoadCaptureCodesExact(originalRef.captureMetadata, refW, refH);
+			Assert::IsFalse(refCodes.empty(), L"GAP-04 baseline: failed to load Original reference capture codes");
+
+			// Stage NLS.glsl beside the test host if present so VP-V phases exercise NLS + deband_vp + saturation + chroma override.
+			struct LocalExeNlsGuard
+			{
+				std::wstring dir, dst;
+				std::string backup;
+				bool hadBackup = false, createdDir = false, staged = false;
+				explicit LocalExeNlsGuard(const std::string& baseFolder)
+				{
+					const std::string src = SettingsTestSupport::ResolveBesideOrParent(baseFolder, "shaders\\NLS.glsl");
+					std::ifstream in(src, std::ios::binary | std::ios::ate);
+					if (!in.is_open()) return;
+					const std::streamoff len = in.tellg();
+					if (len <= 0) return;
+					std::string bytes(static_cast<size_t>(len), '\0');
+					in.seekg(0, std::ios::beg);
+					if (!in.read(&bytes[0], len)) return;
+					wchar_t exeBuf[MAX_PATH] = {};
+					const DWORD exeLen = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+					if (exeLen == 0 || exeLen >= MAX_PATH) return;
+					const std::wstring exe(exeBuf, exeLen);
+					const size_t sl = exe.find_last_of(L"\\/");
+					if (sl == std::wstring::npos) return;
+					dir = exe.substr(0, sl) + L"\\shaders";
+					dst = dir + L"\\NLS.glsl";
+					if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES)
+						createdDir = CreateDirectoryW(dir.c_str(), nullptr) != FALSE;
+					if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES)
+					{
+						std::ifstream ex(dst, std::ios::binary | std::ios::ate);
+						if (!ex.is_open()) return;
+						const std::streamoff el = ex.tellg();
+						if (el < 0) return;
+						backup.resize(static_cast<size_t>(el));
+						ex.seekg(0, std::ios::beg);
+						if (el > 0 && !ex.read(&backup[0], el)) return;
+						hadBackup = true;
+						if (backup == bytes) return;
+					}
+					std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+					if (out.is_open() && out.write(bytes.data(), bytes.size()).good()) staged = true;
+				}
+				~LocalExeNlsGuard() noexcept
+				{
+					if (!staged) return;
+					if (hadBackup)
+					{
+						std::ofstream out(dst, std::ios::binary | std::ios::trunc);
+						if (out.is_open() && !backup.empty()) out.write(backup.data(), backup.size());
+					}
+					else
+					{
+						DeleteFileW(dst.c_str());
+						if (createdDir) RemoveDirectoryW(dir.c_str());
+					}
+				}
+			} stagedNls(folder);
+
+			{
+				const std::string cache = folder + "vp-harness-shader-cache";
+				CreateDirectoryA(cache.c_str(), nullptr);
+				CreateDirectoryA((cache + "\\vprenderer").c_str(), nullptr);
+				CreateDirectoryA((cache + "\\vprenderer-beta").c_str(), nullptr);
+				const std::wstring wCache(cache.begin(), cache.end());
+				SetHarnessEnvironment(L"VP_TEST_SHADER_CACHE_DIR", &wCache);
+			}
+			{
+				const std::string shadersDir = SettingsTestSupport::ResolveBesideOrParent(folder, "shaders");
+				const size_t slash = shadersDir.find_last_of("\\/");
+				const std::string dir = (slash != std::string::npos) ? shadersDir.substr(0, slash) : folder;
+				const std::wstring wDir(dir.begin(), dir.end());
+				SetHarnessEnvironment(L"VP_TEST_SHADER_DIR", &wDir);
+			}
+
+			const std::string vpvCfgText =
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.input.low_latency]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+				"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\nchroma_upscaler: ewa_lanczos\ndeband_vp: on\nsaturation: -60\n"
+				"[vprenderer.viewport]\nscreen_aspect: 2.35:1\n"
+				"[shader.nls]\nlabel: Off\n"
+				"[shader.nls.standard]\nshader_type: nls\nlabel: Nonlinear Stretch\nstage: pre_resize\norder: 10\nglsl_file: NLS.glsl\nquality: high\n"
+				"geometry: classic\nstrength: 1.0\ncurve: 2.0\ntolerance_percent: 5\nmax_stretch_ratio: 1.4\naspect_direction: narrower_only\n"
+				"vprenderer_max_crop_percent: 0\nvprenderer_crop_preference: preserve_image\n"
+				"[vpv]\npipeline_original_pathway: off\n";
+			const std::string origCfgText =
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.input.low_latency]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+				"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\ndeband_vp: on\nsaturation: -60\n"
+				"[vpv]\npipeline_original_pathway: on\n";
+			const std::string reengageVpvCfgText = vpvCfgText;
+
+			{
+				std::lock_guard<std::mutex> guard(g_logMutex);
+				g_log.clear();
+			}
+
+			const bool betaFlavour = EnvIs("VP_TEST_HARNESS_BETA", "1");
+			const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+				folder, betaFlavour ? "vprenderer-beta\\VideoProcessorVPRendererBeta.dll" : "vprenderer\\VideoProcessorVPRenderer.dll");
+
+			// Declare state, ring, and buffers STRICTLY ABOVE RunResources so LIFO stack unwinding on any
+			// throwing assertion always stops and destroys the renderer inside ~RunResources() BEFORE freeing ring/buffers.
+			VideoStateComPtr state = new VideoState();
+			state->valid = true;
+			state->displayMode = std::make_shared<DisplayMode>(g_harnessWidth, g_harnessHeight, false, 60000, 1001);
+			state->videoFrameEncoding = VideoFrameEncoding::V210;
+			state->colorspace = ColorSpace::REC_709;
+			state->eotf = EOTF::SDR;
+
+			const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
+			const size_t ringCount = 24;
+			std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
+			std::vector<SourceBuffer> buffers(ringCount);
+			for (size_t i = 0; i < ringCount; ++i)
+				FillV210(ring[i], g_harnessWidth, g_harnessHeight, rowBytes, 0);
+
+			SettingsTestSupport::ScopedSplitConfigDir initialCfg("vp-gap04-init", vpvCfgText);
+			Callback callback;
+			Clock clock;
+			RunResources resources;
+
+			HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+			resources.SetModule(dll);
+			Assert::IsNotNull(dll, L"GAP-04: failed to load renderer DLL");
+			using Create = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+				VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+			using Destroy = void(__cdecl*)(IVideoRenderer*);
+			const auto create = reinterpret_cast<Create>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+			const auto destroy = reinterpret_cast<Destroy>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+			Assert::IsTrue(create && destroy, L"GAP-04: renderer factory exports missing");
+			std::string attachReason;
+			const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+			Assert::IsTrue(attached, HarnessWide("GAP-04: PluginGuard attach failed: " + attachReason).c_str());
+
+			WNDCLASSA wc{};
+			wc.lpfnWndProc = DefWindowProcA;
+			wc.hInstance = GetModuleHandleA(nullptr);
+			wc.lpszClassName = "VpCaptureHarness";
+			RegisterClassA(&wc);
+			const int screenW = GetSystemMetrics(SM_CXSCREEN), screenH = GetSystemMetrics(SM_CYSCREEN);
+			const int winW = g_harnessWindowWidth, winH = g_harnessWindowHeight;
+			HWND hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+				wc.lpszClassName, "VP GAP-04 round-trip", WS_POPUP,
+				(std::max)(0, screenW - winW), (std::max)(0, screenH - winH),
+				winW, winH, nullptr, nullptr, wc.hInstance, nullptr);
+			resources.SetWindow(hwnd);
+			Assert::IsNotNull(hwnd, L"GAP-04: CreateWindowExA failed");
+			ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+			IVideoRenderer* renderer = create(&callback, 1, hwnd, &clock, true, g_harnessQueueCapacity,
+				VideoConversionOverride::VIDEOCONVERSION_NONE, initialCfg.hostPath.c_str(), &CaptureLog);
+			resources.SetRenderer(renderer, destroy);
+			Assert::IsNotNull(renderer, L"GAP-04: renderer creation failed");
+
+			renderer->OnVideoState(state);
+
+			auto applyLiveConfig = [&](const std::string& tag, const std::string& cfgText, bool expectRestart)
+			{
+				SettingsTestSupport::WriteSplitConfigFiles(initialCfg.hostPath, cfgText);
+				struct LatchReset
+				{
+					LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+					~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				} unlatched;
+				ConfigFile profileConfig;
+				UnifiedProfileRuntime::Runtime runtime;
+				std::string err;
+				Assert::IsTrue(profileConfig.Load(initialCfg.hostPath, ConfigFile::ReadPolicy::Fresh),
+					HarnessWide("GAP-04 " + tag + ": ConfigFile::Load failed").c_str());
+				Assert::IsTrue(runtime.Initialize(profileConfig, {}, err),
+					HarnessWide("GAP-04 " + tag + ": runtime.Initialize failed: " + err).c_str());
+				const auto snapshot = runtime.GetSnapshot();
+				Assert::IsTrue(snapshot != nullptr, HarnessWide("GAP-04 " + tag + ": snapshot null").c_str());
+				CString activeState;
+				bool restart = false, live = false;
+				renderer->ApplyApplicationState(*snapshot, activeState, restart, live);
+				if (expectRestart)
+				{
+					Assert::IsTrue(restart,
+						HarnessWide("GAP-04 " + tag + ": pathway flip must request restart").c_str());
+					// Honor restart strictly in-instance on the exact same IVideoRenderer* (zero destroy/recreate).
+					renderer->Stop();
+					renderer->Build();
+					renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
+					renderer->SetQueueFramePolicy(2, 3, true);
+					renderer->Start();
+				}
+			};
+
+			applyLiveConfig("vp-gap04-p1", vpvCfgText, false);
+			renderer->Build();
+			renderer->SetRenderLoadDisplayRefreshRate(ExactMonitorHz());
+			{
+				CString activeShaders;
+				bool shaderRestart = false;
+				renderer->SelectShaderProfiles({ "nls.standard" }, activeShaders, shaderRestart);
+				if (shaderRestart)
+					renderer->Build();
+			}
+			renderer->SetQueueFramePolicy(2, 3, true);
+			renderer->Start();
+			resources.Started();
+
+			uint64_t frameSeq = 1;
+			const auto period = std::chrono::microseconds(16683);
+			const double ticksPerUs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1e6;
+			const timingclocktime_t startTicks = clock.TimingClockNow();
+			const auto runOrigin = std::chrono::steady_clock::now();
+
+			auto countCompletedCaptures = []() -> size_t
+			{
+				std::lock_guard<std::mutex> guard(g_logMutex);
+				size_t done = 0;
+				for (const std::string& line : g_log)
+					if (line.find("Rendered-output capture complete") != std::string::npos) ++done;
+				return done;
+			};
+
+			auto lastCaptureMetadata = []() -> std::string
+			{
+				std::lock_guard<std::mutex> guard(g_logMutex);
+				std::string found;
+				for (const std::string& line : g_log)
+				{
+					const size_t at = line.find("Rendered-output capture complete");
+					const size_t m = line.find("metadata=");
+					if (at != std::string::npos && m != std::string::npos)
+					{
+						const size_t end = line.find(" raw_bytes=", m);
+						found = line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9);
+					}
+				}
+				return found;
+			};
+
+			auto drivePhase = [&](double durationSeconds, double captureAt, bool requireNlsActive, std::string& outMeta, bool& outNlsActiveReached)
+			{
+				outMeta.clear();
+				outNlsActiveReached = false;
+				const size_t priorDone = countCompletedCaptures();
+				bool requested = false;
+				double readyAt = -1.0;
+				double nextTry = captureAt;
+				const double phaseCeiling = (std::max)(durationSeconds, 4.5);
+				const auto phaseStart = std::chrono::steady_clock::now();
+				for (;;)
+				{
+					const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - phaseStart).count();
+					const bool captureDone = countCompletedCaptures() > priorDone;
+					const double requestDeadline = readyAt >= 0.0
+						? (std::max)(phaseCeiling, readyAt + 1.3)
+						: phaseCeiling;
+					if (elapsed >= durationSeconds)
+					{
+						if (captureDone && (!requireNlsActive || outNlsActiveReached))
+							break;
+						if (!requested && elapsed >= requestDeadline)
+							break;
+						if (requested && elapsed >= requestDeadline + 5.0)
+							break;
+					}
+					if (readyAt < 0.0 && renderer->HasPresentedLiveFrame())
+					{
+						if (!requireNlsActive)
+						{
+							readyAt = elapsed;
+						}
+						else
+						{
+							CString shaderRule;
+							bool shaderRestart = false;
+							renderer->RefreshShaderRule(shaderRule, shaderRestart);
+							const std::string ruleStr(CStringA(shaderRule).GetString());
+							if (ruleStr.find("NLS: Active") != std::string::npos)
+							{
+								outNlsActiveReached = true;
+								readyAt = elapsed;
+							}
+						}
+					}
+					if (!requested && captureAt >= 0.0 && readyAt >= 0.0 &&
+						elapsed >= readyAt + 0.3 && elapsed >= nextTry)
+					{
+						CString capStatus;
+						if (renderer->RequestRenderedOutputCapture(capStatus))
+							requested = true;
+						else
+							nextTry = elapsed + 0.25;
+					}
+					const size_t slot = static_cast<size_t>(frameSeq % ringCount);
+					const auto sinceStart = std::chrono::duration_cast<std::chrono::microseconds>(
+						std::chrono::steady_clock::now() - runOrigin).count();
+					const timingclocktime_t stamp = startTicks + static_cast<timingclocktime_t>(static_cast<double>(sinceStart) * ticksPerUs);
+					VideoFrame vf(ring[slot].data(), frameSeq, stamp, &buffers[slot], stamp);
+					++frameSeq;
+					renderer->OnVideoFrame(vf);
+					MSG msg;
+					while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+					std::this_thread::sleep_for(period);
+				}
+				if (countCompletedCaptures() > priorDone)
+					outMeta = lastCaptureMetadata();
+			};
+
+			// Phase 1: VP-V active (deband_vp + saturation -60 + chroma override + NLS) on this single instance.
+			std::string phase1Meta;
+			bool p1NlsActiveReached = false;
+			drivePhase(2.2, 1.5, true, phase1Meta, p1NlsActiveReached);
+			Assert::IsTrue(renderer->HasPresentedLiveFrame(), L"GAP-04 Phase 1 (VP-V): must present frames");
+			Assert::IsTrue(p1NlsActiveReached, L"GAP-04 Phase 1 (VP-V): NLS must reach 'NLS: Active' before capture");
+			Assert::IsFalse(phase1Meta.empty(), L"GAP-04 Phase 1 (VP-V): capture must complete");
+			int p1W = 0, p1H = 0;
+			const std::vector<int> p1Codes = LoadCaptureCodesExact(phase1Meta, p1W, p1H);
+			Assert::AreEqual(refW, p1W, L"GAP-04 Phase 1 (VP-V): capture width");
+			Assert::AreEqual(refH, p1H, L"GAP-04 Phase 1 (VP-V): capture height");
+			const int p1VsOrigDiff = Ina2MaxCodeDiff(refCodes, p1Codes);
+			Assert::IsTrue(p1VsOrigDiff > 20,
+				HarnessWide("GAP-04 Phase 1 (VP-V): active VP-V output must diverge from Original, diff=" + std::to_string(p1VsOrigDiff)).c_str());
+			const DllVramUsersCounts p1Vram = QueryDllVramUsersCounts(dll);
+			Assert::IsTrue(p1Vram.ok, L"GAP-04 Phase 1 (VP-V): VideoProcessorLibplaceboVramUsersCountsForTest export missing");
+			CString p1SrcStatus;
+			const bool p1HasSrcStatus = VpvCalls::GetSourceResolutionStatus(renderer, p1SrcStatus);
+			Assert::IsTrue(p1Vram.users > 0 || (p1HasSrcStatus && !p1SrcStatus.IsEmpty()),
+				L"GAP-04 Phase 1 (VP-V): active VP-V stage / VRAM users must be engaged");
+
+			// Phase 2: In-instance switch VP-V -> Original on the SAME IVideoRenderer* (zero destroy/recreate).
+			{
+				CString activeShaders;
+				bool shaderRestart = false;
+				renderer->SelectShaderProfiles({}, activeShaders, shaderRestart);
+			}
+			applyLiveConfig("vp-gap04-p2-orig", origCfgText, true);
+			std::string phase2Meta;
+			bool p2NlsActiveReached = false;
+			drivePhase(2.5, 1.6, false, phase2Meta, p2NlsActiveReached);
+			Assert::IsTrue(renderer->HasPresentedLiveFrame(), L"GAP-04 Phase 2 (Original): must keep presenting on same instance");
+			CString origFallbacks, origLed;
+			const bool hasFb = VpvCalls::GetFallbacksStatus(renderer, origFallbacks);
+			const bool hasLed = VpvCalls::GetLedDriveStatus(renderer, origLed);
+			const std::string fbStr = hasFb ? std::string(CStringA(origFallbacks).GetString()) : std::string();
+			const std::string ledStr = hasLed ? std::string(CStringA(origLed).GetString()) : std::string();
+			Logger::WriteMessage(("GAP-04 Phase 2 Original: fb='" + fbStr + "' led='" + ledStr + "'\n").c_str());
+			Assert::IsTrue(fbStr.find("Fallbacks engaged: none") != std::string::npos,
+				HarnessWide("GAP-04 Phase 2 Original: expected 'Fallbacks engaged: none', got: " + fbStr).c_str());
+			Assert::IsTrue(ledStr.find("off") != std::string::npos || ledStr.find("Off") != std::string::npos,
+				HarnessWide("GAP-04 Phase 2 Original: expected LED status off, got: " + ledStr).c_str());
+			const DllVramUsersCounts p2Vram = QueryDllVramUsersCounts(dll);
+			Assert::IsTrue(p2Vram.ok, L"GAP-04 Phase 2 Original: VideoProcessorLibplaceboVramUsersCountsForTest export missing");
+			Assert::AreEqual<size_t>(0, p2Vram.users,
+				L"GAP-04 Phase 2 Original: VP-V VRAM users must withdraw on Original pathway");
+			Assert::IsFalse(phase2Meta.empty(), L"GAP-04 Phase 2 (Original): capture must complete");
+			int p2W = 0, p2H = 0;
+			const std::vector<int> p2Codes = LoadCaptureCodesExact(phase2Meta, p2W, p2H);
+			Assert::AreEqual(refW, p2W, L"GAP-04 Phase 2 (Original): width parity vs standalone Original");
+			Assert::AreEqual(refH, p2H, L"GAP-04 Phase 2 (Original): height parity vs standalone Original");
+			const int origDiff = Ina2MaxCodeDiff(refCodes, p2Codes);
+			Assert::IsTrue(origDiff >= 0 && origDiff <= 1,
+				HarnessWide("GAP-04 Phase 2 (Original): pixel parity vs standalone Original failed, max code diff=" + std::to_string(origDiff)).c_str());
+
+			// Phase 3: In-instance switch Original -> VP-V on the SAME IVideoRenderer* and verify full VP-V re-engagement.
+			applyLiveConfig("vp-gap04-p3-vpv", reengageVpvCfgText, true);
+			{
+				CString activeShaders;
+				bool shaderRestart = false;
+				renderer->SelectShaderProfiles({ "nls.standard" }, activeShaders, shaderRestart);
+			}
+			std::string phase3Meta;
+			bool p3NlsActiveReached = false;
+			drivePhase(2.5, 1.6, true, phase3Meta, p3NlsActiveReached);
+			Assert::IsTrue(renderer->HasPresentedLiveFrame(), L"GAP-04 Phase 3 (VP-V re-engage): must present frames cleanly");
+			Assert::IsTrue(p3NlsActiveReached, L"GAP-04 Phase 3 (VP-V re-engage): NLS must reach 'NLS: Active' before capture");
+			Assert::IsFalse(phase3Meta.empty(), L"GAP-04 Phase 3 (VP-V re-engage): capture must complete");
+			int p3W = 0, p3H = 0;
+			const std::vector<int> p3Codes = LoadCaptureCodesExact(phase3Meta, p3W, p3H);
+			Assert::IsFalse(p3Codes.empty(), L"GAP-04 Phase 3 (VP-V re-engage): capture codes readable");
+			Assert::AreEqual(p1W, p3W, L"GAP-04 Phase 3 (VP-V re-engage): width parity vs Phase 1 VP-V");
+			Assert::AreEqual(p1H, p3H, L"GAP-04 Phase 3 (VP-V re-engage): height parity vs Phase 1 VP-V");
+			const int p3VsP1Diff = Ina2MaxCodeDiff(p1Codes, p3Codes);
+			const int p3VsP2Diff = Ina2MaxCodeDiff(p2Codes, p3Codes);
+			Logger::WriteMessage(("GAP-04 Phase 3 diffs: vsPhase1Vpv=" + std::to_string(p3VsP1Diff) +
+				" vsPhase2Orig=" + std::to_string(p3VsP2Diff) + "\n").c_str());
+			Assert::IsTrue(p3VsP1Diff >= 0 && p3VsP1Diff <= 1,
+				HarnessWide("GAP-04 Phase 3 (VP-V re-engage): pixels must match Phase 1 VP-V within <= 1 code, diff=" +
+					std::to_string(p3VsP1Diff)).c_str());
+			Assert::IsTrue(p3VsP2Diff > 20,
+				HarnessWide("GAP-04 Phase 3 (VP-V re-engage): pixels must diverge from Phase 2 Original, diff=" +
+					std::to_string(p3VsP2Diff)).c_str());
+			const DllVramUsersCounts p3Vram = QueryDllVramUsersCounts(dll);
+			Assert::IsTrue(p3Vram.ok, L"GAP-04 Phase 3 (VP-V re-engage): VideoProcessorLibplaceboVramUsersCountsForTest export missing");
+			CString p3SrcStatus;
+			const bool p3HasSrcStatus = VpvCalls::GetSourceResolutionStatus(renderer, p3SrcStatus);
+			Assert::IsTrue(p3HasSrcStatus && !p3SrcStatus.IsEmpty(),
+				L"GAP-04 Phase 3 (VP-V re-engage): VP-V source resolution stage status must re-engage");
+			Assert::IsTrue(p3Vram.users > 0 || p3Vram.unpopulated > 0,
+				L"GAP-04 Phase 3 (VP-V re-engage): VP-V VRAM ledger must re-engage on live pathway return");
+
+			resources.ReleaseRenderer();
+			const DllVramUsersCounts postTeardownVram = QueryDllVramUsersCounts(dll);
+			Assert::IsTrue(postTeardownVram.ok, L"GAP-04 teardown: VideoProcessorLibplaceboVramUsersCountsForTest export missing");
+			Assert::AreEqual<size_t>(0, postTeardownVram.users,
+				L"GAP-04 teardown: VramUsers ledger must be empty after final release");
+			resources.Release();
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(RepeatRenderReuseReusesBitExactCadenceRepeatsAndInvalidatesOnCropAndHdrChange)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(RepeatRenderReuseReusesBitExactCadenceRepeatsAndInvalidatesOnCropAndHdrChange)
+		{
+			// GAP-07: end-to-end RepeatRenderReuse cadence-repeat reuse (reused > 0), bit-exact parity vs
+			// repeat_render_reuse: off, and GeometryChanged / ColorChanged invalidation on live crop & SDR->HDR10 changes.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("RepeatRenderReuseReusesBitExactCadenceRepeatsAndInvalidatesOnCropAndHdrChange")) return;
+
+			auto sidecarHash = [](const std::string& metaPath) -> std::string
+			{
+				if (metaPath.empty()) return std::string();
+				std::ifstream in(std::wstring(metaPath.begin(), metaPath.end()));
+				const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+				const size_t k = text.find("\"raw_r10_sha256\": \"");
+				return k == std::string::npos ? std::string() : text.substr(k + 19, 64);
+			};
+
+			auto parseRepeatsReused = [](const std::string& status, long long& outReused, long long& outTotal) -> bool
+			{
+				const std::string key = "Repeats reused: ";
+				const size_t at = status.find(key);
+				if (at == std::string::npos) return false;
+				const char* p = status.c_str() + at + key.size();
+				char* end1 = nullptr;
+				outReused = std::strtoll(p, &end1, 10);
+				if (!end1 || end1 == p) return false;
+				const std::string tail(end1);
+				const size_t ofPos = tail.find(" of ");
+				if (ofPos == std::string::npos) return false;
+				outTotal = std::strtoll(tail.c_str() + ofPos + 4, nullptr, 10);
+				return true;
+			};
+
+			auto runLeg = [&](bool reuseOn) -> RunResult
+			{
+				const std::string extra =
+					std::string("[vprenderer.Default]\n") +
+					"repeat_render_reuse: " + (reuseOn ? "on\n" : "off\n") +
+					"dejudder_strength: 0\ninterpolation: off\n"
+					"peak_detection: off\ndeband: off\ndithering: off\ntemporal_dither: off\n"
+					"source_resolution_crossfade_s: 0\n";
+				bool steadyInjected = false;
+				bool cropMutated = false;
+				bool cropInjected = false;
+				bool hdrMutated = false;
+				bool hdrInjected = false;
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				plan.captureTimes = { 2.0, 3.2, 4.4 };
+				plan.tick = [&, reuseOn](IVideoRenderer& renderer, double t)
+				{
+					if (!steadyInjected && t >= 0.8)
+					{
+						steadyInjected = true;
+						CString reply;
+						Assert::IsTrue(
+							VpvCalls::InvokeModuleCommand(&renderer, "repeat_reuse_test", "inject_cadence_repeats 4", reply),
+							L"GAP-07: steady cadence repeat injection must succeed");
+					}
+					if (!cropMutated && t >= 2.6)
+					{
+						cropMutated = true;
+						const std::string cropCfg =
+							"[general]\npersist_profile_selection: false\n"
+							"[vprenderer.input.low_latency]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+							"[vprenderer.viewport]\nscreen_aspect: 2.35:1\ncrop_narrower_content_to_fill_screen: true\n" +
+							extra;
+						const std::string activeCfgPath = ConfigFile::GetRendererConfigurationPath();
+						Assert::IsFalse(activeCfgPath.empty(), L"GAP-07: active renderer config path must be set");
+						SettingsTestSupport::WriteSplitConfigFiles(activeCfgPath, cropCfg);
+						struct LatchReset
+						{
+							LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+							~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+						} unlatched;
+						ConfigFile profileConfig;
+						UnifiedProfileRuntime::Runtime runtime;
+						std::string err;
+						Assert::IsTrue(profileConfig.Load(activeCfgPath, ConfigFile::ReadPolicy::Fresh),
+							L"GAP-07: post-crop ConfigFile::Load must succeed");
+						Assert::IsTrue(runtime.Initialize(profileConfig, {}, err),
+							HarnessWide("GAP-07: post-crop runtime.Initialize failed: " + err).c_str());
+						const auto snap = runtime.GetSnapshot();
+						Assert::IsTrue(snap != nullptr, L"GAP-07: post-crop runtime snapshot must be non-null");
+						CString activeState;
+						bool restart = false, live = false;
+						Assert::IsTrue(renderer.ApplyApplicationState(*snap, activeState, restart, live),
+							L"GAP-07: post-crop ApplyApplicationState must succeed");
+					}
+					if (cropMutated && !cropInjected && t >= 2.8)
+					{
+						cropInjected = true;
+						CString reply;
+						Assert::IsTrue(
+							VpvCalls::InvokeModuleCommand(&renderer, "repeat_reuse_test", "inject_cadence_repeats 4", reply),
+							L"GAP-07: post-crop cadence repeat injection must succeed");
+					}
+					if (!hdrMutated && t >= 3.8)
+					{
+						hdrMutated = true;
+						VideoStateComPtr hdrState = new VideoState();
+						hdrState->valid = true;
+						hdrState->displayMode = std::make_shared<DisplayMode>(g_harnessWidth, g_harnessHeight, false, 24000, 1001);
+						hdrState->videoFrameEncoding = VideoFrameEncoding::V210;
+						hdrState->colorspace = ColorSpace::BT_2020;
+						hdrState->eotf = EOTF::PQ;
+						hdrState->hdrData = std::make_shared<HDRData>();
+						hdrState->hdrData->displayPrimaryRedX = ColorSpaceToCie1931RedX(ColorSpace::BT_2020);
+						hdrState->hdrData->displayPrimaryRedY = ColorSpaceToCie1931RedY(ColorSpace::BT_2020);
+						hdrState->hdrData->displayPrimaryGreenX = ColorSpaceToCie1931GreenX(ColorSpace::BT_2020);
+						hdrState->hdrData->displayPrimaryGreenY = ColorSpaceToCie1931GreenY(ColorSpace::BT_2020);
+						hdrState->hdrData->displayPrimaryBlueX = ColorSpaceToCie1931BlueX(ColorSpace::BT_2020);
+						hdrState->hdrData->displayPrimaryBlueY = ColorSpaceToCie1931BlueY(ColorSpace::BT_2020);
+						hdrState->hdrData->whitePointX = ColorSpaceToCie1931WpX(ColorSpace::BT_2020);
+						hdrState->hdrData->whitePointY = ColorSpaceToCie1931WpY(ColorSpace::BT_2020);
+						hdrState->hdrData->masteringDisplayMinLuminance = 0.0001;
+						hdrState->hdrData->masteringDisplayMaxLuminance = 1000.0;
+						hdrState->hdrData->maxCll = 1000.0;
+						hdrState->hdrData->maxFall = 250.0;
+						renderer.OnVideoState(hdrState);
+					}
+					if (hdrMutated && !hdrInjected && t >= 4.0)
+					{
+						hdrInjected = true;
+						CString reply;
+						Assert::IsTrue(
+							VpvCalls::InvokeModuleCommand(&renderer, "repeat_reuse_test", "inject_cadence_repeats 4", reply),
+							L"GAP-07: post-HDR cadence repeat injection must succeed");
+					}
+				};
+				return Run(VideoFrameEncoding::V210, "gpu", 5.2, true, extra, false, &plan);
+			};
+
+			// Negative control: repeat_render_reuse: off must report no active repeat reuse.
+			const RunResult legOff = runLeg(false);
+			Assert::IsTrue(legOff.created && legOff.presented,
+				(L"GAP-07 legOff: renderer must present\n" + legOff.Tail()).c_str());
+			Assert::IsTrue(legOff.dejudderStatus.find("Repeats reused:") == std::string::npos,
+				HarnessWide("GAP-07 legOff: negative control must not report active Repeats reused: " + legOff.dejudderStatus).c_str());
+			Assert::IsTrue(legOff.captureMetadataList.size() >= 3u,
+				(L"GAP-07 legOff: expected 3 captures (steady, post-crop, post-HDR)\n" + legOff.Tail()).c_str());
+
+			// Subject: repeat_render_reuse: on must reuse cadence repeats (reused > 0) and match legOff bit-for-bit across all 3 phases.
+			const RunResult legOn = runLeg(true);
+			Assert::IsTrue(legOn.created && legOn.presented,
+				(L"GAP-07 legOn: renderer must present\n" + legOn.Tail()).c_str());
+			long long reused = 0, totalRepeats = 0;
+			const bool parsed = parseRepeatsReused(legOn.dejudderStatus, reused, totalRepeats);
+			Logger::WriteMessage(("GAP-07 legOn dejudderStatus: " + legOn.dejudderStatus + "\n").c_str());
+			Assert::IsTrue(parsed && reused > 0,
+				HarnessWide("GAP-07 legOn: expected 'Repeats reused: N of M' with N > 0, got: " + legOn.dejudderStatus).c_str());
+			Assert::IsTrue(legOn.captureMetadataList.size() >= 3u,
+				(L"GAP-07 legOn: expected 3 captures (steady, post-crop, post-HDR)\n" + legOn.Tail()).c_str());
+
+			const char* const phaseNames[3] = { "steady-SDR", "post-crop", "post-HDR10-PQ" };
+			std::string hashesOff[3];
+			std::string hashesOn[3];
+			for (size_t i = 0; i < 3; ++i)
+			{
+				hashesOff[i] = sidecarHash(legOff.captureMetadataList[i]);
+				hashesOn[i] = sidecarHash(legOn.captureMetadataList[i]);
+				Assert::IsFalse(hashesOff[i].empty() || hashesOn[i].empty(),
+					HarnessWide(std::string("GAP-07 ") + phaseNames[i] + ": missing capture SHA-256").c_str());
+				Assert::AreEqual(hashesOff[i], hashesOn[i],
+					HarnessWide(std::string("GAP-07 ") + phaseNames[i] + ": repeat_render_reuse on vs off SHA-256 mismatch").c_str());
+			}
+			Assert::AreNotEqual(hashesOff[0], hashesOff[1],
+				L"GAP-07 legOff: post-crop capture SHA-256 must differ from steady-SDR");
+			Assert::AreNotEqual(hashesOff[1], hashesOff[2],
+				L"GAP-07 legOff: post-HDR10-PQ capture SHA-256 must differ from post-crop");
+			Assert::AreNotEqual(hashesOn[0], hashesOn[1],
+				L"GAP-07 legOn: post-crop capture SHA-256 must differ from steady-SDR");
+			Assert::AreNotEqual(hashesOn[1], hashesOn[2],
+				L"GAP-07 legOn: post-HDR10-PQ capture SHA-256 must differ from post-crop");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(Bt2020PqLetterboxAutoCropAndRebase1080IsolatesBarsAndPreservesLuma)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(Bt2020PqLetterboxAutoCropAndRebase1080IsolatesBarsAndPreservesLuma)
+		{
+			// GAP-20: end-to-end 3840x2160 BT.2020 PQ letterbox (276-row bars) with equal-Y2020 saturated primary
+			// patches and 1-px active-border fiducials under automatic_crop: true + source_resolution: 1080 + deband_vp: on.
+			// Uses a 1280x544 client output window (matching screen_aspect: 2.35:1 with lens=1.0) so DefWindowProcA never clamps.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("Bt2020PqLetterboxAutoCropAndRebase1080IsolatesBarsAndPreservesLuma")) return;
+
+			const int W = 3840, H = 2160, kBarRows = 276;
+			const int kOutW = 1280, kOutH = 544;
+			g_harnessWidth = W;
+			g_harnessHeight = H;
+			g_harnessWindowWidth = kOutW;
+			g_harnessWindowHeight = kOutH;
+
+			// Build a 3840x2160 V210 frame with 276-row black bars, 1-px bright active-border fiducials,
+			// and 3 horizontal equal-Y2020 (Y'=0.50) saturated primary patches (R, G, B).
+			VideoStateComPtr v210State = new VideoState();
+			v210State->valid = true;
+			v210State->displayMode = std::make_shared<DisplayMode>(W, H, false, 60000, 1001);
+			v210State->videoFrameEncoding = VideoFrameEncoding::V210;
+			const size_t rowBytes = static_cast<size_t>(v210State->BytesPerRow());
+			std::vector<BYTE> frame(static_cast<size_t>(v210State->BytesPerFrame()), 0);
+
+			auto encodeBt2020YCbCr10 = [](double r, double g, double b, uint32_t& Y, uint32_t& Cb, uint32_t& Cr)
+			{
+				const double yp = 0.2627 * r + 0.6780 * g + 0.0593 * b;
+				const double cb = (b - yp) / 1.8814;
+				const double cr = (r - yp) / 1.4746;
+				auto clamp10 = [](double v) -> uint32_t {
+					const long long iv = std::llround(v);
+					return static_cast<uint32_t>(iv < 4 ? 4 : (iv > 1019 ? 1019 : iv));
+				};
+				Y = clamp10(64.0 + 876.0 * yp);
+				Cb = clamp10(512.0 + 896.0 * cb);
+				Cr = clamp10(512.0 + 896.0 * cr);
+			};
+
+			// Three calibrated equal-Y2020 (Y' = 0.5000) saturated patches:
+			//   R-patch: (0.95, 0.3606, 0.10), G-patch: (0.10, 0.6900, 0.10), B-patch: (0.10, 0.6156, 0.95).
+			uint32_t patchY[3] = {}, patchCb[3] = {}, patchCr[3] = {};
+			encodeBt2020YCbCr10(0.95, 0.3606, 0.10, patchY[0], patchCb[0], patchCr[0]);
+			encodeBt2020YCbCr10(0.10, 0.6900, 0.10, patchY[1], patchCb[1], patchCr[1]);
+			encodeBt2020YCbCr10(0.10, 0.6156, 0.95, patchY[2], patchCb[2], patchCr[2]);
+
+			for (int y = 0; y < H; ++y)
+			{
+				uint32_t* row = reinterpret_cast<uint32_t*>(frame.data() + rowBytes * static_cast<size_t>(y));
+				const bool isBar = (y < kBarRows) || (y >= H - kBarRows);
+				const bool isFiducial = (y == kBarRows) || (y == H - kBarRows - 1);
+				for (int pack = 0; pack < (W + 5) / 6; ++pack)
+				{
+					const int x0 = pack * 6;
+					uint32_t Y[6], Cb[3], Cr[3];
+					for (int k = 0; k < 6; ++k)
+					{
+						const int x = (std::min)(x0 + k, W - 1);
+						if (isBar)
+							Y[k] = 64u;
+						else if (isFiducial)
+							Y[k] = 900u;
+						else
+							Y[k] = patchY[(x * 3) / W];
+					}
+					for (int c = 0; c < 3; ++c)
+					{
+						const int x = (std::min)(x0 + c * 2, W - 1);
+						if (isBar || isFiducial)
+						{
+							Cb[c] = 512u;
+							Cr[c] = 512u;
+						}
+						else
+						{
+							const int p = (x * 3) / W;
+							Cb[c] = patchCb[p];
+							Cr[c] = patchCr[p];
+						}
+					}
+					row[pack * 4 + 0] = Cb[0] | (Y[0] << 10) | (Cr[0] << 20);
+					row[pack * 4 + 1] = Y[1] | (Cb[1] << 10) | (Y[2] << 20);
+					row[pack * 4 + 2] = Cr[1] | (Y[3] << 10) | (Cb[2] << 20);
+					row[pack * 4 + 3] = Y[4] | (Cr[2] << 10) | (Y[5] << 20);
+				}
+			}
+			g_harnessDvFrames = { frame };
+
+			auto measureExtent = [](const std::vector<int>& rgb, int w, int h, int& x0, int& x1, int& y0, int& y1)
+			{
+				x0 = w; x1 = -1; y0 = h; y1 = -1;
+				for (int y = 0; y < h; ++y)
+				{
+					for (int x = 0; x < w; ++x)
+					{
+						const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+						const int lum = (rgb[idx] + rgb[idx + 1] + rgb[idx + 2]) / 3;
+						if (lum > 40)
+						{
+							if (x < x0) x0 = x;
+							if (x > x1) x1 = x;
+							if (y < y0) y0 = y;
+							if (y > y1) y1 = y;
+						}
+					}
+				}
+			};
+
+			auto patchMeanY2020 = [](const std::vector<int>& rgb, int w, int h, int patchIdx) -> double
+			{
+				const int px0 = (w * patchIdx) / 3 + w / 12;
+				const int px1 = (w * (patchIdx + 1)) / 3 - w / 12;
+				const int py0 = h * 3 / 8;
+				const int py1 = h * 5 / 8;
+				double sum = 0.0;
+				long long cnt = 0;
+				for (int y = py0; y < py1; y += 4)
+				{
+					for (int x = px0; x < px1; x += 4)
+					{
+						const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+						sum += 0.2627 * rgb[idx] + 0.6780 * rgb[idx + 1] + 0.0593 * rgb[idx + 2];
+						++cnt;
+					}
+				}
+				return cnt > 0 ? (sum / static_cast<double>(cnt)) : 0.0;
+			};
+
+			const std::string commonSettings =
+				"source_resolution: 1080\ndeband_vp: on\n"
+				"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\n";
+
+			// Pre-warm shaders for 4K -> 1080 PQ path so the timed captures land cleanly after warm-up.
+			g_harnessPqSourceNits = 1000.0;
+			{
+				FramePlan warmPlan;
+				warmPlan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+				Run(VideoFrameEncoding::V210, "gpu", 12.0, false,
+					commonSettings + "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n",
+					false, &warmPlan, "Re-base: 3840x2160 -> 1920x1080", 0.5);
+			}
+
+			// Subject leg: BT_2020 PQ + automatic_crop: true + source_resolution: 1080 + deband_vp: on.
+			FramePlan plan;
+			plan.captureAtSeconds = 4.0;
+			plan.retryRefusedCapture = true;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			const RunResult pqCrop = Run(VideoFrameEncoding::V210, "gpu", 5.5, false,
+				commonSettings + "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n",
+				false, &plan);
+			Assert::IsTrue(pqCrop.created && pqCrop.presented,
+				(L"GAP-20 PQ auto-crop: must present\n" + pqCrop.Tail()).c_str());
+			Assert::IsFalse(pqCrop.Logged("Re-base failed"),
+				(L"GAP-20 PQ auto-crop: Re-base must not fail\n" + pqCrop.Tail()).c_str());
+			Assert::IsFalse(pqCrop.captureMetadata.empty(),
+				(L"GAP-20 PQ auto-crop: capture missing\n" + pqCrop.Tail()).c_str());
+			int cw = 0, ch = 0;
+			const std::vector<int> pqCodes = LoadCaptureCodesExact(pqCrop.captureMetadata, cw, ch);
+			Assert::AreEqual(kOutW, cw, L"GAP-20 PQ auto-crop: capture width (1280)");
+			Assert::AreEqual(kOutH, ch, L"GAP-20 PQ auto-crop: capture height (544)");
+			int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+			measureExtent(pqCodes, cw, ch, x0, x1, y0, y1);
+			Assert::IsTrue(x0 <= 4 && x1 >= cw - 5,
+				HarnessWide("GAP-20 PQ auto-crop: scope active framing must fill width, got x=" +
+					std::to_string(x0) + ".." + std::to_string(x1)).c_str());
+			Assert::IsTrue((y1 - y0) >= (ch * 95) / 100,
+				HarnessWide("GAP-20 PQ auto-crop: zero black-bar bleed expected, got y=" +
+					std::to_string(y0) + ".." + std::to_string(y1)).c_str());
+
+			// Fiducial survival & zero interior black-bar bleed: active-border rows near y0 and y1 must retain
+			// bright fiducial luma above matte, and interior active rows must contain zero black-bar rows.
+			auto rowMeanLum = [&](const std::vector<int>& rgb, int rowY) -> double
+			{
+				const int ry = (std::max)(0, (std::min)(ch - 1, rowY));
+				double sum = 0.0;
+				long long n = 0;
+				for (int x = cw / 4; x < (cw * 3) / 4; x += 4)
+				{
+					const size_t idx = (static_cast<size_t>(ry) * cw + x) * 3;
+					sum += (rgb[idx] + rgb[idx + 1] + rgb[idx + 2]) / 3.0;
+					++n;
+				}
+				return n > 0 ? sum / static_cast<double>(n) : 0.0;
+			};
+			double topEdgePeak = 0.0, botEdgePeak = 0.0;
+			for (int dy = 0; dy <= 4; ++dy)
+			{
+				topEdgePeak = (std::max)(topEdgePeak, rowMeanLum(pqCodes, y0 + dy));
+				botEdgePeak = (std::max)(botEdgePeak, rowMeanLum(pqCodes, y1 - dy));
+			}
+			Assert::IsTrue(topEdgePeak > 80.0 && botEdgePeak > 80.0,
+				HarnessWide("GAP-20 PQ auto-crop: 1-px active-border fiducials lost (top=" +
+					std::to_string(topEdgePeak) + ", bot=" + std::to_string(botEdgePeak) + ")").c_str());
+			double minInteriorRowLum = 1e9;
+			for (int ry = y0 + 4; ry <= y1 - 4; ++ry)
+				minInteriorRowLum = (std::min)(minInteriorRowLum, rowMeanLum(pqCodes, ry));
+			Assert::IsTrue(minInteriorRowLum > 50.0,
+				HarnessWide("GAP-20 PQ auto-crop: black-bar bleed inside active picture, minRowLum=" +
+					std::to_string(minInteriorRowLum)).c_str());
+
+			// BT.2020 luminance ratio preservation across the 3 equal-Y2020 primary patches.
+			const double yR = patchMeanY2020(pqCodes, cw, ch, 0);
+			const double yG = patchMeanY2020(pqCodes, cw, ch, 1);
+			const double yB = patchMeanY2020(pqCodes, cw, ch, 2);
+			const double yMin = (std::min)(yR, (std::min)(yG, yB));
+			const double yMax = (std::max)(yR, (std::max)(yG, yB));
+			Logger::WriteMessage(("GAP-20 PQ Y2020 patches: R=" + std::to_string(yR) +
+				" G=" + std::to_string(yG) + " B=" + std::to_string(yB) + "\n").c_str());
+			Assert::IsTrue(yMin > 30.0 && (yMax / yMin) < 1.35,
+				HarnessWide("GAP-20 PQ auto-crop: BT.2020 luminance ratio diverged across equal-Y2020 patches (R=" +
+					std::to_string(yR) + ", G=" + std::to_string(yG) + ", B=" + std::to_string(yB) + ")").c_str());
+
+			// Negative Control 1: automatic_crop: false must leave the 276-row letterbox bars intact.
+			const RunResult pqNoCrop = Run(VideoFrameEncoding::V210, "gpu", 5.5, false,
+				commonSettings + "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: false\n",
+				false, &plan);
+			Assert::IsTrue(pqNoCrop.created && pqNoCrop.presented && !pqNoCrop.captureMetadata.empty(),
+				(L"GAP-20 neg-control (automatic_crop=false): must present and capture\n" + pqNoCrop.Tail()).c_str());
+			int nw = 0, nh = 0, nx0 = 0, nx1 = 0, ny0 = 0, ny1 = 0;
+			const std::vector<int> noCropCodes = LoadCaptureCodesExact(pqNoCrop.captureMetadata, nw, nh);
+			Assert::AreEqual(kOutW, nw, L"GAP-20 neg-control (automatic_crop=false): width (1280)");
+			Assert::AreEqual(kOutH, nh, L"GAP-20 neg-control (automatic_crop=false): height (544)");
+			measureExtent(noCropCodes, nw, nh, nx0, nx1, ny0, ny1);
+			Assert::IsTrue((ny1 - ny0) < (nh * 85) / 100,
+				HarnessWide("GAP-20 neg-control (automatic_crop=false): bars unexpectedly cropped (y=" +
+					std::to_string(ny0) + ".." + std::to_string(ny1) + ")").c_str());
+
+			// Negative Control 2: REC_709 SDR on the same frame must still auto-crop cleanly and diverge in color/luma routing from BT_2020 PQ.
+			g_harnessPqSourceNits = 0.0;
+			const RunResult sdrCrop = Run(VideoFrameEncoding::V210, "gpu", 5.5, false,
+				commonSettings + "[vprenderer.viewport]\nscreen_aspect: 2.35:1\nautomatic_crop: true\n",
+				false, &plan);
+			Assert::IsTrue(sdrCrop.created && sdrCrop.presented && !sdrCrop.captureMetadata.empty(),
+				(L"GAP-20 neg-control (REC_709): must present and capture\n" + sdrCrop.Tail()).c_str());
+			int sw = 0, sh = 0, sx0 = 0, sx1 = 0, sy0 = 0, sy1 = 0;
+			const std::vector<int> sdrCodes = LoadCaptureCodesExact(sdrCrop.captureMetadata, sw, sh);
+			Assert::AreEqual(kOutW, sw, L"GAP-20 neg-control (REC_709): width (1280)");
+			Assert::AreEqual(kOutH, sh, L"GAP-20 neg-control (REC_709): height (544)");
+			measureExtent(sdrCodes, sw, sh, sx0, sx1, sy0, sy1);
+			Assert::IsTrue(sx0 <= 4 && sx1 >= sw - 5 && (sy1 - sy0) >= (sh * 95) / 100,
+				L"GAP-20 neg-control (REC_709): auto-crop must fill scope framing");
+			const int pqVsSdrDiff = Ina2MaxCodeDiff(pqCodes, sdrCodes);
+			Assert::IsTrue(pqVsSdrDiff > 20,
+				HarnessWide("GAP-20 neg-control (REC_709 vs BT_2020 PQ): expected distinct PQ vs SDR output, diff=" +
+					std::to_string(pqVsSdrDiff)).c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(AbruptStopAndDestroyMidConcurrentTripleShaderWarmupCompletesCleanly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(AbruptStopAndDestroyMidConcurrentTripleShaderWarmupCompletesCleanly)
+		{
+			// GAP-21: abrupt IVideoRenderer Stop()/destroy across 3 rapid cold-cache cycles while ALL THREE
+			// warm-up workers (RebaseWarmupJob, MotionWarmupJob, ContrastRecoveryWarmupJob) are concurrently
+			// mid-compile, verified via dynamic 0 -> 0.30 effective contrast_recovery crossing and pre-adoption teardown.
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("AbruptStopAndDestroyMidConcurrentTripleShaderWarmupCompletesCleanly")) return;
+
+			struct ScopedApplySnapshotGuard
+			{
+				bool saved;
+				ScopedApplySnapshotGuard() : saved(g_harnessApplySnapshot) { g_harnessApplySnapshot = true; }
+				~ScopedApplySnapshotGuard() noexcept { g_harnessApplySnapshot = saved; }
+			} applySnapshotGuard;
+
+			struct ScopedColdCacheDir
+			{
+				std::string path;
+				explicit ScopedColdCacheDir(const std::string& p) : path(p) { RemoveFolderTree(path); }
+				~ScopedColdCacheDir() noexcept { RemoveFolderTree(path); }
+			};
+
+			{
+				const std::string shadersDir = SettingsTestSupport::ResolveBesideOrParent(Here(), "shaders");
+				const size_t slash = shadersDir.find_last_of("\\/");
+				const std::string dir = (slash != std::string::npos) ? shadersDir.substr(0, slash) : Here();
+				const std::wstring wDir(dir.begin(), dir.end());
+				SetHarnessEnvironment(L"VP_TEST_SHADER_DIR", &wDir);
+			}
+
+			// Synthesize two 3840x2160 Dolby Vision tunnel frames:
+			//   Frame 0 (L2 ms_weight = 0): under dv_ms_weight: on, effective contrast_recovery starts at 0.0 on Frame 1.
+			//   Frame 1 (L2 ms_weight = 2048) + live snapshot transition (dv_ms_weight: on -> off): crosses 0.0 -> 0.30
+			//   without bumping nlsPreparationRevision, launching ContrastRecoveryWarmupJob concurrently with Rebase + Motion.
+			auto buildDvDmWithMsWeight = [](uint16_t msWeight) -> std::vector<uint8_t>
+			{
+				std::vector<uint8_t> dm = Tests::DvSender::DmBody();
+				std::vector<uint8_t> l2;
+				for (const uint16_t v : { uint16_t(2081), uint16_t(2048), uint16_t(2048), uint16_t(2048),
+					uint16_t(2048), uint16_t(2048), msWeight })
+					Tests::DvSender::Append16(l2, v);
+				Tests::DvSender::AppendExtension(dm, 2, l2);
+				return dm;
+			};
+
+			Tests::DvSender::SenderPicture picMs0(false, 3840, 2160);
+			// Populate a genuinely banded 12-bit step pattern ((x & 7) < 4 vs >= 4 by 16 codes)
+			// so CodingEvidence keeps ContrastRecoveryActive == true even after SourceResolutionMonitor publishes Frame 0.
+			for (size_t i = 0; i < picMs0.intensity.size(); ++i)
+			{
+				const uint32_t x = static_cast<uint32_t>(i % 3840u);
+				const uint32_t y = static_cast<uint32_t>(i / 3840u);
+				const uint16_t base = static_cast<uint16_t>(1024u + ((y / 8u) % 64u) * 32u);
+				picMs0.intensity[i] = static_cast<uint16_t>(base + (((x & 7u) < 4u) ? 0u : 16u));
+				picMs0.Pack(i);
+			}
+			picMs0.Embed(Tests::DvSender::Packetize(buildDvDmWithMsWeight(0)));
+			Tests::DvSender::SenderPicture picMs2048 = picMs0;
+			picMs2048.Embed(Tests::DvSender::Packetize(buildDvDmWithMsWeight(2048)));
+			{
+				VpvDolbyVisionTunnelFormatter fmt;
+				fmt.OnVideoState(picMs0.state);
+				fmt.AnalyzeFrame(VideoFrame(picMs0.input.data(), 1, 0, nullptr));
+				const VpvDolbyVisionMetadata md0 = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(md0.valid && !md0.requiresBlackFrame && md0.trimCount >= 1 && md0.trims[0].msWeight == 0,
+					L"GAP-21 precondition: frame 0 DV L2 ms_weight == 0 must lock cleanly");
+				fmt.AnalyzeFrame(VideoFrame(picMs2048.input.data(), 2, 0, nullptr));
+				const VpvDolbyVisionMetadata md1 = fmt.GetVpvDolbyVisionMetadata();
+				Assert::IsTrue(md1.valid && !md1.requiresBlackFrame && md1.trimCount >= 1 && md1.trims[0].msWeight == 2048,
+					L"GAP-21 precondition: frame 1 DV L2 ms_weight == 2048 must decode cleanly");
+			}
+
+			g_harnessWidth = 3840;
+			g_harnessHeight = 2160;
+			g_harnessDolbyVision = true;
+			g_harnessDvFrames = { picMs0.input, picMs2048.input };
+
+			const std::string startupExtra =
+				"source_resolution: 1080\n"
+				"interpolation: auto\n"
+				"dejudder_strength: 0.5\n"
+				"dv_tone_mapping: dolby_style\n"
+				"dv_ms_weight: on\n"
+				"[vprenderer.Default]\n"
+				"contrast_recovery: 0.30\n"
+				"tone_mapping: spline\n"
+				"peak_detection: off\n";
+
+			const std::string crossedSnapshotCfgText =
+				"[general]\npersist_profile_selection: false\n"
+				"[vprenderer.input.low_latency]\nwhen: $source_rate > 0\ncapture_path: standard\n"
+				"[vprenderer]\n"
+				"source_resolution: 1080\n"
+				"interpolation: auto\n"
+				"dejudder_strength: 0.5\n"
+				"dv_tone_mapping: dolby_style\n"
+				"dv_ms_weight: off\n"
+				"[vprenderer.Default]\n"
+				"contrast_recovery: 0.30\n"
+				"tone_mapping: spline\n"
+				"peak_detection: off\n";
+
+			SettingsTestSupport::ScopedSplitConfigDir crossedCfg("vp-gap21-cr-cross", crossedSnapshotCfgText);
+			ConfigFile crossedProfileCfg;
+			UnifiedProfileRuntime::Runtime crossedRuntime;
+			std::string crossedErr;
+			{
+				struct LatchReset
+				{
+					LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+					~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+				} unlatched;
+				Assert::IsTrue(crossedProfileCfg.Load(crossedCfg.hostPath, ConfigFile::ReadPolicy::Fresh),
+					L"GAP-21: failed to load crossed snapshot config");
+				Assert::IsTrue(crossedRuntime.Initialize(crossedProfileCfg, {}, crossedErr),
+					HarnessWide("GAP-21: failed to initialize crossed snapshot runtime: " + crossedErr).c_str());
+			}
+			const auto crossedSnapshot = crossedRuntime.GetSnapshot();
+			Assert::IsTrue(crossedSnapshot != nullptr, L"GAP-21: crossed snapshot must not be null");
+
+			const double cycleGraces[3] = { 0.00, 0.04, 0.08 };
+			for (int cycle = 0; cycle < 3; ++cycle)
+			{
+				const std::string cacheName = "vp-gap21-cold-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(cycle);
+				const ScopedColdCacheDir cacheGuard(Here() + cacheName);
+				g_harnessShaderCacheName = cacheName;
+
+				std::atomic<bool> crossed{ false };
+				FramePlan plan;
+				plan.rateNumerator = 24000;
+				plan.rateDenominator = 1001;
+				plan.step = [&crossed](int)
+				{
+					return FrameStep{ true, crossed.load(std::memory_order_acquire) ? 1 : 0, 0 };
+				};
+				plan.tick = [&](IVideoRenderer& renderer, double)
+				{
+					if (!crossed.load(std::memory_order_acquire) && renderer.HasPresentedLiveFrame())
+					{
+						crossed.store(true, std::memory_order_release);
+						CString activeState;
+						bool restart = false, live = false;
+						renderer.ApplyApplicationState(*crossedSnapshot, activeState, restart, live);
+					}
+				};
+
+				const auto wallStart = std::chrono::steady_clock::now();
+				const RunResult r = Run(VideoFrameEncoding::R210, "standard", 4.5, true, startupExtra, false,
+					&plan, "Contrast-recovery warm-up: compiling ", cycleGraces[cycle]);
+				const double wallSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - wallStart).count();
+				Logger::WriteMessage(("GAP-21 abrupt cycle " + std::to_string(cycle) +
+					": created=" + std::string(r.created ? "1" : "0") +
+					" stopSeen=" + std::to_string(r.stopSeenSeconds) +
+					" wall=" + std::to_string(wallSec) + "s\n").c_str());
+
+				Assert::IsTrue(r.created,
+					HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": renderer must be created").c_str());
+				Assert::IsTrue(r.Logged("Re-base pending shader warm-up for "),
+					(HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": RebaseWarmupJob must launch\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Motion warm-up: compiling "),
+					(HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": MotionWarmupJob must launch\n") + r.Tail()).c_str());
+				Assert::IsTrue(r.Logged("Contrast-recovery warm-up: compiling "),
+					(HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": ContrastRecoveryWarmupJob must launch\n") + r.Tail()).c_str());
+				Assert::IsFalse(r.Logged("Contrast-recovery warm-up: adopted"),
+					(HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": teardown must occur mid-warmup before adoption\n") + r.Tail()).c_str());
+				Assert::IsTrue(wallSec < 15.0,
+					HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": teardown stalled (" + std::to_string(wallSec) + "s)").c_str());
+				Assert::IsTrue(r.vramUsersAfterTeardown.ok,
+					HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": VideoProcessorLibplaceboVramUsersCountsForTest export missing").c_str());
+				Assert::AreEqual<size_t>(0, r.vramUsersAfterTeardown.users,
+					HarnessWide("GAP-21 cycle " + std::to_string(cycle) + ": VramUsers ledger must be empty after teardown").c_str());
+			}
+
+			// Settled 4th cycle: must start cleanly, launch all 3 warm-ups, and present frames with zero residual state.
+			const std::string settledCacheName = "vp-gap21-settled-" + std::to_string(GetCurrentProcessId());
+			const ScopedColdCacheDir settledCacheGuard(Here() + settledCacheName);
+			g_harnessShaderCacheName = settledCacheName;
+			std::atomic<bool> settledCrossed{ false };
+			FramePlan settledPlan;
+			settledPlan.rateNumerator = 24000;
+			settledPlan.rateDenominator = 1001;
+			settledPlan.step = [&settledCrossed](int)
+			{
+				return FrameStep{ true, settledCrossed.load(std::memory_order_acquire) ? 1 : 0, 0 };
+			};
+			settledPlan.tick = [&](IVideoRenderer& renderer, double)
+			{
+				if (!settledCrossed.load(std::memory_order_acquire) && renderer.HasPresentedLiveFrame())
+				{
+					settledCrossed.store(true, std::memory_order_release);
+					CString activeState;
+					bool restart = false, live = false;
+					renderer.ApplyApplicationState(*crossedSnapshot, activeState, restart, live);
+				}
+			};
+			const RunResult settled = Run(VideoFrameEncoding::R210, "standard", 5.5, true, startupExtra, false, &settledPlan);
+			Assert::IsTrue(settled.created && settled.presented,
+				(L"GAP-21 settled 4th cycle: renderer must present cleanly\n" + settled.Tail()).c_str());
+			Assert::IsTrue(settled.Logged("Re-base pending shader warm-up for "),
+				(L"GAP-21 settled 4th cycle: RebaseWarmupJob must launch\n" + settled.Tail()).c_str());
+			Assert::IsTrue(settled.Logged("Motion warm-up: compiling "),
+				(L"GAP-21 settled 4th cycle: MotionWarmupJob must launch\n" + settled.Tail()).c_str());
+			Assert::IsTrue(settled.Logged("Contrast-recovery warm-up: compiling "),
+				(L"GAP-21 settled 4th cycle: ContrastRecoveryWarmupJob must launch\n" + settled.Tail()).c_str());
+			Assert::IsTrue(settled.vramUsersAfterTeardown.ok,
+				L"GAP-21 settled 4th cycle: VideoProcessorLibplaceboVramUsersCountsForTest export missing");
+			Assert::AreEqual<size_t>(0, settled.vramUsersAfterTeardown.users,
+				L"GAP-21 settled 4th cycle: VramUsers ledger must be empty after teardown");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(OnTimedVideoFrameQueueCapacityOverflowMergesDroppedGapsAndRecovers)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(OnTimedVideoFrameQueueCapacityOverflowMergesDroppedGapsAndRecovers)
+		{
+			// GAP-22: live untimed OnVideoFrame queue capacity overflow (g_harnessQueueCapacity = 4, 5x burst
+			// exercising LvrHostIngressAndQueue.cpp:541-626 VpQueueRules::MergeDroppedGap and "queue overflow drop",
+			// followed by steady 1x recovery and rendered-output sample-range verification vs steady control).
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("OnTimedVideoFrameQueueCapacityOverflowMergesDroppedGapsAndRecovers")) return;
+
+			g_harnessQueueCapacity = 4;
+
+			struct LegOutcome
+			{
+				bool created = false;
+				bool presented = false;
+				std::vector<RunResult::TrendSample> trend;
+				std::vector<std::string> log;
+				std::string captureMeta;
+				bool Logged(const std::string& needle) const
+				{
+					for (const std::string& line : log)
+						if (line.find(needle) != std::string::npos) return true;
+					return false;
+				}
+				std::wstring Tail() const
+				{
+					std::string text;
+					for (size_t i = log.size() > 25 ? log.size() - 25 : 0; i < log.size(); ++i) text += log[i] + "\n";
+					return std::wstring(text.begin(), text.end());
+				}
+			};
+
+			auto runUntimedOverflowLeg = [&](bool injectBurst, bool warmupOnly = false) -> LegOutcome
+			{
+				LegOutcome out;
+				{
+					std::lock_guard<std::mutex> guard(g_logMutex);
+					g_log.clear();
+				}
+
+				const std::string folder = Here();
+				{
+					const std::string cache = folder + "vp-harness-shader-cache";
+					CreateDirectoryA(cache.c_str(), nullptr);
+					CreateDirectoryA((cache + "\\vprenderer").c_str(), nullptr);
+					CreateDirectoryA((cache + "\\vprenderer-beta").c_str(), nullptr);
+					const std::wstring wCache(cache.begin(), cache.end());
+					SetHarnessEnvironment(L"VP_TEST_SHADER_CACHE_DIR", &wCache);
+				}
+
+				const std::string cfgText =
+					"[general]\npersist_profile_selection: false\n"
+					"[vprenderer.input.low_latency]\nwhen: $source_rate > 0\ncapture_path: gpu\n"
+					"[vprenderer]\n"
+					"queue_timing_fixes: on\n"
+					"interpolation_fill_gaps: on\n"
+					"interpolation: auto\n"
+					"dejudder_strength: 0.5\n"
+					"[vprenderer.Default]\ndithering: off\ndeband: off\ntemporal_dither: off\n"
+					"[vpv]\npipeline_original_pathway: off\n";
+
+				// Strict LIFO order: declare state, ring, and buffers ABOVE RunResources so ~RunResources()
+				// stops and destroys the renderer workers before freeing buffers/ring on any exit or throw.
+				VideoStateComPtr state = new VideoState();
+				state->valid = true;
+				state->displayMode = std::make_shared<DisplayMode>(g_harnessWidth, g_harnessHeight, false, 24000, 1001);
+				state->videoFrameEncoding = VideoFrameEncoding::V210;
+				state->colorspace = ColorSpace::REC_709;
+				state->eotf = EOTF::SDR;
+
+				const size_t rowBytes = static_cast<size_t>(state->BytesPerRow());
+				const size_t ringCount = 32;
+				std::vector<std::vector<BYTE>> ring(ringCount, std::vector<BYTE>(static_cast<size_t>(state->BytesPerFrame())));
+				std::vector<SourceBuffer> buffers(ringCount);
+				for (size_t i = 0; i < ringCount; ++i)
+					FillV210(ring[i], g_harnessWidth, g_harnessHeight, rowBytes, static_cast<int>(i));
+
+				SettingsTestSupport::ScopedSplitConfigDir splitCfg(injectBurst ? "vp-gap22-burst" : "vp-gap22-ctrl", cfgText);
+				Callback callback;
+				Clock clock;
+				RunResources resources;
+
+				const bool betaFlavour = EnvIs("VP_TEST_HARNESS_BETA", "1");
+				const std::string dllPath = SettingsTestSupport::ResolveBesideOrParent(
+					folder, betaFlavour ? "vprenderer-beta\\VideoProcessorVPRendererBeta.dll" : "vprenderer\\VideoProcessorVPRenderer.dll");
+				HMODULE dll = LoadLibraryExA(dllPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+				resources.SetModule(dll);
+				Assert::IsNotNull(dll, L"GAP-22: failed to load renderer DLL");
+				using Create = IVideoRenderer* (__cdecl*)(IRendererCallback*, uint32_t, HWND, ITimingClock*, bool, size_t,
+					VideoConversionOverride, const char*, VideoProcessorLibplaceboLogSink);
+				using Destroy = void(__cdecl*)(IVideoRenderer*);
+				const auto create = reinterpret_cast<Create>(GetProcAddress(dll, "VideoProcessorLibplaceboCreateRenderer"));
+				const auto destroy = reinterpret_cast<Destroy>(GetProcAddress(dll, "VideoProcessorLibplaceboDestroyRenderer"));
+				Assert::IsTrue(create && destroy, L"GAP-22: renderer factory exports missing");
+				std::string attachReason;
+				const bool attached = Vpv::PluginGuard::Check(dll, attachReason) && Vpv::PluginGuard::Attach(dll, attachReason);
+				Assert::IsTrue(attached, HarnessWide("GAP-22: PluginGuard attach failed: " + attachReason).c_str());
+
+				WNDCLASSA wc{};
+				wc.lpfnWndProc = DefWindowProcA;
+				wc.hInstance = GetModuleHandleA(nullptr);
+				wc.lpszClassName = "VpCaptureHarness";
+				RegisterClassA(&wc);
+				const int screenW = GetSystemMetrics(SM_CXSCREEN), screenH = GetSystemMetrics(SM_CYSCREEN);
+				const int winW = g_harnessWindowWidth, winH = g_harnessWindowHeight;
+				HWND hwnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+					wc.lpszClassName, "VP GAP-22 untimed overflow", WS_POPUP,
+					(std::max)(0, screenW - winW), (std::max)(0, screenH - winH),
+					winW, winH, nullptr, nullptr, wc.hInstance, nullptr);
+				resources.SetWindow(hwnd);
+				Assert::IsNotNull(hwnd, L"GAP-22: CreateWindowExA failed");
+				ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+				IVideoRenderer* renderer = create(&callback, 1, hwnd, &clock, true, g_harnessQueueCapacity,
+					VideoConversionOverride::VIDEOCONVERSION_NONE, splitCfg.hostPath.c_str(), &CaptureLog);
+				out.created = renderer != nullptr;
+				resources.SetRenderer(renderer, destroy);
+				Assert::IsNotNull(renderer, L"GAP-22: renderer creation failed");
+
+				renderer->OnVideoState(state);
+				{
+					struct LatchReset
+					{
+						LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+						~LatchReset() { Vpv::RunningPathway::SetForTesting(Vpv::RunningPathway::kUnknown); }
+					} unlatched;
+					ConfigFile profileConfig;
+					UnifiedProfileRuntime::Runtime runtime;
+					std::string err;
+					Assert::IsTrue(profileConfig.Load(splitCfg.hostPath, ConfigFile::ReadPolicy::Fresh),
+						L"GAP-22: failed to load profileConfig");
+					Assert::IsTrue(runtime.Initialize(profileConfig, {}, err),
+						HarnessWide("GAP-22: UnifiedProfileRuntime::Initialize failed: " + err).c_str());
+					const auto snap = runtime.GetSnapshot();
+					Assert::IsTrue(static_cast<bool>(snap), L"GAP-22: runtime snapshot missing");
+					{
+						CString activeState;
+						bool restart = false, live = false;
+						renderer->ApplyApplicationState(*snap, activeState, restart, live);
+					}
+				}
+				renderer->Build();
+				const double monitorHz = ExactMonitorHz();
+				renderer->SetRenderLoadDisplayRefreshRate(monitorHz);
+				renderer->SetQueueFramePolicy(2, 2, true);
+				renderer->Start();
+				resources.Started();
+
+				const auto steadyPeriod = std::chrono::microseconds(41708);
+				const double ticksPerUs = static_cast<double>(clock.TimingClockTicksPerSecond()) / 1e6;
+				const timingclocktime_t startTicks = clock.TimingClockNow();
+				const auto runStart = std::chrono::steady_clock::now();
+
+				bool stallInjected = false;
+				bool captureAccepted = false;
+				double nextCaptureTry = 2.6;
+				auto findCaptureMeta = []() -> std::string
+				{
+					std::lock_guard<std::mutex> guard(g_logMutex);
+					std::string found;
+					for (const std::string& line : g_log)
+					{
+						const size_t at = line.find("Rendered-output capture complete");
+						const size_t m = line.find("metadata=");
+						if (at != std::string::npos && m != std::string::npos)
+						{
+							const size_t end = line.find(" raw_bytes=", m);
+							found = line.substr(m + 9, end == std::string::npos ? std::string::npos : end - m - 9);
+						}
+					}
+					return found;
+				};
+
+				for (int n = 0;; ++n)
+				{
+					const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - runStart).count();
+					if (warmupOnly)
+					{
+						if ((renderer->HasPresentedLiveFrame() && elapsed >= 1.2) || elapsed >= 6.0)
+							break;
+					}
+					else if (elapsed >= 3.8 && (!captureAccepted || !findCaptureMeta().empty() || elapsed >= 8.0))
+					{
+						break;
+					}
+
+					// At t >= 1.0 s on the overflow leg, simulate a 375 ms (< 0.5 s fresh-arrival window) host DMA stall
+					// followed by a back-to-back burst flush of the accumulated hardware-timestamped frames into the 4-slot queue.
+					if (!warmupOnly && injectBurst && !stallInjected && elapsed >= 1.0)
+					{
+						stallInjected = true;
+						std::this_thread::sleep_for(std::chrono::milliseconds(375));
+					}
+
+					const double nowElapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - runStart).count();
+					if (!warmupOnly && !captureAccepted && nowElapsed >= nextCaptureTry)
+					{
+						CString capStatus;
+						if (renderer->RequestRenderedOutputCapture(capStatus))
+							captureAccepted = true;
+						else
+							nextCaptureTry = nowElapsed + 0.25;
+					}
+
+					const size_t slot = static_cast<size_t>(n % ringCount);
+					const int64_t scheduledUs = std::chrono::duration_cast<std::chrono::microseconds>(steadyPeriod * n).count();
+					const timingclocktime_t stamp = startTicks + static_cast<timingclocktime_t>(static_cast<double>(scheduledUs) * ticksPerUs);
+					VideoFrame vf(ring[slot].data(), static_cast<uint64_t>(n + 1), stamp, &buffers[slot], stamp);
+					renderer->OnVideoFrame(vf);
+
+					MSG msg;
+					while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+
+					const double sampleElapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - runStart).count();
+					out.trend.push_back({ sampleElapsed, renderer->ExitLatencyMs(),
+						renderer->GetFrameQueueSize(), renderer->DroppedFrameCount() });
+
+					const auto nextScheduled = runStart + steadyPeriod * (n + 1);
+					const auto nowTp = std::chrono::steady_clock::now();
+					if (injectBurst && stallInjected && nowTp > nextScheduled)
+						;   // Flush accumulated post-stall burst frames back-to-back so Windows 15.6 ms timer quantization cannot drain the 4-slot queue before overflow.
+					else
+						std::this_thread::sleep_until(nextScheduled);
+				}
+
+				if (captureAccepted)
+				{
+					const auto waitUntil = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+					while (std::chrono::steady_clock::now() < waitUntil)
+					{
+						out.captureMeta = findCaptureMeta();
+						if (!out.captureMeta.empty()) break;
+						MSG msg;
+						while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
+						std::this_thread::sleep_for(std::chrono::milliseconds(20));
+					}
+				}
+
+				out.presented = renderer->HasPresentedLiveFrame();
+				resources.ReleaseRenderer();
+				resources.Release();
+				{
+					std::lock_guard<std::mutex> guard(g_logMutex);
+					out.log = g_log;
+				}
+				return out;
+			};
+
+			// Pre-warm vp-harness-shader-cache once so the steady control leg runs without cold-compile drops.
+			(void)runUntimedOverflowLeg(false, /*warmupOnly=*/true);
+
+			// Control leg: steady 1x untimed OnVideoFrame pacing.
+			const LegOutcome ctrl = runUntimedOverflowLeg(false);
+			Assert::IsTrue(ctrl.created && ctrl.presented,
+				(L"GAP-22 control: steady untimed leg must present\n" + ctrl.Tail()).c_str());
+			const uint64_t ctrlDrops = ctrl.trend.empty() ? 0ULL : ctrl.trend.back().dropped;
+
+			// Overflow leg: 5x untimed OnVideoFrame burst into capacity-4 queue followed by steady 1x recovery.
+			const LegOutcome burst = runUntimedOverflowLeg(true);
+			Assert::IsTrue(burst.created && burst.presented,
+				(L"GAP-22 overflow: burst leg must recover and present\n" + burst.Tail()).c_str());
+			Assert::IsFalse(burst.trend.empty(), L"GAP-22 overflow: trend samples must be recorded");
+
+			uint64_t burstDrops = 0;
+			uint64_t steadyFirstDrops = 0, steadyLastDrops = 0;
+			bool haveSteadyFirst = false;
+			size_t steadySamples = 0;
+			size_t maxSteadyQueueDepth = 0;
+			double maxSteadyLatencyMs = 0.0;
+			for (const RunResult::TrendSample& s : burst.trend)
+			{
+				if (s.dropped > burstDrops) burstDrops = s.dropped;
+				if (s.seconds >= 2.2)
+				{
+					if (!haveSteadyFirst) { steadyFirstDrops = s.dropped; haveSteadyFirst = true; }
+					steadyLastDrops = s.dropped;
+					++steadySamples;
+					if (s.queueDepth > maxSteadyQueueDepth) maxSteadyQueueDepth = s.queueDepth;
+					if (s.exitLatencyMs > maxSteadyLatencyMs) maxSteadyLatencyMs = s.exitLatencyMs;
+				}
+			}
+			Logger::WriteMessage(("GAP-22 untimed drops: ctrl=" + std::to_string(ctrlDrops) +
+				" burst=" + std::to_string(burstDrops) +
+				" steadyDelta=" + std::to_string(steadyLastDrops - steadyFirstDrops) +
+				" steadySamples=" + std::to_string(steadySamples) +
+				" maxSteadyQ=" + std::to_string(maxSteadyQueueDepth) +
+				" maxSteadyLatMs=" + std::to_string(maxSteadyLatencyMs) + "\n").c_str());
+
+			Assert::IsTrue(burstDrops > 0,
+				(L"GAP-22 overflow: 5x untimed burst into capacity-4 queue must trigger DroppedFrameCount() > 0\n" + burst.Tail()).c_str());
+			Assert::IsTrue(burstDrops > ctrlDrops,
+				HarnessWide("GAP-22 overflow: burst drops (" + std::to_string(burstDrops) +
+					") must exceed steady control drops (" + std::to_string(ctrlDrops) + ")").c_str());
+			Assert::IsTrue(burst.Logged("Alpha queue hard overflow:"),
+				(L"GAP-22 overflow: OnVideoFrame capacity overflow must log 'Alpha queue hard overflow:'\n" + burst.Tail()).c_str());
+			Assert::IsTrue(burst.Logged("queue overflow drop"),
+				(L"GAP-22 overflow: OnFrameEnqueued MergeDroppedGap must propagate 'queue overflow drop'\n" + burst.Tail()).c_str());
+			Assert::IsTrue(steadySamples > 0, L"GAP-22 overflow: steady recovery phase must record samples");
+			Assert::IsTrue(steadyLastDrops >= steadyFirstDrops && (steadyLastDrops - steadyFirstDrops) <= 1ULL,
+				HarnessWide("GAP-22 overflow: monotonic recovery expected drop plateau in steady phase, delta=" +
+					std::to_string(steadyLastDrops - steadyFirstDrops)).c_str());
+			Assert::IsTrue(maxSteadyQueueDepth <= g_harnessQueueCapacity + 1,
+				HarnessWide("GAP-22 overflow: steady queue depth exceeded capacity bound: " +
+					std::to_string(maxSteadyQueueDepth)).c_str());
+			Assert::IsTrue(std::isfinite(maxSteadyLatencyMs) && maxSteadyLatencyMs >= 0.0 && maxSteadyLatencyMs < 2000.0,
+				HarnessWide("GAP-22 overflow: steady exit latency out of nominal range: " +
+					std::to_string(maxSteadyLatencyMs)).c_str());
+
+			// Verify rendered pixel sample-range preservation in steady recovery vs steady control.
+			Assert::IsFalse(ctrl.captureMeta.empty() || burst.captureMeta.empty(),
+				(L"GAP-22: steady recovery rendered-output capture must complete\n" + burst.Tail()).c_str());
+			int cw = 0, ch = 0, bw = 0, bh = 0;
+			const std::vector<int> ctrlCodes = LoadCaptureCodesExact(ctrl.captureMeta, cw, ch);
+			const std::vector<int> burstCodes = LoadCaptureCodesExact(burst.captureMeta, bw, bh);
+			Assert::IsTrue(!ctrlCodes.empty() && !burstCodes.empty() && cw == bw && ch == bh,
+				L"GAP-22: control and recovered burst captures must be readable and match dimensions");
+			auto computeRangeAndMean = [](const std::vector<int>& codes, int& outMin, int& outMax, double& outMean)
+			{
+				outMin = 10000;
+				outMax = -10000;
+				double sum = 0.0;
+				for (int v : codes)
+				{
+					if (v < outMin) outMin = v;
+					if (v > outMax) outMax = v;
+					sum += v;
+				}
+				outMean = codes.empty() ? 0.0 : (sum / static_cast<double>(codes.size()));
+			};
+			int ctrlMin = 0, ctrlMax = 0, burstMin = 0, burstMax = 0;
+			double ctrlMean = 0.0, burstMean = 0.0;
+			computeRangeAndMean(ctrlCodes, ctrlMin, ctrlMax, ctrlMean);
+			computeRangeAndMean(burstCodes, burstMin, burstMax, burstMean);
+			Logger::WriteMessage(("GAP-22 sample range: ctrl=[" + std::to_string(ctrlMin) + ".." + std::to_string(ctrlMax) +
+				" mean=" + std::to_string(ctrlMean) + "] burst=[" + std::to_string(burstMin) + ".." + std::to_string(burstMax) +
+				" mean=" + std::to_string(burstMean) + "]\n").c_str());
+			Assert::IsTrue(burstMin >= 0 && burstMax <= 1023 && (burstMax - burstMin) > 200,
+				HarnessWide("GAP-22: recovered burst output lost nominal 10-bit contrast range: [" +
+					std::to_string(burstMin) + ".." + std::to_string(burstMax) + "]").c_str());
+			Assert::IsTrue(std::abs(burstMin - ctrlMin) <= 40 && std::abs(burstMax - ctrlMax) <= 40 &&
+				std::abs(burstMean - ctrlMean) <= 80.0,
+				HarnessWide("GAP-22: recovered burst sample range diverged from steady control (ctrl mean=" +
+					std::to_string(ctrlMean) + ", burst mean=" + std::to_string(burstMean) + ")").c_str());
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(NlsHookRetryWithdrawOnlyPreservesSiblingHooksAndClearsGeometryFallbackOnOff)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(NlsHookRetryWithdrawOnlyPreservesSiblingHooksAndClearsGeometryFallbackOnOff)
+		{
+			// GAP-23: end-to-end NLS safe-fit retry under vp_nls + chromatic R<->B swap .cube 3D LUT +
+			// temporal_dither: sigma_delta ("Temporal sigma-delta.glsl") + live GPU Activity Toast overlay.
+			// Verifies WithdrawOnly preserves the R<->B 3D LUT, ActivityToastGpu::ReattachOnRetry preserves
+			// the live toast overlay across NLS retry, exact fallback ID "geometry" engages (zero "dither" fallback),
+			// and switching to nls.off clears "geometry" to "Fallbacks engaged: none".
+			const HarnessScope harnessScope;
+			if (!RequireHardwareOrSkip("NlsHookRetryWithdrawOnlyPreservesSiblingHooksAndClearsGeometryFallbackOnOff")) return;
+
+			char tmpBase[MAX_PATH] = {};
+			GetTempPathA(MAX_PATH, tmpBase);
+			const std::string workDir = std::string(tmpBase) + "vp-gap23-nls-retry-" +
+				std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64());
+			struct ScopedTempWorkDir
+			{
+				std::string path;
+				explicit ScopedTempWorkDir(const std::string& p) : path(p)
+				{
+					RemoveFolderTree(path);
+					CreateDirectoryA(path.c_str(), nullptr);
+					CreateDirectoryA((path + "\\shaders").c_str(), nullptr);
+				}
+				~ScopedTempWorkDir() noexcept { RemoveFolderTree(path); }
+			} tempWorkDir(workDir);
+
+			// 1. Write a 17x17x17 chromatic R <-> B swap .cube 3D LUT.
+			const std::string cubePath = workDir + "\\rb_swap.cube";
+			{
+				std::ofstream lut(cubePath, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(lut.is_open(), L"GAP-23: failed to create R<->B .cube LUT");
+				lut << "TITLE \"GAP-23 R-B Swap\"\nLUT_3D_SIZE 17\n";
+				for (int b = 0; b < 17; ++b)
+				{
+					for (int g = 0; g < 17; ++g)
+					{
+						for (int r = 0; r < 17; ++r)
+						{
+							const double rf = static_cast<double>(r) / 16.0;
+							const double gf = static_cast<double>(g) / 16.0;
+							const double bf = static_cast<double>(b) / 16.0;
+							char line[96];
+							snprintf(line, sizeof(line), "%.6f %.6f %.6f\n", bf, gf, rf);
+							lut << line;
+						}
+					}
+				}
+			}
+
+			// 2. Stage all bundled production .glsl shaders with verbatim filenames (including "Temporal sigma-delta.glsl",
+			// "SDR tone shape.glsl", "DV trims.glsl", etc.) into tempWorkDir so zero sibling shader fallback ever latches.
+			const char* const bundledGlslFiles[] = {
+				"Temporal sigma-delta.glsl",
+				"SDR tone shape.glsl",
+				"DV trims.glsl",
+				"LED compensation.glsl",
+				"SSimDownscaler.glsl",
+				"SSimSuperRes.glsl",
+				"CfL_Prediction.glsl",
+				"NLS.glsl",
+				"NLSPlus.glsl",
+				"vp_NLSPlus.glsl",
+				"vp_cam16_appearance.glsl",
+				"vp_dm_pre_deband.glsl"
+			};
+			for (const char* glslName : bundledGlslFiles)
+			{
+				const std::string srcPath = SettingsTestSupport::ResolveBesideOrParent(Here(), std::string("shaders\\") + glslName);
+				std::ifstream in(srcPath, std::ios::binary);
+				const bool isRequiredCore = (std::strcmp(glslName, "Temporal sigma-delta.glsl") == 0) ||
+					(std::strcmp(glslName, "SDR tone shape.glsl") == 0) ||
+					(std::strcmp(glslName, "DV trims.glsl") == 0);
+				if (isRequiredCore)
+					Assert::IsTrue(in.is_open(), HarnessWide(std::string("GAP-23: missing bundled shader ") + glslName).c_str());
+				if (in.is_open())
+				{
+					const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+					if (isRequiredCore)
+						Assert::IsFalse(bytes.empty(), HarnessWide(std::string("GAP-23: empty bundled shader ") + glslName).c_str());
+					for (const std::string& rel : { std::string("\\") + glslName, std::string("\\shaders\\") + glslName })
+					{
+						std::ofstream out(workDir + rel, std::ios::binary | std::ios::trunc);
+						Assert::IsTrue(out.is_open(), HarnessWide("GAP-23: failed to stage " + rel).c_str());
+						out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+					}
+				}
+			}
+
+			// 3. Overwrite vp_NLS.glsl in tempWorkDir with a syntactically valid mpv header whose hook() body triggers
+			// a GLSL compile error so pl_mpv_user_shader_parse succeeds and pl_render_image triggers NLS safe-fit retry.
+			const std::string brokenNlsGlsl =
+				"//!PARAM stretch_ratio\n//!TYPE DYNAMIC float\n//!MINIMUM 1.0\n//!MAXIMUM 1.5\n1.0\n\n"
+				"//!PARAM warp_axis\n//!TYPE DYNAMIC float\n//!MINIMUM 0.0\n//!MAXIMUM 1.0\n0.0\n\n"
+				"//!PARAM sampling\n//!TYPE DYNAMIC float\n//!MINIMUM 0.0\n//!MAXIMUM 1.0\n1.0\n\n"
+				"//!PARAM active_lo\n//!TYPE DYNAMIC float\n//!MINIMUM 0.0\n//!MAXIMUM 1.0\n0.0\n\n"
+				"//!PARAM active_hi\n//!TYPE DYNAMIC float\n//!MINIMUM 0.0\n//!MAXIMUM 1.0\n1.0\n\n"
+				"//!HOOK MAIN\n//!BIND HOOKED\n//!DESC GAP-23 Forced NLS Retry Probe\n"
+				"vec4 hook() { return gap23_undefined_nls_symbol_forces_retry(); }\n";
+			for (const std::string& rel : { std::string("\\vp_NLS.glsl"), std::string("\\shaders\\vp_NLS.glsl") })
+			{
+				std::ofstream out(workDir + rel, std::ios::binary | std::ios::trunc);
+				Assert::IsTrue(out.is_open(), L"GAP-23: failed to write probe vp_NLS.glsl");
+				out << brokenNlsGlsl;
+			}
+
+			// 4. Build a strong-Red Rec.709 V210 still frame (R=0.85, G=0.15, B=0.15 -> Y=326, Cb=440, Cr=826).
+			// With R<->B 3D LUT preserved across NLS retry, rendered center pixels flip to strong Blue (meanB > meanR + 100).
+			VideoStateComPtr st = new VideoState();
+			st->valid = true;
+			st->displayMode = std::make_shared<DisplayMode>(g_harnessWidth, g_harnessHeight, false, 60000, 1001);
+			st->videoFrameEncoding = VideoFrameEncoding::V210;
+			const size_t rowBytes = static_cast<size_t>(st->BytesPerRow());
+			std::vector<BYTE> redFrame(static_cast<size_t>(st->BytesPerFrame()), 0);
+			const uint32_t Y = 326u, Cb = 440u, Cr = 826u;
+			for (int y = 0; y < g_harnessHeight; ++y)
+			{
+				uint32_t* row = reinterpret_cast<uint32_t*>(redFrame.data() + rowBytes * static_cast<size_t>(y));
+				for (int pack = 0; pack < (g_harnessWidth + 5) / 6; ++pack)
+				{
+					row[pack * 4 + 0] = Cb | (Y << 10) | (Cr << 20);
+					row[pack * 4 + 1] = Y | (Cb << 10) | (Y << 20);
+					row[pack * 4 + 2] = Cr | (Y << 10) | (Cb << 20);
+					row[pack * 4 + 3] = Y | (Cr << 10) | (Y << 20);
+				}
+			}
+			g_harnessDvFrames = { redFrame };
+			g_harnessApplySnapshot = true;
+			// Start with NLS unselected so we first upload and attach a live Activity Toast GPU overlay,
+			// then select nls.standard so the NLS compile-retry frame genuinely exercises ActivityToastGpu::ReattachOnRetry.
+			g_harnessShaderProfiles.clear();
+			const std::wstring wWorkDir(workDir.begin(), workDir.end());
+			SetHarnessEnvironment(L"VP_TEST_SHADER_DIR", &wWorkDir);
+
+			const int kToastW = 64, kToastH = 32;
+			const std::vector<uint32_t> toastBgra(static_cast<size_t>(kToastW * kToastH), 0xFF00FF00u); // Opaque pure Green (BGRA)
+
+			const std::string extra =
+				"[vprenderer.viewport]\nscreen_aspect: 2.35:1\n"
+				"[vprenderer.color.Rec709]\n"
+				"calibration_lut_enabled: true\n"
+				"calibration_lut_bt709: " + cubePath + "\n"
+				"calibration_lut_p3_d65: " + cubePath + "\n"
+				"calibration_lut_bt2020: " + cubePath + "\n"
+				"[vprenderer.Default]\n"
+				"dithering: off\ndeband: off\ntemporal_dither: sigma_delta\n"
+				"[vpv]\n"
+				"calibration_lut_stage: auto\n"
+				"activity_toast: brief\nactivity_toast_corner: bottom-left\nactivity_toast_seconds: 5\n"
+				"[shader.nls]\nlabel: Off\n"
+				"[shader.nls.standard]\nshader_type: nls\nlabel: Nonlinear Stretch\nstage: pre_resize\norder: 10\nglsl_file: NLS.glsl\nquality: high\n"
+				"geometry: classic\nstrength: 1.0\ncurve: 2.0\ntolerance_percent: 5\nmax_stretch_ratio: 1.4\naspect_direction: narrower_only\n"
+				"vprenderer_max_crop_percent: 0\nvprenderer_crop_preference: preserve_image\n";
+
+			bool toastPushed = false;
+			bool toastArmedBeforeNls = false;
+			bool nlsSelectedLive = false;
+			double nlsSelectedAt = -1.0;
+			bool switchedToNlsOff = false;
+			std::string fallbacksDuringNls;
+
+			FramePlan plan;
+			plan.captureAtSeconds = 4.2;   // updated relative to nlsSelectedAt once toast arms (strictly > 3.0s fallback)
+			plan.retryRefusedCapture = true;
+			plan.step = [](int) { return FrameStep{ true, 0, 0 }; };
+			plan.tick = [&](IVideoRenderer& renderer, double t)
+			{
+				if (!toastPushed)
+				{
+					toastPushed = VpvCalls::SetActivityToastOverlay(&renderer, toastBgra.data(),
+						kToastW, kToastH, kToastW * 4, static_cast<int>(VpvActivityToast::Corner::BottomLeft));
+				}
+				if (toastPushed && !nlsSelectedLive && t >= 0.7)
+				{
+					VpvActivityToast::LiveActivitySnapshot toastSnap;
+					if (VpvCalls::GetActivityToastSnapshot(&renderer, toastSnap) && toastSnap.active)
+						toastArmedBeforeNls = true;
+					if (toastArmedBeforeNls || t >= 3.0)
+					{
+						nlsSelectedLive = true;
+						nlsSelectedAt = t;
+						plan.captureAtSeconds = t + 1.2;
+						VpvCalls::SetActivityToastOverlay(&renderer, toastBgra.data(),
+							kToastW, kToastH, kToastW * 4, static_cast<int>(VpvActivityToast::Corner::BottomLeft));
+						CString activeShaders;
+						bool restart = false;
+						renderer.SelectShaderProfiles({ "nls.standard" }, activeShaders, restart);
+					}
+				}
+				if (nlsSelectedLive && !switchedToNlsOff && nlsSelectedAt >= 0.0 && t >= nlsSelectedAt + 2.1)
+				{
+					switchedToNlsOff = true;
+					CString fb;
+					if (VpvCalls::GetFallbacksStatus(&renderer, fb))
+						fallbacksDuringNls = CStringA(fb).GetString();
+					CString activeShaders;
+					bool restart = false;
+					renderer.SelectShaderProfiles({}, activeShaders, restart);
+				}
+			};
+
+			const RunResult r = Run(VideoFrameEncoding::V210, "gpu", 7.2, false, extra, false, &plan);
+			Logger::WriteMessage(("GAP-23 toastPushed=" + std::string(toastPushed ? "1" : "0") +
+				" toastArmed=" + std::string(toastArmedBeforeNls ? "1" : "0") +
+				" fallbacksDuringNls='" + fallbacksDuringNls +
+				"' final='" + r.fallbacksStatus + "'\n").c_str());
+
+			Assert::IsTrue(r.created && r.presented,
+				(L"GAP-23: renderer must survive NLS retry and present\n" + r.Tail()).c_str());
+			Assert::IsTrue(toastPushed && toastArmedBeforeNls,
+				(L"GAP-23: IVpvActivityToast overlay must be pushed and armed on live frames before NLS retry\n" + r.Tail()).c_str());
+			Assert::IsFalse(r.Logged("Activity toast: GPU overlay texture upload failed"),
+				(L"GAP-23: ActivityToastGpu texture upload must succeed\n" + r.Tail()).c_str());
+
+			Assert::IsTrue(fallbacksDuringNls.find("Fallbacks engaged: ") != std::string::npos,
+				(HarnessWide("GAP-23: expected valid 'Fallbacks engaged: ' heading during NLS retry, got '" +
+					fallbacksDuringNls + "'\n") + r.Tail()).c_str());
+			const std::vector<std::string> duringIds = FallbackStatus::Ids(fallbacksDuringNls);
+			const auto hasId = [](const std::vector<std::string>& ids, const char* want) {
+				return std::find(ids.begin(), ids.end(), std::string(want)) != ids.end();
+			};
+			const bool engagedExactGeometry =
+				hasId(duringIds, "geometry") ||
+				r.LoggedOnOneLine("Fallbacks engaged: ", "geometry (");
+			Assert::IsTrue(engagedExactGeometry,
+				(HarnessWide("GAP-23: expected exact fallback ID 'geometry' during NLS retry, got '" +
+					fallbacksDuringNls + "'\n") + r.Tail()).c_str());
+			Assert::IsFalse(hasId(duringIds, "geometry safe-fit") || fallbacksDuringNls.find("geometry safe-fit") != std::string::npos,
+				HarnessWide("GAP-23: fallback ID must be 'geometry', not 'geometry safe-fit': " + fallbacksDuringNls).c_str());
+			Assert::IsFalse(hasId(duringIds, "dither") || fallbacksDuringNls.find("dither (") != std::string::npos,
+				HarnessWide("GAP-23: 'Temporal sigma-delta.glsl' must load without 'dither' fallback, got: " + fallbacksDuringNls).c_str());
+
+			// Verify captured center pixels retain the R <-> B 3D LUT swap (WithdrawOnly preserved sibling hooks)
+			// and bottom-left quadrant renders the reattached pure-Green Activity Toast overlay.
+			Assert::IsFalse(r.captureMetadata.empty(),
+				(L"GAP-23: capture during NLS retry missing\n" + r.Tail()).c_str());
+			int w = 0, h = 0;
+			const std::vector<int> codes = LoadCaptureCodesExact(r.captureMetadata, w, h);
+			Assert::IsFalse(codes.empty(), L"GAP-23: capture codes unreadable");
+			double sumR = 0.0, sumB = 0.0;
+			long long count = 0;
+			for (int y = h / 3; y < (h * 2) / 3; y += 2)
+			{
+				for (int x = w / 3; x < (w * 2) / 3; x += 2)
+				{
+					const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+					sumR += codes[idx];
+					sumB += codes[idx + 2];
+					++count;
+				}
+			}
+			const double meanR = count > 0 ? sumR / static_cast<double>(count) : 0.0;
+			const double meanB = count > 0 ? sumB / static_cast<double>(count) : 0.0;
+			long long toastGreenPixels = 0;
+			for (int y = h / 2; y < h; ++y)
+			{
+				for (int x = 0; x < w / 2; ++x)
+				{
+					const size_t idx = (static_cast<size_t>(y) * w + x) * 3;
+					if (codes[idx + 1] > 600 && codes[idx + 1] > codes[idx + 2] + 200)
+						++toastGreenPixels;
+				}
+			}
+			Logger::WriteMessage(("GAP-23 center RGB after NLS retry: meanR=" + std::to_string(meanR) +
+				" meanB=" + std::to_string(meanB) + " toastGreenPixels=" + std::to_string(toastGreenPixels) + "\n").c_str());
+			Assert::IsTrue(meanB > meanR + 100.0,
+				HarnessWide("GAP-23: R<->B 3D LUT swap lost during NLS retry WithdrawOnly (meanR=" +
+					std::to_string(meanR) + ", meanB=" + std::to_string(meanB) + ")").c_str());
+			Assert::IsTrue(toastGreenPixels >= 100,
+				HarnessWide("GAP-23: bottom-left pure-Green Activity Toast overlay missing after NLS retry, greenPixels=" +
+					std::to_string(toastGreenPixels)).c_str());
+
+			// Verify switching to nls.off returned a valid fallbacks heading and cleared all NLS / geometry / dither-shader
+			// fallback entries cleanly (other structural VP-V status items such as Stable-7.360 float16 or non-NVIDIA HDMI depth remain visible on VP-V).
+			Assert::IsTrue(r.fallbacksStatus.find("Fallbacks engaged: ") != std::string::npos,
+				HarnessWide("GAP-23: expected valid 'Fallbacks engaged: ' heading after nls.off, got: " + r.fallbacksStatus).c_str());
+			const std::vector<std::string> finalIds = FallbackStatus::Ids(r.fallbacksStatus);
+			Assert::IsFalse(hasId(finalIds, "geometry") || hasId(finalIds, "geometry safe-fit") ||
+				hasId(finalIds, "vp_nls_shader") || hasId(finalIds, "dither") ||
+				r.fallbacksStatus.find("geometry (") != std::string::npos ||
+				r.fallbacksStatus.find("geometry safe-fit") != std::string::npos ||
+				r.fallbacksStatus.find("NLS safe fit") != std::string::npos ||
+				r.fallbacksStatus.find("vp_nls_shader") != std::string::npos ||
+				r.fallbacksStatus.find("dither (") != std::string::npos,
+				HarnessWide("GAP-23: switching to nls.off must clear all NLS/geometry/dither-shader fallback entries, got: " + r.fallbacksStatus).c_str());
+		}
+
 	private:
 		// X1 helpers: one capture's sidecar facts, and one smooth-motion run with a capture asked for at every draw.
 		struct A1Capture
@@ -9883,6 +12062,49 @@ namespace Tests
 					most = (std::max)(most, std::atoi(line.c_str() + at + key.size()));
 			}
 			return most;
+		}
+
+		// TD-10 same-input negative control + TD-53 0-byte PNG negative control:
+		// Throws a caught sentinel exception from plan.tick at tick 6 with 8 frames queued and asserts
+		// RunResources stops & destroys the renderer BEFORE SourceBuffer/ring unwind (uafCount == 0).
+		BEGIN_TEST_METHOD_ATTRIBUTE(MidStreamTickExceptionStopsRendererBeforeFreeingFrameRing)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(MidStreamTickExceptionStopsRendererBeforeFreeingFrameRing)
+		{
+			const HarnessScope harnessScope;
+			// TD-53 0-byte PNG negative control: LoadCaptureGreenR10 must return {} cleanly without null-deref.
+			{
+				ScopedTempDir emptyPngDir("vp-td53-empty-png");
+				const std::string emptyPngPath = emptyPngDir.path + "\\empty.png";
+				{ std::ofstream f(emptyPngPath, std::ios::binary | std::ios::trunc); }
+				int w = -1, h = -1;
+				const std::vector<int> codes = LoadCaptureGreenR10(emptyPngPath, w, h);
+				Assert::IsTrue(codes.empty() && w == 0 && h == 0,
+					L"TD-53 negative control: 0-byte PNG must return empty buffer cleanly");
+			}
+			if (!RequireHardwareOrSkip("MidStreamTickExceptionStopsRendererBeforeFreeingFrameRing")) return;
+			struct MidStreamSentinel {};
+			SourceBuffer::UafCounter().store(0, std::memory_order_release);
+			g_harnessQueueCapacity = 8;
+			int ticks = 0;
+			FramePlan plan;
+			plan.tick = [&](IVideoRenderer&, double) {
+				if (++ticks == 6)
+					throw MidStreamSentinel{};
+			};
+			bool caught = false;
+			try
+			{
+				(void)Run(VideoFrameEncoding::V210, "gpu", 3.0, false, std::string(), false, &plan);
+			}
+			catch (const MidStreamSentinel&)
+			{
+				caught = true;
+			}
+			Assert::IsTrue(caught, L"TD-10: expected MidStreamSentinel to be thrown from plan.tick at frame 6");
+			Assert::AreEqual(0, SourceBuffer::UafCounter().load(std::memory_order_acquire),
+				L"TD-10: SourceBuffer::Release observed freed/destroyed buffer (LIFO teardown UAF)");
 		}
 
 		// X5: the parenthesised reason of `id` in a "Fallbacks engaged: " heading, nested parentheses kept ("": not named).

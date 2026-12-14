@@ -16,12 +16,14 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AllBundledStandardShadersLoadAndUpscalersEngageByHeight)
 		{
+			// Every warning or error libplacebo logs fails the test (design review 4, N-6).
+			// Declare log buffers before fixture/chain so LIFO unwinding never leaves m_log dangling (TD-15).
+			std::string cleanLog;
+			std::string libplaceboLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(),
 				L"Could not create the libplacebo WARP test device");
-			// Every warning or error libplacebo logs fails the test (design review 4, N-6).
-			std::string cleanLog;
-			fixture.CaptureLog(&cleanLog);
+			ScopedPlLogCapture cleanCap(fixture, &cleanLog);
 			CustomHookChain::Chain chain({
 				[](const std::string& file, std::string& source, std::string& reason)
 				{
@@ -55,12 +57,11 @@ namespace VideoProcessorTest
 			values.sourceHeight = 1080;
 			values.refreshHz = 60.0;
 			values.sourceFps = 24.0;
-			std::string libplaceboLog;
-			fixture.CaptureLog(&libplaceboLog);
-			chain.Ensure(values);
-			fixture.CaptureLog(nullptr);
+			{
+				ScopedPlLogCapture ensureCap(fixture, &libplaceboLog, &cleanLog);
+				chain.Ensure(values);
+			}
 			cleanLog += libplaceboLog;
-			fixture.CaptureLog(&cleanLog);
 			std::vector<const pl_hook*> hooks;
 			chain.Collect(false, hooks);
 			const std::wstring rejected = L"A bundled standard shader did not load: " +
@@ -90,12 +91,14 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(BundledCustomHooksParseAndSigmaDeltaRunsOnTheRealGpuPath)
 		{
+			// Every warning or error libplacebo logs fails the test (design review 4, N-6).
+			// Declare log buffers before fixture/chain so LIFO unwinding never leaves m_log dangling (TD-15).
+			std::string cleanLog;
+			std::string libplaceboLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(),
 				L"Could not create the libplacebo WARP test device");
-			// Every warning or error libplacebo logs fails the test (design review 4, N-6).
-			std::string cleanLog;
-			fixture.CaptureLog(&cleanLog);
+			ScopedPlLogCapture cleanCap(fixture, &cleanLog);
 			CustomHookChain::Chain chain({
 				[](const std::string& file, std::string& source, std::string& reason)
 				{
@@ -128,12 +131,11 @@ namespace VideoProcessorTest
 			values.sourceHeight = 64;
 			values.refreshHz = 60.0;
 			values.sourceFps = 24.0;
-			std::string libplaceboLog;
-			fixture.CaptureLog(&libplaceboLog);
-			chain.Ensure(values);
-			fixture.CaptureLog(nullptr);
+			{
+				ScopedPlLogCapture ensureCap(fixture, &libplaceboLog, &cleanLog);
+				chain.Ensure(values);
+			}
 			cleanLog += libplaceboLog;
-			fixture.CaptureLog(&cleanLog);
 			std::vector<const pl_hook*> hooks;
 			chain.Collect(false, hooks);
 			const std::wstring rejected = L"libplacebo rejected a bundled custom shader: " +
@@ -173,7 +175,8 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatch(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(dispatch.get(), L"Could not create pl_dispatch");
 			const int W = 3840, H = 2160;
 			std::vector<uint16_t> luma(static_cast<size_t>(W) * H), chroma(static_cast<size_t>(W / 2) * (H / 2) * 2, 32768);
 			std::mt19937 rng(3);
@@ -183,8 +186,9 @@ namespace VideoProcessorTest
 			lp.w = W; lp.h = H; lp.format = pl_find_named_fmt(gpu, "r16"); lp.sampleable = true; lp.initial_data = luma.data();
 			pl_tex_params cp = lp;
 			cp.w = W / 2; cp.h = H / 2; cp.format = pl_find_named_fmt(gpu, "rg16"); cp.initial_data = chroma.data();
-			pl_tex lumaTex = pl_tex_create(gpu, &lp), chromaTex = pl_tex_create(gpu, &cp);
-			Assert::IsTrue(lumaTex && chromaTex);
+			ScopedPlTex lumaTex(gpu, pl_tex_create(gpu, &lp));
+			ScopedPlTex chromaTex(gpu, pl_tex_create(gpu, &cp));
+			Assert::IsTrue(lumaTex.get() && chromaTex.get());
 			pl_frame source{};
 			source.num_planes = 2;
 			source.planes[0].texture = lumaTex; source.planes[0].components = 1; source.planes[0].component_mapping[0] = PL_CHANNEL_Y;
@@ -208,6 +212,7 @@ namespace VideoProcessorTest
 			};
 			Logger::WriteMessage("Stage 12 pass costs at 4K (this GPU):\n");
 			SourceRebase::Module rebase;
+			struct ScopedRebaseRelease { SourceRebase::Module& m; pl_gpu g; ~ScopedRebaseRelease() { m.Release(g); } } rebaseGuard{ rebase, gpu };
 			pl_frame out{};
 			rebase.separable = false;
 			timed("re-base 2:1, polar (luma + chroma)", [&] { return rebase.Apply(gpu, dispatch, source, 0.5, out); });
@@ -233,6 +238,7 @@ namespace VideoProcessorTest
 			params.colorDepth = 10;
 			params.radiusScale = 1.0;
 			VpDebander::Module deband;
+			struct ScopedDebandRelease { VpDebander::Module& m; pl_gpu g; ~ScopedDebandRelease() { m.Release(g); } } debandGuard{ deband, gpu };
 			pl_frame lumaOnly = source;
 			lumaOnly.num_planes = 1;
 			// CF-D A: the split runs on the shared products only (P10 + P11 from their owners, made once per frame by the memo, then
@@ -264,6 +270,7 @@ namespace VideoProcessorTest
 			}
 			// The monitor's GPU side: its 8 tile copies into the readback buffer (2 Hz in use).
 			SourceResolutionMonitor::Monitor monitor;
+			struct ScopedMonitorRelease { SourceResolutionMonitor::Monitor& m; pl_gpu g; ~ScopedMonitorRelease() { m.Release(g); } } monitorGuard{ monitor, gpu };
 			uint64_t sequence = 0;
 			double seconds = 0.0;
 			timed("source-resolution monitor: tile copy (per analysed frame)", [&] {
@@ -272,12 +279,6 @@ namespace VideoProcessorTest
 				return true;
 			});
 			Assert::IsTrue(monitor.Read().notRead.empty(), L"monitor tile copies must succeed without refusal");
-			monitor.Release(gpu);
-			rebase.Release(gpu);
-			deband.Release(gpu);
-			pl_tex_destroy(gpu, &lumaTex);
-			pl_tex_destroy(gpu, &chromaTex);
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// Efficiency round 2026-10-18 (efficiency_fixes, VP-V/modules/input/capture/UploadReuse.h): the frame shown
@@ -316,8 +317,8 @@ namespace VideoProcessorTest
 				p.format = src->params.format;
 				p.host_readable = true;
 				p.blit_dst = true;
-				pl_tex copy = pl_tex_create(gpu, &p);
-				Assert::IsNotNull(copy, L"a host-readable copy");
+				ScopedPlTex copy(gpu, pl_tex_create(gpu, &p));
+				Assert::IsNotNull(copy.get(), L"a host-readable copy");
 				pl_tex_blit_params b{};
 				b.src = src;
 				b.dst = copy;
@@ -327,7 +328,6 @@ namespace VideoProcessorTest
 				d.tex = copy;
 				d.ptr = bytes.data();
 				Assert::IsTrue(pl_tex_download(gpu, &d), L"download");
-				pl_tex_destroy(gpu, &copy);
 				return bytes;
 			};
 			auto samePlanes = [&](pl_tex (&x)[2], pl_tex (&y)[2], const wchar_t* what) {
@@ -396,6 +396,8 @@ namespace VideoProcessorTest
 						Assert::IsTrue(pl_upload_plane(gpu, &out[plane], &dst[plane], &planes[plane]), L"pl_upload_plane");
 				};
 				pl_tex shown[2] = {}, next2[2] = {};
+				struct ScopedTexPair { pl_gpu g; pl_tex (&p)[2]; ~ScopedTexPair() { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } };
+				ScopedTexPair shownGuard{ gpu, shown }, next2Guard{ gpu, next2 };
 				stale(next2);
 				pl_plane shownPlanes[2]{}, nextPlanes[2]{};
 				upload(shown, shownPlanes);
@@ -409,7 +411,6 @@ namespace VideoProcessorTest
 					for (int c = 0; c < 4; ++c)
 						Assert::AreEqual(shownPlanes[plane].component_mapping[c], nextPlanes[plane].component_mapping[c], what);
 				}
-				for (pl_tex* t : { &shown[0], &shown[1], &next2[0], &next2[1] }) pl_tex_destroy(gpu, t);
 			}
 			// capture_path gpu: the raw V210 / UYVY frame up and unpacked (GpuCaptureUnpack).
 			for (const VideoFrameEncoding encoding : { VideoFrameEncoding::V210, VideoFrameEncoding::UYVY })
@@ -422,11 +423,12 @@ namespace VideoProcessorTest
 				shownUnpack.SetHostReadableForTest(true);
 				nextUnpack.SetHostReadableForTest(true);
 				pl_tex shown[2] = {}, next2[2] = {};
+				struct ScopedTexPair { pl_gpu g; pl_tex (&p)[2]; ~ScopedTexPair() { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } };
+				ScopedTexPair shownGuard{ gpu, shown }, next2Guard{ gpu, next2 };
 				stale(next2);
 				Assert::IsTrue(shownUnpack.Unpack(encoding, raw.data(), rowBytes, width, height, shown), L"unpack (shown)");
 				Assert::IsTrue(nextUnpack.Unpack(encoding, raw.data(), rowBytes, width, height, next2), L"unpack (next)");
 				samePlanes(shown, next2, encoding == VideoFrameEncoding::V210 ? L"V210 GPU unpack" : L"UYVY GPU unpack");
-				for (pl_tex* t : { &shown[0], &shown[1], &next2[0], &next2[1] }) pl_tex_destroy(gpu, t);
 			}
 		}
 
@@ -450,7 +452,9 @@ namespace VideoProcessorTest
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo test device");
 			pl_gpu gpu = fixture.Gpu();
-			pl_dispatch dispatch = pl_dispatch_create(fixture.Log(), gpu);
+			ScopedPlDispatch dispatch(pl_dispatch_create(fixture.Log(), gpu));
+			Assert::IsNotNull(dispatch.get(), L"Could not create pl_dispatch");
+			struct ScopedTexPair { pl_gpu g; pl_tex (&p)[2]; ~ScopedTexPair() { pl_tex_destroy(g, &p[0]); pl_tex_destroy(g, &p[1]); } };
 			auto timed = [&](const std::string& name, const std::function<bool()>& pass) {
 				for (int i = 0; i < 3; ++i)
 					Assert::IsTrue(pass(), ExtendedRangeGpuProbe::ToWide(name + ": failed").c_str());
@@ -487,6 +491,7 @@ namespace VideoProcessorTest
 						payload[i + 1] = static_cast<uint8_t>(code >> 8);
 					}
 					pl_tex dst[2] = {};
+					ScopedTexPair dstGuard{ gpu, dst };
 					cpuRouteMs[fullHeightChroma ? 1 : 0] = timed(tag + (fullHeightChroma ? " P210" : " P010") +
 						" upload (CPU route; saved per new frame)", [&] {
 						pl_plane_data planes[2]{};
@@ -509,8 +514,6 @@ namespace VideoProcessorTest
 						pl_plane out[2]{};
 						return pl_upload_plane(gpu, &out[0], &dst[0], &planes[0]) && pl_upload_plane(gpu, &out[1], &dst[1], &planes[1]);
 					});
-					pl_tex_destroy(gpu, &dst[0]);
-					pl_tex_destroy(gpu, &dst[1]);
 				}
 				// capture_path gpu (the default): the raw V210 frame up and unpacked.
 				const size_t v210Row = static_cast<size_t>((width + 47) / 48) * 128;
@@ -518,6 +521,7 @@ namespace VideoProcessorTest
 				for (uint8_t& b : raw) b = static_cast<uint8_t>(next());
 				GpuCaptureUnpack unpack(fixture.Log(), gpu);
 				pl_tex planes[2] = {};
+				ScopedTexPair planesGuard{ gpu, planes };
 				const double rawMs = timed(tag + " V210 raw upload + GPU unpack (default route; saved)", [&] {
 					return unpack.Unpack(VideoFrameEncoding::V210, raw.data(), v210Row, width, height, planes);
 				});
@@ -529,8 +533,8 @@ namespace VideoProcessorTest
 				tp.h = height;
 				tp.format = pl_find_named_fmt(gpu, "rgb10a2");
 				tp.renderable = true;
-				pl_tex target = pl_tex_create(gpu, &tp);
-				Assert::IsNotNull(target, L"render target");
+				ScopedPlTex target(gpu, pl_tex_create(gpu, &tp));
+				Assert::IsNotNull(target.get(), L"render target");
 				pl_frame source{};
 				source.num_planes = 2;
 				source.planes[0].texture = planes[0];
@@ -559,6 +563,7 @@ namespace VideoProcessorTest
 				pl_render_params params = pl_render_high_quality_params;
 				params.dither_params = nullptr;
 				DejudderRendered::Cache cache;
+				struct ScopedCacheRelease { DejudderRendered::Cache& c; ~ScopedCacheRelease() { c.Release(); } } cacheGuard{ cache };
 				const pl_hook* hooks[1] = { cache.Hook() };
 				uint64_t sequence = 0;
 				const double renderMs = timed(tag + " render (high quality, no hooks)", [&] {
@@ -580,11 +585,13 @@ namespace VideoProcessorTest
 				cache.Release();
 				// For scale: the re-base and the monitor's tile copy.
 				SourceRebase::Module rebase;
+				struct ScopedRebaseRelease { SourceRebase::Module& m; pl_gpu g; ~ScopedRebaseRelease() { m.Release(g); } } rebaseGuard{ rebase, gpu };
 				pl_frame rebased{};
 				timed(tag + " re-base 2:1 (polar luma + separable chroma)", [&] { return rebase.Apply(gpu, dispatch, source, 0.5, rebased); });
 				Assert::AreEqual(2, rebased.num_planes, L"re-base 2:1 must produce 2 planes");
 				rebase.Release(gpu);
 				SourceResolutionMonitor::Monitor monitor;
+				struct ScopedMonitorRelease { SourceResolutionMonitor::Monitor& m; pl_gpu g; ~ScopedMonitorRelease() { m.Release(g); } } monitorGuard{ monitor, gpu };
 				double seconds = 0.0;
 				timed(tag + " source-resolution monitor tile copy (2 Hz)", [&] {
 					monitor.Frame(gpu, dispatch, source, ++sequence, seconds);
@@ -593,25 +600,22 @@ namespace VideoProcessorTest
 				});
 				const SourceResolutionMonitor::Snapshot monSnap = monitor.Read();
 				Assert::IsTrue(monSnap.error.empty(), ExtendedRangeGpuProbe::ToWide("monitor error: " + monSnap.error).c_str());
-				monitor.Release(gpu);
-				pl_tex_destroy(gpu, &target);
-				pl_tex_destroy(gpu, &planes[0]);
-				pl_tex_destroy(gpu, &planes[1]);
 			}
-			pl_dispatch_destroy(&dispatch);
 		}
 
 		// Every hook at once, in the renderer's order, over frames with a cut
 		// (ChainGpuProbe.h): libplacebo 7.360 with the encoding repair.
 		TEST_METHOD(WholeHookChainKeepsThePictureOnEveryFrame)
 		{
+			std::string log;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create());
-			std::string log;
-			fixture.CaptureLog(&log);
-			const ChainGpuProbe::Outcome outcome = ChainGpuProbe::Run(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
-				[](const char* file) { return LoadBundledShader(file); }, true);
-			fixture.CaptureLog(nullptr);
+			ChainGpuProbe::Outcome outcome;
+			{
+				ScopedPlLogCapture cap(fixture, &log);
+				outcome = ChainGpuProbe::Run(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
+					[](const char* file) { return LoadBundledShader(file); }, true);
+			}
 			Logger::WriteMessage(outcome.report.c_str());
 			Assert::IsTrue(outcome.ok, ExtendedRangeGpuProbe::ToWide(outcome.failure).c_str());
 			// The 7.360 PRE_OUTPUT note (repaired) and shader-compiler timing notes only.
@@ -638,13 +642,15 @@ namespace VideoProcessorTest
 			{
 				if (!only.empty() && combo.Name().find(only) == std::string::npos)
 					continue;
+				std::string log;
 				TargetLutGpuFixture fixture;
 				Assert::IsTrue(fixture.Create());
-				std::string log;
-				fixture.CaptureLog(&log);
-				const ChainGpuProbe::Outcome outcome = ChainGpuProbe::RunMatrix(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
-					[](const char* file) { return LoadBundledShader(file); }, true, combo);
-				fixture.CaptureLog(nullptr);
+				ChainGpuProbe::Outcome outcome;
+				{
+					ScopedPlLogCapture cap(fixture, &log);
+					outcome = ChainGpuProbe::RunMatrix(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
+						[](const char* file) { return LoadBundledShader(file); }, true, combo);
+				}
 				report += outcome.report;
 				Assert::IsTrue(outcome.ok, ExtendedRangeGpuProbe::ToWide(outcome.failure).c_str());
 				AssertCleanLibplaceboLogExceptPreOutputBug(log, combo.Name());
@@ -658,13 +664,15 @@ namespace VideoProcessorTest
 		{
 			for (const char* prescaler : { "FSRCNNX_x2_16-0-4-1.glsl", "ArtCNN_C4F16.glsl" })
 			{
+				std::string log;
 				TargetLutGpuFixture fixture;
 				Assert::IsTrue(fixture.Create());
-				std::string log;
-				fixture.CaptureLog(&log);
-				const ChainGpuProbe::Outcome outcome = ChainGpuProbe::RunUpscale(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
-					[](const char* file) { return LoadBundledShader(file); }, true, prescaler);
-				fixture.CaptureLog(nullptr);
+				ChainGpuProbe::Outcome outcome;
+				{
+					ScopedPlLogCapture cap(fixture, &log);
+					outcome = ChainGpuProbe::RunUpscale(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
+						[](const char* file) { return LoadBundledShader(file); }, true, prescaler);
+				}
 				Logger::WriteMessage(outcome.report.c_str());
 				Assert::IsTrue(outcome.ok, ExtendedRangeGpuProbe::ToWide(outcome.failure).c_str());
 				AssertCleanLibplaceboLogExceptPreOutputBug(log);
@@ -676,13 +684,15 @@ namespace VideoProcessorTest
 			// Twice: as built, and with every refinement on (D1-D4, S1).
 			for (bool refinements : { false, true })
 			{
+				std::string log;
 				TargetLutGpuFixture fixture;
 				Assert::IsTrue(fixture.Create());
-				std::string log;
-				fixture.CaptureLog(&log);
-				const ChainGpuProbe::Outcome outcome = ChainGpuProbe::RunMotion(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
-					[](const char* file) { return LoadBundledShader(file); }, true, 63u, refinements);
-				fixture.CaptureLog(nullptr);
+				ChainGpuProbe::Outcome outcome;
+				{
+					ScopedPlLogCapture cap(fixture, &log);
+					outcome = ChainGpuProbe::RunMotion(fixture.Gpu(), fixture.Renderer(), fixture.Log(),
+						[](const char* file) { return LoadBundledShader(file); }, true, 63u, refinements);
+				}
 				Logger::WriteMessage((refinements ? "-- refinements on\n" : "-- refinements off\n"));
 				Logger::WriteMessage(outcome.report.c_str());
 				Assert::IsTrue(outcome.ok, ExtendedRangeGpuProbe::ToWide((refinements ? "refinements on: " : "") +
@@ -695,10 +705,10 @@ namespace VideoProcessorTest
 		// check that used to sit inside Bill's BundledNlsGlSlHooksMovePixelsOnTheRealGpuPath.
 		TEST_METHOD(BundledNlsHooksLogCleanly)
 		{
+			std::string cleanLog;
 			TargetLutGpuFixture fixture;
 			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
-			std::string cleanLog;
-			fixture.CaptureLog(&cleanLog);
+			ScopedPlLogCapture cleanCap(fixture, &cleanLog);
 			// CC-11: capture identity coordinate field as in-test negative control and assert every
 			// bundled NLS shader actively warps along its configured axis while keeping center symmetry invariant.
 			// Note: for power curve mapped_radius - r = (ratio - 1) * (r - r^2), peak displacement sits at r = 0.5
@@ -744,12 +754,12 @@ namespace VideoProcessorTest
 						(std::wstring(label) + L": orthogonal axis must remain unwarped on single-axis NLS").c_str());
 				}
 			};
-			const pl_hook* balanced = ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.25, 0.8);
+			ScopedUserHook balanced(ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.25, 0.8));
 			BindNlsShader(balanced, 1.32f, 0.0f);
 			const std::vector<RgbaPixel> bal = fixture.RenderCoordinateField(balanced, W, H);
 			assertWarpsCoordinates(bal, false, false, L"NLSPlus balanced 1.32");
-			const pl_hook* oneAxisPlus = ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.0);
-			const pl_hook* established = ParseBundledNlsShader(fixture.Gpu(), "NLS.glsl", 0.0);
+			ScopedUserHook oneAxisPlus(ParseBundledNlsShader(fixture.Gpu(), "NLSPlus.glsl", 0.0));
+			ScopedUserHook established(ParseBundledNlsShader(fixture.Gpu(), "NLS.glsl", 0.0));
 			BindNlsShader(oneAxisPlus, 1.32f, 0.0f);
 			BindNlsShader(established, 1.32f, 0.0f);
 			const std::vector<RgbaPixel> oneAx = fixture.RenderCoordinateField(oneAxisPlus, W, H);
@@ -759,11 +769,47 @@ namespace VideoProcessorTest
 			BindNlsShader(established, 1.125f, 1.0f);
 			const std::vector<RgbaPixel> est1 = fixture.RenderCoordinateField(established, W, H);
 			assertWarpsCoordinates(est1, true, true, L"NLS established 1.125 vertical");
-			pl_mpv_user_shader_destroy(&balanced);
-			pl_mpv_user_shader_destroy(&oneAxisPlus);
-			pl_mpv_user_shader_destroy(&established);
 			fixture.CaptureLog(nullptr);
 			AssertCleanLibplaceboLog(cleanLog);
+		}
+
+		// TD-15 negative control: ScopedPlLogCapture detaches m_log->log_priv on stack unwind before
+		// caller's Chain and fixture unwind or log subsequent shader parse errors.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ScopedPlLogCaptureDetachesBeforeCallerChainUnwindsOnThrow)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuWarp")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ScopedPlLogCaptureDetachesBeforeCallerChainUnwindsOnThrow)
+		{
+			TargetLutGpuFixture fixture;
+			Assert::IsTrue(fixture.Create(), L"Could not create the libplacebo WARP test device");
+			CustomHookChain::Chain chain({
+				[](const std::string& file, std::string& source, std::string& reason)
+				{
+					source = LoadBundledShader(file.c_str());
+					reason = "bundled shader not found";
+					return !source.empty();
+				},
+				[&fixture](const std::string& source) -> const pl_hook*
+				{
+					return pl_mpv_user_shader_parse(fixture.Gpu(), source.data(), source.size());
+				},
+				[](const pl_hook*& hook) { pl_mpv_user_shader_destroy(&hook); } });
+			struct SentinelThrow {};
+			bool caught = false;
+			try
+			{
+				std::string innerLog;
+				ScopedPlLogCapture cap(fixture, &innerLog);
+				throw SentinelThrow{};
+			}
+			catch (const SentinelThrow&)
+			{
+				caught = true;
+			}
+			Assert::IsTrue(caught, L"sentinel exception must be caught");
+			// innerLog is now destroyed; libplacebo logging here must not dereference a dangling log_priv.
+			ScopedUserHook bad(pl_mpv_user_shader_parse(fixture.Gpu(), "//!INVALID_CMD\n", 15));
+			Assert::IsNull(bad.get(), L"malformed shader must fail to parse cleanly without UAF");
 		}
 	};
 }

@@ -17,6 +17,8 @@
 #include <libplacebo/tone_mapping.h>
 #include <libplacebo/shaders/colorspace.h>
 #include <VP-V/modules/scaling/shared/HybridBlend.h>
+#include <VP-V/modules/scaling/shared/KernelTable.h>
+#include <VP-V/segments/EntranceSegment.h>
 #include <VP-V/modules/scaling/route_4k/Route4k.h>
 #include <VP-V/modules/scaling/output/AdaptiveDownscale.h>
 #include <VP-V/modules/scaling/rebase/SourceRebase.h>
@@ -354,6 +356,9 @@ vec4 hook() { float framed = 1.0; return vec4(framed); })"));   // not the ident
 vec4 hook() { return vec4(1); })"));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(TemporalRegistryMakesTheHookOpaqueAndMovesTheSetGeneration)
+		TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(TemporalRegistryMakesTheHookOpaqueAndMovesTheSetGeneration)
 		{
 			static const char text[] = R"(//!HOOK MAIN
@@ -365,10 +370,17 @@ vec4 hook() { return vec4(random); })";
 			auto& reg = TemporalShaderRegistry::Global();
 			const uint64_t before = reg.Generation();
 			reg.Note(&mpvLike, text, std::strlen(text));
+			struct ScopedTemporalForget
+			{
+				TemporalShaderRegistry& r;
+				const pl_hook* h;
+				~ScopedTemporalForget() { if (h) r.Forget(h); }
+			} forgetGuard{ reg, &mpvLike };
 			Assert::IsTrue(reg.Generation() > before);
 			const auto infos = ClassifyHooks({ &mpvLike }, {}, reinterpret_cast<const void*>(mpvLike.hook));
 			Assert::IsTrue(infos[0].kind == HookKind::Opaque);
 			reg.Forget(&mpvLike);
+			forgetGuard.h = nullptr;
 			const auto plain = ClassifyHooks({ &mpvLike }, {}, reinterpret_cast<const void*>(mpvLike.hook));
 			Assert::IsTrue(plain[0].kind == HookKind::Parameters);
 			// The set generation is part of the hook state (L4).
@@ -564,14 +576,60 @@ vec4 hook() { return vec4(random); })";
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(M105_M106_Route4kCflDownstreamAndAdaptiveDownscaleGenerationAndLargeRatioOverflow)
 		{
-			// M1-05: Route4k::Config carries cflDownstream so subsampled chroma selects safeFilter before CfL.
+			// M1-05: Route4k::Config defaults cflDownstream=false, and EntranceSegment::Segment::SetRoute4kCflDownstream
+			// alters the production EntranceSegment cache epoch key (AddRoute4kKey) on an identical 2-plane frame.
 			::Route4k::Config r4kCfg = {};
 			Assert::IsFalse(r4kCfg.cflDownstream);
-			r4kCfg.cflDownstream = true;
-			Assert::IsTrue(r4kCfg.cflDownstream);
 
-			// M1-06: AdaptiveDownscale::Module::StateGeneration() increments on state changes, and 8K->720p (6x ratio, 48 taps)
-			// exceeds the 32-tap inline uniform array cap, requiring the SSBO tap-weight buffer path.
+			struct StubEntranceHost final : ::EntranceSegment::Host
+			{
+				int stageRuns = 0;
+				pl_gpu Gpu() const override { return nullptr; }
+				pl_dispatch Dispatch() override { return nullptr; }
+				void EngageFallback(const std::string&, const std::string&) override {}
+				void ReleaseFallback(const std::string&) override {}
+				bool FieldAhead(uint64_t, uint64_t, std::string&) override { return false; }
+				Field FieldOf(uint64_t) const override { return {}; }
+				NextUpload Next() const override { return {}; }
+				void OnStagesRun() override { ++stageRuns; }
+			};
+			StubEntranceHost stubHost;
+			::PipelineSlots::Registry slots;
+			const bool entranceOnceOff = false;
+			const double factorOne = 1.0;
+			::EntranceSegment::Bindings bind{};
+			bind.slots = &slots;
+			bind.entranceOnceSetting = &entranceOnceOff;
+			bind.rebaseFactor = &factorOne;
+			bind.rebaseFactorX = &factorOne;
+			::EntranceSegment::Segment seg(stubHost, bind);
+			seg.PlanRoute4k("always_4k", "lanczos3", "hermite", 0.5, 1,
+				1920, 1080, { 0.0f, 0.0f, 3840.0f, 2160.0f }, 3840, 2160, false,
+				{ 0.0f, 0.0f, 1920.0f, 1080.0f }, nullptr, 0.0f, 0.5, nullptr, false);
+
+			pl_frame twoPlane{};
+			twoPlane.num_planes = 2;
+			twoPlane.crop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			::EntranceSegment::Request req{};
+			req.sequence = 10u;
+			req.source = &twoPlane;
+
+			seg.SetRoute4kCflDownstream(false);
+			seg.Run(req, twoPlane);
+			Assert::AreEqual(1, stubHost.stageRuns);
+			// Negative control: identical cflDownstream=false hits the entrance cache (0 extra stage runs).
+			seg.Run(req, twoPlane);
+			Assert::AreEqual(1, stubHost.stageRuns);
+			// Flipping cflDownstream=true invalidates the production Route4k key (AddRoute4kKey) and re-runs stages.
+			seg.SetRoute4kCflDownstream(true);
+			seg.Run(req, twoPlane);
+			Assert::AreEqual(2, stubHost.stageRuns);
+			// Negative control: second run with cflDownstream=true hits the updated cache entry.
+			seg.Run(req, twoPlane);
+			Assert::AreEqual(2, stubHost.stageRuns);
+
+			// M1-06: AdaptiveDownscale::Module::StateGeneration() increments on state changes, and production
+			// ScalerKernels Lanczos-4 phase weights normalize to unity with radius 4.
 			::AdaptiveDownscale::Module downscaler;
 			const uint64_t gen0 = downscaler.StateGeneration();
 			::AdaptiveDownscale::Settings s = {};
@@ -580,10 +638,19 @@ vec4 hook() { return vec4(random); })";
 			const uint64_t gen1 = downscaler.StateGeneration();
 			Assert::IsTrue(gen1 != gen0);
 
-			const double scaleDownRatio = 7680.0 / 1280.0;
-			const int tapCount = static_cast<int>(std::ceil(2.0 * 4.0 * scaleDownRatio));
-			Assert::AreEqual(48, tapCount);
-			Assert::IsTrue(tapCount > 32);
+			::ScalerKernels::Spec l4Spec{};
+			Assert::IsTrue(::ScalerKernels::ParseToken("lanczos4", l4Spec));
+			Assert::AreEqual(4.0, ::ScalerKernels::Radius(l4Spec), 1e-12);
+			const ::ScalerKernels::PhaseTaps l4Phase = ::ScalerKernels::Phase(l4Spec, 0.25);
+			Assert::AreEqual<size_t>(11u, l4Phase.taps.size());
+			double weightSum = 0.0;
+			for (float w : l4Phase.taps)
+				weightSum += static_cast<double>(w);
+			Assert::AreEqual(1.0, weightSum, 1e-5);
+			// Negative control: unknown kernel token must be rejected without mutating out.
+			::ScalerKernels::Spec badSpec = l4Spec;
+			Assert::IsFalse(::ScalerKernels::ParseToken("not_a_real_kernel", badSpec));
+			Assert::AreEqual(4, badSpec.radius);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(M201_Hdr10PlusSt2094CurveBuildsMonotonicBezierAndRejectsNonMonotonicAnchors)
@@ -717,14 +784,20 @@ vec4 hook() { return vec4(random); })";
 			Assert::IsTrue(unsnapped8In10 < 4.0);
 			Assert::AreEqual(0.0, true10Bit, 1e-6);
 
-			// M3-03: TextureRestore::Params and DetailPulse::Params expose localExtremaClamp.
+			// M3-03: TextureRestore::Params / DetailPulse::Params defaults + production EffectiveCap / FineBandCap clamping.
 			::TextureRestore::Params trCfg = {};
 			::DetailPulse::Params dpParams = {};
 			Assert::IsFalse(trCfg.localExtremaClamp);
 			Assert::IsFalse(dpParams.localExtremaClamp);
-			trCfg.localExtremaClamp = true;
-			dpParams.localExtremaClamp = true;
-			Assert::IsTrue(trCfg.localExtremaClamp && dpParams.localExtremaClamp);
+			Assert::AreEqual(::TextureRestore::kCapMin, ::TextureRestore::EffectiveCap(0.25), 1e-12);
+			Assert::AreEqual(1.5, ::TextureRestore::EffectiveCap(1.5), 1e-12);
+			Assert::AreEqual(::TextureRestore::kCapMax, ::TextureRestore::EffectiveCap(3.5), 1e-12);
+			Assert::AreNotEqual(::TextureRestore::EffectiveCap(1.5), ::TextureRestore::EffectiveCap(2.0));
+			Assert::AreEqual(::DetailPulse::kCapMin, ::DetailPulse::FineBandCap(0.25), 1e-12);
+			Assert::AreEqual(1.05, ::DetailPulse::FineBandCap(1.05), 1e-12);
+			Assert::AreEqual(1.0 + ::DetailPulse::kGrainGainBound, ::DetailPulse::FineBandCap(1.35), 1e-12);
+			// Negative control: FineBandCap stays strictly tighter than mid-band ClampCap at default 1.35 cap.
+			Assert::IsTrue(::DetailPulse::FineBandCap(1.35) < ::DetailPulse::ClampCap(1.35));
 
 			// M3-04 (TEST-03): Call production CrossfadeMix::MixValue and MixInsertIndex directly.
 			Assert::AreEqual(0.10, ::CrossfadeMix::MixValue(0.10, 0.50, 0.0), 1e-12);
@@ -848,6 +921,21 @@ vec4 hook() { return vec4(random); })";
 			Assert::AreEqual(0.50f, outClamped[8], 1e-4f);
 			// Negative control: feeding unclamped 0.0 black-bar taps across the 2x inverse boundary rings above 0.50.
 			Assert::IsTrue(std::fabs(outUnclamped[8] - 0.50f) > 0.02f);
+
+			// Production EntranceSegment::NormalisedActivePicture active-letterbox vs hasPicture=false negative control.
+			const pl_rect2df fullCrop = { 0.0f, 0.0f, 1920.0f, 1080.0f };
+			const pl_rect2df activeNorm = ::EntranceSegment::NormalisedActivePicture(
+				1920, 1080, true, 1920, 1080, 0, 138, 1920, 942, fullCrop);
+			Assert::AreEqual(0.0f, activeNorm.x0, 1e-6f);
+			Assert::AreEqual(138.0f / 1080.0f, activeNorm.y0, 1e-6f);
+			Assert::AreEqual(1.0f, activeNorm.x1, 1e-6f);
+			Assert::AreEqual(942.0f / 1080.0f, activeNorm.y1, 1e-6f);
+			const pl_rect2df noPicNorm = ::EntranceSegment::NormalisedActivePicture(
+				1920, 1080, false, 1920, 1080, 0, 138, 1920, 942, fullCrop);
+			Assert::AreEqual(0.0f, noPicNorm.x0, 1e-6f);
+			Assert::AreEqual(0.0f, noPicNorm.y0, 1e-6f);
+			Assert::AreEqual(1.0f, noPicNorm.x1, 1e-6f);
+			Assert::AreEqual(1.0f, noPicNorm.y1, 1e-6f);
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(M204b_SourceStatsDisplayProductionShadowToeMatchesLinearKneeSlope)

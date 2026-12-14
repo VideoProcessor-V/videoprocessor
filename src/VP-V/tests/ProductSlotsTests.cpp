@@ -16,6 +16,7 @@
 #include <VP-V/core/AnalysisLane.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -355,42 +356,72 @@ namespace ProductSlotsTestsNs
 			SlotSet& s = h.Set(kA);
 			const size_t bytes = h.Buf(kA).Bytes();
 			std::atomic<int> phase(0);   // 1 lane chunk 1 done, 2 render filling, 3 lane chunk 2 done, 4 committed
+			std::atomic<bool> abortSpin{ false }, claimOk{ false };
 			bool laneSawCancel = false;
 			uint16_t laneSlot = 0;
+			auto waitPhase = [&](int target) -> bool {
+				const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+				while (phase.load(std::memory_order_acquire) < target && !abortSpin.load(std::memory_order_acquire)) {
+					if (std::chrono::steady_clock::now() >= deadline) {
+						abortSpin.store(true, std::memory_order_release);
+						return false;
+					}
+					std::this_thread::yield();
+				}
+				return !abortSpin.load(std::memory_order_acquire) && phase.load(std::memory_order_acquire) >= target;
+			};
 			std::thread lane([&] {
 				LaneTicket t;
-				if (s.Claim(0, Provenance::AheadLane, kNoFence, &t) != ClaimResult::Claimed)
+				if (s.Claim(0, Provenance::AheadLane, kNoFence, &t) != ClaimResult::Claimed) {
+					abortSpin.store(true, std::memory_order_release);
 					return;
+				}
+				claimOk.store(true, std::memory_order_release);
 				laneSlot = t.slot;
 				uint8_t* ring = h.Buf(kA).Ring(t.slot);
 				std::memset(ring, 0xAA, bytes / 2);
-				phase.store(1);
-				while (phase.load() < 2)
-					std::this_thread::yield();
+				phase.store(1, std::memory_order_release);
+				if (!waitPhase(2)) {
+					s.Abandon(t);
+					return;
+				}
 				// Still mid-job: write the second chunk while the render writes its live buffer.
 				std::memset(ring + bytes / 2, 0xAA, bytes - bytes / 2);
-				phase.store(3);
-				while (phase.load() < 4)
-					std::this_thread::yield();
+				phase.store(3, std::memory_order_release);
+				if (!waitPhase(4)) {
+					s.Abandon(t);
+					return;
+				}
 				laneSawCancel = !s.LaneContinue(t);
 				if (laneSawCancel)
 					s.Abandon(t);
 				else
 					s.Publish(t);
 			});
-			while (phase.load() < 1)
-				std::this_thread::yield();
+			struct LaneGuard {
+				std::thread& t;
+				std::atomic<bool>& abort;
+				~LaneGuard() {
+					abort.store(true, std::memory_order_release);
+					if (t.joinable())
+						t.join();
+				}
+			} laneGuard{ lane, abortSpin };
+			Assert::IsTrue(waitPhase(1), L"lane worker reached phase 1 before deadline");
+			Assert::IsTrue(claimOk.load(std::memory_order_acquire), L"lane worker Claim(0) must succeed");
 			const Stamp st = h.ind.Seal(0);
+			bool reachedPhase3 = false;
 			const auto& r = h.table.Resolve(0, st, [&](const Node&, uint64_t, int live, Header&, uint32_t) {
 				uint8_t* b = h.Buf(kA).Live(size_t(live));
-				phase.store(2);
+				phase.store(2, std::memory_order_release);
 				std::memset(b, 0x55, bytes);
-				while (phase.load() < 3)
-					std::this_thread::yield();
-				return Filled(b, bytes, 0x55);
+				reachedPhase3 = waitPhase(3);
+				return reachedPhase3 && Filled(b, bytes, 0x55);
 			});
-			phase.store(4);
-			lane.join();
+			phase.store(4, std::memory_order_release);
+			if (lane.joinable())
+				lane.join();
+			Assert::IsTrue(reachedPhase3, L"lane worker reached phase 3 before deadline");
 			Assert::IsTrue(h.Result(r, kA).seal.reason == SealReason::LaneLate);
 			Assert::IsTrue(h.Result(r, kA).liveFilled);
 			Assert::IsTrue(laneSawCancel, L"the lane sees the cancel at its next chunk");
@@ -404,6 +435,30 @@ namespace ProductSlotsTestsNs
 			Assert::AreEqual(uint64_t(0), s.Counters().published.load());
 			Assert::IsTrue(s.Release(0));
 			Assert::IsTrue(s.Claim(3, Provenance::AheadLane, kNoFence, nullptr) == ClaimResult::Claimed);
+
+			// Same-input negative control: when the lane completes frame 0 before Resolve(0),
+			// seal accepts the ring buffer (SealReason::Accepted, liveFilled == false).
+			{
+				Harness onTime(kA);
+				SlotSet& os = onTime.Set(kA);
+				LaneTicket ot;
+				Assert::IsTrue(os.Claim(0, Provenance::AheadLane, kNoFence, &ot) == ClaimResult::Claimed);
+				Header& oh = os.LaneHeader(ot);
+				LaneInputs opins;
+				Assert::IsTrue(onTime.table.LaneAncestors(kA, 0, oh, opins));
+				oh.honoured = onTime.ind.StampOf(0);
+				std::memset(onTime.Buf(kA).Ring(ot.slot), 0xAA, bytes);
+				Assert::IsTrue(os.Publish(ot) == PublishResult::Published);
+				opins.Unpin();
+				const auto& orRes = onTime.Resolve(0);
+				Assert::IsTrue(onTime.Result(orRes, kA).seal.reason == SealReason::Accepted,
+					L"same-input contrast: completed lane publish is Accepted");
+				Assert::IsFalse(onTime.Result(orRes, kA).liveFilled,
+					L"same-input contrast: completed lane publish does not live-fill");
+				bool onTimeLive = true;
+				Assert::IsTrue(Filled(onTime.ReadBytes(kA, 0, &onTimeLive), bytes, 0xAA));
+				Assert::IsFalse(onTimeLive);
+			}
 		}
 
 		TEST_METHOD(AncestryCascadeRefillsEveryDescendant)
@@ -897,6 +952,15 @@ namespace ProductSlotsTestsNs
 					progress.store(s + 1, std::memory_order_release);
 				}
 			});
+			struct StressJoinGuard {
+				std::atomic<bool>& stop;
+				std::thread& t;
+				~StressJoinGuard() {
+					stop.store(true, std::memory_order_release);
+					if (t.joinable())
+						t.join();
+				}
+			} joinGuard{ done, lane };
 
 			uint64_t corrupt = 0, unavailable = 0, slips = 0;
 			for (uint64_t n = 0; n < frames; ++n) {

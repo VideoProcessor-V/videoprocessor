@@ -16,6 +16,9 @@
 #include <UnifiedProfileRuntime.h>
 #include <VP-V/modules/control/config/VpvSidecarConfig.h>
 #include <VP-V/modules/drive/projector_control/SerialPort.h>
+#include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/FallbackStatus.h>
+#include <VP-V/tests/harness/VirtualHdmiSoakDetectors.h>
 #include <VP-V/tests/harness/VirtualHdmiSoakInvariants.h>
 
 #include <Windows.h>
@@ -1689,6 +1692,72 @@ namespace VideoProcessorTest
 				Assert::IsFalse(StallFreeWindowDefect(m.src).empty(),
 					LatencyWide(std::string("negative control accepted: ") + m.what).c_str());
 			}
+		}
+
+		// TD-13: Verify ScanLegLog detects production "dither need" headings (single-entry, multi-entry after "; ",
+		// and "Fallbacks cleared") instead of the dead "dither_need" substring.
+		BEGIN_TEST_METHOD_ATTRIBUTE(DitherNeedFallbackFlapDetectorCountsEngageAndClearTransitions)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(DitherNeedFallbackFlapDetectorCountsEngageAndClearTransitions)
+		{
+			const FallbackCatalog::Decision ditherDec = FallbackCatalog::DitherNeed(true, "dither shader missing");
+			Assert::IsTrue(ditherDec.engaged, L"DitherNeed(true, ...) must produce an engaged decision");
+			Assert::AreEqual(std::string("dither need"), ditherDec.id, L"production fallback ID uses a space");
+
+			FallbackStatus::Entry ditherEntry{ ditherDec.id, ditherDec.reason };
+			FallbackStatus::Entry otherEntry{ "output scaling", "libplacebo main scaler alone" };
+
+			const std::string unrelatedHeading = FallbackStatus::Format({ otherEntry });
+			const std::string singleHeading = FallbackStatus::Format({ ditherEntry });
+			const std::string multiHeading = FallbackStatus::Format({ otherEntry, ditherEntry });
+			const std::string clearedLine = "Fallbacks cleared";
+
+			// Unrelated fallbacks: 0 transitions.
+			const SoakCommon::LegLogScan unrelatedScan = SoakCommon::ScanLegLog({ unrelatedHeading, clearedLine }, 0);
+			Assert::AreEqual(0, unrelatedScan.exactTokens.ditherNeedFallbackTransitions,
+				L"unrelated fallback headings must record 0 dither-need transitions");
+
+			// Steady single engage (repeated without clearing): 1 transition.
+			const SoakCommon::LegLogScan steadyScan = SoakCommon::ScanLegLog({ singleHeading, multiHeading }, 0);
+			Assert::AreEqual(1, steadyScan.exactTokens.ditherNeedFallbackTransitions,
+				L"steady dither-need engagement across single and multi-entry headings must record 1 transition");
+
+			// Same-input negative control: 3 engage/clear flap cycles = 6 transitions.
+			const std::vector<std::string> flapLog = {
+				singleHeading,
+				clearedLine,
+				multiHeading,
+				unrelatedHeading,
+				singleHeading,
+				clearedLine,
+			};
+			const SoakCommon::LegLogScan flapScan = SoakCommon::ScanLegLog(flapLog, 0);
+			Assert::AreEqual(6, flapScan.exactTokens.ditherNeedFallbackTransitions,
+				L"3 engage/clear flap cycles must record 6 dither-need transitions");
+		}
+
+		// TD-14: Verify ComputeLegPresented requires real GPU progress when allowOccluded is true.
+		BEGIN_TEST_METHOD_ATTRIBUTE(ComputeLegPresentedRequiresRenderProgressWhenOccluded)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ComputeLegPresentedRequiresRenderProgressWhenOccluded)
+		{
+			// Direct live presentation passes regardless of occluded flag.
+			Assert::IsTrue(SoakCommon::ComputeLegPresented(true, false, 0, 0),
+				L"HasPresentedLiveFrame() == true must always report presented");
+			// Occluded positive control: GPU rendered frames and frames were submitted.
+			Assert::IsTrue(SoakCommon::ComputeLegPresented(false, true, 12, 120),
+				L"occluded leg with real GPU progress (seq=12, sent=120) must report presented");
+			// Same-flag broken-renderer negative controls: zero GPU seq or zero submitted frames must fail.
+			Assert::IsFalse(SoakCommon::ComputeLegPresented(false, true, 0, 120),
+				L"occluded leg with finalGpuSourceSeq == 0 must NOT report presented");
+			Assert::IsFalse(SoakCommon::ComputeLegPresented(false, true, 0, 0),
+				L"occluded leg with zero GPU progress and zero submitted frames must NOT report presented");
+			Assert::IsFalse(SoakCommon::ComputeLegPresented(false, true, 12, 0),
+				L"occluded leg with zero submitted frames must NOT report presented");
+			Assert::IsFalse(SoakCommon::ComputeLegPresented(false, false, 12, 120),
+				L"non-occluded leg with HasPresentedLiveFrame() == false must NOT report presented");
 		}
 	};
 }

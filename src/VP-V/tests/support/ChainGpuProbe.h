@@ -47,6 +47,14 @@
 
 namespace ChainGpuProbe
 {
+	struct ScopedAdaptiveRelease
+	{
+		AdaptiveDownscale::Module& module;
+		explicit ScopedAdaptiveRelease(AdaptiveDownscale::Module& m) : module(m) {}
+		~ScopedAdaptiveRelease() { module.Release(); }
+		ScopedAdaptiveRelease(const ScopedAdaptiveRelease&) = delete;
+		ScopedAdaptiveRelease& operator=(const ScopedAdaptiveRelease&) = delete;
+	};
 	// Integration 2026-10-17 (hunt 2 picture C, 09 L2): the chain's temporal sigma-delta
 	// clamps k to the permissible codes, so it never emits the reserved timing codes
 	// (10-bit 0-3 and 1020-1023) while the hook-only reference can. Chain-vs-reference
@@ -206,6 +214,7 @@ namespace ChainGpuProbe
 
 		Dejudder::MotionWarp warp(log, gpu);
 		AdaptiveDownscale::Module adaptive;
+		ScopedAdaptiveRelease adaptiveGuard(adaptive);
 		AdaptiveDownscale::Settings settings;   // defaults: the map on
 		OcclusionMask::Hook mask;
 		OutputEncodingRepair::Hook repair;
@@ -475,6 +484,7 @@ namespace ChainGpuProbe
 			matcherSettings = Refined(matcherSettings);
 		Dejudder::MotionWarp warp(log, gpu, matcherSettings);
 		AdaptiveDownscale::Module adaptive, reference;
+		ScopedAdaptiveRelease adaptiveGuard(adaptive), referenceGuard(reference);
 		AdaptiveDownscale::Settings settings;
 		OcclusionMask::Hook mask;
 		OutputEncodingRepair::Hook repair;
@@ -1228,6 +1238,7 @@ namespace ChainGpuProbe
 		};
 		Dejudder::MotionWarp warp(log, gpu);
 		AdaptiveDownscale::Module adaptive;
+		ScopedAdaptiveRelease adaptiveGuard(adaptive);
 		AdaptiveDownscale::Settings settings;
 		OcclusionMask::Hook mask;
 		OutputEncodingRepair::Hook repair;
@@ -1482,6 +1493,7 @@ namespace ChainGpuProbe
 		}
 		Dejudder::MotionWarp warp(log, gpu, comboSettings);
 		AdaptiveDownscale::Module adaptive, reference;
+		ScopedAdaptiveRelease adaptiveGuard(adaptive), referenceGuard(reference);
 		AdaptiveDownscale::Settings settings;
 		OcclusionMask::Hook mask;
 		OutputEncodingRepair::Hook repair;

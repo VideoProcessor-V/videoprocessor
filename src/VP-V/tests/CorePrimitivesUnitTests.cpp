@@ -21,6 +21,12 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <VP-V/core/VramUsers.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
 
 void FlushAtomicTempFile(const std::string& path);
 
@@ -210,6 +216,146 @@ namespace CorePrimitivesUnitTestsNs
 				if (o.owner == "rebase" && o.passes == 1 && o.ns == 15000ull)
 					foundRebase = true;
 			Assert::IsTrue(foundRebase, L"DispatchCallback must charge defaultOwner for unmatched step");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(SuppressThreadScopeIsolatesNestedWorkerMutationsFromRenderThreadAndSurvivesUnwind)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(SuppressThreadScopeIsolatesNestedWorkerMutationsFromRenderThreadAndSurvivesUnwind)
+		{
+			struct VramUsersResetGuard
+			{
+				VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+				~VramUsersResetGuard() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+			} vramGuard;
+
+			struct ScopedThreadJoin
+			{
+				std::thread t;
+				~ScopedThreadJoin() { if (t.joinable()) t.join(); }
+			};
+
+			auto& vr = VpSkeleton::VramUsers::Instance();
+			GpuAttribution::Registry reg;
+
+			const int renderOwner = 1;
+			const int workerOwner = 2;
+			const char* debandSteps[] = { "VideoProcessor deband" };
+
+			// Unsuppressed baseline (negative control): both registries record mutations.
+			const uint64_t ver0 = vr.Version();
+			vr.DeclareFixed(&renderOwner, VpSkeleton::kUserLibplacebo, 64ull * 1024ull);
+			Assert::IsTrue(vr.Version() > ver0, L"unsuppressed DeclareFixed must bump VramUsers version");
+			Assert::AreEqual<size_t>(1, vr.Take().users.size());
+			reg.Note(debandSteps, 1, "baseline deband", 5000ull, "deband");
+			reg.NoteExternalTime("baseline ext", "deband", 2000ull);
+			Assert::AreEqual(uint64_t(1), reg.Passes());
+			Assert::IsFalse(reg.Owners().empty());
+			Assert::AreEqual(uint64_t(7000), reg.Owners()[0].ns);
+
+			// Nested scopes + exception unwind from inner scope: suppression stays active in outer scope
+			// and blocks all 8 VramUsers mutators (including WithdrawAll on renderOwner) plus GpuAttribution.
+			{
+				VpSkeleton::VramUsers::SuppressThreadScope outerVram;
+				GpuAttribution::SuppressThreadScope outerAttr;
+				Assert::IsTrue(VpSkeleton::VramUsers::IsThreadSuppressed());
+				Assert::IsTrue(GpuAttribution::IsThreadSuppressed());
+
+				bool caught = false;
+				try
+				{
+					VpSkeleton::VramUsers::SuppressThreadScope innerVram;
+					GpuAttribution::SuppressThreadScope innerAttr;
+					throw std::runtime_error("sentinel unwind");
+				}
+				catch (const std::runtime_error&)
+				{
+					caught = true;
+				}
+				Assert::IsTrue(caught, L"sentinel exception must be caught");
+				Assert::IsTrue(VpSkeleton::VramUsers::IsThreadSuppressed(), L"outer VramUsers suppression must survive inner throw");
+				Assert::IsTrue(GpuAttribution::IsThreadSuppressed(), L"outer GpuAttribution suppression must survive inner throw");
+
+				const uint64_t verBeforeSuppressed = vr.Version();
+				VpSkeleton::VramUser customUser;
+				customUser.id = VpSkeleton::kUserEnhancers;
+				customUser.name = "suppressed_enhancers";
+				customUser.tier = VpSkeleton::Tier::T1;
+				customUser.levels = { 32ull * 1024ull, 0ull };
+				customUser.levelText = { nullptr, "off" };
+				vr.Declare(&workerOwner, customUser, 32ull * 1024ull);
+				vr.DeclareFixed(&workerOwner, VpSkeleton::kUserCapturePlanes, 16ull * 1024ull);
+				vr.DeclareStepped(&workerOwner, VpSkeleton::kUserCameraModel, 16ull * 1024ull, VpSkeleton::Tier::T1, "off");
+				vr.DeclareSteppedHeld(&workerOwner, VpSkeleton::kUserTemporalDetail, 16ull * 1024ull, VpSkeleton::Tier::T1, "off", 8ull * 1024ull);
+				vr.MarkActive(&workerOwner, VpSkeleton::kUserInterpolator, true);
+				vr.Release(&renderOwner, VpSkeleton::kUserLibplacebo);
+				vr.Withdraw(&renderOwner, VpSkeleton::kUserLibplacebo);
+				vr.WithdrawAll(&renderOwner);
+
+				reg.Note(debandSteps, 1, "suppressed pass", 99999ull, "deband");
+				reg.NoteExternalTime("suppressed ext", "deband", 88888ull);
+
+				Assert::AreEqual(verBeforeSuppressed, vr.Version(), L"all 8 suppressed VramUsers mutators must be no-ops");
+				const auto snap = vr.Take();
+				Assert::AreEqual<size_t>(1, snap.users.size(), L"suppressed WithdrawAll must not erase renderOwner");
+				Assert::AreEqual(uint16_t(VpSkeleton::kUserLibplacebo), snap.users[0].id);
+				Assert::AreEqual(uint64_t(1), reg.Passes(), L"suppressed GpuAttribution::Note must be a no-op");
+				Assert::AreEqual(uint64_t(7000), reg.Owners()[0].ns, L"suppressed NoteExternalTime must be a no-op");
+			}
+
+			Assert::IsFalse(VpSkeleton::VramUsers::IsThreadSuppressed(), L"outer scope exit must restore VramUsers depth to 0");
+			Assert::IsFalse(GpuAttribution::IsThreadSuppressed(), L"outer scope exit must restore GpuAttribution depth to 0");
+
+			// Barrier-synchronized 2-thread isolation: worker 100% suppressed while main thread records 100%.
+			std::mutex mu;
+			std::condition_variable cv;
+			bool workerReady = false;
+			bool mainDone = false;
+			bool workerSawSuppressed = false;
+			{
+				ScopedThreadJoin worker;
+				worker.t = std::thread([&] {
+					VpSkeleton::VramUsers::SuppressThreadScope wv;
+					GpuAttribution::SuppressThreadScope wa;
+					workerSawSuppressed = VpSkeleton::VramUsers::IsThreadSuppressed() && GpuAttribution::IsThreadSuppressed();
+					{
+						std::lock_guard<std::mutex> lk(mu);
+						workerReady = true;
+					}
+					cv.notify_all();
+					for (int i = 0; i < 20; ++i)
+					{
+						vr.DeclareFixed(&workerOwner, VpSkeleton::kUserCapturePlanes, 4096ull);
+						vr.WithdrawAll(&renderOwner);
+						reg.Note(debandSteps, 1, "worker suppressed", 12345ull, "deband");
+						reg.NoteExternalTime("worker ext", "deband", 12345ull);
+					}
+					std::unique_lock<std::mutex> lk(mu);
+					cv.wait(lk, [&] { return mainDone; });
+				});
+
+				{
+					std::unique_lock<std::mutex> lk(mu);
+					Assert::IsTrue(cv.wait_for(lk, std::chrono::seconds(5), [&] { return workerReady; }));
+				}
+
+				Assert::IsFalse(VpSkeleton::VramUsers::IsThreadSuppressed(), L"worker suppression must not leak to main thread");
+				Assert::IsFalse(GpuAttribution::IsThreadSuppressed(), L"worker attribution suppression must not leak to main thread");
+				vr.DeclareFixed(&renderOwner, VpSkeleton::kUserRenderAhead, 128ull * 1024ull);
+				reg.Note(debandSteps, 1, "main unsuppressed", 3000ull, "deband");
+				reg.NoteExternalTime("main ext", "deband", 1000ull);
+				{
+					std::lock_guard<std::mutex> lk(mu);
+					mainDone = true;
+				}
+				cv.notify_all();
+			}
+
+			Assert::IsTrue(workerSawSuppressed);
+			const auto finalSnap = vr.Take();
+			Assert::AreEqual<size_t>(2, finalSnap.users.size(), L"main thread declarations must both survive concurrent suppressed worker");
+			Assert::AreEqual(uint64_t(2), reg.Passes());
+			Assert::AreEqual(uint64_t(11000), reg.Owners()[0].ns);
 		}
 	};
 }

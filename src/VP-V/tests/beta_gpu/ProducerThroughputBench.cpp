@@ -73,6 +73,20 @@ namespace ProducerThroughput
 		return out;
 	}
 
+	inline std::string DefaultBenchOutDir()
+	{
+		char tmp[MAX_PATH] = {};
+		const DWORD n = GetTempPathA(MAX_PATH, tmp);
+		if (n > 0 && n < MAX_PATH)
+		{
+			std::string dir(tmp, n);
+			while (dir.size() > 1 && (dir.back() == '\\' || dir.back() == '/'))
+				dir.pop_back();
+			return dir;
+		}
+		return ".";
+	}
+
 	struct ScopedTimerPeriod
 	{
 		UINT periodMs = 0;
@@ -582,16 +596,18 @@ public:
 				Env("VP_PT_BENCH", "") == "1" || HardwarePrerequisites::BenchOptedIn(),
 				"the producer throughput bench is opt-in: set VP_PT_BENCH=1 (or VP_TEST_BENCH=1); nothing run"))
 			return;
-		const std::string outDir = Env("VP_PT_BENCH_OUT", ".");
+		const std::string defaultOutDir = DefaultBenchOutDir();
+		const std::string outDir = Env("VP_PT_BENCH_OUT", defaultOutDir.c_str());
 		const std::string part = Env("VP_PT_BENCH_PART", "ALL");
 		const double seconds = std::atof(Env("VP_PT_BENCH_SECONDS", "5").c_str());
 		CComPtr<ID3D11Device> device;
 		std::string adapter;
-		if (!NvidiaDevice(device, adapter))
-		{
-			Logger::WriteMessage("ProducerThroughputBench: no NVIDIA adapter; nothing run.\n");
-			Assert::Fail(L"no NVIDIA D3D11 adapter");
-		}
+		if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Gpu,
+				"ProducerThroughputBench::ProducerThroughputBefore",
+				NvidiaDevice(device, adapter),
+				"no NVIDIA D3D11 adapter"))
+			return;
 		ScopedTimerPeriod timerPeriod(1);
 		std::map<std::string, Canvas> canvases;
 		canvases["4K"] = MakeCanvas(3840, 2160);

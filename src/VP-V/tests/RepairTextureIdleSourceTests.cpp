@@ -26,22 +26,67 @@ namespace RepairTextureIdleSourceTestsNs
 {
 	std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
-	// Code without // comments (enough for these headers: no "//" inside their string literals).
-	std::string StripLineComments(const std::string& text)
+	// TD-33: Strip // line comments, /* ... */ block comments, quoted strings/chars, and C++ raw strings.
+	std::string StripCommentsAndStrings(const std::string& text)
 	{
 		std::string out;
-		size_t at = 0;
-		while (at < text.size())
+		out.reserve(text.size());
+		size_t i = 0;
+		const size_t n = text.size();
+		while (i < n)
 		{
-			const size_t eol = text.find('\n', at);
-			const size_t end = eol == std::string::npos ? text.size() : eol;
-			std::string line = text.substr(at, end - at);
-			const size_t slashes = line.find("//");
-			if (slashes != std::string::npos)
-				line.resize(slashes);
-			out += line;
-			out += '\n';
-			at = end + 1;
+			// Line comment
+			if (i + 1 < n && text[i] == '/' && text[i + 1] == '/')
+			{
+				i += 2;
+				while (i < n && text[i] != '\n') ++i;
+				continue;
+			}
+			// Block comment
+			if (i + 1 < n && text[i] == '/' && text[i + 1] == '*')
+			{
+				i += 2;
+				while (i + 1 < n && !(text[i] == '*' && text[i + 1] == '/'))
+				{
+					if (text[i] == '\n') out += '\n';
+					++i;
+				}
+				if (i + 1 < n) i += 2;
+				out += ' ';
+				continue;
+			}
+			// Raw string literal: R"delim(...)delim"
+			if (i + 1 < n && text[i] == 'R' && text[i + 1] == '"')
+			{
+				const size_t paren = text.find('(', i + 2);
+				if (paren != std::string::npos && paren - (i + 2) <= 16)
+				{
+					const std::string delim = text.substr(i + 2, paren - (i + 2));
+					const std::string endTok = ")" + delim + "\"";
+					const size_t close = text.find(endTok, paren + 1);
+					if (close != std::string::npos)
+					{
+						out += "\"\"";
+						i = close + endTok.size();
+						continue;
+					}
+				}
+			}
+			// Quoted string or character literal
+			if (text[i] == '"' || text[i] == '\'')
+			{
+				const char q = text[i++];
+				out += q;
+				while (i < n && text[i] != q)
+				{
+					if (text[i] == '\\' && i + 1 < n) i += 2;
+					else ++i;
+				}
+				if (i < n) ++i;
+				out += q;
+				continue;
+			}
+			out += text[i++];
 		}
 		return out;
 	}
@@ -71,7 +116,7 @@ namespace RepairTextureIdleSourceTestsNs
 	std::vector<std::string> ReleaserMembers(const std::string& source)
 	{
 		std::vector<std::string> names;
-		const std::string code = StripLineComments(source);
+		const std::string code = StripCommentsAndStrings(source);
 		const std::regex decl(R"(FeatureTextureIdle::Releaser\s+([A-Za-z_][^;(]*);)");
 		for (std::sregex_iterator it(code.begin(), code.end(), decl), end; it != end; ++it)
 		{
@@ -103,21 +148,24 @@ namespace RepairTextureIdleSourceTestsNs
 	{
 		const char* name;
 		std::vector<const char*> phrases;
-		const char* hostMember;   // nullptr: wired when moduleHeader declares a Releaser member
-		const char* moduleHeader;
+		const char* hostMember;   // nullptr: wired when every moduleHeader declares a Releaser member AND invokes .Note(
+		std::vector<const char*> moduleHeaders;
 	};
 
 	const std::vector<Feature>& Features()
 	{
 		static const std::vector<Feature> features = {
-			{ "ExtendedRange", { "extendedrange", "extended range" }, "extendedRangeIdle", nullptr },
-			{ "debander", { "debander", "deband" }, "debanderIdle", nullptr },
-			{ "detail pulse", { "detailpulse", "detail pulse" }, "detailPulseIdle", nullptr },
-			{ "texture restore", { "texturerestore", "texture restore" }, "textureRestoreIdle", nullptr },
-			{ "CrossfadeMix", { "crossfademix", "crossfade" }, nullptr, "src\\VP-V\\modules\\repair\\texture_restore\\CrossfadeMix.h" },
-			{ "AdaptiveDownscale", { "adaptivedownscale", "adaptive downscale" }, nullptr, "src\\VP-V\\modules\\scaling\\output\\AdaptiveDownscale.h" },
-			{ "re-base", { "re base", "rebase" }, nullptr, "src\\VP-V\\modules\\scaling\\rebase\\SourceRebase.h" },
-			{ "temporal detail", { "tdv2", "temporal detail" }, nullptr, "src\\VP-V\\modules\\repair\\temporal_detail\\v2\\TdV2Gpu.h" },
+			{ "ExtendedRange", { "extendedrange", "extended range" }, "extendedRangeIdle", {} },
+			{ "debander", { "debander", "deband" }, "debanderIdle", {} },
+			{ "detail pulse", { "detailpulse", "detail pulse" }, "detailPulseIdle", {} },
+			{ "texture restore", { "texturerestore", "texture restore" }, "textureRestoreIdle", {} },
+			{ "CrossfadeMix", { "crossfademix", "crossfade" }, nullptr, { "src\\VP-V\\modules\\repair\\texture_restore\\CrossfadeMix.h" } },
+			{ "AdaptiveDownscale", { "adaptivedownscale", "adaptive downscale" }, nullptr, { "src\\VP-V\\modules\\scaling\\output\\AdaptiveDownscale.h" } },
+			{ "re-base", { "re base", "rebase" }, nullptr, { "src\\VP-V\\modules\\scaling\\rebase\\SourceRebase.h" } },
+			{ "temporal detail", { "tdv2", "temporal detail" }, nullptr, {
+				"src\\VP-V\\modules\\repair\\temporal_detail\\v2\\TdV2Gpu.h",
+				"src\\VP-V\\modules\\repair\\temporal_detail\\v2\\TdV2ChromaGpu.h",
+				"src\\VP-V\\modules\\repair\\temporal_detail\\v2\\TdV2GpuLateCarry.h" } },
 		};
 		return features;
 	}
@@ -168,11 +216,22 @@ namespace RepairTextureIdleSourceTestsNs
 			while (end != std::string::npos && end + 1 < text.size() && text[end + 1] != ' ')
 				end = text.find_first_of(".;", end + 1);
 			const std::string sentence = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-			if (!Negated(sentence))
-				for (const Feature& f : Features())
-					for (const char* phrase : f.phrases)
-						if (NamesAtWordStart(sentence, phrase) && !Contains(claimed, f.name))
-							claimed.push_back(f.name);
+			// TD-33: Scope Negated() to sub-clauses (; , ( )) so contrasting clauses like
+			// "CrossfadeMix is wired through its own releaser, not a VpvHostState member" do not falsely negate CrossfadeMix.
+			size_t clauseAt = 0;
+			while (clauseAt <= sentence.size())
+			{
+				const size_t clauseEnd = sentence.find_first_of(";,()", clauseAt);
+				const std::string clause = sentence.substr(clauseAt, clauseEnd == std::string::npos ? std::string::npos : clauseEnd - clauseAt);
+				if (!Negated(clause))
+					for (const Feature& f : Features())
+						for (const char* phrase : f.phrases)
+							if (NamesAtWordStart(clause, phrase) && !Contains(claimed, f.name))
+								claimed.push_back(f.name);
+				if (clauseEnd == std::string::npos)
+					break;
+				clauseAt = clauseEnd + 1;
+			}
 			if (end == std::string::npos)
 				break;
 			at = end + 1;
@@ -204,7 +263,7 @@ namespace RepairTextureIdleSourceTestsNs
 			const bool testFile = name.size() > 9 && name.compare(name.size() - 9, 9, "Tests.cpp") == 0;
 			if ((ext != ".h" && ext != ".inl" && ext != ".cpp") || testFile)
 				continue;
-			const std::string code = StripLineComments(SettingsTestSupport::ReadFile(path));
+			const std::string code = StripCommentsAndStrings(SettingsTestSupport::ReadFile(path));
 			uses += static_cast<size_t>(std::distance(std::sregex_iterator(code.begin(), code.end(), word), std::sregex_iterator()));
 		} while (FindNextFileA(h, &fd));
 		FindClose(h);
@@ -232,8 +291,46 @@ namespace RepairTextureIdleSourceTestsNs
 				if (Contains(hostMembers, f.hostMember) && ProductionUses(f.hostMember) >= 2)
 					wired.push_back(f.name);
 			}
-			else if (!ReleaserMembers(SettingsTestSupport::ReadFile(root + f.moduleHeader)).empty())
-				wired.push_back(f.name);
+			else if (!f.moduleHeaders.empty())
+			{
+				bool allWired = true;
+				for (const char* hdr : f.moduleHeaders)
+				{
+					const std::string hdrText = SettingsTestSupport::ReadFile(root + hdr);
+					const std::vector<std::string> hdrMembers = ReleaserMembers(hdrText);
+					if (hdrMembers.empty())
+					{
+						allWired = false;
+						break;
+					}
+					std::string combinedCode = StripCommentsAndStrings(hdrText);
+					std::string siblingCpp = root + hdr;
+					if (siblingCpp.size() > 2 && siblingCpp.compare(siblingCpp.size() - 2, 2, ".h") == 0)
+					{
+						siblingCpp.replace(siblingCpp.size() - 2, 2, ".cpp");
+						const std::string cppText = SettingsTestSupport::ReadFile(siblingCpp);
+						if (!cppText.empty())
+							combinedCode += "\n" + StripCommentsAndStrings(cppText);
+					}
+					bool hasNoteCall = false;
+					for (const std::string& m : hdrMembers)
+					{
+						const std::regex noteRx("\\b" + m + "\\s*\\.\\s*Note\\s*\\(");
+						if (std::regex_search(combinedCode, noteRx))
+						{
+							hasNoteCall = true;
+							break;
+						}
+					}
+					if (!hasNoteCall)
+					{
+						allWired = false;
+						break;
+					}
+				}
+				if (allWired)
+					wired.push_back(f.name);
+			}
 		}
 		return wired;
 	}
@@ -311,8 +408,18 @@ namespace RepairTextureIdleSourceTestsNs
 			const std::vector<std::string> unwired = Unwired(claimed, wired);
 			Logger::WriteMessage(("claimed: " + Join(claimed) + "\nwired: " + Join(wired) + "\nunwired claims: " + Join(unwired) + "\n").c_str());
 			Assert::IsTrue(unwired.empty(), Wide("the comment claims unwired features: " + Join(unwired)).c_str());
-			// The comment lists what the host wires: each host Releaser feature is named.
-			for (const char* f : { "ExtendedRange", "debander", "detail pulse", "texture restore" })
+			// TD-33 negative controls: block comments & strings do not count as code; contrasting sub-clause preserves claim.
+			Assert::IsTrue(ReleaserMembers("/* FeatureTextureIdle::Releaser blockCommented_; */\n").empty(),
+				L"TD-33 negative control: block-commented Releaser declaration must be ignored");
+			Assert::IsTrue(StripCommentsAndStrings("/* idleReleaser_.Note(a, b, c, d); */ const char* s = \"idleReleaser_.Note(\";").find("Note(") == std::string::npos,
+				L"TD-33 negative control: block-commented or string-literal .Note( must be stripped");
+			Assert::IsTrue(Contains(Claimed("CrossfadeMix is wired through its own releaser, not a VpvHostState member."), "CrossfadeMix"),
+				L"TD-33 control: contrasting sub-clause must not negate CrossfadeMix");
+
+			// TD-33: Full set equality claimed == wired (no wired feature omitted from FeatureTextureIdle.h comment).
+			const std::vector<std::string> omitted = Unwired(wired, claimed);
+			Assert::IsTrue(omitted.empty(), Wide("TD-33: FeatureTextureIdle.h comment omits wired features: " + Join(omitted)).c_str());
+			for (const char* f : { "ExtendedRange", "debander", "detail pulse", "texture restore", "CrossfadeMix", "temporal detail" })
 				Assert::IsTrue(Contains(claimed, f), (L"the comment names the wired feature: " + Wide(f)).c_str());
 		}
 	};

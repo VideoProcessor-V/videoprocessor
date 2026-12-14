@@ -98,6 +98,12 @@ namespace SkeletonModuleTestsNs
 		return false;
 	}
 
+	struct ScopedVramUsersReset
+	{
+		ScopedVramUsersReset() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+		~ScopedVramUsersReset() { VpSkeleton::VramUsers::Instance().ResetForTesting(); }
+	};
+
 	// A configuration file in the temp directory, read fresh by the injected loader.
 	struct TempCfg
 	{
@@ -651,7 +657,13 @@ namespace SkeletonModuleTestsNs
 
 			// Negative control (no AfterPresent): the kept set lives until the next Begin drops it.
 			// P2-02: when lane is off, OnAfterPresent still calls SourcePlanes::EndSlot so stale pl_tex pointers never survive idle/pause.
+			struct ScopedForgetPlanes
+			{
+				const void* h;
+				~ScopedForgetPlanes() { Vpv::Capture::SourcePlanes::Forget(h); }
+			};
 			Rig off(Lane("off"));
+			ScopedForgetPlanes offForget{ off.Host() };
 			off.Life(RE::Lifecycle::GpuCreated);
 			off.Life(RE::Lifecycle::SettingsApplied);
 			Vpv::Capture::SourcePlanesModule offPlanes;
@@ -671,6 +683,7 @@ namespace SkeletonModuleTestsNs
 
 			// Lane on: the skeleton's AfterPresent fires the spare slot and ends it -> the kept set is dropped there.
 			Rig rig(Lane("on"));
+			ScopedForgetPlanes rigForget{ rig.Host() };
 			rig.ResyncApply("on");
 			rig.Life(RE::Lifecycle::GpuCreated);
 			Assert::IsTrue(rig.sk.Active(rig.Host()), L"lane on");
@@ -1188,10 +1201,28 @@ namespace SkeletonModuleTestsNs
 			std::atomic<bool> go{ false };
 			std::atomic<int> bad{ 0 };
 			auto spin = [&go]() { while (!go.load()) { std::this_thread::yield(); } };
-			std::thread a([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishRenderAhead(double(i % 9)); });
-			std::thread b([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishLaneLead(double(i % 200)); });
-			std::thread c([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishLookAheadWalk(double(i % 90)); });
-			std::thread r([&]() {
+			std::thread a, b, c, r;
+			struct JoinGuard
+			{
+				std::atomic<bool>& go;
+				std::thread& a;
+				std::thread& b;
+				std::thread& c;
+				std::thread& r;
+				void ReleaseAndJoin()
+				{
+					go.store(true);
+					if (a.joinable()) a.join();
+					if (b.joinable()) b.join();
+					if (c.joinable()) c.join();
+					if (r.joinable()) r.join();
+				}
+				~JoinGuard() { ReleaseAndJoin(); }
+			} joinGuard{ go, a, b, c, r };
+			a = std::thread([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishRenderAhead(double(i % 9)); });
+			b = std::thread([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishLaneLead(double(i % 200)); });
+			c = std::thread([&]() { spin(); for (int i = 0; i < kIter; ++i) sk.PublishLookAheadWalk(double(i % 90)); });
+			r = std::thread([&]() {
 				spin();
 				uint8_t seen = 0;
 				for (int i = 0; i < kIter * 2; ++i)
@@ -1204,8 +1235,7 @@ namespace SkeletonModuleTestsNs
 						++bad;   // a value outside its own feed's domain: another feed's value landed in it
 				}
 			});
-			go = true;
-			a.join(); b.join(); c.join(); r.join();
+			joinGuard.ReleaseAndJoin();
 			Assert::AreEqual(0, bad.load());
 			const SkeletonModule::QueueShape q = sk.CurrentQueue();
 			Assert::AreEqual(int(SkeletonModule::QueueShape::kAll), int(q.wired));
@@ -1396,8 +1426,8 @@ namespace SkeletonModuleTestsNs
 		{
 			// MV7: the users outside the product catalog reach the skeleton's tier plan as the governor's own usage, are listed in the
 			// Ctrl+Alt+D ledger, and an active module that declared nothing is a visible Fallbacks entry (skeleton_vram_users).
+			ScopedVramUsersReset vramResetGuard;
 			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
 			int engineOwner = 0, cameraOwner = 0;
 			registry.DeclareFixed(&engineOwner, VpSkeleton::kUserNvofProducer, 200ull * 1024ull * 1024ull);
 			registry.MarkActive(&cameraOwner, VpSkeleton::kUserCameraModel, true);   // active, but nothing declared
@@ -2581,14 +2611,30 @@ namespace SkeletonModuleTestsNs
 				WalkP4(rig, uint64_t(s) + 1);
 				std::atomic<bool> go{ false };
 				Vpv::Skeleton::SceneAnswer other;
-				std::thread t([&] {
+				std::thread t;
+				struct JoinGuard
+				{
+					std::atomic<bool>& go;
+					std::thread& t;
+					void Join()
+					{
+						if (t.joinable())
+							t.join();
+					}
+					~JoinGuard()
+					{
+						go.store(true);
+						Join();
+					}
+				} joinGuard{ go, t };
+				t = std::thread([&] {
 					while (!go.load())
 						std::this_thread::yield();
 					other = rig.sk.SceneOf(rig.Host(), uint64_t(s));
 				});
-				go = true;
+				go.store(true);
 				const Vpv::Skeleton::SceneAnswer render = rig.sk.SceneOf(rig.Host(), uint64_t(s) + 1);
-				t.join();
+				joinGuard.Join();
 				Assert::IsTrue(render.known, (L"iteration " + std::to_wstring(i) + L": the render thread's ask is answered").c_str());
 				FrameAnalysis::Scene group;
 				if (!store.PeekScene(uint64_t(s), group))
@@ -3037,8 +3083,8 @@ namespace SkeletonModuleTestsNs
 		{
 			// Fix 9: the plan sheds a stepped user but its module has not freed the texture. The bytes it still holds above its grant are planned as transient
 			// until the module Withdraws, so the products are not granted occupied memory; the pending figure follows the real free, never the plan.
+			ScopedVramUsersReset vramResetGuard;
 			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
 			const uint64_t mb = 1024ull * 1024ull;
 			VpSkeleton::VramUser u;
 			u.id = VpSkeleton::kUserBasicChroma;
@@ -3113,14 +3159,30 @@ namespace SkeletonModuleTestsNs
 			slots.SetAux(&a, &aAux);
 			std::atomic<bool> go{ false };
 			std::atomic<int> violations{ 0 };
-			std::thread reader([&] {
+			std::thread reader, writer;
+			struct JoinGuard
+			{
+				std::atomic<bool>& go;
+				std::thread& reader;
+				std::thread& writer;
+				void ReleaseAndJoin()
+				{
+					go.store(true);
+					if (reader.joinable())
+						reader.join();
+					if (writer.joinable())
+						writer.join();
+				}
+				~JoinGuard() { ReleaseAndJoin(); }
+			} joinGuard{ go, reader, writer };
+			reader = std::thread([&] {
 				while (!go.load())
 					std::this_thread::yield();
 				for (int i = 0; i < kIterations; ++i)
 					if (slots.Aux(&a) == static_cast<void*>(&bAux))
 						violations.fetch_add(1);
 			});
-			std::thread writer([&] {
+			writer = std::thread([&] {
 				while (!go.load())
 					std::this_thread::yield();
 				for (int i = 0; i < kIterations; ++i)
@@ -3133,9 +3195,7 @@ namespace SkeletonModuleTestsNs
 					slots.SetAux(&a, &aAux);
 				}
 			});
-			go = true;
-			reader.join();
-			writer.join();
+			joinGuard.ReleaseAndJoin();
 			Assert::AreEqual(0, violations.load(), L"A's aux was never B's");
 		}
 
@@ -3144,8 +3204,7 @@ namespace SkeletonModuleTestsNs
 		// (rate-limited like the declared VRAM users), so the lane's memo is granted from the same ledger instead of declining for ever.
 		TEST_METHOD(ALaneBoundMemoGrantFollowsARaisedNeed)
 		{
-			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
+			ScopedVramUsersReset vramResetGuard;
 			const uint64_t mb = 1024ull * 1024ull;
 			{
 				Rig rig(Lane("on"));
@@ -3183,14 +3242,12 @@ namespace SkeletonModuleTestsNs
 				Assert::IsTrue(rig.sk.LaneOf(rig.Host())->UsersReplans() >= 1u || rig.sk.LaneOf(rig.Host())->PlanMovedRebuilds() >= 1u,
 					L"the grant moved through the lane's re-plan");
 			}
-			registry.ResetForTesting();
 		}
 
 		// GF-P2b S10 (module level): a lane-bound memo's grant is the memo's own entry (kUserSkeletonMemo) of the lane's current users plan.
 		TEST_METHOD(TheLaneBoundMemoGrantIsTheMemosOwnEntryOfTheUsersPlan)
 		{
-			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
+			ScopedVramUsersReset vramResetGuard;
 			const uint64_t mb = 1024ull * 1024ull;
 			{
 				Rig rig(Lane("on"));
@@ -3225,7 +3282,6 @@ namespace SkeletonModuleTestsNs
 				Assert::IsNotNull(u, L"the memo's own entry is in the lane's users plan");
 				Assert::AreEqual(uint64_t(u->bytes), uint64_t(fm.memo->GpuBudget()), L"the memo's grant is that entry's bytes");
 			}
-			registry.ResetForTesting();
 		}
 
 		// A GpuCreated with a fake render device: a zero-filled pl_gpu_t (log null), never used for a texture or a pass. With the lane on,
@@ -3244,8 +3300,7 @@ namespace SkeletonModuleTestsNs
 		// NotPlannedAhead.
 		TEST_METHOD(ALaneSwitchedOnAfterANoLaneMemoReplacesItsAheadPlan)
 		{
-			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
+			ScopedVramUsersReset vramResetGuard;
 			const uint64_t mb = 1024ull * 1024ull;
 			{
 				Rig rig(Lane("off"));
@@ -3302,7 +3357,6 @@ namespace SkeletonModuleTestsNs
 				const VpSkeleton::AcquireResult r = memo->Acquire(VpSkeleton::kP10GrainSplit, uint64_t(s - 1) + 1u, VpSkeleton::AcquireForm::Gpu);
 				Assert::IsTrue(r.cause != VpSkeleton::AcquireCause::NotPlannedAhead, L"the no-lane plan did not survive the lane's Configure");
 			}
-			registry.ResetForTesting();
 		}
 
 		// A non-view GPU owner fill (P10) registered after the lane bound, and the cause an Acquire of it gives at frame seq (render thread).
@@ -6191,9 +6245,9 @@ namespace SkeletonModuleTestsNs
 		// Frames 1..6 stay inside the early-refresh window, so the configure count on the status is current after each frame.
 		TEST_METHOD(AShedUserStillAboveItsGrantIsHeldAtItsLevelWithOneReplan)
 		{
+			ScopedVramUsersReset vramResetGuard;
 			const int64_t frames = 6;
 			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
 			uint64_t baseline = 0;
 			{
 				Rig rig(Lane("on"));
@@ -6235,8 +6289,8 @@ namespace SkeletonModuleTestsNs
 		// Passes on the base (no hold there) and must keep passing with the hold.
 		TEST_METHOD(AGenuineNewShortfallStillShedsAUserThatHoldsOnlyItsGrant)
 		{
+			ScopedVramUsersReset vramResetGuard;
 			VpSkeleton::VramUsers& registry = VpSkeleton::VramUsers::Instance();
-			registry.ResetForTesting();
 			int owner = 0, newcomer = 0;
 			registry.Declare(&owner, SteppedUser(), 150 * kMiB);
 			{
@@ -6944,6 +6998,27 @@ namespace SkeletonModuleTestsNs
 			VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(rig.Host());
 		}
 
+		struct ScopedCodingSummaryClear
+		{
+			const void* host = nullptr;
+			explicit ScopedCodingSummaryClear(const void* h) : host(h)
+			{
+				if (host != nullptr)
+				{
+					VpUnit::CodingEvidence::SummaryRegistry::Instance().SetActive(host, false);
+					VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(host);
+				}
+			}
+			~ScopedCodingSummaryClear()
+			{
+				if (host != nullptr)
+				{
+					VpUnit::CodingEvidence::SummaryRegistry::Instance().SetActive(host, false);
+					VpUnit::CodingEvidence::SummaryRegistry::Instance().ClearHost(host);
+				}
+			}
+		};
+
 		// A one-frame-short queue gives the P15 node a lead below the full one (avail = queue - 1 = 1 keeps P15; queue = 1 would have avail = 0 and substitute P15c): its jobs reduce the lead and the entry is on the module's
 		// Fallbacks list. Negative control: a queue deep enough for the full lead (kMaxLeadFrames) runs the same jobs and shows no entry.
 		TEST_METHOD(AShortQueueP15LeadReductionIsOnTheFallbackList)
@@ -6954,6 +7029,7 @@ namespace SkeletonModuleTestsNs
 			{
 				std::vector<GatedP15*> made;
 				Rig rig(Lane("on"));
+				ScopedCodingSummaryClear summaryGuard(rig.Host());
 				rig.sk.SetQualityPatternProducerFactory(Gated(made));
 				int owner = 0;
 				Start(rig, true, queue, &owner);
@@ -6980,6 +7056,7 @@ namespace SkeletonModuleTestsNs
 			// Negative control: without a reader of P15 there is no P15 node and no job, so the list has no entry (the TD-off identity).
 			std::vector<GatedP15*> made;
 			Rig rig(Lane("on"));
+			ScopedCodingSummaryClear negSummaryGuard(rig.Host());
 			rig.sk.SetQualityPatternProducerFactory(Gated(made));
 			Start(rig, false, size_t(full), nullptr);
 			const std::shared_ptr<VpSkeleton::LaneState> st = rig.sk.LaneOf(rig.Host())->State();
@@ -7289,6 +7366,8 @@ namespace SkeletonModuleTestsNs
 			rig.Frame(1);
 			rig.Frame(2);
 
+			// TD-25: dummyLumaTex must outlive forgetGuard so ~ForgetPlanes() purges SourcePlanes first.
+			pl_tex_t dummyLumaTex{};
 			struct ForgetPlanes
 			{
 				const void* h;
@@ -7344,7 +7423,6 @@ namespace SkeletonModuleTestsNs
 			(void)memo->ReplaceOwnerFill(VpSkeleton::kP11RegionBlockStats, VpSkeleton::AcquireForm::Cpu, "input/source_analysis/regions", f11);
 
 			// Offer letterboxed SourcePlaneSet for sampleSeq = 2 (acquired by kFocusMap at seq = 3).
-			pl_tex_t dummyLumaTex{};
 			dummyLumaTex.params.w = w;
 			dummyLumaTex.params.h = h;
 			Vpv::Capture::SourcePlaneSet croppedSet{};

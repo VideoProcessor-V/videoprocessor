@@ -42,6 +42,55 @@ namespace NetRunnerTestsNs
 		return s;
 	}
 
+	// Move-only RAII wrappers for libplacebo textures and PlNetRunner teardown (TD-02).
+	struct ScopedNetTex
+	{
+		pl_gpu gpu = nullptr;
+		pl_tex tex = nullptr;
+		ScopedNetTex() = default;
+		ScopedNetTex(pl_gpu g_, pl_tex t_ = nullptr) : gpu(g_), tex(t_) {}
+		ScopedNetTex(ScopedNetTex&& o) noexcept : gpu(o.gpu), tex(o.tex) { o.gpu = nullptr; o.tex = nullptr; }
+		ScopedNetTex& operator=(ScopedNetTex&& o) noexcept
+		{
+			if (this != &o) { Reset(); gpu = o.gpu; tex = o.tex; o.gpu = nullptr; o.tex = nullptr; }
+			return *this;
+		}
+		ScopedNetTex(const ScopedNetTex&) = delete;
+		ScopedNetTex& operator=(const ScopedNetTex&) = delete;
+		void Reset(pl_tex next = nullptr)
+		{
+			if (gpu && tex) pl_tex_destroy(gpu, &tex);
+			tex = next;
+		}
+		~ScopedNetTex() { Reset(); }
+	};
+
+	struct ScopedNetTexList
+	{
+		pl_gpu gpu = nullptr;
+		std::vector<pl_tex> texes;
+		ScopedNetTexList() = default;
+		explicit ScopedNetTexList(pl_gpu g_) : gpu(g_) {}
+		ScopedNetTexList(ScopedNetTexList&& o) noexcept : gpu(o.gpu), texes(std::move(o.texes)) { o.gpu = nullptr; }
+		ScopedNetTexList& operator=(ScopedNetTexList&& o) noexcept
+		{
+			if (this != &o) { Reset(); gpu = o.gpu; texes = std::move(o.texes); o.gpu = nullptr; }
+			return *this;
+		}
+		ScopedNetTexList(const ScopedNetTexList&) = delete;
+		ScopedNetTexList& operator=(const ScopedNetTexList&) = delete;
+		pl_tex Add(pl_tex t) { texes.push_back(t); return t; }
+		void Reset()
+		{
+			for (pl_tex& t : texes)
+				if (gpu && t) pl_tex_destroy(gpu, &t);
+			texes.clear();
+		}
+		~ScopedNetTexList() { Reset(); }
+	};
+
+	struct ScopedRunner { PlNetRunner& r; ~ScopedRunner() { r.Release(); } };
+
 	// A headless libplacebo device for the net tests.
 	struct NetGpu
 	{
@@ -133,11 +182,11 @@ namespace NetRunnerTestsNs
 			rp.format = tex->params.format;
 			rp.host_readable = true;
 			rp.blit_dst = true;
-			pl_tex readable = pl_tex_create(gpu, &rp);
-			Assert::IsNotNull(readable, L"readback texture");
+			ScopedNetTex readable(gpu, pl_tex_create(gpu, &rp));
+			Assert::IsNotNull(readable.tex, L"readback texture");
 			pl_tex_blit_params bp{};
 			bp.src = tex;
-			bp.dst = readable;
+			bp.dst = readable.tex;
 			pl_tex_blit(gpu, &bp);
 			// The HOST layout decides the decoding: D3D11 "r16f"/"rgba16f" are emulated (R16_FLOAT on the
 			// GPU, fp32 on the host), so component_depth (16) must not be used here (fix/net-fp16-gate).
@@ -147,10 +196,9 @@ namespace NetRunnerTestsNs
 			Assert::AreEqual(static_cast<size_t>(comps) * hostBits / 8, f->texel_size, W(std::string("texel size of ") + f->name).c_str());
 			std::vector<uint8_t> raw(static_cast<size_t>(w) * h * f->texel_size);
 			pl_tex_transfer_params d{};
-			d.tex = readable;
+			d.tex = readable.tex;
 			d.ptr = raw.data();
 			Assert::IsTrue(pl_tex_download(gpu, &d));
-			pl_tex_destroy(gpu, &readable);
 			return DecodeHostTexels(raw.data(), w, h, comps, hostBits);
 		}
 
@@ -284,12 +332,15 @@ namespace NetRunnerTestsNs
 	TEST_CLASS(PlNetRunnerGpuTests)
 	{
 	public:
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuRunsTheSyntheticNetLikeTheCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuRunsTheSyntheticNetLikeTheCpu)
 		{
 			NetGpu g;
 			const NetPackage pkg = SyntheticPackage();
 			CpuTexture in = SyntheticPlane(37, 21);
-			pl_tex tin = g.Upload(in);
+			ScopedNetTex tin(g.gpu, g.Upload(in));
 			NetRunInputs inputs;
 			inputs.textures["HOOKED"] = in.Ref();
 			inputs.params["vpnn_gain"] = 0.125;
@@ -302,9 +353,10 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(cpu.Run(NetDeviceContext(), inputs, cout_, &err), W(err).c_str());
 
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			Assert::IsTrue(gpu.Prepare(g.Device(), pkg, pp, &err), W(err).c_str());
 			NetRunInputs gin = inputs;
-			gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+			gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin.tex);
 			NetTexture out;
 			Assert::IsTrue(gpu.Run(g.Device(), gin, out, &err), W(err).c_str());
 			Assert::AreEqual(37, out.width);
@@ -319,12 +371,13 @@ namespace NetRunnerTestsNs
 			// Pooling: a second frame reuses the textures.
 			Assert::IsTrue(gpu.Run(g.Device(), gin, out, &err), W(err).c_str());
 			Assert::IsTrue(static_cast<pl_tex>(gpu.Intermediate("TH")) == half, L"pass textures are pooled across frames");
-			gpu.Release();
-			pl_tex_destroy(g.gpu, &tin);
 		}
 
 		// The fp16 readback in isolation: known values into r16f (emulated on D3D11: fp32 host layout)
 		// and r16hf (half host layout), back through the same blit + download the net checks use.
+		BEGIN_TEST_METHOD_ATTRIBUTE(R16fRoundTripReadback)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(R16fRoundTripReadback)
 		{
 			NetGpu g;
@@ -342,20 +395,21 @@ namespace NetRunnerTestsNs
 				snprintf(info, sizeof info, "%s: component_depth %d, host_bits %d, texel_size %zu, emulated %d", fmtName, f->component_depth[0], f->host_bits[0],
 					f->texel_size, f->emulated ? 1 : 0);
 				Log(info);
-				pl_tex t = g.UploadNamed(fmtName, w, h, exact);
-				Assert::IsNotNull(t, W(std::string(fmtName) + ": upload").c_str());
-				const CpuTexture got = g.Download(t);
-				for (int i = 0; i < w * h; ++i)
-					Assert::AreEqual(exact[i], got.At(i % w, i / w), W(std::string(fmtName) + ": value " + std::to_string(i) + " did not round-trip").c_str());
-				pl_tex_destroy(g.gpu, &t);
+				{
+					ScopedNetTex t(g.gpu, g.UploadNamed(fmtName, w, h, exact));
+					Assert::IsNotNull(t.tex, W(std::string(fmtName) + ": upload").c_str());
+					const CpuTexture got = g.Download(t.tex);
+					for (int i = 0; i < w * h; ++i)
+						Assert::AreEqual(exact[i], got.At(i % w, i / w), W(std::string(fmtName) + ": value " + std::to_string(i) + " did not round-trip").c_str());
+				}
 				// Non-representable values through an fp32 host layout: the GPU's half store, within one
 				// half ulp of round-to-nearest-even (a store may truncate).
 				if (f->host_bits[0] == 32)
 				{
 					const std::vector<float> rough = { 0.1f, -0.3f, 22.86f, 1.0f / 3.0f, 1000.7f, -7.77e-5f, 0.0f, 3.14159f, -2.71828f, 0.5f, 12345.6f, -0.05f };
-					pl_tex r = g.UploadNamed(fmtName, w, h, rough);
-					Assert::IsNotNull(r);
-					const CpuTexture gr = g.Download(r);
+					ScopedNetTex r(g.gpu, g.UploadNamed(fmtName, w, h, rough));
+					Assert::IsNotNull(r.tex);
+					const CpuTexture gr = g.Download(r.tex);
 					for (int i = 0; i < w * h; ++i)
 					{
 						const float want = RoundToHalf(rough[i]), v = gr.At(i % w, i / w);
@@ -365,7 +419,6 @@ namespace NetRunnerTestsNs
 						Assert::IsTrue(std::fabs(v - want) <= ulp, W(std::string(fmtName) + ": " + std::to_string(rough[i]) + " read back as " + std::to_string(v)).c_str());
 						Assert::AreEqual(RoundToHalf(v), v, W(std::string(fmtName) + ": the stored value is not a half").c_str());
 					}
-					pl_tex_destroy(g.gpu, &r);
 				}
 				++formats;
 			}
@@ -387,12 +440,12 @@ namespace NetRunnerTestsNs
 					RefCase c;
 					std::string skip, err;
 					if (!LoadCase(name, c, &skip)) { lastSkip = name + ": " + skip; continue; }
-					std::vector<pl_tex> uploaded;
+					ScopedNetTexList uploaded(g.gpu);
 					NetRunInputs gin = c.inputs;
 					for (size_t k = 0; k < c.desc["bindings"].items.size(); ++k)
 					{
-						uploaded.push_back(g.Upload(c.textures[k]));
-						gin.textures[c.desc["bindings"].items[k]["name"].text].handle = const_cast<pl_tex_t*>(uploaded.back());
+						pl_tex t = uploaded.Add(g.Upload(c.textures[k]));
+						gin.textures[c.desc["bindings"].items[k]["name"].text].handle = const_cast<pl_tex_t*>(t);
 					}
 					for (TexFormat fmt : { TexFormat::Rgba32f, TexFormat::Rgba16f })
 					{
@@ -401,6 +454,7 @@ namespace NetRunnerTestsNs
 						CpuNetExecutor cpu;
 						Assert::IsTrue(RunCase(c, fmt, cpu, &err), W(err).c_str());
 						PlNetRunner gpu;
+						ScopedRunner rg{ gpu };
 						NetPrepareParams pp;
 						pp.intermediate = fmt;
 						Assert::IsTrue(gpu.Prepare(g.Device(), c.pkg, pp, &err), W(name + ": " + err).c_str());
@@ -417,9 +471,7 @@ namespace NetRunnerTestsNs
 						// The gate branch, value by value, and the decisions (hard asserts at fp32 AND fp16).
 						if (c.pkg.contract.tileGated && cpu.Texture("VPNNGATE"))
 							CheckGateBranch(g, name, fmt, cpu, gpu);
-						gpu.Release();
 					}
-					for (pl_tex& t : uploaded) pl_tex_destroy(g.gpu, &t);
 					++ran;
 				}
 			Log("ran " + std::to_string(ran) + " cases on the GPU");
@@ -439,25 +491,28 @@ namespace NetRunnerTestsNs
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "PostKernelHookEntryRunsD", loaded, skip))
 				return;
 			NetGpu g;
-			pl_tex out = nullptr, src = nullptr;
+			ScopedNetTex out(g.gpu), src(g.gpu);
 			for (size_t k = 0; k < c.desc["bindings"].items.size(); ++k)
 			{
 				const std::string n = c.desc["bindings"].items[k]["name"].text;
-				(n == "SCALER_OUT" ? out : src) = g.Upload(c.textures[k]);
+				(n == "SCALER_OUT" ? out : src).Reset(g.Upload(c.textures[k]));
 			}
+			Assert::IsNotNull(out.tex, L"SCALER_OUT texture upload");
+			Assert::IsNotNull(src.tex, L"SCALER_SRC texture upload");
 			// What AdaptiveDownscale's POST_KERNEL hook receives (PL_HOOK_SIG_TEX): the picture over the
 			// destination rect at the texture origin.
 			pl_hook_params hp{};
 			hp.gpu = g.gpu;
 			hp.dispatch = g.dispatch;
-			hp.tex = out;
-			hp.dst_rect = { 0, 0, out->params.w, out->params.h };
+			hp.tex = out.tex;
+			hp.dst_rect = { 0, 0, out.tex->params.w, out.tex->params.h };
 			NetTexture srcTex;
-			srcTex.handle = const_cast<pl_tex_t*>(src);
-			srcTex.width = src->params.w;
-			srcTex.height = src->params.h;
+			srcTex.handle = const_cast<pl_tex_t*>(src.tex);
+			srcTex.width = src.tex->params.w;
+			srcTex.height = src.tex->params.h;
 			srcTex.components = 1;
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			NetPrepareParams pp;
 			pp.intermediate = TexFormat::Rgba32f;
 			Assert::IsTrue(gpu.Prepare(PlNetRunner::DeviceFromHook(&hp), c.pkg, pp, &err), W(err).c_str());
@@ -470,29 +525,31 @@ namespace NetRunnerTestsNs
 			Assert::IsTrue(d <= Tolerance(c.pkg, TexFormat::Rgba32f));
 			// A fractional source crop cannot be mapped exactly: refused, visibly.
 			NetTexture cropped = srcTex;
-			cropped.rect[0] = 0.5f; cropped.rect[1] = 0.0f; cropped.rect[2] = static_cast<float>(src->params.w); cropped.rect[3] = static_cast<float>(src->params.h);
+			cropped.rect[0] = 0.5f; cropped.rect[1] = 0.0f; cropped.rect[2] = static_cast<float>(src.tex->params.w); cropped.rect[3] = static_cast<float>(src.tex->params.h);
 			Assert::IsFalse(gpu.RunInPostKernelHook(&hp, cropped, result, &err));
 			Assert::IsTrue(err.find("fractional") != std::string::npos, W(err).c_str());
-			gpu.Release();
-			pl_tex_destroy(g.gpu, &out);
-			pl_tex_destroy(g.gpu, &src);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(GpuTimingIsRecordedAgainstTheSlot)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GpuTimingIsRecordedAgainstTheSlot)
 		{
 			NetGpu g;
 			pl_timer probe = pl_timer_create(g.gpu);
+			const bool hasTimer = probe != nullptr;
+			if (probe) pl_timer_destroy(g.gpu, &probe);
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Gpu,
-				"GpuTimingIsRecordedAgainstTheSlot", probe != nullptr, "this device has no timer queries"))
+				"GpuTimingIsRecordedAgainstTheSlot", hasTimer, "this device has no timer queries"))
 				return;
-			pl_timer_destroy(g.gpu, &probe);
 			const NetPackage pkg = SyntheticPackage();
 			CpuTexture in = SyntheticPlane(64, 32);
-			pl_tex tin = g.Upload(in);
+			ScopedNetTex tin(g.gpu, g.Upload(in));
 			NetRunInputs inputs;
 			inputs.textures["HOOKED"] = in.Ref();
-			inputs.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+			inputs.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin.tex);
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			SlotTiming::Accumulator acc;
 			gpu.SetTiming(&acc, SlotOf(pkg.role));
 			std::string err;
@@ -507,15 +564,17 @@ namespace NetRunnerTestsNs
 			}
 			Assert::IsTrue(acc.Samples(PipelineSlots::Id::RepairEncoding) > 0, L"pl_timer results reach SlotTiming");
 			Log("synthetic net GPU time: " + std::to_string(acc.MeanMs(PipelineSlots::Id::RepairEncoding)) + " ms (" + g.device + ")");
-			gpu.Release();
-			pl_tex_destroy(g.gpu, &tin);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(UnsupportedFormatBypassesVisibly)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(UnsupportedFormatBypassesVisibly)
 		{
 			NetGpu g;
 			const NetPackage pkg = SyntheticPackage();   // trained rgba32f, fp16 not proven
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			gpu.DisableFormat(TexFormat::Rgba32f);
 			FallbackStatus::Registry registry;
 			NetBypassSet bypass(registry);
@@ -528,6 +587,7 @@ namespace NetRunnerTestsNs
 				W(registry.Heading()).c_str());
 			// With the format back, the same slot loads and the entry clears.
 			PlNetRunner ok;
+			ScopedRunner rgOk{ ok };
 			NetSlot slot2(ok, bypass);
 			Assert::IsTrue(slot2.Load(g.Device(), pkg, ctx));
 			Assert::AreEqual(std::string("Fallbacks engaged: none"), registry.Heading());
@@ -551,12 +611,12 @@ namespace NetRunnerTestsNs
 					if (!LoadCase(name, c, &skip)) { lastSkip = name + ": " + skip; continue; }
 					const std::vector<ConvLayer> layers = ExtractConvLayers(c.pkg);
 					Assert::IsFalse(layers.empty(), W(name + ": no fusable conv layers found").c_str());
-					std::vector<pl_tex> uploaded;
+					ScopedNetTexList uploaded(g.gpu);
 					NetRunInputs gin = c.inputs;
 					for (size_t k = 0; k < c.desc["bindings"].items.size(); ++k)
 					{
-						uploaded.push_back(g.Upload(c.textures[k]));
-						gin.textures[c.desc["bindings"].items[k]["name"].text].handle = const_cast<pl_tex_t*>(uploaded.back());
+						pl_tex t = uploaded.Add(g.Upload(c.textures[k]));
+						gin.textures[c.desc["bindings"].items[k]["name"].text].handle = const_cast<pl_tex_t*>(t);
 					}
 					CpuNetExecutor cpu;
 					Assert::IsTrue(RunCase(c, TexFormat::Rgba32f, cpu, &err), W(err).c_str());
@@ -569,6 +629,7 @@ namespace NetRunnerTestsNs
 					for (const Variant& v : variants)
 					{
 						PlNetRunner gpu;
+						ScopedRunner rg{ gpu };
 						gpu.SetFusion(true, v.kind, v.fp16);
 						NetPrepareParams pp;
 						pp.intermediate = TexFormat::Rgba32f;
@@ -595,9 +656,7 @@ namespace NetRunnerTestsNs
 								for (int x = 0; x < cg.width; ++x)
 									Assert::AreEqual(cg.At(x, y) > 0.0f, gate.At(x, y) > 0.0f, W(name + ": a gate tile flipped").c_str());
 						}
-						gpu.Release();
 					}
-					for (pl_tex& t : uploaded) pl_tex_destroy(g.gpu, &t);
 					++ran;
 				}
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "FusedLayersMatchTheCpuReference",
@@ -620,32 +679,43 @@ namespace NetRunnerTestsNs
 			const bool loaded = LoadCase("round1/D_hybrid_refine", c, &skip) || LoadCase("smoke/D_hybrid_refine", c, &skip);
 			if (!HardwarePrerequisites::RequireOrSkip(HardwarePrerequisites::Kind::Corpus, "FusedTimingVsExportedPasses", loaded, skip))
 				return;
+			const size_t expectedFused = ExtractConvLayers(c.pkg).size();
+			Assert::IsTrue(expectedFused > 0, L"D_hybrid_refine must have fusable conv layers");
 			NetGpu g;
+			pl_timer timerProbe = pl_timer_create(g.gpu);
+			const bool hasTimers = timerProbe != nullptr;
+			if (timerProbe) pl_timer_destroy(g.gpu, &timerProbe);
 			const int ow = 2560, oh = 1600, sw = 3840, sh = 2160;
-			CpuTexture out(ow, oh, 1), src(sw, sh, 1);
+			CpuTexture out(ow, oh, 1), src(sw, sh, 1), zero(ow, oh, 1);
 			uint32_t seed = 12345;
 			auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return 0.2f + 0.6f * static_cast<float>(seed >> 8) / 16777216.0f; };
 			for (size_t i = 0; i < out.rgba.size(); i += 4) out.rgba[i] = rnd();
 			for (size_t i = 0; i < src.rgba.size(); i += 4) src.rgba[i] = rnd();
-			pl_tex tout = g.Upload(out), tsrc = g.Upload(src);
+			ScopedNetTex tout(g.gpu, g.Upload(out)), tsrc(g.gpu, g.Upload(src));
 			NetRunInputs in;
 			in.textures["SCALER_OUT"] = out.Ref();
-			in.textures["SCALER_OUT"].handle = const_cast<pl_tex_t*>(tout);
+			in.textures["SCALER_OUT"].handle = const_cast<pl_tex_t*>(tout.tex);
 			in.textures["SCALER_SRC"] = src.Ref();
-			in.textures["SCALER_SRC"].handle = const_cast<pl_tex_t*>(tsrc);
+			in.textures["SCALER_SRC"].handle = const_cast<pl_tex_t*>(tsrc.tex);
 			struct Variant { const char* label; bool fused; FusedKind kind; bool fp16; };
 			const Variant variants[] = { { "exported passes", false, FusedKind::Direct, false }, { "fused direct", true, FusedKind::Direct, false },
 				{ "fused winograd", true, FusedKind::Winograd, false }, { "fused direct fp16", true, FusedKind::Direct, true },
 				{ "fused winograd fp16", true, FusedKind::Winograd, true } };
+			CpuTexture exportedRef;
 			for (const Variant& v : variants)
 			{
 				PlNetRunner gpu;
+				ScopedRunner rg{ gpu };
 				if (v.fused) gpu.SetFusion(true, v.kind, v.fp16);
 				SlotTiming::Accumulator acc;
 				gpu.SetTiming(&acc, PipelineSlots::Id::ScalingOutput);
 				NetPrepareParams pp;
 				pp.intermediate = TexFormat::Rgba32f;
 				Assert::IsTrue(gpu.Prepare(g.Device(), c.pkg, pp, &err), W(err).c_str());
+				if (!v.fused)
+					Assert::AreEqual<size_t>(0u, gpu.FusedLayers(), L"exported passes negative control must not fuse layers");
+				else
+					Assert::AreEqual(expectedFused, gpu.FusedLayers(), W(std::string(v.label) + ": every extracted conv layer must fuse").c_str());
 				NetTexture o;
 				for (int f = 0; f < 24; ++f)
 				{
@@ -653,16 +723,36 @@ namespace NetRunnerTestsNs
 					pl_gpu_finish(g.gpu);
 					if (f == 3) acc = SlotTiming::Accumulator();   // drop warm-up (shader compiles)
 				}
+				const CpuTexture got = g.Download(static_cast<pl_tex>(o.handle));
+				if (!v.fused)
+				{
+					exportedRef = got;
+					Assert::IsTrue(MaxDiffCodes(exportedRef, zero) > 0.01, L"exported passes output must be non-trivial");
+				}
+				else
+				{
+					const double diff = MaxDiffCodes(got, exportedRef);
+					const double tol = Tolerance(c.pkg, v.fp16 ? TexFormat::Rgba16f : TexFormat::Rgba32f);
+					Assert::IsTrue(std::isfinite(diff) && diff <= tol,
+						W(std::string(v.label) + ": fused output drifted from exported passes").c_str());
+				}
+				if (hasTimers)
+				{
+					const uint64_t samples = acc.Samples(PipelineSlots::Id::ScalingOutput);
+					const double meanMs = acc.MeanMs(PipelineSlots::Id::ScalingOutput);
+					Assert::IsTrue(samples > 0, W(std::string(v.label) + ": expected GPU timer samples").c_str());
+					Assert::IsTrue(std::isfinite(meanMs) && meanMs > 0.0, W(std::string(v.label) + ": expected positive finite mean GPU time").c_str());
+				}
 				char line[160];
 				snprintf(line, sizeof line, "D %dx%d (src %dx%d) %-20s mean %.3f ms over %llu frames (%s)", ow, oh, sw, sh, v.label,
 					acc.MeanMs(PipelineSlots::Id::ScalingOutput), static_cast<unsigned long long>(acc.Samples(PipelineSlots::Id::ScalingOutput)), g.device.c_str());
 				Log(line);
-				gpu.Release();
 			}
-			pl_tex_destroy(g.gpu, &tout);
-			pl_tex_destroy(g.gpu, &tsrc);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(SelfSavePingPongResizeAndStrictR16OutputMatchCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(SelfSavePingPongResizeAndStrictR16OutputMatchCpu)
 		{
 			NetGpu g;
@@ -704,7 +794,9 @@ namespace NetRunnerTestsNs
 			NetPrepareParams pp;
 			pp.intermediate = TexFormat::Rgba32f;
 			CpuNetExecutor cpu;
+			ScopedNetTex tin(g.gpu);
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			std::string err;
 			Assert::IsNull(gpu.OwnerGpu());
 			Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
@@ -715,17 +807,17 @@ namespace NetRunnerTestsNs
 			for (size_t s = 0; s < 2; ++s)
 			{
 				CpuTexture in = SyntheticPlane(sizes[s][0], sizes[s][1]);
-				pl_tex tin = g.Upload(in);
+				tin.Reset(g.Upload(in));
 				NetRunInputs cin, gin;
 				cin.textures["HOOKED"] = in.Ref();
 				gin.textures["HOOKED"] = in.Ref();
-				gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+				gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin.tex);
 				NetTexture cout_, gout;
 				Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
 				Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
 				const CpuTexture got = g.Download(static_cast<pl_tex>(gout.handle));
 				Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 0.005);
-				pl_tex_destroy(g.gpu, &tin);
+				tin.Reset();
 			}
 			gpu.Release();
 			Assert::IsNull(gpu.OwnerGpu());
@@ -733,6 +825,7 @@ namespace NetRunnerTestsNs
 
 			// Strict R16Unorm output refuses Prepare when r16 is unavailable rather than falling back to float.
 			PlNetRunner strictR16;
+			ScopedRunner rgStrict{ strictR16 };
 			strictR16.DisableFormat(TexFormat::R16Unorm);
 			NetPrepareParams r16pp;
 			r16pp.intermediate = TexFormat::Rgba32f;
@@ -740,6 +833,9 @@ namespace NetRunnerTestsNs
 			Assert::IsFalse(strictR16.Prepare(g.Device(), pr.package, r16pp, &err));
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(PostKernelHookDci4kOutputAndRangeScaledMonoMatchCpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(PostKernelHookDci4kOutputAndRangeScaledMonoMatchCpu)
 		{
 			NetGpu g;
@@ -757,12 +853,6 @@ namespace NetRunnerTestsNs
 				"}\n", "d_postkernel_synth");
 			Assert::IsTrue(pr.ok, W(pr.error).c_str());
 
-			PlNetRunner gpu;
-			NetPrepareParams pp;
-			pp.intermediate = TexFormat::Rgba32f;
-			std::string err;
-			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
-
 			// DCI-width SCALER_OUT (4096 > 3840) with UHD-legal 1-component SCALER_SRC (64x4) and full->limited range scaling.
 			const int ow = 4096, oh = 4, sw = 64, sh = 4;
 			CpuTexture outRgb(ow, oh, 4), srcMono(sw, sh, 1);
@@ -777,15 +867,23 @@ namespace NetRunnerTestsNs
 					px[3] = 0.875f;
 				}
 			for (size_t i = 0; i < srcMono.rgba.size(); i += 4) srcMono.rgba[i] = 0.60f;
-			pl_tex tout = g.Upload(outRgb), tsrc = g.Upload(srcMono);
+			ScopedNetTex tout(g.gpu, g.Upload(outRgb)), tsrc(g.gpu, g.Upload(srcMono));
+			ScopedNetTex toutMono(g.gpu), tsrcHi(g.gpu);
+
+			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
+			NetPrepareParams pp;
+			pp.intermediate = TexFormat::Rgba32f;
+			std::string err;
+			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
 
 			pl_hook_params hp{};
 			hp.gpu = g.gpu;
 			hp.dispatch = g.dispatch;
-			hp.tex = tout;
+			hp.tex = tout.tex;
 			hp.dst_rect = { 0, 0, ow, oh };
 			NetTexture srcTex = srcMono.Ref();
-			srcTex.handle = const_cast<pl_tex_t*>(tsrc);
+			srcTex.handle = const_cast<pl_tex_t*>(tsrc.tex);
 
 			PlNetRunner::PostKernelOptions opt;
 			opt.rangeScale = 876.0f / 1023.0f;
@@ -817,29 +915,28 @@ namespace NetRunnerTestsNs
 			CpuTexture outMono(16, 4, 1);
 			for (size_t i = 0; i < outMono.rgba.size(); i += 4) outMono.rgba[i] = 0.96f;
 			for (size_t i = 0; i < srcMono.rgba.size(); i += 4) srcMono.rgba[i] = 1.25f;
-			pl_tex toutMono = g.Upload(outMono), tsrcHi = g.Upload(srcMono);
-			hp.tex = toutMono;
+			toutMono.Reset(g.Upload(outMono));
+			tsrcHi.Reset(g.Upload(srcMono));
+			hp.tex = toutMono.tex;
 			hp.dst_rect = { 0, 0, 16, 4 };
-			srcTex.handle = const_cast<pl_tex_t*>(tsrcHi);
+			srcTex.handle = const_cast<pl_tex_t*>(tsrcHi.tex);
 			opt.clampToUnit = true;
 			Assert::IsTrue(gpu.RunInPostKernelHook(&hp, srcTex, resTex, &err, opt), W(err).c_str());
 			const CpuTexture gotMono = g.Download(static_cast<pl_tex>(resTex.handle));
 			Assert::AreEqual(1, gotMono.components);
 			Assert::AreEqual(1.0f, gotMono.At(0, 0, 0), 1e-5f);
-
-			gpu.Release();
-			pl_tex_destroy(g.gpu, &tout);
-			pl_tex_destroy(g.gpu, &tsrc);
-			pl_tex_destroy(g.gpu, &toutMono);
-			pl_tex_destroy(g.gpu, &tsrcHi);
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(NestedParenthesisTanhClampsStayFiniteOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(NestedParenthesisTanhClampsStayFiniteOnGpu)
 		{
 			NetGpu g;
 			const ParseResult pr = ParseShaderText(
 				"//!DESC nested tanh clamp\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
 				"// tanh((comment_unclosed\n"
+				"/* tanh((block_comment_unclosed */\n"
 				"float my_tanh(float v) { return v * 0.25; }\n"
 				"vec4 hook() {\n"
 				"    ivec2 p = ivec2(gl_FragCoord.xy);\n"
@@ -847,23 +944,25 @@ namespace NetRunnerTestsNs
 				"    float pos = tanh((c + 1.0) * (250.0 + 150.0));\n"
 				"    float neg = tanh(-((c + 1.0) * 300.0));\n"
 				"    float nested = tanh(tanh((c * 200.0)) * 25.0);\n"
-				"    return vec4(0.25 * (pos - neg) + 0.25 * nested + my_tanh(c), 0.0, 0.0, 1.0);\n"
+				"    vec4 vt = tanh(vec4((c + 1.0) * 400.0, -300.0, 15.0, 0.0));\n"
+				"    return vec4(0.25 * (pos - neg) + 0.25 * nested + 0.1 * (vt.x - vt.y + vt.z + vt.w) + my_tanh(c), 0.0, 0.0, 1.0);\n"
 				"}\n", "nested_tanh");
 			Assert::IsTrue(pr.ok, W(pr.error).c_str());
 
 			CpuTexture in = SyntheticPlane(8, 4);
-			pl_tex tin = g.Upload(in);
+			ScopedNetTex tin(g.gpu, g.Upload(in));
 			NetPrepareParams pp;
 			pp.intermediate = TexFormat::Rgba32f;
 			CpuNetExecutor cpu;
 			PlNetRunner gpu;
+			ScopedRunner rg{ gpu };
 			std::string err;
 			Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
 			Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
 			NetRunInputs cin, gin;
 			cin.textures["HOOKED"] = in.Ref();
 			gin.textures["HOOKED"] = in.Ref();
-			gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin);
+			gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin.tex);
 			NetTexture cout_, gout;
 			Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
 			Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
@@ -872,8 +971,19 @@ namespace NetRunnerTestsNs
 				for (int x = 0; x < got.width; ++x)
 					Assert::IsTrue(std::isfinite(got.At(x, y)));
 			Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 0.005);
-			gpu.Release();
-			pl_tex_destroy(g.gpu, &tin);
+
+			// Same-runner negative control (TD-50): a malformed GLSL pass after a valid frame must fail
+			// PlNetRunner::Run with non-empty err and never return stale pooled output.
+			const ParseResult badPr = ParseShaderText(
+				"//!DESC malformed glsl\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n\n"
+				"vec4 hook() { return definitely_undeclared_glsl_symbol; }\n", "malformed_glsl");
+			Assert::IsTrue(badPr.ok, W(badPr.error).c_str());
+			Assert::IsTrue(gpu.Prepare(g.Device(), badPr.package, pp, &err), W(err).c_str());
+			NetTexture badOut;
+			err.clear();
+			Assert::IsFalse(gpu.Run(g.Device(), gin, badOut, &err), L"malformed GLSL pass must fail PlNetRunner::Run");
+			Assert::IsFalse(err.empty(), L"malformed GLSL failure must report non-empty error");
+			Assert::IsNull(badOut.handle, L"failed Run must not return a stale pooled output handle");
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(RgbLumaDeltaPassClampToUnitBtbWtwAndNanGuardOnGpu)
@@ -950,6 +1060,233 @@ namespace NetRunnerTestsNs
 			for (int x = 0; x < w; ++x)
 				for (int ch = 0; ch < 4; ++ch)
 					Assert::IsTrue(std::isfinite(gotNan.At(x, 0, ch)), L"TRK2-02: GPU kRgbLumaDeltaPass 0x7f800000u firewall must keep output finite");
+		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(ParamSsboSpillFusedOverflowCapSizeExprAndParamBoundsOnGpu)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"GpuHardware")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(ParamSsboSpillFusedOverflowCapSizeExprAndParamBoundsOnGpu)
+		{
+			NetGpu g;
+
+			// Part 1: 14 //!BIND textures + 2 //!PARAMs (float, int) across fragment + //!COMPUTE 8 8 passes over 4 frames.
+			{
+				std::string src;
+				src += "//!PARAM p_gain\n//!TYPE float\n//!MINIMUM 0.0\n//!MAXIMUM 4.0\n1.0\n\n";
+				src += "//!PARAM p_step\n//!TYPE int\n//!MINIMUM 0\n//!MAXIMUM 10\n1\n\n";
+				src += "//!DESC spill_frag\n//!HOOK LUMA\n//!BIND HOOKED\n";
+				for (int i = 1; i <= 13; ++i)
+					src += "//!BIND T" + std::to_string(i) + "\n";
+				src += "//!SAVE MID\n//!COMPONENTS 1\n\n";
+				src += "vec4 hook() {\n";
+				src += "    ivec2 p = ivec2(gl_FragCoord.xy);\n";
+				src += "    float s = texelFetch(HOOKED_raw, p, 0).x * HOOKED_mul;\n";
+				for (int i = 1; i <= 13; ++i)
+					src += "    s += texelFetch(T" + std::to_string(i) + "_raw, p, 0).x * T" + std::to_string(i) + "_mul;\n";
+				src += "    return vec4(s * (p_gain * 0.05) + float(p_step) * 0.01, 0.0, 0.0, 1.0);\n";
+				src += "}\n\n";
+
+				src += "//!DESC spill_comp\n//!HOOK LUMA\n//!BIND MID\n";
+				for (int i = 1; i <= 13; ++i)
+					src += "//!BIND T" + std::to_string(i) + "\n";
+				src += "//!COMPUTE 8 8\n//!COMPONENTS 1\n\n";
+				src += "void hook() {\n";
+				src += "    ivec2 p = ivec2(gl_GlobalInvocationID.xy);\n";
+				src += "    if (any(greaterThanEqual(p, imageSize(out_image)))) return;\n";
+				src += "    float v = texelFetch(MID_raw, p, 0).x * MID_mul;\n";
+				for (int i = 1; i <= 13; ++i)
+					src += "    v += 0.01 * (texelFetch(T" + std::to_string(i) + "_raw, p, 0).x * T" + std::to_string(i) + "_mul);\n";
+				src += "    v += p_gain * 0.02 + float(p_step) * 0.005;\n";
+				src += "    imageStore(out_image, p, vec4(v, 0.0, 0.0, 1.0));\n";
+				src += "}\n";
+
+				const ParseResult pr = ParseShaderText(src, "gap10_spill_14bind");
+				Assert::IsTrue(pr.ok, W(pr.error).c_str());
+
+				const int w = 8, h = 8;
+				std::vector<CpuTexture> cpuTex;
+				std::vector<ScopedNetTex> gpuTex;
+				cpuTex.reserve(14);
+				gpuTex.reserve(14);
+				for (int i = 0; i < 14; ++i)
+				{
+					CpuTexture t(w, h, 1);
+					for (int y = 0; y < h; ++y)
+						for (int x = 0; x < w; ++x)
+							t.rgba[(y * w + x) * 4] = 0.05f * static_cast<float>(i + 1) + 0.01f * static_cast<float>((x + y) & 7);
+					gpuTex.emplace_back(g.gpu, g.Upload(t));
+					cpuTex.push_back(std::move(t));
+				}
+
+				NetPrepareParams pp;
+				pp.intermediate = TexFormat::Rgba32f;
+				CpuNetExecutor cpu;
+				PlNetRunner gpu;
+				ScopedRunner rg{ gpu };
+				std::string err;
+				Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+				Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+
+				for (int frame = 0; frame < 4; ++frame)
+				{
+					NetRunInputs cin, gin;
+					cin.textures["HOOKED"] = cpuTex[0].Ref();
+					gin.textures["HOOKED"] = cpuTex[0].Ref();
+					gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(gpuTex[0].tex);
+					for (int i = 1; i <= 13; ++i)
+					{
+						const std::string name = "T" + std::to_string(i);
+						cin.textures[name] = cpuTex[static_cast<size_t>(i)].Ref();
+						gin.textures[name] = cpuTex[static_cast<size_t>(i)].Ref();
+						gin.textures[name].handle = const_cast<pl_tex_t*>(gpuTex[static_cast<size_t>(i)].tex);
+					}
+					const double gain = 0.5 + 0.5 * static_cast<double>(frame);
+					const double step = static_cast<double>(frame + 1);
+					cin.params["p_gain"] = gain;
+					cin.params["p_step"] = step;
+					gin.params["p_gain"] = gain;
+					gin.params["p_step"] = step;
+
+					NetTexture cout_, gout;
+					Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
+					Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
+					const CpuTexture got = g.Download(static_cast<pl_tex>(gout.handle));
+					Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 1e-4,
+						L"GAP-10: 14-bind fragment + compute SSBO spill must match CpuNetExecutor within <= 1e-4");
+				}
+			}
+
+			// Part 2: 9-layer fusable conv package where each layer binds >= 14 descriptors (13 inputs + 1 output = 14):
+			// PlNetRunner caps fused overflow layers at 8 (kMaxParamSsboOverflowPassesPerFrame) and runs layer 9 exported.
+			{
+				std::string src;
+				for (int l = 0; l < 9; ++l)
+				{
+					src += "//!DESC layer_" + std::to_string(l) + "\n//!HOOK LUMA\n";
+					for (int i = 0; i < 13; ++i)
+						src += "//!BIND IN" + std::to_string(i) + "\n";
+					src += "//!SAVE L" + std::to_string(l) + "_0\n//!COMPONENTS 4\n\n";
+					src += "ivec2 mi(ivec2 p, ivec2 s) { return clamp(p, ivec2(0), s - ivec2(1)); }\n";
+					src += "vec4 hook() {\n";
+					src += "    vec4 r = vec4(0.01, 0.02, 0.03, 0.04);\n";
+					const std::string w = std::to_string(0.02 + 0.005 * static_cast<double>(l));
+					for (int i = 0; i < 13; ++i)
+					{
+						const std::string nm = "IN" + std::to_string(i);
+						src += "    r += mat4(" + w + ",0.0,0.0,0.0, 0.0," + w + ",0.0,0.0, 0.0,0.0," + w + ",0.0, 0.0,0.0,0.0," + w + ") * (texelFetch("
+							+ nm + "_raw, mi(ivec2(" + nm + "_pos * " + nm + "_size) + ivec2(0, 0), ivec2(" + nm + "_size)), 0) * " + nm + "_mul);\n";
+					}
+					src += "    return max(r, vec4(0.0));\n";
+					src += "}\n\n";
+				}
+				src += "//!DESC sum_9layers\n//!HOOK LUMA\n";
+				for (int l = 0; l < 9; ++l)
+					src += "//!BIND L" + std::to_string(l) + "_0\n";
+				src += "//!COMPONENTS 4\n\nvec4 hook() {\n    ivec2 p = ivec2(gl_FragCoord.xy);\n    vec4 s = vec4(0.0);\n";
+				for (int l = 0; l < 9; ++l)
+					src += "    s += texelFetch(L" + std::to_string(l) + "_0_raw, p, 0) * L" + std::to_string(l) + "_0_mul;\n";
+				src += "    return s * 0.1;\n}\n";
+
+				const ParseResult pr = ParseShaderText(src, "gap10_9layer_overflow");
+				Assert::IsTrue(pr.ok, W(pr.error).c_str());
+				const auto extracted = ExtractConvLayers(pr.package);
+				Assert::AreEqual<size_t>(9, extracted.size(), L"precondition: synthetic package must extract 9 fusable conv layers");
+
+				const int w = 8, h = 8;
+				std::vector<CpuTexture> cpuIn;
+				std::vector<ScopedNetTex> gpuIn;
+				cpuIn.reserve(13);
+				gpuIn.reserve(13);
+				for (int i = 0; i < 13; ++i)
+				{
+					CpuTexture t(w, h, 4);
+					for (size_t px = 0; px < static_cast<size_t>(w * h); ++px)
+						for (int c = 0; c < 4; ++c)
+							t.rgba[px * 4 + c] = 0.04f * static_cast<float>(i + 1) + 0.02f * static_cast<float>(c);
+					gpuIn.emplace_back(g.gpu, g.Upload(t));
+					cpuIn.push_back(std::move(t));
+				}
+
+				NetPrepareParams pp;
+				pp.intermediate = TexFormat::Rgba32f;
+				CpuNetExecutor cpu;
+				PlNetRunner gpu;
+				ScopedRunner rg{ gpu };
+				gpu.SetFusion(true);
+				std::string err;
+				Assert::IsTrue(cpu.Prepare(NetDeviceContext(), pr.package, pp, &err), W(err).c_str());
+				Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+				Assert::AreEqual<size_t>(8, gpu.FusedLayers(),
+					L"GAP-10: 9 overflow conv layers must cap fused layers at 8 (kMaxParamSsboOverflowPassesPerFrame)");
+
+				NetRunInputs cin, gin;
+				cin.textures["HOOKED"] = cpuIn[0].Ref();
+				gin.textures["HOOKED"] = cpuIn[0].Ref();
+				gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(gpuIn[0].tex);
+				for (int i = 0; i < 13; ++i)
+				{
+					const std::string nm = "IN" + std::to_string(i);
+					cin.textures[nm] = cpuIn[static_cast<size_t>(i)].Ref();
+					gin.textures[nm] = cpuIn[static_cast<size_t>(i)].Ref();
+					gin.textures[nm].handle = const_cast<pl_tex_t*>(gpuIn[static_cast<size_t>(i)].tex);
+				}
+				NetTexture cout_, gout;
+				Assert::IsTrue(cpu.Run(NetDeviceContext(), cin, cout_, &err), W(err).c_str());
+				Assert::IsTrue(gpu.Run(g.Device(), gin, gout, &err), W(err).c_str());
+				const CpuTexture got = g.Download(static_cast<pl_tex>(gout.handle));
+				Assert::IsTrue(MaxDiffCodes(got, cpu.Output()) <= 1e-4,
+					L"GAP-10: 8 fused + 1 exported fallback layer must match CpuNetExecutor within <= 1e-4");
+			}
+
+			// Part 3: Negative controls for PreparseSizeExpr / EvalSize and NaN / out-of-range int params.
+			{
+				CpuTexture in = SyntheticPlane(64, 4);
+				ScopedNetTex tin(g.gpu, g.Upload(in));
+				NetPrepareParams pp;
+				pp.intermediate = TexFormat::Rgba32f;
+
+				auto expectRunFails = [&](const std::string& shader, const std::map<std::string, double>& params, const wchar_t* msg) {
+					const ParseResult pr = ParseShaderText(shader, "gap10_neg");
+					Assert::IsTrue(pr.ok, W(pr.error).c_str());
+					PlNetRunner gpu;
+					ScopedRunner rg{ gpu };
+					std::string err;
+					Assert::IsTrue(gpu.Prepare(g.Device(), pr.package, pp, &err), W(err).c_str());
+					NetRunInputs gin;
+					gin.textures["HOOKED"] = in.Ref();
+					gin.textures["HOOKED"].handle = const_cast<pl_tex_t*>(tin.tex);
+					gin.params = params;
+					NetTexture gout;
+					err.clear();
+					Assert::IsFalse(gpu.Run(g.Device(), gin, gout, &err), msg);
+					Assert::IsFalse(err.empty(), msg);
+				};
+
+				expectRunFails(
+					"//!DESC bad_w_big\n//!HOOK LUMA\n//!BIND HOOKED\n//!WIDTH HOOKED.w 1000 *\n//!HEIGHT HOOKED.h\n//!COMPONENTS 1\n"
+					"vec4 hook() { return vec4(0.5, 0.0, 0.0, 1.0); }\n",
+					{}, L"GAP-10: WIDTH > 32768 must fail PlNetRunner::Run with error");
+				expectRunFails(
+					"//!DESC bad_w_neg\n//!HOOK LUMA\n//!BIND HOOKED\n//!WIDTH 0 5 -\n//!HEIGHT HOOKED.h\n//!COMPONENTS 1\n"
+					"vec4 hook() { return vec4(0.5, 0.0, 0.0, 1.0); }\n",
+					{}, L"GAP-10: WIDTH < 1 must fail PlNetRunner::Run with error");
+				expectRunFails(
+					"//!DESC bad_w_div0\n//!HOOK LUMA\n//!BIND HOOKED\n//!WIDTH HOOKED.w 0 /\n//!HEIGHT HOOKED.h\n//!COMPONENTS 1\n"
+					"vec4 hook() { return vec4(0.5, 0.0, 0.0, 1.0); }\n",
+					{}, L"GAP-10: WIDTH div-by-zero must fail PlNetRunner::Run with error");
+				expectRunFails(
+					"//!PARAM p_nan\n//!TYPE float\n0.0\n\n"
+					"//!DESC bad_nan\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n"
+					"vec4 hook() { return vec4(p_nan, 0.0, 0.0, 1.0); }\n",
+					{ { "p_nan", std::numeric_limits<double>::quiet_NaN() } },
+					L"GAP-10: NaN float param must fail PlNetRunner::Run with error");
+				expectRunFails(
+					"//!PARAM p_huge\n//!TYPE int\n0\n\n"
+					"//!DESC bad_int_range\n//!HOOK LUMA\n//!BIND HOOKED\n//!COMPONENTS 1\n"
+					"vec4 hook() { return vec4(float(p_huge), 0.0, 0.0, 1.0); }\n",
+					{ { "p_huge", 1.0e20 } },
+					L"GAP-10: 1.0e20 unbounded int param must fail PlNetRunner::Run with error");
+			}
 		}
 	};
 }

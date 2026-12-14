@@ -2834,6 +2834,15 @@ namespace VideoProcessorTest
 							return FrameAction{};
 						};
 					}
+					else if (probe.slotId == PipelineSlots::Id::OutputPresentation)
+					{
+						// TD-42: Drive 23.976p fractional cadence (~42 ms source period on a 60 Hz+ display)
+						// so cadenceRepeat arms RepeatRenderReuse and produces reused > 0.
+						opt.rateNum = 24000; opt.rateDen = 1001;
+						opt.framePeriodMs = 42;
+						opt.totalFrames = 24; opt.warmupFrames = 6;
+						opt.captureAtFrames = { 18 };
+					}
 					else
 					{
 						const bool longerWarmup = probe.needsLoopbackProjector || isDmPre;
@@ -3172,8 +3181,21 @@ namespace VideoProcessorTest
 							L"Phase 11 OutputPresentation: render_ahead=on did not log render-ahead swapchain");
 						Assert::IsFalse(LogContains(legOff.log, "Render-ahead swapchain: render_ahead=1"),
 							L"Phase 11 OutputPresentation negative control: render_ahead=off logged render_ahead=1");
+						// TD-42: Assert repeat_render_reuse actually armed and reused cadence repeats on ON
+						// and is absent on the repeat_render_reuse=off negative control.
+						const size_t reuseAt = legOn.dejudderStatus.find("Repeats reused: ");
+						Assert::IsTrue(reuseAt != std::string::npos,
+							WideOf("Phase 11 OutputPresentation (TD-42): repeat_render_reuse=on missing 'Repeats reused:' in dejudderStatus: " +
+								legOn.dejudderStatus).c_str());
+						const long long reusedCount = std::atoll(legOn.dejudderStatus.c_str() + reuseAt + 16);
+						Assert::IsTrue(reusedCount > 0,
+							WideOf("Phase 11 OutputPresentation (TD-42): expected Repeats reused > 0 under 24000/1001 cadence, got: " +
+								legOn.dejudderStatus).c_str());
+						Assert::IsTrue(legOff.dejudderStatus.find("Repeats reused:") == std::string::npos,
+							WideOf("Phase 11 OutputPresentation (TD-42) negative control: repeat_render_reuse=off reported Repeats reused: " +
+								legOff.dejudderStatus).c_str());
 						Assert::AreEqual(shaOff, shaOn,
-							L"Phase 11 OutputPresentation: render_ahead=on altered static duplicate frame pixels");
+							L"Phase 11 OutputPresentation: render_ahead=on + repeat_render_reuse=on altered static duplicate frame pixels");
 					}
 					else
 					{
@@ -3517,7 +3539,6 @@ namespace VideoProcessorTest
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase12b_ExtendedPreDeployEnduranceAndChaosSoak)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Phase12b_ExtendedPreDeployEnduranceAndChaosSoak)
 		{
@@ -3531,9 +3552,13 @@ namespace VideoProcessorTest
 				L"Phase 12b (H5): VP_SOAK_MINUTES=<int> is required when VP_SOAK_ENDURANCE=1 (no implicit default duration)");
 			const int targetMinutes = (std::max)(1, std::atoi(minStr.c_str()));
 
+			// TD-36: Keep Bench-only category (no dual Footage shadow); fail closed on manifest/clips when opted in.
 			FootageSessionEnv env;
-			if (!env.Initialize(kTestName, "vp-soak-p12b"))
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-p12b"))
 				return;
+			env.manifest = RealClip::Manifest::Load();
+			Assert::IsTrue(env.manifest.Loaded(),
+				WideOf(std::string(kTestName) + ": real clip library manifest unavailable: " + env.manifest.error).c_str());
 
 			const std::string seedStr = SoakEnv("VP_SOAK_SEED");
 			const uint64_t seed = seedStr.empty() ? 0x20261126ULL : std::strtoull(seedStr.c_str(), nullptr, 0);
@@ -3541,14 +3566,30 @@ namespace VideoProcessorTest
 			Logger::WriteMessage(("Phase 12b Endurance Start: seed=" + std::to_string(seed) +
 				", targetMinutes=" + std::to_string(targetMinutes) + "\n").c_str());
 
-			const RealClip::Clip* longClip = FindManifestClipOrSkip(env.manifest, kTestName,
-				{ "drift_10min_23976p_lowbitrate", "tos_24p_3min" }, 4260);
-			if (!longClip)
-				return;
-			RealClip::Clip meridian4k;
-			if (!MakeDirectClip(env.manifest.root, "meridian_src\\Meridian_UHD4k5994_HDR_P3PQ.mp4",
-				3840, 2160, 60000, 1001, kTestName, meridian4k))
-				return;
+			const RealClip::Clip* longClip = nullptr;
+			for (const char* id : { "drift_10min_23976p_lowbitrate", "tos_24p_3min" })
+			{
+				const RealClip::Clip* c = env.manifest.Find(id);
+				if (c && c->frames >= 4260)
+				{
+					longClip = c;
+					break;
+				}
+			}
+			Assert::IsNotNull(longClip,
+				L"Phase 12b (TD-36): required endurance clip (drift_10min_23976p_lowbitrate or tos_24p_3min >= 4260f) missing from manifest");
+
+			RealClip::Clip meridian4k{};
+			const std::string meridianRel = "meridian_src\\Meridian_UHD4k5994_HDR_P3PQ.mp4";
+			const std::string meridianFull = StripTrailingSlash(env.manifest.root) + "\\" + meridianRel;
+			Assert::IsTrue(RealClip::FileExists(meridianFull),
+				WideOf(std::string("Phase 12b (TD-36): required direct footage asset missing: ") + meridianFull).c_str());
+			meridian4k.id = meridianRel;
+			meridian4k.path = meridianRel;
+			meridian4k.width = 3840;
+			meridian4k.height = 2160;
+			meridian4k.rateNum = 60000;
+			meridian4k.rateDen = 1001;
 
 			std::string decErr;
 			// Leg B1: 240f GPU warmup + 4,000f continuous steady-state endurance (H4 + OLS <= 0.005 MiB/100f).
@@ -3850,7 +3891,6 @@ namespace VideoProcessorTest
 		// =========================================================================
 		BEGIN_TEST_METHOD_ATTRIBUTE(Phase13_SeededRandomizedMultiHourChaosSoak)
 			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
-			TEST_METHOD_ATTRIBUTE(L"Category", L"Footage")
 		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(Phase13_SeededRandomizedMultiHourChaosSoak)
 		{
@@ -3885,8 +3925,9 @@ namespace VideoProcessorTest
 			const auto deadline = std::chrono::steady_clock::now() +
 				std::chrono::milliseconds(static_cast<long long>(targetHours * 3600.0 * 1000.0));
 
+			// TD-36: Phase 13 is 100% synthetic — use InitializeSynthetic so it never gates on Footage.
 			FootageSessionEnv env;
-			if (!env.Initialize(kTestName, "vp-soak-p13"))
+			if (!env.InitializeSynthetic(kTestName, "vp-soak-p13"))
 				return;
 
 			// B2: Failure- and crash-preserving manifest scope decoupled from TempFolderScope (env.shotsFolder).

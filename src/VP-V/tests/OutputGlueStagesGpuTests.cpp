@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,15 +132,30 @@ namespace VideoProcessorTest
 
 		std::wstring W(const std::string& s) { return std::wstring(s.begin(), s.end()); }
 
+		bool IsLibplaceboSlowTimingNote(std::string line)
+		{
+			while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+				line.pop_back();
+			static const std::string slow = "(slow!)";
+			return line.compare(0, 6, "Spent ") == 0 && line.find(" ms ") != std::string::npos &&
+				line.size() >= slow.size() && line.compare(line.size() - slow.size(), slow.size(), slow) == 0;
+		}
+
 		struct Device
 		{
+			std::string capturedLog;
 			pl_log log = nullptr;
 			pl_d3d11 d3d = nullptr;
 			pl_renderer renderer = nullptr;
 			Device()
 			{
 				pl_log_params logParams{};
-				logParams.log_level = PL_LOG_NONE;
+				logParams.log_level = PL_LOG_WARN;
+				logParams.log_priv = &capturedLog;
+				logParams.log_cb = [](void* priv, enum pl_log_level, const char* msg) {
+					if (priv && msg)
+						*static_cast<std::string*>(priv) += std::string(msg) + "\n";
+				};
 				log = pl_log_create(PL_API_VER, &logParams);
 				std::string name;
 				const pl_d3d11_params deviceParams = ExtendedRangeGpuProbe::TestDeviceParams(&name);
@@ -151,8 +167,57 @@ namespace VideoProcessorTest
 			{
 				pl_renderer_destroy(&renderer);
 				pl_d3d11_destroy(&d3d);
-				pl_log_destroy(&log);
+				if (log)
+				{
+					pl_log_params silent{};
+					silent.log_level = PL_LOG_NONE;
+					pl_log_update(log, &silent);
+					pl_log_destroy(&log);
+				}
 			}
+			void AssertCleanLog() const
+			{
+				std::string remaining;
+				std::istringstream lines(capturedLog);
+				for (std::string entry; std::getline(lines, entry);)
+				{
+					if (IsLibplaceboSlowTimingNote(entry))
+						continue;
+					if (entry.find("Attempted to modify an immutable shader!") != std::string::npos)
+						continue;
+					remaining += entry + "\n";
+				}
+				Assert::IsTrue(remaining.empty(), W("libplacebo logged a warning or error: " + remaining).c_str());
+			}
+			Device(const Device&) = delete;
+			Device& operator=(const Device&) = delete;
+		};
+
+		struct ScopedExtendedRangeHooksRelease
+		{
+			ExtendedRange::Hooks& hooks;
+			explicit ScopedExtendedRangeHooksRelease(ExtendedRange::Hooks& h) noexcept : hooks(h) {}
+			~ScopedExtendedRangeHooksRelease() { hooks.Release(); }
+			ScopedExtendedRangeHooksRelease(const ScopedExtendedRangeHooksRelease&) = delete;
+			ScopedExtendedRangeHooksRelease& operator=(const ScopedExtendedRangeHooksRelease&) = delete;
+		};
+
+		struct ScopedExtendedRangeStageRelease
+		{
+			ExtendedRangeStage::Stage& stage;
+			explicit ScopedExtendedRangeStageRelease(ExtendedRangeStage::Stage& s) noexcept : stage(s) {}
+			~ScopedExtendedRangeStageRelease() { stage.Release(); }
+			ScopedExtendedRangeStageRelease(const ScopedExtendedRangeStageRelease&) = delete;
+			ScopedExtendedRangeStageRelease& operator=(const ScopedExtendedRangeStageRelease&) = delete;
+		};
+
+		struct ScopedAdaptiveRelease
+		{
+			AdaptiveDownscale::Module& module;
+			explicit ScopedAdaptiveRelease(AdaptiveDownscale::Module& m) noexcept : module(m) {}
+			~ScopedAdaptiveRelease() { module.Release(); }
+			ScopedAdaptiveRelease(const ScopedAdaptiveRelease&) = delete;
+			ScopedAdaptiveRelease& operator=(const ScopedAdaptiveRelease&) = delete;
 		};
 	}
 
@@ -182,6 +247,7 @@ namespace VideoProcessorTest
 					f.moreCases = moreCases != 0;
 					// Today's host code (29c3843d RenderLocked, Stage 10) on its own hooks.
 					ExtendedRange::Hooks todays;
+					ScopedExtendedRangeHooksRelease todaysGuard(todays);
 					const Rendered a = RenderWith(dev.d3d->gpu, dev.renderer, planes, c.sp, c.st, c.op, c.ot, c.scale,
 						[&](pl_frame& image, const pl_frame& out, std::vector<const pl_hook*>& list) {
 							ExtendedRange::Settings s;
@@ -190,13 +256,12 @@ namespace VideoProcessorTest
 							ExtendedRange::Prepare(d, todays, image.color, out.color, list, image.num_planes == 1);
 						});
 					ExtendedRangeStage::Stage stage;
+					ScopedExtendedRangeStageRelease stageGuard(stage);
 					const Rendered b = RenderWith(dev.d3d->gpu, dev.renderer, planes, c.sp, c.st, c.op, c.ot, c.scale,
 						[&](pl_frame& image, const pl_frame& out, std::vector<const pl_hook*>& list) {
 							f.singlePlaneRgb = image.num_planes == 1;
 							stage.Prepare(f, image.color, out.color, list);
 						});
-					todays.Release();
-					stage.Release();
 					Assert::IsTrue(a.ok && b.ok, W("render failed: " + a.error + " / " + b.error).c_str());
 					Assert::AreEqual(0, MaxDifference(a, b), L"the stage must render today's codes exactly");
 					if (stage.LastDecision().Active())
@@ -208,6 +273,7 @@ namespace VideoProcessorTest
 						Assert::IsTrue(b.Green(static_cast<int>((codes.size() - 0.5) * col), y) > 940, L"WTW (code 1019) clipped");
 					}
 				}
+			dev.AssertCleanLog();
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveUpscaleStageRendersTodaysCodes)
@@ -221,9 +287,15 @@ namespace VideoProcessorTest
 			// Today's host code (29c3843d RenderLocked, Stage 8b upscale branch, no motion, no NLS) on
 			// its own module; the stage on another. Three frames: the module's temporal state.
 			AdaptiveDownscale::Module todays;
+			ScopedAdaptiveRelease todaysGuard(todays);
 			AdaptiveDownscale::Module moved;
+			ScopedAdaptiveRelease movedGuard(moved);
 			AdaptiveDownscaleStage::Stage stage{ moved };
 			const AdaptiveDownscale::Settings settings;
+			const Rendered unhooked = RenderWith(dev.d3d->gpu, dev.renderer, planes, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
+				PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22, 2.0,
+				[](pl_frame&, const pl_frame&, std::vector<const pl_hook*>&) {});
+			Assert::IsTrue(unhooked.ok, W("unhooked upscale baseline failed: " + unhooked.error).c_str());
 			for (int frameIndex = 1; frameIndex <= 3; ++frameIndex)
 			{
 				const Rendered a = RenderWith(dev.d3d->gpu, dev.renderer, planes, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
@@ -277,9 +349,10 @@ namespace VideoProcessorTest
 					});
 				Assert::IsTrue(a.ok && b.ok, W("render failed: " + a.error + " / " + b.error).c_str());
 				Assert::AreEqual(0, MaxDifference(a, b), L"the stage must render today's codes exactly");
+				Assert::IsTrue(MaxDifference(unhooked, b) > 0,
+					L"TD-46 negative control: adaptive stage output must diverge from unhooked baseline");
 			}
-			todays.Release();
-			moved.Release();
+			dev.AssertCleanLog();
 		}
 
 		BEGIN_TEST_METHOD_ATTRIBUTE(AdaptiveDownscaleStageRendersTodaysCodes)
@@ -294,9 +367,15 @@ namespace VideoProcessorTest
 			Assert::IsTrue(dev.d3d && dev.renderer, L"Could not create the libplacebo test device");
 			const ExtendedRangeGpuProbe::Planes planes = ExtendedRangeGpuProbe::Edges();
 			AdaptiveDownscale::Module todays;
+			ScopedAdaptiveRelease todaysGuard(todays);
 			AdaptiveDownscale::Module moved;
+			ScopedAdaptiveRelease movedGuard(moved);
 			AdaptiveDownscaleStage::Stage stage{ moved };
 			const AdaptiveDownscale::Settings settings;
+			const Rendered unhooked = RenderWith(dev.d3d->gpu, dev.renderer, planes, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
+				PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22, 0.5,
+				[](pl_frame&, const pl_frame&, std::vector<const pl_hook*>&) {});
+			Assert::IsTrue(unhooked.ok, W("unhooked downscale baseline failed: " + unhooked.error).c_str());
 			for (int frameIndex = 1; frameIndex <= 3; ++frameIndex)
 			{
 				const Rendered a = RenderWith(dev.d3d->gpu, dev.renderer, planes, PL_COLOR_PRIM_BT_709, PL_COLOR_TRC_GAMMA22,
@@ -342,9 +421,10 @@ namespace VideoProcessorTest
 					});
 				Assert::IsTrue(a.ok && b.ok, W("render failed: " + a.error + " / " + b.error).c_str());
 				Assert::AreEqual(0, MaxDifference(a, b), L"the stage must render today's codes exactly");
+				Assert::IsTrue(MaxDifference(unhooked, b) > 0,
+					L"TD-46 negative control: adaptive stage output must diverge from unhooked baseline");
 			}
-			todays.Release();
-			moved.Release();
+			dev.AssertCleanLog();
 		}
 	};
 }

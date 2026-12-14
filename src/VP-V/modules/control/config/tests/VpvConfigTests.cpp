@@ -1269,6 +1269,7 @@ namespace
 			return;
 		}
 		// The VP-V page fits the default window: no sideways scroll on any unit sub-page.
+		struct WindowHideGuard { QWidget& w; ~WindowHideGuard() { w.hide(); } } hideGuard{ dlg };
 		dlg.resize(1040, 700);
 		dlg.show();
 		auto* pages = dlg.findChild<QStackedWidget*>(QStringLiteral("vpv.settingsPages"));
@@ -3977,10 +3978,31 @@ namespace
 				require(!driveTimer->isActive(),
 					"D3: vpv.drivepage.pages timer should remain stopped while VP-V page is active");
 
+				struct ScopedWidgetReattach
+				{
+					QWidget* widget = nullptr;
+					QWidget* parent = nullptr;
+					QLayout* layout = nullptr;
+					bool attached = true;
+					void Detach()
+					{
+						widget->setParent(nullptr);
+						attached = false;
+					}
+					void Reattach()
+					{
+						if (attached || !widget) return;
+						if (layout) layout->addWidget(widget);
+						else if (parent) widget->setParent(parent);
+						attached = true;
+					}
+					~ScopedWidgetReattach() { Reattach(); }
+				};
 				QWidget* origParent = root->parentWidget();
 				QLayout* origLayout = origParent ? origParent->layout() : nullptr;
 				require(origParent != nullptr, "D3: vpv.section has no parent widget before detach");
-				root->setParent(nullptr);
+				ScopedWidgetReattach reattachRoot{ root, origParent, origLayout, true };
+				reattachRoot.Detach();
 				QCoreApplication::processEvents();
 				require(!rootTimer->isActive(),
 					"D3: detaching an ACTIVE vpv.section did not stop vpv.fallbacks timer");
@@ -3988,8 +4010,7 @@ namespace
 				require(!rootTimer->isActive(),
 					"D3: vpv.fallbacks timer restarted unexpectedly while vpv.section was detached");
 
-				if (origLayout) origLayout->addWidget(root);
-				else root->setParent(origParent);
+				reattachRoot.Reattach();
 				root->setVisible(true);
 				VpvConfigEditorAccess::SelectDialogPage(dlg, QStringLiteral("VP-V"));
 				dlg.show();
@@ -4032,10 +4053,31 @@ namespace
 				require(!rootTimer->isActive(),
 					"D3: vpv.fallbacks timer should remain stopped while Dynamic Drive page is active");
 
+				struct ScopedWidgetReattach
+				{
+					QWidget* widget = nullptr;
+					QWidget* parent = nullptr;
+					QLayout* layout = nullptr;
+					bool attached = true;
+					void Detach()
+					{
+						widget->setParent(nullptr);
+						attached = false;
+					}
+					void Reattach()
+					{
+						if (attached || !widget) return;
+						if (layout) layout->addWidget(widget);
+						else if (parent) widget->setParent(parent);
+						attached = true;
+					}
+					~ScopedWidgetReattach() { Reattach(); }
+				};
 				QWidget* origParent = drivePages->parentWidget();
 				QLayout* origLayout = origParent ? origParent->layout() : nullptr;
 				require(origParent != nullptr, "D3: vpv.drivepage.pages has no parent widget before detach");
-				drivePages->setParent(nullptr);
+				ScopedWidgetReattach reattachDrive{ drivePages, origParent, origLayout, true };
+				reattachDrive.Detach();
 				QCoreApplication::processEvents();
 				require(!driveTimer->isActive(),
 					"D3: detaching an ACTIVE vpv.drivepage.pages did not stop driveTimer");
@@ -4043,8 +4085,7 @@ namespace
 				require(!driveTimer->isActive(),
 					"D3: vpv.drivepage.pages timer restarted unexpectedly while detached");
 
-				if (origLayout) origLayout->addWidget(drivePages);
-				else drivePages->setParent(origParent);
+				reattachDrive.Reattach();
 				drivePages->setVisible(true);
 				VpvConfigEditorAccess::SelectDialogPage(dlg, QStringLiteral("Dynamic Drive"));
 				dlg.show();
@@ -6456,6 +6497,7 @@ namespace
 		control<QCheckBox>(dlg, Vpv::ObjectName("developer.toggle"))->setChecked(true);
 		QCoreApplication::processEvents();
 
+		struct WindowHideGuard { QWidget& w; ~WindowHideGuard() { w.hide(); } } hideGuard{ dlg };
 		dlg.resize(1040, 700);
 		dlg.show();
 		QCoreApplication::processEvents();

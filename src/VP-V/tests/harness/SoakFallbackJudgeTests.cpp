@@ -116,14 +116,43 @@ namespace SoakFallbackJudgeTest
 
 		TEST_METHOD(DvTrimsFailsWhenJudgedAndIsOutOfScopeOtherwise)
 		{
-			FallbackCatalog::Decision trims;
-			trims.id = "DV trims";
-			trims.engaged = true;
-			trims.reason = "shaders\\DV trims.glsl did not load";
-			const std::string heading = Heading({ StableLanePrecision(), trims });
-			Assert::IsFalse(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), true).pass, L"DV trims must fail (Phase 3b)");
-			Assert::IsTrue(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), false).pass,
-				L"Phase 6d keeps its original scope (appearance only)");
+			// Production DV fallback IDs ("Dolby Vision trims", "DV tone mapping") and legacy "DV trims" fail when judgeDvTrims == true.
+			const char* const kProductionDvIds[] = {
+				"Dolby Vision trims",
+				"DV tone mapping",
+				"DV trims",
+			};
+			for (const char* dvId : kProductionDvIds)
+			{
+				FallbackCatalog::Decision dv;
+				dv.id = dvId;
+				dv.engaged = true;
+				dv.reason = "dynamic trim stage bypassed";
+				const std::string heading = Heading({ StableLanePrecision(), dv });
+				Assert::IsFalse(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), true).pass,
+					L"production DV fallback ID must fail when judgeDvTrims == true");
+				Assert::IsTrue(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), false).pass,
+					L"non-.glsl DV fallback stays out of scope when judgeDvTrims == false");
+			}
+
+			// Shader-load failures for .glsl hooks fail unconditionally, even when judgeDvTrims == false.
+			const char* const kShaderFailReasons[] = {
+				"shaders\\Dolby Vision trims.glsl did not load",
+				"shaders\\DV trims.glsl did not load",
+				"shaders\\SDR tone shape.glsl did not load",
+			};
+			for (const char* reason : kShaderFailReasons)
+			{
+				FallbackCatalog::Decision trims;
+				trims.id = "Dolby Vision trims";
+				trims.engaged = true;
+				trims.reason = reason;
+				const std::string heading = Heading({ StableLanePrecision(), trims });
+				Assert::IsFalse(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), true).pass,
+					L"DV/SDR .glsl shader-load failure must fail when judgeDvTrims == true");
+				Assert::IsFalse(SoakFallbackJudge::JudgeAppearanceAndTrims(heading, true, Capability(), false).pass,
+					L"DV/SDR .glsl shader-load failure must fail unconditionally even when judgeDvTrims == false");
+			}
 		}
 
 		TEST_METHOD(OtherAppearanceEntriesStillFail)

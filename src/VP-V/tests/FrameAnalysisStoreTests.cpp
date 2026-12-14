@@ -313,8 +313,27 @@ namespace FrameAnalysisStoreTestsNs
 					}
 				}
 			};
-			std::thread r1(reader), r2(reader);
-			std::thread writer([&]()
+			std::thread r1, r2, writer;
+			struct JoinGuard
+			{
+				std::atomic<bool>& stop;
+				std::thread& r1;
+				std::thread& r2;
+				std::thread& writer;
+				~JoinGuard()
+				{
+					stop.store(true);
+					if (writer.joinable())
+						writer.join();
+					if (r1.joinable())
+						r1.join();
+					if (r2.joinable())
+						r2.join();
+				}
+			} joinGuard{ stop, r1, r2, writer };
+			r1 = std::thread(reader);
+			r2 = std::thread(reader);
+			writer = std::thread([&]()
 			{
 				for (uint64_t s = 1; s <= 20000; ++s)
 				{

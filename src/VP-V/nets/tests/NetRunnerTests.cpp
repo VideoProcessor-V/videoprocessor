@@ -17,6 +17,7 @@
 #include "NetTestSupport.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1520,6 +1521,9 @@ namespace NetRunnerTestsNs
 			}
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(GlslMiniUnsignedShiftsMatrixScalarCommentsAndConcurrency)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GlslMiniUnsignedShiftsMatrixScalarCommentsAndConcurrency)
 		{
 			Glsl::Program prog;
@@ -1529,6 +1533,9 @@ namespace NetRunnerTestsNs
 
 			const char* src =
 				"float helper(float x) { float y = x * 2.0; return y + 1.0; }\n"
+				"vec4 shift_contrast() {\n"
+				"    return vec4(float(0x80000000u >> 1), float(int(0x80000000u) >> 1), 0.0, 0.0);\n"
+				"}\n"
 				"vec4 hook() {\n"
 				"    uint a = 0x80000000u;\n"
 				"    uint b = 0xFFFFFFFFu;\n"
@@ -1549,24 +1556,59 @@ namespace NetRunnerTestsNs
 				"}\n";
 			Assert::IsTrue(prog.Parse(src, &err), W(err).c_str());
 
-			std::vector<std::thread> workers;
+			struct WorkerResult { bool ok = true; std::string err; float got[4]{}; };
+			std::array<WorkerResult, 4> results;
+			{
+				std::vector<std::thread> workers;
+				workers.reserve(4);
+				struct WorkerJoinGuard {
+					std::vector<std::thread>& w;
+					~WorkerJoinGuard() { for (auto& th : w) if (th.joinable()) th.join(); }
+				} joinGuard{ workers };
+				for (int t = 0; t < 4; ++t)
+				{
+					workers.emplace_back([&, t]() {
+						for (int k = 0; k < 50; ++k)
+						{
+							Glsl::Context ctx;
+							ctx.externs.resize(prog.Externs().size());
+							Glsl::Value out;
+							if (!prog.Call("hook", ctx, out))
+							{
+								results[t].ok = false;
+								results[t].err = ctx.error;
+								return;
+							}
+							for (int i = 0; i < 4; ++i)
+								results[t].got[i] = out.f[i];
+							if (std::fabs(out.f[0] - 1.0f) > 1e-6f || std::fabs(out.f[1] - 7.0f) > 1e-6f ||
+								std::fabs(out.f[2] - (-4.0f)) > 1e-6f || std::fabs(out.f[3] - 8.0f) > 1e-6f)
+							{
+								results[t].ok = false;
+								results[t].err = "unexpected hook() output on iteration " + std::to_string(k);
+								return;
+							}
+						}
+					});
+				}
+			}
 			for (int t = 0; t < 4; ++t)
 			{
-				workers.emplace_back([&]() {
-					for (int k = 0; k < 50; ++k)
-					{
-						Glsl::Context ctx;
-						ctx.externs.resize(prog.Externs().size());
-						Glsl::Value out;
-						Assert::IsTrue(prog.Call("hook", ctx, out), W(ctx.error).c_str());
-						Assert::AreEqual(1.0f, out.f[0], 1e-6f);
-						Assert::AreEqual(7.0f, out.f[1], 1e-6f);
-						Assert::AreEqual(-4.0f, out.f[2], 1e-6f);
-						Assert::AreEqual(8.0f, out.f[3], 1e-6f);
-					}
-				});
+				Assert::IsTrue(results[t].ok, W(results[t].err).c_str());
+				Assert::AreEqual(1.0f, results[t].got[0], 1e-6f);
+				Assert::AreEqual(7.0f, results[t].got[1], 1e-6f);
+				Assert::AreEqual(-4.0f, results[t].got[2], 1e-6f);
+				Assert::AreEqual(8.0f, results[t].got[3], 1e-6f);
 			}
-			for (auto& th : workers) th.join();
+
+			// Same-program negative control: unsigned logical right shift vs signed arithmetic right shift.
+			Glsl::Context sctx;
+			sctx.externs.resize(prog.Externs().size());
+			Glsl::Value shiftOut;
+			Assert::IsTrue(prog.Call("shift_contrast", sctx, shiftOut), W(sctx.error).c_str());
+			Assert::AreEqual(1073741824.0f, shiftOut.f[0], 0.0f, L"unsigned logical right shift 0x80000000u >> 1 is +1073741824");
+			Assert::AreEqual(-1073741824.0f, shiftOut.f[1], 0.0f, L"negative control: signed arithmetic right shift int(0x80000000u) >> 1 is -1073741824");
+			Assert::IsTrue(shiftOut.f[0] > 0.0f && shiftOut.f[1] < 0.0f, L"unsigned logical shift and signed arithmetic shift have opposite signs");
 		}
 
 		TEST_METHOD(JsonSurrogatesNumbersAndNegInfinityHash)

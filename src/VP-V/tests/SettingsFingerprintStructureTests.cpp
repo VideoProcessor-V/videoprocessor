@@ -109,6 +109,13 @@ namespace SettingsFingerprintStructure
 			// intentionally retired keys accepted for legacy configs and normalized to defaults without perturbing the fingerprint.
 			{ "dither_vectors", "FINGERPRINT_UNCHANGED", "Wave B retirement normalization: dither_vectors (own/auto) is accepted and normalized to default without altering fingerprint" },
 			{ "interpolation_grain", "FINGERPRINT_UNCHANGED", "Wave B retirement normalization: interpolation_grain (blend/preserve) is accepted and normalized to default without altering fingerprint" },
+			// Explicit UI-only [vpv] retirement decision records (persisted for Config UI, not live renderer settings):
+			{ "retirement_a", "FINGERPRINT_UNCHANGED", "UI-only [vpv] retirement decision record (not a live renderer setting)" },
+			{ "retirement_b", "FINGERPRINT_UNCHANGED", "UI-only [vpv] retirement decision record (not a live renderer setting)" },
+			{ "retirement_c", "FINGERPRINT_UNCHANGED", "UI-only [vpv] retirement decision record (not a live renderer setting)" },
+			{ "retirement_d", "FINGERPRINT_UNCHANGED", "UI-only [vpv] retirement decision record (not a live renderer setting)" },
+			// Unwired placeholder candidate slot (scaling.chroma_upscale, Status::Placeholder):
+			{ "chroma_upscale_vp", "FINGERPRINT_UNCHANGED", "unwired placeholder candidate (scaling.chroma_upscale Status::Placeholder); accepted by schema without altering active renderer fingerprint" },
 			// ALLOWLIST-FINGERPRINT-END
 		};
 		return list;
@@ -128,11 +135,6 @@ namespace SettingsFingerprintStructure
 	{
 		static const std::vector<Exception> list = {
 			// ALLOWLIST-DOCS-BEGIN
-			{ "dejudder_est_still_zero", "UNDOCUMENTED", "GAP: not in docs/settings/VP-settings-reference.md (documentation gap)" },
-			{ "dejudder_source_warp_filter", "UNDOCUMENTED", "GAP: not in docs/settings/VP-settings-reference.md (documentation gap)" },
-			{ "entrance_gpu_drain", "UNDOCUMENTED", "GAP: expert [vpv] workaround not in docs/settings/VP-settings-reference.md (documentation gap)" },
-			{ "dither_need", "UNDOCUMENTED", "GAP: [vpv] dither_need documented in MASTER-SETTINGS.md and the dither README, not yet in docs/settings/VP-settings-reference.md" },
-			{ "pipeline_entrance_once", "UNDOCUMENTED", "GAP: B3 [vpv] switch not in docs/settings/VP-settings-reference.md (documentation gap)" },
 			// ALLOWLIST-DOCS-END
 		};
 		return list;
@@ -290,6 +292,23 @@ namespace SettingsFingerprintStructure
 		}
 	}
 
+	// TD-08: Extended evaluation carrying parsed renderer state from VideoProcessorLibplaceboSettingsDumpForTest.
+	struct SplitEvaluation : Evaluation
+	{
+		std::string liveFingerprint;
+		std::string restartFingerprint;
+		std::string parsedDumpBody;
+	};
+
+	inline std::string DropLeadingFingerprintFields(const std::string& rawFp)
+	{
+		const std::vector<std::string> fields = Split(rawFp, '|');
+		std::string out;
+		for (size_t i = 2; i < fields.size(); ++i)
+			out += (i > 2 ? "|" : "") + fields[i];
+		return out;
+	}
+
 	class SplitRenderer
 	{
 	public:
@@ -300,6 +319,7 @@ namespace SettingsFingerprintStructure
 			if (!module_) return;
 			describe_ = reinterpret_cast<Export>(GetProcAddress(module_, "VideoProcessorLibplaceboDescribeSettingsForTest"));
 			fingerprint_ = reinterpret_cast<Export>(GetProcAddress(module_, "VideoProcessorLibplaceboSettingsFingerprintForTest"));
+			dump_ = reinterpret_cast<SettingsDumpFn>(GetProcAddress(module_, "VideoProcessorLibplaceboSettingsDumpForTest"));
 			char temp[MAX_PATH] = {};
 			GetTempPathA(MAX_PATH, temp);
 			static unsigned long instanceId = 0;
@@ -321,11 +341,11 @@ namespace SettingsFingerprintStructure
 		SplitRenderer(const SplitRenderer&) = delete;
 		SplitRenderer& operator=(const SplitRenderer&) = delete;
 
-		bool Ready() const { return module_ && describe_ && fingerprint_; }
+		bool Ready() const { return module_ && describe_ && fingerprint_ && dump_; }
 
-		Evaluation EvaluateSplit(const std::string& hostText, const std::string& vpvText = std::string())
+		SplitEvaluation EvaluateSplit(const std::string& hostText, const std::string& vpvText = std::string())
 		{
-			Evaluation e;
+			SplitEvaluation e;
 			const std::string sub = folder_ + "r" + std::to_string(counter_++) + "\\";
 			CreateDirectoryA(sub.c_str(), nullptr);
 			writtenDirs_.push_back(sub);
@@ -353,11 +373,36 @@ namespace SettingsFingerprintStructure
 			std::vector<std::string> fields = Split(buffer.data(), '|');
 			if (fields.size() > 2) fields.erase(fields.begin(), fields.begin() + 2);
 			e.fingerprint = fields;
+			std::fill(buffer.begin(), buffer.end(), '\0');
+			const int dumped = dump_(hostPath.c_str(), buffer.data(), static_cast<int>(buffer.size()));
+			if (dumped <= 0) return e;
+			std::string dumpText(buffer.data());
+			dumpText.erase(std::remove(dumpText.begin(), dumpText.end(), '\r'), dumpText.end());
+			static const std::string kLiveMarker = "@@fingerprint-live\n";
+			static const std::string kRestartMarker = "@@fingerprint-restart\n";
+			const size_t livePos = dumpText.find(kLiveMarker);
+			const size_t restartPos = dumpText.find(kRestartMarker);
+			if (livePos == std::string::npos || restartPos == std::string::npos || restartPos < livePos)
+				return e;
+			for (const std::string& line : Split(dumpText.substr(0, livePos), '\n'))
+			{
+				if (line.empty() || line.rfind("configurationIdentity=", 0) == 0 || line.rfind("configurationPath=", 0) == 0
+					|| line.rfind("profileValues=", 0) == 0)
+					continue;
+				e.parsedDumpBody += line;
+				e.parsedDumpBody += '\n';
+			}
+			std::string liveRaw = dumpText.substr(livePos + kLiveMarker.size(), restartPos - (livePos + kLiveMarker.size()));
+			while (!liveRaw.empty() && liveRaw.back() == '\n') liveRaw.pop_back();
+			e.liveFingerprint = DropLeadingFingerprintFields(liveRaw);
+			std::string restartRaw = dumpText.substr(restartPos + kRestartMarker.size());
+			while (!restartRaw.empty() && restartRaw.back() == '\n') restartRaw.pop_back();
+			e.restartFingerprint = DropLeadingFingerprintFields(restartRaw);
 			e.ok = true;
 			return e;
 		}
 
-		Evaluation EvaluateMixed(const std::string& mixedText)
+		SplitEvaluation EvaluateMixed(const std::string& mixedText)
 		{
 			std::string hostText, vpvText;
 			SplitMixedConfig(mixedText, hostText, vpvText);
@@ -366,9 +411,11 @@ namespace SettingsFingerprintStructure
 
 	private:
 		using Export = int(__cdecl*)(const char*, char*, int);
+		using SettingsDumpFn = int(__cdecl*)(const char* configPath, char* out, int size);
 		HMODULE module_ = nullptr;
 		Export describe_ = nullptr;
 		Export fingerprint_ = nullptr;
+		SettingsDumpFn dump_ = nullptr;
 		std::string folder_;
 		std::vector<std::string> writtenFiles_;
 		std::vector<std::string> writtenDirs_;
@@ -475,14 +522,35 @@ namespace SettingsFingerprintStructureTest
 				for (const std::string& k : ValidatedKeys(text))
 					if (!vpvSet.count(k)) universe.emplace_back(k, false);
 			}
-			const Evaluation base = renderer.EvaluateSplit(Base());
+			const SplitEvaluation base = renderer.EvaluateSplit(Base());
 			Assert::IsTrue(base.ok, L"the base configuration loads");
-			const Evaluation again = renderer.EvaluateSplit(Base());
-			Assert::IsTrue(again.ok && again.fingerprint == base.fingerprint, L"the same file twice gives the same fingerprint");
+			const SplitEvaluation again = renderer.EvaluateSplit(Base());
+			Assert::IsTrue(again.ok && again.fingerprint == base.fingerprint
+				&& again.restartFingerprint == base.restartFingerprint
+				&& again.parsedDumpBody == base.parsedDumpBody,
+				L"the same file twice gives the same fingerprint and parsed renderer dump");
 			Assert::IsTrue(base.fingerprint.size() > 100, L"the fingerprint has many fields");
-			// Negative control: an unknown key must not move the fingerprint (it is not a hash of the file text).
-			const Evaluation control = renderer.EvaluateSplit(Base() + "# a comment that changes the file text only\n\n");
-			Assert::IsTrue(control.ok && control.fingerprint == base.fingerprint, L"a comment leaves the fingerprint unchanged");
+			// Negative control: a comment must not move fingerprint or parsed renderer dump.
+			const SplitEvaluation control = renderer.EvaluateSplit(Base() + "# a comment that changes the file text only\n\n");
+			Assert::IsTrue(control.ok && control.fingerprint == base.fingerprint
+				&& control.restartFingerprint == base.restartFingerprint
+				&& control.parsedDumpBody == base.parsedDumpBody,
+				L"a comment leaves the fingerprint and parsed dump unchanged");
+
+			// TD-08 same-input negative control: retirement_a under [vprenderer.Default] echoes into liveFingerprint
+			// (raw profileValues) while leaving parsed renderer state (describe, restartFingerprint, parsedDumpBody) unchanged.
+			{
+				const SplitEvaluation unwired = renderer.EvaluateSplit(Base(), "[vprenderer.Default]\nretirement_a: approve\n");
+				Assert::IsTrue(unwired.ok, L"TD-08 negative control: retirement_a config must load");
+				Assert::AreNotEqual(base.liveFingerprint, unwired.liveFingerprint,
+					L"TD-08 negative control: raw liveFingerprint tautologically changes on unwired profileValues echo");
+				Assert::AreEqual(base.describe, unwired.describe,
+					L"TD-08 negative control: unwired key must leave describe unchanged");
+				Assert::AreEqual(base.restartFingerprint, unwired.restartFingerprint,
+					L"TD-08 negative control: unwired key must leave restartFingerprint unchanged");
+				Assert::AreEqual(base.parsedDumpBody, unwired.parsedDumpBody,
+					L"TD-08 negative control: unwired key must leave parsedDumpBody unchanged");
+			}
 
 			std::vector<std::pair<std::string, std::string>> found;
 			std::map<std::string, int> counts;
@@ -494,14 +562,18 @@ namespace SettingsFingerprintStructureTest
 				{
 					if (!Accepts(key, probe)) continue;
 					accepted = true;
-					const Evaluation e = entry.second
+					const SplitEvaluation e = entry.second
 						? renderer.EvaluateSplit(Base(), "[vpv]\n" + key + ": " + probe + "\n")
 						: (Vpv::SidecarConfig::IsVpvOwnedKey("vprenderer.default", key, probe)
 							? renderer.EvaluateSplit(Base(), "[vprenderer.Default]\n" + key + ": " + probe + "\n")
 							: renderer.EvaluateSplit(Base() + key + ": " + probe + "\n"));
 					if (!e.ok) continue;
 					loaded = true;
-					if (e.fingerprint != base.fingerprint) { changed = true; break; }
+					// TD-08: Require parsed renderer state change (not just raw profileValues liveFingerprint echo).
+					const bool parsedChanged = (e.describe != base.describe)
+						|| (e.restartFingerprint != base.restartFingerprint)
+						|| (e.parsedDumpBody != base.parsedDumpBody);
+					if (parsedChanged) { changed = true; break; }
 					if (e.describe != base.describe) describeChanged = true;
 				}
 				if (changed) { ++counts["changed"]; continue; }
@@ -564,6 +636,29 @@ namespace SettingsFingerprintStructureTest
 				if (fc.key && *fc.key) keys.insert(fc.key);
 			for (const OriginalPathway::Override& o : OriginalPathway::Overrides()) keys.insert(o.key);
 			for (const std::string& k : VpvKeys(HeaderText())) keys.insert(k);
+			// TD-35: Union with every validated key and IsKnownGlobalKey entry in VpvSchemaKeys.h.
+			{
+				const std::string vpvSchemaText = ReadFile(RepoRoot() + "src\\VP-V\\modules\\control\\config\\VpvSchemaKeys.h");
+				Assert::IsFalse(vpvSchemaText.empty(), L"VpvSchemaKeys.h must load");
+				static const std::regex keyEq(R"re(\bkey\s*==\s*"([^"]+)")re");
+				size_t schemaKeyCount = 0;
+				for (std::sregex_iterator it(vpvSchemaText.begin(), vpvSchemaText.end(), keyEq), end; it != end; ++it)
+				{
+					keys.insert((*it)[1].str());
+					++schemaKeyCount;
+				}
+				Assert::IsTrue(schemaKeyCount > 200u, L"TD-35 parser floor: VpvSchemaKeys.h must yield >200 keys");
+				const std::string globalBody = FunctionBody(vpvSchemaText, "inline bool IsKnownGlobalKey(");
+				Assert::IsFalse(globalBody.empty(), L"TD-35 parser floor: IsKnownGlobalKey( must be found");
+				static const std::regex quoted(R"re("([a-z0-9_]+)")re");
+				size_t globalCount = 0;
+				for (std::sregex_iterator it(globalBody.begin(), globalBody.end(), quoted), end; it != end; ++it)
+				{
+					const std::string k = (*it)[1].str();
+					if (k != "vpv") { keys.insert(k); ++globalCount; }
+				}
+				Assert::IsTrue(globalCount >= 15u, L"TD-35 parser floor: IsKnownGlobalKey must yield [vpv] global keys");
+			}
 			keys.insert(table.pathwayKey);
 			std::vector<std::pair<std::string, std::string>> found;
 			for (const std::string& k : keys)

@@ -18,6 +18,7 @@
 #include <VP-V/core/VramUsers.h>
 #include <VP-V/core/lib/FileFrameTiming.h>
 #include <VP-V/modules/input/capture/EarlyUpload.h>
+#include <VP-V/host/VpvPreparedAnalysisOwner.h>
 #include <VP-V/modules/input/source_analysis/VpvAnalysisLuma.h>
 #include <VP-V/tests/VpLutGpuTestSupport.h>
 #include <VP-V/modules/motion/estimation/global_model/CameraProducts.h>
@@ -666,6 +667,8 @@ namespace NeonAuditFixCoreAndCameraNs
 				bool originalPathway = false;
 				std::string sourceRange;
 				uint8_t drawNominalRange = FileFrameTiming::kNominalRangeUnknown;
+				uint64_t currentGen = 0;
+				uint64_t currentFormatKey = 0;
 				~FakeHost()
 				{
 					if (regOnDestroy)
@@ -685,23 +688,36 @@ namespace NeonAuditFixCoreAndCameraNs
 			hostB->sourceRange = "auto";
 			hostB->drawNominalRange = FileFrameTiming::kNominalRangeLimited;
 
-			auto resolveRange = [&](const std::shared_ptr<FakeCache>& cache, const std::vector<std::shared_ptr<FakeHost>>& active) {
+			auto resolveRange = [&](
+				const std::shared_ptr<FakeCache>& cache,
+				const std::vector<std::shared_ptr<FakeHost>>& active,
+				uint64_t generation = 0u,
+				uint64_t stateFormatKey = 0u) {
 				uint8_t queuedRange = FileFrameTiming::kNominalRangeUnknown;
 				std::shared_ptr<FakeHost> owner;
 				if (!reg.Lookup(cache, owner, queuedRange))
 					queuedRange = FileFrameTiming::kNominalRangeUnknown;
-				const FakeHost* matched = nullptr;
+				std::vector<VpvPreparedAnalysisOwnerCandidate> candidates;
+				candidates.reserve(active.size());
+				size_t matchedIdx = ~size_t(0);
 				for (size_t i = 0; i < active.size(); ++i)
 				{
+					VpvPreparedAnalysisOwnerCandidate c;
+					c.originalPathway = active[i]->originalPathway;
+					c.havePublished = true;
+					c.sourceRange = active[i]->sourceRange;
+					c.drawNominalRange = active[i]->drawNominalRange;
+					c.currentGen = active[i]->currentGen;
+					c.currentFormatKey = active[i]->currentFormatKey;
 					if (owner && active[i] == owner)
-						matched = active[i].get();
+						matchedIdx = candidates.size();
+					candidates.push_back(std::move(c));
 				}
-				if (!matched)
-				{
+				if (matchedIdx == ~size_t(0))
 					queuedRange = FileFrameTiming::kNominalRangeUnknown;
-					if (active.size() == 1u)
-						matched = active[0].get();
-				}
+				// Call production VpvResolvePreparedAnalysisOwner directly (zero local re-implementation).
+				const VpvPreparedAnalysisOwnerCandidate* matched =
+					VpvResolvePreparedAnalysisOwner(candidates, matchedIdx, generation, stateFormatKey);
 				return VpvResolveNonDvSampleRangeOverride(
 					matched ? matched->originalPathway : true,
 					matched ? matched->sourceRange : std::string(),
@@ -775,7 +791,102 @@ namespace NeonAuditFixCoreAndCameraNs
 			Assert::AreEqual(int(VideoFrameSampleRange::UNKNOWN), int(resolveRange(cacheB, twoHosts)),
 				L"P1-02: ClearForHost(hostB) removes hostB's tracked entries");
 
-			// Structural verification on production LvrHostSubsystemBridges.cpp & LvrHostIngressAndQueue.cpp.
+			// Production VpvResolvePreparedAnalysisOwner multi-host findUnique disambiguation & collision negative control:
+			// 1) Ambiguous 2-host collision: hostA and hostB both at currentGen == 7 (formatKey == 0) -> nullptr / UNKNOWN.
+			hostA->currentGen = 7u;
+			hostB->currentGen = 7u;
+			hostA->currentFormatKey = 0x100u;
+			hostB->currentFormatKey = 0x200u;
+			Assert::AreEqual(int(VideoFrameSampleRange::UNKNOWN), int(resolveRange(untracked, twoHosts, 7u, 0u)),
+				L"P1-02 negative control: ambiguous 2-host currentGen collision must return nullptr / UNKNOWN");
+			// 2) Disambiguation by (currentGen, currentFormatKey) pair uniquely selects hostB -> LIMITED.
+			Assert::AreEqual(int(VideoFrameSampleRange::LIMITED), int(resolveRange(untracked, twoHosts, 7u, 0x200u)),
+				L"P1-02: unique (currentGen, currentFormatKey) pair disambiguates hostB");
+			// 3) Unique currentGen == 7 on hostB (hostA at 6) disambiguates hostB -> LIMITED even with stateFormatKey == 0.
+			hostA->currentGen = 6u;
+			Assert::AreEqual(int(VideoFrameSampleRange::LIMITED), int(resolveRange(untracked, twoHosts, 7u, 0u)),
+				L"P1-02: unique currentGen disambiguates hostB");
+			// 4) Negative control: unmatched generation + unmatched formatKey returns UNKNOWN.
+			Assert::AreEqual(int(VideoFrameSampleRange::UNKNOWN), int(resolveRange(untracked, twoHosts, 99u, 0x999u)),
+				L"P1-02 negative control: unmatched generation/formatKey returns UNKNOWN");
+
+			// Structural verification on production LvrHostSubsystemBridges.cpp & LvrHostIngressAndQueue.cpp
+			// with C/C++ comment stripping and balanced-brace body extraction.
+			auto stripCppComments = [](const std::string& src) {
+				std::string out;
+				out.reserve(src.size());
+				bool inLine = false, inBlock = false, inStr = false, inChr = false;
+				for (size_t i = 0; i < src.size(); ++i)
+				{
+					const char c = src[i];
+					const char next = (i + 1u < src.size()) ? src[i + 1u] : '\0';
+					if (inLine)
+					{
+						if (c == '\n') { inLine = false; out.push_back(c); }
+						continue;
+					}
+					if (inBlock)
+					{
+						if (c == '*' && next == '/') { inBlock = false; ++i; out.push_back(' '); }
+						continue;
+					}
+					if (inStr)
+					{
+						out.push_back(c);
+						if (c == '\\' && i + 1u < src.size()) { out.push_back(src[++i]); }
+						else if (c == '"') { inStr = false; }
+						continue;
+					}
+					if (inChr)
+					{
+						out.push_back(c);
+						if (c == '\\' && i + 1u < src.size()) { out.push_back(src[++i]); }
+						else if (c == '\'') { inChr = false; }
+						continue;
+					}
+					if (c == '/' && next == '/') { inLine = true; ++i; continue; }
+					if (c == '/' && next == '*') { inBlock = true; ++i; continue; }
+					if (c == '"') { inStr = true; out.push_back(c); continue; }
+					if (c == '\'') { inChr = true; out.push_back(c); continue; }
+					out.push_back(c);
+				}
+				return out;
+			};
+			auto extractFunctionBody = [](const std::string& stripped, const char* sig) {
+				const size_t fnAt = stripped.find(sig);
+				if (fnAt == std::string::npos) return std::string();
+				const size_t openBrace = stripped.find('{', fnAt);
+				if (openBrace == std::string::npos) return std::string();
+				int depth = 0;
+				bool inStr = false, inChr = false;
+				for (size_t i = openBrace; i < stripped.size(); ++i)
+				{
+					const char c = stripped[i];
+					if (inStr)
+					{
+						if (c == '\\' && i + 1u < stripped.size()) ++i;
+						else if (c == '"') inStr = false;
+						continue;
+					}
+					if (inChr)
+					{
+						if (c == '\\' && i + 1u < stripped.size()) ++i;
+						else if (c == '\'') inChr = false;
+						continue;
+					}
+					if (c == '"') { inStr = true; continue; }
+					if (c == '\'') { inChr = true; continue; }
+					if (c == '{') ++depth;
+					else if (c == '}')
+					{
+						--depth;
+						if (depth == 0)
+							return stripped.substr(fnAt, i - fnAt + 1u);
+					}
+				}
+				return std::string();
+			};
+
 			std::string filePath = __FILE__;
 			std::replace(filePath.begin(), filePath.end(), '/', '\\');
 			const size_t srcIdx = filePath.rfind("\\src\\");
@@ -786,12 +897,11 @@ namespace NeonAuditFixCoreAndCameraNs
 				Assert::IsTrue(in.is_open());
 				return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 			};
-			const std::string bridges = readSrc("src\\VP-V\\host\\LvrHostSubsystemBridges.cpp");
-			const size_t fnAt = bridges.find("VpvHostAccess::ImplState::PrepareFrameAnalysis(");
-			const size_t fnEnd = bridges.find("VpvHostAccess::ImplState::ConfigureIntentInterpreter()", fnAt);
-			Assert::IsTrue(fnAt != std::string::npos && fnEnd != std::string::npos);
-			const std::string body = bridges.substr(fnAt, fnEnd - fnAt);
+			const std::string bridges = stripCppComments(readSrc("src\\VP-V\\host\\LvrHostSubsystemBridges.cpp"));
+			const std::string body = extractFunctionBody(bridges, "VpvHostAccess::ImplState::PrepareFrameAnalysis(");
+			Assert::IsFalse(body.empty(), L"P1-02: could not extract PrepareFrameAnalysis body");
 			Assert::IsTrue(body.find("AnalysisCacheRegistry().Lookup(") != std::string::npos);
+			Assert::IsTrue(body.find("VpvResolvePreparedAnalysisOwner(") != std::string::npos);
 			Assert::IsTrue(body.find("candidates.size() == 1") != std::string::npos);
 			Assert::IsTrue(body.find("ownerRenderer") == std::string::npos,
 				L"P1-02: PrepareFrameAnalysis must never copy or dereference raw ownerRenderer");
@@ -800,7 +910,7 @@ namespace NeonAuditFixCoreAndCameraNs
 			Assert::IsTrue(body.find("FindRenderer") == std::string::npos,
 				L"P1-02: PrepareFrameAnalysis must never look up raw RendererState* by LibplaceboVideoRenderer*");
 
-			const std::string ingress = readSrc("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp");
+			const std::string ingress = stripCppComments(readSrc("src\\VP-V\\host\\LvrHostIngressAndQueue.cpp"));
 			Assert::IsTrue(ingress.find("VpvTrackAnalysisCache(") != std::string::npos);
 		}
 
@@ -865,6 +975,17 @@ namespace NeonAuditFixCoreAndCameraNs
 					(void)h;
 					pool.SyncVramDeclaration(&p103OwnerA, true);
 				});
+				struct WorkerGuard
+				{
+					std::atomic<bool>& flag;
+					std::thread& th;
+					~WorkerGuard()
+					{
+						flag.store(true, std::memory_order_release);
+						if (th.joinable())
+							th.join();
+					}
+				} workerGuard{ start, worker };
 				start.store(true, std::memory_order_release);
 				pool.Close();
 				worker.join();

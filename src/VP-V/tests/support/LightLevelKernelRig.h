@@ -70,10 +70,12 @@ namespace VideoProcessorTest
 				}
 			}
 			std::string LastError() const override { return error; }
+			~TestStaticTextures() { Clear(); }
 			void Clear()
 			{
-				for (auto& t : tex)
-					pl_tex_destroy(gpu, &t.second);
+				if (gpu)
+					for (auto& t : tex)
+						pl_tex_destroy(gpu, &t.second);
 				tex.clear();
 			}
 		};
@@ -95,6 +97,16 @@ namespace VideoProcessorTest
 			pl_gpu gpu = nullptr;
 			TestStaticTextures store;
 			VpLaneProducts::LightLevelKernel kernel;
+			struct ScopedKernelRelease
+			{
+				pl_gpu& gpu;
+				VpLaneProducts::LightLevelKernel& kernel;
+				~ScopedKernelRelease()
+				{
+					if (gpu)
+						kernel.Release(gpu);
+				}
+			} kernelGuard{ gpu, kernel };
 			explicit PreparedKernel(World& w, int dimsW = kW, int dimsH = kH)
 			{
 				gpu = w.gpu;
@@ -106,11 +118,7 @@ namespace VideoProcessorTest
 				const bool prepared = kernel.Prepare(w.gpu, w.dispatch, d);
 				Assert::IsTrue(prepared, ExtendedRangeGpuProbe::ToWide("P12 kernel: " + kernel.LastError() + " / " + store.error).c_str());
 			}
-			~PreparedKernel()
-			{
-				kernel.Release(gpu);
-				store.Clear();
-			}
+			~PreparedKernel() = default;
 			PreparedKernel(const PreparedKernel&) = delete;
 			PreparedKernel& operator=(const PreparedKernel&) = delete;
 		};

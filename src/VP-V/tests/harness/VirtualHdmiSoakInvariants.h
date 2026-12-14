@@ -2744,7 +2744,7 @@ namespace SoakInvariants
 					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n"),
 				MakeProbeSec("render_ahead: off\nrepeat_render_reuse: off\n", "", "",
 					"output_presentation: direct\ndiagnostic_vp_owned_dxgi_presenter: true\n"),
-				ProbeSignalKind::DuplicateFrames, true, false, "VP-owned direct render_ahead + repeat_render_reuse bit-exact parity" }
+				ProbeSignalKind::DuplicateFrames, true, false, "VP-owned direct render_ahead + fractional-cadence repeat_render_reuse bit-exact parity" }
 		};
 		return kProbes;
 	}

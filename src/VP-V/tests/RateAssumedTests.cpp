@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <deque>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <regex>
 #include <set>
@@ -56,6 +57,18 @@ namespace RateAssumedTest
 		}
 
 		bool Contains(const std::string& text, const std::string& part) { return text.find(part) != std::string::npos; }
+
+		struct ScopedAssumedRateCleanup
+		{
+			std::vector<std::string> sites;
+			ScopedAssumedRateCleanup(std::initializer_list<std::string> init) : sites(init) { Clear(); }
+			~ScopedAssumedRateCleanup() { Clear(); }
+			void Clear() const
+			{
+				for (const std::string& s : sites)
+					GeneralRate::MarkMeasured(s.c_str());
+			}
+		};
 
 		// ---- source text helpers for the structural checks -----------------------------------------
 		std::string SrcRoot()
@@ -228,8 +241,9 @@ namespace RateAssumedTest
 	public:
 		TEST_METHOD(UnmeasuredSiteIsListedOnceAndRemovedWhenMeasured)
 		{
-			GeneralRate::FallbackNotice notice;
 			const std::string site = "p6rate-test-A";
+			ScopedAssumedRateCleanup siteCleanup{ site };
+			GeneralRate::FallbackNotice notice;
 			Assert::IsTrue(EntriesFor(site).empty(), L"the site is not listed before its first fallback");
 
 			Assert::IsFalse(GeneralRate::NoteFallback(notice, false, site.c_str(), 24.0), L"NoteFallback returns `measured`");
@@ -248,10 +262,11 @@ namespace RateAssumedTest
 
 		TEST_METHOD(SitesAreTrackedIndependently)
 		{
-			GeneralRate::FallbackNotice noticeB;
-			GeneralRate::FallbackNotice noticeC;
 			const std::string siteB = "p6rate-test-B";
 			const std::string siteC = "p6rate-test-C";
+			ScopedAssumedRateCleanup siteCleanup{ siteB, siteC };
+			GeneralRate::FallbackNotice noticeB;
+			GeneralRate::FallbackNotice noticeC;
 			GeneralRate::NoteFallback(noticeB, false, siteB.c_str(), 60.0);
 			GeneralRate::NoteFallback(noticeC, false, siteC.c_str(), 24000.0 / 1001.0);
 			Assert::AreEqual(size_t(1), EntriesFor(siteB).size(), L"B listed");
@@ -269,8 +284,9 @@ namespace RateAssumedTest
 
 		TEST_METHOD(ReenteringTheFallbackListsTheSiteAgain)
 		{
-			GeneralRate::FallbackNotice notice;
 			const std::string site = "p6rate-test-D";
+			ScopedAssumedRateCleanup siteCleanup{ site };
+			GeneralRate::FallbackNotice notice;
 			GeneralRate::NoteFallback(notice, false, site.c_str(), 24.0);
 			GeneralRate::NoteFallback(notice, true, site.c_str(), 24.0);
 			Assert::IsTrue(EntriesFor(site).empty());
@@ -296,8 +312,9 @@ namespace RateAssumedTest
 		// Negative control: the log notice (FallbackNotice) behaves exactly as before.
 		TEST_METHOD(FallbackNoticeUsesUnchanged)
 		{
-			GeneralRate::FallbackNotice notice;
 			const std::string site = "p6rate-test-N";
+			ScopedAssumedRateCleanup siteCleanup{ site };
+			GeneralRate::FallbackNotice notice;
 			GeneralRate::NoteFallback(notice, false, site.c_str(), 24.0);
 			Assert::AreEqual(uint64_t(1), notice.Uses(), L"first fallback: one use");
 			GeneralRate::NoteFallback(notice, false, site.c_str(), 24.0);
@@ -316,14 +333,35 @@ namespace RateAssumedTest
 		{
 			const int kThreads = 4;
 			const int kToggles = 500;
-			std::vector<std::thread> threads;
+			ScopedAssumedRateCleanup siteCleanup{
+				"p6rate-test-T0", "p6rate-test-T1", "p6rate-test-T2", "p6rate-test-T3"
+			};
 			std::atomic<int> ready{ 0 };
+			std::atomic<bool> abortStart{ false };
+			std::vector<std::thread> threads;
+			threads.reserve(static_cast<size_t>(kThreads));
+			struct ThreadJoinGuard
+			{
+				std::atomic<bool>& abortStart;
+				std::vector<std::thread>& threads;
+				void JoinAll()
+				{
+					for (std::thread& thread : threads)
+						if (thread.joinable())
+							thread.join();
+				}
+				~ThreadJoinGuard()
+				{
+					abortStart.store(true, std::memory_order_release);
+					JoinAll();
+				}
+			} joinGuard{ abortStart, threads };
 			for (int t = 0; t < kThreads; ++t)
-				threads.emplace_back([t, kToggles, kThreads, &ready]() {
+				threads.emplace_back([t, kToggles, kThreads, &ready, &abortStart]() {
 					GeneralRate::FallbackNotice notice;
 					const std::string site = "p6rate-test-T" + std::to_string(t);
 					ready.fetch_add(1);
-					while (ready.load() < kThreads)
+					while (ready.load() < kThreads && !abortStart.load(std::memory_order_acquire))
 						std::this_thread::yield();
 					for (int i = 0; i < kToggles; ++i)
 					{
@@ -333,8 +371,7 @@ namespace RateAssumedTest
 					// Odd threads end assumed, even threads end measured.
 					GeneralRate::NoteFallback(notice, (t % 2) == 0, site.c_str(), 24.0 + t);
 				});
-			for (std::thread& thread : threads)
-				thread.join();
+			joinGuard.JoinAll();
 			for (int t = 0; t < kThreads; ++t)
 			{
 				const std::vector<GeneralRate::AssumedRate> listed = EntriesFor("p6rate-test-T" + std::to_string(t));
@@ -346,19 +383,15 @@ namespace RateAssumedTest
 					Assert::AreEqual(24.0 + t, listed[0].hz, 0.0);
 				}
 			}
-			for (int t = 1; t < kThreads; t += 2)
-			{
-				GeneralRate::FallbackNotice cleanup;
-				GeneralRate::NoteFallback(cleanup, false, ("p6rate-test-T" + std::to_string(t)).c_str(), 24.0 + t);
-				GeneralRate::NoteFallback(cleanup, true, ("p6rate-test-T" + std::to_string(t)).c_str(), 24.0 + t);
-			}
+			siteCleanup.Clear();
 		}
 
 		// The registry feeds the catalog entry: what NoteFallback lists is what the entry says.
 		TEST_METHOD(RegistryFeedsTheCatalogEntry)
 		{
-			GeneralRate::FallbackNotice notice;
 			const std::string site = "p6rate-test-E";
+			ScopedAssumedRateCleanup siteCleanup{ site };
+			GeneralRate::FallbackNotice notice;
 			GeneralRate::NoteFallback(notice, false, site.c_str(), 24.0);
 			FallbackCatalog::Decision d = FallbackCatalog::RateAssumed(EntriesFor(site));
 			Assert::IsTrue(d.engaged, L"an assumed site engages the entry");

@@ -31,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -1022,24 +1023,44 @@ namespace ProductCatalogTestsNs
 			Assert::IsTrue(doc.find("external view: ") != std::string::npos, L"the consumer table prints the undeclared render-time reads");
 		}
 
+		BEGIN_TEST_METHOD_ATTRIBUTE(GeneratedDocRegionMatchesTheCatalog)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Cpu")
+		END_TEST_METHOD_ATTRIBUTE()
 		TEST_METHOD(GeneratedDocRegionMatchesTheCatalog)
 		{
+			auto isWriteProductGraphDocEnabled = [](const char* raw) -> bool {
+				return raw != nullptr && std::strcmp(raw, "1") == 0;
+			};
+			// Negative controls: unset, empty, "0", and "false" must NEVER trigger doc regeneration.
+			Assert::IsFalse(isWriteProductGraphDocEnabled(nullptr));
+			Assert::IsFalse(isWriteProductGraphDocEnabled(""));
+			Assert::IsFalse(isWriteProductGraphDocEnabled("0"));
+			Assert::IsFalse(isWriteProductGraphDocEnabled("false"));
+			Assert::IsTrue(isWriteProductGraphDocEnabled("1"));
+
 			const std::string path = SettingsTestSupport::RepoRoot() + "docs\\design\\product-graph.md";
 			const std::string rendered = Normalise(RenderDoc());
 			std::string text = Normalise(SettingsTestSupport::ReadFile(path));
+			char* rawEnv = nullptr;
 			size_t envLen = 0;
-			getenv_s(&envLen, nullptr, 0, "VP_WRITE_PRODUCT_GRAPH_DOC");
-			const bool write = envLen > 0;
-			const size_t b = text.find(kDocBegin);
-			const size_t e = text.find(kDocEnd);
+			const errno_t envErr = _dupenv_s(&rawEnv, &envLen, "VP_WRITE_PRODUCT_GRAPH_DOC");
+			std::unique_ptr<char, decltype(&std::free)> envGuard(rawEnv, &std::free);
+			const bool write = (envErr == 0) && isWriteProductGraphDocEnabled(envGuard.get());
+			size_t b = text.find(kDocBegin);
+			size_t e = text.find(kDocEnd);
 			if (write) {
-				if (b != std::string::npos && e != std::string::npos && e > b)
-					text = text.substr(0, b) + rendered + text.substr(e + std::string(kDocEnd).size());
-				else
-					text += (text.empty() ? "" : "\n") + rendered + "\n";
-				std::ofstream out(path, std::ios::binary);
-				out << text;
-				return;
+				Assert::IsTrue(b != std::string::npos && e != std::string::npos && e > b,
+					L"docs/design/product-graph.md must contain generated region markers before regeneration");
+				text = text.substr(0, b) + rendered + text.substr(e + std::string(kDocEnd).size());
+				{
+					std::ofstream out(path, std::ios::binary | std::ios::trunc);
+					out << text;
+					out.flush();
+					Assert::IsTrue(out.good(), L"failed writing regenerated docs/design/product-graph.md");
+				}
+				text = Normalise(SettingsTestSupport::ReadFile(path));
+				b = text.find(kDocBegin);
+				e = text.find(kDocEnd);
 			}
 			Assert::IsTrue(b != std::string::npos && e != std::string::npos && e > b,
 				L"docs/design/product-graph.md has the generated region markers");

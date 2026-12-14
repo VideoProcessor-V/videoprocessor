@@ -127,8 +127,20 @@ namespace SoakFallbackJudge
 				v.capabilityFallbackListed = true;
 				continue;
 			}
-			const bool bad = e.id == shaderMissingId || text.find("appearance") != std::string::npos ||
-				(judgeDvTrims && text.find("DV trims") != std::string::npos);
+			const bool shaderLoadFailure =
+				text.find("Dolby Vision trims.glsl") != std::string::npos ||
+				text.find("DV trims.glsl") != std::string::npos ||
+				text.find("SDR tone shape.glsl") != std::string::npos;
+			const bool isDvFallback =
+				e.id == "Dolby Vision trims" ||
+				e.id == "DV tone mapping" ||
+				e.id == "DV trims" ||
+				text.find("Dolby Vision trims") != std::string::npos ||
+				text.find("DV tone mapping") != std::string::npos ||
+				text.find("DV trims") != std::string::npos;
+			const bool bad = e.id == shaderMissingId || shaderLoadFailure ||
+				text.find("appearance") != std::string::npos ||
+				(judgeDvTrims && isDvFallback);
 			if (!bad)
 				continue;
 			v.pass = false;
