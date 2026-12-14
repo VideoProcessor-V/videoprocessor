@@ -2048,6 +2048,252 @@ namespace TdHostConnectionTestsNs
 			if (chosenAdapter) chosenAdapter->Release();
 			pl_log_destroy(&log);
 		}
+
+		BEGIN_TEST_METHOD_ATTRIBUTE(LiveApplyEntrancePicturePass_4k60Lean_GpuHwBench)
+			TEST_METHOD_ATTRIBUTE(L"Category", L"Bench")
+		END_TEST_METHOD_ATTRIBUTE()
+		TEST_METHOD(LiveApplyEntrancePicturePass_4k60Lean_GpuHwBench)
+		{
+			using namespace HostHwBenchDetail;
+			std::string gpuMode;
+			char* gpuModeBuf = nullptr;
+			size_t gpuModeLen = 0;
+			if (_dupenv_s(&gpuModeBuf, &gpuModeLen, "VP_TEST_GPU") == 0 && gpuModeBuf != nullptr)
+				gpuMode = gpuModeBuf;
+			std::free(gpuModeBuf);
+			const bool hwOptIn = HardwarePrerequisites::BenchOptedIn() && (gpuMode == "hardware");
+			if (!HardwarePrerequisites::RequireOrSkip(
+				HardwarePrerequisites::Kind::Bench,
+				"TdHostConnectionGpuHwTimingTests::LiveApplyEntrancePicturePass_4k60Lean_GpuHwBench",
+				hwOptIn,
+				"requires VP_TEST_BENCH=1 and VP_TEST_GPU=hardware"))
+			{
+				return;
+			}
+
+			pl_log_params lp = pl_log_default_params;
+			lp.log_level = PL_LOG_ERR;
+			pl_log log = pl_log_create(PL_API_VER, &lp);
+			Assert::IsNotNull(log, L"pl_log_create failed");
+			IDXGIAdapter1* chosenAdapter = nullptr;
+			std::string adapterName = "default";
+			{
+				IDXGIFactory1* factory = nullptr;
+				if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) && factory != nullptr)
+				{
+					SIZE_T bestVram = 0u;
+					for (UINT idx = 0;; ++idx)
+					{
+						IDXGIAdapter1* cand = nullptr;
+						if (factory->EnumAdapters1(idx, &cand) == DXGI_ERROR_NOT_FOUND)
+							break;
+						DXGI_ADAPTER_DESC1 desc{};
+						if (SUCCEEDED(cand->GetDesc1(&desc)))
+						{
+							const bool isSw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 ||
+							                  (desc.VendorId == 0x1414 && desc.DeviceId == 0x8C);
+							if (!isSw && (chosenAdapter == nullptr || desc.VendorId == 0x10DE || desc.DedicatedVideoMemory > bestVram))
+							{
+								const bool prevIsNv = (chosenAdapter != nullptr && adapterName.find("NVIDIA") != std::string::npos);
+								if (!prevIsNv || (desc.VendorId == 0x10DE && desc.DedicatedVideoMemory > bestVram))
+								{
+									if (chosenAdapter != nullptr)
+										chosenAdapter->Release();
+									chosenAdapter = cand;
+									bestVram = desc.DedicatedVideoMemory;
+									char utf8[256] = {};
+									WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, utf8, sizeof(utf8) - 1, nullptr, nullptr);
+									adapterName = utf8;
+									continue;
+								}
+							}
+						}
+						cand->Release();
+					}
+					factory->Release();
+				}
+			}
+			pl_d3d11_params dp = pl_d3d11_default_params;
+			dp.adapter = chosenAdapter;
+			dp.allow_software = false;
+			dp.force_software = false;
+			pl_d3d11 d3d11 = ::vpv::tests::AttachSharedTestPlCacheOnCreate(pl_d3d11_create(log, &dp));
+			if (!d3d11 || !d3d11->gpu)
+			{
+				if (d3d11) ::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+				if (chosenAdapter) chosenAdapter->Release();
+				pl_log_destroy(&log);
+				HardwarePrerequisites::RequireOrSkip(
+					HardwarePrerequisites::Kind::Bench,
+					"TdHostConnectionGpuHwTimingTests::LiveApplyEntrancePicturePass_4k60Lean_GpuHwBench",
+					false,
+					"No discrete hardware D3D11 GPU available for TdHostConnection 4K60-Lean benchmark");
+				return;
+			}
+			pl_gpu gpu = d3d11->gpu;
+			pl_dispatch dispatch = pl_dispatch_create(log, gpu);
+			Assert::IsNotNull(dispatch, L"pl_dispatch_create failed");
+			HostStageDispatchCollector collector{};
+			pl_dispatch_callback(dispatch, &collector, HostStageDispatchCollector::Callback);
+
+			auto runLeanCase = [&](const char* label, int w, int h, double hz)
+			{
+				const int cw = w / 2, ch = h / 2;
+				const pl_fmt fmtR16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R16);
+				const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
+				const pl_fmt fmtRGBA32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RGBA32F);
+				Assert::IsTrue(fmtR16 != nullptr && fmtRG16 != nullptr && fmtRGBA32 != nullptr);
+
+				std::array<pl_tex, 3> yTex{};
+				std::array<pl_tex, 3> uvTex{};
+				std::vector<uint16_t> yData(static_cast<size_t>(w) * static_cast<size_t>(h));
+				std::vector<uint16_t> uvData(static_cast<size_t>(cw) * static_cast<size_t>(ch) * 2u);
+				for (int k = 0; k < 3; ++k)
+				{
+					for (int y = 0; y < h; ++y)
+						for (int x = 0; x < w; ++x)
+							yData[static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)] =
+								static_cast<uint16_t>((120 + ((x * 3 + y * 5 + k * 7) % 640)) << 6);
+					for (int y = 0; y < ch; ++y)
+						for (int x = 0; x < cw; ++x)
+						{
+							const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(cw) + static_cast<size_t>(x)) * 2u;
+							uvData[idx + 0u] = static_cast<uint16_t>((440 + ((x + y + k * 3) % 140)) << 6);
+							uvData[idx + 1u] = static_cast<uint16_t>((460 + ((x * 2 + y + k * 5) % 120)) << 6);
+						}
+					pl_tex_params tpY{}; tpY.w = w; tpY.h = h; tpY.format = fmtR16; tpY.sampleable = true; tpY.host_writable = true;
+					yTex[static_cast<size_t>(k)] = pl_tex_create(gpu, &tpY);
+					pl_tex_transfer_params xy{}; xy.tex = yTex[static_cast<size_t>(k)]; xy.ptr = yData.data();
+					Assert::IsTrue(yTex[static_cast<size_t>(k)] != nullptr && pl_tex_upload(gpu, &xy));
+					pl_tex_params tpUv{}; tpUv.w = cw; tpUv.h = ch; tpUv.format = fmtRG16; tpUv.sampleable = true; tpUv.host_writable = true;
+					uvTex[static_cast<size_t>(k)] = pl_tex_create(gpu, &tpUv);
+					pl_tex_transfer_params xuv{}; xuv.tex = uvTex[static_cast<size_t>(k)]; xuv.ptr = uvData.data();
+					Assert::IsTrue(uvTex[static_cast<size_t>(k)] != nullptr && pl_tex_upload(gpu, &xuv));
+				}
+				const int cellsW = (w + TdV2::kCanonicalBlockPx - 1) / TdV2::kCanonicalBlockPx;
+				const int cellsH = (h + TdV2::kCanonicalBlockPx - 1) / TdV2::kCanonicalBlockPx;
+				std::vector<float> vfData(static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH) * 4u, 0.0f);
+				for (size_t i = 0; i < static_cast<size_t>(cellsW) * static_cast<size_t>(cellsH); ++i)
+				{
+					vfData[i * 4u + 0u] = -1.0f; vfData[i * 4u + 1u] = 0.0f;
+					vfData[i * 4u + 2u] = 0.95f; vfData[i * 4u + 3u] = 48.0f;
+				}
+				pl_tex_params tpVf{}; tpVf.w = cellsW; tpVf.h = cellsH; tpVf.format = fmtRGBA32; tpVf.sampleable = true; tpVf.host_writable = true;
+				pl_tex vfTex = pl_tex_create(gpu, &tpVf);
+				pl_tex_transfer_params xvf{}; xvf.tex = vfTex; xvf.ptr = vfData.data();
+				Assert::IsTrue(vfTex != nullptr && pl_tex_upload(gpu, &xvf));
+
+				struct LeanBenchVecEngine final : public VpMotion::IVectorEngine
+				{
+					pl_tex bwdTex = nullptr; int gw = 0, gh = 0; uint64_t latest = 0;
+					uint64_t LatestVerifiedFieldSeq() const override { return latest; }
+					uint64_t FieldEra() const override { return 1u; }
+					bool FieldOf(uint64_t seq, VpMotion::VerifiedField& out) const override
+					{
+						if (seq <= 1u || bwdTex == nullptr) return false;
+						out = VpMotion::VerifiedField{}; out.seq = seq; out.pairFrom = seq - 1u; out.pairTo = seq;
+						out.bwd = bwdTex; out.gridW = gw; out.gridH = gh; out.blockSize = TdV2::kCanonicalBlockPx; out.scaleToSourcePx = 1.0f;
+						return true;
+					}
+					float FieldScale() const override { return 1.0f; }
+					bool GlobalFromEngine() const override { return false; }
+					bool EngineGlobal(uint64_t, VpMotion::GlobalVec&) const override { return false; }
+					bool PairSpansSlip(uint64_t, uint64_t) const override { return false; }
+					bool FlowIsCpuResident() const override { return false; }
+					bool FlowOf(uint64_t, VpMotion::FlowView&) const override { return false; }
+					void SetPreEstimateHook(VpMotion::IPreEstimateHook*) override {}
+				} vecEng;
+				vecEng.bwdTex = vfTex; vecEng.gw = cellsW; vecEng.gh = cellsH;
+
+				VpvRenderer::Fields settings = FieldsWith("on");
+				settings.tdGamesMode = true;
+				settings.tdChromaWeights = "reuse_luma";
+				RecordingDemand demand;
+				RecordingProducts products;
+				TdHostConnection conn;
+				auto onFallback = [](const FallbackCatalog::Decision&) {};
+
+				constexpr int kWarmup = 6, kTimed = 24;
+				std::vector<double> wallMs, kernelMs;
+				std::array<std::vector<double>, kStageBucketCount> stageMs{};
+				int lastDisp = 0;
+				for (int f = 1; f <= kWarmup + kTimed; ++f)
+				{
+					const uint64_t seq = static_cast<uint64_t>(f);
+					const bool isPeak = ((f % 4) == 1);
+					products.p15[seq] = TdHostTestSupport::P15Record(seq, isPeak ? QualityPattern::FrameRole::Peak : QualityPattern::FrameRole::NonReference, isPeak);
+					products.p15[seq].SetBitDepthForensics(isPeak ? 1.0f : 20.0f, 0u);
+					products.p16[seq] = TdHostTestSupport::P16Entry(seq, isPeak ? 1.0 : 5.0, 8.0, 0x2000u + static_cast<uint32_t>(seq));
+					vecEng.latest = seq;
+
+					pl_frame src{};
+					src.num_planes = 2; src.repr.sys = PL_COLOR_SYSTEM_BT_709; src.repr.levels = PL_COLOR_LEVELS_LIMITED;
+					src.repr.bits.sample_depth = 16; src.repr.bits.color_depth = 10; src.repr.bits.bit_shift = 6;
+					src.color.primaries = PL_COLOR_PRIM_BT_709;
+					src.planes[0].texture = yTex[static_cast<size_t>(f % 3)]; src.planes[0].components = 1; src.planes[0].component_mapping[0] = 0;
+					src.planes[1].texture = uvTex[static_cast<size_t>(f % 3)]; src.planes[1].components = 2;
+					src.planes[1].component_mapping[0] = 1; src.planes[1].component_mapping[1] = 2;
+
+					TdHostConnection::Frame hf{};
+					hf.settings = &settings;
+					hf.originalPathway = false;
+					hf.host = HostKey();
+					hf.seq = seq;
+					hf.width = w;
+					hf.height = h;
+					hf.timeUs = static_cast<int64_t>(f) * static_cast<int64_t>(1000000.0 / hz);
+					hf.demand = &demand;
+					hf.products = &products;
+					hf.backwardOnly = true;
+					conn.OnFrame(hf);
+					conn.ArmRenderContext(gpu, dispatch, src, &vecEng, hz, false, onFallback);
+
+					collector.ResetFrame();
+					pl_gpu_finish(gpu);
+					const auto t0 = std::chrono::steady_clock::now();
+					pl_frame dst{};
+					const bool ok = conn.ApplyEntrancePicturePass(
+						gpu, dispatch, src, dst, seq, 1.0, 1.0, 0, false, false, onFallback);
+					pl_gpu_finish(gpu);
+					const auto t1 = std::chrono::steady_clock::now();
+					Assert::IsTrue(ok && dst.planes[0].texture != nullptr && dst.planes[1].texture != nullptr);
+					if (f > kWarmup)
+					{
+						const double wMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+						double kSum = 0.0;
+						for (int b = 0; b < kStageBucketCount; ++b)
+						{
+							const double bm = collector.frameMs[static_cast<size_t>(b)];
+							stageMs[static_cast<size_t>(b)].push_back(bm);
+							kSum += bm;
+						}
+						wallMs.push_back(wMs); kernelMs.push_back(kSum); lastDisp = collector.dispatchesThisFrame;
+					}
+				}
+				Assert::IsTrue(conn.LastActiveRefs() >= 1u && conn.AllocatedGpuBytes() > 0u && PercentileMs(wallMs, 0.50) > 0.0);
+				char msg[768] = {};
+				std::snprintf(msg, sizeof(msg),
+					"[TdHostBench] %s %dx%d@%.0fHz P010: disp=%d refs=%llu | KernelSum p50=%.3fms p95=%.3fms | SyncedWall p50=%.3fms p95=%.3fms | VRAM=%.2f MiB | stages p50(ms): unpack=%.3f mot=%.3f luma=%.3f chroma=%.3f cRepack=%.3f\n",
+					label, w, h, hz, lastDisp, static_cast<unsigned long long>(conn.LastActiveRefs()),
+					PercentileMs(kernelMs, 0.50), PercentileMs(kernelMs, 0.95),
+					PercentileMs(wallMs, 0.50), PercentileMs(wallMs, 0.95),
+					static_cast<double>(conn.AllocatedGpuBytes()) / (1024.0 * 1024.0),
+					PercentileMs(stageMs[kStageP10UnpackSplit], 0.50), PercentileMs(stageMs[kStageMotionAtlasPack], 0.50),
+					PercentileMs(stageMs[kStageLumaEngine], 0.50), PercentileMs(stageMs[kStageChromaEngine], 0.50),
+					PercentileMs(stageMs[kStageChromaRepackAndHist], 0.50));
+				Logger::WriteMessage(msg);
+				conn.Release(gpu);
+				pl_tex_destroy(gpu, &vfTex);
+				for (int k = 0; k < 3; ++k) { pl_tex_destroy(gpu, &yTex[static_cast<size_t>(k)]); pl_tex_destroy(gpu, &uvTex[static_cast<size_t>(k)]); }
+			};
+			runLeanCase("4K60-Lean", 3840, 2160, 60.0);
+			runLeanCase("4K24-Lean", 3840, 2160, 24.0);
+			pl_dispatch_callback(dispatch, nullptr, nullptr);
+			pl_dispatch_destroy(&dispatch);
+			::vpv::tests::DetachCacheAndDestroyD3d11(&d3d11);
+			if (chosenAdapter) chosenAdapter->Release();
+			pl_log_destroy(&log);
+		}
 	};
 
 }
