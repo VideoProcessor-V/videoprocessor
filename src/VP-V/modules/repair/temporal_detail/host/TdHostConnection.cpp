@@ -432,6 +432,10 @@ namespace TdV2
 		const bool ycbcr = pl_color_system_is_ycbcr_like(source.repr.sys) || isDolbyVision;
 		if (!ycbcr || source.num_planes > 3)
 			return false;
+		// Bug 2: Interpolated de-judder phase frames (perPictureOnly) have K=0 temporal refs; preserve source planes
+		// in 0 dispatches without clobbering codeRing, PublishLiveSnapshot(refinedFieldValid), or livePictureSummary_!
+		if (perPictureOnly)
+			return true;
 
 		if (gpu != nullptr && retiredGpu_)
 		{
@@ -795,6 +799,14 @@ namespace TdV2
 		const bool hasCarry1 = !perPictureOnly &&
 			(hasPrevMotion || prevCamH.valid) &&
 			gpu_->lumaEngine.HasOneHopCarrySlot(seq, w, h);
+		Homography3x3 carryCamH{};
+		int carrySpan = 1;
+		bool carryChainMissing = false;
+		const bool hasMultiHopCarryH = (!perPictureOnly && !hasCarry1)
+			? gpu_->lumaEngine.PreviewCarrySlotHomography(seq, w, h, activeAr, prevCamH, carryCamH, carrySpan, carryChainMissing)
+			: false;
+		if (carryChainMissing)
+			standIns_.Engage(StandInKind::AnchorHomographyChainAbsent, "TdHostConnection multi-hop anchor homography chain absent on prepacked Slot 2");
 
 		const float vecScaleX = static_cast<float>(effScaleX);
 		const float vecScaleY = static_cast<float>(effScaleY);
@@ -817,6 +829,7 @@ namespace TdV2
 				VpvGpu::DefineInt("TD_BR_NEXT_HAS_FB", hasNextFb ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_HAS_PREV_CAM", prevCamH.valid ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_HAS_NEXT_CAM", nextCamH.valid ? 1 : 0) +
+				VpvGpu::DefineInt("TD_BR_HAS_CARRY_CAM", hasMultiHopCarryH ? 1 : 0) +
 				VpvGpu::DefineInt("TD_BR_CLS_CAMERA", static_cast<int>(RegionMotionClass::Camera)) +
 				VpvGpu::DefineInt("TD_BR_CLS_OBJECT", static_cast<int>(RegionMotionClass::Object)) +
 				VpvGpu::Define("TD_BR_STILL_SPEED", kStillObjectSpeedPx) +
@@ -849,11 +862,20 @@ namespace TdV2
 				mVars.push_back({ pl_var_vec4("u_ph1"), uPH1, true });
 				mVars.push_back({ pl_var_vec4("u_ph2"), uPH2, true });
 			}
+			float uCH0[4] = { static_cast<float>(carryCamH.h[0]), static_cast<float>(carryCamH.h[1]), static_cast<float>(carryCamH.h[2]), static_cast<float>(carryCamH.h[3]) };
+			float uCH1[4] = { static_cast<float>(carryCamH.h[4]), static_cast<float>(carryCamH.h[5]), static_cast<float>(carryCamH.h[6]), static_cast<float>(carryCamH.h[7]) };
+			float uCH2[4] = { static_cast<float>(carryCamH.h[8]), 0.0f, 0.0f, 0.0f };
 			if (nextCamH.valid)
 			{
 				mVars.push_back({ pl_var_vec4("u_nh0"), uNH0, true });
 				mVars.push_back({ pl_var_vec4("u_nh1"), uNH1, true });
 				mVars.push_back({ pl_var_vec4("u_nh2"), uNH2, true });
+			}
+			if (hasMultiHopCarryH)
+			{
+				mVars.push_back({ pl_var_vec4("u_ch0"), uCH0, true });
+				mVars.push_back({ pl_var_vec4("u_ch1"), uCH1, true });
+				mVars.push_back({ pl_var_vec4("u_ch2"), uCH2, true });
 			}
 			if (!VpvGpu::PassWithParamSsboOverflow(
 				gpu, dispatch, gpu_->bridgeSsboPool, "td_stage4_pack_motion_atlas", mvHdr, kShaderPackMotionAtlasBody,
@@ -1083,6 +1105,7 @@ namespace TdV2
 		gi.nextPeak.cleanSeq = nextCleanSeq;
 		gi.nextPeak.cameraHomography = nextCamH;
 		gi.stepCameraHomography = prevCamH;
+		gi.anchorFrameSpan = (carrySpan > 1) ? carrySpan : 1;
 		gi.motionVecTex = gpu_->motionVecAtlasTex;
 		gi.motionMetaTex = gpu_->motionMetaAtlasTex;
 		gi.motionMetaFbSlotMask = fbSlotMask;
@@ -1348,9 +1371,24 @@ namespace TdV2
 					ci.deliveredFormat = delivFmt;
 					ci.codedSubsampling = codedSub;
 					ci.gridStatus = ChromaGridStatus::Identified;
-					ci.siting = (source.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC || source.repr.sys == PL_COLOR_SYSTEM_BT_2020_C)
-						? SitingSpec::TopLeftType2()
-						: SitingSpec::Left();
+					// Bug 4: Honor signaled non-zero / SourceRebase-shifted pl_plane::shift_x/y; preserve repr.sys siting on zero-init pl_frame!
+					{
+						const float sx = source.planes[1].shift_x;
+						const float sy = source.planes[1].shift_y;
+						if (std::isfinite(sx) && std::isfinite(sy) && (std::fabs(sx) > 1e-4f || std::fabs(sy) > 1e-4f))
+						{
+							SitingSpec s{};
+							s.shiftX = (codedSub == ChromaSubsampling::Yuv444) ? 0.0 : static_cast<double>((std::max)(-4.0f, (std::min)(4.0f, sx)));
+							s.shiftY = (codedSub == ChromaSubsampling::Yuv420) ? static_cast<double>((std::max)(-4.0f, (std::min)(4.0f, sy))) : 0.0;
+							ci.siting = s;
+						}
+						else
+						{
+							ci.siting = (source.repr.sys == PL_COLOR_SYSTEM_BT_2020_NC || source.repr.sys == PL_COLOR_SYSTEM_BT_2020_C)
+								? SitingSpec::TopLeftType2()
+								: SitingSpec::Left();
+						}
+					}
 					ci.matrix = MatrixSpecForColorSpace(source.repr, source.color);
 					ci.activeRect = activeAr;
 					ci.receivedTex = curUvCodeTex;
@@ -1386,6 +1424,12 @@ namespace TdV2
 					ci.fadeKeep = fadeKeep;
 					ci.isPulldownRepeat = gi.isPulldownRepeat;
 					ci.isAnchorFrame = gi.isConfirmedPeak;
+					if (hasMultiHopCarryH)
+					{
+						ci.anchorCameraHomography = carryCamH;
+						ci.hasAnchorMotion = true;
+						ci.anchorFrameSpan = carrySpan;
+					}
 					ci.lumaCellWeightsTex = hasFreshLumaExports
 						? ((go.lumaCellWeightsTex != nullptr) ? go.lumaCellWeightsTex : gpu_->lumaEngine.LastLumaCellWeightsTex())
 						: nullptr;
@@ -1440,7 +1484,28 @@ namespace TdV2
 							for (int p = 1; p < source.num_planes; ++p)
 								result.planes[p].texture = gpu_->outPlanes[slotIdx][p];
 							chromaApplied = true;
+							if (gpu_->chromaFallbackEngaged)
+							{
+								gpu_->chromaFallbackEngaged = false;
+								standIns_.Clear(StandInKind::GpuDispatchFailed);
+								if (syncFallback)
+									syncFallback(FallbackCatalog::Released("product.temporal_detail"));
+							}
 						}
+						else
+						{
+							gpu_->chromaFallbackEngaged = true;
+							standIns_.Engage(StandInKind::GpuDispatchFailed, "TdHostConnection chroma UV repack dispatch failed (Rule 4 visible)");
+							if (syncFallback)
+								syncFallback(FallbackCatalog::Engaged("product.temporal_detail", "Temporal detail GPU chroma repack failed"));
+						}
+					}
+					else
+					{
+						gpu_->chromaFallbackEngaged = true;
+						standIns_.Engage(StandInKind::GpuDispatchFailed, "TdHostConnection ProcessChromaGpu failed (Rule 4 visible)");
+						if (syncFallback)
+							syncFallback(FallbackCatalog::Engaged("product.temporal_detail", "Temporal detail GPU chroma pass failed (" + co.lastError + ")"));
 					}
 
 					// Save already-unpacked clean/received UV codes into 2-slot history ring without re-unpacking raw source.planes.
@@ -1513,7 +1578,7 @@ namespace TdV2
 		std::snprintf(sumBuf, sizeof(sumBuf), "%s, refs=%zu, chroma=%s, carry=%s, bandRing=%llu/%llu",
 			HorizonShortTag(horizonDecision_.level),
 			go.activeRefCount,
-			chromaApplied ? "active" : (hasChromaPlanes ? "shed" : "luma-only"),
+			chromaApplied ? "active" : (hasChromaPlanes ? (gpu_->chromaFallbackEngaged ? "failed" : "shed") : "luma-only"),
 			gpu_->lumaEngine.HasCarry() ? "warm" : "cold",
 			static_cast<unsigned long long>(go.bandRingHits),
 			static_cast<unsigned long long>(go.bandRingMisses));

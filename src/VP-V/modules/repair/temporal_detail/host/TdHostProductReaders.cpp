@@ -341,9 +341,11 @@ namespace TdV2
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_W || p.y >= TD_BR_H)
     return;
+#if !defined(TD_BR_CLEAN_ONLY) || !TD_BR_CLEAN_ONLY
 float rawV = texelFetch(src_plane, p, 0).r;
 float recCode = rawV / max(u_code_unit, 1e-12);
 imageStore(out_rec_y, p, vec4(recCode, 0.0, 0.0, 0.0));
+#endif
 #if defined(TD_BR_HAS_P10) && TD_BR_HAS_P10
 vec4 gs = gs_fetch(p);
 float cleanCode = gs.w + gs.x + gs.y;
@@ -482,10 +484,8 @@ if (u_has_prev > 0.5)
                     float dist = length((vec2(q) + dispCell) - vec2(sp));
                     if (dist <= 1.5)
                     {
-                        float relSpd = length(dispCell + camCell);
-                        float score = (dist < 0.75)
-                            ? (dist - 0.15 * min(1.0, relSpd))
-                            : (dist + 0.05 * min(1.0, relSpd));
+                        // P3-Atlas (Rule 1): Pure bilinear overlap distance (removed arbitrary -0.15 * relSpd mover dilation).
+                        float score = dist;
                         if (score < bestScore)
                         {
                             bestScore = score;
@@ -511,11 +511,26 @@ if (u_has_prev > 0.5)
 #if defined(TD_BR_PREV_HAS_FB) && TD_BR_PREV_HAS_FB
         if (ok)
         {
-            ivec2 oppSz0 = max(textureSize(prev_opp_tex, 0), ivec2(1));
-            ivec2 qOpp = clamp(ivec2(floor(vec2(sp) + vBwdSrc / 16.0 + 0.5)), ivec2(0), oppSz0 - ivec2(1));
-            vec4 fOpp = texelFetch(prev_opp_tex, qOpp, 0);
-            if ((fOpp.z > 0.05) && !td_br_is_bad(fOpp.x) && !td_br_is_bad(fOpp.y))
-                fbPx0 = length((vBwdSrc + fOpp.xy * abs(u_prev_sign)) * vScale);
+        // P3-Atlas: 4-tap manual bilinear texelFetch on prev_opp_tex (eliminates up to 11.31 px integer grid-snap FB error).
+        ivec2 oppSz0 = max(textureSize(prev_opp_tex, 0), ivec2(1));
+        vec2 oppPos = clamp(vec2(sp) + vBwdSrc / 16.0, vec2(0.0), vec2(oppSz0 - ivec2(1)));
+        ivec2 q00 = ivec2(floor(oppPos));
+        ivec2 q11 = min(q00 + ivec2(1), oppSz0 - ivec2(1));
+        vec2 fr = clamp(oppPos - vec2(q00), vec2(0.0), vec2(1.0));
+        vec4 o00 = texelFetch(prev_opp_tex, q00, 0);
+        vec4 o10 = texelFetch(prev_opp_tex, ivec2(q11.x, q00.y), 0);
+        vec4 o01 = texelFetch(prev_opp_tex, ivec2(q00.x, q11.y), 0);
+        vec4 o11 = texelFetch(prev_opp_tex, q11, 0);
+        float w00 = (1.0 - fr.x) * (1.0 - fr.y) * ((o00.z > 0.05 && !td_br_is_bad(o00.x) && !td_br_is_bad(o00.y)) ? 1.0 : 0.0);
+        float w10 = fr.x * (1.0 - fr.y) * ((o10.z > 0.05 && !td_br_is_bad(o10.x) && !td_br_is_bad(o10.y)) ? 1.0 : 0.0);
+        float w01 = (1.0 - fr.x) * fr.y * ((o01.z > 0.05 && !td_br_is_bad(o01.x) && !td_br_is_bad(o01.y)) ? 1.0 : 0.0);
+        float w11 = fr.x * fr.y * ((o11.z > 0.05 && !td_br_is_bad(o11.x) && !td_br_is_bad(o11.y)) ? 1.0 : 0.0);
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum > 0.25)
+        {
+            vec2 oppMv = (w00 * o00.xy + w10 * o10.xy + w01 * o01.xy + w11 * o11.xy) / wSum;
+            fbPx0 = length((vBwdSrc + oppMv * abs(u_prev_sign)) * vScale);
+        }
         }
 #endif
     }
@@ -568,10 +583,24 @@ if (u_has_next > 0.5)
     if (ok)
     {
         ivec2 oppSz1 = max(textureSize(next_opp_tex, 0), ivec2(1));
-        ivec2 qOpp = clamp(ivec2(floor(vec2(sp) + vFwdSrc / 16.0 + 0.5)), ivec2(0), oppSz1 - ivec2(1));
-        vec4 fOpp = texelFetch(next_opp_tex, qOpp, 0);
-        if ((fOpp.z > 0.05) && !td_br_is_bad(fOpp.x) && !td_br_is_bad(fOpp.y))
-            fbPx1 = length((vFwdSrc + fOpp.xy * abs(u_next_sign)) * vScale);
+        vec2 oppPos1 = clamp(vec2(sp) + vFwdSrc / 16.0, vec2(0.0), vec2(oppSz1 - ivec2(1)));
+        ivec2 q00_1 = ivec2(floor(oppPos1));
+        ivec2 q11_1 = min(q00_1 + ivec2(1), oppSz1 - ivec2(1));
+        vec2 fr1 = clamp(oppPos1 - vec2(q00_1), vec2(0.0), vec2(1.0));
+        vec4 n00 = texelFetch(next_opp_tex, q00_1, 0);
+        vec4 n10 = texelFetch(next_opp_tex, ivec2(q11_1.x, q00_1.y), 0);
+        vec4 n01 = texelFetch(next_opp_tex, ivec2(q00_1.x, q11_1.y), 0);
+        vec4 n11 = texelFetch(next_opp_tex, q11_1, 0);
+        float wn00 = (1.0 - fr1.x) * (1.0 - fr1.y) * ((n00.z > 0.05 && !td_br_is_bad(n00.x) && !td_br_is_bad(n00.y)) ? 1.0 : 0.0);
+        float wn10 = fr1.x * (1.0 - fr1.y) * ((n10.z > 0.05 && !td_br_is_bad(n10.x) && !td_br_is_bad(n10.y)) ? 1.0 : 0.0);
+        float wn01 = (1.0 - fr1.x) * fr1.y * ((n01.z > 0.05 && !td_br_is_bad(n01.x) && !td_br_is_bad(n01.y)) ? 1.0 : 0.0);
+        float wn11 = fr1.x * fr1.y * ((n11.z > 0.05 && !td_br_is_bad(n11.x) && !td_br_is_bad(n11.y)) ? 1.0 : 0.0);
+        float wnSum = wn00 + wn10 + wn01 + wn11;
+        if (wnSum > 0.25)
+        {
+            vec2 oppMv1 = (wn00 * n00.xy + wn10 * n10.xy + wn01 * n01.xy + wn11 * n11.xy) / wnSum;
+            fbPx1 = length((vFwdSrc + oppMv1 * abs(u_next_sign)) * vScale);
+        }
     }
 #endif
     vec2 camV1 = nextCamOk ? nextCamVec : vPx1;
@@ -590,9 +619,26 @@ else if (nextCamOk)
 imageStore(out_mv, ivec2(p.x + TD_BR_MCW, p.y), mv1);
 imageStore(out_mm, ivec2(p.x + TD_BR_MCW, p.y), mm1);
 
-// Slot 2 (carry) uses the 1-hop backward t -> t-1 motion field when 1-hop carry or H4 late carry is active.
+// Slot 2 (carry): 1-hop backward t -> t-1 when hasCarry1/LateCarry, or multi-hop composed H_{cur->anchor} when TD_BR_HAS_CARRY_CAM.
 vec4 mv2 = (u_has_carry1 > 0.5) ? mv0 : vec4(0.0);
 vec4 mm2 = (u_has_carry1 > 0.5) ? mm0 : vec4(0.0);
+#if defined(TD_BR_HAS_CARRY_CAM) && TD_BR_HAS_CARRY_CAM
+if (!(u_has_carry1 > 0.5))
+{
+    float chw2 = u_ch1.z * cellCenter.x + u_ch1.w * cellCenter.y + u_ch2.x;
+    if (!td_br_is_bad(chw2) && abs(chw2) > TD_BR_HOMOG_W_FLOOR)
+    {
+        float csx = (u_ch0.x * cellCenter.x + u_ch0.y * cellCenter.y + u_ch0.z) / chw2;
+        float csy = (u_ch0.w * cellCenter.x + u_ch1.x * cellCenter.y + u_ch1.y) / chw2;
+        if (!td_br_is_bad(csx) && !td_br_is_bad(csy))
+        {
+            vec2 cVec = vec2(csx - cellCenter.x, csy - cellCenter.y);
+            mv2 = vec4(cVec.x, cVec.y, cVec.x, cVec.y);
+            mm2 = vec4(float(TD_BR_CLS_CAMERA), 1.0, 1.0, 0.0);
+        }
+    }
+}
+#endif
 imageStore(out_mv, ivec2(p.x + 2 * TD_BR_MCW, p.y), mv2);
 imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 )GLSL";

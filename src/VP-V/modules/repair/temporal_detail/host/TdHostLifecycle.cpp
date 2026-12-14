@@ -297,6 +297,26 @@ namespace TdV2
 		return gpu_ ? gpu_->sparePrecomputeRuns : 0u;
 	}
 
+	uint64_t TdHostConnection::LastBandRingHits() const noexcept
+	{
+		return gpu_ ? gpu_->lastBandRingHits : 0u;
+	}
+
+	uint64_t TdHostConnection::LastBandRingMisses() const noexcept
+	{
+		return gpu_ ? gpu_->lastBandRingMisses : 0u;
+	}
+
+	uint64_t TdHostConnection::LastActiveRefs() const noexcept
+	{
+		return gpu_ ? static_cast<uint64_t>(gpu_->lastActiveRefs) : 0u;
+	}
+
+	bool TdHostConnection::LastLateCarryApplied() const noexcept
+	{
+		return gpu_ ? gpu_->lastLateCarryApplied : false;
+	}
+
 	uint64_t TdHostConnection::EpochSignature() const
 	{
 		uint64_t h = 1469598103934665603ull;
@@ -375,6 +395,14 @@ namespace TdV2
 		VpSkeleton::AddConsume(d, VpSkeleton::kQualityPattern, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kCodingEvidence, 0);
 		VpSkeleton::AddConsume(d, VpSkeleton::kFocusMap, 0);
+		// P1: Declare lag=0 GPU consumes for P10/P10c/P10g in Mode::On (lookahead is carried by d.aheadDepth).
+		if (mode_ == Mode::On)
+		{
+			VpSkeleton::AddConsume(d, VpSkeleton::kP10GrainSplit, 0);
+			VpSkeleton::AddConsume(d, VpSkeleton::kP10gGrainLevel, 0);
+			if (!omitChromaArenaForTest_)
+				VpSkeleton::AddConsume(d, VpSkeleton::kP10cGrainSplitChroma, 0);
+		}
 		if (faceWanted)
 			VpSkeleton::AddConsume(d, VpSkeleton::kFaceMask, 0);
 		std::vector<VpSkeleton::ConsumerDecl> consumers;

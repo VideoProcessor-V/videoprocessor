@@ -274,6 +274,10 @@ namespace TdV2
 		uint64_t AllocatedGpuBytes() const;
 		uint64_t LastDispatches() const;
 		uint64_t SparePrecomputeRuns() const;
+		uint64_t LastBandRingHits() const noexcept;
+		uint64_t LastBandRingMisses() const noexcept;
+		uint64_t LastActiveRefs() const noexcept;
+		bool LastLateCarryApplied() const noexcept;
 		uint64_t EpochSignature() const;
 		// True while temporal detail wants motion vectors (BuildVectorDemandInput: VectorDemand::Consumer::TemporalDetail).
 		bool WantsVectors() const { return active_.load(std::memory_order_relaxed); }

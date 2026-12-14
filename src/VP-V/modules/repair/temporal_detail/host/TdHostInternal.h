@@ -338,8 +338,9 @@ namespace TdV2
 				cfg.enableRegionTailoring || cfg.enableRegionDeband, cfg.enableBandRingCache, ShouldUseNorm16Bands(cfg),
 				false, cfg.enableAsymmetricBlindC, cfg.enableFocusMapBokehGate);
 			outLumaBytes = lumaEng + EstimatedLumaBridgePersistentBytes(w, h, cfg.cellPx);
+			// Bug 5: Use accurate TdV2ChromaGpuEngine::EstimatedPersistentVramBytes (fixes +78.6..+316.4 MiB governor over-estimate).
 			outChromaBytes = (cw > 0 && ch > 0)
-				? (Gpu::TdV2GpuEngine::EstimatedChromaVramBytesFor(w, h, delivFmt, codedSub) +
+				? (Gpu::TdV2ChromaGpuEngine::EstimatedPersistentVramBytes(w, h, codedSub, delivFmt, cfg, false, false, ChromaGridStatus::Identified) +
 				   EstimatedChromaBridgePersistentBytes(cw, ch))
 				: 0u;
 			outLateCarryBytes = Gpu::TdV2GpuLateCarryController::EstimatedPersistentVramBytes(w, h, cfg.cellPx);
@@ -410,6 +411,7 @@ namespace TdV2
 		{
 			return ownerGpu != nullptr ||
 				lumaEngine.HasReleasableGpuResources() ||
+				chromaEngine.HasReleasableGpuResources() ||
 				TotalAllocatedPersistentBytes() > 0u ||
 				arena.ReservedBytes() > 0u ||
 				bridgeSsboPool.AnyAllocated();
@@ -571,6 +573,12 @@ namespace TdV2
 			reservedCW = 0;
 			reservedCH = 0;
 			reservedOmitChroma = false;
+			reservedCellPx = 0;
+			reservedDelivFmt = DeliveredChromaFormat::Yuv420;
+			reservedCodedSub = ChromaSubsampling::Yuv420;
+			reservedHalfResChromaL = false;
+			reservedBandPreset = Preset::RealTime;
+			chromaFallbackEngaged = false;
 			lastDispatches = 0;
 			lastBandRingHits = 0;
 			lastBandRingMisses = 0;
@@ -667,6 +675,13 @@ namespace TdV2
 			arenaBackend.gpu = gpu;
 		}
 
+		int reservedCellPx = 0;
+		DeliveredChromaFormat reservedDelivFmt = DeliveredChromaFormat::Yuv420;
+		ChromaSubsampling reservedCodedSub = ChromaSubsampling::Yuv420;
+		bool reservedHalfResChromaL = false;
+		Preset reservedBandPreset = Preset::RealTime;
+		bool chromaFallbackEngaged = false;
+
 		bool EnsureArenaReserved(pl_gpu gpu, int w, int h, int cw, int ch,
 			DeliveredChromaFormat delivFmt, ChromaSubsampling codedSub, const Config& cfg,
 			const void* vramOwner = nullptr, bool omitChromaForTest = false)
@@ -674,6 +689,9 @@ namespace TdV2
 			const bool norm16 = ShouldUseNorm16Bands(cfg);
 			if (reservedW == w && reservedH == h && reservedCW == cw && reservedCH == ch &&
 				reservedPreset == cfg.preset && reservedNorm16 == norm16 &&
+				reservedCellPx == cfg.cellPx && reservedDelivFmt == delivFmt &&
+				reservedCodedSub == codedSub && reservedHalfResChromaL == cfg.enableHalfResChromaL &&
+				reservedBandPreset == Gpu::Detail::BandStoragePreset(cfg) &&
 				reservedOmitChroma == omitChromaForTest && arena.ReservedBytes() > 0u)
 			{
 				DeclareScratchArenaExtra(vramOwner);
@@ -699,6 +717,11 @@ namespace TdV2
 			reservedCH = ch;
 			reservedPreset = cfg.preset;
 			reservedNorm16 = norm16;
+			reservedCellPx = cfg.cellPx;
+			reservedDelivFmt = delivFmt;
+			reservedCodedSub = codedSub;
+			reservedHalfResChromaL = cfg.enableHalfResChromaL;
+			reservedBandPreset = Gpu::Detail::BandStoragePreset(cfg);
 			reservedOmitChroma = omitChromaForTest;
 			DeclareScratchArenaExtra(vramOwner);
 			return true;
@@ -753,7 +776,8 @@ namespace TdV2
 				return recYOutScratch;
 			}
 
-			const bool wantClean = (p10Frame != nullptr && recYOutScratch != nullptr);
+			// P1: Allow clean-only codeRing population in SpareHost & cold refs even when recYOutScratch == nullptr.
+			const bool wantClean = (p10Frame != nullptr);
 			int sameSeqPick = -1;
 			for (size_t i = 0; i < codeRing.size(); ++i)
 			{
@@ -835,12 +859,20 @@ namespace TdV2
 			if (!Gpu::Detail::EnsureTex(gpu, slot.codeTex, w, h, fmtR32, true, true, false, false))
 				return nullptr;
 
+			const bool cleanOnlyUnpack = (p10Frame != nullptr && recYOutScratch == nullptr);
 			pl_tex recTarget = (recYOutScratch != nullptr) ? recYOutScratch : slot.codeTex;
 			std::string hdr = VpvGpu::DefineInt("TD_BR_W", w) + VpvGpu::DefineInt("TD_BR_H", h);
 			std::vector<pl_shader_desc> descs;
-			descs.push_back(VpvGpu::Sampled("src_plane", srcYTex));
-			descs.push_back(VpvGpu::Storage("out_rec_y", recTarget));
-			if (p10Frame != nullptr && recYOutScratch != nullptr)
+			if (!cleanOnlyUnpack)
+			{
+				descs.push_back(VpvGpu::Sampled("src_plane", srcYTex));
+				descs.push_back(VpvGpu::Storage("out_rec_y", recTarget));
+			}
+			else
+			{
+				hdr += VpvGpu::DefineInt("TD_BR_CLEAN_ONLY", 1);
+			}
+			if (p10Frame != nullptr)
 			{
 				hdr += VpvGpu::DefineInt("TD_BR_HAS_P10", 1);
 				hdr += GrainSplit::Gpu::ViewGlsl(p10Frame->storage, p10Frame->codeUnit);
@@ -864,7 +896,7 @@ namespace TdV2
 			slot.w = w;
 			slot.h = h;
 			slot.sourceBits = sourceBits;
-			slot.hasClean = (p10Frame != nullptr && recYOutScratch != nullptr);
+			slot.hasClean = (p10Frame != nullptr);
 			slot.srcTex = srcYTex;
 			slot.tick = ++codeRingTick;
 			outHasClean = slot.hasClean;
