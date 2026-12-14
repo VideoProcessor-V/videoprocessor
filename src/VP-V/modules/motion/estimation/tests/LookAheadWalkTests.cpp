@@ -397,6 +397,18 @@ namespace LookAheadWalkTest
 			}
 			const std::atomic<double> rate{ 24.0 };
 			const FakeClock clock;
+			struct StopFlagThreadGuard
+			{
+				std::atomic<bool>& stop;
+				std::thread& t;
+				~StopFlagThreadGuard()
+				{
+					stop.store(true, std::memory_order_release);
+					if (t.joinable()) t.join();
+				}
+				StopFlagThreadGuard(const StopFlagThreadGuard&) = delete;
+				StopFlagThreadGuard& operator=(const StopFlagThreadGuard&) = delete;
+			};
 			std::atomic<bool> stop{ false };
 			std::thread publisher([&] {
 				unsigned long long n = 0;
@@ -408,6 +420,7 @@ namespace LookAheadWalkTest
 						std::atomic_store(&impl.motionProducer, std::shared_ptr<FakeProducer>());
 				}
 			});
+			StopFlagThreadGuard publisherGuard{ stop, publisher };
 			MotionAhead::AheadView<RaceImpl, FakeQueued, FakeClock> view{ impl, frames, &clock, rate };
 			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 			unsigned long long walks = 0;
@@ -430,6 +443,18 @@ namespace LookAheadWalkTest
 		// Submit returns early, LastSubmitted and GetStats read its atomics and lock its mutex).
 		TEST_METHOD(EngineStateLoopCopyOutlivesTheRenderThreadsReset)
 		{
+			struct StopFlagThreadGuard
+			{
+				std::atomic<bool>& stop;
+				std::thread& t;
+				~StopFlagThreadGuard()
+				{
+					stop.store(true, std::memory_order_release);
+					if (t.joinable()) t.join();
+				}
+				StopFlagThreadGuard(const StopFlagThreadGuard&) = delete;
+				StopFlagThreadGuard& operator=(const StopFlagThreadGuard&) = delete;
+			};
 			VpMotion::VectorEngineState state;
 			std::atomic<bool> stop{ false };
 			std::thread renderThread([&] {
@@ -446,6 +471,7 @@ namespace LookAheadWalkTest
 					}
 				}
 			});
+			StopFlagThreadGuard renderThreadGuard{ stop, renderThread };
 			const AnalysisLumaSource luma = ValidLuma();
 			const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
 			unsigned long long seen = 0, seq = 0;

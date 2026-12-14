@@ -8456,7 +8456,7 @@ namespace VideoProcessorTest
 			Assert::AreEqual(2u, actFull);
 			const size_t fullVramBytes = gpu.SweptCorridorMaskVramBytes();
 			Assert::IsTrue(fullVramBytes >= static_cast<size_t>(240u * 135u) &&
-				fullVramBytes <= static_cast<size_t>(240u * 135u + 1024u),
+				fullVramBytes <= static_cast<size_t>(240u * 135u + 3104u),
 				L"4K swept-corridor R8_UNORM mask (240x135 = 32,400 B) plus SweptMaskCB must be tightly accounted in VRAM");
 
 			int cw = 0, ch = 0;

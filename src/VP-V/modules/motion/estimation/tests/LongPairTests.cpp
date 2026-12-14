@@ -411,13 +411,33 @@ namespace VideoProcessorTest
 			Service svc(CpuOnly());
 			BlockingBackend be;
 			svc.SetBackend(&be);
-			std::thread runner([&] { svc.RunNow(a.data(), b.data(), w, h, nullptr); });
+			std::atomic<bool> setReturned{ false };
+			std::thread runner;
+			std::thread swapper;
+			struct BackendThreadsGuard
+			{
+				BlockingBackend& be;
+				std::thread& runner;
+				std::thread& swapper;
+				~BackendThreadsGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lk(be.m);
+						be.release = true;
+					}
+					be.cv.notify_all();
+					if (runner.joinable()) runner.join();
+					if (swapper.joinable()) swapper.join();
+				}
+				BackendThreadsGuard(const BackendThreadsGuard&) = delete;
+				BackendThreadsGuard& operator=(const BackendThreadsGuard&) = delete;
+			} threadsGuard{ be, runner, swapper };
+			runner = std::thread([&] { svc.RunNow(a.data(), b.data(), w, h, nullptr); });
 			{
 				std::unique_lock<std::mutex> lock(be.m);
 				Assert::IsTrue(be.cv.wait_for(lock, std::chrono::seconds(5), [&] { return be.entered; }), L"the backend was entered");
 			}
-			std::atomic<bool> setReturned{ false };
-			std::thread swapper([&] { svc.SetBackend(nullptr); setReturned = true; });
+			swapper = std::thread([&] { svc.SetBackend(nullptr); setReturned = true; });
 			std::this_thread::sleep_for(std::chrono::milliseconds(150));
 			const bool returnedWhileInside = setReturned.load() && !be.finished.load();
 			{

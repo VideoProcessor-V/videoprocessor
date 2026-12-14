@@ -97,6 +97,25 @@ namespace VideoProcessorTest
 			}
 		};
 
+		struct LongPairTestStopGuard
+		{
+			MotionAhead::Producer* producer = nullptr;
+			VpLongPair::Service* svc = nullptr;
+			Gate* gate = nullptr;
+			~LongPairTestStopGuard()
+			{
+				if (gate) gate->Open();
+				if (svc)
+				{
+					svc->SetNvofExecutor(nullptr);
+					svc->SetEpochSource(nullptr);
+				}
+				if (producer) producer->Stop();
+			}
+			LongPairTestStopGuard(const LongPairTestStopGuard&) = delete;
+			LongPairTestStopGuard& operator=(const LongPairTestStopGuard&) = delete;
+		};
+
 		struct Trace
 		{
 			std::mutex m;
@@ -370,12 +389,13 @@ namespace VideoProcessorTest
 		TEST_METHOD(ALongPairRunsOnTheProducerWorkerAfterTheCorePairsOfTheTick)
 		{
 			Sessions::ResetForTest();
-			auto producer = std::make_shared<Producer>();
 			Trace trace;
 			Gate gate;
-			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
 			MotionValidity::State validity;
+			auto producer = std::make_shared<Producer>();
 			VpLongPair::Service svc;   // default config: useNvof = true (the NVOF path is the producer's session)
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
+			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
 			svc.SetEpochSource(&validity);
 			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
@@ -427,9 +447,12 @@ namespace VideoProcessorTest
 			const VpLongPair::HintField hint = LongPairOneSession::ConstHint(w, h, 1.0f, 0.0f);
 			for (int fail = 1; fail >= 0; --fail)
 			{
-				auto producer = std::make_shared<Producer>();
 				Trace trace;
 				Gate gate;
+				MotionValidity::State validity;
+				auto producer = std::make_shared<Producer>();
+				VpLongPair::Service svc;
+				LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
 				std::shared_ptr<Producer::TestEngine> seam = LongPairOneSession::Seam(trace, &gate, 1);
 				const auto pass = seam->job;
 				seam->job = [pass, fail](uint64_t sequence, uint64_t generation) {
@@ -437,8 +460,6 @@ namespace VideoProcessorTest
 					return ran && !(fail && sequence <= 3);   // fail: core jobs 1-3 fail (the third in a row stops the producer)
 				};
 				Assert::IsTrue(producer->StartForTest(seam));
-				VpLongPair::Service svc;
-				MotionValidity::State validity;
 				svc.SetEpochSource(&validity);
 				svc.SetNvofExecutor(producer);
 				AnalysisLumaSource luma;
@@ -501,11 +522,12 @@ namespace VideoProcessorTest
 		// (a counter that counted every long pair would fail here).
 		TEST_METHOD(ALongPairOnAnIdleWorkerRunsAtOnceAndIsNotDeferred)
 		{
-			auto producer = std::make_shared<Producer>();
 			Trace trace;
-			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
-			VpLongPair::Service svc;
 			MotionValidity::State validity;
+			auto producer = std::make_shared<Producer>();
+			VpLongPair::Service svc;
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, nullptr };
+			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
 			svc.SetEpochSource(&validity);
 			svc.SetNvofExecutor(producer);
 			const int w = 48, h = 32;
@@ -530,12 +552,13 @@ namespace VideoProcessorTest
 		// Negative control: the same queue without the long pair runs 1, 2, -11 (the request after the core job, the existing rule).
 		TEST_METHOD(ALongPairWaitsBehindACorePairAndARequest)
 		{
-			auto producer = std::make_shared<Producer>();
 			Trace trace;
 			Gate gate;
-			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
-			VpLongPair::Service svc;
 			MotionValidity::State validity;
+			auto producer = std::make_shared<Producer>();
+			VpLongPair::Service svc;
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &gate };
+			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, &gate, 1)));
 			svc.SetEpochSource(&validity);
 			svc.SetNvofExecutor(producer);
 			AnalysisLumaSource luma;
@@ -575,12 +598,13 @@ namespace VideoProcessorTest
 		// Negative control: the first long pair (id 1) runs at once on the idle worker (it is not held behind anything).
 		TEST_METHOD(ACorePairArrivingWhileALongPairRunsGoesBeforeTheNextLongPair)
 		{
-			auto producer = std::make_shared<Producer>();
 			Trace trace;
 			Gate longGate;
-			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, nullptr, 0, &longGate)));
-			VpLongPair::Service svc;
 			MotionValidity::State validity;
+			auto producer = std::make_shared<Producer>();
+			VpLongPair::Service svc;
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, &longGate };
+			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace, nullptr, 0, &longGate)));
 			svc.SetEpochSource(&validity);
 			svc.SetNvofExecutor(producer);
 			const int w = 48, h = 32;
@@ -622,12 +646,13 @@ namespace VideoProcessorTest
 			const std::vector<uint8_t> a(static_cast<size_t>(w) * h, 100), b(a.size(), 110);
 			for (int withLongPair = 0; withLongPair <= 1; ++withLongPair)
 			{
-				auto producer = std::make_shared<Producer>();
 				Trace trace;
+				MotionValidity::State validity;
+				auto producer = std::make_shared<Producer>();
+				VpLongPair::Service svc;
+				LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), &svc, nullptr };
 				Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
 				producer->SetTemporalHints(Producer::HintConsumer::Other, true);   // the everyday setting (default ON), explicit here
-				VpLongPair::Service svc;
-				MotionValidity::State validity;
 				svc.SetEpochSource(&validity);
 				svc.SetNvofExecutor(producer);
 				AnalysisLumaSource luma;
@@ -673,6 +698,7 @@ namespace VideoProcessorTest
 		// Negative control: no producer published -> Unavailable, ticket 0.
 		TEST_METHOD(VectorEngineSubmitLongPairPlanesRoutesToTheProducersService)
 		{
+			Trace trace;
 			VpMotion::VectorEngine engine;
 			engine.motionEngineStatus.state = VectorDemand::MotionEngineState::On;
 			uint64_t ticket = 77;
@@ -680,7 +706,7 @@ namespace VideoProcessorTest
 				L"negative control: no producer, no service");
 			Assert::AreEqual<uint64_t>(0, ticket);
 			auto producer = std::make_shared<Producer>();
-			Trace trace;
+			LongPairOneSession::LongPairTestStopGuard stopGuard{ producer.get(), nullptr, nullptr };
 			Assert::IsTrue(producer->StartForTest(LongPairOneSession::Seam(trace)));
 			engine.PublishProducer(producer);
 			ticket = 77;

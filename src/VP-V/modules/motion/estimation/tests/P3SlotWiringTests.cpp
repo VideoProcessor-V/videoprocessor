@@ -294,7 +294,36 @@ namespace P3SlotWiringTest
 				"CFA-3B: VectorEngineLaneAhead is the production ILaneAheadEngine");
 			static_assert(!std::is_abstract<VpMotion::LaneAhead::VectorEngineLaneAhead>::value,
 				"CFA-3B: every ILaneAheadEngine member is implemented by the vector engine");
-			Assert::IsTrue(true);
+			VpMotion::LaneAhead::VectorEngineLaneAhead adapter;
+			VpMotion::LaneAhead::EntryKey outKey{};
+			VpSkeleton::AcquireResult emptyPlanes{};
+
+			// Negative control: default-constructed unbound adapter has no frame, inactive facts, no pair, and fails Estimate closed (< 0).
+			Assert::AreEqual<uint64_t>(0u, adapter.SourceFrame());
+			Assert::IsFalse(adapter.Facts().matcherActive);
+			Assert::IsFalse(adapter.EstimateBound());
+			Assert::IsFalse(adapter.PairFrom(0u, &outKey));
+			Assert::IsTrue(adapter.Estimate(VpMotion::LaneAhead::EntryKey{ 1u, 2u, 1u }, 0, emptyPlanes, emptyPlanes) < 0.0);
+			Assert::IsFalse(adapter.MadeHere(1u, 2u));
+
+			// Positive runtime contract through ILaneAheadEngine: SetFacts / SetPairSource / SetEstimate round-trip and record MadeHere on >= 0 ms.
+			VpMotion::LaneAhead::ILaneAheadEngine& iface = adapter;
+			VpMotion::LaneAhead::Input facts{};
+			facts.matcherActive = true;
+			adapter.SetFacts(facts, 42u);
+			adapter.SetPairSource([](uint64_t from, VpMotion::LaneAhead::EntryKey* out) {
+				*out = VpMotion::LaneAhead::EntryKey{ from == 0u ? 43u : from, (from == 0u ? 43u : from) + 1u, 7u };
+				return true;
+			});
+			adapter.SetEstimate([](const VpMotion::LaneAhead::EntryKey&, int, const VpSkeleton::AcquireResult&, const VpSkeleton::AcquireResult&) {
+				return 1.25;
+			});
+			Assert::IsTrue(adapter.EstimateBound());
+			Assert::AreEqual<uint64_t>(42u, iface.SourceFrame());
+			Assert::IsTrue(iface.Facts().matcherActive);
+			Assert::IsTrue(iface.PairFrom(0u, &outKey) && outKey == (VpMotion::LaneAhead::EntryKey{ 43u, 44u, 7u }));
+			Assert::AreEqual(1.25, iface.Estimate(outKey, 0, emptyPlanes, emptyPlanes), 1e-9);
+			Assert::IsTrue(adapter.MadeHere(43u, 44u));
 		}
 
 		// Spec item 2 + red row 1: engine on + matcher estimating (decision Ahead) -> the P3 job is in the host's slot and it runs there.

@@ -75,6 +75,21 @@ namespace VideoProcessorTest
 			}
 		};
 
+		struct ProducerTeardownGuard
+		{
+			MotionAhead::Producer& producer;
+			Gate* g1 = nullptr;
+			Gate* g2 = nullptr;
+			~ProducerTeardownGuard()
+			{
+				if (g1) g1->Open();
+				if (g2) g2->Open();
+				producer.Stop();
+			}
+			ProducerTeardownGuard(const ProducerTeardownGuard&) = delete;
+			ProducerTeardownGuard& operator=(const ProducerTeardownGuard&) = delete;
+		};
+
 		// What the seam saw, in order: job sequences as positive numbers, requests as the negative of their `to`.
 		struct Trace
 		{
@@ -258,10 +273,11 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ARequestWithoutAProducerBudgetOrPairIsAnsweredAtOnceWithNoSideEffects)
 		{
+			Trace trace;
 			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			PairFuture f = producer.Request(Pair(1, 2));
 			Assert::IsTrue(f.Ready() && f.Get().status == Status::Unavailable, L"not running");
-			Trace trace;
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			Assert::IsTrue(producer.Request(Pair(1, 2, 1, 0.0)).Get().status == Status::NoBudget);
 			Assert::IsTrue(producer.Request(Pair(2, 2)).Get().status == Status::Refused);
@@ -278,9 +294,10 @@ namespace VideoProcessorTest
 		// Register 115 #57 (core > on-demand > long pair): the waiting look-ahead jobs run first, then the request.
 		TEST_METHOD(ARequestIsTakenAfterTheQueuedLookAheadJobs)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			AnalysisLumaSource luma;
 			producer.Submit(1, 1, luma);
@@ -306,9 +323,10 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AnAbandonedOrLateRequestDoesNoEngineWork)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			AnalysisLumaSource luma;
 			producer.Submit(1, 1, luma);
@@ -329,15 +347,28 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(StopAnswersEveryWaitingRequestUnavailable)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			AnalysisLumaSource luma;
 			producer.Submit(1, 1, luma);
 			Assert::IsTrue(gate.WaitEntered());
 			PairFuture f = producer.Request(Pair(4, 5));
 			std::thread stopper([&producer] { producer.Stop(); });
+			struct StopperGuard
+			{
+				Gate& gate;
+				std::thread& t;
+				~StopperGuard()
+				{
+					gate.Open();
+					if (t.joinable()) t.join();
+				}
+				StopperGuard(const StopperGuard&) = delete;
+				StopperGuard& operator=(const StopperGuard&) = delete;
+			} stopperGuard{ gate, stopper };
 			Assert::IsTrue(f.WaitFor(5000.0), L"answered before the worker is joined");
 			gate.Open();
 			stopper.join();
@@ -347,9 +378,10 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(TheQueueBoundRefusesTheOldestVisibly)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			AnalysisLumaSource luma;
 			producer.Submit(1, 1, luma);
@@ -367,8 +399,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AdjacentPairsArePublishedOnceAndGapPairsAreReturnedOnly)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			PairFuture f = producer.Request(Pair(4, 5));
 			Assert::IsTrue(f.WaitFor(5000.0) && f.Get().status == Status::Ready);
@@ -391,8 +424,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(RequestsFollowTheChainAndLeaveAWalkAheadUntouched)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			AnalysisLumaSource luma;
 			for (uint64_t s = 1; s <= 3; ++s) producer.Submit(s, 1, luma);
@@ -425,9 +459,10 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(AFailedEngineRunAnswersFailedAndCountsAsAFailedJob)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			std::atomic<bool> fail{ true };
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, nullptr, 0, &fail)));
 			PairFuture f = producer.Request(Pair(4, 5));
 			Assert::IsTrue(f.WaitFor(5000.0));
@@ -444,8 +479,9 @@ namespace VideoProcessorTest
 		// Audit MUST 1: the stream's generation only moves forward and the walk owns its changes.
 		TEST_METHOD(AStaleGenerationRequestIsLateAndLeavesTheWalkIntact)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			AnalysisLumaSource luma;
 			for (uint64_t s = 1; s <= 3; ++s) producer.Submit(s, 2, luma);
@@ -466,8 +502,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ANewerGenerationRequestRunsOffTheChainWhileTheWalkIsPresent)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			AnalysisLumaSource luma;
 			for (uint64_t s = 1; s <= 3; ++s) producer.Submit(s, 1, luma);
@@ -490,8 +527,9 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(ANewerGenerationRequestWithoutAWalkStartsTheGeneration)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			auto run = [&producer](PairRequest rq) {
 				PairFuture f = producer.Request(rq);
@@ -512,10 +550,11 @@ namespace VideoProcessorTest
 		// during a burst of requests runs before every request still waiting, and is counted.
 		TEST_METHOD(ALookAheadJobArrivingDuringRequestsRunsBeforeTheWaitingOnes)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
 			Gate requestGate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate, &requestGate };
 			auto seam = Seam(trace, &gate, 1);
 			auto inner = seam->request;
 			seam->request = [inner, &requestGate](const PairRequest& rq, Mode mode, MotionAhead::Flow& flow) {
@@ -550,11 +589,12 @@ namespace VideoProcessorTest
 		// (Error(), lastRingMiss) and shown on the Ctrl+I segment - never a silent skip; no pair, and the chain continues.
 		TEST_METHOD(ALostPairStartFrameIsCountedNamedAndShown)
 		{
+			Trace trace;
 			VpMotion::VectorEngine engine;
 			Assert::AreEqual(std::string(), engine.ProducerStatusSegment(), L"no producer: nothing shown");
 			engine.motionProducer = std::make_shared<MotionAhead::Producer>();
 			MotionAhead::Producer& producer = *engine.motionProducer;
-			Trace trace;
+			ProducerTeardownGuard stopGuard{ producer };
 			auto seam = Seam(trace);
 			seam->lostPairStart = [](uint64_t sequence, uint64_t) { return sequence == 3; };   // the ring lost frame 2
 			Assert::IsTrue(producer.StartForTest(seam));
@@ -577,9 +617,10 @@ namespace VideoProcessorTest
 
 		TEST_METHOD(LookAheadJobsDroppedWhileRequestsAreServedAreCounted)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			AnalysisLumaSource luma;
 			producer.Submit(1, 1, luma);
@@ -597,8 +638,9 @@ namespace VideoProcessorTest
 		// Re-check S1: a late job of an older generation never wipes a pair a no-walk request published under a newer one.
 		TEST_METHOD(AnOlderGenerationJobAfterARequestStartedANewOneIsSkipped)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			PairFuture f = producer.Request(Pair(5, 6, 3));
 			Assert::IsTrue(f.WaitFor(5000.0) && f.Get().status == Status::Ready);
@@ -617,9 +659,10 @@ namespace VideoProcessorTest
 		// Re-check S3: drops after a request finished (the worker idle in between) are not counted as behind requests.
 		TEST_METHOD(DropsAfterAServedRequestAreNotCountedAsBehindRequests)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
 			Gate gate;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer, &gate };
 			Assert::IsTrue(producer.StartForTest(Seam(trace, &gate, 1)));
 			PairFuture f = producer.Request(Pair(10, 11));
 			Assert::IsTrue(f.WaitFor(5000.0) && f.Get().status == Status::Ready);
@@ -636,8 +679,9 @@ namespace VideoProcessorTest
 		// Audit SHOULD 4: a walk pair lost because an Adopt moved the chain past the walk is counted.
 		TEST_METHOD(AnAdoptAheadOfTheWalkCountsTheWalkPairItCosts)
 		{
-			MotionAhead::Producer producer;
 			Trace trace;
+			MotionAhead::Producer producer;
+			ProducerTeardownGuard stopGuard{ producer };
 			Assert::IsTrue(producer.StartForTest(Seam(trace)));
 			AnalysisLumaSource luma;
 			for (uint64_t s = 1; s <= 3; ++s) producer.Submit(s, 1, luma);
@@ -661,10 +705,11 @@ namespace VideoProcessorTest
 		{
 			for (const bool asyncExtras : { false, true })
 			{
+				Trace trace;
 				MotionAhead::Producer producer;
+				ProducerTeardownGuard stopGuard{ producer };
 				producer.SetR6AsyncExtras(asyncExtras);
 				producer.SetDepth(8);
-				Trace trace;
 				Assert::IsTrue(producer.StartForTest(Seam(trace)));
 				AnalysisLumaSource luma;
 				for (uint64_t s = 1; s <= 3; ++s)
@@ -701,10 +746,11 @@ namespace VideoProcessorTest
 			// via core walk (6,7), then submits an out-of-order core walk (4,5) with breakBefore=true on frame 4.
 			// OrderedPublishGate MUST still reject the regressing core walk pair (4,5).
 			{
+				Trace ctrlTrace;
 				MotionAhead::Producer ctrl;
+				ProducerTeardownGuard stopGuard{ ctrl };
 				ctrl.SetR6AsyncExtras(false);
 				ctrl.SetDepth(8);
-				Trace ctrlTrace;
 				Assert::IsTrue(ctrl.StartForTest(Seam(ctrlTrace)));
 				AnalysisLumaSource luma;
 				ctrl.Submit(6, 1, luma);
@@ -753,10 +799,11 @@ namespace VideoProcessorTest
 		TEST_METHOD(VectorEngineOffMeansNoOnDemandWork)
 		{
 			using FallbackCatalog::NoPairCause;
+			Trace trace;
 			VpMotion::VectorEngine engine;
 			Assert::IsTrue(engine.motionEngineStatus.state == VectorDemand::MotionEngineState::Off, L"a new engine is Off");
 			auto producer = std::make_shared<MotionAhead::Producer>();
-			Trace trace;
+			ProducerTeardownGuard stopGuard{ *producer };
 			Assert::IsTrue(producer->StartForTest(Seam(trace)));
 			engine.PublishProducer(producer);
 			NoPairCause cause = NoPairCause::None;
@@ -821,12 +868,13 @@ namespace VideoProcessorTest
 		TEST_METHOD(VectorEngineAwaitPairAbandonsALateRequestAndServesThroughTheProducer)
 		{
 			using FallbackCatalog::NoPairCause;
-			VpMotion::VectorEngine engine;
-			engine.motionEngineStatus.state = VectorDemand::MotionEngineState::On;   // setup (C5b gate MUST 2): the engine runs
-			auto producer = std::make_shared<MotionAhead::Producer>();
 			Trace trace;
 			Gate gate;
 			std::atomic<bool> fail{ false };
+			VpMotion::VectorEngine engine;
+			engine.motionEngineStatus.state = VectorDemand::MotionEngineState::On;   // setup (C5b gate MUST 2): the engine runs
+			auto producer = std::make_shared<MotionAhead::Producer>();
+			ProducerTeardownGuard stopGuard{ *producer, &gate };
 			Assert::IsTrue(producer->StartForTest(Seam(trace, &gate, 1, &fail)));
 			engine.PublishProducer(producer);
 			AnalysisLumaSource luma;
@@ -964,12 +1012,13 @@ namespace VideoProcessorTest
 		TEST_METHOD(TheDequeueHookIssuesTheSelectedPairAndTheFillServesIt)
 		{
 			using FallbackCatalog::NoPairCause;
+			Trace trace;
 			FakeHost host;
 			host.vectorEngine.SetOnDemandSetting(Setting::On);
 			Dequeue(host, 5, 6);   // no producer: zero work (checked first)
 			Assert::AreEqual(0ull, host.vectorEngine.OnDemandReads().issued);
-			Trace trace;
 			auto producer = std::make_shared<MotionAhead::Producer>();
+			ProducerTeardownGuard stopGuard{ *producer };
 			Assert::IsTrue(producer->StartForTest(Seam(trace)));
 			host.vectorEngine.PublishProducer(producer);
 			host.vectorEngine.SetOnDemandSetting(Setting::Auto);
@@ -1023,10 +1072,11 @@ namespace VideoProcessorTest
 		TEST_METHOD(TheDequeueHookOnlyStagesAndThePostOutsideTheQueueMutexIssues)
 		{
 			using FallbackCatalog::NoPairCause;
+			Trace trace;
 			FakeHost host;
 			host.vectorEngine.SetOnDemandSetting(Setting::On);
-			Trace trace;
 			auto producer = std::make_shared<MotionAhead::Producer>();
+			ProducerTeardownGuard stopGuard{ *producer };
 			Assert::IsTrue(producer->StartForTest(Seam(trace)));
 			host.vectorEngine.PublishProducer(producer);
 			FakeQueued next;
@@ -1064,10 +1114,11 @@ namespace VideoProcessorTest
 			using FallbackCatalog::NoPairCause;
 			static_assert(MotionAhead::detail::HostsOnDemand<FakeWalkHost>::value, "the walk host runs the engine");
 			static_assert(!MotionAhead::detail::HostsOnDemand<FakeHost>::value, "a host without the walk's fields: no stage");
+			Trace trace;
 			FakeWalkHost host;
 			host.vectorEngine.SetOnDemandSetting(Setting::On);
-			Trace trace;
 			auto producer = std::make_shared<MotionAhead::Producer>();
+			ProducerTeardownGuard stopGuard{ *producer };
 			Assert::IsTrue(producer->StartForTest(Seam(trace)));
 			host.vectorEngine.PublishProducer(producer);
 			std::vector<FakeWalkQueued> queue(2);

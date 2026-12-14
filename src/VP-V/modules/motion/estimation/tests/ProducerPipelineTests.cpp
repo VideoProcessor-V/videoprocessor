@@ -1183,6 +1183,24 @@ namespace VideoProcessorTest
 			std::atomic<bool> clearFinished{ false };
 
 			MotionAhead::Producer producer;
+			struct CallbackGateStopGuard
+			{
+				std::mutex& mtx;
+				std::condition_variable& cv;
+				bool& allowExit;
+				MotionAhead::Producer& producer;
+				~CallbackGateStopGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lk(mtx);
+						allowExit = true;
+					}
+					cv.notify_all();
+					producer.Stop();
+				}
+				CallbackGateStopGuard(const CallbackGateStopGuard&) = delete;
+				CallbackGateStopGuard& operator=(const CallbackGateStopGuard&) = delete;
+			} producerGuard{ gateMutex, gateCv, allowExit, producer };
 			producer.SetComputeStampSource([&](uint64_t, VpIndicator::Stamp&) -> bool {
 				{
 					std::lock_guard<std::mutex> lock(gateMutex);
@@ -1217,6 +1235,24 @@ namespace VideoProcessorTest
 				ownerAlive.store(false, std::memory_order_release);
 				clearFinished.store(true, std::memory_order_release);
 			});
+			struct TeardownJoinGuard
+			{
+				std::mutex& mtx;
+				std::condition_variable& cv;
+				bool& allowExit;
+				std::thread& t;
+				~TeardownJoinGuard()
+				{
+					{
+						std::lock_guard<std::mutex> lk(mtx);
+						allowExit = true;
+					}
+					cv.notify_all();
+					if (t.joinable()) t.join();
+				}
+				TeardownJoinGuard(const TeardownJoinGuard&) = delete;
+				TeardownJoinGuard& operator=(const TeardownJoinGuard&) = delete;
+			} teardownGuard{ gateMutex, gateCv, allowExit, teardown };
 
 			while (!teardownEntered.load(std::memory_order_acquire))
 				std::this_thread::yield();
@@ -1262,6 +1298,24 @@ namespace VideoProcessorTest
 					if (copy)
 						copy();
 				});
+				struct NaiveJoinGuard
+				{
+					std::mutex& mtx;
+					std::condition_variable& cv;
+					bool& nExit;
+					std::thread& t;
+					~NaiveJoinGuard()
+					{
+						{
+							std::lock_guard<std::mutex> lk(mtx);
+							nExit = true;
+						}
+						cv.notify_all();
+						if (t.joinable()) t.join();
+					}
+					NaiveJoinGuard(const NaiveJoinGuard&) = delete;
+					NaiveJoinGuard& operator=(const NaiveJoinGuard&) = delete;
+				} naiveGuard{ ngMtx, ngCv, nExit, naiveWorker };
 				{
 					std::unique_lock<std::mutex> lk(ngMtx);
 					Assert::IsTrue(ngCv.wait_for(lk, std::chrono::seconds(5), [&] { return nIn; }));
