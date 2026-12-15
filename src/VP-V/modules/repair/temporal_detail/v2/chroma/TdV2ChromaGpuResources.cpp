@@ -218,6 +218,11 @@ namespace Gpu
 		chEbHistResetPending_ = true;
 		chCounterSummarySlot_ = 0;
 		chCounterSummaryPrimed_ = false;
+		chCounterSummaryHasUnread_ = false;
+		chSlotHasVetoCount_[0] = false;
+		chSlotHasVetoCount_[1] = false;
+		lastSeq_ = 0;
+		hasLastSeq_ = false;
 	}
 
 	void TdV2ChromaGpuEngine::Release(pl_gpu gpu)
@@ -240,7 +245,7 @@ namespace Gpu
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &chCounterSummaryAsyncTex_, &ebPriorTex_, &ebPriorRawTex_,
-				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
+				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &inLumaCellDiagCTex_,
 				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
 				if (*t != nullptr)
@@ -261,7 +266,7 @@ namespace Gpu
 				&inMotionVecTex_, &inMotionMetaTex_, &inCellPriorTex_, &inFaceMaskTex_, &inFastObjectMaskTex_,
 				&outCodedDeltaTex_, &outDelivUvTex_, &outDelivRgbTex_, &outDelivDeltaTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &outWarpDiagTex_, &chCounterSummaryTex_, &chCounterSummaryAsyncTex_, &ebPriorTex_, &ebPriorRawTex_,
-				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_,
+				&chEbHistTex_[0], &chEbHistTex_[1], &ebScratchTex_, &chProjIrTex_, &chRefEnergyTex_, &inLumaCellWeightsTex_, &inLumaCellDiagCTex_,
 				&chFocusMapTex_, &inLumaFocusMapTex_, &inP11FocusTex_ })
 			{
 				*t = nullptr;
@@ -281,7 +286,7 @@ namespace Gpu
 			inMotionVecTex_, inMotionMetaTex_, inCellPriorTex_, inFaceMaskTex_, inFastObjectMaskTex_,
 			outCodedDeltaTex_, outDelivUvTex_, outDelivRgbTex_, outDelivDeltaTex_,
 			outDiagFlagsTex_, outGuardCellTex_, outWarpDiagTex_, chCounterSummaryTex_, chCounterSummaryAsyncTex_, ebPriorTex_, ebPriorRawTex_,
-			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_,
+			chEbHistTex_[0], chEbHistTex_[1], ebScratchTex_, chProjIrTex_, chRefEnergyTex_, inLumaCellWeightsTex_, inLumaCellDiagCTex_,
 			chFocusMapTex_, inLumaFocusMapTex_, inP11FocusTex_ })
 		{
 			total += VpSkeleton::TexBytesOf(t);
@@ -339,11 +344,11 @@ namespace Gpu
 		const bool leanSkipC2 = (!coarseOnly && cfg.chromaReuseLumaWeights && cfg.enableLeanChromaLumaReuse);
 		if (!leanSkipC2)
 		{
-			const uint64_t ebRefMul = cfg.enableAsymmetricBlindC ? static_cast<uint64_t>(kMaxChromaGpuRefs) : 1u;
+			const uint64_t ebRefMul = cfg.enableAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuEbRoles) : 1u;
 			total += (6u * ebRefMul * 2u) * bRGBA32;                // ebPriorTex_
 			total += (3u * cw * 2u * ebRefMul * ch) * bRGBA32;      // ebScratchTex_
 			total += (2u * cw * 2u * ch) * bRGBA32;                 // chProjIrTex_
-			total += (2u * cw * 2u * ch) * bRGBA32;                 // chRefEnergyTex_ (Pass 4 H4 Parseval deficit)
+			total += (2u * cw * 4u * ch) * bRGBA32;                 // chRefEnergyTex_ (Pass 4 H4 Parseval deficit + PROD-07 allValid rows)
 			if (!includeDiagnosticReadback && cfg.preset == Preset::RealTime)
 			{
 				total += (6u * ebRefMul * 2u) * bRGBA32;            // ebPriorRawTex_
@@ -372,7 +377,11 @@ namespace Gpu
 			total += cPx * bRG32;                        // outCodedDeltaTex_
 			total += dPx * (bRGBA32 + bRG32);            // outDelivUvTex_/outDelivRgbTex_, outDelivDeltaTex_
 			if (cfg.chromaReuseLumaWeights)
+			{
 				total += (3u * cells) * bRGBA32;         // inLumaCellWeightsTex_
+				if (cfg.enableLeanChromaLumaReuse)
+					total += (3u * cells) * bRGBA32;     // inLumaCellDiagCTex_
+			}
 		}
 		return total;
 	}
@@ -579,6 +588,8 @@ namespace Gpu
 		gIn.lumaBokehFocusConf = in.lumaBokehFocusConf;
 		gIn.faceMask = in.faceMask;
 		gIn.fastObjectMask = in.fastObjectMask;
+		gIn.hasAnchorMotion = in.hasAnchorReadMotion;
+		gIn.anchorLumaMotion = in.hasAnchorReadMotion ? &in.anchorReadMotion : nullptr;
 		gIn.anchorFrameSpan = in.anchorFrameSpan;
 		gIn.hasStepPrior = in.hasStepPrior;
 		gIn.transformIdentified8x8 = in.transformIdentified8x8;
@@ -596,7 +607,11 @@ namespace Gpu
 		gIn.lumaActiveRefCount = in.lumaActiveRefCount;
 		gIn.frameRole = in.frameRole;
 
-		// RED-BUG-6: Upload CPU lumaCellWeights into persistent inLumaCellWeightsTex_ (3*cw x ch RGBA32F) when supplied!
+		// RED-BUG-6 + PROD-15: Keep persistent luma weight/diagC staging strictly aligned with EstimatedPersistentVramBytes!
+		if (!cfg_.chromaReuseLumaWeights && inLumaCellWeightsTex_ != nullptr)
+			pl_tex_destroy(gpu, &inLumaCellWeightsTex_);
+		if ((!cfg_.chromaReuseLumaWeights || !cfg_.enableLeanChromaLumaReuse) && inLumaCellDiagCTex_ != nullptr)
+			pl_tex_destroy(gpu, &inLumaCellDiagCTex_);
 		if (cfg_.chromaReuseLumaWeights && in.lumaCellWeights != nullptr)
 		{
 			const int cellPxUpload = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
@@ -629,6 +644,41 @@ namespace Gpu
 				if (!Detail::UploadFloats(gpu, inLumaCellWeightsTex_, scratchFloatBuf_.data()))
 					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes lumaCellWeights upload failed", StandInKind::GpuDispatchFailed);
 				gIn.lumaCellWeightsTex = inLumaCellWeightsTex_;
+			}
+		}
+		if (cfg_.chromaReuseLumaWeights && cfg_.enableLeanChromaLumaReuse &&
+		    in.lumaCellWeights != nullptr && in.lumaCellDiagC != nullptr)
+		{
+			const int cellPxUpload = cfg_.cellPx > 0 ? cfg_.cellPx : kCanonicalBlockPx;
+			const int uCw = (in.lumaW + cellPxUpload - 1) / cellPxUpload;
+			const int uCh = (in.lumaH + cellPxUpload - 1) / cellPxUpload;
+			const size_t nCells = static_cast<size_t>(uCw) * static_cast<size_t>(uCh);
+			if (uCw > 0 && uCh > 0)
+			{
+				if (!Detail::EnsureTex(gpu, inLumaCellDiagCTex_, 3 * uCw, uCh, fmtRGBA32, true, false, true, false))
+					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes lumaCellDiagC alloc failed", StandInKind::GpuDispatchFailed);
+				scratchFloatBuf_.assign(static_cast<size_t>(3 * uCw) * static_cast<size_t>(uCh) * 4u, 0.0f);
+				for (int b = 0; b < 3; ++b)
+				{
+					for (int k = 0; k < 3 && k < kMaxBlendRefs; ++k)
+					{
+						const auto& srcD = (*in.lumaCellDiagC)[b][k];
+						if (srcD.size() != nCells)
+							continue;
+						for (int cy = 0; cy < uCh; ++cy)
+						{
+							for (int cx = 0; cx < uCw; ++cx)
+							{
+								const size_t srcIdx = static_cast<size_t>(cy) * uCw + cx;
+								const size_t dst = static_cast<size_t>(cy) * (3 * uCw) + static_cast<size_t>(b * uCw + cx);
+								scratchFloatBuf_[dst * 4u + static_cast<size_t>(k)] = static_cast<float>(srcD[srcIdx]);
+							}
+						}
+					}
+				}
+				if (!Detail::UploadFloats(gpu, inLumaCellDiagCTex_, scratchFloatBuf_.data()))
+					return failRes("TdV2ChromaGpuEngine::ProcessChromaPlanes lumaCellDiagC upload failed", StandInKind::GpuDispatchFailed);
+				gIn.lumaCellDiagCTex = inLumaCellDiagCTex_;
 			}
 		}
 

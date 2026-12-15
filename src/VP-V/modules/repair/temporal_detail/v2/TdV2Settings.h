@@ -339,6 +339,7 @@ namespace TdV2
 			cfg.enableTwoFrameSameRoleStatsPool = (s.statsPoolingMode == StatsPoolingMode::TwoFrameSameRole);
 		}
 		cfg.enableAnchoredCarry = s.anchoredCarry;
+		cfg.enableDpbDetailBankV2 = s.anchoredCarry;
 		cfg.enableSmoothWarpVectors = s.smoothWarp;
 		cfg.enableHardFbOcclusionGate = s.hardFbGate;
 		cfg.chromaReuseLumaWeights = s.chromaReuseLuma;

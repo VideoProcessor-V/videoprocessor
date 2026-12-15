@@ -133,7 +133,8 @@ namespace Gpu
 			standIns->Engage(StandInKind::LongPairDrift, "enableLongAnchor requested; 1-session long pair pending");
 
 		const bool hasClean = (in.hasCleanSplit && in.cleanYTex != nullptr);
-		pl_tex curCleanTex = hasClean ? in.cleanYTex : in.receivedYTex;
+		const bool hasDistinctRecScale = std::isfinite(in.receivedInputCodeScale) && (in.receivedInputCodeScale > 0.0);
+		pl_tex curCleanTex = (hasClean || (hasDistinctRecScale && in.cleanYTex != nullptr)) ? in.cleanYTex : in.receivedYTex;
 
 		// H6: Strict GPU input/output aliasing check across BOTH seed/cut AND active paths!
 		// Never allow the same pl_tex to bind as both sampled input and storage output (prevents D3D11 SRV/UAV unbind
@@ -293,15 +294,30 @@ namespace Gpu
 		const bool isFadeActive = (effFadeKeep > 0.0 && effFadeKeep < 1.0);
 		const bool effectiveCut = in.isCutOrSpanInvalid || (effFadeKeep <= 0.0);
 
-		const double effInCodeScale = (std::isfinite(in.inputCodeScale) && in.inputCodeScale > 0.0) ? in.inputCodeScale : 1.0;
+		const bool curAliasesRec = (curCleanTex == in.receivedYTex);
+		const double rawInCodeScale = (std::isfinite(in.inputCodeScale) && in.inputCodeScale > 0.0) ? in.inputCodeScale : 1.0;
+		const bool hasExtRef = (in.prevPeak.cleanTex != nullptr || in.nextPeak.cleanTex != nullptr || in.prevPeak2.cleanTex != nullptr);
+		if (hasDistinctRecScale && curAliasesRec && hasExtRef &&
+		    (in.inputCodeAffine || (std::fabs(rawInCodeScale - 1.0) > 1e-9 && std::fabs(rawInCodeScale - in.receivedInputCodeScale) > 1e-9)))
+		{
+			return failVisible("TdV2GpuEngine::ProcessFrameGpu external ref code scale conflicts with non-split receivedInputCodeScale",
+			                   StandInKind::GpuDispatchFailed);
+		}
+		const double effInCodeScale = (curAliasesRec && hasDistinctRecScale)
+			? in.receivedInputCodeScale
+			: rawInCodeScale;
+		const bool effInCodeAffine = in.inputCodeAffine && !(hasDistinctRecScale && curAliasesRec);
 		const double effOutCodeScale = (std::isfinite(in.outputCodeScale) && in.outputCodeScale > 0.0) ? in.outputCodeScale : 1.0;
 		const bool seedUseInScale = (std::fabs(effInCodeScale - 1.0) > 1e-9);
+		const bool seedUseInAffine = effInCodeAffine;
+		const bool seedUseRecScale = hasDistinctRecScale;
 		const bool seedUseOutScale = (std::fabs(effOutCodeScale - 1.0) > 1e-9);
 		const float uSeedInScale = static_cast<float>(effInCodeScale);
+		const float uSeedRecScale = seedUseRecScale ? static_cast<float>(in.receivedInputCodeScale) : 1.0f;
 		const float uSeedOutScale = static_cast<float>(effOutCodeScale);
 		auto getSeedStaticGeom = [&]() -> const std::string&
 		{
-			const SeedHeaderKey sk{ w, h, out.cellsW, out.cellsH, cellPx, seedUseInScale, seedUseOutScale };
+			const SeedHeaderKey sk{ w, h, out.cellsW, out.cellsH, cellPx, seedUseInScale, seedUseInAffine, seedUseRecScale, seedUseOutScale };
 			if (!seedHeaderCache_.valid || !(seedHeaderCache_.key == sk))
 			{
 				seedHeaderCache_.Clear();
@@ -326,7 +342,13 @@ namespace Gpu
 				slot += VpvGpu::DefineInt("TD_SEED_HAS_DELTA", hasDelta ? 1 : 0);
 				slot += VpvGpu::DefineInt("TD_SEED_DISTINCT_REC", distinctRec ? 1 : 0);
 				if (seedUseInScale)
+				{
 					slot += VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1);
+					if (!seedUseInAffine)
+						slot += VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1);
+				}
+				if (seedUseRecScale && distinctRec)
+					slot += VpvGpu::DefineInt("TD_REC_CODE_SCALE", 1);
 				if (seedUseOutScale)
 					slot += VpvGpu::DefineInt("TD_OUT_CODE_SCALE", 1);
 				slot += Shaders::kCoreHelpers;
@@ -356,9 +378,10 @@ namespace Gpu
 				if (copyClean) d[nd++] = VpvGpu::Storage("dst_clean", out.outputCleanTex);
 				if (copyOutY) d[nd++] = VpvGpu::Storage("dst_out_y", out.outputYTex);
 				if (zeroDelta) d[nd++] = VpvGpu::Storage("dst_delta", out.tdDeltaTex);
-				pl_shader_var sv[2]{};
+				pl_shader_var sv[3]{};
 				int nsv = 0;
 				if (seedUseInScale) sv[nsv++] = VpvGpu::Var("u_in_code_scale", &uSeedInScale);
+				if (seedUseRecScale && distinctRec) sv[nsv++] = VpvGpu::Var("u_rec_code_scale", &uSeedRecScale);
 				if (seedUseOutScale) sv[nsv++] = VpvGpu::Var("u_out_code_scale", &uSeedOutScale);
 				if (!VpvGpu::Pass(dispatch, passName, hdr, Shaders::kPassSeedCopy,
 				                  d, nd, nsv > 0 ? sv : nullptr, nsv, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
@@ -468,7 +491,8 @@ namespace Gpu
 			!(in.seq == 0 && lastSeq_ == 0) &&
 			(in.seq != lastSeq_ + 1);
 		const bool dimChanged = (hasCarry_ && (carryW_ != w || carryH_ != h)) ||
-		                        (hasAnchor_ && (anchorW_ != w || anchorH_ != h));
+		                        (hasAnchor_ && (anchorW_ != w || anchorH_ != h)) ||
+		                        (lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h));
 		if (effectiveCut || seqDiscontinuous || dimChanged)
 		{
 			ResetCarry(gpu);
@@ -757,6 +781,8 @@ namespace Gpu
 		// callers NEVER allocate wasted full-res outYTex_ / outCleanTex_ / outDeltaTex_ dummy textures!
 		auto runZeroCopyPassthrough = [&](float mapsLightGain) -> bool
 		{
+			if (!BandRingActiveForDims(cfg_, in.w, in.h))
+				FlushBandRingCache(gpu);
 			const bool needCarrySeed = !in.isPulldownRepeat && carryWritesAllowed &&
 				(!cfg_.enablePhaseATileEarlyOut || cfg_.enableCarryForward || cfg_.enableAnchoredCarry);
 			if (!carryWritesAllowed && !in.isPulldownRepeat)
@@ -791,9 +817,10 @@ namespace Gpu
 				if (zeroDelta)
 					d[nDescs++] = VpvGpu::Storage("dst_delta", out.tdDeltaTex);
 
-				pl_shader_var sv[2]{};
+				pl_shader_var sv[3]{};
 				int nsv = 0;
 				if (seedUseInScale) sv[nsv++] = VpvGpu::Var("u_in_code_scale", &uSeedInScale);
+				if (seedUseRecScale && distinctRec) sv[nsv++] = VpvGpu::Var("u_rec_code_scale", &uSeedRecScale);
 				if (seedUseOutScale) sv[nsv++] = VpvGpu::Var("u_out_code_scale", &uSeedOutScale);
 				if (!VpvGpu::Pass(dispatch, "td_v2_p0_seed_copy", hdr, Shaders::kPassSeedCopy,
 				                  d, nDescs, nsv > 0 ? sv : nullptr, nsv, Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
@@ -882,13 +909,23 @@ namespace Gpu
 			{
 				if (Detail::EnsureTex(gpu, anchorCleanTex_, w, h, fmtR32, true, true, false, false))
 				{
+					const std::string& sgAnc = getSeedStaticGeom();
+					if (seedHeaderCache_.anchorSeedHdr.empty())
+					{
+						seedHeaderCache_.anchorSeedHdr = sgAnc +
+							(seedUseInScale ? VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) : std::string()) +
+							((seedUseInScale && !seedUseInAffine) ? VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1) : std::string()) +
+							Shaders::kCoreHelpers;
+					}
 					pl_shader_desc da[2] = {
 						VpvGpu::Sampled("src_plane", curCleanTex),
 						VpvGpu::Storage("dst_plane", anchorCleanTex_)
 					};
+					pl_shader_var av[1] = { VpvGpu::Var("u_in_code_scale", &uSeedInScale) };
 					if (VpvGpu::Pass(dispatch, "td_v2_p0_anchor_seed",
-					                 getSeedStaticGeom(),
-					                 Shaders::kPassCopyPlaneR32, da, 2, nullptr, 0,
+					                 seedHeaderCache_.anchorSeedHdr,
+					                 Shaders::kPassCopyPlaneR32, da, 2,
+					                 seedUseInScale ? av : nullptr, seedUseInScale ? 1 : 0,
 					                 Detail::GroupsFor(w, 16), Detail::GroupsFor(h, 16), 0, 16, 16))
 					{
 						++seedDispatches;
@@ -994,7 +1031,9 @@ namespace Gpu
 		p.recYTex = in.receivedYTex;
 		p.curCleanTex = curCleanTex;
 		p.hasCleanSplit = hasClean;
-		p.inputCodeScale = (std::isfinite(in.inputCodeScale) && in.inputCodeScale > 0.0) ? in.inputCodeScale : 1.0;
+		p.inputCodeScale = effInCodeScale;
+		p.inputCodeAffine = effInCodeAffine;
+		p.receivedInputCodeScale = hasDistinctRecScale ? in.receivedInputCodeScale : 0.0;
 		p.outputCodeScale = (std::isfinite(in.outputCodeScale) && in.outputCodeScale > 0.0) ? in.outputCodeScale : 1.0;
 		p.auto4k60LmOnlyActive = adaptiveKGpu.auto4k60LmOnlyActive;
 		p.motionVecTex = hasPrepackedMotion ? in.motionVecTex : nullptr;

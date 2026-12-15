@@ -1060,17 +1060,65 @@ namespace TdV2
 		return out;
 	}
 
-	// ---- Phase 3 (P3): Exact Discrete Parseval Carrier Wavenumber & 2D Analytic-Envelope Energy ----
-	// Deterministically derived from discrete BandFromBase impulse responses h_b[m, n]:
-	//   omega_{+-0}^2 = 0.147870 (L), omega_{+-1}^2 = 0.859427 (M),
-	//   omega_{+-2}^2 = 1.018120 (H, sigma_top=0) / 1.060098 (H_td, sigma_top=0.50).
+	// ---- Phase 3 (P3 / PROD-12): Exact Discrete 2D Separable Parseval Carrier Wavenumber & 2D Analytic-Envelope Energy ----
+	// Exact 2D central-difference Parseval ratio over discrete BandFromBase::Taps<double> impulse responses
+	// H_b[x,y] = g_A[x]*g_A[y] - g_B[x]*g_B[y] (where g_top = delta when sigma_top = 0):
+	//   omega_b^2 = 2 * sum_{x,y} (0.5*(H_b[x+1,y] - H_b[x-1,y]))^2 / sum_{x,y} H_b[x,y]^2
+	// Evaluated in O(R) via the exact separable identity (reproduces 0.147870 L, 0.859427 M, 1.018120 H@0.0,
+	// 1.060098 H@0.5, and continuously 1.167289 H@0.75 with zero magic literals).
 	inline double ComputeDiscreteCarrierWavenumberSq(int bandIdx, double hBandTopSigma = 0.0)
 	{
+		auto evalSeparable2D = [](const std::vector<double>& gA, const std::vector<double>& gB) -> double
+		{
+			const int rA = gA.empty() ? 0 : static_cast<int>(gA.size() / 2u);
+			const int rB = gB.empty() ? 0 : static_cast<int>(gB.size() / 2u);
+			const int R = (std::max)(rA, rB) + 1;
+			const int len = 2 * R + 1;
+			std::vector<double> a(static_cast<size_t>(len), 0.0);
+			std::vector<double> b(static_cast<size_t>(len), 0.0);
+			for (size_t i = 0; i < gA.size(); ++i)
+				a[static_cast<size_t>(R - rA) + i] = gA[i];
+			for (size_t i = 0; i < gB.size(); ++i)
+				b[static_cast<size_t>(R - rB) + i] = gB[i];
+			double aa = 0.0, bb = 0.0, ab = 0.0;
+			double daa = 0.0, dbb = 0.0, dab = 0.0;
+			for (int i = 0; i < len; ++i)
+			{
+				const double ai = a[static_cast<size_t>(i)];
+				const double bi = b[static_cast<size_t>(i)];
+				aa += ai * ai;
+				bb += bi * bi;
+				ab += ai * bi;
+				const double am = (i > 0) ? a[static_cast<size_t>(i - 1)] : 0.0;
+				const double ap = (i + 1 < len) ? a[static_cast<size_t>(i + 1)] : 0.0;
+				const double bm = (i > 0) ? b[static_cast<size_t>(i - 1)] : 0.0;
+				const double bp = (i + 1 < len) ? b[static_cast<size_t>(i + 1)] : 0.0;
+				const double da = 0.5 * (ap - am);
+				const double db = 0.5 * (bp - bm);
+				daa += da * da;
+				dbb += db * db;
+				dab += da * db;
+			}
+			const double num = daa * aa + dbb * bb - 2.0 * dab * ab;
+			const double den = aa * aa + bb * bb - 2.0 * ab * ab;
+			return (den > kSolveNumericalFloor) ? (2.0 * num / den) : 1.0;
+		};
+		static const std::vector<double> kTapsBase = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaBase, 3.0, true, 0.0);
+		static const std::vector<double> kTapsFine = VpUnit::BandFromBase::Taps<double>(VpUnit::BandFromBase::kSigmaFine, 3.0, true, 0.0);
+		static const std::vector<double> kDeltaTap = { 1.0 };
+		static const std::vector<double> kEmptyTap;
+		static const double kOmegaSqL = evalSeparable2D(kTapsBase, kEmptyTap);
+		static const double kOmegaSqM = evalSeparable2D(kTapsFine, kTapsBase);
+		static const double kOmegaSqH0 = evalSeparable2D(kDeltaTap, kTapsFine);
 		if (bandIdx == 0)
-			return 0.147870;
+			return kOmegaSqL;
 		if (bandIdx == 1)
-			return 0.859427;
-		return (std::isfinite(hBandTopSigma) && hBandTopSigma > 0.0) ? 1.060098 : 1.018120;
+			return kOmegaSqM;
+		const double effTop = ClampHBandTopSigma(hBandTopSigma);
+		if (!(effTop > 0.0))
+			return kOmegaSqH0;
+		const auto gTop = VpUnit::BandFromBase::Taps<double>(effTop, 3.0, true, 0.0);
+		return evalSeparable2D(gTop, kTapsFine);
 	}
 
 	inline double ComputeAnalyticEnvelopeEnergy(double d, double gx, double gy, double omegaSq)

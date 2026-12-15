@@ -77,6 +77,7 @@ namespace TdV2
 		std::vector<double> inFocusConf; // Milestone 2B: GpuFrameInput::p11FocusConfidence (conservative min in [0, 1] from kFocusMap)
 		bool hasFastObjectMask = false;
 		CellMask fastObjectMask;         // Wave B: GpuFrameInput::fastObjectMask (dilated ball + swept trail protection)
+		bool sceneCut = false;           // PROD-18: cached cut signal from Frame
 		const std::vector<uint8_t>* FaceMaskCells() const { return hasFaceMask ? &faceMask.cells : nullptr; }
 		const std::vector<uint8_t>* FocusChangeCells() const { return hasFocus ? &focusChange.cells : nullptr; }
 		const std::vector<double>* InFocusConfCells() const { return (hasFocus && inFocusConf.size() == grid.Cells()) ? &inFocusConf : nullptr; }
@@ -317,6 +318,15 @@ namespace TdV2
 		void RebuildStatusString();
 		uint8_t DeclaredFullTierForMode() const noexcept;
 		TdTier ResolveEffectiveOverloadTier(Vpv::Skeleton::IExternalDemand* demand, uint8_t fullTier);
+		const void* EffectiveHostKey() const noexcept { return declaredHost_ != nullptr ? declaredHost_ : snapshotHostKey_; }
+		const void* CurrentSnapshotHostKey() const noexcept
+		{
+			const void* h = EffectiveHostKey();
+			return h != nullptr ? h : static_cast<const void*>(this);
+		}
+		void UpdateSnapshotHostKey(const void* nextHost);
+		void PublishHostLiveSnapshot(const TdProducts::Snapshot& snap);
+		void ClearPublishedLiveSnapshots();
 
 		std::atomic<bool> active_{ false };   // written by the render thread; WantsVectors may be read from any
 		Mode mode_ = Mode::Off;
@@ -324,6 +334,8 @@ namespace TdV2
 		double lastDeclaredSliceMs_ = 0.0;
 		bool picturePassConnected_ = true;
 		const void* declaredHost_ = nullptr;
+		const void* snapshotHostKey_ = nullptr;
+		const void* lastPublishedSnapshotKey_ = nullptr;
 		Vpv::Skeleton::IExternalDemand* declaredDemand_ = nullptr;
 		ITdSharedProducts* declaredProducts_ = nullptr;
 		bool demandInjected_ = false;   // declaredDemand_ was handed in (tests): Withdraw uses it, not the global slot

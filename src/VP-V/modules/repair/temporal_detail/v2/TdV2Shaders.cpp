@@ -158,13 +158,37 @@ vec2 td_unpack_delta_r32f(float raw)
 #define TD_FETCH_DELTA(tex, coord) texelFetch(tex, coord, 0).xy
 #endif
 
-// Phase 2A (F2): Optional exact VpvGpu::CodeUnit scaling for native R16/RG16 Stage-4 bridge (pure identity when OFF).
+// Phase 2A (F2 / PROD-03): Optional integer-exact native R16/RG16 Stage-4 bridge unpack.
+//   - Affine clean/ref bridge (default when TD_IN_CODE_SCALE == 1): (v - TD_NATIVE16_ZERO_NORM) * scale
+//   - Pure multiplicative bridge (TD_IN_CODE_NO_ZERO == 1, or td_rec_code when TD_REC_CODE_SCALE == 1): v * scale
+const float TD_NATIVE16_ZERO_NORM = 11520.0 / 65535.0;
+float td_unpack_bridge_code(float v, float scale) {
+#if defined(TD_IN_CODE_NO_ZERO) && TD_IN_CODE_NO_ZERO
+    return v * scale;
+#else
+    return (abs(scale - 1.0) > 1e-5) ? ((v - TD_NATIVE16_ZERO_NORM) * scale) : v;
+#endif
+}
+vec2 td_unpack_bridge_code(vec2 v, float scale) {
+#if defined(TD_IN_CODE_NO_ZERO) && TD_IN_CODE_NO_ZERO
+    return v * scale;
+#else
+    return (abs(scale - 1.0) > 1e-5) ? ((v - vec2(TD_NATIVE16_ZERO_NORM)) * scale) : v;
+#endif
+}
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-float td_in_code(float v) { return td_is_bad(v) ? v : (v * u_in_code_scale); }
+float td_in_code(float v) { return td_is_bad(v) ? v : td_unpack_bridge_code(v, u_in_code_scale); }
 vec2 td_in_code2(vec2 v) { return vec2(td_in_code(v.x), td_in_code(v.y)); }
 #else
 float td_in_code(float v) { return v; }
 vec2 td_in_code2(vec2 v) { return v; }
+#endif
+#if defined(TD_REC_CODE_SCALE) && TD_REC_CODE_SCALE
+float td_rec_code(float v) { return td_is_bad(v) ? v : (v * u_rec_code_scale); }
+vec2 td_rec_code2(vec2 v) { return vec2(td_rec_code(v.x), td_rec_code(v.y)); }
+#else
+float td_rec_code(float v) { return td_in_code(v); }
+vec2 td_rec_code2(vec2 v) { return td_in_code2(v); }
 #endif
 #if defined(TD_OUT_CODE_SCALE) && TD_OUT_CODE_SCALE
 float td_out_code(float v) { return td_is_bad(v) ? v : (v * u_out_code_scale); }
@@ -592,7 +616,7 @@ imageStore(dst_clean, p, vec4(cVal, 0.0, 0.0, 0.0));
 #endif
 #if TD_SEED_HAS_OUT_Y
 #if TD_SEED_DISTINCT_REC
-float rawRec = td_in_code(texelFetch(src_rec, p, 0).x);
+float rawRec = td_rec_code(texelFetch(src_rec, p, 0).x);
 #else
 float rawRec = rawClean;
 #endif

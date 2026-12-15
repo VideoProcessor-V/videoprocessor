@@ -60,7 +60,7 @@ float td_band_comp(vec4 v, int b)
 	extern const char* const kPass2CellStatsHeader = R"GLSL(
 shared float td_p2a_sh[1950];
 shared uint td_p2a_m[64];
-shared float td_p2a_meta[4];
+shared float td_p2a_meta[12];
 
 void td_welford_add(inout float n, inout vec3 mu, inout vec4 sA, inout vec2 sB, vec3 x)
 {
@@ -177,6 +177,8 @@ bool phaseASkipCell = false;
             imageStore(warp_diag, cell, vec4(0.0, 0.0, 0.0, 0.0));
             imageStore(cell_ref_energy, ivec2(cell.x, cell.y), vec4(0.0));
             imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(0.0, 0.0, 0.0, 1.0));
+            imageStore(cell_ref_energy, ivec2(cell.x, TD_CH + cell.y), vec4(0.0));
+            imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, TD_CH + cell.y), vec4(0.0));
 #if TD_EXPORT_FOCUS_MAP
             imageStore(luma_focus_map_out, cell, vec4(0.0, 1.0, 0.0, 0.0));
 #endif
@@ -288,8 +290,8 @@ for (int oy = ly; oy < TD_CELL_PX; oy += 4)
         curD3_2 += cb.w * cb.w;
         curH2 += cb.z * cb.z;
         {
-            float rv = texelFetch(rec_y, p, 0).x;
-            float cv = sameCleanRec ? rv : texelFetch(cur_clean, p, 0).x;
+            float rv = td_rec_code(texelFetch(rec_y, p, 0).x);
+            float cv = sameCleanRec ? rv : td_in_code(texelFetch(cur_clean, p, 0).x);
             if (td_is_bad(rv) || td_is_bad(cv))
                 badMask |= 32u;
             else if (hasCleanSplit && !sameCleanRec)
@@ -749,7 +751,7 @@ if (tid == 0)
     td_p2a_m[1] = uint(effMaskL);
     td_p2a_m[2] = uint(effMaskMH);
     td_p2a_m[3] = uint(effMaskH);
-    uint hasBorderBadBit = ((t10 > 0.5) || (totBadMask != 0u)) ? 64u : 0u;
+    uint hasBorderBadBit = ((t10 > 0.5) || ((totBadMask & ~16u) != 0u)) ? 64u : 0u;
 #else
     bool hasCurExtF = false;
     bool extFocusBad = false;
@@ -785,7 +787,7 @@ if (tid == 0)
     }
     uint hasBorderBadBit = 0u;
 #endif
-    bool cellNonFinP2a = (totBadMask != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
+    bool cellNonFinP2a = ((totBadMask & ~16u) != 0u) || (td_is_bad(priorT.x) || priorT.x < 0.0) ||
                          (u_cell_prior_has_step_scale > 0.5 && (td_is_bad(rawSc) || !(rawSc > 0.0)));
 #if TD_NEED_REGION_AUX
     cellNonFinP2a = cellNonFinP2a || regFocusBad;
@@ -812,6 +814,17 @@ if (tid == 0)
     td_p2a_meta[0] = cellMeanCleanY;
     td_p2a_meta[1] = cellStdCleanY;
     td_p2a_meta[2] = cM2;
+    td_p2a_meta[3] = totAct;
+    td_p2a_meta[4] = (totAct > 0.5) ? (t2 / totAct) : 0.0;
+    td_p2a_meta[5] = rM2Raw_0;
+    td_p2a_meta[6] = rM2Raw_1;
+    td_p2a_meta[7] = rM2Raw_2;
+    td_p2a_meta[8] = rH2_0;
+    td_p2a_meta[9] = rH2_1;
+    td_p2a_meta[10] = rH2_2;
+    td_p2a_m[4] = totBadMask;
+    td_p2a_m[5] = 0u;
+    td_p2a_m[6] = 0u;
 }
 memoryBarrierShared();
 barrier();
@@ -837,6 +850,9 @@ if ((td_p2a_m[0] & 64u) != 0u)
             if (py < y0 || py >= y1) continue;
             for (int ox = lx; ox < TD_CELL_PX; ox += 16)
             {
+#if defined(TD_CHECKERBOARD_STATS) && TD_CHECKERBOARD_STATS
+                if (((ox ^ oy) & 1) != 0) continue;
+#endif
                 int px = cell.x * TD_CELL_PX + ox;
                 if (px < x0 || px >= x1) continue;
                 ivec2 p = ivec2(px, py);
@@ -976,6 +992,8 @@ if (tid < 3)
         imageStore(cell_stats, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y),
                    (b == 0) ? vec4(0.0, 0.0, cellMeanCleanY, cellStdCleanY)
                             : ((b == 1) ? vec4(0.0, 0.0, cellMidVar, fMaskMH) : vec4(0.0, 0.0, fMaskL, fMaskH)));
+        if (b >= 1)
+            imageStore(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + cell.x, TD_CH + cell.y), vec4(0.0));
     }
     else
     {
@@ -984,6 +1002,127 @@ if (tid < 3)
         imageStore(cell_stats, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y),
                    (b == 0) ? vec4(tSB.xy, cellMeanCleanY, cellStdCleanY)
                             : ((b == 1) ? vec4(tSB.xy, cellMidVar, fMaskMH) : vec4(tSB.xy, fMaskL, fMaskH)));
+        if (b >= 1)
+        {
+            if (tN >= td_p2a_meta[3] - 0.5 && (td_p2a_m[4] & ~16u) == 0u)
+            {
+                if (b == 1)
+                    imageStore(cell_ref_energy, ivec2(cell.x, TD_CH + cell.y),
+                               vec4(td_p2a_meta[5], td_p2a_meta[6], td_p2a_meta[7], td_p2a_meta[2]));
+                else
+                    imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, TD_CH + cell.y),
+                               vec4(td_p2a_meta[8], td_p2a_meta[9], td_p2a_meta[10], td_p2a_meta[4]));
+            }
+            else
+            {
+                td_p2a_m[4 + b] = uint(round((b == 1) ? fMaskMH : fMaskH));
+            }
+        }
+    }
+}
+memoryBarrierShared();
+barrier();
+// PROD-07: Rare partial-OOB/bad-pixel border-only loop for exact allValid M/H band energies (0 extra Part1 registers!).
+{
+    int bMaskM = int(td_p2a_m[5]);
+    int bMaskH = int(td_p2a_m[6]);
+    if ((bMaskM | bMaskH) != 0)
+    {
+        vec4 eM = vec4(0.0);
+        float cM = 0.0;
+        vec4 eH = vec4(0.0);
+        float cH = 0.0;
+        for (int oy = ly; oy < TD_CELL_PX; oy += 4)
+        {
+            int py = cell.y * TD_CELL_PX + oy;
+            if (py < y0 || py >= y1) continue;
+            for (int ox = lx; ox < TD_CELL_PX; ox += 16)
+            {
+#if defined(TD_CHECKERBOARD_STATS) && TD_CHECKERBOARD_STATS
+                if (((ox ^ oy) & 1) != 0) continue;
+#endif
+                int px = cell.x * TD_CELL_PX + ox;
+                if (px < x0 || px >= x1) continue;
+                ivec2 p = ivec2(px, py);
+                uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
+                int refValidMask = 0;
+                if (K > 0 && ((td_unpack_ref_flags(packedFl, 0) & 1) != 0)) refValidMask |= 1;
+                if (K > 1 && ((td_unpack_ref_flags(packedFl, 1) & 1) != 0)) refValidMask |= 2;
+                if (K > 2 && ((td_unpack_ref_flags(packedFl, 2) & 1) != 0)) refValidMask |= 4;
+                bool doM = (bMaskM != 0) && ((refValidMask & bMaskM) == bMaskM);
+                bool doH = (bMaskH != 0) && ((refValidMask & bMaskH) == bMaskH);
+                if (!doM && !doH) continue;
+                vec4 cb = td_fetch_cur_band(p, halfActive);
+                int unionM = (doM ? bMaskM : 0) | (doH ? bMaskH : 0);
+                vec4 rb0 = ((unionM & 1) != 0) ? td_fetch_ref_band(0, p, halfActive) : vec4(0.0);
+                vec4 rb1 = ((unionM & 2) != 0) ? td_fetch_ref_band(1, p, halfActive) : vec4(0.0);
+                vec4 rb2 = ((unionM & 4) != 0) ? td_fetch_ref_band(2, p, halfActive) : vec4(0.0);
+                if (doM && !td_is_bad(cb.y))
+                {
+                    bool okM = true;
+                    if ((bMaskM & 1) != 0 && td_is_bad(rb0.y)) okM = false;
+                    if ((bMaskM & 2) != 0 && td_is_bad(rb1.y)) okM = false;
+                    if ((bMaskM & 4) != 0 && td_is_bad(rb2.y)) okM = false;
+                    if (okM)
+                    {
+                        eM += vec4(((bMaskM & 1) != 0) ? rb0.y * rb0.y : 0.0,
+                                   ((bMaskM & 2) != 0) ? rb1.y * rb1.y : 0.0,
+                                   ((bMaskM & 4) != 0) ? rb2.y * rb2.y : 0.0,
+                                   cb.y * cb.y);
+                        cM += 1.0;
+                    }
+                }
+                if (doH && !td_is_bad(cb.z))
+                {
+                    bool okH = true;
+                    if ((bMaskH & 1) != 0 && td_is_bad(rb0.z)) okH = false;
+                    if ((bMaskH & 2) != 0 && td_is_bad(rb1.z)) okH = false;
+                    if ((bMaskH & 4) != 0 && td_is_bad(rb2.z)) okH = false;
+                    if (okH)
+                    {
+                        eH += vec4(((bMaskH & 1) != 0) ? rb0.z * rb0.z : 0.0,
+                                   ((bMaskH & 2) != 0) ? rb1.z * rb1.z : 0.0,
+                                   ((bMaskH & 4) != 0) ? rb2.z * rb2.z : 0.0,
+                                   cb.z * cb.z);
+                        cH += 1.0;
+                    }
+                }
+            }
+        }
+        td_p2a_sh[0 * 65 + tid] = eM.x; td_p2a_sh[1 * 65 + tid] = eM.y;
+        td_p2a_sh[2 * 65 + tid] = eM.z; td_p2a_sh[3 * 65 + tid] = eM.w; td_p2a_sh[4 * 65 + tid] = cM;
+        td_p2a_sh[5 * 65 + tid] = eH.x; td_p2a_sh[6 * 65 + tid] = eH.y;
+        td_p2a_sh[7 * 65 + tid] = eH.z; td_p2a_sh[8 * 65 + tid] = eH.w; td_p2a_sh[9 * 65 + tid] = cH;
+        memoryBarrierShared();
+        barrier();
+        if (tid < 10)
+        {
+            float acc = 0.0;
+            int bo = tid * 65;
+            for (int i = 0; i < 64; ++i) acc += td_p2a_sh[bo + i];
+            td_p2a_sh[bo] = acc;
+        }
+        memoryBarrierShared();
+        barrier();
+        if (tid == 0)
+        {
+            if (bMaskM != 0)
+            {
+                float cntM = td_p2a_sh[4 * 65];
+                vec4 outM = (cntM > 0.5)
+                    ? vec4(td_p2a_sh[0 * 65], td_p2a_sh[1 * 65], td_p2a_sh[2 * 65], td_p2a_sh[3 * 65]) / cntM
+                    : vec4(0.0);
+                imageStore(cell_ref_energy, ivec2(cell.x, TD_CH + cell.y), outM);
+            }
+            if (bMaskH != 0)
+            {
+                float cntH = td_p2a_sh[9 * 65];
+                vec4 outH = (cntH > 0.5)
+                    ? vec4(td_p2a_sh[5 * 65], td_p2a_sh[6 * 65], td_p2a_sh[7 * 65], td_p2a_sh[8 * 65]) / cntH
+                    : vec4(0.0);
+                imageStore(cell_ref_energy, ivec2(TD_CW + cell.x, TD_CH + cell.y), outH);
+            }
+        }
     }
 }
 )GLSL";
@@ -2167,10 +2306,8 @@ for (int b = 0; b < 3; ++b)
                     }
                     if (b >= 1)
                     {
-                        vec4 nRefEEb = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
-                        float nCurEEb = (b == 1) ? nRefEEb.w : texelFetch(cell_focus, ivec2(ncx, ncy), 0).z;
-                        if (b == 2) nCurEEb = nCurEEb * nCurEEb;
-                        poolCurESum += nc * nCurEEb;
+                        vec4 nRefEEb = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, TD_CH + ncy), 0);
+                        poolCurESum += nc * nRefEEb.w;
                         poolRefESum += nc * nRefEEb.xyz;
                         poolECnt += nc;
                     }
@@ -2226,6 +2363,13 @@ for (int b = 0; b < 3; ++b)
                             if ((centerMask & 2) != 0) pTrEb += max(0.0, pt1.w * invPncEb + pmuc.y * pmuc.y);
                             if ((centerMask & 4) != 0) pTrEb += max(0.0, pt2.y * invPncEb + pmuc.z * pmuc.z);
                             if (pTrEb > 9.0 * centerTraceEb) continue;
+                        }
+                        if (b >= 1)
+                        {
+                            vec4 pRefEEb = texelFetch(prev_cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
+                            poolCurESum += pnc * pRefEEb.w;
+                            poolRefESum += pnc * pRefEEb.xyz;
+                            poolECnt += pnc;
                         }
                         float nNew = nPool + pnc;
                         vec3 d = pmuc - muPool;
@@ -2786,7 +2930,7 @@ imageStore(dst_weights, p, texelFetch(src_weights, p, 0));
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_W || p.y >= TD_H)
     return;
-imageStore(dst_plane, p, vec4(texelFetch(src_plane, p, 0).x, 0.0, 0.0, 0.0));
+imageStore(dst_plane, p, vec4(td_in_code(texelFetch(src_plane, p, 0).x), 0.0, 0.0, 0.0));
 )GLSL";
 
 	// Pass 3C: Initialize per-cell DPB bank precision map (cw x ch R32F: 1 / max(baseQuantVar, cellTotalU)).

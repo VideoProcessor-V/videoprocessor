@@ -347,6 +347,7 @@ namespace Gpu
 		}
 		const bool isFadeActive = (effFadeKeep > 0.0 && effFadeKeep < 1.0);
 		const bool effectiveCut = in.isCutOrSpanInvalid || (effFadeKeep <= 0.0);
+		const bool isAuxChromaPass = (in.seq == kInvalidBandRingSeq);
 		if (in.isResync)
 		{
 			Reset();
@@ -358,15 +359,27 @@ namespace Gpu
 			out.flashAbstained = true;
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2ChromaGpuEngine P4 flash abstained (K=0, anchor preserved)");
+			if (!isAuxChromaPass)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 		}
 		else
 		{
-			if (effectiveCut)
+			const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
+			const bool seqDiscontinuous = !isAuxChromaPass && !allowRepeatSameSeq && hasLastSeq_ &&
+				!(in.seq == 0 && lastSeq_ == 0) && (in.seq != lastSeq_ + 1);
+			if (effectiveCut || seqDiscontinuous)
 			{
 				Reset();
 				out.anchorReset = true;
 			}
-			const bool isAuxChromaPass = (in.seq == kInvalidBandRingSeq);
+			if (!isAuxChromaPass)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 			if (in.isPulldownRepeat)
 				out.pulldownRepeatSkipped = true;
 			if (!effectiveCut)
@@ -417,14 +430,31 @@ namespace Gpu
 		const float uKg = static_cast<float>(in.matrix.kg);
 		const float uKb = static_cast<float>(in.matrix.kb);
 		const float uMidCodeAnchor = static_cast<float>(std::ldexp(1.0, cfg_.sourceBits - 1));
-		const bool useInCodeScale = std::isfinite(in.inputCodeScale) && (in.inputCodeScale > 0.0) &&
-		                            (std::fabs(in.inputCodeScale - 1.0) > 1e-12);
-		const float uInCodeScale = useInCodeScale ? static_cast<float>(in.inputCodeScale) : 1.0f;
+		const bool hasSplitCleanTex = (in.hasCleanSplit && in.cleanUvTex != nullptr);
+		const bool useRecCodeScale = std::isfinite(in.receivedInputCodeScale) && (in.receivedInputCodeScale > 0.0);
+		if (useRecCodeScale && !hasSplitCleanTex && in.inputCodeAffine &&
+		    (in.prevPeak.cleanUvTex != nullptr || in.nextPeak.cleanUvTex != nullptr))
+		{
+			return failVisible("TdV2ChromaGpuEngine affine ref code scale conflicts with non-split receivedInputCodeScale",
+			                   StandInKind::GpuDispatchFailed);
+		}
+		const double rawInScale = (std::isfinite(in.inputCodeScale) && in.inputCodeScale > 0.0) ? in.inputCodeScale : 1.0;
+		const double effInScale = (!hasSplitCleanTex && useRecCodeScale && std::fabs(rawInScale - 1.0) <= 1e-12)
+			? in.receivedInputCodeScale
+			: rawInScale;
+		const bool useInCodeScale = (std::fabs(effInScale - 1.0) > 1e-12);
+		const bool useInCodeAffine = in.inputCodeAffine && !(useRecCodeScale && !hasSplitCleanTex);
+		const float uInCodeScale = useInCodeScale ? static_cast<float>(effInScale) : 1.0f;
+		const float uRecCodeScale = useRecCodeScale ? static_cast<float>(in.receivedInputCodeScale) : 1.0f;
 		const float uUnitCodeScale = 1.0f;
-		const std::string inCodeScaleDef = useInCodeScale ? VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) : std::string();
+		const std::string inCodeScaleDef = useInCodeScale
+			? (VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) + (!useInCodeAffine ? VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1) : std::string()))
+			: std::string();
+		const std::string recCodeScaleDef = useRecCodeScale ? VpvGpu::DefineInt("TD_REC_CODE_SCALE", 1) : std::string();
 
 		const ChromaEarlyHeaderKey earlyHdrKey{
-			in.lumaW, in.lumaH, cw, ch, cellPx, cW, cH, dW, dH, cSubX, cSubY, dSubX, dSubY, useInCodeScale
+			in.lumaW, in.lumaH, cw, ch, cellPx, cW, cH, dW, dH, cSubX, cSubY, dSubX, dSubY,
+			useInCodeScale, useInCodeAffine, useRecCodeScale
 		};
 		if (!chromaEarlyHeaderCache_.valid || !(chromaEarlyHeaderCache_.key == earlyHdrKey))
 		{
@@ -493,6 +523,7 @@ namespace Gpu
 					aHdr += VpvGpu::DefineInt("TD_CH", ch);
 					aHdr += VpvGpu::DefineInt("TD_CELL_PX", cellPx);
 				}
+				aHdr += inCodeScaleDef + recCodeScaleDef;
 				aHdr += Shaders::kCoreHelpers;
 				aHdr += Shaders::kPassChromaDeltaHeader;
 				slot = std::move(aHdr);
@@ -620,7 +651,7 @@ imageStore(dst_uv, p, vec4(td_in_code2(texelFetch(src_uv, p, 0).xy), 0.0, 0.0));
 						da[nd++] = VpvGpu::Sampled("face_mask", vetoFaceTex);
 						da[nd++] = VpvGpu::Sampled("warp_diag", vetoWarpDiagTex);
 					}
-					pl_shader_var va[20] = {
+					pl_shader_var va[22] = {
 						VpvGpu::Var("u_dshift_x", &uDShX), VpvGpu::Var("u_dshift_y", &uDShY),
 						VpvGpu::Var("u_cshift_x", &uCShX), VpvGpu::Var("u_cshift_y", &uCShY),
 						VpvGpu::Var("u_all_zero_delta", &uAllZero), VpvGpu::Var("u_identity_grid", &uIdent),
@@ -635,8 +666,13 @@ imageStore(dst_uv, p, vec4(td_in_code2(texelFetch(src_uv, p, 0).xy), 0.0, 0.0));
 						VpvGpu::Var("u_cell_prior_has_cr_grain", &vetoHasCrGrain),
 						VpvGpu::Var("u_cell_prior_has_step_scale", &vetoHasStepScale)
 					};
+					int nVa = withVeto ? 20 : 14;
+					if (useInCodeScale)
+						va[nVa++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+					if (useRecCodeScale)
+						va[nVa++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
 					if (!VpvGpu::Pass(dispatch, "td_v2_chroma_apply_yuv", aHdr, Shaders::kPassChromaApplyYuv,
-					                  da, nd, va, withVeto ? 20 : 14, dGx, dGy, 0, 16, 16))
+					                  da, nd, va, nVa, dGx, dGy, 0, 16, 16))
 						return failVisible("td_v2_chroma_apply_yuv dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				else
@@ -654,7 +690,7 @@ imageStore(dst_uv, p, vec4(td_in_code2(texelFetch(src_uv, p, 0).xy), 0.0, 0.0));
 						da[nd++] = VpvGpu::Sampled("face_mask", vetoFaceTex);
 						da[nd++] = VpvGpu::Sampled("warp_diag", vetoWarpDiagTex);
 					}
-					pl_shader_var va[23] = {
+					pl_shader_var va[25] = {
 						VpvGpu::Var("u_dshift_x", &uDShX), VpvGpu::Var("u_dshift_y", &uDShY),
 						VpvGpu::Var("u_cshift_x", &uCShX), VpvGpu::Var("u_cshift_y", &uCShY),
 						VpvGpu::Var("u_all_zero_delta", &uAllZero), VpvGpu::Var("u_identity_grid", &uIdent),
@@ -670,8 +706,13 @@ imageStore(dst_uv, p, vec4(td_in_code2(texelFetch(src_uv, p, 0).xy), 0.0, 0.0));
 						VpvGpu::Var("u_cell_prior_has_cr_grain", &vetoHasCrGrain),
 						VpvGpu::Var("u_cell_prior_has_step_scale", &vetoHasStepScale)
 					};
+					int nVa = withVeto ? 23 : 17;
+					if (useInCodeScale)
+						va[nVa++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+					if (useRecCodeScale)
+						va[nVa++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
 					if (!VpvGpu::Pass(dispatch, "td_v2_chroma_apply_rgb", aHdr, Shaders::kPassChromaApplyRgb,
-					                  da, nd, va, withVeto ? 23 : 17, dGx, dGy, 0, 16, 16))
+					                  da, nd, va, nVa, dGx, dGy, 0, 16, 16))
 						return failVisible("td_v2_chroma_apply_rgb dispatch failed", StandInKind::GpuDispatchFailed);
 				}
 				++dispCount;
@@ -1046,8 +1087,11 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		out.noSplitFineBandUntouched = !chromaSplitAvailable;
 		if (!chromaSplitAvailable && standIns != nullptr)
 			standIns->Engage(StandInKind::NoSplitFineBandUntouched, "TdV2ChromaGpuEngine no chroma split: fine band untouched");
-		if (cfg_.realTimeLmOnly && standIns != nullptr)
-			standIns->Engage(StandInKind::RealTimeLmOnlyActive, "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
+		if ((cfg_.realTimeLmOnly || auto4k60LmOnlyChGpu) && standIns != nullptr)
+			standIns->Engage(StandInKind::RealTimeLmOnlyActive,
+				auto4k60LmOnlyChGpu
+					? "TdV2ChromaGpuEngine F6 4K60 overload tier realTimeLmOnly active (L+M only, H untouched, Layer-4 skipped)"
+					: "TdV2ChromaGpuEngine realTimeLmOnly L+M tier active (H untouched, Layer-4 skipped)");
 
 		const ChromaStaticPhysics& phys = GetChromaStaticPhysics();
 		const BandWhiteNoiseGains& gains = phys.gains;
@@ -1111,7 +1155,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			coarseOnly, halfChromaL, norm16ChromaL, norm16ChromaMH,
 			phaseAEarlyOut, checkerboardStats, bilinearWarp,
 			cfg_.enableAqStepScaling, cfg_.enableActiveCornerHuberRenorm,
-			cfg_.enableFocusMapBokehGate, useChromaFocusMap, useInCodeScale
+			cfg_.enableFocusMapBokehGate, useChromaFocusMap, useInCodeScale, useInCodeAffine, useRecCodeScale
 		};
 		if (!chromaCoreHeaderCache_.valid || !(chromaCoreHeaderCache_.key == coreHdrKey))
 		{
@@ -1198,7 +1242,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const int cGy = Detail::GroupsFor(cH, 16);
 
 		// ---- PASS C0 (Optional): Reduce Delivered Chroma -> Coded Grid (0 dispatches when coded == delivered YUV!) ----
-		auto reduceIfNeeded = [&](pl_tex srcTex, bool srcIsRgb, pl_tex dstScratch, float srcScale,
+		auto reduceIfNeeded = [&](pl_tex srcTex, bool srcIsRgb, pl_tex dstScratch, float srcScale, bool srcPureScale,
 		                          pl_tex& outCodedTex, float& outCodedScale) -> bool
 		{
 			const bool alreadyCodedYuv = (!srcIsRgb && srcTex->params.w == cW && srcTex->params.h == cH &&
@@ -1211,12 +1255,22 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			}
 			if (dstScratch == nullptr)
 				return false;
-			std::string& rHdr = chromaCoreHeaderCache_.reduceHdr[srcIsRgb ? 1u : 0u];
+			const bool passUsesScale = useInCodeScale || srcPureScale;
+			const size_t rIdx = (srcIsRgb ? 1u : 0u) | (srcPureScale ? 2u : 0u);
+			std::string& rHdr = chromaCoreHeaderCache_.reduceHdr[rIdx];
 			if (rHdr.empty())
 			{
 				rHdr = chromaGeom;
 				rHdr += VpvGpu::DefineInt("TD_REDUCE_FROM_RGB", srcIsRgb ? 1 : 0);
-				rHdr += inCodeScaleDef;
+				if (srcPureScale)
+				{
+					rHdr += VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1);
+					rHdr += VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1);
+				}
+				else
+				{
+					rHdr += inCodeScaleDef;
+				}
 				rHdr += Shaders::kCoreHelpers;
 				rHdr += ChromaShaders::kPassChromaReduceHeader;
 			}
@@ -1234,7 +1288,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_in_code_scale", &srcScale)
 			};
 			if (!runPass(srcIsRgb ? "td_v2_c0_reduce_rgb" : "td_v2_c0_reduce_yuv", rHdr,
-			             ChromaShaders::kPassChromaReduce, dr, 2, vr, useInCodeScale ? 13 : 12, cGx, cGy))
+			             ChromaShaders::kPassChromaReduce, dr, 2, vr, passUsesScale ? 13 : 12, cGx, cGy))
 			{
 				return false;
 			}
@@ -1245,14 +1299,14 @@ imageStore(out_coded_delta, p, vec4(0.0));
 
 		pl_tex codedRecTex = nullptr;
 		float codedRecScale = 1.0f;
-		if (!reduceIfNeeded(in.receivedTex, isRgb, sc.reducedRec, uInCodeScale, codedRecTex, codedRecScale))
+		if (!reduceIfNeeded(in.receivedTex, isRgb, sc.reducedRec, useRecCodeScale ? uRecCodeScale : uInCodeScale, useRecCodeScale, codedRecTex, codedRecScale))
 			return failVisible("td_v2_c0_reduce current received chroma failed", StandInKind::GpuDispatchFailed);
 
 		pl_tex codedCleanTex = codedRecTex;
 		float codedCleanScale = codedRecScale;
 		if (in.hasCleanSplit && in.cleanUvTex != nullptr)
 		{
-			if (!reduceIfNeeded(in.cleanUvTex, false, sc.reducedClean, uInCodeScale, codedCleanTex, codedCleanScale))
+			if (!reduceIfNeeded(in.cleanUvTex, false, sc.reducedClean, uInCodeScale, false, codedCleanTex, codedCleanScale))
 				return failVisible("td_v2_c0_reduce current clean chroma failed", StandInKind::GpuDispatchFailed);
 		}
 		else if (standIns != nullptr)
@@ -1508,7 +1562,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float rawRefScale = rSpec.isAnchor ? 1.0f : uInCodeScale;
 			pl_tex refCodedTex = nullptr;
 			float refCodedScale = 1.0f;
-			if (!reduceIfNeeded(rSpec.tex, false, sc.reducedRef, rawRefScale, refCodedTex, refCodedScale))
+			if (!reduceIfNeeded(rSpec.tex, false, sc.reducedRef, rawRefScale, false, refCodedTex, refCodedScale))
 				return failVisible("td_v2_c0_reduce ref chroma failed", StandInKind::GpuDispatchFailed);
 
 			const bool isFirst = (k == K - 1);
@@ -1697,6 +1751,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		const float uLumaSlot2 = static_cast<float>(lumaSlotForChroma[2]);
 
 		// ---- P-TD2 D1: CHR-HIGH-4 anchor held-out veto (GPU mirror of TdV2Chroma.cpp; Cb only). Zeroes the anchor ref's gates in the gate texture. ----
+		const bool useAsyncChSummary = !out.readbackCellDiagnostics && cfg_.enableGpuCounterSummary && (cfg_.preset == Preset::RealTime);
+		const int chSummaryWriteSlot = useAsyncChSummary ? chCounterSummarySlot_ : 0;
+		chSlotHasVetoCount_[chSummaryWriteSlot] = false;
 		bool vetoCountWritten = false;
 		const bool wantVetoCount = out.readbackCellDiagnostics || cfg_.enableGpuCounterSummary;
 		if (anchorSlotK >= 0)
@@ -1724,7 +1781,9 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			const float uAvStepMax = static_cast<float>(maxAllowedStepScale);
 			std::string& avHdr = chromaCoreHeaderCache_.anchorVetoHdr;
 			if (avHdr.empty())
-				avHdr = chromaGeom + chOpt3Defines + Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper +
+				avHdr = chromaGeom + chOpt3Defines +
+				        VpvGpu::Define("TD_CORR_AREA_L", 2.0 * kDctPi * VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase) +
+				        Shaders::kCoreHelpers + ChromaShaders::kChromaLFetchHelper +
 				        ChromaShaders::kPassChromaAnchorVetoHeader;
 			pl_shader_desc dav[9] = {
 				VpvGpu::Sampled("cur_l", sc.curL), VpvGpu::Sampled("cur_mh", sc.curMH),
@@ -1758,17 +1817,24 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			{
 				if (!Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
 					return failVisible("TdV2ChromaGpuEngine chCounterSummaryTex_ alloc failed", StandInKind::GpuDispatchFailed);
+				if (useAsyncChSummary &&
+				    !Detail::EnsureTex(gpu, chCounterSummaryAsyncTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
+				{
+					return failVisible("TdV2ChromaGpuEngine chCounterSummaryAsyncTex_ alloc failed", StandInKind::GpuDispatchFailed);
+				}
+				pl_tex vetoWriteSumTex = (useAsyncChSummary && chSummaryWriteSlot == 1) ? chCounterSummaryAsyncTex_ : chCounterSummaryTex_;
 				std::string& avcHdr = chromaCoreHeaderCache_.anchorVetoCountHdr;
 				if (avcHdr.empty())
 					avcHdr = chromaGeom + ChromaShaders::kPassChromaAnchorVetoCountHeader;
 				pl_shader_desc davc[2] = {
 					VpvGpu::Sampled("veto_flag", sc.statsCr),
-					VpvGpu::Storage("counter_summary", chCounterSummaryTex_)
+					VpvGpu::Storage("counter_summary", vetoWriteSumTex)
 				};
 				if (!runPass("td_v2_c1f_anchor_veto_count", avcHdr, ChromaShaders::kPassChromaAnchorVetoCount, davc, 2, nullptr, 0,
 				             1, 1, 16, 16, 256u * sizeof(float)))
 					return failVisible("td_v2_c1f_anchor_veto_count dispatch failed", StandInKind::GpuDispatchFailed);
 				vetoCountWritten = true;
+				chSlotHasVetoCount_[chSummaryWriteSlot] = true;
 			}
 		}
 
@@ -1837,7 +1903,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 					return failVisible("TdV2ChromaGpuEngine inP11FocusTex_ upload failed", StandInKind::GpuDispatchFailed);
 			}
 			const float uHasP11Focus = hasP11Cpu ? 1.0f : 0.0f;
-			pl_tex p11Bind = hasP11Cpu ? inP11FocusTex_ : cellPriorTex;
+			pl_tex p11Bind = hasP11Cpu ? inP11FocusTex_ : sc.diagFlags;
 			if (chromaCoreHeaderCache_.cFocusHdr.empty())
 			{
 				std::string cfHdr = chromaGeom + chOpt3Defines;
@@ -1897,21 +1963,21 @@ imageStore(out_coded_delta, p, vec4(0.0));
 		{
 		const bool chAsymBlindC = cfg_.enableAsymmetricBlindC;
 		const float uEnableAsymBlindC = chAsymBlindC ? 1.0f : 0.0f;
-		const int ebPriorW = chAsymBlindC ? (6 * kMaxChromaGpuRefs) : 6;
-		const int ebScratchH = chAsymBlindC ? (2 * kMaxChromaGpuRefs * ch) : (2 * ch);
-		const int chEbHistH = chAsymBlindC ? (12 * kMaxChromaGpuRefs) : 12;
-		// Always ensure ebPriorTex_ (6x2 or 18x2 RGBA32F), ebScratchTex_ (3*cw x 2*ch or 6*ch), chProjIrTex_ & chRefEnergyTex_ are allocated!
+		const int ebPriorW = chAsymBlindC ? (6 * kMaxGpuEbRoles) : 6;
+		const int ebScratchH = chAsymBlindC ? (2 * kMaxGpuEbRoles * ch) : (2 * ch);
+		const int chEbHistH = chAsymBlindC ? (12 * kMaxGpuEbRoles) : 12;
+		// Always ensure ebPriorTex_ (6x2 or 24x2 RGBA32F), ebScratchTex_ (3*cw x 2*ch or 8*ch), chProjIrTex_ & chRefEnergyTex_ (2*cw x 4*ch) are allocated!
 		if (!Detail::EnsureTex(gpu, ebPriorTex_, ebPriorW, 2, fmtRGBA32, true, true, true, true) ||
 		    !Detail::EnsureTex(gpu, ebScratchTex_, 3 * cw, ebScratchH, fmtRGBA32, true, true, false, false) ||
 		    !Detail::EnsureTex(gpu, chProjIrTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false) ||
-		    !Detail::EnsureTex(gpu, chRefEnergyTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false))
+		    !Detail::EnsureTex(gpu, chRefEnergyTex_, 2 * cw, 4 * ch, fmtRGBA32, true, true, false, false))
 			return failVisible("TdV2ChromaGpuEngine ebPrior/ebScratch/chProjIr/chRefEnergy alloc failed", StandInKind::GpuDispatchFailed);
 
 		// ---- PASS C2A: LDS Cell-Moment Reduction + Standalone Focus Fallback for Cb & Cr ----
 		{
 			if (chromaCoreHeaderCache_.c2aHdr.empty())
 			{
-				std::string c2aHdr = chromaGeom + chOpt3Defines + inCodeScaleDef;
+				std::string c2aHdr = chromaGeom + chOpt3Defines + inCodeScaleDef + recCodeScaleDef;
 				if (checkerboardStats)
 					c2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
 				if (useChromaFocusMap)
@@ -1956,7 +2022,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			d2a[nD2a++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
 			d2a[nD2a++] = VpvGpu::Storage("proj_ir", chProjIrTex_);
 			d2a[nD2a++] = VpvGpu::Storage("ch_ref_energy", chRefEnergyTex_);
-			pl_shader_var v2a[23] = {
+			pl_shader_var v2a[24] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -1973,11 +2039,13 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_cell_prior_has_cr_grain", &uPriorHasCrGrain),
 				VpvGpu::Var("u_step_noise_var", &uStepNoiseVarCh),
 				VpvGpu::Var("u_structure_floor", &uStructureFloorCh),
-				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly),
-				VpvGpu::Var("u_in_code_scale", &codedCleanScale)
+				VpvGpu::Var("u_realtime_lm_only", &uRealTimeLmOnly)
 			};
+			int nV2a = 22;
+			if (useInCodeScale) v2a[nV2a++] = VpvGpu::Var("u_in_code_scale", &codedCleanScale);
+			if (useRecCodeScale) v2a[nV2a++] = VpvGpu::Var("u_rec_code_scale", &codedRecScale);
 			const size_t sh2a = (2340u + 480u + 64u + 60u + 8u) * sizeof(float);
-			if (!runPass("td_v2_c2a_cell_stats", chromaCoreHeaderCache_.c2aHdr, ChromaShaders::CachedPassChromaCellStatsBody().c_str(), d2a, nD2a, v2a, useInCodeScale ? 23 : 22, cw, ch, 8, 8, sh2a))
+			if (!runPass("td_v2_c2a_cell_stats", chromaCoreHeaderCache_.c2aHdr, ChromaShaders::CachedPassChromaCellStatsBody().c_str(), d2a, nD2a, v2a, nV2a, cw, ch, 8, 8, sh2a))
 				return failVisible("td_v2_c2a_cell_stats dispatch failed", StandInKind::GpuDispatchFailed);
 
 			// ---- PASS C2EB (PROD-GPU-BUG-1 / PROD-GPU-BUG-4 / PROD-GPU-BUG-18): Parallel Prep + Radix Q3 + tau^2 ----
@@ -2063,7 +2131,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				    Detail::EnsureTex(gpu, chEbHistTex_[0], 32, chEbHistH, fmtRGBA32, true, true, true, false, rgba32Blittable) &&
 				    Detail::EnsureTex(gpu, chEbHistTex_[1], 32, chEbHistH, fmtRGBA32, true, true, true, false, rgba32Blittable))
 				{
-					static const float kZeroChEbHist[32u * 36u * 4u] = {};
+					static const float kZeroChEbHist[32u * static_cast<size_t>(12 * kMaxGpuEbRoles) * 4u] = {};
 					if (needClear0)
 						ClearChromaTexZeroRgba32(gpu, chEbHistTex_[0], kZeroChEbHist);
 					if (needClear1)
@@ -2128,10 +2196,10 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			else
 			{
 				// Apply CPU-identical empty-class fallback + temporal rolling-median A2e cap & one-sided K=1 hold on host.
-				float ebBuf[18u * 2u * 4u] = {};
+				float ebBuf[static_cast<size_t>(6 * kMaxGpuEbRoles) * 2u * 4u] = {};
 				if (!Detail::DownloadFloats(gpu, ebPriorTex_, ebBuf))
 					return failVisible("TdV2ChromaGpuEngine ebPriorTex download failed", StandInKind::GpuDispatchFailed);
-				const int numRefSlots = chAsymBlindC ? kMaxChromaGpuRefs : 1;
+				const int numRefSlots = chAsymBlindC ? kMaxGpuEbRoles : 1;
 				for (int chIdx = 0; chIdx < 2; ++chIdx)
 				{
 					const float savedUnsplitG = ebBuf[static_cast<size_t>(chIdx * ebPriorW) * 4u + 3u];
@@ -2259,7 +2327,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			// zeroes nonFiniteCells / StandInKind::NonFiniteClosure!
 			if (chromaCoreHeaderCache_.c2LdHdr.empty())
 			{
-				chromaCoreHeaderCache_.c2LdHdr = chromaGeom + inCodeScaleDef +
+				chromaCoreHeaderCache_.c2LdHdr = chromaGeom + inCodeScaleDef + recCodeScaleDef +
 					(useChromaFocusMap ? VpvGpu::DefineInt("TD_USE_CHROMA_FOCUS_MAP", 1) : std::string()) +
 					Shaders::kCoreHelpers + ChromaShaders::kSitedCoordHelpers +
 					ChromaShaders::kPassChromaLeanDiagHeader;
@@ -2279,7 +2347,7 @@ imageStore(out_coded_delta, p, vec4(0.0));
 			d2ld[nD2ld++] = VpvGpu::Storage("cell_own_grain", sc.ownGrain);
 			d2ld[nD2ld++] = VpvGpu::Storage("warp_diag", dstWarpDiag);
 			d2ld[nD2ld++] = VpvGpu::Storage("cell_diag_flags", dstDiagFlags);
-			pl_shader_var v2ld[15] = {
+			pl_shader_var v2ld[16] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
@@ -2290,11 +2358,13 @@ imageStore(out_coded_delta, p, vec4(0.0));
 				VpvGpu::Var("u_cell_prior_has_cr_grain", &uPriorHasCrGrain),
 				VpvGpu::Var("u_luma_slot_0", &uLumaSlot0),
 				VpvGpu::Var("u_luma_slot_1", &uLumaSlot1),
-				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2),
-				VpvGpu::Var("u_in_code_scale", &codedCleanScale)
+				VpvGpu::Var("u_luma_slot_2", &uLumaSlot2)
 			};
+			int nV2ld = 14;
+			if (useInCodeScale) v2ld[nV2ld++] = VpvGpu::Var("u_in_code_scale", &codedCleanScale);
+			if (useRecCodeScale) v2ld[nV2ld++] = VpvGpu::Var("u_rec_code_scale", &codedRecScale);
 			const size_t sh2ld = 64u * sizeof(uint32_t) + (64u + 64u * 4u) * sizeof(float);
-			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, nD2ld, v2ld, useInCodeScale ? 15 : 14, cw, ch, 8, 8, sh2ld))
+			if (!runPass("td_v2_c2_lean_diag", chromaCoreHeaderCache_.c2LdHdr, ChromaShaders::kPassChromaLeanDiag, d2ld, nD2ld, v2ld, nV2ld, cw, ch, 8, 8, sh2ld))
 				return failVisible("td_v2_c2_lean_diag dispatch failed", StandInKind::GpuDispatchFailed);
 		}
 
@@ -2445,7 +2515,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 			};
 			// H1 / HIGH-1: When Pass 3C DPB v2 is active (or chroma reuses post-fade Luma weights), NEVER scale post-guard delta!
 			const float uFadeKeepChroma = (reuseLumaWeightsGpu || cfg_.enableDpbDetailBankV2) ? 1.0f : uFadeKeep;
-			pl_shader_var v4[16] = {
+			pl_shader_var v4[17] = {
 				VpvGpu::Var("u_cax0", &uCAx0), VpvGpu::Var("u_cay0", &uCAy0),
 				VpvGpu::Var("u_cax1", &uCAx1), VpvGpu::Var("u_cay1", &uCAy1),
 				VpvGpu::Var("u_cshift_x", &uCShiftX), VpvGpu::Var("u_cshift_y", &uCShiftY),
@@ -2455,9 +2525,11 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				VpvGpu::Var("u_cell_prior_has_step_scale", &uPriorHasStep),
 				VpvGpu::Var("u_skip_fine_in_bokeh", &uSkipFineInBokeh),
 				VpvGpu::Var("u_fade_keep", &uFadeKeepChroma),
-				VpvGpu::Var("u_store_fine_diff", &uStoreFineDiff),
-				VpvGpu::Var("u_in_code_scale", &codedCleanScale)
+				VpvGpu::Var("u_store_fine_diff", &uStoreFineDiff)
 			};
+			int nV4 = 15;
+			if (useInCodeScale) v4[nV4++] = VpvGpu::Var("u_in_code_scale", &codedCleanScale);
+			if (useRecCodeScale) v4[nV4++] = VpvGpu::Var("u_rec_code_scale", &codedRecScale);
 			if (use4QuadC4)
 			{
 				const size_t fineTile4 = static_cast<size_t>(16 + 2 * rFine);
@@ -2466,7 +2538,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				std::string& c4qHdr = chromaCoreHeaderCache_.c4QuadHdr[c4HdrIdx];
 				if (c4qHdr.empty())
 				{
-					c4qHdr = chromaGeom + inCodeScaleDef;
+					c4qHdr = chromaGeom + inCodeScaleDef + recCodeScaleDef;
 					c4qHdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
 					c4qHdr += VpvGpu::DefineInt("TD_CH_STORE_FINE_DIFF", smoothGuard ? 1 : 0);
 					c4qHdr += Shaders::CachedFineTapHeader();
@@ -2478,7 +2550,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 					c4qHdr += ChromaShaders::kPassChromaGuard4QuadHeader;
 				}
 				if (!runPass("td_v2_c4_guard_delta_4q", c4qHdr, ChromaShaders::CachedPassChromaGuard4QuadBody().c_str(),
-				             d4, 9, v4, useInCodeScale ? 16 : 15,
+				             d4, 9, v4, nV4,
 				             Detail::GroupsFor(cw, 2), Detail::GroupsFor(ch, 2), 16, 16, shC4Quad))
 					return failVisible("td_v2_c4_guard_delta_4q dispatch failed", StandInKind::GpuDispatchFailed);
 			}
@@ -2491,7 +2563,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				std::string& c4Hdr = chromaCoreHeaderCache_.c4Hdr[c4HdrIdx];
 				if (c4Hdr.empty())
 				{
-					c4Hdr = chromaGeom + inCodeScaleDef;
+					c4Hdr = chromaGeom + inCodeScaleDef + recCodeScaleDef;
 					c4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
 					c4Hdr += VpvGpu::DefineInt("TD_CH_STORE_FINE_DIFF", smoothGuard ? 1 : 0);
 					c4Hdr += Shaders::CachedFineTapHeader();
@@ -2503,7 +2575,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 					c4Hdr += ChromaShaders::kPassChromaGuardHeader;
 				}
 				if (!runPass("td_v2_c4_guard_delta", c4Hdr, ChromaShaders::CachedPassChromaGuardBody().c_str(),
-				             d4, 9, v4, useInCodeScale ? 16 : 15, cw, ch, 8, 8, shC4))
+				             d4, 9, v4, nV4, cw, ch, 8, 8, shC4))
 					return failVisible("td_v2_c4_guard_delta dispatch failed", StandInKind::GpuDispatchFailed);
 			}
 
@@ -2557,6 +2629,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 
 		if (out.readbackCellDiagnostics)
 		{
+			chCounterSummaryHasUnread_ = false;
 			scratchDiagBuf_.resize(numCells * 4u);
 			scratchGuardBuf_.resize(numCells * 4u);
 			scratchWarpBuf_.resize(numCells * 2u);
@@ -2600,25 +2673,40 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 		}
 		else
 		{
-			// HIGH-NEW-01: Compact 2-texel (8-float / 32-byte) live zero-copy chroma GPU counter summary readback!
+			// HIGH-NEW-01 / PROD-14: Compact 2-slot async chroma GPU counter summary readback!
 			bool summaryRead = false;
-			const bool useAsyncChSummary = (cfg_.preset == Preset::RealTime) && !vetoCountWritten;
 			pl_tex writeSumTex = nullptr;
 			pl_tex readSumTex = nullptr;
+			int readSlot = 0;
 			if (cfg_.enableGpuCounterSummary &&
 			    Detail::EnsureTex(gpu, chCounterSummaryTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
 			{
+				bool asyncReady = false;
 				if (useAsyncChSummary &&
 				    Detail::EnsureTex(gpu, chCounterSummaryAsyncTex_, kChCounterTexW, 1, fmtRGBA32, true, true, false, true))
 				{
-					writeSumTex = (chCounterSummarySlot_ == 0) ? chCounterSummaryTex_ : chCounterSummaryAsyncTex_;
-					readSumTex = chCounterSummaryPrimed_
-						? ((chCounterSummarySlot_ == 0) ? chCounterSummaryAsyncTex_ : chCounterSummaryTex_)
-						: writeSumTex;
+					asyncReady = true;
+					writeSumTex = (chSummaryWriteSlot == 0) ? chCounterSummaryTex_ : chCounterSummaryAsyncTex_;
+					if (!chCounterSummaryPrimed_)
+					{
+						readSlot = chSummaryWriteSlot;
+						readSumTex = writeSumTex;
+					}
+					else if (!chCounterSummaryHasUnread_)
+					{
+						readSlot = -1;
+						readSumTex = nullptr;
+					}
+					else
+					{
+						readSlot = 1 - chSummaryWriteSlot;
+						readSumTex = (readSlot == 0) ? chCounterSummaryTex_ : chCounterSummaryAsyncTex_;
+					}
 				}
 				else
 				{
 					writeSumTex = chCounterSummaryTex_;
+					readSlot = 0;
 					readSumTex = chCounterSummaryTex_;
 				}
 				if (chromaCoreHeaderCache_.csumHdr.empty())
@@ -2633,15 +2721,28 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 				if (runPass("td_v2_c5_counter_summary", chromaCoreHeaderCache_.csumHdr, ChromaShaders::kPassChromaCounterSummary,
 				            dcs, 4, nullptr, 0, 1, 1, 16, 16, shmemCs))
 				{
-					if (useAsyncChSummary)
+					if (asyncReady)
 					{
-						chCounterSummarySlot_ = 1 - chCounterSummarySlot_;
-						chCounterSummaryPrimed_ = true;
+						if (!chCounterSummaryPrimed_)
+						{
+							chCounterSummaryPrimed_ = true;
+							chCounterSummaryHasUnread_ = false;
+							chCounterSummarySlot_ = 1 - chSummaryWriteSlot;
+						}
+						else if (!chCounterSummaryHasUnread_)
+						{
+							chCounterSummaryHasUnread_ = true;
+							chCounterSummarySlot_ = 1 - chSummaryWriteSlot;
+						}
+						else
+						{
+							chCounterSummarySlot_ = 1 - chSummaryWriteSlot;
+						}
 					}
 					out.dispatchCount = dispatches;
 					lastDispatchCount_ = dispatches;
 					float sBuf[4 * kChCounterTexW] = {};
-					if (Detail::DownloadFloats(gpu, readSumTex, sBuf))
+					if (readSumTex != nullptr && Detail::DownloadFloats(gpu, readSumTex, sBuf))
 					{
 						out.focusVetoCells = Detail::NonNegRoundToSize(sBuf[0]);
 						out.nonFiniteCells = Detail::NonNegRoundToSize(sBuf[1]);
@@ -2651,7 +2752,7 @@ int td_luma_slot(int k) { if (k == 0) return int(round(u_luma_slot_0)); if (k ==
 						out.faceMaskedCells = Detail::NonNegRoundToSize(sBuf[5]);
 						out.borderBilinearPixels = Detail::NonNegRoundToSize(sBuf[6]);
 						out.guardUnreachableCells = Detail::NonNegRoundToSize(sBuf[7]);
-						if (vetoCountWritten)
+						if (readSlot >= 0 && chSlotHasVetoCount_[readSlot])
 							out.anchorHeldOutVetoCells = Detail::NonNegRoundToSize(sBuf[8]);
 						summaryRead = true;
 						if (standIns != nullptr)

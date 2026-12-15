@@ -222,10 +222,13 @@ namespace TdV2
 			{ "SC-08", "enableCheckerboardCellStats", "Opt-in 50% checkerboard pixel subsampling in cell-moment stats (off in all presets; measured slower on hardware)", false, false, false },
 			{ "SC-09", "enableBilinearHardwareWarp", "Bilinear reference warp in RealTime4k60 (vs 4x4 Catmull-Rom bicubic)", false, false, true },
 			{ "SC-10", "enableRoleAdaptiveK", "Role-Adaptive K budget protection in RealTime4k60 (K=0 clean peak, K=1 shallow dip, K=2 deep valley)", false, false, true },
+			{ "SC-10a", "enableAuto4k60SingleRef", "Phase 2B F6 auto-4K60 single-ref K<=1 cap in RealTime4k60 when >=4K, >=50 Hz, and >50% active tiles", false, false, true }, // GENERAL-REF: documents SC-10 50 Hz high-rate budget threshold
+			{ "SC-10c", "enableAuto4k60LmOnly", "Phase 2B F6 auto-4K60 L+M-only guard bypass in RealTime4k60 when >=4K, >=50 Hz, and >50% active tiles", false, false, true }, // GENERAL-REF: documents SC-10 50 Hz high-rate budget threshold
 			{ "SC-11", "realTimeLmOnly", "Opt-in L+M only mode (leaves H bit-exact untouched and bypasses Layer-4 TdGuardPort)", false, false, false },
 			{ "SC-12", "enableLeanChromaLumaReuse", "Lean chroma-reuses-luma fast path in RealTime4k60 (reuses luma motionGate/cellWeights/cellDiagC directly)", false, false, true },
 			{ "SC-13", "enablePhaseATileEarlyOut", "Zero-loss Phase-A tile early-out in RealTime4k60 (skips bar/face/motion-rejected tiles and unused 4K clean/carry writes)", false, false, true },
-			{ "SC-14", "enableBandRingCache", "3-frame decoded-frame band ring cache in RealTime4k60 (identity-exact reuse with automatic warp->decompose fallback)", false, false, true },
+			{ "SC-14", "enableBandRingCache", "6-slot decoded-frame band ring cache in RealTime4k60 (identity-exact reuse with automatic warp->decompose fallback)", false, false, true },
+			{ "SC-14b", "disableBandRingAt4k", "Phase 2A disable bandRing_ persistent cache at >=3840x2160 in RealTime4k60 (-237.30 MiB VRAM while keeping sub-4K ring active)", false, false, true },
 			{ "SC-15", "enableActiveCornerHuberRenorm", "Active-corner surviving Huber weight renormalization in RealTime4k60", false, false, true }
 		};
 		count = sizeof(kLedger) / sizeof(kLedger[0]);
@@ -594,6 +597,23 @@ namespace TdV2
 	inline double DepthScale(int sourceBits)
 	{
 		return std::ldexp(1.0, sourceBits - 10);
+	}
+
+	// Phase 2A F2 integer-exact affine native-16 UNORM bridge grid (PROD-03):
+	//   stepU16(bits) = 40.0 / DepthScale(bits) -> 160 @ 8-bit, 40 @ 10-bit, 10 @ 12-bit.
+	//   zeroU16       = 11520.0 (72 @ 8-bit, 288 @ 10-bit, 1152 @ 12-bit).
+	constexpr double kNative16BridgeStep10BitU16 = 40.0;
+	constexpr double kNative16BridgeZeroU16      = 11520.0;
+	constexpr double kNative16BridgeZeroNorm     = 11520.0 / 65535.0;
+
+	inline double Native16BridgeStepU16(int sourceBits) noexcept {
+		return kNative16BridgeStep10BitU16 / DepthScale(sourceBits);
+	}
+	inline double Native16BridgeCodeUnit(int sourceBits) noexcept {
+		return Native16BridgeStepU16(sourceBits) / 65535.0;
+	}
+	inline double Native16BridgeCodeScale(int sourceBits) noexcept {
+		return 65535.0 / Native16BridgeStepU16(sourceBits);
 	}
 
 	// Maximum code value for unsigned integer code representation at `sourceBits` (e.g. 1023 at 10-bit, 4095 at 12-bit).

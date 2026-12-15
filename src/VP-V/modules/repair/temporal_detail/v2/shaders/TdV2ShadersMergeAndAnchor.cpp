@@ -364,10 +364,8 @@ for (int b = 0; b < 3; ++b)
 
                 if (b >= 1)
                 {
-                    vec4 nRefE2b = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
-                    float nCurE2b = (b == 1) ? nRefE2b.w : texelFetch(cell_focus, ivec2(ncx, ncy), 0).z;
-                    if (b == 2) nCurE2b = nCurE2b * nCurE2b;
-                    poolCurESum += nc * nCurE2b;
+                    vec4 nRefE2b = texelFetch(cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, TD_CH + ncy), 0);
+                    poolCurESum += nc * nRefE2b.w;
                     poolRefESum += nc * nRefE2b.xyz;
                     poolECnt += nc;
                 }
@@ -446,6 +444,13 @@ for (int b = 0; b < 3; ++b)
                     if ((centerMask & 2) != 0) pTr += max(0.0, pt1.w * invPnc + pmuc.y * pmuc.y);
                     if ((centerMask & 4) != 0) pTr += max(0.0, pt2.y * invPnc + pmuc.z * pmuc.z);
                     if (pTr > 9.0 * centerTrace) continue;
+                }
+                if (b >= 1)
+                {
+                    vec4 pRefE2b = texelFetch(prev_cell_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, ncy), 0);
+                    poolCurESum += pnc * pRefE2b.w;
+                    poolRefESum += pnc * pRefE2b.xyz;
+                    poolECnt += pnc;
                 }
                 float nNew = nPool + pnc;
                 vec3 d = pmuc - muPool;
@@ -1207,6 +1212,18 @@ imageStore(cell_diag_flags, cell, vec4(
 	//   - Zeroes anchor ref motion_gate on failure and latches anchor_barred = 1.0 until next confirmed peak.
 	extern const char* const kPassAnchorHeldOutHeader = R"GLSL(
 shared vec4 td_anc_s1[256];
+#ifndef TD_CORR_AREA_M
+#define TD_CORR_AREA_M 6.283185307179586
+#endif
+#ifndef TD_CORR_AREA_L
+#define TD_CORR_AREA_L 39.269908169872416
+#endif
+#ifndef TD_ANC_NCC_CAP
+#define TD_ANC_NCC_CAP 0.5
+#endif
+#ifndef TD_ANC_NCC_GAMMA
+#define TD_ANC_NCC_GAMMA 3.0
+#endif
 shared vec2 td_anc_s2[256];
 shared float td_anc_mu[4];
 )GLSL";
@@ -1440,8 +1457,8 @@ if (tid == 0)
         if (varCurM > u_mid_noise_floor && varAncM > u_mid_noise_floor)
         {
             float ncc = covM / sqrt(varCurM * varAncM);
-            float nEffM = max(1.0, totN / 6.283185307179586);
-            float nccMin = min(0.5, 3.0 / sqrt(nEffM));
+            float nEffM = max(1.0, totN / TD_CORR_AREA_M);
+            float nccMin = min(TD_ANC_NCC_CAP, TD_ANC_NCC_GAMMA / sqrt(nEffM));
             if (td_is_bad(ncc) || ncc < nccMin)
                 ok = false;
         }
@@ -1451,7 +1468,7 @@ if (tid == 0)
         float coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) * TD_GAIN_LOW;
         if (u_enable_asym_blind_c > 0.5)
         {
-            float nEffOwnL = max(1.0, totN / 39.269908169872416);
+            float nEffOwnL = max(1.0, totN / TD_CORR_AREA_L);
             coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) / nEffOwnL;
         }
         float coarseLimit = u_kappa * sqrt(max(0.0, coarseVar));
@@ -1525,7 +1542,7 @@ else if (valid && mode == 2)
                     float a01 = texelFetch(anchor_clean, ivec2(ix0, iy1), 0).x;
                     float a11 = texelFetch(anchor_clean, ivec2(ix1, iy1), 0).x;
                     float aVal = mix(mix(a00, a10, fx), mix(a01, a11, fx), fy);
-                    float cVal = texelFetch(cur_clean, ivec2(x, y), 0).x;
+                    float cVal = td_in_code(texelFetch(cur_clean, ivec2(x, y), 0).x);
                     if (!td_is_bad(aVal) && !td_is_bad(cVal))
                     {
                         absDiffSum += abs(cVal - aVal);
@@ -1583,8 +1600,8 @@ if (tid == 0)
             if (varCurM > u_mid_noise_floor && varAncM > u_mid_noise_floor)
             {
                 float ncc = covM / sqrt(varCurM * varAncM);
-                float nEffM = max(1.0, totN / 6.283185307179586);
-                float nccMin = min(0.5, 3.0 / sqrt(nEffM));
+                float nEffM = max(1.0, totN / TD_CORR_AREA_M);
+                float nccMin = min(TD_ANC_NCC_CAP, TD_ANC_NCC_GAMMA / sqrt(nEffM));
                 if (td_is_bad(ncc) || ncc < nccMin)
                     ok = false;
             }
@@ -1594,7 +1611,7 @@ if (tid == 0)
             float coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) * TD_GAIN_LOW;
             if (u_enable_asym_blind_c > 0.5)
             {
-                float nEffOwnL = max(1.0, totN / 39.269908169872416);
+                float nEffOwnL = max(1.0, totN / TD_CORR_AREA_L);
                 coarseVar = max(u_a2_total_var * sc * sc, u_base_quant_var) / nEffOwnL;
             }
             float coarseLimit = u_kappa * sqrt(max(0.0, coarseVar));
@@ -1645,7 +1662,7 @@ if (tid == 0)
                             float aVal = mix(
                                 mix(texelFetch(anchor_clean, ivec2(ix0, iy0), 0).x, texelFetch(anchor_clean, ivec2(ix1, iy0), 0).x, fx),
                                 mix(texelFetch(anchor_clean, ivec2(ix0, iy1), 0).x, texelFetch(anchor_clean, ivec2(ix1, iy1), 0).x, fx), fy);
-                            float cVal = texelFetch(cur_clean, ivec2(x, y), 0).x;
+                            float cVal = td_in_code(texelFetch(cur_clean, ivec2(x, y), 0).x);
                             if (!td_is_bad(aVal) && !td_is_bad(cVal)) { absDiffSum += abs(cVal - aVal); cnt += 1.0; }
                         }
                     }

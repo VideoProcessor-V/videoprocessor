@@ -945,7 +945,7 @@ float rawP = 0.0;
 uint cpBits = 0u; // bit 0 (1u) = non-finite cur/pred, bit 1 (2u) = invalid ref0 validity when using stand-in P_B
 if (blkActive)
 {
-    rawC = texelFetch(cur_clean, p, 0).x;
+    rawC = td_in_code(texelFetch(cur_clean, p, 0).x);
     rawP = texelFetch(pred_clean, p, 0).x;
     if (td_is_bad(rawC) || td_is_bad(rawP))
         cpBits |= 1u;
@@ -1157,7 +1157,7 @@ bool cellFastSkip = false;
                 ivec2 ep = ivec2(cBaseX + lcx, cBaseY + lcy);
                 if (lcx < TD_CELL_PX && lcy < TD_CELL_PX && ep.x < TD_W && ep.y < TD_H)
                 {
-                    float rRaw = td_in_code(texelFetch(rec_y, ep, 0).x);
+                    float rRaw = td_rec_code(texelFetch(rec_y, ep, 0).x);
 #if TD_SAME_CLEAN_REC
                     float cRaw = rRaw;
 #else
@@ -1185,7 +1185,7 @@ bool cellFastSkip = false;
         if (tid == 0)
         {
             imageStore(guard_cell, cell, vec4(0.0));
-#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+#if (defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F) || (defined(TD_SMOOTH_GUARD_WRITE_PROJ) && TD_SMOOTH_GUARD_WRITE_PROJ)
             if (deferSmoothGuard)
                 imageStore(proj_scale_out, cell, vec4(0.0));
 #endif
@@ -1253,7 +1253,7 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int sx = validRect ? clamp(p.x, xMin, xMax) : clamp(p.x, 0, TD_W - 1);
                 int sy = validRect ? clamp(p.y, yMin, yMax) : clamp(p.y, 0, TD_H - 1);
                 ivec2 sp = ivec2(sx, sy);
-                myRawRv = td_in_code(texelFetch(rec_y, sp, 0).x);
+                myRawRv = td_rec_code(texelFetch(rec_y, sp, 0).x);
                 myRawCv = sameCleanRec ? myRawRv : td_in_code(texelFetch(cur_clean, sp, 0).x);
                 myRawDTex = TD_FETCH_DELTA(delta_tex, sp);
                 bool badAny = td_is_bad(myRawRv) || td_is_bad(myRawCv) || td_is_bad(myRawDTex.x);
@@ -1308,7 +1308,7 @@ for (int subY = 0; subY < subTiles; ++subY)
                 int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
                 int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
                 ivec2 sp = ivec2(sx, sy);
-                float rawRv = td_in_code(texelFetch(rec_y, sp, 0).x);
+                float rawRv = td_rec_code(texelFetch(rec_y, sp, 0).x);
                 float rawCv = sameCleanRec ? rawRv : td_in_code(texelFetch(cur_clean, sp, 0).x);
                 float rawDv = TD_FETCH_DELTA(delta_tex, sp).x;
                 bool badAny = td_is_bad(rawRv) || td_is_bad(rawCv) || td_is_bad(rawDv);
@@ -1452,7 +1452,7 @@ for (int subY = 0; subY < subTiles; ++subY)
 	extern const char* const kPass4FusedApplyGuardPart2 = R"GLSL(
         if (inCell && cellFastSkip)
         {
-            float rawRec = td_in_code(texelFetch(rec_y, p, 0).x);
+            float rawRec = td_rec_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
             float rawClean = rawRec;
 #else
@@ -1504,7 +1504,7 @@ for (int subY = 0; subY < subTiles; ++subY)
         }
         else if (inCell)
         {
-            float rawRec = inAct ? myRawRv : td_in_code(texelFetch(rec_y, p, 0).x);
+            float rawRec = inAct ? myRawRv : td_rec_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
             float rawClean = rawRec;
 #else
@@ -1898,7 +1898,7 @@ if (tid == 0)
     }
 
     imageStore(guard_cell, cell, vec4(addBack, float(gFlags), 0.0, 0.0));
-#if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
+#if (defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F) || (defined(TD_SMOOTH_GUARD_WRITE_PROJ) && TD_SMOOTH_GUARD_WRITE_PROJ)
     if (deferSmoothGuard)
         imageStore(proj_scale_out, cell, vec4(projScale, 0.0, 0.0, 0.0));
 #endif
@@ -1981,7 +1981,7 @@ else
                     int sx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_W - 1);
                     int sy = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_H - 1);
                     ivec2 sp = ivec2(sx, sy);
-                    float rawR = td_in_code(texelFetch(rec_y, sp, 0).x);
+                    float rawR = td_rec_code(texelFetch(rec_y, sp, 0).x);
                     float rawC = sameCleanRec ? rawR : td_in_code(texelFetch(cur_clean, sp, 0).x);
                     float rawD = TD_FETCH_DELTA(delta_tex, sp).x;
                     bool badAny = td_is_bad(rawR) || td_is_bad(rawC) || td_is_bad(rawD);
@@ -2062,7 +2062,7 @@ else
             bool inAct = inCell && validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
             if (inAct && !cellIsFace && !cellNonFinGuard && !cellFastSkip)
             {
-                float rawR = td_in_code(texelFetch(rec_y, p, 0).x);
+                float rawR = td_rec_code(texelFetch(rec_y, p, 0).x);
                 float rawC = sameCleanRec ? rawR : td_in_code(texelFetch(cur_clean, p, 0).x);
                 float rawD = TD_FETCH_DELTA(delta_tex, p).x;
                 bool badPx = td_is_bad(rawR) || td_is_bad(rawC) || td_is_bad(rawD);
@@ -2166,7 +2166,7 @@ bool validRect = (ax1 > ax0) && (ay1 > ay0);
 bool inActPx = validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
 
 #if defined(TD_SMOOTH_GUARD_R32F) && TD_SMOOTH_GUARD_R32F
-float rawRecSg = td_in_code(texelFetch(rec_y, p, 0).x);
+float rawRecSg = td_rec_code(texelFetch(rec_y, p, 0).x);
 float recVSg = td_is_bad(rawRecSg) ? 0.0 : rawRecSg;
 float curOut = recVSg;
 float fineDiffSg = texelFetch(cand_fdiff, p, 0).x;
@@ -2197,6 +2197,18 @@ if (inActPx)
 vec2 cf = texelFetch(cand_fdiff, p, 0).xy;
 float curOut = cf.x;
 float fineDiffSg = cf.y;
+#if (TD_CELL_PX > 16) && defined(TD_SMOOTH_GUARD_WRITE_PROJ) && TD_SMOOTH_GUARD_WRITE_PROJ
+if (inActPx)
+{
+    int cxV = min(TD_CW - 1, p.x / TD_CELL_PX);
+    int cyV = min(TD_CH - 1, p.y / TD_CELL_PX);
+    float rawRecSg = td_rec_code(texelFetch(rec_y, p, 0).x);
+    float pscV = texelFetch(proj_scale_in, ivec2(cxV, cyV), 0).x;
+    float sgProj = td_is_bad(pscV) ? 0.0 : clamp(pscV, 0.0, 1.0);
+    if (!td_is_bad(rawRecSg) && sgProj > 0.0)
+        curOut -= sgProj * (curOut - rawRecSg);
+}
+#endif
 #endif
 
 if (!inActPx)
@@ -2319,7 +2331,7 @@ for (int subY = 0; subY < subTiles; ++subY)
         if (localX >= TD_CELL_PX || localY >= TD_CELL_PX || p.x >= TD_W || p.y >= TD_H)
             continue;
         bool inAct = validRect && (p.x >= ax0) && (p.x < ax1) && (p.y >= ay0) && (p.y < ay1);
-        float rawRec = td_in_code(texelFetch(rec_y, p, 0).x);
+        float rawRec = td_rec_code(texelFetch(rec_y, p, 0).x);
 #if TD_SAME_CLEAN_REC
         float rawClean = rawRec;
 #else
@@ -2441,7 +2453,7 @@ for (int idx = tid; idx < totalCells; idx += 256)
     a1.y += ((int(round(df.w)) & 1) != 0) ? 1.0 : 0.0;
     a1.z += isFace;
     a1.w += max(0.0, wd.x);
-    a2 += vec4(isValid, ((gFlags & 16) != 0) ? 1.0 : 0.0, 0.0, isResSat);
+    a2 += vec4(isValid, ((gFlags & 16) != 0) ? 1.0 : 0.0, (((int(round(df.w)) & 2) != 0) ? 1.0 : 0.0), isResSat);
 }
 
 td_csum0[tid] = a0;
@@ -2654,7 +2666,7 @@ ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_DW || p.y >= TD_DH)
     return;
 
-vec2 deliv = texelFetch(deliv_uv, p, 0).xy;
+vec2 deliv = td_rec_code2(texelFetch(deliv_uv, p, 0).xy);
 int diagFlags = 0;
 vec2 delta = td_sample_coded_delta_sited(p, diagFlags);
 
@@ -2710,7 +2722,7 @@ else
     outCr = deliv.y;
 }
 
-imageStore(out_uv, p, vec4(outCb, outCr, float(diagFlags), 0.0));
+imageStore(out_uv, p, vec4(td_out_code(outCb), td_out_code(outCr), float(diagFlags), 0.0));
 #ifndef TD_CH_SKIP_DELIV_DELTA
 imageStore(out_delta, p, vec4(delta, 0.0, 0.0));
 #endif
@@ -2795,7 +2807,8 @@ shared float td_qe_cur_m[256];
 shared float td_qe_cur_h[256];
 shared float td_qe_prv_m[256];
 shared float td_qe_prv_h[256];
-shared float td_qe_dot_mh[256];
+shared float td_qe_dot_m[256];
+shared float td_qe_dot_h[256];
 shared float td_qe_stair_sum[256];
 shared float td_qe_stair_cnt[256];
 shared float td_qe_px_cnt[256];
@@ -2821,7 +2834,7 @@ float maxBandJump = u_max_band_jump;
 
 bool isOverlayCell = hasPrev && (int(round(texelFetch(motion_meta, cell, 0).x)) == 3);
 
-float sCurM = 0.0, sCurH = 0.0, sPrvM = 0.0, sPrvH = 0.0, sDotMH = 0.0;
+float sCurM = 0.0, sCurH = 0.0, sPrvM = 0.0, sPrvH = 0.0, sDotM = 0.0, sDotH = 0.0;
 float sStair = 0.0, sStairCnt = 0.0, sCnt = 0.0;
 uint badFlag = 0u;
 
@@ -2840,7 +2853,7 @@ for (int dy = ly; dy < TD_CELL_PX; dy += 16)
         if (px < ax0 || px >= cellX1) continue;
         ivec2 p = ivec2(px, py);
         vec4 cb = texelFetch(cur_bands, p, 0);
-        float cv = texelFetch(cur_clean, p, 0).x;
+        float cv = td_in_code(texelFetch(cur_clean, p, 0).x);
         if (td_is_bad(cb.y) || td_is_bad(cb.z) || td_is_bad(cv))
         {
             badFlag = 1u;
@@ -2856,7 +2869,8 @@ for (int dy = ly; dy < TD_CELL_PX; dy += 16)
             {
                 sPrvM += pb.y * pb.y;
                 sPrvH += pb.z * pb.z;
-                sDotMH += cb.y * pb.y + cb.z * pb.z;
+                sDotM += cb.y * pb.y;
+                sDotH += cb.z * pb.z;
             }
             else
             {
@@ -2880,12 +2894,12 @@ if (!isOverlayCell && lx == 0)
         for (int px = max(ax0, cellX0); px < cellX1; ++px)
         {
             if (px < ax0 + 3 || px + 2 >= ax1) continue;
-            float vm3 = texelFetch(cur_clean, ivec2(px - 3, py), 0).x;
-            float vm2 = texelFetch(cur_clean, ivec2(px - 2, py), 0).x;
-            float vm1 = texelFetch(cur_clean, ivec2(px - 1, py), 0).x;
-            float v0  = texelFetch(cur_clean, ivec2(px, py), 0).x;
-            float vp1 = texelFetch(cur_clean, ivec2(px + 1, py), 0).x;
-            float vp2 = texelFetch(cur_clean, ivec2(px + 2, py), 0).x;
+            float vm3 = td_in_code(texelFetch(cur_clean, ivec2(px - 3, py), 0).x);
+            float vm2 = td_in_code(texelFetch(cur_clean, ivec2(px - 2, py), 0).x);
+            float vm1 = td_in_code(texelFetch(cur_clean, ivec2(px - 1, py), 0).x);
+            float v0  = td_in_code(texelFetch(cur_clean, ivec2(px, py), 0).x);
+            float vp1 = td_in_code(texelFetch(cur_clean, ivec2(px + 1, py), 0).x);
+            float vp2 = td_in_code(texelFetch(cur_clean, ivec2(px + 2, py), 0).x);
             if (td_is_bad(vm3) || td_is_bad(vm2) || td_is_bad(vm1) || td_is_bad(v0) || td_is_bad(vp1) || td_is_bad(vp2))
                 continue;
             if (!(abs(vm1 - vm2) <= halfLsb && abs(vm2 - vm3) <= halfLsb)) continue;
@@ -2894,7 +2908,7 @@ if (!isOverlayCell && lx == 0)
             if (abs(vp1 - v0) <= halfLsb && abs(vp2 - vp1) <= halfLsb) { sj = v0 - vm1; ok = true; }
             else if (px + 3 < ax1)
             {
-                float vp3 = texelFetch(cur_clean, ivec2(px + 3, py), 0).x;
+                float vp3 = td_in_code(texelFetch(cur_clean, ivec2(px + 3, py), 0).x);
                 if (!td_is_bad(vp3) && ((v0 - vm1) * (vp1 - v0) >= 0.0) &&
                     abs(vp2 - vp1) <= halfLsb && abs(vp3 - vp2) <= halfLsb)
                 {
@@ -2925,12 +2939,12 @@ if (!isOverlayCell && ly == 0)
         for (int py = max(ay0, cellY0); py < cellY1; ++py)
         {
             if (py < ay0 + 3 || py + 2 >= ay1) continue;
-            float vm3 = texelFetch(cur_clean, ivec2(px, py - 3), 0).x;
-            float vm2 = texelFetch(cur_clean, ivec2(px, py - 2), 0).x;
-            float vm1 = texelFetch(cur_clean, ivec2(px, py - 1), 0).x;
-            float v0  = texelFetch(cur_clean, ivec2(px, py), 0).x;
-            float vp1 = texelFetch(cur_clean, ivec2(px, py + 1), 0).x;
-            float vp2 = texelFetch(cur_clean, ivec2(px, py + 2), 0).x;
+            float vm3 = td_in_code(texelFetch(cur_clean, ivec2(px, py - 3), 0).x);
+            float vm2 = td_in_code(texelFetch(cur_clean, ivec2(px, py - 2), 0).x);
+            float vm1 = td_in_code(texelFetch(cur_clean, ivec2(px, py - 1), 0).x);
+            float v0  = td_in_code(texelFetch(cur_clean, ivec2(px, py), 0).x);
+            float vp1 = td_in_code(texelFetch(cur_clean, ivec2(px, py + 1), 0).x);
+            float vp2 = td_in_code(texelFetch(cur_clean, ivec2(px, py + 2), 0).x);
             if (td_is_bad(vm3) || td_is_bad(vm2) || td_is_bad(vm1) || td_is_bad(v0) || td_is_bad(vp1) || td_is_bad(vp2))
                 continue;
             if (!(abs(vm1 - vm2) <= halfLsb && abs(vm2 - vm3) <= halfLsb)) continue;
@@ -2939,7 +2953,7 @@ if (!isOverlayCell && ly == 0)
             if (abs(vp1 - v0) <= halfLsb && abs(vp2 - vp1) <= halfLsb) { sj = v0 - vm1; ok = true; }
             else if (py + 3 < ay1)
             {
-                float vp3 = texelFetch(cur_clean, ivec2(px, py + 3), 0).x;
+                float vp3 = td_in_code(texelFetch(cur_clean, ivec2(px, py + 3), 0).x);
                 if (!td_is_bad(vp3) && ((v0 - vm1) * (vp1 - v0) >= 0.0) &&
                     abs(vp2 - vp1) <= halfLsb && abs(vp3 - vp2) <= halfLsb)
                 {
@@ -2963,7 +2977,8 @@ td_qe_cur_m[tid] = sCurM;
 td_qe_cur_h[tid] = sCurH;
 td_qe_prv_m[tid] = sPrvM;
 td_qe_prv_h[tid] = sPrvH;
-td_qe_dot_mh[tid] = sDotMH;
+td_qe_dot_m[tid] = sDotM;
+td_qe_dot_h[tid] = sDotH;
 td_qe_stair_sum[tid] = sStair;
 td_qe_stair_cnt[tid] = sStairCnt;
 td_qe_px_cnt[tid] = sCnt;
@@ -2979,7 +2994,8 @@ for (int stride = 128; stride > 0; stride >>= 1)
         td_qe_cur_h[tid] += td_qe_cur_h[tid + stride];
         td_qe_prv_m[tid] += td_qe_prv_m[tid + stride];
         td_qe_prv_h[tid] += td_qe_prv_h[tid + stride];
-        td_qe_dot_mh[tid] += td_qe_dot_mh[tid + stride];
+        td_qe_dot_m[tid] += td_qe_dot_m[tid + stride];
+        td_qe_dot_h[tid] += td_qe_dot_h[tid + stride];
         td_qe_stair_sum[tid] += td_qe_stair_sum[tid + stride];
         td_qe_stair_cnt[tid] += td_qe_stair_cnt[tid + stride];
         td_qe_px_cnt[tid] += td_qe_px_cnt[tid + stride];
@@ -3010,7 +3026,9 @@ if (tid == 0)
 
     float gM = retGVar * TD_GAIN_MID;
     float gH = retGVar * TD_GAIN_FINE;
-    float cleanCur = max(0.0, eCurM - gM) + max(0.0, eCurH - gH);
+    float cleanCurM = max(0.0, eCurM - gM);
+    float cleanCurH = max(0.0, eCurH - gH);
+    float cleanCurAll = cleanCurM + cleanCurH;
 
     float betaMp = 1.0;
     float betaHp = 1.0;
@@ -3034,22 +3052,30 @@ if (tid == 0)
             betaHp = max(0.05, td_fine_hp_warp_gain(mv));
         }
     }
-    float cleanPrv = hasPrev ? (max(0.0, (ePrvM / betaMp) - gM) + max(0.0, (ePrvH / betaHp) - gH)) : 0.0;
-    float dotRaw = hasPrev ? (td_qe_dot_mh[0] * invC) : 0.0;
-    float seDot = hasPrev
-        ? sqrt(max(0.0, eCurM * ePrvM) / TD_QE_NEFF_M + max(0.0, eCurH * ePrvH) / TD_QE_NEFF_H)
-        : 0.0;
-    bool isCoherent = hasPrev && (dotRaw > max(TD_ACT_TEX_FLOOR, 2.0 * seDot));
+    float cleanPrvM = hasPrev ? max(0.0, (ePrvM / betaMp) - gM) : 0.0;
+    float cleanPrvH = hasPrev ? max(0.0, (ePrvH / betaHp) - gH) : 0.0;
+    float nEffM = max(1.0, cnt / TD_QE_CORR_AREA_M);
+    float nEffH = max(1.0, cnt / TD_QE_CORR_AREA_H);
+    float dotM = hasPrev ? (td_qe_dot_m[0] * invC) : 0.0;
+    float dotH = hasPrev ? (td_qe_dot_h[0] * invC) : 0.0;
+    float seM = hasPrev ? sqrt(max(0.0, eCurM * ePrvM) / nEffM) : 0.0;
+    float seH = hasPrev ? sqrt(max(0.0, eCurH * ePrvH) / nEffH) : 0.0;
+    bool useM = hasPrev && (cleanCurM > TD_MID_TEX_FLOOR) && (cleanPrvM > TD_MID_TEX_FLOOR) && (dotM > max(TD_MID_TEX_FLOOR, 2.0 * seM));
+    bool useH = hasPrev && (cleanCurH > TD_FINE_TEX_FLOOR) && (cleanPrvH > TD_FINE_TEX_FLOOR) && (dotH > max(TD_FINE_TEX_FLOOR, 2.0 * seH));
+    bool isCoherent = useM || useH;
+    float selCur = isCoherent ? ((useM ? cleanCurM : 0.0) + (useH ? cleanCurH : 0.0)) : cleanCurAll;
+    float selPrv = isCoherent ? ((useM ? cleanPrvM : 0.0) + (useH ? cleanPrvH : 0.0)) : 0.0;
+    float selFloor = (useM ? TD_MID_TEX_FLOOR : 0.0) + (useH ? TD_FINE_TEX_FLOOR : 0.0);
 
     // Strictly monotonic staircase step estimate (zero bogus E_H/E_M band-ratio dzStep).
     float stepEst = (td_qe_stair_cnt[0] > 0.5) ? (td_qe_stair_sum[0] / td_qe_stair_cnt[0]) : 0.0;
 
     int flags = 0;
-    if (cleanCur > TD_ACT_TEX_FLOOR)
+    if (cleanCurAll > TD_ACT_TEX_FLOOR)
         flags |= 2;
-    if (hasPrev && mvTrusted && !focusFlagged && isCoherent && cleanCur > TD_ACT_TEX_FLOOR && cleanPrv > TD_ACT_TEX_FLOOR)
+    if (hasPrev && mvTrusted && !focusFlagged && isCoherent && selCur > selFloor && selPrv > selFloor)
         flags |= 1;
-    imageStore(quality_cells, cell, vec4(cleanCur, cleanPrv, stepEst, float(flags)));
+    imageStore(quality_cells, cell, vec4(selCur, selPrv, stepEst, float(flags)));
 }
 )GLSL";
 

@@ -26,13 +26,16 @@
 #pragma once
 
 #include <VP-V/core/FallbackCatalog.h>
+#include <VP-V/core/hub/CurrentFrame.h>
 #include <VP-V/modules/repair/temporal_detail/products/TdProductContracts.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace TdProducts
@@ -79,8 +82,7 @@ namespace TdProducts
 		struct LiveSnapshotSlot
 		{
 			std::mutex mutex;
-			bool published = false;
-			Snapshot snapshot{};
+			std::vector<std::pair<const void*, Snapshot>> entries;
 		};
 
 		inline LiveSnapshotSlot& GlobalLiveSnapshotSlot()
@@ -90,30 +92,79 @@ namespace TdProducts
 		}
 	}
 
-	inline void PublishLiveSnapshot(const Snapshot& snapshot)
+	inline void PublishLiveSnapshotForHost(const void* host, const Snapshot& snapshot)
 	{
 		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
 		std::lock_guard<std::mutex> lock(slot.mutex);
-		slot.snapshot = snapshot;
-		slot.published = true;
+		for (auto& kv : slot.entries)
+		{
+			if (kv.first == host)
+			{
+				kv.second = snapshot;
+				return;
+			}
+		}
+		slot.entries.emplace_back(host, snapshot);
+	}
+
+	inline void ClearLiveSnapshotForHost(const void* host)
+	{
+		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
+		std::lock_guard<std::mutex> lock(slot.mutex);
+		size_t i = 0;
+		while (i < slot.entries.size())
+		{
+			if (slot.entries[i].first == host)
+				slot.entries.erase(slot.entries.begin() + static_cast<std::ptrdiff_t>(i));
+			else
+				++i;
+		}
+	}
+
+	inline void PublishLiveSnapshot(const Snapshot& snapshot)
+	{
+		PublishLiveSnapshotForHost(nullptr, snapshot);
 	}
 
 	inline void ClearLiveSnapshot()
 	{
 		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
 		std::lock_guard<std::mutex> lock(slot.mutex);
-		slot.snapshot = Snapshot{};
-		slot.published = false;
+		slot.entries.clear();
 	}
 
 	inline bool TryGetLiveSnapshot(Snapshot& out)
 	{
 		Detail::LiveSnapshotSlot& slot = Detail::GlobalLiveSnapshotSlot();
 		std::lock_guard<std::mutex> lock(slot.mutex);
-		if (!slot.published)
+		if (slot.entries.empty())
 			return false;
-		out = slot.snapshot;
-		return true;
+		const Vpv::Hub::CurrentFrame cf = Vpv::Hub::ThisThreadFrame();
+		if (cf.host != nullptr)
+		{
+			for (const auto& kv : slot.entries)
+			{
+				if (kv.first == cf.host)
+				{
+					out = kv.second;
+					return true;
+				}
+			}
+		}
+		for (const auto& kv : slot.entries)
+		{
+			if (kv.first == nullptr)
+			{
+				out = kv.second;
+				return true;
+			}
+		}
+		if (slot.entries.size() == 1u)
+		{
+			out = slot.entries[0].second;
+			return true;
+		}
+		return false;
 	}
 
 	inline void RemoveRequestingHost()

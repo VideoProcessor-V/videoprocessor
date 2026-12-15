@@ -55,6 +55,7 @@ namespace TdV2
 		if (yOut == nullptr || yIn == nullptr || yOut->params.w != yIn->params.w || yOut->params.h != yIn->params.h)
 			return false;
 		ioFrame.planes[0].texture = yOut;
+		AnchorOutputFrameBitEncoding(yIn, ioFrame.repr.bits);
 		if (lastMainOutPlanes_ >= ioFrame.num_planes)
 		{
 			for (int p = 1; p < ioFrame.num_planes && p < 3; ++p)
@@ -148,6 +149,40 @@ namespace TdV2
 		return effective;
 	}
 
+	void TdHostConnection::UpdateSnapshotHostKey(const void* nextHost)
+	{
+		snapshotHostKey_ = nextHost;
+		const void* curKey = CurrentSnapshotHostKey();
+		if (lastPublishedSnapshotKey_ != nullptr && lastPublishedSnapshotKey_ != curKey)
+		{
+			TdProducts::ClearLiveSnapshotForHost(lastPublishedSnapshotKey_);
+			lastPublishedSnapshotKey_ = nullptr;
+		}
+	}
+
+	void TdHostConnection::PublishHostLiveSnapshot(const TdProducts::Snapshot& snap)
+	{
+		const void* curKey = CurrentSnapshotHostKey();
+		if (lastPublishedSnapshotKey_ != nullptr && lastPublishedSnapshotKey_ != curKey)
+			TdProducts::ClearLiveSnapshotForHost(lastPublishedSnapshotKey_);
+		TdProducts::PublishLiveSnapshotForHost(curKey, snap);
+		lastPublishedSnapshotKey_ = curKey;
+	}
+
+	void TdHostConnection::ClearPublishedLiveSnapshots()
+	{
+		const void* selfKey = static_cast<const void*>(this);
+		if (lastPublishedSnapshotKey_ != nullptr)
+			TdProducts::ClearLiveSnapshotForHost(lastPublishedSnapshotKey_);
+		if (snapshotHostKey_ != nullptr && snapshotHostKey_ != lastPublishedSnapshotKey_)
+			TdProducts::ClearLiveSnapshotForHost(snapshotHostKey_);
+		if (declaredHost_ != nullptr && declaredHost_ != lastPublishedSnapshotKey_ && declaredHost_ != snapshotHostKey_)
+			TdProducts::ClearLiveSnapshotForHost(declaredHost_);
+		if (selfKey != lastPublishedSnapshotKey_ && selfKey != snapshotHostKey_ && selfKey != declaredHost_)
+			TdProducts::ClearLiveSnapshotForHost(selfKey);
+		lastPublishedSnapshotKey_ = nullptr;
+	}
+
 	void TdHostConnection::Withdraw()
 	{
 		UnregisterSpareWork();
@@ -160,6 +195,12 @@ namespace TdV2
 			demand->ClearExternalDemand(declaredHost_, this);
 		}
 		declaredHost_ = nullptr;
+		const void* postKey = CurrentSnapshotHostKey();
+		if (lastPublishedSnapshotKey_ != nullptr && lastPublishedSnapshotKey_ != postKey)
+		{
+			TdProducts::ClearLiveSnapshotForHost(lastPublishedSnapshotKey_);
+			lastPublishedSnapshotKey_ = nullptr;
+		}
 		declaredDemand_ = nullptr;
 		declaredProducts_ = nullptr;
 		faceDeclared_ = false;
@@ -209,6 +250,7 @@ namespace TdV2
 	{
 		if (gpu_)
 			gpu_->ForgetHistory(gpu_->ownerGpu);
+		lastSourceHz_ = kDefaultSourceHz;
 		liveSpareShortfall_ = false;
 		liveFarthestMissing_ = false;
 		hasMainHistorySeq_ = false;
@@ -219,7 +261,10 @@ namespace TdV2
 	void TdHostConnection::Release(pl_gpu gpu)
 	{
 		omitChromaArenaForTest_ = false;
+		lastSourceHz_ = kDefaultSourceHz;
 		ReleaseGpu(gpu);
+		ClearPublishedLiveSnapshots();
+		snapshotHostKey_ = nullptr;
 		if (!active_.load() && declaredHost_ == nullptr)
 			return;
 		Withdraw();
@@ -336,7 +381,6 @@ namespace TdV2
 		mix(static_cast<uint64_t>(horizonDecision_.level));
 		mix(static_cast<uint64_t>(horizonDecision_.activeLeadE));
 		mix(static_cast<uint64_t>(horizonDecision_.backwardOnly ? 1u : 0u));
-		mix(input_.seq);
 		mix(static_cast<uint64_t>(lastConfig_.preset));
 		mix(static_cast<uint64_t>(lastConfig_.residualMode));
 		mix(static_cast<uint64_t>(lastConfig_.estimator));
@@ -377,6 +421,7 @@ namespace TdV2
 
 	void TdHostConnection::EnsureDemand(const Frame& f, Vpv::Skeleton::IExternalDemand* demand, bool faceWanted, uint16_t requestedAhead)
 	{
+		UpdateSnapshotHostKey(f.host);
 		if (demand == nullptr || f.host == nullptr)
 		{
 			aheadDeclared_ = requestedAhead;
@@ -413,6 +458,7 @@ namespace TdV2
 			f.host, this, consumers, std::vector<VpSkeleton::ProductId>(),
 			std::string("temporal detail"), requestedAhead, "temporal detail");
 		declaredHost_ = f.host;
+		UpdateSnapshotHostKey(f.host);
 		declaredDemand_ = demand;
 		demandInjected_ = f.demand != nullptr;
 		faceDeclared_ = faceWanted;
@@ -440,6 +486,7 @@ namespace TdV2
 		PopulateFrameInputForSeq(
 			f, f.seq, products, faceWanted, &standIns_, input_,
 			&fastObjProtectedCells, &focusNote, &faceNote, &codingValid, &view, &causal);
+		input_.sceneCut = f.sceneCut;
 
 		LiveTdProductInputs in;
 		in.settings = rs;
@@ -455,7 +502,7 @@ namespace TdV2
 		lastProductInputs_ = in;
 		snapshot_ = BuildLiveTdProductSnapshot(in);
 		if (snapshot_.engineRequested)
-			TdProducts::PublishLiveSnapshot(snapshot_.snapshot);
+			PublishHostLiveSnapshot(snapshot_.snapshot);
 
 		const VpSkeleton::Admission::LatencyMode effLatencyMode =
 			(f.latencyMode != VpSkeleton::Admission::LatencyMode::Standard)
@@ -555,6 +602,8 @@ namespace TdV2
 		const bool faceWanted = demand != nullptr && f.host != nullptr && demand->FaceMaskWantedOf(f.host);
 		if (!active_.exchange(true))
 			TdProducts::AddRequestingHost();
+		UpdateSnapshotHostKey(f.host);
+		input_.sceneCut = f.sceneCut;
 		++renderFrameGen_;
 		const double rx = (std::isfinite(f.rebaseFactorX) && f.rebaseFactorX > 0.0) ? f.rebaseFactorX : 1.0;
 		const double ry = (std::isfinite(f.rebaseFactorY) && f.rebaseFactorY > 0.0) ? f.rebaseFactorY : 1.0;

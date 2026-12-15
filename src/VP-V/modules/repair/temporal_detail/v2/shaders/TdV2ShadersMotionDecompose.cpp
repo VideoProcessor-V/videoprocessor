@@ -421,6 +421,7 @@ imageStore(motion_gate, gid, vec4(gateL, gateMH, mgZEnc, gateH));
 	// Outputs: warped_val (w x h R32F), ref_flags_out (w x h R16, bits [3*k .. 3*k+2]: 1=valid, 2=borderBilin, 4=nonFinite).
 	// Note: cur_clean is fetched ONLY on slow paths (bar pixel, non-finite MV, or non-finite ref tap).
 	extern const char* const kPass1WarpHeader = R"GLSL(
+#if TD_CELL_PX == 16
 shared float td_sh_w[24][25];
 shared uint td_sh_any_bad;
 shared float td_sh_mvx[9];
@@ -428,6 +429,7 @@ shared float td_sh_mvy[9];
 shared uint td_sh_mvok[9];
 shared int td_sh_tbase[4];
 shared uint td_sh_lds_flags;
+#endif
 
 float td_fetch_cur_fallback(ivec2 gq)
 {
@@ -448,7 +450,7 @@ float td_fetch_active_safe(ivec2 qLocal, ivec4 activeRect, out bool isBad)
     }
     isBad = false;
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-    return rawV * u_ref_code_scale;
+    return td_unpack_bridge_code(rawV, u_ref_code_scale);
 #else
     return rawV;
 #endif
@@ -595,6 +597,9 @@ if (!validRect || (baseX + 15 < ax0) || (baseX >= ax1) || (baseY + 15 < ay0) || 
 
 // Workgroup-uniform 24x24 LDS tile fill + 3x3 cell MV cache for canonical TD_CELL_PX == 16 (supports BOTH nearest & smooth warp!).
 // Disabled on Camera cells when P7 per-pixel homography is active so zooms/rotations/perspective have zero 16-px tile seams.
+bool useH = (u_use_homography > 0.5);
+bool smoothWarp = (u_enable_smooth_warp > 0.5);
+#if TD_CELL_PX == 16
 int tid = loc.y * 16 + loc.x;
 int wgCx = min(TD_CW - 1, wg.x);
 int wgCy = min(TD_CH - 1, wg.y);
@@ -602,9 +607,7 @@ vec2 wgMv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + wgCx, wgCy), 0).xy
 vec2 wgMeta = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + wgCx, wgCy), 0).xy;
 int wgCls = int(round(wgMeta.x));
 bool wgValid = (wgMeta.y >= 0.5);
-bool useH = (u_use_homography > 0.5);
-bool smoothWarp = (u_enable_smooth_warp > 0.5);
-bool canSmoothLds = smoothWarp && (!useH || wgCls != TD_CLS_CAMERA) && (TD_CELL_PX == 16) && validRect;
+bool canSmoothLds = smoothWarp && (!useH || wgCls != TD_CLS_CAMERA) && validRect;
 
 if (canSmoothLds && tid < 9)
 {
@@ -675,7 +678,7 @@ if (tid == 0)
                 ldsFl |= 2u;
         }
     }
-    else if ((!smoothWarp) && (!useH || wgCls != TD_CLS_CAMERA) && (TD_CELL_PX == 16) && validRect && wgValid &&
+    else if ((!smoothWarp) && (!useH || wgCls != TD_CLS_CAMERA) && validRect && wgValid &&
              (!td_is_bad(wgMv.x)) && (!td_is_bad(wgMv.y)) &&
              (abs(wgMv.x) <= float(TD_W)) && (abs(wgMv.y) <= float(TD_H)))
     {
@@ -733,6 +736,7 @@ memoryBarrierShared();
 barrier();
 
 bool ldsClean = useLds && (td_sh_any_bad == 0u);
+#endif
 
 if (p.x >= TD_W || p.y >= TD_H)
     return;
@@ -751,24 +755,28 @@ if (!validRect || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 )GLSL";
 
 	extern const char* const kPass1WarpAndGatePart2 = R"GLSL(
+#if TD_CELL_PX == 16
+int cellCx = wgCx;
+int cellCy = wgCy;
 vec2 mv = wgMv;
 int mvCls = wgCls;
 bool mvValid = wgValid;
-if (TD_CELL_PX != 16)
-{
-    int cx = min(TD_CW - 1, p.x / TD_CELL_PX);
-    int cy = min(TD_CH - 1, p.y / TD_CELL_PX);
-    mv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + cx, cy), 0).xy;
-    vec2 pm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + cx, cy), 0).xy;
-    mvCls = int(round(pm.x));
-    mvValid = (pm.y >= 0.5);
-}
+#else
+int cellCx = min(TD_CW - 1, p.x / TD_CELL_PX);
+int cellCy = min(TD_CH - 1, p.y / TD_CELL_PX);
+vec2 mv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + cellCx, cellCy), 0).xy;
+vec2 pm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + cellCx, cellCy), 0).xy;
+int mvCls = int(round(pm.x));
+bool mvValid = (pm.y >= 0.5);
+#endif
 
 // Detect non-finite pixels at `p` in ref_clean even if motion shifts away from `p` (zero-cost when ldsClean covers p).
 int extraBad = 0;
 int plx = p.x - ax0;
 int ply = p.y - ay0;
+#if TD_CELL_PX == 16
 if (!(ldsClean && plx >= tileBaseX && plx < tileBaseX + tileW && ply >= tileBaseY && ply < tileBaseY + tileH))
+#endif
 {
     float selfRef = texelFetch(ref_clean, p, 0).x;
     extraBad = td_is_bad(selfRef) ? 4 : 0;
@@ -806,7 +814,7 @@ if (useH && mvCls == TD_CLS_CAMERA)
         imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
         return;
     }
-    vec2 camRes = td_cam_subblock_res(mv, wgCx, wgCy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
+    vec2 camRes = td_cam_subblock_res(mv, cellCx, cellCy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
     sLocal = vec2((hsx + camRes.x) - float(ax0), (hsy + camRes.y) - float(ay0));
 }
 else
@@ -822,7 +830,11 @@ else
         return;
     }
     vec2 effMv = mv;
+#if TD_CELL_PX == 16
     if (smoothWarp && !allSameMv)
+#else
+    if (smoothWarp)
+#endif
     {
         float gx = (float(p.x) + 0.5) / float(TD_CELL_PX) - 0.5;
         float gy = (float(p.y) + 0.5) / float(TD_CELL_PX) - 0.5;
@@ -838,6 +850,7 @@ else
         float w11 = tx * ty;
         float wSum = 0.0;
         vec2 accMv = vec2(0.0);
+#if TD_CELL_PX == 16
         if (canSmoothLds)
         {
             int l00 = (y0 - wgCy + 1) * 3 + (x0 - wgCx + 1);
@@ -850,6 +863,7 @@ else
             if (td_sh_mvok[l11] != 0u) { wSum += w11; accMv += w11 * vec2(td_sh_mvx[l11], td_sh_mvy[l11]); }
         }
         else
+#endif
         {
             ivec2 tc00 = ivec2(motionSlot * TD_CW + x0, y0);
             if (texelFetch(motion_meta, tc00, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc00, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w00; accMv += w00 * qv; } }
@@ -868,44 +882,42 @@ else
 float outVal = 0.0;
 int outFlags = 0;
 
-bool ldsBicubicOk = false;
-ivec2 ldsI0 = ivec2(0);
-int ldsRx = 0;
-int ldsRy = 0;
+bool ldsHit = false;
+#if TD_CELL_PX == 16
 #if !(defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP)
 if (ldsClean &&
     sLocal.x >= 1.0 && sLocal.y >= 1.0 &&
     sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0)
 {
-    ldsI0 = ivec2(floor(sLocal));
-    ldsRx = (ldsI0.x - 1) - tileBaseX;
-    ldsRy = (ldsI0.y - 1) - tileBaseY;
-    ldsBicubicOk = (ldsRx >= 0 && ldsRx + 3 < tileW && ldsRy >= 0 && ldsRy + 3 < tileH);
+    ivec2 ldsI0 = ivec2(floor(sLocal));
+    int ldsRx = (ldsI0.x - 1) - tileBaseX;
+    int ldsRy = (ldsI0.y - 1) - tileBaseY;
+    if (ldsRx >= 0 && ldsRx + 3 < tileW && ldsRy >= 0 && ldsRy + 3 < tileH)
+    {
+        vec4 wx = td_cubic_weights(sLocal.x - float(ldsI0.x));
+        vec4 wy = td_cubic_weights(sLocal.y - float(ldsI0.y));
+        float r0 = wx.x * td_sh_w[ldsRy    ][ldsRx] + wx.y * td_sh_w[ldsRy    ][ldsRx + 1] + wx.z * td_sh_w[ldsRy    ][ldsRx + 2] + wx.w * td_sh_w[ldsRy    ][ldsRx + 3];
+        float r1 = wx.x * td_sh_w[ldsRy + 1][ldsRx] + wx.y * td_sh_w[ldsRy + 1][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 1][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 1][ldsRx + 3];
+        float r2 = wx.x * td_sh_w[ldsRy + 2][ldsRx] + wx.y * td_sh_w[ldsRy + 2][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 2][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 2][ldsRx + 3];
+        float r3 = wx.x * td_sh_w[ldsRy + 3][ldsRx] + wx.y * td_sh_w[ldsRy + 3][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 3][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 3][ldsRx + 3];
+        float acc = wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3;
+        if (td_is_bad(acc))
+        {
+            outVal = td_fetch_cur_fallback(p);
+            outFlags = 4;
+        }
+        else
+        {
+            outVal = acc;
+            outFlags = 1;
+        }
+        ldsHit = true;
+    }
 }
 #endif
-if (ldsBicubicOk)
-{
-    vec4 wx = td_cubic_weights(sLocal.x - float(ldsI0.x));
-    vec4 wy = td_cubic_weights(sLocal.y - float(ldsI0.y));
-    float r0 = wx.x * td_sh_w[ldsRy    ][ldsRx] + wx.y * td_sh_w[ldsRy    ][ldsRx + 1] + wx.z * td_sh_w[ldsRy    ][ldsRx + 2] + wx.w * td_sh_w[ldsRy    ][ldsRx + 3];
-    float r1 = wx.x * td_sh_w[ldsRy + 1][ldsRx] + wx.y * td_sh_w[ldsRy + 1][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 1][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 1][ldsRx + 3];
-    float r2 = wx.x * td_sh_w[ldsRy + 2][ldsRx] + wx.y * td_sh_w[ldsRy + 2][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 2][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 2][ldsRx + 3];
-    float r3 = wx.x * td_sh_w[ldsRy + 3][ldsRx] + wx.y * td_sh_w[ldsRy + 3][ldsRx + 1] + wx.z * td_sh_w[ldsRy + 3][ldsRx + 2] + wx.w * td_sh_w[ldsRy + 3][ldsRx + 3];
-    float acc = wy.x * r0 + wy.y * r1 + wy.z * r2 + wy.w * r3;
-    if (td_is_bad(acc))
-    {
-        outVal = td_fetch_cur_fallback(p);
-        outFlags = 4;
-    }
-    else
-    {
-        outVal = acc;
-        outFlags = 1;
-    }
-}
-else if (ldsClean &&
-         sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
-         sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
+if (!ldsHit && ldsClean &&
+    sLocal.x >= 0.0 && sLocal.y >= 0.0 &&
+    sLocal.x <= float(sz.x - 1) && sLocal.y <= float(sz.y - 1))
 {
     vec2 cl = clamp(sLocal, vec2(0.0), vec2(float(sz.x - 1), float(sz.y - 1)));
     ivec2 i0 = ivec2(floor(cl));
@@ -936,18 +948,15 @@ else if (ldsClean &&
             outVal = bVal;
             outFlags = bBit | 1;
         }
-    }
-    else
-    {
-        td_sample_bicubic_active_direct(sLocal, activeRect, p, outVal, outFlags);
+        ldsHit = true;
     }
 }
-else
+#endif
+if (!ldsHit)
 {
     td_sample_bicubic_active_direct(sLocal, activeRect, p, outVal, outFlags);
 }
 
-outFlags = outFlags | extraBad;
 uint newPacked = td_pack_ref_flags(prevPacked, refIdx, outFlags);
 if (extraBad != 0)
     newPacked |= 512u; // Bit 9: ref_clean itself is non-finite at pixel p (for unique-cell nonFiniteCells parity)
@@ -969,9 +978,10 @@ imageStore(ref_flags_out, p, vec4(float(newPacked) / 65535.0, 0.0, 0.0, 0.0));
 	// Dispatch: ceil(TD_W / 16) x ceil(TD_H / 16), group 16x16. LDS: 7,408 B <= 8,192 B (max occupancy on GA107).
 	// Eliminates warpedVal DRAM write+read and -K full-4K p1_cur_fine_down dispatches; L1 fallback when MV > +-2.5 px.
 	extern const char* const kPass1WarpFineDownHeader = R"GLSL(
-shared float td_wfd_raw[30][31];
 shared float td_wfd_w[16 + 2 * TD_RAD_FINE][16 + 2 * TD_RAD_FINE + 1];
 shared float td_wfd_h[16 + 2 * TD_RAD_FINE][17];
+#if TD_CELL_PX == 16
+shared float td_wfd_raw[30][31];
 shared uint td_wfd_any_bad;
 shared float td_wfd_mvx[9];
 shared float td_wfd_mvy[9];
@@ -979,6 +989,7 @@ shared uint td_wfd_mvok[9];
 shared int td_wfd_mvcls[9];
 shared int td_wfd_tbase[4];
 shared uint td_wfd_lds_flags;
+#endif
 
 float td_wfd_fetch_cur_fallback(ivec2 gq)
 {
@@ -999,7 +1010,7 @@ float td_wfd_fetch_active_safe(ivec2 qLocal, ivec4 activeRect, out bool isBad)
     }
     isBad = false;
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-    return rawV * u_ref_code_scale;
+    return td_unpack_bridge_code(rawV, u_ref_code_scale);
 #else
     return rawV;
 #endif
@@ -1163,9 +1174,11 @@ if (!validRect || (baseX + 15 < ax0) || (baseX >= ax1) || (baseY + 15 < ay0) || 
 }
 #endif
 
+ivec2 sz = activeRect.zw - activeRect.xy;
+#if TD_CELL_PX == 16
 int wgCx = min(TD_CW - 1, wgX);
 int wgCy = min(TD_CH - 1, wgY);
-bool canCache3x3 = (TD_CELL_PX == 16) && validRect;
+bool canCache3x3 = validRect;
 if (canCache3x3 && tid < 9)
 {
     int ddy = (tid / 3) - 1;
@@ -1297,7 +1310,6 @@ int tileBaseX = td_wfd_tbase[0];
 int tileBaseY = td_wfd_tbase[1];
 int tileW = td_wfd_tbase[2];
 int tileH = td_wfd_tbase[3];
-ivec2 sz = activeRect.zw - activeRect.xy;
 if (useLds)
 {
     int rawN = tileW * tileH;
@@ -1315,7 +1327,7 @@ if (useLds)
         else
         {
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-            td_wfd_raw[ry][rx] = rawV * u_ref_code_scale;
+            td_wfd_raw[ry][rx] = td_unpack_bridge_code(rawV, u_ref_code_scale);
 #else
             td_wfd_raw[ry][rx] = rawV;
 #endif
@@ -1327,11 +1339,13 @@ barrier();
 
 bool ldsClean = useLds && (td_wfd_any_bad == 0u);
 bool fastUniformLds = ldsClean && ((ldsFlags & 4u) != 0u);
+#endif
 int tileDim = 16 + 2 * TD_RAD_FINE;
 int tileN = tileDim * tileDim;
 )GLSL";
 
 	static const char* const kPass1WarpFineDownPart1b = R"GLSL(
+#if TD_CELL_PX == 16
 if (fastUniformLds)
 {
     // Workgroup-uniform interior LDS fast path: uniform fractional weights + unrolled 2-step fill (zero branches/loop!).
@@ -1386,10 +1400,16 @@ if (fastUniformLds)
     }
 #endif
     uint prevP = flagsClear ? 0u : uint(round(texelFetch(ref_flags_in, p, 0).x * 65535.0));
+    int selfRx = (p.x - ax0) - tileBaseX;
+    int selfRy = (p.y - ay0) - tileBaseY;
+    int extraBadF = (!(selfRx >= 0 && selfRx < tileW && selfRy >= 0 && selfRy < tileH) &&
+                     td_is_bad(texelFetch(ref_clean, p, 0).x)) ? 4 : 0;
     uint np = td_pack_ref_flags(prevP, refIdx, 1);
+    if (extraBadF != 0) np |= 512u;
     imageStore(ref_flags_out, p, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
 }
 else
+#endif
 for (int idx = tid; idx < tileN; idx += 256)
 {
     int ty = idx / tileDim;
@@ -1418,6 +1438,7 @@ for (int idx = tid; idx < tileN; idx += 256)
         int spCy = min(TD_CH - 1, sp.y / TD_CELL_PX);
         vec2 mv = vec2(0.0);
         int mvCls = 0;
+#if TD_CELL_PX == 16
         if (canCache3x3 && spCx >= wgCx - 1 && spCx <= wgCx + 1 && spCy >= wgCy - 1 && spCy <= wgCy + 1)
         {
             int ci = (spCy - wgCy + 1) * 3 + (spCx - wgCx + 1);
@@ -1428,6 +1449,7 @@ for (int idx = tid; idx < tileN; idx += 256)
             mvCls = td_wfd_mvcls[ci];
         }
         else
+#endif
         {
             mv = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + spCx, spCy), 0).xy;
             vec2 pm = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + spCx, spCy), 0).xy;
@@ -1438,12 +1460,18 @@ for (int idx = tid; idx < tileN; idx += 256)
 
         int plx = sp.x - ax0;
         int ply = sp.y - ay0;
+#if TD_CELL_PX == 16
         if (innerInActive && !(ldsClean && plx >= tileBaseX && plx < tileBaseX + tileW && ply >= tileBaseY && ply < tileBaseY + tileH))
+#else
+        if (innerInActive)
+#endif
         {
             float selfRef = texelFetch(ref_clean, qp, 0).x;
             extraBad = td_is_bad(selfRef) ? 4 : 0;
         }
 
+        bool needDirect = false;
+        vec2 directSLocal = vec2(0.0);
         if (!mvValid)
         {
             outVal = td_wfd_fetch_cur_fallback(sp);
@@ -1468,8 +1496,8 @@ for (int idx = tid; idx < tileN; idx += 256)
             else
             {
                 vec2 camRes = td_cam_subblock_res(mv, spCx, spCy, u_h0, u_h1, u_h2, u_h3, u_h4, u_h5, u_h6, u_h7, u_h8);
-                vec2 sLocal = vec2((hsx + camRes.x) - float(ax0), (hsy + camRes.y) - float(ay0));
-                td_wfd_sample_direct(sLocal, activeRect, sp, outVal, outFlags);
+                directSLocal = vec2((hsx + camRes.x) - float(ax0), (hsy + camRes.y) - float(ay0));
+                needDirect = true;
             }
         }
         else if (mvBad)
@@ -1480,7 +1508,11 @@ for (int idx = tid; idx < tileN; idx += 256)
         else
         {
             vec2 effMv = mv;
+#if TD_CELL_PX == 16
             if (smoothWarp && !allSameMv)
+#else
+            if (smoothWarp)
+#endif
             {
                 float gxM = (float(sp.x) + 0.5) / float(TD_CELL_PX) - 0.5;
                 float gyM = (float(sp.y) + 0.5) / float(TD_CELL_PX) - 0.5;
@@ -1496,6 +1528,7 @@ for (int idx = tid; idx < tileN; idx += 256)
                 float w11 = fx * fy;
                 float wSum = 0.0;
                 vec2 accMv = vec2(0.0);
+#if TD_CELL_PX == 16
                 if (canCache3x3 && x0 >= wgCx - 1 && x1 <= wgCx + 1 && y0 >= wgCy - 1 && y1 <= wgCy + 1)
                 {
                     int l00 = (y0 - wgCy + 1) * 3 + (x0 - wgCx + 1);
@@ -1508,6 +1541,7 @@ for (int idx = tid; idx < tileN; idx += 256)
                     if ((td_wfd_mvok[l11] & 3u) == 3u) { wSum += w11; accMv += w11 * vec2(td_wfd_mvx[l11], td_wfd_mvy[l11]); }
                 }
                 else
+#endif
                 {
                     ivec2 tc00 = ivec2(motionSlot * TD_CW + x0, y0);
                     if (texelFetch(motion_meta, tc00, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc00, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w00; accMv += w00 * qv; } }
@@ -1523,6 +1557,7 @@ for (int idx = tid; idx < tileN; idx += 256)
             }
             vec2 sLocal = vec2(float(plx), float(ply)) + effMv;
             bool ldsHit = false;
+#if TD_CELL_PX == 16
 #if !(defined(TD_BILINEAR_WARP) && TD_BILINEAR_WARP)
             if (ldsClean && sLocal.x >= 1.0 && sLocal.y >= 1.0 &&
                 sLocal.x < float(sz.x) - 2.0 && sLocal.y < float(sz.y) - 2.0)
@@ -1572,9 +1607,15 @@ for (int idx = tid; idx < tileN; idx += 256)
                     ldsHit = true;
                 }
             }
+#endif
             if (!ldsHit)
-                td_wfd_sample_direct(sLocal, activeRect, sp, outVal, outFlags);
+            {
+                directSLocal = sLocal;
+                needDirect = true;
+            }
         }
+        if (needDirect)
+            td_wfd_sample_direct(directSLocal, activeRect, sp, outVal, outFlags);
     }
 
     td_wfd_w[ty][tx] = td_is_bad(outVal) ? 0.0 : outVal;
@@ -1603,7 +1644,7 @@ for (int idx = tid; idx < tileN; idx += 256)
         }
         else
         {
-            np = td_pack_ref_flags(prevP, refIdx, outFlags | extraBad);
+            np = td_pack_ref_flags(prevP, refIdx, outFlags);
             if (extraBad != 0) np |= 512u;
         }
         imageStore(ref_flags_out, qp, vec4(float(np) / 65535.0, 0.0, 0.0, 0.0));
@@ -2874,8 +2915,6 @@ if (inBounds)
 }
 imageStore(dst_bands_full, p, outFull);
 #endif
-if (mValid && selfBad)
-    pxFl |= 4;
 uint np = td_pack_ref_flags(prevPacked, refIdx, pxFl);
 if (nonFiniteFlag)
     np |= 512u;

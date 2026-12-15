@@ -214,8 +214,12 @@ namespace Gpu
 		// Optional grain-free clean chroma texture (cW x cH or dW x dH RG32F/RG16; null => uses receivedTex).
 		pl_tex cleanUvTex = nullptr;
 		bool hasCleanSplit = false;
-		// F2 Native 16-bit Stage-4 bridge scale (1.0 for code-domain RG32F; 1/nativeCuC for RG16 UNORM UV inputs).
+		// F2 Native 16-bit Stage-4 bridge scale (1.0 for code-domain RG32F; affine Native16BridgeCodeScale for P10c RG16 clean/refs).
 		double inputCodeScale = 1.0;
+		// PROD-03: true => (v - TD_NATIVE16_ZERO_NORM) * inputCodeScale; false => pure v * inputCodeScale.
+		bool inputCodeAffine = true;
+		// PROD-03: <=0 inherits inputCodeScale; >0 => lossless pure v * receivedInputCodeScale on receivedTex.
+		double receivedInputCodeScale = 0.0;
 
 		ChromaGpuRefInput prevPeak;
 		ChromaGpuRefInput nextPeak;
@@ -413,7 +417,16 @@ namespace Gpu
 		TdV2ChromaGpuEngine(const TdV2ChromaGpuEngine&) = delete;
 		TdV2ChromaGpuEngine& operator=(const TdV2ChromaGpuEngine&) = delete;
 
-		void SetConfig(const Config& cfg) { cfg_ = cfg; if (!cfg_.IsEnabled()) Reset(); }
+		void SetConfig(const Config& cfg)
+		{
+			const Config prev = cfg_;
+			cfg_ = cfg;
+			if (!cfg_.IsEnabled() || cfg.sourceBits != prev.sourceBits ||
+			    cfg.cellPx != prev.cellPx || cfg.preset != prev.preset)
+			{
+				Reset();
+			}
+		}
 		const Config& GetConfig() const { return cfg_; }
 		void Reset();
 		bool HasChromaAnchor() const { return hasChromaAnchor_; }
@@ -619,6 +632,8 @@ namespace Gpu
 		pl_tex chCounterSummaryAsyncTex_ = nullptr;
 		int chCounterSummarySlot_ = 0;
 		bool chCounterSummaryPrimed_ = false;
+		bool chCounterSummaryHasUnread_ = false;
+		bool chSlotHasVetoCount_[2] = { false, false };
 		pl_tex ebPriorTex_ = nullptr;
 		pl_tex ebPriorRawTex_ = nullptr;
 		pl_tex chEbHistTex_[2] = {};
@@ -631,6 +646,7 @@ namespace Gpu
 		pl_tex chProjIrTex_ = nullptr;
 		pl_tex chRefEnergyTex_ = nullptr;
 		pl_tex inLumaCellWeightsTex_ = nullptr;
+		pl_tex inLumaCellDiagCTex_ = nullptr;
 		pl_tex chFocusMapTex_ = nullptr;
 		pl_tex inLumaFocusMapTex_ = nullptr;
 		pl_tex inP11FocusTex_ = nullptr;
@@ -654,13 +670,16 @@ namespace Gpu
 			int dSubX = 0;
 			int dSubY = 0;
 			bool useInCodeScale = false;
+			bool useInCodeAffine = true;
+			bool useRecCodeScale = false;
 
 			bool operator==(const ChromaEarlyHeaderKey& o) const
 			{
 				return lumaW == o.lumaW && lumaH == o.lumaH && cw == o.cw && ch == o.ch &&
 				       cellPx == o.cellPx && cW == o.cW && cH == o.cH && dW == o.dW && dH == o.dH &&
 				       cSubX == o.cSubX && cSubY == o.cSubY && dSubX == o.dSubX && dSubY == o.dSubY &&
-				       useInCodeScale == o.useInCodeScale;
+				       useInCodeScale == o.useInCodeScale && useInCodeAffine == o.useInCodeAffine &&
+				       useRecCodeScale == o.useRecCodeScale;
 			}
 		};
 		struct ChromaEarlyHeaderCache
@@ -704,6 +723,8 @@ namespace Gpu
 			bool enableFocusMapBokehGate = false;
 			bool useChromaFocusMap = false;
 			bool useInCodeScale = false;
+			bool useInCodeAffine = true;
+			bool useRecCodeScale = false;
 
 			bool operator==(const ChromaCoreHeaderKey& o) const
 			{
@@ -719,7 +740,9 @@ namespace Gpu
 				       enableActiveCornerHuberRenorm == o.enableActiveCornerHuberRenorm &&
 				       enableFocusMapBokehGate == o.enableFocusMapBokehGate &&
 				       useChromaFocusMap == o.useChromaFocusMap &&
-				       useInCodeScale == o.useInCodeScale;
+				       useInCodeScale == o.useInCodeScale &&
+				       useInCodeAffine == o.useInCodeAffine &&
+				       useRecCodeScale == o.useRecCodeScale;
 			}
 		};
 		struct ChromaCoreHeaderCache
@@ -736,7 +759,7 @@ namespace Gpu
 			std::string chromaGeom;
 			std::string chOpt3Defines;
 			std::string chromaGeomCoreHdr;
-			std::array<std::string, 2> reduceHdr;
+			std::array<std::string, 4> reduceHdr;
 			std::string mgHdr;
 			std::string cBandHdrH;
 			std::string cBandHdrV;
@@ -774,8 +797,11 @@ namespace Gpu
 
 		A2ePriorHistory a2eHistoryCb_;
 		A2ePriorHistory a2eHistoryCr_;
-		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCbPerRef_;
-		std::array<A2ePriorHistory, kMaxChromaGpuRefs> a2eHistoryCrPerRef_;
+		static constexpr int kMaxGpuEbRoles = 4;
+		std::array<A2ePriorHistory, kMaxGpuEbRoles> a2eHistoryCbPerRef_;
+		std::array<A2ePriorHistory, kMaxGpuEbRoles> a2eHistoryCrPerRef_;
+		uint64_t lastSeq_ = 0;
+		bool hasLastSeq_ = false;
 
 		bool renderKeyArmed_ = false;
 		uint64_t armedRenderKey_ = UINT64_MAX;

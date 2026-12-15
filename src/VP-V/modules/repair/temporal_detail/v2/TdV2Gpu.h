@@ -181,7 +181,9 @@ namespace Gpu
 		pl_tex receivedYTex = nullptr;           // Required when enabled: w x h R32F (or R16 UNORM with inputCodeScale)
 		pl_tex cleanYTex = nullptr;              // Optional: w x h R32F/R16 grain-free clean (null => uses receivedYTex)
 		bool hasCleanSplit = false;              // True when cleanYTex is upstream P10g grain-free clean
-		double inputCodeScale = 1.0;             // Phase 2A (F2): 1.0 for FP32 codes; 1.0/codeUnit for native R16 UNORM bridge
+		double inputCodeScale = 1.0;             // Phase 2A (F2): 1.0 for FP32 codes; affine Native16BridgeCodeScale for R16 clean/refs
+		bool inputCodeAffine = true;             // PROD-03: true => (v - TD_NATIVE16_ZERO_NORM) * inputCodeScale; false => pure v * inputCodeScale
+		double receivedInputCodeScale = 0.0;     // PROD-03: <=0 inherits inputCodeScale; >0 => lossless pure v * receivedInputCodeScale on receivedYTex
 		double outputCodeScale = 1.0;            // Phase 2A (F2): 1.0 for FP32 codes; codeUnit for inline R16 UNORM output repack
 		ActiveRect activeRect;
 
@@ -563,7 +565,7 @@ namespace Gpu
 		// and EstimatedScratchVramBytes so VRAM accounting can NEVER drift from arena allocations).
 		std::vector<VpSkeleton::ArenaRequest> BuildArenaRequests(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool useNorm16Bands = false);
+			bool useNorm16Bands = false, bool needAnchorWarpedVal = false);
 	} // namespace Detail
 
 	// ---- Libplacebo Compute GPU Engine (Stage TD-S5 + TD-S5-OPT) ----
@@ -617,7 +619,7 @@ namespace Gpu
 		//   Preset::RealTime:  compact full-res FP32 RG32F (M,H) + half-res FP32 RG32F (L,D3) (SC-05; strictly FP32 per plan L60!).
 		static std::vector<VpSkeleton::ArenaRequest> ArenaRequests(
 			pl_gpu gpu, int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool useNorm16Bands = false);
+			bool useNorm16Bands = false, bool needAnchorWarpedVal = false);
 
 		// Config-aware ScratchArena requests (automatically selects SC-06 RG16 norm16 RealTime bands when enabled & sourceBits <= 12).
 		static std::vector<VpSkeleton::ArenaRequest> ArenaRequestsForConfig(
@@ -626,7 +628,7 @@ namespace Gpu
 		// Exact scratch-arena VRAM bytes derived directly from Detail::BuildArenaRequests (single source of truth — zero drift!).
 		static uint64_t EstimatedScratchVramBytes(
 			int w, int h, int cellPx = kCanonicalBlockPx, Preset preset = Preset::Reference,
-			bool useNorm16Bands = false);
+			bool useNorm16Bands = false, bool needAnchorWarpedVal = false);
 
 		static uint64_t EstimatedScratchVramBytesForConfig(int w, int h, const Config& cfg);
 
@@ -790,6 +792,8 @@ namespace Gpu
 			pl_tex curCleanTex = nullptr;
 			bool hasCleanSplit = false;
 			double inputCodeScale = 1.0;
+			bool inputCodeAffine = true;
+			double receivedInputCodeScale = 0.0;
 			double outputCodeScale = 1.0;
 			bool auto4k60LmOnlyActive = false;
 			pl_tex motionVecTex = nullptr;       // Optional pre-packed GPU motion (3*cw x ch, fixed slots 0/1/2)
@@ -969,7 +973,7 @@ namespace Gpu
 				if (s.valid && s.srcTex == srcTex && s.seq == seq &&
 				    s.w == w && s.h == h && s.sourceBits == effBits &&
 				    s.compact == compact && s.norm16 == wantNorm16 &&
-				    s.topSigma == effTopSigma &&
+				    std::fabs(s.topSigma - effTopSigma) <= 1e-6 &&
 				    (active.Empty() || (s.active.x0 == ar.x0 && s.active.y0 == ar.y0 &&
 				                        s.active.x1 == ar.x1 && s.active.y1 == ar.y1)))
 				{
@@ -1039,18 +1043,23 @@ namespace Gpu
 		bool PreviewCarrySlotHomography(
 			uint64_t seq, int w, int h, const ActiveRect& activeRect,
 			const Homography3x3& stepCameraHomography,
-			Homography3x3& outComposedH, int& outAgeFrames, bool& outMissingChain) const
+			Homography3x3& outComposedH, int& outAgeFrames, bool& outMissingChain,
+			bool isCutOrResync = false, double fadeKeep = 1.0) const
 		{
 			outComposedH = Homography3x3{};
 			outAgeFrames = 0;
 			outMissingChain = false;
-			if (!cfg_.IsEnabled() || seq == kInvalidBandRingSeq || seq < 1u)
+			if (!cfg_.IsEnabled() || isCutOrResync || !(std::isfinite(fadeKeep) && fadeKeep > 0.0) ||
+			    seq == kInvalidBandRingSeq || seq < 1u)
 				return false;
 			const int maxAncAge = cfg_.enableDpbDetailBankV2
 				? (cfg_.maxDpbBankAgeFrames > 0 ? cfg_.maxDpbBankAgeFrames : 4 * kContractBackRefs)
 				: (cfg_.maxAnchorAgeFrames > 0 ? cfg_.maxAnchorAgeFrames : kContractBackRefs);
 			if (!cfg_.enableAnchoredCarry || !hasAnchor_ || anchorCleanTex_ == nullptr ||
-			    anchorW_ != w || anchorH_ != h || anchorAgeFrames_ < 2 || anchorAgeFrames_ > maxAncAge)
+			    anchorW_ != w || anchorH_ != h || anchorAgeFrames_ < 2 || anchorAgeFrames_ > maxAncAge ||
+			    anchorSeq_ == kInvalidBandRingSeq || !hasLastSeq_ ||
+			    (lastSeq_ + 1u != seq) ||
+			    (anchorSeq_ + static_cast<uint64_t>(anchorAgeFrames_) != seq))
 			{
 				return false;
 			}
@@ -1098,7 +1107,8 @@ namespace Gpu
 			int sourceBits,
 			AlignedSharpnessSummary* outSharpness = nullptr,
 			double* outMeanGridFreeStep = nullptr,
-			StandInRegistry* standIns = nullptr);
+			StandInRegistry* standIns = nullptr,
+			float inputCodeScale = 1.0f);
 
 	private:
 		void DestroyPrivateScratch(pl_gpu gpu);
@@ -1114,6 +1124,8 @@ namespace Gpu
 		bool hasCarry_ = false;
 		int carryW_ = 0;
 		int carryH_ = 0;
+		int lastProcessedW_ = 0;
+		int lastProcessedH_ = 0;
 		uint64_t carrySeq_ = kInvalidBandRingSeq;
 		bool hasAnchor_ = false;
 		int anchorW_ = 0;
@@ -1233,6 +1245,7 @@ namespace Gpu
 		bool csumPrevReady_ = false;
 		double lastActiveCellFraction_ = -1.0;
 		pl_tex prevRoleStatsTex_[3] = {};
+		pl_tex prevRoleRefEnergyTex_[3] = {};
 		bool hasPrevRoleStats_[3] = {};
 		int prevRoleStatsCw_[3] = {};
 		int prevRoleStatsCh_[3] = {};
@@ -1260,12 +1273,15 @@ namespace Gpu
 			int ch = 0;
 			int cellPx = 0;
 			bool useInCodeScale = false;
+			bool useInCodeAffine = true;
+			bool useRecCodeScale = false;
 			bool useOutCodeScale = false;
 
 			bool operator==(const SeedHeaderKey& o) const
 			{
 				return w == o.w && h == o.h && cw == o.cw && ch == o.ch && cellPx == o.cellPx &&
-				       useInCodeScale == o.useInCodeScale && useOutCodeScale == o.useOutCodeScale;
+				       useInCodeScale == o.useInCodeScale && useInCodeAffine == o.useInCodeAffine &&
+				       useRecCodeScale == o.useRecCodeScale && useOutCodeScale == o.useOutCodeScale;
 			}
 		};
 		struct SeedHeaderCache
@@ -1273,6 +1289,7 @@ namespace Gpu
 			bool valid = false;
 			SeedHeaderKey key{};
 			std::string staticGeom;
+			std::string anchorSeedHdr;
 			std::array<std::string, 32> seedCopyHdr;
 
 			void Clear() { *this = SeedHeaderCache{}; }
@@ -1312,12 +1329,14 @@ namespace Gpu
 			int sourceBits = 0;
 			double topSigma = 0.0;
 			bool bilinearWarp = false;
+			bool useInCodeScale = false;
 
 			bool operator==(const QualityEvHeaderKey& o) const
 			{
 				return w == o.w && h == o.h && cw == o.cw && ch == o.ch &&
 				       cellPx == o.cellPx && sourceBits == o.sourceBits &&
-				       topSigma == o.topSigma && bilinearWarp == o.bilinearWarp;
+				       topSigma == o.topSigma && bilinearWarp == o.bilinearWarp &&
+				       useInCodeScale == o.useInCodeScale;
 			}
 		};
 		struct QualityEvHeaderCache
@@ -1352,6 +1371,8 @@ namespace Gpu
 			bool useDeltaPackedR32F = false;
 			bool useSmoothR32F = false;
 			bool useInCodeScale = false;
+			bool useInCodeAffine = true;
+			bool useRecCodeScale = false;
 			bool useOutCodeScale = false;
 			double topSigma = 0.0;
 
@@ -1372,6 +1393,8 @@ namespace Gpu
 				       useDeltaPackedR32F == o.useDeltaPackedR32F &&
 				       useSmoothR32F == o.useSmoothR32F &&
 				       useInCodeScale == o.useInCodeScale &&
+				       useInCodeAffine == o.useInCodeAffine &&
+				       useRecCodeScale == o.useRecCodeScale &&
 				       useOutCodeScale == o.useOutCodeScale &&
 				       topSigma == o.topSigma;
 			}
@@ -1405,11 +1428,12 @@ namespace Gpu
 			std::array<std::string, 48> bHdr;
 			std::string p3bDctHdr;
 			std::array<std::string, 8> lmHdr;
-			std::array<std::string, 8> p4Hdr;
-			std::string sgHdr;
+			std::array<std::string, 16> p4Hdr;
+			std::array<std::string, 2> sgHdr;
 			std::string dilGuardHdr; // P-TD C7: td_v2_p4c_dilate_guard header
 			std::string dpbKalmanHdr;
 			std::string dpbKalmanDirectHdr;
+			std::string anchorUpdateHdr;
 			std::string dpbInitPrecHdr;
 			std::string csumHdr;
 

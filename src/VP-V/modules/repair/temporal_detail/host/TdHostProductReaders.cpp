@@ -336,43 +336,66 @@ namespace TdV2
 			return YCbCrMatrixSpec::FromColorSystem(repr.sys, color.primaries);
 		}
 
-		// Unpack 1-component normalized plane -> R16/R32F signal codes (src.r * (u_store_scale / u_code_unit)), optionally reading clean codes from P10.
+		// Unpack 1-component normalized plane -> R16 (lossless raw UNORM recY + affine bridge cleanY) / R32F signal codes.
 		const char* const kShaderUnpackLumaCodesBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_W || p.y >= TD_BR_H)
     return;
+const float TD_NATIVE16_ZERO_NORM = 11520.0 / 65535.0;
+float storeZero = (abs(u_store_scale - 1.0) > 1e-5) ? TD_NATIVE16_ZERO_NORM : 0.0;
 #if !defined(TD_BR_CLEAN_ONLY) || !TD_BR_CLEAN_ONLY
 float rawV = texelFetch(src_plane, p, 0).r;
-float recCode = rawV * (u_store_scale / max(u_code_unit, 1e-12));
+#if defined(TD_BR_REC_RAW_UNORM) && TD_BR_REC_RAW_UNORM
+imageStore(out_rec_y, p, vec4(rawV, 0.0, 0.0, 0.0));
+#if defined(TD_BR_CLEAN_FROM_SRC) && TD_BR_CLEAN_FROM_SRC
+float ringCode = storeZero + rawV * (u_store_scale / max(u_code_unit, 1e-12));
+imageStore(out_clean_y, p, vec4(ringCode, 0.0, 0.0, 0.0));
+#endif
+#else
+float recCode = storeZero + rawV * (u_store_scale / max(u_code_unit, 1e-12));
 imageStore(out_rec_y, p, vec4(recCode, 0.0, 0.0, 0.0));
+#endif
 #endif
 #if defined(TD_BR_HAS_P10) && TD_BR_HAS_P10
 vec4 gs = gs_fetch(p);
-float cleanCode = (gs.w + gs.x + gs.y) * u_store_scale;
+float cleanCode = storeZero + (gs.w + gs.x + gs.y) * u_store_scale;
 imageStore(out_clean_y, p, vec4(cleanCode, 0.0, 0.0, 0.0));
 #endif
 )GLSL";
 
-		// Pack 2-plane or 3-plane normalized chroma -> RG16/RG32F signal codes (plus optional P10c clean UV codes).
+		// Pack 2-plane or 3-plane normalized chroma -> RG16 (lossless raw UNORM curUv + affine P10c cleanUv) / RG32F signal codes.
 		const char* const kShaderUnpackChromaCodesBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_CW || p.y >= TD_BR_CH)
     return;
+const float TD_NATIVE16_ZERO_NORM = 11520.0 / 65535.0;
+float storeZero = (abs(u_store_scale_c - 1.0) > 1e-5) ? TD_NATIVE16_ZERO_NORM : 0.0;
+#if defined(TD_BR_UV_RAW_UNORM) && TD_BR_UV_RAW_UNORM
+#if defined(TD_BR_SEMIPLANAR) && TD_BR_SEMIPLANAR
+vec2 rawUv = texelFetch(src_uv, p, 0).rg;
+float cb = (u_swap_uv > 0.5) ? rawUv.y : rawUv.x;
+float cr = (u_swap_uv > 0.5) ? rawUv.x : rawUv.y;
+#else
+float cb = texelFetch(src_cb, p, 0).r;
+float cr = texelFetch(src_cr, p, 0).r;
+#endif
+#else
 float invCu = u_store_scale_c / max(u_code_unit_c, 1e-12);
 #if defined(TD_BR_SEMIPLANAR) && TD_BR_SEMIPLANAR
 vec2 rawUv = texelFetch(src_uv, p, 0).rg;
-float cb = (u_swap_uv > 0.5 ? rawUv.y : rawUv.x) * invCu;
-float cr = (u_swap_uv > 0.5 ? rawUv.x : rawUv.y) * invCu;
+float cb = storeZero + (u_swap_uv > 0.5 ? rawUv.y : rawUv.x) * invCu;
+float cr = storeZero + (u_swap_uv > 0.5 ? rawUv.x : rawUv.y) * invCu;
 #else
-float cb = texelFetch(src_cb, p, 0).r * invCu;
-float cr = texelFetch(src_cr, p, 0).r * invCu;
+float cb = storeZero + texelFetch(src_cb, p, 0).r * invCu;
+float cr = storeZero + texelFetch(src_cr, p, 0).r * invCu;
+#endif
 #endif
 imageStore(out_uv_codes, p, vec4(cb, cr, 0.0, 0.0));
 #if defined(TD_BR_HAS_P10C) && TD_BR_HAS_P10C
 vec4 g0 = gs_fetch(p);
 vec4 g1 = gs_fetch_cr(p);
-float c0 = (g0.w + g0.x + g0.y) * u_store_scale_c;
-float c1 = (g1.w + g1.x + g1.y) * u_store_scale_c;
+float c0 = storeZero + (g0.w + g0.x + g0.y) * u_store_scale_c;
+float c1 = storeZero + (g1.w + g1.x + g1.y) * u_store_scale_c;
 float cleanCb = (u_swap_uv_p10c > 0.5) ? c1 : c0;
 float cleanCr = (u_swap_uv_p10c > 0.5) ? c0 : c1;
 imageStore(out_clean_uv_codes, p, vec4(cleanCb, cleanCr, 0.0, 0.0));
@@ -397,30 +420,29 @@ float yCode = texelFetch(in_y_codes, p, 0).r;
 imageStore(out_plane_y, p, vec4(yCode * u_code_unit, 0.0, 0.0, 0.0));
 )GLSL";
 
-		// F2 Inline Chroma Delta Apply + Repack: reads received UV codes (RG16/RG32F) + coded_delta (RG32F)
-		// and writes directly to 2-plane semiplanar RG or 3-plane planar Cb + Cr (eliminates outDelivUvTex & td_v2_chroma_apply_yuv!).
+		// F2 Inline Chroma Delta Apply + Repack: reads received UV (lossless raw RG16 or RG32F codes) + coded_delta (RG32F)
+		// and writes directly to 2-plane semiplanar RG or 3-plane planar Cb + Cr (bit-exact passthrough when delta == 0!).
 		const char* const kShaderRepackChromaPlanesBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_CW || p.y >= TD_BR_CH)
     return;
-vec2 uvCode = texelFetch(in_uv_codes, p, 0).xy * u_in_code_scale_c;
+vec2 rawUvCode = texelFetch(in_uv_codes, p, 0).xy;
+vec2 uvCode = rawUvCode * u_rec_code_scale_c;
 vec2 d = texelFetch(in_coded_delta, p, 0).xy;
 float dCb = (isnan(d.x) || isinf(d.x)) ? 0.0 : d.x;
 float dCr = (isnan(d.y) || isinf(d.y)) ? 0.0 : d.y;
-float outCb = 0.0;
-if (!isnan(uvCode.x) && !isinf(uvCode.x))
+float cbN = 0.0;
+if (!isnan(rawUvCode.x) && !isinf(rawUvCode.x))
 {
     float cand = uvCode.x + dCb;
-    outCb = (dCb != 0.0 && !isnan(cand) && !isinf(cand)) ? cand : uvCode.x;
+    cbN = (dCb != 0.0 && !isnan(cand) && !isinf(cand)) ? (cand * u_code_unit_c) : (rawUvCode.x * u_rec_norm_scale_c);
 }
-float outCr = 0.0;
-if (!isnan(uvCode.y) && !isinf(uvCode.y))
+float crN = 0.0;
+if (!isnan(rawUvCode.y) && !isinf(rawUvCode.y))
 {
     float cand = uvCode.y + dCr;
-    outCr = (dCr != 0.0 && !isnan(cand) && !isinf(cand)) ? cand : uvCode.y;
+    crN = (dCr != 0.0 && !isnan(cand) && !isinf(cand)) ? (cand * u_code_unit_c) : (rawUvCode.y * u_rec_norm_scale_c);
 }
-float cbN = outCb * u_code_unit_c;
-float crN = outCr * u_code_unit_c;
 #if defined(TD_BR_SEMIPLANAR) && TD_BR_SEMIPLANAR
 vec2 packedUv = (u_swap_uv > 0.5) ? vec2(crN, cbN) : vec2(cbN, crN);
 imageStore(out_plane_uv, p, vec4(packedUv.x, packedUv.y, 0.0, 0.0));
@@ -832,6 +854,7 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 			outInput.activeHeight = f.height;
 			outInput.cropOriginX = std::isfinite(f.cropOriginX) ? f.cropOriginX : 0.0f;
 			outInput.cropOriginY = std::isfinite(f.cropOriginY) ? f.cropOriginY : 0.0f;
+			outInput.sceneCut = (targetSeq == f.seq) && f.sceneCut;
 			outInput.grid = TdCellGrid::ForFrame(planeW, planeH);
 
 			QualityPattern::Record rec;
@@ -845,13 +868,29 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 
 			SummaryEntry cur, prev1, prev2;
 			const bool haveCur = products != nullptr && products->ReadP16(targetSeq, cur);
-			const bool havePrev1 = haveCur && targetSeq >= 1u && products->ReadP16(targetSeq - 1u, prev1);
-			const bool havePrev2 = haveCur && targetSeq >= 2u && products->ReadP16(targetSeq - 2u, prev2);
+			bool havePrev1 = haveCur && targetSeq >= 1u && products->ReadP16(targetSeq - 1u, prev1);
+			if (havePrev1 && prev1.epoch != cur.epoch)
+			{
+				havePrev1 = false;
+				prev1 = SummaryEntry{};
+			}
+			bool havePrev2 = haveCur && targetSeq >= 2u && products->ReadP16(targetSeq - 2u, prev2);
+			if (havePrev2 && prev2.epoch != cur.epoch)
+			{
+				havePrev2 = false;
+				prev2 = SummaryEntry{};
+			}
 			const SharedCodingGridSource grid(haveCur ? &cur : nullptr, havePrev1 ? &prev1 : nullptr, havePrev2 ? &prev2 : nullptr);
 			outInput.codingGrid = grid.Measure(nullptr, nullptr, nullptr, planeW, planeH, haveCur ? cur.sourceBits : 0, standIns);
 			if (outCodingValid != nullptr) *outCodingValid = (haveCur && !cur.missing);
 			const int effP16Bits = (haveCur && cur.sourceBits > 0) ? static_cast<int>(cur.sourceBits) : 10;
-			const double forensicStep10 = haveRec ? static_cast<double>(rec.QuantStepCodes()) : 1.0;
+			double forensicStep10 = 1.0;
+			if (haveRec && view.available && rec.seq == targetSeq)
+			{
+				const double q = static_cast<double>(rec.QuantStepCodes());
+				if (std::isfinite(q) && q > 0.0)
+					forensicStep10 = q;
+			}
 			outInput.forensicStep10 = forensicStep10;
 			outInput.p16SourceBits = (haveCur && cur.sourceBits > 0) ? static_cast<int>(cur.sourceBits) : 0;
 			const double baseLsbStep = DepthScale(effP16Bits) * (std::max)(1.0, forensicStep10);
@@ -1073,27 +1112,48 @@ imageStore(out_mm, ivec2(p.x + 2 * TD_BR_MCW, p.y), mm2);
 				*outFastObjCells = fastObjProtectedCells;
 		}
 
-		// Late-carry output apply: out_plane_y = unclipped (recY * u_in_code_scale + u_fade_keep * lcDelta) * u_code_unit.
+		// Late-carry output apply: out_plane_y = unclipped (recY * u_rec_code_scale + u_fade_keep * lcDelta) * u_code_unit.
 		const char* const kShaderApplyLateCarryBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_W || p.y >= TD_BR_H)
     return;
-float recCode = texelFetch(in_rec_y, p, 0).r * u_in_code_scale;
+float rawRec = texelFetch(in_rec_y, p, 0).r;
+float recCode = rawRec * u_rec_code_scale;
 float lcDelta = texelFetch(in_lc_delta, p, 0).r;
 float safeDelta = (isnan(lcDelta) || isinf(lcDelta)) ? 0.0 : (lcDelta * clamp(u_fade_keep, 0.0, 1.0));
 float outCode = recCode + safeDelta;
 imageStore(out_plane_y, p, vec4(outCode * u_code_unit, 0.0, 0.0, 0.0));
 )GLSL";
 
-		// F2 Lazy LateCarry delta materializer: reconstructs prevDelta = (outY / u_out_cu) - (recY * u_in_code_scale) ONLY if LateCarryH4 fires!
+		// F2 Lazy LateCarry delta materializer: reconstructs prevDelta = (outY / u_out_cu) - (recY * u_rec_code_scale)
+		// and post-repair prevClean = curClean + prevDelta ONLY if LateCarryH4 fires!
 		const char* const kShaderMaterializeLazyLcDeltaBody = R"GLSL(
 ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_BR_W || p.y >= TD_BR_H)
     return;
+const float TD_NATIVE16_ZERO_NORM = 11520.0 / 65535.0;
 float outCode = texelFetch(in_prev_out_y, p, 0).r / max(u_out_cu, 1e-12);
-float recCode = texelFetch(in_prev_rec_y, p, 0).r * u_in_code_scale;
+float rawRec = texelFetch(in_prev_rec_y, p, 0).r;
+float recCode = rawRec * u_rec_code_scale;
 float d = outCode - recCode;
-imageStore(out_prev_delta, p, vec4((isnan(d) || isinf(d)) ? 0.0 : d, 0.0, 0.0, 0.0));
+float safeD = (isnan(d) || isinf(d)) ? 0.0 : d;
+imageStore(out_prev_delta, p, vec4(safeD, 0.0, 0.0, 0.0));
+#if defined(TD_BR_LC_SAME_REC_CLEAN) && TD_BR_LC_SAME_REC_CLEAN
+float cleanCode = recCode;
+#else
+float rawClean = texelFetch(in_prev_clean_y, p, 0).r;
+float cleanCode = (abs(u_clean_code_scale - 1.0) > 1e-5) ? ((rawClean - TD_NATIVE16_ZERO_NORM) * u_clean_code_scale) : rawClean;
+#endif
+float repClean = (isnan(cleanCode) || isinf(cleanCode)) ? 0.0 : (cleanCode + safeD);
+imageStore(out_prev_clean, p, vec4(repClean, 0.0, 0.0, 0.0));
+)GLSL";
+
+		// PROD-04: 4-channel passthrough compute copy preserving all R/RG/RGBA channels into a blit_src-capable output plane.
+		const char* const kShaderCopyPlaneBody = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x >= TD_BR_W || p.y >= TD_BR_H)
+    return;
+imageStore(out_plane, p, texelFetch(in_plane, p, 0));
 )GLSL";
 
 	std::vector<uint8_t> RemapCellMaskToTargetGrid(
@@ -1285,7 +1345,18 @@ imageStore(out_prev_delta, p, vec4((isnan(d) || isinf(d)) ? 0.0 : d, 0.0, 0.0, 0
 
 	bool SkeletonTdProducts::ReadP16(uint64_t seq, VpUnit::CodingEvidence::SummaryEntry& entry)
 	{
-		return host_ != nullptr && VpUnit::CodingEvidence::SummaryRegistry::Instance().FindSeq(host_, seq, &entry);
+		if (host_ == nullptr || !VpUnit::CodingEvidence::SummaryRegistry::Instance().FindSeq(host_, seq, &entry))
+			return false;
+		if (demand_ != nullptr)
+		{
+			const Vpv::Skeleton::FrameMemo fm = demand_->MemoFor(host_, seq);
+			if (fm.Valid() && entry.epoch != fm.memo->Epoch())
+			{
+				entry = VpUnit::CodingEvidence::SummaryEntry{};
+				return false;
+			}
+		}
+		return true;
 	}
 
 	bool SkeletonTdProducts::ReadFocus(uint64_t seq, std::vector<uint8_t>& bytes)

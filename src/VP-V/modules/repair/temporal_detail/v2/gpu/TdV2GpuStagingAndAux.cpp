@@ -1171,8 +1171,13 @@ namespace Gpu
 
 		const int w = srcTex->params.w;
 		const int h = srcTex->params.h;
-		if (w <= 0 || h <= 0 || !BandRingActiveForDims(cfg_, w, h))
+		if (w <= 0 || h <= 0)
 			return false;
+		if (!BandRingActiveForDims(cfg_, w, h))
+		{
+			FlushBandRingCache(gpu);
+			return false;
+		}
 		ActiveRect ar = active.Empty() ? ActiveRect{ 0, 0, w, h } : active;
 		ar.x0 = (std::max)(0, (std::min)(ar.x0, w));
 		ar.y0 = (std::max)(0, (std::min)(ar.y0, h));
@@ -1182,6 +1187,10 @@ namespace Gpu
 			return false;
 
 		ownerGpu_ = gpu;
+		if (lastProcessedW_ > 0 && (lastProcessedW_ != w || lastProcessedH_ != h))
+			FlushBandRingCache(gpu);
+		lastProcessedW_ = w;
+		lastProcessedH_ = h;
 		scratchShort_ = false;
 		const pl_fmt fmtR32 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::R32F);
 		const pl_fmt fmtRG16 = VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16);
@@ -1196,15 +1205,17 @@ namespace Gpu
 		const VpSkeleton::TexFormat texFmtBandRG = useNorm16Bands ? VpSkeleton::TexFormat::RG16 : VpSkeleton::TexFormat::RG32F;
 		const int wHalf = (w + 1) / 2;
 		const int hHalf = (h + 1) / 2;
+		const double effTop = ClampHBandTopSigma(cfg_.hBandTopSigma);
 
-		// Fast path: already warm with matching geometry, sourceBits, active rect, and band representation.
+		// Fast path: already warm with matching geometry, sourceBits, active rect, topSigma, and band representation.
 		for (int i = 0; i < kBandRingSlots; ++i)
 		{
 			if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seq &&
 			    bandRing_[i].w == w && bandRing_[i].h == h && bandRing_[i].sourceBits == effBits &&
 			    bandRing_[i].active.x0 == ar.x0 && bandRing_[i].active.y0 == ar.y0 &&
 			    bandRing_[i].active.x1 == ar.x1 && bandRing_[i].active.y1 == ar.y1 &&
-			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands)
+			    bandRing_[i].compact == compactBands && bandRing_[i].norm16 == useNorm16Bands &&
+			    std::fabs(bandRing_[i].topSigma - effTop) <= 1e-6)
 			{
 				bandRing_[i].lruTick = ++bandRingTick_;
 				return true;
@@ -1233,10 +1244,17 @@ namespace Gpu
 				continue;
 			const bool shapeMismatch = (s.w != w || s.h != h || s.sourceBits != effBits ||
 			    s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1 ||
-			    s.compact != compactBands || s.norm16 != useNorm16Bands);
+			    s.compact != compactBands || s.norm16 != useNorm16Bands ||
+			    std::fabs(s.topSigma - effTop) > 1e-6);
 			const bool recycledTex = (s.srcTex == srcTex && s.seq != seq);
 			if (shapeMismatch || recycledTex)
 			{
+				if (shapeMismatch)
+				{
+					if (s.fullTex != nullptr) pl_tex_destroy(gpu, &s.fullTex);
+					if (s.mhTex != nullptr) pl_tex_destroy(gpu, &s.mhTex);
+					if (s.ld3Tex != nullptr) pl_tex_destroy(gpu, &s.ld3Tex);
+				}
 				s.valid = false;
 				s.srcTex = nullptr;
 				s.seq = 0;
@@ -1306,11 +1324,14 @@ namespace Gpu
 		bool okAlloc = false;
 		if (compactBands)
 		{
+			if (slot.fullTex != nullptr) pl_tex_destroy(gpu, &slot.fullTex);
 			okAlloc = Detail::EnsureTex(gpu, slot.mhTex, w, h, fmtBandRG, true, true, false, false) &&
 			          Detail::EnsureTex(gpu, slot.ld3Tex, wHalf, hHalf, fmtBandRG, true, true, false, false);
 		}
 		else
 		{
+			if (slot.mhTex != nullptr) pl_tex_destroy(gpu, &slot.mhTex);
+			if (slot.ld3Tex != nullptr) pl_tex_destroy(gpu, &slot.ld3Tex);
 			okAlloc = Detail::EnsureTex(gpu, slot.fullTex, w, h, fmtRGBA32, true, true, false, false);
 		}
 		if (!okAlloc)
@@ -1489,7 +1510,8 @@ namespace Gpu
 		int sourceBits,
 		AlignedSharpnessSummary* outSharpness,
 		double* outMeanGridFreeStep,
-		StandInRegistry* standIns)
+		StandInRegistry* standIns,
+		float inputCodeScale)
 	{
 		if (!gpu || !dp || !curBandsTex || !curCleanTex || !cellPriorTex || !outQualityCellsTex ||
 		    w <= 0 || h <= 0 || !(PeakCodeForBits(sourceBits) > 0.0))
@@ -1522,8 +1544,10 @@ namespace Gpu
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
 
-		const bool qeBilinearWarp = (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp);
-		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits, effTopSigma, qeBilinearWarp };
+		const bool qeBilinearWarp = (cfg_.preset == Preset::RealTime && cfg_.enableBilinearHardwareWarp && !cfg_.enableBicubicRealTimeWarp);
+		const float effQeInScale = (std::isfinite(inputCodeScale) && inputCodeScale > 0.0f) ? inputCodeScale : 1.0f;
+		const bool useQeInCodeScale = (std::fabs(static_cast<double>(effQeInScale) - 1.0) > 1e-9);
+		const QualityEvHeaderKey qeKey{ w, h, cw, ch, cellPx, sourceBits, effTopSigma, qeBilinearWarp, useQeInCodeScale };
 		if (!qualityEvHeaderCache_.valid || !(qualityEvHeaderCache_.key == qeKey))
 		{
 			qualityEvHeaderCache_.Clear();
@@ -1538,14 +1562,18 @@ namespace Gpu
 			hdr += VpvGpu::Define("TD_NUM_FLOOR", kEngineNumFloor);
 			hdr += VpvGpu::Define("TD_GAIN_MID", gains.mid);
 			hdr += VpvGpu::Define("TD_GAIN_FINE", gains.fine);
-			hdr += VpvGpu::Define("TD_QE_NEFF_M", EffectiveSamplesForBand(1, 256.0, effTopSigma));
-			hdr += VpvGpu::Define("TD_QE_NEFF_H", EffectiveSamplesForBand(2, 256.0, effTopSigma));
+			const double sigmaHCorr = (effTopSigma > 0.5) ? effTopSigma : 0.5;
+			hdr += VpvGpu::Define("TD_QE_CORR_AREA_M", 2.0 * kDctPi * VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine);
+			hdr += VpvGpu::Define("TD_QE_CORR_AREA_H", 2.0 * kDctPi * sigmaHCorr * sigmaHCorr);
 			hdr += VpvGpu::Define("TD_MID_TEX_FLOOR", 2.0 * gains.mid * baseQuantVar);
+			hdr += VpvGpu::Define("TD_FINE_TEX_FLOOR", 2.0 * gains.fine * baseQuantVar);
 			hdr += VpvGpu::Define("TD_ACT_TEX_FLOOR", 2.0 * (gains.mid + gains.fine) * baseQuantVar);
 			hdr += VpvGpu::Define("TD_NATURAL_HM_RATIO", phys.naturalHM);
 			hdr += VpvGpu::Define("TD_DEADZONE_STEP_SCALE", phys.deadZoneStepScale);
 			if (qeBilinearWarp)
 				hdr += VpvGpu::DefineInt("TD_BILINEAR_WARP", 1);
+			if (useQeInCodeScale)
+				hdr += VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1);
 			hdr += Shaders::BuildFineTapHeader(effTopSigma);
 			hdr += Shaders::kCoreHelpers;
 			hdr += Shaders::kFineHpWarpGainHelpers;
@@ -1578,17 +1606,19 @@ namespace Gpu
 			VpvGpu::Sampled("motion_meta", hasPrev ? motionMetaTex : dummySampledTex_[2]),
 			VpvGpu::Storage("quality_cells", outQualityCellsTex)
 		};
-		pl_shader_var vars[8] = {
+		float uQeInScale = effQeInScale;
+		pl_shader_var vars[9] = {
 			VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 			VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
 			VpvGpu::Var("u_has_prev_bands", &uHasPrev),
 			VpvGpu::Var("u_half_lsb", &uHalfLsb),
 			VpvGpu::Var("u_min_band_jump", &uMinBandJump),
-			VpvGpu::Var("u_max_band_jump", &uMaxBandJump)
+			VpvGpu::Var("u_max_band_jump", &uMaxBandJump),
+			VpvGpu::Var("u_in_code_scale", &uQeInScale)
 		};
 
 		if (!VpvGpu::Pass(dp, "td_v2_quality_evidence", hdr, Shaders::kPassQualityEvidenceReduce,
-		                  descs, 7, vars, 8, cw, ch, 9u * 256u * sizeof(float), 16, 16))
+		                  descs, 7, vars, useQeInCodeScale ? 9 : 8, cw, ch, 10u * 256u * sizeof(float), 16, 16))
 			return false;
 
 		if (outSharpness != nullptr || outMeanGridFreeStep != nullptr)

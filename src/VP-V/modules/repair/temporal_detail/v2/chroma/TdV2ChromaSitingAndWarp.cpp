@@ -309,8 +309,8 @@ namespace TdV2
 								(*outNonFiniteCells)[cIdx] = 1u;
 							continue;
 						}
-						// Plan 6.1 / L-1 (CHR-MEDIUM-1): Bilinearly interpolate motion vectors across cell centres
-						// when all 4 corners are valid & finite (matching luma WarpPlaneWithMotion 1:1).
+						// Plan 6.1 / L-1 (CHR-MEDIUM-1 / PROD-26): Bilinearly interpolate motion vectors across valid & finite
+						// cell corners with wSum renormalization (matching luma WarpPlaneWithMotion 1:1).
 						if (enableSmoothWarpVectors)
 						{
 							const double u = (lx + 0.5) / static_cast<double>(cellPx) - 0.5;
@@ -321,21 +321,36 @@ namespace TdV2
 							const int cy1 = (std::min)(cellsH - 1, cy0 + 1);
 							const double fx = (std::max)(0.0, (std::min)(1.0, u - static_cast<double>(cx0)));
 							const double fy = (std::max)(0.0, (std::min)(1.0, v - static_cast<double>(cy0)));
-							const size_t i00 = static_cast<size_t>(cy0) * cellsW + cx0;
-							const size_t i10 = static_cast<size_t>(cy0) * cellsW + cx1;
-							const size_t i01 = static_cast<size_t>(cy1) * cellsW + cx0;
-							const size_t i11 = static_cast<size_t>(cy1) * cellsW + cx1;
-							const bool ok4 = (!hasCellValid || (lumaMf->valid[i00] && lumaMf->valid[i10] && lumaMf->valid[i01] && lumaMf->valid[i11])) &&
-							                 std::isfinite(lumaCellVx[i00]) && std::isfinite(lumaCellVy[i00]) &&
-							                 std::isfinite(lumaCellVx[i10]) && std::isfinite(lumaCellVy[i10]) &&
-							                 std::isfinite(lumaCellVx[i01]) && std::isfinite(lumaCellVy[i01]) &&
-							                 std::isfinite(lumaCellVx[i11]) && std::isfinite(lumaCellVy[i11]);
-							if (ok4)
+							const size_t cIds[4] = {
+								static_cast<size_t>(cy0) * cellsW + cx0,
+								static_cast<size_t>(cy0) * cellsW + cx1,
+								static_cast<size_t>(cy1) * cellsW + cx0,
+								static_cast<size_t>(cy1) * cellsW + cx1
+							};
+							const double cwts[4] = {
+								(1.0 - fx) * (1.0 - fy),
+								fx * (1.0 - fy),
+								(1.0 - fx) * fy,
+								fx * fy
+							};
+							double wSum = 0.0, accVx = 0.0, accVy = 0.0;
+							for (int q = 0; q < 4; ++q)
 							{
-								vx = (1.0 - fy) * ((1.0 - fx) * lumaCellVx[i00] + fx * lumaCellVx[i10]) +
-								     fy * ((1.0 - fx) * lumaCellVx[i01] + fx * lumaCellVx[i11]);
-								vy = (1.0 - fy) * ((1.0 - fx) * lumaCellVy[i00] + fx * lumaCellVy[i10]) +
-								     fy * ((1.0 - fx) * lumaCellVy[i01] + fx * lumaCellVy[i11]);
+								const size_t qi = cIds[q];
+								if (hasCellValid && lumaMf->valid[qi] == 0u)
+									continue;
+								const double qvx = lumaCellVx[qi];
+								const double qvy = lumaCellVy[qi];
+								if (!std::isfinite(qvx) || !std::isfinite(qvy))
+									continue;
+								wSum += cwts[q];
+								accVx += cwts[q] * qvx;
+								accVy += cwts[q] * qvy;
+							}
+							if (wSum > kEngineNumFloor)
+							{
+								vx = accVx / wSum;
+								vy = accVy / wSum;
 							}
 						}
 						sxLocal = static_cast<double>(x - ar.x0) + vx * invSubX;

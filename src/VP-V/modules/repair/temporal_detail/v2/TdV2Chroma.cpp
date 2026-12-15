@@ -11,9 +11,13 @@ namespace TdV2
 {
 	void TdV2ChromaEngine::SetConfig(const Config& cfg)
 	{
+		const Config prev = cfg_;
 		cfg_ = cfg;
-		if (!cfg_.IsEnabled())
+		if (!cfg_.IsEnabled() || cfg.sourceBits != prev.sourceBits ||
+		    cfg.cellPx != prev.cellPx || cfg.preset != prev.preset)
+		{
 			ResetAnchor();
+		}
 	}
 
 	void TdV2ChromaEngine::ResetAnchor()
@@ -24,6 +28,8 @@ namespace TdV2
 		for (auto& h : a2eHistoryCbPerRef_) h.Reset();
 		for (auto& h : a2eHistoryCrPerRef_) h.Reset();
 		elapsedSec_ = 0.0;
+		lastSeq_ = 0;
+		hasLastSeq_ = false;
 	}
 
 	ChromaProcessResult TdV2ChromaEngine::ProcessFrame(const ChromaProcessInput& in, StandInRegistry* standIns)
@@ -149,21 +155,30 @@ namespace TdV2
 			return res;
 		}
 
+		const bool isAuxPass = (in.seq == UINT64_MAX);
 		// s3.5 Flash / Strobe (P4): preserve pre-flash 4:4:4 anchor canvas untouched & abstain cleanly (K = 0)!
 		if (in.isFlash && !effectiveCut)
 		{
 			res.flashAbstained = true;
 			if (standIns != nullptr)
 				standIns->Engage(StandInKind::FlashFrameAbstained, "TdV2ChromaEngine P4 flash abstained (K=0, anchor preserved)");
+			if (!isAuxPass)
+			{
+				hasLastSeq_ = true;
+				lastSeq_ = in.seq;
+			}
 			return res;
 		}
 
-		// Cut / invalid span, fadeKeep <= 0, resolution change, or ActiveRect change resets 4:4:4 anchor canvas cleanly;
+		// Cut / invalid span, fadeKeep <= 0, sequence discontinuity, resolution change, or ActiveRect change resets 4:4:4 anchor canvas cleanly;
 		// gradual fade (0 < fadeKeep < 1) smoothly decays existing accumulated anchor weights.
+		const bool allowRepeatSameSeq = in.isPulldownRepeat && hasLastSeq_ && (in.seq == lastSeq_);
+		const bool seqDiscontinuous = !isAuxPass && !allowRepeatSameSeq && hasLastSeq_ &&
+			!(in.seq == 0 && lastSeq_ == 0) && (in.seq != lastSeq_ + 1);
 		const ActiveRect& prevActive = anchorCanvas_.Active();
 		const bool activeChanged = (prevActive.x0 != lumaActive.x0 || prevActive.y0 != lumaActive.y0 ||
 		                            prevActive.x1 != lumaActive.x1 || prevActive.y1 != lumaActive.y1);
-		if (effectiveCut ||
+		if (effectiveCut || seqDiscontinuous ||
 		    (anchorCanvas_.HasData() && (anchorCanvas_.Width() != lumaW || anchorCanvas_.Height() != lumaH || activeChanged)))
 		{
 			ResetAnchor();
@@ -172,6 +187,11 @@ namespace TdV2
 		else if (effFadeKeep < 1.0 && anchorCanvas_.HasData() && !in.isPulldownRepeat)
 		{
 			anchorCanvas_.ApplyFadeKeep(effFadeKeep);
+		}
+		if (!isAuxPass)
+		{
+			hasLastSeq_ = true;
+			lastSeq_ = in.seq;
 		}
 		if (in.isPulldownRepeat)
 			res.pulldownRepeatSkipped = true;
@@ -1145,8 +1165,9 @@ namespace TdV2
 		}
 
 		// B3: Decompose current grain-free coded Cb/Cr into L, M, H via shared U2 BandFromBase.
-		const ThreeBandPlanes curBandsCb = DecomposeActiveBands(codedCleanCb, codedActive, standIns);
-		const ThreeBandPlanes curBandsCr = DecomposeActiveBands(codedCleanCr, codedActive, standIns);
+		const bool useHalfChromaL = (cfg_.preset == Preset::RealTime && cfg_.enableHalfResChromaL);
+		const ThreeBandPlanes curBandsCb = DecomposeActiveBands(codedCleanCb, codedActive, standIns, useHalfChromaL);
+		const ThreeBandPlanes curBandsCr = DecomposeActiveBands(codedCleanCr, codedActive, standIns, useHalfChromaL);
 
 		// B4: Assemble up to kMaxBlendRefs (4) grain-free coded references:
 		//   prevPeak, nextPeak, 4:4:4 anchor canvas, carried CfL (H5).
@@ -1283,8 +1304,8 @@ namespace TdV2
 			wr.validPx.resize(validCb.size(), 0u);
 			for (size_t i = 0; i < validCb.size(); ++i)
 				wr.validPx[i] = (validCb[i] != 0u && validCr[i] != 0u) ? 1u : 0u;
-			wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-			wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+			wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, useHalfChromaL);
+			wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, useHalfChromaL);
 			wr.motionGate = EvaluateCameraRelativeMotionGate(
 				*useMf, standIns, cfg_.enableHardFbOcclusionGate,
 				rIn.frameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
@@ -1341,8 +1362,8 @@ namespace TdV2
 					&codedCleanCb, &codedCleanCr, &gapFilled))
 			{
 				res.canvasGapFilledPixels += gapFilled;
-				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, useHalfChromaL);
+				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, useHalfChromaL);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
@@ -1448,8 +1469,8 @@ namespace TdV2
 					wr.cleanCb, wr.cleanCr, wr.validPx, standIns,
 					&codedCleanCb, &codedCleanCr))
 			{
-				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns);
-				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns);
+				wr.bandsCb = DecomposeActiveBands(wr.cleanCb, codedActive, standIns, useHalfChromaL);
+				wr.bandsCr = DecomposeActiveBands(wr.cleanCr, codedActive, standIns, useHalfChromaL);
 				wr.motionGate = EvaluateCameraRelativeMotionGate(
 					*anchorReadMf, standIns, cfg_.enableHardFbOcclusionGate,
 					in.anchorFrameSpan, in.fastObjectMask, cfg_.enableTrajectoryMotionDilation, cellPx,
@@ -1513,10 +1534,10 @@ namespace TdV2
 					const double chDepthScale = DepthScale(cfg_.sourceBits);
 					const double chBaseQ = (chDepthScale * chDepthScale) / 12.0;
 					const double chEffNoise = (std::max)(chBaseQ, a2Stats.valid ? (std::max)(0.0, a2Stats.totalVar) : 0.0);
-					const double chFSharp = AnalyticalEdgeFocusRatio(0.0);
-					const double chFDefoc = AnalyticalEdgeFocusRatio(VpUnit::BandFromBase::kSigmaBase);
+					const double chFSharp = AnalyticalDemeanedLowFocusRatio(0.0, cCellPxX);
+					const double chFDefoc = AnalyticalDemeanedLowFocusRatio(VpUnit::BandFromBase::kSigmaBase, cCellPxX);
 					const BandWhiteNoiseGains chFocusGains = ComputeBandWhiteNoiseGains();
-					const double chGainMD3 = chFocusGains.mid + chFocusGains.d3;
+					const double chGainMD3 = chFocusGains.mid + ComputeDemeanedLowBandWhiteNoiseGain(cCellPxX, cCellPxY);
 					for (size_t ci = 0; ci < numCells; ++ci)
 					{
 						if (isDefocusedCell(ci))
@@ -1581,8 +1602,11 @@ namespace TdV2
 		if (lmOnlyThisFrame)
 		{
 			res.realTimeLmOnlyActive = true;
-			if (cfg_.realTimeLmOnly && standIns != nullptr)
-				standIns->Engage(StandInKind::RealTimeLmOnlyActive, "chroma RealTime L+M-only tier active (H-band untouched)");
+			if ((cfg_.realTimeLmOnly || auto4k60LmOnlyCh) && standIns != nullptr)
+				standIns->Engage(StandInKind::RealTimeLmOnlyActive,
+					auto4k60LmOnlyCh
+						? "chroma F6 4K60 overload tier realTimeLmOnly active (L+M only, H-band untouched)"
+						: "chroma RealTime L+M-only tier active (H-band untouched)");
 		}
 		if (in.fastObjectMask != nullptr && !in.fastObjectMask->empty())
 		{
@@ -1998,6 +2022,7 @@ namespace TdV2
 				bool blurrierRef[kMaxBlendRefs] = {};
 				int activeIdx[kMaxBlendRefs] = {};
 				int activeK = 0;
+				int centerMask = 0;
 				int partner[kMaxBlendRefs] = { -1, -1, -1, -1 };
 				size_t sampleCount = 0;
 				size_t ownSampleCount = 0;
@@ -2323,6 +2348,7 @@ namespace TdV2
 							cm.sampleCount = acc.sampleCount;
 							cm.ownSampleCount = ownSampleCount;
 							cm.activeK = activeK;
+							cm.centerMask = centerMask;
 							for (int ai = 0; ai < activeK; ++ai)
 								cm.activeIdx[ai] = activeIdx[ai];
 							acc.SecondMoment(cm.C);
@@ -2370,12 +2396,17 @@ namespace TdV2
 							bool contributed = false;
 							for (int ai = 0; ai < activeK; ++ai)
 							{
+								if ((cm.centerMask & (1 << ai)) == 0)
+								{
+									cm.partner[ai] = -1;
+									continue;
+								}
 								const int k = activeIdx[ai];
 								int partner = -1;
 								const bool selfAnchor = refs[static_cast<size_t>(k)].isAnchorDerived;
 								for (int cand = activeK - 1; cand >= 0; --cand)
 								{
-									if (cand == ai) continue;
+									if (cand == ai || (cm.centerMask & (1 << cand)) == 0) continue;
 									const bool candAnchor = refs[static_cast<size_t>(activeIdx[cand])].isAnchorDerived;
 									if (!candAnchor) { partner = cand; break; }
 									if (!selfAnchor && candAnchor) partner = cand;
@@ -2858,6 +2889,11 @@ namespace TdV2
 						double cVec[kMaxBlendRefs] = {};
 						for (int ai = 0; ai < cm.activeK; ++ai)
 						{
+							if ((cm.centerMask & (1 << ai)) == 0)
+							{
+								cVec[ai] = 0.0;
+								continue;
+							}
 							const int k = cm.activeIdx[ai];
 							const int partner = cm.partner[ai];
 							const bool effEbValidK = cfg_.enableAsymmetricBlindC ? perRefA2eCh[k].valid : effA2e.valid;
@@ -2962,7 +2998,7 @@ namespace TdV2
 									const double collinearFloorB = 0.01 * baseQuantVarC * bandTransfer[b];
 									for (int j = 0; j < cm.activeK; ++j)
 									{
-										if (j == ai || refs[static_cast<size_t>(cm.activeIdx[j])].isExactCopy)
+										if (j == ai || (cm.centerMask & (1 << j)) == 0 || refs[static_cast<size_t>(cm.activeIdx[j])].isExactCopy)
 											continue;
 										const double mxKJ = (std::max)(cm.C[ai][ai], cm.C[j][j]);
 										if (mxKJ > kEngineNumFloor && (cm.C[ai][ai] + cm.C[j][j] - 2.0 * cm.C[ai][j]) <= (collinearFloorB + 1e-6 * mxKJ))
@@ -3018,7 +3054,7 @@ namespace TdV2
 							int nC = 0;
 							for (int ai = 0; ai < cm.activeK; ++ai)
 							{
-								if (!refs[static_cast<size_t>(cm.activeIdx[ai])].isExactCopy)
+								if ((cm.centerMask & (1 << ai)) != 0 && !refs[static_cast<size_t>(cm.activeIdx[ai])].isExactCopy)
 								{
 									const double ck = cVec[ai] > 0.0 ? cVec[ai] : 0.0;
 									sumC += ck;
@@ -3041,6 +3077,8 @@ namespace TdV2
 								int subK = 0;
 								for (int ai = 0; ai < cm.activeK; ++ai)
 								{
+									if ((cm.centerMask & (1 << ai)) == 0)
+										continue;
 									const int k = cm.activeIdx[ai];
 									if (!refs[static_cast<size_t>(k)].isExactCopy && refBlurrierBand[k])
 										continue;

@@ -269,7 +269,7 @@ shared uint td_ch_lds_flags; // bit 0 = useLds, bit 1 = allSameMv
 vec2 td_ch_scale_ref(vec2 v)
 {
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-    return v * u_ref_code_scale;
+    return td_unpack_bridge_code(v, u_ref_code_scale);
 #else
     return v;
 #endif
@@ -680,46 +680,36 @@ else
         int y1 = min(TD_CH - 1, y0 + 1);
         float tx = clamp(gx - float(x0), 0.0, 1.0);
         float ty = clamp(gy - float(y0), 0.0, 1.0);
-        bool cornersOk = false;
-        vec2 c00m = vec2(0.0), c10m = vec2(0.0), c01m = vec2(0.0), c11m = vec2(0.0);
+        float w00 = (1.0 - tx) * (1.0 - ty);
+        float w10 = tx * (1.0 - ty);
+        float w01 = (1.0 - tx) * ty;
+        float w11 = tx * ty;
+        float wSum = 0.0;
+        vec2 accMv = vec2(0.0);
         if (mvCacheOk && x0 >= minCx && x1 <= maxCx && y0 >= minCy && y1 <= maxCy)
         {
             int i00 = (y0 - minCy) * spanX + (x0 - minCx);
             int i10 = (y0 - minCy) * spanX + (x1 - minCx);
             int i01 = (y1 - minCy) * spanX + (x0 - minCx);
             int i11 = (y1 - minCy) * spanX + (x1 - minCx);
-            cornersOk = (td_ch_mvok[i00] != 0u) && (td_ch_mvok[i10] != 0u) &&
-                        (td_ch_mvok[i01] != 0u) && (td_ch_mvok[i11] != 0u);
-            if (cornersOk)
-            {
-                c00m = vec2(td_ch_mvx[i00], td_ch_mvy[i00]);
-                c10m = vec2(td_ch_mvx[i10], td_ch_mvy[i10]);
-                c01m = vec2(td_ch_mvx[i01], td_ch_mvy[i01]);
-                c11m = vec2(td_ch_mvx[i11], td_ch_mvy[i11]);
-            }
+            if (td_ch_mvok[i00] != 0u) { wSum += w00; accMv += w00 * vec2(td_ch_mvx[i00], td_ch_mvy[i00]); }
+            if (td_ch_mvok[i10] != 0u) { wSum += w10; accMv += w10 * vec2(td_ch_mvx[i10], td_ch_mvy[i10]); }
+            if (td_ch_mvok[i01] != 0u) { wSum += w01; accMv += w01 * vec2(td_ch_mvx[i01], td_ch_mvy[i01]); }
+            if (td_ch_mvok[i11] != 0u) { wSum += w11; accMv += w11 * vec2(td_ch_mvx[i11], td_ch_mvy[i11]); }
         }
         else
         {
-            c00m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x0, y0), 0).xy;
-            c10m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x1, y0), 0).xy;
-            c01m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x0, y1), 0).xy;
-            c11m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x1, y1), 0).xy;
-            vec2 m00m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x0, y0), 0).xy;
-            vec2 m10m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x1, y0), 0).xy;
-            vec2 m01m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x0, y1), 0).xy;
-            vec2 m11m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x1, y1), 0).xy;
-            cornersOk = (m00m.y >= 0.5) && (m10m.y >= 0.5) && (m01m.y >= 0.5) && (m11m.y >= 0.5) &&
-                        (!td_is_bad(c00m.x)) && (!td_is_bad(c00m.y)) &&
-                        (!td_is_bad(c10m.x)) && (!td_is_bad(c10m.y)) &&
-                        (!td_is_bad(c01m.x)) && (!td_is_bad(c01m.y)) &&
-                        (!td_is_bad(c11m.x)) && (!td_is_bad(c11m.y));
+            ivec2 tc00 = ivec2(motionSlot * TD_CW + x0, y0);
+            if (texelFetch(motion_meta, tc00, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc00, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w00; accMv += w00 * qv; } }
+            ivec2 tc10 = ivec2(motionSlot * TD_CW + x1, y0);
+            if (texelFetch(motion_meta, tc10, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc10, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w10; accMv += w10 * qv; } }
+            ivec2 tc01 = ivec2(motionSlot * TD_CW + x0, y1);
+            if (texelFetch(motion_meta, tc01, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc01, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w01; accMv += w01 * qv; } }
+            ivec2 tc11 = ivec2(motionSlot * TD_CW + x1, y1);
+            if (texelFetch(motion_meta, tc11, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc11, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w11; accMv += w11 * qv; } }
         }
-        if (cornersOk)
-        {
-            vec2 topM = c00m + (c10m - c00m) * tx;
-            vec2 botM = c01m + (c11m - c01m) * tx;
-            mvLuma = topM + (botM - topM) * ty;
-        }
+        if (wSum > TD_NUM_FLOOR)
+            mvLuma = accMv / wSum;
     }
     vec2 mvCoded = vec2(mvLuma.x / float(TD_CSUB_X), mvLuma.y / float(TD_CSUB_Y));
     sLocal = vec2(float(p.x - cax0), float(p.y - cay0)) + mvCoded;
@@ -1196,7 +1186,7 @@ shared vec2 td_ch_wfd1[16 + 2 * TD_RAD_FINE][17];
 vec2 td_wfd_scale_ref(vec2 v)
 {
 #if defined(TD_IN_CODE_SCALE) && TD_IN_CODE_SCALE
-    return v * u_ref_code_scale;
+    return td_unpack_bridge_code(v, u_ref_code_scale);
 #else
     return v;
 #endif
@@ -1724,6 +1714,7 @@ for (int idx = tid; idx < tileN; idx += 256)
         }
         else
         {
+            bool needDirect = false;
             vec2 sLocal = vec2(0.0);
             if (useH && mvCls == TD_CLS_CAMERA)
             {
@@ -1746,7 +1737,7 @@ for (int idx = tid; idx < tileN; idx += 256)
                 else
                 {
                     sLocal = vec2(td_luma_to_coded_x(refLx) - float(cax0), td_luma_to_coded_y(refLy) - float(cay0));
-                    td_wfd_sample_direct(sLocal, cActive, sp, wUv, wFlags);
+                    needDirect = true;
                 }
             }
             else if (mvBad)
@@ -1770,46 +1761,36 @@ for (int idx = tid; idx < tileN; idx += 256)
                     int y1 = min(TD_CH - 1, y0 + 1);
                     float fx = clamp(gxM - float(x0), 0.0, 1.0);
                     float fy = clamp(gyM - float(y0), 0.0, 1.0);
-                    bool cornersOk = false;
-                    vec2 c00m = vec2(0.0), c10m = vec2(0.0), c01m = vec2(0.0), c11m = vec2(0.0);
+                    float w00 = (1.0 - fx) * (1.0 - fy);
+                    float w10 = fx * (1.0 - fy);
+                    float w01 = (1.0 - fx) * fy;
+                    float w11 = fx * fy;
+                    float wSum = 0.0;
+                    vec2 accMv = vec2(0.0);
                     if (mvCacheOk && x0 >= minCx && x1 <= maxCx && y0 >= minCy && y1 <= maxCy)
                     {
                         int i00 = (y0 - minCy) * spanX + (x0 - minCx);
                         int i10 = (y0 - minCy) * spanX + (x1 - minCx);
                         int i01 = (y1 - minCy) * spanX + (x0 - minCx);
                         int i11 = (y1 - minCy) * spanX + (x1 - minCx);
-                        cornersOk = (td_wfd_mvok[i00] != 0u) && (td_wfd_mvok[i10] != 0u) &&
-                                    (td_wfd_mvok[i01] != 0u) && (td_wfd_mvok[i11] != 0u);
-                        if (cornersOk)
-                        {
-                            c00m = vec2(td_wfd_mvx[i00], td_wfd_mvy[i00]);
-                            c10m = vec2(td_wfd_mvx[i10], td_wfd_mvy[i10]);
-                            c01m = vec2(td_wfd_mvx[i01], td_wfd_mvy[i01]);
-                            c11m = vec2(td_wfd_mvx[i11], td_wfd_mvy[i11]);
-                        }
+                        if (td_wfd_mvok[i00] != 0u) { wSum += w00; accMv += w00 * vec2(td_wfd_mvx[i00], td_wfd_mvy[i00]); }
+                        if (td_wfd_mvok[i10] != 0u) { wSum += w10; accMv += w10 * vec2(td_wfd_mvx[i10], td_wfd_mvy[i10]); }
+                        if (td_wfd_mvok[i01] != 0u) { wSum += w01; accMv += w01 * vec2(td_wfd_mvx[i01], td_wfd_mvy[i01]); }
+                        if (td_wfd_mvok[i11] != 0u) { wSum += w11; accMv += w11 * vec2(td_wfd_mvx[i11], td_wfd_mvy[i11]); }
                     }
                     else
                     {
-                        c00m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x0, y0), 0).xy;
-                        c10m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x1, y0), 0).xy;
-                        c01m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x0, y1), 0).xy;
-                        c11m = texelFetch(motion_vec, ivec2(motionSlot * TD_CW + x1, y1), 0).xy;
-                        vec2 m00m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x0, y0), 0).xy;
-                        vec2 m10m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x1, y0), 0).xy;
-                        vec2 m01m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x0, y1), 0).xy;
-                        vec2 m11m = texelFetch(motion_meta, ivec2(motionSlot * TD_CW + x1, y1), 0).xy;
-                        cornersOk = (m00m.y >= 0.5) && (m10m.y >= 0.5) && (m01m.y >= 0.5) && (m11m.y >= 0.5) &&
-                                    (!td_is_bad(c00m.x)) && (!td_is_bad(c00m.y)) &&
-                                    (!td_is_bad(c10m.x)) && (!td_is_bad(c10m.y)) &&
-                                    (!td_is_bad(c01m.x)) && (!td_is_bad(c01m.y)) &&
-                                    (!td_is_bad(c11m.x)) && (!td_is_bad(c11m.y));
+                        ivec2 tc00 = ivec2(motionSlot * TD_CW + x0, y0);
+                        if (texelFetch(motion_meta, tc00, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc00, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w00; accMv += w00 * qv; } }
+                        ivec2 tc10 = ivec2(motionSlot * TD_CW + x1, y0);
+                        if (texelFetch(motion_meta, tc10, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc10, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w10; accMv += w10 * qv; } }
+                        ivec2 tc01 = ivec2(motionSlot * TD_CW + x0, y1);
+                        if (texelFetch(motion_meta, tc01, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc01, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w01; accMv += w01 * qv; } }
+                        ivec2 tc11 = ivec2(motionSlot * TD_CW + x1, y1);
+                        if (texelFetch(motion_meta, tc11, 0).y >= 0.5) { vec2 qv = texelFetch(motion_vec, tc11, 0).xy; if (!td_is_bad(qv.x) && !td_is_bad(qv.y)) { wSum += w11; accMv += w11 * qv; } }
                     }
-                    if (cornersOk)
-                    {
-                        vec2 topM = c00m + (c10m - c00m) * fx;
-                        vec2 botM = c01m + (c11m - c01m) * fx;
-                        mvLuma = topM + (botM - topM) * fy;
-                    }
+                    if (wSum > TD_NUM_FLOOR)
+                        mvLuma = accMv / wSum;
                 }
                 vec2 mvCoded = vec2(mvLuma.x / float(TD_CSUB_X), mvLuma.y / float(TD_CSUB_Y));
                 sLocal = vec2(float(sp.x - cax0), float(sp.y - cay0)) + mvCoded;
@@ -1865,8 +1846,10 @@ for (int idx = tid; idx < tileN; idx += 256)
                     }
                 }
                 if (!ldsHit)
-                    td_wfd_sample_direct(sLocal, cActive, sp, wUv, wFlags);
+                    needDirect = true;
             }
+            if (needDirect)
+                td_wfd_sample_direct(sLocal, cActive, sp, wUv, wFlags);
         }
     }
 
@@ -2430,7 +2413,7 @@ for (int sy = 0; sy < subY; ++sy)
             if (td_coded_to_luma_cell(p) == cell)
             {
                 {
-                    vec2 rv = td_in_code2(texelFetch(rec_uv, p, 0).xy);
+                    vec2 rv = td_rec_code2(texelFetch(rec_uv, p, 0).xy);
                     vec2 cv = sameCleanRec ? rv : td_in_code2(texelFetch(cur_uv, p, 0).xy);
                     if (td_is_bad(rv.x) || td_is_bad(rv.y) || td_is_bad(cv.x) || td_is_bad(cv.y))
                     {
@@ -2730,6 +2713,10 @@ if (tid == 0)
     imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, cell.y), vec4(rH2_0.x, rH2_1.x, rH2_2.x, totCurH.x * invN));
     imageStore(ch_ref_energy, ivec2(cell.x, TD_CH + cell.y), vec4(rM2_0.y, rM2_1.y, rM2_2.y, totCurM.y * invN));
     imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, TD_CH + cell.y), vec4(rH2_0.y, rH2_1.y, rH2_2.y, totCurH.y * invN));
+    imageStore(ch_ref_energy, ivec2(cell.x, 2 * TD_CH + cell.y), vec4(rM2_0.x, rM2_1.x, rM2_2.x, totCurM.x * invN));
+    imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), vec4(rH2_0.x, rH2_1.x, rH2_2.x, totCurH.x * invN));
+    imageStore(ch_ref_energy, ivec2(cell.x, 3 * TD_CH + cell.y), vec4(rM2_0.y, rM2_1.y, rM2_2.y, totCurM.y * invN));
+    imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, 3 * TD_CH + cell.y), vec4(rH2_0.y, rH2_1.y, rH2_2.y, totCurH.y * invN));
 
     bool autoFocusDet = false;
     if (needAutoFocus && !cellFocusChange && nAct > 0.5)
@@ -2808,6 +2795,9 @@ if (tid == 0)
     td_c2a_meta[3] = totCurH.y * invN;
     bool effFocus = cellFocusChange || autoFocusDet;
     td_c2a_meta[4] = (effFocus ? 1.0 : 0.0) + (cellNonFinC2a ? 2.0 : 0.0) + (cellOverlayC2a ? 4.0 : 0.0) + (cellBokehSkipH ? 8.0 : 0.0);
+    td_c2a_meta[5] = nAct;
+    td_c2a_meta[6] = float(totBadMask);
+    td_c2a_meta[7] = 0.0;
     imageStore(cell_own_grain, cell, vec4((!cellNonFinC2a && hasCleanSplit) ? s0 : 0.0, (!cellNonFinC2a && hasCleanSplit) ? s1 : 0.0, cellNonFinC2a ? 0.0 : nAct, td_c2a_meta[4]));
     uint dMask = (totBadMask & 7u) | (cellIsFace ? 8u : 0u) | (totBadMask & 16u) | (cellNonFinC2a ? 32u : 0u);
     imageStore(warp_diag, cell, vec4(totBdr, float(dMask), 0.0, 0.0));
@@ -2898,6 +2888,16 @@ if (ly == 0 && lx < 6)
         imageStore(cell_stats_cr, ivec2(b * TD_CW + cell.x, TD_CH + cell.y), r1);
         imageStore(cell_stats_cr, ivec2(b * TD_CW + cell.x, 2 * TD_CH + cell.y), r2);
     }
+    if (s == 1)
+    {
+        td_c2a_m[0] = (!skipMoments && tN > 0.5 && (tN < td_c2a_meta[5] - 0.5 || td_c2a_meta[6] > 0.5)) ? 1u : 0u;
+        td_c2a_m[2] = floatBitsToUint(tN);
+    }
+    if (s == 2)
+    {
+        td_c2a_m[1] = (!skipMoments && tN > 0.5 && (tN < td_c2a_meta[5] - 0.5 || td_c2a_meta[6] > 0.5)) ? 1u : 0u;
+        td_c2a_m[3] = floatBitsToUint(tN);
+    }
 }
 
 // Phase 3: Unsplit H-band Projection-IR stats (0 barriers when skipped!).
@@ -2951,6 +2951,146 @@ else
         imageStore(proj_ir, ivec2(TD_CW + cell.x, cell.y), vec4(p7, p9, p11, p13));
         imageStore(proj_ir, ivec2(cell.x, TD_CH + cell.y), vec4(p0, p2, p4, p6));
         imageStore(proj_ir, ivec2(TD_CW + cell.x, TD_CH + cell.y), vec4(p8, p10, p12, p14));
+    }
+}
+memoryBarrierShared();
+barrier();
+bool needAvM = (td_c2a_m[0] != 0u);
+bool needAvH = (td_c2a_m[1] != 0u);
+if (needAvM || needAvH)
+{
+    vec2 avCurM = vec2(0.0), avRefM0 = vec2(0.0), avRefM1 = vec2(0.0), avRefM2 = vec2(0.0);
+    vec2 avCurH = vec2(0.0), avRefH0 = vec2(0.0), avRefH1 = vec2(0.0), avRefH2 = vec2(0.0);
+    int avMask = (needAvM ? cellGateMaskMH : 0) | (needAvH ? cellGateMaskH : 0);
+    for (int sy = 0; sy < subY; ++sy)
+    {
+        for (int sx = 0; sx < subX; ++sx)
+        {
+            int oy = sy * 8 + ly;
+            int ox = sx * 8 + lx;
+            int py = cellStartY + oy;
+            int px = cellStartX + ox;
+#if defined(TD_CHECKERBOARD_STATS) && TD_CHECKERBOARD_STATS
+            bool cbTake = (((ox ^ oy) & 1) == 0);
+#else
+            bool cbTake = true;
+#endif
+            if (cbTake && oy < cellH && ox < cellW && py >= cy0 && py < cy1 && px >= cx0 && px < cx1)
+            {
+                ivec2 p = ivec2(px, py);
+                if (td_coded_to_luma_cell(p) == cell)
+                {
+                    uint packedFl = uint(round(texelFetch(ref_flags, p, 0).x * 65535.0));
+                    int rVm = 0;
+                    if (K > 0 && (td_unpack_ref_flags(packedFl, 0) & 1) != 0) rVm |= 1;
+                    if (K > 1 && (td_unpack_ref_flags(packedFl, 1) & 1) != 0) rVm |= 2;
+                    if (K > 2 && (td_unpack_ref_flags(packedFl, 2) & 1) != 0) rVm |= 4;
+                    bool doM = needAvM && (cellGateMaskMH != 0) && ((rVm & cellGateMaskMH) == cellGateMaskMH);
+                    bool doH = needAvH && (cellGateMaskH != 0) && ((rVm & cellGateMaskH) == cellGateMaskH);
+                    if (doM || doH)
+                    {
+                        vec4 cMH = td_ch_unpack_mh(texelFetch(cur_mh, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                        if (doM) cMH.xy = cMH.xy - td_ch_fetch_l(cur_l, p, cHalfActive);
+#endif
+                        vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
+                        if ((avMask & 1) != 0)
+                        {
+                            r0 = td_ch_unpack_mh(texelFetch(ref_mh_0, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                            if (doM) r0.xy = r0.xy - td_ch_fetch_l(ref_l_0, p, cHalfActive);
+#endif
+                        }
+                        if ((avMask & 2) != 0)
+                        {
+                            r1 = td_ch_unpack_mh(texelFetch(ref_mh_1, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                            if (doM) r1.xy = r1.xy - td_ch_fetch_l(ref_l_1, p, cHalfActive);
+#endif
+                        }
+                        if ((avMask & 4) != 0)
+                        {
+                            r2 = td_ch_unpack_mh(texelFetch(ref_mh_2, p, 0));
+#if defined(TD_CH_HALF_L) && TD_CH_HALF_L
+                            if (doM) r2.xy = r2.xy - td_ch_fetch_l(ref_l_2, p, cHalfActive);
+#endif
+                        }
+                        if (doM)
+                        {
+                            bool okM = true;
+                            if ((cellGateMaskMH & 1) != 0) { vec2 d = cMH.xy - r0.xy; if (td_is_bad(d.x) || td_is_bad(d.y)) okM = false; }
+                            if (okM && (cellGateMaskMH & 2) != 0) { vec2 d = cMH.xy - r1.xy; if (td_is_bad(d.x) || td_is_bad(d.y)) okM = false; }
+                            if (okM && (cellGateMaskMH & 4) != 0) { vec2 d = cMH.xy - r2.xy; if (td_is_bad(d.x) || td_is_bad(d.y)) okM = false; }
+                            if (okM)
+                            {
+                                avCurM += cMH.xy * cMH.xy;
+                                if ((cellGateMaskMH & 1) != 0) avRefM0 += r0.xy * r0.xy;
+                                if ((cellGateMaskMH & 2) != 0) avRefM1 += r1.xy * r1.xy;
+                                if ((cellGateMaskMH & 4) != 0) avRefM2 += r2.xy * r2.xy;
+                            }
+                        }
+                        if (doH)
+                        {
+                            bool okH = true;
+                            if ((cellGateMaskH & 1) != 0) { vec2 d = cMH.zw - r0.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; }
+                            if (okH && (cellGateMaskH & 2) != 0) { vec2 d = cMH.zw - r1.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; }
+                            if (okH && (cellGateMaskH & 4) != 0) { vec2 d = cMH.zw - r2.zw; if (td_is_bad(d.x) || td_is_bad(d.y)) okH = false; }
+                            if (okH)
+                            {
+                                avCurH += cMH.zw * cMH.zw;
+                                if ((cellGateMaskH & 1) != 0) avRefH0 += r0.zw * r0.zw;
+                                if ((cellGateMaskH & 2) != 0) avRefH1 += r1.zw * r1.zw;
+                                if ((cellGateMaskH & 4) != 0) avRefH2 += r2.zw * r2.zw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    td_c2a_sh[0  * 65 + tid] = avCurM.x;  td_c2a_sh[1  * 65 + tid] = avCurM.y;
+    td_c2a_sh[2  * 65 + tid] = avRefM0.x; td_c2a_sh[3  * 65 + tid] = avRefM0.y;
+    td_c2a_sh[4  * 65 + tid] = avRefM1.x; td_c2a_sh[5  * 65 + tid] = avRefM1.y;
+    td_c2a_sh[6  * 65 + tid] = avRefM2.x; td_c2a_sh[7  * 65 + tid] = avRefM2.y;
+    td_c2a_sh[8  * 65 + tid] = avCurH.x;  td_c2a_sh[9  * 65 + tid] = avCurH.y;
+    td_c2a_sh[10 * 65 + tid] = avRefH0.x; td_c2a_sh[11 * 65 + tid] = avRefH0.y;
+    td_c2a_sh[12 * 65 + tid] = avRefH1.x; td_c2a_sh[13 * 65 + tid] = avRefH1.y;
+    td_c2a_sh[14 * 65 + tid] = avRefH2.x; td_c2a_sh[15 * 65 + tid] = avRefH2.y;
+    memoryBarrierShared();
+    barrier();
+    if (tid < 32)
+    {
+        int s = tid & 15;
+        int halfIdx = tid >> 4;
+        int bo = s * 65 + halfIdx * 32;
+        float acc = 0.0;
+        for (int i = 0; i < 32; ++i) acc += td_c2a_sh[bo + i];
+        td_c2a_row[s * 2 + halfIdx] = acc;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (tid == 0)
+    {
+        if (needAvM)
+        {
+            float invAvM = 1.0 / uintBitsToFloat(td_c2a_m[2]);
+            vec2 cM = vec2(td_c2a_row[0] + td_c2a_row[1], td_c2a_row[2] + td_c2a_row[3]) * invAvM;
+            vec2 m0 = vec2(td_c2a_row[4] + td_c2a_row[5], td_c2a_row[6] + td_c2a_row[7]) * invAvM;
+            vec2 m1 = vec2(td_c2a_row[8] + td_c2a_row[9], td_c2a_row[10] + td_c2a_row[11]) * invAvM;
+            vec2 m2 = vec2(td_c2a_row[12] + td_c2a_row[13], td_c2a_row[14] + td_c2a_row[15]) * invAvM;
+            imageStore(ch_ref_energy, ivec2(cell.x, 2 * TD_CH + cell.y), vec4(m0.x, m1.x, m2.x, cM.x));
+            imageStore(ch_ref_energy, ivec2(cell.x, 3 * TD_CH + cell.y), vec4(m0.y, m1.y, m2.y, cM.y));
+        }
+        if (needAvH)
+        {
+            float invAvH = 1.0 / uintBitsToFloat(td_c2a_m[3]);
+            vec2 cH = vec2(td_c2a_row[16] + td_c2a_row[17], td_c2a_row[18] + td_c2a_row[19]) * invAvH;
+            vec2 h0 = vec2(td_c2a_row[20] + td_c2a_row[21], td_c2a_row[22] + td_c2a_row[23]) * invAvH;
+            vec2 h1 = vec2(td_c2a_row[24] + td_c2a_row[25], td_c2a_row[26] + td_c2a_row[27]) * invAvH;
+            vec2 h2 = vec2(td_c2a_row[28] + td_c2a_row[29], td_c2a_row[30] + td_c2a_row[31]) * invAvH;
+            imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, 2 * TD_CH + cell.y), vec4(h0.x, h1.x, h2.x, cH.x));
+            imageStore(ch_ref_energy, ivec2(TD_CW + cell.x, 3 * TD_CH + cell.y), vec4(h0.y, h1.y, h2.y, cH.y));
+        }
     }
 }
 )GLSL";
@@ -3189,10 +3329,15 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
     for (int b = 0; b < 3; ++b)
     {
         vec4 outRec = vec4(0.0);
-        vec4 outRecPerRef[3];
+        vec4 outRecPerRef[4];
         outRecPerRef[0] = vec4(0.0);
         outRecPerRef[1] = vec4(0.0);
         outRecPerRef[2] = vec4(0.0);
+        outRecPerRef[3] = vec4(0.0);
+        bool bestBlurPerRef[4];
+        bestBlurPerRef[0] = true; bestBlurPerRef[1] = true; bestBlurPerRef[2] = true; bestBlurPerRef[3] = true;
+        float bestCkkPerRef[4];
+        bestCkkPerRef[0] = 1e30; bestCkkPerRef[1] = 1e30; bestCkkPerRef[2] = 1e30; bestCkkPerRef[3] = 1e30;
         if (!cellNonFin && !isFace && !focusChange && !(isDefoc && (b >= ((u_bokeh_mode > 1.5) ? 2 : 1) || !bokehAllowL)) && !(coarseOnly && b >= 1) && !((u_realtime_lm_only > 0.5 || bokehSkipHEb) && b == 2))
         {
             int centerMask = 0;
@@ -3248,7 +3393,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                         }
                         if (b >= 1)
                         {
-                            vec4 nRefEC = texelFetch(ch_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, chIdx * TD_CH + ncy), 0);
+                            vec4 nRefEC = texelFetch(ch_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, (2 + chIdx) * TD_CH + ncy), 0);
                             poolCurESum += nc * nRefEC.w;
                             poolRefESum += nc * nRefEC.xyz;
                             poolECnt += nc;
@@ -3439,8 +3584,23 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
                             vec4 recK = vec4(clipC, rawC, vSample, float(cellAc + 1));
                             if (asymEbLoop)
                             {
-                                int rs = min(td_ref_role(k), 2);
-                                outRecPerRef[rs] = recK;
+                                int rs = min(td_ref_role(k), 3);
+                                bool betterRs = !(outRecPerRef[rs].w > 0.5);
+                                if (!betterRs)
+                                {
+                                    if (blurrierEb != bestBlurPerRef[rs])
+                                        betterRs = !blurrierEb;
+                                    else if (abs(vSample - outRecPerRef[rs].z) <= 1e-6 * outRecPerRef[rs].z)
+                                        betterRs = (C[k][k] < bestCkkPerRef[rs]);
+                                    else
+                                        betterRs = (vSample < outRecPerRef[rs].z);
+                                }
+                                if (betterRs)
+                                {
+                                    outRecPerRef[rs] = recK;
+                                    bestBlurPerRef[rs] = blurrierEb;
+                                    bestCkkPerRef[rs] = C[k][k];
+                                }
                             }
                             else
                             {
@@ -3471,6 +3631,7 @@ for (int chIdx = 0; chIdx < 2; ++chIdx)
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, (0 * 2 + chIdx) * TD_CH + cell.y), outRecPerRef[0]);
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, (1 * 2 + chIdx) * TD_CH + cell.y), outRecPerRef[1]);
             imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, (2 * 2 + chIdx) * TD_CH + cell.y), outRecPerRef[2]);
+            imageStore(eb_scratch, ivec2(b * TD_CW + cell.x, (3 * 2 + chIdx) * TD_CH + cell.y), outRecPerRef[3]);
         }
         else
         {

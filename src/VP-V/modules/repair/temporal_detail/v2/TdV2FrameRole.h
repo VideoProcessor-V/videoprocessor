@@ -279,7 +279,8 @@ namespace TdV2
 		bool bilinearWarp = false,
 		const std::vector<double>* prevOwnDiffVarM = nullptr,
 		const std::vector<double>* prevOwnDiffVarH = nullptr,
-		const std::vector<double>* prevRetainedGrainVar = nullptr);
+		const std::vector<double>* prevRetainedGrainVar = nullptr,
+		const std::vector<uint16_t>* cellValidCounts = nullptr);
 
 	// =========================================================================
 	// Pass 3B — Forensic Blind Keyframe / Peak Detector (TD-GOP-PEAK-V2)
@@ -381,7 +382,7 @@ namespace TdV2
 	class AlignedSharpnessTracker
 	{
 	public:
-		static constexpr size_t kMaxRunningWindow = 9;
+		static constexpr size_t kMaxRunningWindow = 10;
 
 		void Reset();
 

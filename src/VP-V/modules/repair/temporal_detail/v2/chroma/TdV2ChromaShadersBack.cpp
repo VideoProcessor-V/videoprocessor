@@ -528,7 +528,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                     }
                     if (b >= 1)
                     {
-                        vec4 nRefEC = texelFetch(ch_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, chIdx * TD_CH + ncy), 0);
+                        vec4 nRefEC = texelFetch(ch_ref_energy, ivec2(((b == 1) ? 0 : TD_CW) + ncx, (2 + chIdx) * TD_CH + ncy), 0);
                         poolCurESum += nc * nRefEC.w;
                         poolRefESum += nc * nRefEC.xyz;
                         poolECnt += nc;
@@ -560,7 +560,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
         float ebPriorU = max(0.0, ebT.x);
         float ebTauSq = max(0.0, ebT.y);
         bool ebHasA2e = (ebT.z > 0.5) && (ebPriorU >= 0.0);
-        bool ebValid = enableEb && !coarseOnly && (ebT.z > 0.5) && (ebPriorU > 0.0);
+        bool ebValid = enableEb && !coarseOnly && (ebT.z > 0.5);
         float bGain = td_band_gain(b);
         float a2BandTransfer = (coarseOnly && b == 0) ? 1.0 : bGain;
         float psdScale = td_psd_scale(b);
@@ -628,12 +628,12 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
             {
                 if ((centerMask & (1 << k)) == 0) continue;
                 bool exactCopy = td_is_exact_copy(k);
-                int rsK = min(td_ref_role(k), 2);
+                int rsK = min(td_ref_role(k), 3);
                 vec4 ebTk = asymBlindC ? texelFetch(eb_prior, ivec2(rsK * 6 + b * 2 + cellAc, chIdx), 0) : ebT;
                 float ebPriorUK = max(0.0, ebTk.x);
                 float ebTauSqK = max(0.0, ebTk.y);
                 bool ebHasA2eK = (ebTk.z > 0.5) && (ebPriorUK >= 0.0);
-                bool ebValidK = enableEb && !coarseOnly && (ebTk.z > 0.5) && (asymBlindC || ebPriorUK > 0.0);
+                bool ebValidK = enableEb && !coarseOnly && (ebTk.z > 0.5);
                 if (asymBlindC && ebHasA2eK)
                 {
                     anyEbHasA2e = true;
@@ -874,7 +874,7 @@ vec2 ownGrainVar = (ogCntPool > 0.5) ? max(vec2(0.0), ogSumPool / ogCntPool) : v
                 int nC = 0;
                 for (int k = 0; k < K; ++k)
                 {
-                    if (!td_is_exact_copy(k))
+                    if ((centerMask & (1 << k)) != 0 && !td_is_exact_copy(k))
                     {
                         float ckPos = max(0.0, cVec[k]);
                         sumC += ckPos;
@@ -1813,9 +1813,7 @@ for (int b = 0; b < 3; ++b)
         }
 
         float ownU = leanLumaReuse ? 0.0 : max(0.0, ownD.w);
-        float bandVar = (u_enable_asym_blind_c > 0.5)
-            ? (leanLumaReuse ? fallbackBandVar : ownU)
-            : ((ownU > 0.0) ? ownU : fallbackBandVar);
+        float bandVar = leanLumaReuse ? fallbackBandVar : ownU;
         if (chIdx == 0) sumBandVar.x += bandVar;
         else            sumBandVar.y += bandVar;
         float bound = u_pixel_bound_kappa * sqrt(max(0.0, bandVar));
@@ -2002,7 +2000,7 @@ for (int sy = 0; sy < subY; ++sy)
 
         int pedX = validRect ? clamp(baseX, xMin, xMax) : clamp(baseX, 0, TD_CH_W - 1);
         int pedY = validRect ? clamp(baseY, yMin, yMax) : clamp(baseY, 0, TD_CH_H - 1);
-        vec2 cR = td_in_code2(texelFetch(rec_uv, ivec2(pedX, pedY), 0).xy);
+        vec2 cR = td_rec_code2(texelFetch(rec_uv, ivec2(pedX, pedY), 0).xy);
         if (td_is_bad(cR.x)) cR.x = 0.0;
         if (td_is_bad(cR.y)) cR.y = 0.0;
 
@@ -2015,7 +2013,7 @@ for (int sy = 0; sy < subY; ++sy)
             int clx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_CH_W - 1);
             int cly = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_CH_H - 1);
             ivec2 sp = ivec2(clx, cly);
-            vec2 rv = td_in_code2(texelFetch(rec_uv, sp, 0).xy);
+            vec2 rv = td_rec_code2(texelFetch(rec_uv, sp, 0).xy);
             vec2 cv = sameCleanRec ? rv : td_in_code2(texelFetch(cur_uv, sp, 0).xy);
             vec2 dv = texelFetch(coded_delta_raw, sp, 0).xy;
             if (td_is_bad(rv.x)) rv.x = 0.0;
@@ -2521,7 +2519,7 @@ int hN = tileDim * 16;
 
 int pedX = validRect ? clamp(wgBaseX, xMin, xMax) : clamp(wgBaseX, 0, TD_CH_W - 1);
 int pedY = validRect ? clamp(wgBaseY, yMin, yMax) : clamp(wgBaseY, 0, TD_CH_H - 1);
-vec2 cR = td_in_code2(texelFetch(rec_uv, ivec2(pedX, pedY), 0).xy);
+vec2 cR = td_rec_code2(texelFetch(rec_uv, ivec2(pedX, pedY), 0).xy);
 if (td_is_bad(cR.x)) cR.x = 0.0;
 if (td_is_bad(cR.y)) cR.y = 0.0;
 
@@ -2539,7 +2537,7 @@ for (int idx = tid; idx < tileN; idx += 256)
     int clx = validRect ? clamp(gx, xMin, xMax) : clamp(gx, 0, TD_CH_W - 1);
     int cly = validRect ? clamp(gy, yMin, yMax) : clamp(gy, 0, TD_CH_H - 1);
     ivec2 sp = ivec2(clx, cly);
-    vec2 rv = td_in_code2(texelFetch(rec_uv, sp, 0).xy);
+    vec2 rv = td_rec_code2(texelFetch(rec_uv, sp, 0).xy);
     vec2 cv = sameCleanRec ? rv : td_in_code2(texelFetch(cur_uv, sp, 0).xy);
     vec2 dv = texelFetch(coded_delta_raw, sp, 0).xy;
     if (td_is_bad(rv.x)) rv.x = 0.0;
@@ -3134,7 +3132,7 @@ for (int sy = 0; sy < subY; ++sy)
             ivec2 p = ivec2(px, py);
             if (td_coded_to_luma_cell(p) == cell)
             {
-                vec2 rv = td_in_code2(texelFetch(rec_uv, p, 0).xy);
+                vec2 rv = td_rec_code2(texelFetch(rec_uv, p, 0).xy);
                 vec2 cv = sameCleanRec ? rv : td_in_code2(texelFetch(cur_uv, p, 0).xy);
                 if (td_is_bad(rv.x) || td_is_bad(rv.y) || td_is_bad(cv.x) || td_is_bad(cv.y))
                     badMask |= 32u;
@@ -3142,10 +3140,10 @@ for (int sy = 0; sy < subY; ++sy)
                 int xp = min(xClampHi, px + 1);
                 int ym = max(cay0, py - 1);
                 int yp = min(yClampHi, py + 1);
-                vec2 cXm = sameCleanRec ? td_in_code2(texelFetch(rec_uv, ivec2(xm, py), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(xm, py), 0).xy);
-                vec2 cXp = sameCleanRec ? td_in_code2(texelFetch(rec_uv, ivec2(xp, py), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(xp, py), 0).xy);
-                vec2 cYm = sameCleanRec ? td_in_code2(texelFetch(rec_uv, ivec2(px, ym), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(px, ym), 0).xy);
-                vec2 cYp = sameCleanRec ? td_in_code2(texelFetch(rec_uv, ivec2(px, yp), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(px, yp), 0).xy);
+                vec2 cXm = sameCleanRec ? td_rec_code2(texelFetch(rec_uv, ivec2(xm, py), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(xm, py), 0).xy);
+                vec2 cXp = sameCleanRec ? td_rec_code2(texelFetch(rec_uv, ivec2(xp, py), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(xp, py), 0).xy);
+                vec2 cYm = sameCleanRec ? td_rec_code2(texelFetch(rec_uv, ivec2(px, ym), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(px, ym), 0).xy);
+                vec2 cYp = sameCleanRec ? td_rec_code2(texelFetch(rec_uv, ivec2(px, yp), 0).xy) : td_in_code2(texelFetch(cur_uv, ivec2(px, yp), 0).xy);
                 if (!td_is_bad(cv.x) && !td_is_bad(cv.y) &&
                     !td_is_bad(cXm.x) && !td_is_bad(cXm.y) &&
                     !td_is_bad(cXp.x) && !td_is_bad(cXp.y) &&
@@ -3453,7 +3451,7 @@ if (gateOpen)
         }
         float rawSc = (u_cell_prior_has_step_scale > 0.5) ? texelFetch(cell_prior, cell, 0).z : 1.0;
         float stepSc = (td_is_bad(rawSc) || !(rawSc > 0.0)) ? 1.0 : clamp(rawSc, u_step_scale_min, u_step_scale_max);
-        float nEffL = max(1.0, n / 39.269908169872416);
+        float nEffL = max(1.0, n / TD_CORR_AREA_L);
         float cLim = (u_enable_asym_blind_c > 0.5)
             ? (u_limit_kappa * sqrt(max(u_step_noise_var * stepSc * stepSc, u_quant_var) / nEffL))
             : (u_limit_kappa * sqrt(max(u_step_noise_var * stepSc * stepSc, u_quant_var) * u_gain_low));

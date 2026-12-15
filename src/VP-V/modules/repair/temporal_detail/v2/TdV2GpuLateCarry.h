@@ -40,9 +40,13 @@ namespace Gpu
 		// clean = 1/8 code/LSB at zero 4096/65535 ([-512, +7679.875]). Zero-error round-trip for every integer code/delta!
 		constexpr const char* kPassLateCarryPackHelpers = R"GLSL(
 const float TD_LC_DELTA_Z = 32768.0 / 65535.0;
-const float TD_LC_DELTA_SCALE = 65535.0 / 256.0;
+#ifndef TD_LC_DELTA_SCALE
+#define TD_LC_DELTA_SCALE (65535.0 / 256.0)
+#endif
 const float TD_LC_CLEAN_Z = 4096.0 / 65535.0;
-const float TD_LC_CLEAN_SCALE = 65535.0 / 8.0;
+#ifndef TD_LC_CLEAN_SCALE
+#define TD_LC_CLEAN_SCALE (65535.0 / 8.0)
+#endif
 
 float td_lc_pack_delta(float d)
 {
@@ -68,7 +72,7 @@ ivec2 p = ivec2(gl_GlobalInvocationID.xy);
 if (p.x >= TD_W || p.y >= TD_H)
     return;
 float d = texelFetch(src_delta, p, 0).x;
-float c = texelFetch(src_clean, p, 0).x * u_clean_code_scale;
+float c = td_unpack_bridge_code(texelFetch(src_clean, p, 0).x, u_clean_code_scale);
 bool bad = td_is_bad(d) || td_is_bad(c);
 imageStore(dst_delta, p, vec4(td_lc_pack_delta(bad ? 0.0 : d), 0.0, 0.0, 0.0));
 imageStore(dst_clean, p, vec4(td_lc_pack_clean(bad ? 0.0 : c), 0.0, 0.0, 0.0));
@@ -95,7 +99,7 @@ int ax1 = int(round(u_ax1));
 int ay1 = int(round(u_ay1));
 if (ax1 <= ax0 || ay1 <= ay0 || p.x < ax0 || p.x >= ax1 || p.y < ay0 || p.y >= ay1)
 {
-    float oobC = texelFetch(cur_clean, p, 0).x * u_clean_code_scale;
+    float oobC = td_unpack_bridge_code(texelFetch(cur_clean, p, 0).x, u_clean_code_scale);
     imageStore(out_delta, p, vec4(0.0));
     imageStore(next_delta, p, vec4(td_lc_pack_delta(0.0), 0.0, 0.0, 0.0));
     imageStore(next_clean, p, vec4(td_lc_pack_clean(td_is_bad(oobC) ? 0.0 : oobC), 0.0, 0.0, 0.0));
@@ -109,7 +113,7 @@ int motXOff = max(0, int(round(u_mot_x_off)));
 vec2 mv = texelFetch(motion_vec, ivec2(cx + motXOff, cy), 0).xy;
 vec2 mm = texelFetch(motion_meta, ivec2(cx + motXOff, cy), 0).xy;
 int mCls = int(round(mm.x));
-float curC = texelFetch(cur_clean, p, 0).x * u_clean_code_scale;
+float curC = td_unpack_bridge_code(texelFetch(cur_clean, p, 0).x, u_clean_code_scale);
 
 // UPG-HIGH-3 / RED-BUG-4: Strictly zero delta on Overlay (3), DynamicTexture (4), invalid motion, or non-finite values!
 if (mm.y < 0.5 || mCls == TD_CLS_OVERLAY || mCls == TD_CLS_DYN_TEX || td_is_bad(mv.x) || td_is_bad(mv.y) || td_is_bad(curC))
@@ -235,6 +239,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		double pixelBoundKappa = kPixelBoundKappaDefault;
 		int cellPx = kCanonicalBlockPx;
 		double curCleanCodeScale = 1.0; // F2: 1.0 for R32F codes, 1/nativeCuY for R16 UNORM bridge
+		int sourceBits = 0; // PROD-05: 0 = inherit OnOnTimeFrameGpu / default 10-bit; 8..16 scales R16 span by DepthScale(bits)
 	};
 
 	struct GpuLateCarryDecision
@@ -310,6 +315,9 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			motMetaTex_ = nullptr;
 			foMaskUploadTex_ = nullptr;
 			ownerGpu_ = nullptr;
+			storedBits_ = 0;
+			lastHeaderBits_ = 10;
+			cachedScaleDefines_.clear();
 		}
 
 		void Reset(pl_gpu gpu = nullptr)
@@ -322,6 +330,9 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			curSlot_ = 0;
 			hasPresentedSeq_ = false;
 			lastPresentedSeq_ = 0;
+			storedBits_ = 0;
+			lastHeaderBits_ = 10;
+			cachedScaleDefines_.clear();
 			const bool canDestroy = (gpu != nullptr) && (ownerGpu_ == nullptr || gpu == ownerGpu_);
 			if (canDestroy)
 			{
@@ -397,7 +408,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			pl_tex curDeltaTex,
 			pl_tex curCleanTex,
 			StandInRegistry* standIns = nullptr,
-			double curCleanCodeScale = 1.0)
+			double curCleanCodeScale = 1.0,
+			int sourceBits = 10)
 		{
 			if (!gpu || !dispatch || !curDeltaTex || !curCleanTex)
 				return false;
@@ -419,9 +431,12 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			}
 			ownerGpu_ = gpu;
 
+			const int effSourceBits = (sourceBits >= 8 && sourceBits <= 16) ? sourceBits : 10;
 			const int cw = (w + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
 			const int ch = (h + kCanonicalBlockPx - 1) / kCanonicalBlockPx;
+			std::string scaleDefs = BuildScaleDefinesForBits(effSourceBits);
 			const std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, kCanonicalBlockPx) +
+				scaleDefs +
 				Shaders::kCoreHelpers + LateCarryShaders::kPassLateCarryPackHelpers;
 			float uCleanScale = (std::isfinite(curCleanCodeScale) && curCleanCodeScale > 0.0)
 				? static_cast<float>(curCleanCodeScale)
@@ -440,6 +455,8 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				return false;
 			}
 
+			CommitScaleDefinesForBits(effSourceBits, std::move(scaleDefs));
+			storedBits_ = effSourceBits;
 			curSlot_ = 0;
 			prevW_ = w;
 			prevH_ = h;
@@ -543,6 +560,13 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			{
 				++lateStreak_;
 				return makeExpired(!hasPrev_ ? "no stored delta (cut/reset)" : "geometry mismatch vs stored delta");
+			}
+			if (in.sourceBits >= 8 && in.sourceBits <= 16 && storedBits_ > 0 && in.sourceBits != storedBits_)
+			{
+				hasPrev_ = false;
+				storedBits_ = 0;
+				++lateStreak_;
+				return makeExpired("sourceBits changed vs stored delta");
 			}
 			if (!hadPrevSeq || in.seq != prevSeq + 1u)
 			{
@@ -694,6 +718,10 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 			std::string hdr = Detail::StaticGeomDefines(w, h, cw, ch, cellPx);
 			hdr += VpvGpu::DefineInt("TD_CLS_OVERLAY", static_cast<int>(RegionMotionClass::Overlay));
 			hdr += VpvGpu::DefineInt("TD_CLS_DYN_TEX", static_cast<int>(RegionMotionClass::DynamicTexture));
+			const int fallbackBits = (storedBits_ >= 8 && storedBits_ <= 16) ? storedBits_ : lastHeaderBits_;
+			const int effSourceBits = (in.sourceBits >= 8 && in.sourceBits <= 16) ? in.sourceBits : fallbackBits;
+			std::string scaleDefs = BuildScaleDefinesForBits(effSourceBits);
+			hdr += scaleDefs;
 			if (foTex != nullptr)
 				hdr += "#define TD_LC_HAS_FO_MASK 1\n";
 			hdr += Shaders::kCoreHelpers;
@@ -734,6 +762,7 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 				return makeExpired("td_v2_lc_warp_decay dispatch failed");
 			}
 
+			CommitScaleDefinesForBits(effSourceBits, std::move(scaleDefs));
 			curSlot_ = nextSlot;
 			++lateCarriedFrames_;
 			dec.carried = true;
@@ -760,6 +789,26 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		const std::string& LastDiscardStatus() const { return lastDiscardStatus_; }
 
 	private:
+		std::string BuildScaleDefinesForBits(int effBits) const
+		{
+			const int clamped = (effBits >= 8 && effBits <= 16) ? effBits : 10;
+			if (!cachedScaleDefines_.empty() && lastHeaderBits_ == clamped)
+				return cachedScaleDefines_;
+			const double ds = DepthScale(clamped);
+			return VpvGpu::Define("TD_LC_DELTA_SCALE", (65535.0 / 256.0) * ds) +
+			       VpvGpu::Define("TD_LC_CLEAN_SCALE", (65535.0 / 8.0) * ds);
+		}
+
+		void CommitScaleDefinesForBits(int effBits, std::string&& defs)
+		{
+			const int clamped = (effBits >= 8 && effBits <= 16) ? effBits : 10;
+			if (cachedScaleDefines_.empty() || lastHeaderBits_ != clamped)
+			{
+				lastHeaderBits_ = clamped;
+				cachedScaleDefines_ = std::move(defs);
+			}
+		}
+
 		bool hasPrev_ = false;
 		int prevW_ = 0;
 		int prevH_ = 0;
@@ -780,6 +829,9 @@ imageStore(next_valid, p, vec4(outV, 0.0, 0.0, 0.0));
 		pl_tex motVecTex_ = nullptr;
 		pl_tex motMetaTex_ = nullptr;
 		pl_tex foMaskUploadTex_ = nullptr;
+		int storedBits_ = 0;
+		int lastHeaderBits_ = 10;
+		std::string cachedScaleDefines_;
 		FeatureTextureIdle::Releaser idleReleaser_;
 	};
 

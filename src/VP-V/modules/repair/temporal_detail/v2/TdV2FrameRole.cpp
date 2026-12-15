@@ -780,7 +780,8 @@ namespace TdV2
 		bool bilinearWarp,
 		const std::vector<double>* prevOwnDiffVarM,
 		const std::vector<double>* prevOwnDiffVarH,
-		const std::vector<double>* prevRetainedGrainVar)
+		const std::vector<double>* prevRetainedGrainVar,
+		const std::vector<uint16_t>* cellValidCounts)
 	{
 		AlignedSharpnessSummary out;
 		out.exactCopyFracPrev1 = exactCopyFracPrev1;
@@ -798,8 +799,10 @@ namespace TdV2
 		const BandWhiteNoiseGains gains = ComputeBandWhiteNoiseGains(effTopSigma);
 		const double depthScale = DepthScale(sourceBits);
 		const double baseQuantVar = (depthScale * depthScale) / 12.0;
-		// Exact 0-dB SNR texture floor in the (M + H) band domain against 1-LSB quantization noise.
-		const double textureFloor = 2.0 * (gains.mid + gains.fine) * baseQuantVar;
+		// Exact 0-dB SNR texture floors in M, H, and (M + H) band domains against 1-LSB quantization noise.
+		const double midTexFloor = 2.0 * gains.mid * baseQuantVar;
+		const double fineTexFloor = 2.0 * gains.fine * baseQuantVar;
+		const double textureFloor = midTexFloor + fineTexFloor;
 
 		const bool hasSymmetric = (revPrevMidEnergy != nullptr && revPrevFineEnergy != nullptr &&
 		                           revCurWarpedMidEnergy != nullptr && revCurWarpedFineEnergy != nullptr &&
@@ -856,18 +859,15 @@ namespace TdV2
 			}
 			const double eCurM = (std::max)(0.0, cm - grainLeakM);
 			const double eCurH = (std::max)(0.0, ch - grainLeakH);
-			const double eCur = eCurM + eCurH;
 
-			const double betaMp = (std::max)(BandWarpVarianceGain(1, bilinearWarp, vx, vy, effTopSigma), kRoleNumFloor);
-			const double betaHp = (std::max)(BandWarpVarianceGain(2, bilinearWarp, vx, vy, effTopSigma), kRoleNumFloor);
+			const double betaMp = (std::max)(BandWarpVarianceGain(1, bilinearWarp, vx, vy, effTopSigma), 0.05);
+			const double betaHp = (std::max)(BandWarpVarianceGain(2, bilinearWarp, vx, vy, effTopSigma), 0.05);
 			const double ePrevM = (std::max)(0.0, (pm / betaMp) - prevGrainLeakM);
 			// Debias sub-pixel M/H-band warp attenuation (bicubic or bilinear) so fractional pans do not bias r_t.
 			const double ePrevH = (std::max)(0.0, (ph / betaHp) - prevGrainLeakH);
-			const double ePrev = ePrevM + ePrevH;
 
-			if (eCur <= textureFloor || ePrev <= textureFloor)
-				continue;
-
+			bool useM = (eCurM > midTexFloor && ePrevM > midTexFloor);
+			bool useH = (eCurH > fineTexFloor && ePrevH > fineTexFloor);
 			if (prevOwnDiffVarM != nullptr && prevOwnDiffVarH != nullptr &&
 			    i < prevOwnDiffVarM->size() && i < prevOwnDiffVarH->size())
 			{
@@ -875,17 +875,29 @@ namespace TdV2
 				const double ownCkkH = (*prevOwnDiffVarH)[i];
 				if (std::isfinite(ownCkkM) && std::isfinite(ownCkkH))
 				{
-					// Stage-2 Amendment 2C: 2-sigma cross-spectral coherence strictly in raw post-warp domain
-					const double dotRaw = 0.5 * ((cm + pm - ownCkkM) + (ch + ph - ownCkkH));
-					const double nEffM = EffectiveSamplesForBand(1, 256.0, effTopSigma);
-					const double nEffH = EffectiveSamplesForBand(2, 256.0, effTopSigma);
-					const double seDot = std::sqrt(
-						((std::max)(0.0, cm) * (std::max)(0.0, pm)) / nEffM +
-						((std::max)(0.0, ch) * (std::max)(0.0, ph)) / nEffH);
-					if (!(dotRaw > (std::max)(textureFloor, 2.0 * seDot)))
-						continue;
+					// PROD-09 + PROD-10: Band-separated 2-sigma cross-spectral coherence with partial-cell nEff scaling
+					// so heavy dark H-band grain (large seH) never zeroes a clean, coherent M-band GOP sharpness step.
+					const double cellCnt = (cellValidCounts != nullptr && i < cellValidCounts->size() && (*cellValidCounts)[i] > 0u)
+						? static_cast<double>((*cellValidCounts)[i])
+						: 256.0;
+					const double nEffM = EffectiveSamplesForBand(1, cellCnt, effTopSigma);
+					const double nEffH = EffectiveSamplesForBand(2, cellCnt, effTopSigma);
+					const double dotM = 0.5 * (cm + pm - ownCkkM);
+					const double dotH = 0.5 * (ch + ph - ownCkkH);
+					const double seM = std::sqrt(((std::max)(0.0, cm) * (std::max)(0.0, pm)) / nEffM);
+					const double seH = std::sqrt(((std::max)(0.0, ch) * (std::max)(0.0, ph)) / nEffH);
+					useM = useM && (dotM > (std::max)(midTexFloor, 2.0 * seM));
+					useH = useH && (dotH > (std::max)(fineTexFloor, 2.0 * seH));
 				}
 			}
+			if (!useM && !useH)
+				continue;
+
+			const double eCur = (useM ? eCurM : 0.0) + (useH ? eCurH : 0.0);
+			const double ePrev = (useM ? ePrevM : 0.0) + (useH ? ePrevH : 0.0);
+			const double selFloor = (useM ? midTexFloor : 0.0) + (useH ? fineTexFloor : 0.0);
+			if (eCur <= selFloor || ePrev <= selFloor)
+				continue;
 
 			double lr = std::log(eCur / ePrev);
 			if (hasSymmetric)
@@ -896,9 +908,12 @@ namespace TdV2
 				const double rch = (*revCurWarpedFineEnergy)[i];
 				if (std::isfinite(rpm) && std::isfinite(rph) && std::isfinite(rcm) && std::isfinite(rch))
 				{
-					const double eRevPrev = (std::max)(0.0, rpm - grainLeakM) + (std::max)(0.0, rph - grainLeakH);
-					const double eRevCur = (std::max)(0.0, rcm - grainLeakM) + (std::max)(0.0, (rch / betaHp) - grainLeakH);
-					if (eRevPrev > textureFloor && eRevCur > textureFloor)
+					const double eRevPrev = (useM ? (std::max)(0.0, rpm - grainLeakM) : 0.0) +
+					                        (useH ? (std::max)(0.0, rph - grainLeakH) : 0.0);
+					// PROD-09: Symmetric M-band / betaMp debias matching forward ePrevM and reverse eRevCur H-band.
+					const double eRevCur = (useM ? (std::max)(0.0, (rcm / betaMp) - grainLeakM) : 0.0) +
+					                       (useH ? (std::max)(0.0, (rch / betaHp) - grainLeakH) : 0.0);
+					if (eRevPrev > selFloor && eRevCur > selFloor)
 					{
 						// Symmetric average cancels residual kernel-shape attenuation identically.
 						lr = 0.5 * (lr - std::log(eRevPrev / eRevCur));
@@ -1441,10 +1456,41 @@ namespace TdV2
 		if (recentS_.size() > kMaxRunningWindow)
 			recentS_.pop_front();
 
-		// Remove sliding-window median from running sum S_t -> centered relative sharpness S_tilde.
+		// PROD-10: Closed-form OLS linear window detrending on winVec (NEVER median(r), which diverges on
+		// zero-drift asymmetric sawtooth GOPs!). Removes slow causal random-walk drift so sTilde stays in the
+		// linear center of tanh while remaining analytically unbiased on periodic asymmetric GOPs.
 		std::vector<double> winVec(recentS_.begin(), recentS_.end());
-		const double medS = RobustStats::Median(winVec, RobustStats::MedianRule::MeanOfMiddle);
-		double sTilde = runningSumS_ - medS;
+		double sTilde = 0.0;
+		const size_t W = winVec.size();
+		if (W >= 4u)
+		{
+			const double wD = static_cast<double>(W);
+			const double iMean = 0.5 * (wD - 1.0);
+			double sMean = 0.0;
+			for (size_t i = 0; i < W; ++i)
+				sMean += winVec[i];
+			sMean /= wD;
+			double num = 0.0;
+			double den = 0.0;
+			for (size_t i = 0; i < W; ++i)
+			{
+				const double di = static_cast<double>(i) - iMean;
+				num += di * (winVec[i] - sMean);
+				den += di * di;
+			}
+			const double slope = (den > kRoleNumFloor) ? (num / den) : 0.0;
+			const double tEnd = wD - 1.0;
+			std::vector<double> adjVec(W, 0.0);
+			for (size_t i = 0; i < W; ++i)
+				adjVec[i] = winVec[i] - slope * (static_cast<double>(i) - tEnd);
+			const double medAdj = RobustStats::Median(adjVec, RobustStats::MedianRule::MeanOfMiddle);
+			sTilde = runningSumS_ - medAdj;
+		}
+		else
+		{
+			const double medS = RobustStats::Median(winVec, RobustStats::MedianRule::MeanOfMiddle);
+			sTilde = runningSumS_ - medS;
+		}
 
 		// Secondary role cue from A2e empirical own-error prior U_j (Plan Phase 1 item 2(a)):
 		// Valleys have higher own error U; fold in stepMean/stepP90/stepMax from sqrt(U_total)

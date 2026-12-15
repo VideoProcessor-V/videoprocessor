@@ -305,7 +305,7 @@ namespace Gpu
 
 		std::vector<VpSkeleton::ArenaRequest> BuildArenaRequests(
 			int w, int h, int cellPx, Preset preset,
-			bool useNorm16Bands)
+			bool useNorm16Bands, bool needAnchorWarpedVal)
 		{
 			std::vector<VpSkeleton::ArenaRequest> reqs;
 			if (w <= 0 || h <= 0)
@@ -356,7 +356,10 @@ namespace Gpu
 			if (compact)
 			{
 				// Phase 2B (F5): Compact RealTime fuses p1_warp + p1_cur_fine_down into p1_warp_fine_down,
-				// eliminating the warpedVal arena scratch plane (-15.82 MiB norm16 / -31.64 MiB FP32 at 4K!).
+				// eliminating the warpedVal arena scratch plane (-15.82 MiB norm16 / -31.64 MiB FP32 at 4K!),
+				// except when DPB Kalman anchored-carry needs the warped anchor plane (PROD-22).
+				if (needAnchorWarpedVal)
+					pushReq(uw, uh, norm16 ? VpSkeleton::TexFormat::R16 : VpSkeleton::TexFormat::R32F, 1); // warpedVal for Kalman anchor
 				pushReq(uw, uh, VpSkeleton::TexFormat::R16, 2);          // refFlags[0..1] (ping-pong packed 3-ref x 3-bit)
 			}
 			else
@@ -421,6 +424,8 @@ namespace Gpu
 		anchorSampleSig_.clear();
 		anchorSampleW_ = 0;
 		anchorSampleH_ = 0;
+		lastProcessedW_ = 0;
+		lastProcessedH_ = 0;
 		hasLastSeq_ = false;
 		lastSeq_ = 0;
 		elapsedSec_ = 0.0;
@@ -455,6 +460,8 @@ namespace Gpu
 				prevRoleStatsRoles_[r][j] = 0;
 			if (canDestroy && prevRoleStatsTex_[r] != nullptr)
 				pl_tex_destroy(gpu, &prevRoleStatsTex_[r]);
+			if (canDestroy && prevRoleRefEnergyTex_[r] != nullptr)
+				pl_tex_destroy(gpu, &prevRoleRefEnergyTex_[r]);
 		}
 		if (canDestroy)
 		{
@@ -481,7 +488,7 @@ namespace Gpu
 				&outYTex_, &outCleanTex_, &outDeltaTex_, &outTdMapsTex_,
 				&outDiagFlagsTex_, &outGuardCellTex_, &guardDilTex_, &outWarpDiagTex_, &outLumaCellWeightsTex_,
 				&outLumaCellDiagCTex_, &outLumaMotionGateTex_, &outLumaFocusMapTex_,
-				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
+				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2], &prevRoleRefEnergyTex_[0], &prevRoleRefEnergyTex_[1], &prevRoleRefEnergyTex_[2],
 				&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
 				&anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_,
 				&chromaCodedDeltaTex_, &chromaDelivUvTex_, &chromaDelivRgbTex_,
@@ -501,7 +508,7 @@ namespace Gpu
 				&privWarpedVal_, &privRefFlags_[0], &privRefFlags_[1],
 				&privDeltaScratch_, &privFineDiffScratch_, &privDeltaPocsScratch_,
 				&privMotionGate_, &privCellWeights_, &privCellDiagC_, &privCellStats_, &privCellFocus_,
-				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2],
+				&ebPriorTex_, &ebPriorRawTex_, &ebScratchTex_, &ebHistTex_[0], &ebHistTex_[1], &counterSummaryTex_[0], &counterSummaryTex_[1], &prevRoleStatsTex_[0], &prevRoleStatsTex_[1], &prevRoleStatsTex_[2], &prevRoleRefEnergyTex_[0], &prevRoleRefEnergyTex_[1], &prevRoleRefEnergyTex_[2],
 				&dummySampledTex_[0], &dummySampledTex_[1], &dummySampledTex_[2], &dummySampledTex_[3],
 				&carryCleanTex_, &anchorCleanTex_, &anchorBarredTex_[0], &anchorBarredTex_[1], &anchorPrecTex_[0], &anchorPrecTex_[1], &cellDriftTex_,
 				&inRecYTex_, &inCleanYTex_, &inRefCleanTex_, &inCodecModelPbTex_,
@@ -549,7 +556,7 @@ namespace Gpu
 
 	std::vector<VpSkeleton::ArenaRequest> TdV2GpuEngine::ArenaRequests(
 		pl_gpu gpu, int w, int h, int cellPx, Preset preset,
-		bool useNorm16Bands)
+		bool useNorm16Bands, bool needAnchorWarpedVal)
 	{
 		if (!gpu || w <= 0 || h <= 0)
 			return {};
@@ -562,21 +569,22 @@ namespace Gpu
 		}
 		const bool effNorm16 = (preset == Preset::RealTime) && useNorm16Bands &&
 		                       (VpSkeleton::PlTexBackend::FindFormat(gpu, VpSkeleton::TexFormat::RG16) != nullptr);
-		return Detail::BuildArenaRequests(w, h, cellPx, preset, effNorm16);
+		return Detail::BuildArenaRequests(w, h, cellPx, preset, effNorm16, needAnchorWarpedVal);
 	}
 
 	std::vector<VpSkeleton::ArenaRequest> TdV2GpuEngine::ArenaRequestsForConfig(
 		pl_gpu gpu, int w, int h, const Config& cfg)
 	{
-		return ArenaRequests(gpu, w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
+		const bool needAnchorWarpedVal = cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry && cfg.enableDpbKalmanAccum;
+		return ArenaRequests(gpu, w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg), needAnchorWarpedVal);
 	}
 
 	uint64_t TdV2GpuEngine::EstimatedScratchVramBytes(
 		int w, int h, int cellPx, Preset preset,
-		bool useNorm16Bands)
+		bool useNorm16Bands, bool needAnchorWarpedVal)
 	{
 		uint64_t total = 0;
-		for (const VpSkeleton::ArenaRequest& r : Detail::BuildArenaRequests(w, h, cellPx, preset, useNorm16Bands))
+		for (const VpSkeleton::ArenaRequest& r : Detail::BuildArenaRequests(w, h, cellPx, preset, useNorm16Bands, needAnchorWarpedVal))
 			total += VpSkeleton::ShapeBytes(r.shape) * static_cast<uint64_t>(r.count);
 		// Phase 2A (V-10): Both FTZ-safe 2-LSB R32F deltaScratch and R32F fineDiffScratch are directly inside
 		// BuildArenaRequests (63.28 MiB combined vs 126.56 MiB RG32F x 2 => exact -63.28 MiB scratch reduction!).
@@ -585,7 +593,8 @@ namespace Gpu
 
 	uint64_t TdV2GpuEngine::EstimatedScratchVramBytesForConfig(int w, int h, const Config& cfg)
 	{
-		return EstimatedScratchVramBytes(w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg));
+		const bool needAnchorWarpedVal = cfg.enableDpbDetailBankV2 && cfg.enableAnchoredCarry && cfg.enableDpbKalmanAccum;
+		return EstimatedScratchVramBytes(w, h, cfg.cellPx, Detail::BandStoragePreset(cfg), ShouldUseNorm16Bands(cfg), needAnchorWarpedVal);
 	}
 
 	uint64_t TdV2GpuEngine::EstimatedChromaVramBytes(int w, int h)
@@ -670,7 +679,7 @@ namespace Gpu
 		total += 1u * cells * bR32;             // guardDilTex_ (P-TD C7 dilated guard fractions)
 		if (includeFastObjectMask)
 			total += 1u * cells * bR32;         // inFastObjectMaskTex_ (B3: lazily allocated only when fastObjectMask non-zero!)
-		total += 2u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x ch RGBA32F for Pass 4 Parseval deficit + bokehFocusConf)
+		total += 4u * cells * bRGBA32;          // cellRefBandEnergyTex_ (2*cw x 2*ch RGBA32F: row 0 = spatial, row 1 = allValid for PROD-07)
 		total += static_cast<uint64_t>(kBandRingSlots) * bR32; // bandRingFiniteTex_ (4x1 R32F = 16 B, DelayBudget::kDesignDepth)
 		const uint64_t ebRefMul = includeAsymmetricBlindC ? static_cast<uint64_t>(kMaxGpuEbRoles) : 1u;
 		total += (6u * ebRefMul) * bRGBA32;                  // ebPriorTex_ (3x2 or 12x2 RGBA32F)
@@ -687,7 +696,7 @@ namespace Gpu
 		if (includeAnchoredCarry)
 			total += 1u * px * bR32 + 2u * cells * bR32 + 3u * cells * bRG32 + 2u * cells * bRGBA32; // M3: anchorClean_, anchorBarred_[2], cellDrift_, anchorPrec_[2], anchor/direct MV
 		if (includeTwoFrameStatsPool)
-			total += (3u * 9u * cells) * bRGBA32; // prevRoleStatsTex_[0..2] (UPG-MED-3)
+			total += (3u * (9u + 2u) * cells) * bRGBA32; // prevRoleStatsTex_[0..2] + prevRoleRefEnergyTex_[0..2] (UPG-MED-3 + PROD-07)
 		if (includeRegionStagingInputs)
 			total += (4u * cells) * bRGBA32 + 1u * px * bR32; // inRegionFocusTex_, inRegionPriorsTex_, cellRegionAuxTex_ (2*cw*ch), inEdgeMapTex_ (M3)
 		if (includeFocusMapBokehGate)
@@ -825,6 +834,7 @@ namespace Gpu
 			outLumaCellDiagCTex_, outLumaMotionGateTex_, outLumaFocusMapTex_,
 			ebPriorTex_, ebPriorRawTex_, ebScratchTex_, ebHistTex_[0], ebHistTex_[1], counterSummaryTex_[0], counterSummaryTex_[1],
 			prevRoleStatsTex_[0], prevRoleStatsTex_[1], prevRoleStatsTex_[2],
+			prevRoleRefEnergyTex_[0], prevRoleRefEnergyTex_[1], prevRoleRefEnergyTex_[2],
 			dummySampledTex_[0], dummySampledTex_[1], dummySampledTex_[2], dummySampledTex_[3] })
 		{
 			total += VpSkeleton::TexBytesOf(t);
@@ -1029,11 +1039,7 @@ namespace Gpu
 		anchorSampleH_ = 0;
 		if (plane.Empty())
 			return;
-		const size_t n = plane.v.size();
-		const size_t stride = (std::max<size_t>)(1u, n / 64u);
-		anchorSampleSig_.reserve(65u);
-		for (size_t i = 0; i < n; i += stride)
-			anchorSampleSig_.push_back(plane.v[i]);
+		anchorSampleSig_ = plane.v;
 		anchorSampleW_ = plane.w;
 		anchorSampleH_ = plane.h;
 		hasAnchorSampleSig_ = !anchorSampleSig_.empty();
@@ -1044,14 +1050,20 @@ namespace Gpu
 		if (!hasAnchorSampleSig_ || plane.Empty() || plane.w != anchorSampleW_ || plane.h != anchorSampleH_)
 			return false;
 		const size_t n = plane.v.size();
+		if (n != anchorSampleSig_.size())
+			return false;
 		const size_t stride = (std::max<size_t>)(1u, n / 64u);
-		size_t idx = 0;
-		for (size_t i = 0; i < n && idx < anchorSampleSig_.size(); i += stride, ++idx)
+		for (size_t i = 0; i < n; i += stride)
 		{
-			if (!(std::fabs(plane.v[i] - anchorSampleSig_[idx]) <= 1e-6))
+			if (!(std::fabs(plane.v[i] - anchorSampleSig_[i]) <= 1e-6))
 				return false;
 		}
-		return idx == anchorSampleSig_.size();
+		for (size_t i = 0; i < n; ++i)
+		{
+			if (!(std::fabs(plane.v[i] - anchorSampleSig_[i]) <= 1e-6))
+				return false;
+		}
+		return true;
 	}
 
 } // namespace Gpu

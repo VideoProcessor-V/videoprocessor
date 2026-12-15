@@ -560,6 +560,7 @@ namespace TdV2
 		cfg.enableLongAnchor = cfg.enableLongAnchor && spec.enableLongAnchor;
 		cfg.enableCarryForward = cfg.enableCarryForward && spec.enableCarryForward;
 		cfg.enableAnchoredCarry = cfg.enableAnchoredCarry && spec.enableAnchoredCarry;
+		cfg.enableDpbDetailBankV2 = cfg.enableDpbDetailBankV2 && spec.enableAnchoredCarry;
 		cfg.chromaReuseLumaWeights = cfg.chromaReuseLumaWeights || spec.preferChromaReuseLuma;
 		// ResidualMode (STRICT vs CELL) is NEVER weakened or substituted with L3 clamp under GPU budget pressure.
 		if (!spec.tdActive)

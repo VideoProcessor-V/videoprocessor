@@ -687,5 +687,7 @@ namespace TdV2
 		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCbPerRef_;
 		std::array<A2ePriorHistory, kMaxBlendRefs> a2eHistoryCrPerRef_;
 		double elapsedSec_ = 0.0;
+		uint64_t lastSeq_ = 0;
+		bool hasLastSeq_ = false;
 	};
 }

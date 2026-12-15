@@ -129,7 +129,10 @@ namespace Gpu
 						sc.refBands[i] = arena->Acquire(kArenaOwner, shFullRGBA);
 					sc.bandTmpH = arena->Acquire(kArenaOwner, shFullRGBA);
 				}
-				sc.warpedVal = compactBands ? nullptr : arena->Acquire(kArenaOwner, shFullR32);
+				const bool needAnchorWarpedVal = cfg_.enableDpbDetailBankV2 && cfg_.enableAnchoredCarry && cfg_.enableDpbKalmanAccum;
+				sc.warpedVal = compactBands
+					? (needAnchorWarpedVal ? arena->Acquire(kArenaOwner, useNorm16Bands ? shFullR16 : shFullR32) : nullptr)
+					: arena->Acquire(kArenaOwner, shFullR32);
 				sc.refFlags[0] = arena->Acquire(kArenaOwner, shFullR16);
 				sc.refFlags[1] = arena->Acquire(kArenaOwner, shFullR16);
 				if (useNorm16Bands)
@@ -515,7 +518,7 @@ namespace Gpu
 					? "TdV2GpuEngine F6 4K60 overload tier realTimeLmOnly active (L+M only, H bit-exact, Layer-4 skipped)"
 					: "TdV2GpuEngine RealTime L+M-only tier active (H-band untouched)");
 
-		if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, ch, fmtRGBA32, true, true, false, false) ||
+		if (!Detail::EnsureTex(gpu, cellRefBandEnergyTex_, 2 * cw, 2 * ch, fmtRGBA32, true, true, false, false) ||
 		    !Detail::EnsureTex(gpu, bandRingFiniteTex_, kBandRingSlots, 1, fmtR32, true, true, true, false) ||
 		    !EnsureDummySampledTex(gpu, fmtRGBA32))
 		{
@@ -758,15 +761,18 @@ namespace Gpu
 		const bool useDeltaPackedR32F = sc.deltaScratchIsPackedR32F && !runDctPocs && (dstOutDelta == sc.deltaScratch);
 		const bool useSmoothR32F = compactBands && useNorm16Bands && (sc.fineDiffScratch != nullptr);
 		const bool useInCodeScale = (std::fabs(p.inputCodeScale - 1.0) > 1e-9);
+		const bool useInCodeAffine = p.inputCodeAffine;
+		const bool useRecCodeScale = std::isfinite(p.receivedInputCodeScale) && (p.receivedInputCodeScale > 0.0);
 		const bool useOutCodeScale = (std::fabs(p.outputCodeScale - 1.0) > 1e-9);
 		const float uInCodeScale = static_cast<float>(p.inputCodeScale);
+		const float uRecCodeScale = useRecCodeScale ? static_cast<float>(p.receivedInputCodeScale) : 1.0f;
 		const float uOutCodeScale = static_cast<float>(p.outputCodeScale);
 		const CoreHeaderKey coreHdrKey{
 			w, h, cw, ch, p.cellPx, cfg_.sourceBits,
 			compactBands, useNorm16Bands, phaseAEarlyOut, bilinearWarp, checkerboardStats,
 			cfg_.enableAqStepScaling, needLumaStats, anyRegionFeature, hasExtFocus,
 			cfg_.enableActiveCornerHuberRenorm, cfg_.enableFocusMapBokehGate, wantExportFocusMap,
-			useDeltaPackedR32F, useSmoothR32F, useInCodeScale, useOutCodeScale,
+			useDeltaPackedR32F, useSmoothR32F, useInCodeScale, useInCodeAffine, useRecCodeScale, useOutCodeScale,
 			effTopSigma
 		};
 		if (!coreHeaderCache_.valid || !(coreHeaderCache_.key == coreHdrKey))
@@ -843,15 +849,31 @@ namespace Gpu
 		bool bandRingReady = BandRingActiveForDims(cfg_, w, h) && (cfg_.sourceBits >= 8 && cfg_.sourceBits <= 16) &&
 			(PeakCodeForBits(cfg_.sourceBits) > 0.0) &&
 			(p.curCleanTex != inRecYTex_ && p.curCleanTex != inCleanYTex_ && p.curCleanTex != inRefCleanTex_);
-		if (bandRingReady)
+		lastProcessedW_ = w;
+		lastProcessedH_ = h;
+		if (!bandRingReady)
+		{
+			FlushBandRingCache(gpu);
+		}
+		else
 		{
 			for (BandRingSlot& s : bandRing_)
 			{
 				if (s.valid && (s.w != w || s.h != h || s.sourceBits != cfg_.sourceBits ||
-				                s.compact != compactBands || s.norm16 != useNorm16Bands || s.topSigma != effTopSigma ||
+				                s.compact != compactBands || s.norm16 != useNorm16Bands ||
+				                std::fabs(s.topSigma - effTopSigma) > 1e-6 ||
 				                s.active.x0 != ar.x0 || s.active.y0 != ar.y0 || s.active.x1 != ar.x1 || s.active.y1 != ar.y1))
 				{
 					s.valid = false; s.srcTex = nullptr; s.seq = 0; s.sourceBits = 0;
+				}
+				if (compactBands)
+				{
+					if (s.fullTex != nullptr) pl_tex_destroy(gpu, &s.fullTex);
+				}
+				else
+				{
+					if (s.mhTex != nullptr) pl_tex_destroy(gpu, &s.mhTex);
+					if (s.ld3Tex != nullptr) pl_tex_destroy(gpu, &s.ld3Tex);
 				}
 				const bool okTex = compactBands
 					? (Detail::EnsureTex(gpu, s.mhTex, w, h, fmtBandRG, true, true, false, false) &&
@@ -1002,7 +1024,10 @@ namespace Gpu
 		if (standIns != nullptr)
 			standIns->Engage(StandInKind::BandMemoW2);
 
-		const std::string inCodeScaleDef = useInCodeScale ? VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) : std::string();
+		const std::string inCodeScaleDef = useInCodeScale
+			? (VpvGpu::DefineInt("TD_IN_CODE_SCALE", 1) + (!useInCodeAffine ? VpvGpu::DefineInt("TD_IN_CODE_NO_ZERO", 1) : std::string()))
+			: std::string();
+		const std::string recCodeScaleDef = useRecCodeScale ? VpvGpu::DefineInt("TD_REC_CODE_SCALE", 1) : std::string();
 		const std::string outCodeScaleDef = useOutCodeScale ? VpvGpu::DefineInt("TD_OUT_CODE_SCALE", 1) : std::string();
 		auto getRefBandHdrH = [&]() -> const std::string&
 		{
@@ -1069,7 +1094,7 @@ namespace Gpu
 			return runPass("td_v2_p1_half_2d", getRtHalf2DHdr(), Shaders::kPass1Half2D, dh2d, 2, halfRectV, 4, halfGx, halfGy, 16, 16, shmemHalf2D);
 		};
 
-		auto runBandDecomp = [&](pl_tex srcTex, pl_tex dstRefFull, pl_tex dstRtMH, pl_tex dstRtLD3, int ringSlot = -1) -> bool
+		auto runBandDecomp = [&](pl_tex srcTex, float srcCodeScale, pl_tex dstRefFull, pl_tex dstRtMH, pl_tex dstRtLD3, int ringSlot = -1) -> bool
 		{
 			// Always bind a distinct pl_tex to cur_fallback when srcTex == p.curCleanTex so libplacebo sh_desc
 			// never deduplicates src_tex & cur_fallback into one descriptor!
@@ -1101,13 +1126,13 @@ namespace Gpu
 					VpvGpu::Var("u_ay1", &uAy1),
 					VpvGpu::Var("u_same_src_cur", &uSameSrcCur),
 					VpvGpu::Var("u_ring_slot", &uRingSlotF),
-					VpvGpu::Var("u_in_code_scale", &uInCodeScale)
+					VpvGpu::Var("u_in_code_scale", &srcCodeScale)
 				};
 				int nRectV = trackRing ? 6 : 5;
 				if (useInCodeScale)
 				{
 					if (!trackRing)
-						rectV[5] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+						rectV[5] = VpvGpu::Var("u_in_code_scale", &srcCodeScale);
 					++nRectV;
 				}
 				pl_shader_desc dh[4] = {
@@ -1140,13 +1165,13 @@ namespace Gpu
 				VpvGpu::Var("u_hay1", &uHAy1),
 				VpvGpu::Var("u_same_src_cur", &uSameSrcCur),
 				VpvGpu::Var("u_ring_slot", &uRingSlotF),
-				VpvGpu::Var("u_in_code_scale", &uInCodeScale)
+				VpvGpu::Var("u_in_code_scale", &srcCodeScale)
 			};
 			int nRectAllV = trackRing ? 10 : 9;
 			if (useInCodeScale)
 			{
 				if (!trackRing)
-					rectAllV[9] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+					rectAllV[9] = VpvGpu::Var("u_in_code_scale", &srcCodeScale);
 				++nRectAllV;
 			}
 			pl_shader_desc dcf[5] = {
@@ -1198,7 +1223,7 @@ namespace Gpu
 			for (int i = 0; i < kBandRingSlots; ++i)
 			{
 				if (bandRing_[i].valid && bandRing_[i].srcTex == srcTex && bandRing_[i].seq == seqKey &&
-				    bandRing_[i].sourceBits == cfg_.sourceBits && bandRing_[i].topSigma == effTopSigma)
+				    bandRing_[i].sourceBits == cfg_.sourceBits && std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
 				{
 					bandRing_[i].lruTick = ++bandRingTick_;
 					bandRing_[i].boundInRender = true;
@@ -1216,7 +1241,7 @@ namespace Gpu
 				{
 					if (bandRing_[i].valid && bandRing_[i].srcTex == p.curCleanTex &&
 					    bandRing_[i].seq == p.seq && bandRing_[i].sourceBits == cfg_.sourceBits &&
-					    bandRing_[i].topSigma == effTopSigma)
+					    std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -1232,7 +1257,7 @@ namespace Gpu
 				{
 					if (bandRing_[i].valid && bandRing_[i].srcTex == rs.gpuCleanTex &&
 					    bandRing_[i].seq == rs.cleanSeq && bandRing_[i].sourceBits == cfg_.sourceBits &&
-					    bandRing_[i].topSigma == effTopSigma)
+					    std::fabs(bandRing_[i].topSigma - effTopSigma) <= 1e-6)
 					{
 						bandRing_[i].boundInRender = true;
 						break;
@@ -1402,7 +1427,7 @@ namespace Gpu
 					pl_tex dstFull = compactBands ? sc.curBands : bandRing_[curRingNew].fullTex;
 					pl_tex dstMH = compactBands ? bandRing_[curRingNew].mhTex : sc.curBandsMH;
 					pl_tex dstLD3 = compactBands ? bandRing_[curRingNew].ld3Tex : sc.curBandsLD3;
-					if (!runBandDecomp(p.curCleanTex, dstFull, dstMH, dstLD3, curRingNew))
+					if (!runBandDecomp(p.curCleanTex, uInCodeScale, dstFull, dstMH, dstLD3, curRingNew))
 					{
 						resetCarryIfActive();
 						return failCore("td_v2_p1_band current clean dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1412,7 +1437,7 @@ namespace Gpu
 					if (compactBands) { sc.curBandsMH = dstMH; sc.curBandsLD3 = dstLD3; }
 					else              { sc.curBands = dstFull; }
 				}
-				else if (!runBandDecomp(p.curCleanTex, sc.curBands, sc.curBandsMH, sc.curBandsLD3))
+				else if (!runBandDecomp(p.curCleanTex, uInCodeScale, sc.curBands, sc.curBandsMH, sc.curBandsLD3))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p1_band current clean dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1511,11 +1536,15 @@ namespace Gpu
 				static_cast<float>(rSpec.cameraHomography.h[8])
 			};
 
+			const bool refIsInternalCodeTex =
+				rSpec.useGpuCarry || (refSrcTex == anchorCleanTex_) || (refSrcTex == carryCleanTex_) || (refSrcTex == inRefCleanTex_);
+			float uRefCodeScale = refIsInternalCodeTex ? 1.0f : uInCodeScale;
+
 			// B2 + BLOCKER-1 + Speedup #3 + C22: Pre-warp 3-frame decoded-frame band ring cache (only when identity-exact!).
 			const bool ringEligible = bandRingActive && !rSpec.useGpuCarry &&
 			                          !(preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx) &&
 			                          rSpec.cleanSeq != kInvalidBandRingSeq &&
-			                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_;
+			                          refSrcTex != nullptr && refSrcTex != inRefCleanTex_ && refSrcTex != anchorCleanTex_;
 			const bool ringExact = ((ringMaskBits & (1 << k)) != 0);
 			if (ringEligible && !ringExact)
 				++oc.bandRingWarpFallbackRefs;
@@ -1536,7 +1565,7 @@ namespace Gpu
 						pl_tex dstFull = compactBands ? sc.refBands[k] : slot.fullTex;
 						pl_tex dstMH = compactBands ? slot.mhTex : sc.refBandsMH[k];
 						pl_tex dstLD3 = compactBands ? slot.ld3Tex : sc.refBandsLD3[k];
-						if (!runBandDecomp(refSrcTex, dstFull, dstMH, dstLD3, rSlot))
+						if (!runBandDecomp(refSrcTex, uRefCodeScale, dstFull, dstMH, dstLD3, rSlot))
 						{
 							resetCarryIfActive();
 							return failCore("td_v2_p1_band ring ref dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1595,7 +1624,6 @@ namespace Gpu
 				}
 			}
 
-			float uRefCodeScale = rSpec.useGpuCarry ? 1.0f : uInCodeScale;
 			const bool useFusedWarpFineDown = compactBands && !(preserveWarpedAnchorForKalman && k == p.anchoredCarryRefIdx);
 			if (useFusedWarpFineDown)
 			{
@@ -1649,6 +1677,8 @@ namespace Gpu
 					return failCore("TdV2GpuEngine lazy warpedVal alloc failed", StandInKind::GpuDispatchFailed);
 				}
 				sc.warpedVal = privWarpedVal_;
+				if (standIns != nullptr)
+					standIns->Engage(StandInKind::GpuPrivateScratchFallback, "TdV2GpuEngine lazy privWarpedVal_ fallback");
 			}
 			pl_shader_desc dw[7] = {
 				VpvGpu::Sampled("ref_clean", refSrcTex),
@@ -1712,8 +1742,10 @@ namespace Gpu
 				}
 				return true;
 			};
-			pl_tex decompSrc = refWarpIsExactIdentity(rSpec) ? refSrcTex : sc.warpedVal;
-			if (!runBandDecomp(decompSrc, sc.refBands[k], sc.refBandsMH[k], sc.refBandsLD3[k]))
+			const bool isIdentityRef = refWarpIsExactIdentity(rSpec);
+			pl_tex decompSrc = isIdentityRef ? refSrcTex : sc.warpedVal;
+			const float decompSrcScale = isIdentityRef ? uRefCodeScale : (useNorm16Bands ? uInCodeScale : 1.0f);
+			if (!runBandDecomp(decompSrc, decompSrcScale, sc.refBands[k], sc.refBandsMH[k], sc.refBandsLD3[k]))
 			{
 				resetCarryIfActive();
 				return failCore("td_v2_p1_band ref dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1803,13 +1835,17 @@ namespace Gpu
 				std::string& ancHdr = coreHeaderCache_.ancHdr[driftMode > 0 ? 1u : 0u];
 				if (ancHdr.empty())
 				{
-					ancHdr = staticGeom + norm16Defines;
+					ancHdr = staticGeom + norm16Defines + inCodeScaleDef;
 					ancHdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
 					ancHdr += VpvGpu::DefineInt("TD_ANCHOR_HAS_DRIFT", driftMode > 0 ? 1 : 0);
 					ancHdr += VpvGpu::Define("TD_GAIN_LOW", gains.low);
 					ancHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 					ancHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
 					ancHdr += VpvGpu::Define("TD_ANCHOR_DRIFT_BAR_PX", kAnchorDriftBarPx);
+					ancHdr += VpvGpu::Define("TD_CORR_AREA_M", 2.0 * kDctPi * VpUnit::BandFromBase::kSigmaFine * VpUnit::BandFromBase::kSigmaFine);
+					ancHdr += VpvGpu::Define("TD_CORR_AREA_L", 2.0 * kDctPi * VpUnit::BandFromBase::kSigmaBase * VpUnit::BandFromBase::kSigmaBase);
+					ancHdr += VpvGpu::Define("TD_ANC_NCC_CAP", kAnchorHeldOutNccCap);
+					ancHdr += VpvGpu::Define("TD_ANC_NCC_GAMMA", std::sqrt(kHuberKneeSq));
 					ancHdr += Shaders::kCoreHelpers;
 					if (compactBands)
 						ancHdr += Shaders::kHalfBandSamplerHelper;
@@ -1818,7 +1854,7 @@ namespace Gpu
 				}
 
 				const float uEnableAsymAnc = cfg_.enableAsymmetricBlindC ? 1.0f : 0.0f;
-				pl_shader_var van[16] = {
+				pl_shader_var van[17] = {
 					VpvGpu::Var("u_anchor_ref_idx", &uAncIdx),
 					VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
 					VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
@@ -1830,7 +1866,8 @@ namespace Gpu
 					VpvGpu::Var("u_kappa", &uPixelBoundKappa),
 					VpvGpu::Var("u_cell_prior_has_step_scale", &uCellPriorHasStepScale),
 					VpvGpu::Var("u_drift_mode", &uDriftMode),
-					VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymAnc)
+					VpvGpu::Var("u_enable_asym_blind_c", &uEnableAsymAnc),
+					VpvGpu::Var("u_in_code_scale", &uInCodeScale)
 				};
 				const size_t shAnc = (256u * 6u + 4u) * sizeof(float);
 				pl_shader_desc dan[18] = {};
@@ -1867,7 +1904,7 @@ namespace Gpu
 				dan[nDan++] = VpvGpu::Storage("cell_drift_out", cellDriftTex_);
 				dan[nDan++] = VpvGpu::Storage("anchor_barred_out", anchorBarredTex_[dstBarSlot]);
 				if (!runPass("td_v2_p1_anchor_audit_fused", ancHdr, Shaders::CachedPassAnchorAuditFusedBody().c_str(),
-				             dan, nDan, van, 16, cw, ch, 16, 16, shAnc))
+				             dan, nDan, van, useInCodeScale ? 17 : 16, cw, ch, 16, 16, shAnc))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p1_anchor_audit_fused dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1877,7 +1914,7 @@ namespace Gpu
 			else
 			{
 				if (coreHeaderCache_.drHdr.empty())
-					coreHeaderCache_.drHdr = staticGeom + VpvGpu::Define("TD_ANCHOR_DRIFT_BAR_PX", kAnchorDriftBarPx) + Shaders::kCoreHelpers;
+					coreHeaderCache_.drHdr = staticGeom + inCodeScaleDef + VpvGpu::Define("TD_ANCHOR_DRIFT_BAR_PX", kAnchorDriftBarPx) + Shaders::kCoreHelpers;
 				pl_shader_desc ddr[7] = {
 					VpvGpu::Sampled("anchor_comp_mv", inAnchorCompMvTex_ ? inAnchorCompMvTex_ : dummySampledTex_[0]),
 					VpvGpu::Sampled("direct_p2p_mv", inDirectP2pMvTex_ ? inDirectP2pMvTex_ : dummySampledTex_[1]),
@@ -1887,13 +1924,14 @@ namespace Gpu
 					VpvGpu::Storage("cell_drift_out", cellDriftTex_),
 					VpvGpu::Storage("anchor_barred_out", anchorBarredTex_[dstBarSlot])
 				};
-				pl_shader_var vdr[5] = {
+				pl_shader_var vdr[6] = {
 					VpvGpu::Var("u_drift_mode", &uDriftMode),
 					VpvGpu::Var("u_ax0", &uAx0), VpvGpu::Var("u_ay0", &uAy0),
-					VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1)
+					VpvGpu::Var("u_ax1", &uAx1), VpvGpu::Var("u_ay1", &uAy1),
+					VpvGpu::Var("u_in_code_scale", &uInCodeScale)
 				};
 				if (!runPass("td_v2_p1_anchor_drift", coreHeaderCache_.drHdr, Shaders::kPassAnchorDriftAudit,
-				             ddr, 7, vdr, 5, cellGx8, cellGy8, 8, 8))
+				             ddr, 7, vdr, useInCodeScale ? 6 : 5, cellGx8, cellGy8, 8, 8))
 				{
 					resetCarryIfActive();
 					return failCore("td_v2_p1_anchor_drift dispatch failed", StandInKind::GpuDispatchFailed);
@@ -1918,7 +1956,7 @@ namespace Gpu
 			std::string& p2aHdr = coreHeaderCache_.p2aHdr[kIdx];
 			if (p2aHdr.empty())
 			{
-				p2aHdr = staticGeom + norm16Defines + phaseADefine;
+				p2aHdr = staticGeom + norm16Defines + phaseADefine + inCodeScaleDef + recCodeScaleDef;
 				p2aHdr += VpvGpu::DefineInt("TD_REF_K", (std::max)(1, (std::min)(kMaxGpuRefs, K)));
 				if (checkerboardStats)
 					p2aHdr += VpvGpu::DefineInt("TD_CHECKERBOARD_STATS", 1);
@@ -1949,7 +1987,7 @@ namespace Gpu
 
 			const float uEnableFocusStandInFeed =
 				(cfg_.enableFocusStandInFeed || cfg_.bokehMode == BokehMode::LowMidCellOnly) ? 1.0f : 0.0f;
-			pl_shader_var v2a[25] = {
+			pl_shader_var v2a[27] = {
 				VpvGpu::Var("u_k", &uK),
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
@@ -1977,8 +2015,12 @@ namespace Gpu
 				VpvGpu::Var("u_has_region_focus", &uHasRegionFocus)
 			};
 			const bool p2aBindRegionFocus = anyRegionFeature || hasRegionFocus;
-			const int nV2a = p2aBindRegionFocus ? 25 : 24;
-			const size_t shmemP2a = (1950u + 64u + 4u) * sizeof(float);
+			int nV2a = p2aBindRegionFocus ? 25 : 24;
+			if (useInCodeScale)
+				v2a[nV2a++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+			if (useRecCodeScale)
+				v2a[nV2a++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
+			const size_t shmemP2a = (1950u + 64u + 12u) * sizeof(float);
 			// Distinct dummy texture (sc.cellWeights is unused in Pass 2A) when curCleanTex aliases recYTex.
 			pl_tex p2aCurCleanBind = sameCleanRec ? sc.cellWeights : p.curCleanTex;
 			pl_tex p2aRegionFocusBind = hasRegionFocus ? regionFocusTex : dummySampledTex_[2];
@@ -2056,6 +2098,7 @@ namespace Gpu
 			}
 		}
 		bool roleSlotRolesMatch = (roleSlot >= 0 && hasPrevRoleStats_[roleSlot] && prevRoleStatsTex_[roleSlot] != nullptr &&
+		                           prevRoleRefEnergyTex_[roleSlot] != nullptr &&
 		                           prevRoleStatsCw_[roleSlot] == cw && prevRoleStatsCh_[roleSlot] == ch &&
 		                           prevRoleStatsK_[roleSlot] == K &&
 		                           (elapsedSec_ - prevRoleStatsTimeSec_[roleSlot]) <= kA2eHistoryHorizonSec);
@@ -2073,6 +2116,7 @@ namespace Gpu
 		const bool canMergePrevRoleStats = roleSlotRolesMatch;
 		const float uMergePrevStats = canMergePrevRoleStats ? 1.0f : 0.0f;
 		pl_tex prevStatsBind = canMergePrevRoleStats ? prevRoleStatsTex_[roleSlot] : dummySampledTex_[0];
+		pl_tex prevRefEnergyBind = canMergePrevRoleStats ? prevRoleRefEnergyTex_[roleSlot] : dummySampledTex_[2];
 
 		// ---- PASS 2-EB (TD-U4 / PROD-GPU-BUG-4): Band-Pooled Exact Order-Statistic Median (Torben 24-Step) + Centered tau^2 ----
 		const bool asymBlindC = cfg_.enableAsymmetricBlindC;
@@ -2154,7 +2198,7 @@ namespace Gpu
 				ebPriorIsZeroed_ = false;
 				// 1) Parallel per-cell band-pooled + 2-frame merged c_IV prep -> ebScratchTex_.
 				pl_tex ebRegionPriorsBind = hasRegionPriors ? regionPriorsTex : dummySampledTex_[3];
-				pl_shader_desc dEbPrep[11] = {};
+				pl_shader_desc dEbPrep[12] = {};
 				int nDEbPrep = 0;
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_stats", sc.cellStats);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("prev_cell_stats", prevStatsBind);
@@ -2165,6 +2209,7 @@ namespace Gpu
 					dEbPrep[nDEbPrep++] = VpvGpu::Sampled("region_priors_in", ebRegionPriorsBind);
 				}
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_ref_energy", cellRefBandEnergyTex_);
+				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("prev_cell_ref_energy", prevRefEnergyBind);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("motion_gate", activeMotionGate);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("motion_vec", motionVecTex);
 				dEbPrep[nDEbPrep++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
@@ -2440,7 +2485,7 @@ namespace Gpu
 			float uSolverMode = (cfg_.solverMode == SolverMode::LegacyClipRescale) ? 1.0f : 0.0f;
 
 			pl_tex regionPriorsBind = hasRegionPriors ? regionPriorsTex : dummySampledTex_[3];
-			pl_shader_desc d2b[15] = {};
+			pl_shader_desc d2b[16] = {};
 			int nD2b = 0;
 			d2b[nD2b++] = VpvGpu::Sampled("cell_stats", sc.cellStats);
 			d2b[nD2b++] = VpvGpu::Sampled("prev_cell_stats", prevStatsBind);
@@ -2452,6 +2497,7 @@ namespace Gpu
 				d2b[nD2b++] = VpvGpu::Sampled("region_priors_in", regionPriorsBind);
 			}
 			d2b[nD2b++] = VpvGpu::Sampled("cell_ref_energy", cellRefBandEnergyTex_);
+			d2b[nD2b++] = VpvGpu::Sampled("prev_cell_ref_energy", prevRefEnergyBind);
 			d2b[nD2b++] = VpvGpu::Sampled("motion_gate", activeMotionGate);
 			d2b[nD2b++] = VpvGpu::Sampled("motion_vec", motionVecTex);
 			d2b[nD2b++] = VpvGpu::Sampled("cell_prior", cellPriorTex);
@@ -2550,14 +2596,27 @@ namespace Gpu
 			// Save unmerged current frame cell statistics for optional 2-frame same-role pooling (NEVER chains recursively!).
 			if (roleSlot >= 0)
 			{
-				if (Detail::EnsureTex(gpu, prevRoleStatsTex_[roleSlot], 3 * cw, 3 * ch, fmtRGBA32, true, true, false, false))
+				if (Detail::EnsureTex(gpu, prevRoleStatsTex_[roleSlot], 3 * cw, 3 * ch, fmtRGBA32, true, true, false, false) &&
+				    Detail::EnsureTex(gpu, prevRoleRefEnergyTex_[roleSlot], 2 * cw, ch, fmtRGBA32, true, true, false, false))
 				{
+					static constexpr const char* kCopyAllValidRefEnergy = R"GLSL(
+ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+if (p.x >= 2 * TD_CW || p.y >= TD_CH)
+    return;
+imageStore(dst_energy, p, texelFetch(src_energy, ivec2(p.x, TD_CH + p.y), 0));
+)GLSL";
 					pl_shader_desc dcp[2] = {
 						VpvGpu::Sampled("src_stats", sc.cellStats),
 						VpvGpu::Storage("dst_stats", prevRoleStatsTex_[roleSlot])
 					};
+					pl_shader_desc dce[2] = {
+						VpvGpu::Sampled("src_energy", cellRefBandEnergyTex_),
+						VpvGpu::Storage("dst_energy", prevRoleRefEnergyTex_[roleSlot])
+					};
 					if (runPass("td_v2_p2_copy_stats", staticGeom, Shaders::kPass2CopyCellStats, dcp, 2, nullptr, 0,
-					            Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(3 * ch, 8), 8, 8))
+					            Detail::GroupsFor(3 * cw, 8), Detail::GroupsFor(3 * ch, 8), 8, 8) &&
+					    runPass("td_v2_p2_copy_ref_energy", staticGeom, kCopyAllValidRefEnergy, dce, 2, nullptr, 0,
+					            Detail::GroupsFor(2 * cw, 8), Detail::GroupsFor(ch, 8), 8, 8))
 					{
 						hasPrevRoleStats_[roleSlot] = true;
 						prevRoleStatsCw_[roleSlot] = cw;
@@ -2707,7 +2766,7 @@ namespace Gpu
 			if (coreHeaderCache_.p3bDctHdr.empty())
 			{
 				std::string& pHdr = coreHeaderCache_.p3bDctHdr;
-				pHdr = staticGeom;
+				pHdr = staticGeom + inCodeScaleDef;
 				pHdr += VpvGpu::DefineInt("TD_POCS_HAS_STEP_SCALE", 1);
 				pHdr += VpvGpu::Define("TD_STEP_SCALE_MIN", kCellStepScaleMin);
 				pHdr += VpvGpu::Define("TD_STEP_SCALE_MAX", maxAllowedStepScale);
@@ -2724,7 +2783,7 @@ namespace Gpu
 				VpvGpu::Sampled("cell_prior", cellPriorTex),
 				VpvGpu::Storage("delta_out", dstOutDelta)
 			};
-			pl_shader_var pv[11] = {
+			pl_shader_var pv[12] = {
 				VpvGpu::Var("u_bx0", &uBx0),
 				VpvGpu::Var("u_by0", &uBy0),
 				VpvGpu::Var("u_bx1", &uBx1),
@@ -2735,10 +2794,11 @@ namespace Gpu
 				VpvGpu::Var("u_deadzone_phi", &uDeadZonePhi),
 				VpvGpu::Var("u_peak_code", &uPeakCode),
 				VpvGpu::Var("u_has_explicit_pb", &uHasExplicitPb),
-				VpvGpu::Var("u_cell_prior_has_step_scale", &uCellPriorHasStepScale)
+				VpvGpu::Var("u_cell_prior_has_step_scale", &uCellPriorHasStepScale),
+				VpvGpu::Var("u_in_code_scale", &uInCodeScale)
 			};
 			const size_t shmemBytes = (5u * 64u) * sizeof(float);
-			if (!runPass("td_v2_p3_dct_pocs", coreHeaderCache_.p3bDctHdr, Shaders::kPass3bDctPocs, dp, 7, pv, 11,
+			if (!runPass("td_v2_p3_dct_pocs", coreHeaderCache_.p3bDctHdr, Shaders::kPass3bDctPocs, dp, 7, pv, useInCodeScale ? 12 : 11,
 			             Detail::GroupsFor(w, 8), Detail::GroupsFor(h, 8), 8, 8, shmemBytes))
 			{
 				resetCarryIfActive();
@@ -2751,7 +2811,8 @@ namespace Gpu
 		const bool p4WriteCarryClean = !p.isPulldownRepeat && needCarryClean && carryWritesAllowed && (carryCleanTex_ != nullptr);
 		if (!carryWritesAllowed && !p.isPulldownRepeat && needCarryClean)
 			++oc.noSplitCarrySkips; // P-TD C8: carry not written with grain-bearing receivedY
-		const size_t p4HdrIdx = (sameCleanRec ? 1u : 0u) | (p4WriteOutClean ? 2u : 0u) | (p4WriteCarryClean ? 4u : 0u);
+		const bool needSmoothProj = useSmoothR32F || (runSmoothGuard && p.cellPx > 16 && !sameCleanRec);
+		const size_t p4HdrIdx = (sameCleanRec ? 1u : 0u) | (p4WriteOutClean ? 2u : 0u) | (p4WriteCarryClean ? 4u : 0u) | (needSmoothProj ? 8u : 0u);
 		// P-TD C1: scratch is a refBandsMH slot (never curBandsMH or bandRing_) when dstOutDelta == sc.deltaScratch so Pass 4 can
 		// read curBandsMH with zero aliasing. Invariant: after P4 the only reader of refBandsMH is the Kalman update at
 		// p.anchoredCarryRefIdx, so the scratch slot must differ from it (at K=1 the anchor index is 0).
@@ -2764,10 +2825,10 @@ namespace Gpu
 		if (lmOnlyThisFrame)
 		{
 			// Pass 4 (Workstream 4 / Owner Option 4): H-band is untouched -> skip Layer-4 G_fine blur & smooth guard!
-			std::string& lmHdr = coreHeaderCache_.lmHdr[p4HdrIdx];
+			std::string& lmHdr = coreHeaderCache_.lmHdr[p4HdrIdx & 7u];
 			if (lmHdr.empty())
 			{
-				lmHdr = staticGeom + inCodeScaleDef + outCodeScaleDef;
+				lmHdr = staticGeom + inCodeScaleDef + recCodeScaleDef + outCodeScaleDef;
 				if (useDeltaPackedR32F)
 					lmHdr += VpvGpu::DefineInt("TD_DELTA_PACKED_R32F", 1);
 				lmHdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
@@ -2792,7 +2853,7 @@ namespace Gpu
 			dlm[nDlm++] = VpvGpu::Storage("guard_cell", dstGuardCell);
 			dlm[nDlm++] = VpvGpu::Storage("out_y", dstOutY);
 
-			pl_shader_var vlm[8] = {
+			pl_shader_var vlm[9] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
@@ -2802,6 +2863,7 @@ namespace Gpu
 			};
 			int nVlm = 6;
 			if (useInCodeScale) vlm[nVlm++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+			if (useRecCodeScale) vlm[nVlm++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
 			if (useOutCodeScale) vlm[nVlm++] = VpvGpu::Var("u_out_code_scale", &uOutCodeScale);
 			if (!runPass("td_v2_p4_apply_lm_only", lmHdr, Shaders::kPass4ApplyLmOnly,
 			             dlm, nDlm, vlm, nVlm, cw, ch, 16, 16, 256u * sizeof(uint32_t)))
@@ -2819,11 +2881,13 @@ namespace Gpu
 			std::string& p4Hdr = coreHeaderCache_.p4Hdr[p4HdrIdx];
 			if (p4Hdr.empty())
 			{
-				p4Hdr = staticGeom + norm16Defines + phaseADefine + inCodeScaleDef + outCodeScaleDef;
+				p4Hdr = staticGeom + norm16Defines + phaseADefine + inCodeScaleDef + recCodeScaleDef + outCodeScaleDef;
 				if (useDeltaPackedR32F)
 					p4Hdr += VpvGpu::DefineInt("TD_DELTA_PACKED_R32F", 1);
 				if (useSmoothR32F)
 					p4Hdr += VpvGpu::DefineInt("TD_SMOOTH_GUARD_R32F", 1);
+				if (needSmoothProj && !useSmoothR32F)
+					p4Hdr += VpvGpu::DefineInt("TD_SMOOTH_GUARD_WRITE_PROJ", 1);
 				p4Hdr += VpvGpu::DefineInt("TD_COMPACT_BANDS", compactBands ? 1 : 0);
 				p4Hdr += VpvGpu::DefineInt("TD_SAME_CLEAN_REC", sameCleanRec ? 1 : 0);
 				p4Hdr += VpvGpu::DefineInt("TD_P4_WRITE_OUT_CLEAN", p4WriteOutClean ? 1 : 0);
@@ -2856,11 +2920,11 @@ namespace Gpu
 			if (p4WriteCarryClean)
 				d4[nD4++] = VpvGpu::Storage("carry_clean", carryCleanTex_);
 			d4[nD4++] = VpvGpu::Storage("guard_cell", dstGuardCell);
-			if (useSmoothR32F)
+			if (needSmoothProj)
 				d4[nD4++] = VpvGpu::Storage("proj_scale_out", sc.cellStats);
 			d4[nD4++] = VpvGpu::Storage("out_y", p4OutY);
 
-			pl_shader_var v4[12] = {
+			pl_shader_var v4[13] = {
 				VpvGpu::Var("u_ax0", &uAx0),
 				VpvGpu::Var("u_ay0", &uAy0),
 				VpvGpu::Var("u_ax1", &uAx1),
@@ -2874,6 +2938,7 @@ namespace Gpu
 			};
 			int nV4 = 10;
 			if (useInCodeScale) v4[nV4++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+			if (useRecCodeScale) v4[nV4++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
 			if (useOutCodeScale) v4[nV4++] = VpvGpu::Var("u_out_code_scale", &uOutCodeScale);
 			const size_t nP4Blurs = sameCleanRec ? 1u : 2u;
 			const size_t p4TileSlots = (std::max)(static_cast<size_t>(512u), fineTileDim * fineTileDim);
@@ -2908,11 +2973,15 @@ namespace Gpu
 				resetCarryIfActive();
 				return failCore("td_v2_p4c_dilate_guard dispatch failed", StandInKind::GpuDispatchFailed);
 			}
-			if (coreHeaderCache_.sgHdr.empty())
+			std::string& sgHdr = coreHeaderCache_.sgHdr[needSmoothProj ? 1u : 0u];
+			if (sgHdr.empty())
 			{
-				coreHeaderCache_.sgHdr = staticGeom + (useSmoothR32F ? inCodeScaleDef : std::string()) + outCodeScaleDef +
+				sgHdr = staticGeom +
+					(needSmoothProj ? (useRecCodeScale ? recCodeScaleDef : inCodeScaleDef) : std::string()) +
+					outCodeScaleDef +
 					(useDeltaPackedR32F ? VpvGpu::DefineInt("TD_DELTA_PACKED_R32F", 1) : std::string()) +
 					(useSmoothR32F ? VpvGpu::DefineInt("TD_SMOOTH_GUARD_R32F", 1) : std::string()) +
+					((needSmoothProj && !useSmoothR32F) ? VpvGpu::DefineInt("TD_SMOOTH_GUARD_WRITE_PROJ", 1) : std::string()) +
 					VpvGpu::DefineInt("TD_FOCUS_MAP_BOKEH_GATE", cfg_.enableFocusMapBokehGate ? 1 : 0) +
 					Shaders::kCoreHelpers + Shaders::kPass4SmoothGuardHeader;
 			}
@@ -2928,6 +2997,11 @@ namespace Gpu
 				dsg[nDsg++] = VpvGpu::Sampled("delta_tex", dstOutDelta);
 				dsg[nDsg++] = VpvGpu::Sampled("proj_scale_in", sc.cellStats);
 			}
+			else if (needSmoothProj)
+			{
+				dsg[nDsg++] = VpvGpu::Sampled("rec_y", p.recYTex);
+				dsg[nDsg++] = VpvGpu::Sampled("proj_scale_in", sc.cellStats);
+			}
 			dsg[nDsg++] = VpvGpu::Storage("out_y", dstOutY);
 			pl_shader_var vsg[6] = {
 				VpvGpu::Var("u_ax0", &uAx0),
@@ -2936,10 +3010,16 @@ namespace Gpu
 				VpvGpu::Var("u_ay1", &uAy1)
 			};
 			int nVsg = 4;
-			if (useInCodeScale && useSmoothR32F) vsg[nVsg++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+			if (needSmoothProj)
+			{
+				if (useRecCodeScale)
+					vsg[nVsg++] = VpvGpu::Var("u_rec_code_scale", &uRecCodeScale);
+				else if (useInCodeScale)
+					vsg[nVsg++] = VpvGpu::Var("u_in_code_scale", &uInCodeScale);
+			}
 			if (useOutCodeScale) vsg[nVsg++] = VpvGpu::Var("u_out_code_scale", &uOutCodeScale);
 			const size_t shmemSg = (useSmoothR32F ? 12u : 10u) * sizeof(float);
-			if (!runPass("td_v2_p4b_smooth_guard", coreHeaderCache_.sgHdr, Shaders::kPass4SmoothGuardApply,
+			if (!runPass("td_v2_p4b_smooth_guard", sgHdr, Shaders::kPass4SmoothGuardApply,
 			             dsg, nDsg, vsg, nVsg, fullGx, fullGy, 16, 16, shmemSg))
 			{
 				resetCarryIfActive();
@@ -3051,11 +3131,13 @@ namespace Gpu
 				}
 				else
 				{
+					if (coreHeaderCache_.anchorUpdateHdr.empty())
+						coreHeaderCache_.anchorUpdateHdr = staticGeom + Shaders::kCoreHelpers;
 					pl_shader_desc da[2] = {
 						VpvGpu::Sampled("src_plane", dstOutClean),
 						VpvGpu::Storage("dst_plane", anchorCleanTex_)
 					};
-					if (runPass("td_v2_p4_anchor_update", staticGeom, Shaders::kPassCopyPlaneR32, da, 2, nullptr, 0, fullGx, fullGy, 16, 16))
+					if (runPass("td_v2_p4_anchor_update", coreHeaderCache_.anchorUpdateHdr, Shaders::kPassCopyPlaneR32, da, 2, nullptr, 0, fullGx, fullGy, 16, 16))
 					{
 						updatedOk = true;
 						if (cfg_.enableDpbDetailBankV2 && cfg_.enableDpbKalmanAccum &&
@@ -3157,6 +3239,7 @@ namespace Gpu
 						const size_t activeValidCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[8])));
 						oc.tdMapsResidualSaturatedCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[11])));
 						oc.guardUnreachableCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[9]))); // a2.y
+						oc.voterCarryVetoCells = static_cast<size_t>(std::llround((std::max)(0.0f, sBuf[10]))); // a2.z
 						summaryRead = true;
 						if (numCells > 0)
 						{
@@ -3179,6 +3262,8 @@ namespace Gpu
 								standIns->Engage(StandInKind::FaceNonRigidMask);
 							if (oc.guardUnreachableCells > 0)
 								standIns->Engage(StandInKind::GuardTargetUnreachable, "TdV2GpuEngine live summary: add-back target unreachable");
+							if (oc.voterCarryVetoCells > 0)
+								standIns->Engage(StandInKind::VoterCarryVetoed);
 						}
 					}
 				}
