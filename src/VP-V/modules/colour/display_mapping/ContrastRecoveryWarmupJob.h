@@ -461,10 +461,27 @@ namespace VpContrastRecoveryWarmup
 					static_cast<pl_fmt_caps>(PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE));
 				if (!fmt)
 					return false;
+				const int dstW = base.target.textures[0].w;
+				const int dstH = base.target.textures[0].h;
 				base.target.formats[0] = fmt->name;
+				base.target.textures[0] = {};
+				base.target.textures[0].w = dstW;
+				base.target.textures[0].h = dstH;
+				base.target.textures[0].sampleable = true;
+				base.target.textures[0].renderable = true;
+				base.target.textures[0].blit_src = true;
+				base.target.textures[0].blit_dst = true;
+				base.target.value.num_planes = 1;
+				base.target.value.planes[0] = {};
+				base.target.value.planes[0].components = 4;
+				for (int c = 0; c < 4; ++c)
+					base.target.value.planes[0].component_mapping[c] = c;
+				base.target.value.planes[0].flipped = false;
 				base.target.value.repr = pl_color_repr_rgb;
 				base.target.value.repr.levels = PL_COLOR_LEVELS_FULL;
 				base.target.value.repr.alpha = PL_ALPHA_NONE;
+				base.target.value.field = PL_FIELD_NONE;
+				base.target.value.first_field = PL_FIELD_NONE;
 			}
 			if (!base.source.Create(gpu) || !base.target.Create(gpu) || Cancelled())
 				return false;
